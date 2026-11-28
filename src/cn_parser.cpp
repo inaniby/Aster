@@ -68,6 +68,25 @@ bool isBuiltinTypeSpelling(const std::string& spelling) {
     return names.count(spelling) != 0;
 }
 
+// Event-node affiliation: collect the node names a layout body declares
+// (node rows, including child blocks and `如果` branches — the same
+// traversal shape as the lowering's cnD2aCollectNodes, names only).
+void collectLayoutNodeNames(const std::vector<Statement>& statements,
+                            std::set<std::string>& names) {
+    for (const auto& statement : statements) {
+        if (statement.kind == "ExpressionStatement" &&
+            statement.expression.kind == "NodeRow") {
+            names.insert(statement.expression.nodeName);
+            collectLayoutNodeNames(statement.expression.childStatements, names);
+            continue;
+        }
+        collectLayoutNodeNames(statement.body, names);
+        for (const auto& branch : statement.branches)
+            collectLayoutNodeNames(branch, names);
+        collectLayoutNodeNames(statement.elseBody, names);
+    }
+}
+
 class Parser {
 public:
     Parser(std::vector<Token> tokens, Language language, std::string sourceFile)
@@ -213,6 +232,25 @@ public:
                 program.methods.push_back(parseMethod(at("Extern")));
             else fail("expected a method, structure, enum, class, interface class, layout, event block, or global declaration");
             skipNewlines();
+        }
+        // Event-node affiliation: an event block names only its node, so
+        // record the owning layout — the single layout in this file that
+        // contains a node of that name. Zero or several such layouts leave
+        // the event unaffiliated (the lowering falls back to the
+        // program-wide lookup, keeping its existing errors). Order-free:
+        // this runs after every declaration in the file is parsed.
+        for (auto& event : program.events) {
+            std::string owner;
+            unsigned owners = 0;
+            for (const auto& layout : program.layouts) {
+                std::set<std::string> names;
+                collectLayoutNodeNames(layout.body, names);
+                if (names.count(event.nodeName) != 0) {
+                    owner = layout.name;
+                    ++owners;
+                }
+            }
+            if (owners == 1) event.layoutName = owner;
         }
         return program;
     }

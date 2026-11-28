@@ -24902,7 +24902,13 @@ static void cnRewriteImportedProgram(aster_cn::Program& program,
     }
     for (auto& event : program.events) {
         // event.nodeName / event.eventKind are never renamed (node names
-        // carry no package prefix; the kind is a fixed word).
+        // carry no package prefix; the kind is a fixed word). The
+        // affiliation is renamed like a layout name, so it still names
+        // the same layout after prefixing.
+        if (owner && !event.layoutName.empty()) {
+            const auto symbol = owner->layouts.find(event.layoutName);
+            if (symbol != owner->layouts.end()) event.layoutName = symbol->second.symbol;
+        }
         for (auto& statement : event.body)
             cnRewriteImportedStatement(statement, owner, aliases);
     }
@@ -26413,36 +26419,50 @@ static void cnD2aSynthesize(aster_cn::Program& program) {
                 cnD2aFoldExpression(member.expression, ctx, "");
     for (auto& layout : program.layouts)
         cnD2aFoldStatements(layout.body, ctx, layout.name);
+    // Event bodies fold 键() against the event's own layout, like layout
+    // bodies do (unaffiliated events keep "" and the program-wide rule).
     for (auto& event : program.events)
-        cnD2aFoldStatements(event.body, ctx, "");
+        cnD2aFoldStatements(event.body, ctx, event.layoutName);
     // Events: resolve the node, check (kind, event), check the body, and
     // mint the callback method.
     std::vector<aster_cn::MethodDeclaration> eventMethods;
     for (size_t eventIndex = 0; eventIndex < program.events.size(); ++eventIndex) {
         const aster_cn::EventBlockDeclaration& event = program.events[eventIndex];
         cnSetDiagnosticFile(event.sourceFile);
-        const auto byName = ctx.nodesByName.find(event.nodeName);
-        if (byName == ctx.nodesByName.end() || byName->second.empty())
-            throw Error(loc(event.line, event.column,
-                            ctx.isZh ? "事件块引用的节点 '" + event.nodeName + "' 不存在"
-                                     : "node '" + event.nodeName +
-                                           "' referenced by an event block does not exist"));
-        if (byName->second.size() > 1) {
-            std::string layouts;
-            for (const size_t index : byName->second) {
-                if (!layouts.empty()) layouts += cnD2aText(ctx, "、", ", ");
-                layouts += ctx.nodes[index].layoutName;
+        // Event-node affiliation: the event's own layout wins over the
+        // program-wide name table, so a same-name node in another package
+        // no longer breaks this event. Unaffiliated events keep the old
+        // lookup (and its errors) verbatim.
+        size_t nodeIndex;
+        const auto inLayout = event.layoutName.empty()
+            ? ctx.nodesByLayoutAndName.end()
+            : ctx.nodesByLayoutAndName.find(event.layoutName + "." + event.nodeName);
+        if (inLayout != ctx.nodesByLayoutAndName.end()) {
+            nodeIndex = inLayout->second;
+        } else {
+            const auto byName = ctx.nodesByName.find(event.nodeName);
+            if (byName == ctx.nodesByName.end() || byName->second.empty())
+                throw Error(loc(event.line, event.column,
+                                ctx.isZh ? "事件块引用的节点 '" + event.nodeName + "' 不存在"
+                                         : "node '" + event.nodeName +
+                                               "' referenced by an event block does not exist"));
+            if (byName->second.size() > 1) {
+                std::string layouts;
+                for (const size_t index : byName->second) {
+                    if (!layouts.empty()) layouts += cnD2aText(ctx, "、", ", ");
+                    layouts += ctx.nodes[index].layoutName;
+                }
+                throw Error(loc(event.line, event.column,
+                                ctx.isZh ? "事件块引用的节点 '" + event.nodeName +
+                                               "' 有歧义：多个布局（" + layouts + "）含同名节点，请改名"
+                                         : "node '" + event.nodeName +
+                                               "' referenced by an event block is ambiguous: "
+                                               "multiple layouts (" +
+                                               layouts +
+                                               ") contain a node of that name; rename one"));
             }
-            throw Error(loc(event.line, event.column,
-                            ctx.isZh ? "事件块引用的节点 '" + event.nodeName +
-                                           "' 有歧义：多个布局（" + layouts + "）含同名节点，请改名"
-                                     : "node '" + event.nodeName +
-                                           "' referenced by an event block is ambiguous: "
-                                           "multiple layouts (" +
-                                           layouts +
-                                           ") contain a node of that name; rename one"));
+            nodeIndex = byName->second.front();
         }
-        const size_t nodeIndex = byName->second.front();
         const CnD2aNodeInfo& node = ctx.nodes[nodeIndex];
         std::string canonicalEvent;
         const int eventClass = cnD2aCanonicalEvent(event.eventKind, canonicalEvent);

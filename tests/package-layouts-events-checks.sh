@@ -16,7 +16,8 @@
 # cnRewriteImportedType 补泛型内层改写（3b，方法与布局共有缺口）。
 #
 #   [P1] §1 回归 L1/L2/L3/L4/L4b：包布局/事件符号出现（qemu 42/0），L3 由硬错
-#        转限定调用正例，L4 原件报 26312 歧义错，L4b 根布局保留。
+#        转限定调用正例，L4 包事件遇根同名节点各解析到自家布局（事件归属修复；
+#        旧行为报 26312 歧义错），L4b 根布局保留。
 #   [P2] 包内自用 L6/L6b：包方法裸调包布局、布局子块裸调包方法、事件体读包
 #        全局、布局参数用包内类型、包布局限定调另一包方法。
 #   [P3] 限定访问 L7：公开布局限定调用过；隐藏布局报 layout … is not public；
@@ -28,7 +29,7 @@
 #   [P6] 值位置 L5：单文件与包版布局作函数值均过。
 #   [P7] 歧义 L10a/L10b/L10c/L10e：两包同名节点无人引用过；根 键(增加) 报
 #        25745 歧义错；布局体内 键(增加) 本布局胜出；两包同名节点各有事件
-#        报 26312 歧义错（不是回调名冲突）。
+#        各解析到自家布局（事件归属修复；旧行为报 26312 歧义错）。
 #   [P8] 程序级检查 L11a–d：包布局名 main 通过且限定调用成立；包布局返回
 #        整数报 26245 行错；同包重复事件块报 26368 行错；跨包同事件种节点名
 #        不同时两事件并存。
@@ -387,7 +388,8 @@ expect_sym_prefixed_layout 'L2 layout 页一 is the prefixed symbol' "$W/cases/l
 expect_sym 'L2 event callback symbol present' "$W/cases/l2" '5f5f61737465725f657674'
 link_run 'L2 run returns 0' "$W/cases/l2" 0
 build_run 'L3 qualified layout call is now legal' "$W/cases/l3" "$W/cases/l3/main.ast" 0
-expect_fail 'L4 package event + root same node is ambiguous' "$W/cases/l4" "$W/cases/l4/main.ast" "事件块引用的节点 '增加' 有歧义"
+build_run 'L4 package event + root same node resolves to own layout' "$W/cases/l4" "$W/cases/l4/main.ast" 42
+expect_sym_count 'L4 one event callback (package layout)' "$W/cases/l4" '5f5f61737465725f657674' 1
 build_only 'L4b root layout builds' "$W/cases/l4b" "$W/cases/l4b/main.ast"
 expect_sym 'L4b root layout 页二 kept (bare symbol)' "$W/cases/l4b" '__aster_cn_e9a1b5e4ba8c'
 expect_sym_prefixed_layout 'L4b package layout 页一 prefixed' "$W/cases/l4b" 'e9a1b5e4b880'
@@ -768,7 +770,8 @@ echo '[P7] ambiguity: same node name across packages'
 build_run 'L10a same node, nobody references it' "$W/cases/l10a" "$W/cases/l10a/main.ast" 0
 expect_fail 'L10b root 键(增加) is ambiguous' "$W/cases/l10b" "$W/cases/l10b/main.ast" "键('增加') 有歧义"
 build_run 'L10c in-layout 键(增加) wins its own layout' "$W/cases/l10c" "$W/cases/l10c/main.ast" 0
-expect_fail 'L10e two packages each event on 增加' "$W/cases/l10e" "$W/cases/l10e/main.ast" "事件块引用的节点 '增加' 有歧义"
+build_run 'L10e two packages each event on 增加' "$W/cases/l10e" "$W/cases/l10e/main.ast" 0
+expect_sym_count 'L10e two event callbacks, one per layout' "$W/cases/l10e" '5f5f61737465725f657674' 2
 
 # ---------------------------------------------------------------------------
 # [P8] 程序级检查 L11a–d.

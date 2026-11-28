@@ -177,6 +177,12 @@ struct LayoutDeclaration {
 // statements (no node rows).
 struct EventBlockDeclaration {
     std::string nodeName;
+    // Event-node affiliation: the layout in the same source file that owns
+    // the node this event attaches to (source name as written); empty when
+    // no single layout in this file contains such a node. The import
+    // rewrite renames it like a layout name; the lowering prefers this
+    // layout's node over the program-wide name lookup.
+    std::string layoutName;
     std::string eventKind;
     std::vector<Statement> body;
     std::string visibility = "public";
