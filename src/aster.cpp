@@ -24387,10 +24387,24 @@ static std::vector<uint8_t> cnStructConstantImage(
     return image;
 }
 
+// Forward declarations for the D-2a modifier table (defined below, at
+// global scope after the anonymous namespace closes); the NodeRow branch
+// of cnRewriteImportedExpression classifies modifier calls with them.
+// They must live here, outside `namespace {`, or they would declare
+// distinct anonymous-namespace entities instead of the globals below.
+struct CnD2aModifierInfo;
+static const std::map<std::string, CnD2aModifierInfo>& cnD2aModifierTable();
+static bool cnD2aIsGrow(const std::string& name);
+
 namespace {
 namespace fs = std::filesystem;
 
 struct CnImportedMethod {
+    std::string symbol;
+    std::string visibility;
+};
+
+struct CnImportedLayout {
     std::string symbol;
     std::string visibility;
 };
@@ -24406,6 +24420,8 @@ struct CnImportedModule {
     std::string prefix;
     std::vector<aster_cn::Program> sources;
     std::map<std::string, CnImportedMethod> methods;
+    // Package layouts: original name -> {prefixed name, visibility} (methods-style).
+    std::map<std::string, CnImportedLayout> layouts;
     std::map<std::string, CnImportedGlobal> globals;
     std::map<std::string, std::string> classes;
     std::map<std::string, std::string> structures;
@@ -24415,6 +24431,8 @@ struct CnImportedModule {
     std::map<std::string, std::string> interfaceBases;
     std::map<std::string, std::set<std::string>> classStaticMembers;
     std::map<std::string, std::string> typeVisibility;
+    // Type aliases declared in package files: original name -> prefixed name.
+    std::map<std::string, std::string> aliases;
     std::map<std::string, std::map<std::string, std::string>> enumMembers;
 };
 
@@ -24504,6 +24522,21 @@ static std::string cnRewriteImportedType(const std::string& name,
                                          const CnImportedModule* owner,
                                          const CnAliasModules& aliases,
                                          unsigned line, unsigned column) {
+    // Generic form `指针<T>` / `ptr<T>`: rewrite the element type (the
+    // outer name passes through unchanged for builtins). Without this, a
+    // package declaration taking `指针<包结构>` keeps the unprefixed inner
+    // name and lowering fails with A-060 — the same latent gap for methods
+    // and layouts alike (see PROGRESS.md §3.1 补项 3b).
+    if (!name.empty() && name.back() == '>') {
+        const size_t open = name.find('<');
+        if (open != std::string::npos && open + 1 < name.size()) {
+            const std::string outer = cnRewriteImportedType(name.substr(0, open), owner,
+                                                             aliases, line, column);
+            const std::string inner = cnRewriteImportedType(
+                name.substr(open + 1, name.size() - open - 2), owner, aliases, line, column);
+            return outer + "<" + inner + ">";
+        }
+    }
     const size_t dot = name.find('.');
     if (dot != std::string::npos) {
         const auto alias = aliases.find(name.substr(0, dot));
@@ -24518,6 +24551,8 @@ static std::string cnRewriteImportedType(const std::string& name,
             if (importedInterface != alias->second->interfaces.end()) return importedInterface->second;
             const auto importedEnum = alias->second->enums.find(member);
             if (importedEnum != alias->second->enums.end()) return importedEnum->second;
+            const auto importedAlias = alias->second->aliases.find(member);
+            if (importedAlias != alias->second->aliases.end()) return importedAlias->second;
             throw Error(loc(line, column, "package '" + alias->second->name +
                             "' does not export type '" + member + "'"));
         }
@@ -24531,6 +24566,8 @@ static std::string cnRewriteImportedType(const std::string& name,
     if (interfaceName != owner->interfaces.end()) return interfaceName->second;
     const auto enumName = owner->enums.find(name);
     if (enumName != owner->enums.end()) return enumName->second;
+    const auto aliasName = owner->aliases.find(name);
+    if (aliasName != owner->aliases.end()) return aliasName->second;
     return name;
 }
 
@@ -24539,6 +24576,35 @@ static void cnRewriteImportedExpression(aster_cn::Expression& expression,
                                         const CnAliasModules& aliases,
                                         bool rewriteFunctionValues = false) {
     using aster_cn::Expression;
+    if (expression.kind == "NodeRow") {
+        // Node-row items: a modifier call (callee in the modifier table or
+        // Grow) rewrites only its arguments, never the callee name; an
+        // assignment-form item whose left side is a modifier name rewrites
+        // only the right side; every other item rewrites as a whole.
+        for (auto& item : expression.children) {
+            if (item.kind == "Call" && !item.children.empty() &&
+                item.children[0].kind == "Identifier") {
+                const std::string& callee = item.children[0].value;
+                if (cnD2aModifierTable().count(callee) || cnD2aIsGrow(callee)) {
+                    for (size_t i = 1; i < item.children.size(); ++i)
+                        cnRewriteImportedExpression(item.children[i], owner, aliases,
+                                                    rewriteFunctionValues);
+                    continue;
+                }
+            }
+            if (item.kind == "Assignment" && item.children.size() == 2 &&
+                item.children[0].kind == "Identifier") {
+                const std::string& target = item.children[0].value;
+                if (cnD2aModifierTable().count(target) || cnD2aIsGrow(target)) {
+                    cnRewriteImportedExpression(item.children[1], owner, aliases,
+                                                rewriteFunctionValues);
+                    continue;
+                }
+            }
+            cnRewriteImportedExpression(item, owner, aliases, rewriteFunctionValues);
+        }
+        return;
+    }
     if (expression.kind == "Call" && !expression.children.empty()) {
         Expression& callee = expression.children.front();
         if (callee.kind == "Member" && callee.children.size() == 2 &&
@@ -24557,27 +24623,38 @@ static void cnRewriteImportedExpression(aster_cn::Expression& expression,
                     callee.value = method->second.symbol;
                     callee.children.clear();
                 } else {
-                    const auto importedClass = alias->second->classes.find(member);
-                    if (importedClass != alias->second->classes.end()) {
-                        cnRequireImportedTypePublic(*alias->second, member,
-                                                    expression.line, expression.column);
+                    const auto importedLayout = alias->second->layouts.find(member);
+                    if (importedLayout != alias->second->layouts.end()) {
+                        if (importedLayout->second.visibility != "public")
+                            throw Error(loc(expression.line, expression.column,
+                                "layout '" + member + "' is not public in package '" +
+                                alias->second->name + "'"));
                         callee.kind = "Identifier";
-                        callee.value = importedClass->second;
+                        callee.value = importedLayout->second.symbol;
                         callee.children.clear();
                     } else {
-                        const auto importedGlobal = alias->second->globals.find(member);
-                        if (importedGlobal != alias->second->globals.end()) {
-                            if (importedGlobal->second.visibility != "public")
-                                throw Error(loc(expression.line, expression.column,
-                                    "global '" + member + "' is not public in package '" +
-                                    alias->second->name + "'"));
+                        const auto importedClass = alias->second->classes.find(member);
+                        if (importedClass != alias->second->classes.end()) {
+                            cnRequireImportedTypePublic(*alias->second, member,
+                                                        expression.line, expression.column);
                             callee.kind = "Identifier";
-                            callee.value = importedGlobal->second.symbol;
+                            callee.value = importedClass->second;
                             callee.children.clear();
                         } else {
-                            throw Error(loc(expression.line, expression.column,
-                                "package '" + alias->second->name +
-                                "' has no method, global, or class named '" + member + "'"));
+                            const auto importedGlobal = alias->second->globals.find(member);
+                            if (importedGlobal != alias->second->globals.end()) {
+                                if (importedGlobal->second.visibility != "public")
+                                    throw Error(loc(expression.line, expression.column,
+                                        "global '" + member + "' is not public in package '" +
+                                        alias->second->name + "'"));
+                                callee.kind = "Identifier";
+                                callee.value = importedGlobal->second.symbol;
+                                callee.children.clear();
+                            } else {
+                                throw Error(loc(expression.line, expression.column,
+                                    "package '" + alias->second->name +
+                                    "' has no method, layout, global, or class named '" + member + "'"));
+                            }
                         }
                     }
                 }
@@ -24587,11 +24664,15 @@ static void cnRewriteImportedExpression(aster_cn::Expression& expression,
             const auto method = owner->methods.find(callee.value);
             if (method != owner->methods.end()) callee.value = method->second.symbol;
             else {
+                const auto layout = owner->layouts.find(callee.value);
+                if (layout != owner->layouts.end()) callee.value = layout->second.symbol;
+                else {
                 const auto className = owner->classes.find(callee.value);
                 if (className != owner->classes.end()) callee.value = className->second;
                 else {
                     const auto global = owner->globals.find(callee.value);
                     if (global != owner->globals.end()) callee.value = global->second.symbol;
+                }
                 }
             }
         } else if (callee.kind == "TypeName") {
@@ -24664,6 +24745,17 @@ static void cnRewriteImportedExpression(aster_cn::Expression& expression,
                 expression.children.clear();
                 return;
             }
+            const auto importedLayout = alias->second->layouts.find(member);
+            if (importedLayout != alias->second->layouts.end()) {
+                if (importedLayout->second.visibility != "public")
+                    throw Error(loc(expression.line, expression.column,
+                        "layout '" + member + "' is not public in package '" +
+                        alias->second->name + "'"));
+                expression.kind = "Identifier";
+                expression.value = importedLayout->second.symbol;
+                expression.children.clear();
+                return;
+            }
             const auto importedClass = alias->second->classes.find(member);
             if (importedClass != alias->second->classes.end()) {
                 cnRequireImportedTypePublic(*alias->second, member,
@@ -24711,6 +24803,11 @@ static void cnRewriteImportedExpression(aster_cn::Expression& expression,
                 expression.value = method->second.symbol;
                 return;
             }
+            const auto layout = owner->layouts.find(expression.value);
+            if (layout != owner->layouts.end()) {
+                expression.value = layout->second.symbol;
+                return;
+            }
         }
         const auto global = owner->globals.find(expression.value);
         if (global != owner->globals.end()) {
@@ -24737,6 +24834,9 @@ static void cnRewriteImportedStatement(aster_cn::Statement& statement,
                                                     statement.line, statement.column);
     if (statement.hasExpression)
         cnRewriteImportedExpression(statement.expression, owner, aliases);
+    if (statement.hasExpression && statement.expression.kind == "NodeRow")
+        for (auto& child : statement.expression.childStatements)
+            cnRewriteImportedStatement(child, owner, aliases);
     for (auto& expression : statement.expressions)
         cnRewriteImportedExpression(expression, owner, aliases);
     for (auto& expression : statement.conditions)
@@ -24787,6 +24887,25 @@ static void cnRewriteImportedProgram(aster_cn::Program& program,
     }
     for (auto& method : program.methods)
         cnRewriteImportedMethod(method, owner, aliases, true);
+    for (auto& layout : program.layouts) {
+        if (owner) {
+            const auto symbol = owner->layouts.find(layout.name);
+            if (symbol != owner->layouts.end()) layout.name = symbol->second.symbol;
+        }
+        // layout.returnType is the fixed literal View/视图, not a type
+        // reference, so it is never rewritten.
+        for (auto& parameter : layout.parameters)
+            parameter.typeName = cnRewriteImportedType(parameter.typeName, owner, aliases,
+                                                        layout.line, layout.column);
+        for (auto& statement : layout.body)
+            cnRewriteImportedStatement(statement, owner, aliases);
+    }
+    for (auto& event : program.events) {
+        // event.nodeName / event.eventKind are never renamed (node names
+        // carry no package prefix; the kind is a fixed word).
+        for (auto& statement : event.body)
+            cnRewriteImportedStatement(statement, owner, aliases);
+    }
     for (auto& structure : program.structures) {
         if (owner) {
             const auto symbol = owner->structures.find(structure.name);
@@ -24853,6 +24972,13 @@ static void cnRewriteImportedProgram(aster_cn::Program& program,
             if (symbol != owner->globals.end()) global.name = symbol->second.symbol;
         }
     }
+    for (auto& alias : program.aliases) {
+        if (owner) {
+            const auto symbol = owner->aliases.find(alias.name);
+            if (symbol != owner->aliases.end()) alias.name = symbol->second;
+        }
+        alias.typeName = cnRewriteImportedType(alias.typeName, owner, aliases, alias.line, alias.column);
+    }
     program.imports.clear();
 }
 
@@ -24905,6 +25031,8 @@ static void cnMergeFileImportInto(aster_cn::Program& target,
     target.globals.insert(target.globals.end(), loaded.globals.begin(), loaded.globals.end());
     target.methods.insert(target.methods.end(), loaded.methods.begin(), loaded.methods.end());
     target.aliases.insert(target.aliases.end(), loaded.aliases.begin(), loaded.aliases.end());
+    target.layouts.insert(target.layouts.end(), loaded.layouts.begin(), loaded.layouts.end());
+    target.events.insert(target.events.end(), loaded.events.begin(), loaded.events.end());
     target.imports.insert(target.imports.end(), loaded.imports.begin(), loaded.imports.end());
 }
 
@@ -25099,6 +25227,13 @@ static aster_cn::Program cnResolvePackageImports(
                 if (!module.methods.emplace(method.name, std::move(symbol)).second)
                     throw std::runtime_error(sourcePath + ": duplicate package method: " + method.name);
             }
+            for (const auto& declaration : parsed.layouts) {
+                CnImportedLayout symbol;
+                symbol.symbol = module.prefix + declaration.name;
+                symbol.visibility = declaration.visibility;
+                if (!module.layouts.emplace(declaration.name, std::move(symbol)).second)
+                    throw std::runtime_error(sourcePath + ": duplicate package layout: " + declaration.name);
+            }
             for (const auto& declaration : parsed.classes) {
                 if (!module.classes.emplace(declaration.name,
                         module.prefix + declaration.name).second)
@@ -25145,6 +25280,12 @@ static aster_cn::Program cnResolvePackageImports(
                     if (!members.emplace(member.name, module.prefix + member.name).second)
                         throw std::runtime_error(sourcePath + ": duplicate package enumerator: " + member.name);
             }
+            for (const auto& declaration : parsed.aliases) {
+                if (!module.aliases.emplace(declaration.name,
+                        module.prefix + declaration.name).second)
+                    throw std::runtime_error(sourcePath + ": duplicate package type alias: " +
+                                             declaration.name);
+            }
             module.sources.push_back(std::move(parsed));
         }
         g_cnPackageFilesByModule[name] = packageFiles->second;
@@ -25188,6 +25329,9 @@ static aster_cn::Program cnResolvePackageImports(
             merged.enums.insert(merged.enums.end(), source.enums.begin(), source.enums.end());
             merged.methods.insert(merged.methods.end(), source.methods.begin(), source.methods.end());
             merged.globals.insert(merged.globals.end(), source.globals.begin(), source.globals.end());
+            merged.aliases.insert(merged.aliases.end(), source.aliases.begin(), source.aliases.end());
+            merged.layouts.insert(merged.layouts.end(), source.layouts.begin(), source.layouts.end());
+            merged.events.insert(merged.events.end(), source.events.begin(), source.events.end());
         }
     }
     cnRewriteImportedProgram(root, nullptr, modules, packageIndex.canonicalByName);
@@ -25198,6 +25342,9 @@ static aster_cn::Program cnResolvePackageImports(
     merged.enums.insert(merged.enums.end(), root.enums.begin(), root.enums.end());
     merged.methods.insert(merged.methods.end(), root.methods.begin(), root.methods.end());
     merged.globals.insert(merged.globals.end(), root.globals.begin(), root.globals.end());
+    merged.aliases.insert(merged.aliases.end(), root.aliases.begin(), root.aliases.end());
+    merged.layouts.insert(merged.layouts.end(), root.layouts.begin(), root.layouts.end());
+    merged.events.insert(merged.events.end(), root.events.begin(), root.events.end());
     return merged;
 }
 }  // namespace
