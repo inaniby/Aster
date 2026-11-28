@@ -1,0 +1,876 @@
+#!/bin/sh
+# tests/package-complete-checks.sh
+#
+# 包限定成员补全缺口（~/workspace/cold-compile/package-layouts-events-complete/ §1–§3 B 项）：
+# complete 的成员分支只认两类接收者（stdlib 模块名、本地类型名）；包名别名在
+# cmpResolveChain 第二步即判为 Unknown，随后落入“全部已知成员取并集”的回退，
+# 只出 5 行 stdlib struct 字段（data/len/count/cap/ents）；且 complete 的全部
+# 输入里根本没有包成员（包源文件从未被解析，包 manifest 从未被加载）。
+#
+# §3 修复（只动 src/aster.cpp，+346/−24）：CmpReceiver::Kind 加 Package，
+# cmpResolveChain 加 Package 分支（joined 全串先查 imports 表），
+# cmpCollectFile 加 onlyPublic 参数（包侧只收 public），新增 cmpLoadPackage
+# （cnIndexPackages 定位 + cmpParseText + cmpCollectFile，包 types 不进全局
+# types 表），成员装配加 Package 分支（按 isMemberType 位置过滤，source 为
+# "package"，空包出 0 行），DaemonState 加包缓存 + daemonRefreshPackages
+# （stat + 50 次全哈希 + projHash 清空，照搬 daemonRefreshParses）。
+#
+#   [C1] §1 回归 B1/B1b/B2/B4 值/类型两位置出包成员（text 与 json 逐行断言）；
+#        B3 本地对照与根别名/根结构体不变；B5-enflag 同款；无光标仍 143 行。
+#   [C2] 平铺 vs 安装：B1（平铺）与 B1b（安装）输出逐行一致。
+#   [C3] 可见性 B6a：隐藏方法/布局/全局/类型不出，公开成员出（含 doc）。
+#   [C4] 位置过滤：B1 类型位置只出 Num；B2 值位置出 Point/make/sum 不出 Pt；
+#        B4 两位置集合按 Q5 表。
+#   [C5] 规范名接收者 B6b：demo.math. 与 数学. 输出一致；未导入的包规范名
+#        回退 5 行。
+#   [C6] 空包 B6c：隐藏成员包与无声明包均为 0 行，不回退。
+#   [C7] 多包同名 B6d：限定词各出各的；同包两文件同名方法去重后只一行。
+#   [C8] partial 前缀 B6e：数学.a 只出 addOne。
+#   [C9] 别名冲突 B6f：同一别名指两包，后胜者；包声明别名作 @导入 参数可定位。
+#   [C10] 包源解析失败 B6g：包文件语法错回退 5 行（静默，不报诊断）。
+#   [C11] 其它分支不变：B3/B4-local/B5-en/无光标与基线二进制逐字节一致；
+#         B5-en/B6i 英文成员位置记为“回退与基线一致”（既存英文修补限制：
+#         光标修补截掉英文语句末的 `;` 致解析失败，见 §3.2）。
+#   [C12] daemon：常驻路径跑 C1 全部例，与冷路径逐字节一致；缓存命中 lookup
+#         分项写入日志；包内加公开方法后下一次补全即出现、恢复后即消失；
+#         daemon 起停干净（stop 后查 pid、仍活则 kill）。
+#   [C13] 回归（aliases/registry/diag/sema/complete/phase3 旧套件重跑）不在
+#         本套件内，由 §4 在套件外逐项跑并记录。
+#
+# Fixtures: 与 §1/§3 probes/B1/B1b/B2/B3/B4/B5-en/B6a–i 逐字节相同。
+# 签名按 §3.1 第 6 项更正后的规范拼写（pkg*Signature 渲染，类型取英文拼写，
+# 如 `加一(值: i32): i32`），不是 §2.11 示例的中文拼写。
+#
+# Binaries (all strict -Wall -Wextra -Wpedantic -Werror, 0 warnings):
+#   ASTER_BIN   binary under test (default $TMPD/aster-pc, rebuilt from
+#               src/aster.cpp unless PC_NO_REBUILD=1)
+#   COLD_BIN    cold-control binary (default $TMPD/aster-pc-base, rebuilt
+#               from `git show HEAD:src/aster.cpp`; point PC_COLD_BIN at a
+#               prebuilt baseline to skip the rebuild). The suite refuses
+#               to run if it hashes identically to ASTER_BIN.
+#
+# Override points (env vars): ASTER_BIN, PC_COLD_BIN, PC_NO_REBUILD=1.
+set -eu
+. tests/lib/tmpdir.sh
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+
+ASTER_BIN="${ASTER_BIN:-$TMPD/aster-pc}"
+COLD_BIN="${PC_COLD_BIN:-$TMPD/aster-pc-base}"
+W="$TMPD/pc-checks"
+rm -rf "$W"; mkdir -p "$W/cases" "$W/out" "$W/complete"
+PASS_N=0
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+ok() { PASS_N=$((PASS_N + 1)); printf '  %-44s %s\n' "$1" 'ok'; }
+sha_file() { sha256sum "$1" | cut -d' ' -f1; }
+run_logged() {
+    rl_rcfile=$1; rl_outfile=$2; rl_errfile=$3; rl_dir=$4; shift 4
+    rl_rc=0
+    (cd "$rl_dir" && "$@" > "$rl_outfile" 2> "$rl_errfile") || rl_rc=$?
+    echo "$rl_rc" > "$rl_rcfile"
+}
+
+echo "setup: strict rebuilds + source guards"
+if [ "${PC_NO_REBUILD:-0}" = 1 ]; then
+    [ -x "$ASTER_BIN" ] || fail "PC_NO_REBUILD=1 but ASTER_BIN is not executable: $ASTER_BIN"
+    printf '  %-44s %s\n' 'using prebuilt ASTER_BIN (PC_NO_REBUILD=1)' "$ASTER_BIN"
+else
+    ${CXX:-c++} -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror -o "$ASTER_BIN" src/aster.cpp
+    printf '  %-44s %s\n' 'strict rebuild (test binary)' 'ok'
+fi
+if [ -n "${PC_COLD_BIN:-}" ]; then
+    [ -x "$COLD_BIN" ] || fail "PC_COLD_BIN is not executable: $COLD_BIN"
+else
+    git show HEAD:src/aster.cpp > "$W/aster.cpp" || fail "could not read HEAD:src/aster.cpp for the cold binary"
+    ${CXX:-c++} -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror -I src -o "$COLD_BIN" "$W/aster.cpp"
+    printf '  %-44s %s\n' 'strict rebuild (cold binary, HEAD)' 'ok'
+fi
+[ "$(sha_file "$ASTER_BIN")" != "$(sha_file "$COLD_BIN")" ] || fail "ASTER_BIN hashes identically to COLD_BIN: no worktree change, suite would pass vacuously"
+printf '  %-44s %s\n' 'test binary md5' "$(md5sum "$ASTER_BIN" | cut -d' ' -f1)"
+printf '  %-44s %s\n' 'cold binary md5' "$(md5sum "$COLD_BIN" | cut -d' ' -f1)"
+for needle in 'enum class Kind { Unknown, Module, Type, Package }' 'cmpLoadPackage' 'daemonRefreshPackages' 'onlyPublic'; do
+    grep -qF -- "$needle" src/aster.cpp || fail "source guard missing: $needle"
+done
+ok 'source guards (Package Kind + cmpLoadPackage + daemonRefreshPackages + onlyPublic)'
+
+# A packed stdlib supplies the <package-dir> argument; the probe packages
+# are installed the pkg way (packages/<canonical>/manifest.json + source)
+# or flat (packages/*.ast), which is the layout complete resolves @导入
+# through. Cursor columns count Unicode code points.
+"$ASTER_BIN" pack --src-dir "$ROOT/stdlib" --out "$W/complete/pkg" > "$W/complete/pack.log" 2>&1 \
+    || fail "complete pack failed (see $W/complete/pack.log)"
+PKG="$W/complete/pkg"
+ok 'packed stdlib for complete'
+
+# run <tag> <bin> <format> <cursor> <file> [extra args...]: complete with
+# --stdin (stdin MUST be the file itself), cold path (--socket-dir points
+# at a nonexistent directory, so no daemon is involved).
+run() {
+    tag=$1; bin=$2; fmt=$3; cur=$4; file=$5; shift 5
+    rc=0
+    "$bin" complete --format "$fmt" --cursor "$cur" --stdin \
+        --socket-dir "$W/out/nodaemon-$tag" "$PKG" "$file" "$@" \
+        < "$file" > "$W/out/$tag.out" 2> "$W/out/$tag.err" || rc=$?
+    echo "$rc" > "$W/out/$tag.rc"
+    [ "$rc" = 0 ] || fail "run $tag: complete rc=$rc (see $W/out/$tag.err)"
+}
+check_exact() { # <tag> <expected-file> <label>
+    if cmp -s "$W/out/$1.out" "$2"; then ok "$3";
+    else echo "FAIL exact: $3"; echo "--- got ($1) ---"; cat "$W/out/$1.out"; echo "--- want ---"; cat "$2"; fail "exact mismatch: $3"; fi
+}
+check_contains() { # <tag> <needle> <label>
+    if grep -qF "$2" "$W/out/$1.out"; then ok "$3";
+    else echo "FAIL contains: $3 (missing [$2] in $1)"; cat "$W/out/$1.out"; fail "contains mismatch: $3"; fi
+}
+check_absent() { # <tag> <needle> <label>
+    if grep -qF "$2" "$W/out/$1.out"; then echo "FAIL absent: $3 (found [$2] in $1)"; cat "$W/out/$1.out"; fail "absent mismatch: $3";
+    else ok "$3"; fi
+}
+check_empty() { # <tag> <label>
+    if [ ! -s "$W/out/$1.out" ]; then ok "$2";
+    else echo "FAIL empty: $2"; cat "$W/out/$1.out"; fail "empty mismatch: $2"; fi
+}
+check_identical() { # <tag-a> <tag-b> <label>
+    if cmp -s "$W/out/$1.out" "$W/out/$2.out"; then ok "$3";
+    else echo "FAIL identical: $3"; echo "--- $1 ---"; cat "$W/out/$1.out"; echo "--- $2 ---"; cat "$W/out/$2.out"; fail "identical mismatch: $3"; fi
+}
+exp() { cat > "$W/out/exp-$1.txt"; }
+mkproj() { # <name>: case dir with aster.proj (complete finds the project
+    # by walking up from the file) + src/ + packages/.
+    mkdir -p "$W/cases/$1/src" "$W/cases/$1/packages"
+    cat > "$W/cases/$1/aster.proj" <<EOF
+name complete_probe_$1
+[language]
+default = "zh"
+allowed = ["zh", "en"]
+src/main.ast
+EOF
+}
+math_pkg() { # <file>: English demo.math package (Num + addOne).
+    cat > "$1" <<'SRC'
+// aster:language=en
+package demo.math;
+type Num = i32;
+fn addOne(value: Num): Num {
+return value + 1;
+}
+SRC
+}
+geo_pkg() { # <file>: English demo.geo package (Point/Pt/make/sum).
+    cat > "$1" <<'SRC'
+// aster:language=en
+package demo.geo;
+struct Point { x: i32, y: i32 }
+type Pt = Point;
+fn make(x: i32, y: i32): Pt {
+let p: Pt;
+p.x = x;
+p.y = y;
+return p;
+}
+fn sum(p: Pt): i32 {
+return p.x + p.y;
+}
+SRC
+}
+# install_pkg <casedir> <canonical> <srcfile>: pkg-style install of one
+# package file (manifest.json with a live sha256, exports empty).
+install_pkg() {
+    mkdir -p "$1/packages/$2"
+    cp "$3" "$1/packages/$2/$(basename "$3")"
+    sha=$(sha256sum "$1/packages/$2/$(basename "$3")" | cut -d' ' -f1)
+    cat > "$1/packages/$2/manifest.json" <<EOF
+{
+  "name": "$2",
+  "version": "0.1.0",
+  "files": [
+    {"path": "$(basename "$3")", "sha256": "$sha"}
+  ],
+  "exports": []
+}
+EOF
+}
+exp_five_rows() { # the pre-B Unknown fallback: five stdlib struct fields.
+    cat > "$W/out/exp-five-rows.txt" <<'EOF'
+data	field	data: ptr<u8>		member
+len	field	len: i64		member
+count	field	count: i32		member
+cap	field	cap: i32		member
+ents	field	ents: ptr		member
+EOF
+}
+exp_five_rows
+
+# ---------------------------------------------------------------------------
+# Fixtures B1/B1b/B2/B3/B4/B5-en.
+# ---------------------------------------------------------------------------
+mkproj b1
+math_pkg "$W/cases/b1/packages/math.ast"
+geo_pkg "$W/cases/b1/packages/geo.ast"
+cat > "$W/cases/b1/src/main.ast" <<'SRC'
+@导入("demo.math").别名("数学")
+@导入("demo.geo").别名("几何")
+方法 启动方法(): 整数
+返回 数学.
+结束 方法
+SRC
+cat > "$W/cases/b1/src/main-type.ast" <<'SRC'
+@导入("demo.math").别名("数学")
+@导入("demo.geo").别名("几何")
+方法 启动方法(): 整数
+变量 y: 数学.
+返回 0
+结束 方法
+SRC
+mkproj b1b
+math_pkg "$W/cases/b1b/packages/math.ast"
+geo_pkg "$W/cases/b1b/packages/geo.ast"
+install_pkg "$W/cases/b1b" demo.math "$W/cases/b1b/packages/math.ast"
+install_pkg "$W/cases/b1b" demo.geo "$W/cases/b1b/packages/geo.ast"
+rm "$W/cases/b1b/packages/math.ast" "$W/cases/b1b/packages/geo.ast"
+cp "$W/cases/b1/src/main.ast" "$W/cases/b1b/src/main.ast"
+mkproj b2
+math_pkg "$W/cases/b2/packages/math.ast"
+geo_pkg "$W/cases/b2/packages/geo.ast"
+install_pkg "$W/cases/b2" demo.math "$W/cases/b2/packages/math.ast"
+install_pkg "$W/cases/b2" demo.geo "$W/cases/b2/packages/geo.ast"
+rm "$W/cases/b2/packages/math.ast" "$W/cases/b2/packages/geo.ast"
+cat > "$W/cases/b2/src/main.ast" <<'SRC'
+@导入("demo.math").别名("数学")
+@导入("demo.geo").别名("几何")
+方法 启动方法(): 整数
+变量 y: 几何.
+返回 0
+结束 方法
+SRC
+cat > "$W/cases/b2/src/main-value.ast" <<'SRC'
+@导入("demo.math").别名("数学")
+@导入("demo.geo").别名("几何")
+方法 启动方法(): 整数
+返回 几何.
+结束 方法
+SRC
+mkproj b3
+cat > "$W/cases/b3/src/main.ast" <<'SRC'
+类型 用户编号 = 整数
+结构 点
+x: 整数
+y: 整数
+结束 结构
+方法 启动方法(): 整数
+变量 a: 用户
+变量 b: 点
+返回 0
+结束 方法
+SRC
+cat > "$W/cases/b3/src/local.ast" <<'SRC'
+结构 点
+x: 整数
+y: 整数
+结束 结构
+方法 启动方法(): 整数
+变量 p: 点
+返回 p.
+结束 方法
+SRC
+mkproj b4
+cat > "$W/cases/b4/packages/ui.ast" <<'SRC'
+包名 demo.ui
+结构 应用
+计数: 整数
+页: 整数
+语言: 整数
+提醒: 整数
+推广: 整数
+滑杆: 整数
+选择打开: 整数
+结束 结构
+变量 g_app: 应用 = 应用 { 0, 0, 0, 1, 0, 500, 0 }
+外部("aui_column") 方法 列(键: 整数): 整数
+外部("aui_button") 方法 按钮(键: 整数, 文本: 指针, 回调: 方法(指针): 整数, 用户: 指针): 整数
+外部("aui_end") 方法 结束节点(): 整数
+外部("aui_invalidate") 方法 刷新(): 整数
+方法 加一(值: 整数): 整数
+返回 值 + 1
+结束 方法
+事件 增加:被单击() {
+    刷新()
+}
+布局 页一(s: 指针<应用>, 用户: 指针): 视图 {
+    列 主列 {
+        按钮 增加, 指针("加")
+    }
+}
+SRC
+install_pkg "$W/cases/b4" demo.ui "$W/cases/b4/packages/ui.ast"
+rm "$W/cases/b4/packages/ui.ast"
+cat > "$W/cases/b4/src/main.ast" <<'SRC'
+@导入("demo.ui").别名("界面")
+方法 启动方法(): 整数
+返回 界面.
+结束 方法
+SRC
+cat > "$W/cases/b4/src/main-type.ast" <<'SRC'
+@导入("demo.ui").别名("界面")
+方法 启动方法(): 整数
+变量 y: 界面.
+返回 0
+结束 方法
+SRC
+cat > "$W/cases/b4/src/local.ast" <<'SRC'
+结构 应用
+计数: 整数
+结束 结构
+变量 g_app: 应用 = 应用 { 0 }
+外部("aui_column") 方法 列(键: 整数): 整数
+外部("aui_end") 方法 结束节点(): 整数
+布局 页一(s: 指针<应用>, 用户: 指针): 视图 {
+    列 主列 {
+    }
+}
+方法 启动方法(): 整数
+返回 页一.
+结束 方法
+SRC
+mkproj b5en
+math_pkg "$W/cases/b5en/packages/math.ast"
+cat > "$W/cases/b5en/aster.proj" <<'SRC'
+name complete_probe_en
+[language]
+default = "en"
+allowed = ["zh", "en"]
+src/main.ast
+SRC
+cat > "$W/cases/b5en/src/main.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+fn main(): i32 { return Math.; }
+SRC
+
+# ---------------------------------------------------------------------------
+# [C1] §1 regression + [C2] flat vs installed + [C4] position filtering.
+# ---------------------------------------------------------------------------
+echo '[C1] package-qualified completion, value and type positions'
+run b1-math-v "$ASTER_BIN" text 4:7 "$W/cases/b1/src/main.ast"
+run b1-math-t "$ASTER_BIN" text 4:10 "$W/cases/b1/src/main-type.ast"
+run b1b-math-v "$ASTER_BIN" text 4:7 "$W/cases/b1b/src/main.ast"
+run b2-geo-t "$ASTER_BIN" text 4:10 "$W/cases/b2/src/main.ast"
+run b2-geo-v "$ASTER_BIN" text 4:7 "$W/cases/b2/src/main-value.ast"
+run b4-ui-v "$ASTER_BIN" text 3:7 "$W/cases/b4/src/main.ast"
+run b4-ui-t "$ASTER_BIN" text 3:10 "$W/cases/b4/src/main-type.ast"
+run b1-math-v-json "$ASTER_BIN" json 4:7 "$W/cases/b1/src/main.ast"
+run b2-geo-t-json "$ASTER_BIN" json 4:10 "$W/cases/b2/src/main.ast"
+exp b1-math-v <<'EOF'
+addOne	function	addOne(value: Num): Num		package
+EOF
+exp b1-math-t <<'EOF'
+Num	type	type Num = i32		package
+EOF
+exp b2-geo-t <<'EOF'
+Point	struct	struct Point { x: i32, y: i32 }		package
+Pt	type	type Pt = Point		package
+EOF
+exp b2-geo-v <<'EOF'
+Point	struct	struct Point { x: i32, y: i32 }		package
+make	function	make(x: i32, y: i32): Pt		package
+sum	function	sum(p: Pt): i32		package
+EOF
+exp b4-ui-v <<'EOF'
+应用	struct	struct 应用 { 计数: i32, 页: i32, 语言: i32, 提醒: i32, 推广: i32, 滑杆: i32, 选择打开: i32 }		package
+列	function	列(键: i32): i32		package
+按钮	function	按钮(键: i32, 文本: ptr, 回调: fn(ptr):i32, 用户: ptr): i32		package
+结束节点	function	结束节点(): i32		package
+刷新	function	刷新(): i32		package
+加一	function	加一(值: i32): i32		package
+页一	layout	页一(s: ptr<应用>, 用户: ptr): 视图		package
+g_app	global	let g_app: 应用		package
+EOF
+exp b4-ui-t <<'EOF'
+应用	struct	struct 应用 { 计数: i32, 页: i32, 语言: i32, 提醒: i32, 推广: i32, 滑杆: i32, 选择打开: i32 }		package
+EOF
+check_exact b1-math-v "$W/out/exp-b1-math-v.txt" 'C1 B1 value: addOne only'
+check_exact b1-math-t "$W/out/exp-b1-math-t.txt" 'C1/C4 B1 type: Num only, no addOne'
+check_exact b1b-math-v "$W/out/exp-b1-math-v.txt" 'C1/C2 B1b installed == B1 flat'
+check_exact b2-geo-t "$W/out/exp-b2-geo-t.txt" 'C1 B2 type: Point + Pt'
+check_exact b2-geo-v "$W/out/exp-b2-geo-v.txt" 'C1/C4 B2 value: Point + make + sum, no Pt'
+check_exact b4-ui-v "$W/out/exp-b4-ui-v.txt" 'C1 B4 value: full member set incl layout'
+check_exact b4-ui-t "$W/out/exp-b4-ui-t.txt" 'C1/C4 B4 type: 应用 only'
+check_contains b1-math-v-json '"name": "addOne"' 'C1 B1 json addOne'
+check_contains b1-math-v-json '"package": "demo.math"' 'C1 B1 json package'
+check_contains b1-math-v-json '"source": "package"' 'C1 B1 json source'
+check_contains b2-geo-t-json '"name": "Point"' 'C1 B2 json Point'
+check_contains b2-geo-t-json '"name": "Pt"' 'C1 B2 json Pt'
+check_absent b2-geo-t-json 'addOne' 'C1/C4 B2 json type position has no addOne'
+check_absent b1-math-t 'addOne' 'C4 B1 type position has no addOne'
+check_absent b2-geo-v '	Pt	' 'C4 B2 value position has no Pt'
+
+run b3-root-alias "$ASTER_BIN" text 7:9 "$W/cases/b3/src/main.ast"
+run b3-root-struct "$ASTER_BIN" text 8:9 "$W/cases/b3/src/main.ast"
+run b3-local-p "$ASTER_BIN" text 7:6 "$W/cases/b3/src/local.ast"
+run b4-local-layout "$ASTER_BIN" text 12:7 "$W/cases/b4/src/local.ast"
+run b5-enflag "$ASTER_BIN" text 4:7 "$W/cases/b1/src/main.ast" --language en
+run b3-root-alias-b1 "$COLD_BIN" text 7:9 "$W/cases/b3/src/main.ast"
+run b3-root-struct-b1 "$COLD_BIN" text 8:9 "$W/cases/b3/src/main.ast"
+run b3-local-p-b1 "$COLD_BIN" text 7:6 "$W/cases/b3/src/local.ast"
+run b4-local-layout-b1 "$COLD_BIN" text 12:7 "$W/cases/b4/src/local.ast"
+check_identical b3-root-alias b3-root-alias-b1 'C1/C11 B3 root alias unchanged'
+check_identical b3-root-struct b3-root-struct-b1 'C1/C11 B3 root struct unchanged'
+check_identical b3-local-p b3-local-p-b1 'C1/C11 B3 local p. unchanged'
+check_identical b4-local-layout b4-local-layout-b1 'C1/C11 B4 local layout unchanged'
+check_exact b5-enflag "$W/out/exp-b1-math-v.txt" 'C1 B5-enflag addOne'
+rc=0
+"$ASTER_BIN" complete --format text --socket-dir "$W/out/nodaemon-nocursor" "$PKG" "$W/cases/b1/src/main.ast" \
+    > "$W/out/b5-nocursor.out" 2> "$W/out/b5-nocursor.err" || rc=$?
+[ "$rc" = 0 ] || fail "nocursor rc=$rc (see $W/out/b5-nocursor.err)"
+rc=0
+"$COLD_BIN" complete --format text --socket-dir "$W/out/nodaemon-nocursor-b1" "$PKG" "$W/cases/b1/src/main.ast" \
+    > "$W/out/b5-nocursor-b1.out" 2> "$W/out/b5-nocursor-b1.err" || rc=$?
+[ "$rc" = 0 ] || fail "nocursor baseline rc=$rc (see $W/out/b5-nocursor-b1.err)"
+check_identical b5-nocursor b5-nocursor-b1 'C1/C11 nocursor still 143 lines'
+[ "$(wc -l < "$W/out/b5-nocursor.out")" = 143 ] || fail "nocursor: $(wc -l < "$W/out/b5-nocursor.out") lines, expected 143"
+ok 'C1 nocursor lists exactly 143 stdlib rows'
+
+# ---------------------------------------------------------------------------
+# Fixtures B6a–i + [C3]–[C10].
+# ---------------------------------------------------------------------------
+mkproj b6a
+cat > "$W/cases/b6a/packages/vis.ast" <<'SRC'
+// aster:language=en
+package demo.vis;
+/** A public number. */
+type Pub = i32;
+struct PubRec { v: i32 }
+@private
+struct HidRec { v: i32 }
+/** Adds nothing, documents the function. */
+fn pubFn(x: Pub): Pub {
+return x;
+}
+@private
+fn hidFn(x: Pub): Pub {
+return x;
+}
+let pubVal: Pub = 1;
+@private
+let hidVal: Pub = 2;
+SRC
+cat > "$W/cases/b6a/src/main.ast" <<'SRC'
+@导入("demo.vis").别名("可见")
+方法 启动方法(): 整数
+返回 可见.
+结束 方法
+SRC
+cat > "$W/cases/b6a/src/main-type.ast" <<'SRC'
+@导入("demo.vis").别名("可见")
+方法 启动方法(): 整数
+变量 y: 可见.
+返回 0
+结束 方法
+SRC
+
+mkproj b6b
+math_pkg "$W/cases/b6b/packages/math.ast"
+geo_pkg "$W/cases/b6b/packages/geo.ast"
+cat > "$W/cases/b6b/src/main.ast" <<'SRC'
+@导入("demo.math").别名("数学")
+方法 启动方法(): 整数
+返回 demo.math.
+结束 方法
+SRC
+cat > "$W/cases/b6b/src/main-unimported.ast" <<'SRC'
+@导入("demo.math").别名("数学")
+方法 启动方法(): 整数
+返回 demo.geo.
+结束 方法
+SRC
+
+mkproj b6c
+cat > "$W/cases/b6c/packages/empty.ast" <<'SRC'
+// aster:language=en
+package demo.empty;
+@private
+fn hidFn(x: i32): i32 {
+return x;
+}
+@private
+struct HidRec { v: i32 }
+SRC
+cat > "$W/cases/b6c/packages/void.ast" <<'SRC'
+// aster:language=en
+package demo.void;
+SRC
+cat > "$W/cases/b6c/src/main.ast" <<'SRC'
+@导入("demo.empty").别名("空包")
+方法 启动方法(): 整数
+返回 空包.
+结束 方法
+SRC
+cat > "$W/cases/b6c/src/main-type.ast" <<'SRC'
+@导入("demo.empty").别名("空包")
+方法 启动方法(): 整数
+变量 y: 空包.
+返回 0
+结束 方法
+SRC
+cat > "$W/cases/b6c/src/main-void.ast" <<'SRC'
+@导入("demo.void").别名("虚包")
+方法 启动方法(): 整数
+返回 虚包.
+结束 方法
+SRC
+
+mkproj b6d
+cat > "$W/cases/b6d/packages/a1.ast" <<'SRC'
+// aster:language=en
+package demo.a;
+fn same(v: i32): i32 {
+return v;
+}
+fn onlyA(v: i32): i32 {
+return v;
+}
+SRC
+cat > "$W/cases/b6d/packages/a2.ast" <<'SRC'
+// aster:language=en
+package demo.a;
+fn same(v: i32): i32 {
+return v + 1;
+}
+SRC
+cat > "$W/cases/b6d/packages/b.ast" <<'SRC'
+// aster:language=en
+package demo.b;
+fn same(v: i32, w: i32): i32 {
+return v + w;
+}
+SRC
+cat > "$W/cases/b6d/src/main.ast" <<'SRC'
+@导入("demo.a").别名("甲")
+@导入("demo.b").别名("乙")
+方法 启动方法(): 整数
+返回 甲.
+结束 方法
+SRC
+cat > "$W/cases/b6d/src/main-b.ast" <<'SRC'
+@导入("demo.a").别名("甲")
+@导入("demo.b").别名("乙")
+方法 启动方法(): 整数
+返回 乙.
+结束 方法
+SRC
+
+mkproj b6e
+math_pkg "$W/cases/b6e/packages/math.ast"
+geo_pkg "$W/cases/b6e/packages/geo.ast"
+cat > "$W/cases/b6e/src/main.ast" <<'SRC'
+@导入("demo.math").别名("数学")
+@导入("demo.geo").别名("几何")
+方法 启动方法(): 整数
+返回 数学.a
+结束 方法
+SRC
+
+mkproj b6f
+math_pkg "$W/cases/b6f/packages/math.ast"
+cat > "$W/cases/b6f/packages/geo.ast" <<'SRC'
+// aster:language=en
+package demo.geo = geo2;
+struct Point { x: i32, y: i32 }
+type Pt = Point;
+fn make(x: i32, y: i32): Pt {
+let p: Pt;
+p.x = x;
+p.y = y;
+return p;
+}
+fn sum(p: Pt): i32 {
+return p.x + p.y;
+}
+SRC
+cat > "$W/cases/b6f/src/main.ast" <<'SRC'
+@导入("demo.math").别名("数学")
+@导入("demo.geo").别名("数学")
+方法 启动方法(): 整数
+返回 数学.
+结束 方法
+SRC
+cat > "$W/cases/b6f/src/main-alias.ast" <<'SRC'
+@导入("geo2").别名("几何二")
+方法 启动方法(): 整数
+返回 几何二.
+结束 方法
+SRC
+
+mkproj b6g
+cat > "$W/cases/b6g/packages/bad.ast" <<'SRC'
+// aster:language=en
+package demo.bad;
+fn broken( {
+return 1;
+}
+SRC
+cat > "$W/cases/b6g/src/main.ast" <<'SRC'
+@导入("demo.bad").别名("坏")
+方法 启动方法(): 整数
+返回 坏.
+结束 方法
+SRC
+
+mkproj b6h
+cat > "$W/cases/b6h/packages/ui2.ast" <<'SRC'
+包名 demo.ui2
+结构 应用
+计数: 整数
+结束 结构
+方法 公开方法(值: 整数): 整数
+返回 值 + 1
+结束 方法
+@隐藏
+方法 隐藏方法(值: 整数): 整数
+返回 值 + 1
+结束 方法
+布局 公开页(s: 指针<应用>, 用户: 指针): 视图 {
+    列 主列 {
+        按钮 增加, 指针("加")
+    }
+}
+@隐藏
+布局 隐藏页(s: 指针<应用>, 用户: 指针): 视图 {
+    列 主列 {
+        按钮 增加, 指针("加")
+    }
+}
+SRC
+cat > "$W/cases/b6h/src/main.ast" <<'SRC'
+@导入("demo.ui2").别名("界面二")
+方法 启动方法(): 整数
+返回 界面二.
+结束 方法
+SRC
+
+mkproj b6i
+math_pkg "$W/cases/b6i/packages/math.ast"
+cat > "$W/cases/b6i/aster.proj" <<'SRC'
+name complete_probe_en
+[language]
+default = "en"
+allowed = ["zh", "en"]
+src/main.ast
+SRC
+cat > "$W/cases/b6i/src/main.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+fn main(): i32 {
+return Math.
+}
+SRC
+cat > "$W/cases/b6i/src/main-type.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+fn main(): i32 {
+let y: Math.
+return 0;
+}
+SRC
+
+echo '[C3] visibility: hidden members never offered'
+run b6a-vis-v "$ASTER_BIN" text 3:7 "$W/cases/b6a/src/main.ast"
+run b6a-vis-t "$ASTER_BIN" text 3:10 "$W/cases/b6a/src/main-type.ast"
+exp b6a-vis-v <<'EOF'
+PubRec	struct	struct PubRec { v: i32 }		package
+pubFn	function	pubFn(x: Pub): Pub	Adds nothing, documents the function.	package
+pubVal	global	let pubVal: Pub		package
+EOF
+exp b6a-vis-t <<'EOF'
+PubRec	struct	struct PubRec { v: i32 }		package
+Pub	type	type Pub = i32	A public number.	package
+EOF
+check_exact b6a-vis-v "$W/out/exp-b6a-vis-v.txt" 'C3 B6a value public only + doc'
+check_exact b6a-vis-t "$W/out/exp-b6a-vis-t.txt" 'C3 B6a type public only + doc'
+check_absent b6a-vis-v 'hidFn' 'C3 B6a hidden fn absent'
+check_absent b6a-vis-v 'HidRec' 'C3 B6a hidden struct absent'
+check_absent b6a-vis-v 'hidVal' 'C3 B6a hidden global absent'
+
+echo '[C5] canonical-name receiver'
+run b6b-canon-v "$ASTER_BIN" text 3:14 "$W/cases/b6b/src/main.ast"
+run b6b-unimp-v "$ASTER_BIN" text 3:14 "$W/cases/b6b/src/main-unimported.ast"
+check_exact b6b-canon-v "$W/out/exp-b1-math-v.txt" 'C5 B6b demo.math. == 数学.'
+check_exact b6b-unimp-v "$W/out/exp-five-rows.txt" 'C5 B6b unimported demo.geo. falls back to 5 rows'
+
+echo '[C6] empty package: 0 rows, no fallback'
+run b6c-empty-v "$ASTER_BIN" text 3:6 "$W/cases/b6c/src/main.ast"
+run b6c-empty-t "$ASTER_BIN" text 3:10 "$W/cases/b6c/src/main-type.ast"
+run b6c-void-v "$ASTER_BIN" text 3:6 "$W/cases/b6c/src/main-void.ast"
+check_empty b6c-empty-v 'C6 B6c hidden-only package value 0 rows'
+check_empty b6c-empty-t 'C6 B6c hidden-only package type 0 rows'
+check_empty b6c-void-v 'C6 B6c declaration-free package 0 rows'
+
+echo '[C7] same member name in two packages'
+run b6d-a-v "$ASTER_BIN" text 4:6 "$W/cases/b6d/src/main.ast"
+run b6d-b-v "$ASTER_BIN" text 4:6 "$W/cases/b6d/src/main-b.ast"
+exp b6d-a-v <<'EOF'
+same	function	same(v: i32): i32		package
+onlyA	function	onlyA(v: i32): i32		package
+EOF
+exp b6d-b-v <<'EOF'
+same	function	same(v: i32, w: i32): i32		package
+EOF
+check_exact b6d-a-v "$W/out/exp-b6d-a-v.txt" 'C7 B6d 甲 same deduped to one row + onlyA'
+check_exact b6d-b-v "$W/out/exp-b6d-b-v.txt" 'C7 B6d 乙 same(v,w)'
+
+echo '[C8] partial prefix'
+run b6e-partial "$ASTER_BIN" text 4:8 "$W/cases/b6e/src/main.ast"
+check_exact b6e-partial "$W/out/exp-b1-math-v.txt" 'C8 B6e 数学.a only addOne'
+
+echo '[C9] alias conflicts'
+run b6f-conflict "$ASTER_BIN" text 4:7 "$W/cases/b6f/src/main.ast"
+run b6f-pkgalias "$ASTER_BIN" text 3:8 "$W/cases/b6f/src/main-alias.ast"
+check_exact b6f-conflict "$W/out/exp-b2-geo-v.txt" 'C9 B6f second alias wins (geo members)'
+check_exact b6f-pkgalias "$W/out/exp-b2-geo-v.txt" 'C9 B6f package-declared alias geo2 locates demo.geo'
+
+echo '[C10] unparsable package falls back silently'
+run b6g-bad-v "$ASTER_BIN" text 3:6 "$W/cases/b6g/src/main.ast"
+check_exact b6g-bad-v "$W/out/exp-five-rows.txt" 'C10 B6g unparsable package falls back to 5 rows'
+
+echo '[C3b] hidden layout'
+run b6h-ui2-v "$ASTER_BIN" text 3:8 "$W/cases/b6h/src/main.ast"
+exp b6h-ui2-v <<'EOF'
+应用	struct	struct 应用 { 计数: i32 }		package
+公开方法	function	公开方法(值: i32): i32		package
+公开页	layout	公开页(s: ptr<应用>, 用户: ptr): 视图		package
+EOF
+check_exact b6h-ui2-v "$W/out/exp-b6h-ui2-v.txt" 'C3 B6h hidden layout/method absent, public layout shown'
+check_absent b6h-ui2-v '隐藏方法' 'C3 B6h hidden method absent'
+check_absent b6h-ui2-v '隐藏页' 'C3 B6h hidden layout absent'
+
+echo '[C11] English member positions fall back like the baseline'
+run b5-en "$ASTER_BIN" text 3:30 "$W/cases/b5en/src/main.ast"
+run b5-en-b1 "$COLD_BIN" text 3:30 "$W/cases/b5en/src/main.ast"
+run b6i-en-v "$ASTER_BIN" text 4:13 "$W/cases/b6i/src/main.ast"
+run b6i-en-t "$ASTER_BIN" text 4:13 "$W/cases/b6i/src/main-type.ast"
+run b6i-en-v-b1 "$COLD_BIN" text 4:13 "$W/cases/b6i/src/main.ast"
+run b6i-en-t-b1 "$COLD_BIN" text 4:13 "$W/cases/b6i/src/main-type.ast"
+check_identical b5-en b5-en-b1 'C11 B5-en one-liner still falls back (5 rows)'
+check_identical b6i-en-v b6i-en-v-b1 'C11 B6i en value falls back like baseline'
+check_identical b6i-en-t b6i-en-t-b1 'C11 B6i en type falls back like baseline'
+check_exact b5-en "$W/out/exp-five-rows.txt" 'C11 B5-en fallback is the 5-row union'
+
+# ---------------------------------------------------------------------------
+# [C12] daemon: cold == daemon, cache hit lookup, refresh, clean stop.
+# Each §1 project is copied to $W/daemon-<name> and served from there so
+# the probe fixtures stay clean. The on-disk probe files bake the cursor
+# dot in (`返回 数学.`), which does not parse — the daemon reads project
+# sources from disk, so its refresh would fail and every request would
+# cold-fall-back. Sanitize the copy's disk files to a parseable form (the
+# real editor state: disk = last saved, stdin = unsaved cursor text);
+# stdin below still carries the original dotted text.
+# ---------------------------------------------------------------------------
+echo '[C12] daemon: cold == daemon, cache hit, refresh, clean stop'
+DM="$W/daemon"
+mkdir -p "$DM"
+stop_all() {
+    for p in b1 b1b b2 b3 b4 b5en; do
+        "$ASTER_BIN" serve stop --project "$DM/daemon-$p" > /dev/null 2>&1 || true
+    done
+}
+trap stop_all EXIT
+serve_case() {
+    name=$1
+    rm -rf "$DM/daemon-$name"
+    cp -r "$W/cases/$name" "$DM/daemon-$name"
+    sed -i -e 's/返回 数学\./返回 0/' -e 's/返回 几何\./返回 0/' \
+           -e 's/返回 界面\./返回 0/' \
+           -e 's/变量 y: 数学\./变量 y: 整数/' -e 's/变量 y: 几何\./变量 y: 整数/' \
+           -e 's/变量 y: 界面\./变量 y: 整数/' -e 's/return Math\.;/return 0;/' \
+           "$DM/daemon-$name/src/"*.ast
+    setsid "$ASTER_BIN" serve --project "$DM/daemon-$name" \
+        --socket-dir "$DM/daemon-$name/build/.cache" --detached \
+        > "$DM/serve-$name.log" 2>&1 < /dev/null &
+    sleep 2
+    "$ASTER_BIN" serve status --project "$DM/daemon-$name" > /dev/null \
+        || fail "daemon did not come up: $name"
+    ok "daemon up: $name"
+}
+cmp_case() {
+    tag=$1; proj=$2; fmt=$3; cur=$4; rel=$5; shift 5
+    file="$DM/daemon-$proj/$rel"
+    orig="$W/cases/$proj/$rel"
+    rc=0
+    "$ASTER_BIN" complete --format "$fmt" --cursor "$cur" --stdin \
+        "$PKG" "$file" "$@" < "$orig" > "$W/out/$tag.daemon.out" 2> "$W/out/$tag.daemon.err" || rc=$?
+    [ "$rc" = 0 ] || fail "daemon complete $tag rc=$rc (see $W/out/$tag.daemon.err)"
+    rc=0
+    "$ASTER_BIN" complete --format "$fmt" --cursor "$cur" --stdin \
+        --socket-dir "$W/out/nodaemon-d-$tag" "$PKG" "$file" "$@" \
+        < "$orig" > "$W/out/$tag.cold.out" 2> "$W/out/$tag.cold.err" || rc=$?
+    [ "$rc" = 0 ] || fail "cold complete $tag rc=$rc (see $W/out/$tag.cold.err)"
+    if cmp -s "$W/out/$tag.daemon.out" "$W/out/$tag.cold.out"; then ok "cold==daemon: $tag";
+    else echo "FAIL cold!=daemon: $tag"; echo "--- daemon ---"; cat "$W/out/$tag.daemon.out"; echo "--- cold ---"; cat "$W/out/$tag.cold.out"; fail "cold!=daemon: $tag"; fi
+}
+serve_case b1
+cmp_case b1-math-v b1 text 4:7 src/main.ast
+cmp_case b1-math-t b1 text 4:10 src/main-type.ast
+cmp_case b1-math-v2 b1 text 4:7 src/main.ast
+cmp_case b1-math-v-json b1 json 4:7 src/main.ast
+# Cache invalidation: add a public fn to the package, complete again —
+# the new member must appear without restarting the daemon.
+printf '\nfn addTwo(value: Num): Num {\nreturn value + 2;\n}\n' >> "$DM/daemon-b1/packages/math.ast"
+sleep 1
+cmp_case b1-math-v-after-edit b1 text 4:7 src/main.ast
+grep -q 'addTwo' "$W/out/b1-math-v-after-edit.daemon.out" || fail 'cache refresh: addTwo missing after package edit'
+ok 'cache refresh: addTwo appears after package edit'
+# Restore the package file, complete again — addTwo must disappear.
+cp "$W/cases/b1/packages/math.ast" "$DM/daemon-b1/packages/math.ast"
+sleep 1
+cmp_case b1-math-v-after-restore b1 text 4:7 src/main.ast
+if grep -q 'addTwo' "$W/out/b1-math-v-after-restore.daemon.out"; then fail 'cache refresh: addTwo still present after restore'; fi
+ok 'cache refresh: addTwo gone after restore'
+
+serve_case b1b
+cmp_case b1b-math-v b1b text 4:7 src/main.ast
+serve_case b2
+cmp_case b2-geo-t b2 text 4:10 src/main.ast
+cmp_case b2-geo-v b2 text 4:7 src/main-value.ast
+serve_case b3
+cmp_case b3-root-alias b3 text 7:9 src/main.ast
+cmp_case b3-local-p b3 text 7:6 src/local.ast
+serve_case b4
+cmp_case b4-ui-v b4 text 3:7 src/main.ast
+cmp_case b4-ui-t b4 text 3:10 src/main-type.ast
+serve_case b5en
+cmp_case b5-en b5en text 3:30 src/main.ast
+if grep -l 'refresh failed' "$DM"/serve-*.log > /dev/null 2>&1; then
+    grep -H 'refresh failed' "$DM"/serve-*.log; fail 'daemon refresh failed somewhere'
+fi
+ok 'no daemon refresh failures'
+# Cache-hit lookup timings, written to the suite log: first request for a
+# package pays the load, later ones are one map lookup + assembly.
+grep -h 'complete: .* lookup ' "$DM"/serve-*.log | sed 's/^.*complete: //' > "$W/daemon-lookup.log"
+[ -s "$W/daemon-lookup.log" ] || fail 'no complete: lookup lines in serve logs'
+ok 'daemon lookup timings logged'
+first_lookup=$(grep 'complete: .* lookup ' "$DM/serve-b1.log" | head -1 | sed 's/.*lookup \([0-9]*\) us.*/\1/')
+second_lookup=$(grep 'complete: .* lookup ' "$DM/serve-b1.log" | sed -n '3p' | sed 's/.*lookup \([0-9]*\) us.*/\1/')
+[ -n "$first_lookup" ] && [ -n "$second_lookup" ] || fail "could not parse lookupUs from serve-b1.log (first=$first_lookup second=$second_lookup)"
+[ "$second_lookup" -lt "$first_lookup" ] || fail "cache hit lookup ($second_lookup us) not below first load ($first_lookup us)"
+ok "daemon cache hit: lookup $second_lookup us < first load $first_lookup us"
+# Clean stop: stop every daemon, then check no serve process survives.
+stop_all
+trap - EXIT
+sleep 1
+ps -ef | grep -F "$ASTER_BIN serve" | grep -v grep > "$W/daemon-ps-after-stop.log" || true
+if [ -s "$W/daemon-ps-after-stop.log" ]; then
+    cat "$W/daemon-ps-after-stop.log"
+    pkill -f "$ASTER_BIN serve" || true
+    fail 'daemon processes survived serve stop (killed above)'
+fi
+ok 'daemons stopped cleanly (ps shows no residue)'
+for p in b1 b1b b2 b3 b4 b5en; do
+    if "$ASTER_BIN" serve status --project "$DM/daemon-$p" > /dev/null 2>&1; then
+        fail "daemon still answers status after stop: $p"
+    fi
+done
+ok 'serve status fails for every stopped daemon'
+
+echo "PASS: package-complete-checks: $PASS_N cases"

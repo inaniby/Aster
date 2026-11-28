@@ -34285,6 +34285,28 @@ struct CmpFileData {
     // in cmpCompleteWithCursor).
     std::vector<std::pair<std::string, std::string>> globalTypes;
 };
+// One package source file's fingerprint for the daemon package cache:
+// the canonical path plus the content hash. Size+mtime ride along so
+// the refresh can skip the hash when nothing moved, mirroring
+// DaemonFileMeta; the hash is the authority, the stat is only a fast
+// path (a moved file whose hash still matches keeps its cache entry).
+struct CmpPkgFile {
+    std::string path;  // canonical path
+    std::string sha256;
+    uint64_t size = 0;
+    int64_t mtimeSec = 0, mtimeNsec = 0;
+};
+// Daemon-side cache for package completion data (DESIGN.md §2.7): the
+// collected public members per canonical package name, plus the source
+// files' fingerprints for invalidation. The cold path passes no cache
+// and loads fresh on every request; the daemon passes its own cache,
+// which cmpCompleteWithCursor fills on a miss (cache-aside write-back —
+// the refresh below only revalidates entries, nothing else populates
+// them, so a read-only pointer could never fill the cache).
+struct CmpPkgCache {
+    std::map<std::string, CmpFileData> data;  // canonical -> public members
+    std::map<std::string, std::vector<CmpPkgFile>> files;  // canonical -> fingerprints
+};
 
 static bool cmpIsIdentByte(unsigned char c) {
     return c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
@@ -34413,10 +34435,21 @@ static void cmpStructFieldsFromSignature(const std::string& sig,
     }
 }
 static void cmpCollectFile(const aster_cn::Program& prog, const std::string& sourceLabel,
-                           CmpFileData& data) {
+                           CmpFileData& data, bool onlyPublic = false,
+                           const std::map<unsigned, PkgDocText>* docs = nullptr,
+                           const std::vector<std::string>* docLines = nullptr) {
     data.parsed = true;
+    // Package-side doc comments (pkgExtractDocComments / pkgDocForDecl,
+    // same extraction as pkgCollectExports). Null on the file/project
+    // paths, which never carried docs; only the package loader passes
+    // them, so existing callers are byte-identical.
+    auto docFor = [&](unsigned line) {
+        if (!docs || !docLines) return PkgDocText{};
+        return pkgDocForDecl(*docs, *docLines, line);
+    };
     auto addType = [&](const std::string& name, const std::string& kind,
-                       const std::string& sig, std::vector<CmpCandidate> members) {
+                       const std::string& sig, std::vector<CmpCandidate> members,
+                       const PkgDocText& doc = PkgDocText{}) {
         if (name.empty() || data.types.count(name)) return;
         CmpTypeInfo info;
         info.name = name;
@@ -34425,23 +34458,28 @@ static void cmpCollectFile(const aster_cn::Program& prog, const std::string& sou
         info.members = std::move(members);
         data.types[name] = std::move(info);
         data.topLevel.push_back(
-            CmpCandidate{name, "", kind, sig, "", "", "", sourceLabel});
+            CmpCandidate{name, "", kind, sig, "", doc.zh, doc.en, sourceLabel});
     };
     for (const auto& s : prog.structures) {
+        if (onlyPublic && s.visibility != "public") continue;
         std::vector<CmpCandidate> members;
         for (const auto& f : s.fields)
             members.push_back(CmpCandidate{f.name, "", "field", cmpFieldSignature(f),
                                            "", "", "", sourceLabel});
-        addType(s.name, "struct", pkgStructSignature(s), std::move(members));
+        addType(s.name, "struct", pkgStructSignature(s), std::move(members),
+                docFor(s.line));
     }
     for (const auto& e : prog.enums) {
+        if (onlyPublic && e.visibility != "public") continue;
         std::vector<CmpCandidate> members;
         for (const auto& m : e.members)
             members.push_back(
                 CmpCandidate{m.name, "", "member", m.name, "", "", "", sourceLabel});
-        addType(e.name, "enum", pkgEnumSignature(e), std::move(members));
+        addType(e.name, "enum", pkgEnumSignature(e), std::move(members),
+                docFor(e.line));
     }
     for (const auto& c : prog.classes) {
+        if (onlyPublic && c.visibility != "public") continue;
         std::vector<CmpCandidate> members;
         for (const auto& f : c.fields)
             members.push_back(CmpCandidate{f.name, "", "field", cmpFieldSignature(f),
@@ -34451,25 +34489,32 @@ static void cmpCollectFile(const aster_cn::Program& prog, const std::string& sou
                                            "", "", "", sourceLabel});
             if (!data.fnReturns.count(m.name)) data.fnReturns[m.name] = m.returnType;
         }
-        addType(c.name, "class", pkgClassSignature(c), std::move(members));
+        addType(c.name, "class", pkgClassSignature(c), std::move(members),
+                docFor(c.line));
     }
     for (const auto& i : prog.interfaceClasses) {
+        if (onlyPublic && i.visibility != "public") continue;
         std::vector<CmpCandidate> members;
         for (const auto& m : i.methods)
             members.push_back(CmpCandidate{m.name, "", "method",
                                            cmpInterfaceMethodSignature(m), "", "", "",
                                            sourceLabel});
-        addType(i.name, "class", pkgInterfaceSignature(i), std::move(members));
+        addType(i.name, "class", pkgInterfaceSignature(i), std::move(members),
+                docFor(i.line));
     }
     for (const auto& a : prog.aliases)
-        addType(a.name, "type", "type " + a.name + " = " + a.typeName, {});
+        addType(a.name, "type", "type " + a.name + " = " + a.typeName, {},
+                docFor(a.line));
     for (const auto& m : prog.methods) {
+        if (onlyPublic && m.visibility != "public") continue;
+        const PkgDocText doc = docFor(m.line);
         data.topLevel.push_back(
-            CmpCandidate{m.name, "", "function", pkgMethodSignature(m), "", "", "",
-                         sourceLabel});
+            CmpCandidate{m.name, "", "function", pkgMethodSignature(m), "", doc.zh,
+                         doc.en, sourceLabel});
         if (!data.fnReturns.count(m.name)) data.fnReturns[m.name] = m.returnType;
     }
     for (const auto& l : prog.layouts) {
+        if (onlyPublic && l.visibility != "public") continue;
         std::string sig = l.name + "(";
         for (size_t i = 0; i < l.parameters.size(); ++i) {
             if (i) sig += ", ";
@@ -34477,14 +34522,18 @@ static void cmpCollectFile(const aster_cn::Program& prog, const std::string& sou
         }
         sig += ")";
         if (!l.returnType.empty()) sig += ": " + l.returnType;
+        const PkgDocText doc = docFor(l.line);
         data.topLevel.push_back(
-            CmpCandidate{l.name, "", "layout", sig, "", "", "", sourceLabel});
+            CmpCandidate{l.name, "", "layout", sig, "", doc.zh, doc.en,
+                         sourceLabel});
         if (!data.fnReturns.count(l.name)) data.fnReturns[l.name] = l.returnType;
     }
     for (const auto& g : prog.globals) {
+        if (onlyPublic && g.visibility != "public") continue;
         const bool isConst = g.kind == "ConstantDeclaration";
+        const PkgDocText doc = docFor(g.line);
         data.topLevel.push_back(CmpCandidate{g.name, "", isConst ? "const" : "global",
-                                             pkgGlobalSignature(g), "", "", "",
+                                             pkgGlobalSignature(g), "", doc.zh, doc.en,
                                              sourceLabel});
         data.globalTypes.emplace_back(g.name, g.typeName);
     }
@@ -34620,7 +34669,12 @@ static std::string cmpModulePackage(const std::string& name) {
     return std::string();
 }
 struct CmpReceiver {
-    enum class Kind { Unknown, Module, Type } kind = Kind::Unknown;
+    // Package: the receiver names an imported package (alias or
+    // canonical name from the imports table); value is the name as
+    // written, resolved to canonical at load time. The package's
+    // sources are only loaded when this kind is reached, so naming a
+    // package never touches the disk by itself.
+    enum class Kind { Unknown, Module, Type, Package } kind = Kind::Unknown;
     std::string value;  // package ("standard.text") or type name
 };
 static CmpReceiver cmpResolveChain(const std::vector<std::string>& segments,
@@ -34640,16 +34694,24 @@ static CmpReceiver cmpResolveChain(const std::vector<std::string>& segments,
         out.value = modulePkg;
         return out;
     }
-    if (segments.size() == 1) {
-        const auto imp = imports.find(segments[0]);
-        if (imp != imports.end()) {
-            const std::string pkg = cmpModulePackage(imp->second);
-            if (!pkg.empty()) {
-                out.kind = CmpReceiver::Kind::Module;
-                out.value = pkg;
-                return out;
-            }
+    // An import alias or a canonical package name: the joined receiver
+    // text is in the imports table (aliases and canonical names are
+    // both keys there). This only names the package — whether its
+    // sources load is decided at assembly time — so a stdlib alias
+    // still resolves to Module above, and an unknown package falls
+    // through to the variable/type chain below when it is not an
+    // import at all.
+    const auto impJoined = imports.find(joined);
+    if (impJoined != imports.end()) {
+        const std::string stdPkg = cmpModulePackage(impJoined->second);
+        if (!stdPkg.empty()) {
+            out.kind = CmpReceiver::Kind::Module;
+            out.value = stdPkg;
+            return out;
         }
+        out.kind = CmpReceiver::Kind::Package;
+        out.value = impJoined->second;
+        return out;
     }
     std::string type;
     const auto var = scope.find(segments[0]);
@@ -34731,6 +34793,78 @@ struct CmpTiming {
     long long lookupUs = 0;
     long long totalUs = 0;
 };
+// Stat one package file into its cache fingerprint (same fields as
+// daemonStatFile, which lives further down; ::stat is enough here).
+static bool cmpPkgStat(const std::string& path, CmpPkgFile& out) {
+    struct stat sb;
+    if (::stat(path.c_str(), &sb) != 0) return false;
+    out.path = path;
+    out.size = (uint64_t)sb.st_size;
+    out.mtimeSec = (int64_t)sb.st_mtim.tv_sec;
+    out.mtimeNsec = (int64_t)sb.st_mtim.tv_nsec;
+    return true;
+}
+// Merge the package indexes of the search roots, first root winning
+// per canonical name — the same first-found rule cnResolvePackageImports
+// uses (its indexFirstFound), minus the hard errors: completion never
+// reports a diagnostic, it silently takes the first package found
+// (DESIGN.md §2.11 N14).
+static CnPackageIndex cmpBuildPkgIndex(const std::vector<fs::path>& roots,
+                                      const std::string& entry,
+                                      const aster_cn::ProjectLanguageConfig& cfg) {
+    CnPackageIndex merged;
+    for (const auto& root : roots) {
+        const CnPackageIndex found = cnIndexPackages(root, fs::path(entry), cfg);
+        for (const auto& kv : found.filesByCanonical) {
+            const std::string& canonical = kv.first;
+            if (merged.filesByCanonical.count(canonical)) continue;
+            merged.filesByCanonical.emplace(canonical, kv.second);
+            merged.namesByCanonical.emplace(canonical,
+                                            found.namesByCanonical.at(canonical));
+            for (const auto& name : found.namesByCanonical.at(canonical))
+                merged.canonicalByName.emplace(name, canonical);
+        }
+    }
+    return merged;
+}
+// Load one package's public members for completion: parse each of its
+// source files (best-effort, silent) and collect only public
+// declarations, with doc comments. False when the package is not in the
+// index or none of its files parses — the caller then falls back to the
+// Unknown union. The parsed Program is deliberately not kept
+// (data.prog stays empty): only the member tables are needed, so a
+// daemon-cached package stays small. Package types never enter the
+// global `types` map.
+static bool cmpLoadPackage(const std::string& canonical, const CnPackageIndex& index,
+                           const aster_cn::ProjectLanguageConfig& cfg,
+                           CmpFileData& out, std::vector<CmpPkgFile>* filesOut) {
+    const auto it = index.filesByCanonical.find(canonical);
+    if (it == index.filesByCanonical.end() || it->second.empty()) return false;
+    out.path = canonical;
+    bool any = false;
+    for (const auto& file : it->second) {
+        std::string src;
+        try {
+            src = readFile(file);
+        } catch (...) {
+            continue;
+        }
+        aster_cn::Program prog;
+        if (!cmpParseText(src, file, cfg, prog)) continue;
+        const auto docs = pkgExtractDocComments(src);
+        const auto lines = pkgSplitLines(src);
+        cmpCollectFile(prog, "package", out, true, &docs, &lines);
+        if (filesOut) {
+            CmpPkgFile f;
+            if (cmpPkgStat(file, f)) {
+                f.sha256 = sha256Hex(src);
+                filesOut->push_back(std::move(f));
+            }
+        }
+        any = true;
+    }
+    return any;
+}
 // The cursor-mode completion. Returns the process exit code (0; all
 // failures degrade silently to a package-only listing, never to stderr).
 static int cmpCompleteWithCursor(const PkgManifest& manifest, bool zh,
@@ -34746,6 +34880,15 @@ static int cmpCompleteWithCursor(const PkgManifest& manifest, bool zh,
                                  // back to a disk parse, so a stale daemon
                                  // state can only cost time, never candidates.
                                  const std::map<std::string, const aster_cn::Program*>* residentProgs = nullptr,
+                                 // B: when non-null, the daemon's package
+                                 // cache (canonical name -> collected public
+                                 // members + file fingerprints). A cache hit
+                                 // answers without touching the disk; a miss
+                                 // loads the package and writes it back into
+                                 // the cache, so the next request for the
+                                 // same package is a hit. Null on the cold
+                                 // path: every request loads fresh.
+                                 CmpPkgCache* residentPkgs = nullptr,
                                  // Phase 3: when non-null, the rendered output
                                  // is written here instead of stdout (the
                                  // daemon ships it inside its result JSON).
@@ -34838,6 +34981,24 @@ static int cmpCompleteWithCursor(const PkgManifest& manifest, bool zh,
         if (!isType && !stripped.empty() && stripped.back() == '=' &&
             (trimmedLine.rfind("类型", 0) == 0 || trimmedLine.rfind("type", 0) == 0))
             isType = true;
+    }
+    // Member type position: same rule as isType, but for a member access
+    // (`变量 y: 几何.` vs `返回 数学.`). The text before the receiver
+    // chain (the trailing '.' and the receiver itself stripped off)
+    // decides: ':' ends a type annotation, '=' after a leading
+    // `类型`/`type` ends an alias RHS. Anything else is a value position.
+    bool isMemberType = false;
+    if (isMember && !receiverText.empty()) {
+        std::string before = rest;
+        if (!before.empty() && before.back() == '.') before.pop_back();
+        if (before.size() >= receiverText.size())
+            before.resize(before.size() - receiverText.size());
+        while (!before.empty() && (before.back() == ' ' || before.back() == '\t'))
+            before.pop_back();
+        if (!before.empty() && before.back() == ':') isMemberType = true;
+        if (!isMemberType && !before.empty() && before.back() == '=' &&
+            (trimmedLine.rfind("类型", 0) == 0 || trimmedLine.rfind("type", 0) == 0))
+            isMemberType = true;
     }
 
 
@@ -35024,6 +35185,54 @@ static int cmpCompleteWithCursor(const PkgManifest& manifest, bool zh,
         }
     }
 
+    // --- Load the referenced package, if any. ---
+    // Only the one package this request names is loaded — no other
+    // imported package can appear in this request's candidates — and
+    // only when the receiver actually is a package, so every other
+    // completion pays nothing for the feature. The requested name
+    // (alias or canonical) resolves to canonical through the package
+    // index; a daemon cache hit on the canonical name skips the index
+    // scan entirely, a miss loads fresh and writes the cache back.
+    std::map<std::string, CmpFileData> packages;  // canonical -> public members
+    if (isMember && receiver.kind == CmpReceiver::Kind::Package) {
+        const std::string requested = receiver.value;
+        std::string canonical = requested;
+        if (residentPkgs) {
+            const auto hit = residentPkgs->data.find(requested);
+            if (hit != residentPkgs->data.end()) packages[requested] = hit->second;
+        }
+        if (!packages.count(requested)) {
+            std::vector<fs::path> roots;
+            if (!fileArg.empty())
+                roots.push_back(fs::path(parentDir(cnCanonicalPath(fileArg))));
+            if (!projectPath.empty())
+                roots.push_back(fs::path(parentDir(cnCanonicalPath(projectPath))));
+            const CnPackageIndex pkgIndex =
+                cmpBuildPkgIndex(roots, fileArg, projConfig);
+            const auto canonIt = pkgIndex.canonicalByName.find(requested);
+            canonical = canonIt == pkgIndex.canonicalByName.end() ? requested
+                                                                  : canonIt->second;
+            if (residentPkgs) {
+                const auto hit = residentPkgs->data.find(canonical);
+                if (hit != residentPkgs->data.end()) packages[canonical] = hit->second;
+            }
+            if (!packages.count(canonical)) {
+                CmpFileData data;
+                std::vector<CmpPkgFile> files;
+                if (cmpLoadPackage(canonical, pkgIndex, projConfig, data, &files)) {
+                    packages[canonical] = data;
+                    if (residentPkgs) {
+                        residentPkgs->data[canonical] = data;
+                        residentPkgs->files[canonical] = files;
+                    }
+                }
+            }
+        }
+        // From here on the receiver names the canonical package, so the
+        // assembly branch below keys the packages table directly.
+        receiver.value = canonical;
+    }
+
     // --- Assemble candidates by context. ---
     std::vector<CmpCandidate> cands;
     if (isMember) {
@@ -35032,6 +35241,25 @@ static int cmpCompleteWithCursor(const PkgManifest& manifest, bool zh,
                 if (e.package != receiver.value) continue;
                 cands.push_back(CmpCandidate{e.name, e.nameZh, e.kind, e.signature,
                                              e.package, e.doc, e.docEn, "member"});
+            }
+        } else if (receiver.kind == CmpReceiver::Kind::Package &&
+                   packages.count(receiver.value)) {
+            // Known package: only that package's public members, in
+            // collection order, filtered by position — types in a type
+            // position, values (plus constructible types) in a value
+            // position. An empty package yields zero rows, not the
+            // Unknown union below.
+            const auto& pkg = packages[receiver.value];
+            for (auto c : pkg.topLevel) {
+                const bool typeKind = c.kind == "struct" || c.kind == "enum" ||
+                                      c.kind == "class" || c.kind == "type";
+                const bool valueKind = c.kind == "function" || c.kind == "layout" ||
+                                       c.kind == "global" || c.kind == "const" ||
+                                       c.kind == "class" || c.kind == "struct";
+                if (isMemberType ? !typeKind : !valueKind) continue;
+                c.package = receiver.value;
+                c.source = "package";
+                cands.push_back(std::move(c));
             }
         } else if (receiver.kind == CmpReceiver::Kind::Type) {
             const auto it = types.find(receiver.value);
@@ -36235,6 +36463,11 @@ struct DaemonState {
     int lastCompiled=0, lastReused=0;
     uint64_t requests=0;       // build requests served
     uint64_t completeRequests=0;  // Phase 3: complete requests served
+    // B: cached package completions (canonical name -> collected public
+    // members + source-file fingerprints), refreshed by
+    // daemonRefreshPackages. Populated on demand by the first complete
+    // request that names a package (see CmpPkgCache).
+    CmpPkgCache pkgCache;
     uint64_t diagnoseRequests=0;  // Phase 3: diagnose requests served
     uint64_t sinceFullHash=0;  // requests since the last full-hash check
     std::chrono::steady_clock::time_point startedAt=std::chrono::steady_clock::now();
@@ -36389,6 +36622,94 @@ static bool daemonRefreshParses(DaemonState& st, const ProjectSpec& spec,
         }
     }
     return true;
+}
+// Refresh the daemon's cached package completions (DESIGN.md §2.7):
+// the same invalidation skeleton as daemonRefreshParses — stat
+// (size+mtime) per recorded file, a full content re-hash every 50th
+// request, and a clear when aster.proj changed. Callers run this before
+// daemonRefreshParses, while st.projHash still holds the previous
+// project hash, so a drift is visible here. A package whose file
+// vanished, or whose reload fails, drops out of the cache; the next
+// request that names it cold-loads (or falls back to the Unknown
+// union), so a stale cache can only cost time, never candidates. A
+// newly added package file is noticed on the full-hash pass, when the
+// recorded file list is compared against a fresh index.
+static void daemonRefreshPackages(DaemonState& st, const std::string& projHash,
+                                  const std::string& fileArg,
+                                  const aster_cn::ProjectLanguageConfig& langCfg) {
+    if (st.projHash != projHash) {
+        st.pkgCache.data.clear();
+        st.pkgCache.files.clear();
+        return;
+    }
+    if (st.pkgCache.data.empty()) return;
+    const bool fullHash = st.sinceFullHash >= 50;
+    // A changed package is reloaded from the package index; the index
+    // is built lazily, only when some package actually needs a reload
+    // (or on a full hash, to notice a newly added package file).
+    bool indexBuilt = false;
+    CnPackageIndex pkgIndex;
+    auto buildIndex = [&]() {
+        if (indexBuilt) return;
+        std::vector<fs::path> roots;
+        if (!fileArg.empty())
+            roots.push_back(fs::path(parentDir(cnCanonicalPath(fileArg))));
+        roots.push_back(fs::path(st.projectDir));
+        pkgIndex = cmpBuildPkgIndex(roots, fileArg, langCfg);
+        indexBuilt = true;
+    };
+    for (auto it = st.pkgCache.data.begin(); it != st.pkgCache.data.end();) {
+        const std::string canonical = it->first;
+        auto fit = st.pkgCache.files.find(canonical);
+        if (fit == st.pkgCache.files.end()) {
+            it = st.pkgCache.data.erase(it);
+            continue;
+        }
+        bool stale = false;
+        for (auto& f : fit->second) {
+            CmpPkgFile now;
+            if (!cmpPkgStat(f.path, now)) { stale = true; break; }
+            if (now.size == f.size && now.mtimeSec == f.mtimeSec &&
+                now.mtimeNsec == f.mtimeNsec && !fullHash) continue;
+            std::string text;
+            try {
+                text = readFile(f.path);
+            } catch (...) {
+                stale = true;
+                break;
+            }
+            if (sha256Hex(text) != f.sha256) { stale = true; break; }
+            f.size = now.size;
+            f.mtimeSec = now.mtimeSec;
+            f.mtimeNsec = now.mtimeNsec;
+        }
+        if (!stale && fullHash) {
+            buildIndex();
+            std::vector<std::string> indexed;
+            const auto idxIt = pkgIndex.filesByCanonical.find(canonical);
+            if (idxIt != pkgIndex.filesByCanonical.end()) indexed = idxIt->second;
+            std::vector<std::string> recorded;
+            for (const auto& f : fit->second) recorded.push_back(f.path);
+            std::sort(indexed.begin(), indexed.end());
+            std::sort(recorded.begin(), recorded.end());
+            if (indexed != recorded) stale = true;
+        }
+        if (!stale) {
+            ++it;
+            continue;
+        }
+        buildIndex();
+        CmpFileData data;
+        std::vector<CmpPkgFile> files;
+        if (cmpLoadPackage(canonical, pkgIndex, langCfg, data, &files)) {
+            it->second = std::move(data);
+            fit->second = std::move(files);
+            ++it;
+        } else {
+            st.pkgCache.files.erase(fit);
+            it = st.pkgCache.data.erase(it);
+        }
+    }
 }
 // Recompute the Phase 0 fingerprint from the in-memory .o hashes. Must stay
 // in lock step with the worker's computeBilingualFingerprint in
@@ -37077,6 +37398,7 @@ static bool daemonHandleComplete(int clientFd, long long id, DaemonState& st,
     opts.maxLoweringDepth=st.parseMaxLowering;
     std::string err;
     const auto refreshT0=std::chrono::steady_clock::now();
+    daemonRefreshPackages(st,projHash,fileArg,langCfg);
     if(!daemonRefreshParses(st,spec,langCfg,opts,projHash,err)){
         daemonLog("complete: refresh failed: "+err);
         daemonSendError(clientFd,id,-32000,"daemon: refresh failed: "+err);
@@ -37091,7 +37413,7 @@ static bool daemonHandleComplete(int clientFd, long long id, DaemonState& st,
     const int rc=cmpCompleteWithCursor(manifest,zh,format,
                                        st.projectDir+"/aster.proj",langCfg,
                                        fileArg,text,cursorLine,cursorCol,
-                                       &resident,&outText,&timing);
+                                       &resident,&st.pkgCache,&outText,&timing);
     if(rc!=0){
         daemonSendError(clientFd,id,-32000,"daemon: complete failed");
         return true;
