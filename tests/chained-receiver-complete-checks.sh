@@ -36,11 +36,17 @@
 #   [C15] 组合：泛型字段类型 `h.内容.`（指针<整数>）→ 0 行。
 #   [C16] 模块链带调用 `文本.长度("x").` → 0 行。
 #   [C17] 两段模块头 `标准库.文本.` → 6 行模块成员（最长前缀）。
-#   [C18] 英文守卫：`Math.getApp().` 仍回退 5 行（C11 修补限制未动）。
+#   [C18] 英文链：`Math.getApp().` → count、label（修补限制已修，
+#         见 ~/workspace/cold-compile/chained-receiver-english/ §1–§2）。
 #   [C19] 单段对照：`界面.` 冷热二进制输出逐字节一致。
 #   [C20] 单段对照：`取点().` 冷热一致。
-#   [C21] 单段对照：英文 `Math.` 冷热一致（回退 5 行）。
+#   [C21] 英文单段：`Math.` → App、getApp（修补限制已修）。
 #   [C22] 单段对照：`文本.` 冷热一致。
+#   [C23] 英文链：`Math.App.` → count、label。
+#   [C24] 英文链整数尾：`Math.getApp().count.` → 0 行。
+#   [C25] 英文链中间段缺失：`Math.NonExistent.` → 0 行，不回退。
+#   [C26] 英文类型位置单段：`let y: Math.` → App。
+#   [C27] 英文类型位置链：`let y: Math.App.` → count、label（C13 同款）。
 #
 # Binaries (all strict -Wall -Wextra -Wpedantic -Werror, 0 warnings):
 #   ASTER_BIN   binary under test (default $TMPD/aster-cr, rebuilt from
@@ -120,10 +126,10 @@ fi
 [ "$(sha_file "$ASTER_BIN")" != "$(sha_file "$COLD_BIN")" ] || fail "ASTER_BIN hashes identically to COLD_BIN: no worktree change"
 printf '  %-44s %s\n' 'test binary md5' "$(md5sum "$ASTER_BIN" | cut -d' ' -f1)"
 printf '  %-44s %s\n' 'cold binary md5' "$(md5sum "$COLD_BIN" | cut -d' ' -f1)"
-for needle in 'cmpResolveChainWalk' 'ChainFailed' 'cmpParseChainSegments'; do
+for needle in 'cmpResolveChainWalk' 'ChainFailed' 'cmpParseChainSegments' 'cmpRepairEnglishMember'; do
     grep -qF -- "$needle" src/aster.cpp || fail "source guard missing: $needle"
 done
-ok 'source guards (chain walker + ChainFailed + chain parser)'
+ok 'source guards (chain walker + ChainFailed + chain parser + English repair)'
 
 # A packed stdlib supplies the <package-dir> argument; the probe packages
 # are flat (packages/*.ast), which is the layout complete resolves @导入
@@ -209,11 +215,31 @@ cap	field	cap: i32		member
 ents	field	ents: ptr		member
 EOF
 }
+exp_en_app_members() { # English App members (cr5 demo.math).
+    cat > "$W/out/exp-en-app-members.txt" <<'EOF'
+count	field	count: i32		member
+label	field	label: string		member
+EOF
+}
+exp_en_math_value() { # English Math. in value position (cr5 demo.math).
+    cat > "$W/out/exp-en-math-value.txt" <<'EOF'
+App	struct	struct App { count: i32, label: string }		package
+getApp	function	getApp(): App		package
+EOF
+}
+exp_en_math_type() { # English Math. in type position (cr5 demo.math).
+    cat > "$W/out/exp-en-math-type.txt" <<'EOF'
+App	struct	struct App { count: i32, label: string }		package
+EOF
+}
 exp_app_members
 exp_nei_members
 exp_one_ji
 exp_text_module
 exp_five_rows
+exp_en_app_members
+exp_en_math_value
+exp_en_math_type
 
 # ---------------------------------------------------------------------------
 # Fixtures.
@@ -328,6 +354,25 @@ cat > "$W/cases/cr5/src/main.ast" <<'SRC'
 fn main(): i32 { return Math.getApp().; }
 SRC
 sed 's/return Math.getApp()./return Math./' "$W/cases/cr5/src/main.ast" > "$W/cases/cr5/src/main-b.ast"
+sed 's/return Math.getApp()./return Math.App./' "$W/cases/cr5/src/main.ast" > "$W/cases/cr5/src/main-c.ast"
+sed 's/return Math.getApp()./return Math.getApp().count./' "$W/cases/cr5/src/main.ast" > "$W/cases/cr5/src/main-d.ast"
+sed 's/return Math.getApp()./return Math.NonExistent./' "$W/cases/cr5/src/main.ast" > "$W/cases/cr5/src/main-e.ast"
+cat > "$W/cases/cr5/src/main-type.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+fn main(): i32 {
+let y: Math.
+return 0;
+}
+SRC
+cat > "$W/cases/cr5/src/main-type2.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+fn main(): i32 {
+let y: Math.App.
+return 0;
+}
+SRC
 
 # complete_at <tag> <bin> <srcfile> <needle> <replacement-with-|>:
 # cursor_for + run, text format. The stdin text is the marker-free
@@ -406,11 +451,11 @@ complete_at c17 "$ASTER_BIN" "$W/cases/cr4/src/main-b.ast" '返回 标准库.文
 check_exact c17 "$W/out/exp-text-module.txt" 'C17 标准库.文本. gives the 6 module members'
 
 # ---------------------------------------------------------------------------
-# [C18] English guard: the C11 repair limitation is untouched.
+# [C18] English chain completes for real (repair fixed 2026-11-29).
 # ---------------------------------------------------------------------------
-echo '[C18] English chain still falls back like the baseline'
+echo '[C18] English chain completes for real'
 complete_at c18 "$ASTER_BIN" "$W/cases/cr5/src/main.ast" 'return Math.getApp().' 'return Math.getApp().|'
-check_exact c18 "$W/out/exp-five-rows.txt" 'C18 Math.getApp(). falls back to 5 rows'
+check_exact c18 "$W/out/exp-en-app-members.txt" 'C18 Math.getApp(). gives count label'
 
 # ---------------------------------------------------------------------------
 # [C19]–[C22] single-segment receivers are byte-identical cold vs fix.
@@ -423,13 +468,31 @@ echo '[C20] single-segment call receiver, cold vs fix'
 complete_at c20a "$ASTER_BIN" "$W/cases/cr3/src/main-b.ast" '返回 取点().' '返回 取点().|'
 complete_at c20b "$COLD_BIN" "$W/cases/cr3/src/main-b.ast" '返回 取点().' '返回 取点().|'
 check_identical c20a c20b 'C20 取点(). is byte-identical cold vs fix'
-echo '[C21] single-segment English receiver, cold vs fix'
+echo '[C21] single-segment English receiver completes for real'
 complete_at c21a "$ASTER_BIN" "$W/cases/cr5/src/main-b.ast" 'return Math.' 'return Math.|'
-complete_at c21b "$COLD_BIN" "$W/cases/cr5/src/main-b.ast" 'return Math.' 'return Math.|'
-check_identical c21a c21b 'C21 Math. is byte-identical cold vs fix'
+check_exact c21a "$W/out/exp-en-math-value.txt" 'C21 Math. gives App getApp'
 echo '[C22] single-segment module receiver, cold vs fix'
 complete_at c22a "$ASTER_BIN" "$W/cases/cr4/src/main-c.ast" '返回 文本.' '返回 文本.|'
 complete_at c22b "$COLD_BIN" "$W/cases/cr4/src/main-c.ast" '返回 文本.' '返回 文本.|'
 check_identical c22a c22b 'C22 文本. is byte-identical cold vs fix'
+
+# ---------------------------------------------------------------------------
+# [C23]–[C27] English chains (repair fixed 2026-11-29).
+# ---------------------------------------------------------------------------
+echo '[C23] English package struct members via a chain'
+complete_at c23 "$ASTER_BIN" "$W/cases/cr5/src/main-c.ast" 'return Math.App.' 'return Math.App.|'
+check_exact c23 "$W/out/exp-en-app-members.txt" 'C23 Math.App. gives count label'
+echo '[C24] English chain ending in an integer'
+complete_at c24 "$ASTER_BIN" "$W/cases/cr5/src/main-d.ast" 'return Math.getApp().count.' 'return Math.getApp().count.|'
+check_empty c24 'C24 Math.getApp().count. gives 0 rows'
+echo '[C25] English missing middle segment'
+complete_at c25 "$ASTER_BIN" "$W/cases/cr5/src/main-e.ast" 'return Math.NonExistent.' 'return Math.NonExistent.|'
+check_empty c25 'C25 Math.NonExistent. gives 0 rows, no fallback'
+echo '[C26] English type position, single segment'
+complete_at c26 "$ASTER_BIN" "$W/cases/cr5/src/main-type.ast" 'let y: Math.' 'let y: Math.|'
+check_exact c26 "$W/out/exp-en-math-type.txt" 'C26 let y: Math. gives App'
+echo '[C27] English type position after a chain'
+complete_at c27 "$ASTER_BIN" "$W/cases/cr5/src/main-type2.ast" 'let y: Math.App.' 'let y: Math.App.|'
+check_exact c27 "$W/out/exp-en-app-members.txt" 'C27 let y: Math.App. gives count label'
 
 echo "PASS: chained-receiver-complete-checks: $PASS_N cases"

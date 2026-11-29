@@ -28,9 +28,10 @@
 #   [C8] partial 前缀 B6e：数学.a 只出 addOne。
 #   [C9] 别名冲突 B6f：同一别名指两包，后胜者；包声明别名作 @导入 参数可定位。
 #   [C10] 包源解析失败 B6g：包文件语法错回退 5 行（静默，不报诊断）。
-#   [C11] 其它分支不变：B3/B4-local/B5-en/无光标与基线二进制逐字节一致；
-#         B5-en/B6i 英文成员位置记为“回退与基线一致”（既存英文修补限制：
-#         光标修补截掉英文语句末的 `;` 致解析失败，见 §3.2）。
+#   [C11] 英文成员位置出真成员（2026-11-29：修补限制已修——原修补解析
+#         失败时按英文补 `;` 及收尾符再解析一次，旧回退期望退役；
+#         见 ~/workspace/cold-compile/chained-receiver-english/ §1–§2）。
+#         其它分支不变（B3/B4-local/无光标）仍由 [C1] 钉住。
 #   [C12] daemon：常驻路径跑 C1 全部例，与冷路径逐字节一致；缓存命中 lookup
 #         分项写入日志；包内加公开方法后下一次补全即出现、恢复后即消失；
 #         daemon 起停干净（stop 后查 pid、仍活则 kill）。
@@ -415,10 +416,10 @@ run b3-root-alias-b1 "$COLD_BIN" text 7:9 "$W/cases/b3/src/main.ast"
 run b3-root-struct-b1 "$COLD_BIN" text 8:9 "$W/cases/b3/src/main.ast"
 run b3-local-p-b1 "$COLD_BIN" text 7:6 "$W/cases/b3/src/local.ast"
 run b4-local-layout-b1 "$COLD_BIN" text 12:7 "$W/cases/b4/src/local.ast"
-check_identical b3-root-alias b3-root-alias-b1 'C1/C11 B3 root alias unchanged'
-check_identical b3-root-struct b3-root-struct-b1 'C1/C11 B3 root struct unchanged'
-check_identical b3-local-p b3-local-p-b1 'C1/C11 B3 local p. unchanged'
-check_identical b4-local-layout b4-local-layout-b1 'C1/C11 B4 local layout unchanged'
+check_identical b3-root-alias b3-root-alias-b1 'C1 B3 root alias unchanged'
+check_identical b3-root-struct b3-root-struct-b1 'C1 B3 root struct unchanged'
+check_identical b3-local-p b3-local-p-b1 'C1 B3 local p. unchanged'
+check_identical b4-local-layout b4-local-layout-b1 'C1 B4 local layout unchanged'
 check_exact b5-enflag "$W/out/exp-b1-math-v.txt" 'C1 B5-enflag addOne'
 rc=0
 "$ASTER_BIN" complete --format text --socket-dir "$W/out/nodaemon-nocursor" "$PKG" "$W/cases/b1/src/main.ast" \
@@ -428,7 +429,7 @@ rc=0
 "$COLD_BIN" complete --format text --socket-dir "$W/out/nodaemon-nocursor-b1" "$PKG" "$W/cases/b1/src/main.ast" \
     > "$W/out/b5-nocursor-b1.out" 2> "$W/out/b5-nocursor-b1.err" || rc=$?
 [ "$rc" = 0 ] || fail "nocursor baseline rc=$rc (see $W/out/b5-nocursor-b1.err)"
-check_identical b5-nocursor b5-nocursor-b1 'C1/C11 nocursor still 143 lines'
+check_identical b5-nocursor b5-nocursor-b1 'C1 nocursor still 143 lines'
 [ "$(wc -l < "$W/out/b5-nocursor.out")" = 143 ] || fail "nocursor: $(wc -l < "$W/out/b5-nocursor.out") lines, expected 143"
 ok 'C1 nocursor lists exactly 143 stdlib rows'
 
@@ -745,17 +746,13 @@ check_exact b6h-ui2-v "$W/out/exp-b6h-ui2-v.txt" 'C3 B6h hidden layout/method ab
 check_absent b6h-ui2-v '隐藏方法' 'C3 B6h hidden method absent'
 check_absent b6h-ui2-v '隐藏页' 'C3 B6h hidden layout absent'
 
-echo '[C11] English member positions fall back like the baseline'
+echo '[C11] English member positions complete for real (repair fixed)'
 run b5-en "$ASTER_BIN" text 3:30 "$W/cases/b5en/src/main.ast"
-run b5-en-b1 "$COLD_BIN" text 3:30 "$W/cases/b5en/src/main.ast"
 run b6i-en-v "$ASTER_BIN" text 4:13 "$W/cases/b6i/src/main.ast"
 run b6i-en-t "$ASTER_BIN" text 4:13 "$W/cases/b6i/src/main-type.ast"
-run b6i-en-v-b1 "$COLD_BIN" text 4:13 "$W/cases/b6i/src/main.ast"
-run b6i-en-t-b1 "$COLD_BIN" text 4:13 "$W/cases/b6i/src/main-type.ast"
-check_identical b5-en b5-en-b1 'C11 B5-en one-liner still falls back (5 rows)'
-check_identical b6i-en-v b6i-en-v-b1 'C11 B6i en value falls back like baseline'
-check_identical b6i-en-t b6i-en-t-b1 'C11 B6i en type falls back like baseline'
-check_exact b5-en "$W/out/exp-five-rows.txt" 'C11 B5-en fallback is the 5-row union'
+check_exact b5-en "$W/out/exp-b1-math-v.txt" 'C11 B5-en one-liner now gives addOne'
+check_exact b6i-en-v "$W/out/exp-b1-math-v.txt" 'C11 B6i en value now gives addOne'
+check_exact b6i-en-t "$W/out/exp-b1-math-t.txt" 'C11 B6i en type now gives Num'
 
 # ---------------------------------------------------------------------------
 # [C12] daemon: cold == daemon, cache hit lookup, refresh, clean stop.

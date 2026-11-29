@@ -35305,6 +35305,66 @@ static bool cmpLoadPackage(const std::string& canonical, const CnPackageIndex& i
     }
     return any;
 }
+// Whether the current file parses as English under its own configured
+// language (file directive > project config > default zh). This is the
+// language cmpParseText will use — NOT the --language CLI flag, which
+// never reaches selectLanguage (a Chinese file with --language en still
+// parses as Chinese; appending `;` to its repaired line would break it).
+static bool cmpFileIsEnglish(const std::string& src, const std::string& path,
+                             const aster_cn::ProjectLanguageConfig& cfg) {
+    try {
+        return aster_cn::selectLanguage(src, false, aster_cn::Language::Zh, cfg, path)
+               == aster_cn::Language::En;
+    } catch (...) {
+        return false;
+    }
+}
+
+// English member repair, second attempt only: `rest` minus its trailing
+// `.`, plus the statement terminator / closers the plain repair dropped.
+// Two sources, innermost first: closers for `(`/`[` left open in `rest`
+// (a call argument, e.g. `return draw(Math.` needs `)` before the `;`),
+// then the original line's tail after the cursor — already-typed
+// structural text, not the identifier still being typed. The tail is
+// taken from its first `;`/`}`/`)`/`]`; a tail closer that matches the
+// innermost open paren is not duplicated (`return draw(Math.);` keeps
+// its own `);`). `{` is never auto-closed: blocks span lines and their
+// `}` lives on another line or in the tail. Both scans are string-naive:
+// an opener inside a string literal in `rest` or the tail still yields
+// an unparsable line and the caller falls back as before — best effort,
+// never worse than the plain repair.
+static std::string cmpRepairEnglishMember(const std::string& rest,
+                                          const std::string& lineText,
+                                          long colNo) {
+    std::string repaired = rest.substr(0, rest.size() - 1);  // rest ends with '.'
+    // Closers still owed by `rest`, innermost first (stack top first).
+    std::string owed;
+    {
+        std::string stack;
+        for (const char c : rest) {
+            if (c == '(') stack += ')';
+            else if (c == '[') stack += ']';
+            else if ((c == ')' || c == ']') && !stack.empty() &&
+                     stack.back() == c)
+                stack.pop_back();
+        }
+        owed.assign(stack.rbegin(), stack.rend());
+    }
+    const size_t tailOff = cmpByteOffsetForCol(lineText, colNo);
+    const std::string tail =
+        tailOff < lineText.size() ? lineText.substr(tailOff) : std::string();
+    size_t k = std::string::npos;
+    for (size_t i = 0; i < tail.size(); ++i) {
+        const char c = tail[i];
+        if (c == ';' || c == '}' || c == ')' || c == ']') { k = i; break; }
+    }
+    if (k == std::string::npos) return repaired + owed + ";";
+    if (tail[k] == ';') return repaired + owed + tail.substr(k);
+    if (tail[k] == '}') return repaired + owed + ";" + tail.substr(k);
+    if (!owed.empty() && owed[0] == tail[k]) return repaired + owed.substr(1) + tail.substr(k);
+    return repaired + owed + tail.substr(k);
+}
+
 // The cursor-mode completion. Returns the process exit code (0; all
 // failures degrade silently to a package-only listing, never to stderr).
 static int cmpCompleteWithCursor(const PkgManifest& manifest, bool zh,
@@ -35448,18 +35508,24 @@ static int cmpCompleteWithCursor(const PkgManifest& manifest, bool zh,
     // its receiver, and complete a dangling type annotation with a dummy
     // type. Text after the cursor on that line is dropped — it is the
     // identifier/expression still being typed.
+    // Rebuild the source with one repaired cursor line (line numbers are
+    // preserved); the English retry below reuses it with a different
+    // repaired line.
+    auto buildParseSrc = [&](const std::string& repairedLine) {
+        std::string rebuilt;
+        for (size_t i = 0; i < lines.size(); ++i) {
+            if ((long)i == lineNo - 1) rebuilt += repairedLine;
+            else rebuilt += lines[i];
+            rebuilt += "\n";
+        }
+        return rebuilt;
+    };
     std::string parseSrc = fileSrc;
     if (isMember || isType) {
         std::string repaired = rest;
         if (isMember) repaired = rest.substr(0, rest.size() - 1);
         else repaired = rest + (zh ? " 整数" : " i32");
-        std::string rebuilt;
-        for (size_t i = 0; i < lines.size(); ++i) {
-            if ((long)i == lineNo - 1) rebuilt += repaired;
-            else rebuilt += lines[i];
-            rebuilt += "\n";
-        }
-        parseSrc = rebuilt;
+        parseSrc = buildParseSrc(repaired);
     }
 
     // --- Parse the current file and the project sources. ---
@@ -35476,10 +35542,25 @@ static int cmpCompleteWithCursor(const PkgManifest& manifest, bool zh,
     // (possibly unsaved) text. Everything else comes from the resident
     // table when the caller supplied one.
     const auto cmpParseT0 = std::chrono::steady_clock::now();
-    if (cmpParseText(parseSrc, fileArg, projConfig, current.prog))
+    if (cmpParseText(parseSrc, fileArg, projConfig, current.prog)) {
         cmpCollectFile(current.prog, "file", current);
-    else
+    } else if (isMember && cmpFileIsEnglish(fileSrc, fileArg, projConfig)) {
+        // English repair retry: the plain repair drops the statement's
+        // `;` (and any closers after the cursor), so an English member
+        // line never parses and completion falls back to the Unknown
+        // union (C11). Rebuild the cursor line with the terminator and
+        // closers restored and parse again. This runs only when the
+        // plain repair failed, so every case that parses today is
+        // byte-identical (notably a struct field, where no `;` is needed
+        // before `}` — appending one blindly would break it).
+        parseSrc = buildParseSrc(cmpRepairEnglishMember(rest, lineText, colNo));
+        if (cmpParseText(parseSrc, fileArg, projConfig, current.prog))
+            cmpCollectFile(current.prog, "file", current);
+        else
+            current.parsed = false;
+    } else {
         current.parsed = false;
+    }
     const long long cmpParseUs = usSince(cmpParseT0);
     for (const auto& t : current.types)
         if (!types.count(t.first)) types[t.first] = t.second;
