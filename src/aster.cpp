@@ -34543,6 +34543,25 @@ static std::string cmpFieldNameZh(const std::string& fieldName) {
     if (fieldName == "ents") return "条目";
     return std::string();
 }
+// Alternate spellings of the manifest container structs, completion-only.
+// Each alias is registered as an additional key in the types map (see
+// cmpCompleteWithCursor), so every existing lookup resolves it with no
+// lookup-site changes. Chinese names come from the structs' doc comments
+// in stdlib/aster_std.ast — 字符串视图 (:149), 字节缓冲 (:1158),
+// 向量 (:1257, "i32 向量"), 指针向量 (:1261) — and the spec §4.10 title
+// for 映射 (its :2087 doc says 映射表); string_view is the language's own
+// builtin spelling for AsterStringView (spec line 553), listed alongside
+// its Chinese twin. The language backend still rejects the Chinese
+// spellings in source (only string_view / 字符串视图 build); this table
+// only teaches completion to resolve them.
+static const char* kCmpTypeAliases[][2] = {
+    {"AsterStringView", "字符串视图"},
+    {"AsterStringView", "string_view"},
+    {"Buf", "字节缓冲"},
+    {"Vec32", "向量"},
+    {"VecPtr", "指针向量"},
+    {"Map", "映射"},
+};
 // Manifest struct signatures carry their fields ("struct Buf { data: ptr,
 // count: i32, cap: i32 }"), so stdlib struct members need no source read.
 static void cmpStructFieldsFromSignature(const std::string& sig,
@@ -36261,6 +36280,22 @@ static int cmpCompleteWithCursor(const PkgManifest& manifest, bool zh,
         for (const auto& f : data.fnReturns)
             if (!fnReturns.count(f.first)) fnReturns[f.first] = f.second;
         others.push_back(std::move(data));
+    }
+
+    // Alternate spellings of the manifest container structs
+    // (kCmpTypeAliases): register each as an additional key in the types
+    // map, copying the canonical entry (info.name stays canonical, so the
+    // isType enumeration and the Unknown union dedupe the alias away).
+    // This runs after the file and project merges, and only where the name
+    // is still free, so a file's own declaration of that name (e.g.
+    // `类型 向量 = Vec32`) still wins and keeps its isType candidate; the
+    // alias is a fallback spelling, never a shadow.
+    for (const auto& e : manifest.exports) {
+        if (e.kind != "struct") continue;
+        for (const auto& a : kCmpTypeAliases) {
+            if (e.name == a[0] && !types.count(a[1]))
+                types[a[1]] = types[e.name];
+        }
     }
 
     // --- Scope at the cursor (current file only for locals). ---

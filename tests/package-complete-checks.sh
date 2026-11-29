@@ -64,6 +64,9 @@
 #         由冷热一致改逐行断言、exp-five-rows 显示更新——只变显示，成员集合
 #         （名、签名、来源）不变。见
 #         ~/workspace/cold-compile/struct-field-name-zh/ §1–§4。
+#   [C22] 中文类型名（2026-11-29）：文件别名 `类型 向量 = Vec32` 在 isType
+#         里仍提供 向量 候选（§2.3 的合并后注册，别名拼写文件优先）。见
+#         ~/workspace/cold-compile/type-name-zh/ §1–§4。
 #
 # Fixtures: 与 §1/§3 probes/B1/B1b/B2/B3/B4/B5-en/B6a–i 逐字节相同。
 # 签名按 §3.1 第 6 项更正后的规范拼写（pkg*Signature 渲染，类型取英文拼写，
@@ -1688,6 +1691,53 @@ check_exact l3-a6 "$W/out/exp-l3-23.txt" 'C20 cross-file alias stays hidden at t
 check_exact l3-a3 "$W/out/exp-l3-25.txt" 'C20 package T still offered at let y: (25 rows, struct T)'
 check_exact l3-a4 "$W/out/exp-l3-25t.txt" 'C20 local alias still wins at let y: (25 rows, type T = i32)'
 check_exact l3-a5 "$W/out/exp-l3-24t.txt" 'C20 other alias keeps T as the file alias (24 rows)'
+
+# ---------------------------------------------------------------------------
+# [C22] Chinese type names: a file alias `类型 向量 = Vec32` still offers
+# its 向量 candidate at `变量 v:` — the manifest alias spelling must not
+# shadow a file's own declaration (post-merge registration, §2.3).
+# ---------------------------------------------------------------------------
+mkproj l4
+cat > "$W/cases/l4/src/main.ast" <<'SRC'
+// aster:language=zh
+方法 启动方法(): 整数
+返回 0
+结束 方法
+SRC
+cat > "$W/cases/l4/src/main-t14.ast" <<'SRC'
+// aster:language=zh
+类型 向量 = Vec32
+方法 启动方法(): 整数
+变量 v:
+结束 方法
+SRC
+exp l4-t14 <<'EOF'
+AsterStringView	struct	struct AsterStringView { data: ptr<u8>, len: i64 }		package
+Buf	struct	struct Buf { data: ptr, count: i32, cap: i32 }		package
+Map	struct	struct Map { ents: ptr, count: i32, cap: i32 }		package
+Vec32	struct	struct Vec32 { data: ptr, count: i32, cap: i32 }		package
+VecPtr	struct	struct VecPtr { data: ptr, count: i32, cap: i32 }		package
+向量	type	type 向量 = Vec32		file
+字节	type	字节		builtin
+短整数	type	短整数		builtin
+整数	type	整数		builtin
+长整数	type	长整数		builtin
+u字节	type	u字节		builtin
+u短整数	type	u短整数		builtin
+u整数	type	u整数		builtin
+u长整数	type	u长整数		builtin
+单精度	type	单精度		builtin
+小数	type	小数		builtin
+逻辑型	type	逻辑型		builtin
+字符	type	字符		builtin
+字符串	type	字符串		builtin
+字符串视图	type	字符串视图		builtin
+指针	type	指针		builtin
+空	type	空		builtin
+EOF
+echo '[C22] file alias 向量 still offered at 变量 v:'
+run l4-t14 "$ASTER_BIN" text 4:6 "$W/cases/l4/src/main-t14.ast"
+check_exact l4-t14 "$W/out/exp-l4-t14.txt" 'C22 file alias 向量 keeps its isType candidate (23 rows)'
 
 # ---------------------------------------------------------------------------
 # [C12] daemon: cold == daemon, cache hit lookup, refresh, clean stop.

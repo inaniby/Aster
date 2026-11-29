@@ -76,6 +76,10 @@
 #   [C99]–[C102] 结构字段 name_zh（2026-11-29）：`v.数` → 数据/数量、
 #         `v.数据` → 数据、`v.容量` → 容量；JSON 的 name_zh 同值。见
 #         ~/workspace/cold-compile/struct-field-name-zh/ §1–§4。
+#   [C103]–[C108] 中文类型名（2026-11-29）：`变量 v: 向量` + `v.` →
+#         数据/数量/容量；裸 `向量.` 同为 3 行（非并集）；`字符串视图` /
+#         `string_view` → 数据/长度；`映射` → 条目/数量/容量。见
+#         ~/workspace/cold-compile/type-name-zh/ §1–§4。
 #
 # 遗留五项见 ~/workspace/cold-compile/chained-receiver-leftovers/PROGRESS.md §1–§4。
 # 夹具说明：a1/a11/a13 的字段别名类型后端拒（A-060），夹具是 parse-only（能解析、
@@ -342,6 +346,22 @@ EOF
 ]
 EOF
 }
+exp_type_name_zh() { # Chinese type names (C103-C108): alias spellings of manifest structs resolve to their members.
+    cat > "$W/out/exp-type-xiangliang.txt" <<'EOF'
+数据	field	data: ptr		member
+数量	field	count: i32		member
+容量	field	cap: i32		member
+EOF
+    cat > "$W/out/exp-type-stringview.txt" <<'EOF'
+数据	field	data: ptr<u8>		member
+长度	field	len: i64		member
+EOF
+    cat > "$W/out/exp-type-yingshe.txt" <<'EOF'
+条目	field	ents: ptr		member
+数量	field	count: i32		member
+容量	field	cap: i32		member
+EOF
+}
 exp_app_members
 exp_nei_members
 exp_one_ji
@@ -357,6 +377,7 @@ exp_get_only
 exp_counter_zh_members
 exp_vec32_members
 exp_vec32_zh
+exp_type_name_zh
 
 # ---------------------------------------------------------------------------
 # Fixtures.
@@ -721,6 +742,47 @@ cat > "$W/cases/cr6/src/main-vec32-zh-rongliang.ast" <<'SRC'
 方法 启动方法(): 整数
 变量 v: Vec32
 返回 v.容量
+结束 方法
+SRC
+cat > "$W/cases/cr6/src/main-type-zh-xiangliang.ast" <<'SRC'
+// aster:language=zh
+方法 启动方法(): 整数
+变量 v: 向量
+返回 v.
+结束 方法
+SRC
+cat > "$W/cases/cr6/src/main-type-zh-xiangliang-bare.ast" <<'SRC'
+// aster:language=zh
+方法 启动方法(): 整数
+返回 向量.
+结束 方法
+SRC
+cat > "$W/cases/cr6/src/main-type-zh-stringview.ast" <<'SRC'
+// aster:language=zh
+方法 启动方法(): 整数
+变量 s: 字符串视图
+返回 s.
+结束 方法
+SRC
+cat > "$W/cases/cr6/src/main-type-zh-stringview-en.ast" <<'SRC'
+// aster:language=zh
+方法 启动方法(): 整数
+变量 s: string_view
+返回 s.
+结束 方法
+SRC
+cat > "$W/cases/cr6/src/main-type-zh-yingshe.ast" <<'SRC'
+// aster:language=zh
+方法 启动方法(): 整数
+变量 m: 映射
+返回 m.
+结束 方法
+SRC
+cat > "$W/cases/cr6/src/main-type-zh-xiangliang-shu.ast" <<'SRC'
+// aster:language=zh
+方法 启动方法(): 整数
+变量 v: 向量
+返回 v.数
 结束 方法
 SRC
 cat > "$W/cases/cr6/src/main-local-app.ast" <<'SRC'
@@ -1449,5 +1511,29 @@ echo '[C102] JSON: v.数 carries name_zh'
 CUR102=$(cursor_for "$W/cases/cr6/src/main-vec32-zh-shu.ast" '返回 v.数' '返回 v.数|' "$W/out/c102.stdin")
 run c102 "$ASTER_BIN" json "$CUR102" "$W/cases/cr6/src/main-vec32-zh-shu.ast" "$W/out/c102.stdin"
 check_exact c102 "$W/out/exp-vec32-shu-json.txt" 'C102 v.数 JSON has name_zh 数据/数量'
+
+# ---------------------------------------------------------------------------
+# [C103]-[C108] Chinese type names: a variable declared with a Chinese
+# (or alternate-English) spelling of a manifest struct resolves to that
+# struct's members; a bare Chinese type name resolves the same way.
+# ---------------------------------------------------------------------------
+echo '[C103] v: 向量 + v. gives Vec32 members'
+complete_at c103 "$ASTER_BIN" "$W/cases/cr6/src/main-type-zh-xiangliang.ast" '返回 v.' '返回 v.|'
+check_exact c103 "$W/out/exp-type-xiangliang.txt" 'C103 v: 向量 + v. gives 数据 数量 容量'
+echo '[C104] bare 向量. gives Vec32 members, not the union'
+complete_at c104 "$ASTER_BIN" "$W/cases/cr6/src/main-type-zh-xiangliang-bare.ast" '返回 向量.' '返回 向量.|'
+check_exact c104 "$W/out/exp-type-xiangliang.txt" 'C104 bare 向量. gives 数据 数量 容量'
+echo '[C105] s: 字符串视图 + s. gives AsterStringView members'
+complete_at c105 "$ASTER_BIN" "$W/cases/cr6/src/main-type-zh-stringview.ast" '返回 s.' '返回 s.|'
+check_exact c105 "$W/out/exp-type-stringview.txt" 'C105 s: 字符串视图 + s. gives 数据 长度'
+echo '[C106] s: string_view + s. gives AsterStringView members'
+complete_at c106 "$ASTER_BIN" "$W/cases/cr6/src/main-type-zh-stringview-en.ast" '返回 s.' '返回 s.|'
+check_exact c106 "$W/out/exp-type-stringview.txt" 'C106 s: string_view + s. gives 数据 长度'
+echo '[C107] m: 映射 + m. gives Map members'
+complete_at c107 "$ASTER_BIN" "$W/cases/cr6/src/main-type-zh-yingshe.ast" '返回 m.' '返回 m.|'
+check_exact c107 "$W/out/exp-type-yingshe.txt" 'C107 m: 映射 + m. gives 条目 数量 容量'
+echo '[C108] v: 向量 + v.数 gives data and count'
+complete_at c108 "$ASTER_BIN" "$W/cases/cr6/src/main-type-zh-xiangliang-shu.ast" '返回 v.数' '返回 v.数|'
+check_exact c108 "$W/out/exp-vec32-shu.txt" 'C108 v: 向量 + v.数 gives 数据 数量'
 
 echo "PASS: chained-receiver-complete-checks: $PASS_N cases"
