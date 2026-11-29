@@ -3,31 +3,38 @@
 #
 # Cross-TU registry sharing: the §4 probe matrix from
 # ~/workspace/cold-compile/phase4-segB/registry-sharing-DECISION.md,
-# as a repeatable suite. Sharing is default-off; every comparison below
-# runs the build three ways and requires byte-identical products:
+# as a repeatable suite. Sharing is default-on (Q6 decided 2026-11-29);
+# every comparison below runs the build four ways and requires
+# byte-identical products:
 #
 #   (a) $ASTER_BIN build --jobs 1 --registry-sharing   (serial sharing)
 #   (b) $ASTER_BIN build --registry-sharing             (parallel sharing)
 #   (c) cold control: $COLD_BIN build --jobs 1          (+ --no-registry-sharing
 #       when $COLD_BIN is the same binary as $ASTER_BIN)
+#   (d) default: $ASTER_BIN build --jobs 1 with no sharing flag
+#       (must equal (a)/(b)/(c): the default is on)
 #
-#   [1/7] strict rebuild + source guards + --help lists both switches
-#   [2/7] R1 key-mutation matrix (14 minimal mutations on an APK fixture;
-#         .o set + APK byte-compared across (a)/(b)/(c))
-#   [3/7] R2 closures (closure in one TU / in several TUs / same signature
-#         different captures; .o set + exe across (a)/(b)/(c))
-#   [4/7] R3 D2a layout/event project (.o set + APK) and build-cn-obj
+#   [1/8] strict rebuild + source guards + --help lists both switches
+#   [2/8] R1 key-mutation matrix (14 minimal mutations on an APK fixture;
+#         .o set + APK byte-compared across (a)/(b)/(c)/(d))
+#   [3/8] R2 closures (closure in one TU / in several TUs / same signature
+#         different captures; .o set + exe across (a)/(b)/(c)/(d))
+#   [4/8] R3 D2a layout/event project (.o set + APK) and build-cn-obj
 #         single-shot paths (zh + en; emitted layout code bytes)
-#   [5/7] R4 class-heavy project (30 classes, 3 interfaces, 3 inheritance
-#         chains; .o set + APK + .so dynamic symbols across (a)/(b)/(c))
-#   [6/7] R5 aster test, two test programs with same-named methods of
+#   [5/8] R4 class-heavy project (30 classes, 3 interfaces, 3 inheritance
+#         chains; .o set + APK + .so dynamic symbols across (a)/(b)/(c)/(d))
+#   [6/8] R5 aster test, two test programs with same-named methods of
 #         different signatures (pass variant + error variant; outputs
 #         byte-compared sharing binary vs cold binary)
-#   [7/7] R6 error parity: the existing errproj/errproj2/errproj3/
+#   [7/8] R6 error parity: the existing errproj/errproj2/errproj3/
 #         err-strlit/err-d2a fixtures (copied, never edited in place),
 #         --jobs 1 and parallel, plus duplicate-declaration errors
 #         (dup-global/dup-struct/dup-alias) in both modes; stdout+stderr+rc
 #         compared ms-normalised
+#   [8/8] default-on (Q6, 2026-11-29): D1 daemon default build == explicit-on
+#         daemon build == cold; D2 both switches at once == cold (escape
+#         hatch wins); D3/D4 `aster diagnose` default vs cold, error fixture
+#         and clean fixture (byte-identical diagnostics)
 #
 # Fixtures are (re)written under $TMPD on every run (rm -rf first), so a
 # second run passes exactly like the first. The R6 fixtures live outside
@@ -87,9 +94,11 @@ osum() { (cd "$1" && { find build/.cache -name 'cn-*.o' -type f 2>/dev/null | so
 sha_file() { sha256sum "$1" | cut -d' ' -f1; }
 
 # triple <label> <dir> <product-relpath> [extra build flags...]:
-# (a) sharing --jobs 1, (b) sharing parallel, (c) cold --jobs 1. All three
-# must agree on rc; rc 0 requires identical .o contents + identical
-# product; rc != 0 requires identical ms-normalised stdout+stderr.
+# (a) sharing --jobs 1, (b) sharing parallel, (c) cold --jobs 1,
+# (d) default --jobs 1 (no sharing flag: the default is on, so it must
+# equal (a)/(b)/(c)). All four must agree on rc; rc 0 requires identical
+# .o contents + identical product; rc != 0 requires identical
+# ms-normalised stdout+stderr.
 # The builds wipe build/ in turn, so hashes are captured right after
 # each build.
 triple() {
@@ -107,22 +116,28 @@ triple() {
     run_logged "$W/t-c.rc" "$W/t-c.out" "$W/t-c.err" "$dir" env ASTER_KEY_DIR="$ASTER_KEY_DIR" "$COLD_BIN" build --jobs 1 $COLD_FLAGS "$@"
     [ -f "$dir/$product" ] && [ "$(cat "$W/t-c.rc")" = 0 ] && sha_file "$dir/$product" > "$W/t-c.prod" || : > "$W/t-c.prod"
     osum "$dir" > "$W/t-c.osum"
-    ra=$(cat "$W/t-a.rc"); rb=$(cat "$W/t-b.rc"); rc=$(cat "$W/t-c.rc")
-    [ "$ra" = "$rb" ] && [ "$rb" = "$rc" ] || fail "$label: rc differs sharing-j1=$ra sharing-par=$rb cold=$rc (see $W/t-*.out|err)"
+    rm -rf "$dir/build"
+    run_logged "$W/t-d.rc" "$W/t-d.out" "$W/t-d.err" "$dir" env ASTER_KEY_DIR="$ASTER_KEY_DIR" "$ASTER_BIN" build --jobs 1 "$@"
+    [ -f "$dir/$product" ] && [ "$(cat "$W/t-d.rc")" = 0 ] && sha_file "$dir/$product" > "$W/t-d.prod" || : > "$W/t-d.prod"
+    osum "$dir" > "$W/t-d.osum"
+    ra=$(cat "$W/t-a.rc"); rb=$(cat "$W/t-b.rc"); rc=$(cat "$W/t-c.rc"); rd=$(cat "$W/t-d.rc")
+    [ "$ra" = "$rb" ] && [ "$rb" = "$rc" ] && [ "$rc" = "$rd" ] || fail "$label: rc differs sharing-j1=$ra sharing-par=$rb cold=$rc default=$rd (see $W/t-*.out|err)"
     if [ "$ra" = 0 ]; then
-        cmp -s "$W/t-a.osum" "$W/t-b.osum" && cmp -s "$W/t-b.osum" "$W/t-c.osum" || fail "$label: .o contents differ (see $W/t-*.osum)"
-        cmp -s "$W/t-a.prod" "$W/t-b.prod" && cmp -s "$W/t-b.prod" "$W/t-c.prod" || fail "$label: product $product differs (see $W/t-*.prod)"
+        cmp -s "$W/t-a.osum" "$W/t-b.osum" && cmp -s "$W/t-b.osum" "$W/t-c.osum" && cmp -s "$W/t-c.osum" "$W/t-d.osum" || fail "$label: .o contents differ (see $W/t-*.osum)"
+        cmp -s "$W/t-a.prod" "$W/t-b.prod" && cmp -s "$W/t-b.prod" "$W/t-c.prod" && cmp -s "$W/t-c.prod" "$W/t-d.prod" || fail "$label: product $product differs (see $W/t-*.prod)"
         ok "$label"
     else
-        norm_eq "$W/t-a.out" "$W/t-b.out" && norm_eq "$W/t-b.out" "$W/t-c.out" || fail "$label: stdout differs on error (see $W/t-*.out)"
-        norm_eq "$W/t-a.err" "$W/t-b.err" && norm_eq "$W/t-b.err" "$W/t-c.err" || fail "$label: stderr differs on error (see $W/t-*.err)"
+        norm_eq "$W/t-a.out" "$W/t-b.out" && norm_eq "$W/t-b.out" "$W/t-c.out" && norm_eq "$W/t-c.out" "$W/t-d.out" || fail "$label: stdout differs on error (see $W/t-*.out)"
+        norm_eq "$W/t-a.err" "$W/t-b.err" && norm_eq "$W/t-b.err" "$W/t-c.err" && norm_eq "$W/t-c.err" "$W/t-d.err" || fail "$label: stderr differs on error (see $W/t-*.err)"
         ok "$label (error rc=$ra, identical)"
     fi
 }
 
 # cnobj_compare <label> <dir> <out-stem> [argv...]: build-cn-obj with the
 # test binary vs the cold binary (single-shot callers take no sharing
-# flag); compare rc, ms-normalised output, and the produced .o bytes.
+# flag and pass no registry key, so build-cn-obj never engages sharing
+# on either binary — this comparison is output/.o parity only and does
+# not depend on the default); compare rc, ms-normalised output, and the produced .o bytes.
 cnobj_compare() {
     label=$1; dir=$2; stem=$3; shift 3
     # Both runs write to the SAME -o path (the path is echoed in stdout),
@@ -142,7 +157,8 @@ cnobj_compare() {
 }
 
 # err_compare <label> <dir> <mode> [argv...]: cold vs sharing build of an
-# error fixture; mode j1 adds --jobs 1 to both, par adds nothing.
+# error fixture, plus a default build (no sharing flag); mode j1 adds
+# --jobs 1 to both, par adds nothing.
 # Compares rc + ms-normalised stdout+stderr.
 err_compare() {
     label=$1; dir=$2; mode=$3; shift 3
@@ -153,15 +169,21 @@ err_compare() {
     rm -rf "$dir/build"
     # shellcheck disable=SC2086
     run_logged "$W/e-shr.rc" "$W/e-shr.out" "$W/e-shr.err" "$dir" env ASTER_KEY_DIR="$ASTER_KEY_DIR" "$ASTER_BIN" build $jflag --registry-sharing "$@"
-    ra=$(cat "$W/e-cold.rc"); rb=$(cat "$W/e-shr.rc")
-    [ "$ra" = "$rb" ] || fail "$label: rc differs cold=$ra sharing=$rb (see $W/e-*.out|err)"
-    norm_eq "$W/e-cold.out" "$W/e-shr.out" || fail "$label: stdout differs (see $W/e-*.out)"
-    norm_eq "$W/e-cold.err" "$W/e-shr.err" || fail "$label: stderr differs (see $W/e-*.err)"
+    rm -rf "$dir/build"
+    # shellcheck disable=SC2086
+    run_logged "$W/e-def.rc" "$W/e-def.out" "$W/e-def.err" "$dir" env ASTER_KEY_DIR="$ASTER_KEY_DIR" "$ASTER_BIN" build $jflag "$@"
+    ra=$(cat "$W/e-cold.rc"); rb=$(cat "$W/e-shr.rc"); rd=$(cat "$W/e-def.rc")
+    [ "$ra" = "$rb" ] && [ "$rb" = "$rd" ] || fail "$label: rc differs cold=$ra sharing=$rb default=$rd (see $W/e-*.out|err)"
+    norm_eq "$W/e-cold.out" "$W/e-shr.out" && norm_eq "$W/e-shr.out" "$W/e-def.out" || fail "$label: stdout differs (see $W/e-*.out)"
+    norm_eq "$W/e-cold.err" "$W/e-shr.err" && norm_eq "$W/e-shr.err" "$W/e-def.err" || fail "$label: stderr differs (see $W/e-*.err)"
     ok "$label (rc=$ra)"
 }
 
 # test_compare <label> <dir> <needle>: aster test with the test binary vs
-# the cold binary (the test driver takes no sharing flag); compare rc +
+# the cold binary (the test driver takes no sharing flag, and its
+# per-source context never sets a registry key, so `aster test` never
+# engages sharing on either binary — this comparison is output parity
+# only and does not depend on the default); compare rc +
 # ms-normalised output, and require <needle> in the sharing output.
 test_compare() {
     label=$1; dir=$2; needle=$3
@@ -178,7 +200,7 @@ test_compare() {
 }
 
 # ---------------------------------------------------------------------------
-echo "[1/7] strict rebuild + source guards"
+echo "[1/8] strict rebuild + source guards"
 if [ "${RS_NO_REBUILD:-0}" = 1 ]; then
     [ -x "$ASTER_BIN" ] || fail "RS_NO_REBUILD=1 but ASTER_BIN is not executable: $ASTER_BIN"
     printf '  %-44s %s\n' 'using prebuilt ASTER_BIN (RS_NO_REBUILD=1)' "$ASTER_BIN"
@@ -192,7 +214,8 @@ done
 ok 'source guards'
 "$ASTER_BIN" --help | grep -qF -- '--registry-sharing' || fail "--help lacks --registry-sharing"
 "$ASTER_BIN" --help | grep -qF -- '--no-registry-sharing' || fail "--help lacks --no-registry-sharing"
-ok '--help lists both switches'
+"$ASTER_BIN" --help | grep -qF -- '--no-registry-sharing opts out' || fail "--help lacks 'on by default' for --registry-sharing"
+ok '--help lists both switches (sharing on by default)'
 
 # ---------------------------------------------------------------------------
 # Fixture writers (embedded; the R1 base is the step-2 key-probe project,
@@ -420,7 +443,7 @@ open(p, 'w').write(s)
 PY
 }
 
-echo "[2/7] R1 key-mutation matrix (.o + APK, sharing-j1 vs sharing-par vs cold)"
+echo "[2/8] R1 key-mutation matrix (.o + APK, sharing-j1 vs sharing-par vs cold vs default)"
 r1_case() { # $1 = tag, $2 = mutator function name
     d="$W/r1-$1"; write_r1_fixture "$d"; "$2" "$d"
     triple "R1 $1" "$d" "build/rsprobe.apk"
@@ -442,7 +465,7 @@ d="$W/r1-package-file"; write_pkg_fixture "$d"; mut_package_file "$d"
 triple "R1 package-file" "$d" "build/keypkg" --module-dir packages
 
 # ---------------------------------------------------------------------------
-echo "[3/7] R2 closures (.o + exe, sharing-j1 vs sharing-par vs cold)"
+echo "[3/8] R2 closures (.o + exe, sharing-j1 vs sharing-par vs cold vs default)"
 write_closure_fixture() { # $1 = dir
     d=$1; rm -rf "$d"; mkdir -p "$d/src"
     cat > "$d/aster.proj" <<'PROJ'
@@ -494,7 +517,7 @@ d="$W/r2-closure"; write_closure_fixture "$d"
 triple "R2 closures" "$d" "build/closureprobe"
 
 # ---------------------------------------------------------------------------
-echo "[4/7] R3 D2a layout/event (.o + APK, then build-cn-obj single-shot)"
+echo "[4/8] R3 D2a layout/event (.o + APK, then build-cn-obj single-shot)"
 # NOTE (pre-existing, baseline-verified, not a sharing regression): in a
 # project build a synthesised layout method cannot be called by source
 # name ("unknown variable: 页一", reproduced with the c5a953c baseline
@@ -593,7 +616,7 @@ SRC
 cnobj_compare "R3 build-cn-obj en" "$W" "r3-en" --language en "$W/r3-one-en.ast"
 
 # ---------------------------------------------------------------------------
-echo "[5/7] R4 class-heavy project (.o + APK + .so exports)"
+echo "[5/8] R4 class-heavy project (.o + APK + .so exports)"
 # Generated equivalent of the step-2 probes/classheavy project: 30 classes
 # in 3 inheritance chains (10 each), 3 interfaces, 9 interface tables,
 # 30 class vtables; roots implement one interface, derived classes
@@ -661,11 +684,13 @@ so_exports "$d" > "$W/r4-b.exp"
 # shellcheck disable=SC2086
 (cd "$d" && rm -rf build && ASTER_KEY_DIR="$ASTER_KEY_DIR" "$COLD_BIN" build --jobs 1 $COLD_FLAGS > "$W/r4-c.log" 2>&1) || fail "R4 rebuild cold failed (see $W/r4-c.log)"
 so_exports "$d" > "$W/r4-c.exp"
-cmp -s "$W/r4-a.exp" "$W/r4-b.exp" && cmp -s "$W/r4-b.exp" "$W/r4-c.exp" || fail "R4 .so exports differ (see $W/r4-*.exp)"
+(cd "$d" && rm -rf build && ASTER_KEY_DIR="$ASTER_KEY_DIR" "$ASTER_BIN" build --jobs 1 > "$W/r4-d.log" 2>&1) || fail "R4 rebuild default failed (see $W/r4-d.log)"
+so_exports "$d" > "$W/r4-d.exp"
+cmp -s "$W/r4-a.exp" "$W/r4-b.exp" && cmp -s "$W/r4-b.exp" "$W/r4-c.exp" && cmp -s "$W/r4-c.exp" "$W/r4-d.exp" || fail "R4 .so exports differ (see $W/r4-*.exp)"
 ok "R4 .so exports ($(wc -l < "$W/r4-a.exp" | tr -d ' ') symbols)"
 
 # ---------------------------------------------------------------------------
-echo "[6/7] R5 aster test (same-named method, different signatures)"
+echo "[6/8] R5 aster test (same-named method, different signatures)"
 write_r5_fixture() { # $1 = dir, $2 = variant (pass|err)
     d=$1; variant=$2; rm -rf "$d"; mkdir -p "$d/src" "$d/tests"
     cat > "$d/aster.proj" <<'PROJ'
@@ -715,7 +740,7 @@ d="$W/r5-err"; write_r5_fixture "$d" err
 test_compare "R5 test err" "$d" "function pointer expects 2 argument(s), got 1"
 
 # ---------------------------------------------------------------------------
-echo "[7/7] R6 error parity (existing fixtures, --jobs 1 and parallel)"
+echo "[7/8] R6 error parity (existing fixtures, --jobs 1 and parallel)"
 ERR_ROOT="$HOME/workspace/parallel-build"
 MS_ROOT="$HOME/workspace/ms-compile/scratch"
 for fx in "$ERR_ROOT/errproj" "$ERR_ROOT/errproj2" "$ERR_ROOT/errproj3" "$MS_ROOT/err-strlit" "$MS_ROOT/err-d2a"; do
@@ -762,5 +787,74 @@ for spec in "dup-global mut_dup_global" "dup-struct mut_dup_struct" "dup-alias m
     err_compare "R6 $tag j1" "$d" j1 --verbose
     err_compare "R6 $tag par" "$d" par --verbose
 done
+
+echo "[8/8] default-on (Q6): daemon default, both flags, diagnose parity"
+# diagnose_compare <label> <dir> <stem>: `aster diagnose` on the test
+# binary vs the cold binary; rc + stdout + stderr must match
+# byte-for-byte (no ms normalisation: diagnose prints no timings).
+# Diagnose inherits the struct default, so the default-on binary must
+# still report identical diagnostics to the default-off cold binary.
+diagnose_compare() {
+    label=$1; dir=$2; stem=$3
+    run_logged "$W/$stem.def.rc" "$W/$stem.def.out" "$W/$stem.def.err" "$dir" "$ASTER_BIN" diagnose --project "$dir"
+    run_logged "$W/$stem.cold.rc" "$W/$stem.cold.out" "$W/$stem.cold.err" "$dir" "$COLD_BIN" diagnose --project "$dir"
+    ra=$(cat "$W/$stem.def.rc"); rb=$(cat "$W/$stem.cold.rc")
+    [ "$ra" = "$rb" ] || fail "$label: rc differs default=$ra cold=$rb (see $W/$stem.*.out|err)"
+    cmp -s "$W/$stem.def.out" "$W/$stem.cold.out" || fail "$label: stdout differs (see $W/$stem.*.out)"
+    cmp -s "$W/$stem.def.err" "$W/$stem.cold.err" || fail "$label: stderr differs (see $W/$stem.*.err)"
+    ok "$label (rc=$ra)"
+}
+# D1: daemon default — a daemon build with no flag must equal the explicit
+# --registry-sharing daemon build and the cold control (.o + product).
+d="$W/d1-daemon"; write_r1_fixture "$d"
+SOCK="$W/d1-sock"; mkdir -p "$SOCK"
+stop_d1_daemon() { "$ASTER_BIN" serve stop --project "$d" --socket-dir "$SOCK" > /dev/null 2>&1 || true; }
+trap stop_d1_daemon EXIT
+setsid "$ASTER_BIN" serve --project "$d" --socket-dir "$SOCK" --detached > "$W/d1-serve.log" 2>&1 < /dev/null &
+for i in 1 2 3 4 5 6 7 8 9 10; do
+    "$ASTER_BIN" serve status --project "$d" --socket-dir "$SOCK" > /dev/null 2>&1 && break
+    sleep 1
+done
+daemon_build() { # $1=stem $2...=flags
+    stem=$1; shift
+    rm -rf "$d/build"
+    run_logged "$W/$stem.rc" "$W/$stem.out" "$W/$stem.err" "$d" env ASTER_KEY_DIR="$ASTER_KEY_DIR" "$ASTER_BIN" build --daemon --socket-dir "$SOCK" --verbose "$@"
+    [ "$(cat "$W/$stem.rc")" = 0 ] || fail "D1 daemon build $stem failed (see $W/$stem.err)"
+    sha_file "$d/build/rsprobe.apk" > "$W/$stem.prod"
+    osum "$d" > "$W/$stem.osum"
+}
+daemon_build d1-def
+daemon_build d1-on --registry-sharing
+rm -rf "$d/build"
+# shellcheck disable=SC2086
+run_logged "$W/d1-cold.rc" "$W/d1-cold.out" "$W/d1-cold.err" "$d" env ASTER_KEY_DIR="$ASTER_KEY_DIR" "$COLD_BIN" build --jobs 1 $COLD_FLAGS --verbose
+[ "$(cat "$W/d1-cold.rc")" = 0 ] || fail "D1 cold build failed (see $W/d1-cold.err)"
+sha_file "$d/build/rsprobe.apk" > "$W/d1-cold.prod"
+osum "$d" > "$W/d1-cold.osum"
+grep -q 'build: exit 0' "$W/d1-serve.log" || fail "D1 daemon did not serve the builds (see $W/d1-serve.log)"
+cmp -s "$W/d1-def.prod" "$W/d1-on.prod" && cmp -s "$W/d1-on.prod" "$W/d1-cold.prod" || fail "D1 daemon product differs (see $W/d1-*.prod)"
+cmp -s "$W/d1-def.osum" "$W/d1-on.osum" && cmp -s "$W/d1-on.osum" "$W/d1-cold.osum" || fail "D1 daemon .o contents differ (see $W/d1-*.osum)"
+ok "D1 daemon default == explicit-on == cold"
+stop_d1_daemon
+trap - EXIT
+# D2: both switches at once — the escape hatch wins, product == cold.
+d="$W/d2-both"; write_r1_fixture "$d"
+rm -rf "$d/build"
+run_logged "$W/d2.rc" "$W/d2.out" "$W/d2.err" "$d" env ASTER_KEY_DIR="$ASTER_KEY_DIR" "$ASTER_BIN" build --jobs 1 --registry-sharing --no-registry-sharing
+[ "$(cat "$W/d2.rc")" = 0 ] || fail "D2 both-flags build failed (see $W/d2.err)"
+sha_file "$d/build/rsprobe.apk" > "$W/d2.prod"; osum "$d" > "$W/d2.osum"
+rm -rf "$d/build"
+# shellcheck disable=SC2086
+run_logged "$W/d2-cold.rc" "$W/d2-cold.out" "$W/d2-cold.err" "$d" env ASTER_KEY_DIR="$ASTER_KEY_DIR" "$COLD_BIN" build --jobs 1 $COLD_FLAGS
+[ "$(cat "$W/d2-cold.rc")" = 0 ] || fail "D2 cold build failed (see $W/d2-cold.err)"
+sha_file "$d/build/rsprobe.apk" > "$W/d2-cold.prod"; osum "$d" > "$W/d2-cold.osum"
+cmp -s "$W/d2.prod" "$W/d2-cold.prod" && cmp -s "$W/d2.osum" "$W/d2-cold.osum" || fail "D2 both-flags differs from cold (see $W/d2*.prod|osum)"
+ok "D2 both flags == cold (escape hatch wins)"
+# D3: diagnose on an error fixture — default vs cold, byte-identical.
+d="$W/d3-diag-err"; write_r1_fixture "$d"; mut_dup_global "$d"
+diagnose_compare "D3 diagnose error parity" "$d" d3
+# D4: diagnose on a clean fixture — default vs cold, byte-identical.
+d="$W/d4-diag-ok"; write_r1_fixture "$d"
+diagnose_compare "D4 diagnose clean parity" "$d" d4
 
 echo "PASS: registry-sharing-checks: $PASS_N cases"

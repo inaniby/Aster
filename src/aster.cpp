@@ -14159,7 +14159,7 @@ const char* kUsage="Aster bootstrap compiler v" ASTER_VERSION_STRING "\n"
 "                 input — any doubt falls back to the file-hash path.\n"
 "  --registry-sharing  reuse one built declaration registry across the\n"
 "                 build's TUs instead of rebuilding it per TU\n"
-"                 (experimental, opt-in, off by default). Serial,\n"
+"                 (on by default; --no-registry-sharing opts out). Serial,\n"
 "                 parallel and daemon builds all share it inside the\n"
 "                 build's worker process; the daemon also keeps the\n"
 "                 built table for the next request with the same\n"
@@ -26773,7 +26773,7 @@ static bool cnGlobalDeclarationsMatch(const aster_cn::Statement& first,
 // the step-1 body modulo the moved clears -- and the entry clears (step
 // 1 of section 1.3) stay in cnProgramToAster, where they are skipped on
 // a front hit.
-// Registry-sharing step 2 (full, serial-first, opt-in): the shared front
+// Registry-sharing step 2 (full, serial-first): the shared front
 // built once per program key. There is no undo log: the per-TU back
 // writes no shared table the front must restore -- thunk signatures are
 // re-inserted identically every TU, and the vtable structs are built by
@@ -35889,7 +35889,7 @@ struct BilingualBuildOpts {
     // default (user decision 2026-11-27); --no-decl-invalidation opts out.
     // The daemon forwards it through the build request.
     bool declInvalidation=true;
-    // Registry-sharing step 3 (full, opt-in, default off per Q6):
+    // Registry-sharing step 3 (full, on by default per Q6, 2026-11-29):
     // share one built declaration registry across the build's TUs
     // instead of rebuilding it per TU. The parent builds the front
     // once before the TU loop and fork workers inherit it (CoW,
@@ -35900,7 +35900,7 @@ struct BilingualBuildOpts {
     // per build request (Q5 step 1): the daemon worker is the
     // parent that builds the front once, so the ~17 ms/dirty TU
     // saving lands inside daemon builds too.
-    bool registrySharing=false;
+    bool registrySharing=true;
     // Phase 3: diagnose-only mode (DESIGN.md §6.3). The TU loop still runs
     // (type errors only surface in lowering), but the function returns
     // right after it — no link, no packaging, no signature — and every
@@ -40104,12 +40104,12 @@ int main(int argc,char**argv){
             // Phase 2: --decl-invalidation is on by default (user decision
             // 2026-11-27); --no-decl-invalidation opts out.
             bool declInvalidation=true;
-            // Registry-sharing step 2: opt-in, default off (Q6);
+            // Registry-sharing step 2: on by default (Q6, 2026-11-29);
             // --no-registry-sharing always wins and is the permanent
             // escape hatch (Q7). Forwarded to the daemon per build
             // request (Q5 step 1), so daemon builds share the
             // registry inside the worker exactly like cold builds.
-            bool registrySharing=false, noRegistrySharing=false;
+            bool registrySharing=true, noRegistrySharing=false;
             std::string socketDirOpt;
             unsigned jobs=0; // 0 = default (online CPUs); --jobs 1 restores the serial build
             std::vector<std::string> bilingualModuleDirs;
