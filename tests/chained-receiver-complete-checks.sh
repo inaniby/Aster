@@ -73,6 +73,9 @@
 #   [C95]–[C98] 遗留三轮 (2) 串内光标：`"a.`（成员点在串内）/ `foo("a.`（串内
 #         参数）/ 串后成员访问（对照）/ `@import("demo.`（导入路径串内）。
 #         见 ~/workspace/cold-compile/chained-receiver-leftovers-3/ §1–§2。
+#   [C99]–[C102] 结构字段 name_zh（2026-11-29）：`v.数` → 数据/数量、
+#         `v.数据` → 数据、`v.容量` → 容量；JSON 的 name_zh 同值。见
+#         ~/workspace/cold-compile/struct-field-name-zh/ §1–§4。
 #
 # 遗留五项见 ~/workspace/cold-compile/chained-receiver-leftovers/PROGRESS.md §1–§4。
 # 夹具说明：a1/a11/a13 的字段别名类型后端拒（A-060），夹具是 parse-only（能解析、
@@ -321,6 +324,24 @@ count	field	count: i32		member
 cap	field	cap: i32		member
 EOF
 }
+exp_vec32_zh() { # struct-field name_zh (C99-C102): Chinese prefixes filter Vec32 fields.
+    cat > "$W/out/exp-vec32-shu.txt" <<'EOF'
+数据	field	data: ptr		member
+数量	field	count: i32		member
+EOF
+    cat > "$W/out/exp-vec32-shuju.txt" <<'EOF'
+数据	field	data: ptr		member
+EOF
+    cat > "$W/out/exp-vec32-rongliang.txt" <<'EOF'
+容量	field	cap: i32		member
+EOF
+    cat > "$W/out/exp-vec32-shu-json.txt" <<'EOF'
+[
+  {"name": "data", "name_zh": "数据", "kind": "field", "signature": "data: ptr", "package": "", "doc": "", "doc_en": "", "source": "member"},
+  {"name": "count", "name_zh": "数量", "kind": "field", "signature": "count: i32", "package": "", "doc": "", "doc_en": "", "source": "member"}
+]
+EOF
+}
 exp_app_members
 exp_nei_members
 exp_one_ji
@@ -335,6 +356,7 @@ exp_counter_members
 exp_get_only
 exp_counter_zh_members
 exp_vec32_members
+exp_vec32_zh
 
 # ---------------------------------------------------------------------------
 # Fixtures.
@@ -679,6 +701,27 @@ fn main(): i32 {
 let v: Vec32;
 return v.;
 }
+SRC
+cat > "$W/cases/cr6/src/main-vec32-zh-shu.ast" <<'SRC'
+// aster:language=zh
+方法 启动方法(): 整数
+变量 v: Vec32
+返回 v.数
+结束 方法
+SRC
+cat > "$W/cases/cr6/src/main-vec32-zh-shuju.ast" <<'SRC'
+// aster:language=zh
+方法 启动方法(): 整数
+变量 v: Vec32
+返回 v.数据
+结束 方法
+SRC
+cat > "$W/cases/cr6/src/main-vec32-zh-rongliang.ast" <<'SRC'
+// aster:language=zh
+方法 启动方法(): 整数
+变量 v: Vec32
+返回 v.容量
+结束 方法
 SRC
 cat > "$W/cases/cr6/src/main-local-app.ast" <<'SRC'
 // aster:language=en
@@ -1388,5 +1431,23 @@ check_exact c97 "$W/out/exp-en-app-members.txt" 'C97 "a" + x. gives count label 
 echo '[C98] dot inside an import path string'
 complete_at c98 "$ASTER_BIN" "$W/cases/l3/src/main-q8.ast" '@import("demo.' '@import("demo.|'
 check_empty c98 'C98 @import("demo. inside a string gives 0 rows'
+
+# ---------------------------------------------------------------------------
+# [C99]-[C102] struct-field name_zh: a Chinese prefix after `v.` (v: Vec32)
+# filters to the field whose name_zh it prefixes; JSON carries name_zh.
+# ---------------------------------------------------------------------------
+echo '[C99] Chinese prefix 数 matches data and count'
+complete_at c99 "$ASTER_BIN" "$W/cases/cr6/src/main-vec32-zh-shu.ast" '返回 v.数' '返回 v.数|'
+check_exact c99 "$W/out/exp-vec32-shu.txt" 'C99 v.数 gives 数据 数量'
+echo '[C100] Chinese prefix 数据 matches data only'
+complete_at c100 "$ASTER_BIN" "$W/cases/cr6/src/main-vec32-zh-shuju.ast" '返回 v.数据' '返回 v.数据|'
+check_exact c100 "$W/out/exp-vec32-shuju.txt" 'C100 v.数据 gives 数据'
+echo '[C101] Chinese prefix 容量 matches cap only'
+complete_at c101 "$ASTER_BIN" "$W/cases/cr6/src/main-vec32-zh-rongliang.ast" '返回 v.容量' '返回 v.容量|'
+check_exact c101 "$W/out/exp-vec32-rongliang.txt" 'C101 v.容量 gives 容量'
+echo '[C102] JSON: v.数 carries name_zh'
+CUR102=$(cursor_for "$W/cases/cr6/src/main-vec32-zh-shu.ast" '返回 v.数' '返回 v.数|' "$W/out/c102.stdin")
+run c102 "$ASTER_BIN" json "$CUR102" "$W/cases/cr6/src/main-vec32-zh-shu.ast" "$W/out/c102.stdin"
+check_exact c102 "$W/out/exp-vec32-shu-json.txt" 'C102 v.数 JSON has name_zh 数据/数量'
 
 echo "PASS: chained-receiver-complete-checks: $PASS_N cases"

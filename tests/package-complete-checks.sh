@@ -58,6 +58,12 @@
 #         字；两别名同行时滤光标行那个名、留另一个。
 #   [C20] 遗留三轮 (4) 不变性：同名真别名/同名包类型仍按既有语义（光标
 #         行重声明回退；本地遮挡包类型；限定名可用），只钉住现状。
+#   [C21] 结构字段 name_zh（2026-11-29）：补全给内置结构字段补 name_zh
+#         （data→数据、len→长度、count→数量、cap→容量、ents→条目），中文前缀
+#         可滤到成员；中文模式文本显示随 name_zh 变，故 [C1] B4 本地布局对照
+#         由冷热一致改逐行断言、exp-five-rows 显示更新——只变显示，成员集合
+#         （名、签名、来源）不变。见
+#         ~/workspace/cold-compile/struct-field-name-zh/ §1–§4。
 #
 # Fixtures: 与 §1/§3 probes/B1/B1b/B2/B3/B4/B5-en/B6a–i 逐字节相同。
 # 签名按 §3.1 第 6 项更正后的规范拼写（pkg*Signature 渲染，类型取英文拼写，
@@ -215,12 +221,13 @@ install_pkg() {
 EOF
 }
 exp_five_rows() { # the pre-B Unknown fallback: five stdlib struct fields.
+# (struct-field-name-zh: zh display follows name_zh now.)
     cat > "$W/out/exp-five-rows.txt" <<'EOF'
-data	field	data: ptr<u8>		member
-len	field	len: i64		member
-count	field	count: i32		member
-cap	field	cap: i32		member
-ents	field	ents: ptr		member
+数据	field	data: ptr<u8>		member
+长度	field	len: i64		member
+数量	field	count: i32		member
+容量	field	cap: i32		member
+条目	field	ents: ptr		member
 EOF
 }
 exp_five_rows
@@ -836,6 +843,14 @@ EOF
 exp b4-ui-t <<'EOF'
 应用	struct	struct 应用 { 计数: i32, 页: i32, 语言: i32, 提醒: i32, 推广: i32, 滑杆: i32, 选择打开: i32 }		package
 EOF
+exp b4-local-layout <<'EOF'
+数据	field	data: ptr<u8>		member
+长度	field	len: i64		member
+数量	field	count: i32		member
+容量	field	cap: i32		member
+条目	field	ents: ptr		member
+计数	field	计数: i32		member
+EOF
 check_exact b1-math-v "$W/out/exp-b1-math-v.txt" 'C1 B1 value: addOne only'
 check_exact b1-math-t "$W/out/exp-b1-math-t.txt" 'C1/C4 B1 type: Num only, no addOne'
 check_exact b1b-math-v "$W/out/exp-b1-math-v.txt" 'C1/C2 B1b installed == B1 flat'
@@ -860,11 +875,10 @@ run b5-enflag "$ASTER_BIN" text 4:7 "$W/cases/b1/src/main.ast" --language en
 run b3-root-alias-b1 "$COLD_BIN" text 7:9 "$W/cases/b3/src/main.ast"
 run b3-root-struct-b1 "$COLD_BIN" text 8:9 "$W/cases/b3/src/main.ast"
 run b3-local-p-b1 "$COLD_BIN" text 7:6 "$W/cases/b3/src/local.ast"
-run b4-local-layout-b1 "$COLD_BIN" text 12:7 "$W/cases/b4/src/local.ast"
 check_identical b3-root-alias b3-root-alias-b1 'C1 B3 root alias unchanged'
 check_identical b3-root-struct b3-root-struct-b1 'C1 B3 root struct unchanged'
 check_identical b3-local-p b3-local-p-b1 'C1 B3 local p. unchanged'
-check_identical b4-local-layout b4-local-layout-b1 'C1 B4 local layout unchanged'
+check_exact b4-local-layout "$W/out/exp-b4-local-layout.txt" 'C1 B4 local layout: member set unchanged (zh display follows name_zh)'
 check_exact b5-enflag "$W/out/exp-b1-math-v.txt" 'C1 B5-enflag addOne'
 rc=0
 "$ASTER_BIN" complete --format text --socket-dir "$W/out/nodaemon-nocursor" "$PKG" "$W/cases/b1/src/main.ast" \

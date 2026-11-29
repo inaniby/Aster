@@ -34527,6 +34527,22 @@ static std::string cmpReturnOfMethodSignature(const std::string& sig) {
     if (close == std::string::npos) return std::string();
     return sig.substr(close + 3);
 }
+// Chinese display names for the built-in container fields, completion-only.
+// The language itself spells these fields in English (cnCanonicalFieldName
+// only maps string_view data/len in code), so this table feeds name_zh on
+// member candidates: cmpFilterPrefix matches Chinese prefixes against it
+// and cmpDisplayName shows it in zh mode. data/len agree with
+// cnCanonicalFieldName; count is 数量 (not 长度, which len already owns —
+// the stdlib doc prose calling count 长度 is loose wording); cap is 容量,
+// ents is 条目. Any other field name gets "" (no Chinese name).
+static std::string cmpFieldNameZh(const std::string& fieldName) {
+    if (fieldName == "data") return "数据";
+    if (fieldName == "len") return "长度";
+    if (fieldName == "count") return "数量";
+    if (fieldName == "cap") return "容量";
+    if (fieldName == "ents") return "条目";
+    return std::string();
+}
 // Manifest struct signatures carry their fields ("struct Buf { data: ptr,
 // count: i32, cap: i32 }"), so stdlib struct members need no source read.
 static void cmpStructFieldsFromSignature(const std::string& sig,
@@ -34546,7 +34562,7 @@ static void cmpStructFieldsFromSignature(const std::string& sig,
             const std::string fname = trimWs(field.substr(0, colon));
             const std::string ftype = trimWs(field.substr(colon + 1));
             if (!fname.empty())
-                members.push_back(CmpCandidate{fname, "", "field",
+                members.push_back(CmpCandidate{fname, cmpFieldNameZh(fname), "field",
                                                fname + ": " + ftype, "", "", "", "member"});
         }
         if (comma == std::string::npos) break;
@@ -34583,7 +34599,7 @@ static void cmpCollectFile(const aster_cn::Program& prog, const std::string& sou
         if (onlyPublic && s.visibility != "public") continue;
         std::vector<CmpCandidate> members;
         for (const auto& f : s.fields)
-            members.push_back(CmpCandidate{f.name, "", "field", cmpFieldSignature(f),
+            members.push_back(CmpCandidate{f.name, cmpFieldNameZh(f.name), "field", cmpFieldSignature(f),
                                            "", "", "", sourceLabel});
         addType(s.name, "struct", pkgStructSignature(s), std::move(members),
                 docFor(s.line));
@@ -34601,7 +34617,7 @@ static void cmpCollectFile(const aster_cn::Program& prog, const std::string& sou
         if (onlyPublic && c.visibility != "public") continue;
         std::vector<CmpCandidate> members;
         for (const auto& f : c.fields)
-            members.push_back(CmpCandidate{f.name, "", "field", cmpFieldSignature(f),
+            members.push_back(CmpCandidate{f.name, cmpFieldNameZh(f.name), "field", cmpFieldSignature(f),
                                            "", "", "", sourceLabel});
         for (const auto& m : c.methods) {
             members.push_back(CmpCandidate{m.name, "", "method", pkgMethodSignature(m),
@@ -36291,7 +36307,7 @@ static int cmpCompleteWithCursor(const PkgManifest& manifest, bool zh,
                     if (!scope.count(f.name)) {
                         scope[f.name] = f.typeName;
                         scopeCands.push_back(CmpCandidate{
-                            f.name, "", "field", cmpFieldSignature(f), "", "", "",
+                            f.name, cmpFieldNameZh(f.name), "field", cmpFieldSignature(f), "", "", "",
                             "file"});
                     }
                 }
