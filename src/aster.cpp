@@ -24522,6 +24522,47 @@ static std::string cnRewriteImportedType(const std::string& name,
                                          const CnImportedModule* owner,
                                          const CnAliasModules& aliases,
                                          unsigned line, unsigned column) {
+    // Closure / function types `closure(P1, P2): R` / `fn(P1, P2): R`
+    // (the parser's internal spelling either way): rewrite each parameter
+    // type and the return type. Without this, a closure type naming a
+    // package type keeps the bare name and lowering fails with A-060.
+    // Array dimensions live outside the type string, so there is no
+    // suffix to preserve. Composes with the generic form below through
+    // the recursion (`指针<闭包(点): 整数>` and the like).
+    for (const size_t prefixLen : {size_t{8}, size_t{3}}) {
+        if (name.size() < prefixLen) continue;
+        const std::string prefix = name.substr(0, prefixLen);
+        if (prefix != "closure(" && prefix != "fn(") continue;
+        size_t depth = 0;
+        size_t close = std::string::npos;
+        for (size_t i = prefixLen - 1; i < name.size(); ++i) {
+            if (name[i] == '(') ++depth;
+            else if (name[i] == ')' && --depth == 0) { close = i; break; }
+        }
+        if (close == std::string::npos || close + 2 >= name.size() || name[close + 1] != ':')
+            return name;
+        const std::string inner = name.substr(prefixLen, close - prefixLen);
+        std::string rebuilt = prefix;
+        size_t start = 0;
+        size_t innerDepth = 0;
+        bool first = true;
+        for (size_t i = 0; i <= inner.size(); ++i) {
+            if (i == inner.size() || (inner[i] == ',' && innerDepth == 0)) {
+                if (!first) rebuilt += ",";
+                first = false;
+                rebuilt += cnRewriteImportedType(inner.substr(start, i - start), owner, aliases,
+                                                 line, column);
+                start = i + 1;
+            } else if (inner[i] == '(') {
+                ++innerDepth;
+            } else if (inner[i] == ')') {
+                --innerDepth;
+            }
+        }
+        rebuilt += "):";
+        rebuilt += cnRewriteImportedType(name.substr(close + 2), owner, aliases, line, column);
+        return rebuilt;
+    }
     // Generic form `指针<T>` / `ptr<T>`: rewrite the element type (the
     // outer name passes through unchanged for builtins). Without this, a
     // package declaration taking `指针<包结构>` keeps the unprefixed inner
@@ -24570,6 +24611,10 @@ static std::string cnRewriteImportedType(const std::string& name,
     if (aliasName != owner->aliases.end()) return aliasName->second;
     return name;
 }
+
+static void cnRewriteImportedStatement(aster_cn::Statement& statement,
+                                       const CnImportedModule* owner,
+                                       const CnAliasModules& aliases);
 
 static void cnRewriteImportedExpression(aster_cn::Expression& expression,
                                         const CnImportedModule* owner,
@@ -24821,6 +24866,20 @@ static void cnRewriteImportedExpression(aster_cn::Expression& expression,
                 return;
             }
         }
+    }
+    if (expression.kind == "ClosureExpression" && expression.closure) {
+        // A closure body is a statement list on the closure, not a child:
+        // rewrite its signature types and walk the body like a method
+        // body, so package symbols used inside a closure get their
+        // prefixed names. Captures are local names and are never renamed.
+        expression.closure->returnType = cnRewriteImportedType(
+            expression.closure->returnType, owner, aliases, expression.line, expression.column);
+        for (auto& parameter : expression.closure->parameters)
+            parameter.typeName = cnRewriteImportedType(parameter.typeName, owner, aliases,
+                                                       expression.line, expression.column);
+        for (auto& statement : expression.closure->body)
+            cnRewriteImportedStatement(statement, owner, aliases);
+        return;
     }
     for (auto& child : expression.children)
         cnRewriteImportedExpression(child, owner, aliases, rewriteFunctionValues);
