@@ -34562,6 +34562,17 @@ static const char* kCmpTypeAliases[][2] = {
     {"VecPtr", "指针向量"},
     {"Map", "映射"},
 };
+// Chinese display name of a manifest struct, for isType candidates: the
+// alias whose first byte is non-ASCII is the Chinese spelling (the table
+// also holds string_view, the language's English builtin spelling for
+// AsterStringView). "" when the canonical name has no Chinese alias, so
+// unrelated types (package types, user structs) are untouched.
+static std::string cmpTypeNameZh(const std::string& canonical) {
+    for (const auto& a : kCmpTypeAliases)
+        if (canonical == a[0] && ((unsigned char)a[1][0] >= 0x80))
+            return std::string(a[1]);
+    return std::string();
+}
 // Manifest struct signatures carry their fields ("struct Buf { data: ptr,
 // count: i32, cap: i32 }"), so stdlib struct members need no source read.
 static void cmpStructFieldsFromSignature(const std::string& sig,
@@ -36597,7 +36608,9 @@ static int cmpCompleteWithCursor(const PkgManifest& manifest, bool zh,
         for (const auto& t : types) {
             if (t.second.kind == "struct" || t.second.kind == "enum" ||
                 t.second.kind == "class" || t.second.kind == "type")
-                cands.push_back(CmpCandidate{t.second.name, "", t.second.kind,
+                cands.push_back(CmpCandidate{t.second.name,
+                                             cmpTypeNameZh(t.second.name),
+                                             t.second.kind,
                                              t.second.signature, "", "", "", ""});
         }
         for (const auto& e : manifest.exports) {
