@@ -62,6 +62,11 @@
 #         `f().`（局部闭包变量作调用头）/ `f().count.` / `fns[0]().`。
 #   [C72]–[C73] 单段对照：`v.`（Vec32）与本地 `x.`（x: App）冷热逐字节一致（(B) 归一化
 #         不改变已能走通的单段输出）。
+#   [C74]–[C81] 遗留二轮 (1) callCallee 门：`f().`（f(): Math.App / ptr<Math.App> /
+#         ptr<App>）/ 裸名对照 / i32 与未知返回对照（并集）/ `f().count.`（0 行）/
+#         包函数调用头 `Math.getApp().`。
+#   [C82]–[C88] 遗留二轮 (2) 字符串：`foo("a)b").` / `foo("a)b").`（裸返回）/
+#         `foo("a(b").` / `arr["a]b"].` / 三个解析对照（先赋值再取成员）。
 #
 # 遗留五项见 ~/workspace/cold-compile/chained-receiver-leftovers/PROGRESS.md §1–§4。
 # 夹具说明：a1/a11/a13 的字段别名类型后端拒（A-060），夹具是 parse-only（能解析、
@@ -642,6 +647,149 @@ let x: App;
 return x.;
 }
 SRC
+# Fixtures for leftovers-2 (1): callCallee gate (C74–C81).
+cat > "$W/cases/cr6/src/main-callret.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+fn f(): Math.App {
+let r: Math.App = Math.getApp();
+return r;
+}
+fn main(): i32 {
+return f().
+}
+SRC
+cat > "$W/cases/cr6/src/main-callret-ptr.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+fn f(): ptr<Math.App> {
+let r: Math.App = Math.getApp();
+return &r;
+}
+fn main(): i32 {
+return f().
+}
+SRC
+cat > "$W/cases/cr6/src/main-callret-localptr.ast" <<'SRC'
+// aster:language=en
+struct App { count: i32, label: string }
+fn f(): ptr<App> {
+let a: App;
+return &a;
+}
+fn main(): i32 {
+return f().
+}
+SRC
+cat > "$W/cases/cr6/src/main-callret-bare.ast" <<'SRC'
+// aster:language=en
+struct App { count: i32, label: string }
+fn f(): App {
+let a: App;
+return a;
+}
+fn main(): i32 {
+return f().
+}
+SRC
+cat > "$W/cases/cr6/src/main-callret-i32.ast" <<'SRC'
+// aster:language=en
+fn f(): i32 { return 0; }
+fn main(): i32 {
+return f().
+}
+SRC
+cat > "$W/cases/cr6/src/main-callret-unknown.ast" <<'SRC'
+// aster:language=en
+fn f(): Nope {
+let x: i32 = 0;
+return x;
+}
+fn main(): i32 {
+return f().
+}
+SRC
+sed 's/return f()\./return f().count./' "$W/cases/cr6/src/main-callret.ast" > "$W/cases/cr6/src/main-callret-then-i32.ast"
+cat > "$W/cases/cr6/src/main-callret-pkg.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+fn main(): i32 {
+return Math.getApp().
+}
+SRC
+# Fixtures for leftovers-2 (2): strings in chain scans (C82–C88).
+cat > "$W/cases/cr6/src/main-strcall.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+fn foo(s: string): Math.App {
+return Math.getApp();
+}
+fn main(): i32 {
+return foo("a)b").
+}
+SRC
+cat > "$W/cases/cr6/src/main-strcall-bare.ast" <<'SRC'
+// aster:language=en
+struct App { count: i32, label: string }
+fn foo(s: string): App {
+let a: App;
+return a;
+}
+fn main(): i32 {
+return foo("a)b").
+}
+SRC
+cat > "$W/cases/cr6/src/main-strcall-open.ast" <<'SRC'
+// aster:language=en
+struct App { count: i32, label: string }
+fn foo(s: string): App {
+let a: App;
+return a;
+}
+fn main(): i32 {
+return foo("a(b").
+}
+SRC
+cat > "$W/cases/cr6/src/main-stridx.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+fn main(): i32 {
+let arr: Math.App[2] = [Math.getApp(), Math.getApp()];
+return arr["a]b"].
+}
+SRC
+cat > "$W/cases/cr6/src/main-strcall-qc.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+fn foo(s: string): Math.App {
+return Math.getApp();
+}
+fn main(): i32 {
+let q = foo("a)b");
+return q.
+}
+SRC
+cat > "$W/cases/cr6/src/main-strcall-oc.ast" <<'SRC'
+// aster:language=en
+struct App { count: i32, label: string }
+fn foo(s: string): App {
+let a: App;
+return a;
+}
+fn main(): i32 {
+let q = foo("a(b");
+return q.
+}
+SRC
+cat > "$W/cases/cr6/src/main-stridx-qc.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+fn main(): i32 {
+let arr: Math.App[2] = [Math.getApp(), Math.getApp()];
+let q = arr["a]b"];
+return q.
+}
+SRC
 mkproj cr7
 cat > "$W/cases/cr7/packages/ui.ast" <<'SRC'
 包名 demo.ui
@@ -979,5 +1127,58 @@ echo '[C73] single-segment local struct, cold vs fix'
 complete_at c73a "$ASTER_BIN" "$W/cases/cr6/src/main-local-app.ast" 'return x.' 'return x.|'
 complete_at c73b "$COLD_BIN" "$W/cases/cr6/src/main-local-app.ast" 'return x.' 'return x.|'
 check_identical c73a c73b 'C73 x. (x: App) is byte-identical cold vs fix'
+
+# ---------------------------------------------------------------------------
+# [C74]–[C81] leftovers-2 (1): callCallee gate for qualified/pointer returns.
+# ---------------------------------------------------------------------------
+echo '[C74] call on a function returning a qualified type'
+complete_at c74 "$ASTER_BIN" "$W/cases/cr6/src/main-callret.ast" 'return f().' 'return f().|'
+check_exact c74 "$W/out/exp-en-app-members.txt" 'C74 f(). (f(): Math.App) gives count label'
+echo '[C75] call on a function returning a pointer to a qualified type'
+complete_at c75 "$ASTER_BIN" "$W/cases/cr6/src/main-callret-ptr.ast" 'return f().' 'return f().|'
+check_exact c75 "$W/out/exp-en-app-members.txt" 'C75 f(). (f(): ptr<Math.App>) gives count label'
+echo '[C76] call on a function returning a pointer to a local type'
+complete_at c76 "$ASTER_BIN" "$W/cases/cr6/src/main-callret-localptr.ast" 'return f().' 'return f().|'
+check_exact c76 "$W/out/exp-en-app-members.txt" 'C76 f(). (f(): ptr<App>) gives count label'
+echo '[C77] call on a function returning a bare local type, control'
+complete_at c77 "$ASTER_BIN" "$W/cases/cr6/src/main-callret-bare.ast" 'return f().' 'return f().|'
+check_exact c77 "$W/out/exp-en-app-members.txt" 'C77 f(). (f(): App) gives count label'
+echo '[C78] call on a function returning i32, control'
+complete_at c78 "$ASTER_BIN" "$W/cases/cr6/src/main-callret-i32.ast" 'return f().' 'return f().|'
+check_exact c78 "$W/out/exp-five-rows.txt" 'C78 f(). (f(): i32) stays the union'
+echo '[C79] call on a function returning an unknown type, control'
+complete_at c79 "$ASTER_BIN" "$W/cases/cr6/src/main-callret-unknown.ast" 'return f().' 'return f().|'
+check_exact c79 "$W/out/exp-five-rows.txt" 'C79 f(). (f(): Nope) stays the union'
+echo '[C80] qualified return then integer field'
+complete_at c80 "$ASTER_BIN" "$W/cases/cr6/src/main-callret-then-i32.ast" 'return f().count.' 'return f().count.|'
+check_empty c80 'C80 f().count. gives 0 rows'
+echo '[C81] package function call head'
+complete_at c81 "$ASTER_BIN" "$W/cases/cr6/src/main-callret-pkg.ast" 'return Math.getApp().' 'return Math.getApp().|'
+check_exact c81 "$W/out/exp-en-app-members.txt" 'C81 Math.getApp(). gives count label'
+
+# ---------------------------------------------------------------------------
+# [C82]–[C88] leftovers-2 (2): strings in chain scans.
+# ---------------------------------------------------------------------------
+echo '[C82] call with a close paren inside a string argument'
+complete_at c82 "$ASTER_BIN" "$W/cases/cr6/src/main-strcall.ast" 'return foo("a)b").' 'return foo("a)b").|'
+check_exact c82 "$W/out/exp-en-app-members.txt" 'C82 foo("a)b"). gives count label'
+echo '[C83] same, bare local return'
+complete_at c83 "$ASTER_BIN" "$W/cases/cr6/src/main-strcall-bare.ast" 'return foo("a)b").' 'return foo("a)b").|'
+check_exact c83 "$W/out/exp-en-app-members.txt" 'C83 foo("a)b"). (bare return) gives count label'
+echo '[C84] call with an open paren inside a string argument'
+complete_at c84 "$ASTER_BIN" "$W/cases/cr6/src/main-strcall-open.ast" 'return foo("a(b").' 'return foo("a(b").|'
+check_exact c84 "$W/out/exp-en-app-members.txt" 'C84 foo("a(b"). gives count label'
+echo '[C85] index with a bracket inside a string'
+complete_at c85 "$ASTER_BIN" "$W/cases/cr6/src/main-stridx.ast" 'return arr["a]b"].' 'return arr["a]b"].|'
+check_exact c85 "$W/out/exp-en-app-members.txt" 'C85 arr["a]b"]. gives count label'
+echo '[C86] parse control: string-paren call assigned first'
+complete_at c86 "$ASTER_BIN" "$W/cases/cr6/src/main-strcall-qc.ast" 'return q.' 'return q.|'
+check_exact c86 "$W/out/exp-en-app-members.txt" 'C86 q. (q = foo("a)b")) gives count label'
+echo '[C87] parse control: string-paren call assigned first, open paren'
+complete_at c87 "$ASTER_BIN" "$W/cases/cr6/src/main-strcall-oc.ast" 'return q.' 'return q.|'
+check_exact c87 "$W/out/exp-en-app-members.txt" 'C87 q. (q = foo("a(b")) gives count label'
+echo '[C88] parse control: string-bracket index assigned first'
+complete_at c88 "$ASTER_BIN" "$W/cases/cr6/src/main-stridx-qc.ast" 'return q.' 'return q.|'
+check_exact c88 "$W/out/exp-en-app-members.txt" 'C88 q. (q = arr["a]b"]) gives count label'
 
 echo "PASS: chained-receiver-complete-checks: $PASS_N cases"

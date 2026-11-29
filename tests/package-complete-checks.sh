@@ -43,6 +43,12 @@
 #         ~/workspace/cold-compile/isType-english-repair/ §1–§2）。
 #         字段位置今天已解析、中文位置第一段即解析成功，不进重试；
 #         中文 isType 也因此多出导入包类型（与 isMember 一致）。
+#         （2026-11-29 遗留二轮：第 3 项修掉别名自身候选后，`type T =`
+#         由 24 行变 23 行，T 不再列出；见 [C16]。）
+#   [C15] 遗留二轮 (2) 修补侧：字符串/字符字面量里的括号不再骗过
+#         修补扫描（owed closers / isHeader），`let y:` 修后出包类型。
+#   [C16] 遗留二轮 (3)：`type T =` / `类型 点 =` 不再把自身列为候选；
+#         别处真别名仍列出，只滤光标行声明的那个名。
 #
 # Fixtures: 与 §1/§3 probes/B1/B1b/B2/B3/B4/B5-en/B6a–i 逐字节相同。
 # 签名按 §3.1 第 6 项更正后的规范拼写（pkg*Signature 渲染，类型取英文拼写，
@@ -454,6 +460,74 @@ x: 整数
 变量 y:
 返回 0
 结束 方法
+SRC
+# Fixtures [C15]: strings in the repair scan (leftover-2 (2), repair side).
+# Same one-liner shape as main-oneline.ast, with a string/char literal
+# holding a paren before the dangling `let y:` on the same line.
+cat > "$W/cases/istype/src/main-str1.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+fn main(): i32 { let s = "a("; let y:
+}
+SRC
+cat > "$W/cases/istype/src/main-str1b.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+fn main(): i32 { let s = "a("; let y: }
+SRC
+cat > "$W/cases/istype/src/main-str1c.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+fn main(): i32 { let s = "ab"; let y:
+}
+SRC
+cat > "$W/cases/istype/src/main-str6.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+fn main(): i32 { let c: char = '('; let y:
+}
+SRC
+cat > "$W/cases/istype/src/main-str6c.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+fn main(): i32 { let c: char = 'x'; let y:
+}
+SRC
+# Fixtures [C16]: alias self-candidate (leftover-2 (3)).
+cat > "$W/cases/istype/src/main-zh-alias.ast" <<'SRC'
+// aster:language=zh
+@导入("demo.math").别名("数学")
+结构 本地
+x: 整数
+结束 结构
+类型 点 =
+方法 启动(): 整数
+返回 0
+结束 方法
+SRC
+cat > "$W/cases/istype/src/main-alias-real.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+struct Mine {
+x: i32
+}
+type T = i32;
+fn main(): i32 {
+let y:
+return 0;
+}
+SRC
+cat > "$W/cases/istype/src/main-alias-u.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+struct Mine {
+x: i32
+}
+type T = i32;
+type U =
+fn main(): i32 {
+return 0;
+}
 SRC
 
 # ---------------------------------------------------------------------------
@@ -977,7 +1051,7 @@ check_exact ist-let "$W/out/exp-ist-let.txt" 'C14 let y: now gives Mine + Num (2
 check_exact ist-param "$W/out/exp-ist-let.txt" 'C14 fn f(x: now gives Mine + Num'
 check_exact ist-ret "$W/out/exp-ist-let.txt" 'C14 fn f(): now gives Mine + Num'
 check_exact ist-oneline "$W/out/exp-ist-let.txt" 'C14 one-liner let y: now gives Mine + Num'
-check_exact ist-alias "$W/out/exp-ist-alias.txt" 'C14 type T = now gives Mine + T + Num (24 rows)'
+check_exact ist-alias "$W/out/exp-ist-let.txt" 'C14 type T = now gives Mine + Num, no T (23 rows)'
 check_exact ist-field "$W/out/exp-ist-field.txt" 'C14 struct field x: now gives S + Num (23 rows)'
 check_exact ist-partial "$W/out/exp-ist-partial.txt" 'C14 let y: N prefix filters to Num only'
 check_exact ist-zh "$W/out/exp-ist-zh.txt" 'C14 Chinese let y: now also gives Num (23 rows)'
@@ -992,6 +1066,94 @@ check_exact ist-field-cold "$W/out/exp-ist-field.txt" 'C14 cold: struct field al
 check_contains ist-field-cold 'struct S { x: i32, y: i32 }' 'C14 cold: struct field still gives S'
 check_exact ist-zh-cold "$W/out/exp-ist-zh.txt" 'C14 cold: Chinese let y: also gives Num'
 check_contains ist-zh-cold '本地' 'C14 cold: Chinese let y: still gives 本地'
+
+# ---------------------------------------------------------------------------
+# [C15] leftover-2 (2): strings in the repair scan. A paren inside a string
+# (or char) literal before the dangling `let y:` on the same line must not
+# count as an unclosed opener (owed closers / isHeader). The no-paren
+# controls pin the repair itself; the cold control pins the old 21-row
+# fallback on the string case.
+# ---------------------------------------------------------------------------
+echo '[C15] string paren before a dangling type annotation'
+exp ist-str <<'EOF'
+AsterStringView	struct	struct AsterStringView { data: ptr<u8>, len: i64 }		package
+Buf	struct	struct Buf { data: ptr, count: i32, cap: i32 }		package
+Map	struct	struct Map { ents: ptr, count: i32, cap: i32 }		package
+Vec32	struct	struct Vec32 { data: ptr, count: i32, cap: i32 }		package
+VecPtr	struct	struct VecPtr { data: ptr, count: i32, cap: i32 }		package
+Num	type	type Num = i32		package
+i8	type	i8		builtin
+i16	type	i16		builtin
+i32	type	i32		builtin
+i64	type	i64		builtin
+u8	type	u8		builtin
+u16	type	u16		builtin
+u32	type	u32		builtin
+u64	type	u64		builtin
+f32	type	f32		builtin
+f64	type	f64		builtin
+bool	type	bool		builtin
+char	type	char		builtin
+string	type	string		builtin
+string_view	type	string_view		builtin
+ptr	type	ptr		builtin
+void	type	void		builtin
+EOF
+exp ist-fallback <<'EOF'
+AsterStringView	struct	struct AsterStringView { data: ptr<u8>, len: i64 }		package
+Buf	struct	struct Buf { data: ptr, count: i32, cap: i32 }		package
+Map	struct	struct Map { ents: ptr, count: i32, cap: i32 }		package
+Vec32	struct	struct Vec32 { data: ptr, count: i32, cap: i32 }		package
+VecPtr	struct	struct VecPtr { data: ptr, count: i32, cap: i32 }		package
+i8	type	i8		builtin
+i16	type	i16		builtin
+i32	type	i32		builtin
+i64	type	i64		builtin
+u8	type	u8		builtin
+u16	type	u16		builtin
+u32	type	u32		builtin
+u64	type	u64		builtin
+f32	type	f32		builtin
+f64	type	f64		builtin
+bool	type	bool		builtin
+char	type	char		builtin
+string	type	string		builtin
+string_view	type	string_view		builtin
+ptr	type	ptr		builtin
+void	type	void		builtin
+EOF
+run ist-str1 "$ASTER_BIN" text 3:38 "$W/cases/istype/src/main-str1.ast"
+run ist-str1b "$ASTER_BIN" text 3:38 "$W/cases/istype/src/main-str1b.ast"
+run ist-str1c "$ASTER_BIN" text 3:38 "$W/cases/istype/src/main-str1c.ast"
+run ist-str6 "$ASTER_BIN" text 3:43 "$W/cases/istype/src/main-str6.ast"
+run ist-str6c "$ASTER_BIN" text 3:43 "$W/cases/istype/src/main-str6c.ast"
+check_exact ist-str1 "$W/out/exp-ist-str.txt" 'C15 let y: after "a(" now gives Num (22 rows)'
+check_exact ist-str1b "$W/out/exp-ist-str.txt" 'C15 let y: after "a(" (same line }) now gives Num'
+check_exact ist-str1c "$W/out/exp-ist-str.txt" 'C15 let y: after "ab" still gives Num (control)'
+check_exact ist-str6 "$W/out/exp-ist-str.txt" 'C15 let y: after a paren char now gives Num'
+check_exact ist-str6c "$W/out/exp-ist-str.txt" 'C15 let y: after a plain char still gives Num (control)'
+run ist-str1-cold "$COLD_BIN" text 3:38 "$W/cases/istype/src/main-str1.ast"
+check_exact ist-str1-cold "$W/out/exp-ist-fallback.txt" 'C15 cold: let y: after "a(" still falls back (21 rows)'
+
+# ---------------------------------------------------------------------------
+# [C16] leftover-2 (3): `type T =` no longer lists T itself. The alias
+# line's repair dummy makes T parse, so the candidate list used to include
+# the alias being declared; the filter drops it in both languages. A real
+# alias declared elsewhere still lists (u3), and only the cursor-line
+# alias is dropped when both exist (u4). The cold control pins the old
+# 24-row list with T.
+# ---------------------------------------------------------------------------
+echo '[C16] alias line no longer lists the alias itself'
+run ist-alias-fix "$ASTER_BIN" text 6:9 "$W/cases/istype/src/main-alias.ast"
+run ist-zh-alias "$ASTER_BIN" text 6:7 "$W/cases/istype/src/main-zh-alias.ast"
+run ist-alias-real "$ASTER_BIN" text 8:7 "$W/cases/istype/src/main-alias-real.ast"
+run ist-alias-u "$ASTER_BIN" text 7:9 "$W/cases/istype/src/main-alias-u.ast"
+check_exact ist-alias-fix "$W/out/exp-ist-let.txt" 'C16 type T = now gives Mine + Num, no T (23 rows)'
+check_exact ist-zh-alias "$W/out/exp-ist-zh.txt" 'C16 Chinese 类型 点 = now gives 本地 + Num, no 点 (23 rows)'
+check_exact ist-alias-real "$W/out/exp-ist-alias.txt" 'C16 let y: still lists a real alias T elsewhere (24 rows)'
+check_exact ist-alias-u "$W/out/exp-ist-alias.txt" 'C16 type U = lists T but not U (24 rows)'
+run ist-alias-cold "$COLD_BIN" text 6:9 "$W/cases/istype/src/main-alias.ast"
+check_exact ist-alias-cold "$W/out/exp-ist-alias.txt" 'C16 cold: type T = still lists T (24 rows)'
 
 # ---------------------------------------------------------------------------
 # [C12] daemon: cold == daemon, cache hit lookup, refresh, clean stop.

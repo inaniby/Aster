@@ -34857,6 +34857,39 @@ static CmpReceiver cmpResolveChain(const std::vector<std::string>& segments,
     out.value = type;
     return out;
 }
+// For one line, which byte positions are inside a string literal, a
+// character literal, or a `//` comment — i.e. positions whose brackets and
+// `;` are not code. A `"` or `'` opens a literal; `\` skips the next byte
+// (the lexer's escape set); `//` masks the rest of the line. An unterminated
+// literal masks to the end of the line (the lexer rejects it anyway, so the
+// caller falls back as before). `/*` block comments are NOT masked: one can
+// start on an earlier line, which a one-line scan cannot know.
+static std::vector<char> cmpCodeMask(const std::string& s) {
+    std::vector<char> mask(s.size(), 0);
+    size_t i = 0;
+    while (i < s.size()) {
+        const char c = s[i];
+        if (c == '"' || c == '\'') {
+            mask[i] = 1;
+            ++i;
+            while (i < s.size() && s[i] != c) {
+                mask[i] = 1;
+                if (s[i] == '\\' && i + 1 < s.size()) {
+                    ++i;
+                    mask[i] = 1;
+                }
+                ++i;
+            }
+            if (i < s.size()) mask[i] = 1;
+            ++i;
+        } else if (c == '/' && i + 1 < s.size() && s[i + 1] == '/') {
+            while (i < s.size()) mask[i++] = 1;
+        } else {
+            ++i;
+        }
+    }
+    return mask;
+}
 // One segment of a dotted receiver chain: `name` (field, type or member),
 // `name(...)` (a call; the argument text is never parsed, only skipped as
 // a balanced-paren group), or `[...]` (an index; `name` empty when the
@@ -34879,6 +34912,28 @@ struct CmpChainSeg {
 static bool cmpParseChainSegments(const std::string& chain,
                                   std::vector<CmpChainSeg>& out) {
     out.clear();
+    // Bracket positions inside a string/char literal or `//` comment are
+    // not code: a `(`/`)`/`[`/`]`/`<`/`>` there must not affect matching.
+    // When the line has no literal or comment the mask is all false and
+    // every scan below behaves exactly as before.
+    const std::vector<char> mask = cmpCodeMask(chain);
+    // The opener matching the closer at `closePos`, scanning backwards
+    // (nested groups of the same kind count); npos when unbalanced.
+    auto matchBack = [&](size_t closePos, char open, char close) -> size_t {
+        size_t depth = 0;
+        size_t j = closePos;
+        for (;;) {
+            if (!mask[j]) {
+                if (chain[j] == close) ++depth;
+                else if (chain[j] == open) {
+                    if (--depth == 0) return j;
+                }
+            }
+            if (j == 0) break;
+            --j;
+        }
+        return std::string::npos;
+    };
     size_t i = chain.size();
     while (i > 0) {
         const unsigned char c = (unsigned char)chain[i - 1];
@@ -34888,57 +34943,18 @@ static bool cmpParseChainSegments(const std::string& chain,
                 --start;
             i = start;
         } else if (c == ')') {
-            size_t depth = 0;
-            size_t j = i - 1;
-            bool found = false;
-            for (;;) {
-                if (chain[j] == ')') ++depth;
-                else if (chain[j] == '(') {
-                    if (--depth == 0) {
-                        found = true;
-                        break;
-                    }
-                }
-                if (j == 0) break;
-                --j;
-            }
-            if (!found) return false;
+            const size_t j = matchBack(i - 1, '(', ')');
+            if (j == std::string::npos) return false;
             i = j;
         } else if (c == ']') {
             // An index group: pair back to its `[`, as for `)`.
-            size_t depth = 0;
-            size_t j = i - 1;
-            bool found = false;
-            for (;;) {
-                if (chain[j] == ']') ++depth;
-                else if (chain[j] == '[') {
-                    if (--depth == 0) {
-                        found = true;
-                        break;
-                    }
-                }
-                if (j == 0) break;
-                --j;
-            }
-            if (!found) return false;
+            const size_t j = matchBack(i - 1, '[', ']');
+            if (j == std::string::npos) return false;
             i = j;
         } else if (c == '>') {
             // A generic suffix (`ptr<…>`): pair back to its `<`.
-            size_t depth = 0;
-            size_t j = i - 1;
-            bool found = false;
-            for (;;) {
-                if (chain[j] == '>') ++depth;
-                else if (chain[j] == '<') {
-                    if (--depth == 0) {
-                        found = true;
-                        break;
-                    }
-                }
-                if (j == 0) break;
-                --j;
-            }
-            if (!found) return false;
+            const size_t j = matchBack(i - 1, '<', '>');
+            if (j == std::string::npos) return false;
             i = j;
         } else if (c == '.') {
             --i;
@@ -34946,14 +34962,17 @@ static bool cmpParseChainSegments(const std::string& chain,
             break;
         }
     }
+    const size_t textOff = i;
     const std::string text = chain.substr(i);
     if (text.empty()) return false;
     // Find the closer matching the opener at `openPos` (nested groups of
-    // the same kind count); npos when unbalanced.
+    // the same kind count); npos when unbalanced. `m` is the code mask for
+    // `s`, indexed like `s` — masked positions are string/comment content.
     auto balancedFrom = [&](const std::string& s, size_t openPos, char open,
-                            char close) -> size_t {
+                            char close, const std::vector<char>& m) -> size_t {
         size_t depth = 0;
         for (size_t k = openPos; k < s.size(); ++k) {
+            if (m[k]) continue;
             if (s[k] == open) ++depth;
             else if (s[k] == close) {
                 if (--depth == 0) return k;
@@ -34964,12 +34983,15 @@ static bool cmpParseChainSegments(const std::string& chain,
     auto pushPiece = [&](size_t begin, size_t end) -> bool {
         const std::string piece = text.substr(begin, end - begin);
         if (piece.empty()) return false;
+        // The piece's code mask, sliced from the chain mask.
+        const std::vector<char> pmask(mask.begin() + textOff + begin,
+                                      mask.begin() + textOff + end);
         size_t k = 0;
         while (k < piece.size() && cmpIsIdentByte((unsigned char)piece[k])) ++k;
         std::string name = piece.substr(0, k);
         if (k < piece.size() && piece[k] == '<') {
             // A generic suffix belongs to the name (`ptr<Math.App>`).
-            const size_t close = balancedFrom(piece, k, '<', '>');
+            const size_t close = balancedFrom(piece, k, '<', '>', pmask);
             if (close == std::string::npos) return false;
             name = piece.substr(0, close + 1);
             k = close + 1;
@@ -34979,7 +35001,7 @@ static bool cmpParseChainSegments(const std::string& chain,
         bool firstGroup = true;
         while (k < piece.size()) {
             if (piece[k] == '(') {
-                const size_t close = balancedFrom(piece, k, '(', ')');
+                const size_t close = balancedFrom(piece, k, '(', ')', pmask);
                 if (close == std::string::npos) return false;
                 if (firstGroup && !name.empty())
                     out.push_back(CmpChainSeg{name, true, false});
@@ -34987,7 +35009,7 @@ static bool cmpParseChainSegments(const std::string& chain,
                     out.push_back(CmpChainSeg{"", true, false});
                 k = close + 1;
             } else if (piece[k] == '[') {
-                const size_t close = balancedFrom(piece, k, '[', ']');
+                const size_t close = balancedFrom(piece, k, '[', ']', pmask);
                 if (close == std::string::npos) return false;
                 if (firstGroup && !name.empty())
                     out.push_back(CmpChainSeg{name, false, false});
@@ -35010,6 +35032,7 @@ static bool cmpParseChainSegments(const std::string& chain,
     size_t angleDepth = 0;
     size_t pieceStart = 0;
     for (size_t k = 0; k < text.size(); ++k) {
+        if (mask[textOff + k]) continue;
         const char c = text[k];
         if (c == '(') {
             ++parenDepth;
@@ -35641,19 +35664,26 @@ static bool cmpFileIsEnglish(const std::string& src, const std::string& path,
 // cursor. `braceTail` also takes the tail from a `{` (function-header
 // positions need the body opener, not a `;`); `semiFallback` appends `;`
 // when the tail has no structural character (statements and aliases;
-// never for headers — `;` after a header is a parse error). Both scans
-// are string-naive: an opener inside a string literal in `base` or the
-// tail still yields an unparsable line and the caller falls back as
-// before — best effort, never worse than the plain repair.
+// never for headers — `;` after a header is a parse error). The scans
+// are string-aware through the line's code mask (see cmpCodeMask): an
+// opener inside a string literal no longer counts as owed, and a
+// structural character inside a string no longer ends the tail.
 static std::string cmpEnglishTerminator(const std::string& base,
                                         const std::string& lineText,
                                         long colNo, bool braceTail,
                                         bool semiFallback) {
+    // The mask is computed on the whole line: `base` is a prefix of it
+    // (plus, for isType, the appended dummy type, which is code), and the
+    // tail starts mid-line, so a literal opened before the cursor still
+    // masks the tail correctly.
+    const std::vector<char> mask = cmpCodeMask(lineText);
     // Closers still owed by `base`, innermost first (stack top first).
     std::string owed;
     {
         std::string stack;
-        for (const char c : base) {
+        for (size_t bi = 0; bi < base.size(); ++bi) {
+            if (bi < mask.size() && mask[bi]) continue;
+            const char c = base[bi];
             if (c == '(') stack += ')';
             else if (c == '[') stack += ']';
             else if ((c == ')' || c == ']') && !stack.empty() &&
@@ -35667,6 +35697,7 @@ static std::string cmpEnglishTerminator(const std::string& base,
         tailOff < lineText.size() ? lineText.substr(tailOff) : std::string();
     size_t k = std::string::npos;
     for (size_t i = 0; i < tail.size(); ++i) {
+        if (tailOff + i < mask.size() && mask[tailOff + i]) continue;
         const char c = tail[i];
         if (c == ';' || c == '}' || c == ')' || c == ']' ||
             (braceTail && c == '{')) { k = i; break; }
@@ -35708,8 +35739,13 @@ static std::string cmpRepairEnglishType(const std::string& rest,
     if (!s.empty() && s.back() == ':') s.pop_back();
     if (!s.empty() && s.back() == ')') isHeader = true;
     else {
+        // `rest` is a prefix of the line, so the line's code mask covers
+        // `s` too: a `(` inside a string literal must not mark a `let`
+        // line as a function header.
+        const std::vector<char> mask = cmpCodeMask(lineText);
         int depth = 0;
         for (size_t i = s.size(); i-- > 0;) {
+            if (i < mask.size() && mask[i]) continue;
             if (s[i] == ')') ++depth;
             else if (s[i] == '(') {
                 if (depth == 0) { isHeader = true; break; }
@@ -35719,6 +35755,33 @@ static std::string cmpRepairEnglishType(const std::string& rest,
     }
     return cmpEnglishTerminator(rest + " i32", lineText, colNo, true,
                                 !isHeader);
+}
+
+// The alias name declared on this line (`type T =` / `类型 点 =`), or "".
+// English needs a space/tab after `type` (`typeName` is not a declaration);
+// a Chinese name may abut `类型` directly. The name is read with
+// cmpIsIdentByte, so multi-byte (Chinese) identifiers work.
+static std::string cmpCursorAliasName(const std::string& trimmedLine) {
+    size_t kw = 0;
+    if (trimmedLine.rfind("类型", 0) == 0) {
+        kw = 6;  // two CJK characters, three bytes each
+    } else if (trimmedLine.rfind("type", 0) == 0) {
+        if (trimmedLine.size() <= 4 || (trimmedLine[4] != ' ' &&
+                                        trimmedLine[4] != '\t'))
+            return "";
+        kw = 4;
+    } else {
+        return "";
+    }
+    size_t i = kw;
+    while (i < trimmedLine.size() &&
+           (trimmedLine[i] == ' ' || trimmedLine[i] == '\t'))
+        ++i;
+    const size_t start = i;
+    while (i < trimmedLine.size() &&
+           cmpIsIdentByte((unsigned char)trimmedLine[i]))
+        ++i;
+    return trimmedLine.substr(start, i - start);
 }
 
 // The cursor-mode completion. Returns the process exit code (0; all
@@ -35798,16 +35861,21 @@ static int cmpCompleteWithCursor(const PkgManifest& manifest, bool zh,
         receiverText = chain.substr(i);
         // A call result as receiver: `makePoint().x` — record the
         // callee; its return type is resolved after parsing, below.
+        // The backward paren match skips string/comment content (see
+        // cmpCodeMask): a `)` inside a string argument must not count.
         if (i > 0 && chain[i - 1] == ')') {
+            const std::vector<char> chainMask = cmpCodeMask(chain);
             size_t depth = 0;
             size_t j = i - 1;
             size_t openPos = std::string::npos;
             for (;;) {
-                if (chain[j] == ')') ++depth;
-                if (chain[j] == '(') {
-                    if (--depth == 0) {
-                        openPos = j;
-                        break;
+                if (!chainMask[j]) {
+                    if (chain[j] == ')') ++depth;
+                    if (chain[j] == '(') {
+                        if (--depth == 0) {
+                            openPos = j;
+                            break;
+                        }
                     }
                 }
                 if (j == 0) break;
@@ -36155,9 +36223,16 @@ static int cmpCompleteWithCursor(const PkgManifest& manifest, bool zh,
             receiver = cmpResolveChainWalk(chainSegs, fullScope, types, imports,
                                            fnReturns, manifest, loadPackage);
         } else if (!callCallee.empty()) {
+            // The callee's return type resolves like the walker's call
+            // head does (fnReturns + cmpResolveTypeName): a qualified
+            // (`Math.App`) or pointer (`ptr<Math.App>`) return resolves
+            // to its table, while an unknown or builtin return (`i32`,
+            // `Nope`) still resolves to nothing and the receiver stays
+            // Unknown, so the caller falls back to the union as before.
             const auto it = fnReturns.find(callCallee);
             if (it != fnReturns.end() && !it->second.empty() &&
-                types.count(it->second)) {
+                cmpResolveTypeName(it->second, types, imports, loadPackage,
+                                   nullptr, nullptr).first != nullptr) {
                 receiver.kind = CmpReceiver::Kind::Type;
                 receiver.value = it->second;
             }
@@ -36310,6 +36385,22 @@ static int cmpCompleteWithCursor(const PkgManifest& manifest, bool zh,
             for (const auto& o : others)
                 if (o.types.count(c.name)) inProject = true;
             c.source = inProject ? "project" : "package";
+        }
+        // The cursor line itself may declare an alias (`type T =` /
+        // `类型 点 =`): the repair dummy (`i32` / `整数`) makes that alias
+        // parse, so the alias itself lands in `types` and would be offered
+        // as its own RHS candidate. Drop it, in both languages, from the
+        // same helper — a type cannot be its own right-hand side.
+        // A genuine alias of the same name declared elsewhere is filtered
+        // too, but only at this cursor position, where the name is being
+        // (re)declared; every other position still lists it.
+        const std::string selfAlias = cmpCursorAliasName(trimmedLine);
+        if (!selfAlias.empty()) {
+            cands.erase(std::remove_if(cands.begin(), cands.end(),
+                [&](const CmpCandidate& c) {
+                    return c.kind == "type" && c.name == selfAlias &&
+                           c.source == "file";
+                }), cands.end());
         }
     } else {
         // Expression position: everything except type names.
