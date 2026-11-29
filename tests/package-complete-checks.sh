@@ -49,6 +49,15 @@
 #         修补扫描（owed closers / isHeader），`let y:` 修后出包类型。
 #   [C16] 遗留二轮 (3)：`type T =` / `类型 点 =` 不再把自身列为候选；
 #         别处真别名仍列出，只滤光标行声明的那个名。
+#   [C17] 遗留三轮 (1) 修补侧：块注释里的括号不再骗过修补扫描（同行
+#         掩码 + 跨行注释状态）；光标在注释内出 0 行。
+#         见 ~/workspace/cold-compile/chained-receiver-leftovers-3/ §1–§2。
+#   [C18] 遗留三轮 (2)：光标在字符串/字符字面量或注释内出 0 行；导入
+#         行豁免（`导入 "` 仍给 [标准库 文本]）；闭合串之后对照不变。
+#   [C19] 遗留三轮 (3)：同行多顶层项时 isType 认行内最后一个别名关键
+#         字；两别名同行时滤光标行那个名、留另一个。
+#   [C20] 遗留三轮 (4) 不变性：同名真别名/同名包类型仍按既有语义（光标
+#         行重声明回退；本地遮挡包类型；限定名可用），只钉住现状。
 #
 # Fixtures: 与 §1/§3 probes/B1/B1b/B2/B3/B4/B5-en/B6a–i 逐字节相同。
 # 签名按 §3.1 第 6 项更正后的规范拼写（pkg*Signature 渲染，类型取英文拼写，
@@ -525,6 +534,262 @@ x: i32
 }
 type T = i32;
 type U =
+fn main(): i32 {
+return 0;
+}
+SRC
+
+# ---------------------------------------------------------------------------
+# Fixtures [C17]–[C20]: leftover-3 (block comments, cursor in a string,
+# mid-line aliases, same-name shadowing). One English project (l3) with the
+# probe's demo.math (Num + App + addOne + getApp) and demo.conf (T, U);
+# main.ast is a valid minimal file so the project sources always parse —
+# every case file is an extra file passed explicitly, as in istype.
+# The a6 case needs its own project (l3ax): its other.ast declares a real
+# `type T = i32`, which must not leak into the other cases' type lists.
+# ---------------------------------------------------------------------------
+mkproj l3
+cat > "$W/cases/l3/aster.proj" <<'SRC'
+name leftover3_pc_l3
+[language]
+default = "en"
+allowed = ["zh", "en"]
+src/main.ast
+SRC
+cat > "$W/cases/l3/packages/math.ast" <<'SRC'
+// aster:language=en
+package demo.math;
+type Num = i32;
+struct App { count: i32, label: string }
+fn addOne(value: Num): Num {
+return value + 1;
+}
+fn getApp(): App {
+let a: App;
+a.count = 41;
+return a;
+}
+SRC
+cat > "$W/cases/l3/packages/conf.ast" <<'SRC'
+// aster:language=en
+package demo.conf;
+struct T { x: i32 }
+struct U { y: i32 }
+SRC
+cat > "$W/cases/l3/src/main.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+fn main(): i32 {
+return 0;
+}
+SRC
+cat > "$W/cases/l3/src/main-b1a.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+fn main(): i32 { /* ( */ let y:
+}
+SRC
+cat > "$W/cases/l3/src/main-b1k.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+fn main(): i32 {
+/* (
+x( */ let y:
+return 0;
+}
+SRC
+cat > "$W/cases/l3/src/main-b1d.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+fn main(): i32 {
+/* comment (
+let y:
+*/
+return 0;
+}
+SRC
+cat > "$W/cases/l3/src/main-b1f.ast" <<'SRC'
+// aster:language=en
+fn main(): i32 { let s: string = "x"; /*
+more */
+return 0; }
+SRC
+cat > "$W/cases/l3/src/main-b1e.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+fn main(): i32 {
+/* (
+*/ let y:
+return 0;
+}
+SRC
+cat > "$W/cases/l3/src/main-q2.ast" <<'SRC'
+// aster:language=en
+fn main(): i32 { let s: string = "
+SRC
+cat > "$W/cases/l3/src/main-q4.ast" <<'SRC'
+// aster:language=en
+fn main(): i32 { let c: char = '
+return 0; }
+SRC
+cat > "$W/cases/l3/src/main-q5.ast" <<'SRC'
+// aster:language=en
+fn main(): i32 {
+let count: i32 = 0;
+// count
+return count; }
+SRC
+cat > "$W/cases/l3/src/main-q6.ast" <<'SRC'
+// aster:language=en
+fn main(): i32 { let s: string = "a"; return 0; }
+SRC
+cat > "$W/cases/l3/src/main-q7.ast" <<'SRC'
+方法 启动方法(): 整数
+变量 s: 字符串 = "甲"
+返回 0
+结束 方法
+SRC
+cat > "$W/cases/l3/src/main-imp.ast" <<'SRC'
+// aster:language=zh
+导入 "
+方法 启动方法(): 整数
+返回 0
+结束 方法
+SRC
+cat > "$W/cases/l3/src/main-m1.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+fn h(): i32 { return 0; } type T =
+fn main(): i32 {
+return 0;
+}
+SRC
+cat > "$W/cases/l3/src/main-m3.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+let x: i32 = 1; type T =
+fn main(): i32 {
+return 0;
+}
+SRC
+cat > "$W/cases/l3/src/main-m6.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+let xtype: i32 = 1; type T =
+fn main(): i32 {
+return 0;
+}
+SRC
+cat > "$W/cases/l3/src/main-m7.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+fn h(): string { return "type"; } type T =
+fn main(): i32 {
+return 0;
+}
+SRC
+cat > "$W/cases/l3/src/main-m2.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+type A = i32; type T =
+fn main(): i32 {
+return 0;
+}
+SRC
+cat > "$W/cases/l3/src/main-m5.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+type T =
+fn main(): i32 {
+return 0;
+}
+SRC
+cat > "$W/cases/l3/src/main-m10.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+type T = i32; fn h(): i32 { return 0; } type T =
+fn main(): i32 {
+return 0;
+}
+SRC
+cat > "$W/cases/l3/src/main-a1.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+type T = i32;
+type T =
+fn main(): i32 {
+return 0;
+}
+SRC
+cat > "$W/cases/l3/src/main-a2.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+@import("demo.conf").alias("Conf")
+type T =
+fn main(): i32 {
+return 0;
+}
+SRC
+cat > "$W/cases/l3/src/main-a3.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+@import("demo.conf").alias("Conf")
+fn main(): i32 {
+let y:
+return 0;
+}
+SRC
+cat > "$W/cases/l3/src/main-a4.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+@import("demo.conf").alias("Conf")
+type T = i32;
+fn main(): i32 {
+let y:
+return 0;
+}
+SRC
+cat > "$W/cases/l3/src/main-a5.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+@import("demo.conf").alias("Conf")
+type T = i32;
+type U =
+fn main(): i32 {
+return 0;
+}
+SRC
+mkproj l3ax
+cat > "$W/cases/l3ax/aster.proj" <<'SRC'
+name leftover3_pc_l3ax
+[language]
+default = "en"
+allowed = ["zh", "en"]
+src/main.ast
+src/other.ast
+SRC
+cat > "$W/cases/l3ax/packages/math.ast" <<'SRC'
+// aster:language=en
+package demo.math;
+type Num = i32;
+struct App { count: i32, label: string }
+fn addOne(value: Num): Num {
+return value + 1;
+}
+fn getApp(): App {
+let a: App;
+a.count = 41;
+return a;
+}
+SRC
+cat > "$W/cases/l3ax/src/other.ast" <<'SRC'
+// aster:language=en
+type T = i32;
+SRC
+cat > "$W/cases/l3ax/src/main.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+type T =
 fn main(): i32 {
 return 0;
 }
@@ -1133,7 +1398,11 @@ check_exact ist-str1c "$W/out/exp-ist-str.txt" 'C15 let y: after "ab" still give
 check_exact ist-str6 "$W/out/exp-ist-str.txt" 'C15 let y: after a paren char now gives Num'
 check_exact ist-str6c "$W/out/exp-ist-str.txt" 'C15 let y: after a plain char still gives Num (control)'
 run ist-str1-cold "$COLD_BIN" text 3:38 "$W/cases/istype/src/main-str1.ast"
-check_exact ist-str1-cold "$W/out/exp-ist-fallback.txt" 'C15 cold: let y: after "a(" still falls back (21 rows)'
+# Cold baseline moved: HEAD (63e8c97) already contains the leftover-2
+# string-mask repair fix, so the cold binary now gives the same 22 rows
+# as the fix — this pins the current HEAD baseline, not the old 21-row
+# fallback (same pattern as the C14 cold controls above).
+check_exact ist-str1-cold "$W/out/exp-ist-str.txt" 'C15 cold: let y: after "a(" also gives Num (22 rows)'
 
 # ---------------------------------------------------------------------------
 # [C16] leftover-2 (3): `type T =` no longer lists T itself. The alias
@@ -1153,7 +1422,258 @@ check_exact ist-zh-alias "$W/out/exp-ist-zh.txt" 'C16 Chinese 类型 点 = now g
 check_exact ist-alias-real "$W/out/exp-ist-alias.txt" 'C16 let y: still lists a real alias T elsewhere (24 rows)'
 check_exact ist-alias-u "$W/out/exp-ist-alias.txt" 'C16 type U = lists T but not U (24 rows)'
 run ist-alias-cold "$COLD_BIN" text 6:9 "$W/cases/istype/src/main-alias.ast"
-check_exact ist-alias-cold "$W/out/exp-ist-alias.txt" 'C16 cold: type T = still lists T (24 rows)'
+# Cold baseline moved: HEAD (63e8c97) already contains the leftover-2
+# alias self-filter, so the cold binary now gives the same 23 rows as the
+# fix — this pins the current HEAD baseline, not the old 24-row list
+# with T (same pattern as the C14 cold controls above).
+check_exact ist-alias-cold "$W/out/exp-ist-let.txt" 'C16 cold: type T = also drops T (23 rows)'
+
+# ---------------------------------------------------------------------------
+# [C17] leftover-3 (1), repair side: a paren inside a `/* */` block comment
+# no longer fools the repair scans (same-line mask + cross-line comment
+# state); a cursor inside a comment gives 0 rows. The b1e control (comment
+# closes on the cursor line) already worked and must stay 23 rows.
+# ---------------------------------------------------------------------------
+echo '[C17] block comment paren before a dangling type annotation'
+exp l3-23 <<'EOF'
+AsterStringView	struct	struct AsterStringView { data: ptr<u8>, len: i64 }		package
+Buf	struct	struct Buf { data: ptr, count: i32, cap: i32 }		package
+Map	struct	struct Map { ents: ptr, count: i32, cap: i32 }		package
+Vec32	struct	struct Vec32 { data: ptr, count: i32, cap: i32 }		package
+VecPtr	struct	struct VecPtr { data: ptr, count: i32, cap: i32 }		package
+App	struct	struct App { count: i32, label: string }		package
+Num	type	type Num = i32		package
+i8	type	i8		builtin
+i16	type	i16		builtin
+i32	type	i32		builtin
+i64	type	i64		builtin
+u8	type	u8		builtin
+u16	type	u16		builtin
+u32	type	u32		builtin
+u64	type	u64		builtin
+f32	type	f32		builtin
+f64	type	f64		builtin
+bool	type	bool		builtin
+char	type	char		builtin
+string	type	string		builtin
+string_view	type	string_view		builtin
+ptr	type	ptr		builtin
+void	type	void		builtin
+EOF
+run l3-b1a "$ASTER_BIN" text 3:32 "$W/cases/l3/src/main-b1a.ast"
+run l3-b1k "$ASTER_BIN" text 5:13 "$W/cases/l3/src/main-b1k.ast"
+run l3-b1d "$ASTER_BIN" text 5:7 "$W/cases/l3/src/main-b1d.ast"
+run l3-b1f "$ASTER_BIN" text 2:41 "$W/cases/l3/src/main-b1f.ast"
+run l3-b1e "$ASTER_BIN" text 5:10 "$W/cases/l3/src/main-b1e.ast"
+check_exact l3-b1a "$W/out/exp-l3-23.txt" 'C17 let y: after /* ( */ now gives App + Num (23 rows)'
+check_exact l3-b1k "$W/out/exp-l3-23.txt" 'C17 let y: after a comment opened earlier now gives App + Num'
+check_empty l3-b1d 'C17 cursor inside a multi-line comment gives 0 rows'
+check_empty l3-b1f 'C17 cursor inside a same-line comment gives 0 rows'
+check_exact l3-b1e "$W/out/exp-l3-23.txt" 'C17 comment closes on the cursor line still gives 23 rows (control)'
+
+# ---------------------------------------------------------------------------
+# [C18] leftover-3 (2): a cursor inside a string/char literal or a comment
+# gives 0 rows; import lines are exempt (`导入 "` still offers the known
+# modules); a cursor just past a closed string is unaffected (q6 control —
+# the row count follows the project, so only non-empty + the `s` row are
+# pinned, as in the §2 design).
+# ---------------------------------------------------------------------------
+echo '[C18] cursor inside a string literal gives nothing'
+exp l3-imp <<'EOF'
+标准库	module	standard		package
+文本	module	standard.text		package
+EOF
+run l3-q2 "$ASTER_BIN" text 2:35 "$W/cases/l3/src/main-q2.ast"
+run l3-q4 "$ASTER_BIN" text 2:33 "$W/cases/l3/src/main-q4.ast"
+run l3-q5 "$ASTER_BIN" text 4:9 "$W/cases/l3/src/main-q5.ast"
+run l3-q7 "$ASTER_BIN" text 2:14 "$W/cases/l3/src/main-q7.ast"
+run l3-imp "$ASTER_BIN" text 2:5 "$W/cases/l3/src/main-imp.ast"
+run l3-q6 "$ASTER_BIN" text 2:37 "$W/cases/l3/src/main-q6.ast"
+check_empty l3-q2 'C18 cursor in an unterminated string gives 0 rows'
+check_empty l3-q4 'C18 cursor in an unterminated char literal gives 0 rows'
+check_empty l3-q5 'C18 cursor in a // comment gives 0 rows'
+check_empty l3-q7 'C18 cursor in a Chinese string gives 0 rows'
+check_exact l3-imp "$W/out/exp-l3-imp.txt" 'C18 import line still offers [标准库 文本] (exempt)'
+[ -s "$W/out/l3-q6.out" ] || fail 'C18 control: cursor after a closed string gave 0 rows'
+check_contains l3-q6 's	variable	s: string		file' 'C18 control: cursor after a closed string still lists s'
+
+# ---------------------------------------------------------------------------
+# [C19] leftover-3 (3): a mid-line alias (`... } type T =`) is now a type
+# position: the last alias keyword on the line decides, not the line start.
+# Two aliases on one line drop the cursor-line name and keep the other;
+# `xtype` and a string holding "type" do not count as keywords. The m10
+# control (a real alias redeclared mid-line) still falls back to 21 rows.
+# ---------------------------------------------------------------------------
+echo '[C19] mid-line alias is a type position'
+exp l3-24a <<'EOF'
+A	type	type A = i32		file
+AsterStringView	struct	struct AsterStringView { data: ptr<u8>, len: i64 }		package
+Buf	struct	struct Buf { data: ptr, count: i32, cap: i32 }		package
+Map	struct	struct Map { ents: ptr, count: i32, cap: i32 }		package
+Vec32	struct	struct Vec32 { data: ptr, count: i32, cap: i32 }		package
+VecPtr	struct	struct VecPtr { data: ptr, count: i32, cap: i32 }		package
+App	struct	struct App { count: i32, label: string }		package
+Num	type	type Num = i32		package
+i8	type	i8		builtin
+i16	type	i16		builtin
+i32	type	i32		builtin
+i64	type	i64		builtin
+u8	type	u8		builtin
+u16	type	u16		builtin
+u32	type	u32		builtin
+u64	type	u64		builtin
+f32	type	f32		builtin
+f64	type	f64		builtin
+bool	type	bool		builtin
+char	type	char		builtin
+string	type	string		builtin
+string_view	type	string_view		builtin
+ptr	type	ptr		builtin
+void	type	void		builtin
+EOF
+run l3-m1 "$ASTER_BIN" text 3:35 "$W/cases/l3/src/main-m1.ast"
+run l3-m3 "$ASTER_BIN" text 3:25 "$W/cases/l3/src/main-m3.ast"
+run l3-m6 "$ASTER_BIN" text 3:29 "$W/cases/l3/src/main-m6.ast"
+run l3-m7 "$ASTER_BIN" text 3:43 "$W/cases/l3/src/main-m7.ast"
+run l3-m2 "$ASTER_BIN" text 3:23 "$W/cases/l3/src/main-m2.ast"
+run l3-m5 "$ASTER_BIN" text 3:9 "$W/cases/l3/src/main-m5.ast"
+run l3-m10 "$ASTER_BIN" text 3:49 "$W/cases/l3/src/main-m10.ast"
+check_exact l3-m1 "$W/out/exp-l3-23.txt" 'C19 mid-line alias after a function now gives 23 rows'
+check_exact l3-m3 "$W/out/exp-l3-23.txt" 'C19 mid-line alias after a global now gives 23 rows'
+check_exact l3-m6 "$W/out/exp-l3-23.txt" 'C19 xtype is not a keyword: mid-line alias gives 23 rows'
+check_exact l3-m7 "$W/out/exp-l3-23.txt" 'C19 "type" in a string is not a keyword: mid-line alias gives 23 rows'
+check_exact l3-m2 "$W/out/exp-l3-24a.txt" 'C19 two aliases on one line: T dropped, A kept (24 rows)'
+check_exact l3-m5 "$W/out/exp-l3-23.txt" 'C19 line-start alias still gives 23 rows (control)'
+check_exact l3-m10 "$W/out/exp-ist-fallback.txt" 'C19 real alias redeclared mid-line still falls back (21 rows)'
+
+# ---------------------------------------------------------------------------
+# [C20] leftover-3 (4) invariance: same-name shadowing keeps the existing
+# semantics — a cursor-line redeclaration of a real alias falls back (a1);
+# a package type shadowed by a cursor-line alias stays hidden (a2); a
+# cross-file alias stays hidden at the cursor line (a6); a package type is
+# still offered at `let y:` (a3), a local alias still wins there (a4), and
+# another alias still keeps T (a5, where the file's own `type T = i32`
+# shadows the package struct — local wins, as in L4a).
+# ---------------------------------------------------------------------------
+echo '[C20] same-name shadowing is unchanged'
+exp l3-24u <<'EOF'
+AsterStringView	struct	struct AsterStringView { data: ptr<u8>, len: i64 }		package
+Buf	struct	struct Buf { data: ptr, count: i32, cap: i32 }		package
+Map	struct	struct Map { ents: ptr, count: i32, cap: i32 }		package
+Vec32	struct	struct Vec32 { data: ptr, count: i32, cap: i32 }		package
+VecPtr	struct	struct VecPtr { data: ptr, count: i32, cap: i32 }		package
+U	struct	struct U { y: i32 }		package
+App	struct	struct App { count: i32, label: string }		package
+Num	type	type Num = i32		package
+i8	type	i8		builtin
+i16	type	i16		builtin
+i32	type	i32		builtin
+i64	type	i64		builtin
+u8	type	u8		builtin
+u16	type	u16		builtin
+u32	type	u32		builtin
+u64	type	u64		builtin
+f32	type	f32		builtin
+f64	type	f64		builtin
+bool	type	bool		builtin
+char	type	char		builtin
+string	type	string		builtin
+string_view	type	string_view		builtin
+ptr	type	ptr		builtin
+void	type	void		builtin
+EOF
+exp l3-25 <<'EOF'
+AsterStringView	struct	struct AsterStringView { data: ptr<u8>, len: i64 }		package
+Buf	struct	struct Buf { data: ptr, count: i32, cap: i32 }		package
+Map	struct	struct Map { ents: ptr, count: i32, cap: i32 }		package
+Vec32	struct	struct Vec32 { data: ptr, count: i32, cap: i32 }		package
+VecPtr	struct	struct VecPtr { data: ptr, count: i32, cap: i32 }		package
+T	struct	struct T { x: i32 }		package
+U	struct	struct U { y: i32 }		package
+App	struct	struct App { count: i32, label: string }		package
+Num	type	type Num = i32		package
+i8	type	i8		builtin
+i16	type	i16		builtin
+i32	type	i32		builtin
+i64	type	i64		builtin
+u8	type	u8		builtin
+u16	type	u16		builtin
+u32	type	u32		builtin
+u64	type	u64		builtin
+f32	type	f32		builtin
+f64	type	f64		builtin
+bool	type	bool		builtin
+char	type	char		builtin
+string	type	string		builtin
+string_view	type	string_view		builtin
+ptr	type	ptr		builtin
+void	type	void		builtin
+EOF
+exp l3-25t <<'EOF'
+AsterStringView	struct	struct AsterStringView { data: ptr<u8>, len: i64 }		package
+Buf	struct	struct Buf { data: ptr, count: i32, cap: i32 }		package
+Map	struct	struct Map { ents: ptr, count: i32, cap: i32 }		package
+T	type	type T = i32		file
+Vec32	struct	struct Vec32 { data: ptr, count: i32, cap: i32 }		package
+VecPtr	struct	struct VecPtr { data: ptr, count: i32, cap: i32 }		package
+U	struct	struct U { y: i32 }		package
+App	struct	struct App { count: i32, label: string }		package
+Num	type	type Num = i32		package
+i8	type	i8		builtin
+i16	type	i16		builtin
+i32	type	i32		builtin
+i64	type	i64		builtin
+u8	type	u8		builtin
+u16	type	u16		builtin
+u32	type	u32		builtin
+u64	type	u64		builtin
+f32	type	f32		builtin
+f64	type	f64		builtin
+bool	type	bool		builtin
+char	type	char		builtin
+string	type	string		builtin
+string_view	type	string_view		builtin
+ptr	type	ptr		builtin
+void	type	void		builtin
+EOF
+exp l3-24t <<'EOF'
+AsterStringView	struct	struct AsterStringView { data: ptr<u8>, len: i64 }		package
+Buf	struct	struct Buf { data: ptr, count: i32, cap: i32 }		package
+Map	struct	struct Map { ents: ptr, count: i32, cap: i32 }		package
+T	type	type T = i32		file
+Vec32	struct	struct Vec32 { data: ptr, count: i32, cap: i32 }		package
+VecPtr	struct	struct VecPtr { data: ptr, count: i32, cap: i32 }		package
+App	struct	struct App { count: i32, label: string }		package
+Num	type	type Num = i32		package
+i8	type	i8		builtin
+i16	type	i16		builtin
+i32	type	i32		builtin
+i64	type	i64		builtin
+u8	type	u8		builtin
+u16	type	u16		builtin
+u32	type	u32		builtin
+u64	type	u64		builtin
+f32	type	f32		builtin
+f64	type	f64		builtin
+bool	type	bool		builtin
+char	type	char		builtin
+string	type	string		builtin
+string_view	type	string_view		builtin
+ptr	type	ptr		builtin
+void	type	void		builtin
+EOF
+run l3-a1 "$ASTER_BIN" text 4:9 "$W/cases/l3/src/main-a1.ast"
+run l3-a2 "$ASTER_BIN" text 4:9 "$W/cases/l3/src/main-a2.ast"
+run l3-a6 "$ASTER_BIN" text 3:9 "$W/cases/l3ax/src/main.ast"
+run l3-a3 "$ASTER_BIN" text 5:7 "$W/cases/l3/src/main-a3.ast"
+run l3-a4 "$ASTER_BIN" text 6:7 "$W/cases/l3/src/main-a4.ast"
+run l3-a5 "$ASTER_BIN" text 5:9 "$W/cases/l3/src/main-a5.ast"
+check_exact l3-a1 "$W/out/exp-ist-fallback.txt" 'C20 redeclared real alias still falls back (21 rows)'
+check_exact l3-a2 "$W/out/exp-l3-24u.txt" 'C20 package T shadowed by cursor-line alias stays hidden (24 rows, U only)'
+check_exact l3-a6 "$W/out/exp-l3-23.txt" 'C20 cross-file alias stays hidden at the cursor line (23 rows)'
+check_exact l3-a3 "$W/out/exp-l3-25.txt" 'C20 package T still offered at let y: (25 rows, struct T)'
+check_exact l3-a4 "$W/out/exp-l3-25t.txt" 'C20 local alias still wins at let y: (25 rows, type T = i32)'
+check_exact l3-a5 "$W/out/exp-l3-24t.txt" 'C20 other alias keeps T as the file alias (24 rows)'
 
 # ---------------------------------------------------------------------------
 # [C12] daemon: cold == daemon, cache hit lookup, refresh, clean stop.

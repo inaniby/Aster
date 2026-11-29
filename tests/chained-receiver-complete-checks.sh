@@ -67,6 +67,12 @@
 #         包函数调用头 `Math.getApp().`。
 #   [C82]–[C88] 遗留二轮 (2) 字符串：`foo("a)b").` / `foo("a)b").`（裸返回）/
 #         `foo("a(b").` / `arr["a]b"].` / 三个解析对照（先赋值再取成员）。
+#   [C89]–[C94] 遗留三轮 (1) 块注释：`foo(/* ) */ "a").` / `foo(/* ( */ "a").` /
+#         前导注释里的 `(`（正向切分）/ 无注释对照 / 跨行注释后干净行（对照）/
+#         `type T = Math.`（同行别名成员位置，只出类型）。
+#   [C95]–[C98] 遗留三轮 (2) 串内光标：`"a.`（成员点在串内）/ `foo("a.`（串内
+#         参数）/ 串后成员访问（对照）/ `@import("demo.`（导入路径串内）。
+#         见 ~/workspace/cold-compile/chained-receiver-leftovers-3/ §1–§2。
 #
 # 遗留五项见 ~/workspace/cold-compile/chained-receiver-leftovers/PROGRESS.md §1–§4。
 # 夹具说明：a1/a11/a13 的字段别名类型后端拒（A-060），夹具是 parse-only（能解析、
@@ -256,6 +262,39 @@ exp_en_math_type() { # English Math. in type position (cr5 demo.math).
 App	struct	struct App { count: i32, label: string }		package
 EOF
 }
+exp_en_math_type_num() { # English Math. in type position, mid-line alias (m4).
+    cat > "$W/out/exp-en-math-type-num.txt" <<'EOF'
+App	struct	struct App { count: i32, label: string }		package
+Num	type	type Num = i32		package
+EOF
+}
+exp_l3_23() { # leftover-3 isType rows: 5 stdlib structs + App + Num + 16 builtins.
+    cat > "$W/out/exp-l3-23.txt" <<'EOF'
+AsterStringView	struct	struct AsterStringView { data: ptr<u8>, len: i64 }		package
+Buf	struct	struct Buf { data: ptr, count: i32, cap: i32 }		package
+Map	struct	struct Map { ents: ptr, count: i32, cap: i32 }		package
+Vec32	struct	struct Vec32 { data: ptr, count: i32, cap: i32 }		package
+VecPtr	struct	struct VecPtr { data: ptr, count: i32, cap: i32 }		package
+App	struct	struct App { count: i32, label: string }		package
+Num	type	type Num = i32		package
+i8	type	i8		builtin
+i16	type	i16		builtin
+i32	type	i32		builtin
+i64	type	i64		builtin
+u8	type	u8		builtin
+u16	type	u16		builtin
+u32	type	u32		builtin
+u64	type	u64		builtin
+f32	type	f32		builtin
+f64	type	f64		builtin
+bool	type	bool		builtin
+char	type	char		builtin
+string	type	string		builtin
+string_view	type	string_view		builtin
+ptr	type	ptr		builtin
+void	type	void		builtin
+EOF
+}
 exp_counter_members() { # English class Counter members (cr6, `this.`).
     cat > "$W/out/exp-counter-members.txt" <<'EOF'
 value	field	value: i32		member
@@ -290,6 +329,8 @@ exp_five_rows
 exp_en_app_members
 exp_en_math_value
 exp_en_math_type
+exp_en_math_type_num
+exp_l3_23
 exp_counter_members
 exp_get_only
 exp_counter_zh_members
@@ -790,6 +831,131 @@ let q = arr["a]b"];
 return q.
 }
 SRC
+# Fixtures for leftover-3 (C89–C98): block comments in chain scans and a
+# cursor inside a string. Own project (l3) with the probe's demo.math
+# (Num + App + addOne + getApp); main.ast is a valid minimal file so the
+# project sources always parse. Fixture texts are verbatim from
+# ~/workspace/cold-compile/chained-receiver-leftovers-3/probes/probe.sh.
+mkproj l3
+cat > "$W/cases/l3/aster.proj" <<'SRC'
+name leftover3_cr_l3
+[language]
+default = "en"
+allowed = ["zh", "en"]
+src/main.ast
+SRC
+cat > "$W/cases/l3/packages/math.ast" <<'SRC'
+// aster:language=en
+package demo.math;
+type Num = i32;
+struct App { count: i32, label: string }
+fn addOne(value: Num): Num {
+return value + 1;
+}
+fn getApp(): App {
+let a: App;
+a.count = 41;
+return a;
+}
+SRC
+cat > "$W/cases/l3/src/main.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+fn main(): i32 {
+return 0;
+}
+SRC
+cat > "$W/cases/l3/src/main-b1b.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+fn foo(s: string): Math.App {
+return Math.getApp();
+}
+fn main(): i32 {
+return foo(/* ) */ "a").
+}
+SRC
+cat > "$W/cases/l3/src/main-b1c.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+fn foo(s: string): Math.App {
+return Math.getApp();
+}
+fn main(): i32 {
+return foo(/* ( */ "a").
+}
+SRC
+cat > "$W/cases/l3/src/main-b1g.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+fn foo(s: string): Math.App {
+return Math.getApp();
+}
+fn main(): i32 {
+return foo("a").
+}
+SRC
+cat > "$W/cases/l3/src/main-b1h.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+fn main(): i32 {
+/* (
+*/
+let y:
+return 0;
+}
+SRC
+cat > "$W/cases/l3/src/main-b1i.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+fn foo(s: string): Math.App {
+return Math.getApp();
+}
+fn main(): i32 {
+/* (
+x( */ return foo("a").
+}
+SRC
+cat > "$W/cases/l3/src/main-m4.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+fn h(): i32 { return 0; } type T = Math.
+fn main(): i32 {
+return 0;
+}
+SRC
+cat > "$W/cases/l3/src/main-q1.ast" <<'SRC'
+// aster:language=en
+fn main(): i32 { let s: string = "a."; return 0; }
+SRC
+cat > "$W/cases/l3/src/main-q3.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+fn foo(s: string): Math.App {
+return Math.getApp();
+}
+fn main(): i32 {
+return foo("a.");
+}
+SRC
+cat > "$W/cases/l3/src/main-q8.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+fn main(): i32 {
+return foo("a");
+}
+fn foo(s: string): Math.App {
+return Math.getApp();
+}
+SRC
+cat > "$W/cases/l3/src/main-q9.ast" <<'SRC'
+// aster:language=en
+struct App { count: i32, label: string }
+fn main(): i32 {
+let x: App;
+return "a" + x.
+}
+SRC
 mkproj cr7
 cat > "$W/cases/cr7/packages/ui.ast" <<'SRC'
 包名 demo.ui
@@ -1180,5 +1346,47 @@ check_exact c87 "$W/out/exp-en-app-members.txt" 'C87 q. (q = foo("a(b")) gives c
 echo '[C88] parse control: string-bracket index assigned first'
 complete_at c88 "$ASTER_BIN" "$W/cases/cr6/src/main-stridx-qc.ast" 'return q.' 'return q.|'
 check_exact c88 "$W/out/exp-en-app-members.txt" 'C88 q. (q = arr["a]b"]) gives count label'
+
+# ---------------------------------------------------------------------------
+# [C89]–[C94] leftover-3 (1): a paren inside a `/* */` block comment no
+# longer fools the chain scans (same-line mask + cross-line comment state).
+# b1g/b1h are controls that already worked and must stay exact.
+# ---------------------------------------------------------------------------
+echo '[C89] call with a close paren inside a block comment'
+complete_at c89 "$ASTER_BIN" "$W/cases/l3/src/main-b1b.ast" 'return foo(/* ) */ "a").' 'return foo(/* ) */ "a").|'
+check_exact c89 "$W/out/exp-en-app-members.txt" 'C89 foo(/* ) */ "a"). gives count label'
+echo '[C90] call with an open paren inside a block comment'
+complete_at c90 "$ASTER_BIN" "$W/cases/l3/src/main-b1c.ast" 'return foo(/* ( */ "a").' 'return foo(/* ( */ "a").|'
+check_exact c90 "$W/out/exp-en-app-members.txt" 'C90 foo(/* ( */ "a"). gives count label'
+echo '[C91] open paren inside a comment opened on an earlier line'
+complete_at c91 "$ASTER_BIN" "$W/cases/l3/src/main-b1i.ast" 'return foo("a").' 'return foo("a").|'
+check_exact c91 "$W/out/exp-en-app-members.txt" 'C91 foo("a"). after a leading comment gives count label'
+echo '[C92] no-comment control: same call without a comment'
+complete_at c92 "$ASTER_BIN" "$W/cases/l3/src/main-b1g.ast" 'return foo("a").' 'return foo("a").|'
+check_exact c92 "$W/out/exp-en-app-members.txt" 'C92 foo("a"). gives count label (control)'
+echo '[C93] clean line after a multi-line comment'
+complete_at c93 "$ASTER_BIN" "$W/cases/l3/src/main-b1h.ast" 'let y:' 'let y:|'
+check_exact c93 "$W/out/exp-l3-23.txt" 'C93 let y: after a closed comment gives App + Num (23 rows, control)'
+echo '[C94] mid-line alias member position gives types only'
+complete_at c94 "$ASTER_BIN" "$W/cases/l3/src/main-m4.ast" 'type T = Math.' 'type T = Math.|'
+check_exact c94 "$W/out/exp-en-math-type-num.txt" 'C94 type T = Math. gives App Num (types only)'
+
+# ---------------------------------------------------------------------------
+# [C95]–[C98] leftover-3 (2): a cursor inside a string literal gives 0
+# rows, whether the dot looks like a member access or sits in a call
+# argument; q9 is the control (a member access after a closed string).
+# ---------------------------------------------------------------------------
+echo '[C95] dot inside a string literal'
+complete_at c95 "$ASTER_BIN" "$W/cases/l3/src/main-q1.ast" 'let s: string = "a.' 'let s: string = "a.|'
+check_empty c95 'C95 "a. inside a string gives 0 rows'
+echo '[C96] dot inside a string argument'
+complete_at c96 "$ASTER_BIN" "$W/cases/l3/src/main-q3.ast" 'return foo("a.' 'return foo("a.|'
+check_empty c96 'C96 foo("a. inside a string gives 0 rows'
+echo '[C97] member access after a closed string'
+complete_at c97 "$ASTER_BIN" "$W/cases/l3/src/main-q9.ast" 'return "a" + x.' 'return "a" + x.|'
+check_exact c97 "$W/out/exp-en-app-members.txt" 'C97 "a" + x. gives count label (control)'
+echo '[C98] dot inside an import path string'
+complete_at c98 "$ASTER_BIN" "$W/cases/l3/src/main-q8.ast" '@import("demo.' '@import("demo.|'
+check_empty c98 'C98 @import("demo. inside a string gives 0 rows'
 
 echo "PASS: chained-receiver-complete-checks: $PASS_N cases"

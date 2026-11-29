@@ -34858,12 +34858,15 @@ static CmpReceiver cmpResolveChain(const std::vector<std::string>& segments,
     return out;
 }
 // For one line, which byte positions are inside a string literal, a
-// character literal, or a `//` comment — i.e. positions whose brackets and
-// `;` are not code. A `"` or `'` opens a literal; `\` skips the next byte
-// (the lexer's escape set); `//` masks the rest of the line. An unterminated
-// literal masks to the end of the line (the lexer rejects it anyway, so the
-// caller falls back as before). `/*` block comments are NOT masked: one can
-// start on an earlier line, which a one-line scan cannot know.
+// character literal, a `//` comment, or a `/* */` block comment — i.e.
+// positions whose brackets and `;` are not code. A `"` or `'` opens a
+// literal; `\` skips the next byte (the lexer's escape set); `//` masks
+// the rest of the line; `/*` masks through the first `*/` (block
+// comments do not nest, like the lexer). An unterminated literal or
+// comment masks to the end of the string (the lexer rejects it anyway,
+// so the caller falls back as before). The scan order mirrors the
+// lexer: a `/*` inside a string does not open a comment, and a quote
+// inside a comment does not open a literal.
 static std::vector<char> cmpCodeMask(const std::string& s) {
     std::vector<char> mask(s.size(), 0);
     size_t i = 0;
@@ -34882,6 +34885,20 @@ static std::vector<char> cmpCodeMask(const std::string& s) {
             }
             if (i < s.size()) mask[i] = 1;
             ++i;
+        } else if (c == '/' && i + 1 < s.size() && s[i + 1] == '*') {
+            mask[i] = 1;
+            mask[i + 1] = 1;
+            i += 2;
+            while (i < s.size()) {
+                if (s[i] == '*' && i + 1 < s.size() && s[i + 1] == '/') {
+                    mask[i] = 1;
+                    mask[i + 1] = 1;
+                    i += 2;
+                    break;
+                }
+                mask[i] = 1;
+                ++i;
+            }
         } else if (c == '/' && i + 1 < s.size() && s[i + 1] == '/') {
             while (i < s.size()) mask[i++] = 1;
         } else {
@@ -34889,6 +34906,92 @@ static std::vector<char> cmpCodeMask(const std::string& s) {
         }
     }
     return mask;
+}
+// Mark a leading span of a line mask as non-code: the line starts
+// inside a `/* */` block comment opened on an earlier line, and `n`
+// is the byte length up to (and including) its closing `*/` — or the
+// whole line when it never closes there.
+static void cmpMaskLeading(std::vector<char>& mask, size_t n) {
+    for (size_t k = 0; k < n && k < mask.size(); ++k) mask[k] = 1;
+}
+// Whether the line after `line` starts inside a `/* */` block comment,
+// given whether `line` itself starts inside one. One line, lexer's
+// rules: string/char literals (with `\` escapes) and `//` comments are
+// honoured, so a `/*` inside them does not open a comment and a `"`
+// inside a comment does not open a string; `*/` closes at the first
+// occurrence (block comments do not nest).
+static bool cmpLineEndsInBlockComment(const std::string& line,
+                                      bool startsInComment) {
+    bool inComment = startsInComment;
+    size_t i = 0;
+    while (i < line.size()) {
+        if (inComment) {
+            if (line[i] == '*' && i + 1 < line.size() && line[i + 1] == '/') {
+                inComment = false;
+                i += 2;
+            } else {
+                ++i;
+            }
+        } else if (line[i] == '"' || line[i] == '\'') {
+            const char q = line[i];
+            ++i;
+            while (i < line.size() && line[i] != q) {
+                if (line[i] == '\\' && i + 1 < line.size()) ++i;
+                ++i;
+            }
+            if (i < line.size()) ++i;  // closing quote
+        } else if (line[i] == '/' && i + 1 < line.size() &&
+                   line[i + 1] == '/') {
+            break;  // rest of the line is a line comment
+        } else if (line[i] == '/' && i + 1 < line.size() &&
+                   line[i + 1] == '*') {
+            inComment = true;
+            i += 2;
+        } else {
+            ++i;
+        }
+    }
+    return inComment;
+}
+// True when the cursor sits inside a string literal, a character
+// literal, a `//` comment, or a `/* */` block comment — i.e. no code
+// completion applies there. Scans `prefix` (the line text before the
+// cursor) from the block-comment state the cursor line begins in.
+// A cursor just past a closing quote or `*/` is in code, not inside.
+static bool cmpPrefixEndsInNonCode(const std::string& prefix,
+                                   bool startsInComment) {
+    bool inComment = startsInComment;
+    size_t i = 0;
+    while (i < prefix.size()) {
+        if (inComment) {
+            if (prefix[i] == '*' && i + 1 < prefix.size() &&
+                prefix[i + 1] == '/') {
+                inComment = false;
+                i += 2;
+            } else {
+                ++i;
+            }
+        } else if (prefix[i] == '"' || prefix[i] == '\'') {
+            const char q = prefix[i];
+            ++i;
+            while (i < prefix.size() && prefix[i] != q) {
+                if (prefix[i] == '\\' && i + 1 < prefix.size()) ++i;
+                ++i;
+            }
+            if (i >= prefix.size()) return true;  // unterminated: inside
+            ++i;  // closing quote
+        } else if (prefix[i] == '/' && i + 1 < prefix.size() &&
+                   prefix[i + 1] == '/') {
+            return true;  // rest of the prefix is a line comment
+        } else if (prefix[i] == '/' && i + 1 < prefix.size() &&
+                   prefix[i + 1] == '*') {
+            inComment = true;
+            i += 2;
+        } else {
+            ++i;
+        }
+    }
+    return inComment;
 }
 // One segment of a dotted receiver chain: `name` (field, type or member),
 // `name(...)` (a call; the argument text is never parsed, only skipped as
@@ -34910,13 +35013,17 @@ struct CmpChainSeg {
 // becomes its own segment. False on unbalanced groups or an empty piece:
 // the caller then keeps the old single-segment extraction instead.
 static bool cmpParseChainSegments(const std::string& chain,
-                                  std::vector<CmpChainSeg>& out) {
+                                  std::vector<CmpChainSeg>& out,
+                                  size_t leadingMasked = 0) {
     out.clear();
-    // Bracket positions inside a string/char literal or `//` comment are
+    // Bracket positions inside a string/char literal or comment are
     // not code: a `(`/`)`/`[`/`]`/`<`/`>` there must not affect matching.
     // When the line has no literal or comment the mask is all false and
-    // every scan below behaves exactly as before.
-    const std::vector<char> mask = cmpCodeMask(chain);
+    // every scan below behaves exactly as before. `leadingMasked` is
+    // the leading span the line starts inside a `/* */` comment from
+    // (the chain is a prefix of the line, so it maps onto it directly).
+    std::vector<char> mask = cmpCodeMask(chain);
+    cmpMaskLeading(mask, leadingMasked);
     // The opener matching the closer at `closePos`, scanning backwards
     // (nested groups of the same kind count); npos when unbalanced.
     auto matchBack = [&](size_t closePos, char open, char close) -> size_t {
@@ -35671,12 +35778,15 @@ static bool cmpFileIsEnglish(const std::string& src, const std::string& path,
 static std::string cmpEnglishTerminator(const std::string& base,
                                         const std::string& lineText,
                                         long colNo, bool braceTail,
-                                        bool semiFallback) {
+                                        bool semiFallback,
+                                        size_t leadingMasked = 0) {
     // The mask is computed on the whole line: `base` is a prefix of it
     // (plus, for isType, the appended dummy type, which is code), and the
     // tail starts mid-line, so a literal opened before the cursor still
-    // masks the tail correctly.
-    const std::vector<char> mask = cmpCodeMask(lineText);
+    // masks the tail correctly. `leadingMasked` is the leading span the
+    // line starts inside a `/* */` comment from.
+    std::vector<char> mask = cmpCodeMask(lineText);
+    cmpMaskLeading(mask, leadingMasked);
     // Closers still owed by `base`, innermost first (stack top first).
     std::string owed;
     {
@@ -35715,10 +35825,11 @@ static std::string cmpEnglishTerminator(const std::string& base,
 // `.`, plus the statement terminator / closers the plain repair dropped.
 static std::string cmpRepairEnglishMember(const std::string& rest,
                                           const std::string& lineText,
-                                          long colNo) {
+                                          long colNo,
+                                          size_t leadingMasked = 0) {
     // rest ends with '.'.
     return cmpEnglishTerminator(rest.substr(0, rest.size() - 1), lineText,
-                                colNo, false, true);
+                                colNo, false, true, leadingMasked);
 }
 
 // English type repair, second attempt only: `rest` is a dangling type
@@ -35728,7 +35839,8 @@ static std::string cmpRepairEnglishMember(const std::string& rest,
 // English files, whatever `--language` said.
 static std::string cmpRepairEnglishType(const std::string& rest,
                                         const std::string& lineText,
-                                        long colNo) {
+                                        long colNo,
+                                        size_t leadingMasked = 0) {
     // Header detection: the `:` belongs to a function header when `rest`
     // holds an unclosed `(` (`fn f(x:`) or ends in `()` (`fn f():`).
     // A `let` inside a one-liner header (`fn main(): i32 { let y:`) has
@@ -35742,7 +35854,8 @@ static std::string cmpRepairEnglishType(const std::string& rest,
         // `rest` is a prefix of the line, so the line's code mask covers
         // `s` too: a `(` inside a string literal must not mark a `let`
         // line as a function header.
-        const std::vector<char> mask = cmpCodeMask(lineText);
+        std::vector<char> mask = cmpCodeMask(lineText);
+        cmpMaskLeading(mask, leadingMasked);
         int depth = 0;
         for (size_t i = s.size(); i-- > 0;) {
             if (i < mask.size() && mask[i]) continue;
@@ -35754,34 +35867,62 @@ static std::string cmpRepairEnglishType(const std::string& rest,
         }
     }
     return cmpEnglishTerminator(rest + " i32", lineText, colNo, true,
-                                !isHeader);
+                                !isHeader, leadingMasked);
 }
 
-// The alias name declared on this line (`type T =` / `类型 点 =`), or "".
-// English needs a space/tab after `type` (`typeName` is not a declaration);
+// The offset just past the last `type`/`类型` keyword token in `s`
+// (mask-aware: keywords inside strings/comments do not count), or
+// npos. `type` needs a non-identifier byte before it and a blank after
+// it (`typeName` is not a declaration); a Chinese name may abut `类型`
+// directly, but the keyword itself must not be part of a longer
+// identifier either.
+static size_t cmpLastAliasKeywordEnd(const std::string& s,
+                                     const std::vector<char>& mask) {
+    size_t found = std::string::npos;
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (i < mask.size() && mask[i]) continue;
+        if (i + 6 <= s.size() && s.compare(i, 6, "类型") == 0) {
+            if (i > 0 && cmpIsIdentByte((unsigned char)s[i - 1])) continue;
+            found = i + 6;
+            i += 5;
+        } else if (i + 4 <= s.size() && s.compare(i, 4, "type") == 0) {
+            if (i > 0 && cmpIsIdentByte((unsigned char)s[i - 1])) continue;
+            if (i + 4 >= s.size() || (s[i + 4] != ' ' && s[i + 4] != '\t'))
+                continue;
+            found = i + 4;
+            i += 3;
+        }
+    }
+    return found;
+}
+// After the alias keyword ending at `kwEnd`, the rest of `s` is
+// ` <ident> =` (blanks allowed around the name): the cursor line
+// declares an alias whose name is that identifier.
+static bool cmpAliasKeywordTail(const std::string& s, size_t kwEnd) {
+    size_t i = kwEnd;
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) ++i;
+    const size_t start = i;
+    while (i < s.size() && cmpIsIdentByte((unsigned char)s[i])) ++i;
+    if (i == start) return false;
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) ++i;
+    return i + 1 == s.size() && s[i] == '=';
+}
+// The alias name declared on this line up to the cursor
+// (`type T =` / `类型 点 =`), or "". The name follows the LAST alias
+// keyword on the line: with two aliases on one line
+// (`type A = i32; type T =`) the cursor-line one is T, not A. English
+// needs a space/tab after `type` (`typeName` is not a declaration);
 // a Chinese name may abut `类型` directly. The name is read with
 // cmpIsIdentByte, so multi-byte (Chinese) identifiers work.
-static std::string cmpCursorAliasName(const std::string& trimmedLine) {
-    size_t kw = 0;
-    if (trimmedLine.rfind("类型", 0) == 0) {
-        kw = 6;  // two CJK characters, three bytes each
-    } else if (trimmedLine.rfind("type", 0) == 0) {
-        if (trimmedLine.size() <= 4 || (trimmedLine[4] != ' ' &&
-                                        trimmedLine[4] != '\t'))
-            return "";
-        kw = 4;
-    } else {
-        return "";
-    }
-    size_t i = kw;
-    while (i < trimmedLine.size() &&
-           (trimmedLine[i] == ' ' || trimmedLine[i] == '\t'))
-        ++i;
+static std::string cmpCursorAliasName(const std::string& rest) {
+    const std::vector<char> mask = cmpCodeMask(rest);
+    const size_t kwEnd = cmpLastAliasKeywordEnd(rest, mask);
+    if (kwEnd == std::string::npos) return "";
+    size_t i = kwEnd;
+    while (i < rest.size() && (rest[i] == ' ' || rest[i] == '\t')) ++i;
     const size_t start = i;
-    while (i < trimmedLine.size() &&
-           cmpIsIdentByte((unsigned char)trimmedLine[i]))
-        ++i;
-    return trimmedLine.substr(start, i - start);
+    while (i < rest.size() && cmpIsIdentByte((unsigned char)rest[i])) ++i;
+    return rest.substr(start, i - start);
 }
 
 // The cursor-mode completion. Returns the process exit code (0; all
@@ -35843,6 +35984,22 @@ static int cmpCompleteWithCursor(const PkgManifest& manifest, bool zh,
     const std::string trimmedLine = trimWs(lineText);
     const bool isImport = trimmedLine.rfind("导入", 0) == 0 ||
                           trimmedLine.rfind("include", 0) == 0;
+    // --- Cursor-line code mask, including block comments. ---
+    // The scans below (chain parsing, call-callee extraction, the
+    // English repair) all work on prefixes of this line; they share
+    // the leading-comment span so a bracket inside a comment never
+    // counts as code. A block comment may start on an earlier line:
+    // fold the block-comment state over the lines above the cursor.
+    bool startsInBlockComment = false;
+    for (long i = 0; i < lineNo - 1 && i < (long)lines.size(); ++i)
+        startsInBlockComment =
+            cmpLineEndsInBlockComment(lines[i], startsInBlockComment);
+    size_t leadingMasked = 0;
+    if (startsInBlockComment) {
+        const size_t close = lineText.find("*/");
+        leadingMasked =
+            close == std::string::npos ? lineText.size() : close + 2;
+    }
     bool isMember = false;
     std::string receiverText;
     std::string callCallee;  // bare identifier callee of a `f().x` receiver
@@ -35864,7 +36021,8 @@ static int cmpCompleteWithCursor(const PkgManifest& manifest, bool zh,
         // The backward paren match skips string/comment content (see
         // cmpCodeMask): a `)` inside a string argument must not count.
         if (i > 0 && chain[i - 1] == ')') {
-            const std::vector<char> chainMask = cmpCodeMask(chain);
+            std::vector<char> chainMask = cmpCodeMask(chain);
+            cmpMaskLeading(chainMask, leadingMasked);
             size_t depth = 0;
             size_t j = i - 1;
             size_t openPos = std::string::npos;
@@ -35905,6 +36063,17 @@ static int cmpCompleteWithCursor(const PkgManifest& manifest, bool zh,
         if (!isType && !stripped.empty() && stripped.back() == '=' &&
             (trimmedLine.rfind("类型", 0) == 0 || trimmedLine.rfind("type", 0) == 0))
             isType = true;
+        // A mid-line alias (`fn h(): i32 { return 0; } type T =`): the
+        // declaration starts at the last `type`/`类型` keyword on the
+        // line, not necessarily at its start. The line-start rule above
+        // is kept verbatim, so line-start cases are byte-identical.
+        if (!isType && !stripped.empty() && stripped.back() == '=') {
+            std::vector<char> smask = cmpCodeMask(stripped);
+            cmpMaskLeading(smask, leadingMasked);
+            const size_t kw = cmpLastAliasKeywordEnd(stripped, smask);
+            if (kw != std::string::npos && cmpAliasKeywordTail(stripped, kw))
+                isType = true;
+        }
     }
     // Member type position: same rule as isType, but for a member access
     // (`变量 y: 几何.` vs `返回 数学.`). The text before the receiver
@@ -35923,6 +36092,33 @@ static int cmpCompleteWithCursor(const PkgManifest& manifest, bool zh,
         if (!isMemberType && !before.empty() && before.back() == '=' &&
             (trimmedLine.rfind("类型", 0) == 0 || trimmedLine.rfind("type", 0) == 0))
             isMemberType = true;
+        // Mid-line alias, as in isType above (`... type T = Math.`):
+        // the declaration starts at the last alias keyword on the line.
+        if (!isMemberType && !before.empty() && before.back() == '=') {
+            std::vector<char> bmask = cmpCodeMask(before);
+            cmpMaskLeading(bmask, leadingMasked);
+            const size_t kw = cmpLastAliasKeywordEnd(before, bmask);
+            if (kw != std::string::npos && cmpAliasKeywordTail(before, kw))
+                isMemberType = true;
+        }
+    }
+
+    // The cursor sits inside a string/char literal or a comment: no code
+    // completion applies there, so offer nothing instead of the
+    // expression-position fallback (which would list scope members and
+    // stdlib exports inside a string). Import lines are exempt:
+    // `include "..."` still offers the known modules.
+    if (!isImport && cmpPrefixEndsInNonCode(prefix, startsInBlockComment)) {
+        std::string rendered;
+        if (formatOpt == "json") rendered = "[\n\n]\n";
+        if (outText) *outText = rendered;
+        else std::cout << rendered;
+        if (timingOut) {
+            timingOut->parseUs = 0;
+            timingOut->totalUs = usSince(cmpT0);
+            timingOut->lookupUs = timingOut->totalUs;
+        }
+        return 0;
     }
 
 
@@ -35979,8 +36175,8 @@ static int cmpCompleteWithCursor(const PkgManifest& manifest, bool zh,
         // byte-identical (notably a struct field, where no `;` is needed
         // before `}` — appending one blindly would break it).
         const std::string repairedLine =
-            isMember ? cmpRepairEnglishMember(rest, lineText, colNo)
-                     : cmpRepairEnglishType(rest, lineText, colNo);
+            isMember ? cmpRepairEnglishMember(rest, lineText, colNo, leadingMasked)
+                     : cmpRepairEnglishType(rest, lineText, colNo, leadingMasked);
         parseSrc = buildParseSrc(repairedLine);
         if (cmpParseText(parseSrc, fileArg, projConfig, current.prog))
             cmpCollectFile(current.prog, "file", current);
@@ -36201,7 +36397,7 @@ static int cmpCompleteWithCursor(const PkgManifest& manifest, bool zh,
         bool haveChain = false;
         if (!rest.empty() && rest.back() == '.') {
             haveChain = cmpParseChainSegments(rest.substr(0, rest.size() - 1),
-                                              chainSegs);
+                                              chainSegs, leadingMasked);
         }
         bool chainNeedsWalker = false;
         if (haveChain && current.parsed) {
@@ -36393,8 +36589,11 @@ static int cmpCompleteWithCursor(const PkgManifest& manifest, bool zh,
         // same helper — a type cannot be its own right-hand side.
         // A genuine alias of the same name declared elsewhere is filtered
         // too, but only at this cursor position, where the name is being
-        // (re)declared; every other position still lists it.
-        const std::string selfAlias = cmpCursorAliasName(trimmedLine);
+        // (re)declared; every other position still lists it. The name is
+        // read from `rest` (the line up to the cursor), so with two
+        // aliases on one line the cursor-line one is dropped, not the
+        // first.
+        const std::string selfAlias = cmpCursorAliasName(rest);
         if (!selfAlias.empty()) {
             cands.erase(std::remove_if(cands.begin(), cands.end(),
                 [&](const CmpCandidate& c) {
