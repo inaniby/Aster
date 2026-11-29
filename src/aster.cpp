@@ -25102,10 +25102,16 @@ static aster_cn::Program cnResolveFileImports(
     aster_cn::Program root,
     const aster_cn::ProjectLanguageConfig& projectLanguage,
     const std::set<std::string>& knownSources,
-    const std::map<std::string, aster_cn::Language>& sourceLanguages = {}) {
+    const std::map<std::string, aster_cn::Language>& sourceLanguages,
+    std::set<std::string>& merged,
+    std::set<std::string>& loading) {
+    // P1-3 (package file imports): `merged`/`loading` are the caller's
+    // sets, shared across the whole cnResolvePackageImports call, so a
+    // file already merged (into the root or another package file) is
+    // merged once and a cycle is reported across the root/package
+    // boundary too. The target's own path is added to `loading` per
+    // call, so a file importing itself still trips the cycle check.
     if (root.fileImports.empty()) return root;
-    std::set<std::string> merged;
-    std::set<std::string> loading;
     if (!root.sourceFile.empty()) {
         try {
             loading.insert(
@@ -25147,7 +25153,14 @@ static aster_cn::Program cnResolvePackageImports(
     // the merged program below is what package resolution and lowering see.
     // knownSources are the listed project sources (canonical paths): an
     // imported file that is itself listed is supplied by its own TU.
-    root = cnResolveFileImports(std::move(root), projectLanguage, knownSources, sourceLanguages);
+    // P1-3 (package file imports): one merged/loading set for the whole
+    // call — the root's file imports and every package file's file imports
+    // share it, so a file is merged once even when both the root and a
+    // package file import it (and a cycle is reported across that boundary).
+    std::set<std::string> fileImportMerged;
+    std::set<std::string> fileImportLoading;
+    root = cnResolveFileImports(std::move(root), projectLanguage, knownSources, sourceLanguages,
+                                fileImportMerged, fileImportLoading);
     if (root.imports.empty()) return root;
     CnPackageIndex packageIndex;
     const fs::path rootDirectory = fs::path(dirNameOf(root.sourceFile)).empty()
@@ -25218,6 +25231,24 @@ static aster_cn::Program cnResolvePackageImports(
             } catch (...) {
                 cnNoteDiagnosticFile(sourcePath);
                 throw;
+            }
+            // P1-3 (package file imports): a package file's file imports
+            // resolve into it the same way the root's do, before its
+            // declarations are collected — so the imported declarations
+            // join the module with the same prefix, visibility, rewrite
+            // and event affiliation as the file's own. knownSources gains
+            // this module's files: a file import of a same-module package
+            // file is a no-op (its declarations already come from the
+            // module load), so importing a package file stays
+            // duplicate-free. The importer language is the package file's
+            // own (parsed.language); nested imports inherit transitively.
+            if (!parsed.fileImports.empty()) {
+                std::set<std::string> moduleKnownSources = knownSources;
+                for (const std::string& moduleFile : packageFiles->second)
+                    moduleKnownSources.insert(cnCanonicalPath(moduleFile));
+                parsed = cnResolveFileImports(std::move(parsed), projectLanguage,
+                                              moduleKnownSources, sourceLanguages,
+                                              fileImportMerged, fileImportLoading);
             }
             if (parsed.packageName != name)
                 throw std::runtime_error(sourcePath + ": package declaration does not match '" + name + "'");
@@ -30211,6 +30242,13 @@ static std::map<std::string, std::string> cnFileImportOwners(
     const std::vector<std::pair<std::string, const aster_cn::Program*>>& linkSet) {
     std::set<std::string> listed;
     for (const auto& tu : linkSet) listed.insert(cnCanonicalPath(tu.first));
+    // P1-3 (package file imports): the chain may end at a package file,
+    // which is not a listed TU — the package file's owning TU (first TU
+    // importing its module) then owns the chain, mirroring
+    // cnPackageFileOwners. Without this, a helper imported by a package
+    // file has no owner and no TU emits its declarations in per-source
+    // builds (see cnOwnsSource), and no TU records it as a dep.
+    const std::map<std::string, std::string> packageOwners = cnPackageFileOwners(linkSet);
     std::map<std::string, std::string> owners;
     for (const auto& entry : g_cnFileImporters) {
         std::string file = entry.first;
@@ -30218,6 +30256,8 @@ static std::map<std::string, std::string> cnFileImportOwners(
         std::string owner;
         while (true) {
             if (listed.count(file)) { owner = file; break; }
+            const auto packageOwned = packageOwners.find(file);
+            if (packageOwned != packageOwners.end()) { owner = packageOwned->second; break; }
             const auto next = g_cnFileImporters.find(file);
             if (next == g_cnFileImporters.end() || !seen.insert(file).second) break;
             file = next->second;
