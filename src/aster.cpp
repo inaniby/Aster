@@ -22870,6 +22870,44 @@ static void cnRegisterStructures(const aster_cn::Program& program) {
         g_structs.emplace_back();
         g_structIndex[source.name] = sid;
     }
+    // P1-3: register type aliases (`类型 别名 = 类型`) into the backend
+    // type-alias table, after structure names and enums so an alias may name
+    // them (`type P = ptr<Point>;`) and before field resolution so a struct
+    // or class field may name an alias. Aliases are resolved in declaration
+    // order, so an alias may also name an earlier alias. A duplicate alias
+    // name is an error, like a duplicate structure. (Moved here from
+    // cnBuildRegistryFront: it ran after structures there, so no field
+    // could ever name an alias.)
+    for (const auto& alias : program.aliases) {
+        // B-P4: a duplicate alias belongs to the file that declared it.
+        cnSetDiagnosticFile(alias.sourceFile);
+        TypeAlias registered;
+        registered.ty = cnBackendType(alias.typeName, alias.line, alias.column);
+        // A struct/class field of an alias-to-function type needs the
+        // signature to resolve calls through the field (a direct `fn(...)`
+        // field carries it; a bare alias name does not parse as one, so
+        // without this the field reads as a plain pointer and a call
+        // through it reports "member calls require a class object"). The
+        // signature rides only in the alias record, for field sites to
+        // pick up; other positions keep today's behaviour.
+        FuncSig aliasSig;
+        if (cnFunctionTypeSignature(alias.typeName, aliasSig, alias.line, alias.column)) {
+            registered.isFunc = true;
+            registered.sig = aliasSig;
+        } else if (const TypeAlias* target = typeAliasOf(alias.typeName)) {
+            // Alias-to-alias chain: carry the earlier alias's signature,
+            // but only when the backend actually resolved through it (a
+            // struct/enum of the same spelling wins over the alias, and
+            // then the resolved type differs from the alias's).
+            if (target->isFunc && registered.ty == target->ty) {
+                registered.isFunc = true;
+                registered.sig = target->sig;
+            }
+        }
+        if (!g_typeAlias.emplace(alias.name, std::move(registered)).second)
+            throw Error(loc(alias.line, alias.column,
+                            "duplicate type alias declaration: " + alias.name));
+    }
     // Pass 2: resolve every field, in declaration order (verbatim body from
     // the old single loop), but do not lay anything out yet. Field locations
     // are kept beside the definitions for the cycle diagnostic in pass 3.
@@ -22894,8 +22932,21 @@ static void cnRegisterStructures(const aster_cn::Program& program) {
                                 "the current compiler backend supports one-dimensional structure array fields"));
             const Ty fieldType = cnBackendType(field.typeName, field.line, field.column);
             FuncSig fieldSignature;
-            const bool fieldIsFunc = cnFunctionTypeSignature(field.typeName, fieldSignature,
-                                                             field.line, field.column);
+            bool fieldIsFunc = cnFunctionTypeSignature(field.typeName, fieldSignature,
+                                                       field.line, field.column);
+            if (!fieldIsFunc) {
+                // An alias-to-function type carries its signature in the
+                // alias record (see the alias loop above); a bare alias
+                // name does not parse as `fn(...)`. Apply it only when the
+                // backend resolved through the alias (a struct/enum of the
+                // same spelling wins, and then the types differ).
+                if (const TypeAlias* fieldAlias = typeAliasOf(field.typeName)) {
+                    if (fieldAlias->isFunc && fieldType == fieldAlias->ty) {
+                        fieldIsFunc = true;
+                        fieldSignature = fieldAlias->sig;
+                    }
+                }
+            }
             if (fieldType == Ty::Void)
                 throw Error(loc(field.line, field.column,
                                 "void cannot be used as a structure field type"));
@@ -22907,7 +22958,7 @@ static void cnRegisterStructures(const aster_cn::Program& program) {
             nativeField.ty = fieldType;
             nativeField.isFunc = fieldIsFunc;
             nativeField.funcSig = fieldSignature;
-            nativeField.isString = field.typeName == "string";
+            nativeField.isString = fieldType.isString;
             nativeField.cnVisibility = cnVisibilityCode(field.visibility, field.line, field.column);
             nativeField.cnOwnerClassId = sid;
             nativeField.cnSourceFile = field.sourceFile;
@@ -23060,8 +23111,19 @@ static void cnRegisterStructures(const aster_cn::Program& program) {
                                 "duplicate field in class " + source.name + ": " + field.name));
             const Ty fieldType = cnBackendType(field.typeName, field.line, field.column);
             FuncSig fieldSignature;
-            const bool fieldIsFunc = cnFunctionTypeSignature(field.typeName, fieldSignature,
-                                                             field.line, field.column);
+            bool fieldIsFunc = cnFunctionTypeSignature(field.typeName, fieldSignature,
+                                                       field.line, field.column);
+            if (!fieldIsFunc) {
+                // As in pass 2 above: an alias-to-function type carries its
+                // signature in the alias record; apply it only when the
+                // backend resolved through the alias.
+                if (const TypeAlias* fieldAlias = typeAliasOf(field.typeName)) {
+                    if (fieldAlias->isFunc && fieldType == fieldAlias->ty) {
+                        fieldIsFunc = true;
+                        fieldSignature = fieldAlias->sig;
+                    }
+                }
+            }
             if (fieldType == Ty::Void || cnIsStringView(fieldType))
                 throw Error(loc(field.line, field.column,
                                 "field type is not supported in class " + source.name));
@@ -23089,7 +23151,7 @@ static void cnRegisterStructures(const aster_cn::Program& program) {
             nativeField.ty = fieldType;
             nativeField.isFunc = fieldIsFunc;
             nativeField.funcSig = fieldSignature;
-            nativeField.isString = field.typeName == "string";
+            nativeField.isString = fieldType.isString;
             nativeField.cnVisibility = cnVisibilityCode(field.visibility, field.line, field.column);
             nativeField.cnOwnerClassId = sid;
             nativeField.cnSourceFile = field.sourceFile;
@@ -28104,21 +28166,9 @@ static void cnBuildRegistryFront(const aster_cn::Program& program,
         g_cnInterfaceNames.insert(declaration.name);
     cnRegisterEnums(program);
     cnRegisterStructures(program);
-    // P1-3: register type aliases (`类型 别名 = 类型`) into the backend
-    // type-alias table, after structures/enums so an alias may name them
-    // (`type P = ptr<Point>;`). Aliases are resolved in declaration order,
-    // so an alias may also name an earlier alias. A duplicate alias name
-    // is an error, like a duplicate structure.
-    for (const auto& alias : program.aliases) {
-        // B-P4: a duplicate alias belongs to the file that declared it;
-        // the same per-declaration note follows in every loop below.
-        cnSetDiagnosticFile(alias.sourceFile);
-        TypeAlias registered;
-        registered.ty = cnBackendType(alias.typeName, alias.line, alias.column);
-        if (!g_typeAlias.emplace(alias.name, std::move(registered)).second)
-            throw Error(loc(alias.line, alias.column,
-                            "duplicate type alias declaration: " + alias.name));
-    }
+    // Type aliases are registered inside cnRegisterStructures, between pass 1
+    // (structure names) and pass 2 (field resolution), so struct and class
+    // fields may name them.
     // B-P3 (C-1/P9 for globals): an `extern let` declaration of a global
     // defined in another project source is the same symbol, not a
     // duplicate. The merged program carries both the declaration (from
