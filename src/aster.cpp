@@ -37759,6 +37759,15 @@ struct DaemonState {
     CmpPkgCache pkgCache;
     uint64_t diagnoseRequests=0;  // Phase 3: diagnose requests served
     uint64_t sinceFullHash=0;  // requests since the last full-hash check
+    // Q8: resident-memory budget (DESIGN.md §2.5): degrade at 256 MB,
+    // refuse at 512 MB, source-text degrade at 10 MB. Test-only env
+    // overrides are read once at daemon startup (daemonMemLimitsFromEnv).
+    // Both latches are sticky until a config drift clears the resident
+    // state or the daemon restarts.
+    uint64_t memDegradeMB=256, memRefuseMB=512, memSourceMB=10;
+    bool registryDegraded=false, memoryRefused=false;
+    uint64_t residentKb=0;  // last measured VmRSS (0 = never measured)
+    uint64_t memoryDegrades=0, memoryRefusals=0;  // transition counts
     std::chrono::steady_clock::time_point startedAt=std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point lastActivity=std::chrono::steady_clock::now();
 };
@@ -37826,6 +37835,15 @@ static bool daemonRefreshParses(DaemonState& st, const ProjectSpec& spec,
         // restore for a key that cannot match.
         st.cachedRegistryKey.clear();
         st.cachedRegistryBlob.clear();
+        // Q8: a config drift clears the resident state, so the memory
+        // latches reset with it; a smaller new project starts clean.
+        // First contact (empty previous hash) is not drift: the accept
+        // loop may already have latched a transition for this project.
+        if(!st.projHash.empty()&&(st.projHash!=projHash||
+           st.parseMaxDepth!=opts.maxParseDepth||st.parseMaxLowering!=opts.maxLoweringDepth)){
+            st.registryDegraded=false;
+            st.memoryRefused=false;
+        }
         st.projHash=projHash;
         st.parseMaxDepth=(unsigned)opts.maxParseDepth;
         st.parseMaxLowering=(unsigned)opts.maxLoweringDepth;
@@ -38430,6 +38448,121 @@ static bool daemonDeclIndexUsable() {
 // Returns false only when the client went away mid-build (no reply is
 // possible then). Every other failure is answered with an error, and the
 // client cold-runs (DESIGN.md §2.4).
+// ---- Q8: daemon resident-memory budget (DESIGN.md §2.5) ----
+// The daemon parent's current resident set (VmRSS, KiB) from
+// /proc/self/status. Works on Linux and Android (bionic); getrusage
+// ru_maxrss is a peak, not the current resident state, so it cannot
+// express "the daemon is holding this much now". 0 on any failure
+// (fail-open: the thresholds simply do not fire).
+static uint64_t daemonResidentKb(){
+    std::ifstream in("/proc/self/status");
+    if(!in) return 0;
+    std::string line;
+    while(std::getline(in,line)){
+        if(line.rfind("VmRSS:",0)!=0) continue;
+        const char* p=line.c_str()+6;
+        while(*p==' '||*p=='\t') ++p;
+        char* end=nullptr;
+        const unsigned long long v=std::strtoull(p,&end,10);
+        if(end==p||v==0) return 0;
+        return (uint64_t)v;
+    }
+    return 0;
+}
+static uint64_t daemonSourceBytes(const DaemonState& st){
+    uint64_t n=0;
+    for(const auto& m : st.metas) n+=m.size;
+    return n;
+}
+// Drop the lowering-IR resident state: the cached registry blob plus
+// the deserialized front tables in this process. Mirrors the
+// restore-failure cleanup in daemonHandleBuild.
+static void daemonDropRegistryCache(DaemonState& st){
+    st.cachedRegistryKey.clear();
+    st.cachedRegistryBlob.clear();
+    g_cnSharedRegistry=CnSharedRegistry{};
+    cnRegistryClearAllTables();
+}
+// Drop all resident state except identity, thresholds, counters and
+// the project hash (kept so a later refresh does not mistake this for
+// a config drift and reset the latches behind the refuse).
+static void daemonDropResidentState(DaemonState& st){
+    st.metas.clear();
+    st.progs.clear();
+    st.haveLastBuild=false;
+    st.objInputs.clear();
+    st.lastTuMs.clear();
+    st.lastObjPaths.clear();
+    st.lastObjStats.clear();
+    st.lastSources.clear();
+    st.lastSourceHashes.clear();
+    st.lastDeps.clear();
+    st.lastOptsKey.clear();
+    st.lastTarget.clear();
+    st.lastCompiled=0;
+    st.lastReused=0;
+    st.pkgCache=CmpPkgCache{};
+    daemonDropRegistryCache(st);
+}
+static void daemonMemoryDegrade(DaemonState& st, const std::string& why){
+    if(st.registryDegraded) return;
+    daemonDropRegistryCache(st);
+    st.registryDegraded=true;
+    ++st.memoryDegrades;
+    daemonLog("memory degrade: "+why+"; registry cache dropped, degraded mode");
+}
+static void daemonMemoryRefuse(DaemonState& st, const std::string& why){
+    if(st.memoryRefused) return;
+    daemonDropResidentState(st);
+    st.memoryRefused=true;
+    ++st.memoryRefusals;
+    daemonLog("memory refuse: "+why+"; resident state dropped");
+}
+// RSS check: refuse wins over degrade; both latches are sticky.
+static void daemonMemoryCheckRss(DaemonState& st){
+    const uint64_t kb=daemonResidentKb();
+    if(kb==0) return;
+    st.residentKb=kb;
+    if(!st.memoryRefused && kb > st.memRefuseMB*1024){
+        daemonMemoryRefuse(st,"resident "+std::to_string(kb)+" KiB over refuse limit ("+std::to_string(st.memRefuseMB)+" MB)");
+    } else if(!st.memoryRefused && !st.registryDegraded && kb > st.memDegradeMB*1024){
+        daemonMemoryDegrade(st,"resident "+std::to_string(kb)+" KiB over degrade limit ("+std::to_string(st.memDegradeMB)+" MB)");
+    }
+}
+// Source-text pre-check: degrade before the worker forks, so an
+// over-limit project never builds a registry blob.
+static void daemonMemoryCheckSource(DaemonState& st){
+    if(st.registryDegraded) return;
+    const uint64_t bytes=daemonSourceBytes(st);
+    if(bytes > st.memSourceMB*1024*1024){
+        daemonMemoryDegrade(st,"source text "+std::to_string(bytes)+" B over source limit ("+std::to_string(st.memSourceMB)+" MB)");
+    }
+}
+// Test-only threshold overrides, read once at daemon startup. Each bad
+// value falls back to its own default; refuse <= degrade falls both
+// back to the defaults (a refuse that fires first would be nonsense).
+static uint64_t daemonMemEnvMb(const char* name, uint64_t def, bool& ok){
+    const char* v=std::getenv(name);
+    if(!v||!*v) return def;
+    char* end=nullptr;
+    const unsigned long long n=std::strtoull(v,&end,10);
+    if(end==v||*end!='\0'||n==0||n>1000000){ ok=false; return def; }
+    return (uint64_t)n;
+}
+static void daemonMemLimitsFromEnv(DaemonState& st){
+    bool okD=true, okR=true, okS=true;
+    const uint64_t d=daemonMemEnvMb("ASTER_TEST_DAEMON_MEM_DEGRADE_MB",256,okD);
+    const uint64_t r=daemonMemEnvMb("ASTER_TEST_DAEMON_MEM_REFUSE_MB",512,okR);
+    const uint64_t s=daemonMemEnvMb("ASTER_TEST_DAEMON_MEM_SOURCE_MB",10,okS);
+    if(!okD||!okR||!okS)
+        daemonLog("memory limits: invalid ASTER_TEST_DAEMON_MEM_* value; using the default for that item");
+    st.memDegradeMB=d; st.memRefuseMB=r; st.memSourceMB=s;
+    if(st.memRefuseMB<=st.memDegradeMB){
+        daemonLog("memory limits: refuse limit must exceed degrade limit; using defaults 256/512 MB");
+        st.memDegradeMB=256; st.memRefuseMB=512;
+    }
+}
+
 static bool daemonHandleBuild(int clientFd, long long id, int listenFd, DaemonState& st,
                               const std::string& reqJson){
     ++st.requests;
@@ -38479,6 +38612,24 @@ static bool daemonHandleBuild(int clientFd, long long id, int listenFd, DaemonSt
         daemonSendError(clientFd,id,-32000,std::string("daemon: cannot read aster.proj: ")+e.what());
         return true;
     }
+    // Q8: a config drift (new aster.proj or different depth caps)
+    // resets the memory latches — the refresh below clears the resident
+    // state anyway. Without this a refused daemon could never recover
+    // for a new, smaller project. An empty previous hash is first
+    // contact, not drift: the accept loop may already have latched a
+    // transition for this very project, and it must stand.
+    if(!st.projHash.empty()&&(st.projHash!=projHash||
+       st.parseMaxDepth!=opts.maxParseDepth||st.parseMaxLowering!=opts.maxLoweringDepth)){
+        st.registryDegraded=false;
+        st.memoryRefused=false;
+    }
+    // Q8: a refused daemon serves no more builds; the client cold-runs
+    // (daemonTryBuild treats any error reply as a cold fallback).
+    // Complete/diagnose are unaffected: they refresh parses on demand.
+    if(st.memoryRefused){
+        daemonSendError(clientFd,id,-32000,"daemon: resident memory limit exceeded ("+std::to_string(st.memRefuseMB)+" MB); refusing to keep state");
+        return true;
+    }
     if(spec.sources.empty()){
         daemonSendError(clientFd,id,-32000,"daemon: aster.proj lists no sources");
         return true;
@@ -38488,6 +38639,9 @@ static bool daemonHandleBuild(int clientFd, long long id, int listenFd, DaemonSt
         daemonSendError(clientFd,id,-32000,"daemon: refresh failed: "+err);
         return true;
     }
+    // Q8: source-text pre-check — degrade before the worker forks,
+    // so an over-limit project never builds a registry blob.
+    daemonMemoryCheckSource(st);
     const std::string projectName=daemonProjectName(spec,st.projectDir);
     const std::string target=opts.out.empty()
         ? ("build/"+projectName+(spec.kind=="apk"?".apk":"")) : opts.out;
@@ -38541,7 +38695,7 @@ static bool daemonHandleBuild(int clientFd, long long id, int listenFd, DaemonSt
     // above already returned, so this never runs for a no-change request.
     // A failed restore drops the cache and wipes the tables: the worker
     // then rebuilds the front exactly as before.
-    if(opts.registrySharing&&!st.cachedRegistryBlob.empty()&&
+    if(opts.registrySharing&&!st.registryDegraded&&!st.cachedRegistryBlob.empty()&&
        !st.cachedRegistryKey.empty()){
         if(!cnRegistryDeserialize(st.cachedRegistryBlob,st.cachedRegistryKey)){
             st.cachedRegistryKey.clear();
@@ -38566,7 +38720,7 @@ static bool daemonHandleBuild(int clientFd, long long id, int listenFd, DaemonSt
     // Q5 (b): keep the worker's front for the next request with the same
     // program key. Independent of the fast-path recording below: the blob
     // is keyed by program content, not by target. Only on success.
-    if(outcome.exitCode==0&&outcome.haveRegistry){
+    if(outcome.exitCode==0&&outcome.haveRegistry&&!st.registryDegraded){
         st.cachedRegistryKey=outcome.registryKey;
         st.cachedRegistryBlob=outcome.registryBlob;
     }
@@ -38619,6 +38773,9 @@ static bool daemonHandleBuild(int clientFd, long long id, int listenFd, DaemonSt
         }
         st.haveLastBuild=statsOk&&!st.lastObjStats.empty();
     }
+    // Q8: check the resident budget before reporting success, so the
+    // state a status query sees afterwards is final.
+    daemonMemoryCheckRss(st);
     daemonSendResult(clientFd,id,"{\"exitCode\":"+std::to_string(outcome.exitCode)+",\"fastPath\":false,\"viaDaemon\":true}");
     daemonLog("build: exit "+std::to_string(outcome.exitCode));
     return true;
@@ -38860,6 +39017,11 @@ static bool daemonHandleConnection(int fd, DaemonState& st, int listenFd){
             ",\"diagnoseRequests\":"+std::to_string(st.diagnoseRequests)+
             ",\"cachedFiles\":"+std::to_string(st.progs.size())+
             ",\"haveLastBuild\":"+(st.haveLastBuild?"true":"false")+
+            // Q8: resident-memory budget state.
+            ",\"residentKb\":"+std::to_string(st.residentKb)+
+            ",\"memoryState\":\""+std::string(st.memoryRefused?"refused":(st.registryDegraded?"degraded":"normal"))+"\""+
+            ",\"memoryDegrades\":"+std::to_string(st.memoryDegrades)+
+            ",\"memoryRefusals\":"+std::to_string(st.memoryRefusals)+
             ",\"lastCompiled\":"+std::to_string(st.lastCompiled)+
             ",\"lastReused\":"+std::to_string(st.lastReused)+
             ",\"uptimeSec\":"+std::to_string(up)+
@@ -38961,6 +39123,8 @@ static int daemonServeMain(const std::string& projectDirOpt, const std::string& 
     DaemonState st;
     st.projectDir=projectDir;
     st.binIdentity=info.binIdentity;
+    // Q8: read the test-only memory thresholds once, at startup.
+    daemonMemLimitsFromEnv(st);
     g_maxParseDepth=256;
     g_maxLoweringDepth=2048;
     aster_cn::setMaxNestingDepth(256);
@@ -38996,6 +39160,9 @@ static int daemonServeMain(const std::string& projectDirOpt, const std::string& 
             daemonLog("idle for 10 minutes; exiting");
             break;
         }
+        // Q8: resident-budget backstop — covers growth the build
+        // handler's synchronous check does not see (failed builds).
+        daemonMemoryCheckRss(st);
         if(std::chrono::duration_cast<std::chrono::seconds>(now-lastBinCheck).count()>=60){
             lastBinCheck=now;
             if(daemonBinaryIdentity()!=st.binIdentity){
@@ -39339,6 +39506,8 @@ static int daemonStatusCommand(const std::string& projectDir, const std::string&
         return 1;
     }
     long long pid=0, requests=0, cached=0, uptime=0, idle=0, compiled=0, reused=0;
+    long long residentKb=0;
+    std::string memState;
     bool haveLast=false;
     daemonJsonGetInt(reply,"pid",pid);
     daemonJsonGetInt(reply,"requests",requests);
@@ -39347,11 +39516,16 @@ static int daemonStatusCommand(const std::string& projectDir, const std::string&
     daemonJsonGetInt(reply,"idleSec",idle);
     daemonJsonGetInt(reply,"lastCompiled",compiled);
     daemonJsonGetInt(reply,"lastReused",reused);
+    daemonJsonGetInt(reply,"residentKb",residentKb);
+    daemonJsonGetString(reply,"memoryState",memState);
     daemonJsonGetBool(reply,"haveLastBuild",haveLast);
     std::cout<<"aster serve: running (pid "<<pid<<", project "<<projectDir<<")\n"
              <<"  requests: "<<requests<<", cached files: "<<cached
              <<(haveLast?(", last build: "+std::to_string(compiled)+" compiled, "+std::to_string(reused)+" reused"):", no build yet")<<"\n"
              <<"  uptime: "<<uptime<<" s, idle: "<<idle<<" s\n"
+             // Q8: only shown when the memory budget has tripped, so
+             // the normal-state output is byte-identical to before.
+             <<(memState.empty()||memState=="normal"?"":("  memory: "+memState+" (resident "+std::to_string(residentKb)+" KiB)\n"))
              <<"  socket: "<<socketPath<<"\n";
     return 0;
 }
