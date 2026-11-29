@@ -53,6 +53,10 @@ std::string canonicalType(const Token& token) {
     if (token.kind == "CharType") return "char";
     if (token.kind == "String") return "string";
     if (token.kind == "StringView") return "string_view";
+    if (token.kind == "Vec32") return "Vec32";
+    if (token.kind == "Buf") return "Buf";
+    if (token.kind == "VecPtr") return "VecPtr";
+    if (token.kind == "Map") return "Map";
     if (token.kind == "Ptr") return "ptr";
     if (token.kind == "VoidKw" || token.kind == "Empty") return "void";
     if (token.kind == "Identifier") return token.text;
@@ -594,7 +598,8 @@ private:
             token.kind == "U32" || token.kind == "I64" || token.kind == "U64" ||
             token.kind == "F32" || token.kind == "F64" || token.kind == "Bool" ||
             token.kind == "CharType" || token.kind == "String" || token.kind == "StringView" ||
-            token.kind == "Ptr" || token.kind == "VoidKw" || token.kind == "Empty") {
+            token.kind == "Vec32" || token.kind == "Buf" || token.kind == "VecPtr" ||
+            token.kind == "Map" || token.kind == "Ptr" || token.kind == "VoidKw" || token.kind == "Empty") {
             ++position_;
             std::string type = canonicalType(token);
             // D-3 (i): generic pointer `ptr<T>` (the framework surface:
@@ -1846,7 +1851,9 @@ private:
             token.kind == "U32" || token.kind == "I64" ||
             token.kind == "U64" || token.kind == "U8" || token.kind == "U16" ||
             token.kind == "F32" || token.kind == "F64" || token.kind == "Bool" ||
-            token.kind == "CharType" || token.kind == "StringView" || token.kind == "Ptr") {
+            token.kind == "CharType" || token.kind == "StringView" || token.kind == "Ptr" ||
+            token.kind == "Vec32" || token.kind == "Buf" || token.kind == "VecPtr" ||
+            token.kind == "Map") {
             ++position_;
             return make("TypeName", canonicalType(token));
         }

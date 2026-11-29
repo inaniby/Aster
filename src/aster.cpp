@@ -34551,9 +34551,10 @@ static std::string cmpFieldNameZh(const std::string& fieldName) {
 // 向量 (:1257, "i32 向量"), 指针向量 (:1261) — and the spec §4.10 title
 // for 映射 (its :2087 doc says 映射表); string_view is the language's own
 // builtin spelling for AsterStringView (spec line 553), listed alongside
-// its Chinese twin. The language backend still rejects the Chinese
-// spellings in source (only string_view / 字符串视图 build); this table
-// only teaches completion to resolve them.
+// its Chinese twin. The language accepts the four Chinese spellings in
+// zh source too (cn_keywords.def maps them to the canonical struct names,
+// exactly like 字符串视图); this table only teaches completion to resolve
+// them, and stays unchanged by that.
 static const char* kCmpTypeAliases[][2] = {
     {"AsterStringView", "字符串视图"},
     {"AsterStringView", "string_view"},

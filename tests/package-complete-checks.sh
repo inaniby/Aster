@@ -72,7 +72,9 @@
 #         空前缀仍 21 行；英文 isType 与冷二进制逐字节一致；文件别名与
 #         struct 行并存两行。见 ~/workspace/cold-compile/istype-type-name-zh/ §1–§4。
 #         同轮改动：C14/C16 的 exp-ist-zh 五 struct 行显示改中文名（只变显示，
-#         行数不变）；冷二进制对照另立 exp-ist-zh-cold（英文显示）。
+#         行数不变）；冷二进制（8e0b67e）对照另立 exp-ist-zh-cold（英文显示）。
+#         本轮基线跟进（backend-type-name-zh）：冷二进制已是 6989c90（含
+#         cmpTypeNameZh），冷对照与热端同用 exp-ist-zh，exp-ist-zh-cold 删去。
 #
 # Fixtures: 与 §1/§3 probes/B1/B1b/B2/B3/B4/B5-en/B6a–i 逐字节相同。
 # 签名按 §3.1 第 6 项更正后的规范拼写（pkg*Signature 渲染，类型取英文拼写，
@@ -1327,34 +1329,6 @@ u长整数	type	u长整数		builtin
 指针	type	指针		builtin
 空	type	空		builtin
 EOF
-# ist-zh-cold: the cold binary's Chinese display is still the canonical
-# names (no name_zh on isType candidates) — same 23 rows, English display
-# for the 5 struct rows. See [C23]–[C29] header note.
-exp ist-zh-cold <<'EOF'
-AsterStringView	struct	struct AsterStringView { data: ptr<u8>, len: i64 }		package
-Buf	struct	struct Buf { data: ptr, count: i32, cap: i32 }		package
-Map	struct	struct Map { ents: ptr, count: i32, cap: i32 }		package
-Vec32	struct	struct Vec32 { data: ptr, count: i32, cap: i32 }		package
-VecPtr	struct	struct VecPtr { data: ptr, count: i32, cap: i32 }		package
-本地	struct	struct 本地 { x: i32 }		file
-Num	type	type Num = i32		package
-字节	type	字节		builtin
-短整数	type	短整数		builtin
-整数	type	整数		builtin
-长整数	type	长整数		builtin
-u字节	type	u字节		builtin
-u短整数	type	u短整数		builtin
-u整数	type	u整数		builtin
-u长整数	type	u长整数		builtin
-单精度	type	单精度		builtin
-小数	type	小数		builtin
-逻辑型	type	逻辑型		builtin
-字符	type	字符		builtin
-字符串	type	字符串		builtin
-字符串视图	type	字符串视图		builtin
-指针	type	指针		builtin
-空	type	空		builtin
-EOF
 run ist-let "$ASTER_BIN" text 7:7 "$W/cases/istype/src/main.ast"
 run ist-param "$ASTER_BIN" text 6:8 "$W/cases/istype/src/main-param.ast"
 run ist-ret "$ASTER_BIN" text 6:8 "$W/cases/istype/src/main-ret.ast"
@@ -1380,7 +1354,7 @@ run ist-zh-cold "$COLD_BIN" text 7:6 "$W/cases/istype/src/main-zh.ast"
 check_exact ist-let-cold "$W/out/exp-ist-let.txt" 'C14 cold: let y: also gives Mine + Num (23 rows)'
 check_exact ist-field-cold "$W/out/exp-ist-field.txt" 'C14 cold: struct field also gives S + Num'
 check_contains ist-field-cold 'struct S { x: i32, y: i32 }' 'C14 cold: struct field still gives S'
-check_exact ist-zh-cold "$W/out/exp-ist-zh-cold.txt" 'C14 cold: Chinese let y: also gives Num (English display)'
+check_exact ist-zh-cold "$W/out/exp-ist-zh.txt" 'C14 cold: Chinese let y: also gives Num (23 rows, same as hot)'
 check_contains ist-zh-cold '本地' 'C14 cold: Chinese let y: still gives 本地'
 
 # ---------------------------------------------------------------------------
@@ -1727,9 +1701,14 @@ check_exact l3-a4 "$W/out/exp-l3-25t.txt" 'C20 local alias still wins at let y: 
 check_exact l3-a5 "$W/out/exp-l3-24t.txt" 'C20 other alias keeps T as the file alias (24 rows)'
 
 # ---------------------------------------------------------------------------
-# [C22] Chinese type names: a file alias `类型 向量 = Vec32` still offers
-# its 向量 candidate at `变量 v:` — the manifest alias spelling must not
-# shadow a file's own declaration (post-merge registration, §2.3).
+# [C22] Chinese type names: a file alias `向量 = Vec32` still offers its
+# 向量 candidate at `变量 v:` — the manifest alias spelling must not shadow
+# a file's own declaration (post-merge registration, §2.3). Backend follow-up
+# (backend-type-name-zh): 向量 is now a reserved word in zh files, so the
+# alias can no longer be declared in a zh file — it lives in alias-en.ast
+# (en: 向量 is still an ordinary identifier) and is offered as a `project`
+# row in the zh file. The zh-declaration rejection is pinned by
+# cn-backend-checks [20/20] case g.
 # ---------------------------------------------------------------------------
 mkproj l4
 cat > "$W/cases/l4/src/main.ast" <<'SRC'
@@ -1738,9 +1717,16 @@ cat > "$W/cases/l4/src/main.ast" <<'SRC'
 返回 0
 结束 方法
 SRC
+cat > "$W/cases/l4/src/alias-en.ast" <<'SRC'
+// aster:language=en
+type 向量 = Vec32;
+fn helper(): i32 {
+return 0;
+}
+SRC
+printf '%s\n' 'src/alias-en.ast' >> "$W/cases/l4/aster.proj"
 cat > "$W/cases/l4/src/main-t14.ast" <<'SRC'
 // aster:language=zh
-类型 向量 = Vec32
 方法 启动方法(): 整数
 变量 v:
 结束 方法
@@ -1751,7 +1737,7 @@ exp l4-t14 <<'EOF'
 映射	struct	struct Map { ents: ptr, count: i32, cap: i32 }		package
 向量	struct	struct Vec32 { data: ptr, count: i32, cap: i32 }		package
 指针向量	struct	struct VecPtr { data: ptr, count: i32, cap: i32 }		package
-向量	type	type 向量 = Vec32		file
+向量	type	type 向量 = Vec32		project
 字节	type	字节		builtin
 短整数	type	短整数		builtin
 整数	type	整数		builtin
@@ -1769,8 +1755,8 @@ u长整数	type	u长整数		builtin
 指针	type	指针		builtin
 空	type	空		builtin
 EOF
-echo '[C22] file alias 向量 still offered at 变量 v:'
-run l4-t14 "$ASTER_BIN" text 4:6 "$W/cases/l4/src/main-t14.ast"
+echo '[C22] file alias 向量 (en file) still offered at 变量 v:'
+run l4-t14 "$ASTER_BIN" text 3:6 "$W/cases/l4/src/main-t14.ast"
 check_exact l4-t14 "$W/out/exp-l4-t14.txt" 'C22 file alias 向量 keeps its isType candidate (22 rows)'
 
 # ---------------------------------------------------------------------------
@@ -1831,9 +1817,19 @@ cat > "$W/cases/l6/src/main.ast" <<'SRC'
 返回 0
 结束 方法
 SRC
+# l6 alias lives in an en file: 向量 is a reserved word in zh files since
+# backend-type-name-zh, so a zh `类型 向量 = Vec32` no longer parses; the en
+# declaration still offers the alias row (source `project`) at `变量 v: 向`.
+cat > "$W/cases/l6/src/alias-en.ast" <<'SRC'
+// aster:language=en
+type 向量 = Vec32;
+fn helper(): i32 {
+return 0;
+}
+SRC
+printf '%s\n' 'src/alias-en.ast' >> "$W/cases/l6/aster.proj"
 cat > "$W/cases/l6/src/main-i9-xiang.ast" <<'SRC'
 // aster:language=zh
-类型 向量 = Vec32
 方法 启动方法(): 整数
 变量 v: 向
 结束 方法
@@ -1881,7 +1877,7 @@ u长整数	type	u长整数		builtin
 EOF
 exp i9-xiang <<'EOF'
 向量	struct	struct Vec32 { data: ptr, count: i32, cap: i32 }		package
-向量	type	type 向量 = Vec32		file
+向量	type	type 向量 = Vec32		project
 EOF
 echo '[C23] isType prefix 向 offers 向量 struct'
 run i-xiang "$ASTER_BIN" text 3:8 "$W/cases/l5/src/main-i-xiang.ast"
@@ -1899,7 +1895,7 @@ echo '[C27] isType empty prefix still lists 21 rows'
 run i-empty "$ASTER_BIN" text 3:6 "$W/cases/l5/src/main-i-empty.ast"
 check_exact i-empty "$W/out/exp-i-empty.txt" 'C27 isType empty prefix lists 21 rows'
 echo '[C28] file alias + 向 offers struct and alias rows'
-run i9-xiang "$ASTER_BIN" text 4:8 "$W/cases/l6/src/main-i9-xiang.ast"
+run i9-xiang "$ASTER_BIN" text 3:8 "$W/cases/l6/src/main-i9-xiang.ast"
 check_exact i9-xiang "$W/out/exp-i9-xiang.txt" 'C28 isType 向 with file alias gives 2 向量 rows'
 echo '[C29] English isType empty prefix identical to cold'
 run i7-en "$ASTER_BIN" text 3:7 "$W/cases/l5/src/main-i7-en.ast"

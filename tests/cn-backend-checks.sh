@@ -63,7 +63,7 @@ return add(20, 22) + sum + selected;
 }
 SRC
 
-printf '%s\n' '[1/19] bilingual frontends produce identical backend objects'
+printf '%s\n' '[1/20] bilingual frontends produce identical backend objects'
 "$ASTER_BIN" build-cn-obj "$TMP/core-zh.ast" -o "$TMP/zh.o"
 "$ASTER_BIN" build-cn-obj --language en "$TMP/core-en.ast" -o "$TMP/en.o"
 cat > "$TMP/aster.proj" <<'PROJ'
@@ -965,7 +965,7 @@ if "$ASTER_BIN" build-cn-obj --language en "$TMP/cond-float-while-en.ast" -o "$T
 fi
 grep -q 'condition must be bool or integer' "$TMP/cond-float-while-en.err" || { echo "FAIL: expected 'condition must be bool or integer' in \$TMP/cond-float-while-en.err" >&2; exit 1; }
 
-printf '%s\n' '[2/19] signed count loops link and run on AArch64 Linux'
+printf '%s\n' '[2/20] signed count loops link and run on AArch64 Linux'
 cat > "$TMP/flow.ast" <<'SRC'
 // aster:language=zh
 方法 启动方法(): 整数
@@ -1002,7 +1002,7 @@ else
     echo 'SKIP: execution requires qemu-aarch64 or AArch64 Linux'
 fi
 
-printf '%s\n' '[3/19] dynamic count-loop steps run once and zero traps by default'
+printf '%s\n' '[3/20] dynamic count-loop steps run once and zero traps by default'
 cat > "$TMP/zero-step.ast" <<'SRC'
 // aster:language=zh
 方法 启动方法(): 整数
@@ -1182,7 +1182,7 @@ if "$ASTER_BIN" build-cn-obj "$TMP/unknown-match-subject.ast" -o "$TMP/unknown-m
 fi
 grep -q "$TMP/unknown-match-subject.ast:3:" "$TMP/unknown-match-subject.err" || { echo "FAIL: expected '\$TMP/unknown-match-subject.ast:3:' in \$TMP/unknown-match-subject.err" >&2; exit 1; }
 
-printf '%s\n' '[4/19] lowered count variables remain read-only'
+printf '%s\n' '[4/20] lowered count variables remain read-only'
 cat > "$TMP/write-counter.ast" <<'SRC'
 // aster:language=zh
 方法 启动方法(): 整数
@@ -1214,7 +1214,7 @@ if "$ASTER_BIN" build-cn-obj "$TMP/address-counter.ast" -o "$TMP/address-counter
 fi
 grep -q 'cannot take the address of a const: i' "$TMP/address-counter.err" || { echo "FAIL: expected 'cannot take the address of a const: i' in \$TMP/address-counter.err" >&2; exit 1; }
 
-printf '%s\n' '[5/19] semantic failures retain source locations and condition types'
+printf '%s\n' '[5/20] semantic failures retain source locations and condition types'
 cat > "$TMP/invalid.ast" <<'SRC'
 // aster:language=zh
 方法 启动方法(): 整数
@@ -1295,7 +1295,7 @@ if "$ASTER_BIN" build-cn-obj --language en "$TMP/range-match-en.ast" -o "$TMP/ra
 fi
 grep -q 'range matching is not implemented' "$TMP/range-match-en.err" || { echo "FAIL: expected 'range matching is not implemented' in \$TMP/range-match-en.err" >&2; exit 1; }
 
-printf '%s\n' '[6/19] debug output includes DWARF sections when readelf exists'
+printf '%s\n' '[6/20] debug output includes DWARF sections when readelf exists'
 "$ASTER_BIN" build-cn-obj -g "$TMP/core-zh.ast" -o "$TMP/debug.o"
 if command -v readelf >/dev/null 2>&1; then
     readelf -S "$TMP/debug.o" | grep -q '\.debug_line' || { echo "FAIL: expected '\$TMP/debug.o' in \\.debug_line" >&2; exit 1; }
@@ -1305,7 +1305,7 @@ else
     echo 'SKIP: readelf is unavailable'
 fi
 
-printf '%s\n' '[7/19] local arrays initialize, index, store, and preserve const'
+printf '%s\n' '[7/20] local arrays initialize, index, store, and preserve const'
 cat > "$TMP/arrays.ast" <<'SRC'
 // aster:language=zh
 方法 启动方法(): 整数
@@ -1338,7 +1338,7 @@ if "$ASTER_BIN" build-cn-obj "$TMP/array-length-mismatch.ast" -o "$TMP/array-len
 fi
 grep -q 'array literal length does not match declared array length' "$TMP/array-length-mismatch.err" || { echo "FAIL: expected 'array literal length does not match declared array length' in \$TMP/array-length-mismatch.err" >&2; exit 1; }
 
-printf '%s\n' '[8/19] array foreach lowers with read-only element and index bindings'
+printf '%s\n' '[8/20] array foreach lowers with read-only element and index bindings'
 cat > "$TMP/foreach-zh.ast" <<'SRC'
 // aster:language=zh
 方法 启动方法(): 整数
@@ -1412,7 +1412,7 @@ if "$ASTER_BIN" build-cn-obj "$TMP/foreach-index-read-only.ast" -o "$TMP/foreach
 fi
 grep -q 'cannot assign to a const: index' "$TMP/foreach-index-read-only.err" || { echo "FAIL: expected 'cannot assign to a const: index' in \$TMP/foreach-index-read-only.err" >&2; exit 1; }
 
-printf '%s\n' '[9/19] UTF-8 strings lower and private symbols link across frontends'
+printf '%s\n' '[9/20] UTF-8 strings lower and private symbols link across frontends'
 cat > "$TMP/string-zh.ast" <<'SRC'
 // aster:language=zh
 方法 take(text: 字符串): 整数
@@ -1516,7 +1516,7 @@ if "$ASTER_BIN" build-cn-obj "$TMP/string-view.ast" -o "$TMP/string-view.o" 2> "
 fi
 grep -q 'string_view conversion requires a string operand' "$TMP/string-view.err" || { echo "FAIL: expected 'string_view conversion requires a string operand' in \$TMP/string-view.err" >&2; exit 1; }
 
-printf '%s\n' '[10/19] scalar and array variables receive typed default values'
+printf '%s\n' '[10/20] scalar and array variables receive typed default values'
 cat > "$TMP/default-scalars.ast" <<'SRC'
 // aster:language=zh
 方法 acceptSingle(value: f32): 整数
@@ -1576,7 +1576,7 @@ if "$ASTER_BIN" build-cn-obj "$TMP/default-void.ast" -o "$TMP/default-void.o" 2>
 fi
 grep -q 'void cannot be used as a local variable type' "$TMP/default-void.err" || { echo "FAIL: expected 'void cannot be used as a local variable type' in \$TMP/default-void.err" >&2; exit 1; }
 
-printf '%s\n' '[11/19] scalar casts lower through the native float ABI'
+printf '%s\n' '[11/20] scalar casts lower through the native float ABI'
 cat > "$TMP/scalar-casts.ast" <<'SRC'
 // aster:language=zh
 方法 启动方法(): 整数
@@ -1630,7 +1630,7 @@ fi
 grep -q 'a type cast requires exactly one argument' "$TMP/bad-cast-arity.err" || { echo "FAIL: expected 'a type cast requires exactly one argument' in \$TMP/bad-cast-arity.err" >&2; exit 1; }
 
 
-printf '%s\n' '[12/19] nested structures zero-fill and initialize string fields'
+printf '%s\n' '[12/20] nested structures zero-fill and initialize string fields'
 cat > "$TMP/struct-defaults-zh.ast" <<'SRC'
 // aster:language=zh
 结构 Inner
@@ -1716,7 +1716,7 @@ if "$ASTER_BIN" build-cn-obj "$TMP/struct-void-field.ast" -o "$TMP/struct-void-f
 fi
 grep -q 'void cannot be used as a structure field type' "$TMP/struct-void-field.err" || { echo "FAIL: expected 'void cannot be used as a structure field type' in \$TMP/struct-void-field.err" >&2; exit 1; }
 
-printf '%s\n' '[13/19] nested struct literals initialize locals bilingually'
+printf '%s\n' '[13/20] nested struct literals initialize locals bilingually'
 cat > "$TMP/struct-literal-zh.ast" <<'SRC'
 // aster:language=zh
 结构 Pair
@@ -1772,7 +1772,7 @@ if "$ASTER_BIN" build-cn-obj "$TMP/struct-literal-arity.ast" -o "$TMP/struct-lit
 fi
 grep -q "struct literal for 'Pair' has 1 values but the struct has 2 fields" "$TMP/struct-literal-arity.err" || { echo "FAIL: expected 'struct literal for 'Pair' has 1 values but the struct has 2 fields' in \$TMP/struct-literal-arity.err" >&2; exit 1; }
 
-printf '%s\n' '[14/19] structure array fields read, write, and default-initialize bilingually'
+printf '%s\n' '[14/20] structure array fields read, write, and default-initialize bilingually'
 cat > "$TMP/struct-array-zh.ast" <<'SRC'
 // aster:language=zh
 结构 Table
@@ -1815,7 +1815,7 @@ else
     echo 'SKIP: structure-array execution requires qemu-aarch64 or AArch64 Linux'
 fi
 
-printf '%s\n' '[15/19] automatic defaults remain readable without a second assignment'
+printf '%s\n' '[15/20] automatic defaults remain readable without a second assignment'
 cat > "$TMP/default-read-zh.ast" <<'SRC'
 // aster:language=zh
 结构 Defaults
@@ -1858,7 +1858,7 @@ SRC
 "$ASTER_BIN" build-cn-obj --language en "$TMP/default-read-en.ast" -o "$TMP/default-read-en.o"
 cmp "$TMP/default-read-zh.o" "$TMP/default-read-en.o" || { echo "FAIL: \$TMP/default-read-zh.o and \$TMP/default-read-en.o differ" >&2; exit 1; }
 
-printf '%s\n' '[16/19] structure array element members initialize and read bilingually'
+printf '%s\n' '[16/20] structure array element members initialize and read bilingually'
 cat > "$TMP/struct-array-element-zh.ast" <<'SRC'
 // aster:language=zh
 结构 Point
@@ -1902,7 +1902,7 @@ else
     echo 'SKIP: structure-array-element execution requires qemu-aarch64 or AArch64 Linux'
 fi
 
-printf '%s\n' '[17/19] enumloop exposes bilingual structure field metadata'
+printf '%s\n' '[17/20] enumloop exposes bilingual structure field metadata'
 cat > "$TMP/enumloop-zh.ast" <<'SRC'
 // aster:language=zh
 结构 Record
@@ -2055,7 +2055,7 @@ if "$ASTER_BIN" build-cn-obj "$TMP/enumloop-scalar.ast" -o "$TMP/enumloop-scalar
 fi
 grep -q 'enumloop object must be a structure variable' "$TMP/enumloop-scalar.err" || { echo "FAIL: expected 'enumloop object must be a structure variable' in \$TMP/enumloop-scalar.err" >&2; exit 1; }
 
-printf '%s\n' '[18/19] auto-initialized unchanged values produce conservative warnings'
+printf '%s\n' '[18/20] auto-initialized unchanged values produce conservative warnings'
 cat > "$TMP/stable-zh.ast" <<'SRC'
 // aster:language=zh
 结构 Data
@@ -2133,7 +2133,7 @@ for language in zh en; do
     fi
 done
 
-printf '%s\n' '[19/19] signed i8 and i16 values preserve their ranges and ABI'
+printf '%s\n' '[19/20] signed i8 and i16 values preserve their ranges and ABI'
 cat > "$TMP/signed-narrow-zh.ast" <<'SRC'
 // aster:language=zh
 结构 Values
@@ -3884,5 +3884,177 @@ SRC
         }
     done
 fi
+
+printf '%s\n' '[20/20] Chinese manifest struct names build and run (backend-type-name-zh)'
+# The four Chinese spellings of the manifest container structs are Zh
+# keywords (cn_keywords.def, mirroring 字符串视图): the parser stores the
+# canonical name (Vec32/Buf/VecPtr/Map), so the zh and en objects are
+# byte-identical and the names work in every type position the parser
+# funnels through parseType. Local struct declarations stand in for the
+# stdlib (no package import needed); field types must be declared before
+# the containing struct (pre-existing order rule, [20c] respects it).
+cat > "$TMP/typename-zh.ast" <<'SRC'
+// aster:language=zh
+结构 Vec32
+data: 指针
+count: 整数
+cap: 整数
+结束 结构
+方法 启动方法(): 整数
+变量 v: 向量
+v.data = 0
+v.count = 42
+v.cap = 8
+返回 v.count
+结束 方法
+SRC
+cat > "$TMP/typename-en.ast" <<'SRC'
+// aster:language=en
+struct Vec32 { data: ptr, count: i32, cap: i32 }
+fn main(): i32 {
+let v: Vec32;
+v.data = 0;
+v.count = 42;
+v.cap = 8;
+return v.count;
+}
+SRC
+"$ASTER_BIN" build-cn-obj "$TMP/typename-zh.ast" -o "$TMP/typename-zh.o"
+"$ASTER_BIN" build-cn-obj --language en "$TMP/typename-en.ast" -o "$TMP/typename-en.o"
+cmp "$TMP/typename-zh.o" "$TMP/typename-en.o" || { echo "FAIL: 向量/Vec32 objects differ" >&2; exit 1; }
+"$ASTER_BIN" link-obj "$TMP/typename-zh.o" -o "$TMP/typename"
+if [ "$CAN_RUN" -eq 1 ]; then
+    if "$RUNNER" "$TMP/typename"; then status=0; else status=$?; fi
+    [ "$status" -eq 42 ] || { echo "FAIL: 向量 program exited $status, expected 42" >&2; exit 1; }
+fi
+
+cat > "$TMP/typename-all-zh.ast" <<'SRC'
+// aster:language=zh
+结构 Vec32
+data: 指针
+count: 整数
+cap: 整数
+结束 结构
+结构 Buf
+data: 指针
+count: 整数
+cap: 整数
+结束 结构
+结构 VecPtr
+data: 指针
+count: 整数
+cap: 整数
+结束 结构
+结构 Map
+ents: 指针
+count: 整数
+cap: 整数
+结束 结构
+方法 取数(v: 指针<向量>): 整数
+返回 v.count
+结束 方法
+类型 我的向量 = 向量
+方法 启动方法(): 整数
+变量 v: 向量
+变量 b: 字节缓冲
+变量 p: 指针向量
+变量 m: 映射
+变量 w: 我的向量
+v.data = 0
+v.count = 10
+v.cap = 8
+b.data = 0
+b.count = 11
+b.cap = 8
+p.data = 0
+p.count = 12
+p.cap = 8
+m.ents = 0
+m.count = 9
+m.cap = 8
+w.data = 0
+w.count = 0
+w.cap = 0
+返回 v.count + b.count + p.count + m.count + 取数(&v) - 10
+结束 方法
+SRC
+"$ASTER_BIN" build-cn-obj "$TMP/typename-all-zh.ast" -o "$TMP/typename-all.o"
+"$ASTER_BIN" link-obj "$TMP/typename-all.o" -o "$TMP/typename-all"
+if [ "$CAN_RUN" -eq 1 ]; then
+    if "$RUNNER" "$TMP/typename-all"; then status=0; else status=$?; fi
+    [ "$status" -eq 42 ] || { echo "FAIL: four-names program exited $status, expected 42" >&2; exit 1; }
+fi
+
+cat > "$TMP/typename-field-zh.ast" <<'SRC'
+// aster:language=zh
+结构 Vec32
+data: 指针
+count: 整数
+cap: 整数
+结束 结构
+结构 容器
+v: 向量
+结束 结构
+方法 启动方法(): 整数
+变量 c: 容器
+c.v.data = 0
+c.v.count = 42
+c.v.cap = 8
+返回 c.v.count
+结束 方法
+SRC
+"$ASTER_BIN" build-cn-obj "$TMP/typename-field-zh.ast" -o "$TMP/typename-field.o"
+"$ASTER_BIN" link-obj "$TMP/typename-field.o" -o "$TMP/typename-field"
+if [ "$CAN_RUN" -eq 1 ]; then
+    if "$RUNNER" "$TMP/typename-field"; then status=0; else status=$?; fi
+    [ "$status" -eq 42 ] || { echo "FAIL: struct-field 向量 program exited $status, expected 42" >&2; exit 1; }
+fi
+
+# The names are reserved words in zh files (like 整数/字符串视图): a
+# struct, variable or method may not be called 映射 there.
+cat > "$TMP/typename-reserved-zh.ast" <<'SRC'
+// aster:language=zh
+结构 映射
+x: 整数
+结束 结构
+方法 启动方法(): 整数
+返回 0
+结束 方法
+SRC
+if "$ASTER_BIN" build-cn-obj "$TMP/typename-reserved-zh.ast" -o "$TMP/typename-reserved.o" 2> "$TMP/typename-reserved.err"; then
+    echo 'FAIL: struct named 映射 accepted' >&2
+    exit 1
+fi
+grep -q 'expected an identifier' "$TMP/typename-reserved.err" || { echo "FAIL: expected 'expected an identifier' in \$TMP/typename-reserved.err" >&2; exit 1; }
+
+# Same reservation for a type alias: `类型 向量 = Vec32` no longer parses
+# in zh (the name is a keyword); the alias spelling survives only where it
+# is legal — en files (see package-complete [C22]/[C28]).
+cat > "$TMP/typename-alias-reserved-zh.ast" <<'SRC'
+// aster:language=zh
+类型 向量 = Vec32
+方法 启动方法(): 整数
+返回 0
+结束 方法
+SRC
+if "$ASTER_BIN" build-cn-obj "$TMP/typename-alias-reserved-zh.ast" -o "$TMP/typename-alias-reserved.o" 2> "$TMP/typename-alias-reserved.err"; then
+    echo 'FAIL: type alias named 向量 accepted' >&2
+    exit 1
+fi
+grep -q 'expected an identifier' "$TMP/typename-alias-reserved.err" || { echo "FAIL: expected 'expected an identifier' in \$TMP/typename-alias-reserved.err" >&2; exit 1; }
+
+# English files keep rejecting the Chinese spellings (same-language lookup).
+cat > "$TMP/typename-en-reject.ast" <<'SRC'
+// aster:language=en
+fn main(): i32 {
+let v: 向量;
+return 0;
+}
+SRC
+if "$ASTER_BIN" build-cn-obj "$TMP/typename-en-reject.ast" -o "$TMP/typename-en-reject.o" 2> "$TMP/typename-en-reject.err"; then
+    echo 'FAIL: English let v: 向量 accepted' >&2
+    exit 1
+fi
+grep -q "type '向量' is not supported by the current compiler backend" "$TMP/typename-en-reject.err" || { echo "FAIL: expected backend rejection in \$TMP/typename-en-reject.err" >&2; exit 1; }
 
 echo 'PASS: Chinese backend integration checks'
