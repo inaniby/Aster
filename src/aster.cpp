@@ -22837,22 +22837,54 @@ static void cnRegisterStructures(const aster_cn::Program& program) {
         g_structIndex[source.name] = sid;
         g_cnClassIndex[source.name] = sid;
     }
+    // Struct fields may name a structure declared later (or imported after
+    // the importing file: cnMergeFileImportInto appends imported structures
+    // last), so registration and layout are split into three passes. A field
+    // type's size is only final once that type itself is laid out — an
+    // unlaid-out struct reads size 0 through tySize, so laying out in
+    // declaration order after pre-registering the names would silently
+    // mis-lay every struct whose field type comes later (a following field
+    // overlaps the zero-size one). The layout pass below is therefore in
+    // dependency order (Kahn's algorithm, iterative).
+    // Pass 1: register every structure name, so cnBackendType resolves any
+    // structure regardless of declaration order. Sids are assigned in
+    // declaration order, exactly as before. The diagnostic file is set
+    // lazily, only on the error path: an unconditional set per struct here
+    // would switch files once per file-block, and pass 2 switches through
+    // the same blocks again — one redundant cache-hit load per block in a
+    // successful build (the diag-cache suite pins the exact count).
+    const int firstStructSid = static_cast<int>(g_structs.size());
     for (const auto& source : program.structures) {
-        // B-P4: a duplicate/conflicting structure belongs to its own file.
-        cnSetDiagnosticFile(source.sourceFile);
-        if (g_structIndex.count(source.name))
+        if (g_structIndex.count(source.name)) {
+            // B-P4: a duplicate/conflicting structure belongs to its own file.
+            cnSetDiagnosticFile(source.sourceFile);
             throw Error(loc(source.line, source.column,
                             "duplicate structure declaration: " + source.name));
-        if (methodNameExists(source.name))
+        }
+        if (methodNameExists(source.name)) {
+            cnSetDiagnosticFile(source.sourceFile);
             throw Error(loc(source.line, source.column,
                             "structure name conflicts with a method: " + source.name));
-
-        StructDef definition;
-        definition.name = source.name;
+        }
         const int sid = static_cast<int>(g_structs.size());
         g_structs.emplace_back();
         g_structIndex[source.name] = sid;
+    }
+    // Pass 2: resolve every field, in declaration order (verbatim body from
+    // the old single loop), but do not lay anything out yet. Field locations
+    // are kept beside the definitions for the cycle diagnostic in pass 3.
+    std::vector<StructDef> structDefinitions;
+    structDefinitions.reserve(program.structures.size());
+    std::vector<std::vector<std::pair<unsigned, unsigned>>> structFieldLocs;
+    structFieldLocs.reserve(program.structures.size());
+    for (const auto& source : program.structures) {
+        // B-P4: a duplicate/conflicting structure belongs to its own file.
+        cnSetDiagnosticFile(source.sourceFile);
+        StructDef definition;
+        definition.name = source.name;
+        const int sid = g_structIndex.at(source.name);
         std::set<std::string> fieldNames;
+        std::vector<std::pair<unsigned, unsigned>> locs;
         for (const auto& field : source.fields) {
             if (!fieldNames.insert(field.name).second)
                 throw Error(loc(field.line, field.column,
@@ -22889,11 +22921,86 @@ static void cnRegisterStructures(const aster_cn::Program& program) {
                 nativeField.len = static_cast<uint32_t>(length);
                 nativeField.dims.push_back(nativeField.len);
             }
+            locs.emplace_back(field.line, field.column);
             definition.fields.push_back(std::move(nativeField));
         }
-        Token id{TK::Ident, source.name, source.line, source.column};
-        layoutStruct(definition, id);
-        g_structs[static_cast<size_t>(sid)] = std::move(definition);
+        structDefinitions.push_back(std::move(definition));
+        structFieldLocs.push_back(std::move(locs));
+    }
+    // Pass 3: lay out in dependency order. An edge i -> t exists when struct
+    // i has a field of struct type t declared in this program; pointer,
+    // function-pointer, string, enum and scalar fields carry no edge (their
+    // size is known without laying anything out). Structs from outside this
+    // program (string_view, 字段信息, interface classes) are already laid
+    // out, so they are not nodes here.
+    const size_t structCount = program.structures.size();
+    const auto structInThisProgram = [&](int sid) {
+        return sid >= firstStructSid && sid < firstStructSid + static_cast<int>(structCount);
+    };
+    std::vector<std::vector<size_t>> structDependents(structCount);
+    std::vector<size_t> structInDegree(structCount, 0);
+    for (size_t i = 0; i < structCount; ++i) {
+        std::set<int> dependencies;
+        for (const auto& field : structDefinitions[i].fields)
+            if (tyIsStruct(field.ty) && structInThisProgram(field.ty.sid))
+                dependencies.insert(field.ty.sid);
+        structInDegree[i] = dependencies.size();
+        for (const int dependency : dependencies)
+            structDependents[static_cast<size_t>(dependency - firstStructSid)].push_back(i);
+    }
+    std::vector<size_t> layoutReady;
+    for (size_t i = 0; i < structCount; ++i)
+        if (structInDegree[i] == 0) layoutReady.push_back(i);
+    std::vector<char> structLaidOut(structCount, 0);
+    size_t laidOutCount = 0;
+    while (!layoutReady.empty()) {
+        const size_t i = layoutReady.back();
+        layoutReady.pop_back();
+        const int sid = firstStructSid + static_cast<int>(i);
+        Token id{TK::Ident, program.structures[i].name, program.structures[i].line,
+                 program.structures[i].column};
+        layoutStruct(structDefinitions[i], id);
+        g_structs[static_cast<size_t>(sid)] = std::move(structDefinitions[i]);
+        structLaidOut[i] = 1;
+        ++laidOutCount;
+        for (const size_t dependent : structDependents[i])
+            if (--structInDegree[dependent] == 0) layoutReady.push_back(dependent);
+    }
+    if (laidOutCount != structCount) {
+        // Cyclic dependency: every unlaid struct still depends on an unlaid
+        // struct (else Kahn's algorithm would have laid it out), so walking
+        // first-unlaid-dependency edges from the first unlaid struct must
+        // repeat a struct, and that struct is on the cycle.
+        size_t cycleCurrent = 0;
+        while (structLaidOut[cycleCurrent]) ++cycleCurrent;
+        std::vector<char> cycleSeen(structCount, 0);
+        while (!cycleSeen[cycleCurrent]) {
+            cycleSeen[cycleCurrent] = 1;
+            size_t cycleNext = structCount;
+            unsigned fieldLine = 0, fieldColumn = 0;
+            for (size_t j = 0; j < structDefinitions[cycleCurrent].fields.size(); ++j) {
+                const StructField& field = structDefinitions[cycleCurrent].fields[j];
+                if (tyIsStruct(field.ty) && structInThisProgram(field.ty.sid) &&
+                    !structLaidOut[static_cast<size_t>(field.ty.sid - firstStructSid)]) {
+                    cycleNext = static_cast<size_t>(field.ty.sid - firstStructSid);
+                    fieldLine = structFieldLocs[cycleCurrent][j].first;
+                    fieldColumn = structFieldLocs[cycleCurrent][j].second;
+                    break;
+                }
+            }
+            if (cycleNext == structCount)
+                throw Error("internal compiler error: cyclic structure walk dead-ended");
+            if (cycleSeen[cycleNext]) {
+                // B-P4: the diagnostic belongs to the file that wrote the
+                // field pointing back into the cycle.
+                cnSetDiagnosticFile(program.structures[cycleCurrent].sourceFile);
+                throw Error(loc(fieldLine, fieldColumn,
+                                "cyclic structure dependency involving '" +
+                                    structDefinitions[cycleNext].name + "'"));
+            }
+            cycleCurrent = cycleNext;
+        }
+        throw Error("internal compiler error: cyclic structure walk found no cycle");
     }
     g_cnClassBase.clear();
     g_cnClassStaticFields.clear();
