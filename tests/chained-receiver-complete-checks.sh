@@ -1,0 +1,435 @@
+#!/bin/sh
+# tests/chained-receiver-complete-checks.sh
+#
+# 链式接收者补全缺口（~/workspace/cold-compile/chained-receiver-complete/ §1）：
+# complete 只解析单段接收者——`cmpResolveChain` 本身能折叠多段字段链，
+# 但入口抽取只认 `[标识符.]` 串与裸调用名：包头链（`界面.应用.`）全串
+# join 查 imports 表不中、首段又不在 scope/types 里，一律落入 Unknown
+# 并集；调用段只在链尾且被调者在 fnReturns 里时才解析（包方法调用与
+# 链中调用都不对，`取点().x.` 还会丢掉 `.x`）；中间段失败也回退并集。
+#
+# §3 修复（只动 src/aster.cpp，+375/−36）：CmpReceiver::Kind 加
+# Chain/ChainFailed；新增 cmpParseChainSegments（往回扫找链首，正向按
+# 顶层 `.` 切段，每段 `名字` 或 `名字(…)`）与 cmpResolveChainWalk
+# （逐段状态机 Start/Module/Package/Type，头部最长前缀匹配模块与
+# imports，包段查已加载包的 types/topLevel，调用段取返回类型）；
+# 包索引 + loader 提至解析之前（旧加载块逻辑原样抽出，resident 缓存
+# 语义不变）；≥2 段且当前文件解析成功时走 walker，单段与解析失败时走
+# 旧路径；装配加 Chain/ChainFailed 分支（中间段失败 → 0 行，不回退
+# 并集）。cmpResolveChain、cmpMemberType、cmpInferType、cmpLoadPackage、
+# cmpCollectFile 一字未动。
+#
+#   [C1] `界面.应用.` → 应用成员 计数 名字。
+#   [C2] `界面.取应用().` → 计数 名字。
+#   [C3] `界面.应用.计数.` → 0 行（整数无成员）。
+#   [C4] `界面.取应用().计数.` → 0 行。
+#   [C5] `界面.不存在.计数.` → 0 行（中间段失败，不回退）。
+#   [C6] 本地两段 `a.中.` → 值 名（旧路已能走，钉住）。
+#   [C7] 本地三段 `a.中.值.` → 0 行（钉住）。
+#   [C8] 本地 `a.中.不存在.` → 0 行（旧路出 8 行并集）。
+#   [C9] 链中调用 `取点().x.` → 0 行（旧路丢 `.x` 出 x y）。
+#   [C10] 规范名头 `demo.ui.应用.` → 计数 名字。
+#   [C11] 三段包链 `界面.取应用().名字.` → 0 行。
+#   [C12] 部分前缀 `界面.应用.计` → 只出 计数。
+#   [C13] 类型位置 `变量 y: 界面.应用.` → 计数 名字（与 Type 分支同款）。
+#   [C14] 组合：包方法返回闭包类型 `界面.取回调().` → 0 行。
+#   [C15] 组合：泛型字段类型 `h.内容.`（指针<整数>）→ 0 行。
+#   [C16] 模块链带调用 `文本.长度("x").` → 0 行。
+#   [C17] 两段模块头 `标准库.文本.` → 6 行模块成员（最长前缀）。
+#   [C18] 英文守卫：`Math.getApp().` 仍回退 5 行（C11 修补限制未动）。
+#   [C19] 单段对照：`界面.` 冷热二进制输出逐字节一致。
+#   [C20] 单段对照：`取点().` 冷热一致。
+#   [C21] 单段对照：英文 `Math.` 冷热一致（回退 5 行）。
+#   [C22] 单段对照：`文本.` 冷热一致。
+#
+# Binaries (all strict -Wall -Wextra -Wpedantic -Werror, 0 warnings):
+#   ASTER_BIN   binary under test (default $TMPD/aster-cr, rebuilt from
+#               src/aster.cpp unless CR_NO_REBUILD=1)
+#   COLD_BIN    cold-control binary (default $TMPD/aster-cr-base, rebuilt
+#               from `git show HEAD:src/aster.cpp`; point CR_COLD_BIN at a
+#               prebuilt baseline to skip the rebuild). The suite refuses
+#               to run if it hashes identically to ASTER_BIN.
+#
+# Override points (env vars): ASTER_BIN, CR_COLD_BIN, CR_NO_REBUILD=1,
+# ASTER_KEY_DIR (fixed to $HOME/workspace/projects/Aster below; the signing
+# key must be identical across every twin build).
+set -eu
+. tests/lib/tmpdir.sh
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+
+export ASTER_KEY_DIR="$HOME/workspace/projects/Aster"
+ASTER_BIN="${ASTER_BIN:-$TMPD/aster-cr}"
+COLD_BIN="${CR_COLD_BIN:-$TMPD/aster-cr-base}"
+W="$TMPD/cr-checks"
+rm -rf "$W"; mkdir -p "$W/cases" "$W/out" "$W/complete"
+PASS_N=0
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+ok() { PASS_N=$((PASS_N + 1)); printf '  %-44s %s\n' "$1" 'ok'; }
+sha_file() { sha256sum "$1" | cut -d' ' -f1; }
+run_logged() {
+    rl_rcfile=$1; rl_outfile=$2; rl_errfile=$3; rl_dir=$4; shift 4
+    rl_rc=0
+    (cd "$rl_dir" && "$@" > "$rl_outfile" 2> "$rl_errfile") || rl_rc=$?
+    echo "$rl_rc" > "$rl_rcfile"
+}
+# cursor_for <src> <search> <replace-with-|> <out-stdin> — echoes LINE:COL
+# for the `|` marker in the replaced text and writes the marker-free text
+# (the editor's unsaved buffer) to <out-stdin>. Columns count Unicode
+# code points.
+cursor_for() {
+    python3 - "$1" "$2" "$3" "$4" <<'PY'
+import sys
+src, old, new, out = sys.argv[1:5]
+text = open(src).read()
+assert old in text, "pattern not in %s: %r" % (src, old)
+text = text.replace(old, new, 1)
+lines = text.split("\n")
+for i, ln in enumerate(lines):
+    if "|" in ln:
+        print("%d:%d" % (i + 1, ln.index("|") + 1))
+        lines[i] = ln.replace("|", "", 1)
+        break
+else:
+    raise SystemExit("no cursor marker in replacement")
+open(out, "w").write("\n".join(lines))
+PY
+}
+
+echo "setup: strict rebuilds + source guards"
+if [ "${CR_NO_REBUILD:-0}" = 1 ]; then
+    [ -x "$ASTER_BIN" ] || fail "CR_NO_REBUILD=1 but ASTER_BIN is not executable: $ASTER_BIN"
+    printf '  %-44s %s\n' 'using prebuilt ASTER_BIN (CR_NO_REBUILD=1)' "$ASTER_BIN"
+else
+    ${CXX:-c++} -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror -o "$ASTER_BIN" src/aster.cpp
+    printf '  %-44s %s\n' 'strict rebuild (test binary)' 'ok'
+fi
+if [ -n "${CR_COLD_BIN:-}" ]; then
+    [ -x "$COLD_BIN" ] || fail "CR_COLD_BIN is not executable: $COLD_BIN"
+else
+    # The HEAD source must be compiled from a file NAMED aster.cpp: the
+    # anonymous-namespace mangling seed follows the input file name.
+    git show HEAD:src/aster.cpp > "$W/aster.cpp" || fail "could not read HEAD:src/aster.cpp for the cold binary"
+    # NOTE: aster.cpp lives in $W, not src/, so the sibling cn_*.hpp
+    # headers only resolve with -I src (same trap as the §1 probe build).
+    ${CXX:-c++} -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror -I src -o "$COLD_BIN" "$W/aster.cpp"
+    printf '  %-44s %s\n' 'strict rebuild (cold binary, HEAD)' 'ok'
+fi
+[ "$(sha_file "$ASTER_BIN")" != "$(sha_file "$COLD_BIN")" ] || fail "ASTER_BIN hashes identically to COLD_BIN: no worktree change"
+printf '  %-44s %s\n' 'test binary md5' "$(md5sum "$ASTER_BIN" | cut -d' ' -f1)"
+printf '  %-44s %s\n' 'cold binary md5' "$(md5sum "$COLD_BIN" | cut -d' ' -f1)"
+for needle in 'cmpResolveChainWalk' 'ChainFailed' 'cmpParseChainSegments'; do
+    grep -qF -- "$needle" src/aster.cpp || fail "source guard missing: $needle"
+done
+ok 'source guards (chain walker + ChainFailed + chain parser)'
+
+# A packed stdlib supplies the <package-dir> argument; the probe packages
+# are flat (packages/*.ast), which is the layout complete resolves @导入
+# through. Cursor columns count Unicode code points.
+"$ASTER_BIN" pack --src-dir "$ROOT/stdlib" --out "$W/complete/pkg" > "$W/complete/pack.log" 2>&1 \
+    || fail "complete pack failed (see $W/complete/pack.log)"
+PKG="$W/complete/pkg"
+ok 'packed stdlib for complete'
+
+# run <tag> <bin> <format> <cursor> <file> [stdin-file]: complete with
+# --stdin (stdin MUST be the file itself, or the marker-free editor text
+# in <stdin-file>, which is byte-identical to the file), cold path
+# (--socket-dir points at a nonexistent directory, so no daemon is
+# involved). The <file> path itself is significant: the package index
+# roots and the aster.proj walk start from it, so it must stay the
+# case file, never a scratch copy.
+run() {
+    tag=$1; bin=$2; fmt=$3; cur=$4; file=$5; shift 5
+    stdin_file=${1:-$file}
+    rc=0
+    "$bin" complete --format "$fmt" --cursor "$cur" --stdin \
+        --socket-dir "$W/out/nodaemon-$tag" "$PKG" "$file" \
+        < "$stdin_file" > "$W/out/$tag.out" 2> "$W/out/$tag.err" || rc=$?
+    echo "$rc" > "$W/out/$tag.rc"
+    [ "$rc" = 0 ] || fail "run $tag: complete rc=$rc (see $W/out/$tag.err)"
+}
+check_exact() { # <tag> <expected-file> <label>
+    if cmp -s "$W/out/$1.out" "$2"; then ok "$3";
+    else echo "FAIL exact: $3"; echo "--- got ($1) ---"; cat "$W/out/$1.out"; echo "--- want ---"; cat "$2"; fail "exact mismatch: $3"; fi
+}
+check_empty() { # <tag> <label>
+    if [ ! -s "$W/out/$1.out" ]; then ok "$2";
+    else echo "FAIL empty: $2"; cat "$W/out/$1.out"; fail "empty mismatch: $2"; fi
+}
+check_identical() { # <tag-a> <tag-b> <label>
+    if cmp -s "$W/out/$1.out" "$W/out/$2.out"; then ok "$3";
+    else echo "FAIL identical: $3"; echo "--- $1 ---"; cat "$W/out/$1.out"; echo "--- $2 ---"; cat "$W/out/$2.out"; fail "identical mismatch: $3"; fi
+}
+exp() { cat > "$W/out/exp-$1.txt"; }
+mkproj() { # <name>: case dir with aster.proj + src/ + packages/.
+    mkdir -p "$W/cases/$1/src" "$W/cases/$1/packages"
+    cat > "$W/cases/$1/aster.proj" <<EOF
+name chained_probe_$1
+[language]
+default = "zh"
+allowed = ["zh", "en"]
+src/main.ast
+EOF
+}
+exp_app_members() {
+    cat > "$W/out/exp-app-members.txt" <<'EOF'
+计数	field	计数: i32		member
+名字	field	名字: string		member
+EOF
+}
+exp_nei_members() {
+    cat > "$W/out/exp-nei-members.txt" <<'EOF'
+值	field	值: i32		member
+名	field	名: string		member
+EOF
+}
+exp_one_ji() {
+    cat > "$W/out/exp-one-ji.txt" <<'EOF'
+计数	field	计数: i32		member
+EOF
+}
+exp_text_module() {
+    cat > "$W/out/exp-text-module.txt" <<'EOF'
+长度	function	length(value: string): i64	返回字符串的长度。	member
+拼接	function	concat(left: string, right: string): string	把两个字符串拼接成一个新字符串。	member
+相等	function	equals(left: string, right: string): bool	两字符串相等返回真，否则返回假。	member
+更小	function	less(left: string, right: string): bool	左字符串按字节序小于右字符串返回真，否则返回假。	member
+输出	function	print(s: string): i32	把串写到 stdout，返回写了多少字节。	member
+输出错误	function	eprint(s: string): i32	把串写到 stderr，返回写了多少字节。	member
+EOF
+}
+exp_five_rows() { # the pre-fix Unknown fallback: five stdlib struct fields.
+    cat > "$W/out/exp-five-rows.txt" <<'EOF'
+data	field	data: ptr<u8>		member
+len	field	len: i64		member
+count	field	count: i32		member
+cap	field	cap: i32		member
+ents	field	ents: ptr		member
+EOF
+}
+exp_app_members
+exp_nei_members
+exp_one_ji
+exp_text_module
+exp_five_rows
+
+# ---------------------------------------------------------------------------
+# Fixtures.
+# ---------------------------------------------------------------------------
+mkproj cr1
+cat > "$W/cases/cr1/packages/ui.ast" <<'SRC'
+包名 demo.ui
+结构 应用
+计数: 整数
+名字: 字符串
+结束 结构
+变量 g_app: 应用 = 应用 { 41, "x" }
+方法 取应用(): 应用
+返回 g_app
+结束 方法
+方法 取回调(): 闭包(整数): 整数
+返回 方法 [] (值: 整数): 整数
+    返回 值 + 1
+结束 方法
+结束 方法
+SRC
+mkmain() { # <case> <file> <return-line>
+    cat > "$W/cases/$1/src/$2" <<EOF
+@导入("demo.ui").别名("界面")
+方法 启动方法(): 整数
+$3
+结束 方法
+EOF
+}
+mkmain cr1 main-b.ast '返回 界面.应用.'
+mkmain cr1 main-c.ast '返回 界面.取应用().'
+mkmain cr1 main-a.ast '返回 界面.应用.计数.'
+mkmain cr1 main-d.ast '返回 界面.取应用().计数.'
+mkmain cr1 main-e.ast '返回 界面.不存在.计数.'
+mkmain cr1 main-f.ast '返回 界面.'
+mkmain cr1 main-canon.ast '返回 demo.ui.应用.'
+mkmain cr1 main-3seg.ast '返回 界面.取应用().名字.'
+mkmain cr1 main-part.ast '返回 界面.应用.计'
+mkmain cr1 main-closure.ast '返回 界面.取回调().'
+cat > "$W/cases/cr1/src/main-type.ast" <<'SRC'
+@导入("demo.ui").别名("界面")
+方法 启动方法(): 整数
+变量 y: 界面.应用.
+返回 0
+结束 方法
+SRC
+mkproj cr2
+cat > "$W/cases/cr2/src/main.ast" <<'SRC'
+结构 外
+中: 内
+结束 结构
+结构 内
+值: 整数
+名: 字符串
+结束 结构
+结构 盒
+内容: 指针<整数>
+结束 结构
+方法 启动方法(): 整数
+变量 a: 外
+变量 h: 盒
+返回 a.中.
+结束 方法
+SRC
+sed 's/返回 a.中./返回 a.中.值./' "$W/cases/cr2/src/main.ast" > "$W/cases/cr2/src/main-a.ast"
+sed 's/返回 a.中./返回 a.中.不存在./' "$W/cases/cr2/src/main.ast" > "$W/cases/cr2/src/main-c.ast"
+sed 's/返回 a.中./返回 h.内容./' "$W/cases/cr2/src/main.ast" > "$W/cases/cr2/src/main-gen.ast"
+mkproj cr3
+cat > "$W/cases/cr3/src/main.ast" <<'SRC'
+结构 点
+x: 整数
+y: 整数
+结束 结构
+方法 取点(): 点
+变量 p: 点
+返回 p
+结束 方法
+方法 启动方法(): 整数
+返回 取点().x.
+结束 方法
+SRC
+sed 's/返回 取点().x./返回 取点()./' "$W/cases/cr3/src/main.ast" > "$W/cases/cr3/src/main-b.ast"
+mkproj cr4
+cat > "$W/cases/cr4/src/main.ast" <<'SRC'
+方法 启动方法(): 整数
+返回 文本.长度("x").
+结束 方法
+SRC
+sed 's/返回 文本.长度("x")./返回 标准库.文本./' "$W/cases/cr4/src/main.ast" > "$W/cases/cr4/src/main-b.ast"
+sed 's/返回 文本.长度("x")./返回 文本./' "$W/cases/cr4/src/main.ast" > "$W/cases/cr4/src/main-c.ast"
+mkproj cr5
+cat > "$W/cases/cr5/packages/math.ast" <<'SRC'
+// aster:language=en
+package demo.math;
+struct App { count: i32, label: string }
+fn getApp(): App {
+let a: App;
+a.count = 41;
+return a;
+}
+SRC
+cat > "$W/cases/cr5/aster.proj" <<'SRC'
+name chained_probe_en
+[language]
+default = "en"
+allowed = ["zh", "en"]
+src/main.ast
+SRC
+cat > "$W/cases/cr5/src/main.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+fn main(): i32 { return Math.getApp().; }
+SRC
+sed 's/return Math.getApp()./return Math./' "$W/cases/cr5/src/main.ast" > "$W/cases/cr5/src/main-b.ast"
+
+# complete_at <tag> <bin> <srcfile> <needle> <replacement-with-|>:
+# cursor_for + run, text format. The stdin text is the marker-free
+# editor buffer (byte-identical to the case file on disk).
+complete_at() {
+    tag=$1; bin=$2; src=$3; needle=$4; repl=$5
+    CUR=$(cursor_for "$src" "$needle" "$repl" "$W/out/$tag.stdin")
+    run "$tag" "$bin" text "$CUR" "$src" "$W/out/$tag.stdin"
+}
+
+# ---------------------------------------------------------------------------
+# [C1]–[C5] package chains.
+# ---------------------------------------------------------------------------
+echo '[C1] package struct members via a chain'
+complete_at c1 "$ASTER_BIN" "$W/cases/cr1/src/main-b.ast" '返回 界面.应用.' '返回 界面.应用.|'
+check_exact c1 "$W/out/exp-app-members.txt" 'C1 界面.应用. gives 计数 名字'
+echo '[C2] package call result via a chain'
+complete_at c2 "$ASTER_BIN" "$W/cases/cr1/src/main-c.ast" '返回 界面.取应用().' '返回 界面.取应用().|'
+check_exact c2 "$W/out/exp-app-members.txt" 'C2 界面.取应用(). gives 计数 名字'
+echo '[C3] integer field at the end of a chain'
+complete_at c3 "$ASTER_BIN" "$W/cases/cr1/src/main-a.ast" '返回 界面.应用.计数.' '返回 界面.应用.计数.|'
+check_empty c3 'C3 界面.应用.计数. gives 0 rows'
+echo '[C4] call then field'
+complete_at c4 "$ASTER_BIN" "$W/cases/cr1/src/main-d.ast" '返回 界面.取应用().计数.' '返回 界面.取应用().计数.|'
+check_empty c4 'C4 界面.取应用().计数. gives 0 rows'
+echo '[C5] missing middle segment'
+complete_at c5 "$ASTER_BIN" "$W/cases/cr1/src/main-e.ast" '返回 界面.不存在.计数.' '返回 界面.不存在.计数.|'
+check_empty c5 'C5 界面.不存在.计数. gives 0 rows, no fallback'
+
+# ---------------------------------------------------------------------------
+# [C6]–[C9] local chains.
+# ---------------------------------------------------------------------------
+echo '[C6] local two-segment chain'
+complete_at c6 "$ASTER_BIN" "$W/cases/cr2/src/main.ast" '返回 a.中.' '返回 a.中.|'
+check_exact c6 "$W/out/exp-nei-members.txt" 'C6 a.中. gives 值 名'
+echo '[C7] local three-segment chain ending in an integer'
+complete_at c7 "$ASTER_BIN" "$W/cases/cr2/src/main-a.ast" '返回 a.中.值.' '返回 a.中.值.|'
+check_empty c7 'C7 a.中.值. gives 0 rows'
+echo '[C8] local missing middle segment'
+complete_at c8 "$ASTER_BIN" "$W/cases/cr2/src/main-c.ast" '返回 a.中.不存在.' '返回 a.中.不存在.|'
+check_empty c8 'C8 a.中.不存在. gives 0 rows, no fallback'
+echo '[C9] call in the middle of a chain'
+complete_at c9 "$ASTER_BIN" "$W/cases/cr3/src/main.ast" '返回 取点().x.' '返回 取点().x.|'
+check_empty c9 'C9 取点().x. gives 0 rows'
+
+# ---------------------------------------------------------------------------
+# [C10]–[C13] canonical head, three segments, prefix, type position.
+# ---------------------------------------------------------------------------
+echo '[C10] canonical-name head'
+complete_at c10 "$ASTER_BIN" "$W/cases/cr1/src/main-canon.ast" '返回 demo.ui.应用.' '返回 demo.ui.应用.|'
+check_exact c10 "$W/out/exp-app-members.txt" 'C10 demo.ui.应用. gives 计数 名字'
+echo '[C11] three-segment package chain'
+complete_at c11 "$ASTER_BIN" "$W/cases/cr1/src/main-3seg.ast" '返回 界面.取应用().名字.' '返回 界面.取应用().名字.|'
+check_empty c11 'C11 界面.取应用().名字. gives 0 rows'
+echo '[C12] partial prefix after a chain'
+complete_at c12 "$ASTER_BIN" "$W/cases/cr1/src/main-part.ast" '返回 界面.应用.计' '返回 界面.应用.计|'
+check_exact c12 "$W/out/exp-one-ji.txt" 'C12 界面.应用.计 gives only 计数'
+echo '[C13] type position after a chain'
+complete_at c13 "$ASTER_BIN" "$W/cases/cr1/src/main-type.ast" '变量 y: 界面.应用.' '变量 y: 界面.应用.|'
+check_exact c13 "$W/out/exp-app-members.txt" 'C13 变量 y: 界面.应用. gives 计数 名字'
+
+# ---------------------------------------------------------------------------
+# [C14]–[C17] combinations and module chains.
+# ---------------------------------------------------------------------------
+echo '[C14] package method returning a closure type'
+complete_at c14 "$ASTER_BIN" "$W/cases/cr1/src/main-closure.ast" '返回 界面.取回调().' '返回 界面.取回调().|'
+check_empty c14 'C14 界面.取回调(). gives 0 rows'
+echo '[C15] generic field type'
+complete_at c15 "$ASTER_BIN" "$W/cases/cr2/src/main-gen.ast" '返回 h.内容.' '返回 h.内容.|'
+check_empty c15 'C15 h.内容. (指针<整数>) gives 0 rows'
+echo '[C16] module chain with a call'
+complete_at c16 "$ASTER_BIN" "$W/cases/cr4/src/main.ast" '返回 文本.长度("x").' '返回 文本.长度("x").|'
+check_empty c16 'C16 文本.长度("x"). gives 0 rows'
+echo '[C17] two-segment module head'
+complete_at c17 "$ASTER_BIN" "$W/cases/cr4/src/main-b.ast" '返回 标准库.文本.' '返回 标准库.文本.|'
+check_exact c17 "$W/out/exp-text-module.txt" 'C17 标准库.文本. gives the 6 module members'
+
+# ---------------------------------------------------------------------------
+# [C18] English guard: the C11 repair limitation is untouched.
+# ---------------------------------------------------------------------------
+echo '[C18] English chain still falls back like the baseline'
+complete_at c18 "$ASTER_BIN" "$W/cases/cr5/src/main.ast" 'return Math.getApp().' 'return Math.getApp().|'
+check_exact c18 "$W/out/exp-five-rows.txt" 'C18 Math.getApp(). falls back to 5 rows'
+
+# ---------------------------------------------------------------------------
+# [C19]–[C22] single-segment receivers are byte-identical cold vs fix.
+# ---------------------------------------------------------------------------
+echo '[C19] single-segment package receiver, cold vs fix'
+complete_at c19a "$ASTER_BIN" "$W/cases/cr1/src/main-f.ast" '返回 界面.' '返回 界面.|'
+complete_at c19b "$COLD_BIN" "$W/cases/cr1/src/main-f.ast" '返回 界面.' '返回 界面.|'
+check_identical c19a c19b 'C19 界面. is byte-identical cold vs fix'
+echo '[C20] single-segment call receiver, cold vs fix'
+complete_at c20a "$ASTER_BIN" "$W/cases/cr3/src/main-b.ast" '返回 取点().' '返回 取点().|'
+complete_at c20b "$COLD_BIN" "$W/cases/cr3/src/main-b.ast" '返回 取点().' '返回 取点().|'
+check_identical c20a c20b 'C20 取点(). is byte-identical cold vs fix'
+echo '[C21] single-segment English receiver, cold vs fix'
+complete_at c21a "$ASTER_BIN" "$W/cases/cr5/src/main-b.ast" 'return Math.' 'return Math.|'
+complete_at c21b "$COLD_BIN" "$W/cases/cr5/src/main-b.ast" 'return Math.' 'return Math.|'
+check_identical c21a c21b 'C21 Math. is byte-identical cold vs fix'
+echo '[C22] single-segment module receiver, cold vs fix'
+complete_at c22a "$ASTER_BIN" "$W/cases/cr4/src/main-c.ast" '返回 文本.' '返回 文本.|'
+complete_at c22b "$COLD_BIN" "$W/cases/cr4/src/main-c.ast" '返回 文本.' '返回 文本.|'
+check_identical c22a c22b 'C22 文本. is byte-identical cold vs fix'
+
+echo "PASS: chained-receiver-complete-checks: $PASS_N cases"

@@ -34793,8 +34793,15 @@ struct CmpReceiver {
     // written, resolved to canonical at load time. The package's
     // sources are only loaded when this kind is reached, so naming a
     // package never touches the disk by itself.
-    enum class Kind { Unknown, Module, Type, Package } kind = Kind::Unknown;
+    // Chain: a multi-segment chain (cmpResolveChainWalk) that ended at
+    // a known type; members is that type's member list (possibly
+    // empty, e.g. an integer field). ChainFailed: a multi-segment
+    // chain whose middle segment did not resolve — the caller offers
+    // zero rows, never the Unknown union.
+    enum class Kind { Unknown, Module, Type, Package, Chain, ChainFailed } kind =
+        Kind::Unknown;
     std::string value;  // package ("standard.text") or type name
+    std::vector<CmpCandidate> members;  // Chain only
 };
 static CmpReceiver cmpResolveChain(const std::vector<std::string>& segments,
                                    const std::map<std::string, std::string>& scope,
@@ -34848,6 +34855,320 @@ static CmpReceiver cmpResolveChain(const std::vector<std::string>& segments,
     if (type.empty()) return CmpReceiver();
     out.kind = CmpReceiver::Kind::Type;
     out.value = type;
+    return out;
+}
+// One segment of a dotted receiver chain: `name` (field, type or member)
+// or `name(...)` (a call; the argument text is never parsed, only
+// skipped as a balanced-paren group).
+struct CmpChainSeg {
+    std::string name;
+    bool isCall = false;
+};
+// Parse receiver text before the trailing dot into chain segments, e.g.
+// `界面.取应用().计数` -> [界面][取应用()][计数]. The text is scanned
+// backwards first to find where the chain starts (identifiers, dots and
+// balanced paren groups belong to it); it is then split on top-level
+// dots, and each piece must be a bare name or a name followed by a
+// balanced `(...)`. False on unbalanced parens or an empty piece: the
+// caller then keeps the old single-segment extraction instead.
+static bool cmpParseChainSegments(const std::string& chain,
+                                  std::vector<CmpChainSeg>& out) {
+    out.clear();
+    size_t i = chain.size();
+    while (i > 0) {
+        const unsigned char c = (unsigned char)chain[i - 1];
+        if (cmpIsIdentByte(c)) {
+            size_t start = i - 1;
+            while (start > 0 && ((unsigned char)chain[start - 1] & 0xC0) == 0x80)
+                --start;
+            i = start;
+        } else if (c == ')') {
+            size_t depth = 0;
+            size_t j = i - 1;
+            bool found = false;
+            for (;;) {
+                if (chain[j] == ')') ++depth;
+                else if (chain[j] == '(') {
+                    if (--depth == 0) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (j == 0) break;
+                --j;
+            }
+            if (!found) return false;
+            i = j;
+        } else if (c == '.') {
+            --i;
+        } else {
+            break;
+        }
+    }
+    const std::string text = chain.substr(i);
+    if (text.empty()) return false;
+    auto pushPiece = [&](size_t begin, size_t end) -> bool {
+        const std::string piece = text.substr(begin, end - begin);
+        if (piece.empty()) return false;
+        if (piece.back() == ')') {
+            size_t depth = 0;
+            size_t open = std::string::npos;
+            for (size_t k = 0; k < piece.size(); ++k) {
+                if (piece[k] == '(') {
+                    if (depth == 0) open = k;
+                    ++depth;
+                } else if (piece[k] == ')') {
+                    if (depth == 0) return false;
+                    if (--depth == 0 && k != piece.size() - 1) return false;
+                }
+            }
+            if (open == std::string::npos || depth != 0) return false;
+            const std::string name = piece.substr(0, open);
+            if (name.empty()) return false;
+            for (size_t k = 0; k < name.size(); ++k)
+                if (!cmpIsIdentByte((unsigned char)name[k])) return false;
+            out.push_back(CmpChainSeg{name, true});
+        } else {
+            for (size_t k = 0; k < piece.size(); ++k)
+                if (!cmpIsIdentByte((unsigned char)piece[k])) return false;
+            out.push_back(CmpChainSeg{piece, false});
+        }
+        return true;
+    };
+    size_t depth = 0;
+    size_t pieceStart = 0;
+    for (size_t k = 0; k < text.size(); ++k) {
+        if (text[k] == '(') {
+            ++depth;
+        } else if (text[k] == ')') {
+            if (depth == 0) return false;
+            --depth;
+        } else if (text[k] == '.' && depth == 0) {
+            if (!pushPiece(pieceStart, k)) return false;
+            pieceStart = k + 1;
+        }
+    }
+    if (depth != 0) return false;
+    if (!pushPiece(pieceStart, text.size())) return false;
+    return !out.empty();
+}
+// The members of a known type from its own table, or empty when the type
+// is not there.
+static std::vector<CmpCandidate> cmpChainTypeMembers(
+    const std::string& typeName,
+    const std::map<std::string, CmpTypeInfo>* table) {
+    if (!table) return {};
+    const auto it = table->find(typeName);
+    if (it == table->end()) return {};
+    return it->second.members;
+}
+// Walk a multi-segment receiver chain left to right, resolving each
+// segment against the module, package or type the previous one produced.
+// Only called for chains of two or more segments; single-segment
+// receivers keep the old cmpResolveChain / callCallee paths byte-for-byte.
+// The loadPackage callback lazily loads one package by its requested
+// name (alias or canonical) and reports the canonical name; it is the
+// same loader the single-package branch below uses. Returns Chain (the
+// final type's members, possibly empty), Module / Package when the whole
+// chain is just a module / package head, ChainFailed when a segment after
+// a resolved head did not resolve, or Unknown when the head itself did
+// not resolve (an unimported package name, an unknown variable, an
+// unloadable package) — only a failure after a resolved head suppresses
+// the Unknown union.
+static CmpReceiver cmpResolveChainWalk(
+    const std::vector<CmpChainSeg>& segs,
+    const std::map<std::string, std::string>& scope,
+    const std::map<std::string, CmpTypeInfo>& types,
+    const std::map<std::string, std::string>& imports,
+    const std::map<std::string, std::string>& fnReturns,
+    const PkgManifest& manifest,
+    const std::function<const CmpFileData*(const std::string&,
+                                           std::string*)>& loadPackage) {
+    CmpReceiver failed;
+    failed.kind = CmpReceiver::Kind::ChainFailed;
+    if (segs.size() < 2) return failed;
+    auto joinUpTo = [&](size_t n) {
+        std::string j;
+        for (size_t i = 0; i < n; ++i) {
+            if (i) j += ".";
+            j += segs[i].name;
+        }
+        return j;
+    };
+    enum class St { Start, Module, Package, Type };
+    St st = St::Start;
+    std::string modulePkg;            // Module state
+    const CmpFileData* pkg = nullptr; // Package state
+    std::string pkgRequested;         // Package state, name as written
+    std::string typeName;             // Type state
+    // The table the current type's members live in (the global map, or
+    // the package that defined the type). Null when the current type
+    // string names nothing known: later segments then fail, and a chain
+    // ending there yields zero rows.
+    const std::map<std::string, CmpTypeInfo>* typeTable = nullptr;
+    // Resolve a type name to the table holding it: the current table
+    // first (a package type stays in its package), then the global map.
+    auto tableFor = [&](const std::string& name)
+        -> const std::map<std::string, CmpTypeInfo>* {
+        if (typeTable && typeTable->count(name)) return typeTable;
+        if (types.count(name)) return &types;
+        if (pkg && pkg->types.count(name)) return &pkg->types;
+        return nullptr;
+    };
+    size_t i = 0;
+    // --- Head: longest module / import prefix, else variable / type. ---
+    size_t headLen = 0;
+    for (size_t n = segs.size(); n >= 1; --n) {
+        if (segs[n - 1].isCall) continue;  // a head never ends in a call
+        const std::string joined = joinUpTo(n);
+        const std::string module = cmpModulePackage(joined);
+        if (!module.empty()) {
+            modulePkg = module;
+            st = St::Module;
+            headLen = n;
+            break;
+        }
+        // Mirror cmpResolveChain: an imports hit names the package by
+        // its module name (the alias as written is only a key), and a
+        // hit whose module is a stdlib module is a Module head.
+        const auto imp = imports.find(joined);
+        if (imp != imports.end()) {
+            const std::string stdPkg = cmpModulePackage(imp->second);
+            if (!stdPkg.empty()) {
+                modulePkg = stdPkg;
+                st = St::Module;
+                headLen = n;
+                break;
+            }
+            pkgRequested = imp->second;
+            st = St::Package;
+            headLen = n;
+            break;
+        }
+    }
+    if (headLen > 0) {
+        i = headLen;
+        if (st == St::Package) {
+            std::string canonical;
+            pkg = loadPackage(pkgRequested, &canonical);
+            // The package is imported but unloadable (cf. C10 for a
+            // single segment): its members are unknowable, so the
+            // receiver is Unknown and the caller falls back to the
+            // union — not a mid-chain failure.
+            if (!pkg) return CmpReceiver();
+        }
+    } else {
+        // No module / import head: the first segment must be a variable,
+        // a type, or a call the current scope can resolve. When it is
+        // none of those the receiver is genuinely unknown (e.g. an
+        // unimported package's canonical name, C5) and the caller falls
+        // back to the union — only a failure AFTER a resolved head is a
+        // mid-chain failure.
+        if (segs[0].isCall) {
+            const auto it = fnReturns.find(segs[0].name);
+            if (it == fnReturns.end() || it->second.empty())
+                return CmpReceiver();
+            typeName = it->second;
+            typeTable = tableFor(typeName);
+        } else {
+            const auto var = scope.find(segs[0].name);
+            if (var != scope.end()) {
+                typeName = var->second;
+            } else if (types.count(segs[0].name)) {
+                typeName = segs[0].name;
+            } else {
+                return CmpReceiver();
+            }
+            typeTable = tableFor(typeName);
+        }
+        st = St::Type;
+        i = 1;
+    }
+    // --- Fold the remaining segments. ---
+    for (; i < segs.size(); ++i) {
+        const CmpChainSeg& seg = segs[i];
+        if (st == St::Module) {
+            const PkgExport* found = nullptr;
+            for (const auto& e : manifest.exports) {
+                if (e.package == modulePkg && e.name == seg.name) {
+                    found = &e;
+                    break;
+                }
+            }
+            if (!found) return failed;
+            if (!seg.isCall) return failed;  // a function is not a value
+            const auto ret = fnReturns.find(seg.name);
+            if (ret == fnReturns.end() || ret->second.empty()) return failed;
+            typeName = ret->second;
+            typeTable = tableFor(typeName);
+            st = St::Type;
+        } else if (st == St::Package) {
+            const auto typeIt = pkg->types.find(seg.name);
+            if (typeIt != pkg->types.end()) {
+                if (seg.isCall) return failed;  // a type is not callable
+                typeName = seg.name;
+                typeTable = &pkg->types;
+                st = St::Type;
+                continue;
+            }
+            const CmpCandidate* found = nullptr;
+            for (const auto& c : pkg->topLevel) {
+                if (c.name == seg.name) {
+                    found = &c;
+                    break;
+                }
+            }
+            if (!found) return failed;
+            if (found->kind == "function" || found->kind == "layout") {
+                const auto ret = pkg->fnReturns.find(seg.name);
+                if (ret == pkg->fnReturns.end() || ret->second.empty())
+                    return failed;
+                typeName = ret->second;
+                typeTable = tableFor(typeName);
+                st = St::Type;
+            } else if (found->kind == "global" || found->kind == "const") {
+                if (seg.isCall) return failed;  // a value is not callable
+                const std::string t = cmpTypeOfFieldSignature(found->signature);
+                if (t.empty()) return failed;
+                typeName = t;
+                typeTable = tableFor(typeName);
+                st = St::Type;
+            } else {
+                return failed;
+            }
+        } else {  // St::Type
+            if (!typeTable) return failed;
+            const std::string next =
+                cmpMemberType(typeName, seg.name, *typeTable);
+            if (next.empty()) return failed;
+            if (seg.isCall) {
+                // A call segment must name a method: a field (or enum
+                // member) of the same spelling is not callable.
+                const auto typeIt = typeTable->find(typeName);
+                if (typeIt == typeTable->end()) return failed;
+                bool isMethod = false;
+                for (const auto& m : typeIt->second.members)
+                    if (m.name == seg.name && m.kind == "method") isMethod = true;
+                if (!isMethod) return failed;
+            }
+            typeName = next;
+            typeTable = tableFor(typeName);
+        }
+    }
+    CmpReceiver out;
+    if (st == St::Module) {
+        out.kind = CmpReceiver::Kind::Module;
+        out.value = modulePkg;
+        return out;
+    }
+    if (st == St::Package) {
+        out.kind = CmpReceiver::Kind::Package;
+        out.value = pkgRequested;
+        return out;
+    }
+    out.kind = CmpReceiver::Kind::Chain;
+    out.value = typeName;
+    out.members = cmpChainTypeMembers(typeName, typeTable);
     return out;
 }
 static std::vector<std::string> cmpSplitDots(const std::string& s) {
@@ -35289,9 +35610,80 @@ static int cmpCompleteWithCursor(const PkgManifest& manifest, bool zh,
         for (const auto& g : o.globalTypes)
             if (!fullScope.count(g.first)) fullScope[g.first] = g.second;
     }
+    // Lazily built package index + loader, shared by the chain walker
+    // below and the single-package load after it. Only the packages a
+    // request actually names are loaded; a daemon cache hit answers
+    // without touching the disk. This is the old load block's logic,
+    // factored out unchanged: resident lookup by requested name first,
+    // then canonical resolution through the index, then resident lookup
+    // by canonical name, then a fresh load with cache write-back.
+    std::map<std::string, CmpFileData> packages;  // canonical -> public members
+    std::shared_ptr<CnPackageIndex> pkgIndex;     // built on first use
+    auto loadPackage = [&](const std::string& requested,
+                           std::string* canonicalOut) -> const CmpFileData* {
+        std::string canonical = requested;
+        if (residentPkgs) {
+            const auto hit = residentPkgs->data.find(requested);
+            if (hit != residentPkgs->data.end()) {
+                packages[requested] = hit->second;
+                if (canonicalOut) *canonicalOut = canonical;
+                return &packages[requested];
+            }
+        }
+        if (!pkgIndex) {
+            std::vector<fs::path> roots;
+            if (!fileArg.empty())
+                roots.push_back(fs::path(parentDir(cnCanonicalPath(fileArg))));
+            if (!projectPath.empty())
+                roots.push_back(fs::path(parentDir(cnCanonicalPath(projectPath))));
+            pkgIndex = std::make_shared<CnPackageIndex>(
+                cmpBuildPkgIndex(roots, fileArg, projConfig));
+        }
+        const auto canonIt = pkgIndex->canonicalByName.find(requested);
+        canonical = canonIt == pkgIndex->canonicalByName.end()
+                        ? requested
+                        : canonIt->second;
+        if (canonicalOut) *canonicalOut = canonical;
+        const auto cached = packages.find(canonical);
+        if (cached != packages.end()) return &cached->second;
+        if (residentPkgs) {
+            const auto hit = residentPkgs->data.find(canonical);
+            if (hit != residentPkgs->data.end()) {
+                packages[canonical] = hit->second;
+                return &packages[canonical];
+            }
+        }
+        CmpFileData data;
+        std::vector<CmpPkgFile> files;
+        if (!cmpLoadPackage(canonical, *pkgIndex, projConfig, data, &files))
+            return nullptr;
+        packages[canonical] = data;
+        if (residentPkgs) {
+            residentPkgs->data[canonical] = data;
+            residentPkgs->files[canonical] = files;
+        }
+        return &packages[canonical];
+    };
+
     CmpReceiver receiver;
     if (isMember) {
-        if (!callCallee.empty()) {
+        // Multi-segment chains go through the chain walker — but only
+        // when the current file parsed. When it did not (the English
+        // repair drops `;`, so the parse fails and imports/scope are
+        // empty), nothing is known at all and the old paths keep the
+        // Unknown union, exactly like single-segment receivers there.
+        // A single segment keeps the old callCallee / cmpResolveChain
+        // paths exactly, so single-segment completion is byte-identical.
+        std::vector<CmpChainSeg> chainSegs;
+        bool haveChain = false;
+        if (!rest.empty() && rest.back() == '.') {
+            haveChain = cmpParseChainSegments(rest.substr(0, rest.size() - 1),
+                                              chainSegs);
+        }
+        if (haveChain && chainSegs.size() >= 2 && current.parsed) {
+            receiver = cmpResolveChainWalk(chainSegs, fullScope, types, imports,
+                                           fnReturns, manifest, loadPackage);
+        } else if (!callCallee.empty()) {
             const auto it = fnReturns.find(callCallee);
             if (it != fnReturns.end() && !it->second.empty() &&
                 types.count(it->second)) {
@@ -35312,41 +35704,9 @@ static int cmpCompleteWithCursor(const PkgManifest& manifest, bool zh,
     // (alias or canonical) resolves to canonical through the package
     // index; a daemon cache hit on the canonical name skips the index
     // scan entirely, a miss loads fresh and writes the cache back.
-    std::map<std::string, CmpFileData> packages;  // canonical -> public members
     if (isMember && receiver.kind == CmpReceiver::Kind::Package) {
-        const std::string requested = receiver.value;
-        std::string canonical = requested;
-        if (residentPkgs) {
-            const auto hit = residentPkgs->data.find(requested);
-            if (hit != residentPkgs->data.end()) packages[requested] = hit->second;
-        }
-        if (!packages.count(requested)) {
-            std::vector<fs::path> roots;
-            if (!fileArg.empty())
-                roots.push_back(fs::path(parentDir(cnCanonicalPath(fileArg))));
-            if (!projectPath.empty())
-                roots.push_back(fs::path(parentDir(cnCanonicalPath(projectPath))));
-            const CnPackageIndex pkgIndex =
-                cmpBuildPkgIndex(roots, fileArg, projConfig);
-            const auto canonIt = pkgIndex.canonicalByName.find(requested);
-            canonical = canonIt == pkgIndex.canonicalByName.end() ? requested
-                                                                  : canonIt->second;
-            if (residentPkgs) {
-                const auto hit = residentPkgs->data.find(canonical);
-                if (hit != residentPkgs->data.end()) packages[canonical] = hit->second;
-            }
-            if (!packages.count(canonical)) {
-                CmpFileData data;
-                std::vector<CmpPkgFile> files;
-                if (cmpLoadPackage(canonical, pkgIndex, projConfig, data, &files)) {
-                    packages[canonical] = data;
-                    if (residentPkgs) {
-                        residentPkgs->data[canonical] = data;
-                        residentPkgs->files[canonical] = files;
-                    }
-                }
-            }
-        }
+        std::string canonical;
+        loadPackage(receiver.value, &canonical);
         // From here on the receiver names the canonical package, so the
         // assembly branch below keys the packages table directly.
         receiver.value = canonical;
@@ -35388,6 +35748,14 @@ static int cmpCompleteWithCursor(const PkgManifest& manifest, bool zh,
                     cands.push_back(std::move(m));
                 }
             }
+        } else if (receiver.kind == CmpReceiver::Kind::Chain) {
+            for (auto m : receiver.members) {
+                m.source = "member";
+                cands.push_back(std::move(m));
+            }
+        } else if (receiver.kind == CmpReceiver::Kind::ChainFailed) {
+            // A multi-segment chain whose middle segment did not
+            // resolve: zero rows, never the Unknown union below.
         } else {
             // Unknown receiver: every known member, deduplicated. Noisy
             // but honest — the alternative (nothing) hides real members.
