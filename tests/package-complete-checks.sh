@@ -37,6 +37,12 @@
 #         daemon 起停干净（stop 后查 pid、仍活则 kill）。
 #   [C13] 回归（aliases/registry/diag/sema/complete/phase3 旧套件重跑）不在
 #         本套件内，由 §4 在套件外逐项跑并记录。
+#   [C14] 纯 isType 英文（2026-11-29：修补限制已修——原修补缺 `;`，
+#         解析失败时按英文补终结符再解析一次；isType 分支另接包加载，
+#         否则修后仍出不了导入包类型；见
+#         ~/workspace/cold-compile/isType-english-repair/ §1–§2）。
+#         字段位置今天已解析、中文位置第一段即解析成功，不进重试；
+#         中文 isType 也因此多出导入包类型（与 isMember 一致）。
 #
 # Fixtures: 与 §1/§3 probes/B1/B1b/B2/B3/B4/B5-en/B6a–i 逐字节相同。
 # 签名按 §3.1 第 6 项更正后的规范拼写（pkg*Signature 渲染，类型取英文拼写，
@@ -91,10 +97,10 @@ fi
 [ "$(sha_file "$ASTER_BIN")" != "$(sha_file "$COLD_BIN")" ] || fail "ASTER_BIN hashes identically to COLD_BIN: no worktree change, suite would pass vacuously"
 printf '  %-44s %s\n' 'test binary md5' "$(md5sum "$ASTER_BIN" | cut -d' ' -f1)"
 printf '  %-44s %s\n' 'cold binary md5' "$(md5sum "$COLD_BIN" | cut -d' ' -f1)"
-for needle in 'enum class Kind { Unknown, Module, Type, Package, Chain, ChainFailed }' 'cmpLoadPackage' 'daemonRefreshPackages' 'onlyPublic'; do
+for needle in 'enum class Kind { Unknown, Module, Type, Package, Chain, ChainFailed }' 'cmpLoadPackage' 'daemonRefreshPackages' 'onlyPublic' 'cmpRepairEnglishType' 'cmpEnglishTerminator'; do
     grep -qF -- "$needle" src/aster.cpp || fail "source guard missing: $needle"
 done
-ok 'source guards (Package Kind + cmpLoadPackage + daemonRefreshPackages + onlyPublic)'
+ok 'source guards (Package Kind + cmpLoadPackage + daemonRefreshPackages + onlyPublic + isType repair)'
 
 # A packed stdlib supplies the <package-dir> argument; the probe packages
 # are installed the pkg way (packages/<canonical>/manifest.json + source)
@@ -348,6 +354,106 @@ cat > "$W/cases/b5en/src/main.ast" <<'SRC'
 // aster:language=en
 @import("demo.math").alias("Math")
 fn main(): i32 { return Math.; }
+SRC
+
+# ---------------------------------------------------------------------------
+# Fixtures [C14]: pure isType English (dangling type annotations, no member).
+# The let fixture is main.ast (listed in aster.proj, as in b1); the others
+# are extra files passed explicitly, as in main-type.ast. Every file also
+# defines struct Mine in-file: the fix's observable is that a current-file
+# type appears (other project files' types appear even unparsed, so they
+# cannot discriminate). The package is demo.math (Num only, via math_pkg).
+# ---------------------------------------------------------------------------
+mkproj istype
+math_pkg "$W/cases/istype/packages/math.ast"
+cat > "$W/cases/istype/src/main.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+struct Mine {
+x: i32
+}
+fn main(): i32 {
+let y:
+return 0;
+}
+SRC
+cat > "$W/cases/istype/src/main-param.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+struct Mine {
+x: i32
+}
+fn f(x: ) {
+return 0;
+}
+fn main(): i32 {
+return 0;
+}
+SRC
+cat > "$W/cases/istype/src/main-ret.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+struct Mine {
+x: i32
+}
+fn f(): {
+return 0;
+}
+fn main(): i32 {
+return 0;
+}
+SRC
+cat > "$W/cases/istype/src/main-alias.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+struct Mine {
+x: i32
+}
+type T =
+fn main(): i32 {
+return 0;
+}
+SRC
+cat > "$W/cases/istype/src/main-oneline.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+struct Mine {
+x: i32
+}
+fn main(): i32 { let y:; }
+SRC
+cat > "$W/cases/istype/src/main-field.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+struct S {
+x:
+y: i32
+}
+fn main(): i32 {
+return 0;
+}
+SRC
+cat > "$W/cases/istype/src/main-partial.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+struct Mine {
+x: i32
+}
+fn main(): i32 {
+let y: N
+return 0;
+}
+SRC
+cat > "$W/cases/istype/src/main-zh.ast" <<'SRC'
+// aster:language=zh
+@导入("demo.math").别名("数学")
+结构 本地
+x: 整数
+结束 结构
+方法 启动(): 整数
+变量 y:
+返回 0
+结束 方法
 SRC
 
 # ---------------------------------------------------------------------------
@@ -754,6 +860,161 @@ check_exact b5-en "$W/out/exp-b1-math-v.txt" 'C11 B5-en one-liner now gives addO
 check_exact b6i-en-v "$W/out/exp-b1-math-v.txt" 'C11 B6i en value now gives addOne'
 check_exact b6i-en-t "$W/out/exp-b1-math-t.txt" 'C11 B6i en type now gives Num'
 
+echo '[C14] pure isType English completes for real (repair + package load)'
+exp ist-let <<'EOF'
+AsterStringView	struct	struct AsterStringView { data: ptr<u8>, len: i64 }		package
+Buf	struct	struct Buf { data: ptr, count: i32, cap: i32 }		package
+Map	struct	struct Map { ents: ptr, count: i32, cap: i32 }		package
+Mine	struct	struct Mine { x: i32 }		file
+Vec32	struct	struct Vec32 { data: ptr, count: i32, cap: i32 }		package
+VecPtr	struct	struct VecPtr { data: ptr, count: i32, cap: i32 }		package
+Num	type	type Num = i32		package
+i8	type	i8		builtin
+i16	type	i16		builtin
+i32	type	i32		builtin
+i64	type	i64		builtin
+u8	type	u8		builtin
+u16	type	u16		builtin
+u32	type	u32		builtin
+u64	type	u64		builtin
+f32	type	f32		builtin
+f64	type	f64		builtin
+bool	type	bool		builtin
+char	type	char		builtin
+string	type	string		builtin
+string_view	type	string_view		builtin
+ptr	type	ptr		builtin
+void	type	void		builtin
+EOF
+exp ist-alias <<'EOF'
+AsterStringView	struct	struct AsterStringView { data: ptr<u8>, len: i64 }		package
+Buf	struct	struct Buf { data: ptr, count: i32, cap: i32 }		package
+Map	struct	struct Map { ents: ptr, count: i32, cap: i32 }		package
+Mine	struct	struct Mine { x: i32 }		file
+T	type	type T = i32		file
+Vec32	struct	struct Vec32 { data: ptr, count: i32, cap: i32 }		package
+VecPtr	struct	struct VecPtr { data: ptr, count: i32, cap: i32 }		package
+Num	type	type Num = i32		package
+i8	type	i8		builtin
+i16	type	i16		builtin
+i32	type	i32		builtin
+i64	type	i64		builtin
+u8	type	u8		builtin
+u16	type	u16		builtin
+u32	type	u32		builtin
+u64	type	u64		builtin
+f32	type	f32		builtin
+f64	type	f64		builtin
+bool	type	bool		builtin
+char	type	char		builtin
+string	type	string		builtin
+string_view	type	string_view		builtin
+ptr	type	ptr		builtin
+void	type	void		builtin
+EOF
+exp ist-field <<'EOF'
+AsterStringView	struct	struct AsterStringView { data: ptr<u8>, len: i64 }		package
+Buf	struct	struct Buf { data: ptr, count: i32, cap: i32 }		package
+Map	struct	struct Map { ents: ptr, count: i32, cap: i32 }		package
+S	struct	struct S { x: i32, y: i32 }		file
+Vec32	struct	struct Vec32 { data: ptr, count: i32, cap: i32 }		package
+VecPtr	struct	struct VecPtr { data: ptr, count: i32, cap: i32 }		package
+Num	type	type Num = i32		package
+i8	type	i8		builtin
+i16	type	i16		builtin
+i32	type	i32		builtin
+i64	type	i64		builtin
+u8	type	u8		builtin
+u16	type	u16		builtin
+u32	type	u32		builtin
+u64	type	u64		builtin
+f32	type	f32		builtin
+f64	type	f64		builtin
+bool	type	bool		builtin
+char	type	char		builtin
+string	type	string		builtin
+string_view	type	string_view		builtin
+ptr	type	ptr		builtin
+void	type	void		builtin
+EOF
+exp ist-partial <<'EOF'
+Num	type	type Num = i32		package
+EOF
+exp ist-zh <<'EOF'
+AsterStringView	struct	struct AsterStringView { data: ptr<u8>, len: i64 }		package
+Buf	struct	struct Buf { data: ptr, count: i32, cap: i32 }		package
+Map	struct	struct Map { ents: ptr, count: i32, cap: i32 }		package
+Vec32	struct	struct Vec32 { data: ptr, count: i32, cap: i32 }		package
+VecPtr	struct	struct VecPtr { data: ptr, count: i32, cap: i32 }		package
+本地	struct	struct 本地 { x: i32 }		file
+Num	type	type Num = i32		package
+字节	type	字节		builtin
+短整数	type	短整数		builtin
+整数	type	整数		builtin
+长整数	type	长整数		builtin
+u字节	type	u字节		builtin
+u短整数	type	u短整数		builtin
+u整数	type	u整数		builtin
+u长整数	type	u长整数		builtin
+单精度	type	单精度		builtin
+小数	type	小数		builtin
+逻辑型	type	逻辑型		builtin
+字符	type	字符		builtin
+字符串	type	字符串		builtin
+字符串视图	type	字符串视图		builtin
+指针	type	指针		builtin
+空	type	空		builtin
+EOF
+exp ist-let-cold <<'EOF'
+AsterStringView	struct	struct AsterStringView { data: ptr<u8>, len: i64 }		package
+Buf	struct	struct Buf { data: ptr, count: i32, cap: i32 }		package
+Map	struct	struct Map { ents: ptr, count: i32, cap: i32 }		package
+Vec32	struct	struct Vec32 { data: ptr, count: i32, cap: i32 }		package
+VecPtr	struct	struct VecPtr { data: ptr, count: i32, cap: i32 }		package
+i8	type	i8		builtin
+i16	type	i16		builtin
+i32	type	i32		builtin
+i64	type	i64		builtin
+u8	type	u8		builtin
+u16	type	u16		builtin
+u32	type	u32		builtin
+u64	type	u64		builtin
+f32	type	f32		builtin
+f64	type	f64		builtin
+bool	type	bool		builtin
+char	type	char		builtin
+string	type	string		builtin
+string_view	type	string_view		builtin
+ptr	type	ptr		builtin
+void	type	void		builtin
+EOF
+run ist-let "$ASTER_BIN" text 7:7 "$W/cases/istype/src/main.ast"
+run ist-param "$ASTER_BIN" text 6:8 "$W/cases/istype/src/main-param.ast"
+run ist-ret "$ASTER_BIN" text 6:8 "$W/cases/istype/src/main-ret.ast"
+run ist-oneline "$ASTER_BIN" text 6:24 "$W/cases/istype/src/main-oneline.ast"
+run ist-alias "$ASTER_BIN" text 6:9 "$W/cases/istype/src/main-alias.ast"
+run ist-field "$ASTER_BIN" text 4:3 "$W/cases/istype/src/main-field.ast"
+run ist-partial "$ASTER_BIN" text 7:9 "$W/cases/istype/src/main-partial.ast"
+run ist-zh "$ASTER_BIN" text 7:6 "$W/cases/istype/src/main-zh.ast"
+check_exact ist-let "$W/out/exp-ist-let.txt" 'C14 let y: now gives Mine + Num (23 rows)'
+check_exact ist-param "$W/out/exp-ist-let.txt" 'C14 fn f(x: now gives Mine + Num'
+check_exact ist-ret "$W/out/exp-ist-let.txt" 'C14 fn f(): now gives Mine + Num'
+check_exact ist-oneline "$W/out/exp-ist-let.txt" 'C14 one-liner let y: now gives Mine + Num'
+check_exact ist-alias "$W/out/exp-ist-alias.txt" 'C14 type T = now gives Mine + T + Num (24 rows)'
+check_exact ist-field "$W/out/exp-ist-field.txt" 'C14 struct field x: now gives S + Num (23 rows)'
+check_exact ist-partial "$W/out/exp-ist-partial.txt" 'C14 let y: N prefix filters to Num only'
+check_exact ist-zh "$W/out/exp-ist-zh.txt" 'C14 Chinese let y: now also gives Num (23 rows)'
+# Cold controls: the old binary still falls back (21 rows, no Mine/Num)
+# and the field / Chinese cases lack Num (package load is new).
+run ist-let-cold "$COLD_BIN" text 7:7 "$W/cases/istype/src/main.ast"
+run ist-field-cold "$COLD_BIN" text 4:3 "$W/cases/istype/src/main-field.ast"
+run ist-zh-cold "$COLD_BIN" text 7:6 "$W/cases/istype/src/main-zh.ast"
+check_exact ist-let-cold "$W/out/exp-ist-let-cold.txt" 'C14 cold: let y: still 21-row fallback'
+check_absent ist-field-cold 'Num' 'C14 cold: struct field has no Num'
+check_contains ist-field-cold 'struct S { x: i32, y: i32 }' 'C14 cold: struct field still gives S'
+check_absent ist-zh-cold 'Num' 'C14 cold: Chinese let y: has no Num'
+check_contains ist-zh-cold '本地' 'C14 cold: Chinese let y: still gives 本地'
+
 # ---------------------------------------------------------------------------
 # [C12] daemon: cold == daemon, cache hit lookup, refresh, clean stop.
 # Each §1 project is copied to $W/daemon-<name> and served from there so
@@ -768,7 +1029,7 @@ echo '[C12] daemon: cold == daemon, cache hit, refresh, clean stop'
 DM="$W/daemon"
 mkdir -p "$DM"
 stop_all() {
-    for p in b1 b1b b2 b3 b4 b5en; do
+    for p in b1 b1b b2 b3 b4 b5en istype; do
         "$ASTER_BIN" serve stop --project "$DM/daemon-$p" > /dev/null 2>&1 || true
     done
 }
@@ -781,6 +1042,7 @@ serve_case() {
            -e 's/返回 界面\./返回 0/' \
            -e 's/变量 y: 数学\./变量 y: 整数/' -e 's/变量 y: 几何\./变量 y: 整数/' \
            -e 's/变量 y: 界面\./变量 y: 整数/' -e 's/return Math\.;/return 0;/' \
+           -e 's/^let y:$/let y: i32;/' \
            "$DM/daemon-$name/src/"*.ast
     setsid "$ASTER_BIN" serve --project "$DM/daemon-$name" \
         --socket-dir "$DM/daemon-$name/build/.cache" --detached \
@@ -838,6 +1100,8 @@ cmp_case b4-ui-v b4 text 3:7 src/main.ast
 cmp_case b4-ui-t b4 text 3:10 src/main-type.ast
 serve_case b5en
 cmp_case b5-en b5en text 3:30 src/main.ast
+serve_case istype
+cmp_case ist-let istype text 7:7 src/main.ast
 if grep -l 'refresh failed' "$DM"/serve-*.log > /dev/null 2>&1; then
     grep -H 'refresh failed' "$DM"/serve-*.log; fail 'daemon refresh failed somewhere'
 fi
@@ -863,7 +1127,7 @@ if [ -s "$W/daemon-ps-after-stop.log" ]; then
     fail 'daemon processes survived serve stop (killed above)'
 fi
 ok 'daemons stopped cleanly (ps shows no residue)'
-for p in b1 b1b b2 b3 b4 b5en; do
+for p in b1 b1b b2 b3 b4 b5en istype; do
     if "$ASTER_BIN" serve status --project "$DM/daemon-$p" > /dev/null 2>&1; then
         fail "daemon still answers status after stop: $p"
     fi

@@ -35320,28 +35320,24 @@ static bool cmpFileIsEnglish(const std::string& src, const std::string& path,
     }
 }
 
-// English member repair, second attempt only: `rest` minus its trailing
-// `.`, plus the statement terminator / closers the plain repair dropped.
-// Two sources, innermost first: closers for `(`/`[` left open in `rest`
-// (a call argument, e.g. `return draw(Math.` needs `)` before the `;`),
-// then the original line's tail after the cursor — already-typed
-// structural text, not the identifier still being typed. The tail is
-// taken from its first `;`/`}`/`)`/`]`; a tail closer that matches the
-// innermost open paren is not duplicated (`return draw(Math.);` keeps
-// its own `);`). `{` is never auto-closed: blocks span lines and their
-// `}` lives on another line or in the tail. Both scans are string-naive:
-// an opener inside a string literal in `rest` or the tail still yields
-// an unparsable line and the caller falls back as before — best effort,
-// never worse than the plain repair.
-static std::string cmpRepairEnglishMember(const std::string& rest,
-                                          const std::string& lineText,
-                                          long colNo) {
-    std::string repaired = rest.substr(0, rest.size() - 1);  // rest ends with '.'
-    // Closers still owed by `rest`, innermost first (stack top first).
+// English statement terminator, shared by the member and type retries:
+// closers owed by `base` + the already-typed structural tail after the
+// cursor. `braceTail` also takes the tail from a `{` (function-header
+// positions need the body opener, not a `;`); `semiFallback` appends `;`
+// when the tail has no structural character (statements and aliases;
+// never for headers — `;` after a header is a parse error). Both scans
+// are string-naive: an opener inside a string literal in `base` or the
+// tail still yields an unparsable line and the caller falls back as
+// before — best effort, never worse than the plain repair.
+static std::string cmpEnglishTerminator(const std::string& base,
+                                        const std::string& lineText,
+                                        long colNo, bool braceTail,
+                                        bool semiFallback) {
+    // Closers still owed by `base`, innermost first (stack top first).
     std::string owed;
     {
         std::string stack;
-        for (const char c : rest) {
+        for (const char c : base) {
             if (c == '(') stack += ')';
             else if (c == '[') stack += ']';
             else if ((c == ')' || c == ']') && !stack.empty() &&
@@ -35356,13 +35352,57 @@ static std::string cmpRepairEnglishMember(const std::string& rest,
     size_t k = std::string::npos;
     for (size_t i = 0; i < tail.size(); ++i) {
         const char c = tail[i];
-        if (c == ';' || c == '}' || c == ')' || c == ']') { k = i; break; }
+        if (c == ';' || c == '}' || c == ')' || c == ']' ||
+            (braceTail && c == '{')) { k = i; break; }
     }
-    if (k == std::string::npos) return repaired + owed + ";";
-    if (tail[k] == ';') return repaired + owed + tail.substr(k);
-    if (tail[k] == '}') return repaired + owed + ";" + tail.substr(k);
-    if (!owed.empty() && owed[0] == tail[k]) return repaired + owed.substr(1) + tail.substr(k);
-    return repaired + owed + tail.substr(k);
+    if (k == std::string::npos)
+        return semiFallback ? base + owed + ";" : base + owed;
+    if (tail[k] == ';') return base + owed + tail.substr(k);
+    if (tail[k] == '}') return base + owed + ";" + tail.substr(k);
+    if (tail[k] == '{') return base + owed + tail.substr(k);
+    if (!owed.empty() && owed[0] == tail[k]) return base + owed.substr(1) + tail.substr(k);
+    return base + owed + tail.substr(k);
+}
+
+// English member repair, second attempt only: `rest` minus its trailing
+// `.`, plus the statement terminator / closers the plain repair dropped.
+static std::string cmpRepairEnglishMember(const std::string& rest,
+                                          const std::string& lineText,
+                                          long colNo) {
+    // rest ends with '.'.
+    return cmpEnglishTerminator(rest.substr(0, rest.size() - 1), lineText,
+                                colNo, false, true);
+}
+
+// English type repair, second attempt only: `rest` is a dangling type
+// annotation (`let y:`, `fn f(x:`, `type T =`) completed with a dummy
+// type; the plain repair has no terminator, so an English line never
+// parses. The dummy is always `i32` here — the retry only runs for
+// English files, whatever `--language` said.
+static std::string cmpRepairEnglishType(const std::string& rest,
+                                        const std::string& lineText,
+                                        long colNo) {
+    // Header detection: the `:` belongs to a function header when `rest`
+    // holds an unclosed `(` (`fn f(x:`) or ends in `()` (`fn f():`).
+    // A `let` inside a one-liner header (`fn main(): i32 { let y:`) has
+    // neither — its `(` is balanced and it does not end in `)`.
+    bool isHeader = false;
+    std::string s = rest;
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.pop_back();
+    if (!s.empty() && s.back() == ':') s.pop_back();
+    if (!s.empty() && s.back() == ')') isHeader = true;
+    else {
+        int depth = 0;
+        for (size_t i = s.size(); i-- > 0;) {
+            if (s[i] == ')') ++depth;
+            else if (s[i] == '(') {
+                if (depth == 0) { isHeader = true; break; }
+                --depth;
+            }
+        }
+    }
+    return cmpEnglishTerminator(rest + " i32", lineText, colNo, true,
+                                !isHeader);
 }
 
 // The cursor-mode completion. Returns the process exit code (0; all
@@ -35544,16 +35584,20 @@ static int cmpCompleteWithCursor(const PkgManifest& manifest, bool zh,
     const auto cmpParseT0 = std::chrono::steady_clock::now();
     if (cmpParseText(parseSrc, fileArg, projConfig, current.prog)) {
         cmpCollectFile(current.prog, "file", current);
-    } else if (isMember && cmpFileIsEnglish(fileSrc, fileArg, projConfig)) {
+    } else if ((isMember || isType) && cmpFileIsEnglish(fileSrc, fileArg, projConfig)) {
         // English repair retry: the plain repair drops the statement's
         // `;` (and any closers after the cursor), so an English member
-        // line never parses and completion falls back to the Unknown
-        // union (C11). Rebuild the cursor line with the terminator and
-        // closers restored and parse again. This runs only when the
+        // or dangling-type line never parses and completion falls back
+        // to the Unknown union (C11 for members) or the 21-row type
+        // fallback (isType). Rebuild the cursor line with the terminator
+        // and closers restored and parse again. This runs only when the
         // plain repair failed, so every case that parses today is
         // byte-identical (notably a struct field, where no `;` is needed
         // before `}` — appending one blindly would break it).
-        parseSrc = buildParseSrc(cmpRepairEnglishMember(rest, lineText, colNo));
+        const std::string repairedLine =
+            isMember ? cmpRepairEnglishMember(rest, lineText, colNo)
+                     : cmpRepairEnglishType(rest, lineText, colNo);
+        parseSrc = buildParseSrc(repairedLine);
         if (cmpParseText(parseSrc, fileArg, projConfig, current.prog))
             cmpCollectFile(current.prog, "file", current);
         else
@@ -35793,6 +35837,19 @@ static int cmpCompleteWithCursor(const PkgManifest& manifest, bool zh,
         receiver.value = canonical;
     }
 
+    // Pure type positions also offer the imported packages' public
+    // types. Without this, `let y:` can never complete to Num/App even
+    // when the file parses: the isType branch below only reads the
+    // `types` table (current/project/stdlib) and never loads a package.
+    // Unparsed files have an empty `imports` table, so the 21-row
+    // fallback is untouched.
+    if (isType && current.parsed) {
+        for (const auto& kv : imports) {
+            std::string canonical;
+            loadPackage(kv.second, &canonical);
+        }
+    }
+
     // --- Assemble candidates by context. ---
     std::vector<CmpCandidate> cands;
     if (isMember) {
@@ -35865,6 +35922,19 @@ static int cmpCompleteWithCursor(const PkgManifest& manifest, bool zh,
             if (types.count(e.name)) continue;
             cands.push_back(CmpCandidate{e.name, e.nameZh, e.kind, e.signature,
                                          e.package, e.doc, e.docEn, "package"});
+        }
+        // Imported packages' public types (loaded above). A name already
+        // in `types` keeps the earlier entry, mirroring the manifest loop.
+        for (const auto& pk : packages) {
+            for (auto c : pk.second.topLevel) {
+                if (c.kind != "struct" && c.kind != "enum" &&
+                    c.kind != "class" && c.kind != "type")
+                    continue;
+                if (types.count(c.name)) continue;
+                c.package = pk.first;
+                c.source = "package";
+                cands.push_back(std::move(c));
+            }
         }
         for (auto b : cmpBuiltinTypes(zh)) cands.push_back(std::move(b));
         // The types map lost each type's origin; restore it: current file,
