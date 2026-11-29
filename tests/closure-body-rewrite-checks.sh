@@ -53,6 +53,13 @@
 #   [C24] root control (English): closure literal as a direct argument — 42.
 #   [C25] root negative control: closure capturing a root global is still
 #         rejected ('global variable cannot be captured; access it directly').
+#   [C26] variable declared with a two-parameter closure type, both
+#         parameters package aliases — 42.
+#   [C27] method parameter of two-parameter closure type — 42.
+#   [C28] method returning a two-parameter closure type — 42.
+#   [C29] nested closure type: comma inside nested parens — 42.
+#   [C30] generic parameter inside a two-parameter closure type — 42.
+#   [C31] English two-parameter closure type with a package alias — 42.
 #
 # Binaries (all strict -Wall -Wextra -Wpedantic -Werror, 0 warnings):
 #   ASTER_BIN   binary under test (default $TMPD/aster-cb, rebuilt from
@@ -759,5 +766,134 @@ cat > "$W/cases/c25/main.ast" <<'SRC'
 SRC
 echo '[C25] root negative control (global capture)'
 expect_fail 'C25 root global capture still rejected' "$W/cases/c25" "$W/cases/c25/main.ast" 'global variable cannot be captured; access it directly: 计数'
+
+# ---------------------------------------------------------------------------
+# [C26] variable declared with a two-parameter closure type, both
+# parameters package aliases (multi-parameter closure types: the
+# closure-type branch splits on top-level commas).
+# ---------------------------------------------------------------------------
+mkcase c26
+pkg_head "$W/cases/c26/packages/ui.ast" demo.ui
+cat >> "$W/cases/c26/packages/ui.ast" <<'SRC'
+类型 分数 = 整数
+类型 步长 = 整数
+方法 双参回调(): 整数
+    变量 回调: 闭包(分数, 步长): 整数 = 方法 [] (值: 分数, 步: 步长): 整数
+        返回 值 + 步
+    结束 方法
+    返回 回调(41, 1)
+结束 方法
+SRC
+main_import_ui "$W/cases/c26/main.ast"; echo '返回 界面.双参回调()' >> "$W/cases/c26/main.ast"; main_tail "$W/cases/c26/main.ast"
+echo '[C26] variable declared with closure(分数, 步长): 整数'
+build_run 'C26 two-param closure type, declaration' "$W/cases/c26" "$W/cases/c26/main.ast" 42
+
+# ---------------------------------------------------------------------------
+# [C27] method parameter of two-parameter closure type (alias first).
+# ---------------------------------------------------------------------------
+mkcase c27
+pkg_head "$W/cases/c27/packages/ui.ast" demo.ui
+cat >> "$W/cases/c27/packages/ui.ast" <<'SRC'
+类型 分数 = 整数
+方法 应用回调(回调: 闭包(分数, 整数): 整数): 整数
+返回 回调(41, 1)
+结束 方法
+SRC
+cat > "$W/cases/c27/main.ast" <<'SRC'
+@导入("demo.ui").别名("界面")
+方法 启动方法(): 整数
+变量 回调: 闭包(整数, 整数): 整数 = 方法 [] (值: 整数, 步: 整数): 整数
+    返回 值 + 步
+结束 方法
+返回 界面.应用回调(回调)
+结束 方法
+SRC
+echo '[C27] method parameter of closure(分数, 整数): 整数'
+build_run 'C27 two-param closure type, parameter' "$W/cases/c27" "$W/cases/c27/main.ast" 42
+
+# ---------------------------------------------------------------------------
+# [C28] method returning a two-parameter closure type.
+# ---------------------------------------------------------------------------
+mkcase c28
+pkg_head "$W/cases/c28/packages/ui.ast" demo.ui
+cat >> "$W/cases/c28/packages/ui.ast" <<'SRC'
+类型 分数 = 整数
+方法 取回调(): 闭包(分数, 整数): 整数
+返回 方法 [] (值: 分数, 步: 整数): 整数
+    返回 值 + 步
+结束 方法
+结束 方法
+SRC
+cat > "$W/cases/c28/main.ast" <<'SRC'
+@导入("demo.ui").别名("界面")
+方法 启动方法(): 整数
+变量 回调: 闭包(整数, 整数): 整数 = 界面.取回调()
+返回 回调(41, 1)
+结束 方法
+SRC
+echo '[C28] method returning closure(分数, 整数): 整数'
+build_run 'C28 two-param closure type, return' "$W/cases/c28" "$W/cases/c28/main.ast" 42
+
+# ---------------------------------------------------------------------------
+# [C29] nested closure type: the comma inside nested parens must not split.
+# ---------------------------------------------------------------------------
+mkcase c29
+pkg_head "$W/cases/c29/packages/ui.ast" demo.ui
+cat >> "$W/cases/c29/packages/ui.ast" <<'SRC'
+类型 分数 = 整数
+方法 嵌套回调(): 整数
+    变量 内: 闭包(分数): 整数 = 方法 [] (值: 分数): 整数
+        返回 值 + 1
+    结束 方法
+    变量 回调: 闭包(闭包(分数): 整数, 整数): 整数 = 方法 [] (内闭: 闭包(分数): 整数, 步: 整数): 整数
+        返回 内闭(41) + 步
+    结束 方法
+    返回 回调(内, 0)
+结束 方法
+SRC
+main_import_ui "$W/cases/c29/main.ast"; echo '返回 界面.嵌套回调()' >> "$W/cases/c29/main.ast"; main_tail "$W/cases/c29/main.ast"
+echo '[C29] nested closure type closure(closure(分数): 整数, 整数): 整数'
+build_run 'C29 nested closure type' "$W/cases/c29" "$W/cases/c29/main.ast" 42
+
+# ---------------------------------------------------------------------------
+# [C30] generic parameter inside a two-parameter closure type.
+# ---------------------------------------------------------------------------
+mkcase c30
+pkg_head "$W/cases/c30/packages/ui.ast" demo.ui
+cat >> "$W/cases/c30/packages/ui.ast" <<'SRC'
+类型 分数 = 整数
+方法 指针回调(): 整数
+    变量 回调: 闭包(指针<分数>, 整数): 整数 = 方法 [] (值: 指针<分数>, 步: 整数): 整数
+        返回 步 + 41
+    结束 方法
+    返回 回调(空, 1)
+结束 方法
+SRC
+main_import_ui "$W/cases/c30/main.ast"; echo '返回 界面.指针回调()' >> "$W/cases/c30/main.ast"; main_tail "$W/cases/c30/main.ast"
+echo '[C30] closure(指针<分数>, 整数): 整数'
+build_run 'C30 generic inside two-param closure type' "$W/cases/c30" "$W/cases/c30/main.ast" 42
+
+# ---------------------------------------------------------------------------
+# [C31] English two-parameter closure type with a package alias.
+# ---------------------------------------------------------------------------
+mkcase c31
+cat > "$W/cases/c31/packages/ui.ast" <<'SRC'
+// aster:language=en
+package demo.math;
+type Fraction = i32;
+fn apply(cb: closure(Fraction, i32): i32): i32 { return cb(41, 1); }
+fn callApply(): i32 {
+let cb: closure(Fraction, i32): i32 = fn [] (v: Fraction, s: i32): i32 { return v + s; };
+return apply(cb);
+}
+SRC
+cat > "$W/cases/c31/main.ast" <<'SRC'
+@导入("demo.math").别名("数学")
+方法 启动方法(): 整数
+返回 数学.callApply()
+结束 方法
+SRC
+echo '[C31] English closure(Fraction, i32): i32'
+build_run 'C31 English two-param closure type' "$W/cases/c31" "$W/cases/c31/main.ast" 42
 
 echo "PASS: closure-body-rewrite-checks: $PASS_N cases"
