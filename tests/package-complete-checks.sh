@@ -965,29 +965,6 @@ u长整数	type	u长整数		builtin
 指针	type	指针		builtin
 空	type	空		builtin
 EOF
-exp ist-let-cold <<'EOF'
-AsterStringView	struct	struct AsterStringView { data: ptr<u8>, len: i64 }		package
-Buf	struct	struct Buf { data: ptr, count: i32, cap: i32 }		package
-Map	struct	struct Map { ents: ptr, count: i32, cap: i32 }		package
-Vec32	struct	struct Vec32 { data: ptr, count: i32, cap: i32 }		package
-VecPtr	struct	struct VecPtr { data: ptr, count: i32, cap: i32 }		package
-i8	type	i8		builtin
-i16	type	i16		builtin
-i32	type	i32		builtin
-i64	type	i64		builtin
-u8	type	u8		builtin
-u16	type	u16		builtin
-u32	type	u32		builtin
-u64	type	u64		builtin
-f32	type	f32		builtin
-f64	type	f64		builtin
-bool	type	bool		builtin
-char	type	char		builtin
-string	type	string		builtin
-string_view	type	string_view		builtin
-ptr	type	ptr		builtin
-void	type	void		builtin
-EOF
 run ist-let "$ASTER_BIN" text 7:7 "$W/cases/istype/src/main.ast"
 run ist-param "$ASTER_BIN" text 6:8 "$W/cases/istype/src/main-param.ast"
 run ist-ret "$ASTER_BIN" text 6:8 "$W/cases/istype/src/main-ret.ast"
@@ -1004,15 +981,16 @@ check_exact ist-alias "$W/out/exp-ist-alias.txt" 'C14 type T = now gives Mine + 
 check_exact ist-field "$W/out/exp-ist-field.txt" 'C14 struct field x: now gives S + Num (23 rows)'
 check_exact ist-partial "$W/out/exp-ist-partial.txt" 'C14 let y: N prefix filters to Num only'
 check_exact ist-zh "$W/out/exp-ist-zh.txt" 'C14 Chinese let y: now also gives Num (23 rows)'
-# Cold controls: the old binary still falls back (21 rows, no Mine/Num)
-# and the field / Chinese cases lack Num (package load is new).
+# Cold controls: HEAD (62a4e37) already contains the isType package load,
+# so the cold binary now gives the same 23 rows as the fix — these pin the
+# current HEAD baseline instead of the old 21-row fallback.
 run ist-let-cold "$COLD_BIN" text 7:7 "$W/cases/istype/src/main.ast"
 run ist-field-cold "$COLD_BIN" text 4:3 "$W/cases/istype/src/main-field.ast"
 run ist-zh-cold "$COLD_BIN" text 7:6 "$W/cases/istype/src/main-zh.ast"
-check_exact ist-let-cold "$W/out/exp-ist-let-cold.txt" 'C14 cold: let y: still 21-row fallback'
-check_absent ist-field-cold 'Num' 'C14 cold: struct field has no Num'
+check_exact ist-let-cold "$W/out/exp-ist-let.txt" 'C14 cold: let y: also gives Mine + Num (23 rows)'
+check_exact ist-field-cold "$W/out/exp-ist-field.txt" 'C14 cold: struct field also gives S + Num'
 check_contains ist-field-cold 'struct S { x: i32, y: i32 }' 'C14 cold: struct field still gives S'
-check_absent ist-zh-cold 'Num' 'C14 cold: Chinese let y: has no Num'
+check_exact ist-zh-cold "$W/out/exp-ist-zh.txt" 'C14 cold: Chinese let y: also gives Num'
 check_contains ist-zh-cold '本地' 'C14 cold: Chinese let y: still gives 本地'
 
 # ---------------------------------------------------------------------------

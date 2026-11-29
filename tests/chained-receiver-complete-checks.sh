@@ -47,6 +47,25 @@
 #   [C25] 英文链中间段缺失：`Math.NonExistent.` → 0 行，不回退。
 #   [C26] 英文类型位置单段：`let y: Math.` → App。
 #   [C27] 英文类型位置链：`let y: Math.App.` → count、label（C13 同款）。
+#   [C28]–[C34] 遗留 (1) 指针：`p.` / `p.count.` / `h.target.` / `h.target.count.` /
+#         `let y: ptr<Math.App>.` / 中文 `p.`（指针<界面.应用>）/ `p[0].`。
+#   [C35]–[C41] 遗留 (2) 索引：`arr[0].` / `arr[0].count.` / `b.items[0].` /
+#         `b.items[0].count.` / `arr[1].label.` / 中文 `数组[0].` / `getPtr()[0].`。
+#   [C42]–[C55] 遗留 (3) 别名：`h.p.` / `h.p.count.` / `h.q.`（Q=Pt）/ `x.`（x: Pt）/
+#         `let y: Pt.` / `n.`（N=i32，对照 0 行）/ `m.`（MApp=Math.App）/ `h.app.` /
+#         `x.`（x: Math.App）/ 本地 `h.p.` / 本地 `x.` / 本地 `h.q.` / 本地 `let y: Pt.` /
+#         `let y: Math.Pt.`（包内别名作链段）。
+#   [C56]–[C62] 遗留 (4) this：`this.` / `this.value.` / `this.app.` / 自由函数 `this.`
+#         （对照，并集）/ 无字段类 `this.` / 中文 `本对象.` / 中文 `本对象.程序.`。
+#   [C63]–[C71] 遗留 (5) 闭包字段调用段：`b.onTap().` / `b.onTap().count.` /
+#         `b.onNum().`（返回 i32）/ `b.onTap.`（不调用）/ `b.onArg(1).` / 中文 `b.回调().` /
+#         `f().`（局部闭包变量作调用头）/ `f().count.` / `fns[0]().`。
+#   [C72]–[C73] 单段对照：`v.`（Vec32）与本地 `x.`（x: App）冷热逐字节一致（(B) 归一化
+#         不改变已能走通的单段输出）。
+#
+# 遗留五项见 ~/workspace/cold-compile/chained-receiver-leftovers/PROGRESS.md §1–§4。
+# 夹具说明：a1/a11/a13 的字段别名类型后端拒（A-060），夹具是 parse-only（能解析、
+# 编不过），补全只要求解析；函数返回类型不能是数组（A-011），i7 用指针返回调用。
 #
 # Binaries (all strict -Wall -Wextra -Wpedantic -Werror, 0 warnings):
 #   ASTER_BIN   binary under test (default $TMPD/aster-cr, rebuilt from
@@ -232,6 +251,32 @@ exp_en_math_type() { # English Math. in type position (cr5 demo.math).
 App	struct	struct App { count: i32, label: string }		package
 EOF
 }
+exp_counter_members() { # English class Counter members (cr6, `this.`).
+    cat > "$W/out/exp-counter-members.txt" <<'EOF'
+value	field	value: i32		member
+app	field	app: Math.App		member
+get	method	get(): i32		member
+EOF
+}
+exp_get_only() { # English class with only a method (cr6, `this.`).
+    cat > "$W/out/exp-get-only.txt" <<'EOF'
+get	method	get(): i32		member
+EOF
+}
+exp_counter_zh_members() { # Chinese class 计数器 members (cr7, `本对象.`).
+    cat > "$W/out/exp-counter-zh-members.txt" <<'EOF'
+值	field	值: i32		member
+程序	field	程序: 界面.应用		member
+取值	method	取值(): i32		member
+EOF
+}
+exp_vec32_members() { # stdlib Vec32 members (C72 guard, `v.`).
+    cat > "$W/out/exp-vec32-members.txt" <<'EOF'
+data	field	data: ptr		member
+count	field	count: i32		member
+cap	field	cap: i32		member
+EOF
+}
 exp_app_members
 exp_nei_members
 exp_one_ji
@@ -240,6 +285,10 @@ exp_five_rows
 exp_en_app_members
 exp_en_math_value
 exp_en_math_type
+exp_counter_members
+exp_get_only
+exp_counter_zh_members
+exp_vec32_members
 
 # ---------------------------------------------------------------------------
 # Fixtures.
@@ -374,6 +423,278 @@ return 0;
 }
 SRC
 
+# ---------------------------------------------------------------------------
+# Fixtures for the leftover five (C28–C73).
+# ---------------------------------------------------------------------------
+mkproj cr6
+cat > "$W/cases/cr6/packages/math.ast" <<'SRC'
+// aster:language=en
+package demo.math;
+struct App { count: i32, label: string }
+type Pt = App;
+fn getApp(): App {
+let a: App;
+a.count = 41;
+return a;
+}
+SRC
+cat > "$W/cases/cr6/aster.proj" <<'SRC'
+name chained_probe_leftover_en
+[language]
+default = "en"
+allowed = ["zh", "en"]
+src/main.ast
+SRC
+cat > "$W/cases/cr6/src/main-ptr.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+struct Holder { target: ptr<Math.App> }
+fn main(): i32 {
+let a: Math.App = Math.getApp();
+let p: ptr<Math.App> = &a;
+let h: Holder;
+return p.;
+}
+SRC
+sed 's/return p\./return p.count./' "$W/cases/cr6/src/main-ptr.ast" > "$W/cases/cr6/src/main-ptr2.ast"
+sed 's/return p\./return h.target./' "$W/cases/cr6/src/main-ptr.ast" > "$W/cases/cr6/src/main-ptr3.ast"
+sed 's/return p\./return h.target.count./' "$W/cases/cr6/src/main-ptr.ast" > "$W/cases/cr6/src/main-ptr4.ast"
+sed 's/return p\./return p[0]./' "$W/cases/cr6/src/main-ptr.ast" > "$W/cases/cr6/src/main-ptr5.ast"
+cat > "$W/cases/cr6/src/main-ptrtype.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+fn main(): i32 {
+let y: ptr<Math.App>.
+return 0;
+}
+SRC
+cat > "$W/cases/cr6/src/main-idx.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+struct Box { items: Math.App[2] }
+fn getPtr(): ptr<Math.App> {
+let a: Math.App = Math.getApp();
+return &a;
+}
+fn main(): i32 {
+let arr: Math.App[2] = [Math.getApp(), Math.getApp()];
+let b: Box;
+return arr[0].;
+}
+SRC
+sed 's/return arr\[0\]\./return arr[0].count./' "$W/cases/cr6/src/main-idx.ast" > "$W/cases/cr6/src/main-idx2.ast"
+sed 's/return arr\[0\]\./return b.items[0]./' "$W/cases/cr6/src/main-idx.ast" > "$W/cases/cr6/src/main-idx3.ast"
+sed 's/return arr\[0\]\./return b.items[0].count./' "$W/cases/cr6/src/main-idx.ast" > "$W/cases/cr6/src/main-idx4.ast"
+sed 's/return arr\[0\]\./return arr[1].label./' "$W/cases/cr6/src/main-idx.ast" > "$W/cases/cr6/src/main-idx5.ast"
+sed 's/return arr\[0\]\./return getPtr()[0]./' "$W/cases/cr6/src/main-idx.ast" > "$W/cases/cr6/src/main-idx6.ast"
+cat > "$W/cases/cr6/src/main-alias.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+type Pt = Math.App;
+type MApp = Math.App;
+type N = i32;
+struct Holder { p: Pt }
+fn main(): i32 {
+let x: Pt;
+let m: MApp;
+let n: N = 0;
+let h: Holder;
+return h.p.;
+}
+SRC
+sed 's/return h\.p\./return h.p.count./' "$W/cases/cr6/src/main-alias.ast" > "$W/cases/cr6/src/main-alias2.ast"
+sed 's/return h\.p\./return x./' "$W/cases/cr6/src/main-alias.ast" > "$W/cases/cr6/src/main-alias3.ast"
+sed 's/return h\.p\./return m./' "$W/cases/cr6/src/main-alias.ast" > "$W/cases/cr6/src/main-alias4.ast"
+sed 's/return h\.p\./return n./' "$W/cases/cr6/src/main-alias.ast" > "$W/cases/cr6/src/main-alias5.ast"
+cat > "$W/cases/cr6/src/main-alias-chain.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+type Pt = Math.App;
+type Q = Pt;
+struct Holder { q: Q }
+fn main(): i32 {
+let h: Holder;
+return h.q.;
+}
+SRC
+cat > "$W/cases/cr6/src/main-alias2f.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+struct Holder { app: Math.App }
+fn main(): i32 {
+let x: Math.App;
+let h: Holder;
+return h.app.;
+}
+SRC
+sed 's/return h\.app\./return x./' "$W/cases/cr6/src/main-alias2f.ast" > "$W/cases/cr6/src/main-alias2g.ast"
+cat > "$W/cases/cr6/src/main-alias-type.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+type Pt = Math.App;
+fn main(): i32 {
+let y: Pt.
+return 0;
+}
+SRC
+cat > "$W/cases/cr6/src/main-alias-local.ast" <<'SRC'
+// aster:language=en
+struct App { count: i32, label: string }
+type Pt = App;
+type Q = Pt;
+struct Holder { p: Pt, q: Q }
+fn main(): i32 {
+let x: Pt;
+let h: Holder;
+return h.p.;
+}
+SRC
+sed 's/return h\.p\./return x./' "$W/cases/cr6/src/main-alias-local.ast" > "$W/cases/cr6/src/main-alias-local2.ast"
+sed 's/return h\.p\./return h.q./' "$W/cases/cr6/src/main-alias-local.ast" > "$W/cases/cr6/src/main-alias-local3.ast"
+cat > "$W/cases/cr6/src/main-alias-local-type.ast" <<'SRC'
+// aster:language=en
+struct App { count: i32, label: string }
+type Pt = App;
+fn main(): i32 {
+let y: Pt.
+return 0;
+}
+SRC
+cat > "$W/cases/cr6/src/main-alias-pkg.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+fn main(): i32 {
+let y: Math.Pt.
+return 0;
+}
+SRC
+cat > "$W/cases/cr6/src/main-closure.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+struct Btn { onTap: fn(): Math.App, onNum: fn(): i32, onArg: fn(i32): Math.App }
+fn main(): i32 {
+let b: Btn;
+return b.onTap().;
+}
+SRC
+sed 's/return b\.onTap()\./return b.onTap().count./' "$W/cases/cr6/src/main-closure.ast" > "$W/cases/cr6/src/main-closure2.ast"
+sed 's/return b\.onTap()\./return b.onNum()./' "$W/cases/cr6/src/main-closure.ast" > "$W/cases/cr6/src/main-closure3.ast"
+sed 's/return b\.onTap()\./return b.onTap./' "$W/cases/cr6/src/main-closure.ast" > "$W/cases/cr6/src/main-closure4.ast"
+sed 's/return b\.onTap()\./return b.onArg(1)./' "$W/cases/cr6/src/main-closure.ast" > "$W/cases/cr6/src/main-closure5.ast"
+cat > "$W/cases/cr6/src/main-closure-var.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+fn main(): i32 {
+let f: fn(): Math.App = Math.getApp;
+let fns: fn(): Math.App[2] = [Math.getApp, Math.getApp];
+return f().;
+}
+SRC
+sed 's/return f()\./return f().count./' "$W/cases/cr6/src/main-closure-var.ast" > "$W/cases/cr6/src/main-closure-var2.ast"
+sed 's/return f()\./return fns[0]()./' "$W/cases/cr6/src/main-closure-var.ast" > "$W/cases/cr6/src/main-closure-var3.ast"
+cat > "$W/cases/cr6/src/main-this.ast" <<'SRC'
+// aster:language=en
+@import("demo.math").alias("Math")
+class Counter {
+let value: i32 = 0;
+let app: Math.App;
+fn get(): i32 {
+return this.;
+}
+}
+fn main(): i32 {
+let c: Counter = Counter();
+return c.get();
+}
+SRC
+sed 's/return this\./return this.value./' "$W/cases/cr6/src/main-this.ast" > "$W/cases/cr6/src/main-this2.ast"
+sed 's/return this\./return this.app./' "$W/cases/cr6/src/main-this.ast" > "$W/cases/cr6/src/main-this3.ast"
+cat > "$W/cases/cr6/src/main-this-empty.ast" <<'SRC'
+// aster:language=en
+class Empty {
+fn get(): i32 {
+return this.;
+}
+}
+fn main(): i32 {
+let e: Empty = Empty();
+return e.get();
+}
+SRC
+cat > "$W/cases/cr6/src/main-this-free.ast" <<'SRC'
+// aster:language=en
+fn main(): i32 {
+return this.;
+}
+SRC
+cat > "$W/cases/cr6/src/main-vec32.ast" <<'SRC'
+// aster:language=en
+fn main(): i32 {
+let v: Vec32;
+return v.;
+}
+SRC
+cat > "$W/cases/cr6/src/main-local-app.ast" <<'SRC'
+// aster:language=en
+struct App { count: i32, label: string }
+fn main(): i32 {
+let x: App;
+return x.;
+}
+SRC
+mkproj cr7
+cat > "$W/cases/cr7/packages/ui.ast" <<'SRC'
+包名 demo.ui
+结构 应用
+计数: 整数
+名字: 字符串
+结束 结构
+变量 g_app: 应用 = 应用 { 41, "x" }
+方法 取应用(): 应用
+返回 g_app
+结束 方法
+SRC
+cat > "$W/cases/cr7/src/main-ptr.ast" <<'SRC'
+@导入("demo.ui").别名("界面")
+方法 启动方法(): 整数
+变量 a: 界面.应用 = 界面.取应用()
+变量 p: 指针<界面.应用> = &a
+返回 p.
+结束 方法
+SRC
+cat > "$W/cases/cr7/src/main-idx.ast" <<'SRC'
+@导入("demo.ui").别名("界面")
+方法 启动方法(): 整数
+变量 数组: 界面.应用[2] = [界面.取应用(), 界面.取应用()]
+返回 数组[0].
+结束 方法
+SRC
+cat > "$W/cases/cr7/src/main-this.ast" <<'SRC'
+@导入("demo.ui").别名("界面")
+类 计数器
+变量 值: 整数 = 0
+变量 程序: 界面.应用
+方法 取值(): 整数
+返回 本对象.
+结束 方法
+结束 类
+方法 启动方法(): 整数
+变量 c: 计数器 = 计数器()
+返回 c.取值()
+结束 方法
+SRC
+sed 's/返回 本对象\./返回 本对象.程序./' "$W/cases/cr7/src/main-this.ast" > "$W/cases/cr7/src/main-this2.ast"
+cat > "$W/cases/cr7/src/main-closure.ast" <<'SRC'
+@导入("demo.ui").别名("界面")
+结构 按钮
+回调: 闭包(): 界面.应用
+结束 结构
+方法 启动方法(): 整数
+变量 b: 按钮
+返回 b.回调().
+结束 方法
+SRC
+
 # complete_at <tag> <bin> <srcfile> <needle> <replacement-with-|>:
 # cursor_for + run, text format. The stdin text is the marker-free
 # editor buffer (byte-identical to the case file on disk).
@@ -494,5 +815,169 @@ check_exact c26 "$W/out/exp-en-math-type.txt" 'C26 let y: Math. gives App'
 echo '[C27] English type position after a chain'
 complete_at c27 "$ASTER_BIN" "$W/cases/cr5/src/main-type2.ast" 'let y: Math.App.' 'let y: Math.App.|'
 check_exact c27 "$W/out/exp-en-app-members.txt" 'C27 let y: Math.App. gives count label'
+
+# ---------------------------------------------------------------------------
+# [C28]–[C34] leftover (1): pointer receivers.
+# ---------------------------------------------------------------------------
+echo '[C28] pointer variable receiver'
+complete_at c28 "$ASTER_BIN" "$W/cases/cr6/src/main-ptr.ast" 'return p.' 'return p.|'
+check_exact c28 "$W/out/exp-en-app-members.txt" 'C28 p. (ptr<Math.App>) gives count label'
+echo '[C29] pointer variable then integer field'
+complete_at c29 "$ASTER_BIN" "$W/cases/cr6/src/main-ptr2.ast" 'return p.count.' 'return p.count.|'
+check_empty c29 'C29 p.count. gives 0 rows'
+echo '[C30] pointer field receiver'
+complete_at c30 "$ASTER_BIN" "$W/cases/cr6/src/main-ptr3.ast" 'return h.target.' 'return h.target.|'
+check_exact c30 "$W/out/exp-en-app-members.txt" 'C30 h.target. gives count label'
+echo '[C31] pointer field then integer field'
+complete_at c31 "$ASTER_BIN" "$W/cases/cr6/src/main-ptr4.ast" 'return h.target.count.' 'return h.target.count.|'
+check_empty c31 'C31 h.target.count. gives 0 rows'
+echo '[C32] pointer-type spelling in a type position'
+complete_at c32 "$ASTER_BIN" "$W/cases/cr6/src/main-ptrtype.ast" 'let y: ptr<Math.App>.' 'let y: ptr<Math.App>.|'
+check_exact c32 "$W/out/exp-en-app-members.txt" 'C32 let y: ptr<Math.App>. gives count label'
+echo '[C33] pointer receiver, Chinese'
+complete_at c33 "$ASTER_BIN" "$W/cases/cr7/src/main-ptr.ast" '返回 p.' '返回 p.|'
+check_exact c33 "$W/out/exp-app-members.txt" 'C33 p. (指针<界面.应用>) gives 计数 名字'
+echo '[C34] index on a pointer'
+complete_at c34 "$ASTER_BIN" "$W/cases/cr6/src/main-ptr5.ast" 'return p[0].' 'return p[0].|'
+check_exact c34 "$W/out/exp-en-app-members.txt" 'C34 p[0]. gives count label'
+
+# ---------------------------------------------------------------------------
+# [C35]–[C41] leftover (2): index receivers.
+# ---------------------------------------------------------------------------
+echo '[C35] index on an array variable'
+complete_at c35 "$ASTER_BIN" "$W/cases/cr6/src/main-idx.ast" 'return arr[0].' 'return arr[0].|'
+check_exact c35 "$W/out/exp-en-app-members.txt" 'C35 arr[0]. gives count label'
+echo '[C36] index then integer field'
+complete_at c36 "$ASTER_BIN" "$W/cases/cr6/src/main-idx2.ast" 'return arr[0].count.' 'return arr[0].count.|'
+check_empty c36 'C36 arr[0].count. gives 0 rows'
+echo '[C37] index on an array field'
+complete_at c37 "$ASTER_BIN" "$W/cases/cr6/src/main-idx3.ast" 'return b.items[0].' 'return b.items[0].|'
+check_exact c37 "$W/out/exp-en-app-members.txt" 'C37 b.items[0]. gives count label'
+echo '[C38] index on an array field then integer field'
+complete_at c38 "$ASTER_BIN" "$W/cases/cr6/src/main-idx4.ast" 'return b.items[0].count.' 'return b.items[0].count.|'
+check_empty c38 'C38 b.items[0].count. gives 0 rows'
+echo '[C39] index then string field'
+complete_at c39 "$ASTER_BIN" "$W/cases/cr6/src/main-idx5.ast" 'return arr[1].label.' 'return arr[1].label.|'
+check_empty c39 'C39 arr[1].label. gives 0 rows'
+echo '[C40] index receiver, Chinese'
+complete_at c40 "$ASTER_BIN" "$W/cases/cr7/src/main-idx.ast" '返回 数组[0].' '返回 数组[0].|'
+check_exact c40 "$W/out/exp-app-members.txt" 'C40 数组[0]. gives 计数 名字'
+echo '[C41] index on a call result'
+complete_at c41 "$ASTER_BIN" "$W/cases/cr6/src/main-idx6.ast" 'return getPtr()[0].' 'return getPtr()[0].|'
+check_exact c41 "$W/out/exp-en-app-members.txt" 'C41 getPtr()[0]. gives count label'
+
+# ---------------------------------------------------------------------------
+# [C42]–[C55] leftover (3): aliases.
+# ---------------------------------------------------------------------------
+echo '[C42] alias field receiver'
+complete_at c42 "$ASTER_BIN" "$W/cases/cr6/src/main-alias.ast" 'return h.p.' 'return h.p.|'
+check_exact c42 "$W/out/exp-en-app-members.txt" 'C42 h.p. (p: Pt = Math.App) gives count label'
+echo '[C43] alias field then integer field'
+complete_at c43 "$ASTER_BIN" "$W/cases/cr6/src/main-alias2.ast" 'return h.p.count.' 'return h.p.count.|'
+check_empty c43 'C43 h.p.count. gives 0 rows'
+echo '[C44] alias chain'
+complete_at c44 "$ASTER_BIN" "$W/cases/cr6/src/main-alias-chain.ast" 'return h.q.' 'return h.q.|'
+check_exact c44 "$W/out/exp-en-app-members.txt" 'C44 h.q. (Q = Pt = Math.App) gives count label'
+echo '[C45] alias local variable'
+complete_at c45 "$ASTER_BIN" "$W/cases/cr6/src/main-alias3.ast" 'return x.' 'return x.|'
+check_exact c45 "$W/out/exp-en-app-members.txt" 'C45 x. (x: Pt) gives count label'
+echo '[C46] alias in a type position'
+complete_at c46 "$ASTER_BIN" "$W/cases/cr6/src/main-alias-type.ast" 'let y: Pt.' 'let y: Pt.|'
+check_exact c46 "$W/out/exp-en-app-members.txt" 'C46 let y: Pt. gives count label'
+echo '[C47] alias to a builtin, control'
+complete_at c47 "$ASTER_BIN" "$W/cases/cr6/src/main-alias5.ast" 'return n.' 'return n.|'
+check_empty c47 'C47 n. (N = i32) gives 0 rows'
+echo '[C48] alias to a qualified type'
+complete_at c48 "$ASTER_BIN" "$W/cases/cr6/src/main-alias4.ast" 'return m.' 'return m.|'
+check_exact c48 "$W/out/exp-en-app-members.txt" 'C48 m. (MApp = Math.App) gives count label'
+echo '[C49] qualified type field'
+complete_at c49 "$ASTER_BIN" "$W/cases/cr6/src/main-alias2f.ast" 'return h.app.' 'return h.app.|'
+check_exact c49 "$W/out/exp-en-app-members.txt" 'C49 h.app. (app: Math.App) gives count label'
+echo '[C50] qualified type local variable'
+complete_at c50 "$ASTER_BIN" "$W/cases/cr6/src/main-alias2g.ast" 'return x.' 'return x.|'
+check_exact c50 "$W/out/exp-en-app-members.txt" 'C50 x. (x: Math.App) gives count label'
+echo '[C51] alias field, local struct'
+complete_at c51 "$ASTER_BIN" "$W/cases/cr6/src/main-alias-local.ast" 'return h.p.' 'return h.p.|'
+check_exact c51 "$W/out/exp-en-app-members.txt" 'C51 h.p. (p: Pt = App, local) gives count label'
+echo '[C52] alias local variable, local struct'
+complete_at c52 "$ASTER_BIN" "$W/cases/cr6/src/main-alias-local2.ast" 'return x.' 'return x.|'
+check_exact c52 "$W/out/exp-en-app-members.txt" 'C52 x. (x: Pt, local) gives count label'
+echo '[C53] alias in a type position, local struct'
+complete_at c53 "$ASTER_BIN" "$W/cases/cr6/src/main-alias-local-type.ast" 'let y: Pt.' 'let y: Pt.|'
+check_exact c53 "$W/out/exp-en-app-members.txt" 'C53 let y: Pt. (local) gives count label'
+echo '[C54] package alias as a chain segment'
+complete_at c54 "$ASTER_BIN" "$W/cases/cr6/src/main-alias-pkg.ast" 'let y: Math.Pt.' 'let y: Math.Pt.|'
+check_exact c54 "$W/out/exp-en-app-members.txt" 'C54 let y: Math.Pt. gives count label'
+echo '[C55] alias chain, qualified'
+complete_at c55 "$ASTER_BIN" "$W/cases/cr6/src/main-alias-local3.ast" 'return h.q.' 'return h.q.|'
+check_exact c55 "$W/out/exp-en-app-members.txt" 'C55 h.q. (Q = Pt, local) gives count label'
+
+# ---------------------------------------------------------------------------
+# [C56]–[C62] leftover (4): this / 本对象.
+# ---------------------------------------------------------------------------
+echo '[C56] this in a method'
+complete_at c56 "$ASTER_BIN" "$W/cases/cr6/src/main-this.ast" 'return this.' 'return this.|'
+check_exact c56 "$W/out/exp-counter-members.txt" 'C56 this. gives value app get'
+echo '[C57] this then integer field'
+complete_at c57 "$ASTER_BIN" "$W/cases/cr6/src/main-this2.ast" 'return this.value.' 'return this.value.|'
+check_empty c57 'C57 this.value. gives 0 rows'
+echo '[C58] this then struct field'
+complete_at c58 "$ASTER_BIN" "$W/cases/cr6/src/main-this3.ast" 'return this.app.' 'return this.app.|'
+check_exact c58 "$W/out/exp-en-app-members.txt" 'C58 this.app. gives count label'
+echo '[C59] this in a free function, control'
+complete_at c59 "$ASTER_BIN" "$W/cases/cr6/src/main-this-free.ast" 'return this.' 'return this.|'
+check_exact c59 "$W/out/exp-five-rows.txt" 'C59 this. in a free function stays the union'
+echo '[C60] this in a class with only a method'
+complete_at c60 "$ASTER_BIN" "$W/cases/cr6/src/main-this-empty.ast" 'return this.' 'return this.|'
+check_exact c60 "$W/out/exp-get-only.txt" 'C60 this. gives get'
+echo '[C61] 本对象 in a method, Chinese'
+complete_at c61 "$ASTER_BIN" "$W/cases/cr7/src/main-this.ast" '返回 本对象.' '返回 本对象.|'
+check_exact c61 "$W/out/exp-counter-zh-members.txt" 'C61 本对象. gives 值 程序 取值'
+echo '[C62] 本对象 then struct field, Chinese'
+complete_at c62 "$ASTER_BIN" "$W/cases/cr7/src/main-this2.ast" '返回 本对象.程序.' '返回 本对象.程序.|'
+check_exact c62 "$W/out/exp-app-members.txt" 'C62 本对象.程序. gives 计数 名字'
+
+# ---------------------------------------------------------------------------
+# [C63]–[C71] leftover (5): call segments on closure fields.
+# ---------------------------------------------------------------------------
+echo '[C63] call on a closure field'
+complete_at c63 "$ASTER_BIN" "$W/cases/cr6/src/main-closure.ast" 'return b.onTap().' 'return b.onTap().|'
+check_exact c63 "$W/out/exp-en-app-members.txt" 'C63 b.onTap(). gives count label'
+echo '[C64] closure call then integer field'
+complete_at c64 "$ASTER_BIN" "$W/cases/cr6/src/main-closure2.ast" 'return b.onTap().count.' 'return b.onTap().count.|'
+check_empty c64 'C64 b.onTap().count. gives 0 rows'
+echo '[C65] closure field returning an integer'
+complete_at c65 "$ASTER_BIN" "$W/cases/cr6/src/main-closure3.ast" 'return b.onNum().' 'return b.onNum().|'
+check_empty c65 'C65 b.onNum(). gives 0 rows'
+echo '[C66] closure field without a call'
+complete_at c66 "$ASTER_BIN" "$W/cases/cr6/src/main-closure4.ast" 'return b.onTap.' 'return b.onTap.|'
+check_empty c66 'C66 b.onTap. gives 0 rows'
+echo '[C67] closure call with an argument'
+complete_at c67 "$ASTER_BIN" "$W/cases/cr6/src/main-closure5.ast" 'return b.onArg(1).' 'return b.onArg(1).|'
+check_exact c67 "$W/out/exp-en-app-members.txt" 'C67 b.onArg(1). gives count label'
+echo '[C68] closure call, Chinese'
+complete_at c68 "$ASTER_BIN" "$W/cases/cr7/src/main-closure.ast" '返回 b.回调().' '返回 b.回调().|'
+check_exact c68 "$W/out/exp-app-members.txt" 'C68 b.回调(). gives 计数 名字'
+echo '[C69] local closure variable as call head'
+complete_at c69 "$ASTER_BIN" "$W/cases/cr6/src/main-closure-var.ast" 'return f().' 'return f().|'
+check_exact c69 "$W/out/exp-en-app-members.txt" 'C69 f(). gives count label'
+echo '[C70] local closure variable call then integer field'
+complete_at c70 "$ASTER_BIN" "$W/cases/cr6/src/main-closure-var2.ast" 'return f().count.' 'return f().count.|'
+check_empty c70 'C70 f().count. gives 0 rows'
+echo '[C71] index then call on an array of closures'
+complete_at c71 "$ASTER_BIN" "$W/cases/cr6/src/main-closure-var3.ast" 'return fns[0]().' 'return fns[0]().|'
+check_exact c71 "$W/out/exp-en-app-members.txt" 'C71 fns[0](). gives count label'
+
+# ---------------------------------------------------------------------------
+# [C72]–[C73] single-segment guards: (B) must not change what already worked.
+# ---------------------------------------------------------------------------
+echo '[C72] single-segment stdlib struct, cold vs fix'
+complete_at c72a "$ASTER_BIN" "$W/cases/cr6/src/main-vec32.ast" 'return v.' 'return v.|'
+complete_at c72b "$COLD_BIN" "$W/cases/cr6/src/main-vec32.ast" 'return v.' 'return v.|'
+check_identical c72a c72b 'C72 v. (Vec32) is byte-identical cold vs fix'
+echo '[C73] single-segment local struct, cold vs fix'
+complete_at c73a "$ASTER_BIN" "$W/cases/cr6/src/main-local-app.ast" 'return x.' 'return x.|'
+complete_at c73b "$COLD_BIN" "$W/cases/cr6/src/main-local-app.ast" 'return x.' 'return x.|'
+check_identical c73a c73b 'C73 x. (x: App) is byte-identical cold vs fix'
 
 echo "PASS: chained-receiver-complete-checks: $PASS_N cases"

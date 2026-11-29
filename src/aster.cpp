@@ -34857,20 +34857,25 @@ static CmpReceiver cmpResolveChain(const std::vector<std::string>& segments,
     out.value = type;
     return out;
 }
-// One segment of a dotted receiver chain: `name` (field, type or member)
-// or `name(...)` (a call; the argument text is never parsed, only
-// skipped as a balanced-paren group).
+// One segment of a dotted receiver chain: `name` (field, type or member),
+// `name(...)` (a call; the argument text is never parsed, only skipped as
+// a balanced-paren group), or `[...]` (an index; `name` empty when the
+// index follows a call, e.g. `getArr()[0]`). A call after an index also
+// has an empty name (`fns[0]()`).
 struct CmpChainSeg {
     std::string name;
     bool isCall = false;
+    bool isIndex = false;
 };
 // Parse receiver text before the trailing dot into chain segments, e.g.
 // `界面.取应用().计数` -> [界面][取应用()][计数]. The text is scanned
 // backwards first to find where the chain starts (identifiers, dots and
-// balanced paren groups belong to it); it is then split on top-level
-// dots, and each piece must be a bare name or a name followed by a
-// balanced `(...)`. False on unbalanced parens or an empty piece: the
-// caller then keeps the old single-segment extraction instead.
+// balanced paren / bracket / angle groups belong to it); it is then split
+// on top-level dots, and each piece is a base name (possibly carrying a
+// balanced `<…>` generic suffix, e.g. `ptr<Math.App>`) followed by zero or
+// more suffix groups: `(...)` (a call) or `[...]` (an index). Each group
+// becomes its own segment. False on unbalanced groups or an empty piece:
+// the caller then keeps the old single-segment extraction instead.
 static bool cmpParseChainSegments(const std::string& chain,
                                   std::vector<CmpChainSeg>& out) {
     out.clear();
@@ -34899,6 +34904,42 @@ static bool cmpParseChainSegments(const std::string& chain,
             }
             if (!found) return false;
             i = j;
+        } else if (c == ']') {
+            // An index group: pair back to its `[`, as for `)`.
+            size_t depth = 0;
+            size_t j = i - 1;
+            bool found = false;
+            for (;;) {
+                if (chain[j] == ']') ++depth;
+                else if (chain[j] == '[') {
+                    if (--depth == 0) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (j == 0) break;
+                --j;
+            }
+            if (!found) return false;
+            i = j;
+        } else if (c == '>') {
+            // A generic suffix (`ptr<…>`): pair back to its `<`.
+            size_t depth = 0;
+            size_t j = i - 1;
+            bool found = false;
+            for (;;) {
+                if (chain[j] == '>') ++depth;
+                else if (chain[j] == '<') {
+                    if (--depth == 0) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (j == 0) break;
+                --j;
+            }
+            if (!found) return false;
+            i = j;
         } else if (c == '.') {
             --i;
         } else {
@@ -34907,50 +34948,241 @@ static bool cmpParseChainSegments(const std::string& chain,
     }
     const std::string text = chain.substr(i);
     if (text.empty()) return false;
+    // Find the closer matching the opener at `openPos` (nested groups of
+    // the same kind count); npos when unbalanced.
+    auto balancedFrom = [&](const std::string& s, size_t openPos, char open,
+                            char close) -> size_t {
+        size_t depth = 0;
+        for (size_t k = openPos; k < s.size(); ++k) {
+            if (s[k] == open) ++depth;
+            else if (s[k] == close) {
+                if (--depth == 0) return k;
+            }
+        }
+        return std::string::npos;
+    };
     auto pushPiece = [&](size_t begin, size_t end) -> bool {
         const std::string piece = text.substr(begin, end - begin);
         if (piece.empty()) return false;
-        if (piece.back() == ')') {
-            size_t depth = 0;
-            size_t open = std::string::npos;
-            for (size_t k = 0; k < piece.size(); ++k) {
-                if (piece[k] == '(') {
-                    if (depth == 0) open = k;
-                    ++depth;
-                } else if (piece[k] == ')') {
-                    if (depth == 0) return false;
-                    if (--depth == 0 && k != piece.size() - 1) return false;
-                }
+        size_t k = 0;
+        while (k < piece.size() && cmpIsIdentByte((unsigned char)piece[k])) ++k;
+        std::string name = piece.substr(0, k);
+        if (k < piece.size() && piece[k] == '<') {
+            // A generic suffix belongs to the name (`ptr<Math.App>`).
+            const size_t close = balancedFrom(piece, k, '<', '>');
+            if (close == std::string::npos) return false;
+            name = piece.substr(0, close + 1);
+            k = close + 1;
+        }
+        if (name.empty() && k >= piece.size()) return false;
+        if (name.empty() && piece[k] != '(' && piece[k] != '[') return false;
+        bool firstGroup = true;
+        while (k < piece.size()) {
+            if (piece[k] == '(') {
+                const size_t close = balancedFrom(piece, k, '(', ')');
+                if (close == std::string::npos) return false;
+                if (firstGroup && !name.empty())
+                    out.push_back(CmpChainSeg{name, true, false});
+                else
+                    out.push_back(CmpChainSeg{"", true, false});
+                k = close + 1;
+            } else if (piece[k] == '[') {
+                const size_t close = balancedFrom(piece, k, '[', ']');
+                if (close == std::string::npos) return false;
+                if (firstGroup && !name.empty())
+                    out.push_back(CmpChainSeg{name, false, false});
+                out.push_back(CmpChainSeg{"", false, true});
+                k = close + 1;
+            } else {
+                return false;
             }
-            if (open == std::string::npos || depth != 0) return false;
-            const std::string name = piece.substr(0, open);
+            firstGroup = false;
+        }
+        if (firstGroup) {
+            // No suffix groups: a plain name.
             if (name.empty()) return false;
-            for (size_t k = 0; k < name.size(); ++k)
-                if (!cmpIsIdentByte((unsigned char)name[k])) return false;
-            out.push_back(CmpChainSeg{name, true});
-        } else {
-            for (size_t k = 0; k < piece.size(); ++k)
-                if (!cmpIsIdentByte((unsigned char)piece[k])) return false;
-            out.push_back(CmpChainSeg{piece, false});
+            out.push_back(CmpChainSeg{name, false, false});
         }
         return true;
     };
-    size_t depth = 0;
+    size_t parenDepth = 0;
+    size_t bracketDepth = 0;
+    size_t angleDepth = 0;
     size_t pieceStart = 0;
     for (size_t k = 0; k < text.size(); ++k) {
-        if (text[k] == '(') {
-            ++depth;
-        } else if (text[k] == ')') {
-            if (depth == 0) return false;
-            --depth;
-        } else if (text[k] == '.' && depth == 0) {
+        const char c = text[k];
+        if (c == '(') {
+            ++parenDepth;
+        } else if (c == ')') {
+            if (parenDepth == 0) return false;
+            --parenDepth;
+        } else if (c == '[') {
+            ++bracketDepth;
+        } else if (c == ']') {
+            if (bracketDepth == 0) return false;
+            --bracketDepth;
+        } else if (c == '<' && parenDepth == 0 && bracketDepth == 0) {
+            // A generic open outside any call/index group. Inside a
+            // call's arguments `<` is the less-than operator, and the
+            // paren depth already shields dots there.
+            ++angleDepth;
+        } else if (c == '>' && parenDepth == 0 && bracketDepth == 0) {
+            if (angleDepth == 0) return false;
+            --angleDepth;
+        } else if (c == '.' && parenDepth == 0 && bracketDepth == 0 &&
+                   angleDepth == 0) {
             if (!pushPiece(pieceStart, k)) return false;
             pieceStart = k + 1;
         }
     }
-    if (depth != 0) return false;
+    if (parenDepth != 0 || bracketDepth != 0 || angleDepth != 0) return false;
     if (!pushPiece(pieceStart, text.size())) return false;
     return !out.empty();
+}
+// --- Type-string normalisation for chain receivers (leftover round). ---
+// A type as written in a scope map, a field signature, or a fnReturns
+// entry can be a pointer spelling, an array spelling, an alias, or a
+// qualified package type. The one-layer helpers below peel a single layer
+// each; cmpResolveTypeName loops them (bounded) until a named type in a
+// known table is reached.
+static std::string cmpDerefPtrType(const std::string& t) {
+    std::string inner;
+    if (t.rfind("ptr<", 0) == 0)
+        inner = t.substr(4);
+    else if (t.rfind("指针<", 0) == 0)
+        inner = t.substr(7);  // "指针" is 6 bytes in UTF-8, plus '<'
+    else
+        return std::string();
+    if (inner.empty() || inner.back() != '>') return std::string();
+    inner.pop_back();
+    int depth = 0;
+    for (size_t k = 0; k < inner.size(); ++k) {
+        if (inner[k] == '<') ++depth;
+        else if (inner[k] == '>') {
+            if (depth == 0) return std::string();
+            --depth;
+        }
+    }
+    if (depth != 0) return std::string();
+    return inner;
+}
+static std::string cmpStripArrayDim(const std::string& t) {
+    if (t.empty() || t.back() != ']') return std::string();
+    const size_t open = t.rfind('[');
+    if (open == std::string::npos) return std::string();
+    return t.substr(0, open);
+}
+// The return type of a closure type spelling (`fn(…): R`,
+// `closure(…): R`, `闭包(…): R`); "" when `t` is not a closure type. The
+// matching close paren of the first `(` is found by balance counting, so
+// a `): ` inside a parameter list cannot mislead it.
+static std::string cmpClosureReturnType(const std::string& t) {
+    size_t open = std::string::npos;
+    if (t.rfind("fn(", 0) == 0) open = 2;
+    else if (t.rfind("closure(", 0) == 0) open = 7;
+    else if (t.rfind("闭包(", 0) == 0) open = 6;
+    else return std::string();
+    int depth = 0;
+    for (size_t k = open; k < t.size(); ++k) {
+        if (t[k] == '(') ++depth;
+        else if (t[k] == ')') {
+            if (--depth == 0) {
+                // The return separator is `:` with an optional space:
+                // closure type spellings render as `fn():Ret` (no space),
+                // while source may write `fn(): Ret`.
+                if (k + 1 < t.size() && t[k + 1] == ':') {
+                    size_t start = k + 2;
+                    if (start < t.size() && t[start] == ' ') ++start;
+                    return t.substr(start);
+                }
+                return std::string();
+            }
+        }
+    }
+    return std::string();
+}
+// The target of an alias entry (`type X = Y` in the signature), or "".
+static std::string cmpAliasTarget(const std::map<std::string, CmpTypeInfo>& table,
+                                  const std::string& name) {
+    const auto it = table.find(name);
+    if (it == table.end() || it->second.kind != "type") return std::string();
+    const size_t eq = it->second.signature.find(" = ");
+    if (eq == std::string::npos) return std::string();
+    std::string target = it->second.signature.substr(eq + 3);
+    while (!target.empty() && (target.front() == ' ' || target.front() == '\t'))
+        target.erase(target.begin());
+    while (!target.empty() && (target.back() == ' ' || target.back() == '\t'))
+        target.pop_back();
+    return target;
+}
+// Resolve a type spelling to the table holding it and its canonical bare
+// name. Peels pointer / array layers, follows aliases (bounded), and
+// resolves qualified names through the imports table. Bare names never
+// search other packages: the language does not resolve a bare imported
+// type through an alias (verified §1.3: `let a: App` with only
+// `@import("demo.math").alias("Math")` is A-060). `curTable` is where a
+// bare name is tried first (the walker's current table); `extraTable` is
+// tried after the global map (the walker's current package). Returns
+// {nullptr, ""} when the spelling names no known type (builtin, closure,
+// unknown).
+static std::pair<const std::map<std::string, CmpTypeInfo>*, std::string>
+cmpResolveTypeName(const std::string& type,
+                   const std::map<std::string, CmpTypeInfo>& types,
+                   const std::map<std::string, std::string>& imports,
+                   const std::function<const CmpFileData*(const std::string&,
+                                                          std::string*)>& loadPackage,
+                   const std::map<std::string, CmpTypeInfo>* curTable,
+                   const std::map<std::string, CmpTypeInfo>* extraTable) {
+    std::string cur = type;
+    const std::map<std::string, CmpTypeInfo>* table = curTable;
+    for (int guard = 0; guard < 16; ++guard) {
+        const std::string inner = cmpDerefPtrType(cur);
+        if (!inner.empty()) {
+            cur = inner;
+            continue;
+        }
+        const std::string stripped = cmpStripArrayDim(cur);
+        if (!stripped.empty()) {
+            cur = stripped;
+            continue;
+        }
+        if (!cmpClosureReturnType(cur).empty()) return {nullptr, std::string()};
+        const size_t dot = cur.rfind('.');
+        if (dot != std::string::npos) {
+            const std::string head = cur.substr(0, dot);
+            const std::string tail = cur.substr(dot + 1);
+            const auto imp = imports.find(head);
+            if (imp == imports.end()) return {nullptr, std::string()};
+            std::string canonical;
+            const CmpFileData* pkg = loadPackage(imp->second, &canonical);
+            if (!pkg) return {nullptr, std::string()};
+            const auto it = pkg->types.find(tail);
+            if (it == pkg->types.end()) return {nullptr, std::string()};
+            if (it->second.kind == "type") {
+                const std::string target = cmpAliasTarget(pkg->types, tail);
+                if (target.empty()) return {nullptr, std::string()};
+                cur = target;
+                table = &pkg->types;
+                continue;
+            }
+            return {&pkg->types, tail};
+        }
+        const std::map<std::string, CmpTypeInfo>* found = nullptr;
+        if (table && table->count(cur)) found = table;
+        else if (types.count(cur)) found = &types;
+        else if (extraTable && extraTable->count(cur)) found = extraTable;
+        if (!found) return {nullptr, std::string()};
+        const auto it = found->find(cur);
+        if (it->second.kind == "type") {
+            const std::string target = cmpAliasTarget(*found, cur);
+            if (target.empty()) return {nullptr, std::string()};
+            cur = target;
+            table = found;
+            continue;
+        }
+        return {found, cur};
+    }
+    return {nullptr, std::string()};
 }
 // The members of a known type from its own table, or empty when the type
 // is not there.
@@ -34964,8 +35196,11 @@ static std::vector<CmpCandidate> cmpChainTypeMembers(
 }
 // Walk a multi-segment receiver chain left to right, resolving each
 // segment against the module, package or type the previous one produced.
-// Only called for chains of two or more segments; single-segment
-// receivers keep the old cmpResolveChain / callCallee paths byte-for-byte.
+// One-segment chains also enter, but only when the caller established
+// they are a shape the old paths cannot resolve at all (a pointer-type
+// spelling, or a call on a closure-valued variable); every other
+// single-segment receiver keeps the old cmpResolveChain / callCallee
+// paths byte-for-byte.
 // The loadPackage callback lazily loads one package by its requested
 // name (alias or canonical) and reports the canonical name; it is the
 // same loader the single-package branch below uses. Returns Chain (the
@@ -34986,7 +35221,7 @@ static CmpReceiver cmpResolveChainWalk(
                                            std::string*)>& loadPackage) {
     CmpReceiver failed;
     failed.kind = CmpReceiver::Kind::ChainFailed;
-    if (segs.size() < 2) return failed;
+    if (segs.empty()) return failed;
     auto joinUpTo = [&](size_t n) {
         std::string j;
         for (size_t i = 0; i < n; ++i) {
@@ -35000,20 +35235,24 @@ static CmpReceiver cmpResolveChainWalk(
     std::string modulePkg;            // Module state
     const CmpFileData* pkg = nullptr; // Package state
     std::string pkgRequested;         // Package state, name as written
-    std::string typeName;             // Type state
+    std::string typeName;             // Type state: raw type spelling
     // The table the current type's members live in (the global map, or
-    // the package that defined the type). Null when the current type
-    // string names nothing known: later segments then fail, and a chain
-    // ending there yields zero rows.
+    // the package that defined the type), and the type's canonical bare
+    // name in it. Null / empty when the current type string names
+    // nothing known: later segments then fail, and a chain ending there
+    // yields zero rows.
     const std::map<std::string, CmpTypeInfo>* typeTable = nullptr;
-    // Resolve a type name to the table holding it: the current table
-    // first (a package type stays in its package), then the global map.
-    auto tableFor = [&](const std::string& name)
-        -> const std::map<std::string, CmpTypeInfo>* {
-        if (typeTable && typeTable->count(name)) return typeTable;
-        if (types.count(name)) return &types;
-        if (pkg && pkg->types.count(name)) return &pkg->types;
-        return nullptr;
+    std::string resolvedName;
+    // Re-resolve the current raw type spelling (alias / pointer / array /
+    // qualified spelling) to the table holding the named type. Bare names
+    // prefer the current table, then the global map, then the current
+    // package's table — the same order the old tableFor used.
+    auto resolveCurrent = [&]() {
+        const auto r = cmpResolveTypeName(typeName, types, imports, loadPackage,
+                                          typeTable,
+                                          pkg ? &pkg->types : nullptr);
+        typeTable = r.first;
+        resolvedName = r.second;
     };
     size_t i = 0;
     // --- Head: longest module / import prefix, else variable / type. ---
@@ -35059,17 +35298,33 @@ static CmpReceiver cmpResolveChainWalk(
         }
     } else {
         // No module / import head: the first segment must be a variable,
-        // a type, or a call the current scope can resolve. When it is
-        // none of those the receiver is genuinely unknown (e.g. an
-        // unimported package's canonical name, C5) and the caller falls
-        // back to the union — only a failure AFTER a resolved head is a
-        // mid-chain failure.
-        if (segs[0].isCall) {
+        // a type, a pointer-type spelling, or a call the current scope
+        // can resolve. When it is none of those the receiver is genuinely
+        // unknown (e.g. an unimported package's canonical name, C5) and
+        // the caller falls back to the union — only a failure AFTER a
+        // resolved head is a mid-chain failure.
+        const std::string deref =
+            segs[0].isCall ? std::string() : cmpDerefPtrType(segs[0].name);
+        if (!deref.empty()) {
+            // A pointer-type spelling as the whole receiver (`ptr<…>`,
+            // g5): the members are the pointee's.
+            typeName = deref;
+            resolveCurrent();
+        } else if (segs[0].isCall) {
             const auto it = fnReturns.find(segs[0].name);
-            if (it == fnReturns.end() || it->second.empty())
-                return CmpReceiver();
-            typeName = it->second;
-            typeTable = tableFor(typeName);
+            if (it != fnReturns.end() && !it->second.empty()) {
+                typeName = it->second;
+                resolveCurrent();
+            } else {
+                // A closure-valued variable as call head (c7): the scope
+                // holds its closure type; take the return type.
+                const auto vit = scope.find(segs[0].name);
+                if (vit == scope.end()) return CmpReceiver();
+                const std::string ret = cmpClosureReturnType(vit->second);
+                if (ret.empty()) return CmpReceiver();
+                typeName = ret;
+                resolveCurrent();
+            }
         } else {
             const auto var = scope.find(segs[0].name);
             if (var != scope.end()) {
@@ -35079,7 +35334,7 @@ static CmpReceiver cmpResolveChainWalk(
             } else {
                 return CmpReceiver();
             }
-            typeTable = tableFor(typeName);
+            resolveCurrent();
         }
         st = St::Type;
         i = 1;
@@ -35100,14 +35355,35 @@ static CmpReceiver cmpResolveChainWalk(
             const auto ret = fnReturns.find(seg.name);
             if (ret == fnReturns.end() || ret->second.empty()) return failed;
             typeName = ret->second;
-            typeTable = tableFor(typeName);
+            resolveCurrent();
             st = St::Type;
         } else if (st == St::Package) {
             const auto typeIt = pkg->types.find(seg.name);
             if (typeIt != pkg->types.end()) {
                 if (seg.isCall) return failed;  // a type is not callable
+                if (typeIt->second.kind == "type") {
+                    // A package alias names its target's members, not an
+                    // empty list (a15). When the target does not resolve
+                    // (alias to a builtin), the chain ends at the alias
+                    // itself and yields zero rows.
+                    const auto r = cmpResolveTypeName(
+                        cmpAliasTarget(pkg->types, seg.name), types, imports,
+                        loadPackage, &pkg->types, nullptr);
+                    if (r.first != nullptr) {
+                        typeName = r.second;
+                        typeTable = r.first;
+                        resolvedName = r.second;
+                    } else {
+                        typeName = seg.name;
+                        typeTable = &pkg->types;
+                        resolvedName = seg.name;
+                    }
+                    st = St::Type;
+                    continue;
+                }
                 typeName = seg.name;
                 typeTable = &pkg->types;
+                resolvedName = seg.name;
                 st = St::Type;
                 continue;
             }
@@ -35124,35 +35400,75 @@ static CmpReceiver cmpResolveChainWalk(
                 if (ret == pkg->fnReturns.end() || ret->second.empty())
                     return failed;
                 typeName = ret->second;
-                typeTable = tableFor(typeName);
+                resolveCurrent();
                 st = St::Type;
             } else if (found->kind == "global" || found->kind == "const") {
                 if (seg.isCall) return failed;  // a value is not callable
                 const std::string t = cmpTypeOfFieldSignature(found->signature);
                 if (t.empty()) return failed;
                 typeName = t;
-                typeTable = tableFor(typeName);
+                resolveCurrent();
                 st = St::Type;
             } else {
                 return failed;
             }
         } else {  // St::Type
+            if (seg.isIndex) {
+                // Index: strip one array dimension, else dereference a
+                // pointer, else keep the type (scope drops array
+                // dimensions, so a plain element type is already right).
+                const std::string stripped = cmpStripArrayDim(typeName);
+                if (!stripped.empty()) {
+                    typeName = stripped;
+                } else {
+                    const std::string inner = cmpDerefPtrType(typeName);
+                    if (!inner.empty()) typeName = inner;
+                }
+                resolveCurrent();
+                continue;
+            }
+            if (seg.name.empty()) {
+                // A call with no name: only after an index (or another
+                // call) — the current value must itself be a closure.
+                if (!seg.isCall) return failed;
+                const std::string ret = cmpClosureReturnType(typeName);
+                if (ret.empty()) return failed;
+                typeName = ret;
+                resolveCurrent();
+                continue;
+            }
             if (!typeTable) return failed;
             const std::string next =
-                cmpMemberType(typeName, seg.name, *typeTable);
+                cmpMemberType(resolvedName, seg.name, *typeTable);
             if (next.empty()) return failed;
             if (seg.isCall) {
-                // A call segment must name a method: a field (or enum
-                // member) of the same spelling is not callable.
-                const auto typeIt = typeTable->find(typeName);
+                // A call segment must name a method — or a closure-valued
+                // field, whose return type is the result type. A field
+                // (or enum member) of the same spelling that is not a
+                // closure is not callable.
+                const auto typeIt = typeTable->find(resolvedName);
                 if (typeIt == typeTable->end()) return failed;
                 bool isMethod = false;
-                for (const auto& m : typeIt->second.members)
-                    if (m.name == seg.name && m.kind == "method") isMethod = true;
-                if (!isMethod) return failed;
+                bool isField = false;
+                for (const auto& m : typeIt->second.members) {
+                    if (m.name != seg.name) continue;
+                    if (m.kind == "method") isMethod = true;
+                    if (m.kind == "field") isField = true;
+                }
+                if (isMethod) {
+                    typeName = next;
+                } else if (isField) {
+                    const std::string ret = cmpClosureReturnType(next);
+                    if (ret.empty()) return failed;
+                    typeName = ret;
+                } else {
+                    return failed;
+                }
+                resolveCurrent();
+                continue;
             }
             typeName = next;
-            typeTable = tableFor(typeName);
+            resolveCurrent();
         }
     }
     CmpReceiver out;
@@ -35167,8 +35483,8 @@ static CmpReceiver cmpResolveChainWalk(
         return out;
     }
     out.kind = CmpReceiver::Kind::Chain;
-    out.value = typeName;
-    out.members = cmpChainTypeMembers(typeName, typeTable);
+    out.value = resolvedName.empty() ? typeName : resolvedName;
+    out.members = cmpChainTypeMembers(resolvedName, typeTable);
     return out;
 }
 static std::vector<std::string> cmpSplitDots(const std::string& s) {
@@ -35716,6 +36032,16 @@ static int cmpCompleteWithCursor(const PkgManifest& manifest, bool zh,
                     }
                 }
             }
+            if (klass) {
+                // `this` / 本对象 name the enclosing class itself: the
+                // walker resolves `this.` through the scope map, exactly
+                // like a variable of the class type. Scope map only, not
+                // the candidate list, so plain completion gains nothing.
+                // Free functions have no klass, so `this` there stays
+                // unknown (t4).
+                if (!scope.count("this")) scope["this"] = klass->name;
+                if (!scope.count("本对象")) scope["本对象"] = klass->name;
+            }
             cmpWalkScope(method->body, lineNo, colNo, types, fnReturns, scope,
                          scopeCands);
         }
@@ -35798,14 +36124,34 @@ static int cmpCompleteWithCursor(const PkgManifest& manifest, bool zh,
         // empty), nothing is known at all and the old paths keep the
         // Unknown union, exactly like single-segment receivers there.
         // A single segment keeps the old callCallee / cmpResolveChain
-        // paths exactly, so single-segment completion is byte-identical.
+        // paths exactly, so single-segment completion is byte-identical —
+        // except the two shapes the old paths cannot resolve at all: a
+        // pointer-type spelling (`ptr<…>`, g5) or a call on a
+        // closure-valued variable (c7). Those enter the walker; anything
+        // else single-segment keeps the old paths.
         std::vector<CmpChainSeg> chainSegs;
         bool haveChain = false;
         if (!rest.empty() && rest.back() == '.') {
             haveChain = cmpParseChainSegments(rest.substr(0, rest.size() - 1),
                                               chainSegs);
         }
-        if (haveChain && chainSegs.size() >= 2 && current.parsed) {
+        bool chainNeedsWalker = false;
+        if (haveChain && current.parsed) {
+            if (chainSegs.size() >= 2) {
+                chainNeedsWalker = true;
+            } else if (chainSegs.size() == 1) {
+                const CmpChainSeg& only = chainSegs[0];
+                if (!only.isCall && !cmpDerefPtrType(only.name).empty()) {
+                    chainNeedsWalker = true;
+                } else if (only.isCall && !fnReturns.count(only.name)) {
+                    const auto vit = fullScope.find(only.name);
+                    if (vit != fullScope.end() &&
+                        !cmpClosureReturnType(vit->second).empty())
+                        chainNeedsWalker = true;
+                }
+            }
+        }
+        if (chainNeedsWalker) {
             receiver = cmpResolveChainWalk(chainSegs, fullScope, types, imports,
                                            fnReturns, manifest, loadPackage);
         } else if (!callCallee.empty()) {
@@ -35818,6 +36164,21 @@ static int cmpCompleteWithCursor(const PkgManifest& manifest, bool zh,
         } else if (!receiverText.empty()) {
             receiver = cmpResolveChain(cmpSplitDots(receiverText), fullScope, types,
                                        imports);
+        }
+        // (B) Single-segment normalisation: a receiver the old paths
+        // resolved to a type may still be spelled as a pointer, an
+        // alias, or a qualified package type. Resolve it to the table
+        // holding the named type and offer that type's members; when it
+        // does not resolve (a builtin, an alias to a builtin) the
+        // receiver is left exactly as it was.
+        if (receiver.kind == CmpReceiver::Kind::Type) {
+            const auto r = cmpResolveTypeName(receiver.value, types, imports,
+                                              loadPackage, nullptr, nullptr);
+            if (r.first != nullptr) {
+                receiver.kind = CmpReceiver::Kind::Chain;
+                receiver.value = r.second;
+                receiver.members = cmpChainTypeMembers(r.second, r.first);
+            }
         }
     }
 
