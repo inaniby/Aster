@@ -18663,7 +18663,18 @@ static Ty cnParameterType(const aster_cn::Parameter& parameter,
     if (dimensions) *dimensions = dims;
     if (dims.empty()) return elementType;
     FuncSig functionSignature;
-    if (cnFunctionTypeSignature(parameter.typeName, functionSignature, line, column))
+    bool isFunctionPointer = cnFunctionTypeSignature(parameter.typeName, functionSignature, line, column);
+    if (!isFunctionPointer) {
+        // Alias-to-function type: the signature rides in the alias record
+        // (see the alias loop in cnRegisterStructures); a bare alias name
+        // does not parse as `fn(...)`. Apply it only when the backend
+        // resolved through the alias (a struct/enum of the same spelling
+        // wins, and then the types differ).
+        if (const TypeAlias* alias = typeAliasOf(parameter.typeName)) {
+            isFunctionPointer = alias->isFunc && elementType == alias->ty;
+        }
+    }
+    if (isFunctionPointer)
         throw Error(loc(line, column,
                         "function-pointer array parameters are not supported by the current compiler backend"));
     if (elementType.isString)
@@ -22434,8 +22445,22 @@ static void cnValidateClassFieldInitializerValue(
                         "array literals can only initialize fixed array fields"));
     const Ty actual = cnExpressionType(source, context);
     FuncSig expectedFuncSig;
-    if (cnFunctionTypeSignature(field.typeName, expectedFuncSig,
-                                field.line, field.column)) {
+    bool fieldIsFunc = cnFunctionTypeSignature(field.typeName, expectedFuncSig,
+                                               field.line, field.column);
+    if (!fieldIsFunc) {
+        // Alias-to-function type: the signature rides in the alias record
+        // (see the alias loop in cnRegisterStructures); a bare alias name
+        // does not parse as `fn(...)`. Apply it only when the backend
+        // resolved through the alias (a struct/enum of the same spelling
+        // wins, and then the types differ).
+        if (const TypeAlias* alias = typeAliasOf(field.typeName)) {
+            if (alias->isFunc && target == alias->ty) {
+                fieldIsFunc = true;
+                expectedFuncSig = alias->sig;
+            }
+        }
+    }
+    if (fieldIsFunc) {
         if (source.kind == "NullLiteral") return;
         FuncSig actualFuncSig;
         if (!cnFunctionValueSignature(source, context, actualFuncSig) ||
