@@ -14113,6 +14113,8 @@ const char* kUsage="Aster bootstrap compiler v" ASTER_VERSION_STRING "\n"
     "            [--keystore-dir DIR] [--key-bits N] [--no-verify] [--debuggable]\n"
     "            [--strip|--no-strip] [--verbose] (strip is the default: the packaged\n"
     "            .so ships without its source-level .symtab/.strtab)\n"
+    "            [--capability NAME] (repeatable: notify | wifi-scan | tts | webview —\n"
+    "            declares the manifest <uses-permission>/<queries> entries the feature needs)\n"
     "  keygen     generate the project's RSA debug key + self-signed certificate\n"
     "  verify-apk check an APK's own v1 + v2 + v3 signatures (structure, digests, certificate)\n"
     "  build-apk signs with one of two keys, never with a key baked into aster:\n"
@@ -15717,7 +15719,9 @@ static std::vector<uint8_t> nativeActivity(const std::string& pkg, int verCode,
                                            const std::string& libName, uint32_t iconResId,
                                            uint32_t labelResId,
                                            const std::string& labelLiteral,
-                                           bool debuggable = false) {
+                                           bool debuggable = false,
+                                           const std::vector<std::string>& permissions = {},
+                                           const std::vector<std::string>& queryIntents = {}) {
     char labelId[32]; std::snprintf(labelId, sizeof labelId, "0x%08X", labelResId);
     Builder b; Builder::Node activity; activity.name="activity";
     // v0.23.81-dev (H-1): 0x1F90 = KEYBOARD|ORIENTATION|SCREEN_LAYOUT|UI_MODE|
@@ -15746,10 +15750,83 @@ static std::vector<uint8_t> nativeActivity(const std::string& pkg, int verCode,
     usesSdk.attrs={{"minSdkVersion","int",std::to_string(minSdk)},{"targetSdkVersion","int",std::to_string(targetSdk)}};
     Builder::Node manifest; manifest.name="manifest";
     manifest.attrs={{"package","str",pkg},{"versionCode","int",std::to_string(verCode)},{"versionName","str",verName}};
-    manifest.children={usesSdk,application};
+    // v0.23.82-dev: capability declarations go between uses-sdk and
+    // application (the aapt order). One <queries> element holds one
+    // <intent> per action. With no capabilities the tree is exactly the old
+    // one, so an undeclared build is byte-for-byte unchanged.
+    std::vector<Builder::Node> children;
+    children.push_back(usesSdk);
+    for (const auto& p : permissions) {
+        Builder::Node perm; perm.name="uses-permission";
+        perm.attrs={{"name","str",p}};
+        children.push_back(perm);
+    }
+    if (!queryIntents.empty()) {
+        Builder::Node queries; queries.name="queries";
+        for (const auto& a : queryIntents) {
+            Builder::Node intent; intent.name="intent";
+            Builder::Node action; action.name="action";
+            action.attrs={{"name","str",a}};
+            intent.children={action};
+            queries.children.push_back(intent);
+        }
+        children.push_back(queries);
+    }
+    children.push_back(application);
+    manifest.children=children;
     return b.build(manifest);
 }
 } // namespace AXML
+
+// ---------------------------------------------------------------- Manifest capabilities
+// v0.23.82-dev: Manifest capability ticks (SYSTEM-CAPABILITIES-DESIGN.md §4
+// item 8). A capability is a feature tick: `capability <name>` in aster.proj,
+// or --capability on the build-apk command line. The compiler expands it
+// into the <uses-permission> / <queries> declarations the feature needs, in
+// first-seen order, deduped. The expansion is not trimmed by targetSdk:
+// declaring a permission the runtime ignores is harmless, while trimming
+// would make "ticked but absent" indistinguishable from a table bug — and
+// the packaging self-check in buildApk exists to catch exactly that drift.
+// The overlay window (SYSTEM_ALERT_WINDOW) has no tick: declaring it in
+// the manifest does not authorise anything (the user grants it in
+// Settings), so there is nothing for a tick to generate.
+namespace ManifestCaps {
+static const char* kNotifyPermission = "android.permission.POST_NOTIFICATIONS";
+static const char* kWifiPermissions[] = {
+    "android.permission.ACCESS_FINE_LOCATION",
+    "android.permission.CHANGE_WIFI_STATE",
+    "android.permission.ACCESS_WIFI_STATE",
+};
+static const char* kTtsAction = "android.intent.action.TTS_SERVICE";
+static const char* kWebviewPermission = "android.permission.INTERNET";
+static bool isKnown(const std::string& cap) {
+    return cap == "notify" || cap == "wifi-scan" || cap == "tts" || cap == "webview";
+}
+static const char* knownList() { return "notify, wifi-scan, tts, webview"; }
+static void append(const std::string& cap, std::vector<std::string>& perms,
+                   std::vector<std::string>& intents) {
+    if (cap == "notify") perms.push_back(kNotifyPermission);
+    else if (cap == "wifi-scan") for (const char* p : kWifiPermissions) perms.push_back(p);
+    else if (cap == "tts") intents.push_back(kTtsAction);
+    else if (cap == "webview") perms.push_back(kWebviewPermission);
+}
+// Expand a capability list into ordered, deduped declarations (first-seen
+// order). Callers validate unknown names before this is reached.
+static void resolve(const std::vector<std::string>& caps,
+                    std::vector<std::string>& permsOut, std::vector<std::string>& intentsOut) {
+    std::vector<std::string> perms, intents;
+    for (const auto& c : caps) append(c, perms, intents);
+    auto dedup = [](const std::vector<std::string>& in, std::vector<std::string>& out) {
+        for (const auto& s : in) {
+            bool seen = false;
+            for (const auto& o : out) if (o == s) { seen = true; break; }
+            if (!seen) out.push_back(s);
+        }
+    };
+    dedup(perms, permsOut);
+    dedup(intents, intentsOut);
+}
+} // namespace ManifestCaps
 
 // ---------------------------------------------------------------- ZIP (store) writer
 namespace ZIP {
@@ -16945,7 +17022,8 @@ static int buildApk(const std::string& out, const std::string& pkg, const std::s
                     // v0.23.82-dev: --strip (the default) drops the .so's
                     // source-level .symtab/.strtab before packaging; --verbose
                     // prints one line per phase with its time.
-                    bool stripSymtab = true, bool verbose = false) {
+                    bool stripSymtab = true, bool verbose = false,
+                    const std::vector<std::string>& capabilities = {}) {
     // v0.23.77-dev (audit A-14): --abi has to describe the library the APK
     // ships. It used to accept any ABI-shaped name, so building with
     // `--abi x86_64` around an AArch64 shared object produced an APK that no
@@ -17079,10 +17157,43 @@ static int buildApk(const std::string& out, const std::string& pkg, const std::s
     // path are all unchanged, so only the pixels differ.
     std::vector<uint8_t> icon = iconBytes.empty() ? PNG::build(192, 192) : iconBytes;
     std::vector<uint8_t> arsc = ARSC::build(pkg, table);
+    // v0.23.82-dev: expand the capability ticks into the manifest
+    // declarations, then self-check them (SYSTEM-CAPABILITIES-DESIGN.md §4
+    // item 8). A ticked capability whose declaration is missing fails
+    // silently on the device — a dropped notification, a TTS service that
+    // never becomes ready, an empty scan — so fail the build here, naming
+    // the missing declaration, instead of writing a package that looks
+    // fine. The check reads the resolved declaration lists, not the
+    // manifest bytes: it guards the generation table against drift. It runs
+    // on both paths (project build and bare build-apk) because both go
+    // through buildApk. The targetSdk thresholds say when the check
+    // applies, not when the declarations are generated.
+    std::vector<std::string> manifestPermissions, manifestQueryIntents;
+    ManifestCaps::resolve(capabilities, manifestPermissions, manifestQueryIntents);
     std::vector<uint8_t> manifest = AXML::nativeActivity(pkg, verCode, verName, minSdk, targetSdk,
                                                        libname, iconResId, labelResId,
                                                        labelAsReference ? std::string() : label,
-                                                       debuggable);
+                                                       debuggable, manifestPermissions, manifestQueryIntents);
+    {
+        auto ticked = [&](const std::string& c) {
+            for (const auto& q : capabilities) if (q == c) return true;
+            return false;
+        };
+        auto hasPerm = [&](const std::string& p) {
+            for (const auto& q : manifestPermissions) if (q == p) return true;
+            return false;
+        };
+        auto hasIntent = [&](const std::string& a) {
+            for (const auto& q : manifestQueryIntents) if (q == a) return true;
+            return false;
+        };
+        if (ticked("notify") && targetSdk >= 33 && !hasPerm(ManifestCaps::kNotifyPermission))
+            throw Error("build-apk: capability 'notify' needs android.permission.POST_NOTIFICATIONS at targetSdk 33+, but it is not in the manifest");
+        if (ticked("tts") && targetSdk >= 30 && !hasIntent(ManifestCaps::kTtsAction))
+            throw Error("build-apk: capability 'tts' needs a <queries> intent for android.intent.action.TTS_SERVICE at targetSdk 30+, but it is not in the manifest");
+        if (ticked("webview") && !hasPerm(ManifestCaps::kWebviewPermission))
+            throw Error("build-apk: capability 'webview' needs android.permission.INTERNET, but it is not in the manifest");
+    }
     std::vector<ZIP::Entry> entries; std::vector<uint8_t> apk;
     std::set<std::string> entryNames;
     auto append=[&](const std::string& name, const std::vector<uint8_t>& data, uint64_t alignment){
@@ -17561,6 +17672,7 @@ struct ProjectSpec {
     std::string keystore, cert;      // release signing material
     std::string icon;                // apk only; path to a PNG launcher icon, relative to the project dir; empty = built-in
     int keyBits=2048;                // size of a generated debug key
+    std::vector<std::string> capabilities;  // `capability <name>` lines: notify | wifi-scan | tts | webview
     std::vector<std::string> sources;
     std::vector<std::string> tests;  // `test <path>` lines
     // [package] section: (package name, expected version) pairs, e.g.
@@ -17569,8 +17681,8 @@ struct ProjectSpec {
 };
 // v0.23.77-dev: aster.proj is line-oriented. `kind`, `package`, `name`, `abi`,
 // v0.23.77-dev: aster.proj is line-oriented. `kind`, `package`, `name`, `abi`,
-// `label`, `icon`, `version-code`, `version-name`, `min-sdk`, `target-sdk` and
-// `page-size` are settings; `test <path>` lines are test metadata and every
+// `label`, `icon`, `version-code`, `version-name`, `min-sdk`, `target-sdk`,
+// `page-size` and `capability` are settings; `test <path>` lines are test metadata and every
 // other non-comment line is a source path, in link order. The language
 // section may appear before either kind of path. A `[package]` section holds
 // `name = "version"` lines; it is parsed here, while readProjectLanguage
@@ -17699,6 +17811,14 @@ static ProjectSpec parseProjectFile(const std::string& path){
             char* end=nullptr; unsigned long n=std::strtoul(v.c_str(),&end,10);
             if(!end||*end||(n!=4096&&n!=16384))throw Error(path+": page-size must be 4096 or 16384 (got \""+v+"\")");
             spec.pageSize=(uint64_t)n;
+        } else if(k=="capability"){
+            // v0.23.82-dev: Manifest capability tick (SYSTEM-CAPABILITIES-
+            // DESIGN.md §4 item 8). An unknown name fails here, naming the
+            // name, so a typo never becomes a silently missing declaration.
+            if(!ManifestCaps::isKnown(v))throw Error(path+": unknown capability '"+v+"' (known: "+ManifestCaps::knownList()+")");
+            bool seen=false;
+            for(const auto& c:spec.capabilities)if(c==v){seen=true;break;}
+            if(!seen)spec.capabilities.push_back(v);
         } else {
             // v0.23.81-dev (CLI-P2-3 / D-06): a hand-edited aster.proj can
             // list the same source under different spellings
@@ -17815,7 +17935,7 @@ static std::string projectCacheMetaText(const std::string& flags, const std::str
 // sidecar is never a correctness dependency. When a new input type is
 // added to the fingerprint, bump kApkFastPathVersion below and old
 // sidecars are ignored instead of trusted.
-static const int kApkFastPathVersion = 1;
+static const int kApkFastPathVersion = 2;
 
 struct ApkFastPathInputs {
     // Link inputs, in aster.proj order: (source path, sha256 of the .o).
@@ -17837,6 +17957,13 @@ struct ApkFastPathInputs {
     std::vector<std::pair<std::string, std::string>> extraStrings;  // build-apk --string k=v
     std::string iconSha256;  // "" when no icon
     bool hasIcon = false;
+    // v0.23.82-dev: the resolved capability declarations (first-seen order,
+    // deduped). The capability names themselves are not fingerprinted: the
+    // resolution is deterministic for a given compiler version, and the
+    // compiler version is already an input, so the declarations are the
+    // canonical form.
+    std::vector<std::string> manifestPermissions;
+    std::vector<std::string> manifestQueryIntents;
 };
 
 static std::string apkFpEscape(const std::string& s) {
@@ -17877,6 +18004,10 @@ static std::string apkFastPathCanonicalText(const ApkFastPathInputs& in) {
         " target-sdk=" + std::to_string(in.targetSdk) +
         " debuggable=" + std::string(in.debuggable ? "1" : "0") +
         " label-ref=" + std::string(in.labelAsReference ? "1" : "0") + "\n";
+    for (const auto& p : in.manifestPermissions)
+        t += "manifest uses-permission=" + apkFpEscape(p) + "\n";
+    for (const auto& q : in.manifestQueryIntents)
+        t += "manifest queries-intent=" + apkFpEscape(q) + "\n";
     for (const auto& kv : in.extraStrings)
         t += "string " + apkFpEscape(kv.first) + "=" + apkFpEscape(kv.second) + "\n";
     t += "icon=" + std::string(in.hasIcon ? in.iconSha256 : "none") + "\n";
@@ -17919,7 +18050,7 @@ static bool apkFastPathCertSha256(const std::string& certPath, std::string& out)
     }
 }
 
-// --- sidecar: build/.cache/last-apk.json (version 1) ---
+// --- sidecar: build/.cache/last-apk.json (version 2) ---
 // "inputs" names the fingerprint's input classes, so a future input type
 // bumps the version and old sidecars are ignored instead of trusted.
 static std::string apkSidecarJsonEscape(const std::string& s) {
@@ -17944,7 +18075,7 @@ static bool apkSidecarWrite(const std::string& path, const std::string& target,
                             const std::string& fingerprint, const std::string& apkSha256,
                             uint64_t apkSize) {
     try {
-        std::string j = "{\n  \"version\": " + std::to_string(kApkFastPathVersion) + ",\n  \"inputs\": [\"objects\", \"so\", \"link\", \"key\", \"manifest\", \"icon\", \"strings\", \"compiler\"],\n";
+        std::string j = "{\n  \"version\": " + std::to_string(kApkFastPathVersion) + ",\n  \"inputs\": [\"objects\", \"so\", \"link\", \"key\", \"manifest\", \"icon\", \"strings\", \"compiler\", \"capabilities\"],\n";
         j += "  \"target\": \"" + apkSidecarJsonEscape(target) + "\",\n";
         j += "  \"fingerprint\": \"" + fingerprint + "\",\n";
         j += "  \"apk_sha256\": \"" + apkSha256 + "\",\n";
@@ -37545,6 +37676,7 @@ static int runBilingualProjectBuild(const ProjectSpec& spec,
             fp.versionName=spec.versionName;
             fp.minSdk=spec.minSdk;
             fp.targetSdk=spec.targetSdk;
+            ManifestCaps::resolve(spec.capabilities, fp.manifestPermissions, fp.manifestQueryIntents);
             fp.hasIcon=!spec.icon.empty();
             if(fp.hasIcon) fp.iconSha256=sha256Hex(bilingualIconBytes);
             if(!apkFastPathInputsReady(fp)) return std::string();
@@ -37605,7 +37737,7 @@ static int runBilingualProjectBuild(const ProjectSpec& spec,
         std::vector<uint8_t> bilingualSo(bilingualSoText.begin(),bilingualSoText.end());
         int bilingualApkResult=buildApk(target,spec.package,bilingualProjectName,spec.abi,bilingualSo,
             spec.minSdk,spec.targetSdk,bilingualLabel,
-            spec.versionCode,spec.versionName,{},bilingualKey,true,false,false,bilingualPage,bilingualIconBytes,!noStrip,verbose);
+            spec.versionCode,spec.versionName,{},bilingualKey,true,false,false,bilingualPage,bilingualIconBytes,!noStrip,verbose,spec.capabilities);
         if(bilingualApkResult!=0)return bilingualApkResult;
         // Phase 0: record the fresh APK. The fingerprint may
         // have been unavailable before the link (e.g. the debug
@@ -38369,6 +38501,7 @@ static bool daemonComputeFingerprint(const ProjectSpec& spec, const BilingualBui
     fp.versionName=spec.versionName;
     fp.minSdk=spec.minSdk;
     fp.targetSdk=spec.targetSdk;
+    ManifestCaps::resolve(spec.capabilities, fp.manifestPermissions, fp.manifestQueryIntents);
     fp.hasIcon=!spec.icon.empty();
     if(fp.hasIcon){
         try { fp.iconSha256=sha256Hex(loadIconBytes(spec.icon,"aster build: icon")); }
@@ -40615,7 +40748,12 @@ int main(int argc,char**argv){
                     "label " + name + "\n"
                     "# icon assets/icon.png — a PNG file (relative to this project) to use\n"
                     "# as the launcher icon instead of the built-in one; without it the\n"
-                    "# built-in icon is used.\n";
+                    "# built-in icon is used.\n"
+                    "# Capability ticks declare the manifest entries a feature needs —\n"
+                    "# notify (POST_NOTIFICATIONS), wifi-scan (location + wifi state),\n"
+                    "# tts (<queries> for the TTS service), webview (INTERNET). Uncomment\n"
+                    "# one to enable it, e.g.:\n"
+                    "# capability notify\n";
                 if(fileName!=name)proj+="name " + fileName + "\n";
                 proj+="src/main.ast\n";
                 writeFileAtomic(dir+"/aster.proj",proj);
@@ -41736,7 +41874,7 @@ int main(int argc,char**argv){
                 const std::string label=spec.label.empty()?name:spec.label;
                 const std::vector<uint8_t> iconBytes=spec.icon.empty()?std::vector<uint8_t>{}:loadIconBytes(spec.icon,"aster build: icon");
                 int r=buildApk(out,spec.package,name,spec.abi,so,spec.minSdk,spec.targetSdk,label,
-                               spec.versionCode,spec.versionName,{},key,true,false,false,filePage,iconBytes,!noStrip,verbose);
+                               spec.versionCode,spec.versionName,{},key,true,false,false,filePage,iconBytes,!noStrip,verbose,spec.capabilities);
                 if(r!=0)return r;
                 std::cout<<"Aster v"<<kVersion<<": built "<<out<<" ("<<compiled<<" compiled, "<<reused<<" reused)\n"<<std::flush;
                 return 0;
@@ -41773,6 +41911,7 @@ int main(int argc,char**argv){
                 return true;
             };
             std::vector<std::pair<std::string,std::string>> extraStrings;
+            std::vector<std::string> capabilities;  // --capability <name>, repeatable
             for(int i=2;i<argc;++i){const std::string a=argv[i];
                 auto next=[&]()->const char*{ return (i+1<argc)?argv[++i]:nullptr; };
                 if(a=="-o"){const char* v=next(); if(!v){std::cerr<<"aster: build-apk: -o requires an argument\n";return 2;} output=v; haveOutput=true;}
@@ -41783,6 +41922,12 @@ int main(int argc,char**argv){
                 else if(a=="--icon"){const char* v=next(); if(!v){std::cerr<<"aster: build-apk: --icon requires an argument\n";return 2;} iconPath=v;}
                 else if(a.rfind("--icon=",0)==0)iconPath=a.substr(7);
                 else if(a=="--string"){const char* v=next(); if(!v){std::cerr<<"aster: build-apk: --string requires an argument\n";return 2;} addStringResource(v,extraStrings,"aster: build-apk");}
+                // v0.23.82-dev: Manifest capability tick (SYSTEM-CAPABILITIES-
+                // DESIGN.md §4 item 8). An unknown name fails here, naming
+                // the name, so a typo never becomes a silently missing
+                // declaration.
+                else if(a=="--capability"){const char* v=next(); if(!v){std::cerr<<"aster: build-apk: --capability requires an argument\n";return 2;} if(!ManifestCaps::isKnown(v)){std::cerr<<"aster: build-apk: unknown capability '"<<v<<"' (known: "<<ManifestCaps::knownList()<<")\n";return 2;} capabilities.push_back(v);}
+                else if(a.rfind("--capability=",0)==0){const std::string v=a.substr(13); if(!ManifestCaps::isKnown(v)){std::cerr<<"aster: build-apk: unknown capability '"<<v<<"' (known: "<<ManifestCaps::knownList()<<")\n";return 2;} capabilities.push_back(v);}
                 else if(a=="--label-as-reference")labelAsReference=true;
                 // v0.23.61-dev: android:debuggable is off unless asked for.
                 else if(a=="--debuggable")debuggable=true;
@@ -41911,6 +42056,7 @@ int main(int argc,char**argv){
                 fp.debuggable=debuggable;
                 fp.labelAsReference=labelAsReference;
                 fp.extraStrings=extraStrings;
+                ManifestCaps::resolve(capabilities, fp.manifestPermissions, fp.manifestQueryIntents);
                 fp.hasIcon=!iconPath.empty();
                 if(fp.hasIcon) fp.iconSha256=sha256Hex(iconBytes);
                 if(apkFastPathInputsReady(fp)) apkFingerprint=apkFastPathFingerprint(fp);
@@ -41926,7 +42072,7 @@ int main(int argc,char**argv){
                     return 0;
                 }
             }
-            int r=buildApk(output,package,libname,abi,so,minSdk,targetSdk,label,verCode,verName,extraStrings,key,selfVerify,labelAsReference,debuggable,pageSize,iconBytes,strip,verboseApk);
+            int r=buildApk(output,package,libname,abi,so,minSdk,targetSdk,label,verCode,verName,extraStrings,key,selfVerify,labelAsReference,debuggable,pageSize,iconBytes,strip,verboseApk,capabilities);
             if(r==0){
                 if(!apkFingerprint.empty()) apkFastPathRecord(apkSidecarPath,output,apkFingerprint);
                 std::cout<<"Aster v"<<kVersion<<": built APK (NativeActivity, v1+v2+v3 triple-signed, "
