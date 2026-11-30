@@ -978,7 +978,18 @@ struct ParamSig { bool isFunc=false; FuncSig sig; };
 // signature, which is the whole point of writing the type down.
 struct StructField { std::string name; Ty ty; uint32_t offset = 0; uint32_t len = 0; std::vector<uint32_t> dims;
                      FuncSig funcSig; bool isFunc = false; bool isString = false;
-                     int cnVisibility = 0; int cnOwnerClassId = -1; std::string cnSourceFile = {}; };
+                     int cnVisibility = 0; int cnOwnerClassId = -1; std::string cnSourceFile = {};
+                     // v0.23.82-dev [fc]: the signature of the fn value this
+                     // field's function returns, when it returns one — beside
+                     // the field's own call signature, exactly as a Function
+                     // carries returnFuncSig beside its own. A vtable slot
+                     // field (cn lowering) or a classic fn field whose type
+                     // is `fn(…): <fn>` fills it; a FieldCall through the
+                     // field is then checked for what it returns.
+                     // The default initializer keeps the existing
+                     // aggregate initializers warning-free under
+                     // -Werror=missing-field-initializers.
+                     bool returnIsFunc = false; FuncSig returnFuncSig{}; };
 struct StructDef {
     std::string name;
     std::vector<StructField> fields;
@@ -1052,7 +1063,13 @@ static const char* enumNameOf(int sid) { return enumOf(sid).name.c_str(); }
 // carry is a *function* signature, which rides beside one in a parallel record
 // (as it does beside a ptr binding), so an alias to `fn(...) -> ...` keeps the
 // signature here and hands it back at every use.
-struct TypeAlias { Ty ty=Ty::I32; bool isFunc=false; FuncSig sig; };
+struct TypeAlias { Ty ty=Ty::I32; bool isFunc=false; FuncSig sig;
+                     // v0.23.82-dev [fc]: the signature of the fn value a
+                     // function of this type returns, when it returns one —
+                     // beside the alias's own signature, so a struct field
+                     // spelled through the alias carries the same return
+                     // signature a directly spelled one does.
+                     bool returnIsFunc=false; FuncSig returnFuncSig{}; };
 static std::map<std::string,TypeAlias> g_typeAlias;
 // The type an alias name stands for, or null when the name is not one.
 static const TypeAlias* typeAliasOf(const std::string& name){
@@ -1853,6 +1870,11 @@ class Parser {
                 if(const TypeAlias* ta=typeAliasOf(cur().s)){
                     out=ta->ty;
                     if(ta->isFunc){pendingFuncType=true;pendingFuncSig=ta->sig;}
+                    // v0.23.82-dev [fc]: the alias's return signature rides
+                    // with its own, so the two pending slots are always
+                    // written together — a reader of the return slot can
+                    // never see a value left over from an earlier type.
+                    pendingReturnFuncType=ta->returnIsFunc;pendingReturnFuncSig=ta->returnFuncSig;
                     ++p;return true;
                 }
                 return false;
@@ -1874,6 +1896,14 @@ class Parser {
             need(TK::RParen,"expected ')' after function parameter types");
             need(TK::Colon,"expected ':' in a function type");
             sig.ret=needType("<function return type>",/*allowVoid=*/true);
+                // v0.23.82-dev [fc]: the return type's own fn signature (if
+                // any) rides in pending right after its parse — needType
+                // resets pending first, so nothing stale survives from the
+                // parameters. Park it beside the outer signature before the
+                // outer overwrites pending: a struct field of this type
+                // carries both, so a call through the field can be checked
+                // for what it returns.
+                pendingReturnFuncType=pendingFuncType;pendingReturnFuncSig=pendingFuncSig;
                 out=Ty::Ptr; pendingFuncType=true; pendingFuncSig=std::move(sig);
                 return true;
             }
@@ -1914,7 +1944,10 @@ class Parser {
         // signature. parseType sets pendingFuncType only when it consumes a
         // fn(…):… spelling; everything else leaves it false, so a signature
         // cannot survive into an unrelated declaration.
+        // v0.23.82-dev [fc]: the return signature rides beside it, reset
+        // together, for the same reason.
         pendingFuncType=false;pendingFuncSig=FuncSig();
+        pendingReturnFuncType=false;pendingReturnFuncSig=FuncSig();
         Ty t=Ty::I32;
         if(!parseType(t))throw Error(std::string(what)+" at "+std::to_string(cur().line)+":"+std::to_string(cur().col));
         // v0.23.68-dev: `void` is a function-return type only. Every other
@@ -1949,6 +1982,11 @@ class Parser {
     // flag is cleared at the next needType, so it never leaks past a single
     // type). pendingFuncType is reset at the top of needType itself.
     bool pendingFuncType=false; FuncSig pendingFuncSig;
+    // v0.23.82-dev [fc]: the fn signature of a fn type's *return* type,
+    // parked beside pendingFuncSig by the fn branch / alias branch and read
+    // only by the struct-field capture. The two slots are always written
+    // together and reset together, so the return slot is fresh at any read.
+    bool pendingReturnFuncType=false; FuncSig pendingReturnFuncSig;
     // ---------------------------------------------------------------- @embed
     //
     // @embed("path") is the address of a file's bytes and @embed_len("path") is
@@ -2751,7 +2789,7 @@ class Parser {
         Stmt s(Stmt::Let);s.name=id.s;s.line=id.line;s.col=id.col;s.ty=ty;s.isPtr=(ty==Ty::Ptr);s.isBool=(ty==Ty::Bool);s.isConst=isConst;
         // v0.23.37-dev: a fn-pointer let keeps its signature beside the ptr
         // storage type, for Sema/codegen to read at the call site.
-        if(pendingFuncType){s.funcSig=pendingFuncSig;s.isFunc=true;pendingFuncType=false;pendingFuncSig=FuncSig();}
+        if(pendingFuncType){s.funcSig=pendingFuncSig;s.isFunc=true;pendingFuncType=false;pendingFuncSig=FuncSig();pendingReturnFuncType=false;pendingReturnFuncSig=FuncSig();}
         // v0.23.28-dev: a local array extension, open to every element type.
         // It used to be gated on the type being an integer one, so `bool[4]`,
         // `Point[4]` and a local `ptr[4]` were not declarations Aster could
@@ -3376,7 +3414,8 @@ class Parser {
                 // declaration like a global or a parameter, and it carries its
                 // signature the same way those two do.
                 bool fieldIsFunc=false; FuncSig fieldFuncSig;
-                if(pendingFuncType){fieldIsFunc=true;fieldFuncSig=pendingFuncSig;pendingFuncType=false;pendingFuncSig=FuncSig();}
+                bool fieldReturnIsFunc=false; FuncSig fieldReturnFuncSig;
+                if(pendingFuncType){fieldIsFunc=true;fieldFuncSig=pendingFuncSig;fieldReturnIsFunc=pendingReturnFuncType;fieldReturnFuncSig=pendingReturnFuncSig;pendingFuncType=false;pendingFuncSig=FuncSig();pendingReturnFuncType=false;pendingReturnFuncSig=FuncSig();}
                 if(tyIsStruct(fty)&&fty.sid==sid)throw Error(loc(id.line,id.col,kind+" "+id.s+" cannot contain itself"));
                 // v0.23.29-dev: a field may be a fixed-length array (`xs: T[N]`).
                 // Any element type is allowed (scalar, bool, struct or ptr) —
@@ -3403,6 +3442,12 @@ class Parser {
                 }
                 for(const auto& old:s.fields)if(old.name==fn.s)throw Error(loc(fn.line,fn.col,"duplicate field in "+kind+" "+id.s+": "+fn.s));
                 s.fields.push_back({fn.s,fty,0,flen,std::move(dims),std::move(fieldFuncSig),fieldIsFunc});
+                // v0.23.82-dev [fc]: the field's return signature (set above
+                // from the pending return slot) rides beside its own call
+                // signature, so a FieldCall through the field can be checked
+                // for what it returns.
+                s.fields.back().returnIsFunc=fieldReturnIsFunc;
+                s.fields.back().returnFuncSig=std::move(fieldReturnFuncSig);
             } while(eat(TK::Comma));
         }
         need(TK::RBrace,"expected '}' after struct fields");
@@ -3479,6 +3524,7 @@ class Parser {
         for(const auto& f:functions)if(f.name==id.s)throw Error(loc(id.line,id.col,"type alias conflicts with a function: "+id.s));
         need(TK::Eq,"expected '=' in a type alias declaration");
         pendingFuncType=false;pendingFuncSig=FuncSig();
+        pendingReturnFuncType=false;pendingReturnFuncSig=FuncSig();
         Ty t=Ty::I32;
         if(!parseType(t))
             throw Error(loc(id.line,id.col,"expected a type after '=' in the declaration of type alias "+id.s));
@@ -3489,7 +3535,7 @@ class Parser {
         if(t.k==Ty::Void)
             throw Error(loc(id.line,id.col,"a type alias cannot be void: "+id.s));
         TypeAlias a;a.ty=t;
-        if(pendingFuncType){a.isFunc=true;a.sig=pendingFuncSig;pendingFuncType=false;pendingFuncSig=FuncSig();}
+        if(pendingFuncType){a.isFunc=true;a.sig=pendingFuncSig;a.returnIsFunc=pendingReturnFuncType;a.returnFuncSig=pendingReturnFuncSig;pendingFuncType=false;pendingFuncSig=FuncSig();pendingReturnFuncType=false;pendingReturnFuncSig=FuncSig();}
         need(TK::Semi,"expected ';' after a type alias declaration");
         g_typeAlias[id.s]=std::move(a);
     }
@@ -3564,7 +3610,7 @@ class Parser {
         // storage type. Capture it up front; the scalar branch below (a
         // fn-pointer is a ptr scalar) seeds its Global from here.
         bool isFuncType=false; FuncSig funcTypeSig;
-        if(pendingFuncType){isFuncType=true;funcTypeSig=pendingFuncSig;pendingFuncType=false;pendingFuncSig=FuncSig();}
+        if(pendingFuncType){isFuncType=true;funcTypeSig=pendingFuncSig;pendingFuncType=false;pendingFuncSig=FuncSig();pendingReturnFuncType=false;pendingReturnFuncSig=FuncSig();}
         if(ty==Ty::Bool){
             // Bool globals are stored as a 4-byte i32 (0/1) and accept only a
             // constant initializer — non-constant bool initializers would need
@@ -3952,7 +3998,7 @@ public:
                 // v0.23.37-dev: a fn-pointer parameter keeps its signature
                 // beside the ptr storage type, so a call through it can be
                 // checked and staged by the signature.
-                if(pendingFuncType){f.paramFuncSig.push_back(pendingFuncSig);f.paramIsFunc.push_back(true);pendingFuncType=false;pendingFuncSig=FuncSig();}
+                if(pendingFuncType){f.paramFuncSig.push_back(pendingFuncSig);f.paramIsFunc.push_back(true);pendingFuncType=false;pendingFuncSig=FuncSig();pendingReturnFuncType=false;pendingReturnFuncSig=FuncSig();}
                 else{f.paramFuncSig.push_back(FuncSig());f.paramIsFunc.push_back(false);}
                 f.paramPtr.push_back(pty.k==Ty::Ptr);f.paramBool.push_back(pty==Ty::Bool);
                 f.paramDims.push_back(pd);
@@ -3968,7 +4014,7 @@ public:
             // does beside a ptr parameter. That is what lets `return inc;`
             // inside `fn get() : fn(i32) : i32` be checked, and what tells
             // a `let f: fn(i32) : i32 = get();` what it is holding.
-            if(pendingFuncType){f.returnFuncSig=pendingFuncSig;f.returnIsFunc=true;pendingFuncType=false;pendingFuncSig=FuncSig();}
+            if(pendingFuncType){f.returnFuncSig=pendingFuncSig;f.returnIsFunc=true;pendingFuncType=false;pendingFuncSig=FuncSig();pendingReturnFuncType=false;pendingReturnFuncSig=FuncSig();}
             // v0.23.34-dev: a function cannot return an array. C refuses it
             // for the reason Aster has to: a return value travels in the
             // registers one value fits in, and an array is not one value. The
@@ -8874,6 +8920,32 @@ struct Sema {
                 while((pe->k==Expr::Add||pe->k==Expr::Sub)&&pe->a)pe=pe->a.get();
                 FuncSig tsig;
                 if(pointeeSigOfExpr(*pe,tsig)){out=tsig;return true;}
+                return false;
+            }
+            case Expr::FieldCall: {
+                // v0.23.82-dev [fc]: a call through a vtable slot (a class
+                // or interface method) or through a fn-pointer struct field
+                // returns the callee's declared return value; when that
+                // value is itself a function pointer, its signature rides
+                // beside the slot field (the [r1c] pattern, applied to
+                // vtable fields in cn lowering and to struct fields in the
+                // classic parser). The slot field is found exactly as
+                // Codegen's fieldSigOf finds it, so the check and the call
+                // cannot disagree about which method a FieldCall reads. A
+                // call through a global fn array element has no field to
+                // read one from and is left alone.
+                const Expr& target=*e.a;
+                const StructField* f=nullptr;
+                if(target.k==Expr::Index){
+                    if(target.a&&target.a->k==Expr::Field){
+                        const Ty base=typeOf(*target.a->a);
+                        f=structFieldOf(base,target.a->name);
+                    }
+                }else if(target.k==Expr::Field){
+                    const Ty base=typeOf(*target.a);
+                    f=structFieldOf(base,target.name);
+                }
+                if(f&&f->returnIsFunc){out=f->returnFuncSig;return true;}
                 return false;
             }
             default: return false;
@@ -27596,7 +27668,7 @@ static void cnClearRegistryEntryTables() {
 // freshly computed key matches (restore hit) and only re-derives the one
 // field the blob cannot carry (see below).
 //
-// Format ("ARSG"): magic 4 bytes, u32 format version (= 1), u32 string
+// Format ("ARSG"): magic 4 bytes, u32 format version (= 3), u32 string
 // table count, the interned strings (u32 length + bytes each), then the
 // body (26 sections in fixed order, each a u32 count + entries; every
 // string in the body is a u32 index into the table), then a u64 FNV-1a
@@ -27803,7 +27875,13 @@ struct CnRegistryWriter {
             out.push_back(static_cast<char>((v >> 16) & 0xFF));
             out.push_back(static_cast<char>((v >> 24) & 0xFF));
         };
-        put32(2);  // format version
+        // v0.23.82-dev [fc]: format version 3 — the structs section now
+        // carries each field's return signature (returnIsFunc +
+        // returnFuncSig) and the typeAlias section each alias's, so a
+        // daemon-front restore keeps what the [fc] check reads. A v2 blob
+        // is refused here and rebuilt through the recovery path, exactly
+        // as v1 was refused when [r1c] bumped the version to 2.
+        put32(3);  // format version
         put32(static_cast<uint32_t>(table.size()));
         for (const auto& s : table) {
             put32(static_cast<uint32_t>(s.size()));
@@ -27846,6 +27924,10 @@ static std::string cnRegistrySerialize() {
             w.putI32(f.cnVisibility);
             w.putI32(f.cnOwnerClassId);
             w.putStr(f.cnSourceFile);
+            // v0.23.82-dev [fc]: the field's return signature, beside its
+            // own call signature.
+            w.putBool(f.returnIsFunc);
+            w.putFuncSig(f.returnFuncSig);
         }
     }
     w.putU32(static_cast<uint32_t>(g_structIndex.size()));
@@ -27866,6 +27948,9 @@ static std::string cnRegistrySerialize() {
         w.putTy(e.second.ty);
         w.putBool(e.second.isFunc);
         w.putFuncSig(e.second.sig);
+        // v0.23.82-dev [fc]: the alias's return signature.
+        w.putBool(e.second.returnIsFunc);
+        w.putFuncSig(e.second.returnFuncSig);
     }
     w.putU32(static_cast<uint32_t>(g_cnReservedSourceNames.size()));
     for (const auto& s : g_cnReservedSourceNames) w.putStr(s);
@@ -28168,7 +28253,7 @@ static bool cnRegistryBlobHeaderOk(const std::string& blob) {
         (static_cast<uint32_t>(static_cast<unsigned char>(blob[5])) << 8) |
         (static_cast<uint32_t>(static_cast<unsigned char>(blob[6])) << 16) |
         (static_cast<uint32_t>(static_cast<unsigned char>(blob[7])) << 24);
-    if (version != 2) return false;
+    if (version != 3) return false;
     uint64_t stored = 0;
     const size_t n = blob.size();
     for (int i = 0; i < 8; ++i)
@@ -28259,6 +28344,8 @@ static bool cnRegistryDeserialize(const std::string& blob, const std::string& ke
             if (!r.getI32(f.cnVisibility)) return false;
             if (!r.getI32(f.cnOwnerClassId)) return false;
             if (!r.getStr(f.cnSourceFile)) return false;
+            if (!r.getBool(f.returnIsFunc)) return false;
+            if (!r.getFuncSig(f.returnFuncSig)) return false;
             s.fields.push_back(std::move(f));
         }
         structs.push_back(std::move(s));
@@ -28306,6 +28393,8 @@ static bool cnRegistryDeserialize(const std::string& blob, const std::string& ke
         if (!r.getTy(a.ty)) return false;
         if (!r.getBool(a.isFunc)) return false;
         if (!r.getFuncSig(a.sig)) return false;
+        if (!r.getBool(a.returnIsFunc)) return false;
+        if (!r.getFuncSig(a.returnFuncSig)) return false;
         typeAlias.emplace(std::move(k), std::move(a));
     }
     if (!readCount()) return false;
@@ -28650,6 +28739,14 @@ static void cnBuildRegistryVtableTables(const aster_cn::Program& program) {
             field.ty = Ty::Ptr;
             field.isFunc = true;
             field.funcSig.ret = method.returnType;
+            // v0.23.82-dev [fc]: the signature of the fn value this method
+            // returns, when it returns one — beside the slot field's own
+            // call signature, so a FieldCall through the slot can be
+            // checked for what it returns. `method` points at the
+            // g_cnClassMethods record, where [r1c] #3 already filled it;
+            // the winning override (if any) is the one consulted here.
+            field.returnIsFunc = method.returnIsFunc;
+            field.returnFuncSig = method.returnFuncSig;
             field.funcSig.params.push_back(Ty::Ptr);
             field.funcSig.params.insert(field.funcSig.params.end(),
                                         method.parameterTypes.begin(), method.parameterTypes.end());
@@ -28694,6 +28791,14 @@ static void cnBuildRegistryVtableTables(const aster_cn::Program& program) {
                 field.ty = Ty::Ptr;
                 field.isFunc = true;
                 field.funcSig.ret = required->second.returnType;
+                // v0.23.82-dev [fc]: the signature of the fn value this
+                // interface method returns, when it returns one — beside
+                // the slot field's own call signature. `required->second`
+                // is the g_cnInterfaceMethods record, where [r1c] #2
+                // already filled it; interface inheritance copies whole
+                // tables, so an inherited method's record rides along.
+                field.returnIsFunc = required->second.returnIsFunc;
+                field.returnFuncSig = required->second.returnFuncSig;
                 field.funcSig.params.push_back(Ty::Ptr);
                 field.funcSig.params.insert(field.funcSig.params.end(),
                                             required->second.parameterTypes.begin(),
