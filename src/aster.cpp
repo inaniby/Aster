@@ -10025,6 +10025,16 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                     // covers every spelling that writes a whole binding.
                     if(b->isConst)throw Error(loc(s.line,s.col,"cannot assign to a const: "+s.name));
                     if(b->len)throw Error(loc(s.line,s.col,"cannot assign to an array as a whole: "+s.name));
+                    // v0.23.82-dev [y1]/[y2]: a hand-written assignment to a
+                    // fn-pointer variable is checked by signature, the same
+                    // check a `let` initializer gets in Sema (v0.23.38-dev).
+                    // The slot's signature comes from its Binding (a local
+                    // or parameter) or globalFuncSig (a global); a bare ptr
+                    // has none and keeps the legacy untyped behaviour. A
+                    // value with no known signature (the null constant, a
+                    // closure literal) is unchecked, as at `let`.
+                    if(const FuncSig* sig=funcSigOf(s.name))
+                        checkPtrSig(sig,*s.expr,"type mismatch assigning variable: "+s.name);
                     if(tyIsStruct(b->ty)||tyIsStruct(actual))
                         checkValue(b->ty,*s.expr,actual,"type mismatch assigning variable: "+s.name);
                     else if(b->ty==Ty::Bool){
@@ -10071,6 +10081,14 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                     // v0.23.67-dev: the same refusal for a file-scope const.
                     if(constGlobals.count(s.name))throw Error(loc(s.line,s.col,"cannot assign to a const: "+s.name));
                     if(arrayGlobals.count(s.name))throw Error(loc(s.line,s.col,"cannot assign to an array as a whole: "+s.name));
+                    // v0.23.82-dev [y1]/[y2]: same signature check as the
+                    // local branch above; funcSigOf falls through to
+                    // globalFuncSig here, since find() walks only the local
+                    // scopes. (The synthetic initializers' Assigns pass
+                    // through this branch too, but a mismatched one already
+                    // throws in the construction loop before sema.check(init).)
+                    if(const FuncSig* sig=funcSigOf(s.name))
+                        checkPtrSig(sig,*s.expr,"type mismatch assigning variable: "+s.name);
                     const Ty want=globalTypes.count(s.name)?globalTypes.at(s.name):Ty::I32;
                     if(tyIsStruct(want)||tyIsStruct(actual))
                         checkValue(want,*s.expr,actual,"type mismatch assigning variable: "+s.name);
