@@ -18616,6 +18616,24 @@ static std::string cnCanonicalFieldName(Ty base, const std::string& fieldName) {
         if (fieldName == "data") return "数据";
         if (fieldName == "len") return "长度";
     }
+    // The four stdlib containers (plus AsterStringView) spell their fields in
+    // English, but accept the Chinese spellings from §2.1 (a): the mirror
+    // image of the string_view branch above, mapping Chinese back to the
+    // English canonical name the field table holds. Literal-first: a field
+    // spelled that way in the struct itself wins, so a user struct that
+    // happens to declare a field named 数据 is untouched.
+    if (tyIsStruct(base) || tyIsPtrToStruct(base)) {
+        const std::string& baseName = structOf(base.sid).name;
+        if (baseName == "Vec32" || baseName == "Buf" || baseName == "VecPtr" ||
+            baseName == "Map" || baseName == "AsterStringView") {
+            if (structFieldOf(base, fieldName)) return fieldName;
+            if (fieldName == "数据") return "data";
+            if (fieldName == "长度") return "len";
+            if (fieldName == "数量") return "count";
+            if (fieldName == "容量") return "cap";
+            if (fieldName == "条目") return "ents";
+        }
+    }
     return fieldName;
 }
 
