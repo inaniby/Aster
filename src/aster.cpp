@@ -9921,7 +9921,14 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                         if(!initializerFits(s.ty,*s.expr,v))
                             throw Error(loc(s.line,s.col,"local array initializer does not fit in "+tyNameFull(s.ty)+": "+s.name+" ("+std::to_string(v)+")"));
                     }
-                    scopes.back()[s.name]=Binding{Ty::Ptr,s.dims[0],s.ty,s.dims,{},false,s.isConst,{}};   // name decays to the frame address
+                    // v0.23.82-dev [a1]: an array of fn-pointers keeps its
+                    // element signature on the Binding, the same way a scalar
+                    // fn let does — the Stmt already carries it in both
+                    // pipelines (the classic parser captures pendingFuncType
+                    // before the `[`, the bilingual lowering fills it in with
+                    // the alias fallback), so dropping it here left Sema with
+                    // no signature to check an element store against.
+                    scopes.back()[s.name]=Binding{Ty::Ptr,s.dims[0],s.ty,s.dims,s.funcSig,s.isFunc,s.isConst,{}};   // name decays to the frame address
                 } else {
                     // v0.23.29-dev: a struct local declared without an
                     // initializer — the only shape a struct that contains an
@@ -10179,9 +10186,25 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                 // rule covers a `let`, an assignment and a `return`.
                 checkValue(elem,*s.expr,actual,"type mismatch assigning array element of '"+s.name+"'",false);
                 if (elem==Ty::Ptr) {
-                    auto functionArray = globalFuncSig.find(s.name);
-                    if (functionArray != globalFuncSig.end())
-                        checkPtrSig(&functionArray->second, *s.expr,
+                    // v0.23.82-dev [a1]: the element signature of a local fn
+                    // array lives on its Binding (stored by the Let array
+                    // branch); a global fn array lives in globalFuncSig; a
+                    // static local's storage lives under its mangled global
+                    // name. funcSigOf answers the first two; the static
+                    // fallback follows Binding.staticGlobal. The fallback
+                    // stays here, not in funcSigOf, so the Assign branches
+                    // ([y1]/[y2]) do not silently start checking static
+                    // fn-pointer scalars as well.
+                    const FuncSig* sig=funcSigOf(s.name);
+                    if(!sig){
+                        if(const Binding* b=find(s.name)){
+                            if(!b->staticGlobal.empty()){
+                                auto it=globalFuncSig.find(b->staticGlobal);
+                                if(it!=globalFuncSig.end())sig=&it->second;
+                            }
+                        }
+                    }
+                    if(sig)checkPtrSig(sig,*s.expr,
                                     "type mismatch assigning function pointer array element '" + s.name + "'");
                 }
                 return;
