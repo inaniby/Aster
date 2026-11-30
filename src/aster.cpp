@@ -19072,6 +19072,63 @@ static Ty cnClosureType(const std::vector<Ty>& parameters, Ty returnType,
     return Ty::ofStruct(sid);
 }
 
+// Tail 1 (closure-field assignment + call), form (i'): rebuild the
+// closure tables from g_structs at the start of every per-TU back.
+// The front mints closure types for struct/class field types, and the
+// back used to clear the tables here, so a literal re-minted the same
+// signature under a new sid (_type_1) and both the assignment check
+// (checkValue, strict sid compare) and the call path
+// (cnClosureValueType requires the sid in the table) failed. A plain
+// "don't clear" would be unsafe: entry clears wipe g_structs without
+// touching these tables, and a deserialize replaces g_structs, so a
+// stale entry could hand a literal a sid that now names a different
+// struct (or nothing at all) -- and the front itself consults the
+// tables (cnBackendType -> cnClosureType), so the staleness is not
+// confined to the back. Rebuilding from g_structs -- the authoritative
+// per-program struct registry at back start -- keeps the tables in
+// sync with g_structs on every path: cold builds, fork workers
+// inheriting the front, --jobs 1 serial TUs, daemon front hits (the
+// registry blob carries g_structs but not the closure tables), aster
+// test programs, and the R6 fallback. This is still "clear + rebuild
+// per TU" as the registry-sharing decision requires for these tables
+// (their back-minted entries vary per TU); only the front-minted
+// entries -- program-pure, identical in every TU's front -- survive
+// into the back, which is what makes a field and a literal of one
+// signature share one sid. Type names/sids never reach the .o bytes,
+// so cross-TU reuse in the serial path cannot change them.
+static void cnRebuildClosureTables() {
+    g_cnClosureTypes.clear();
+    g_cnClosureTypesBySignature.clear();
+    g_cnNextClosureType = 0;
+    static const char* prefix = "__aster_cn_closure_type_";
+    const size_t prefixLen = std::strlen(prefix);
+    for (int sid = 0; sid < static_cast<int>(g_structs.size()); ++sid) {
+        const StructDef& definition = g_structs[static_cast<size_t>(sid)];
+        if (definition.name.compare(0, prefixLen, prefix) != 0) continue;
+        if (definition.fields.size() != 2 || definition.fields[0].name != "__code" ||
+            definition.fields[1].name != "__env" || !definition.fields[0].isFunc) continue;
+        const FuncSig& code = definition.fields[0].funcSig;
+        if (code.params.empty()) continue;
+        std::vector<Ty> parameters(code.params.begin() + 1, code.params.end());
+        CnClosureTypeInfo info;
+        info.sid = sid;
+        info.parameters = parameters;
+        info.returnType = code.ret;
+        info.codeSignature = code;
+        g_cnClosureTypes.emplace(sid, std::move(info));
+        g_cnClosureTypesBySignature.emplace(
+            cnClosureSignatureKey(parameters, code.ret), sid);
+        unsigned long number = 0;
+        bool numeric = true;
+        for (size_t i = prefixLen; i < definition.name.size(); ++i) {
+            if (definition.name[i] < '0' || definition.name[i] > '9') { numeric = false; break; }
+            number = number * 10 + static_cast<unsigned long>(definition.name[i] - '0');
+        }
+        if (numeric && number + 1 > g_cnNextClosureType)
+            g_cnNextClosureType = number + 1;
+    }
+}
+
 static std::string cnTrimTypeName(const std::string& name) {
     const size_t first = name.find_first_not_of(" \t\r\n");
     if (first == std::string::npos) return {};
@@ -28707,8 +28764,10 @@ static void cnBuildRegistryFront(const aster_cn::Program& program,
 // table the front must restore: thunk signatures are re-inserted
 // identically every TU (same key, same value), and the vtable structs
 // were built once by the front's table pass. The closure tables are
-// cleared in the preamble: nothing in the front reads them, and they
-// are per-TU by design (excluded from sharing).
+// rebuilt from g_structs in the preamble (cnRebuildClosureTables):
+// the front-minted field types must survive into the back, and a plain
+// "don't clear" would leave stale entries whenever g_structs was
+// wiped or replaced (entry clears, deserialize).
 template <typename OwnsSource>
 static void cnBuildRegistryBack(const aster_cn::Program& program,
                                 std::vector<Global>& globals,
@@ -28718,14 +28777,12 @@ static void cnBuildRegistryBack(const aster_cn::Program& program,
                                 std::map<std::string, CnBinding>& globalBindings,
                                 CnStringPool& stringPool,
                                 const OwnsSource& cnOwnsSource) {
-    // Registry-sharing step 2 (full): per-TU preamble. Only the
-    // closure tables are cleared here now: the class/interface
-    // tables moved to the front (their clears moved with them),
-    // and the back writes no shared table that needs undoing --
-    // thunk signatures are re-inserted identically every TU.
-    g_cnClosureTypes.clear();
-    g_cnClosureTypesBySignature.clear();
-    g_cnNextClosureType = 0;
+    // Registry-sharing step 2 (full): per-TU preamble. The closure
+    // tables are rebuilt from g_structs here (see cnRebuildClosureTables):
+    // the class/interface tables moved to the front (their clears moved
+    // with them), and the back writes no shared table that needs
+    // undoing -- thunk signatures are re-inserted identically every TU.
+    cnRebuildClosureTables();
     // Every class object carries one pointer to the table for its most-derived
     // class.  Table entries use a raw receiver pointer, so one thunk per class
     // and method can cast that pointer to the implementation owner and make the
