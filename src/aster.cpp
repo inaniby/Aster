@@ -8773,7 +8773,18 @@ struct Sema {
     // local or parameter carries its own signature in its Binding; a global's
     // lives in globalFuncSig, since find() walks only the local scopes.
     const FuncSig* funcSigOf(const std::string& n) const {
-        if(const Binding* b=find(n)){ if(b->isFunc) return &b->funcSig; }
+        if(const Binding* b=find(n)){
+            if(b->isFunc) return &b->funcSig;
+            // v0.23.82-dev [s2]: a `static` local's signature lives under its
+            // mangled global name (the parser rewrote it before
+            // globalDeclaration); the Binding remembers that name in
+            // staticGlobal, so follow it into globalFuncSig. A non-fn static
+            // has no entry there and answers null, as before.
+            if(!b->staticGlobal.empty()){
+                auto it=globalFuncSig.find(b->staticGlobal);
+                if(it!=globalFuncSig.end())return &it->second;
+            }
+        }
         auto it=globalFuncSig.find(n);
         if(it!=globalFuncSig.end())return &it->second;
         return nullptr;
