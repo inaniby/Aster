@@ -8674,6 +8674,18 @@ struct Sema {
     // i32 for every subscript (which is what this pass used to do) is what
     // made `let x: i32 = i64arr[0]` look like a widening and `pts[0].f` look
     // like a field read off an i32.
+    // v0.23.82-dev [d1lit]: the flow-tracked signature of the fn slot a
+    // `ptr<ptr>` variable currently points at. A `Ty` cannot carry it (a
+    // small value struct, "not complete inside its own definition"), so it
+    // rides beside the storage type the same way `funcSig` does. Three
+    // states: unknown (nothing is known yet), known (one signature), and
+    // poisoned (a second assignment, or an escaped address, cleared it for
+    // good — the narrow (B) rule never sets a poisoned variable again, so a
+    // later store can only be unchecked, never mis-rejected). A global's
+    // track lives in `globalPointee` instead, keyed by name and reset by
+    // every check() — a local Binding cannot hold it, since find() walks
+    // only the local scopes.
+    struct PointeeTrack { FuncSig sig; bool known=false; bool poisoned=false; };
     struct Binding { Ty ty=Ty::I32; uint32_t len=0; Ty elem=Ty::I32; std::vector<uint32_t> dims;
         // v0.23.37-dev: a fn-pointer binding carries its signature beside the
         // storage type Ty::Ptr, so an indirect call can check arity/argument
@@ -8687,7 +8699,10 @@ struct Sema {
         // v0.23.77-dev: a `static` local. The binding answers the source name
         // while Sema runs; annotateExpr rewrites every reference to this symbol
         // before Codegen looks, and Codegen's global path does the rest.
-        std::string staticGlobal; };
+        std::string staticGlobal;
+        // v0.23.82-dev [d1lit]: the flow-tracked pointee signature (see
+        // PointeeTrack above). A fresh Binding starts unknown.
+        PointeeTrack pointee; };
     unsigned typeDepth=0;
     const std::map<std::string,size_t>& arities;
     const std::set<std::string>& globalNames;
@@ -8729,6 +8744,13 @@ struct Sema {
     std::string fn; bool retPtr=false,retBool=false; Ty retType=Ty::I32;
     bool retIsFunc=false; FuncSig retFuncSig;
     std::vector<std::map<std::string,Binding>> scopes;
+    // v0.23.82-dev [d1lit]: the flow-tracked pointee signature of every
+    // `ptr<ptr>` global, keyed by source name. Reset by every check(), so
+    // each function starts from unknown — a global's initializer runs in
+    // the synthetic `__aster_init`, not in any function body, and is
+    // deliberately not seeded from it. A local Binding answers first when
+    // a name is shadowed.
+    std::map<std::string,PointeeTrack> globalPointee;
     int loopDepth=0;
     // v0.23.49-dev: the labels of the loops currently open, innermost last,
     // pushed beside every loopDepth change. A `break outer;` finds its loop
@@ -8839,6 +8861,21 @@ struct Sema {
                 if(it!=returnFuncSig.end()){out=it->second;return true;}
                 return false;
             }
+            case Expr::Deref: {
+                // v0.23.82-dev [d1lit]: a dereference reads the slot the
+                // pointer points at, so the value carries the flow-tracked
+                // pointee signature of the base pointer — the same field
+                // DerefAssign checks. Pointer arithmetic keeps the base
+                // (`*(p + n)` reads through p), so walk down the left spine
+                // of Add/Sub first, exactly as DerefAssign does. This is
+                // what lets the Let branch check `let f: Cb = *p;` and the
+                // Assign/Return/call-argument checks see `*p` as a value.
+                const Expr* pe=e.a.get();
+                while((pe->k==Expr::Add||pe->k==Expr::Sub)&&pe->a)pe=pe->a.get();
+                FuncSig tsig;
+                if(pointeeSigOfExpr(*pe,tsig)){out=tsig;return true;}
+                return false;
+            }
             default: return false;
         }
     }
@@ -8870,6 +8907,117 @@ struct Sema {
         if(!funcSigOfExpr(e,from))return;
         if(!sigEqual(*toSig,from))
             throw Error(loc(e.line,e.col,what+": expected "+sigName(*toSig)+", got "+sigName(from)));
+    }
+    // v0.23.82-dev [d1lit]: the innermost Binding for a name, as find()
+    // does, plus the static-local fallback — annotateExpr rewrites a static
+    // reference to its mangled global name before the DerefAssign / R1
+    // lookups run, so a mangled name has to answer the Binding that carries
+    // it in staticGlobal (the same fallback funcSigOf uses, [s2]).
+    Binding* mutableBinding(const std::string& n){
+        for(auto it=scopes.rbegin();it!=scopes.rend();++it){
+            auto f=it->find(n);
+            if(f!=it->end())return &f->second;
+        }
+        for(auto it=scopes.rbegin();it!=scopes.rend();++it)
+            for(auto& kv:*it)
+                if(!kv.second.staticGlobal.empty()&&kv.second.staticGlobal==n)return &kv.second;
+        return nullptr;
+    }
+    // v0.23.82-dev [d1lit]: the flow-tracked signature of the fn slot the
+    // pointer variable n currently points at, or null when nothing is known
+    // (or the track was poisoned). A local Binding answers first, so a
+    // shadowing local wins over the global map; a static local answers
+    // under its mangled name.
+    const FuncSig* pointeeSigOfName(const std::string& n) const {
+        if(const Binding* b=find(n)){ if(b->pointee.known)return &b->pointee.sig; return nullptr; }
+        for(auto it=scopes.rbegin();it!=scopes.rend();++it)
+            for(const auto& kv:*it)
+                if(!kv.second.staticGlobal.empty()&&kv.second.staticGlobal==n){
+                    if(kv.second.pointee.known)return &kv.second.pointee.sig;
+                    return nullptr;
+                }
+        auto it=globalPointee.find(n);
+        if(it!=globalPointee.end()&&it->second.known)return &it->second.sig;
+        return nullptr;
+    }
+    // v0.23.82-dev [d1lit]: the flow-tracked signature of the fn slot an
+    // expression's base pointer points at. Only a Var base can carry
+    // tracking — a field, an array element, a call result and a
+    // multi-level deref all answer unknown here, as designed.
+    bool pointeeSigOfExpr(const Expr& e,FuncSig& out) const {
+        if(e.k==Expr::Var){
+            if(const FuncSig* s=pointeeSigOfName(e.name)){out=*s;return true;}
+        }
+        return false;
+    }
+    // v0.23.82-dev [d1lit]: the pointee track a store `target = rhs`
+    // leaves behind, under the narrow (B) rule. A poisoned track stays
+    // poisoned, and any re-assignment of a known track poisons it — no
+    // snapshots, no merging, no control-flow reasoning. Only an unknown
+    // track can be set, by R1: `&X` with a known signature sets it, a
+    // tracked pointer variable copies its track, anything else clears it.
+    PointeeTrack evalPointeeRhs(const PointeeTrack& cur,const Expr& rhs){
+        if(cur.poisoned)return cur;
+        if(cur.known){ PointeeTrack t; t.poisoned=true; return t; }
+        if(rhs.k==Expr::AddrOf&&rhs.a){
+            FuncSig sig;
+            if(funcSigOfExpr(*rhs.a,sig)){ PointeeTrack t; t.sig=sig; t.known=true; return t; }
+            return PointeeTrack{};
+        }
+        if(rhs.k==Expr::Var){
+            FuncSig sig;
+            if(pointeeSigOfExpr(rhs,sig)){ PointeeTrack t; t.sig=sig; t.known=true; return t; }
+            return PointeeTrack{};
+        }
+        return PointeeTrack{};
+    }
+    // v0.23.82-dev [d1lit] (R3): the address of the pointer variable n
+    // escaped, so its track is cleared and can never be set again in this
+    // function — whoever holds the address may rewrite the variable
+    // ([fp-call]/[fp-alias] are correct programs that do exactly that).
+    // Only a pointer variable is poisoned: a fn variable's own signature
+    // lives in funcSig, not in the track, and a scalar's address cannot
+    // smuggle a new pointer value into a slot.
+    void poisonPointee(const std::string& n){
+        if(Binding* b=mutableBinding(n)){
+            if(b->ty==Ty::Ptr&&!b->isFunc){ b->pointee.known=false; b->pointee.poisoned=true; }
+            return;
+        }
+        if(globalNames.count(n)){
+            auto gt=globalTypes.find(n);
+            if(gt!=globalTypes.end()&&gt->second==Ty::Ptr&&!globalFuncSig.count(n)){
+                PointeeTrack t; t.poisoned=true; globalPointee[n]=t;
+            }
+        }
+    }
+    // v0.23.82-dev [d1lit] (R3): walk one expression tree for AddrOf
+    // nodes and poison the pointer variable each one takes the address
+    // of. Called once per statement, before that statement's own checks,
+    // so the poison lands in textual order — a later statement never sees
+    // a track this statement's escape already invalidated.
+    void poisonTakenAddresses(const Expr& e){
+        if(e.k==Expr::AddrOf&&e.a&&e.a->k==Expr::Var)poisonPointee(e.a->name);
+        if(e.a)poisonTakenAddresses(*e.a);
+        if(e.b)poisonTakenAddresses(*e.b);
+        for(const auto& arg:e.args)if(arg)poisonTakenAddresses(*arg);
+    }
+    // v0.23.82-dev [d1lit] (R3): the statement's own expressions only —
+    // a nested body's statements get their own checkStmt call and their
+    // own scan, so scanning a body here would poison before the body runs
+    // in textual order. forInit/forStep are statements of their own and
+    // are scanned when checked; a switch's case values are constants.
+    void poisonTakenAddressesIn(const Stmt& s){
+        switch(s.k){
+            case Stmt::Let: case Stmt::Assign: case Stmt::Return: case Stmt::Expr:
+            case Stmt::If: case Stmt::While: case Stmt::DoWhile: case Stmt::For: case Stmt::Switch:
+                if(s.expr)poisonTakenAddresses(*s.expr);
+                break;
+            case Stmt::FieldAssign: case Stmt::IndexAssign: case Stmt::DerefAssign:
+                if(s.idx)poisonTakenAddresses(*s.idx);
+                if(s.expr)poisonTakenAddresses(*s.expr);
+                break;
+            default: break;
+        }
     }
     // The only bool literals are 0 and 1; there are no true/false keywords.
     static bool isBoolConstant(const Expr& e){
@@ -9885,6 +10033,11 @@ static bool semaTypeIsPlaceholder(const Expr& e){
             throw Error(loc(e.line,e.col,"condition must be a comparison, a bool expression, or an integer"));
     }
     void checkStmt(const Stmt& s){
+        // v0.23.82-dev [d1lit] (R3): an address taken in this statement
+        // poisons the pointer variable's track before the statement's own
+        // checks run — the escape is already in effect by the time any
+        // later statement could rely on the track.
+        poisonTakenAddressesIn(s);
         switch(s.k){
             // v0.23.77-dev: a static declaration's storage is already a global;
             // there is nothing to bind and nothing to check here.
@@ -9961,7 +10114,7 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                     // before the `[`, the bilingual lowering fills it in with
                     // the alias fallback), so dropping it here left Sema with
                     // no signature to check an element store against.
-                    scopes.back()[s.name]=Binding{Ty::Ptr,s.dims[0],s.ty,s.dims,s.funcSig,s.isFunc,s.isConst,{}};   // name decays to the frame address
+                    scopes.back()[s.name]=Binding{Ty::Ptr,s.dims[0],s.ty,s.dims,s.funcSig,s.isFunc,s.isConst,{},PointeeTrack{}};   // name decays to the frame address
                 } else {
                     // v0.23.29-dev: a struct local declared without an
                     // initializer — the only shape a struct that contains an
@@ -9970,7 +10123,7 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                     // there is no expression to type-check. Register the
                     // binding and move on. (Only a struct local may omit `=`;
                     // every other kind is required to have one by the parser.)
-                    if(!s.expr){scopes.back()[s.name]=Binding{s.ty,0,Ty::I32,{},FuncSig(),false,s.isConst,{}};return;}
+                    if(!s.expr){scopes.back()[s.name]=Binding{s.ty,0,Ty::I32,{},FuncSig(),false,s.isConst,{},PointeeTrack{}};return;}
                     const Ty actual=annotateExpr(*s.expr);
                     if(tyIsStruct(s.ty)||tyIsStruct(actual))
                         checkValue(s.ty,*s.expr,actual,"type mismatch initializing '"+s.name+"'");
@@ -10052,7 +10205,13 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                     // declared stride names, so Sema's `p[i]` and codegen's
                     // answer the same type (a u8 element compares unsigned in
                     // both passes, not signed in one and unsigned in the other).
-                    scopes.back()[s.name]=Binding{s.ty,0,tyIsPtrToElem(s.ty)?ptrElemType(s.ty):Ty::I32,{},s.funcSig,s.isFunc,s.isConst,{}};
+                    scopes.back()[s.name]=Binding{s.ty,0,tyIsPtrToElem(s.ty)?ptrElemType(s.ty):Ty::I32,{},s.funcSig,s.isFunc,s.isConst,{},PointeeTrack{}};
+                    // v0.23.82-dev [d1lit]: (B) R1 — the initializer's
+                    // pointee track rides on the fresh Binding: `&fn-var`
+                    // sets it, a tracked pointer copies it, anything else
+                    // leaves it unknown. A fresh Binding can never be
+                    // poisoned yet, so no poison rule applies here.
+                    scopes.back()[s.name].pointee=evalPointeeRhs(PointeeTrack{},*s.expr);
                 }
                 return;
             }
@@ -10117,6 +10276,13 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                         if(!semaTypeIsPlaceholder(*s.expr)&&!tyAssignable(b->ty,actual,*s.expr))
                             throw Error(loc(s.line,s.col,"type mismatch assigning variable: "+s.name+": expected "+tyNameFull(b->ty)+", got "+tyNameFull(actual)+" (write an explicit cast to truncate)"));
                     }
+                    // v0.23.82-dev [d1lit]: (B) R1 — a hand-written store
+                    // updates the track after every check above passed: a
+                    // known track is poisoned by any re-assignment, an
+                    // unknown one is set by R1. A refused store never
+                    // reaches here, so a throwing assignment leaves the
+                    // track untouched.
+                    if(Binding* mb=mutableBinding(s.name))mb->pointee=evalPointeeRhs(mb->pointee,*s.expr);
                 } else if(globalNames.count(s.name)){
                     // v0.23.67-dev: the same refusal for a file-scope const.
                     if(constGlobals.count(s.name))throw Error(loc(s.line,s.col,"cannot assign to a const: "+s.name));
@@ -10168,6 +10334,13 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                         if(!semaTypeIsPlaceholder(*s.expr)&&!tyAssignable(want,actual,*s.expr))
                             throw Error(loc(s.line,s.col,"type mismatch assigning variable: "+s.name+": expected "+tyNameFull(want)+", got "+tyNameFull(actual)+" (write an explicit cast to truncate)"));
                     }
+                    // v0.23.82-dev [d1lit]: (B) R1 for a global — the same
+                    // rule as the local branch, on the per-function map (a
+                    // global's track is reset by every check(), so a store
+                    // in one function never leaks into another's).
+                    auto git=globalPointee.find(s.name);
+                    PointeeTrack cur=git==globalPointee.end()?PointeeTrack{}:git->second;
+                    globalPointee[s.name]=evalPointeeRhs(cur,*s.expr);
                 } else throw Error(loc(s.line,s.col,"assignment to unknown variable: "+s.name));
                 return;
             }
@@ -10307,6 +10480,16 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                 FuncSig sig;
                 if(funcSigOfExpr(*pe,sig)&&tyIsPtrToElem(typeOf(*pe)))
                     checkPtrSig(&sig,*s.expr,"type mismatch assigning through a pointer");
+                // v0.23.82-dev [d1lit]: the same check for a `ptr<ptr>`
+                // slot, whose signature no declaration carries — the
+                // flow-tracked pointee signature of the base pointer
+                // (R1 sets it at let/Assign, R3 and any re-assignment
+                // clear it under (B)). Only a Var base can carry a track;
+                // a field, an element, a call result or a multi-level
+                // deref answers unknown here, as designed.
+                FuncSig tsig;
+                if(pointeeSigOfExpr(*pe,tsig))
+                    checkPtrSig(&tsig,*s.expr,"type mismatch assigning through a pointer");
                 return;
             }
             case Stmt::Return: {
@@ -10447,6 +10630,9 @@ static bool semaTypeIsPlaceholder(const Expr& e){
         // `return` exactly as a variable's is checked at its initializer.
         retIsFunc=f.returnIsFunc;retFuncSig=f.returnFuncSig;
         scopes.clear();loopDepth=0;loopNames.clear();
+        // v0.23.82-dev [d1lit]: a fresh function starts from unknown
+        // global tracks (see globalPointee).
+        globalPointee.clear();
         scopes.emplace_back();
         for(size_t i=0;i<f.params.size();++i){
             // v0.23.34-dev: an array parameter (`fn f(a: i64[4])`) is a strided
@@ -10463,7 +10649,7 @@ static bool semaTypeIsPlaceholder(const Expr& e){
             const std::vector<uint32_t>& pd = i<f.paramDims.size()?f.paramDims[i]:kEmptyDims;
             const uint32_t plen = pd.empty()?0:(uint32_t)dimsProduct(pd);
             scopes.back()[f.params[i]]=Binding{pty, plen, tyIsPtrToElem(pty)?ptrElemType(pty):Ty::I32, pd,
-                i<f.paramFuncSig.size()?f.paramFuncSig[i]:FuncSig(), i<f.paramIsFunc.size()&&f.paramIsFunc[i], false, {}};
+                i<f.paramFuncSig.size()?f.paramFuncSig[i]:FuncSig(), i<f.paramIsFunc.size()&&f.paramIsFunc[i], false, {}, PointeeTrack{}};
         }
         // v0.23.77-dev: a static local is a global the body refers to by its
         // source name. The binding answers that name while Sema runs;
