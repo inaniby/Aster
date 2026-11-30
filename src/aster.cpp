@@ -24423,8 +24423,22 @@ static std::vector<Stmt> cnStatementsToAster(const std::vector<aster_cn::Stateme
             // Parameters and globals already do this; locals did not, so a
             // call through one (`cb(user)`) had no determinable type.
             FuncSig localFuncSig;
-            if (cnFunctionTypeSignature(statement.typeName, localFuncSig,
-                                        statement.line, statement.column)) {
+            bool localIsFunc = cnFunctionTypeSignature(statement.typeName, localFuncSig,
+                                                       statement.line, statement.column);
+            if (!localIsFunc) {
+                // Alias-to-function type: the signature rides in the alias
+                // record (see the alias loop in cnRegisterStructures); a bare
+                // alias name does not parse as `fn(...)`. Apply it only when
+                // the backend resolved through the alias (a struct/enum of
+                // the same spelling wins, and then the types differ).
+                if (const TypeAlias* localAlias = typeAliasOf(statement.typeName)) {
+                    if (localAlias->isFunc && declaredType == localAlias->ty) {
+                        localIsFunc = true;
+                        localFuncSig = localAlias->sig;
+                    }
+                }
+            }
+            if (localIsFunc) {
                 converted.funcSig = localFuncSig;
                 converted.isFunc = true;
                 localBinding.isFunc = true;
@@ -28509,8 +28523,18 @@ static void cnBuildRegistryFront(const aster_cn::Program& program,
                 throw Error(loc(method.line, method.column,
                                 "void cannot be used as a method parameter type"));
             FuncSig parameterSignature;
-            const bool isFunc = cnFunctionTypeSignature(parameter.typeName, parameterSignature,
-                                                        method.line, method.column);
+            bool isFunc = cnFunctionTypeSignature(parameter.typeName, parameterSignature,
+                                                 method.line, method.column);
+            if (!isFunc) {
+                // Alias-to-function type: the signature rides in the alias
+                // record (see the alias loop in cnRegisterStructures).
+                if (const TypeAlias* parameterAlias = typeAliasOf(parameter.typeName)) {
+                    if (parameterAlias->isFunc && type == parameterAlias->ty) {
+                        isFunc = true;
+                        parameterSignature = parameterAlias->sig;
+                    }
+                }
+            }
             signature.parameterTypes.push_back(type);
             signature.parameterDims.push_back(std::move(parameterDims));
             signature.parameterFuncSigs.push_back(parameterSignature);
@@ -28575,9 +28599,19 @@ static void cnBuildRegistryFront(const aster_cn::Program& program,
                 info.parameterTypes.push_back(type);
                 info.parameterDims.push_back(std::move(parameterDims));
                 FuncSig parameterSignature;
-                const bool isFunc = cnFunctionTypeSignature(parameter.typeName,
-                                                            parameterSignature,
-                                                            method.line, method.column);
+                bool isFunc = cnFunctionTypeSignature(parameter.typeName,
+                                                      parameterSignature,
+                                                      method.line, method.column);
+                if (!isFunc) {
+                    // Alias-to-function type: the signature rides in the alias
+                    // record (see the alias loop in cnRegisterStructures).
+                    if (const TypeAlias* parameterAlias = typeAliasOf(parameter.typeName)) {
+                        if (parameterAlias->isFunc && type == parameterAlias->ty) {
+                            isFunc = true;
+                            parameterSignature = parameterAlias->sig;
+                        }
+                    }
+                }
                 info.parameterFuncSigs.push_back(parameterSignature);
                 info.parameterIsFunc.push_back(isFunc);
             }
@@ -28622,9 +28656,19 @@ static void cnBuildRegistryFront(const aster_cn::Program& program,
                 info.parameterNames.push_back(parameter.name);
                 info.parameterDims.push_back(std::move(parameterDims));
                 FuncSig parameterSignature;
-                const bool isFunc = cnFunctionTypeSignature(parameter.typeName,
-                                                            parameterSignature,
-                                                            method.line, method.column);
+                bool isFunc = cnFunctionTypeSignature(parameter.typeName,
+                                                      parameterSignature,
+                                                      method.line, method.column);
+                if (!isFunc) {
+                    // Alias-to-function type: the signature rides in the alias
+                    // record (see the alias loop in cnRegisterStructures).
+                    if (const TypeAlias* parameterAlias = typeAliasOf(parameter.typeName)) {
+                        if (parameterAlias->isFunc && type == parameterAlias->ty) {
+                            isFunc = true;
+                            parameterSignature = parameterAlias->sig;
+                        }
+                    }
+                }
                 info.parameterFuncSigs.push_back(parameterSignature);
                 info.parameterIsFunc.push_back(isFunc);
             }
@@ -29044,8 +29088,19 @@ static void cnBuildRegistryBack(const aster_cn::Program& program,
         }
         CnBinding globalBinding{type, arrayLength != 0, arrayLength};
         FuncSig globalSignature;
-        globalBinding.isFunc = cnFunctionTypeSignature(declaration.typeName, globalSignature,
-                                                       declaration.line, declaration.column);
+        bool globalIsFunc = cnFunctionTypeSignature(declaration.typeName, globalSignature,
+                                                    declaration.line, declaration.column);
+        if (!globalIsFunc) {
+            // Alias-to-function type: the signature rides in the alias
+            // record (see the alias loop in cnRegisterStructures).
+            if (const TypeAlias* globalAlias = typeAliasOf(declaration.typeName)) {
+                if (globalAlias->isFunc && type == globalAlias->ty) {
+                    globalIsFunc = true;
+                    globalSignature = globalAlias->sig;
+                }
+            }
+        }
+        globalBinding.isFunc = globalIsFunc;
         globalBinding.funcSig = globalSignature;
         globalBindings[declaration.name] = globalBinding;
     }
@@ -29415,9 +29470,19 @@ static std::vector<Function> cnProgramToAster(const aster_cn::Program& programIn
                 const bool isArray = !parameterDims.empty();
                 const Ty valueType = isArray ? ptrElemType(type) : type;
                 FuncSig parameterSignature;
-                const bool isFunc = cnFunctionTypeSignature(parameter.typeName,
-                                                            parameterSignature,
-                                                            method.line, method.column);
+                bool isFunc = cnFunctionTypeSignature(parameter.typeName,
+                                                      parameterSignature,
+                                                      method.line, method.column);
+                if (!isFunc) {
+                    // Alias-to-function type: the signature rides in the alias
+                    // record (see the alias loop in cnRegisterStructures).
+                    if (const TypeAlias* parameterAlias = typeAliasOf(parameter.typeName)) {
+                        if (parameterAlias->isFunc && type == parameterAlias->ty) {
+                            isFunc = true;
+                            parameterSignature = parameterAlias->sig;
+                        }
+                    }
+                }
                 CnBinding binding{valueType, isArray,
                                   isArray ? parameterDims.front() : 0};
                 binding.isFunc = isFunc;
@@ -29625,8 +29690,20 @@ static std::vector<Function> cnProgramToAster(const aster_cn::Program& programIn
         // `extern` declaration (its symbol takes part in the conflict
         // check below) and for an owned definition.
         FuncSig globalSignature;
-        const bool globalIsFunc = cnFunctionTypeSignature(declaration.typeName, globalSignature,
-                                                          declaration.line, declaration.column);
+        bool globalIsFunc = cnFunctionTypeSignature(declaration.typeName, globalSignature,
+                                                    declaration.line, declaration.column);
+        if (!globalIsFunc) {
+            // Alias-to-function type: the signature rides in the alias
+            // record (see the alias loop in cnRegisterStructures); without
+            // it Sema's checkPtrSig cannot see through the alias when this
+            // global is used as a value (see the seeding loop above).
+            if (const TypeAlias* globalAlias = typeAliasOf(declaration.typeName)) {
+                if (globalAlias->isFunc && type == globalAlias->ty) {
+                    globalIsFunc = true;
+                    globalSignature = globalAlias->sig;
+                }
+            }
+        }
         const std::string globalEmittedName =
             (cnOwnGlobal || declaration.isExternal)
                 ? cnMangleAbiSymbol(declaration.isExternal ? declaration.externalName
@@ -30040,8 +30117,18 @@ static std::vector<Function> cnProgramToAster(const aster_cn::Program& programIn
             const bool isArray = !parameterDims.empty();
             const Ty valueType = isArray ? ptrElemType(type) : type;
             FuncSig parameterSignature;
-            const bool isFunc = cnFunctionTypeSignature(parameter.typeName, parameterSignature,
-                                                        method.line, method.column);
+            bool isFunc = cnFunctionTypeSignature(parameter.typeName, parameterSignature,
+                                                  method.line, method.column);
+            if (!isFunc) {
+                // Alias-to-function type: the signature rides in the alias
+                // record (see the alias loop in cnRegisterStructures).
+                if (const TypeAlias* parameterAlias = typeAliasOf(parameter.typeName)) {
+                    if (parameterAlias->isFunc && type == parameterAlias->ty) {
+                        isFunc = true;
+                        parameterSignature = parameterAlias->sig;
+                    }
+                }
+            }
             CnBinding binding{valueType, isArray,
                               isArray ? parameterDims.front() : 0};
             binding.isFunc = isFunc;
@@ -31261,8 +31348,19 @@ static void cnAddExternalStubs(std::vector<Function>& functions, std::vector<Glo
             stub.ty = cnBackendType(globalDecl->typeName, globalDecl->line, globalDecl->column);
             stub.align = tyAlign(stub.ty);
             stub.isBool = stub.ty == Ty::Bool;
-            stub.isFunc = cnFunctionTypeSignature(globalDecl->typeName, stub.funcSig,
-                                                  globalDecl->line, globalDecl->column);
+            bool stubIsFunc = cnFunctionTypeSignature(globalDecl->typeName, stub.funcSig,
+                                                      globalDecl->line, globalDecl->column);
+            if (!stubIsFunc) {
+                // Alias-to-function type: the signature rides in the alias
+                // record (see the alias loop in cnRegisterStructures).
+                if (const TypeAlias* stubAlias = typeAliasOf(globalDecl->typeName)) {
+                    if (stubAlias->isFunc && stub.ty == stubAlias->ty) {
+                        stubIsFunc = true;
+                        stub.funcSig = stubAlias->sig;
+                    }
+                }
+            }
+            stub.isFunc = stubIsFunc;
             if (!globalDecl->arrayDimensions.empty()) {
                 Expr::LitSuffix suffix = Expr::LSNone;
                 const uint64_t length = cnIntegerValue(globalDecl->arrayDimensions.front(), suffix,
