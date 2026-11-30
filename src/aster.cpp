@@ -29144,7 +29144,12 @@ static void cnBuildRegistryFront(const aster_cn::Program& program,
                 }
             }
             if (actual.returnType != expected.returnType || !parametersMatch ||
-                !functionSignaturesMatch || actual.isStatic || actual.isConstructor ||
+                !functionSignaturesMatch ||
+                actual.returnIsFunc != expected.returnIsFunc ||
+                (actual.returnIsFunc &&
+                    (actual.returnFuncSig.ret != expected.returnFuncSig.ret ||
+                     actual.returnFuncSig.params != expected.returnFuncSig.params)) ||
+                actual.isStatic || actual.isConstructor ||
                 actual.visibility != 0)
                 throw Error(loc(declaration.line, declaration.column,
                                 "class method signature does not match interface '" +
@@ -29215,7 +29220,11 @@ static void cnBuildRegistryFront(const aster_cn::Program& program,
                     actual.parameterTypes != inherited->parameterTypes ||
                     actual.parameterDims != inherited->parameterDims ||
                     !functionSignaturesMatch ||
-                    actual.parameterIsFunc != inherited->parameterIsFunc)
+                    actual.parameterIsFunc != inherited->parameterIsFunc ||
+                    actual.returnIsFunc != inherited->returnIsFunc ||
+                    (actual.returnIsFunc &&
+                        (actual.returnFuncSig.ret != inherited->returnFuncSig.ret ||
+                         actual.returnFuncSig.params != inherited->returnFuncSig.params)))
                     throw Error(loc(method.line, method.column,
                                     "override signature does not match inherited method: " + method.name));
                 if ((inherited->visibility == 0 && actual.visibility != 0) ||
