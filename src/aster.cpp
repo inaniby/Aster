@@ -5021,16 +5021,24 @@ struct Codegen {
     // Sema's checkCall performs; gen repeats it because codegen emits what it
     // verified itself, never what another pass promised.
     bool indirectCallee(const std::string& name) const {
-        const int slot=lookup(name);
+        // v0.23.82-dev: a static local lives in a mangled global, so the
+        // source name must be resolved before the slot/global lookup — the
+        // same rename Assign/IndexAssign already go through (resolveName).
+        const std::string rn=resolveName(name);
+        const int slot=lookup(rn);
         if(slot>=0)return !localArrayLength.count(slot)&&slotType(slot)==Ty::Ptr;
-        return globals.count(name)&&!arrayGlobals.count(name)&&globalTypeOf(name)==Ty::Ptr;
+        return globals.count(rn)&&!arrayGlobals.count(rn)&&globalTypeOf(rn)==Ty::Ptr;
     }
     // v0.23.37-dev: the signature of a fn-pointer name, or null for a bare ptr
     // (which keeps the legacy untyped indirect-call behaviour). Mirrors Sema's
     // resolver: a local/parameter reads slotFuncSig by its frame slot; a global
     // reads globalFuncSig by name.
     const FuncSig* funcSigOf(const std::string& name) const {
-        const int slot=lookup(name);
+        // v0.23.82-dev: same static-local rename as indirectCallee — without
+        // it callType answers i32 for a static fn scalar and the TypedIR
+        // guard aborts any non-i32 use of the call (see [dc64]).
+        const std::string rn=resolveName(name);
+        const int slot=lookup(rn);
         if(slot>=0){
             auto it=slotIsFunc.find(slot);
             if(it!=slotIsFunc.end()&&it->second){
@@ -5039,7 +5047,7 @@ struct Codegen {
             }
             return nullptr;
         }
-        auto it=globalFuncSig.find(name);
+        auto it=globalFuncSig.find(rn);
         if(it!=globalFuncSig.end())return &it->second;
         return nullptr;
     }
@@ -6752,7 +6760,10 @@ struct Codegen {
     // this repeats the resolution, because codegen emits what it verified
     // itself — a check another pass made is a promise, not a fact.
     void emitCalleeAddr(int reg,const std::string& name){
-        const int slot=lookup(name);
+        // v0.23.82-dev: same static-local rename as indirectCallee — the
+        // value is loaded from the mangled global slot, not the source name.
+        const std::string rn=resolveName(name);
+        const int slot=lookup(rn);
         if(slot>=0){
             if(localArrayLength.count(slot))
                 throw Error("internal error: an indirect callee cannot be an array: "+name);
@@ -6761,8 +6772,8 @@ struct Codegen {
             emit(loadVarT(reg,slot,Ty::Ptr));       // LDR Xreg, [SP, #slot*8]
             return;
         }
-        if(globals.count(name)&&!arrayGlobals.count(name)&&globalTypeOf(name)==Ty::Ptr){
-            emitGlobalAddress(name);                // ADRP/ADD X16 (GOT slot when shared)
+        if(globals.count(rn)&&!arrayGlobals.count(rn)&&globalTypeOf(rn)==Ty::Ptr){
+            emitGlobalAddress(rn);                // ADRP/ADD X16 (GOT slot when shared)
             emit(loadGlobalT(reg,Ty::Ptr));         // LDR Xreg, [X16] — the pointer it holds,
                                                     // not the global's own address: a local
                                                     // loads its slot's value, and a global
