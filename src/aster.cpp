@@ -9889,6 +9889,16 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                         const Ty actual=annotateExpr(*s.expr);
                         if(actual.k!=Ty::Ptr&&!isNullConstant(*s.expr))
                             throw Error(loc(s.line,s.col,"array initializer type mismatch: expected ptr, got "+tyNameFull(actual)+": "+s.name));
+                        // v0.23.82-dev [a1init]: a broadcast initializer fills every element
+                        // with one value, so a fn-pointer array's initializer is checked by
+                        // signature, the same check a scalar `let` initializer gets in Sema
+                        // (v0.23.38-dev). The Stmt already carries the element signature in
+                        // both pipelines (the classic parser captures pendingFuncType before
+                        // the `[`, the bilingual lowering fills it in with the alias
+                        // fallback); a bare ptr array has none and keeps the legacy untyped
+                        // behaviour. A value with no known signature (the null constant, a
+                        // closure literal) is unchecked, as at `let`.
+                        if(s.isFunc)checkPtrSig(&s.funcSig,*s.expr,"array initializer type mismatch: "+s.name);
                     } else if(s.ty==Ty::Bool){
                         // `true`/`false`, or the 0/1 integer constant a bool
                         // slot has always accepted. constantInteger folds the
