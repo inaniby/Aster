@@ -10486,6 +10486,20 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
             // rejected while the same statement inside a function worked.
             if(g.ty!=Ty::Ptr&&g.initExpr&&exprYieldsPtr(*g.initExpr,pointerReturnFunctions,arrayGlobals))
                 throw Error("type mismatch initializing global '"+g.name+"': expected "+tyNameFull(g.ty)+", got ptr");
+            // v0.23.82-dev [x1]: a fn-pointer global is initialized by
+            // signature, not merely by "both sides are eight bytes of
+            // address" — the same check a `let` initializer gets in Sema
+            // (v0.23.38-dev). The synthetic initializer's Assign would
+            // otherwise sail through Sema's Assign case, which has no
+            // checkPtrSig call: `let g: fn(i32): i32 = inc2;` built and
+            // ran. Reuse Sema's helper here, at the one place that only
+            // ever sees global initializers, so a hand-written assignment
+            // to the same global keeps today's behaviour. A value with no
+            // known signature (the null constant, a closure literal) is
+            // unchecked, as at `let`.
+            if (g.isFunc && g.initExpr)
+                sema.checkPtrSig(&g.funcSig, *g.initExpr,
+                                 "type mismatch initializing global '"+g.name+"'");
             if (!g.runtimeInitStatements.empty()) {
                 for (auto& statement : g.runtimeInitStatements)
                     init.body.push_back(std::move(statement));
