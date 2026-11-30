@@ -18611,7 +18611,8 @@ static std::string cnInterfaceMethodFieldName(const std::string& method) {
     return "__aster_cn_method_" + cnMangleSymbolPart(method);
 }
 
-static std::string cnCanonicalFieldName(Ty base, const std::string& fieldName) {
+static std::string cnCanonicalFieldName(Ty base, const std::string& fieldName,
+                                       bool isEnglish = false) {
     if (cnIsStringView(base)) {
         if (fieldName == "data") return "数据";
         if (fieldName == "len") return "长度";
@@ -18626,6 +18627,10 @@ static std::string cnCanonicalFieldName(Ty base, const std::string& fieldName) {
         const std::string& baseName = structOf(base.sid).name;
         if (baseName == "Vec32" || baseName == "Buf" || baseName == "VecPtr" ||
             baseName == "Map" || baseName == "AsterStringView") {
+            // Language gate (§2.1 (a)): in an English file the Chinese
+            // spellings do not map — the field table holds English names,
+            // so the lookup below fails exactly as it did before 2447f95.
+            if (isEnglish) return fieldName;
             if (structFieldOf(base, fieldName)) return fieldName;
             if (fieldName == "数据") return "data";
             if (fieldName == "长度") return "len";
@@ -18944,6 +18949,12 @@ static std::string cnTrimTypeName(const std::string& name) {
 }
 
 struct CnLoweringContext;
+// Language gate (§2.1 (a)): true when the declaration being lowered lives
+// in an English file (looked up by canonical path in the context's table;
+// a missing table or a file the table does not list means Chinese, i.e.
+// the mapping stays on). Declared here — cnExpressionToAster is defined
+// before the struct — and defined after cnCanonicalPath, below.
+static bool cnSourceIsEnglish(const CnLoweringContext* context);
 static E cnClosureCapturedValue(const CnLoweringContext& context,
                                 const std::string& name,
                                 unsigned line, unsigned column);
@@ -19891,10 +19902,12 @@ static E cnExpressionToAster(const aster_cn::Expression& source,
         // a type the decl index never sees simply never resolves.
         if (tyIsStruct(baseType) || tyIsPtrToStruct(baseType))
             g_cnEmittedFieldAccesses.insert(structOf(baseType.sid).name + "." +
-                cnCanonicalFieldName(baseType, source.children[1].value));
+                cnCanonicalFieldName(baseType, source.children[1].value,
+                                     cnSourceIsEnglish(context)));
         result.reset(new Expr(Expr::Field));
         result->a = cnExpressionToAster(source.children[0], strings, context);
-        result->name = cnCanonicalFieldName(baseType, source.children[1].value);
+        result->name = cnCanonicalFieldName(baseType, source.children[1].value,
+                                            cnSourceIsEnglish(context));
     } else if (source.kind == "Conditional") {
         // P1-5: ternary `条件 ? 值1 : 值2` lowers to the mainline Cond
         // node (a = condition, b = then-arm, args[0] = else-arm), so the
@@ -19948,6 +19961,11 @@ struct CnLoweringContext {
     Ty returnType = Ty::Void;
     int currentClassId = -1;
     std::string sourceFile;
+    // Language gate (§2.1 (a)): per-file resolved languages for this
+    // lowering run (driver table, completed by the resolve funnel with
+    // merged file-import/package files). Null = gate off (fail-open):
+    // a context without a table keeps today's behaviour.
+    const std::map<std::string, aster_cn::Language>* sourceLanguages = nullptr;
     std::string closureEnvName;
     Ty closureEnvType = Ty::Void;
     std::map<std::string, std::string> closureCaptureFields;
@@ -21088,7 +21106,7 @@ static bool cnTryMaterializeClassFieldReceiver(
         !g_cnClassIndex.count(structOf(receiverType.sid).name))
         return false;
     const std::string fieldName = cnCanonicalFieldName(
-        receiverType, source.children[1].value);
+        receiverType, source.children[1].value, cnSourceIsEnglish(&context));
     if (!structFieldOf(receiverType, fieldName)) return false;
 
     std::string materializedName;
@@ -21414,7 +21432,8 @@ static bool cnClosureValueType(const aster_cn::Expression& source,
         if (tyIsPtrToStruct(receiver) &&
             g_cnClassIndex.count(structOf(receiver.sid).name)) {
             const std::string fieldName = cnCanonicalFieldName(receiver,
-                                                               source.children[1].value);
+                                                               source.children[1].value,
+                                                               cnSourceIsEnglish(&context));
             if (!structFieldOf(receiver, fieldName)) return false;
         }
         if (tyIsStruct(receiver) && g_cnInterfaceNames.count(structOf(receiver.sid).name))
@@ -21447,7 +21466,7 @@ static bool cnFunctionValueSignature(const aster_cn::Expression& source,
             }
             const Ty receiver = cnExpressionType(base.children[0], context);
             const std::string fieldName = cnCanonicalFieldName(
-                receiver, base.children[1].value);
+                receiver, base.children[1].value, cnSourceIsEnglish(&context));
             const StructField* field = structFieldOf(receiver, fieldName);
             if (!field || !field->isFunc || field->len == 0) return false;
             cnRequireMemberAccess(field->cnVisibility, field->cnOwnerClassId,
@@ -21502,7 +21521,8 @@ static bool cnFunctionValueSignature(const aster_cn::Expression& source,
     const Ty receiver = cnExpressionType(source.children[0], context);
     if (tyIsStruct(receiver) && g_cnInterfaceNames.count(structOf(receiver.sid).name))
         return false;
-    const std::string fieldName = cnCanonicalFieldName(receiver, source.children[1].value);
+    const std::string fieldName = cnCanonicalFieldName(receiver, source.children[1].value,
+                                                       cnSourceIsEnglish(&context));
     const StructField* field = structFieldOf(receiver, fieldName);
     if (!field || !field->isFunc) return false;
     cnRequireMemberAccess(field->cnVisibility, field->cnOwnerClassId,
@@ -21688,7 +21708,8 @@ static Ty cnExpressionType(const aster_cn::Expression& source,
                 cnFindClassStaticField(classId, memberName);
             if (!staticField) {
                 const Ty classType = Ty::ptrTo(classId);
-                const std::string fieldName = cnCanonicalFieldName(classType, memberName);
+                const std::string fieldName = cnCanonicalFieldName(classType, memberName,
+                                                                   cnSourceIsEnglish(&context));
                 if (structFieldOf(classType, fieldName))
                     throw Error(loc(source.line, source.column,
                                     "instance array field must be accessed through an object: " +
@@ -21707,7 +21728,7 @@ static Ty cnExpressionType(const aster_cn::Expression& source,
         }
         const Ty base = cnExpressionType(source.children[0].children[0], context);
         const std::string fieldName = cnCanonicalFieldName(
-            base, source.children[0].children[1].value);
+            base, source.children[0].children[1].value, cnSourceIsEnglish(&context));
         if (tyIsPtrToStruct(base) &&
             g_cnClassIndex.count(structOf(base.sid).name) &&
             cnFindClassStaticField(base.sid, source.children[0].children[1].value))
@@ -21735,7 +21756,7 @@ static Ty cnExpressionType(const aster_cn::Expression& source,
             if (!field) {
                 const Ty classType = Ty::ptrTo(classId);
                 const std::string fieldName = cnCanonicalFieldName(
-                    classType, source.children[1].value);
+                    classType, source.children[1].value, cnSourceIsEnglish(&context));
                 if (structFieldOf(classType, fieldName))
                     throw Error(loc(source.line, source.column,
                                     "instance field must be accessed through an object: " +
@@ -21750,7 +21771,8 @@ static Ty cnExpressionType(const aster_cn::Expression& source,
             return field->arrayLength == 0 ? field->type : Ty::Ptr;
         }
         const Ty base = cnExpressionType(source.children[0], context);
-        const std::string fieldName = cnCanonicalFieldName(base, source.children[1].value);
+        const std::string fieldName = cnCanonicalFieldName(base, source.children[1].value,
+                                                           cnSourceIsEnglish(&context));
         if (tyIsPtrToStruct(base) &&
             g_cnClassIndex.count(structOf(base.sid).name) &&
             cnFindClassStaticField(base.sid, source.children[1].value))
@@ -22302,7 +22324,8 @@ static bool cnArrayArgumentInfo(const aster_cn::Expression& source,
         return true;
     }
     const Ty base = cnExpressionType(source.children[0], context);
-    const std::string fieldName = cnCanonicalFieldName(base, memberName);
+    const std::string fieldName = cnCanonicalFieldName(base, memberName,
+                                                       cnSourceIsEnglish(&context));
     const StructField* field = structFieldOf(base, fieldName);
     if (!field || field->len == 0) return false;
     elementType = field->ty;
@@ -25294,7 +25317,11 @@ static aster_cn::Program cnLoadFileImport(
     const aster_cn::ProjectLanguageConfig& projectLanguage,
     const std::set<std::string>& knownSources,
     std::set<std::string>& merged, std::set<std::string>& loading,
-    aster_cn::Language importerLanguage) {
+    aster_cn::Language importerLanguage,
+    // Language gate (§2.1 (a)): when non-null, the language of every file
+    // this load parses is recorded here (canonical path -> language), so
+    // the driver's table also covers files that are not listed sources.
+    std::map<std::string, aster_cn::Language>* mergedSourceLanguages = nullptr) {
     std::string canonical;
     try {
         canonical = fs::absolute(fs::path(path)).lexically_normal().string();
@@ -25330,6 +25357,9 @@ static aster_cn::Program cnLoadFileImport(
         cnNoteDiagnosticFile(path);
         throw;
     }
+    // Language gate: record this file's resolved language for the driver
+    // table (nested imports record themselves through the recursion below).
+    if (mergedSourceLanguages) (*mergedSourceLanguages)[canonical] = parsed.language;
     const std::string base = dirNameOf(path);
     const std::vector<aster_cn::FileImportDeclaration> nested = parsed.fileImports;
     parsed.fileImports.clear();
@@ -25337,7 +25367,8 @@ static aster_cn::Program cnLoadFileImport(
         const std::string nestedPath = base.empty() ? import.path : base + "/" + import.path;
         cnMergeFileImportInto(
             parsed, cnLoadFileImport(nestedPath, canonical, projectLanguage,
-                                     knownSources, merged, loading, parsed.language));
+                                     knownSources, merged, loading, parsed.language,
+                                     mergedSourceLanguages));
     }
     loading.erase(canonical);
     merged.insert(canonical);
@@ -25350,7 +25381,10 @@ static aster_cn::Program cnResolveFileImports(
     const std::set<std::string>& knownSources,
     const std::map<std::string, aster_cn::Language>& sourceLanguages,
     std::set<std::string>& merged,
-    std::set<std::string>& loading) {
+    std::set<std::string>& loading,
+    // Language gate (§2.1 (a)): passed through to cnLoadFileImport, which
+    // records every file it parses (see there).
+    std::map<std::string, aster_cn::Language>* mergedSourceLanguages = nullptr) {
     // P1-3 (package file imports): `merged`/`loading` are the caller's
     // sets, shared across the whole cnResolvePackageImports call, so a
     // file already merged (into the root or another package file) is
@@ -25380,7 +25414,8 @@ static aster_cn::Program cnResolveFileImports(
         if (known != sourceLanguages.end()) importerLanguage = known->second;
         cnMergeFileImportInto(root, cnLoadFileImport(path, cnCanonicalPath(import.sourceFile),
                                                      projectLanguage, knownSources,
-                                                     merged, loading, importerLanguage));
+                                                     merged, loading, importerLanguage,
+                                                     mergedSourceLanguages));
     }
     return root;
 }
@@ -25390,11 +25425,21 @@ static aster_cn::Program cnResolvePackageImports(
     const aster_cn::ProjectLanguageConfig& projectLanguage,
     const std::vector<std::string>& searchRoots,
     const std::set<std::string>& knownSources = {},
-    const std::map<std::string, aster_cn::Language>& sourceLanguages = {}) {
+    const std::map<std::string, aster_cn::Language>& sourceLanguages = {},
+    // Language gate (§2.1 (a)): when non-null, this map is completed with
+    // the language of every file the resolve merges (the root, each file
+    // import via cnResolveFileImports, each package file below) — it is
+    // the table the driver hands to lowering. Passing the driver's own
+    // table here both reads it (importer inheritance) and fills it.
+    std::map<std::string, aster_cn::Language>* mergedSourceLanguages = nullptr) {
     g_cnPackageFilesLoaded.clear();
     g_cnPackageFilesByModule.clear();
     g_cnPackageCanonicalByName.clear();
     g_cnFileImporters.clear();
+    // Language gate: the root file itself is recorded too, so a driver
+    // that only lists it indirectly still gates its accesses.
+    if (mergedSourceLanguages && !root.sourceFile.empty())
+        (*mergedSourceLanguages)[cnCanonicalPath(root.sourceFile)] = root.language;
     // P1-3: file-level imports resolve first (even with no module imports);
     // the merged program below is what package resolution and lowering see.
     // knownSources are the listed project sources (canonical paths): an
@@ -25406,7 +25451,7 @@ static aster_cn::Program cnResolvePackageImports(
     std::set<std::string> fileImportMerged;
     std::set<std::string> fileImportLoading;
     root = cnResolveFileImports(std::move(root), projectLanguage, knownSources, sourceLanguages,
-                                fileImportMerged, fileImportLoading);
+                                fileImportMerged, fileImportLoading, mergedSourceLanguages);
     if (root.imports.empty()) return root;
     CnPackageIndex packageIndex;
     const fs::path rootDirectory = fs::path(dirNameOf(root.sourceFile)).empty()
@@ -25478,6 +25523,11 @@ static aster_cn::Program cnResolvePackageImports(
                 cnNoteDiagnosticFile(sourcePath);
                 throw;
             }
+            // Language gate: a package file is its own translation unit
+            // with its own resolved language — record it for the driver
+            // table (its file imports record themselves below).
+            if (mergedSourceLanguages)
+                (*mergedSourceLanguages)[cnCanonicalPath(sourcePath)] = parsed.language;
             // P1-3 (package file imports): a package file's file imports
             // resolve into it the same way the root's do, before its
             // declarations are collected — so the imported declarations
@@ -25494,7 +25544,8 @@ static aster_cn::Program cnResolvePackageImports(
                     moduleKnownSources.insert(cnCanonicalPath(moduleFile));
                 parsed = cnResolveFileImports(std::move(parsed), projectLanguage,
                                               moduleKnownSources, sourceLanguages,
-                                              fileImportMerged, fileImportLoading);
+                                              fileImportMerged, fileImportLoading,
+                                              mergedSourceLanguages);
             }
             if (parsed.packageName != name)
                 throw std::runtime_error(sourcePath + ": package declaration does not match '" + name + "'");
@@ -25631,6 +25682,19 @@ static aster_cn::Program cnResolvePackageImports(
     return merged;
 }
 }  // namespace
+
+// Language gate (§2.1 (a)): the table lookup for lowering contexts.
+// Defined here, in the outer anonymous namespace (the same one the
+// struct and the declaration above live in) and after cnCanonicalPath,
+// so the keys compare in canonical form exactly as the driver builds
+// them. It cannot live inside the inner namespace above: a member (or
+// a function declared outside it) may not be defined there.
+static bool cnSourceIsEnglish(const CnLoweringContext* context) {
+    if (!context || !context->sourceLanguages || context->sourceFile.empty()) return false;
+    const auto found = context->sourceLanguages->find(cnCanonicalPath(context->sourceFile));
+    return found != context->sourceLanguages->end() &&
+           found->second == aster_cn::Language::En;
+}
 
 // Per-source lowering (bilingual build/test, design (b)): when `onlySource`
 // is non-empty, only declarations owned by that source file are emitted
@@ -28844,7 +28908,11 @@ static std::vector<Function> cnProgramToAster(const aster_cn::Program& programIn
                                               // key for this build's merged + preprocessed
                                               // program (null = sharing off; the default keeps
                                               // every existing caller on the full per-TU path).
-                                              const std::string* registryKey = nullptr) {
+                                              const std::string* registryKey = nullptr,
+                                              // Language gate (§2.1 (a)): per-file resolved
+                                              // languages for this lowering run (null = gate
+                                              // off, fail-open).
+                                              const std::map<std::string, aster_cn::Language>* sourceLanguages = nullptr) {
     // D-2a: desugar `布局`/`事件` into synthetic methods before anything
     // else reads the program (a no-op walk when the program has none,
     // except that a stray `键()` is still refused, with the name).
@@ -29065,6 +29133,7 @@ static std::vector<Function> cnProgramToAster(const aster_cn::Program& programIn
         fieldContext.methodReturns = &methodReturns;
         fieldContext.methodSignatures = &g_cnFunctionSignatures;
         fieldContext.strings = &stringPool;
+        fieldContext.sourceLanguages = sourceLanguages;
         fieldContext.countCheck = countCheck;
         fieldContext.thisType = Ty::ptrTo(sid);
         fieldContext.currentClassId = sid;
@@ -29134,6 +29203,7 @@ static std::vector<Function> cnProgramToAster(const aster_cn::Program& programIn
             loweringContext.methodReturns = &methodReturns;
             loweringContext.methodSignatures = &g_cnFunctionSignatures;
             loweringContext.strings = &stringPool;
+            loweringContext.sourceLanguages = sourceLanguages;
             loweringContext.countCheck = countCheck;
             loweringContext.returnType = methodInfo.returnType;
             loweringContext.currentClassId = sid;
@@ -29479,6 +29549,7 @@ static std::vector<Function> cnProgramToAster(const aster_cn::Program& programIn
     globalContext.methodReturns = &methodReturns;
     globalContext.methodSignatures = &g_cnFunctionSignatures;
     globalContext.strings = &stringPool;
+    globalContext.sourceLanguages = sourceLanguages;
     globalContext.countCheck = countCheck;
     globalContext.returnType = Ty::Void;
     globalContext.sourceFile = program.sourceFile;
@@ -29767,6 +29838,7 @@ static std::vector<Function> cnProgramToAster(const aster_cn::Program& programIn
         loweringContext.methodReturns = &methodReturns;
         loweringContext.methodSignatures = &g_cnFunctionSignatures;
         loweringContext.strings = &stringPool;
+        loweringContext.sourceLanguages = sourceLanguages;
         loweringContext.countCheck = countCheck;
         loweringContext.returnType = methodReturns.at(method.name);
         loweringContext.sourceFile = method.sourceFile;
@@ -30030,6 +30102,7 @@ static std::vector<Function> cnProgramToAster(const aster_cn::Program& programIn
                 initializerContext.methodReturns = &methodReturns;
                 initializerContext.methodSignatures = &g_cnFunctionSignatures;
                 initializerContext.strings = &stringPool;
+                initializerContext.sourceLanguages = sourceLanguages;
                 initializerContext.countCheck = countCheck;
                 initializerContext.currentClassId = ownerClassId;
                 initializerContext.sourceFile = ownerConstructor
@@ -30125,6 +30198,7 @@ static std::vector<Function> cnProgramToAster(const aster_cn::Program& programIn
                 fieldContext.methodReturns = &methodReturns;
                 fieldContext.methodSignatures = &g_cnFunctionSignatures;
                 fieldContext.strings = &stringPool;
+                fieldContext.sourceLanguages = sourceLanguages;
                 fieldContext.countCheck = countCheck;
                 fieldContext.thisType = Ty::ptrTo(ownerClassId);
                 fieldContext.currentClassId = ownerClassId;
@@ -30405,6 +30479,12 @@ struct CnPerSourceContext {
     // program's front. The test driver and single-shot callers never set
     // this, so they keep today's per-TU registration.
     std::string registryKey;
+    // Language gate (§2.1 (a)): per-file resolved languages for this
+    // build (driver table, completed by cnResolvePackageImports with
+    // merged file-import/package files). Null = gate off (fail-open).
+    // A pointer into the driver-owned table, which outlives the whole
+    // build; fork workers inherit the snapshot.
+    const std::map<std::string, aster_cn::Language>* sourceLanguages = nullptr;
     std::string keySalt;    // "" for build; the test file path for test links
     std::string cacheDir;
     bool dbg = false, bc = false;
@@ -32683,7 +32763,7 @@ static std::string cachedCnProjectObject(const CnPerSourceContext& ctx,
     std::vector<Function> functions = cnProgramToAster(*ctx.program, globals, true, sp, false,
         &ctx.forceConstructedClasses, poolSalt, &ctx.packageFileOwners, &ctx.fileImportOwners,
         0, ctx.programPreprocessed,
-        ctx.registryKey.empty() ? nullptr : &ctx.registryKey);
+        ctx.registryKey.empty() ? nullptr : &ctx.registryKey, ctx.sourceLanguages);
     // Take this TU's embed reads before the next TU's lowering
     // overwrites them, then clear so nothing leaks across TUs.
     const std::map<std::string, std::string> embedDeps = g_buildDeps;
@@ -37109,7 +37189,8 @@ static int runBilingualProjectBuild(const ProjectSpec& spec,
         std::cerr<<"aster "<<cmd<<": "<<pkgErr<<"\n";return 1;
     }
     aster_cn::Program program=cnResolvePackageImports(
-        roots,bilingualLanguage,packageRoots,bilingualKnownSources,bilingualSourceLanguages);
+        roots,bilingualLanguage,packageRoots,bilingualKnownSources,bilingualSourceLanguages,
+        &bilingualSourceLanguages);
     std::string bilingualProjectName=spec.name.empty()?baseNameOf(bilingualCwd):spec.name;
     if(bilingualProjectName.empty()||bilingualProjectName=="."||bilingualProjectName=="..")
         bilingualProjectName="app";
@@ -37175,6 +37256,7 @@ static int runBilingualProjectBuild(const ProjectSpec& spec,
     const std::set<std::string> bilingualPackageFiles=g_cnPackageFilesLoaded;
     CnPerSourceContext bilingualCtx;
     bilingualCtx.program=&program;
+    bilingualCtx.sourceLanguages=&bilingualSourceLanguages;
     {
         // Package declarations are emitted by the first
         // source importing each file's module, so a source
@@ -40941,7 +41023,7 @@ int main(int argc,char**argv){
                     for(const auto& library:testLibraries)
                         testSourceLanguages[cnCanonicalPath(library.first)] = library.second.language;
                     testSourceLanguages[cnCanonicalPath(testPath)] = testProgram.language;
-                    aster_cn::Program resolved=cnResolvePackageImports(roots,testLanguage,packageRoots,testKnownSources,testSourceLanguages);
+                    aster_cn::Program resolved=cnResolvePackageImports(roots,testLanguage,packageRoots,testKnownSources,testSourceLanguages,&testSourceLanguages);
                     // The exactly-one-main check, at merged level: the test
                     // file supplies main; the libraries must not.
                     bool testHasMain=false;
@@ -40977,6 +41059,7 @@ int main(int argc,char**argv){
                     const std::set<std::string> testPackageFiles=g_cnPackageFilesLoaded;
                     CnPerSourceContext testCtx;
                     testCtx.program=&resolved;
+                    testCtx.sourceLanguages=&testSourceLanguages;
                     {
                         // Package declarations are emitted by the first
                         // linked TU importing each file's module (the
@@ -42035,6 +42118,13 @@ int main(int argc,char**argv){
             // that reports a broken project. Standalone files (no
             // project, or not listed in it) are unaffected.
             aster_cn::Program resolved;
+            // Language gate (§2.1 (a)): the resolve below completes this
+            // table (merged-project or single-file branch) and lowering
+            // reads it through the pointer. The map itself is declared
+            // here — a pointer into a branch-local map would dangle by
+            // the time cnProgramToAster runs below.
+            std::map<std::string, aster_cn::Language> cnObjSourceLanguagesMap;
+            const std::map<std::string, aster_cn::Language>* cnObjSourceLanguages = nullptr;
             bool mergedProject = false;
             std::vector<std::string> objSources;
             std::vector<aster_cn::Program> objParsedSources;
@@ -42076,7 +42166,11 @@ int main(int argc,char**argv){
                             if (!fileExists(specSource)) { allPresent = false; break; }
                         if (allPresent) {
                             objParsedSources.reserve(objSources.size());
-                            std::map<std::string, aster_cn::Language> objSourceLanguages;
+                            // Language gate: the branch-local name is an
+                            // alias of the hoisted map, so the pointer set
+                            // below stays valid past this block.
+                            std::map<std::string, aster_cn::Language>& objSourceLanguages =
+                                cnObjSourceLanguagesMap;
                             std::set<std::string> objKnownSources;
                             for (size_t i = 0; i < objSources.size(); ++i) {
                                 if (i == inputIndex) {
@@ -42133,7 +42227,9 @@ int main(int argc,char**argv){
                             }
                             resolved = cnResolvePackageImports(roots, projectLanguage,
                                                                packageRoots, objKnownSources,
-                                                               objSourceLanguages);
+                                                               objSourceLanguages,
+                                                               &objSourceLanguages);
+                            cnObjSourceLanguages = &cnObjSourceLanguagesMap;
                             mergedProject = true;
                         }
                     }
@@ -42143,11 +42239,17 @@ int main(int argc,char**argv){
             }
             if (!mergedProject) {
                 // B-P1: this file's resolved language, so its file imports
-                // inherit it (not the project default).
-                const std::map<std::string, aster_cn::Language> singleSourceLanguages{
-                    {cnCanonicalPath(input), parsed.language}};
+                // inherit it (not the project default). The hoisted map is
+                // cleared first: a merged attempt that threw halfway may
+                // have left entries behind.
+                cnObjSourceLanguagesMap.clear();
+                cnObjSourceLanguagesMap[cnCanonicalPath(input)] = parsed.language;
+                const std::map<std::string, aster_cn::Language>& singleSourceLanguages =
+                    cnObjSourceLanguagesMap;
                 resolved = cnResolvePackageImports(
-                    parsed, projectLanguage, packageRoots, {}, singleSourceLanguages);
+                    parsed, projectLanguage, packageRoots, {}, singleSourceLanguages,
+                    &cnObjSourceLanguagesMap);
+                cnObjSourceLanguages = &cnObjSourceLanguagesMap;
             }
             // LIB8: package files have no TU of their own in a
             // build-cn-obj link, so the importing TU emits their
@@ -42237,7 +42339,8 @@ int main(int argc,char**argv){
             std::vector<Function> functions = cnProgramToAster(resolved, globals, withCountCheck,
                                                                 input, false, &constructedClasses,
                                                                 0, &cnObjPackageOwners,
-                                                                &cnObjFileImportOwners, helperSalt);
+                                                                &cnObjFileImportOwners, helperSalt,
+                                                                false, nullptr, cnObjSourceLanguages);
             std::set<std::string> referencedSymbols, referencedTypes;
             cnCollectEmittedReferences(functions, globals, referencedSymbols, referencedTypes);
             cnAddExternalStubs(functions, globals, resolved, referencedSymbols);
