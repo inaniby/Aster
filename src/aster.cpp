@@ -18276,6 +18276,8 @@ struct CnClassMethodInfo {
     std::string functionName;
     int ownerClassId = -1;
     Ty returnType = Ty::I32;
+    bool returnIsFunc = false;
+    FuncSig returnFuncSig;
     std::vector<Ty> parameterTypes;
     std::vector<std::string> parameterNames;
     std::vector<std::vector<uint32_t>> parameterDims;
@@ -18405,6 +18407,8 @@ struct CnTopLevelMethodInfo {
 
 struct CnFunctionSignature {
     Ty returnType = Ty::I32;
+    bool returnIsFunc = false;
+    FuncSig returnFuncSig;
     std::vector<Ty> parameterTypes;
     std::vector<std::vector<uint32_t>> parameterDims;
     std::vector<FuncSig> parameterFuncSigs;
@@ -18574,6 +18578,30 @@ static bool cnFunctionTypeSignature(const std::string& name, FuncSig& signature,
         throw Error(loc(line, column, "function type signature requires a return type"));
     signature.ret = cnBackendType(returnName, line, column);
     return true;
+}
+
+// v0.23.82-dev [r1c]: the signature a *return* type carries, for the
+// Function record the classic parser fills at parseType time
+// (returnIsFunc/returnFuncSig, v0.23.38-dev). The literal spelling parses
+// as `fn(...)`; an alias name does not, so the signature rides in the
+// alias record (see the alias loop in cnRegisterStructures). Apply it only
+// when the backend resolved through the alias (a struct/enum of the same
+// spelling wins, and then the types differ) -- the tail-2 guard, same
+// sentence as the nine binding sites. False means "not a fn return": the
+// caller leaves returnIsFunc false and the value unchecked, as before.
+static bool cnReturnFunctionSignature(const std::string& returnTypeName,
+                                      const Ty& resolvedType,
+                                      unsigned line, unsigned column,
+                                      FuncSig& signature) {
+    if (cnFunctionTypeSignature(returnTypeName, signature, line, column))
+        return true;
+    if (const TypeAlias* alias = typeAliasOf(returnTypeName)) {
+        if (alias->isFunc && resolvedType == alias->ty) {
+            signature = alias->sig;
+            return true;
+        }
+    }
+    return false;
 }
 
 static Ty cnBackendType(const std::string& name, unsigned line, unsigned column) {
@@ -20467,6 +20495,9 @@ static E cnClosureExpressionToAster(const aster_cn::Expression& source,
     function.retType = closure.returnType;
     function.returnPtr = function.retType.k == Ty::Ptr;
     function.returnBool = function.retType == Ty::Bool;
+    function.returnIsFunc = cnReturnFunctionSignature(source.closure->returnType, function.retType,
+                                                      source.line, source.column,
+                                                      function.returnFuncSig);
     auto addParameter = [&](const std::string& name, Ty type) {
         function.params.push_back(name);
         function.paramTypes.push_back(type);
@@ -27483,6 +27514,8 @@ struct CnRegistryWriter {
         putBool(info.hasExplicitParentConstructorCall);
         putBool(info.isOverride);
         putStr(info.sourceFile);
+        putBool(info.returnIsFunc);
+        putFuncSig(info.returnFuncSig);
     }
     void putStaticFieldInfo(const CnStaticClassFieldInfo& info) {
         putTy(info.type);
@@ -27505,6 +27538,8 @@ struct CnRegistryWriter {
         for (const auto& s : sig.parameterFuncSigs) putFuncSig(s);
         putU32(static_cast<uint32_t>(sig.parameterIsFunc.size()));
         for (bool b : sig.parameterIsFunc) putBool(b);
+        putBool(sig.returnIsFunc);
+        putFuncSig(sig.returnFuncSig);
     }
     std::string finish() {
         std::string out;
@@ -27515,7 +27550,7 @@ struct CnRegistryWriter {
             out.push_back(static_cast<char>((v >> 16) & 0xFF));
             out.push_back(static_cast<char>((v >> 24) & 0xFF));
         };
-        put32(1);  // format version
+        put32(2);  // format version
         put32(static_cast<uint32_t>(table.size()));
         for (const auto& s : table) {
             put32(static_cast<uint32_t>(s.size()));
@@ -27818,6 +27853,8 @@ struct CnRegistryReader {
         if (!getBool(info.hasExplicitParentConstructorCall)) return false;
         if (!getBool(info.isOverride)) return false;
         if (!getStr(info.sourceFile)) return false;
+        if (!getBool(info.returnIsFunc)) return false;
+        if (!getFuncSig(info.returnFuncSig)) return false;
         return true;
     }
     bool getStaticFieldInfo(CnStaticClassFieldInfo& info) {
@@ -27863,6 +27900,8 @@ struct CnRegistryReader {
             if (!getBool(b)) return false;
             sig.parameterIsFunc.push_back(b);
         }
+        if (!getBool(sig.returnIsFunc)) return false;
+        if (!getFuncSig(sig.returnFuncSig)) return false;
         return true;
     }
 };
@@ -27876,7 +27915,7 @@ static bool cnRegistryBlobHeaderOk(const std::string& blob) {
         (static_cast<uint32_t>(static_cast<unsigned char>(blob[5])) << 8) |
         (static_cast<uint32_t>(static_cast<unsigned char>(blob[6])) << 16) |
         (static_cast<uint32_t>(static_cast<unsigned char>(blob[7])) << 24);
-    if (version != 1) return false;
+    if (version != 2) return false;
     uint64_t stored = 0;
     const size_t n = blob.size();
     for (int i = 0; i < 8; ++i)
@@ -28552,6 +28591,9 @@ static void cnBuildRegistryFront(const aster_cn::Program& program,
         methodReturns[method.name] = cnBackendType(method.returnType, method.line, method.column);
         CnFunctionSignature signature;
         signature.returnType = methodReturns[method.name];
+        signature.returnIsFunc = cnReturnFunctionSignature(method.returnType, signature.returnType,
+                                                           method.line, method.column,
+                                                           signature.returnFuncSig);
         g_cnTopLevelMethods[method.name] = CnTopLevelMethodInfo{
             cnVisibilityCode(method.visibility, method.line, method.column), internSourceFile(method.sourceFile)};
         for (const auto& parameter : method.parameters) {
@@ -28628,6 +28670,9 @@ static void cnBuildRegistryFront(const aster_cn::Program& program,
                                 "duplicate interface method declaration: " + method.name));
             CnClassMethodInfo info;
             info.returnType = cnBackendType(method.returnType, method.line, method.column);
+            info.returnIsFunc = cnReturnFunctionSignature(method.returnType, info.returnType,
+                                                          method.line, method.column,
+                                                          info.returnFuncSig);
             for (const auto& parameter : method.parameters) {
                 std::vector<uint32_t> parameterDims;
                 const Ty type = cnParameterType(parameter, method.line, method.column,
@@ -28670,6 +28715,9 @@ static void cnBuildRegistryFront(const aster_cn::Program& program,
             info.functionName = cnClassMethodName(sid, method.name);
             info.ownerClassId = sid;
             info.returnType = cnBackendType(method.returnType, method.line, method.column);
+            info.returnIsFunc = cnReturnFunctionSignature(method.returnType, info.returnType,
+                                                          method.line, method.column,
+                                                          info.returnFuncSig);
             info.visibility = cnVisibilityCode(method.visibility, method.line, method.column);
             info.isStatic = method.isStatic;
             info.isConstructor = method.isConstructor;
@@ -28715,6 +28763,8 @@ static void cnBuildRegistryFront(const aster_cn::Program& program,
             methodReturns[classMethods.at(method.name).functionName] = classMethods.at(method.name).returnType;
             CnFunctionSignature signature;
             signature.returnType = classMethods.at(method.name).returnType;
+            signature.returnIsFunc = classMethods.at(method.name).returnIsFunc;
+            signature.returnFuncSig = classMethods.at(method.name).returnFuncSig;
             signature.parameterTypes = classMethods.at(method.name).parameterTypes;
             signature.parameterDims = classMethods.at(method.name).parameterDims;
             signature.parameterFuncSigs = classMethods.at(method.name).parameterFuncSigs;
@@ -28900,6 +28950,8 @@ static void cnBuildRegistryBack(const aster_cn::Program& program,
             thunk.retType = method.returnType;
             thunk.returnPtr = thunk.retType.k == Ty::Ptr;
             thunk.returnBool = thunk.retType == Ty::Bool;
+            thunk.returnIsFunc = method.returnIsFunc;
+            thunk.returnFuncSig = method.returnFuncSig;
             thunk.params.push_back("__aster_cn_vtable_object");
             thunk.paramTypes.push_back(Ty::Ptr);
             thunk.paramPtr.push_back(true);
@@ -28931,6 +28983,8 @@ static void cnBuildRegistryBack(const aster_cn::Program& program,
             }
             CnFunctionSignature thunkSignature;
             thunkSignature.returnType = method.returnType;
+            thunkSignature.returnIsFunc = method.returnIsFunc;
+            thunkSignature.returnFuncSig = method.returnFuncSig;
             thunkSignature.parameterTypes.push_back(Ty::Ptr);
             thunkSignature.parameterDims.emplace_back();
             thunkSignature.parameterFuncSigs.emplace_back();
@@ -29008,6 +29062,8 @@ static void cnBuildRegistryBack(const aster_cn::Program& program,
                 thunk.retType = required->second.returnType;
                 thunk.returnPtr = thunk.retType.k == Ty::Ptr;
                 thunk.returnBool = thunk.retType == Ty::Bool;
+                thunk.returnIsFunc = required->second.returnIsFunc;
+                thunk.returnFuncSig = required->second.returnFuncSig;
                 thunk.params.push_back("__aster_cn_iface_object");
                 thunk.paramTypes.push_back(Ty::Ptr);
                 thunk.paramPtr.push_back(true);
@@ -29469,6 +29525,8 @@ static std::vector<Function> cnProgramToAster(const aster_cn::Program& programIn
             function.retType = methodInfo.returnType;
             function.returnPtr = function.retType.k == Ty::Ptr;
             function.returnBool = function.retType == Ty::Bool;
+            function.returnIsFunc = methodInfo.returnIsFunc;
+            function.returnFuncSig = methodInfo.returnFuncSig;
             std::set<std::string> parameterNames;
             if (!methodInfo.isStatic) {
                 function.params.push_back("__aster_cn_this");
@@ -30136,6 +30194,9 @@ static std::vector<Function> cnProgramToAster(const aster_cn::Program& programIn
         function.retType = methodReturns.at(method.name);
         function.returnPtr = function.retType.k == Ty::Ptr;
         function.returnBool = function.retType == Ty::Bool;
+        function.returnIsFunc = cnReturnFunctionSignature(method.returnType, function.retType,
+                                                          method.line, method.column,
+                                                          function.returnFuncSig);
         std::set<std::string> parameterNames;
         CnLoweringContext loweringContext;
         loweringContext.globals = &globalBindings;
@@ -31249,6 +31310,8 @@ static void cnAddExternalStubs(std::vector<Function>& functions, std::vector<Glo
             stub.retType = signature->second.returnType;
             stub.returnPtr = stub.retType.k == Ty::Ptr;
             stub.returnBool = stub.retType == Ty::Bool;
+            stub.returnIsFunc = signature->second.returnIsFunc;
+            stub.returnFuncSig = signature->second.returnFuncSig;
             // An instance method's emitted function takes an implicit
             // `this` first parameter, but g_cnFunctionSignatures records
             // only the declared parameters. A stub built from the
