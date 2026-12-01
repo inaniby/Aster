@@ -7,7 +7,7 @@
 #
 # Layers:
 #   [1] strict build of the compiler
-#   [2] the library builds as one object (29 functions) and imports nothing
+#   [2] the library builds as one object (128 functions) and imports exactly json_parse (from json.o)
 #   [3] the demo prints the expected lines
 #   [4] the C twin agrees byte for byte (printf "%.*f" is the oracle)
 #   [5] the edge fixture: clamps, zero digits, negatives, inf/nan, whole values
@@ -39,14 +39,19 @@ ok 'compiler built'
 printf '%s\n' '[2/8] the library object'
 "$ASTER" build-obj stdlib/aster_std.ast -o "$OUT/std.o" >"$OUT/std.log" 2>&1 \
     || fail "stdlib did not build: $(head -1 "$OUT/std.log")"
-grep -q '109 functions, 23 globals' "$OUT/std.log" || fail "the library's shape changed: $(tail -1 "$OUT/std.log")"
+grep -q '128 functions, 57 globals' "$OUT/std.log" || fail "the library's shape changed: $(tail -1 "$OUT/std.log")"
 und=$(readelf -sW "$OUT/std.o" | awk '$7=="UND"' | wc -l)
-[ "$und" = 1 ] || fail "the library imports $und symbols, expected only the ELF null"
-ok '109 functions, 23 globals, 1 UND entry'
+[ "$und" = 2 ] || fail "the library imports $und symbols, expected the ELF null plus json_parse"
+readelf -sW "$OUT/std.o" | awk '$7=="UND" && $8=="json_parse"' | grep -q json_parse \
+    || fail 'the library does not import json_parse'
+"$ASTER" build-cn-obj --language en stdlib/json.ast -o "$OUT/json.o" >"$OUT/json.log" 2>&1 \
+    || fail "the JSON object did not build: $(tail -3 "$OUT/json.log")"
+grep -q '23 functions' "$OUT/json.log" || fail "the JSON shape changed: $(tail -1 "$OUT/json.log")"
+ok '128 functions, 57 globals, 2 UND entries (null + json_parse)'
 
 printf '%s\n' '[3/8] the demo prints the expected lines'
 "$ASTER" build-obj tests/stdlib3-demo.ast -o "$OUT/demo.o" >/dev/null 2>&1 || fail 'the demo did not compile'
-"$ASTER" link-obj "$OUT/demo.o" "$OUT/std.o" -o "$OUT/demo" >/dev/null 2>&1 || fail 'the demo did not link'
+"$ASTER" link-obj "$OUT/demo.o" "$OUT/std.o" "$OUT/json.o" -o "$OUT/demo" >/dev/null 2>&1 || fail 'the demo did not link'
 chmod +x "$OUT/demo"
 set +e; "$RUNNER" "$OUT/demo" > "$OUT/demo.out" 2>&1; rc=$?; set -e
 [ "$rc" = 0 ] || fail "the demo exited $rc"
@@ -107,7 +112,7 @@ fn main() : i32 {
 }
 AST
 "$ASTER" build-obj "$OUT/edge.ast" -o "$OUT/edge.o" >/dev/null 2>&1 || fail 'the edge fixture did not compile'
-"$ASTER" link-obj "$OUT/edge.o" "$OUT/std.o" -o "$OUT/edge" >/dev/null 2>&1 || fail 'the edge fixture did not link'
+"$ASTER" link-obj "$OUT/edge.o" "$OUT/std.o" "$OUT/json.o" -o "$OUT/edge" >/dev/null 2>&1 || fail 'the edge fixture did not link'
 chmod +x "$OUT/edge"
 set +e; "$RUNNER" "$OUT/edge"; edge=$?; set -e
 [ "$edge" = 0 ] || fail "the edge fixture returned $edge (each code names its case)"
@@ -132,7 +137,7 @@ fn main() : i32 {
 }
 AST
 "$ASTER" build-obj "$OUT/round.ast" -o "$OUT/round.o" >/dev/null 2>&1 || fail 'the rounding fixture did not compile'
-"$ASTER" link-obj "$OUT/round.o" "$OUT/std.o" -o "$OUT/round" >/dev/null 2>&1 || fail 'the rounding fixture did not link'
+"$ASTER" link-obj "$OUT/round.o" "$OUT/std.o" "$OUT/json.o" -o "$OUT/round" >/dev/null 2>&1 || fail 'the rounding fixture did not link'
 chmod +x "$OUT/round"
 set +e; "$RUNNER" "$OUT/round"; rrc=$?; set -e
 [ "$rrc" = 0 ] || fail "the rounding fixture returned $rrc (half-up, just-under, and a carry)"
@@ -151,7 +156,7 @@ sed 's|store_u8(buf + at, 48 + i32((frac / div) % 10));|store_u8(buf + at, 48 + 
     stdlib/aster_std.ast > "$OUT/mutant.ast"
 cmp -s stdlib/aster_std.ast "$OUT/mutant.ast" && fail 'the padding mutation stopped applying'
 "$ASTER" build-obj "$OUT/mutant.ast" -o "$OUT/mutant.o" >/dev/null 2>&1 || fail 'the mutant library did not build'
-"$ASTER" link-obj "$OUT/demo.o" "$OUT/mutant.o" -o "$OUT/mutdemo" >/dev/null 2>&1 || fail 'the mutant demo did not link'
+"$ASTER" link-obj "$OUT/demo.o" "$OUT/mutant.o" "$OUT/json.o" -o "$OUT/mutdemo" >/dev/null 2>&1 || fail 'the mutant demo did not link'
 chmod +x "$OUT/mutdemo"
 set +e; "$RUNNER" "$OUT/mutdemo" > "$OUT/mut.out" 2>&1; set -e
 cmp -s "$OUT/mut.out" "$OUT/demo.out" && fail 'the mutant produced identical output — layer [3] cannot see the padding'

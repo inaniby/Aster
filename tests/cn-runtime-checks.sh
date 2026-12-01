@@ -42,10 +42,11 @@ fn main(): i32 {
 SRC
 
 "$ASTER_BIN" build-obj "$ROOT/stdlib/aster_std.ast" -o "$TMP/aster_std.o"
+"$ASTER_BIN" build-cn-obj --language en "$ROOT/stdlib/json.ast" -o "$TMP/json.o"
 for language in zh en; do
     "$ASTER_BIN" build-cn-obj --module-dir "$ROOT/stdlib/cn" \
         "$TMP/app/string-$language.ast" -o "$TMP/string-$language.o"
-    "$ASTER_BIN" link-obj "$TMP/string-$language.o" "$TMP/aster_std.o" \
+    "$ASTER_BIN" link-obj "$TMP/string-$language.o" "$TMP/aster_std.o" "$TMP/json.o" \
         -o "$TMP/string-$language"
     if "$RUNNER" "$TMP/string-$language" > "$TMP/string-$language.out" 2> "$TMP/string-$language.err"; then status=0; else status=$?; fi
     # 42 from the four string methods, plus the two output calls' byte

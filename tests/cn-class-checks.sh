@@ -49,7 +49,8 @@ SRC
 "$ASTER_BIN" build-cn-obj "$TMP/counter-zh.ast" -o "$TMP/counter-zh.o"
 if [ "$CAN_RUN" -eq 1 ]; then
     "$ASTER_BIN" build-obj "$ROOT/stdlib/aster_std.ast" -o "$TMP/aster_std.o"
-    "$ASTER_BIN" link-obj "$TMP/counter-zh.o" "$TMP/aster_std.o" -o "$TMP/counter-zh"
+"$ASTER_BIN" build-cn-obj --language en "$ROOT/stdlib/json.ast" -o "$TMP/json.o"
+    "$ASTER_BIN" link-obj "$TMP/counter-zh.o" "$TMP/aster_std.o" "$TMP/json.o" -o "$TMP/counter-zh"
     if "$RUNNER" "$TMP/counter-zh"; then status=0; else status=$?; fi
     [ "$status" -eq 41 ] || { echo "FAIL: Chinese counter returned $status, expected 41" >&2; exit 1; }
 else
@@ -73,7 +74,7 @@ return first.increase(41);
 SRC
 "$ASTER_BIN" build-cn-obj --language en "$TMP/counter-en.ast" -o "$TMP/counter-en.o"
 if [ "$CAN_RUN" -eq 1 ]; then
-    "$ASTER_BIN" link-obj "$TMP/counter-en.o" "$TMP/aster_std.o" -o "$TMP/counter-en"
+    "$ASTER_BIN" link-obj "$TMP/counter-en.o" "$TMP/aster_std.o" "$TMP/json.o" -o "$TMP/counter-en"
     if "$RUNNER" "$TMP/counter-en"; then status=0; else status=$?; fi
     [ "$status" -eq 41 ] || { echo "FAIL: English counter returned $status, expected 41" >&2; exit 1; }
 else
@@ -231,13 +232,30 @@ let w: Widget = Widget();
 return w.bump(41);
 }
 SRC
-(cd "$TMP/b26rt" && "$ASTER_BIN" build >"$TMP/b26rt-build.log" 2>&1) || {
-    echo 'FAIL: B26 runtime project (class + real stdlib alloc) did not build' >&2
-    cat "$TMP/b26rt-build.log" >&2
+# The real stdlib imports json_parse (§4.16/§4.17 link coupling), so the
+# runtime project links json.o as well. json.ast cannot join the project
+# sources: it re-declares Buf / VecPtr, which the single-program project
+# build rejects as duplicate structures — it is built standalone (the
+# same build-cn-obj --language en path pack uses) and linked in.
+for tu in std widget main; do
+    (cd "$TMP/b26rt" && "$ASTER_BIN" build-cn-obj --project "$TMP/b26rt/aster.proj" "src/$tu.ast" -o "$TMP/b26rt/$tu.o" >"$TMP/b26rt-$tu.log" 2>&1) || {
+        echo "FAIL: B26 runtime project TU $tu did not build" >&2
+        cat "$TMP/b26rt-$tu.log" >&2
+        exit 1
+    }
+done
+"$ASTER_BIN" build-cn-obj --language en "$ROOT/stdlib/json.ast" -o "$TMP/b26rt/json.o" >"$TMP/b26rt-json.log" 2>&1 || {
+    echo 'FAIL: B26 runtime project json.o did not build' >&2
+    cat "$TMP/b26rt-json.log" >&2
+    exit 1
+}
+"$ASTER_BIN" link-obj "$TMP/b26rt/main.o" "$TMP/b26rt/widget.o" "$TMP/b26rt/std.o" "$TMP/b26rt/json.o" -o "$TMP/b26rt/b26rt" >"$TMP/b26rt-link.log" 2>&1 || {
+    echo 'FAIL: B26 runtime project (class + real stdlib alloc) did not link' >&2
+    cat "$TMP/b26rt-link.log" >&2
     exit 1
 }
 if [ "$CAN_RUN" -eq 1 ]; then
-    if "$RUNNER" "$TMP/b26rt/build/b26rt"; then status=0; else status=$?; fi
+    if "$RUNNER" "$TMP/b26rt/b26rt"; then status=0; else status=$?; fi
     [ "$status" -eq 41 ] || { echo "FAIL: B26 runtime returned $status, expected 41" >&2; exit 1; }
 else
     echo 'SKIP: execution requires qemu-aarch64 or AArch64 Linux'

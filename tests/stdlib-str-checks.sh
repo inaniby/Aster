@@ -4,7 +4,7 @@
 #
 # Layers:
 #   [1] strict build of the compiler
-#   [2] the library object: 109 routines, 23 globals, 1 UND
+#   [2] the library object: 128 routines, 57 globals, 2 UND (null + json_parse from json.o)
 #   [3] the demo runs and prints its summary line
 #   [4] the C twin agrees byte for byte (strtoll/strtod/snprintf are the oracle)
 #   [5] edges: INT64_MIN, base 0 auto-detection, consumed counts, ".5", "1.",
@@ -39,16 +39,21 @@ ok 'compiler built'
 printf '%s\n' '[2/9] the library object'
 "$ASTER" build-obj stdlib/aster_std.ast -o "$OUT/std.o" >"$OUT/std.log" 2>&1 \
     || fail "the library did not build: $(head -3 "$OUT/std.log")"
-grep -q '109 functions, 23 globals' "$OUT/std.log" || fail "the library's shape changed: $(tail -1 "$OUT/std.log")"
+grep -q '128 functions, 57 globals' "$OUT/std.log" || fail "the library's shape changed: $(tail -1 "$OUT/std.log")"
 und=$(readelf -sW "$OUT/std.o" | awk '$7=="UND"' | wc -l)
-[ "$und" = 1 ] || fail "the library imports $und symbols, expected only the ELF null"
-ok '109 routines, 23 globals, 1 UND entry'
+[ "$und" = 2 ] || fail "the library imports $und symbols, expected the ELF null plus json_parse"
+readelf -sW "$OUT/std.o" | awk '$7=="UND" && $8=="json_parse"' | grep -q json_parse \
+    || fail 'the library does not import json_parse'
+"$ASTER" build-cn-obj --language en stdlib/json.ast -o "$OUT/json.o" >"$OUT/json.log" 2>&1 \
+    || fail "the JSON object did not build: $(tail -3 "$OUT/json.log")"
+grep -q '23 functions' "$OUT/json.log" || fail "the JSON shape changed: $(tail -1 "$OUT/json.log")"
+ok '128 routines, 57 globals, 2 UND entries (null + json_parse)'
 
 printf '%s\n' '[3/9] the demo runs'
 cp tests/stdlib-str-demo.ast "$OUT/demo.ast"
 "$ASTER" build-obj "$OUT/demo.ast" -o "$OUT/demo.o" >"$OUT/demo.log" 2>&1 \
     || fail "the demo did not compile: $(tail -3 "$OUT/demo.log")"
-"$ASTER" link-obj "$OUT/demo.o" "$OUT/std.o" -o "$OUT/demo" >"$OUT/link.log" 2>&1 \
+"$ASTER" link-obj "$OUT/demo.o" "$OUT/std.o" "$OUT/json.o" -o "$OUT/demo" >"$OUT/link.log" 2>&1 \
     || fail "the demo did not link: $(tail -2 "$OUT/link.log")"
 chmod +x "$OUT/demo"
 (cd "$OUT" && "$RUNNER" ./demo > demo.out 2>&1) || fail "the demo exited $?"
@@ -110,7 +115,7 @@ fn main() : i32 {
 }
 AST
 "$ASTER" build-obj "$OUT/edge.ast" -o "$OUT/edge.o" >/dev/null 2>&1 || fail 'the edge fixture did not compile'
-"$ASTER" link-obj "$OUT/edge.o" "$OUT/std.o" -o "$OUT/edge" >/dev/null 2>&1 || fail 'the edge fixture did not link'
+"$ASTER" link-obj "$OUT/edge.o" "$OUT/std.o" "$OUT/json.o" -o "$OUT/edge" >/dev/null 2>&1 || fail 'the edge fixture did not link'
 chmod +x "$OUT/edge"
 set +e; (cd "$OUT" && "$RUNNER" ./edge); rc=$?; set -e
 [ "$rc" = 0 ] || fail "the edge fixture returned $rc (each code names its case)"
@@ -145,7 +150,7 @@ fn main() : i32 {
 }
 AST
 "$ASTER" build-obj "$OUT/lines.ast" -o "$OUT/lines.o" >/dev/null 2>&1 || fail 'the lines fixture did not compile'
-"$ASTER" link-obj "$OUT/lines.o" "$OUT/std.o" -o "$OUT/lines" >/dev/null 2>&1 || fail 'the lines fixture did not link'
+"$ASTER" link-obj "$OUT/lines.o" "$OUT/std.o" "$OUT/json.o" -o "$OUT/lines" >/dev/null 2>&1 || fail 'the lines fixture did not link'
 chmod +x "$OUT/lines"
 set +e; (cd "$OUT" && "$RUNNER" ./lines); rc=$?; set -e
 [ "$rc" = 0 ] || fail "the lines fixture returned $rc"
@@ -237,7 +242,7 @@ fn main() : i32 {
 AST
 "$ASTER" build-obj "$OUT/case.ast" -o "$OUT/case.o" >"$OUT/case.log" 2>&1 \
     || fail "the case program did not build: $(head -3 "$OUT/case.log")"
-"$ASTER" link-obj "$OUT/case.o" "$OUT/std.o" -o "$OUT/case" >"$OUT/case.link.log" 2>&1 \
+"$ASTER" link-obj "$OUT/case.o" "$OUT/std.o" "$OUT/json.o" -o "$OUT/case" >"$OUT/case.link.log" 2>&1 \
     || fail "the case program did not link: $(head -3 "$OUT/case.link.log")"
 chmod +x "$OUT/case"
 st=0; "$RUNNER" "$OUT/case" >/dev/null 2>&1 || st=$?
@@ -258,7 +263,7 @@ cmp -s stdlib/aster_std.ast "$OUT/mutant_lib.ast" && fail 'the magnitude mutatio
 "$ASTER" build-obj "$OUT/mutant_lib.ast" -o "$OUT/mutant.o" >/dev/null 2>&1 || fail 'the mutant library did not build'
 cp "$OUT/mutant_lib.ast" "$OUT/ailib.ast"
 "$ASTER" build-obj "$OUT/demo.ast" -o "$OUT/mdemo.o" >/dev/null 2>&1 || fail 'the mutated demo did not compile'
-"$ASTER" link-obj "$OUT/mdemo.o" "$OUT/mutant.o" -o "$OUT/mdemo" >/dev/null 2>&1 || fail 'the mutated demo did not link'
+"$ASTER" link-obj "$OUT/mdemo.o" "$OUT/mutant.o" "$OUT/json.o" -o "$OUT/mdemo" >/dev/null 2>&1 || fail 'the mutated demo did not link'
 chmod +x "$OUT/mdemo"
 set +e; (cd "$OUT" && "$RUNNER" ./mdemo > mut.out 2>&1); set -e
 cmp -s "$OUT/mut.out" "$OUT/demo.out" && fail 'the mutant produced the demo line — the u64 magnitude is not load-bearing'

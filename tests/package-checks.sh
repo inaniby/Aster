@@ -1,6 +1,6 @@
 #!/bin/sh
 # Package format checks (stdlib §11): `aster pack` builds the standard
-# library package (manifest + canonical sources + prebuilt std.o),
+# library package (manifest + canonical sources + prebuilt std.o + json.o),
 # `aster pack --check` fails when the sources and the manifest disagree,
 # `aster complete` reads the manifest (not the sources); the file's
 # language picks the display name (D-ZH: zh lists every export, showing the
@@ -22,10 +22,12 @@ echo '[1/10] pack generates a complete manifest'
 grep -q 'packed standard' "$TMP/pack.log" || fail 'pack did not report the package'
 [ -f "$TMP/pkg/manifest.json" ] || fail 'manifest.json missing'
 [ -f "$TMP/pkg/std.o" ] || fail 'std.o missing'
+[ -f "$TMP/pkg/json.o" ] || fail 'json.o missing'
 [ -f "$TMP/pkg/aster_std.ast" ] || fail 'pack did not copy aster_std.ast'
 [ -f "$TMP/pkg/aster_core.ast" ] || fail 'pack did not copy aster_core.ast'
 [ -f "$TMP/pkg/cn/string-zh.ast" ] || fail 'pack did not copy cn/string-zh.ast'
 [ -f "$TMP/pkg/cn/string-en.ast" ] || fail 'pack did not copy cn/string-en.ast'
+[ -f "$TMP/pkg/json.ast" ] || fail 'pack did not copy json.ast'
 python3 - "$TMP/pkg/manifest.json" <<'PY' || fail 'manifest contents are wrong'
 import json, sys
 m = json.load(open(sys.argv[1]))
@@ -33,14 +35,14 @@ assert m["name"] == "standard", m["name"]
 assert m["name_zh"] == "标准库", m["name_zh"]
 assert m["version"] == "0.23.82-dev", m["version"]
 assert [f["path"] for f in m["files"]] == [
-    "aster_std.ast", "aster_core.ast", "cn/string-zh.ast", "cn/string-en.ast", "std.o"], m["files"]
+    "aster_std.ast", "aster_core.ast", "cn/string-zh.ast", "cn/string-en.ast", "json.ast", "std.o", "json.o"], m["files"]
 kinds = {}
 for e in m["exports"]:
     kinds[e["kind"]] = kinds.get(e["kind"], 0) + 1
     assert set(e) == {"name", "name_zh", "kind", "signature", "package", "doc", "doc_en"}, e
     assert e["doc"] != "", e
     assert e["doc_en"] != "", e
-assert kinds == {"function": 115, "struct": 5, "const": 13, "global": 10}, kinds
+assert kinds == {"function": 157, "struct": 8, "const": 26, "global": 16}, kinds
 # Every export carries a bilingual doc comment (stdlib sources document
 # every public declaration in Chinese and in English); spot-check one
 # of each kind in both languages.
@@ -69,11 +71,27 @@ assert [(e["name"], e["name_zh"]) for e in text] == [
     ("length", "长度"), ("concat", "拼接"), ("equals", "相等"), ("less", "更小"),
     ("print", "输出"), ("eprint", "输出错误")], text
 assert sorted(e["name"] for e in m["exports"] if e["kind"] == "struct") == [
-    "AsterStringView", "Buf", "Map", "Vec32", "VecPtr"]
+    "AsterStringView", "Buf", "JsonMember", "JsonParser", "Json值", "Map", "Vec32", "VecPtr"]
+# The §4.16 JSON sub-package carries the four public routines, the nine
+# constants, the Json值 struct and its two internal structs, plus the
+# nineteen __json_* helpers (the manifest lists internal helpers too,
+# like §4's 109 routines).
+jsonpkg = [e for e in m["exports"] if e["package"] == "standard.json"]
+assert sorted(e["name"] for e in jsonpkg) == [
+    "JsonMember", "JsonParser", "Json值",
+    "__json_expect", "__json_hexchar", "__json_hexval", "__json_init_node",
+    "__json_is_digit", "__json_member_index", "__json_parse_array",
+    "__json_parse_number", "__json_parse_object", "__json_parse_string",
+    "__json_parse_value", "__json_reverse", "__json_skip_ws", "__json_wb",
+    "__json_write_frac", "__json_write_i64", "__json_write_text",
+    "__json_write_value", "__json_ws",
+    "json_at", "json_get", "json_parse", "json_write",
+    "kJsonArray", "kJsonBool", "kJsonErrNoMem", "kJsonFrac", "kJsonInt",
+    "kJsonMaxDepth", "kJsonNull", "kJsonObject", "kJsonText"], jsonpkg
 PY
 # Every routine the sources declare must appear in the manifest, and every
 # file hash must be the file's real sha256.
-for f in aster_std aster_core; do
+for f in aster_std aster_core json; do
     awk '/^fn /{name=$2; sub(/\(.*/,"",name); print name}' "$ROOT/stdlib/$f.ast" > "$TMP/$f.names"
     while read -r name; do
         grep -q "\"name\": \"$name\"" "$TMP/pkg/manifest.json" \
@@ -85,7 +103,7 @@ for pair in "长度 length" "拼接 concat" "相等 equals" "更小 less" "输�
     grep -q "\"name_zh\": \"$1\"" "$TMP/pkg/manifest.json" || fail "manifest is missing $1"
     grep -q "\"name\": \"$2\"" "$TMP/pkg/manifest.json" || fail "manifest is missing $2"
 done
-for f in aster_std.ast aster_core.ast cn/string-zh.ast cn/string-en.ast; do
+for f in aster_std.ast aster_core.ast cn/string-zh.ast cn/string-en.ast json.ast; do
     h=$(sha256sum "$ROOT/stdlib/$f" | awk '{print $1}')
     grep -q "\"path\": \"$f\", \"sha256\": \"$h\"" "$TMP/pkg/manifest.json" \
         || fail "manifest hash is wrong for $f"
@@ -97,6 +115,14 @@ grep -q "\"path\": \"std.o\", \"sha256\": \"$h\"" "$TMP/pkg/manifest.json" \
 # std.o is the object `build-obj` produces from the same source, byte for byte.
 "$ASTER_BIN" build-obj "$ROOT/stdlib/aster_std.ast" -o "$TMP/std-ref.o" > /dev/null 2>&1
 cmp "$TMP/pkg/std.o" "$TMP/std-ref.o" || fail 'std.o differs from build-obj output'
+# The manifest's json.o hash must be the packaged json.o file's real sha256.
+h=$(sha256sum "$TMP/pkg/json.o" | awk '{print $1}')
+grep -q "\"path\": \"json.o\", \"sha256\": \"$h\"" "$TMP/pkg/manifest.json" \
+    || fail 'manifest hash is wrong for json.o'
+# json.o is the object `build-cn-obj --language en` produces from the same
+# source, byte for byte.
+"$ASTER_BIN" build-cn-obj --language en "$ROOT/stdlib/json.ast" -o "$TMP/json-ref.o" > /dev/null 2>&1
+cmp "$TMP/pkg/json.o" "$TMP/json-ref.o" || fail 'json.o differs from build-cn-obj output'
 # Packing twice is deterministic.
 "$ASTER_BIN" pack --src-dir "$ROOT/stdlib" --out "$TMP/pkg2" > /dev/null 2>&1
 cmp "$TMP/pkg/manifest.json" "$TMP/pkg2/manifest.json" || fail 'pack is not deterministic'
@@ -264,7 +290,7 @@ grep -q '^输出错误' "$TMP/complete-zh.txt" || fail 'zh completion is missing
 # its English name, not hidden; an export with a Chinese name is shown
 # under that name (so `length` the row is absent, it is the 长度 row).
 grep -q '^memcpy' "$TMP/complete-zh.txt" || fail 'zh completion hid English-only memcpy'
-[ "$(grep -c . "$TMP/complete-zh.txt")" = '143' ] || fail "zh completion listed $(grep -c . "$TMP/complete-zh.txt") rows, expected 143"
+[ "$(grep -c . "$TMP/complete-zh.txt")" = '207' ] || fail "zh completion listed $(grep -c . "$TMP/complete-zh.txt") rows, expected 207"
 "$ASTER_BIN" complete "$TMP/pkg2" "$TMP/file-en.ast" > "$TMP/complete-en.txt" 2>&1
 grep -q '^length' "$TMP/complete-en.txt" || fail 'en completion is missing length'
 grep -q '^memcpy' "$TMP/complete-en.txt" || fail 'en completion is missing memcpy'
@@ -283,17 +309,17 @@ grep -q '^memcpy' "$TMP/complete-flagwins.txt" || fail '--language zh hid memcpy
 python3 - "$TMP/complete-zh.json" <<'PY' || fail 'complete --format json is wrong'
 import json, sys
 entries = json.load(open(sys.argv[1]))
-# D-ZH: zh JSON lists all 143 exports (it used to list only the 6 with a
+# D-ZH: zh JSON lists all 207 exports (it used to list only the 6 with a
 # Chinese name); the bilingual pairs keep both spellings.
-assert len(entries) == 143, len(entries)
+assert len(entries) == 207, len(entries)
 assert sorted((e["name"], e["name_zh"]) for e in entries if e["name_zh"]) == sorted([
     ("length", "长度"), ("concat", "拼接"), ("equals", "相等"), ("less", "更小"),
     ("print", "输出"), ("eprint", "输出错误")]), entries
 assert [e["name_zh"] for e in entries if e["name"] == "memcpy"] == [""], entries
 PY
 "$ASTER_BIN" complete --language en --format json "$TMP/pkg2" > "$TMP/complete-en.json" 2>&1
-python3 -c "import json,sys; assert len(json.load(open(sys.argv[1]))) == 143" "$TMP/complete-en.json" \
-    || fail 'complete --format json (en) does not list all 143 exports'
+python3 -c "import json,sys; assert len(json.load(open(sys.argv[1]))) == 207" "$TMP/complete-en.json" \
+    || fail 'complete --format json (en) does not list all 207 exports'
 
 echo '[4/10] [package] version check passes, and [package] does not disturb [language]'
 mkdir -p "$TMP/proj-ok/src" "$TMP/proj-ok/packages"
@@ -493,7 +519,10 @@ echo '[10/10] doc comments are extracted into the manifest and complete'
 # separated from its declaration by a blank line, a /** hidden inside
 # a // line comment, a /** inside a string literal, and doc comments on
 # a struct, a const and a global. The bilingual pair carries the same
-# pair in both files.
+# pair in both files. A minimal json.ast stands in for the §4.16 JSON
+# source: pack now requires all five sources and builds json.o, so the
+# fixture must provide it too (its one routine also covers doc extraction
+# for the standard.json sub-package).
 mkdir -p "$TMP/docsrc/cn"
 cat > "$TMP/docsrc/aster_std.ast" <<'SRC'
 /** 中文一句。
@@ -565,6 +594,15 @@ fn length(value: string): i64 {
     return 0;
 }
 SRC
+cat > "$TMP/docsrc/json.ast" <<'SRC'
+// aster:language=en
+package 标准库.JSON = standard.json;
+
+/** JSON 夹具例程。
+ * @en A JSON fixture routine.
+ */
+fn json_doc_probe(a: i32) : i32 { return a; }
+SRC
 "$ASTER_BIN" pack --src-dir "$TMP/docsrc" --out "$TMP/docpkg" > /dev/null 2>&1 \
     || fail 'aster pack failed on the doc fixture'
 python3 - "$TMP/docpkg/manifest.json" <<'PY' || fail 'doc extraction is wrong'
@@ -584,6 +622,7 @@ assert docs["seven"] == ("Doc above a string that mentions a doc comment.", ""),
 assert docs["eight"] == ("只有中文。", ""), docs["eight"]
 assert docs["nine"] == ("", "English only."), docs["nine"]
 assert docs["length"] == ("返回字符串的长度。", "Return the length of the string."), docs["length"]
+assert docs["json_doc_probe"] == ("JSON 夹具例程。", "A JSON fixture routine."), docs["json_doc_probe"]
 PY
 # complete shows the doc in the file's language in both formats; a
 # doc-less export still shows an empty doc column, and a Chinese-only

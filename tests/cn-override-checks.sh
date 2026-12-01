@@ -116,10 +116,11 @@ SRC
 "$ASTER_BIN" build-cn-obj "$TMP/override-zh.ast" -o "$TMP/override-zh.o"
 "$ASTER_BIN" build-cn-obj --language en "$TMP/override-en.ast" -o "$TMP/override-en.o"
 "$ASTER_BIN" build-obj "$ROOT/stdlib/aster_std.ast" -o "$TMP/aster_std.o"
+"$ASTER_BIN" build-cn-obj --language en "$ROOT/stdlib/json.ast" -o "$TMP/json.o"
 
 if [ "$CAN_RUN" -eq 1 ]; then
     for language in zh en; do
-        "$ASTER_BIN" link-obj "$TMP/override-$language.o" "$TMP/aster_std.o" \
+        "$ASTER_BIN" link-obj "$TMP/override-$language.o" "$TMP/aster_std.o" "$TMP/json.o" \
             -o "$TMP/override-$language"
         if "$RUNNER" "$TMP/override-$language"; then status=0; else status=$?; fi
         [ "$status" -eq 161 ]
@@ -197,7 +198,7 @@ for language in zh en; do
             -o "$TMP/static-fields-$language.o"
     fi
     if [ "$CAN_RUN" -eq 1 ]; then
-        "$ASTER_BIN" link-obj "$TMP/static-fields-$language.o" "$TMP/aster_std.o" \
+        "$ASTER_BIN" link-obj "$TMP/static-fields-$language.o" "$TMP/aster_std.o" "$TMP/json.o" \
             -o "$TMP/static-fields-$language"
         if "$RUNNER" "$TMP/static-fields-$language"; then status=0; else status=$?; fi
         [ "$status" -eq 20 ] || {
@@ -698,7 +699,7 @@ for language in zh en; do
         "$TMP/instance-function-array-$language.ast" \
         -o "$TMP/instance-function-array-$language.o"
     if [ "$CAN_RUN" -eq 1 ]; then
-        "$ASTER_BIN" link-obj "$TMP/instance-function-array-$language.o" "$TMP/aster_std.o" \
+        "$ASTER_BIN" link-obj "$TMP/instance-function-array-$language.o" "$TMP/aster_std.o" "$TMP/json.o" \
             -o "$TMP/instance-function-array-$language"
         if "$RUNNER" "$TMP/instance-function-array-$language"; then status=0; else status=$?; fi
         [ "$status" -eq 84 ] || {

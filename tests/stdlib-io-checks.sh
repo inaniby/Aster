@@ -8,7 +8,7 @@
 #
 # Layers:
 #   [1] strict build of the compiler
-#   [2] the library object: 109 routines, 23 globals, 1 UND
+#   [2] the library object: 128 routines, 57 globals, 2 UND (null + json_parse from json.o)
 #   [3] the demo runs and prints its summary line (through `include` + link)
 #   [4] the C twin agrees byte for byte
 #   [5] files: round trip, size, a missing path answers 0
@@ -45,16 +45,21 @@ ok 'compiler built'
 printf '%s\n' '[2/9] the library object'
 "$ASTER" build-obj stdlib/aster_std.ast -o "$OUT/std.o" >"$OUT/std.log" 2>&1 \
     || fail "the library did not build: $(head -3 "$OUT/std.log")"
-grep -q '109 functions, 23 globals' "$OUT/std.log" || fail "the library's shape changed: $(tail -1 "$OUT/std.log")"
+grep -q '128 functions, 57 globals' "$OUT/std.log" || fail "the library's shape changed: $(tail -1 "$OUT/std.log")"
 und=$(readelf -sW "$OUT/std.o" | awk '$7=="UND"' | wc -l)
-[ "$und" = 1 ] || fail "the library imports $und symbols, expected only the ELF null"
-ok '109 routines, 23 globals, 1 UND entry'
+[ "$und" = 2 ] || fail "the library imports $und symbols, expected the ELF null plus json_parse"
+readelf -sW "$OUT/std.o" | awk '$7=="UND" && $8=="json_parse"' | grep -q json_parse \
+    || fail 'the library does not import json_parse'
+"$ASTER" build-cn-obj --language en stdlib/json.ast -o "$OUT/json.o" >"$OUT/json.log" 2>&1 \
+    || fail "the JSON object did not build: $(tail -3 "$OUT/json.log")"
+grep -q '23 functions' "$OUT/json.log" || fail "the JSON shape changed: $(tail -1 "$OUT/json.log")"
+ok '128 routines, 57 globals, 2 UND entries (null + json_parse)'
 
 printf '%s\n' '[3/9] the demo runs'
 cp tests/stdlib-io-demo.ast "$OUT/demo.ast"
 "$ASTER" build-obj "$OUT/demo.ast" -o "$OUT/demo.o" >"$OUT/demo.log" 2>&1 \
     || fail "the demo did not compile: $(tail -3 "$OUT/demo.log")"
-"$ASTER" link-obj "$OUT/demo.o" "$OUT/std.o" -o "$OUT/demo" >"$OUT/link.log" 2>&1 \
+"$ASTER" link-obj "$OUT/demo.o" "$OUT/std.o" "$OUT/json.o" -o "$OUT/demo" >"$OUT/link.log" 2>&1 \
     || fail "the demo did not link: $(tail -2 "$OUT/link.log")"
 chmod +x "$OUT/demo"
 (cd "$OUT" && "$RUNNER" ./demo > demo.out 2>&1) || fail "the demo exited $?"
@@ -87,7 +92,7 @@ fn main() : i32 {
 AST
 cp "$OUT/files.ast" "$OUT/files2.ast"
 "$ASTER" build-obj "$OUT/files.ast" -o "$OUT/files.o" >/dev/null 2>&1 || fail 'files.ast did not compile'
-"$ASTER" link-obj "$OUT/files.o" "$OUT/std.o" -o "$OUT/files" >/dev/null 2>&1 || fail 'files.ast did not link'
+"$ASTER" link-obj "$OUT/files.o" "$OUT/std.o" "$OUT/json.o" -o "$OUT/files" >/dev/null 2>&1 || fail 'files.ast did not link'
 chmod +x "$OUT/files"
 set +e; (cd "$OUT" && "$RUNNER" ./files >/dev/null 2>&1); rc=$?; set -e
 [ "$rc" = 0 ] || fail "the files fixture returned $rc"
@@ -116,7 +121,7 @@ fn main() : i32 {
 }
 AST
 "$ASTER" build-obj "$OUT/arena.ast" -o "$OUT/arena.o" >/dev/null 2>&1 || fail 'arena.ast did not compile'
-"$ASTER" link-obj "$OUT/arena.o" "$OUT/std.o" -o "$OUT/arena" >/dev/null 2>&1 || fail 'arena.ast did not link'
+"$ASTER" link-obj "$OUT/arena.o" "$OUT/std.o" "$OUT/json.o" -o "$OUT/arena" >/dev/null 2>&1 || fail 'arena.ast did not link'
 chmod +x "$OUT/arena"
 set +e; (cd "$OUT" && "$RUNNER" ./arena); rc=$?; set -e
 [ "$rc" = 0 ] || fail "the arena fixture returned $rc"
@@ -166,7 +171,7 @@ cmp -s stdlib/aster_std.ast "$OUT/mutant_lib.ast" && fail 'the stat-offset mutat
 "$ASTER" build-obj "$OUT/mutant_lib.ast" -o "$OUT/mutant.o" >/dev/null 2>&1 || fail 'the mutant library did not build'
 cp "$OUT/mutant_lib.ast" "$OUT/aiolib.ast"
 "$ASTER" build-obj "$OUT/demo.ast" -o "$OUT/mdemo.o" >/dev/null 2>&1 || fail 'the mutated demo did not compile'
-"$ASTER" link-obj "$OUT/mdemo.o" "$OUT/mutant.o" -o "$OUT/mdemo" >/dev/null 2>&1 || fail 'the mutated demo did not link'
+"$ASTER" link-obj "$OUT/mdemo.o" "$OUT/mutant.o" "$OUT/json.o" -o "$OUT/mdemo" >/dev/null 2>&1 || fail 'the mutated demo did not link'
 chmod +x "$OUT/mdemo"
 set +e; (cd "$OUT" && "$RUNNER" ./mdemo > mut.out 2>&1); set -e
 cmp -s "$OUT/mut.out" "$OUT/demo.out" && fail 'the mutant produced the demo line — the terminator is not load-bearing'

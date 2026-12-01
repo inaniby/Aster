@@ -53,18 +53,22 @@ fi
 run(){ sh tests/run-aarch64.sh "$@"; }
 
 # ---------------------------------------------------------------------------
-# [3/8] The delivery shape, then the differential: build the library object,
-# build the consumer object, link-obj them in main-first order, and compare
-# every byte and the exit status against the C twin.
+# [3/8] The delivery shape, then the differential: build the library object
+# plus json.o (std.o imports json_parse from it), build the consumer object,
+# link-obj them in main-first order, and compare every byte and the exit
+# status against the C twin.
 printf '%s\n' '[3/8] Differential: std.o + demo.o linked vs the C twin'
 if ! "$OUT/aster" build-obj stdlib/aster_std.ast -o "$W/std.o" >"$W/std.log" 2>&1; then
     echo "FAIL: stdlib build-obj failed:" >&2; cat "$W/std.log" >&2; exit 1
 fi
+if ! "$OUT/aster" build-cn-obj --language en stdlib/json.ast -o "$W/json.o" >"$W/json.log" 2>&1; then
+    echo "FAIL: JSON build-cn-obj failed:" >&2; cat "$W/json.log" >&2; exit 1
+fi
 if ! "$OUT/aster" build-obj examples/stdlib_demo.ast -o "$W/demo.o" >"$W/demo.log" 2>&1; then
     echo "FAIL: demo build-obj failed:" >&2; cat "$W/demo.log" >&2; exit 1
 fi
-if ! "$OUT/aster" link-obj "$W/demo.o" "$W/std.o" -o "$W/demo" >"$W/link.log" 2>&1; then
-    echo "FAIL: link-obj demo.o std.o failed:" >&2; cat "$W/link.log" >&2; exit 1
+if ! "$OUT/aster" link-obj "$W/demo.o" "$W/std.o" "$W/json.o" -o "$W/demo" >"$W/link.log" 2>&1; then
+    echo "FAIL: link-obj demo.o std.o json.o failed:" >&2; cat "$W/link.log" >&2; exit 1
 fi
 # The twin is built with -Wall -Wextra like everything else in this project:
 # the oracle is a shipped artifact, and a warning there is future drift.
@@ -125,18 +129,24 @@ reject "calling a stdlib routine without declaring it extern" \
     "call to undeclared function: strlen"
 
 # ---------------------------------------------------------------------------
-# [5/8] Self-containedness: the library object defines every symbol it uses.
-# The only UND entry is the ELF null symbol at index 0 — there is no libc
-# import, no external anything. This is the zero-dependency discipline made
+# [5/8] Self-containedness: the library object imports exactly one symbol,
+# json_parse, provided by json.o (§4.16/§4.17 link coupling). The other UND
+# entry is the ELF null symbol at index 0 — there is no libc import, no
+# external anything else. This is the zero-dependency discipline made
 # checkable.
-printf '%s\n' '[5/8] Self-contained: std.o imports nothing'
+printf '%s\n' '[5/8] Self-contained: std.o imports exactly json_parse (from json.o)'
 und=$(readelf -sW "$W/std.o" | awk '$7=="UND"' | wc -l)
-if [ "$und" -ne 1 ]; then
-    echo "FAIL: std.o has $und UND symbols, expected exactly 1 (the ELF null symbol)" >&2
+if [ "$und" -ne 2 ]; then
+    echo "FAIL: std.o has $und UND symbols, expected exactly 2 (the ELF null symbol + json_parse)" >&2
     readelf -sW "$W/std.o" | awk '$7=="UND"' >&2
     exit 1
 fi
-printf 'PASS: std.o — 1 UND entry (the null symbol), 109 functions, 23 globals defined\n'
+if ! readelf -sW "$W/std.o" | awk '$7=="UND" && $8=="json_parse"' | grep -q json_parse; then
+    echo "FAIL: std.o's only import is not json_parse" >&2
+    readelf -sW "$W/std.o" | awk '$7=="UND"' >&2
+    exit 1
+fi
+printf 'PASS: std.o — 2 UND entries (null + json_parse), 128 functions, 57 globals defined\n'
 
 # ---------------------------------------------------------------------------
 # [6/8] One definition per symbol: linking a second object that also defines
@@ -145,7 +155,7 @@ printf 'PASS: std.o — 1 UND entry (the null symbol), 109 functions, 23 globals
 printf '%s\n' '[6/8] Duplicate definitions are refused by link-obj'
 printf 'fn memcpy(dst: ptr<u8>, src: ptr<u8>, n: i32) : i32 { return n; }\n' > "$W/dup_helper.ast"
 "$OUT/aster" build-obj "$W/dup_helper.ast" -o "$W/dup_helper.o" >/dev/null 2>&1
-if "$OUT/aster" link-obj "$W/demo.o" "$W/std.o" "$W/dup_helper.o" -o "$W/dup" >"$W/dup.log" 2>&1; then
+if "$OUT/aster" link-obj "$W/demo.o" "$W/std.o" "$W/json.o" "$W/dup_helper.o" -o "$W/dup" >"$W/dup.log" 2>&1; then
     echo "FAIL: link-obj accepted two definitions of memcpy" >&2; exit 1
 fi
 if ! grep -q "duplicate global symbol 'memcpy'" "$W/dup.log"; then

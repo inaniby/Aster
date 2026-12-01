@@ -155,6 +155,7 @@ for array_interface_language in zh en; do
 done
 
 "$ASTER_BIN" build-obj "$ROOT/stdlib/aster_std.ast" -o "$TMP/aster_std.o"
+"$ASTER_BIN" build-cn-obj --language en "$ROOT/stdlib/json.ast" -o "$TMP/json.o"
 
 cat > "$TMP/omitted-void-interface-zh.ast" <<'SRC'
 // aster:language=zh
@@ -202,15 +203,15 @@ SRC
     -o "$TMP/omitted-void-interface-en.o"
 cmp "$TMP/omitted-void-interface-zh.o" "$TMP/omitted-void-interface-en.o"
 if [ "$CAN_RUN" -eq 1 ]; then
-    "$ASTER_BIN" link-obj "$TMP/omitted-void-interface-zh.o" "$TMP/aster_std.o" \
+    "$ASTER_BIN" link-obj "$TMP/omitted-void-interface-zh.o" "$TMP/aster_std.o" "$TMP/json.o" \
         -o "$TMP/omitted-void-interface"
     if "$RUNNER" "$TMP/omitted-void-interface"; then status=0; else status=$?; fi
     [ "$status" -eq 2 ]
 fi
 
 if [ "$CAN_RUN" -eq 1 ]; then
-    "$ASTER_BIN" link-obj "$TMP/interface-zh.o" "$TMP/aster_std.o" -o "$TMP/interface-zh"
-    "$ASTER_BIN" link-obj "$TMP/interface-en.o" "$TMP/aster_std.o" -o "$TMP/interface-en"
+    "$ASTER_BIN" link-obj "$TMP/interface-zh.o" "$TMP/aster_std.o" "$TMP/json.o" -o "$TMP/interface-zh"
+    "$ASTER_BIN" link-obj "$TMP/interface-en.o" "$TMP/aster_std.o" "$TMP/json.o" -o "$TMP/interface-en"
     if "$RUNNER" "$TMP/interface-zh"; then status=0; else status=$?; fi
     [ "$status" -eq 120 ]
     if "$RUNNER" "$TMP/interface-en"; then status=0; else status=$?; fi
@@ -279,7 +280,7 @@ SRC
             "$TMP/interface-storage-$language.ast" \
             -o "$TMP/interface-storage-$language.o"
         "$ASTER_BIN" link-obj "$TMP/interface-storage-$language.o" \
-            "$TMP/aster_std.o" -o "$TMP/interface-storage-$language"
+            "$TMP/aster_std.o" "$TMP/json.o" -o "$TMP/interface-storage-$language"
         if "$RUNNER" "$TMP/interface-storage-$language"; then status=0; else status=$?; fi
         [ "$status" -eq 0 ] || {
             echo "FAIL: $language interface field and array storage result was $status, expected 0" >&2
@@ -288,9 +289,9 @@ SRC
     done
 
     "$ASTER_BIN" link-obj "$TMP/array-parameter-interface-zh.o" \
-        "$TMP/aster_std.o" -o "$TMP/array-parameter-interface-zh"
+        "$TMP/aster_std.o" "$TMP/json.o" -o "$TMP/array-parameter-interface-zh"
     "$ASTER_BIN" link-obj "$TMP/array-parameter-interface-en.o" \
-        "$TMP/aster_std.o" -o "$TMP/array-parameter-interface-en"
+        "$TMP/aster_std.o" "$TMP/json.o" -o "$TMP/array-parameter-interface-en"
     if "$RUNNER" "$TMP/array-parameter-interface-zh"; then status=0; else status=$?; fi
     [ "$status" -eq 0 ]
     if "$RUNNER" "$TMP/array-parameter-interface-en"; then status=0; else status=$?; fi
@@ -357,7 +358,7 @@ SRC
             "$TMP/null-interface-$language.ast" \
             -o "$TMP/null-interface-$language.o"
         "$ASTER_BIN" link-obj "$TMP/null-interface-$language.o" \
-            "$TMP/aster_std.o" -o "$TMP/null-interface-$language"
+            "$TMP/aster_std.o" "$TMP/json.o" -o "$TMP/null-interface-$language"
         if "$RUNNER" "$TMP/null-interface-$language"; then status=0; else status=$?; fi
         [ "$status" -eq 133 ]
 
@@ -365,7 +366,7 @@ SRC
             "$TMP/null-returned-interface-$language.ast" \
             -o "$TMP/null-returned-interface-$language.o"
         "$ASTER_BIN" link-obj "$TMP/null-returned-interface-$language.o" \
-            "$TMP/aster_std.o" -o "$TMP/null-returned-interface-$language"
+            "$TMP/aster_std.o" "$TMP/json.o" -o "$TMP/null-returned-interface-$language"
         if "$RUNNER" "$TMP/null-returned-interface-$language"; then status=0; else status=$?; fi
         [ "$status" -eq 133 ]
     done
@@ -393,7 +394,7 @@ return reader.读取();
 SRC
     "$ASTER_BIN" build-cn-obj --language en --module-dir "$TMP/packages" \
         "$TMP/app/call-chinese.ast" -o "$TMP/call-chinese.o"
-    "$ASTER_BIN" link-obj "$TMP/call-chinese.o" "$TMP/aster_std.o" -o "$TMP/call-chinese"
+    "$ASTER_BIN" link-obj "$TMP/call-chinese.o" "$TMP/aster_std.o" "$TMP/json.o" -o "$TMP/call-chinese"
     if "$RUNNER" "$TMP/call-chinese"; then status=0; else status=$?; fi
     [ "$status" -eq 17 ]
 
@@ -417,7 +418,7 @@ SRC
 SRC
     "$ASTER_BIN" build-cn-obj --language zh --module-dir "$TMP/packages" \
         "$TMP/app/call-english.ast" -o "$TMP/call-english.o"
-    "$ASTER_BIN" link-obj "$TMP/call-english.o" "$TMP/aster_std.o" -o "$TMP/call-english"
+    "$ASTER_BIN" link-obj "$TMP/call-english.o" "$TMP/aster_std.o" "$TMP/json.o" -o "$TMP/call-english"
     if "$RUNNER" "$TMP/call-english"; then status=0; else status=$?; fi
     [ "$status" -eq 29 ]
 else

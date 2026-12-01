@@ -167,7 +167,7 @@ echo '[5/6] Chinese mode keeps both names; unsaved text never touches disk'
 python3 - "$TMP/zh.json" <<'PY' || fail 'zh completion lost a name'
 import json, sys
 entries = json.load(open(sys.argv[1]))
-assert len(entries) == 143, len(entries)
+assert len(entries) == 207, len(entries)
 assert sorted(e["name_zh"] for e in entries if e["name_zh"]) == \
     sorted(["长度", "拼接", "相等", "更小", "输出", "输出错误"]), entries
 assert "memcpy" in [e["name"] for e in entries], entries
@@ -191,11 +191,11 @@ cmp -s "$TMP/en1.json" "$TMP/en2.json" || fail 'no-cursor en JSON is not determi
 python3 - "$TMP/en1.json" <<'PY' || fail 'no-cursor en JSON is wrong'
 import json, sys
 entries = json.load(open(sys.argv[1]))
-assert len(entries) == 143, len(entries)
+assert len(entries) == 207, len(entries)
 assert set(entries[0]) == {"name", "name_zh", "kind", "signature", "package", "doc", "doc_en"}, entries[0]
 PY
 "$ASTER_BIN" complete --language en "$PKG" > "$TMP/en.txt" 2>&1
-[ "$(grep -c . "$TMP/en.txt")" = '143' ] || fail "no-cursor en text has $(grep -c . "$TMP/en.txt") lines, expected 143"
+[ "$(grep -c . "$TMP/en.txt")" = '207' ] || fail "no-cursor en text has $(grep -c . "$TMP/en.txt") lines, expected 207"
 if "$ASTER_BIN" complete --cursor 1:2 "$PKG" > /dev/null 2>&1; then fail '--cursor without a file must fail'; fi
 if "$ASTER_BIN" complete --stdin "$PKG" "$MAIN" < /dev/null > /dev/null 2>&1; then fail '--stdin without --cursor must fail'; fi
 if "$ASTER_BIN" complete --cursor xx "$PKG" "$MAIN" > /dev/null 2>&1; then fail 'a malformed --cursor must fail'; fi
