@@ -8906,7 +8906,21 @@ struct Sema {
         // when it returns a fn-pointer at all. A property of the declared
         // type (set once at the declaration, never by assignment), read by
         // funcSigOfExpr's Call branch so `let f: Cb = g();` is checked.
-        bool returnIsFunc=false; FuncSig returnFuncSig{}; };
+        bool returnIsFunc=false; FuncSig returnFuncSig{};
+        // v0.23.82-dev [d1idx] (A) A1b: the flow-tracked pointee track of
+        // each element of an array of addresses — the per-element
+        // counterpart of `pointee` above. Only constant subscripts are
+        // kept: a variable-subscript store clears the whole table (the
+        // written slot is unknown, so every slot is unknown). It rides
+        // in the Binding because that is what an IndexAssign has in hand
+        // (mutableBinding), and a Binding is copied by value wherever
+        // scopes are copied, so the table rides along for free; the
+        // control-flow join merges it per index by the same optimistic
+        // rule as `pointee` (see joinSnapshots). A global array's table
+        // lives in Sema::globalElemPointee instead, keyed by name. The
+        // default initializer keeps the existing aggregate initializers
+        // warning-free under -Werror=missing-field-initializers.
+        std::map<uint32_t,PointeeTrack> elemPointee{}; };
     unsigned typeDepth=0;
     const std::map<std::string,size_t>& arities;
     const std::set<std::string>& globalNames;
@@ -8970,6 +8984,13 @@ struct Sema {
     // deliberately not seeded from it. A local Binding answers first when
     // a name is shadowed.
     std::map<std::string,PointeeTrack> globalPointee;
+    // v0.23.82-dev [d1idx] (A) A1b: the global counterpart of
+    // Binding::elemPointee — the per-element pointee track of every
+    // file-scope array, keyed by (mangled) name. Reset by every check(),
+    // beside globalPointee, for the same reason: a global's initializer
+    // runs in the synthetic `__aster_init`, not in any function body,
+    // and is deliberately not seeded from it.
+    std::map<std::string,std::map<uint32_t,PointeeTrack>> globalElemPointee;
     int loopDepth=0;
     // v0.23.49-dev: the labels of the loops currently open, innermost last,
     // pushed beside every loopDepth change. A `break outer;` finds its loop
@@ -9485,15 +9506,24 @@ struct Sema {
     struct PointeeSnapshot {
         std::vector<std::map<std::string,PointeeTrack>> scopes;
         std::map<std::string,PointeeTrack> globals;
+        // v0.23.82-dev [d1idx] (A) A1b: the per-element tracks, parallel
+        // to the above — one map per scope (array name -> index -> track)
+        // plus the global map. A Binding's table is copied by value with
+        // the Binding, so only the snapshot needs the extra fields.
+        std::vector<std::map<std::string,std::map<uint32_t,PointeeTrack>>> elemScopes;
+        std::map<std::string,std::map<uint32_t,PointeeTrack>> elemGlobals;
     };
     PointeeSnapshot snapshotPointee() const {
         PointeeSnapshot s;
         for(const auto& sc:scopes){
             std::map<std::string,PointeeTrack> m;
-            for(const auto& kv:sc)m[kv.first]=kv.second.pointee;
+            std::map<std::string,std::map<uint32_t,PointeeTrack>> em;
+            for(const auto& kv:sc){m[kv.first]=kv.second.pointee;em[kv.first]=kv.second.elemPointee;}
             s.scopes.push_back(m);
+            s.elemScopes.push_back(em);
         }
         s.globals=globalPointee;
+        s.elemGlobals=globalElemPointee;
         return s;
     }
     void restorePointee(const PointeeSnapshot& s){
@@ -9503,6 +9533,14 @@ struct Sema {
                 if(it!=scopes[i].end())it->second.pointee=kv.second;
             }
         globalPointee=s.globals;
+        // v0.23.82-dev [d1idx] (A) A1b: the per-element tables restore
+        // beside the tracks above.
+        for(size_t i=0;i<s.elemScopes.size()&&i<scopes.size();++i)
+            for(const auto& kv:s.elemScopes[i]){
+                auto it=scopes[i].find(kv.first);
+                if(it!=scopes[i].end())it->second.elemPointee=kv.second;
+            }
+        globalElemPointee=s.elemGlobals;
     }
     // v0.23.82-dev [d1pp] (A): the optimistic join of two tracks. A track
     // is kept when both arms agree (the same one-level signature, or the
@@ -9581,6 +9619,55 @@ struct Sema {
         for(auto& kv:r.globals)
             if(b.globals.find(kv.first)==b.globals.end())
                 kv.second=joinPointeeTrack(kv.second,PointeeTrack{});
+        // v0.23.82-dev [d1idx] (A) A1b: the per-element tables join per
+        // (array, index) by the same optimistic rule as the tracks — a
+        // missing side is unknown, so a known track survives a one-armed
+        // write and two known-but-different tracks cancel to unknown.
+        // Without this, a write inside one arm would leak past the join
+        // and refuse a program that is correct on the other path.
+        for(size_t i=0;i<r.elemScopes.size()&&i<b.elemScopes.size();++i){
+            for(auto& kv:r.elemScopes[i]){
+                auto bit=b.elemScopes[i].find(kv.first);
+                if(bit!=b.elemScopes[i].end()){
+                    for(auto& ek:kv.second){
+                        auto eit=bit->second.find(ek.first);
+                        ek.second=eit!=bit->second.end()?joinPointeeTrack(ek.second,eit->second)
+                                                        :joinPointeeTrack(ek.second,PointeeTrack{});
+                    }
+                    for(const auto& ek:bit->second)
+                        if(kv.second.find(ek.first)==kv.second.end())
+                            kv.second[ek.first]=joinPointeeTrack(PointeeTrack{},ek.second);
+                } else {
+                    for(auto& ek:kv.second)ek.second=joinPointeeTrack(ek.second,PointeeTrack{});
+                }
+            }
+            for(const auto& kv:b.elemScopes[i])
+                if(r.elemScopes[i].find(kv.first)==r.elemScopes[i].end()){
+                    std::map<uint32_t,PointeeTrack> m;
+                    for(const auto& ek:kv.second)m[ek.first]=joinPointeeTrack(PointeeTrack{},ek.second);
+                    r.elemScopes[i][kv.first]=m;
+                }
+        }
+        for(const auto& kv:b.elemGlobals){
+            auto it=r.elemGlobals.find(kv.first);
+            if(it!=r.elemGlobals.end()){
+                for(auto& ek:it->second){
+                    auto eit=kv.second.find(ek.first);
+                    ek.second=eit!=kv.second.end()?joinPointeeTrack(ek.second,eit->second)
+                                                  :joinPointeeTrack(ek.second,PointeeTrack{});
+                }
+                for(const auto& ek:kv.second)
+                    if(it->second.find(ek.first)==it->second.end())
+                        it->second[ek.first]=joinPointeeTrack(PointeeTrack{},ek.second);
+            } else {
+                std::map<uint32_t,PointeeTrack> m;
+                for(const auto& ek:kv.second)m[ek.first]=joinPointeeTrack(PointeeTrack{},ek.second);
+                r.elemGlobals[kv.first]=m;
+            }
+        }
+        for(auto& kv:r.elemGlobals)
+            if(b.elemGlobals.find(kv.first)==b.elemGlobals.end())
+                for(auto& ek:kv.second)ek.second=joinPointeeTrack(ek.second,PointeeTrack{});
         return r;
     }
     // v0.23.82-dev [d1pp]: a write through a chain (`*pp = v`, pp -> p)
@@ -9604,6 +9691,52 @@ struct Sema {
         if(it->second.ty!=Ty::Ptr||it->second.isFunc)return;
         it->second.pointee=evalPointeeRhs(it->second.pointee,rhs);
     }
+    // v0.23.82-dev [d1idx] (A) A1b: the per-element track table of the
+    // array `name` — its local Binding's table (a static local answers
+    // under its local name and under its mangled global name, the same
+    // two routes funcSigOf takes — annotateExpr rewrites an Index's
+    // name to the mangled one before the DerefAssign lookups run), else
+    // the global table. Null when the name is not an array at all (a
+    // pointer variable indexed as `p[i]` writes through p into an array
+    // p merely points at, which no name here identifies).
+    const std::map<uint32_t,PointeeTrack>* elemPointeeTableOf(const std::string& name) const {
+        if(const Binding* b=find(name)){
+            if(!b->len)return nullptr;
+            return &b->elemPointee;
+        }
+        for(auto it=scopes.rbegin();it!=scopes.rend();++it)
+            for(const auto& kv:*it)
+                if(!kv.second.staticGlobal.empty()&&kv.second.staticGlobal==name){
+                    if(!kv.second.len)return nullptr;
+                    return &kv.second.elemPointee;
+                }
+        auto git=globalElemPointee.find(name);
+        if(git!=globalElemPointee.end())return &git->second;
+        return nullptr;
+    }
+    // v0.23.82-dev [d1idx] (A) A1b: the per-element track of one Index
+    // expression — the array name from the Index's own spelling (a
+    // primary `arr[i]` carries it in `name`, a postfix `base[i]` in a
+    // Var base) and the subscript folded by constantInteger, which
+    // folds literals and arithmetic on them and nothing else — so a
+    // variable subscript answers unknown here, as designed. A negative
+    // or unrepresentable subscript answers unknown too (the bounds
+    // check elsewhere refuses it first).
+    const PointeeTrack* elemPointeeTrackOf(const Expr& e) const {
+        std::string name;
+        const Expr* sub=nullptr;
+        if(!e.name.empty()){ name=e.name; sub=e.a.get(); }
+        else if(e.a&&e.a->k==Expr::Var){ name=e.a->name; sub=e.b.get(); }
+        else return nullptr;
+        if(!sub)return nullptr;
+        int64_t v=0;
+        if(!constantInteger(*sub,v)||v<0||v>0xFFFFFFFFll)return nullptr;
+        const std::map<uint32_t,PointeeTrack>* tbl=elemPointeeTableOf(name);
+        if(!tbl)return nullptr;
+        auto it=tbl->find((uint32_t)v);
+        if(it!=tbl->end())return &it->second;
+        return nullptr;
+    }
     // v0.23.82-dev [d1lit]: the flow-tracked signature of the fn slot an
     // expression's base pointer points at. Only a Var base can carry
     // tracking — a field, an array element, a call result and a
@@ -9617,6 +9750,23 @@ struct Sema {
     bool pointeeSigOfExpr(const Expr& e,FuncSig& out) const {
         if(e.k==Expr::Var){
             if(const FuncSig* s=pointeeSigOfName(e.name)){out=*s;return true;}
+        }
+        // v0.23.82-dev [d1idx] (A) A1b: an array element carries the
+        // per-element track its IndexAssign stores left behind — the
+        // same one-level signature the Var arm reads, one chain hop
+        // included, so `*arr[0]` reads what `arr[0]` points at. A
+        // poisoned track answers nothing, as at the Var arm.
+        if(e.k==Expr::Index){
+            if(const PointeeTrack* t=elemPointeeTrackOf(e)){
+                if(!t->poisoned){
+                    if(t->known){out=t->sig;return true;}
+                    if(!t->pointsAt.empty()){
+                        if(const PointeeTrack* tt=chainTargetTrack(*t)){
+                            if(tt->known&&!tt->poisoned){out=tt->sig;return true;}
+                        }
+                    }
+                }
+            }
         }
         return false;
     }
@@ -9633,6 +9783,23 @@ struct Sema {
         if(e.k==Expr::Var){
             if(const PointeeTrack* t=pointeeTrackOfName(e.name)){
                 if(t->returnKnown&&!t->poisoned){out=t->returnSig;return true;}
+            }
+        }
+        // v0.23.82-dev [d1idx] (A) A1b: the R twin of the Index arm
+        // above — the signature of the fn the value `*arr[i]` returns,
+        // when the element's track says so. The holder's own return
+        // slot wins over the chain target's, the same order
+        // ultimatePointeeReturnSigOfName takes for a Var base.
+        if(e.k==Expr::Index){
+            if(const PointeeTrack* t=elemPointeeTrackOf(e)){
+                if(!t->poisoned){
+                    if(t->returnKnown){out=t->returnSig;return true;}
+                    if(!t->pointsAt.empty()){
+                        if(const PointeeTrack* tt=chainTargetTrack(*t)){
+                            if(tt->returnKnown&&!tt->poisoned){out=tt->returnSig;return true;}
+                        }
+                    }
+                }
             }
         }
         return false;
@@ -9678,7 +9845,40 @@ struct Sema {
             // escape it suffered applies to the copy too, but as unknown
             // rather than sticky-poisoned (the copy itself never escaped).
             if(const PointeeTrack* t=pointeeTrackOfName(rhs.name)){
-                if(!t->poisoned)return *t;
+                if(t->poisoned)return PointeeTrack{};
+                if(t->known||!t->pointsAt.empty())return *t;
+                // An unknown track falls through to the array-decay
+                // check below: an array's Binding carries an unknown
+                // pointee track by construction, so reaching here is
+                // expected for an array name — and a pointer variable
+                // with nothing known answers the same unknown below.
+            }
+            // v0.23.82-dev [d1idx] (A) A3: an array name decays to the
+            // address of its first element, so `p = arr` points p at a
+            // slot of the array's declared element signature — the same
+            // answer funcSigOfExpr gives for the name (a local array's
+            // Binding, a static local's mangled global name, a global
+            // array's global map). A non-fn array answers nothing and
+            // stays unknown, exactly as before. A poisoned array name
+            // returned above, so an escaped address is never trusted.
+            // A two-dimensional array takes the same rule as the AddrOf
+            // arm (`&arr2d` answers its element signature there too);
+            // the row rule elsewhere already refuses element stores
+            // into it, so no new program is accepted by this.
+            if(const Binding* b=find(rhs.name)){
+                if(b->len>0){
+                    FuncSig sig;
+                    if(funcSigOfExpr(rhs,sig)){ PointeeTrack t; t.sig=sig; t.known=true;
+                        FuncSig rsig;
+                        if(returnFuncSigOfExpr(rhs,rsig)){t.returnSig=rsig;t.returnKnown=true;}
+                        return t; }
+                }
+            } else if(arrayGlobals.count(rhs.name)){
+                FuncSig sig;
+                if(funcSigOfExpr(rhs,sig)){ PointeeTrack t; t.sig=sig; t.known=true;
+                    FuncSig rsig;
+                    if(returnFuncSigOfExpr(rhs,rsig)){t.returnSig=rsig;t.returnKnown=true;}
+                    return t; }
             }
             return PointeeTrack{};
         }
@@ -10919,6 +11119,16 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                     // the alias fallback), so dropping it here left Sema with
                     // no signature to check an element store against.
                     scopes.back()[s.name]=Binding{Ty::Ptr,s.dims[0],s.ty,s.dims,s.funcSig,s.isFunc,s.isConst,{},PointeeTrack{},s.returnIsFunc,s.returnFuncSig};   // name decays to the frame address
+                    // v0.23.82-dev [d1idx] (A) A1b: the broadcast value
+                    // fills every element, so an address initializer
+                    // leaves the same track on every slot — the same
+                    // track evalPointeeRhs computes for one store. Any
+                    // other initializer leaves the slots unknown (a
+                    // fresh Binding's table is already empty).
+                    if(s.ty==Ty::Ptr&&s.expr&&(s.expr->k==Expr::AddrOf||s.expr->k==Expr::Var||s.expr->k==Expr::Deref)){
+                        PointeeTrack bt=evalPointeeRhs(PointeeTrack{},*s.expr);
+                        for(uint32_t i=0;i<s.dims[0];++i)scopes.back()[s.name].elemPointee[i]=bt;
+                    }
                 } else {
                     // v0.23.29-dev: a struct local declared without an
                     // initializer — the only shape a struct that contains an
@@ -11255,6 +11465,37 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                     if(rsig)checkReturnPtrSig(rsig,*s.expr,
                                     "type mismatch assigning function pointer array element '" + s.name + "'");
                 }
+                // v0.23.82-dev [d1idx] (A) A1b: the store leaves its
+                // pointee track behind on the element it wrote, so a
+                // later `*arr[i]` reads what the element actually points
+                // at. Only real arrays get a table — a pointer variable
+                // indexed as `p[i]` writes through p into an array p
+                // merely points at, which no name here identifies. A
+                // constant subscript updates one slot (an AddrOf, a
+                // pointer variable or a dereference leaves the track
+                // evalPointeeRhs computes for it; anything else clears
+                // the slot — the element no longer holds an address);
+                // a non-constant subscript clears the whole table (the
+                // written slot is unknown, so every slot is unknown).
+                // The declaration signature is never touched: it lives
+                // on the Binding / in the global map, not in this table.
+                {
+                    int64_t ixv=0;
+                    const bool constIdx=constantInteger(*s.idx,ixv);
+                    auto updElem=[&](std::map<uint32_t,PointeeTrack>& tbl){
+                        if(!constIdx||ixv<0||ixv>0xFFFFFFFFll){ tbl.clear(); return; }
+                        const uint32_t ix=(uint32_t)ixv;
+                        if(s.expr->k==Expr::AddrOf||s.expr->k==Expr::Var||s.expr->k==Expr::Deref)
+                            tbl[ix]=evalPointeeRhs(PointeeTrack{},*s.expr);
+                        else
+                            tbl.erase(ix);
+                    };
+                    if(Binding* b=mutableBinding(s.name)){
+                        if(b->len>0)updElem(b->elemPointee);
+                    } else if(arrayGlobals.count(s.name)){
+                        updElem(globalElemPointee[s.name]);
+                    }
+                }
                 return;
             }
             case Stmt::FieldAssign: {
@@ -11291,6 +11532,25 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                         // return signature too.
                         if(f->returnIsFunc)
                             checkReturnPtrSig(&f->returnFuncSig,*s.expr,"type mismatch assigning field '"+s.idx->name+"'");
+                    }
+                }
+                // v0.23.82-dev [d1idx] (A) A2: the same check for an
+                // array element of a fn-pointer field — `h.arr[0] = v`.
+                // Classic: unreachable, :3511 refuses fn array fields at
+                // declaration, so this arm is dead code there and changes
+                // nothing. cn: instance fields exist (registered with
+                // their element signature at cnRegisterClassFields), so
+                // a `本对象.回调们[0] = 加二` store is refused here — the
+                // S check against the field's declared element signature
+                // and the R check against its return slot, filled beside
+                // the static path's fill.
+                if(field==Ty::Ptr&&s.idx->k==Expr::Index&&s.idx->a&&s.idx->a->k==Expr::Field){
+                    const Ty base=typeOf(*s.idx->a->a);
+                    const StructField* f=structFieldOf(base,s.idx->a->name);
+                    if(f&&f->isFunc){
+                        checkPtrSig(&f->funcSig,*s.expr,"type mismatch assigning field '"+s.idx->a->name+"'");
+                        if(f->returnIsFunc)
+                            checkReturnPtrSig(&f->returnFuncSig,*s.expr,"type mismatch assigning field '"+s.idx->a->name+"'");
                     }
                 }
                 return;
@@ -11336,9 +11596,31 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                 // replace it under (A)). Only a Var base can carry a track;
                 // a field, an element, a call result or a multi-level
                 // deref answers unknown here, as designed.
+                // v0.23.82-dev [d1idx] (A) A1b: an Index base carries one
+                // too — the per-element track its IndexAssign stores left
+                // behind (see pointeeSigOfExpr's Index arm) — so
+                // `*arr[0]` is checked against what `arr[0]` actually
+                // points at.
                 FuncSig tsig;
                 if(pointeeSigOfExpr(*pe,tsig))
                     checkPtrSig(&tsig,*s.expr,"type mismatch assigning through a pointer");
+                // v0.23.82-dev [d1idx] (A) A1: when the element track
+                // says nothing, the array's declared element signature
+                // is the best description of the slot `*arr[i]` writes
+                // — every element a direct store could have put there
+                // was checked against it, so a mismatched write through
+                // the element is still a real error. The track above
+                // wins when it answers (an element that actually holds
+                // a different signature, stored through a dereference,
+                // is checked against what it holds, not what it was
+                // declared to hold); a variable subscript falls here
+                // too, and stays unchecked when the array itself
+                // carries no signature (a `ptr<ptr>` array).
+                else if(pe->k==Expr::Index){
+                    FuncSig dsig;
+                    if(funcSigOfExpr(*pe,dsig))
+                        checkPtrSig(&dsig,*s.expr,"type mismatch assigning through a pointer");
+                }
                 // v0.23.82-dev [fv-init] (A): and one order deeper — the
                 // value's R against the return signature of the slot the
                 // base pointer actually points at, read from the same
@@ -11351,6 +11633,15 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                 FuncSig rsig;
                 if(pointeeReturnSigOfExpr(*pe,rsig))
                     checkReturnPtrSig(&rsig,*s.expr,"type mismatch assigning through a pointer");
+                // v0.23.82-dev [d1idx] (A) A1: the R twin of the
+                // declared-signature fallback above — the array's
+                // declared element return signature, when the element
+                // track says nothing.
+                else if(pe->k==Expr::Index){
+                    FuncSig drsig;
+                    if(returnFuncSigOfExpr(*pe,drsig))
+                        checkReturnPtrSig(&drsig,*s.expr,"type mismatch assigning through a pointer");
+                }
                 // v0.23.82-dev [d1pp]: the two-level check — `**pp = v`
                 // writes the fn slot pp's chain ultimately points at, so
                 // v is checked against that slot's signature (the chain
@@ -11589,6 +11880,9 @@ static bool semaTypeIsPlaceholder(const Expr& e){
         // v0.23.82-dev [d1lit]: a fresh function starts from unknown
         // global tracks (see globalPointee).
         globalPointee.clear();
+        // v0.23.82-dev [d1idx] (A) A1b: the same, for the per-element
+        // global tracks beside it.
+        globalElemPointee.clear();
         scopes.emplace_back();
         for(size_t i=0;i<f.params.size();++i){
             // v0.23.34-dev: an array parameter (`fn f(a: i64[4])`) is a strided
@@ -24872,6 +25166,18 @@ static void cnRegisterStructures(const aster_cn::Program& program) {
             nativeField.ty = fieldType;
             nativeField.isFunc = fieldIsFunc;
             nativeField.funcSig = fieldSignature;
+            // v0.23.82-dev [d1idx] (A) A2: the return slot beside
+            // funcSig — the static path above fills it the same way, so
+            // an instance fn-array field's elements can be R-checked on
+            // store exactly as a static field's can. Without this the
+            // FieldAssign Index arm's R check would always skip.
+            FuncSig instanceFieldReturnSig;
+            if (cnVariableReturnFunctionSignature(field.typeName, fieldType,
+                                                  field.line, field.column,
+                                                  instanceFieldReturnSig)) {
+                nativeField.returnIsFunc = true;
+                nativeField.returnFuncSig = instanceFieldReturnSig;
+            }
             nativeField.isString = fieldType.isString;
             nativeField.cnVisibility = cnVisibilityCode(field.visibility, field.line, field.column);
             nativeField.cnOwnerClassId = sid;
@@ -25064,6 +25370,20 @@ static void cnRegisterStructures(const aster_cn::Program& program) {
             nativeField.ty = fieldType;
             nativeField.isFunc = fieldIsFunc;
             nativeField.funcSig = fieldSignature;
+            // v0.23.82-dev [d1idx] (A) A2: the return slot beside
+            // funcSig — the static path above fills it the same way, and
+            // the first classes loop fills it the same way; this second
+            // loop replaces the StructDef Sema reads
+            // (`g_structs[sid] = std::move(definition)` below), so the
+            // fill has to land here too, or an instance fn-array field's
+            // elements could not be R-checked on store.
+            FuncSig instanceFieldReturnSig;
+            if (cnVariableReturnFunctionSignature(field.typeName, fieldType,
+                                                  field.line, field.column,
+                                                  instanceFieldReturnSig)) {
+                nativeField.returnIsFunc = true;
+                nativeField.returnFuncSig = instanceFieldReturnSig;
+            }
             nativeField.isString = fieldType.isString;
             nativeField.cnVisibility = cnVisibilityCode(field.visibility, field.line, field.column);
             nativeField.cnOwnerClassId = sid;
