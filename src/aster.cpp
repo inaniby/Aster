@@ -989,7 +989,16 @@ struct StructField { std::string name; Ty ty; uint32_t offset = 0; uint32_t len 
                      // The default initializer keeps the existing
                      // aggregate initializers warning-free under
                      // -Werror=missing-field-initializers.
-                     bool returnIsFunc = false; FuncSig returnFuncSig{}; };
+                     bool returnIsFunc = false; FuncSig returnFuncSig{};
+                     // v0.23.82-dev [fv-init] (A): one order further — the
+                     // signature of the fn the field's returned fn returns,
+                     // when it returns one. A vtable slot field copies it
+                     // from CnClassMethodInfo.returnReturnFuncSig; a classic
+                     // field of type `fn(): fn(): <fn>` captures it from the
+                     // third pending slot. A FieldCall through the field is
+                     // then checked one order deeper (its R), the same way
+                     // the first-order slot checks its S.
+                     bool returnReturnIsFunc = false; FuncSig returnReturnFuncSig{}; };
 struct StructDef {
     std::string name;
     std::vector<StructField> fields;
@@ -1926,6 +1935,13 @@ class Parser {
                 // outer overwrites pending: a struct field of this type
                 // carries both, so a call through the field can be checked
                 // for what it returns.
+                // v0.23.82-dev [fv-init] (A): and the return type's own
+                // return signature moves down one slot first, so a third
+                // level survives the shift — `fn(): fn(): Cb2` keeps Cb2
+                // in pendingReturnReturn*, where the struct-field capture
+                // reads it. Without the save the shift would overwrite it
+                // with the inner `{[], Ptr}`.
+                pendingReturnReturnFuncType=pendingReturnFuncType;pendingReturnReturnFuncSig=pendingReturnFuncSig;
                 pendingReturnFuncType=pendingFuncType;pendingReturnFuncSig=pendingFuncSig;
                 out=Ty::Ptr; pendingFuncType=true; pendingFuncSig=std::move(sig);
                 return true;
@@ -1971,6 +1987,8 @@ class Parser {
         // together, for the same reason.
         pendingFuncType=false;pendingFuncSig=FuncSig();
         pendingReturnFuncType=false;pendingReturnFuncSig=FuncSig();
+        // v0.23.82-dev [fv-init] (A): the third level rides with them.
+        pendingReturnReturnFuncType=false;pendingReturnReturnFuncSig=FuncSig();
         Ty t=Ty::I32;
         if(!parseType(t))throw Error(std::string(what)+" at "+std::to_string(cur().line)+":"+std::to_string(cur().col));
         // v0.23.68-dev: `void` is a function-return type only. Every other
@@ -2010,6 +2028,18 @@ class Parser {
     // only by the struct-field capture. The two slots are always written
     // together and reset together, so the return slot is fresh at any read.
     bool pendingReturnFuncType=false; FuncSig pendingReturnFuncSig;
+    // v0.23.82-dev [fv-init] (A): the third level — the fn signature of a
+    // fn type's return type's *return* type. The fn branch saves the old
+    // pendingReturn* here before shifting it, so `fn(): fn(): Cb2` keeps
+    // Cb2 instead of losing it at the shift (the [fc] two-slot scheme
+    // could only hold two levels, and copying pendingReturn* itself into
+    // a second-order slot would hand back the inner `{[], Ptr}`, not
+    // Cb2). Only the struct-field capture reads this slot; needType
+    // resets it beside the other two, and an alias spelling leaves it
+    // empty (a TypeAlias carries no third slot — the same limit [c10]'s
+    // Function.returnReturnFuncSig already has for alias-spelled
+    // three-level return types).
+    bool pendingReturnReturnFuncType=false; FuncSig pendingReturnReturnFuncSig;
     // ---------------------------------------------------------------- @embed
     //
     // @embed("path") is the address of a file's bytes and @embed_len("path") is
@@ -3448,7 +3478,15 @@ class Parser {
                 // signature the same way those two do.
                 bool fieldIsFunc=false; FuncSig fieldFuncSig;
                 bool fieldReturnIsFunc=false; FuncSig fieldReturnFuncSig;
-                if(pendingFuncType){fieldIsFunc=true;fieldFuncSig=pendingFuncSig;fieldReturnIsFunc=pendingReturnFuncType;fieldReturnFuncSig=pendingReturnFuncSig;pendingFuncType=false;pendingFuncSig=FuncSig();pendingReturnFuncType=false;pendingReturnFuncSig=FuncSig();}
+                // v0.23.82-dev [fv-init] (A): one order further — the third
+                // pending slot, read only here. `fn(): fn(): Cb2` fills
+                // fieldReturnReturnFuncSig with Cb2, where the FieldCall
+                // arm of returnFuncSigOfExpr reads it; without the third
+                // slot the shift would have left the inner `{[], Ptr}`
+                // in pendingReturn*, and the field would carry that
+                // instead — mis-rejecting a correct program.
+                bool fieldReturnReturnIsFunc=false; FuncSig fieldReturnReturnFuncSig;
+                if(pendingFuncType){fieldIsFunc=true;fieldFuncSig=pendingFuncSig;fieldReturnIsFunc=pendingReturnFuncType;fieldReturnFuncSig=pendingReturnFuncSig;fieldReturnReturnIsFunc=pendingReturnReturnFuncType;fieldReturnReturnFuncSig=pendingReturnReturnFuncSig;pendingFuncType=false;pendingFuncSig=FuncSig();pendingReturnFuncType=false;pendingReturnFuncSig=FuncSig();pendingReturnReturnFuncType=false;pendingReturnReturnFuncSig=FuncSig();}
                 if(tyIsStruct(fty)&&fty.sid==sid)throw Error(loc(id.line,id.col,kind+" "+id.s+" cannot contain itself"));
                 // v0.23.29-dev: a field may be a fixed-length array (`xs: T[N]`).
                 // Any element type is allowed (scalar, bool, struct or ptr) —
@@ -3481,6 +3519,10 @@ class Parser {
                 // for what it returns.
                 s.fields.back().returnIsFunc=fieldReturnIsFunc;
                 s.fields.back().returnFuncSig=std::move(fieldReturnFuncSig);
+                // v0.23.82-dev [fv-init] (A): and the second-order one
+                // beside it, for a field of type `fn(): fn(): <fn>`.
+                s.fields.back().returnReturnIsFunc=fieldReturnReturnIsFunc;
+                s.fields.back().returnReturnFuncSig=std::move(fieldReturnReturnFuncSig);
             } while(eat(TK::Comma));
         }
         need(TK::RBrace,"expected '}' after struct fields");
@@ -3558,6 +3600,8 @@ class Parser {
         need(TK::Eq,"expected '=' in a type alias declaration");
         pendingFuncType=false;pendingFuncSig=FuncSig();
         pendingReturnFuncType=false;pendingReturnFuncSig=FuncSig();
+        // v0.23.82-dev [fv-init] (A): the third level rides with them.
+        pendingReturnReturnFuncType=false;pendingReturnReturnFuncSig=FuncSig();
         Ty t=Ty::I32;
         if(!parseType(t))
             throw Error(loc(id.line,id.col,"expected a type after '=' in the declaration of type alias "+id.s));
@@ -3568,7 +3612,7 @@ class Parser {
         if(t.k==Ty::Void)
             throw Error(loc(id.line,id.col,"a type alias cannot be void: "+id.s));
         TypeAlias a;a.ty=t;
-        if(pendingFuncType){a.isFunc=true;a.sig=pendingFuncSig;a.returnIsFunc=pendingReturnFuncType;a.returnFuncSig=pendingReturnFuncSig;pendingFuncType=false;pendingFuncSig=FuncSig();pendingReturnFuncType=false;pendingReturnFuncSig=FuncSig();}
+        if(pendingFuncType){a.isFunc=true;a.sig=pendingFuncSig;a.returnIsFunc=pendingReturnFuncType;a.returnFuncSig=pendingReturnFuncSig;pendingFuncType=false;pendingFuncSig=FuncSig();pendingReturnFuncType=false;pendingReturnFuncSig=FuncSig();pendingReturnReturnFuncType=false;pendingReturnReturnFuncSig=FuncSig();}
         need(TK::Semi,"expected ';' after a type alias declaration");
         g_typeAlias[id.s]=std::move(a);
     }
@@ -8830,7 +8874,17 @@ struct Sema {
     // merged track — a stored mirror would go stale at the join. One-level
     // and chain are mutually exclusive by construction: every R1 arm builds
     // a fresh track with only the relevant fields set.
-    struct PointeeTrack { FuncSig sig; bool known=false; bool poisoned=false; std::string pointsAt; int pointsAtDepth=-1; };
+    struct PointeeTrack { FuncSig sig; bool known=false; bool poisoned=false; std::string pointsAt; int pointsAtDepth=-1;
+        // v0.23.82-dev [fv-init] (A): one order further — the signature of
+        // the fn the pointee returns, when it returns one. It rides with
+        // the track everywhere the track goes: evalPointeeRhs fills it,
+        // write-through updates it, snapshots copy it, joins merge it by
+        // the same optimistic rule as sig, and poison clears it. A Deref
+        // read of a track whose return slot is known is then the R of
+        // that read, so `let f: Cb = (*p)();` is refused at S (the
+        // pointee returns Cb2, not Cb) and `let g: fn(): Cb2 = *p;`
+        // is refused at R (the pointee returns Cb, not Cb2).
+        FuncSig returnSig; bool returnKnown=false; };
     struct Binding { Ty ty=Ty::I32; uint32_t len=0; Ty elem=Ty::I32; std::vector<uint32_t> dims;
         // v0.23.37-dev: a fn-pointer binding carries its signature beside the
         // storage type Ty::Ptr, so an indirect call can check arity/argument
@@ -8902,6 +8956,12 @@ struct Sema {
     const std::map<std::string,std::vector<ParamSig>>& paramFuncSig;
     std::string fn; bool retPtr=false,retBool=false; Ty retType=Ty::I32;
     bool retIsFunc=false; FuncSig retFuncSig;
+    // v0.23.82-dev [fv-init] (A): one order further — the signature of
+    // the fn the function's returned fn returns, when it returns one.
+    // check() seeds it from Function.returnReturnFuncSig beside the
+    // first-order slot, so the Return site can R-check a returned value
+    // against it exactly as it S-checks against retFuncSig.
+    bool retReturnIsFunc=false; FuncSig retReturnFuncSig;
     std::vector<std::map<std::string,Binding>> scopes;
     // v0.23.82-dev [d1lit]: the flow-tracked pointee signature of every
     // `ptr<ptr>` global, keyed by source name. Reset by every check(), so
@@ -9079,6 +9139,23 @@ struct Sema {
                         }
                         return false;
                     }
+                    if(e.a->k==Expr::Deref&&e.a->a){
+                        // v0.23.82-dev [fv-init] (A): `(*p)()` — the call
+                        // returns what the pointee returns, so S of the
+                        // call is the pointee track's return slot. This is
+                        // what refuses [fv-derefcall] (`let f: Cb =
+                        // (*p)();` where p points at a `fn(): Cb2` slot:
+                        // the call's value is a Cb2, not a Cb). The
+                        // Deref arm of returnFuncSigOfExpr is the R twin
+                        // of this arm; the two must not be confused — this
+                        // one answers what the *call* is, that one what a
+                        // Deref *read* returns.
+                        const Expr* pe=e.a->a.get();
+                        while((pe->k==Expr::Add||pe->k==Expr::Sub)&&pe->a)pe=pe->a.get();
+                        FuncSig tsig;
+                        if(pointeeReturnSigOfExpr(*pe,tsig)){out=tsig;return true;}
+                        return false;
+                    }
                     return false;
                 }
                 auto it=returnFuncSig.find(e.name);
@@ -9136,6 +9213,94 @@ struct Sema {
             default: return false;
         }
     }
+    // v0.23.82-dev [fv-init] (A): R(E) — the signature of the fn value
+    // the value of E returns, when E is a fn value that returns one. The
+    // mirror of funcSigOfExpr, one order deeper: where funcSigOfExpr
+    // answers S(E) (\"what signature is the fn value E\"), this answers
+    // R(E) (\"what signature is the fn value E returns\"). It answers
+    // only when the expression's own second-order slot says so:
+    //   - Var, a variable: its Binding's return slot (locals/parameters)
+    //     or the global map (globals, static locals via their mangled
+    //     name) — returnFuncSigOfVar, the same three routes;
+    //   - Var, a function name: the function's own first-order map
+    //     (returnFuncSig) — R of a bare name is S of calling it, so the
+    //     first-order slot is the answer, not the second; the Call arm
+    //     below is the one that reads the second-order map;
+    //   - Field / Index: the field's return slot (StructField), filled
+    //     by the classic parser or by cn lowering;
+    //   - Call, named: the callee's second-order map entry;
+    //   - Deref: the pointee track's return slot (F1);
+    //   - FieldCall: the slot field's second-order slot (F2).
+    // A variable call or an array-element call has no second-order slot
+    // (a Binding carries only one return slot, which is S of the
+    // variable, not R of the call), so those answer false — unknown, do
+    // not check — rather than mis-reading the first-order slot as a
+    // second-order one. An unnamed call answers false for the same
+    // reason: its R would be a third order, and no slot holds one.
+    bool returnFuncSigOfExpr(const Expr& e,FuncSig& out){
+        switch(e.k){
+            case Expr::Var: {
+                if(const FuncSig* fs=returnFuncSigOfVar(e.name)){out=*fs;return true;}
+                // A bare function name: R of the name is S of calling it
+                // — the first-order map, not the second. `getCb` returns
+                // a Cb, so R(getCb) is Cb, the entry `returnFuncSig`
+                // holds; the second-order map would hold what the
+                // returned fn returns (a third order for the bare name),
+                // which `getCb` does not even have. The Call arm below
+                // is the one that reads the second-order map.
+                auto it=returnFuncSig.find(e.name);
+                if(it!=returnFuncSig.end()){out=it->second;return true;}
+                return false;
+            }
+            case Expr::Field: {
+                const Ty base=typeOf(*e.a);
+                const int sid=structBaseId(base,e.name);
+                if(const StructField* f=structOf(sid).find(e.name))
+                    if(f->returnIsFunc){out=f->returnFuncSig;return true;}
+                return false;
+            }
+            case Expr::Index: {
+                if (!e.name.empty()) {
+                    if (const FuncSig* fs=returnFuncSigOfVar(e.name)) { out=*fs; return true; }
+                }
+                if (e.a && e.a->k==Expr::Field) {
+                    const Ty base=typeOf(*e.a->a);
+                    const StructField* f=structFieldOf(base,e.a->name);
+                    if (f && f->returnIsFunc) { out=f->returnFuncSig; return true; }
+                }
+                return false;
+            }
+            case Expr::Call: {
+                if(e.name.empty())return false;
+                auto it=returnReturnFuncSig.find(e.name);
+                if(it!=returnReturnFuncSig.end()){out=it->second;return true;}
+                return false;
+            }
+            case Expr::Deref: {
+                const Expr* pe=e.a.get();
+                while((pe->k==Expr::Add||pe->k==Expr::Sub)&&pe->a)pe=pe->a.get();
+                FuncSig tsig;
+                if(pointeeReturnSigOfExpr(*pe,tsig)){out=tsig;return true;}
+                return false;
+            }
+            case Expr::FieldCall: {
+                const Expr& target=*e.a;
+                const StructField* f=nullptr;
+                if(target.k==Expr::Index){
+                    if(target.a&&target.a->k==Expr::Field){
+                        const Ty base=typeOf(*target.a->a);
+                        f=structFieldOf(base,target.a->name);
+                    }
+                }else if(target.k==Expr::Field){
+                    const Ty base=typeOf(*target.a);
+                    f=structFieldOf(base,target.name);
+                }
+                if(f&&f->returnReturnIsFunc){out=f->returnReturnFuncSig;return true;}
+                return false;
+            }
+            default: return false;
+        }
+    }
     // Two signatures are compatible when they are the same signature: the
     // parameter types one for one, and the return type. A fn-pointer is a bare
     // address at run time, so a mismatch the language waved through would be
@@ -9162,6 +9327,22 @@ struct Sema {
         if(!toSig)return;
         FuncSig from;
         if(!funcSigOfExpr(e,from))return;
+        if(!sigEqual(*toSig,from))
+            throw Error(loc(e.line,e.col,what+": expected "+sigName(*toSig)+", got "+sigName(from)));
+    }
+    // v0.23.82-dev [fv-init] (A): the R twin of checkPtrSig — may a value
+    // carrying R(e) be stored where `toSig` (the slot's own return
+    // signature) is asked for? The same shape: a slot with no return
+    // signature takes anything, and a value with no known R is unchecked.
+    // The caller gates on the slot's returnIsFunc; this wrapper only
+    // compares, so a call site that already knows its slot returns a fn
+    // can add one line beside its checkPtrSig. It sits beside
+    // checkPtrSig in the class, so the global-initializer site outside
+    // Sema reaches it the same way (`sema.checkReturnPtrSig`).
+    void checkReturnPtrSig(const FuncSig* toSig,const Expr& e,const std::string& what){
+        if(!toSig)return;
+        FuncSig from;
+        if(!returnFuncSigOfExpr(e,from))return;
         if(!sigEqual(*toSig,from))
             throw Error(loc(e.line,e.col,what+": expected "+sigName(*toSig)+", got "+sigName(from)));
     }
@@ -9277,6 +9458,26 @@ struct Sema {
         }
         return false;
     }
+    // v0.23.82-dev [fv-init] (A): the return-signature twin of the above
+    // — the signature of the fn the slot a pointer variable ultimately
+    // points at returns. One hop only, same as the S twin: a chain to a
+    // chain is not followed (for the DerefAssign R check that is exact —
+    // `**pp` on a two-hop chain denotes the middle variable's slot). The
+    // holder's own return slot wins over the chain target's: a chain
+    // holder points at a pointer, and a pointer's own R is what a Deref
+    // read of it returns — only when the holder carries none does the
+    // target's R describe the slot the dereference lands on.
+    bool ultimatePointeeReturnSigOfName(const std::string& n,FuncSig& out) const {
+        if(const PointeeTrack* t=pointeeTrackOfName(n)){
+            if(t->returnKnown&&!t->poisoned){out=t->returnSig;return true;}
+            if(!t->pointsAt.empty()){
+                if(const PointeeTrack* tt=chainTargetTrack(*t)){
+                    if(tt->returnKnown&&!tt->poisoned){out=tt->returnSig;return true;}
+                }
+            }
+        }
+        return false;
+    }
     // v0.23.82-dev [d1pp] (A): a snapshot of every pointee track — one
     // map per scope, parallel to `scopes`, plus the global map — for
     // control-flow joins. Only tracks are snapshotted, never Bindings, so
@@ -9317,27 +9518,52 @@ struct Sema {
     // refusal needs, and it would have left the single-arm chain build
     // ([d1pp-else]) and the first-assignment-in-a-branch ([cond-first])
     // unchecked.
+    // v0.23.82-dev [fv-init] (A): the return-slot merge for a join — the
+    // same optimistic rule the sig merge uses: both arms agree → keep it,
+    // one arm unknown → keep the known one, both known and different →
+    // unknown. A poisoned arm never reaches here (the caller handles
+    // poison first), so no poison case is needed.
+    static bool joinReturnSlot(const PointeeTrack& a,const PointeeTrack& b,FuncSig& out){
+        if(a.returnKnown&&b.returnKnown){
+            if(sigEqual(a.returnSig,b.returnSig)){out=a.returnSig;return true;}
+            return false;
+        }
+        if(a.returnKnown){out=a.returnSig;return true;}
+        if(b.returnKnown){out=b.returnSig;return true;}
+        return false;
+    }
     static PointeeTrack joinPointeeTrack(const PointeeTrack& a,const PointeeTrack& b){
-        if(a.poisoned&&b.poisoned)return a;
+        // v0.23.82-dev [fv-init] (A): a doubly-poisoned result keeps its
+        // poison and clears its return slot with everything else; a
+        // singly-poisoned result is the surviving arm, so its return slot
+        // rides along untouched.
+        if(a.poisoned&&b.poisoned){ PointeeTrack r=a; r.returnKnown=false; r.returnSig=FuncSig(); return r; }
         if(a.poisoned)return b;
         if(b.poisoned)return a;
+        PointeeTrack r;
         const bool aChain=!a.pointsAt.empty(), bChain=!b.pointsAt.empty();
         if(aChain&&bChain){
-            if(a.pointsAt==b.pointsAt&&a.pointsAtDepth==b.pointsAtDepth)return a;
-            return PointeeTrack{};
-        }
-        if(aChain||bChain){
+            if(a.pointsAt==b.pointsAt&&a.pointsAtDepth==b.pointsAtDepth)r=a;
+            else r=PointeeTrack{};
+        } else if(aChain||bChain){
             const PointeeTrack& o=aChain?b:a;
-            if(!o.known)return aChain?a:b;
-            return PointeeTrack{};
-        }
-        if(a.known&&b.known){
-            if(sigEqual(a.sig,b.sig))return a;
-            return PointeeTrack{};
-        }
-        if(a.known)return a;
-        if(b.known)return b;
-        return PointeeTrack{};
+            if(!o.known)r=aChain?a:b;
+            else r=PointeeTrack{};
+        } else if(a.known&&b.known){
+            if(sigEqual(a.sig,b.sig))r=a;
+            else r=PointeeTrack{};
+        } else if(a.known)r=a;
+        else if(b.known)r=b;
+        else r=PointeeTrack{};
+        // v0.23.82-dev [fv-init] (A): the return slot merges by the same
+        // optimistic rule as sig, stamped onto whatever the sig/chain
+        // merge produced. The stamp is separate from the branches above:
+        // two arms can disagree on the slot (S unknown) while agreeing
+        // on what it returns (R known), and the R is sound on its own.
+        FuncSig rs;
+        if(joinReturnSlot(a,b,rs)){r.returnSig=rs;r.returnKnown=true;}
+        else{r.returnKnown=false;r.returnSig=FuncSig();}
+        return r;
     }
     static PointeeSnapshot joinSnapshots(const PointeeSnapshot& a,const PointeeSnapshot& b){
         PointeeSnapshot r=a;
@@ -9394,6 +9620,23 @@ struct Sema {
         }
         return false;
     }
+    // v0.23.82-dev [fv-init] (A): the return-signature twin of the above
+    // — the signature of the fn the value `*e` returns, when the track
+    // says so. Var base only, and only when the track is known and
+    // unpoisoned: a poisoned or unknown track answers nothing, and the
+    // caller (returnFuncSigOfExpr's Deref arm) treats that as \"unknown,
+    // do not check\". The Deref arm deliberately does not follow a
+    // chain — the chain holder's own return slot is the R of `*pp`,
+    // and a chain target's R is the R of `**pp`, which stays
+    // over-rejected per the (A) rulings.
+    bool pointeeReturnSigOfExpr(const Expr& e,FuncSig& out) const {
+        if(e.k==Expr::Var){
+            if(const PointeeTrack* t=pointeeTrackOfName(e.name)){
+                if(t->returnKnown&&!t->poisoned){out=t->returnSig;return true;}
+            }
+        }
+        return false;
+    }
     // v0.23.82-dev [d1lit]: the pointee track a store `target = rhs`
     // leaves behind. [d1pp] (A): R1 is set semantics — a poisoned track
     // stays poisoned (an escaped address is never trusted again), but any
@@ -9416,7 +9659,16 @@ struct Sema {
                 PointeeTrack t; t.pointsAt=op->name; t.pointsAtDepth=scopeDepthOfName(op->name); return t;
             }
             FuncSig sig;
-            if(funcSigOfExpr(*op,sig)){ PointeeTrack t; t.sig=sig; t.known=true; return t; }
+            if(funcSigOfExpr(*op,sig)){ PointeeTrack t; t.sig=sig; t.known=true;
+                // v0.23.82-dev [fv-init] (A): the R1 AddrOf arm fills the
+                // return slot too — `&g` where g returns a fn makes the
+                // track say what the pointee returns, so a Deref read of
+                // it can be R-checked. `&v` reads v's R through the new
+                // helper itself; a fn variable's R is its declared return
+                // slot, a call's is its callee's second-order slot.
+                FuncSig rsig;
+                if(returnFuncSigOfExpr(*op,rsig)){t.returnSig=rsig;t.returnKnown=true;}
+                return t; }
             return PointeeTrack{};
         }
         if(rhs.k==Expr::Var){
@@ -9440,7 +9692,14 @@ struct Sema {
             while((op->k==Expr::Add||op->k==Expr::Sub)&&op->a)op=op->a.get();
             if(op->k==Expr::Var){
                 FuncSig sig;
-                if(ultimatePointeeSigOfName(op->name,sig)){ PointeeTrack t; t.sig=sig; t.known=true; return t; }
+                if(ultimatePointeeSigOfName(op->name,sig)){ PointeeTrack t; t.sig=sig; t.known=true;
+                    // v0.23.82-dev [fv-init] (A): the R1 Deref arm fills
+                    // the return slot beside the signature — one hop, the
+                    // same hop the S arm takes, so `let q = *p` carries
+                    // both what q points at and what that returns.
+                    FuncSig rsig;
+                    if(ultimatePointeeReturnSigOfName(op->name,rsig)){t.returnSig=rsig;t.returnKnown=true;}
+                    return t; }
                 // `*x` where x is a chain holder to y: the value is y's
                 // value, so the new variable copies y's track wholesale
                 // (a chain to z included). A poisoned y copies nothing.
@@ -9465,7 +9724,11 @@ struct Sema {
     // smuggle a new pointer value into a slot.
     void poisonPointee(const std::string& n){
         if(Binding* b=mutableBinding(n)){
-            if(b->ty==Ty::Ptr&&!b->isFunc){ b->pointee.known=false; b->pointee.poisoned=true; }
+            // v0.23.82-dev [fv-init] (A): poison clears the return slot
+            // with the signature — a poisoned track answers nothing, in
+            // either order. (The global branch below builds a fresh
+            // track, whose return slot is already unknown.)
+            if(b->ty==Ty::Ptr&&!b->isFunc){ b->pointee.known=false; b->pointee.returnKnown=false; b->pointee.poisoned=true; }
             return;
         }
         if(globalNames.count(n)){
@@ -9617,6 +9880,11 @@ struct Sema {
                 // `fn(i32) -> i32` is the mistake the field's type exists to
                 // catch, and it is caught where the literal is written.
                 if(f.isFunc)checkPtrSig(&f.funcSig,*e.args[i],
+                    "type mismatch in struct literal for '"+sd.name+"' field '"+f.name+"'");
+                // v0.23.82-dev [fv-init] (A): and one order deeper — when
+                // the field's fn type itself returns a fn, the value's R
+                // has to match the field's return signature too.
+                if(f.returnIsFunc)checkReturnPtrSig(&f.returnFuncSig,*e.args[i],
                     "type mismatch in struct literal for '"+sd.name+"' field '"+f.name+"'");
             } else {
                 if(tyIsStruct(actual)||actual==Ty::Bool||!tyAssignable(f.ty,actual,*e.args[i]))
@@ -10608,6 +10876,9 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                         // behaviour. A value with no known signature (the null constant, a
                         // closure literal) is unchecked, as at `let`.
                         if(s.isFunc)checkPtrSig(&s.funcSig,*s.expr,"array initializer type mismatch: "+s.name);
+                        // v0.23.82-dev [fv-init] (A): the broadcast value's
+                        // R against the element type's return signature.
+                        if(s.returnIsFunc)checkReturnPtrSig(&s.returnFuncSig,*s.expr,"array initializer type mismatch: "+s.name);
                     } else if(s.ty==Ty::Bool){
                         // `true`/`false`, or the 0/1 integer constant a bool
                         // slot has always accepted. constantInteger folds the
@@ -10692,6 +10963,12 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                         // it, the wrong callback is a pointer that fits.
                         if(s.isFunc)checkPtrSig(&s.funcSig,*s.expr,
                             "type mismatch initializing '"+s.name+"'");
+                        // v0.23.82-dev [fv-init] (A): and one order deeper
+                        // — when the slot's fn type itself returns a fn,
+                        // the initializer's R has to match the slot's
+                        // return signature too.
+                        if(s.returnIsFunc)checkReturnPtrSig(&s.returnFuncSig,*s.expr,
+                            "type mismatch initializing '"+s.name+"'");
                     } else {
                         if(actual==Ty::Ptr)throw Error(loc(s.line,s.col,"type mismatch initializing '"+s.name+"': expected i32, got ptr"));
                         if(actual==Ty::Bool)throw Error(loc(s.line,s.col,"type mismatch initializing '"+s.name+"': expected i32, got bool"));
@@ -10769,6 +11046,14 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                     // closure literal) is unchecked, as at `let`.
                     if(const FuncSig* sig=funcSigOf(s.name))
                         checkPtrSig(sig,*s.expr,"type mismatch assigning variable: "+s.name);
+                    // v0.23.82-dev [fv-init] (A): and one order deeper —
+                    // when the slot's fn type itself returns a fn, the
+                    // assigned value's R has to match the slot's return
+                    // signature too. returnFuncSigOfVar covers the same
+                    // three routes as funcSigOf (local Binding, static
+                    // fallback, global map).
+                    if(const FuncSig* rsig=returnFuncSigOfVar(s.name))
+                        checkReturnPtrSig(rsig,*s.expr,"type mismatch assigning variable: "+s.name);
                     if(tyIsStruct(b->ty)||tyIsStruct(actual))
                         checkValue(b->ty,*s.expr,actual,"type mismatch assigning variable: "+s.name);
                     else if(b->ty==Ty::Bool){
@@ -10830,6 +11115,12 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                     // throws in the construction loop before sema.check(init).)
                     if(const FuncSig* sig=funcSigOf(s.name))
                         checkPtrSig(sig,*s.expr,"type mismatch assigning variable: "+s.name);
+                    // v0.23.82-dev [fv-init] (A): and one order deeper —
+                    // the global map route of returnFuncSigOfVar answers
+                    // here, the same way funcSigOf falls through to
+                    // globalFuncSig above.
+                    if(const FuncSig* rsig=returnFuncSigOfVar(s.name))
+                        checkReturnPtrSig(rsig,*s.expr,"type mismatch assigning variable: "+s.name);
                     const Ty want=globalTypes.count(s.name)?globalTypes.at(s.name):Ty::I32;
                     if(tyIsStruct(want)||tyIsStruct(actual))
                         checkValue(want,*s.expr,actual,"type mismatch assigning variable: "+s.name);
@@ -10947,6 +11238,22 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                     }
                     if(sig)checkPtrSig(sig,*s.expr,
                                     "type mismatch assigning function pointer array element '" + s.name + "'");
+                    // v0.23.82-dev [fv-init] (A): and one order deeper —
+                    // the element type's return signature against the
+                    // value's R. returnFuncSigOfVar covers the local and
+                    // global routes; the static fallback below mirrors
+                    // the S-check's, against globalReturnFuncSig.
+                    const FuncSig* rsig=returnFuncSigOfVar(s.name);
+                    if(!rsig){
+                        if(const Binding* b=find(s.name)){
+                            if(!b->staticGlobal.empty()){
+                                auto it=globalReturnFuncSig.find(b->staticGlobal);
+                                if(it!=globalReturnFuncSig.end())rsig=&it->second;
+                            }
+                        }
+                    }
+                    if(rsig)checkReturnPtrSig(rsig,*s.expr,
+                                    "type mismatch assigning function pointer array element '" + s.name + "'");
                 }
                 return;
             }
@@ -10975,9 +11282,16 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                 if(field==Ty::Ptr&&s.idx->k==Expr::Field){
                     const Ty base=typeOf(*s.idx->a);
                     const int sid=structBaseId(base,s.idx->name);
-                    if(const StructField* f=structOf(sid).find(s.idx->name))
+                    if(const StructField* f=structOf(sid).find(s.idx->name)){
                         if(f->isFunc)
                             checkPtrSig(&f->funcSig,*s.expr,"type mismatch assigning field '"+s.idx->name+"'");
+                        // v0.23.82-dev [fv-init] (A): and one order deeper
+                        // — when the field's fn type itself returns a fn,
+                        // the assigned value's R has to match the field's
+                        // return signature too.
+                        if(f->returnIsFunc)
+                            checkReturnPtrSig(&f->returnFuncSig,*s.expr,"type mismatch assigning field '"+s.idx->name+"'");
+                    }
                 }
                 return;
             }
@@ -11025,6 +11339,18 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                 FuncSig tsig;
                 if(pointeeSigOfExpr(*pe,tsig))
                     checkPtrSig(&tsig,*s.expr,"type mismatch assigning through a pointer");
+                // v0.23.82-dev [fv-init] (A): and one order deeper — the
+                // value's R against the return signature of the slot the
+                // base pointer actually points at, read from the same
+                // track the S-check above reads. The declaration is
+                // deliberately not consulted: a `ptr<fn(): Cb2>` currently
+                // pointing at a `fn(): Cb` slot must be R-checked against
+                // Cb, the slot it actually points at, not Cb2, the type
+                // it was declared with. When the track is unknown the
+                // check is skipped, as at S.
+                FuncSig rsig;
+                if(pointeeReturnSigOfExpr(*pe,rsig))
+                    checkReturnPtrSig(&rsig,*s.expr,"type mismatch assigning through a pointer");
                 // v0.23.82-dev [d1pp]: the two-level check — `**pp = v`
                 // writes the fn slot pp's chain ultimately points at, so
                 // v is checked against that slot's signature (the chain
@@ -11039,6 +11365,12 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                         FuncSig csig;
                         if(ultimatePointeeSigOfName(inner->name,csig))
                             checkPtrSig(&csig,*s.expr,"type mismatch assigning through a pointer");
+                        // v0.23.82-dev [fv-init] (A): and one order deeper
+                        // — the chain target's track return slot, the R of
+                        // the slot `**pp` writes.
+                        FuncSig crsig;
+                        if(ultimatePointeeReturnSigOfName(inner->name,crsig))
+                            checkReturnPtrSig(&crsig,*s.expr,"type mismatch assigning through a pointer");
                     }
                 }
                 // v0.23.82-dev [d1pp]: write-through — `*pp = v` rewrites
@@ -11098,6 +11430,12 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                 // check a fn-pointer variable gets at its initializer.
                 if(retIsFunc&&actual==Ty::Ptr)
                     checkPtrSig(&retFuncSig,*s.expr,"return type mismatch in function "+fn);
+                // v0.23.82-dev [fv-init] (A): and one order deeper — when
+                // the function's return type itself returns a fn, the
+                // returned value's R has to match the second-order slot
+                // (seeded in check() from Function.returnReturnFuncSig).
+                if(retIsFunc&&retReturnIsFunc&&actual==Ty::Ptr)
+                    checkReturnPtrSig(&retReturnFuncSig,*s.expr,"return type mismatch in function "+fn);
                 return;
             }
             case Stmt::Expr: {
@@ -11244,6 +11582,9 @@ static bool semaTypeIsPlaceholder(const Expr& e){
         // declares one — the return slot's signature, checked at every
         // `return` exactly as a variable's is checked at its initializer.
         retIsFunc=f.returnIsFunc;retFuncSig=f.returnFuncSig;
+        // v0.23.82-dev [fv-init] (A): the second-order return slot, so
+        // the Return site can R-check beside the S-check above.
+        retReturnIsFunc=f.returnReturnIsFunc;retReturnFuncSig=f.returnReturnFuncSig;
         scopes.clear();loopDepth=0;loopNames.clear();
         // v0.23.82-dev [d1lit]: a fresh function starts from unknown
         // global tracks (see globalPointee).
@@ -11405,6 +11746,12 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
             // unchecked, as at `let`.
             if (g.isFunc && g.initExpr)
                 sema.checkPtrSig(&g.funcSig, *g.initExpr,
+                                 "type mismatch initializing global '"+g.name+"'");
+            // v0.23.82-dev [fv-init] (A): and one order deeper — when the
+            // global's fn type itself returns a fn, the initializer's R
+            // has to match the global's return signature too.
+            if (g.isFunc && g.returnIsFunc && g.initExpr)
+                sema.checkReturnPtrSig(&g.returnFuncSig, *g.initExpr,
                                  "type mismatch initializing global '"+g.name+"'");
             if (!g.runtimeInitStatements.empty()) {
                 for (auto& statement : g.runtimeInitStatements)
@@ -22852,6 +23199,33 @@ static bool cnReturnedFunctionSignature(const aster_cn::Expression& callee,
     if (callee.kind == "Member") {
         return cnMemberReturnSignature(callee, context, signature, false);
     }
+    if (callee.kind == "Index" && callee.children.size() == 2) {
+        // v0.23.82-dev [fv-init] (A): `arr[0](...)` — the call returns
+        // what the array element's fn type returns, which rides on the
+        // array Binding's return slot (the element type's). A Member
+        // base (a field array) has no Binding to read one from and
+        // stays unknown. This arm also serves the class-field
+        // initializer R-check, where the source itself is an element
+        // read and the same slot is its R.
+        const aster_cn::Expression& base = callee.children[0];
+        if (base.kind == "Identifier") {
+            CnBinding binding;
+            if (context.findLocalBinding(base.value, binding)) {
+                if (!binding.returnIsFunc) return false;
+                signature = binding.returnFuncSig;
+                return true;
+            }
+            if (context.globals) {
+                const auto global = context.globals->find(base.value);
+                if (global != context.globals->end()) {
+                    if (!global->second.returnIsFunc) return false;
+                    signature = global->second.returnFuncSig;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
     if (callee.kind == "Call" && !callee.children.empty()) {
         const aster_cn::Expression& inner = callee.children.front();
         if (inner.kind == "Identifier") {
@@ -23669,6 +24043,58 @@ static std::string cnClassFieldInitializerTypeError(
         "': expected " + tyNameFull(target) + ", got " + tyNameFull(actual);
 }
 
+// v0.23.82-dev [fv-init] (A): R(source) for a class-field initializer —
+// the signature of the fn the initializer's value returns, when it
+// returns one. G (cnReturnedFunctionSignature) answers it for a Call
+// (through its callee's second-order slot), a Member read and an array
+// element read — but NOT for a bare function name, where G's Identifier
+// arm gives the first-order slot (S of the call result), which is
+// exactly R of the bare name (R of a name is S of calling it), so the
+// function case is read directly from its first-order slot here. A
+// variable's R is its Binding return slot, which G's Identifier arm
+// does give, and is read the same way here. A Deref source has no arm
+// anywhere and stays unchecked — the one blind shape under (A).
+static bool cnInitializerReturnFunctionSignature(const aster_cn::Expression& source,
+                                                 const CnLoweringContext& context,
+                                                 FuncSig& signature) {
+    if (source.kind == "Call") {
+        return cnReturnedFunctionSignature(source, context, signature);
+    }
+    if (source.kind == "Identifier") {
+        CnBinding binding;
+        if (context.findLocalBinding(source.value, binding)) {
+            if (!binding.returnIsFunc) return false;
+            signature = binding.returnFuncSig;
+            return true;
+        }
+        if (context.globals) {
+            const auto global = context.globals->find(source.value);
+            if (global != context.globals->end()) {
+                if (!global->second.returnIsFunc) return false;
+                signature = global->second.returnFuncSig;
+                return true;
+            }
+        }
+        const auto method = g_cnFunctionSignatures.find(source.value);
+        if (method == g_cnFunctionSignatures.end()) return false;
+        // A bare function name: R of the name is S of calling it — the
+        // first-order slot, not the second. `取回调` returns a 回调, so
+        // R(取回调) is 回调, the entry `returnFuncSig` holds; the
+        // second-order slot would hold what the returned fn returns (a
+        // third order for the bare name), which `取回调` does not even
+        // have. The Call case above is the one that reads the second
+        // order, through G's Call arm.
+        if (!method->second.returnIsFunc) return false;
+        cnRequireTopLevelMethodAccess(source.value, &context, source.line, source.column);
+        signature = method->second.returnFuncSig;
+        return true;
+    }
+    if (source.kind == "Member" || source.kind == "Index") {
+        return cnReturnedFunctionSignature(source, context, signature);
+    }
+    return false;
+}
+
 static void cnValidateClassFieldInitializerValue(
     const aster_cn::Expression& source,
     const aster_cn::StructFieldDeclaration& field,
@@ -23692,6 +24118,24 @@ static void cnValidateClassFieldInitializerValue(
                                 ? "类字段 '" + field.name + "' 的函数签名不匹配"
                                 : "function signature mismatch initializing class field '" +
                                     field.name + "'"));
+        // v0.23.82-dev [fv-init] (A): and one order deeper — when the
+        // field's fn type itself returns a fn, the initializer's R has
+        // to match the field's return signature too. The slot's R comes
+        // from cnVariableReturnFunctionSignature (the helper the Binding
+        // fill uses); R(source) is cnInitializerReturnFunctionSignature
+        // below. A source with no known R is unchecked, as at S.
+        FuncSig expectedReturnFuncSig;
+        if (cnVariableReturnFunctionSignature(field.typeName, target, field.line, field.column,
+                                              expectedReturnFuncSig)) {
+            FuncSig actualReturnFuncSig;
+            if (cnInitializerReturnFunctionSignature(source, context, actualReturnFuncSig) &&
+                !cnFunctionSignaturesMatch(expectedReturnFuncSig, actualReturnFuncSig))
+                throw Error(loc(source.line, source.column,
+                                field.sourceLanguage == aster_cn::Language::Zh
+                                    ? "类字段 '" + field.name + "' 的函数签名不匹配"
+                                    : "function signature mismatch initializing class field '" +
+                                        field.name + "'"));
+        }
         return;
     }
 
@@ -28727,7 +29171,12 @@ struct CnRegistryWriter {
         // daemon-front restore keeps what the [fc] check reads. A v2 blob
         // is refused here and rebuilt through the recovery path, exactly
         // as v1 was refused when [r1c] bumped the version to 2.
-        put32(3);  // format version
+        // v0.23.82-dev [fv-init] (A): format version 4 — the structs
+        // section carries each field's second-order return signature
+        // (returnReturnIsFunc + returnReturnFuncSig) beside the first,
+        // so a restore keeps what the FieldCall arm of
+        // returnFuncSigOfExpr reads. A v3 blob is refused the same way.
+        put32(4);  // format version
         put32(static_cast<uint32_t>(table.size()));
         for (const auto& s : table) {
             put32(static_cast<uint32_t>(s.size()));
@@ -28774,6 +29223,11 @@ static std::string cnRegistrySerialize() {
             // own call signature.
             w.putBool(f.returnIsFunc);
             w.putFuncSig(f.returnFuncSig);
+            // v0.23.82-dev [fv-init] (A): and the second-order one, so a
+            // daemon-front restore keeps what the FieldCall arm of
+            // returnFuncSigOfExpr reads.
+            w.putBool(f.returnReturnIsFunc);
+            w.putFuncSig(f.returnReturnFuncSig);
         }
     }
     w.putU32(static_cast<uint32_t>(g_structIndex.size()));
@@ -29099,7 +29553,7 @@ static bool cnRegistryBlobHeaderOk(const std::string& blob) {
         (static_cast<uint32_t>(static_cast<unsigned char>(blob[5])) << 8) |
         (static_cast<uint32_t>(static_cast<unsigned char>(blob[6])) << 16) |
         (static_cast<uint32_t>(static_cast<unsigned char>(blob[7])) << 24);
-    if (version != 3) return false;
+    if (version != 4) return false;
     uint64_t stored = 0;
     const size_t n = blob.size();
     for (int i = 0; i < 8; ++i)
@@ -29192,6 +29646,10 @@ static bool cnRegistryDeserialize(const std::string& blob, const std::string& ke
             if (!r.getStr(f.cnSourceFile)) return false;
             if (!r.getBool(f.returnIsFunc)) return false;
             if (!r.getFuncSig(f.returnFuncSig)) return false;
+            // v0.23.82-dev [fv-init] (A): the field's second-order return
+            // signature, beside the first.
+            if (!r.getBool(f.returnReturnIsFunc)) return false;
+            if (!r.getFuncSig(f.returnReturnFuncSig)) return false;
             s.fields.push_back(std::move(f));
         }
         structs.push_back(std::move(s));
@@ -29593,6 +30051,13 @@ static void cnBuildRegistryVtableTables(const aster_cn::Program& program) {
             // the winning override (if any) is the one consulted here.
             field.returnIsFunc = method.returnIsFunc;
             field.returnFuncSig = method.returnFuncSig;
+            // v0.23.82-dev [fv-init] (A): and one order further — the
+            // signature of the fn the method's returned fn returns, so a
+            // FieldCall through the slot can be R-checked. `method`
+            // points at the g_cnClassMethods record, where [c10] already
+            // filled it; the winning override is the one consulted here.
+            field.returnReturnIsFunc = method.returnReturnIsFunc;
+            field.returnReturnFuncSig = method.returnReturnFuncSig;
             field.funcSig.params.push_back(Ty::Ptr);
             field.funcSig.params.insert(field.funcSig.params.end(),
                                         method.parameterTypes.begin(), method.parameterTypes.end());
@@ -29645,6 +30110,15 @@ static void cnBuildRegistryVtableTables(const aster_cn::Program& program) {
                 // tables, so an inherited method's record rides along.
                 field.returnIsFunc = required->second.returnIsFunc;
                 field.returnFuncSig = required->second.returnFuncSig;
+                // v0.23.82-dev [fv-init] (A): and one order further — the
+                // signature of the fn the interface method's returned fn
+                // returns, so a FieldCall through the slot can be
+                // R-checked. `required->second` is the
+                // g_cnInterfaceMethods record, where [c10] already filled
+                // it; interface inheritance copies whole tables, so an
+                // inherited method's record rides along.
+                field.returnReturnIsFunc = required->second.returnReturnIsFunc;
+                field.returnReturnFuncSig = required->second.returnReturnFuncSig;
                 field.funcSig.params.push_back(Ty::Ptr);
                 field.funcSig.params.insert(field.funcSig.params.end(),
                                             required->second.parameterTypes.begin(),
@@ -31201,6 +31675,17 @@ static std::vector<Function> cnProgramToAster(const aster_cn::Program& programIn
                         if (!cnFunctionValueSignature(sourceElement, initializerContext,
                                                       actualSignature) ||
                             !cnFunctionSignaturesMatch(info.funcSig, actualSignature))
+                            throw Error(loc(sourceElement.line, sourceElement.column,
+                                            "static function pointer array element signature mismatch"));
+                        // v0.23.82-dev [fv-init] (A): and one order deeper
+                        // — when the element type itself returns a fn, the
+                        // element initializer's R has to match the field's
+                        // return signature too, under the same message.
+                        FuncSig actualReturnSignature;
+                        if (info.returnIsFunc &&
+                            cnInitializerReturnFunctionSignature(sourceElement, initializerContext,
+                                                                 actualReturnSignature) &&
+                            !cnFunctionSignaturesMatch(info.returnFuncSig, actualReturnSignature))
                             throw Error(loc(sourceElement.line, sourceElement.column,
                                             "static function pointer array element signature mismatch"));
                         Stmt assignment(Stmt::IndexAssign);
