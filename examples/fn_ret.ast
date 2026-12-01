@@ -14,9 +14,10 @@
 //   - `let f: fn(i32) -> i32 = pick(0);` knows what it is holding, so `f(20)`
 //     stages its argument and reads its result by that signature.
 //
-// The address a call hands back cannot itself be called on the spot
-// (`pick(0)(20)` is refused); assign it first, which is what this program
-// does — and what makes the signature worth carrying at all.
+// The address a call hands back may itself be called on the spot
+// (`pick(0)(20)` is accepted and checked against the getter's declared
+// signature); this program assigns it first, which is what makes the
+// signature worth carrying at all.
 //
 // Its C twin is tests/function-return-fn-twin.c; the two agree on the exit
 // status.

@@ -26,9 +26,12 @@
 # battery confirms the legal programs still agree with gcc, and its rejection
 # matrix is where the feature is actually tested.
 #
-# The address a call hands back cannot itself be called on the spot: `pick(0)
-# (20)` is refused, because a call is not a value you can take an address of.
-# Assign it first — which is also what makes the signature worth carrying.
+# The address a call hands back may itself be called on the spot, when it
+# carries a signature: `pick(0)(20)` is accepted and checked against the
+# signature the getter declared. A result with no signature — a bare pointer,
+# a subscripted pointer field — still may not be called, and is refused with
+# the old wording. Assigning it first still works too — which is also what
+# makes the signature worth carrying.
 #
 # Discipline: every behavioural case has an Aster source AND a C source, and
 # the oracle is aarch64-linux-gnu-gcc -O2 -fwrapv under qemu — never a
@@ -82,16 +85,22 @@ grep -qF 'const std::map<std::string,std::vector<ParamSig>>& paramFuncSig;' src/
     || { echo "FAIL: sema no longer holds the parameter-signature map" >&2; exit 1; }
 grep -qF 'const FuncSig* wantSig=(i<ps.size()&&ps[i].isFunc)?&ps[i].sig:nullptr;' src/aster.cpp \
     || { echo 'FAIL: an argument is no longer checked against a parameter signature' >&2; exit 1; }
-# The driver's two collections and the wiring into sema.
+# The driver's three collections and the wiring into sema. (v0.23.82-dev
+# [c10]: a call's result may itself return a fn, so the driver also collects
+# the second-order map — what a call returning a fn returns.)
 grep -qF 'std::map<std::string,FuncSig> returnFuncSigMap;' src/aster.cpp \
     || { echo 'FAIL: the driver no longer collects return signatures' >&2; exit 1; }
 grep -qF 'if(f.returnIsFunc)returnFuncSigMap[f.name]=f.returnFuncSig;' src/aster.cpp \
     || { echo 'FAIL: a return signature no longer reaches sema' >&2; exit 1; }
-grep -qF 'returnFuncSigMap,paramFuncSigMap};' src/aster.cpp \
-    || { echo 'FAIL: sema is no longer handed the two signature maps' >&2; exit 1; }
-# The refusal that keeps a returned address from being called on the spot.
+grep -qF 'std::map<std::string,FuncSig> returnReturnFuncSigMap;' src/aster.cpp \
+    || { echo 'FAIL: the driver no longer collects second-order return signatures' >&2; exit 1; }
+grep -qF 'if(f.returnReturnIsFunc)returnReturnFuncSigMap[f.name]=f.returnReturnFuncSig;' src/aster.cpp \
+    || { echo 'FAIL: a second-order return signature no longer reaches sema' >&2; exit 1; }
+grep -qF 'returnFuncSigMap,returnReturnFuncSigMap,paramFuncSigMap};' src/aster.cpp \
+    || { echo 'FAIL: sema is no longer handed the three signature maps' >&2; exit 1; }
+# The refusal that keeps an *untyped* result from being called on the spot.
 grep -qF 'cannot call the result of this expression' src/aster.cpp \
-    || { echo 'FAIL: calling a call result is no longer diagnosed' >&2; exit 1; }
+    || { echo 'FAIL: calling an untyped call result is no longer diagnosed' >&2; exit 1; }
 
 # ---------------------------------------------------------------------------
 # [3/8] Locate the tools: an AArch64 C compiler (the independent oracle) and
@@ -132,7 +141,7 @@ run(){ sh tests/run-aarch64.sh "$@"; }
 #                  argument.
 printf '%s\n' '[4/8] Differential battery: every returned-fn shape, against the C oracle'
 CASES="fr_basic fr_handoff fr_wide fr_zero_args fr_bool_ret fr_ptr_ret \
-fr_two_sigs fr_reassign fr_loop fr_stack_args fr_global_slot fr_struct_field"
+fr_two_sigs fr_reassign fr_loop fr_stack_args fr_global_slot fr_struct_field fr_onthespot"
 
 emit_case(){
     n="$1"
@@ -398,6 +407,22 @@ int main(void){
     struct H h = { getd() };
     return h.cb(20) % 251;
 }' ;;
+    fr_onthespot)
+        # v0.23.82-dev [c10]: the address a call hands back may itself be
+        # called on the spot — `pick(0)(20)` is accepted and checked against
+        # the getter's declared signature. The oracle is C, which has always
+        # allowed calling a call's result; both answer 21.
+        ast='fn inc(x: i32) : i32 { return x + 1; }
+fn pick(which: i32) : fn(i32) : i32 { return inc; }
+fn main() : i32 {
+    return pick(0)(20);
+}'
+        c='static int inc(int x){ return x+1; }
+typedef int (*Unary)(int);
+static Unary pick(int which){ return inc; }
+int main(void){
+    return pick(0)(20);
+}' ;;
     *)
         echo "FAIL: no case named $n" >&2; exit 1 ;;
     esac
@@ -494,13 +519,12 @@ fn main() : i32 {
     return 0;
 }' \
     "expected fn(i32) : i32, got fn(i64) : i64"
-reject "calling the address a call handed back, on the spot" \
-    'fn inc(x: i32) : i32 { return x + 1; }
-fn pick(which: i32) : fn(i32) : i32 { return inc; }
-fn main() : i32 {
-    return pick(0)(20);
-}' \
-    "cannot call the result of this expression"
+# v0.23.82-dev [c10]: calling the address a call handed back, on the spot,
+# is no longer a rejection — `pick(0)(20)` is accepted and checked against
+# the getter's declared signature. The shape moved to the differential
+# battery as fr_onthespot (against the C oracle, which has always allowed
+# it); the refusal that remains is for a result with no signature, pinned
+# by m6 below.
 
 # ---------------------------------------------------------------------------
 # [7/8] Coverage map. Each named case reproduces a contract the feature has:
@@ -508,7 +532,7 @@ fn main() : i32 {
 # signature at all, the width, the empty parameter list, and the two
 # destinations a returned pointer is put into.
 printf '%s\n' '[7/8] Coverage map: the contract regressions stay resident'
-for c in fr_basic fr_handoff fr_wide fr_zero_args fr_global_slot fr_struct_field fr_two_sigs; do
+for c in fr_basic fr_handoff fr_wide fr_zero_args fr_global_slot fr_struct_field fr_two_sigs fr_onthespot; do
     case " $CASES " in
         *" $c "*) printf 'PASS: coverage map holds — %s\n' "$c" ;;
         *) echo "FAIL: coverage map lost $c (it pins a contract, not a decoration)" >&2; exit 1 ;;
@@ -556,10 +580,10 @@ printf '%s\n' 'fn wide(x: i64) : i64 { return x; }
 fn getw() : fn(i64) : i64 { return wide; }
 fn apply(op: fn(i32) : i32, v: i32) : i32 { return op(v); }
 fn main() : i32 { return apply(getw(), 1); }' > "$W/rej_handoff.ast"
-printf '%s\n' 'fn inc(x: i32) : i32 { return x + 1; }
-fn pick(which: i32) : fn(i32) : i32 { return inc; }
+printf '%s\n' 'struct H { ps: ptr[4] }
 fn main() : i32 {
-    return pick(0)(20);
+    let h: H = H { 0 };
+    return h.ps[0](1);
 }' > "$W/rej_onthespot.ast"
 
 # m1: the return statement stops checking by signature — any pointer may be
@@ -582,9 +606,14 @@ must_accept m4 rej_handoff
 # contract spanning the two functions is gone at the far end.
 build_mutant m5 's/const FuncSig\* wantSig=(i<ps.size()\&\&ps\[i\].isFunc)?\&ps\[i\].sig:nullptr;/const FuncSig* wantSig=nullptr;/'
 must_accept m5 rej_handoff
-# m6: the refusal that keeps a returned address from being called on the spot
-# loses its diagnostic.
-build_mutant m6 's/if(cur().k==TK::LParen\&\&(x->k==Expr::Call||x->k==Expr::Index))/if(false)/'
+# m6: the refusal that keeps an untyped call result from being called on the
+# spot loses its diagnostic. (v0.23.82-dev [c10]: a *typed* call result may
+# now be called — `pick(0)(20)` is accepted — so the probe is the untyped
+# shape `h.ps[0](1)`, and the damage is in Sema's new branch, not the
+# parser's old tail check: disabling the no-signature throw still leaves the
+# call refused, by the arity check against an empty signature, but the
+# wording is gone.)
+build_mutant m6 's/if(!funcSigOfExpr(\*e.a,sig))/if(false)/'
 must_lose_diagnostic m6 rej_onthespot "cannot call the result of this expression"
 
 printf '%s\n' 'ALL FUNCTION-RETURN-FN CHECKS PASSED'

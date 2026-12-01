@@ -66,10 +66,10 @@ grep -qF '"an array of function pointers is not supported: "+id.s+"."+fn.s' src/
 # suite owns — sizeof-len-checks.sh documents the same discipline for SizeOf.
 grep -qF 'FieldCall,' src/aster.cpp \
     || { echo 'FAIL: Expr::FieldCall is missing from the expression kinds' >&2; exit 1; }
-grep -qF '(cur().k==TK::LParen&&x->k==Expr::Field)' src/aster.cpp \
+grep -qF '(cur().k==TK::LParen&&(x->k==Expr::Field||x->k==Expr::Call||x->k==Expr::Index||x->k==Expr::Deref||x->k==Expr::FieldCall))' src/aster.cpp \
     || { echo 'FAIL: postfix() no longer lets a `(` follow a field' >&2; exit 1; }
-grep -qF 'E z(new Expr(Expr::FieldCall));' src/aster.cpp \
-    || { echo 'FAIL: postfix() no longer builds a FieldCall' >&2; exit 1; }
+grep -qF 'E z(new Expr(x->k==Expr::Field?Expr::FieldCall:Expr::Call));' src/aster.cpp \
+    || { echo 'FAIL: postfix() no longer builds a FieldCall for a field' >&2; exit 1; }
 grep -qF 'cannot call the result of this expression' src/aster.cpp \
     || { echo 'FAIL: calling a call result is no longer diagnosed' >&2; exit 1; }
 # Sema: the resolver, the comparison, and the field-call check.
@@ -104,7 +104,7 @@ grep -qF 'if(indirect&&e.k==Expr::FieldCall){' src/aster.cpp \
     || { echo 'FAIL: the field callee is no longer read before the argument loads' >&2; exit 1; }
 grep -qF 'emit(loadGlobalT(9,Ty::Ptr));           // LDR X9, [X16]' src/aster.cpp \
     || { echo 'FAIL: the field callee is no longer loaded into X9' >&2; exit 1; }
-grep -qF 'if(indirect&&e.k!=Expr::FieldCall)emitCalleeAddr(9,e.name);' src/aster.cpp \
+grep -qF 'if(indirect&&e.k!=Expr::FieldCall&&!e.a)emitCalleeAddr(9,e.name);' src/aster.cpp \
     || { echo 'FAIL: an ordinary indirect call no longer takes its old path' >&2; exit 1; }
 
 # ---------------------------------------------------------------------------
@@ -148,7 +148,7 @@ run(){ sh tests/run-aarch64.sh "$@"; }
 #                reassigned, and called in a loop.
 printf '%s\n' '[4/8] Differential battery: every callback-table shape, against the C oracle'
 CASES="ct_basic ct_ptr_host ct_clash ct_wide ct_zero_args ct_stack_args \
-ct_nested ct_readout ct_reassign ct_loop ct_bool_ret ct_ptr_ret"
+ct_nested ct_readout ct_reassign ct_loop ct_bool_ret ct_ptr_ret ct_onthespot"
 
 emit_case(){
     n="$1"
@@ -383,6 +383,20 @@ int main(void){
     if (p == 0) return 3;
     return 4;
 }' ;;
+    ct_onthespot)
+        # v0.23.82-dev [c10]: a call's result may itself be called on the
+        # spot — `get()(1)` is accepted and checked against the getter's
+        # declared signature. The oracle is C, which has always allowed
+        # calling a call's result; both answer 2.
+        ast='fn inc(x: i32) : i32 { return x + 1; }
+fn get() : fn(i32) : i32 { return inc; }
+fn main() : i32 { return get()(1); }'
+        c='static int inc(int x){ return x+1; }
+typedef int (*Unary)(int);
+static Unary get(void){ return inc; }
+int main(void){
+    return get()(1);
+}' ;;
         *)
         echo "internal error: no such case '$n'" >&2
         return 1
@@ -487,11 +501,11 @@ reject "an array of fn-pointers" \
     'struct H { cbs: fn(i32) : i32[4] }
 fn main() : i32 { return 0; }' \
     "an array of function pointers is not supported: H.cbs"
-reject "a call on a call's result" \
-    'fn inc(x: i32) : i32 { return x + 1; }
-fn get() : fn(i32) : i32 { return inc; }
-fn main() : i32 { return get()(1); }' \
-    "cannot call the result of this expression"
+# v0.23.82-dev [c10]: a call on a call's result is no longer a rejection —
+# `get()(1)` is accepted and checked. The shape moved to the differential
+# battery as ct_onthespot (against the C oracle, which has always allowed
+# it); the refusal that remains is for a result with no signature
+# (`h.ps[0](1)` below).
 reject "a call through a subscripted field" \
     'struct H { ps: ptr[4] }
 fn main() : i32 {
@@ -511,7 +525,7 @@ fn main() : i32 { return 0; }' \
 # the field call itself, the name clash it is shaped to survive, the width the
 # signature is for, and the shapes a callback table is handed around as.
 printf '%s\n' '[7/8] Coverage map: the contract regressions stay resident'
-for c in ct_basic ct_ptr_host ct_clash ct_wide ct_readout ct_reassign ct_stack_args; do
+for c in ct_basic ct_ptr_host ct_clash ct_wide ct_readout ct_reassign ct_stack_args ct_onthespot; do
     case " $CASES " in
         *" $c "*) printf 'PASS: coverage map holds — %s\n' "$c" ;;
         *) echo "FAIL: coverage map lost $c (it pins a contract, not a decoration)" >&2; exit 1 ;;

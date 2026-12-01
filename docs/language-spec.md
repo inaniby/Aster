@@ -1886,9 +1886,7 @@ The rules, and the reasons for them:
   so an `i64` return is read at full width and a `bool` one as a bool.
 - **An array of fn-pointer fields is refused** (*"an array of function pointers
   is not supported: Handlers.onClick"*); a plain `ptr[4]` field is unaffected.
-- **A call's result may not itself be called.** `pick(0)(20)` is refused
-  (*"cannot call the result of this expression: assign it to a fn(...) variable
-  or a fn(...) field first"*), as is a call on a subscripted field's result.
+- **A call's result may itself be called, when it carries a signature.** `pick(0)(20)` is accepted and checked against the signature the getter declared — the argument count and each argument are checked, and the call's type is the signature's return type. A result with no signature still may not be called (*"cannot call the result of this expression: assign it to a fn(...) variable or a fn(...) field first"*), as for a call on a subscripted field's result.
 
 `examples/cb_table.ast` exercises the field side — a local host, a `ptr<H>`
 parameter called through and reassigned inside a helper, a read-out into a `fn`
@@ -1992,9 +1990,7 @@ The rules:
   also why parameter signatures are collected per *function name* in the
   driver, not per function body — a call site in another function has to be
   able to see what `apply` asked for.
-- **The result may not be called on the spot.** `pick(0)(20)` is refused;
-  assign it to a `fn(...)` variable, to a `fn(...)` field, or hand it to a
-  `fn(...)` parameter — all three carry the signature with them.
+- **The result may be called on the spot, when it carries a signature.** `pick(0)(20)` is accepted and checked against the getter's declared signature; a result with no signature — a bare pointer, a subscripted pointer field — still may not be called, and is refused with the old wording. Assigning it to a `fn(...)` variable, to a `fn(...)` field, or handing it to a `fn(...)` parameter still works too — all three carry the signature with them.
 - **The return slot does not change codegen.** `let f: fn(i32) : i32 =
   pick(0);` gets its staging and result widths from `f`'s own declared type,
   which is the same signature. The return slot's worth is measured in the
