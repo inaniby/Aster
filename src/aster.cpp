@@ -8812,11 +8812,25 @@ struct Sema {
     // states: unknown (nothing is known yet), known (one signature), and
     // poisoned (a second assignment, or an escaped address, cleared it for
     // good — the narrow (B) rule never sets a poisoned variable again, so a
-    // later store can only be unchecked, never mis-rejected). A global's
-    // track lives in `globalPointee` instead, keyed by name and reset by
-    // every check() — a local Binding cannot hold it, since find() walks
-    // only the local scopes.
-    struct PointeeTrack { FuncSig sig; bool known=false; bool poisoned=false; };
+    // later store can only be unchecked, never mis-rejected). [d1pp] (A)
+    // drops the (B) "any re-assignment of a known track poisons it" wrapper
+    // — with snapshot/restore and joins, a re-assignment simply sets the
+    // track by R1 again (the write-through update needs set semantics: a
+    // known track must be replaceable, or `*pp = r` could never make p
+    // Cb2). Escape poisoning stays sticky: a poisoned track is never set
+    // again in this function. A global's track lives in `globalPointee`
+    // instead, keyed by name and reset by every check() — a local Binding
+    // cannot hold it, since find() walks only the local scopes.
+    // v0.23.82-dev [d1pp]: a chain — this pointer points at the pointer
+    // variable `pointsAt` (scope index `pointsAtDepth`, -1 for a global),
+    // so `*pp` reads that variable's value. The chain target's current
+    // track is looked up on demand, never mirrored: the target's scope is
+    // always an ancestor of (or the same as) the holder's, so the target
+    // outlives the holder, and a lookup after a join always sees the
+    // merged track — a stored mirror would go stale at the join. One-level
+    // and chain are mutually exclusive by construction: every R1 arm builds
+    // a fresh track with only the relevant fields set.
+    struct PointeeTrack { FuncSig sig; bool known=false; bool poisoned=false; std::string pointsAt; int pointsAtDepth=-1; };
     struct Binding { Ty ty=Ty::I32; uint32_t len=0; Ty elem=Ty::I32; std::vector<uint32_t> dims;
         // v0.23.37-dev: a fn-pointer binding carries its signature beside the
         // storage type Ty::Ptr, so an indirect call can check arity/argument
@@ -9183,10 +9197,197 @@ struct Sema {
         if(it!=globalPointee.end()&&it->second.known)return &it->second.sig;
         return nullptr;
     }
+    // v0.23.82-dev [d1pp]: the full flow-tracked pointee state of a name —
+    // the same three-way lookup pointeeSigOfName does, but answering the
+    // track even when its one-level signature is unknown, so a caller can
+    // see a chain (or a poison) instead of only a known signature.
+    const PointeeTrack* pointeeTrackOfName(const std::string& n) const {
+        if(const Binding* b=find(n))return &b->pointee;
+        for(auto it=scopes.rbegin();it!=scopes.rend();++it)
+            for(const auto& kv:*it)
+                if(!kv.second.staticGlobal.empty()&&kv.second.staticGlobal==n)return &kv.second.pointee;
+        auto it=globalPointee.find(n);
+        if(it!=globalPointee.end())return &it->second;
+        return nullptr;
+    }
+    // v0.23.82-dev [d1pp]: the scope index holding n's Binding, or -1 for
+    // a global. A chain records this alongside the name so a later lookup
+    // cannot mistake a shadowing inner variable for the target ([fp-shadow]).
+    int scopeDepthOfName(const std::string& n) const {
+        for(size_t i=scopes.size();i-- > 0;){
+            if(scopes[i].count(n))return (int)i;
+            for(const auto& kv:scopes[i])
+                if(!kv.second.staticGlobal.empty()&&kv.second.staticGlobal==n)return (int)i;
+        }
+        if(globalNames.count(n))return -1;
+        return -2;
+    }
+    // v0.23.82-dev [d1pp]: is n a plain pointer variable (a slot that can
+    // hold a chain)? A fn variable's signature lives in funcSig, not in
+    // the track, so `&fp` builds a one-level track, never a chain.
+    bool isPlainPtrVar(const std::string& n) const {
+        if(const Binding* b=find(n))return b->ty==Ty::Ptr&&!b->isFunc;
+        for(auto it=scopes.rbegin();it!=scopes.rend();++it)
+            for(const auto& kv:*it)
+                if(!kv.second.staticGlobal.empty()&&kv.second.staticGlobal==n)
+                    return kv.second.ty==Ty::Ptr&&!kv.second.isFunc;
+        auto gt=globalTypes.find(n);
+        return gt!=globalTypes.end()&&gt->second==Ty::Ptr&&!globalFuncSig.count(n);
+    }
+    // v0.23.82-dev [d1pp]: the current track of the variable a chain
+    // names, looked up on demand by (pointsAt, pointsAtDepth). Null when
+    // the name is not there any more — it cannot be while the holder is
+    // alive (a chain's target outlives its holder), but a stale depth
+    // after a scope was popped and another pushed in its place must not
+    // answer a different variable, so the found Binding has to be the
+    // plain pointer the chain was built on.
+    const PointeeTrack* chainTargetTrack(const PointeeTrack& t) const {
+        if(t.pointsAt.empty())return nullptr;
+        if(t.pointsAtDepth<0){
+            auto it=globalPointee.find(t.pointsAt);
+            if(it!=globalPointee.end())return &it->second;
+            return nullptr;
+        }
+        size_t d=(size_t)t.pointsAtDepth;
+        if(d>=scopes.size())return nullptr;
+        auto it=scopes[d].find(t.pointsAt);
+        if(it==scopes[d].end())return nullptr;
+        if(it->second.ty!=Ty::Ptr||it->second.isFunc)return nullptr;
+        return &it->second.pointee;
+    }
+    // v0.23.82-dev [d1pp]: the signature of the fn slot a pointer variable
+    // ultimately points at — its one-level track when it points straight
+    // at a fn slot, else the one-level track of the variable its chain
+    // names. One hop only: a chain to a chain is not followed (for the
+    // DerefAssign check that is exact — `**pp` on a two-hop chain denotes
+    // the middle variable's slot, not a fn slot — and for the R1-Deref arm
+    // the chain-copy fallback covers the rest). False when neither is
+    // known. Deliberately separate from pointeeSigOfExpr (which
+    // funcSigOfExpr uses): the value `**pp` must stay unresolved there,
+    // so a direct two-level call is still refused — the read/call side
+    // stays over-rejected per the (A) rulings.
+    bool ultimatePointeeSigOfName(const std::string& n,FuncSig& out) const {
+        if(const FuncSig* s=pointeeSigOfName(n)){out=*s;return true;}
+        if(const PointeeTrack* t=pointeeTrackOfName(n)){
+            if(!t->pointsAt.empty()){
+                if(const PointeeTrack* tt=chainTargetTrack(*t)){
+                    if(tt->known){out=tt->sig;return true;}
+                }
+            }
+        }
+        return false;
+    }
+    // v0.23.82-dev [d1pp] (A): a snapshot of every pointee track — one
+    // map per scope, parallel to `scopes`, plus the global map — for
+    // control-flow joins. Only tracks are snapshotted, never Bindings, so
+    // a snapshot/restore cannot disturb a type, a signature or a scope.
+    struct PointeeSnapshot {
+        std::vector<std::map<std::string,PointeeTrack>> scopes;
+        std::map<std::string,PointeeTrack> globals;
+    };
+    PointeeSnapshot snapshotPointee() const {
+        PointeeSnapshot s;
+        for(const auto& sc:scopes){
+            std::map<std::string,PointeeTrack> m;
+            for(const auto& kv:sc)m[kv.first]=kv.second.pointee;
+            s.scopes.push_back(m);
+        }
+        s.globals=globalPointee;
+        return s;
+    }
+    void restorePointee(const PointeeSnapshot& s){
+        for(size_t i=0;i<s.scopes.size()&&i<scopes.size();++i)
+            for(const auto& kv:s.scopes[i]){
+                auto it=scopes[i].find(kv.first);
+                if(it!=scopes[i].end())it->second.pointee=kv.second;
+            }
+        globalPointee=s.globals;
+    }
+    // v0.23.82-dev [d1pp] (A): the optimistic join of two tracks. A track
+    // is kept when both arms agree (the same one-level signature, or the
+    // same chain); a known track survives when the other arm knows
+    // nothing; two known-but-different tracks cancel to unknown; a
+    // poisoned track survives only when both arms poisoned it (a known
+    // track beats poisoned). This is sound because a track is only ever
+    // used to refuse a write: a kept track is exact on at least one real
+    // path through the join (the arm it came from), so any refusal it
+    // justifies is a real error on that path. It cannot refuse a program
+    // that is correct on every path — the intersection rule §2.2 first
+    // proposed demanded "exact on all paths", which is stronger than a
+    // refusal needs, and it would have left the single-arm chain build
+    // ([d1pp-else]) and the first-assignment-in-a-branch ([cond-first])
+    // unchecked.
+    static PointeeTrack joinPointeeTrack(const PointeeTrack& a,const PointeeTrack& b){
+        if(a.poisoned&&b.poisoned)return a;
+        if(a.poisoned)return b;
+        if(b.poisoned)return a;
+        const bool aChain=!a.pointsAt.empty(), bChain=!b.pointsAt.empty();
+        if(aChain&&bChain){
+            if(a.pointsAt==b.pointsAt&&a.pointsAtDepth==b.pointsAtDepth)return a;
+            return PointeeTrack{};
+        }
+        if(aChain||bChain){
+            const PointeeTrack& o=aChain?b:a;
+            if(!o.known)return aChain?a:b;
+            return PointeeTrack{};
+        }
+        if(a.known&&b.known){
+            if(sigEqual(a.sig,b.sig))return a;
+            return PointeeTrack{};
+        }
+        if(a.known)return a;
+        if(b.known)return b;
+        return PointeeTrack{};
+    }
+    static PointeeSnapshot joinSnapshots(const PointeeSnapshot& a,const PointeeSnapshot& b){
+        PointeeSnapshot r=a;
+        for(size_t i=0;i<r.scopes.size()&&i<b.scopes.size();++i)
+            for(auto& kv:r.scopes[i]){
+                auto bit=b.scopes[i].find(kv.first);
+                kv.second=bit!=b.scopes[i].end()?joinPointeeTrack(kv.second,bit->second)
+                                               :joinPointeeTrack(kv.second,PointeeTrack{});
+            }
+        for(const auto& kv:b.globals){
+            auto it=r.globals.find(kv.first);
+            if(it!=r.globals.end())it->second=joinPointeeTrack(it->second,kv.second);
+            else r.globals[kv.first]=joinPointeeTrack(PointeeTrack{},kv.second);
+        }
+        for(auto& kv:r.globals)
+            if(b.globals.find(kv.first)==b.globals.end())
+                kv.second=joinPointeeTrack(kv.second,PointeeTrack{});
+        return r;
+    }
+    // v0.23.82-dev [d1pp]: a write through a chain (`*pp = v`, pp -> p)
+    // rewrites p, so p's track is updated by R1 on v — the same rule a
+    // direct assignment uses. The target is found by (pointsAt, depth);
+    // a chain to a global updates the global map. A poisoned target stays
+    // poisoned: whoever holds its address may still rewrite it.
+    void updateChainTarget(const PointeeTrack& t,const Expr& rhs){
+        if(t.pointsAt.empty())return;
+        if(t.pointsAtDepth<0){
+            if(!globalNames.count(t.pointsAt))return;
+            auto git=globalPointee.find(t.pointsAt);
+            PointeeTrack cur=git==globalPointee.end()?PointeeTrack{}:git->second;
+            globalPointee[t.pointsAt]=evalPointeeRhs(cur,rhs);
+            return;
+        }
+        size_t d=(size_t)t.pointsAtDepth;
+        if(d>=scopes.size())return;
+        auto it=scopes[d].find(t.pointsAt);
+        if(it==scopes[d].end())return;
+        if(it->second.ty!=Ty::Ptr||it->second.isFunc)return;
+        it->second.pointee=evalPointeeRhs(it->second.pointee,rhs);
+    }
     // v0.23.82-dev [d1lit]: the flow-tracked signature of the fn slot an
     // expression's base pointer points at. Only a Var base can carry
     // tracking — a field, an array element, a call result and a
-    // multi-level deref all answer unknown here, as designed.
+    // multi-level deref all answer unknown here, as designed. [d1pp]: a
+    // multi-level deref deliberately still answers unknown through this
+    // helper — it is what funcSigOfExpr's Deref branch reads, and `**pp`
+    // must stay unresolved there so a direct two-level call is still
+    // refused. The chain-aware resolution lives in
+    // ultimatePointeeSigOfName, used only by the DerefAssign two-level
+    // check and the R1-Deref arm.
     bool pointeeSigOfExpr(const Expr& e,FuncSig& out) const {
         if(e.k==Expr::Var){
             if(const FuncSig* s=pointeeSigOfName(e.name)){out=*s;return true;}
@@ -9194,22 +9395,63 @@ struct Sema {
         return false;
     }
     // v0.23.82-dev [d1lit]: the pointee track a store `target = rhs`
-    // leaves behind, under the narrow (B) rule. A poisoned track stays
-    // poisoned, and any re-assignment of a known track poisons it — no
-    // snapshots, no merging, no control-flow reasoning. Only an unknown
-    // track can be set, by R1: `&X` with a known signature sets it, a
-    // tracked pointer variable copies its track, anything else clears it.
+    // leaves behind. [d1pp] (A): R1 is set semantics — a poisoned track
+    // stays poisoned (an escaped address is never trusted again), but any
+    // other track is replaced by what the right-hand side says: `&X` with
+    // a known signature sets it, `&p` on a pointer variable builds a
+    // chain to p, a tracked pointer variable copies its whole track
+    // (chain included), a dereference reads the signature its operand
+    // ultimately points at, anything else clears it. The (B) wrapper
+    // ("any re-assignment of a known track poisons it") is not carried
+    // into (A): with snapshot/restore and joins, a re-assignment is
+    // simply a new set — and the write-through update needs exactly that.
     PointeeTrack evalPointeeRhs(const PointeeTrack& cur,const Expr& rhs){
         if(cur.poisoned)return cur;
-        if(cur.known){ PointeeTrack t; t.poisoned=true; return t; }
         if(rhs.k==Expr::AddrOf&&rhs.a){
+            const Expr* op=rhs.a.get();
+            // `&p` where p is a pointer variable: build a chain (the new
+            // variable points at p; p's current track is read on demand,
+            // never copied — see chainTargetTrack).
+            if(op->k==Expr::Var&&isPlainPtrVar(op->name)){
+                PointeeTrack t; t.pointsAt=op->name; t.pointsAtDepth=scopeDepthOfName(op->name); return t;
+            }
             FuncSig sig;
-            if(funcSigOfExpr(*rhs.a,sig)){ PointeeTrack t; t.sig=sig; t.known=true; return t; }
+            if(funcSigOfExpr(*op,sig)){ PointeeTrack t; t.sig=sig; t.known=true; return t; }
             return PointeeTrack{};
         }
         if(rhs.k==Expr::Var){
-            FuncSig sig;
-            if(pointeeSigOfExpr(rhs,sig)){ PointeeTrack t; t.sig=sig; t.known=true; return t; }
+            // A tracked pointer variable copies its whole track — a
+            // one-level signature, or a chain (the copy points at the
+            // same variable). A poisoned source copies nothing: the
+            // escape it suffered applies to the copy too, but as unknown
+            // rather than sticky-poisoned (the copy itself never escaped).
+            if(const PointeeTrack* t=pointeeTrackOfName(rhs.name)){
+                if(!t->poisoned)return *t;
+            }
+            return PointeeTrack{};
+        }
+        if(rhs.k==Expr::Deref&&rhs.a){
+            // `let q = *p` / `let q = *pp`: q holds the value the
+            // dereference reads, so q's track is the signature of the fn
+            // slot the operand ultimately points at — the operand's
+            // one-level track, or its chain target's. This is what lets
+            // `(*q)(41)` pass the [c10] branch after `let q = *pp`.
+            const Expr* op=rhs.a.get();
+            while((op->k==Expr::Add||op->k==Expr::Sub)&&op->a)op=op->a.get();
+            if(op->k==Expr::Var){
+                FuncSig sig;
+                if(ultimatePointeeSigOfName(op->name,sig)){ PointeeTrack t; t.sig=sig; t.known=true; return t; }
+                // `*x` where x is a chain holder to y: the value is y's
+                // value, so the new variable copies y's track wholesale
+                // (a chain to z included). A poisoned y copies nothing.
+                if(const PointeeTrack* xt=pointeeTrackOfName(op->name)){
+                    if(!xt->pointsAt.empty()){
+                        if(const PointeeTrack* yt=chainTargetTrack(*xt)){
+                            if(!yt->poisoned)return *yt;
+                        }
+                    }
+                }
+            }
             return PointeeTrack{};
         }
         return PointeeTrack{};
@@ -9237,27 +9479,52 @@ struct Sema {
     // nodes and poison the pointer variable each one takes the address
     // of. Called once per statement, before that statement's own checks,
     // so the poison lands in textual order — a later statement never sees
-    // a track this statement's escape already invalidated.
-    void poisonTakenAddresses(const Expr& e){
+    // a track this statement's escape already invalidated. [d1pp]: the
+    // `exempt` node is the chain-building `&p` itself (see
+    // poisonTakenAddressesIn) — it is skipped, never poisoned.
+    void poisonTakenAddresses(const Expr& e,const Expr* exempt=nullptr){
+        if(&e==exempt)return;
         if(e.k==Expr::AddrOf&&e.a&&e.a->k==Expr::Var)poisonPointee(e.a->name);
-        if(e.a)poisonTakenAddresses(*e.a);
-        if(e.b)poisonTakenAddresses(*e.b);
-        for(const auto& arg:e.args)if(arg)poisonTakenAddresses(*arg);
+        if(e.a)poisonTakenAddresses(*e.a,exempt);
+        if(e.b)poisonTakenAddresses(*e.b,exempt);
+        for(const auto& arg:e.args)if(arg)poisonTakenAddresses(*arg,exempt);
     }
     // v0.23.82-dev [d1lit] (R3): the statement's own expressions only —
     // a nested body's statements get their own checkStmt call and their
     // own scan, so scanning a body here would poison before the body runs
     // in textual order. forInit/forStep are statements of their own and
     // are scanned when checked; a switch's case values are constants.
+    // [d1pp]: chain-aware R3 — a top-level `&p` that IS the right-hand
+    // side of a Let/Assign into a plain pointer slot builds a chain, it
+    // does not escape, so it is exempt from the poison (the chain needs
+    // p's track intact: the R3 scan runs before the Let set-point). Any
+    // other `&p` — an argument, a return value, a field, an array
+    // element, a DerefAssign store, a condition, an array broadcast
+    // initializer — still poisons p, as before. `&fn-var` never poisoned
+    // anything (poisonPointee only poisons pointer variables).
     void poisonTakenAddressesIn(const Stmt& s){
+        const Expr* exempt=nullptr;
+        if((s.k==Stmt::Let||s.k==Stmt::Assign)&&s.expr&&s.expr->k==Expr::AddrOf
+           &&s.expr->a&&s.expr->a->k==Expr::Var){
+            bool targetIsPlainPtr=false;
+            if(s.k==Stmt::Let)
+                targetIsPlainPtr=(s.ty==Ty::Ptr&&!s.isFunc&&!s.isArray);
+            else if(const Binding* b=find(s.name))
+                targetIsPlainPtr=(b->ty==Ty::Ptr&&!b->isFunc);
+            else if(globalNames.count(s.name)){
+                auto gt=globalTypes.find(s.name);
+                targetIsPlainPtr=(gt!=globalTypes.end()&&gt->second==Ty::Ptr&&!globalFuncSig.count(s.name));
+            }
+            if(targetIsPlainPtr)exempt=s.expr.get();
+        }
         switch(s.k){
             case Stmt::Let: case Stmt::Assign: case Stmt::Return: case Stmt::Expr:
             case Stmt::If: case Stmt::While: case Stmt::DoWhile: case Stmt::For: case Stmt::Switch:
-                if(s.expr)poisonTakenAddresses(*s.expr);
+                if(s.expr)poisonTakenAddresses(*s.expr,exempt);
                 break;
             case Stmt::FieldAssign: case Stmt::IndexAssign: case Stmt::DerefAssign:
-                if(s.idx)poisonTakenAddresses(*s.idx);
-                if(s.expr)poisonTakenAddresses(*s.expr);
+                if(s.idx)poisonTakenAddresses(*s.idx,exempt);
+                if(s.expr)poisonTakenAddresses(*s.expr,exempt);
                 break;
             default: break;
         }
@@ -10472,11 +10739,13 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                     // answer the same type (a u8 element compares unsigned in
                     // both passes, not signed in one and unsigned in the other).
                     scopes.back()[s.name]=Binding{s.ty,0,tyIsPtrToElem(s.ty)?ptrElemType(s.ty):Ty::I32,{},s.funcSig,s.isFunc,s.isConst,{},PointeeTrack{},s.returnIsFunc,s.returnFuncSig};
-                    // v0.23.82-dev [d1lit]: (B) R1 — the initializer's
+                    // v0.23.82-dev [d1lit]: R1 — the initializer's
                     // pointee track rides on the fresh Binding: `&fn-var`
-                    // sets it, a tracked pointer copies it, anything else
-                    // leaves it unknown. A fresh Binding can never be
-                    // poisoned yet, so no poison rule applies here.
+                    // sets it, `&ptr-var` builds a chain, a tracked
+                    // pointer copies it, a dereference reads the operand's
+                    // ultimate signature, anything else leaves it unknown.
+                    // A fresh Binding can never be poisoned yet, so no
+                    // poison rule applies here.
                     scopes.back()[s.name].pointee=evalPointeeRhs(PointeeTrack{},*s.expr);
                 }
                 return;
@@ -10542,12 +10811,12 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                         if(!semaTypeIsPlaceholder(*s.expr)&&!tyAssignable(b->ty,actual,*s.expr))
                             throw Error(loc(s.line,s.col,"type mismatch assigning variable: "+s.name+": expected "+tyNameFull(b->ty)+", got "+tyNameFull(actual)+" (write an explicit cast to truncate)"));
                     }
-                    // v0.23.82-dev [d1lit]: (B) R1 — a hand-written store
-                    // updates the track after every check above passed: a
-                    // known track is poisoned by any re-assignment, an
-                    // unknown one is set by R1. A refused store never
-                    // reaches here, so a throwing assignment leaves the
-                    // track untouched.
+                    // v0.23.82-dev [d1lit]: R1 — a hand-written store
+                    // updates the track after every check above passed:
+                    // the track is replaced by what the right-hand side
+                    // says (a poisoned track stays poisoned). A refused
+                    // store never reaches here, so a throwing assignment
+                    // leaves the track untouched.
                     if(Binding* mb=mutableBinding(s.name))mb->pointee=evalPointeeRhs(mb->pointee,*s.expr);
                 } else if(globalNames.count(s.name)){
                     // v0.23.67-dev: the same refusal for a file-scope const.
@@ -10600,7 +10869,7 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                         if(!semaTypeIsPlaceholder(*s.expr)&&!tyAssignable(want,actual,*s.expr))
                             throw Error(loc(s.line,s.col,"type mismatch assigning variable: "+s.name+": expected "+tyNameFull(want)+", got "+tyNameFull(actual)+" (write an explicit cast to truncate)"));
                     }
-                    // v0.23.82-dev [d1lit]: (B) R1 for a global — the same
+                    // v0.23.82-dev [d1lit]: R1 for a global — the same
                     // rule as the local branch, on the per-function map (a
                     // global's track is reset by every check(), so a store
                     // in one function never leaks into another's).
@@ -10750,12 +11019,39 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                 // slot, whose signature no declaration carries — the
                 // flow-tracked pointee signature of the base pointer
                 // (R1 sets it at let/Assign, R3 and any re-assignment
-                // clear it under (B)). Only a Var base can carry a track;
+                // replace it under (A)). Only a Var base can carry a track;
                 // a field, an element, a call result or a multi-level
                 // deref answers unknown here, as designed.
                 FuncSig tsig;
                 if(pointeeSigOfExpr(*pe,tsig))
                     checkPtrSig(&tsig,*s.expr,"type mismatch assigning through a pointer");
+                // v0.23.82-dev [d1pp]: the two-level check — `**pp = v`
+                // writes the fn slot pp's chain ultimately points at, so
+                // v is checked against that slot's signature (the chain
+                // target's one-level track). Only a Deref base reaches
+                // here: `*pp = v` has a Var base and is a pointer store,
+                // not a fn store — its write-through below is what the
+                // next check sees.
+                if(pe->k==Expr::Deref&&pe->a){
+                    const Expr* inner=pe->a.get();
+                    while((inner->k==Expr::Add||inner->k==Expr::Sub)&&inner->a)inner=inner->a.get();
+                    if(inner->k==Expr::Var){
+                        FuncSig csig;
+                        if(ultimatePointeeSigOfName(inner->name,csig))
+                            checkPtrSig(&csig,*s.expr,"type mismatch assigning through a pointer");
+                    }
+                }
+                // v0.23.82-dev [d1pp]: write-through — `*pp = v` rewrites
+                // the variable pp points at, so that variable's track is
+                // updated by R1 on v (the same rule a direct assignment
+                // uses). `**pp = v` writes the fn slot itself, not a
+                // variable, so it updates nothing.
+                if(pe->k==Expr::Var){
+                    if(const PointeeTrack* ht=pointeeTrackOfName(pe->name)){
+                        PointeeTrack holder=*ht;
+                        if(!holder.pointsAt.empty())updateChainTarget(holder,*s.expr);
+                    }
+                }
                 return;
             }
             case Stmt::Return: {
@@ -10812,27 +11108,61 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                 annotateExpr(*s.expr);
                 return;
             }
-            case Stmt::If:
+            case Stmt::If: {
                 annotateExpr(*s.expr);checkCondition(*s.expr);
+                // v0.23.82-dev [d1pp] (A): each arm is checked from the
+                // pre-branch state, then the two end states are joined
+                // (optimistic — see joinPointeeTrack) and restored. A
+                // missing else arm is the pre-branch state itself, so a
+                // chain built in one arm survives the join ([d1pp-else]).
+                // Without the snapshot, the then-arm's assignments would
+                // leak into the else-arm and poison it ([fp-else]).
+                PointeeSnapshot pre=snapshotPointee();
                 checkBlock(s.thenBody,true);
+                PointeeSnapshot thenSt=snapshotPointee();
+                restorePointee(pre);
                 checkBlock(s.elseBody,true);
+                PointeeSnapshot elseSt=snapshotPointee();
+                restorePointee(joinSnapshots(thenSt,elseSt));
                 return;
-            case Stmt::While:
+            }
+            case Stmt::While: {
                 annotateExpr(*s.expr);checkCondition(*s.expr);
+                // v0.23.82-dev [d1pp] (A): the body may run zero times, so
+                // the state after the loop is the join of the pre-loop
+                // state and the post-body state. (No fixed-point
+                // iteration: a kept track is exact on the zero-iteration
+                // or the one-iteration path, which is all a refusal needs.)
+                PointeeSnapshot pre=snapshotPointee();
                 ++loopDepth;loopNames.push_back(s.label);checkBlock(s.thenBody,true);loopNames.pop_back();--loopDepth;
+                PointeeSnapshot post=snapshotPointee();
+                restorePointee(joinSnapshots(pre,post));
                 return;
+            }
             case Stmt::DoWhile:
+                // v0.23.82-dev [d1pp] (A): the body runs at least once, so
+                // the post-body state stands — no join with the pre-loop
+                // state (a refusal is backed by the one-iteration path).
                 ++loopDepth;loopNames.push_back(s.label);checkBlock(s.thenBody,true);loopNames.pop_back();--loopDepth;
                 annotateExpr(*s.expr);checkCondition(*s.expr);
                 return;
-            case Stmt::For:
+            case Stmt::For: {
                 scopes.emplace_back();
                 for(const auto& init:s.forInit)checkStmt(init);
+                // v0.23.82-dev [d1pp] (A): as While — the body and the
+                // step may run zero times, so the state after the loop is
+                // the join of the post-init state and the post-body state.
+                // The snapshot is taken after the init, inside the loop
+                // scope, so the init's lets are in it.
+                PointeeSnapshot pre=snapshotPointee();
                 annotateExpr(*s.expr);checkCondition(*s.expr);
                 ++loopDepth;loopNames.push_back(s.label);checkBlock(s.thenBody,true);loopNames.pop_back();--loopDepth;
                 for(const auto& step:s.forStep)checkStmt(step);
+                PointeeSnapshot post=snapshotPointee();
+                restorePointee(joinSnapshots(pre,post));
                 scopes.pop_back();
                 return;
+            }
             case Stmt::Break:
                 if(s.label.empty()){if(loopDepth==0)throw Error(loc(s.line,s.col,"break used outside a loop"));}
                 else if(std::find(loopNames.rbegin(),loopNames.rend(),s.label)==loopNames.rend())
@@ -10855,7 +11185,16 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                 if(!tyIsInteger(subj))
                     throw Error(loc(s.expr->line,s.expr->col,"switch subject must be an integer, not "+tyNameFull(subj)));
                 std::set<int64_t> seen;
+                // v0.23.82-dev [d1pp] (A): every arm is checked from the
+                // pre-switch state (the old code checked the default
+                // inheriting the last case's state — that leak is fixed
+                // here), then all end states are joined. Without a
+                // default, the "no case matches" path keeps the pre-switch
+                // state, so it joins in too.
+                PointeeSnapshot pre=snapshotPointee();
+                std::vector<PointeeSnapshot> ends;
                 for(size_t i=0;i<s.caseExprs.size();++i){
+                    restorePointee(pre);
                     annotateExpr(*s.caseExprs[i]);
                     const Expr& c=*s.caseExprs[i];
                     int64_t v=0;
@@ -10875,8 +11214,18 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                     if(!seen.insert(v).second)
                         throw Error(loc(c.line,c.col,"duplicate case value "+std::to_string(v)));
                     checkBlock(s.caseBodies[i],true);
+                    ends.push_back(snapshotPointee());
                 }
-                if(s.hasDefault)checkBlock(s.elseBody,true);
+                if(s.hasDefault){
+                    restorePointee(pre);
+                    checkBlock(s.elseBody,true);
+                    ends.push_back(snapshotPointee());
+                }
+                if(ends.empty()){ restorePointee(pre); return; }
+                PointeeSnapshot joined=ends[0];
+                if(!s.hasDefault)joined=joinSnapshots(pre,joined);
+                for(size_t i=1;i<ends.size();++i)joined=joinSnapshots(joined,ends[i]);
+                restorePointee(joined);
                 return;
             }
         }
