@@ -1512,6 +1512,13 @@ struct Stmt {
     // v0.23.37-dev: when this let declares a fn-pointer, the signature rides
     // here beside the storage type (Ty::Ptr), for Sema/codegen to read.
     FuncSig funcSig; bool isFunc=false;
+    // v0.23.82-dev [fv]: when the declared fn-pointer type itself returns a
+    // fn-pointer, that return signature rides here beside funcSig — the
+    // classic parser captures pendingReturnFuncSig at the same point, and
+    // the bilingual lowering fills it from cnReturnFunctionSignature. Sema
+    // copies it onto the Binding, so a call through the variable can be
+    // checked for what it hands back, not just for how it is called.
+    FuncSig returnFuncSig; bool returnIsFunc=false;
     bool isArray=false; uint32_t count=1;   // local T[count] declaration (count elements of type ty)
     // v0.23.31-dev: a multi-dimensional local (`T[N][M]`) records every length,
     // outermost first, in `dims`; `count` stays the *total* element count so the
@@ -1558,7 +1565,7 @@ struct Global { std::string name;
     // C-IMP-4 (§3.6): the source spelling of the name. `name` is the ABI
     // symbol (mangled when the source name is non-ASCII); DWARF prints the
     // source spelling, addresses use the ABI symbol.
-    std::string sourceName; bool external=false; int32_t init=0; uint64_t wideInit=0; Ty ty=Ty::I32; bool isArray=false; uint32_t count=1; uint64_t align=4; bool runtimeInit=false; E initExpr; bool isString=false; bool isBool=false; FuncSig funcSig; bool isFunc=false;
+    std::string sourceName; bool external=false; int32_t init=0; uint64_t wideInit=0; Ty ty=Ty::I32; bool isArray=false; uint32_t count=1; uint64_t align=4; bool runtimeInit=false; E initExpr; bool isString=false; bool isBool=false; FuncSig funcSig; bool isFunc=false; FuncSig returnFuncSig; bool returnIsFunc=false;
     std::vector<Stmt> runtimeInitStatements;
     // v0.23.51-dev: thread-local storage. A `tls let x : T = …` global lives in
     // a per-thread block addressed through TPIDR_EL0 (local-exec), so each
@@ -1593,7 +1600,7 @@ struct Function { std::string name;
     // v0.23.77-dev: `static let n: T = e;` inside the body. The pair is the
     // source name and the mangled global symbol that holds its storage; Sema
     // resolves the first and renames every reference to the second.
-    std::vector<std::pair<std::string,std::string>> statics; std::vector<bool> paramPtr; std::vector<bool> paramBool; std::vector<Ty> paramTypes; std::vector<std::vector<uint32_t>> paramDims; std::vector<FuncSig> paramFuncSig; std::vector<bool> paramIsFunc; Ty retType=Ty::I32; std::vector<Stmt> body; bool external=false; bool returnPtr=false; bool returnBool=false;
+    std::vector<std::pair<std::string,std::string>> statics; std::vector<bool> paramPtr; std::vector<bool> paramBool; std::vector<Ty> paramTypes; std::vector<std::vector<uint32_t>> paramDims; std::vector<FuncSig> paramFuncSig; std::vector<bool> paramIsFunc; std::vector<FuncSig> paramReturnFuncSig; std::vector<bool> paramReturnIsFunc; Ty retType=Ty::I32; std::vector<Stmt> body; bool external=false; bool returnPtr=false; bool returnBool=false;
     // v0.23.38-dev: a function may return a fn-pointer, and then the signature
     // travels beside the ptr return type exactly as it does beside a ptr
     // parameter. `return inc;` inside `fn get() -> fn(i32) -> i32` can be
@@ -2789,7 +2796,7 @@ class Parser {
         Stmt s(Stmt::Let);s.name=id.s;s.line=id.line;s.col=id.col;s.ty=ty;s.isPtr=(ty==Ty::Ptr);s.isBool=(ty==Ty::Bool);s.isConst=isConst;
         // v0.23.37-dev: a fn-pointer let keeps its signature beside the ptr
         // storage type, for Sema/codegen to read at the call site.
-        if(pendingFuncType){s.funcSig=pendingFuncSig;s.isFunc=true;pendingFuncType=false;pendingFuncSig=FuncSig();pendingReturnFuncType=false;pendingReturnFuncSig=FuncSig();}
+        if(pendingFuncType){s.funcSig=pendingFuncSig;s.isFunc=true;s.returnFuncSig=pendingReturnFuncSig;s.returnIsFunc=pendingReturnFuncType;pendingFuncType=false;pendingFuncSig=FuncSig();pendingReturnFuncType=false;pendingReturnFuncSig=FuncSig();}
         // v0.23.28-dev: a local array extension, open to every element type.
         // It used to be gated on the type being an integer one, so `bool[4]`,
         // `Point[4]` and a local `ptr[4]` were not declarations Aster could
@@ -3609,8 +3616,8 @@ class Parser {
         // v0.23.37-dev: a fn-pointer global keeps its signature beside the ptr
         // storage type. Capture it up front; the scalar branch below (a
         // fn-pointer is a ptr scalar) seeds its Global from here.
-        bool isFuncType=false; FuncSig funcTypeSig;
-        if(pendingFuncType){isFuncType=true;funcTypeSig=pendingFuncSig;pendingFuncType=false;pendingFuncSig=FuncSig();pendingReturnFuncType=false;pendingReturnFuncSig=FuncSig();}
+        bool isFuncType=false; FuncSig funcTypeSig; bool isReturnFuncType=false; FuncSig returnTypeSig;
+        if(pendingFuncType){isFuncType=true;funcTypeSig=pendingFuncSig;isReturnFuncType=pendingReturnFuncType;returnTypeSig=pendingReturnFuncSig;pendingFuncType=false;pendingFuncSig=FuncSig();pendingReturnFuncType=false;pendingReturnFuncSig=FuncSig();}
         if(ty==Ty::Bool){
             // Bool globals are stored as a 4-byte i32 (0/1) and accept only a
             // constant initializer — non-constant bool initializers would need
@@ -3680,7 +3687,7 @@ class Parser {
             globals.push_back(std::move(g));
             return;
         }
-        Global g;g.name=id.s;g.external=external;g.ty=ty;g.funcSig=funcTypeSig;g.isFunc=isFuncType;g.tls=tls;g.isConst=isConst;
+        Global g;g.name=id.s;g.external=external;g.ty=ty;g.funcSig=funcTypeSig;g.isFunc=isFuncType;g.returnFuncSig=returnTypeSig;g.returnIsFunc=isReturnFuncType;g.tls=tls;g.isConst=isConst;
         if(cur().k==TK::LBracket){
             // v0.23.31-dev: one `[N]` per dimension. The element type is the
             // type written before the first `[` and every later read, write and
@@ -3998,8 +4005,8 @@ public:
                 // v0.23.37-dev: a fn-pointer parameter keeps its signature
                 // beside the ptr storage type, so a call through it can be
                 // checked and staged by the signature.
-                if(pendingFuncType){f.paramFuncSig.push_back(pendingFuncSig);f.paramIsFunc.push_back(true);pendingFuncType=false;pendingFuncSig=FuncSig();pendingReturnFuncType=false;pendingReturnFuncSig=FuncSig();}
-                else{f.paramFuncSig.push_back(FuncSig());f.paramIsFunc.push_back(false);}
+                if(pendingFuncType){f.paramFuncSig.push_back(pendingFuncSig);f.paramIsFunc.push_back(true);f.paramReturnFuncSig.push_back(pendingReturnFuncSig);f.paramReturnIsFunc.push_back(pendingReturnFuncType);pendingFuncType=false;pendingFuncSig=FuncSig();pendingReturnFuncType=false;pendingReturnFuncSig=FuncSig();}
+                else{f.paramFuncSig.push_back(FuncSig());f.paramIsFunc.push_back(false);f.paramReturnFuncSig.push_back(FuncSig());f.paramReturnIsFunc.push_back(false);}
                 f.paramPtr.push_back(pty.k==Ty::Ptr);f.paramBool.push_back(pty==Ty::Bool);
                 f.paramDims.push_back(pd);
                 for(const auto& old:f.params)if(old==id.s)throw Error("duplicate parameter name in function "+f.name+": "+id.s);
@@ -8759,7 +8766,12 @@ struct Sema {
         std::string staticGlobal;
         // v0.23.82-dev [d1lit]: the flow-tracked pointee signature (see
         // PointeeTrack above). A fresh Binding starts unknown.
-        PointeeTrack pointee; };
+        PointeeTrack pointee;
+        // v0.23.82-dev [fv]: the signature the variable's fn type returns,
+        // when it returns a fn-pointer at all. A property of the declared
+        // type (set once at the declaration, never by assignment), read by
+        // funcSigOfExpr's Call branch so `let f: Cb = g();` is checked.
+        bool returnIsFunc=false; FuncSig returnFuncSig{}; };
     unsigned typeDepth=0;
     const std::map<std::string,size_t>& arities;
     const std::set<std::string>& globalNames;
@@ -8791,6 +8803,10 @@ struct Sema {
     // parameter carries its own (in Binding.funcSig); a global's is looked up
     // here, because find() only walks the local/parameter scopes.
     const std::map<std::string,FuncSig>& globalFuncSig;
+    // v0.23.82-dev [fv]: the signature a fn-pointer global's fn type returns,
+    // when it returns a fn-pointer at all — the parallel of globalFuncSig for
+    // the return slot (Binding.returnFuncSig for locals/parameters).
+    const std::map<std::string,FuncSig>& globalReturnFuncSig;
     // v0.23.38-dev: the signature a *function* hands back when its return type
     // is `fn(...)` (by name), and the signature each of its parameters asks
     // for (by name and position). Both parallel returnTypes / paramTypes: only
@@ -8825,12 +8841,13 @@ struct Sema {
          const std::map<std::string,std::vector<uint32_t>>& ad,
          const std::map<std::string,Ty>& gt,const std::map<std::string,std::vector<Ty>>& pt,
          const std::map<std::string,Ty>& rt,const std::map<std::string,FuncSig>& gfs,
+         const std::map<std::string,FuncSig>& grfs,
          const std::map<std::string,FuncSig>& rfs,
          const std::map<std::string,std::vector<ParamSig>>& pfs)
       : arities(ar),globalNames(gn),externFunctions(ef),arrayGlobals(ag),boolGlobals(bg),constGlobals(cg),
         pointerReturnFunctions(prf),boolReturnFunctions(brf),paramPointers(pp),paramBools(pb),arrayLengths(al),
         arrayDims(ad),
-        globalTypes(gt),paramTypes(pt),returnTypes(rt),globalFuncSig(gfs),returnFuncSig(rfs),paramFuncSig(pfs){}
+        globalTypes(gt),paramTypes(pt),returnTypes(rt),globalFuncSig(gfs),globalReturnFuncSig(grfs),returnFuncSig(rfs),paramFuncSig(pfs){}
 
     // v0.23.67-dev: is this name read-only? A const local binding carries the
     // bit in its Binding; a const global is named in constGlobals, the way
@@ -8866,6 +8883,25 @@ struct Sema {
         }
         auto it=globalFuncSig.find(n);
         if(it!=globalFuncSig.end())return &it->second;
+        return nullptr;
+    }
+    // v0.23.82-dev [fv]: the signature a fn-pointer variable's fn type
+    // returns, or null when it returns no fn-pointer (a bare ptr return, or
+    // a non-fn value). The same three routes as funcSigOf, in the same
+    // order: a local/parameter Binding's return slot, a `static` local's
+    // mangled global name, then the global map. A variable whose fn type
+    // returns a plain value has no entry anywhere and answers null, so its
+    // call result stays unchecked exactly as before.
+    const FuncSig* returnFuncSigOfVar(const std::string& n) const {
+        if(const Binding* b=find(n)){
+            if(b->returnIsFunc) return &b->returnFuncSig;
+            if(!b->staticGlobal.empty()){
+                auto it=globalReturnFuncSig.find(b->staticGlobal);
+                if(it!=globalReturnFuncSig.end())return &it->second;
+            }
+        }
+        auto it=globalReturnFuncSig.find(n);
+        if(it!=globalReturnFuncSig.end())return &it->second;
         return nullptr;
     }
     // v0.23.38-dev: the signature a *value* carries, wherever it came from.
@@ -8916,6 +8952,13 @@ struct Sema {
             case Expr::Call: {
                 auto it=returnFuncSig.find(e.name);
                 if(it!=returnFuncSig.end()){out=it->second;return true;}
+                // v0.23.82-dev [fv]: a call through a fn-pointer *variable*
+                // returns what the variable's fn type returns — its return
+                // signature rides on the Binding (locals/parameters) or in
+                // the global map (globals, static locals via their mangled
+                // name). The function-name lookup above stays first, so a
+                // variable shadowed by a function still calls the function.
+                if(const FuncSig* fs=returnFuncSigOfVar(e.name)){out=*fs;return true;}
                 return false;
             }
             case Expr::Deref: {
@@ -10197,7 +10240,7 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                     // before the `[`, the bilingual lowering fills it in with
                     // the alias fallback), so dropping it here left Sema with
                     // no signature to check an element store against.
-                    scopes.back()[s.name]=Binding{Ty::Ptr,s.dims[0],s.ty,s.dims,s.funcSig,s.isFunc,s.isConst,{},PointeeTrack{}};   // name decays to the frame address
+                    scopes.back()[s.name]=Binding{Ty::Ptr,s.dims[0],s.ty,s.dims,s.funcSig,s.isFunc,s.isConst,{},PointeeTrack{},s.returnIsFunc,s.returnFuncSig};   // name decays to the frame address
                 } else {
                     // v0.23.29-dev: a struct local declared without an
                     // initializer — the only shape a struct that contains an
@@ -10206,7 +10249,7 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                     // there is no expression to type-check. Register the
                     // binding and move on. (Only a struct local may omit `=`;
                     // every other kind is required to have one by the parser.)
-                    if(!s.expr){scopes.back()[s.name]=Binding{s.ty,0,Ty::I32,{},FuncSig(),false,s.isConst,{},PointeeTrack{}};return;}
+                    if(!s.expr){scopes.back()[s.name]=Binding{s.ty,0,Ty::I32,{},FuncSig(),false,s.isConst,{},PointeeTrack{},s.returnIsFunc,s.returnFuncSig};return;}
                     const Ty actual=annotateExpr(*s.expr);
                     if(tyIsStruct(s.ty)||tyIsStruct(actual))
                         checkValue(s.ty,*s.expr,actual,"type mismatch initializing '"+s.name+"'");
@@ -10288,7 +10331,7 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                     // declared stride names, so Sema's `p[i]` and codegen's
                     // answer the same type (a u8 element compares unsigned in
                     // both passes, not signed in one and unsigned in the other).
-                    scopes.back()[s.name]=Binding{s.ty,0,tyIsPtrToElem(s.ty)?ptrElemType(s.ty):Ty::I32,{},s.funcSig,s.isFunc,s.isConst,{},PointeeTrack{}};
+                    scopes.back()[s.name]=Binding{s.ty,0,tyIsPtrToElem(s.ty)?ptrElemType(s.ty):Ty::I32,{},s.funcSig,s.isFunc,s.isConst,{},PointeeTrack{},s.returnIsFunc,s.returnFuncSig};
                     // v0.23.82-dev [d1lit]: (B) R1 — the initializer's
                     // pointee track rides on the fresh Binding: `&fn-var`
                     // sets it, a tracked pointer copies it, anything else
@@ -10732,7 +10775,8 @@ static bool semaTypeIsPlaceholder(const Expr& e){
             const std::vector<uint32_t>& pd = i<f.paramDims.size()?f.paramDims[i]:kEmptyDims;
             const uint32_t plen = pd.empty()?0:(uint32_t)dimsProduct(pd);
             scopes.back()[f.params[i]]=Binding{pty, plen, tyIsPtrToElem(pty)?ptrElemType(pty):Ty::I32, pd,
-                i<f.paramFuncSig.size()?f.paramFuncSig[i]:FuncSig(), i<f.paramIsFunc.size()&&f.paramIsFunc[i], false, {}, PointeeTrack{}};
+                i<f.paramFuncSig.size()?f.paramFuncSig[i]:FuncSig(), i<f.paramIsFunc.size()&&f.paramIsFunc[i], false, {}, PointeeTrack{},
+                i<f.paramReturnIsFunc.size()&&f.paramReturnIsFunc[i], i<f.paramReturnFuncSig.size()?f.paramReturnFuncSig[i]:FuncSig()};
         }
         // v0.23.77-dev: a static local is a global the body refers to by its
         // source name. The binding answers that name while Sema runs;
@@ -10786,6 +10830,11 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
     // and shared by Sema and every Codegen instance.
     std::map<std::string,FuncSig> globalFuncSigMap;
     for(const auto& g:globals)if(g.isFunc)globalFuncSigMap[g.name]=g.funcSig;
+    // v0.23.82-dev [fv]: the signature each fn-pointer global's fn type
+    // returns, collected beside globalFuncSigMap and shared by Sema the same
+    // way (locals/parameters carry theirs on the Binding instead).
+    std::map<std::string,FuncSig> globalReturnFuncSigMap;
+    for(const auto& g:globals)if(g.returnIsFunc)globalReturnFuncSigMap[g.name]=g.returnFuncSig;
     // v0.23.51-dev: the thread-local globals, threaded into every Codegen so a
     // global address can be emitted as a TPIDR_EL0-relative access.
     std::set<std::string> tlsGlobalNames;for(const auto& g:globals)if(g.tls)tlsGlobalNames.insert(g.name);
@@ -10815,6 +10864,7 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
     // earlier — never accept something codegen would have rejected.
     Sema sema{arities,globalNames,externFunctions,arrayGlobals,boolGlobals,constGlobals,pointerReturnFunctions,boolReturnFunctions,
               functionParamPointers,functionParamBools,arrayLengths,arrayDims,globalTypeMap,argTypeMap,returnTypeMap,globalFuncSigMap,
+              globalReturnFuncSigMap,
               returnFuncSigMap,paramFuncSigMap};
     std::vector<CompiledFunction> out;out.reserve(order.size()+1);
     for(const Function* f:order){
@@ -18659,6 +18709,13 @@ struct CnStaticClassFieldInfo {
     uint32_t arrayLength = 0;
     bool isFunc = false;
     FuncSig funcSig;
+    // v0.23.82-dev [fv]: the signature this field's fn type returns, when
+    // it returns one — beside funcSig, exactly as a Global carries
+    // returnFuncSig beside its own. The emitted/static-stub Globals copy
+    // it, so a call through the (global) static field is checked for what
+    // it returns. Per-TU lowering state, not serialized.
+    bool returnIsFunc = false;
+    FuncSig returnFuncSig{};
     int ownerClassId = -1;
     int visibility = 0;
     bool isString = false;
@@ -18993,6 +19050,48 @@ static bool cnReturnFunctionSignature(const std::string& returnTypeName,
                                       unsigned line, unsigned column,
                                       FuncSig& signature) {
     return cnPointerElementFunctionSignature(returnTypeName, resolvedType, line, column, signature);
+}
+
+// v0.23.82-dev [fv]: the signature a fn-pointer *variable's* fn type
+// returns, for the Stmt/Function/Global records the classic parser fills
+// from its pending slots (let/param/global at parseType time). A variable
+// of type `fn(...): R` carries R's fn signature beside its own, so a call
+// through the variable can be checked for what it returns:
+//   - a literal `fn(...): R` spelling: resolve R the way a return type is
+//     resolved (the spelling after the `"):"` that closes the parameter
+//     list, with the resolved return type as the alias guard);
+//   - a bare alias name: the alias record's own return slot, under the
+//     tail-2 guard (the alias loop fills it beside `sig`);
+//   - `ptr<Inner>`: unwrap one level and recurse on the element, the [d1]
+//     shape. False means "returns no fn-pointer": the caller leaves the
+//     return slot empty and the value unchecked, as before.
+static bool cnVariableReturnFunctionSignature(const std::string& name, const Ty& resolved,
+                                              unsigned line, unsigned column, FuncSig& signature) {
+    FuncSig self;
+    if (cnFunctionTypeSignature(name, self, line, column)) {
+        size_t close = std::string::npos;
+        unsigned depth = 1;
+        for (size_t index = 3; index < name.size(); ++index) {
+            if (name[index] == '(') ++depth;
+            else if (name[index] == ')' && --depth == 0) { close = index; break; }
+        }
+        if (close == std::string::npos) return false;
+        const std::string returnName = cnTrimTypeName(name.substr(close + 2));
+        return cnReturnFunctionSignature(returnName, self.ret, line, column, signature);
+    }
+    if (const TypeAlias* alias = typeAliasOf(name)) {
+        if (alias->isFunc && alias->returnIsFunc && resolved == alias->ty) {
+            signature = alias->returnFuncSig;
+            return true;
+        }
+    }
+    if (name.compare(0, 4, "ptr<") == 0 && name.size() > 5 && name.back() == '>') {
+        const std::string inner = cnTrimTypeName(name.substr(4, name.size() - 5));
+        if (inner.empty()) return false;
+        const Ty elem = tyIsPtrToElem(resolved) ? ptrElemType(resolved) : Ty::Ptr;
+        return cnVariableReturnFunctionSignature(inner, elem, line, column, signature);
+    }
+    return false;
 }
 
 static Ty cnBackendType(const std::string& name, unsigned line, unsigned column) {
@@ -20897,6 +20996,10 @@ static E cnClosureExpressionToAster(const aster_cn::Expression& source,
         function.paramDims.emplace_back();
         function.paramFuncSig.emplace_back();
         function.paramIsFunc.push_back(false);
+        // v0.23.82-dev [fv]: keep the return vectors aligned — closure
+        // parameters carry no fn signature today, so no return slot either.
+        function.paramReturnFuncSig.emplace_back();
+        function.paramReturnIsFunc.push_back(false);
     };
     const std::string functionEnvironmentName = "__aster_cn_closure_env";
     addParameter(functionEnvironmentName, Ty::Ptr);
@@ -20955,6 +21058,10 @@ static E cnClosureExpressionToAster(const aster_cn::Expression& source,
                 : std::vector<uint32_t>{});
             factory.paramFuncSig.emplace_back();
             factory.paramIsFunc.push_back(false);
+            // v0.23.82-dev [fv]: keep the return vectors aligned — the
+            // factory's adapter parameters carry no fn signature.
+            factory.paramReturnFuncSig.emplace_back();
+            factory.paramReturnIsFunc.push_back(false);
         }
         Stmt environmentAllocation(Stmt::Let);
         environmentAllocation.name = "__aster_cn_closure_env_value";
@@ -21354,6 +21461,10 @@ static bool cnTryLowerClosureCallbackAdapter(
         thunk.paramDims.emplace_back();
         thunk.paramFuncSig.emplace_back();
         thunk.paramIsFunc.push_back(false);
+        // v0.23.82-dev [fv]: keep the return vectors aligned — the thunk's
+        // callback parameter is a plain pointer.
+        thunk.paramReturnFuncSig.emplace_back();
+        thunk.paramReturnIsFunc.push_back(false);
 
         E thunkContext(new Expr(Expr::Cast));
         thunkContext->ty = Ty::ptrTo(adaptation.contextSid);
@@ -23057,6 +23168,10 @@ static E cnExpressionToAsterAs(const aster_cn::Expression& source, Ty target,
                     function.paramDims.emplace_back();
                     function.paramFuncSig.emplace_back();
                     function.paramIsFunc.push_back(false);
+                    // v0.23.82-dev [fv]: keep the return vectors aligned —
+                    // the synthetic interface-value parameter is not a fn.
+                    function.paramReturnFuncSig.emplace_back();
+                    function.paramReturnIsFunc.push_back(false);
 
                     E converted(new Expr(Expr::StructLit));
                     converted->name = structOf(target.sid).name;
@@ -23573,6 +23688,17 @@ static void cnRegisterStructures(const aster_cn::Program& program) {
             registered.isFunc = true;
             registered.sig = aliasSig;
         }
+        // v0.23.82-dev [fv]: the alias's return signature rides beside its
+        // own (the classic alias declaration already copies the pending
+        // slots; the cn loop did not, so a cn alias to `fn(...): <fn>`
+        // answered no return signature and a call through an alias-typed
+        // variable was unchecked). Alias-to-alias chains read the earlier
+        // alias's slot, which this loop filled in its own iteration.
+        FuncSig aliasReturnSig;
+        if (cnVariableReturnFunctionSignature(alias.typeName, registered.ty, alias.line, alias.column, aliasReturnSig)) {
+            registered.returnIsFunc = true;
+            registered.returnFuncSig = aliasReturnSig;
+        }
         if (!g_typeAlias.emplace(alias.name, std::move(registered)).second)
             throw Error(loc(alias.line, alias.column,
                             "duplicate type alias declaration: " + alias.name));
@@ -23784,6 +23910,15 @@ static void cnRegisterStructures(const aster_cn::Program& program) {
                 staticField.arrayLength = arrayLength;
                 staticField.isFunc = fieldIsFunc;
                 staticField.funcSig = fieldSignature;
+                // v0.23.82-dev [fv]: the return slot beside funcSig, so the
+                // emitted Global for this static field can carry it.
+                FuncSig staticFieldReturnSig;
+                if (cnVariableReturnFunctionSignature(field.typeName, fieldType,
+                                                      field.line, field.column,
+                                                      staticFieldReturnSig)) {
+                    staticField.returnIsFunc = true;
+                    staticField.returnFuncSig = staticFieldReturnSig;
+                }
                 staticField.ownerClassId = sid;
                 staticField.visibility = cnVisibilityCode(field.visibility,
                                                           field.line, field.column);
@@ -24849,6 +24984,17 @@ static std::vector<Stmt> cnStatementsToAster(const std::vector<aster_cn::Stateme
                 converted.isFunc = true;
                 localBinding.isFunc = true;
                 localBinding.funcSig = localFuncSig;
+            }
+            // v0.23.82-dev [fv]: the return slot beside funcSig, so a call
+            // through this local (`g()`) is checked for what it returns.
+            // A local of a fn type whose return is itself a fn fills it;
+            // any other local leaves it empty, as before.
+            FuncSig localReturnFuncSig;
+            if (cnVariableReturnFunctionSignature(statement.typeName, declaredType,
+                                                  statement.line, statement.column,
+                                                  localReturnFuncSig)) {
+                converted.returnFuncSig = localReturnFuncSig;
+                converted.returnIsFunc = true;
             }
             context.scopes.back()[statement.name] = std::move(localBinding);
             for (auto& prefixStatement : expressionPrefix)
@@ -29308,6 +29454,10 @@ static void cnBuildRegistryBack(const aster_cn::Program& program,
             thunk.paramDims.emplace_back();
             thunk.paramFuncSig.emplace_back();
             thunk.paramIsFunc.push_back(false);
+            // v0.23.82-dev [fv]: keep the return vectors aligned — the
+            // vtable-object parameter is a plain pointer.
+            thunk.paramReturnFuncSig.emplace_back();
+            thunk.paramReturnIsFunc.push_back(false);
             E call(new Expr(Expr::Call));
             call->name = method.functionName;
             E object(new Expr(Expr::Cast));
@@ -29326,6 +29476,12 @@ static void cnBuildRegistryBack(const aster_cn::Program& program,
                 thunk.paramDims.push_back(method.parameterDims[index]);
                 thunk.paramFuncSig.push_back(method.parameterFuncSigs[index]);
                 thunk.paramIsFunc.push_back(method.parameterIsFunc[index]);
+                // v0.23.82-dev [fv]: keep the return vectors aligned — the
+                // method record carries no parameter return signature, so
+                // the thunk's copy leaves the return slot empty. (A thunk
+                // body never calls through a parameter, so nothing is lost.)
+                thunk.paramReturnFuncSig.emplace_back();
+                thunk.paramReturnIsFunc.push_back(false);
                 E argument(new Expr(Expr::Var));
                 argument->name = parameterName;
                 call->args.push_back(std::move(argument));
@@ -29420,6 +29576,10 @@ static void cnBuildRegistryBack(const aster_cn::Program& program,
                 thunk.paramDims.emplace_back();
                 thunk.paramFuncSig.emplace_back();
                 thunk.paramIsFunc.push_back(false);
+                // v0.23.82-dev [fv]: keep the return vectors aligned — the
+                // interface-object parameter is a plain pointer.
+                thunk.paramReturnFuncSig.emplace_back();
+                thunk.paramReturnIsFunc.push_back(false);
                 CnLoweringContext thunkContext;
                 thunkContext.globals = &globalBindings;
                 thunkContext.methodReturns = &methodReturns;
@@ -29463,6 +29623,11 @@ static void cnBuildRegistryBack(const aster_cn::Program& program,
                     thunk.paramDims.push_back(required->second.parameterDims[i]);
                     thunk.paramFuncSig.push_back(required->second.parameterFuncSigs[i]);
                     thunk.paramIsFunc.push_back(required->second.parameterIsFunc[i]);
+                    // v0.23.82-dev [fv]: keep the return vectors aligned —
+                    // the required-method record carries no parameter return
+                    // signature, so the thunk's copy leaves it empty.
+                    thunk.paramReturnFuncSig.emplace_back();
+                    thunk.paramReturnIsFunc.push_back(false);
                     thunkContext.scopes.back()[parameterName] = CnBinding{
                         required->second.parameterTypes[i], false, 0};
                     E argument(new Expr(Expr::Var));
@@ -29876,6 +30041,11 @@ static std::vector<Function> cnProgramToAster(const aster_cn::Program& programIn
                 function.paramDims.emplace_back();
                 function.paramFuncSig.emplace_back();
                 function.paramIsFunc.push_back(false);
+                // v0.23.82-dev [fv]: keep the return vectors aligned with
+                // the signature vectors — the receiver is not a fn, so the
+                // return slot stays empty.
+                function.paramReturnFuncSig.emplace_back();
+                function.paramReturnIsFunc.push_back(false);
                 parameterNames.insert("__aster_cn_this");
             }
             CnLoweringContext loweringContext;
@@ -29910,6 +30080,13 @@ static std::vector<Function> cnProgramToAster(const aster_cn::Program& programIn
                 bool isFunc = cnPointerElementFunctionSignature(parameter.typeName, type,
                                                                 method.line, method.column,
                                                                 parameterSignature);
+                // v0.23.82-dev [fv]: the parameter's return slot beside its
+                // own signature, so a call through the parameter is checked
+                // for what it returns.
+                FuncSig parameterReturnSignature;
+                bool isReturnFunc = cnVariableReturnFunctionSignature(parameter.typeName, type,
+                                                                      method.line, method.column,
+                                                                      parameterReturnSignature);
                 CnBinding binding{valueType, isArray,
                                   isArray ? parameterDims.front() : 0};
                 binding.isFunc = isFunc;
@@ -29922,6 +30099,8 @@ static std::vector<Function> cnProgramToAster(const aster_cn::Program& programIn
                 function.paramDims.push_back(std::move(parameterDims));
                 function.paramFuncSig.push_back(parameterSignature);
                 function.paramIsFunc.push_back(isFunc);
+                function.paramReturnFuncSig.push_back(parameterReturnSignature);
+                function.paramReturnIsFunc.push_back(isReturnFunc);
             }
             if (methodInfo.hasExplicitParentConstructorCall) {
                 const int baseClassId = g_cnClassBase.at(sid);
@@ -30120,6 +30299,12 @@ static std::vector<Function> cnProgramToAster(const aster_cn::Program& programIn
         bool globalIsFunc = cnPointerElementFunctionSignature(declaration.typeName, type,
                                                               declaration.line, declaration.column,
                                                               globalSignature);
+        // v0.23.82-dev [fv]: the return slot beside funcSig, so a call
+        // through this global is checked for what it returns.
+        FuncSig globalReturnSignature;
+        bool globalIsReturnFunc = cnVariableReturnFunctionSignature(declaration.typeName, type,
+                                                                    declaration.line, declaration.column,
+                                                                    globalReturnSignature);
         const std::string globalEmittedName =
             (cnOwnGlobal || declaration.isExternal)
                 ? cnMangleAbiSymbol(declaration.isExternal ? declaration.externalName
@@ -30139,6 +30324,8 @@ static std::vector<Function> cnProgramToAster(const aster_cn::Program& programIn
             global.isConst = isConstant;
             global.isFunc = globalIsFunc;
             global.funcSig = globalSignature;
+            global.returnFuncSig = globalReturnSignature;
+            global.returnIsFunc = globalIsReturnFunc;
             if (arrayLength != 0) {
                 global.isArray = true;
                 global.count = arrayLength;
@@ -30181,6 +30368,11 @@ static std::vector<Function> cnProgramToAster(const aster_cn::Program& programIn
             global.isBool = info.type == Ty::Bool;
             global.isFunc = info.isFunc;
             global.funcSig = info.funcSig;
+            // v0.23.82-dev [fv]: the return slot from the field info, so a
+            // call through the static field's global is checked for what
+            // it returns.
+            global.returnFuncSig = info.returnFuncSig;
+            global.returnIsFunc = info.returnIsFunc;
             if (info.arrayLength != 0) {
                 global.isArray = true;
                 global.count = info.arrayLength;
@@ -30539,6 +30731,13 @@ static std::vector<Function> cnProgramToAster(const aster_cn::Program& programIn
             bool isFunc = cnPointerElementFunctionSignature(parameter.typeName, type,
                                                             method.line, method.column,
                                                             parameterSignature);
+            // v0.23.82-dev [fv]: the parameter's return slot beside its own
+            // signature, so a call through the parameter is checked for
+            // what it returns.
+            FuncSig parameterReturnSignature;
+            bool isReturnFunc = cnVariableReturnFunctionSignature(parameter.typeName, type,
+                                                                  method.line, method.column,
+                                                                  parameterReturnSignature);
             CnBinding binding{valueType, isArray,
                               isArray ? parameterDims.front() : 0};
             binding.isFunc = isFunc;
@@ -30551,6 +30750,8 @@ static std::vector<Function> cnProgramToAster(const aster_cn::Program& programIn
             function.paramDims.push_back(std::move(parameterDims));
             function.paramFuncSig.push_back(parameterSignature);
             function.paramIsFunc.push_back(isFunc);
+            function.paramReturnFuncSig.push_back(parameterReturnSignature);
+            function.paramReturnIsFunc.push_back(isReturnFunc);
         }
         if (method.isExternal) {
             functions.push_back(std::move(function));
@@ -30764,6 +30965,10 @@ static std::vector<Function> cnProgramToAster(const aster_cn::Program& programIn
                 initializer.paramDims.emplace_back();
                 initializer.paramFuncSig.emplace_back();
                 initializer.paramIsFunc.push_back(false);
+                // v0.23.82-dev [fv]: keep the return vectors aligned — the
+                // object parameter is a plain pointer.
+                initializer.paramReturnFuncSig.emplace_back();
+                initializer.paramReturnIsFunc.push_back(false);
                 if (ownerConstructor) {
                     for (size_t index = 0; index < ownerConstructor->parameterTypes.size(); ++index) {
                         initializer.params.push_back(ownerConstructor->parameterNames[index]);
@@ -30779,6 +30984,11 @@ static std::vector<Function> cnProgramToAster(const aster_cn::Program& programIn
                             ownerConstructor->parameterFuncSigs[index]);
                         initializer.paramIsFunc.push_back(
                             ownerConstructor->parameterIsFunc[index]);
+                        // v0.23.82-dev [fv]: keep the return vectors aligned
+                        // — the constructor record carries no parameter
+                        // return signature, so the copy leaves it empty.
+                        initializer.paramReturnFuncSig.emplace_back();
+                        initializer.paramReturnIsFunc.push_back(false);
                     }
                 }
 
@@ -30969,6 +31179,11 @@ static std::vector<Function> cnProgramToAster(const aster_cn::Program& programIn
                     constructor.paramDims.push_back(userConstructor->parameterDims[index]);
                     constructor.paramFuncSig.push_back(userConstructor->parameterFuncSigs[index]);
                     constructor.paramIsFunc.push_back(userConstructor->parameterIsFunc[index]);
+                    // v0.23.82-dev [fv]: keep the return vectors aligned —
+                    // the constructor record carries no parameter return
+                    // signature, so the copy leaves it empty.
+                    constructor.paramReturnFuncSig.emplace_back();
+                    constructor.paramReturnIsFunc.push_back(false);
                 }
             }
 
@@ -31639,6 +31854,11 @@ static void cnAddExternalStubs(std::vector<Function>& functions, std::vector<Glo
                 stub.paramDims.emplace_back();
                 stub.paramFuncSig.emplace_back();
                 stub.paramIsFunc.push_back(false);
+                // v0.23.82-dev [fv]: keep the return vectors aligned — a
+                // stub body is not checked in this TU, so the receiver's
+                // return slot stays empty.
+                stub.paramReturnFuncSig.emplace_back();
+                stub.paramReturnIsFunc.push_back(false);
             }
             for (size_t i = 0; i < signature->second.parameterTypes.size(); ++i) {
                 stub.params.push_back("__aster_cn_stub_arg_" + std::to_string(i));
@@ -31650,6 +31870,10 @@ static void cnAddExternalStubs(std::vector<Function>& functions, std::vector<Glo
                 stub.paramDims.push_back(signature->second.parameterDims[i]);
                 stub.paramFuncSig.push_back(signature->second.parameterFuncSigs[i]);
                 stub.paramIsFunc.push_back(signature->second.parameterIsFunc[i]);
+                // v0.23.82-dev [fv]: keep the return vectors aligned — the
+                // signature record carries no parameter return signature.
+                stub.paramReturnFuncSig.emplace_back();
+                stub.paramReturnIsFunc.push_back(false);
             }
             functions.push_back(std::move(stub));
             definedFunctions.insert(name);
@@ -31680,6 +31904,11 @@ static void cnAddExternalStubs(std::vector<Function>& functions, std::vector<Glo
                 stub.paramDims.emplace_back();
                 stub.paramFuncSig.emplace_back();
                 stub.paramIsFunc.push_back(false);
+                // v0.23.82-dev [fv]: keep the return vectors aligned — a
+                // stub body is not checked in this TU, so the object
+                // parameter's return slot stays empty.
+                stub.paramReturnFuncSig.emplace_back();
+                stub.paramReturnIsFunc.push_back(false);
             }
             const size_t firstArg = isFactory ? 0 : 1;
             if (userConstructor) {
@@ -31693,6 +31922,11 @@ static void cnAddExternalStubs(std::vector<Function>& functions, std::vector<Glo
                     stub.paramDims.push_back(userConstructor->parameterDims[i]);
                     stub.paramFuncSig.push_back(userConstructor->parameterFuncSigs[i]);
                     stub.paramIsFunc.push_back(userConstructor->parameterIsFunc[i]);
+                    // v0.23.82-dev [fv]: keep the return vectors aligned —
+                    // the constructor record carries no parameter return
+                    // signature.
+                    stub.paramReturnFuncSig.emplace_back();
+                    stub.paramReturnIsFunc.push_back(false);
                 }
             }
             functions.push_back(std::move(stub));
@@ -31764,6 +31998,15 @@ static void cnAddExternalStubs(std::vector<Function>& functions, std::vector<Glo
                                                                 globalDecl->line, globalDecl->column,
                                                                 stub.funcSig);
             stub.isFunc = stubIsFunc;
+            // v0.23.82-dev [fv]: the return slot beside funcSig, so a call
+            // through this cross-TU global is checked for what it returns.
+            FuncSig stubReturnSig;
+            if (cnVariableReturnFunctionSignature(globalDecl->typeName, stub.ty,
+                                                  globalDecl->line, globalDecl->column,
+                                                  stubReturnSig)) {
+                stub.returnIsFunc = true;
+                stub.returnFuncSig = stubReturnSig;
+            }
             if (!globalDecl->arrayDimensions.empty()) {
                 Expr::LitSuffix suffix = Expr::LSNone;
                 const uint64_t length = cnIntegerValue(globalDecl->arrayDimensions.front(), suffix,
@@ -31790,6 +32033,9 @@ static void cnAddExternalStubs(std::vector<Function>& functions, std::vector<Glo
                 stub.isBool = stub.ty == Ty::Bool;
                 stub.isFunc = fieldInfo.isFunc;
                 stub.funcSig = fieldInfo.funcSig;
+                // v0.23.82-dev [fv]: the return slot from the field info.
+                stub.returnFuncSig = fieldInfo.returnFuncSig;
+                stub.returnIsFunc = fieldInfo.returnIsFunc;
                 if (fieldInfo.arrayLength != 0) {
                     stub.isArray = true;
                     stub.count = fieldInfo.arrayLength;
