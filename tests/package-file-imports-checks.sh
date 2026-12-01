@@ -162,6 +162,9 @@ ok 'aui framework stubs assembled'
 # stdlib object: class construction / interface dispatch need `alloc`.
 "$ASTER_BIN" build-obj stdlib/aster_std.ast -o "$W/aster_std.o" > "$W/r.out" 2> "$W/r.err" || fail "stdlib build-obj failed (see $W/r.err)"
 ok 'stdlib object built'
+# json object: std.o carries a json_parse UND (KV calls it); link it too.
+"$ASTER_BIN" build-cn-obj --language en stdlib/json.ast -o "$W/json.o" > "$W/r.out" 2> "$W/r.err" || fail "json build-obj failed (see $W/r.err)"
+ok 'json object built'
 
 # build_only <label> <casedir> <srcfile>: build-cn-obj must succeed rc=0.
 # The .o is left at $casedir/main.o for the symbol checks below.
@@ -187,7 +190,7 @@ link_run() {
 }
 link_run_std() {
     label=$1; dir=$2; expected=$3
-    run_logged "$W/r.rc" "$W/r.out" "$W/r.err" "$dir" "$ASTER_BIN" link-obj "$dir/main.o" "$W/aster_std.o" "$W/aui-stubs.o" -o "$dir/main"
+    run_logged "$W/r.rc" "$W/r.out" "$W/r.err" "$dir" "$ASTER_BIN" link-obj "$dir/main.o" "$W/aster_std.o" "$W/json.o" "$W/aui-stubs.o" -o "$dir/main"
     [ "$(cat "$W/r.rc")" = 0 ] || fail "$label: link rc=$(cat "$W/r.rc") (see $W/r.err)"
     rc=0; "$RUNNER" "$dir/main" >/dev/null 2>&1 || rc=$?
     [ "$rc" = "$expected" ] || fail "$label: run rc=$rc, expected $expected"

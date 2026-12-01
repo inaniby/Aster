@@ -36773,6 +36773,96 @@ static void pkgBuildJsonObject(const std::string& srcPath, const std::string& ou
     g_cnDiagnosticActive = savedDiag;
     g_cnDiagnosticLanguage = savedLang;
 }
+
+// ---- json-link (a1): auto-link json.o for bilingual project builds ----
+// Stage 1 (§4.16/§4.17) left `extern fn json_parse` in aster_std.ast
+// (KV's kv_json_ok calls it) while the project build only links each TU's
+// own object: any project that merges the standard library fails at link
+// time with `undefined function symbol 'json_parse'`. When the link set
+// contains the standard library, compile json.ast once — the
+// pkgBuildJsonObject recipe, byte-identical to `build-cn-obj` and `pack` —
+// into build/.cache and append the object to the link set. The object file
+// is named by a content hash (version + canonical json path + source
+// hash), so a changed json.ast can never reuse a stale object; the .meta
+// beside it carries the same version/flags/src/obj discipline as a TU
+// .meta (readProjectCacheMetaForReuse), so the daemon's dep sweep sees
+// json.ast as a tracked dep and the APK fingerprint covers the object
+// hash. A standard library without a neighbouring json.ast is skipped
+// silently: the old 1728-line copy has none, and failing there would
+// break Gallery today — the old link error stands in that case.
+static bool jsonLinkFindStdlib(const std::vector<std::string>& candidates,
+                               std::string& jsonPathOut) {
+    for (const auto& cand : candidates) {
+        if (baseNameOf(cand) != "aster_std.ast") continue;
+        const std::string dir = dirNameOf(cand);
+        const std::string jsonPath = dir.empty() ? "json.ast" : dir + "/json.ast";
+        if (fileExists(jsonPath)) { jsonPathOut = jsonPath; return true; }
+        // This copy has no json.ast beside it — try the next candidate
+        // instead of letting the old copy shadow a real one.
+    }
+    return false;
+}
+
+// Appends json.o to `objs` (and, when given, to the parallel report
+// arrays) when the link set contains the standard library. `candidates`
+// are the link set's paths in link order: listed sources, then merged
+// file imports, then loaded package files. Returns false when nothing
+// was appended (no standard library, or no json.ast beside it).
+// The TU compiled/reused counts are untouched: json.o is not a TU.
+// `noCache` forces a fresh compile, like the TU loop.
+static bool appendJsonObjectIfStdlibLinked(const std::vector<std::string>& candidates,
+                                           const std::string& cacheDir, bool noCache, bool verbose,
+                                           std::vector<std::string>& objs,
+                                           std::vector<std::pair<std::string, std::string>>* objInputs,
+                                           std::vector<std::string>* objPaths,
+                                           std::vector<long long>* tuMs) {
+    std::string jsonPath;
+    if (!jsonLinkFindStdlib(candidates, jsonPath)) return false;
+    const std::string src = readFile(jsonPath);
+    const std::string srcHash = sha256Hex(src);
+    const std::string key = sha256Hex(std::string(kVersion) + "|cn-json|" +
+                                      cnCanonicalPath(jsonPath) + "|" + srcHash);
+    const std::string objPath = cacheDir + "/cn-json-" + key + ".o";
+    const std::string metaPath = cacheDir + "/cn-json-" + key + ".meta";
+    bool compiled = false;
+    std::string objHash;
+    long long jsonMs = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!noCache && fileExists(objPath) && fileExists(metaPath) &&
+        readProjectCacheMetaForReuse(metaPath, objPath, "json", jsonPath, srcHash, &objHash)) {
+        jsonMs = 0;
+    } else {
+        // Atomic write, like cachedCnProjectObject: compile to a temp
+        // file, then rename into place, so a visible object is complete.
+        const std::string tmp = mkTempPath(cacheDir, ".aster-tmp");
+        try {
+            pkgBuildJsonObject(jsonPath, tmp);
+        } catch (...) {
+            std::remove(tmp.c_str());
+            throw;
+        }
+        const std::string objBytes = readFile(tmp);
+        objHash = sha256Hex(objBytes);
+        if (std::rename(tmp.c_str(), objPath.c_str()) != 0) {
+            const int e = errno;
+            std::remove(tmp.c_str());
+            throw Error("cannot move " + tmp + " into place: " + std::strerror(e));
+        }
+        writeFileAtomic(metaPath, projectCacheMetaText("json", jsonPath, srcHash, objHash,
+                                                       {{jsonPath, srcHash}}),
+                        false);  // Step 4: cache meta, not durable (hash-gated reuse).
+        compiled = true;
+        jsonMs = msSince(t0);
+    }
+    objs.push_back(objPath);
+    if (objInputs) objInputs->emplace_back(jsonPath, objHash);
+    if (objPaths) objPaths->push_back(objPath);
+    if (tuMs) tuMs->push_back(jsonMs);
+    if (verbose)
+        std::cout << "aster: verbose: " << (compiled ? "compiled " : "reused ")
+                  << jsonPath << " in " << jsonMs << " ms\n" << std::flush;
+    return true;
+}
 static std::string pkgManifestPathFor(const std::string& dirOrFile) {
     if (dirExists(dirOrFile)) return dirOrFile + "/manifest.json";
     return dirOrFile;
@@ -40065,6 +40155,24 @@ static int runBilingualProjectBuild(const ProjectSpec& spec,
         return 0;
     }
     if(bilingualObjs.empty()){std::cerr<<"aster "<<cmd<<": no objects to link\n";return 1;}
+    // json-link (a1): when the link set contains the standard library,
+    // append a separately compiled json.o (cached by content hash).
+    // After the diagnoseOnly return above (diagnose never links) and
+    // before either link branch, so both the exe and the APK path — and
+    // the APK fingerprint computed inside the APK branch — see it.
+    {
+        std::vector<std::string> jsonLinkCandidates;
+        jsonLinkCandidates.reserve(spec.sources.size() +
+                                   bilingualCtx.fileImportOwners.size() +
+                                   bilingualPackageFiles.size());
+        for (const auto& source : spec.sources) jsonLinkCandidates.push_back(source);
+        for (const auto& entry : bilingualCtx.fileImportOwners)
+            jsonLinkCandidates.push_back(entry.first);
+        for (const auto& file : bilingualPackageFiles) jsonLinkCandidates.push_back(file);
+        appendJsonObjectIfStdlibLinked(jsonLinkCandidates, cacheDir, noCache, verbose,
+                                       bilingualObjs, &bilingualObjInputs,
+                                       &bilingualObjPaths, &bilingualTuMs);
+    }
     if(bilingualIsApk){
         // C-1: the same packaging as the mainline project build
         // below — one shared object, then buildApk (v1 + v2 + v3
@@ -43693,6 +43801,25 @@ int main(int argc,char**argv){
                             testCtx,testProgram,testPath,
                             (testLibraries.size()+1)*1000000,compiled,reused,noCache);
                         if(!obj.empty()) testObjs.push_back(obj);
+                    }
+                    // json-link (a1): same rule as the project build —
+                    // a test whose link set contains the standard library
+                    // needs its json.o too (the test TU's object carries
+                    // the json_parse UND). Candidates in link order:
+                    // libraries, then the test file, then its merged file
+                    // imports and loaded package files.
+                    {
+                        std::vector<std::string> testLinkCandidates;
+                        for (const auto& library : testLibraries)
+                            testLinkCandidates.push_back(library.first);
+                        testLinkCandidates.push_back(testPath);
+                        for (const auto& entry : testCtx.fileImportOwners)
+                            testLinkCandidates.push_back(entry.first);
+                        for (const auto& file : testPackageFiles)
+                            testLinkCandidates.push_back(file);
+                        appendJsonObjectIfStdlibLinked(testLinkCandidates, "build/.cache",
+                                                       noCache, false, testObjs,
+                                                       nullptr, nullptr, nullptr);
                     }
                     if(testObjs.empty()){std::cerr<<"aster test: no objects to link\n";return 1;}
                     // No GC here, like the mainline project build: GC prunes

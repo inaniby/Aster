@@ -16,7 +16,7 @@
 # （stat + 50 次全哈希 + projHash 清空，照搬 daemonRefreshParses）。
 #
 #   [C1] §1 回归 B1/B1b/B2/B4 值/类型两位置出包成员（text 与 json 逐行断言）；
-#        B3 本地对照与根别名/根结构体不变；B5-enflag 同款；无光标仍 143 行。
+#        B3 本地对照与根别名/根结构体不变；B5-enflag 同款；无光标仍 207 行。
 #   [C2] 平铺 vs 安装：B1（平铺）与 B1b（安装）输出逐行一致。
 #   [C3] 可见性 B6a：隐藏方法/布局/全局/类型不出，公开成员出（含 doc）。
 #   [C4] 位置过滤：B1 类型位置只出 Num；B2 值位置出 Point/make/sum 不出 Pt；
@@ -231,13 +231,27 @@ install_pkg() {
 }
 EOF
 }
-exp_five_rows() { # the pre-B Unknown fallback: five stdlib struct fields.
+exp_five_rows() { # the pre-B Unknown fallback: eighteen stdlib struct fields
+# (five pre-Stage-1 + thirteen JSON fields; Stage 1 grew the union).
 # (struct-field-name-zh: zh display follows name_zh now.)
     cat > "$W/out/exp-five-rows.txt" <<'EOF'
 数据	field	data: ptr<u8>		member
 长度	field	len: i64		member
 数量	field	count: i32		member
 容量	field	cap: i32		member
+key	field	key: ptr<u8>		member
+keylen	field	keylen: i32		member
+val	field	val: ptr		member
+src	field	src: ptr<u8>		member
+pos	field	pos: i32		member
+depth	field	depth: i32		member
+种	field	种: i32		member
+整数	field	整数: i64		member
+小数	field	小数: i64		member
+文本	field	文本: ptr		member
+长度	field	长度: i32		member
+子	field	子: ptr		member
+数	field	数: i32		member
 条目	field	ents: ptr		member
 EOF
 }
@@ -859,6 +873,19 @@ exp b4-local-layout <<'EOF'
 长度	field	len: i64		member
 数量	field	count: i32		member
 容量	field	cap: i32		member
+key	field	key: ptr<u8>		member
+keylen	field	keylen: i32		member
+val	field	val: ptr		member
+src	field	src: ptr<u8>		member
+pos	field	pos: i32		member
+depth	field	depth: i32		member
+种	field	种: i32		member
+整数	field	整数: i64		member
+小数	field	小数: i64		member
+文本	field	文本: ptr		member
+长度	field	长度: i32		member
+子	field	子: ptr		member
+数	field	数: i32		member
 条目	field	ents: ptr		member
 计数	field	计数: i32		member
 EOF
@@ -899,9 +926,9 @@ rc=0
 "$COLD_BIN" complete --format text --socket-dir "$W/out/nodaemon-nocursor-b1" "$PKG" "$W/cases/b1/src/main.ast" \
     > "$W/out/b5-nocursor-b1.out" 2> "$W/out/b5-nocursor-b1.err" || rc=$?
 [ "$rc" = 0 ] || fail "nocursor baseline rc=$rc (see $W/out/b5-nocursor-b1.err)"
-check_identical b5-nocursor b5-nocursor-b1 'C1 nocursor still 143 lines'
-[ "$(wc -l < "$W/out/b5-nocursor.out")" = 143 ] || fail "nocursor: $(wc -l < "$W/out/b5-nocursor.out") lines, expected 143"
-ok 'C1 nocursor lists exactly 143 stdlib rows'
+check_identical b5-nocursor b5-nocursor-b1 'C1 nocursor still 207 lines'
+[ "$(wc -l < "$W/out/b5-nocursor.out")" = 207 ] || fail "nocursor: $(wc -l < "$W/out/b5-nocursor.out") lines, expected 207"
+ok 'C1 nocursor lists exactly 207 stdlib rows'
 
 # ---------------------------------------------------------------------------
 # Fixtures B6a–i + [C3]–[C10].
@@ -1168,7 +1195,7 @@ echo '[C5] canonical-name receiver'
 run b6b-canon-v "$ASTER_BIN" text 3:14 "$W/cases/b6b/src/main.ast"
 run b6b-unimp-v "$ASTER_BIN" text 3:14 "$W/cases/b6b/src/main-unimported.ast"
 check_exact b6b-canon-v "$W/out/exp-b1-math-v.txt" 'C5 B6b demo.math. == 数学.'
-check_exact b6b-unimp-v "$W/out/exp-five-rows.txt" 'C5 B6b unimported demo.geo. falls back to 5 rows'
+check_exact b6b-unimp-v "$W/out/exp-five-rows.txt" 'C5 B6b unimported demo.geo. falls back to 18 rows'
 
 echo '[C6] empty package: 0 rows, no fallback'
 run b6c-empty-v "$ASTER_BIN" text 3:6 "$W/cases/b6c/src/main.ast"
@@ -1203,7 +1230,7 @@ check_exact b6f-pkgalias "$W/out/exp-b2-geo-v.txt" 'C9 B6f package-declared alia
 
 echo '[C10] unparsable package falls back silently'
 run b6g-bad-v "$ASTER_BIN" text 3:6 "$W/cases/b6g/src/main.ast"
-check_exact b6g-bad-v "$W/out/exp-five-rows.txt" 'C10 B6g unparsable package falls back to 5 rows'
+check_exact b6g-bad-v "$W/out/exp-five-rows.txt" 'C10 B6g unparsable package falls back to 18 rows'
 
 echo '[C3b] hidden layout'
 run b6h-ui2-v "$ASTER_BIN" text 3:8 "$W/cases/b6h/src/main.ast"
@@ -1228,6 +1255,9 @@ echo '[C14] pure isType English completes for real (repair + package load)'
 exp ist-let <<'EOF'
 AsterStringView	struct	struct AsterStringView { data: ptr<u8>, len: i64 }		package
 Buf	struct	struct Buf { data: ptr, count: i32, cap: i32 }		package
+JsonMember	struct	struct JsonMember { key: ptr<u8>, keylen: i32, val: ptr }		package
+JsonParser	struct	struct JsonParser { src: ptr<u8>, len: i32, pos: i32, depth: i32 }		package
+Json值	struct	struct Json值 { 种: i32, 整数: i64, 小数: i64, 文本: ptr, 长度: i32, 子: ptr, 数: i32 }		package
 Map	struct	struct Map { ents: ptr, count: i32, cap: i32 }		package
 Mine	struct	struct Mine { x: i32 }		file
 Vec32	struct	struct Vec32 { data: ptr, count: i32, cap: i32 }		package
@@ -1253,6 +1283,9 @@ EOF
 exp ist-alias <<'EOF'
 AsterStringView	struct	struct AsterStringView { data: ptr<u8>, len: i64 }		package
 Buf	struct	struct Buf { data: ptr, count: i32, cap: i32 }		package
+JsonMember	struct	struct JsonMember { key: ptr<u8>, keylen: i32, val: ptr }		package
+JsonParser	struct	struct JsonParser { src: ptr<u8>, len: i32, pos: i32, depth: i32 }		package
+Json值	struct	struct Json值 { 种: i32, 整数: i64, 小数: i64, 文本: ptr, 长度: i32, 子: ptr, 数: i32 }		package
 Map	struct	struct Map { ents: ptr, count: i32, cap: i32 }		package
 Mine	struct	struct Mine { x: i32 }		file
 T	type	type T = i32		file
@@ -1279,6 +1312,9 @@ EOF
 exp ist-field <<'EOF'
 AsterStringView	struct	struct AsterStringView { data: ptr<u8>, len: i64 }		package
 Buf	struct	struct Buf { data: ptr, count: i32, cap: i32 }		package
+JsonMember	struct	struct JsonMember { key: ptr<u8>, keylen: i32, val: ptr }		package
+JsonParser	struct	struct JsonParser { src: ptr<u8>, len: i32, pos: i32, depth: i32 }		package
+Json值	struct	struct Json值 { 种: i32, 整数: i64, 小数: i64, 文本: ptr, 长度: i32, 子: ptr, 数: i32 }		package
 Map	struct	struct Map { ents: ptr, count: i32, cap: i32 }		package
 S	struct	struct S { x: i32, y: i32 }		file
 Vec32	struct	struct Vec32 { data: ptr, count: i32, cap: i32 }		package
@@ -1307,6 +1343,9 @@ EOF
 exp ist-zh <<'EOF'
 字符串视图	struct	struct AsterStringView { data: ptr<u8>, len: i64 }		package
 字节缓冲	struct	struct Buf { data: ptr, count: i32, cap: i32 }		package
+JsonMember	struct	struct JsonMember { key: ptr<u8>, keylen: i32, val: ptr }		package
+JsonParser	struct	struct JsonParser { src: ptr<u8>, len: i32, pos: i32, depth: i32 }		package
+Json值	struct	struct Json值 { 种: i32, 整数: i64, 小数: i64, 文本: ptr, 长度: i32, 子: ptr, 数: i32 }		package
 映射	struct	struct Map { ents: ptr, count: i32, cap: i32 }		package
 向量	struct	struct Vec32 { data: ptr, count: i32, cap: i32 }		package
 指针向量	struct	struct VecPtr { data: ptr, count: i32, cap: i32 }		package
@@ -1337,24 +1376,24 @@ run ist-alias "$ASTER_BIN" text 6:9 "$W/cases/istype/src/main-alias.ast"
 run ist-field "$ASTER_BIN" text 4:3 "$W/cases/istype/src/main-field.ast"
 run ist-partial "$ASTER_BIN" text 7:9 "$W/cases/istype/src/main-partial.ast"
 run ist-zh "$ASTER_BIN" text 7:6 "$W/cases/istype/src/main-zh.ast"
-check_exact ist-let "$W/out/exp-ist-let.txt" 'C14 let y: now gives Mine + Num (23 rows)'
+check_exact ist-let "$W/out/exp-ist-let.txt" 'C14 let y: now gives Mine + Num (26 rows)'
 check_exact ist-param "$W/out/exp-ist-let.txt" 'C14 fn f(x: now gives Mine + Num'
 check_exact ist-ret "$W/out/exp-ist-let.txt" 'C14 fn f(): now gives Mine + Num'
 check_exact ist-oneline "$W/out/exp-ist-let.txt" 'C14 one-liner let y: now gives Mine + Num'
-check_exact ist-alias "$W/out/exp-ist-let.txt" 'C14 type T = now gives Mine + Num, no T (23 rows)'
-check_exact ist-field "$W/out/exp-ist-field.txt" 'C14 struct field x: now gives S + Num (23 rows)'
+check_exact ist-alias "$W/out/exp-ist-let.txt" 'C14 type T = now gives Mine + Num, no T (26 rows)'
+check_exact ist-field "$W/out/exp-ist-field.txt" 'C14 struct field x: now gives S + Num (26 rows)'
 check_exact ist-partial "$W/out/exp-ist-partial.txt" 'C14 let y: N prefix filters to Num only'
-check_exact ist-zh "$W/out/exp-ist-zh.txt" 'C14 Chinese let y: now also gives Num (23 rows)'
+check_exact ist-zh "$W/out/exp-ist-zh.txt" 'C14 Chinese let y: now also gives Num (26 rows)'
 # Cold controls: HEAD (62a4e37) already contains the isType package load,
-# so the cold binary now gives the same 23 rows as the fix — these pin the
+# so the cold binary now gives the same 26 rows as the fix — these pin the
 # current HEAD baseline instead of the old 21-row fallback.
 run ist-let-cold "$COLD_BIN" text 7:7 "$W/cases/istype/src/main.ast"
 run ist-field-cold "$COLD_BIN" text 4:3 "$W/cases/istype/src/main-field.ast"
 run ist-zh-cold "$COLD_BIN" text 7:6 "$W/cases/istype/src/main-zh.ast"
-check_exact ist-let-cold "$W/out/exp-ist-let.txt" 'C14 cold: let y: also gives Mine + Num (23 rows)'
+check_exact ist-let-cold "$W/out/exp-ist-let.txt" 'C14 cold: let y: also gives Mine + Num (26 rows)'
 check_exact ist-field-cold "$W/out/exp-ist-field.txt" 'C14 cold: struct field also gives S + Num'
 check_contains ist-field-cold 'struct S { x: i32, y: i32 }' 'C14 cold: struct field still gives S'
-check_exact ist-zh-cold "$W/out/exp-ist-zh.txt" 'C14 cold: Chinese let y: also gives Num (23 rows, same as hot)'
+check_exact ist-zh-cold "$W/out/exp-ist-zh.txt" 'C14 cold: Chinese let y: also gives Num (26 rows, same as hot)'
 check_contains ist-zh-cold '本地' 'C14 cold: Chinese let y: still gives 本地'
 
 # ---------------------------------------------------------------------------
@@ -1368,6 +1407,9 @@ echo '[C15] string paren before a dangling type annotation'
 exp ist-str <<'EOF'
 AsterStringView	struct	struct AsterStringView { data: ptr<u8>, len: i64 }		package
 Buf	struct	struct Buf { data: ptr, count: i32, cap: i32 }		package
+JsonMember	struct	struct JsonMember { key: ptr<u8>, keylen: i32, val: ptr }		package
+JsonParser	struct	struct JsonParser { src: ptr<u8>, len: i32, pos: i32, depth: i32 }		package
+Json值	struct	struct Json值 { 种: i32, 整数: i64, 小数: i64, 文本: ptr, 长度: i32, 子: ptr, 数: i32 }		package
 Map	struct	struct Map { ents: ptr, count: i32, cap: i32 }		package
 Vec32	struct	struct Vec32 { data: ptr, count: i32, cap: i32 }		package
 VecPtr	struct	struct VecPtr { data: ptr, count: i32, cap: i32 }		package
@@ -1392,6 +1434,9 @@ EOF
 exp ist-fallback <<'EOF'
 AsterStringView	struct	struct AsterStringView { data: ptr<u8>, len: i64 }		package
 Buf	struct	struct Buf { data: ptr, count: i32, cap: i32 }		package
+JsonMember	struct	struct JsonMember { key: ptr<u8>, keylen: i32, val: ptr }		package
+JsonParser	struct	struct JsonParser { src: ptr<u8>, len: i32, pos: i32, depth: i32 }		package
+Json值	struct	struct Json值 { 种: i32, 整数: i64, 小数: i64, 文本: ptr, 长度: i32, 子: ptr, 数: i32 }		package
 Map	struct	struct Map { ents: ptr, count: i32, cap: i32 }		package
 Vec32	struct	struct Vec32 { data: ptr, count: i32, cap: i32 }		package
 VecPtr	struct	struct VecPtr { data: ptr, count: i32, cap: i32 }		package
@@ -1417,17 +1462,17 @@ run ist-str1b "$ASTER_BIN" text 3:38 "$W/cases/istype/src/main-str1b.ast"
 run ist-str1c "$ASTER_BIN" text 3:38 "$W/cases/istype/src/main-str1c.ast"
 run ist-str6 "$ASTER_BIN" text 3:43 "$W/cases/istype/src/main-str6.ast"
 run ist-str6c "$ASTER_BIN" text 3:43 "$W/cases/istype/src/main-str6c.ast"
-check_exact ist-str1 "$W/out/exp-ist-str.txt" 'C15 let y: after "a(" now gives Num (22 rows)'
+check_exact ist-str1 "$W/out/exp-ist-str.txt" 'C15 let y: after "a(" now gives Num (25 rows)'
 check_exact ist-str1b "$W/out/exp-ist-str.txt" 'C15 let y: after "a(" (same line }) now gives Num'
 check_exact ist-str1c "$W/out/exp-ist-str.txt" 'C15 let y: after "ab" still gives Num (control)'
 check_exact ist-str6 "$W/out/exp-ist-str.txt" 'C15 let y: after a paren char now gives Num'
 check_exact ist-str6c "$W/out/exp-ist-str.txt" 'C15 let y: after a plain char still gives Num (control)'
 run ist-str1-cold "$COLD_BIN" text 3:38 "$W/cases/istype/src/main-str1.ast"
 # Cold baseline moved: HEAD (63e8c97) already contains the leftover-2
-# string-mask repair fix, so the cold binary now gives the same 22 rows
+# string-mask repair fix, so the cold binary now gives the same 25 rows
 # as the fix — this pins the current HEAD baseline, not the old 21-row
 # fallback (same pattern as the C14 cold controls above).
-check_exact ist-str1-cold "$W/out/exp-ist-str.txt" 'C15 cold: let y: after "a(" also gives Num (22 rows)'
+check_exact ist-str1-cold "$W/out/exp-ist-str.txt" 'C15 cold: let y: after "a(" also gives Num (25 rows)'
 
 # ---------------------------------------------------------------------------
 # [C16] leftover-2 (3): `type T =` no longer lists T itself. The alias
@@ -1442,27 +1487,30 @@ run ist-alias-fix "$ASTER_BIN" text 6:9 "$W/cases/istype/src/main-alias.ast"
 run ist-zh-alias "$ASTER_BIN" text 6:7 "$W/cases/istype/src/main-zh-alias.ast"
 run ist-alias-real "$ASTER_BIN" text 8:7 "$W/cases/istype/src/main-alias-real.ast"
 run ist-alias-u "$ASTER_BIN" text 7:9 "$W/cases/istype/src/main-alias-u.ast"
-check_exact ist-alias-fix "$W/out/exp-ist-let.txt" 'C16 type T = now gives Mine + Num, no T (23 rows)'
-check_exact ist-zh-alias "$W/out/exp-ist-zh.txt" 'C16 Chinese 类型 点 = now gives 本地 + Num, no 点 (23 rows)'
-check_exact ist-alias-real "$W/out/exp-ist-alias.txt" 'C16 let y: still lists a real alias T elsewhere (24 rows)'
-check_exact ist-alias-u "$W/out/exp-ist-alias.txt" 'C16 type U = lists T but not U (24 rows)'
+check_exact ist-alias-fix "$W/out/exp-ist-let.txt" 'C16 type T = now gives Mine + Num, no T (26 rows)'
+check_exact ist-zh-alias "$W/out/exp-ist-zh.txt" 'C16 Chinese 类型 点 = now gives 本地 + Num, no 点 (26 rows)'
+check_exact ist-alias-real "$W/out/exp-ist-alias.txt" 'C16 let y: still lists a real alias T elsewhere (27 rows)'
+check_exact ist-alias-u "$W/out/exp-ist-alias.txt" 'C16 type U = lists T but not U (27 rows)'
 run ist-alias-cold "$COLD_BIN" text 6:9 "$W/cases/istype/src/main-alias.ast"
 # Cold baseline moved: HEAD (63e8c97) already contains the leftover-2
-# alias self-filter, so the cold binary now gives the same 23 rows as the
+# alias self-filter, so the cold binary now gives the same 26 rows as the
 # fix — this pins the current HEAD baseline, not the old 24-row list
 # with T (same pattern as the C14 cold controls above).
-check_exact ist-alias-cold "$W/out/exp-ist-let.txt" 'C16 cold: type T = also drops T (23 rows)'
+check_exact ist-alias-cold "$W/out/exp-ist-let.txt" 'C16 cold: type T = also drops T (26 rows)'
 
 # ---------------------------------------------------------------------------
 # [C17] leftover-3 (1), repair side: a paren inside a `/* */` block comment
 # no longer fools the repair scans (same-line mask + cross-line comment
 # state); a cursor inside a comment gives 0 rows. The b1e control (comment
-# closes on the cursor line) already worked and must stay 23 rows.
+# closes on the cursor line) already worked and must stay 26 rows.
 # ---------------------------------------------------------------------------
 echo '[C17] block comment paren before a dangling type annotation'
 exp l3-23 <<'EOF'
 AsterStringView	struct	struct AsterStringView { data: ptr<u8>, len: i64 }		package
 Buf	struct	struct Buf { data: ptr, count: i32, cap: i32 }		package
+JsonMember	struct	struct JsonMember { key: ptr<u8>, keylen: i32, val: ptr }		package
+JsonParser	struct	struct JsonParser { src: ptr<u8>, len: i32, pos: i32, depth: i32 }		package
+Json值	struct	struct Json值 { 种: i32, 整数: i64, 小数: i64, 文本: ptr, 长度: i32, 子: ptr, 数: i32 }		package
 Map	struct	struct Map { ents: ptr, count: i32, cap: i32 }		package
 Vec32	struct	struct Vec32 { data: ptr, count: i32, cap: i32 }		package
 VecPtr	struct	struct VecPtr { data: ptr, count: i32, cap: i32 }		package
@@ -1490,11 +1538,11 @@ run l3-b1k "$ASTER_BIN" text 5:13 "$W/cases/l3/src/main-b1k.ast"
 run l3-b1d "$ASTER_BIN" text 5:7 "$W/cases/l3/src/main-b1d.ast"
 run l3-b1f "$ASTER_BIN" text 2:41 "$W/cases/l3/src/main-b1f.ast"
 run l3-b1e "$ASTER_BIN" text 5:10 "$W/cases/l3/src/main-b1e.ast"
-check_exact l3-b1a "$W/out/exp-l3-23.txt" 'C17 let y: after /* ( */ now gives App + Num (23 rows)'
+check_exact l3-b1a "$W/out/exp-l3-23.txt" 'C17 let y: after /* ( */ now gives App + Num (26 rows)'
 check_exact l3-b1k "$W/out/exp-l3-23.txt" 'C17 let y: after a comment opened earlier now gives App + Num'
 check_empty l3-b1d 'C17 cursor inside a multi-line comment gives 0 rows'
 check_empty l3-b1f 'C17 cursor inside a same-line comment gives 0 rows'
-check_exact l3-b1e "$W/out/exp-l3-23.txt" 'C17 comment closes on the cursor line still gives 23 rows (control)'
+check_exact l3-b1e "$W/out/exp-l3-23.txt" 'C17 comment closes on the cursor line still gives 26 rows (control)'
 
 # ---------------------------------------------------------------------------
 # [C18] leftover-3 (2): a cursor inside a string/char literal or a comment
@@ -1527,13 +1575,16 @@ check_contains l3-q6 's	variable	s: string		file' 'C18 control: cursor after a c
 # position: the last alias keyword on the line decides, not the line start.
 # Two aliases on one line drop the cursor-line name and keep the other;
 # `xtype` and a string holding "type" do not count as keywords. The m10
-# control (a real alias redeclared mid-line) still falls back to 21 rows.
+# control (a real alias redeclared mid-line) still falls back to 24 rows.
 # ---------------------------------------------------------------------------
 echo '[C19] mid-line alias is a type position'
 exp l3-24a <<'EOF'
 A	type	type A = i32		file
 AsterStringView	struct	struct AsterStringView { data: ptr<u8>, len: i64 }		package
 Buf	struct	struct Buf { data: ptr, count: i32, cap: i32 }		package
+JsonMember	struct	struct JsonMember { key: ptr<u8>, keylen: i32, val: ptr }		package
+JsonParser	struct	struct JsonParser { src: ptr<u8>, len: i32, pos: i32, depth: i32 }		package
+Json值	struct	struct Json值 { 种: i32, 整数: i64, 小数: i64, 文本: ptr, 长度: i32, 子: ptr, 数: i32 }		package
 Map	struct	struct Map { ents: ptr, count: i32, cap: i32 }		package
 Vec32	struct	struct Vec32 { data: ptr, count: i32, cap: i32 }		package
 VecPtr	struct	struct VecPtr { data: ptr, count: i32, cap: i32 }		package
@@ -1563,13 +1614,13 @@ run l3-m7 "$ASTER_BIN" text 3:43 "$W/cases/l3/src/main-m7.ast"
 run l3-m2 "$ASTER_BIN" text 3:23 "$W/cases/l3/src/main-m2.ast"
 run l3-m5 "$ASTER_BIN" text 3:9 "$W/cases/l3/src/main-m5.ast"
 run l3-m10 "$ASTER_BIN" text 3:49 "$W/cases/l3/src/main-m10.ast"
-check_exact l3-m1 "$W/out/exp-l3-23.txt" 'C19 mid-line alias after a function now gives 23 rows'
-check_exact l3-m3 "$W/out/exp-l3-23.txt" 'C19 mid-line alias after a global now gives 23 rows'
-check_exact l3-m6 "$W/out/exp-l3-23.txt" 'C19 xtype is not a keyword: mid-line alias gives 23 rows'
-check_exact l3-m7 "$W/out/exp-l3-23.txt" 'C19 "type" in a string is not a keyword: mid-line alias gives 23 rows'
-check_exact l3-m2 "$W/out/exp-l3-24a.txt" 'C19 two aliases on one line: T dropped, A kept (24 rows)'
-check_exact l3-m5 "$W/out/exp-l3-23.txt" 'C19 line-start alias still gives 23 rows (control)'
-check_exact l3-m10 "$W/out/exp-ist-fallback.txt" 'C19 real alias redeclared mid-line still falls back (21 rows)'
+check_exact l3-m1 "$W/out/exp-l3-23.txt" 'C19 mid-line alias after a function now gives 26 rows'
+check_exact l3-m3 "$W/out/exp-l3-23.txt" 'C19 mid-line alias after a global now gives 26 rows'
+check_exact l3-m6 "$W/out/exp-l3-23.txt" 'C19 xtype is not a keyword: mid-line alias gives 26 rows'
+check_exact l3-m7 "$W/out/exp-l3-23.txt" 'C19 "type" in a string is not a keyword: mid-line alias gives 26 rows'
+check_exact l3-m2 "$W/out/exp-l3-24a.txt" 'C19 two aliases on one line: T dropped, A kept (27 rows)'
+check_exact l3-m5 "$W/out/exp-l3-23.txt" 'C19 line-start alias still gives 26 rows (control)'
+check_exact l3-m10 "$W/out/exp-ist-fallback.txt" 'C19 real alias redeclared mid-line still falls back (24 rows)'
 
 # ---------------------------------------------------------------------------
 # [C20] leftover-3 (4) invariance: same-name shadowing keeps the existing
@@ -1584,6 +1635,9 @@ echo '[C20] same-name shadowing is unchanged'
 exp l3-24u <<'EOF'
 AsterStringView	struct	struct AsterStringView { data: ptr<u8>, len: i64 }		package
 Buf	struct	struct Buf { data: ptr, count: i32, cap: i32 }		package
+JsonMember	struct	struct JsonMember { key: ptr<u8>, keylen: i32, val: ptr }		package
+JsonParser	struct	struct JsonParser { src: ptr<u8>, len: i32, pos: i32, depth: i32 }		package
+Json值	struct	struct Json值 { 种: i32, 整数: i64, 小数: i64, 文本: ptr, 长度: i32, 子: ptr, 数: i32 }		package
 Map	struct	struct Map { ents: ptr, count: i32, cap: i32 }		package
 Vec32	struct	struct Vec32 { data: ptr, count: i32, cap: i32 }		package
 VecPtr	struct	struct VecPtr { data: ptr, count: i32, cap: i32 }		package
@@ -1610,6 +1664,9 @@ EOF
 exp l3-25 <<'EOF'
 AsterStringView	struct	struct AsterStringView { data: ptr<u8>, len: i64 }		package
 Buf	struct	struct Buf { data: ptr, count: i32, cap: i32 }		package
+JsonMember	struct	struct JsonMember { key: ptr<u8>, keylen: i32, val: ptr }		package
+JsonParser	struct	struct JsonParser { src: ptr<u8>, len: i32, pos: i32, depth: i32 }		package
+Json值	struct	struct Json值 { 种: i32, 整数: i64, 小数: i64, 文本: ptr, 长度: i32, 子: ptr, 数: i32 }		package
 Map	struct	struct Map { ents: ptr, count: i32, cap: i32 }		package
 Vec32	struct	struct Vec32 { data: ptr, count: i32, cap: i32 }		package
 VecPtr	struct	struct VecPtr { data: ptr, count: i32, cap: i32 }		package
@@ -1637,6 +1694,9 @@ EOF
 exp l3-25t <<'EOF'
 AsterStringView	struct	struct AsterStringView { data: ptr<u8>, len: i64 }		package
 Buf	struct	struct Buf { data: ptr, count: i32, cap: i32 }		package
+JsonMember	struct	struct JsonMember { key: ptr<u8>, keylen: i32, val: ptr }		package
+JsonParser	struct	struct JsonParser { src: ptr<u8>, len: i32, pos: i32, depth: i32 }		package
+Json值	struct	struct Json值 { 种: i32, 整数: i64, 小数: i64, 文本: ptr, 长度: i32, 子: ptr, 数: i32 }		package
 Map	struct	struct Map { ents: ptr, count: i32, cap: i32 }		package
 T	type	type T = i32		file
 Vec32	struct	struct Vec32 { data: ptr, count: i32, cap: i32 }		package
@@ -1664,6 +1724,9 @@ EOF
 exp l3-24t <<'EOF'
 AsterStringView	struct	struct AsterStringView { data: ptr<u8>, len: i64 }		package
 Buf	struct	struct Buf { data: ptr, count: i32, cap: i32 }		package
+JsonMember	struct	struct JsonMember { key: ptr<u8>, keylen: i32, val: ptr }		package
+JsonParser	struct	struct JsonParser { src: ptr<u8>, len: i32, pos: i32, depth: i32 }		package
+Json值	struct	struct Json值 { 种: i32, 整数: i64, 小数: i64, 文本: ptr, 长度: i32, 子: ptr, 数: i32 }		package
 Map	struct	struct Map { ents: ptr, count: i32, cap: i32 }		package
 T	type	type T = i32		file
 Vec32	struct	struct Vec32 { data: ptr, count: i32, cap: i32 }		package
@@ -1693,12 +1756,12 @@ run l3-a6 "$ASTER_BIN" text 3:9 "$W/cases/l3ax/src/main.ast"
 run l3-a3 "$ASTER_BIN" text 5:7 "$W/cases/l3/src/main-a3.ast"
 run l3-a4 "$ASTER_BIN" text 6:7 "$W/cases/l3/src/main-a4.ast"
 run l3-a5 "$ASTER_BIN" text 5:9 "$W/cases/l3/src/main-a5.ast"
-check_exact l3-a1 "$W/out/exp-ist-fallback.txt" 'C20 redeclared real alias still falls back (21 rows)'
-check_exact l3-a2 "$W/out/exp-l3-24u.txt" 'C20 package T shadowed by cursor-line alias stays hidden (24 rows, U only)'
-check_exact l3-a6 "$W/out/exp-l3-23.txt" 'C20 cross-file alias stays hidden at the cursor line (23 rows)'
-check_exact l3-a3 "$W/out/exp-l3-25.txt" 'C20 package T still offered at let y: (25 rows, struct T)'
-check_exact l3-a4 "$W/out/exp-l3-25t.txt" 'C20 local alias still wins at let y: (25 rows, type T = i32)'
-check_exact l3-a5 "$W/out/exp-l3-24t.txt" 'C20 other alias keeps T as the file alias (24 rows)'
+check_exact l3-a1 "$W/out/exp-ist-fallback.txt" 'C20 redeclared real alias still falls back (24 rows)'
+check_exact l3-a2 "$W/out/exp-l3-24u.txt" 'C20 package T shadowed by cursor-line alias stays hidden (27 rows, U only)'
+check_exact l3-a6 "$W/out/exp-l3-23.txt" 'C20 cross-file alias stays hidden at the cursor line (26 rows)'
+check_exact l3-a3 "$W/out/exp-l3-25.txt" 'C20 package T still offered at let y: (28 rows, struct T)'
+check_exact l3-a4 "$W/out/exp-l3-25t.txt" 'C20 local alias still wins at let y: (28 rows, type T = i32)'
+check_exact l3-a5 "$W/out/exp-l3-24t.txt" 'C20 other alias keeps T as the file alias (27 rows)'
 
 # ---------------------------------------------------------------------------
 # [C22] Chinese type names: a file alias `向量 = Vec32` still offers its
@@ -1734,6 +1797,9 @@ SRC
 exp l4-t14 <<'EOF'
 字符串视图	struct	struct AsterStringView { data: ptr<u8>, len: i64 }		package
 字节缓冲	struct	struct Buf { data: ptr, count: i32, cap: i32 }		package
+JsonMember	struct	struct JsonMember { key: ptr<u8>, keylen: i32, val: ptr }		package
+JsonParser	struct	struct JsonParser { src: ptr<u8>, len: i32, pos: i32, depth: i32 }		package
+Json值	struct	struct Json值 { 种: i32, 整数: i64, 小数: i64, 文本: ptr, 长度: i32, 子: ptr, 数: i32 }		package
 映射	struct	struct Map { ents: ptr, count: i32, cap: i32 }		package
 向量	struct	struct Vec32 { data: ptr, count: i32, cap: i32 }		package
 指针向量	struct	struct VecPtr { data: ptr, count: i32, cap: i32 }		package
@@ -1757,12 +1823,12 @@ u长整数	type	u长整数		builtin
 EOF
 echo '[C22] file alias 向量 (en file) still offered at 变量 v:'
 run l4-t14 "$ASTER_BIN" text 3:6 "$W/cases/l4/src/main-t14.ast"
-check_exact l4-t14 "$W/out/exp-l4-t14.txt" 'C22 file alias 向量 keeps its isType candidate (22 rows)'
+check_exact l4-t14 "$W/out/exp-l4-t14.txt" 'C22 file alias 向量 keeps its isType candidate (25 rows)'
 
 # ---------------------------------------------------------------------------
 # [C23]-[C29] isType Chinese prefixes: a Chinese prefix at `变量 v:` offers
 # the manifest struct whose name_zh it prefixes (cmpTypeNameZh); the empty
-# prefix still lists 21 rows, and English isType is byte-identical to cold.
+# prefix still lists 24 rows, and English isType is byte-identical to cold.
 # l5 has no alias file (an alias in any project file would leak into the
 # no-alias checks); l6 holds only the alias case. See
 # ~/workspace/cold-compile/istype-type-name-zh/ §1–§4.
@@ -1855,6 +1921,9 @@ EOF
 exp i-empty <<'EOF'
 字符串视图	struct	struct AsterStringView { data: ptr<u8>, len: i64 }		package
 字节缓冲	struct	struct Buf { data: ptr, count: i32, cap: i32 }		package
+JsonMember	struct	struct JsonMember { key: ptr<u8>, keylen: i32, val: ptr }		package
+JsonParser	struct	struct JsonParser { src: ptr<u8>, len: i32, pos: i32, depth: i32 }		package
+Json值	struct	struct Json值 { 种: i32, 整数: i64, 小数: i64, 文本: ptr, 长度: i32, 子: ptr, 数: i32 }		package
 映射	struct	struct Map { ents: ptr, count: i32, cap: i32 }		package
 向量	struct	struct Vec32 { data: ptr, count: i32, cap: i32 }		package
 指针向量	struct	struct VecPtr { data: ptr, count: i32, cap: i32 }		package
@@ -1891,9 +1960,9 @@ check_exact i-zi "$W/out/exp-i-zi.txt" 'C25 isType 字 gives 6 rows'
 echo '[C26] isType prefix 字节 offers Buf struct + 字节 builtin'
 run i-jie "$ASTER_BIN" text 3:9 "$W/cases/l5/src/main-i-jie.ast"
 check_exact i-jie "$W/out/exp-i-jie.txt" 'C26 isType 字节 gives 2 rows'
-echo '[C27] isType empty prefix still lists 21 rows'
+echo '[C27] isType empty prefix still lists 24 rows'
 run i-empty "$ASTER_BIN" text 3:6 "$W/cases/l5/src/main-i-empty.ast"
-check_exact i-empty "$W/out/exp-i-empty.txt" 'C27 isType empty prefix lists 21 rows'
+check_exact i-empty "$W/out/exp-i-empty.txt" 'C27 isType empty prefix lists 24 rows'
 echo '[C28] file alias + 向 offers struct and alias rows'
 run i9-xiang "$ASTER_BIN" text 3:8 "$W/cases/l6/src/main-i9-xiang.ast"
 check_exact i9-xiang "$W/out/exp-i9-xiang.txt" 'C28 isType 向 with file alias gives 2 向量 rows'

@@ -243,12 +243,26 @@ exp_text_module() {
 输出错误	function	eprint(s: string): i32	把串写到 stderr，返回写了多少字节。	member
 EOF
 }
-exp_five_rows() { # the pre-fix Unknown fallback: five stdlib struct fields.
+exp_five_rows() { # the pre-fix Unknown fallback: eighteen stdlib struct fields
+    # (five pre-Stage-1 + thirteen JSON fields; Stage 1 grew the union).
     cat > "$W/out/exp-five-rows.txt" <<'EOF'
 data	field	data: ptr<u8>		member
 len	field	len: i64		member
 count	field	count: i32		member
 cap	field	cap: i32		member
+key	field	key: ptr<u8>		member
+keylen	field	keylen: i32		member
+val	field	val: ptr		member
+src	field	src: ptr<u8>		member
+pos	field	pos: i32		member
+depth	field	depth: i32		member
+种	field	种: i32		member
+整数	field	整数: i64		member
+小数	field	小数: i64		member
+文本	field	文本: ptr		member
+长度	field	长度: i32		member
+子	field	子: ptr		member
+数	field	数: i32		member
 ents	field	ents: ptr		member
 EOF
 }
@@ -275,10 +289,13 @@ App	struct	struct App { count: i32, label: string }		package
 Num	type	type Num = i32		package
 EOF
 }
-exp_l3_23() { # leftover-3 isType rows: 5 stdlib structs + App + Num + 16 builtins.
+exp_l3_23() { # leftover-3 isType rows: 8 stdlib structs + App + Num + 16 builtins.
     cat > "$W/out/exp-l3-23.txt" <<'EOF'
 AsterStringView	struct	struct AsterStringView { data: ptr<u8>, len: i64 }		package
 Buf	struct	struct Buf { data: ptr, count: i32, cap: i32 }		package
+JsonMember	struct	struct JsonMember { key: ptr<u8>, keylen: i32, val: ptr }		package
+JsonParser	struct	struct JsonParser { src: ptr<u8>, len: i32, pos: i32, depth: i32 }		package
+Json值	struct	struct Json值 { 种: i32, 整数: i64, 小数: i64, 文本: ptr, 长度: i32, 子: ptr, 数: i32 }		package
 Map	struct	struct Map { ents: ptr, count: i32, cap: i32 }		package
 Vec32	struct	struct Vec32 { data: ptr, count: i32, cap: i32 }		package
 VecPtr	struct	struct VecPtr { data: ptr, count: i32, cap: i32 }		package
@@ -1471,7 +1488,7 @@ complete_at c92 "$ASTER_BIN" "$W/cases/l3/src/main-b1g.ast" 'return foo("a").' '
 check_exact c92 "$W/out/exp-en-app-members.txt" 'C92 foo("a"). gives count label (control)'
 echo '[C93] clean line after a multi-line comment'
 complete_at c93 "$ASTER_BIN" "$W/cases/l3/src/main-b1h.ast" 'let y:' 'let y:|'
-check_exact c93 "$W/out/exp-l3-23.txt" 'C93 let y: after a closed comment gives App + Num (23 rows, control)'
+check_exact c93 "$W/out/exp-l3-23.txt" 'C93 let y: after a closed comment gives App + Num (26 rows, control)'
 echo '[C94] mid-line alias member position gives types only'
 complete_at c94 "$ASTER_BIN" "$W/cases/l3/src/main-m4.ast" 'type T = Math.' 'type T = Math.|'
 check_exact c94 "$W/out/exp-en-math-type-num.txt" 'C94 type T = Math. gives App Num (types only)'
