@@ -280,6 +280,66 @@ int main() {
               "illegal mount in record");
     }
 
+    // --- 结绳语法 documented 节点 mounts (P6 third segment) ----------
+    {
+        Decl d = baseDecl(CarrierKind::Activity);
+        consumeRecords(
+            d, {{"manifest:附加清单", "浏览框", "",
+                 "android:configChanges=\"orientation|screenSize|"
+                 "keyboardHidden|uiMode\" [节点=component.property]",
+                 7, 1},
+                {"manifest:附加清单", "类甲", "",
+                 "android:usesCleartextTraffic=\"true\" "
+                 "[节点=application.property]",
+                 8, 1},
+                {"manifest:附加清单", "类乙", "",
+                 "<intent-filter><action "
+                 "android:name=\"x.Y\"/></intent-filter> "
+                 "[节点=component.child]",
+                 9, 1},
+                {"manifest:附加清单", "类丙", "",
+                 "<meta-data android:name=\"a.b\" "
+                 "android:value=\"1\"/> [节点=default]",
+                 10, 1}});
+        std::vector<uint8_t> bytes = generateAxml(d);
+        Node root = axml::decode(bytes, "documented mounts");
+        const Node* app = findChild(root, "application");
+        CHECK(app != nullptr, "application present (mounts)");
+        CHECK(app->attribute("android:usesCleartextTraffic") == "true",
+              "application.property attribute applied");
+        const Node* act = findChild(*app, "activity");
+        CHECK(act != nullptr, "activity present (mounts)");
+        CHECK(act->attribute("android:configChanges") ==
+                  "orientation|screenSize|keyboardHidden|uiMode",
+              "component.property attribute applied to activity");
+        bool sawChild = false;
+        for (const Node& child : act->children)
+            if (child.name == "intent-filter")
+                for (const Node& a : child.children)
+                    if (a.attribute("android:name") == "x.Y")
+                        sawChild = true;
+        CHECK(sawChild, "component.child intent-filter under activity");
+        CHECK(findChild(*app, "meta-data") != nullptr,
+              "default mount meta-data under application");
+        CHECK(throwsWith(
+                  [&] {
+                      Decl dd = baseDecl(CarrierKind::Activity);
+                      consumeRecords(
+                          dd,
+                          {{"manifest:附加清单", "类甲", "",
+                            "android:configChanges=\"orientation\" "
+                            "[节点=component.property]",
+                            1, 1},
+                           {"manifest:附加清单", "类乙", "",
+                            "android:configChanges=\"screenSize\" "
+                            "[节点=component.property]",
+                            2, 1}});
+                      (void)generateAxml(dd);
+                  },
+                  "conflicting"),
+              "conflicting component.property named error");
+    }
+
     // --- XML fragment parsing: entities, comments, nesting -----------
     {
         Node n = parseFragment(

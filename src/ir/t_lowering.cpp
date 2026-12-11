@@ -230,6 +230,12 @@ void addParam(Function& fn, const std::string& name, Ty ty) {
 
 struct TMethodInfo {
     const TMethodDecl* decl = nullptr;
+    // P6 third segment @code member fragment: decl is null, the
+    // signature below comes from the parsed Java declaration and
+    // the body is a placeholder external (P7 degradation).
+    bool codeMember = false;
+    std::string name;
+    TNodePos pos;
     std::string owner;
     std::string symbol;
     bool isStatic = false;
@@ -243,6 +249,8 @@ struct TMethodInfo {
 };
 struct TFieldInfo {
     const TFieldDecl* decl = nullptr;
+    bool codeMember = false; // @code field fragment (decl null)
+    TNodePos pos;
     std::string owner;
     bool isStatic = false;
     bool isConst = false;
@@ -390,6 +398,13 @@ const TPropInfo* findProp(TLoweringContext& ctx,
                           const std::string& className,
                           const std::string& name, bool isRead);
 void ensureArena(TLoweringContext& ctx, const TNodePos& pos);
+// @code member fragments (P6 third segment), defined with the
+// registration code below.
+void injectCodeMember(TLoweringContext& ctx, TClassInfo* self,
+                      const std::string& registryName,
+                      const TJMemberDecl& member);
+void collectCodeMembers(const TJStmtPtr& stmt,
+                        std::vector<const TJMemberDecl*>& out);
 // P6 batch 2 runtime primitives with true definitions (length
 // header + string concat), defined beside ensureArena below.
 void ensureArrayLength(TLoweringContext& ctx, const TNodePos& pos);
@@ -405,6 +420,278 @@ void ensureExternal(TLoweringContext& ctx, const std::string& symbol,
                     const std::vector<Ty>& params, Ty ret,
                     const std::string& sourceName = "");
 std::string internString(TLoweringContext& ctx, const std::string& value);
+// --- @code member fragments (P6 third segment, S4-AT-7 (a)) -----------
+//
+// A class-level @code block may declare Java members (field / method /
+// constructor / nested type / initializer). The block's Java text is
+// already registered verbatim as binding:code; here each parsed member
+// additionally (1) records a binding:code-member signature and
+// (2) enters the class model: fields get storage (instance slot or
+// static global), methods get a signature whose body is a placeholder
+// external (__aster_cn_t_code_N, trapped only under the explicit
+// --placeholder-externals switch, fail-closed without). Constructors,
+// nested types and initializer blocks are signature-registered only;
+// their Java bodies degrade in P7 like every other @code leaf.
+
+std::string renderTJType(const TJTypeRef& type) {
+    std::string out;
+    if (type.name == "?" && !type.wildcardBound.empty() &&
+        !type.genericArgs.empty())
+        out = "? " + type.wildcardBound + " " +
+              renderTJType(type.genericArgs[0]);
+    else {
+        out = type.name;
+        if (!type.genericArgs.empty()) {
+            out += "<";
+            for (size_t i = 0; i < type.genericArgs.size(); ++i) {
+                if (i) out += ", ";
+                out += renderTJType(type.genericArgs[i]);
+            }
+            out += ">";
+        }
+    }
+    for (int i = 0; i < type.arrayDims; ++i) out += "[]";
+    return out;
+}
+
+// Map a Java type to the .t type name used for storage/calls.
+// Primitives and String keep their Java spelling (builtin scalars);
+// `#cls<X>`/`#ncls<X>` resolve to X; a class defined in this program
+// keeps its name; anything else (android.* / java.* / generics over
+// unknown types) is an opaque 对象 — the exact Java type stays in
+// the binding:code-member signature, nothing is hidden.
+std::string javaTypeToTName(TLoweringContext& ctx,
+                            const TJTypeRef& type) {
+    std::string base = type.name;
+    if (base.rfind("#cls<", 0) == 0 || base.rfind("#ncls<", 0) == 0) {
+        size_t open = base.find('<');
+        size_t close = base.rfind('>');
+        if (open != std::string::npos && close > open + 1)
+            base = base.substr(open + 1, close - open - 1);
+    }
+    std::string mapped;
+    Ty builtin;
+    if (base == "void")
+        mapped = "";
+    else if (isBuiltinScalar(base, builtin))
+        mapped = base;
+    else if (ctx.classes.count(base) ||
+             ctx.programClassNames.count(base))
+        mapped = base;
+    else
+        mapped = "对象";
+    if (!mapped.empty())
+        for (int i = 0; i < type.arrayDims; ++i) mapped += "[]";
+    return mapped;
+}
+
+bool javaHasModifier(const TJMemberDecl& member, const char* word) {
+    for (const std::string& m : member.modifiers)
+        if (m == word) return true;
+    return false;
+}
+
+std::string renderCodeMemberSignature(const TJMemberDecl& member) {
+    std::string out;
+    for (const std::string& ann : member.annotations)
+        out += "@" + ann + " ";
+    for (const std::string& mod : member.modifiers) out += mod + " ";
+    if (!member.genericParams.empty()) {
+        out += "<";
+        for (size_t i = 0; i < member.genericParams.size(); ++i) {
+            if (i) out += ", ";
+            out += member.genericParams[i];
+        }
+        out += "> ";
+    }
+    switch (member.kind) {
+    case TJMemberKind::Field: {
+        out += renderTJType(member.type) + " ";
+        for (size_t i = 0; i < member.declarators.size(); ++i) {
+            if (i) out += ", ";
+            out += member.declarators[i].name;
+            for (int d = 0; d < member.declarators[i].arrayDims; ++d)
+                out += "[]";
+            if (member.declarators[i].hasInit) out += " = <init>";
+        }
+        out += ";";
+        break;
+    }
+    case TJMemberKind::Method:
+    case TJMemberKind::Constructor: {
+        if (member.kind == TJMemberKind::Method)
+            out += renderTJType(member.type) + " ";
+        out += member.name + "(";
+        for (size_t i = 0; i < member.params.size(); ++i) {
+            if (i) out += ", ";
+            const TJParam& param = member.params[i];
+            if (param.isFinal) out += "final ";
+            out += renderTJType(param.type);
+            if (param.isVarArgs) out += "...";
+            if (!param.name.empty()) out += " " + param.name;
+        }
+        out += ")";
+        if (!member.throwsTypes.empty()) {
+            out += " throws ";
+            for (size_t i = 0; i < member.throwsTypes.size(); ++i) {
+                if (i) out += ", ";
+                out += member.throwsTypes[i];
+            }
+        }
+        out += member.hasBody ? " { <body> }" : ";";
+        break;
+    }
+    case TJMemberKind::NestedClass: {
+        out += member.nestedKind + " " + member.name;
+        if (!member.extendsType.empty())
+            out += " extends " + member.extendsType;
+        if (!member.implementsTypes.empty()) {
+            out += " implements ";
+            for (size_t i = 0; i < member.implementsTypes.size(); ++i) {
+                if (i) out += ", ";
+                out += member.implementsTypes[i];
+            }
+        }
+        out += " { " +
+               std::to_string(member.nestedMembers.size()) +
+               " members";
+        if (!member.enumConstants.empty())
+            out += ", " +
+                   std::to_string(member.enumConstants.size()) +
+                   " enum constants";
+        out += " }";
+        break;
+    }
+    case TJMemberKind::StaticInit:
+        out += "static { <body> }";
+        break;
+    case TJMemberKind::InstanceInit:
+        out += "{ <body> }";
+        break;
+    }
+    return out;
+}
+
+void injectCodeMember(TLoweringContext& ctx, TClassInfo* self,
+                      const std::string& registryName,
+                      const TJMemberDecl& member) {
+    ctx.binding("binding:code-member", registryName, member.name,
+                renderCodeMemberSignature(member), member.pos);
+    switch (member.kind) {
+    case TJMemberKind::Field: {
+        if (!self) break;
+        for (const TJVarDeclarator& decl : member.declarators) {
+            if (self->fields.count(decl.name)) {
+                ctx.note("@code field '" + decl.name + "' in '" +
+                         registryName +
+                         "' duplicates an existing field; the "
+                         "existing declaration wins (signature "
+                         "registered as binding:code-member)");
+                continue;
+            }
+            TFieldInfo info;
+            info.codeMember = true;
+            info.pos = decl.pos;
+            info.owner = registryName;
+            info.isStatic = javaHasModifier(member, "static");
+            info.isConst = javaHasModifier(member, "final") &&
+                           info.isStatic;
+            TJTypeRef fieldType = member.type;
+            fieldType.arrayDims += decl.arrayDims;
+            info.typeName = javaTypeToTName(ctx, fieldType);
+            if (info.isStatic)
+                info.globalName = "__aster_cn_static_field_" +
+                                  hexPart(registryName) + "_" +
+                                  hexPart(decl.name);
+            self->fields[decl.name] = info;
+            if (self->globalClass && info.isStatic)
+                ctx.globalMembers[decl.name].push_back(registryName);
+        }
+        break;
+    }
+    case TJMemberKind::Method: {
+        if (!self) break;
+        for (const TMethodInfo& existing : self->methods[member.name]) {
+            if (existing.paramTypeNames.size() == member.params.size() &&
+                !existing.codeMember) {
+                ctx.note("@code method '" + member.name + "' in '" +
+                         registryName +
+                         "' duplicates a .t method; the .t method "
+                         "wins (signature registered as "
+                         "binding:code-member)");
+                return;
+            }
+        }
+        TMethodInfo info;
+        info.codeMember = true;
+        info.name = member.name;
+        info.pos = member.pos;
+        info.owner = registryName;
+        info.isStatic = javaHasModifier(member, "static");
+        info.returnTypeName = javaTypeToTName(ctx, member.type);
+        std::vector<Ty> paramTys;
+        if (!info.isStatic) paramTys.push_back(Ty::Ptr);
+        for (const TJParam& param : member.params) {
+            std::string typeName = javaTypeToTName(ctx, param.type);
+            if (param.isVarArgs) typeName += "[]";
+            info.paramTypeNames.push_back(typeName);
+            paramTys.push_back(resolveTy(ctx, typeName, param.pos));
+        }
+        info.symbol =
+            "__aster_cn_t_code_" + std::to_string(ctx.nextCode++);
+        Ty ret = info.returnTypeName.empty()
+                     ? Ty::Void
+                     : resolveTy(ctx, info.returnTypeName, member.pos);
+        ensureExternal(ctx, info.symbol, paramTys, ret,
+                       "code-member " + registryName + "." +
+                           member.name);
+        self->methods[member.name].push_back(info);
+        if (self->globalClass && info.isStatic)
+            ctx.globalMembers[member.name].push_back(registryName);
+        break;
+    }
+    case TJMemberKind::NestedClass: {
+        // Nested members register under Outer.Inner; they do not
+        // pollute the outer class model.
+        std::string nestedOwner = registryName + "." + member.name;
+        for (const TJMemberDecl& nested : member.nestedMembers)
+            injectCodeMember(ctx, nullptr, nestedOwner, nested);
+        break;
+    }
+    case TJMemberKind::Constructor:
+    case TJMemberKind::StaticInit:
+    case TJMemberKind::InstanceInit:
+        break; // signature registered above; body is P7 @code
+    }
+}
+
+// Collect Member statements anywhere inside a Java statement tree
+// (statement-level @code can hold a local class, an anonymous-class
+// field, ...). Used to register binding:code-member records so no
+// member fragment is silently dropped on the statement path either.
+void collectCodeMembers(const TJStmtPtr& stmt,
+                        std::vector<const TJMemberDecl*>& out) {
+    if (!stmt) return;
+    if (stmt->kind == TJStmtKind::Member) {
+        out.push_back(&stmt->member);
+        return;
+    }
+    for (const TJStmtPtr& inner : stmt->stmts)
+        collectCodeMembers(inner, out);
+    collectCodeMembers(stmt->thenBranch, out);
+    for (const auto& branch : stmt->elseIfs)
+        collectCodeMembers(branch.second, out);
+    collectCodeMembers(stmt->elseBranch, out);
+    collectCodeMembers(stmt->body, out);
+    collectCodeMembers(stmt->tryBody, out);
+    for (const TJCatch& c : stmt->catches)
+        collectCodeMembers(c.body, out);
+    collectCodeMembers(stmt->finallyBody, out);
+    for (const TJSwitchCase& group : stmt->switchCases)
+        for (const TJStmtPtr& inner : group.stmts)
+            collectCodeMembers(inner, out);
+}
+
 void registerClass(TLoweringContext& ctx, const TClassDecl& cls,
                    const std::string& registryName,
                    const std::map<std::string, std::string>& subst,
@@ -731,9 +1018,12 @@ const TMethodInfo* findMethod(TLoweringContext& ctx,
             for (const auto& m : it->second) {
                 size_t params = m.paramTypeNames.size();
                 size_t required = 0;
-                if (m.decl)
+                if (m.decl) {
                     for (const auto& p : m.decl->params)
                         if (!p.hasDefault) ++required;
+                } else if (m.codeMember) {
+                    required = params;
+                }
                 if (arity >= required && arity <= params) {
                     if (ownerOut) *ownerOut = cur;
                     return &m;
@@ -1251,13 +1541,14 @@ E callMethod(TLoweringContext& ctx, const TMethodInfo& method,
     std::vector<E> values = lowerCallArgs(ctx, method, args, pos);
     if (method.isStatic) {
         E call = mkCall(method.symbol, pos);
-        call->sourceName = method.decl ? method.decl->name : "";
+        call->sourceName = method.decl ? method.decl->name : method.name;
         call->args = std::move(values);
         return call;
     }
     auto owner = ctx.classes.find(method.owner);
     const bool canVirtual =
-        !direct && !method.isOperator && receiverExpr &&
+        !direct && !method.isOperator && !method.codeMember &&
+        receiverExpr &&
         receiverExpr->kind != TExprKind::Super && owner != ctx.classes.end() &&
         owner->second.vtableSid >= 0 && !owner->second.isProxy;
     if (canVirtual) {
@@ -1273,7 +1564,8 @@ E callMethod(TLoweringContext& ctx, const TMethodInfo& method,
             E slot = mkExpr(Expr::Field, pos);
             slot->a = std::move(table);
             slot->name = "__aster_cn_slot_" +
-                         hexPart(method.decl ? method.decl->name : "");
+                         hexPart(method.decl ? method.decl->name
+                                             : method.name);
             E call = mkExpr(Expr::FieldCall, pos);
             call->a = std::move(slot);
             E receiver = lowerExpr(ctx, receiverExpr);
@@ -1284,7 +1576,7 @@ E callMethod(TLoweringContext& ctx, const TMethodInfo& method,
         }
     }
     E call = mkCall(method.symbol, pos);
-    call->sourceName = method.decl ? method.decl->name : "";
+    call->sourceName = method.decl ? method.decl->name : method.name;
     if (receiverExpr) {
         E receiver = lowerExpr(ctx, receiverExpr);
         std::string receiverType = typeOfExpr(ctx, receiverExpr);
@@ -1293,6 +1585,16 @@ E callMethod(TLoweringContext& ctx, const TMethodInfo& method,
             receiver = mkCast(std::move(receiver),
                               Ty::ptrTo(owner->second.sid), pos);
         call->args.push_back(std::move(receiver));
+    } else if (ctx.frame.isStatic) {
+        // Bare instance call from a static context (the @静态 `=`
+        // conversion in 结绳_Properties.t calls 从文件加载): no
+        // 本对象 exists. Pass a null receiver as the placeholder
+        // and record it, instead of emitting an unknown variable.
+        ctx.note("bare instance call '" +
+                 (method.decl ? method.decl->name : method.name) +
+                 "' from static context in '" + ctx.frame.className +
+                 "'; null receiver placeholder");
+        call->args.push_back(mkCast(mkNum(0, pos), Ty::Ptr, pos));
     } else {
         // Bare instance call inside a method: receiver is 本对象.
         E self = mkVar("__aster_cn_this", pos);
@@ -1865,6 +2167,27 @@ E lowerExpr(TLoweringContext& ctx, const TExprPtr& e,
             return callMethod(ctx, copy, e->object, {arg}, e->pos, true);
         }
         E index = mkExpr(Expr::Index, e->pos);
+        // Indexing an opaque/unknown-typed value (element type not
+        // knowable in this program, e.g. 子文件数组 from a later-batch
+        // 文件 class in 结绳_文件操作.t): cast to a pointer-to-element
+        // so the classic AST stays well-typed; the unresolved type
+        // already carries its TD-F-301 note.
+        Ty objBuiltin;
+        const bool opaqueObj =
+            !isArrayTypeName(objType) &&
+            !isStringTypeName(baseTypeName(objType)) &&
+            (objType == "对象" || objType.empty() ||
+             (!isBuiltinScalar(baseTypeName(objType), objBuiltin) &&
+              !ctx.classes.count(baseTypeName(objType))));
+        if (opaqueObj) {
+            std::string elem = expectedType.empty() ? "对象"
+                                                    : expectedType;
+            index->a = mkCast(lowerExpr(ctx, e->object),
+                              tyPtrToElem(resolveTy(ctx, elem, e->pos)),
+                              e->pos);
+            index->b = lowerExpr(ctx, e->index, "整数");
+            return index;
+        }
         if (e->object && e->object->kind == TExprKind::Name &&
             ctx.frame.arrayLocals.count(e->object->name)) {
             index->name = e->object->name;
@@ -2115,13 +2438,21 @@ std::vector<Stmt> lowerVarDecl(TLoweringContext& ctx, const TFieldDecl& field,
         std::string elem = renderTypeName(
             TTypeRef{field.type.name, field.type.genericArgs, {}, false,
                      field.type.pos});
-        int64_t count = 0;
+        // Literal size, or a runtime size expression
+        // (`变量 像素数据组: 整数[宽度*高度]` in 图像/安卓_图像类.t,
+        // P6 third segment): the heap allocation takes either.
+        E countExpr;
         if (field.type.arrayDims[0].size &&
             field.type.arrayDims[0].size->kind == TExprKind::Literal) {
             bool ok = false;
-            count = parseIntLiteral(*field.type.arrayDims[0].size, ok);
+            int64_t count =
+                parseIntLiteral(*field.type.arrayDims[0].size, ok);
             if (!ok || count <= 0)
                 fail(pos, "array size must be a positive constant");
+            countExpr = mkNum(static_cast<uint64_t>(count), pos);
+        } else if (field.type.arrayDims[0].size) {
+            countExpr = lowerExpr(ctx, field.type.arrayDims[0].size,
+                                  "整数");
         } else {
             fail(pos, "array size must be a constant (S-01)");
         }
@@ -2136,8 +2467,7 @@ std::vector<Stmt> lowerVarDecl(TLoweringContext& ctx, const TFieldDecl& field,
         let.ty = tyPtrToElem(elemTy);
         let.isPtr = true;
         E alloc = mkCall("__aster_cn_t_alloc_array", pos);
-        alloc->args.push_back(
-            mkNum(static_cast<uint64_t>(count), pos));
+        alloc->args.push_back(std::move(countExpr));
         alloc->args.push_back(mkNum(tySize(elemTy), pos));
         let.expr = mkCast(std::move(alloc), tyPtrToElem(elemTy), pos);
         out.push_back(std::move(let));
@@ -2374,6 +2704,16 @@ std::vector<Stmt> lowerCodeStmt(TLoweringContext& ctx, const TStmt& stmt) {
     ctx.binding("binding:code", ctx.frame.className, ctx.frame.methodName,
                 stmt.javaRawText, stmt.pos);
     ++ctx.result.codeBlockCount;
+    // Member fragments inside a statement-level @code block (local
+    // class, ...) register their signatures too; the placeholder
+    // call below covers the block body until P7.
+    for (const TJStmtPtr& java : stmt.javaStmts) {
+        std::vector<const TJMemberDecl*> members;
+        collectCodeMembers(java, members);
+        for (const TJMemberDecl* member : members)
+            injectCodeMember(ctx, nullptr, ctx.frame.className,
+                             *member);
+    }
     bool javaReturns = false;
     for (const auto& java : stmt.javaStmts)
         if (java && java->kind == TJStmtKind::Return) javaReturns = true;
@@ -3005,12 +3345,19 @@ void registerClass(TLoweringContext& ctx, const TClassDecl& cls,
                 {registryName, member.eventBlock.eventName, symbol});
             break;
         }
-        case TMemberKind::CodeBlock:
+        case TMemberKind::CodeBlock: {
             checkAnnotations(ctx, member.annotations, registryName, "");
             ctx.binding("binding:code", registryName, member.javaMarker,
                         member.javaRawText, member.pos);
             ++ctx.result.codeBlockCount;
+            // P6 third segment: member fragments enter the class
+            // model (fields/methods) + binding:code-member records.
+            for (const TJStmtPtr& java : member.javaStmts)
+                if (java && java->kind == TJStmtKind::Member)
+                    injectCodeMember(ctx, &self, registryName,
+                                     java->member);
             break;
+        }
         }
     }
     // AN-6: @属性需求 targets must name a property writer taking a
@@ -4513,7 +4860,9 @@ std::vector<std::pair<std::string, TMethodInfo>> effectiveMethods(
         if (cls == ctx.classes.end()) continue;
         for (const auto& entry : cls->second.methods) {
             for (const auto& method : entry.second) {
-                if (method.isStatic || method.isOperator) continue;
+                if (method.isStatic || method.isOperator ||
+                    method.codeMember)
+                    continue;
                 auto existing = slotIndex.find(entry.first);
                 if (existing == slotIndex.end()) {
                     slotIndex[entry.first] = slots.size();
@@ -4544,7 +4893,8 @@ void lowerStaticGlobals(TLoweringContext& ctx, const TClassInfo& cls) {
             typeName = typeOfExpr(ctx, field.decl->init);
             ctx.frame = saved;
         }
-        global.ty = resolveTy(ctx, typeName, field.decl->pos);
+        global.ty = resolveTy(ctx, typeName,
+                              field.decl ? field.decl->pos : field.pos);
         global.align = tyAlign(global.ty);
         global.isBool = global.ty == Ty::Bool;
         if (field.decl && field.decl->hasInit && field.decl->init) {
@@ -4577,14 +4927,15 @@ void lowerStaticGlobals(TLoweringContext& ctx, const TClassInfo& cls) {
                 ctx.frame.locals["__aster_cn_this"] = cls.name;
                 std::string srcType = typeOfExpr(ctx, init);
                 E value = lowerExpr(ctx, init, typeName);
-                global.initExpr = convertValue(ctx, std::move(value),
-                                               srcType, typeName,
-                                               field.decl->pos);
+                global.initExpr = convertValue(
+                    ctx, std::move(value), srcType, typeName,
+                    field.decl ? field.decl->pos : field.pos);
                 global.runtimeInit = true;
                 ctx.frame = saved;
             }
         } else if (isStringTypeName(baseTypeName(typeName))) {
-            E value = mkExpr(Expr::String, field.decl->pos);
+            E value = mkExpr(Expr::String,
+                             field.decl ? field.decl->pos : field.pos);
             value->name = internString(ctx, "");
             value->isStringValue = true;
             global.initExpr = std::move(value);
@@ -4644,15 +4995,36 @@ void lowerClassInternal(TLoweringContext& ctx, const std::string& owner) {
         for (const auto& entry : cls.fields) {
             const TFieldInfo& field = entry.second;
             if (field.isStatic) continue;
-            if (!fieldNames.insert(entry.first).second)
-                fail(field.decl->pos, "duplicate field '" + entry.first +
-                                          "' in class '" + owner + "'");
+            if (!fieldNames.insert(entry.first).second) {
+                // Java field hiding: an @code field may shadow a
+                // base-class field of the same name (WiFi管理器.
+                // context over 窗口组件.context), and a .t field may
+                // shadow a base @code field. One storage slot is
+                // shared until P7 gives the Java field its own;
+                // recorded, not silent. .t-over-.t stays an error.
+                const TFieldInfo* baseField =
+                    cls.baseName.empty()
+                        ? nullptr
+                        : findField(ctx, cls.baseName, entry.first);
+                if (field.codeMember ||
+                    (baseField && baseField->codeMember)) {
+                    ctx.note("field '" + entry.first + "' in '" +
+                             owner +
+                             "' hides a base-class field; one "
+                             "storage slot shared until P7 @code "
+                             "degradation");
+                    continue;
+                }
+                fail(field.decl ? field.decl->pos : field.pos,
+                     "duplicate field '" + entry.first +
+                         "' in class '" + owner + "'");
+            }
             StructField native{};
             native.name = entry.first;
             native.cnVisibility = field.hidden ? 1 : 0; // AN-4
             native.cnOwnerClassId = cls.sid;
             native.cnSourceFile = ctx.program ? ctx.program->sourceFile : "";
-            if (field.decl->hasType &&
+            if (field.decl && field.decl->hasType &&
                 !field.decl->type.arrayDims.empty() &&
                 field.decl->type.arrayDims[0].hasSize &&
                 field.decl->type.arrayDims[0].size &&
@@ -4669,7 +5041,9 @@ void lowerClassInternal(TLoweringContext& ctx, const std::string& owner) {
                 native.len = static_cast<uint32_t>(count);
                 native.dims = {native.len};
             } else {
-                native.ty = resolveTy(ctx, field.typeName, field.decl->pos);
+                native.ty = resolveTy(ctx, field.typeName,
+                                      field.decl ? field.decl->pos
+                                                 : field.pos);
             }
             native.isString = native.ty.isString;
             definition.fields.push_back(std::move(native));
@@ -4703,11 +5077,15 @@ void lowerClassInternal(TLoweringContext& ctx, const std::string& owner) {
                     : slot.second.returnTypeName.empty()
                           ? Ty::Void
                           : resolveTy(ctx, slot.second.returnTypeName,
-                                      slot.second.decl->pos);
+                                      slot.second.decl
+                                          ? slot.second.decl->pos
+                                          : slot.second.pos);
             field.funcSig.params.push_back(Ty::Ptr);
             for (const auto& paramType : slot.second.paramTypeNames)
                 field.funcSig.params.push_back(
-                    resolveTy(ctx, paramType, slot.second.decl->pos));
+                    resolveTy(ctx, paramType,
+                              slot.second.decl ? slot.second.decl->pos
+                                               : slot.second.pos));
             table.fields.push_back(std::move(field));
         }
         int tableSid = static_cast<int>(g_structs.size());
@@ -4752,7 +5130,9 @@ void lowerClassInternal(TLoweringContext& ctx, const std::string& owner) {
                                           : resolveTy(
                                                 ctx,
                                                 slot.second.returnTypeName,
-                                                slot.second.decl->pos);
+                                                slot.second.decl
+                                          ? slot.second.decl->pos
+                                          : slot.second.pos);
                 thunk.returnPtr = thunk.retType.k == Ty::Ptr;
                 thunk.returnBool = thunk.retType == Ty::Bool;
                 addParam(thunk, "__aster_cn_vtable_object", Ty::Ptr);
@@ -4771,7 +5151,9 @@ void lowerClassInternal(TLoweringContext& ctx, const std::string& owner) {
                         "__aster_cn_vtable_arg_" + std::to_string(i);
                     addParam(thunk, argName,
                              resolveTy(ctx, slot.second.paramTypeNames[i],
-                                       slot.second.decl->pos));
+                                       slot.second.decl
+                                           ? slot.second.decl->pos
+                                           : slot.second.pos));
                     call->args.push_back(mkVar(argName, cls.decl->pos));
                 }
                 if (thunk.retType == Ty::Void) {
@@ -5282,22 +5664,29 @@ void lowerConstructorInternal(TLoweringContext& ctx,
     for (const auto& entry : cls.fields) {
         const TFieldInfo& field = entry.second;
         if (field.isStatic) continue;
-        if (field.decl->hasType && !field.decl->type.arrayDims.empty() &&
+        const TNodePos fieldPos =
+            field.decl ? field.decl->pos : field.pos;
+        if (field.decl && field.decl->hasType &&
+            !field.decl->type.arrayDims.empty() &&
             field.decl->type.arrayDims[0].hasSize)
             continue; // fixed array field: arena zero-fill is the default
-        Stmt store = mkStmt(Stmt::FieldAssign, field.decl->pos);
-        E access = mkExpr(Expr::Field, field.decl->pos);
-        access->a = mkVar("__aster_cn_init_object", field.decl->pos);
+        Stmt store = mkStmt(Stmt::FieldAssign, fieldPos);
+        E access = mkExpr(Expr::Field, fieldPos);
+        access->a = mkVar("__aster_cn_init_object", fieldPos);
         access->name = entry.first;
         store.idx = std::move(access);
-        if (field.decl->hasInit && field.decl->init) {
+        if (field.decl && field.decl->hasInit && field.decl->init) {
             std::string srcType = typeOfExpr(ctx, field.decl->init);
             E value = lowerExpr(ctx, field.decl->init, field.typeName);
             store.expr = convertValue(ctx, std::move(value), srcType,
-                                      field.typeName, field.decl->pos);
+                                      field.typeName, fieldPos);
         } else {
-            const bool nullable =
-                field.decl->hasType && field.decl->type.nullable;
+            // @code field fragments (decl null) take the zero
+            // default; their Java initializer is placeholder
+            // registration until P7, never silently executed.
+            const bool nullable = field.codeMember ||
+                                  (field.decl && field.decl->hasType &&
+                                   field.decl->type.nullable);
             auto fieldCls = ctx.classes.find(baseTypeName(field.typeName));
             if (!nullable && fieldCls != ctx.classes.end() &&
                 !fieldCls->second.isProxy &&
@@ -5307,11 +5696,10 @@ void lowerConstructorInternal(TLoweringContext& ctx,
                 fieldCls->second.ctorNeeded = true;
                 store.expr = mkCall("__aster_cn_new_class_" +
                                         hexPart(fieldCls->second.name),
-                                    field.decl->pos);
+                                    fieldPos);
                 store.expr->sourceName = field.typeName;
             } else {
-                store.expr = defaultValue(ctx, field.typeName,
-                                          field.decl->pos);
+                store.expr = defaultValue(ctx, field.typeName, fieldPos);
             }
         }
         init.body.push_back(std::move(store));

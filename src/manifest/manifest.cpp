@@ -53,16 +53,33 @@ std::string recordWhere(const Record& r) {
     return where;
 }
 
+// Mount values: the three decided forms (manifest / application /
+// activity / queries) plus the 结绳语法 documented 节点 values
+// (P6 third segment, 组件/安卓_浏览框组件.t): "default" and
+// "application" mount a component fragment inside <application>,
+// "application.property" sets attributes on <application>,
+// "component.property" sets attributes on component elements
+// (activity/service/receiver/provider), "component.child" mounts
+// child nodes inside component elements.
 bool isValidMount(const std::string& mount) {
     return mount == "manifest" || mount == "application" ||
-           mount == "activity" || mount == "queries";
+           mount == "activity" || mount == "queries" ||
+           mount == "default" || mount == "application.property" ||
+           mount == "component.property" ||
+           mount == "component.child";
+}
+
+bool isPropertyMount(const std::string& mount) {
+    return mount == "application.property" ||
+           mount == "component.property";
 }
 
 void checkMount(const std::string& mount, const std::string& where) {
     if (!isValidMount(mount))
         throw Error(where + ": illegal @附加清单 mount '" + mount +
-                    "' (expected manifest, application, activity or "
-                    "queries)");
+                    "' (expected manifest, application, activity, "
+                    "queries, default, application.property, "
+                    "component.property or component.child)");
 }
 
 // Split one @附加清单 record value into fragment content and mount.
@@ -181,6 +198,21 @@ bool isValidPermissionName(const std::string& name) {
 Node parseFragment(const std::string& content, const std::string& mount) {
     checkMount(mount, "manifest fragment");
     std::string text = trim(content);
+    if (isPropertyMount(mount)) {
+        // Attribute-list fragment, e.g.
+        // `android:configChanges="orientation|screenSize"`. Parse it
+        // wrapped in a synthetic element; the attributes are what
+        // the caller applies to the target element.
+        if (text.empty())
+            throw Error("manifest fragment for mount '" + mount +
+                        "' is empty (expected attributes such as "
+                        "android:configChanges=\"...\")");
+        if (text[0] == '<')
+            return xml::parse(text, "manifest fragment (mount " +
+                                        mount + ")");
+        return xml::parse("<fragment " + text + " />",
+                          "manifest fragment (mount " + mount + ")");
+    }
     if (text.empty() || text[0] != '<')
         throw Error(
             "manifest fragment for mount '" + mount +
@@ -416,13 +448,51 @@ std::vector<uint8_t> generateAxml(const Decl& decl) {
     // placed after the components are known.
     std::vector<Node> applicationFragments;
     std::vector<Node> manifestFragments;
+    // component.property attributes, applied to the main activity
+    // and every declared component below.
+    std::vector<std::pair<std::string, std::string>> componentProps;
+    std::map<std::string, std::string> seenComponentProps;
+    std::map<std::string, std::string> seenApplicationProps;
     for (const Fragment& f : decl.fragments) {
         std::string where = "manifest fragment";
         if (!f.owner.empty()) where += " from " + f.owner;
         if (f.line) where += " (line " + std::to_string(f.line) + ")";
         checkMount(f.mount, where);
         Node node = parseFragment(f.content, f.mount);
-        if (f.mount == "activity") {
+        if (f.mount == "application.property") {
+            for (const auto& kv : node.attributes) {
+                if (kv.first == "xmlns" ||
+                    startsWith(kv.first, "xmlns:"))
+                    continue;
+                auto seen = seenApplicationProps.find(kv.first);
+                if (seen != seenApplicationProps.end() &&
+                    seen->second != kv.second)
+                    throw Error(where + ": conflicting <application> "
+                                        "attribute " +
+                                kv.first + "='" + kv.second +
+                                "' (already '" + seen->second + "')");
+                seenApplicationProps[kv.first] = kv.second;
+                setAttribute(application, kv.first, kv.second);
+            }
+        } else if (f.mount == "component.property") {
+            for (const auto& kv : node.attributes) {
+                if (kv.first == "xmlns" ||
+                    startsWith(kv.first, "xmlns:"))
+                    continue;
+                auto seen = seenComponentProps.find(kv.first);
+                if (seen != seenComponentProps.end() &&
+                    seen->second != kv.second)
+                    throw Error(where + ": conflicting component "
+                                        "attribute " +
+                                kv.first + "='" + kv.second +
+                                "' (already '" + seen->second + "')");
+                if (seen == seenComponentProps.end()) {
+                    seenComponentProps[kv.first] = kv.second;
+                    componentProps.push_back(kv);
+                }
+            }
+        } else if (f.mount == "activity" ||
+                   f.mount == "component.child") {
             if (isComponentTag(node.name) || node.name == "application" ||
                 node.name == "manifest" ||
                 startsWith(node.name, "uses-"))
@@ -436,7 +506,7 @@ std::vector<uint8_t> generateAxml(const Decl& decl) {
             } else {
                 queries.children.push_back(node);
             }
-        } else if (f.mount == "application") {
+        } else if (f.mount == "application" || f.mount == "default") {
             if (node.name == "application" || node.name == "manifest" ||
                 node.name == "queries" || startsWith(node.name, "uses-"))
                 throw Error(where + ": <" + node.name +
@@ -478,8 +548,12 @@ std::vector<uint8_t> generateAxml(const Decl& decl) {
         }
     }
 
+    for (const auto& kv : componentProps)
+        setAttribute(mainActivity, kv.first, kv.second);
     application.children.push_back(mainActivity);
     for (Node component : decl.components) {
+        for (const auto& kv : componentProps)
+            setAttribute(component, kv.first, kv.second);
         if (!isComponentTag(component.name))
             throw Error("manifest: Decl component <" + component.name +
                         "> is not an activity/service/receiver/provider");
@@ -487,9 +561,12 @@ std::vector<uint8_t> generateAxml(const Decl& decl) {
         application.children.push_back(component);
     }
     for (Node& fragment : applicationFragments) {
-        if (isComponentTag(fragment.name))
+        if (isComponentTag(fragment.name)) {
+            for (const auto& kv : componentProps)
+                setAttribute(fragment, kv.first, kv.second);
             prepareComponent(fragment, decl.packageName,
                              "manifest fragment");
+        }
         application.children.push_back(fragment);
     }
     prepareComponentsUnder(application, decl.packageName, "manifest");
