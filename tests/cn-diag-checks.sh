@@ -8,10 +8,10 @@ trap 'rm -rf "$TMP"' EXIT HUP INT TERM
 
 cxx=${CXX:-c++}
 "$cxx" -std=c++17 -Wall -Wextra -Wpedantic -Werror \
-    "$ROOT/src/cn_parse_main.cpp" "$ROOT/src/cn_parser.cpp" "$ROOT/src/cn_lexer.cpp" \
+    "$ROOT/src/cn_parse_main.cpp" "$ROOT/src/parser/cn_parser.cpp" "$ROOT/src/lexer/cn_lexer.cpp" \
     -o "$TMP/aster-cn-parse"
 "$cxx" -std=c++17 -Wall -Wextra -Wpedantic -Werror \
-    "$ROOT/src/cn_lex_main.cpp" "$ROOT/src/cn_lexer.cpp" \
+    "$ROOT/src/cn_lex_main.cpp" "$ROOT/src/lexer/cn_lexer.cpp" \
     -o "$TMP/aster-cn-lex"
 
 cat > "$TMP/block-zh.ast" <<'SRC'

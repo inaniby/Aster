@@ -251,7 +251,7 @@ command -v llvm-dwarfdump >/dev/null 2>&1 && export ASTER_HAVE_LLVM_DWARFDUMP=1
 # 2. Strict build — once
 # ---------------------------------------------------------------------------
 printf '\n=== Building aster (strict: -Wall -Wextra -pedantic -Werror) ===\n'
-SOURCE_HASH=$(sha256sum src/aster.cpp src/cn_parser.cpp src/cn_parser.hpp src/cn_lexer.cpp src/cn_lexer.hpp src/cn_keywords.def src/cn_formatter.cpp src/cn_formatter.hpp src/cn_diagnostics.hpp | sha256sum | awk '{print $1}')
+SOURCE_HASH=$(sha256sum src/aster.cpp src/parser/cn_parser.cpp src/cn_parser.hpp src/lexer/cn_lexer.cpp src/lexer/cn_lexer.hpp src/lexer/cn_keywords.def src/parser/cn_formatter.cpp src/parser/cn_formatter.hpp src/cn_diagnostics.hpp | sha256sum | awk '{print $1}')
 STAMP="$OUT/aster.sha256"
 ASTER_BIN=${ASTER_BIN:-$OUT/aster}
 case "$ASTER_BIN" in

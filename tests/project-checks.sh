@@ -89,7 +89,7 @@ printf '  %-40s %s\n' 'source and dependency edits recompile the right objects' 
 printf '%s\n' '[5/19] editing an @embed asset recompiles the embedding object'
 # SKIP (unsupported bilingual feature): the bilingual parser has no `@embed`
 # support -- it rejects `@embed("...")` with A-011, and `grep -i embed
-# src/cn_parser.cpp` finds nothing. This test cannot be dialect-rewritten; it
+# src/parser/cn_parser.cpp` finds nothing. This test cannot be dialect-rewritten; it
 # needs `@embed` implemented for bilingual sources (compiler feature, out of
 # scope for the per-source caching rework). Skipped, not passed.
 printf '  SKIP: [5/19] @embed is not supported by the bilingual parser -- skipped, not passed\n'

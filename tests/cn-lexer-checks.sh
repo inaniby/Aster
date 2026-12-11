@@ -4,7 +4,7 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT HUP INT TERM
 ${CXX:-c++} -std=c++17 -Wall -Wextra -Wpedantic -Werror \
-    "$ROOT/src/cn_lex_main.cpp" "$ROOT/src/cn_lexer.cpp" -o "$TMP/aster-cn-lex"
+    "$ROOT/src/cn_lex_main.cpp" "$ROOT/src/lexer/cn_lexer.cpp" -o "$TMP/aster-cn-lex"
 
 printf '%s\n' '[1/6] Chinese identifiers, longest keywords, and code-point columns'
 cat > "$TMP/zh.ast" <<'SRC'

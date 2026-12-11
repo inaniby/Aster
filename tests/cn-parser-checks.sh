@@ -4,7 +4,7 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT HUP INT TERM
 c++ -std=c++17 -Wall -Wextra -Wpedantic -Werror \
-    "$ROOT/src/cn_parse_main.cpp" "$ROOT/src/cn_parser.cpp" "$ROOT/src/cn_lexer.cpp" \
+    "$ROOT/src/cn_parse_main.cpp" "$ROOT/src/parser/cn_parser.cpp" "$ROOT/src/lexer/cn_lexer.cpp" \
     -o "$TMP/aster-cn-parse"
 
 cat > "$TMP/counter-zh.ast" <<'SRC'

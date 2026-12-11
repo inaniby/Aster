@@ -95,7 +95,7 @@ fi
 printf '  %-44s %s\n' 'test binary md5' "$(md5sum "$ASTER_BIN" | cut -d' ' -f1)"
 printf '  %-44s %s\n' 'cold binary md5' "$(md5sum "$COLD_BIN" | cut -d' ' -f1)"
 for needle in 'collectLayoutNodeNames' 'event.layoutName' 'nodesByLayoutAndName.find(event.layoutName'; do
-    grep -qF -- "$needle" src/aster.cpp src/cn_parser.cpp || fail "source guard missing: $needle"
+    grep -qF -- "$needle" src/aster.cpp src/parser/cn_parser.cpp || fail "source guard missing: $needle"
 done
 ok 'source guards (affiliation: parser helper + merge rewrite + lowering lookup)'
 
