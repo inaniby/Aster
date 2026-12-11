@@ -2,6 +2,7 @@
 // P1: moved verbatim out of src/aster.cpp (no semantic change).
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <map>
 #include <set>
@@ -12,7 +13,31 @@
 #include "cn_diagnostics.hpp"
 #include "cn_lexer.hpp"
 
+// v0.23.13-dev: one definition of the version string. The usage banner used
+// to carry its own copy and drifted (it still said 0.23.12-dev while the
+// binary was 0.23.13-dev), so both places now expand this macro and cannot
+// disagree. P1: moved here from src/aster.cpp so packaging.cpp can use it.
+#define ASTER_VERSION_STRING "0.23.82-dev"
+
 namespace aster {
+
+// The compiler version string, shared by the usage banner, the build cache
+// key and the APK manifest. P1: moved here from the anonymous namespace in
+// src/aster.cpp (packaging.cpp needs it too).
+inline constexpr const char* kVersion = ASTER_VERSION_STRING;
+
+// Milliseconds since a steady-clock mark (build --verbose timings).
+// P1: moved here from src/aster.cpp (buildApk and the CLI both use it).
+inline long long msSince(std::chrono::steady_clock::time_point t0){
+    return (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now()-t0).count();
+}
+// Microseconds since a steady-clock mark (Phase 3 completion timings:
+// the whole lookup is sub-millisecond, so ms resolution reads 0).
+inline long long usSince(std::chrono::steady_clock::time_point t0){
+    return (long long)std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now()-t0).count();
+}
 
 
 

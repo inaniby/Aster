@@ -1,0 +1,162 @@
+// APK packaging: declarations for src/packaging/packaging.cpp (P1: moved
+// verbatim out of src/aster.cpp, no semantic change). Only the names other
+// translation units use are declared here; SHA-256, the bignum, DER/PEM,
+// PNG, resources.arsc, AXML, ZIP and the v1/v2/v3 signing internals stay
+// inside packaging.cpp.
+#pragma once
+
+#include <cstdint>
+#include <iosfwd>
+#include <map>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace aster {
+
+// The `aster` usage banner (also the `-h`/`--help` text of every command).
+extern const char* kUsage;
+
+// v0.23.77-dev: the content hash the build cache and `aster deps` are keyed on.
+// Declared here because both the parser (inside the anonymous namespace) and
+// main() use it; defined in packaging.cpp next to SHA256.
+std::string sha256Hex(const uint8_t* p, size_t n);
+std::string sha256Hex(const std::string& s);
+std::string sha256Hex(const std::vector<uint8_t>& v);
+
+// Small file helpers shared by the packager, the project cache and the CLI.
+bool fileExists(const std::string& p);
+bool dirExists(const std::string& p);
+std::string parentDir(const std::string& p);
+void writeFileAtomic(const std::string& path, const std::string& data, bool durable = true);
+std::string mkTempPath(const std::string& dir, const std::string& prefix);
+
+// Project-file and cache helpers.
+std::string trimWs(const std::string& s);
+std::string sanitizeFileName(const std::string& n);
+std::string normalizeProjPath(const std::string& p);
+bool makeDirs(const std::string& path);
+bool haveProgram(const std::string& name);
+
+struct ProjectSpec {
+    std::string kind="exe";          // exe | apk
+    std::string name, package, abi="arm64-v8a", label;
+    int versionCode=1;               // apk only; 1..2100000000 like build-apk
+    std::string versionName="1.0";   // apk only
+    int minSdk=21, targetSdk=30;
+    uint64_t pageSize=0;             // 0 = use the command line / default
+    std::string signMode="debug";    // debug | release
+    std::string keystore, cert;      // release signing material
+    std::string icon;                // apk only; path to a PNG launcher icon, relative to the project dir; empty = built-in
+    int keyBits=2048;                // size of a generated debug key
+    std::vector<std::string> capabilities;  // `capability <name>` lines: notify | wifi-scan | tts | webview
+    std::vector<std::string> sources;
+    std::vector<std::string> tests;  // `test <path>` lines
+    // [package] section: (package name, expected version) pairs, e.g.
+    // `standard = "0.23.82-dev"`. Empty when the project declares no package.
+    std::vector<std::pair<std::string, std::string>> packages;
+};
+
+ProjectSpec parseProjectFile(const std::string& path);
+
+bool readProjectCacheMetaForReuse(const std::string& metaPath, const std::string& objPath,
+                                  const std::string& flags, const std::string& sp,
+                                  const std::string& srcHash, std::string* objHashOut = nullptr,
+                                  const std::set<std::string>* declSkipDepFiles = nullptr);
+std::string projectCacheMetaText(const std::string& flags, const std::string& sp,
+                                 const std::string& srcHash, const std::string& objHash,
+                                 const std::map<std::string, std::string>& deps);
+
+struct ApkFastPathInputs {
+    // Link inputs, in aster.proj order: (source path, sha256 of the .o).
+    // The hashes come out of the per-TU reuse check / fresh compile, never
+    // from a second read of the objects.
+    std::vector<std::pair<std::string, std::string>> objects;
+    // The packaged library itself (build-apk only). Empty for `aster
+    // build`, where the .o list + link flags determine the .so.
+    std::string soSha256;
+    bool gcSections = true;
+    bool stripSymtab = true;
+    uint64_t pageSize = 4096;
+    std::vector<std::string> gcKeep;  // link order
+    std::string signMode;             // "debug" | "release"
+    std::string certSha256;           // sha256 of the signing certificate (DER)
+    std::string packageName, libname, abi, label, versionName;
+    int versionCode = 1, minSdk = 21, targetSdk = 30;
+    bool debuggable = false, labelAsReference = false;
+    std::vector<std::pair<std::string, std::string>> extraStrings;  // build-apk --string k=v
+    std::string iconSha256;  // "" when no icon
+    bool hasIcon = false;
+    // v0.23.82-dev: the resolved capability declarations (first-seen order,
+    // deduped). The capability names themselves are not fingerprinted: the
+    // resolution is deterministic for a given compiler version, and the
+    // compiler version is already an input, so the declarations are the
+    // canonical form.
+    std::vector<std::string> manifestPermissions;
+    std::vector<std::string> manifestQueryIntents;
+};
+
+std::string apkFastPathCanonicalText(const ApkFastPathInputs& in);
+std::string apkFastPathFingerprint(const ApkFastPathInputs& in);
+bool apkFastPathInputsReady(const ApkFastPathInputs& in);
+bool apkFastPathCertSha256(const std::string& certPath, std::string& out);
+bool apkFastPathHit(const std::string& sidecarPath, const std::string& target,
+                    const std::string& fingerprint);
+void apkFastPathRecord(const std::string& sidecarPath, const std::string& target,
+                       const std::string& fingerprint);
+std::string apkSidecarJsonEscape(const std::string& s);
+
+struct SigningKey {
+    // PKCS#1 RSAPrivateKey fields, big-endian, minimal width.
+    std::vector<uint8_t> n, e, d, p, q, dp, dq, qinv;
+    std::vector<uint8_t> certDER;    // X.509 certificate carrying the public key
+    std::vector<uint8_t> spki;       // SubjectPublicKeyInfo lifted out of certDER
+    std::vector<uint8_t> serial;     // certificate serialNumber, for PKCS#7 issuerAndSerialNumber
+    std::vector<uint8_t> issuerDER;  // certificate issuer Name, same purpose
+    std::string source;              // where it came from, for diagnostics
+};
+
+// APK input validation and launcher-icon loading (used by build-apk and `aster build`).
+bool validApkPackageName(const std::string& s);
+bool validateApkInputs(const std::string& pkg, const std::string& abi,
+                       const std::string& libname, std::string& err);
+std::vector<uint8_t> loadIconBytes(const std::string& path, const std::string& what);
+void addStringResource(const std::string& arg,
+                       std::vector<std::pair<std::string, std::string>>& out,
+                       const char* what);
+std::string packageSuffixFromProjectName(const std::string& n);
+
+// Debug/release signing keys.
+std::string projectKeyDir(const std::string& explicitDir);
+std::string debugKeyPath(const std::string& projectDir);
+std::string debugCertPath(const std::string& projectDir);
+SigningKey debugKeyFor(const std::string& projectDir, int bits);
+SigningKey releaseKey(const std::string& keystore, const std::string& cert);
+int keygenCommand(const std::string& projectDir, int bits, bool force);
+
+// Assemble + sign a whole APK from one shared object (bytes in, APK out).
+int buildApk(const std::string& out, const std::string& pkg, const std::string& libname,
+             const std::string& abi, const std::vector<uint8_t>& so, int minSdk, int targetSdk,
+             const std::string& label, int verCode, const std::string& verName,
+             const std::vector<std::pair<std::string, std::string>>& extraStrings,
+             const SigningKey& key, bool selfVerify, bool labelAsReference,
+             bool debuggable = false, uint64_t pageSize = 4096,
+             const std::vector<uint8_t>& iconBytes = {},
+             bool stripSymtab = true, bool verbose = false,
+             const std::vector<std::string>& capabilities = {});
+
+// Manifest capability declarations (notify | wifi-scan | tts | webview).
+namespace ManifestCaps {
+bool isKnown(const std::string& cap);
+const char* knownList();
+void resolve(const std::vector<std::string>& caps,
+             std::vector<std::string>& permsOut, std::vector<std::string>& intentsOut);
+} // namespace ManifestCaps
+
+// APK self-verification (v1 + v2 + v3 signatures, structure, digests, certificate).
+namespace Verify {
+bool verify(const std::vector<uint8_t>& b, std::ostream& log);
+} // namespace Verify
+
+} // namespace aster
