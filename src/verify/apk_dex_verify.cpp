@@ -48,6 +48,19 @@ std::string hex32(uint32_t v) {
     for (int i = 28; i >= 0; i -= 4) s += d[(v >> i) & 0xf];
     return s;
 }
+std::string hex64(uint64_t v) {
+    const char* d = "0123456789abcdef";
+    std::string s = "0x";
+    bool started = false;
+    for (int i = 60; i >= 0; i -= 4) {
+        int digit = int((v >> i) & 0xf);
+        if (digit || started || i == 0) {
+            s += d[digit];
+            started = true;
+        }
+    }
+    return s;
+}
 
 // Bounds-checked little-endian reads over a byte buffer.
 struct Bytes {
@@ -2193,10 +2206,694 @@ bool isSystemLibrary(const std::string& lib) {
 }
 
 // ------------------------------------------------------------------
+// P5c HAL verification (S4-HAL-12): read the final .so bytes and
+// check the HAL ops tables, target descriptors, manifest agreement
+// and wrapper call sites against the ABI contract spelled out here.
+// This code reads no HAL source, calls no HAL function and shares no
+// table with the HAL implementation: every expected name, offset,
+// flag bit and slot owner below is written from the contract, so a
+// wrong table on the producing side cannot pass both sides.
+//
+// Contract (hardcoded here):
+//  - Three ops tables, 64 bytes, eight pointer slots in the order
+//    probe/init/alloc/copy/submit/wait_fence/fill_launch/query_info:
+//    td_hal_ops_table_android_native, td_hal_ops_table_android_
+//    activity, td_hal_ops_table_linux_elf.
+//  - Slot owners: native/activity tables take probe/init/submit/
+//    fill_launch from their driver prefix (td_hal_impl_android_
+//    native_* / td_hal_impl_android_activity_*) and alloc/copy/
+//    wait_fence/query_info from td_hal_impl_common_*. The linux_elf
+//    table takes init/submit/fill_launch from td_hal_impl_linux_
+//    elf_* and alloc/copy/wait_fence/query_info from common; its
+//    probe slot may point at td_hal_impl_common_probe or
+//    td_hal_impl_linux_elf_probe (either is accepted; nothing else).
+//  - td_hal_targets: 4 descriptors x 48 bytes. Layout per entry:
+//    target_id ptr +0, flags u32 +8 (bit0 DEX, bit1 surface, bit2
+//    title bar, bit3 ELF reserved), pad +12, name ptr +16, arch ptr
+//    +24, ops ptr +32, reserved +40. Entries in order:
+//    android-native-aarch64 (flags surface), android-activity-
+//    aarch64 (flags DEX|title bar), linux-elf-aarch64 (flags ELF
+//    reserved), then a NULL target_id terminator. arch is "aarch64"
+//    for all three; name must be a non-empty C string (the contract
+//    fixes no exact display name, so none is asserted).
+//  - td_hal_ops_table / td_hal_current_target: 8-byte pointer
+//    globals.
+//  - Pointer slots must be verifiable from the file alone: a data
+//    relocation (R_AARCH64_RELATIVE 1027, R_AARCH64_GLOB_DAT 1025,
+//    R_AARCH64_JUMP_SLOT 1026, R_AARCH64_ABS64 257) or a non-zero
+//    file initial value naming the expected symbol address. A zero
+//    slot with no relocation FAILs; "a runtime initializer fills it
+//    later" is not accepted, because the bytes are what ships.
+//  - Upper layers call the td_hal_* wrappers, never td_hal_impl_*
+//    directly (checked by decoding AArch64 BL instructions).
+// ------------------------------------------------------------------
+struct ElfLoad {
+    uint64_t off, vaddr, filesz;
+    uint32_t flags;  // p_flags: PF_X=1, PF_W=2, PF_R=4
+};
+struct ElfSym {
+    std::string name;
+    uint64_t value = 0, size = 0;
+    uint8_t info = 0;    // bind<<4 | type
+    uint16_t shndx = 0;  // 0 = undefined
+};
+struct ElfRel {
+    uint64_t offset = 0;  // r_offset (virtual address of the slot)
+    uint64_t sym = 0;     // symbol index into dynsym
+    uint32_t type = 0;    // R_AARCH64_*
+    int64_t addend = 0;
+};
+
+void verifyHal(Checker& ck, const Bytes& b, const std::string& name,
+               const std::vector<ElfLoad>& loads,
+               const std::vector<ElfSym>& syms,
+               const std::vector<ElfRel>& rels,
+               const HalExpect& expect) {
+    const std::string P = name + " hal";
+    const bool forced =
+        !expect.targetId.empty() || !expect.manifestPath.empty();
+
+    auto vaddrToOff = [&](uint64_t va, uint64_t& off) {
+        for (auto& l : loads)
+            if (va >= l.vaddr && va < l.vaddr + l.filesz) {
+                off = l.off + (va - l.vaddr);
+                return true;
+            }
+        return false;
+    };
+    auto findSym = [&](const std::string& n) -> const ElfSym* {
+        for (auto& s : syms)
+            if (s.name == n) return &s;
+        return nullptr;
+    };
+    auto symAt = [&](uint64_t va) -> std::string {
+        // Name of a defined symbol starting exactly at va, if any.
+        std::string found;
+        for (auto& s : syms)
+            if (s.shndx != 0 && !s.name.empty() && s.value == va) {
+                if (found.empty()) found = s.name;
+                else if (found != s.name) found += "|" + s.name;
+            }
+        return found;
+    };
+    auto describeVa = [&](uint64_t va) -> std::string {
+        if (va == 0) return "null (0)";
+        std::string s = symAt(va);
+        return s.empty() ? hex64(va) : s + " (" + hex64(va) + ")";
+    };
+
+    // Resolve the pointer stored at slotVa from relocations first,
+    // then from the file initial value. ok=false means the slot
+    // cannot be verified from the shipped bytes.
+    struct PtrRes {
+        bool ok = false;
+        uint64_t target = 0;
+        std::string via;   // how the target was derived
+        std::string err;   // when !ok
+    };
+    auto resolvePtr = [&](uint64_t slotVa) -> PtrRes {
+        PtrRes r;
+        const ElfRel* rel = nullptr;
+        for (auto& e : rels) {
+            if (e.offset != slotVa) continue;
+            if (rel && (rel->type != e.type || rel->sym != e.sym ||
+                        rel->addend != e.addend)) {
+                r.err = "conflicting relocations at slot " +
+                        hex64(slotVa);
+                return r;
+            }
+            rel = &e;
+        }
+        if (rel) {
+            const ElfSym* s =
+                rel->sym < syms.size() ? &syms[size_t(rel->sym)]
+                                       : nullptr;
+            switch (rel->type) {
+                case 1027:  // R_AARCH64_RELATIVE: B + A (B=0 in file)
+                    r.ok = true;
+                    r.target = uint64_t(rel->addend);
+                    r.via = "RELATIVE relocation";
+                    return r;
+                case 257:  // R_AARCH64_ABS64: S + A
+                    if (rel->sym == 0) {
+                        r.ok = true;
+                        r.target = uint64_t(rel->addend);
+                        r.via = "ABS64 relocation";
+                        return r;
+                    }
+                    if (s && s->shndx != 0) {
+                        r.ok = true;
+                        r.target = s->value + uint64_t(rel->addend);
+                        r.via = "ABS64 relocation to " + s->name;
+                        return r;
+                    }
+                    r.err = "ABS64 relocation to undefined symbol " +
+                            (s ? s->name : std::string("?"));
+                    return r;
+                case 1025:  // R_AARCH64_GLOB_DAT: S
+                case 1026:  // R_AARCH64_JUMP_SLOT: S
+                    if (s && s->shndx != 0) {
+                        r.ok = true;
+                        r.target = s->value;
+                        r.via = std::string(rel->type == 1025
+                                                ? "GLOB_DAT"
+                                                : "JUMP_SLOT") +
+                                " relocation to " + s->name;
+                        return r;
+                    }
+                    r.err = "relocation to undefined symbol " +
+                            (s ? s->name : std::string("?"));
+                    return r;
+                default:
+                    r.err = "unsupported relocation type " +
+                            num(rel->type) + " at slot " +
+                            hex64(slotVa);
+                    return r;
+            }
+        }
+        uint64_t off = 0;
+        if (vaddrToOff(slotVa, off) && b.ok(size_t(off), 8)) {
+            r.ok = true;
+            r.target = b.u64(size_t(off));
+            r.via = "file initial value";
+            return r;
+        }
+        r.err = "slot " + hex64(slotVa) +
+                " outside PT_LOAD file range";
+        return r;
+    };
+    auto readCString = [&](uint64_t va, std::string& out) -> bool {
+        uint64_t off = 0;
+        if (!vaddrToOff(va, off)) return false;
+        size_t i = size_t(off);
+        while (i < b.n && b.p[i] != 0 && i - size_t(off) < 512) i++;
+        if (i >= b.n || b.p[i] != 0) return false;
+        out = b.str(size_t(off), i - size_t(off));
+        return true;
+    };
+
+    // ---- td_hal_targets presence --------------------------------
+    const ElfSym* targets = findSym("td_hal_targets");
+    if (!targets || targets->shndx == 0) {
+        if (forced)
+            ck.fail(P + " targets",
+                    "td_hal_targets symbol missing/undefined but HAL "
+                    "expectation forced (targetId='" +
+                        expect.targetId + "' manifest='" +
+                        expect.manifestPath + "')");
+        else
+            ck.pass(P + " targets",
+                    "no td_hal_targets symbol; HAL checks skipped "
+                    "(not forced)");
+        return;
+    }
+    ck.check(P + " targets", targets->size == 192,
+             "td_hal_targets at " + hex64(targets->value) + " size " +
+                 num(targets->size) +
+                 " (expected 192 = 4 descriptors x 48)");
+
+    // ---- contract tables (hardcoded, see header comment) --------
+    struct TargetExp {
+        const char* id;
+        const char* carrier;
+        const char* tableSym;
+        const char* driverPrefix;
+        uint32_t flags;
+    };
+    static const TargetExp kTargets[3] = {
+        {"android-native-aarch64", "native",
+         "td_hal_ops_table_android_native",
+         "td_hal_impl_android_native_", 0x2},        // surface
+        {"android-activity-aarch64", "activity",
+         "td_hal_ops_table_android_activity",
+         "td_hal_impl_android_activity_", 0x1 | 0x4},  // DEX|title
+        {"linux-elf-aarch64", "elf", "td_hal_ops_table_linux_elf",
+         "td_hal_impl_linux_elf_", 0x8},             // ELF reserved
+    };
+    static const char* kSlots[8] = {"probe",   "init",  "alloc",
+                                    "copy",    "submit", "wait_fence",
+                                    "fill_launch", "query_info"};
+    // Expected impl symbol names for one slot of one table. The
+    // linux_elf probe slot accepts common or driver prefix.
+    auto expectedImpls = [](const TargetExp& t, int slot) {
+        std::vector<std::string> v;
+        const std::string s = kSlots[slot];
+        bool driver = s == "init" || s == "submit" ||
+                      s == "fill_launch" ||
+                      (s == "probe" &&
+                       std::string(t.carrier) != "elf");
+        if (driver)
+            v.push_back(std::string(t.driverPrefix) + s);
+        else if (s == "probe") {  // linux_elf probe: either owner
+            v.push_back("td_hal_impl_common_probe");
+            v.push_back(std::string(t.driverPrefix) + "probe");
+        } else
+            v.push_back("td_hal_impl_common_" + s);
+        return v;
+    };
+
+    // ---- ops tables and slots ------------------------------------
+    for (auto& t : kTargets) {
+        const ElfSym* table = findSym(t.tableSym);
+        bool tableOk = table && table->shndx != 0 &&
+                       table->size == 64;
+        ck.check(P + " ops table " + t.tableSym, tableOk,
+                 !table ? "symbol missing from dynsym"
+                        : table->shndx == 0
+                              ? "symbol undefined in dynsym"
+                              : "at " + hex64(table->value) + " size " +
+                                    num(table->size) +
+                                    " (expected 64 = 8 slots x 8)");
+        if (!table || table->shndx == 0) continue;
+        for (int slot = 0; slot < 8; slot++) {
+            std::string line = P + " ops " + t.tableSym + "[" +
+                               kSlots[slot] + "]";
+            auto want = expectedImpls(t, slot);
+            std::string wantList;
+            for (auto& w : want)
+                wantList += (wantList.empty() ? "" : " or ") + w;
+            PtrRes r = resolvePtr(table->value + uint64_t(slot) * 8);
+            if (!r.ok) {
+                ck.fail(line, "expected " + wantList +
+                                  "; slot unverifiable: " + r.err);
+                continue;
+            }
+            bool match = false;
+            std::string missing;
+            for (auto& w : want) {
+                const ElfSym* impl = findSym(w);
+                if (!impl || impl->shndx == 0) {
+                    missing = w;
+                    continue;
+                }
+                if (r.target == impl->value) match = true;
+            }
+            if (match)
+                ck.pass(line, "-> " + describeVa(r.target) + " via " +
+                                  r.via);
+            else
+                ck.fail(line,
+                        "expected " + wantList + ", actual " +
+                            describeVa(r.target) + " via " + r.via +
+                            (missing.empty()
+                                 ? ""
+                                 : "; expected impl symbol " + missing +
+                                       " missing/undefined in dynsym"));
+        }
+    }
+
+    // ---- target descriptors --------------------------------------
+    std::vector<std::string> actualIds;
+    for (int i = 0; i < 3; i++) {
+        const TargetExp& t = kTargets[i];
+        uint64_t base = targets->value + uint64_t(i) * 48;
+        std::vector<std::string> bad;
+        auto ptrField = [&](uint64_t fieldOff, const char* field,
+                            std::string& strOut) -> bool {
+            PtrRes r = resolvePtr(base + fieldOff);
+            if (!r.ok) {
+                bad.push_back(std::string(field) +
+                              " unverifiable: " + r.err);
+                return false;
+            }
+            if (r.target == 0) {
+                bad.push_back(std::string(field) + " is null");
+                return false;
+            }
+            if (!readCString(r.target, strOut)) {
+                bad.push_back(std::string(field) + " -> " +
+                              describeVa(r.target) +
+                              " is not a readable C string");
+                return false;
+            }
+            return true;
+        };
+        std::string id, dispName, arch;
+        if (ptrField(0, "target_id", id) && id != t.id)
+            bad.push_back("target_id '" + id + "' != expected '" +
+                          t.id + "'");
+        actualIds.push_back(id);
+        if (ptrField(16, "name", dispName) && dispName.empty())
+            bad.push_back("name is empty");
+        if (ptrField(24, "arch", arch) && arch != "aarch64")
+            bad.push_back("arch '" + arch + "' != expected 'aarch64'");
+        uint64_t flagsOff = 0;
+        uint32_t flags = 0;
+        if (vaddrToOff(base + 8, flagsOff) &&
+            b.ok(size_t(flagsOff), 4))
+            flags = b.u32(size_t(flagsOff));
+        else
+            bad.push_back("flags field outside PT_LOAD file range");
+        if (flags != t.flags)
+            bad.push_back("flags " + hex32(flags) + " != expected " +
+                          hex32(t.flags) + " for carrier " +
+                          t.carrier);
+        PtrRes ops = resolvePtr(base + 32);
+        const ElfSym* table = findSym(t.tableSym);
+        if (!ops.ok)
+            bad.push_back("ops unverifiable: " + ops.err);
+        else if (!table || table->shndx == 0)
+            bad.push_back(std::string("ops table symbol ") +
+                          t.tableSym + " missing/undefined");
+        else if (ops.target != table->value)
+            bad.push_back("ops -> " + describeVa(ops.target) +
+                          " != " + t.tableSym + " (" +
+                          hex64(table->value) + ")");
+        std::string detail;
+        for (auto& s : bad)
+            detail += (detail.empty() ? "" : "; ") + s;
+        ck.check(P + " descriptor[" + num(uint64_t(i)) + "] " + t.id,
+                 bad.empty(),
+                 bad.empty()
+                     ? "target_id=" + id + " name='" + dispName +
+                           "' arch=" + arch + " flags=" +
+                           hex32(flags) + " carrier=" + t.carrier +
+                           " ops->" + t.tableSym + " via " + ops.via
+                     : detail);
+    }
+    {
+        uint64_t base = targets->value + 3 * 48;
+        bool hasRel = false;
+        for (auto& e : rels)
+            if (e.offset == base) hasRel = true;
+        uint64_t off = 0;
+        uint64_t initial = 0;
+        bool readable = vaddrToOff(base, off) &&
+                        b.ok(size_t(off), 8);
+        if (readable) initial = b.u64(size_t(off));
+        bool ok = readable && !hasRel && initial == 0;
+        PtrRes r = resolvePtr(base);
+        ck.check(P + " descriptor[3] terminator", ok,
+                 ok ? "target_id NULL (initial 0, no relocation)"
+                    : "target_id not NULL: actual " +
+                          (r.ok ? describeVa(r.target)
+                                : std::string("unverifiable (") +
+                                      r.err + ")") +
+                          (hasRel ? " via relocation at terminator"
+                                  : " via file initial value"));
+    }
+
+    // ---- current-target pointer globals --------------------------
+    for (const char* n :
+         {"td_hal_ops_table", "td_hal_current_target"}) {
+        const ElfSym* s = findSym(n);
+        bool ok = s && s->shndx != 0 && s->size == 8;
+        ck.check(P + " " + n + " pointer", ok,
+                 !s ? "symbol missing from dynsym"
+                    : s->shndx == 0
+                          ? "symbol undefined in dynsym"
+                          : "at " + hex64(s->value) + " size " +
+                                num(s->size) + " (expected 8)");
+    }
+
+    // ---- expected target -----------------------------------------
+    if (expect.targetId.empty()) {
+        ck.pass(P + " expected target",
+                "none forced (descriptors checked as shipped)");
+    } else {
+        const TargetExp* want = nullptr;
+        for (auto& t : kTargets)
+            if (expect.targetId == t.id) want = &t;
+        bool present = false;
+        for (auto& id : actualIds)
+            if (id == expect.targetId) present = true;
+        ck.check(P + " expected target", want && present,
+                 !want ? "unknown targetId '" + expect.targetId +
+                             "' (contract targets: "
+                             "android-native-aarch64, "
+                             "android-activity-aarch64, "
+                             "linux-elf-aarch64)"
+                       : present
+                             ? expect.targetId +
+                                   " descriptor present, carrier " +
+                                   want->carrier
+                             : "descriptor for " + expect.targetId +
+                                   " (carrier " + want->carrier +
+                                   ") not found in td_hal_targets");
+    }
+
+    // ---- manifest agreement --------------------------------------
+    if (expect.manifestPath.empty()) {
+        ck.pass(P + " manifest", "none provided (skipped)");
+    } else {
+        std::map<std::string, std::string> kv;
+        std::string err;
+        std::ifstream in(expect.manifestPath);
+        if (!in) {
+            err = "cannot open manifest " + expect.manifestPath;
+        } else {
+            std::string line;
+            int lineno = 0;
+            while (std::getline(in, line)) {
+                lineno++;
+                auto trim = [](std::string s) {
+                    size_t a = s.find_first_not_of(" \t\r");
+                    if (a == std::string::npos) return std::string();
+                    size_t z = s.find_last_not_of(" \t\r");
+                    return s.substr(a, z - a + 1);
+                };
+                std::string t = trim(line);
+                if (t.empty() || t[0] == '#') continue;
+                size_t eq = t.find('=');
+                if (eq == std::string::npos) {
+                    err = "manifest " + expect.manifestPath +
+                          " line " + num(uint64_t(lineno)) +
+                          " is not key=value: '" + t + "'";
+                    break;
+                }
+                kv[trim(t.substr(0, eq))] = trim(t.substr(eq + 1));
+            }
+        }
+        std::vector<std::string> bad;
+        if (!err.empty()) bad.push_back(err);
+        for (const char* k : {"target", "carrier", "driver", "m2"})
+            if (kv[k].empty())
+                bad.push_back(std::string("manifest key '") + k +
+                              "' missing/empty");
+        const TargetExp* mt = nullptr;
+        for (auto& t : kTargets)
+            if (kv["target"] == t.id) mt = &t;
+        if (!kv["target"].empty() && !mt)
+            bad.push_back("manifest target '" + kv["target"] +
+                          "' is not a contract target");
+        if (mt && kv["carrier"] != mt->carrier)
+            bad.push_back("manifest carrier '" + kv["carrier"] +
+                          "' != '" + mt->carrier + "' for target " +
+                          mt->id);
+        if (!expect.targetId.empty() &&
+            kv["target"] != expect.targetId)
+            bad.push_back("manifest target '" + kv["target"] +
+                          "' != expected target '" +
+                          expect.targetId + "'");
+        if (!kv["target"].empty()) {
+            bool inTable = false;
+            for (auto& id : actualIds)
+                if (id == kv["target"]) inTable = true;
+            if (!inTable)
+                bad.push_back("manifest target '" + kv["target"] +
+                              "' not found in td_hal_targets "
+                              "descriptors");
+        }
+        std::string detail;
+        for (auto& s : bad)
+            detail += (detail.empty() ? "" : "; ") + s;
+        ck.check(P + " manifest", bad.empty(),
+                 bad.empty()
+                     ? expect.manifestPath + " target=" +
+                           kv["target"] + " carrier=" + kv["carrier"] +
+                           " driver=" + kv["driver"] +
+                           " m2=" + kv["m2"] +
+                           " agrees with descriptors"
+                     : detail);
+    }
+
+    // ---- wrapper call sites (AArch64 BL decode) ------------------
+    // Scan executable PT_LOAD file bytes for BL (bits 31..26 =
+    // 0b100101, imm26 word offset). The caller is the dynsym
+    // function range containing the BL; the callee is the defined
+    // symbol at the target, or, for a PLT stub, the symbol named by
+    // the JUMP_SLOT/GLOB_DAT relocation on the GOT slot the stub
+    // loads (adrp/ldr[/add]/br, optional leading BTI). BLR (indirect)
+    // calls, calls from code with no dynsym function range, and BL
+    // targets that resolve to neither a symbol nor a decodable PLT
+    // stub are counted as unresolved and never judged.
+    static const std::set<std::string> kWrappers = {
+        "td_hal_probe",     "td_hal_init",   "td_hal_alloc",
+        "td_hal_copy",      "td_hal_submit", "td_hal_wait_fence",
+        "td_hal_fill_launch", "td_hal_query_info", "td_hal_free",
+        "td_hal_last_error", "td_hal_select_target",
+        "td_hal_on_frame_presented", "td_hal_m2_start",
+        "td_hal_m2_run_host", "td_hal_m2_run_device"};
+    auto isImpl = [](const std::string& n) {
+        return n.rfind("td_hal_impl_", 0) == 0;
+    };
+    struct FuncRange {
+        uint64_t lo, hi;
+        std::string name;
+        bool isFunc;
+    };
+    std::vector<FuncRange> ranges;
+    for (auto& s : syms)
+        if (s.shndx != 0 && !s.name.empty() && s.size > 0)
+            ranges.push_back({s.value, s.value + s.size, s.name,
+                              (s.info & 0xf) == 2});  // STT_FUNC
+    auto callersAt = [&](uint64_t pc) {
+        std::vector<std::string> names;
+        bool anyFunc = false;
+        for (auto& r : ranges)
+            if (pc >= r.lo && pc < r.hi && r.isFunc) anyFunc = true;
+        for (auto& r : ranges)
+            if (pc >= r.lo && pc < r.hi && (r.isFunc == anyFunc))
+                names.push_back(r.name);
+        return names;
+    };
+    auto pltCallee = [&](uint64_t stubVa) -> std::string {
+        uint64_t off = 0;
+        if (!vaddrToOff(stubVa, off)) return "";
+        auto insn = [&](int i) -> uint32_t {
+            size_t p = size_t(off) + size_t(i) * 4;
+            return b.ok(p, 4) ? b.u32(p) : 0;
+        };
+        int i = 0;
+        if (insn(0) == 0xd503245fu) i = 1;  // bti c
+        uint32_t adrp = insn(i);
+        if ((adrp & 0x9f000000u) != 0x90000000u) return "";
+        uint32_t rd = adrp & 0x1f;
+        int64_t imm21 = int64_t(((adrp >> 5) & 0x7ffff) << 2 |
+                                ((adrp >> 29) & 0x3));
+        if (imm21 & (1 << 20)) imm21 -= (1 << 21);
+        uint64_t page = (stubVa + uint64_t(i) * 4) & ~uint64_t(0xfff);
+        page += uint64_t(imm21 << 12);
+        uint32_t ldr = insn(i + 1);
+        // LDR (immediate, unsigned offset, 64-bit): 1111 1001 01..
+        if ((ldr & 0xffc00000u) != 0xf9400000u) return "";
+        if (((ldr >> 5) & 0x1f) != rd) return "";
+        uint32_t rt = ldr & 0x1f;
+        uint64_t gotVa = page + uint64_t((ldr >> 10) & 0xfff) * 8;
+        int j = i + 2;
+        uint32_t maybeAdd = insn(j);
+        if ((maybeAdd & 0xffc00000u) == 0x91000000u) j++;  // add imm
+        uint32_t br = insn(j);
+        if ((br & 0xfffffc1fu) != 0xd61f0000u) return "";
+        if (((br >> 5) & 0x1f) != rt) return "";
+        for (auto& e : rels)
+            if (e.offset == gotVa &&
+                (e.type == 1026 || e.type == 1025) &&
+                e.sym < syms.size() && !syms[size_t(e.sym)].name.empty())
+                return syms[size_t(e.sym)].name;
+        PtrRes r = resolvePtr(gotVa);
+        if (r.ok && r.target != 0) {
+            std::string s = symAt(r.target);
+            if (!s.empty()) return s;
+        }
+        return "";
+    };
+
+    uint64_t blTotal = 0, blResolved = 0, blUnattributed = 0;
+    std::vector<std::string> violations;
+    uint64_t initCalls = 0, m2SubmitCalls = 0;
+    std::string initCaller, m2SubmitCaller;
+    for (auto& l : loads) {
+        if (!(l.flags & 1)) continue;  // PF_X only
+        for (uint64_t va = l.vaddr; va + 4 <= l.vaddr + l.filesz;
+             va += 4) {
+            uint64_t off = l.off + (va - l.vaddr);
+            if (!b.ok(size_t(off), 4)) break;
+            uint32_t w = b.u32(size_t(off));
+            if ((w & 0xfc000000u) != 0x94000000u) continue;  // BL
+            blTotal++;
+            int64_t imm26 = int64_t(w & 0x03ffffffu);
+            if (imm26 & (1 << 25)) imm26 -= (1 << 26);
+            uint64_t target = va + uint64_t(imm26 * 4);
+            std::vector<std::string> callers = callersAt(va);
+            if (callers.empty()) blUnattributed++;
+            std::string callee = symAt(target);
+            if (callee.empty()) callee = pltCallee(target);
+            if (callee.empty()) continue;  // unresolved: not judged
+            blResolved++;
+            // Aliases at one address arrive as "a|b"; split them.
+            std::vector<std::string> callees;
+            for (size_t p0 = 0;;) {
+                size_t bar = callee.find('|', p0);
+                callees.push_back(callee.substr(
+                    p0, bar == std::string::npos ? bar : bar - p0));
+                if (bar == std::string::npos) break;
+                p0 = bar + 1;
+            }
+            bool callerExempt = false;
+            std::string callerName =
+                callers.empty() ? std::string("<unattributed>")
+                                : callers[0];
+            for (auto& c : callers)
+                if (isImpl(c) || kWrappers.count(c)) {
+                    callerExempt = true;
+                    callerName = c;
+                }
+            for (auto& ce : callees) {
+                if (isImpl(ce) && !callers.empty() && !callerExempt)
+                    violations.push_back(callerName + " -> " + ce +
+                                         " at " + hex64(va));
+                bool selfCall = false;
+                for (auto& c : callers)
+                    if (c == ce) selfCall = true;
+                if (selfCall) continue;
+                if (ce == "td_hal_init") {
+                    initCalls++;
+                    if (initCaller.empty()) initCaller = callerName;
+                }
+                if (ce == "td_hal_m2_start" ||
+                    ce == "td_hal_submit") {
+                    m2SubmitCalls++;
+                    if (m2SubmitCaller.empty())
+                        m2SubmitCaller = callerName;
+                }
+            }
+        }
+    }
+    {
+        std::string detail;
+        for (size_t i = 0; i < violations.size() && i < 8; i++)
+            detail += (detail.empty() ? "" : "; ") + violations[i];
+        if (violations.size() > 8)
+            detail += "; +" + num(violations.size() - 8) + " more";
+        ck.check(P + " wrapper call sites (no direct impl calls)",
+                 violations.empty(),
+                 violations.empty()
+                     ? "no non-HAL caller directly calls "
+                       "td_hal_impl_* (" +
+                           num(blTotal) + " BL scanned, " +
+                           num(blResolved) + " resolved, " +
+                           num(blUnattributed) +
+                           " unattributed; unresolved BL/BLR not "
+                           "judged)"
+                     : "direct impl call(s) bypassing wrappers: " +
+                           detail);
+    }
+    ck.check(P + " wrapper usage",
+             initCalls > 0 && m2SubmitCalls > 0,
+             std::string("td_hal_init called ") + num(initCalls) +
+                 "x" +
+                 (initCaller.empty() ? "" : " (e.g. by " + initCaller + ")") +
+                 ", td_hal_m2_start/td_hal_submit called " +
+                 num(m2SubmitCalls) + "x" +
+                 (m2SubmitCaller.empty()
+                      ? ""
+                      : " (e.g. by " + m2SubmitCaller + ")") +
+                 (initCalls && m2SubmitCalls
+                      ? "; upper layer goes through wrappers"
+                      : "; missing wrapper call(s):" +
+                            std::string(initCalls ? "" : " td_hal_init") +
+                            (m2SubmitCalls
+                                 ? ""
+                                 : " td_hal_m2_start|td_hal_submit")));
+}
+
+// ------------------------------------------------------------------
 // ELF64 AArch64 shared object verification + entry symbol report.
 // ------------------------------------------------------------------
 void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
-               const std::string& entryName) {
+               const std::string& entryName,
+               const HalExpect& halExpect) {
     Bytes b{bytes.data(), bytes.size()};
     std::string name = "elf[" + entryName + "]";
     bool identOk = b.n >= 64 && b.tag(0, "\x7f""ELF", 4) && b.u8(4) == 2 &&
@@ -2231,17 +2928,18 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
     uint64_t phOff = b.u64(32);
     uint16_t phEntSize = b.u16(54);
     uint16_t phNum = b.u16(56);
-    struct Load { uint64_t off, vaddr, filesz; };
-    std::vector<Load> loads;
+    std::vector<ElfLoad> loads;
     uint64_t dynOff = 0, dynFilesz = 0;
     bool phOk = phEntSize >= 56 && b.ok(size_t(phOff), size_t(phNum) * phEntSize);
     if (phOk) {
         for (uint16_t i = 0; i < phNum; i++) {
             size_t p = size_t(phOff) + size_t(i) * phEntSize;
             uint32_t ptype = b.u32(p);
+            uint32_t pflags = b.u32(p + 4);
             uint64_t off = b.u64(p + 8), vaddr = b.u64(p + 16);
             uint64_t filesz = b.u64(p + 32);
-            if (ptype == 1) loads.push_back({off, vaddr, filesz});  // PT_LOAD
+            if (ptype == 1)  // PT_LOAD
+                loads.push_back({off, vaddr, filesz, pflags});
             if (ptype == 2) { dynOff = off; dynFilesz = filesz; }   // PT_DYNAMIC
         }
     }
@@ -2316,6 +3014,7 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
         }
     }
     std::vector<std::string> defined;
+    std::vector<ElfSym> elfSyms;  // index-aligned with dynsym
     std::vector<std::string> undefinedStrong;
     uint64_t undefinedWeak = 0;
     std::string entry;
@@ -2327,11 +3026,21 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
         uint8_t info = b.u8(p + 4);
         uint16_t shndx = b.u16(p + 6);
         if (nameIdx >= strsz) { symOk = false; break; }
-        if (nameIdx == 0) continue;  // null symbol
+        ElfSym es;
+        es.info = info;
+        es.shndx = shndx;
+        es.value = b.u64(p + 8);
+        es.size = b.u64(p + 16);
+        if (nameIdx == 0) {  // null symbol
+            elfSyms.push_back(es);
+            continue;
+        }
         size_t np = size_t(strOff) + nameIdx;
         size_t end = np;
         while (end < b.n && b.p[end] != 0) end++;
         std::string sym = b.str(np, end - np);
+        es.name = sym;
+        elfSyms.push_back(es);
         if (shndx == 0) {  // undefined: weak ones may stay null at load
             if ((info >> 4) == 2) undefinedWeak++;
             else undefinedStrong.push_back(sym);
@@ -2415,12 +3124,14 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
     //    reference a defined STT_TLS dynsym entry.
     // Scan both relocation tables straight from the dynamic tags and
     // resolve symbol indices against DT_SYMTAB, per the ELF spec.
+    // Parse both relocation tables once; the TLS check below and
+    // the HAL check after it read the same parsed entries.
+    // Identical entries appearing in both DT_RELA and DT_JMPREL
+    // (overlapping ranges) are de-duplicated.
+    std::vector<ElfRel> elfRels;
+    bool relaOk = relaEnt >= 24;
     {
-        uint64_t tprelCount = 0, firstOff = 0, firstSym = 0;
-        uint64_t gdCount = 0, badGdCount = 0, firstBadOff = 0,
-                 firstBadSym = 0;
-        bool relaOk = relaEnt >= 24;
-        auto scanRela = [&](uint64_t va, uint64_t sz) {
+        auto collectRela = [&](uint64_t va, uint64_t sz) {
             if (!va || !sz) return;
             uint64_t off = 0;
             if (!vaddrToOff(va, off) || !b.ok(size_t(off), size_t(sz))) {
@@ -2428,12 +3139,34 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
                 return;
             }
             for (uint64_t p = off; p + 24 <= off + sz; p += relaEnt) {
+                ElfRel e;
+                e.offset = b.u64(size_t(p));
                 uint64_t info = b.u64(size_t(p) + 8);
-                uint32_t type = uint32_t(info & 0xffffffffu);
-                uint64_t symIdx = info >> 32;
+                e.type = uint32_t(info & 0xffffffffu);
+                e.sym = info >> 32;
+                e.addend = int64_t(b.u64(size_t(p) + 16));
+                bool dup = false;
+                for (auto& o : elfRels)
+                    if (o.offset == e.offset && o.type == e.type &&
+                        o.sym == e.sym && o.addend == e.addend)
+                        dup = true;
+                if (!dup) elfRels.push_back(e);
+            }
+        };
+        collectRela(relaVa, relaSz);
+        collectRela(jmprelVa, pltrelSz);
+    }
+    {
+        uint64_t tprelCount = 0, firstOff = 0, firstSym = 0;
+        uint64_t gdCount = 0, badGdCount = 0, firstBadOff = 0,
+                 firstBadSym = 0;
+        for (auto& rel : elfRels) {
+            {
+                uint32_t type = rel.type;
+                uint64_t symIdx = rel.sym;
                 if (type == 1030) {  // R_AARCH64_TLS_TPREL64
                     if (tprelCount == 0) {
-                        firstOff = b.u64(size_t(p));
+                        firstOff = rel.offset;
                         firstSym = symIdx;
                     }
                     tprelCount++;
@@ -2442,7 +3175,7 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
                     // rounds 2-3), whatever symbol it references.
                     gdCount++;
                     if (badGdCount == 0) {
-                        firstBadOff = b.u64(size_t(p));
+                        firstBadOff = rel.offset;
                         firstBadSym = symIdx;
                     }
                     badGdCount++;
@@ -2462,16 +3195,14 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
                     }
                     if (!symOk) {
                         if (badGdCount == 0) {
-                            firstBadOff = b.u64(size_t(p));
+                            firstBadOff = rel.offset;
                             firstBadSym = symIdx;
                         }
                         badGdCount++;
                     }
                 }
             }
-        };
-        scanRela(relaVa, relaSz);
-        scanRela(jmprelVa, pltrelSz);
+        }
         bool tlsOk = relaOk && tprelCount == 0 && badGdCount == 0;
         ck.check(name + " tls relocations", tlsOk,
                  !relaOk
@@ -2509,6 +3240,20 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
                                             : "") +
                                        "; dlopen-safe TLS model");
     }
+    // P5c HAL structure (ops tables / descriptors / manifest /
+    // wrapper call sites), from the same parsed dynsym+relocations.
+    if (symOk && relaOk) {
+        verifyHal(ck, b, name, loads, elfSyms, elfRels, halExpect);
+    } else if (!halExpect.targetId.empty() ||
+               !halExpect.manifestPath.empty()) {
+        ck.fail(name + " hal targets",
+                "td_hal_targets cannot be checked: dynsym/relocation "
+                "tables unreadable but HAL expectation forced "
+                "(targetId='" +
+                    halExpect.targetId + "' manifest='" +
+                    halExpect.manifestPath + "')");
+    }
+
     // Entry symbol is reported either way: a native-carrier .so is
     // expected to export ANativeActivity_onCreate and an
     // Activity-carrier .so a Java_* JNI entry, but structural
@@ -2549,6 +3294,12 @@ Report verifyDexBytes(const std::vector<uint8_t>& bytes,
 
 Report verifyApk(const std::string& path,
                  const std::string& expectedCarrierClass) {
+    return verifyApk(path, expectedCarrierClass, HalExpect{});
+}
+
+Report verifyApk(const std::string& path,
+                 const std::string& expectedCarrierClass,
+                 const HalExpect& halExpect) {
     Checker ck;
     std::ifstream in(path, std::ios::binary);
     if (!in) {
@@ -2868,10 +3619,19 @@ Report verifyApk(const std::string& path,
     for (auto& e : entries) {
         if (!endsWith(e.name, ".so")) continue;
         anySo = true;
-        if (e.dataOk) verifyElf(ck, e.data, e.name);
+        if (e.dataOk) verifyElf(ck, e.data, e.name, halExpect);
         else ck.fail("elf[" + e.name + "]", "entry data unreadable");
     }
-    if (!anySo) ck.pass("elf libraries", "no .so entries");
+    if (!anySo) {
+        ck.pass("elf libraries", "no .so entries");
+        if (!halExpect.targetId.empty() ||
+            !halExpect.manifestPath.empty())
+            ck.fail("apk hal targets",
+                    "td_hal_targets symbol missing: APK has no .so "
+                    "entries but HAL expectation forced (targetId='" +
+                        halExpect.targetId + "' manifest='" +
+                        halExpect.manifestPath + "')");
+    }
     if (mi.nativeActivity && !mi.libName.empty()) {
         std::string want = "lib/arm64-v8a/lib" + mi.libName + ".so";
         bool found = findEntry(want) != nullptr;
