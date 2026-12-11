@@ -13,7 +13,7 @@
 // JNI_OnLoad (one symbol; the C __ANDROID__/host pair is the same
 // body with jint==i32, so one .ast form covers both), td_jni_env
 // (GetEnv -> AttachCurrentThread), td_jni_detach_current_thread,
-// td_test_reset_jni (R3-owned state only -- see note there).
+// td_test_reset_jni (carrier half via R5 hook -- see note there).
 //
 // Table indices below are JNINativeInterface / JNIInvokeInterface
 // slot numbers counted from NDK jni.h; tools/check-p5-r3-offsets.py
@@ -36,6 +36,7 @@ extern fn td_panic(kind: ptr, file_id: i32, line: i32) : void;
 extern fn td_panic_alloc(file_id: i32, line: i32) : void;
 extern fn td_log(is_warn: i32, msg: ptr) : void;
 extern fn td_activity_jobject() : ptr;
+extern fn td_rt_reset_carrier_jni_state() : void;
 extern fn free(p: ptr) : void;
 extern fn memcpy(dst: ptr, src: ptr, n: i64) : ptr;
 extern fn memcmp(a: ptr, b: ptr, n: i64) : i32;
@@ -1169,15 +1170,17 @@ fn td_jni_cached_method(slot: i32) : ptr {
     return td_jni_slot_method_get(slot);
 }
 
-// Test-only reset (fresh-process simulation). R3-owned state only:
-// the C version also clears carrier/JS once-guards, the UI handler
-// and the JS interface table -- those belong to R5/R7, which must
-// extend this reset at integration (coordinator note).
+// Test-only reset (fresh-process simulation). The carrier half
+// (carrier/JS once-guards, UI handler, UI post fn, JS interface
+// table) is R5's td_rt_reset_carrier_jni_state, called here in the
+// C order (td_runtime.c 5944: VM/env/cache-ready, carrier state,
+// then the cache slots).
 fn td_test_reset_jni() : void {
     g_td_java_vm = ptr(0);
     g_td_env = ptr(0);
     g_td_env_attached = 0;
     g_td_jni_cache_ready = 0;
+    td_rt_reset_carrier_jni_state();
     let n: i32 = 0;
     while (n < TD_JNI_CACHE_COUNT) {
         td_jni_slot_class_set(n, ptr(0));

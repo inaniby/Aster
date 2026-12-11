@@ -12,7 +12,10 @@ version), earlier batches are untouched.
 |---|---|---|---|
 | R1 | `td_runtime_r1.ast` | memory/strings/arrays + panic (13 `td_*` exports) | `tools/check-p5-r1.sh` |
 | R2 | `td_runtime_r2.ast` | `td_log` fixed-arity + three output routes (logcat/stderr/test-log.txt), `td_print`, integer-to-text, clock/deadline shapes | `tools/check-p5-r2.sh` |
-| R3–R8 | not yet | JNI cache, events, carriers/input, tasks/threads, bridge/TTS/WebView, whole-package swap | — |
+| R3 | `td_runtime_r3.ast` | JNI cache + table wrappers, `JNI_OnLoad`, `td_jni_env` | `tools/check-p5-r3.sh` |
+| R4 | `td_runtime_r4.ast` | event registry register/fire/has_handler | `tools/check-p5-r4.sh` |
+| R5 | `td_runtime_r5.ast` | carriers (`td_input_init`/`td_activity_init`), input pump, native-window first frame, destroy/reset carrier state; libandroid via dlopen probe | `tools/check-p5-r5.sh` |
+| R6–R8 | not yet | tasks/threads, bridge/TTS/WebView, whole-package swap | — |
 
 Conventions for later batches:
 
@@ -28,8 +31,10 @@ Conventions for later batches:
   facilities are runtime probes — `__td_string_table` via
   `dlsym(RTLD_DEFAULT)`, `__android_log_print` via
   `dlopen("liblog.so")` + `dlsym` (absent = host route, mirroring
-  the C `#ifdef __ANDROID__` split). R5's libandroid probe should
-  follow the same shape.
+  the C `#ifdef __ANDROID__` split). R5's libandroid probe follows
+  the same shape: `dlopen("libandroid.so")` once, 20-slot table,
+  all-or-nothing availability per family as in C; the `.so` has no
+  libandroid `DT_NEEDED`.
 - `td_log(is_warn, msg)` is the fixed-arity replacement for the C
   variadic `td_log(is_warn, fmt, ...)` (S4-AT-24, no varargs).
   Callers format first; `td_i64_to_text` is the integer piece.

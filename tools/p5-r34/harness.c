@@ -121,6 +121,9 @@ static const char* sym_or_int(void* p) {
 // activity stub (R5): token or NULL, harness-controlled
 static void* g_activity = NULL;
 void* td_activity_jobject(void) { return g_activity; }
+// R5 carrier half of td_test_reset_jni: no carrier state exists in
+// this harness (R5 differential covers it), so the hook is a no-op.
+void td_rt_reset_carrier_jni_state(void) {}
 
 // backend-emitted cache slots
 void* __td_jni_class_0; void* __td_jni_method_0;

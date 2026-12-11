@@ -1,0 +1,927 @@
+// td_runtime_r5.ast -- P5b R5: carriers + input pump, rewritten in
+// .ast from TieDirect td_runtime.c (read-only reference; carrier /
+// input / window lines 1768-2062, 2493-2862, 3636-3786, 5848-5965,
+// plus td_log_file_init_from_context 1562-1600 and td_make_pack /
+// td_forwarder_handle 3042-3046 / 3286-3290). No prebuilt .a
+// (S4-AT-23/26); differential-verified against the C reference by
+// tools/check-p5-r5.sh.
+//
+// Contents: ANativeActivity callback wiring in td_input_init (the C
+// runtime wires 6 of the 16 ANativeActivityCallbacks slots --
+// onDestroy, onNativeWindowCreated/RedrawNeeded/Destroyed,
+// onInputQueueCreated/Destroyed -- and leaves the other 10 to the
+// framework/backend; this file does exactly the same, the check
+// asserts the untouched slots keep their sentinels), the Activity
+// carrier entry td_activity_init, td_activity_jobject (the R3
+// contract), td_ui_handler + its one-time build, the input pump
+// td_on_input (getEvent -> preDispatch -> key/touch dispatch ->
+// finishEvent, BACK finishes once), the Java-side touch/key
+// dispatchers for the Activity carrier, native-window lifecycle
+// (setBuffersGeometry RGBA_8888, geometry log, opaque-black first
+// frame on creation only), td_set_activity_handle, the destroy
+// teardown hook, td_test_reset_activity, and the carrier half of
+// td_test_reset_jni (td_rt_reset_carrier_jni_state, called from R3).
+//
+// Weak symbols do not exist in .ast (P5a #8): the 20 libandroid
+// functions the C host build declares weak are resolved once by a
+// dlopen("libandroid.so")/dlsym probe into the table below. On
+// device libandroid.so is present and every slot fills (the C
+// __ANDROID__ strong-ref shape); on a host without libandroid the
+// probe fails, availability reads false, and the pump/window paths
+// no-op exactly like the C weak-symbol host build. Availability is
+// all-or-nothing per family, mirroring td_input_fns_available (14
+// functions) and td_native_window_fns_available (4) in C;
+// ANativeWindow_getFormat / setBuffersGeometry stay individually
+// optional, as in C. The probe result is cached for the process
+// (a library does not appear mid-process; the C weak resolution is
+// likewise fixed at load). td_test_reset_jni does not clear the
+// probe, matching C (reset never touches symbol resolution). Both
+// carrier entries warm the probe on the main thread, so the lazy
+// first-use path is only a fallback for direct callback entry.
+// One deliberate widening: td_activity_finish on the native path
+// skips the call when ANativeActivity_finish did not resolve,
+// where the C host weak form would call through NULL. The probe
+// design (P5a #8) is null-check-and-skip; on device the symbol
+// always resolves, so device behaviour is identical.
+//
+// Layouts (P5a #2, offsets re-derived from NDK headers there):
+// ANativeActivity callbacks +0, vm +8, env +16, clazz +24 (80
+// bytes); ANativeActivityCallbacks 16 fn slots, 8 bytes each
+// (onDestroy +40, onNativeWindowCreated +56, onNativeWindowResized
+// +64, onNativeWindowRedrawNeeded +72, onNativeWindowDestroyed
+// +80, onInputQueueCreated +88, onInputQueueDestroyed +96);
+// ANativeWindow_Buffer width +0, height +4, stride +8, format +12,
+// bits +16 (48 bytes). TdArray pack: len +8, i64 elems +16.
+// Address math is integer-based (ptr(i64(p) + n)), as in R1-R4.
+//
+// Cross-batch externs (integration contracts):
+//   td_array_new / td_panic_alloc          R1
+//   td_log / td_rt_log_file_open /
+//   td_rt_at / td_rt_load_i32              R1/R2
+//   td_jni_* wrappers, td_jni_env,
+//   td_jni_init_cache, td_jni_cached_*,
+//   td_log_buf_*                           R3
+//   g_td_java_vm (extern let)              R3-owned global
+//   td_event_fire / td_event_has_handler   R4
+//   td_task_record_ui_thread /
+//   td_task_ui_attach_looper /
+//   td_bridge_fail_handle /
+//   td_test_set_ui_post_fn                 R6 (C: static / test hook)
+//   td_register_carrier_natives /
+//   td_register_js_methods /
+//   td_unregister_receiver /
+//   td_js_interface_release_all            R7 (some C: static)
+//   g_td_carrier_natives_registered /
+//   g_td_js_methods_registered /
+//   g_td_js_interfaces /
+//   g_td_js_interface_count /
+//   g_td_receiver_owner (extern lets)      R7-owned globals;
+//     the reset hook below clears the first four exactly as the C
+//     td_test_reset_jni does, so R7 must define them under these
+//     names. g_td_sched_lock is defined here (R5 is its first
+//     user: activity jobject / UI handler snapshots); R6 externs it.
+
+extern fn td_array_new(elem_size: i64, count: i64) : ptr;
+extern fn td_panic_alloc(file_id: i32, line: i32) : void;
+extern fn td_log(is_warn: i32, msg: ptr) : void;
+extern fn td_rt_log_file_open(dir: ptr) : void;
+extern fn td_rt_at(p: ptr, off: i64) : ptr;
+extern fn td_rt_load_i32(p: ptr) : i64;
+extern fn td_log_buf_str(buf: ptr, pos: i32, s: ptr) : i32;
+extern fn td_log_buf_int(buf: ptr, pos: i32, v: i32) : i32;
+extern fn td_log_buf_flush(is_warn: i32, buf: ptr) : void;
+extern fn td_jni_env() : ptr;
+extern fn td_jni_init_cache() : void;
+extern fn td_jni_cached_class(slot: i32) : ptr;
+extern fn td_jni_cached_method(slot: i32) : ptr;
+extern fn td_jni_new_global_ref(env: ptr, obj: ptr) : ptr;
+extern fn td_jni_delete_global_ref(env: ptr, obj: ptr) : void;
+extern fn td_jni_delete_local_ref(env: ptr, obj: ptr) : void;
+extern fn td_jni_get_object_class(env: ptr, obj: ptr) : ptr;
+extern fn td_jni_get_method_id(env: ptr, clazz: ptr, name: ptr, sig: ptr) : ptr;
+extern fn td_jni_get_field_id(env: ptr, clazz: ptr, name: ptr, sig: ptr) : ptr;
+extern fn td_jni_set_long_field(env: ptr, obj: ptr, field: ptr, value: i64) : void;
+extern fn td_jni_is_same_object(env: ptr, obj1: ptr, obj2: ptr) : i32;
+extern fn td_jni_call_object_method(env: ptr, obj: ptr, method: ptr) : ptr;
+extern fn td_jni_call_static_object_method(env: ptr, clazz: ptr, method: ptr) : ptr;
+extern fn td_jni_call_int_method0(env: ptr, obj: ptr, method: ptr) : i32;
+extern fn td_jni_call_float_method(env: ptr, obj: ptr, method: ptr) : f32;
+extern fn td_jni_call_void_method0(env: ptr, obj: ptr, method: ptr) : void;
+extern fn td_jni_new_object1(env: ptr, clazz: ptr, method: ptr, arg: ptr) : ptr;
+extern fn td_jni_check_exception(env: ptr) : i32;
+extern fn td_jni_check_exception_logged(env: ptr, what: ptr) : i32;
+extern fn td_jni_failed(env: ptr, value: ptr, what: ptr) : i32;
+extern fn td_jni_copy_string(env: ptr, jstr: ptr, len_out: ptr) : ptr;
+extern fn td_event_fire(handle: ptr, event_no: i32, args: ptr) : i64;
+extern fn td_event_has_handler(handle: ptr, event_no: i32) : i32;
+extern fn td_task_record_ui_thread() : void;
+extern fn td_task_ui_attach_looper(looper: ptr) : void;
+extern fn td_bridge_fail_handle(handle: ptr) : void;
+extern fn td_test_set_ui_post_fn(f: ptr) : void;
+extern fn td_register_carrier_natives() : void;
+extern fn td_register_js_methods() : void;
+extern fn td_unregister_receiver(activity_obj: ptr) : void;
+extern fn td_js_interface_release_all() : void;
+extern fn dlopen(name: ptr, flags: i32) : ptr;
+extern fn dlsym(handle: ptr, name: ptr) : ptr;
+extern fn memset(dst: ptr, c: i32, n: i64) : ptr;
+extern fn free(p: ptr) : void;
+extern fn pthread_mutex_lock(mutex: ptr) : i32;
+extern fn pthread_mutex_unlock(mutex: ptr) : i32;
+
+extern let g_td_java_vm: ptr;
+extern let g_td_carrier_natives_registered: i32;
+extern let g_td_js_methods_registered: i32;
+extern let g_td_js_interfaces: ptr[16];
+extern let g_td_js_interface_count: i32;
+extern let g_td_receiver_owner: ptr;
+
+// ------------------------------------------------------------------
+// Carrier state (C file-scope statics, same names; .ast exports
+// them, recorded in README -- no private symbols in .ast).
+// ------------------------------------------------------------------
+let g_td_activity: ptr = ptr(0);
+let g_td_looper: ptr = ptr(0);
+let g_td_input_queue: ptr = ptr(0);
+let g_td_finished: i32 = 0;
+let g_td_activity_handle: ptr = ptr(0);
+let g_td_activity_jobject: ptr = ptr(0);
+let g_td_ui_handler: ptr = ptr(0);
+let g_td_native_window: ptr = ptr(0);
+// Scheduler lock (design 6.3): guards the activity jobject swap /
+// read and the UI handler snapshot. 64-byte zeroed storage covers
+// bionic pthread_mutex_t (40) and glibc aarch64 (48); zero is
+// PTHREAD_MUTEX_INITIALIZER on both. R6 externs this storage.
+let g_td_sched_lock: u8[64] @align(8) = 0;
+
+fn td_rt_sched_lock() : ptr { return ptr(&g_td_sched_lock[0]); }
+
+// ------------------------------------------------------------------
+// libandroid probe (P5a #8). Table slots:
+//   0 ALooper_forThread        1 ALooper_prepare
+//   2 AInputQueue_attachLooper 3 AInputQueue_detachLooper
+//   4 AInputQueue_getEvent     5 AInputQueue_preDispatchEvent
+//   6 AInputQueue_finishEvent  7 AInputEvent_getType
+//   8 AKeyEvent_getAction      9 AKeyEvent_getKeyCode
+//  10 AMotionEvent_getAction  11 AMotionEvent_getX
+//  12 AMotionEvent_getY       13 ANativeActivity_finish
+//  14 ANativeWindow_getWidth  15 ANativeWindow_getHeight
+//  16 ANativeWindow_getFormat 17 ANativeWindow_setBuffersGeometry
+//  18 ANativeWindow_lock      19 ANativeWindow_unlockAndPost
+// ------------------------------------------------------------------
+let g_td_rt_android_state: i32 = 0;  // 0 unprobed, 1 probed
+let g_td_rt_android_handle: ptr = ptr(0);
+let g_td_rt_android_fns: i64[20] = 0;
+
+fn td_rt_android_probe() : void {
+    if (g_td_rt_android_state != 0) { return; }
+    g_td_rt_android_state = 1;
+    // RTLD_NOW = 2 (bionic and glibc agree).
+    let h: ptr = dlopen("libandroid.so", 2);
+    g_td_rt_android_handle = h;
+    if (h == ptr(0)) { return; }
+    g_td_rt_android_fns[0] = i64(dlsym(h, "ALooper_forThread"));
+    g_td_rt_android_fns[1] = i64(dlsym(h, "ALooper_prepare"));
+    g_td_rt_android_fns[2] = i64(dlsym(h, "AInputQueue_attachLooper"));
+    g_td_rt_android_fns[3] = i64(dlsym(h, "AInputQueue_detachLooper"));
+    g_td_rt_android_fns[4] = i64(dlsym(h, "AInputQueue_getEvent"));
+    g_td_rt_android_fns[5] = i64(dlsym(h, "AInputQueue_preDispatchEvent"));
+    g_td_rt_android_fns[6] = i64(dlsym(h, "AInputQueue_finishEvent"));
+    g_td_rt_android_fns[7] = i64(dlsym(h, "AInputEvent_getType"));
+    g_td_rt_android_fns[8] = i64(dlsym(h, "AKeyEvent_getAction"));
+    g_td_rt_android_fns[9] = i64(dlsym(h, "AKeyEvent_getKeyCode"));
+    g_td_rt_android_fns[10] = i64(dlsym(h, "AMotionEvent_getAction"));
+    g_td_rt_android_fns[11] = i64(dlsym(h, "AMotionEvent_getX"));
+    g_td_rt_android_fns[12] = i64(dlsym(h, "AMotionEvent_getY"));
+    g_td_rt_android_fns[13] = i64(dlsym(h, "ANativeActivity_finish"));
+    g_td_rt_android_fns[14] = i64(dlsym(h, "ANativeWindow_getWidth"));
+    g_td_rt_android_fns[15] = i64(dlsym(h, "ANativeWindow_getHeight"));
+    g_td_rt_android_fns[16] = i64(dlsym(h, "ANativeWindow_getFormat"));
+    g_td_rt_android_fns[17] = i64(dlsym(h, "ANativeWindow_setBuffersGeometry"));
+    g_td_rt_android_fns[18] = i64(dlsym(h, "ANativeWindow_lock"));
+    g_td_rt_android_fns[19] = i64(dlsym(h, "ANativeWindow_unlockAndPost"));
+}
+
+fn td_rt_android_fn(idx: i32) : ptr {
+    td_rt_android_probe();
+    return ptr(g_td_rt_android_fns[idx]);
+}
+
+// C td_input_fns_available: all 14 input functions present.
+fn td_input_fns_available() : i32 {
+    td_rt_android_probe();
+    let i: i32 = 0;
+    while (i < 14) {
+        if (g_td_rt_android_fns[i] == 0) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// C td_native_window_fns_available: getWidth/getHeight/lock/
+// unlockAndPost (getFormat and setBuffersGeometry are optional).
+fn td_native_window_fns_available() : i32 {
+    td_rt_android_probe();
+    if (g_td_rt_android_fns[14] == 0) { return 0; }
+    if (g_td_rt_android_fns[15] == 0) { return 0; }
+    if (g_td_rt_android_fns[18] == 0) { return 0; }
+    if (g_td_rt_android_fns[19] == 0) { return 0; }
+    return 1;
+}
+
+// ------------------------------------------------------------------
+// Event args pack + forwarder handle fallback (C 3042 / 3286).
+// ------------------------------------------------------------------
+fn td_make_pack(count: i64) : ptr {
+    let pack: ptr = td_array_new(8, count);
+    if (pack == ptr(0)) { td_panic_alloc(0, 0); }
+    return pack;
+}
+
+fn td_forwarder_handle(handle: i64) : ptr {
+    if (handle != 0) { return ptr(handle); }
+    return g_td_activity_handle;
+}
+
+// ------------------------------------------------------------------
+// Test-log mirror open from Context.getFilesDir (C 1562, Android
+// only in C; the .ast single form always runs it -- on a host
+// without a JVM the callers never reach it with a live env).
+// Every step best-effort and silent, as in C.
+// ------------------------------------------------------------------
+fn td_log_file_init_from_context(env: ptr, activity: ptr) : void {
+    if (env == ptr(0) || activity == ptr(0)) { return; }
+    let cls: ptr = td_jni_get_object_class(env, activity);
+    if (td_jni_failed(env, cls, "GetObjectClass (activity)") != 0) { return; }
+    let mid: ptr = td_jni_get_method_id(env, cls, "getFilesDir",
+                                        "()Ljava/io/File;");
+    if (td_jni_failed(env, mid, "GetMethodID Context.getFilesDir") != 0) {
+        td_jni_delete_local_ref(env, cls);
+        return;
+    }
+    let file: ptr = td_jni_call_object_method(env, activity, mid);
+    td_jni_delete_local_ref(env, cls);
+    if (file == ptr(0) || td_jni_check_exception(env) != 0) { return; }
+    let file_cls: ptr = td_jni_get_object_class(env, file);
+    if (td_jni_failed(env, file_cls, "GetObjectClass (File)") != 0) {
+        td_jni_delete_local_ref(env, file);
+        return;
+    }
+    let amid: ptr = td_jni_get_method_id(env, file_cls, "getAbsolutePath",
+                                         "()Ljava/lang/String;");
+    if (td_jni_failed(env, amid,
+                      "GetMethodID File.getAbsolutePath") != 0) {
+        td_jni_delete_local_ref(env, file_cls);
+        td_jni_delete_local_ref(env, file);
+        return;
+    }
+    let path_jstr: ptr = td_jni_call_object_method(env, file, amid);
+    td_jni_delete_local_ref(env, file_cls);
+    td_jni_delete_local_ref(env, file);
+    if (path_jstr == ptr(0) || td_jni_check_exception(env) != 0) { return; }
+    let len_out_v: i64 = 0;
+    let dir: ptr = td_jni_copy_string(env, path_jstr, ptr(&len_out_v));
+    td_jni_delete_local_ref(env, path_jstr);
+    if (dir == ptr(0) || len_out_v <= 0 || load_u8(dir) != 47) {
+        if (dir != ptr(0)) { free(dir); }
+        return;
+    }
+    td_rt_log_file_open(dir);
+    free(dir);
+}
+
+// ------------------------------------------------------------------
+// UI handler (D-75 H1) + activity jobject (D-INT-80).
+// ------------------------------------------------------------------
+fn td_ui_handler() : ptr {
+    pthread_mutex_lock(td_rt_sched_lock());
+    let handler: ptr = g_td_ui_handler;
+    pthread_mutex_unlock(td_rt_sched_lock());
+    return handler;
+}
+
+// Cache slots (td_jni_cache.h): Handler.<init> 10,
+// Looper.getMainLooper 12 (static). Failure degrades, never panics.
+fn td_ui_handler_create(env: ptr) : void {
+    if (g_td_ui_handler != ptr(0)) { return; }
+    let looper_class: ptr = td_jni_cached_class(12);
+    let get_main_looper: ptr = td_jni_cached_method(12);
+    let handler_class: ptr = td_jni_cached_class(10);
+    let handler_init: ptr = td_jni_cached_method(10);
+    if (looper_class == ptr(0) || get_main_looper == ptr(0) ||
+        handler_class == ptr(0) || handler_init == ptr(0)) {
+        td_log(1, "ui handler unavailable: JNI cache slot empty");
+        return;
+    }
+    let looper: ptr = td_jni_call_static_object_method(env, looper_class,
+                                                       get_main_looper);
+    if (td_jni_failed(env, looper, "Looper.getMainLooper") != 0) {
+        td_log(1, "ui handler unavailable: getMainLooper failed");
+        return;
+    }
+    let handler_local: ptr = td_jni_new_object1(env, handler_class,
+                                                handler_init, looper);
+    td_jni_delete_local_ref(env, looper);
+    if (td_jni_failed(env, handler_local, "new Handler(looper)") != 0) {
+        td_log(1, "ui handler unavailable: new Handler failed");
+        return;
+    }
+    let handler_global: ptr = td_jni_new_global_ref(env, handler_local);
+    td_jni_delete_local_ref(env, handler_local);
+    if (td_jni_failed(env, handler_global, "NewGlobalRef Handler") != 0) {
+        td_log(1, "ui handler unavailable: NewGlobalRef failed");
+        return;
+    }
+    pthread_mutex_lock(td_rt_sched_lock());
+    g_td_ui_handler = handler_global;
+    pthread_mutex_unlock(td_rt_sched_lock());
+    td_log(0, "ui handler created");
+}
+
+fn td_activity_jobject() : ptr {
+    pthread_mutex_lock(td_rt_sched_lock());
+    let obj: ptr = g_td_activity_jobject;
+    pthread_mutex_unlock(td_rt_sched_lock());
+    if (obj != ptr(0)) { return obj; }
+    if (g_td_activity != ptr(0)) {
+        return load_ptr(ptr(i64(g_td_activity) + 24));  // clazz
+    }
+    return ptr(0);
+}
+
+// ------------------------------------------------------------------
+// Native window lifecycle (D-INT-69/73/77/78).
+// ------------------------------------------------------------------
+fn td_draw_first_frame(window: ptr) : i32 {
+    if (window == ptr(0) || td_native_window_fns_available() == 0) {
+        return 0;
+    }
+    let get_width: fn(ptr) : i32 = td_rt_android_fn(14);
+    let get_height: fn(ptr) : i32 = td_rt_android_fn(15);
+    let lock_fn: fn(ptr, ptr, ptr) : i32 = td_rt_android_fn(18);
+    let unlock_fn: fn(ptr) : void = td_rt_android_fn(19);
+    let width: i32 = get_width(window);
+    let height: i32 = get_height(window);
+    if (width <= 0 || height <= 0) {
+        let buf: u8[512] = 0;
+        let pos: i32 = 0;
+        pos = td_log_buf_str(ptr(&buf[0]), pos,
+                             "native window: bad size ");
+        pos = td_log_buf_int(ptr(&buf[0]), pos, width);
+        pos = td_log_buf_str(ptr(&buf[0]), pos, " x ");
+        pos = td_log_buf_int(ptr(&buf[0]), pos, height);
+        pos = td_log_buf_str(ptr(&buf[0]), pos, ", skip first frame");
+        td_log_buf_flush(1, ptr(&buf[0]));
+        return 0;
+    }
+    let wbuf: u8[48] = 0;  // ANativeWindow_Buffer, zeroed as in C
+    let rc: i32 = lock_fn(window, ptr(&wbuf[0]), ptr(0));
+    let bits: ptr = load_ptr(ptr(i64(ptr(&wbuf[0])) + 16));
+    if (rc != 0 || bits == ptr(0)) {
+        td_log(1, "native window: lock failed, skip first frame");
+        return 0;
+    }
+    let buf_width: i32 = i32(td_rt_load_i32(ptr(&wbuf[0])));
+    let buf_height: i32 = i32(td_rt_load_i32(ptr(i64(ptr(&wbuf[0])) + 4)));
+    let buf_stride: i32 = i32(td_rt_load_i32(ptr(i64(ptr(&wbuf[0])) + 8)));
+    let buf_format: i32 = i32(td_rt_load_i32(ptr(i64(ptr(&wbuf[0])) + 12)));
+    let drawn: i32 = 0;
+    if (buf_format == 4 || buf_format == 3) {
+        // WINDOW_FORMAT_RGB_565 (2 bpp) / RGB_888 (3 bpp): black is
+        // all zeros; stride is in pixels, padding untouched.
+        let bpp: i64 = 3;
+        if (buf_format == 4) { bpp = 2; }
+        let y: i32 = 0;
+        while (y < buf_height) {
+            memset(ptr(i64(bits) + i64(y) * i64(buf_stride) * bpp), 0,
+                   i64(buf_width) * bpp);
+            y = y + 1;
+        }
+        drawn = 1;
+    } else if (buf_format == 1 || buf_format == 2) {
+        // RGBA_8888 / RGBX_8888: opaque black 0xFF000000 per pixel
+        // (little-endian bytes 00 00 00 FF).
+        let y: i32 = 0;
+        while (y < buf_height) {
+            let row: ptr = ptr(i64(bits) + i64(y) * i64(buf_stride) * 4);
+            memset(row, 0, i64(buf_width) * 4);
+            let x: i32 = 0;
+            while (x < buf_width) {
+                store_u8(ptr(i64(row) + i64(x) * 4 + 3), 255);
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        drawn = 1;
+    } else {
+        let buf: u8[512] = 0;
+        let pos: i32 = 0;
+        pos = td_log_buf_str(ptr(&buf[0]), pos,
+                             "native window: unknown format ");
+        pos = td_log_buf_int(ptr(&buf[0]), pos, buf_format);
+        pos = td_log_buf_str(ptr(&buf[0]), pos, ", skip first frame");
+        td_log_buf_flush(1, ptr(&buf[0]));
+    }
+    unlock_fn(window);
+    if (drawn != 0) {
+        let buf: u8[512] = 0;
+        let pos: i32 = 0;
+        pos = td_log_buf_str(ptr(&buf[0]), pos,
+                             "native window: first frame ");
+        pos = td_log_buf_int(ptr(&buf[0]), pos, width);
+        pos = td_log_buf_str(ptr(&buf[0]), pos, " x ");
+        pos = td_log_buf_int(ptr(&buf[0]), pos, height);
+        pos = td_log_buf_str(ptr(&buf[0]), pos, " format ");
+        pos = td_log_buf_int(ptr(&buf[0]), pos, buf_format);
+        td_log_buf_flush(0, ptr(&buf[0]));
+    }
+    return drawn;
+}
+
+fn td_native_window() : ptr { return g_td_native_window; }
+
+fn td_on_native_window_created(activity: ptr, window: ptr) : void {
+    if (window == ptr(0)) { return; }
+    g_td_native_window = window;
+    // D-INT-78: RGBA_8888 before the first frame (0,0 keeps size).
+    let set_geom: ptr = td_rt_android_fn(17);
+    if (set_geom != ptr(0)) {
+        let f: fn(ptr, i32, i32, i32) : i32 = set_geom;
+        let rc: i32 = f(window, 0, 0, 1);
+        if (rc != 0) {
+            let buf: u8[512] = 0;
+            let pos: i32 = 0;
+            pos = td_log_buf_str(
+                ptr(&buf[0]), pos,
+                "native window: setBuffersGeometry RGBA_8888 failed ");
+            pos = td_log_buf_int(ptr(&buf[0]), pos, rc);
+            td_log_buf_flush(1, ptr(&buf[0]));
+        }
+    }
+    // D-INT-77: geometry + format log (all three weak fns present).
+    let get_width_p: ptr = td_rt_android_fn(14);
+    let get_height_p: ptr = td_rt_android_fn(15);
+    let get_format_p: ptr = td_rt_android_fn(16);
+    if (get_width_p != ptr(0) && get_height_p != ptr(0) &&
+        get_format_p != ptr(0)) {
+        let get_width: fn(ptr) : i32 = get_width_p;
+        let get_height: fn(ptr) : i32 = get_height_p;
+        let get_format: fn(ptr) : i32 = get_format_p;
+        let buf: u8[512] = 0;
+        let pos: i32 = 0;
+        pos = td_log_buf_str(ptr(&buf[0]), pos, "native window: ");
+        pos = td_log_buf_int(ptr(&buf[0]), pos, get_width(window));
+        pos = td_log_buf_str(ptr(&buf[0]), pos, " x ");
+        pos = td_log_buf_int(ptr(&buf[0]), pos, get_height(window));
+        pos = td_log_buf_str(ptr(&buf[0]), pos, " format ");
+        pos = td_log_buf_int(ptr(&buf[0]), pos, get_format(window));
+        td_log_buf_flush(0, ptr(&buf[0]));
+    }
+    td_draw_first_frame(window);
+}
+
+fn td_on_native_window_destroyed(activity: ptr, window: ptr) : void {
+    if (window == ptr(0)) { return; }
+    if (g_td_native_window == window) { g_td_native_window = ptr(0); }
+}
+
+fn td_on_native_window_redraw_needed(activity: ptr, window: ptr) : void {
+    if (window == ptr(0)) { return; }
+    g_td_native_window = window;
+    // D-INT-73: no first frame on redraw (would cover View content).
+}
+
+// ------------------------------------------------------------------
+// Destroy teardown (D-INT-47/64/106, B2-1). Receiver unregister,
+// JS release and bridge failure are R7/R6 externs (see header).
+// ------------------------------------------------------------------
+fn td_is_current_activity(activity_obj: ptr) : i32 {
+    let env: ptr = td_jni_env();
+    let current: ptr = td_activity_jobject();
+    if (env != ptr(0)) {
+        return td_jni_is_same_object(env, activity_obj, current);
+    }
+    if (activity_obj == current) { return 1; }
+    return 0;
+}
+
+fn td_on_destroy(activity_obj: ptr) : void {
+    if (g_td_receiver_owner == ptr(0) ||
+        g_td_receiver_owner == activity_obj) {
+        td_unregister_receiver(activity_obj);
+    } else {
+        td_log(0, "broadcast unregister skipped: receiver owned by another instance");
+    }
+    let handle_to_fail: ptr = ptr(0);
+    if (td_is_current_activity(activity_obj) != 0) {
+        handle_to_fail = g_td_activity_handle;
+        g_td_activity_handle = ptr(0);
+    }
+    td_js_interface_release_all();
+    td_bridge_fail_handle(handle_to_fail);
+}
+
+// ANativeActivityCallbacks.onDestroy slot shape (activity struct
+// pointer in, jobject extracted -- C td_on_destroy_android/host).
+fn td_on_destroy_host(activity: ptr) : void {
+    let obj: ptr = ptr(0);
+    if (activity != ptr(0)) {
+        obj = load_ptr(ptr(i64(activity) + 24));  // clazz
+    }
+    td_on_destroy(obj);
+}
+
+fn td_activity_destroy(env: ptr, clazz: ptr, activity: ptr) : void {
+    td_on_destroy(activity);
+}
+
+// ------------------------------------------------------------------
+// Carrier entries: td_input_init (native) / td_activity_init
+// (Activity). See header for the callback-wiring contract.
+// ------------------------------------------------------------------
+fn td_input_init(activity: ptr) : void {
+    if (activity == ptr(0)) { return; }
+    td_rt_android_probe();  // warm on the main thread (see header)
+    g_td_activity = activity;
+    td_task_record_ui_thread();
+    g_td_finished = 0;  // D-INT-64 per-instance BACK guard reset
+    let vm: ptr = load_ptr(ptr(i64(activity) + 8));
+    if (vm != ptr(0)) {
+        g_td_java_vm = vm;
+        td_log(0, "jni vm captured");
+        td_jni_init_cache();
+        td_register_carrier_natives();
+        td_register_js_methods();
+    } else {
+        td_log(1, "jni vm missing: ANativeActivity->vm is NULL");
+    }
+    let clazz: ptr = load_ptr(ptr(i64(activity) + 24));
+    if (clazz != ptr(0)) {
+        let ienv: ptr = td_jni_env();
+        if (ienv != ptr(0)) {
+            td_log_file_init_from_context(ienv, clazz);
+        }
+    }
+    let callbacks: ptr = load_ptr(activity);
+    if (callbacks == ptr(0)) { return; }
+    // The 6 slots the C runtime wires; the other 10 stay as the
+    // framework/backend left them.
+    let cb_queue_created: fn(ptr, ptr) : void = td_on_input_queue_created;
+    let cb_queue_destroyed: fn(ptr, ptr) : void =
+        td_on_input_queue_destroyed;
+    let cb_window_created: fn(ptr, ptr) : void =
+        td_on_native_window_created;
+    let cb_window_destroyed: fn(ptr, ptr) : void =
+        td_on_native_window_destroyed;
+    let cb_window_redraw: fn(ptr, ptr) : void =
+        td_on_native_window_redraw_needed;
+    let cb_destroy: fn(ptr) : void = td_on_destroy_host;
+    store_i64(ptr(i64(callbacks) + 88), i64(cb_queue_created));
+    store_i64(ptr(i64(callbacks) + 96), i64(cb_queue_destroyed));
+    store_i64(ptr(i64(callbacks) + 56), i64(cb_window_created));
+    store_i64(ptr(i64(callbacks) + 80), i64(cb_window_destroyed));
+    store_i64(ptr(i64(callbacks) + 72), i64(cb_window_redraw));
+    store_i64(ptr(i64(callbacks) + 40), i64(cb_destroy));
+}
+
+fn td_activity_init(env: ptr, activity: ptr) : i32 {
+    if (env == ptr(0) || activity == ptr(0)) {
+        td_log(1, "activity init: NULL env or activity");
+        return 0;
+    }
+    td_rt_android_probe();
+    td_log_file_init_from_context(env, activity);
+    if (g_td_java_vm == ptr(0)) {
+        td_log(1, "activity init: no JavaVM (JNI_OnLoad never ran)");
+        return 0;
+    }
+    g_td_finished = 0;
+    let new_activity_ref: ptr = td_jni_new_global_ref(env, activity);
+    if (new_activity_ref == ptr(0)) {
+        td_log(1, "activity init: NewGlobalRef failed");
+        return 0;
+    }
+    pthread_mutex_lock(td_rt_sched_lock());
+    let old_activity_ref: ptr = g_td_activity_jobject;
+    g_td_activity_jobject = new_activity_ref;
+    pthread_mutex_unlock(td_rt_sched_lock());
+    if (old_activity_ref != ptr(0)) {
+        td_jni_delete_global_ref(env, old_activity_ref);
+    }
+    td_jni_init_cache();
+    td_register_carrier_natives();
+    td_register_js_methods();
+    td_task_record_ui_thread();
+    td_ui_handler_create(env);
+    td_log(0, "activity init ok");
+    return 1;
+}
+
+// ------------------------------------------------------------------
+// Input queue attach/detach + the pump (D-INT-26/62/67/118).
+// Event numbers (td_runtime.h TdActivityEvent): key down 5, key
+// up 6, touch down 7, touch move 8, touch up 9.
+// ------------------------------------------------------------------
+fn td_on_input_queue_created(activity: ptr, queue: ptr) : void {
+    if (queue == ptr(0)) { return; }
+    g_td_input_queue = queue;
+    if (td_input_fns_available() == 0) { return; }
+    let for_thread: fn() : ptr = td_rt_android_fn(0);
+    let prepare: fn(i32) : ptr = td_rt_android_fn(1);
+    let attach: fn(ptr, ptr, i32, ptr, ptr) : void = td_rt_android_fn(2);
+    let looper: ptr = for_thread();
+    if (looper == ptr(0)) { looper = prepare(1); }
+    if (looper == ptr(0)) { return; }
+    g_td_looper = looper;
+    let pump: fn(i32, i32, ptr) : i32 = td_on_input;
+    attach(queue, looper, 1, ptr(i64(pump)), ptr(0));
+    td_task_ui_attach_looper(looper);
+}
+
+fn td_on_input_queue_destroyed(activity: ptr, queue: ptr) : void {
+    if (queue == ptr(0)) { return; }
+    if (g_td_input_queue == queue) { g_td_input_queue = ptr(0); }
+    g_td_looper = ptr(0);
+    if (td_input_fns_available() == 0) { return; }
+    let detach: fn(ptr) : void = td_rt_android_fn(3);
+    detach(queue);
+}
+
+fn td_on_input(fd: i32, events: i32, data: ptr) : i32 {
+    let queue: ptr = g_td_input_queue;
+    if (queue == ptr(0) || td_input_fns_available() == 0) { return 1; }
+    let get_event: fn(ptr, ptr) : i32 = td_rt_android_fn(4);
+    let pre_dispatch: fn(ptr, ptr) : i32 = td_rt_android_fn(5);
+    let finish_event: fn(ptr, ptr, i32) : void = td_rt_android_fn(6);
+    let get_type: fn(ptr) : i32 = td_rt_android_fn(7);
+    let key_action: fn(ptr) : i32 = td_rt_android_fn(8);
+    let key_code: fn(ptr) : i32 = td_rt_android_fn(9);
+    let motion_action: fn(ptr) : i32 = td_rt_android_fn(10);
+    let motion_x: fn(ptr, i64) : f32 = td_rt_android_fn(11);
+    let motion_y: fn(ptr, i64) : f32 = td_rt_android_fn(12);
+    let ev: ptr = ptr(0);
+    while (get_event(queue, ptr(&ev)) >= 0) {
+        if (ev == ptr(0)) {
+            // D-INT-62: break, never continue (would spin forever).
+            td_log(1, "input pump: getEvent returned NULL event, stop draining");
+            break;
+        }
+        let ev_type: i32 = get_type(ev);
+        if (ev_type == 2) {  // AINPUT_EVENT_TYPE_MOTION, D-INT-67 probe
+            let buf: u8[512] = 0;
+            let pos: i32 = 0;
+            pos = td_log_buf_str(ptr(&buf[0]), pos,
+                                 "input pump: motion event action=");
+            pos = td_log_buf_int(ptr(&buf[0]), pos,
+                                 motion_action(ev) & 255);
+            td_log_buf_flush(0, ptr(&buf[0]));
+        }
+        if (pre_dispatch(queue, ev) != 0) {
+            if (ev_type == 2) {
+                td_log(0, "input pump: motion event consumed by preDispatch");
+            }
+            continue;  // already consumed; do not finish again
+        }
+        let handled: i32 = 0;
+        if (ev_type == 1) {  // AINPUT_EVENT_TYPE_KEY
+            let action: i32 = key_action(ev);
+            let code: i32 = key_code(ev);
+            if (code == 4 && action == 0) {  // AKEYCODE_BACK down
+                if (g_td_finished == 0) {
+                    g_td_finished = 1;
+                    if (g_td_activity != ptr(0)) {
+                        let finish: fn(ptr) : void = td_rt_android_fn(13);
+                        finish(g_td_activity);
+                    }
+                }
+                handled = 1;
+            } else if (action == 0 || action == 1) {
+                let event_no: i32 = 6;  // TD_EVENT_KEY_UP
+                if (action == 0) { event_no = 5; }  // TD_EVENT_KEY_DOWN
+                let pack: ptr = td_make_pack(1);
+                store_i64(ptr(i64(pack) + 16), i64(code));
+                let subscribed: i32 =
+                    td_event_has_handler(g_td_activity_handle, event_no);
+                td_event_fire(g_td_activity_handle, event_no, pack);
+                if (subscribed != 0) { handled = 1; }
+            }
+            // Other key actions: not consumed.
+        } else if (ev_type == 2) {  // AINPUT_EVENT_TYPE_MOTION
+            let action: i32 = motion_action(ev) & 255;
+            let event_no: i32 = 0;
+            if (action == 0) { event_no = 7; }       // TOUCH_DOWN
+            if (action == 2) { event_no = 8; }       // TOUCH_MOVE
+            if (action == 1) { event_no = 9; }       // TOUCH_UP
+            if (event_no != 0) {
+                let pack: ptr = td_make_pack(2);
+                store_i64(ptr(i64(pack) + 16), i64(motion_x(ev, 0)));
+                store_i64(ptr(i64(pack) + 24), i64(motion_y(ev, 0)));
+                let subscribed: i32 =
+                    td_event_has_handler(g_td_activity_handle, event_no);
+                td_event_fire(g_td_activity_handle, event_no, pack);
+                if (subscribed != 0) { handled = 1; }
+            }
+        }
+        // Other event types: not consumed.
+        finish_event(queue, ev, handled);
+    }
+    return 1;
+}
+
+// ------------------------------------------------------------------
+// Activity handle (stage-2 2.3): global + best-effort mNativeHandle.
+// ------------------------------------------------------------------
+fn td_set_activity_handle(handle: ptr) : void {
+    g_td_activity_handle = handle;
+    let activity_obj: ptr = td_activity_jobject();
+    if (handle == ptr(0) || activity_obj == ptr(0)) { return; }
+    let env: ptr = td_jni_env();
+    if (env == ptr(0)) {
+        td_log(1, "activity handle: no JNIEnv, mNativeHandle not written");
+        return;
+    }
+    let cls: ptr = td_jni_get_object_class(env, activity_obj);
+    if (td_jni_failed(env, cls, "GetObjectClass (activity)") != 0) {
+        return;
+    }
+    let fid: ptr = td_jni_get_field_id(env, cls, "mNativeHandle", "J");
+    if (td_jni_failed(env, fid, "GetFieldID mNativeHandle") != 0) {
+        td_jni_delete_local_ref(env, cls);
+        return;
+    }
+    td_jni_set_long_field(env, activity_obj, fid, i64(handle));
+    if (td_jni_check_exception_logged(env,
+                                      "SetLongField mNativeHandle") != 0) {
+        td_log(1, "mNativeHandle write failed");
+    } else {
+        td_log(0, "activity handle set");
+    }
+    td_jni_delete_local_ref(env, cls);
+}
+
+fn td_activity_handle() : ptr { return g_td_activity_handle; }
+
+// ------------------------------------------------------------------
+// Activity-carrier finish + touch/key dispatch (C 3640-3753). The
+// g_td_finished guard lives in the callers, as in C.
+// ------------------------------------------------------------------
+fn td_activity_finish() : void {
+    if (g_td_activity != ptr(0)) {
+        let finish_p: ptr = td_rt_android_fn(13);
+        if (finish_p != ptr(0)) {
+            let finish: fn(ptr) : void = finish_p;
+            finish(g_td_activity);
+        }
+        return;
+    }
+    let activity: ptr = td_activity_jobject();
+    if (activity == ptr(0)) { return; }
+    let env: ptr = td_jni_env();
+    if (env == ptr(0)) { return; }
+    let cls: ptr = td_jni_get_object_class(env, activity);
+    if (td_jni_failed(env, cls, "GetObjectClass (activity)") != 0) {
+        return;
+    }
+    let mid: ptr = td_jni_get_method_id(env, cls, "finish", "()V");
+    if (td_jni_failed(env, mid, "GetMethodID Activity.finish") == 0) {
+        td_jni_call_void_method0(env, activity, mid);
+        td_jni_check_exception(env);
+    }
+    td_jni_delete_local_ref(env, cls);
+}
+
+fn td_on_touch_event(env: ptr, clazz: ptr, handle: i64, event: ptr) : u8 {
+    if (env == ptr(0) || event == ptr(0)) { return 0; }
+    let action: i32 = 0;
+    let fx: f32 = f32(0.0);
+    let fy: f32 = f32(0.0);
+    // MotionEvent.getAction cache slot 8 (td_jni_cache.h).
+    let mid: ptr = td_jni_cached_method(8);
+    if (mid != ptr(0)) {
+        action = td_jni_call_int_method0(env, event, mid);
+        if (td_jni_check_exception(env) != 0) { action = 0; }
+        let ev_cls: ptr = td_jni_get_object_class(env, event);
+        if (td_jni_failed(env, ev_cls,
+                          "GetObjectClass (MotionEvent)") == 0) {
+            let get_x: ptr = td_jni_get_method_id(env, ev_cls, "getX",
+                                                  "()F");
+            let get_y: ptr = td_jni_get_method_id(env, ev_cls, "getY",
+                                                  "()F");
+            if (td_jni_failed(env, get_x,
+                              "GetMethodID MotionEvent.getX") == 0 &&
+                td_jni_failed(env, get_y,
+                              "GetMethodID MotionEvent.getY") == 0) {
+                fx = td_jni_call_float_method(env, event, get_x);
+                if (td_jni_check_exception(env) == 0) {
+                    fy = td_jni_call_float_method(env, event, get_y);
+                }
+                td_jni_check_exception(env);
+            }
+            td_jni_delete_local_ref(env, ev_cls);
+        }
+    }
+    let act: i32 = action & 255;
+    let event_no: i32 = 0;
+    if (act == 0) { event_no = 7; }
+    if (act == 2) { event_no = 8; }
+    if (act == 1) { event_no = 9; }
+    if (event_no == 0) { return 0; }
+    let pack: ptr = td_make_pack(2);
+    store_i64(ptr(i64(pack) + 16), i64(fx));
+    store_i64(ptr(i64(pack) + 24), i64(fy));
+    let buf: u8[512] = 0;
+    let pos: i32 = 0;
+    pos = td_log_buf_str(ptr(&buf[0]), pos, "dispatch touch action ");
+    pos = td_log_buf_int(ptr(&buf[0]), pos, act);
+    pos = td_log_buf_str(ptr(&buf[0]), pos, " (");
+    pos = td_log_buf_int(ptr(&buf[0]), pos, i32(fx));
+    pos = td_log_buf_str(ptr(&buf[0]), pos, ", ");
+    pos = td_log_buf_int(ptr(&buf[0]), pos, i32(fy));
+    pos = td_log_buf_str(ptr(&buf[0]), pos, ")");
+    td_log_buf_flush(0, ptr(&buf[0]));
+    let fh: ptr = td_forwarder_handle(handle);
+    let subscribed: i32 = td_event_has_handler(fh, event_no);
+    td_event_fire(fh, event_no, pack);
+    if (subscribed != 0) { return 1; }
+    return 0;
+}
+
+fn td_on_key_event(env: ptr, clazz: ptr, handle: i64, event: ptr) : u8 {
+    if (env == ptr(0) || event == ptr(0)) { return 0; }
+    let action: i32 = 0;
+    let code: i32 = 0;
+    let ev_cls: ptr = td_jni_get_object_class(env, event);
+    if (td_jni_failed(env, ev_cls, "GetObjectClass (KeyEvent)") == 0) {
+        let get_action: ptr = td_jni_get_method_id(env, ev_cls,
+                                                   "getAction", "()I");
+        let get_code: ptr = td_jni_get_method_id(env, ev_cls,
+                                                 "getKeyCode", "()I");
+        if (td_jni_failed(env, get_action,
+                          "GetMethodID KeyEvent.getAction") == 0 &&
+            td_jni_failed(env, get_code,
+                          "GetMethodID KeyEvent.getKeyCode") == 0) {
+            action = td_jni_call_int_method0(env, event, get_action);
+            if (td_jni_check_exception(env) == 0) {
+                code = td_jni_call_int_method0(env, event, get_code);
+            }
+            td_jni_check_exception(env);
+        }
+        td_jni_delete_local_ref(env, ev_cls);
+    }
+    if (code == 4 && action == 0) {  // BACK down: finish once
+        if (g_td_finished == 0) {
+            g_td_finished = 1;
+            td_activity_finish();
+        }
+        return 1;
+    }
+    if (action != 0 && action != 1) { return 0; }
+    let event_no: i32 = 6;
+    if (action == 0) { event_no = 5; }
+    let pack: ptr = td_make_pack(1);
+    store_i64(ptr(i64(pack) + 16), i64(code));
+    let buf: u8[512] = 0;
+    let pos: i32 = 0;
+    pos = td_log_buf_str(ptr(&buf[0]), pos, "dispatch key code ");
+    pos = td_log_buf_int(ptr(&buf[0]), pos, code);
+    pos = td_log_buf_str(ptr(&buf[0]), pos, " action ");
+    pos = td_log_buf_int(ptr(&buf[0]), pos, action);
+    td_log_buf_flush(0, ptr(&buf[0]));
+    let fh: ptr = td_forwarder_handle(handle);
+    let subscribed: i32 = td_event_has_handler(fh, event_no);
+    td_event_fire(fh, event_no, pack);
+    if (subscribed != 0) { return 1; }
+    return 0;
+}
+
+// ------------------------------------------------------------------
+// Test resets. td_test_reset_activity mirrors C 5927 (does not
+// touch queue/looper/window or the receiver table). The carrier
+// half of td_test_reset_jni (C 5944) lives here because the state
+// is carrier state; R3's td_test_reset_jni calls this hook in the
+// C order (guards, UI handler under the sched lock, UI post fn,
+// JS hold table). The probe table is not cleared (see header).
+// ------------------------------------------------------------------
+fn td_test_reset_activity() : void {
+    g_td_activity = ptr(0);
+    pthread_mutex_lock(td_rt_sched_lock());
+    g_td_activity_jobject = ptr(0);
+    pthread_mutex_unlock(td_rt_sched_lock());
+    g_td_finished = 0;
+    g_td_activity_handle = ptr(0);
+}
+
+fn td_rt_reset_carrier_jni_state() : void {
+    g_td_carrier_natives_registered = 0;
+    g_td_js_methods_registered = 0;
+    pthread_mutex_lock(td_rt_sched_lock());
+    g_td_ui_handler = ptr(0);
+    pthread_mutex_unlock(td_rt_sched_lock());
+    td_test_set_ui_post_fn(ptr(0));
+    let i: i32 = 0;
+    while (i < g_td_js_interface_count) {
+        g_td_js_interfaces[i] = ptr(0);
+        i = i + 1;
+    }
+    g_td_js_interface_count = 0;
+}
