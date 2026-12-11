@@ -10726,25 +10726,16 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     g_structs=savedStructs;g_structIndex=savedStructIndex;
     g_enums=savedEnums;g_enumIndex=savedEnumIndex;
     g_enumConsts=savedEnumConsts;g_typeAlias=savedTypeAlias;
-    for(auto& fn:parser.functions){
-        for(const auto& rn:renames)if(fn.name==rn.first){
-            fn.name=rn.second;
-            // Match the lowering stub signature exactly (e.g. a 文本
-            // parameter is Ty::string, not a bare ptr).
-            for(const auto& prim:primitives)if(prim.symbol==rn.second){
-                fn.paramTypes=prim.params;fn.retType=prim.ret;
-                fn.paramPtr.assign(prim.params.size(),false);
-                for(size_t i=0;i<prim.params.size();++i)
-                    fn.paramPtr[i]=prim.params[i].k==Ty::Ptr;
-            }
-        }
-        bool duplicate=false;
-        for(const auto& existing:result.functions)
-            if(existing.name==fn.name&&!existing.external)duplicate=true;
-        if(!duplicate)result.functions.push_back(std::move(fn));
-    }
     // Bootstrap string literals share the __aster_string_N namespace
     // with lowering's; rename them apart (globals + Expr::String refs).
+    // This must run BEFORE the parser.functions are moved into
+    // result.functions below: the rename walks fn.body, and a moved-from
+    // Function has an empty body, so renaming after the move left every
+    // bootstrap reference pointing at __aster_string_N -- resolving to
+    // lowering's unrelated strings where the numbers overlapped and to
+    // undefined __aster_string_obj0_N symbols past them (device dlopen
+    // failure, P4 round 3). The globals were renamed either way, which
+    // is why __aster_p4_string_* definitions existed with no references.
     {
         std::map<std::string,std::string> stringRenames;
         for(auto& g:parser.globals)
@@ -10775,6 +10766,23 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         for(auto& g:parser.globals){
             fixExpr(g.initExpr.get());fixStmts(g.runtimeInitStatements);
         }
+    }
+    for(auto& fn:parser.functions){
+        for(const auto& rn:renames)if(fn.name==rn.first){
+            fn.name=rn.second;
+            // Match the lowering stub signature exactly (e.g. a 文本
+            // parameter is Ty::string, not a bare ptr).
+            for(const auto& prim:primitives)if(prim.symbol==rn.second){
+                fn.paramTypes=prim.params;fn.retType=prim.ret;
+                fn.paramPtr.assign(prim.params.size(),false);
+                for(size_t i=0;i<prim.params.size();++i)
+                    fn.paramPtr[i]=prim.params[i].k==Ty::Ptr;
+            }
+        }
+        bool duplicate=false;
+        for(const auto& existing:result.functions)
+            if(existing.name==fn.name&&!existing.external)duplicate=true;
+        if(!duplicate)result.functions.push_back(std::move(fn));
     }
     for(auto& g:parser.globals)result.globals.push_back(std::move(g));
 

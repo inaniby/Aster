@@ -1822,6 +1822,376 @@ ManifestInfo verifyAxml(Checker& ck, const std::vector<uint8_t>& bytes) {
     return mi;
 }
 
+
+// System-library symbol allowlist for the undefined-symbol check
+// below: every defined dynamic symbol of the NDK sysroot stubs
+// (aarch64, API 35) for the five libraries the .t APK driver links
+// against -- libc, libm, libdl, liblog, libandroid -- unioned and
+// sorted (2,089 names, generated 2026-12-11). A strong undefined
+// symbol outside this list cannot be resolved by those DT_NEEDED
+// libraries, so dlopen would fail on device with "cannot locate
+// symbol" (P4 round 3: 43 undefined __aster_string_obj0_* leaked
+// past every host check). Compiler-private names (__aster_*) are
+// never in the list by construction.
+const char kSystemSymbols[] =
+    "AAssetDir_close AAssetDir_getNextFileName AAssetDir_rewind AAssetManager_fromJava "
+    "AAssetManager_open AAssetManager_openDir AAsset_close AAsset_getBuffer AAsset_getLength "
+    "AAsset_getLength64 AAsset_getRemainingLength AAsset_getRemainingLength64 AAsset_isAllocated "
+    "AAsset_openFileDescriptor AAsset_openFileDescriptor64 AAsset_read AAsset_seek AAsset_seek64 "
+    "AChoreographerFrameCallbackData_getFrameTimeNanos "
+    "AChoreographerFrameCallbackData_getFrameTimelineDeadlineNanos "
+    "AChoreographerFrameCallbackData_getFrameTimelineExpectedPresentationTimeNanos "
+    "AChoreographerFrameCallbackData_getFrameTimelineVsyncId "
+    "AChoreographerFrameCallbackData_getFrameTimelinesLength "
+    "AChoreographerFrameCallbackData_getPreferredFrameTimelineIndex AChoreographer_getInstance "
+    "AChoreographer_postFrameCallback AChoreographer_postFrameCallback64 "
+    "AChoreographer_postFrameCallbackDelayed AChoreographer_postFrameCallbackDelayed64 "
+    "AChoreographer_postVsyncCallback AChoreographer_registerRefreshRateCallback "
+    "AChoreographer_unregisterRefreshRateCallback AConfiguration_copy AConfiguration_delete "
+    "AConfiguration_diff AConfiguration_fromAssetManager AConfiguration_getCountry "
+    "AConfiguration_getDensity AConfiguration_getGrammaticalGender AConfiguration_getKeyboard "
+    "AConfiguration_getKeysHidden AConfiguration_getLanguage AConfiguration_getLayoutDirection "
+    "AConfiguration_getMcc AConfiguration_getMnc AConfiguration_getNavHidden "
+    "AConfiguration_getNavigation AConfiguration_getOrientation AConfiguration_getScreenHeightDp "
+    "AConfiguration_getScreenLong AConfiguration_getScreenRound AConfiguration_getScreenSize "
+    "AConfiguration_getScreenWidthDp AConfiguration_getSdkVersion "
+    "AConfiguration_getSmallestScreenWidthDp AConfiguration_getTouchscreen "
+    "AConfiguration_getUiModeNight AConfiguration_getUiModeType AConfiguration_isBetterThan "
+    "AConfiguration_match AConfiguration_new AConfiguration_setCountry AConfiguration_setDensity "
+    "AConfiguration_setGrammaticalGender AConfiguration_setKeyboard AConfiguration_setKeysHidden "
+    "AConfiguration_setLanguage AConfiguration_setLayoutDirection AConfiguration_setMcc "
+    "AConfiguration_setMnc AConfiguration_setNavHidden AConfiguration_setNavigation "
+    "AConfiguration_setOrientation AConfiguration_setScreenHeightDp AConfiguration_setScreenLong "
+    "AConfiguration_setScreenSize AConfiguration_setScreenWidthDp AConfiguration_setSdkVersion "
+    "AConfiguration_setSmallestScreenWidthDp AConfiguration_setTouchscreen "
+    "AConfiguration_setUiModeNight AConfiguration_setUiModeType AFontMatcher_create "
+    "AFontMatcher_destroy AFontMatcher_match AFontMatcher_setFamilyVariant AFontMatcher_setLocales "
+    "AFontMatcher_setStyle AFont_close AFont_getAxisCount AFont_getAxisTag AFont_getAxisValue "
+    "AFont_getCollectionIndex AFont_getFontFilePath AFont_getLocale AFont_getWeight AFont_isItalic "
+    "AHardwareBuffer_acquire AHardwareBuffer_allocate AHardwareBuffer_describe "
+    "AHardwareBuffer_fromHardwareBuffer AHardwareBuffer_getId AHardwareBuffer_getNativeHandle "
+    "AHardwareBuffer_isSupported AHardwareBuffer_lock AHardwareBuffer_lockAndGetInfo "
+    "AHardwareBuffer_lockPlanes AHardwareBuffer_recvHandleFromUnixSocket AHardwareBuffer_release "
+    "AHardwareBuffer_sendHandleToUnixSocket AHardwareBuffer_toHardwareBuffer AHardwareBuffer_unlock "
+    "AInputEvent_getDeviceId AInputEvent_getSource AInputEvent_getType AInputEvent_release "
+    "AInputQueue_attachLooper AInputQueue_detachLooper AInputQueue_finishEvent AInputQueue_fromJava "
+    "AInputQueue_getEvent AInputQueue_hasEvents AInputQueue_preDispatchEvent AKeyEvent_fromJava "
+    "AKeyEvent_getAction AKeyEvent_getDownTime AKeyEvent_getEventTime AKeyEvent_getFlags "
+    "AKeyEvent_getKeyCode AKeyEvent_getMetaState AKeyEvent_getRepeatCount AKeyEvent_getScanCode "
+    "ALooper_acquire ALooper_addFd ALooper_forThread ALooper_pollAll ALooper_pollOnce ALooper_prepare "
+    "ALooper_release ALooper_removeFd ALooper_wake AMotionEvent_fromJava AMotionEvent_getAction "
+    "AMotionEvent_getActionButton AMotionEvent_getAxisValue AMotionEvent_getButtonState "
+    "AMotionEvent_getClassification AMotionEvent_getDownTime AMotionEvent_getEdgeFlags "
+    "AMotionEvent_getEventTime AMotionEvent_getFlags AMotionEvent_getHistoricalAxisValue "
+    "AMotionEvent_getHistoricalEventTime AMotionEvent_getHistoricalOrientation "
+    "AMotionEvent_getHistoricalPressure AMotionEvent_getHistoricalRawX AMotionEvent_getHistoricalRawY "
+    "AMotionEvent_getHistoricalSize AMotionEvent_getHistoricalToolMajor "
+    "AMotionEvent_getHistoricalToolMinor AMotionEvent_getHistoricalTouchMajor "
+    "AMotionEvent_getHistoricalTouchMinor AMotionEvent_getHistoricalX AMotionEvent_getHistoricalY "
+    "AMotionEvent_getHistorySize AMotionEvent_getMetaState AMotionEvent_getOrientation "
+    "AMotionEvent_getPointerCount AMotionEvent_getPointerId AMotionEvent_getPressure "
+    "AMotionEvent_getRawX AMotionEvent_getRawY AMotionEvent_getSize AMotionEvent_getToolMajor "
+    "AMotionEvent_getToolMinor AMotionEvent_getToolType AMotionEvent_getTouchMajor "
+    "AMotionEvent_getTouchMinor AMotionEvent_getX AMotionEvent_getXOffset AMotionEvent_getXPrecision "
+    "AMotionEvent_getY AMotionEvent_getYOffset AMotionEvent_getYPrecision ANativeActivity_finish "
+    "ANativeActivity_hideSoftInput ANativeActivity_setWindowFlags ANativeActivity_setWindowFormat "
+    "ANativeActivity_showSoftInput ANativeWindow_acquire ANativeWindow_fromSurface "
+    "ANativeWindow_getFormat ANativeWindow_getHeight ANativeWindow_getWidth ANativeWindow_lock "
+    "ANativeWindow_release ANativeWindow_setBuffersGeometry ANativeWindow_toSurface "
+    "ANativeWindow_unlockAndPost AObbInfo_delete AObbInfo_getFlags AObbInfo_getPackageName "
+    "AObbInfo_getVersion AObbScanner_getObbInfo APerformanceHint_closeSession "
+    "APerformanceHint_createSession APerformanceHint_getManager "
+    "APerformanceHint_getPreferredUpdateRateNanos APerformanceHint_reportActualWorkDuration "
+    "APerformanceHint_reportActualWorkDuration2 APerformanceHint_setPreferPowerEfficiency "
+    "APerformanceHint_setThreads APerformanceHint_updateTargetWorkDuration "
+    "APermissionManager_checkPermission ASensorEventQueue_disableSensor "
+    "ASensorEventQueue_enableSensor ASensorEventQueue_getEvents ASensorEventQueue_hasEvents "
+    "ASensorEventQueue_registerSensor ASensorEventQueue_requestAdditionalInfoEvents "
+    "ASensorEventQueue_setEventRate ASensorManager_configureDirectReport "
+    "ASensorManager_createEventQueue ASensorManager_createHardwareBufferDirectChannel "
+    "ASensorManager_createSharedMemoryDirectChannel ASensorManager_destroyDirectChannel "
+    "ASensorManager_destroyEventQueue ASensorManager_getDefaultSensor "
+    "ASensorManager_getDefaultSensorEx ASensorManager_getDynamicSensorList ASensorManager_getInstance "
+    "ASensorManager_getInstanceForPackage ASensorManager_getSensorList ASensor_getFifoMaxEventCount "
+    "ASensor_getFifoReservedEventCount ASensor_getHandle ASensor_getHighestDirectReportRateLevel "
+    "ASensor_getMinDelay ASensor_getName ASensor_getReportingMode ASensor_getResolution "
+    "ASensor_getStringType ASensor_getType ASensor_getVendor ASensor_isDirectChannelTypeSupported "
+    "ASensor_isWakeUpSensor ASharedMemory_create ASharedMemory_dupFromJava ASharedMemory_getSize "
+    "ASharedMemory_setProt AStorageManager_delete AStorageManager_getMountedObbPath "
+    "AStorageManager_isObbMounted AStorageManager_mountObb AStorageManager_new "
+    "AStorageManager_unmountObb ASurfaceControl_acquire ASurfaceControl_create "
+    "ASurfaceControl_createFromWindow ASurfaceControl_fromJava ASurfaceControl_release "
+    "ASurfaceTexture_acquireANativeWindow ASurfaceTexture_attachToGLContext "
+    "ASurfaceTexture_detachFromGLContext ASurfaceTexture_fromSurfaceTexture "
+    "ASurfaceTexture_getTimestamp ASurfaceTexture_getTransformMatrix ASurfaceTexture_release "
+    "ASurfaceTexture_updateTexImage ASurfaceTransactionStats_getASurfaceControls "
+    "ASurfaceTransactionStats_getAcquireTime ASurfaceTransactionStats_getLatchTime "
+    "ASurfaceTransactionStats_getPresentFenceFd ASurfaceTransactionStats_getPreviousReleaseFenceFd "
+    "ASurfaceTransactionStats_releaseASurfaceControls ASurfaceTransaction_apply "
+    "ASurfaceTransaction_clearFrameRate ASurfaceTransaction_create ASurfaceTransaction_delete "
+    "ASurfaceTransaction_fromJava ASurfaceTransaction_reparent ASurfaceTransaction_setBuffer "
+    "ASurfaceTransaction_setBufferAlpha ASurfaceTransaction_setBufferDataSpace "
+    "ASurfaceTransaction_setBufferTransform ASurfaceTransaction_setBufferTransparency "
+    "ASurfaceTransaction_setColor ASurfaceTransaction_setCrop ASurfaceTransaction_setDamageRegion "
+    "ASurfaceTransaction_setDesiredPresentTime ASurfaceTransaction_setEnableBackPressure "
+    "ASurfaceTransaction_setExtendedRangeBrightness ASurfaceTransaction_setFrameRate "
+    "ASurfaceTransaction_setFrameRateWithChangeStrategy ASurfaceTransaction_setFrameTimeline "
+    "ASurfaceTransaction_setGeometry ASurfaceTransaction_setHdrMetadata_cta861_3 "
+    "ASurfaceTransaction_setHdrMetadata_smpte2086 ASurfaceTransaction_setOnCommit "
+    "ASurfaceTransaction_setOnComplete ASurfaceTransaction_setPosition ASurfaceTransaction_setScale "
+    "ASurfaceTransaction_setVisibility ASurfaceTransaction_setZOrder ASystemFontIterator_close "
+    "ASystemFontIterator_next ASystemFontIterator_open AThermal_acquireManager "
+    "AThermal_getCurrentThermalStatus AThermal_getThermalHeadroom "
+    "AThermal_getThermalHeadroomThresholds AThermal_registerThermalStatusListener "
+    "AThermal_releaseManager AThermal_unregisterThermalStatusListener ATrace_beginAsyncSection "
+    "ATrace_beginSection ATrace_endAsyncSection ATrace_endSection ATrace_isEnabled ATrace_setCounter "
+    "AWorkDuration_create AWorkDuration_release AWorkDuration_setActualCpuDurationNanos "
+    "AWorkDuration_setActualGpuDurationNanos AWorkDuration_setActualTotalDurationNanos "
+    "AWorkDuration_setWorkPeriodStartTimestampNanos _Exit _Fork _Unwind_Backtrace "
+    "_Unwind_DeleteException _Unwind_FindEnclosingFunction _Unwind_Find_FDE _Unwind_ForcedUnwind "
+    "_Unwind_GetCFA _Unwind_GetDataRelBase _Unwind_GetGR _Unwind_GetIP _Unwind_GetIPInfo "
+    "_Unwind_GetLanguageSpecificData _Unwind_GetRegionStart _Unwind_GetTextRelBase "
+    "_Unwind_RaiseException _Unwind_Resume _Unwind_Resume_or_Rethrow _Unwind_SetGR _Unwind_SetIP "
+    "__FD_CLR_chk __FD_ISSET_chk __FD_SET_chk __android_log_assert __android_log_buf_print "
+    "__android_log_buf_write __android_log_call_aborter __android_log_default_aborter "
+    "__android_log_get_minimum_priority __android_log_is_loggable __android_log_is_loggable_len "
+    "__android_log_logd_logger __android_log_print __android_log_set_aborter "
+    "__android_log_set_default_tag __android_log_set_logger __android_log_set_minimum_priority "
+    "__android_log_stderr_logger __android_log_vprint __android_log_write "
+    "__android_log_write_log_message __assert __assert2 __b64_ntop __b64_pton __cfi_shadow_size "
+    "__cfi_slowpath __cfi_slowpath_diag __cmsg_nxthdr __ctype_get_mb_cur_max __cxa_atexit "
+    "__cxa_finalize __cxa_thread_atexit_impl __deregister_frame __dn_comp __dn_count_labels "
+    "__dn_skipname __errno __fbufsize __fe_dfl_env __fgets_chk __flbf __fp_nquery __fp_query "
+    "__fpclassify __fpclassifyd __fpclassifyf __fpclassifyl __fpending __fpurge __fread_chk "
+    "__freadable __freadahead __freading __free_hook __fseterr __fsetlocking __fwritable __fwrite_chk "
+    "__fwriting __get_h_errno __getcwd_chk __gnu_basename __gnu_strerror_r __hostalias __isfinite "
+    "__isfinitef __isfinitel __isinf __isinff __isinfl __isnan __isnanf __isnanl __isnormal "
+    "__isnormalf __isnormall __libc_current_sigrtmax __libc_current_sigrtmin "
+    "__libc_get_static_tls_bounds __libc_init __libc_iterate_dynamic_tls "
+    "__libc_register_dynamic_tls_listeners __libc_register_thread_exit_callback __loc_aton __loc_ntoa "
+    "__malloc_hook __memalign_hook __memchr_chk __memcpy_chk __memmove_chk __mempcpy_chk "
+    "__memrchr_chk __memset_chk __open_2 __openat_2 __p_cdname __p_cdnname __p_class __p_class_syms "
+    "__p_fqname __p_fqnname __p_option __p_query __p_rcode __p_secstodate __p_time __p_type "
+    "__p_type_syms __poll_chk __ppoll64_chk __ppoll_chk __pread64_chk __pread_chk __progname "
+    "__pthread_cleanup_pop __pthread_cleanup_push __putlong __putshort __pwrite64_chk __pwrite_chk "
+    "__read_chk __readlink_chk __readlinkat_chk __realloc_hook __recvfrom_chk __register_atfork "
+    "__register_frame __res_close __res_dnok __res_hnok __res_hostalias __res_isourserver "
+    "__res_mailok __res_nameinquery __res_nclose __res_ninit __res_nmkquery __res_nquery "
+    "__res_nquerydomain __res_nsearch __res_nsend __res_ownok __res_queriesmatch __res_querydomain "
+    "__res_randomid __res_send __res_send_setqhook __res_send_setrhook __sF __sched_cpualloc "
+    "__sched_cpucount __sched_cpufree __sendto_chk __signbit __signbitf __signbitl __snprintf_chk "
+    "__sprintf_chk __stack_chk_fail __stack_chk_guard __stpcpy_chk __stpncpy_chk __stpncpy_chk2 "
+    "__strcat_chk __strchr_chk __strcpy_chk __strlcat_chk __strlcpy_chk __strlen_chk __strncat_chk "
+    "__strncpy_chk __strncpy_chk2 __strrchr_chk __sym_ntop __sym_ntos __sym_ston "
+    "__system_property_area_serial __system_property_find __system_property_find_nth "
+    "__system_property_foreach __system_property_get __system_property_read "
+    "__system_property_read_callback __system_property_serial __system_property_set "
+    "__system_property_wait __system_property_wait_any __tls_get_addr __umask_chk __vsnprintf_chk "
+    "__vsprintf_chk __write_chk _ctype_ _exit _flushlbf _getlong _getshort _longjmp "
+    "_resolv_delete_cache_for_net _resolv_flush_cache_for_net _resolv_set_nameservers_for_net _setjmp "
+    "_tolower _toupper abort abs accept accept4 access acct acos acosf acosh acoshf acoshl acosl "
+    "adjtimex alarm aligned_alloc alphasort alphasort64 android_crash_detail_register "
+    "android_crash_detail_replace_data android_crash_detail_replace_name "
+    "android_crash_detail_unregister android_dlopen_ext android_fdsan_close_with_tag "
+    "android_fdsan_create_owner_tag android_fdsan_exchange_owner_tag android_fdsan_get_error_level "
+    "android_fdsan_get_owner_tag android_fdsan_get_tag_type android_fdsan_get_tag_value "
+    "android_fdsan_set_error_level android_get_application_target_sdk_version "
+    "android_get_device_api_level android_getaddrinfofornetwork android_getprocdns "
+    "android_getprocnetwork android_res_cancel android_res_nquery android_res_nresult "
+    "android_res_nsend android_reset_stack_guards android_set_abort_message android_setprocdns "
+    "android_setprocnetwork android_setsocknetwork android_tag_socket android_tag_socket_with_uid "
+    "android_untag_socket arc4random arc4random_buf arc4random_uniform asctime asctime_r asin asinf "
+    "asinh asinhf asinhl asinl asprintf at_quick_exit atan atan2 atan2f atan2l atanf atanh atanhf "
+    "atanhl atanl atof atoi atol atoll backtrace backtrace_symbols backtrace_symbols_fd basename bind "
+    "bindresvport brk bsearch btowc c16rtomb c32rtomb cabs cabsf cabsl cacos cacosf cacosh cacoshf "
+    "cacoshl cacosl call_once calloc capget capset carg cargf cargl casin casinf casinh casinhf "
+    "casinhl casinl catan catanf catanh catanhf catanhl catanl catclose catgets catopen cbrt cbrtf "
+    "cbrtl ccos ccosf ccosh ccoshf ccoshl ccosl ceil ceilf ceill cexp cexpf cexpl cfgetispeed "
+    "cfgetospeed cfmakeraw cfsetispeed cfsetospeed cfsetspeed chdir chmod chown chroot cimag cimagf "
+    "cimagl clearenv clearerr clearerr_unlocked clock clock_adjtime clock_getcpuclockid clock_getres "
+    "clock_gettime clock_nanosleep clock_settime clog clogf clogl clone close close_range closedir "
+    "closelog cnd_broadcast cnd_destroy cnd_init cnd_signal cnd_timedwait cnd_wait conj conjf conjl "
+    "connect copy_file_range copysign copysignf copysignl cos cosf cosh coshf coshl cosl cpow cpowf "
+    "cpowl cproj cprojf cprojl creal crealf creall creat creat64 csin csinf csinh csinhf csinhl csinl "
+    "csqrt csqrtf csqrtl ctan ctanf ctanh ctanhf ctanhl ctanl ctermid ctime ctime_r daemon daylight "
+    "delete_module difftime dirfd dirname div dl_iterate_phdr dladdr dlclose dlerror dlopen dlsym "
+    "dlvsym dn_expand dprintf drand48 drem dremf dup dup2 dup3 duplocale endgrent endhostent "
+    "endmntent endnetent endprotoent endpwent endservent endutent environ epoll_create epoll_create1 "
+    "epoll_ctl epoll_pwait epoll_pwait2 epoll_pwait2_64 epoll_pwait64 epoll_wait erand48 erf erfc "
+    "erfcf erfcl erff erfl err error error_at_line error_message_count error_one_per_line "
+    "error_print_progname errx ether_aton ether_aton_r ether_ntoa ether_ntoa_r eventfd eventfd_read "
+    "eventfd_write execl execle execlp execv execve execvp execvpe exit exp exp2 exp2f exp2l expf "
+    "expl expm1 expm1f expm1l fabs fabsf fabsl faccessat fallocate fallocate64 fchdir fchmod fchmodat "
+    "fchown fchownat fclose fcntl fdatasync fdim fdimf fdiml fdopen fdopendir feclearexcept "
+    "fedisableexcept feenableexcept fegetenv fegetexcept fegetexceptflag fegetround feholdexcept feof "
+    "feof_unlocked feraiseexcept ferror ferror_unlocked fesetenv fesetexceptflag fesetround "
+    "fetestexcept feupdateenv fexecve fflush fflush_unlocked ffs ffsl ffsll fgetc fgetc_unlocked "
+    "fgetln fgetpos fgetpos64 fgets fgets_unlocked fgetwc fgetws fgetxattr fileno fileno_unlocked "
+    "finite finitef flistxattr flock flockfile floor floorf floorl fma fmaf fmal fmax fmaxf fmaxl "
+    "fmemopen fmin fminf fminl fmod fmodf fmodl fnmatch fopen fopen64 fork forkpty fpathconf fprintf "
+    "fpurge fputc fputc_unlocked fputs fputs_unlocked fputwc fputws fread fread_unlocked free "
+    "freeaddrinfo freeifaddrs freelocale fremovexattr freopen freopen64 frexp frexpf frexpl fscanf "
+    "fseek fseeko fseeko64 fsetpos fsetpos64 fsetxattr fstat fstat64 fstatat fstatat64 fstatfs "
+    "fstatfs64 fstatvfs fstatvfs64 fsync ftell ftello ftello64 ftok ftruncate ftruncate64 "
+    "ftrylockfile fts_children fts_close fts_open fts_read fts_set ftw ftw64 funlockfile funopen "
+    "funopen64 futimens futimes futimesat fwide fwprintf fwrite fwrite_unlocked fwscanf gai_strerror "
+    "gamma gamma_r gammaf gammaf_r get_avphys_pages get_nprocs get_nprocs_conf get_phys_pages "
+    "getaddrinfo getauxval getc getc_unlocked getchar getchar_unlocked getcwd getdelim getdomainname "
+    "getegid getentropy getenv geteuid getgid getgrent getgrgid getgrgid_r getgrnam getgrnam_r "
+    "getgrouplist getgroups gethostbyaddr gethostbyaddr_r gethostbyname gethostbyname2 "
+    "gethostbyname2_r gethostbyname_r gethostent gethostname getifaddrs getitimer getline getloadavg "
+    "getlogin getlogin_r getmntent getmntent_r getnameinfo getnetbyaddr getnetbyname getnetent getopt "
+    "getopt_long getopt_long_only getpagesize getpeername getpgid getpgrp getpid getppid getpriority "
+    "getprogname getprotobyname getprotobynumber getprotoent getpt getpwent getpwnam getpwnam_r "
+    "getpwuid getpwuid_r getrandom getresgid getresuid getrlimit getrlimit64 getrusage gets "
+    "getservbyname getservbyport getservent getsid getsockname getsockopt getsubopt gettid "
+    "gettimeofday getuid getutent getwc getwchar getxattr glob globfree gmtime gmtime_r grantpt "
+    "hasmntopt hcreate hcreate_r hdestroy hdestroy_r herror hsearch hsearch_r hstrerror htonl htons "
+    "hypot hypotf hypotl iconv iconv_close iconv_open if_freenameindex if_indextoname if_nameindex "
+    "if_nametoindex ilogb ilogbf ilogbl imaxabs imaxdiv in6addr_any in6addr_loopback inet_addr "
+    "inet_aton inet_lnaof inet_makeaddr inet_netof inet_network inet_nsap_addr inet_nsap_ntoa "
+    "inet_ntoa inet_ntop inet_pton init_module initgroups initstate inotify_add_watch inotify_init "
+    "inotify_init1 inotify_rm_watch insque ioctl isalnum isalnum_l isalpha isalpha_l isascii isatty "
+    "isblank isblank_l iscntrl iscntrl_l isdigit isdigit_l isfinite isfinitef isfinitel isgraph "
+    "isgraph_l isinf isinff isinfl islower islower_l isnan isnanf isnanl isnormal isnormalf isnormall "
+    "isprint isprint_l ispunct ispunct_l isspace isspace_l isupper isupper_l iswalnum iswalnum_l "
+    "iswalpha iswalpha_l iswblank iswblank_l iswcntrl iswcntrl_l iswctype iswctype_l iswdigit "
+    "iswdigit_l iswgraph iswgraph_l iswlower iswlower_l iswprint iswprint_l iswpunct iswpunct_l "
+    "iswspace iswspace_l iswupper iswupper_l iswxdigit iswxdigit_l isxdigit isxdigit_l j0 j0f j1 j1f "
+    "jn jnf jrand48 kill killpg klogctl labs lchown lcong48 ldexp ldexpf ldexpl ldiv lfind lgamma "
+    "lgamma_r lgammaf lgammaf_r lgammal lgammal_r lgetxattr link linkat listen listxattr llabs lldiv "
+    "llistxattr llrint llrintf llrintl llround llroundf llroundl localeconv localtime localtime_r "
+    "localtime_rz lockf lockf64 log log10 log10f log10l log1p log1pf log1pl log2 log2f log2l logb "
+    "logbf logbl logf login_tty logl longjmp lrand48 lremovexattr lrint lrintf lrintl lround lroundf "
+    "lroundl lsearch lseek lseek64 lsetxattr lstat lstat64 lutimes madvise mallinfo malloc "
+    "malloc_info malloc_usable_size mallopt mblen mbrlen mbrtoc16 mbrtoc32 mbrtowc mbsinit mbsnrtowcs "
+    "mbsrtowcs mbsrtowcs_l mbstowcs mbtowc memalign memccpy memchr memcmp memcpy memfd_create memmem "
+    "memmove mempcpy memrchr memset memset_explicit mincore mkdir mkdirat mkdtemp mkfifo mkfifoat "
+    "mknod mknodat mkostemp mkostemp64 mkostemps mkostemps64 mkstemp mkstemp64 mkstemps mkstemps64 "
+    "mktemp mktime mktime_z mlock mlock2 mlockall mmap mmap64 modf modff modfl mount mprotect mrand48 "
+    "mremap msgctl msgget msgrcv msgsnd msync mtx_destroy mtx_init mtx_lock mtx_timedlock mtx_trylock "
+    "mtx_unlock munlock munlockall munmap nan nanf nanl nanosleep nearbyint nearbyintf nearbyintl "
+    "newlocale nextafter nextafterf nextafterl nexttoward nexttowardf nexttowardl nftw nftw64 nice "
+    "nl_langinfo nl_langinfo_l nrand48 ns_format_ttl ns_get16 ns_get32 ns_initparse ns_makecanon "
+    "ns_msg_getflag ns_name_compress ns_name_ntol ns_name_ntop ns_name_pack ns_name_pton "
+    "ns_name_rollback ns_name_skip ns_name_uncompress ns_name_unpack ns_parserr ns_put16 ns_put32 "
+    "ns_samename ns_skiprr ns_sprintrr ns_sprintrrf nsdispatch ntohl ntohs open open64 open_memstream "
+    "open_wmemstream openat openat64 opendir openlog openpty optarg opterr optind optopt optreset "
+    "pathconf pause pclose perror personality pidfd_getfd pidfd_open pidfd_send_signal pipe pipe2 "
+    "poll popen posix_fadvise posix_fadvise64 posix_fallocate posix_fallocate64 posix_madvise "
+    "posix_memalign posix_openpt posix_spawn posix_spawn_file_actions_addchdir_np "
+    "posix_spawn_file_actions_addclose posix_spawn_file_actions_adddup2 "
+    "posix_spawn_file_actions_addfchdir_np posix_spawn_file_actions_addopen "
+    "posix_spawn_file_actions_destroy posix_spawn_file_actions_init posix_spawnattr_destroy "
+    "posix_spawnattr_getflags posix_spawnattr_getpgroup posix_spawnattr_getschedparam "
+    "posix_spawnattr_getschedpolicy posix_spawnattr_getsigdefault posix_spawnattr_getsigdefault64 "
+    "posix_spawnattr_getsigmask posix_spawnattr_getsigmask64 posix_spawnattr_init "
+    "posix_spawnattr_setflags posix_spawnattr_setpgroup posix_spawnattr_setschedparam "
+    "posix_spawnattr_setschedpolicy posix_spawnattr_setsigdefault posix_spawnattr_setsigdefault64 "
+    "posix_spawnattr_setsigmask posix_spawnattr_setsigmask64 posix_spawnp pow powf powl ppoll ppoll64 "
+    "prctl pread pread64 preadv preadv2 preadv64 preadv64v2 printf prlimit prlimit64 process_madvise "
+    "process_vm_readv process_vm_writev pselect pselect64 psiginfo psignal pthread_atfork "
+    "pthread_attr_destroy pthread_attr_getdetachstate pthread_attr_getguardsize "
+    "pthread_attr_getinheritsched pthread_attr_getschedparam pthread_attr_getschedpolicy "
+    "pthread_attr_getscope pthread_attr_getstack pthread_attr_getstacksize pthread_attr_init "
+    "pthread_attr_setdetachstate pthread_attr_setguardsize pthread_attr_setinheritsched "
+    "pthread_attr_setschedparam pthread_attr_setschedpolicy pthread_attr_setscope "
+    "pthread_attr_setstack pthread_attr_setstacksize pthread_barrier_destroy pthread_barrier_init "
+    "pthread_barrier_wait pthread_barrierattr_destroy pthread_barrierattr_getpshared "
+    "pthread_barrierattr_init pthread_barrierattr_setpshared pthread_cond_broadcast "
+    "pthread_cond_clockwait pthread_cond_destroy pthread_cond_init pthread_cond_signal "
+    "pthread_cond_timedwait pthread_cond_timedwait_monotonic_np pthread_cond_wait "
+    "pthread_condattr_destroy pthread_condattr_getclock pthread_condattr_getpshared "
+    "pthread_condattr_init pthread_condattr_setclock pthread_condattr_setpshared pthread_create "
+    "pthread_detach pthread_equal pthread_exit pthread_getattr_np pthread_getcpuclockid "
+    "pthread_getname_np pthread_getschedparam pthread_getspecific pthread_gettid_np pthread_join "
+    "pthread_key_create pthread_key_delete pthread_kill pthread_mutex_clocklock pthread_mutex_destroy "
+    "pthread_mutex_init pthread_mutex_lock pthread_mutex_timedlock "
+    "pthread_mutex_timedlock_monotonic_np pthread_mutex_trylock pthread_mutex_unlock "
+    "pthread_mutexattr_destroy pthread_mutexattr_getprotocol pthread_mutexattr_getpshared "
+    "pthread_mutexattr_gettype pthread_mutexattr_init pthread_mutexattr_setprotocol "
+    "pthread_mutexattr_setpshared pthread_mutexattr_settype pthread_once pthread_rwlock_clockrdlock "
+    "pthread_rwlock_clockwrlock pthread_rwlock_destroy pthread_rwlock_init pthread_rwlock_rdlock "
+    "pthread_rwlock_timedrdlock pthread_rwlock_timedrdlock_monotonic_np pthread_rwlock_timedwrlock "
+    "pthread_rwlock_timedwrlock_monotonic_np pthread_rwlock_tryrdlock pthread_rwlock_trywrlock "
+    "pthread_rwlock_unlock pthread_rwlock_wrlock pthread_rwlockattr_destroy "
+    "pthread_rwlockattr_getkind_np pthread_rwlockattr_getpshared pthread_rwlockattr_init "
+    "pthread_rwlockattr_setkind_np pthread_rwlockattr_setpshared pthread_self pthread_setname_np "
+    "pthread_setschedparam pthread_setschedprio pthread_setspecific pthread_sigmask pthread_sigmask64 "
+    "pthread_sigqueue pthread_spin_destroy pthread_spin_init pthread_spin_lock pthread_spin_trylock "
+    "pthread_spin_unlock ptrace ptsname ptsname_r putc putc_unlocked putchar putchar_unlocked putenv "
+    "puts pututline putwc putwchar pwrite pwrite64 pwritev pwritev2 pwritev64 pwritev64v2 qsort "
+    "quick_exit quotactl raise rand rand_r random read readahead readdir readdir64 readdir64_r "
+    "readdir_r readlink readlinkat readv realloc reallocarray realpath reboot recv recvfrom recvmmsg "
+    "recvmsg regcomp regerror regexec regfree remainder remainderf remainderl remove removexattr "
+    "remque remquo remquof remquol rename renameat renameat2 res_init res_mkquery res_query "
+    "res_search rewind rewinddir rint rintf rintl rmdir round roundf roundl sbrk scalb scalbf scalbln "
+    "scalblnf scalblnl scalbn scalbnf scalbnl scandir scandir64 scandirat scandirat64 scanf "
+    "sched_get_priority_max sched_get_priority_min sched_getaffinity sched_getcpu sched_getparam "
+    "sched_getscheduler sched_rr_get_interval sched_setaffinity sched_setparam sched_setscheduler "
+    "sched_yield seed48 seekdir select sem_clockwait sem_close sem_destroy sem_getvalue sem_init "
+    "sem_open sem_post sem_timedwait sem_timedwait_monotonic_np sem_trywait sem_unlink sem_wait "
+    "semctl semget semop semtimedop send sendfile sendfile64 sendmmsg sendmsg sendto setbuf setbuffer "
+    "setdomainname setegid setenv seteuid setfsgid setfsuid setgid setgrent setgroups sethostent "
+    "sethostname setitimer setjmp setlinebuf setlocale setlogmask setmntent setnetent setns setpgid "
+    "setpgrp setpriority setprogname setprotoent setpwent setregid setresgid setresuid setreuid "
+    "setrlimit setrlimit64 setservent setsid setsockopt setstate settimeofday setuid setutent setvbuf "
+    "setxattr shmat shmctl shmdt shmget shutdown sigaction sigaction64 sigaddset sigaddset64 "
+    "sigaltstack sigblock sigdelset sigdelset64 sigemptyset sigemptyset64 sigfillset sigfillset64 "
+    "sighold sigignore siginterrupt sigismember sigismember64 siglongjmp signal signalfd signalfd64 "
+    "signgam significand significandf significandl sigpause sigpending sigpending64 sigprocmask "
+    "sigprocmask64 sigqueue sigrelse sigset sigsetjmp sigsetmask sigsuspend sigsuspend64 sigtimedwait "
+    "sigtimedwait64 sigwait sigwait64 sigwaitinfo sigwaitinfo64 sin sincos sincosf sincosl sinf sinh "
+    "sinhf sinhl sinl sleep snprintf socket socketpair splice sprintf sqrt sqrtf sqrtl srand srand48 "
+    "srandom sscanf stat stat64 statfs statfs64 statvfs statvfs64 statx stderr stdin stdout stpcpy "
+    "stpncpy strcasecmp strcasecmp_l strcasestr strcat strchr strchrnul strcmp strcoll strcoll_l "
+    "strcpy strcspn strdup strerror strerror_l strerror_r strerrorname_np strftime strftime_l strlcat "
+    "strlcpy strlen strncasecmp strncasecmp_l strncat strncmp strncpy strndup strnlen strpbrk "
+    "strptime strptime_l strrchr strsep strsignal strspn strstr strtod strtod_l strtof strtof_l "
+    "strtoimax strtok strtok_r strtol strtol_l strtold strtold_l strtoll strtoll_l strtoul strtoul_l "
+    "strtoull strtoull_l strtoumax strxfrm strxfrm_l swab swapoff swapon swprintf swscanf symlink "
+    "symlinkat sync sync_file_range syncfs sys_siglist sys_signame syscall sysconf sysinfo syslog "
+    "system tan tanf tanh tanhf tanhl tanl tcdrain tcflow tcflush tcgetattr tcgetpgrp tcgetsid "
+    "tcgetwinsize tcsendbreak tcsetattr tcsetpgrp tcsetwinsize tdelete tdestroy tee telldir tempnam "
+    "tfind tgamma tgammaf tgammal tgkill thrd_create thrd_current thrd_detach thrd_equal thrd_exit "
+    "thrd_join thrd_sleep thrd_yield time timegm timelocal timer_create timer_delete timer_getoverrun "
+    "timer_gettime timer_settime timerfd_create timerfd_gettime timerfd_settime times timespec_get "
+    "timespec_getres timezone tmpfile tmpfile64 tmpnam toascii tolower tolower_l toupper toupper_l "
+    "towctrans towctrans_l towlower towlower_l towupper towupper_l trunc truncate truncate64 truncf "
+    "truncl tsearch tss_create tss_delete tss_get tss_set ttyname ttyname_r twalk tzalloc tzfree "
+    "tzname tzset umask umount umount2 uname ungetc ungetwc unlink unlinkat unlockpt unsetenv unshare "
+    "uselocale usleep utime utimensat utimes utmpname vasprintf vdprintf verr verrx vfork vfprintf "
+    "vfscanf vfwprintf vfwscanf vmsplice vprintf vscanf vsnprintf vsprintf vsscanf vswprintf vswscanf "
+    "vsyslog vwarn vwarnx vwprintf vwscanf wait wait4 waitid waitpid warn warnx wcpcpy wcpncpy "
+    "wcrtomb wcscasecmp wcscasecmp_l wcscat wcschr wcscmp wcscoll wcscoll_l wcscpy wcscspn wcsdup "
+    "wcsftime wcsftime_l wcslcat wcslcpy wcslen wcsncasecmp wcsncasecmp_l wcsncat wcsncmp wcsncpy "
+    "wcsnlen wcsnrtombs wcspbrk wcsrchr wcsrtombs wcsrtombs_l wcsspn wcsstr wcstod wcstod_l wcstof "
+    "wcstof_l wcstoimax wcstok wcstol wcstol_l wcstold wcstold_l wcstoll wcstoll_l wcstombs wcstoul "
+    "wcstoul_l wcstoull wcstoull_l wcstoumax wcswidth wcsxfrm wcsxfrm_l wctob wctomb wctrans "
+    "wctrans_l wctype wctype_l wcwidth wmemchr wmemcmp wmemcpy wmemmove wmempcpy wmemset wprintf "
+    "write writev wscanf y0 y0f y1 y1f yn ynf ";
+
+bool isSystemSymbol(const std::string& sym) {
+    static const std::set<std::string> table = [] {
+        std::set<std::string> t;
+        std::string cur;
+        for (const char* p = kSystemSymbols; *p; p++) {
+            if (*p == ' ') {
+                if (!cur.empty()) t.insert(cur);
+                cur.clear();
+            } else cur += *p;
+        }
+        if (!cur.empty()) t.insert(cur);
+        return t;
+    }();
+    return table.count(sym) != 0;
+}
+
+bool isSystemLibrary(const std::string& lib) {
+    return lib == "libc.so" || lib == "libm.so" || lib == "libdl.so" ||
+           lib == "liblog.so" || lib == "libandroid.so";
+}
+
 // ------------------------------------------------------------------
 // ELF64 AArch64 shared object verification + entry symbol report.
 // ------------------------------------------------------------------
@@ -1889,6 +2259,7 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
     };
     uint64_t symtabVa = 0, strtabVa = 0, strsz = 0, syment = 24;
     uint64_t hashVa = 0, gnuHashVa = 0;
+    std::vector<uint64_t> neededNameOffs;
     for (uint64_t p = dynOff; p + 16 <= dynOff + dynFilesz && b.ok(size_t(p), 16);
          p += 16) {
         int64_t tag = int64_t(b.u64(size_t(p)));
@@ -1900,6 +2271,7 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
         else if (tag == 11) syment = val;       // DT_SYMENT
         else if (tag == 4) hashVa = val;        // DT_HASH
         else if (tag == 0x6ffffef5) gnuHashVa = val;  // DT_GNU_HASH
+        else if (tag == 1) neededNameOffs.push_back(val);  // DT_NEEDED
     }
     uint64_t symOff = 0, strOff = 0;
     bool dynOk = symtabVa && strtabVa && vaddrToOff(symtabVa, symOff) &&
@@ -1937,19 +2309,27 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
         }
     }
     std::vector<std::string> defined;
+    std::vector<std::string> undefinedStrong;
+    uint64_t undefinedWeak = 0;
     std::string entry;
     bool symOk = symCount > 0 && syment >= 24;
     for (uint64_t i = 0; symOk && i < symCount; i++) {
         size_t p = size_t(symOff + i * syment);
         if (!b.ok(p, 24)) { symOk = false; break; }
         uint32_t nameIdx = b.u32(p);
+        uint8_t info = b.u8(p + 4);
         uint16_t shndx = b.u16(p + 6);
         if (nameIdx >= strsz) { symOk = false; break; }
-        if (shndx == 0 || nameIdx == 0) continue;  // undefined / null
+        if (nameIdx == 0) continue;  // null symbol
         size_t np = size_t(strOff) + nameIdx;
         size_t end = np;
         while (end < b.n && b.p[end] != 0) end++;
         std::string sym = b.str(np, end - np);
+        if (shndx == 0) {  // undefined: weak ones may stay null at load
+            if ((info >> 4) == 2) undefinedWeak++;
+            else undefinedStrong.push_back(sym);
+            continue;
+        }
         defined.push_back(sym);
         if (sym == "ANativeActivity_onCreate" ||
             sym.rfind("Java_", 0) == 0)
@@ -1959,6 +2339,55 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
              symOk ? num(symCount) + " symbol(s), " + num(defined.size()) +
                          " defined"
                    : "symbol table unreadable or name index out of strtab");
+    // Undefined strong symbols must be resolvable from DT_NEEDED.
+    // When every needed library is one of the five system libraries,
+    // the allowlist above decides; a needed library outside that set
+    // might provide the rest, so then only compiler-private names
+    // (__aster_*, which no library provides) fail.
+    {
+        std::vector<std::string> needed;
+        bool allSystem = true;
+        for (uint64_t off : neededNameOffs) {
+            std::string lib;
+            if (off < strsz) {
+                size_t np = size_t(strOff) + size_t(off);
+                size_t end = np;
+                while (end < b.n && b.p[end] != 0) end++;
+                lib = b.str(np, end - np);
+            }
+            needed.push_back(lib);
+            if (!isSystemLibrary(lib)) allSystem = false;
+        }
+        std::vector<std::string> bad;
+        for (const auto& sym : undefinedStrong) {
+            bool priv = sym.rfind("__aster_", 0) == 0;
+            if (priv || (allSystem && !isSystemSymbol(sym)))
+                bad.push_back(sym);
+        }
+        std::string neededList;
+        for (auto& lib : needed)
+            neededList += (neededList.empty() ? "" : ", ") + lib;
+        if (neededList.empty()) neededList = "none";
+        std::string detail;
+        if (bad.empty()) {
+            detail = num(undefinedStrong.size()) +
+                     " undefined strong symbol(s) resolvable from "
+                     "DT_NEEDED (" + neededList + ")" +
+                     (undefinedWeak
+                          ? ", " + num(undefinedWeak) + " weak ignored"
+                          : "");
+        } else {
+            detail = "undefined symbol(s) not provided by DT_NEEDED (" +
+                     neededList + "): ";
+            for (size_t i = 0; i < bad.size() && i < 8; i++)
+                detail += (i ? ", " : "") + bad[i];
+            if (bad.size() > 8)
+                detail += ", +" + num(bad.size() - 8) + " more";
+            detail += " (" + num(bad.size()) + " total; dlopen would "
+                      "fail with cannot locate symbol)";
+        }
+        ck.check(name + " undefined symbols", bad.empty(), detail);
+    }
     // Entry symbol is reported either way: a native-carrier .so is
     // expected to export ANativeActivity_onCreate and an
     // Activity-carrier .so a Java_* JNI entry, but structural
