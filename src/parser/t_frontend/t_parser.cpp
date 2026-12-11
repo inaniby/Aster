@@ -87,8 +87,14 @@ public:
                 break;
             }
             if (isKw("包名")) {
-                if (!ann.annotations.empty() || ann.hasCode)
-                    failAtCurrent("TD-F-201", "注解不能出现在包名声明之前");
+                // P6 batch 2: annotations before 包名 are package-level
+                // annotations (@输出名("com.google.component") in
+                // 组件/安卓_窗口组件基础类.t); they ride on the program
+                // and lowering records them against the package name.
+                if (ann.hasCode)
+                    failAtCurrent("TD-F-201", "@code 不能出现在包名声明之前");
+                for (auto& a : ann.annotations)
+                    prog.packageAnnotations.push_back(std::move(a));
                 if (sawPackage)
                     failAtCurrent("TD-F-201", "包名声明只能出现一次");
                 if (!prog.classes.empty())
@@ -146,7 +152,7 @@ public:
                 if (!check(TTokenKind::Comma)) break;
                 advance();
             }
-            expect(TTokenKind::Greater, ">");
+            expectGreater();
         }
         // Single inheritance: `: 基类`.
         if (check(TTokenKind::Colon)) {
@@ -823,11 +829,18 @@ public:
             form.kind = TLoopKind::Count;
             form.varName = advance().text;
             advance(); // ,
+            // P6 batch 2: an empty slot is an omitted value, like a
+            // call hole (`循环(i,,取数组长度(字段集))` in JVM_反射.t:
+            // start omitted = 0). The end slot may not be omitted.
             std::vector<TExprPtr> exprs;
-            exprs.push_back(parseExpression());
-            while (check(TTokenKind::Comma)) {
+            while (true) {
+                if (check(TTokenKind::Comma) ||
+                    check(TTokenKind::RParen))
+                    exprs.push_back(nullptr);
+                else
+                    exprs.push_back(parseExpression());
+                if (!check(TTokenKind::Comma)) break;
                 advance();
-                exprs.push_back(parseExpression());
             }
             if (exprs.size() == 1) {
                 form.end = exprs[0];
@@ -842,6 +855,8 @@ public:
                 failAtCurrent("TD-F-201",
                               "计数循环最多三个表达式（起始、结束、步长）");
             }
+            if (!form.end)
+                failAtCurrent("TD-F-201", "计数循环缺少结束表达式");
         } else {
             TExprPtr first = parseExpression();
             if (check(TTokenKind::Arrow)) {
@@ -959,7 +974,7 @@ public:
                 if (!check(TTokenKind::Comma)) break;
                 advance();
             }
-            expect(TTokenKind::Greater, ">");
+            expectGreater();
         }
         // Array dimensions, each optionally with a capacity expression.
         while (check(TTokenKind::LBracket)) {
@@ -1528,6 +1543,32 @@ public:
             return true;
         }
         return false;
+    }
+    // Close a generic argument list, splitting `>>` / `>>>` into one
+    // consumed `>` plus a pushed-back remainder token (P6 batch 2:
+    // 遍历器<键值表条目<模板类型1, 模板类型2>> in JVM_基本数据结构.t).
+    void expectGreater() {
+        if (check(TTokenKind::Greater)) {
+            advance();
+            return;
+        }
+        if (check(TTokenKind::ShiftRight) ||
+            check(TTokenKind::ShiftRightUnsigned)) {
+            TToken rest = current();
+            rest.kind = check(TTokenKind::ShiftRight)
+                            ? TTokenKind::Greater
+                            : TTokenKind::ShiftRight;
+            rest.text = rest.kind == TTokenKind::Greater ? ">" : ">>";
+            toks_[pos_].kind = TTokenKind::Greater;
+            toks_[pos_].text = ">";
+            toks_.insert(toks_.begin() + static_cast<long>(pos_) + 1,
+                         rest);
+            advance();
+            return;
+        }
+        failAtCurrent("TD-F-201",
+                      std::string("期望>，遇到“") + describeCurrent() +
+                          "”");
     }
     void expect(TTokenKind kind, const char* what) {
         if (!check(kind))

@@ -425,6 +425,12 @@ struct TClassDecl {
 // src/ir/t_lowering_spec.h; the name and namespace must not change.
 struct TProgram {
     std::string sourceFile;
+    // P6 batch 2: annotations written before the 包名 declaration
+    // (e.g. @输出名("com.google.component") in
+    // 组件/安卓_窗口组件基础类.t) are package-level annotations;
+    // lowering records them against the package name, never drops
+    // them silently.
+    std::vector<TAnnotation> packageAnnotations;
     // Empty when the file has no 包名 declaration.
     std::string packageName;
     std::vector<TClassDecl> classes;
@@ -437,9 +443,15 @@ struct TProgram {
 
 struct TJTypeRef {
     // Dotted name, e.g. `String`, `android.graphics.Color`, `int`.
+    // P6 batch 2: also `#ncls<集合<模板类型1>>` / `#cls<可视化组件>` /
+    // `#类型` hash types (the whole hash form rides in `name`), and
+    // `?` for a wildcard generic argument (bound below).
     std::string name;
     std::vector<TJTypeRef> genericArgs; // `Map<String, Integer>`
     int arrayDims = 0; // `int[][]` -> 2
+    // Wildcard bound: "" (plain `?` or not a wildcard), "extends" or
+    // "super"; the bound type is genericArgs[0] when present.
+    std::string wildcardBound;
     TNodePos pos;
 };
 
@@ -475,6 +487,7 @@ enum class TJExprKind {
     Assign,     // = += -= *= /= %= &= |= ^= <<= >>= >>>= (last three are
                 // rejected by the parser; kept for the diagnostic path)
     Lambda,     // (params) -> expr | (params) -> { stmts }
+    MethodRef,  // String[]::new / String::valueOf (P6 batch 2)
     Paren,      // (expr)
 };
 
@@ -517,6 +530,8 @@ struct TJParam {
 };
 
 struct TJAnonMethod {
+    // P6 batch 2: annotations before the method (@Override).
+    std::vector<std::string> annotations;
     std::vector<std::string> modifiers;
     bool hasReturnType = false;
     TJTypeRef returnType;
@@ -540,6 +555,9 @@ enum class TJStmtKind {
     Break,
     Continue,
     Empty,   // lone `;`
+    Fragment, // split-@code try fragment (P6 batch 2): `try {` alone
+              // in one @code block, the matching `} catch (...) {...}`
+              // in a later one, .t statements between
 };
 
 struct TJVarDeclarator {
@@ -560,6 +578,9 @@ struct TJCatch {
 struct TJStmt {
     TJStmtKind kind = TJStmtKind::Empty;
     TNodePos pos;
+    // Fragment: "try-open" / "catch-close" / "finally-close" /
+    // "close" (a lone `}` closing a split try/finally).
+    std::string fragmentKind;
     std::vector<TJStmtPtr> stmts; // Block
     // VarDecl:
     bool isFinal = false;

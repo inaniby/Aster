@@ -72,10 +72,70 @@ public:
                 advance();
                 continue;
             }
+            // P6 batch 2 split-@code try: a slice may open with the
+            // closing half `} catch (...) { ... }` / `} finally {...}`
+            // whose `try {` sat in an earlier @code block with .t
+            // statements between (Java/JVM_反射.t 设置字段值). Only at
+            // the top level of a slice, never inside a block.
+            if (check(TTokenKind::RBrace)) {
+                out.push_back(parseTryCloseFragment());
+                continue;
+            }
             TJStmtPtr stmt = parseStatement();
             if (stmt) out.push_back(stmt);
         }
         return out;
+    }
+
+    // `} catch (T e) { ... }` (possibly repeated catches, optional
+    // finally), `} finally { ... }`, or a lone `}` closing a split
+    // try/finally. The bodies parse as ordinary blocks; the whole
+    // fragment lowers as part of its @code placeholder (P7), exactly
+    // like the matching try-open fragment.
+    TJStmtPtr parseTryCloseFragment() {
+        TToken begin = advance(); // }
+        auto stmt = std::make_shared<TJStmt>();
+        stmt->kind = TJStmtKind::Fragment;
+        stmt->fragmentKind = "close";
+        bool any = false;
+        while (isCurIdent("catch")) {
+            any = true;
+            stmt->fragmentKind = "catch-close";
+            advance(); // catch
+            expect(TTokenKind::LParen, "(");
+            TJCatch c;
+            c.pos = posOf(current());
+            c.type = parseType();
+            if (check(TTokenKind::Pipe))
+                failUnsupported("多 catch 类型 (T1 | T2 e) 不在方案 A 子集内");
+            c.name = expectIdent("catch 参数名").text;
+            expect(TTokenKind::RParen, ")");
+            // `} catch (...) {` at slice end: the body is .t code and
+            // a later @code slice carries the closing `}`.
+            if (check(TTokenKind::LBrace) &&
+                pos_ + 1 >= toks_.size() && pushed_.empty()) {
+                advance(); // {
+                stmt->catches.push_back(c);
+                stmt->pos = rangeFrom(begin, prev());
+                return stmt;
+            }
+            c.body = parseBlock();
+            stmt->catches.push_back(c);
+        }
+        if (isCurIdent("finally")) {
+            advance(); // finally
+            stmt->hasFinally = true;
+            if (!any) stmt->fragmentKind = "finally-close";
+            if (check(TTokenKind::LBrace) &&
+                pos_ + 1 >= toks_.size() && pushed_.empty()) {
+                advance(); // {
+                stmt->pos = rangeFrom(begin, prev());
+                return stmt;
+            }
+            stmt->finallyBody = parseBlock();
+        }
+        stmt->pos = rangeFrom(begin, prev());
+        return stmt;
     }
 
     TJExprPtr parseSingleExpr() {
@@ -458,7 +518,33 @@ private:
             failUnsupported("try-with-resources 不在方案 A 子集内");
         auto stmt = std::make_shared<TJStmt>();
         stmt->kind = TJStmtKind::Try;
-        stmt->tryBody = parseBlock();
+        // P6 batch 2 split-@code try: the slice ends inside the try
+        // block (`try {` alone, or with prefix Java statements as in
+        // JVM_反射.t 根据类型寻找字段2); the rest of the body is .t
+        // code and the `} catch ...` sits in a later @code block.
+        if (check(TTokenKind::LBrace)) {
+            TToken brace = advance(); // {
+            std::vector<TJStmtPtr> stmts =
+                parseStatementListUntilRBrace();
+            if (atEnd()) {
+                auto frag = std::make_shared<TJStmt>();
+                frag->kind = TJStmtKind::Fragment;
+                frag->fragmentKind = "try-open";
+                frag->tryBody = std::make_shared<TJStmt>();
+                frag->tryBody->kind = TJStmtKind::Block;
+                frag->tryBody->stmts = stmts;
+                frag->tryBody->pos = rangeFrom(brace, prev());
+                frag->pos = rangeFrom(begin, prev());
+                return frag;
+            }
+            TToken end = advance(); // }
+            stmt->tryBody = std::make_shared<TJStmt>();
+            stmt->tryBody->kind = TJStmtKind::Block;
+            stmt->tryBody->stmts = stmts;
+            stmt->tryBody->pos = rangeFrom(brace, end);
+        } else {
+            stmt->tryBody = parseBlock(); // reports the missing {
+        }
         while (isCurIdent("catch")) {
             advance(); // catch
             expect(TTokenKind::LParen, "(");
@@ -573,6 +659,20 @@ private:
             pushed_.clear();
             try {
                 (void)parseType();
+                // P6 batch 2: constructor fragment with a hash type
+                // and no return type: `public #cls<提示框>(...) {`
+                // (组件/安卓_提示框.t) is a member fragment (504),
+                // not a statement error.
+                if (j > save.pos && pos_ < toks_.size() &&
+                    toks_[pos_].kind == TTokenKind::LParen) {
+                    std::size_t close = findMatchingParen(pos_);
+                    if (close != static_cast<std::size_t>(-1) &&
+                        close + 1 < toks_.size() &&
+                        toks_[close + 1].kind == TTokenKind::LBrace) {
+                        restoreCursor(save);
+                        return true;
+                    }
+                }
                 if (pos_ < toks_.size() && isIdentTok(toks_[pos_])) {
                     ++pos_;
                     if (pos_ < toks_.size() &&
@@ -797,36 +897,110 @@ private:
     // or an initializer), not part of the type — consuming them here
     // would misread `new int[][]{...}` as instance creation and
     // `new byte[Math.max(...)]` as a malformed `[]`.
+    // P6 batch 2 hash type: `#ncls<集合<模板类型1>>`, `#cls<可视化组件>`
+    // or a plain `#类型` used where a Java type is expected (variable
+    // declaration, generic argument, `new #ncls<...>(...)`, cast
+    // `(#cls<...>) x`, anonymous-class parameter). The whole hash
+    // form rides in TJTypeRef::name; resolving it to the bound class
+    // is binding/P7 work, exactly like #cls in expression position.
+    // A `>>` closing both the hash type and an enclosing generic
+    // list (`Vector<#ncls<T>>`) pushes the excess `>` back.
+    std::string parseHashTypeName() {
+        TToken hash = advance(); // #
+        if (atEnd() || !isIdentTok(current()))
+            fail("TD-F-201", "期望类型名", posOf(hash));
+        std::string name = advance().text;
+        if (!check(TTokenKind::Less)) return "#" + name; // #类型
+        if ((name == "cls" || name == "ncls" || name == "mem" ||
+             name == "expr" || name == "get" || name == "set" ||
+             name == "sys" || name == "错误") == false)
+            return "#" + name; // #name<...> is a comparison, not a type
+        // Scan to the matching `>` by depth (`>>` counts two).
+        std::size_t j = pos_;
+        int depth = 0;
+        bool found = false;
+        int excess = 0;
+        for (; j < toks_.size(); ++j) {
+            TTokenKind k = toks_[j].kind;
+            if (k == TTokenKind::Less) ++depth;
+            else if (k == TTokenKind::Greater) {
+                --depth;
+                if (depth == 0) { found = true; break; }
+            } else if (k == TTokenKind::ShiftRight) {
+                depth -= 2;
+                if (depth <= 0) { found = true; excess = -depth; break; }
+            } else if (k == TTokenKind::ShiftRightUnsigned) {
+                depth -= 3;
+                if (depth <= 0) { found = true; excess = -depth; break; }
+            }
+        }
+        if (!found)
+            fail("TD-F-402", "#" + name + "<…> 的尖括号未闭合",
+                 posOf(hash));
+        std::string inner = sliceText(pos_ + 1, j - 1);
+        pos_ = j + 1; // consume through the closing token
+        for (int i = 0; i < excess; ++i) {
+            TToken synthetic;
+            synthetic.kind = TTokenKind::Greater;
+            synthetic.text = ">";
+            synthetic.pos = toks_[j].pos;
+            synthetic.byteLength = 1;
+            pushed_.push_back(synthetic);
+        }
+        return "#" + name + "<" + inner + ">";
+    }
+
+    // One generic argument: a type, or a wildcard `?` / `? extends T`
+    // / `? super T` (P6 batch 2: Stream<? extends ZipEntry>,
+    // Class<?>). The bound rides in genericArgs[0]; erasure/binding
+    // is P7, the @code block lowers as a placeholder either way.
+    TJTypeRef parseGenericArg() {
+        if (!check(TTokenKind::Question)) return parseType();
+        TToken q = advance(); // ?
+        TJTypeRef type;
+        type.name = "?";
+        type.pos = posOf(q);
+        if (isCurIdent("extends") || isCurIdent("super")) {
+            type.wildcardBound = advance().text;
+            type.genericArgs.push_back(parseType());
+        }
+        type.pos.endLine = prev().line();
+        type.pos.endColumn = prev().column();
+        return type;
+    }
+
     TJTypeRef parseType(bool withDims = true) {
         TToken begin = current();
         TJTypeRef type;
         type.pos = posOf(begin);
-        if (!isIdentTok(current()))
-            failAtCurrent("TD-F-201", "期望类型名");
-        type.name = advance().text;
-        while (check(TTokenKind::Dot)) {
-            advance();
-            type.name += ".";
-            type.name += expectIdent("类型名").text;
-        }
-        if (check(TTokenKind::Less)) {
-            advance(); // <
-            if (check(TTokenKind::Greater)) {
-                // Diamond `<>`: no type arguments (only meaningful after
-                // `new`; recorded as an empty argument list).
+        if (check(TTokenKind::Hash)) {
+            type.name = parseHashTypeName();
+        } else {
+            if (!isIdentTok(current()))
+                failAtCurrent("TD-F-201", "期望类型名");
+            type.name = advance().text;
+            while (check(TTokenKind::Dot)) {
                 advance();
-            } else {
-                while (true) {
-                    if (check(TTokenKind::Question))
-                        failUnsupported("通配符类型参数 (? / ? extends …) 不在方案 A 子集内");
-                    type.genericArgs.push_back(parseType());
-                    if (check(TTokenKind::Comma)) {
-                        advance();
-                        continue;
+                type.name += ".";
+                type.name += expectIdent("类型名").text;
+            }
+            if (check(TTokenKind::Less)) {
+                advance(); // <
+                if (check(TTokenKind::Greater)) {
+                    // Diamond `<>`: no type arguments (only meaningful
+                    // after `new`; recorded as an empty argument list).
+                    advance();
+                } else {
+                    while (true) {
+                        type.genericArgs.push_back(parseGenericArg());
+                        if (check(TTokenKind::Comma)) {
+                            advance();
+                            continue;
+                        }
+                        break;
                     }
-                    break;
+                    expectGreater();
                 }
-                expectGreater();
             }
         }
         while (withDims && check(TTokenKind::LBracket)) {
@@ -1038,6 +1212,33 @@ private:
                 if (check(TTokenKind::LParen)) {
                     expr = parseCallArgs(expr);
                 }
+                continue;
+            }
+            // P6 batch 2 method reference: `String[]::new`,
+            // `String::valueOf`. The receiver is the expression so
+            // far (a type name / array type rides as Ident + dims in
+            // the name); binding is P7 placeholder work.
+            if (check(TTokenKind::ColonColon) ||
+                (check(TTokenKind::LBracket) &&
+                 peekAt(1).kind == TTokenKind::RBracket &&
+                 peekAt(2).kind == TTokenKind::ColonColon)) {
+                std::string dims;
+                while (check(TTokenKind::LBracket) &&
+                       peekAt(1).kind == TTokenKind::RBracket) {
+                    advance();
+                    advance();
+                    dims += "[]";
+                }
+                advance(); // ::
+                TToken name = expectIdent("方法引用名");
+                auto ref = std::make_shared<TJExpr>();
+                ref->kind = TJExprKind::MethodRef;
+                ref->object = expr;
+                ref->name = dims + "::" + name.text;
+                ref->pos = expr->pos;
+                ref->pos.endLine = name.line();
+                ref->pos.endColumn = name.column();
+                expr = ref;
                 continue;
             }
             if (check(TTokenKind::LBracket)) {
@@ -1345,20 +1546,43 @@ private:
 
     void parseAnonClassBody(const TJExprPtr& expr) {
         expect(TTokenKind::LBrace, "{");
+        std::vector<std::string> pendingAnnotations;
         while (!atEnd() && !check(TTokenKind::RBrace)) {
             if (check(TTokenKind::Semicolon)) {
                 advance();
                 continue;
             }
-            if (check(TTokenKind::At))
-                failMemberFragment("匿名类内的注解");
+            // P6 batch 2: annotations before an anonymous-class
+            // method (@Override in 结绳_数组操作.t 排序) are recorded
+            // on the method, not a member fragment.
+            if (check(TTokenKind::At)) {
+                advance(); // @
+                std::string ann = expectIdent("注解名").text;
+                while (check(TTokenKind::Dot)) {
+                    advance();
+                    ann += "." + expectIdent("注解名").text;
+                }
+                if (check(TTokenKind::LParen)) {
+                    int depth = 0;
+                    do {
+                        if (check(TTokenKind::LParen)) ++depth;
+                        else if (check(TTokenKind::RParen)) --depth;
+                        advance();
+                    } while (!atEnd() && depth > 0);
+                }
+                pendingAnnotations.push_back(ann);
+                continue;
+            }
             if (check(TTokenKind::LBrace))
                 failMemberFragment("匿名类内的实例初始化块");
             if (looksLikeFieldDecl())
                 failMemberFragment("匿名类内的字段声明");
             if (!looksLikeMethodDecl())
                 failAtCurrent("TD-F-201", "匿名类体内只许写方法声明");
-            expr->anonMethods.push_back(parseAnonMethod());
+            TJAnonMethod method = parseAnonMethod();
+            method.annotations = pendingAnnotations;
+            pendingAnnotations.clear();
+            expr->anonMethods.push_back(method);
         }
         if (atEnd())
             fail("TD-F-201", "匿名类体未闭合，缺少 }", whole_);
