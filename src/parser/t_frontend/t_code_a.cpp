@@ -1,0 +1,1602 @@
+// @code scheme-A subset parser — implementation. See t_code_a.h for the
+// accept/reject rules. Mirrors tiecc's code_a.cpp statement forms and
+// member-fragment detection (looks_like_method_decl / looks_like_field_decl
+// / looks_like_var_decl), adapted to the .t token kinds and the TJ* AST.
+#include "parser/t_frontend/t_code_a.h"
+
+#include <deque>
+#include <utility>
+
+namespace aster {
+namespace tfrontend {
+
+namespace {
+
+const char* kUnsupportedSuffix =
+    "，该 Java 形态不在方案 A 子集内，请改用绑定声明 + 结绳代码";
+
+bool isJavaModifier(const std::string& text) {
+    static const char* kWords[] = {
+        "public", "private", "protected", "static", "final",
+        "abstract", "synchronized", "native", "transient",
+        "volatile", "strictfp",
+    };
+    for (const char* w : kWords)
+        if (text == w) return true;
+    return false;
+}
+
+bool isIdentTok(const TToken& t) { return t.kind == TTokenKind::Ident; }
+bool isIdentText(const TToken& t, const char* text) {
+    return t.kind == TTokenKind::Ident && t.text == text;
+}
+
+TNodePos posOf(const TToken& t) {
+    TNodePos p;
+    p.line = t.line();
+    p.column = t.column();
+    p.endLine = t.line();
+    p.endColumn = t.column();
+    return p;
+}
+
+// Number of Unicode code points in a UTF-8 string.
+std::size_t utf8CodePointLength(const std::string& text) {
+    std::size_t n = 0;
+    for (unsigned char c : text)
+        if ((c & 0xC0) != 0x80) ++n;
+    return n;
+}
+
+TNodePos rangeFrom(const TToken& first, const TToken& last) {
+    TNodePos p;
+    p.line = first.line();
+    p.column = first.column();
+    p.endLine = last.line();
+    // End column: last token's start column + its width in code points.
+    p.endColumn = last.column() +
+                  static_cast<unsigned>(utf8CodePointLength(last.text));
+    return p;
+}
+
+class CodeAParser {
+public:
+    CodeAParser(const std::vector<TToken>& tokens, const std::string& source,
+                const TNodePos& whole)
+        : toks_(tokens), source_(source), whole_(whole) {}
+
+    std::vector<TJStmtPtr> parseStatementList() {
+        std::vector<TJStmtPtr> out;
+        while (!atEnd()) {
+            if (check(TTokenKind::Semicolon)) {
+                advance();
+                continue;
+            }
+            TJStmtPtr stmt = parseStatement();
+            if (stmt) out.push_back(stmt);
+        }
+        return out;
+    }
+
+    TJExprPtr parseSingleExpr() {
+        if (atEnd())
+            fail("TD-F-201", "行内 code 后无内容", whole_);
+        TJExprPtr expr = parseExpression();
+        if (!atEnd() && !check(TTokenKind::Semicolon))
+            failAtCurrent("TD-F-201", "行内 code 后有多余内容");
+        return expr;
+    }
+
+    // Parse statements until `}` (not consumed) or end of slice.
+    std::vector<TJStmtPtr> parseStatementListUntilRBrace() {
+        std::vector<TJStmtPtr> out;
+        while (!atEnd() && !check(TTokenKind::RBrace)) {
+            if (check(TTokenKind::Semicolon)) {
+                advance();
+                continue;
+            }
+            TJStmtPtr stmt = parseStatement();
+            if (stmt) out.push_back(stmt);
+        }
+        return out;
+    }
+
+private:
+    const std::vector<TToken>& toks_;
+    const std::string& source_;
+    TNodePos whole_;
+    std::size_t pos_ = 0;
+    std::deque<TToken> pushed_; // pushback (synthetic `>` from `>>` splits)
+    TToken lastConsumed_;
+    bool hasLast_ = false;
+    int loopDepth_ = 0;
+    int anonLambdaDepth_ = 0; // anonymous-class / lambda nesting level
+
+    // -- cursor ------------------------------------------------------------
+    bool atEnd() const {
+        return pushed_.empty() && pos_ >= toks_.size();
+    }
+    const TToken& current() {
+        if (!pushed_.empty()) return pushed_.front();
+        return toks_[pos_];
+    }
+    const TToken& peekAt(std::size_t k) {
+        if (k < pushed_.size()) return pushed_[k];
+        std::size_t idx = pos_ + (k - pushed_.size());
+        if (idx >= toks_.size()) return toks_.back();
+        return toks_[idx];
+    }
+    TToken advance() {
+        TToken t = current();
+        if (!pushed_.empty()) pushed_.pop_front();
+        else ++pos_;
+        lastConsumed_ = t;
+        hasLast_ = true;
+        return t;
+    }
+    bool check(TTokenKind kind) { return !atEnd() && current().kind == kind; }
+    bool match(TTokenKind kind) {
+        if (!check(kind)) return false;
+        advance();
+        return true;
+    }
+    bool isCurIdent(const char* text) {
+        return !atEnd() && isIdentText(current(), text);
+    }
+    TToken prev() {
+        if (hasLast_) return lastConsumed_;
+        return toks_.front();
+    }
+
+    // -- diagnostics -------------------------------------------------------
+    [[noreturn]] void fail(const std::string& code, const std::string& msg,
+                           const TNodePos& pos) {
+        throw TParseError(code, msg, pos.line, pos.column);
+    }
+    [[noreturn]] void failAtCurrent(const std::string& code,
+                                    const std::string& msg) {
+        if (atEnd()) fail(code, msg, whole_);
+        fail(code, msg, posOf(current()));
+    }
+    [[noreturn]] void failUnsupported(const std::string& what) {
+        fail("TD-F-504",
+             "暂不支持：@code 的该 Java 形态不在方案 A 子集内，第 3 阶段仍"
+             "不支持该形态：" +
+                 what + kUnsupportedSuffix,
+             whole_);
+    }
+    [[noreturn]] void failMemberFragment(const std::string& what) {
+        fail("TD-F-504",
+             "类成员片段不在方案 A 子集内：" + what +
+                 "；@code 只接受方法体语句，该成员片段须 P7 处理",
+             whole_);
+    }
+
+    TToken expect(TTokenKind kind, const char* what) {
+        if (!check(kind))
+            failAtCurrent("TD-F-201",
+                          std::string("期望 ") + what + "，实际为 " +
+                              describeCurrent());
+        return advance();
+    }
+    TToken expectIdent(const char* what) {
+        if (atEnd() || !isIdentTok(current()))
+            failAtCurrent("TD-F-201",
+                          std::string("期望 ") + what + "，实际为 " +
+                              describeCurrent());
+        return advance();
+    }
+    std::string describeCurrent() {
+        if (atEnd()) return "输入结束";
+        return "“" + current().text + "”";
+    }
+
+    // Slice raw source text covered by tokens [first, last] (inclusive
+    // token indices into toks_).
+    std::string sliceText(std::size_t first, std::size_t last) const {
+        if (first > last || first >= toks_.size()) return "";
+        if (last >= toks_.size()) last = toks_.size() - 1;
+        std::size_t begin = toks_[first].pos.byteOffset;
+        std::size_t end = toks_[last].pos.byteOffset + toks_[last].byteLength;
+        if (begin > source_.size() || end > source_.size() || end < begin)
+            return "";
+        return source_.substr(begin, end - begin);
+    }
+
+    // -- statements --------------------------------------------------------
+    void expectStmtEnd() {
+        if (check(TTokenKind::Semicolon)) {
+            advance();
+            return;
+        }
+        if (atEnd()) return;
+        if (check(TTokenKind::RBrace)) return;
+        if (current().line() > prev().line()) return;
+        failAtCurrent("TD-F-201", "语句后缺少 ;");
+    }
+
+    TJStmtPtr parseBlock() {
+        TToken begin = expect(TTokenKind::LBrace, "{");
+        std::vector<TJStmtPtr> stmts = parseStatementListUntilRBrace();
+        if (atEnd())
+            fail("TD-F-201", "语句块未闭合，缺少 }", posOf(begin));
+        TToken end = advance(); // }
+        auto block = std::make_shared<TJStmt>();
+        block->kind = TJStmtKind::Block;
+        block->stmts = stmts;
+        block->pos = rangeFrom(begin, end);
+        return block;
+    }
+
+    TJStmtPtr parseBlockOrSingle() {
+        if (check(TTokenKind::LBrace)) return parseBlock();
+        TJStmtPtr single = parseStatement();
+        auto block = std::make_shared<TJStmt>();
+        block->kind = TJStmtKind::Block;
+        if (single) block->stmts.push_back(single);
+        block->pos = single ? single->pos : posOf(current());
+        return block;
+    }
+
+    TJStmtPtr parseStatement() {
+        if (check(TTokenKind::Semicolon)) {
+            advance();
+            return nullptr; // empty statement
+        }
+        if (check(TTokenKind::LBrace))
+            failUnsupported("裸块 { … } 只可作 if/循环/try 的体，不能作独立语句");
+        if (check(TTokenKind::At))
+            failUnsupported("注解不在方案 A 子集内");
+        if (isCurIdent("switch"))
+            failUnsupported("switch 请改用 假如");
+        if (isCurIdent("synchronized"))
+            failUnsupported("synchronized 不在方案 A 子集内");
+        if (isCurIdent("assert"))
+            failUnsupported("assert 不在方案 A 子集内");
+        if (isCurIdent("class") || isCurIdent("interface") ||
+            isCurIdent("enum"))
+            failMemberFragment("类/接口/枚举声明");
+        if (isCurIdent("package") || isCurIdent("import"))
+            failUnsupported("包/导入声明不在方案 A 子集内");
+        if (isCurIdent("case") || isCurIdent("default"))
+            failUnsupported("case/default 只在 switch 内出现，switch 不在方案 A 子集内");
+        if (isCurIdent("extends") || isCurIdent("implements"))
+            failMemberFragment("继承/实现声明");
+        if (isCurIdent("if")) return parseIf();
+        if (isCurIdent("for")) return parseFor();
+        if (isCurIdent("while")) return parseWhile();
+        if (isCurIdent("do")) return parseDoWhile();
+        if (isCurIdent("try")) return parseTry();
+        if (isCurIdent("return")) return parseReturn();
+        if (isCurIdent("throw")) return parseThrow();
+        if (isCurIdent("break") || isCurIdent("continue"))
+            return parseBreakContinue();
+        if (looksLikeMethodDecl())
+            failMemberFragment("方法/构造声明");
+        if (looksLikeFieldDecl())
+            failMemberFragment("字段声明");
+        if (looksLikeVarDecl()) {
+            std::vector<TJStmtPtr> decls = parseVarDeclList();
+            if (decls.size() == 1) return decls[0];
+            auto block = std::make_shared<TJStmt>();
+            block->kind = TJStmtKind::Block;
+            block->stmts = decls;
+            block->pos = decls.front()->pos;
+            block->pos.endLine = decls.back()->pos.endLine;
+            block->pos.endColumn = decls.back()->pos.endColumn;
+            return block;
+        }
+        // Expression statement (incl. assignment).
+        TToken begin = current();
+        TJExprPtr expr = parseExpression();
+        expectStmtEnd();
+        auto stmt = std::make_shared<TJStmt>();
+        stmt->kind = TJStmtKind::ExprStmt;
+        stmt->expr = expr;
+        stmt->pos = rangeFrom(begin, prev());
+        return stmt;
+    }
+
+    TJStmtPtr parseIf() {
+        TToken begin = advance(); // if
+        expect(TTokenKind::LParen, "(");
+        TJExprPtr cond = parseExpression();
+        expect(TTokenKind::RParen, ")");
+        auto stmt = std::make_shared<TJStmt>();
+        stmt->kind = TJStmtKind::If;
+        stmt->cond = cond;
+        stmt->thenBranch = parseBlockOrSingle();
+        while (isCurIdent("else")) {
+            advance(); // else
+            if (isCurIdent("if")) {
+                advance(); // if
+                expect(TTokenKind::LParen, "(");
+                TJExprPtr elifCond = parseExpression();
+                expect(TTokenKind::RParen, ")");
+                TJStmtPtr elifBlock = parseBlockOrSingle();
+                stmt->elseIfs.push_back({elifCond, elifBlock});
+                continue;
+            }
+            stmt->hasElse = true;
+            stmt->elseBranch = parseBlockOrSingle();
+            break;
+        }
+        stmt->pos = rangeFrom(begin, prev());
+        return stmt;
+    }
+
+    TJStmtPtr parseWhile() {
+        TToken begin = advance(); // while
+        expect(TTokenKind::LParen, "(");
+        TJExprPtr cond = parseExpression();
+        expect(TTokenKind::RParen, ")");
+        ++loopDepth_;
+        TJStmtPtr body = parseBlockOrSingle();
+        --loopDepth_;
+        auto stmt = std::make_shared<TJStmt>();
+        stmt->kind = TJStmtKind::While;
+        stmt->cond = cond;
+        stmt->body = body;
+        stmt->pos = rangeFrom(begin, prev());
+        return stmt;
+    }
+
+    TJStmtPtr parseDoWhile() {
+        TToken begin = advance(); // do
+        ++loopDepth_;
+        TJStmtPtr body = parseBlockOrSingle();
+        --loopDepth_;
+        if (!isCurIdent("while"))
+            failAtCurrent("TD-F-201", "do 后缺少 while");
+        advance(); // while
+        expect(TTokenKind::LParen, "(");
+        TJExprPtr cond = parseExpression();
+        expect(TTokenKind::RParen, ")");
+        expectStmtEnd();
+        auto stmt = std::make_shared<TJStmt>();
+        stmt->kind = TJStmtKind::DoWhile;
+        stmt->body = body;
+        stmt->cond = cond;
+        stmt->pos = rangeFrom(begin, prev());
+        return stmt;
+    }
+
+    bool looksLikeEnhancedFor() {
+        // Speculative parse: `for ([final] Type var :`. The caller
+        // (parseFor) saves and restores the cursor around this call.
+        try {
+            if (isCurIdent("final")) advance();
+            (void)parseType();
+            if (atEnd() || !isIdentTok(current())) return false;
+            advance(); // var name
+            return check(TTokenKind::Colon);
+        } catch (const TParseError&) {
+            return false;
+        }
+    }
+
+    TJStmtPtr parseFor() {
+        TToken begin = advance(); // for
+        expect(TTokenKind::LParen, "(");
+        auto stmt = std::make_shared<TJStmt>();
+        stmt->kind = TJStmtKind::For;
+        // Speculative enhanced-for check (restores the cursor on failure).
+        std::size_t savePos = pos_;
+        std::deque<TToken> savePushed = pushed_;
+        bool enhanced = false;
+        try {
+            enhanced = looksLikeEnhancedFor();
+        } catch (...) {
+            enhanced = false;
+        }
+        pos_ = savePos;
+        pushed_ = savePushed;
+        if (enhanced) {
+            stmt->isEnhanced = true;
+            std::vector<TJStmtPtr> vars = parseVarDeclarators();
+            if (vars.size() != 1)
+                fail("TD-F-201", "增强 for 只许声明一个循环变量", posOf(begin));
+            stmt->enhancedVar = vars[0];
+            if (!check(TTokenKind::Colon))
+                failAtCurrent("TD-F-201", "增强 for 缺少 :");
+            advance(); // :
+            stmt->iterable = parseExpression();
+            expect(TTokenKind::RParen, ")");
+            ++loopDepth_;
+            stmt->body = parseBlockOrSingle();
+            --loopDepth_;
+            stmt->pos = rangeFrom(begin, prev());
+            return stmt;
+        }
+        // Classic three-part for.
+        if (!check(TTokenKind::Semicolon)) {
+            if (looksLikeVarDecl()) {
+                std::vector<TJStmtPtr> vars = parseVarDeclarators();
+                for (auto& v : vars) stmt->inits.push_back(v);
+            } else {
+                while (true) {
+                    TJExprPtr e = parseExpression();
+                    auto es = std::make_shared<TJStmt>();
+                    es->kind = TJStmtKind::ExprStmt;
+                    es->expr = e;
+                    es->pos = e->pos;
+                    stmt->inits.push_back(es);
+                    if (!check(TTokenKind::Comma)) break;
+                    advance();
+                }
+                if (check(TTokenKind::Colon))
+                    failAtCurrent("TD-F-201", "增强 for 须声明循环变量");
+            }
+        }
+        expect(TTokenKind::Semicolon, ";");
+        if (!check(TTokenKind::Semicolon))
+            stmt->forCond = parseExpression();
+        expect(TTokenKind::Semicolon, ";");
+        if (!check(TTokenKind::RParen)) {
+            while (true) {
+                TJExprPtr e = parseExpression();
+                auto es = std::make_shared<TJStmt>();
+                es->kind = TJStmtKind::ExprStmt;
+                es->expr = e;
+                es->pos = e->pos;
+                stmt->updates.push_back(es);
+                if (!check(TTokenKind::Comma)) break;
+                advance();
+            }
+        }
+        expect(TTokenKind::RParen, ")");
+        ++loopDepth_;
+        stmt->body = parseBlockOrSingle();
+        --loopDepth_;
+        stmt->pos = rangeFrom(begin, prev());
+        return stmt;
+    }
+
+    TJStmtPtr parseTry() {
+        TToken begin = advance(); // try
+        if (check(TTokenKind::LParen))
+            failUnsupported("try-with-resources 不在方案 A 子集内");
+        auto stmt = std::make_shared<TJStmt>();
+        stmt->kind = TJStmtKind::Try;
+        stmt->tryBody = parseBlock();
+        while (isCurIdent("catch")) {
+            advance(); // catch
+            expect(TTokenKind::LParen, "(");
+            TJCatch c;
+            c.pos = posOf(current());
+            c.type = parseType();
+            if (check(TTokenKind::Pipe)) {
+                failUnsupported("多 catch 类型 (T1 | T2 e) 不在方案 A 子集内");
+            }
+            c.name = expectIdent("catch 参数名").text;
+            expect(TTokenKind::RParen, ")");
+            c.body = parseBlock();
+            stmt->catches.push_back(c);
+        }
+        if (isCurIdent("finally")) {
+            advance(); // finally
+            stmt->hasFinally = true;
+            stmt->finallyBody = parseBlock();
+        }
+        if (stmt->catches.empty() && !stmt->hasFinally)
+            fail("TD-F-201", "try 后须跟 catch 或 finally", posOf(begin));
+        stmt->pos = rangeFrom(begin, prev());
+        return stmt;
+    }
+
+    TJStmtPtr parseReturn() {
+        TToken begin = advance(); // return
+        auto stmt = std::make_shared<TJStmt>();
+        stmt->kind = TJStmtKind::Return;
+        // The return value, when present, starts on the same line as
+        // `return` (a value on the next line would be the next statement).
+        if (!check(TTokenKind::Semicolon) && !check(TTokenKind::RBrace) &&
+            !atEnd() && current().line() == begin.line())
+            stmt->expr = parseExpression();
+        expectStmtEnd();
+        stmt->pos = rangeFrom(begin, prev());
+        return stmt;
+    }
+
+    TJStmtPtr parseThrow() {
+        TToken begin = advance(); // throw
+        // Only `throw new <bound exception>(...)` is accepted.
+        if (!isCurIdent("new"))
+            failUnsupported("throw 只许 throw new <已绑定异常>(…)");
+        TJExprPtr expr = parseExpression();
+        if (expr->kind != TJExprKind::New)
+            failUnsupported("throw 只许 throw new <已绑定异常>(…)");
+        expectStmtEnd();
+        auto stmt = std::make_shared<TJStmt>();
+        stmt->kind = TJStmtKind::Throw;
+        stmt->expr = expr;
+        stmt->pos = rangeFrom(begin, prev());
+        return stmt;
+    }
+
+    TJStmtPtr parseBreakContinue() {
+        TToken begin = advance(); // break / continue
+        bool isBreak = begin.text == "break";
+        if (loopDepth_ == 0)
+            fail("TD-F-201",
+                 isBreak ? "break 只许在循环内" : "continue 只许在循环内",
+                 posOf(begin));
+        expectStmtEnd();
+        auto stmt = std::make_shared<TJStmt>();
+        stmt->kind = isBreak ? TJStmtKind::Break : TJStmtKind::Continue;
+        stmt->pos = rangeFrom(begin, prev());
+        return stmt;
+    }
+
+    // -- declaration lookahead (speculative; cursor restored on failure) --
+    struct CursorSave {
+        std::size_t pos;
+        std::deque<TToken> pushed;
+        TToken lastConsumed;
+        bool hasLast;
+    };
+    CursorSave saveCursor() {
+        return CursorSave{pos_, pushed_, lastConsumed_, hasLast_};
+    }
+    void restoreCursor(const CursorSave& s) {
+        pos_ = s.pos;
+        pushed_ = s.pushed;
+        lastConsumed_ = s.lastConsumed;
+        hasLast_ = s.hasLast;
+    }
+
+    // Find the matching close paren for the `(` at index `open` in toks_
+    // (raw vector indices; pushed_ tokens are not involved because the
+    // lookahead runs before any `>>` split is consumed). Returns npos.
+    std::size_t findMatchingParen(std::size_t open) {
+        int depth = 0;
+        for (std::size_t i = open; i < toks_.size(); ++i) {
+            if (toks_[i].kind == TTokenKind::LParen) ++depth;
+            if (toks_[i].kind == TTokenKind::RParen) {
+                --depth;
+                if (depth == 0) return i;
+            }
+        }
+        return static_cast<std::size_t>(-1);
+    }
+
+    bool looksLikeMethodDecl() {
+        // Method / constructor declaration at statement position.
+        std::size_t j = pos_;
+        while (j < toks_.size() && isIdentTok(toks_[j]) &&
+               isJavaModifier(toks_[j].text))
+            ++j;
+        // With a return type: Type Ident (
+        {
+            CursorSave save = saveCursor();
+            pos_ = j;
+            pushed_.clear();
+            try {
+                (void)parseType();
+                if (pos_ < toks_.size() && isIdentTok(toks_[pos_])) {
+                    ++pos_;
+                    if (pos_ < toks_.size() &&
+                        toks_[pos_].kind == TTokenKind::LParen) {
+                        std::size_t close = findMatchingParen(pos_);
+                        if (close != static_cast<std::size_t>(-1)) {
+                            std::size_t after = close + 1;
+                            if (after < toks_.size() &&
+                                isIdentText(toks_[after], "throws")) {
+                                // skip `throws` list up to `{` or `;`
+                                ++after;
+                                while (after < toks_.size() &&
+                                       toks_[after].kind !=
+                                           TTokenKind::LBrace &&
+                                       toks_[after].kind !=
+                                           TTokenKind::Semicolon)
+                                    ++after;
+                            }
+                            if (after < toks_.size() &&
+                                (toks_[after].kind == TTokenKind::LBrace ||
+                                 toks_[after].kind == TTokenKind::Semicolon)) {
+                                restoreCursor(save);
+                                return true;
+                            }
+                        }
+                    }
+                }
+            } catch (const TParseError&) {
+                // fall through to the no-return-type shape
+            }
+            restoreCursor(save);
+        }
+        // Without a return type: Ident ( — only `{` after `)` counts
+        // (a call `foo();` ends with `;` and must not match).
+        if (j < toks_.size() && isIdentTok(toks_[j])) {
+            ++j;
+            if (j < toks_.size() && toks_[j].kind == TTokenKind::LParen) {
+                std::size_t close = findMatchingParen(j);
+                if (close != static_cast<std::size_t>(-1)) {
+                    std::size_t after = close + 1;
+                    if (after < toks_.size() &&
+                        isIdentText(toks_[after], "throws")) {
+                        ++after;
+                        while (after < toks_.size() &&
+                               toks_[after].kind != TTokenKind::LBrace &&
+                               toks_[after].kind != TTokenKind::Semicolon)
+                            ++after;
+                    }
+                    if (after < toks_.size() &&
+                        toks_[after].kind == TTokenKind::LBrace) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    bool looksLikeFieldDecl() {
+        std::size_t j = pos_;
+        bool sawModifier = false;
+        bool onlyFinal = true;
+        while (j < toks_.size() && isIdentTok(toks_[j]) &&
+               isJavaModifier(toks_[j].text)) {
+            sawModifier = true;
+            if (toks_[j].text != "final") onlyFinal = false;
+            ++j;
+        }
+        if (!sawModifier || onlyFinal) return false;
+        if (j < toks_.size() && toks_[j].kind == TTokenKind::LBrace)
+            return true; // static { ... }
+        CursorSave save = saveCursor();
+        pos_ = j;
+        pushed_.clear();
+        try {
+            (void)parseType();
+            if (pos_ >= toks_.size() || !isIdentTok(toks_[pos_])) {
+                restoreCursor(save);
+                return false;
+            }
+            ++pos_; // field name
+            while (pos_ + 1 < toks_.size() &&
+                   toks_[pos_].kind == TTokenKind::LBracket &&
+                   toks_[pos_ + 1].kind == TTokenKind::RBracket)
+                pos_ += 2;
+            if (pos_ >= toks_.size()) {
+                restoreCursor(save);
+                return false;
+            }
+            TTokenKind k = toks_[pos_].kind;
+            bool ok = k == TTokenKind::Semicolon || k == TTokenKind::Assign ||
+                      k == TTokenKind::Comma;
+            restoreCursor(save);
+            return ok;
+        } catch (const TParseError&) {
+            restoreCursor(save);
+            return false;
+        }
+    }
+
+    bool looksLikeVarDecl() {
+        CursorSave save = saveCursor();
+        try {
+            if (isCurIdent("final")) advance();
+            (void)parseType();
+            if (atEnd() || !isIdentTok(current())) {
+                restoreCursor(save);
+                return false;
+            }
+            advance(); // variable name
+            while (check(TTokenKind::LBracket) &&
+                   peekAt(1).kind == TTokenKind::RBracket) {
+                advance();
+                advance();
+            }
+            if (atEnd()) {
+                restoreCursor(save);
+                return false;
+            }
+            TTokenKind k = current().kind;
+            bool ok = k == TTokenKind::Semicolon || k == TTokenKind::Assign ||
+                      k == TTokenKind::Comma;
+            restoreCursor(save);
+            return ok;
+        } catch (const TParseError&) {
+            restoreCursor(save);
+            return false;
+        }
+    }
+
+    // Parse `Type name [= init] [, ...]` (no trailing `;`). Each item is a
+    // VarDecl statement holding one declarator.
+    std::vector<TJStmtPtr> parseVarDeclarators() {
+        bool isFinal = false;
+        if (isCurIdent("final")) {
+            advance();
+            isFinal = true;
+        }
+        TToken typeBegin = current();
+        TJTypeRef type = parseType();
+        bool isVar = typeBegin.kind == TTokenKind::Ident &&
+                     typeBegin.text == "var" && type.name == "var" &&
+                     type.genericArgs.empty() && type.arrayDims == 0;
+        std::vector<TJStmtPtr> out;
+        while (true) {
+            TToken nameTok = expectIdent("变量名");
+            TJVarDeclarator decl;
+            decl.pos = posOf(nameTok);
+            decl.name = nameTok.text;
+            while (check(TTokenKind::LBracket)) {
+                advance();
+                expect(TTokenKind::RBracket, "]");
+                ++decl.arrayDims;
+            }
+            if (isVar && decl.arrayDims > 0)
+                fail("TD-F-201", "var 声明的变量名后不能写 []", posOf(nameTok));
+            if (check(TTokenKind::Assign)) {
+                advance();
+                decl.hasInit = true;
+                decl.init = parseExpression();
+            } else if (isVar) {
+                fail("TD-F-512",
+                     "var 声明须带初始化器（var 的类型由初始化表达式推断）",
+                     posOf(nameTok));
+            }
+            auto stmt = std::make_shared<TJStmt>();
+            stmt->kind = TJStmtKind::VarDecl;
+            stmt->isFinal = isFinal;
+            stmt->isVar = isVar;
+            stmt->varType = type;
+            stmt->declarators.push_back(decl);
+            stmt->pos = rangeFrom(typeBegin, prev());
+            out.push_back(stmt);
+            if (!check(TTokenKind::Comma)) break;
+            advance();
+        }
+        return out;
+    }
+
+    std::vector<TJStmtPtr> parseVarDeclList() {
+        std::vector<TJStmtPtr> decls = parseVarDeclarators();
+        expectStmtEnd();
+        return decls;
+    }
+
+    // -- types ---------------------------------------------------------------
+    // Consume a `>` closing a generic argument list, splitting `>>` / `>>>`
+    // into a consumed `>` plus a pushed-back remainder.
+    void expectGreater() {
+        if (check(TTokenKind::Greater)) {
+            advance();
+            return;
+        }
+        if (check(TTokenKind::ShiftRight)) {
+            TToken t = advance();
+            TToken synthetic;
+            synthetic.kind = TTokenKind::Greater;
+            synthetic.text = ">";
+            synthetic.value = "";
+            synthetic.pos = t.pos;
+            synthetic.byteLength = 1;
+            pushed_.push_back(synthetic);
+            return;
+        }
+        if (check(TTokenKind::ShiftRightUnsigned)) {
+            TToken t = advance();
+            TToken synthetic;
+            synthetic.kind = TTokenKind::ShiftRight;
+            synthetic.text = ">>";
+            synthetic.value = "";
+            synthetic.pos = t.pos;
+            synthetic.byteLength = 2;
+            pushed_.push_back(synthetic);
+            return;
+        }
+        failAtCurrent("TD-F-201", "期望 >");
+    }
+
+    // Parse a Java type. With `withDims` (default), trailing `[]` pairs
+    // are consumed as array dimensions; parseNew passes false, because
+    // in `new T[...]` the brackets are creation dimensions (with sizes
+    // or an initializer), not part of the type — consuming them here
+    // would misread `new int[][]{...}` as instance creation and
+    // `new byte[Math.max(...)]` as a malformed `[]`.
+    TJTypeRef parseType(bool withDims = true) {
+        TToken begin = current();
+        TJTypeRef type;
+        type.pos = posOf(begin);
+        if (!isIdentTok(current()))
+            failAtCurrent("TD-F-201", "期望类型名");
+        type.name = advance().text;
+        while (check(TTokenKind::Dot)) {
+            advance();
+            type.name += ".";
+            type.name += expectIdent("类型名").text;
+        }
+        if (check(TTokenKind::Less)) {
+            advance(); // <
+            if (check(TTokenKind::Greater)) {
+                // Diamond `<>`: no type arguments (only meaningful after
+                // `new`; recorded as an empty argument list).
+                advance();
+            } else {
+                while (true) {
+                    if (check(TTokenKind::Question))
+                        failUnsupported("通配符类型参数 (? / ? extends …) 不在方案 A 子集内");
+                    type.genericArgs.push_back(parseType());
+                    if (check(TTokenKind::Comma)) {
+                        advance();
+                        continue;
+                    }
+                    break;
+                }
+                expectGreater();
+            }
+        }
+        while (withDims && check(TTokenKind::LBracket)) {
+            advance();
+            expect(TTokenKind::RBracket, "]");
+            ++type.arrayDims;
+        }
+        type.pos.endLine = prev().line();
+        type.pos.endColumn = prev().column();
+        return type;
+    }
+
+    // -- expressions ---------------------------------------------------------
+    TJExprPtr parseExpression() { return parseAssign(); }
+
+    TJExprPtr parseAssign() {
+        TToken begin = current();
+        TJExprPtr lhs = parseTernary();
+        if (check(TTokenKind::Assign) || check(TTokenKind::PlusAssign) ||
+            check(TTokenKind::MinusAssign) || check(TTokenKind::StarAssign) ||
+            check(TTokenKind::SlashAssign) ||
+            check(TTokenKind::PercentAssign) ||
+            check(TTokenKind::AmpAssign) || check(TTokenKind::PipeAssign) ||
+            check(TTokenKind::CaretAssign) ||
+            check(TTokenKind::ShiftLeftAssign) ||
+            check(TTokenKind::ShiftRightAssign) ||
+            check(TTokenKind::ShiftRightUnsignedAssign)) {
+            TToken op = advance();
+            if (op.kind == TTokenKind::ShiftLeftAssign ||
+                op.kind == TTokenKind::ShiftRightAssign ||
+                op.kind == TTokenKind::ShiftRightUnsignedAssign)
+                failUnsupported("复合赋值 <<= >>= >>>= 不在方案 A 子集内");
+            TJExprPtr rhs = parseAssign();
+            if (lhs->kind != TJExprKind::Ident &&
+                lhs->kind != TJExprKind::Field &&
+                lhs->kind != TJExprKind::Index &&
+                lhs->kind != TJExprKind::Ref)
+                fail("TD-F-201", "赋值左值须为变量、字段或数组元素",
+                     lhs->pos);
+            auto expr = std::make_shared<TJExpr>();
+            expr->kind = TJExprKind::Assign;
+            expr->op = op.text;
+            expr->lhs = lhs;
+            expr->rhs = rhs;
+            expr->pos = rangeFrom(begin, prev());
+            return expr;
+        }
+        return lhs;
+    }
+
+    TJExprPtr parseTernary() {
+        TJExprPtr cond = parseBinary(0);
+        if (!check(TTokenKind::Question)) return cond;
+        TToken q = advance(); // ?
+        (void)q;
+        TJExprPtr then = parseExpression();
+        expect(TTokenKind::Colon, ":");
+        TJExprPtr els = parseTernary();
+        auto expr = std::make_shared<TJExpr>();
+        expr->kind = TJExprKind::Ternary;
+        expr->lhs = cond;
+        expr->rhs = then;
+        expr->ternaryElse = els;
+        expr->pos = cond->pos;
+        expr->pos.endLine = els->pos.endLine;
+        expr->pos.endColumn = els->pos.endColumn;
+        return expr;
+    }
+
+    // Binary precedence levels (low to high):
+    //   0: ||  1: &&  2: |  3: ^  4: &  5: == !=
+    //   6: < > <= >= instanceof  7: << >> >>>  8: + -  9: * / %
+    TJExprPtr parseBinary(int level) {
+        if (level > 9) return parseUnary();
+        TJExprPtr lhs = parseBinary(level + 1);
+        while (true) {
+            std::string op;
+            TTokenKind k = atEnd() ? TTokenKind::Eof : current().kind;
+            switch (level) {
+            case 0: if (k == TTokenKind::PipePipe) op = "||"; break;
+            case 1: if (k == TTokenKind::AmpAmp) op = "&&"; break;
+            case 2: if (k == TTokenKind::Pipe) op = "|"; break;
+            case 3: if (k == TTokenKind::Caret) op = "^"; break;
+            case 4: if (k == TTokenKind::Amp) op = "&"; break;
+            case 5:
+                if (k == TTokenKind::Eq) op = "==";
+                else if (k == TTokenKind::NotEq) op = "!=";
+                break;
+            case 6:
+                if (k == TTokenKind::Less) op = "<";
+                else if (k == TTokenKind::Greater) op = ">";
+                else if (k == TTokenKind::LessEq) op = "<=";
+                else if (k == TTokenKind::GreaterEq) op = ">=";
+                else if (isCurIdent("instanceof")) op = "instanceof";
+                break;
+            case 7:
+                if (k == TTokenKind::ShiftLeft) op = "<<";
+                else if (k == TTokenKind::ShiftRight) op = ">>";
+                else if (k == TTokenKind::ShiftRightUnsigned) op = ">>>";
+                break;
+            case 8:
+                if (k == TTokenKind::Plus) op = "+";
+                else if (k == TTokenKind::Minus) op = "-";
+                break;
+            case 9:
+                if (k == TTokenKind::Star) op = "*";
+                else if (k == TTokenKind::Slash) op = "/";
+                else if (k == TTokenKind::Percent) op = "%";
+                break;
+            }
+            if (op.empty()) return lhs;
+            advance();
+            TJExprPtr rhs = parseBinary(level + 1);
+            auto expr = std::make_shared<TJExpr>();
+            expr->kind = TJExprKind::Binary;
+            expr->op = op;
+            expr->lhs = lhs;
+            expr->rhs = rhs;
+            expr->pos = lhs->pos;
+            expr->pos.endLine = rhs->pos.endLine;
+            expr->pos.endColumn = rhs->pos.endColumn;
+            lhs = expr;
+        }
+    }
+
+    TJExprPtr parseUnary() {
+        TToken begin = current();
+        if (check(TTokenKind::Plus) || check(TTokenKind::Minus) ||
+            check(TTokenKind::Bang) || check(TTokenKind::Tilde) ||
+            check(TTokenKind::PlusPlus) || check(TTokenKind::MinusMinus)) {
+            TToken op = advance();
+            TJExprPtr operand = parseUnary();
+            auto expr = std::make_shared<TJExpr>();
+            expr->kind = TJExprKind::Unary;
+            expr->op = op.text;
+            expr->object = operand;
+            expr->pos = rangeFrom(begin, prev());
+            return expr;
+        }
+        // Cast: `(Type) expr` — speculative; `(expr)` otherwise.
+        if (check(TTokenKind::LParen) && looksLikeCast()) {
+            advance(); // (
+            TJTypeRef type = parseType();
+            expect(TTokenKind::RParen, ")");
+            TJExprPtr operand = parseUnary();
+            auto expr = std::make_shared<TJExpr>();
+            expr->kind = TJExprKind::Cast;
+            expr->type = type;
+            expr->object = operand;
+            expr->pos = rangeFrom(begin, prev());
+            return expr;
+        }
+        return parsePostfix();
+    }
+
+    // `(Type)` followed by something that can start an expression.
+    bool looksLikeCast() {
+        CursorSave save = saveCursor();
+        try {
+            advance(); // (
+            (void)parseType();
+            if (!check(TTokenKind::RParen)) {
+                restoreCursor(save);
+                return false;
+            }
+            advance(); // )
+            if (atEnd()) {
+                restoreCursor(save);
+                return false;
+            }
+            TTokenKind k = current().kind;
+            bool ok = k == TTokenKind::Ident || k == TTokenKind::IntLit ||
+                      k == TTokenKind::LongLit || k == TTokenKind::FloatLit ||
+                      k == TTokenKind::DoubleLit || k == TTokenKind::CharLit ||
+                      k == TTokenKind::StringLit ||
+                      k == TTokenKind::LongStringLit ||
+                      k == TTokenKind::LParen || k == TTokenKind::Hash ||
+                      k == TTokenKind::Bang || k == TTokenKind::Tilde ||
+                      k == TTokenKind::Plus || k == TTokenKind::Minus ||
+                      k == TTokenKind::PlusPlus ||
+                      k == TTokenKind::MinusMinus;
+            restoreCursor(save);
+            return ok;
+        } catch (const TParseError&) {
+            restoreCursor(save);
+            return false;
+        }
+    }
+
+    TJExprPtr parsePostfix() {
+        TJExprPtr expr = parsePrimary();
+        while (true) {
+            if (check(TTokenKind::Dot)) {
+                advance();
+                if (check(TTokenKind::Less)) {
+                    // Explicit generic method call `obj.<T>m(...)`: not in
+                    // scheme A.
+                    failUnsupported("显式泛型方法调用 obj.<T>m(…) 不在方案 A 子集内");
+                }
+                TToken name = expectIdent("字段或方法名");
+                auto field = std::make_shared<TJExpr>();
+                field->kind = TJExprKind::Field;
+                field->object = expr;
+                field->name = name.text;
+                field->pos = expr->pos;
+                field->pos.endLine = name.line();
+                field->pos.endColumn = name.column();
+                expr = field;
+                if (check(TTokenKind::LParen)) {
+                    expr = parseCallArgs(expr);
+                }
+                continue;
+            }
+            if (check(TTokenKind::LBracket)) {
+                advance();
+                TJExprPtr idx = parseExpression();
+                expect(TTokenKind::RBracket, "]");
+                auto ix = std::make_shared<TJExpr>();
+                ix->kind = TJExprKind::Index;
+                ix->object = expr;
+                ix->index = idx;
+                ix->pos = expr->pos;
+                ix->pos.endLine = prev().line();
+                ix->pos.endColumn = prev().column();
+                expr = ix;
+                continue;
+            }
+            if (check(TTokenKind::LParen)) {
+                expr = parseCallArgs(expr);
+                continue;
+            }
+            if (check(TTokenKind::PlusPlus) || check(TTokenKind::MinusMinus)) {
+                TToken op = advance();
+                auto unary = std::make_shared<TJExpr>();
+                unary->kind = TJExprKind::Unary;
+                unary->op = op.text;
+                unary->isPostfix = true;
+                unary->object = expr;
+                unary->pos = expr->pos;
+                unary->pos.endLine = op.line();
+                unary->pos.endColumn = op.column();
+                expr = unary;
+                continue;
+            }
+            return expr;
+        }
+    }
+
+    TJExprPtr parseCallArgs(TJExprPtr callee) {
+        expect(TTokenKind::LParen, "(");
+        auto call = std::make_shared<TJExpr>();
+        call->kind = TJExprKind::Call;
+        call->object = callee;
+        if (!check(TTokenKind::RParen)) {
+            while (true) {
+                call->args.push_back(parseExpression());
+                if (!check(TTokenKind::Comma)) break;
+                advance();
+            }
+        }
+        expect(TTokenKind::RParen, ")");
+        call->pos = callee->pos;
+        call->pos.endLine = prev().line();
+        call->pos.endColumn = prev().column();
+        return call;
+    }
+
+    bool looksLikeLambda() {
+        if (isCurIdent("this") || atEnd()) return false;
+        if (check(TTokenKind::Ident) && peekAt(1).kind == TTokenKind::Arrow)
+            return true;
+        if (!check(TTokenKind::LParen)) return false;
+        std::size_t close = findMatchingParen(pos_);
+        if (close == static_cast<std::size_t>(-1)) return false;
+        return close + 1 < toks_.size() &&
+               toks_[close + 1].kind == TTokenKind::Arrow;
+    }
+
+    TJExprPtr parseLambda() {
+        TToken begin = current();
+        auto expr = std::make_shared<TJExpr>();
+        expr->kind = TJExprKind::Lambda;
+        if (check(TTokenKind::Ident)) {
+            // Single untyped parameter: `x -> ...`
+            expr->lambdaParams.push_back({"", advance().text});
+        } else {
+            expect(TTokenKind::LParen, "(");
+            if (!check(TTokenKind::RParen)) {
+                while (true) {
+                    if (isCurIdent("final")) advance();
+                    std::string type;
+                    std::string name;
+                    // Parameter is `[Type] name` or just `name`.
+                    // Speculative: parse a type; if the next token is an
+                    // identifier, the type was real.
+                    CursorSave save = saveCursor();
+                    bool typed = false;
+                    try {
+                        TJTypeRef t = parseType();
+                        if (!atEnd() && isIdentTok(current())) {
+                            type = t.name;
+                            name = advance().text;
+                            typed = true;
+                        }
+                    } catch (const TParseError&) {
+                        typed = false;
+                    }
+                    if (!typed) {
+                        restoreCursor(save);
+                        name = expectIdent("lambda 参数名").text;
+                    }
+                    expr->lambdaParams.push_back({type, name});
+                    if (!check(TTokenKind::Comma)) break;
+                    advance();
+                }
+            }
+            expect(TTokenKind::RParen, ")");
+        }
+        expect(TTokenKind::Arrow, "->");
+        if (anonLambdaDepth_ >= 1)
+            fail("TD-F-510", "匿名类/lambda 嵌套只许一层", posOf(begin));
+        ++anonLambdaDepth_;
+        if (check(TTokenKind::LBrace)) {
+            expr->lambdaBlock = parseBlock();
+        } else {
+            expr->lambdaExpr = parseExpression();
+        }
+        --anonLambdaDepth_;
+        expr->pos = rangeFrom(begin, prev());
+        return expr;
+    }
+
+    TJExprPtr parsePrimary() {
+        TToken begin = current();
+        if (atEnd())
+            failAtCurrent("TD-F-201", "期望表达式，实际为输入结束");
+        if (looksLikeLambda()) return parseLambda();
+        switch (current().kind) {
+        case TTokenKind::IntLit:
+        case TTokenKind::LongLit:
+        case TTokenKind::FloatLit:
+        case TTokenKind::DoubleLit:
+        case TTokenKind::CharLit:
+        case TTokenKind::StringLit:
+        case TTokenKind::LongStringLit: {
+            TToken t = advance();
+            auto expr = std::make_shared<TJExpr>();
+            expr->kind = TJExprKind::Literal;
+            expr->literalText = t.text;
+            switch (t.kind) {
+            case TTokenKind::IntLit: expr->literalKind = "int"; break;
+            case TTokenKind::LongLit: expr->literalKind = "long"; break;
+            case TTokenKind::FloatLit: expr->literalKind = "float"; break;
+            case TTokenKind::DoubleLit: expr->literalKind = "double"; break;
+            case TTokenKind::CharLit: expr->literalKind = "char"; break;
+            case TTokenKind::StringLit:
+            case TTokenKind::LongStringLit:
+                expr->literalKind = "string";
+                break;
+            default: expr->literalKind = "int"; break;
+            }
+            expr->pos = posOf(t);
+            return expr;
+        }
+        case TTokenKind::Ident: {
+            std::string text = current().text;
+            if (text == "true" || text == "false") {
+                advance();
+                auto expr = std::make_shared<TJExpr>();
+                expr->kind = TJExprKind::Literal;
+                expr->literalText = text;
+                expr->literalKind = "bool";
+                expr->pos = posOf(begin);
+                return expr;
+            }
+            if (text == "null") {
+                advance();
+                auto expr = std::make_shared<TJExpr>();
+                expr->kind = TJExprKind::Literal;
+                expr->literalText = text;
+                expr->literalKind = "null";
+                expr->pos = posOf(begin);
+                return expr;
+            }
+            if (text == "this") {
+                advance();
+                auto expr = std::make_shared<TJExpr>();
+                expr->kind = TJExprKind::This;
+                expr->pos = posOf(begin);
+                return expr;
+            }
+            if (text == "super") {
+                advance();
+                auto expr = std::make_shared<TJExpr>();
+                expr->kind = TJExprKind::Super;
+                expr->pos = posOf(begin);
+                return expr;
+            }
+            if (text == "new") return parseNew();
+            if (text == "class" || text == "void" || text == "package" ||
+                text == "import" || text == "switch" || text == "case" ||
+                text == "default" || text == "synchronized" ||
+                text == "assert" || text == "throws" || text == "extends" ||
+                text == "implements" || text == "enum" ||
+                text == "interface" || text == "instanceof") {
+                failAtCurrent("TD-F-201",
+                              "关键字 " + text + " 不能作表达式");
+            }
+            advance();
+            auto expr = std::make_shared<TJExpr>();
+            expr->kind = TJExprKind::Ident;
+            expr->name = text;
+            expr->pos = posOf(begin);
+            return expr;
+        }
+        case TTokenKind::Hash:
+            return parseHashRef();
+        case TTokenKind::LParen: {
+            advance();
+            TJExprPtr inner = parseExpression();
+            expect(TTokenKind::RParen, ")");
+            auto expr = std::make_shared<TJExpr>();
+            expr->kind = TJExprKind::Paren;
+            expr->object = inner;
+            expr->pos = rangeFrom(begin, prev());
+            return expr;
+        }
+        case TTokenKind::LBrace: {
+            // Array initializer `{...}` (also `new int[]{...}` uses it).
+            advance();
+            auto expr = std::make_shared<TJExpr>();
+            expr->kind = TJExprKind::ArrayInit;
+            if (!check(TTokenKind::RBrace)) {
+                while (true) {
+                    expr->arrayInit.push_back(parseExpression());
+                    if (!check(TTokenKind::Comma)) break;
+                    advance();
+                    if (check(TTokenKind::RBrace)) break; // trailing comma
+                }
+            }
+            expect(TTokenKind::RBrace, "}");
+            expr->pos = rangeFrom(begin, prev());
+            return expr;
+        }
+        default:
+            failAtCurrent("TD-F-201", "期望表达式，实际为 " + describeCurrent());
+        }
+    }
+
+    TJExprPtr parseNew() {
+        TToken begin = advance(); // new
+        TJTypeRef type = parseType(/*withDims=*/false);
+        auto expr = std::make_shared<TJExpr>();
+        expr->pos = posOf(begin);
+        if (check(TTokenKind::LBracket)) {
+            // Array creation: new T[e][e]... [{...}]
+            expr->kind = TJExprKind::NewArray;
+            expr->type = type;
+            bool sawSize = false;
+            bool sawEmptyDim = false;
+            while (check(TTokenKind::LBracket)) {
+                advance();
+                if (check(TTokenKind::RBracket)) {
+                    sawEmptyDim = true;
+                    advance();
+                    expr->arraySizes.push_back(nullptr);
+                } else {
+                    if (sawEmptyDim)
+                        failAtCurrent("TD-F-201",
+                                      "数组创建中带长度的维须在空维之前");
+                    sawSize = true;
+                    expr->arraySizes.push_back(parseExpression());
+                    expect(TTokenKind::RBracket, "]");
+                }
+            }
+            if (check(TTokenKind::LBrace)) {
+                advance();
+                if (!check(TTokenKind::RBrace)) {
+                    while (true) {
+                        expr->arrayInit.push_back(parseExpression());
+                        if (!check(TTokenKind::Comma)) break;
+                        advance();
+                        if (check(TTokenKind::RBrace)) break;
+                    }
+                }
+                expect(TTokenKind::RBrace, "}");
+            } else if (!sawSize && sawEmptyDim) {
+                failAtCurrent("TD-F-201",
+                              "数组创建须带长度或初始化器");
+            }
+            expr->pos = rangeFrom(begin, prev());
+            return expr;
+        }
+        // Instance creation: new T<...>(args) [ { anon class } ]
+        expr->kind = TJExprKind::New;
+        expr->type = type;
+        expect(TTokenKind::LParen, "(");
+        if (!check(TTokenKind::RParen)) {
+            while (true) {
+                expr->args.push_back(parseExpression());
+                if (!check(TTokenKind::Comma)) break;
+                advance();
+            }
+        }
+        expect(TTokenKind::RParen, ")");
+        if (check(TTokenKind::LBrace)) {
+            if (anonLambdaDepth_ >= 1)
+                fail("TD-F-510", "匿名类/lambda 嵌套只许一层", posOf(begin));
+            ++anonLambdaDepth_;
+            parseAnonClassBody(expr);
+            --anonLambdaDepth_;
+        }
+        expr->pos = rangeFrom(begin, prev());
+        return expr;
+    }
+
+    void parseAnonClassBody(const TJExprPtr& expr) {
+        expect(TTokenKind::LBrace, "{");
+        while (!atEnd() && !check(TTokenKind::RBrace)) {
+            if (check(TTokenKind::Semicolon)) {
+                advance();
+                continue;
+            }
+            if (check(TTokenKind::At))
+                failMemberFragment("匿名类内的注解");
+            if (check(TTokenKind::LBrace))
+                failMemberFragment("匿名类内的实例初始化块");
+            if (looksLikeFieldDecl())
+                failMemberFragment("匿名类内的字段声明");
+            if (!looksLikeMethodDecl())
+                failAtCurrent("TD-F-201", "匿名类体内只许写方法声明");
+            expr->anonMethods.push_back(parseAnonMethod());
+        }
+        if (atEnd())
+            fail("TD-F-201", "匿名类体未闭合，缺少 }", whole_);
+        advance(); // }
+        if (expr->anonMethods.empty())
+            fail("TD-F-510", "匿名类须含一个覆写方法", whole_);
+        if (expr->anonMethods.size() > 1)
+            fail("TD-F-510", "匿名类只许含一个方法", whole_);
+    }
+
+    TJAnonMethod parseAnonMethod() {
+        TJAnonMethod m;
+        TToken begin = current();
+        m.pos = posOf(begin);
+        while (!atEnd() && isIdentTok(current()) &&
+               isJavaModifier(current().text)) {
+            m.modifiers.push_back(advance().text);
+        }
+        // Return type is required (a missing one means a constructor).
+        if (atEnd() || !isIdentTok(current()))
+            failAtCurrent("TD-F-201", "匿名类方法须声明返回类型");
+        {
+            CursorSave save = saveCursor();
+            try {
+                TJTypeRef rt = parseType();
+                if (atEnd() || !isIdentTok(current()))
+                    throw TParseError("TD-F-201", "", 0, 0);
+                m.hasReturnType = true;
+                m.returnType = rt;
+            } catch (const TParseError&) {
+                restoreCursor(save);
+                failAtCurrent("TD-F-201", "匿名类方法须声明返回类型");
+            }
+        }
+        m.name = expectIdent("方法名").text;
+        expect(TTokenKind::LParen, "(");
+        if (!check(TTokenKind::RParen)) {
+            while (true) {
+                TJParam p;
+                p.pos = posOf(current());
+                if (isCurIdent("final")) {
+                    advance();
+                    p.isFinal = true;
+                }
+                p.type = parseType();
+                if (check(TTokenKind::Ellipsis)) {
+                    advance();
+                    p.isVarArgs = true;
+                }
+                p.name = expectIdent("参数名").text;
+                m.params.push_back(p);
+                if (!check(TTokenKind::Comma)) break;
+                advance();
+            }
+        }
+        expect(TTokenKind::RParen, ")");
+        if (isCurIdent("throws"))
+            failUnsupported("throws 声明不在方案 A 子集内");
+        if (check(TTokenKind::Semicolon))
+            failUnsupported("无方法体的方法声明不在方案 A 子集内");
+        m.body = parseBlock();
+        m.pos.endLine = prev().line();
+        m.pos.endColumn = prev().column();
+        return m;
+    }
+
+    // Parse one `#...` reference. Follows tiecc's parse_hash_ref (TD-F-402
+    // wording): `#this`, `#name`, `#cls<type>`, `#ncls<type>`,
+    // `#mem<expr>`, `#expr<expr>`, `#get<name>`, `#set<name>`,
+    // `#sys<line|source|main_pkg|time>`, `#错误<码|信息>`.
+    TJExprPtr parseHashRef() {
+        TToken hash = advance(); // #
+        if (atEnd() || !isIdentTok(current()))
+            fail("TD-F-402", "# 后须跟引用名", posOf(hash));
+        std::string name = current().text;
+        TToken nameTok = advance();
+        auto expr = std::make_shared<TJExpr>();
+        expr->kind = TJExprKind::Ref;
+        expr->pos = rangeFrom(hash, nameTok);
+        if (name == "this") {
+            expr->refKind = TJRefKind::This;
+            expr->refText = "this";
+            return expr;
+        }
+        if (name == "cls" || name == "ncls" || name == "mem" ||
+            name == "expr" || name == "get" || name == "set" ||
+            name == "sys" || name == "错误") {
+            if (!check(TTokenKind::Less))
+                fail("TD-F-402", "#" + name + " 后须跟 <…>", posOf(hash));
+            // Find the matching `>` by depth counting (`<` +1; `>` -1;
+            // `>>` -2; `>>>` -3), mirroring tiecc's extract_refs scan.
+            std::size_t j = pos_;
+            int depth = 0;
+            bool found = false;
+            for (; j < toks_.size(); ++j) {
+                TTokenKind k = toks_[j].kind;
+                if (k == TTokenKind::Less) ++depth;
+                else if (k == TTokenKind::Greater) {
+                    --depth;
+                    if (depth == 0) { found = true; break; }
+                } else if (k == TTokenKind::ShiftRight) {
+                    depth -= 2;
+                    if (depth <= 0) { found = true; break; }
+                } else if (k == TTokenKind::ShiftRightUnsigned) {
+                    depth -= 3;
+                    if (depth <= 0) { found = true; break; }
+                }
+            }
+            if (!found)
+                fail("TD-F-402", "#" + name + "<…> 的尖括号未闭合",
+                     posOf(hash));
+            // Inner tokens are toks_[pos_+1 .. j-1]; the `<` is at pos_.
+            std::size_t innerFirst = pos_ + 1;
+            std::size_t innerLast = j - 1;
+            std::string innerText = sliceText(innerFirst, innerLast);
+            expr->pos.endLine = toks_[j].line();
+            expr->pos.endColumn = toks_[j].column();
+            if (name == "cls" || name == "ncls") {
+                expr->refKind = name == "cls" ? TJRefKind::Cls
+                                              : TJRefKind::NCls;
+                expr->refText = innerText;
+            } else if (name == "mem" || name == "expr") {
+                expr->refKind = name == "mem" ? TJRefKind::Mem
+                                              : TJRefKind::Expr;
+                expr->refText = innerText;
+                // Parse the inner slice as a Java expression (nested
+                // parser over the same source).
+                std::vector<TToken> inner(toks_.begin() +
+                                               static_cast<long>(innerFirst),
+                                           toks_.begin() +
+                                               static_cast<long>(j));
+                if (inner.empty())
+                    fail("TD-F-402", "#" + name + "<…> 内缺少表达式",
+                         posOf(hash));
+                CodeAParser innerParser(inner, source_, whole_);
+                expr->refInner = innerParser.parseSingleExpr();
+                if (name == "expr") {
+                    // A complex #expr must be wrapped in parens (tiecc).
+                    bool wrapped =
+                        inner.size() >= 2 &&
+                        inner.front().kind == TTokenKind::LParen;
+                    if (!wrapped) {
+                        for (const TToken& t : inner) {
+                            TTokenKind k = t.kind;
+                            if (k == TTokenKind::Plus ||
+                                k == TTokenKind::Minus ||
+                                k == TTokenKind::Star ||
+                                k == TTokenKind::Slash ||
+                                k == TTokenKind::Percent ||
+                                k == TTokenKind::Eq ||
+                                k == TTokenKind::NotEq ||
+                                k == TTokenKind::Less ||
+                                k == TTokenKind::Greater ||
+                                k == TTokenKind::LessEq ||
+                                k == TTokenKind::GreaterEq ||
+                                k == TTokenKind::Amp || k == TTokenKind::Pipe ||
+                                k == TTokenKind::Caret) {
+                                fail("TD-F-402",
+                                     "#expr 的复杂表达式须用括号包起来",
+                                     posOf(hash));
+                            }
+                        }
+                    }
+                }
+            } else if (name == "get" || name == "set") {
+                expr->refKind = name == "get" ? TJRefKind::Get
+                                              : TJRefKind::Set;
+                expr->refText = innerText;
+                // Inside: only a name or a field access `a.b.c`.
+                std::vector<TToken> inner(toks_.begin() +
+                                               static_cast<long>(innerFirst),
+                                           toks_.begin() +
+                                               static_cast<long>(j));
+                bool ok = !inner.empty() &&
+                          inner[0].kind == TTokenKind::Ident;
+                for (std::size_t k = 1; ok && k < inner.size(); ++k) {
+                    if (k % 2 == 1) ok = inner[k].kind == TTokenKind::Dot;
+                    else ok = inner[k].kind == TTokenKind::Ident;
+                }
+                if (!ok)
+                    fail("TD-F-402",
+                         "#" + name + "<…> 内只能写属性名或字段访问",
+                         posOf(hash));
+            } else if (name == "错误") {
+                expr->refKind = TJRefKind::Error;
+                expr->refText = innerText;
+                if (innerText != "码" && innerText != "信息")
+                    fail("TD-F-402", "未知的 #错误<" + innerText + ">",
+                         posOf(hash));
+            } else { // sys
+                expr->refKind = TJRefKind::Sys;
+                expr->refText = innerText;
+                if (innerText != "line" && innerText != "source" &&
+                    innerText != "main_pkg" && innerText != "time")
+                    fail("TD-F-402", "未知的 #sys<" + innerText + ">",
+                         posOf(hash));
+            }
+            pos_ = j + 1; // consume through `>`
+            return expr;
+        }
+        // Plain `#name`.
+        expr->refKind = TJRefKind::Name;
+        expr->refText = name;
+        return expr;
+    }
+};
+
+} // namespace
+
+std::vector<TJStmtPtr> parseCodeBlock(const std::vector<TToken>& tokens,
+                                      const std::string& source,
+                                      const TNodePos& wholeRange) {
+    if (tokens.empty())
+        throw TParseError("TD-F-201", "@code 块为空", wholeRange.line,
+                          wholeRange.column);
+    CodeAParser parser(tokens, source, wholeRange);
+    return parser.parseStatementList();
+}
+
+std::vector<TJStmtPtr> parseCodeLine(const std::vector<TToken>& tokens,
+                                     const std::string& source,
+                                     const TNodePos& wholeRange) {
+    if (tokens.empty())
+        throw TParseError("TD-F-201", "行内 code 后无内容", wholeRange.line,
+                          wholeRange.column);
+    CodeAParser parser(tokens, source, wholeRange);
+    return parser.parseStatementList();
+}
+
+TJExprPtr parseCodeExpr(const std::vector<TToken>& tokens,
+                        const std::string& source,
+                        const TNodePos& wholeRange) {
+    if (tokens.empty())
+        throw TParseError("TD-F-201", "行内 code 后无内容", wholeRange.line,
+                          wholeRange.column);
+    CodeAParser parser(tokens, source, wholeRange);
+    return parser.parseSingleExpr();
+}
+
+} // namespace tfrontend
+} // namespace aster
