@@ -36,6 +36,7 @@ extern fn td_panic(kind: ptr, file_id: i32, line: i32) : void;
 extern fn td_panic_alloc(file_id: i32, line: i32) : void;
 extern fn td_log(is_warn: i32, msg: ptr) : void;
 extern fn td_activity_jobject() : ptr;
+extern fn td_rt_reset_jni_r7() : void;
 extern fn free(p: ptr) : void;
 extern fn memcpy(dst: ptr, src: ptr, n: i64) : ptr;
 extern fn memcmp(a: ptr, b: ptr, n: i64) : i32;
@@ -1169,15 +1170,16 @@ fn td_jni_cached_method(slot: i32) : ptr {
     return td_jni_slot_method_get(slot);
 }
 
-// Test-only reset (fresh-process simulation). R3-owned state only:
-// the C version also clears carrier/JS once-guards, the UI handler
-// and the JS interface table -- those belong to R5/R7, which must
-// extend this reset at integration (coordinator note).
+// Test-only reset (fresh-process simulation). R3 state here; the
+// R7 hook clears carrier/JS once-guards, the UI handler (via the R6
+// td_rt_clear_ui_handler contract), the ui-post fn and the JS hold
+// table, in C order (guards/handler/JS table before cache slots).
 fn td_test_reset_jni() : void {
     g_td_java_vm = ptr(0);
     g_td_env = ptr(0);
     g_td_env_attached = 0;
     g_td_jni_cache_ready = 0;
+    td_rt_reset_jni_r7();
     let n: i32 = 0;
     while (n < TD_JNI_CACHE_COUNT) {
         td_jni_slot_class_set(n, ptr(0));

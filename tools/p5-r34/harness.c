@@ -53,6 +53,7 @@ void td_panic(const char* kind, int32_t file_id, int32_t line) {
   fflush(stderr);
   abort();
 }
+void td_rt_reset_jni_r7(void) {} // R7 hook; R3/R4 check has no R7 state
 void td_panic_alloc(int32_t file_id, int32_t line) {
   td_panic("allocation failed", file_id, line);
 }

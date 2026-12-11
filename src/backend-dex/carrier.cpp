@@ -342,23 +342,28 @@ std::vector<DexClass> buildCarrierClasses(const CarrierOptions& options) {
                                               kPublic | kConstructor, 1, 1, 1,
                                               std::move(b)));
         }
-        {  // onReceive: nativeOnBroadcast(handle, context, intent)
-            // v0/v1 handle pair, v2 this, v3 context, v4 intent.
+        {  // onReceive: nativeOnBroadcast(handle, intent.getAction(),
+            // intent) -- runtime contract (JLjava/lang/String;
+            // Landroid/content/Intent;)V, same as the C reference
+            // table. v0/v1 handle pair, v2 action, v3 this,
+            // v4 context, v5 intent.
             Body b;
-            b.igetWide(0, 2, receiverDesc);
+            b.igetWide(0, 3, receiverDesc);
+            b.invoke(kInvokeVirtual, "Landroid/content/Intent;",
+                     "getAction", "()Ljava/lang/String;", {5});
+            b.moveResultObject(2);
             b.invoke(kInvokeStatic, receiverDesc, "nativeOnBroadcast",
-                     "(JLandroid/content/Context;Landroid/content/"
-                     "Intent;)V",
-                     {0, 1, 3, 4});
+                     "(JLjava/lang/String;Landroid/content/Intent;)V",
+                     {0, 1, 2, 5});
             b.returnVoid();
             receiver.methods.push_back(method(
                 "onReceive",
                 "(Landroid/content/Context;Landroid/content/Intent;)V",
-                kPublic, 5, 3, 4, std::move(b)));
+                kPublic, 6, 3, 4, std::move(b)));
         }
         receiver.methods.push_back(nativeMethod(
             "nativeOnBroadcast",
-            "(JLandroid/content/Context;Landroid/content/Intent;)V"));
+            "(JLjava/lang/String;Landroid/content/Intent;)V"));
         classes.push_back(std::move(receiver));
     }
     return classes;

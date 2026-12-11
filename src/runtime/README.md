@@ -12,7 +12,10 @@ version), earlier batches are untouched.
 |---|---|---|---|
 | R1 | `td_runtime_r1.ast` | memory/strings/arrays + panic (13 `td_*` exports) | `tools/check-p5-r1.sh` |
 | R2 | `td_runtime_r2.ast` | `td_log` fixed-arity + three output routes (logcat/stderr/test-log.txt), `td_print`, integer-to-text, clock/deadline shapes | `tools/check-p5-r2.sh` |
-| R3–R8 | not yet | JNI cache, events, carriers/input, tasks/threads, bridge/TTS/WebView, whole-package swap | — |
+| R3 | `td_runtime_r3.ast` | JNI cache + table calls | `tools/check-p5-r3.sh` |
+| R4 | `td_runtime_r4.ast` | event register/fire | `tools/check-p5-r4.sh` |
+| R7 | `td_runtime_r7.ast` | bridge/JS, permission/broadcast/activity-result, TTS/WebView/Overlay/notification, 7 RegisterNatives tables | `tools/check-p5-r7.sh` |
+| R5/R6/R8 | not yet | carriers/input, tasks/threads, whole-package swap | — |
 
 Conventions for later batches:
 

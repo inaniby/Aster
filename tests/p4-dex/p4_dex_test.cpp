@@ -206,9 +206,11 @@ static void checkCarrier(bool nativeWindow) {
                      "(Landroid/content/Context;Landroid/content/"
                      "Intent;)V") != nullptr,
           "receiver onReceive");
+    // Runtime contract: action String extracted via Intent.getAction
+    // in onReceive (R7 signature check caught the Context form).
     CHECK(findMethod(receiver, "nativeOnBroadcast",
-                     "(JLandroid/content/Context;Landroid/content/"
-                     "Intent;)V") != nullptr,
+                     "(JLjava/lang/String;Landroid/content/Intent;)V") !=
+              nullptr,
           "receiver nativeOnBroadcast");
 
     // Native declarations are private static native with no code.
