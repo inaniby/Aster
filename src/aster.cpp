@@ -10690,6 +10690,7 @@ static int runBuildTApk(int argc,char**argv){
     //   NewObjectA      index 30   offset 240
     //   GetObjectClass  index 31   offset 248
     //   GetMethodID     index 33   offset 264
+    //   CallObjectMethodA index 36 offset 288
     //   CallVoidMethodA index 63   offset 504
     //   NewStringUTF    index 167  offset 1336
     //   ExceptionCheck  index 228  offset 1824
@@ -10703,9 +10704,22 @@ let g_p4_args: u8[64] = 0;
 let g_p4_width: i64 = -1;
 let g_p4_height: i64 = -2;
 let g_p4_shown: i32 = 0;
+let g_p4_sv_added: i32 = 0;
 let g_p4_hal_ok: i32 = 0;
 let g_p4_hal_ctx: u8[64] = 0;
 fn p4_log(msg: ptr) : void { let r: i32 = __android_log_print(4, "AsterP4", msg); }
+)AST";
+    // Show-path verdicts must reach test-log.txt (the file the user
+    // returns from the device), not only logcat: in runtime mode
+    // p4_show_log also goes through td_log (extern declared in the
+    // runtime prelude below); --no-runtime keeps logcat only.
+    if(useRuntime){
+        bootstrap+="fn p4_show_log(msg: ptr) : void { td_log(0, msg); "
+                   "p4_log(msg); }\n";
+    }else{
+        bootstrap+="fn p4_show_log(msg: ptr) : void { p4_log(msg); }\n";
+    }
+    bootstrap+=R"AST(
 fn p4_fn(env: ptr, off: i32) : ptr { let t: ptr = load_ptr(env); return load_ptr(t + off); }
 fn p4_check(env: ptr) : i32 {
     let f: fn(ptr) : i32 = p4_fn(env, 1824);
@@ -10735,6 +10749,12 @@ fn p4_call_void(env: ptr, obj: ptr, method: ptr, args: ptr) : void {
     let f: fn(ptr, ptr, ptr, ptr) : void = p4_fn(env, 504);
     f(env, obj, method, args);
     let bad: i32 = p4_check(env);
+}
+fn p4_call_obj(env: ptr, obj: ptr, method: ptr, args: ptr) : ptr {
+    let f: fn(ptr, ptr, ptr, ptr) : ptr = p4_fn(env, 288);
+    let r: ptr = f(env, obj, method, args);
+    if (p4_check(env) != 0) { let z: ptr = 0; return z; }
+    return r;
 }
 fn p4_show_text(text: ptr) : void {
     let env: ptr = g_p4_env;
@@ -10775,35 +10795,112 @@ fn p4_show_text(text: ptr) : void {
     let act_class: ptr = get_class(env, activity);
     let lp_class: ptr = p4_find_class(env, "android/view/ViewGroup$LayoutParams");
 )AST";
-    // Carrier split (P5c round 2): 安卓窗口 keeps setContentView
-    // (bootstrap text byte-identical to before); 安卓原生窗口 must
-    // addContentView so NativeActivity's SurfaceView stays in the
-    // view tree -- setContentView evicted it, and with the DEX
-    // takeSurface(null) no ANativeWindow ever existed, so the HAL
-    // native driver could only report E_NO_WINDOW. The SurfaceView
-    // keeps its own surface; the TextView overlays it.
+    // Carrier split (P5c rounds 2-3): 安卓窗口 keeps setContentView
+    // (bootstrap text byte-identical to before). 安卓原生窗口:
+    // round 2 assumed NativeActivity puts a SurfaceView in the
+    // tree; AOSP NativeActivity.java setContentView()s a plain
+    // NativeContentView and takes the window surface via
+    // getWindow().takeSurface(this), which the carrier DEX nulls
+    // so the View tree self-draws -- no SurfaceView ever existed,
+    // step 7 could only report E_NO_WINDOW, and the round-2
+    // WRAP_CONTENT-height TextView strip sat at the content top
+    // under the caption bar (device screenshots: title bar +
+    // white body, no text). Fix: the bootstrap creates its own
+    // SurfaceView (MATCH_PARENT x MATCH_PARENT, holder format
+    // RGBA_8888=1 before attach, VISIBLE) via addContentView,
+    // then the TextView MATCH_PARENT x MATCH_PARENT + VISIBLE +
+    // bringToFront() over it, so the HAL frame target exists and
+    // the greeting text is centred on top of it (the SurfaceView
+    // layer composites below the window surface, so a presented
+    // frame cannot cover the text). Show verdicts go through
+    // p4_show_log so they land in test-log.txt in runtime mode.
     if(carrier=="native"){
-        bootstrap+=R"AST(    let lp: ptr = z;
+        bootstrap+=R"AST(    let add_content: ptr = p4_method(env, act_class, "addContentView", "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V");
+    let lp_ctor: ptr = z;
     if (lp_class != z) {
-        let lp_ctor: ptr = p4_method(env, lp_class, "<init>", "(II)V");
-        store_i64(g_p4_args + 0, g_p4_width);
-        store_i64(g_p4_args + 8, g_p4_height);
-        lp = p4_new_object(env, lp_class, lp_ctor, g_p4_args);
+        lp_ctor = p4_method(env, lp_class, "<init>", "(II)V");
     }
-    let add_content: ptr = p4_method(env, act_class, "addContentView", "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V");
-    if (add_content != z && lp != z) {
-        *(g_p4_args + 0) = tv;
-        *(g_p4_args + 8) = lp;
-        p4_call_void(env, activity, add_content, g_p4_args);
-    } else {
-        p4_log("p4 show: addContentView unavailable, setContentView fallback");
+    if (add_content == z || lp_ctor == z) {
+        p4_show_log("p4 show: addContentView unavailable, setContentView fallback");
         let set_content: ptr = p4_method(env, act_class, "setContentView", "(Landroid/view/View;)V");
-        if (set_content == z) { p4_log("p4 show: setContentView not found"); return; }
+        if (set_content == z) { p4_show_log("p4 show: setContentView not found"); return; }
         *(g_p4_args + 0) = tv;
         p4_call_void(env, activity, set_content, g_p4_args);
+        g_p4_shown = 1;
+        p4_show_log("p4 show: greeting TextView installed (setContentView fallback)");
+        return;
+    }
+    if (g_p4_sv_added == 0) {
+        let sv_class: ptr = p4_find_class(env, "android/view/SurfaceView");
+        let sv: ptr = z;
+        if (sv_class != z) {
+            let sv_ctor: ptr = p4_method(env, sv_class, "<init>", "(Landroid/content/Context;)V");
+            if (sv_ctor != z) {
+                *(g_p4_args + 0) = activity;
+                sv = p4_new_object(env, sv_class, sv_ctor, g_p4_args);
+            }
+        }
+        if (sv == z) {
+            p4_show_log("p4 show: SurfaceView creation FAILED");
+        } else {
+            let get_holder: ptr = p4_method(env, sv_class, "getHolder", "()Landroid/view/SurfaceHolder;");
+            let holder: ptr = z;
+            if (get_holder != z) {
+                holder = p4_call_obj(env, sv, get_holder, g_p4_args);
+            }
+            if (holder != z) {
+                let holder_class: ptr = get_class(env, holder);
+                let bad_holder: i32 = p4_check(env);
+                if (holder_class != z) {
+                    let set_format: ptr = p4_method(env, holder_class, "setFormat", "(I)V");
+                    if (set_format != z) {
+                        store_i64(g_p4_args + 0, 1);
+                        p4_call_void(env, holder, set_format, g_p4_args);
+                    }
+                }
+            } else {
+                p4_show_log("p4 show: SurfaceView holder unavailable");
+            }
+            let sv_vis: ptr = p4_method(env, sv_class, "setVisibility", "(I)V");
+            if (sv_vis != z) {
+                store_i64(g_p4_args + 0, 0);
+                p4_call_void(env, sv, sv_vis, g_p4_args);
+            }
+            store_i64(g_p4_args + 0, -1);
+            store_i64(g_p4_args + 8, -1);
+            let sv_lp: ptr = p4_new_object(env, lp_class, lp_ctor, g_p4_args);
+            if (sv_lp != z) {
+                *(g_p4_args + 0) = sv;
+                *(g_p4_args + 8) = sv_lp;
+                p4_call_void(env, activity, add_content, g_p4_args);
+                g_p4_sv_added = 1;
+                p4_show_log("p4 show: SurfaceView installed (addContentView MATCH_PARENT)");
+            } else {
+                p4_show_log("p4 show: SurfaceView LayoutParams FAILED");
+            }
+        }
+    }
+    let tv_vis: ptr = p4_method(env, tv_class, "setVisibility", "(I)V");
+    if (tv_vis != z) {
+        store_i64(g_p4_args + 0, 0);
+        p4_call_void(env, tv, tv_vis, g_p4_args);
+    }
+    store_i64(g_p4_args + 0, -1);
+    store_i64(g_p4_args + 8, -1);
+    let lp: ptr = p4_new_object(env, lp_class, lp_ctor, g_p4_args);
+    if (lp == z) {
+        p4_show_log("p4 show: TextView LayoutParams FAILED");
+        return;
+    }
+    *(g_p4_args + 0) = tv;
+    *(g_p4_args + 8) = lp;
+    p4_call_void(env, activity, add_content, g_p4_args);
+    let bring_front: ptr = p4_method(env, tv_class, "bringToFront", "()V");
+    if (bring_front != z) {
+        p4_call_void(env, tv, bring_front, g_p4_args);
     }
     g_p4_shown = 1;
-    p4_log("p4 show: greeting TextView installed (addContentView)");
+    p4_show_log("p4 show: greeting TextView installed (addContentView MATCH_PARENT bringToFront)");
 }
 )AST";
     }else{
@@ -11044,6 +11141,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                      ": ptr = 0;\n";
         }
         prelude+=
+            "extern fn td_log(is_warn: i32, msg: ptr) : void;\n"
             "extern fn td_hal_select_target(target: ptr) : i32;\n"
             "extern fn td_hal_init(ctx: ptr) : i32;\n"
             "extern fn td_hal_last_error() : i32;\n"

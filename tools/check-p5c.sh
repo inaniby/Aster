@@ -277,26 +277,38 @@ if [ -n "${OLD_M2_APK:-}" ]; then
 else
     echo "NOTE: OLD_M2_APK unset; old-fail wiring leg skipped"
 fi
-echo "== SurfaceView surface path (byte proof, P5c round 2) =="
+echo "== SurfaceView surface path (byte proof, P5c rounds 2-3) =="
 # Round 2 on device: 安卓窗口 PASS, 安卓原生窗口 FAIL step 7
-# code=6 (E_NO_WINDOW). Root cause: DEX takeSurface(null) means
-# td_on_native_window_created never fires, and the bootstrap
-# setContentView(TextView) evicted NativeActivity's SurfaceView
-# from the view tree, so no surface existed at all. Fix: native
-# bootstrap addContentView overlay + HAL native driver acquiring
-# the SurfaceView surface via ANativeWindow_fromSurface. Prove
-# from the final .so bytes: native M2 .so carries both strings,
-# activity .so carries no addContentView (carrier separation;
-# fromSurface is in both, the HAL is amalgamated into both).
-# With $OLD2_M2_NATIVE_APK set (a round-2 package), the same
-# proof must FAIL (old-fail/new-pass).
+# code=6 (E_NO_WINDOW). Round 3 same FAIL + text invisible.
+# Root cause (AOSP NativeActivity.java): NativeActivity puts a
+# plain NativeContentView in the tree, no SurfaceView at all; it
+# takes the window surface via getWindow().takeSurface(this),
+# which the carrier DEX nulls so the View tree self-draws. The
+# round-2 search therefore found nothing, and its WRAP_CONTENT
+# TextView strip sat under the caption bar. Fix: native bootstrap
+# creates its own SurfaceView (MATCH_PARENT, holder setFormat
+# RGBA_8888, setVisibility) via addContentView, TextView
+# MATCH_PARENT + bringToFront over it, show verdicts via td_log
+# into test-log; HAL driver logs each acquisition failure step
+# (hal acquire fail <code> <step>) + a one-time hal view tree
+# dump. Prove from the final .so bytes: native .so carries all
+# of it, activity .so carries no addContentView/bringToFront
+# (carrier separation; HAL strings are in both, amalgamated).
+# With $OLD3_M2_NATIVE_APK set (a round-3 package), the same
+# proof must FAIL (old-fail/new-pass); $OLD2_M2_NATIVE_APK
+# (round-2 package) likewise.
 cat > "$WORK/check_surface.py" <<'PYEOF'
 import sys, zipfile
 apk, so_name = sys.argv[1], sys.argv[2]
 data = zipfile.ZipFile(apk).read("lib/arm64-v8a/lib%s.so" % so_name)
 for needle in (b"addContentView", b"ANativeWindow_fromSurface",
                b"ANativeWindow_release", b"android/view/SurfaceView",
-               b"findViewById", b"getDecorView"):
+               b"findViewById", b"getDecorView",
+               b"bringToFront", b"setVisibility", b"setFormat",
+               b"getHolder", b"hal acquire fail", b"hal view tree",
+               b"sv-not-found", b"isValid-0",
+               b"SurfaceView installed",
+               b"MATCH_PARENT bringToFront"):
     assert needle in data, "missing %s in %s" % (needle, apk)
     print("found %s" % needle.decode())
 PYEOF
@@ -307,19 +319,23 @@ python3 "$WORK/check_surface.py" "$WORK/greeting-native.apk" greeting \
 if python3 - "$WORK/hal-m2-activity.apk" <<'PYEOF'
 import sys, zipfile
 data = zipfile.ZipFile(sys.argv[1]).read("lib/arm64-v8a/libhalm2.so")
-sys.exit(0 if b"addContentView" in data else 1)
+sys.exit(0 if (b"addContentView" in data
+               or b"bringToFront" in data) else 1)
 PYEOF
 then
-    fail "activity .so carries addContentView (carrier leak)"
+    fail "activity .so carries addContentView/bringToFront (carrier leak)"
 fi
-pass "native .so: addContentView + ANativeWindow_fromSurface; activity .so: no addContentView"
-if [ -n "${OLD2_M2_NATIVE_APK:-}" ]; then
-    if python3 "$WORK/check_surface.py" "$OLD2_M2_NATIVE_APK" halm2 \
-            >/dev/null 2>&1; then
-        fail "round-2 package passed the surface proof"
+pass "native .so: own SurfaceView + bringToFront + acquire-fail logs; activity .so: no addContentView/bringToFront"
+for old_var in OLD3_M2_NATIVE_APK OLD2_M2_NATIVE_APK; do
+    eval old_apk=\${$old_var:-}
+    if [ -n "$old_apk" ]; then
+        if python3 "$WORK/check_surface.py" "$old_apk" halm2 \
+                >/dev/null 2>&1; then
+            fail "$old_var package passed the surface proof"
+        fi
+        pass "$old_var package FAILs surface proof (old-fail/new-pass)"
+    else
+        echo "NOTE: $old_var unset; old-fail surface leg skipped"
     fi
-    pass "round-2 package FAILs surface proof (old-fail/new-pass)"
-else
-    echo "NOTE: OLD2_M2_NATIVE_APK unset; old-fail surface leg skipped"
-fi
+done
 echo "ALL P5C CHECKS PASS (device M2 not claimed; see examples/hal-m2)"

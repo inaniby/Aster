@@ -27,6 +27,7 @@ JNI_INDEX = {
     "NewObjectA": 30,
     "GetObjectClass": 31,
     "GetMethodID": 33,
+    "CallObjectMethodA": 36,
     "CallVoidMethodA": 63,
     "GetStringChars": 165,
     "ReleaseStringChars": 166,
@@ -37,7 +38,8 @@ JNI_INDEX = {
 # Functions the bootstrap is expected to call.
 EXPECTED = {
     "FindClass", "ExceptionClear", "NewObjectA", "GetObjectClass",
-    "GetMethodID", "CallVoidMethodA", "NewStringUTF", "ExceptionCheck",
+    "GetMethodID", "CallObjectMethodA", "CallVoidMethodA",
+    "NewStringUTF", "ExceptionCheck",
 }
 
 failures = []

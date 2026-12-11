@@ -126,17 +126,26 @@ alloc_bytes==0，打印 `TD-M2-HOST PASS <target_id>`。
 - 安卓窗口 query 的 win_w/win_h/win_format 为 0：该载体无
   ANativeWindow，几何要经 Java View 读，v1 未认领。
 - surface_kind 字段 submit/fill 仍不区分；但安卓原生窗口的帧目标
-  本身就是 SurfaceView surface（第二轮真机 FAIL step7 code=6 后
-  落地，DESIGN §5.3/§5.4）：载体 DEX `takeSurface(null)` 保 View
-  自绘、`td_on_native_window_created` 永不触发，bootstrap 原生档
-  改 `addContentView` 叠加 TextView 保 NativeActivity 的
-  SurfaceView 在树里，driver 经 JNI（activity→getWindow→
-  getDecorView→findViewById(16908290)→遍历子 View IsInstanceOf
-  找 SurfaceView→getHolder→getSurface→isValid）+
+  本身就是 SurfaceView surface（DESIGN §5.3/§5.4）：载体 DEX
+  `takeSurface(null)` 保 View 自绘、`td_on_native_window_created`
+  永不触发。第三轮真机证伪第二轮前提：AOSP NativeActivity.java
+  只 setContentView 一个普通 NativeContentView，树里从来没有
+  SurfaceView（窗口 surface 经 getWindow().takeSurface(this)
+  交给它，载体又 null 掉），且第二轮 WRAP_CONTENT 高的 TextView
+  条落在标题栏下不可见。现 bootstrap 原生档自建 SurfaceView
+  （MATCH_PARENT、holder setFormat RGBA_8888、VISIBLE，
+  addContentView），TextView MATCH_PARENT + VISIBLE +
+  bringToFront 叠在其上（SurfaceView 层在窗口 surface 之下，
+  画帧盖不住文本），show 结果经 td_log 进 test-log；driver 经
+  JNI（activity→getWindow→getDecorView→findViewById(16908290)
+  →遍历子 View IsInstanceOf 找 SurfaceView，找不到再从
+  decorView 兜底→getHolder→getSurface→isValid）+
   `ANativeWindow_fromSurface`（探针槽 20，release 槽 21，缓存
-  复用，setBuffersGeometry RGBA_8888 后画帧）；安卓窗口档
-  bootstrap 仍 `setContentView`，不走此路。View 树遍历在 M2
-  线程做（非 UI 线程读层级）是真机验证点。
+  复用，setBuffersGeometry RGBA_8888 后画帧）；每步失败打一行
+  节流 td_log（`hal acquire fail <码> <步名> extra=`，码 1–12）
+  加一次性 `hal view tree: content children=N [i]=类名` 实况。
+  安卓窗口档 bootstrap 仍 `setContentView`，不走此路。View 树
+  遍历在 M2 线程做（非 UI 线程读层级）是真机验证点。
 - 安卓原生窗口 submit kind2 同步 lock/draw/unlockAndPost：
   这就是该载体的提交本身，presented 只在 post 成功后计；
   不是异步队列。
