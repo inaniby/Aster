@@ -1,0 +1,1818 @@
+// D8 subset converter: JVM class files -> dex::DexClass model
+// (S4-AT-6 (a)). The common JVM instruction set is converted;
+// invokedynamic/jsr/ret/method-handle/method-type/dynamic constants
+// and anything else outside the subset raise a named Error, never a
+// silent drop. The 8 invokedynamic-carrying classes of the 48 target
+// archives are excluded by name (defaultInvokedynamicExclusions).
+//
+// Register layout per method:
+//   [0..8)            scratch (dup family, 4-bit-field fallbacks)
+//   [8..)             operand-stack slots (one register per stack word)
+//   then              invoke argument staging (contiguous, /range form)
+//   then              multianewarray temporaries
+//   then              non-parameter locals
+//   last insSize      parameters (this + args, category-2 = pair)
+// Branch widths and switch payload placement are resolved by
+// iterating emission to a fixpoint (sizes only grow from the minimum,
+// so offsets converge).
+#include "binding/d8_convert.h"
+
+#include <algorithm>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <set>
+
+#include "binding/binding_internal.h"
+
+namespace aster::binding {
+namespace {
+
+using detail::descriptorOf;
+
+std::vector<std::string> defaultExclusions() {
+    return {
+        "androidx/constraintlayout/core/motion/parse/KeyParser",
+        "androidx/constraintlayout/core/state/Transition",
+        "androidx/constraintlayout/helper/widget/Carousel",
+        "androidx/constraintlayout/motion/widget/ViewTransition",
+        "androidx/core/widget/ContentLoadingProgressBar",
+        "androidx/drawerlayout/widget/DrawerLayout",
+        "androidx/drawerlayout/widget/DrawerLayout$Api33Impl",
+        "androidx/drawerlayout/widget/DrawerLayout$ViewDragCallback",
+    };
+}
+
+[[noreturn]] void fail(const std::string& msg) {
+    throw Error("d8: " + msg);
+}
+
+// --- descriptor kinds --------------------------------------------------------
+
+enum class Kind { Int, Float, Long, Double, Ref, Top };
+
+int kindWidth(Kind k) { return (k == Kind::Long || k == Kind::Double) ? 2 : 1; }
+
+Kind kindOfDescriptor(const std::string& descriptor) {
+    if (descriptor.empty()) fail("empty descriptor");
+    switch (descriptor[0]) {
+        case 'J': return Kind::Long;
+        case 'D': return Kind::Double;
+        case 'F': return Kind::Float;
+        case 'L': case '[': return Kind::Ref;
+        case 'V': fail("void has no value kind");
+        default: return Kind::Int;
+    }
+}
+
+// Parameter kinds of a method descriptor, in order.
+std::vector<Kind> paramKinds(const std::string& descriptor,
+                             const std::string& context) {
+    std::vector<Kind> kinds;
+    size_t pos = 1;
+    if (descriptor.empty() || descriptor[0] != '(')
+        fail("malformed method descriptor '" + descriptor + "' (" + context + ")");
+    while (pos < descriptor.size() && descriptor[pos] != ')') {
+        size_t start = pos;
+        detail::descriptorWidth(descriptor, pos, context);
+        kinds.push_back(kindOfDescriptor(descriptor.substr(start, pos - start)));
+    }
+    return kinds;
+}
+
+// --- access flags ------------------------------------------------------------
+
+uint32_t classFlags(uint16_t jvm) {
+    if (jvm & 0x8000) fail("module class is outside the D8 subset");
+    // public/final/interface/abstract/synthetic/annotation/enum share
+    // bit positions between JVM and DEX; ACC_SUPER (0x20) drops.
+    return jvm & (0x0001 | 0x0010 | 0x0200 | 0x0400 | 0x1000 | 0x2000 |
+                  0x4000);
+}
+uint32_t fieldFlags(uint16_t jvm) {
+    return jvm & (0x0001 | 0x0002 | 0x0004 | 0x0008 | 0x0010 | 0x0040 |
+                  0x0080 | 0x1000 | 0x4000);
+}
+uint32_t methodFlags(uint16_t jvm, const std::string& name) {
+    uint32_t flags = jvm & (0x0001 | 0x0002 | 0x0004 | 0x0008 | 0x0010 |
+                            0x0020 | 0x0040 | 0x0080 | 0x0100 | 0x0400 |
+                            0x0800 | 0x1000);
+    if (name == "<init>" || name == "<clinit>") flags |= 0x10000;
+    return flags;
+}
+
+// --- system annotations ------------------------------------------------------
+
+dex::DexAnnotation systemAnnotation(
+    const std::string& type,
+    std::vector<std::pair<std::string, dex::DexValue>> elements) {
+    dex::DexAnnotation ann;
+    ann.type = type;
+    ann.visibility = 2;
+    ann.elements = std::move(elements);
+    return ann;
+}
+
+dex::DexValue stringArray(const std::vector<std::string>& values) {
+    dex::DexValue v;
+    v.kind = dex::DexValue::Kind::Array;
+    for (const std::string& s : values) v.array.push_back(dex::DexValue::string(s));
+    return v;
+}
+
+void addSignatureAnnotation(std::vector<dex::DexAnnotation>& anns,
+                            const std::string& signature) {
+    if (signature.empty()) return;
+    anns.push_back(systemAnnotation(
+        "Ldalvik/annotation/Signature;",
+        {{"value", stringArray({signature})}}));
+}
+
+// --- JVM instruction decoding --------------------------------------------------
+
+struct Instr {
+    uint32_t pc = 0;
+    uint8_t op = 0;
+    uint32_t length = 1;
+    bool wide = false;
+    int32_t operand = 0;    // cp index / local index / const value / atype
+    int32_t operand2 = 0;   // iinc delta / multianewarray dims
+    uint32_t branchTarget = 0;
+    bool hasBranch = false;
+    // switch
+    int32_t switchDefault = 0;
+    std::vector<std::pair<int32_t, uint32_t>> switchCases;  // key, target pc
+};
+
+struct MethodCtx {
+    const ClassFile& cls;
+    const ClassMethod& method;
+    std::string where;  // class.method descriptor, for diagnostics
+
+    [[noreturn]] void failAt(uint32_t pc, const std::string& msg) const {
+        fail(where + " pc " + std::to_string(pc) + ": " + msg);
+    }
+    const Constant& constant(uint16_t index, uint32_t pc) const {
+        if (index == 0 || index >= cls.constants.size() ||
+            cls.constants[index].tag == 0)
+            failAt(pc, "bad constant pool index " + std::to_string(index));
+        return cls.constants[index];
+    }
+    std::string utf8(uint16_t index, uint32_t pc) const {
+        const Constant& c = constant(index, pc);
+        if (c.tag != 1) failAt(pc, "expected Utf8 constant");
+        return c.utf8;
+    }
+    std::string className(uint16_t index, uint32_t pc) const {
+        const Constant& c = constant(index, pc);
+        if (c.tag != 7) failAt(pc, "expected Class constant");
+        return utf8(c.a, pc);
+    }
+    // Field/method reference: owner binary name, name, descriptor, tag.
+    struct Ref { std::string owner, name, descriptor; uint8_t tag; };
+    Ref ref(uint16_t index, uint32_t pc) const {
+        const Constant& c = constant(index, pc);
+        if (c.tag != 9 && c.tag != 10 && c.tag != 11)
+            failAt(pc, "expected field/method reference constant, got tag " +
+                           std::to_string(c.tag));
+        const Constant& nat = constant(c.b, pc);
+        if (nat.tag != 12) failAt(pc, "expected NameAndType constant");
+        return {className(c.a, pc), utf8(nat.a, pc), utf8(nat.b, pc), c.tag};
+    }
+};
+
+std::vector<Instr> decode(const MethodCtx& ctx,
+                          const std::vector<uint8_t>& code) {
+    std::vector<Instr> out;
+    uint32_t pc = 0;
+    auto need = [&](uint32_t n) {
+        if (pc + n > code.size())
+            ctx.failAt(pc, "instruction overruns code array");
+    };
+    auto s1 = [&](uint32_t at) { return int32_t(int8_t(code[at])); };
+    auto s2 = [&](uint32_t at) {
+        return int32_t(int16_t((code[at] << 8) | code[at + 1]));
+    };
+    auto u2 = [&](uint32_t at) {
+        return int32_t((code[at] << 8) | code[at + 1]);
+    };
+    auto s4 = [&](uint32_t at) {
+        return int32_t((uint32_t(code[at]) << 24) |
+                       (uint32_t(code[at + 1]) << 16) |
+                       (uint32_t(code[at + 2]) << 8) | code[at + 3]);
+    };
+    while (pc < code.size()) {
+        Instr in;
+        in.pc = pc;
+        in.op = code[pc];
+        uint8_t op = in.op;
+        auto branch16 = [&]() {
+            need(3);
+            in.length = 3;
+            in.hasBranch = true;
+            in.branchTarget = uint32_t(int32_t(pc) + s2(pc + 1));
+        };
+        if (op == 0x10) {  // bipush
+            need(2); in.length = 2; in.operand = s1(pc + 1);
+        } else if (op == 0x11) {  // sipush
+            need(3); in.length = 3; in.operand = s2(pc + 1);
+        } else if (op == 0x12) {  // ldc
+            need(2); in.length = 2; in.operand = code[pc + 1];
+        } else if (op == 0x13 || op == 0x14 ||  // ldc_w, ldc2_w
+                   (op >= 0xb2 && op <= 0xb8) ||  // field/invoke refs
+                   op == 0xbb || op == 0xbd || op == 0xc0 || op == 0xc1) {
+            need(3); in.length = 3; in.operand = u2(pc + 1);
+        } else if (op == 0xb9) {  // invokeinterface
+            need(5); in.length = 5; in.operand = u2(pc + 1);
+            if (code[pc + 4] != 0)
+                ctx.failAt(pc, "invokeinterface fourth operand byte nonzero");
+        } else if (op == 0xba) {  // invokedynamic
+            need(5); in.length = 5; in.operand = u2(pc + 1);
+        } else if (op == 0xbc) {  // newarray
+            need(2); in.length = 2; in.operand = code[pc + 1];
+        } else if ((op >= 0x15 && op <= 0x19) ||  // xload
+                   (op >= 0x36 && op <= 0x3a)) {  // xstore
+            need(2); in.length = 2; in.operand = code[pc + 1];
+        } else if (op == 0x84) {  // iinc
+            need(3); in.length = 3;
+            in.operand = code[pc + 1]; in.operand2 = s1(pc + 2);
+        } else if ((op >= 0x99 && op <= 0xa7) || op == 0xc6 || op == 0xc7) {
+            branch16();  // if*, goto, ifnull/ifnonnull
+        } else if (op == 0xa8 || op == 0xa9) {  // jsr, ret
+            if (op == 0xa8) branch16();
+            else { need(2); in.length = 2; in.operand = code[pc + 1]; }
+        } else if (op == 0xc8 || op == 0xc9) {  // goto_w, jsr_w
+            need(5); in.length = 5; in.hasBranch = true;
+            in.branchTarget = uint32_t(int32_t(pc) + s4(pc + 1));
+        } else if (op == 0xc4) {  // wide
+            need(2);
+            in.wide = true;
+            uint8_t sub = code[pc + 1];
+            if (sub == 0x84) {  // wide iinc
+                need(6); in.length = 6; in.op = sub;
+                in.operand = u2(pc + 2); in.operand2 = s2(pc + 4);
+            } else if ((sub >= 0x15 && sub <= 0x19) ||
+                       (sub >= 0x36 && sub <= 0x3a) || sub == 0xa9) {
+                need(4); in.length = 4; in.op = sub;
+                in.operand = u2(pc + 2);
+            } else {
+                ctx.failAt(pc, "wide prefix on unsupported opcode 0x" +
+                                   std::to_string(sub));
+            }
+        } else if (op == 0xc5) {  // multianewarray
+            need(4); in.length = 4;
+            in.operand = u2(pc + 1); in.operand2 = code[pc + 3];
+        } else if (op == 0xaa) {  // tableswitch
+            uint32_t pad = (4 - ((pc + 1) % 4)) % 4;
+            need(1 + pad + 12);
+            uint32_t at = pc + 1 + pad;
+            in.switchDefault = int32_t(pc) + s4(at);
+            int32_t low = s4(at + 4), high = s4(at + 8);
+            if (high < low - 1)
+                ctx.failAt(pc, "tableswitch high < low");
+            int64_t count = int64_t(high) - low + 1;
+            if (count < 0 || count > 65536)
+                ctx.failAt(pc, "tableswitch case count outside subset: " +
+                                   std::to_string(count));
+            need(1 + pad + 12 + uint32_t(count) * 4);
+            for (int64_t i = 0; i < count; ++i)
+                in.switchCases.emplace_back(
+                    int32_t(low + i),
+                    uint32_t(int32_t(pc) + s4(at + 12 + uint32_t(i) * 4)));
+            in.length = 1 + pad + 12 + uint32_t(count) * 4;
+        } else if (op == 0xab) {  // lookupswitch
+            uint32_t pad = (4 - ((pc + 1) % 4)) % 4;
+            need(1 + pad + 8);
+            uint32_t at = pc + 1 + pad;
+            in.switchDefault = int32_t(pc) + s4(at);
+            int32_t count = s4(at + 4);
+            if (count < 0 || count > 65536)
+                ctx.failAt(pc, "lookupswitch case count outside subset: " +
+                                   std::to_string(count));
+            need(1 + pad + 8 + uint32_t(count) * 8);
+            for (int32_t i = 0; i < count; ++i) {
+                int32_t key = s4(at + 8 + uint32_t(i) * 8);
+                uint32_t target =
+                    uint32_t(int32_t(pc) + s4(at + 12 + uint32_t(i) * 8));
+                in.switchCases.emplace_back(key, target);
+            }
+            in.length = 1 + pad + 8 + uint32_t(count) * 8;
+        } else if (op <= 0xc3 && op != 0xca) {
+            in.length = 1;  // fixed one-byte opcodes (validated later)
+        } else {
+            ctx.failAt(pc, "opcode 0x" + std::to_string(op) +
+                               " is outside the D8 subset");
+        }
+        out.push_back(std::move(in));
+        pc += out.back().length;
+    }
+    return out;
+}
+
+// Subset violations are errors wherever they appear, even in dead code.
+void checkSubset(const MethodCtx& ctx, const Instr& in) {
+    switch (in.op) {
+        case 0xba:
+            ctx.failAt(in.pc, "invokedynamic (0xba) is outside the D8 subset");
+        case 0xa8: case 0xc9:
+            ctx.failAt(in.pc, "jsr is outside the D8 subset");
+        case 0xa9:
+            ctx.failAt(in.pc, "ret is outside the D8 subset");
+        case 0xca: case 0xfe: case 0xff:
+            ctx.failAt(in.pc, "reserved opcode is outside the D8 subset");
+        case 0x12: case 0x13: {
+            const Constant& c = ctx.constant(uint16_t(in.operand), in.pc);
+            if (c.tag == 15)
+                ctx.failAt(in.pc, "ldc of MethodHandle constant is outside "
+                                  "the D8 subset");
+            if (c.tag == 16)
+                ctx.failAt(in.pc, "ldc of MethodType constant is outside "
+                                  "the D8 subset");
+            if (c.tag == 17)
+                ctx.failAt(in.pc, "ldc of Dynamic constant is outside the "
+                                  "D8 subset");
+            if (c.tag != 3 && c.tag != 4 && c.tag != 8 && c.tag != 7)
+                ctx.failAt(in.pc, "ldc of constant tag " +
+                                      std::to_string(c.tag) +
+                                      " is outside the D8 subset");
+            break;
+        }
+        case 0x14: {
+            const Constant& c = ctx.constant(uint16_t(in.operand), in.pc);
+            if (c.tag != 5 && c.tag != 6)
+                ctx.failAt(in.pc, "ldc2_w of constant tag " +
+                                      std::to_string(c.tag) +
+                                      " is outside the D8 subset");
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+// --- operand-stack simulation --------------------------------------------------
+
+struct StackSim {
+    const MethodCtx& ctx;
+    // stack-before per pc (reachable only), normal-entry pcs, max depth.
+    std::map<uint32_t, std::vector<Kind>> before{};
+    std::set<uint32_t> normalEntry{};
+    std::set<uint32_t> handlerEntry{};
+    int maxDepth = 0;
+};
+
+Kind popKind(const MethodCtx& ctx, const Instr& in,
+             std::vector<Kind>& stack, Kind expect) {
+    int width = kindWidth(expect);
+    if (int(stack.size()) < width)
+        ctx.failAt(in.pc, "operand stack underflow");
+    if (width == 2) {
+        if (stack.back() != Kind::Top ||
+            stack[stack.size() - 2] != expect)
+            ctx.failAt(in.pc, "operand stack category mismatch (wide value)");
+        stack.pop_back();
+        stack.pop_back();
+    } else {
+        Kind top = stack.back();
+        if (top == Kind::Top)
+            ctx.failAt(in.pc, "operand stack category mismatch (half of wide value)");
+        // Int/Float/Ref are distinct verification types but share the
+        // one-word shape; accept the recorded kind and let the caller
+        // compare when it matters. A recorded wide kind here is an error.
+        if (top == Kind::Long || top == Kind::Double)
+            ctx.failAt(in.pc, "operand stack category mismatch");
+        stack.pop_back();
+        return top;
+    }
+    return expect;
+}
+
+void pushKind(std::vector<Kind>& stack, Kind kind) {
+    stack.push_back(kind);
+    if (kindWidth(kind) == 2) stack.push_back(Kind::Top);
+}
+
+Kind loadKind(uint8_t op) {
+    switch (op) {
+        case 0x15: return Kind::Int;
+        case 0x16: return Kind::Long;
+        case 0x17: return Kind::Float;
+        case 0x18: return Kind::Double;
+        default: return Kind::Ref;  // 0x19 aload
+    }
+}
+Kind storeKind(uint8_t op) {
+    switch (op) {
+        case 0x36: return Kind::Int;
+        case 0x37: return Kind::Long;
+        case 0x38: return Kind::Float;
+        case 0x39: return Kind::Double;
+        default: return Kind::Ref;  // 0x3a astore
+    }
+}
+
+// Compute stack-after and successor pcs for one instruction.
+struct Effect {
+    std::vector<Kind> after;
+    bool fallsThrough = true;
+    std::vector<uint32_t> targets;
+};
+
+Effect stackEffect(const MethodCtx& ctx, const Instr& in,
+                   std::vector<Kind> stack) {
+    Effect eff;
+    uint8_t op = in.op;
+    auto pop = [&](Kind k) { return popKind(ctx, in, stack, k); };
+    auto push = [&](Kind k) { pushKind(stack, k); };
+
+    if (op == 0x00) { /* nop */ }
+    else if (op == 0x01) push(Kind::Ref);
+    else if (op >= 0x02 && op <= 0x08) push(Kind::Int);
+    else if (op == 0x09 || op == 0x0a) push(Kind::Long);
+    else if (op >= 0x0b && op <= 0x0d) push(Kind::Float);
+    else if (op == 0x0e || op == 0x0f) push(Kind::Double);
+    else if (op == 0x10 || op == 0x11) push(Kind::Int);
+    else if (op == 0x12 || op == 0x13) {
+        const Constant& c = ctx.constant(uint16_t(in.operand), in.pc);
+        push(c.tag == 4 ? Kind::Float
+             : c.tag == 3 ? Kind::Int
+                          : Kind::Ref);  // string/class
+    } else if (op == 0x14) {
+        const Constant& c = ctx.constant(uint16_t(in.operand), in.pc);
+        push(c.tag == 5 ? Kind::Long : Kind::Double);
+    } else if (op >= 0x15 && op <= 0x19) push(loadKind(op));
+    else if (op >= 0x1a && op <= 0x35) {
+        // xload_n: iload 1a-1d, lload 1e-21, fload 22-25, dload 26-29,
+        // aload 2a-2d... (0x2e-0x35 are xaload, handled below)
+        if (op <= 0x1d) push(Kind::Int);
+        else if (op <= 0x21) push(Kind::Long);
+        else if (op <= 0x25) push(Kind::Float);
+        else if (op <= 0x29) push(Kind::Double);
+        else if (op <= 0x2d) push(Kind::Ref);
+        else {  // iaload..saload 0x2e-0x35
+            pop(Kind::Int);
+            pop(Kind::Ref);
+            switch (op) {
+                case 0x2f: push(Kind::Long); break;    // laload
+                case 0x30: push(Kind::Float); break;   // faload
+                case 0x31: push(Kind::Double); break;  // daload
+                case 0x32: push(Kind::Ref); break;     // aaload
+                default: push(Kind::Int); break;
+            }
+        }
+    } else if (op >= 0x36 && op <= 0x3a) pop(storeKind(op));
+    else if (op >= 0x3b && op <= 0x4e) {
+        if (op <= 0x3e) pop(Kind::Int);
+        else if (op <= 0x42) pop(Kind::Long);
+        else if (op <= 0x46) pop(Kind::Float);
+        else if (op <= 0x4a) pop(Kind::Double);
+        else pop(Kind::Ref);
+    } else if (op >= 0x4f && op <= 0x56) {  // xastore
+        Kind value = op == 0x50 ? Kind::Long
+                     : op == 0x51 ? Kind::Float
+                     : op == 0x52 ? Kind::Double
+                     : op == 0x53 ? Kind::Ref
+                                  : Kind::Int;
+        pop(value);
+        pop(Kind::Int);
+        pop(Kind::Ref);
+    } else if (op == 0x57) {  // pop
+        pop(Kind::Int);
+    } else if (op == 0x58) {  // pop2
+        if (stack.size() >= 2 && stack.back() == Kind::Top) pop(Kind::Long);
+        else { pop(Kind::Int); pop(Kind::Int); }
+    } else if (op >= 0x59 && op <= 0x5f) {  // dup family + swap
+        int topWords = (op == 0x59 || op == 0x5a || op == 0x5b) ? 1 : 2;
+        if (op == 0x5f) topWords = 1;  // swap: depth unchanged
+        else {
+            // Validate the duplicated unit aligns to entry boundaries.
+            int words = 0;
+            size_t i = stack.size();
+            while (words < topWords) {
+                if (i == 0) ctx.failAt(in.pc, "operand stack underflow");
+                if (stack[i - 1] == Kind::Top) {
+                    if (words + 2 > topWords)
+                        ctx.failAt(in.pc, "dup splits a wide value");
+                    words += 2; i -= 2;
+                } else {
+                    words += 1; i -= 1;
+                }
+            }
+            // Result: insert a copy of the top unit below the unit
+            // under it (x1: 1 word, x2: 2 words), or on top (dup/dup2).
+            int belowWords = (op == 0x5a || op == 0x5d) ? 1
+                             : (op == 0x5b || op == 0x5e) ? 2 : 0;
+            std::vector<Kind> topUnit(stack.end() - topWords, stack.end());
+            size_t insertAt = stack.size() - size_t(topWords + belowWords);
+            if (int(stack.size()) < topWords + belowWords)
+                ctx.failAt(in.pc, "operand stack underflow");
+            stack.insert(stack.begin() + insertAt, topUnit.begin(),
+                         topUnit.end());
+        }
+    } else if (op >= 0x60 && op <= 0x83) {  // arithmetic / shifts / logic
+        // Groups of 4 (i,l,f,d) for 0x60-0x73; shifts/logic 0x78-0x83.
+        if (op <= 0x73) {
+            Kind k = ((op - 0x60) % 4 == 0) ? Kind::Int
+                     : ((op - 0x60) % 4 == 1) ? Kind::Long
+                     : ((op - 0x60) % 4 == 2) ? Kind::Float
+                                              : Kind::Double;
+            pop(k); pop(k); push(k);
+        } else if (op <= 0x77) {  // ineg/lneg/fneg/dneg
+            Kind k = op == 0x74 ? Kind::Int
+                     : op == 0x75 ? Kind::Long
+                     : op == 0x76 ? Kind::Float
+                                  : Kind::Double;
+            pop(k); push(k);
+        } else {
+            bool isLong = (op % 2) == 1;  // 0x78 ishl, 0x79 lshl, ...
+            if (op <= 0x7d) {             // shifts: distance is int
+                pop(Kind::Int);
+                pop(isLong ? Kind::Long : Kind::Int);
+                push(isLong ? Kind::Long : Kind::Int);
+            } else {  // and/or/xor
+                Kind k = isLong ? Kind::Long : Kind::Int;
+                pop(k); pop(k); push(k);
+            }
+        }
+    } else if (op == 0x84) {  // iinc
+    } else if (op >= 0x85 && op <= 0x93) {  // conversions
+        static const Kind kFrom[] = {Kind::Int, Kind::Int, Kind::Int,
+            Kind::Long, Kind::Long, Kind::Long, Kind::Float, Kind::Float,
+            Kind::Float, Kind::Double, Kind::Double, Kind::Double,
+            Kind::Int, Kind::Int, Kind::Int};
+        static const Kind kTo[] = {Kind::Long, Kind::Float, Kind::Double,
+            Kind::Int, Kind::Float, Kind::Double, Kind::Int, Kind::Long,
+            Kind::Double, Kind::Int, Kind::Long, Kind::Float,
+            Kind::Int, Kind::Int, Kind::Int};
+        pop(kFrom[op - 0x85]);
+        push(kTo[op - 0x85]);
+    } else if (op >= 0x94 && op <= 0x98) {  // cmp
+        Kind k = op == 0x94 ? Kind::Long
+                 : (op <= 0x96) ? Kind::Float : Kind::Double;
+        pop(k); pop(k); push(Kind::Int);
+    } else if (op >= 0x99 && op <= 0x9e) {  // if<cond>
+        pop(Kind::Int);
+        eff.targets.push_back(in.branchTarget);
+    } else if (op >= 0x9f && op <= 0xa4) {  // if_icmp
+        pop(Kind::Int); pop(Kind::Int);
+        eff.targets.push_back(in.branchTarget);
+    } else if (op == 0xa5 || op == 0xa6) {  // if_acmp
+        pop(Kind::Ref); pop(Kind::Ref);
+        eff.targets.push_back(in.branchTarget);
+    } else if (op == 0xa7 || op == 0xc8) {  // goto
+        eff.fallsThrough = false;
+        eff.targets.push_back(in.branchTarget);
+    } else if (op == 0xaa || op == 0xab) {  // switch
+        pop(Kind::Int);
+        eff.fallsThrough = false;
+        eff.targets.push_back(uint32_t(in.switchDefault));
+        for (auto& c : in.switchCases) eff.targets.push_back(c.second);
+    } else if (op >= 0xac && op <= 0xb1) {  // return
+        if (op == 0xac || op == 0xae) pop(Kind::Int);
+        else if (op == 0xad) pop(Kind::Long);
+        else if (op == 0xaf) pop(Kind::Double);
+        else if (op == 0xb0) pop(Kind::Ref);
+        eff.fallsThrough = false;
+    } else if (op == 0xb2) {  // getstatic
+        push(kindOfDescriptor(ctx.ref(uint16_t(in.operand), in.pc).descriptor));
+    } else if (op == 0xb3) {  // putstatic
+        pop(kindOfDescriptor(ctx.ref(uint16_t(in.operand), in.pc).descriptor));
+    } else if (op == 0xb4) {  // getfield
+        pop(Kind::Ref);
+        push(kindOfDescriptor(ctx.ref(uint16_t(in.operand), in.pc).descriptor));
+    } else if (op == 0xb5) {  // putfield
+        pop(kindOfDescriptor(ctx.ref(uint16_t(in.operand), in.pc).descriptor));
+        pop(Kind::Ref);
+    } else if (op >= 0xb6 && op <= 0xb9) {  // invoke*
+        auto ref = ctx.ref(uint16_t(in.operand), in.pc);
+        auto kinds = paramKinds(ref.descriptor, ctx.where);
+        for (auto it = kinds.rbegin(); it != kinds.rend(); ++it) pop(*it);
+        if (op != 0xb8) pop(Kind::Ref);  // receiver
+        std::string ret = detail::methodReturnType(ref.descriptor, ctx.where);
+        if (ret != "V") push(kindOfDescriptor(ret));
+    } else if (op == 0xbb) {  // new
+        push(Kind::Ref);
+    } else if (op == 0xbc || op == 0xbd) {  // newarray/anewarray
+        pop(Kind::Int);
+        push(Kind::Ref);
+    } else if (op == 0xbe) {  // arraylength
+        pop(Kind::Ref);
+        push(Kind::Int);
+    } else if (op == 0xbf) {  // athrow
+        pop(Kind::Ref);
+        eff.fallsThrough = false;
+    } else if (op == 0xc0) {  // checkcast
+        pop(Kind::Ref);
+        push(Kind::Ref);
+    } else if (op == 0xc1) {  // instanceof
+        pop(Kind::Ref);
+        push(Kind::Int);
+    } else if (op == 0xc2 || op == 0xc3) {  // monitorenter/exit
+        pop(Kind::Ref);
+    } else if (op == 0xc5) {  // multianewarray
+        for (int i = 0; i < in.operand2; ++i) pop(Kind::Int);
+        push(Kind::Ref);
+    } else if (op == 0xc6 || op == 0xc7) {  // ifnull/ifnonnull
+        pop(Kind::Ref);
+        eff.targets.push_back(in.branchTarget);
+    } else {
+        ctx.failAt(in.pc, "opcode 0x" + std::to_string(op) +
+                              " is outside the D8 subset");
+    }
+    eff.after = std::move(stack);
+    return eff;
+}
+
+StackSim simulate(const MethodCtx& ctx, const std::vector<Instr>& instrs,
+                  const MethodCode& code) {
+    StackSim sim{ctx};
+    std::set<uint32_t> boundaries;
+    std::map<uint32_t, const Instr*> byPc;
+    for (const Instr& in : instrs) {
+        boundaries.insert(in.pc);
+        byPc[in.pc] = &in;
+        checkSubset(ctx, in);
+    }
+    auto requireBoundary = [&](uint32_t pc, const char* what) {
+        if (!boundaries.count(pc))
+            ctx.failAt(pc, std::string(what) +
+                               " target is not an instruction boundary");
+    };
+    for (const CodeException& ex : code.exceptions) {
+        requireBoundary(ex.handlerPc, "exception handler");
+        if (ex.startPc >= ex.endPc || ex.endPc > code.bytes.size())
+            ctx.failAt(ex.startPc, "malformed exception table range");
+        if (!boundaries.count(ex.startPc))
+            ctx.failAt(ex.startPc, "exception range start is not a boundary");
+        if (ex.endPc != code.bytes.size() && !boundaries.count(ex.endPc))
+            ctx.failAt(ex.endPc, "exception range end is not a boundary");
+        sim.handlerEntry.insert(ex.handlerPc);
+    }
+    if (instrs.empty()) return sim;
+
+    std::vector<uint32_t> worklist;
+    auto seed = [&](uint32_t pc, std::vector<Kind> stack, bool normal) {
+        if (normal) sim.normalEntry.insert(pc);
+        auto it = sim.before.find(pc);
+        if (it == sim.before.end()) {
+            sim.maxDepth = std::max(sim.maxDepth, int(stack.size()));
+            sim.before[pc] = std::move(stack);
+            worklist.push_back(pc);
+            return;
+        }
+        if (it->second.size() != stack.size())
+            ctx.failAt(pc, "inconsistent operand stack height at merge (" +
+                               std::to_string(it->second.size()) + " vs " +
+                               std::to_string(stack.size()) + ")");
+        for (size_t i = 0; i < stack.size(); ++i) {
+            Kind a = it->second[i], b = stack[i];
+            if (a == b) continue;
+            bool aWide = a == Kind::Long || a == Kind::Double || a == Kind::Top;
+            bool bWide = b == Kind::Long || b == Kind::Double || b == Kind::Top;
+            if (aWide || bWide)
+                ctx.failAt(pc, "inconsistent operand stack category at merge");
+            // One-word kinds: Ref wins over Int/Float placeholders from
+            // aconst_null-style merges; Int vs Float is a real conflict.
+            if ((a == Kind::Int && b == Kind::Float) ||
+                (a == Kind::Float && b == Kind::Int))
+                ctx.failAt(pc, "inconsistent operand stack type at merge");
+            if (b == Kind::Ref) it->second[i] = Kind::Ref;
+        }
+    };
+    seed(0, {}, true);
+    for (uint32_t handler : sim.handlerEntry)
+        seed(handler, {Kind::Ref}, false);
+    while (!worklist.empty()) {
+        uint32_t pc = worklist.back();
+        worklist.pop_back();
+        const Instr& in = *byPc[pc];
+        Effect eff = stackEffect(ctx, in, sim.before[pc]);
+        sim.maxDepth = std::max(sim.maxDepth, int(eff.after.size()));
+        if (eff.fallsThrough) {
+            uint32_t next = pc + in.length;
+            if (next >= code.bytes.size())
+                ctx.failAt(pc, "control falls off the end of the code");
+            seed(next, eff.after, true);
+        }
+        for (uint32_t target : eff.targets) {
+            requireBoundary(target, "branch");
+            seed(target, eff.after, true);
+        }
+    }
+    if (sim.maxDepth > ctx.method.code->maxStack)
+        ctx.failAt(0, "operand stack depth exceeds max_stack");
+    return sim;
+}
+
+// --- DEX emission ---------------------------------------------------------------
+
+constexpr int kScratchRegs = 8;
+constexpr int kStackBase = kScratchRegs;
+
+struct Layout {
+    int stackWords = 0;
+    int stagingWords = 0;   // max invoke argument words
+    int extraWords = 0;     // multianewarray temporaries
+    int nonParamLocals = 0;
+    int paramSlots = 0;
+    int stagingBase() const { return kStackBase + stackWords; }
+    int extraBase() const { return stagingBase() + stagingWords; }
+    int localsBase() const { return extraBase() + extraWords; }
+    int insBase() const { return localsBase() + nonParamLocals; }
+    int total() const { return insBase() + paramSlots; }
+    int localReg(int slot) const {
+        return slot < paramSlots ? insBase() + slot
+                                 : localsBase() + (slot - paramSlots);
+    }
+    int stackReg(int slot) const { return kStackBase + slot; }
+};
+
+struct Payload {
+    uint32_t switchPc = 0;
+    uint32_t switchAddr = 0;
+    bool packed = true;
+    int32_t firstKey = 0;
+    std::vector<int32_t> keys;         // sparse only
+    std::vector<uint32_t> targetPcs;   // in payload order
+};
+
+struct Emitter {
+    const MethodCtx& ctx;
+    const Layout& layout;
+    const StackSim& sim;
+    // Previous-iteration addresses (branch width decisions).
+    const std::map<uint32_t, uint32_t>& prevAddr;
+    const std::map<uint32_t, uint32_t>& prevPayloadAddr;
+
+    std::vector<uint16_t> code{};
+    std::vector<dex::DexRefFixup> fixups{};
+    std::map<uint32_t, uint32_t> addr{};         // pc -> code-unit address
+    std::map<uint32_t, uint32_t> payloadAddr{};  // switch pc -> payload addr
+    std::vector<Payload> payloads{};
+    uint32_t instrEnd = 0;  // address just past the last instruction
+
+    uint32_t here() const { return uint32_t(code.size()); }
+    void emit(uint16_t unit) { code.push_back(unit); }
+    void emit32(uint32_t v) {
+        emit(uint16_t(v & 0xFFFF));
+        emit(uint16_t(v >> 16));
+    }
+    void fixup(dex::DexRefFixup::Kind kind, std::string owner,
+               std::string name, std::string descriptor) {
+        dex::DexRefFixup f;
+        f.kind = kind;
+        f.codeUnitOffset = here();
+        f.owner = std::move(owner);
+        f.name = std::move(name);
+        f.descriptor = std::move(descriptor);
+        fixups.push_back(std::move(f));
+        emit(0);
+    }
+    // Address of a pc in the previous iteration (0 when unknown yet).
+    uint32_t prevAddrOf(uint32_t pc) const {
+        auto it = prevAddr.find(pc);
+        return it == prevAddr.end() ? 0 : it->second;
+    }
+    bool isHandler(uint32_t pc) const { return sim.handlerEntry.count(pc); }
+    bool alsoNormal(uint32_t pc) const { return sim.normalEntry.count(pc); }
+    // Offset from the current position to a branch target, using
+    // previous-iteration addresses for width decisions.
+    int32_t branchOffset(uint32_t targetPc) const {
+        uint32_t target = prevAddrOf(targetPc);
+        if (isHandler(targetPc) && alsoNormal(targetPc))
+            target += targetPc == 0 ? 3 : 1;  // skip move-exception
+        return int32_t(target) - int32_t(here());
+    }
+
+    void checkReg8(int reg, uint32_t pc, const char* what) const {
+        if (reg < 0 || reg > 255)
+            ctx.failAt(pc, std::string(what) + " register " +
+                               std::to_string(reg) +
+                               " exceeds the 8-bit DEX field (outside subset)");
+    }
+
+    void moveReg(int dst, int src, Kind kind) {
+        if (dst == src) return;
+        uint8_t base = kind == Kind::Long || kind == Kind::Double ? 0x04
+                       : kind == Kind::Ref ? 0x07 : 0x01;
+        if (dst <= 15 && src <= 15) {
+            emit(uint16_t(base | (dst << 8) | (src << 12)));  // 12x B|A|op
+        } else if (dst <= 255) {
+            emit(uint16_t((base + 1) | (dst << 8)));  // move/from16
+            emit(uint16_t(src));
+        } else {
+            emit(uint16_t(base + 2));  // move/16
+            emit(uint16_t(dst));
+            emit(uint16_t(src));
+        }
+    }
+
+    void constInt(int dst, int32_t value, uint32_t pc) {
+        checkReg8(dst, pc, "const");
+        if (dst <= 15 && value >= -8 && value <= 7) {
+            emit(uint16_t(0x12 | (dst << 8) | ((value & 0xF) << 12)));  // 11n
+        } else if (value >= -32768 && value <= 32767) {
+            emit(uint16_t(0x13 | (dst << 8)));
+            emit(uint16_t(value));
+        } else if ((value & 0xFFFF) == 0) {
+            emit(uint16_t(0x15 | (dst << 8)));  // const/high16
+            emit(uint16_t(uint32_t(value) >> 16));
+        } else {
+            emit(uint16_t(0x14 | (dst << 8)));  // const
+            emit32(uint32_t(value));
+        }
+    }
+
+    void constWide(int dst, uint64_t bits, uint32_t pc) {
+        checkReg8(dst, pc, "const-wide");
+        int64_t value = int64_t(bits);
+        if (value >= -32768 && value <= 32767) {
+            emit(uint16_t(0x16 | (dst << 8)));  // const-wide/16
+            emit(uint16_t(value));
+        } else if (value >= INT32_MIN && value <= INT32_MAX) {
+            emit(uint16_t(0x17 | (dst << 8)));  // const-wide/32
+            emit32(uint32_t(value));
+        } else if ((bits & 0xFFFFFFFFFFFFull) == 0) {
+            emit(uint16_t(0x19 | (dst << 8)));  // const-wide/high16
+            emit(uint16_t(bits >> 48));
+        } else {
+            emit(uint16_t(0x18 | (dst << 8)));  // const-wide
+            emit32(uint32_t(bits));
+            emit32(uint32_t(bits >> 32));
+        }
+    }
+
+    void gotoTo(uint32_t targetPc) {
+        int32_t offset = branchOffset(targetPc);
+        if (offset >= -128 && offset <= 127) {
+            emit(uint16_t(0x28 | ((offset & 0xFF) << 8)));
+        } else if (offset >= -32768 && offset <= 32767) {
+            emit(0x29);
+            emit(uint16_t(offset));
+        } else {
+            emit(0x2a);
+            emit32(uint32_t(offset));
+        }
+    }
+
+    // Conditional branch; op is the DEX if-test/if-testz opcode.
+    // Operands already in registers a (and b for two-register form).
+    void condBranch(uint8_t op, int a, int b, bool twoReg, Kind kind,
+                    uint32_t targetPc, uint32_t pc) {
+        if (twoReg) {
+            if (a > 15 || b > 15) {
+                moveReg(0, a, kind);
+                moveReg(1, b, kind);
+                a = 0; b = 1;
+            }
+        } else {
+            checkReg8(a, pc, "if-testz");
+        }
+        int32_t offset = branchOffset(targetPc);
+        // Account for any scratch moves just emitted: branchOffset was
+        // computed after them, so it is already relative to here().
+        if (offset >= -32768 && offset <= 32767) {
+            if (twoReg) emit(uint16_t(op | (a << 8) | (b << 12)));
+            else emit(uint16_t(op | (a << 8)));
+            emit(uint16_t(offset));
+        } else {
+            uint8_t inverted = op ^ 1;  // eq<->ne, lt<->ge, gt<->le pairs
+            // Pairs are (eq,ne),(lt,ge),(gt,le): xor 1 maps within pair
+            // only for eq/ne and lt/ge ordering 32,33,34,35,36,37 ->
+            // 33,32,35,34,37,36. Correct for all three pairs.
+            if (twoReg) emit(uint16_t(inverted | (a << 8) | (b << 12)));
+            else emit(uint16_t(inverted | (a << 8)));
+            emit(3);  // skip the goto/32
+            emit(0x2a);
+            emit32(uint32_t(offset - 2));
+        }
+    }
+
+    // One-register 12x operation with scratch fallback for reg > 15.
+    void unop12x(uint8_t op, int dst, int src, Kind srcKind, Kind dstKind) {
+        if (dst <= 15 && src <= 15) {
+            emit(uint16_t(op | (dst << 8) | (src << 12)));  // 12x B|A|op
+            return;
+        }
+        moveReg(0, src, srcKind);
+        emit(uint16_t(op));  // 12x v0, v0
+        moveReg(dst, 0, dstKind);
+    }
+
+    void binop23x(uint8_t op, int dst, int a, int b, uint32_t pc) {
+        checkReg8(dst, pc, "binop");
+        checkReg8(a, pc, "binop");
+        checkReg8(b, pc, "binop");
+        emit(uint16_t(op | (dst << 8)));
+        emit(uint16_t(a | (b << 8)));
+    }
+};
+
+// Emit one reachable JVM instruction. `stack` is the stack-before state.
+void emitInstr(Emitter& em, const Instr& in, const std::vector<Kind>& stack) {
+    const MethodCtx& ctx = em.ctx;
+    const Layout& layout = em.layout;
+    uint8_t op = in.op;
+    int depth = int(stack.size());
+    auto slotReg = [&](int slot) { return layout.stackReg(slot); };
+    auto topReg = [&](int wordsFromTop) {
+        return slotReg(depth - wordsFromTop);
+    };
+
+    if (op == 0x00) { em.emit(0x0000); return; }
+    if (op == 0x01) { em.constInt(slotReg(depth), 0, in.pc); return; }
+    if (op >= 0x02 && op <= 0x08) {
+        em.constInt(slotReg(depth), int(op) - 0x03, in.pc);
+        return;
+    }
+    if (op == 0x09 || op == 0x0a) {
+        em.constWide(slotReg(depth), op - 0x09, in.pc);
+        return;
+    }
+    if (op >= 0x0b && op <= 0x0d) {
+        static const uint32_t kFloats[] = {0, 0x3F800000u, 0x40000000u};
+        em.constInt(slotReg(depth), int32_t(kFloats[op - 0x0b]), in.pc);
+        return;
+    }
+    if (op == 0x0e || op == 0x0f) {
+        em.constWide(slotReg(depth),
+                     op == 0x0e ? 0 : 0x3FF0000000000000ull, in.pc);
+        return;
+    }
+    if (op == 0x10 || op == 0x11) {
+        em.constInt(slotReg(depth), in.operand, in.pc);
+        return;
+    }
+    if (op == 0x12 || op == 0x13) {  // ldc
+        const Constant& c = ctx.constant(uint16_t(in.operand), in.pc);
+        int dst = slotReg(depth);
+        em.checkReg8(dst, in.pc, "ldc");
+        if (c.tag == 3 || c.tag == 4) {
+            em.constInt(dst, int32_t(uint32_t(c.bits)), in.pc);
+        } else if (c.tag == 8) {
+            em.emit(uint16_t(0x1a | (dst << 8)));  // const-string
+            em.fixup(dex::DexRefFixup::Kind::String, "",
+                     ctx.utf8(c.a, in.pc), "");
+        } else if (c.tag == 7) {
+            em.emit(uint16_t(0x1c | (dst << 8)));  // const-class
+            em.fixup(dex::DexRefFixup::Kind::Type, "", "",
+                     descriptorOf(ctx.utf8(c.a, in.pc)));
+        } else {
+            ctx.failAt(in.pc, "ldc constant tag outside subset");
+        }
+        return;
+    }
+    if (op == 0x14) {  // ldc2_w
+        const Constant& c = ctx.constant(uint16_t(in.operand), in.pc);
+        em.constWide(slotReg(depth), c.bits, in.pc);
+        return;
+    }
+    if ((op >= 0x15 && op <= 0x19) || (op >= 0x1a && op <= 0x2d)) {
+        Kind kind;
+        int slot;
+        if (op <= 0x19) {
+            kind = loadKind(op);
+            slot = in.operand;
+        } else if (op <= 0x1d) { kind = Kind::Int; slot = op - 0x1a; }
+        else if (op <= 0x21) { kind = Kind::Long; slot = op - 0x1e; }
+        else if (op <= 0x25) { kind = Kind::Float; slot = op - 0x22; }
+        else if (op <= 0x29) { kind = Kind::Double; slot = op - 0x26; }
+        else { kind = Kind::Ref; slot = op - 0x2a; }
+        em.moveReg(slotReg(depth), layout.localReg(slot), kind);
+        return;
+    }
+    if ((op >= 0x36 && op <= 0x3a) || (op >= 0x3b && op <= 0x4e)) {
+        Kind kind;
+        int slot;
+        if (op <= 0x3a) {
+            kind = storeKind(op);
+            slot = in.operand;
+        } else if (op <= 0x3e) { kind = Kind::Int; slot = op - 0x3b; }
+        else if (op <= 0x42) { kind = Kind::Long; slot = op - 0x3f; }
+        else if (op <= 0x46) { kind = Kind::Float; slot = op - 0x43; }
+        else if (op <= 0x4a) { kind = Kind::Double; slot = op - 0x47; }
+        else { kind = Kind::Ref; slot = op - 0x4b; }
+        em.moveReg(layout.localReg(slot), topReg(kindWidth(kind)), kind);
+        return;
+    }
+    if (op >= 0x2e && op <= 0x35) {  // xaload
+        static const uint8_t kOps[] = {0x44, 0x45, 0x44, 0x45,
+                                       0x46, 0x48, 0x49, 0x4a};
+        int indexReg = topReg(1), arrayReg = topReg(2);
+        em.binop23x(kOps[op - 0x2e], arrayReg, arrayReg, indexReg, in.pc);
+        return;
+    }
+    if (op >= 0x4f && op <= 0x56) {  // xastore
+        static const uint8_t kOps[] = {0x4b, 0x4c, 0x4b, 0x4c,
+                                       0x4d, 0x4f, 0x50, 0x51};
+        Kind valueKind = op == 0x50 ? Kind::Long
+                         : op == 0x51 ? Kind::Float
+                         : op == 0x52 ? Kind::Double
+                         : op == 0x53 ? Kind::Ref : Kind::Int;
+        int valueReg = topReg(kindWidth(valueKind));
+        int indexReg = slotReg(depth - kindWidth(valueKind) - 1);
+        int arrayReg = slotReg(depth - kindWidth(valueKind) - 2);
+        em.binop23x(kOps[op - 0x4f], valueReg, arrayReg, indexReg, in.pc);
+        return;
+    }
+    if (op == 0x57 || op == 0x58) return;  // pop/pop2: no code
+    if (op >= 0x59 && op <= 0x5f) {        // dup family + swap
+        struct Entry { int slot; Kind kind; };
+        std::vector<Entry> entries;
+        for (int i = 0; i < depth;) {
+            entries.push_back({i, stack[size_t(i)]});
+            i += kindWidth(stack[size_t(i)]);
+        }
+        std::vector<Entry> result;
+        if (op == 0x5f) {  // swap
+            if (entries.size() < 2 ||
+                kindWidth(entries.back().kind) != 1 ||
+                kindWidth(entries[entries.size() - 2].kind) != 1)
+                ctx.failAt(in.pc, "swap on non-category-1 values");
+            result = entries;
+            std::swap(result[result.size() - 1], result[result.size() - 2]);
+            // Only the top two slots change.
+            result.erase(result.begin(), result.end() - 2);
+        } else {
+            int topWords = (op == 0x59 || op == 0x5a || op == 0x5b) ? 1 : 2;
+            int belowWords = (op == 0x5a || op == 0x5d) ? 1
+                             : (op == 0x5b || op == 0x5e) ? 2 : 0;
+            // Split entries into [rest][below][top] by word counts.
+            std::vector<Entry> top, below;
+            int words = 0;
+            size_t i = entries.size();
+            while (words < topWords) {
+                --i;
+                top.insert(top.begin(), entries[i]);
+                words += kindWidth(entries[i].kind);
+            }
+            words = 0;
+            while (words < belowWords) {
+                --i;
+                below.insert(below.begin(), entries[i]);
+                words += kindWidth(entries[i].kind);
+            }
+            result = top;
+            result.insert(result.end(), below.begin(), below.end());
+            result.insert(result.end(), top.begin(), top.end());
+        }
+        // Snapshot the affected entries into scratch, then write the
+        // result sequence back over the affected slots (plus the new
+        // top slots for dup forms).
+        int affectedWords = 0;
+        {
+            std::set<int> seenSlots;
+            for (auto& e : result)
+                if (seenSlots.insert(e.slot).second)
+                    affectedWords += kindWidth(e.kind);
+        }
+        int baseSlot = depth - affectedWords;
+        std::map<int, int> scratchOf;  // source slot -> scratch reg
+        int scratchPos = 0;
+        for (auto& e : result) {
+            if (scratchOf.count(e.slot)) continue;
+            scratchOf[e.slot] = scratchPos;
+            em.moveReg(scratchPos, slotReg(e.slot), e.kind);
+            scratchPos += kindWidth(e.kind);
+        }
+        int writeSlot = baseSlot;
+        for (auto& e : result) {
+            em.moveReg(slotReg(writeSlot), scratchOf[e.slot], e.kind);
+            writeSlot += kindWidth(e.kind);
+        }
+        return;
+    }
+    if (op >= 0x60 && op <= 0x73) {  // arithmetic
+        static const uint8_t kInt[] = {0x90, 0x91, 0x92, 0x93, 0x94};
+        static const uint8_t kLong[] = {0x9b, 0x9c, 0x9d, 0x9e, 0x9f};
+        static const uint8_t kFloat[] = {0xa6, 0xa7, 0xa8, 0xa9, 0xaa};
+        static const uint8_t kDouble[] = {0xab, 0xac, 0xad, 0xae, 0xaf};
+        int group = (op - 0x60) / 4, sub = (op - 0x60) % 4;
+        Kind kind = sub == 0 ? Kind::Int : sub == 1 ? Kind::Long
+                    : sub == 2 ? Kind::Float : Kind::Double;
+        uint8_t dexOp = sub == 0 ? kInt[group] : sub == 1 ? kLong[group]
+                        : sub == 2 ? kFloat[group] : kDouble[group];
+        int bReg = topReg(kindWidth(kind));
+        int aReg = slotReg(depth - 2 * kindWidth(kind));
+        em.binop23x(dexOp, aReg, aReg, bReg, in.pc);
+        return;
+    }
+    if (op >= 0x74 && op <= 0x77) {  // neg
+        static const uint8_t kOps[] = {0x7b, 0x7d, 0x7f, 0x80};
+        Kind kind = op == 0x74 ? Kind::Int : op == 0x75 ? Kind::Long
+                    : op == 0x76 ? Kind::Float : Kind::Double;
+        int reg = topReg(kindWidth(kind));
+        em.unop12x(kOps[op - 0x74], reg, reg, kind, kind);
+        return;
+    }
+    if (op >= 0x78 && op <= 0x83) {  // shifts / logic
+        static const uint8_t kOps[] = {0x98, 0xa3, 0x99, 0xa4, 0x9a, 0xa5,
+                                       0x95, 0xa0, 0x96, 0xa1, 0x97, 0xa2};
+        bool isLong = (op % 2) == 1;
+        if (op <= 0x7d) {  // shift: int distance on top
+            int distReg = topReg(1);
+            int valueReg = slotReg(depth - 1 - (isLong ? 2 : 1));
+            em.binop23x(kOps[op - 0x78], valueReg, valueReg, distReg, in.pc);
+        } else {
+            int width = isLong ? 2 : 1;
+            int bReg = topReg(width);
+            int aReg = slotReg(depth - 2 * width);
+            em.binop23x(kOps[op - 0x78], aReg, aReg, bReg, in.pc);
+        }
+        return;
+    }
+    if (op == 0x84) {  // iinc
+        int reg = layout.localReg(in.operand);
+        int32_t delta = in.operand2;
+        if (reg <= 255 && delta >= -128 && delta <= 127) {
+            em.emit(uint16_t(0xd8 | (reg << 8)));  // add-int/lit8
+            em.emit(uint16_t(reg | ((delta & 0xFF) << 8)));
+        } else if (reg <= 15 && delta >= -32768 && delta <= 32767) {
+            em.emit(uint16_t(0xd0 | (reg << 8) | (reg << 12)));
+            em.emit(uint16_t(delta));
+        } else if (reg <= 255) {
+            em.constInt(0, delta, in.pc);
+            em.binop23x(0x90, reg, reg, 0, in.pc);
+        } else {
+            em.constInt(0, delta, in.pc);
+            em.moveReg(1, reg, Kind::Int);
+            em.binop23x(0x90, 1, 1, 0, in.pc);
+            em.moveReg(reg, 1, Kind::Int);
+        }
+        return;
+    }
+    if (op >= 0x85 && op <= 0x93) {  // conversions
+        static const uint8_t kOps[] = {0x81, 0x82, 0x83, 0x84, 0x85,
+                                       0x86, 0x87, 0x88, 0x89, 0x8a,
+                                       0x8b, 0x8c, 0x8d, 0x8e, 0x8f};
+        static const Kind kFrom[] = {Kind::Int, Kind::Int, Kind::Int,
+            Kind::Long, Kind::Long, Kind::Long, Kind::Float, Kind::Float,
+            Kind::Float, Kind::Double, Kind::Double, Kind::Double,
+            Kind::Int, Kind::Int, Kind::Int};
+        static const Kind kTo[] = {Kind::Long, Kind::Float, Kind::Double,
+            Kind::Int, Kind::Float, Kind::Double, Kind::Int, Kind::Long,
+            Kind::Double, Kind::Int, Kind::Long, Kind::Float,
+            Kind::Int, Kind::Int, Kind::Int};
+        Kind from = kFrom[op - 0x85], to = kTo[op - 0x85];
+        int srcReg = topReg(kindWidth(from));
+        int dstReg = slotReg(depth - kindWidth(from));
+        em.unop12x(kOps[op - 0x85], dstReg, srcReg, from, to);
+        return;
+    }
+    if (op >= 0x94 && op <= 0x98) {  // cmp
+        static const uint8_t kOps[] = {0x31, 0x2d, 0x2e, 0x2f, 0x30};
+        Kind kind = op == 0x94 ? Kind::Long
+                    : op <= 0x96 ? Kind::Float : Kind::Double;
+        int bReg = topReg(kindWidth(kind));
+        int aReg = slotReg(depth - 2 * kindWidth(kind));
+        em.binop23x(kOps[op - 0x94], aReg, aReg, bReg, in.pc);
+        return;
+    }
+    if (op >= 0x99 && op <= 0x9e) {  // if<cond>
+        static const uint8_t kOps[] = {0x38, 0x39, 0x3a, 0x3d, 0x3c, 0x3b};
+        // ifeq, ifne, iflt, ifge, ifgt, ifle
+        em.condBranch(kOps[op - 0x99], topReg(1), 0, false, Kind::Int,
+                      in.branchTarget, in.pc);
+        return;
+    }
+    if (op >= 0x9f && op <= 0xa6) {  // if_icmp / if_acmp
+        static const uint8_t kOps[] = {0x32, 0x33, 0x34, 0x35,
+                                       0x36, 0x37, 0x32, 0x33};
+        Kind kind = op >= 0xa5 ? Kind::Ref : Kind::Int;
+        em.condBranch(kOps[op - 0x9f], topReg(2), topReg(1), true, kind,
+                      in.branchTarget, in.pc);
+        return;
+    }
+    if (op == 0xa7 || op == 0xc8) {  // goto
+        em.gotoTo(in.branchTarget);
+        return;
+    }
+    if (op == 0xaa || op == 0xab) {  // switch
+        int reg = topReg(1);
+        em.checkReg8(reg, in.pc, "switch");
+        Payload payload;
+        payload.switchPc = in.pc;
+        payload.switchAddr = em.here();
+        payload.packed = op == 0xaa;
+        std::vector<std::pair<int32_t, uint32_t>> cases = in.switchCases;
+        if (!payload.packed)
+            std::sort(cases.begin(), cases.end());
+        if (!cases.empty()) payload.firstKey = cases.front().first;
+        for (auto& c : cases) {
+            payload.keys.push_back(c.first);
+            payload.targetPcs.push_back(c.second);
+        }
+        // Default is reached by falling through: DEX switch falls
+        // through when no case matches, so emit a goto after it.
+        uint32_t prevPayload = 0;
+        auto it = em.prevPayloadAddr.find(in.pc);
+        if (it != em.prevPayloadAddr.end()) prevPayload = it->second;
+        em.emit(uint16_t((payload.packed ? 0x2b : 0x2c) | (reg << 8)));
+        em.emit32(uint32_t(int32_t(prevPayload) - int32_t(em.here() - 1)));
+        em.payloads.push_back(std::move(payload));
+        em.gotoTo(uint32_t(in.switchDefault));
+        return;
+    }
+    if (op >= 0xac && op <= 0xb1) {  // return
+        if (op == 0xb1) {
+            em.emit(0x000e);  // return-void
+        } else {
+            Kind kind = op == 0xad ? Kind::Long
+                        : op == 0xaf ? Kind::Double
+                        : op == 0xb0 ? Kind::Ref : Kind::Int;
+            int reg = topReg(kindWidth(kind));
+            em.checkReg8(reg, in.pc, "return");
+            uint8_t dexOp = kind == Kind::Long || kind == Kind::Double
+                                ? 0x10
+                                : kind == Kind::Ref ? 0x11 : 0x0f;
+            em.emit(uint16_t(dexOp | (reg << 8)));
+        }
+        return;
+    }
+    if (op >= 0xb2 && op <= 0xb5) {  // field access
+        auto ref = ctx.ref(uint16_t(in.operand), in.pc);
+        Kind kind = kindOfDescriptor(ref.descriptor);
+        int variant = kind == Kind::Long || kind == Kind::Double ? 1
+                      : kind == Kind::Ref ? 2
+                      : ref.descriptor == "Z" ? 3
+                      : ref.descriptor == "B" ? 4
+                      : ref.descriptor == "C" ? 5
+                      : ref.descriptor == "S" ? 6 : 0;
+        std::string owner = descriptorOf(ref.owner);
+        if (op == 0xb2 || op == 0xb3) {  // sget/sput 21c
+            int reg = op == 0xb2 ? slotReg(depth) : topReg(kindWidth(kind));
+            em.checkReg8(reg, in.pc, "static field access");
+            em.emit(uint16_t(((op == 0xb2 ? 0x60 : 0x67) + variant) |
+                             (reg << 8)));
+            em.fixup(dex::DexRefFixup::Kind::Field, owner, ref.name,
+                     ref.descriptor);
+        } else {  // iget/iput 22c, 4-bit registers
+            int valueReg = op == 0xb4
+                               ? slotReg(depth - 1)
+                               : topReg(kindWidth(kind));
+            int objectReg = op == 0xb4
+                                ? topReg(1)
+                                : slotReg(depth - kindWidth(kind) - 1);
+            int dexValue = valueReg, dexObject = objectReg;
+            if (dexObject > 15) {
+                em.moveReg(1, objectReg, Kind::Ref);
+                dexObject = 1;
+            }
+            bool valueViaScratch = dexValue > 15;
+            if (valueViaScratch && op == 0xb5)
+                em.moveReg(0, valueReg, kind);
+            if (valueViaScratch) dexValue = 0;
+            em.emit(uint16_t(((op == 0xb4 ? 0x52 : 0x59) + variant) |
+                             (dexValue << 8) | (dexObject << 12)));
+            em.fixup(dex::DexRefFixup::Kind::Field, owner, ref.name,
+                     ref.descriptor);
+            if (valueViaScratch && op == 0xb4)
+                em.moveReg(valueReg, 0, kind);
+        }
+        return;
+    }
+    if (op >= 0xb6 && op <= 0xb9) {  // invoke*
+        auto ref = ctx.ref(uint16_t(in.operand), in.pc);
+        auto kinds = paramKinds(ref.descriptor, ctx.where);
+        bool hasReceiver = op != 0xb8;
+        int argWords = hasReceiver ? 1 : 0;
+        for (Kind k : kinds) argWords += kindWidth(k);
+        if (argWords > 255)
+            ctx.failAt(in.pc, "invoke argument words exceed 255");
+        int baseSlot = depth - argWords;
+        int staging = layout.stagingBase();
+        // Stage receiver + arguments contiguously.
+        int offset = 0;
+        if (hasReceiver) {
+            em.moveReg(staging, slotReg(baseSlot), Kind::Ref);
+            offset = 1;
+        }
+        int slot = baseSlot + offset;
+        for (Kind k : kinds) {
+            em.moveReg(staging + offset, slotReg(slot), k);
+            offset += kindWidth(k);
+            slot += kindWidth(k);
+        }
+        uint8_t dexOp;
+        if (op == 0xb6)  // invokevirtual
+            dexOp = ref.tag == 11 ? 0x78 : 0x74;  // interface ref -> interface
+        else if (op == 0xb7) {  // invokespecial
+            bool direct = ref.name == "<init>" ||
+                          ref.owner == ctx.cls.binaryName;
+            dexOp = direct ? 0x76 : 0x75;  // direct/range, super/range
+        } else if (op == 0xb8)
+            dexOp = 0x77;  // static/range
+        else
+            dexOp = 0x78;  // interface/range
+        em.emit(uint16_t(dexOp | (argWords << 8)));
+        em.fixup(dex::DexRefFixup::Kind::Method, descriptorOf(ref.owner),
+                 ref.name, ref.descriptor);
+        em.emit(uint16_t(staging));
+        std::string ret = detail::methodReturnType(ref.descriptor, ctx.where);
+        if (ret != "V") {
+            Kind kind = kindOfDescriptor(ret);
+            int dst = slotReg(baseSlot);
+            em.checkReg8(dst, in.pc, "move-result");
+            uint8_t resultOp = kind == Kind::Long || kind == Kind::Double
+                                   ? 0x0b
+                                   : kind == Kind::Ref ? 0x0c : 0x0a;
+            em.emit(uint16_t(resultOp | (dst << 8)));
+        }
+        return;
+    }
+    if (op == 0xbb) {  // new
+        int dst = slotReg(depth);
+        em.checkReg8(dst, in.pc, "new-instance");
+        em.emit(uint16_t(0x22 | (dst << 8)));
+        em.fixup(dex::DexRefFixup::Kind::Type, "", "",
+                 descriptorOf(ctx.className(uint16_t(in.operand), in.pc)));
+        return;
+    }
+    if (op == 0xbc || op == 0xbd) {  // newarray/anewarray
+        std::string type;
+        if (op == 0xbc) {
+            static const char* kTypes[] = {nullptr, nullptr, nullptr, nullptr,
+                                           "[Z", "[C", "[F", "[D",
+                                           "[B", "[S", "[I", "[J"};
+            if (in.operand < 4 || in.operand > 11)
+                ctx.failAt(in.pc, "bad newarray element type " +
+                                      std::to_string(in.operand));
+            type = kTypes[in.operand];
+        } else {
+            type = "[" + descriptorOf(
+                             ctx.className(uint16_t(in.operand), in.pc));
+        }
+        int sizeReg = topReg(1);
+        int dstReg = slotReg(depth - 1);
+        int dexDst = dstReg, dexSize = sizeReg;
+        if (dexSize > 15) {
+            em.moveReg(1, sizeReg, Kind::Int);
+            dexSize = 1;
+        }
+        bool dstViaScratch = dexDst > 15;
+        if (dstViaScratch) dexDst = 0;
+        em.emit(uint16_t(0x23 | (dexDst << 8) | (dexSize << 12)));
+        em.fixup(dex::DexRefFixup::Kind::Type, "", "", type);
+        if (dstViaScratch) em.moveReg(dstReg, 0, Kind::Ref);
+        return;
+    }
+    if (op == 0xbe) {  // arraylength
+        int reg = topReg(1);
+        em.unop12x(0x21, reg, reg, Kind::Ref, Kind::Int);
+        return;
+    }
+    if (op == 0xbf) {  // athrow
+        int reg = topReg(1);
+        em.checkReg8(reg, in.pc, "throw");
+        em.emit(uint16_t(0x27 | (reg << 8)));
+        return;
+    }
+    if (op == 0xc0) {  // checkcast
+        int reg = topReg(1);
+        em.checkReg8(reg, in.pc, "check-cast");
+        em.emit(uint16_t(0x1f | (reg << 8)));
+        em.fixup(dex::DexRefFixup::Kind::Type, "", "",
+                 descriptorOf(ctx.className(uint16_t(in.operand), in.pc)));
+        return;
+    }
+    if (op == 0xc1) {  // instanceof
+        int reg = topReg(1);
+        int dexReg = reg;
+        bool viaScratch = dexReg > 15;
+        if (viaScratch) {
+            em.moveReg(0, reg, Kind::Ref);
+            dexReg = 0;
+        }
+        em.emit(uint16_t(0x20 | (dexReg << 8) | (dexReg << 12)));
+        em.fixup(dex::DexRefFixup::Kind::Type, "", "",
+                 descriptorOf(ctx.className(uint16_t(in.operand), in.pc)));
+        if (viaScratch) em.moveReg(reg, 0, Kind::Int);
+        return;
+    }
+    if (op == 0xc2 || op == 0xc3) {  // monitorenter/exit
+        int reg = topReg(1);
+        em.checkReg8(reg, in.pc, "monitor");
+        em.emit(uint16_t((op == 0xc2 ? 0x1d : 0x1e) | (reg << 8)));
+        return;
+    }
+    if (op == 0xc5) {  // multianewarray: synthesized nested loops
+        int dims = in.operand2;
+        if (dims < 1 || dims > 16)
+            ctx.failAt(in.pc, "multianewarray dimensions outside subset: " +
+                                  std::to_string(dims));
+        std::string arrayType =
+            ctx.className(uint16_t(in.operand), in.pc);  // e.g. [[I
+        int levels = 0;
+        while (levels < int(arrayType.size()) && arrayType[levels] == '[')
+            ++levels;
+        if (levels < dims)
+            ctx.failAt(in.pc, "multianewarray type has fewer dimensions "
+                              "than the dimension count");
+        int extra = layout.extraBase();
+        auto dimReg = [&](int l) { return extra + l; };
+        auto arrReg = [&](int l) { return extra + dims + l; };
+        auto idxReg = [&](int l) { return extra + 2 * dims + l; };
+        for (int l = 0; l < dims; ++l) {
+            em.checkReg8(arrReg(l), in.pc, "multianewarray");
+            em.moveReg(dimReg(l), slotReg(depth - dims + l), Kind::Int);
+        }
+        // Recursive emission with internal labels patched afterwards.
+        struct Patch { size_t at; int label; bool is32; };
+        std::vector<Patch> patches;
+        std::map<int, uint32_t> labels;
+        int nextLabel = 0;
+        std::function<void(int)> emitLevel = [&](int level) {
+            // arr[level] = new type_level[dim[level]]
+            std::string type = arrayType.substr(size_t(level));
+            int dexDst = arrReg(level), dexSize = dimReg(level);
+            if (dexSize > 15) {
+                em.moveReg(1, dimReg(level), Kind::Int);
+                dexSize = 1;
+            }
+            bool dstViaScratch = dexDst > 15;
+            if (dstViaScratch) dexDst = 0;
+            em.emit(uint16_t(0x23 | (dexDst << 8) | (dexSize << 12)));
+            em.fixup(dex::DexRefFixup::Kind::Type, "", "", type);
+            if (dstViaScratch) em.moveReg(arrReg(level), 0, Kind::Ref);
+            if (level == dims - 1) return;
+            em.constInt(idxReg(level), 0, in.pc);
+            int loopLabel = nextLabel++;
+            int endLabel = nextLabel++;
+            labels[loopLabel] = em.here();
+            // if idx >= dim goto end, via sub + if-gez
+            em.binop23x(0x91, 2, idxReg(level), dimReg(level), in.pc);
+            em.emit(uint16_t(0x3b | (2 << 8)));  // if-gez v2, +offset
+            patches.push_back({em.here(), endLabel, false});
+            em.emit(0);
+            emitLevel(level + 1);
+            // aput-object arr[level+1], arr[level], idx[level]
+            em.binop23x(0x4d, arrReg(level + 1), arrReg(level),
+                        idxReg(level), in.pc);
+            // idx[level]++
+            em.emit(uint16_t(0xd8 | (idxReg(level) << 8)));
+            em.emit(uint16_t(idxReg(level) | (1 << 8)));
+            em.emit(0x29);  // goto/16 loop
+            patches.push_back({em.here(), loopLabel, false});
+            em.emit(0);
+            labels[endLabel] = em.here();
+        };
+        emitLevel(0);
+        for (const Patch& patch : patches) {
+            int32_t offset = int32_t(labels[patch.label]) -
+                             int32_t(patch.at - 1);
+            if (offset < -32768 || offset > 32767)
+                ctx.failAt(in.pc, "multianewarray loop offset overflow");
+            em.code[patch.at] = uint16_t(offset);
+        }
+        em.moveReg(slotReg(depth - dims), arrReg(0), Kind::Ref);
+        return;
+    }
+    if (op == 0xc6 || op == 0xc7) {  // ifnull/ifnonnull
+        em.condBranch(op == 0xc6 ? 0x38 : 0x39, topReg(1), 0, false,
+                      Kind::Ref, in.branchTarget, in.pc);
+        return;
+    }
+    ctx.failAt(in.pc, "opcode 0x" + std::to_string(op) +
+                          " is outside the D8 subset");
+}
+
+// --- method / class conversion ---------------------------------------------------
+
+dex::DexMethod convertMethod(const ClassFile& cls, const ClassMethod& method) {
+    dex::DexMethod out;
+    out.name = method.name;
+    out.descriptor = method.descriptor;
+    out.accessFlags = methodFlags(method.accessFlags, method.name);
+    out.annotations = method.annotations;
+    addSignatureAnnotation(out.annotations, method.signature);
+    if (!method.exceptions.empty()) {
+        dex::DexValue v;
+        v.kind = dex::DexValue::Kind::Array;
+        for (const std::string& ex : method.exceptions)
+            v.array.push_back(dex::DexValue::type(descriptorOf(ex)));
+        out.annotations.push_back(
+            systemAnnotation("Ldalvik/annotation/Throws;", {{"value", v}}));
+    }
+    out.parameterAnnotations = method.parameterAnnotations;
+    auto params = paramKinds(method.descriptor,
+                             cls.binaryName + "." + method.name);
+    if (out.parameterAnnotations.size() < params.size())
+        out.parameterAnnotations.resize(params.size());
+    out.annotationDefault = method.annotationDefault;
+
+    if (!method.code) {
+        if (method.accessFlags & (0x0400 | 0x0100))  // abstract/native
+            return out;
+        fail(cls.binaryName + "." + method.name + method.descriptor +
+             ": method has no Code attribute and is neither abstract "
+             "nor native (outside D8 subset)");
+    }
+    const MethodCode& code = *method.code;
+    MethodCtx ctx{cls, method,
+                  cls.binaryName + "." + method.name + method.descriptor};
+    std::vector<Instr> instrs = decode(ctx, code.bytes);
+    StackSim sim = simulate(ctx, instrs, code);
+
+    Layout layout;
+    layout.stackWords = sim.maxDepth;
+    bool isStatic = method.accessFlags & 0x0008;
+    layout.paramSlots = (isStatic ? 0 : 1);
+    for (Kind k : params) layout.paramSlots += kindWidth(k);
+    layout.nonParamLocals =
+        std::max(0, int(code.maxLocals) - layout.paramSlots);
+    for (const Instr& in : instrs) {
+        if (in.op >= 0xb6 && in.op <= 0xb9) {
+            auto ref = ctx.ref(uint16_t(in.operand), in.pc);
+            int words = in.op == 0xb8 ? 0 : 1;
+            for (Kind k : paramKinds(ref.descriptor, ctx.where))
+                words += kindWidth(k);
+            layout.stagingWords = std::max(layout.stagingWords, words);
+        }
+        if (in.op == 0xc5)
+            layout.extraWords = std::max(layout.extraWords, 3 * in.operand2);
+    }
+    if (layout.total() > 65535)
+        ctx.failAt(0, "register count exceeds DEX limit");
+    out.registersSize = uint16_t(layout.total());
+    out.insSize = uint16_t(layout.paramSlots);
+    out.outsSize = uint16_t(layout.stagingWords);
+
+    // Fixpoint emission.
+    std::map<uint32_t, uint32_t> prevAddr, prevPayloadAddr;
+    Emitter em{ctx, layout, sim, prevAddr, prevPayloadAddr};
+    for (int iteration = 0; iteration < 32; ++iteration) {
+        em.code.clear();
+        em.fixups.clear();
+        em.addr.clear();
+        em.payloadAddr.clear();
+        em.payloads.clear();
+        for (const Instr& in : instrs) {
+            em.addr[in.pc] = em.here();
+            auto stackIt = sim.before.find(in.pc);
+            if (stackIt == sim.before.end()) {
+                em.emit(0x0000);  // unreachable: nop
+                continue;
+            }
+            if (in.pc == 0 && em.isHandler(0)) {
+                // Entry must skip the handler's move-exception.
+                em.emit(0x29);  // goto/16 +3
+                em.emit(3);
+            }
+            if (em.isHandler(in.pc)) {
+                int reg = layout.stackReg(0);
+                em.checkReg8(reg, in.pc, "move-exception");
+                em.emit(uint16_t(0x0d | (reg << 8)));
+            }
+            emitInstr(em, in, stackIt->second);
+            // Fallthrough into a handler pc that is also a normal
+            // entry must skip its move-exception.
+            uint32_t nextPc = in.pc + in.length;
+            Effect eff = stackEffect(ctx, in, stackIt->second);
+            if (eff.fallsThrough && em.isHandler(nextPc) &&
+                em.alsoNormal(nextPc)) {
+                em.emit(0x29);  // goto/16 over move-exception
+                em.emit(2);
+            }
+        }
+        em.instrEnd = em.here();
+        // Switch payloads at the end, 4-byte aligned.
+        for (const Payload& payload : em.payloads) {
+            if (em.here() % 2) em.emit(0x0000);
+            em.payloadAddr[payload.switchPc] = em.here();
+            em.emit(payload.packed ? 0x0100 : 0x0200);
+            em.emit(uint16_t(payload.targetPcs.size()));
+            if (payload.packed) {
+                em.emit32(uint32_t(payload.firstKey));
+            } else {
+                for (int32_t key : payload.keys) em.emit32(uint32_t(key));
+            }
+            for (uint32_t targetPc : payload.targetPcs) {
+                uint32_t target = em.prevAddrOf(targetPc);
+                if (em.isHandler(targetPc) && em.alsoNormal(targetPc))
+                    target += targetPc == 0 ? 3 : 1;
+                em.emit32(uint32_t(int32_t(target) -
+                                   int32_t(payload.switchAddr)));
+            }
+        }
+        if (em.addr == prevAddr && em.payloadAddr == prevPayloadAddr &&
+            iteration > 0)
+            break;
+        prevAddr = em.addr;
+        prevPayloadAddr = em.payloadAddr;
+        if (iteration == 31)
+            ctx.failAt(0, "branch width fixpoint did not converge");
+    }
+    out.code = em.code;
+    out.fixups = em.fixups;
+
+    auto addrOf = [&](uint32_t pc) -> uint32_t {
+        auto it = em.addr.find(pc);
+        if (it == em.addr.end())
+            ctx.failAt(pc, "pc has no emitted address");
+        return it->second;
+    };
+    auto normalAddrOf = [&](uint32_t pc) -> uint32_t {
+        uint32_t addr = addrOf(pc);
+        if (em.isHandler(pc) && em.alsoNormal(pc))
+            addr += pc == 0 ? 3 : 1;
+        return addr;
+    };
+    auto handlerAddrOf = [&](uint32_t pc) -> uint32_t {
+        uint32_t addr = addrOf(pc);
+        if (pc == 0 && em.isHandler(0)) addr += 2;
+        return addr;
+    };
+
+    // Exception table -> DexTry, grouped by range in table order.
+    struct Group {
+        uint32_t start, end;
+        std::vector<std::pair<std::string, uint32_t>> handlers;
+        std::optional<uint32_t> catchAll;
+        bool catchAllSeen = false;
+    };
+    std::vector<Group> groups;
+    for (const CodeException& ex : code.exceptions) {
+        uint32_t start = addrOf(ex.startPc);
+        uint32_t end = ex.endPc == code.bytes.size()
+                           ? em.instrEnd
+                           : addrOf(ex.endPc);
+        if (end <= start) continue;  // empty after mapping (dead range)
+        uint32_t handler = handlerAddrOf(ex.handlerPc);
+        // A catch-all closes its group: later handlers for the same
+        // range start a new group so table order is preserved.
+        Group* group = nullptr;
+        for (Group& g : groups)
+            if (g.start == start && g.end == end && !g.catchAllSeen)
+                group = &g;
+        if (!group) {
+            groups.push_back({start, end, {}, std::nullopt, false});
+            group = &groups.back();
+        }
+        if (ex.catchType == 0) {
+            group->catchAll = handler;
+            group->catchAllSeen = true;
+        } else {
+            group->handlers.emplace_back(
+                descriptorOf(ctx.className(ex.catchType, ex.handlerPc)),
+                handler);
+        }
+    }
+    for (Group& g : groups) {
+        dex::DexTry t;
+        t.startAddress = g.start;
+        t.endAddress = g.end;
+        t.handlers = std::move(g.handlers);
+        t.catchAllAddress = g.catchAll;
+        out.tries.push_back(std::move(t));
+    }
+
+    // Debug positions from the line number table.
+    std::map<uint32_t, uint32_t> positions;
+    for (auto& [pc, line] : code.lineNumbers) {
+        if (!em.addr.count(pc)) continue;
+        positions.emplace(normalAddrOf(pc), line);
+    }
+    for (auto& [addr, line] : positions)
+        out.debugPositions.emplace_back(addr, line);
+    return out;
+}
+
+dex::DexClass convertClass(const ClassFile& cls) {
+    if (cls.binaryName == "module-info")
+        fail(cls.origin + ": module-info is outside the D8 subset");
+    dex::DexClass out;
+    out.binaryName = cls.binaryName;
+    out.superName = cls.superName;
+    out.interfaces = cls.interfaces;
+    out.accessFlags = classFlags(cls.accessFlags);
+    out.sourceFile = cls.sourceFile;
+    out.annotations = cls.annotations;
+    addSignatureAnnotation(out.annotations, cls.signature);
+    // InnerClasses / enclosing system annotations.
+    std::vector<std::string> members;
+    for (const InnerClass& inner : cls.innerClasses) {
+        if (inner.innerName == cls.binaryName) {
+            dex::DexValue name = inner.simpleName.empty()
+                                     ? dex::DexValue::null()
+                                     : dex::DexValue::string(inner.simpleName);
+            out.annotations.push_back(systemAnnotation(
+                "Ldalvik/annotation/InnerClass;",
+                {{"accessFlags",
+                  dex::DexValue::integerValue(dex::DexValue::Kind::Int,
+                                              inner.accessFlags)},
+                 {"name", name}}));
+        }
+        if (inner.outerName == cls.binaryName &&
+            inner.innerName != cls.binaryName)
+            members.push_back(descriptorOf(inner.innerName));
+    }
+    if (!members.empty()) {
+        dex::DexValue v;
+        v.kind = dex::DexValue::Kind::Array;
+        for (const std::string& m : members)
+            v.array.push_back(dex::DexValue::type(m));
+        out.annotations.push_back(systemAnnotation(
+            "Ldalvik/annotation/MemberClasses;", {{"value", v}}));
+    }
+    if (!cls.enclosingClass.empty()) {
+        if (cls.enclosingMethodName.empty()) {
+            out.annotations.push_back(systemAnnotation(
+                "Ldalvik/annotation/EnclosingClass;",
+                {{"value", dex::DexValue::type(
+                               descriptorOf(cls.enclosingClass))}}));
+        } else {
+            dex::DexValue v;
+            v.kind = dex::DexValue::Kind::Method;
+            v.owner = descriptorOf(cls.enclosingClass);
+            v.name = cls.enclosingMethodName;
+            v.descriptor = cls.enclosingMethodDescriptor;
+            out.annotations.push_back(systemAnnotation(
+                "Ldalvik/annotation/EnclosingMethod;", {{"value", v}}));
+        }
+    }
+    for (const ClassField& field : cls.fields) {
+        dex::DexField f;
+        f.name = field.name;
+        f.type = field.descriptor;
+        f.accessFlags = fieldFlags(field.accessFlags);
+        // ConstantValue is only meaningful on static fields (JVMS);
+        // a non-static one is ignored by the JVM and dropped here.
+        if (field.accessFlags & 0x0008) f.constantValue = field.constantValue;
+        f.annotations = field.annotations;
+        addSignatureAnnotation(f.annotations, field.signature);
+        out.fields.push_back(std::move(f));
+    }
+    for (const ClassMethod& method : cls.methods)
+        out.methods.push_back(convertMethod(cls, method));
+    return out;
+}
+
+struct Converter {
+    std::set<std::string> excluded;
+    D8Result result{};
+    // binary name -> (sha256, packaged) for duplicate detection.
+    std::map<std::string, std::pair<std::string, bool>> seen{};
+
+    void addClass(const ClassFile& cls, bool packaged) {
+        result.stats.inputClasses++;
+        result.stats.inputMethods += uint32_t(cls.methods.size());
+        auto it = seen.find(cls.binaryName);
+        if (it != seen.end()) {
+            if (!it->second.first.empty() && !cls.sha256.empty() &&
+                it->second.first != cls.sha256)
+                fail("duplicate class " + cls.binaryName +
+                     " with different bytes (second copy at " + cls.origin +
+                     ")");
+            if (it->second.second || !packaged)
+                return;  // already converted/excluded, or still compile-only
+            it->second.second = true;  // compile-only copy upgraded
+        } else {
+            seen[cls.binaryName] = {cls.sha256, packaged};
+            if (!packaged) return;  // compile-only: input only
+        }
+        if (excluded.count(cls.binaryName)) {
+            result.stats.excludedClasses++;
+            result.stats.excludedMethods += uint32_t(cls.methods.size());
+            result.excludedClassNames.push_back(cls.binaryName);
+            return;
+        }
+        result.classes.push_back(convertClass(cls));
+        result.stats.convertedClasses++;
+        result.stats.convertedMethods += uint32_t(cls.methods.size());
+    }
+};
+
+std::set<std::string> effectiveExclusions(const D8Options& options) {
+    std::set<std::string> excluded(options.excludedClasses.begin(),
+                                   options.excludedClasses.end());
+    if (options.excludeInvokedynamic)
+        for (const std::string& name : defaultExclusions())
+            excluded.insert(name);
+    return excluded;
+}
+
+}  // namespace
+
+std::vector<std::string> defaultInvokedynamicExclusions() {
+    return defaultExclusions();
+}
+
+D8Result convertClassesToDex(const std::vector<ClassFile>& classes,
+                             const D8Options& options) {
+    Converter converter{effectiveExclusions(options)};
+    for (const ClassFile& cls : classes)
+        converter.addClass(cls, cls.packaged);
+    return std::move(converter.result);
+}
+
+D8Result convertArchivesToDex(const std::vector<Archive>& archives,
+                              const D8Options& options) {
+    Converter converter{effectiveExclusions(options)};
+    converter.result.stats.inputArchives = uint32_t(archives.size());
+    for (const Archive& archive : archives)
+        for (const ClassFile& cls : archive.classes)
+            converter.addClass(cls, archive.packaged && cls.packaged);
+    return std::move(converter.result);
+}
+
+}  // namespace aster::binding

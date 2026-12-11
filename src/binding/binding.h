@@ -51,6 +51,11 @@ struct ClassMethod {
     std::optional<MethodCode> code;
 };
 
+struct InnerClass {
+    std::string innerName, outerName, simpleName;  // binary names; may be empty
+    uint16_t accessFlags = 0;
+};
+
 struct ClassFile {
     std::string binaryName, superName, sourceFile, signature;
     std::vector<std::string> interfaces;
@@ -58,6 +63,11 @@ struct ClassFile {
     std::vector<Constant> constants;  // 1-based; constants[0] unused
     std::vector<ClassField> fields;
     std::vector<ClassMethod> methods;
+    std::vector<dex::DexAnnotation> annotations;
+    std::vector<InnerClass> innerClasses;
+    // EnclosingMethod attribute, when present (anonymous/local classes).
+    std::string enclosingClass, enclosingMethodName, enclosingMethodDescriptor;
+    std::string sha256;       // hex digest of the raw .class bytes
     std::string origin;       // archive!entry, for diagnostics
     bool packaged = true;     // false = compile-only (仅编译/不打包/platform)
     std::string archivePath;
