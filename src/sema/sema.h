@@ -1861,7 +1861,14 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                     return a;
                 }
                 if(a==Ty::Ptr&&b==Ty::Ptr)throw Error(loc(e.line,e.col,"invalid pointer arithmetic: ptr + ptr is not supported"));
-                if(a==Ty::Ptr||b==Ty::Ptr)return Ty::Ptr;                // ptr +/- i32 stays ptr
+                if(a==Ty::Ptr||b==Ty::Ptr){
+                    // P5a (#7): only ptr + i32 / i32 + ptr (byte offset);
+                    // the result keeps the pointer operand's full type.
+                    const Ty off=a==Ty::Ptr?b:a;
+                    if(!tyIsPtrOffset(off))
+                        throw Error(loc(e.line,e.col,"invalid pointer arithmetic: expected ptr + i32 (byte offset), got offset of type "+tyNameFull(off)));
+                    return ptrArithResult(a==Ty::Ptr?a:b);
+                }
                 rejectStruct(a,"+");rejectStruct(b,"+");
                 rejectBool(a,"+");rejectBool(b,"+");
                 return Ty::I32;
@@ -1881,7 +1888,14 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                         throw Error(loc(e.line,e.col,"pointer difference requires two pointers to the same element type"));
                     return Ty::I32;
                 }
-                if(a==Ty::Ptr&&b!=Ty::Ptr)return Ty::Ptr;
+                if(a==Ty::Ptr&&b!=Ty::Ptr){
+                    // P5a (#7): only ptr - i32 (byte offset); the result
+                    // keeps the pointer operand's full type. (ptr - ptr
+                    // above is the shipped element-count difference.)
+                    if(!tyIsPtrOffset(b))
+                        throw Error(loc(e.line,e.col,"invalid pointer arithmetic: expected ptr - i32 (byte offset), got offset of type "+tyNameFull(b)));
+                    return ptrArithResult(a);
+                }
                 if(a==Ty::Ptr||b==Ty::Ptr)throw Error(loc(e.line,e.col,"invalid pointer arithmetic: expected ptr - i32"));
                 rejectStruct(a,"-");rejectStruct(b,"-");
                 rejectBool(a,"-");rejectBool(b,"-");

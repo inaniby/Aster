@@ -2485,6 +2485,12 @@ std::string ndkLibraryFor(const std::string& s) {
     if (s.rfind("ALooper_", 0)==0) return "libandroid.so";
     if (s.rfind("AInputQueue_", 0)==0) return "libandroid.so";
     if (s.rfind("AInputEvent_", 0)==0) return "libandroid.so";
+    // P5a (#1): AKeyEvent_*/AMotionEvent_* live in libandroid too
+    // (NDK android/input.h); without these two prefixes they fell
+    // through to libc.so and the on-device linker could not resolve
+    // them from the libraries named in DT_NEEDED.
+    if (s.rfind("AKeyEvent_", 0)==0) return "libandroid.so";
+    if (s.rfind("AMotionEvent_", 0)==0) return "libandroid.so";
     if (s.rfind("ASensorManager", 0)==0) return "libandroid.so";
     if (s.rfind("ASensor", 0)==0) return "libandroid.so";
     if (s.rfind("AChoreographer_", 0)==0) return "libandroid.so";

@@ -1,0 +1,234 @@
+// p5a_bindings.ast -- P5a language-capability bindings for the .ast
+// rewrite of td_runtime (MASTER-PLAN section 3, P5a items #1/#2/#6/#11).
+//
+// Landing spot (P5a decision): src/runtime/, p5a-named, so the P5b
+// batches can add td_runtime_*.ast beside it without a name clash.
+// This file is declarations only: including it emits no code and no
+// DT_NEEDED by itself -- an extern fn only becomes a PLT import (and
+// a DT_NEEDED entry via ndkLibraryFor) when a caller actually calls
+// it. That is what lets one file name libandroid/liblog symbols and
+// still link into a host (glibc/qemu) test .so that never calls them.
+//
+// DT_NEEDED mapping (ndkLibraryFor, src/backend-aarch64/linker.cpp),
+// verified by tools/check-p5a.sh against readelf output:
+//   __android_log*                    -> liblog.so
+//   ALooper_/AInputQueue_/AInputEvent_/AKeyEvent_/AMotionEvent_/
+//   ANativeWindow_/ANativeActivity_   -> libandroid.so
+//   dlopen/dlsym/dlclose/dlerror      -> libdl.so
+//   everything else below (libc, pthread_*, eventfd, clock_gettime,
+//   fopen/fwrite)                     -> libc.so
+// P5a fixed one mapping bug found by this audit: AKeyEvent_* and
+// AMotionEvent_* used to fall through to libc.so.
+//
+// Struct layouts mirror td_runtime.h / td_runtime.c (read-only
+// reference in the TieDirect tree) and the NDK headers. Field
+// offsets are NOT trusted from this file: tools/check-p5a.sh
+// re-derives them from DWARF (NDK clang + host gcc on the real C
+// definitions) and from this file's own layout under qemu, and
+// compares every field. Opaque pthread types use i64 storage so
+// size and alignment cover both bionic (mutex 40 / cond 48 bytes,
+// align 4) and glibc aarch64 (same sizes, align 8).
+
+// ------------------------------------------------------------------
+// #2 structs: external (NDK / libc) layouts
+// ------------------------------------------------------------------
+
+struct P5aTimespec { tv_sec: i64, tv_nsec: i64 }          // struct timespec, 16
+struct P5aTm {                                            // struct tm (bionic), 56
+    tm_sec: i32, tm_min: i32, tm_hour: i32, tm_mday: i32, tm_mon: i32,
+    tm_year: i32, tm_wday: i32, tm_yday: i32, tm_isdst: i32,
+    tm_gmtoff: i64, tm_zone: ptr
+}
+struct P5aPthreadMutex { opaque: i64[5] }                 // pthread_mutex_t, 40
+struct P5aPthreadCond { opaque: i64[6] }                  // pthread_cond_t, 48
+// pthread_t / pthread_condattr_t / pthread_mutexattr_t are one long
+// in bionic: plain i64 / ptr-sized slots, no struct needed.
+
+struct P5aARect { left: i32, top: i32, right: i32, bottom: i32 }  // ARect, 16
+struct P5aNativeWindowBuffer {                            // ANativeWindow_Buffer, 48
+    width: i32, height: i32, stride: i32, format: i32,
+    bits: ptr, reserved: i32[6]
+}
+struct P5aNativeActivityCallbacks {                       // 16 fn slots, 128
+    onStart: fn(ptr) : void,
+    onResume: fn(ptr) : void,
+    onSaveInstanceState: fn(ptr, ptr) : ptr,
+    onPause: fn(ptr) : void,
+    onStop: fn(ptr) : void,
+    onDestroy: fn(ptr) : void,
+    onWindowFocusChanged: fn(ptr, i32) : void,
+    onNativeWindowCreated: fn(ptr, ptr) : void,
+    onNativeWindowResized: fn(ptr, ptr) : void,
+    onNativeWindowRedrawNeeded: fn(ptr, ptr) : void,
+    onNativeWindowDestroyed: fn(ptr, ptr) : void,
+    onInputQueueCreated: fn(ptr, ptr) : void,
+    onInputQueueDestroyed: fn(ptr, ptr) : void,
+    onContentRectChanged: fn(ptr, ptr) : void,
+    onConfigurationChanged: fn(ptr) : void,
+    onLowMemory: fn(ptr) : void
+}
+struct P5aNativeActivity {                                // ANativeActivity, 80
+    callbacks: ptr, vm: ptr, env: ptr, clazz: ptr,
+    internalDataPath: ptr, externalDataPath: ptr,
+    sdkVersion: i32, instance: ptr, assetManager: ptr, obbPath: ptr
+}
+struct P5aJniNativeMethod { name: ptr, signature: ptr, fnPtr: ptr }  // JNINativeMethod, 24
+struct P5aJavaVMAttachArgs { version: i32, name: ptr, group: ptr }   // JavaVMAttachArgs, 24
+
+// ------------------------------------------------------------------
+// #2 structs: td_runtime's own layouts (mirror, do not reorder --
+// several are ABI with generated code: TdString/TdArray/TdStringEntry/
+// TdJNINativeMethod/TdJsMethodEntry/TdExceptionMapping)
+// ------------------------------------------------------------------
+
+struct P5aTdString { vtable: ptr, len: i64, data: ptr }              // 24
+struct P5aTdArray { vtable: ptr, len: i64 }                          // header 16; elems inline at +16 (C flexible array)
+struct P5aTdStringEntry { data: ptr, len: i64 }                      // 16
+struct P5aTdExceptionMapping { binary_name: ptr, code: i32 }          // 16
+struct P5aTdJsMethodEntry { class_name: ptr, method_name: ptr, signature: ptr, fn_ptr: ptr }  // 32
+struct P5aTdEventEntry {                                             // 48
+    handle: ptr, class_name: ptr, class_len: i64,
+    event_no: i32, fn_ptr: ptr, seq: u32
+}
+struct P5aTdJniCacheItem { class_name: ptr, method_name: ptr, descriptor: ptr, is_static: i32 }  // 32
+struct P5aTdRequestEntry { in_use: i32, kind: i32, code: i32, handle: ptr, event_no: i32 }       // 32
+struct P5aTdReceiverEntry { in_use: i32, handle: ptr, event_no: i32, action: ptr }                // 32
+struct P5aTdWaiterNode { waiter: ptr, next: ptr }                     // 16
+struct P5aTdResumeNode { task: ptr, next: ptr }                       // 16
+struct P5aTdDedicatedChan {                                           // 120
+    thread: i64, started: i32, exited: i32,
+    lock: P5aPthreadMutex, cond: P5aPthreadCond, head: ptr, tail: ptr
+}
+struct P5aTdTask {                                                   // 104
+    state: i32, err_code: i32, err_msg: ptr, result_bits: i64,
+    frame: ptr, entry: fn(ptr) : void,
+    home_sched: i32, dedicated: i32,
+    awaiting: ptr, waiters: ptr, ded: ptr, group: ptr,
+    registry_handle: i64, registry_registered: i32,
+    bridge_registered: i32, suspended: i32
+}
+struct P5aTdTaskRegistryEntry { handle: i64, task: ptr, in_use: i32 } // 24
+struct P5aTdBridgeEntry {                                             // 64
+    handle: ptr, event_no: i32, filter: ptr, filter_int: i32,
+    task: ptr, result_kind: i32, success_event: i32,
+    alt_success_event: i32, fail_event: i32, in_use: i32
+}
+struct P5aTdBridgeSnapshot {                                          // 24
+    task: ptr, result_kind: i32, table_index: i32,
+    is_fail: i32, is_alt_success: i32
+}
+struct P5aTdTimerEntry { in_use: i32, task: ptr, deadline: P5aTimespec }  // 32
+struct P5aTdPoolWorker {                                              // 120, same shape as chan
+    thread: i64, started: i32, stop: i32,
+    lock: P5aPthreadMutex, cond: P5aPthreadCond, head: ptr, tail: ptr
+}
+struct P5aTdTaskGroup {                                               // 80
+    tie_obj: ptr, members: ptr, member_count: i64, member_cap: i64,
+    first_outcome: i32, first_err_code: i32, first_err_msg: ptr,
+    waiters: ptr, waiter_count: i64, waiter_cap: i64, next: ptr
+}
+
+// ------------------------------------------------------------------
+// #1/#11 extern fn bindings: libc (DT_NEEDED libc.so)
+// Sizes cross as i64 (size_t); int returns as i32. snprintf is
+// variadic in C: the declaration below is the fixed-arity shape
+// the runtime's format sites reduce to after the #9 td_log change
+// (one pointer-sized argument); a site needing another arity
+// declares its own fixed shape -- Aster has no varargs (S4-AT-24).
+// ------------------------------------------------------------------
+
+extern fn malloc(size: i64) : ptr;
+extern fn calloc(nmemb: i64, size: i64) : ptr;
+extern fn realloc(p: ptr, size: i64) : ptr;
+extern fn free(p: ptr) : void;
+extern fn memcpy(dst: ptr, src: ptr, n: i64) : ptr;
+extern fn memmove(dst: ptr, src: ptr, n: i64) : ptr;
+extern fn memset(dst: ptr, c: i32, n: i64) : ptr;
+extern fn memcmp(a: ptr, b: ptr, n: i64) : i32;
+extern fn strlen(s: ptr) : i64;
+extern fn strcmp(a: ptr, b: ptr) : i32;
+extern fn snprintf(buf: ptr, n: i64, fmt: ptr, arg: ptr) : i32;
+extern fn abort() : void;
+extern fn exit(code: i32) : void;
+extern fn read(fd: i32, buf: ptr, n: i64) : i64;
+extern fn write(fd: i32, buf: ptr, n: i64) : i64;
+extern fn close(fd: i32) : i32;
+
+// #11 time / file / eventfd
+extern fn clock_gettime(clockid: i32, ts: ptr<P5aTimespec>) : i32;
+extern fn localtime_r(timep: ptr<i64>, result: ptr<P5aTm>) : ptr;
+extern fn fopen(path: ptr, mode: ptr) : ptr;
+extern fn fclose(stream: ptr) : i32;
+extern fn fwrite(p: ptr, size: i64, nmemb: i64, stream: ptr) : i64;
+extern fn fflush(stream: ptr) : i32;
+extern fn fputc(c: i32, stream: ptr) : i32;
+extern fn eventfd(initval: i32, flags: i32) : i32;
+
+// #6 pthread (DT_NEEDED libc.so on Android and glibc alike)
+extern fn pthread_create(thread: ptr<i64>, attr: ptr, start: fn(ptr) : ptr, arg: ptr) : i32;
+extern fn pthread_join(thread: i64, retval: ptr<ptr>) : i32;
+extern fn pthread_detach(thread: i64) : i32;
+extern fn pthread_self() : i64;
+extern fn pthread_equal(a: i64, b: i64) : i32;
+extern fn pthread_mutex_init(mutex: ptr<P5aPthreadMutex>, attr: ptr) : i32;
+extern fn pthread_mutex_lock(mutex: ptr<P5aPthreadMutex>) : i32;
+extern fn pthread_mutex_unlock(mutex: ptr<P5aPthreadMutex>) : i32;
+extern fn pthread_mutex_destroy(mutex: ptr<P5aPthreadMutex>) : i32;
+extern fn pthread_cond_init(cond: ptr<P5aPthreadCond>, attr: ptr) : i32;
+extern fn pthread_cond_wait(cond: ptr<P5aPthreadCond>, mutex: ptr<P5aPthreadMutex>) : i32;
+extern fn pthread_cond_timedwait(cond: ptr<P5aPthreadCond>, mutex: ptr<P5aPthreadMutex>, abstime: ptr<P5aTimespec>) : i32;
+extern fn pthread_cond_signal(cond: ptr<P5aPthreadCond>) : i32;
+extern fn pthread_cond_broadcast(cond: ptr<P5aPthreadCond>) : i32;
+extern fn pthread_cond_destroy(cond: ptr<P5aPthreadCond>) : i32;
+extern fn pthread_condattr_init(attr: ptr<i64>) : i32;
+extern fn pthread_condattr_setclock(attr: ptr<i64>, clockid: i32) : i32;
+extern fn pthread_condattr_destroy(attr: ptr<i64>) : i32;
+
+// #8 dlopen/dlsym probe (DT_NEEDED libdl.so; replaces weak symbols)
+extern fn dlopen(filename: ptr, flags: i32) : ptr;
+extern fn dlsym(handle: ptr, symbol: ptr) : ptr;
+extern fn dlclose(handle: ptr) : i32;
+extern fn dlerror() : ptr;
+
+// #1 liblog / libandroid (never called by host tests; see header)
+extern fn __android_log_print(prio: i32, tag: ptr, fmt: ptr, msg: ptr) : i32;
+extern fn ALooper_forThread() : ptr;
+extern fn ALooper_prepare(opts: i32) : ptr;
+extern fn ALooper_addFd(looper: ptr, fd: i32, ident: i32, events: i32, callback: ptr, data: ptr) : i32;
+extern fn ALooper_removeFd(looper: ptr, fd: i32) : i32;
+extern fn AInputQueue_attachLooper(queue: ptr, looper: ptr, ident: i32, callback: ptr, data: ptr) : void;
+extern fn AInputQueue_detachLooper(queue: ptr) : void;
+extern fn AInputQueue_getEvent(queue: ptr, outEvent: ptr) : i32;
+extern fn AInputQueue_preDispatchEvent(queue: ptr, event: ptr) : i32;
+extern fn AInputQueue_finishEvent(queue: ptr, event: ptr, handled: i32) : void;
+extern fn AInputEvent_getType(event: ptr) : i32;
+extern fn AKeyEvent_getAction(event: ptr) : i32;
+extern fn AKeyEvent_getKeyCode(event: ptr) : i32;
+extern fn AMotionEvent_getAction(event: ptr) : i32;
+extern fn AMotionEvent_getX(event: ptr, pointer_index: i64) : f32;
+extern fn AMotionEvent_getY(event: ptr, pointer_index: i64) : f32;
+extern fn ANativeActivity_finish(activity: ptr) : void;
+extern fn ANativeWindow_getWidth(window: ptr) : i32;
+extern fn ANativeWindow_getHeight(window: ptr) : i32;
+extern fn ANativeWindow_getFormat(window: ptr) : i32;
+extern fn ANativeWindow_setBuffersGeometry(window: ptr, width: i32, height: i32, format: i32) : i32;
+extern fn ANativeWindow_lock(window: ptr, outBuffer: ptr, inOutDirtyBounds: ptr) : i32;
+extern fn ANativeWindow_unlockAndPost(window: ptr) : void;
+
+// ------------------------------------------------------------------
+// #9 td_log fixed-arity form (decision; R2 implements it).
+// C today: static void td_log(int is_warn, const char* fmt, ...)
+// with ~202 call sites. Aster has no varargs and S4-AT-24 says do
+// not add any, so the .ast form is:
+//
+//     fn td_log(is_warn: i32, msg: ptr) : void
+//
+// msg is a NUL-terminated byte string, already formatted. Call
+// sites that format today build the line first (snprintf fixed
+// arity into a stack buffer, or the R1 string helpers) and pass
+// the buffer; sites with a plain literal pass it directly. The
+// level stays the C int (0 info / 1 warn) so logcat priority and
+// the test-log.txt I/W mirror keep their exact mapping. No
+// declaration here: td_log is the runtime's own function, defined
+// in R2's td_runtime_*.ast, not an extern import.
+// ------------------------------------------------------------------

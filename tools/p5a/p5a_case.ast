@@ -1,0 +1,193 @@
+// p5a_case.ast -- P5a minimal cases, one exported entry per item
+// group. Built as a .so by tools/check-p5a.sh and driven by
+// tools/p5a/harness.c under qemu-aarch64. Return 0 = pass; any
+// other value names the failing check (see comments).
+include "../../src/runtime/p5a_bindings.ast";
+
+// ---- #4 global + TLS state ---------------------------------------
+let g_counter: i32 = 0;
+let g_predicate: i32 = 0;
+let g_worker_tls_seen: i32 = 0;
+tls let g_tls: i32 = 111;
+// Standalone mutex/cond storage is oversized byte buffers: the
+// .ast structs mirror bionic sizes (mutex 40), but this host test
+// runs glibc, whose aarch64 pthread_mutex_t is 48 bytes -- a
+// bionic-sized global would overflow under qemu. On device the
+// P5aPthreadMutex/P5aPthreadCond globals are exact.
+let g_mutex_storage: u8[64] = 0;
+let g_cond_storage: u8[64] = 0;
+let g_tid: i64 = 0;
+
+// ---- #3 callback table (ANativeActivityCallbacks shape) ----------
+// Global struct with fn/ptr fields cannot be zero-initialized by a
+// literal in Aster today, so callback/native tables live in byte
+// storage and are reached through a typed pointer (P5a finding).
+let g_callbacks_storage: u8[128] = 0;
+let g_started: i32 = 0;
+fn cb_on_start(activity: ptr) : void { g_started = g_started + 1; }
+fn cb_on_resume(activity: ptr) : void { g_started = g_started + 10; }
+
+// RegisterNatives table shape: array of JNINativeMethod structs.
+let g_natives_storage: u8[48] = 0;
+fn native_one(env: ptr, self: ptr) : i32 { return 41; }
+fn native_two(env: ptr, self: ptr) : i32 { return 42; }
+
+// ---- #9 td_log fixed-arity shape, local stand-in for R2 ----------
+fn td_log(is_warn: i32, msg: ptr) : void {
+    let n: i64 = strlen(msg);
+    if (is_warn != 0) { write(2, "W ", 2); } else { write(2, "I ", 2); }
+    write(2, msg, n);
+    write(2, "\n", 1);
+}
+
+// ---- #6 worker thread: cond wait + mutex counter + TLS -----------
+fn worker(arg: ptr) : ptr {
+    g_tls = 222;
+    pthread_mutex_lock(ptr(&g_mutex_storage));
+    while (g_predicate == 0) { pthread_cond_wait(ptr(&g_cond_storage), ptr(&g_mutex_storage)); }
+    g_counter = g_counter + 1;
+    g_worker_tls_seen = g_tls;
+    pthread_mutex_unlock(ptr(&g_mutex_storage));
+    return ptr(7);
+}
+
+// ---- #5 JNI table mock -------------------------------------------
+let g_jni_table: u8[1728] = 0;   // 216 slots, RegisterNatives is 215
+let g_jni_env_cell: ptr = 0;
+fn mock_find_class(env: ptr, name: ptr) : ptr { return ptr(4096); }
+fn mock_exception_occurred(env: ptr) : ptr { return 0; }
+
+// ---- #10 bitcast bypass shapes ------------------------------------
+union P5aBits { f: f32, bits: i32, d: f64, q: i64 }
+
+fn p5a_run(log_path: ptr) : i32 {
+    // #7 pointer arithmetic: byte offset, typed result preserved.
+    let buf: ptr = malloc(64);
+    if (buf == 0) { return 1; }
+    store_i64(buf + 0, 100);
+    store_i64(buf + 8, 200);
+    store_i64(buf + 16, 300);
+    let p: ptr<P5aTdString> = ptr(buf);
+    if (p.len != 200) { return 2; }
+    if ((p + 8).vtable != ptr(200)) { return 3; }  // typed field via p+i32
+    let q: ptr = buf + 16;
+    q -= 8;
+    if (load_i64(q) != 200) { return 4; }        // compound -=
+    if (load_i64(8 + buf) != 200) { return 5; }  // i32 + ptr
+    let neg: i32 = 0 - 8;
+    if (load_i64(buf + 16 + neg) != 200) { return 6; }
+
+    // #1 libc bindings.
+    if (strlen("TieDirect") != 9) { return 7; }
+    let copy: ptr = malloc(16);
+    memcpy(copy, "abc", 4);
+    if (strcmp(copy, "abc") != 0) { return 8; }
+    let fmtbuf: u8[64] = 0;
+    snprintf(fmtbuf, 64, "n=%s", "x");
+    if (strcmp(fmtbuf, "n=x") != 0) { return 9; }
+    free(copy);
+
+    // #3 callback table + RegisterNatives table.
+    let callbacks: ptr<P5aNativeActivityCallbacks> = ptr(&g_callbacks_storage);
+    callbacks.onStart = cb_on_start;
+    callbacks.onResume = cb_on_resume;
+    callbacks.onStart(0);
+    callbacks.onResume(0);
+    if (g_started != 11) { return 10; }
+    let natives: ptr<P5aJniNativeMethod> = ptr(&g_natives_storage);
+    natives.name = "one";
+    natives.signature = "()I";
+    natives.fnPtr = native_one;
+    let natives2: ptr<P5aJniNativeMethod> = natives + 24;
+    natives2.name = "two";
+    natives2.signature = "()I";
+    natives2.fnPtr = native_two;
+    let nf: fn(ptr, ptr) : i32 = natives2.fnPtr;
+    if (nf(0, 0) != 42) { return 11; }
+    if (strcmp(natives.signature, "()I") != 0) { return 12; }
+
+    // #5 JNI table call: env -> table -> slot, exception check.
+    let tbl: ptr = g_jni_table;
+    *(tbl + 48) = mock_find_class;          // FindClass slot 6
+    *(tbl + 120) = mock_exception_occurred; // ExceptionOccurred slot 15
+    g_jni_env_cell = tbl;
+    let env: ptr = ptr(&g_jni_env_cell);
+    let table: ptr = load_ptr(env);
+    let find_class: fn(ptr, ptr) : ptr = load_ptr(table + 48);
+    if (find_class(env, "java/lang/String") != ptr(4096)) { return 13; }
+    let exc: fn(ptr) : ptr = load_ptr(table + 120);
+    if (exc(env) != 0) { return 14; }
+
+    // #6 + #4 thread, mutex, cond, TLS isolation.
+    if (pthread_mutex_init(ptr(&g_mutex_storage), 0) != 0) { return 15; }
+    if (pthread_cond_init(ptr(&g_cond_storage), 0) != 0) { return 16; }
+    if (pthread_create(&g_tid, 0, worker, 0) != 0) { return 17; }
+    pthread_mutex_lock(ptr(&g_mutex_storage));
+    g_predicate = 1;
+    g_counter = g_counter + 1;
+    pthread_cond_signal(ptr(&g_cond_storage));
+    pthread_mutex_unlock(ptr(&g_mutex_storage));
+    let retval: ptr = 0;
+    if (pthread_join(g_tid, &retval) != 0) { return 18; }
+    if (retval != ptr(7)) { return 19; }
+    if (g_counter != 2) { return 20; }
+    if (g_worker_tls_seen != 222) { return 21; }
+    if (g_tls != 111) { return 22; }   // main thread TLS untouched
+
+    // #11 eventfd + clock + file IO.
+    let efd: i32 = eventfd(0, 0);
+    if (efd < 0) { return 23; }
+    let ev: i64 = 5;
+    if (write(efd, ptr(&ev), 8) != 8) { return 24; }
+    let ev_out: i64 = 0;
+    if (read(efd, ptr(&ev_out), 8) != 8 || ev_out != 5) { return 25; }
+    close(efd);
+    let ts: P5aTimespec = P5aTimespec { 0, 0 };
+    if (clock_gettime(1, &ts) != 0) { return 26; }   // CLOCK_MONOTONIC
+    if (ts.tv_sec <= 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000) { return 27; }
+    let tmv: P5aTm = P5aTm { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    let now: i64 = ts.tv_sec;
+    if (localtime_r(&now, &tmv) == 0) { return 28; }
+    let stream: ptr = fopen(log_path, "w");
+    if (stream == 0) { return 29; }
+    if (fwrite("p5a-file-ok\n", 1, 12, stream) != 12) { return 30; }
+    fflush(stream);
+    fclose(stream);
+
+    // #8 dlopen/dlsym probe: present symbol, missing symbol.
+    let libc: ptr = dlopen("libc.so.6", 2);          // RTLD_NOW, host
+    if (libc == 0) { libc = dlopen("libc.so", 2); }  // Android name
+    if (libc == 0) { return 31; }
+    let sym: ptr = dlsym(libc, "strlen");
+    if (sym == 0) { return 32; }
+    let dyn_strlen: fn(ptr) : i64 = sym;
+    if (dyn_strlen("abcd") != 4) { return 33; }
+    if (dlsym(libc, "p5a_no_such_symbol_xyz") != 0) { return 34; }
+    dlclose(libc);
+
+    // #9 fixed-arity td_log shape runs.
+    td_log(0, "p5a td_log fixed-arity ok");
+    td_log(1, "p5a td_log warn ok");
+
+    // #10 bitcast bypass: union + ptr<->i64 casts.
+    let u: P5aBits;
+    u.f = f32(1.5);
+    if (u.bits != 1069547520) { return 35; }       // 0x3FC00000
+    u.d = 2.5;
+    if (u.q != 4612811918334230528) { return 36; } // 0x4004000000000000
+    let addr: i64 = i64(buf);
+    if (ptr(addr + 8) != buf + 8) { return 37; }
+    free(buf);
+    return 0;
+}
+
+// #8 host-side expectation: no libandroid under glibc/qemu, so the
+// probe must come back null and the caller takes the missing path.
+// On a real device this returns 0 (probe succeeds) -- the check
+// script only asserts the host value and says so.
+fn p5a_probe_android_missing() : i32 {
+    let h: ptr = dlopen("libandroid.so", 2);
+    if (h == 0) { return 1; }
+    dlclose(h);
+    return 0;
+}
