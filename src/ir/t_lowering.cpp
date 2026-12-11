@@ -319,7 +319,12 @@ struct TLoweringContext {
     bool orderDeclared = false;
     bool eventRegisterDeclared = false;
     bool arrayLengthDeclared = false;
+    bool strLengthDeclared = false;
+    bool allocArrayDeclared = false;
     bool arenaDeclared = false;
+    // P6 batch 2 array-literal constructor cache: key -> symbol.
+    std::map<std::string, std::string> arrayLitFns;
+    int nextArrayLit = 0;
     std::map<std::string, std::vector<const TEventBlock*>> pendingEventBlocks;
     std::map<const TEventBlock*, std::string> eventBlockSymbols;
 
@@ -385,6 +390,14 @@ const TPropInfo* findProp(TLoweringContext& ctx,
                           const std::string& className,
                           const std::string& name, bool isRead);
 void ensureArena(TLoweringContext& ctx, const TNodePos& pos);
+// P6 batch 2 runtime primitives with true definitions (length
+// header + string concat), defined beside ensureArena below.
+void ensureArrayLength(TLoweringContext& ctx, const TNodePos& pos);
+void ensureStrLength(TLoweringContext& ctx, const TNodePos& pos);
+void ensureStrConcat(TLoweringContext& ctx, const TNodePos& pos);
+void ensureAllocArray(TLoweringContext& ctx, const TNodePos& pos);
+std::string ensureArrayLitFn(TLoweringContext& ctx, Ty elemTy,
+                             uint32_t count, const TNodePos& pos);
 // ---------------------------------------------------------------------------
 void lowerMethodBody(TLoweringContext& ctx, const TClassInfo& cls,
                      const TMethodInfo& method);
@@ -688,7 +701,7 @@ bool isClassType(TLoweringContext& ctx, const std::string& typeName) {
 }
 bool isSubclassOf(TLoweringContext& ctx, const std::string& sub,
                   const std::string& base) {
-    std::string cur = baseTypeName(sub);
+    std::string cur = ctx.classes.count(sub) ? sub : baseTypeName(sub);
     std::set<std::string> seen;
     while (!cur.empty() && seen.insert(cur).second) {
         if (cur == baseTypeName(base)) return true;
@@ -705,7 +718,8 @@ const TMethodInfo* findMethod(TLoweringContext& ctx,
                               const std::string& className,
                               const std::string& name, size_t arity,
                               std::string* ownerOut) {
-    std::string cur = baseTypeName(className);
+    std::string cur =
+        ctx.classes.count(className) ? className : baseTypeName(className);
     std::set<std::string> seen;
     const TMethodInfo* fallback = nullptr;
     std::string fallbackOwner;
@@ -739,7 +753,8 @@ const TFieldInfo* findField(TLoweringContext& ctx,
                             const std::string& className,
                             const std::string& name,
                             std::string* ownerOut) {
-    std::string cur = baseTypeName(className);
+    std::string cur =
+        ctx.classes.count(className) ? className : baseTypeName(className);
     std::set<std::string> seen;
     while (!cur.empty() && seen.insert(cur).second) {
         auto cls = ctx.classes.find(cur);
@@ -756,7 +771,8 @@ const TFieldInfo* findField(TLoweringContext& ctx,
 const TPropInfo* findProp(TLoweringContext& ctx,
                           const std::string& className,
                           const std::string& name, bool isRead) {
-    std::string cur = baseTypeName(className);
+    std::string cur =
+        ctx.classes.count(className) ? className : baseTypeName(className);
     std::set<std::string> seen;
     const std::string key = name + (isRead ? "/r" : "/w");
     while (!cur.empty() && seen.insert(cur).second) {
@@ -771,7 +787,8 @@ const TPropInfo* findProp(TLoweringContext& ctx,
 const TMethodInfo* findOperator(TLoweringContext& ctx,
                                 const std::string& className,
                                 const std::string& op) {
-    std::string cur = baseTypeName(className);
+    std::string cur =
+        ctx.classes.count(className) ? className : baseTypeName(className);
     std::set<std::string> seen;
     while (!cur.empty() && seen.insert(cur).second) {
         auto cls = ctx.classes.find(cur);
@@ -820,7 +837,11 @@ std::string internString(TLoweringContext& ctx, const std::string& value) {
 
 E defaultValue(TLoweringContext& ctx, const std::string& typeName,
                const TNodePos& pos) {
-    if (isStringTypeName(baseTypeName(typeName))) {
+    // P6 batch 2: 文本[] is an array (null default), not a string;
+    // the empty-string default is only for a plain 文本.
+    if (isStringTypeName(baseTypeName(typeName)) &&
+        !isArrayTypeName(typeName) &&
+        typeName.find('[') == std::string::npos) {
         E e = mkExpr(Expr::String, pos);
         e->name = internString(ctx, "");
         e->isStringValue = true;
@@ -1111,6 +1132,14 @@ E convertValue(TLoweringContext& ctx, E value, const std::string& srcType,
         !targetCls->second.valueTypeName.empty() &&
         baseTypeName(targetCls->second.valueTypeName) == srcBase)
         return value;
+    // P6 batch 2: conversion to a pointer-shaped target whose class
+    // is outside this program (`变量 压缩文件 : 文件 = 欲压缩路径`
+    // in JVM_ZIP文件.t, 文件 in a later batch) is a placeholder
+    // cast, like the cross-file source case above; the unresolved
+    // type already carries its TD-F-301 note.
+    Ty targetTy = resolveTy(ctx, targetType, pos);
+    if (targetTy.k == Ty::Ptr)
+        return mkCast(std::move(value), targetTy, pos);
     return value;
 }
 
@@ -1196,6 +1225,14 @@ E unresolvedCall(TLoweringContext& ctx, const std::string& qualifiedName,
                   std::to_string(static_cast<int>(param.ekind)) + "x" +
                   std::to_string(param.esid) +
                   (param.isString ? "s" : "");
+    // The return type is part of the identity: the same unresolved
+    // call in a 文本 position and in an unknown position must not
+    // share one external with the first return type seen
+    // (JVM_ZIP文件.t 取文本中间).
+    symbol += "_r" + std::to_string(static_cast<int>(ret.k)) + "x" +
+              std::to_string(ret.sid) + "x" +
+              std::to_string(static_cast<int>(ret.ekind)) + "x" +
+              std::to_string(ret.esid) + (ret.isString ? "s" : "");
     ensureExternal(ctx, symbol, params, ret, qualifiedName);
     E call = mkCall(symbol, pos);
     call->sourceName = qualifiedName;
@@ -1325,12 +1362,54 @@ E lowerNameExpr(TLoweringContext& ctx, const TExprPtr& e,
         return mkNum(0, e->pos);
     }
     ctx.unresolved(e->pos, "name '" + name + "'");
-    std::string symbol = "__aster_cn_t_unresolved_name_" + hexPart(name);
     Ty ret = expectedType.empty() ? Ty::Ptr
                                   : resolveTy(ctx, expectedType, e->pos);
+    std::string symbol = "__aster_cn_t_unresolved_name_" + hexPart(name) +
+                         "_r" + std::to_string(static_cast<int>(ret.k)) +
+                         "x" + std::to_string(ret.sid) + "x" +
+                         std::to_string(static_cast<int>(ret.ekind)) +
+                         "x" + std::to_string(ret.esid) +
+                         (ret.isString ? "s" : "");
     ensureExternal(ctx, symbol, {}, ret, name);
     E call = mkCall(symbol, e->pos);
     call->sourceName = name;
+    return call;
+}
+
+
+// P6 batch 2 length of an array/string value (`.长度` / `.大小` /
+// 取数组长度 / foreach bound). Heap .t arrays carry a 16-byte header
+// (magic + element count) before the elements, read by the defined
+// __aster_cn_t_array_length; 文本 values are NUL-terminated UTF-8
+// and go through __aster_cn_t_str_length (byte length); a fixed
+// `T[N]` type answers its constant. Null arrays/strings read 0.
+E lowerLengthExpr(TLoweringContext& ctx, const TExprPtr& object,
+                  const TNodePos& pos) {
+    std::string objType = typeOfExpr(ctx, object);
+    if (!objType.empty() && objType.back() == ']' &&
+        !isArrayTypeName(objType)) {
+        size_t open = objType.rfind('[');
+        if (open != std::string::npos) {
+            std::string inner =
+                objType.substr(open + 1, objType.size() - open - 2);
+            bool digits = !inner.empty();
+            for (char c : inner)
+                if (c < '0' || c > '9') digits = false;
+            if (digits) return mkNum(std::stoull(inner), pos);
+        }
+    }
+    if (isStringTypeName(baseTypeName(objType)) &&
+        !isArrayTypeName(objType)) {
+        ensureStrLength(ctx, pos);
+        E call = mkCall("__aster_cn_t_str_length", pos);
+        call->args.push_back(mkCast(lowerExpr(ctx, object),
+                                    tyPtrToElem(Ty::U8), pos));
+        return call;
+    }
+    ensureArrayLength(ctx, pos);
+    E call = mkCall("__aster_cn_t_array_length", pos);
+    call->args.push_back(
+        mkCast(lowerExpr(ctx, object), Ty::Ptr, pos));
     return call;
 }
 
@@ -1411,16 +1490,7 @@ E lowerFieldExpr(TLoweringContext& ctx, const TExprPtr& e,
         fail(e->pos, "任务 has no property '" + e->name + "' (R6 API)");
     }
     if (e->name == "长度" || e->name == "大小") {
-        // Array/string length: runtime primitive (recorded, P5).
-        if (!ctx.arrayLengthDeclared) {
-            ctx.arrayLengthDeclared = true;
-            ensureExternal(ctx, "__aster_cn_t_array_length", {Ty::Ptr},
-                           Ty::I32, "长度");
-        }
-        E call = mkCall("__aster_cn_t_array_length", e->pos);
-        call->args.push_back(
-            mkCast(lowerExpr(ctx, e->object), Ty::Ptr, e->pos));
-        return call;
+        return lowerLengthExpr(ctx, e->object, e->pos);
     }
     E receiver = lowerExpr(ctx, e->object);
     return unresolvedCall(ctx, objType + "." + e->name, {}, expectedType,
@@ -1449,16 +1519,9 @@ E lowerCallExpr(TLoweringContext& ctx, const TExprPtr& e,
             return lowerCallExpr(ctx, call, expectedType);
         }
         if (name == "取数组长度" && e->args.size() == 1) {
-            if (!ctx.arrayLengthDeclared) {
-                ctx.arrayLengthDeclared = true;
-                ensureExternal(ctx, "__aster_cn_t_array_length", {Ty::Ptr},
-                               Ty::I32, name);
-            }
-            E call = mkCall("__aster_cn_t_array_length", e->pos);
-            call->sourceName = name;
-            call->args.push_back(mkCast(lowerExpr(ctx, e->args[0].expr),
-                                        Ty::Ptr, e->pos));
-            return call;
+            E length = lowerLengthExpr(ctx, e->args[0].expr, e->pos);
+            length->sourceName = name;
+            return length;
         }
         if (name == "订阅事件") {
             // Statement form is handled in lowerStmts; as a value it
@@ -1622,12 +1685,7 @@ E lowerBinaryExpr(TLoweringContext& ctx, const TExprPtr& e,
     // externals (T-10 representation: NUL-terminated UTF-8).
     if (op == "+" && (isStringTypeName(baseTypeName(leftType)) ||
                       isStringTypeName(baseTypeName(rightType)))) {
-        if (!ctx.concatDeclared) {
-            ctx.concatDeclared = true;
-            Ty bytePtr = tyPtrToElem(Ty::U8);
-            ensureExternal(ctx, "__aster_cn_str_concat", {bytePtr, bytePtr},
-                           bytePtr, "+");
-        }
+        ensureStrConcat(ctx, e->pos);
         E call = mkCall("__aster_cn_str_concat", e->pos);
         call->args.push_back(mkCast(lowerExpr(ctx, e->object, "文本"),
                                     tyPtrToElem(Ty::U8), e->pos));
@@ -1690,6 +1748,34 @@ E lowerBinaryExpr(TLoweringContext& ctx, const TExprPtr& e,
                                     : expectedType;
     result->a = lowerExpr(ctx, e->object, leftExpected);
     result->b = lowerExpr(ctx, e->rhs, rightExpected);
+    // Mixed int/float arithmetic (长整数 * 100.0 in
+    // 安卓_系统操作工具.t): cast the integer side to the float
+    // type, and 单精度 to 小数, as Java promotion does.
+    auto floatTyOf = [](const std::string& typeName, Ty& out) {
+        std::string base = baseTypeName(typeName);
+        if (base == "小数" || base == "双精度小数" || base == "double") {
+            out = Ty::F64;
+            return true;
+        }
+        if (base == "单精度小数" || base == "float") {
+            out = Ty::F32;
+            return true;
+        }
+        return false;
+    };
+    Ty leftFloat, rightFloat;
+    bool leftIsFloat = floatTyOf(leftType, leftFloat);
+    bool rightIsFloat = floatTyOf(rightType, rightFloat);
+    if (leftIsFloat || rightIsFloat) {
+        Ty target = (leftIsFloat && leftFloat.k == Ty::F64) ||
+                            (rightIsFloat && rightFloat.k == Ty::F64)
+                        ? Ty::F64
+                        : Ty::F32;
+        if (!leftIsFloat || leftFloat.k != target.k)
+            result->a = mkCast(std::move(result->a), target, e->pos);
+        if (!rightIsFloat || rightFloat.k != target.k)
+            result->b = mkCast(std::move(result->b), target, e->pos);
+    }
     return result;
 }
 
@@ -1794,17 +1880,57 @@ E lowerExpr(TLoweringContext& ctx, const TExprPtr& e,
         }
         return index;
     }
-    case TExprKind::ArrayLiteral:
-        fail(e->pos, "array literal is only supported as a variable "
-                     "initializer (E-04)");
+    case TExprKind::ArrayLiteral: {
+        // P6 batch 2: an array literal in value position (call
+        // argument `{键, 值}` in JVM_基本数据结构.t, return, local
+        // initializer) builds a heap array with the length header
+        // through a synthetic constructor function.
+        std::string elem = elemTypeName(expectedType);
+        if ((elem == expectedType || elem.empty()) &&
+            !e->elements.empty())
+            elem = typeOfExpr(ctx, e->elements[0]);
+        if (elem.empty()) elem = "对象";
+        Ty elemTy = resolveTy(ctx, elem, e->pos);
+        std::string symbol = ensureArrayLitFn(
+            ctx, elemTy, static_cast<uint32_t>(e->elements.size()),
+            e->pos);
+        E call = mkCall(symbol, e->pos);
+        for (const auto& element : e->elements) {
+            std::string srcType = typeOfExpr(ctx, element);
+            E value = lowerExpr(ctx, element, elem);
+            call->args.push_back(convertValue(
+                ctx, std::move(value), srcType, elem, e->pos));
+        }
+        return mkCast(std::move(call), tyPtrToElem(elemTy), e->pos);
+    }
     case TExprKind::Table:
         fail(e->pos, "property table outside @组件配置 (T-06)");
-    case TExprKind::Tuple:
-        // E-06 (P3 choice): a tuple in value position lowers to its
-        // last element after evaluating the rest for side effects is
-        // not expressible in classic AST; reject rather than guess.
+    case TExprKind::Tuple: {
+        // E-06: a tuple at a conversion site whose target class has
+        // an `=` operator of matching arity is that conversion call
+        // (`变量 新坐标 : 坐标 = (x, y)` in JVM_基本数据结构.t).
+        // Anywhere else it stays an explicit error, never a guess.
+        if (!expectedType.empty() &&
+            isClassType(ctx, baseTypeName(expectedType))) {
+            if (const TMethodInfo* conv =
+                    findOperator(ctx, expectedType, "=")) {
+                if (conv->paramTypeNames.size() == e->elements.size()) {
+                    TMethodInfo copy = *conv;
+                    std::vector<TCallArg> args;
+                    for (const auto& element : e->elements) {
+                        TCallArg arg;
+                        arg.expr = element;
+                        arg.pos = e->pos;
+                        args.push_back(arg);
+                    }
+                    return callMethod(ctx, copy, nullptr, args,
+                                      e->pos, true);
+                }
+            }
+        }
         fail(e->pos, "多元表达式 (tuple) has no classic-AST lowering "
                      "outside construction/conversion sites (E-06-1)");
+    }
     case TExprKind::Create: {
         std::string className = renderTypeName(e->type);
         auto cls = ctx.classes.find(baseTypeName(className));
@@ -1939,46 +2065,45 @@ std::vector<Stmt> lowerVarDecl(TLoweringContext& ctx, const TFieldDecl& field,
     }
     if (typeName.empty() && field.hasInit)
         typeName = typeOfExpr(ctx, field.init);
+    if (typeName.empty() && field.hasInit && field.init) {
+        // P6 batch 2: initializer type is not knowable in this
+        // program (e.g. 文本.到字节集 in 结绳_加解密工具.t, whose
+        // defining class is a later batch). The value is an opaque
+        // object pointer, like every other unresolved reference;
+        // recorded, not silent.
+        typeName = "对象";
+        ctx.note("TD-F-301 variable '" + field.name +
+                 "' initializer type unresolved at " +
+                 (ctx.currentFile.empty() ? std::string()
+                                          : ctx.currentFile + ":") +
+                 std::to_string(pos.line) +
+                 " (opaque 对象 placeholder)");
+    }
     if (typeName.empty())
         fail(pos, "variable '" + field.name +
                       "' has neither a type nor an initializer (S-01)");
     ctx.frame.locals[field.name] = typeName;
     std::vector<Stmt> out;
-    // Array literal initializer: local array + element stores (E-04).
+    // Array literal initializer (E-04): a heap array with the
+    // length header (P6 batch 2), built by the synthetic
+    // array-literal constructor so the value can be passed,
+    // returned and length-read like any other .t array.
     if (field.hasInit && field.init &&
         field.init->kind == TExprKind::ArrayLiteral) {
         std::string elem = elemTypeName(typeName);
-        if (elem == typeName && !field.init->elements.empty())
+        if ((elem == typeName || elem.empty()) &&
+            !field.init->elements.empty())
             elem = typeOfExpr(ctx, field.init->elements[0]);
+        if (elem.empty()) elem = "对象";
         ctx.frame.locals[field.name] = elem + "[]";
-        ctx.frame.arrayLocals.insert(field.name);
-        ctx.frame.arrayLocalInfo[field.name] = {
-            elem, static_cast<uint32_t>(field.init->elements.size())};
         Stmt let = mkStmt(Stmt::Let, pos);
         let.name = field.name;
-        let.ty = resolveTy(ctx, elem, pos);
-        let.isPtr = let.ty.k == Ty::Ptr;
-        let.isBool = let.ty == Ty::Bool;
+        Ty elemTy = resolveTy(ctx, elem, pos);
+        let.ty = tyPtrToElem(elemTy);
+        let.isPtr = true;
         let.isConst = field.isConst;
-        let.isArray = true;
-        let.count = static_cast<uint32_t>(field.init->elements.size());
-        let.dims = {let.count};
-        // Sema's array-let path dereferences the broadcast
-        // initializer; element stores below overwrite every slot.
-        let.expr = defaultValue(ctx, elem, pos);
+        let.expr = lowerExpr(ctx, field.init, elem + "[]");
         out.push_back(std::move(let));
-        for (size_t i = 0; i < field.init->elements.size(); ++i) {
-            Stmt store = mkStmt(Stmt::IndexAssign, pos);
-            store.name = field.name;
-            store.subs = 1;
-            store.isArrayInit = field.isConst;
-            store.idx = mkNum(i, pos);
-            std::string elemSrc = typeOfExpr(ctx, field.init->elements[i]);
-            E value = lowerExpr(ctx, field.init->elements[i], elem);
-            store.expr = convertValue(ctx, std::move(value), elemSrc, elem,
-                                      pos);
-            out.push_back(std::move(store));
-        }
         return out;
     }
     Stmt let = mkStmt(Stmt::Let, pos);
@@ -2005,14 +2130,15 @@ std::vector<Stmt> lowerVarDecl(TLoweringContext& ctx, const TFieldDecl& field,
         // be returned/passed like any other array reference. (A
         // classic local array would also need a constant broadcast
         // initializer, which float elements cannot express.)
-        ensureArena(ctx, pos);
+        ensureAllocArray(ctx, pos);
         ctx.frame.locals[field.name] = elem + "[]";
         Ty elemTy = resolveTy(ctx, elem, pos);
         let.ty = tyPtrToElem(elemTy);
         let.isPtr = true;
-        E alloc = mkCall("__aster_cn_t_alloc", pos);
-        alloc->args.push_back(mkNum(
-            static_cast<uint64_t>(count) * tySize(elemTy), pos));
+        E alloc = mkCall("__aster_cn_t_alloc_array", pos);
+        alloc->args.push_back(
+            mkNum(static_cast<uint64_t>(count), pos));
+        alloc->args.push_back(mkNum(tySize(elemTy), pos));
         let.expr = mkCast(std::move(alloc), tyPtrToElem(elemTy), pos);
         out.push_back(std::move(let));
         return out;
@@ -2345,7 +2471,7 @@ std::vector<Stmt> lowerStmt(TLoweringContext& ctx, const TStmtPtr& stmtPtr) {
         if (stmt.expr->kind == TExprKind::Name &&
             ctx.frame.arrayLocalInfo.count(stmt.expr->name)) {
             const auto& info = ctx.frame.arrayLocalInfo[stmt.expr->name];
-            ensureArena(ctx, stmt.pos);
+            ensureAllocArray(ctx, stmt.pos);
             Ty elemTy = resolveTy(ctx, info.first, stmt.pos);
             std::string temp = "__aster_cn_t_retarray_" +
                                std::to_string(ctx.nextTemp++);
@@ -2354,10 +2480,9 @@ std::vector<Stmt> lowerStmt(TLoweringContext& ctx, const TStmtPtr& stmtPtr) {
             let.name = temp;
             let.ty = tyPtrToElem(elemTy);
             let.isPtr = true;
-            E alloc = mkCall("__aster_cn_t_alloc", stmt.pos);
-            alloc->args.push_back(mkNum(
-                static_cast<uint64_t>(info.second) * tySize(elemTy),
-                stmt.pos));
+            E alloc = mkCall("__aster_cn_t_alloc_array", stmt.pos);
+            alloc->args.push_back(mkNum(info.second, stmt.pos));
+            alloc->args.push_back(mkNum(tySize(elemTy), stmt.pos));
             let.expr = mkCast(std::move(alloc), tyPtrToElem(elemTy),
                               stmt.pos);
             out.push_back(std::move(let));
@@ -2438,6 +2563,22 @@ std::vector<Stmt> lowerStmt(TLoweringContext& ctx, const TStmtPtr& stmtPtr) {
     }
     case TStmtKind::Loop: {
         const TLoopForm& loop = stmt.loop;
+        // P6 batch 2: loop variables must be registered before the
+        // body lowers (previously a foreach value variable lowered
+        // as an unresolved placeholder call).
+        if (loop.kind == TLoopKind::Count)
+            ctx.frame.locals[loop.varName] = "整数";
+        if (loop.kind == TLoopKind::ForEach) {
+            std::string iterableType = typeOfExpr(ctx, loop.iterable);
+            std::string elemType = elemTypeName(iterableType);
+            if (const TMethodInfo* indexOp =
+                    findOperator(ctx, iterableType, "[]"))
+                elemType = indexOp->returnTypeName;
+            if (!loop.valueVar.empty())
+                ctx.frame.locals[loop.valueVar] = elemType;
+            if (!loop.keyVar.empty())
+                ctx.frame.locals[loop.keyVar] = "整数";
+        }
         ++ctx.frame.loopDepth;
         std::vector<Stmt> body = lowerStmts(ctx, stmt.body);
         --ctx.frame.loopDepth;
@@ -2495,17 +2636,9 @@ std::vector<Stmt> lowerStmt(TLoweringContext& ctx, const TStmtPtr& stmtPtr) {
         init.ty = Ty::I32;
         init.expr = mkNum(0, stmt.pos);
         forStmt.forInit.push_back(std::move(init));
-        if (!ctx.arrayLengthDeclared) {
-            ctx.arrayLengthDeclared = true;
-            ensureExternal(ctx, "__aster_cn_t_array_length", {Ty::Ptr},
-                           Ty::I32, "循环");
-        }
         E cond = mkExpr(Expr::Lt, stmt.pos);
         cond->a = mkVar(indexName, stmt.pos);
-        E length = mkCall("__aster_cn_t_array_length", stmt.pos);
-        length->args.push_back(
-            mkCast(lowerExpr(ctx, loop.iterable), Ty::Ptr, stmt.pos));
-        cond->b = std::move(length);
+        cond->b = lowerLengthExpr(ctx, loop.iterable, stmt.pos);
         forStmt.expr = std::move(cond);
         Stmt step = mkStmt(Stmt::Assign, stmt.pos);
         step.name = indexName;
@@ -2683,12 +2816,15 @@ void registerClass(TLoweringContext& ctx, const TClassDecl& cls,
                 fail(cls.pos, "class '" + registryName +
                                   "' inherits @禁止继承 class '" + base +
                                   "'");
-            info.baseName = baseTypeName(base);
+            // A generic base keeps its instantiation registry name
+            // (`集合<文本>`); the instantiation is materialised
+            // before bodies lower (lowerClassInternal).
+            info.baseName = base;
         } else if (ctx.programClassNames.count(baseTypeName(base))) {
             // P6: base class defined later in the program (another
             // file, or later in this file). It registers before any
             // body is lowered, so the reference truly resolves.
-            info.baseName = baseTypeName(base);
+            info.baseName = base;
         } else if (isBuiltinScalar(baseTypeName(base), builtin)) {
             ctx.note("class '" + registryName + "' base '" + base +
                      "' is a builtin type; no fields inherited");
@@ -4469,6 +4605,9 @@ void lowerClassInternal(TLoweringContext& ctx, const std::string& owner) {
     if (it->second.decl && !it->second.decl->sourceFile.empty())
         ctx.currentFile = it->second.decl->sourceFile;
     TClassInfo cls = it->second;
+    if (!cls.isGenericTemplate &&
+        cls.baseName.find('<') != std::string::npos)
+        resolveTy(ctx, cls.baseName, cls.decl->pos);
     if (cls.isGenericTemplate) {
         ctx.note("generic template '" + owner +
                  "' not instantiated; no code emitted (T-03)");
@@ -4746,6 +4885,344 @@ void ensureArena(TLoweringContext& ctx, const TNodePos& pos) {
     alloc.body.push_back(std::move(ret));
     ctx.functionNames.insert(alloc.name);
     ctx.result.functions.push_back(std::move(alloc));
+}
+
+// ---------------------------------------------------------------------------
+// P6 batch 2 runtime primitives with true definitions.
+//
+// .t heap arrays carry a 16-byte header before the elements:
+//   [base+0]  magic 0x4153545241525231 ("ASTRARR1")
+//   [base+8]  element count (i64)
+//   elements start at base+16; the array value is that address.
+// Every heap array allocation goes through __aster_cn_t_alloc_array
+// (fixed-size declarations, array literals); the arena never frees,
+// so the header stays valid for the program's life. A null array
+// reads length 0; a pointer whose header magic does not match also
+// reads 0 (it is not a .t heap array), never a garbage count.
+// 文本 is NUL-terminated UTF-8: __aster_cn_t_str_length is its byte
+// length and __aster_cn_str_concat copies both operands into the
+// arena (null operand = empty, matching stdlib/aster_std.ast).
+// ---------------------------------------------------------------------------
+
+namespace {
+constexpr uint64_t kArrayMagic = 0x4153545241525231ULL;
+
+E mkNumL(uint64_t value, const TNodePos& pos) {
+    E e = mkNum(value, pos);
+    e->suffix = Expr::LSL;
+    return e;
+}
+E indexRead(const std::string& base, int64_t index,
+            const TNodePos& pos) {
+    E read = mkExpr(Expr::Index, pos);
+    read->a = mkVar(base, pos);
+    if (index < 0) {
+        E neg = mkExpr(Expr::Neg, pos);
+        neg->a = mkNum(static_cast<uint64_t>(-index), pos);
+        read->b = std::move(neg);
+    } else {
+        read->b = mkNumL(static_cast<uint64_t>(index), pos);
+    }
+    return read;
+}
+Stmt indexStore(const std::string& base, int64_t index, E value,
+                const TNodePos& pos) {
+    Stmt store = mkStmt(Stmt::FieldAssign, pos);
+    E access = mkExpr(Expr::Index, pos);
+    access->a = mkVar(base, pos);
+    access->b = mkNumL(static_cast<uint64_t>(index), pos);
+    store.idx = std::move(access);
+    store.expr = std::move(value);
+    return store;
+}
+Stmt returnStmt(E value, const TNodePos& pos) {
+    Stmt ret = mkStmt(Stmt::Return, pos);
+    ret.expr = std::move(value);
+    return ret;
+}
+Stmt ifReturn(E cond, E value, const TNodePos& pos) {
+    Stmt check = mkStmt(Stmt::If, pos);
+    check.expr = std::move(cond);
+    check.thenBody.push_back(returnStmt(std::move(value), pos));
+    return check;
+}
+E cmpExpr(Expr::Kind kind, E a, E b, const TNodePos& pos) {
+    E cmp = mkExpr(kind, pos);
+    cmp->a = std::move(a);
+    cmp->b = std::move(b);
+    return cmp;
+}
+} // namespace
+
+void ensureAllocArray(TLoweringContext& ctx, const TNodePos& pos) {
+    if (ctx.allocArrayDeclared) return;
+    ctx.allocArrayDeclared = true;
+    ensureArena(ctx, pos);
+    Function fn;
+    fn.name = "__aster_cn_t_alloc_array";
+    fn.sourceName = "alloc_array";
+    fn.retType = Ty::Ptr;
+    fn.returnPtr = true;
+    addParam(fn, "__aster_cn_t_count", Ty::I64);
+    addParam(fn, "__aster_cn_t_elem_size", Ty::I64);
+    // let base: ptr<i64> = alloc(16 + count * elem_size);
+    Stmt let = mkStmt(Stmt::Let, pos);
+    let.name = "__aster_cn_t_base";
+    let.ty = tyPtrToElem(Ty::I64);
+    let.isPtr = true;
+    E alloc = mkCall("__aster_cn_t_alloc", pos);
+    E bytes = mkExpr(Expr::Add, pos);
+    bytes->a = mkNumL(16, pos);
+    E payload = mkExpr(Expr::Mul, pos);
+    payload->a = mkVar("__aster_cn_t_count", pos);
+    payload->b = mkVar("__aster_cn_t_elem_size", pos);
+    bytes->b = std::move(payload);
+    alloc->args.push_back(std::move(bytes));
+    let.expr = mkCast(std::move(alloc), tyPtrToElem(Ty::I64), pos);
+    fn.body.push_back(std::move(let));
+    fn.body.push_back(ifReturn(
+        cmpExpr(Expr::Eq, mkVar("__aster_cn_t_base", pos),
+                mkNum(0, pos), pos),
+        mkNum(0, pos), pos));
+    fn.body.push_back(
+        indexStore("__aster_cn_t_base", 0, mkNumL(kArrayMagic, pos),
+                   pos));
+    fn.body.push_back(indexStore(
+        "__aster_cn_t_base", 1, mkVar("__aster_cn_t_count", pos),
+        pos));
+    // return (ptr<u8>)base + 16;
+    E result = mkExpr(Expr::Add, pos);
+    result->a = mkCast(mkVar("__aster_cn_t_base", pos),
+                       tyPtrToElem(Ty::U8), pos);
+    result->b = mkNum(16, pos); // ptr + i32 byte offset
+    fn.body.push_back(
+        returnStmt(mkCast(std::move(result), Ty::Ptr, pos), pos));
+    ctx.functionNames.insert(fn.name);
+    ctx.result.functions.push_back(std::move(fn));
+}
+
+void ensureArrayLength(TLoweringContext& ctx, const TNodePos& pos) {
+    if (ctx.arrayLengthDeclared) return;
+    ctx.arrayLengthDeclared = true;
+    Function fn;
+    fn.name = "__aster_cn_t_array_length";
+    fn.sourceName = "长度";
+    fn.retType = Ty::I32;
+    addParam(fn, "__aster_cn_t_array", Ty::Ptr);
+    fn.body.push_back(ifReturn(
+        cmpExpr(Expr::Eq, mkVar("__aster_cn_t_array", pos),
+                mkNum(0, pos), pos),
+        mkNum(0, pos), pos));
+    // let header: ptr<i64> = (ptr<i64>)((ptr<u8>)array - 16);
+    // (pointer arithmetic, not a negative index: classic-AST index
+    // codegen zero-extends the index)
+    Stmt let = mkStmt(Stmt::Let, pos);
+    let.name = "__aster_cn_t_header";
+    let.ty = tyPtrToElem(Ty::I64);
+    let.isPtr = true;
+    E back = mkExpr(Expr::Sub, pos);
+    back->a = mkCast(mkVar("__aster_cn_t_array", pos),
+                     tyPtrToElem(Ty::U8), pos);
+    back->b = mkNum(16, pos);
+    let.expr = mkCast(std::move(back), tyPtrToElem(Ty::I64), pos);
+    fn.body.push_back(std::move(let));
+    fn.body.push_back(ifReturn(
+        cmpExpr(Expr::Ne, indexRead("__aster_cn_t_header", 0, pos),
+                mkNumL(kArrayMagic, pos), pos),
+        mkNum(0, pos), pos));
+    fn.body.push_back(returnStmt(
+        mkCast(indexRead("__aster_cn_t_header", 1, pos), Ty::I32,
+               pos),
+        pos));
+    ctx.functionNames.insert(fn.name);
+    ctx.result.functions.push_back(std::move(fn));
+}
+
+void ensureStrLength(TLoweringContext& ctx, const TNodePos& pos) {
+    if (ctx.strLengthDeclared) return;
+    ctx.strLengthDeclared = true;
+    Function fn;
+    fn.name = "__aster_cn_t_str_length";
+    fn.sourceName = "长度";
+    fn.retType = Ty::I32;
+    addParam(fn, "__aster_cn_t_str", tyPtrToElem(Ty::U8));
+    fn.body.push_back(ifReturn(
+        cmpExpr(Expr::Eq, mkVar("__aster_cn_t_str", pos),
+                mkNum(0, pos), pos),
+        mkNum(0, pos), pos));
+    Stmt let = mkStmt(Stmt::Let, pos);
+    let.name = "__aster_cn_t_i";
+    let.ty = Ty::I32;
+    let.expr = mkNum(0, pos);
+    fn.body.push_back(std::move(let));
+    Stmt loop = mkStmt(Stmt::While, pos);
+    E read = mkExpr(Expr::Index, pos);
+    read->a = mkVar("__aster_cn_t_str", pos);
+    read->b = mkVar("__aster_cn_t_i", pos);
+    loop.expr = cmpExpr(Expr::Ne, std::move(read), mkNum(0, pos), pos);
+    Stmt step = mkStmt(Stmt::Assign, pos);
+    step.name = "__aster_cn_t_i";
+    E add = mkExpr(Expr::Add, pos);
+    add->a = mkVar("__aster_cn_t_i", pos);
+    add->b = mkNum(1, pos);
+    step.expr = std::move(add);
+    loop.thenBody.push_back(std::move(step));
+    fn.body.push_back(std::move(loop));
+    fn.body.push_back(
+        returnStmt(mkVar("__aster_cn_t_i", pos), pos));
+    ctx.functionNames.insert(fn.name);
+    ctx.result.functions.push_back(std::move(fn));
+}
+
+void ensureStrConcat(TLoweringContext& ctx, const TNodePos& pos) {
+    if (ctx.concatDeclared) return;
+    ctx.concatDeclared = true;
+    ensureArena(ctx, pos);
+    ensureStrLength(ctx, pos);
+    Ty bytePtr = tyPtrToElem(Ty::U8);
+    Function fn;
+    fn.name = "__aster_cn_str_concat";
+    fn.sourceName = "+";
+    fn.retType = bytePtr;
+    fn.returnPtr = true;
+    addParam(fn, "__aster_cn_t_left", bytePtr);
+    addParam(fn, "__aster_cn_t_right", bytePtr);
+    auto lengthOf = [&](const char* name) {
+        E call = mkCall("__aster_cn_t_str_length", pos);
+        call->args.push_back(mkVar(name, pos));
+        return call;
+    };
+    for (const char* side : {"left", "right"}) {
+        Stmt let = mkStmt(Stmt::Let, pos);
+        let.name = std::string("__aster_cn_t_") + side + "_len";
+        let.ty = Ty::I32;
+        let.expr = lengthOf(
+            (std::string("__aster_cn_t_") + side).c_str());
+        fn.body.push_back(std::move(let));
+    }
+    // let out: ptr<u8> = alloc(left_len + right_len + 1);
+    Stmt let = mkStmt(Stmt::Let, pos);
+    let.name = "__aster_cn_t_out";
+    let.ty = bytePtr;
+    let.isPtr = true;
+    E alloc = mkCall("__aster_cn_t_alloc", pos);
+    E total = mkExpr(Expr::Add, pos);
+    E sum = mkExpr(Expr::Add, pos);
+    sum->a = mkVar("__aster_cn_t_left_len", pos);
+    sum->b = mkVar("__aster_cn_t_right_len", pos);
+    total->a = std::move(sum);
+    total->b = mkNum(1, pos);
+    alloc->args.push_back(std::move(total));
+    let.expr = mkCast(std::move(alloc), bytePtr, pos);
+    fn.body.push_back(std::move(let));
+    fn.body.push_back(ifReturn(
+        cmpExpr(Expr::Eq, mkVar("__aster_cn_t_out", pos),
+                mkNum(0, pos), pos),
+        mkNum(0, pos), pos));
+    // Copy loops: out[i] = left[i]; out[left_len + i] = right[i].
+    {
+        Stmt letI = mkStmt(Stmt::Let, pos);
+        letI.name = "__aster_cn_t_i";
+        letI.ty = Ty::I32;
+        letI.expr = mkNum(0, pos);
+        fn.body.push_back(std::move(letI));
+    }
+    for (const char* side : {"left", "right"}) {
+        std::string src = std::string("__aster_cn_t_") + side;
+        std::string len = src + "_len";
+        Stmt resetI = mkStmt(Stmt::Assign, pos);
+        resetI.name = "__aster_cn_t_i";
+        resetI.expr = mkNum(0, pos);
+        fn.body.push_back(std::move(resetI));
+        Stmt loop = mkStmt(Stmt::While, pos);
+        loop.expr = cmpExpr(Expr::Lt, mkVar("__aster_cn_t_i", pos),
+                            mkVar(len, pos), pos);
+        Stmt store = mkStmt(Stmt::FieldAssign, pos);
+        E access = mkExpr(Expr::Index, pos);
+        access->a = mkVar("__aster_cn_t_out", pos);
+        if (std::string(side) == "left") {
+            access->b = mkVar("__aster_cn_t_i", pos);
+        } else {
+            E at = mkExpr(Expr::Add, pos);
+            at->a = mkVar("__aster_cn_t_left_len", pos);
+            at->b = mkVar("__aster_cn_t_i", pos);
+            access->b = std::move(at);
+        }
+        store.idx = std::move(access);
+        E read = mkExpr(Expr::Index, pos);
+        read->a = mkVar(src, pos);
+        read->b = mkVar("__aster_cn_t_i", pos);
+        store.expr = std::move(read);
+        loop.thenBody.push_back(std::move(store));
+        Stmt step = mkStmt(Stmt::Assign, pos);
+        step.name = "__aster_cn_t_i";
+        E add = mkExpr(Expr::Add, pos);
+        add->a = mkVar("__aster_cn_t_i", pos);
+        add->b = mkNum(1, pos);
+        step.expr = std::move(add);
+        loop.thenBody.push_back(std::move(step));
+        fn.body.push_back(std::move(loop));
+    }
+    // out[left_len + right_len] = 0; return out;
+    Stmt term = mkStmt(Stmt::FieldAssign, pos);
+    E access = mkExpr(Expr::Index, pos);
+    access->a = mkVar("__aster_cn_t_out", pos);
+    E at = mkExpr(Expr::Add, pos);
+    at->a = mkVar("__aster_cn_t_left_len", pos);
+    at->b = mkVar("__aster_cn_t_right_len", pos);
+    access->b = std::move(at);
+    term.idx = std::move(access);
+    term.expr = mkNum(0, pos);
+    fn.body.push_back(std::move(term));
+    fn.body.push_back(
+        returnStmt(mkVar("__aster_cn_t_out", pos), pos));
+    ctx.functionNames.insert(fn.name);
+    ctx.result.functions.push_back(std::move(fn));
+}
+
+std::string ensureArrayLitFn(TLoweringContext& ctx, Ty elemTy,
+                             uint32_t count, const TNodePos& pos) {
+    std::string key = std::to_string(static_cast<int>(elemTy.k)) +
+                      "/" + std::to_string(elemTy.sid) + "/" +
+                      std::to_string(elemTy.ew) + "/" +
+                      (elemTy.isString ? "s" : "-") + "/" +
+                      std::to_string(count);
+    auto it = ctx.arrayLitFns.find(key);
+    if (it != ctx.arrayLitFns.end()) return it->second;
+    ensureAllocArray(ctx, pos);
+    std::string symbol = "__aster_cn_t_arraylit_" +
+                         std::to_string(ctx.nextArrayLit++);
+    ctx.arrayLitFns[key] = symbol;
+    Function fn;
+    fn.name = symbol;
+    fn.sourceName = "数组字面量";
+    fn.retType = tyPtrToElem(elemTy);
+    fn.returnPtr = true;
+    for (uint32_t i = 0; i < count; ++i)
+        addParam(fn, "__aster_cn_t_elem_" + std::to_string(i), elemTy);
+    Stmt let = mkStmt(Stmt::Let, pos);
+    let.name = "__aster_cn_t_array";
+    let.ty = tyPtrToElem(elemTy);
+    let.isPtr = true;
+    E alloc = mkCall("__aster_cn_t_alloc_array", pos);
+    alloc->args.push_back(mkNum(count, pos));
+    alloc->args.push_back(mkNum(tySize(elemTy), pos));
+    let.expr = mkCast(std::move(alloc), tyPtrToElem(elemTy), pos);
+    fn.body.push_back(std::move(let));
+    fn.body.push_back(ifReturn(
+        cmpExpr(Expr::Eq, mkVar("__aster_cn_t_array", pos),
+                mkNum(0, pos), pos),
+        mkNum(0, pos), pos));
+    for (uint32_t i = 0; i < count; ++i)
+        fn.body.push_back(indexStore(
+            "__aster_cn_t_array", i,
+            mkVar("__aster_cn_t_elem_" + std::to_string(i), pos),
+            pos));
+    fn.body.push_back(
+        returnStmt(mkVar("__aster_cn_t_array", pos), pos));
+    ctx.functionNames.insert(fn.name);
+    ctx.result.functions.push_back(std::move(fn));
+    return symbol;
 }
 
 void lowerConstructorInternal(TLoweringContext& ctx,
@@ -5064,6 +5541,14 @@ TLoweringResult tLowerProgram(const TProgram& program,
                         renderExprText(field.init);
             }
         }
+    }
+    // P6 batch 2 package-level annotations (before 包名): recorded
+    // through the same annotation table as class annotations, with
+    // the package as owner; undecided/unknown ones fail loudly.
+    if (!program.packageAnnotations.empty()) {
+        ctx.currentFile = program.sourceFile;
+        checkAnnotations(ctx, program.packageAnnotations,
+                         program.packageName, "");
     }
     for (const auto& cls : program.classes)
         registerClass(ctx, cls, cls.name, {},

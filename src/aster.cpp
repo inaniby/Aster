@@ -10268,6 +10268,8 @@ static aster::TProgram mergeTProgramFiles(const std::vector<std::string>& files,
             merged.sourceFile=program.sourceFile;
             merged.packageName=program.packageName;
         }
+        for(auto& ann:program.packageAnnotations)
+            merged.packageAnnotations.push_back(std::move(ann));
         for(auto& cls:program.classes)merged.classes.push_back(std::move(cls));
     }
     return merged;
@@ -10275,9 +10277,10 @@ static aster::TProgram mergeTProgramFiles(const std::vector<std::string>& files,
 // External-symbol classes in a lowering result: @code placeholders
 // (scheme A, P7), unresolved references to outside the program
 // (TD-F-301), lowering runtime primitives with no definition yet
-// (__aster_cn_t_array_length: .t arrays carry no length header yet;
-// __aster_cn_str_concat: defined in stdlib/aster_std.ast for the
-// bilingual line, not spliced into .t builds), and everything else.
+// (__aster_cn_str_order and friends; since P6 batch 2
+// __aster_cn_t_array_length and __aster_cn_str_concat have true
+// definitions in the lowering and no longer appear here), and
+// everything else.
 static std::string tExternalClass(const Function& fn){
     if(fn.name.rfind("__aster_cn_t_code_",0)==0)return "code-placeholder";
     if(fn.name.rfind("__aster_cn_t_unresolved_",0)==0)return "unresolved";
@@ -10667,10 +10670,27 @@ static int runBuildTApk(int argc,char**argv){
                  <<platform.classes.size()<<" platform classes, compile-only)\n";
         table.addArchive(std::move(platform));
     }
-    for(const auto& kv:consumption.proxyTargets){
-        std::string binary=kv.second;
+    // Inner classes are written with dots in .t (@指代类(
+    // "android.content.pm.ActivityInfo.WindowLayout")) but stored
+    // with $ in the jar; try progressively $-joining trailing
+    // segments before declaring the target missing.
+    auto findBinaryClass=[&](const std::string& dotted){
+        std::string binary=dotted;
         for(auto& c:binary)if(c=='.')c='/';
-        if(!table.findClass(binary))
+        std::string candidate=binary;
+        while(true){
+            if(table.findClass(candidate))return true;
+            size_t slash=candidate.rfind('/');
+            if(slash==std::string::npos)break;
+            // Only $-join segments after the package: keep at
+            // least two slashes (package + outer class).
+            if(candidate.find('/')==slash)break;
+            candidate[slash]='$';
+        }
+        return false;
+    };
+    for(const auto& kv:consumption.proxyTargets){
+        if(!findBinaryClass(kv.second))
             throw Error("build-t-apk: @指代类 target "+kv.second+" (owner "+kv.first+
                         ") not found in android.jar/dependencies");
     }
@@ -10689,7 +10709,7 @@ static int runBuildTApk(int argc,char**argv){
                 throw Error("build-t-apk: @导入Java "+imp+" package not found in android.jar/dependencies");
             continue;
         }
-        if(!table.findClass(binary))
+        if(!findBinaryClass(imp))
             throw Error("build-t-apk: @导入Java "+imp+" not found in android.jar/dependencies");
     }
     if(!consumption.codeBlocks.empty())

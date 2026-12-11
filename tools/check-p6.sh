@@ -147,7 +147,10 @@ grep -q "undefined function symbol '__aster_cn_t_code_" "$WORK/elf-old.log" \
     || { cat "$WORK/elf.log" >&2; fail "ELF with placeholder traps"; }
 traps=$(grep -c "placeholder trap" "$WORK/elf.log" || true)
 echo "placeholder traps registered: $traps"
-[ "$traps" -eq 110 ] || fail "trap count $traps != 110 (95 code + 13 unresolved + 2 runtime-primitive)"
+# P6 second segment: __aster_cn_t_array_length and
+# __aster_cn_str_concat are true definitions now, so the 2 former
+# runtime-primitive traps are gone (110 -> 108).
+[ "$traps" -eq 108 ] || fail "trap count $traps != 108 (95 code + 13 unresolved; runtime primitives defined)"
 "$QEMU" "$WORK/batch01-elf" || fail "batch01 ELF run under qemu"
 # shellcheck disable=SC2086
 "$ASTER" build-t --so --placeholder-externals $ALL12 -o "$WORK/batch01.so" \
