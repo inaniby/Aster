@@ -1,0 +1,1187 @@
+// td_runtime_r3.ast -- P5b R3: JNI cache + table calls, rewritten in
+// .ast from TieDirect td_runtime.c (read-only reference; JNI layer
+// lines 162-284, 684-695, 696-1767, plus td_jni_read_static_int at
+// 4360 and td_jni_load_app_class at 5017, which are pure consumers of
+// this layer). No prebuilt .a (S4-AT-23/26); differential-verified
+// against the C reference by tools/check-p5-r3.sh.
+//
+// Contents: 59 fixed-prototype table wrappers (td_jni_table_fn +
+// td_jni_is_same_object included), exception helpers
+// (check/clear/describe/logged/failed/copy_string/exception_code),
+// td_last_jni_error slot, td_log_code_call_fail/exception, the
+// 13-slot fixed cache (td_jni_init_cache/cached_class/cached_method),
+// JNI_OnLoad (one symbol; the C __ANDROID__/host pair is the same
+// body with jint==i32, so one .ast form covers both), td_jni_env
+// (GetEnv -> AttachCurrentThread), td_jni_detach_current_thread,
+// td_test_reset_jni (R3-owned state only -- see note there).
+//
+// Table indices below are JNINativeInterface / JNIInvokeInterface
+// slot numbers counted from NDK jni.h; tools/check-p5-r3-offsets.py
+// recounts jni.h and asserts every const (and the C enum) agrees.
+// A JNIEnv*/JavaVM* is a pointer TO the table pointer: dereference
+// once, then index (D-INT-43/44). Address math is integer-based
+// (ptr(i64(p) + n)); no ptr +/- i32 (P5a, parallel branch).
+//
+// Cross-batch externs (integration contracts, coordinator to confirm):
+//   td_alloc / td_panic / td_panic_alloc   R1 (C: td_panic is static)
+//   td_log(is_warn, msg)                   R2 fixed-arg form; this
+//     file pre-formats the C printf-style messages into a stack
+//     buffer (td_log_buf_* below, shared with R4 via extern).
+//   td_activity_jobject                    R5 carrier state.
+// Backend-emitted cache slots __td_jni_class_<n>/__td_jni_method_<n>
+// (td_jni_cache.h) are extern lets, filled by td_jni_init_cache.
+
+extern fn td_alloc(size: i64) : ptr;
+extern fn td_panic(kind: ptr, file_id: i32, line: i32) : void;
+extern fn td_panic_alloc(file_id: i32, line: i32) : void;
+extern fn td_log(is_warn: i32, msg: ptr) : void;
+extern fn td_activity_jobject() : ptr;
+extern fn free(p: ptr) : void;
+extern fn memcpy(dst: ptr, src: ptr, n: i64) : ptr;
+extern fn memcmp(a: ptr, b: ptr, n: i64) : i32;
+
+extern let __td_jni_class_0: ptr;
+extern let __td_jni_method_0: ptr;
+extern let __td_jni_class_1: ptr;
+extern let __td_jni_method_1: ptr;
+extern let __td_jni_class_2: ptr;
+extern let __td_jni_method_2: ptr;
+extern let __td_jni_class_3: ptr;
+extern let __td_jni_method_3: ptr;
+extern let __td_jni_class_4: ptr;
+extern let __td_jni_method_4: ptr;
+extern let __td_jni_class_5: ptr;
+extern let __td_jni_method_5: ptr;
+extern let __td_jni_class_6: ptr;
+extern let __td_jni_method_6: ptr;
+extern let __td_jni_class_7: ptr;
+extern let __td_jni_method_7: ptr;
+extern let __td_jni_class_8: ptr;
+extern let __td_jni_method_8: ptr;
+extern let __td_jni_class_9: ptr;
+extern let __td_jni_method_9: ptr;
+extern let __td_jni_class_10: ptr;
+extern let __td_jni_method_10: ptr;
+extern let __td_jni_class_11: ptr;
+extern let __td_jni_method_11: ptr;
+extern let __td_jni_class_12: ptr;
+extern let __td_jni_method_12: ptr;
+
+// JNINativeInterface indices (jni.h order; see header note).
+const TD_JNI_IDX_FIND_CLASS: i32 = 6;
+const TD_JNI_IDX_EXCEPTION_OCCURRED: i32 = 15;
+const TD_JNI_IDX_EXCEPTION_DESCRIBE: i32 = 16;
+const TD_JNI_IDX_EXCEPTION_CLEAR: i32 = 17;
+const TD_JNI_IDX_NEW_GLOBAL_REF: i32 = 21;
+const TD_JNI_IDX_DELETE_GLOBAL_REF: i32 = 22;
+const TD_JNI_IDX_DELETE_LOCAL_REF: i32 = 23;
+const TD_JNI_IDX_IS_SAME_OBJECT: i32 = 24;
+const TD_JNI_IDX_NEW_OBJECT: i32 = 28;
+const TD_JNI_IDX_GET_OBJECT_CLASS: i32 = 31;
+const TD_JNI_IDX_GET_METHOD_ID: i32 = 33;
+const TD_JNI_IDX_CALL_OBJECT_METHOD: i32 = 34;
+const TD_JNI_IDX_CALL_BOOLEAN_METHOD: i32 = 37;
+const TD_JNI_IDX_CALL_INT_METHOD: i32 = 49;
+const TD_JNI_IDX_CALL_FLOAT_METHOD: i32 = 55;
+const TD_JNI_IDX_CALL_VOID_METHOD: i32 = 61;
+const TD_JNI_IDX_GET_FIELD_ID: i32 = 94;
+const TD_JNI_IDX_GET_OBJECT_FIELD: i32 = 95;
+const TD_JNI_IDX_GET_BOOLEAN_FIELD: i32 = 96;
+const TD_JNI_IDX_GET_BYTE_FIELD: i32 = 97;
+const TD_JNI_IDX_GET_CHAR_FIELD: i32 = 98;
+const TD_JNI_IDX_GET_SHORT_FIELD: i32 = 99;
+const TD_JNI_IDX_GET_INT_FIELD: i32 = 100;
+const TD_JNI_IDX_GET_LONG_FIELD: i32 = 101;
+const TD_JNI_IDX_GET_FLOAT_FIELD: i32 = 102;
+const TD_JNI_IDX_GET_DOUBLE_FIELD: i32 = 103;
+const TD_JNI_IDX_SET_OBJECT_FIELD: i32 = 104;
+const TD_JNI_IDX_SET_BOOLEAN_FIELD: i32 = 105;
+const TD_JNI_IDX_SET_BYTE_FIELD: i32 = 106;
+const TD_JNI_IDX_SET_CHAR_FIELD: i32 = 107;
+const TD_JNI_IDX_SET_SHORT_FIELD: i32 = 108;
+const TD_JNI_IDX_SET_INT_FIELD: i32 = 109;
+const TD_JNI_IDX_SET_LONG_FIELD: i32 = 110;
+const TD_JNI_IDX_SET_FLOAT_FIELD: i32 = 111;
+const TD_JNI_IDX_SET_DOUBLE_FIELD: i32 = 112;
+const TD_JNI_IDX_GET_STATIC_METHOD_ID: i32 = 113;
+const TD_JNI_IDX_CALL_STATIC_OBJECT_METHOD: i32 = 114;
+const TD_JNI_IDX_GET_STATIC_FIELD_ID: i32 = 144;
+const TD_JNI_IDX_GET_STATIC_INT_FIELD: i32 = 150;
+const TD_JNI_IDX_NEW_STRING_UTF: i32 = 167;
+const TD_JNI_IDX_GET_STRING_UTF_LENGTH: i32 = 168;
+const TD_JNI_IDX_GET_STRING_UTF_CHARS: i32 = 169;
+const TD_JNI_IDX_RELEASE_STRING_UTF_CHARS: i32 = 170;
+const TD_JNI_IDX_GET_ARRAY_LENGTH: i32 = 171;
+const TD_JNI_IDX_NEW_OBJECT_ARRAY: i32 = 172;
+const TD_JNI_IDX_GET_OBJECT_ARRAY_ELEMENT: i32 = 173;
+const TD_JNI_IDX_SET_OBJECT_ARRAY_ELEMENT: i32 = 174;
+const TD_JNI_IDX_NEW_INT_ARRAY: i32 = 179;
+const TD_JNI_IDX_GET_INT_ARRAY_ELEMENTS: i32 = 187;
+const TD_JNI_IDX_RELEASE_INT_ARRAY_ELEMENTS: i32 = 195;
+const TD_JNI_IDX_REGISTER_NATIVES: i32 = 215;
+// JNIInvokeInterface indices (JavaVM table).
+const TD_JVM_IDX_ATTACH_CURRENT_THREAD: i32 = 4;
+const TD_JVM_IDX_DETACH_CURRENT_THREAD: i32 = 5;
+const TD_JVM_IDX_GET_ENV: i32 = 6;
+
+const TD_JNI_VERSION_1_6: i32 = 65542; // 0x00010006
+const TD_JNI_CACHE_COUNT: i32 = 13;
+
+// Thread-local last-JNI-error slot (C: _Thread_local g_last_jni_error).
+tls let g_last_jni_error: i32 = 0;
+// JavaVM* saved by JNI_OnLoad (or td_input_init on the native carrier,
+// R5); JNIEnv* cache and attach flag are thread-local.
+let g_td_java_vm: ptr = ptr(0);
+tls let g_td_env: ptr = ptr(0);
+tls let g_td_env_attached: i32 = 0;
+let g_td_jni_cache_ready: i32 = 0;
+
+// ------------------------------------------------------------------
+// Log message builder: the C td_log is printf-style; R2's is fixed
+// (is_warn, msg), so callers format into a 512-byte stack buffer
+// (same size as the C td_log buffer) with these appenders. R4
+// extern-declares them. pos is the current length; appends truncate
+// at 511 + NUL, like vsnprintf into char[512].
+// ------------------------------------------------------------------
+fn td_log_buf_str(buf: ptr, pos: i32, s: ptr) : i32 {
+    if (s == ptr(0)) { s = "(null)"; }
+    let i: i32 = 0;
+    while (load_u8(ptr(i64(s) + i64(i))) != 0) {
+        if (pos < 511) {
+            store_u8(ptr(i64(buf) + i64(pos)), load_u8(ptr(i64(s) + i64(i))));
+            pos = pos + 1;
+        }
+        i = i + 1;
+    }
+    store_u8(ptr(i64(buf) + i64(pos)), 0);
+    return pos;
+}
+
+fn td_log_buf_int(buf: ptr, pos: i32, v: i32) : i32 {
+    let tmp: u8[16] = 0;
+    let n: i32 = 0;
+    let neg: i32 = 0;
+    let x: i64 = i64(v);
+    if (x < 0) { neg = 1; x = 0 - x; }
+    if (x == 0) { store_u8(ptr(&tmp[0]), 48); n = 1; }
+    while (x > 0) {
+        store_u8(ptr(i64(&tmp[0]) + i64(n)), i32(48 + (x % 10)));
+        n = n + 1;
+        x = x / 10;
+    }
+    if (neg != 0) {
+        if (pos < 511) { store_u8(ptr(i64(buf) + i64(pos)), 45); pos = pos + 1; }
+    }
+    let i: i32 = n - 1;
+    while (i >= 0) {
+        if (pos < 511) {
+            store_u8(ptr(i64(buf) + i64(pos)), load_u8(ptr(i64(&tmp[0]) + i64(i))));
+            pos = pos + 1;
+        }
+        i = i - 1;
+    }
+    store_u8(ptr(i64(buf) + i64(pos)), 0);
+    return pos;
+}
+
+// %p form: "0x" + lowercase hex, no leading zeros; NULL is "(nil)"
+// (glibc printf; the one %p call site never passes NULL).
+fn td_log_buf_ptr(buf: ptr, pos: i32, p: ptr) : i32 {
+    if (p == ptr(0)) { return td_log_buf_str(buf, pos, "(nil)"); }
+    pos = td_log_buf_str(buf, pos, "0x");
+    let tmp: u8[16] = 0;
+    let n: i32 = 0;
+    let x: u64 = u64(i64(p));
+    while (x > 0) {
+        let d: i32 = i32(x % 16);
+        if (d < 10) { store_u8(ptr(i64(&tmp[0]) + i64(n)), 48 + d); }
+        if (d >= 10) { store_u8(ptr(i64(&tmp[0]) + i64(n)), 87 + d); }
+        n = n + 1;
+        x = x / 16;
+    }
+    let i: i32 = n - 1;
+    while (i >= 0) {
+        if (pos < 511) {
+            store_u8(ptr(i64(buf) + i64(pos)), load_u8(ptr(i64(&tmp[0]) + i64(i))));
+            pos = pos + 1;
+        }
+        i = i - 1;
+    }
+    store_u8(ptr(i64(buf) + i64(pos)), 0);
+    return pos;
+}
+
+fn td_log_buf_flush(is_warn: i32, buf: ptr) : void {
+    td_log(is_warn, buf);
+}
+
+fn td_last_jni_error() : i32 { return g_last_jni_error; }
+
+fn td_set_last_jni_error(code: i32) : void { g_last_jni_error = code; }
+
+// D-INT-90: log a $code JNI call failure (reason 1 = lookup failed,
+// 2 = call threw; any other reason reads as "call threw", as in C).
+fn td_log_code_call_fail(method_name: ptr, reason: i32) : void {
+    let buf: u8[512] = 0;
+    let pos: i32 = 0;
+    pos = td_log_buf_str(ptr(&buf[0]), pos, "code call ");
+    if (method_name == ptr(0)) {
+        pos = td_log_buf_str(ptr(&buf[0]), pos, "?");
+    } else {
+        pos = td_log_buf_str(ptr(&buf[0]), pos, method_name);
+    }
+    pos = td_log_buf_str(ptr(&buf[0]), pos, " failed: ");
+    if (reason == 1) {
+        pos = td_log_buf_str(ptr(&buf[0]), pos, "method lookup failed");
+    } else {
+        pos = td_log_buf_str(ptr(&buf[0]), pos, "call threw");
+    }
+    td_log_buf_flush(1, ptr(&buf[0]));
+}
+
+// Cache slot storage accessors (C: kTdJniClassSlots/kTdJniMethodSlots
+// pointer tables over the backend-emitted .bss pairs).
+fn td_jni_slot_class_get(slot: i32) : ptr {
+    if (slot == 0) { return __td_jni_class_0; }
+    if (slot == 1) { return __td_jni_class_1; }
+    if (slot == 2) { return __td_jni_class_2; }
+    if (slot == 3) { return __td_jni_class_3; }
+    if (slot == 4) { return __td_jni_class_4; }
+    if (slot == 5) { return __td_jni_class_5; }
+    if (slot == 6) { return __td_jni_class_6; }
+    if (slot == 7) { return __td_jni_class_7; }
+    if (slot == 8) { return __td_jni_class_8; }
+    if (slot == 9) { return __td_jni_class_9; }
+    if (slot == 10) { return __td_jni_class_10; }
+    if (slot == 11) { return __td_jni_class_11; }
+    if (slot == 12) { return __td_jni_class_12; }
+    return ptr(0);
+}
+
+fn td_jni_slot_class_set(slot: i32, v: ptr) : void {
+    if (slot == 0) { __td_jni_class_0 = v; }
+    if (slot == 1) { __td_jni_class_1 = v; }
+    if (slot == 2) { __td_jni_class_2 = v; }
+    if (slot == 3) { __td_jni_class_3 = v; }
+    if (slot == 4) { __td_jni_class_4 = v; }
+    if (slot == 5) { __td_jni_class_5 = v; }
+    if (slot == 6) { __td_jni_class_6 = v; }
+    if (slot == 7) { __td_jni_class_7 = v; }
+    if (slot == 8) { __td_jni_class_8 = v; }
+    if (slot == 9) { __td_jni_class_9 = v; }
+    if (slot == 10) { __td_jni_class_10 = v; }
+    if (slot == 11) { __td_jni_class_11 = v; }
+    if (slot == 12) { __td_jni_class_12 = v; }
+}
+
+fn td_jni_slot_method_get(slot: i32) : ptr {
+    if (slot == 0) { return __td_jni_method_0; }
+    if (slot == 1) { return __td_jni_method_1; }
+    if (slot == 2) { return __td_jni_method_2; }
+    if (slot == 3) { return __td_jni_method_3; }
+    if (slot == 4) { return __td_jni_method_4; }
+    if (slot == 5) { return __td_jni_method_5; }
+    if (slot == 6) { return __td_jni_method_6; }
+    if (slot == 7) { return __td_jni_method_7; }
+    if (slot == 8) { return __td_jni_method_8; }
+    if (slot == 9) { return __td_jni_method_9; }
+    if (slot == 10) { return __td_jni_method_10; }
+    if (slot == 11) { return __td_jni_method_11; }
+    if (slot == 12) { return __td_jni_method_12; }
+    return ptr(0);
+}
+
+fn td_jni_slot_method_set(slot: i32, v: ptr) : void {
+    if (slot == 0) { __td_jni_method_0 = v; }
+    if (slot == 1) { __td_jni_method_1 = v; }
+    if (slot == 2) { __td_jni_method_2 = v; }
+    if (slot == 3) { __td_jni_method_3 = v; }
+    if (slot == 4) { __td_jni_method_4 = v; }
+    if (slot == 5) { __td_jni_method_5 = v; }
+    if (slot == 6) { __td_jni_method_6 = v; }
+    if (slot == 7) { __td_jni_method_7 = v; }
+    if (slot == 8) { __td_jni_method_8 = v; }
+    if (slot == 9) { __td_jni_method_9 = v; }
+    if (slot == 10) { __td_jni_method_10 = v; }
+    if (slot == 11) { __td_jni_method_11 = v; }
+    if (slot == 12) { __td_jni_method_12 = v; }
+}
+
+// Fixed framework cache table (C: kTdJniCacheItems, td_jni_cache.h
+// slot order). All instance methods except slot 12 (static,
+// GetStaticMethodID -- D-INT-46).
+fn td_jni_cache_item_class(slot: i32) : ptr {
+    if (slot == 0) { return "android/app/Activity"; }
+    if (slot == 1) { return "android/content/Context"; }
+    if (slot == 2) { return "android/app/Activity"; }
+    if (slot == 3) { return "android/content/Context"; }
+    if (slot == 4) { return "android/content/Intent"; }
+    if (slot == 5) { return "android/content/Intent"; }
+    if (slot == 6) { return "android/net/Uri"; }
+    if (slot == 7) { return "android/content/IntentFilter"; }
+    if (slot == 8) { return "android/view/MotionEvent"; }
+    if (slot == 9) { return "android/app/Activity"; }
+    if (slot == 10) { return "android/os/Handler"; }
+    if (slot == 11) { return "android/os/Handler"; }
+    if (slot == 12) { return "android/os/Looper"; }
+    return ptr(0);
+}
+
+fn td_jni_cache_item_method(slot: i32) : ptr {
+    if (slot == 0) { return "requestPermissions"; }
+    if (slot == 1) { return "checkSelfPermission"; }
+    if (slot == 2) { return "shouldShowRequestPermissionRationale"; }
+    if (slot == 3) { return "registerReceiver"; }
+    if (slot == 4) { return "getAction"; }
+    if (slot == 5) { return "getData"; }
+    if (slot == 6) { return "toString"; }
+    if (slot == 7) { return "<init>"; }
+    if (slot == 8) { return "getAction"; }
+    if (slot == 9) { return "startActivityForResult"; }
+    if (slot == 10) { return "<init>"; }
+    if (slot == 11) { return "post"; }
+    if (slot == 12) { return "getMainLooper"; }
+    return ptr(0);
+}
+
+fn td_jni_cache_item_desc(slot: i32) : ptr {
+    if (slot == 0) { return "([Ljava/lang/String;I)V"; }
+    if (slot == 1) { return "(Ljava/lang/String;)I"; }
+    if (slot == 2) { return "(Ljava/lang/String;)Z"; }
+    if (slot == 3) { return "(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;)Landroid/content/Intent;"; }
+    if (slot == 4) { return "()Ljava/lang/String;"; }
+    if (slot == 5) { return "()Landroid/net/Uri;"; }
+    if (slot == 6) { return "()Ljava/lang/String;"; }
+    if (slot == 7) { return "(Ljava/lang/String;)V"; }
+    if (slot == 8) { return "()I"; }
+    if (slot == 9) { return "(Landroid/content/Intent;I)V"; }
+    if (slot == 10) { return "(Landroid/os/Looper;)V"; }
+    if (slot == 11) { return "(Ljava/lang/Runnable;)Z"; }
+    if (slot == 12) { return "()Landroid/os/Looper;"; }
+    return ptr(0);
+}
+
+fn td_jni_cache_item_is_static(slot: i32) : i32 {
+    if (slot == 12) { return 1; }
+    return 0;
+}
+
+// One JNIEnv* table lookup: dereference env once to reach the
+// JNINativeInterface table, then index. NULL when env/table is NULL;
+// every caller NULL-checks before calling (D-INT-44).
+fn td_jni_table_fn(env: ptr, idx: i32) : ptr {
+    if (env == ptr(0)) { return ptr(0); }
+    let table: ptr = load_ptr(env);
+    if (table == ptr(0)) { return ptr(0); }
+    return load_ptr(ptr(i64(table) + i64(idx) * 8));
+}
+
+// Fixed-prototype wrappers: the varargs JNI entries are called with a
+// fixed argument list (AArch64 varargs land in the same registers).
+// NULL fn (no env / empty slot) returns the C default, never calls.
+fn td_jni_find_class(env: ptr, name: ptr) : ptr {
+    let f: fn(ptr, ptr) : ptr = td_jni_table_fn(env, TD_JNI_IDX_FIND_CLASS);
+    if (i64(f) == 0) { return ptr(0); }
+    return f(env, name);
+}
+
+fn td_jni_new_global_ref(env: ptr, obj: ptr) : ptr {
+    let f: fn(ptr, ptr) : ptr = td_jni_table_fn(env, TD_JNI_IDX_NEW_GLOBAL_REF);
+    if (i64(f) == 0) { return ptr(0); }
+    return f(env, obj);
+}
+
+fn td_jni_delete_global_ref(env: ptr, obj: ptr) : void {
+    let f: fn(ptr, ptr) : void = td_jni_table_fn(env, TD_JNI_IDX_DELETE_GLOBAL_REF);
+    if (i64(f) != 0) { f(env, obj); }
+}
+
+fn td_jni_get_method_id(env: ptr, clazz: ptr, name: ptr, sig: ptr) : ptr {
+    let f: fn(ptr, ptr, ptr, ptr) : ptr = td_jni_table_fn(env, TD_JNI_IDX_GET_METHOD_ID);
+    if (i64(f) == 0) { return ptr(0); }
+    return f(env, clazz, name, sig);
+}
+
+fn td_jni_get_static_method_id(env: ptr, clazz: ptr, name: ptr, sig: ptr) : ptr {
+    let f: fn(ptr, ptr, ptr, ptr) : ptr = td_jni_table_fn(env, TD_JNI_IDX_GET_STATIC_METHOD_ID);
+    if (i64(f) == 0) { return ptr(0); }
+    return f(env, clazz, name, sig);
+}
+
+fn td_jni_get_static_field_id(env: ptr, clazz: ptr, name: ptr, sig: ptr) : ptr {
+    let f: fn(ptr, ptr, ptr, ptr) : ptr = td_jni_table_fn(env, TD_JNI_IDX_GET_STATIC_FIELD_ID);
+    if (i64(f) == 0) { return ptr(0); }
+    return f(env, clazz, name, sig);
+}
+
+fn td_jni_get_static_int_field(env: ptr, clazz: ptr, field: ptr) : i32 {
+    let f: fn(ptr, ptr, ptr) : i32 = td_jni_table_fn(env, TD_JNI_IDX_GET_STATIC_INT_FIELD);
+    if (i64(f) == 0) { return -1; }
+    return f(env, clazz, field);
+}
+
+fn td_jni_get_field_id(env: ptr, clazz: ptr, name: ptr, sig: ptr) : ptr {
+    let f: fn(ptr, ptr, ptr, ptr) : ptr = td_jni_table_fn(env, TD_JNI_IDX_GET_FIELD_ID);
+    if (i64(f) == 0) { return ptr(0); }
+    return f(env, clazz, name, sig);
+}
+
+fn td_jni_register_natives(env: ptr, clazz: ptr, methods: ptr, n_methods: i32) : i32 {
+    let f: fn(ptr, ptr, ptr, i32) : i32 = td_jni_table_fn(env, TD_JNI_IDX_REGISTER_NATIVES);
+    if (i64(f) == 0) { return -1; }
+    return f(env, clazz, methods, n_methods);
+}
+
+fn td_jni_get_object_class(env: ptr, obj: ptr) : ptr {
+    let f: fn(ptr, ptr) : ptr = td_jni_table_fn(env, TD_JNI_IDX_GET_OBJECT_CLASS);
+    if (i64(f) == 0) { return ptr(0); }
+    return f(env, obj);
+}
+
+fn td_jni_set_long_field(env: ptr, obj: ptr, field: ptr, value: i64) : void {
+    let f: fn(ptr, ptr, ptr, i64) : void = td_jni_table_fn(env, TD_JNI_IDX_SET_LONG_FIELD);
+    if (i64(f) != 0) { f(env, obj, field, value); }
+}
+
+fn td_jni_get_object_field(env: ptr, obj: ptr, field: ptr) : ptr {
+    let f: fn(ptr, ptr, ptr) : ptr = td_jni_table_fn(env, TD_JNI_IDX_GET_OBJECT_FIELD);
+    if (i64(f) == 0) { return ptr(0); }
+    return f(env, obj, field);
+}
+
+fn td_jni_get_boolean_field(env: ptr, obj: ptr, field: ptr) : i32 {
+    let f: fn(ptr, ptr, ptr) : i32 = td_jni_table_fn(env, TD_JNI_IDX_GET_BOOLEAN_FIELD);
+    if (i64(f) == 0) { return 0; }
+    return f(env, obj, field);
+}
+
+fn td_jni_get_byte_field(env: ptr, obj: ptr, field: ptr) : i32 {
+    let f: fn(ptr, ptr, ptr) : i32 = td_jni_table_fn(env, TD_JNI_IDX_GET_BYTE_FIELD);
+    if (i64(f) == 0) { return 0; }
+    return f(env, obj, field);
+}
+
+fn td_jni_get_char_field(env: ptr, obj: ptr, field: ptr) : i32 {
+    let f: fn(ptr, ptr, ptr) : i32 = td_jni_table_fn(env, TD_JNI_IDX_GET_CHAR_FIELD);
+    if (i64(f) == 0) { return 0; }
+    return f(env, obj, field);
+}
+
+fn td_jni_get_short_field(env: ptr, obj: ptr, field: ptr) : i32 {
+    let f: fn(ptr, ptr, ptr) : i32 = td_jni_table_fn(env, TD_JNI_IDX_GET_SHORT_FIELD);
+    if (i64(f) == 0) { return 0; }
+    return f(env, obj, field);
+}
+
+fn td_jni_get_int_field(env: ptr, obj: ptr, field: ptr) : i32 {
+    let f: fn(ptr, ptr, ptr) : i32 = td_jni_table_fn(env, TD_JNI_IDX_GET_INT_FIELD);
+    if (i64(f) == 0) { return 0; }
+    return f(env, obj, field);
+}
+
+fn td_jni_get_long_field(env: ptr, obj: ptr, field: ptr) : i64 {
+    let f: fn(ptr, ptr, ptr) : i64 = td_jni_table_fn(env, TD_JNI_IDX_GET_LONG_FIELD);
+    if (i64(f) == 0) { return 0; }
+    return f(env, obj, field);
+}
+
+fn td_jni_get_float_field(env: ptr, obj: ptr, field: ptr) : f32 {
+    let f: fn(ptr, ptr, ptr) : f32 = td_jni_table_fn(env, TD_JNI_IDX_GET_FLOAT_FIELD);
+    if (i64(f) == 0) { return f32(0.0); }
+    return f(env, obj, field);
+}
+
+fn td_jni_get_double_field(env: ptr, obj: ptr, field: ptr) : f64 {
+    let f: fn(ptr, ptr, ptr) : f64 = td_jni_table_fn(env, TD_JNI_IDX_GET_DOUBLE_FIELD);
+    if (i64(f) == 0) { return 0.0; }
+    return f(env, obj, field);
+}
+
+fn td_jni_set_object_field(env: ptr, obj: ptr, field: ptr, value: ptr) : void {
+    let f: fn(ptr, ptr, ptr, ptr) : void = td_jni_table_fn(env, TD_JNI_IDX_SET_OBJECT_FIELD);
+    if (i64(f) != 0) { f(env, obj, field, value); }
+}
+
+fn td_jni_set_boolean_field(env: ptr, obj: ptr, field: ptr, value: i32) : void {
+    let f: fn(ptr, ptr, ptr, i32) : void = td_jni_table_fn(env, TD_JNI_IDX_SET_BOOLEAN_FIELD);
+    if (i64(f) != 0) { f(env, obj, field, value); }
+}
+
+fn td_jni_set_byte_field(env: ptr, obj: ptr, field: ptr, value: i32) : void {
+    let f: fn(ptr, ptr, ptr, i32) : void = td_jni_table_fn(env, TD_JNI_IDX_SET_BYTE_FIELD);
+    if (i64(f) != 0) { f(env, obj, field, value); }
+}
+
+fn td_jni_set_char_field(env: ptr, obj: ptr, field: ptr, value: i32) : void {
+    let f: fn(ptr, ptr, ptr, i32) : void = td_jni_table_fn(env, TD_JNI_IDX_SET_CHAR_FIELD);
+    if (i64(f) != 0) { f(env, obj, field, value); }
+}
+
+fn td_jni_set_short_field(env: ptr, obj: ptr, field: ptr, value: i32) : void {
+    let f: fn(ptr, ptr, ptr, i32) : void = td_jni_table_fn(env, TD_JNI_IDX_SET_SHORT_FIELD);
+    if (i64(f) != 0) { f(env, obj, field, value); }
+}
+
+fn td_jni_set_int_field(env: ptr, obj: ptr, field: ptr, value: i32) : void {
+    let f: fn(ptr, ptr, ptr, i32) : void = td_jni_table_fn(env, TD_JNI_IDX_SET_INT_FIELD);
+    if (i64(f) != 0) { f(env, obj, field, value); }
+}
+
+fn td_jni_set_float_field(env: ptr, obj: ptr, field: ptr, value: f32) : void {
+    let f: fn(ptr, ptr, ptr, f32) : void = td_jni_table_fn(env, TD_JNI_IDX_SET_FLOAT_FIELD);
+    if (i64(f) != 0) { f(env, obj, field, value); }
+}
+
+fn td_jni_set_double_field(env: ptr, obj: ptr, field: ptr, value: f64) : void {
+    let f: fn(ptr, ptr, ptr, f64) : void = td_jni_table_fn(env, TD_JNI_IDX_SET_DOUBLE_FIELD);
+    if (i64(f) != 0) { f(env, obj, field, value); }
+}
+
+fn td_jni_get_array_length(env: ptr, array: ptr) : i32 {
+    let f: fn(ptr, ptr) : i32 = td_jni_table_fn(env, TD_JNI_IDX_GET_ARRAY_LENGTH);
+    if (i64(f) == 0) { return 0; }
+    return f(env, array);
+}
+
+fn td_jni_get_object_array_element(env: ptr, array: ptr, index: i32) : ptr {
+    let f: fn(ptr, ptr, i32) : ptr = td_jni_table_fn(env, TD_JNI_IDX_GET_OBJECT_ARRAY_ELEMENT);
+    if (i64(f) == 0) { return ptr(0); }
+    return f(env, array, index);
+}
+
+fn td_jni_get_int_array_elements(env: ptr, array: ptr) : ptr {
+    let f: fn(ptr, ptr, ptr) : ptr = td_jni_table_fn(env, TD_JNI_IDX_GET_INT_ARRAY_ELEMENTS);
+    if (i64(f) == 0) { return ptr(0); }
+    return f(env, array, ptr(0));
+}
+
+fn td_jni_release_int_array_elements(env: ptr, array: ptr, elems: ptr, mode: i32) : void {
+    let f: fn(ptr, ptr, ptr, i32) : void = td_jni_table_fn(env, TD_JNI_IDX_RELEASE_INT_ARRAY_ELEMENTS);
+    if (i64(f) != 0) { f(env, array, elems, mode); }
+}
+
+fn td_jni_call_object_method(env: ptr, obj: ptr, method: ptr) : ptr {
+    let f: fn(ptr, ptr, ptr) : ptr = td_jni_table_fn(env, TD_JNI_IDX_CALL_OBJECT_METHOD);
+    if (i64(f) == 0) { return ptr(0); }
+    return f(env, obj, method);
+}
+
+fn td_jni_call_boolean_method(env: ptr, obj: ptr, method: ptr, arg: ptr) : u8 {
+    let f: fn(ptr, ptr, ptr, ptr) : u8 = td_jni_table_fn(env, TD_JNI_IDX_CALL_BOOLEAN_METHOD);
+    if (i64(f) == 0) { return 0; }
+    return f(env, obj, method, arg);
+}
+
+fn td_jni_call_boolean_method0(env: ptr, obj: ptr, method: ptr) : u8 {
+    let f: fn(ptr, ptr, ptr) : u8 = td_jni_table_fn(env, TD_JNI_IDX_CALL_BOOLEAN_METHOD);
+    if (i64(f) == 0) { return 0; }
+    return f(env, obj, method);
+}
+
+fn td_jni_delete_local_ref(env: ptr, obj: ptr) : void {
+    let f: fn(ptr, ptr) : void = td_jni_table_fn(env, TD_JNI_IDX_DELETE_LOCAL_REF);
+    if (i64(f) != 0) { f(env, obj); }
+}
+
+fn td_jni_new_string_utf(env: ptr, s: ptr) : ptr {
+    let f: fn(ptr, ptr) : ptr = td_jni_table_fn(env, TD_JNI_IDX_NEW_STRING_UTF);
+    if (i64(f) == 0) { return ptr(0); }
+    return f(env, s);
+}
+
+fn td_jni_new_int_array(env: ptr, nbytes: i32) : ptr {
+    let f: fn(ptr, i32) : ptr = td_jni_table_fn(env, TD_JNI_IDX_NEW_INT_ARRAY);
+    if (i64(f) == 0) { return ptr(0); }
+    return f(env, nbytes);
+}
+
+fn td_jni_new_object0(env: ptr, clazz: ptr, method: ptr) : ptr {
+    let f: fn(ptr, ptr, ptr) : ptr = td_jni_table_fn(env, TD_JNI_IDX_NEW_OBJECT);
+    if (i64(f) == 0) { return ptr(0); }
+    return f(env, clazz, method);
+}
+
+fn td_jni_new_object1(env: ptr, clazz: ptr, method: ptr, arg: ptr) : ptr {
+    let f: fn(ptr, ptr, ptr, ptr) : ptr = td_jni_table_fn(env, TD_JNI_IDX_NEW_OBJECT);
+    if (i64(f) == 0) { return ptr(0); }
+    return f(env, clazz, method, arg);
+}
+
+fn td_jni_new_object_long(env: ptr, clazz: ptr, method: ptr, arg: i64) : ptr {
+    let f: fn(ptr, ptr, ptr, i64) : ptr = td_jni_table_fn(env, TD_JNI_IDX_NEW_OBJECT);
+    if (i64(f) == 0) { return ptr(0); }
+    return f(env, clazz, method, arg);
+}
+
+fn td_jni_new_object2(env: ptr, clazz: ptr, method: ptr, arg0: ptr, arg1: ptr) : ptr {
+    let f: fn(ptr, ptr, ptr, ptr, ptr) : ptr = td_jni_table_fn(env, TD_JNI_IDX_NEW_OBJECT);
+    if (i64(f) == 0) { return ptr(0); }
+    return f(env, clazz, method, arg0, arg1);
+}
+
+fn td_jni_new_object3(env: ptr, clazz: ptr, method: ptr, arg0: ptr, arg1: ptr, arg2: i32) : ptr {
+    let f: fn(ptr, ptr, ptr, ptr, ptr, i32) : ptr = td_jni_table_fn(env, TD_JNI_IDX_NEW_OBJECT);
+    if (i64(f) == 0) { return ptr(0); }
+    return f(env, clazz, method, arg0, arg1, arg2);
+}
+
+fn td_jni_new_object_array(env: ptr, nbytes: i32, elem_class: ptr, init: ptr) : ptr {
+    let f: fn(ptr, i32, ptr, ptr) : ptr = td_jni_table_fn(env, TD_JNI_IDX_NEW_OBJECT_ARRAY);
+    if (i64(f) == 0) { return ptr(0); }
+    return f(env, nbytes, elem_class, init);
+}
+
+fn td_jni_set_object_array_element(env: ptr, array: ptr, index: i32, value: ptr) : void {
+    let f: fn(ptr, ptr, i32, ptr) : void = td_jni_table_fn(env, TD_JNI_IDX_SET_OBJECT_ARRAY_ELEMENT);
+    if (i64(f) != 0) { f(env, array, index, value); }
+}
+
+fn td_jni_call_int_method(env: ptr, obj: ptr, method: ptr, arg: ptr) : i32 {
+    let f: fn(ptr, ptr, ptr, ptr) : i32 = td_jni_table_fn(env, TD_JNI_IDX_CALL_INT_METHOD);
+    if (i64(f) == 0) { return -1; }
+    return f(env, obj, method, arg);
+}
+
+fn td_jni_call_int_method4(env: ptr, obj: ptr, method: ptr, arg0: ptr, arg1: i32, arg2: ptr, arg3: ptr) : i32 {
+    let f: fn(ptr, ptr, ptr, ptr, i32, ptr, ptr) : i32 = td_jni_table_fn(env, TD_JNI_IDX_CALL_INT_METHOD);
+    if (i64(f) == 0) { return -1; }
+    return f(env, obj, method, arg0, arg1, arg2, arg3);
+}
+
+fn td_jni_call_int_method0(env: ptr, obj: ptr, method: ptr) : i32 {
+    let f: fn(ptr, ptr, ptr) : i32 = td_jni_table_fn(env, TD_JNI_IDX_CALL_INT_METHOD);
+    if (i64(f) == 0) { return -1; }
+    return f(env, obj, method);
+}
+
+fn td_jni_call_float_method(env: ptr, obj: ptr, method: ptr) : f32 {
+    let f: fn(ptr, ptr, ptr) : f32 = td_jni_table_fn(env, TD_JNI_IDX_CALL_FLOAT_METHOD);
+    if (i64(f) == 0) { return f32(0.0); }
+    return f(env, obj, method);
+}
+
+fn td_jni_call_void_method(env: ptr, obj: ptr, method: ptr, arg0: ptr, arg1: i32) : void {
+    let f: fn(ptr, ptr, ptr, ptr, i32) : void = td_jni_table_fn(env, TD_JNI_IDX_CALL_VOID_METHOD);
+    if (i64(f) != 0) { f(env, obj, method, arg0, arg1); }
+}
+
+fn td_jni_call_void_method0(env: ptr, obj: ptr, method: ptr) : void {
+    let f: fn(ptr, ptr, ptr) : void = td_jni_table_fn(env, TD_JNI_IDX_CALL_VOID_METHOD);
+    if (i64(f) != 0) { f(env, obj, method); }
+}
+
+fn td_jni_call_void_method1(env: ptr, obj: ptr, method: ptr, arg0: ptr) : void {
+    let f: fn(ptr, ptr, ptr, ptr) : void = td_jni_table_fn(env, TD_JNI_IDX_CALL_VOID_METHOD);
+    if (i64(f) != 0) { f(env, obj, method, arg0); }
+}
+
+fn td_jni_call_void_method_int_object(env: ptr, obj: ptr, method: ptr, arg0: i32, arg1: ptr) : void {
+    let f: fn(ptr, ptr, ptr, i32, ptr) : void = td_jni_table_fn(env, TD_JNI_IDX_CALL_VOID_METHOD);
+    if (i64(f) != 0) { f(env, obj, method, arg0, arg1); }
+}
+
+fn td_jni_call_object_method2(env: ptr, obj: ptr, method: ptr, arg0: ptr, arg1: ptr) : ptr {
+    let f: fn(ptr, ptr, ptr, ptr, ptr) : ptr = td_jni_table_fn(env, TD_JNI_IDX_CALL_OBJECT_METHOD);
+    if (i64(f) == 0) { return ptr(0); }
+    return f(env, obj, method, arg0, arg1);
+}
+
+fn td_jni_call_object_method3(env: ptr, obj: ptr, method: ptr, arg0: ptr, arg1: ptr, arg2: i32) : ptr {
+    let f: fn(ptr, ptr, ptr, ptr, ptr, i32) : ptr = td_jni_table_fn(env, TD_JNI_IDX_CALL_OBJECT_METHOD);
+    if (i64(f) == 0) { return ptr(0); }
+    return f(env, obj, method, arg0, arg1, arg2);
+}
+
+fn td_jni_call_object_method1(env: ptr, obj: ptr, method: ptr, arg0: ptr) : ptr {
+    let f: fn(ptr, ptr, ptr, ptr) : ptr = td_jni_table_fn(env, TD_JNI_IDX_CALL_OBJECT_METHOD);
+    if (i64(f) == 0) { return ptr(0); }
+    return f(env, obj, method, arg0);
+}
+
+fn td_jni_call_object_method_int(env: ptr, obj: ptr, method: ptr, arg0: i32) : ptr {
+    let f: fn(ptr, ptr, ptr, i32) : ptr = td_jni_table_fn(env, TD_JNI_IDX_CALL_OBJECT_METHOD);
+    if (i64(f) == 0) { return ptr(0); }
+    return f(env, obj, method, arg0);
+}
+
+fn td_jni_call_static_object_method(env: ptr, clazz: ptr, method: ptr) : ptr {
+    let f: fn(ptr, ptr, ptr) : ptr = td_jni_table_fn(env, TD_JNI_IDX_CALL_STATIC_OBJECT_METHOD);
+    if (i64(f) == 0) { return ptr(0); }
+    return f(env, clazz, method);
+}
+
+// B2-1: IsSameObject -- local vs global refs to one object differ as
+// pointers, so identity goes through JNI; no fn -> 0 (fail-closed).
+fn td_jni_is_same_object(env: ptr, obj1: ptr, obj2: ptr) : i32 {
+    let f: fn(ptr, ptr, ptr) : u8 = td_jni_table_fn(env, TD_JNI_IDX_IS_SAME_OBJECT);
+    if (i64(f) == 0) { return 0; }
+    if (f(env, obj1, obj2) != 0) { return 1; }
+    return 0;
+}
+
+// Copy a TdString's bytes into a fresh NUL-terminated buffer (for
+// NewStringUTF; TdString data need not be NUL-terminated). TdString
+// layout: vtable +0, len +8, data +16. NULL on NULL input; panics on
+// alloc failure. Free with free().
+fn td_cstr_from_td(s: ptr) : ptr {
+    if (s == ptr(0)) { return ptr(0); }
+    let data: ptr = load_ptr(ptr(i64(s) + 16));
+    if (data == ptr(0)) { return ptr(0); }
+    let nbytes: i64 = load_i64(ptr(i64(s) + 8));
+    if (nbytes < 0) { nbytes = 0; }
+    let copy: ptr = td_alloc(nbytes + 1);
+    if (copy == ptr(0)) { td_panic_alloc(0, 0); }
+    if (nbytes > 0) { memcpy(copy, data, nbytes); }
+    store_u8(ptr(i64(copy) + nbytes), 0);
+    return copy;
+}
+
+// True when a Java exception is pending: clear it, record the generic
+// code 1, report so the caller can fall back to a safe default.
+fn td_jni_check_exception(env: ptr) : i32 {
+    let occ: fn(ptr) : ptr = td_jni_table_fn(env, TD_JNI_IDX_EXCEPTION_OCCURRED);
+    if (i64(occ) == 0) { return 0; }
+    if (occ(env) == ptr(0)) { return 0; }
+    let clear: fn(ptr) : void = td_jni_table_fn(env, TD_JNI_IDX_EXCEPTION_CLEAR);
+    if (i64(clear) != 0) { clear(env); }
+    td_set_last_jni_error(1);
+    return 1;
+}
+
+// Clear a pending exception silently: no log, no sticky error code
+// (expected-miss probes, D-INT-45).
+fn td_jni_clear_exception(env: ptr) : void {
+    let occ: fn(ptr) : ptr = td_jni_table_fn(env, TD_JNI_IDX_EXCEPTION_OCCURRED);
+    if (i64(occ) == 0) { return; }
+    if (occ(env) == ptr(0)) { return; }
+    let clear: fn(ptr) : void = td_jni_table_fn(env, TD_JNI_IDX_EXCEPTION_CLEAR);
+    if (i64(clear) != 0) { clear(env); }
+}
+
+// Describe a pending exception (original text first, D-INT-29), then
+// clear it and record the generic code. Describe/clear run
+// unconditionally when the slots exist, as in C.
+fn td_jni_describe_exception(env: ptr) : void {
+    let desc: fn(ptr) : void = td_jni_table_fn(env, TD_JNI_IDX_EXCEPTION_DESCRIBE);
+    if (i64(desc) != 0) { desc(env); }
+    let clear: fn(ptr) : void = td_jni_table_fn(env, TD_JNI_IDX_EXCEPTION_CLEAR);
+    if (i64(clear) != 0) { clear(env); }
+    td_set_last_jni_error(1);
+}
+
+// Like td_jni_check_exception, but logs the original text and a warn
+// line naming `what` before clearing. Returns 1 when pending.
+fn td_jni_check_exception_logged(env: ptr, what: ptr) : i32 {
+    let occ: fn(ptr) : ptr = td_jni_table_fn(env, TD_JNI_IDX_EXCEPTION_OCCURRED);
+    if (i64(occ) == 0) { return 0; }
+    if (occ(env) == ptr(0)) { return 0; }
+    let buf: u8[512] = 0;
+    let pos: i32 = 0;
+    pos = td_log_buf_str(ptr(&buf[0]), pos, "jni exception in ");
+    pos = td_log_buf_str(ptr(&buf[0]), pos, what);
+    pos = td_log_buf_str(ptr(&buf[0]), pos, ":");
+    td_log_buf_flush(1, ptr(&buf[0]));
+    td_jni_describe_exception(env);
+    return 1;
+}
+
+// Dotted ("java.io.IOException") vs binary ("java/io/IOException")
+// name compare: '.' and '/' are equivalent.
+fn td_dotted_equals_slashes(dotted: ptr, slashed: ptr) : i32 {
+    if (dotted == ptr(0)) { return 0; }
+    if (slashed == ptr(0)) { return 0; }
+    let i: i64 = 0;
+    while (load_u8(ptr(i64(dotted) + i)) != 0) {
+        if (load_u8(ptr(i64(slashed) + i)) == 0) { return 0; }
+        let a: i32 = load_u8(ptr(i64(dotted) + i));
+        if (a == 46) { a = 47; }
+        if (a != load_u8(ptr(i64(slashed) + i))) { return 0; }
+        i = i + 1;
+    }
+    if (load_u8(ptr(i64(slashed) + i)) != 0) { return 0; }
+    return 1;
+}
+
+// Convert a pending exception to an error code (@异常映射): describe
+// first, clear, resolve exc.getClass().getName(), look the binary
+// name up in mappings (TdExceptionMapping: name +0, code +8, stride
+// 16); unmapped -> generic 1. Returns 0 when none pending (error
+// slot untouched); records the code otherwise. getName is looked up
+// on the Class object for java/lang/Class and called on clazz.
+fn td_jni_exception_code(env: ptr, mappings: ptr, count: i32) : i32 {
+    let occ: fn(ptr) : ptr = td_jni_table_fn(env, TD_JNI_IDX_EXCEPTION_OCCURRED);
+    if (i64(occ) == 0) { return 0; }
+    let exc: ptr = occ(env);
+    if (exc == ptr(0)) { return 0; }
+    let desc: fn(ptr) : void = td_jni_table_fn(env, TD_JNI_IDX_EXCEPTION_DESCRIBE);
+    if (i64(desc) != 0) { desc(env); }
+    let clear: fn(ptr) : void = td_jni_table_fn(env, TD_JNI_IDX_EXCEPTION_CLEAR);
+    if (i64(clear) != 0) { clear(env); }
+    let code: i32 = 1;
+    let clazz: ptr = td_jni_get_object_class(env, exc);
+    if (clazz != ptr(0)) {
+        let class_class: ptr = td_jni_get_object_class(env, clazz);
+        if (class_class != ptr(0)) {
+            let mid: ptr = td_jni_get_method_id(env, class_class, "getName", "()Ljava/lang/String;");
+            if (mid != ptr(0)) {
+                let name_str: ptr = td_jni_call_object_method(env, clazz, mid);
+                if (name_str == ptr(0)) {
+                    td_jni_clear_exception(env);
+                } else {
+                    let get_chars: fn(ptr, ptr, ptr) : ptr = td_jni_table_fn(env, TD_JNI_IDX_GET_STRING_UTF_CHARS);
+                    if (i64(get_chars) != 0) {
+                        let chars: ptr = get_chars(env, name_str, ptr(0));
+                        if (chars != ptr(0)) {
+                            let i: i32 = 0;
+                            while (i < count) {
+                                let entry: ptr = ptr(i64(mappings) + i64(i) * 16);
+                                let binary_name: ptr = load_ptr(entry);
+                                if (binary_name != ptr(0)) {
+                                    if (td_dotted_equals_slashes(chars, binary_name) != 0) {
+                                        code = i32(load_i64(ptr(i64(entry) + 8)));
+                                        i = count;
+                                    }
+                                }
+                                i = i + 1;
+                            }
+                            let rel: fn(ptr, ptr, ptr) : void = td_jni_table_fn(env, TD_JNI_IDX_RELEASE_STRING_UTF_CHARS);
+                            if (i64(rel) != 0) { rel(env, name_str, chars); }
+                        }
+                    }
+                    td_jni_delete_local_ref(env, name_str);
+                }
+            } else {
+                td_jni_clear_exception(env);
+            }
+        } else {
+            td_jni_clear_exception(env);
+        }
+    }
+    td_set_last_jni_error(code);
+    return code;
+}
+
+// D-INT-91: capture a pending exception's class name + message with
+// the TieDirect tag. Describes, clears, extracts, logs; lookup/call
+// failures clear silently and fall back to "?" / "(no message)".
+fn td_log_code_call_exception(method_name: ptr, descriptor: ptr) : void {
+    let name: ptr = method_name;
+    if (name == ptr(0)) { name = "?"; }
+    let desc_s: ptr = descriptor;
+    if (desc_s == ptr(0)) { desc_s = "?"; }
+    let env: ptr = td_jni_env();
+    if (env == ptr(0)) { return; }
+    let occ: fn(ptr) : ptr = td_jni_table_fn(env, TD_JNI_IDX_EXCEPTION_OCCURRED);
+    if (i64(occ) == 0) { return; }
+    let exc: ptr = occ(env);
+    if (exc == ptr(0)) {
+        let buf: u8[512] = 0;
+        let pos: i32 = 0;
+        pos = td_log_buf_str(ptr(&buf[0]), pos, "code call ");
+        pos = td_log_buf_str(ptr(&buf[0]), pos, name);
+        pos = td_log_buf_str(ptr(&buf[0]), pos, " ");
+        pos = td_log_buf_str(ptr(&buf[0]), pos, desc_s);
+        pos = td_log_buf_str(ptr(&buf[0]), pos, ": no pending exception");
+        td_log_buf_flush(1, ptr(&buf[0]));
+        return;
+    }
+    td_jni_describe_exception(env);
+    let class_name: ptr = ptr(0);
+    let message: ptr = ptr(0);
+    let clazz: ptr = td_jni_get_object_class(env, exc);
+    if (clazz != ptr(0)) {
+        let class_class: ptr = td_jni_get_object_class(env, clazz);
+        if (class_class != ptr(0)) {
+            let get_name: ptr = td_jni_get_method_id(env, class_class, "getName", "()Ljava/lang/String;");
+            if (get_name != ptr(0)) {
+                let name_str: ptr = td_jni_call_object_method(env, clazz, get_name);
+                if (name_str != ptr(0)) {
+                    class_name = td_jni_copy_string(env, name_str, ptr(0));
+                    td_jni_delete_local_ref(env, name_str);
+                }
+            } else {
+                td_jni_clear_exception(env);
+            }
+        }
+        let get_msg: ptr = td_jni_get_method_id(env, clazz, "getMessage", "()Ljava/lang/String;");
+        if (get_msg != ptr(0)) {
+            let msg_str: ptr = td_jni_call_object_method(env, exc, get_msg);
+            if (msg_str != ptr(0)) {
+                message = td_jni_copy_string(env, msg_str, ptr(0));
+                td_jni_delete_local_ref(env, msg_str);
+            }
+        } else {
+            td_jni_clear_exception(env);
+        }
+    }
+    let buf: u8[512] = 0;
+    let pos: i32 = 0;
+    pos = td_log_buf_str(ptr(&buf[0]), pos, "code call ");
+    pos = td_log_buf_str(ptr(&buf[0]), pos, name);
+    pos = td_log_buf_str(ptr(&buf[0]), pos, " ");
+    pos = td_log_buf_str(ptr(&buf[0]), pos, desc_s);
+    pos = td_log_buf_str(ptr(&buf[0]), pos, " exception: ");
+    if (class_name == ptr(0)) {
+        pos = td_log_buf_str(ptr(&buf[0]), pos, "?");
+    } else {
+        pos = td_log_buf_str(ptr(&buf[0]), pos, class_name);
+    }
+    pos = td_log_buf_str(ptr(&buf[0]), pos, ": ");
+    if (message == ptr(0)) {
+        pos = td_log_buf_str(ptr(&buf[0]), pos, "(no message)");
+    } else {
+        pos = td_log_buf_str(ptr(&buf[0]), pos, message);
+    }
+    td_log_buf_flush(1, ptr(&buf[0]));
+    if (class_name != ptr(0)) { free(class_name); }
+    if (message != ptr(0)) { free(message); }
+}
+
+// Returns 1 when value is NULL or an exception is pending (described
+// + warn line naming `what`); the exception is always checked, even
+// when value is NULL (no short-circuit).
+fn td_jni_failed(env: ptr, value: ptr, what: ptr) : i32 {
+    let failed: i32 = 0;
+    if (value == ptr(0)) { failed = 1; }
+    if (td_jni_check_exception_logged(env, what) != 0) { failed = 1; }
+    if (failed != 0) {
+        let buf: u8[512] = 0;
+        let pos: i32 = 0;
+        pos = td_log_buf_str(ptr(&buf[0]), pos, "jni failed: ");
+        pos = td_log_buf_str(ptr(&buf[0]), pos, what);
+        td_log_buf_flush(1, ptr(&buf[0]));
+    }
+    return failed;
+}
+
+// Copy a jstring's UTF-8 bytes (fresh allocation; NULL when it cannot
+// be read). JNI chars released before returning; len_out (i64*) set
+// when non-NULL.
+fn td_jni_copy_string(env: ptr, jstr: ptr, len_out: ptr) : ptr {
+    let get_len: fn(ptr, ptr) : i32 = td_jni_table_fn(env, TD_JNI_IDX_GET_STRING_UTF_LENGTH);
+    let get_chars: fn(ptr, ptr, ptr) : ptr = td_jni_table_fn(env, TD_JNI_IDX_GET_STRING_UTF_CHARS);
+    if (i64(get_len) == 0) { return ptr(0); }
+    if (i64(get_chars) == 0) { return ptr(0); }
+    let nbytes: i32 = get_len(env, jstr);
+    if (nbytes < 0) { nbytes = 0; }
+    let chars: ptr = get_chars(env, jstr, ptr(0));
+    if (chars == ptr(0)) { return ptr(0); }
+    let copy: ptr = td_alloc(i64(nbytes) + 1);
+    if (copy == ptr(0)) { td_panic_alloc(0, 0); }
+    if (nbytes > 0) { memcpy(copy, chars, i64(nbytes)); }
+    store_u8(ptr(i64(copy) + i64(nbytes)), 0);
+    let rel: fn(ptr, ptr, ptr) : void = td_jni_table_fn(env, TD_JNI_IDX_RELEASE_STRING_UTF_CHARS);
+    if (i64(rel) != 0) { rel(env, jstr, chars); }
+    if (len_out != ptr(0)) { store_i64(len_out, i64(nbytes)); }
+    return copy;
+}
+
+// Read an int static field (Build.VERSION.SDK_INT etc.): FindClass ->
+// GetStaticFieldID("I") -> GetStaticIntField; any failure -> -1,
+// described + logged (td_jni_failed口径).
+fn td_jni_read_static_int(env: ptr, class_name: ptr, field_name: ptr) : i32 {
+    let cls: ptr = td_jni_find_class(env, class_name);
+    if (td_jni_failed(env, cls, "FindClass (static int field)") != 0) { return -1; }
+    let fid: ptr = td_jni_get_static_field_id(env, cls, field_name, "I");
+    if (td_jni_failed(env, fid, "GetStaticFieldID") != 0) {
+        td_jni_delete_local_ref(env, cls);
+        return -1;
+    }
+    let value: i32 = td_jni_get_static_int_field(env, cls, fid);
+    if (td_jni_check_exception_logged(env, "GetStaticIntField") != 0) {
+        td_jni_delete_local_ref(env, cls);
+        return -1;
+    }
+    td_jni_delete_local_ref(env, cls);
+    return value;
+}
+
+// Load an app (DEX) class by dotted name via the Activity class
+// loader (FindClass cannot see app DEX classes). Returns a LOCAL
+// ref; NULL on failure (described + cleared, error slot set).
+fn td_jni_load_app_class(dotted_name: ptr) : ptr {
+    if (dotted_name == ptr(0)) { return ptr(0); }
+    if (load_u8(dotted_name) == 0) { return ptr(0); }
+    let env: ptr = td_jni_env();
+    if (env == ptr(0)) { return ptr(0); }
+    let activity: ptr = td_activity_jobject();
+    if (activity == ptr(0)) {
+        td_log(1, "load app class: no activity");
+        return ptr(0);
+    }
+    let class_class: ptr = td_jni_get_object_class(env, activity);
+    if (td_jni_failed(env, class_class, "GetObjectClass (java/lang/Class)") != 0) { return ptr(0); }
+    let get_loader: ptr = td_jni_get_method_id(env, class_class, "getClassLoader", "()Ljava/lang/ClassLoader;");
+    if (td_jni_failed(env, get_loader, "GetMethodID Class.getClassLoader") != 0) { return ptr(0); }
+    let loader: ptr = td_jni_call_object_method(env, activity, get_loader);
+    if (td_jni_failed(env, loader, "Class.getClassLoader call") != 0) { return ptr(0); }
+    let loader_class: ptr = td_jni_get_object_class(env, loader);
+    if (td_jni_failed(env, loader_class, "GetObjectClass (java/lang/ClassLoader)") != 0) { return ptr(0); }
+    let load_class: ptr = td_jni_get_method_id(env, loader_class, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+    if (td_jni_failed(env, load_class, "GetMethodID ClassLoader.loadClass") != 0) { return ptr(0); }
+    let name_jstr: ptr = td_jni_new_string_utf(env, dotted_name);
+    if (td_jni_failed(env, name_jstr, "NewStringUTF (app class name)") != 0) { return ptr(0); }
+    let cls: ptr = td_jni_call_object_method1(env, loader, load_class, name_jstr);
+    td_jni_delete_local_ref(env, name_jstr);
+    if (cls == ptr(0)) {
+        td_jni_failed(env, ptr(0), "ClassLoader.loadClass");
+        return ptr(0);
+    }
+    if (td_jni_check_exception(env) != 0) { return ptr(0); }
+    return cls;
+}
+
+// JNI entry: save the JavaVM*, fill the cache, return JNI_VERSION_1_6.
+// (C has __ANDROID__ jint and host i32 forms of this same body.)
+fn JNI_OnLoad(vm: ptr, reserved: ptr) : i32 {
+    g_td_java_vm = vm;
+    td_jni_init_cache();
+    return TD_JNI_VERSION_1_6;
+}
+
+// JNIEnv* for the current thread (NULL when no VM saved or attach
+// fails), cached thread-locally. GetEnv first; on failure (detached
+// -2, version -3, ...) AttachCurrentThread with
+// JavaVMAttachArgs {JNI_VERSION_1_6, "TieDirect", NULL}
+// (version +0, name +8, group +16). JavaVM* dereferences once to
+// the JNIInvokeInterface table (D-INT-43).
+fn td_jni_env() : ptr {
+    if (g_td_env != ptr(0)) { return g_td_env; }
+    if (g_td_java_vm == ptr(0)) { return ptr(0); }
+    let vm_table: ptr = load_ptr(g_td_java_vm);
+    if (vm_table == ptr(0)) {
+        td_log(1, "jni vm table is NULL");
+        return ptr(0);
+    }
+    let get_env: fn(ptr, ptr, i32) : i32 = load_ptr(ptr(i64(vm_table) + i64(TD_JVM_IDX_GET_ENV) * 8));
+    let env: ptr = ptr(0);
+    if (i64(get_env) != 0) {
+        let rc: i32 = get_env(g_td_java_vm, ptr(&env), TD_JNI_VERSION_1_6);
+        if (rc == 0) {
+            if (env != ptr(0)) {
+                g_td_env = env;
+                return env;
+            }
+        }
+        let buf: u8[512] = 0;
+        let pos: i32 = 0;
+        pos = td_log_buf_str(ptr(&buf[0]), pos, "jni GetEnv failed: ");
+        pos = td_log_buf_int(ptr(&buf[0]), pos, rc);
+        td_log_buf_flush(1, ptr(&buf[0]));
+    }
+    let attach: fn(ptr, ptr, ptr) : i32 = load_ptr(ptr(i64(vm_table) + i64(TD_JVM_IDX_ATTACH_CURRENT_THREAD) * 8));
+    if (i64(attach) != 0) {
+        let args: u8[24] = 0;
+        store_i64(ptr(&args[0]), i64(TD_JNI_VERSION_1_6));
+        store_i64(&args[8], i64("TieDirect"));
+        store_i64(&args[16], 0);
+        let attached_env: ptr = ptr(0);
+        let rc: i32 = attach(g_td_java_vm, ptr(&attached_env), ptr(&args[0]));
+        if (rc == 0) {
+            if (attached_env != ptr(0)) {
+                g_td_env = attached_env;
+                g_td_env_attached = 1;
+                td_log(0, "jni thread attached");
+                return attached_env;
+            }
+        }
+        let buf: u8[512] = 0;
+        let pos: i32 = 0;
+        pos = td_log_buf_str(ptr(&buf[0]), pos, "jni attach failed ");
+        pos = td_log_buf_int(ptr(&buf[0]), pos, rc);
+        td_log_buf_flush(1, ptr(&buf[0]));
+    }
+    return ptr(0);
+}
+
+// Detach this thread, only when td_jni_env attached it (main and
+// Java-originated threads are never detached).
+fn td_jni_detach_current_thread() : void {
+    if (g_td_env_attached == 0) { return; }
+    if (g_td_java_vm == ptr(0)) { return; }
+    let vm_table: ptr = load_ptr(g_td_java_vm);
+    if (vm_table == ptr(0)) { return; }
+    let detach: fn(ptr) : i32 = load_ptr(ptr(i64(vm_table) + i64(TD_JVM_IDX_DETACH_CURRENT_THREAD) * 8));
+    if (i64(detach) != 0) { detach(g_td_java_vm); }
+    g_td_env = ptr(0);
+    g_td_env_attached = 0;
+}
+
+// Fill the 13 fixed cache slots: FindClass -> NewGlobalRef ->
+// GetMethodID/GetStaticMethodID. A failed lookup panics (fail-closed
+// at startup). No-op (loud) when no JNIEnv* is available. Idempotent
+// via g_td_jni_cache_ready.
+fn td_jni_init_cache() : void {
+    if (g_td_jni_cache_ready != 0) { return; }
+    let env: ptr = td_jni_env();
+    if (env == ptr(0)) {
+        td_log(1, "jni cache init skipped: no JNIEnv");
+        return;
+    }
+    let n: i32 = 0;
+    while (n < TD_JNI_CACHE_COUNT) {
+        let cls: ptr = td_jni_find_class(env, td_jni_cache_item_class(n));
+        if (cls == ptr(0)) {
+            td_jni_describe_exception(env);
+            td_panic("jni cache init: FindClass failed", 0, 0);
+        }
+        let global: ptr = td_jni_new_global_ref(env, cls);
+        if (global == ptr(0)) {
+            td_jni_describe_exception(env);
+            td_panic("jni cache init: NewGlobalRef failed", 0, 0);
+        }
+        td_jni_slot_class_set(n, global);
+        let mid: ptr = ptr(0);
+        if (td_jni_cache_item_is_static(n) != 0) {
+            mid = td_jni_get_static_method_id(env, global, td_jni_cache_item_method(n), td_jni_cache_item_desc(n));
+        } else {
+            mid = td_jni_get_method_id(env, global, td_jni_cache_item_method(n), td_jni_cache_item_desc(n));
+        }
+        if (mid == ptr(0)) {
+            td_jni_describe_exception(env);
+            td_panic("jni cache init: GetMethodID failed", 0, 0);
+        }
+        td_jni_slot_method_set(n, mid);
+        let buf: u8[512] = 0;
+        let pos: i32 = 0;
+        pos = td_log_buf_str(ptr(&buf[0]), pos, "jni cache slot ");
+        pos = td_log_buf_int(ptr(&buf[0]), pos, n);
+        pos = td_log_buf_str(ptr(&buf[0]), pos, " ");
+        pos = td_log_buf_str(ptr(&buf[0]), pos, td_jni_cache_item_class(n));
+        pos = td_log_buf_str(ptr(&buf[0]), pos, ".");
+        pos = td_log_buf_str(ptr(&buf[0]), pos, td_jni_cache_item_method(n));
+        pos = td_log_buf_str(ptr(&buf[0]), pos, " ok");
+        td_log_buf_flush(0, ptr(&buf[0]));
+        n = n + 1;
+    }
+    g_td_jni_cache_ready = 1;
+}
+
+fn td_jni_cached_class(slot: i32) : ptr {
+    if (slot < 0) { return ptr(0); }
+    if (slot >= TD_JNI_CACHE_COUNT) { return ptr(0); }
+    return td_jni_slot_class_get(slot);
+}
+
+fn td_jni_cached_method(slot: i32) : ptr {
+    if (slot < 0) { return ptr(0); }
+    if (slot >= TD_JNI_CACHE_COUNT) { return ptr(0); }
+    return td_jni_slot_method_get(slot);
+}
+
+// Test-only reset (fresh-process simulation). R3-owned state only:
+// the C version also clears carrier/JS once-guards, the UI handler
+// and the JS interface table -- those belong to R5/R7, which must
+// extend this reset at integration (coordinator note).
+fn td_test_reset_jni() : void {
+    g_td_java_vm = ptr(0);
+    g_td_env = ptr(0);
+    g_td_env_attached = 0;
+    g_td_jni_cache_ready = 0;
+    let n: i32 = 0;
+    while (n < TD_JNI_CACHE_COUNT) {
+        td_jni_slot_class_set(n, ptr(0));
+        td_jni_slot_method_set(n, ptr(0));
+        n = n + 1;
+    }
+}

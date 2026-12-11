@@ -1,0 +1,233 @@
+// td_runtime_r4.ast -- P5b R4: event registration / firing, rewritten
+// in .ast from TieDirect td_runtime.c lines 498-652 (registry +
+// td_event_register/fire/has_handler). Differential-verified against
+// the C reference by tools/check-p5-r4.sh.
+//
+// Registry: fixed 256 entries keyed by (handle, class_name, event_no)
+// -> fn_ptr; register upserts by the full key, fire looks up by
+// (handle, event_no) and calls the most recently registered match
+// (highest seq). Event numbers 1-19 are the 活动 ABI (td_runtime.h
+// TdActivityEvent); the registry itself accepts any i32, as in C.
+// Full registry (257th distinct key) panics; re-registering an
+// existing key when full still upserts. Firing with no handler logs
+// a warning, returns 0, and still runs the bridge completion hook.
+//
+// Entry layout mirrors C TdEventEntry (48 bytes): handle +0,
+// class_name +8 (owned copy), class_len +16, event_no +24 (i32),
+// fn_ptr +32, seq +40 (u32). Stored as a flat i64 array, 6 words
+// per entry, accessed by integer address math (no ptr +/- i32).
+// TdString: len +8, data +16. TdArray args pack: len +8, elems +16
+// (i64 slots, at most 7 unpacked into handler registers).
+//
+// Cross-batch externs (integration contracts):
+//   td_alloc / td_panic / td_panic_alloc   R1
+//   td_log + td_log_buf_*                  R2 / R3 log builder
+//   td_bridge_complete                     R6 bridge (E4 hook)
+//   td_task_on_ui_thread /
+//   td_task_drain_ui_resumes               R6 scheduler
+
+extern fn td_alloc(size: i64) : ptr;
+extern fn td_panic(kind: ptr, file_id: i32, line: i32) : void;
+extern fn td_panic_alloc(file_id: i32, line: i32) : void;
+extern fn td_log(is_warn: i32, msg: ptr) : void;
+extern fn td_log_buf_str(buf: ptr, pos: i32, s: ptr) : i32;
+extern fn td_log_buf_int(buf: ptr, pos: i32, v: i32) : i32;
+extern fn td_log_buf_ptr(buf: ptr, pos: i32, p: ptr) : i32;
+extern fn td_log_buf_flush(is_warn: i32, buf: ptr) : void;
+extern fn memcpy(dst: ptr, src: ptr, n: i64) : ptr;
+extern fn memcmp(a: ptr, b: ptr, n: i64) : i32;
+extern fn td_bridge_complete(handle: ptr, event_no: i32, args: ptr) : i32;
+extern fn td_task_on_ui_thread() : i32;
+extern fn td_task_drain_ui_resumes() : i32;
+
+// 活动 event numbers (ABI; append-only, td_runtime.h order).
+const TD_EVENT_CREATED: i32 = 1;
+const TD_EVENT_PERMISSION_RESULT: i32 = 2;
+const TD_EVENT_ACTIVITY_RESULT: i32 = 3;
+const TD_EVENT_BROADCAST: i32 = 4;
+const TD_EVENT_KEY_DOWN: i32 = 5;
+const TD_EVENT_KEY_UP: i32 = 6;
+const TD_EVENT_TOUCH_DOWN: i32 = 7;
+const TD_EVENT_TOUCH_MOVE: i32 = 8;
+const TD_EVENT_TOUCH_UP: i32 = 9;
+const TD_EVENT_PAGE_FINISHED: i32 = 10;
+const TD_EVENT_PAGE_ERROR: i32 = 11;
+const TD_EVENT_PAGE_PROGRESS: i32 = 12;
+const TD_EVENT_JS_DIALOG: i32 = 13;
+const TD_EVENT_TTS_READY: i32 = 14;
+const TD_EVENT_TTS_START: i32 = 15;
+const TD_EVENT_TTS_DONE: i32 = 16;
+const TD_EVENT_TTS_ERROR: i32 = 17;
+const TD_EVENT_OVERLAY_TOUCH: i32 = 18;
+const TD_EVENT_TTS_STOPPED: i32 = 19;
+
+const TD_EVENT_REGISTRY_MAX: i32 = 256;
+const TD_EVENT_MAX_ARGS: i32 = 7;
+
+// g_td_events[256], 6 i64 words per entry (see layout above).
+let g_td_events: i64[1536] = 0;
+let g_td_event_count: i32 = 0;
+let g_td_event_seq: u32 = 0;
+
+fn td_event_entry(i: i32) : ptr {
+    return ptr(i64(ptr(&g_td_events[0])) + i64(i) * 48);
+}
+
+fn td_event_name_eq(e: ptr, name: ptr, nbytes: i64) : i32 {
+    if (load_i64(ptr(i64(e) + 16)) != nbytes) { return 0; }
+    if (nbytes == 0) { return 1; }
+    if (memcmp(load_ptr(ptr(i64(e) + 8)), name, nbytes) == 0) { return 1; }
+    return 0;
+}
+
+// Register (or replace) the handler for (handle, class_name,
+// event_no). NULL handle/handler is logged and ignored. The class
+// name bytes are copied (owned); NULL/empty name is the empty key.
+fn td_event_register(handle: ptr, class_name: ptr, event_no: i32, fn_ptr: ptr) : void {
+    if (handle == ptr(0)) {
+        td_log(1, "td_event_register: null handle or handler, ignored");
+        return;
+    }
+    if (fn_ptr == ptr(0)) {
+        td_log(1, "td_event_register: null handle or handler, ignored");
+        return;
+    }
+    let name: ptr = "";
+    let name_len: i64 = 0;
+    if (class_name != ptr(0)) {
+        let data: ptr = load_ptr(ptr(i64(class_name) + 16));
+        let nbytes: i64 = load_i64(ptr(i64(class_name) + 8));
+        if (data != ptr(0)) {
+            if (nbytes > 0) {
+                name = data;
+                name_len = nbytes;
+            }
+        }
+    }
+    let i: i32 = 0;
+    while (i < g_td_event_count) {
+        let e: ptr = td_event_entry(i);
+        if (load_ptr(e) == handle) {
+            if (i32(load_i64(ptr(i64(e) + 24))) == event_no) {
+                if (td_event_name_eq(e, name, name_len) != 0) {
+                    store_i64(ptr(i64(e) + 32), i64(fn_ptr));
+                    g_td_event_seq = g_td_event_seq + 1;
+                    store_i64(ptr(i64(e) + 40), i64(u64(g_td_event_seq)));
+                    return;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    if (g_td_event_count >= TD_EVENT_REGISTRY_MAX) {
+        // Full registry is a compiler bug: explode, never drop.
+        td_panic("event registry full", 0, 0);
+    }
+    let copy: ptr = td_alloc(name_len + 1);
+    if (copy == ptr(0)) { td_panic_alloc(0, 0); }
+    if (name_len > 0) { memcpy(copy, name, name_len); }
+    store_u8(ptr(i64(copy) + name_len), 0);
+    let e: ptr = td_event_entry(g_td_event_count);
+    g_td_event_count = g_td_event_count + 1;
+    store_i64(e, i64(handle));
+    store_i64(ptr(i64(e) + 8), i64(copy));
+    store_i64(ptr(i64(e) + 16), name_len);
+    store_i64(ptr(i64(e) + 24), i64(event_no));
+    store_i64(ptr(i64(e) + 32), i64(fn_ptr));
+    g_td_event_seq = g_td_event_seq + 1;
+    store_i64(ptr(i64(e) + 40), i64(u64(g_td_event_seq)));
+}
+
+// Fire (handle, event_no): call the most recently registered handler
+// with the args pack unpacked (handle, arg0..arg6); return its x0.
+// No handler: warn + 0. Either way the bridge completion hook runs
+// after the handler, and UI resumes drain when it completed work on
+// the UI thread (E4 order, R-E1/R-E2). NULL handle returns 0
+// immediately, without the bridge hook (as in C).
+fn td_event_fire(handle: ptr, event_no: i32, args: ptr) : i64 {
+    if (handle == ptr(0)) { return 0; }
+    let best: ptr = ptr(0);
+    let best_seq: i64 = 0;
+    let i: i32 = 0;
+    while (i < g_td_event_count) {
+        let e: ptr = td_event_entry(i);
+        if (load_ptr(e) == handle) {
+            if (i32(load_i64(ptr(i64(e) + 24))) == event_no) {
+                let seq: i64 = load_i64(ptr(i64(e) + 40));
+                if (best == ptr(0)) {
+                    best = e;
+                    best_seq = seq;
+                } else {
+                    if (seq > best_seq) {
+                        best = e;
+                        best_seq = seq;
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    let ret: i64 = 0;
+    if (best == ptr(0)) {
+        let buf: u8[512] = 0;
+        let pos: i32 = 0;
+        pos = td_log_buf_str(ptr(&buf[0]), pos, "no handler for event ");
+        pos = td_log_buf_int(ptr(&buf[0]), pos, event_no);
+        pos = td_log_buf_str(ptr(&buf[0]), pos, " (handle ");
+        pos = td_log_buf_ptr(ptr(&buf[0]), pos, handle);
+        pos = td_log_buf_str(ptr(&buf[0]), pos, ")");
+        td_log_buf_flush(1, ptr(&buf[0]));
+    } else {
+        let buf: u8[512] = 0;
+        let pos: i32 = 0;
+        pos = td_log_buf_str(ptr(&buf[0]), pos, "event ");
+        pos = td_log_buf_int(ptr(&buf[0]), pos, event_no);
+        pos = td_log_buf_str(ptr(&buf[0]), pos, " dispatched to ");
+        let cname: ptr = load_ptr(ptr(i64(best) + 8));
+        if (cname == ptr(0)) {
+            pos = td_log_buf_str(ptr(&buf[0]), pos, "");
+        } else {
+            pos = td_log_buf_str(ptr(&buf[0]), pos, cname);
+        }
+        td_log_buf_flush(0, ptr(&buf[0]));
+        let slots: i64[7] = 0;
+        if (args != ptr(0)) {
+            let n: i64 = load_i64(ptr(i64(args) + 8));
+            if (n < 0) { n = 0; }
+            if (n > 7) { n = 7; }
+            let j: i64 = 0;
+            while (j < n) {
+                store_i64(ptr(i64(ptr(&slots[0])) + j * 8),
+                          load_i64(ptr(i64(args) + 16 + j * 8)));
+                j = j + 1;
+            }
+        }
+        let handler: fn(ptr, i64, i64, i64, i64, i64, i64, i64) : i64 =
+            load_ptr(ptr(i64(best) + 32));
+        ret = handler(handle, slots[0], slots[1], slots[2], slots[3],
+                      slots[4], slots[5], slots[6]);
+    }
+    let completed: i32 = td_bridge_complete(handle, event_no, args);
+    if (completed > 0) {
+        if (td_task_on_ui_thread() != 0) {
+            td_task_drain_ui_resumes();
+        }
+    }
+    return ret;
+}
+
+// D-INT-118: dispatch decisions look at subscription, not at fire's
+// return value. Same (handle, event_no) lookup; no handler call, no
+// bridge hook.
+fn td_event_has_handler(handle: ptr, event_no: i32) : i32 {
+    if (handle == ptr(0)) { return 0; }
+    let i: i32 = 0;
+    while (i < g_td_event_count) {
+        let e: ptr = td_event_entry(i);
+        if (load_ptr(e) == handle) {
+            if (i32(load_i64(ptr(i64(e) + 24))) == event_no) { return 1; }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
