@@ -27,6 +27,7 @@
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
 #include <map>
 #include <set>
 #include <string>
@@ -36,14 +37,81 @@
 #include "common/ast.h"
 #include "ir/ir_types.h"  // P2: Cn* lowering types (namespace aster)
 
+// P2: `fs` alias, moved here from src/aster.cpp:8092 (it lived inside
+// the D2a anonymous namespace; the driver and the lowering both use
+// fs::path, so it belongs at global scope in this header).
+namespace fs = std::filesystem;
+
 namespace aster {
 
-// P2 segment 3 restores the entry-point declarations here
-// (cnProgramToAster and the other driver-called lowering functions)
-// once their definitions move into namespace aster in ir.cpp.
-// (The P1 declaration of cnProgramToAster was removed in segment 2:
-// while ::cnProgramToAster is still defined in src/aster.cpp, the
-// aster:: declaration would make the driver call sites ambiguous.)
+// Bilingual lowering entry points (P2 segment 3). Definitions in
+// src/ir/ir.cpp (namespace aster). Default arguments live here,
+// where the driver sees them; the definitions do not repeat them.
+std::string cnMangleAbiSymbol(const std::string& name);
+std::string cnFunctionSymbolName(const std::string& sourceName);
+std::string cnGlobalSymbolName(const std::string& sourceName);
+bool cnIsInterfaceType(Ty type);
+const CnClassMethodInfo* cnFindClassConstructor(int sid);
+bool cnPointerElementFunctionSignature(const std::string& name, const Ty& resolved,
+                                              unsigned line, unsigned column, FuncSig& signature);
+bool cnVariableReturnFunctionSignature(const std::string& name, const Ty& resolved,
+                                              unsigned line, unsigned column, FuncSig& signature);
+Ty cnBackendType(const std::string& name, unsigned line, unsigned column);
+std::string cnMangleSymbolPart(const std::string& value);
+std::string cnClassConstructorName(int sid);
+std::string cnClassInitializerName(int sid);
+std::string cnClassVtableThunkName(int classSid, const std::string& method);
+std::string cnInterfaceTableTypeName(int classSid, const std::string& interfaceName);
+std::string cnInterfaceThunkName(int classSid, const std::string& interfaceName,
+                                        const std::string& method);
+uint64_t cnIntegerValue(const std::string& spelling, Expr::LitSuffix& suffix,
+                               unsigned line, unsigned column);
+CnPackageIndex cnIndexPackages(const fs::path& directory, const fs::path& entry,
+                                      aster_cn::ProjectLanguageConfig projectLanguage);
+std::string cnCanonicalPath(const std::string& path);
+aster_cn::Program cnResolvePackageImports(
+    aster_cn::Program root,
+    const aster_cn::ProjectLanguageConfig& projectLanguage,
+    const std::vector<std::string>& searchRoots,
+    const std::set<std::string>& knownSources = {},
+    const std::map<std::string, aster_cn::Language>& sourceLanguages = {},
+    // Language gate (§2.1 (a)): when non-null, this map is completed with
+    // the language of every file the resolve merges (the root, each file
+    // import via cnResolveFileImports, each package file below) — it is
+    // the table the driver hands to lowering. Passing the driver's own
+    // table here both reads it (importer inheritance) and fills it.
+    std::map<std::string, aster_cn::Language>* mergedSourceLanguages = nullptr);
+void cnPreprocessMergedProgram(aster_cn::Program& program);
+void cnClearRegistryEntryTables();
+std::string cnRegistryBase64Encode(const std::string& in);
+bool cnRegistryBase64Decode(const std::string& in, std::string& out);
+bool cnRegistryBlobHeaderOk(const std::string& blob);
+bool cnRegistryDeserialize(const std::string& blob, const std::string& key);
+void cnRegistryClearAllTables();
+void cnRegistryCapture();
+void cnRegistryRederiveParentCtorArgs(const aster_cn::Program& program);
+void cnBuildRegistryFront(const aster_cn::Program& program,
+                                 std::map<std::string, Ty>& methodReturns);
+std::vector<Function> cnProgramToAster(const aster_cn::Program& programInput,
+                                              std::vector<Global>& globals,
+                                              bool countCheck,
+                                              const std::string& onlySource = "",
+                                              bool requireMain = true,
+                                              const std::set<std::string>* forceConstructedClasses = nullptr,
+                                              uint64_t poolSalt = 0,
+                                              const std::map<std::string, std::string>* packageFileOwners = nullptr,
+                                              const std::map<std::string, std::string>* fileImportOwners = nullptr,
+                                              uint64_t helperSalt = 0,
+                                              bool skipPreprocess = false,
+                                              // Registry-sharing step 2: the driver-computed
+                                              // key for this build's merged + preprocessed
+                                              // program (null = sharing off; the default keeps
+                                              // every existing caller on the full per-TU path).
+                                              const std::string* registryKey = nullptr,
+                                              // Language gate (§2.1 (a)): per-file resolved
+                                              // languages for this lowering run (null = gate
+                                              // off, fail-open).
+                                              const std::map<std::string, aster_cn::Language>* sourceLanguages = nullptr);
 // Bilingual lowering shared registry (P2 segment 2).
 // The single definitions live in src/ir/ir.cpp; the driver
 // (src/aster.cpp) reads and writes them through these
