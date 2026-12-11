@@ -2396,17 +2396,23 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
         ck.check(name + " undefined symbols", bad.empty(), detail);
     }
     // TLS relocation model must be dlopen-safe on bionic, in the exact
-    // form a reference linker emits (GNU ld trad global-dynamic, checked
-    // against aarch64 gcc -mtls-dialect=trad + NDK libc stub):
-    //  - No initial-exec R_AARCH64_TLS_TPREL64 (1030): bionic refuses it
-    //    at dlopen ("TLS symbol \"(null)\" in dlopened ... using IE
-    //    access model", SDK 36 device failure, P5 greeting round 1).
-    //  - Every global-dynamic R_AARCH64_TLS_DTPMOD64 (1028) /
-    //    R_AARCH64_TLS_DTPREL64 (1029) descriptor relocation must
-    //    reference a defined STT_TLS dynsym entry. The STN_UNDEF form
-    //    (offset in the addend) got module id 0 written into the
-    //    descriptor on device (SDK 36, P5 greeting round 2) and
-    //    __tls_get_addr returned a small integer instead of an address.
+    // form a reference linker emits (NDK clang arm64 TLSDESC, checked
+    // against aarch64-linux-android30):
+    //  - No initial-exec R_AARCH64_TLS_TPREL64 (1030): bionic refuses
+    //    it at dlopen -- a dlopened module has no static-TLS offset
+    //    and bionic allocates no surplus (linker_relocate.cpp:
+    //    static_offset == SIZE_MAX -> "using IE access model" error;
+    //    SDK 36 device failure, P5 greeting round 1).
+    //  - No trad global-dynamic R_AARCH64_TLS_DTPMOD64 (1028) /
+    //    R_AARCH64_TLS_DTPREL64 (1029): on device __tls_get_addr
+    //    returned a small integer (0x4f) instead of an address, in
+    //    both the STN_UNDEF form (round 2) and the defined-STT_TLS
+    //    form matching GNU ld trad output (round 3), while glibc
+    //    dlopen stayed green. Whatever bionic does with the trad
+    //    descriptor, it is not the glibc behaviour, so the model is
+    //    banned here rather than re-trusted.
+    //  - Every R_AARCH64_TLSDESC (1031) descriptor relocation must
+    //    reference a defined STT_TLS dynsym entry.
     // Scan both relocation tables straight from the dynamic tags and
     // resolve symbol indices against DT_SYMTAB, per the ELF spec.
     {
@@ -2432,8 +2438,17 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
                     }
                     tprelCount++;
                 } else if (type == 1028 || type == 1029) {
-                    // DTPMOD64 / DTPREL64: symbol must be a defined
-                    // STT_TLS (type 6, shndx != SHN_UNDEF) dynsym entry.
+                    // Trad global-dynamic: banned outright (device
+                    // rounds 2-3), whatever symbol it references.
+                    gdCount++;
+                    if (badGdCount == 0) {
+                        firstBadOff = b.u64(size_t(p));
+                        firstBadSym = symIdx;
+                    }
+                    badGdCount++;
+                } else if (type == 1031) {
+                    // TLSDESC: symbol must be a defined STT_TLS
+                    // (type 6, shndx != SHN_UNDEF) dynsym entry.
                     gdCount++;
                     bool symOk = false;
                     if (symIdx != 0 && symIdx < symCount &&
@@ -2472,23 +2487,25 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
                            : badGdCount != 0
                                  ? num(badGdCount) + " of " +
                                        num(gdCount) +
-                                       " DTPMOD64/DTPREL64 relocation(s) "
-                                       "do not reference a defined STT_TLS "
+                                       " TLS descriptor relocation(s) "
+                                       "are trad global-dynamic "
+                                       "(DTPMOD64/DTPREL64) or do not "
+                                       "reference a defined STT_TLS "
                                        "symbol, first at offset " +
                                        num(firstBadOff) +
                                        " symbol index " +
                                        num(firstBadSym) +
-                                       "; bionic writes module id 0 for "
-                                       "the STN_UNDEF form and "
-                                       "__tls_get_addr returns a small "
-                                       "integer"
-                                 : "no R_AARCH64_TLS_TPREL64 "
-                                   "(initial-exec) relocations" +
+                                       "; trad GD returned a small "
+                                       "integer from __tls_get_addr on "
+                                       "the bionic device (rounds 2-3), "
+                                       "TLSDESC is the dlopen-safe model"
+                                 : "no initial-exec/trad-GD TLS "
+                                   "relocations" +
                                        (gdCount
                                             ? "; " + num(gdCount) +
-                                                  " DTPMOD64/DTPREL64 "
-                                                  "relocation(s) reference "
-                                                  "defined STT_TLS symbols"
+                                                  " TLSDESC relocation(s) "
+                                                  "reference defined "
+                                                  "STT_TLS symbols"
                                             : "") +
                                        "; dlopen-safe TLS model");
     }

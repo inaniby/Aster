@@ -854,8 +854,9 @@ static int buildSoFromSource(const std::string& src, const std::string& output,
     Parser p(src,false,dirNameOf(sourcePath),nullptr,sourcePath);p.parse();
     // v0.23.52-dev: `tls let` is a first-class global in a shared object too —
     // each thread that dlopen's the module gets its own copy out of PT_TLS,
-    // reached through a global-dynamic descriptor + __tls_get_addr call
-    // (P5 device round 1: bionic dlopen refuses initial-exec TPREL64).
+    // reached through a TLSDESC descriptor + loader resolver call
+    // (P5 device rounds 1-3: bionic dlopen refuses initial-exec
+    // TPREL64, and trad global-dynamic returned a small integer).
     // `extern tls let` still has no meaning here: there is no way to name
     // another module's thread-local through .dynsym, so it stays rejected above.
     for(const auto& g:p.globals)if(g.tls&&g.external)throw Error("an external thread-local (`extern tls let`) is not supported in a shared object: global '"+g.name+"'");

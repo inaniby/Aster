@@ -18,8 +18,7 @@ ASTER=${ASTER:-$REPO/aster}
 TD_DIR=${TD_RUNTIME_DIR:-$HOME/workspace/projects/TieDirect/src/runtime}
 # P5 device round 1: audit against the NDK sysroot stubs (API 35).
 # The renderscript intermediates libc.so this used before is an
-# incomplete stub: it lacks __tls_get_addr (bionic libc exports it
-# since API 30, LIBC_R), which the global-dynamic TLS model imports.
+# incomplete stub; the sysroot stubs are the complete reference set.
 BIONIC_DIR=${BIONIC_DIR:-$HOME/workspace/aster-tiecode-plugin/tools/ndk/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/35}
 WORK=$(mktemp -d "$REPO/build/check-p5-r8.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT

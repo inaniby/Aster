@@ -2029,10 +2029,9 @@ void writeSharedObject(const std::string& path,std::vector<uint8_t>& text,
     for(size_t i=0;i<exports.size();++i){nameOff[i]=(uint32_t)dynstr.size();dynstr+=exports[i].name;dynstr.push_back('\0');}
     // Thread-locals get defined STT_TLS .dynsym entries after the exports,
     // named as GNU ld names them (mangled only on a name collision): the
-    // GD descriptor relocations must reference the TLS symbol itself.
-    // Referencing STN_UNDEF with the offset in the addend made bionic
-    // write module id 0 into the descriptor on device (SDK 36, P5
-    // greeting round 2), and __tls_get_addr returned a small integer.
+    // TLSDESC descriptor relocation must reference the TLS symbol itself
+    // (P5 greeting rounds 1-3: initial-exec refused by bionic dlopen,
+    // trad global-dynamic returned a small integer on device).
     std::vector<uint32_t> tlsNameOff(nTls);
     {
         std::set<std::string> taken;
@@ -2090,12 +2089,12 @@ void writeSharedObject(const std::string& path,std::vector<uint8_t>& text,
     const uint64_t dynsymOff=alignUp(textEnd,8),dynsymSize=uint64_t(dynsym.size())*sizeof(Sym);
     const uint64_t dynstrOff=dynsymOff+dynsymSize,dynstrSize=dynstr.size();
     const uint64_t hashOff=alignUp(dynstrOff+dynstrSize,4),hashSize=uint64_t(hash.size())*4;
-    // P5 device round 1: + two global-dynamic descriptor relocations
-    // (DTPMOD64 + DTPOFF64) per thread-local. They go at the end of the
-    // table, never before the RELATIVE block, because DT_RELACOUNT below
-    // counts the run of RELATIVE entries the loader may skip in one go --
-    // interleaving a descriptor relocation would make that count a lie.
-    const uint64_t relaOff=alignUp(hashOff+hashSize,8),relaSize=uint64_t(nglobals+nFuncAddr+2*nTls+(hasInit?1u:0u))*sizeof(Rela);
+    // P5 device rounds 1-3: + one TLSDESC descriptor relocation per
+    // thread-local. They go at the end of the table, never before the
+    // RELATIVE block, because DT_RELACOUNT below counts the run of
+    // RELATIVE entries the loader may skip in one go -- interleaving a
+    // descriptor relocation would make that count a lie.
+    const uint64_t relaOff=alignUp(hashOff+hashSize,8),relaSize=uint64_t(nglobals+nFuncAddr+nTls+(hasInit?1u:0u))*sizeof(Rela);
     uint64_t seg0End=relaOff+relaSize;
     // v0.23.51-dev: place the three GNU version sections right after .rela.dyn, inside the
     // read-only PT_LOAD, so no existing offset or vaddr moves. .gnu.version is one 2-byte
@@ -2112,9 +2111,9 @@ void writeSharedObject(const std::string& path,std::vector<uint8_t>& text,
     // PT_GNU_RELRO can protect them without accidentally making ordinary globals read-only.
     const uint64_t relroVaddr=alignUp(dataVaddr+dataSize,pageSize);
     const uint64_t initArrVaddr=relroVaddr,initArrSize=hasInit?8:0;
-    // P5 device round 1: one 16-byte global-dynamic descriptor pair per
+    // P5 device rounds 1-3: one 16-byte TLSDESC descriptor pair per
     // thread-local, after every ordinary GOT slot, so no existing slot
-    // moves. The loader fills {module, offset}; __tls_get_addr reads it.
+    // moves. The loader fills {resolver, arg}.
     const uint64_t gotVaddr=initArrVaddr+initArrSize,gotSize=uint64_t(nglobals+nFuncAddr+2*nTls)*8;
     const uint32_t kDynEntries=15u+(hasInit?2u:0u); // nine tags + five version tags + DT_NULL (DT_INIT_ARRAY adds two)
     const uint64_t dynOff=alignUp(gotVaddr+gotSize,8),dynSize=uint64_t(kDynEntries)*sizeof(Elf64Dyn);
@@ -2136,7 +2135,7 @@ void writeSharedObject(const std::string& path,std::vector<uint8_t>& text,
     for(size_t i=0;i<exports.size();++i)dynsym[i+1].value=textVaddr+exports[i].offset;
     // .got slots and their R_AARCH64_RELATIVE relocations (addend = the global's link-time address).
     std::vector<uint8_t> got((size_t)gotSize,0);
-    std::vector<Rela> relas(nglobals+nFuncAddr+2*nTls+(hasInit?1u:0u));
+    std::vector<Rela> relas(nglobals+nFuncAddr+nTls+(hasInit?1u:0u));
     std::map<std::string,uint64_t> symbolVaddr;std::map<std::string,int> symbolKind;
     for(size_t i=0;i<nglobals;++i){
         const uint64_t v=globals[i].kind==1?dataVaddr+globals[i].offset:bssVaddr+globals[i].offset;
@@ -2160,21 +2159,19 @@ void writeSharedObject(const std::string& path,std::vector<uint8_t>& text,
         }
     }
     if(hasInit){Rela& r=relas[nglobals+nFuncAddr];r.offset=initArrVaddr;r.info=1027;r.addend=(int64_t)(textVaddr+uint64_t(initOffset));}
-    // P5 device rounds 1-2: the thread-local descriptor pairs and their
-    // DTPMOD64/DTPOFF64 relocations. Both reference the variable's defined
-    // STT_TLS dynsym entry with addend 0 -- the form GNU ld emits for
-    // trad global-dynamic (st_value carries the block offset). The
-    // offset word is also pre-filled in the file, as ld leaves it. This
-    // replaced first the initial-exec TPREL64 slot bionic dlopen refuses,
-    // then the STN_UNDEF descriptor form that got module id 0 on device.
+    // P5 device rounds 1-3: the thread-local TLSDESC descriptor pairs,
+    // one R_AARCH64_TLSDESC relocation each referencing the variable's
+    // defined STT_TLS dynsym entry with addend 0 -- the form NDK clang
+    // emits for arm64 (st_value carries the block offset). The pair is
+    // left zeroed in the file, as ld leaves it; the loader fills both
+    // words. This replaced first the initial-exec TPREL64 slot bionic
+    // dlopen refuses, then the trad global-dynamic descriptor pair
+    // whose __tls_get_addr returned a small integer on device.
     for(size_t i=0;i<nTls;++i){
         const uint64_t slot=gotVaddr+(nglobals+nFuncAddr+2*i)*8;
-        for(int k=0;k<8;++k)got[(nglobals+nFuncAddr+2*i+1)*8+k]=uint8_t(tlsGlobals[i].offset>>(k*8));
         const uint64_t tlsSymIdx=1+exports.size()+i;
-        Rela& rm=relas[nglobals+nFuncAddr+(hasInit?1u:0u)+2*i];
-        rm.offset=slot;rm.info=(tlsSymIdx<<32)|kRelTlsDtmod;rm.addend=0;
-        Rela& ro=relas[nglobals+nFuncAddr+(hasInit?1u:0u)+2*i+1];
-        ro.offset=slot+8;ro.info=(tlsSymIdx<<32)|kRelTlsDtoff;ro.addend=0;
+        Rela& rm=relas[nglobals+nFuncAddr+(hasInit?1u:0u)+i];
+        rm.offset=slot;rm.info=(tlsSymIdx<<32)|kRelTlsDesc;rm.addend=0;
         symbolVaddr[gatTlsSymbol(tlsGlobals[i].name)]=slot;symbolKind[gatTlsSymbol(tlsGlobals[i].name)]=3;
     }
     for(const auto& e:exports){symbolVaddr[e.name]=textVaddr+e.offset;symbolKind[e.name]=0;}
@@ -2568,14 +2565,13 @@ void writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     const uint32_t gnuSymOffset=1, gnuBloomShift=6;
     auto gnuHashName=[](const char* q)->uint32_t{uint32_t h=5381;for(;*q;++q)h=h*33u+(uint8_t)*q;return h;};
     // kind: 0 = export, 1 = ordinary global, 2 = thread-local (STT_TLS).
-    // A thread-local DOES get a defined STT_TLS .dynsym entry: the GD
-    // descriptor relocations must reference it. The round-1 form referenced
-    // STN_UNDEF with the offset in the addend; on device (SDK 36, P5
-    // greeting round 2) bionic wrote module id 0 into the descriptor and
-    // __tls_get_addr returned a small integer (DTV count + offset) instead
-    // of an address. GNU ld's trad-GD output (checked against aarch64
-    // gcc -mtls-dialect=trad linked with the NDK libc stub) references the
-    // TLS symbol itself with addend 0, st_value = block offset.
+    // A thread-local DOES get a defined STT_TLS .dynsym entry: the
+    // TLSDESC descriptor relocation must reference it (P5 greeting
+    // rounds 1-3: initial-exec refused by bionic dlopen, trad
+    // global-dynamic returned a small integer on device in both its
+    // STN_UNDEF and defined-symbol forms, while glibc/qemu stayed
+    // green). TLSDESC is bionic's native arm64 model, the form NDK
+    // clang emits; st_value = block offset, addend 0.
     struct GnuDef { int kind; size_t sourceIndex; uint32_t hash; uint32_t bucket; std::string name; };
     const size_t nGnuDef=nExp+nDef+nTls;
     const uint32_t gnuBucketCount=(uint32_t)std::max<size_t>(1,nGnuDef/2);
@@ -2698,11 +2694,11 @@ void writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     const uint64_t gnuHashOff=alignUp(hashOff+hashSize,8);
     const uint64_t gnuHashSize=16+8*uint64_t(gnuBloomCount)+4*uint64_t(gnuBucketCount)+4*uint64_t(gnuDefs.size());
     const uint64_t nRel=1+nDef+nFunc+(hasInit?1u:0u);  // R_AARCH64_RELATIVE entries come first
-    // P5 device round 1: + two global-dynamic descriptor relocations
-    // (DTPMOD64 + DTPOFF64) per thread-local. They go last: DT_RELACOUNT
-    // below counts the run of RELATIVE entries the loader may apply in
-    // one pass, and that only holds while nothing else is interleaved.
-    const uint64_t nRelaDyn=nRel+nIO+2*nTls;           // + one R_AARCH64_GLOB_DAT per data import
+    // P5 device rounds 1-3: + one TLSDESC descriptor relocation per
+    // thread-local. They go last: DT_RELACOUNT below counts the run of
+    // RELATIVE entries the loader may apply in one pass, and that only
+    // holds while nothing else is interleaved.
+    const uint64_t nRelaDyn=nRel+nIO+nTls;             // + one R_AARCH64_GLOB_DAT per data import
     const uint64_t relaDynOff=alignUp(gnuHashOff+gnuHashSize,8),relaDynSize=nRelaDyn*sizeof(Rela);
     const uint64_t relaPltOff=alignUp(relaDynOff+relaDynSize,8),relaPltSize=uint64_t(nIF)*sizeof(Rela);
     uint64_t seg0End=relaPltOff+relaPltSize;
@@ -2726,9 +2722,9 @@ void writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     const uint64_t relroVaddr=alignUp(dataVaddr+dataSize,pageSize);
     const uint64_t initArrVaddr=relroVaddr,initArrSize=hasInit?8:0;
     const uint64_t gotPltVaddr=initArrVaddr+initArrSize,gotPltSize=8*(3+nIF);
-    // P5 device round 1: one 16-byte global-dynamic descriptor pair per
+    // P5 device rounds 1-3: one 16-byte TLSDESC descriptor pair per
     // thread-local, after every other GOT slot, so no existing slot
-    // moves. The loader fills {module, offset}; __tls_get_addr reads it.
+    // moves. The loader fills {resolver, arg}.
     const uint64_t gotVaddr=gotPltVaddr+gotPltSize,gotSize=8*(nDef+nIO+nFunc+2*nTls);
     const uint64_t dynOff=alignUp(gotVaddr+gotSize,8);
 
@@ -2820,20 +2816,19 @@ void writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
         Rela r{};r.offset=slot;r.info=((uint64_t)dynIndex.at(spec.importObjects[i])<<32)|1025;r.addend=0;relas.push_back(r); // R_AARCH64_GLOB_DAT
         gatAddr[gatSymbol(spec.importObjects[i])]=slot;
     }
-    // P5 device rounds 1-2: the thread-local descriptor pairs, appended
-    // past every GLOB_DAT so the RELATIVE run the loader fast-paths
-    // stays unbroken. DTPMOD64/DTPOFF64 both reference the variable's
-    // defined STT_TLS dynsym entry with addend 0 (st_value is the block
-    // offset, also pre-filled into the pair's second word as GNU ld
-    // leaves it). This replaced first the initial-exec TPREL64 slot
-    // bionic dlopen refuses ("TLS symbol \"(null)\" ... using IE access
-    // model", SDK 36), then the STN_UNDEF descriptor form that got
-    // module id 0 written on device and crashed in td_jni_env.
+    // P5 device rounds 1-3: the thread-local TLSDESC descriptor pairs,
+    // appended past every GLOB_DAT so the RELATIVE run the loader
+    // fast-paths stays unbroken. One R_AARCH64_TLSDESC relocation each
+    // referencing the variable's defined STT_TLS dynsym entry with
+    // addend 0 (st_value is the block offset); the pair is left zeroed
+    // in the file, as ld leaves it. This replaced first the
+    // initial-exec TPREL64 slot bionic dlopen refuses ("TLS symbol
+    // \"(null)\" ... using IE access model", SDK 36), then the trad
+    // global-dynamic descriptor pair whose __tls_get_addr returned a
+    // small integer on device (td_jni_env / td_set_last_jni_error).
     for(size_t i=0;i<nTls;++i){
         const uint64_t slot=gotVaddr+8*(nDef+nIO+nFunc+2*i);
-        put64(got,8*(nDef+nIO+nFunc+2*i+1),tlsGlobals[i].offset);
-        Rela rm{};rm.offset=slot;rm.info=(uint64_t(tlsDynIndex[i])<<32)|kRelTlsDtmod;rm.addend=0;relas.push_back(rm);
-        Rela ro{};ro.offset=slot+8;ro.info=(uint64_t(tlsDynIndex[i])<<32)|kRelTlsDtoff;ro.addend=0;relas.push_back(ro);
+        Rela rm{};rm.offset=slot;rm.info=(uint64_t(tlsDynIndex[i])<<32)|kRelTlsDesc;rm.addend=0;relas.push_back(rm);
         gatAddr[gatTlsSymbol(tlsGlobals[i].name)]=slot;
     }
     std::vector<uint8_t> plt((size_t)pltSize,0);
