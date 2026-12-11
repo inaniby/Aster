@@ -338,6 +338,40 @@ int main() {
                   },
                   "conflicting"),
               "conflicting component.property named error");
+        // P6 batch 3: attribute fragment with the default
+        // application mount (`@附加清单(常用清单属性.申请更大内存)`
+        // in 组件/安卓_画板.t:75) lands on <application>.
+        Decl d2 = baseDecl(CarrierKind::Activity);
+        consumeRecords(
+            d2, {{"manifest:附加清单", "表层画板", "",
+                  "android:largeHeap=\"true\" [节点=application]",
+                  75, 1}});
+        std::vector<uint8_t> bytes2 = generateAxml(d2);
+        Node root2 = axml::decode(bytes2, "default attribute mount");
+        const Node* app2 = findChild(root2, "application");
+        CHECK(app2 != nullptr &&
+                  app2->attribute("android:largeHeap") == "true",
+              "default-mount attribute fragment on application");
+        // P6 batch 3: accessibility service fragment without
+        // android:exported (工具类/安卓_无障碍.t) gets
+        // exported=true (system-bound, BIND_ACCESSIBILITY_SERVICE).
+        Decl d3 = baseDecl(CarrierKind::Activity);
+        consumeRecords(
+            d3, {{"manifest:附加清单", "简易无障碍", "",
+                  "<service android:name=\".SimpleAccessibilityService\" "
+                  "android:permission=\"android.permission."
+                  "BIND_ACCESSIBILITY_SERVICE\">"
+                  "<intent-filter><action android:name=\"android."
+                  "accessibilityservice.AccessibilityService\"/>"
+                  "</intent-filter></service> [节点=application]",
+                  5, 1}});
+        std::vector<uint8_t> bytes3 = generateAxml(d3);
+        Node root3 = axml::decode(bytes3, "accessibility service");
+        const Node* app3 = findChild(root3, "application");
+        const Node* svc = app3 ? findChild(*app3, "service") : nullptr;
+        CHECK(svc != nullptr &&
+                  svc->attribute("android:exported") == "true",
+              "accessibility service exported=true filled in");
     }
 
     // --- XML fragment parsing: entities, comments, nesting -----------

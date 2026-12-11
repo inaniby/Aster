@@ -10650,6 +10650,62 @@ static int runBuildTApk(int argc,char**argv){
     if(baseDir.empty())baseDir=".";
     aster::binding::Consumption consumption=
         aster::binding::consumeRecords(bindingRecords,baseDir);
+    // P6 batch 3: @外部Java文件 extra_java sources (S4-M-5: the
+    // dex form must be jar/aar; .java sources are not compiled
+    // here). Their declared classes are known import targets only
+    // as explicit placeholders under --placeholder-externals;
+    // without it a missing extra_java class still fails closed.
+    std::set<std::string> extraJavaClasses;
+    for(const auto& record:consumption.other){
+        if(record.kind!="binding:外部Java文件")continue;
+        std::filesystem::path p(record.value);
+        if(p.is_relative())p=std::filesystem::path(baseDir)/p;
+        p=p.lexically_normal();
+        std::vector<std::filesystem::path> sources;
+        std::error_code ec;
+        if(std::filesystem::is_directory(p,ec)){
+            for(const auto& entry:std::filesystem::directory_iterator(p,ec))
+                if(entry.path().extension()==".java")
+                    sources.push_back(entry.path());
+        }else if(std::filesystem::is_regular_file(p,ec)){
+            sources.push_back(p);
+        }else{
+            throw Error("build-t-apk: @外部Java文件 not found: "+
+                        p.string()+" (from "+record.value+")");
+        }
+        for(const auto& source:sources){
+            std::ifstream in(source);
+            std::string packageName,line;
+            while(std::getline(in,line)){
+                size_t b=line.find_first_not_of(" \t\r");
+                if(b==std::string::npos)continue;
+                if(line.compare(b,8,"package ")==0){
+                    size_t semi=line.find(';',b);
+                    packageName=line.substr(b+8,semi-(b+8));
+                    size_t pb=packageName.find_first_not_of(" \t");
+                    size_t pe=packageName.find_last_not_of(" \t\r");
+                    packageName=packageName.substr(pb,pe-pb+1);
+                    break;
+                }
+            }
+            std::string className=source.stem().string();
+            extraJavaClasses.insert(packageName.empty()
+                                        ?className
+                                        :packageName+"."+className);
+        }
+    }
+    auto extraJavaPlaceholder=[&](const std::string& dotted)->bool{
+        if(!extraJavaClasses.count(dotted))return false;
+        if(!placeholder)
+            throw Error("build-t-apk: @导入Java "+dotted+
+                        " is an extra_java source class; jar/aar form "
+                        "required for dex (S4-M-5), or "
+                        "--placeholder-externals to register it as a "
+                        "placeholder");
+        std::cerr<<"aster build-t-apk: placeholder trap extra-java "
+                 <<dotted<<" (@外部Java文件 source, not in dex)\n";
+        return true;
+    };
     std::vector<aster::binding::Dependency> dependencies=consumption.dependencies;
     for(const auto& d:cliDeps)dependencies.push_back({d,"",true,{}});
     for(const auto& d:cliDepsCompileOnly)dependencies.push_back({d,"",false,{}});
@@ -10703,13 +10759,30 @@ static int runBuildTApk(int argc,char**argv){
         if(binary.size()>2&&binary.compare(binary.size()-2,2,"/*")==0){
             std::string prefix=binary.substr(0,binary.size()-1);
             bool found=false;
+            // Inner-class wildcard (android.widget.AdapterView.*):
+            // binary names join inner classes with $, not /.
+            std::string innerPrefix=prefix;
+            if(!innerPrefix.empty()&&innerPrefix.back()=='/')
+                innerPrefix.back()='$';
             for(const auto& cls:table.classes())
-                if(cls.binaryName.rfind(prefix,0)==0){found=true;break;}
+                if(cls.binaryName.rfind(prefix,0)==0||
+                   cls.binaryName.rfind(innerPrefix,0)==0){
+                    found=true;break;
+                }
+            if(!found){
+                std::string dottedPrefix=imp.substr(0,imp.size()-1);
+                for(const auto& cls:extraJavaClasses)
+                    if(cls.rfind(dottedPrefix,0)==0){
+                        extraJavaPlaceholder(cls);
+                        found=true;
+                        break;
+                    }
+            }
             if(!found)
                 throw Error("build-t-apk: @导入Java "+imp+" package not found in android.jar/dependencies");
             continue;
         }
-        if(!findBinaryClass(imp))
+        if(!findBinaryClass(imp)&&!extraJavaPlaceholder(imp))
             throw Error("build-t-apk: @导入Java "+imp+" not found in android.jar/dependencies");
     }
     if(!consumption.codeBlocks.empty())

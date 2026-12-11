@@ -25,7 +25,7 @@
 #      printed. Device result is NOT claimed here.
 #   6. Batch-2 42-file retest distribution: PASS=42 (upstream
 #      present only). Batch-3 25-file first-error distribution:
-#      PASS=24, one TD-F-201 (订阅事件 target form, registered).
+#      PASS=25 (订阅事件 target form landed in segment 4).
 # Env: ASTER (default build/aster; built under flock if missing),
 # ASTER_OLD (optional pre-segment binary for regression legs).
 set -eu
@@ -194,7 +194,10 @@ echo "== program-level lowering (42 files, one program) =="
 "$ASTER" lower-t --program --dump $PROGRAM42 > "$WORK/program.out" 2>&1 \
     || { cat "$WORK/program.out" >&2; fail "lower-t --program 42"; }
 head -1 "$WORK/program.out"
-grep -q "files=42 classes=141 structs=124 functions=2983 methods=1333 external=1340 code-placeholder-external=1283 unresolved-external=57 runtime-primitive-external=0 other-external=0 globals=727 strings=264 code-blocks=1259 events=17 layouts=0 bindings=1688 resolved-annotation-constants=31 notes=397" "$WORK/program.out" \
+# Segment 4: bare-generic default instantiation (集合<对象>)
+# and untyped-param default inference legitimately move these
+# counts (classes 141->142, external 1340->1355); see P6-LOG.
+grep -q "files=42 classes=142 structs=124 functions=3016 methods=1351 external=1355 code-placeholder-external=1298 unresolved-external=57 runtime-primitive-external=0 other-external=0 globals=727 strings=264 code-blocks=1274 events=17 layouts=0 bindings=1704 resolved-annotation-constants=31 notes=399" "$WORK/program.out" \
     || fail "program counts changed"
 members=$(grep -c "binding:code-member" "$WORK/program.out" || true)
 echo "binding:code-member records: $members"
@@ -213,7 +216,7 @@ fi
     || { cat "$WORK/elf.log" >&2; fail "program ELF build"; }
 traps=$(grep -c "placeholder trap" "$WORK/elf.log" || true)
 echo "placeholder traps registered: $traps"
-[ "$traps" -eq 1340 ] || fail "trap count $traps != 1340"
+[ "$traps" -eq 1355 ] || fail "trap count $traps != 1355"
 "$QEMU" "$WORK/program-elf" || fail "program ELF qemu"
 # shellcheck disable=SC2086
 "$ASTER" build-t --so --placeholder-externals $PROGRAM42 \
@@ -297,10 +300,10 @@ if [ -d "$LIB" ]; then
         esac
     done
     echo "batch-3 25-file distribution: PASS=$n_pass TD-F-201=$n_201 other=$n_other"
-    [ "$n_pass" -eq 24 ] || fail "batch-3 PASS count $n_pass != 24"
-    [ "$n_201" -eq 1 ] || fail "batch-3 201 count $n_201 != 1"
+    [ "$n_pass" -eq 25 ] || fail "batch-3 PASS count $n_pass != 25"
+    [ "$n_201" -eq 0 ] || fail "batch-3 201 count $n_201 != 0"
     [ "$n_other" -eq 0 ] || fail "batch-3 other count $n_other != 0"
-    pass "batch-3 distribution PASS=24 TD-F-201=1 (只测不迁)"
+    pass "batch-3 distribution PASS=25 TD-F-201=0 (第四段已迁)"
 else
     echo "SKIP: upstream library not present at $LIB"
 fi

@@ -267,8 +267,9 @@ enum class TStmtKind {
     EventBlock, // local 事件 block (statement position)
     CodeBlock,  // @code ... @end (block form)
     CodeStmt,   // code ...; (single-line form, one line, >= 1 statement)
-    SubscribeEvent, // 订阅事件() — kept distinct: lowering inserts the
-                    // subscription logic at this point (T-05)
+    SubscribeEvent, // 订阅事件() / 订阅事件 <变量> — kept distinct:
+                    // lowering inserts the subscription logic at
+                    // this point (T-05)
 };
 
 struct TStmt {
@@ -298,6 +299,11 @@ struct TStmt {
     std::string javaMarker;
     // CodeBlock / CodeStmt: raw Java source text (diagnostics).
     std::string javaRawText;
+    // SubscribeEvent: target variables of `订阅事件 <变量>`
+    // (tiecode SubscribeEventTree.vars, "要订阅事件的变量");
+    // empty for the documented `订阅事件()` form, which subscribes
+    // every handler of the current class.
+    std::vector<std::string> subscribeTargets;
 };
 
 // ---------------------------------------------------------------------------

@@ -607,6 +607,18 @@ public:
             auto stmt = std::make_shared<TStmt>();
             stmt->kind = TStmtKind::Return;
             stmt->pos = posOf(begin);
+            // 返回() is a valueless return (P6 batch 3:
+            // 组件/安卓_可视化组件.t:491), not an empty tuple.
+            if (check(TTokenKind::LParen) &&
+                peek(1).kind == TTokenKind::RParen &&
+                current().line() == begin.line()) {
+                advance();
+                advance();
+                match(TTokenKind::Semicolon);
+                stmt->pos.endLine = prev().line();
+                stmt->pos.endColumn = prev().column();
+                return stmt;
+            }
             if (!atEnd() && current().line() == begin.line() &&
                 !check(TTokenKind::Semicolon) && !isKw("结束")) {
                 stmt->expr = parseExpression();
@@ -637,8 +649,29 @@ public:
             auto stmt = std::make_shared<TStmt>();
             stmt->kind = TStmtKind::SubscribeEvent;
             stmt->pos = posOf(begin);
-            expect(TTokenKind::LParen, "(");
-            expect(TTokenKind::RParen, ")");
+            if (check(TTokenKind::LParen)) {
+                // Documented empty form 订阅事件() (结绳语法.md
+                // 订阅事件节): subscribe every handler of the
+                // current class.
+                advance();
+                expect(TTokenKind::RParen, ")");
+            } else {
+                // Target form 订阅事件 <变量> (P6 batch 3:
+                // 组件/安卓_列表框类组件.t:214/323/438, target
+                // 适配器对象). Tiecode's SubscribeEventTree.vars
+                // is "要订阅事件的变量" (headers/tiec/tree.h), so
+                // the bare identifier names the variable whose
+                // events are subscribed. Only the single-target
+                // form occurs in the library; a multi-target
+                // separator is unobserved and not invented here.
+                stmt->subscribeTargets.push_back(
+                    expectName("订阅事件目标变量").text);
+                if (check(TTokenKind::Comma))
+                    failAtCurrent(
+                        "TD-F-201",
+                        "订阅事件多目标形态在基本库中未出现，"
+                        "分隔符未定，不猜测");
+            }
             match(TTokenKind::Semicolon);
             stmt->pos.endLine = prev().line();
             stmt->pos.endColumn = prev().column();
@@ -1231,6 +1264,16 @@ public:
             auto e = std::make_shared<TExpr>();
             e->kind = TExprKind::Return;
             e->pos = posOf(begin);
+            // 返回() valueless form, as in statement position.
+            if (check(TTokenKind::LParen) &&
+                peek(1).kind == TTokenKind::RParen &&
+                current().line() == begin.line()) {
+                advance();
+                advance();
+                e->pos.endLine = prev().line();
+                e->pos.endColumn = prev().column();
+                return e;
+            }
             if (!atEnd() && current().line() == begin.line() &&
                 !check(TTokenKind::Semicolon) && !isKw("结束")) {
                 e->object = parseExpression();

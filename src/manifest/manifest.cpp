@@ -163,6 +163,15 @@ void prepareComponent(Node& node, const std::string& packageName,
     if (!target.empty())
         setAttribute(node, "android:targetActivity",
                      expandClassName(packageName, target));
+    // P6 batch 3: an accessibility service (工具类/安卓_无障碍.t
+    // fragment) is bound by the system and protected by
+    // BIND_ACCESSIBILITY_SERVICE; Android requires exported=true
+    // for it, so the platform rule fills it in when omitted.
+    if (node.name == "service" &&
+        node.attribute("android:permission") ==
+            "android.permission.BIND_ACCESSIBILITY_SERVICE" &&
+        !hasAttribute(node, "android:exported"))
+        setAttribute(node, "android:exported", "true");
     if (hasIntentFilter(node) && !hasAttribute(node, "android:exported"))
         throw Error(where + ": <" + node.name + " android:name=\"" +
                     node.attribute("android:name") +
@@ -239,6 +248,15 @@ void consumeRecords(Decl& decl, const std::vector<Record>& records) {
         } else if (r.kind == "manifest:附加清单") {
             auto [content, mount] = splitFragmentValue(value, where);
             checkMount(mount, where);
+            // P6 batch 3: an attribute fragment with the default
+            // application mount (`@附加清单(常用清单属性.申请更大内存)`
+            // in 组件/安卓_画板.t:75, resolving to
+            // `android:largeHeap="true"`) sets attributes on
+            // <application>; the docs allow 片段或属性 with the
+            // node omitted. Element fragments keep the mount.
+            if ((mount == "application" || mount == "default") &&
+                !trim(content).empty() && trim(content)[0] != '<')
+                mount = "application.property";
             // Parse now so a malformed fragment fails at the record,
             // not later during generation.
             try {
