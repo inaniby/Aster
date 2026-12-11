@@ -19,6 +19,10 @@ struct Node {
     // Attribute name as written: "android:name", "package", ...
     std::vector<std::pair<std::string, std::string>> attributes;
     std::vector<Node> children;
+    // Character data directly under this element ("" when only
+    // whitespace / none). Manifest elements rarely carry text, but
+    // the XML/AXML round trip keeps it instead of dropping it.
+    std::string text;
     std::string attribute(const std::string& name) const {
         for (const auto& kv : attributes)
             if (kv.first == name) return kv.second;
@@ -35,6 +39,13 @@ struct Fragment {
 
 struct Decl {
     std::string packageName, label, versionName = "1.0", soName;
+    // Application icon/theme (resource references such as
+    // "@mipmap/ic_launcher" or "@android:style/Theme.Material", or
+    // numeric "@0x........" references from a binary AAR manifest),
+    // the main activity's theme (@窗口主题), and the Application
+    // subclass name (@全局应用 / android:name on <application>).
+    // Empty means "not declared".
+    std::string icon, theme, windowTheme, applicationName;
     int versionCode = 1, minSdk = 26, targetSdk = 35;
     CarrierKind carrierKind = CarrierKind::Activity;
     bool hasCode = true;       // a classes.dex is packaged
@@ -71,6 +82,12 @@ struct AarManifest {
     std::vector<Node> components;
     std::vector<Node> queries;
     std::vector<std::string> usesFeatures;
+    // Non-component <application> children (meta-data, uses-library,
+    // property, ...), carried into the merge as fragments, and
+    // unrecognised top-level children, which the merge rejects by
+    // name instead of dropping.
+    std::vector<Node> applicationChildren;
+    std::vector<Node> manifestChildren;
 };
 
 // Parse an AAR AndroidManifest.xml (binary AXML or text XML).
@@ -86,7 +103,11 @@ void mergeAarManifests(Decl& decl, const std::vector<AarManifest>& aars);
 // Generate binary AndroidManifest.xml (AXML) for the declaration.
 // The main activity follows the carrier: 安卓窗口/安卓原生窗口 both
 // declare <package>.TieDirectActivity when hasCode, with
-// android.app.lib_name only on the native carrier.
+// android.app.lib_name only on the native carrier. A duplicate
+// component declaration (same tag and resolved android:name as the
+// main activity or an earlier component) is an error, as is an
+// android: attribute with no entry in the resource-id table:
+// emitting it with id 0 would make Android silently ignore it.
 std::vector<uint8_t> generateAxml(const Decl& decl);
 
 // Static receivers declared through fragments (application mount),
