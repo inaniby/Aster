@@ -1,4 +1,4 @@
-#include "cn_lexer.hpp"
+#include "lexer/cn_lexer.hpp"
 #include "cn_diagnostics.hpp"
 
 #include <fstream>

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "cn_lexer.hpp"
+#include "lexer/cn_lexer.hpp"
 
 #include <string>
 

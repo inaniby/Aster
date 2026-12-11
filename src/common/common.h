@@ -10,7 +10,7 @@
 #include <vector>
 
 #include "cn_diagnostics.hpp"
-#include "cn_lexer.hpp"
+#include "lexer/cn_lexer.hpp"
 
 namespace aster {
 
