@@ -1,0 +1,2333 @@
+// P4 independent verifier implementation.
+//
+// Independence rule: this file reads final APK / DEX / AXML / ELF bytes
+// and checks them against the format specifications (ZIP APPNOTE, DEX
+// file format, Android binary XML, ELF64, APK signing scheme v2/v3).
+// It includes no header from backend-dex, binding, manifest or
+// packaging, and every table below (DEX opcode formats, Android
+// attribute resource IDs, chunk types, signing-block IDs) is spelled
+// out here from the specifications, never shared with an emitter, so a
+// wrong assumption on the producing side cannot pass both sides.
+#include "apk_dex_verify.h"
+
+#include <algorithm>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <set>
+#include <utility>
+
+namespace aster::verify {
+namespace {
+
+// ------------------------------------------------------------------
+// Report plumbing: one PASS/FAIL line per check; any FAIL flips ok.
+// ------------------------------------------------------------------
+struct Checker {
+    Report rep;
+    Checker() { rep.ok = true; }
+    void pass(const std::string& name, const std::string& detail = "") {
+        rep.lines.push_back("PASS " + name +
+                            (detail.empty() ? "" : ": " + detail));
+    }
+    void fail(const std::string& name, const std::string& detail) {
+        rep.ok = false;
+        rep.lines.push_back("FAIL " + name + ": " + detail);
+    }
+    void check(const std::string& name, bool cond,
+               const std::string& detail = "") {
+        if (cond) pass(name, detail);
+        else fail(name, detail.empty() ? "check failed" : detail);
+    }
+};
+
+std::string num(uint64_t v) { return std::to_string(v); }
+std::string hex32(uint32_t v) {
+    const char* d = "0123456789abcdef";
+    std::string s = "0x";
+    for (int i = 28; i >= 0; i -= 4) s += d[(v >> i) & 0xf];
+    return s;
+}
+
+// Bounds-checked little-endian reads over a byte buffer.
+struct Bytes {
+    const uint8_t* p = nullptr;
+    size_t n = 0;
+    bool ok(size_t off, size_t len) const {
+        return off <= n && len <= n - off;
+    }
+    uint8_t u8(size_t off) const { return ok(off, 1) ? p[off] : 0; }
+    uint16_t u16(size_t off) const {
+        return ok(off, 2) ? uint16_t(p[off] | (p[off + 1] << 8)) : 0;
+    }
+    uint32_t u32(size_t off) const {
+        return ok(off, 4) ? uint32_t(p[off]) | (uint32_t(p[off + 1]) << 8) |
+                                (uint32_t(p[off + 2]) << 16) |
+                                (uint32_t(p[off + 3]) << 24)
+                          : 0;
+    }
+    uint64_t u64(size_t off) const {
+        return uint64_t(u32(off)) | (uint64_t(u32(off + 4)) << 32);
+    }
+    std::string str(size_t off, size_t len) const {
+        if (!ok(off, len)) return "";
+        return std::string(reinterpret_cast<const char*>(p + off), len);
+    }
+    bool tag(size_t off, const char* t, size_t len) const {
+        return ok(off, len) && std::memcmp(p + off, t, len) == 0;
+    }
+};
+
+// ------------------------------------------------------------------
+// Checksums / hashes, written from their specifications.
+// ------------------------------------------------------------------
+uint32_t crc32(const uint8_t* p, size_t n) {
+    static uint32_t table[256];
+    static bool built = false;
+    if (!built) {
+        for (uint32_t i = 0; i < 256; i++) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; k++)
+                c = (c & 1) ? (0xedb88320u ^ (c >> 1)) : (c >> 1);
+            table[i] = c;
+        }
+        built = true;
+    }
+    uint32_t c = 0xffffffffu;
+    for (size_t i = 0; i < n; i++) c = table[(c ^ p[i]) & 0xff] ^ (c >> 8);
+    return c ^ 0xffffffffu;
+}
+
+uint32_t adler32(const uint8_t* p, size_t n) {
+    uint32_t a = 1, b = 0;
+    for (size_t i = 0; i < n; i++) {
+        a = (a + p[i]) % 65521;
+        b = (b + a) % 65521;
+    }
+    return (b << 16) | a;
+}
+
+// SHA-1 (FIPS 180-1), needed for the DEX header signature field.
+struct Sha1 {
+    uint32_t h[5] = {0x67452301u, 0xefcdab89u, 0x98badcfeu, 0x10325476u,
+                     0xc3d2e1f0u};
+    uint64_t total = 0;
+    uint8_t buf[64];
+    size_t buflen = 0;
+    static uint32_t rol(uint32_t v, int s) { return (v << s) | (v >> (32 - s)); }
+    void block(const uint8_t* p) {
+        uint32_t w[80];
+        for (int i = 0; i < 16; i++)
+            w[i] = (uint32_t(p[4 * i]) << 24) | (uint32_t(p[4 * i + 1]) << 16) |
+                   (uint32_t(p[4 * i + 2]) << 8) | uint32_t(p[4 * i + 3]);
+        for (int i = 16; i < 80; i++)
+            w[i] = rol(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+        for (int i = 0; i < 80; i++) {
+            uint32_t f, k;
+            if (i < 20)      { f = (b & c) | (~b & d);          k = 0x5a827999u; }
+            else if (i < 40) { f = b ^ c ^ d;                   k = 0x6ed9eba1u; }
+            else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8f1bbcdcu; }
+            else             { f = b ^ c ^ d;                   k = 0xca62c1d6u; }
+            uint32_t t = rol(a, 5) + f + e + k + w[i];
+            e = d; d = c; c = rol(b, 30); b = a; a = t;
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e;
+    }
+    void update(const uint8_t* p, size_t n) {
+        total += n;
+        while (n) {
+            size_t take = std::min(n, 64 - buflen);
+            std::memcpy(buf + buflen, p, take);
+            buflen += take; p += take; n -= take;
+            if (buflen == 64) { block(buf); buflen = 0; }
+        }
+    }
+    void finish(uint8_t out[20]) {
+        uint64_t bits = total * 8;
+        uint8_t pad = 0x80;
+        update(&pad, 1);
+        uint8_t zero = 0;
+        while (buflen != 56) update(&zero, 1);
+        uint8_t lenb[8];
+        for (int i = 0; i < 8; i++) lenb[i] = uint8_t(bits >> (56 - 8 * i));
+        // Feed length without disturbing the bit count bookkeeping.
+        for (int i = 0; i < 8; i++) {
+            buf[buflen++] = lenb[i];
+            if (buflen == 64) { block(buf); buflen = 0; }
+        }
+        for (int i = 0; i < 5; i++)
+            for (int j = 0; j < 4; j++)
+                out[4 * i + j] = uint8_t(h[i] >> (24 - 8 * j));
+    }
+};
+
+// ------------------------------------------------------------------
+// DEFLATE (RFC 1951) inflate, for CRC recomputation of deflated ZIP
+// entries. Returns false on any malformed stream.
+// ------------------------------------------------------------------
+struct BitReader {
+    const uint8_t* p;
+    size_t n, pos = 0;
+    uint32_t bitbuf = 0;
+    int bitcnt = 0;
+    bool bits(int count, uint32_t& out) {
+        while (bitcnt < count) {
+            if (pos >= n) return false;
+            bitbuf |= uint32_t(p[pos++]) << bitcnt;
+            bitcnt += 8;
+        }
+        out = bitbuf & ((count == 32) ? 0xffffffffu : ((1u << count) - 1));
+        bitbuf >>= count;
+        bitcnt -= count;
+        return true;
+    }
+};
+
+struct Huffman {
+    // Canonical Huffman: counts per code length + symbols in code order.
+    uint16_t count[16] = {};
+    std::vector<uint16_t> symbols;
+    bool build(const uint8_t* lengths, size_t n) {
+        std::memset(count, 0, sizeof(count));
+        for (size_t i = 0; i < n; i++) {
+            if (lengths[i] > 15) return false;
+            count[lengths[i]]++;
+        }
+        if (count[0] == n) return false;  // no codes at all
+        // Over-subscription check (Kraft), allowing a single 1-bit code.
+        int left = 1;
+        for (int len = 1; len <= 15; len++) {
+            left <<= 1;
+            left -= count[len];
+            if (left < 0) return false;
+        }
+        uint16_t offs[16] = {};
+        for (int len = 1; len < 15; len++)
+            offs[len + 1] = offs[len] + count[len];
+        symbols.assign(n - count[0], 0);
+        for (size_t i = 0; i < n; i++)
+            if (lengths[i]) symbols[offs[lengths[i]]++] = uint16_t(i);
+        return true;
+    }
+    bool decode(BitReader& br, int& sym) const {
+        int code = 0, first = 0, index = 0;
+        for (int len = 1; len <= 15; len++) {
+            uint32_t bit;
+            if (!br.bits(1, bit)) return false;
+            code |= int(bit);
+            int cnt = count[len];
+            if (code - first < cnt) {
+                sym = symbols[index + (code - first)];
+                return true;
+            }
+            index += cnt;
+            first = (first + cnt) << 1;
+            code <<= 1;
+        }
+        return false;
+    }
+};
+
+bool inflate(const uint8_t* p, size_t n, std::vector<uint8_t>& out) {
+    static const uint16_t lenBase[29] = {
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+        35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
+    static const uint8_t lenExtra[29] = {
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+        3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
+    static const uint16_t distBase[30] = {
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+        257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145,
+        8193, 12289, 16385, 24577};
+    static const uint8_t distExtra[30] = {
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+        7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
+    BitReader br{p, n};
+    for (;;) {
+        uint32_t bfinal, btype;
+        if (!br.bits(1, bfinal) || !br.bits(2, btype)) return false;
+        if (btype == 0) {
+            br.bitbuf = 0; br.bitcnt = 0;  // align to byte boundary
+            if (br.pos + 4 > n) return false;
+            uint32_t len = p[br.pos] | (p[br.pos + 1] << 8);
+            uint32_t nlen = p[br.pos + 2] | (p[br.pos + 3] << 8);
+            br.pos += 4;
+            if ((len ^ 0xffff) != nlen || br.pos + len > n) return false;
+            out.insert(out.end(), p + br.pos, p + br.pos + len);
+            br.pos += len;
+        } else {
+            Huffman lit, dist;
+            if (btype == 1) {
+                uint8_t ll[288], dl[32];
+                for (int i = 0; i < 288; i++)
+                    ll[i] = uint8_t(i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8);
+                for (int i = 0; i < 32; i++) dl[i] = 5;
+                if (!lit.build(ll, 288) || !dist.build(dl, 32)) return false;
+            } else if (btype == 2) {
+                uint32_t hlit, hdist, hclen;
+                if (!br.bits(5, hlit) || !br.bits(5, hdist) ||
+                    !br.bits(4, hclen))
+                    return false;
+                hlit += 257; hdist += 1; hclen += 4;
+                if (hlit > 288 || hdist > 32) return false;
+                static const uint8_t order[19] = {16, 17, 18, 0, 8, 7, 9, 6,
+                                                  10, 5, 11, 4, 12, 3, 13,
+                                                  2, 14, 1, 15};
+                uint8_t cl[19] = {};
+                for (uint32_t i = 0; i < hclen; i++) {
+                    uint32_t v;
+                    if (!br.bits(3, v)) return false;
+                    cl[order[i]] = uint8_t(v);
+                }
+                Huffman ch;
+                if (!ch.build(cl, 19)) return false;
+                uint8_t lengths[288 + 32] = {};
+                size_t total = hlit + hdist, i = 0;
+                while (i < total) {
+                    int sym;
+                    if (!ch.decode(br, sym)) return false;
+                    if (sym < 16) {
+                        lengths[i++] = uint8_t(sym);
+                    } else if (sym == 16) {
+                        if (i == 0) return false;
+                        uint32_t rep;
+                        if (!br.bits(2, rep)) return false;
+                        rep += 3;
+                        if (i + rep > total) return false;
+                        while (rep--) { lengths[i] = lengths[i - 1]; i++; }
+                    } else {
+                        uint32_t rep;
+                        if (!br.bits(sym == 17 ? 3 : 7, rep)) return false;
+                        rep += (sym == 17 ? 3 : 11);
+                        if (i + rep > total) return false;
+                        i += rep;  // lengths already zero
+                    }
+                }
+                if (!lit.build(lengths, hlit) ||
+                    !dist.build(lengths + hlit, hdist))
+                    return false;
+            } else {
+                return false;  // reserved block type
+            }
+            for (;;) {
+                int sym;
+                if (!lit.decode(br, sym)) return false;
+                if (sym < 256) {
+                    out.push_back(uint8_t(sym));
+                } else if (sym == 256) {
+                    break;
+                } else {
+                    if (sym > 285) return false;
+                    uint32_t extra, length = lenBase[sym - 257];
+                    if (lenExtra[sym - 257]) {
+                        if (!br.bits(lenExtra[sym - 257], extra)) return false;
+                        length += extra;
+                    }
+                    int dsym;
+                    if (!dist.decode(br, dsym) || dsym > 29) return false;
+                    uint32_t distance = distBase[dsym];
+                    if (distExtra[dsym]) {
+                        if (!br.bits(distExtra[dsym], extra)) return false;
+                        distance += extra;
+                    }
+                    if (distance > out.size()) return false;
+                    size_t from = out.size() - distance;
+                    for (uint32_t k = 0; k < length; k++)
+                        out.push_back(out[from + k]);
+                }
+            }
+        }
+        if (bfinal) return true;
+    }
+}
+
+// LEB128 readers over a Bytes buffer; pos advances on success.
+bool uleb128(const Bytes& b, size_t& pos, uint32_t& out) {
+    uint64_t result = 0;
+    for (int i = 0; i < 5; i++) {
+        if (pos >= b.n) return false;
+        uint8_t byte = b.p[pos++];
+        result |= uint64_t(byte & 0x7f) << (7 * i);
+        if (!(byte & 0x80)) {
+            if (result > 0xffffffffull) return false;
+            out = uint32_t(result);
+            return true;
+        }
+    }
+    return false;  // overlong encoding
+}
+bool sleb128(const Bytes& b, size_t& pos, int32_t& out) {
+    int64_t result = 0;
+    int shift = 0;
+    for (int i = 0; i < 5; i++) {
+        if (pos >= b.n) return false;
+        uint8_t byte = b.p[pos++];
+        result |= int64_t(byte & 0x7f) << shift;
+        shift += 7;
+        if (!(byte & 0x80)) {
+            if (shift < 64 && (byte & 0x40)) result |= -(int64_t(1) << shift);
+            out = int32_t(result);
+            return true;
+        }
+    }
+    return false;
+}
+
+// ------------------------------------------------------------------
+// DEX verification, from the DEX file format specification.
+// ------------------------------------------------------------------
+
+// Instruction formats (Dalvik bytecode). Lengths are in 16-bit units.
+enum Fmt : uint8_t {
+    kUnused, k10x, k12x, k11n, k11x, k10t, k20t, k22x, k21t, k21s, k21h,
+    k21c, k23x, k22b, k22t, k22s, k22c, k30t, k32x, k31i, k31t, k31c,
+    k35c, k3rc, k45cc, k4rcc, k51l
+};
+enum Ref : uint8_t {
+    kRefNone, kRefString, kRefType, kRefField, kRefMethod, kRefProto,
+    kRefCallSite, kRefMethodHandle, kRefBranch, kRefPayload
+};
+struct OpInfo { Fmt fmt; Ref ref; };
+
+int fmtLength(Fmt f) {
+    switch (f) {
+        case k10x: case k12x: case k11n: case k11x: case k10t: return 1;
+        case k20t: case k22x: case k21t: case k21s: case k21h: case k21c:
+        case k23x: case k22b: case k22t: case k22s: case k22c: return 2;
+        case k30t: case k32x: case k31i: case k31t: case k31c: case k35c:
+        case k3rc: return 3;
+        case k45cc: case k4rcc: return 4;
+        case k51l: return 5;
+        default: return 0;
+    }
+}
+
+// Opcode table spelled out from the Dalvik opcode map. Opcodes absent
+// here (0x3e-0x43, 0x73, 0x79, 0x7a, 0xe3-0xf9) are unused/reserved
+// and must not appear in an instruction stream.
+const OpInfo* opcodeTable() {
+    static OpInfo t[256];
+    static bool built = false;
+    if (built) return t;
+    built = true;
+    for (auto& e : t) e = {kUnused, kRefNone};
+    auto set = [&](int op, Fmt f, Ref r = kRefNone) { t[op] = {f, r}; };
+    auto range = [&](int lo, int hi, Fmt f, Ref r = kRefNone) {
+        for (int op = lo; op <= hi; op++) t[op] = {f, r};
+    };
+    set(0x00, k10x);                                   // nop
+    range(0x01, 0x03, k12x);                           // move{,/from16,/16} fixed below
+    set(0x02, k22x); set(0x03, k32x);
+    range(0x04, 0x06, k12x); set(0x05, k22x); set(0x06, k32x);  // move-wide*
+    range(0x07, 0x09, k12x); set(0x08, k22x); set(0x09, k32x);  // move-object*
+    range(0x0a, 0x0d, k11x);                           // move-result*, move-exception
+    set(0x0e, k10x);                                   // return-void
+    range(0x0f, 0x11, k11x);                           // return{,-wide,-object}
+    set(0x12, k11n);                                   // const/4
+    set(0x13, k21s); set(0x14, k31i); set(0x15, k21h); // const/16, const, const/high16
+    set(0x16, k21s); set(0x17, k31i); set(0x18, k51l); set(0x19, k21h);
+    set(0x1a, k21c, kRefString);                       // const-string
+    set(0x1b, k31c, kRefString);                       // const-string/jumbo
+    set(0x1c, k21c, kRefType);                         // const-class
+    set(0x1d, k11x); set(0x1e, k11x);                  // monitor-enter/exit
+    set(0x1f, k21c, kRefType);                         // check-cast
+    set(0x20, k22c, kRefType);                         // instance-of
+    set(0x21, k12x);                                   // array-length
+    set(0x22, k21c, kRefType);                         // new-instance
+    set(0x23, k22c, kRefType);                         // new-array
+    set(0x24, k35c, kRefType);                         // filled-new-array
+    set(0x25, k3rc, kRefType);                         // filled-new-array/range
+    set(0x26, k31t, kRefPayload);                      // fill-array-data
+    set(0x27, k11x);                                   // throw
+    set(0x28, k10t, kRefBranch);                       // goto
+    set(0x29, k20t, kRefBranch);                       // goto/16
+    set(0x2a, k30t, kRefBranch);                       // goto/32
+    set(0x2b, k31t, kRefPayload);                      // packed-switch
+    set(0x2c, k31t, kRefPayload);                      // sparse-switch
+    range(0x2d, 0x31, k23x);                           // cmp*
+    range(0x32, 0x37, k22t, kRefBranch);               // if-eq..if-le
+    range(0x38, 0x3d, k21t, kRefBranch);               // if-eqz..if-lez
+    range(0x44, 0x51, k23x);                           // aget*/aput*
+    range(0x52, 0x6d, k22c, kRefField);                // iget*/iput*/sget*/sput*
+    range(0x6e, 0x72, k35c, kRefMethod);               // invoke-{virtual,super,direct,static,interface}
+    range(0x74, 0x78, k3rc, kRefMethod);               // invoke-*/range
+    range(0x7b, 0x8f, k12x);                           // neg*/not*/conversions
+    range(0x90, 0xaf, k23x);                           // binop
+    range(0xb0, 0xcf, k12x);                           // binop/2addr
+    range(0xd0, 0xd7, k22s);                           // binop/lit16
+    range(0xd8, 0xe2, k22b);                           // binop/lit8
+    set(0xfa, k45cc, kRefMethod);                      // invoke-polymorphic
+    set(0xfb, k4rcc, kRefMethod);                      // invoke-polymorphic/range
+    set(0xfc, k35c, kRefCallSite);                     // invoke-custom
+    set(0xfd, k3rc, kRefCallSite);                     // invoke-custom/range
+    set(0xfe, k21c, kRefMethodHandle);                 // const-method-handle
+    set(0xff, k21c, kRefProto);                        // const-method-type
+    return t;
+}
+
+constexpr uint32_t kNoIndex = 0xffffffffu;
+
+struct DexInfo {
+    Bytes b;
+    uint32_t stringCount = 0, typeCount = 0, protoCount = 0,
+             fieldCount = 0, methodCount = 0, classCount = 0;
+    uint32_t stringOff = 0, typeOff = 0, protoOff = 0, fieldOff = 0,
+             methodOff = 0, classOff = 0;
+    std::vector<std::u16string> strings;   // decoded, UTF-16 code units
+    std::vector<uint32_t> typeDesc;        // descriptor string index
+    std::vector<uint32_t> protoReturn;     // return type index
+    std::vector<std::vector<uint16_t>> protoParams;
+    std::vector<std::string> classNames;   // binary names of defined classes
+    bool headerOk = false;
+};
+
+std::string utf8Of(const std::u16string& s) {
+    std::string out;
+    for (size_t i = 0; i < s.size(); i++) {
+        uint32_t cp = s[i];
+        if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < s.size() &&
+            s[i + 1] >= 0xdc00 && s[i + 1] <= 0xdfff) {
+            cp = 0x10000 + ((cp - 0xd800) << 10) + (s[i + 1] - 0xdc00);
+            i++;
+        }
+        if (cp < 0x80) out += char(cp);
+        else if (cp < 0x800) {
+            out += char(0xc0 | (cp >> 6));
+            out += char(0x80 | (cp & 0x3f));
+        } else if (cp < 0x10000) {
+            out += char(0xe0 | (cp >> 12));
+            out += char(0x80 | ((cp >> 6) & 0x3f));
+            out += char(0x80 | (cp & 0x3f));
+        } else {
+            out += char(0xf0 | (cp >> 18));
+            out += char(0x80 | ((cp >> 12) & 0x3f));
+            out += char(0x80 | ((cp >> 6) & 0x3f));
+            out += char(0x80 | (cp & 0x3f));
+        }
+    }
+    return out;
+}
+
+// Decode one MUTF-8 string_data item at off. Validates the encoding:
+// U+0000 as 0xc0 0x80, no 4-byte forms (supplementary characters use
+// surrogate pairs), no other overlong forms, 0x00 terminator, and the
+// decoded UTF-16 length must equal the declared utf16_size.
+bool decodeMutf8(const Bytes& b, size_t off, std::u16string& out,
+                 std::string& err) {
+    size_t pos = off;
+    uint32_t declared = 0;
+    if (!uleb128(b, pos, declared)) { err = "bad utf16_size uleb128"; return false; }
+    out.clear();
+    for (;;) {
+        if (pos >= b.n) { err = "unterminated string_data"; return false; }
+        uint8_t c = b.p[pos];
+        if (c == 0x00) { pos++; break; }
+        if (c < 0x80) {
+            out += char16_t(c);
+            pos += 1;
+        } else if ((c & 0xe0) == 0xc0) {
+            if (pos + 1 >= b.n || (b.p[pos + 1] & 0xc0) != 0x80) {
+                err = "bad 2-byte MUTF-8 sequence"; return false;
+            }
+            uint32_t v = ((c & 0x1f) << 6) | (b.p[pos + 1] & 0x3f);
+            if (v != 0 && v < 0x80) { err = "overlong MUTF-8"; return false; }
+            out += char16_t(v);
+            pos += 2;
+        } else if ((c & 0xf0) == 0xe0) {
+            if (pos + 2 >= b.n || (b.p[pos + 1] & 0xc0) != 0x80 ||
+                (b.p[pos + 2] & 0xc0) != 0x80) {
+                err = "bad 3-byte MUTF-8 sequence"; return false;
+            }
+            uint32_t v = ((c & 0x0f) << 12) | ((b.p[pos + 1] & 0x3f) << 6) |
+                         (b.p[pos + 2] & 0x3f);
+            if (v < 0x800) { err = "overlong MUTF-8"; return false; }
+            out += char16_t(v);
+            pos += 3;
+        } else {
+            err = "4-byte form is not MUTF-8";
+            return false;
+        }
+    }
+    if (out.size() != declared) {
+        err = "utf16_size " + num(declared) + " != decoded " +
+              num(out.size());
+        return false;
+    }
+    return true;
+}
+
+// type_list at off: u32 size + u16 entries, 4-byte aligned.
+bool readTypeList(const DexInfo& d, uint32_t off,
+                  std::vector<uint16_t>& out, std::string& err) {
+    out.clear();
+    if (off == 0) return true;
+    if (off % 4 != 0) { err = "type_list offset not 4-aligned"; return false; }
+    if (!d.b.ok(off, 4)) { err = "type_list offset out of bounds"; return false; }
+    uint32_t size = d.b.u32(off);
+    if (!d.b.ok(off + 4, size_t(size) * 2)) {
+        err = "type_list overruns file"; return false;
+    }
+    for (uint32_t i = 0; i < size; i++) {
+        uint16_t idx = d.b.u16(off + 4 + 2 * i);
+        if (idx >= d.typeCount) {
+            err = "type_list index " + num(idx) + " >= type count";
+            return false;
+        }
+        out.push_back(idx);
+    }
+    return true;
+}
+
+// Skip one encoded_value (annotations / static values), validating
+// index payloads. Depth-limited against hostile nesting.
+bool skipEncodedValue(const DexInfo& d, size_t& pos, int depth,
+                      std::string& err) {
+    if (depth > 16) { err = "encoded_value nesting too deep"; return false; }
+    if (pos >= d.b.n) { err = "encoded_value out of bounds"; return false; }
+    uint8_t header = d.b.p[pos++];
+    uint8_t type = header & 0x1f;
+    uint8_t arg = header >> 5;
+    auto readUint = [&](uint32_t& v) {
+        v = 0;
+        for (int i = 0; i <= arg; i++) {
+            if (pos >= d.b.n) return false;
+            v |= uint32_t(d.b.p[pos++]) << (8 * i);
+        }
+        return true;
+    };
+    uint32_t v = 0;
+    switch (type) {
+        case 0x00:  // byte
+            if (arg != 0 || pos >= d.b.n) { err = "bad encoded byte"; return false; }
+            pos += 1; return true;
+        case 0x02: case 0x03: case 0x04: case 0x06:  // short/char/int/long
+        case 0x10: case 0x11:                        // float/double
+            if (!readUint(v)) { err = "encoded number overruns"; return false; }
+            return true;
+        case 0x15:  // method_type -> proto index
+            if (!readUint(v) || v >= d.protoCount) { err = "encoded method_type index out of range"; return false; }
+            return true;
+        case 0x16:  // method_handle: no table size in header; bounds only
+            if (!readUint(v)) { err = "encoded method_handle overruns"; return false; }
+            return true;
+        case 0x17:  // string
+            if (!readUint(v) || v >= d.stringCount) { err = "encoded string index out of range"; return false; }
+            return true;
+        case 0x18:  // type
+            if (!readUint(v) || v >= d.typeCount) { err = "encoded type index out of range"; return false; }
+            return true;
+        case 0x19: case 0x1b:  // field / enum
+            if (!readUint(v) || v >= d.fieldCount) { err = "encoded field index out of range"; return false; }
+            return true;
+        case 0x1a:  // method
+            if (!readUint(v) || v >= d.methodCount) { err = "encoded method index out of range"; return false; }
+            return true;
+        case 0x1c: {  // array
+            if (arg != 0) { err = "encoded array arg must be 0"; return false; }
+            uint32_t size;
+            if (!uleb128(d.b, pos, size)) { err = "bad encoded array size"; return false; }
+            for (uint32_t i = 0; i < size; i++)
+                if (!skipEncodedValue(d, pos, depth + 1, err)) return false;
+            return true;
+        }
+        case 0x1d: {  // annotation
+            if (arg != 0) { err = "encoded annotation arg must be 0"; return false; }
+            uint32_t typeIdx, size;
+            if (!uleb128(d.b, pos, typeIdx) || typeIdx >= d.typeCount) {
+                err = "encoded annotation type index out of range"; return false;
+            }
+            if (!uleb128(d.b, pos, size)) { err = "bad annotation size"; return false; }
+            for (uint32_t i = 0; i < size; i++) {
+                uint32_t nameIdx;
+                if (!uleb128(d.b, pos, nameIdx) || nameIdx >= d.stringCount) {
+                    err = "annotation element name index out of range";
+                    return false;
+                }
+                if (!skipEncodedValue(d, pos, depth + 1, err)) return false;
+            }
+            return true;
+        }
+        case 0x1e:  // null
+            if (arg != 0) { err = "encoded null arg must be 0"; return false; }
+            return true;
+        case 0x1f:  // boolean, value in arg
+            if (arg > 1) { err = "encoded boolean arg > 1"; return false; }
+            return true;
+        default:
+            err = "unknown encoded_value type " + hex32(type);
+            return false;
+    }
+}
+
+bool checkEncodedArray(const DexInfo& d, uint32_t off, std::string& err) {
+    size_t pos = off;
+    uint32_t size;
+    if (!uleb128(d.b, pos, size)) { err = "bad encoded_array size"; return false; }
+    for (uint32_t i = 0; i < size; i++)
+        if (!skipEncodedValue(d, pos, 0, err)) return false;
+    return true;
+}
+
+// annotation_item / annotation_set_item bounds walk.
+bool checkAnnotationSet(const DexInfo& d, uint32_t off, std::string& err) {
+    if (off == 0) return true;
+    if (off % 4 != 0 || !d.b.ok(off, 4)) {
+        err = "annotation_set offset out of bounds"; return false;
+    }
+    uint32_t size = d.b.u32(off);
+    if (!d.b.ok(off + 4, size_t(size) * 4)) {
+        err = "annotation_set overruns file"; return false;
+    }
+    for (uint32_t i = 0; i < size; i++) {
+        uint32_t itemOff = d.b.u32(off + 4 + 4 * i);
+        if (!d.b.ok(itemOff, 1)) {
+            err = "annotation_item offset out of bounds"; return false;
+        }
+        size_t pos = itemOff + 1;  // visibility byte
+        // encoded_annotation: type_idx, size, (name_idx, value)*
+        uint32_t typeIdx, count;
+        if (!uleb128(d.b, pos, typeIdx) || typeIdx >= d.typeCount) {
+            err = "annotation type index out of range"; return false;
+        }
+        if (!uleb128(d.b, pos, count)) { err = "bad annotation size"; return false; }
+        for (uint32_t k = 0; k < count; k++) {
+            uint32_t nameIdx;
+            if (!uleb128(d.b, pos, nameIdx) || nameIdx >= d.stringCount) {
+                err = "annotation element name index out of range";
+                return false;
+            }
+            if (!skipEncodedValue(d, pos, 0, err)) return false;
+        }
+    }
+    return true;
+}
+
+bool checkAnnotationsDirectory(const DexInfo& d, uint32_t off,
+                               std::string& err) {
+    if (off == 0) return true;
+    if (off % 4 != 0 || !d.b.ok(off, 16)) {
+        err = "annotations_directory offset out of bounds"; return false;
+    }
+    uint32_t classAnn = d.b.u32(off);
+    uint32_t fieldsSize = d.b.u32(off + 4);
+    uint32_t methodsSize = d.b.u32(off + 8);
+    uint32_t paramsSize = d.b.u32(off + 12);
+    if (!checkAnnotationSet(d, classAnn, err)) return false;
+    size_t entries = size_t(fieldsSize) + methodsSize + paramsSize;
+    if (!d.b.ok(off + 16, entries * 8)) {
+        err = "annotations_directory entries overrun file"; return false;
+    }
+    // Field/method entries: (index, annotations_off). Parameter
+    // entries: (method index, annotation_set_ref_list offset), whose
+    // items are annotation_set offsets (0 allowed).
+    size_t p = off + 16;
+    for (uint32_t i = 0; i < fieldsSize; i++, p += 8) {
+        if (d.b.u32(p) >= d.fieldCount) { err = "annotated field index out of range"; return false; }
+        if (!checkAnnotationSet(d, d.b.u32(p + 4), err)) return false;
+    }
+    for (uint32_t i = 0; i < methodsSize; i++, p += 8) {
+        if (d.b.u32(p) >= d.methodCount) { err = "annotated method index out of range"; return false; }
+        if (!checkAnnotationSet(d, d.b.u32(p + 4), err)) return false;
+    }
+    for (uint32_t i = 0; i < paramsSize; i++, p += 8) {
+        if (d.b.u32(p) >= d.methodCount) { err = "annotated parameter method index out of range"; return false; }
+        uint32_t refList = d.b.u32(p + 4);
+        if (refList == 0) continue;
+        if (refList % 4 != 0 || !d.b.ok(refList, 4)) {
+            err = "annotation_set_ref_list offset out of bounds"; return false;
+        }
+        uint32_t size = d.b.u32(refList);
+        if (!d.b.ok(refList + 4, size_t(size) * 4)) {
+            err = "annotation_set_ref_list overruns file"; return false;
+        }
+        for (uint32_t k = 0; k < size; k++)
+            if (!checkAnnotationSet(d, d.b.u32(refList + 4 + 4 * k), err))
+                return false;
+    }
+    return true;
+}
+
+// debug_info_item: line_start, parameters_size, parameter names
+// (uleb128p1 string indices), then debug bytecode to DBG_END_SEQUENCE.
+bool checkDebugInfo(const DexInfo& d, uint32_t off, std::string& err) {
+    if (off == 0) return true;
+    size_t pos = off;
+    uint32_t v;
+    if (!uleb128(d.b, pos, v)) { err = "bad debug line_start"; return false; }
+    uint32_t params;
+    if (!uleb128(d.b, pos, params)) { err = "bad debug parameters_size"; return false; }
+    for (uint32_t i = 0; i < params; i++) {
+        if (!uleb128(d.b, pos, v)) { err = "bad debug parameter name"; return false; }
+        if (v != 0 && v - 1 >= d.stringCount) {
+            err = "debug parameter name index out of range"; return false;
+        }
+    }
+    for (;;) {
+        if (pos >= d.b.n) { err = "debug bytecode missing END_SEQUENCE"; return false; }
+        uint8_t op = d.b.p[pos++];
+        int32_t sv;
+        switch (op) {
+            case 0x00: return true;  // DBG_END_SEQUENCE
+            case 0x01: if (!uleb128(d.b, pos, v)) { err = "bad DBG_ADVANCE_PC"; return false; } break;
+            case 0x02: if (!sleb128(d.b, pos, sv)) { err = "bad DBG_ADVANCE_LINE"; return false; } break;
+            case 0x03:  // START_LOCAL: reg, name, type
+                if (!uleb128(d.b, pos, v) || !uleb128(d.b, pos, v) ||
+                    !uleb128(d.b, pos, v)) { err = "bad DBG_START_LOCAL"; return false; }
+                break;
+            case 0x04:  // START_LOCAL_EXTENDED: reg, name, type, sig
+                if (!uleb128(d.b, pos, v) || !uleb128(d.b, pos, v) ||
+                    !uleb128(d.b, pos, v) || !uleb128(d.b, pos, v)) {
+                    err = "bad DBG_START_LOCAL_EXTENDED"; return false;
+                }
+                break;
+            case 0x05: case 0x06:  // END_LOCAL / RESTART_LOCAL: reg
+                if (!uleb128(d.b, pos, v)) { err = "bad DBG_END/RESTART_LOCAL"; return false; }
+                break;
+            case 0x07: case 0x08: break;  // prologue/epilogue markers
+            case 0x09:  // SET_FILE: name uleb128p1
+                if (!uleb128(d.b, pos, v)) { err = "bad DBG_SET_FILE"; return false; }
+                if (v != 0 && v - 1 >= d.stringCount) {
+                    err = "debug file name index out of range"; return false;
+                }
+                break;
+            default: break;  // special opcodes 0x0a..0xff, no operands
+        }
+    }
+}
+
+// One code_item: header, instruction stream decode with reference /
+// branch / register bounds, try/catch tables, debug_info offset.
+// Appends at most one FAIL line per sub-check category via `bad`.
+void checkCodeItem(Checker& ck, const DexInfo& d, const std::string& name,
+                   uint32_t off, uint32_t methodIdx) {
+    const Bytes& b = d.b;
+    std::string at = name + " code@" + num(off);
+    if (off % 4 != 0 || !b.ok(off, 16)) {
+        ck.fail(at, "code_item offset out of bounds or unaligned");
+        return;
+    }
+    uint16_t registers = b.u16(off);
+    uint16_t ins = b.u16(off + 2);
+    uint16_t outs = b.u16(off + 4);
+    uint16_t tries = b.u16(off + 6);
+    uint32_t debugOff = b.u32(off + 8);
+    uint32_t insnsSize = b.u32(off + 12);
+    size_t insnsOff = off + 16;
+    bool shape = ins <= registers && b.ok(insnsOff, size_t(insnsSize) * 2);
+    ck.check(at + " header", shape,
+             "registers=" + num(registers) + " ins=" + num(ins) +
+                 " outs=" + num(outs) + " tries=" + num(tries) +
+                 " insns_size=" + num(insnsSize) +
+                 (shape ? "" : " (ins>registers or insns overrun file)"));
+    if (!b.ok(insnsOff, size_t(insnsSize) * 2)) return;
+    auto unit = [&](uint32_t i) { return b.u16(insnsOff + 2 * size_t(i)); };
+
+    std::string err;
+    if (!checkDebugInfo(d, debugOff, err))
+        ck.fail(at + " debug_info", err);
+    else
+        ck.pass(at + " debug_info",
+                debugOff ? "offset in bounds, bytecode terminates"
+                         : "absent");
+
+    // ---- try/catch tables first: handler addresses are needed to
+    // validate move-exception placement during instruction decode.
+    std::set<uint32_t> handlerAddrs;
+    bool tryOk = true;
+    std::string tryErr;
+    if (tries > 0) {
+        size_t triesOff = insnsOff + size_t(insnsSize) * 2;
+        if (insnsSize % 2 == 1) triesOff += 2;  // 4-byte alignment pad
+        size_t handlersOff = triesOff + size_t(tries) * 8;
+        if (!b.ok(triesOff, size_t(tries) * 8)) {
+            tryOk = false; tryErr = "try_items overrun file";
+        } else {
+            // Parse the whole encoded_catch_handler_list, recording
+            // each handler's byte offset from the list start.
+            std::set<uint32_t> handlerOffsets;
+            size_t pos = handlersOff;
+            uint32_t listSize = 0;
+            if (!uleb128(b, pos, listSize)) {
+                tryOk = false; tryErr = "bad catch handler list size";
+            }
+            for (uint32_t h = 0; tryOk && h < listSize; h++) {
+                handlerOffsets.insert(uint32_t(pos - handlersOff));
+                int32_t count = 0;
+                if (!sleb128(b, pos, count)) {
+                    tryOk = false; tryErr = "bad catch handler size"; break;
+                }
+                uint32_t pairs = count < 0 ? uint32_t(-count) : uint32_t(count);
+                for (uint32_t k = 0; k < pairs; k++) {
+                    uint32_t typeIdx, addr;
+                    if (!uleb128(b, pos, typeIdx) || !uleb128(b, pos, addr)) {
+                        tryOk = false; tryErr = "bad catch handler pair"; break;
+                    }
+                    if (typeIdx >= d.typeCount) {
+                        tryOk = false;
+                        tryErr = "catch type index out of range"; break;
+                    }
+                    if (addr >= insnsSize) {
+                        tryOk = false;
+                        tryErr = "catch handler address out of insns"; break;
+                    }
+                    handlerAddrs.insert(addr);
+                }
+                if (tryOk && count <= 0) {  // catch-all address follows
+                    uint32_t addr;
+                    if (!uleb128(b, pos, addr) || addr >= insnsSize) {
+                        tryOk = false;
+                        tryErr = "catch-all address out of insns";
+                    } else {
+                        handlerAddrs.insert(addr);
+                    }
+                }
+            }
+            for (uint16_t t = 0; tryOk && t < tries; t++) {
+                size_t tp = triesOff + size_t(t) * 8;
+                uint32_t start = b.u32(tp);
+                uint16_t count = b.u16(tp + 4);
+                uint16_t handlerOff = b.u16(tp + 6);
+                if (start >= insnsSize || uint64_t(start) + count > insnsSize) {
+                    tryOk = false; tryErr = "try range outside insns";
+                } else if (!handlerOffsets.count(handlerOff)) {
+                    tryOk = false;
+                    tryErr = "try handler_off does not point at a handler";
+                }
+            }
+        }
+        ck.check(at + " try/catch", tryOk,
+                 tryOk ? num(tries) + " try item(s), handlers in bounds"
+                       : tryErr);
+    }
+
+    // ---- instruction stream decode.
+    const OpInfo* ops = opcodeTable();
+    std::set<uint32_t> boundaries;
+    struct Branch { uint32_t from; int64_t target; };
+    std::vector<Branch> branches;
+    std::vector<std::pair<uint32_t, uint16_t>> payloadRefs;  // addr, ident
+    std::string decodeErr, refErr, regErr, seqErr;
+    int prevOp = -1;
+    uint32_t lastRealOp = 0;
+    bool haveReal = false;
+    uint32_t pc = 0;
+    while (pc < insnsSize) {
+        uint16_t u0 = unit(pc);
+        uint8_t op = uint8_t(u0 & 0xff);
+        boundaries.insert(pc);
+        if (op == 0x00 && (u0 >> 8) != 0) {
+            // Payload pseudo-instruction: ident in the high byte.
+            uint16_t ident = uint16_t(u0 >> 8);
+            uint32_t len = 0;
+            if (ident == 0x01) {          // packed-switch-payload
+                if (pc + 2 > insnsSize) { decodeErr = "truncated packed-switch payload"; break; }
+                len = 4 + 2 * uint32_t(unit(pc + 1));
+            } else if (ident == 0x02) {   // sparse-switch-payload
+                if (pc + 2 > insnsSize) { decodeErr = "truncated sparse-switch payload"; break; }
+                len = 2 + 4 * uint32_t(unit(pc + 1));
+            } else if (ident == 0x03) {   // fill-array-data-payload
+                if (pc + 4 > insnsSize) { decodeErr = "truncated fill-array-data payload"; break; }
+                uint32_t width = unit(pc + 1);
+                uint32_t count = uint32_t(unit(pc + 2)) |
+                                 (uint32_t(unit(pc + 3)) << 16);
+                if (width != 1 && width != 2 && width != 4 && width != 8) {
+                    decodeErr = "fill-array-data element width not 1/2/4/8";
+                    break;
+                }
+                len = 4 + (uint32_t(uint64_t(width) * count) + 1) / 2;
+            } else {
+                decodeErr = "unknown payload ident " + hex32(ident) +
+                            " at " + num(pc);
+                break;
+            }
+            if (pc + len > insnsSize) {
+                decodeErr = "payload overruns insns at " + num(pc);
+                break;
+            }
+            // Note: real compilers (d8) place payloads after
+            // non-terminal instructions, so no fall-through rule is
+            // enforced here; payload references are checked below.
+            prevOp = -2;  // payload marker
+            pc += len;
+            continue;
+        }
+        const OpInfo& info = ops[op];
+        if (info.fmt == kUnused) {
+            decodeErr = "unused opcode " + hex32(op) + " at " + num(pc);
+            break;
+        }
+        int len = fmtLength(info.fmt);
+        if (pc + uint32_t(len) > insnsSize) {
+            decodeErr = "instruction overruns insns at " + num(pc);
+            break;
+        }
+        auto U = [&](int i) { return unit(pc + uint32_t(i)); };
+        // Register operands per format.
+        std::vector<uint32_t> regs;
+        uint32_t refIdx = 0;
+        bool hasRef = info.ref != kRefNone && info.ref != kRefBranch &&
+                      info.ref != kRefPayload;
+        switch (info.fmt) {
+            case k12x: regs = {uint32_t((u0 >> 8) & 0xf), uint32_t(u0 >> 12)}; break;
+            case k11n: case k11x: regs = {uint32_t(u0 >> 8)}; if (info.fmt == k11n) regs[0] &= 0xf; break;
+            case k22x: regs = {uint32_t(u0 >> 8), U(1)}; break;
+            case k21t: case k21s: case k21h: case k21c:
+                regs = {uint32_t(u0 >> 8)}; refIdx = U(1); break;
+            case k23x: regs = {uint32_t(u0 >> 8), uint32_t(U(1) & 0xff),
+                               uint32_t(U(1) >> 8)}; break;
+            case k22b: regs = {uint32_t(u0 >> 8), uint32_t(U(1) & 0xff)}; break;
+            case k22t: case k22s: case k22c:
+                regs = {uint32_t((u0 >> 8) & 0xf), uint32_t(u0 >> 12)};
+                refIdx = U(1); break;
+            case k32x: regs = {U(1), U(2)}; break;
+            case k31i: case k31t: case k31c:
+                regs = {uint32_t(u0 >> 8)};
+                refIdx = uint32_t(U(1)) | (uint32_t(U(2)) << 16); break;
+            case k35c: case k45cc: {
+                uint32_t count = u0 >> 12;
+                if (count > 5) refErr = "invoke arg count > 5 at " + num(pc);
+                uint32_t all[5] = {uint32_t(U(2) & 0xf),
+                                   uint32_t((U(2) >> 4) & 0xf),
+                                   uint32_t((U(2) >> 8) & 0xf),
+                                   uint32_t(U(2) >> 12),
+                                   uint32_t((u0 >> 8) & 0xf)};
+                for (uint32_t i = 0; i < std::min(count, 5u); i++)
+                    regs.push_back(all[i]);
+                refIdx = U(1);
+                break;
+            }
+            case k3rc: case k4rcc: {
+                uint32_t count = u0 >> 8, first = U(2);
+                if (count > 0) regs = {first, first + count - 1};
+                refIdx = U(1);
+                break;
+            }
+            default: break;  // 10x/10t/20t/30t/51l: no register operands
+        }
+        for (uint32_t r : regs)
+            if (r >= registers && regErr.empty())
+                regErr = "register v" + num(r) + " >= registers_size " +
+                         num(registers) + " at " + num(pc);
+        // Reference index bounds.
+        if (hasRef && refErr.empty()) {
+            uint32_t limit = 0;
+            const char* what = "";
+            switch (info.ref) {
+                case kRefString: limit = d.stringCount; what = "string"; break;
+                case kRefType: limit = d.typeCount; what = "type"; break;
+                case kRefField: limit = d.fieldCount; what = "field"; break;
+                case kRefMethod: limit = d.methodCount; what = "method"; break;
+                case kRefProto: limit = d.protoCount; what = "proto"; break;
+                default: limit = 0xffffffffu; break;  // callsite/handle: no header table
+            }
+            if (refIdx >= limit)
+                refErr = std::string(what) + " index " + num(refIdx) +
+                         " >= count " + num(limit) + " at " + num(pc);
+            // invoke-polymorphic carries a second proto reference.
+            if ((op == 0xfa || op == 0xfb) && U(3) >= d.protoCount)
+                refErr = "invoke-polymorphic proto index out of range at " +
+                         num(pc);
+            // Invoke argument count must match the callee prototype
+            // (plus `this` for non-static invokes).
+            if (op >= 0x6e && op <= 0x78 && op != 0x73 && refIdx < d.methodCount) {
+                uint32_t protoIdx = d.b.u16(d.methodOff + 8 * size_t(refIdx) + 2);
+                if (protoIdx < d.protoCount) {
+                    // Arg count is in register words: long/double
+                    // parameters occupy two.
+                    uint32_t want = (op == 0x71 || op == 0x77 ? 0 : 1);
+                    for (uint16_t paramType : d.protoParams[protoIdx]) {
+                        want += 1;
+                        if (paramType < d.typeCount) {
+                            const std::u16string& desc =
+                                d.strings[d.typeDesc[paramType]];
+                            if (desc == u"J" || desc == u"D") want += 1;
+                        }
+                    }
+                    uint32_t got = (info.fmt == k35c) ? (u0 >> 12)
+                                                      : (u0 >> 8);
+                    if (got != want && refErr.empty())
+                        refErr = "invoke arg count " + num(got) +
+                                 " != proto params+this " + num(want) +
+                                 " at " + num(pc);
+                }
+            }
+        }
+        // Branch / payload targets (boundary check after decode).
+        if (info.ref == kRefBranch) {
+            int64_t delta = 0;
+            if (info.fmt == k10t) delta = int8_t(u0 >> 8);
+            else if (info.fmt == k20t) delta = int16_t(U(1));
+            else if (info.fmt == k30t)
+                delta = int32_t(uint32_t(U(1)) | (uint32_t(U(2)) << 16));
+            else if (info.fmt == k22t) delta = int16_t(U(1));
+            else if (info.fmt == k21t) delta = int16_t(U(1));
+            branches.push_back({pc, int64_t(pc) + delta});
+        } else if (info.ref == kRefPayload) {
+            int32_t delta = int32_t(uint32_t(U(1)) | (uint32_t(U(2)) << 16));
+            int64_t target = int64_t(pc) + delta;
+            uint16_t ident = op == 0x26 ? 0x03 : op == 0x2b ? 0x01 : 0x02;
+            if (target < 0 || target >= insnsSize)
+                refErr = "payload target out of insns at " + num(pc);
+            else
+                payloadRefs.push_back({uint32_t(target), ident});
+        }
+        // Sequencing rules.
+        if (op >= 0x0a && op <= 0x0c) {  // move-result*
+            bool okPrev = (prevOp >= 0x6e && prevOp <= 0x72) ||
+                          (prevOp >= 0x74 && prevOp <= 0x78) ||
+                          prevOp == 0x24 || prevOp == 0x25 ||
+                          prevOp >= 0xfa;
+            if (!okPrev && seqErr.empty())
+                seqErr = "move-result not immediately after invoke/"
+                         "filled-new-array at " + num(pc);
+        }
+        if (op == 0x0d && !handlerAddrs.count(pc) && seqErr.empty())
+            seqErr = "move-exception not at a catch handler start, at " +
+                     num(pc);
+        prevOp = op;
+        lastRealOp = op;
+        haveReal = true;
+        pc += uint32_t(len);
+    }
+    (void)methodIdx;
+    ck.check(at + " instruction decode", decodeErr.empty(),
+             decodeErr.empty() ? num(insnsSize) + " code units decoded"
+                               : decodeErr);
+    // Branch targets: in bounds and on an instruction boundary.
+    std::string branchErr;
+    for (auto& br : branches) {
+        if (br.target < 0 || br.target >= insnsSize)
+            branchErr = "branch at " + num(br.from) + " targets " +
+                        num(uint64_t(br.target < 0 ? 0 : br.target)) +
+                        " outside insns";
+        else if (!boundaries.count(uint32_t(br.target)))
+            branchErr = "branch at " + num(br.from) +
+                        " targets non-boundary " + num(uint64_t(br.target));
+        if (!branchErr.empty()) break;
+    }
+    for (uint32_t h : handlerAddrs)
+        if (branchErr.empty() && !boundaries.count(h))
+            branchErr = "catch handler " + num(h) +
+                        " is not an instruction boundary";
+    for (auto& pr : payloadRefs) {
+        if (!branchErr.empty()) break;
+        if (!boundaries.count(pr.first) ||
+            (unit(pr.first) >> 8) != pr.second ||
+            (unit(pr.first) & 0xff) != 0)
+            branchErr = "payload reference does not land on matching "
+                        "payload at " + num(pr.first);
+    }
+    ck.check(at + " branch/payload targets", branchErr.empty(),
+             branchErr.empty() ? num(branches.size()) +
+                                     " branch(es) on boundaries"
+                               : branchErr);
+    ck.check(at + " reference indices", refErr.empty(),
+             refErr.empty() ? "string/type/field/method/proto indices in range"
+                            : refErr);
+    ck.check(at + " registers", regErr.empty(),
+             regErr.empty() ? "all register operands < registers_size"
+                            : regErr);
+    // The stream must not fall off the end: the last real instruction
+    // is a return, throw or unconditional goto (payloads may trail).
+    bool terminal = haveReal &&
+                    ((lastRealOp >= 0x0e && lastRealOp <= 0x11) ||
+                     lastRealOp == 0x27 || lastRealOp == 0x28 ||
+                     lastRealOp == 0x29 || lastRealOp == 0x2a);
+    if (!terminal && seqErr.empty())
+        seqErr = "last instruction is not return/throw/goto "
+                 "(fall-off-end)";
+    ck.check(at + " sequencing", seqErr.empty(),
+             seqErr.empty() ? "move-result pairing and terminal "
+                              "instruction ok"
+                            : seqErr);
+}
+
+// Full DEX verification. `name` prefixes every line (e.g.
+// "dex[classes.dex]" or the caller-supplied label). Defined class
+// binary names are appended to ck.rep.dexClassNames.
+void verifyDexInto(Checker& ck, const std::vector<uint8_t>& bytes,
+                   const std::string& name) {
+    DexInfo d;
+    d.b = {bytes.data(), bytes.size()};
+    const Bytes& b = d.b;
+    if (b.n < 112) {
+        ck.fail(name + " header", "file smaller than 112-byte DEX header (" +
+                                      num(b.n) + " bytes)");
+        return;
+    }
+    // Magic: "dex\n" + version + NUL. 038 is what current toolchains
+    // emit; 035/037/039 are the other assigned versions.
+    std::string version = b.str(4, 3);
+    bool magicOk = b.tag(0, "dex\n", 4) && b.u8(7) == 0 &&
+                   (version == "035" || version == "037" ||
+                    version == "038" || version == "039");
+    ck.check(name + " magic", magicOk,
+             magicOk ? "dex\\n" + version
+                     : "bad magic/version bytes " + hex32(b.u32(0)) + " " +
+                           hex32(b.u32(4)));
+    uint32_t fileSize = b.u32(32);
+    uint32_t headerSize = b.u32(36);
+    uint32_t endian = b.u32(40);
+    uint32_t linkSize = b.u32(44), linkOff = b.u32(48);
+    uint32_t mapOff = b.u32(52);
+    d.stringCount = b.u32(56); d.stringOff = b.u32(60);
+    d.typeCount = b.u32(64);   d.typeOff = b.u32(68);
+    d.protoCount = b.u32(72);  d.protoOff = b.u32(76);
+    d.fieldCount = b.u32(80);  d.fieldOff = b.u32(84);
+    d.methodCount = b.u32(88); d.methodOff = b.u32(92);
+    d.classCount = b.u32(96);  d.classOff = b.u32(100);
+    uint32_t dataSize = b.u32(104), dataOff = b.u32(108);
+    ck.check(name + " header fields",
+             fileSize == b.n && headerSize == 112 && endian == 0x12345678u &&
+                 linkSize == 0 && linkOff == 0,
+             "file_size=" + num(fileSize) + " actual=" + num(b.n) +
+                 " header_size=" + num(headerSize) +
+                 " endian=" + hex32(endian));
+    // Checksum: Adler32 of everything after the checksum field.
+    uint32_t storedSum = b.u32(8);
+    uint32_t actualSum = adler32(b.p + 12, b.n - 12);
+    ck.check(name + " checksum (Adler32)", storedSum == actualSum,
+             "stored " + hex32(storedSum) + " computed " +
+                 hex32(actualSum));
+    // Signature: SHA-1 of everything after magic+checksum+signature.
+    Sha1 sha;
+    sha.update(b.p + 32, b.n - 32);
+    uint8_t digest[20];
+    sha.finish(digest);
+    bool sigOk = std::memcmp(digest, b.p + 12, 20) == 0;
+    ck.check(name + " signature (SHA-1)", sigOk,
+             sigOk ? "matches header signature field"
+                   : "header signature does not match SHA-1 of file body");
+    if (fileSize != b.n) return;  // offsets cannot be trusted further
+
+    // ID table ranges: 4-aligned, in bounds, mutually non-overlapping
+    // (and clear of the header and map_list).
+    struct Range { std::string what; uint64_t lo, hi; };
+    std::vector<Range> ranges = {{"header", 0, 112}};
+    auto tableRange = [&](const char* what, uint32_t count, uint32_t off,
+                          uint32_t itemSize) {
+        if (count == 0) {
+            if (off != 0)
+                ck.fail(name + " table " + what,
+                        "count 0 but offset nonzero");
+            return;
+        }
+        bool ok = off % 4 == 0 && b.ok(off, size_t(count) * itemSize);
+        ck.check(name + " table " + what, ok,
+                 num(count) + " item(s) at " + num(off) +
+                     (ok ? "" : " (unaligned or overruns file)"));
+        if (ok) ranges.push_back({what, off, uint64_t(off) + uint64_t(count) * itemSize});
+    };
+    tableRange("string_ids", d.stringCount, d.stringOff, 4);
+    tableRange("type_ids", d.typeCount, d.typeOff, 4);
+    tableRange("proto_ids", d.protoCount, d.protoOff, 12);
+    tableRange("field_ids", d.fieldCount, d.fieldOff, 8);
+    tableRange("method_ids", d.methodCount, d.methodOff, 8);
+    tableRange("class_defs", d.classCount, d.classOff, 32);
+    bool mapShape = mapOff != 0 && mapOff % 4 == 0 && b.ok(mapOff, 4);
+    uint32_t mapCount = mapShape ? b.u32(mapOff) : 0;
+    mapShape = mapShape && b.ok(mapOff + 4, size_t(mapCount) * 12);
+    ck.check(name + " map_list present", mapShape,
+             mapShape ? num(mapCount) + " entries at " + num(mapOff)
+                      : "map_off invalid");
+    if (mapShape)
+        ranges.push_back({"map_list", mapOff, uint64_t(mapOff) + 4 + uint64_t(mapCount) * 12});
+    bool overlap = false;
+    std::string overlapWhat;
+    for (size_t i = 0; i < ranges.size() && !overlap; i++)
+        for (size_t j = i + 1; j < ranges.size(); j++)
+            if (ranges[i].lo < ranges[j].hi && ranges[j].lo < ranges[i].hi) {
+                overlap = true;
+                overlapWhat = ranges[i].what + " overlaps " + ranges[j].what;
+            }
+    ck.check(name + " tables non-overlapping", !overlap,
+             overlap ? overlapWhat : "header/id tables/map disjoint");
+    bool dataOk = dataSize == 0 || b.ok(dataOff, dataSize);
+    ck.check(name + " data section", dataOk,
+             "data_off=" + num(dataOff) + " data_size=" + num(dataSize));
+
+    // map_list contents: sorted by offset; id-item entries agree with
+    // the header; known fixed-size items fit in the file.
+    if (mapShape) {
+        std::map<uint16_t, std::pair<uint32_t, uint32_t>> byType;
+        bool sorted = true, fit = true;
+        uint32_t prevOff = 0;
+        static const std::map<uint16_t, uint32_t> itemSize = {
+            {0x0000, 0x70}, {0x0001, 4}, {0x0002, 4}, {0x0003, 12},
+            {0x0004, 8}, {0x0005, 8}, {0x0006, 32}, {0x0007, 4},
+            {0x0008, 8}};
+        for (uint32_t i = 0; i < mapCount; i++) {
+            size_t p = mapOff + 4 + size_t(i) * 12;
+            uint16_t type = b.u16(p);
+            uint32_t size = b.u32(p + 4), off = b.u32(p + 8);
+            if (i > 0 && off < prevOff) sorted = false;
+            prevOff = off;
+            if (byType.count(type)) fit = false;  // duplicate type entry
+            byType[type] = {size, off};
+            auto it = itemSize.find(type);
+            if (it != itemSize.end() &&
+                !b.ok(off, size_t(size) * it->second))
+                fit = false;
+            if (off >= b.n && size > 0) fit = false;
+        }
+        ck.check(name + " map_list sorted/in-bounds", sorted && fit,
+                 sorted ? (fit ? "entries sorted by offset, items fit"
+                               : "an entry overruns the file or repeats a type")
+                        : "entries not sorted by offset");
+        auto agree = [&](uint16_t type, uint32_t count, uint32_t off,
+                         const char* what) {
+            auto it = byType.find(type);
+            if (count == 0) return it == byType.end();
+            (void)what;
+            return it != byType.end() && it->second.first == count &&
+                   it->second.second == off;
+        };
+        bool agreeOk = agree(0x0001, d.stringCount, d.stringOff, "string") &&
+                       agree(0x0002, d.typeCount, d.typeOff, "type") &&
+                       agree(0x0003, d.protoCount, d.protoOff, "proto") &&
+                       agree(0x0004, d.fieldCount, d.fieldOff, "field") &&
+                       agree(0x0005, d.methodCount, d.methodOff, "method") &&
+                       agree(0x0006, d.classCount, d.classOff, "class");
+        auto mapIt = byType.find(0x1000);
+        agreeOk = agreeOk && mapIt != byType.end() &&
+                  mapIt->second.first == 1 && mapIt->second.second == mapOff;
+        ck.check(name + " map_list agrees with header", agreeOk,
+                 agreeOk ? "id table entries match header counts/offsets"
+                         : "map entry disagrees with header");
+    }
+
+    // Strings: decode all, validate MUTF-8, strictly sorted by
+    // UTF-16 code-unit order.
+    d.strings.resize(d.stringCount);
+    bool stringsOk = true;
+    std::string stringErr;
+    if (b.ok(d.stringOff, size_t(d.stringCount) * 4)) {
+        for (uint32_t i = 0; i < d.stringCount && stringsOk; i++) {
+            uint32_t off = b.u32(d.stringOff + 4 * size_t(i));
+            if (!decodeMutf8(b, off, d.strings[i], stringErr)) {
+                stringsOk = false;
+                stringErr = "string " + num(i) + ": " + stringErr;
+            } else if (i > 0 && !(d.strings[i - 1] < d.strings[i])) {
+                stringsOk = false;
+                stringErr = "string_ids not strictly sorted at " + num(i) +
+                            " (" + utf8Of(d.strings[i - 1]) + " !< " +
+                            utf8Of(d.strings[i]) + ")";
+            }
+        }
+    } else {
+        stringsOk = false; stringErr = "string_ids table out of bounds";
+    }
+    ck.check(name + " string_ids", stringsOk,
+             stringsOk ? num(d.stringCount) +
+                             " strings, MUTF-8 valid, sorted"
+                       : stringErr);
+
+    // Types: descriptor index in range, strictly sorted by it.
+    d.typeDesc.resize(d.typeCount);
+    bool typesOk = true;
+    std::string typeErr;
+    if (b.ok(d.typeOff, size_t(d.typeCount) * 4)) {
+        for (uint32_t i = 0; i < d.typeCount && typesOk; i++) {
+            d.typeDesc[i] = b.u32(d.typeOff + 4 * size_t(i));
+            if (d.typeDesc[i] >= d.stringCount) {
+                typesOk = false;
+                typeErr = "type " + num(i) + " descriptor index out of range";
+            } else if (i > 0 && d.typeDesc[i - 1] >= d.typeDesc[i]) {
+                typesOk = false;
+                typeErr = "type_ids not strictly sorted at " + num(i);
+            }
+        }
+    } else { typesOk = false; typeErr = "type_ids table out of bounds"; }
+    ck.check(name + " type_ids", typesOk,
+             typesOk ? num(d.typeCount) + " types, sorted" : typeErr);
+
+    // Protos: shorty/return indices, parameter type_list, sorted by
+    // (return type, parameter list).
+    d.protoReturn.resize(d.protoCount);
+    d.protoParams.resize(d.protoCount);
+    bool protosOk = true;
+    std::string protoErr;
+    if (b.ok(d.protoOff, size_t(d.protoCount) * 12)) {
+        for (uint32_t i = 0; i < d.protoCount && protosOk; i++) {
+            size_t p = d.protoOff + 12 * size_t(i);
+            uint32_t shorty = b.u32(p);
+            d.protoReturn[i] = b.u32(p + 4);
+            uint32_t paramsOff = b.u32(p + 8);
+            if (shorty >= d.stringCount || d.protoReturn[i] >= d.typeCount) {
+                protosOk = false;
+                protoErr = "proto " + num(i) + " index out of range";
+            } else if (!readTypeList(d, paramsOff, d.protoParams[i],
+                                     protoErr)) {
+                protosOk = false;
+                protoErr = "proto " + num(i) + ": " + protoErr;
+            } else if (i > 0) {
+                auto prev = std::tie(d.protoReturn[i - 1], d.protoParams[i - 1]);
+                auto cur = std::tie(d.protoReturn[i], d.protoParams[i]);
+                if (!(prev < cur)) {
+                    protosOk = false;
+                    protoErr = "proto_ids not strictly sorted at " + num(i);
+                }
+            }
+        }
+    } else { protosOk = false; protoErr = "proto_ids table out of bounds"; }
+    ck.check(name + " proto_ids", protosOk,
+             protosOk ? num(d.protoCount) + " protos, sorted" : protoErr);
+
+    // Fields / methods: index bounds and sort order.
+    bool fieldsOk = true;
+    std::string fieldErr;
+    if (b.ok(d.fieldOff, size_t(d.fieldCount) * 8)) {
+        uint64_t prevKey = 0;
+        for (uint32_t i = 0; i < d.fieldCount && fieldsOk; i++) {
+            size_t p = d.fieldOff + 8 * size_t(i);
+            uint32_t cls = b.u16(p), type = b.u16(p + 2), nm = b.u32(p + 4);
+            if (cls >= d.typeCount || type >= d.typeCount ||
+                nm >= d.stringCount) {
+                fieldsOk = false;
+                fieldErr = "field " + num(i) + " index out of range";
+            }
+            uint64_t key = (uint64_t(cls) << 48) | (uint64_t(nm) << 16) | type;
+            // Spec sort: class, then name, then type. (The tuple order
+            // in the spec text is class/type/name fields, but ordering
+            // is by class_idx, name_idx, type_idx.)
+            if (i > 0 && key <= prevKey) {
+                fieldsOk = false;
+                fieldErr = "field_ids not strictly sorted at " + num(i);
+            }
+            prevKey = key;
+        }
+    } else { fieldsOk = false; fieldErr = "field_ids table out of bounds"; }
+    ck.check(name + " field_ids", fieldsOk,
+             fieldsOk ? num(d.fieldCount) + " fields, sorted" : fieldErr);
+
+    bool methodsOk = true;
+    std::string methodErr;
+    if (b.ok(d.methodOff, size_t(d.methodCount) * 8)) {
+        uint64_t prevKey = 0;
+        for (uint32_t i = 0; i < d.methodCount && methodsOk; i++) {
+            size_t p = d.methodOff + 8 * size_t(i);
+            uint32_t cls = b.u16(p), proto = b.u16(p + 2), nm = b.u32(p + 4);
+            if (cls >= d.typeCount || proto >= d.protoCount ||
+                nm >= d.stringCount) {
+                methodsOk = false;
+                methodErr = "method " + num(i) + " index out of range";
+            }
+            uint64_t key = (uint64_t(cls) << 48) | (uint64_t(nm) << 16) | proto;
+            if (i > 0 && key <= prevKey) {
+                methodsOk = false;
+                methodErr = "method_ids not strictly sorted at " + num(i);
+            }
+            prevKey = key;
+        }
+    } else { methodsOk = false; methodErr = "method_ids table out of bounds"; }
+    ck.check(name + " method_ids", methodsOk,
+             methodsOk ? num(d.methodCount) + " methods, sorted" : methodErr);
+
+    // Class defs + class_data + code items.
+    bool classesOk = true;
+    std::string classErr;
+    struct CodeRef { uint32_t off; uint32_t methodIdx; };
+    std::vector<CodeRef> codeRefs;
+    if (b.ok(d.classOff, size_t(d.classCount) * 32)) {
+        uint32_t prevClass = 0;
+        for (uint32_t i = 0; i < d.classCount; i++) {
+            size_t p = d.classOff + 32 * size_t(i);
+            uint32_t classIdx = b.u32(p);
+            uint32_t superIdx = b.u32(p + 8);
+            uint32_t interfacesOff = b.u32(p + 12);
+            uint32_t sourceIdx = b.u32(p + 16);
+            uint32_t annotationsOff = b.u32(p + 20);
+            uint32_t classDataOff = b.u32(p + 24);
+            uint32_t staticValuesOff = b.u32(p + 28);
+            auto bad = [&](const std::string& e) {
+                if (classesOk) { classesOk = false; classErr = "class_def " + num(i) + ": " + e; }
+            };
+            if (classIdx >= d.typeCount) { bad("class_idx out of range"); continue; }
+            if (i > 0 && classIdx <= prevClass) bad("class_defs not strictly sorted");
+            prevClass = classIdx;
+            std::string desc = utf8Of(d.strings[d.typeDesc[classIdx]]);
+            if (desc.size() < 3 || desc.front() != 'L' || desc.back() != ';')
+                bad("class descriptor is not a class type: " + desc);
+            else {
+                std::string binary = desc.substr(1, desc.size() - 2);
+                std::replace(binary.begin(), binary.end(), '/', '.');
+                d.classNames.push_back(binary);
+            }
+            if (superIdx != kNoIndex && superIdx >= d.typeCount)
+                bad("superclass_idx out of range");
+            std::vector<uint16_t> ifaces;
+            std::string e;
+            if (!readTypeList(d, interfacesOff, ifaces, e))
+                bad("interfaces: " + e);
+            if (sourceIdx != kNoIndex && sourceIdx >= d.stringCount)
+                bad("source_file_idx out of range");
+            if (!checkAnnotationsDirectory(d, annotationsOff, e))
+                bad("annotations: " + e);
+            if (staticValuesOff != 0 &&
+                !checkEncodedArray(d, staticValuesOff, e))
+                bad("static_values: " + e);
+            if (classDataOff == 0) continue;
+            // class_data_item: four uleb128 counts, then encoded
+            // fields/methods with diff-encoded indices.
+            size_t pos = classDataOff;
+            uint32_t counts[4];
+            bool parsed = true;
+            for (int k = 0; k < 4; k++)
+                if (!uleb128(b, pos, counts[k])) parsed = false;
+            if (!parsed) { bad("class_data counts unreadable"); continue; }
+            auto encodedFields = [&](uint32_t count) {
+                uint32_t idx = 0;
+                for (uint32_t k = 0; k < count; k++) {
+                    uint32_t diff, access;
+                    if (!uleb128(b, pos, diff) || !uleb128(b, pos, access)) {
+                        bad("encoded_field unreadable"); return;
+                    }
+                    if (k > 0 && diff == 0) bad("encoded field indices not increasing");
+                    idx += diff;
+                    if (idx >= d.fieldCount) bad("encoded field index out of range");
+                }
+            };
+            auto encodedMethods = [&](uint32_t count) {
+                uint32_t idx = 0;
+                for (uint32_t k = 0; k < count; k++) {
+                    uint32_t diff, access, codeOff;
+                    if (!uleb128(b, pos, diff) || !uleb128(b, pos, access) ||
+                        !uleb128(b, pos, codeOff)) {
+                        bad("encoded_method unreadable"); return;
+                    }
+                    if (k > 0 && diff == 0) bad("encoded method indices not increasing");
+                    idx += diff;
+                    if (idx >= d.methodCount) bad("encoded method index out of range");
+                    if (codeOff != 0) codeRefs.push_back({codeOff, idx});
+                    else if (!(access & 0x0400) && !(access & 0x0100))
+                        bad("method without code is neither abstract nor native");
+                }
+            };
+            encodedFields(counts[0]);   // static fields
+            encodedFields(counts[1]);   // instance fields
+            encodedMethods(counts[2]);  // direct methods
+            encodedMethods(counts[3]);  // virtual methods
+        }
+    } else {
+        classesOk = false;
+        classErr = "class_defs table out of bounds";
+    }
+    ck.check(name + " class_defs/class_data", classesOk,
+             classesOk ? num(d.classCount) + " class(es) defined: " +
+                             (d.classNames.empty()
+                                  ? std::string("(none)")
+                                  : d.classNames[0] +
+                                        (d.classNames.size() > 1
+                                             ? " +" + num(d.classNames.size() - 1) + " more"
+                                             : ""))
+                       : classErr);
+    for (auto& cr : codeRefs)
+        checkCodeItem(ck, d, name, cr.off, cr.methodIdx);
+    for (auto& cn : d.classNames) ck.rep.dexClassNames.push_back(cn);
+}
+
+// ------------------------------------------------------------------
+// Android binary XML (AXML) verification + manifest extraction.
+// Chunk types and attribute resource IDs below are from the Android
+// resource format (ResChunk_header / ResXMLTree_* / android.R.attr).
+// ------------------------------------------------------------------
+struct ManifestInfo {
+    bool parsed = false;
+    std::string packageName;
+    std::string mainActivity;
+    std::string mainActivityClass;  // android:name of the launcher activity
+    std::vector<std::string> permissions;
+    bool hasCode = true;
+    bool hasCodeSeen = false;
+    std::string libName;
+    bool nativeActivity = false;
+};
+
+std::string axmlStringPoolDecode(const Bytes& b, size_t poolOff,
+                                 uint32_t index, bool& ok) {
+    ok = false;
+    if (!b.ok(poolOff, 28)) return "";
+    uint32_t stringCount = b.u32(poolOff + 8);
+    uint32_t flags = b.u32(poolOff + 16);
+    uint32_t stringsStart = b.u32(poolOff + 20);
+    uint16_t headerSize = b.u16(poolOff + 2);
+    if (index >= stringCount) return "";
+    size_t offPos = poolOff + headerSize + size_t(index) * 4;
+    if (!b.ok(offPos, 4)) return "";
+    size_t p = poolOff + stringsStart + b.u32(offPos);
+    if (flags & 0x100) {  // UTF-8 pool: u8/u16 lengths, then bytes
+        auto readLen = [&](uint32_t& v) {
+            if (p >= b.n) return false;
+            uint8_t c = b.p[p++];
+            if (c & 0x80) {
+                if (p >= b.n) return false;
+                v = ((c & 0x7f) << 8) | b.p[p++];
+            } else v = c;
+            return true;
+        };
+        uint32_t utf16Len, utf8Len;
+        if (!readLen(utf16Len) || !readLen(utf8Len)) return "";
+        if (!b.ok(p, utf8Len)) return "";
+        ok = true;
+        return b.str(p, utf8Len);
+    }
+    // UTF-16 pool.
+    if (!b.ok(p, 2)) return "";
+    uint32_t len = b.u16(p);
+    p += 2;
+    if (len & 0x8000) {
+        if (!b.ok(p, 2)) return "";
+        len = ((len & 0x7fff) << 16) | b.u16(p);
+        p += 2;
+    }
+    if (!b.ok(p, size_t(len) * 2)) return "";
+    std::u16string s;
+    for (uint32_t i = 0; i < len; i++) s += char16_t(b.u16(p + 2 * size_t(i)));
+    ok = true;
+    return utf8Of(s);
+}
+
+ManifestInfo verifyAxml(Checker& ck, const std::vector<uint8_t>& bytes) {
+    ManifestInfo mi;
+    Bytes b{bytes.data(), bytes.size()};
+    const std::string name = "axml[AndroidManifest.xml]";
+    if (b.n < 8 || b.u16(0) != 0x0003) {  // RES_XML_TYPE
+        ck.fail(name + " header", "not a binary XML file (type != 0x0003)");
+        return mi;
+    }
+    uint32_t fileSize = b.u32(4);
+    ck.check(name + " header", fileSize == b.n && b.u16(2) == 8,
+             "declared size " + num(fileSize) + " actual " + num(b.n));
+
+    size_t poolOff = SIZE_MAX;
+    std::vector<uint32_t> resourceMap;
+    bool structureOk = true;
+    std::string structureErr;
+    // Element stack with the context needed for extraction.
+    struct Elem {
+        std::string tag;
+        std::string activityName;
+        bool hasMain = false, hasLauncher = false;
+    };
+    std::vector<Elem> stack;
+    size_t pos = 8;
+    int namespaces = 0;
+    while (pos + 8 <= b.n) {
+        uint16_t type = b.u16(pos);
+        uint16_t headerSize = b.u16(pos + 2);
+        uint32_t chunkSize = b.u32(pos + 4);
+        if (chunkSize < 8 || pos + chunkSize > b.n || headerSize > chunkSize) {
+            structureOk = false;
+            structureErr = "chunk at " + num(pos) + " has invalid size";
+            break;
+        }
+        auto poolStr = [&](uint32_t idx) -> std::string {
+            if (idx == kNoIndex || poolOff == SIZE_MAX) return "";
+            bool ok;
+            std::string s = axmlStringPoolDecode(b, poolOff, idx, ok);
+            if (!ok) {
+                structureOk = false;
+                structureErr = "string pool index " + num(idx) + " invalid";
+            }
+            return s;
+        };
+        switch (type) {
+            case 0x0001:  // RES_STRING_POOL_TYPE
+                if (poolOff == SIZE_MAX) poolOff = pos;
+                break;
+            case 0x0180: {  // RES_XML_RESOURCE_MAP_TYPE
+                for (size_t p = pos + headerSize; p + 4 <= pos + chunkSize;
+                     p += 4)
+                    resourceMap.push_back(b.u32(p));
+                break;
+            }
+            case 0x0100:  // RES_XML_START_NAMESPACE_TYPE
+            case 0x0101:  // RES_XML_END_NAMESPACE_TYPE
+                namespaces++;
+                (void)poolStr(b.u32(pos + 16));  // prefix
+                (void)poolStr(b.u32(pos + 20));  // uri
+                break;
+            case 0x0102: {  // RES_XML_START_ELEMENT_TYPE
+                // ResXMLTree_node (16) + attrExt (20), then attributes.
+                if (chunkSize < 36) {
+                    structureOk = false;
+                    structureErr = "start element chunk too small";
+                    break;
+                }
+                std::string tag = poolStr(b.u32(pos + 20));
+                uint16_t attrStart = b.u16(pos + 24);
+                uint16_t attrSize = b.u16(pos + 26);
+                uint16_t attrCount = b.u16(pos + 28);
+                std::map<std::string, std::string> attrs;
+                std::map<std::string, bool> boolAttrs;
+                for (uint16_t i = 0; i < attrCount; i++) {
+                    size_t ap = pos + 16 + attrStart + size_t(i) * attrSize;
+                    if (attrSize < 20 || !b.ok(ap, 20)) {
+                        structureOk = false;
+                        structureErr = "attribute overruns chunk";
+                        break;
+                    }
+                    uint32_t nameIdx = b.u32(ap + 4);
+                    uint32_t rawIdx = b.u32(ap + 8);
+                    uint8_t dataType = b.u8(ap + 15);
+                    uint32_t data = b.u32(ap + 16);
+                    std::string attrName = poolStr(nameIdx);
+                    // Fall back to the resource map for android attrs
+                    // whose pool name is absent. IDs from android.R.attr.
+                    if (attrName.empty() && nameIdx < resourceMap.size()) {
+                        static const std::map<uint32_t, const char*> kAttrIds = {
+                            {0x01010001, "label"}, {0x01010002, "icon"},
+                            {0x01010003, "name"}, {0x01010006, "permission"},
+                            {0x0101000c, "hasCode"}, {0x0101000f, "debuggable"},
+                            {0x01010010, "exported"}, {0x01010024, "value"},
+                            {0x0101021b, "versionCode"},
+                            {0x0101021c, "versionName"},
+                            {0x0101020c, "minSdkVersion"},
+                            {0x01010270, "targetSdkVersion"},
+                        };
+                        auto it = kAttrIds.find(resourceMap[nameIdx]);
+                        if (it != kAttrIds.end()) attrName = it->second;
+                    }
+                    std::string value;
+                    if (rawIdx != kNoIndex) value = poolStr(rawIdx);
+                    else if (dataType == 0x03) value = poolStr(data);  // TYPE_STRING
+                    else if (dataType == 0x12) {  // TYPE_INT_BOOLEAN
+                        boolAttrs[attrName] = data != 0;
+                        value = data ? "true" : "false";
+                    } else if (dataType == 0x10 || dataType == 0x11)
+                        value = num(data);
+                    else if (dataType == 0x01)  // TYPE_REFERENCE
+                        value = "@" + hex32(data);
+                    attrs[attrName] = value;
+                }
+                Elem elem;
+                elem.tag = tag;
+                if (tag == "manifest") mi.packageName = attrs["package"];
+                else if (tag == "uses-permission" ||
+                         tag == "uses-permission-sdk-23") {
+                    if (!attrs["name"].empty())
+                        mi.permissions.push_back(attrs["name"]);
+                } else if (tag == "application") {
+                    auto it = boolAttrs.find("hasCode");
+                    if (it != boolAttrs.end()) {
+                        mi.hasCode = it->second;
+                        mi.hasCodeSeen = true;
+                    }
+                } else if (tag == "activity" || tag == "activity-alias") {
+                    elem.activityName = attrs["name"];
+                    if (elem.activityName == "android.app.NativeActivity")
+                        mi.nativeActivity = true;
+                } else if (tag == "action") {
+                    if (attrs["name"] == "android.intent.action.MAIN")
+                        for (auto& e : stack)
+                            if (e.tag == "activity" ||
+                                e.tag == "activity-alias")
+                                e.hasMain = true;
+                } else if (tag == "category") {
+                    if (attrs["name"] == "android.intent.category.LAUNCHER")
+                        for (auto& e : stack)
+                            if (e.tag == "activity" ||
+                                e.tag == "activity-alias")
+                                e.hasLauncher = true;
+                } else if (tag == "meta-data") {
+                    if (attrs["name"] == "android.app.lib_name")
+                        mi.libName = attrs["value"];
+                }
+                stack.push_back(elem);
+                break;
+            }
+            case 0x0103: {  // RES_XML_END_ELEMENT_TYPE
+                std::string tag = poolStr(b.u32(pos + 20));
+                if (stack.empty() || stack.back().tag != tag) {
+                    structureOk = false;
+                    structureErr = "end element </" + tag +
+                                   "> does not match open element";
+                } else {
+                    Elem done = stack.back();
+                    stack.pop_back();
+                    if ((done.tag == "activity" ||
+                         done.tag == "activity-alias") &&
+                        done.hasMain && done.hasLauncher) {
+                        mi.mainActivityClass = done.activityName;
+                        // Expand relative class names against package.
+                        if (!done.activityName.empty() &&
+                            done.activityName[0] == '.')
+                            mi.mainActivity = mi.packageName + done.activityName;
+                        else if (done.activityName.find('.') ==
+                                     std::string::npos &&
+                                 !mi.packageName.empty())
+                            mi.mainActivity =
+                                mi.packageName + "." + done.activityName;
+                        else
+                            mi.mainActivity = done.activityName;
+                    }
+                }
+                break;
+            }
+            case 0x0104:  // RES_XML_CDATA_TYPE
+                (void)poolStr(b.u32(pos + 16));
+                break;
+            default:
+                structureOk = false;
+                structureErr = "unknown chunk type " + hex32(type) +
+                               " at " + num(pos);
+                break;
+        }
+        if (!structureOk) break;
+        pos += chunkSize;
+    }
+    if (structureOk && !stack.empty()) {
+        structureOk = false;
+        structureErr = "unclosed element <" + stack.back().tag + ">";
+    }
+    if (structureOk && poolOff == SIZE_MAX) {
+        structureOk = false;
+        structureErr = "no string pool chunk";
+    }
+    ck.check(name + " structure", structureOk,
+             structureOk ? "string pool + resource map (" +
+                               num(resourceMap.size()) + " ids) + " +
+                               num(namespaces) +
+                               " namespace chunk(s), element tree balanced"
+                         : structureErr);
+    mi.parsed = structureOk;
+    ck.check(name + " package", !mi.packageName.empty(),
+             mi.packageName.empty() ? "manifest package attribute missing"
+                                    : mi.packageName);
+    ck.check(name + " main activity (MAIN/LAUNCHER)",
+             !mi.mainActivity.empty(),
+             mi.mainActivity.empty()
+                 ? "no activity with MAIN action + LAUNCHER category"
+                 : mi.mainActivity);
+    std::string perms;
+    for (auto& p : mi.permissions) perms += (perms.empty() ? "" : ", ") + p;
+    ck.pass(name + " permissions",
+            mi.permissions.empty() ? "none declared" : perms);
+    ck.pass(name + " hasCode",
+            std::string(mi.hasCode ? "true" : "false") +
+                (mi.hasCodeSeen ? "" : " (default, attribute absent)"));
+    if (mi.nativeActivity)
+        ck.check(name + " lib_name meta-data", !mi.libName.empty(),
+                 mi.libName.empty()
+                     ? "NativeActivity without android.app.lib_name"
+                     : "android.app.lib_name=" + mi.libName);
+    else if (!mi.libName.empty())
+        ck.pass(name + " lib_name meta-data",
+                "android.app.lib_name=" + mi.libName);
+    return mi;
+}
+
+// ------------------------------------------------------------------
+// ELF64 AArch64 shared object verification + entry symbol report.
+// ------------------------------------------------------------------
+void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
+               const std::string& entryName) {
+    Bytes b{bytes.data(), bytes.size()};
+    std::string name = "elf[" + entryName + "]";
+    bool identOk = b.n >= 64 && b.tag(0, "\x7f""ELF", 4) && b.u8(4) == 2 &&
+                   b.u8(5) == 1;  // ELFCLASS64, ELFDATA2LSB
+    ck.check(name + " ident", identOk,
+             identOk ? "ELF64 little-endian" : "not an ELF64 LE file");
+    if (!identOk) return;
+    uint16_t type = b.u16(16);
+    uint16_t machine = b.u16(18);
+    ck.check(name + " type/machine", type == 3 && machine == 183,
+             "e_type=" + num(type) + " (3=ET_DYN) e_machine=" +
+                 num(machine) + " (183=AArch64)");
+    uint64_t phOff = b.u64(32);
+    uint16_t phEntSize = b.u16(54);
+    uint16_t phNum = b.u16(56);
+    struct Load { uint64_t off, vaddr, filesz; };
+    std::vector<Load> loads;
+    uint64_t dynOff = 0, dynFilesz = 0;
+    bool phOk = phEntSize >= 56 && b.ok(size_t(phOff), size_t(phNum) * phEntSize);
+    if (phOk) {
+        for (uint16_t i = 0; i < phNum; i++) {
+            size_t p = size_t(phOff) + size_t(i) * phEntSize;
+            uint32_t ptype = b.u32(p);
+            uint64_t off = b.u64(p + 8), vaddr = b.u64(p + 16);
+            uint64_t filesz = b.u64(p + 32);
+            if (ptype == 1) loads.push_back({off, vaddr, filesz});  // PT_LOAD
+            if (ptype == 2) { dynOff = off; dynFilesz = filesz; }   // PT_DYNAMIC
+        }
+    }
+    ck.check(name + " program headers", phOk && !loads.empty() && dynOff != 0,
+             num(phNum) + " phdr(s), " + num(loads.size()) +
+                 " PT_LOAD, PT_DYNAMIC " + (dynOff ? "present" : "missing"));
+    if (!phOk || dynOff == 0) return;
+    auto vaddrToOff = [&](uint64_t va, uint64_t& off) {
+        for (auto& l : loads)
+            if (va >= l.vaddr && va < l.vaddr + l.filesz) {
+                off = l.off + (va - l.vaddr);
+                return true;
+            }
+        return false;
+    };
+    uint64_t symtabVa = 0, strtabVa = 0, strsz = 0, syment = 24;
+    uint64_t hashVa = 0, gnuHashVa = 0;
+    for (uint64_t p = dynOff; p + 16 <= dynOff + dynFilesz && b.ok(size_t(p), 16);
+         p += 16) {
+        int64_t tag = int64_t(b.u64(size_t(p)));
+        uint64_t val = b.u64(size_t(p) + 8);
+        if (tag == 0) break;                    // DT_NULL
+        else if (tag == 6) symtabVa = val;      // DT_SYMTAB
+        else if (tag == 5) strtabVa = val;      // DT_STRTAB
+        else if (tag == 10) strsz = val;        // DT_STRSZ
+        else if (tag == 11) syment = val;       // DT_SYMENT
+        else if (tag == 4) hashVa = val;        // DT_HASH
+        else if (tag == 0x6ffffef5) gnuHashVa = val;  // DT_GNU_HASH
+    }
+    uint64_t symOff = 0, strOff = 0;
+    bool dynOk = symtabVa && strtabVa && vaddrToOff(symtabVa, symOff) &&
+                 vaddrToOff(strtabVa, strOff) && b.ok(size_t(strOff), size_t(strsz));
+    ck.check(name + " dynamic symbol table", dynOk,
+             dynOk ? "DT_SYMTAB/DT_STRTAB resolve inside PT_LOAD"
+                   : "DT_SYMTAB/DT_STRTAB missing or unresolvable");
+    if (!dynOk) return;
+    // Symbol count from DT_HASH nchain, else walk DT_GNU_HASH.
+    uint64_t symCount = 0;
+    uint64_t hashOff = 0;
+    if (hashVa && vaddrToOff(hashVa, hashOff) && b.ok(size_t(hashOff), 8))
+        symCount = b.u32(size_t(hashOff) + 4);
+    if (symCount == 0 && gnuHashVa && vaddrToOff(gnuHashVa, hashOff) &&
+        b.ok(size_t(hashOff), 16)) {
+        uint32_t nbuckets = b.u32(size_t(hashOff));
+        uint32_t symoffset = b.u32(size_t(hashOff) + 4);
+        uint32_t bloomSize = b.u32(size_t(hashOff) + 8);
+        size_t bucketsOff = size_t(hashOff) + 16 + size_t(bloomSize) * 8;
+        uint32_t maxSym = 0;
+        for (uint32_t i = 0; i < nbuckets; i++) {
+            uint32_t v = b.u32(bucketsOff + 4 * size_t(i));
+            if (v > maxSym) maxSym = v;
+        }
+        if (maxSym >= symoffset) {
+            size_t chainOff = bucketsOff + 4 * size_t(nbuckets) +
+                              4 * size_t(maxSym - symoffset);
+            uint32_t idx = maxSym;
+            while (b.ok(chainOff, 4) && !(b.u32(chainOff) & 1)) {
+                chainOff += 4;
+                idx++;
+                if (idx > maxSym + 1000000) break;
+            }
+            symCount = idx + 1;
+        }
+    }
+    std::vector<std::string> defined;
+    std::string entry;
+    bool symOk = symCount > 0 && syment >= 24;
+    for (uint64_t i = 0; symOk && i < symCount; i++) {
+        size_t p = size_t(symOff + i * syment);
+        if (!b.ok(p, 24)) { symOk = false; break; }
+        uint32_t nameIdx = b.u32(p);
+        uint16_t shndx = b.u16(p + 6);
+        if (nameIdx >= strsz) { symOk = false; break; }
+        if (shndx == 0 || nameIdx == 0) continue;  // undefined / null
+        size_t np = size_t(strOff) + nameIdx;
+        size_t end = np;
+        while (end < b.n && b.p[end] != 0) end++;
+        std::string sym = b.str(np, end - np);
+        defined.push_back(sym);
+        if (sym == "ANativeActivity_onCreate" ||
+            sym.rfind("Java_", 0) == 0)
+            entry = sym;
+    }
+    ck.check(name + " dynsym entries", symOk,
+             symOk ? num(symCount) + " symbol(s), " + num(defined.size()) +
+                         " defined"
+                   : "symbol table unreadable or name index out of strtab");
+    // Entry symbol is reported either way: a native-carrier .so is
+    // expected to export ANativeActivity_onCreate and an
+    // Activity-carrier .so a Java_* JNI entry, but structural
+    // verification alone does not fail an APK for its absence (the
+    // P1 sample .so exports neither).
+    ck.pass(name + " entry symbol",
+            entry.empty()
+                ? "no ANativeActivity_onCreate / Java_* export (reported)"
+                : entry);
+}
+
+// ------------------------------------------------------------------
+// ZIP / APK container verification (APNOTE + APK signing schemes).
+// ------------------------------------------------------------------
+struct ZipEntry {
+    std::string name;
+    uint16_t method = 0;
+    uint32_t crc = 0;
+    uint32_t compSize = 0, size = 0;
+    size_t localOff = 0, dataOff = 0;
+    std::vector<uint8_t> data;  // decompressed, when readable
+    bool dataOk = false;
+};
+
+bool endsWith(const std::string& s, const std::string& suffix) {
+    return s.size() >= suffix.size() &&
+           s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+}  // namespace
+
+Report verifyDexBytes(const std::vector<uint8_t>& bytes,
+                      const std::string& what) {
+    Checker ck;
+    verifyDexInto(ck, bytes, "dex[" + what + "]");
+    return ck.rep;
+}
+
+Report verifyApk(const std::string& path,
+                 const std::string& expectedCarrierClass) {
+    Checker ck;
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        ck.fail("apk open", "cannot open " + path);
+        return ck.rep;
+    }
+    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)),
+                               std::istreambuf_iterator<char>());
+    Bytes b{bytes.data(), bytes.size()};
+    ck.pass("apk size", num(b.n) + " bytes");
+
+    // End of central directory: scan the tail for PK\x05\x06 with a
+    // comment length that lands exactly on EOF.
+    size_t eocd = SIZE_MAX;
+    if (b.n >= 22) {
+        size_t scan = std::min(b.n, size_t(22 + 65535));
+        for (size_t i = b.n - 22 + 1; i-- > b.n - scan;) {
+            if (b.tag(i, "PK\x05\x06", 4) &&
+                i + 22 + b.u16(i + 20) == b.n) {
+                eocd = i;
+                break;
+            }
+        }
+    }
+    ck.check("zip end-of-central-directory", eocd != SIZE_MAX,
+             eocd != SIZE_MAX ? "found at " + num(eocd)
+                              : "no EOCD record in file tail");
+    if (eocd == SIZE_MAX) return ck.rep;
+    uint16_t entryCount = b.u16(eocd + 10);
+    uint32_t cdSize = b.u32(eocd + 12);
+    uint32_t cdOff = b.u32(eocd + 16);
+    bool cdShape = b.ok(cdOff, cdSize) && uint64_t(cdOff) + cdSize == eocd &&
+                   b.u16(eocd + 4) == 0 && b.u16(eocd + 6) == 0;
+    ck.check("zip central directory bounds", cdShape,
+             num(entryCount) + " entries, CD at " + num(cdOff) + " size " +
+                 num(cdSize));
+
+    // Parse central directory, then cross-check each local header.
+    std::vector<ZipEntry> entries;
+    bool cdOk = cdShape;
+    std::string cdErr;
+    size_t pos = cdOff;
+    for (uint16_t i = 0; cdOk && i < entryCount; i++) {
+        if (!b.ok(pos, 46) || !b.tag(pos, "PK\x01\x02", 4)) {
+            cdOk = false;
+            cdErr = "central directory entry " + num(i) + " malformed";
+            break;
+        }
+        ZipEntry e;
+        e.method = b.u16(pos + 10);
+        e.crc = b.u32(pos + 16);
+        e.compSize = b.u32(pos + 20);
+        e.size = b.u32(pos + 24);
+        uint16_t nameLen = b.u16(pos + 28);
+        uint16_t extraLen = b.u16(pos + 30);
+        uint16_t commentLen = b.u16(pos + 32);
+        e.localOff = b.u32(pos + 42);
+        if (!b.ok(pos + 46, size_t(nameLen) + extraLen + commentLen)) {
+            cdOk = false;
+            cdErr = "central directory entry " + num(i) + " overruns CD";
+            break;
+        }
+        e.name = b.str(pos + 46, nameLen);
+        entries.push_back(e);
+        pos += 46 + nameLen + extraLen + commentLen;
+    }
+    if (cdOk && pos != size_t(cdOff) + cdSize) {
+        cdOk = false;
+        cdErr = "central directory entries do not fill the CD region";
+    }
+    ck.check("zip central directory entries", cdOk,
+             cdOk ? num(entries.size()) + " entries parsed" : cdErr);
+    for (auto& e : entries) ck.rep.entryNames.push_back(e.name);
+
+    // Entry names: unique, relative, forward slashes, no dot-dot.
+    bool namesOk = true;
+    std::string nameErr;
+    std::set<std::string> seen;
+    for (auto& e : entries) {
+        if (e.name.empty() || e.name[0] == '/' ||
+            e.name.find('\\') != std::string::npos ||
+            e.name.find("../") != std::string::npos ||
+            endsWith(e.name, "/..") || e.name == "..") {
+            namesOk = false;
+            nameErr = "bad entry name '" + e.name + "'";
+        }
+        if (!seen.insert(e.name).second) {
+            namesOk = false;
+            nameErr = "duplicate entry '" + e.name + "'";
+        }
+    }
+    std::string order;
+    for (auto& e : entries) order += (order.empty() ? "" : ", ") + e.name;
+    ck.check("zip entry names/order", namesOk,
+             namesOk ? order : nameErr);
+
+    // Local headers must agree with the central directory; entry data
+    // CRC32 is recomputed (inflating deflated entries).
+    bool localOk = true, crcOk = true;
+    std::string localErr, crcErr;
+    for (auto& e : entries) {
+        size_t lp = e.localOff;
+        if (!b.ok(lp, 30) || !b.tag(lp, "PK\x03\x04", 4)) {
+            localOk = false;
+            localErr = "entry '" + e.name + "' local header missing";
+            continue;
+        }
+        uint16_t flags = b.u16(lp + 6);
+        uint16_t method = b.u16(lp + 8);
+        uint32_t crc = b.u32(lp + 14);
+        uint32_t compSize = b.u32(lp + 18);
+        uint32_t size = b.u32(lp + 22);
+        uint16_t nameLen = b.u16(lp + 26);
+        uint16_t extraLen = b.u16(lp + 28);
+        std::string localName = b.str(lp + 30, nameLen);
+        e.dataOff = lp + 30 + nameLen + extraLen;
+        if (localName != e.name || method != e.method) {
+            localOk = false;
+            localErr = "entry '" + e.name +
+                       "' local name/method disagrees with CD";
+        }
+        if (!(flags & 0x08) &&
+            (crc != e.crc || compSize != e.compSize || size != e.size)) {
+            localOk = false;
+            localErr = "entry '" + e.name +
+                       "' local crc/sizes disagree with CD";
+        }
+        if (!b.ok(e.dataOff, e.compSize)) {
+            crcOk = false;
+            crcErr = "entry '" + e.name + "' data overruns file";
+            continue;
+        }
+        if (e.method == 0) {  // stored
+            e.data.assign(b.p + e.dataOff, b.p + e.dataOff + e.compSize);
+            e.dataOk = true;
+        } else if (e.method == 8) {  // deflated
+            e.dataOk = inflate(b.p + e.dataOff, e.compSize, e.data);
+            if (!e.dataOk) {
+                crcOk = false;
+                crcErr = "entry '" + e.name + "' deflate stream invalid";
+                continue;
+            }
+        } else {
+            crcOk = false;
+            crcErr = "entry '" + e.name + "' unsupported method " +
+                     num(e.method);
+            continue;
+        }
+        if (e.data.size() != e.size ||
+            crc32(e.data.data(), e.data.size()) != e.crc) {
+            crcOk = false;
+            crcErr = "entry '" + e.name + "' CRC32/size mismatch";
+        }
+    }
+    ck.check("zip local headers agree with CD", localOk,
+             localOk ? "name/method/crc/sizes consistent" : localErr);
+    ck.check("zip entry CRC32 recomputed", crcOk,
+             crcOk ? "all entries match CD CRC32 and size" : crcErr);
+
+    auto findEntry = [&](const std::string& n) -> const ZipEntry* {
+        for (auto& e : entries)
+            if (e.name == n) return &e;
+        return nullptr;
+    };
+
+    // classes*.dex numbering: classes.dex, classes2.dex, ... with no
+    // gaps and no other dex names at the root.
+    std::vector<const ZipEntry*> dexEntries;
+    bool dexNamesOk = true;
+    std::string dexNameErr;
+    std::set<int> dexNumbers;
+    for (auto& e : entries) {
+        if (!endsWith(e.name, ".dex") ||
+            e.name.find('/') != std::string::npos)
+            continue;
+        int number = -1;
+        if (e.name == "classes.dex") number = 1;
+        else if (e.name.rfind("classes", 0) == 0) {
+            std::string mid =
+                e.name.substr(7, e.name.size() - 7 - 4);
+            bool digits = !mid.empty() &&
+                          mid.find_first_not_of("0123456789") ==
+                              std::string::npos;
+            if (digits) number = std::stoi(mid);
+        }
+        if (number < 2 && e.name != "classes.dex") {
+            dexNamesOk = false;
+            dexNameErr = "unexpected dex entry name '" + e.name + "'";
+        } else {
+            dexNumbers.insert(number);
+            dexEntries.push_back(&e);
+        }
+    }
+    if (dexNamesOk && !dexNumbers.empty()) {
+        int expect = 1;
+        for (int n : dexNumbers)
+            if (n != expect++) {
+                dexNamesOk = false;
+                dexNameErr = "classes*.dex numbering has a gap";
+            }
+    }
+    std::sort(dexEntries.begin(), dexEntries.end(),
+              [](const ZipEntry* a, const ZipEntry* b2) {
+                  return a->name.size() < b2->name.size() ||
+                         (a->name.size() == b2->name.size() &&
+                          a->name < b2->name);
+              });
+    ck.check("zip classes*.dex numbering", dexNamesOk,
+             dexEntries.empty()
+                 ? "no DEX entries (native carrier)"
+                 : num(dexEntries.size()) + " dex file(s), numbering " +
+                       (dexNamesOk ? "contiguous" : dexNameErr));
+
+    // Alignment: stored dex / manifest / resources.arsc data starts
+    // 4-byte aligned; stored .so data starts page (4096) aligned so
+    // it can be mapped directly.
+    bool alignOk = true;
+    std::string alignErr, alignDetail;
+    for (auto& e : entries) {
+        bool needs4 = e.name == "AndroidManifest.xml" ||
+                      e.name == "resources.arsc" ||
+                      (endsWith(e.name, ".dex") &&
+                       e.name.find('/') == std::string::npos);
+        bool isSo = endsWith(e.name, ".so");
+        if (!needs4 && !isSo) continue;
+        if (e.method != 0) {
+            alignDetail += (alignDetail.empty() ? "" : "; ") + e.name +
+                           " deflated (alignment n/a)";
+            continue;
+        }
+        size_t want = isSo ? 4096 : 4;
+        alignDetail += (alignDetail.empty() ? "" : "; ") + e.name + "@" +
+                       num(e.dataOff);
+        if (e.dataOff % want != 0) {
+            alignOk = false;
+            alignErr = e.name + " data at " + num(e.dataOff) +
+                       " not " + num(want) + "-byte aligned";
+        }
+    }
+    ck.check("zip entry alignment", alignOk,
+             alignOk ? alignDetail : alignErr);
+
+    // Signing: v1 JAR entries and/or APK Signature Scheme v2/v3
+    // signing block immediately before the central directory.
+    bool v1 = findEntry("META-INF/MANIFEST.MF") &&
+              (findEntry("META-INF/CERT.SF") ||
+               findEntry("META-INF/ANDROIDD.SF")) &&
+              (findEntry("META-INF/CERT.RSA") ||
+               findEntry("META-INF/CERT.EC") ||
+               findEntry("META-INF/CERT.DSA"));
+    bool v2 = false, v3 = false, blockShape = false;
+    if (cdOff >= 24 && b.tag(cdOff - 16, "APK Sig Block 42", 16)) {
+        uint64_t footerSize = b.u64(cdOff - 24);
+        if (footerSize + 8 <= cdOff) {
+            size_t blockStart = size_t(cdOff - (footerSize + 8));
+            uint64_t headerSize = b.u64(blockStart);
+            blockShape = headerSize == footerSize;
+            size_t p = blockStart + 8;
+            size_t pairsEnd = cdOff - 24;
+            while (blockShape && p + 12 <= pairsEnd) {
+                uint64_t pairLen = b.u64(p);
+                if (pairLen < 4 || p + 8 + pairLen > pairsEnd) {
+                    blockShape = false;
+                    break;
+                }
+                uint32_t id = b.u32(p + 8);
+                if (id == 0x7109871a) v2 = true;        // v2 scheme
+                if (id == 0xf05368c0 || id == 0x1b93ad61) v3 = true;
+                p += 8 + size_t(pairLen);
+            }
+            blockShape = blockShape && p == pairsEnd;
+        }
+    }
+    bool signed_ = v1 || v2 || v3;
+    ck.check("signing v1 entries (MANIFEST.MF/CERT.SF/CERT.RSA)",
+             v1 || (v2 || v3),
+             v1 ? "present"
+                : (signed_ ? "absent, v2/v3 signing block present"
+                           : "absent and no signing block"));
+    ck.check("signing block v2/v3 magic",
+             (blockShape && (v2 || v3)) || v1,
+             (v2 || v3)
+                 ? std::string("APK Sig Block 42 present,") +
+                       (v2 ? " v2" : "") + (v3 ? " v3" : "") +
+                       (blockShape ? "" : " (block structure invalid)")
+                 : (v1 ? "absent, v1 signing present"
+                       : "absent and no v1 signing"));
+
+    // Manifest.
+    ManifestInfo mi;
+    const ZipEntry* manifest = findEntry("AndroidManifest.xml");
+    ck.check("apk AndroidManifest.xml present", manifest != nullptr,
+             manifest ? num(manifest->size) + " bytes" : "missing");
+    if (manifest && manifest->dataOk) {
+        mi = verifyAxml(ck, manifest->data);
+        ck.rep.packageName = mi.packageName;
+        ck.rep.mainActivity = mi.mainActivity;
+        ck.rep.permissions = mi.permissions;
+    }
+
+    // DEX files.
+    for (auto* e : dexEntries)
+        if (e->dataOk) verifyDexInto(ck, e->data, "dex[" + e->name + "]");
+        else ck.fail("dex[" + e->name + "]", "entry data unreadable");
+    bool hasDex = !dexEntries.empty();
+    if (mi.parsed)
+        ck.check("apk hasCode vs DEX presence",
+                 !mi.hasCode || hasDex,
+                 std::string("hasCode=") + (mi.hasCode ? "true" : "false") +
+                     ", dex " + (hasDex ? "present" : "absent") +
+                     (mi.hasCode && !hasDex
+                          ? " (hasCode true but no classes.dex)"
+                          : ""));
+
+    // Native libraries.
+    bool anySo = false;
+    for (auto& e : entries) {
+        if (!endsWith(e.name, ".so")) continue;
+        anySo = true;
+        if (e.dataOk) verifyElf(ck, e.data, e.name);
+        else ck.fail("elf[" + e.name + "]", "entry data unreadable");
+    }
+    if (!anySo) ck.pass("elf libraries", "no .so entries");
+    if (mi.nativeActivity && !mi.libName.empty()) {
+        std::string want = "lib/arm64-v8a/lib" + mi.libName + ".so";
+        bool found = findEntry(want) != nullptr;
+        // Other ABIs are acceptable; only fail if no lib<name>.so at all.
+        if (!found)
+            for (auto& e : entries)
+                if (endsWith(e.name, "/lib" + mi.libName + ".so"))
+                    found = true;
+        ck.check("apk lib_name library present", found,
+                 found ? want : "no lib" + mi.libName + ".so in APK");
+    }
+
+    // Expected carrier class: the only class defined across all DEXes.
+    if (!expectedCarrierClass.empty()) {
+        std::string want = expectedCarrierClass;
+        if (want.size() >= 3 && want.front() == 'L' && want.back() == ';') {
+            want = want.substr(1, want.size() - 2);
+            std::replace(want.begin(), want.end(), '/', '.');
+        }
+        bool only = ck.rep.dexClassNames.size() == 1 &&
+                    ck.rep.dexClassNames[0] == want;
+        std::string got;
+        for (auto& c : ck.rep.dexClassNames)
+            got += (got.empty() ? "" : ", ") + c;
+        ck.check("dex carrier class is sole defined class", only,
+                 "expected " + want + ", defined: " +
+                     (got.empty() ? std::string("(none)") : got));
+    }
+    return ck.rep;
+}
+
+}  // namespace aster::verify
