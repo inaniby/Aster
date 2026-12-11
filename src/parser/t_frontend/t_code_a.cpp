@@ -1,7 +1,8 @@
 // @code scheme-A subset parser — implementation. See t_code_a.h for the
-// accept/reject rules. Mirrors tiecc's code_a.cpp statement forms and
-// member-fragment detection (looks_like_method_decl / looks_like_field_decl
-// / looks_like_var_decl), adapted to the .t token kinds and the TJ* AST.
+// accept/reject rules. Mirrors tiecc's code_a.cpp statement forms,
+// adapted to the .t token kinds and the TJ* AST. P6 third segment
+// (S4-AT-7 (a)): class-member fragments parse into TJMemberDecl nodes
+// instead of failing TD-F-504.
 #include "parser/t_frontend/t_code_a.h"
 
 #include <deque>
@@ -62,8 +63,9 @@ TNodePos rangeFrom(const TToken& first, const TToken& last) {
 class CodeAParser {
 public:
     CodeAParser(const std::vector<TToken>& tokens, const std::string& source,
-                const TNodePos& whole)
-        : toks_(tokens), source_(source), whole_(whole) {}
+                const TNodePos& whole, bool memberContext = false)
+        : toks_(tokens), source_(source), whole_(whole),
+          memberContext_(memberContext) {}
 
     std::vector<TJStmtPtr> parseStatementList() {
         std::vector<TJStmtPtr> out;
@@ -76,15 +78,53 @@ public:
             // closing half `} catch (...) { ... }` / `} finally {...}`
             // whose `try {` sat in an earlier @code block with .t
             // statements between (Java/JVM_反射.t 设置字段值). Only at
-            // the top level of a slice, never inside a block.
+            // the top level of a slice, never inside a block. P6 third
+            // segment: the same closing shape covers split anonymous
+            // classes / lambdas (`} });`).
             if (check(TTokenKind::RBrace)) {
                 out.push_back(parseTryCloseFragment());
                 continue;
             }
-            TJStmtPtr stmt = parseStatement();
-            if (stmt) out.push_back(stmt);
+            try {
+                TJStmtPtr stmt = memberContext_ ? parseMemberOrStatement()
+                                                : parseStatement();
+                if (stmt) out.push_back(stmt);
+            } catch (const TParseError& e) {
+                // Split-@code open fragment: the slice ends inside an
+                // unclosed construct whose body is .t code, closed by
+                // a later @code slice (e.g. Java/JVM_多线程.t
+                // `execute(new Runnable() { @Override public void
+                // run() {`). The whole slice stays registered verbatim
+                // in the block binding record; this fragment node only
+                // marks the shape, exactly like the split-try
+                // fragments. A balanced slice that fails to parse is
+                // a real error and rethrows.
+                if (!looksLikeSplitOpen(e)) throw;
+                auto frag = std::make_shared<TJStmt>();
+                frag->kind = TJStmtKind::Fragment;
+                frag->fragmentKind = "split-open";
+                frag->pos = whole_;
+                out.push_back(frag);
+                pos_ = toks_.size();
+                pushed_.clear();
+            }
         }
         return out;
+    }
+
+    // True when the parse failure is the slice running out inside an
+    // unclosed construct: net-positive brace balance over the whole
+    // slice, or an unclosed-block error after consuming to the end.
+    bool looksLikeSplitOpen(const TParseError& e) {
+        if (e.code() != "TD-F-201") return false;
+        int braces = 0;
+        for (const TToken& t : toks_) {
+            if (t.kind == TTokenKind::LBrace) ++braces;
+            else if (t.kind == TTokenKind::RBrace) --braces;
+        }
+        if (braces > 0) return true;
+        return atEnd() &&
+               e.message().find("未闭合") != std::string::npos;
     }
 
     // `} catch (T e) { ... }` (possibly repeated catches, optional
@@ -106,8 +146,10 @@ public:
             TJCatch c;
             c.pos = posOf(current());
             c.type = parseType();
-            if (check(TTokenKind::Pipe))
-                failUnsupported("多 catch 类型 (T1 | T2 e) 不在方案 A 子集内");
+            while (check(TTokenKind::Pipe)) {
+                advance(); // |
+                c.extraTypes.push_back(parseType());
+            }
             c.name = expectIdent("catch 参数名").text;
             expect(TTokenKind::RParen, ")");
             // `} catch (...) {` at slice end: the body is .t code and
@@ -133,6 +175,74 @@ public:
                 return stmt;
             }
             stmt->finallyBody = parseBlock();
+        }
+        // P6 third segment split-close continuations: `} });`
+        // closing a split anonymous class / lambda, `} else { ... }`
+        // closing a split if. Consume the continuation tokens (the
+        // raw text stays in the block binding record); a following
+        // ordinary statement is left for the caller.
+        if (isCurIdent("else")) {
+            advance(); // else
+            stmt->fragmentKind = "else-close";
+            stmt->hasElse = true;
+            if (isCurIdent("if")) {
+                advance(); // if
+                expect(TTokenKind::LParen, "(");
+                stmt->cond = parseExpression();
+                expect(TTokenKind::RParen, ")");
+            }
+            if (check(TTokenKind::LBrace) &&
+                pos_ + 1 >= toks_.size() && pushed_.empty()) {
+                advance(); // { — body is .t code, closed later
+            } else {
+                stmt->elseBranch = parseBlockOrSingle();
+            }
+        } else {
+            int depth = 0;
+            bool consumed = false;
+            while (!atEnd()) {
+                TTokenKind k = current().kind;
+                if (k == TTokenKind::RBrace && depth == 0) {
+                    advance();
+                    consumed = true;
+                    continue;
+                }
+                if (k == TTokenKind::RParen ||
+                    k == TTokenKind::RBracket) {
+                    advance();
+                    consumed = true;
+                    if (depth > 0) --depth;
+                    continue;
+                }
+                if (k == TTokenKind::LParen ||
+                    k == TTokenKind::LBracket) {
+                    advance();
+                    consumed = true;
+                    ++depth;
+                    continue;
+                }
+                if ((k == TTokenKind::Dot || k == TTokenKind::Comma) &&
+                    depth == 0) {
+                    // `.method(...)` / `, arg)` continuation: consume
+                    // through the closing paren/semicolon below.
+                    advance();
+                    consumed = true;
+                    continue;
+                }
+                if (k == TTokenKind::Semicolon && depth == 0) {
+                    advance();
+                    consumed = true;
+                    break;
+                }
+                if (consumed && depth > 0) {
+                    // Argument tokens inside the continuation parens.
+                    advance();
+                    continue;
+                }
+                break;
+            }
+            if (consumed && !any && !stmt->hasFinally)
+                stmt->fragmentKind = "close-continuation";
         }
         stmt->pos = rangeFrom(begin, prev());
         return stmt;
@@ -170,6 +280,8 @@ private:
     TToken lastConsumed_;
     bool hasLast_ = false;
     int loopDepth_ = 0;
+    int switchDepth_ = 0;
+    bool memberContext_ = false; // class-level @code: members on top
     int anonLambdaDepth_ = 0; // anonymous-class / lambda nesting level
 
     // -- cursor ------------------------------------------------------------
@@ -223,12 +335,6 @@ private:
              "暂不支持：@code 的该 Java 形态不在方案 A 子集内，第 3 阶段仍"
              "不支持该形态：" +
                  what + kUnsupportedSuffix,
-             whole_);
-    }
-    [[noreturn]] void failMemberFragment(const std::string& what) {
-        fail("TD-F-504",
-             "类成员片段不在方案 A 子集内：" + what +
-                 "；@code 只接受方法体语句，该成员片段须 P7 处理",
              whole_);
     }
 
@@ -298,30 +404,59 @@ private:
         return block;
     }
 
+    // Class-level @code (memberContext): a top-level declaration is
+    // a class member; anything else falls back to the statement
+    // parser so a stray statement still parses (and stays visible
+    // in the binding record) instead of failing the whole file.
+    TJStmtPtr parseMemberOrStatement() {
+        if (looksLikeMemberDecl(true)) return parseMemberStmt();
+        return parseStatement();
+    }
+
+    TJStmtPtr parseMemberStmt() {
+        auto stmt = std::make_shared<TJStmt>();
+        stmt->kind = TJStmtKind::Member;
+        stmt->member = parseMemberDecl();
+        stmt->annotations = stmt->member.annotations;
+        stmt->pos = stmt->member.pos;
+        return stmt;
+    }
+
     TJStmtPtr parseStatement() {
         if (check(TTokenKind::Semicolon)) {
             advance();
             return nullptr; // empty statement
         }
-        if (check(TTokenKind::LBrace))
-            failUnsupported("裸块 { … } 只可作 if/循环/try 的体，不能作独立语句");
-        if (check(TTokenKind::At))
-            failUnsupported("注解不在方案 A 子集内");
-        if (isCurIdent("switch"))
-            failUnsupported("switch 请改用 假如");
-        if (isCurIdent("synchronized"))
-            failUnsupported("synchronized 不在方案 A 子集内");
-        if (isCurIdent("assert"))
-            failUnsupported("assert 不在方案 A 子集内");
+        // Block annotations (@Override, @SuppressWarnings(...)):
+        // recorded on the following member/statement, never dropped.
+        if (check(TTokenKind::At) && !isAnnotationTypeDecl()) {
+            std::vector<std::string> anns = parseJavaAnnotations();
+            TJStmtPtr stmt = looksLikeMemberDecl() ? parseMemberStmt()
+                                                   : parseStatement();
+            if (stmt) {
+                anns.insert(anns.end(), stmt->annotations.begin(),
+                            stmt->annotations.end());
+                stmt->annotations = anns;
+                if (stmt->kind == TJStmtKind::Member)
+                    stmt->member.annotations = anns;
+            }
+            return stmt;
+        }
+        if (check(TTokenKind::LBrace)) return parseBlock();
+        if (isCurIdent("switch")) return parseSwitch();
+        if (isCurIdent("synchronized") &&
+            peekAt(1).kind == TTokenKind::LParen)
+            return parseSynchronized();
+        if (isCurIdent("assert")) return parseAssert();
         if (isCurIdent("class") || isCurIdent("interface") ||
-            isCurIdent("enum"))
-            failMemberFragment("类/接口/枚举声明");
+            isCurIdent("enum") || isAnnotationTypeDecl())
+            return parseMemberStmt(); // local / nested type declaration
         if (isCurIdent("package") || isCurIdent("import"))
             failUnsupported("包/导入声明不在方案 A 子集内");
         if (isCurIdent("case") || isCurIdent("default"))
-            failUnsupported("case/default 只在 switch 内出现，switch 不在方案 A 子集内");
+            failUnsupported("case/default 只在 switch 内出现");
         if (isCurIdent("extends") || isCurIdent("implements"))
-            failMemberFragment("继承/实现声明");
+            failUnsupported("继承/实现声明只在类声明内出现");
         if (isCurIdent("if")) return parseIf();
         if (isCurIdent("for")) return parseFor();
         if (isCurIdent("while")) return parseWhile();
@@ -331,10 +466,7 @@ private:
         if (isCurIdent("throw")) return parseThrow();
         if (isCurIdent("break") || isCurIdent("continue"))
             return parseBreakContinue();
-        if (looksLikeMethodDecl())
-            failMemberFragment("方法/构造声明");
-        if (looksLikeFieldDecl())
-            failMemberFragment("字段声明");
+        if (looksLikeMemberDecl()) return parseMemberStmt();
         if (looksLikeVarDecl()) {
             std::vector<TJStmtPtr> decls = parseVarDeclList();
             if (decls.size() == 1) return decls[0];
@@ -353,6 +485,88 @@ private:
         auto stmt = std::make_shared<TJStmt>();
         stmt->kind = TJStmtKind::ExprStmt;
         stmt->expr = expr;
+        stmt->pos = rangeFrom(begin, prev());
+        return stmt;
+    }
+
+    TJStmtPtr parseSwitch() {
+        TToken begin = advance(); // switch
+        expect(TTokenKind::LParen, "(");
+        auto stmt = std::make_shared<TJStmt>();
+        stmt->kind = TJStmtKind::Switch;
+        stmt->expr = parseExpression();
+        expect(TTokenKind::RParen, ")");
+        expect(TTokenKind::LBrace, "{");
+        ++switchDepth_;
+        while (!atEnd() && !check(TTokenKind::RBrace)) {
+            if (check(TTokenKind::Semicolon)) {
+                advance();
+                continue;
+            }
+            TJSwitchCase group;
+            group.pos = posOf(current());
+            if (isCurIdent("case")) {
+                advance(); // case
+                group.label = parseExpression();
+            } else if (isCurIdent("default")) {
+                advance(); // default
+                group.isDefault = true;
+            } else {
+                failAtCurrent("TD-F-201",
+                              "switch 体内期望 case/default");
+            }
+            // Arrow form `case X -> stmt;` / `case X -> { ... }`.
+            if (check(TTokenKind::Arrow)) {
+                advance(); // ->
+                TJStmtPtr body = check(TTokenKind::LBrace)
+                                     ? parseBlock()
+                                     : parseStatement();
+                if (body) group.stmts.push_back(body);
+                stmt->switchCases.push_back(group);
+                continue;
+            }
+            expect(TTokenKind::Colon, ":");
+            while (!atEnd() && !check(TTokenKind::RBrace) &&
+                   !isCurIdent("case") && !isCurIdent("default")) {
+                if (check(TTokenKind::Semicolon)) {
+                    advance();
+                    continue;
+                }
+                TJStmtPtr inner = parseStatement();
+                if (inner) group.stmts.push_back(inner);
+            }
+            stmt->switchCases.push_back(group);
+        }
+        --switchDepth_;
+        if (atEnd())
+            fail("TD-F-201", "switch 块未闭合，缺少 }", posOf(begin));
+        advance(); // }
+        stmt->pos = rangeFrom(begin, prev());
+        return stmt;
+    }
+
+    TJStmtPtr parseSynchronized() {
+        TToken begin = advance(); // synchronized
+        expect(TTokenKind::LParen, "(");
+        auto stmt = std::make_shared<TJStmt>();
+        stmt->kind = TJStmtKind::Synchronized;
+        stmt->expr = parseExpression();
+        expect(TTokenKind::RParen, ")");
+        stmt->body = parseBlock();
+        stmt->pos = rangeFrom(begin, prev());
+        return stmt;
+    }
+
+    TJStmtPtr parseAssert() {
+        TToken begin = advance(); // assert
+        auto stmt = std::make_shared<TJStmt>();
+        stmt->kind = TJStmtKind::Assert;
+        stmt->expr = parseExpression();
+        if (check(TTokenKind::Colon)) {
+            advance(); // :
+            stmt->cond = parseExpression();
+        }
+        expectStmtEnd();
         stmt->pos = rangeFrom(begin, prev());
         return stmt;
     }
@@ -514,10 +728,31 @@ private:
 
     TJStmtPtr parseTry() {
         TToken begin = advance(); // try
-        if (check(TTokenKind::LParen))
-            failUnsupported("try-with-resources 不在方案 A 子集内");
         auto stmt = std::make_shared<TJStmt>();
         stmt->kind = TJStmtKind::Try;
+        // Try-with-resources: `try (Type name = init; ...)` — the
+        // resource declarations ride in stmt->resources (P6 third
+        // segment; 数据存储/结绳_Properties.t).
+        if (check(TTokenKind::LParen)) {
+            advance(); // (
+            while (!check(TTokenKind::RParen)) {
+                if (looksLikeVarDecl()) {
+                    std::vector<TJStmtPtr> decls =
+                        parseVarDeclarators();
+                    for (auto& d : decls) stmt->resources.push_back(d);
+                } else {
+                    // Bare resource expression (Java 9 form).
+                    auto res = std::make_shared<TJStmt>();
+                    res->kind = TJStmtKind::ExprStmt;
+                    res->expr = parseExpression();
+                    res->pos = res->expr->pos;
+                    stmt->resources.push_back(res);
+                }
+                if (!check(TTokenKind::Semicolon)) break;
+                advance(); // ;
+            }
+            expect(TTokenKind::RParen, ")");
+        }
         // P6 batch 2 split-@code try: the slice ends inside the try
         // block (`try {` alone, or with prefix Java statements as in
         // JVM_反射.t 根据类型寻找字段2); the rest of the body is .t
@@ -551,8 +786,9 @@ private:
             TJCatch c;
             c.pos = posOf(current());
             c.type = parseType();
-            if (check(TTokenKind::Pipe)) {
-                failUnsupported("多 catch 类型 (T1 | T2 e) 不在方案 A 子集内");
+            while (check(TTokenKind::Pipe)) {
+                advance(); // |
+                c.extraTypes.push_back(parseType());
             }
             c.name = expectIdent("catch 参数名").text;
             expect(TTokenKind::RParen, ")");
@@ -564,7 +800,8 @@ private:
             stmt->hasFinally = true;
             stmt->finallyBody = parseBlock();
         }
-        if (stmt->catches.empty() && !stmt->hasFinally)
+        if (stmt->catches.empty() && !stmt->hasFinally &&
+            stmt->resources.empty())
             fail("TD-F-201", "try 后须跟 catch 或 finally", posOf(begin));
         stmt->pos = rangeFrom(begin, prev());
         return stmt;
@@ -586,12 +823,7 @@ private:
 
     TJStmtPtr parseThrow() {
         TToken begin = advance(); // throw
-        // Only `throw new <bound exception>(...)` is accepted.
-        if (!isCurIdent("new"))
-            failUnsupported("throw 只许 throw new <已绑定异常>(…)");
         TJExprPtr expr = parseExpression();
-        if (expr->kind != TJExprKind::New)
-            failUnsupported("throw 只许 throw new <已绑定异常>(…)");
         expectStmtEnd();
         auto stmt = std::make_shared<TJStmt>();
         stmt->kind = TJStmtKind::Throw;
@@ -603,9 +835,15 @@ private:
     TJStmtPtr parseBreakContinue() {
         TToken begin = advance(); // break / continue
         bool isBreak = begin.text == "break";
-        if (loopDepth_ == 0)
+        // Optional label: `break outer;`
+        bool hasLabel = !atEnd() && isIdentTok(current()) &&
+                        current().line() == begin.line();
+        if (hasLabel) advance();
+        if (!hasLabel && loopDepth_ == 0 &&
+            !(isBreak && switchDepth_ > 0))
             fail("TD-F-201",
-                 isBreak ? "break 只许在循环内" : "continue 只许在循环内",
+                 isBreak ? "break 只许在循环/switch 内"
+                         : "continue 只许在循环内",
                  posOf(begin));
         expectStmtEnd();
         auto stmt = std::make_shared<TJStmt>();
@@ -803,6 +1041,407 @@ private:
         }
     }
 
+    // -- member fragments (P6 third segment, S4-AT-7 (a)) ----------------
+    //
+    // Field / method / constructor / nested type / initializer
+    // declarations inside @code. Parsed into TJMemberDecl; lowering
+    // injects the signature into the class model and records a
+    // binding:code-member entry, the Java text stays verbatim in the
+    // block binding record for P7 degradation.
+
+    bool isAnnotationTypeDecl() {
+        return check(TTokenKind::At) && peekAt(1).kind == TTokenKind::Ident &&
+               peekAt(1).text == "interface";
+    }
+
+    // `@Override`, `@SuppressWarnings("x")`, `@a.b.C(k = v)` — names
+    // recorded, argument tokens skipped balanced (raw text remains
+    // in the block binding record).
+    std::vector<std::string> parseJavaAnnotations() {
+        std::vector<std::string> out;
+        while (check(TTokenKind::At) && !isAnnotationTypeDecl()) {
+            advance(); // @
+            std::string name = expectIdent("注解名").text;
+            while (check(TTokenKind::Dot)) {
+                advance();
+                name += "." + expectIdent("注解名").text;
+            }
+            if (check(TTokenKind::LParen)) {
+                int depth = 0;
+                do {
+                    if (check(TTokenKind::LParen)) ++depth;
+                    else if (check(TTokenKind::RParen)) --depth;
+                    advance();
+                } while (!atEnd() && depth > 0);
+            }
+            out.push_back(name);
+        }
+        return out;
+    }
+
+    std::vector<std::string> parseJavaModifiers() {
+        std::vector<std::string> out;
+        while (!atEnd() && isIdentTok(current()) &&
+               (isJavaModifier(current().text) ||
+                current().text == "default" ||
+                current().text == "sealed")) {
+            // `default` is a modifier only before a method type; a
+            // field/type named default cannot occur in Java.
+            out.push_back(advance().text);
+        }
+        return out;
+    }
+
+    static bool hasModifier(const std::vector<std::string>& mods,
+                            const char* word) {
+        for (const std::string& m : mods)
+            if (m == word) return true;
+        return false;
+    }
+
+    // Skip a balanced `<...>` generic parameter/argument list at the
+    // cursor, returning the first identifier of each top-level
+    // comma segment (`<T extends Foo, U>` -> {T, U}).
+    std::vector<std::string> skipGenericParams() {
+        std::vector<std::string> names;
+        if (!check(TTokenKind::Less)) return names;
+        int depth = 0;
+        bool segmentStart = true;
+        while (!atEnd()) {
+            TTokenKind k = current().kind;
+            if (k == TTokenKind::Less) {
+                ++depth;
+                advance();
+                continue;
+            }
+            if (k == TTokenKind::Greater) {
+                --depth;
+                advance();
+                if (depth == 0) break;
+                continue;
+            }
+            if (k == TTokenKind::ShiftRight) {
+                depth -= 2;
+                advance();
+                if (depth <= 0) break;
+                continue;
+            }
+            if (k == TTokenKind::ShiftRightUnsigned) {
+                depth -= 3;
+                advance();
+                if (depth <= 0) break;
+                continue;
+            }
+            if (depth == 1 && k == TTokenKind::Comma) {
+                segmentStart = true;
+                advance();
+                continue;
+            }
+            if (depth == 1 && segmentStart && isIdentTok(current())) {
+                names.push_back(current().text);
+                segmentStart = false;
+            }
+            advance();
+        }
+        return names;
+    }
+
+    // `atMemberLevel` is true only where a declaration really is a
+    // class member (top of a class-level @code block, nested/anon
+    // class body): there an unmodified `Type name;` is a field and
+    // `Name(...)` a constructor. Inside a method body the same
+    // shapes are a local variable / a call.
+    bool looksLikeMemberDecl(bool atMemberLevel = false) {
+        CursorSave save = saveCursor();
+        bool result = false;
+        try {
+            (void)parseJavaAnnotations();
+            std::vector<std::string> mods = parseJavaModifiers();
+            bool nonFinal = false;
+            for (const std::string& m : mods)
+                if (m != "final") nonFinal = true;
+            if (isCurIdent("class") || isCurIdent("interface") ||
+                isCurIdent("enum") || isCurIdent("record") ||
+                isAnnotationTypeDecl()) {
+                result = true;
+            } else if (check(TTokenKind::LBrace)) {
+                // Initializer block: `static { ... }` anywhere, a
+                // bare `{ ... }` only at class level.
+                result = atMemberLevel || hasModifier(mods, "static");
+            } else {
+                if (check(TTokenKind::Less)) (void)skipGenericParams();
+                TJTypeRef type = parseType();
+                static const char* kNotType[] = {
+                    "new", "return", "if", "else", "for", "while",
+                    "do", "try", "catch", "finally", "throw", "switch",
+                    "case", "default", "break", "continue", "this",
+                    "super", "instanceof", "assert", "synchronized",
+                };
+                for (const char* kw : kNotType)
+                    if (type.name == kw) {
+                        restoreCursor(save);
+                        return false;
+                    }
+                if (check(TTokenKind::LParen)) {
+                    // Constructor: `Name(...)` / `#cls<Name>(...)`.
+                    // A plain call `foo()` / `a.b()` in statement
+                    // position must not match.
+                    result = nonFinal || atMemberLevel ||
+                             ((type.name.rfind("#cls<", 0) == 0 ||
+                               type.name.rfind("#ncls<", 0) == 0) &&
+                              !type.name.empty() &&
+                              type.name.back() == '>');
+                } else if (!atEnd() && isIdentTok(current())) {
+                    advance(); // member name
+                    if (check(TTokenKind::LParen)) {
+                        result = true; // method declaration
+                    } else {
+                        while (check(TTokenKind::LBracket) &&
+                               peekAt(1).kind == TTokenKind::RBracket) {
+                            advance();
+                            advance();
+                        }
+                        TTokenKind k =
+                            atEnd() ? TTokenKind::Eof : current().kind;
+                        // Field: needs a real modifier or class
+                        // level, else it is a local variable.
+                        result = (nonFinal || atMemberLevel) &&
+                                 (k == TTokenKind::Semicolon ||
+                                  k == TTokenKind::Assign ||
+                                  k == TTokenKind::Comma);
+                    }
+                }
+            }
+        } catch (const TParseError&) {
+            result = false;
+        }
+        restoreCursor(save);
+        return result;
+    }
+
+    std::vector<TJParam> parseJavaParams() {
+        std::vector<TJParam> params;
+        expect(TTokenKind::LParen, "(");
+        if (!check(TTokenKind::RParen)) {
+            while (true) {
+                TJParam param;
+                param.pos = posOf(current());
+                (void)parseJavaAnnotations();
+                if (isCurIdent("final")) {
+                    advance();
+                    param.isFinal = true;
+                }
+                param.type = parseType();
+                if (check(TTokenKind::Ellipsis)) {
+                    advance();
+                    param.isVarArgs = true;
+                }
+                if (!atEnd() && isIdentTok(current()))
+                    param.name = advance().text;
+                while (check(TTokenKind::LBracket) &&
+                       peekAt(1).kind == TTokenKind::RBracket) {
+                    advance();
+                    advance();
+                    ++param.type.arrayDims;
+                }
+                params.push_back(param);
+                if (!check(TTokenKind::Comma)) break;
+                advance();
+            }
+        }
+        expect(TTokenKind::RParen, ")");
+        return params;
+    }
+
+    TJMemberDecl parseMemberDecl() {
+        TJMemberDecl member;
+        TToken begin = current();
+        member.pos = posOf(begin);
+        member.annotations = parseJavaAnnotations();
+        member.modifiers = parseJavaModifiers();
+        // Nested type declaration.
+        if (isCurIdent("class") || isCurIdent("interface") ||
+            isCurIdent("enum") || isCurIdent("record") ||
+            isAnnotationTypeDecl()) {
+            member.kind = TJMemberKind::NestedClass;
+            if (isAnnotationTypeDecl()) {
+                advance(); // @
+                advance(); // interface
+                member.nestedKind = "@interface";
+            } else {
+                member.nestedKind = advance().text;
+            }
+            member.name = expectIdent("嵌套类名").text;
+            if (check(TTokenKind::Less))
+                member.genericParams = skipGenericParams();
+            if (member.nestedKind == "record" &&
+                check(TTokenKind::LParen))
+                member.params = parseJavaParams();
+            if (isCurIdent("extends")) {
+                advance();
+                member.extendsType = parseType().name;
+                while (check(TTokenKind::Comma)) {
+                    advance();
+                    member.implementsTypes.push_back(parseType().name);
+                }
+            }
+            if (isCurIdent("implements") || isCurIdent("permits")) {
+                advance();
+                member.implementsTypes.push_back(parseType().name);
+                while (check(TTokenKind::Comma)) {
+                    advance();
+                    member.implementsTypes.push_back(parseType().name);
+                }
+            }
+            expect(TTokenKind::LBrace, "{");
+            if (member.nestedKind == "enum") {
+                // Enum constants first: `A, B(1), C { ... };`
+                while (!atEnd() && !check(TTokenKind::RBrace) &&
+                       !check(TTokenKind::Semicolon)) {
+                    (void)parseJavaAnnotations();
+                    if (atEnd() || !isIdentTok(current())) break;
+                    // A member declaration after the constants has
+                    // no separating `;` only when constants end the
+                    // body; look ahead for a declaration shape.
+                    if (looksLikeMemberDecl(true)) break;
+                    member.enumConstants.push_back(advance().text);
+                    if (check(TTokenKind::LParen)) {
+                        int depth = 0;
+                        do {
+                            if (check(TTokenKind::LParen)) ++depth;
+                            else if (check(TTokenKind::RParen)) --depth;
+                            advance();
+                        } while (!atEnd() && depth > 0);
+                    }
+                    if (check(TTokenKind::LBrace)) {
+                        // Constant-specific class body.
+                        advance(); // {
+                        while (!atEnd() &&
+                               !check(TTokenKind::RBrace)) {
+                            if (check(TTokenKind::Semicolon)) {
+                                advance();
+                                continue;
+                            }
+                            member.nestedMembers.push_back(
+                                parseMemberDecl());
+                        }
+                        expect(TTokenKind::RBrace, "}");
+                    }
+                    if (!check(TTokenKind::Comma)) break;
+                    advance(); // ,
+                }
+                match(TTokenKind::Semicolon);
+            }
+            while (!atEnd() && !check(TTokenKind::RBrace)) {
+                if (check(TTokenKind::Semicolon)) {
+                    advance();
+                    continue;
+                }
+                if (!looksLikeMemberDecl(true))
+                    failAtCurrent("TD-F-201",
+                                  "嵌套类体内期望成员声明");
+                member.nestedMembers.push_back(parseMemberDecl());
+            }
+            if (atEnd())
+                fail("TD-F-201", "嵌套类体未闭合，缺少 }", posOf(begin));
+            advance(); // }
+            member.hasBody = true;
+            member.pos = rangeFrom(begin, prev());
+            return member;
+        }
+        // Initializer block.
+        if (check(TTokenKind::LBrace)) {
+            member.kind = hasModifier(member.modifiers, "static")
+                              ? TJMemberKind::StaticInit
+                              : TJMemberKind::InstanceInit;
+            member.name = member.kind == TJMemberKind::StaticInit
+                              ? "<clinit>"
+                              : "<init-block>";
+            member.body = parseBlock();
+            member.hasBody = true;
+            member.pos = rangeFrom(begin, prev());
+            return member;
+        }
+        if (check(TTokenKind::Less))
+            member.genericParams = skipGenericParams();
+        TJTypeRef type = parseType();
+        member.hasType = true;
+        member.type = type;
+        if (check(TTokenKind::LParen)) {
+            // Constructor: the "type" is the class name (or the
+            // `#cls<...>` hash form).
+            member.kind = TJMemberKind::Constructor;
+            member.name = type.name;
+            member.hasType = false;
+            member.params = parseJavaParams();
+            parseThrowsAndBody(member, begin);
+            return member;
+        }
+        member.name = expectIdent("成员名").text;
+        if (check(TTokenKind::LParen)) {
+            member.kind = TJMemberKind::Method;
+            member.params = parseJavaParams();
+            while (check(TTokenKind::LBracket) &&
+                   peekAt(1).kind == TTokenKind::RBracket) {
+                advance();
+                advance();
+                ++member.type.arrayDims;
+            }
+            parseThrowsAndBody(member, begin);
+            return member;
+        }
+        // Field declaration: declarators after the type.
+        member.kind = TJMemberKind::Field;
+        std::string firstName = member.name;
+        while (true) {
+            TJVarDeclarator decl;
+            decl.pos = posOf(prev());
+            decl.name = firstName;
+            while (check(TTokenKind::LBracket)) {
+                advance();
+                expect(TTokenKind::RBracket, "]");
+                ++decl.arrayDims;
+            }
+            if (check(TTokenKind::Assign)) {
+                advance();
+                decl.hasInit = true;
+                decl.init = parseExpression();
+            }
+            member.declarators.push_back(decl);
+            if (!check(TTokenKind::Comma)) break;
+            advance(); // ,
+            firstName = expectIdent("字段名").text;
+        }
+        expectStmtEnd();
+        member.pos = rangeFrom(begin, prev());
+        return member;
+    }
+
+    void parseThrowsAndBody(TJMemberDecl& member, const TToken& begin) {
+        if (isCurIdent("throws")) {
+            advance();
+            member.throwsTypes.push_back(parseType().name);
+            while (check(TTokenKind::Comma)) {
+                advance();
+                member.throwsTypes.push_back(parseType().name);
+            }
+        }
+        if (check(TTokenKind::Semicolon)) {
+            advance(); // bodiless (abstract / interface) method
+            member.hasBody = false;
+        } else if (isCurIdent("default")) {
+            // @interface element default value.
+            advance();
+            (void)parseExpression();
+            expectStmtEnd();
+            member.hasBody = false;
+        } else {
+            member.body = parseBlock();
+            member.hasBody = true;
+        }
+        member.pos = rangeFrom(begin, prev());
+    }
+
     // Parse `Type name [= init] [, ...]` (no trailing `;`). Each item is a
     // VarDecl statement holding one declarator.
     std::vector<TJStmtPtr> parseVarDeclarators() {
@@ -975,6 +1614,12 @@ private:
         type.pos = posOf(begin);
         if (check(TTokenKind::Hash)) {
             type.name = parseHashTypeName();
+            // Inner class of a hash type: `(#cls<高级适配器>.VH) x`
+            while (check(TTokenKind::Dot) &&
+                   peekAt(1).kind == TTokenKind::Ident) {
+                advance();
+                type.name += "." + advance().text;
+            }
         } else {
             if (!isIdentTok(current()))
                 failAtCurrent("TD-F-201", "期望类型名");
@@ -1029,10 +1674,6 @@ private:
             check(TTokenKind::ShiftRightAssign) ||
             check(TTokenKind::ShiftRightUnsignedAssign)) {
             TToken op = advance();
-            if (op.kind == TTokenKind::ShiftLeftAssign ||
-                op.kind == TTokenKind::ShiftRightAssign ||
-                op.kind == TTokenKind::ShiftRightUnsignedAssign)
-                failUnsupported("复合赋值 <<= >>= >>>= 不在方案 A 子集内");
             TJExprPtr rhs = parseAssign();
             if (lhs->kind != TJExprKind::Ident &&
                 lhs->kind != TJExprKind::Field &&
@@ -1113,7 +1754,24 @@ private:
             }
             if (op.empty()) return lhs;
             advance();
-            TJExprPtr rhs = parseBinary(level + 1);
+            TJExprPtr rhs;
+            if (op == "instanceof") {
+                // RHS is a type, not an expression: `x instanceof
+                // byte[]`, `x instanceof String s` (pattern).
+                TJTypeRef type = parseType();
+                rhs = std::make_shared<TJExpr>();
+                rhs->kind = TJExprKind::Ident;
+                rhs->name = type.name;
+                for (int i = 0; i < type.arrayDims; ++i)
+                    rhs->name += "[]";
+                rhs->type = type;
+                rhs->pos = type.pos;
+                if (!atEnd() && isIdentTok(current()) &&
+                    current().line() == prev().line())
+                    advance(); // pattern variable name
+            } else {
+                rhs = parseBinary(level + 1);
+            }
             auto expr = std::make_shared<TJExpr>();
             expr->kind = TJExprKind::Binary;
             expr->op = op;
@@ -1195,6 +1853,22 @@ private:
         while (true) {
             if (check(TTokenKind::Dot)) {
                 advance();
+                if (check(TTokenKind::Hash)) {
+                    // `fw.#ViewContainer` — hash field reference.
+                    advance(); // #
+                    TToken name = expectIdent("字段或方法名");
+                    auto field = std::make_shared<TJExpr>();
+                    field->kind = TJExprKind::Field;
+                    field->object = expr;
+                    field->name = "#" + name.text;
+                    field->pos = expr->pos;
+                    field->pos.endLine = name.line();
+                    field->pos.endColumn = name.column();
+                    expr = field;
+                    if (check(TTokenKind::LParen))
+                        expr = parseCallArgs(expr);
+                    continue;
+                }
                 if (check(TTokenKind::Less)) {
                     // Explicit generic method call `obj.<T>m(...)`: not in
                     // scheme A.
@@ -1347,8 +2021,8 @@ private:
             expect(TTokenKind::RParen, ")");
         }
         expect(TTokenKind::Arrow, "->");
-        if (anonLambdaDepth_ >= 1)
-            fail("TD-F-510", "匿名类/lambda 嵌套只许一层", posOf(begin));
+        if (anonLambdaDepth_ >= 64)
+            fail("TD-F-510", "匿名类/lambda 嵌套过深", posOf(begin));
         ++anonLambdaDepth_;
         if (check(TTokenKind::LBrace)) {
             expr->lambdaBlock = parseBlock();
@@ -1392,6 +2066,21 @@ private:
             expr->pos = posOf(t);
             return expr;
         }
+        case TTokenKind::Keyword: {
+            // .t literals written inside @code: 空 / 真 / 假.
+            std::string text = current().text;
+            if (text == "空" || text == "真" || text == "假") {
+                advance();
+                auto expr = std::make_shared<TJExpr>();
+                expr->kind = TJExprKind::Literal;
+                expr->literalText = text;
+                expr->literalKind = text == "空" ? "null" : "bool";
+                expr->pos = posOf(begin);
+                return expr;
+            }
+            failAtCurrent("TD-F-201",
+                          "关键字 " + text + " 不能作表达式");
+        }
         case TTokenKind::Ident: {
             std::string text = current().text;
             if (text == "true" || text == "false") {
@@ -1403,12 +2092,21 @@ private:
                 expr->pos = posOf(begin);
                 return expr;
             }
-            if (text == "null") {
+            if (text == "null" || text == "空") {
                 advance();
                 auto expr = std::make_shared<TJExpr>();
                 expr->kind = TJExprKind::Literal;
                 expr->literalText = text;
                 expr->literalKind = "null";
+                expr->pos = posOf(begin);
+                return expr;
+            }
+            if (text == "真" || text == "假") {
+                advance();
+                auto expr = std::make_shared<TJExpr>();
+                expr->kind = TJExprKind::Literal;
+                expr->literalText = text;
+                expr->literalKind = "bool";
                 expr->pos = posOf(begin);
                 return expr;
             }
@@ -1534,8 +2232,8 @@ private:
         }
         expect(TTokenKind::RParen, ")");
         if (check(TTokenKind::LBrace)) {
-            if (anonLambdaDepth_ >= 1)
-                fail("TD-F-510", "匿名类/lambda 嵌套只许一层", posOf(begin));
+            if (anonLambdaDepth_ >= 64)
+                fail("TD-F-510", "匿名类/lambda 嵌套过深", posOf(begin));
             ++anonLambdaDepth_;
             parseAnonClassBody(expr);
             --anonLambdaDepth_;
@@ -1546,51 +2244,39 @@ private:
 
     void parseAnonClassBody(const TJExprPtr& expr) {
         expect(TTokenKind::LBrace, "{");
-        std::vector<std::string> pendingAnnotations;
         while (!atEnd() && !check(TTokenKind::RBrace)) {
             if (check(TTokenKind::Semicolon)) {
                 advance();
                 continue;
             }
-            // P6 batch 2: annotations before an anonymous-class
-            // method (@Override in 结绳_数组操作.t 排序) are recorded
-            // on the method, not a member fragment.
-            if (check(TTokenKind::At)) {
-                advance(); // @
-                std::string ann = expectIdent("注解名").text;
-                while (check(TTokenKind::Dot)) {
-                    advance();
-                    ann += "." + expectIdent("注解名").text;
-                }
-                if (check(TTokenKind::LParen)) {
-                    int depth = 0;
-                    do {
-                        if (check(TTokenKind::LParen)) ++depth;
-                        else if (check(TTokenKind::RParen)) --depth;
-                        advance();
-                    } while (!atEnd() && depth > 0);
-                }
-                pendingAnnotations.push_back(ann);
-                continue;
+            if (!looksLikeMemberDecl(true))
+                failAtCurrent("TD-F-201", "匿名类体内期望成员声明");
+            TJMemberDecl member = parseMemberDecl();
+            if (member.kind == TJMemberKind::Method) {
+                TJAnonMethod method;
+                method.annotations = member.annotations;
+                method.modifiers = member.modifiers;
+                method.hasReturnType = member.hasType;
+                method.returnType = member.type;
+                method.name = member.name;
+                method.params = member.params;
+                method.body = member.body;
+                method.pos = member.pos;
+                expr->anonMethods.push_back(method);
+            } else {
+                auto stmt = std::make_shared<TJStmt>();
+                stmt->kind = TJStmtKind::Member;
+                stmt->member = member;
+                stmt->annotations = member.annotations;
+                stmt->pos = member.pos;
+                expr->anonMembers.push_back(stmt);
             }
-            if (check(TTokenKind::LBrace))
-                failMemberFragment("匿名类内的实例初始化块");
-            if (looksLikeFieldDecl())
-                failMemberFragment("匿名类内的字段声明");
-            if (!looksLikeMethodDecl())
-                failAtCurrent("TD-F-201", "匿名类体内只许写方法声明");
-            TJAnonMethod method = parseAnonMethod();
-            method.annotations = pendingAnnotations;
-            pendingAnnotations.clear();
-            expr->anonMethods.push_back(method);
         }
         if (atEnd())
             fail("TD-F-201", "匿名类体未闭合，缺少 }", whole_);
         advance(); // }
-        if (expr->anonMethods.empty())
-            fail("TD-F-510", "匿名类须含一个覆写方法", whole_);
-        if (expr->anonMethods.size() > 1)
-            fail("TD-F-510", "匿名类只许含一个方法", whole_);
+        if (expr->anonMethods.empty() && expr->anonMembers.empty())
+            fail("TD-F-510", "匿名类须含至少一个成员", whole_);
     }
 
     TJAnonMethod parseAnonMethod() {
@@ -1794,21 +2480,23 @@ private:
 
 std::vector<TJStmtPtr> parseCodeBlock(const std::vector<TToken>& tokens,
                                       const std::string& source,
-                                      const TNodePos& wholeRange) {
+                                      const TNodePos& wholeRange,
+                                      bool memberContext) {
     if (tokens.empty())
         throw TParseError("TD-F-201", "@code 块为空", wholeRange.line,
                           wholeRange.column);
-    CodeAParser parser(tokens, source, wholeRange);
+    CodeAParser parser(tokens, source, wholeRange, memberContext);
     return parser.parseStatementList();
 }
 
 std::vector<TJStmtPtr> parseCodeLine(const std::vector<TToken>& tokens,
                                      const std::string& source,
-                                     const TNodePos& wholeRange) {
+                                     const TNodePos& wholeRange,
+                                     bool memberContext) {
     if (tokens.empty())
         throw TParseError("TD-F-201", "行内 code 后无内容", wholeRange.line,
                           wholeRange.column);
-    CodeAParser parser(tokens, source, wholeRange);
+    CodeAParser parser(tokens, source, wholeRange, memberContext);
     return parser.parseStatementList();
 }
 

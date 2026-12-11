@@ -516,9 +516,12 @@ struct TJExpr {
     std::vector<std::pair<std::string, std::string>> lambdaParams; // (type, name)
     TJExprPtr lambdaExpr;
     TJStmtPtr lambdaBlock;
-    // New with an anonymous class body: method declarations only
-    // (scheme A: one method, one nesting level).
+    // New with an anonymous class body: method declarations
+    // (scheme A originally: one method, one nesting level; P6 third
+    // segment accepts several methods plus fields/initializers,
+    // which ride in anonMembers as Member statements).
     std::vector<struct TJAnonMethod> anonMethods;
+    std::vector<TJStmtPtr> anonMembers;
 };
 
 struct TJParam {
@@ -558,6 +561,12 @@ enum class TJStmtKind {
     Fragment, // split-@code try fragment (P6 batch 2): `try {` alone
               // in one @code block, the matching `} catch (...) {...}`
               // in a later one, .t statements between
+    Member,  // class-member fragment (P6 third segment, S4-AT-7 (a)):
+             // field / method / constructor / nested type / initializer
+             // declaration inside @code; payload in TJStmt::member
+    Switch,  // switch (expr) { case ...: ... default: ... }
+    Synchronized, // synchronized (expr) { ... }
+    Assert,  // assert expr [: expr] ;
 };
 
 struct TJVarDeclarator {
@@ -568,10 +577,67 @@ struct TJVarDeclarator {
     TNodePos pos;
 };
 
+// One class-member fragment declared inside @code (S4-AT-7 (a),
+// P6 third segment). The Java text itself stays registered verbatim
+// in the enclosing block's binding record; this node carries the
+// parsed signature so lowering can inject the member into the class
+// model (field storage / method signature) and record a
+// binding:code-member entry. Bodies parse as ordinary statement
+// blocks; @code degradation to real code remains P7 work.
+enum class TJMemberKind {
+    Field,       // [modifiers] Type name [= init] [, ...] ;
+    Method,      // [modifiers] [<T>] Type name(params) [throws ...] [{...}|;]
+    Constructor, // [modifiers] Name(params) [throws ...] { ... }
+    NestedClass, // [modifiers] class/interface/enum Name [extends/implements]
+    StaticInit,  // static { ... }
+    InstanceInit // { ... }
+};
+
+struct TJMemberDecl {
+    TJMemberKind kind = TJMemberKind::Field;
+    std::vector<std::string> annotations; // @Override etc., args dropped
+    std::vector<std::string> modifiers;   // public/static/final/...
+    std::vector<std::string> genericParams; // <T, U> on method/class
+    // Field: the field type. Method: the return type. NestedClass:
+    // unused (extends/implements below).
+    bool hasType = false;
+    TJTypeRef type;
+    // Field: first declarator name (all declarators in `declarators`).
+    // Method/constructor/nested: the declared name. Constructor names
+    // written `#cls<提示框>` keep that whole hash form here.
+    std::string name;
+    std::vector<TJVarDeclarator> declarators; // Field only
+    std::vector<TJParam> params;              // Method/Constructor
+    std::vector<std::string> throwsTypes;     // Method/Constructor
+    bool hasBody = false;                     // false: `;` (abstract)
+    TJStmtPtr body;                           // block, when hasBody
+    // NestedClass: `class` / `interface` / `enum` / `@interface`,
+    // the extends type ("" when none), implements types, enum
+    // constants, and the members declared inside.
+    std::string nestedKind;
+    std::string extendsType;
+    std::vector<std::string> implementsTypes;
+    std::vector<std::string> enumConstants;
+    std::vector<TJMemberDecl> nestedMembers;
+    TNodePos pos;
+};
+
 struct TJCatch {
     TJTypeRef type;
+    // Multi-catch `catch (A | B e)`: the extra types after `|`
+    // (P6 third segment); `type` holds the first.
+    std::vector<TJTypeRef> extraTypes;
     std::string name;
     TJStmtPtr body; // always a block
+    TNodePos pos;
+};
+
+// One switch label group: `case expr:` / `default:` plus the
+// statements under it (fallthrough groups have no statements).
+struct TJSwitchCase {
+    bool isDefault = false;
+    TJExprPtr label; // case expression, absent for default
+    std::vector<TJStmtPtr> stmts;
     TNodePos pos;
 };
 
@@ -609,6 +675,19 @@ struct TJStmt {
     std::vector<TJCatch> catches;
     bool hasFinally = false;
     TJStmtPtr finallyBody;
+    // Try-with-resources (P6 third segment): the resource
+    // declarations `try (Type name = init; ...)` as VarDecl
+    // statements (a bare resource expression rides as ExprStmt).
+    std::vector<TJStmtPtr> resources;
+    // Member: the parsed member fragment.
+    TJMemberDecl member;
+    // Block annotations written before this statement/declaration
+    // (`@Override`, `@SuppressWarnings(...)`); argument text is not
+    // kept, the raw Java stays in the block binding record.
+    std::vector<std::string> annotations;
+    // Switch: selector in `expr`, label groups below.
+    std::vector<TJSwitchCase> switchCases;
+    // Assert: condition in `expr`, optional message in `cond`.
 };
 
 } // namespace aster

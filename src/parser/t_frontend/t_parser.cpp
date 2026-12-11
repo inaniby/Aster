@@ -317,10 +317,22 @@ public:
                 failAt(ann.codeToken, "TD-F-201",
                        "@code 不能与其他注解并用");
             member.kind = TMemberKind::CodeBlock;
-            CodeCollect collected = collectCodeBlock(ann.codeToken);
+            CodeCollect collected =
+                collectCodeBlock(ann.codeToken, /*memberContext=*/true);
             member.javaStmts = collected.stmts;
             member.javaMarker =
                 ann.hasCodeMarker ? ann.codeMarker : std::string();
+            member.javaRawText = collected.rawText;
+            member.annotations = ann.annotations;
+            member.pos = collected.pos;
+            return member;
+        }
+        if (isTName(current(), "code")) {
+            TToken codeTok = advance(); // code
+            member.kind = TMemberKind::CodeBlock;
+            CodeCollect collected =
+                collectCodeLine(codeTok, /*memberContext=*/true);
+            member.javaStmts = collected.stmts;
             member.javaRawText = collected.rawText;
             member.annotations = ann.annotations;
             member.pos = collected.pos;
@@ -899,7 +911,8 @@ public:
 
     // Collect a `@code ... @end` block starting right after the `@code`
     // marker (the marker token itself is `codeTok`).
-    CodeCollect collectCodeBlock(const TToken& codeTok) {
+    CodeCollect collectCodeBlock(const TToken& codeTok,
+                                 bool memberContext = false) {
         CodeCollect collected;
         collected.pos = posOf(codeTok);
         std::vector<TToken> slice;
@@ -917,13 +930,15 @@ public:
         collected.pos.endColumn = prev().column();
         collected.rawText = rawSpanText(slice);
         collected.stmts =
-            parseCodeBlock(slice, source_, collected.pos);
+            parseCodeBlock(slice, source_, collected.pos,
+                           memberContext);
         return collected;
     }
 
     // Collect a single-line `code ...` statement: all tokens on the same
     // line as `codeTok` (after it).
-    CodeCollect collectCodeLine(const TToken& codeTok) {
+    CodeCollect collectCodeLine(const TToken& codeTok,
+                                bool memberContext = false) {
         CodeCollect collected;
         collected.pos = posOf(codeTok);
         std::vector<TToken> slice;
@@ -932,7 +947,8 @@ public:
         collected.pos.endLine = prev().line();
         collected.pos.endColumn = prev().column();
         collected.rawText = rawSpanText(slice);
-        collected.stmts = parseCodeLine(slice, source_, collected.pos);
+        collected.stmts =
+            parseCodeLine(slice, source_, collected.pos, memberContext);
         return collected;
     }
 
