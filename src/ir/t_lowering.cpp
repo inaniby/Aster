@@ -1,0 +1,4096 @@
+// .t lowering implementation — src/ir/t_lowering.cpp
+// See t_lowering.h for the contract and the baked-in decisions.
+// Per-rule entry points: tLowerProgram (total), tLowerClassToStruct
+// (T-01), tLowerConstructor (T-02), tLowerGenericMonomorphize (T-03),
+// tLowerEventDeclaration (T-04), tLowerEventBlock (T-05),
+// tLowerLayout (T-06), tLowerPropertyAccessors (T-07),
+// tLowerInterfaceEquivalent (T-08), tLowerClosureAdapter (T-09,
+// declared only, never defined/called), tLowerStringRepresentation
+// (T-10). Statement/expression lowering follows T-STATEMENT-SPEC.md
+// (S-01..S-15, E-01..E-15), operator dispatch T-OPERATOR-SPEC.md,
+// local events T-LOCAL-EVENT-SPEC.md, annotations
+// T-ANNOTATION-TABLE.md.
+
+#include "ir/t_lowering.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdlib>
+#include <map>
+#include <set>
+#include <sstream>
+#include <utility>
+
+#include "ir/ir.h" // cnMangleSymbolPart (bilingual symbol shapes, U-01-1)
+
+namespace aster {
+namespace {
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+[[noreturn]] void fail(const TNodePos& pos, const std::string& msg) {
+    throw Error(loc(pos.line, pos.column, msg));
+}
+
+bool hasAnn(const std::vector<TAnnotation>& anns, const std::string& name) {
+    for (const auto& a : anns)
+        if (a.name == name) return true;
+    return false;
+}
+const TAnnotation* findAnn(const std::vector<TAnnotation>& anns,
+                           const std::string& name) {
+    for (const auto& a : anns)
+        if (a.name == name) return &a;
+    return nullptr;
+}
+
+// Render an annotation argument / constant expression as text for a
+// binding record: string contents, dotted name, number, or a compact
+// structural rendering. Never evaluates user code.
+std::string renderExprText(const TExprPtr& e);
+std::string renderTypeName(const TTypeRef& t) {
+    std::string out = t.name;
+    if (!t.genericArgs.empty()) {
+        out += "<";
+        for (size_t i = 0; i < t.genericArgs.size(); ++i) {
+            if (i) out += ", ";
+            out += renderTypeName(t.genericArgs[i]);
+        }
+        out += ">";
+    }
+    for (const auto& d : t.arrayDims) {
+        out += "[";
+        if (d.hasSize && d.size) out += renderExprText(d.size);
+        out += "]";
+    }
+    if (t.nullable) out += "?";
+    return out;
+}
+std::string renderExprText(const TExprPtr& e) {
+    if (!e) return "";
+    switch (e->kind) {
+    case TExprKind::Literal:
+        if (e->literalKind == TLiteralKind::String ||
+            e->literalKind == TLiteralKind::LongString)
+            return e->literalValue;
+        return e->literalText;
+    case TExprKind::Name: return e->name;
+    case TExprKind::Field:
+        return renderExprText(e->object) + "." + e->name;
+    case TExprKind::TypeName: return renderTypeName(e->type);
+    case TExprKind::Table: {
+        std::string out = "{";
+        for (size_t i = 0; i < e->tableEntries.size(); ++i) {
+            if (i) out += ", ";
+            if (e->tableEntries[i].isParentLayoutProp) out += "$";
+            out += e->tableEntries[i].name + "=" +
+                   renderExprText(e->tableEntries[i].value);
+        }
+        return out + "}";
+    }
+    case TExprKind::Unary:
+        return e->op + renderExprText(e->object);
+    case TExprKind::Binary:
+        return renderExprText(e->object) + " " + e->op + " " +
+               renderExprText(e->rhs);
+    case TExprKind::Call: {
+        std::string out = renderExprText(e->object) + "(";
+        for (size_t i = 0; i < e->args.size(); ++i) {
+            if (i) out += ", ";
+            if (!e->args[i].isHole) out += renderExprText(e->args[i].expr);
+        }
+        return out + ")";
+    }
+    default: return e->literalText.empty() ? e->name : e->literalText;
+    }
+}
+std::string annArgText(const TAnnotation& a, size_t index = 0) {
+    if (index >= a.args.size()) return "";
+    return renderExprText(a.args[index].value);
+}
+
+// Split "a.b.c" into parts (dotted names in Name expressions /
+// annotation arguments).
+std::vector<std::string> splitDots(const std::string& s) {
+    std::vector<std::string> parts;
+    size_t start = 0;
+    while (start <= s.size()) {
+        size_t dot = s.find('.', start);
+        if (dot == std::string::npos) {
+            parts.push_back(s.substr(start));
+            break;
+        }
+        parts.push_back(s.substr(start, dot - start));
+        start = dot + 1;
+    }
+    return parts;
+}
+
+std::string hexPart(const std::string& s) { return cnMangleSymbolPart(s); }
+
+// OP-4 (P3 choice): readable operator symbol suffixes.
+std::string opSuffix(const std::string& op) {
+    if (op == "=") return "op_assign_convert";
+    if (op == "==") return "op_equals";
+    if (op == "!=") return "op_not_equals";
+    if (op == "?") return "op_contains";
+    if (op == "[]") return "op_index";
+    if (op == "[]=") return "op_index_assign";
+    if (op == "+") return "op_add";
+    if (op == "-") return "op_sub";
+    if (op == "*") return "op_mul";
+    if (op == "/") return "op_div";
+    if (op == "%") return "op_mod";
+    if (op == "^") return "op_xor";
+    if (op == "<") return "op_less";
+    if (op == ">") return "op_greater";
+    if (op == "<=") return "op_less_equal";
+    if (op == ">=") return "op_greater_equal";
+    return "op_" + hexPart(op);
+}
+
+bool isBuiltinScalar(const std::string& name, Ty& ty) {
+    if (name == "整数" || name == "整型" || name == "int") ty = Ty::I32;
+    else if (name == "长整数" || name == "长整型" || name == "long") ty = Ty::I64;
+    else if (name == "短整数" || name == "short") ty = Ty::I16;
+    else if (name == "字节" || name == "byte") ty = Ty::I8;
+    else if (name == "字符" || name == "char") ty = Ty::U16; // Java char
+    else if (name == "小数" || name == "双精度小数" || name == "double") ty = Ty::F64;
+    else if (name == "单精度小数" || name == "float") ty = Ty::F32;
+    else if (name == "逻辑型" || name == "布尔" || name == "bool" ||
+             name == "boolean") ty = Ty::Bool;
+    else if (name == "文本" || name == "字符串" || name == "String") ty = Ty::string();
+    else if (name == "对象" || name == "Object" || name == "指针") ty = Ty::Ptr;
+    else if (name == "空" || name == "无" || name == "void") ty = Ty::Void;
+    else return false;
+    return true;
+}
+bool isNumericTypeName(const std::string& name) {
+    Ty ty;
+    return isBuiltinScalar(name, ty) &&
+           (tyIsInteger(ty) || tyIsFloat(ty) || ty == Ty::Bool);
+}
+bool isStringTypeName(const std::string& name) {
+    return name == "文本" || name == "字符串" || name == "String";
+}
+
+// Classic-AST node builders (line/col stamped from the .t node).
+E mkExpr(Expr::Kind kind, const TNodePos& pos) {
+    E e(new Expr(kind));
+    e->line = pos.line;
+    e->col = pos.column;
+    return e;
+}
+E mkNum(uint64_t value, const TNodePos& pos) {
+    E e(new Expr(Expr::Num, value));
+    e->line = pos.line;
+    e->col = pos.column;
+    return e;
+}
+E mkVar(const std::string& name, const TNodePos& pos) {
+    E e = mkExpr(Expr::Var, pos);
+    e->name = name;
+    return e;
+}
+E mkCall(const std::string& name, const TNodePos& pos) {
+    E e = mkExpr(Expr::Call, pos);
+    e->name = name;
+    return e;
+}
+E mkCast(E value, Ty target, const TNodePos& pos) {
+    E e = mkExpr(Expr::Cast, pos);
+    e->ty = target;
+    e->a = std::move(value);
+    return e;
+}
+Stmt mkStmt(Stmt::Kind kind, const TNodePos& pos) {
+    Stmt s(kind);
+    s.line = pos.line;
+    s.col = pos.column;
+    return s;
+}
+void addParam(Function& fn, const std::string& name, Ty ty) {
+    fn.params.push_back(name);
+    fn.paramTypes.push_back(ty);
+    fn.paramPtr.push_back(ty.k == Ty::Ptr);
+    fn.paramBool.push_back(ty == Ty::Bool);
+    fn.paramDims.emplace_back();
+    fn.paramFuncSig.emplace_back();
+    fn.paramIsFunc.push_back(false);
+    fn.paramReturnFuncSig.emplace_back();
+    fn.paramReturnIsFunc.push_back(false);
+}
+
+// ---------------------------------------------------------------------------
+// Registry types
+// ---------------------------------------------------------------------------
+
+struct TMethodInfo {
+    const TMethodDecl* decl = nullptr;
+    std::string owner;
+    std::string symbol;
+    bool isStatic = false;
+    bool isOperator = false;
+    std::string op;
+    bool isVirtual = false; // @虚拟方法 / @虚拟事件
+    bool hidden = false;
+    bool async = false;
+    std::string returnTypeName; // "" = void
+    std::vector<std::string> paramTypeNames;
+};
+struct TFieldInfo {
+    const TFieldDecl* decl = nullptr;
+    std::string owner;
+    bool isStatic = false;
+    bool isConst = false;
+    bool hidden = false;
+    std::string typeName;
+    std::string globalName; // static fields only
+};
+struct TPropInfo {
+    std::string owner;
+    std::string name;
+    bool isRead = true;
+    std::string symbol;
+    std::string typeName;
+    const TPropertyDecl* decl = nullptr;   // keyword form
+    const TMethodDecl* methodDecl = nullptr; // annotation form
+};
+struct TClassInfo {
+    std::string name; // registry name (instantiations: 集合<文本>)
+    const TClassDecl* decl = nullptr;
+    std::string baseName; // registry name of base, "" = none/unknown
+    int sid = -1;
+    int vtableSid = -1;
+    std::string vtableGlobal;
+    bool isProxy = false; // @指代类: no struct/vtable of its own
+    std::string proxyTarget;
+    std::string valueTypeName; // @常量类型(整数): value-typed class
+    bool globalClass = false;  // @全局类 (AN-5)
+    bool noCreate = false;     // @禁止创建对象
+    bool noInherit = false;    // @禁止继承
+    bool isGenericTemplate = false;
+    std::map<std::string, std::string> genericSubst;
+    std::map<std::string, std::vector<TMethodInfo>> methods;
+    std::map<std::string, TFieldInfo> fields; // own fields only
+    std::map<std::string, TPropInfo> props;   // key: name + "/r"|"/w"
+    std::map<std::string, TEventSignature> events;
+    std::vector<std::pair<std::string, std::string>> eventHandlers; // (event, symbol)
+    bool structLaidOut = false;
+    bool bodiesLowered = false;
+    bool ctorLowered = false;
+    bool ctorNeeded = false;
+};
+
+} // namespace
+
+struct TLoweringContext {
+    const TProgram* program = nullptr;
+    TLoweringOptions options;
+    TLoweringResult result;
+    std::map<std::string, TClassInfo> classes;
+    std::vector<std::string> classOrder;
+    std::vector<std::string> instantiationQueue;
+    std::map<std::string, std::string> stringGlobals; // value -> symbol
+    int nextString = 0;
+    int nextCode = 0;
+    int nextTemp = 0;
+    std::set<std::string> functionNames;
+    std::set<std::string> globalNames;
+    std::set<std::string> notesSeen;
+    // @全局类 members: member name -> owning classes (AN-5).
+    std::map<std::string, std::vector<std::string>> globalMembers;
+    // Layout initializer statements per class, folded into the
+    // class initializer by tLowerConstructor (U-06-2).
+    std::map<std::string, std::vector<Stmt>> layoutStmts;
+    bool allocDeclared = false;
+    bool concatDeclared = false;
+    bool orderDeclared = false;
+    bool eventRegisterDeclared = false;
+    bool arrayLengthDeclared = false;
+    bool arenaDeclared = false;
+    std::map<std::string, std::vector<const TEventBlock*>> pendingEventBlocks;
+    std::map<const TEventBlock*, std::string> eventBlockSymbols;
+
+    struct Frame {
+        std::string className;
+        std::string methodName;
+        std::string returnTypeName;
+        bool isStatic = false;
+        bool async = false;
+        std::map<std::string, std::string> locals; // name -> type name
+        std::set<std::string> arrayLocals;
+        // name -> (element type name, element count)
+        std::map<std::string, std::pair<std::string, uint32_t>>
+            arrayLocalInfo;
+        int loopDepth = 0;
+    };
+    Frame frame;
+    bool inFrame = false;
+
+    void note(const std::string& text) {
+        if (notesSeen.insert(text).second) result.notes.push_back(text);
+    }
+    void unresolved(const TNodePos& pos, const std::string& what) {
+        std::string text = "TD-F-301 unresolved " + what + " at " +
+                           std::to_string(pos.line) + ":" +
+                           std::to_string(pos.column) +
+                           " (cross-file reference, placeholder lowered)";
+        if (options.strictUnresolved) fail(pos, text);
+        note(text);
+    }
+    void binding(const std::string& kind, const std::string& owner,
+                 const std::string& name, const std::string& value,
+                 const TNodePos& pos) {
+        result.bindings.push_back(
+            {kind, owner, name, value, pos.line, pos.column});
+    }
+};
+
+namespace {
+
+// Forward declarations for the mutually recursive lowering core.
+Ty resolveTy(TLoweringContext& ctx, const std::string& typeName,
+             const TNodePos& pos);
+std::string substType(const TClassInfo& cls, const std::string& typeName);
+E lowerExpr(TLoweringContext& ctx, const TExprPtr& e,
+            const std::string& expectedType = "");
+std::vector<Stmt> lowerStmts(TLoweringContext& ctx,
+                             const std::vector<TStmtPtr>& stmts);
+std::string typeOfExpr(TLoweringContext& ctx, const TExprPtr& e);
+E convertValue(TLoweringContext& ctx, E value, const std::string& srcType,
+               const std::string& targetType, const TNodePos& pos);
+const TMethodInfo* findMethod(TLoweringContext& ctx,
+                              const std::string& className,
+                              const std::string& name, size_t arity,
+                              std::string* ownerOut = nullptr);
+const TFieldInfo* findField(TLoweringContext& ctx,
+                            const std::string& className,
+                            const std::string& name,
+                            std::string* ownerOut = nullptr);
+const TPropInfo* findProp(TLoweringContext& ctx,
+                          const std::string& className,
+                          const std::string& name, bool isRead);
+void ensureArena(TLoweringContext& ctx, const TNodePos& pos);
+void lowerMethodBody(TLoweringContext& ctx, const TClassInfo& cls,
+                     const TMethodInfo& method);
+void ensureExternal(TLoweringContext& ctx, const std::string& symbol,
+                    const std::vector<Ty>& params, Ty ret,
+                    const std::string& sourceName = "");
+std::string internString(TLoweringContext& ctx, const std::string& value);
+void registerClass(TLoweringContext& ctx, const TClassDecl& cls,
+                   const std::string& registryName,
+                   const std::map<std::string, std::string>& subst,
+                   bool isTemplate);
+void checkAnnotations(TLoweringContext& ctx,
+                      const std::vector<TAnnotation>& anns,
+                      const std::string& owner, const std::string& member);
+bool annSkipsDecl(const std::vector<TAnnotation>& anns);
+
+// --- annotation dispatch (T-ANNOTATION-TABLE.md) ---
+
+// @编译条件 evaluation: only the two compiler-provided defines
+// (调试版=false, 正式版=true in this lowering) and literal booleans
+// are known; 已定义(x)/未定义(x) of anything else is false/true.
+bool evalCompileCondition(const TExprPtr& e) {
+    if (!e) return true;
+    if (e->kind == TExprKind::Literal &&
+        e->literalKind == TLiteralKind::Bool)
+        return e->literalValue == "真" || e->literalText == "真" ||
+               e->literalText == "true";
+    if (e->kind == TExprKind::Name) {
+        if (e->name == "正式版") return true;
+        if (e->name == "调试版") return false;
+        return false;
+    }
+    if (e->kind == TExprKind::Call && e->object &&
+        e->object->kind == TExprKind::Name && !e->args.empty() &&
+        !e->args[0].isHole) {
+        const std::string inner = renderExprText(e->args[0].expr);
+        const bool defined = inner == "正式版";
+        if (e->object->name == "已定义") return defined;
+        if (e->object->name == "未定义") return !defined;
+    }
+    if (e->kind == TExprKind::Unary && e->op == "!")
+        return !evalCompileCondition(e->object);
+    if (e->kind == TExprKind::Binary &&
+        (e->op == "且" || e->op == "&&"))
+        return evalCompileCondition(e->object) &&
+               evalCompileCondition(e->rhs);
+    if (e->kind == TExprKind::Binary && (e->op == "或" || e->op == "||"))
+        return evalCompileCondition(e->object) ||
+               evalCompileCondition(e->rhs);
+    return true;
+}
+bool annSkipsDecl(const std::vector<TAnnotation>& anns) {
+    const TAnnotation* cond = findAnn(anns, "编译条件");
+    return cond && !cond->args.empty() &&
+           !evalCompileCondition(cond->args[0].value);
+}
+
+// Validate + register every annotation on a declaration. Digested
+// annotations are consumed by their rule; P4-bound ones become
+// binding records; undecided AN-* annotations are errors, never
+// silently dropped (only @废弃使用/@调试 pass with no behaviour).
+void checkAnnotations(TLoweringContext& ctx,
+                      const std::vector<TAnnotation>& anns,
+                      const std::string& owner, const std::string& member) {
+    static const std::set<std::string> kDigested = {
+        "静态", "隐藏", "禁止创建对象", "禁止继承", "运算符重载",
+        "虚拟方法", "虚拟事件", "布局属性", "属性读", "属性写",
+        "组件配置", "编译条件", "异步方法", "隐式操作", "全局类",
+        "废弃使用", "调试"};
+    static const std::map<std::string, std::string> kBinding = {
+        {"指代类", "binding"}, {"导入Java", "binding"},
+        {"外部依赖库", "binding"}, {"外部Java文件", "binding"},
+        {"外部动态库", "binding"}, {"常量类型", "binding"},
+        {"需求值类型", "binding"}, {"值输出规则", "binding"},
+        {"匹配文件", "binding"}, {"输出名", "binding"},
+        {"附加权限", "manifest"}, {"附加清单", "manifest"},
+        {"窗口主题", "manifest"}, {"全局主题", "manifest"},
+        {"全局应用", "manifest"}, {"主题配置", "manifest"},
+        {"国际化", "manifest"}, {"附加资源", "resource"},
+        {"安卓资源", "resource"}, {"安卓资源.图片", "resource"},
+        {"安卓资源.动画", "resource"}, {"安卓资源.布局", "resource"},
+        {"安卓资源.XML", "resource"}, {"外部JS文件", "binding-html"},
+        {"导入JS模块", "binding-html"}, {"附加元数据", "binding-html"},
+        {"外部源文件", "binding-cpp"}, {"导入头文件", "binding-cpp"},
+        // S4-AT-4 (a): transitional pass-through, recorded for P4 and
+        // for the per-site rewrite to the explicit interface syntax.
+        {"前缀代码", "interface-passthrough"},
+        {"后缀代码", "interface-passthrough"},
+        // AN-6 (P3 choice): recorded and validated against the
+        // class's property writers at class-lowering time.
+        {"属性需求", "property-requirement"},
+        // AN-10 (P3 choice): P3 lowering has no on-demand pruning, so
+        // both are recorded no-ops rather than errors.
+        {"强制输出", "output-mark"}, {"禁止输出", "output-mark"},
+    };
+    static const std::map<std::string, std::string> kUndecided = {
+        {"嵌入式代码", "AN-2"}, {"全局基础类", "AN-9"},
+        {"禁用指针", "AN-11"}, {"外部基础类", "U-08-3"},
+    };
+    for (const auto& a : anns) {
+        if (kDigested.count(a.name)) continue;
+        auto undecided = kUndecided.find(a.name);
+        if (undecided != kUndecided.end())
+            fail(a.pos, "未定项 " + undecided->second + ": annotation @" +
+                            a.name +
+                            " has no decided lowering; refusing to "
+                            "silently drop it");
+        auto bound = kBinding.find(a.name);
+        if (bound != kBinding.end()) {
+            std::string value = annArgText(a);
+            for (const auto& chain : a.chain) {
+                value += "." + chain.name;
+                if (!chain.args.empty())
+                    value += "(" + renderExprText(chain.args[0].value) + ")";
+            }
+            // @附加清单 with no node defaults to "application"
+            // (user decision 2026-12-10).
+            if (a.name == "附加清单" && a.chain.empty() &&
+                (a.args.size() < 2 || a.args[1].name != "节点"))
+                value += " [节点=application]";
+            ctx.binding(bound->second + ":" + a.name, owner, member, value,
+                        a.pos);
+            continue;
+        }
+        fail(a.pos, "未定项: unknown annotation @" + a.name +
+                        " has no entry in T-ANNOTATION-TABLE.md; "
+                        "refusing to silently drop it");
+    }
+}
+
+// --- type resolution ---
+
+std::string substType(const TClassInfo& cls, const std::string& typeName) {
+    // Substitute generic parameters, including inside 集合<T> / T[].
+    std::string out;
+    size_t i = 0;
+    while (i < typeName.size()) {
+        // Match a whole identifier-ish run (UTF-8 bytes >= 0x80 or
+        // ASCII alnum/_); substitute when it names a parameter.
+        size_t j = i;
+        while (j < typeName.size()) {
+            unsigned char c = static_cast<unsigned char>(typeName[j]);
+            if (c >= 0x80 || std::isalnum(c) || c == '_') ++j;
+            else break;
+        }
+        if (j == i) {
+            out += typeName[i++];
+            continue;
+        }
+        std::string word = typeName.substr(i, j - i);
+        auto it = cls.genericSubst.find(word);
+        out += (it == cls.genericSubst.end() ? word : it->second);
+        i = j;
+    }
+    return out;
+}
+
+// Base name of a type name with generic args / array dims stripped:
+// "集合<文本>[]" -> "集合", "整数[]" -> "整数".
+std::string baseTypeName(const std::string& typeName) {
+    size_t cut = typeName.find_first_of("<[?");
+    return cut == std::string::npos ? typeName : typeName.substr(0, cut);
+}
+bool isArrayTypeName(const std::string& typeName) {
+    return typeName.size() >= 2 &&
+           typeName.compare(typeName.size() - 2, 2, "[]") == 0;
+}
+std::string elemTypeName(const std::string& typeName) {
+    return isArrayTypeName(typeName)
+               ? typeName.substr(0, typeName.size() - 2)
+               : typeName;
+}
+
+Ty resolveTy(TLoweringContext& ctx, const std::string& typeNameIn,
+             const TNodePos& pos) {
+    std::string typeName = typeNameIn;
+    if (!typeName.empty() && typeName.back() == '?')
+        typeName.pop_back(); // nullable: same representation (S-01-3)
+    if (typeName.empty()) return Ty::Void;
+    if (isArrayTypeName(typeName)) {
+        Ty elem = resolveTy(ctx, elemTypeName(typeName), pos);
+        if (elem == Ty::Void) elem = Ty::Ptr;
+        return tyPtrToElem(elem);
+    }
+    Ty builtin;
+    if (isBuiltinScalar(typeName, builtin)) return builtin;
+    // Generic instantiation 集合<文本>: monomorphize on demand (T-03).
+    size_t lt = typeName.find('<');
+    if (lt != std::string::npos) {
+        std::string base = typeName.substr(0, lt);
+        auto tmpl = ctx.classes.find(base);
+        if (tmpl != ctx.classes.end() && tmpl->second.isGenericTemplate) {
+            if (!ctx.classes.count(typeName)) {
+                // Parse the argument list text back into type refs.
+                std::vector<TTypeRef> args;
+                std::string inner =
+                    typeName.substr(lt + 1, typeName.size() - lt - 2);
+                int depth = 0;
+                std::string cur;
+                for (char c : inner) {
+                    if (c == '<') ++depth;
+                    if (c == '>') --depth;
+                    if (c == ',' && depth == 0) {
+                        TTypeRef ref;
+                        ref.name = cur;
+                        // Trim spaces.
+                        size_t b = ref.name.find_first_not_of(' ');
+                        size_t e2 = ref.name.find_last_not_of(' ');
+                        ref.name = (b == std::string::npos)
+                                       ? ""
+                                       : ref.name.substr(b, e2 - b + 1);
+                        // Array dims ride in the name text here; split
+                        // them back out so renderTypeName round-trips.
+                        while (isArrayTypeName(ref.name)) {
+                            ref.name = elemTypeName(ref.name);
+                            ref.arrayDims.push_back(TArrayDim{});
+                        }
+                        ref.pos = pos;
+                        args.push_back(ref);
+                        cur.clear();
+                    } else {
+                        cur += c;
+                    }
+                }
+                if (!cur.empty()) {
+                    TTypeRef ref;
+                    ref.name = cur;
+                    size_t b = ref.name.find_first_not_of(' ');
+                    size_t e2 = ref.name.find_last_not_of(' ');
+                    ref.name = (b == std::string::npos)
+                                   ? ""
+                                   : ref.name.substr(b, e2 - b + 1);
+                    while (isArrayTypeName(ref.name)) {
+                        ref.name = elemTypeName(ref.name);
+                        ref.arrayDims.push_back(TArrayDim{});
+                    }
+                    ref.pos = pos;
+                    args.push_back(ref);
+                }
+                tLowerGenericMonomorphize(ctx, *tmpl->second.decl, args);
+            }
+            auto inst = ctx.classes.find(typeName);
+            if (inst != ctx.classes.end() && inst->second.sid >= 0)
+                return Ty::ptrTo(inst->second.sid);
+            return Ty::Ptr;
+        }
+    }
+    auto cls = ctx.classes.find(typeName);
+    if (cls != ctx.classes.end()) {
+        if (!cls->second.valueTypeName.empty())
+            return resolveTy(ctx, cls->second.valueTypeName, pos);
+        if (cls->second.isProxy) return Ty::Ptr; // opaque platform object
+        if (cls->second.sid >= 0) return Ty::ptrTo(cls->second.sid);
+        return Ty::Ptr;
+    }
+    ctx.unresolved(pos, "type '" + typeName + "'");
+    return Ty::Ptr; // opaque placeholder; recorded above, not hidden
+}
+
+bool isClassType(TLoweringContext& ctx, const std::string& typeName) {
+    return ctx.classes.count(baseTypeName(typeName)) != 0;
+}
+bool isSubclassOf(TLoweringContext& ctx, const std::string& sub,
+                  const std::string& base) {
+    std::string cur = baseTypeName(sub);
+    std::set<std::string> seen;
+    while (!cur.empty() && seen.insert(cur).second) {
+        if (cur == baseTypeName(base)) return true;
+        auto it = ctx.classes.find(cur);
+        if (it == ctx.classes.end()) return false;
+        cur = it->second.baseName;
+    }
+    return false;
+}
+
+// --- registry lookups (walk the inheritance chain; OP-5 / U-07-3) ---
+
+const TMethodInfo* findMethod(TLoweringContext& ctx,
+                              const std::string& className,
+                              const std::string& name, size_t arity,
+                              std::string* ownerOut) {
+    std::string cur = baseTypeName(className);
+    std::set<std::string> seen;
+    const TMethodInfo* fallback = nullptr;
+    std::string fallbackOwner;
+    while (!cur.empty() && seen.insert(cur).second) {
+        auto cls = ctx.classes.find(cur);
+        if (cls == ctx.classes.end()) break;
+        auto it = cls->second.methods.find(name);
+        if (it != cls->second.methods.end()) {
+            for (const auto& m : it->second) {
+                size_t params = m.paramTypeNames.size();
+                size_t required = 0;
+                if (m.decl)
+                    for (const auto& p : m.decl->params)
+                        if (!p.hasDefault) ++required;
+                if (arity >= required && arity <= params) {
+                    if (ownerOut) *ownerOut = cur;
+                    return &m;
+                }
+                if (!fallback) {
+                    fallback = &m;
+                    fallbackOwner = cur;
+                }
+            }
+        }
+        cur = cls->second.baseName;
+    }
+    if (fallback && ownerOut) *ownerOut = fallbackOwner;
+    return fallback;
+}
+const TFieldInfo* findField(TLoweringContext& ctx,
+                            const std::string& className,
+                            const std::string& name,
+                            std::string* ownerOut) {
+    std::string cur = baseTypeName(className);
+    std::set<std::string> seen;
+    while (!cur.empty() && seen.insert(cur).second) {
+        auto cls = ctx.classes.find(cur);
+        if (cls == ctx.classes.end()) break;
+        auto it = cls->second.fields.find(name);
+        if (it != cls->second.fields.end()) {
+            if (ownerOut) *ownerOut = cur;
+            return &it->second;
+        }
+        cur = cls->second.baseName;
+    }
+    return nullptr;
+}
+const TPropInfo* findProp(TLoweringContext& ctx,
+                          const std::string& className,
+                          const std::string& name, bool isRead) {
+    std::string cur = baseTypeName(className);
+    std::set<std::string> seen;
+    const std::string key = name + (isRead ? "/r" : "/w");
+    while (!cur.empty() && seen.insert(cur).second) {
+        auto cls = ctx.classes.find(cur);
+        if (cls == ctx.classes.end()) break;
+        auto it = cls->second.props.find(key);
+        if (it != cls->second.props.end()) return &it->second;
+        cur = cls->second.baseName;
+    }
+    return nullptr;
+}
+const TMethodInfo* findOperator(TLoweringContext& ctx,
+                                const std::string& className,
+                                const std::string& op) {
+    std::string cur = baseTypeName(className);
+    std::set<std::string> seen;
+    while (!cur.empty() && seen.insert(cur).second) {
+        auto cls = ctx.classes.find(cur);
+        if (cls == ctx.classes.end()) break;
+        auto it = cls->second.methods.find(op);
+        if (it != cls->second.methods.end())
+            for (const auto& m : it->second)
+                if (m.isOperator) return &m;
+        cur = cls->second.baseName;
+    }
+    return nullptr;
+}
+
+void ensureExternal(TLoweringContext& ctx, const std::string& symbol,
+                    const std::vector<Ty>& params, Ty ret,
+                    const std::string& sourceName) {
+    if (!ctx.functionNames.insert(symbol).second) return;
+    Function fn;
+    fn.name = symbol;
+    fn.sourceName = sourceName;
+    fn.external = true;
+    fn.retType = ret;
+    fn.returnPtr = ret.k == Ty::Ptr;
+    fn.returnBool = ret == Ty::Bool;
+    for (size_t i = 0; i < params.size(); ++i)
+        addParam(fn, "__aster_cn_t_arg_" + std::to_string(i), params[i]);
+    ctx.result.functions.push_back(std::move(fn));
+    ++ctx.result.externalCount;
+}
+
+std::string internString(TLoweringContext& ctx, const std::string& value) {
+    auto it = ctx.stringGlobals.find(value);
+    if (it != ctx.stringGlobals.end()) return it->second;
+    Global global;
+    global.name = "__aster_string_" + std::to_string(ctx.nextString++);
+    global.isString = true;
+    global.align = 1;
+    global.rawData.assign(value.begin(), value.end());
+    global.rawData.push_back(0); // NUL-terminated, no length header
+    ctx.stringGlobals[value] = global.name;
+    ctx.globalNames.insert(global.name);
+    ctx.result.globals.push_back(std::move(global));
+    ++ctx.result.stringLiteralCount;
+    return ctx.stringGlobals[value];
+}
+
+E defaultValue(TLoweringContext& ctx, const std::string& typeName,
+               const TNodePos& pos) {
+    if (isStringTypeName(baseTypeName(typeName))) {
+        E e = mkExpr(Expr::String, pos);
+        e->name = internString(ctx, "");
+        e->isStringValue = true;
+        return e;
+    }
+    Ty ty = resolveTy(ctx, typeName, pos);
+    if (tyIsFloat(ty)) {
+        E e = mkNum(0, pos);
+        e->isFloat = true;
+        e->fv = 0.0;
+        return mkCast(std::move(e), ty, pos);
+    }
+    E e = mkNum(0, pos);
+    if (ty == Ty::Bool) e->boolLit = true;
+    return e;
+}
+
+} // namespace
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// Expression lowering (E-01..E-15)
+// ---------------------------------------------------------------------------
+
+int64_t parseIntLiteral(const TExpr& e, bool& ok) {
+    ok = true;
+    std::string text;
+    for (char c : e.literalText)
+        if (c != '_') text += c;
+    // Strip suffixes L/l/U/u.
+    while (!text.empty() &&
+           (text.back() == 'L' || text.back() == 'l' || text.back() == 'U' ||
+            text.back() == 'u'))
+        text.pop_back();
+    if (text.empty()) { ok = false; return 0; }
+    char* end = nullptr;
+    long long value;
+    if (text.size() > 2 && text[0] == '0' &&
+        (text[1] == 'x' || text[1] == 'X'))
+        value = std::strtoll(text.c_str() + 2, &end, 16);
+    else if (text.size() > 1 && text[0] == '0' &&
+             std::isdigit(static_cast<unsigned char>(text[1])))
+        value = std::strtoll(text.c_str(), &end, 8); // octal 077
+    else
+        value = std::strtoll(text.c_str(), &end, 10);
+    if (end && *end != '\0') ok = false;
+    return static_cast<int64_t>(value);
+}
+
+// Known static-constant integer value (for 假如 case labels, S-06):
+// search own class, then @全局类 classes, for a 常量 with a literal
+// initializer. Returns false when not a compile-time constant here.
+bool constIntValue(TLoweringContext& ctx, const std::string& name,
+                   int64_t& out) {
+    std::vector<std::string> owners;
+    if (!ctx.frame.className.empty()) owners.push_back(ctx.frame.className);
+    for (const auto& entry : ctx.globalMembers[name]) owners.push_back(entry);
+    for (const auto& owner : owners) {
+        const TFieldInfo* field = findField(ctx, owner, name);
+        if (field && field->isConst && field->decl && field->decl->hasInit &&
+            field->decl->init &&
+            field->decl->init->kind == TExprKind::Literal &&
+            (field->decl->init->literalKind == TLiteralKind::Int ||
+             field->decl->init->literalKind == TLiteralKind::Long)) {
+            bool ok = false;
+            out = parseIntLiteral(*field->decl->init, ok);
+            return ok;
+        }
+    }
+    return false;
+}
+
+std::string typeOfExpr(TLoweringContext& ctx, const TExprPtr& e) {
+    if (!e) return "";
+    switch (e->kind) {
+    case TExprKind::Literal:
+        switch (e->literalKind) {
+        case TLiteralKind::Int: return "整数";
+        case TLiteralKind::Long: return "长整数";
+        case TLiteralKind::Float: return "单精度小数";
+        case TLiteralKind::Double: return "小数";
+        case TLiteralKind::Char: return "字符";
+        case TLiteralKind::String:
+        case TLiteralKind::LongString: return "文本";
+        case TLiteralKind::Bool: return "逻辑型";
+        case TLiteralKind::Null: return "空";
+        }
+        return "";
+    case TExprKind::This: return ctx.frame.className;
+    case TExprKind::Super: {
+        auto cls = ctx.classes.find(ctx.frame.className);
+        return cls == ctx.classes.end() ? "" : cls->second.baseName;
+    }
+    case TExprKind::Name: {
+        auto local = ctx.frame.locals.find(e->name);
+        if (local != ctx.frame.locals.end()) return local->second;
+        if (const TFieldInfo* f =
+                findField(ctx, ctx.frame.className, e->name))
+            return f->typeName;
+        if (const TPropInfo* p =
+                findProp(ctx, ctx.frame.className, e->name, true))
+            return p->typeName;
+        auto parts = splitDots(e->name);
+        if (parts.size() == 2) {
+            if (const TFieldInfo* f = findField(ctx, parts[0], parts[1]))
+                return f->typeName;
+            if (const TPropInfo* p = findProp(ctx, parts[0], parts[1], true))
+                return p->typeName;
+        }
+        if (ctx.classes.count(e->name)) return e->name; // class qualifier
+        return "";
+    }
+    case TExprKind::Field: {
+        std::string objType = typeOfExpr(ctx, e->object);
+        if (e->object && e->object->kind == TExprKind::Name &&
+            ctx.classes.count(e->object->name))
+            objType = e->object->name;
+        if (const TFieldInfo* f = findField(ctx, objType, e->name))
+            return f->typeName;
+        if (const TPropInfo* p = findProp(ctx, objType, e->name, true))
+            return p->typeName;
+        if (e->name == "长度" || e->name == "大小") return "整数";
+        return "";
+    }
+    case TExprKind::Call: {
+        if (e->object && e->object->kind == TExprKind::Name) {
+            const std::string& callee = e->object->name;
+            if (callee == "取数组长度") return "整数";
+            if (const TMethodInfo* m = findMethod(
+                    ctx, ctx.frame.className, callee, e->args.size()))
+                return m->returnTypeName;
+            for (const auto& owner : ctx.globalMembers[callee])
+                if (const TMethodInfo* m =
+                        findMethod(ctx, owner, callee, e->args.size()))
+                    return m->returnTypeName;
+            auto parts = splitDots(callee);
+            if (parts.size() == 2)
+                if (const TMethodInfo* m =
+                        findMethod(ctx, parts[0], parts[1], e->args.size()))
+                    return m->returnTypeName;
+        }
+        if (e->object && e->object->kind == TExprKind::Field) {
+            std::string objType = typeOfExpr(ctx, e->object->object);
+            if (e->object->object &&
+                e->object->object->kind == TExprKind::Name &&
+                ctx.classes.count(e->object->object->name))
+                objType = e->object->object->name;
+            if (const TMethodInfo* m = findMethod(
+                    ctx, objType, e->object->name, e->args.size()))
+                return m->returnTypeName;
+            if (e->object->name == "为空" || e->object->name == "是否为空")
+                return "逻辑型";
+        }
+        return "";
+    }
+    case TExprKind::Index: {
+        std::string objType = typeOfExpr(ctx, e->object);
+        if (const TMethodInfo* m = findOperator(ctx, objType, "[]"))
+            return m->returnTypeName;
+        return elemTypeName(objType);
+    }
+    case TExprKind::Create: return renderTypeName(e->type);
+    case TExprKind::Cast: return renderTypeName(e->type);
+    case TExprKind::Belongs: return "逻辑型";
+    case TExprKind::Binary: {
+        if (e->op == "==" || e->op == "!=" || e->op == "<" || e->op == ">" ||
+            e->op == "<=" || e->op == ">=" || e->op == "且" ||
+            e->op == "或" || e->op == "&&" || e->op == "||")
+            return "逻辑型";
+        std::string left = typeOfExpr(ctx, e->object);
+        if (const TMethodInfo* m = findOperator(ctx, left, e->op))
+            return m->returnTypeName;
+        std::string right = typeOfExpr(ctx, e->rhs);
+        if (e->op == "+" &&
+            (isStringTypeName(baseTypeName(left)) ||
+             isStringTypeName(baseTypeName(right))))
+            return "文本";
+        if (left == "小数" || right == "小数") return "小数";
+        if (left == "单精度小数" || right == "单精度小数")
+            return "单精度小数";
+        if (left == "长整数" || right == "长整数") return "长整数";
+        return left.empty() ? right : left;
+    }
+    case TExprKind::Unary:
+        if (e->op == "!") return "逻辑型";
+        return typeOfExpr(ctx, e->object);
+    case TExprKind::Assign: return typeOfExpr(ctx, e->rhs);
+    case TExprKind::Await: return typeOfExpr(ctx, e->object);
+    case TExprKind::ArrayLiteral:
+        if (!e->elements.empty())
+            return typeOfExpr(ctx, e->elements[0]) + "[]";
+        return "";
+    default: return "";
+    }
+}
+
+// `=`-conversion / implicit-cast / numeric-cast / upcast adaptation
+// at the four hidden call sites: initialization, assignment,
+// argument passing, return (T-OPERATOR-SPEC.md §3.2). Property
+// writes are handled before this is consulted (OP-6: T-07 first).
+E convertValue(TLoweringContext& ctx, E value, const std::string& srcType,
+               const std::string& targetType, const TNodePos& pos) {
+    if (targetType.empty() || srcType == targetType) return value;
+    const std::string srcBase = baseTypeName(srcType);
+    const std::string targetBase = baseTypeName(targetType);
+    if (srcBase == targetBase) return value;
+    // `=` operator conversion on the target class (static, no receiver).
+    if (isClassType(ctx, targetBase) && srcType != "空") {
+        if (const TMethodInfo* conv = findOperator(ctx, targetBase, "=")) {
+            if (!conv->paramTypeNames.empty() &&
+                baseTypeName(conv->paramTypeNames[0]) == srcBase) {
+                E call = mkCall(conv->symbol, pos);
+                call->sourceName = "=";
+                call->args.push_back(std::move(value));
+                return call;
+            }
+        }
+        // @隐式操作("cast") on the target class (OP-7: `=` first).
+        auto cls = ctx.classes.find(targetBase);
+        if (cls != ctx.classes.end())
+            for (const auto& entry : cls->second.methods)
+                for (const auto& m : entry.second)
+                    if (m.decl && hasAnn(m.decl->annotations, "隐式操作") &&
+                        !m.paramTypeNames.empty() &&
+                        baseTypeName(m.paramTypeNames[0]) == srcBase) {
+                        E call = mkCall(m.symbol, pos);
+                        call->args.push_back(std::move(value));
+                        return call;
+                    }
+    }
+    // Upcast to a base class / to 对象.
+    if (isClassType(ctx, srcBase) &&
+        (targetBase == "对象" || isSubclassOf(ctx, srcBase, targetBase)))
+        return mkCast(std::move(value), resolveTy(ctx, targetType, pos), pos);
+    // Numeric / bool / char conversion.
+    if (isNumericTypeName(srcBase) && isNumericTypeName(targetBase))
+        return mkCast(std::move(value), resolveTy(ctx, targetType, pos), pos);
+    // Cross-file placeholder source: cast to the target type so the
+    // classic AST stays well-typed (TD-F-301 note already recorded).
+    Ty srcBuiltin;
+    if (srcType.empty() ||
+        (!isBuiltinScalar(srcBase, srcBuiltin) &&
+         !isClassType(ctx, srcBase) && !isStringTypeName(srcBase)))
+        return mkCast(std::move(value), resolveTy(ctx, targetType, pos), pos);
+    // Value-typed class (@常量类型(整数)) from its value type.
+    auto targetCls = ctx.classes.find(targetBase);
+    if (targetCls != ctx.classes.end() &&
+        !targetCls->second.valueTypeName.empty() &&
+        baseTypeName(targetCls->second.valueTypeName) == srcBase)
+        return value;
+    return value;
+}
+
+// Fill call arguments against a method declaration: holes and
+// omitted tails take defaults (E-14); each argument is converted to
+// its parameter type (the 传参 `=`-conversion site).
+std::vector<E> lowerCallArgs(TLoweringContext& ctx, const TMethodInfo& method,
+                             const std::vector<TCallArg>& args,
+                             const TNodePos& pos) {
+    std::vector<E> out;
+    const size_t params = method.paramTypeNames.size();
+    for (size_t i = 0; i < params; ++i) {
+        const std::string& paramType = method.paramTypeNames[i];
+        if (i < args.size() && !args[i].isHole && args[i].expr) {
+            std::string argType = typeOfExpr(ctx, args[i].expr);
+            E value = lowerExpr(ctx, args[i].expr, paramType);
+            out.push_back(convertValue(ctx, std::move(value), argType,
+                                       paramType, pos));
+        } else if (method.decl && i < method.decl->params.size() &&
+                   method.decl->params[i].hasDefault &&
+                   method.decl->params[i].defaultExpr) {
+            // Defaults lower in the declaring class's scope so a
+            // default naming a class constant (内置格式 = ARGB)
+            // resolves against that class.
+            std::string savedClass = ctx.frame.className;
+            std::map<std::string, std::string> savedLocals = ctx.frame.locals;
+            ctx.frame.className = method.owner;
+            ctx.frame.locals.clear();
+            std::string argType =
+                typeOfExpr(ctx, method.decl->params[i].defaultExpr);
+            E value = lowerExpr(ctx, method.decl->params[i].defaultExpr,
+                                paramType);
+            ctx.frame.className = savedClass;
+            ctx.frame.locals = savedLocals;
+            out.push_back(convertValue(ctx, std::move(value), argType,
+                                       paramType, pos));
+        } else {
+            out.push_back(defaultValue(ctx, paramType, pos));
+        }
+    }
+    // Extra arguments beyond the declaration (arity mismatch already
+    // recorded by the caller where it matters): lower and pass them
+    // so nothing is silently dropped.
+    for (size_t i = params; i < args.size(); ++i)
+        if (!args[i].isHole && args[i].expr)
+            out.push_back(lowerExpr(ctx, args[i].expr));
+    return out;
+}
+
+E unresolvedCall(TLoweringContext& ctx, const std::string& qualifiedName,
+                 const std::vector<TCallArg>& args,
+                 const std::string& expectedType, const TNodePos& pos,
+                 E receiver = nullptr,
+                 const std::string& receiverType = "") {
+    ctx.unresolved(pos, "call '" + qualifiedName + "'");
+    std::vector<Ty> params;
+    std::vector<E> values;
+    if (receiver) {
+        params.push_back(receiverType.empty()
+                             ? Ty::Ptr
+                             : resolveTy(ctx, receiverType, pos));
+        values.push_back(std::move(receiver));
+    }
+    for (const auto& arg : args) {
+        if (arg.isHole || !arg.expr) {
+            params.push_back(Ty::Ptr);
+            values.push_back(mkNum(0, pos));
+            continue;
+        }
+        std::string argType = typeOfExpr(ctx, arg.expr);
+        params.push_back(argType.empty() ? Ty::Ptr
+                                         : resolveTy(ctx, argType, pos));
+        values.push_back(lowerExpr(ctx, arg.expr));
+    }
+    Ty ret = expectedType.empty() ? Ty::Ptr
+                                  : resolveTy(ctx, expectedType, pos);
+    std::string symbol = "__aster_cn_t_unresolved_" +
+                         hexPart(qualifiedName) + "_" +
+                         std::to_string(params.size());
+    for (const Ty& param : params)
+        symbol += "_" + std::to_string(static_cast<int>(param.k)) + "x" +
+                  std::to_string(param.sid) + "x" +
+                  std::to_string(static_cast<int>(param.ekind)) + "x" +
+                  std::to_string(param.esid) +
+                  (param.isString ? "s" : "");
+    ensureExternal(ctx, symbol, params, ret, qualifiedName);
+    E call = mkCall(symbol, pos);
+    call->sourceName = qualifiedName;
+    call->args = std::move(values);
+    return call;
+}
+
+// Call a known method. Instance methods dispatch virtually through
+// the vtable slot (T-01) unless the receiver is 父对象 or the method
+// is an operator/static; the receiver expression is evaluated for
+// the table and again as the argument, as in the bilingual lowering.
+E callMethod(TLoweringContext& ctx, const TMethodInfo& method,
+             const TExprPtr& receiverExpr,
+             const std::vector<TCallArg>& args, const TNodePos& pos,
+             bool direct = false) {
+    std::vector<E> values = lowerCallArgs(ctx, method, args, pos);
+    if (method.isStatic) {
+        E call = mkCall(method.symbol, pos);
+        call->sourceName = method.decl ? method.decl->name : "";
+        call->args = std::move(values);
+        return call;
+    }
+    auto owner = ctx.classes.find(method.owner);
+    const bool canVirtual =
+        !direct && !method.isOperator && receiverExpr &&
+        receiverExpr->kind != TExprKind::Super && owner != ctx.classes.end() &&
+        owner->second.vtableSid >= 0 && !owner->second.isProxy;
+    if (canVirtual) {
+        std::string receiverType = typeOfExpr(ctx, receiverExpr);
+        auto receiverCls = ctx.classes.find(baseTypeName(receiverType));
+        if (receiverCls != ctx.classes.end() &&
+            receiverCls->second.vtableSid >= 0) {
+            E vptr = mkExpr(Expr::Field, pos);
+            vptr->a = lowerExpr(ctx, receiverExpr);
+            vptr->name = "__aster_cn_vptr";
+            E table = mkCast(std::move(vptr),
+                             Ty::ptrTo(receiverCls->second.vtableSid), pos);
+            E slot = mkExpr(Expr::Field, pos);
+            slot->a = std::move(table);
+            slot->name = "__aster_cn_slot_" +
+                         hexPart(method.decl ? method.decl->name : "");
+            E call = mkExpr(Expr::FieldCall, pos);
+            call->a = std::move(slot);
+            E receiver = lowerExpr(ctx, receiverExpr);
+            call->args.push_back(
+                mkCast(std::move(receiver), Ty::Ptr, pos));
+            for (auto& v : values) call->args.push_back(std::move(v));
+            return call;
+        }
+    }
+    E call = mkCall(method.symbol, pos);
+    call->sourceName = method.decl ? method.decl->name : "";
+    if (receiverExpr) {
+        E receiver = lowerExpr(ctx, receiverExpr);
+        std::string receiverType = typeOfExpr(ctx, receiverExpr);
+        if (owner != ctx.classes.end() && owner->second.sid >= 0 &&
+            baseTypeName(receiverType) != method.owner)
+            receiver = mkCast(std::move(receiver),
+                              Ty::ptrTo(owner->second.sid), pos);
+        call->args.push_back(std::move(receiver));
+    } else {
+        // Bare instance call inside a method: receiver is 本对象.
+        E self = mkVar("__aster_cn_this", pos);
+        if (owner != ctx.classes.end() && owner->second.sid >= 0 &&
+            ctx.frame.className != method.owner)
+            self = mkCast(std::move(self), Ty::ptrTo(owner->second.sid), pos);
+        call->args.push_back(std::move(self));
+    }
+    for (auto& v : values) call->args.push_back(std::move(v));
+    return call;
+}
+
+E lowerNameExpr(TLoweringContext& ctx, const TExprPtr& e,
+                const std::string& expectedType) {
+    const std::string& name = e->name;
+    auto parts = splitDots(name);
+    if (parts.size() == 2 && ctx.classes.count(parts[0])) {
+        // 类.静态成员 in dotted-name form.
+        TExprPtr field = std::make_shared<TExpr>();
+        field->kind = TExprKind::Field;
+        field->pos = e->pos;
+        field->name = parts[1];
+        field->object = std::make_shared<TExpr>();
+        field->object->kind = TExprKind::Name;
+        field->object->name = parts[0];
+        field->object->pos = e->pos;
+        return lowerExpr(ctx, field, expectedType);
+    }
+    if (ctx.frame.locals.count(name)) return mkVar(name, e->pos);
+    // Field before property (T-07 priority).
+    if (const TFieldInfo* field =
+            findField(ctx, ctx.frame.className, name)) {
+        if (field->isStatic) return mkVar(field->globalName, e->pos);
+        E access = mkExpr(Expr::Field, e->pos);
+        access->a = mkVar("__aster_cn_this", e->pos);
+        access->name = name;
+        return access;
+    }
+    if (const TPropInfo* prop =
+            findProp(ctx, ctx.frame.className, name, true)) {
+        E call = mkCall(prop->symbol, e->pos);
+        call->sourceName = name;
+        if (!ctx.frame.isStatic)
+            call->args.push_back(mkVar("__aster_cn_this", e->pos));
+        return call;
+    }
+    // @全局类 member read without a class prefix (AN-5).
+    for (const auto& owner : ctx.globalMembers[name]) {
+        if (const TFieldInfo* field = findField(ctx, owner, name)) {
+            if (field->isStatic) return mkVar(field->globalName, e->pos);
+        }
+        if (const TPropInfo* prop = findProp(ctx, owner, name, true)) {
+            E call = mkCall(prop->symbol, e->pos);
+            call->sourceName = name;
+            return call;
+        }
+    }
+    if (ctx.classes.count(name)) {
+        // A bare class name as a value: the class's vtable address
+        // stands in for the type object until P4 binding.
+        auto cls = ctx.classes.find(name);
+        if (cls != ctx.classes.end() && !cls->second.vtableGlobal.empty()) {
+            E addr = mkExpr(Expr::AddrOf, e->pos);
+            addr->a = mkVar(cls->second.vtableGlobal, e->pos);
+            return addr;
+        }
+        return mkNum(0, e->pos);
+    }
+    ctx.unresolved(e->pos, "name '" + name + "'");
+    std::string symbol = "__aster_cn_t_unresolved_name_" + hexPart(name);
+    Ty ret = expectedType.empty() ? Ty::Ptr
+                                  : resolveTy(ctx, expectedType, e->pos);
+    ensureExternal(ctx, symbol, {}, ret, name);
+    E call = mkCall(symbol, e->pos);
+    call->sourceName = name;
+    return call;
+}
+
+E lowerFieldExpr(TLoweringContext& ctx, const TExprPtr& e,
+                 const std::string& expectedType) {
+    // Class-qualified access: 类.静态字段 / 类.属性.
+    if (e->object && e->object->kind == TExprKind::Name &&
+        ctx.classes.count(e->object->name) &&
+        !ctx.frame.locals.count(e->object->name)) {
+        const std::string& className = e->object->name;
+        if (const TFieldInfo* field = findField(ctx, className, e->name)) {
+            if (field->isStatic) return mkVar(field->globalName, e->pos);
+            fail(e->pos, "instance field '" + e->name +
+                             "' accessed through class '" + className + "'");
+        }
+        if (const TPropInfo* prop = findProp(ctx, className, e->name, true)) {
+            E call = mkCall(prop->symbol, e->pos);
+            call->sourceName = e->name;
+            return call;
+        }
+        ctx.unresolved(e->pos, "member '" + className + "." + e->name + "'");
+        std::string symbol = "__aster_cn_t_unresolved_" +
+                             hexPart(className + "." + e->name);
+        Ty ret = expectedType.empty()
+                     ? Ty::Ptr
+                     : resolveTy(ctx, expectedType, e->pos);
+        ensureExternal(ctx, symbol, {}, ret, className + "." + e->name);
+        return mkCall(symbol, e->pos);
+    }
+    std::string objType = typeOfExpr(ctx, e->object);
+    if (const TFieldInfo* field = findField(ctx, objType, e->name)) {
+        if (field->isStatic) return mkVar(field->globalName, e->pos);
+        E access = mkExpr(Expr::Field, e->pos);
+        access->a = lowerExpr(ctx, e->object);
+        access->name = e->name;
+        return access;
+    }
+    if (const TPropInfo* prop = findProp(ctx, objType, e->name, true)) {
+        E call = mkCall(prop->symbol, e->pos);
+        call->sourceName = e->name;
+        call->args.push_back(lowerExpr(ctx, e->object));
+        return call;
+    }
+    if (e->name == "长度" || e->name == "大小") {
+        // Array/string length: runtime primitive (recorded, P5).
+        if (!ctx.arrayLengthDeclared) {
+            ctx.arrayLengthDeclared = true;
+            ensureExternal(ctx, "__aster_cn_t_array_length", {Ty::Ptr},
+                           Ty::I32, "长度");
+        }
+        E call = mkCall("__aster_cn_t_array_length", e->pos);
+        call->args.push_back(
+            mkCast(lowerExpr(ctx, e->object), Ty::Ptr, e->pos));
+        return call;
+    }
+    E receiver = lowerExpr(ctx, e->object);
+    return unresolvedCall(ctx, objType + "." + e->name, {}, expectedType,
+                          e->pos, std::move(receiver), objType);
+}
+
+E lowerCallExpr(TLoweringContext& ctx, const TExprPtr& e,
+                const std::string& expectedType) {
+    const TExprPtr& callee = e->object;
+    if (!callee) fail(e->pos, "call without a callee");
+    if (callee->kind == TExprKind::Name) {
+        const std::string& name = callee->name;
+        auto parts = splitDots(name);
+        if (parts.size() == 2) {
+            // 文件操作.文件是否存在(...) dotted callee form.
+            TExprPtr field = std::make_shared<TExpr>();
+            field->kind = TExprKind::Field;
+            field->pos = callee->pos;
+            field->name = parts[1];
+            field->object = std::make_shared<TExpr>();
+            field->object->kind = TExprKind::Name;
+            field->object->name = parts[0];
+            field->object->pos = callee->pos;
+            TExprPtr call = std::make_shared<TExpr>(*e);
+            call->object = field;
+            return lowerCallExpr(ctx, call, expectedType);
+        }
+        if (name == "取数组长度" && e->args.size() == 1) {
+            if (!ctx.arrayLengthDeclared) {
+                ctx.arrayLengthDeclared = true;
+                ensureExternal(ctx, "__aster_cn_t_array_length", {Ty::Ptr},
+                               Ty::I32, name);
+            }
+            E call = mkCall("__aster_cn_t_array_length", e->pos);
+            call->sourceName = name;
+            call->args.push_back(mkCast(lowerExpr(ctx, e->args[0].expr),
+                                        Ty::Ptr, e->pos));
+            return call;
+        }
+        if (name == "订阅事件") {
+            // Statement form is handled in lowerStmts; as a value it
+            // registers and yields 0.
+            ctx.note("订阅事件() in expression position at " +
+                     std::to_string(e->pos.line));
+            return mkNum(0, e->pos);
+        }
+        if (const TMethodInfo* method = findMethod(
+                ctx, ctx.frame.className, name, e->args.size())) {
+            TMethodInfo copy = *method;
+            return callMethod(ctx, copy, nullptr, e->args, e->pos);
+        }
+        for (const auto& owner : ctx.globalMembers[name]) {
+            if (const TMethodInfo* method =
+                    findMethod(ctx, owner, name, e->args.size())) {
+                TMethodInfo copy = *method;
+                return callMethod(ctx, copy, nullptr, e->args, e->pos);
+            }
+        }
+        if (ctx.classes.count(name)) {
+            // 类名() construction form: same as 创建 类名.
+            auto cls = ctx.classes.find(name);
+            if (cls != ctx.classes.end() && cls->second.noCreate)
+                fail(e->pos, "@禁止创建对象 class '" + name +
+                                 "' cannot be constructed (U-02-3)");
+            if (cls != ctx.classes.end()) cls->second.ctorNeeded = true;
+            E call = mkCall("__aster_cn_new_class_" + hexPart(name), e->pos);
+            call->sourceName = name;
+            for (const auto& arg : e->args)
+                if (!arg.isHole && arg.expr)
+                    call->args.push_back(lowerExpr(ctx, arg.expr));
+            return call;
+        }
+        return unresolvedCall(ctx, name, e->args, expectedType, e->pos);
+    }
+    if (callee->kind == TExprKind::Field) {
+        const std::string& member = callee->name;
+        // Class-qualified static call: 类.方法(...).
+        if (callee->object && callee->object->kind == TExprKind::Name &&
+            ctx.classes.count(callee->object->name) &&
+            !ctx.frame.locals.count(callee->object->name)) {
+            const std::string& className = callee->object->name;
+            if (const TMethodInfo* method =
+                    findMethod(ctx, className, member, e->args.size())) {
+                TMethodInfo copy = *method;
+                return callMethod(ctx, copy, nullptr, e->args, e->pos);
+            }
+            return unresolvedCall(ctx, className + "." + member, e->args,
+                                  expectedType, e->pos);
+        }
+        std::string objType = typeOfExpr(ctx, callee->object);
+        if (const TMethodInfo* method =
+                findMethod(ctx, objType, member, e->args.size())) {
+            TMethodInfo copy = *method;
+            bool direct = callee->object &&
+                          callee->object->kind == TExprKind::Super;
+            return callMethod(ctx, copy, callee->object, e->args, e->pos,
+                              direct);
+        }
+        // Property read used as a call is an error in .t (T-07), but
+        // an unresolved member call is a cross-file reference.
+        E receiver = lowerExpr(ctx, callee->object);
+        std::string qualified =
+            (objType.empty() ? std::string("?") : objType) + "." + member;
+        return unresolvedCall(ctx, qualified, e->args, expectedType, e->pos,
+                              std::move(receiver), objType);
+    }
+    // Call through a value (function-typed field/variable): classic
+    // Call with the callee in `a`.
+    E call = mkExpr(Expr::Call, e->pos);
+    call->a = lowerExpr(ctx, callee);
+    for (const auto& arg : e->args)
+        if (!arg.isHole && arg.expr)
+            call->args.push_back(lowerExpr(ctx, arg.expr));
+    return call;
+}
+
+E lowerBinaryExpr(TLoweringContext& ctx, const TExprPtr& e,
+                  const std::string& expectedType) {
+    const std::string& op = e->op;
+    std::string leftType = typeOfExpr(ctx, e->object);
+    std::string rightType = typeOfExpr(ctx, e->rhs);
+    // Operator overload dispatch by receiver static type. Builtin
+    // numeric/bool/string/null semantics win over overloads
+    // (T-OPERATOR-SPEC.md §5.1); `?` is a binary operator, `^` xor.
+    const bool builtinLeft =
+        isNumericTypeName(baseTypeName(leftType)) ||
+        isStringTypeName(baseTypeName(leftType)) || leftType == "空" ||
+        leftType.empty();
+    if (!builtinLeft) {
+        if (const TMethodInfo* method = findOperator(ctx, leftType, op)) {
+            TMethodInfo copy = *method;
+            TCallArg arg;
+            arg.expr = e->rhs;
+            arg.pos = e->pos;
+            return callMethod(ctx, copy, e->object, {arg}, e->pos, true);
+        }
+    }
+    if (op == "?" && builtinLeft)
+        fail(e->pos, "operator ? has no overload on type '" + leftType +
+                         "' (? is a binary operator, not a conditional)");
+    // String concatenation / comparison via the bilingual runtime
+    // externals (T-10 representation: NUL-terminated UTF-8).
+    if (op == "+" && (isStringTypeName(baseTypeName(leftType)) ||
+                      isStringTypeName(baseTypeName(rightType)))) {
+        if (!ctx.concatDeclared) {
+            ctx.concatDeclared = true;
+            Ty bytePtr = tyPtrToElem(Ty::U8);
+            ensureExternal(ctx, "__aster_cn_str_concat", {bytePtr, bytePtr},
+                           bytePtr, "+");
+        }
+        E call = mkCall("__aster_cn_str_concat", e->pos);
+        call->args.push_back(mkCast(lowerExpr(ctx, e->object, "文本"),
+                                    tyPtrToElem(Ty::U8), e->pos));
+        call->args.push_back(mkCast(lowerExpr(ctx, e->rhs, "文本"),
+                                    tyPtrToElem(Ty::U8), e->pos));
+        return mkCast(std::move(call), Ty::string(), e->pos);
+    }
+    if ((op == "==" || op == "!=" || op == "<" || op == ">" ||
+         op == "<=" || op == ">=") &&
+        isStringTypeName(baseTypeName(leftType)) &&
+        isStringTypeName(baseTypeName(rightType))) {
+        if (!ctx.orderDeclared) {
+            ctx.orderDeclared = true;
+            Ty bytePtr = tyPtrToElem(Ty::U8);
+            ensureExternal(ctx, "__aster_cn_str_order", {bytePtr, bytePtr},
+                           Ty::I32, op);
+        }
+        E call = mkCall("__aster_cn_str_order", e->pos);
+        call->args.push_back(mkCast(lowerExpr(ctx, e->object, "文本"),
+                                    tyPtrToElem(Ty::U8), e->pos));
+        call->args.push_back(mkCast(lowerExpr(ctx, e->rhs, "文本"),
+                                    tyPtrToElem(Ty::U8), e->pos));
+        Expr::Kind kind = op == "==" ? Expr::Eq
+                          : op == "!=" ? Expr::Ne
+                          : op == "<" ? Expr::Lt
+                          : op == ">" ? Expr::Gt
+                          : op == "<=" ? Expr::Le
+                                       : Expr::Ge;
+        E cmp = mkExpr(kind, e->pos);
+        cmp->a = std::move(call);
+        cmp->b = mkNum(0, e->pos);
+        return cmp;
+    }
+    Expr::Kind kind;
+    if (op == "+") kind = Expr::Add;
+    else if (op == "-") kind = Expr::Sub;
+    else if (op == "*") kind = Expr::Mul;
+    else if (op == "/") kind = Expr::Div;
+    else if (op == "%") kind = Expr::Mod;
+    else if (op == "==") kind = Expr::Eq;
+    else if (op == "!=") kind = Expr::Ne;
+    else if (op == "<") kind = Expr::Lt;
+    else if (op == ">") kind = Expr::Gt;
+    else if (op == "<=") kind = Expr::Le;
+    else if (op == ">=") kind = Expr::Ge;
+    else if (op == "且" || op == "&&") kind = Expr::And;
+    else if (op == "或" || op == "||") kind = Expr::Or;
+    else if (op == "&") kind = Expr::BitAnd;
+    else if (op == "|") kind = Expr::BitOr;
+    else if (op == "^") kind = Expr::BitXor;
+    else if (op == "<<") kind = Expr::Shl;
+    else if (op == ">>") kind = Expr::Shr;
+    else fail(e->pos, "unsupported binary operator '" + op + "'");
+    E result = mkExpr(kind, e->pos);
+    std::string leftExpected = isNumericTypeName(baseTypeName(rightType))
+                                   ? rightType
+                                   : expectedType;
+    std::string rightExpected = isNumericTypeName(baseTypeName(leftType))
+                                    ? leftType
+                                    : expectedType;
+    result->a = lowerExpr(ctx, e->object, leftExpected);
+    result->b = lowerExpr(ctx, e->rhs, rightExpected);
+    return result;
+}
+
+E lowerExpr(TLoweringContext& ctx, const TExprPtr& e,
+            const std::string& expectedType) {
+    if (!e) fail(TNodePos{}, "missing expression");
+    switch (e->kind) {
+    case TExprKind::Literal: {
+        switch (e->literalKind) {
+        case TLiteralKind::Int:
+        case TLiteralKind::Long: {
+            bool ok = false;
+            int64_t value = parseIntLiteral(*e, ok);
+            if (!ok) fail(e->pos, "bad integer literal '" + e->literalText + "'");
+            E num = mkNum(static_cast<uint64_t>(value), e->pos);
+            if (e->literalKind == TLiteralKind::Long)
+                num->suffix = Expr::LSL;
+            return num;
+        }
+        case TLiteralKind::Float:
+        case TLiteralKind::Double: {
+            E num = mkNum(0, e->pos);
+            num->isFloat = true;
+            num->fv = std::strtod(e->literalText.c_str(), nullptr);
+            return num;
+        }
+        case TLiteralKind::Char: {
+            // Decoded value's first code point (Java char = U16).
+            uint32_t cp = 0;
+            const std::string& s = e->literalValue;
+            if (!s.empty()) {
+                unsigned char c = static_cast<unsigned char>(s[0]);
+                if (c < 0x80) cp = c;
+                else if ((c & 0xE0) == 0xC0 && s.size() > 1)
+                    cp = ((c & 0x1F) << 6) |
+                         (static_cast<unsigned char>(s[1]) & 0x3F);
+                else if ((c & 0xF0) == 0xE0 && s.size() > 2)
+                    cp = ((c & 0x0F) << 12) |
+                         ((static_cast<unsigned char>(s[1]) & 0x3F) << 6) |
+                         (static_cast<unsigned char>(s[2]) & 0x3F);
+                else cp = c;
+            }
+            return mkNum(cp, e->pos);
+        }
+        case TLiteralKind::String:
+        case TLiteralKind::LongString: {
+            E str = mkExpr(Expr::String, e->pos);
+            str->name = internString(ctx, e->literalValue);
+            str->isStringValue = true;
+            return str;
+        }
+        case TLiteralKind::Bool: {
+            const bool value = e->literalValue == "真" ||
+                               e->literalText == "真" ||
+                               e->literalText == "true";
+            E num = mkNum(value ? 1 : 0, e->pos);
+            num->boolLit = true;
+            return num;
+        }
+        case TLiteralKind::Null:
+            return mkNum(0, e->pos); // E-01-2: null is Num 0
+        }
+        fail(e->pos, "bad literal");
+    }
+    case TExprKind::Name: return lowerNameExpr(ctx, e, expectedType);
+    case TExprKind::This: return mkVar("__aster_cn_this", e->pos);
+    case TExprKind::Super: {
+        E self = mkVar("__aster_cn_this", e->pos);
+        auto cls = ctx.classes.find(ctx.frame.className);
+        if (cls != ctx.classes.end() && !cls->second.baseName.empty()) {
+            auto base = ctx.classes.find(cls->second.baseName);
+            if (base != ctx.classes.end() && base->second.sid >= 0)
+                return mkCast(std::move(self), Ty::ptrTo(base->second.sid),
+                              e->pos);
+        }
+        return self;
+    }
+    case TExprKind::Field: return lowerFieldExpr(ctx, e, expectedType);
+    case TExprKind::Call: return lowerCallExpr(ctx, e, expectedType);
+    case TExprKind::Index: {
+        std::string objType = typeOfExpr(ctx, e->object);
+        if (const TMethodInfo* method = findOperator(ctx, objType, "[]")) {
+            TMethodInfo copy = *method;
+            TCallArg arg;
+            arg.expr = e->index;
+            arg.pos = e->pos;
+            return callMethod(ctx, copy, e->object, {arg}, e->pos, true);
+        }
+        E index = mkExpr(Expr::Index, e->pos);
+        if (e->object && e->object->kind == TExprKind::Name &&
+            ctx.frame.arrayLocals.count(e->object->name)) {
+            index->name = e->object->name;
+            index->a = lowerExpr(ctx, e->index, "整数");
+        } else if (e->object && e->object->kind == TExprKind::Name &&
+                   ctx.frame.locals.count(e->object->name)) {
+            // Array-typed parameter/local pointer: a = base, b = index.
+            index->a = mkVar(e->object->name, e->pos);
+            index->b = lowerExpr(ctx, e->index, "整数");
+        } else {
+            index->a = lowerExpr(ctx, e->object);
+            index->b = lowerExpr(ctx, e->index, "整数");
+        }
+        return index;
+    }
+    case TExprKind::ArrayLiteral:
+        fail(e->pos, "array literal is only supported as a variable "
+                     "initializer (E-04)");
+    case TExprKind::Table:
+        fail(e->pos, "property table outside @组件配置 (T-06)");
+    case TExprKind::Tuple:
+        // E-06 (P3 choice): a tuple in value position lowers to its
+        // last element after evaluating the rest for side effects is
+        // not expressible in classic AST; reject rather than guess.
+        fail(e->pos, "多元表达式 (tuple) has no classic-AST lowering "
+                     "outside construction/conversion sites (E-06-1)");
+    case TExprKind::Create: {
+        std::string className = renderTypeName(e->type);
+        auto cls = ctx.classes.find(baseTypeName(className));
+        if (cls == ctx.classes.end()) {
+            ctx.unresolved(e->pos, "created type '" + className + "'");
+            return mkNum(0, e->pos);
+        }
+        if (cls->second.noCreate)
+            fail(e->pos, "@禁止创建对象 class '" + className +
+                             "' cannot be constructed with 创建 (U-02-3)");
+        if (cls->second.isProxy)
+            fail(e->pos, "@指代类 class '" + className +
+                             "' is constructed through its binding, "
+                             "not 创建 (P4)");
+        cls->second.ctorNeeded = true;
+        E call = mkCall("__aster_cn_new_class_" + hexPart(cls->second.name),
+                        e->pos);
+        call->sourceName = className;
+        return call;
+    }
+    case TExprKind::Cast: {
+        std::string target = renderTypeName(e->type);
+        std::string src = typeOfExpr(ctx, e->object);
+        E value = lowerExpr(ctx, e->object, target);
+        return convertValue(ctx, std::move(value), src, target, e->pos);
+    }
+    case TExprKind::Belongs: {
+        // E-08 (P3 choice): static fold when the static type decides
+        // it; otherwise a runtime type-check primitive (P5).
+        std::string src = typeOfExpr(ctx, e->object);
+        std::string target = renderTypeName(e->type);
+        if (!src.empty() && isClassType(ctx, src)) {
+            E num = mkNum(isSubclassOf(ctx, src, target) ? 1 : 0, e->pos);
+            num->boolLit = true;
+            return num;
+        }
+        ensureExternal(ctx, "__aster_cn_t_instanceof", {Ty::Ptr, Ty::Ptr},
+                       Ty::Bool, "属于");
+        ctx.note("属于 lowered to __aster_cn_t_instanceof runtime "
+                 "primitive at " +
+                 std::to_string(e->pos.line) + " (E-08, P5 supplies it)");
+        E call = mkCall("__aster_cn_t_instanceof", e->pos);
+        call->args.push_back(lowerExpr(ctx, e->object));
+        E name = mkExpr(Expr::String, e->pos);
+        name->name = internString(ctx, target);
+        name->isStringValue = true;
+        call->args.push_back(std::move(name));
+        return call;
+    }
+    case TExprKind::Assign:
+        fail(e->pos, "assignment in nested expression position has no "
+                     "classic-AST node (E-09-1); write it as a statement");
+    case TExprKind::Swap:
+        fail(e->pos, "交换 (<=>) in nested expression position (S-14); "
+                     "write it as a statement");
+    case TExprKind::Binary: return lowerBinaryExpr(ctx, e, expectedType);
+    case TExprKind::Unary: {
+        if (e->op == "!") {
+            E result = mkExpr(Expr::Not, e->pos);
+            result->a = lowerExpr(ctx, e->object, "逻辑型");
+            return result;
+        }
+        if (e->op == "-") {
+            E result = mkExpr(Expr::Neg, e->pos);
+            result->a = lowerExpr(ctx, e->object, expectedType);
+            return result;
+        }
+        if (e->op == "+") return lowerExpr(ctx, e->object, expectedType);
+        if (e->op == "~") {
+            E result = mkExpr(Expr::BitNot, e->pos);
+            result->a = lowerExpr(ctx, e->object, expectedType);
+            return result;
+        }
+        fail(e->pos, "unsupported unary operator '" + e->op + "'");
+    }
+    case TExprKind::Await: {
+        // S-11 (P3 choice): the call lowers directly; the resumable
+        // state-machine transform is P5 runtime work, recorded here.
+        if (!e->object || e->object->kind != TExprKind::Call)
+            fail(e->pos, "等待 must be followed by a method call (S-11)");
+        ctx.note("等待 lowered as a direct call at " +
+                 std::to_string(e->pos.line) +
+                 "; async state machine is P5 (S-11-1)");
+        return lowerExpr(ctx, e->object, expectedType);
+    }
+    case TExprKind::Return:
+        fail(e->pos, "返回 in nested expression position");
+    case TExprKind::BreakLoop:
+    case TExprKind::ContinueLoop:
+        fail(e->pos, "退出循环/跳过循环 in nested expression position");
+    case TExprKind::Code: {
+        // S-13-2: single-line code in value position -> placeholder.
+        std::string symbol = "__aster_cn_t_code_" +
+                             std::to_string(ctx.nextCode++);
+        ctx.binding("binding:code", ctx.frame.className,
+                    ctx.frame.methodName, e->javaRawText, e->pos);
+        ++ctx.result.codeBlockCount;
+        Ty ret = expectedType.empty()
+                     ? Ty::Ptr
+                     : resolveTy(ctx, expectedType, e->pos);
+        ensureExternal(ctx, symbol, {}, ret, "code");
+        return mkCall(symbol, e->pos);
+    }
+    case TExprKind::TypeName: {
+        E name = mkExpr(Expr::String, e->pos);
+        name->name = internString(ctx, renderTypeName(e->type));
+        name->isStringValue = true;
+        return name;
+    }
+    }
+    fail(e->pos, "unsupported expression");
+}
+
+// ---------------------------------------------------------------------------
+// Statement lowering (S-01..S-15)
+// ---------------------------------------------------------------------------
+
+std::vector<Stmt> lowerAssign(TLoweringContext& ctx, const TExprPtr& target,
+                              const TExprPtr& rhs, const TNodePos& pos);
+
+std::vector<Stmt> lowerVarDecl(TLoweringContext& ctx, const TFieldDecl& field,
+                               const TNodePos& pos) {
+    checkAnnotations(ctx, field.annotations, ctx.frame.className, field.name);
+    std::string typeName =
+        field.hasType ? renderTypeName(field.type) : "";
+    if (!ctx.frame.className.empty()) {
+        auto cls = ctx.classes.find(ctx.frame.className);
+        if (cls != ctx.classes.end())
+            typeName = substType(cls->second, typeName);
+    }
+    if (typeName.empty() && field.hasInit)
+        typeName = typeOfExpr(ctx, field.init);
+    if (typeName.empty())
+        fail(pos, "variable '" + field.name +
+                      "' has neither a type nor an initializer (S-01)");
+    ctx.frame.locals[field.name] = typeName;
+    std::vector<Stmt> out;
+    // Array literal initializer: local array + element stores (E-04).
+    if (field.hasInit && field.init &&
+        field.init->kind == TExprKind::ArrayLiteral) {
+        std::string elem = elemTypeName(typeName);
+        if (elem == typeName && !field.init->elements.empty())
+            elem = typeOfExpr(ctx, field.init->elements[0]);
+        ctx.frame.locals[field.name] = elem + "[]";
+        ctx.frame.arrayLocals.insert(field.name);
+        ctx.frame.arrayLocalInfo[field.name] = {
+            elem, static_cast<uint32_t>(field.init->elements.size())};
+        Stmt let = mkStmt(Stmt::Let, pos);
+        let.name = field.name;
+        let.ty = resolveTy(ctx, elem, pos);
+        let.isPtr = let.ty.k == Ty::Ptr;
+        let.isBool = let.ty == Ty::Bool;
+        let.isConst = field.isConst;
+        let.isArray = true;
+        let.count = static_cast<uint32_t>(field.init->elements.size());
+        let.dims = {let.count};
+        // Sema's array-let path dereferences the broadcast
+        // initializer; element stores below overwrite every slot.
+        let.expr = defaultValue(ctx, elem, pos);
+        out.push_back(std::move(let));
+        for (size_t i = 0; i < field.init->elements.size(); ++i) {
+            Stmt store = mkStmt(Stmt::IndexAssign, pos);
+            store.name = field.name;
+            store.subs = 1;
+            store.isArrayInit = field.isConst;
+            store.idx = mkNum(i, pos);
+            std::string elemSrc = typeOfExpr(ctx, field.init->elements[i]);
+            E value = lowerExpr(ctx, field.init->elements[i], elem);
+            store.expr = convertValue(ctx, std::move(value), elemSrc, elem,
+                                      pos);
+            out.push_back(std::move(store));
+        }
+        return out;
+    }
+    Stmt let = mkStmt(Stmt::Let, pos);
+    let.name = field.name;
+    let.isConst = field.isConst;
+    // Fixed-size array declaration 整数[10].
+    if (field.hasType && !field.type.arrayDims.empty() &&
+        field.type.arrayDims[0].hasSize) {
+        std::string elem = renderTypeName(
+            TTypeRef{field.type.name, field.type.genericArgs, {}, false,
+                     field.type.pos});
+        int64_t count = 0;
+        if (field.type.arrayDims[0].size &&
+            field.type.arrayDims[0].size->kind == TExprKind::Literal) {
+            bool ok = false;
+            count = parseIntLiteral(*field.type.arrayDims[0].size, ok);
+            if (!ok || count <= 0)
+                fail(pos, "array size must be a positive constant");
+        } else {
+            fail(pos, "array size must be a constant (S-01)");
+        }
+        // .t arrays are heap objects (Java semantics): a fixed-size
+        // declaration allocates through the arena, so the value can
+        // be returned/passed like any other array reference. (A
+        // classic local array would also need a constant broadcast
+        // initializer, which float elements cannot express.)
+        ensureArena(ctx, pos);
+        ctx.frame.locals[field.name] = elem + "[]";
+        Ty elemTy = resolveTy(ctx, elem, pos);
+        let.ty = tyPtrToElem(elemTy);
+        let.isPtr = true;
+        E alloc = mkCall("__aster_cn_t_alloc", pos);
+        alloc->args.push_back(mkNum(
+            static_cast<uint64_t>(count) * tySize(elemTy), pos));
+        let.expr = mkCast(std::move(alloc), tyPtrToElem(elemTy), pos);
+        out.push_back(std::move(let));
+        return out;
+    }
+    let.ty = resolveTy(ctx, typeName, pos);
+    let.isPtr = let.ty.k == Ty::Ptr;
+    let.isBool = let.ty == Ty::Bool;
+    if (field.hasInit && field.init) {
+        std::string srcType = typeOfExpr(ctx, field.init);
+        E value = lowerExpr(ctx, field.init, typeName);
+        let.expr = convertValue(ctx, std::move(value), srcType, typeName,
+                                pos);
+    } else {
+        // Auto-create (T-02 / U-02-2, P3 choice): a non-nullable
+        // class-typed local with no initializer is constructed at
+        // its declaration point, unless the class forbids creation
+        // or is a proxy/value type. Nullable (`?`) suppresses it.
+        const bool nullable = field.hasType && field.type.nullable;
+        auto cls = ctx.classes.find(baseTypeName(typeName));
+        if (!nullable && cls != ctx.classes.end() && !cls->second.isProxy &&
+            cls->second.valueTypeName.empty() && !cls->second.noCreate &&
+            !isArrayTypeName(typeName)) {
+            cls->second.ctorNeeded = true;
+            let.expr = mkCall(
+                "__aster_cn_new_class_" + hexPart(cls->second.name), pos);
+            let.expr->sourceName = typeName;
+        } else {
+            let.expr = defaultValue(ctx, typeName, pos);
+        }
+    }
+    out.push_back(std::move(let));
+    return out;
+}
+
+std::vector<Stmt> lowerAssign(TLoweringContext& ctx, const TExprPtr& target,
+                              const TExprPtr& rhs, const TNodePos& pos) {
+    std::vector<Stmt> out;
+    if (!target) fail(pos, "assignment without a target");
+    if (target->kind == TExprKind::Name) {
+        const std::string& name = target->name;
+        if (ctx.frame.locals.count(name)) {
+            std::string targetType = ctx.frame.locals[name];
+            std::string srcType = typeOfExpr(ctx, rhs);
+            Stmt assign = mkStmt(Stmt::Assign, pos);
+            assign.name = name;
+            E value = lowerExpr(ctx, rhs, targetType);
+            assign.expr = convertValue(ctx, std::move(value), srcType,
+                                       targetType, pos);
+            out.push_back(std::move(assign));
+            return out;
+        }
+        // Field before property (T-07 / OP-6).
+        if (const TFieldInfo* field =
+                findField(ctx, ctx.frame.className, name)) {
+            if (field->isConst)
+                fail(pos, "cannot assign to constant '" + name + "'");
+            std::string srcType = typeOfExpr(ctx, rhs);
+            E value = lowerExpr(ctx, rhs, field->typeName);
+            value = convertValue(ctx, std::move(value), srcType,
+                                 field->typeName, pos);
+            if (field->isStatic) {
+                Stmt assign = mkStmt(Stmt::Assign, pos);
+                assign.name = field->globalName;
+                assign.expr = std::move(value);
+                out.push_back(std::move(assign));
+            } else {
+                Stmt assign = mkStmt(Stmt::FieldAssign, pos);
+                E access = mkExpr(Expr::Field, pos);
+                access->a = mkVar("__aster_cn_this", pos);
+                access->name = name;
+                assign.idx = std::move(access);
+                assign.expr = std::move(value);
+                out.push_back(std::move(assign));
+            }
+            return out;
+        }
+        if (const TPropInfo* prop =
+                findProp(ctx, ctx.frame.className, name, false)) {
+            TCallArg arg;
+            arg.expr = rhs;
+            arg.pos = pos;
+            E call = mkCall(prop->symbol, pos);
+            call->sourceName = name;
+            if (!ctx.frame.isStatic)
+                call->args.push_back(mkVar("__aster_cn_this", pos));
+            std::string srcType = typeOfExpr(ctx, rhs);
+            E value = lowerExpr(ctx, rhs, prop->typeName);
+            call->args.push_back(convertValue(ctx, std::move(value), srcType,
+                                              prop->typeName, pos));
+            Stmt stmt = mkStmt(Stmt::Expr, pos);
+            stmt.expr = std::move(call);
+            out.push_back(std::move(stmt));
+            return out;
+        }
+        for (const auto& owner : ctx.globalMembers[name]) {
+            if (const TFieldInfo* field = findField(ctx, owner, name)) {
+                if (!field->isStatic) continue;
+                if (field->isConst)
+                    fail(pos, "cannot assign to constant '" + name + "'");
+                Stmt assign = mkStmt(Stmt::Assign, pos);
+                assign.name = field->globalName;
+                assign.expr = lowerExpr(ctx, rhs, field->typeName);
+                out.push_back(std::move(assign));
+                return out;
+            }
+        }
+        fail(pos, "assignment to unknown name '" + name + "'");
+    }
+    if (target->kind == TExprKind::Field) {
+        // Class-qualified static field / property.
+        if (target->object && target->object->kind == TExprKind::Name &&
+            ctx.classes.count(target->object->name) &&
+            !ctx.frame.locals.count(target->object->name)) {
+            const std::string& className = target->object->name;
+            if (const TFieldInfo* field =
+                    findField(ctx, className, target->name)) {
+                if (field->isConst)
+                    fail(pos, "cannot assign to constant '" + target->name +
+                                  "'");
+                if (!field->isStatic)
+                    fail(pos, "instance field '" + target->name +
+                                  "' assigned through class '" + className +
+                                  "'");
+                Stmt assign = mkStmt(Stmt::Assign, pos);
+                assign.name = field->globalName;
+                std::string srcType = typeOfExpr(ctx, rhs);
+                E value = lowerExpr(ctx, rhs, field->typeName);
+                assign.expr = convertValue(ctx, std::move(value), srcType,
+                                           field->typeName, pos);
+                out.push_back(std::move(assign));
+                return out;
+            }
+            if (const TPropInfo* prop =
+                    findProp(ctx, className, target->name, false)) {
+                E call = mkCall(prop->symbol, pos);
+                call->sourceName = target->name;
+                call->args.push_back(lowerExpr(ctx, rhs, prop->typeName));
+                Stmt stmt = mkStmt(Stmt::Expr, pos);
+                stmt.expr = std::move(call);
+                out.push_back(std::move(stmt));
+                return out;
+            }
+            fail(pos, "assignment to unknown member '" + className + "." +
+                          target->name + "'");
+        }
+        std::string objType = typeOfExpr(ctx, target->object);
+        if (const TFieldInfo* field = findField(ctx, objType, target->name)) {
+            if (field->isConst)
+                fail(pos, "cannot assign to constant '" + target->name + "'");
+            std::string srcType = typeOfExpr(ctx, rhs);
+            E value = lowerExpr(ctx, rhs, field->typeName);
+            value = convertValue(ctx, std::move(value), srcType,
+                                 field->typeName, pos);
+            if (field->isStatic) {
+                Stmt assign = mkStmt(Stmt::Assign, pos);
+                assign.name = field->globalName;
+                assign.expr = std::move(value);
+                out.push_back(std::move(assign));
+            } else {
+                Stmt assign = mkStmt(Stmt::FieldAssign, pos);
+                E access = mkExpr(Expr::Field, pos);
+                access->a = lowerExpr(ctx, target->object);
+                access->name = target->name;
+                assign.idx = std::move(access);
+                assign.expr = std::move(value);
+                out.push_back(std::move(assign));
+            }
+            return out;
+        }
+        if (const TPropInfo* prop = findProp(ctx, objType, target->name,
+                                             false)) {
+            E call = mkCall(prop->symbol, pos);
+            call->sourceName = target->name;
+            call->args.push_back(lowerExpr(ctx, target->object));
+            std::string srcType = typeOfExpr(ctx, rhs);
+            E value = lowerExpr(ctx, rhs, prop->typeName);
+            call->args.push_back(convertValue(ctx, std::move(value), srcType,
+                                              prop->typeName, pos));
+            Stmt stmt = mkStmt(Stmt::Expr, pos);
+            stmt.expr = std::move(call);
+            out.push_back(std::move(stmt));
+            return out;
+        }
+        fail(pos, "assignment to unknown field '" + target->name +
+                      "' on type '" + objType + "'");
+    }
+    if (target->kind == TExprKind::Index) {
+        std::string objType = typeOfExpr(ctx, target->object);
+        if (const TMethodInfo* method = findOperator(ctx, objType, "[]=")) {
+            TMethodInfo copy = *method;
+            TCallArg indexArg;
+            indexArg.expr = target->index;
+            indexArg.pos = pos;
+            TCallArg valueArg;
+            valueArg.expr = rhs;
+            valueArg.pos = pos;
+            E call = callMethod(ctx, copy, target->object,
+                                {indexArg, valueArg}, pos, true);
+            Stmt stmt = mkStmt(Stmt::Expr, pos);
+            stmt.expr = std::move(call);
+            out.push_back(std::move(stmt));
+            return out;
+        }
+        if (target->object && target->object->kind == TExprKind::Name &&
+            ctx.frame.arrayLocals.count(target->object->name)) {
+            Stmt assign = mkStmt(Stmt::IndexAssign, pos);
+            assign.name = target->object->name;
+            assign.subs = 1;
+            assign.idx = lowerExpr(ctx, target->index, "整数");
+            assign.expr = lowerExpr(ctx, rhs, elemTypeName(objType));
+            out.push_back(std::move(assign));
+            return out;
+        }
+        // Pointer-array element store: FieldAssign over an Index node.
+        Stmt assign = mkStmt(Stmt::FieldAssign, pos);
+        E access = mkExpr(Expr::Index, pos);
+        access->a = lowerExpr(ctx, target->object);
+        access->b = lowerExpr(ctx, target->index, "整数");
+        assign.idx = std::move(access);
+        assign.expr = lowerExpr(ctx, rhs, elemTypeName(objType));
+        out.push_back(std::move(assign));
+        return out;
+    }
+    fail(pos, "unsupported assignment target");
+}
+
+// @code/code statement (S-13): placeholder call + binding record with
+// the raw Java text. A block whose Java returns a value becomes a
+// return of the placeholder when the method returns a value.
+std::vector<Stmt> lowerCodeStmt(TLoweringContext& ctx, const TStmt& stmt) {
+    std::string symbol =
+        "__aster_cn_t_code_" + std::to_string(ctx.nextCode++);
+    ctx.binding("binding:code", ctx.frame.className, ctx.frame.methodName,
+                stmt.javaRawText, stmt.pos);
+    ++ctx.result.codeBlockCount;
+    bool javaReturns = false;
+    for (const auto& java : stmt.javaStmts)
+        if (java && java->kind == TJStmtKind::Return) javaReturns = true;
+    const std::string& retType = ctx.frame.returnTypeName;
+    Ty ret = retType.empty() ? Ty::Void : resolveTy(ctx, retType, stmt.pos);
+    ensureExternal(ctx, symbol, {}, javaReturns ? ret : Ty::Void, "code");
+    std::vector<Stmt> out;
+    if (javaReturns && !retType.empty()) {
+        Stmt retStmt = mkStmt(Stmt::Return, stmt.pos);
+        retStmt.expr = mkCall(symbol, stmt.pos);
+        out.push_back(std::move(retStmt));
+    } else {
+        Stmt expr = mkStmt(Stmt::Expr, stmt.pos);
+        expr.expr = mkCall(symbol, stmt.pos);
+        out.push_back(std::move(expr));
+    }
+    return out;
+}
+
+std::vector<Stmt> lowerStmt(TLoweringContext& ctx, const TStmtPtr& stmtPtr) {
+    const TStmt& stmt = *stmtPtr;
+    std::vector<Stmt> out;
+    switch (stmt.kind) {
+    case TStmtKind::VarDecl:
+        return lowerVarDecl(ctx, stmt.field, stmt.pos);
+    case TStmtKind::ExprStmt: {
+        const TExprPtr& e = stmt.expr;
+        if (!e) return out;
+        if (e->kind == TExprKind::Assign)
+            return lowerAssign(ctx, e->object, e->rhs, stmt.pos);
+        if (e->kind == TExprKind::Swap) {
+            // S-14 (P3 choice): three assignments through a temp.
+            std::string leftType = typeOfExpr(ctx, e->object);
+            std::string temp = "__aster_cn_t_swap_" +
+                               std::to_string(ctx.nextTemp++);
+            ctx.frame.locals[temp] = leftType;
+            Stmt let = mkStmt(Stmt::Let, stmt.pos);
+            let.name = temp;
+            let.ty = resolveTy(ctx, leftType, stmt.pos);
+            let.isPtr = let.ty.k == Ty::Ptr;
+            let.expr = lowerExpr(ctx, e->object);
+            out.push_back(std::move(let));
+            auto first = lowerAssign(ctx, e->object, e->rhs, stmt.pos);
+            for (auto& s : first) out.push_back(std::move(s));
+            TExprPtr tempExpr = std::make_shared<TExpr>();
+            tempExpr->kind = TExprKind::Name;
+            tempExpr->name = temp;
+            tempExpr->pos = stmt.pos;
+            auto second = lowerAssign(ctx, e->rhs, tempExpr, stmt.pos);
+            for (auto& s : second) out.push_back(std::move(s));
+            return out;
+        }
+        if (e->kind == TExprKind::Return) {
+            TStmt ret = stmt;
+            ret.kind = TStmtKind::Return;
+            ret.expr = e->object;
+            return lowerStmt(ctx, std::make_shared<TStmt>(ret));
+        }
+        if (e->kind == TExprKind::BreakLoop ||
+            e->kind == TExprKind::ContinueLoop) {
+            if (ctx.frame.loopDepth == 0)
+                fail(stmt.pos, "退出循环/跳过循环 outside a loop (S-09)");
+            out.push_back(mkStmt(e->kind == TExprKind::BreakLoop
+                                     ? Stmt::Break
+                                     : Stmt::Continue,
+                                 stmt.pos));
+            return out;
+        }
+        if (e->kind == TExprKind::Call || e->kind == TExprKind::Await ||
+            e->kind == TExprKind::Code) {
+            Stmt expr = mkStmt(Stmt::Expr, stmt.pos);
+            expr.expr = lowerExpr(ctx, e);
+            out.push_back(std::move(expr));
+            return out;
+        }
+        fail(stmt.pos, "expression statement has no statement meaning "
+                       "(S-04): only calls, assignment, return, loop "
+                       "control, subscription, await and swap are "
+                       "allowed");
+    }
+    case TStmtKind::Return: {
+        if (ctx.frame.async && stmt.expr)
+            fail(stmt.pos, "异步方法中的返回不能返回值 (S-11)");
+        if (!stmt.expr) {
+            out.push_back(mkStmt(Stmt::Return, stmt.pos));
+            return out;
+        }
+        if (ctx.frame.returnTypeName.empty()) {
+            Stmt expr = mkStmt(Stmt::Expr, stmt.pos);
+            expr.expr = lowerExpr(ctx, stmt.expr);
+            out.push_back(std::move(expr));
+            out.push_back(mkStmt(Stmt::Return, stmt.pos));
+            return out;
+        }
+        if (stmt.expr->kind == TExprKind::Name &&
+            ctx.frame.arrayLocalInfo.count(stmt.expr->name)) {
+            const auto& info = ctx.frame.arrayLocalInfo[stmt.expr->name];
+            ensureArena(ctx, stmt.pos);
+            Ty elemTy = resolveTy(ctx, info.first, stmt.pos);
+            std::string temp = "__aster_cn_t_retarray_" +
+                               std::to_string(ctx.nextTemp++);
+            ctx.frame.locals[temp] = info.first + "[]";
+            Stmt let = mkStmt(Stmt::Let, stmt.pos);
+            let.name = temp;
+            let.ty = tyPtrToElem(elemTy);
+            let.isPtr = true;
+            E alloc = mkCall("__aster_cn_t_alloc", stmt.pos);
+            alloc->args.push_back(mkNum(
+                static_cast<uint64_t>(info.second) * tySize(elemTy),
+                stmt.pos));
+            let.expr = mkCast(std::move(alloc), tyPtrToElem(elemTy),
+                              stmt.pos);
+            out.push_back(std::move(let));
+            for (uint32_t i = 0; i < info.second; ++i) {
+                Stmt store = mkStmt(Stmt::IndexAssign, stmt.pos);
+                store.name = temp;
+                store.subs = 1;
+                store.idx = mkNum(i, stmt.pos);
+                E read = mkExpr(Expr::Index, stmt.pos);
+                read->name = stmt.expr->name;
+                read->a = mkNum(i, stmt.pos);
+                store.expr = std::move(read);
+                out.push_back(std::move(store));
+            }
+            Stmt ret = mkStmt(Stmt::Return, stmt.pos);
+            ret.expr = mkCast(mkVar(temp, stmt.pos),
+                              resolveTy(ctx, ctx.frame.returnTypeName,
+                                        stmt.pos),
+                              stmt.pos);
+            out.push_back(std::move(ret));
+            return out;
+        }
+        std::string srcType = typeOfExpr(ctx, stmt.expr);
+        Stmt ret = mkStmt(Stmt::Return, stmt.pos);
+        E value = lowerExpr(ctx, stmt.expr, ctx.frame.returnTypeName);
+        ret.expr = convertValue(ctx, std::move(value), srcType,
+                                ctx.frame.returnTypeName, stmt.pos);
+        out.push_back(std::move(ret));
+        return out;
+    }
+    case TStmtKind::If: {
+        Stmt ifStmt = mkStmt(Stmt::If, stmt.pos);
+        ifStmt.expr = lowerExpr(ctx, stmt.cond, "逻辑型");
+        ifStmt.thenBody = lowerStmts(ctx, stmt.thenStmts);
+        // else-if chain nests into elseBody (S-05).
+        std::vector<Stmt> elseBody;
+        if (stmt.hasElse) elseBody = lowerStmts(ctx, stmt.elseStmts);
+        for (size_t i = stmt.elseIfs.size(); i-- > 0;) {
+            Stmt nested = mkStmt(Stmt::If, stmt.elseIfs[i].pos);
+            nested.expr = lowerExpr(ctx, stmt.elseIfs[i].cond, "逻辑型");
+            nested.thenBody = lowerStmts(ctx, stmt.elseIfs[i].stmts);
+            nested.elseBody = std::move(elseBody);
+            elseBody.clear();
+            elseBody.push_back(std::move(nested));
+        }
+        ifStmt.elseBody = std::move(elseBody);
+        out.push_back(std::move(ifStmt));
+        return out;
+    }
+    case TStmtKind::Match: {
+        Stmt switchStmt = mkStmt(Stmt::Switch, stmt.pos);
+        switchStmt.expr = lowerExpr(ctx, stmt.matchValue);
+        for (const auto& matchCase : stmt.cases) {
+            for (const auto& match : matchCase.matches) {
+                if (match && match->kind == TExprKind::Name) {
+                    int64_t value = 0;
+                    if (constIntValue(ctx, match->name, value))
+                        switchStmt.caseExprs.push_back(
+                            mkNum(static_cast<uint64_t>(value), match->pos));
+                    else
+                        switchStmt.caseExprs.push_back(
+                            lowerExpr(ctx, match));
+                } else {
+                    switchStmt.caseExprs.push_back(lowerExpr(ctx, match));
+                }
+                // Multi-value 是 re-lowers the body per value (S-06-1:
+                // classic Switch is Pascal, no fallthrough).
+                switchStmt.caseBodies.push_back(
+                    lowerStmts(ctx, matchCase.stmts));
+            }
+        }
+        if (stmt.hasElse) {
+            switchStmt.hasDefault = true;
+            switchStmt.elseBody = lowerStmts(ctx, stmt.elseStmts);
+        }
+        out.push_back(std::move(switchStmt));
+        return out;
+    }
+    case TStmtKind::Loop: {
+        const TLoopForm& loop = stmt.loop;
+        ++ctx.frame.loopDepth;
+        std::vector<Stmt> body = lowerStmts(ctx, stmt.body);
+        --ctx.frame.loopDepth;
+        if (loop.kind == TLoopKind::While) {
+            Stmt whileStmt = mkStmt(Stmt::While, stmt.pos);
+            whileStmt.expr = lowerExpr(ctx, loop.cond, "逻辑型");
+            whileStmt.thenBody = std::move(body);
+            out.push_back(std::move(whileStmt));
+            return out;
+        }
+        if (loop.kind == TLoopKind::Count) {
+            ctx.frame.locals[loop.varName] = "整数";
+            Stmt forStmt = mkStmt(Stmt::For, stmt.pos);
+            Stmt init = mkStmt(Stmt::Let, stmt.pos);
+            init.name = loop.varName;
+            init.ty = Ty::I32;
+            init.expr = loop.start ? lowerExpr(ctx, loop.start, "整数")
+                                   : mkNum(0, stmt.pos);
+            forStmt.forInit.push_back(std::move(init));
+            // Negative step counts down (S-07-2): i > end.
+            bool negativeStep = false;
+            if (loop.step && loop.step->kind == TExprKind::Unary &&
+                loop.step->op == "-")
+                negativeStep = true;
+            E cond = mkExpr(negativeStep ? Expr::Gt : Expr::Lt, stmt.pos);
+            cond->a = mkVar(loop.varName, stmt.pos);
+            cond->b = lowerExpr(ctx, loop.end, "整数");
+            forStmt.expr = std::move(cond);
+            Stmt step = mkStmt(Stmt::Assign, stmt.pos);
+            step.name = loop.varName;
+            E add = mkExpr(Expr::Add, stmt.pos);
+            add->a = mkVar(loop.varName, stmt.pos);
+            add->b = loop.step ? lowerExpr(ctx, loop.step, "整数")
+                               : mkNum(1, stmt.pos);
+            step.expr = std::move(add);
+            forStmt.forStep.push_back(std::move(step));
+            forStmt.thenBody = std::move(body);
+            out.push_back(std::move(forStmt));
+            return out;
+        }
+        // ForEach (S-07-1, P3 choice): index loop over the iterable;
+        // element read goes through [] overload when present.
+        std::string iterableType = typeOfExpr(ctx, loop.iterable);
+        std::string elemType = elemTypeName(iterableType);
+        if (const TMethodInfo* indexOp = findOperator(ctx, iterableType, "[]"))
+            elemType = indexOp->returnTypeName;
+        std::string indexName =
+            "__aster_cn_t_index_" + std::to_string(ctx.nextTemp++);
+        ctx.frame.locals[indexName] = "整数";
+        if (!loop.valueVar.empty()) ctx.frame.locals[loop.valueVar] = elemType;
+        if (!loop.keyVar.empty()) ctx.frame.locals[loop.keyVar] = "整数";
+        Stmt forStmt = mkStmt(Stmt::For, stmt.pos);
+        Stmt init = mkStmt(Stmt::Let, stmt.pos);
+        init.name = indexName;
+        init.ty = Ty::I32;
+        init.expr = mkNum(0, stmt.pos);
+        forStmt.forInit.push_back(std::move(init));
+        if (!ctx.arrayLengthDeclared) {
+            ctx.arrayLengthDeclared = true;
+            ensureExternal(ctx, "__aster_cn_t_array_length", {Ty::Ptr},
+                           Ty::I32, "循环");
+        }
+        E cond = mkExpr(Expr::Lt, stmt.pos);
+        cond->a = mkVar(indexName, stmt.pos);
+        E length = mkCall("__aster_cn_t_array_length", stmt.pos);
+        length->args.push_back(
+            mkCast(lowerExpr(ctx, loop.iterable), Ty::Ptr, stmt.pos));
+        cond->b = std::move(length);
+        forStmt.expr = std::move(cond);
+        Stmt step = mkStmt(Stmt::Assign, stmt.pos);
+        step.name = indexName;
+        E add = mkExpr(Expr::Add, stmt.pos);
+        add->a = mkVar(indexName, stmt.pos);
+        add->b = mkNum(1, stmt.pos);
+        step.expr = std::move(add);
+        forStmt.forStep.push_back(std::move(step));
+        std::vector<Stmt> fullBody;
+        if (!loop.keyVar.empty()) {
+            Stmt keyLet = mkStmt(Stmt::Let, stmt.pos);
+            keyLet.name = loop.keyVar;
+            keyLet.ty = Ty::I32;
+            keyLet.expr = mkVar(indexName, stmt.pos);
+            fullBody.push_back(std::move(keyLet));
+        }
+        if (!loop.valueVar.empty()) {
+            TExprPtr indexExpr = std::make_shared<TExpr>();
+            indexExpr->kind = TExprKind::Index;
+            indexExpr->pos = stmt.pos;
+            indexExpr->object = loop.iterable;
+            indexExpr->index = std::make_shared<TExpr>();
+            indexExpr->index->kind = TExprKind::Name;
+            indexExpr->index->name = indexName;
+            indexExpr->index->pos = stmt.pos;
+            Stmt valueLet = mkStmt(Stmt::Let, stmt.pos);
+            valueLet.name = loop.valueVar;
+            valueLet.ty = resolveTy(ctx, elemType, stmt.pos);
+            valueLet.isPtr = valueLet.ty.k == Ty::Ptr;
+            valueLet.expr = lowerExpr(ctx, indexExpr, elemType);
+            fullBody.push_back(std::move(valueLet));
+        }
+        for (auto& s : body) fullBody.push_back(std::move(s));
+        forStmt.thenBody = std::move(fullBody);
+        out.push_back(std::move(forStmt));
+        return out;
+    }
+    case TStmtKind::BreakLoop:
+    case TStmtKind::ContinueLoop:
+        if (ctx.frame.loopDepth == 0)
+            fail(stmt.pos, "退出循环/跳过循环 outside a loop (S-09)");
+        out.push_back(mkStmt(stmt.kind == TStmtKind::BreakLoop
+                                 ? Stmt::Break
+                                 : Stmt::Continue,
+                             stmt.pos));
+        return out;
+    case TStmtKind::EventBlock: {
+        // Local event (T-LOCAL-EVENT-SPEC.md): synthesize the handler
+        // and register it at the block's position (LE-2). Capture of
+        // enclosing locals is rejected (LE-4, P3 choice (a)).
+        if (!stmt.eventBlock) fail(stmt.pos, "local event without a block");
+        std::string symbol = tLowerEventBlock(
+            ctx, nullptr, *stmt.eventBlock,
+            ctx.frame.className + "." + ctx.frame.methodName);
+        if (!ctx.eventRegisterDeclared) {
+            ctx.eventRegisterDeclared = true;
+            ensureExternal(ctx, "__aster_cn_t_event_register",
+                           {Ty::string(), Ty::Ptr}, Ty::Void, "订阅事件");
+        }
+        Stmt reg = mkStmt(Stmt::Expr, stmt.pos);
+        E call = mkCall("__aster_cn_t_event_register", stmt.pos);
+        E name = mkExpr(Expr::String, stmt.pos);
+        name->name = internString(ctx, stmt.eventBlock->eventName);
+        name->isStringValue = true;
+        call->args.push_back(std::move(name));
+        call->args.push_back(mkVar(symbol, stmt.pos));
+        reg.expr = std::move(call);
+        out.push_back(std::move(reg));
+        return out;
+    }
+    case TStmtKind::CodeBlock:
+    case TStmtKind::CodeStmt:
+        return lowerCodeStmt(ctx, stmt);
+    case TStmtKind::SubscribeEvent: {
+        // S-10 / U-05-3: register every handler of the current class.
+        if (!ctx.eventRegisterDeclared) {
+            ctx.eventRegisterDeclared = true;
+            ensureExternal(ctx, "__aster_cn_t_event_register",
+                           {Ty::string(), Ty::Ptr}, Ty::Void, "订阅事件");
+        }
+        auto cls = ctx.classes.find(ctx.frame.className);
+        if (cls != ctx.classes.end()) {
+            for (const auto& handler : cls->second.eventHandlers) {
+                Stmt reg = mkStmt(Stmt::Expr, stmt.pos);
+                E call = mkCall("__aster_cn_t_event_register", stmt.pos);
+                E name = mkExpr(Expr::String, stmt.pos);
+                name->name = internString(ctx, handler.first);
+                name->isStringValue = true;
+                call->args.push_back(std::move(name));
+                call->args.push_back(mkVar(handler.second, stmt.pos));
+                reg.expr = std::move(call);
+                out.push_back(std::move(reg));
+            }
+        }
+        if (out.empty()) {
+            Stmt nop = mkStmt(Stmt::Expr, stmt.pos);
+            nop.expr = mkNum(0, stmt.pos);
+            // A bare number is not a call; use the register primitive
+            // with an empty name so the statement keeps its meaning.
+            E call = mkCall("__aster_cn_t_event_register", stmt.pos);
+            E name = mkExpr(Expr::String, stmt.pos);
+            name->name = internString(ctx, "");
+            name->isStringValue = true;
+            call->args.push_back(std::move(name));
+            call->args.push_back(mkNum(0, stmt.pos));
+            nop.expr = std::move(call);
+            out.push_back(std::move(nop));
+        }
+        return out;
+    }
+    }
+    fail(stmt.pos, "unsupported statement");
+}
+
+std::vector<Stmt> lowerStmts(TLoweringContext& ctx,
+                             const std::vector<TStmtPtr>& stmts) {
+    std::vector<Stmt> out;
+    for (const auto& stmt : stmts) {
+        if (!stmt) continue;
+        auto lowered = lowerStmt(ctx, stmt);
+        for (auto& s : lowered) out.push_back(std::move(s));
+    }
+    return out;
+}
+
+} // namespace
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// Registration: class/member signatures before any body lowers, so
+// cross-class calls resolve regardless of declaration order.
+// ---------------------------------------------------------------------------
+
+std::string methodSymbol(const std::string& owner, const TMethodDecl& decl) {
+    std::string part = decl.isOperator ? opSuffix(decl.name)
+                                       : hexPart(decl.name);
+    return "__aster_cn_method_" + hexPart(owner) + "_" + part;
+}
+
+void registerClass(TLoweringContext& ctx, const TClassDecl& cls,
+                   const std::string& registryName,
+                   const std::map<std::string, std::string>& subst,
+                   bool isTemplate) {
+    if (ctx.classes.count(registryName)) return;
+    if (annSkipsDecl(cls.annotations)) {
+        ctx.note("class '" + cls.name + "' skipped by @编译条件");
+        return;
+    }
+    checkAnnotations(ctx, cls.annotations, registryName, "");
+    TClassInfo info;
+    info.name = registryName;
+    info.decl = &cls;
+    info.isGenericTemplate = isTemplate;
+    info.genericSubst = subst;
+    info.isProxy = hasAnn(cls.annotations, "指代类");
+    if (info.isProxy)
+        info.proxyTarget = annArgText(*findAnn(cls.annotations, "指代类"));
+    if (const TAnnotation* valueType = findAnn(cls.annotations, "常量类型"))
+        info.valueTypeName = annArgText(*valueType);
+    info.globalClass = hasAnn(cls.annotations, "全局类");
+    info.noCreate = hasAnn(cls.annotations, "禁止创建对象");
+    info.noInherit = hasAnn(cls.annotations, "禁止继承");
+    if (cls.hasBase) {
+        std::string base = renderTypeName(cls.base);
+        // Substitute generic parameters in the base name.
+        TClassInfo probe;
+        probe.genericSubst = subst;
+        base = substType(probe, base);
+        auto baseIt = ctx.classes.find(baseTypeName(base));
+        Ty builtin;
+        if (baseIt != ctx.classes.end()) {
+            if (baseIt->second.noInherit)
+                fail(cls.pos, "class '" + registryName +
+                                  "' inherits @禁止继承 class '" + base +
+                                  "'");
+            info.baseName = baseTypeName(base);
+        } else if (isBuiltinScalar(baseTypeName(base), builtin)) {
+            ctx.note("class '" + registryName + "' base '" + base +
+                     "' is a builtin type; no fields inherited");
+        } else {
+            ctx.unresolved(cls.pos, "base class '" + base + "' of '" +
+                                        registryName + "'");
+        }
+    }
+    // Insert before member registration so self-references resolve.
+    ctx.classes[registryName] = info;
+    ctx.classOrder.push_back(registryName);
+    TClassInfo& self = ctx.classes[registryName];
+    if (!self.isProxy && self.valueTypeName.empty() && !isTemplate) {
+        self.sid = static_cast<int>(g_structs.size());
+        StructDef placeholder;
+        placeholder.name = registryName;
+        placeholder.size = 1;
+        placeholder.align = 1;
+        g_structs.push_back(std::move(placeholder));
+        g_structIndex[registryName] = self.sid;
+    }
+    auto substName = [&](const std::string& typeName) {
+        TClassInfo probe;
+        probe.genericSubst = subst;
+        return substType(probe, typeName);
+    };
+    for (const auto& member : cls.members) {
+        switch (member.kind) {
+        case TMemberKind::Field: {
+            const TFieldDecl& field = member.field;
+            if (annSkipsDecl(field.annotations)) continue;
+            checkAnnotations(ctx, field.annotations, registryName,
+                             field.name);
+            TFieldInfo fieldInfo;
+            fieldInfo.decl = &field;
+            fieldInfo.owner = registryName;
+            fieldInfo.isStatic = hasAnn(field.annotations, "静态");
+            fieldInfo.isConst = field.isConst;
+            fieldInfo.hidden = hasAnn(field.annotations, "隐藏");
+            fieldInfo.typeName = field.hasType
+                                     ? substName(renderTypeName(field.type))
+                                     : (field.hasInit
+                                            ? std::string("")
+                                            : std::string("整数"));
+            if (fieldInfo.isStatic)
+                fieldInfo.globalName = "__aster_cn_static_field_" +
+                                       hexPart(registryName) + "_" +
+                                       hexPart(field.name);
+            self.fields[field.name] = fieldInfo;
+            if (self.globalClass && fieldInfo.isStatic)
+                ctx.globalMembers[field.name].push_back(registryName);
+            break;
+        }
+        case TMemberKind::Method: {
+            const TMethodDecl& method = member.method;
+            if (annSkipsDecl(method.annotations)) continue;
+            checkAnnotations(ctx, method.annotations, registryName,
+                             method.name);
+            if (hasAnn(method.annotations, "布局属性"))
+                ctx.binding("layout-property", registryName, method.name,
+                            "", method.pos);
+            const bool propRead = hasAnn(method.annotations, "属性读");
+            const bool propWrite = hasAnn(method.annotations, "属性写");
+            if (propRead || propWrite) {
+                TPropInfo prop;
+                prop.owner = registryName;
+                prop.name = method.name;
+                prop.isRead = propRead;
+                prop.symbol = "__aster_cn_method_" + hexPart(registryName) +
+                              (propRead ? "_get_" : "_set_") +
+                              hexPart(method.name);
+                prop.typeName = propRead
+                                    ? substName(renderTypeName(
+                                          method.returnType))
+                                    : (method.params.empty()
+                                           ? std::string("")
+                                           : substName(renderTypeName(
+                                                 method.params[0].type)));
+                prop.methodDecl = &method;
+                self.props[method.name + (propRead ? "/r" : "/w")] = prop;
+                break;
+            }
+            TMethodInfo methodInfo;
+            methodInfo.decl = &method;
+            methodInfo.owner = registryName;
+            methodInfo.isStatic = hasAnn(method.annotations, "静态");
+            methodInfo.isOperator = method.isOperator;
+            methodInfo.op = method.isOperator ? method.name : "";
+            methodInfo.isVirtual = hasAnn(method.annotations, "虚拟方法") ||
+                                   hasAnn(method.annotations, "虚拟事件");
+            methodInfo.hidden = hasAnn(method.annotations, "隐藏");
+            methodInfo.async = hasAnn(method.annotations, "异步方法");
+            methodInfo.symbol = methodSymbol(registryName, method);
+            // Overloads share a name: suffix later ones by arity so
+            // symbols stay unique (call lookup picks the MethodInfo).
+            if (self.methods.count(method.name) &&
+                !self.methods[method.name].empty())
+                methodInfo.symbol +=
+                    "_" + std::to_string(method.params.size());
+            methodInfo.returnTypeName =
+                method.hasReturnType
+                    ? substName(renderTypeName(method.returnType))
+                    : "";
+            for (const auto& param : method.params)
+                methodInfo.paramTypeNames.push_back(
+                    param.hasType ? substName(renderTypeName(param.type))
+                                  : std::string("对象"));
+            if (method.isOperator) {
+                if (method.name == "=") {
+                    if (!methodInfo.isStatic)
+                        fail(method.pos,
+                             "= operator overload must be @静态 "
+                             "(T-OPERATOR-SPEC.md §3.1)");
+                    if (baseTypeName(methodInfo.returnTypeName) !=
+                        baseTypeName(registryName))
+                        ctx.note("= operator in '" + registryName +
+                                 "' returns '" +
+                                 methodInfo.returnTypeName +
+                                 "', not the class itself (OP-3)");
+                }
+                if (method.name == "[]" && method.params.size() != 1)
+                    fail(method.pos, "[] overload must take one parameter");
+                if (method.name == "[]=" && method.params.size() != 2)
+                    fail(method.pos, "[]= overload must take two parameters");
+            }
+            self.methods[method.name].push_back(methodInfo);
+            if (self.globalClass && methodInfo.isStatic)
+                ctx.globalMembers[method.name].push_back(registryName);
+            break;
+        }
+        case TMemberKind::Property: {
+            const TPropertyDecl& property = member.property;
+            if (annSkipsDecl(property.annotations)) continue;
+            checkAnnotations(ctx, property.annotations, registryName,
+                             property.name);
+            if (property.kind == TPropertyKind::Read &&
+                !property.params.empty())
+                fail(property.pos, "属性读 must take no parameters (T-07)");
+            if (property.kind == TPropertyKind::Write &&
+                property.params.size() != 1)
+                fail(property.pos, "属性写 must take one parameter (T-07)");
+            TPropInfo prop;
+            prop.owner = registryName;
+            prop.name = property.name;
+            prop.isRead = property.kind == TPropertyKind::Read;
+            prop.symbol = "__aster_cn_method_" + hexPart(registryName) +
+                          (prop.isRead ? "_get_" : "_set_") +
+                          hexPart(property.name);
+            prop.typeName =
+                prop.isRead
+                    ? substName(renderTypeName(property.returnType))
+                    : substName(renderTypeName(property.params[0].type));
+            prop.decl = &property;
+            self.props[property.name + (prop.isRead ? "/r" : "/w")] = prop;
+            break;
+        }
+        case TMemberKind::EventDecl:
+            checkAnnotations(ctx, member.eventDecl.annotations, registryName,
+                             member.eventDecl.name);
+            tLowerEventDeclaration(ctx, cls, member.eventDecl);
+            break;
+        case TMemberKind::EventBlock: {
+            checkAnnotations(ctx, member.eventBlock.annotations,
+                             registryName, member.eventBlock.eventName);
+            std::string symbol = "__aster_cn_method_" +
+                                 hexPart(registryName) + "_event_" +
+                                 hexPart(member.eventBlock.eventName);
+            if (ctx.functionNames.count(symbol))
+                symbol += "_" +
+                          std::to_string(ctx.pendingEventBlocks[registryName]
+                                             .size());
+            ctx.eventBlockSymbols[&member.eventBlock] = symbol;
+            ctx.pendingEventBlocks[registryName].push_back(
+                &member.eventBlock);
+            self.eventHandlers.push_back(
+                {member.eventBlock.eventName, symbol});
+            break;
+        }
+        case TMemberKind::CodeBlock:
+            checkAnnotations(ctx, member.annotations, registryName, "");
+            ctx.binding("binding:code", registryName, member.javaMarker,
+                        member.javaRawText, member.pos);
+            ++ctx.result.codeBlockCount;
+            break;
+        }
+    }
+    // AN-6: @属性需求 targets must name a property writer taking a
+    // 逻辑型 parameter, when the target is visible in this program.
+    for (const auto& member : cls.members) {
+        const std::vector<TAnnotation>* anns = nullptr;
+        if (member.kind == TMemberKind::Method)
+            anns = &member.method.annotations;
+        else if (member.kind == TMemberKind::EventDecl)
+            anns = &member.eventDecl.annotations;
+        if (!anns) continue;
+        if (const TAnnotation* req = findAnn(*anns, "属性需求")) {
+            std::string target = annArgText(*req);
+            const TPropInfo* prop = findProp(ctx, registryName, target, false);
+            if (!prop)
+                ctx.note("@属性需求(" + target + ") in '" + registryName +
+                         "' has no visible property writer (AN-6)");
+            else if (baseTypeName(prop->typeName) != "逻辑型")
+                fail(req->pos, "@属性需求(" + target +
+                                   ") writer must take 逻辑型 (AN-6)");
+        }
+    }
+}
+
+std::string registryNameOf(TLoweringContext& ctx, const TClassDecl& cls) {
+    for (const auto& name : ctx.classOrder) {
+        auto it = ctx.classes.find(name);
+        if (it != ctx.classes.end() && it->second.decl == &cls &&
+            !it->second.isGenericTemplate)
+            return name;
+    }
+    for (const auto& name : ctx.classOrder) {
+        auto it = ctx.classes.find(name);
+        if (it != ctx.classes.end() && it->second.decl == &cls) return name;
+    }
+    return cls.name;
+}
+
+// ---------------------------------------------------------------------------
+// Method / property / event bodies
+// ---------------------------------------------------------------------------
+
+Function makeFunction(TLoweringContext& ctx, const std::string& symbol,
+                      const std::string& sourceName,
+                      const std::string& ownerClass, bool isStatic,
+                      const std::vector<std::pair<std::string, std::string>>&
+                          params,
+                      const std::string& returnTypeName,
+                      const TNodePos& pos) {
+    Function fn;
+    fn.name = symbol;
+    fn.sourceName = sourceName;
+    fn.line = pos.line;
+    fn.col = pos.column;
+    fn.sourceFile = ctx.program ? ctx.program->sourceFile : "";
+    fn.retType = returnTypeName.empty()
+                     ? Ty::Void
+                     : resolveTy(ctx, returnTypeName, pos);
+    fn.returnPtr = fn.retType.k == Ty::Ptr;
+    fn.returnBool = fn.retType == Ty::Bool;
+    if (!isStatic) {
+        auto owner = ctx.classes.find(ownerClass);
+        Ty receiver = (owner != ctx.classes.end() && owner->second.sid >= 0)
+                          ? Ty::ptrTo(owner->second.sid)
+                          : Ty::Ptr;
+        addParam(fn, "__aster_cn_this", receiver);
+    }
+    for (const auto& param : params)
+        addParam(fn, param.first, resolveTy(ctx, param.second, pos));
+    return fn;
+}
+
+void appendFallthroughReturn(TLoweringContext& ctx, Function& fn,
+                             const std::string& returnTypeName,
+                             const TNodePos& pos) {
+    Stmt ret = mkStmt(Stmt::Return, pos);
+    if (!returnTypeName.empty())
+        ret.expr = defaultValue(ctx, returnTypeName, pos);
+    fn.body.push_back(std::move(ret));
+}
+
+void ensureArena(TLoweringContext& ctx, const TNodePos& pos);
+void lowerMethodBody(TLoweringContext& ctx, const TClassInfo& cls,
+                     const TMethodInfo& method) {
+    const TMethodDecl& decl = *method.decl;
+    if (!ctx.functionNames.insert(method.symbol).second) return;
+    std::vector<std::pair<std::string, std::string>> params;
+    for (size_t i = 0; i < decl.params.size(); ++i)
+        params.push_back({decl.params[i].name, method.paramTypeNames[i]});
+    std::string sourceName = decl.name;
+    if (const TAnnotation* out = findAnn(decl.annotations, "输出名"))
+        sourceName = annArgText(*out); // AN-7: sourceName, not symbol
+    Function fn = makeFunction(ctx, method.symbol, sourceName, cls.name,
+                               method.isStatic, params,
+                               method.returnTypeName, decl.pos);
+    TLoweringContext::Frame saved = ctx.frame;
+    bool savedInFrame = ctx.inFrame;
+    ctx.frame = TLoweringContext::Frame{};
+    ctx.frame.className = cls.name;
+    ctx.frame.methodName = decl.name;
+    ctx.frame.returnTypeName = method.returnTypeName;
+    ctx.frame.isStatic = method.isStatic;
+    ctx.frame.async = method.async;
+    ctx.frame.locals["__aster_cn_this"] = cls.name;
+    for (const auto& param : params) ctx.frame.locals[param.first] = param.second;
+    ctx.inFrame = true;
+    if (method.async)
+        ctx.note("异步方法 '" + cls.name + "." + decl.name +
+                 "' lowered as a plain function; state machine is P5 "
+                 "(S-11-1)");
+    switch (decl.bodyKind) {
+    case TMethodBodyKind::Block:
+        fn.body = lowerStmts(ctx, decl.body);
+        appendFallthroughReturn(ctx, fn, method.returnTypeName, decl.pos);
+        break;
+    case TMethodBodyKind::SingleExpr: {
+        Stmt ret = mkStmt(Stmt::Return, decl.pos);
+        std::string srcType = typeOfExpr(ctx, decl.singleExpr);
+        E value = lowerExpr(ctx, decl.singleExpr, method.returnTypeName);
+        ret.expr = convertValue(ctx, std::move(value), srcType,
+                                method.returnTypeName, decl.pos);
+        fn.body.push_back(std::move(ret));
+        break;
+    }
+    case TMethodBodyKind::SingleCode: {
+        std::string symbol =
+            "__aster_cn_t_code_" + std::to_string(ctx.nextCode++);
+        ctx.binding("binding:code", cls.name, decl.name,
+                    decl.singleCodeRaw, decl.pos);
+        ++ctx.result.codeBlockCount;
+        Ty ret = method.returnTypeName.empty()
+                     ? Ty::Void
+                     : resolveTy(ctx, method.returnTypeName, decl.pos);
+        ensureExternal(ctx, symbol, {}, ret, "code");
+        if (method.returnTypeName.empty()) {
+            Stmt expr = mkStmt(Stmt::Expr, decl.pos);
+            expr.expr = mkCall(symbol, decl.pos);
+            fn.body.push_back(std::move(expr));
+            fn.body.push_back(mkStmt(Stmt::Return, decl.pos));
+        } else {
+            Stmt retStmt = mkStmt(Stmt::Return, decl.pos);
+            retStmt.expr = mkCall(symbol, decl.pos);
+            fn.body.push_back(std::move(retStmt));
+        }
+        break;
+    }
+    case TMethodBodyKind::Placeholder:
+        fail(decl.pos, "method '" + decl.name +
+                           "' has a placeholder body (= ...), which is "
+                           "prohibited output");
+    }
+    ctx.frame = saved;
+    ctx.inFrame = savedInFrame;
+    ctx.result.functions.push_back(std::move(fn));
+    ++ctx.result.methodCount;
+}
+
+void lowerPropBody(TLoweringContext& ctx, const TClassInfo& cls,
+                   const TPropInfo& prop) {
+    if (!ctx.functionNames.insert(prop.symbol).second) return;
+    const std::vector<TStmtPtr>* body = nullptr;
+    TNodePos pos;
+    std::vector<std::pair<std::string, std::string>> params;
+    if (prop.decl) {
+        body = &prop.decl->body;
+        pos = prop.decl->pos;
+        if (!prop.isRead && !prop.decl->params.empty())
+            params.push_back({prop.decl->params[0].name, prop.typeName});
+    } else if (prop.methodDecl) {
+        body = &prop.methodDecl->body;
+        pos = prop.methodDecl->pos;
+        if (!prop.isRead && !prop.methodDecl->params.empty())
+            params.push_back({prop.methodDecl->params[0].name, prop.typeName});
+    }
+    if (!body) return;
+    Function fn = makeFunction(ctx, prop.symbol, prop.name, cls.name, false,
+                               params, prop.isRead ? prop.typeName : "",
+                               pos);
+    TLoweringContext::Frame saved = ctx.frame;
+    bool savedInFrame = ctx.inFrame;
+    ctx.frame = TLoweringContext::Frame{};
+    ctx.frame.className = cls.name;
+    ctx.frame.methodName = prop.name;
+    ctx.frame.returnTypeName = prop.isRead ? prop.typeName : "";
+    ctx.frame.locals["__aster_cn_this"] = cls.name;
+    for (const auto& param : params) ctx.frame.locals[param.first] = param.second;
+    ctx.inFrame = true;
+    fn.body = lowerStmts(ctx, *body);
+    appendFallthroughReturn(ctx, fn, prop.isRead ? prop.typeName : "", pos);
+    ctx.frame = saved;
+    ctx.inFrame = savedInFrame;
+    ctx.result.functions.push_back(std::move(fn));
+    ++ctx.result.methodCount;
+}
+
+// Scan a local-event body for references to enclosing locals (LE-4).
+void checkLocalEventCapture(const TExprPtr& e,
+                            const std::set<std::string>& outerLocals,
+                            const std::set<std::string>& ownParams);
+void checkLocalEventCapture(const std::vector<TStmtPtr>& stmts,
+                            const std::set<std::string>& outerLocals,
+                            const std::set<std::string>& ownParams) {
+    for (const auto& stmt : stmts) {
+        if (!stmt) continue;
+        checkLocalEventCapture(stmt->expr, outerLocals, ownParams);
+        checkLocalEventCapture(stmt->cond, outerLocals, ownParams);
+        checkLocalEventCapture(stmt->matchValue, outerLocals, ownParams);
+        if (stmt->field.hasInit)
+            checkLocalEventCapture(stmt->field.init, outerLocals, ownParams);
+        checkLocalEventCapture(stmt->thenStmts, outerLocals, ownParams);
+        checkLocalEventCapture(stmt->elseStmts, outerLocals, ownParams);
+        checkLocalEventCapture(stmt->body, outerLocals, ownParams);
+        for (const auto& branch : stmt->elseIfs) {
+            checkLocalEventCapture(branch.cond, outerLocals, ownParams);
+            checkLocalEventCapture(branch.stmts, outerLocals, ownParams);
+        }
+        for (const auto& matchCase : stmt->cases)
+            checkLocalEventCapture(matchCase.stmts, outerLocals, ownParams);
+    }
+}
+void checkLocalEventCapture(const TExprPtr& e,
+                            const std::set<std::string>& outerLocals,
+                            const std::set<std::string>& ownParams) {
+    if (!e) return;
+    if (e->kind == TExprKind::Name && outerLocals.count(e->name) &&
+        !ownParams.count(e->name))
+        fail(e->pos, "local event captures enclosing local '" + e->name +
+                         "'; capture is prohibited (LE-4)");
+    checkLocalEventCapture(e->object, outerLocals, ownParams);
+    checkLocalEventCapture(e->rhs, outerLocals, ownParams);
+    checkLocalEventCapture(e->index, outerLocals, ownParams);
+    for (const auto& arg : e->args)
+        if (!arg.isHole) checkLocalEventCapture(arg.expr, outerLocals, ownParams);
+    for (const auto& elem : e->elements)
+        checkLocalEventCapture(elem, outerLocals, ownParams);
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// T-04 定义事件
+// ---------------------------------------------------------------------------
+
+void tLowerEventDeclaration(TLoweringContext& ctx, const TClassDecl& cls,
+                            const TEventDecl& decl) {
+    std::string owner = registryNameOf(ctx, cls);
+    TEventSignature sig;
+    sig.ownerClass = owner;
+    sig.name = decl.name;
+    auto ownerInfo = ctx.classes.find(owner);
+    for (const auto& param : decl.params) {
+        std::string typeName =
+            param.hasType ? renderTypeName(param.type) : "对象";
+        if (ownerInfo != ctx.classes.end())
+            typeName = substType(ownerInfo->second, typeName);
+        sig.paramTypeNames.push_back(typeName);
+        sig.paramTypes.push_back(resolveTy(ctx, typeName, decl.pos));
+    }
+    sig.returnTypeName =
+        decl.hasReturnType ? renderTypeName(decl.returnType) : "";
+    if (ownerInfo != ctx.classes.end())
+        sig.returnTypeName = substType(ownerInfo->second, sig.returnTypeName);
+    sig.returnType = sig.returnTypeName.empty()
+                         ? Ty::Void
+                         : resolveTy(ctx, sig.returnTypeName, decl.pos);
+    if (ownerInfo != ctx.classes.end())
+        ownerInfo->second.events[decl.name] = sig;
+    ctx.result.events.push_back(sig);
+}
+
+// ---------------------------------------------------------------------------
+// T-05 事件处理块 (+ local events)
+// ---------------------------------------------------------------------------
+
+std::string tLowerEventBlock(TLoweringContext& ctx, const TClassDecl* owner,
+                             const TEventBlock& block,
+                             const std::string& scopeName) {
+    std::string ownerName = owner ? registryNameOf(ctx, *owner) : "";
+    std::string symbol;
+    auto known = ctx.eventBlockSymbols.find(&block);
+    if (known != ctx.eventBlockSymbols.end()) {
+        symbol = known->second;
+    } else {
+        // Local event: scope-qualified symbol (LE-1), no instance
+        //对照 in the library (0 occurrences).
+        symbol = "__aster_cn_method_" + hexPart(scopeName) + "_event_" +
+                 hexPart(block.eventName) + "_" +
+                 std::to_string(ctx.nextTemp++);
+        ctx.eventBlockSymbols[&block] = symbol;
+        ctx.note("local event '" + block.eventName + "' in '" + scopeName +
+                 "' lowered per T-LOCAL-EVENT-SPEC.md (library has 0 "
+                 "instances, no对照)");
+    }
+    if (!ctx.functionNames.insert(symbol).second) return symbol;
+    checkAnnotations(ctx, block.annotations, ownerName, block.eventName);
+    // Signature compatibility against 定义事件 when visible (U-04-2:
+    // parameter names ignored; types must match or be subclasses;
+    // return type must match or be a subclass).
+    std::string targetType = block.target ? typeOfExpr(ctx, block.target) : "";
+    const TEventSignature* sig = nullptr;
+    for (const std::string& candidate :
+         {targetType, ownerName, ctx.frame.className}) {
+        auto cls = ctx.classes.find(baseTypeName(candidate));
+        if (cls != ctx.classes.end()) {
+            auto it = cls->second.events.find(block.eventName);
+            if (it != cls->second.events.end()) {
+                sig = &it->second;
+                break;
+            }
+        }
+    }
+    std::vector<std::pair<std::string, std::string>> params;
+    for (const auto& param : block.params)
+        params.push_back({param.name, param.hasType
+                                          ? renderTypeName(param.type)
+                                          : std::string("对象")});
+    std::string returnTypeName =
+        block.hasReturnType ? renderTypeName(block.returnType) : "";
+    if (sig) {
+        if (sig->paramTypeNames.size() != params.size())
+            fail(block.pos, "event handler '" + block.eventName +
+                                "' parameter count does not match its "
+                                "定义事件 (U-04-2)");
+        for (size_t i = 0; i < params.size(); ++i)
+            if (baseTypeName(params[i].second) !=
+                    baseTypeName(sig->paramTypeNames[i]) &&
+                !isSubclassOf(ctx, params[i].second, sig->paramTypeNames[i]))
+                fail(block.pos, "event handler '" + block.eventName +
+                                    "' parameter type '" + params[i].second +
+                                    "' is incompatible with 定义事件 type '" +
+                                    sig->paramTypeNames[i] + "' (U-04-2)");
+        if (!returnTypeName.empty() && !sig->returnTypeName.empty() &&
+            baseTypeName(returnTypeName) != baseTypeName(sig->returnTypeName) &&
+            !isSubclassOf(ctx, returnTypeName, sig->returnTypeName))
+            fail(block.pos, "event handler '" + block.eventName +
+                                "' return type is incompatible with its "
+                                "定义事件 (U-04-2)");
+        if (returnTypeName.empty()) returnTypeName = sig->returnTypeName;
+    }
+    // Capture check for local events (LE-4).
+    if (!owner) {
+        std::set<std::string> outerLocals;
+        for (const auto& local : ctx.frame.locals)
+            if (local.first != "__aster_cn_this")
+                outerLocals.insert(local.first);
+        std::set<std::string> ownParams;
+        for (const auto& param : params) ownParams.insert(param.first);
+        checkLocalEventCapture(block.body, outerLocals, ownParams);
+    }
+    // Receiver: class event blocks get 本对象; local / non-本对象
+    // targets get the event target object pointer (U-05-2 / LE-6).
+    const bool selfTarget =
+        !block.target || block.target->kind == TExprKind::This ||
+        (block.target->kind == TExprKind::Name &&
+         ctx.classes.count(block.target->name));
+    Function fn;
+    fn.name = symbol;
+    fn.sourceName = "事件 " + block.eventName;
+    fn.line = block.pos.line;
+    fn.col = block.pos.column;
+    fn.sourceFile = ctx.program ? ctx.program->sourceFile : "";
+    fn.retType = returnTypeName.empty()
+                     ? Ty::Void
+                     : resolveTy(ctx, returnTypeName, block.pos);
+    fn.returnPtr = fn.retType.k == Ty::Ptr;
+    fn.returnBool = fn.retType == Ty::Bool;
+    if (owner && selfTarget) {
+        auto ownerInfo = ctx.classes.find(ownerName);
+        Ty receiver = (ownerInfo != ctx.classes.end() &&
+                       ownerInfo->second.sid >= 0)
+                          ? Ty::ptrTo(ownerInfo->second.sid)
+                          : Ty::Ptr;
+        addParam(fn, "__aster_cn_this", receiver);
+    } else {
+        addParam(fn, "__aster_cn_event_target", Ty::Ptr);
+    }
+    for (const auto& param : params)
+        addParam(fn, param.first, resolveTy(ctx, param.second, block.pos));
+    TLoweringContext::Frame saved = ctx.frame;
+    bool savedInFrame = ctx.inFrame;
+    ctx.frame = TLoweringContext::Frame{};
+    ctx.frame.className = owner ? ownerName : saved.className;
+    ctx.frame.methodName = "事件 " + block.eventName;
+    ctx.frame.returnTypeName = returnTypeName;
+    ctx.frame.locals["__aster_cn_this"] = ctx.frame.className;
+    for (const auto& param : params) ctx.frame.locals[param.first] = param.second;
+    ctx.inFrame = true;
+    fn.body = lowerStmts(ctx, block.body);
+    appendFallthroughReturn(ctx, fn, returnTypeName, block.pos);
+    ctx.frame = saved;
+    ctx.inFrame = savedInFrame;
+    ctx.result.functions.push_back(std::move(fn));
+    ++ctx.result.methodCount;
+    return symbol;
+}
+
+// ---------------------------------------------------------------------------
+// T-07 属性读写器
+// ---------------------------------------------------------------------------
+
+void tLowerPropertyAccessors(TLoweringContext& ctx, const TClassDecl& cls) {
+    std::string owner = registryNameOf(ctx, cls);
+    auto it = ctx.classes.find(owner);
+    if (it == ctx.classes.end()) return;
+    TClassInfo copy = it->second;
+    for (const auto& entry : copy.props)
+        lowerPropBody(ctx, copy, entry.second);
+}
+
+// ---------------------------------------------------------------------------
+// T-08 接口等价形态 (S4-AT-4 (a))
+// ---------------------------------------------------------------------------
+
+void tLowerInterfaceEquivalent(TLoweringContext& ctx, const TClassDecl& cls) {
+    std::string owner = registryNameOf(ctx, cls);
+    // Explicit form: a base naming an interface, plus transitional
+    // @前缀代码/@后缀代码 carrying extends/implements/abstract/final.
+    // Lowering records the relation for P4 binding/DEX and produces
+    // no classic AST; the 21 library sites are rewritten per-site
+    // during migration, not silently dropped here.
+    if (cls.hasBase) {
+        std::string base = renderTypeName(cls.base);
+        if (!ctx.classes.count(baseTypeName(base)))
+            ctx.binding("interface-relation", owner, "",
+                        "extends " + base, cls.pos);
+    }
+    for (const auto& ann : cls.annotations) {
+        if (ann.name != "前缀代码" && ann.name != "后缀代码") continue;
+        std::string text = annArgText(ann);
+        if (text.find("implements") != std::string::npos ||
+            text.find("extends") != std::string::npos ||
+            text.find("abstract") != std::string::npos ||
+            text.find("final") != std::string::npos)
+            ctx.binding("interface-relation", owner, "",
+                        "@" + ann.name + "(\"" + text + "\")", ann.pos);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// T-06 布局
+// ---------------------------------------------------------------------------
+
+std::vector<Stmt> tLowerLayout(TLoweringContext& ctx, const TClassDecl& cls,
+                               const TFieldDecl& field) {
+    std::string owner = registryNameOf(ctx, cls);
+    std::vector<Stmt> out;
+    const TAnnotation* config = findAnn(field.annotations, "组件配置");
+    if (!config) return out;
+    std::string fieldType =
+        field.hasType ? renderTypeName(field.type) : "";
+    std::string parentVariable;
+    bool isRoot = false;
+    for (const auto& arg : config->args) {
+        if (arg.name == "父布局") parentVariable = renderExprText(arg.value);
+        if (arg.name == "根布局")
+            isRoot = renderExprText(arg.value) == "真" ||
+                     renderExprText(arg.value) == "true";
+    }
+    TLoweringContext::Frame saved = ctx.frame;
+    ctx.frame = TLoweringContext::Frame{};
+    ctx.frame.className = owner;
+    ctx.frame.methodName = "布局初始化";
+    ctx.frame.locals["__aster_cn_this"] = owner;
+    ctx.frame.locals[field.name] = fieldType;
+    if (!parentVariable.empty()) {
+        // Parent layout variable type from the owning class's fields.
+        if (const TFieldInfo* parent =
+                findField(ctx, owner, parentVariable))
+            ctx.frame.locals[parentVariable] = parent->typeName;
+    }
+    if (!config->args.empty() && config->args[0].value &&
+        config->args[0].value->kind == TExprKind::Table) {
+        for (const auto& entry : config->args[0].value->tableEntries) {
+            TLayoutRecord record;
+            record.ownerClass = owner;
+            record.variable = field.name;
+            record.property = entry.name;
+            record.isParentProp = entry.isParentLayoutProp;
+            record.isRoot = isRoot;
+            record.parentVariable = parentVariable;
+            record.valueText = renderExprText(entry.value);
+            // Width/height keep the .t encoding verbatim: -1 fill,
+            // -2 wrap (S4-AT-10 (a) / S4-DES-3 (b)).
+            if (entry.value && entry.value->kind == TExprKind::Literal &&
+                entry.value->literalKind == TLiteralKind::Int) {
+                bool ok = false;
+                record.intValue = parseIntLiteral(*entry.value, ok);
+                record.hasIntValue = ok;
+            } else if (entry.value &&
+                       entry.value->kind == TExprKind::Unary &&
+                       entry.value->op == "-" && entry.value->object &&
+                       entry.value->object->kind == TExprKind::Literal) {
+                bool ok = false;
+                record.intValue = -parseIntLiteral(*entry.value->object, ok);
+                record.hasIntValue = ok;
+            }
+            ctx.result.layouts.push_back(record);
+            Stmt stmt = mkStmt(Stmt::Expr, field.pos);
+            if (entry.isParentLayoutProp) {
+                // $权重 -> 父布局.权重(组件, 值) (@布局属性 method).
+                std::string parentType =
+                    ctx.frame.locals.count(parentVariable)
+                        ? ctx.frame.locals[parentVariable]
+                        : "";
+                const TMethodInfo* method =
+                    findMethod(ctx, parentType, entry.name, 2);
+                if (method) {
+                    TMethodInfo copy = *method;
+                    TExprPtr parentExpr = std::make_shared<TExpr>();
+                    parentExpr->kind = TExprKind::Name;
+                    parentExpr->name = parentVariable;
+                    parentExpr->pos = field.pos;
+                    TExprPtr selfExpr = std::make_shared<TExpr>();
+                    selfExpr->kind = TExprKind::Name;
+                    selfExpr->name = field.name;
+                    selfExpr->pos = field.pos;
+                    TCallArg componentArg;
+                    componentArg.expr = selfExpr;
+                    TCallArg valueArg;
+                    valueArg.expr = entry.value;
+                    stmt.expr = callMethod(ctx, copy, parentExpr,
+                                           {componentArg, valueArg},
+                                           field.pos, true);
+                } else {
+                    ctx.unresolved(field.pos, "layout property '" +
+                                                  entry.name + "' on '" +
+                                                  parentType + "'");
+                    std::string symbol = "__aster_cn_t_unresolved_" +
+                                         hexPart(parentType + "." +
+                                                 entry.name);
+                    ensureExternal(ctx, symbol, {Ty::Ptr, Ty::Ptr, Ty::I32},
+                                   Ty::Void, entry.name);
+                    E call = mkCall(symbol, field.pos);
+                    call->args.push_back(mkVar(parentVariable, field.pos));
+                    call->args.push_back(mkVar(field.name, field.pos));
+                    call->args.push_back(lowerExpr(ctx, entry.value));
+                    stmt.expr = std::move(call);
+                }
+            } else if (const TPropInfo* prop =
+                           findProp(ctx, fieldType, entry.name, false)) {
+                // U-06-3: property writer wins over a plain field.
+                E call = mkCall(prop->symbol, field.pos);
+                call->sourceName = entry.name;
+                call->args.push_back(mkVar(field.name, field.pos));
+                call->args.push_back(lowerExpr(ctx, entry.value,
+                                               prop->typeName));
+                stmt.expr = std::move(call);
+            } else if (const TFieldInfo* target =
+                           findField(ctx, fieldType, entry.name)) {
+                Stmt assign = mkStmt(Stmt::FieldAssign, field.pos);
+                E access = mkExpr(Expr::Field, field.pos);
+                access->a = mkVar(field.name, field.pos);
+                access->name = entry.name;
+                assign.idx = std::move(access);
+                assign.expr = lowerExpr(ctx, entry.value, target->typeName);
+                out.push_back(std::move(assign));
+                continue;
+            } else {
+                ctx.unresolved(field.pos, "layout property '" + entry.name +
+                                              "' on '" + fieldType + "'");
+                std::string symbol = "__aster_cn_t_unresolved_" +
+                                     hexPart(fieldType + "." + entry.name);
+                ensureExternal(ctx, symbol, {Ty::Ptr, Ty::I32}, Ty::Void,
+                               entry.name);
+                E call = mkCall(symbol, field.pos);
+                call->args.push_back(mkVar(field.name, field.pos));
+                call->args.push_back(lowerExpr(ctx, entry.value));
+                stmt.expr = std::move(call);
+            }
+            out.push_back(std::move(stmt));
+        }
+    }
+    if (isRoot) {
+        // U-06-2: root marker is a registration call in the class
+        // initializer (P5 layout runtime supplies the primitive).
+        ensureExternal(ctx, "__aster_cn_t_layout_set_root", {Ty::Ptr},
+                       Ty::Void, "根布局");
+        Stmt stmt = mkStmt(Stmt::Expr, field.pos);
+        E call = mkCall("__aster_cn_t_layout_set_root", field.pos);
+        call->args.push_back(mkVar(field.name, field.pos));
+        stmt.expr = std::move(call);
+        out.push_back(std::move(stmt));
+        TLayoutRecord record;
+        record.ownerClass = owner;
+        record.variable = field.name;
+        record.property = "根布局";
+        record.isRoot = true;
+        record.parentVariable = parentVariable;
+        record.valueText = "真";
+        ctx.result.layouts.push_back(record);
+    }
+    ctx.frame = saved;
+    return out;
+}
+
+namespace {
+
+// Effective vtable methods: root-to-leaf, instance non-operator
+// methods, overrides replace the slot's implementation (U-01-3:
+// every instance method is virtual, as in Java; @虚拟方法/@虚拟事件
+// mark the same thing explicitly).
+std::vector<std::pair<std::string, TMethodInfo>> effectiveMethods(
+    TLoweringContext& ctx, const std::string& className) {
+    std::vector<std::string> chain;
+    std::string cur = className;
+    std::set<std::string> seen;
+    while (!cur.empty() && seen.insert(cur).second) {
+        chain.push_back(cur);
+        auto it = ctx.classes.find(cur);
+        if (it == ctx.classes.end()) break;
+        cur = it->second.baseName;
+    }
+    std::reverse(chain.begin(), chain.end());
+    std::vector<std::pair<std::string, TMethodInfo>> slots;
+    std::map<std::string, size_t> slotIndex;
+    for (const auto& owner : chain) {
+        auto cls = ctx.classes.find(owner);
+        if (cls == ctx.classes.end()) continue;
+        for (const auto& entry : cls->second.methods) {
+            for (const auto& method : entry.second) {
+                if (method.isStatic || method.isOperator) continue;
+                auto existing = slotIndex.find(entry.first);
+                if (existing == slotIndex.end()) {
+                    slotIndex[entry.first] = slots.size();
+                    slots.push_back({entry.first, method});
+                } else {
+                    slots[existing->second].second = method;
+                }
+            }
+        }
+    }
+    return slots;
+}
+
+void lowerStaticGlobals(TLoweringContext& ctx, const TClassInfo& cls) {
+    for (const auto& entry : cls.fields) {
+        const TFieldInfo& field = entry.second;
+        if (!field.isStatic) continue;
+        if (!ctx.globalNames.insert(field.globalName).second) continue;
+        Global global;
+        global.name = field.globalName;
+        global.sourceName = entry.first;
+        global.isConst = field.isConst;
+        std::string typeName = field.typeName;
+        if (typeName.empty() && field.decl && field.decl->hasInit) {
+            TLoweringContext::Frame saved = ctx.frame;
+            ctx.frame = TLoweringContext::Frame{};
+            ctx.frame.className = cls.name;
+            typeName = typeOfExpr(ctx, field.decl->init);
+            ctx.frame = saved;
+        }
+        global.ty = resolveTy(ctx, typeName, field.decl->pos);
+        global.align = tyAlign(global.ty);
+        global.isBool = global.ty == Ty::Bool;
+        if (field.decl && field.decl->hasInit && field.decl->init) {
+            const TExprPtr& init = field.decl->init;
+            bool folded = false;
+            if (init->kind == TExprKind::Literal) {
+                if (init->literalKind == TLiteralKind::Int ||
+                    init->literalKind == TLiteralKind::Long) {
+                    bool ok = false;
+                    int64_t value = parseIntLiteral(*init, ok);
+                    if (ok) {
+                        global.init = static_cast<int32_t>(value);
+                        global.wideInit = static_cast<uint64_t>(value);
+                        folded = true;
+                    }
+                } else if (init->literalKind == TLiteralKind::Bool) {
+                    global.init = (init->literalValue == "真" ||
+                                   init->literalText == "真" ||
+                                   init->literalText == "true")
+                                      ? 1
+                                      : 0;
+                    folded = true;
+                }
+            }
+            if (!folded) {
+                TLoweringContext::Frame saved = ctx.frame;
+                ctx.frame = TLoweringContext::Frame{};
+                ctx.frame.className = cls.name;
+                ctx.frame.isStatic = true;
+                ctx.frame.locals["__aster_cn_this"] = cls.name;
+                std::string srcType = typeOfExpr(ctx, init);
+                E value = lowerExpr(ctx, init, typeName);
+                global.initExpr = convertValue(ctx, std::move(value),
+                                               srcType, typeName,
+                                               field.decl->pos);
+                global.runtimeInit = true;
+                ctx.frame = saved;
+            }
+        } else if (isStringTypeName(baseTypeName(typeName))) {
+            E value = mkExpr(Expr::String, field.decl->pos);
+            value->name = internString(ctx, "");
+            value->isStringValue = true;
+            global.initExpr = std::move(value);
+            global.runtimeInit = true;
+        }
+        // A runtime-initialized const is assigned once by
+        // __aster_init; sema rejects assignment to a const global,
+        // so constness is enforced at .t lowering instead.
+        if (global.runtimeInit) global.isConst = false;
+        ctx.result.globals.push_back(std::move(global));
+    }
+}
+
+void lowerClassInternal(TLoweringContext& ctx, const std::string& owner) {
+    auto it = ctx.classes.find(owner);
+    if (it == ctx.classes.end() || it->second.bodiesLowered) return;
+    it->second.bodiesLowered = true;
+    TClassInfo cls = it->second;
+    if (cls.isGenericTemplate) {
+        ctx.note("generic template '" + owner +
+                 "' not instantiated; no code emitted (T-03)");
+        return;
+    }
+    // Struct layout (T-01): vptr first, base fields flattened in
+    // order, then own instance fields. layoutStruct fills offsets.
+    if (!cls.isProxy && cls.valueTypeName.empty() && cls.sid >= 0 &&
+        !cls.structLaidOut) {
+        StructDef definition;
+        definition.name = owner;
+        bool hasBaseFields = false;
+        if (!cls.baseName.empty()) {
+            auto base = ctx.classes.find(cls.baseName);
+            if (base != ctx.classes.end() && base->second.sid >= 0) {
+                if (!base->second.structLaidOut)
+                    lowerClassInternal(ctx, cls.baseName);
+                definition.fields =
+                    g_structs[static_cast<size_t>(base->second.sid)].fields;
+                hasBaseFields = true;
+            }
+        }
+        if (!hasBaseFields) {
+            StructField vptr{};
+            vptr.name = "__aster_cn_vptr";
+            vptr.ty = Ty::Ptr;
+            vptr.cnOwnerClassId = cls.sid;
+            vptr.cnSourceFile = ctx.program ? ctx.program->sourceFile : "";
+            definition.fields.push_back(std::move(vptr));
+        }
+        std::set<std::string> fieldNames;
+        for (const auto& field : definition.fields)
+            fieldNames.insert(field.name);
+        for (const auto& entry : cls.fields) {
+            const TFieldInfo& field = entry.second;
+            if (field.isStatic) continue;
+            if (!fieldNames.insert(entry.first).second)
+                fail(field.decl->pos, "duplicate field '" + entry.first +
+                                          "' in class '" + owner + "'");
+            StructField native{};
+            native.name = entry.first;
+            native.cnVisibility = field.hidden ? 1 : 0; // AN-4
+            native.cnOwnerClassId = cls.sid;
+            native.cnSourceFile = ctx.program ? ctx.program->sourceFile : "";
+            if (field.decl->hasType &&
+                !field.decl->type.arrayDims.empty() &&
+                field.decl->type.arrayDims[0].hasSize &&
+                field.decl->type.arrayDims[0].size &&
+                field.decl->type.arrayDims[0].size->kind ==
+                    TExprKind::Literal) {
+                bool ok = false;
+                int64_t count =
+                    parseIntLiteral(*field.decl->type.arrayDims[0].size, ok);
+                if (!ok || count <= 0)
+                    fail(field.decl->pos, "array field size must be a "
+                                          "positive constant");
+                std::string elem = elemTypeName(field.typeName);
+                native.ty = resolveTy(ctx, elem, field.decl->pos);
+                native.len = static_cast<uint32_t>(count);
+                native.dims = {native.len};
+            } else {
+                native.ty = resolveTy(ctx, field.typeName, field.decl->pos);
+            }
+            native.isString = native.ty.isString;
+            definition.fields.push_back(std::move(native));
+        }
+        if (definition.fields.empty()) {
+            definition.size = 1;
+            definition.align = 1;
+        } else {
+            Token token{TK::Ident, owner, cls.decl->pos.line,
+                        cls.decl->pos.column};
+            layoutStruct(definition, token);
+        }
+        g_structs[static_cast<size_t>(cls.sid)] = definition;
+        ctx.classes[owner].structLaidOut = true;
+        cls.structLaidOut = true;
+    }
+    lowerStaticGlobals(ctx, cls);
+    // Vtable table + thunks + value global (T-01).
+    if (!cls.isProxy && cls.valueTypeName.empty() && cls.sid >= 0) {
+        auto slots = effectiveMethods(ctx, owner);
+        StructDef table;
+        table.name = "__aster_cn_class_vtable_" + hexPart(owner);
+        for (const auto& slot : slots) {
+            StructField field{};
+            field.name = "__aster_cn_slot_" + hexPart(slot.first);
+            field.ty = Ty::Ptr;
+            field.isFunc = true;
+            field.funcSig.ret =
+                slot.second.returnTypeName.empty()
+                    ? Ty::Void
+                    : resolveTy(ctx, slot.second.returnTypeName,
+                                slot.second.decl->pos);
+            field.funcSig.params.push_back(Ty::Ptr);
+            for (const auto& paramType : slot.second.paramTypeNames)
+                field.funcSig.params.push_back(
+                    resolveTy(ctx, paramType, slot.second.decl->pos));
+            table.fields.push_back(std::move(field));
+        }
+        int tableSid = static_cast<int>(g_structs.size());
+        if (table.fields.empty()) {
+            table.size = 1;
+            table.align = 1;
+        } else {
+            Token token{TK::Ident, table.name, cls.decl->pos.line,
+                        cls.decl->pos.column};
+            layoutStruct(table, token);
+        }
+        g_structs.push_back(table);
+        g_structIndex[table.name] = tableSid;
+        ctx.classes[owner].vtableSid = tableSid;
+        std::string valueName =
+            "__aster_cn_class_vtable_value_" + hexPart(owner);
+        ctx.classes[owner].vtableGlobal = valueName;
+        cls.vtableSid = tableSid;
+        cls.vtableGlobal = valueName;
+        Global value;
+        value.name = valueName;
+        value.ty = Ty::ofStruct(tableSid);
+        value.align = tyAlign(value.ty);
+        value.runtimeInit = true;
+        value.initExpr = mkExpr(Expr::StructLit, cls.decl->pos);
+        value.initExpr->name = table.name;
+        for (const auto& slot : slots) {
+            std::string thunkName = "__aster_cn_class_thunk_" +
+                                    hexPart(owner) + "_" +
+                                    hexPart(slot.first);
+            if (ctx.functionNames.insert(thunkName).second) {
+                Function thunk;
+                thunk.name = thunkName;
+                thunk.sourceFile =
+                    ctx.program ? ctx.program->sourceFile : "";
+                thunk.line = cls.decl->pos.line;
+                thunk.col = cls.decl->pos.column;
+                thunk.retType = slot.second.returnTypeName.empty()
+                                    ? Ty::Void
+                                    : resolveTy(ctx,
+                                                slot.second.returnTypeName,
+                                                slot.second.decl->pos);
+                thunk.returnPtr = thunk.retType.k == Ty::Ptr;
+                thunk.returnBool = thunk.retType == Ty::Bool;
+                addParam(thunk, "__aster_cn_vtable_object", Ty::Ptr);
+                E call = mkCall(slot.second.symbol, cls.decl->pos);
+                auto methodOwner = ctx.classes.find(slot.second.owner);
+                E receiver = mkVar("__aster_cn_vtable_object", cls.decl->pos);
+                if (methodOwner != ctx.classes.end() &&
+                    methodOwner->second.sid >= 0)
+                    receiver = mkCast(
+                        std::move(receiver),
+                        Ty::ptrTo(methodOwner->second.sid), cls.decl->pos);
+                call->args.push_back(std::move(receiver));
+                for (size_t i = 0; i < slot.second.paramTypeNames.size();
+                     ++i) {
+                    std::string argName =
+                        "__aster_cn_vtable_arg_" + std::to_string(i);
+                    addParam(thunk, argName,
+                             resolveTy(ctx, slot.second.paramTypeNames[i],
+                                       slot.second.decl->pos));
+                    call->args.push_back(mkVar(argName, cls.decl->pos));
+                }
+                if (thunk.retType == Ty::Void) {
+                    Stmt invoke = mkStmt(Stmt::Expr, cls.decl->pos);
+                    invoke.expr = std::move(call);
+                    thunk.body.push_back(std::move(invoke));
+                    thunk.body.push_back(mkStmt(Stmt::Return, cls.decl->pos));
+                } else {
+                    Stmt ret = mkStmt(Stmt::Return, cls.decl->pos);
+                    ret.expr = std::move(call);
+                    thunk.body.push_back(std::move(ret));
+                }
+                ctx.result.functions.push_back(std::move(thunk));
+            }
+            value.initExpr->args.push_back(mkVar(thunkName, cls.decl->pos));
+        }
+        ctx.globalNames.insert(valueName);
+        ctx.result.globals.push_back(std::move(value));
+    }
+    // Method bodies, property accessors, event blocks.
+    for (const auto& entry : cls.methods)
+        for (const auto& method : entry.second)
+            lowerMethodBody(ctx, cls, method);
+    for (const auto& entry : cls.props)
+        lowerPropBody(ctx, cls, entry.second);
+    auto pending = ctx.pendingEventBlocks.find(owner);
+    if (pending != ctx.pendingEventBlocks.end()) {
+        std::vector<const TEventBlock*> blocks = pending->second;
+        for (const TEventBlock* block : blocks)
+            tLowerEventBlock(ctx, cls.decl, *block, owner);
+    }
+    // Layout fields (@组件配置): initializer statements are folded
+    // into the class initializer by the constructor lowering.
+    for (const auto& member : cls.decl->members) {
+        if (member.kind != TMemberKind::Field) continue;
+        if (!hasAnn(member.field.annotations, "组件配置")) continue;
+        auto stmts = tLowerLayout(ctx, *cls.decl, member.field);
+        auto& slot = ctx.layoutStmts[owner];
+        for (auto& stmt : stmts) slot.push_back(std::move(stmt));
+        ctx.classes[owner].ctorNeeded = true;
+    }
+}
+
+void ensureArena(TLoweringContext& ctx, const TNodePos& pos) {
+    if (ctx.arenaDeclared) return;
+    ctx.arenaDeclared = true;
+    // U-02-1 (P3 choice): bump arena, never freed (no GC, T-10);
+    // P5 runtime memory replaces this. 1 MiB of .bss.
+    Global arena;
+    arena.name = "__aster_cn_t_arena";
+    arena.ty = Ty::U8;
+    arena.isArray = true;
+    arena.count = 1048576;
+    arena.dims = {arena.count};
+    arena.align = 16;
+    ctx.globalNames.insert(arena.name);
+    ctx.result.globals.push_back(std::move(arena));
+    Global offset;
+    offset.name = "__aster_cn_t_arena_offset";
+    offset.ty = Ty::I64;
+    offset.align = 8;
+    ctx.globalNames.insert(offset.name);
+    ctx.result.globals.push_back(std::move(offset));
+    Function alloc;
+    alloc.name = "__aster_cn_t_alloc";
+    alloc.sourceName = "alloc";
+    alloc.retType = Ty::Ptr;
+    alloc.returnPtr = true;
+    addParam(alloc, "n", Ty::I64);
+    // if (offset + n > 1048576) return 0;
+    Stmt check = mkStmt(Stmt::If, pos);
+    E over = mkExpr(Expr::Gt, pos);
+    E sum = mkExpr(Expr::Add, pos);
+    sum->a = mkVar("__aster_cn_t_arena_offset", pos);
+    sum->b = mkVar("n", pos);
+    over->a = std::move(sum);
+    over->b = mkNum(1048576, pos);
+    check.expr = std::move(over);
+    Stmt failReturn = mkStmt(Stmt::Return, pos);
+    failReturn.expr = mkNum(0, pos);
+    check.thenBody.push_back(std::move(failReturn));
+    alloc.body.push_back(std::move(check));
+    // let result: ptr = &arena[offset];
+    Stmt let = mkStmt(Stmt::Let, pos);
+    let.name = "__aster_cn_t_result";
+    let.ty = tyPtrToElem(Ty::U8);
+    let.isPtr = true;
+    E addr = mkExpr(Expr::AddrOf, pos);
+    E index = mkExpr(Expr::Index, pos);
+    index->name = "__aster_cn_t_arena";
+    index->a = mkVar("__aster_cn_t_arena_offset", pos);
+    addr->a = std::move(index);
+    let.expr = std::move(addr);
+    alloc.body.push_back(std::move(let));
+    // offset = offset + ((n + 15) & ~15);
+    Stmt advance = mkStmt(Stmt::Assign, pos);
+    advance.name = "__aster_cn_t_arena_offset";
+    E add = mkExpr(Expr::Add, pos);
+    add->a = mkVar("__aster_cn_t_arena_offset", pos);
+    E aligned = mkExpr(Expr::BitAnd, pos);
+    E plus = mkExpr(Expr::Add, pos);
+    plus->a = mkVar("n", pos);
+    plus->b = mkNum(15, pos);
+    aligned->a = std::move(plus);
+    aligned->b = mkNum(static_cast<uint64_t>(~15LL), pos);
+    add->b = std::move(aligned);
+    advance.expr = std::move(add);
+    alloc.body.push_back(std::move(advance));
+    Stmt ret = mkStmt(Stmt::Return, pos);
+    ret.expr = mkCast(mkVar("__aster_cn_t_result", pos), Ty::Ptr, pos);
+    alloc.body.push_back(std::move(ret));
+    ctx.functionNames.insert(alloc.name);
+    ctx.result.functions.push_back(std::move(alloc));
+}
+
+void lowerConstructorInternal(TLoweringContext& ctx,
+                              const std::string& owner) {
+    auto it = ctx.classes.find(owner);
+    if (it == ctx.classes.end() || it->second.ctorLowered) return;
+    it->second.ctorLowered = true;
+    TClassInfo cls = it->second;
+    if (cls.isGenericTemplate || cls.isProxy ||
+        !cls.valueTypeName.empty() || cls.noCreate || cls.sid < 0)
+        return;
+    ensureArena(ctx, cls.decl->pos);
+    // Initializer: base init, vptr, field defaults/initializers,
+    // layout statements (U-06-2).
+    Function init;
+    init.name = "__aster_cn_init_class_" + hexPart(owner);
+    init.sourceName = owner;
+    init.sourceFile = ctx.program ? ctx.program->sourceFile : "";
+    init.line = cls.decl->pos.line;
+    init.col = cls.decl->pos.column;
+    init.retType = Ty::Void;
+    addParam(init, "__aster_cn_init_object", Ty::ptrTo(cls.sid));
+    TLoweringContext::Frame saved = ctx.frame;
+    ctx.frame = TLoweringContext::Frame{};
+    ctx.frame.className = owner;
+    ctx.frame.methodName = "初始化";
+    ctx.frame.locals["__aster_cn_this"] = owner;
+    ctx.frame.locals["__aster_cn_init_object"] = owner;
+    if (!cls.baseName.empty()) {
+        auto base = ctx.classes.find(cls.baseName);
+        if (base != ctx.classes.end() && !base->second.isProxy &&
+            base->second.valueTypeName.empty() && !base->second.noCreate) {
+            lowerConstructorInternal(ctx, cls.baseName);
+            Stmt invoke = mkStmt(Stmt::Expr, cls.decl->pos);
+            E call = mkCall("__aster_cn_init_class_" + hexPart(cls.baseName),
+                            cls.decl->pos);
+            call->args.push_back(mkCast(
+                mkVar("__aster_cn_init_object", cls.decl->pos),
+                Ty::ptrTo(base->second.sid), cls.decl->pos));
+            invoke.expr = std::move(call);
+            init.body.push_back(std::move(invoke));
+        }
+    }
+    {
+        Stmt setVptr = mkStmt(Stmt::FieldAssign, cls.decl->pos);
+        E access = mkExpr(Expr::Field, cls.decl->pos);
+        access->a = mkVar("__aster_cn_init_object", cls.decl->pos);
+        access->name = "__aster_cn_vptr";
+        setVptr.idx = std::move(access);
+        E addr = mkExpr(Expr::AddrOf, cls.decl->pos);
+        addr->a = mkVar(cls.vtableGlobal, cls.decl->pos);
+        setVptr.expr = std::move(addr);
+        init.body.push_back(std::move(setVptr));
+    }
+    for (const auto& entry : cls.fields) {
+        const TFieldInfo& field = entry.second;
+        if (field.isStatic) continue;
+        if (field.decl->hasType && !field.decl->type.arrayDims.empty() &&
+            field.decl->type.arrayDims[0].hasSize)
+            continue; // fixed array field: arena zero-fill is the default
+        Stmt store = mkStmt(Stmt::FieldAssign, field.decl->pos);
+        E access = mkExpr(Expr::Field, field.decl->pos);
+        access->a = mkVar("__aster_cn_init_object", field.decl->pos);
+        access->name = entry.first;
+        store.idx = std::move(access);
+        if (field.decl->hasInit && field.decl->init) {
+            std::string srcType = typeOfExpr(ctx, field.decl->init);
+            E value = lowerExpr(ctx, field.decl->init, field.typeName);
+            store.expr = convertValue(ctx, std::move(value), srcType,
+                                      field.typeName, field.decl->pos);
+        } else {
+            const bool nullable =
+                field.decl->hasType && field.decl->type.nullable;
+            auto fieldCls = ctx.classes.find(baseTypeName(field.typeName));
+            if (!nullable && fieldCls != ctx.classes.end() &&
+                !fieldCls->second.isProxy &&
+                fieldCls->second.valueTypeName.empty() &&
+                !fieldCls->second.noCreate &&
+                !isArrayTypeName(field.typeName)) {
+                fieldCls->second.ctorNeeded = true;
+                store.expr = mkCall("__aster_cn_new_class_" +
+                                        hexPart(fieldCls->second.name),
+                                    field.decl->pos);
+                store.expr->sourceName = field.typeName;
+            } else {
+                store.expr = defaultValue(ctx, field.typeName,
+                                          field.decl->pos);
+            }
+        }
+        init.body.push_back(std::move(store));
+    }
+    auto layout = ctx.layoutStmts.find(owner);
+    if (layout != ctx.layoutStmts.end())
+        for (auto& stmt : layout->second)
+            init.body.push_back(std::move(stmt));
+    init.body.push_back(mkStmt(Stmt::Return, cls.decl->pos));
+    ctx.frame = saved;
+    ctx.functionNames.insert(init.name);
+    ctx.result.functions.push_back(std::move(init));
+    // Constructor: allocate, initialize, return (T-02).
+    Function ctor;
+    ctor.name = "__aster_cn_new_class_" + hexPart(owner);
+    ctor.sourceName = owner;
+    ctor.sourceFile = ctx.program ? ctx.program->sourceFile : "";
+    ctor.line = cls.decl->pos.line;
+    ctor.col = cls.decl->pos.column;
+    ctor.retType = Ty::ptrTo(cls.sid);
+    ctor.returnPtr = true;
+    Stmt object = mkStmt(Stmt::Let, cls.decl->pos);
+    object.name = "__aster_cn_object";
+    object.ty = Ty::ptrTo(cls.sid);
+    object.isPtr = true;
+    E allocCall = mkCall("__aster_cn_t_alloc", cls.decl->pos);
+    uint32_t size = g_structs[static_cast<size_t>(cls.sid)].size;
+    allocCall->args.push_back(mkNum(size == 0 ? 1 : size, cls.decl->pos));
+    object.expr = std::move(allocCall);
+    ctor.body.push_back(std::move(object));
+    Stmt check = mkStmt(Stmt::If, cls.decl->pos);
+    E eq = mkExpr(Expr::Eq, cls.decl->pos);
+    eq->a = mkVar("__aster_cn_object", cls.decl->pos);
+    eq->b = mkNum(0, cls.decl->pos);
+    check.expr = std::move(eq);
+    Stmt nullReturn = mkStmt(Stmt::Return, cls.decl->pos);
+    nullReturn.expr = mkNum(0, cls.decl->pos);
+    check.thenBody.push_back(std::move(nullReturn));
+    ctor.body.push_back(std::move(check));
+    Stmt invoke = mkStmt(Stmt::Expr, cls.decl->pos);
+    E initCall = mkCall("__aster_cn_init_class_" + hexPart(owner),
+                        cls.decl->pos);
+    initCall->args.push_back(mkVar("__aster_cn_object", cls.decl->pos));
+    invoke.expr = std::move(initCall);
+    ctor.body.push_back(std::move(invoke));
+    Stmt ret = mkStmt(Stmt::Return, cls.decl->pos);
+    ret.expr = mkVar("__aster_cn_object", cls.decl->pos);
+    ctor.body.push_back(std::move(ret));
+    ctx.functionNames.insert(ctor.name);
+    ctx.result.functions.push_back(std::move(ctor));
+}
+
+void collectStringLiterals(TLoweringContext& ctx, const TExprPtr& e);
+void collectStringLiterals(TLoweringContext& ctx,
+                           const std::vector<TStmtPtr>& stmts) {
+    for (const auto& stmt : stmts) {
+        if (!stmt) continue;
+        collectStringLiterals(ctx, stmt->expr);
+        collectStringLiterals(ctx, stmt->cond);
+        collectStringLiterals(ctx, stmt->matchValue);
+        if (stmt->field.hasInit) collectStringLiterals(ctx, stmt->field.init);
+        collectStringLiterals(ctx, stmt->thenStmts);
+        collectStringLiterals(ctx, stmt->elseStmts);
+        collectStringLiterals(ctx, stmt->body);
+        for (const auto& branch : stmt->elseIfs) {
+            collectStringLiterals(ctx, branch.cond);
+            collectStringLiterals(ctx, branch.stmts);
+        }
+        for (const auto& matchCase : stmt->cases) {
+            for (const auto& match : matchCase.matches)
+                collectStringLiterals(ctx, match);
+            collectStringLiterals(ctx, matchCase.stmts);
+        }
+        if (stmt->eventBlock)
+            collectStringLiterals(ctx, stmt->eventBlock->body);
+    }
+}
+void collectStringLiterals(TLoweringContext& ctx, const TExprPtr& e) {
+    if (!e) return;
+    if (e->kind == TExprKind::Literal &&
+        (e->literalKind == TLiteralKind::String ||
+         e->literalKind == TLiteralKind::LongString))
+        internString(ctx, e->literalValue);
+    collectStringLiterals(ctx, e->object);
+    collectStringLiterals(ctx, e->rhs);
+    collectStringLiterals(ctx, e->index);
+    for (const auto& arg : e->args)
+        if (!arg.isHole) collectStringLiterals(ctx, arg.expr);
+    for (const auto& elem : e->elements) collectStringLiterals(ctx, elem);
+    for (const auto& entry : e->tableEntries)
+        collectStringLiterals(ctx, entry.value);
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// T-01 / T-02 / T-03 / T-10 entries
+// ---------------------------------------------------------------------------
+
+void tLowerClassToStruct(TLoweringContext& ctx, const TClassDecl& cls) {
+    lowerClassInternal(ctx, registryNameOf(ctx, cls));
+}
+
+void tLowerConstructor(TLoweringContext& ctx, const TClassDecl& cls) {
+    lowerConstructorInternal(ctx, registryNameOf(ctx, cls));
+}
+
+std::string tLowerGenericMonomorphize(TLoweringContext& ctx,
+                                      const TClassDecl& cls,
+                                      const std::vector<TTypeRef>& args) {
+    // U-03-1/2 (P3 choices): registry name 集合<文本>; defaults fill
+    // omitted arguments; instantiation is on demand from type
+    // resolution and queued for body lowering.
+    std::map<std::string, std::string> subst;
+    std::vector<std::string> rendered;
+    for (size_t i = 0; i < cls.genericParams.size(); ++i) {
+        const TGenericParam& param = cls.genericParams[i];
+        std::string concrete;
+        if (i < args.size()) {
+            concrete = renderTypeName(args[i]);
+        } else if (param.hasDefault) {
+            concrete = renderTypeName(param.defaultType);
+        } else {
+            fail(cls.pos, "generic class '" + cls.name +
+                              "' instantiated without an argument for '" +
+                              param.name + "' and it has no default");
+        }
+        subst[param.name] = concrete;
+        rendered.push_back(concrete);
+    }
+    std::string registryName = cls.name + "<";
+    for (size_t i = 0; i < rendered.size(); ++i) {
+        if (i) registryName += ", ";
+        registryName += rendered[i];
+    }
+    registryName += ">";
+    if (!ctx.classes.count(registryName)) {
+        registerClass(ctx, cls, registryName, subst, false);
+        ctx.instantiationQueue.push_back(registryName);
+    }
+    return registryName;
+}
+
+void tLowerStringRepresentation(TLoweringContext& ctx,
+                                const TProgram& program) {
+    // T-10: 文本 = Ty::string() (Ptr + isString); literals interned
+    // once as NUL-terminated rodata globals; long text [[...]] is
+    // the same representation with its contents verbatim (U-10-2).
+    for (const auto& cls : program.classes) {
+        for (const auto& ann : cls.annotations)
+            for (const auto& arg : ann.args)
+                collectStringLiterals(ctx, arg.value);
+        for (const auto& member : cls.members) {
+            switch (member.kind) {
+            case TMemberKind::Field:
+                if (member.field.hasInit)
+                    collectStringLiterals(ctx, member.field.init);
+                break;
+            case TMemberKind::Method:
+                collectStringLiterals(ctx, member.method.body);
+                collectStringLiterals(ctx, member.method.singleExpr);
+                for (const auto& param : member.method.params)
+                    if (param.hasDefault)
+                        collectStringLiterals(ctx, param.defaultExpr);
+                break;
+            case TMemberKind::Property:
+                collectStringLiterals(ctx, member.property.body);
+                break;
+            case TMemberKind::EventBlock:
+                collectStringLiterals(ctx, member.eventBlock.body);
+                break;
+            default:
+                break;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Total entry + dump
+// ---------------------------------------------------------------------------
+
+TLoweringResult tLowerProgram(const TProgram& program,
+                              const TLoweringOptions& options) {
+    // The classic backend indexes structs through g_structs; a
+    // lowering run owns that table, as cnProgramToAster does.
+    g_structs.clear();
+    g_structIndex.clear();
+    g_enums.clear();
+    g_enumIndex.clear();
+    g_enumConsts.clear();
+    g_typeAlias.clear();
+
+    TLoweringContext ctx;
+    ctx.program = &program;
+    ctx.options = options;
+    for (const auto& cls : program.classes)
+        registerClass(ctx, cls, cls.name, {},
+                      !cls.genericParams.empty());
+    tLowerStringRepresentation(ctx, program);
+    // Snapshot: instantiation during body lowering appends to
+    // classOrder; those classes are drained from the queue below.
+    std::vector<std::string> initial = ctx.classOrder;
+    for (const auto& owner : initial) {
+        auto it = ctx.classes.find(owner);
+        if (it == ctx.classes.end() || it->second.isGenericTemplate)
+            continue;
+        tLowerInterfaceEquivalent(ctx, *it->second.decl);
+        lowerClassInternal(ctx, owner);
+    }
+    while (!ctx.instantiationQueue.empty()) {
+        std::string owner = ctx.instantiationQueue.front();
+        ctx.instantiationQueue.erase(ctx.instantiationQueue.begin());
+        auto it = ctx.classes.find(owner);
+        if (it == ctx.classes.end()) continue;
+        tLowerInterfaceEquivalent(ctx, *it->second.decl);
+        lowerClassInternal(ctx, owner);
+    }
+    // Constructors for every constructible class (T-02); the arena
+    // allocator is defined by lowering, so this links standalone.
+    std::vector<std::string> all = ctx.classOrder;
+    for (const auto& owner : all) lowerConstructorInternal(ctx, owner);
+    while (!ctx.instantiationQueue.empty()) {
+        std::string owner = ctx.instantiationQueue.front();
+        ctx.instantiationQueue.erase(ctx.instantiationQueue.begin());
+        lowerClassInternal(ctx, owner);
+        lowerConstructorInternal(ctx, owner);
+    }
+    // Event registry (U-05-1: static table). One entry struct type +
+    // one array global, filled by runtime-init stores.
+    std::vector<std::pair<std::string, std::string>> handlers;
+    for (const auto& owner : ctx.classOrder) {
+        auto it = ctx.classes.find(owner);
+        if (it == ctx.classes.end()) continue;
+        for (const auto& handler : it->second.eventHandlers)
+            handlers.push_back(handler);
+    }
+    if (!handlers.empty()) {
+        StructDef entry;
+        entry.name = "__aster_cn_t_event_entry";
+        StructField nameField{};
+        nameField.name = "事件名";
+        nameField.ty = Ty::string();
+        nameField.isString = true;
+        entry.fields.push_back(std::move(nameField));
+        StructField handlerField{};
+        handlerField.name = "处理函数";
+        handlerField.ty = Ty::Ptr;
+        entry.fields.push_back(std::move(handlerField));
+        Token token{TK::Ident, entry.name, 1, 1};
+        layoutStruct(entry, token);
+        int entrySid = static_cast<int>(g_structs.size());
+        g_structs.push_back(entry);
+        g_structIndex[entry.name] = entrySid;
+        Global registry;
+        registry.name = "__aster_cn_t_event_registry";
+        registry.ty = Ty::ofStruct(entrySid);
+        registry.isArray = true;
+        registry.count = static_cast<uint32_t>(handlers.size());
+        registry.dims = {registry.count};
+        registry.align = tyAlign(registry.ty);
+        registry.runtimeInit = true;
+        for (size_t i = 0; i < handlers.size(); ++i) {
+            Stmt store(Stmt::IndexAssign);
+            store.name = registry.name;
+            store.subs = 1;
+            store.idx = mkNum(i, TNodePos{});
+            E literal = mkExpr(Expr::StructLit, TNodePos{});
+            literal->name = entry.name;
+            E name = mkExpr(Expr::String, TNodePos{});
+            name->name = internString(ctx, handlers[i].first);
+            name->isStringValue = true;
+            literal->args.push_back(std::move(name));
+            literal->args.push_back(mkVar(handlers[i].second, TNodePos{}));
+            store.expr = std::move(literal);
+            registry.runtimeInitStatements.push_back(std::move(store));
+        }
+        ctx.globalNames.insert(registry.name);
+        ctx.result.globals.push_back(std::move(registry));
+    }
+    ctx.result.structs = g_structs;
+    int classCount = 0;
+    for (const auto& owner : ctx.classOrder) {
+        auto it = ctx.classes.find(owner);
+        if (it != ctx.classes.end() && !it->second.isGenericTemplate)
+            ++classCount;
+    }
+    ctx.result.classCount = classCount;
+    return std::move(ctx.result);
+}
+
+std::string tLoweringDump(const TProgram& program,
+                          const TLoweringResult& result) {
+    std::ostringstream out;
+    out << "package: "
+        << (program.packageName.empty() ? "(none)" : program.packageName)
+        << "\n";
+    out << "classes: " << result.classCount
+        << " structs: " << result.structs.size()
+        << " functions: " << result.functions.size() << " (defined methods "
+        << result.methodCount << ", external " << result.externalCount
+        << ")"
+        << " globals: " << result.globals.size()
+        << " string-literals: " << result.stringLiteralCount
+        << " code-blocks: " << result.codeBlockCount
+        << " events: " << result.events.size()
+        << " layouts: " << result.layouts.size()
+        << " bindings: " << result.bindings.size()
+        << " notes: " << result.notes.size() << "\n";
+    for (const auto& cls : program.classes) {
+        out << "class " << cls.name;
+        if (cls.hasBase) out << " : " << renderTypeName(cls.base);
+        out << " (" << cls.members.size() << " members)\n";
+    }
+    for (const auto& fn : result.functions)
+        out << "function " << fn.name
+            << (fn.sourceName.empty() ? "" : "  ; " + fn.sourceName)
+            << (fn.external ? "  [external]" : "") << "\n";
+    for (const auto& global : result.globals)
+        out << "global " << global.name
+            << (global.sourceName.empty() ? "" : "  ; " + global.sourceName)
+            << (global.isString ? "  [string]" : "") << "\n";
+    for (const auto& event : result.events)
+        out << "event-signature " << event.ownerClass << "." << event.name
+            << "\n";
+    for (const auto& layout : result.layouts)
+        out << "layout " << layout.ownerClass << "." << layout.variable
+            << " " << (layout.isParentProp ? "$" : "") << layout.property
+            << "=" << layout.valueText
+            << (layout.hasIntValue
+                    ? " (int " + std::to_string(layout.intValue) + ")"
+                    : "")
+            << "\n";
+    for (const auto& binding : result.bindings)
+        out << "binding " << binding.kind << " " << binding.owner
+            << (binding.name.empty() ? "" : "." + binding.name) << " = "
+            << binding.value << "\n";
+    for (const auto& note : result.notes) out << "note " << note << "\n";
+    return out.str();
+}
+
+} // namespace aster

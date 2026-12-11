@@ -189,7 +189,7 @@ void cnLoadDiagnosticLines(const std::string& path) {
     // could show a stale caret echo in the (error-only) diagnostic; the
     // message text itself is unaffected.
     struct DiagCacheEntry { uint64_t size = 0; std::filesystem::file_time_type mtime{}; std::vector<std::string> lines; };
-    std::map<std::string, DiagCacheEntry> diagCache;
+    static std::map<std::string, DiagCacheEntry> diagCache;  // P3: was a local; g_diagLinesPtr dangled after return (UAF on error rendering)
     std::error_code diagEc;
     const uint64_t diagSize = std::filesystem::file_size(path, diagEc);
     const auto diagMtime = std::filesystem::last_write_time(path, diagEc);
