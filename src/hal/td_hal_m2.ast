@@ -1,0 +1,364 @@
+// td_hal_m2.ast -- P5c M2 smoke (S4-HAL-8/9 (a), DESIGN 6.3).
+// Numbers are contract, verbatim: 256 items, out[i] = i*3 + 0x1000,
+// 1024 bytes, wait timeout 5000 ms. Pass is one line:
+//   TD-M2 PASS <target_id>          (device, via td_log)
+//   TD-M2-HOST PASS <target_id>     (host)
+// Failure is TD-M2 FAIL <step> <code> plus a query snapshot.
+// The compare loop recomputes i*3+0x1000 per item; it shares no
+// pattern-generation code with the write path.
+
+extern fn pthread_create(thread: ptr, attr: ptr, start: ptr, arg: ptr) : i32;
+extern fn pthread_detach(thread: i64) : i32;
+extern fn nanosleep(req: ptr, rem: ptr) : i32;
+
+let g_td_hal_m2_started: i32 = 0;
+
+fn td_hal_m2_now_ms() : i64 {
+    let now: i64[2] = 0;
+    clock_gettime(1, ptr(&now[0]));
+    return now[0] * 1000 + now[1] / 1000000;
+}
+fn td_hal_m2_sleep_ms(ms: i64) : void {
+    let req: i64[2] = 0;
+    req[0] = ms / 1000;
+    req[1] = (ms % 1000) * 1000000;
+    nanosleep(ptr(&req[0]), ptr(0));
+}
+
+fn td_hal_m2_log_pass(host: i32, target_id: ptr) : void {
+    let buf: u8[512] = 0;
+    let pos: i32 = 0;
+    if (host != 0) {
+        pos = td_log_buf_str(ptr(&buf[0]), pos, "TD-M2-HOST PASS ");
+    } else {
+        pos = td_log_buf_str(ptr(&buf[0]), pos, "TD-M2 PASS ");
+    }
+    pos = td_log_buf_str(ptr(&buf[0]), pos, target_id);
+    td_log_buf_flush(0, ptr(&buf[0]));
+}
+
+fn td_hal_m2_log_fail(host: i32, step: i32) : void {
+    let info: u8[128] = 0;
+    let have_info: i32 = td_hal_query_info(ptr(&info[0]));
+    let buf: u8[512] = 0;
+    let pos: i32 = 0;
+    if (host != 0) {
+        pos = td_log_buf_str(ptr(&buf[0]), pos, "TD-M2-HOST FAIL ");
+    } else {
+        pos = td_log_buf_str(ptr(&buf[0]), pos, "TD-M2 FAIL ");
+    }
+    pos = td_log_buf_int(ptr(&buf[0]), pos, step);
+    pos = td_log_buf_str(ptr(&buf[0]), pos, " ");
+    pos = td_log_buf_int(ptr(&buf[0]), pos, td_hal_last_error());
+    if (have_info != 0) {
+        pos = td_log_buf_str(ptr(&buf[0]), pos, " flags=");
+        pos = td_log_buf_int(ptr(&buf[0]), pos,
+                             td_hal_load_i32(td_hal_at(ptr(&info[0]), 52)));
+        pos = td_log_buf_str(ptr(&buf[0]), pos, " submitted=");
+        pos = td_log_buf_int(ptr(&buf[0]), pos,
+                             i32(load_i64(td_hal_at(ptr(&info[0]), 56))));
+        pos = td_log_buf_str(ptr(&buf[0]), pos, " presented=");
+        pos = td_log_buf_int(ptr(&buf[0]), pos,
+                             i32(load_i64(td_hal_at(ptr(&info[0]), 64))));
+        pos = td_log_buf_str(ptr(&buf[0]), pos, " alloc_bytes=");
+        pos = td_log_buf_int(ptr(&buf[0]), pos,
+                             i32(load_i64(td_hal_at(ptr(&info[0]), 72))));
+    }
+    td_log_buf_flush(1, ptr(&buf[0]));
+}
+
+// Device M2: all 8 HAL functions, DESIGN 6.3 steps 0..8. Runs on
+// the M2 thread (td_hal_m2_start); the carrier was already selected
+// and initialized by the bootstrap, so step 1 init is the
+// idempotent wrapper path. Step 7 retries fill/submit for up to
+// 5000 ms while the 安卓原生窗口 surface is not ready yet.
+fn td_hal_m2_run_device() : i32 {
+    if (td_hal_current_target == ptr(0)) {
+        g_td_hal_last_error = TD_HAL_E_UNSUPPORTED;
+        td_hal_m2_log_fail(0, 0);
+        return 0;
+    }
+    let target_id: ptr = load_ptr(td_hal_current_target);
+    // Step 0: probe.
+    if (td_hal_probe(target_id) == ptr(0)) {
+        td_hal_m2_log_fail(0, 0);
+        return 0;
+    }
+    // Step 1: init (idempotent when the bootstrap already did it).
+    let ctx: u8[64] = 0;
+    store_i64(ptr(&ctx[0]), i64(target_id));
+    if (td_hal_init(ptr(&ctx[0])) == 0) {
+        td_hal_m2_log_fail(0, 1);
+        return 0;
+    }
+    // Step 2: alloc two 1024-byte buffers.
+    let out: ptr = td_hal_alloc(1024, 0);
+    let host: ptr = td_hal_alloc(1024, 0);
+    if (out == ptr(0) || host == ptr(0)) {
+        td_hal_m2_log_fail(0, 2);
+        if (out != ptr(0)) { td_hal_free(out); }
+        if (host != ptr(0)) { td_hal_free(host); }
+        return 0;
+    }
+    // Step 3: write pattern via submit + wait.
+    let sem: i64[1] = 0;
+    let work: u8[64] = 0;
+    td_hal_store_i32(ptr(&work[0]), 1);
+    store_i64(td_hal_at(ptr(&work[0]), 8), i64(out));
+    store_i64(td_hal_at(ptr(&work[0]), 16), 256);
+    store_i64(td_hal_at(ptr(&work[0]), 24), 4096);
+    store_i64(td_hal_at(ptr(&work[0]), 32), i64(ptr(&sem[0])));
+    if (td_hal_submit(ptr(&work[0])) == 0) {
+        td_hal_m2_log_fail(0, 3);
+        td_hal_free(out);
+        td_hal_free(host);
+        return 0;
+    }
+    if (td_hal_wait_fence(ptr(&sem[0]), 1, 5000) == 0) {
+        td_hal_m2_log_fail(0, 3);
+        td_hal_free(out);
+        td_hal_free(host);
+        return 0;
+    }
+    // Step 4: copy readback.
+    if (td_hal_copy(host, out, 1024) == 0) {
+        td_hal_m2_log_fail(0, 4);
+        td_hal_free(out);
+        td_hal_free(host);
+        return 0;
+    }
+    // Step 5: wait_fence (already signalled; must not time out).
+    if (td_hal_wait_fence(ptr(&sem[0]), 1, 5000) == 0) {
+        td_hal_m2_log_fail(0, 5);
+        td_hal_free(out);
+        td_hal_free(host);
+        return 0;
+    }
+    // Step 6: 256/256 compare, expected value recomputed per item.
+    let i: i64 = 0;
+    let mismatch: i64 = 0 - 1;
+    while (i < 256) {
+        let got: i32 = td_hal_load_i32(td_hal_at(host, i * 4));
+        let expected: i32 = i32(i * 3 + 4096);
+        if (got != expected && mismatch < 0) { mismatch = i; }
+        i = i + 1;
+    }
+    if (mismatch >= 0) {
+        let buf: u8[512] = 0;
+        let pos: i32 = 0;
+        pos = td_log_buf_str(ptr(&buf[0]), pos, "TD-M2 mismatch index=");
+        pos = td_log_buf_int(ptr(&buf[0]), pos, i32(mismatch));
+        pos = td_log_buf_str(ptr(&buf[0]), pos, " got=");
+        pos = td_log_buf_int(ptr(&buf[0]), pos,
+                             td_hal_load_i32(td_hal_at(host, mismatch * 4)));
+        pos = td_log_buf_str(ptr(&buf[0]), pos, " expected=");
+        pos = td_log_buf_int(ptr(&buf[0]), pos,
+                             i32(mismatch * 3 + 4096));
+        td_log_buf_flush(1, ptr(&buf[0]));
+        g_td_hal_last_error = TD_HAL_E_IO;
+        td_hal_m2_log_fail(0, 6);
+        td_hal_free(out);
+        td_hal_free(host);
+        return 0;
+    }
+    // Step 7: fill_launch + submit one frame, wait for presentation.
+    // Retry inside the 5000 ms budget while the native window is
+    // not ready (E_NO_WINDOW) or a frame is still in flight.
+    let info_before: u8[128] = 0;
+    td_hal_query_info(ptr(&info_before[0]));
+    let presented_before: i64 =
+        load_i64(td_hal_at(ptr(&info_before[0]), 64));
+    let frame_sem: i64[1] = 0;
+    let prog: u8[64] = 0;
+    td_hal_store_i32(ptr(&prog[0]), 2);
+    store_i64(td_hal_at(ptr(&prog[0]), 32), i64(ptr(&frame_sem[0])));
+    let launch: u8[96] = 0;
+    let deadline: i64 = td_hal_m2_now_ms() + 5000;
+    let frame_ok: i32 = 0;
+    while (frame_ok == 0 && td_hal_m2_now_ms() < deadline) {
+        if (td_hal_fill_launch(ptr(&launch[0]), ptr(&prog[0])) != 0) {
+            if (td_hal_submit(ptr(&prog[0])) != 0) {
+                let remain: i64 = deadline - td_hal_m2_now_ms();
+                if (remain > 0 &&
+                    td_hal_wait_fence(ptr(&frame_sem[0]), 1,
+                                      i32(remain)) != 0) {
+                    frame_ok = 1;
+                }
+            }
+        }
+        if (frame_ok == 0) { td_hal_m2_sleep_ms(50); }
+    }
+    if (frame_ok == 0) {
+        td_hal_m2_log_fail(0, 7);
+        td_hal_free(out);
+        td_hal_free(host);
+        return 0;
+    }
+    let info_after: u8[128] = 0;
+    td_hal_query_info(ptr(&info_after[0]));
+    if (load_i64(td_hal_at(ptr(&info_after[0]), 64)) <=
+        presented_before) {
+        g_td_hal_last_error = TD_HAL_E_IO;
+        td_hal_m2_log_fail(0, 7);
+        td_hal_free(out);
+        td_hal_free(host);
+        return 0;
+    }
+    // Step 8: free, then query: identity matches, no leak.
+    td_hal_free(out);
+    td_hal_free(host);
+    let info: u8[128] = 0;
+    if (td_hal_query_info(ptr(&info[0])) == 0) {
+        td_hal_m2_log_fail(0, 8);
+        return 0;
+    }
+    if (load_ptr(ptr(&info[0])) != target_id ||
+        load_i64(td_hal_at(ptr(&info[0]), 72)) != 0) {
+        g_td_hal_last_error = TD_HAL_E_IO;
+        td_hal_m2_log_fail(0, 8);
+        return 0;
+    }
+    td_hal_m2_log_pass(0, target_id);
+    return 1;
+}
+
+fn td_hal_m2_thread(arg: ptr) : ptr {
+    td_hal_m2_run_device();
+    return ptr(0);
+}
+
+// Start device M2 on its own thread; returns immediately.
+fn td_hal_m2_start() : i32 {
+    td_hal_lock();
+    if (g_td_hal_m2_started != 0) {
+        td_hal_unlock();
+        return 1;
+    }
+    g_td_hal_m2_started = 1;
+    td_hal_unlock();
+    let thread: i64[1] = 0;
+    if (pthread_create(ptr(&thread[0]), ptr(0), td_hal_m2_thread,
+                       ptr(0)) != 0) {
+        td_hal_lock();
+        g_td_hal_m2_started = 0;
+        td_hal_unlock();
+        return td_hal_fail(TD_HAL_E_IO);
+    }
+    pthread_detach(thread[0]);
+    return 1;
+}
+
+// Host M2 for one target: probe all three targets, init with a
+// zeroed ctx must fail with the target's expected code, then
+// alloc/write/copy/wait/query, fill/submit before init must fail
+// with the expected code, 256/256, alloc_bytes back to 0.
+fn td_hal_m2_run_host(target_id: ptr) : i32 {
+    if (td_hal_probe("android-native-aarch64") == ptr(0) ||
+        td_hal_probe("android-activity-aarch64") == ptr(0) ||
+        td_hal_probe("linux-elf-aarch64") == ptr(0)) {
+        td_hal_m2_log_fail(1, 0);
+        return 0;
+    }
+    if (td_hal_probe("no-such-target") != ptr(0) ||
+        td_hal_last_error() != TD_HAL_E_UNSUPPORTED) {
+        g_td_hal_last_error = TD_HAL_E_IO;
+        td_hal_m2_log_fail(1, 0);
+        return 0;
+    }
+    if (td_hal_select_target(target_id) == 0) {
+        td_hal_m2_log_fail(1, 0);
+        return 0;
+    }
+    let is_linux: i32 = 0;
+    if (strcmp(target_id, "linux-elf-aarch64") == 0) { is_linux = 1; }
+    let is_native: i32 = 0;
+    if (strcmp(target_id, "android-native-aarch64") == 0) {
+        is_native = 1;
+    }
+    // init with a zeroed ctx: expected failure, fail-closed.
+    let ctx: u8[64] = 0;
+    store_i64(ptr(&ctx[0]), i64(target_id));
+    let expected_init: i32 = TD_HAL_E_NO_JVM;
+    if (is_linux != 0) { expected_init = TD_HAL_E_NOTIMPL; }
+    if (td_hal_init(ptr(&ctx[0])) != 0 ||
+        td_hal_last_error() != expected_init) {
+        td_hal_m2_log_fail(1, 1);
+        return 0;
+    }
+    // alloc/write/copy/wait/query (host write body, DESIGN 6.4).
+    let out: ptr = td_hal_alloc(1024, 1);
+    let host: ptr = td_hal_alloc(1024, 0);
+    if (out == ptr(0) || host == ptr(0)) {
+        td_hal_m2_log_fail(1, 2);
+        if (out != ptr(0)) { td_hal_free(out); }
+        if (host != ptr(0)) { td_hal_free(host); }
+        return 0;
+    }
+    let i: i64 = 0;
+    while (i < 256) {
+        td_hal_store_i32(td_hal_at(out, i * 4), i32(i * 3 + 4096));
+        i = i + 1;
+    }
+    if (td_hal_copy(host, out, 1024) == 0) {
+        td_hal_m2_log_fail(1, 4);
+        td_hal_free(out);
+        td_hal_free(host);
+        return 0;
+    }
+    let sem: i64[1] = 0;
+    sem[0] = 1;
+    if (td_hal_wait_fence(ptr(&sem[0]), 1, 5000) == 0) {
+        td_hal_m2_log_fail(1, 5);
+        td_hal_free(out);
+        td_hal_free(host);
+        return 0;
+    }
+    // fill/submit a frame before init: expected failure code.
+    let expected_frame: i32 = TD_HAL_E_NO_JVM;
+    if (is_linux != 0) { expected_frame = TD_HAL_E_NOTIMPL; }
+    if (is_native != 0) { expected_frame = TD_HAL_E_NO_WINDOW; }
+    let prog: u8[64] = 0;
+    td_hal_store_i32(ptr(&prog[0]), 2);
+    let launch: u8[96] = 0;
+    if (td_hal_fill_launch(ptr(&launch[0]), ptr(&prog[0])) != 0 ||
+        td_hal_last_error() != expected_frame) {
+        td_hal_m2_log_fail(1, 7);
+        td_hal_free(out);
+        td_hal_free(host);
+        return 0;
+    }
+    if (td_hal_submit(ptr(&prog[0])) != 0 ||
+        td_hal_last_error() != expected_frame) {
+        td_hal_m2_log_fail(1, 7);
+        td_hal_free(out);
+        td_hal_free(host);
+        return 0;
+    }
+    // 256/256, expected recomputed per item.
+    i = 0;
+    let mismatch: i64 = 0 - 1;
+    while (i < 256) {
+        if (td_hal_load_i32(td_hal_at(host, i * 4)) !=
+            i32(i * 3 + 4096) && mismatch < 0) {
+            mismatch = i;
+        }
+        i = i + 1;
+    }
+    if (mismatch >= 0) {
+        g_td_hal_last_error = TD_HAL_E_IO;
+        td_hal_m2_log_fail(1, 6);
+        td_hal_free(out);
+        td_hal_free(host);
+        return 0;
+    }
+    td_hal_free(out);
+    td_hal_free(host);
+    let info: u8[128] = 0;
+    if (td_hal_query_info(ptr(&info[0])) == 0 ||
+        load_i64(td_hal_at(ptr(&info[0]), 72)) != 0) {
+        td_hal_m2_log_fail(1, 8);
+        return 0;
+    }
+    td_hal_m2_log_pass(1, target_id);
+    return 1;
+}

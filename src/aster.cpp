@@ -871,7 +871,7 @@ static int buildSoFromSource(const std::string& src, const std::string& output,
     int64_t initOffset=-1;auto initIt=L.functions.find(kInitSymbol);if(initIt!=L.functions.end())initOffset=(int64_t)initIt->second.first;
     // Split the still-undefined references into functions (PLT) and objects (GOT).
     SoDynSpec spec;spec.soname=soname;spec.needed=needed;spec.exports=exports;spec.globals=L.globals;
-    spec.data=L.data;spec.rodata=L.rodata;spec.bssSize=L.bssSize;spec.initOffset=initOffset;
+    spec.data=L.data;spec.dataRelocs=L.dataRelocs;spec.rodata=L.rodata;spec.bssSize=L.bssSize;spec.initOffset=initOffset;
     spec.rodataAlign=L.rodataAlign;
     // v0.23.52-dev: the thread-local block, handed to the writer the same way a
     // link-so does — .tdata bytes plus the size of the .tbss tail behind them.
@@ -928,6 +928,11 @@ static int buildSoFromSource(const std::string& src, const std::string& output,
     EhFrameBlob ef;
     if(debugLine)ef=encodeEhFrame(L,funcs);
     spec.ehFrame=ef.bytes;spec.ehFramePatches=ef.patches;spec.ehFrameFdes=ehFrameFdeList(ef);
+    // P5c: a data-relocation target not defined here is an object import.
+    for(const auto& r:L.dataRelocs){
+        if(defFuncs.count(r.symbol)||defObjs.count(r.symbol))continue;
+        if(ioSeen.insert(r.symbol).second)spec.importObjects.push_back(r.symbol);
+    }
     {
         std::set<std::string> have(spec.needed.begin(), spec.needed.end());
         auto addNeeded=[&](const std::string& lib){ if(have.insert(lib).second) spec.needed.push_back(lib); };
@@ -945,7 +950,7 @@ static int buildSoFromSource(const std::string& src, const std::string& output,
                           ef.bytes,ef.patches,ehFrameFdeList(ef),
                           // v0.23.52-dev: the thread-local block, same as the
                           // dynamic writer gets.
-                          L.tls,L.tbssSize,pageSize,L.tlsAlign);
+                          L.tls,L.tbssSize,pageSize,L.tlsAlign,L.dataRelocs);
         std::cout<<"Aster v"<<kVersion<<": emitted AArch64 ELF64 ET_DYN shared object ("<<L.ins.size()<<" instructions, "<<exports.size()<<" exported functions, "<<L.globals.size()<<" globals, "<<L.data.size()<<" data bytes, "<<L.bssSize<<" bss bytes): "<<output<<"\n";
     }
     return 0;
@@ -10397,14 +10402,25 @@ static std::string p5RuntimeDir(const std::string& cliDir,
     return "";
 }
 static std::string p5AmalgamateRuntime(const std::string& dir){
-    std::vector<std::string> names={"td_runtime_common.ast"};
+    // Runtime common+r1..r8, then the P5c HAL module (src/hal,
+    // sibling of src/runtime) in the same single-source merge:
+    // common, the three drivers, M2. The HAL tables are address-
+    // valued aggregate globals, so they land in the .so as .data
+    // bytes + RELATIVE relocations (see src/hal/README.md).
+    std::vector<std::pair<std::string,std::string>> files;
+    files.push_back({dir,"td_runtime_common.ast"});
     for(int i=1;i<=8;++i)
-        names.push_back("td_runtime_r"+std::to_string(i)+".ast");
+        files.push_back({dir,"td_runtime_r"+std::to_string(i)+".ast"});
+    for(const char* name:{"td_hal_common.ast",
+                          "td_hal_android_native.ast",
+                          "td_hal_android_activity.ast",
+                          "td_hal_linux_elf.ast","td_hal_m2.ast"})
+        files.push_back({dir+"/../hal",name});
     std::vector<std::string> sources;
-    for(const auto& name:names){
-        std::ifstream in(dir+"/"+name);
-        if(!in)throw Error("build-t-apk: cannot read runtime source "+
-                           dir+"/"+name);
+    for(const auto& file:files){
+        std::ifstream in(file.first+"/"+file.second);
+        if(!in)throw Error("build-t-apk: cannot read runtime/HAL source "+
+                           file.first+"/"+file.second);
         sources.push_back(std::string(
             std::istreambuf_iterator<char>(in),
             std::istreambuf_iterator<char>()));
@@ -10618,7 +10634,8 @@ static int runBuildTApk(int argc,char**argv){
         if(fn.external&&(fn.sourceName=="显示问候"||fn.sourceName=="内容"||
                          fn.sourceName=="宽度"||fn.sourceName=="高度"||
                          fn.sourceName=="根布局"||
-                         fn.name=="__aster_cn_t_layout_set_root")){
+                         fn.name=="__aster_cn_t_layout_set_root"||
+                         fn.sourceName=="运行平台自检")){
             primitives.push_back({fn.name,fn.sourceName,fn.paramTypes,fn.retType});
             continue;
         }
@@ -10660,6 +10677,8 @@ let g_p4_args: u8[64] = 0;
 let g_p4_width: i64 = -1;
 let g_p4_height: i64 = -2;
 let g_p4_shown: i32 = 0;
+let g_p4_hal_ok: i32 = 0;
+let g_p4_hal_ctx: u8[64] = 0;
 fn p4_log(msg: ptr) : void { let r: i32 = __android_log_print(4, "AsterP4", msg); }
 fn p4_fn(env: ptr, off: i32) : ptr { let t: ptr = load_ptr(env); return load_ptr(t + off); }
 fn p4_check(env: ptr) : i32 {
@@ -10759,8 +10778,17 @@ fn p4_show_text(text: ptr) : void {
         bootstrap+=") : "+p4TyAstName(prim.ret)+" {\n";
         if(prim.sourceName=="显示问候"&&!prim.params.empty())
             bootstrap+="    let slot: ptr<ptr> = &a0;\n    let text: ptr = load_ptr(slot);\n    p4_show_text(text);\n";
+        if(prim.sourceName=="运行平台自检"){
+            // P5c M2: starts the device self-check thread and
+            // returns at once. Needs the runtime+HAL; fail-closed
+            // under --no-runtime instead of a link surprise.
+            if(!useRuntime)
+                throw Error("build-t-apk: 运行平台自检 needs the .ast "
+                            "runtime+HAL (drop --no-runtime)");
+            bootstrap+="    let started: i32 = td_hal_m2_start();\n";
+        }
         if(prim.ret.k!=Ty::Void)bootstrap+="    return 0;\n";
-        else if(prim.sourceName!="显示问候")bootstrap+="    let captured: i32 = 0;\n";
+        else if(prim.sourceName!="显示问候"&&prim.sourceName!="运行平台自检")bootstrap+="    let captured: i32 = 0;\n";
         bootstrap+="}\n";
         renames.push_back({name,prim.symbol});
     }
@@ -10777,15 +10805,60 @@ fn p4_show_text(text: ptr) : void {
     }
     bootstrap+="}\n";
     if(useRuntime){
+        // P5c: carrier entry goes through the HAL wrappers only.
+        // 安卓原生窗口 selects android-native-aarch64 here (its init
+        // claims td_input_init + td_activity_init(env, clazz)); the
+        // DEX nativeOnActivityCreate then only runs the app event,
+        // never a second td_activity_init. 安卓窗口 selects
+        // android-activity-aarch64 in nativeOnActivityCreate below.
         bootstrap+=R"AST(
+fn p4_hal_fail_log(code: i32) : void {
+    let buf: u8[32] = 0;
+    let msg: ptr = "TD-HAL INIT FAIL ";
+    let i: i32 = 0;
+    while (load_u8(msg + i) != 0) { store_u8(buf + i, load_u8(msg + i)); i = i + 1; }
+    store_u8(buf + i, 48 + code);
+    store_u8(buf + i + 1, 0);
+    p4_log(buf);
+}
+fn p4_hal_init(target: ptr, carrier_name: ptr, env: ptr, activity: ptr, native_activity: ptr) : i32 {
+    if (td_hal_select_target(target) == 0) {
+        p4_hal_fail_log(td_hal_last_error());
+        return 0;
+    }
+    let ctx: ptr = g_p4_hal_ctx;
+    let i: i32 = 0;
+    while (i < 64) { store_u8(ctx + i, 0); i = i + 1; }
+    store_i64(ctx + 0, i64(target));
+    store_i64(ctx + 8, i64(carrier_name));
+    store_i64(ctx + 16, i64(env));
+    store_i64(ctx + 24, i64(activity));
+    store_i64(ctx + 32, i64(native_activity));
+    if (td_hal_init(ctx) == 0) {
+        p4_hal_fail_log(td_hal_last_error());
+        return 0;
+    }
+    g_p4_hal_ok = 1;
+    return 1;
+}
+)AST";
+        if(carrier=="native"){
+            bootstrap+=R"AST(
 fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     g_p4_vm = load_ptr(activity + 8);
     g_p4_env = load_ptr(activity + 16);
     g_p4_activity = load_ptr(activity + 24);
-    td_input_init(activity);
+    let ok: i32 = p4_hal_init("android-native-aarch64", "native", g_p4_env, g_p4_activity, activity);
     p4_log("p4 ANativeActivity_onCreate （安卓原生窗口）");
 }
 )AST";
+        }else{
+            bootstrap+=R"AST(
+fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
+    p4_log("p4 ANativeActivity_onCreate unexpected on 安卓窗口 carrier");
+}
+)AST";
+        }
     }else{
     bootstrap+=R"AST(
 fn p4_native_start(activity: ptr) : void { p4_log("p4 onStart"); }
@@ -10820,10 +10893,22 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         // Symbol-lookup fallbacks forwarding to the runtime; when
         // td_activity_init's RegisterNatives probe hits, ART binds
         // the runtime functions directly and these are not called.
-        jniFn("nativeOnActivityCreate","env: ptr, clazz: ptr, activity: ptr","void",
-              "    g_p4_env = env;\n    g_p4_activity = activity;\n"
-              "    let rc: i32 = td_activity_init(env, activity);\n"
-              "    p4_log(\"p4 nativeOnActivityCreate\");\n    p4_on_create();\n");
+        if(carrier=="native"){
+            // HAL native init already claimed td_input_init +
+            // td_activity_init in ANativeActivity_onCreate; do not
+            // init twice. On HAL failure the app event must not run.
+            jniFn("nativeOnActivityCreate","env: ptr, clazz: ptr, activity: ptr","void",
+                  "    g_p4_env = env;\n    g_p4_activity = activity;\n"
+                  "    p4_log(\"p4 nativeOnActivityCreate\");\n"
+                  "    if (g_p4_hal_ok != 0) { p4_on_create(); }\n");
+        }else{
+            jniFn("nativeOnActivityCreate","env: ptr, clazz: ptr, activity: ptr","void",
+                  "    g_p4_env = env;\n    g_p4_activity = activity;\n"
+                  "    let z: ptr = 0;\n"
+                  "    let ok: i32 = p4_hal_init(\"android-activity-aarch64\", \"activity\", env, activity, z);\n"
+                  "    p4_log(\"p4 nativeOnActivityCreate\");\n"
+                  "    if (ok != 0) { p4_on_create(); }\n");
+        }
         jniFn("nativeOnStart","env: ptr, clazz: ptr, handle: i64","void",
               "    p4_log(\"p4 nativeOnStart\");\n");
         jniFn("nativeOnDestroy","env: ptr, clazz: ptr, activity: ptr","void",
@@ -10843,6 +10928,10 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
               "    td_on_task_event(env, clazz, handle, kind, task);\n");
         jniFn("nativeOnBroadcast","env: ptr, clazz: ptr, handle: i64, action: ptr, intent: ptr","void",
               "    td_on_broadcast(env, clazz, handle, action, intent);\n");
+        jniFn("nativeOnUiResume","env: ptr, clazz: ptr","void",
+              "    td_on_ui_resume();\n");
+        jniFn("nativeOnFrame","env: ptr, clazz: ptr, frame_time: i64","void",
+              "    td_hal_on_frame_presented(frame_time);\n");
     }else{
         jniFn("nativeOnActivityCreate","env: ptr, clazz: ptr, activity: ptr","void",
               "    g_p4_env = env;\n    g_p4_activity = activity;\n"
@@ -10863,6 +10952,10 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
               "    p4_log(\"p4 task event\");\n");
         jniFn("nativeOnBroadcast","env: ptr, clazz: ptr, handle: i64, context: ptr, intent: ptr","void",
               "    p4_log(\"p4 broadcast\");\n");
+        jniFn("nativeOnUiResume","env: ptr, clazz: ptr","void",
+              "    p4_log(\"p4 ui resume (no runtime)\");\n");
+        jniFn("nativeOnFrame","env: ptr, clazz: ptr, frame_time: i64","void",
+              "    p4_log(\"p4 frame (no runtime)\");\n");
     }
 
     // The classic Parser resets the process-global type tables; the
@@ -10890,8 +10983,12 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                      ": ptr = 0;\n";
         }
         prelude+=
-            "extern fn td_input_init(activity: ptr) : void;\n"
-            "extern fn td_activity_init(env: ptr, activity: ptr) : i32;\n"
+            "extern fn td_hal_select_target(target: ptr) : i32;\n"
+            "extern fn td_hal_init(ctx: ptr) : i32;\n"
+            "extern fn td_hal_last_error() : i32;\n"
+            "extern fn td_hal_m2_start() : i32;\n"
+            "extern fn td_hal_on_frame_presented(frame_time: i64) : void;\n"
+            "extern fn td_on_ui_resume() : void;\n"
             "extern fn td_activity_destroy(env: ptr, clazz: ptr, activity: ptr) : void;\n"
             "extern fn td_on_touch_event(env: ptr, clazz: ptr, handle: i64, event: ptr) : u8;\n"
             "extern fn td_on_key_event(env: ptr, clazz: ptr, handle: i64, event: ptr) : u8;\n"

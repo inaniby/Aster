@@ -194,9 +194,31 @@ static void checkCarrier(bool nativeWindow) {
         {"nativeOnKeyEvent", "(JLandroid/view/KeyEvent;)Z"},
         {"nativeOnPermissionResult", "(JI[Ljava/lang/String;[I)V"},
         {"nativeOnActivityResult", "(JIILandroid/content/Intent;)V"},
+        {"run", "()V"},
+        {"doFrame", "(J)V"},
         {"nativeOnTaskEvent", "(JIJ)V"},
+        {"nativeOnUiResume", "()V"},
+        {"nativeOnFrame", "(J)V"},
     };
-    CHECK(activity.methods.size() == 16, "activity method count");
+    CHECK(activity.methods.size() == 20, "activity method count");
+    // P5c HAL: Runnable (Handler.post wake-up) + Choreographer
+    // frame callback (安卓窗口 presentation), in that order.
+    CHECK(activity.interfaces.size() == 2 &&
+              activity.interfaces[0] == "java/lang/Runnable" &&
+              activity.interfaces[1] ==
+                  "android/view/Choreographer$FrameCallback",
+          "activity interfaces");
+    const DexMethod* run = findMethod(activity, "run", "()V");
+    CHECK(run && fixupNames(*run) ==
+                     std::vector<std::string>({"nativeOnUiResume"}),
+          "run forwards to nativeOnUiResume");
+    const DexMethod* doFrame = findMethod(activity, "doFrame", "(J)V");
+    CHECK(doFrame && fixupNames(*doFrame) ==
+                         std::vector<std::string>({"nativeOnFrame"}),
+          "doFrame forwards to nativeOnFrame");
+    CHECK(doFrame && doFrame->registersSize == 3 &&
+              doFrame->insSize == 3 && doFrame->outsSize == 2,
+          "doFrame registers");
     for (const Expected& e : expected)
         CHECK(findMethod(activity, e.name, e.descriptor) != nullptr,
               e.name);

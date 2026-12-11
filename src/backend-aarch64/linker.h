@@ -55,6 +55,11 @@ struct ObjectLayout {
     std::map<std::string,uint32_t> frameBytes;
     std::map<std::string,uint8_t> frameWords;   // 1 or 2 instructions for SUB/ADD
     std::vector<uint8_t> data;
+    // P5c: address-valued .data fields (offset is into `data`); the
+    // writer emits one RELATIVE (defined) / ABS64 (import) dynamic
+    // relocation per entry and writes the link-time address into the
+    // file bytes for defined symbols.
+    std::vector<DataReloc> dataRelocs;
     std::vector<uint8_t> rodata;
     // v0.23.71-dev: the alignment declared for this object's .rodata, the
     // maximum of every @embed request in it. 1 keeps every pre-existing
@@ -131,6 +136,8 @@ struct SoDynSpec {
     std::vector<std::string> importObjects;        // undefined objects, addressed through .got
     std::vector<std::string> funcAddrRefs;         // defined functions referenced by address (callback tables)
     std::vector<uint8_t> data;
+    // P5c: address-valued .data fields (offset is into `data`).
+    std::vector<DataReloc> dataRelocs;
     std::vector<uint8_t> rodata;
     // v0.23.71-dev: the alignment declared for .rodata, carried from the
     // source object (build-so) or from the merged inputs (link-so).
@@ -242,7 +249,10 @@ void writeSharedObject(const std::string& path,std::vector<uint8_t>& text,
                        // v0.23.79-dev (D-05): the SysV writer used to hardcode
                        // kTlsBlockAlign everywhere; it now receives the block's
                        // real alignment, exactly as the Dyn writer does.
-                       uint64_t tlsAlign=kTlsBlockAlign);
+                       uint64_t tlsAlign=kTlsBlockAlign,
+                       // P5c: address-valued .data fields (defined symbols
+                       // only on this path; it has no imports).
+                       const std::vector<DataReloc>& dataRelocs={});
 
 void writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
                           const std::vector<LinkPending>& pendingIn,const SoDynSpec& spec,
