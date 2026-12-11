@@ -2876,7 +2876,9 @@ std::vector<uint8_t> loadIconBytes(const std::string& path, const std::string& w
 // .symtab and its .strtab from a shared object already on disk. The loader
 // never reads them (.dynsym is the table it binds), so a packaged library
 // ships without them; the result stays a valid ELF for every other reader
-// because only non-alloc sections past the last PT_LOAD move. The shape is
+// because only non-alloc sections past the last PT_LOAD move, and the
+// section header table is re-aligned to 8 after compaction (bionic
+// rejects an unaligned shdr table). The shape is
 // checked, not assumed: anything that does not look like the compiler's own
 // layout (a kept section linking at a removed index, an alloc section past
 // the removed bytes, a .symtab that is not SHT_SYMTAB) leaves the bytes
@@ -2956,11 +2958,30 @@ static uint64_t stripElfSymtab(std::vector<uint8_t>& elf){
     nh.shnum=(uint16_t)kept.size();
     if(h.shstrndx>=(uint32_t)symIdx&&h.shstrndx!=(uint32_t)symIdx)nh.shstrndx=h.shstrndx-1;
     if(h.shstrndx>=(uint32_t)strIdx&&h.shstrndx!=(uint32_t)strIdx)nh.shstrndx--;
-    if(nh.shoff+uint64_t(kept.size())*sizeof(Shdr)>out.size())return 0;
+    const uint64_t keptShBytes=uint64_t(kept.size())*sizeof(Shdr);
+    if(nh.shoff+keptShBytes>out.size())return 0;
+    // Compaction shifts the section header table by the removed byte
+    // count, which is not a multiple of 8 in general. The linker wrote
+    // e_shoff 8-aligned and bionic's loader rejects an unaligned shdr
+    // table outright ("invalid shdr offset/size", seen on SDK 36), so
+    // re-align: insert zero padding just before the table and shift
+    // any kept section content that sits after it. A kept section
+    // overlapping the table is not a layout this function understands;
+    // leave the bytes untouched then.
+    const uint64_t shPad=(8-(nh.shoff%8))%8;
+    if(shPad>0){
+        for(const auto& sh:kept){
+            if(sh.type==8||sh.size==0)continue;
+            if(sh.offset<nh.shoff+keptShBytes&&sh.offset+sh.size>nh.shoff)return 0;
+        }
+        out.insert(out.begin()+(std::ptrdiff_t)nh.shoff,(size_t)shPad,0);
+        for(auto& sh:kept)if(sh.offset>=nh.shoff+keptShBytes)sh.offset+=shPad;
+        nh.shoff+=shPad;
+    }
     std::memcpy(out.data(),&nh,sizeof nh);
     std::memcpy(out.data()+nh.shoff,kept.data(),kept.size()*sizeof(Shdr));
     elf.swap(out);
-    return removedTotal;
+    return removedTotal-shPad;
 }
 
 // ---------------------------------------------------------------- buildApk : assemble + sign the whole APK

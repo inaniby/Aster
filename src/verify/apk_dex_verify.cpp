@@ -1839,6 +1839,25 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
     ck.check(name + " type/machine", type == 3 && machine == 183,
              "e_type=" + num(type) + " (3=ET_DYN) e_machine=" +
                  num(machine) + " (183=AArch64)");
+    // Section header table: bionic's loader rejects an unaligned shdr
+    // table ("invalid shdr offset/size", SDK 36 device failure), so
+    // e_shoff must be 8-aligned when a table is present, with the
+    // whole table inside the file. No table (e_shoff=0) is fine.
+    uint64_t shOff = b.u64(40);
+    uint16_t shEntSize = b.u16(58);
+    uint16_t shNum = b.u16(60);
+    bool shOk = shOff == 0 ||
+                (shOff % 8 == 0 && shEntSize == 64 &&
+                 shOff <= b.n &&
+                 uint64_t(shNum) * shEntSize <= b.n - shOff);
+    ck.check(name + " section headers", shOk,
+             shOff == 0
+                 ? "no section header table (e_shoff=0)"
+                 : "e_shoff=" + num(shOff) + " e_shentsize=" +
+                       num(shEntSize) + " e_shnum=" + num(shNum) +
+                       (shOff % 8 != 0
+                            ? " shdr table not 8-aligned"
+                            : " shdr table 8-aligned, in file"));
     uint64_t phOff = b.u64(32);
     uint16_t phEntSize = b.u16(54);
     uint16_t phNum = b.u16(56);
