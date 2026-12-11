@@ -21,10 +21,28 @@ struct Report {
     std::vector<std::string> permissions;
 };
 
+// P5c HAL expectation. Both fields empty (the default) means: check
+// HAL structure in any .so that exports td_hal_targets, and skip
+// (PASS) .so files without it. Setting either field forces HAL: a
+// .so without td_hal_targets then FAILs by name. targetId, when
+// non-empty, must name one of the contract targets
+// (android-native-aarch64 / android-activity-aarch64 /
+// linux-elf-aarch64) and that descriptor must be present.
+// manifestPath, when non-empty, names a targets/<target>.mk style
+// key=value file (target=/carrier=/driver=/m2=) whose contents must
+// agree with the descriptors in the .so.
+struct HalExpect {
+    std::string targetId;
+    std::string manifestPath;
+};
+
 // Verify one APK file. expectedCarrierClass, when non-empty, must be
 // the only class defined across all DEX files (greeting criterion).
 Report verifyApk(const std::string& path,
                  const std::string& expectedCarrierClass = "");
+Report verifyApk(const std::string& path,
+                 const std::string& expectedCarrierClass,
+                 const HalExpect& halExpect);
 
 // Verify raw DEX bytes (header, tables, class defs, code items).
 Report verifyDexBytes(const std::vector<uint8_t>& bytes,
