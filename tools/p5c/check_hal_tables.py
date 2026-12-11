@@ -10,10 +10,12 @@
 #     flags, name/arch strings, ops pointer) + a NULL terminator
 #     with no relocations;
 #   * the wrapper symbols exist.
-# Mutation self-test (--mutate <so> <out>): zero one ops slot's
-# file bytes in a copy; checking the copy must FAIL naming the
-# slot. This is the cooperation hook for the verifier worker's
-# mutation evidence; the full verifier lives in src/verify.
+# Mutation self-test (--mutate <so> <out>): remove one ops slot
+# in a copy (zero its RELATIVE addend and file bytes; zeroing the
+# file bytes alone would not be a semantic mutation, since the
+# loader recomputes the slot from the addend); checking the copy
+# must FAIL naming the slot, and so must the independent verifier
+# in src/verify on an APK carrying the mutated .so.
 import struct
 import sys
 
@@ -208,15 +210,32 @@ def check(path):
 
 def main(argv):
     if len(argv) == 4 and argv[1] == "--mutate":
-        # Zero the submit slot file bytes of the native table.
+        # Remove the submit slot of the native table: zero the
+        # RELATIVE addend that fills it and the file bytes.
         data = bytearray(open(argv[2], "rb").read())
         elf = Elf(bytes(data))
         table = elf.symbols["td_hal_ops_table_android_native"]
-        off = elf.file_off(table["value"] + 4 * 8)
+        slot = table["value"] + 4 * 8
+        off = elf.file_off(slot)
         data[off:off + 8] = b"\0" * 8
+        found = False
+        for sec in elf.sections:
+            if sec["sname"] != ".rela.dyn":
+                continue
+            for i in range(sec["size"] // sec["entsize"]):
+                roff = sec["offset"] + i * sec["entsize"]
+                r_offset, r_info, r_addend = \
+                    struct.unpack_from("<QQq", data, roff)
+                if r_offset == slot:
+                    struct.pack_into("<q", data, roff + 16, 0)
+                    found = True
+        if not found:
+            print("mutate: no relocation for submit slot",
+                  file=sys.stderr)
+            return 1
         open(argv[3], "wb").write(data)
         print(f"mutated copy written: {argv[3]} "
-              "(td_hal_ops_table_android_native.submit zeroed)")
+              "(td_hal_ops_table_android_native.submit removed)")
         return 0
     if len(argv) != 2:
         print(__doc__)

@@ -160,6 +160,10 @@ packaged `.so`. Carrier entry goes through the HAL wrappers; the
 (`TD-M2 PASS <target_id>`). See `src/hal/README.md` for the ABI,
 claim table and deviations, `examples/hal-m2/` for the M2 app, and
 `tools/check-p5c.sh` for the host check (device M2 is the gate).
+`verify-t-apk --hal-target <target-id> --hal-manifest targets/<target>.mk`
+makes the independent verifier also check the HAL ops tables,
+descriptor table and manifest consistency in the packaged `.so`
+(`tools/check-p5c-verify.sh` covers it with fixtures and mutations).
 
 ## Documentation
 

@@ -155,23 +155,40 @@ pass "M2-host PASS x3 targets + semantics edges"
 
 echo "== M2 + greeting dual-carrier APKs =="
 for carrier in activity native; do
+    if [ "$carrier" = activity ]; then
+        hal_target=android-activity-aarch64
+    else
+        hal_target=android-native-aarch64
+    fi
     "$ASTER" build-t-apk --carrier "$carrier" \
         --package com.example.halm2 --label 平台自检 --so-name halm2 \
         examples/hal-m2/main.t -o "$WORK/hal-m2-$carrier.apk" \
         >/dev/null || fail "hal-m2 $carrier build"
-    "$ASTER" verify-t-apk "$WORK/hal-m2-$carrier.apk" \
+    "$ASTER" verify-t-apk --hal-target "$hal_target" \
+        --hal-manifest "targets/$hal_target.mk" \
+        "$WORK/hal-m2-$carrier.apk" \
         > "$WORK/verify-$carrier.out" \
         || { cat "$WORK/verify-$carrier.out" >&2;
              fail "hal-m2 $carrier verify"; }
     grep -qi "PASS" "$WORK/verify-$carrier.out" \
         || { cat "$WORK/verify-$carrier.out" >&2;
              fail "hal-m2 $carrier verify no PASS"; }
+    if grep -q "^FAIL .* hal " "$WORK/verify-$carrier.out"; then
+        cat "$WORK/verify-$carrier.out" >&2
+        fail "hal-m2 $carrier verify HAL FAIL line"
+    fi
+    hal_pass=$(grep -c "^PASS .* hal " "$WORK/verify-$carrier.out" || true)
+    echo "hal-m2-$carrier verifier HAL PASS lines: $hal_pass"
+    [ "$hal_pass" -ge 30 ] \
+        || fail "hal-m2 $carrier verifier HAL lines too few: $hal_pass"
     echo "hal-m2-$carrier.apk $(sha256sum "$WORK/hal-m2-$carrier.apk" | cut -d' ' -f1) $(wc -c < "$WORK/hal-m2-$carrier.apk") bytes"
     "$ASTER" build-t-apk --carrier "$carrier" \
         --package com.example.greeting --label 问候 --so-name greeting \
         examples/t-greeting/main.t -o "$WORK/greeting-$carrier.apk" \
         >/dev/null || fail "greeting $carrier build"
-    "$ASTER" verify-t-apk "$WORK/greeting-$carrier.apk" >/dev/null \
+    "$ASTER" verify-t-apk --hal-target "$hal_target" \
+        --hal-manifest "targets/$hal_target.mk" \
+        "$WORK/greeting-$carrier.apk" >/dev/null \
         || fail "greeting $carrier verify"
     echo "greeting-$carrier.apk $(sha256sum "$WORK/greeting-$carrier.apk" | cut -d' ' -f1) $(wc -c < "$WORK/greeting-$carrier.apk") bytes"
 done

@@ -11123,14 +11123,17 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
 // P4 independent verification command: reads the final APK bytes with
 // src/verify (no shared tables with the emitter/packager).
 static int runVerifyTApk(int argc,char**argv){
-    std::string apk,expectCarrier;
+    std::string apk,expectCarrier,halTarget,halManifest;
     for(int i=2;i<argc;++i){std::string a=argv[i];
-        if(a=="-h"||a=="--help"){std::cout<<"aster verify-t-apk [--expect-carrier <binary/name>] <app.apk>\n";return 0;}
+        if(a=="-h"||a=="--help"){std::cout<<"aster verify-t-apk [--expect-carrier <binary/name>] [--hal-target <target-id>] [--hal-manifest <targets/x.mk>] <app.apk>\n";return 0;}
         else if(a=="--expect-carrier"){if(i+1>=argc)return 2;expectCarrier=argv[++i];}
+        else if(a=="--hal-target"){if(i+1>=argc)return 2;halTarget=argv[++i];}
+        else if(a=="--hal-manifest"){if(i+1>=argc)return 2;halManifest=argv[++i];}
         else if(a.rfind("--",0)==0)return 2;
         else apk=a;}
-    if(apk.empty()){std::cerr<<"aster verify-t-apk: usage: aster verify-t-apk [--expect-carrier <binary/name>] <app.apk>\n";return 2;}
-    aster::verify::Report report=aster::verify::verifyApk(apk,expectCarrier);
+    if(apk.empty()){std::cerr<<"aster verify-t-apk: usage: aster verify-t-apk [--expect-carrier <binary/name>] [--hal-target <target-id>] [--hal-manifest <targets/x.mk>] <app.apk>\n";return 2;}
+    aster::verify::HalExpect halExpect{halTarget,halManifest};
+    aster::verify::Report report=aster::verify::verifyApk(apk,expectCarrier,halExpect);
     for(const auto& line:report.lines)std::cout<<line<<"\n";
     std::cout<<(report.ok?"PASS":"FAIL")<<" verify-t-apk "<<apk
              <<" package="<<report.packageName
