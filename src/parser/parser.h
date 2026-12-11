@@ -1611,7 +1611,17 @@ class Parser {
     // the bytes its own layout owns. A pointer field cannot be given a
     // constant value, so a struct with one is rejected rather than silently
     // zero-filled.
-    std::vector<uint8_t> structConstantImage(Ty ty,const Expr& init,const std::string& name){
+    // P5c: a ptr field of a global struct literal may name a symbol
+    // whose address is the field's initial value: a function name, a
+    // string literal, &global, or a bare global/array name (its
+    // address). The bytes stay zero here and a DataReloc is recorded
+    // at baseOffset + field offset; the linker materializes the
+    // address (RELATIVE/ABS64 in a .so). Before P5c every ptr field
+    // was refused, so no previously accepted program changes meaning.
+    // A numeric 0 stays a plain null field with no relocation.
+    std::vector<uint8_t> structConstantImage(Ty ty,const Expr& init,const std::string& name,
+                                             std::vector<DataReloc>* relocs=nullptr,
+                                             uint64_t baseOffset=0){
         const StructDef& sd=structOf(ty.sid);
         if(structHasArrayField(ty.sid))
             throw Error(loc(init.line,init.col,std::string(structKindName(sd))+" '"+sd.name+"' contains an array field and cannot be initialized by a literal; declare it without an initializer or fill its elements at runtime: "+name));
@@ -1629,12 +1639,24 @@ class Parser {
         for(size_t i=0;i<n;++i){
             const StructField& f=sd.fields[i];
             const Expr& e=*init.args[i];
-            if(f.ty==Ty::Ptr)
-                throw Error(loc(e.line,e.col,"global struct field '"+sd.name+"."+f.name+"' cannot be initialized by a constant: "+name));
+            if(f.ty==Ty::Ptr){
+                std::string symbol;
+                if(e.k==Expr::String) symbol=e.name;
+                else if(e.k==Expr::Var) symbol=e.name;
+                else if(e.k==Expr::AddrOf&&e.a&&e.a->k==Expr::Var) symbol=e.a->name;
+                else if(e.k==Expr::Num&&!e.boolLit){
+                    int64_t v=0;
+                    if(constantInteger(e,v)&&v==0) continue;
+                }
+                if(symbol.empty()||!relocs)
+                    throw Error(loc(e.line,e.col,"global struct field '"+sd.name+"."+f.name+"' cannot be initialized by a constant: "+name));
+                relocs->push_back({baseOffset+f.offset,symbol,0});
+                continue;
+            }
             if(tyIsStruct(f.ty)){
                 if(e.k!=Expr::StructLit)
                     throw Error(loc(e.line,e.col,"global struct field '"+sd.name+"."+f.name+"' must be initialized by a struct literal: "+name));
-                const std::vector<uint8_t> sub=structConstantImage(f.ty,e,name);
+                const std::vector<uint8_t> sub=structConstantImage(f.ty,e,name,relocs,baseOffset+f.offset);
                 std::memcpy(raw.data()+f.offset,sub.data(),sub.size());
                 continue;
             }
@@ -1988,10 +2010,20 @@ class Parser {
             }
             else{
                 need(TK::Eq,"expected '=' in global variable declaration");E init=expr();need(TK::Semi,"expected ';'");
-                g.rawData=structConstantImage(ty,*init,g.name);
+                std::vector<DataReloc> relocs;
+                g.rawData=structConstantImage(ty,*init,g.name,&relocs,0);
+                // An array of aggregates repeats the one literal per
+                // element (layoutObject repeats rawData the same way),
+                // so its address fields repeat with it.
+                const uint64_t copies=g.isArray?g.count:1;
+                for(uint64_t i=0;i<copies;++i)
+                    for(const auto& r:relocs)
+                        g.dataRelocs.push_back({i*structOf(ty.sid).size+r.offset,r.symbol,r.addend});
             }
             bool allZero=true;for(const uint8_t b:g.rawData)if(b){allZero=false;break;}
-            g.init=allZero?0:1;   // zero-initialized: .bss, like a zero scalar
+            // Address fields are zero bytes until the linker fills
+            // them, but the slots must live in .data, not .bss.
+            g.init=(allZero&&g.dataRelocs.empty())?0:1;
             globals.push_back(std::move(g));
             return;
         }

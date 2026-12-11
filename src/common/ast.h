@@ -580,6 +580,16 @@ struct Stmt {
     Stmt(const Stmt&)=delete; Stmt& operator=(const Stmt&)=delete;
 };
 
+// P5c: one 8-byte field of a global aggregate whose initial value is the
+// address of a named symbol (a function, a string literal's storage, or
+// &global). The field's bytes in the object are zero; the linker writes
+// the symbol's link-time address (+ addend) and, in a shared object,
+// emits an R_AARCH64_RELATIVE (defined symbol) or R_AARCH64_ABS64
+// (import) dynamic relocation for the slot, so the table is provable
+// from the final .so bytes + .rela.dyn alone. offset is relative to
+// the owning global's first byte.
+struct DataReloc { uint64_t offset=0; std::string symbol; int64_t addend=0; };
+
 struct Global { std::string name;
     // C-IMP-4 (§3.6): the source spelling of the name. `name` is the ABI
     // symbol (mangled when the source name is non-ASCII); DWARF prints the
@@ -600,6 +610,11 @@ struct Global { std::string name;
     // metadata).  They are arrays rather than strings, but belong in rodata.
     bool readOnlyData=false;
     std::vector<uint8_t> rawData;
+    // P5c: address-valued fields of the aggregate initializer (see
+    // DataReloc). Non-empty forces .data placement even when rawData
+    // is all zero: the slots must exist in the file for the loader
+    // relocation to land on.
+    std::vector<DataReloc> dataRelocs;
     // v0.23.31-dev: the per-dimension lengths of a multi-dimensional global
     // (`T[N][M]`), outermost first. `count` stays the total element count, so
     // `.data`/`.bss` sizing and the constant image repeat are unchanged; only

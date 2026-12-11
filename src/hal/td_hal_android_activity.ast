@@ -1,0 +1,170 @@
+// td_hal_android_activity.ast -- P5c driver: 安卓窗口
+// (android-activity-aarch64). Claims (see src/hal/README.md):
+//   init        = td_activity_init(env, activity), then capture
+//                 the UI thread's Choreographer instance (global
+//                 ref) + postFrameCallback method id
+//   submit      = write_pattern runs inline; frame =
+//                 Choreographer.postFrameCallback(activity), the
+//                 DEX doFrame(J) forwards to
+//                 td_hal_on_frame_presented (presented + semaphore)
+//   fill_launch = the DEX dispatch correspondence table below
+//                 (forwarding native method <-> TD_EVENT_*)
+//   probe       = shared descriptor scan, own slot
+// alloc/copy/wait_fence/query_info are the common implementations.
+
+extern fn td_jni_env() : ptr;
+extern fn td_activity_jobject() : ptr;
+extern fn td_jni_new_global_ref(env: ptr, obj: ptr) : ptr;
+extern fn td_jni_get_method_id(env: ptr, clazz: ptr, name: ptr, sig: ptr) : ptr;
+extern fn td_jni_get_static_method_id(env: ptr, clazz: ptr, name: ptr, sig: ptr) : ptr;
+extern fn td_jni_call_static_object_method(env: ptr, clazz: ptr, method: ptr) : ptr;
+extern fn td_jni_call_void_method1(env: ptr, obj: ptr, method: ptr, arg: ptr) : void;
+
+struct TdHalDispatchEntry { name: ptr, descriptor: ptr, event: i64 }
+struct TdHalDispatchTable {
+    e0: TdHalDispatchEntry, e1: TdHalDispatchEntry,
+    e2: TdHalDispatchEntry, e3: TdHalDispatchEntry,
+    e4: TdHalDispatchEntry, e5: TdHalDispatchEntry,
+    e6: TdHalDispatchEntry, e7: TdHalDispatchEntry,
+    e8: TdHalDispatchEntry, e9: TdHalDispatchEntry
+}
+// Forwarding method <-> event number (runtime TdActivityEvent:
+// create=1 permission=2 activity-result=3 broadcast=4 key=5/6
+// touch=7/8/9; ui-resume/frame are HAL-internal, event 0).
+let g_td_hal_dispatch_table: TdHalDispatchTable = TdHalDispatchTable {
+    TdHalDispatchEntry { "nativeOnActivityCreate", "(Landroid/app/Activity;)V", 1 },
+    TdHalDispatchEntry { "nativeOnPermissionResult", "(JI[Ljava/lang/String;[I)V", 2 },
+    TdHalDispatchEntry { "nativeOnActivityResult", "(JIILandroid/content/Intent;)V", 3 },
+    TdHalDispatchEntry { "nativeOnBroadcast", "(JLjava/lang/String;Landroid/content/Intent;)V", 4 },
+    TdHalDispatchEntry { "nativeOnKeyEvent", "(JLandroid/view/KeyEvent;)Z", 5 },
+    TdHalDispatchEntry { "nativeOnTouchEvent", "(JLandroid/view/MotionEvent;)Z", 7 },
+    TdHalDispatchEntry { "nativeOnDestroy", "(Landroid/app/Activity;)V", 0 },
+    TdHalDispatchEntry { "nativeOnStart", "(J)V", 0 },
+    TdHalDispatchEntry { "nativeOnUiResume", "()V", 0 },
+    TdHalDispatchEntry { "nativeOnFrame", "(J)V", 0 }
+};
+
+let g_td_hal_choreographer: ptr = ptr(0);
+let g_td_hal_post_frame_callback: ptr = ptr(0);
+
+fn td_hal_impl_android_activity_probe(target_id: ptr) : ptr {
+    let desc: ptr = td_hal_scan_targets(target_id);
+    if (desc == ptr(0)) {
+        g_td_hal_last_error = TD_HAL_E_UNSUPPORTED;
+    }
+    return desc;
+}
+
+fn td_hal_impl_android_activity_init(ctx: ptr) : i32 {
+    if (ctx == ptr(0)) { return td_hal_fail(TD_HAL_E_BADARG); }
+    let env: ptr = load_ptr(td_hal_at(ctx, 16));
+    let activity: ptr = load_ptr(td_hal_at(ctx, 24));
+    if (env == ptr(0) || activity == ptr(0)) {
+        return td_hal_fail(TD_HAL_E_NO_JVM);
+    }
+    if (td_activity_init(env, activity) == 0) {
+        return td_hal_fail(TD_HAL_E_NO_JVM);
+    }
+    // Capture Choreographer on this (UI) thread:
+    // Choreographer.getInstance() binds to the calling thread's
+    // Looper, so this must not move to a worker thread. Failure is
+    // fail-closed (E_IO): without it frame submit cannot present.
+    let cls: ptr = td_jni_find_class(env, "android/view/Choreographer");
+    if (cls == ptr(0)) {
+        td_jni_clear_exception(env);
+        return td_hal_fail(TD_HAL_E_IO);
+    }
+    let get_instance: ptr = td_jni_get_static_method_id(
+        env, cls, "getInstance", "()Landroid/view/Choreographer;");
+    if (get_instance == ptr(0)) {
+        td_jni_clear_exception(env);
+        td_jni_delete_local_ref(env, cls);
+        return td_hal_fail(TD_HAL_E_IO);
+    }
+    let instance: ptr = td_jni_call_static_object_method(
+        env, cls, get_instance);
+    if (instance == ptr(0) || td_jni_check_exception(env) != 0) {
+        td_jni_clear_exception(env);
+        td_jni_delete_local_ref(env, cls);
+        return td_hal_fail(TD_HAL_E_IO);
+    }
+    let post: ptr = td_jni_get_method_id(
+        env, cls, "postFrameCallback",
+        "(Landroid/view/Choreographer$FrameCallback;)V");
+    if (post == ptr(0)) {
+        td_jni_clear_exception(env);
+        td_jni_delete_local_ref(env, instance);
+        td_jni_delete_local_ref(env, cls);
+        return td_hal_fail(TD_HAL_E_IO);
+    }
+    let global: ptr = td_jni_new_global_ref(env, instance);
+    td_jni_delete_local_ref(env, instance);
+    td_jni_delete_local_ref(env, cls);
+    if (global == ptr(0)) {
+        td_jni_clear_exception(env);
+        return td_hal_fail(TD_HAL_E_IO);
+    }
+    g_td_hal_choreographer = global;
+    g_td_hal_post_frame_callback = post;
+    td_hal_remember_ctx(ctx);
+    td_hal_capture_sdk(env);
+    td_log(0, "hal init ok android-activity-aarch64");
+    return 1;
+}
+
+fn td_hal_impl_android_activity_fill_launch(out: ptr, prog: ptr) : i32 {
+    if (out == ptr(0) || prog == ptr(0)) {
+        return td_hal_fail(TD_HAL_E_BADARG);
+    }
+    let kind: i32 = td_hal_load_i32(prog);
+    if (kind != 1 && kind != 2) { return td_hal_fail(TD_HAL_E_BADARG); }
+    if (g_td_hal_initialized == 0) {
+        return td_hal_fail(TD_HAL_E_NO_JVM);
+    }
+    memset(out, 0, 96);
+    td_hal_store_i32(out, kind);
+    td_hal_store_i32(td_hal_at(out, 4), td_hal_load_i32(td_hal_at(prog, 4)));
+    if (kind == 1) {
+        store_i64(td_hal_at(out, 8), load_i64(td_hal_at(prog, 16)));
+        store_i64(td_hal_at(out, 16), 1);
+    }
+    store_i64(td_hal_at(out, 32), i64(ptr(&g_td_hal_dispatch_table)));
+    store_i64(td_hal_at(out, 40), 10);
+    store_i64(td_hal_at(out, 48), load_i64(td_hal_at(prog, 32)));
+    store_i64(td_hal_at(out, 56), i64(prog));
+    store_i64(td_hal_at(out, 64), i64(td_hal_current_target));
+    return 1;
+}
+
+fn td_hal_impl_android_activity_submit(work: ptr) : i32 {
+    if (work == ptr(0)) { return td_hal_fail(TD_HAL_E_BADARG); }
+    let kind: i32 = td_hal_load_i32(work);
+    if (kind == 1) {
+        if (g_td_hal_initialized == 0) {
+            return td_hal_fail(TD_HAL_E_NO_JVM);
+        }
+        return td_hal_impl_common_run_write_pattern(work);
+    }
+    if (kind != 2) { return td_hal_fail(TD_HAL_E_BADARG); }
+    if (g_td_hal_initialized == 0) {
+        return td_hal_fail(TD_HAL_E_NO_JVM);
+    }
+    if (g_td_hal_choreographer == ptr(0) ||
+        g_td_hal_post_frame_callback == ptr(0)) {
+        return td_hal_fail(TD_HAL_E_IO);
+    }
+    let env: ptr = td_jni_env();
+    if (env == ptr(0)) { return td_hal_fail(TD_HAL_E_NO_JVM); }
+    let activity: ptr = td_activity_jobject();
+    if (activity == ptr(0)) { return td_hal_fail(TD_HAL_E_NO_JVM); }
+    if (td_hal_pending_frame_begin(work) == 0) { return 0; }
+    td_jni_call_void_method1(env, g_td_hal_choreographer,
+                             g_td_hal_post_frame_callback, activity);
+    if (td_jni_check_exception(env) != 0) {
+        td_jni_clear_exception(env);
+        td_hal_pending_frame_abort();
+        return td_hal_fail(TD_HAL_E_IO);
+    }
+    td_hal_count_submitted();
+    return 1;
+}

@@ -1,0 +1,31 @@
+// td_hal_linux_elf.ast -- P5c reservation: linux-elf-aarch64
+// (S4-HAL-11 (a)). probe hits the descriptor; init/fill_launch/
+// submit return E_NOTIMPL (never a silent success, never a crash);
+// alloc/copy/wait_fence/query_info are the common implementations,
+// which the future ELF driver reuses unchanged. No ELF entry,
+// argv/env or stdout semantics are defined here.
+
+fn td_hal_impl_linux_elf_probe(target_id: ptr) : ptr {
+    let desc: ptr = td_hal_scan_targets(target_id);
+    if (desc == ptr(0)) {
+        g_td_hal_last_error = TD_HAL_E_UNSUPPORTED;
+    }
+    return desc;
+}
+
+fn td_hal_impl_linux_elf_init(ctx: ptr) : i32 {
+    if (ctx == ptr(0)) { return td_hal_fail(TD_HAL_E_BADARG); }
+    return td_hal_fail(TD_HAL_E_NOTIMPL);
+}
+
+fn td_hal_impl_linux_elf_fill_launch(out: ptr, prog: ptr) : i32 {
+    if (out == ptr(0) || prog == ptr(0)) {
+        return td_hal_fail(TD_HAL_E_BADARG);
+    }
+    return td_hal_fail(TD_HAL_E_NOTIMPL);
+}
+
+fn td_hal_impl_linux_elf_submit(work: ptr) : i32 {
+    if (work == ptr(0)) { return td_hal_fail(TD_HAL_E_BADARG); }
+    return td_hal_fail(TD_HAL_E_NOTIMPL);
+}

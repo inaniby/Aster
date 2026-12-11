@@ -148,6 +148,19 @@ execute generated AArch64 binaries natively on an ARM64 host and under
 `qemu-aarch64` elsewhere (`HOSTCC=aarch64-linux-gnu-gcc` for the
 cross-compiled harnesses).
 
+## TieDirect .t line (P5c HAL + M2)
+
+`build-t-apk` compiles 结绳 `.t` source for the 安卓窗口 (Activity)
+and 安卓原生窗口 (NativeActivity) carriers, splicing the `.ast`
+runtime (`src/runtime/`) and the P5c HAL (`src/hal/`, the 8-function
+ops table per target: android-native-aarch64 /
+android-activity-aarch64 / linux-elf-aarch64 reservation) into the
+packaged `.so`. Carrier entry goes through the HAL wrappers; the
+`.t` primitive `运行平台自检` starts the M2 device self-check
+(`TD-M2 PASS <target_id>`). See `src/hal/README.md` for the ABI,
+claim table and deviations, `examples/hal-m2/` for the M2 app, and
+`tools/check-p5c.sh` for the host check (device M2 is the gate).
+
 ## Documentation
 
 | Document | What it answers |

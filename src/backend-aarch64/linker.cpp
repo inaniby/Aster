@@ -362,7 +362,10 @@ ObjectLayout layoutObject(const std::vector<CompiledFunction>& funcs,const std::
         // .tdata and b at 8 in .tbss, checked on this machine). Laying them out
         // in source order would interleave the two sections and make a single
         // pair of contiguous .tdata/.tbss sections impossible.
-        if(g.tls){ (tlsHasInit(g)?tlsInit:tlsZero).push_back(&g); continue; }
+        if(g.tls){
+            if(!g.dataRelocs.empty())
+                throw Error("a thread-local global cannot carry address-valued fields: "+g.name);
+            (tlsHasInit(g)?tlsInit:tlsZero).push_back(&g); continue; }
         // A global is aligned to at least its own storage width: an i64 sits on
         // an 8-byte boundary. For i32/bool/u8/u16 the width is <= the previous
         // floor of 4, so every pre-existing layout is unchanged.
@@ -403,6 +406,11 @@ ObjectLayout layoutObject(const std::vector<CompiledFunction>& funcs,const std::
             L.data.resize((size_t)alignUp(L.data.size(),a),0);
             const uint64_t off=L.data.size();
             L.globals.push_back({g.name,1,off,slot});
+            for(const auto& r:g.dataRelocs){
+                if(r.offset>slot||slot-r.offset<8)
+                    throw Error("internal compiler error: data relocation out of bounds: "+g.name);
+                L.dataRelocs.push_back({off+r.offset,r.symbol,r.addend});
+            }
             if(g.isArray && g.rawData.size()==sz)
                 L.data.insert(L.data.end(),g.rawData.begin(),g.rawData.end());
             else
@@ -1020,8 +1028,12 @@ void writeObject(const std::string& path,const std::vector<CompiledFunction>& fu
     if(hasEhFrame){idxEhFrame=next++;idxRelaEhFrame=next++;}
     uint16_t idxTdata=0;if(hasTdata)idxTdata=next++; // .tdata: the initialized part of the thread-local block
     uint16_t idxTbss=0;if(hasTbss)idxTbss=next++;    // v0.23.52-dev: .tbss, the zero-initialized part (no file bytes)
+    // P5c: .rela.data, only when the unit carries address-valued
+    // aggregate fields; an ordinary object is unchanged byte for byte.
+    const bool hasDataRelocs=!L.dataRelocs.empty();
+    uint16_t idxRelaData=0;if(hasDataRelocs)idxRelaData=next++;
     const uint16_t idxRela=next++,idxSym=next++,idxStr=next++,idxShstr=next++,shnum=next;
-    std::vector<Rela> relas,relasDl,relasDi,relasEh;
+    std::vector<Rela> relas,relasDl,relasDi,relasEh,relasData;
     std::string strtab(1,'\0');
     std::map<std::string,uint32_t> nameOff;
     auto addName=[&](const std::string& n)->uint32_t{auto it=nameOff.find(n);if(it!=nameOff.end())return it->second;uint32_t o=(uint32_t)strtab.size();strtab+=n;strtab.push_back('\0');nameOff[n]=o;return o;};
@@ -1035,6 +1047,7 @@ void writeObject(const std::string& path,const std::vector<CompiledFunction>& fu
     for(const auto& g:L.globals)if(g.kind!=4&&g.kind!=5)defined.insert(g.name);
     if(hasTls){defined.insert("__aster_tls_block");for(const auto& g:L.globals)if(g.kind==4||g.kind==5)defined.insert("__aster_tls_"+g.name);}
     for(const auto& f:funcs)for(const auto& r:f.relocs){std::string n=(r.type==Codegen::kRelCall26)?nameOf(r.symbol):r.symbol;needed.insert(n);neededType[n]=(r.type==Codegen::kRelCall26)?2u:1u;}
+    for(const auto& r:L.dataRelocs){needed.insert(r.symbol);if(!neededType.count(r.symbol))neededType[r.symbol]=1u;}
     std::vector<std::string> undefined;for(const auto& n:needed)if(!defined.count(n))undefined.push_back(n);
     const uint32_t dbgSym=((hasDebugLine||hasDebugInfo)?1u:0u);
     std::vector<Sym> syms(1+funcs.size()+nonTlsGlobals+undefined.size()+dbgSym+tlsSymCount);std::map<std::string,uint32_t> symIndex;
@@ -1074,6 +1087,8 @@ void writeObject(const std::string& path,const std::vector<CompiledFunction>& fu
         {const uint32_t slot=symBase+funcs.size()+nonTlsGlobals+undefined.size()+ti;Sym& s=syms[slot];s.name=addName("__aster_tls_block");s.info=0x11;s.shndx=hasTdata?idxTdata:idxTbss;s.value=0;s.size=hasTdata?L.tlsSize:L.tbssSize;symIndex["__aster_tls_block"]=slot;}
     }
     for(const auto& f:funcs)for(const auto& r:f.relocs){std::string en=(r.type==Codegen::kRelCall26)?nameOf(r.symbol):r.symbol;Rela rel{};rel.offset=L.functions.at(f.name).first+r.offset;rel.info=(uint64_t)symIndex.at(en)<<32|r.type;rel.addend=0;relas.push_back(rel);}
+    // P5c: one R_AARCH64_ABS64 per address-valued .data field.
+    for(const auto& r:L.dataRelocs){Rela rel{};rel.offset=r.offset;rel.info=(uint64_t)symIndex.at(r.symbol)<<32|kRelAbs64;rel.addend=r.addend;relasData.push_back(rel);}
     // v0.23.32-dev: .rela.debug_info — one R_AARCH64_ABS64 per address the unit
     // wrote as zero, against the function, global or section symbol it names.
     if(hasDebugInfo)for(const auto& p:debugInfo.patches){
@@ -1094,6 +1109,7 @@ void writeObject(const std::string& path,const std::vector<CompiledFunction>& fu
     }
     const std::string shstr(std::string("\0.text",6)+(hasData?std::string("\0.data",6):std::string())+(hasBss?std::string("\0.bss",5):std::string())+(hasRodata?std::string("\0.rodata",8):std::string())
         +(hasTdata?std::string("\0.tdata",7):std::string())+(hasTbss?std::string("\0.tbss",6):std::string())
+        +(hasDataRelocs?std::string("\0.rela.data",11):std::string())
         +(hasDebugLine?std::string("\0.debug_line",12)+std::string("\0.rela.debug_line",18):std::string())
         +(hasDebugInfo?std::string("\0.debug_abbrev",15)+std::string("\0.debug_info",13)+std::string("\0.rela.debug_info",18):std::string())
         +(hasEhFrame?std::string("\0.eh_frame",10)+std::string("\0.rela.eh_frame",16):std::string())
@@ -1132,7 +1148,8 @@ void writeObject(const std::string& path,const std::vector<CompiledFunction>& fu
     const uint64_t afterDebugInfo=hasDebugInfo?relaDebugInfoOff+relaDebugInfoSize:afterDebugLine;
     const uint64_t ehFrameOff=hasEhFrame?align8(afterDebugInfo):0,ehFrameSize=ehFrame.bytes.size();
     const uint64_t relaEhFrameOff=hasEhFrame?align8(ehFrameOff+ehFrameSize):0,relaEhFrameSize=relasEh.size()*sizeof(Rela);
-    const uint64_t relaOff=align8(hasEhFrame?relaEhFrameOff+relaEhFrameSize:afterDebugInfo),relaSize=relas.size()*sizeof(Rela);
+    const uint64_t relaDataOff=hasDataRelocs?align8(hasEhFrame?relaEhFrameOff+relaEhFrameSize:afterDebugInfo):0,relaDataSize=relasData.size()*sizeof(Rela);
+    const uint64_t relaOff=align8(hasDataRelocs?relaDataOff+relaDataSize:(hasEhFrame?relaEhFrameOff+relaEhFrameSize:afterDebugInfo)),relaSize=relas.size()*sizeof(Rela);
     const uint64_t symOff=align8(relaOff+relaSize),symSize=syms.size()*sizeof(Sym);
     const uint64_t strOff=symOff+symSize,shstrOff=strOff+strtab.size(),shoff=align8(shstrOff+shstr.size());
     Ehdr h{};initIdent(h,1);h.shoff=shoff;h.shentsize=sizeof(Shdr);h.shnum=shnum;h.shstrndx=idxShstr;
@@ -1160,6 +1177,7 @@ void writeObject(const std::string& path,const std::vector<CompiledFunction>& fu
         sh[idxEhFrame].name=nameAt(".eh_frame");sh[idxEhFrame].type=1;sh[idxEhFrame].flags=0x2;sh[idxEhFrame].offset=ehFrameOff;sh[idxEhFrame].size=ehFrameSize;sh[idxEhFrame].addralign=4;
         Shdr& e=sh[idxRelaEhFrame];e.name=nameAt(".rela.eh_frame");e.type=4;e.offset=relaEhFrameOff;e.size=relaEhFrameSize;e.link=idxSym;e.info=idxEhFrame;e.addralign=8;e.entsize=sizeof(Rela);
     }
+    if(hasDataRelocs){Shdr& e=sh[idxRelaData];e.name=nameAt(".rela.data");e.type=4;e.offset=relaDataOff;e.size=relaDataSize;e.link=idxSym;e.info=idxData;e.addralign=8;e.entsize=sizeof(Rela);}
     sh[idxRela].name=nameAt(".rela.text");sh[idxRela].type=4;sh[idxRela].offset=relaOff;sh[idxRela].size=relaSize;sh[idxRela].link=idxSym;sh[idxRela].info=idxText;sh[idxRela].addralign=8;sh[idxRela].entsize=sizeof(Rela);
     // v0.23.66-dev: sh_info is the index of the first global symbol, not a
     // constant 1 — with -g the local .text section symbol occupies slot 1, so
@@ -1184,6 +1202,7 @@ void writeObject(const std::string& path,const std::vector<CompiledFunction>& fu
         pad(relaDebugInfoOff);if(!relasDi.empty())o.write((const char*)relasDi.data(),relaDebugInfoSize);}
     if(hasEhFrame){pad(ehFrameOff);o.write((const char*)ehFrame.bytes.data(),ehFrameSize);
         pad(relaEhFrameOff);if(!relasEh.empty())o.write((const char*)relasEh.data(),relaEhFrameSize);}
+    if(hasDataRelocs){pad(relaDataOff);if(!relasData.empty())o.write((const char*)relasData.data(),relaDataSize);}
     pad(relaOff);if(!relas.empty())o.write((const char*)relas.data(),relaSize);pad(symOff);o.write((const char*)syms.data(),symSize);o.write(strtab.data(),strtab.size());o.write(shstr.data(),shstr.size());pad(shoff);o.write((const char*)sh.data(),sh.size()*sizeof(Shdr));if(!o)throw Error("failed writing relocatable ELF object");
     // v0.23.81-dev (CLI-P2-2): close() flushes the stream buffer, so a full
     // disk only surfaces here for outputs smaller than the buffer (a .o is
@@ -1322,6 +1341,8 @@ struct ParsedObject {
     // is past p_filesz.
     std::vector<uint8_t> tdata; uint64_t tdataAlign=16,tbssSize=0,tbssAlign=16;
     std::vector<ParsedSymbol> symbols; std::vector<ParsedReloc> relocs;
+    // P5c: address-valued .data fields from .rela.data (ABS64).
+    std::vector<DataReloc> dataRelocs;
     // -g: the object's DWARF line program and the offsets in it that hold an
     // address, which the linker rewrites to the final text virtual address.
     std::vector<uint8_t> debugLine; std::vector<uint64_t> debugLinePatches;
@@ -1351,7 +1372,7 @@ struct ParsedObject {
         // here or the "unsupported allocated section" guard below rejects it.
         // v0.23.51-dev: .tdata carries the thread-local block, so it needs a
         // branch here too, before the "unsupported allocated section" guard.
-        ehFrameIndex=-1,relaEhFrameIndex=-1,tlsIndex=-1,tbssIndex=-1;
+        ehFrameIndex=-1,relaEhFrameIndex=-1,tlsIndex=-1,tbssIndex=-1,relaDataIndex=-1;
 };
 ParsedObject parseObject(const std::string& input){
     auto fileText=readFile(input);std::vector<uint8_t> file(fileText.begin(),fileText.end());
@@ -1388,6 +1409,7 @@ ParsedObject parseObject(const std::string& input){
         else if(n==".rela.debug_info"){if(result.relaDebugInfoIndex>=0)throw Error(input+": duplicate .rela.debug_info section");result.relaDebugInfoIndex=(int)i;}
         else if(n==".eh_frame"){if(result.ehFrameIndex>=0)throw Error(input+": duplicate .eh_frame section");result.ehFrameIndex=(int)i;}
         else if(n==".rela.eh_frame"){if(result.relaEhFrameIndex>=0)throw Error(input+": duplicate .rela.eh_frame section");result.relaEhFrameIndex=(int)i;}
+        else if(n==".rela.data"){if(result.relaDataIndex>=0)throw Error(input+": duplicate .rela.data section");result.relaDataIndex=(int)i;}
         else if(sh.flags&0x2u)throw Error(input+": unsupported allocated section: "+n);
     }
     if(result.textIndex<0||symIndex<0||strIndex<0)throw Error(input+": object must contain .text, .symtab, and .strtab sections");
@@ -1482,6 +1504,16 @@ ParsedObject parseObject(const std::string& input){
         // always unconditional, but -Wmisleading-indentation (and the project's
         // own -Werror gate) rejected it. Behaviour is unchanged.
         result.relocs.push_back({r.offset,namesByIndex[si],type,r.addend});}
+    }
+    if(result.relaDataIndex>=0){
+        if(result.dataIndex<0)throw Error(input+": .rela.data without a .data section");
+        const Shdr& rela=sections[result.relaDataIndex];
+        if(rela.type!=4||rela.entsize!=sizeof(Rela)||rela.size%sizeof(Rela)||rela.link!=(uint32_t)symIndex||rela.info!=(uint32_t)result.dataIndex)throw Error(input+": malformed .rela.data section");
+        for(uint64_t off=0;off<rela.size;off+=sizeof(Rela)){Rela r{};std::memcpy(&r,file.data()+rela.offset+off,sizeof r);uint32_t si=(uint32_t)(r.info>>32),type=(uint32_t)r.info;
+            if(type!=kRelAbs64)throw Error(input+": unsupported relocation type "+std::to_string(type)+" in .rela.data");
+            if(si>=namesByIndex.size()||namesByIndex[si].empty())throw Error(input+": relocation references an invalid symbol");
+            if(r.offset%8||r.offset>result.data.size()||result.data.size()-r.offset<8)throw Error(input+": .data relocation offset is out of bounds or unaligned");
+            result.dataRelocs.push_back({r.offset,namesByIndex[si],r.addend});}
     }
     if(result.debugLineIndex>=0){
         const Shdr& dl=sections[result.debugLineIndex];
@@ -1661,6 +1693,10 @@ static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
     for(size_t oi=0;oi<objects.size();++oi){
         ParsedObject& obj=objects[oi];
         if(!obj.debugLine.empty()||!obj.debugInfo.empty()||!obj.ehFrameFdes.empty()){stats.skipped=true;stats.skipReason="debug info present, DWARF mapping preserved";return stats;}
+        // P5c: data-to-symbol edges (.rela.data) are not modelled by
+        // the compaction below; pruning could drop a table's target
+        // or leave a stale offset. Bail out whole, like debug info.
+        if(!obj.dataRelocs.empty()){stats.skipped=true;stats.skipReason="data relocations present, table targets preserved";return stats;}
         for(size_t si=0;si<obj.symbols.size();++si){
             const auto& s=obj.symbols[si];
             if(s.shndx!=0&&(s.info>>4)==0&&!s.name.empty()&&((s.info&0xfu)==1||(s.info&0xfu)==2))valid=false;
@@ -1978,7 +2014,8 @@ void writeSharedObject(const std::string& path,std::vector<uint8_t>& text,
                        // v0.23.79-dev (D-05): the SysV writer used to hardcode
                        // kTlsBlockAlign everywhere; it now receives the block's
                        // real alignment, exactly as the Dyn writer does.
-                       uint64_t tlsAlign){
+                       uint64_t tlsAlign,
+                       const std::vector<DataReloc>& dataRelocs){
     enum { S_NULL=0,S_TEXT=1,S_DYNSYM=2,S_DYNSTR=3,S_HASH=4,S_RELA=5,S_DATA=6,S_GOT=7,S_DYNAMIC=8,S_BSS=9,S_INIT_ARRAY=10,S_SYMTAB=11,S_STRTAB=12,S_SHSTR=13,S_NUM=14 };
     const bool hasInit=initOffset>=0;
     const bool hasDebugLine=!debugLine.bytes.empty();
@@ -2094,7 +2131,7 @@ void writeSharedObject(const std::string& path,std::vector<uint8_t>& text,
     // RELATIVE block, because DT_RELACOUNT below counts the run of
     // RELATIVE entries the loader may skip in one go -- interleaving a
     // descriptor relocation would make that count a lie.
-    const uint64_t relaOff=alignUp(hashOff+hashSize,8),relaSize=uint64_t(nglobals+nFuncAddr+nTls+(hasInit?1u:0u))*sizeof(Rela);
+    const uint64_t relaOff=alignUp(hashOff+hashSize,8),relaSize=uint64_t(nglobals+nFuncAddr+nTls+(hasInit?1u:0u)+dataRelocs.size())*sizeof(Rela);
     uint64_t seg0End=relaOff+relaSize;
     // v0.23.51-dev: place the three GNU version sections right after .rela.dyn, inside the
     // read-only PT_LOAD, so no existing offset or vaddr moves. .gnu.version is one 2-byte
@@ -2135,7 +2172,8 @@ void writeSharedObject(const std::string& path,std::vector<uint8_t>& text,
     for(size_t i=0;i<exports.size();++i)dynsym[i+1].value=textVaddr+exports[i].offset;
     // .got slots and their R_AARCH64_RELATIVE relocations (addend = the global's link-time address).
     std::vector<uint8_t> got((size_t)gotSize,0);
-    std::vector<Rela> relas(nglobals+nFuncAddr+nTls+(hasInit?1u:0u));
+    std::vector<Rela> relas(nglobals+nFuncAddr+nTls+(hasInit?1u:0u)+dataRelocs.size());
+    std::vector<uint8_t> dataBytes=data;
     std::map<std::string,uint64_t> symbolVaddr;std::map<std::string,int> symbolKind;
     for(size_t i=0;i<nglobals;++i){
         const uint64_t v=globals[i].kind==1?dataVaddr+globals[i].offset:bssVaddr+globals[i].offset;
@@ -2159,6 +2197,27 @@ void writeSharedObject(const std::string& path,std::vector<uint8_t>& text,
         }
     }
     if(hasInit){Rela& r=relas[nglobals+nFuncAddr];r.offset=initArrVaddr;r.info=1027;r.addend=(int64_t)(textVaddr+uint64_t(initOffset));}
+    // P5c: address-valued .data fields (defined symbols only here;
+    // this writer has no imports, and rodata targets take the Dyn
+    // path). RELATIVE entries, inside the DT_RELACOUNT run.
+    {
+        std::map<std::string,uint64_t> definedVaddr;
+        for(const auto& e:exports)definedVaddr[e.name]=textVaddr+e.offset;
+        for(const auto& g:globals)
+            definedVaddr[g.name]=(g.kind==1?dataVaddr:bssVaddr)+g.offset;
+        for(size_t i=0;i<dataRelocs.size();++i){
+            const auto& dr=dataRelocs[i];
+            auto it=definedVaddr.find(dr.symbol);
+            if(it==definedVaddr.end())
+                throw Error("data relocation references undefined symbol '"+dr.symbol+"'");
+            if(dr.offset>dataBytes.size()||dataBytes.size()-dr.offset<8)
+                throw Error("internal error: data relocation out of bounds for '"+dr.symbol+"'");
+            const uint64_t v=it->second+(uint64_t)dr.addend;
+            for(int k=0;k<8;++k)dataBytes[(size_t)dr.offset+k]=uint8_t(v>>(k*8));
+            Rela& r=relas[nglobals+nFuncAddr+(hasInit?1u:0u)+i];
+            r.offset=dataVaddr+dr.offset;r.info=1027;r.addend=(int64_t)v;
+        }
+    }
     // P5 device rounds 1-3: the thread-local TLSDESC descriptor pairs,
     // one R_AARCH64_TLSDESC relocation each referencing the variable's
     // defined STT_TLS dynsym entry with addend 0 -- the form NDK clang
@@ -2170,7 +2229,7 @@ void writeSharedObject(const std::string& path,std::vector<uint8_t>& text,
     for(size_t i=0;i<nTls;++i){
         const uint64_t slot=gotVaddr+(nglobals+nFuncAddr+2*i)*8;
         const uint64_t tlsSymIdx=1+exports.size()+i;
-        Rela& rm=relas[nglobals+nFuncAddr+(hasInit?1u:0u)+i];
+        Rela& rm=relas[nglobals+nFuncAddr+(hasInit?1u:0u)+dataRelocs.size()+i];
         rm.offset=slot;rm.info=(tlsSymIdx<<32)|kRelTlsDesc;rm.addend=0;
         symbolVaddr[gatTlsSymbol(tlsGlobals[i].name)]=slot;symbolKind[gatTlsSymbol(tlsGlobals[i].name)]=3;
     }
@@ -2225,7 +2284,7 @@ void writeSharedObject(const std::string& path,std::vector<uint8_t>& text,
     dyn.push_back({8,(uint64_t)relaSize});             // DT_RELASZ
     dyn.push_back({9,sizeof(Rela)});                   // DT_RELAENT
     if(hasInit){dyn.push_back({25,(uint64_t)initArrVaddr});dyn.push_back({27,(uint64_t)initArrSize});} // DT_INIT_ARRAY / DT_INIT_ARRAYSZ
-    dyn.push_back({1879048185,(uint64_t)(nglobals+nFuncAddr+(hasInit?1u:0u))});    // DT_RELACOUNT
+    dyn.push_back({1879048185,(uint64_t)(nglobals+nFuncAddr+(hasInit?1u:0u)+dataRelocs.size())});    // DT_RELACOUNT
     dyn.push_back({0x6ffffffc,(uint64_t)verDefOff});   // DT_VERDEF -> .gnu.version_d
     dyn.push_back({0x6ffffffd,2});                     // DT_VERDEFNUM (BASE + "aster")
     // v0.23.77-dev (audit A-16): this writer (SysV hash, no imports) has no
@@ -2447,7 +2506,7 @@ void writeSharedObject(const std::string& path,std::vector<uint8_t>& text,
     o.write((const char*)gnuVersion.data(),(std::streamsize)gnuVersionSize);
     pad(gnuVersionOff+gnuVersionSize,verDefOff);o.write((const char*)verDef.data(),(std::streamsize)verDefSize);
     pad(verDefOff+verDefSize,verNeedOff);o.write((const char*)verNeed.data(),(std::streamsize)verNeedSize);
-    pad(seg0End,dataVaddr);o.write((const char*)data.data(),(std::streamsize)dataSize);
+    pad(seg0End,dataVaddr);o.write((const char*)dataBytes.data(),(std::streamsize)dataSize);
     if(hasInit){pad(dataVaddr+dataSize,initArrVaddr);std::vector<uint8_t> ia(8,0);for(int k=0;k<8;++k)ia[k]=uint8_t((textVaddr+uint64_t(initOffset))>>(k*8));o.write((const char*)ia.data(),8);}
     pad((uint64_t)o.tellp(),gotVaddr);o.write((const char*)got.data(),(std::streamsize)gotSize);
     pad(gotVaddr+gotSize,dynOff);o.write((const char*)dyn.data(),(std::streamsize)dynSize);
@@ -2693,12 +2752,22 @@ void writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     // Defined symbols are bucket-sorted in .dynsym; undefined imports follow them.
     const uint64_t gnuHashOff=alignUp(hashOff+hashSize,8);
     const uint64_t gnuHashSize=16+8*uint64_t(gnuBloomCount)+4*uint64_t(gnuBucketCount)+4*uint64_t(gnuDefs.size());
-    const uint64_t nRel=1+nDef+nFunc+(hasInit?1u:0u);  // R_AARCH64_RELATIVE entries come first
+    // P5c: address-valued .data fields. A defined target becomes a
+    // RELATIVE entry (counted in DT_RELACOUNT, file bytes carry the
+    // link-time address); an import becomes an ABS64 entry after the
+    // RELATIVE run, like the GLOB_DATs.
+    std::set<std::string> definedNames;
+    for(const auto& e:spec.exports)definedNames.insert(e.name);
+    for(const auto& g:globals)definedNames.insert(g.name);
+    uint64_t nDataRelDefined=0,nDataRelImport=0;
+    for(const auto& r:spec.dataRelocs)
+        (definedNames.count(r.symbol)?nDataRelDefined:nDataRelImport)++;
+    const uint64_t nRel=1+nDef+nFunc+(hasInit?1u:0u)+nDataRelDefined;  // R_AARCH64_RELATIVE entries come first
     // P5 device rounds 1-3: + one TLSDESC descriptor relocation per
     // thread-local. They go last: DT_RELACOUNT below counts the run of
     // RELATIVE entries the loader may apply in one pass, and that only
     // holds while nothing else is interleaved.
-    const uint64_t nRelaDyn=nRel+nIO+nTls;             // + one R_AARCH64_GLOB_DAT per data import
+    const uint64_t nRelaDyn=nRel+nIO+nTls+nDataRelImport;  // + one R_AARCH64_GLOB_DAT per data import
     const uint64_t relaDynOff=alignUp(gnuHashOff+gnuHashSize,8),relaDynSize=nRelaDyn*sizeof(Rela);
     const uint64_t relaPltOff=alignUp(relaDynOff+relaDynSize,8),relaPltSize=uint64_t(nIF)*sizeof(Rela);
     uint64_t seg0End=relaPltOff+relaPltSize;
@@ -2810,6 +2879,40 @@ void writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
             Rela r{};r.offset=gotVaddr+8*(nDef+nIO+i);r.info=1027;r.addend=(int64_t)v;relas.push_back(r);
             gatAddr[gatSymbol(spec.funcAddrRefs[i])]=gotVaddr+8*(nDef+nIO+i);
         }
+    }
+    std::vector<uint8_t> dataBytes=spec.data;
+    {
+        std::map<std::string,uint64_t> definedVaddr;
+        for(const auto& e:spec.exports)definedVaddr[e.name]=textVaddr+e.offset;
+        for(const auto& g:globals)
+            definedVaddr[g.name]=(g.kind==1?dataVaddr:(g.kind==3?rodataVaddr:bssVaddr))+g.offset;
+        std::vector<Rela> importRelas;
+        for(const auto& r:spec.dataRelocs){
+            if(r.offset>dataBytes.size()||dataBytes.size()-r.offset<8)
+                throw Error("internal error: data relocation out of bounds for '"+r.symbol+"'");
+            auto it=definedVaddr.find(r.symbol);
+            if(it!=definedVaddr.end()){
+                const uint64_t v=it->second+(uint64_t)r.addend;
+                put64(dataBytes,(size_t)r.offset,v);
+                Rela rel{};rel.offset=dataVaddr+r.offset;rel.info=1027;rel.addend=(int64_t)v;
+                relas.push_back(rel);
+            }else{
+                auto di=dynIndex.find(r.symbol);
+                if(di==dynIndex.end())
+                    throw Error("data relocation references unknown symbol '"+r.symbol+"'");
+                Rela rel{};rel.offset=dataVaddr+r.offset;
+                rel.info=((uint64_t)di->second<<32)|kRelAbs64;rel.addend=r.addend;
+                importRelas.push_back(rel);
+            }
+        }
+        // ABS64 imports ride after the RELATIVE run; they are appended
+        // to `relas` once the GLOB_DAT/TLSDESC entries are in (below,
+        // via this stash in gatAddr-independent form).
+        for(const auto& rel:importRelas)relas.push_back(rel);
+        // NOTE: import ABS64 entries now sit between the RELATIVE run
+        // and the GLOB_DATs. DT_RELACOUNT counts only the leading
+        // RELATIVE run, which stays unbroken; entries after it may be
+        // in any order.
     }
     for(size_t i=0;i<nIO;++i){
         const uint64_t slot=gotVaddr+8*(nDef+i);
@@ -3117,7 +3220,7 @@ void writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     pad(verDefOff);o.write((const char*)verDef.data(),(std::streamsize)verDefSize);
     pad(verNeedOff);o.write((const char*)verNeed.data(),(std::streamsize)verNeedSize);
     pad(rodataVaddr);if(rodataSize)o.write((const char*)spec.rodata.data(),(std::streamsize)spec.rodata.size());
-    pad(dataVaddr);if(dataSize)o.write((const char*)spec.data.data(),(std::streamsize)spec.data.size());
+    pad(dataVaddr);if(dataSize)o.write((const char*)dataBytes.data(),(std::streamsize)dataBytes.size());
     if(hasInit){pad(initArrVaddr);uint64_t v=textVaddr+uint64_t(spec.initOffset);for(int k=0;k<8;++k)o.put((char)uint8_t(v>>(k*8)));}
     pad(gotPltVaddr);o.write((const char*)gotPlt.data(),(std::streamsize)gotPlt.size());
     pad(gotVaddr);if(gotSize)o.write((const char*)got.data(),(std::streamsize)got.size());
@@ -3205,6 +3308,7 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
     struct Def{uint64_t off;uint32_t kind;uint64_t size;}; // 0 = .text, 1 = .data, 2 = .bss, 3 = .rodata, 4 = .tdata (TLS), 5 = .tbss (TLS)
     std::map<std::string,Def> definitions;
     std::vector<LinkPending> pending;
+    std::vector<DataReloc> mergedDataRelocs;
     std::map<size_t,std::string> initNameByInput;
     // v0.23.77-dev (audit A-21): symbol -> input that defines it, and the
     // symbols each input's run-time initializer touches.
@@ -3293,6 +3397,8 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
             auto inserted=definitions.emplace(defName,def);if(!inserted.second)throw Error("duplicate global symbol '"+defName+"' across input objects");
         }
         for(const auto& r:obj.relocs)pending.push_back({textBase+r.offset,remapPrivateStringSymbol(r.symbol,i),r.addend,r.type,i});
+        for(const auto& r:obj.dataRelocs)
+            mergedDataRelocs.push_back({dataBase+r.offset,remapPrivateStringSymbol(r.symbol,i),r.addend});
         if(!obj.debugLine.empty()){
             const uint64_t dlBase=mergedDebugLine.size();
             mergedDebugLine.insert(mergedDebugLine.end(),obj.debugLine.begin(),obj.debugLine.end());
@@ -3360,7 +3466,7 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
         initEndOff=mergedText.size();for(int k=0;k<4;++k)mergedText.push_back(uint8_t(0xd65f03c0u>>(k*8)));hasInitEnd=true;
     }
     SoDynSpec spec;spec.soname=sonameIn.empty()?baseNameOf(output):sonameIn;spec.needed=needed;spec.stripSymtab=stripSymtab;
-    spec.data=mergedData;spec.rodata=mergedRodata;spec.bssSize=mergedBss;
+    spec.data=mergedData;spec.dataRelocs=mergedDataRelocs;spec.rodata=mergedRodata;spec.bssSize=mergedBss;
     spec.rodataAlign=maxRodataAlign;
     spec.tlsAlign=maxTlsAlign;
     // v0.23.52-dev: the merged thread-local block. .tbss starts at the first
@@ -3401,6 +3507,12 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
             if(defFuncs.count(base)){ if(funcAddrSeen.insert(base).second) spec.funcAddrRefs.push_back(base); continue; }
             if(impO.insert(base).second)spec.importObjects.push_back(base);
         }
+    }
+    // P5c: a data-relocation target this link does not define is an
+    // object import (ABS64 against its dynsym entry).
+    for(const auto& r:mergedDataRelocs){
+        if(defFuncs.count(r.symbol)||defObjs.count(r.symbol))continue;
+        if(impO.insert(r.symbol).second)spec.importObjects.push_back(r.symbol);
     }
     if(spec.exports.empty())throw Error("shared object must export at least one function");
     // v0.23.82-dev: auto-emit DT_NEEDED for extern NDK/system imports, the
@@ -3491,6 +3603,7 @@ void linkObjects(const std::vector<std::string>& inputs,const std::string& outpu
     struct Def{uint64_t off;uint32_t kind;uint64_t size;}; // 0 = .text, 1 = .data, 2 = .bss, 3 = .rodata, 4 = .tls
     std::map<std::string,Def> definitions;
     std::vector<LinkPending> pending;uint64_t entryOffset=0;size_t startCount=0;size_t entryInput=0;uint64_t maxAlign=4;
+    std::vector<DataReloc> mergedDataRelocs;
     uint64_t maxDataAlign=4,maxBssAlign=4;
     uint64_t maxRodataAlign=1;
     std::map<size_t,std::string> initNameByInput;
@@ -3593,6 +3706,8 @@ void linkObjects(const std::vector<std::string>& inputs,const std::string& outpu
             }
         }
         for(const auto& r:obj.relocs)pending.push_back({textBase+r.offset,remapPrivateStringSymbol(r.symbol,i),r.addend,r.type,i});
+        for(const auto& r:obj.dataRelocs)
+            mergedDataRelocs.push_back({dataBase+r.offset,remapPrivateStringSymbol(r.symbol,i),r.addend});
         if(!obj.debugLine.empty()){
             const uint64_t dlBase=mergedDebugLine.size();
             mergedDebugLine.insert(mergedDebugLine.end(),obj.debugLine.begin(),obj.debugLine.end());
@@ -3738,6 +3853,22 @@ void linkObjects(const std::vector<std::string>& inputs,const std::string& outpu
     // PC-relative throughout) may address a function directly — this is what
     // makes `let fp: ptr = f; f(…)` work outside a shared object.
     resolveRelocations(mergedText,pending,symbolVaddr,symbolKind,textVaddr,/*funcAddrDirect=*/true,tlsVaddr);
+    // P5c: address-valued .data fields. ET_EXEC has fixed addresses,
+    // so the link writes them outright. A static PIE (etype 3) has
+    // no dynamic relocations in this writer, so an absolute address
+    // in .data would be wrong wherever it loads: refuse it rather
+    // than emit a silently broken image.
+    if(!mergedDataRelocs.empty()&&etype==3)
+        throw Error("address-valued aggregate fields are not supported in a static PIE (no dynamic relocations); use build-elf or build-so");
+    for(const auto& r:mergedDataRelocs){
+        auto it=symbolVaddr.find(r.symbol);
+        if(it==symbolVaddr.end())
+            throw Error("data relocation references undefined symbol '"+r.symbol+"'");
+        if(r.offset>mergedData.size()||mergedData.size()-r.offset<8)
+            throw Error("internal error: data relocation out of bounds for '"+r.symbol+"'");
+        const uint64_t v=it->second+(uint64_t)r.addend;
+        for(int k=0;k<8;++k)mergedData[(size_t)r.offset+k]=uint8_t(v>>(k*8));
+    }
     // Now that the image has addresses, fill in the ones the line programs were
     // written with placeholders for. A unit's rows are relative to its own text,
     // so each patch site gets the virtual address that object's text starts at.

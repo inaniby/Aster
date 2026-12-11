@@ -176,6 +176,12 @@ std::vector<DexClass> buildCarrierClasses(const CarrierOptions& options) {
     activity.superName = superBinary;
     activity.accessFlags = kPublic;
     activity.carrier = true;
+    // P5c HAL: Runnable is what the runtime's Handler.post(activity)
+    // UI wake-up already assumed; Choreographer$FrameCallback is
+    // the 安卓窗口 frame-presentation path (doFrame -> native).
+    activity.interfaces.push_back("java/lang/Runnable");
+    activity.interfaces.push_back(
+        "android/view/Choreographer$FrameCallback");
     activity.fields.push_back(nativeHandleField());
 
     {  // <init>()V
@@ -315,8 +321,27 @@ std::vector<DexClass> buildCarrierClasses(const CarrierOptions& options) {
         "nativeOnPermissionResult", "(JI[Ljava/lang/String;[I)V"));
     activity.methods.push_back(nativeMethod(
         "nativeOnActivityResult", "(JIILandroid/content/Intent;)V"));
+    {  // run()V (Runnable): forward to nativeOnUiResume.
+        Body b;
+        b.invoke(kInvokeStatic, activityDesc, "nativeOnUiResume", "()V",
+                 {});
+        b.returnVoid();
+        activity.methods.push_back(
+            method("run", "()V", kPublic, 1, 1, 0, std::move(b)));
+    }
+    {  // doFrame(J)V (Choreographer$FrameCallback): forward the
+        // frame time to nativeOnFrame. v0 this, v1/v2 frame time.
+        Body b;
+        b.invoke(kInvokeStatic, activityDesc, "nativeOnFrame", "(J)V",
+                 {1, 2});
+        b.returnVoid();
+        activity.methods.push_back(
+            method("doFrame", "(J)V", kPublic, 3, 3, 2, std::move(b)));
+    }
     activity.methods.push_back(
         nativeMethod("nativeOnTaskEvent", "(JIJ)V"));
+    activity.methods.push_back(nativeMethod("nativeOnUiResume", "()V"));
+    activity.methods.push_back(nativeMethod("nativeOnFrame", "(J)V"));
 
     std::vector<DexClass> classes;
     classes.push_back(std::move(activity));

@@ -1,0 +1,573 @@
+// td_hal_common.ast -- P5c HAL common half (MASTER-PLAN P5c,
+// S4-HAL-1..13 all (a); design ~/workspace/tiedirect-hal-m2/).
+// Implementation language .ast (S4-AT-29), not the design draft's C
+// shape. This file owns: the ABI layouts, the three ops tables and
+// the target descriptor table (address-valued aggregate fields, so
+// the tables land in the .so as .data bytes + RELATIVE relocations
+// an independent verifier can prove from bytes alone), the error
+// slot, the thin wrappers (upper layers call only td_hal_*; a null
+// table or null slot is E_NOTIMPL, never a crash), and the shared
+// alloc/copy/wait/query implementations both Android drivers and
+// the Linux ELF reservation share. Driver files supply only
+// probe/init/fill_launch/submit.
+//
+// ABI contract (shared with the verifier worker, do not drift):
+//   errors OK0 E_UNSUPPORTED1 E_NOTIMPL2 E_NOMEM3 E_TIMEOUT4
+//          E_BADARG5 E_NO_WINDOW6 E_NO_JVM7 E_IO8; a success does
+//          not clear the last-error slot.
+//   td_hal_ops_t 64B: probe/init/alloc/copy/submit/wait_fence/
+//          fill_launch/query_info at +0..+56.
+//   descriptor 48B: target_id+0 flags u32+8 pad+12 name+16
+//          arch+24 ops+32 reserved+40; td_hal_targets has 4 entries
+//          (android-native-aarch64, android-activity-aarch64,
+//          linux-elf-aarch64, NULL terminator).
+//   td_hal_info_t 128B per DESIGN 2.5 offsets.
+//   ctx 64B, work/prog 64B, launch 96B per the P5c task contract.
+// Return convention (DESIGN 2.2): probe -> descriptor ptr or null;
+// init/copy/submit/wait_fence/fill_launch/query_info -> 1 ok / 0
+// fail with the code in the last-error slot; alloc -> ptr or null.
+
+extern fn td_log(is_warn: i32, msg: ptr) : void;
+extern fn td_log_buf_str(buf: ptr, pos: i32, s: ptr) : i32;
+extern fn td_log_buf_int(buf: ptr, pos: i32, v: i32) : i32;
+extern fn td_log_buf_flush(is_warn: i32, buf: ptr) : void;
+extern fn malloc(size: i64) : ptr;
+extern fn free(p: ptr) : void;
+extern fn memcpy(dst: ptr, src: ptr, n: i64) : ptr;
+extern fn memset(dst: ptr, byte: i32, n: i64) : ptr;
+extern fn strcmp(a: ptr, b: ptr) : i32;
+extern fn clock_gettime(clk: i32, ts: ptr) : i32;
+extern fn pthread_once(control: ptr, init_fn: ptr) : i32;
+extern fn pthread_mutex_lock(mutex: ptr) : i32;
+extern fn pthread_mutex_unlock(mutex: ptr) : i32;
+extern fn pthread_cond_init(cond: ptr, attr: ptr) : i32;
+extern fn pthread_condattr_init(attr: ptr) : i32;
+extern fn pthread_condattr_setclock(attr: ptr, clockid: i32) : i32;
+extern fn pthread_condattr_destroy(attr: ptr) : i32;
+extern fn pthread_cond_timedwait(cond: ptr, mutex: ptr, abstime: ptr) : i32;
+extern fn pthread_cond_broadcast(cond: ptr) : i32;
+extern fn td_native_window() : ptr;
+extern fn td_rt_android_fn(idx: i32) : ptr;
+
+const TD_HAL_OK: i32 = 0;
+const TD_HAL_E_UNSUPPORTED: i32 = 1;
+const TD_HAL_E_NOTIMPL: i32 = 2;
+const TD_HAL_E_NOMEM: i32 = 3;
+const TD_HAL_E_TIMEOUT: i32 = 4;
+const TD_HAL_E_BADARG: i32 = 5;
+const TD_HAL_E_NO_WINDOW: i32 = 6;
+const TD_HAL_E_NO_JVM: i32 = 7;
+const TD_HAL_E_IO: i32 = 8;
+
+struct TdHalOps {
+    probe: ptr, init: ptr, alloc: ptr, copy: ptr,
+    submit: ptr, wait_fence: ptr, fill_launch: ptr, query_info: ptr
+}
+struct TdHalTarget {
+    target_id: ptr, flags: u32, pad: u32,
+    name: ptr, arch: ptr, ops: ptr, reserved: u64
+}
+// Four descriptors end to end = the 192-byte td_hal_targets table.
+// (A struct of four entries, because an array global repeats one
+// literal; the byte layout is the descriptor array either way.)
+struct TdHalTargets {
+    native: TdHalTarget, activity: TdHalTarget,
+    linux_elf: TdHalTarget, terminator: TdHalTarget
+}
+
+// ---- the three ops tables ---------------------------------------
+// alloc/copy/wait_fence/query_info slots point at the one shared
+// implementation in this file for every target (S4-HAL-13 (a));
+// probe/init/fill_launch/submit point at each driver's own impl.
+let td_hal_ops_table_android_native: TdHalOps = TdHalOps {
+    td_hal_impl_android_native_probe,
+    td_hal_impl_android_native_init,
+    td_hal_impl_common_alloc,
+    td_hal_impl_common_copy,
+    td_hal_impl_android_native_submit,
+    td_hal_impl_common_wait_fence,
+    td_hal_impl_android_native_fill_launch,
+    td_hal_impl_common_query_info
+};
+let td_hal_ops_table_android_activity: TdHalOps = TdHalOps {
+    td_hal_impl_android_activity_probe,
+    td_hal_impl_android_activity_init,
+    td_hal_impl_common_alloc,
+    td_hal_impl_common_copy,
+    td_hal_impl_android_activity_submit,
+    td_hal_impl_common_wait_fence,
+    td_hal_impl_android_activity_fill_launch,
+    td_hal_impl_common_query_info
+};
+let td_hal_ops_table_linux_elf: TdHalOps = TdHalOps {
+    td_hal_impl_linux_elf_probe,
+    td_hal_impl_linux_elf_init,
+    td_hal_impl_common_alloc,
+    td_hal_impl_common_copy,
+    td_hal_impl_linux_elf_submit,
+    td_hal_impl_common_wait_fence,
+    td_hal_impl_linux_elf_fill_launch,
+    td_hal_impl_common_query_info
+};
+
+// flags: bit0 needs DEX, bit1 needs surface, bit2 has title bar,
+// bit3 reserved ELF.
+let td_hal_targets: TdHalTargets = TdHalTargets {
+    TdHalTarget {
+        "android-native-aarch64", 2, 0,
+        "Android native window (AArch64)", "aarch64",
+        &td_hal_ops_table_android_native, 0
+    },
+    TdHalTarget {
+        "android-activity-aarch64", 5, 0,
+        "Android activity window (AArch64)", "aarch64",
+        &td_hal_ops_table_android_activity, 0
+    },
+    TdHalTarget {
+        "linux-elf-aarch64", 8, 0,
+        "Linux ELF (AArch64, reserved)", "aarch64",
+        &td_hal_ops_table_linux_elf, 0
+    },
+    TdHalTarget { 0, 0, 0, 0, 0, 0, 0 }
+};
+
+// ---- HAL state ----------------------------------------------------
+let td_hal_ops_table: ptr = ptr(0);
+let td_hal_current_target: ptr = ptr(0);
+let g_td_hal_last_error: i32 = 0;
+let g_td_hal_initialized: i32 = 0;
+let g_td_hal_sdk_api: i64 = 0;
+let g_td_hal_frames_submitted: i64 = 0;
+let g_td_hal_frames_presented: i64 = 0;
+let g_td_hal_alloc_bytes: i64 = 0;
+let g_td_hal_alloc_count: i64 = 0;
+let g_td_hal_pending_sem: ptr = ptr(0);
+let g_td_hal_pending_callback: ptr = ptr(0);
+let g_td_hal_pending_user: ptr = ptr(0);
+// ctx snapshot from the successful init (carrier/env/activity/
+// native_activity/window), for query and the drivers.
+let g_td_hal_ctx_carrier: ptr = ptr(0);
+let g_td_hal_ctx_env: ptr = ptr(0);
+let g_td_hal_ctx_activity: ptr = ptr(0);
+let g_td_hal_ctx_native_activity: ptr = ptr(0);
+let g_td_hal_ctx_window: ptr = ptr(0);
+// Sync storage: 64 zero bytes cover bionic (mutex 40 / cond 48) and
+// glibc aarch64 (48 / 48); zero is the static initializer on both.
+let g_td_hal_lock: u8[64] @align(8) = 0;
+let g_td_hal_cond: u8[64] @align(8) = 0;
+let g_td_hal_once: i64[1] = 0;
+let g_td_hal_fence_word: i64 = 0;
+
+fn td_hal_at(p: ptr, off: i64) : ptr { return ptr(i64(p) + off); }
+fn td_hal_load_i32(p: ptr) : i32 {
+    let v: i64 = i64(load_u8(p));
+    v = v + i64(load_u8(td_hal_at(p, 1))) * 256;
+    v = v + i64(load_u8(td_hal_at(p, 2))) * 65536;
+    v = v + i64(load_u8(td_hal_at(p, 3))) * 16777216;
+    if (v >= 2147483648) { v = v - 4294967296; }
+    return i32(v);
+}
+fn td_hal_store_i32(p: ptr, v: i32) : void {
+    store_u8(p, v);
+    store_u8(td_hal_at(p, 1), i32(v >> 8));
+    store_u8(td_hal_at(p, 2), i32(v >> 16));
+    store_u8(td_hal_at(p, 3), i32(v >> 24));
+}
+fn td_hal_fail(code: i32) : i32 {
+    g_td_hal_last_error = code;
+    return 0;
+}
+fn td_hal_last_error() : i32 { return g_td_hal_last_error; }
+fn td_hal_is_initialized() : i32 { return g_td_hal_initialized; }
+
+// Condvar on CLOCK_MONOTONIC, initialized once. The zero storage is
+// a valid static condvar on both libcs, but its clock would be
+// realtime; wait_fence deadlines are monotonic, so re-init with a
+// monotonic attr before first use.
+fn td_hal_sync_init() : void {
+    let attr: u8[16] = 0;
+    if (pthread_condattr_init(ptr(&attr[0])) == 0) {
+        pthread_condattr_setclock(ptr(&attr[0]), 1);
+        pthread_cond_init(ptr(&g_td_hal_cond[0]), ptr(&attr[0]));
+        pthread_condattr_destroy(ptr(&attr[0]));
+    }
+}
+fn td_hal_ensure_sync() : void {
+    pthread_once(ptr(&g_td_hal_once[0]), td_hal_sync_init);
+}
+fn td_hal_lock() : void {
+    td_hal_ensure_sync();
+    pthread_mutex_lock(ptr(&g_td_hal_lock[0]));
+}
+fn td_hal_unlock() : void {
+    pthread_mutex_unlock(ptr(&g_td_hal_lock[0]));
+}
+
+// Signal a work semaphore: *sem += 1 under the HAL lock, then
+// broadcast so a condvar waiter re-checks. A null sem is a no-op
+// (fire-and-forget work).
+fn td_hal_signal_sem(sem: ptr) : void {
+    if (sem == ptr(0)) { return; }
+    td_hal_lock();
+    store_i64(sem, load_i64(sem) + 1);
+    pthread_cond_broadcast(ptr(&g_td_hal_cond[0]));
+    td_hal_unlock();
+}
+
+// Linear scan of td_hal_targets (S4-HAL-4 (a)); null target_id or
+// no match returns null. Does not touch the error slot: callers
+// decide whether a miss is E_UNSUPPORTED.
+fn td_hal_scan_targets(target_id: ptr) : ptr {
+    if (target_id == ptr(0)) { return ptr(0); }
+    let base: ptr = ptr(&td_hal_targets);
+    let i: i64 = 0;
+    while (i < 4) {
+        let desc: ptr = td_hal_at(base, i * 48);
+        let id: ptr = load_ptr(desc);
+        if (id == ptr(0)) { return ptr(0); }
+        if (strcmp(id, target_id) == 0) { return desc; }
+        i = i + 1;
+    }
+    return ptr(0);
+}
+
+// ---- wrappers (the only surface upper layers call) ----------------
+fn td_hal_probe(target_id: ptr) : ptr {
+    let desc: ptr = td_hal_scan_targets(target_id);
+    if (desc == ptr(0)) {
+        g_td_hal_last_error = TD_HAL_E_UNSUPPORTED;
+        return ptr(0);
+    }
+    return desc;
+}
+
+fn td_hal_select_target(target_id: ptr) : i32 {
+    let desc: ptr = td_hal_probe(target_id);
+    if (desc == ptr(0)) { return 0; }
+    if (td_hal_current_target != desc) {
+        td_hal_current_target = desc;
+        td_hal_ops_table = load_ptr(td_hal_at(desc, 32));
+        g_td_hal_initialized = 0;
+        g_td_hal_pending_sem = ptr(0);
+        g_td_hal_pending_callback = ptr(0);
+        g_td_hal_pending_user = ptr(0);
+    }
+    return 1;
+}
+
+fn td_hal_slot(index: i64) : ptr {
+    if (td_hal_ops_table == ptr(0)) { return ptr(0); }
+    return load_ptr(td_hal_at(td_hal_ops_table, index * 8));
+}
+
+fn td_hal_init(ctx: ptr) : i32 {
+    if (g_td_hal_initialized != 0) { return 1; }
+    let f: fn(ptr) : i32 = td_hal_slot(1);
+    if (i64(f) == 0) { return td_hal_fail(TD_HAL_E_NOTIMPL); }
+    if (f(ctx) == 0) { return 0; }
+    g_td_hal_initialized = 1;
+    return 1;
+}
+
+fn td_hal_alloc(bytes: i64, flags: i32) : ptr {
+    let f: fn(i64, i32) : ptr = td_hal_slot(2);
+    if (i64(f) == 0) {
+        g_td_hal_last_error = TD_HAL_E_NOTIMPL;
+        return ptr(0);
+    }
+    return f(bytes, flags);
+}
+
+fn td_hal_copy(dst: ptr, src: ptr, bytes: i64) : i32 {
+    let f: fn(ptr, ptr, i64) : i32 = td_hal_slot(3);
+    if (i64(f) == 0) { return td_hal_fail(TD_HAL_E_NOTIMPL); }
+    return f(dst, src, bytes);
+}
+
+fn td_hal_submit(work: ptr) : i32 {
+    let f: fn(ptr) : i32 = td_hal_slot(4);
+    if (i64(f) == 0) { return td_hal_fail(TD_HAL_E_NOTIMPL); }
+    return f(work);
+}
+
+fn td_hal_wait_fence(sem: ptr, target: i64, timeout_ms: i32) : i32 {
+    let f: fn(ptr, i64, i32) : i32 = td_hal_slot(5);
+    if (i64(f) == 0) { return td_hal_fail(TD_HAL_E_NOTIMPL); }
+    return f(sem, target, timeout_ms);
+}
+
+fn td_hal_fill_launch(out: ptr, prog: ptr) : i32 {
+    let f: fn(ptr, ptr) : i32 = td_hal_slot(6);
+    if (i64(f) == 0) { return td_hal_fail(TD_HAL_E_NOTIMPL); }
+    return f(out, prog);
+}
+
+fn td_hal_query_info(out: ptr) : i32 {
+    let f: fn(ptr) : i32 = td_hal_slot(7);
+    if (i64(f) == 0) { return td_hal_fail(TD_HAL_E_NOTIMPL); }
+    return f(out);
+}
+
+// A frame really presented: the 安卓窗口 Choreographer doFrame
+// callback, or the 安卓原生窗口 unlockAndPost success path in the
+// native driver. This is the only place frames_presented grows;
+// submit never counts a presentation. Signals the pending frame
+// work's semaphore and runs its callback, if any.
+fn td_hal_on_frame_presented(frame_time_ns: i64) : void {
+    td_hal_lock();
+    g_td_hal_frames_presented = g_td_hal_frames_presented + 1;
+    let sem: ptr = g_td_hal_pending_sem;
+    let callback: ptr = g_td_hal_pending_callback;
+    let user: ptr = g_td_hal_pending_user;
+    g_td_hal_pending_sem = ptr(0);
+    g_td_hal_pending_callback = ptr(0);
+    g_td_hal_pending_user = ptr(0);
+    td_hal_unlock();
+    if (sem != ptr(0)) { td_hal_signal_sem(sem); }
+    if (callback != ptr(0)) {
+        let cb: fn(ptr) : void = callback;
+        cb(user);
+    }
+}
+
+// Register the one in-flight frame work (activity carrier). A
+// second frame submit while one is pending is E_IO, not an
+// overwrite: the first waiter's semaphore must not be lost.
+fn td_hal_pending_frame_begin(work: ptr) : i32 {
+    td_hal_lock();
+    if (g_td_hal_pending_sem != ptr(0) ||
+        g_td_hal_pending_callback != ptr(0)) {
+        td_hal_unlock();
+        return td_hal_fail(TD_HAL_E_IO);
+    }
+    g_td_hal_pending_sem = load_ptr(td_hal_at(work, 32));
+    g_td_hal_pending_callback = load_ptr(td_hal_at(work, 40));
+    g_td_hal_pending_user = load_ptr(td_hal_at(work, 48));
+    td_hal_unlock();
+    return 1;
+}
+fn td_hal_pending_frame_abort() : void {
+    td_hal_lock();
+    g_td_hal_pending_sem = ptr(0);
+    g_td_hal_pending_callback = ptr(0);
+    g_td_hal_pending_user = ptr(0);
+    td_hal_unlock();
+}
+fn td_hal_count_submitted() : void {
+    td_hal_lock();
+    g_td_hal_frames_submitted = g_td_hal_frames_submitted + 1;
+    td_hal_unlock();
+}
+
+// ---- shared implementations ---------------------------------------
+// alloc: libc malloc + accounting (S4-HAL-6 (a)). flags bit0 zero,
+// bit1 page-align (4096); any other bit is E_BADARG. A 64-byte
+// header before the user pointer carries magic/raw/bytes so
+// td_hal_free can validate and debit the account.
+fn td_hal_impl_common_alloc(bytes: i64, flags: i32) : ptr {
+    if (bytes <= 0) {
+        g_td_hal_last_error = TD_HAL_E_BADARG;
+        return ptr(0);
+    }
+    if ((flags & (0 - 4)) != 0) {
+        g_td_hal_last_error = TD_HAL_E_BADARG;
+        return ptr(0);
+    }
+    let align: i64 = 16;
+    if ((flags & 2) != 0) { align = 4096; }
+    let total: i64 = bytes + 64 + align;
+    let raw: ptr = malloc(total);
+    if (raw == ptr(0)) {
+        g_td_hal_last_error = TD_HAL_E_NOMEM;
+        return ptr(0);
+    }
+    let user_addr: i64 = (i64(raw) + 64 + align - 1) & (0 - align);
+    let user: ptr = ptr(user_addr);
+    let header: ptr = td_hal_at(user, 0 - 64);
+    store_i64(header, 6076495858585858585);
+    store_i64(td_hal_at(header, 8), i64(raw));
+    store_i64(td_hal_at(header, 16), bytes);
+    store_i64(td_hal_at(header, 24), i64(flags));
+    if ((flags & 1) != 0) { memset(user, 0, bytes); }
+    td_hal_lock();
+    g_td_hal_alloc_bytes = g_td_hal_alloc_bytes + bytes;
+    g_td_hal_alloc_count = g_td_hal_alloc_count + 1;
+    td_hal_unlock();
+    return user;
+}
+
+fn td_hal_free(p: ptr) : i32 {
+    if (p == ptr(0)) { return td_hal_fail(TD_HAL_E_BADARG); }
+    let header: ptr = td_hal_at(p, 0 - 64);
+    if (load_i64(header) != 6076495858585858585) {
+        return td_hal_fail(TD_HAL_E_BADARG);
+    }
+    let raw: ptr = ptr(load_i64(td_hal_at(header, 8)));
+    let bytes: i64 = load_i64(td_hal_at(header, 16));
+    store_i64(header, 0);
+    td_hal_lock();
+    g_td_hal_alloc_bytes = g_td_hal_alloc_bytes - bytes;
+    g_td_hal_alloc_count = g_td_hal_alloc_count - 1;
+    td_hal_unlock();
+    free(raw);
+    return 1;
+}
+
+// copy: memcpy + barrier. 0 bytes is a legal no-op (S4-HAL-3
+// recommendation); null pointers and overlap are E_BADARG.
+fn td_hal_impl_common_copy(dst: ptr, src: ptr, bytes: i64) : i32 {
+    if (bytes < 0) { return td_hal_fail(TD_HAL_E_BADARG); }
+    if (bytes == 0) { return 1; }
+    if (dst == ptr(0) || src == ptr(0)) {
+        return td_hal_fail(TD_HAL_E_BADARG);
+    }
+    let d: i64 = i64(dst);
+    let s: i64 = i64(src);
+    if (d < s + bytes && s < d + bytes) {
+        return td_hal_fail(TD_HAL_E_BADARG);
+    }
+    memcpy(dst, src, bytes);
+    // Release barrier (STLR): the copy is visible before any later
+    // semaphore signal a waiter can observe.
+    atomic_store_i64(ptr(&g_td_hal_fence_word),
+                     load_i64(ptr(&g_td_hal_fence_word)) + 1);
+    return 1;
+}
+
+// wait_fence: short spin, then condvar suspension; always bounded
+// by timeout_ms (S4-HAL-7 (a)); timeout 0 checks once.
+fn td_hal_impl_common_wait_fence(sem: ptr, target: i64,
+                                 timeout_ms: i32) : i32 {
+    if (sem == ptr(0)) { return td_hal_fail(TD_HAL_E_BADARG); }
+    if (timeout_ms < 0) { return td_hal_fail(TD_HAL_E_BADARG); }
+    if (atomic_load_i64(sem) >= target) { return 1; }
+    if (timeout_ms == 0) { return td_hal_fail(TD_HAL_E_TIMEOUT); }
+    let spin: i32 = 0;
+    while (spin < 4000) {
+        if (atomic_load_i64(sem) >= target) { return 1; }
+        spin = spin + 1;
+    }
+    let now: i64[2] = 0;
+    clock_gettime(1, ptr(&now[0]));
+    let deadline_sec: i64 = now[0] + i64(timeout_ms) / 1000;
+    let deadline_nsec: i64 = now[1] + (i64(timeout_ms) % 1000) * 1000000;
+    if (deadline_nsec >= 1000000000) {
+        deadline_nsec = deadline_nsec - 1000000000;
+        deadline_sec = deadline_sec + 1;
+    }
+    let deadline: i64[2] = 0;
+    deadline[0] = deadline_sec;
+    deadline[1] = deadline_nsec;
+    td_hal_lock();
+    let rc: i32 = 0;
+    while (load_i64(sem) < target && rc == 0) {
+        rc = pthread_cond_timedwait(ptr(&g_td_hal_cond[0]),
+                                    ptr(&g_td_hal_lock[0]),
+                                    ptr(&deadline[0]));
+    }
+    let done: i64 = load_i64(sem);
+    td_hal_unlock();
+    if (done >= target) { return 1; }
+    return td_hal_fail(TD_HAL_E_TIMEOUT);
+}
+
+// Execute a write_pattern work (kind 1) synchronously and signal
+// its semaphore. Shared by both Android drivers' submit; the
+// pattern is out[i] = i*3 + base as u32 (M2's kernel shape).
+fn td_hal_impl_common_run_write_pattern(work: ptr) : i32 {
+    let out: ptr = load_ptr(td_hal_at(work, 8));
+    let count: i64 = load_i64(td_hal_at(work, 16));
+    let base: i64 = load_i64(td_hal_at(work, 24));
+    if (out == ptr(0) || count < 0) {
+        return td_hal_fail(TD_HAL_E_BADARG);
+    }
+    let i: i64 = 0;
+    while (i < count) {
+        td_hal_store_i32(td_hal_at(out, i * 4), i32(i * 3 + base));
+        i = i + 1;
+    }
+    let callback: ptr = load_ptr(td_hal_at(work, 40));
+    if (callback != ptr(0)) {
+        let cb: fn(ptr) : void = callback;
+        cb(load_ptr(td_hal_at(work, 48)));
+    }
+    td_hal_signal_sem(load_ptr(td_hal_at(work, 32)));
+    return 1;
+}
+
+fn td_hal_carrier_name() : ptr {
+    if (td_hal_current_target == ptr(0)) { return ptr(0); }
+    let id: ptr = load_ptr(td_hal_current_target);
+    if (strcmp(id, "android-native-aarch64") == 0) { return "native"; }
+    if (strcmp(id, "android-activity-aarch64") == 0) {
+        return "activity";
+    }
+    if (strcmp(id, "linux-elf-aarch64") == 0) { return "elf"; }
+    return ptr(0);
+}
+
+// query_info: the 128-byte DESIGN 2.5 structure. Window geometry
+// comes from the 安卓原生窗口 ANativeWindow when one is live; the
+// 安卓窗口 carrier has no native window, so width/height/format
+// stay 0 there (recorded deviation in src/hal/README.md).
+fn td_hal_impl_common_query_info(out: ptr) : i32 {
+    if (out == ptr(0)) { return td_hal_fail(TD_HAL_E_BADARG); }
+    memset(out, 0, 128);
+    let desc: ptr = td_hal_current_target;
+    if (desc != ptr(0)) {
+        store_i64(out, i64(load_ptr(desc)));
+        store_i64(td_hal_at(out, 16), i64(load_ptr(td_hal_at(desc, 24))));
+    }
+    store_i64(td_hal_at(out, 8), i64(td_hal_carrier_name()));
+    store_i64(td_hal_at(out, 24), g_td_hal_sdk_api);
+    let flags: i32 = 0;
+    let window: ptr = td_native_window();
+    if (window != ptr(0)) {
+        let get_width: ptr = td_rt_android_fn(14);
+        let get_height: ptr = td_rt_android_fn(15);
+        let get_format: ptr = td_rt_android_fn(16);
+        if (get_width != ptr(0)) {
+            let f: fn(ptr) : i32 = get_width;
+            store_i64(td_hal_at(out, 32), i64(f(window)));
+        }
+        if (get_height != ptr(0)) {
+            let f: fn(ptr) : i32 = get_height;
+            store_i64(td_hal_at(out, 40), i64(f(window)));
+        }
+        if (get_format != ptr(0)) {
+            let f: fn(ptr) : i32 = get_format;
+            td_hal_store_i32(td_hal_at(out, 48), f(window));
+        }
+        flags = flags | 1;
+    }
+    if (desc != ptr(0)) {
+        let id: ptr = load_ptr(desc);
+        if (strcmp(id, "android-native-aarch64") == 0 &&
+            g_td_hal_initialized != 0) {
+            flags = flags | 2;
+        }
+        if (strcmp(id, "android-activity-aarch64") == 0) {
+            flags = flags | 4 | 8;
+        }
+    }
+    td_hal_store_i32(td_hal_at(out, 52), flags);
+    td_hal_lock();
+    store_i64(td_hal_at(out, 56), g_td_hal_frames_submitted);
+    store_i64(td_hal_at(out, 64), g_td_hal_frames_presented);
+    store_i64(td_hal_at(out, 72), g_td_hal_alloc_bytes);
+    td_hal_unlock();
+    td_hal_store_i32(td_hal_at(out, 80), g_td_hal_last_error);
+    return 1;
+}
+
+// Snapshot the ctx fields a driver init consumed (ctx layout:
+// target_id+0 carrier+8 env+16 activity+24 native_activity+32
+// window+40 flags+48).
+fn td_hal_remember_ctx(ctx: ptr) : void {
+    if (ctx == ptr(0)) { return; }
+    g_td_hal_ctx_carrier = load_ptr(td_hal_at(ctx, 8));
+    g_td_hal_ctx_env = load_ptr(td_hal_at(ctx, 16));
+    g_td_hal_ctx_activity = load_ptr(td_hal_at(ctx, 24));
+    g_td_hal_ctx_native_activity = load_ptr(td_hal_at(ctx, 32));
+    g_td_hal_ctx_window = load_ptr(td_hal_at(ctx, 40));
+}

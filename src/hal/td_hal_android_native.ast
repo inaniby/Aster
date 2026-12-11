@@ -1,0 +1,150 @@
+// td_hal_android_native.ast -- P5c driver: 安卓原生窗口
+// (android-native-aarch64). Claims (see src/hal/README.md):
+//   init        = td_input_init(native_activity) +
+//                 td_activity_init(env, clazz)  [both, in that order;
+//                 the DEX nativeOnActivityCreate must not repeat
+//                 td_activity_init -- wrapper init is idempotent]
+//   submit      = write_pattern runs inline; frame =
+//                 td_native_window() + td_draw_first_frame(window),
+//                 presented counted only after its unlockAndPost
+//   fill_launch = ANativeWindow geometry + format (RGBA_8888 = 1
+//                 is what td_on_native_window_created requests)
+//   probe       = shared descriptor scan, own slot
+// alloc/copy/wait_fence/query_info are the common implementations.
+
+extern fn td_input_init(activity: ptr) : void;
+extern fn td_activity_init(env: ptr, activity: ptr) : i32;
+extern fn td_draw_first_frame(window: ptr) : i32;
+extern fn td_jni_find_class(env: ptr, name: ptr) : ptr;
+extern fn td_jni_get_static_field_id(env: ptr, clazz: ptr, name: ptr, sig: ptr) : ptr;
+extern fn td_jni_get_static_int_field(env: ptr, clazz: ptr, field: ptr) : i32;
+extern fn td_jni_delete_local_ref(env: ptr, obj: ptr) : void;
+extern fn td_jni_check_exception(env: ptr) : i32;
+extern fn td_jni_clear_exception(env: ptr) : void;
+
+fn td_hal_impl_android_native_probe(target_id: ptr) : ptr {
+    let desc: ptr = td_hal_scan_targets(target_id);
+    if (desc == ptr(0)) {
+        g_td_hal_last_error = TD_HAL_E_UNSUPPORTED;
+    }
+    return desc;
+}
+
+// Best-effort SDK_INT capture for query_info; failure leaves 0 and
+// is not an init failure (the platform is already up by then).
+fn td_hal_capture_sdk(env: ptr) : void {
+    if (env == ptr(0)) { return; }
+    let cls: ptr = td_jni_find_class(env, "android/os/Build$VERSION");
+    if (cls == ptr(0)) { td_jni_clear_exception(env); return; }
+    let field: ptr = td_jni_get_static_field_id(env, cls, "SDK_INT", "I");
+    if (field == ptr(0)) {
+        td_jni_clear_exception(env);
+        td_jni_delete_local_ref(env, cls);
+        return;
+    }
+    g_td_hal_sdk_api = i64(td_jni_get_static_int_field(env, cls, field));
+    if (td_jni_check_exception(env) != 0) {
+        td_jni_clear_exception(env);
+        g_td_hal_sdk_api = 0;
+    }
+    td_jni_delete_local_ref(env, cls);
+}
+
+fn td_hal_impl_android_native_init(ctx: ptr) : i32 {
+    if (ctx == ptr(0)) { return td_hal_fail(TD_HAL_E_BADARG); }
+    let native_activity: ptr = load_ptr(td_hal_at(ctx, 32));
+    if (native_activity == ptr(0)) {
+        return td_hal_fail(TD_HAL_E_NO_JVM);
+    }
+    let env: ptr = load_ptr(td_hal_at(ctx, 16));
+    if (env == ptr(0)) { env = load_ptr(td_hal_at(native_activity, 16)); }
+    let clazz: ptr = load_ptr(td_hal_at(ctx, 24));
+    if (clazz == ptr(0)) {
+        clazz = load_ptr(td_hal_at(native_activity, 24));
+    }
+    if (env == ptr(0) || clazz == ptr(0)) {
+        return td_hal_fail(TD_HAL_E_NO_JVM);
+    }
+    td_input_init(native_activity);
+    if (td_activity_init(env, clazz) == 0) {
+        return td_hal_fail(TD_HAL_E_NO_JVM);
+    }
+    td_hal_remember_ctx(ctx);
+    g_td_hal_ctx_env = env;
+    g_td_hal_ctx_activity = clazz;
+    g_td_hal_ctx_native_activity = native_activity;
+    td_hal_capture_sdk(env);
+    td_log(0, "hal init ok android-native-aarch64");
+    return 1;
+}
+
+fn td_hal_impl_android_native_fill_launch(out: ptr, prog: ptr) : i32 {
+    if (out == ptr(0) || prog == ptr(0)) {
+        return td_hal_fail(TD_HAL_E_BADARG);
+    }
+    let kind: i32 = td_hal_load_i32(prog);
+    if (kind != 1 && kind != 2) { return td_hal_fail(TD_HAL_E_BADARG); }
+    memset(out, 0, 96);
+    td_hal_store_i32(out, kind);
+    td_hal_store_i32(td_hal_at(out, 4), td_hal_load_i32(td_hal_at(prog, 4)));
+    store_i64(td_hal_at(out, 48), load_i64(td_hal_at(prog, 32)));
+    store_i64(td_hal_at(out, 56), i64(prog));
+    store_i64(td_hal_at(out, 64), i64(td_hal_current_target));
+    if (kind == 1) {
+        store_i64(td_hal_at(out, 8), load_i64(td_hal_at(prog, 16)));
+        store_i64(td_hal_at(out, 16), 1);
+        return 1;
+    }
+    if (g_td_hal_initialized == 0) {
+        return td_hal_fail(TD_HAL_E_NO_WINDOW);
+    }
+    let window: ptr = td_native_window();
+    if (window == ptr(0)) { return td_hal_fail(TD_HAL_E_NO_WINDOW); }
+    let get_width: ptr = td_rt_android_fn(14);
+    let get_height: ptr = td_rt_android_fn(15);
+    let get_format: ptr = td_rt_android_fn(16);
+    if (get_width != ptr(0)) {
+        let f: fn(ptr) : i32 = get_width;
+        store_i64(td_hal_at(out, 8), i64(f(window)));
+    }
+    if (get_height != ptr(0)) {
+        let f: fn(ptr) : i32 = get_height;
+        store_i64(td_hal_at(out, 16), i64(f(window)));
+    }
+    let format: i64 = 1;
+    if (get_format != ptr(0)) {
+        let f: fn(ptr) : i32 = get_format;
+        format = i64(f(window));
+    }
+    store_i64(td_hal_at(out, 24), format);
+    return 1;
+}
+
+fn td_hal_impl_android_native_submit(work: ptr) : i32 {
+    if (work == ptr(0)) { return td_hal_fail(TD_HAL_E_BADARG); }
+    let kind: i32 = td_hal_load_i32(work);
+    if (kind == 1) {
+        if (g_td_hal_initialized == 0) {
+            return td_hal_fail(TD_HAL_E_NO_WINDOW);
+        }
+        return td_hal_impl_common_run_write_pattern(work);
+    }
+    if (kind != 2) { return td_hal_fail(TD_HAL_E_BADARG); }
+    if (g_td_hal_initialized == 0) {
+        return td_hal_fail(TD_HAL_E_NO_WINDOW);
+    }
+    let window: ptr = td_native_window();
+    if (window == ptr(0)) { return td_hal_fail(TD_HAL_E_NO_WINDOW); }
+    if (td_hal_pending_frame_begin(work) == 0) { return 0; }
+    td_hal_count_submitted();
+    // td_draw_first_frame locks, draws, unlockAndPosts, and only
+    // then reports drawn=1: presented is counted after the post,
+    // never at submit entry. A failed draw aborts the pending
+    // frame and reports E_IO; the waiter is not signalled.
+    if (td_draw_first_frame(window) == 0) {
+        td_hal_pending_frame_abort();
+        return td_hal_fail(TD_HAL_E_IO);
+    }
+    td_hal_on_frame_presented(0);
+    return 1;
+}
