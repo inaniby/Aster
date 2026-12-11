@@ -1,0 +1,1615 @@
+// .t parser — src/parser/t_frontend/t_parser.cpp
+//
+// Recursive-descent .t parser (see t_parser.h for the coverage list).
+// Modelled on tiecc's parser.cpp (same token-slice @code collection,
+// same speculative else-if backtracking, same 假如/循环 forms) but
+// written against our own lexer/AST; no tiecc code is copied.
+
+#include "t_parser.h"
+
+#include <cctype>
+#include <utility>
+
+#include "t_code_a.h"
+
+namespace aster {
+namespace tfrontend {
+namespace {
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+TNodePos posOf(const TToken& t) {
+    TNodePos p;
+    p.line = t.line();
+    p.column = t.column();
+    p.endLine = t.line();
+    p.endColumn = t.column();
+    return p;
+}
+
+TNodePos rangeFrom(const TToken& first, const TToken& last) {
+    TNodePos p;
+    p.line = first.line();
+    p.column = first.column();
+    p.endLine = last.line();
+    p.endColumn = last.column();
+    return p;
+}
+
+TNodePos mergePos(const TNodePos& a, const TNodePos& b) {
+    TNodePos p = a;
+    p.endLine = b.endLine;
+    p.endColumn = b.endColumn;
+    return p;
+}
+
+// Result of collecting a @code slice: parsed Java statements + the raw
+// source span + the @code..@end (or @code..line-end) position range.
+struct CodeCollect {
+    std::vector<TJStmtPtr> stmts;
+    std::string rawText;
+    TNodePos pos;
+};
+
+// ---------------------------------------------------------------------------
+// The parser
+// ---------------------------------------------------------------------------
+
+class TParser {
+public:
+    TParser(std::vector<TToken> tokens, std::string source,
+            std::string sourceFile)
+        : toks_(std::move(tokens)), source_(std::move(source)),
+          sourceFile_(std::move(sourceFile)) {}
+
+    // Result of parsing a run of `@...` annotations. `hasCode` is set when
+    // the run ended in a `@code` marker (block form); `codeMarker` is the
+    // optional `(marker)` text, `codeToken` the `@code` marker token.
+    struct AnnotationResult {
+        std::vector<TAnnotation> annotations;
+        bool hasCode = false;
+        std::string codeMarker;
+        bool hasCodeMarker = false;
+        TToken codeToken;
+    };
+
+    TProgram parseProgram() {
+        TProgram prog;
+        prog.sourceFile = sourceFile_;
+        bool sawPackage = false;
+        while (true) {
+            AnnotationResult ann = parseAnnotations();
+            if (atEnd()) {
+                if (!ann.annotations.empty() || ann.hasCode)
+                    failAtCurrent("TD-F-201", "注解后缺少声明");
+                break;
+            }
+            if (isKw("包名")) {
+                if (!ann.annotations.empty() || ann.hasCode)
+                    failAtCurrent("TD-F-201", "注解不能出现在包名声明之前");
+                if (sawPackage)
+                    failAtCurrent("TD-F-201", "包名声明只能出现一次");
+                if (!prog.classes.empty())
+                    failAtCurrent("TD-F-201", "包名声明必须在所有类声明之前");
+                sawPackage = true;
+                prog.packageName = parsePackageDecl();
+                continue;
+            }
+            if (isKw("类")) {
+                prog.classes.push_back(parseClassDecl(ann));
+                continue;
+            }
+            if (isKw("结束")) {
+                failAtCurrent("TD-F-201", "顶层出现多余的“结束”");
+            }
+            failAtCurrent("TD-F-201", "期望包名声明或类声明");
+        }
+        prog.pos.line = 1;
+        prog.pos.column = 1;
+        return prog;
+    }
+
+    // -- top level ----------------------------------------------------------
+
+    std::string parsePackageDecl() {
+        advance(); // 包名
+        std::string name = expectName("包名").text;
+        while (check(TTokenKind::Dot)) {
+            advance();
+            name += ".";
+            name += expectName("包名").text;
+        }
+        match(TTokenKind::Semicolon);
+        return name;
+    }
+
+    TClassDecl parseClassDecl(const AnnotationResult& ann) {
+        TClassDecl cls;
+        cls.annotations = ann.annotations;
+        TToken begin = current();
+        advance(); // 类
+        cls.name = expectName("类名").text;
+        // Generics: `<T, U = 默认类型>`.
+        if (check(TTokenKind::Less)) {
+            advance();
+            while (true) {
+                TGenericParam gp;
+                gp.name = expectName("泛型参数名").text;
+                if (check(TTokenKind::Assign)) {
+                    advance();
+                    gp.hasDefault = true;
+                    gp.defaultType = parseTypeRef();
+                }
+                cls.genericParams.push_back(gp);
+                if (!check(TTokenKind::Comma)) break;
+                advance();
+            }
+            expect(TTokenKind::Greater, ">");
+        }
+        // Single inheritance: `: 基类`.
+        if (check(TTokenKind::Colon)) {
+            advance();
+            cls.hasBase = true;
+            cls.base = parseTypeRef();
+        }
+        // Members until `结束 类`.
+        while (true) {
+            AnnotationResult mAnn = parseAnnotations();
+            if (atEnd())
+                failAtCurrent("TD-F-201",
+                              "类“" + cls.name + "”缺少“结束 类”");
+            if (isKw("结束")) {
+                if (!mAnn.annotations.empty() || mAnn.hasCode)
+                    failAtCurrent("TD-F-201", "注解后缺少类成员");
+                advance(); // 结束
+                if (!isKw("类"))
+                    failAtCurrent("TD-F-201", "期望“结束 类”");
+                advance(); // 类
+                break;
+            }
+            cls.members.push_back(parseMember(mAnn));
+        }
+        cls.pos = rangeFrom(begin, prev());
+        return cls;
+    }
+
+    // -- annotations --------------------------------------------------------
+
+    AnnotationResult parseAnnotations() {
+        AnnotationResult result;
+        while (check(TTokenKind::At)) {
+            TToken at = advance(); // @
+            if (isTName(current(), "code")) {
+                // @code block marker (optionally @code(marker)).
+                TToken codeTok = advance(); // code
+                result.hasCode = true;
+                result.codeToken = codeTok;
+                if (check(TTokenKind::LParen)) {
+                    advance();
+                    TToken marker = expectName("@code 标记");
+                    result.codeMarker = marker.text;
+                    result.hasCodeMarker = true;
+                    expect(TTokenKind::RParen, ")");
+                }
+                return result;
+            }
+            if (isKw("end")) {
+                // `@end` with no preceding @code: stray marker.
+                failAt(at, "TD-F-201", "@end 没有对应的 @code");
+            }
+            result.annotations.push_back(parseOneAnnotation(at));
+        }
+        return result;
+    }
+
+    TAnnotation parseOneAnnotation(const TToken& at) {
+        TAnnotation ann;
+        ann.pos = posOf(at);
+        // Dotted name: `@安卓资源.图片`.
+        ann.name = expectName("注解名").text;
+        while (check(TTokenKind::Dot)) {
+            advance();
+            ann.name += ".";
+            ann.name += expectName("注解名").text;
+        }
+        if (check(TTokenKind::LParen)) {
+            advance();
+            if (!check(TTokenKind::RParen)) {
+                while (true) {
+                    ann.args.push_back(parseAnnotationArg());
+                    if (!check(TTokenKind::Comma)) break;
+                    advance();
+                }
+            }
+            expect(TTokenKind::RParen, ")");
+        }
+        // Chained suffixes: `.仅编译`, `.节点("")` (possibly repeated).
+        while (check(TTokenKind::Dot)) {
+            advance();
+            TAnnotationChain chain;
+            chain.name = expectName("注解链后缀").text;
+            chain.pos = posOf(prev());
+            if (check(TTokenKind::LParen)) {
+                advance();
+                if (!check(TTokenKind::RParen)) {
+                    while (true) {
+                        chain.args.push_back(parseAnnotationArg());
+                        if (!check(TTokenKind::Comma)) break;
+                        advance();
+                    }
+                }
+                expect(TTokenKind::RParen, ")");
+            }
+            ann.chain.push_back(chain);
+        }
+        ann.pos.endLine = prev().line();
+        ann.pos.endColumn = prev().column();
+        return ann;
+    }
+
+    TAnnotationArg parseAnnotationArg() {
+        TAnnotationArg arg;
+        arg.pos = posOf(current());
+        // Named arg: `name = expr` (name may be `$name` for a
+        // parent-layout property inside a table).
+        if (check(TTokenKind::Dollar) ||
+            (isIdentTok(current()) &&
+             peek(1).kind == TTokenKind::Assign)) {
+            if (check(TTokenKind::Dollar)) {
+                advance();
+                arg.isParentLayoutProp = true;
+            }
+            arg.name = expectName("注解参数名").text;
+            expect(TTokenKind::Assign, "=");
+            arg.value = parseAnnotationArgValue();
+            arg.pos.endLine = prev().line();
+            arg.pos.endColumn = prev().column();
+            return arg;
+        }
+        arg.value = parseAnnotationArgValue();
+        arg.pos.endLine = prev().line();
+        arg.pos.endColumn = prev().column();
+        return arg;
+    }
+
+    // An annotation argument value: a table `{k=v, $k=v}`, an array
+    // literal, a generic type (speculative), or a general expression.
+    TExprPtr parseAnnotationArgValue() {
+        if (check(TTokenKind::LBrace)) return parseTableOrArrayLiteral();
+        // Speculative generic type: `集合<文本>` — only when the shape is
+        // unambiguously a type (generic args / array dims / nullable) and
+        // the value ends the argument. Bare dotted names stay Name
+        // expressions (e.g. `@附加权限(安卓权限.文件权限_读取)`).
+        if (isIdentTok(current()) && peek(1).kind == TTokenKind::Less) {
+            std::size_t save = pos_;
+            try {
+                TTypeRef ty = parseTypeRef();
+                if (check(TTokenKind::Comma) ||
+                    check(TTokenKind::RParen)) {
+                    auto e = std::make_shared<TExpr>();
+                    e->kind = TExprKind::TypeName;
+                    e->type = ty;
+                    e->pos = ty.pos;
+                    return e;
+                }
+            } catch (const TParseError&) {
+                // Not a type after all; fall through to expression.
+            }
+            pos_ = save;
+        }
+        return parseExpression();
+    }
+
+    // -- members ------------------------------------------------------------
+
+    TMember parseMember(const AnnotationResult& ann) {
+        TMember member;
+        if (ann.hasCode) {
+            if (!ann.annotations.empty())
+                failAt(ann.codeToken, "TD-F-201",
+                       "@code 不能与其他注解并用");
+            member.kind = TMemberKind::CodeBlock;
+            CodeCollect collected = collectCodeBlock(ann.codeToken);
+            member.javaStmts = collected.stmts;
+            member.javaMarker =
+                ann.hasCodeMarker ? ann.codeMarker : std::string();
+            member.javaRawText = collected.rawText;
+            member.annotations = ann.annotations;
+            member.pos = collected.pos;
+            return member;
+        }
+        if (isKw("变量") || isKw("常量")) {
+            member.kind = TMemberKind::Field;
+            member.field = parseFieldDecl(ann.annotations);
+            member.pos = member.field.pos;
+            return member;
+        }
+        if (isKw("方法")) {
+            member.kind = TMemberKind::Method;
+            member.method = parseMethodDecl(ann.annotations);
+            member.pos = member.method.pos;
+            return member;
+        }
+        if (isKw("属性读") || isKw("属性写")) {
+            member.kind = TMemberKind::Property;
+            member.property = parsePropertyDecl(ann.annotations);
+            member.pos = member.property.pos;
+            return member;
+        }
+        if (isKw("定义事件")) {
+            member.kind = TMemberKind::EventDecl;
+            member.eventDecl = parseEventDecl(ann.annotations);
+            member.pos = member.eventDecl.pos;
+            return member;
+        }
+        if (isKw("事件")) {
+            member.kind = TMemberKind::EventBlock;
+            member.eventBlock = parseEventBlock(ann.annotations);
+            member.pos = member.eventBlock.pos;
+            return member;
+        }
+        if (isTName(current(), "接口")) {
+            failAtCurrent("TD-F-201",
+                          ".t 不支持接口声明（接口类只含方法签名，"
+                          "见 DESIGN D-16）");
+        }
+        failAtCurrent("TD-F-201",
+                      "期望类成员（变量 / 常量 / 方法 / 属性读写器 / "
+                      "定义事件 / 事件块 / @code）");
+    }
+
+    TFieldDecl parseFieldDecl(
+        const std::vector<TAnnotation>& annotations) {
+        TFieldDecl field;
+        field.annotations = annotations;
+        TToken begin = advance(); // 变量 / 常量
+        field.isConst = (begin.text == "常量");
+        field.name = expectName("变量名").text;
+        if (check(TTokenKind::Colon)) {
+            advance();
+            field.hasType = true;
+            field.type = parseTypeRef();
+        }
+        if (check(TTokenKind::Assign)) {
+            advance();
+            field.hasInit = true;
+            field.init = parseExpression();
+        }
+        match(TTokenKind::Semicolon);
+        field.pos = rangeFrom(begin, prev());
+        return field;
+    }
+
+    TMethodDecl parseMethodDecl(
+        const std::vector<TAnnotation>& annotations) {
+        TMethodDecl method;
+        method.annotations = annotations;
+        TToken begin = advance(); // 方法
+        // Operator name: `方法 =(...)`, `方法 + (...)`, `方法 [](...)`,
+        // `方法 []=(...)`, `方法 ==(...)`, `方法 ?(...)`, ...
+        if (isOperatorToken(current()) || check(TTokenKind::LBracket)) {
+            method.isOperator = true;
+            if (check(TTokenKind::LBracket)) {
+                advance(); // [
+                expect(TTokenKind::RBracket, "]");
+                method.name = "[]";
+                if (check(TTokenKind::Assign)) {
+                    advance();
+                    method.name = "[]=";
+                }
+            } else {
+                method.name = advance().text;
+            }
+        } else {
+            method.name = expectName("方法名").text;
+        }
+        expect(TTokenKind::LParen, "(");
+        method.params = parseParamList();
+        expect(TTokenKind::RParen, ")");
+        // Optional return type — only when `:` is on the same line as `)`.
+        if (check(TTokenKind::Colon) &&
+            current().line() == prev().line()) {
+            advance();
+            method.hasReturnType = true;
+            method.returnType = parseTypeRef();
+        }
+        // Body: single-line `= ...` or a block ending in `结束 方法`.
+        if (check(TTokenKind::Assign)) {
+            advance(); // =
+            if (check(TTokenKind::Ellipsis)) {
+                advance();
+                method.bodyKind = TMethodBodyKind::Placeholder;
+            } else if (isKw("返回")) {
+                TToken ret = advance(); // 返回
+                auto retExpr = std::make_shared<TExpr>();
+                retExpr->kind = TExprKind::Return;
+                retExpr->pos = posOf(ret);
+                if (!atEnd() && current().line() == ret.line() &&
+                    !check(TTokenKind::Semicolon) &&
+                    !isKw("结束")) {
+                    retExpr->object = parseExpression();
+                    retExpr->pos.endLine = prev().line();
+                    retExpr->pos.endColumn = prev().column();
+                }
+                match(TTokenKind::Semicolon);
+                method.bodyKind = TMethodBodyKind::SingleExpr;
+                method.singleExpr = retExpr;
+            } else if (isTName(current(), "code")) {
+                TToken codeTok = advance(); // code
+                std::string raw;
+                method.singleCode = parseInlineCodeExpr(codeTok, &raw);
+                method.singleCodeRaw = raw;
+                method.bodyKind = TMethodBodyKind::SingleCode;
+                match(TTokenKind::Semicolon);
+            } else {
+                method.bodyKind = TMethodBodyKind::SingleExpr;
+                method.singleExpr = parseExpression();
+                match(TTokenKind::Semicolon);
+            }
+        } else {
+            method.bodyKind = TMethodBodyKind::Block;
+            method.body = parseStatementsUntilEnd("方法");
+        }
+        method.pos = rangeFrom(begin, prev());
+        return method;
+    }
+
+    std::vector<TParam> parseParamList() {
+        std::vector<TParam> params;
+        if (check(TTokenKind::RParen)) return params;
+        while (true) {
+            TParam param;
+            param.pos = posOf(current());
+            param.name = expectName("参数名").text;
+            if (check(TTokenKind::Colon)) {
+                advance();
+                param.hasType = true;
+                param.type = parseTypeRef();
+            }
+            if (check(TTokenKind::Assign)) {
+                advance();
+                param.hasDefault = true;
+                param.defaultExpr = parseExpression();
+            }
+            param.pos.endLine = prev().line();
+            param.pos.endColumn = prev().column();
+            params.push_back(param);
+            if (!check(TTokenKind::Comma)) break;
+            advance();
+        }
+        return params;
+    }
+
+    TPropertyDecl parsePropertyDecl(
+        const std::vector<TAnnotation>& annotations) {
+        TPropertyDecl prop;
+        prop.annotations = annotations;
+        TToken begin = advance(); // 属性读 / 属性写
+        prop.kind = (begin.text == "属性读") ? TPropertyKind::Read
+                                            : TPropertyKind::Write;
+        prop.name = expectName("属性名").text;
+        expect(TTokenKind::LParen, "(");
+        prop.params = parseParamList();
+        expect(TTokenKind::RParen, ")");
+        if (prop.kind == TPropertyKind::Read) {
+            expect(TTokenKind::Colon, ":");
+            prop.hasReturnType = true;
+            prop.returnType = parseTypeRef();
+        } else if (check(TTokenKind::Colon)) {
+            failAtCurrent("TD-F-201", "属性写不能有返回类型");
+        }
+        prop.body = parseStatementsUntilEnd("属性");
+        prop.pos = rangeFrom(begin, prev());
+        return prop;
+    }
+
+    TEventDecl parseEventDecl(
+        const std::vector<TAnnotation>& annotations) {
+        TEventDecl event;
+        event.annotations = annotations;
+        TToken begin = advance(); // 定义事件
+        event.name = expectName("事件名").text;
+        expect(TTokenKind::LParen, "(");
+        event.params = parseParamList();
+        expect(TTokenKind::RParen, ")");
+        if (check(TTokenKind::Colon) &&
+            current().line() == prev().line()) {
+            advance();
+            event.hasReturnType = true;
+            event.returnType = parseTypeRef();
+        }
+        match(TTokenKind::Semicolon);
+        event.pos = rangeFrom(begin, prev());
+        return event;
+    }
+
+    TEventBlock parseEventBlock(
+        const std::vector<TAnnotation>& annotations) {
+        TEventBlock block;
+        block.annotations = annotations;
+        TToken begin = advance(); // 事件
+        // Target: a postfix expression only (no binary operators, no
+        // `:` cast) — the `:` after the target separates the event name.
+        block.target = parsePostfixOnly();
+        expect(TTokenKind::Colon, ":");
+        block.eventName = expectName("事件名").text;
+        expect(TTokenKind::LParen, "(");
+        block.params = parseParamList();
+        expect(TTokenKind::RParen, ")");
+        if (check(TTokenKind::Colon) &&
+            current().line() == prev().line()) {
+            advance();
+            block.hasReturnType = true;
+            block.returnType = parseTypeRef();
+        }
+        block.body = parseStatementsUntilEnd("事件");
+        block.pos = rangeFrom(begin, prev());
+        return block;
+    }
+
+    // -- statements ---------------------------------------------------------
+
+    // Parse statements until `结束 <endKind>`; consumes the `结束 <kind>`
+    // pair and returns the body.
+    std::vector<TStmtPtr> parseStatementsUntilEnd(const char* endKind) {
+        std::vector<TStmtPtr> stmts;
+        while (true) {
+            if (atEnd())
+                failAtCurrent("TD-F-201",
+                              std::string("缺少“结束 ") + endKind + "”");
+            if (isKw("结束")) {
+                advance(); // 结束
+                if (!isTName(current(), endKind))
+                    failAtCurrent("TD-F-201",
+                                  std::string("期望“结束 ") + endKind +
+                                      "”");
+                advance();
+                break;
+            }
+            stmts.push_back(parseStatement());
+        }
+        return stmts;
+    }
+
+    TStmtPtr parseStatement() {
+        if (isKw("变量") || isKw("常量")) {
+            auto stmt = std::make_shared<TStmt>();
+            stmt->kind = TStmtKind::VarDecl;
+            stmt->field = parseFieldDecl({});
+            stmt->pos = stmt->field.pos;
+            return stmt;
+        }
+        if (isKw("如果")) return parseIf();
+        if (isKw("假如")) return parseMatch();
+        if (isKw("循环")) return parseLoop();
+        if (isKw("返回")) {
+            TToken begin = advance(); // 返回
+            auto stmt = std::make_shared<TStmt>();
+            stmt->kind = TStmtKind::Return;
+            stmt->pos = posOf(begin);
+            if (!atEnd() && current().line() == begin.line() &&
+                !check(TTokenKind::Semicolon) && !isKw("结束")) {
+                stmt->expr = parseExpression();
+                stmt->pos.endLine = prev().line();
+                stmt->pos.endColumn = prev().column();
+            }
+            match(TTokenKind::Semicolon);
+            return stmt;
+        }
+        if (isKw("退出循环")) {
+            TToken begin = advance();
+            auto stmt = std::make_shared<TStmt>();
+            stmt->kind = TStmtKind::BreakLoop;
+            stmt->pos = posOf(begin);
+            match(TTokenKind::Semicolon);
+            return stmt;
+        }
+        if (isKw("跳过循环")) {
+            TToken begin = advance();
+            auto stmt = std::make_shared<TStmt>();
+            stmt->kind = TStmtKind::ContinueLoop;
+            stmt->pos = posOf(begin);
+            match(TTokenKind::Semicolon);
+            return stmt;
+        }
+        if (isKw("订阅事件")) {
+            TToken begin = advance(); // 订阅事件
+            auto stmt = std::make_shared<TStmt>();
+            stmt->kind = TStmtKind::SubscribeEvent;
+            stmt->pos = posOf(begin);
+            expect(TTokenKind::LParen, "(");
+            expect(TTokenKind::RParen, ")");
+            match(TTokenKind::Semicolon);
+            stmt->pos.endLine = prev().line();
+            stmt->pos.endColumn = prev().column();
+            return stmt;
+        }
+        if (isKw("事件")) {
+            auto stmt = std::make_shared<TStmt>();
+            stmt->kind = TStmtKind::EventBlock;
+            stmt->eventBlock =
+                std::make_shared<TEventBlock>(parseEventBlock({}));
+            stmt->pos = stmt->eventBlock->pos;
+            return stmt;
+        }
+        if (check(TTokenKind::At)) {
+            AnnotationResult ann = parseAnnotations();
+            if (ann.hasCode) {
+                if (!ann.annotations.empty())
+                    failAt(ann.codeToken, "TD-F-201",
+                           "@code 不能与其他注解并用");
+                auto stmt = std::make_shared<TStmt>();
+                stmt->kind = TStmtKind::CodeBlock;
+                CodeCollect collected = collectCodeBlock(ann.codeToken);
+                stmt->javaStmts = collected.stmts;
+                stmt->javaMarker = ann.hasCodeMarker
+                                       ? ann.codeMarker
+                                       : std::string();
+                stmt->javaRawText = collected.rawText;
+                stmt->pos = collected.pos;
+                return stmt;
+            }
+            failAtCurrent("TD-F-201",
+                          "注解只能用于声明，语句前只允许 @code");
+        }
+        if (isTName(current(), "code")) {
+            TToken codeTok = advance(); // code
+            auto stmt = std::make_shared<TStmt>();
+            stmt->kind = TStmtKind::CodeStmt;
+            CodeCollect collected = collectCodeLine(codeTok);
+            stmt->javaStmts = collected.stmts;
+            stmt->javaRawText = collected.rawText;
+            stmt->pos = collected.pos;
+            return stmt;
+        }
+        if (isKw("类") || isKw("方法") || isKw("定义事件") ||
+            isKw("属性读") || isKw("属性写") || isKw("包名")) {
+            failAtCurrent("TD-F-201", "该声明只能出现在类成员位置");
+        }
+        auto stmt = std::make_shared<TStmt>();
+        stmt->kind = TStmtKind::ExprStmt;
+        stmt->expr = parseExpression();
+        stmt->pos = stmt->expr->pos;
+        match(TTokenKind::Semicolon);
+        return stmt;
+    }
+
+    // Statements of an 如果 branch: until 否则 / 结束 / EOF.
+    std::vector<TStmtPtr> parseIfBody() {
+        std::vector<TStmtPtr> stmts;
+        while (true) {
+            if (atEnd())
+                failAtCurrent("TD-F-201", "缺少“结束 如果”");
+            if (isKw("否则") || isKw("结束")) break;
+            stmts.push_back(parseStatement());
+        }
+        return stmts;
+    }
+
+    TStmtPtr parseIf() {
+        auto stmt = std::make_shared<TStmt>();
+        stmt->kind = TStmtKind::If;
+        TToken begin = advance(); // 如果
+        stmt->pos = posOf(begin);
+        stmt->cond = parseExpression();
+        if (isKw("则")) advance();
+        stmt->thenStmts = parseIfBody();
+        // `否则 <cond>` — else-if. Speculative: parse the condition;
+        // it is an else-if only when followed by 则, or when the
+        // condition is a comparison / logical expression (mirrors tiecc).
+        while (isKw("否则")) {
+            std::size_t save = pos_;
+            bool isElseIf = false;
+            TExprPtr cond;
+            try {
+                advance(); // 否则
+                cond = parseExpression();
+                if (isKw("则")) {
+                    advance();
+                    isElseIf = true;
+                } else if (cond->kind == TExprKind::Binary &&
+                           (cond->op == "==" || cond->op == "!=" ||
+                            cond->op == "<" || cond->op == ">" ||
+                            cond->op == "<=" || cond->op == ">=" ||
+                            cond->op == "且" || cond->op == "或" ||
+                            cond->op == "&&" || cond->op == "||")) {
+                    isElseIf = true;
+                }
+            } catch (const TParseError&) {
+                isElseIf = false;
+            }
+            if (!isElseIf) {
+                pos_ = save;
+                break;
+            }
+            TIfBranch branch;
+            branch.cond = cond;
+            branch.pos = cond->pos;
+            branch.stmts = parseIfBody();
+            stmt->elseIfs.push_back(branch);
+        }
+        if (isKw("否则")) {
+            advance();
+            stmt->hasElse = true;
+            stmt->elseStmts = parseIfBody();
+        }
+        if (!isKw("结束"))
+            failAtCurrent("TD-F-201", "期望“结束 如果”");
+        advance(); // 结束
+        if (!isKw("如果"))
+            failAtCurrent("TD-F-201", "期望“结束 如果”");
+        advance(); // 如果
+        stmt->pos.endLine = prev().line();
+        stmt->pos.endColumn = prev().column();
+        return stmt;
+    }
+
+    // Statements of a 假如 case / else branch: until 是 / 否则 / 结束.
+    std::vector<TStmtPtr> parseMatchBody() {
+        std::vector<TStmtPtr> stmts;
+        while (true) {
+            if (atEnd())
+                failAtCurrent("TD-F-201", "缺少“结束 假如”");
+            if (isKw("是") || isKw("否则") || isKw("结束")) break;
+            stmts.push_back(parseStatement());
+        }
+        return stmts;
+    }
+
+    TStmtPtr parseMatch() {
+        auto stmt = std::make_shared<TStmt>();
+        stmt->kind = TStmtKind::Match;
+        TToken begin = advance(); // 假如
+        stmt->pos = posOf(begin);
+        stmt->matchValue = parseExpression();
+        while (true) {
+            if (atEnd())
+                failAtCurrent("TD-F-201", "缺少“结束 假如”");
+            if (isKw("结束")) {
+                advance(); // 结束
+                if (!isKw("假如"))
+                    failAtCurrent("TD-F-201", "期望“结束 假如”");
+                advance(); // 假如
+                break;
+            }
+            if (isKw("否则")) {
+                advance();
+                stmt->hasElse = true;
+                stmt->elseStmts = parseMatchBody();
+                continue;
+            }
+            if (isKw("是")) {
+                TMatchCase mc;
+                TToken isTok = advance(); // 是
+                mc.pos = posOf(isTok);
+                while (true) {
+                    mc.matches.push_back(parseExpression());
+                    // Another match only when the `,` is on the same
+                    // line as the previous match expression.
+                    if (check(TTokenKind::Comma) &&
+                        current().line() == prev().line()) {
+                        advance();
+                        continue;
+                    }
+                    break;
+                }
+                mc.stmts = parseMatchBody();
+                mc.pos.endLine = prev().line();
+                mc.pos.endColumn = prev().column();
+                stmt->cases.push_back(mc);
+                continue;
+            }
+            failAtCurrent("TD-F-201",
+                          "假如块内期望“是”或“否则”或“结束 假如”");
+        }
+        stmt->pos.endLine = prev().line();
+        stmt->pos.endColumn = prev().column();
+        return stmt;
+    }
+
+    TStmtPtr parseLoop() {
+        auto stmt = std::make_shared<TStmt>();
+        stmt->kind = TStmtKind::Loop;
+        TToken begin = advance(); // 循环
+        stmt->pos = posOf(begin);
+        expect(TTokenKind::LParen, "(");
+        TLoopForm form;
+        // Counting form: first token is an identifier followed by `,`
+        // (`循环(i, 0, 10[, 2])`).
+        if (isIdentTok(current()) &&
+            peek(1).kind == TTokenKind::Comma) {
+            form.kind = TLoopKind::Count;
+            form.varName = advance().text;
+            advance(); // ,
+            std::vector<TExprPtr> exprs;
+            exprs.push_back(parseExpression());
+            while (check(TTokenKind::Comma)) {
+                advance();
+                exprs.push_back(parseExpression());
+            }
+            if (exprs.size() == 1) {
+                form.end = exprs[0];
+            } else if (exprs.size() == 2) {
+                form.start = exprs[0];
+                form.end = exprs[1];
+            } else if (exprs.size() == 3) {
+                form.start = exprs[0];
+                form.end = exprs[1];
+                form.step = exprs[2];
+            } else {
+                failAtCurrent("TD-F-201",
+                              "计数循环最多三个表达式（起始、结束、步长）");
+            }
+        } else {
+            TExprPtr first = parseExpression();
+            if (check(TTokenKind::Arrow)) {
+                advance(); // ->
+                form.kind = TLoopKind::ForEach;
+                form.iterable = first;
+                std::string firstVar = expectName("循环变量名").text;
+                if (check(TTokenKind::Comma)) {
+                    advance();
+                    form.keyVar = firstVar;
+                    form.valueVar = expectName("循环变量名").text;
+                } else {
+                    form.valueVar = firstVar;
+                }
+            } else {
+                form.kind = TLoopKind::While;
+                form.cond = first;
+            }
+        }
+        expect(TTokenKind::RParen, ")");
+        stmt->loop = form;
+        stmt->body = parseStatementsUntilEnd("循环");
+        stmt->pos.endLine = prev().line();
+        stmt->pos.endColumn = prev().column();
+        return stmt;
+    }
+
+    // -- @code collection ---------------------------------------------------
+
+    // Raw source span covered by a token slice (byte offsets).
+    std::string rawSpanText(const std::vector<TToken>& slice) const {
+        if (slice.empty()) return "";
+        std::size_t begin = slice.front().pos.byteOffset;
+        std::size_t end =
+            slice.back().pos.byteOffset + slice.back().byteLength;
+        if (begin <= end && end <= source_.size())
+            return source_.substr(begin, end - begin);
+        return "";
+    }
+
+    // Collect a `@code ... @end` block starting right after the `@code`
+    // marker (the marker token itself is `codeTok`).
+    CodeCollect collectCodeBlock(const TToken& codeTok) {
+        CodeCollect collected;
+        collected.pos = posOf(codeTok);
+        std::vector<TToken> slice;
+        while (true) {
+            if (atEnd())
+                failAt(codeTok, "TD-F-201", "@code 块未闭合，缺少 @end");
+            if (check(TTokenKind::At) && isTName(peek(1), "end")) {
+                advance(); // @
+                advance(); // end
+                break;
+            }
+            slice.push_back(advance());
+        }
+        collected.pos.endLine = prev().line();
+        collected.pos.endColumn = prev().column();
+        collected.rawText = rawSpanText(slice);
+        collected.stmts =
+            parseCodeBlock(slice, source_, collected.pos);
+        return collected;
+    }
+
+    // Collect a single-line `code ...` statement: all tokens on the same
+    // line as `codeTok` (after it).
+    CodeCollect collectCodeLine(const TToken& codeTok) {
+        CodeCollect collected;
+        collected.pos = posOf(codeTok);
+        std::vector<TToken> slice;
+        while (!atEnd() && current().line() == codeTok.line())
+            slice.push_back(advance());
+        collected.pos.endLine = prev().line();
+        collected.pos.endColumn = prev().column();
+        collected.rawText = rawSpanText(slice);
+        collected.stmts = parseCodeLine(slice, source_, collected.pos);
+        return collected;
+    }
+
+    // Collect a `code ...` expression in value position: tokens on the
+    // same line as `codeTok`, up to and including the first `;` (if any).
+    // `rawOut` receives the raw source span (without the trailing `;`).
+    TJExprPtr parseInlineCodeExpr(const TToken& codeTok,
+                                  std::string* rawOut) {
+        std::vector<TToken> slice;
+        while (!atEnd() && current().line() == codeTok.line()) {
+            slice.push_back(advance());
+            if (prev().kind == TTokenKind::Semicolon) break;
+        }
+        if (rawOut) *rawOut = rawSpanText(slice);
+        TNodePos whole = slice.empty()
+                             ? posOf(codeTok)
+                             : rangeFrom(codeTok, slice.back());
+        return parseCodeExpr(slice, source_, whole);
+    }
+
+    // -- types --------------------------------------------------------------
+
+    TTypeRef parseTypeRef() {
+        TTypeRef type;
+        TToken begin = current();
+        type.pos = posOf(begin);
+        // Dotted name; parts may be keywords (`逻辑型` is a keyword).
+        type.name = expectName("类型名").text;
+        while (check(TTokenKind::Dot)) {
+            advance();
+            type.name += ".";
+            type.name += expectName("类型名").text;
+        }
+        // Generic arguments.
+        if (check(TTokenKind::Less)) {
+            advance();
+            while (true) {
+                type.genericArgs.push_back(parseTypeRef());
+                if (!check(TTokenKind::Comma)) break;
+                advance();
+            }
+            expect(TTokenKind::Greater, ">");
+        }
+        // Array dimensions, each optionally with a capacity expression.
+        while (check(TTokenKind::LBracket)) {
+            advance(); // [
+            TArrayDim dim;
+            if (!check(TTokenKind::RBracket)) {
+                dim.hasSize = true;
+                dim.size = parseExpression();
+            }
+            expect(TTokenKind::RBracket, "]");
+            type.arrayDims.push_back(dim);
+        }
+        // Nullable suffix.
+        if (check(TTokenKind::Question)) {
+            advance();
+            type.nullable = true;
+        }
+        type.pos.endLine = prev().line();
+        type.pos.endColumn = prev().column();
+        return type;
+    }
+
+    // -- expressions ---------------------------------------------------------
+
+    TExprPtr parseExpression() { return parseAssign(); }
+
+    TExprPtr parseAssign() {
+        TExprPtr lhs = parseOr();
+        if (check(TTokenKind::Assign) || check(TTokenKind::Swap)) {
+            TToken op = advance();
+            auto e = std::make_shared<TExpr>();
+            e->kind = op.kind == TTokenKind::Swap ? TExprKind::Swap
+                                                  : TExprKind::Assign;
+            e->object = lhs;
+            e->rhs = parseAssign(); // right-associative
+            e->op = op.text;
+            e->pos = mergePos(lhs->pos, e->rhs->pos);
+            return e;
+        }
+        return lhs;
+    }
+
+    TExprPtr parseOr() {
+        TExprPtr lhs = parseAnd();
+        while (isKw("或") || check(TTokenKind::PipePipe)) {
+            TToken op = advance();
+            auto e = std::make_shared<TExpr>();
+            e->kind = TExprKind::Binary;
+            e->object = lhs;
+            e->op = op.text;
+            e->rhs = parseAnd();
+            e->pos = mergePos(lhs->pos, e->rhs->pos);
+            lhs = e;
+        }
+        return lhs;
+    }
+
+    TExprPtr parseAnd() {
+        TExprPtr lhs = parseBitOr();
+        while (isKw("且") || check(TTokenKind::AmpAmp)) {
+            TToken op = advance();
+            auto e = std::make_shared<TExpr>();
+            e->kind = TExprKind::Binary;
+            e->object = lhs;
+            e->op = op.text;
+            e->rhs = parseBitOr();
+            e->pos = mergePos(lhs->pos, e->rhs->pos);
+            lhs = e;
+        }
+        return lhs;
+    }
+
+    TExprPtr parseBitOr() {
+        TExprPtr lhs = parseBitXor();
+        while (check(TTokenKind::Pipe)) {
+            TToken op = advance();
+            auto e = std::make_shared<TExpr>();
+            e->kind = TExprKind::Binary;
+            e->object = lhs;
+            e->op = op.text;
+            e->rhs = parseBitXor();
+            e->pos = mergePos(lhs->pos, e->rhs->pos);
+            lhs = e;
+        }
+        return lhs;
+    }
+
+    TExprPtr parseBitXor() {
+        TExprPtr lhs = parseBitAnd();
+        while (check(TTokenKind::Caret)) {
+            TToken op = advance();
+            auto e = std::make_shared<TExpr>();
+            e->kind = TExprKind::Binary;
+            e->object = lhs;
+            e->op = op.text;
+            e->rhs = parseBitAnd();
+            e->pos = mergePos(lhs->pos, e->rhs->pos);
+            lhs = e;
+        }
+        return lhs;
+    }
+
+    TExprPtr parseBitAnd() {
+        TExprPtr lhs = parseEquality();
+        while (check(TTokenKind::Amp)) {
+            TToken op = advance();
+            auto e = std::make_shared<TExpr>();
+            e->kind = TExprKind::Binary;
+            e->object = lhs;
+            e->op = op.text;
+            e->rhs = parseEquality();
+            e->pos = mergePos(lhs->pos, e->rhs->pos);
+            lhs = e;
+        }
+        return lhs;
+    }
+
+    TExprPtr parseEquality() {
+        TExprPtr lhs = parseRelational();
+        while (check(TTokenKind::Eq) || check(TTokenKind::NotEq)) {
+            TToken op = advance();
+            auto e = std::make_shared<TExpr>();
+            e->kind = TExprKind::Binary;
+            e->object = lhs;
+            e->op = op.text;
+            e->rhs = parseRelational();
+            e->pos = mergePos(lhs->pos, e->rhs->pos);
+            lhs = e;
+        }
+        return lhs;
+    }
+
+    TExprPtr parseRelational() {
+        TExprPtr lhs = parseAdditive();
+        while (check(TTokenKind::Less) || check(TTokenKind::Greater) ||
+               check(TTokenKind::LessEq) || check(TTokenKind::GreaterEq) ||
+               check(TTokenKind::Question)) {
+            TToken op = advance();
+            auto e = std::make_shared<TExpr>();
+            e->kind = TExprKind::Binary;
+            e->object = lhs;
+            e->op = op.text;
+            e->rhs = parseAdditive();
+            e->pos = mergePos(lhs->pos, e->rhs->pos);
+            lhs = e;
+        }
+        return lhs;
+    }
+
+    TExprPtr parseAdditive() {
+        TExprPtr lhs = parseMultiplicative();
+        while (check(TTokenKind::Plus) || check(TTokenKind::Minus)) {
+            TToken op = advance();
+            auto e = std::make_shared<TExpr>();
+            e->kind = TExprKind::Binary;
+            e->object = lhs;
+            e->op = op.text;
+            e->rhs = parseMultiplicative();
+            e->pos = mergePos(lhs->pos, e->rhs->pos);
+            lhs = e;
+        }
+        return lhs;
+    }
+
+    TExprPtr parseMultiplicative() {
+        TExprPtr lhs = parseCast();
+        while (check(TTokenKind::Star) || check(TTokenKind::Slash) ||
+               check(TTokenKind::Percent)) {
+            TToken op = advance();
+            auto e = std::make_shared<TExpr>();
+            e->kind = TExprKind::Binary;
+            e->object = lhs;
+            e->op = op.text;
+            e->rhs = parseCast();
+            e->pos = mergePos(lhs->pos, e->rhs->pos);
+            lhs = e;
+        }
+        return lhs;
+    }
+
+    TExprPtr parseCast() {
+        TExprPtr lhs = parseUnary();
+        while (check(TTokenKind::Colon) || isKw("属于")) {
+            TToken op = advance();
+            auto e = std::make_shared<TExpr>();
+            e->kind = isTKeyword(op, "属于") ? TExprKind::Belongs
+                                             : TExprKind::Cast;
+            e->object = lhs;
+            e->op = op.text;
+            e->type = parseTypeRef();
+            e->pos = mergePos(lhs->pos, e->type.pos);
+            lhs = e;
+        }
+        return lhs;
+    }
+
+    TExprPtr parseUnary() {
+        if (check(TTokenKind::Plus) || check(TTokenKind::Minus) ||
+            check(TTokenKind::Bang)) {
+            TToken op = advance();
+            auto e = std::make_shared<TExpr>();
+            e->kind = TExprKind::Unary;
+            e->op = op.text;
+            e->object = parseUnary();
+            e->pos = mergePos(posOf(op), e->object->pos);
+            return e;
+        }
+        if (isKw("等待")) {
+            TToken op = advance();
+            auto e = std::make_shared<TExpr>();
+            e->kind = TExprKind::Await;
+            e->object = parseUnary();
+            e->pos = mergePos(posOf(op), e->object->pos);
+            return e;
+        }
+        if (isKw("创建")) {
+            TToken begin = advance(); // 创建
+            auto e = std::make_shared<TExpr>();
+            e->kind = TExprKind::Create;
+            e->type = parseTypeRef();
+            if (check(TTokenKind::LParen)) {
+                advance();
+                if (!check(TTokenKind::RParen)) {
+                    while (true) {
+                        e->args.push_back(parseCallArg());
+                        if (!check(TTokenKind::Comma)) break;
+                        advance();
+                    }
+                }
+                expect(TTokenKind::RParen, ")");
+                e->hasParens = true;
+            }
+            e->pos = rangeFrom(begin, prev());
+            return e;
+        }
+        if (isKw("返回")) {
+            TToken begin = advance();
+            auto e = std::make_shared<TExpr>();
+            e->kind = TExprKind::Return;
+            e->pos = posOf(begin);
+            if (!atEnd() && current().line() == begin.line() &&
+                !check(TTokenKind::Semicolon) && !isKw("结束")) {
+                e->object = parseExpression();
+                e->pos.endLine = prev().line();
+                e->pos.endColumn = prev().column();
+            }
+            return e;
+        }
+        if (isKw("退出循环")) {
+            TToken begin = advance();
+            auto e = std::make_shared<TExpr>();
+            e->kind = TExprKind::BreakLoop;
+            e->pos = posOf(begin);
+            return e;
+        }
+        if (isKw("跳过循环")) {
+            TToken begin = advance();
+            auto e = std::make_shared<TExpr>();
+            e->kind = TExprKind::ContinueLoop;
+            e->pos = posOf(begin);
+            return e;
+        }
+        return parsePostfix();
+    }
+
+    // Postfix expression without binary/cast operators (used for event
+    // block targets, where the `:` after the target must not be read as
+    // a cast).
+    TExprPtr parsePostfixOnly() { return parsePostfix(); }
+
+    TExprPtr parsePostfix() {
+        TExprPtr expr = parsePrimary();
+        while (true) {
+            // Newline guard: `.` / `(` / `[` only continue the expression
+            // on the same line as the preceding token.
+            if (!atEnd() && current().line() != prev().line()) break;
+            if (check(TTokenKind::Dot)) {
+                advance();
+                TToken name = expectName("成员名");
+                auto field = std::make_shared<TExpr>();
+                field->kind = TExprKind::Field;
+                field->object = expr;
+                field->name = name.text;
+                field->pos = mergePos(expr->pos, posOf(name));
+                expr = field;
+                if (check(TTokenKind::LParen) &&
+                    current().line() == prev().line())
+                    expr = parseCallArgs(expr);
+                continue;
+            }
+            if (check(TTokenKind::LBracket)) {
+                advance();
+                auto idx = std::make_shared<TExpr>();
+                idx->kind = TExprKind::Index;
+                idx->object = expr;
+                idx->index = parseExpression();
+                expect(TTokenKind::RBracket, "]");
+                idx->pos = mergePos(expr->pos, posOf(prev()));
+                expr = idx;
+                continue;
+            }
+            if (check(TTokenKind::LParen)) {
+                expr = parseCallArgs(expr);
+                continue;
+            }
+            break;
+        }
+        return expr;
+    }
+
+    TExprPtr parseCallArgs(const TExprPtr& callee) {
+        expect(TTokenKind::LParen, "(");
+        auto call = std::make_shared<TExpr>();
+        call->kind = TExprKind::Call;
+        call->object = callee;
+        if (!check(TTokenKind::RParen)) {
+            while (true) {
+                call->args.push_back(parseCallArg());
+                if (!check(TTokenKind::Comma)) break;
+                advance();
+            }
+        }
+        expect(TTokenKind::RParen, ")");
+        call->pos = mergePos(callee->pos, posOf(prev()));
+        return call;
+    }
+
+    TCallArg parseCallArg() {
+        TCallArg arg;
+        arg.pos = posOf(current());
+        if (check(TTokenKind::Comma) || check(TTokenKind::RParen)) {
+            arg.isHole = true;
+            return arg;
+        }
+        arg.expr = parseExpression();
+        arg.pos.endLine = prev().line();
+        arg.pos.endColumn = prev().column();
+        return arg;
+    }
+
+    TExprPtr parsePrimary() {
+        TToken tok = current();
+        switch (tok.kind) {
+        case TTokenKind::IntLit:
+        case TTokenKind::LongLit:
+        case TTokenKind::FloatLit:
+        case TTokenKind::DoubleLit: {
+            advance();
+            auto e = std::make_shared<TExpr>();
+            e->kind = TExprKind::Literal;
+            e->literalKind = tok.kind == TTokenKind::LongLit
+                                 ? TLiteralKind::Long
+                                 : tok.kind == TTokenKind::FloatLit
+                                       ? TLiteralKind::Float
+                                       : tok.kind == TTokenKind::DoubleLit
+                                             ? TLiteralKind::Double
+                                             : TLiteralKind::Int;
+            e->literalText = tok.text;
+            e->literalValue = tok.value;
+            e->pos = posOf(tok);
+            return e;
+        }
+        case TTokenKind::CharLit: {
+            advance();
+            auto e = std::make_shared<TExpr>();
+            e->kind = TExprKind::Literal;
+            e->literalKind = TLiteralKind::Char;
+            e->literalText = tok.text;
+            e->literalValue = tok.value;
+            e->pos = posOf(tok);
+            return e;
+        }
+        case TTokenKind::StringLit: {
+            advance();
+            auto e = std::make_shared<TExpr>();
+            e->kind = TExprKind::Literal;
+            e->literalKind = TLiteralKind::String;
+            e->literalText = tok.text;
+            e->literalValue = tok.value;
+            e->pos = posOf(tok);
+            return e;
+        }
+        case TTokenKind::LongStringLit: {
+            advance();
+            auto e = std::make_shared<TExpr>();
+            e->kind = TExprKind::Literal;
+            e->literalKind = TLiteralKind::LongString;
+            e->literalText = tok.text;
+            e->literalValue = tok.value;
+            e->pos = posOf(tok);
+            return e;
+        }
+        case TTokenKind::LBrace: {
+            return parseTableOrArrayLiteral();
+        }
+        case TTokenKind::LParen: {
+            advance();
+            if (check(TTokenKind::RParen)) {
+                advance();
+                // `()` — an empty tuple (rare); keep as empty Tuple.
+                auto e = std::make_shared<TExpr>();
+                e->kind = TExprKind::Tuple;
+                e->pos = rangeFrom(tok, prev());
+                return e;
+            }
+            TExprPtr first = parseExpression();
+            if (!check(TTokenKind::Comma)) {
+                expect(TTokenKind::RParen, ")");
+                // Parenthesised expression: keep the inner node but
+                // widen its position to cover the parens.
+                first->pos = rangeFrom(tok, prev());
+                return first;
+            }
+            auto tuple = std::make_shared<TExpr>();
+            tuple->kind = TExprKind::Tuple;
+            tuple->elements.push_back(first);
+            while (check(TTokenKind::Comma)) {
+                advance();
+                if (check(TTokenKind::RParen)) break; // trailing comma
+                tuple->elements.push_back(parseExpression());
+            }
+            expect(TTokenKind::RParen, ")");
+            tuple->pos = rangeFrom(tok, prev());
+            return tuple;
+        }
+        default:
+            break;
+        }
+        if (isKw("真") || isKw("假")) {
+            advance();
+            auto e = std::make_shared<TExpr>();
+            e->kind = TExprKind::Literal;
+            e->literalKind = TLiteralKind::Bool;
+            e->literalText = tok.text;
+            e->literalValue = tok.text;
+            e->pos = posOf(tok);
+            return e;
+        }
+        if (isKw("空")) {
+            advance();
+            auto e = std::make_shared<TExpr>();
+            e->kind = TExprKind::Literal;
+            e->literalKind = TLiteralKind::Null;
+            e->literalText = tok.text;
+            e->literalValue = tok.text;
+            e->pos = posOf(tok);
+            return e;
+        }
+        if (isKw("本对象")) {
+            advance();
+            auto e = std::make_shared<TExpr>();
+            e->kind = TExprKind::This;
+            e->pos = posOf(tok);
+            return e;
+        }
+        if (isKw("父对象")) {
+            advance();
+            auto e = std::make_shared<TExpr>();
+            e->kind = TExprKind::Super;
+            e->pos = posOf(tok);
+            return e;
+        }
+        if (isTName(tok, "code")) {
+            advance(); // code
+            auto e = std::make_shared<TExpr>();
+            e->kind = TExprKind::Code;
+            std::string raw;
+            e->javaExpr = parseInlineCodeExpr(tok, &raw);
+            e->javaRawText = raw;
+            e->pos = posOf(tok);
+            e->pos.endLine = prev().line();
+            e->pos.endColumn = prev().column();
+            return e;
+        }
+        if (isIdentTok(tok)) {
+            advance();
+            auto e = std::make_shared<TExpr>();
+            e->kind = TExprKind::Name;
+            e->name = tok.text;
+            e->pos = posOf(tok);
+            return e;
+        }
+        failAtCurrent("TD-F-201",
+                      "期望表达式，遇到“" + describeCurrent() + "”");
+    }
+
+    // `{...}`: a property table when the first entry is `name = ...`
+    // (or `$name = ...`), otherwise an array literal.
+    TExprPtr parseTableOrArrayLiteral() {
+        TToken open = advance(); // {
+        auto e = std::make_shared<TExpr>();
+        bool isTable = false;
+        if (!check(TTokenKind::RBrace)) {
+            std::size_t save = pos_;
+            if (check(TTokenKind::Dollar)) {
+                advance();
+                isTable = isIdentTok(current());
+                pos_ = save;
+            } else if (isIdentTok(current())) {
+                advance();
+                isTable = check(TTokenKind::Assign);
+                pos_ = save;
+            }
+        }
+        if (isTable) {
+            e->kind = TExprKind::Table;
+            while (!check(TTokenKind::RBrace)) {
+                TTableEntry entry;
+                entry.pos = posOf(current());
+                if (check(TTokenKind::Dollar)) {
+                    advance();
+                    entry.isParentLayoutProp = true;
+                }
+                entry.name = expectName("属性名").text;
+                expect(TTokenKind::Assign, "=");
+                entry.value = parseExpression();
+                entry.pos.endLine = prev().line();
+                entry.pos.endColumn = prev().column();
+                e->tableEntries.push_back(entry);
+                if (!check(TTokenKind::Comma)) break;
+                advance();
+                if (check(TTokenKind::RBrace)) break;
+            }
+        } else {
+            e->kind = TExprKind::ArrayLiteral;
+            if (!check(TTokenKind::RBrace)) {
+                while (true) {
+                    e->elements.push_back(parseExpression());
+                    if (!check(TTokenKind::Comma)) break;
+                    advance();
+                    if (check(TTokenKind::RBrace)) break;
+                }
+            }
+        }
+        expect(TTokenKind::RBrace, "}");
+        e->pos = rangeFrom(open, prev());
+        return e;
+    }
+
+    // -- cursor / errors ----------------------------------------------------
+
+    bool atEnd() const {
+        return pos_ >= toks_.size() ||
+               toks_[pos_].kind == TTokenKind::Eof;
+    }
+    const TToken& current() const { return toks_[pos_]; }
+    const TToken& peek(std::size_t n) const {
+        std::size_t i = pos_ + n;
+        if (i >= toks_.size()) i = toks_.size() - 1;
+        return toks_[i];
+    }
+    const TToken& prev() const {
+        return toks_[pos_ > 0 ? pos_ - 1 : 0];
+    }
+    TToken advance() {
+        TToken t = toks_[pos_];
+        if (pos_ + 1 < toks_.size()) ++pos_;
+        return t;
+    }
+    bool check(TTokenKind kind) const {
+        return !atEnd() && current().kind == kind;
+    }
+    bool match(TTokenKind kind) {
+        if (check(kind)) {
+            advance();
+            return true;
+        }
+        return false;
+    }
+    void expect(TTokenKind kind, const char* what) {
+        if (!check(kind))
+            failAtCurrent("TD-F-201",
+                          std::string("期望") + what + "，遇到“" +
+                              describeCurrent() + "”");
+        advance();
+    }
+    bool isKw(const char* kw) const {
+        return !atEnd() && isTKeyword(current(), kw);
+    }
+    bool isIdentTok(const TToken& t) const {
+        return t.kind == TTokenKind::Ident ||
+               t.kind == TTokenKind::Keyword;
+    }
+    // A name token: an identifier, or a keyword used as a name
+    // (`逻辑型` as a type name, `创建` as a method name, ...).
+    TToken expectName(const char* what) {
+        if (atEnd() || !isIdentTok(current()))
+            failAtCurrent("TD-F-201",
+                          std::string("期望") + what + "，遇到“" +
+                              describeCurrent() + "”");
+        return advance();
+    }
+    bool isOperatorToken(const TToken& t) const {
+        switch (t.kind) {
+        case TTokenKind::Assign:
+        case TTokenKind::Eq:
+        case TTokenKind::NotEq:
+        case TTokenKind::Less:
+        case TTokenKind::Greater:
+        case TTokenKind::LessEq:
+        case TTokenKind::GreaterEq:
+        case TTokenKind::Question:
+        case TTokenKind::Plus:
+        case TTokenKind::Minus:
+        case TTokenKind::Star:
+        case TTokenKind::Slash:
+        case TTokenKind::Percent:
+        case TTokenKind::Caret:
+        case TTokenKind::Amp:
+        case TTokenKind::Pipe:
+        case TTokenKind::Bang:
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    std::string describeCurrent() const {
+        if (atEnd()) return "输入结束";
+        return current().text;
+    }
+
+    [[noreturn]] void failAt(const TToken& t, const char* code,
+                             const std::string& msg) {
+        throw TParseError(code, msg, t.line(), t.column());
+    }
+    [[noreturn]] void failAtCurrent(const char* code,
+                                    const std::string& msg) {
+        if (atEnd()) {
+            const TToken& last = toks_.back();
+            throw TParseError(code, msg, last.line(), last.column());
+        }
+        const TToken& t = current();
+        throw TParseError(code, msg, t.line(), t.column());
+    }
+
+    std::vector<TToken> toks_;
+    std::string source_;
+    std::string sourceFile_;
+    std::size_t pos_ = 0;
+};
+
+} // namespace
+
+TProgram parseTProgram(const std::string& source,
+                       const std::string& sourceFile) {
+    std::vector<TToken> tokens = lexTSource(source, sourceFile);
+    TParser parser(std::move(tokens), source, sourceFile);
+    return parser.parseProgram();
+}
+
+} // namespace tfrontend
+} // namespace aster

@@ -57,6 +57,7 @@ std::string canonicalCliCommand(const std::string& command) {
         {"构建APK", "build-apk"},
         {"服务", "serve"},
         {"诊断", "diagnose"},
+        {"诊断结绳", "diagnose-t"},
         {"链接可执行文件", "link-obj"},
         {"链接PIE", "link-pie"},
         {"链接共享库", "link-so"},

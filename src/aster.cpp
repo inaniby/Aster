@@ -73,6 +73,7 @@ std::string sha256Hex(const std::vector<uint8_t>& v);
 #include "packaging/packaging.h"
 #include "cli/cli.h"
 #include "ir/ir.h"  // P2: Cn* types + g_cn* registry externs (namespace aster)
+#include "parser/t_frontend/t_frontend.h"  // P3: .t frontend (diagnose-t)
 
 using namespace aster;
 // P1 common: dirNameOf -> src/common/common.h + src/common/common.cpp
@@ -10690,6 +10691,11 @@ int main(int argc,char**argv){
                 }
             }
             return 0;
+        }
+        if(cmd=="diagnose-t"){
+            // P3: .t frontend only — parse .t files, print per-file
+            // PASS/FAIL + first error, exit non-zero on any FAIL.
+            return aster::tfrontend::runDiagnoseT(argc,argv);
         }
         if(cmd=="diagnose"){
             // Phase 3 (DESIGN.md §6.3): structured diagnostics from the

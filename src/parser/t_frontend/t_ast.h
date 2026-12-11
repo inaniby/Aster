@@ -1,0 +1,589 @@
+// .t AST — src/parser/t_frontend/t_ast.h
+//
+// The .t program's own AST (P3). It mirrors aster_cn::Program's role for
+// the bilingual frontend (cn_parser.hpp:234): the t_frontend produces it,
+// the lowering layer (src/ir/, T-LOWERING-SPEC.md) consumes it. It is NOT
+// the classic AST (src/common/ast.h) — lowering translates this into that.
+//
+// Conventions:
+//   * `TProgram` is defined here in namespace aster, completing the forward
+//     declaration in src/ir/t_lowering_spec.h. Its name and namespace must
+//     not change; t_lowering_spec.h's 11 entry signatures stay untouched
+//     (changing them to real node types is the lowering worker's job).
+//   * Annotations are carried generically (name + args + position). The AST
+//     does NOT open one field per annotation: which annotation is digested
+//     where is decided by the §12 annotation table (lowering / binding /
+//     manifest), and unknown annotations are accepted at parse time and
+//     carried into the AST, never rejected (T-LOWERING-SPEC §12).
+//   * Positions are 1-based line / 1-based code-point column (lexer
+//     convention). Every node records its start; most also record the end.
+//   * Nodes are plain structs with a kind enum (no inheritance), held by
+//     shared_ptr where recursive, so the lowering worker can switch on
+//     kind without virtual dispatch.
+//   * Java @code content has its own small AST (TJExpr/TJStmt, "TJ" prefix)
+//     produced by the scheme-A parser (t_code_a.*). A @code block is a
+//     statement list; a single-line `code` in value position is one
+//     expression.
+//   * TEMPORARY / UNDECIDED shapes (lowering worker: read this): several
+//     fields carry semantics the spec leaves open; each is marked
+//     "TENTATIVE" where the P3 frontend had to pick a representation
+//     without a decision. See the notes on the individual fields.
+//
+// Node inventory (counted for the P3 report):
+//   Program: TProgram
+//   Declarations: TClassDecl, TGenericParam, TMember, TFieldDecl, TMethodDecl,
+//     TPropertyDecl, TEventDecl, TEventBlock, TParam
+//   Types: TTypeRef (+ TArrayDim)
+//   Annotations: TAnnotation, TAnnotationArg
+//   Statements: TStmt (14 kinds), TIfBranch, TMatchCase, TLoopForm
+//   Expressions: TExpr (21 kinds), TCallArg, TTableEntry
+//   Java @code: TJTypeRef, TJExpr (20 kinds), TJStmt (15 kinds),
+//     TJVarDeclarator, TJParam, TJAnonMethod, TJRefKind
+#pragma once
+
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace aster {
+
+// Start (line/column) and end position of a node. Lines and columns are
+// 1-based; columns count Unicode code points (lexer convention).
+struct TNodePos {
+    unsigned line = 0;
+    unsigned column = 0;
+    unsigned endLine = 0;
+    unsigned endColumn = 0;
+};
+
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
+struct TExpr; // forward (array capacities are expressions)
+using TExprPtr = std::shared_ptr<TExpr>;
+
+struct TArrayDim {
+    bool hasSize = false; // `整数[10]` vs `整数[]`
+    TExprPtr size;        // capacity expression when hasSize
+};
+
+struct TTypeRef {
+    // Dotted base name, e.g. `文本`, `安卓环境`, `集合` (generic args below).
+    std::string name;
+    std::vector<TTypeRef> genericArgs; // `集合<文本>`, `容器<T, U = 文本>`
+    std::vector<TArrayDim> arrayDims; // `整数[]`, `整数[10]`
+    bool nullable = false;            // trailing `?` in a declaration
+    TNodePos pos;
+};
+
+// ---------------------------------------------------------------------------
+// Annotations (generic carrier: name + args + position)
+// ---------------------------------------------------------------------------
+
+struct TAnnotationArg {
+    // Empty for a positional argument; otherwise the named-parameter name
+    // (`节点="application"` -> name "节点").
+    std::string name;
+    // True when the key was written `$name` (parent-layout property in a
+    // @组件配置 table, e.g. `$权重=1`).
+    bool isParentLayoutProp = false;
+    TExprPtr value;
+    TNodePos pos;
+};
+
+// One chained suffix on an annotation, e.g. `.仅编译` in
+// `@外部依赖库("...").仅编译` or `.节点("")` in
+// `@附加清单("...").节点("")` (user decisions 2026-12-11: the
+// `不打包=真` named-arg form of @外部依赖库 is void; the chained form
+// is the accepted spelling, and both `节点="..."` and `.节点("")`
+// forms of @附加清单 are accepted).
+struct TAnnotationChain {
+    std::string name;
+    std::vector<TAnnotationArg> args;
+    TNodePos pos;
+};
+
+struct TAnnotation {
+    // Dotted annotation name, e.g. `静态`, `指代类`, `安卓资源.图片`.
+    std::string name;
+    std::vector<TAnnotationArg> args;
+    // Chained suffixes, in order (usually zero or one).
+    std::vector<TAnnotationChain> chain;
+    TNodePos pos;
+};
+
+// ---------------------------------------------------------------------------
+// Expressions (.t)
+// ---------------------------------------------------------------------------
+
+enum class TExprKind {
+    Literal,    // int/long/float/double/char/string/long-string/bool/null
+    Name,       // dotted name: variable, type, member, constant
+    This,       // 本对象
+    Super,      // 父对象
+    Field,      // obj.field
+    Call,       // f(args) / obj.m(args); empty-hole args allowed
+    Index,      // a[i]
+    ArrayLiteral, // {1, 2, 3}
+    Table,      // {宽度=-1, 高度=-2} (annotation property table)
+    Tuple,      // (a, b) — parenthesised comma list
+    Create,     // 创建 类型 / 创建 类型()
+    Cast,       // expr : Type
+    Belongs,    // expr 属于 Type
+    Assign,     // lhs = rhs
+    Swap,       // lhs <=> rhs
+    Binary,     // == != < > <= >= ? + - * / % & | ^ && || 且 或
+    Unary,      // prefix + - !
+    Await,      // 等待 调用
+    Return,     // 返回 [expr] in expression position (single-line method)
+    BreakLoop,  // 退出循环 in expression position (rare)
+    ContinueLoop, // 跳过循环 in expression position (rare)
+    Code,       // `code ...` in value position (one Java expression)
+    TypeName,   // a type written where an expression is expected
+                // (annotation argument, e.g. `@常量类型(集合<文本>)`)
+};
+
+enum class TLiteralKind {
+    Int, Long, Float, Double, Char, String, LongString, Bool, Null
+};
+
+struct TCallArg {
+    bool isHole = false; // empty slot: `f(, 300)` — no expression
+    TExprPtr expr;
+    TNodePos pos;
+};
+
+struct TTableEntry {
+    std::string name;
+    bool isParentLayoutProp = false; // `$权重=1`
+    TExprPtr value;
+    TNodePos pos;
+};
+
+// Forward declaration for the Java expression AST (defined below).
+struct TJExpr;
+using TJExprPtr = std::shared_ptr<TJExpr>;
+
+struct TExpr {
+    TExprKind kind = TExprKind::Name;
+    TNodePos pos;
+
+    // Literal: kind + raw text (as written) + decoded value.
+    TLiteralKind literalKind = TLiteralKind::Int;
+    std::string literalText;  // raw source text, e.g. `0xFF`, `"a\nb"`
+    std::string literalValue; // decoded value (strings/chars unescaped)
+
+    // Name / Field: dotted name (Name) or field name (Field).
+    std::string name;
+    // Field / Call / Index / Cast / Belongs / Unary / Binary / Assign /
+    // Swap / Await / Return: the object / callee / operand / left side.
+    TExprPtr object;
+    // Call: arguments. Index: object[index] is in `index`.
+    // Binary/Assign/Swap: right side. Cast/Belongs: the type is in `type`.
+    // ArrayLiteral/Table/Tuple: elements in `elements` / `tableEntries`.
+    TExprPtr rhs;
+    TExprPtr index;
+    std::vector<TCallArg> args;
+    std::vector<TExprPtr> elements;
+    std::vector<TTableEntry> tableEntries;
+    // Unary/Binary: operator text as written (`+`, `==`, `或`, `且`, ...).
+    std::string op;
+    // Create / Cast / Belongs: the type operand.
+    TTypeRef type;
+    // Create: whether `()` was written (`创建 类型()` vs `创建 类型`).
+    bool hasParens = false;
+    // Code: the parsed Java expression (value position).
+    TJExprPtr javaExpr;
+    // Code: raw Java source text of the `code ...` span (diagnostics).
+    std::string javaRawText;
+};
+
+// ---------------------------------------------------------------------------
+// Statements (.t)
+// ---------------------------------------------------------------------------
+
+struct TStmt;
+using TStmtPtr = std::shared_ptr<TStmt>;
+struct TJStmt;
+using TJStmtPtr = std::shared_ptr<TJStmt>;
+
+struct TFieldDecl {
+    std::vector<TAnnotation> annotations;
+    bool isConst = false; // 常量 vs 变量
+    std::string name;
+    bool hasType = false;
+    TTypeRef type;
+    bool hasInit = false;
+    TExprPtr init;
+    TNodePos pos;
+};
+
+struct TIfBranch {
+    TExprPtr cond;
+    std::vector<TStmtPtr> stmts;
+    TNodePos pos;
+};
+
+struct TMatchCase {
+    std::vector<TExprPtr> matches; // `是 1, 2` — one or more match exprs
+    std::vector<TStmtPtr> stmts;
+    TNodePos pos;
+};
+
+enum class TLoopKind {
+    Count,   // 循环(i, 0, 10[, 2]) — var, start?, end, step?
+    ForEach, // 循环(列表 -> 项) / 循环(映射 -> 键, 值)
+    While,   // 循环(条件)
+};
+
+struct TLoopForm {
+    TLoopKind kind = TLoopKind::While;
+    // Count: loop variable name.
+    std::string varName;
+    // Count: start (absent => 0), end, step (absent => 1).
+    TExprPtr start;
+    TExprPtr end;
+    TExprPtr step;
+    // ForEach: iterable expression; valueVar / keyVar (keyVar empty for
+    // single-variable traversal).
+    TExprPtr iterable;
+    std::string valueVar;
+    std::string keyVar;
+    // While: condition.
+    TExprPtr cond;
+};
+
+enum class TStmtKind {
+    VarDecl,    // 变量 / 常量 (local; TFieldDecl shape)
+    ExprStmt,   // expression statement (call, assignment, ...)
+    Return,     // 返回 [expr]
+    If,         // 如果 ... [则] ... [否则 cond] ... [否则] ... 结束 如果
+    Match,      // 假如 值 是 ... [否则] ... 结束 假如
+    Loop,       // 循环(...) ... 结束 循环
+    BreakLoop,  // 退出循环
+    ContinueLoop, // 跳过循环
+    EventBlock, // local 事件 block (statement position)
+    CodeBlock,  // @code ... @end (block form)
+    CodeStmt,   // code ...; (single-line form, one line, >= 1 statement)
+    SubscribeEvent, // 订阅事件() — kept distinct: lowering inserts the
+                    // subscription logic at this point (T-05)
+};
+
+struct TStmt {
+    TStmtKind kind = TStmtKind::ExprStmt;
+    TNodePos pos;
+    // VarDecl:
+    TFieldDecl field;
+    // ExprStmt / Return:
+    TExprPtr expr;
+    // If:
+    TExprPtr cond;
+    std::vector<TStmtPtr> thenStmts;
+    std::vector<TIfBranch> elseIfs; // `否则 <cond>` branches
+    bool hasElse = false;
+    std::vector<TStmtPtr> elseStmts;
+    // Match:
+    TExprPtr matchValue;
+    std::vector<TMatchCase> cases;
+    // Loop:
+    TLoopForm loop;
+    std::vector<TStmtPtr> body;
+    // EventBlock:
+    std::shared_ptr<struct TEventBlock> eventBlock;
+    // CodeBlock / CodeStmt: parsed Java statements.
+    std::vector<TJStmtPtr> javaStmts;
+    // CodeBlock: optional @code(marker) text, empty when unmarked.
+    std::string javaMarker;
+    // CodeBlock / CodeStmt: raw Java source text (diagnostics).
+    std::string javaRawText;
+};
+
+// ---------------------------------------------------------------------------
+// Declarations
+// ---------------------------------------------------------------------------
+
+struct TParam {
+    std::string name;
+    bool hasType = false;
+    TTypeRef type;
+    bool hasDefault = false;
+    TExprPtr defaultExpr;
+    TNodePos pos;
+};
+
+struct TGenericParam {
+    std::string name;
+    bool hasDefault = false;
+    TTypeRef defaultType;
+    TNodePos pos;
+};
+
+enum class TMethodBodyKind {
+    Block,       // 语句 ... 结束 方法
+    SingleExpr,  // 方法 名(...): T = 表达式
+    SingleCode,  // 方法 名(...): T = code ...
+    Placeholder, // 方法 名(...): T = ... (prohibited output)
+};
+
+struct TMethodDecl {
+    std::vector<TAnnotation> annotations;
+    std::string name; // method name, or the operator text for overloads
+    bool isOperator = false; // name is an operator (`=`, `+`, `==`, `[]`, ...)
+    std::vector<TParam> params;
+    bool hasReturnType = false;
+    TTypeRef returnType;
+    TMethodBodyKind bodyKind = TMethodBodyKind::Block;
+    std::vector<TStmtPtr> body; // Block
+    TExprPtr singleExpr;        // SingleExpr
+    TJExprPtr singleCode;       // SingleCode (parsed Java expression)
+    std::string singleCodeRaw;  // SingleCode raw text
+    TNodePos pos;
+};
+
+enum class TPropertyKind { Read, Write };
+
+struct TPropertyDecl {
+    std::vector<TAnnotation> annotations;
+    TPropertyKind kind = TPropertyKind::Read;
+    std::string name;
+    // Read: no params, has return type. Write: one param, no return type.
+    std::vector<TParam> params;
+    bool hasReturnType = false;
+    TTypeRef returnType;
+    std::vector<TStmtPtr> body;
+    TNodePos pos;
+};
+
+struct TEventDecl {
+    std::vector<TAnnotation> annotations;
+    std::string name;
+    std::vector<TParam> params;
+    bool hasReturnType = false;
+    TTypeRef returnType;
+    TNodePos pos;
+};
+
+struct TEventBlock {
+    std::vector<TAnnotation> annotations;
+    // Event object expression (variable, field access, or class name).
+    // TENTATIVE: kept as a general expression; T-05's lowering decides the
+    // receiver convention for non-`本对象` targets (U-05-2 open).
+    TExprPtr target;
+    std::string eventName; // after the `:` in `事件 对象:事件名(...)`
+    std::vector<TParam> params;
+    bool hasReturnType = false;
+    TTypeRef returnType;
+    std::vector<TStmtPtr> body;
+    TNodePos pos;
+};
+
+enum class TMemberKind {
+    Field,      // 变量 / 常量
+    Method,     // 方法
+    Property,   // 属性读 / 属性写
+    EventDecl,  // 定义事件
+    EventBlock, // 事件 ... 结束 事件
+    CodeBlock,  // @code ... @end at class level
+};
+
+struct TMember {
+    TMemberKind kind = TMemberKind::Field;
+    TFieldDecl field;
+    TMethodDecl method;
+    TPropertyDecl property;
+    TEventDecl eventDecl;
+    TEventBlock eventBlock;
+    // CodeBlock: parsed Java statements (+ optional marker).
+    std::vector<TJStmtPtr> javaStmts;
+    std::string javaMarker;
+    std::string javaRawText;
+    std::vector<TAnnotation> annotations; // annotations on a CodeBlock member
+    TNodePos pos;
+};
+
+struct TClassDecl {
+    std::vector<TAnnotation> annotations;
+    std::string name;
+    std::vector<TGenericParam> genericParams;
+    bool hasBase = false;
+    // Single inheritance only (`类 子类: 父类`).
+    // TENTATIVE: the base is a full type reference; whether a generic base
+    // (`类 子: 父<文本>`) is meaningful is a lowering question (T-03).
+    TTypeRef base;
+    // Members in declaration order.
+    std::vector<TMember> members;
+    TNodePos pos;
+};
+
+// Whole-file program. This definition completes the forward declaration in
+// src/ir/t_lowering_spec.h; the name and namespace must not change.
+struct TProgram {
+    std::string sourceFile;
+    // Empty when the file has no 包名 declaration.
+    std::string packageName;
+    std::vector<TClassDecl> classes;
+    TNodePos pos;
+};
+
+// ---------------------------------------------------------------------------
+// Java @code AST (scheme-A subset; produced by t_code_a.*)
+// ---------------------------------------------------------------------------
+
+struct TJTypeRef {
+    // Dotted name, e.g. `String`, `android.graphics.Color`, `int`.
+    std::string name;
+    std::vector<TJTypeRef> genericArgs; // `Map<String, Integer>`
+    int arrayDims = 0; // `int[][]` -> 2
+    TNodePos pos;
+};
+
+enum class TJRefKind {
+    This, // #this
+    Name, // #名称
+    Cls,  // #cls<类型> — target-platform class name
+    NCls, // #ncls<类型> — native class name
+    Mem,  // #mem<表达式> — member reference
+    Expr, // #expr<表达式>
+    Get,  // #get<属性>
+    Set,  // #set<属性>
+    Sys,  // #sys<line|source|main_pkg|time>
+    Error, // #错误<码|信息> (catch-block error reference, tiecc W2)
+};
+
+enum class TJExprKind {
+    Literal,  // numbers / strings / chars / true / false / null
+    Ident,
+    This,
+    Super,
+    Ref,        // #... (see TJRefKind)
+    Field,      // obj.field
+    Call,       // f(args) / obj.m(args)
+    Index,      // a[i]
+    New,        // new Type(args) [anonymous class body optional]
+    NewArray,   // new int[3] / new int[]{...} / new int[2][3]
+    ArrayInit,  // {1, 2, 3}
+    Cast,       // (Type) expr
+    Unary,      // prefix + - ! ~ ++ -- ; postfix ++ --
+    Binary,     // == != < > <= >= + - * / % & | ^ && || << >> >>>
+    Ternary,    // cond ? a : b
+    Assign,     // = += -= *= /= %= &= |= ^= <<= >>= >>>= (last three are
+                // rejected by the parser; kept for the diagnostic path)
+    Lambda,     // (params) -> expr | (params) -> { stmts }
+    Paren,      // (expr)
+};
+
+struct TJExpr {
+    TJExprKind kind = TJExprKind::Ident;
+    TNodePos pos;
+    std::string literalText; // Literal: raw text as written
+    std::string literalKind; // Literal: "int" | "long" | "float" | "double"
+                             // | "string" | "char" | "bool" | "null"
+    std::string name;        // Ident / Field: name
+    TJRefKind refKind = TJRefKind::Name; // Ref
+    std::string refText;     // Ref: name / type text / sys key
+    TJExprPtr refInner;      // Ref Mem/Expr: inner expression
+    TJExprPtr object;        // Field / Call / Index / Unary operand
+    std::vector<TJExprPtr> args; // Call / New arguments
+    TJExprPtr index;         // Index
+    TJTypeRef type;          // New / NewArray / Cast
+    std::vector<TJExprPtr> arraySizes; // NewArray: size exprs per dimension
+    std::vector<TJExprPtr> arrayInit;  // NewArray / ArrayInit elements
+    std::string op;          // Unary / Binary / Assign operator text
+    bool isPostfix = false;  // Unary ++ / -- after the operand
+    TJExprPtr lhs;           // Binary / Assign / Ternary condition
+    TJExprPtr rhs;           // Binary / Assign right side
+    TJExprPtr ternaryElse;   // Ternary else branch
+    // Lambda: parameters (type may be absent) + body (expression or block).
+    std::vector<std::pair<std::string, std::string>> lambdaParams; // (type, name)
+    TJExprPtr lambdaExpr;
+    TJStmtPtr lambdaBlock;
+    // New with an anonymous class body: method declarations only
+    // (scheme A: one method, one nesting level).
+    std::vector<struct TJAnonMethod> anonMethods;
+};
+
+struct TJParam {
+    bool isFinal = false;
+    TJTypeRef type;
+    bool isVarArgs = false; // `String... args`
+    std::string name;
+    TNodePos pos;
+};
+
+struct TJAnonMethod {
+    std::vector<std::string> modifiers;
+    bool hasReturnType = false;
+    TJTypeRef returnType;
+    std::string name;
+    std::vector<TJParam> params;
+    TJStmtPtr body; // always a block
+    TNodePos pos;
+};
+
+enum class TJStmtKind {
+    Block,
+    VarDecl, // [final] Type name [= init] [, ...] ;
+    ExprStmt,
+    Return,
+    If,
+    For,     // classic and enhanced
+    While,
+    DoWhile,
+    Try,     // try { } catch (T e) { } [finally { }]
+    Throw,
+    Break,
+    Continue,
+    Empty,   // lone `;`
+};
+
+struct TJVarDeclarator {
+    std::string name;
+    int arrayDims = 0; // `int x[]` declarator dims
+    bool hasInit = false;
+    TJExprPtr init;
+    TNodePos pos;
+};
+
+struct TJCatch {
+    TJTypeRef type;
+    std::string name;
+    TJStmtPtr body; // always a block
+    TNodePos pos;
+};
+
+struct TJStmt {
+    TJStmtKind kind = TJStmtKind::Empty;
+    TNodePos pos;
+    std::vector<TJStmtPtr> stmts; // Block
+    // VarDecl:
+    bool isFinal = false;
+    bool isVar = false; // `var` — type inferred from the initializer
+    TJTypeRef varType;
+    std::vector<TJVarDeclarator> declarators;
+    // ExprStmt / Return / Throw:
+    TJExprPtr expr;
+    // If:
+    TJExprPtr cond;
+    TJStmtPtr thenBranch;
+    std::vector<std::pair<TJExprPtr, TJStmtPtr>> elseIfs;
+    bool hasElse = false;
+    TJStmtPtr elseBranch;
+    // For: classic (inits/cond/updates) or enhanced (enhancedVar/iterable).
+    bool isEnhanced = false;
+    std::vector<TJStmtPtr> inits;
+    TJExprPtr forCond;
+    std::vector<TJStmtPtr> updates;
+    TJStmtPtr enhancedVar; // a VarDecl statement holding one declarator
+    TJExprPtr iterable;
+    // While / DoWhile / For body:
+    TJStmtPtr body;
+    // Try:
+    TJStmtPtr tryBody;
+    std::vector<TJCatch> catches;
+    bool hasFinally = false;
+    TJStmtPtr finallyBody;
+};
+
+} // namespace aster
