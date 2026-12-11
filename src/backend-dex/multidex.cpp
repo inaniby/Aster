@@ -1,0 +1,836 @@
+// P4 backend-dex: descriptor/UTF-8 helpers, reference collection,
+// countDexRefs and the multidex partitioner. The emitter
+// (dex_emit.cpp) builds its tables from the same collection, so a
+// counted reference set and an emitted one are identical by
+// construction. Written from the DEX format specification; tiecc's
+// backend-dex is a behavioural reference only (S4-AT-19 (a)).
+#include "backend-dex/dex_emit.h"
+
+#include <algorithm>
+#include <map>
+#include <set>
+#include <utility>
+
+#include "backend-dex/dex_internal.h"
+
+namespace aster::dex {
+namespace detail {
+namespace {
+
+constexpr uint32_t kAccStatic = 0x0008;
+constexpr uint32_t kAccNative = 0x0100;
+constexpr uint32_t kAccAbstract = 0x0400;
+
+std::string quoted(const std::string& s) { return "'" + s + "'"; }
+
+// Parse one type descriptor at pos; returns the descriptor text and
+// advances pos past it.
+std::string parseTypeAt(const std::string& desc, size_t& pos, bool allowVoid,
+                        const std::string& what) {
+    if (pos >= desc.size()) fail(what + ": truncated descriptor " + quoted(desc));
+    size_t start = pos;
+    char c = desc[pos];
+    if (c == '[') {
+        ++pos;
+        parseTypeAt(desc, pos, false, what);
+        return desc.substr(start, pos - start);
+    }
+    if (c == 'L') {
+        size_t semi = desc.find(';', pos);
+        if (semi == std::string::npos)
+            fail(what + ": unterminated class descriptor " + quoted(desc));
+        validateBinaryName(desc.substr(pos + 1, semi - pos - 1), what);
+        pos = semi + 1;
+        return desc.substr(start, pos - start);
+    }
+    if (std::string("ZBCSIJFD").find(c) != std::string::npos ||
+        (c == 'V' && allowVoid)) {
+        ++pos;
+        return desc.substr(start, 1);
+    }
+    fail(what + ": bad type descriptor " + quoted(desc));
+}
+
+void validateMemberName(const std::string& name, bool method,
+                        const std::string& what) {
+    if (name.empty()) fail(what + ": empty member name");
+    if (method && (name == "<init>" || name == "<clinit>")) return;
+    for (char c : name) {
+        if (c == '.' || c == ';' || c == '[' || c == '/' || c == '<' ||
+            c == '>' || c == '\0')
+            fail(what + ": bad member name " + quoted(name));
+    }
+    decodeUtf8(name, what);
+}
+
+}  // namespace
+
+bool isPrimitiveDescriptor(const std::string& desc) {
+    return desc.size() == 1 &&
+           std::string("VZBCSIJFD").find(desc[0]) != std::string::npos;
+}
+
+bool isReferenceDescriptor(const std::string& desc) {
+    return !desc.empty() && (desc[0] == 'L' || desc[0] == '[');
+}
+
+void validateTypeDescriptor(const std::string& desc, bool allowVoid,
+                            const std::string& what) {
+    size_t pos = 0;
+    parseTypeAt(desc, pos, allowVoid, what);
+    if (pos != desc.size())
+        fail(what + ": trailing characters in descriptor " + quoted(desc));
+}
+
+void validateClassDescriptor(const std::string& desc,
+                             const std::string& what) {
+    if (desc.size() < 3 || desc.front() != 'L' || desc.back() != ';')
+        fail(what + ": not a class descriptor " + quoted(desc));
+    validateBinaryName(desc.substr(1, desc.size() - 2), what);
+}
+
+void validateBinaryName(const std::string& name, const std::string& what) {
+    if (name.empty()) fail(what + ": empty binary name");
+    if (name.front() == '/' || name.back() == '/')
+        fail(what + ": bad binary name " + quoted(name));
+    size_t segmentStart = 0;
+    for (size_t i = 0; i <= name.size(); ++i) {
+        if (i == name.size() || name[i] == '/') {
+            if (i == segmentStart)
+                fail(what + ": empty segment in binary name " + quoted(name));
+            segmentStart = i + 1;
+            continue;
+        }
+        char c = name[i];
+        if (c == '.' || c == ';' || c == '[' || c == '\0')
+            fail(what + ": bad binary name " + quoted(name));
+    }
+    decodeUtf8(name, what);
+}
+
+MethodDescriptor parseMethodDescriptor(const std::string& desc,
+                                       const std::string& what) {
+    if (desc.empty() || desc[0] != '(')
+        fail(what + ": bad method descriptor " + quoted(desc));
+    MethodDescriptor md;
+    size_t pos = 1;
+    while (pos < desc.size() && desc[pos] != ')')
+        md.params.push_back(parseTypeAt(desc, pos, false, what));
+    if (pos >= desc.size())
+        fail(what + ": unterminated method descriptor " + quoted(desc));
+    ++pos;  // ')'
+    md.returnType = parseTypeAt(desc, pos, true, what);
+    if (pos != desc.size())
+        fail(what + ": trailing characters in method descriptor " +
+             quoted(desc));
+    return md;
+}
+
+char shortyChar(const std::string& desc) {
+    if (isReferenceDescriptor(desc)) return 'L';
+    return desc.empty() ? 'V' : desc[0];
+}
+
+std::string shortyOf(const MethodDescriptor& md) {
+    std::string s(1, shortyChar(md.returnType));
+    for (const std::string& p : md.params) s += shortyChar(p);
+    return s;
+}
+
+std::string classDescriptorOf(const std::string& binaryName) {
+    return "L" + binaryName + ";";
+}
+
+// ---- UTF-8 ----------------------------------------------------------
+
+std::vector<uint32_t> decodeUtf8(const std::string& s,
+                                 const std::string& what) {
+    std::vector<uint32_t> out;
+    size_t i = 0;
+    while (i < s.size()) {
+        uint8_t b = static_cast<uint8_t>(s[i]);
+        uint32_t cp = 0;
+        size_t len = 0;
+        if (b < 0x80) {
+            cp = b;
+            len = 1;
+        } else if ((b & 0xE0) == 0xC0) {
+            cp = b & 0x1F;
+            len = 2;
+        } else if ((b & 0xF0) == 0xE0) {
+            cp = b & 0x0F;
+            len = 3;
+        } else if ((b & 0xF8) == 0xF0) {
+            cp = b & 0x07;
+            len = 4;
+        } else {
+            fail(what + ": invalid UTF-8 lead byte");
+        }
+        if (i + len > s.size()) fail(what + ": truncated UTF-8 sequence");
+        for (size_t k = 1; k < len; ++k) {
+            uint8_t cb = static_cast<uint8_t>(s[i + k]);
+            if ((cb & 0xC0) != 0x80)
+                fail(what + ": invalid UTF-8 continuation byte");
+            cp = (cp << 6) | (cb & 0x3F);
+        }
+        // Reject overlong forms, surrogates and out-of-range values.
+        uint32_t minCp = len == 1 ? 0 : len == 2 ? 0x80 : len == 3 ? 0x800 : 0x10000;
+        if (cp < minCp || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF))
+            fail(what + ": invalid UTF-8 code point");
+        out.push_back(cp);
+        i += len;
+    }
+    return out;
+}
+
+std::vector<uint16_t> utf16Units(const std::string& s,
+                                 const std::string& what) {
+    std::vector<uint16_t> out;
+    for (uint32_t cp : decodeUtf8(s, what)) {
+        if (cp < 0x10000) {
+            out.push_back(static_cast<uint16_t>(cp));
+        } else {
+            cp -= 0x10000;
+            out.push_back(static_cast<uint16_t>(0xD800 + (cp >> 10)));
+            out.push_back(static_cast<uint16_t>(0xDC00 + (cp & 0x3FF)));
+        }
+    }
+    return out;
+}
+
+std::string encodeMutf8(const std::string& s, const std::string& what) {
+    std::string out;
+    auto put3 = [&out](uint32_t unit) {
+        out += static_cast<char>(0xE0 | (unit >> 12));
+        out += static_cast<char>(0x80 | ((unit >> 6) & 0x3F));
+        out += static_cast<char>(0x80 | (unit & 0x3F));
+    };
+    for (uint32_t cp : decodeUtf8(s, what)) {
+        if (cp == 0) {
+            out += static_cast<char>(0xC0);
+            out += static_cast<char>(0x80);
+        } else if (cp < 0x80) {
+            out += static_cast<char>(cp);
+        } else if (cp < 0x800) {
+            out += static_cast<char>(0xC0 | (cp >> 6));
+            out += static_cast<char>(0x80 | (cp & 0x3F));
+        } else if (cp < 0x10000) {
+            put3(cp);
+        } else {
+            cp -= 0x10000;
+            put3(0xD800 + (cp >> 10));
+            put3(0xDC00 + (cp & 0x3FF));
+        }
+    }
+    return out;
+}
+
+// ---- reference collection -------------------------------------------
+namespace {
+
+struct Collector {
+    ClassRefs refs;
+
+    void addType(const std::string& desc) {
+        refs.types.insert(desc);
+        refs.strings.insert(desc);
+    }
+    void addProto(const MethodDescriptor& md) {
+        ProtoKey key{md.returnType, md.params};
+        refs.protos.insert(key);
+        refs.strings.insert(shortyOf(md));
+        addType(md.returnType == "V" ? std::string("V") : md.returnType);
+        for (const std::string& p : md.params) addType(p);
+    }
+    void addFieldRef(const std::string& owner, const std::string& name,
+                     const std::string& type) {
+        refs.fields.insert(FieldKey{owner, name, type});
+        addType(owner);
+        addType(type);
+        refs.strings.insert(name);
+    }
+    void addMethodRef(const std::string& owner, const std::string& name,
+                      const std::string& descriptor,
+                      const std::string& what) {
+        refs.methods.insert(MethodKey{owner, name, descriptor});
+        addType(owner);
+        refs.strings.insert(name);
+        addProto(parseMethodDescriptor(descriptor, what));
+    }
+
+    // context: "annotation" values may not hold Field/Method kinds;
+    // static field values are checked against the field type by the
+    // caller and may not hold Field/Method/Annotation kinds.
+    void collectValue(const DexValue& v, const std::string& what,
+                      bool annotationContext, int depth) {
+        if (depth > 32) fail(what + ": value nested too deeply");
+        using Kind = DexValue::Kind;
+        switch (v.kind) {
+            case Kind::Null:
+                if (annotationContext)
+                    fail(what + ": null is not a valid annotation value");
+                break;
+            case Kind::Bool:
+                if (v.integer != 0 && v.integer != 1)
+                    fail(what + ": boolean value out of range");
+                break;
+            case Kind::Byte:
+                if (v.integer < -128 || v.integer > 127)
+                    fail(what + ": byte value out of range");
+                break;
+            case Kind::Short:
+                if (v.integer < -32768 || v.integer > 32767)
+                    fail(what + ": short value out of range");
+                break;
+            case Kind::Char:
+                if (v.integer < 0 || v.integer > 0xFFFF)
+                    fail(what + ": char value out of range");
+                break;
+            case Kind::Int:
+                if (v.integer < INT32_MIN || v.integer > INT32_MAX)
+                    fail(what + ": int value out of range");
+                break;
+            case Kind::Long:
+            case Kind::Float:
+            case Kind::Double:
+                break;
+            case Kind::String:
+                decodeUtf8(v.text, what);
+                refs.strings.insert(v.text);
+                break;
+            case Kind::Type:
+                validateTypeDescriptor(v.text, false, what);
+                addType(v.text);
+                break;
+            case Kind::Field:
+            case Kind::Enum:
+                validateClassDescriptor(v.owner, what);
+                validateMemberName(v.name, false, what);
+                validateTypeDescriptor(v.descriptor, false, what);
+                if (v.kind == Kind::Field && annotationContext)
+                    fail(what + ": field value is not valid in an annotation");
+                addFieldRef(v.owner, v.name, v.descriptor);
+                break;
+            case Kind::Method:
+                validateClassDescriptor(v.owner, what);
+                validateMemberName(v.name, true, what);
+                if (annotationContext)
+                    fail(what + ": method value is not valid in an annotation");
+                addMethodRef(v.owner, v.name, v.descriptor, what);
+                break;
+            case Kind::Array:
+                for (const DexValue& e : v.array)
+                    collectValue(e, what, annotationContext, depth + 1);
+                break;
+            case Kind::Annotation:
+                if (!v.annotation)
+                    fail(what + ": annotation value without annotation");
+                collectAnnotation(*v.annotation, what, depth + 1);
+                break;
+        }
+    }
+
+    void collectAnnotation(const DexAnnotation& ann, const std::string& what,
+                           int depth) {
+        if (depth > 32) fail(what + ": annotation nested too deeply");
+        if (ann.visibility > 2)
+            fail(what + ": annotation visibility out of range");
+        validateClassDescriptor(ann.type, what);
+        addType(ann.type);
+        std::set<std::string> names;
+        for (const auto& element : ann.elements) {
+            validateMemberName(element.first, false, what);
+            if (!names.insert(element.first).second)
+                fail(what + ": duplicate annotation element " +
+                     quoted(element.first));
+            refs.strings.insert(element.first);
+            collectValue(element.second, what, true, depth + 1);
+        }
+    }
+
+    void collectAnnotations(const std::vector<DexAnnotation>& anns,
+                            const std::string& what) {
+        std::set<std::string> types;
+        for (const DexAnnotation& ann : anns) {
+            if (!types.insert(ann.type).second)
+                fail(what + ": duplicate annotation " + quoted(ann.type));
+            collectAnnotation(ann, what, 0);
+        }
+    }
+};
+
+void checkStaticValueType(const DexField& field, const std::string& what) {
+    const DexValue& v = *field.constantValue;
+    using Kind = DexValue::Kind;
+    const std::string& t = field.type;
+    auto mismatch = [&]() {
+        fail(what + ": constant value kind does not match field type " +
+             quoted(t));
+    };
+    if (t == "Z") { if (v.kind != Kind::Bool) mismatch(); }
+    else if (t == "B") { if (v.kind != Kind::Byte) mismatch(); }
+    else if (t == "S") { if (v.kind != Kind::Short) mismatch(); }
+    else if (t == "C") { if (v.kind != Kind::Char) mismatch(); }
+    else if (t == "I") { if (v.kind != Kind::Int) mismatch(); }
+    else if (t == "J") { if (v.kind != Kind::Long) mismatch(); }
+    else if (t == "F") { if (v.kind != Kind::Float) mismatch(); }
+    else if (t == "D") { if (v.kind != Kind::Double) mismatch(); }
+    else if (v.kind == Kind::Null) { /* any reference type */ }
+    else if (v.kind == Kind::String) {
+        if (t != "Ljava/lang/String;") mismatch();
+    } else if (v.kind == Kind::Type) {
+        if (t != "Ljava/lang/Class;") mismatch();
+    } else if (v.kind == Kind::Enum) {
+        if (v.owner != t) mismatch();
+    } else if (v.kind == Kind::Array) {
+        if (t.empty() || t[0] != '[') mismatch();
+    } else {
+        mismatch();
+    }
+}
+
+}  // namespace
+
+ClassRefs collectClassRefs(const DexClass& cls) {
+    const std::string what = "class " + quoted(cls.binaryName);
+    validateBinaryName(cls.binaryName, "class");
+    Collector c;
+    const std::string selfDesc = classDescriptorOf(cls.binaryName);
+    c.addType(selfDesc);
+
+    if (cls.superName.empty()) {
+        if (cls.binaryName != "java/lang/Object")
+            fail(what + ": empty superclass (only java/lang/Object may "
+                        "have none)");
+    } else {
+        validateBinaryName(cls.superName, what + " superclass");
+        if (cls.superName == cls.binaryName)
+            fail(what + ": class is its own superclass");
+        c.addType(classDescriptorOf(cls.superName));
+    }
+    std::set<std::string> seenInterfaces;
+    for (const std::string& iface : cls.interfaces) {
+        validateBinaryName(iface, what + " interface");
+        if (iface == cls.binaryName)
+            fail(what + ": class implements itself");
+        if (!seenInterfaces.insert(iface).second)
+            fail(what + ": duplicate interface " + quoted(iface));
+        c.addType(classDescriptorOf(iface));
+    }
+    if (!cls.sourceFile.empty()) {
+        decodeUtf8(cls.sourceFile, what + " source file");
+        c.refs.strings.insert(cls.sourceFile);
+    }
+    c.collectAnnotations(cls.annotations, what);
+    // Method annotation defaults are emitted as one synthesized
+    // system annotation on the class (AnnotationDefault); collect its
+    // type here so counted and emitted tables agree.
+    bool hasAnnotationDefault = false;
+    for (const DexMethod& method : cls.methods)
+        if (method.annotationDefault) hasAnnotationDefault = true;
+    if (hasAnnotationDefault) {
+        for (const DexAnnotation& ann : cls.annotations)
+            if (ann.type == "Ldalvik/annotation/AnnotationDefault;")
+                fail(what + ": AnnotationDefault annotation present "
+                            "alongside method annotation defaults");
+        c.addType("Ldalvik/annotation/AnnotationDefault;");
+    }
+
+    std::set<std::pair<std::string, std::string>> seenFields;
+    for (const DexField& field : cls.fields) {
+        const std::string fwhat = what + " field " + quoted(field.name);
+        validateMemberName(field.name, false, fwhat);
+        validateTypeDescriptor(field.type, false, fwhat);
+        if (!seenFields.insert({field.name, field.type}).second)
+            fail(fwhat + ": duplicate field");
+        c.addFieldRef(selfDesc, field.name, field.type);
+        if (field.constantValue) {
+            if (!(field.accessFlags & kAccStatic))
+                fail(fwhat + ": constant value on a non-static field");
+            checkStaticValueType(field, fwhat);
+            c.collectValue(*field.constantValue, fwhat, false, 0);
+        }
+        c.collectAnnotations(field.annotations, fwhat);
+    }
+
+    std::set<std::pair<std::string, std::string>> seenMethods;
+    for (const DexMethod& method : cls.methods) {
+        const std::string mwhat = what + " method " + quoted(method.name);
+        validateMemberName(method.name, true, mwhat);
+        MethodDescriptor md = parseMethodDescriptor(method.descriptor, mwhat);
+        if ((method.name == "<init>" || method.name == "<clinit>") &&
+            md.returnType != "V")
+            fail(mwhat + ": constructor must return void");
+        if (method.name == "<clinit>" &&
+            !(method.accessFlags & kAccStatic))
+            fail(mwhat + ": <clinit> must be static");
+        if (!seenMethods.insert({method.name, method.descriptor}).second)
+            fail(mwhat + ": duplicate method");
+        c.addMethodRef(selfDesc, method.name, method.descriptor, mwhat);
+
+        const bool noCode = (method.accessFlags & (kAccNative | kAccAbstract)) != 0;
+        if (noCode) {
+            if (!method.code.empty() || !method.fixups.empty() ||
+                !method.tries.empty() || !method.debugPositions.empty())
+                fail(mwhat + ": native/abstract method carries code");
+        } else {
+            if (method.code.empty())
+                fail(mwhat + ": concrete method has no code");
+            uint32_t insWords = (method.accessFlags & kAccStatic) ? 0 : 1;
+            for (const std::string& p : md.params)
+                insWords += (p == "J" || p == "D") ? 2 : 1;
+            if (method.insSize != insWords)
+                fail(mwhat + ": insSize " + std::to_string(method.insSize) +
+                     " does not match descriptor (" +
+                     std::to_string(insWords) + " words)");
+            if (method.registersSize < method.insSize)
+                fail(mwhat + ": registersSize smaller than insSize");
+            if (method.outsSize > method.registersSize)
+                fail(mwhat + ": outsSize larger than registersSize");
+        }
+
+        std::set<uint32_t> fixupOffsets;
+        for (const DexRefFixup& fixup : method.fixups) {
+            if (fixup.codeUnitOffset >= method.code.size())
+                fail(mwhat + ": fixup offset past end of code");
+            if (!fixupOffsets.insert(fixup.codeUnitOffset).second)
+                fail(mwhat + ": duplicate fixup offset");
+            switch (fixup.kind) {
+                case DexRefFixup::Kind::String:
+                    decodeUtf8(fixup.name, mwhat + " string constant");
+                    c.refs.strings.insert(fixup.name);
+                    break;
+                case DexRefFixup::Kind::Type:
+                    validateTypeDescriptor(fixup.descriptor, false, mwhat);
+                    c.addType(fixup.descriptor);
+                    break;
+                case DexRefFixup::Kind::Field:
+                    validateClassDescriptor(fixup.owner, mwhat);
+                    validateMemberName(fixup.name, false, mwhat);
+                    validateTypeDescriptor(fixup.descriptor, false, mwhat);
+                    c.addFieldRef(fixup.owner, fixup.name, fixup.descriptor);
+                    break;
+                case DexRefFixup::Kind::Method:
+                    validateClassDescriptor(fixup.owner, mwhat);
+                    validateMemberName(fixup.name, true, mwhat);
+                    c.addMethodRef(fixup.owner, fixup.name,
+                                   fixup.descriptor, mwhat);
+                    break;
+            }
+        }
+
+        std::vector<const DexTry*> sortedTries;
+        for (const DexTry& t : method.tries) sortedTries.push_back(&t);
+        std::sort(sortedTries.begin(), sortedTries.end(),
+                  [](const DexTry* a, const DexTry* b) {
+                      return a->startAddress < b->startAddress;
+                  });
+        uint32_t coveredUntil = 0;
+        for (const DexTry* t : sortedTries) {
+            if (t->startAddress >= t->endAddress ||
+                t->endAddress > method.code.size())
+                fail(mwhat + ": try range out of bounds");
+            if (t->startAddress < coveredUntil)
+                fail(mwhat + ": overlapping try ranges");
+            coveredUntil = t->endAddress;
+            if (t->handlers.empty() && !t->catchAllAddress)
+                fail(mwhat + ": try with no handler");
+            std::set<std::string> handlerTypes;
+            for (const auto& handler : t->handlers) {
+                validateClassDescriptor(handler.first, mwhat + " handler");
+                if (!handlerTypes.insert(handler.first).second)
+                    fail(mwhat + ": duplicate handler type");
+                if (handler.second >= method.code.size())
+                    fail(mwhat + ": handler address past end of code");
+                c.addType(handler.first);
+            }
+            if (t->catchAllAddress &&
+                *t->catchAllAddress >= method.code.size())
+                fail(mwhat + ": catch-all address past end of code");
+        }
+
+        uint32_t lastAddr = 0;
+        bool firstPos = true;
+        for (const auto& pos : method.debugPositions) {
+            if (pos.first >= method.code.size())
+                fail(mwhat + ": debug position past end of code");
+            if (pos.second == 0)
+                fail(mwhat + ": debug line must be at least 1");
+            if (!firstPos && pos.first <= lastAddr)
+                fail(mwhat + ": debug positions not ascending");
+            firstPos = false;
+            lastAddr = pos.first;
+        }
+
+        c.collectAnnotations(method.annotations, mwhat);
+        if (!method.parameterAnnotations.empty()) {
+            if (method.parameterAnnotations.size() != md.params.size())
+                fail(mwhat + ": parameterAnnotations size does not match "
+                             "parameter count");
+            for (const auto& paramAnns : method.parameterAnnotations)
+                c.collectAnnotations(paramAnns, mwhat + " parameter");
+        }
+        if (method.annotationDefault)
+            c.collectValue(*method.annotationDefault,
+                           mwhat + " annotation default", true, 0);
+    }
+    return std::move(c.refs);
+}
+
+void validateClassSet(const std::vector<DexClass>& classes) {
+    std::set<std::string> names;
+    for (const DexClass& cls : classes) {
+        if (!names.insert(cls.binaryName).second)
+            fail("duplicate class " + quoted(cls.binaryName));
+    }
+}
+
+uint32_t RefTables::stringIdx(const std::string& s) const {
+    auto it = stringIndex.find(s);
+    if (it == stringIndex.end()) fail("internal: uncollected string");
+    return it->second;
+}
+uint32_t RefTables::typeIdx(const std::string& desc) const {
+    auto it = typeIndex.find(desc);
+    if (it == typeIndex.end()) fail("internal: uncollected type " + desc);
+    return it->second;
+}
+uint32_t RefTables::protoIdx(const ProtoKey& p) const {
+    auto it = protoIndex.find(p);
+    if (it == protoIndex.end()) fail("internal: uncollected proto");
+    return it->second;
+}
+uint32_t RefTables::fieldIdx(const FieldKey& f) const {
+    auto it = fieldIndex.find(f);
+    if (it == fieldIndex.end()) fail("internal: uncollected field");
+    return it->second;
+}
+uint32_t RefTables::methodIdx(const MethodKey& m) const {
+    auto it = methodIndex.find(m);
+    if (it == methodIndex.end()) fail("internal: uncollected method");
+    return it->second;
+}
+
+RefTables buildRefTables(const std::vector<DexClass>& classes,
+                         std::vector<size_t>* classOrder) {
+    validateClassSet(classes);
+    ClassRefs all;
+    for (const DexClass& cls : classes) {
+        ClassRefs refs = collectClassRefs(cls);
+        all.strings.insert(refs.strings.begin(), refs.strings.end());
+        all.types.insert(refs.types.begin(), refs.types.end());
+        all.protos.insert(refs.protos.begin(), refs.protos.end());
+        all.fields.insert(refs.fields.begin(), refs.fields.end());
+        all.methods.insert(refs.methods.begin(), refs.methods.end());
+    }
+    RefTables tables;
+    // Strings sort by UTF-16 code units (DEX规范), not by UTF-8 bytes.
+    std::map<std::string, std::vector<uint16_t>> utf16Keys;
+    for (const std::string& s : all.strings)
+        utf16Keys.emplace(s, utf16Units(s, "string table"));
+    tables.strings.assign(all.strings.begin(), all.strings.end());
+    std::sort(tables.strings.begin(), tables.strings.end(),
+              [&utf16Keys](const std::string& a, const std::string& b) {
+                  return utf16Keys[a] < utf16Keys[b];
+              });
+    for (size_t i = 0; i < tables.strings.size(); ++i)
+        tables.stringIndex[tables.strings[i]] = static_cast<uint32_t>(i);
+
+    tables.types.assign(all.types.begin(), all.types.end());
+    std::sort(tables.types.begin(), tables.types.end(),
+              [&tables](const std::string& a, const std::string& b) {
+                  return tables.stringIdx(a) < tables.stringIdx(b);
+              });
+    for (size_t i = 0; i < tables.types.size(); ++i)
+        tables.typeIndex[tables.types[i]] = static_cast<uint32_t>(i);
+
+    tables.protos.assign(all.protos.begin(), all.protos.end());
+    std::sort(tables.protos.begin(), tables.protos.end(),
+              [&tables](const ProtoKey& a, const ProtoKey& b) {
+                  uint32_t ra = tables.typeIdx(a.returnType);
+                  uint32_t rb = tables.typeIdx(b.returnType);
+                  if (ra != rb) return ra < rb;
+                  size_t n = std::min(a.params.size(), b.params.size());
+                  for (size_t i = 0; i < n; ++i) {
+                      uint32_t pa = tables.typeIdx(a.params[i]);
+                      uint32_t pb = tables.typeIdx(b.params[i]);
+                      if (pa != pb) return pa < pb;
+                  }
+                  return a.params.size() < b.params.size();
+              });
+    for (size_t i = 0; i < tables.protos.size(); ++i)
+        tables.protoIndex[tables.protos[i]] = static_cast<uint32_t>(i);
+
+    tables.fields.assign(all.fields.begin(), all.fields.end());
+    std::sort(tables.fields.begin(), tables.fields.end(),
+              [&tables](const FieldKey& a, const FieldKey& b) {
+                  uint32_t ca = tables.typeIdx(a.owner);
+                  uint32_t cb = tables.typeIdx(b.owner);
+                  if (ca != cb) return ca < cb;
+                  uint32_t na = tables.stringIdx(a.name);
+                  uint32_t nb = tables.stringIdx(b.name);
+                  if (na != nb) return na < nb;
+                  return tables.typeIdx(a.descriptor) <
+                         tables.typeIdx(b.descriptor);
+              });
+    for (size_t i = 0; i < tables.fields.size(); ++i)
+        tables.fieldIndex[tables.fields[i]] = static_cast<uint32_t>(i);
+
+    tables.methods.assign(all.methods.begin(), all.methods.end());
+    std::sort(tables.methods.begin(), tables.methods.end(),
+              [&tables](const MethodKey& a, const MethodKey& b) {
+                  uint32_t ca = tables.typeIdx(a.owner);
+                  uint32_t cb = tables.typeIdx(b.owner);
+                  if (ca != cb) return ca < cb;
+                  uint32_t na = tables.stringIdx(a.name);
+                  uint32_t nb = tables.stringIdx(b.name);
+                  if (na != nb) return na < nb;
+                  ProtoKey pa = [&] {
+                      MethodDescriptor md =
+                          parseMethodDescriptor(a.descriptor, "method");
+                      return ProtoKey{md.returnType, md.params};
+                  }();
+                  ProtoKey pb = [&] {
+                      MethodDescriptor md =
+                          parseMethodDescriptor(b.descriptor, "method");
+                      return ProtoKey{md.returnType, md.params};
+                  }();
+                  return tables.protoIdx(pa) < tables.protoIdx(pb);
+              });
+    for (size_t i = 0; i < tables.methods.size(); ++i)
+        tables.methodIndex[tables.methods[i]] = static_cast<uint32_t>(i);
+
+    if (classOrder) {
+        classOrder->resize(classes.size());
+        for (size_t i = 0; i < classes.size(); ++i) (*classOrder)[i] = i;
+        std::sort(classOrder->begin(), classOrder->end(),
+                  [&tables, &classes](size_t a, size_t b) {
+                      return tables.typeIdx(
+                                 classDescriptorOf(classes[a].binaryName)) <
+                             tables.typeIdx(
+                                 classDescriptorOf(classes[b].binaryName));
+                  });
+    }
+    return tables;
+}
+
+}  // namespace detail
+
+DexRefCounts countDexRefs(const std::vector<DexClass>& classes) {
+    detail::RefTables tables = detail::buildRefTables(classes, nullptr);
+    DexRefCounts counts;
+    counts.strings = static_cast<uint32_t>(tables.strings.size());
+    counts.types = static_cast<uint32_t>(tables.types.size());
+    counts.protos = static_cast<uint32_t>(tables.protos.size());
+    counts.fields = static_cast<uint32_t>(tables.fields.size());
+    counts.methods = static_cast<uint32_t>(tables.methods.size());
+    counts.classes = static_cast<uint32_t>(classes.size());
+    return counts;
+}
+
+namespace {
+
+bool refsFit(const detail::ClassRefs& group, const detail::ClassRefs& add,
+             uint32_t maxRefs) {
+    auto added = [](const auto& groupSet, const auto& addSet) {
+        size_t n = 0;
+        for (const auto& item : addSet)
+            if (groupSet.find(item) == groupSet.end()) ++n;
+        return n;
+    };
+    // Strings are not capped: string indices are u32 in the tables and
+    // const-string/jumbo reaches any string from code.
+    return group.types.size() + added(group.types, add.types) <= maxRefs &&
+           group.protos.size() + added(group.protos, add.protos) <= maxRefs &&
+           group.fields.size() + added(group.fields, add.fields) <= maxRefs &&
+           group.methods.size() + added(group.methods, add.methods) <= maxRefs;
+}
+
+void mergeRefs(detail::ClassRefs& group, const detail::ClassRefs& add) {
+    group.strings.insert(add.strings.begin(), add.strings.end());
+    group.types.insert(add.types.begin(), add.types.end());
+    group.protos.insert(add.protos.begin(), add.protos.end());
+    group.fields.insert(add.fields.begin(), add.fields.end());
+    group.methods.insert(add.methods.begin(), add.methods.end());
+}
+
+bool aloneExceeds(const detail::ClassRefs& refs, uint32_t maxRefs) {
+    return refs.types.size() > maxRefs || refs.protos.size() > maxRefs ||
+           refs.fields.size() > maxRefs || refs.methods.size() > maxRefs;
+}
+
+}  // namespace
+
+std::vector<std::vector<DexClass>> partitionDexClasses(
+    const std::vector<DexClass>& classes,
+    const std::vector<std::string>& mainClassNames, uint32_t maxRefs) {
+    if (maxRefs == 0 || maxRefs > 65535)
+        detail::fail("maxRefs " + std::to_string(maxRefs) +
+                     " out of range (1..65535)");
+    detail::validateClassSet(classes);
+    if (classes.empty()) {
+        if (!mainClassNames.empty())
+            detail::fail("main class '" + mainClassNames.front() +
+                         "' not in class set");
+        return {};
+    }
+
+    std::vector<detail::ClassRefs> perClass;
+    perClass.reserve(classes.size());
+    for (const DexClass& cls : classes) {
+        perClass.push_back(detail::collectClassRefs(cls));
+        if (aloneExceeds(perClass.back(), maxRefs))
+            detail::fail("class '" + cls.binaryName +
+                         "' alone exceeds the per-dex reference limit " +
+                         std::to_string(maxRefs));
+    }
+
+    std::set<std::string> mainNames(mainClassNames.begin(),
+                                    mainClassNames.end());
+    std::set<std::string> present;
+    for (const DexClass& cls : classes) present.insert(cls.binaryName);
+    for (const std::string& name : mainNames)
+        if (!present.count(name))
+            detail::fail("main class '" + name + "' not in class set");
+
+    struct Group {
+        std::vector<DexClass> classes;
+        detail::ClassRefs refs;
+    };
+    std::vector<Group> groups(1);
+    // Forced main set first, in input order.
+    for (size_t i = 0; i < classes.size(); ++i) {
+        if (!mainNames.count(classes[i].binaryName)) continue;
+        if (!refsFit(groups[0].refs, perClass[i], maxRefs))
+            detail::fail("main dex class set exceeds the per-dex "
+                         "reference limit " +
+                         std::to_string(maxRefs));
+        mergeRefs(groups[0].refs, perClass[i]);
+        groups[0].classes.push_back(classes[i]);
+    }
+    // Remaining classes in input order, sequential fill.
+    for (size_t i = 0; i < classes.size(); ++i) {
+        if (mainNames.count(classes[i].binaryName)) continue;
+        if (!refsFit(groups.back().refs, perClass[i], maxRefs))
+            groups.emplace_back();
+        mergeRefs(groups.back().refs, perClass[i]);
+        groups.back().classes.push_back(classes[i]);
+    }
+
+    std::vector<std::vector<DexClass>> result;
+    for (Group& group : groups) result.push_back(std::move(group.classes));
+    return result;
+}
+
+std::vector<DexFile> emitDexFiles(
+    const std::vector<DexClass>& classes,
+    const std::vector<std::string>& mainClassNames, uint32_t maxRefs,
+    uint32_t dexVersion) {
+    std::vector<DexFile> files;
+    for (const std::vector<DexClass>& group :
+         partitionDexClasses(classes, mainClassNames, maxRefs))
+        files.push_back(emitDexFile(group, dexVersion));
+    return files;
+}
+
+}  // namespace aster::dex

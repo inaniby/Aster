@@ -1,0 +1,410 @@
+// P4 backend-dex: carrier classes. TieDirectActivity is the only
+// application-facing class in the DEX (安卓窗口: superclass
+// android.app.Activity; 安卓原生窗口: superclass
+// android.app.NativeActivity); TieDirectReceiver is added for static
+// broadcast receivers. Method bodies are hand-written Dalvik code
+// units with reference fixups; every lifecycle/input/permission/
+// result/broadcast event forwards to a private static native method
+// implemented in the packaged .so, passing the native handle stored
+// in mNativeHandle. Written against the carrier contract; tiecc's
+// carrier templates are a behavioural reference only (S4-AT-19 (a)).
+#include "backend-dex/carrier.h"
+
+#include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "backend-dex/dex_internal.h"
+
+namespace aster::dex {
+namespace {
+
+constexpr uint32_t kPublic = 0x0001;
+constexpr uint32_t kPrivate = 0x0002;
+constexpr uint32_t kProtected = 0x0004;
+constexpr uint32_t kStatic = 0x0008;
+constexpr uint32_t kNative = 0x0100;
+constexpr uint32_t kConstructor = 0x10000;
+
+// Dalvik opcodes used by the carrier bodies.
+constexpr uint16_t kMoveResult = 0x0A;
+constexpr uint16_t kMoveResultObject = 0x0C;
+constexpr uint16_t kReturnVoid = 0x0E;
+constexpr uint16_t kReturn = 0x0F;
+constexpr uint16_t kConst4 = 0x12;
+constexpr uint16_t kConstStringJumbo = 0x1B;
+constexpr uint16_t kIfNez = 0x39;
+constexpr uint16_t kIgetWide = 0x53;
+constexpr uint16_t kInvokeVirtual = 0x6E;
+constexpr uint16_t kInvokeSuper = 0x6F;
+constexpr uint16_t kInvokeDirect = 0x70;
+constexpr uint16_t kInvokeStatic = 0x71;
+
+// Small builder for one method body: code units plus fixups. The
+// emitter back-fills the u16 (or u32 for const-string/jumbo) index
+// operands recorded here.
+struct Body {
+    std::vector<uint16_t> code;
+    std::vector<DexRefFixup> fixups;
+
+    void unit(uint16_t u) { code.push_back(u); }
+    uint32_t here() const { return static_cast<uint32_t>(code.size()); }
+
+    void invoke(uint16_t opcode, const std::string& owner,
+                const std::string& name, const std::string& descriptor,
+                const std::vector<uint16_t>& regs) {
+        if (regs.size() > 5)
+            detail::fail("carrier invoke with more than 5 registers");
+        uint16_t first = opcode;
+        first |= static_cast<uint16_t>(regs.size() << 8);
+        if (regs.size() == 5)
+            first |= static_cast<uint16_t>(regs[4] << 12);
+        unit(first);
+        DexRefFixup fixup;
+        fixup.kind = DexRefFixup::Kind::Method;
+        fixup.codeUnitOffset = here();
+        fixup.owner = owner;
+        fixup.name = name;
+        fixup.descriptor = descriptor;
+        fixups.push_back(fixup);
+        unit(0);  // method index operand
+        uint16_t packed = 0;
+        for (size_t i = 0; i < regs.size() && i < 4; ++i)
+            packed |= static_cast<uint16_t>(regs[i] << (i * 4));
+        unit(packed);
+    }
+    void igetWide(uint16_t dest, uint16_t object, const std::string& owner) {
+        unit(static_cast<uint16_t>(kIgetWide | (dest << 8) | (object << 12)));
+        DexRefFixup fixup;
+        fixup.kind = DexRefFixup::Kind::Field;
+        fixup.codeUnitOffset = here();
+        fixup.owner = owner;
+        fixup.name = "mNativeHandle";
+        fixup.descriptor = "J";
+        fixups.push_back(fixup);
+        unit(0);  // field index operand
+    }
+    void constStringJumbo(uint16_t dest, const std::string& value) {
+        unit(static_cast<uint16_t>(kConstStringJumbo | (dest << 8)));
+        DexRefFixup fixup;
+        fixup.kind = DexRefFixup::Kind::String;
+        fixup.codeUnitOffset = here();
+        fixup.name = value;
+        fixups.push_back(fixup);
+        unit(0);  // string index, low half
+        unit(0);  // string index, high half
+    }
+    void constZero(uint16_t dest) {
+        unit(static_cast<uint16_t>(kConst4 | (dest << 8)));
+    }
+    void moveResult(uint16_t dest) {
+        unit(static_cast<uint16_t>(kMoveResult | (dest << 8)));
+    }
+    void moveResultObject(uint16_t dest) {
+        unit(static_cast<uint16_t>(kMoveResultObject | (dest << 8)));
+    }
+    void returnVoid() { unit(kReturnVoid); }
+    void returnReg(uint16_t reg) {
+        unit(static_cast<uint16_t>(kReturn | (reg << 8)));
+    }
+    // if-nez reg, +offset (offset in code units from this instruction)
+    void ifNez(uint16_t reg, int16_t offset) {
+        unit(static_cast<uint16_t>(kIfNez | (reg << 8)));
+        unit(static_cast<uint16_t>(offset));
+    }
+};
+
+DexMethod method(std::string name, std::string descriptor, uint32_t access,
+                 uint16_t registers, uint16_t ins, uint16_t outs, Body body) {
+    DexMethod m;
+    m.name = std::move(name);
+    m.descriptor = std::move(descriptor);
+    m.accessFlags = access;
+    m.registersSize = registers;
+    m.insSize = ins;
+    m.outsSize = outs;
+    m.code = std::move(body.code);
+    m.fixups = std::move(body.fixups);
+    return m;
+}
+
+DexMethod nativeMethod(std::string name, std::string descriptor) {
+    DexMethod m;
+    m.name = std::move(name);
+    m.descriptor = std::move(descriptor);
+    m.accessFlags = kPrivate | kStatic | kNative;
+    return m;
+}
+
+DexField nativeHandleField() {
+    DexField field;
+    field.name = "mNativeHandle";
+    field.type = "J";
+    field.accessFlags = kPrivate;
+    return field;
+}
+
+std::string dottedToBinary(const std::string& packageName) {
+    if (packageName.empty())
+        detail::fail("carrier package name is empty");
+    std::string binary = packageName;
+    for (char& c : binary)
+        if (c == '.') c = '/';
+    detail::validateBinaryName(binary, "carrier package");
+    return binary;
+}
+
+}  // namespace
+
+std::vector<DexClass> buildCarrierClasses(const CarrierOptions& options) {
+    if (options.soName.empty())
+        detail::fail("carrier .so name is empty");
+    detail::decodeUtf8(options.soName, "carrier .so name");
+    const std::string packageBinary = dottedToBinary(options.packageName);
+    const bool nativeWindow = options.carrierKind == CarrierKind::NativeActivity;
+    const std::string superBinary =
+        nativeWindow ? "android/app/NativeActivity" : "android/app/Activity";
+    const std::string superDesc = detail::classDescriptorOf(superBinary);
+    const std::string activityBinary = packageBinary + "/TieDirectActivity";
+    const std::string activityDesc = detail::classDescriptorOf(activityBinary);
+
+    DexClass activity;
+    activity.binaryName = activityBinary;
+    activity.superName = superBinary;
+    activity.accessFlags = kPublic;
+    activity.carrier = true;
+    activity.fields.push_back(nativeHandleField());
+
+    {  // <init>()V
+        Body b;
+        b.invoke(kInvokeDirect, superDesc, "<init>", "()V", {0});
+        b.returnVoid();
+        activity.methods.push_back(method("<init>", "()V",
+                                          kPublic | kConstructor, 1, 1, 1,
+                                          std::move(b)));
+    }
+    if (!nativeWindow) {
+        // 安卓窗口 onCreate: loadLibrary -> super -> native.
+        // v0 scratch, v1 this, v2 savedInstanceState.
+        Body b;
+        b.constStringJumbo(0, options.soName);
+        b.invoke(kInvokeStatic, "Ljava/lang/System;", "loadLibrary",
+                 "(Ljava/lang/String;)V", {0});
+        b.invoke(kInvokeSuper, superDesc, "onCreate",
+                 "(Landroid/os/Bundle;)V", {1, 2});
+        b.invoke(kInvokeStatic, activityDesc, "nativeOnActivityCreate",
+                 "(Landroid/app/Activity;)V", {1});
+        b.returnVoid();
+        activity.methods.push_back(
+            method("onCreate", "(Landroid/os/Bundle;)V", kProtected, 3, 2, 2,
+                   std::move(b)));
+    } else {
+        // 安卓原生窗口 onCreate: super -> takeSurface(null) ->
+        // takeInputQueue(null) -> loadLibrary -> native, so the
+        // framework does not create its own surface/input queue for
+        // the native window. v0 window, v1 scratch, v2 this, v3 bundle.
+        Body b;
+        b.invoke(kInvokeSuper, superDesc, "onCreate",
+                 "(Landroid/os/Bundle;)V", {2, 3});
+        b.invoke(kInvokeVirtual, "Landroid/app/Activity;", "getWindow",
+                 "()Landroid/view/Window;", {2});
+        b.moveResultObject(0);
+        b.constZero(1);
+        b.invoke(kInvokeVirtual, "Landroid/view/Window;", "takeSurface",
+                 "(Landroid/view/Surface;)V", {0, 1});
+        b.invoke(kInvokeVirtual, "Landroid/view/Window;", "takeInputQueue",
+                 "(Landroid/view/InputQueue;)V", {0, 1});
+        b.constStringJumbo(1, options.soName);
+        b.invoke(kInvokeStatic, "Ljava/lang/System;", "loadLibrary",
+                 "(Ljava/lang/String;)V", {1});
+        b.invoke(kInvokeStatic, activityDesc, "nativeOnActivityCreate",
+                 "(Landroid/app/Activity;)V", {2});
+        b.returnVoid();
+        activity.methods.push_back(
+            method("onCreate", "(Landroid/os/Bundle;)V", kProtected, 4, 2, 2,
+                   std::move(b)));
+    }
+    {  // onStart()V: super -> nativeOnStart(mNativeHandle)
+        // v0/v1 handle pair, v2 this.
+        Body b;
+        b.invoke(kInvokeSuper, superDesc, "onStart", "()V", {2});
+        b.igetWide(0, 2, activityDesc);
+        b.invoke(kInvokeStatic, activityDesc, "nativeOnStart", "(J)V",
+                 {0, 1});
+        b.returnVoid();
+        activity.methods.push_back(
+            method("onStart", "()V", kProtected, 3, 1, 2, std::move(b)));
+    }
+    {  // onDestroy()V: super -> nativeOnDestroy(this)
+        Body b;
+        b.invoke(kInvokeSuper, superDesc, "onDestroy", "()V", {0});
+        b.invoke(kInvokeStatic, activityDesc, "nativeOnDestroy",
+                 "(Landroid/app/Activity;)V", {0});
+        b.returnVoid();
+        activity.methods.push_back(
+            method("onDestroy", "()V", kProtected, 1, 1, 1, std::move(b)));
+    }
+    // dispatchTouchEvent / dispatchKeyEvent: native first; a zero
+    // result is returned as-is, a non-zero result falls through to
+    // super and returns super's result.
+    // v0/v1 handle pair, v2 result, v3 this, v4 event.
+    auto dispatch = [&](const std::string& name,
+                        const std::string& eventDesc,
+                        const std::string& nativeName) {
+        Body b;
+        b.igetWide(0, 3, activityDesc);
+        b.invoke(kInvokeStatic, activityDesc, nativeName,
+                 "(J" + eventDesc + ")Z", {0, 1, 4});
+        b.moveResult(2);
+        uint32_t branchAt = b.here();
+        b.ifNez(2, 0);  // patched below
+        b.returnReg(2);
+        uint32_t superAt = b.here();
+        b.code[branchAt + 1] =
+            static_cast<uint16_t>(superAt - branchAt);
+        b.invoke(kInvokeSuper, superDesc, name, "(" + eventDesc + ")Z",
+                 {3, 4});
+        b.moveResult(2);
+        b.returnReg(2);
+        activity.methods.push_back(method(name, "(" + eventDesc + ")Z",
+                                          kPublic, 5, 2, 3, std::move(b)));
+    };
+    dispatch("dispatchTouchEvent", "Landroid/view/MotionEvent;",
+             "nativeOnTouchEvent");
+    dispatch("dispatchKeyEvent", "Landroid/view/KeyEvent;",
+             "nativeOnKeyEvent");
+    {  // onRequestPermissionsResult: super -> native(handle, ...)
+        // v0/v1 handle pair, v2 this, v3 code, v4 permissions, v5 results.
+        Body b;
+        b.invoke(kInvokeSuper, superDesc, "onRequestPermissionsResult",
+                 "(I[Ljava/lang/String;[I)V", {2, 3, 4, 5});
+        b.igetWide(0, 2, activityDesc);
+        b.invoke(kInvokeStatic, activityDesc, "nativeOnPermissionResult",
+                 "(JI[Ljava/lang/String;[I)V", {0, 1, 3, 4, 5});
+        b.returnVoid();
+        activity.methods.push_back(method(
+            "onRequestPermissionsResult", "(I[Ljava/lang/String;[I)V",
+            kPublic, 6, 4, 5, std::move(b)));
+    }
+    {  // onActivityResult: super -> native(handle, ...)
+        // v0/v1 handle pair, v2 this, v3 request, v4 result, v5 intent.
+        Body b;
+        b.invoke(kInvokeSuper, superDesc, "onActivityResult",
+                 "(IILandroid/content/Intent;)V", {2, 3, 4, 5});
+        b.igetWide(0, 2, activityDesc);
+        b.invoke(kInvokeStatic, activityDesc, "nativeOnActivityResult",
+                 "(JIILandroid/content/Intent;)V", {0, 1, 3, 4, 5});
+        b.returnVoid();
+        activity.methods.push_back(method(
+            "onActivityResult", "(IILandroid/content/Intent;)V", kProtected,
+            6, 4, 5, std::move(b)));
+    }
+    activity.methods.push_back(
+        nativeMethod("nativeOnActivityCreate", "(Landroid/app/Activity;)V"));
+    activity.methods.push_back(nativeMethod("nativeOnStart", "(J)V"));
+    activity.methods.push_back(
+        nativeMethod("nativeOnDestroy", "(Landroid/app/Activity;)V"));
+    activity.methods.push_back(nativeMethod(
+        "nativeOnTouchEvent", "(JLandroid/view/MotionEvent;)Z"));
+    activity.methods.push_back(
+        nativeMethod("nativeOnKeyEvent", "(JLandroid/view/KeyEvent;)Z"));
+    activity.methods.push_back(nativeMethod(
+        "nativeOnPermissionResult", "(JI[Ljava/lang/String;[I)V"));
+    activity.methods.push_back(nativeMethod(
+        "nativeOnActivityResult", "(JIILandroid/content/Intent;)V"));
+    activity.methods.push_back(
+        nativeMethod("nativeOnTaskEvent", "(JIJ)V"));
+
+    std::vector<DexClass> classes;
+    classes.push_back(std::move(activity));
+
+    if (options.includeReceiver) {
+        const std::string receiverBinary =
+            packageBinary + "/TieDirectReceiver";
+        const std::string receiverDesc =
+            detail::classDescriptorOf(receiverBinary);
+        DexClass receiver;
+        receiver.binaryName = receiverBinary;
+        receiver.superName = "android/content/BroadcastReceiver";
+        receiver.accessFlags = kPublic;
+        receiver.carrier = true;
+        receiver.fields.push_back(nativeHandleField());
+        {
+            Body b;
+            b.invoke(kInvokeDirect,
+                     "Landroid/content/BroadcastReceiver;", "<init>", "()V",
+                     {0});
+            b.returnVoid();
+            receiver.methods.push_back(method("<init>", "()V",
+                                              kPublic | kConstructor, 1, 1, 1,
+                                              std::move(b)));
+        }
+        {  // onReceive: nativeOnBroadcast(handle, context, intent)
+            // v0/v1 handle pair, v2 this, v3 context, v4 intent.
+            Body b;
+            b.igetWide(0, 2, receiverDesc);
+            b.invoke(kInvokeStatic, receiverDesc, "nativeOnBroadcast",
+                     "(JLandroid/content/Context;Landroid/content/"
+                     "Intent;)V",
+                     {0, 1, 3, 4});
+            b.returnVoid();
+            receiver.methods.push_back(method(
+                "onReceive",
+                "(Landroid/content/Context;Landroid/content/Intent;)V",
+                kPublic, 5, 3, 4, std::move(b)));
+        }
+        receiver.methods.push_back(nativeMethod(
+            "nativeOnBroadcast",
+            "(JLandroid/content/Context;Landroid/content/Intent;)V"));
+        classes.push_back(std::move(receiver));
+    }
+    return classes;
+}
+
+namespace {
+
+// JNI name mangling for one component: '_' -> _1, '.'/'/' -> '_',
+// ';' -> _2, '[' -> _3, any other non-alphanumeric character ->
+// _0xxxx per UTF-16 code unit (hex, lower case, zero padded).
+std::string jniEscape(const std::string& component) {
+    std::string out;
+    for (uint16_t unit : detail::utf16Units(component, "jni name")) {
+        char c = static_cast<char>(unit);
+        if ((unit >= 'A' && unit <= 'Z') || (unit >= 'a' && unit <= 'z') ||
+            (unit >= '0' && unit <= '9')) {
+            out += c;
+        } else if (unit == '_') {
+            out += "_1";
+        } else if (unit == '.' || unit == '/') {
+            out += '_';
+        } else if (unit == ';') {
+            out += "_2";
+        } else if (unit == '[') {
+            out += "_3";
+        } else {
+            const char* hex = "0123456789abcdef";
+            out += "_0";
+            out += hex[(unit >> 12) & 0xF];
+            out += hex[(unit >> 8) & 0xF];
+            out += hex[(unit >> 4) & 0xF];
+            out += hex[unit & 0xF];
+        }
+    }
+    return out;
+}
+
+}  // namespace
+
+std::string jniExportName(const std::string& packageName,
+                          const std::string& classSimpleName,
+                          const std::string& methodName) {
+    if (classSimpleName.empty() || methodName.empty())
+        detail::fail("jni export name needs a class and method name");
+    std::string out = "Java_";
+    if (!packageName.empty()) out += jniEscape(packageName) + "_";
+    out += jniEscape(classSimpleName) + "_" + jniEscape(methodName);
+    return out;
+}
+
+}  // namespace aster::dex
