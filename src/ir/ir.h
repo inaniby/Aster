@@ -38,23 +38,48 @@
 
 namespace aster {
 
-// Bilingual lowering entry point (P2 moves the definition here from
-// src/aster.cpp, where it is currently a file-local `static` function).
-// A resolved aster_cn::Program in, lowered functions out; `globals` is
-// filled by reference. The remaining parameters are the per-TU knobs the
-// driver passes (see the definition for what each one does).
-std::vector<Function> cnProgramToAster(const aster_cn::Program& programInput,
-                                       std::vector<Global>& globals,
-                                       bool countCheck,
-                                       const std::string& onlySource = "",
-                                       bool requireMain = true,
-                                       const std::set<std::string>* forceConstructedClasses = nullptr,
-                                       uint64_t poolSalt = 0,
-                                       const std::map<std::string, std::string>* packageFileOwners = nullptr,
-                                       const std::map<std::string, std::string>* fileImportOwners = nullptr,
-                                       uint64_t helperSalt = 0,
-                                       bool skipPreprocess = false,
-                                       const std::string* registryKey = nullptr,
-                                       const std::map<std::string, aster_cn::Language>* sourceLanguages = nullptr);
+// P2 segment 3 restores the entry-point declarations here
+// (cnProgramToAster and the other driver-called lowering functions)
+// once their definitions move into namespace aster in ir.cpp.
+// (The P1 declaration of cnProgramToAster was removed in segment 2:
+// while ::cnProgramToAster is still defined in src/aster.cpp, the
+// aster:: declaration would make the driver call sites ambiguous.)
+// Bilingual lowering shared registry (P2 segment 2).
+// The single definitions live in src/ir/ir.cpp; the driver
+// (src/aster.cpp) reads and writes them through these
+// declarations, exactly as when they were file-local statics.
+// NOTE: the four package/import tables were defined inside
+// the D2a anonymous namespace in aster.cpp; their definitions
+// were lifted to namespace aster scope in ir.cpp so these
+// externs name the same entities.
+extern std::map<std::string, int> g_cnClassIndex;
+extern std::map<int, int> g_cnClassBase;
+extern std::map<int, std::string> g_cnClassInterface;
+extern std::set<std::string> g_cnInterfaceNames;
+extern std::map<std::string, int> g_cnInterfaceIndex;
+extern std::map<std::string, int> g_cnInterfaceVtableIndex;
+extern std::map<std::pair<int, std::string>, std::string> g_cnInterfaceTableGlobals;
+extern std::map<std::string, std::vector<std::string>> g_cnInterfaceMethodOrder;
+extern std::map<int, std::map<std::string, CnClassMethodInfo>> g_cnClassMethods;
+extern std::map<int, std::map<std::string, CnStaticClassFieldInfo>> g_cnClassStaticFields;
+extern std::map<int, int> g_cnClassVtableIndex;
+extern std::map<int, std::string> g_cnClassVtableGlobals;
+extern std::map<std::string, std::string> g_cnInterfaceBase;
+extern std::map<std::string, std::map<std::string, CnClassMethodInfo>> g_cnInterfaceMethods;
+extern std::map<std::string, CnTopLevelMethodInfo> g_cnTopLevelMethods;
+extern std::map<std::string, CnTopLevelGlobalInfo> g_cnTopLevelGlobals;
+extern std::map<std::string, CnFunctionSignature> g_cnFunctionSignatures;
+extern std::map<std::string, std::string> g_cnExternalMethodNames;
+extern std::map<std::string, std::string> g_cnExternalGlobalNames;
+extern std::map<int, CnClosureTypeInfo> g_cnClosureTypes;
+extern std::map<std::string, int> g_cnClosureTypesBySignature;
+extern std::set<std::string> g_cnReservedSourceNames;
+extern uint64_t g_cnNextClosureType;
+extern std::set<std::string> g_cnPackageFilesLoaded;
+extern std::map<std::string, std::vector<std::string>> g_cnPackageFilesByModule;
+extern std::map<std::string, std::string> g_cnPackageCanonicalByName;
+extern std::map<std::string, std::string> g_cnFileImporters;
+extern CnSharedRegistry g_cnSharedRegistry;
+extern CnRegistryCache g_cnRegistryCache;
 
 } // namespace aster

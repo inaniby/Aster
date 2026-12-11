@@ -72,7 +72,7 @@ std::string sha256Hex(const std::vector<uint8_t>& v);
 #include "backend-aarch64/linker.h"
 #include "packaging/packaging.h"
 #include "cli/cli.h"
-#include "ir/ir_types.h"  // P2: Cn* lowering types (namespace aster)
+#include "ir/ir.h"  // P2: Cn* types + g_cn* registry externs (namespace aster)
 
 using namespace aster;
 // P1 common: dirNameOf -> src/common/common.h + src/common/common.cpp
@@ -1081,14 +1081,14 @@ static std::string cachedProjectObject(const std::string& sp,bool pic,bool dbg,b
     return objPath;
 }
 #if ASTER_CN_FRONTEND_AVAILABLE
-static std::map<std::string, int> g_cnClassIndex;
-static std::map<int, int> g_cnClassBase;
-static std::map<int, std::string> g_cnClassInterface;
-static std::set<std::string> g_cnInterfaceNames;
-static std::map<std::string, int> g_cnInterfaceIndex;
-static std::map<std::string, int> g_cnInterfaceVtableIndex;
-static std::map<std::pair<int, std::string>, std::string> g_cnInterfaceTableGlobals;
-static std::map<std::string, std::vector<std::string>> g_cnInterfaceMethodOrder;
+// P2: g_cnClassIndex -> src/ir/ir.cpp (extern in src/ir/ir.h)
+// P2: g_cnClassBase -> src/ir/ir.cpp (extern in src/ir/ir.h)
+// P2: g_cnClassInterface -> src/ir/ir.cpp (extern in src/ir/ir.h)
+// P2: g_cnInterfaceNames -> src/ir/ir.cpp (extern in src/ir/ir.h)
+// P2: g_cnInterfaceIndex -> src/ir/ir.cpp (extern in src/ir/ir.h)
+// P2: g_cnInterfaceVtableIndex -> src/ir/ir.cpp (extern in src/ir/ir.h)
+// P2: g_cnInterfaceTableGlobals -> src/ir/ir.cpp (extern in src/ir/ir.h)
+// P2: g_cnInterfaceMethodOrder -> src/ir/ir.cpp (extern in src/ir/ir.h)
 
 // P2: struct CnClassMethodInfo -> src/ir/ir_types.h
 
@@ -1254,17 +1254,17 @@ static bool cnExtractParentConstructorCall(const aster_cn::MethodDeclaration& me
 
 
 
-static std::map<int, std::map<std::string, CnClassMethodInfo>> g_cnClassMethods;
-static std::map<int, std::map<std::string, CnStaticClassFieldInfo>> g_cnClassStaticFields;
-static std::map<int, int> g_cnClassVtableIndex;
-static std::map<int, std::string> g_cnClassVtableGlobals;
-static std::map<std::string, std::string> g_cnInterfaceBase;
-static std::map<std::string, std::map<std::string, CnClassMethodInfo>> g_cnInterfaceMethods;
-static std::map<std::string, CnTopLevelMethodInfo> g_cnTopLevelMethods;
-static std::map<std::string, CnTopLevelGlobalInfo> g_cnTopLevelGlobals;
-static std::map<std::string, CnFunctionSignature> g_cnFunctionSignatures;
-static std::map<std::string, std::string> g_cnExternalMethodNames;
-static std::map<std::string, std::string> g_cnExternalGlobalNames;
+// P2: g_cnClassMethods -> src/ir/ir.cpp (extern in src/ir/ir.h)
+// P2: g_cnClassStaticFields -> src/ir/ir.cpp (extern in src/ir/ir.h)
+// P2: g_cnClassVtableIndex -> src/ir/ir.cpp (extern in src/ir/ir.h)
+// P2: g_cnClassVtableGlobals -> src/ir/ir.cpp (extern in src/ir/ir.h)
+// P2: g_cnInterfaceBase -> src/ir/ir.cpp (extern in src/ir/ir.h)
+// P2: g_cnInterfaceMethods -> src/ir/ir.cpp (extern in src/ir/ir.h)
+// P2: g_cnTopLevelMethods -> src/ir/ir.cpp (extern in src/ir/ir.h)
+// P2: g_cnTopLevelGlobals -> src/ir/ir.cpp (extern in src/ir/ir.h)
+// P2: g_cnFunctionSignatures -> src/ir/ir.cpp (extern in src/ir/ir.h)
+// P2: g_cnExternalMethodNames -> src/ir/ir.cpp (extern in src/ir/ir.h)
+// P2: g_cnExternalGlobalNames -> src/ir/ir.cpp (extern in src/ir/ir.h)
 
 // C-IMP-4 (§3.6 NameMangler): a source identifier S (UTF-8 bytes) becomes
 // its ABI symbol. All-ASCII and not starting with `__aster_` => identity;
@@ -1970,10 +1970,10 @@ static void cnValidateStringLiteralsProgram(const aster_cn::Program& program) {
 
 
 
-static std::map<int, CnClosureTypeInfo> g_cnClosureTypes;
-static std::map<std::string, int> g_cnClosureTypesBySignature;
-static std::set<std::string> g_cnReservedSourceNames;
-static uint64_t g_cnNextClosureType = 0;
+// P2: g_cnClosureTypes -> src/ir/ir.cpp (extern in src/ir/ir.h)
+// P2: g_cnClosureTypesBySignature -> src/ir/ir.cpp (extern in src/ir/ir.h)
+// P2: g_cnReservedSourceNames -> src/ir/ir.cpp (extern in src/ir/ir.h)
+// P2: g_cnNextClosureType -> src/ir/ir.cpp (extern in src/ir/ir.h)
 
 static std::string cnClosureSignatureKey(const std::vector<Ty>& parameters, Ty returnType) {
     std::string key;
@@ -8747,15 +8747,15 @@ static void cnRewriteImportedProgram(aster_cn::Program& program,
 // g_cnPackageCanonicalByName maps every package name/alias the index saw
 // to its canonical module name, so an `@import` spelled with an alias
 // still resolves to the same files as the canonical spelling.
-static std::set<std::string> g_cnPackageFilesLoaded;
-static std::map<std::string, std::vector<std::string>> g_cnPackageFilesByModule;
-static std::map<std::string, std::string> g_cnPackageCanonicalByName;
+// P2: g_cnPackageFilesLoaded -> src/ir/ir.cpp (extern in src/ir/ir.h)
+// P2: g_cnPackageFilesByModule -> src/ir/ir.cpp (extern in src/ir/ir.h)
+// P2: g_cnPackageCanonicalByName -> src/ir/ir.cpp (extern in src/ir/ir.h)
 // P1-3: file-import graph, canonical imported path -> canonical importer
 // path (first importer wins). Read by cnFileImportOwners to attribute an
 // imported file's declarations to the listed TU that (transitively)
 // imports it, mirroring packageFileOwners. Cleared per resolution, like
 // g_cnPackageFilesLoaded.
-static std::map<std::string, std::string> g_cnFileImporters;
+// P2: g_cnFileImporters -> src/ir/ir.cpp (extern in src/ir/ir.h)
 
 // P1-3: canonical spelling of a source path (absolute, lexically normal),
 // so an imported file reached as `src/math.ast` and as `./src/math.ast`
@@ -10516,7 +10516,7 @@ static bool cnGlobalDeclarationsMatch(const aster_cn::Statement& first,
 
 
 
-static CnSharedRegistry g_cnSharedRegistry;
+// P2: g_cnSharedRegistry -> src/ir/ir.cpp (extern in src/ir/ir.h)
 
 // The entry clears of cnProgramToAster (step 1, section 1.3 step 1):
 // the per-program backend type registry. A bilingual project test can
@@ -11539,7 +11539,7 @@ static void cnRegistryClearAllTables() {
 
 
 
-static CnRegistryCache g_cnRegistryCache;
+// P2: g_cnRegistryCache -> src/ir/ir.cpp (extern in src/ir/ir.h)
 static void cnRegistryCapture() {
     if (!g_cnSharedRegistry.built || g_cnSharedRegistry.key.empty()) return;
     g_cnRegistryCache.present = true;
