@@ -489,6 +489,20 @@ void checkAnnotations(TLoweringContext& ctx,
                 if (!chain.args.empty())
                     value += "(" + renderExprText(chain.args[0].value) + ")";
             }
+            // Named arguments are part of the record (P4 consumption:
+            // 节点=/不打包=/排除= must survive lowering). Rendered as
+            // trailing [name=value] groups after the first argument.
+            for (size_t i = 1; i < a.args.size(); ++i) {
+                if (a.args[i].name.empty()) continue;
+                value += " [" + a.args[i].name + "=" +
+                         renderExprText(a.args[i].value) + "]";
+            }
+            for (const auto& chain : a.chain)
+                for (size_t i = 1; i < chain.args.size(); ++i) {
+                    if (chain.args[i].name.empty()) continue;
+                    value += " [" + chain.name + "." + chain.args[i].name +
+                             "=" + renderExprText(chain.args[i].value) + "]";
+                }
             // @附加清单 with no node defaults to "application"
             // (user decision 2026-12-10).
             if (a.name == "附加清单" && a.chain.empty() &&
@@ -3146,12 +3160,19 @@ std::vector<Stmt> tLowerLayout(TLoweringContext& ctx, const TClassDecl& cls,
     ctx.frame.className = owner;
     ctx.frame.methodName = "布局初始化";
     ctx.frame.locals["__aster_cn_this"] = owner;
-    ctx.frame.locals[field.name] = fieldType;
+    // The component/parent are instance fields of the owner, not
+    // locals; name resolution must reach the field branch below.
+    auto fieldAccess = [&](const std::string& name) {
+        E access = mkExpr(Expr::Field, field.pos);
+        access->a = mkVar("__aster_cn_init_object", field.pos);
+        access->name = name;
+        return access;
+    };
     if (!parentVariable.empty()) {
         // Parent layout variable type from the owning class's fields.
         if (const TFieldInfo* parent =
                 findField(ctx, owner, parentVariable))
-            ctx.frame.locals[parentVariable] = parent->typeName;
+            ctx.frame.locals["__aster_cn_parent_type"] = parent->typeName;
     }
     if (!config->args.empty() && config->args[0].value &&
         config->args[0].value->kind == TExprKind::Table) {
@@ -3184,8 +3205,8 @@ std::vector<Stmt> tLowerLayout(TLoweringContext& ctx, const TClassDecl& cls,
             if (entry.isParentLayoutProp) {
                 // $权重 -> 父布局.权重(组件, 值) (@布局属性 method).
                 std::string parentType =
-                    ctx.frame.locals.count(parentVariable)
-                        ? ctx.frame.locals[parentVariable]
+                    ctx.frame.locals.count("__aster_cn_parent_type")
+                        ? ctx.frame.locals["__aster_cn_parent_type"]
                         : "";
                 const TMethodInfo* method =
                     findMethod(ctx, parentType, entry.name, 2);
@@ -3213,11 +3234,16 @@ std::vector<Stmt> tLowerLayout(TLoweringContext& ctx, const TClassDecl& cls,
                     std::string symbol = "__aster_cn_t_unresolved_" +
                                          hexPart(parentType + "." +
                                                  entry.name);
-                    ensureExternal(ctx, symbol, {Ty::Ptr, Ty::Ptr, Ty::I32},
+                    Ty valueTy = entry.value &&
+                                         entry.value->kind == TExprKind::Literal &&
+                                         entry.value->literalKind == TLiteralKind::String
+                                     ? Ty::string()
+                                     : Ty::I32;
+                    ensureExternal(ctx, symbol, {Ty::Ptr, Ty::Ptr, valueTy},
                                    Ty::Void, entry.name);
                     E call = mkCall(symbol, field.pos);
-                    call->args.push_back(mkVar(parentVariable, field.pos));
-                    call->args.push_back(mkVar(field.name, field.pos));
+                    call->args.push_back(findField(ctx, owner, parentVariable) ? fieldAccess(parentVariable) : mkNum(0, field.pos));
+                    call->args.push_back(fieldAccess(field.name));
                     call->args.push_back(lowerExpr(ctx, entry.value));
                     stmt.expr = std::move(call);
                 }
@@ -3226,7 +3252,7 @@ std::vector<Stmt> tLowerLayout(TLoweringContext& ctx, const TClassDecl& cls,
                 // U-06-3: property writer wins over a plain field.
                 E call = mkCall(prop->symbol, field.pos);
                 call->sourceName = entry.name;
-                call->args.push_back(mkVar(field.name, field.pos));
+                call->args.push_back(fieldAccess(field.name));
                 call->args.push_back(lowerExpr(ctx, entry.value,
                                                prop->typeName));
                 stmt.expr = std::move(call);
@@ -3234,7 +3260,7 @@ std::vector<Stmt> tLowerLayout(TLoweringContext& ctx, const TClassDecl& cls,
                            findField(ctx, fieldType, entry.name)) {
                 Stmt assign = mkStmt(Stmt::FieldAssign, field.pos);
                 E access = mkExpr(Expr::Field, field.pos);
-                access->a = mkVar(field.name, field.pos);
+                access->a = fieldAccess(field.name);
                 access->name = entry.name;
                 assign.idx = std::move(access);
                 assign.expr = lowerExpr(ctx, entry.value, target->typeName);
@@ -3245,10 +3271,15 @@ std::vector<Stmt> tLowerLayout(TLoweringContext& ctx, const TClassDecl& cls,
                                               "' on '" + fieldType + "'");
                 std::string symbol = "__aster_cn_t_unresolved_" +
                                      hexPart(fieldType + "." + entry.name);
-                ensureExternal(ctx, symbol, {Ty::Ptr, Ty::I32}, Ty::Void,
+                Ty valueTy = entry.value &&
+                                     entry.value->kind == TExprKind::Literal &&
+                                     entry.value->literalKind == TLiteralKind::String
+                                 ? Ty::string()
+                                 : Ty::I32;
+                ensureExternal(ctx, symbol, {Ty::Ptr, valueTy}, Ty::Void,
                                entry.name);
                 E call = mkCall(symbol, field.pos);
-                call->args.push_back(mkVar(field.name, field.pos));
+                call->args.push_back(fieldAccess(field.name));
                 call->args.push_back(lowerExpr(ctx, entry.value));
                 stmt.expr = std::move(call);
             }
@@ -3262,7 +3293,7 @@ std::vector<Stmt> tLowerLayout(TLoweringContext& ctx, const TClassDecl& cls,
                        Ty::Void, "根布局");
         Stmt stmt = mkStmt(Stmt::Expr, field.pos);
         E call = mkCall("__aster_cn_t_layout_set_root", field.pos);
-        call->args.push_back(mkVar(field.name, field.pos));
+        call->args.push_back(fieldAccess(field.name));
         stmt.expr = std::move(call);
         out.push_back(std::move(stmt));
         TLayoutRecord record;

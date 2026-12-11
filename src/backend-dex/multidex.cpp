@@ -267,8 +267,8 @@ struct Collector {
         using Kind = DexValue::Kind;
         switch (v.kind) {
             case Kind::Null:
-                if (annotationContext)
-                    fail(what + ": null is not a valid annotation value");
+                // VALUE_NULL is a valid encoded value; d8 emits it for
+                // the InnerClass name of anonymous classes.
                 break;
             case Kind::Bool:
                 if (v.integer != 0 && v.integer != 1)
@@ -299,7 +299,8 @@ struct Collector {
                 refs.strings.insert(v.text);
                 break;
             case Kind::Type:
-                validateTypeDescriptor(v.text, false, what);
+                // Annotation class literals may name void (V).
+                validateTypeDescriptor(v.text, annotationContext, what);
                 addType(v.text);
                 break;
             case Kind::Field:
@@ -307,15 +308,14 @@ struct Collector {
                 validateClassDescriptor(v.owner, what);
                 validateMemberName(v.name, false, what);
                 validateTypeDescriptor(v.descriptor, false, what);
-                if (v.kind == Kind::Field && annotationContext)
-                    fail(what + ": field value is not valid in an annotation");
+                // VALUE_FIELD is valid in system annotations.
                 addFieldRef(v.owner, v.name, v.descriptor);
                 break;
             case Kind::Method:
                 validateClassDescriptor(v.owner, what);
                 validateMemberName(v.name, true, what);
-                if (annotationContext)
-                    fail(what + ": method value is not valid in an annotation");
+                // VALUE_METHOD is valid in system annotations
+                // (EnclosingMethod).
                 addMethodRef(v.owner, v.name, v.descriptor, what);
                 break;
             case Kind::Array:
@@ -344,7 +344,7 @@ struct Collector {
                 fail(what + ": duplicate annotation element " +
                      quoted(element.first));
             refs.strings.insert(element.first);
-            collectValue(element.second, what, true, depth + 1);
+            collectValue(element.second, what + " annotation " + ann.type + "." + element.first, true, depth + 1);
         }
     }
 
@@ -530,9 +530,9 @@ ClassRefs collectClassRefs(const DexClass& cls) {
             if (t->startAddress >= t->endAddress ||
                 t->endAddress > method.code.size())
                 fail(mwhat + ": try range out of bounds");
-            if (t->startAddress < coveredUntil)
-                fail(mwhat + ": overlapping try ranges");
-            coveredUntil = t->endAddress;
+            // Overlapping/nested ranges are normalized into disjoint
+            // segments by the emitter (JVM exception tables nest).
+            coveredUntil = std::max(coveredUntil, t->endAddress);
             if (t->handlers.empty() && !t->catchAllAddress)
                 fail(mwhat + ": try with no handler");
             std::set<std::string> handlerTypes;

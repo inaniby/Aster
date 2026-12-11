@@ -177,7 +177,12 @@ struct MethodCtx {
                            std::to_string(c.tag));
         const Constant& nat = constant(c.b, pc);
         if (nat.tag != 12) failAt(pc, "expected NameAndType constant");
-        return {className(c.a, pc), utf8(nat.a, pc), utf8(nat.b, pc), c.tag};
+        std::string owner = className(c.a, pc);
+        // Array-class members (clone) are referenced through
+        // java/lang/Object in DEX; an array descriptor is not a
+        // valid field/method reference owner.
+        if (!owner.empty() && owner[0] == '[') owner = "java/lang/Object";
+        return {owner, utf8(nat.a, pc), utf8(nat.b, pc), c.tag};
     }
 };
 

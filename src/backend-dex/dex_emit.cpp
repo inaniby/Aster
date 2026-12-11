@@ -696,12 +696,52 @@ DexFile emitDexFile(const std::vector<DexClass>& classes,
             w.u16(method.registersSize);
             w.u16(method.insSize);
             w.u16(method.outsSize);
+            // Normalize possibly nested/overlapping try ranges into
+            // disjoint segments: at each boundary segment the handler
+            // list is every covering entry in model order (first
+            // handler per type wins, first catch-all wins).
+            std::vector<DexTry> normalized;
+            {
+                std::vector<uint32_t> bounds;
+                for (const DexTry& t : method.tries) {
+                    bounds.push_back(t.startAddress);
+                    bounds.push_back(t.endAddress);
+                }
+                std::sort(bounds.begin(), bounds.end());
+                bounds.erase(std::unique(bounds.begin(), bounds.end()),
+                             bounds.end());
+                for (size_t i = 0; i + 1 < bounds.size(); ++i) {
+                    DexTry seg;
+                    seg.startAddress = bounds[i];
+                    seg.endAddress = bounds[i + 1];
+                    for (const DexTry& t : method.tries) {
+                        if (t.startAddress > seg.startAddress ||
+                            t.endAddress < seg.endAddress)
+                            continue;
+                        for (const auto& h : t.handlers) {
+                            bool seen = false;
+                            for (const auto& existing : seg.handlers)
+                                if (existing.first == h.first) seen = true;
+                            if (!seen) seg.handlers.push_back(h);
+                        }
+                        if (!seg.catchAllAddress && t.catchAllAddress)
+                            seg.catchAllAddress = t.catchAllAddress;
+                    }
+                    if (seg.handlers.empty() && !seg.catchAllAddress)
+                        continue;
+                    if (!normalized.empty() &&
+                        normalized.back().endAddress == seg.startAddress &&
+                        normalized.back().handlers == seg.handlers &&
+                        normalized.back().catchAllAddress ==
+                            seg.catchAllAddress) {
+                        normalized.back().endAddress = seg.endAddress;
+                    } else {
+                        normalized.push_back(std::move(seg));
+                    }
+                }
+            }
             std::vector<const DexTry*> tries;
-            for (const DexTry& t : method.tries) tries.push_back(&t);
-            std::sort(tries.begin(), tries.end(),
-                      [](const DexTry* a, const DexTry* b) {
-                          return a->startAddress < b->startAddress;
-                      });
+            for (const DexTry& t : normalized) tries.push_back(&t);
             if (tries.size() > 0xFFFF)
                 detail::fail("too many try blocks in " + cls.binaryName +
                              "." + method.name);
@@ -841,7 +881,14 @@ DexFile emitDexFile(const std::vector<DexClass>& classes,
     uint32_t mapOff = w.pos();
     map.note(0x1000, mapOff);
     w.u32(static_cast<uint32_t>(map.entries.size()));
-    for (const auto& entry : map.entries) {
+    // map_list entries are sorted by offset, not by type code.
+    std::vector<std::pair<uint16_t, std::pair<uint32_t, uint32_t>>> mapList(
+        map.entries.begin(), map.entries.end());
+    std::sort(mapList.begin(), mapList.end(),
+              [](const auto& a, const auto& b) {
+                  return a.second.second < b.second.second;
+              });
+    for (const auto& entry : mapList) {
         w.u16(entry.first);
         w.u16(0);
         w.u32(entry.second.first);

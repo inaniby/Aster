@@ -75,6 +75,12 @@ std::string sha256Hex(const std::vector<uint8_t>& v);
 #include "ir/ir.h"  // P2: Cn* types + g_cn* registry externs (namespace aster)
 #include "parser/t_frontend/t_frontend.h"  // P3: .t frontend (diagnose-t)
 #include "ir/t_lowering.h"  // P3: .t lowering (lower-t / build-t)
+#include "backend-dex/carrier.h"  // P4: carrier DEX classes
+#include "backend-dex/dex_emit.h"  // P4: DEX emission + multidex
+#include "binding/binding.h"  // P4: binding table / dependencies
+#include "binding/d8_convert.h"  // P4: D8 subset conversion
+#include "manifest/manifest.h"  // P4: manifest merge + AXML
+#include "verify/apk_dex_verify.h"  // P4: independent APK/DEX verifier
 
 using namespace aster;
 // P1 common: dirNameOf -> src/common/common.h + src/common/common.cpp
@@ -10318,6 +10324,508 @@ static int runBuildT(int argc,char**argv){
     return 0;
 }
 
+// P4 .t APK driver: build-t-apk. Lowers .t sources, consumes the P3
+// binding/manifest records through src/binding + src/manifest, builds
+// the carrier DEX (src/backend-dex), synthesizes the P4 carrier
+// bootstrap (JNI entry points + greeting display; the full runtime is
+// P5), links the .so, and packages/signs the APK. The DEX contains
+// carrier classes only unless --d8 converts packaged dependencies.
+static std::string p4TyAstName(Ty t){
+    switch(t.k){
+        case Ty::I8: return "i8"; case Ty::I16: return "i16";
+        case Ty::I32: return "i32"; case Ty::U32: return "u32";
+        case Ty::U8: return "u8"; case Ty::U16: return "u16";
+        case Ty::I64: return "i64"; case Ty::U64: return "u64";
+        case Ty::Ptr: return "ptr"; case Ty::Bool: return "bool";
+        case Ty::F32: return "f32"; case Ty::F64: return "f64";
+        case Ty::Void: return "void";
+        default: return "ptr";
+    }
+}
+static std::string p4EscapeAstString(const std::string& s){
+    std::string out;
+    for(char c:s){
+        if(c=='\\')out+="\\\\";
+        else if(c=='"')out+="\\\"";
+        else if(c=='\n')out+="\\n";
+        else out+=c;
+    }
+    return out;
+}
+static std::vector<uint8_t> p4ReadBytes(const std::string& path){
+    std::ifstream in(path,std::ios::binary);
+    if(!in)throw Error("build-t-apk: cannot read "+path);
+    return std::vector<uint8_t>(std::istreambuf_iterator<char>(in),
+                                 std::istreambuf_iterator<char>());
+}
+static int runBuildTApk(int argc,char**argv){
+    std::string carrier="activity",packageName,label,soName="greeting",output;
+    std::string androidJar;int minSdk=26,targetSdk=35,versionCode=1;
+    std::string versionName="1.0";bool debuggable=false,useD8=false;
+    std::vector<std::string> files,cliDeps,cliDepsCompileOnly;
+    auto usage=[&](){std::cerr<<"aster build-t-apk: usage: aster build-t-apk [--carrier activity|native] --package <dotted.package> [--label <label>] [--so-name <name>] [--min-sdk N] [--target-sdk N] [--android-jar <path>] [--dependency <jar|aar|dir>]... [--dependency-compile-only <path>]... [--d8] [--debuggable] <file.t>... -o <output.apk>\n";return 2;};
+    for(int i=2;i<argc;++i){std::string a=argv[i];
+        auto need=[&](std::string& dst)->bool{if(i+1>=argc)return false;dst=argv[++i];return true;};
+        if(a=="-h"||a=="--help"){std::cout<<"aster build-t-apk: build a .t (Tiecode) program into a signed APK on the 安卓窗口 (activity) or 安卓原生窗口 (native) carrier.\n";return usage()==2?0:0;}
+        else if(a=="--carrier"){if(!need(carrier))return usage();}
+        else if(a=="--package"){if(!need(packageName))return usage();}
+        else if(a=="--label"){if(!need(label))return usage();}
+        else if(a=="--so-name"){if(!need(soName))return usage();}
+        else if(a=="--android-jar"){if(!need(androidJar))return usage();}
+        else if(a=="--dependency"){std::string v;if(!need(v))return usage();cliDeps.push_back(v);}
+        else if(a=="--dependency-compile-only"){std::string v;if(!need(v))return usage();cliDepsCompileOnly.push_back(v);}
+        else if(a=="--min-sdk"){std::string v;if(!need(v))return usage();minSdk=std::stoi(v);}
+        else if(a=="--target-sdk"){std::string v;if(!need(v))return usage();targetSdk=std::stoi(v);}
+        else if(a=="--version-code"){std::string v;if(!need(v))return usage();versionCode=std::stoi(v);}
+        else if(a=="--version-name"){if(!need(versionName))return usage();}
+        else if(a=="--d8")useD8=true;
+        else if(a=="--debuggable")debuggable=true;
+        else if(a=="-o"){if(!need(output))return usage();}
+        else if(a.rfind("--",0)==0)return usage();
+        else files.push_back(a);}
+    if(files.empty()||output.empty()||packageName.empty())return usage();
+    if(carrier!="activity"&&carrier!="native"){
+        std::cerr<<"aster build-t-apk: --carrier must be activity （安卓窗口） or native （安卓原生窗口）\n";return 2;}
+    if(label.empty())label=packageName;
+    const CarrierKind carrierKind=carrier=="native"?CarrierKind::NativeActivity:CarrierKind::Activity;
+
+    aster::TProgram merged;
+    for(const auto& file:files){
+        if(!aster::tfrontend::isTSourcePath(file))throw Error("build-t-apk input is not a .t file: "+file);
+        aster::TProgram program=aster::tfrontend::parseTFile(file);
+        if(merged.sourceFile.empty()){merged.sourceFile=program.sourceFile;merged.packageName=program.packageName;}
+        for(auto& cls:program.classes)merged.classes.push_back(std::move(cls));
+    }
+    aster::TLoweringResult result=aster::tLowerProgram(merged);
+    for(const auto& note:result.notes)std::cerr<<"aster build-t-apk: note: "<<note<<"\n";
+
+    // Split P3 records by consumer. Resource/other records are reported,
+    // never silently dropped (resource pipeline is P6).
+    std::vector<aster::binding::Record> bindingRecords;
+    std::vector<aster::manifest::Record> manifestRecords;
+    for(const auto& r:result.bindings){
+        if(r.kind.rfind("manifest:",0)==0)
+            manifestRecords.push_back({r.kind,r.owner,r.name,r.value,r.line,r.column});
+        else if(r.kind.rfind("binding:",0)==0||r.kind=="interface-relation"||
+                r.kind.rfind("interface-passthrough:",0)==0)
+            bindingRecords.push_back({r.kind,r.owner,r.name,r.value,r.line,r.column});
+        else
+            std::cerr<<"aster build-t-apk: note: record "<<r.kind<<" "<<r.owner
+                     <<" recorded for a later phase (not consumed in P4): "<<r.value<<"\n";
+    }
+    std::string baseDir=dirNameOf(files[0]);
+    if(baseDir.empty())baseDir=".";
+    aster::binding::Consumption consumption=
+        aster::binding::consumeRecords(bindingRecords,baseDir);
+    std::vector<aster::binding::Dependency> dependencies=consumption.dependencies;
+    for(const auto& d:cliDeps)dependencies.push_back({d,"",true,{}});
+    for(const auto& d:cliDepsCompileOnly)dependencies.push_back({d,"",false,{}});
+    dependencies=aster::binding::expandDependencies(dependencies);
+
+    aster::binding::BindingTable table;
+    std::vector<aster::binding::Archive> archives;
+    for(const auto& dep:dependencies){
+        aster::binding::Archive archive=
+            aster::binding::readArchive(dep.resolvedPath,dep.packaged);
+        table.addArchive(archive);
+        archives.push_back(std::move(archive));
+    }
+    const std::string jarPath=aster::binding::findAndroidJar(androidJar,minSdk);
+    {
+        aster::binding::Archive platform=aster::binding::readArchive(jarPath,false);
+        std::cerr<<"aster build-t-apk: android.jar "<<jarPath<<" ("
+                 <<platform.classes.size()<<" platform classes, compile-only)\n";
+        table.addArchive(std::move(platform));
+    }
+    for(const auto& kv:consumption.proxyTargets){
+        std::string binary=kv.second;
+        for(auto& c:binary)if(c=='.')c='/';
+        if(!table.findClass(binary))
+            throw Error("build-t-apk: @指代类 target "+kv.second+" (owner "+kv.first+
+                        ") not found in android.jar/dependencies");
+    }
+    for(const auto& imp:consumption.javaImports){
+        std::string binary=imp;
+        for(auto& c:binary)if(c=='.')c='/';
+        if(!table.findClass(binary))
+            throw Error("build-t-apk: @导入Java "+imp+" not found in android.jar/dependencies");
+    }
+    if(!consumption.codeBlocks.empty())
+        std::cerr<<"aster build-t-apk: note: "<<consumption.codeBlocks.size()
+                 <<" @code block(s) recorded; Java lowering is P7\n";
+
+    aster::manifest::Decl decl;
+    decl.packageName=packageName;decl.label=label;decl.soName=soName;
+    decl.versionCode=versionCode;decl.versionName=versionName;
+    decl.minSdk=minSdk;decl.targetSdk=targetSdk;
+    decl.carrierKind=carrierKind;decl.hasCode=true;decl.debuggable=debuggable;
+    aster::manifest::consumeRecords(decl,manifestRecords);
+    std::vector<aster::manifest::AarManifest> aarManifests;
+    for(const auto& archive:archives)
+        if(archive.packaged&&!archive.manifestBytes.empty())
+            aarManifests.push_back(aster::manifest::parseAarManifest(
+                archive.manifestBytes,archive.path));
+    if(!aarManifests.empty())aster::manifest::mergeAarManifests(decl,aarManifests);
+    const bool includeReceiver=!aster::manifest::staticReceiverNames(decl).empty();
+
+    aster::dex::CarrierOptions carrierOptions;
+    carrierOptions.packageName=packageName;carrierOptions.soName=soName;
+    carrierOptions.carrierKind=carrierKind;carrierOptions.includeReceiver=includeReceiver;
+    std::vector<aster::dex::DexClass> dexClasses=
+        aster::dex::buildCarrierClasses(carrierOptions);
+    std::string carrierBinary=packageName;
+    for(auto& c:carrierBinary)if(c=='.')c='/';
+    carrierBinary+="/TieDirectActivity";
+    if(useD8){
+        aster::binding::D8Result converted=
+            aster::binding::convertArchivesToDex(archives);
+        std::cerr<<"aster build-t-apk: D8 subset converted "
+                 <<converted.stats.convertedClasses<<" classes / "
+                 <<converted.stats.convertedMethods<<" methods, excluded "
+                 <<converted.stats.excludedClasses<<" classes\n";
+        for(auto& cls:converted.classes)dexClasses.push_back(std::move(cls));
+    }
+    std::vector<aster::dex::DexFile> dexFiles=
+        aster::dex::emitDexFiles(dexClasses,{carrierBinary});
+    std::vector<std::vector<uint8_t>> dexBytes;
+    for(const auto& f:dexFiles){
+        dexBytes.push_back(f.bytes);
+        std::cerr<<"aster build-t-apk: dex "<<f.bytes.size()<<" bytes, "
+                 <<f.classNames.size()<<" class(es):";
+        for(const auto& n:f.classNames)std::cerr<<" "<<n;
+        std::cerr<<"\n";
+    }
+    std::vector<uint8_t> manifestBytes=aster::manifest::generateAxml(decl);
+
+    // Layout records: 内容 text + 宽度/高度 in the .t encoding (-1 fill,
+    // -2 wrap), consumed verbatim (S4-AT-10 (a)).
+    std::string layoutText;long long layoutWidth=-1,layoutHeight=-2;bool haveLayout=false;
+    for(const auto& rec:result.layouts){
+        if(rec.property=="内容"){layoutText=rec.valueText;haveLayout=true;}
+        else if(rec.property=="宽度"&&rec.hasIntValue)layoutWidth=rec.intValue;
+        else if(rec.property=="高度"&&rec.hasIntValue)layoutHeight=rec.intValue;
+    }
+    // Event entry: the 创建完毕 event of the first class that defines one.
+    std::string eventSymbol,newSymbol,eventOwner;
+    for(const auto& ev:result.events)if(ev.name=="创建完毕"){eventOwner=ev.ownerClass;break;}
+    if(!eventOwner.empty()){
+        for(const auto& fn:result.functions){
+            if(!fn.external&&fn.sourceName=="事件 创建完毕")eventSymbol=fn.name;
+            if(!fn.external&&fn.sourceName==eventOwner&&
+               fn.name.rfind("__aster_cn_new_class_",0)==0)newSymbol=fn.name;
+        }
+    }
+    // External stubs the P4 bootstrap supplies; anything else is a named
+    // error (fail-closed), not a link-time surprise.
+    struct Primitive{std::string symbol,sourceName;std::vector<Ty> params;Ty ret;};
+    std::vector<Primitive> primitives;
+    std::vector<Function> keptFunctions;
+    for(auto& fn:result.functions){
+        if(fn.external&&(fn.sourceName=="显示问候"||fn.sourceName=="内容"||
+                         fn.sourceName=="宽度"||fn.sourceName=="高度"||
+                         fn.sourceName=="根布局"||
+                         fn.name=="__aster_cn_t_layout_set_root")){
+            primitives.push_back({fn.name,fn.sourceName,fn.paramTypes,fn.retType});
+            continue;
+        }
+        if(fn.external)
+            throw Error("build-t-apk: unresolved external '"+fn.sourceName+
+                        "' ("+fn.name+") has no P4 carrier primitive; "+
+                        "the full runtime/standard library lands in P5/P6");
+        keptFunctions.push_back(std::move(fn));
+    }
+    result.functions=std::move(keptFunctions);
+
+    std::string jniPrefix=aster::dex::jniExportName(packageName,"TieDirectActivity","x");
+    jniPrefix.pop_back();  // strip the placeholder method name, keep Java_<pkg>_TieDirectActivity_
+    std::string bootstrap;
+    bootstrap+="extern fn __android_log_print(prio: i32, tag: ptr, fmt: ptr) : i32;\n";
+    if(!eventSymbol.empty()&&!newSymbol.empty()){
+        bootstrap+="extern fn "+newSymbol+"() : ptr;\n";
+        bootstrap+="extern fn "+eventSymbol+"(self: ptr) : void;\n";
+    }
+    bootstrap+=R"AST(
+let g_p4_env: ptr = 0;
+let g_p4_activity: ptr = 0;
+let g_p4_vm: ptr = 0;
+let g_p4_args: u8[64] = 0;
+let g_p4_width: i64 = -1;
+let g_p4_height: i64 = -2;
+let g_p4_shown: i32 = 0;
+fn p4_log(msg: ptr) : void { let r: i32 = __android_log_print(4, "AsterP4", msg); }
+fn p4_fn(env: ptr, off: i32) : ptr { let t: ptr = load_ptr(env); return load_ptr(t + off); }
+fn p4_check(env: ptr) : i32 {
+    let f: fn(ptr) : i32 = p4_fn(env, 1824);
+    let r: i32 = f(env);
+    if (r != 0) { let c: fn(ptr) : void = p4_fn(env, 136); c(env); return 1; }
+    return 0;
+}
+fn p4_find_class(env: ptr, name: ptr) : ptr {
+    let f: fn(ptr, ptr) : ptr = p4_fn(env, 48);
+    let r: ptr = f(env, name);
+    if (p4_check(env) != 0) { let z: ptr = 0; return z; }
+    return r;
+}
+fn p4_method(env: ptr, cls: ptr, name: ptr, sig: ptr) : ptr {
+    let f: fn(ptr, ptr, ptr, ptr) : ptr = p4_fn(env, 264);
+    let r: ptr = f(env, cls, name, sig);
+    if (p4_check(env) != 0) { let z: ptr = 0; return z; }
+    return r;
+}
+fn p4_new_object(env: ptr, cls: ptr, ctor: ptr, args: ptr) : ptr {
+    let f: fn(ptr, ptr, ptr, ptr) : ptr = p4_fn(env, 240);
+    let r: ptr = f(env, cls, ctor, args);
+    if (p4_check(env) != 0) { let z: ptr = 0; return z; }
+    return r;
+}
+fn p4_call_void(env: ptr, obj: ptr, method: ptr, args: ptr) : void {
+    let f: fn(ptr, ptr, ptr, ptr) : void = p4_fn(env, 504);
+    f(env, obj, method, args);
+    let bad: i32 = p4_check(env);
+}
+fn p4_show_text(text: ptr) : void {
+    let env: ptr = g_p4_env;
+    let activity: ptr = g_p4_activity;
+    let z: ptr = 0;
+    if (env == z) { p4_log("p4 show: no JNIEnv"); return; }
+    if (activity == z) { p4_log("p4 show: no Activity"); return; }
+    let tv_class: ptr = p4_find_class(env, "android/widget/TextView");
+    if (tv_class == z) { p4_log("p4 show: TextView class not found"); return; }
+    let tv_ctor: ptr = p4_method(env, tv_class, "<init>", "(Landroid/content/Context;)V");
+    if (tv_ctor == z) { p4_log("p4 show: TextView ctor not found"); return; }
+    *(g_p4_args + 0) = activity;
+    let tv: ptr = p4_new_object(env, tv_class, tv_ctor, g_p4_args);
+    if (tv == z) { p4_log("p4 show: TextView creation failed"); return; }
+    let set_text: ptr = p4_method(env, tv_class, "setText", "(Ljava/lang/CharSequence;)V");
+    let new_string: fn(ptr, ptr) : ptr = p4_fn(env, 1320);
+    let jtext: ptr = new_string(env, text);
+    let bad: i32 = p4_check(env);
+    *(g_p4_args + 0) = jtext;
+    p4_call_void(env, tv, set_text, g_p4_args);
+    let set_size: ptr = p4_method(env, tv_class, "setTextSize", "(F)V");
+    store_i64(g_p4_args + 0, 1107296256);
+    p4_call_void(env, tv, set_size, g_p4_args);
+    let set_gravity: ptr = p4_method(env, tv_class, "setGravity", "(I)V");
+    store_i64(g_p4_args + 0, 17);
+    p4_call_void(env, tv, set_gravity, g_p4_args);
+    let set_padding: ptr = p4_method(env, tv_class, "setPadding", "(IIII)V");
+    store_i64(g_p4_args + 0, 48); store_i64(g_p4_args + 8, 48);
+    store_i64(g_p4_args + 16, 48); store_i64(g_p4_args + 24, 48);
+    p4_call_void(env, tv, set_padding, g_p4_args);
+    let set_color: ptr = p4_method(env, tv_class, "setTextColor", "(I)V");
+    store_i64(g_p4_args + 0, -15653551);
+    p4_call_void(env, tv, set_color, g_p4_args);
+    let set_bg: ptr = p4_method(env, tv_class, "setBackgroundColor", "(I)V");
+    store_i64(g_p4_args + 0, -1);
+    p4_call_void(env, tv, set_bg, g_p4_args);
+    let lp_class: ptr = p4_find_class(env, "android/view/ViewGroup$LayoutParams");
+    if (lp_class != z) {
+        let lp_ctor: ptr = p4_method(env, lp_class, "<init>", "(II)V");
+        store_i64(g_p4_args + 0, g_p4_width);
+        store_i64(g_p4_args + 8, g_p4_height);
+        let lp: ptr = p4_new_object(env, lp_class, lp_ctor, g_p4_args);
+        let set_lp: ptr = p4_method(env, tv_class, "setLayoutParams", "(Landroid/view/ViewGroup$LayoutParams;)V");
+        *(g_p4_args + 0) = lp;
+        p4_call_void(env, tv, set_lp, g_p4_args);
+    }
+    let get_class: fn(ptr, ptr) : ptr = p4_fn(env, 248);
+    let act_class: ptr = get_class(env, activity);
+    let set_content: ptr = p4_method(env, act_class, "setContentView", "(Landroid/view/View;)V");
+    if (set_content == z) { p4_log("p4 show: setContentView not found"); return; }
+    *(g_p4_args + 0) = tv;
+    p4_call_void(env, activity, set_content, g_p4_args);
+    g_p4_shown = 1;
+    p4_log("p4 show: greeting TextView installed");
+}
+)AST";
+    // Primitive definitions, renamed to the lowering stub symbols below.
+    std::vector<std::pair<std::string,std::string>> renames;
+    int primIndex=0;
+    for(const auto& prim:primitives){
+        std::string name="p4_prim_"+std::to_string(primIndex++);
+        bootstrap+="fn "+name+"(";
+        for(size_t i=0;i<prim.params.size();++i){
+            if(i)bootstrap+=", ";
+            bootstrap+="a"+std::to_string(i)+": "+p4TyAstName(prim.params[i]);
+        }
+        bootstrap+=") : "+p4TyAstName(prim.ret)+" {\n";
+        if(prim.sourceName=="显示问候"&&!prim.params.empty())
+            bootstrap+="    let slot: ptr<ptr> = &a0;\n    let text: ptr = load_ptr(slot);\n    p4_show_text(text);\n";
+        if(prim.ret.k!=Ty::Void)bootstrap+="    return 0;\n";
+        else if(prim.sourceName!="显示问候")bootstrap+="    let captured: i32 = 0;\n";
+        bootstrap+="}\n";
+        renames.push_back({name,prim.symbol});
+    }
+    bootstrap+="fn p4_on_create() : void {\n";
+    bootstrap+="    g_p4_width = "+std::to_string(layoutWidth)+";\n";
+    bootstrap+="    g_p4_height = "+std::to_string(layoutHeight)+";\n";
+    if(!eventSymbol.empty()&&!newSymbol.empty()){
+        bootstrap+="    let self: ptr = "+newSymbol+"();\n";
+        bootstrap+="    "+eventSymbol+"(self);\n";
+    }else if(haveLayout){
+        bootstrap+="    p4_show_text(\""+p4EscapeAstString(layoutText)+"\");\n";
+    }else{
+        bootstrap+="    p4_log(\"p4 create: no 创建完毕 event and no layout 内容\");\n";
+    }
+    bootstrap+="}\n";
+    bootstrap+=R"AST(
+fn p4_native_start(activity: ptr) : void { p4_log("p4 onStart"); }
+fn p4_native_resume(activity: ptr) : void { p4_log("p4 onResume"); }
+fn p4_native_pause(activity: ptr) : void { p4_log("p4 onPause"); }
+fn p4_native_stop(activity: ptr) : void { p4_log("p4 onStop"); }
+fn p4_native_destroy(activity: ptr) : void { p4_log("p4 onDestroy"); g_p4_shown = 0; }
+fn p4_native_low_memory(activity: ptr) : void { p4_log("p4 onLowMemory"); }
+fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
+    g_p4_vm = load_ptr(activity + 8);
+    g_p4_env = load_ptr(activity + 16);
+    g_p4_activity = load_ptr(activity + 24);
+    let callbacks: ptr = load_ptr(activity + 0);
+    let z: ptr = 0;
+    if (callbacks != z) {
+        *(callbacks + 0) = p4_native_start;
+        *(callbacks + 8) = p4_native_resume;
+        *(callbacks + 24) = p4_native_pause;
+        *(callbacks + 32) = p4_native_stop;
+        *(callbacks + 40) = p4_native_destroy;
+        *(callbacks + 104) = p4_native_low_memory;
+    }
+    p4_log("p4 ANativeActivity_onCreate （安卓原生窗口）");
+}
+)AST";
+    auto jniFn=[&](const std::string& method,const std::string& params,
+                   const std::string& ret,const std::string& body){
+        bootstrap+="fn "+jniPrefix+method+"("+params+") : "+ret+" {\n"+body+"}\n";
+    };
+    jniFn("nativeOnActivityCreate","env: ptr, clazz: ptr, activity: ptr","void",
+          "    g_p4_env = env;\n    g_p4_activity = activity;\n"
+          "    p4_log(\"p4 nativeOnActivityCreate\");\n    p4_on_create();\n");
+    jniFn("nativeOnStart","env: ptr, clazz: ptr, handle: i64","void",
+          "    p4_log(\"p4 nativeOnStart\");\n");
+    jniFn("nativeOnDestroy","env: ptr, clazz: ptr, activity: ptr","void",
+          "    p4_log(\"p4 nativeOnDestroy\");\n    g_p4_shown = 0;\n");
+    jniFn("nativeOnTouchEvent","env: ptr, clazz: ptr, handle: i64, event: ptr","bool",
+          "    p4_log(\"p4 touch\");\n    return true;\n");
+    jniFn("nativeOnKeyEvent","env: ptr, clazz: ptr, handle: i64, event: ptr","bool",
+          "    p4_log(\"p4 key\");\n    return true;\n");
+    jniFn("nativeOnPermissionResult","env: ptr, clazz: ptr, handle: i64, request: i32, perms: ptr, results: ptr","void",
+          "    p4_log(\"p4 permission result\");\n");
+    jniFn("nativeOnActivityResult","env: ptr, clazz: ptr, handle: i64, request: i32, result: i32, data: ptr","void",
+          "    p4_log(\"p4 activity result\");\n");
+    jniFn("nativeOnTaskEvent","env: ptr, clazz: ptr, handle: i64, kind: i32, task: i64","void",
+          "    p4_log(\"p4 task event\");\n");
+    jniFn("nativeOnBroadcast","env: ptr, clazz: ptr, handle: i64, context: ptr, intent: ptr","void",
+          "    p4_log(\"p4 broadcast\");\n");
+
+    // The classic Parser resets the process-global type tables; the
+    // lowering result indexes structs through them, so save/restore.
+    auto savedStructs=g_structs;auto savedStructIndex=g_structIndex;
+    auto savedEnums=g_enums;auto savedEnumIndex=g_enumIndex;
+    auto savedEnumConsts=g_enumConsts;auto savedTypeAlias=g_typeAlias;
+    Parser parser(bootstrap,false,"",nullptr,"<p4-bootstrap>");
+    parser.parse();
+    g_structs=savedStructs;g_structIndex=savedStructIndex;
+    g_enums=savedEnums;g_enumIndex=savedEnumIndex;
+    g_enumConsts=savedEnumConsts;g_typeAlias=savedTypeAlias;
+    for(auto& fn:parser.functions){
+        for(const auto& rn:renames)if(fn.name==rn.first){
+            fn.name=rn.second;
+            // Match the lowering stub signature exactly (e.g. a 文本
+            // parameter is Ty::string, not a bare ptr).
+            for(const auto& prim:primitives)if(prim.symbol==rn.second){
+                fn.paramTypes=prim.params;fn.retType=prim.ret;
+                fn.paramPtr.assign(prim.params.size(),false);
+                for(size_t i=0;i<prim.params.size();++i)
+                    fn.paramPtr[i]=prim.params[i].k==Ty::Ptr;
+            }
+        }
+        bool duplicate=false;
+        for(const auto& existing:result.functions)
+            if(existing.name==fn.name&&!existing.external)duplicate=true;
+        if(!duplicate)result.functions.push_back(std::move(fn));
+    }
+    // Bootstrap string literals share the __aster_string_N namespace
+    // with lowering's; rename them apart (globals + Expr::String refs).
+    {
+        std::map<std::string,std::string> stringRenames;
+        for(auto& g:parser.globals)
+            if(g.name.rfind("__aster_string_",0)==0){
+                std::string renamed="__aster_p4_string_"+g.name.substr(15);
+                stringRenames[g.name]=renamed;g.name=renamed;
+            }
+        std::function<void(Expr*)> fixExpr=[&](Expr* e){
+            if(!e)return;
+            if(e->k==Expr::String){
+                auto it=stringRenames.find(e->name);
+                if(it!=stringRenames.end())e->name=it->second;
+            }
+            fixExpr(e->a.get());fixExpr(e->b.get());
+            for(auto& arg:e->args)fixExpr(arg.get());
+        };
+        std::function<void(std::vector<Stmt>&)> fixStmts=
+            [&](std::vector<Stmt>& body){
+                for(auto& stmt:body){
+                    fixExpr(stmt.expr.get());fixExpr(stmt.idx.get());
+                    for(auto& ce:stmt.caseExprs)fixExpr(ce.get());
+                    fixStmts(stmt.thenBody);fixStmts(stmt.elseBody);
+                    fixStmts(stmt.forInit);fixStmts(stmt.forStep);
+                    for(auto& cb:stmt.caseBodies)fixStmts(cb);
+                }
+            };
+        for(auto& fn:parser.functions)fixStmts(fn.body);
+        for(auto& g:parser.globals){
+            fixExpr(g.initExpr.get());fixStmts(g.runtimeInitStatements);
+        }
+    }
+    for(auto& g:parser.globals)result.globals.push_back(std::move(g));
+
+    auto funcs=compileProgram(result.functions,result.globals,true,false,false,false,false);
+    if(funcs.empty())throw Error("build-t-apk produced no functions");
+    std::string tempObj=output+".aster-tmp.o";
+    std::string tempSo=output+".aster-tmp.so";
+    try{
+        writeObject(tempObj,funcs,result.globals,true);
+        linkSharedObjects({tempObj},tempSo,"lib"+soName+".so",
+                          {"liblog.so","libandroid.so","libc.so","libm.so","libdl.so"});
+    }catch(...){std::remove(tempObj.c_str());throw;}
+    std::remove(tempObj.c_str());
+    std::vector<uint8_t> soBytes=p4ReadBytes(tempSo);
+    std::remove(tempSo.c_str());
+
+    ApkExtras extras;
+    extras.dexFiles=dexBytes;
+    extras.manifestOverride=manifestBytes;
+    SigningKey key=debugKeyFor(projectKeyDir(""),2048);
+    int rc=buildApk(output,packageName,soName,"arm64-v8a",soBytes,minSdk,targetSdk,
+                    label,versionCode,versionName,{},key,true,false,debuggable,
+                    4096,{},true,false,{},extras);
+    if(rc!=0)return rc;
+    std::vector<uint8_t> apkBytes=p4ReadBytes(output);
+    std::cout<<"Aster v"<<kVersion<<": built .t APK ("<<carrier
+             <<" carrier, "<<dexFiles.size()<<" dex, "<<apkBytes.size()
+             <<" bytes, sha256 "<<sha256Hex(apkBytes)<<"): "<<output<<"\n";
+    return 0;
+}
+
+
+// P4 independent verification command: reads the final APK bytes with
+// src/verify (no shared tables with the emitter/packager).
+static int runVerifyTApk(int argc,char**argv){
+    std::string apk,expectCarrier;
+    for(int i=2;i<argc;++i){std::string a=argv[i];
+        if(a=="-h"||a=="--help"){std::cout<<"aster verify-t-apk [--expect-carrier <binary/name>] <app.apk>\n";return 0;}
+        else if(a=="--expect-carrier"){if(i+1>=argc)return 2;expectCarrier=argv[++i];}
+        else if(a.rfind("--",0)==0)return 2;
+        else apk=a;}
+    if(apk.empty()){std::cerr<<"aster verify-t-apk: usage: aster verify-t-apk [--expect-carrier <binary/name>] <app.apk>\n";return 2;}
+    aster::verify::Report report=aster::verify::verifyApk(apk,expectCarrier);
+    for(const auto& line:report.lines)std::cout<<line<<"\n";
+    std::cout<<(report.ok?"PASS":"FAIL")<<" verify-t-apk "<<apk
+             <<" package="<<report.packageName
+             <<" main="<<report.mainActivity
+             <<" dex-classes="<<report.dexClassNames.size()<<"\n";
+    return report.ok?0:1;
+}
+
 int main(int argc,char**argv){
     const std::string cmd=canonicalCliCommand(argc>1?argv[1]:"");
     std::string output,soname;std::vector<std::string> needed,sources;bool pic=false,haveOutput=false,haveSoname=false,boundsCheck=false,debugLine=false,compactFrames=false,gcSections=false,stripSymtab=false,verbose=false;
@@ -10792,6 +11300,14 @@ int main(int argc,char**argv){
         if(cmd=="build-t"){
             // P3: .t lowering + existing backend -> ELF/.so.
             return runBuildT(argc,argv);
+        }
+        if(cmd=="build-t-apk"){
+            // P4: .t lowering + carrier DEX + binding/manifest -> APK.
+            return runBuildTApk(argc,argv);
+        }
+        if(cmd=="verify-t-apk"){
+            // P4: independent byte-level APK/DEX verification.
+            return runVerifyTApk(argc,argv);
         }
         if(cmd=="diagnose"){
             // Phase 3 (DESIGN.md §6.3): structured diagnostics from the

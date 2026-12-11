@@ -82,9 +82,6 @@ static uint32_t rd32(const std::vector<uint8_t>& b, size_t off) {
     return uint32_t(b[off]) | (uint32_t(b[off + 1]) << 8) |
            (uint32_t(b[off + 2]) << 16) | (uint32_t(b[off + 3]) << 24);
 }
-static uint16_t rd16(const std::vector<uint8_t>& b, size_t off) {
-    return static_cast<uint16_t>(b[off] | (b[off + 1] << 8));
-}
 
 static std::string dexString(const std::vector<uint8_t>& b, uint32_t idx) {
     uint32_t stringIdsOff = rd32(b, 60);
@@ -121,18 +118,19 @@ static void checkDexBytes(const DexFile& file, const char* what) {
     CHECK(rd32(b, 88) == file.refs.methods, "method count");
     CHECK(rd32(b, 96) == file.refs.classes, "class count");
     CHECK(rd32(b, 96) == file.classNames.size(), "classNames size");
-    // Map list is present and sorted by type code.
+    // Map list is present and sorted by offset (DEX spec; the
+    // independent verifier caught type-code order in integration).
     uint32_t mapOff = rd32(b, 52);
     CHECK(mapOff > 0 && mapOff < b.size(), "map offset in file");
     uint32_t mapSize = rd32(b, mapOff);
-    uint16_t prev = 0;
+    uint32_t prev = 0;
     bool sorted = true;
     for (uint32_t i = 0; i < mapSize; ++i) {
-        uint16_t type = rd16(b, mapOff + 4 + 12 * i);
-        if (i && type <= prev) sorted = false;
-        prev = type;
+        uint32_t off = rd32(b, mapOff + 4 + 12 * i + 8);
+        if (i && off <= prev) sorted = false;
+        prev = off;
     }
-    CHECK(sorted, "map entries sorted");
+    CHECK(sorted, "map entries sorted by offset");
 }
 
 static const DexMethod* findMethod(const DexClass& cls,

@@ -46,6 +46,7 @@ const char* kUsage="Aster bootstrap compiler v" ASTER_VERSION_STRING "\n"
 "       aster diagnose-t [--format text|json] [--dump] <file.t>...   parse .t (Tiecode) files with the .t frontend\n"
 "       aster lower-t [--dump] <file.t>...   lower .t files to classic AST (lowering summary)\n"
 "       aster build-t [--so] [--strict] <file.t>... -o <output>   compile .t files to an AArch64 ELF/.so\n"
+"       aster build-t-apk [--carrier activity|native] --package <pkg> <file.t>... -o <output.apk>   build a .t APK (DEX carrier)\n"
 "       aster test  [-g] [--bounds-check] [--module-dir DIR] [--page-size N] [--no-cache] [--timeout SECONDS] [--max-nesting-depth N] [--max-lowering-depth N] [filter]\n"
 "       aster doctor [--strict]             check the host and the project it is run in\n"
 "       aster deps <source.ast> [...] [-o OBJ]   make rules for include/@embed inputs\n"
@@ -2974,7 +2975,8 @@ int buildApk(const std::string& out, const std::string& pkg, const std::string& 
                     // source-level .symtab/.strtab before packaging; --verbose
                     // prints one line per phase with its time.
                     bool stripSymtab, bool verbose,
-                    const std::vector<std::string>& capabilities) {
+                    const std::vector<std::string>& capabilities,
+                    const ApkExtras& extras) {
     // v0.23.77-dev (audit A-14): --abi has to describe the library the APK
     // ships. It used to accept any ABI-shaped name, so building with
     // `--abi x86_64` around an AArch64 shared object produced an APK that no
@@ -3125,6 +3127,9 @@ int buildApk(const std::string& out, const std::string& pkg, const std::string& 
                                                        libname, iconResId, labelResId,
                                                        labelAsReference ? std::string() : label,
                                                        debuggable, manifestPermissions, manifestQueryIntents);
+    // P4: a caller-generated manifest (src/manifest, carrier-aware)
+    // replaces the built-in native-only one.
+    if (!extras.manifestOverride.empty()) manifest = extras.manifestOverride;
     {
         auto ticked = [&](const std::string& c) {
             for (const auto& q : capabilities) if (q == c) return true;
@@ -3195,11 +3200,22 @@ int buildApk(const std::string& out, const std::string& pkg, const std::string& 
     append("resources.arsc", arsc, 4);
     std::string soname = "lib/" + abi + "/lib" + libname + ".so";
     append(soname, soPacked, pageSize);
+    // P4: DEX files after the .so, STORED + 4-byte aligned like the
+    // manifest/arsc (the runtime mmaps them from the APK).
+    std::vector<std::string> dexNames;
+    for (size_t i = 0; i < extras.dexFiles.size(); ++i) {
+        std::string name = i == 0 ? "classes.dex"
+                                  : "classes" + std::to_string(i + 1) + ".dex";
+        append(name, extras.dexFiles[i], 4);
+        dexNames.push_back(name);
+    }
     phaseLog("assembled "+std::to_string(entries.size())+" ZIP entries");
     std::string mf = "Manifest-Version: 1.0\r\nCreated-By: Aster " + std::string(kVersion) + "\r\n\r\n";
     auto addMF=[&](const std::string& n, const std::vector<uint8_t>& d){ SHA256 s; s.upd(d.data(), d.size()); std::vector<uint8_t> h=s.fin(); mf += "Name: "+n+"\r\nSHA-256-Digest: "+b64(h)+"\r\n\r\n"; };
     addMF("AndroidManifest.xml", manifest); addMF(iconPath, icon);
     addMF("resources.arsc", arsc); addMF(soname, soPacked);
+    for (size_t i = 0; i < dexNames.size(); ++i)
+        addMF(dexNames[i], extras.dexFiles[i]);
     std::vector<uint8_t> mfBytes(mf.begin(), mf.end());
     std::string sf = "Signature-Version: 1.0\r\nCreated-By: Aster " + std::string(kVersion) + "\r\n";
     // Anti-stripping: Android rejects an APK whose v1 signature does not

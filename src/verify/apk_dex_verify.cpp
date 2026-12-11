@@ -985,13 +985,15 @@ void checkCodeItem(Checker& ck, const DexInfo& d, const std::string& name,
                 regs = {uint32_t(u0 >> 8)};
                 refIdx = uint32_t(U(1)) | (uint32_t(U(2)) << 16); break;
             case k35c: case k45cc: {
-                uint32_t count = u0 >> 12;
+                // 35c first unit is B|A|op: A (bits 8-11) is the
+                // argument count, B (bits 12-15) is register G.
+                uint32_t count = (u0 >> 8) & 0xf;
                 if (count > 5) refErr = "invoke arg count > 5 at " + num(pc);
                 uint32_t all[5] = {uint32_t(U(2) & 0xf),
                                    uint32_t((U(2) >> 4) & 0xf),
                                    uint32_t((U(2) >> 8) & 0xf),
                                    uint32_t(U(2) >> 12),
-                                   uint32_t((u0 >> 8) & 0xf)};
+                                   uint32_t(u0 >> 12)};
                 for (uint32_t i = 0; i < std::min(count, 5u); i++)
                     regs.push_back(all[i]);
                 refIdx = U(1);
@@ -1044,7 +1046,7 @@ void checkCodeItem(Checker& ck, const DexInfo& d, const std::string& name,
                             if (desc == u"J" || desc == u"D") want += 1;
                         }
                     }
-                    uint32_t got = (info.fmt == k35c) ? (u0 >> 12)
+                    uint32_t got = (info.fmt == k35c) ? ((u0 >> 8) & 0xf)
                                                       : (u0 >> 8);
                     if (got != want && refErr.empty())
                         refErr = "invoke arg count " + num(got) +
@@ -1086,8 +1088,10 @@ void checkCodeItem(Checker& ck, const DexInfo& d, const std::string& name,
             seqErr = "move-exception not at a catch handler start, at " +
                      num(pc);
         prevOp = op;
-        lastRealOp = op;
-        haveReal = true;
+        if (op != 0x00) {  // nop padding before a payload is not real
+            lastRealOp = op;
+            haveReal = true;
+        }
         pc += uint32_t(len);
     }
     (void)methodIdx;
@@ -1451,8 +1455,7 @@ void verifyDexInto(Checker& ck, const std::vector<uint8_t>& bytes,
                 bad("class descriptor is not a class type: " + desc);
             else {
                 std::string binary = desc.substr(1, desc.size() - 2);
-                std::replace(binary.begin(), binary.end(), '/', '.');
-                d.classNames.push_back(binary);
+                d.classNames.push_back(binary);  // slash binary name
             }
             if (superIdx != kNoIndex && superIdx >= d.typeCount)
                 bad("superclass_idx out of range");
@@ -1690,12 +1693,13 @@ ManifestInfo verifyAxml(Checker& ck, const std::vector<uint8_t>& bytes) {
                         if (it != kAttrIds.end()) attrName = it->second;
                     }
                     std::string value;
+                    if (dataType == 0x12)  // TYPE_INT_BOOLEAN, raw or not
+                        boolAttrs[attrName] = data != 0;
                     if (rawIdx != kNoIndex) value = poolStr(rawIdx);
                     else if (dataType == 0x03) value = poolStr(data);  // TYPE_STRING
-                    else if (dataType == 0x12) {  // TYPE_INT_BOOLEAN
-                        boolAttrs[attrName] = data != 0;
+                    else if (dataType == 0x12)
                         value = data ? "true" : "false";
-                    } else if (dataType == 0x10 || dataType == 0x11)
+                    else if (dataType == 0x10 || dataType == 0x11)
                         value = num(data);
                     else if (dataType == 0x01)  // TYPE_REFERENCE
                         value = "@" + hex32(data);
@@ -2314,10 +2318,9 @@ Report verifyApk(const std::string& path,
     // Expected carrier class: the only class defined across all DEXes.
     if (!expectedCarrierClass.empty()) {
         std::string want = expectedCarrierClass;
-        if (want.size() >= 3 && want.front() == 'L' && want.back() == ';') {
+        if (want.size() >= 3 && want.front() == 'L' && want.back() == ';')
             want = want.substr(1, want.size() - 2);
-            std::replace(want.begin(), want.end(), '/', '.');
-        }
+        std::replace(want.begin(), want.end(), '.', '/');
         bool only = ck.rep.dexClassNames.size() == 1 &&
                     ck.rep.dexClassNames[0] == want;
         std::string got;
