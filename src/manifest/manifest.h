@@ -1,0 +1,99 @@
+// P4 manifest: declaration table, @附加清单 fragment parsing (default
+// node application, named 节点= form, chained .节点("") form), AAR
+// manifest merge, and binary AXML generation. Written from the AXML
+// format; tiecc's manifest module is a behavioural reference only.
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "common/carrier_kind.h"
+#include "common/common.h"
+
+namespace aster::manifest {
+
+struct Node {
+    std::string name;
+    // Attribute name as written: "android:name", "package", ...
+    std::vector<std::pair<std::string, std::string>> attributes;
+    std::vector<Node> children;
+    std::string attribute(const std::string& name) const {
+        for (const auto& kv : attributes)
+            if (kv.first == name) return kv.second;
+        return "";
+    }
+};
+
+struct Fragment {
+    std::string content;  // single XML root element
+    std::string mount;    // manifest/application/activity/queries
+    std::string owner;
+    unsigned line = 0, column = 0;
+};
+
+struct Decl {
+    std::string packageName, label, versionName = "1.0", soName;
+    int versionCode = 1, minSdk = 26, targetSdk = 35;
+    CarrierKind carrierKind = CarrierKind::Activity;
+    bool hasCode = true;       // a classes.dex is packaged
+    bool debuggable = false;
+    std::vector<std::string> permissions;
+    std::vector<std::string> usesFeatures;
+    std::vector<Fragment> fragments;
+    // Merged AAR components (activity/service/receiver/provider nodes).
+    std::vector<Node> components;
+    std::vector<Node> queries;
+    bool aarMerged = false;
+};
+
+// One P3 lowering record, copied by the driver.
+struct Record {
+    std::string kind, owner, name, value;
+    unsigned line = 0, column = 0;
+};
+
+// Consume manifest records into the declaration: @附加权限,
+// @附加清单 (all three decided forms), themes recorded as fragments
+// only when they name a mountable node; anything unrecognised is an
+// error, never silently dropped.
+void consumeRecords(Decl& decl, const std::vector<Record>& records);
+
+// Parse one @附加清单 fragment (single XML root) into a Node.
+Node parseFragment(const std::string& content, const std::string& mount);
+
+// Parsed AAR manifest facts for the merge.
+struct AarManifest {
+    std::string path, packageName, label, icon, theme;
+    int minSdk = -1;
+    std::vector<std::string> permissions;
+    std::vector<Node> components;
+    std::vector<Node> queries;
+    std::vector<std::string> usesFeatures;
+};
+
+// Parse an AAR AndroidManifest.xml (binary AXML or text XML).
+AarManifest parseAarManifest(const std::vector<uint8_t>& bytes,
+                             const std::string& path);
+
+// Merge AAR manifests into the declaration: app wins component
+// conflicts, first AAR wins AAR-vs-AAR, permissions/features/queries
+// deduped, label/icon/theme fill only empty app slots. This is the
+// driver-wired merge (the deferred tiecc wiring, completed here).
+void mergeAarManifests(Decl& decl, const std::vector<AarManifest>& aars);
+
+// Generate binary AndroidManifest.xml (AXML) for the declaration.
+// The main activity follows the carrier: 安卓窗口/安卓原生窗口 both
+// declare <package>.TieDirectActivity when hasCode, with
+// android.app.lib_name only on the native carrier.
+std::vector<uint8_t> generateAxml(const Decl& decl);
+
+// Static receivers declared through fragments (application mount),
+// resolved to absolute names; used to decide TieDirectReceiver.
+std::vector<std::string> staticReceiverNames(const Decl& decl);
+
+bool isValidPackageName(const std::string& name);
+bool isValidPermissionName(const std::string& name);
+
+}  // namespace aster::manifest

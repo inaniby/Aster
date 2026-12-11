@@ -1,0 +1,161 @@
+// P4 binding: jar/aar archive reading, JVM class-file parsing, the
+// binding table, R.txt pipeline, dependency expansion, and consumption
+// of the binding records P3 lowering registers. Written from the JVMS
+// class-file format and the AAR/JAR layouts; tiecc's binding module is
+// a behavioural reference only.
+#pragma once
+
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "backend-dex/dex_model.h"
+#include "common/common.h"
+
+namespace aster::binding {
+
+struct Constant {
+    uint8_t tag = 0;
+    std::string utf8;      // tag 1
+    uint16_t a = 0, b = 0; // class/string/method-type/name-and-type/ref indexes
+    uint64_t bits = 0;     // numeric constants, raw
+};
+
+struct CodeException {
+    uint16_t startPc = 0, endPc = 0, handlerPc = 0, catchType = 0;
+};
+
+struct MethodCode {
+    uint16_t maxStack = 0, maxLocals = 0;
+    std::vector<uint8_t> bytes;
+    std::vector<CodeException> exceptions;
+    std::vector<std::pair<uint16_t, uint16_t>> lineNumbers;  // pc, line
+};
+
+struct ClassField {
+    std::string name, descriptor, signature;
+    uint16_t accessFlags = 0;
+    std::optional<dex::DexValue> constantValue;
+    std::vector<dex::DexAnnotation> annotations;
+};
+
+struct ClassMethod {
+    std::string name, descriptor, signature;
+    uint16_t accessFlags = 0;
+    std::vector<std::string> exceptions;  // binary names
+    std::vector<dex::DexAnnotation> annotations;
+    std::vector<std::vector<dex::DexAnnotation>> parameterAnnotations;
+    std::optional<dex::DexValue> annotationDefault;
+    std::optional<MethodCode> code;
+};
+
+struct ClassFile {
+    std::string binaryName, superName, sourceFile, signature;
+    std::vector<std::string> interfaces;
+    uint16_t accessFlags = 0, major = 0, minor = 0;
+    std::vector<Constant> constants;  // 1-based; constants[0] unused
+    std::vector<ClassField> fields;
+    std::vector<ClassMethod> methods;
+    std::string origin;       // archive!entry, for diagnostics
+    bool packaged = true;     // false = compile-only (仅编译/不打包/platform)
+    std::string archivePath;
+};
+
+// Parse one .class file. Throws aster::Error with the origin named.
+ClassFile parseClassFile(const std::vector<uint8_t>& bytes,
+                         const std::string& origin);
+
+struct REntry {
+    std::string kind;  // int / int[]
+    std::string type, name;
+    std::vector<uint32_t> values;
+    std::string sourceAar;
+};
+
+struct Archive {
+    std::string path;
+    bool packaged = true;
+    std::vector<ClassFile> classes;
+    std::vector<REntry> rEntries;
+    std::vector<uint8_t> manifestBytes;  // AAR AndroidManifest.xml, if any
+    std::vector<std::string> entryNames;
+};
+
+// Read one .jar/.aar (ZIP stored/deflate; AAR classes.jar + libs/*.jar,
+// R.txt, AndroidManifest.xml). Throws on malformed input.
+Archive readArchive(const std::string& path, bool packaged = true);
+
+// Parse R.txt bytes; a malformed line is an error, never skipped.
+std::vector<REntry> parseRText(const std::vector<uint8_t>& bytes,
+                               const std::string& sourceAar);
+
+struct Dependency {
+    std::string rawPath;
+    std::string resolvedPath;
+    bool packaged = true;  // false for .仅编译 / 不打包=真
+    std::vector<std::string> exclusions;  // binary names
+};
+
+// Expand dependencies: directories to their direct .jar/.aar children
+// in sorted order, duplicates deduped, packaged-flag conflicts and
+// missing paths are errors.
+std::vector<Dependency> expandDependencies(
+    const std::vector<Dependency>& dependencies);
+
+// One P3 lowering binding record, copied by the driver so this module
+// does not depend on the lowering headers.
+struct Record {
+    std::string kind, owner, name, value;
+    unsigned line = 0, column = 0;
+};
+
+struct Consumption {
+    std::vector<Dependency> dependencies;
+    std::map<std::string, std::string> proxyTargets;   // owner -> Java class
+    std::vector<std::string> javaImports;
+    std::map<std::string, std::string> valueRules;     // owner -> rule
+    std::vector<std::string> interfaceRelations;       // raw relation text
+    std::vector<Record> codeBlocks;                    // @code, P7 lowering
+    std::vector<Record> other;                         // recorded, not dropped
+};
+
+// Consume P3 records: @外部依赖库/@指代类/@导入Java/@值输出规则/
+// interface relations/@code. baseDir resolves dependency paths.
+Consumption consumeRecords(const std::vector<Record>& records,
+                           const std::string& baseDir);
+
+class BindingTable {
+  public:
+    // Load archives into the table. Duplicate classes with identical
+    // bytes merge; different bytes are an error naming both origins.
+    void addArchive(Archive archive);
+    void addClass(ClassFile cls);
+
+    const ClassFile* findClass(const std::string& binaryName) const;
+    const ClassMethod* findMethod(const std::string& binaryName,
+                                  const std::string& name,
+                                  const std::string& descriptor) const;
+    const ClassField* findField(const std::string& binaryName,
+                                const std::string& name) const;
+    bool isSubtypeOf(const std::string& binaryName,
+                     const std::string& ancestorBinaryName) const;
+
+    const std::vector<ClassFile>& classes() const { return classes_; }
+    const std::vector<Archive>& archives() const { return archives_; }
+    // Merged R entries: first archive wins per (type, name).
+    std::vector<REntry> mergedREntries() const;
+
+  private:
+    std::vector<ClassFile> classes_;
+    std::vector<Archive> archives_;
+    std::map<std::string, size_t> byName_;
+};
+
+// Discover android.jar: explicit path > ASTER_ANDROID_JAR >
+// $ANDROID_HOME/platforms/android-<minSdk>/android.jar > the workspace
+// fallback. An authoritative path that does not exist is an error.
+std::string findAndroidJar(const std::string& explicitPath, int minSdk);
+
+}  // namespace aster::binding
