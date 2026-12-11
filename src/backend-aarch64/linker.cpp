@@ -332,7 +332,10 @@ ObjectLayout layoutObject(const std::vector<CompiledFunction>& funcs,const std::
     // address: the bytes the program wrote were lost.
     auto tlsHasInit=[](const Global& g)->bool{
         if(!g.rawData.empty())return true;
-        return tyIs64(g.ty)?g.wideInit!=0:g.init!=0;
+        // An f64 initializer's bits live in wideInit, like an i64's;
+        // tyIs64 alone missed it and the variable landed in .tbss
+        // with its initializer silently dropped (P5 GD check).
+        return (tyIs64(g.ty)||g.ty==Ty::F64)?g.wideInit!=0:g.init!=0;
     };
     // Collected in source order, then placed .tdata-first — see the comment at
     // the `if (g.tls)` branch below for why the placement is not in source order.
@@ -436,9 +439,8 @@ ObjectLayout layoutObject(const std::vector<CompiledFunction>& funcs,const std::
         // The same 4-byte slot rule the ordinary globals follow: every object is
         // a multiple of 4 bytes so the object linker's invariants hold, and the
         // offset recorded is the block offset — which is what both access models
-        // need (local-exec adds it to TPIDR_EL0 directly; initial-exec asks the
-        // loader to add it to this module's TLS offset and store the sum in a
-        // GOT slot).
+        // need (local-exec adds it to TPIDR_EL0 directly; global-dynamic
+        // carries it in the descriptor's DTPOFF64 addend).
         auto place=[&](const Global& g,int kind,uint64_t& cur){
             const uint64_t a=std::max<uint64_t>(g.align<4?4:g.align,tySize(g.ty));
             const uint64_t esz=tySize(g.ty);
@@ -1988,8 +1990,8 @@ void writeSharedObject(const std::string& path,std::vector<uint8_t>& text,
     if(exports.empty())throw Error("shared object must export at least one function");
     // v0.23.52-dev: split the incoming globals into the ordinary ones and the
     // thread-local ones. A thread-local must not get a .dynsym entry, a RELATIVE
-    // GOT slot or a place in .data/.bss — it is addressed through TPIDR_EL0 plus
-    // a loader-computed offset — so it is taken out of the list before anything
+    // GOT slot or a place in .data/.bss — it is addressed through a
+    // global-dynamic descriptor pair — so it is taken out of the list before anything
     // below counts or indexes it. Doing the split here rather than at the call
     // site means a caller cannot forget it.
     std::vector<ObjectLayout::GlobalDef> globals;
@@ -2066,11 +2068,12 @@ void writeSharedObject(const std::string& path,std::vector<uint8_t>& text,
     const uint64_t dynsymOff=alignUp(textEnd,8),dynsymSize=uint64_t(dynsym.size())*sizeof(Sym);
     const uint64_t dynstrOff=dynsymOff+dynsymSize,dynstrSize=dynstr.size();
     const uint64_t hashOff=alignUp(dynstrOff+dynstrSize,4),hashSize=uint64_t(hash.size())*4;
-    // v0.23.52-dev: + one R_AARCH64_TLS_TPREL64 per thread-local. They go at the
-    // end of the table, never before the RELATIVE block, because DT_RELACOUNT
-    // below counts the run of RELATIVE entries the loader may skip in one go —
-    // interleaving a TPREL would make that count a lie.
-    const uint64_t relaOff=alignUp(hashOff+hashSize,8),relaSize=uint64_t(nglobals+nFuncAddr+nTls+(hasInit?1u:0u))*sizeof(Rela);
+    // P5 device round 1: + two global-dynamic descriptor relocations
+    // (DTPMOD64 + DTPOFF64) per thread-local. They go at the end of the
+    // table, never before the RELATIVE block, because DT_RELACOUNT below
+    // counts the run of RELATIVE entries the loader may skip in one go --
+    // interleaving a descriptor relocation would make that count a lie.
+    const uint64_t relaOff=alignUp(hashOff+hashSize,8),relaSize=uint64_t(nglobals+nFuncAddr+2*nTls+(hasInit?1u:0u))*sizeof(Rela);
     uint64_t seg0End=relaOff+relaSize;
     // v0.23.51-dev: place the three GNU version sections right after .rela.dyn, inside the
     // read-only PT_LOAD, so no existing offset or vaddr moves. .gnu.version is one 2-byte
@@ -2087,10 +2090,10 @@ void writeSharedObject(const std::string& path,std::vector<uint8_t>& text,
     // PT_GNU_RELRO can protect them without accidentally making ordinary globals read-only.
     const uint64_t relroVaddr=alignUp(dataVaddr+dataSize,pageSize);
     const uint64_t initArrVaddr=relroVaddr,initArrSize=hasInit?8:0;
-    // v0.23.52-dev: one more GOT slot per thread-local, after every ordinary
-    // one, so no existing slot moves. The slot holds the offset from TPIDR_EL0,
-    // not an address — the loader fills it and the code adds it to TPIDR_EL0.
-    const uint64_t gotVaddr=initArrVaddr+initArrSize,gotSize=uint64_t(nglobals+nFuncAddr+nTls)*8;
+    // P5 device round 1: one 16-byte global-dynamic descriptor pair per
+    // thread-local, after every ordinary GOT slot, so no existing slot
+    // moves. The loader fills {module, offset}; __tls_get_addr reads it.
+    const uint64_t gotVaddr=initArrVaddr+initArrSize,gotSize=uint64_t(nglobals+nFuncAddr+2*nTls)*8;
     const uint32_t kDynEntries=15u+(hasInit?2u:0u); // nine tags + five version tags + DT_NULL (DT_INIT_ARRAY adds two)
     const uint64_t dynOff=alignUp(gotVaddr+gotSize,8),dynSize=uint64_t(kDynEntries)*sizeof(Elf64Dyn);
     const uint64_t seg1End=dynOff+dynSize;
@@ -2111,7 +2114,7 @@ void writeSharedObject(const std::string& path,std::vector<uint8_t>& text,
     for(size_t i=0;i<exports.size();++i)dynsym[i+1].value=textVaddr+exports[i].offset;
     // .got slots and their R_AARCH64_RELATIVE relocations (addend = the global's link-time address).
     std::vector<uint8_t> got((size_t)gotSize,0);
-    std::vector<Rela> relas(nglobals+nFuncAddr+nTls+(hasInit?1u:0u));
+    std::vector<Rela> relas(nglobals+nFuncAddr+2*nTls+(hasInit?1u:0u));
     std::map<std::string,uint64_t> symbolVaddr;std::map<std::string,int> symbolKind;
     for(size_t i=0;i<nglobals;++i){
         const uint64_t v=globals[i].kind==1?dataVaddr+globals[i].offset:bssVaddr+globals[i].offset;
@@ -2135,19 +2138,20 @@ void writeSharedObject(const std::string& path,std::vector<uint8_t>& text,
         }
     }
     if(hasInit){Rela& r=relas[nglobals+nFuncAddr];r.offset=initArrVaddr;r.info=1027;r.addend=(int64_t)(textVaddr+uint64_t(initOffset));}
-    // v0.23.52-dev: the thread-local GOT slots and their R_AARCH64_TLS_TPREL64
-    // relocations. The addend is the variable's offset inside the block — not an
-    // address — and the symbol index is 0 (STN_UNDEF). That is not a shortcut:
-    // it is the only form available, because a thread-local has no .dynsym entry
-    // here, and it is the form GNU ld itself emits for a local `static __thread`
-    // (read off this machine's own `-ftls-model=initial-exec` output). The loader
-    // computes (module TLS offset + addend) and stores it, and the code adds it
-    // to TPIDR_EL0. No TCB size enters into it: the loader's module offset
-    // already accounts for the thread pointer sitting at the TCB.
+    // P5 device round 1: the thread-local descriptor pairs and their
+    // DTPMOD64/DTPOFF64 relocations. Both reference STN_UNDEF (this
+    // module): DTPMOD64 stores this module's TLS module id, DTPOFF64
+    // stores the variable's block offset from its addend -- the form GNU
+    // ld emits for a local `static __thread` under global-dynamic. The
+    // offset word is also pre-filled in the file, as ld leaves it. This
+    // replaced the initial-exec TPREL64 slot bionic dlopen refuses.
     for(size_t i=0;i<nTls;++i){
-        const uint64_t slot=gotVaddr+(nglobals+nFuncAddr+i)*8;
-        Rela& r=relas[nglobals+nFuncAddr+(hasInit?1u:0u)+i];
-        r.offset=slot;r.info=kRelTlsTprel;r.addend=(int64_t)tlsGlobals[i].offset;
+        const uint64_t slot=gotVaddr+(nglobals+nFuncAddr+2*i)*8;
+        for(int k=0;k<8;++k)got[(nglobals+nFuncAddr+2*i+1)*8+k]=uint8_t(tlsGlobals[i].offset>>(k*8));
+        Rela& rm=relas[nglobals+nFuncAddr+(hasInit?1u:0u)+2*i];
+        rm.offset=slot;rm.info=kRelTlsDtmod;rm.addend=0;
+        Rela& ro=relas[nglobals+nFuncAddr+(hasInit?1u:0u)+2*i+1];
+        ro.offset=slot+8;ro.info=kRelTlsDtoff;ro.addend=(int64_t)tlsGlobals[i].offset;
         symbolVaddr[gatTlsSymbol(tlsGlobals[i].name)]=slot;symbolKind[gatTlsSymbol(tlsGlobals[i].name)]=3;
     }
     for(const auto& e:exports){symbolVaddr[e.name]=textVaddr+e.offset;symbolKind[e.name]=0;}
@@ -2525,8 +2529,8 @@ void writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     if(spec.exports.empty())throw Error("shared object must export at least one function");
     // v0.23.52-dev: split the incoming globals the same way the SysV writer does.
     // A thread-local must not reach .dynsym (it has no version index, no hash
-    // bucket and no address the loader can bind) — it is reached through TPIDR_EL0
-    // plus a loader-computed offset — so it leaves the list before anything below
+    // bucket and no address the loader can bind) — it is reached through a
+    // global-dynamic descriptor pair — so it leaves the list before anything below
     // counts, hashes or indexes it.
     std::vector<ObjectLayout::GlobalDef> globals;
     std::vector<ObjectLayout::GlobalDef> tlsGlobals;
@@ -2634,10 +2638,11 @@ void writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     const uint64_t gnuHashOff=alignUp(hashOff+hashSize,8);
     const uint64_t gnuHashSize=16+8*uint64_t(gnuBloomCount)+4*uint64_t(gnuBucketCount)+4*uint64_t(gnuDefs.size());
     const uint64_t nRel=1+nDef+nFunc+(hasInit?1u:0u);  // R_AARCH64_RELATIVE entries come first
-    // v0.23.52-dev: + one R_AARCH64_TLS_TPREL64 per thread-local. They go last:
-    // DT_RELACOUNT below counts the run of RELATIVE entries the loader may apply
-    // in one pass, and that only holds while nothing else is interleaved with it.
-    const uint64_t nRelaDyn=nRel+nIO+nTls;             // + one R_AARCH64_GLOB_DAT per data import
+    // P5 device round 1: + two global-dynamic descriptor relocations
+    // (DTPMOD64 + DTPOFF64) per thread-local. They go last: DT_RELACOUNT
+    // below counts the run of RELATIVE entries the loader may apply in
+    // one pass, and that only holds while nothing else is interleaved.
+    const uint64_t nRelaDyn=nRel+nIO+2*nTls;           // + one R_AARCH64_GLOB_DAT per data import
     const uint64_t relaDynOff=alignUp(gnuHashOff+gnuHashSize,8),relaDynSize=nRelaDyn*sizeof(Rela);
     const uint64_t relaPltOff=alignUp(relaDynOff+relaDynSize,8),relaPltSize=uint64_t(nIF)*sizeof(Rela);
     uint64_t seg0End=relaPltOff+relaPltSize;
@@ -2661,10 +2666,10 @@ void writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     const uint64_t relroVaddr=alignUp(dataVaddr+dataSize,pageSize);
     const uint64_t initArrVaddr=relroVaddr,initArrSize=hasInit?8:0;
     const uint64_t gotPltVaddr=initArrVaddr+initArrSize,gotPltSize=8*(3+nIF);
-    // v0.23.52-dev: one more GOT slot per thread-local, after every other kind,
-    // so no existing slot moves. The slot holds an offset from TPIDR_EL0, not an
-    // address, and the loader is what fills it.
-    const uint64_t gotVaddr=gotPltVaddr+gotPltSize,gotSize=8*(nDef+nIO+nFunc+nTls);
+    // P5 device round 1: one 16-byte global-dynamic descriptor pair per
+    // thread-local, after every other GOT slot, so no existing slot
+    // moves. The loader fills {module, offset}; __tls_get_addr reads it.
+    const uint64_t gotVaddr=gotPltVaddr+gotPltSize,gotSize=8*(nDef+nIO+nFunc+2*nTls);
     const uint64_t dynOff=alignUp(gotVaddr+gotSize,8);
 
     // ---- .dynamic ----------------------------------------------------------------------------
@@ -2755,17 +2760,18 @@ void writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
         Rela r{};r.offset=slot;r.info=((uint64_t)dynIndex.at(spec.importObjects[i])<<32)|1025;r.addend=0;relas.push_back(r); // R_AARCH64_GLOB_DAT
         gatAddr[gatSymbol(spec.importObjects[i])]=slot;
     }
-    // v0.23.52-dev: the thread-local GOT slots, appended past every GLOB_DAT so
-    // the RELATIVE run the loader fast-paths stays unbroken. The addend is the
-    // variable's block offset and the symbol index is 0 (STN_UNDEF): a
-    // thread-local has no .dynsym entry here, and this is the form GNU ld emits
-    // for a local `static __thread` under `-ftls-model=initial-exec` — read off
-    // this machine's own compiler. The loader stores (its module TLS offset +
-    // addend); the code adds that to TPIDR_EL0. No TCB size is added: the
-    // loader's module offset already accounts for TP sitting at the TCB.
+    // P5 device round 1: the thread-local descriptor pairs, appended
+    // past every GLOB_DAT so the RELATIVE run the loader fast-paths
+    // stays unbroken. DTPMOD64/DTPOFF64 both reference STN_UNDEF (this
+    // module); the DTPOFF addend is the variable's block offset, also
+    // pre-filled into the pair's second word as GNU ld leaves it. This
+    // replaced the initial-exec TPREL64 slot bionic dlopen refuses
+    // ("TLS symbol \"(null)\" ... using IE access model", SDK 36).
     for(size_t i=0;i<nTls;++i){
-        const uint64_t slot=gotVaddr+8*(nDef+nIO+nFunc+i);
-        Rela r{};r.offset=slot;r.info=kRelTlsTprel;r.addend=(int64_t)tlsGlobals[i].offset;relas.push_back(r);
+        const uint64_t slot=gotVaddr+8*(nDef+nIO+nFunc+2*i);
+        put64(got,8*(nDef+nIO+nFunc+2*i+1),tlsGlobals[i].offset);
+        Rela rm{};rm.offset=slot;rm.info=kRelTlsDtmod;rm.addend=0;relas.push_back(rm);
+        Rela ro{};ro.offset=slot+8;ro.info=kRelTlsDtoff;ro.addend=(int64_t)tlsGlobals[i].offset;relas.push_back(ro);
         gatAddr[gatTlsSymbol(tlsGlobals[i].name)]=slot;
     }
     std::vector<uint8_t> plt((size_t)pltSize,0);

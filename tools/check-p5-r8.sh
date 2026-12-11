@@ -16,7 +16,11 @@ set -eu
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 ASTER=${ASTER:-$REPO/aster}
 TD_DIR=${TD_RUNTIME_DIR:-$HOME/workspace/projects/TieDirect/src/runtime}
-BIONIC_DIR=${BIONIC_DIR:-$HOME/workspace/aster-tiecode-plugin/tools/android-14/renderscript/lib/intermediates/arm64-v8a}
+# P5 device round 1: audit against the NDK sysroot stubs (API 35).
+# The renderscript intermediates libc.so this used before is an
+# incomplete stub: it lacks __tls_get_addr (bionic libc exports it
+# since API 30, LIBC_R), which the global-dynamic TLS model imports.
+BIONIC_DIR=${BIONIC_DIR:-$HOME/workspace/aster-tiecode-plugin/tools/ndk/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/35}
 WORK=$(mktemp -d "$REPO/build/check-p5-r8.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$REPO/build"
@@ -74,8 +78,11 @@ stubs = glob.glob(os.path.join(bionic_dir, "lib*.so"))
 if stubs:
     bionic = set()
     for lib in stubs:
-        o = subprocess.check_output(["nm", "-D", lib], text=True,
-                                    stderr=subprocess.DEVNULL)
+        # Some sysroot stubs are not ELF objects nm can read
+        # (libc++.so); they provide no symbols to the audit.
+        r = subprocess.run(["nm", "-D", lib], text=True,
+                           capture_output=True)
+        o = r.stdout if r.returncode == 0 else ""
         for line in o.splitlines():
             p = line.split()
             if p:

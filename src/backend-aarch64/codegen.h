@@ -37,17 +37,19 @@ inline int comparisonCond(Expr::Kind k,bool unsignedCompare=false){
 // Name of the GOT-style address slot that stands in for a global in shared-object output.
 inline std::string gatSymbol(const std::string& n){return "__aster_gat_"+n;}
 // v0.23.52-dev: the same slot for a thread-local global in shared-object output.
-// Initial-exec addresses a TLS variable as `TPIDR_EL0 + offset`, and in a shared
-// object the offset is not a link-time constant — the loader computes it once per
-// module — so it lives in a GOT slot filled by an R_AARCH64_TLS_TPREL64
-// relocation instead of in an immediate. The slot's name is deliberately its own:
-// a TLS slot must never be confused with the ordinary `__aster_gat_` one, which
-// holds an absolute address and is filled by R_AARCH64_RELATIVE.
-// Like gatSymbol above it names a local slot, not a dynamic symbol: the TPREL
-// relocation carries the block offset in its addend and references STN_UNDEF,
-// which is exactly what GNU ld emits for a local `static __thread` (checked
-// against `-fPIC -shared -ftls-model=initial-exec`), so nothing here reaches
-// .dynsym and the version/hash sections built in v0.23.51-dev stay untouched.
+// P5 device round 1: the slot is a global-dynamic TLS descriptor pair
+// {module, offset} (16 bytes), filled by R_AARCH64_TLS_DTPMOD64 /
+// R_AARCH64_TLS_DTPOFF64, and the access calls __tls_get_addr on it. The
+// initial-exec form this replaced (one GOT slot + R_AARCH64_TLS_TPREL64
+// against STN_UNDEF) loads under glibc but bionic's dlopen refuses it:
+// "TLS symbol \"(null)\" in dlopened ... using IE access model" (SDK 36
+// device, both carriers). GD is the model a dlopen'd module may always use.
+// Like gatSymbol above it names a local slot, not a dynamic symbol: the
+// descriptor relocations reference STN_UNDEF (this module) with the block
+// offset in the DTPOFF addend, the same form GNU ld emits for a local
+// `static __thread` under `-ftls-model=global-dynamic -mtls-dialect=trad`,
+// so nothing here reaches .dynsym and the version/hash sections stay
+// untouched.
 // v0.23.52-dev: it is spelled as a GAT of the TLS symbol, not as a sibling of
 // it. A PIC object carries a thread-local under `__aster_tls_<name>`, so the
 // slot that names it is the ordinary `__aster_gat_` of that name — which keeps
@@ -66,15 +68,19 @@ inline std::string gatTlsSymbol(const std::string& n){return gatSymbol("__aster_
 // R_AARCH64_COPY and would make readelf mislabel the entry and confuse any
 // external consumer. 4096 is safely beyond the AArch64 relocation range.
 inline constexpr uint32_t kRelTlsOff=4096;
-// v0.23.52-dev: R_AARCH64_TLS_TPREL64. The real AArch64 TLS relocation, used in
-// shared-object output where the thread-local offset is a load-time value: it
-// asks the loader to store (module's TLS offset + addend) into a GOT slot, and
-// the code adds that to TPIDR_EL0. Unlike the local-exec pair above this is a
-// standard relocation type, so readelf names it and an external consumer can
-// read it. Emitting it here needs no .dynsym entry: GNU ld itself writes
-// TPREL64 against STN_UNDEF with the offset in r_addend whenever the thread-
-// local symbol is local (verified on this machine against
-// `aarch64-linux-gnu-gcc -fPIC -shared -ftls-model=initial-exec`).
+// P5 device round 1: the global-dynamic descriptor relocations a shared
+// object carries per thread-local — R_AARCH64_TLS_DTPMOD64 fills the
+// descriptor's first word with this module's TLS module id,
+// R_AARCH64_TLS_DTPOFF64 fills the second with the variable's offset inside
+// the block (STN_UNDEF + addend). __tls_get_addr(&descriptor) then answers
+// the calling thread's copy. Standard relocation types, so readelf names
+// them and an external consumer can read them.
+// R_AARCH64_TLS_TPREL64 (initial-exec) is no longer emitted: bionic dlopen
+// rejects IE relocations in a dlopened library. The constant stays so the
+// object reader can refuse TPREL64 in an input object by name and the APK
+// verifier can fail a .so that still carries one.
+inline constexpr uint32_t kRelTlsDtmod=1028;
+inline constexpr uint32_t kRelTlsDtoff=1029;
 inline constexpr uint32_t kRelTlsTprel=1030;
 // v0.23.52-dev: the alignment the thread-local block is placed on, and the
 // p_align PT_TLS reports. 16 is the value every writer here has used since
@@ -84,13 +90,10 @@ inline constexpr uint32_t kRelTlsTprel=1030;
 // rather than tightened to the block's real requirement so that the static
 // images in the A/B baseline do not shift.
 inline constexpr uint64_t kTlsBlockAlign=16;
-// v0.23.52-dev: no compile-time cap on a shared object's TLS block. The loader
-// allocates a dlopen'd module's block out of the process TLS area and reports
-// "cannot allocate memory in static TLS block" at load time if it genuinely
-// cannot; a fixed surplus constant would only reject modules that load fine on
-// modern glibc (2.35+ allocates the block dynamically, so even a megabyte
-// dlopens cleanly here), while still being unable to see the *host* process's
-// own TLS footprint at compile time. The runtime error is the honest contract.
+// v0.23.52-dev: no compile-time cap on a shared object's TLS block. Under
+// global-dynamic the loader allocates a dlopen'd module's block dynamically
+// per thread, so no static-TLS surplus bounds it; a fixed cap would only
+// reject modules that load fine.
 // v0.23.32-dev: one entry per parameter and per local slot, collected while a
 // function is compiled and carried out to the object's .debug_info. `slot` is
 // the whole address: every local is fbreg(slot*8) from the function's frame
@@ -1087,26 +1090,40 @@ struct Codegen {
         // itself is pointed at the image's thread-local block by main's entry
         // stub, so this is a self-contained per-thread access with no GOT.
         if(tlsGlobals.count(name)){
-            emit(0xd53bd050u);                                // MRS X16, TPIDR_EL0
-            // v0.23.52-dev: shared objects use the initial-exec model instead.
-            // A .so has no link-time TLS offset — the loader decides it when the
-            // module is loaded, and it differs per module — so the offset cannot
-            // be an immediate. It goes in a GOT slot that an
-            // R_AARCH64_TLS_TPREL64 relocation fills with (module TLS offset +
-            // block offset), and the code adds that to TPIDR_EL0. This is the
-            // sequence GNU ld emits for `-ftls-model=initial-exec`, read back off
-            // this machine: `mrs x1,tpidr_el0; adrp x0,…; ldr x0,[x0,#lo12];
-            // add x0,x1,x0` — the final ADD is what proves the slot holds an
-            // offset from TP and not an absolute address.
+            // P5 device round 1: shared objects use the global-dynamic
+            // model. A .so has no link-time TLS offset and bionic's dlopen
+            // refuses the initial-exec TPREL64 slot this used to emit, so
+            // the address comes from __tls_get_addr(&descriptor), where
+            // the descriptor is the 16-byte GOT pair the writer fills with
+            // DTPMOD64/DTPOFF64. That is a real call: it clobbers every
+            // caller-saved register, so every live temporary is parked
+            // first — the integer bank in the usual spill area, the FP
+            // bank (a float temporary shares its index) in a claimed grid
+            // slot above any call staging already in flight — and restored
+            // after, exactly as a call sequence does. LR needs no extra
+            // save: the prologue already parks X30 for every non-main
+            // function, and main never runs shared.
             if(shared){
-                size_t adrp=code.size();emit(0x90000011u);   // ADRP X17, slot
+                usesCallScratch=true;
+                const bool outerRec=recordingScratch;recordingScratch=true;
+                const int live=nextTemp;
+                spillTemps(live);
+                const uint32_t fpBase=claimScratch(128u);
+                for(int r=0;r<live;++r)storeStackOff(r,fpBase+uint32_t(r)*8u,Ty::F64);
+                size_t adrp=code.size();emit(0x90000000u);   // ADRP X0, descriptor
                 relocations.push_back({uint64_t(adrp)*4,gatTlsSymbol(name),kRelAdrp});
-                size_t add=code.size();emit(0x91000231u);    // ADD  X17, X17, #:lo12:slot
+                size_t add=code.size();emit(0x91000000u);    // ADD  X0, X0, #:lo12:descriptor
                 relocations.push_back({uint64_t(add)*4,gatTlsSymbol(name),kRelAddLo});
-                emit(0xf9400231u);                            // LDR  X17, [X17]
-                emit(0x8b110210u);                            // ADD  X16, X16, X17
+                size_t bl=code.size();emit(0x94000000u);     // BL   __tls_get_addr
+                relocations.push_back({uint64_t(bl)*4,"__tls_get_addr",kRelCall26});
+                emit(movX(kGlobalBase,0));                   // MOV  X16, X0
+                for(int r=0;r<live;++r)loadStackOff(r,fpBase+uint32_t(r)*8u,Ty::F64);
+                restoreTemps(live);
+                releaseScratch(fpBase);
+                recordingScratch=outerRec;
                 return;
             }
+            emit(0xd53bd050u);                                // MRS X16, TPIDR_EL0
             const size_t mz=code.size(); emit(0xd2800011u);    // MOVZ X17, #0
             emit(0xf2a00011u);                                // MOVK X17, #0, LSL #16
             emit(0x8b110210u);                                // ADD X16, X16, X17

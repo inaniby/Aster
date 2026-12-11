@@ -2259,6 +2259,8 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
     };
     uint64_t symtabVa = 0, strtabVa = 0, strsz = 0, syment = 24;
     uint64_t hashVa = 0, gnuHashVa = 0;
+    uint64_t relaVa = 0, relaSz = 0, relaEnt = 24;
+    uint64_t jmprelVa = 0, pltrelSz = 0;
     std::vector<uint64_t> neededNameOffs;
     for (uint64_t p = dynOff; p + 16 <= dynOff + dynFilesz && b.ok(size_t(p), 16);
          p += 16) {
@@ -2272,6 +2274,11 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
         else if (tag == 4) hashVa = val;        // DT_HASH
         else if (tag == 0x6ffffef5) gnuHashVa = val;  // DT_GNU_HASH
         else if (tag == 1) neededNameOffs.push_back(val);  // DT_NEEDED
+        else if (tag == 7) relaVa = val;        // DT_RELA
+        else if (tag == 8) relaSz = val;        // DT_RELASZ
+        else if (tag == 9) relaEnt = val;       // DT_RELAENT
+        else if (tag == 23) jmprelVa = val;     // DT_JMPREL
+        else if (tag == 2) pltrelSz = val;      // DT_PLTRELSZ
     }
     uint64_t symOff = 0, strOff = 0;
     bool dynOk = symtabVa && strtabVa && vaddrToOff(symtabVa, symOff) &&
@@ -2387,6 +2394,51 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
                       "fail with cannot locate symbol)";
         }
         ck.check(name + " undefined symbols", bad.empty(), detail);
+    }
+    // Initial-exec TLS relocations must not appear in a dlopen'd
+    // library: bionic refuses R_AARCH64_TLS_TPREL64 (1030) at dlopen
+    // time ("TLS symbol \"(null)\" in dlopened ... using IE access
+    // model", SDK 36 device failure, P5 greeting round 1) because a
+    // dlopened module has no static-TLS allocation for the IE offset
+    // to land in. Global-dynamic (DTPMOD64/DTPOFF64 + __tls_get_addr)
+    // is the model that always loads. Scan both relocation tables
+    // straight from the dynamic tags, per the ELF spec.
+    {
+        uint64_t tprelCount = 0, firstOff = 0, firstSym = 0;
+        bool relaOk = relaEnt >= 24;
+        auto scanRela = [&](uint64_t va, uint64_t sz) {
+            if (!va || !sz) return;
+            uint64_t off = 0;
+            if (!vaddrToOff(va, off) || !b.ok(size_t(off), size_t(sz))) {
+                relaOk = false;
+                return;
+            }
+            for (uint64_t p = off; p + 24 <= off + sz; p += relaEnt) {
+                uint64_t info = b.u64(size_t(p) + 8);
+                if ((info & 0xffffffffu) == 1030) {  // R_AARCH64_TLS_TPREL64
+                    if (tprelCount == 0) {
+                        firstOff = b.u64(size_t(p));
+                        firstSym = info >> 32;
+                    }
+                    tprelCount++;
+                }
+            }
+        };
+        scanRela(relaVa, relaSz);
+        scanRela(jmprelVa, pltrelSz);
+        ck.check(name + " tls relocations", relaOk && tprelCount == 0,
+                 !relaOk
+                     ? "DT_RELA/DT_JMPREL range unresolvable inside PT_LOAD"
+                     : tprelCount == 0
+                           ? "no R_AARCH64_TLS_TPREL64 (initial-exec) "
+                             "relocations; dlopen-safe TLS model"
+                           : num(tprelCount) +
+                                 " R_AARCH64_TLS_TPREL64 (initial-exec) "
+                                 "relocation(s), first at offset " +
+                                 num(firstOff) + " symbol index " +
+                                 num(firstSym) +
+                                 "; bionic dlopen refuses IE TLS in a "
+                                 "dlopened library");
     }
     // Entry symbol is reported either way: a native-carrier .so is
     // expected to export ANativeActivity_onCreate and an
