@@ -54,10 +54,14 @@
 // src/parser/parser.h (included at the top) sees the declarations too.
 // The definitions live in src/packaging/packaging.cpp (they need struct SHA256);
 // the declarations stay here, above the module includes, because
-// src/parser/parser.h (included at the top) also needs them.
+// src/parser/parser.h (included at the top) also needs them. They name
+// aster::sha256Hex (same declaration as packaging.h) — a global-scope
+// declaration here would make every call site ambiguous.
+namespace aster {
 std::string sha256Hex(const uint8_t* p,size_t n);
 std::string sha256Hex(const std::string& s);
 std::string sha256Hex(const std::vector<uint8_t>& v);
+} // namespace aster
 
 #include "common/common.h"
 #include "common/ast.h"
