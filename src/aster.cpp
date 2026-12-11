@@ -10358,12 +10358,102 @@ static std::vector<uint8_t> p4ReadBytes(const std::string& path){
     return std::vector<uint8_t>(std::istreambuf_iterator<char>(in),
                                  std::istreambuf_iterator<char>());
 }
+
+// P5 R8: the .ast runtime (src/runtime/td_runtime_common.ast +
+// td_runtime_r1..r8.ast) is spliced into the app .so by single-source
+// amalgamation: .ast has no private symbols and two separately
+// compiled objects collide on __aster_string_<n> under GNU ld (the
+// custom relocations are not GNU-ld consumable), so the runtime
+// sources are concatenated with duplicate extern/const
+// declarations stripped and parsed once as their own translation
+// unit. tools/p5-r8/amalgamate.py is the same rule for the
+// standalone runtime .so check. The runtime object then links
+// with the app object through Aster's own link-so (which renames
+// __aster_string_* per object); merging the runtime into the app
+// TU instead would collide struct-type indices between the
+// lowering result and the runtime (TdRt6Bits vs the app classes).
+// The bootstrap defines the 26 __td_jni_class/method cache slots
+// the runtime declares extern (the backend-emitted .bss pairs of
+// the C shape).
+static std::string p5RuntimeDir(const std::string& cliDir,
+                                const char* argv0){
+    auto hasRuntime=[&](const std::string& dir){
+        if(dir.empty())return false;
+        std::ifstream in(dir+"/td_runtime_r1.ast");
+        return in.good();
+    };
+    if(hasRuntime(cliDir))return cliDir;
+    if(const char* env=std::getenv("ASTER_RUNTIME_DIR"))
+        if(hasRuntime(env))return env;
+    std::string exe=argv0?argv0:"";
+    size_t slash=exe.rfind('/');
+    if(slash!=std::string::npos){
+        std::string dir=exe.substr(0,slash)+"/src/runtime";
+        if(hasRuntime(dir))return dir;
+    }
+    if(hasRuntime("src/runtime"))return "src/runtime";
+    return "";
+}
+static std::string p5AmalgamateRuntime(const std::string& dir){
+    std::vector<std::string> names={"td_runtime_common.ast"};
+    for(int i=1;i<=8;++i)
+        names.push_back("td_runtime_r"+std::to_string(i)+".ast");
+    std::vector<std::string> sources;
+    for(const auto& name:names){
+        std::ifstream in(dir+"/"+name);
+        if(!in)throw Error("build-t-apk: cannot read runtime source "+
+                           dir+"/"+name);
+        sources.push_back(std::string(
+            std::istreambuf_iterator<char>(in),
+            std::istreambuf_iterator<char>()));
+    }
+    auto declName=[&](const std::string& line,const std::string& kw,
+                      std::string& name)->bool{
+        if(line.rfind(kw,0)!=0)return false;
+        size_t b=kw.size(),e=b;
+        while(e<line.size()&&(std::isalnum((unsigned char)line[e])||
+                              line[e]=='_'))++e;
+        if(e==b)return false;
+        name=line.substr(b,e-b);
+        return true;
+    };
+    std::set<std::string> definedFn,definedLet;
+    for(const auto& src:sources){
+        std::istringstream lines(src);std::string line,name;
+        while(std::getline(lines,line)){
+            if(declName(line,"fn ",name))definedFn.insert(name);
+            else if(declName(line,"let ",name))definedLet.insert(name);
+            else if(declName(line,"tls let ",name))
+                definedLet.insert(name);
+        }
+    }
+    std::set<std::string> seenFn,seenLet,seenConst;
+    std::string out;
+    for(const auto& src:sources){
+        std::istringstream lines(src);std::string line,name;
+        while(std::getline(lines,line)){
+            if(declName(line,"extern fn ",name)){
+                if(seenFn.count(name)||definedFn.count(name))continue;
+                seenFn.insert(name);
+            }else if(declName(line,"extern let ",name)){
+                if(seenLet.count(name)||definedLet.count(name))continue;
+                seenLet.insert(name);
+            }else if(declName(line,"const ",name)){
+                if(seenConst.count(name))continue;
+                seenConst.insert(name);
+            }
+            out+=line+"\n";
+        }
+    }
+    return out;
+}
 static int runBuildTApk(int argc,char**argv){
     std::string carrier="activity",packageName,label,soName="greeting",output;
     std::string androidJar;int minSdk=26,targetSdk=35,versionCode=1;
     std::string versionName="1.0";bool debuggable=false,useD8=false;
+    std::string runtimeDir;bool useRuntime=true;
     std::vector<std::string> files,cliDeps,cliDepsCompileOnly;
-    auto usage=[&](){std::cerr<<"aster build-t-apk: usage: aster build-t-apk [--carrier activity|native] --package <dotted.package> [--label <label>] [--so-name <name>] [--min-sdk N] [--target-sdk N] [--android-jar <path>] [--dependency <jar|aar|dir>]... [--dependency-compile-only <path>]... [--d8] [--debuggable] <file.t>... -o <output.apk>\n";return 2;};
+    auto usage=[&](){std::cerr<<"aster build-t-apk: usage: aster build-t-apk [--carrier activity|native] --package <dotted.package> [--label <label>] [--so-name <name>] [--min-sdk N] [--target-sdk N] [--android-jar <path>] [--dependency <jar|aar|dir>]... [--dependency-compile-only <path>]... [--d8] [--debuggable] [--runtime-dir <dir>] [--no-runtime] <file.t>... -o <output.apk>\n";return 2;};
     for(int i=2;i<argc;++i){std::string a=argv[i];
         auto need=[&](std::string& dst)->bool{if(i+1>=argc)return false;dst=argv[++i];return true;};
         if(a=="-h"||a=="--help"){std::cout<<"aster build-t-apk: build a .t (Tiecode) program into a signed APK on the 安卓窗口 (activity) or 安卓原生窗口 (native) carrier.\n";return usage()==2?0:0;}
@@ -10378,6 +10468,8 @@ static int runBuildTApk(int argc,char**argv){
         else if(a=="--target-sdk"){std::string v;if(!need(v))return usage();targetSdk=std::stoi(v);}
         else if(a=="--version-code"){std::string v;if(!need(v))return usage();versionCode=std::stoi(v);}
         else if(a=="--version-name"){if(!need(versionName))return usage();}
+        else if(a=="--runtime-dir"){if(!need(runtimeDir))return usage();}
+        else if(a=="--no-runtime")useRuntime=false;
         else if(a=="--d8")useD8=true;
         else if(a=="--debuggable")debuggable=true;
         else if(a=="-o"){if(!need(output))return usage();}
@@ -10682,6 +10774,17 @@ fn p4_show_text(text: ptr) : void {
         bootstrap+="    p4_log(\"p4 create: no 创建完毕 event and no layout 内容\");\n";
     }
     bootstrap+="}\n";
+    if(useRuntime){
+        bootstrap+=R"AST(
+fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
+    g_p4_vm = load_ptr(activity + 8);
+    g_p4_env = load_ptr(activity + 16);
+    g_p4_activity = load_ptr(activity + 24);
+    td_input_init(activity);
+    p4_log("p4 ANativeActivity_onCreate （安卓原生窗口）");
+}
+)AST";
+    }else{
     bootstrap+=R"AST(
 fn p4_native_start(activity: ptr) : void { p4_log("p4 onStart"); }
 fn p4_native_resume(activity: ptr) : void { p4_log("p4 onResume"); }
@@ -10706,35 +10809,96 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     p4_log("p4 ANativeActivity_onCreate （安卓原生窗口）");
 }
 )AST";
+    }
     auto jniFn=[&](const std::string& method,const std::string& params,
                    const std::string& ret,const std::string& body){
         bootstrap+="fn "+jniPrefix+method+"("+params+") : "+ret+" {\n"+body+"}\n";
     };
-    jniFn("nativeOnActivityCreate","env: ptr, clazz: ptr, activity: ptr","void",
-          "    g_p4_env = env;\n    g_p4_activity = activity;\n"
-          "    p4_log(\"p4 nativeOnActivityCreate\");\n    p4_on_create();\n");
-    jniFn("nativeOnStart","env: ptr, clazz: ptr, handle: i64","void",
-          "    p4_log(\"p4 nativeOnStart\");\n");
-    jniFn("nativeOnDestroy","env: ptr, clazz: ptr, activity: ptr","void",
-          "    p4_log(\"p4 nativeOnDestroy\");\n    g_p4_shown = 0;\n");
-    jniFn("nativeOnTouchEvent","env: ptr, clazz: ptr, handle: i64, event: ptr","bool",
-          "    p4_log(\"p4 touch\");\n    return true;\n");
-    jniFn("nativeOnKeyEvent","env: ptr, clazz: ptr, handle: i64, event: ptr","bool",
-          "    p4_log(\"p4 key\");\n    return true;\n");
-    jniFn("nativeOnPermissionResult","env: ptr, clazz: ptr, handle: i64, request: i32, perms: ptr, results: ptr","void",
-          "    p4_log(\"p4 permission result\");\n");
-    jniFn("nativeOnActivityResult","env: ptr, clazz: ptr, handle: i64, request: i32, result: i32, data: ptr","void",
-          "    p4_log(\"p4 activity result\");\n");
-    jniFn("nativeOnTaskEvent","env: ptr, clazz: ptr, handle: i64, kind: i32, task: i64","void",
-          "    p4_log(\"p4 task event\");\n");
-    jniFn("nativeOnBroadcast","env: ptr, clazz: ptr, handle: i64, context: ptr, intent: ptr","void",
-          "    p4_log(\"p4 broadcast\");\n");
+    if(useRuntime){
+        // Symbol-lookup fallbacks forwarding to the runtime; when
+        // td_activity_init's RegisterNatives probe hits, ART binds
+        // the runtime functions directly and these are not called.
+        jniFn("nativeOnActivityCreate","env: ptr, clazz: ptr, activity: ptr","void",
+              "    g_p4_env = env;\n    g_p4_activity = activity;\n"
+              "    let rc: i32 = td_activity_init(env, activity);\n"
+              "    p4_log(\"p4 nativeOnActivityCreate\");\n    p4_on_create();\n");
+        jniFn("nativeOnStart","env: ptr, clazz: ptr, handle: i64","void",
+              "    p4_log(\"p4 nativeOnStart\");\n");
+        jniFn("nativeOnDestroy","env: ptr, clazz: ptr, activity: ptr","void",
+              "    p4_log(\"p4 nativeOnDestroy\");\n    g_p4_shown = 0;\n"
+              "    td_activity_destroy(env, clazz, activity);\n");
+        jniFn("nativeOnTouchEvent","env: ptr, clazz: ptr, handle: i64, event: ptr","bool",
+              "    if (td_on_touch_event(env, clazz, handle, event) != 0) { return true; }\n"
+              "    return false;\n");
+        jniFn("nativeOnKeyEvent","env: ptr, clazz: ptr, handle: i64, event: ptr","bool",
+              "    if (td_on_key_event(env, clazz, handle, event) != 0) { return true; }\n"
+              "    return false;\n");
+        jniFn("nativeOnPermissionResult","env: ptr, clazz: ptr, handle: i64, request: i32, perms: ptr, results: ptr","void",
+              "    td_on_permission_result(env, clazz, handle, request, perms, results);\n");
+        jniFn("nativeOnActivityResult","env: ptr, clazz: ptr, handle: i64, request: i32, result: i32, data: ptr","void",
+              "    td_on_activity_result(env, clazz, handle, request, result, data);\n");
+        jniFn("nativeOnTaskEvent","env: ptr, clazz: ptr, handle: i64, kind: i32, task: i64","void",
+              "    td_on_task_event(env, clazz, handle, kind, task);\n");
+        jniFn("nativeOnBroadcast","env: ptr, clazz: ptr, handle: i64, action: ptr, intent: ptr","void",
+              "    td_on_broadcast(env, clazz, handle, action, intent);\n");
+    }else{
+        jniFn("nativeOnActivityCreate","env: ptr, clazz: ptr, activity: ptr","void",
+              "    g_p4_env = env;\n    g_p4_activity = activity;\n"
+              "    p4_log(\"p4 nativeOnActivityCreate\");\n    p4_on_create();\n");
+        jniFn("nativeOnStart","env: ptr, clazz: ptr, handle: i64","void",
+              "    p4_log(\"p4 nativeOnStart\");\n");
+        jniFn("nativeOnDestroy","env: ptr, clazz: ptr, activity: ptr","void",
+              "    p4_log(\"p4 nativeOnDestroy\");\n    g_p4_shown = 0;\n");
+        jniFn("nativeOnTouchEvent","env: ptr, clazz: ptr, handle: i64, event: ptr","bool",
+              "    p4_log(\"p4 touch\");\n    return true;\n");
+        jniFn("nativeOnKeyEvent","env: ptr, clazz: ptr, handle: i64, event: ptr","bool",
+              "    p4_log(\"p4 key\");\n    return true;\n");
+        jniFn("nativeOnPermissionResult","env: ptr, clazz: ptr, handle: i64, request: i32, perms: ptr, results: ptr","void",
+              "    p4_log(\"p4 permission result\");\n");
+        jniFn("nativeOnActivityResult","env: ptr, clazz: ptr, handle: i64, request: i32, result: i32, data: ptr","void",
+              "    p4_log(\"p4 activity result\");\n");
+        jniFn("nativeOnTaskEvent","env: ptr, clazz: ptr, handle: i64, kind: i32, task: i64","void",
+              "    p4_log(\"p4 task event\");\n");
+        jniFn("nativeOnBroadcast","env: ptr, clazz: ptr, handle: i64, context: ptr, intent: ptr","void",
+              "    p4_log(\"p4 broadcast\");\n");
+    }
 
     // The classic Parser resets the process-global type tables; the
     // lowering result indexes structs through them, so save/restore.
     auto savedStructs=g_structs;auto savedStructIndex=g_structIndex;
     auto savedEnums=g_enums;auto savedEnumIndex=g_enumIndex;
     auto savedEnumConsts=g_enumConsts;auto savedTypeAlias=g_typeAlias;
+    // Runtime TU (amalgamated common+r1..r8), parsed separately;
+    // its type tables are snapshotted for its own compileProgram.
+    std::string runtimeSource;
+    if(useRuntime){
+        std::string dir=p5RuntimeDir(runtimeDir,argv[0]);
+        if(dir.empty())
+            throw Error("build-t-apk: .ast runtime sources not found "
+                        "(--runtime-dir <dir> with td_runtime_r1.ast, "
+                        "or --no-runtime for the P4 bootstrap only)");
+        std::cerr<<"aster build-t-apk: splicing .ast runtime from "
+                 <<dir<<" (single-source amalgamation, own TU)\n";
+        runtimeSource=p5AmalgamateRuntime(dir);
+        std::string prelude;
+        for(int i=0;i<13;++i){
+            prelude+="let __td_jni_class_"+std::to_string(i)+
+                     ": ptr = 0;\n";
+            prelude+="let __td_jni_method_"+std::to_string(i)+
+                     ": ptr = 0;\n";
+        }
+        prelude+=
+            "extern fn td_input_init(activity: ptr) : void;\n"
+            "extern fn td_activity_init(env: ptr, activity: ptr) : i32;\n"
+            "extern fn td_activity_destroy(env: ptr, clazz: ptr, activity: ptr) : void;\n"
+            "extern fn td_on_touch_event(env: ptr, clazz: ptr, handle: i64, event: ptr) : u8;\n"
+            "extern fn td_on_key_event(env: ptr, clazz: ptr, handle: i64, event: ptr) : u8;\n"
+            "extern fn td_on_permission_result(env: ptr, clazz: ptr, handle: i64, request: i32, perms: ptr, results: ptr) : void;\n"
+            "extern fn td_on_activity_result(env: ptr, clazz: ptr, handle: i64, request: i32, result: i32, data: ptr) : void;\n"
+            "extern fn td_on_task_event(env: ptr, clazz: ptr, handle: i64, kind: i32, task: i64) : void;\n"
+            "extern fn td_on_broadcast(env: ptr, clazz: ptr, handle: i64, action: ptr, intent: ptr) : void;\n";
+        bootstrap=prelude+bootstrap;
+    }
     Parser parser(bootstrap,false,"",nullptr,"<p4-bootstrap>");
     parser.parse();
     g_structs=savedStructs;g_structIndex=savedStructIndex;
@@ -10803,13 +10967,41 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     auto funcs=compileProgram(result.functions,result.globals,true,false,false,false,false);
     if(funcs.empty())throw Error("build-t-apk produced no functions");
     std::string tempObj=output+".aster-tmp.o";
+    std::string tempRuntimeObj=output+".aster-tmp-runtime.o";
     std::string tempSo=output+".aster-tmp.so";
+    std::vector<std::string> linkObjs={tempObj};
     try{
         writeObject(tempObj,funcs,result.globals,true);
-        linkSharedObjects({tempObj},tempSo,"lib"+soName+".so",
-                          {"liblog.so","libandroid.so","libc.so","libm.so","libdl.so"});
-    }catch(...){std::remove(tempObj.c_str());throw;}
+        if(useRuntime){
+            Parser runtimeParser(runtimeSource,false,"",nullptr,
+                                 "<td-runtime>");
+            runtimeParser.parse();
+            auto runtimeFuncs=compileProgram(
+                runtimeParser.functions,runtimeParser.globals,
+                true,false,false,false,false);
+            if(runtimeFuncs.empty())
+                throw Error("build-t-apk: runtime produced no functions");
+            writeObject(tempRuntimeObj,runtimeFuncs,
+                        runtimeParser.globals,true);
+            g_structs=savedStructs;g_structIndex=savedStructIndex;
+            g_enums=savedEnums;g_enumIndex=savedEnumIndex;
+            g_enumConsts=savedEnumConsts;g_typeAlias=savedTypeAlias;
+            linkObjs.push_back(tempRuntimeObj);
+        }
+        linkSharedObjects(linkObjs,tempSo,"lib"+soName+".so",
+                          useRuntime
+                              ? std::vector<std::string>{
+                                    "liblog.so","libc.so","libdl.so"}
+                              : std::vector<std::string>{
+                                    "liblog.so","libandroid.so",
+                                    "libc.so","libm.so","libdl.so"});
+    }catch(...){
+        std::remove(tempObj.c_str());
+        std::remove(tempRuntimeObj.c_str());
+        throw;
+    }
     std::remove(tempObj.c_str());
+    std::remove(tempRuntimeObj.c_str());
     std::vector<uint8_t> soBytes=p4ReadBytes(tempSo);
     std::remove(tempSo.c_str());
 
