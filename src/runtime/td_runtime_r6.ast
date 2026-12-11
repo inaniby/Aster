@@ -1,0 +1,2086 @@
+// td_runtime_r6.ast -- P5b R6: task/coroutine scheduler + threads +
+// timer, rewritten in .ast from TieDirect td_runtime.c lines
+// 5967-8392 (task core, registry, bridge table + td_bridge_complete,
+// timeout timer, task groups, worker pool, dedicated channels, UI
+// resume queue), minus the R7-owned bridge_next_* entries and E5
+// result constructors (extern contracts below; R7 provides them).
+// Differential-verified against the C reference by
+// tools/check-p5-r6.sh.
+//
+// Layouts mirror the C structs at bionic sizes (P5a #2 offsetof
+// probe): TdTask 104, TdDedicatedChan/TdPoolWorker 120 with
+// pthread_mutex_t 40 bytes at +16 and pthread_cond_t 48 at +56,
+// TdBridgeEntry 64, registry entry 24, timer entry 32, group 88.
+// glibc's mutex is 48 bytes: the host differential harness
+// interposes pthread_mutex_*/pthread_cond_* with a side table so
+// no glibc write ever lands in the 40-byte bionic slot (see
+// tools/p5-r6/harness.c). Global locks use 64-byte zero storage
+// (PTHREAD_MUTEX_INITIALIZER on both libcs, as in R2).
+//
+// The four global locks of the C runtime: log (R2,
+// g_td_rt_log_mutex), scheduler + task (here), TTS (here as the
+// td_rt_tts_lock contract; R7's TTS code takes it). Lock granularity
+// matches C: task state/waiters/registry/bridge/groups under the
+// task lock, scheduler tables under the sched lock, timer table
+// under its own lock, UI queue under its own lock; locks are never
+// nested except sched->worker-queue in pool enqueue, as in C.
+//
+// __atomic sites (7 in C) map to the P5 R6 compiler intrinsics:
+// frame RELEASE stores -> atomic_store_i32/_i64/_u8 (STLR/STLRB),
+// frame ACQUIRE load -> atomic_load_i64 (LDAR), dedicated-live
+// ACQUIRE load -> atomic_load_i32, RELAXED add/sub-fetch ->
+// atomic_add_fetch_i32/atomic_sub_fetch_i32 (LDXR/STXR loop).
+//
+// New in R6 (not in the C reference, flagged in P5-R6-LOG.md):
+// td_task_delay_ms (platform task completed by the timer; the
+// .t lowering's delay leaf) and td_rt_await_suspend (race-free
+// await registration for the generated state machine; the C
+// td_task_await_register contract is kept verbatim beside it).
+
+extern fn td_alloc(size: i64) : ptr;
+extern fn td_panic_alloc(file_id: i32, line: i32) : void;
+extern fn td_log(is_warn: i32, msg: ptr) : void;
+extern fn td_log_buf_str(buf: ptr, pos: i32, s: ptr) : i32;
+extern fn td_log_buf_int(buf: ptr, pos: i32, v: i32) : i32;
+extern fn td_log_buf_flush(is_warn: i32, buf: ptr) : void;
+extern fn td_string_eq(a: ptr, b: ptr) : i32;
+extern fn td_rt_log_print_fn() : ptr;
+extern fn td_jni_env() : ptr;
+extern fn td_jni_cached_method(slot: i32) : ptr;
+extern fn td_jni_call_boolean_method(env: ptr, obj: ptr, method: ptr, arg: ptr) : u8;
+extern fn td_jni_check_exception(env: ptr) : i32;
+extern fn td_jni_detach_current_thread() : void;
+extern fn td_activity_jobject() : ptr;
+extern fn td_ui_handler() : ptr;
+extern fn td_bridge_result_key(code: i64) : i64;
+extern fn td_bridge_result_touch(x: i64, y: i64) : ptr;
+extern fn td_bridge_result_broadcast(action: ptr, intent: ptr) : ptr;
+extern fn td_bridge_result_page(url: ptr) : i64;
+extern fn td_bridge_result_activity_result(request_code: i32, result_code: i32, data: ptr, intent: ptr) : ptr;
+extern fn td_bridge_result_overlay_touch(action: i32, x: i32, y: i32) : ptr;
+extern fn td_bridge_result_progress(url: ptr, progress: i32) : ptr;
+extern fn calloc(n: i64, size: i64) : ptr;
+extern fn free(p: ptr) : void;
+extern fn memcpy(dst: ptr, src: ptr, n: i64) : ptr;
+extern fn memset(dst: ptr, byte: i32, n: i64) : ptr;
+extern fn dlopen(name: ptr, flags: i32) : ptr;
+extern fn dlsym(handle: ptr, name: ptr) : ptr;
+extern fn sysconf(name: i32) : i64;
+extern fn clock_gettime(clk: i32, ts: ptr) : i32;
+extern fn eventfd(initval: u32, flags: i32) : i32;
+extern fn read(fd: i32, buf: ptr, n: i64) : i64;
+extern fn write(fd: i32, buf: ptr, n: i64) : i64;
+extern fn __errno_location() : ptr;
+extern fn pthread_create(thread: ptr, attr: ptr, start: ptr, arg: ptr) : i32;
+extern fn pthread_join(thread: i64, retval: ptr) : i32;
+extern fn pthread_detach(thread: i64) : i32;
+extern fn pthread_self() : i64;
+extern fn pthread_equal(a: i64, b: i64) : i32;
+extern fn pthread_mutex_init(mutex: ptr, attr: ptr) : i32;
+extern fn pthread_mutex_lock(mutex: ptr) : i32;
+extern fn pthread_mutex_unlock(mutex: ptr) : i32;
+extern fn pthread_mutex_destroy(mutex: ptr) : i32;
+extern fn pthread_cond_init(cond: ptr, attr: ptr) : i32;
+extern fn pthread_cond_destroy(cond: ptr) : i32;
+extern fn pthread_cond_wait(cond: ptr, mutex: ptr) : i32;
+extern fn pthread_cond_timedwait(cond: ptr, mutex: ptr, abstime: ptr) : i32;
+extern fn pthread_cond_signal(cond: ptr) : i32;
+extern fn pthread_cond_broadcast(cond: ptr) : i32;
+extern fn pthread_condattr_init(attr: ptr) : i32;
+extern fn pthread_condattr_setclock(attr: ptr, clockid: i32) : i32;
+extern fn pthread_condattr_destroy(attr: ptr) : i32;
+
+const TD_TASK_CANCELLED: i32 = 0 - 1;
+const TD_TASK_TIMEOUT: i32 = 0 - 3;
+const TD_PENDING: i32 = 0;
+const TD_OK: i32 = 1;
+const TD_FAILED: i32 = 2;
+const TD_CANCELLED_STATE: i32 = 3;
+// Frame prefix offsets (D-58). +0 is the R6 await-result slot
+// (unused by the C prefix, which starts at __state +8).
+const FR_AWAIT_RESULT: i64 = 0;
+const FR_STATE: i64 = 8;
+const FR_TASK: i64 = 16;
+const FR_ERR_CODE: i64 = 24;
+const FR_ERR_MSG: i64 = 32;
+const FR_CANCELLED: i64 = 40;
+const FR_HOME: i64 = 44;
+const FR_RESULT: i64 = 48;
+const TD_REGISTRY_MAX: i32 = 32;
+const TD_BRIDGE_MAX: i32 = 32;
+const TD_EVENT_ACTIVITY_RESULT: i32 = 3;
+const TD_EVENT_BROADCAST: i32 = 4;
+const TD_EVENT_PAGE_PROGRESS: i32 = 12;
+
+fn td_rt6_at(p: ptr, off: i64) : ptr { return ptr(i64(p) + off); }
+fn td_rt6_i32(p: ptr) : i32 {
+    let v: i64 = i64(load_u8(p));
+    v = v + i64(load_u8(td_rt6_at(p, 1))) * 256;
+    v = v + i64(load_u8(td_rt6_at(p, 2))) * 65536;
+    v = v + i64(load_u8(td_rt6_at(p, 3))) * 16777216;
+    if (v >= 2147483648) { v = v - 4294967296; }
+    return i32(v);
+}
+fn td_rt6_store_i32(p: ptr, v: i32) : void {
+    store_u8(p, v);
+    store_u8(td_rt6_at(p, 1), i32(v >> 8));
+    store_u8(td_rt6_at(p, 2), i32(v >> 16));
+    store_u8(td_rt6_at(p, 3), i32(v >> 24));
+}
+fn td_rt6_log_int(is_warn: i32, a: ptr, v: i32, b: ptr) : void {
+    let buf: u8[512] = 0;
+    let pos: i32 = td_log_buf_str(ptr(&buf[0]), 0, a);
+    pos = td_log_buf_int(ptr(&buf[0]), pos, v);
+    pos = td_log_buf_str(ptr(&buf[0]), pos, b);
+    td_log_buf_flush(is_warn, ptr(&buf[0]));
+}
+fn td_rt6_log_int2(is_warn: i32, a: ptr, v: i32, b: ptr, w: i32, c: ptr) : void {
+    let buf: u8[512] = 0;
+    let pos: i32 = td_log_buf_str(ptr(&buf[0]), 0, a);
+    pos = td_log_buf_int(ptr(&buf[0]), pos, v);
+    pos = td_log_buf_str(ptr(&buf[0]), pos, b);
+    pos = td_log_buf_int(ptr(&buf[0]), pos, w);
+    pos = td_log_buf_str(ptr(&buf[0]), pos, c);
+    td_log_buf_flush(is_warn, ptr(&buf[0]));
+}
+
+// Bit-cast helpers for the generated state machine (frame slots are
+// i64 bit patterns; float results/locals cross suspend points).
+union TdRt6Bits { f: f32, bits: i32, d: f64, q: i64 }
+fn td_rt_f64_bits(v: f64) : i64 { let u: TdRt6Bits; u.d = v; return u.q; }
+fn td_rt_bits_f64(v: i64) : f64 { let u: TdRt6Bits; u.q = v; return u.d; }
+fn td_rt_f32_bits(v: f32) : i64 { let u: TdRt6Bits; u.f = v; return i64(u.bits); }
+fn td_rt_bits_f32(v: i64) : f32 { let u: TdRt6Bits; u.bits = i32(v); return u.f; }
+
+// Global locks (64-byte zero storage; see header).
+let g_td_rt_task_lock: u8[64] @align(8) = 0;
+let g_td_rt_sched_lock: u8[64] @align(8) = 0;
+let g_td_rt_tts_lock: u8[64] @align(8) = 0;
+let g_td_rt_timer_lock: u8[64] @align(8) = 0;
+let g_td_rt_ui_queue_lock: u8[64] @align(8) = 0;
+fn td_rt6_task_lock() : ptr { let m: ptr = g_td_rt_task_lock; return m; }
+fn td_rt6_sched_lock() : ptr { let m: ptr = g_td_rt_sched_lock; return m; }
+fn td_rt6_timer_lock() : ptr { let m: ptr = g_td_rt_timer_lock; return m; }
+fn td_rt6_ui_lock() : ptr { let m: ptr = g_td_rt_ui_queue_lock; return m; }
+// TTS lock contract for R7 (C g_td_tts_lock granularity).
+fn td_rt_tts_lock() : void {
+    let m: ptr = g_td_rt_tts_lock;
+    pthread_mutex_lock(m);
+}
+fn td_rt_tts_unlock() : void {
+    let m: ptr = g_td_rt_tts_lock;
+    pthread_mutex_unlock(m);
+}
+
+tls let g_td_rt_thread_home: i32 = 0;
+let g_td_rt_ui_thread: i64 = 0;
+let g_td_rt_ui_thread_set: i32 = 0;
+let g_td_rt_pool_rr: i32 = 0;
+let g_td_rt_dedicated_next_home: i32 = 0;
+let g_td_rt_dedicated_live: i32 = 0;
+
+// Frame prefix accessors (atomic, as in C).
+fn td_rt6_frame_set_i32(frame: ptr, off: i64, v: i32) : void {
+    atomic_store_i32(td_rt6_at(frame, off), v);
+}
+fn td_rt6_frame_set_ptr(frame: ptr, off: i64, v: ptr) : void {
+    atomic_store_i64(td_rt6_at(frame, off), i64(v));
+}
+fn td_rt6_frame_set_u8(frame: ptr, off: i64, v: i32) : void {
+    atomic_store_u8(td_rt6_at(frame, off), v);
+}
+fn td_rt6_frame_i64(frame: ptr, off: i64) : i64 {
+    return atomic_load_i64(td_rt6_at(frame, off));
+}
+
+// TdTask field offsets (104 bytes; see header).
+fn td_rt6_t_state(t: ptr) : i32 { return td_rt6_i32(t); }
+fn td_rt6_t_set_state(t: ptr, v: i32) : void { td_rt6_store_i32(t, v); }
+
+fn td_rt6_unlink_waiter_locked(awaited: ptr, waiter: ptr) : void {
+    if (awaited == ptr(0)) { return; }
+    if (waiter == ptr(0)) { return; }
+    let prev: ptr = ptr(0);
+    let node: ptr = load_ptr(td_rt6_at(awaited, 56));
+    while (node != ptr(0)) {
+        if (load_ptr(node) == waiter) {
+            let next: ptr = load_ptr(td_rt6_at(node, 8));
+            if (prev == ptr(0)) {
+                store_i64(td_rt6_at(awaited, 56), i64(next));
+            } else {
+                store_i64(td_rt6_at(prev, 8), i64(next));
+            }
+            free(node);
+            return;
+        }
+        prev = node;
+        node = load_ptr(td_rt6_at(node, 8));
+    }
+}
+
+fn td_rt6_take_waiters_locked(t: ptr) : ptr {
+    let list: ptr = load_ptr(td_rt6_at(t, 56));
+    store_i64(td_rt6_at(t, 56), 0);
+    let node: ptr = list;
+    while (node != ptr(0)) {
+        store_i64(td_rt6_at(load_ptr(node), 48), 0);
+        node = load_ptr(td_rt6_at(node, 8));
+    }
+    return list;
+}
+
+fn td_rt6_append_waiters(wake: ptr, list: ptr) : ptr {
+    if (list == ptr(0)) { return wake; }
+    if (wake == ptr(0)) { return list; }
+    let tail: ptr = wake;
+    while (load_ptr(td_rt6_at(tail, 8)) != ptr(0)) {
+        tail = load_ptr(td_rt6_at(tail, 8));
+    }
+    store_i64(td_rt6_at(tail, 8), i64(list));
+    return wake;
+}
+
+fn td_rt6_resume_list(list: ptr) : void {
+    let node: ptr = list;
+    while (node != ptr(0)) {
+        let next: ptr = load_ptr(td_rt6_at(node, 8));
+        let w: ptr = load_ptr(node);
+        free(node);
+        td_task_resume(w);
+        node = next;
+    }
+}
+
+fn td_rt6_run_entry(t: ptr) : void {
+    if (t == ptr(0)) { return; }
+    pthread_mutex_lock(td_rt6_task_lock());
+    if (td_rt6_t_state(t) != TD_PENDING) {
+        let frame: ptr = load_ptr(td_rt6_at(t, 24));
+        if (frame != ptr(0)) {
+            free(frame);
+            store_i64(td_rt6_at(t, 24), 0);
+        }
+        pthread_mutex_unlock(td_rt6_task_lock());
+        return;
+    }
+    let entry_ptr: ptr = load_ptr(td_rt6_at(t, 32));
+    let frame: ptr = load_ptr(td_rt6_at(t, 24));
+    td_rt6_store_i32(td_rt6_at(t, 96), 0);
+    pthread_mutex_unlock(td_rt6_task_lock());
+    if (entry_ptr == ptr(0)) { return; }
+    if (frame == ptr(0)) { return; }
+    let entry: fn(ptr) : void = entry_ptr;
+    entry(frame);
+    pthread_mutex_lock(td_rt6_task_lock());
+    if (td_rt6_t_state(t) != TD_PENDING) {
+        let f2: ptr = load_ptr(td_rt6_at(t, 24));
+        if (f2 != ptr(0)) {
+            free(f2);
+            store_i64(td_rt6_at(t, 24), 0);
+        }
+    } else {
+        td_rt6_store_i32(td_rt6_at(t, 96), 1);
+    }
+    pthread_mutex_unlock(td_rt6_task_lock());
+}
+
+// Pool size, sched lock held. _SC_NPROCESSORS_ONLN is 97 on bionic
+// and 84 on glibc (NDK bits/sysconf.h vs glibc bits/confname.h);
+// the liblog probe (R1) tells the two apart, as with the log route.
+let g_td_rt_pool_size: i32 = 0;
+fn td_rt6_pool_size_locked() : i32 {
+    if (g_td_rt_pool_size <= 0) {
+        let name: i32 = 84;
+        if (td_rt_log_print_fn() != ptr(0)) { name = 97; }
+        let n: i64 = sysconf(name);
+        if (n < 1) { n = 4; }
+        if (n > 64) { n = 64; }
+        g_td_rt_pool_size = i32(n);
+    }
+    return g_td_rt_pool_size;
+}
+
+fn td_rt6_current_home_locked() : i32 {
+    if (g_td_rt_thread_home != 0) { return g_td_rt_thread_home; }
+    let self: i64 = pthread_self();
+    if (g_td_rt_ui_thread_set != 0) {
+        if (pthread_equal(self, g_td_rt_ui_thread) != 0) { return 0; }
+    }
+    if (g_td_rt_ui_thread_set == 0) {
+        g_td_rt_ui_thread = self;
+        g_td_rt_ui_thread_set = 1;
+        return 0;
+    }
+    let pool_n: i32 = td_rt6_pool_size_locked();
+    let home: i32 = (g_td_rt_pool_rr % pool_n) + 1;
+    g_td_rt_pool_rr = g_td_rt_pool_rr + 1;
+    return home;
+}
+
+// Record-UI-thread contract for R5 carriers (C static
+// td_task_record_ui_thread, called from input/activity init).
+fn td_rt_task_record_ui_thread() : void {
+    pthread_mutex_lock(td_rt6_sched_lock());
+    if (g_td_rt_ui_thread_set == 0) {
+        g_td_rt_ui_thread = pthread_self();
+        g_td_rt_ui_thread_set = 1;
+    }
+    pthread_mutex_unlock(td_rt6_sched_lock());
+}
+
+fn td_rt6_task_new_impl(frame: ptr, entry: ptr, dedicated: i32) : ptr {
+    let t: ptr = td_alloc(104);
+    if (t == ptr(0)) { td_panic_alloc(0, 0); }
+    memset(t, 0, 104);
+    td_rt6_t_set_state(t, TD_PENDING);
+    store_i64(td_rt6_at(t, 32), i64(entry));
+    store_i64(td_rt6_at(t, 24), i64(frame));
+    if (dedicated != 0) {
+        pthread_mutex_lock(td_rt6_sched_lock());
+        let pool_n: i32 = td_rt6_pool_size_locked();
+        if (g_td_rt_dedicated_next_home <= pool_n) {
+            g_td_rt_dedicated_next_home = pool_n + 1;
+        }
+        td_rt6_store_i32(td_rt6_at(t, 40), g_td_rt_dedicated_next_home);
+        g_td_rt_dedicated_next_home = g_td_rt_dedicated_next_home + 1;
+        pthread_mutex_unlock(td_rt6_sched_lock());
+        td_rt6_store_i32(td_rt6_at(t, 44), 1);
+        let chan: ptr = td_alloc(120);
+        if (chan == ptr(0)) { td_panic_alloc(0, 0); }
+        memset(chan, 0, 120);
+        pthread_mutex_init(td_rt6_at(chan, 16), ptr(0));
+        pthread_cond_init(td_rt6_at(chan, 56), ptr(0));
+        store_i64(td_rt6_at(t, 64), i64(chan));
+    } else {
+        pthread_mutex_lock(td_rt6_sched_lock());
+        td_rt6_store_i32(td_rt6_at(t, 40), td_rt6_current_home_locked());
+        pthread_mutex_unlock(td_rt6_sched_lock());
+    }
+    if (frame != ptr(0)) {
+        td_rt6_frame_set_i32(frame, FR_STATE, 0);
+        td_rt6_frame_set_ptr(frame, FR_TASK, t);
+        td_rt6_frame_set_i32(frame, FR_ERR_CODE, 0);
+        td_rt6_frame_set_ptr(frame, FR_ERR_MSG, ptr(0));
+        td_rt6_frame_set_u8(frame, FR_CANCELLED, 0);
+        td_rt6_frame_set_i32(frame, FR_HOME, td_rt6_i32(td_rt6_at(t, 40)));
+    }
+    return t;
+}
+
+fn td_task_new(frame: ptr, entry: ptr) : ptr {
+    return td_rt6_task_new_impl(frame, entry, 0);
+}
+fn td_task_new_dedicated(frame: ptr, entry: ptr) : ptr {
+    return td_rt6_task_new_impl(frame, entry, 1);
+}
+
+// Terminal transition, task lock held; returns waiter list to resume
+// outside the lock.
+fn td_rt6_terminal_locked(t: ptr, state: i32, err_code: i32, err_msg: ptr) : ptr {
+    td_rt6_t_set_state(t, state);
+    td_rt6_store_i32(td_rt6_at(t, 4), err_code);
+    store_i64(td_rt6_at(t, 8), i64(err_msg));
+    if (td_rt6_i32(td_rt6_at(t, 88)) != 0) {
+        td_rt6_registry_remove_locked(load_i64(td_rt6_at(t, 80)));
+        td_rt6_store_i32(td_rt6_at(t, 88), 0);
+    }
+    if (td_rt6_i32(td_rt6_at(t, 92)) != 0) {
+        td_rt6_bridge_remove_task_locked(t);
+    }
+    let frame: ptr = load_ptr(td_rt6_at(t, 24));
+    if (frame != ptr(0)) {
+        if (state == TD_OK) {
+            store_i64(td_rt6_at(t, 16), td_rt6_frame_i64(frame, FR_RESULT));
+        } else {
+            store_i64(td_rt6_at(t, 16), 0);
+        }
+        td_rt6_frame_set_i32(frame, FR_STATE, 0 - 1);
+        if (state == TD_FAILED) {
+            td_rt6_frame_set_i32(frame, FR_ERR_CODE, err_code);
+            td_rt6_frame_set_ptr(frame, FR_ERR_MSG, err_msg);
+        }
+        free(frame);
+        store_i64(td_rt6_at(t, 24), 0);
+    }
+    let wake: ptr = td_rt6_take_waiters_locked(t);
+    let group_wake: ptr = td_rt6_group_on_terminal_locked(t);
+    wake = td_rt6_append_waiters(wake, group_wake);
+    return wake;
+}
+
+fn td_task_complete(task: ptr) : void {
+    if (task == ptr(0)) { return; }
+    pthread_mutex_lock(td_rt6_task_lock());
+    if (td_rt6_t_state(task) != TD_PENDING) {
+        pthread_mutex_unlock(td_rt6_task_lock());
+        return;
+    }
+    let wake: ptr = td_rt6_terminal_locked(task, TD_OK, 0, ptr(0));
+    pthread_mutex_unlock(td_rt6_task_lock());
+    td_rt6_resume_list(wake);
+}
+
+fn td_task_fail(task: ptr, code: i32, msg: ptr) : void {
+    if (task == ptr(0)) { return; }
+    pthread_mutex_lock(td_rt6_task_lock());
+    if (td_rt6_t_state(task) != TD_PENDING) {
+        pthread_mutex_unlock(td_rt6_task_lock());
+        return;
+    }
+    let wake: ptr = td_rt6_terminal_locked(task, TD_FAILED, code, msg);
+    pthread_mutex_unlock(td_rt6_task_lock());
+    td_rt6_resume_list(wake);
+}
+
+fn td_task_cancel(task: ptr) : i32 {
+    if (task == ptr(0)) { return 0; }
+    pthread_mutex_lock(td_rt6_task_lock());
+    if (td_rt6_t_state(task) != TD_PENDING) {
+        pthread_mutex_unlock(td_rt6_task_lock());
+        return 0;
+    }
+    td_rt6_t_set_state(task, TD_CANCELLED_STATE);
+    td_rt6_store_i32(td_rt6_at(task, 4), TD_TASK_CANCELLED);
+    store_i64(td_rt6_at(task, 8), 0);
+    store_i64(td_rt6_at(task, 16), 0);
+    if (td_rt6_i32(td_rt6_at(task, 88)) != 0) {
+        td_rt6_registry_remove_locked(load_i64(td_rt6_at(task, 80)));
+        td_rt6_store_i32(td_rt6_at(task, 88), 0);
+    }
+    if (td_rt6_i32(td_rt6_at(task, 92)) != 0) {
+        td_rt6_bridge_remove_task_locked(task);
+    }
+    let frame: ptr = load_ptr(td_rt6_at(task, 24));
+    if (frame != ptr(0)) {
+        td_rt6_frame_set_u8(frame, FR_CANCELLED, 1);
+        td_rt6_frame_set_i32(frame, FR_ERR_CODE, TD_TASK_CANCELLED);
+        td_rt6_frame_set_i32(frame, FR_STATE, 0 - 1);
+    }
+    let wake: ptr = td_rt6_take_waiters_locked(task);
+    let group_wake: ptr = td_rt6_group_on_terminal_locked(task);
+    wake = td_rt6_append_waiters(wake, group_wake);
+    let awaiting: ptr = load_ptr(td_rt6_at(task, 48));
+    if (awaiting != ptr(0)) {
+        td_rt6_unlink_waiter_locked(awaiting, task);
+        store_i64(td_rt6_at(task, 48), 0);
+    }
+    if (td_rt6_i32(td_rt6_at(task, 96)) != 0) {
+        let f2: ptr = load_ptr(td_rt6_at(task, 24));
+        if (f2 != ptr(0)) {
+            free(f2);
+            store_i64(td_rt6_at(task, 24), 0);
+            td_rt6_store_i32(td_rt6_at(task, 96), 0);
+        }
+    }
+    pthread_mutex_unlock(td_rt6_task_lock());
+    td_rt6_resume_list(wake);
+    return 1;
+}
+
+// Shared await registration (C td_await_register_impl). The caller
+// holds no lock; wake list handling for the propagation path is
+// inside. Returns result bits when awaited already succeeded.
+fn td_rt6_await_impl(awaited: ptr, waiter: ptr) : i64 {
+    if (awaited == ptr(0)) { return 0; }
+    if (waiter == ptr(0)) { return 0; }
+    if (awaited == waiter) {
+        td_log(1, "task await self: ignored");
+        return 0;
+    }
+    pthread_mutex_lock(td_rt6_task_lock());
+    if (td_rt6_t_state(waiter) != TD_PENDING) {
+        pthread_mutex_unlock(td_rt6_task_lock());
+        return 0;
+    }
+    let astate: i32 = td_rt6_t_state(awaited);
+    if (astate == TD_OK) {
+        let result: i64 = load_i64(td_rt6_at(awaited, 16));
+        pthread_mutex_unlock(td_rt6_task_lock());
+        return result;
+    }
+    if (astate == TD_FAILED) {
+        let wake: ptr = td_rt6_propagate_locked(awaited, waiter);
+        pthread_mutex_unlock(td_rt6_task_lock());
+        td_rt6_resume_list(wake);
+        return 0;
+    }
+    if (astate == TD_CANCELLED_STATE) {
+        let wake: ptr = td_rt6_propagate_locked(awaited, waiter);
+        pthread_mutex_unlock(td_rt6_task_lock());
+        td_rt6_resume_list(wake);
+        return 0;
+    }
+    td_rt6_register_waiter_locked(awaited, waiter);
+    pthread_mutex_unlock(td_rt6_task_lock());
+    return 0;
+}
+
+// Failure/cancel propagation into waiter, task lock held; returns
+// waiters of waiter to resume outside the lock.
+fn td_rt6_propagate_locked(awaited: ptr, waiter: ptr) : ptr {
+    let cancelled: i32 = 0;
+    if (td_rt6_t_state(awaited) == TD_CANCELLED_STATE) { cancelled = 1; }
+    let frame: ptr = load_ptr(td_rt6_at(waiter, 24));
+    if (frame != ptr(0)) {
+        if (cancelled != 0) {
+            td_rt6_frame_set_u8(frame, FR_CANCELLED, 1);
+            td_rt6_frame_set_i32(frame, FR_ERR_CODE, TD_TASK_CANCELLED);
+        } else {
+            td_rt6_frame_set_i32(frame, FR_ERR_CODE,
+                                 td_rt6_i32(td_rt6_at(awaited, 4)));
+            td_rt6_frame_set_ptr(frame, FR_ERR_MSG,
+                                 load_ptr(td_rt6_at(awaited, 8)));
+        }
+        td_rt6_frame_set_i32(frame, FR_STATE, 0 - 1);
+    }
+    if (cancelled != 0) {
+        td_rt6_t_set_state(waiter, TD_CANCELLED_STATE);
+        td_rt6_store_i32(td_rt6_at(waiter, 4), TD_TASK_CANCELLED);
+        store_i64(td_rt6_at(waiter, 8), 0);
+    } else {
+        td_rt6_t_set_state(waiter, TD_FAILED);
+        td_rt6_store_i32(td_rt6_at(waiter, 4),
+                         td_rt6_i32(td_rt6_at(awaited, 4)));
+        store_i64(td_rt6_at(waiter, 8), load_i64(td_rt6_at(awaited, 8)));
+    }
+    store_i64(td_rt6_at(waiter, 16), 0);
+    let wake: ptr = td_rt6_take_waiters_locked(waiter);
+    let group_wake: ptr = td_rt6_group_on_terminal_locked(waiter);
+    wake = td_rt6_append_waiters(wake, group_wake);
+    return wake;
+}
+
+fn td_rt6_register_waiter_locked(awaited: ptr, waiter: ptr) : void {
+    if (load_ptr(td_rt6_at(waiter, 48)) == awaited) { return; }
+    let old: ptr = load_ptr(td_rt6_at(waiter, 48));
+    if (old != ptr(0)) {
+        td_rt6_unlink_waiter_locked(old, waiter);
+        store_i64(td_rt6_at(waiter, 48), 0);
+    }
+    let node: ptr = td_alloc(16);
+    if (node == ptr(0)) { td_panic_alloc(0, 0); }
+    store_i64(node, i64(waiter));
+    store_i64(td_rt6_at(node, 8), load_i64(td_rt6_at(awaited, 56)));
+    store_i64(td_rt6_at(awaited, 56), i64(node));
+    store_i64(td_rt6_at(waiter, 48), i64(awaited));
+}
+
+fn td_task_await_register(awaited: ptr, waiter: ptr) : i64 {
+    return td_rt6_await_impl(awaited, waiter);
+}
+fn td_task_await_register_f32(awaited: ptr, waiter: ptr) : f32 {
+    return td_rt_bits_f32(td_rt6_await_impl(awaited, waiter));
+}
+fn td_task_await_register_f64(awaited: ptr, waiter: ptr) : f64 {
+    return td_rt_bits_f64(td_rt6_await_impl(awaited, waiter));
+}
+
+// Race-free suspend point for the generated state machine (new in
+// R6): under the task lock, either awaited is terminal (result bits
+// land in the waiter frame +0 slot, failure/cancel propagates, and
+// the caller continues inline: return 0) or the waiter is registered
+// and the frame state is set to next_state (caller spills locals and
+// returns: return 1). The C is_done+await_register pair has a race
+// window between the two calls; this helper closes it.
+fn td_rt_await_suspend(awaited: ptr, waiter: ptr, next_state: i32) : i32 {
+    if (awaited == ptr(0)) { return 0; }
+    if (waiter == ptr(0)) { return 0; }
+    if (awaited == waiter) {
+        td_log(1, "task await self: ignored");
+        return 0;
+    }
+    pthread_mutex_lock(td_rt6_task_lock());
+    if (td_rt6_t_state(waiter) != TD_PENDING) {
+        pthread_mutex_unlock(td_rt6_task_lock());
+        return 0;
+    }
+    let astate: i32 = td_rt6_t_state(awaited);
+    if (astate == TD_OK) {
+        let frame: ptr = load_ptr(td_rt6_at(waiter, 24));
+        if (frame != ptr(0)) {
+            store_i64(td_rt6_at(frame, FR_AWAIT_RESULT),
+                      load_i64(td_rt6_at(awaited, 16)));
+        }
+        pthread_mutex_unlock(td_rt6_task_lock());
+        return 0;
+    }
+    if (astate != TD_PENDING) {
+        let wake: ptr = td_rt6_propagate_locked(awaited, waiter);
+        pthread_mutex_unlock(td_rt6_task_lock());
+        td_rt6_resume_list(wake);
+        return 0;
+    }
+    td_rt6_register_waiter_locked(awaited, waiter);
+    let frame: ptr = load_ptr(td_rt6_at(waiter, 24));
+    if (frame != ptr(0)) {
+        td_rt6_frame_set_i32(frame, FR_STATE, next_state);
+    }
+    pthread_mutex_unlock(td_rt6_task_lock());
+    return 1;
+}
+
+fn td_task_resume(task: ptr) : void {
+    if (task == ptr(0)) { return; }
+    pthread_mutex_lock(td_rt6_task_lock());
+    if (td_rt6_t_state(task) != TD_PENDING) {
+        pthread_mutex_unlock(td_rt6_task_lock());
+        return;
+    }
+    let home: i32 = td_rt6_i32(td_rt6_at(task, 40));
+    pthread_mutex_unlock(td_rt6_task_lock());
+    if (home == 0) {
+        td_rt6_ui_enqueue(task);
+        return;
+    }
+    let pool_n: i32 = td_task_pool_size();
+    if (home >= 1) {
+        if (home <= pool_n) {
+            td_rt6_pool_enqueue(task, home);
+            return;
+        }
+    }
+    td_rt6_dedicated_enqueue(task);
+}
+
+fn td_task_finish(task: ptr) : void {
+    if (task == ptr(0)) { return; }
+    pthread_mutex_lock(td_rt6_task_lock());
+    if (td_rt6_t_state(task) != TD_PENDING) {
+        let frame: ptr = load_ptr(td_rt6_at(task, 24));
+        if (frame != ptr(0)) {
+            free(frame);
+            store_i64(td_rt6_at(task, 24), 0);
+        }
+    } else {
+        td_rt6_store_i32(td_rt6_at(task, 96), 1);
+    }
+    pthread_mutex_unlock(td_rt6_task_lock());
+}
+
+fn td_task_is_done(task: ptr) : i32 {
+    if (task == ptr(0)) { return 1; }
+    pthread_mutex_lock(td_rt6_task_lock());
+    let done: i32 = 0;
+    if (td_rt6_t_state(task) != TD_PENDING) { done = 1; }
+    pthread_mutex_unlock(td_rt6_task_lock());
+    return done;
+}
+fn td_task_home_sched(task: ptr) : i32 {
+    if (task == ptr(0)) { return 0 - 1; }
+    pthread_mutex_lock(td_rt6_task_lock());
+    let home: i32 = td_rt6_i32(td_rt6_at(task, 40));
+    pthread_mutex_unlock(td_rt6_task_lock());
+    return home;
+}
+fn td_task_state(task: ptr) : i32 {
+    if (task == ptr(0)) { return 0 - 1; }
+    pthread_mutex_lock(td_rt6_task_lock());
+    let state: i32 = td_rt6_t_state(task);
+    pthread_mutex_unlock(td_rt6_task_lock());
+    return state;
+}
+fn td_task_error_code(task: ptr) : i32 {
+    if (task == ptr(0)) { return 0; }
+    pthread_mutex_lock(td_rt6_task_lock());
+    let code: i32 = td_rt6_i32(td_rt6_at(task, 4));
+    pthread_mutex_unlock(td_rt6_task_lock());
+    return code;
+}
+fn td_task_error_message(task: ptr) : ptr {
+    if (task == ptr(0)) { return ptr(0); }
+    pthread_mutex_lock(td_rt6_task_lock());
+    let msg: ptr = load_ptr(td_rt6_at(task, 8));
+    pthread_mutex_unlock(td_rt6_task_lock());
+    return msg;
+}
+
+// Registry: 32 entries x 24 bytes (handle, task, in_use i32).
+let g_td_rt_registry: i64[96] = 0;
+fn td_rt6_registry_entry(i: i32) : ptr {
+    return ptr(i64(ptr(&g_td_rt_registry[0])) + i64(i) * 24);
+}
+fn td_rt6_registry_remove_locked(handle: i64) : void {
+    let i: i32 = 0;
+    while (i < TD_REGISTRY_MAX) {
+        let e: ptr = td_rt6_registry_entry(i);
+        if (td_rt6_i32(td_rt6_at(e, 16)) != 0) {
+            if (load_i64(e) == handle) {
+                td_rt6_store_i32(td_rt6_at(e, 16), 0);
+                store_i64(td_rt6_at(e, 8), 0);
+                return;
+            }
+        }
+        i = i + 1;
+    }
+}
+fn td_rt6_registry_lookup_locked(handle: i64) : ptr {
+    let i: i32 = 0;
+    while (i < TD_REGISTRY_MAX) {
+        let e: ptr = td_rt6_registry_entry(i);
+        if (td_rt6_i32(td_rt6_at(e, 16)) != 0) {
+            if (load_i64(e) == handle) {
+                return load_ptr(td_rt6_at(e, 8));
+            }
+        }
+        i = i + 1;
+    }
+    return ptr(0);
+}
+fn td_task_registry_register(handle: i64, task: ptr) : i32 {
+    if (task == ptr(0)) { return 0; }
+    pthread_mutex_lock(td_rt6_task_lock());
+    if (td_rt6_registry_lookup_locked(handle) != ptr(0)) {
+        let buf: u8[512] = 0;
+        let pos: i32 = td_log_buf_str(ptr(&buf[0]), 0,
+                                      "task registry: duplicate handle ");
+        // %lld of the handle, via the i64 log path of td_log_buf_int
+        // is i32-only; handles in range of the tests fit, and the
+        // full-width form is assembled digit by digit here.
+        pos = td_rt6_log_buf_i64(ptr(&buf[0]), pos, handle);
+        pos = td_log_buf_str(ptr(&buf[0]), pos, ", rejected");
+        td_log_buf_flush(1, ptr(&buf[0]));
+        pthread_mutex_unlock(td_rt6_task_lock());
+        return 0;
+    }
+    let i: i32 = 0;
+    while (i < TD_REGISTRY_MAX) {
+        let e: ptr = td_rt6_registry_entry(i);
+        if (td_rt6_i32(td_rt6_at(e, 16)) == 0) {
+            td_rt6_store_i32(td_rt6_at(e, 16), 1);
+            store_i64(e, handle);
+            store_i64(td_rt6_at(e, 8), i64(task));
+            store_i64(td_rt6_at(task, 80), handle);
+            td_rt6_store_i32(td_rt6_at(task, 88), 1);
+            pthread_mutex_unlock(td_rt6_task_lock());
+            return 1;
+        }
+        i = i + 1;
+    }
+    td_rt6_log_int(1, "task registry full (", TD_REGISTRY_MAX, " entries)");
+    pthread_mutex_unlock(td_rt6_task_lock());
+    return 0;
+}
+fn td_rt6_log_buf_i64(buf: ptr, pos: i32, v: i64) : i32 {
+    if (v >= 0 - 2147483648) {
+        if (v <= 2147483647) {
+            return td_log_buf_int(buf, pos, i32(v));
+        }
+    }
+    let tmp: u8[24] = 0;
+    let n: i32 = 0;
+    let neg: i32 = 0;
+    let x: i64 = v;
+    if (x < 0) { neg = 1; x = 0 - x; }
+    while (x > 0) {
+        store_u8(ptr(i64(&tmp[0]) + i64(n)), i32(48 + (x % 10)));
+        n = n + 1;
+        x = x / 10;
+    }
+    if (neg != 0) {
+        if (pos < 511) {
+            store_u8(ptr(i64(buf) + i64(pos)), 45);
+            pos = pos + 1;
+        }
+    }
+    let i: i32 = n - 1;
+    while (i >= 0) {
+        if (pos < 511) {
+            store_u8(ptr(i64(buf) + i64(pos)),
+                     load_u8(ptr(i64(&tmp[0]) + i64(i))));
+            pos = pos + 1;
+        }
+        i = i - 1;
+    }
+    store_u8(ptr(i64(buf) + i64(pos)), 0);
+    return pos;
+}
+fn td_task_registry_lookup(handle: i64) : ptr {
+    pthread_mutex_lock(td_rt6_task_lock());
+    let out: ptr = td_rt6_registry_lookup_locked(handle);
+    pthread_mutex_unlock(td_rt6_task_lock());
+    return out;
+}
+fn td_task_registry_remove(handle: i64) : void {
+    pthread_mutex_lock(td_rt6_task_lock());
+    td_rt6_registry_remove_locked(handle);
+    pthread_mutex_unlock(td_rt6_task_lock());
+}
+fn td_task_new_platform() : ptr {
+    return td_task_new(ptr(0), ptr(0));
+}
+fn td_task_complete_with_result(task: ptr, result_bits: i64) : void {
+    if (task == ptr(0)) { return; }
+    pthread_mutex_lock(td_rt6_task_lock());
+    if (td_rt6_t_state(task) == TD_PENDING) {
+        if (load_ptr(td_rt6_at(task, 24)) == ptr(0)) {
+            store_i64(td_rt6_at(task, 16), result_bits);
+        }
+    }
+    pthread_mutex_unlock(td_rt6_task_lock());
+    td_task_complete(task);
+}
+fn td_task_on_ui_thread() : i32 {
+    pthread_mutex_lock(td_rt6_sched_lock());
+    let on_ui: i32 = 0;
+    if (g_td_rt_ui_thread_set != 0) {
+        if (pthread_equal(pthread_self(), g_td_rt_ui_thread) != 0) {
+            on_ui = 1;
+        }
+    }
+    pthread_mutex_unlock(td_rt6_sched_lock());
+    return on_ui;
+}
+
+// Bridge table: 32 entries x 64 bytes (handle +0, event_no +8,
+// filter +16, filter_int +24, task +32, result_kind +40,
+// success_event +44, alt_success_event +48, fail_event +52,
+// in_use +56).
+let g_td_rt_bridge: i64[256] = 0;
+fn td_rt6_bridge_entry(i: i32) : ptr {
+    return ptr(i64(ptr(&g_td_rt_bridge[0])) + i64(i) * 64);
+}
+fn td_rt6_bridge_filter_matches(stored: ptr, query: ptr) : i32 {
+    if (stored == ptr(0)) {
+        if (query == ptr(0)) { return 1; }
+        return 0;
+    }
+    if (query == ptr(0)) { return 0; }
+    if (load_ptr(td_rt6_at(stored, 16)) == ptr(0)) { return 0; }
+    if (load_i64(td_rt6_at(stored, 8)) <= 0) { return 0; }
+    if (load_ptr(td_rt6_at(query, 16)) == ptr(0)) { return 0; }
+    if (load_i64(td_rt6_at(query, 8)) <= 0) { return 0; }
+    return td_string_eq(stored, query);
+}
+fn td_rt6_bridge_find_locked(handle: ptr, event_no: i32, filter: ptr) : ptr {
+    let i: i32 = 0;
+    while (i < TD_BRIDGE_MAX) {
+        let e: ptr = td_rt6_bridge_entry(i);
+        if (td_rt6_i32(td_rt6_at(e, 56)) != 0) {
+            if (load_ptr(e) == handle) {
+                if (td_rt6_i32(td_rt6_at(e, 8)) == event_no) {
+                    if (td_rt6_bridge_filter_matches(
+                            load_ptr(td_rt6_at(e, 16)), filter) != 0) {
+                        return e;
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return ptr(0);
+}
+fn td_rt6_bridge_remove_task_locked(t: ptr) : void {
+    if (t == ptr(0)) { return; }
+    let i: i32 = 0;
+    while (i < TD_BRIDGE_MAX) {
+        let e: ptr = td_rt6_bridge_entry(i);
+        if (td_rt6_i32(td_rt6_at(e, 56)) != 0) {
+            if (load_ptr(td_rt6_at(e, 32)) == t) {
+                td_rt6_store_i32(td_rt6_at(e, 56), 0);
+                store_i64(e, 0);
+                store_i64(td_rt6_at(e, 16), 0);
+                store_i64(td_rt6_at(e, 32), 0);
+            }
+        }
+        i = i + 1;
+    }
+    td_rt6_store_i32(td_rt6_at(t, 92), 0);
+}
+fn td_bridge_register(handle: ptr, event_no: i32, filter: ptr, task: ptr,
+                      result_kind: i32, fail_event_no: i32,
+                      filter_int: i32, alt_success_event: i32) : i32 {
+    if (task == ptr(0)) { return 0; }
+    pthread_mutex_lock(td_rt6_task_lock());
+    let i: i32 = 0;
+    while (i < TD_BRIDGE_MAX) {
+        let e: ptr = td_rt6_bridge_entry(i);
+        if (td_rt6_i32(td_rt6_at(e, 56)) == 0) {
+            td_rt6_store_i32(td_rt6_at(e, 56), 1);
+            store_i64(e, i64(handle));
+            td_rt6_store_i32(td_rt6_at(e, 8), event_no);
+            store_i64(td_rt6_at(e, 16), i64(filter));
+            td_rt6_store_i32(td_rt6_at(e, 24), filter_int);
+            store_i64(td_rt6_at(e, 32), i64(task));
+            td_rt6_store_i32(td_rt6_at(e, 40), result_kind);
+            td_rt6_store_i32(td_rt6_at(e, 44), event_no);
+            td_rt6_store_i32(td_rt6_at(e, 48), alt_success_event);
+            td_rt6_store_i32(td_rt6_at(e, 52), fail_event_no);
+            td_rt6_store_i32(td_rt6_at(task, 92), 1);
+            pthread_mutex_unlock(td_rt6_task_lock());
+            return 1;
+        }
+        i = i + 1;
+    }
+    td_rt6_log_int(1, "bridge table full (", TD_BRIDGE_MAX, " entries)");
+    pthread_mutex_unlock(td_rt6_task_lock());
+    return 0;
+}
+fn td_bridge_lookup(handle: ptr, event_no: i32, filter: ptr) : ptr {
+    pthread_mutex_lock(td_rt6_task_lock());
+    let e: ptr = td_rt6_bridge_find_locked(handle, event_no, filter);
+    let out: ptr = ptr(0);
+    if (e != ptr(0)) { out = load_ptr(td_rt6_at(e, 32)); }
+    pthread_mutex_unlock(td_rt6_task_lock());
+    return out;
+}
+fn td_bridge_remove_task(task: ptr) : void {
+    pthread_mutex_lock(td_rt6_task_lock());
+    td_rt6_bridge_remove_task_locked(task);
+    pthread_mutex_unlock(td_rt6_task_lock());
+}
+// Destroy-path contract for R5 (C static td_bridge_fail_handle).
+fn td_rt_bridge_fail_handle(handle: ptr) : void {
+    if (handle == ptr(0)) { return; }
+    let tasks: ptr[32] = 0;
+    let n: i32 = 0;
+    pthread_mutex_lock(td_rt6_task_lock());
+    let i: i32 = 0;
+    while (i < TD_BRIDGE_MAX) {
+        let e: ptr = td_rt6_bridge_entry(i);
+        if (td_rt6_i32(td_rt6_at(e, 56)) != 0) {
+            if (load_ptr(e) == handle) {
+                let t: ptr = load_ptr(td_rt6_at(e, 32));
+                td_rt6_store_i32(td_rt6_at(e, 56), 0);
+                store_i64(e, 0);
+                store_i64(td_rt6_at(e, 16), 0);
+                store_i64(td_rt6_at(e, 32), 0);
+                if (t != ptr(0)) {
+                    let seen: i32 = 0;
+                    let j: i32 = 0;
+                    while (j < n) {
+                        if (tasks[j] == t) { seen = 1; }
+                        j = j + 1;
+                    }
+                    if (seen == 0) {
+                        tasks[n] = t;
+                        n = n + 1;
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    let j: i32 = 0;
+    while (j < n) {
+        let t: ptr = tasks[j];
+        let still: i32 = 0;
+        let i2: i32 = 0;
+        while (i2 < TD_BRIDGE_MAX) {
+            let e: ptr = td_rt6_bridge_entry(i2);
+            if (td_rt6_i32(td_rt6_at(e, 56)) != 0) {
+                if (load_ptr(td_rt6_at(e, 32)) == t) { still = 1; }
+            }
+            i2 = i2 + 1;
+        }
+        if (still == 0) { td_rt6_store_i32(td_rt6_at(t, 92), 0); }
+        j = j + 1;
+    }
+    pthread_mutex_unlock(td_rt6_task_lock());
+    if (n > 0) {
+        td_rt6_log_int(0, "bridge waiters failed on destroy: count=", n,
+                       " code=1");
+    }
+    let k: i32 = 0;
+    while (k < n) {
+        td_task_fail(tasks[k], 1, ptr(0));
+        k = k + 1;
+    }
+}
+fn td_test_reset_bridge() : void {
+    pthread_mutex_lock(td_rt6_task_lock());
+    let i: i32 = 0;
+    while (i < TD_BRIDGE_MAX) {
+        let e: ptr = td_rt6_bridge_entry(i);
+        if (td_rt6_i32(td_rt6_at(e, 56)) != 0) {
+            let t: ptr = load_ptr(td_rt6_at(e, 32));
+            td_rt6_store_i32(td_rt6_at(e, 56), 0);
+            store_i64(e, 0);
+            store_i64(td_rt6_at(e, 16), 0);
+            store_i64(td_rt6_at(e, 32), 0);
+            if (t != ptr(0)) { td_rt6_store_i32(td_rt6_at(t, 92), 0); }
+        }
+        i = i + 1;
+    }
+    pthread_mutex_unlock(td_rt6_task_lock());
+}
+fn td_rt6_bridge_remove_index_locked(idx: i32, task: ptr) : void {
+    if (task == ptr(0)) { return; }
+    if (idx < 0) { return; }
+    if (idx >= TD_BRIDGE_MAX) { return; }
+    let e: ptr = td_rt6_bridge_entry(idx);
+    if (td_rt6_i32(td_rt6_at(e, 56)) == 0) { return; }
+    if (load_ptr(td_rt6_at(e, 32)) != task) { return; }
+    td_rt6_store_i32(td_rt6_at(e, 56), 0);
+    store_i64(e, 0);
+    store_i64(td_rt6_at(e, 16), 0);
+    store_i64(td_rt6_at(e, 32), 0);
+    let i: i32 = 0;
+    while (i < TD_BRIDGE_MAX) {
+        let e2: ptr = td_rt6_bridge_entry(i);
+        if (td_rt6_i32(td_rt6_at(e2, 56)) != 0) {
+            if (load_ptr(td_rt6_at(e2, 32)) == task) { return; }
+        }
+        i = i + 1;
+    }
+    td_rt6_store_i32(td_rt6_at(task, 92), 0);
+}
+
+fn td_bridge_complete(handle: ptr, event_no: i32, args: ptr) : i32 {
+    if (handle == ptr(0)) { return 0; }
+    let slots: i64[7] = 0;
+    let n: i64 = 0;
+    if (args != ptr(0)) {
+        n = load_i64(td_rt6_at(args, 8));
+        if (n < 0) { n = 0; }
+        if (n > 7) { n = 7; }
+        let i: i64 = 0;
+        while (i < n) {
+            slots[i] = load_i64(td_rt6_at(args, 16 + i * 8));
+            i = i + 1;
+        }
+    }
+    let query: ptr = ptr(0);
+    if (event_no == TD_EVENT_BROADCAST) {
+        if (n >= 1) { query = ptr(slots[0]); }
+    }
+    // Snapshot: task, result_kind, table_index, is_fail, is_alt.
+    let snap_task: ptr[32] = 0;
+    let snap_kind: i32[32] = 0;
+    let snap_idx: i32[32] = 0;
+    let snap_fail: i32[32] = 0;
+    let snap_alt: i32[32] = 0;
+    let snap_count: i32 = 0;
+    pthread_mutex_lock(td_rt6_task_lock());
+    let i: i32 = 0;
+    while (i < TD_BRIDGE_MAX) {
+        let e: ptr = td_rt6_bridge_entry(i);
+        let take: i32 = 0;
+        let is_fail: i32 = 0;
+        let is_alt: i32 = 0;
+        if (td_rt6_i32(td_rt6_at(e, 56)) != 0) {
+            if (load_ptr(e) == handle) {
+                if (td_rt6_i32(td_rt6_at(e, 44)) == event_no) {
+                    take = 1;
+                } else {
+                    let alt: i32 = td_rt6_i32(td_rt6_at(e, 48));
+                    let fail_ev: i32 = td_rt6_i32(td_rt6_at(e, 52));
+                    if (alt != 0) {
+                        if (alt == event_no) {
+                            take = 1;
+                            is_alt = 1;
+                        }
+                    }
+                    if (take == 0) {
+                        if (fail_ev != 0) {
+                            if (fail_ev == event_no) {
+                                take = 1;
+                                is_fail = 1;
+                            }
+                        }
+                    }
+                }
+                if (take != 0) {
+                    if (is_fail == 0) {
+                        if (is_alt == 0) {
+                            let ev: i32 = td_rt6_i32(td_rt6_at(e, 8));
+                            if (ev == TD_EVENT_ACTIVITY_RESULT) {
+                                if (n < 1) { take = 0; }
+                                if (slots[0] != i64(td_rt6_i32(td_rt6_at(e, 24)))) {
+                                    take = 0;
+                                }
+                            } else {
+                                if (ev == TD_EVENT_PAGE_PROGRESS) {
+                                    if (n < 2) { take = 0; }
+                                    if (slots[1] < i64(td_rt6_i32(td_rt6_at(e, 24)))) {
+                                        take = 0;
+                                    }
+                                } else {
+                                    if (td_rt6_bridge_filter_matches(
+                                            load_ptr(td_rt6_at(e, 16)),
+                                            query) == 0) {
+                                        take = 0;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (take != 0) {
+            snap_task[snap_count] = load_ptr(td_rt6_at(e, 32));
+            snap_kind[snap_count] = td_rt6_i32(td_rt6_at(e, 40));
+            snap_idx[snap_count] = i;
+            snap_fail[snap_count] = is_fail;
+            snap_alt[snap_count] = is_alt;
+            snap_count = snap_count + 1;
+        }
+        i = i + 1;
+    }
+    pthread_mutex_unlock(td_rt6_task_lock());
+    let completed: i32 = 0;
+    let s: i32 = 0;
+    while (s < snap_count) {
+        let t: ptr = snap_task[s];
+        if (t != ptr(0)) {
+            if (td_task_state(t) != TD_PENDING) {
+                pthread_mutex_lock(td_rt6_task_lock());
+                td_rt6_bridge_remove_index_locked(snap_idx[s], t);
+                pthread_mutex_unlock(td_rt6_task_lock());
+            } else {
+                if (snap_fail[s] != 0) {
+                    td_task_fail(t, i32(slots[1]), ptr(slots[2]));
+                    pthread_mutex_lock(td_rt6_task_lock());
+                    td_rt6_bridge_remove_index_locked(snap_idx[s], t);
+                    pthread_mutex_unlock(td_rt6_task_lock());
+                    if (td_task_state(t) == TD_FAILED) {
+                        completed = completed + 1;
+                    }
+                } else {
+                    let result_bits: i64 = 0;
+                    let kind: i32 = snap_kind[s];
+                    if (kind == 1) {
+                        result_bits = td_bridge_result_key(slots[0]);
+                    }
+                    if (kind == 2) {
+                        result_bits = i64(td_bridge_result_touch(slots[0],
+                                                                 slots[1]));
+                    }
+                    if (kind == 3) {
+                        result_bits = i64(td_bridge_result_broadcast(
+                            ptr(slots[0]), ptr(slots[1])));
+                    }
+                    if (kind == 4) {
+                        result_bits = td_bridge_result_page(ptr(slots[0]));
+                    }
+                    if (kind == 5) {
+                        result_bits = i64(td_bridge_result_activity_result(
+                            i32(slots[0]), i32(slots[1]), ptr(slots[2]),
+                            ptr(slots[3])));
+                    }
+                    if (kind == 6) {
+                        result_bits = i64(td_bridge_result_overlay_touch(
+                            i32(slots[0]), i32(slots[1]), i32(slots[2])));
+                    }
+                    if (kind == 7) {
+                        let progress: i32 = i32(slots[1]);
+                        if (snap_alt[s] != 0) { progress = 100; }
+                        result_bits = i64(td_bridge_result_progress(
+                            ptr(slots[0]), progress));
+                    }
+                    td_task_complete_with_result(t, result_bits);
+                    pthread_mutex_lock(td_rt6_task_lock());
+                    td_rt6_bridge_remove_index_locked(snap_idx[s], t);
+                    pthread_mutex_unlock(td_rt6_task_lock());
+                    if (td_task_state(t) == TD_OK) {
+                        completed = completed + 1;
+                    }
+                }
+            }
+        }
+        s = s + 1;
+    }
+    return completed;
+}
+
+// Timer: 32 entries x 32 bytes (in_use +0, kind +4 [C padding;
+// 0 = bridge timeout-fail, 1 = R6 delay-complete], task +8,
+// deadline sec +16, nsec +24; CLOCK_MONOTONIC absolute).
+let g_td_rt_timer_entries: i64[128] = 0;
+let g_td_rt_timer_cond: u8[64] @align(8) = 0;
+let g_td_rt_timer_cond_ready: i32 = 0;
+let g_td_rt_timer_started: i32 = 0;
+fn td_rt6_timer_entry(i: i32) : ptr {
+    return ptr(i64(ptr(&g_td_rt_timer_entries[0])) + i64(i) * 32);
+}
+fn td_rt6_timer_cond() : ptr { let c: ptr = g_td_rt_timer_cond; return c; }
+fn td_rt6_timespec_cmp(a_sec: i64, a_nsec: i64, b_sec: i64, b_nsec: i64) : i32 {
+    if (a_sec != b_sec) {
+        if (a_sec < b_sec) { return 0 - 1; }
+        return 1;
+    }
+    if (a_nsec != b_nsec) {
+        if (a_nsec < b_nsec) { return 0 - 1; }
+        return 1;
+    }
+    return 0;
+}
+fn td_rt6_timer_thread(arg: ptr) : ptr {
+    while (1 == 1) {
+        pthread_mutex_lock(td_rt6_timer_lock());
+        let now: i64[2] = 0;
+        clock_gettime(1, ptr(&now[0]));
+        let expired: ptr[32] = 0;
+        let expired_kind: i32[32] = 0;
+        let n_expired: i32 = 0;
+        let i: i32 = 0;
+        while (i < TD_BRIDGE_MAX) {
+            let e: ptr = td_rt6_timer_entry(i);
+            if (td_rt6_i32(e) != 0) {
+                if (td_rt6_timespec_cmp(load_i64(td_rt6_at(e, 16)),
+                                        load_i64(td_rt6_at(e, 24)),
+                                        now[0], now[1]) <= 0) {
+                    expired[n_expired] = load_ptr(td_rt6_at(e, 8));
+                    expired_kind[n_expired] = td_rt6_i32(td_rt6_at(e, 4));
+                    n_expired = n_expired + 1;
+                    td_rt6_store_i32(e, 0);
+                    store_i64(td_rt6_at(e, 8), 0);
+                }
+            }
+            i = i + 1;
+        }
+        if (n_expired > 0) {
+            pthread_mutex_unlock(td_rt6_timer_lock());
+            let j: i32 = 0;
+            while (j < n_expired) {
+                if (td_task_state(expired[j]) == TD_PENDING) {
+                    if (expired_kind[j] == 1) {
+                        td_task_complete_with_result(expired[j], 0);
+                    } else {
+                        td_task_fail(expired[j], TD_TASK_TIMEOUT, ptr(0));
+                    }
+                }
+                j = j + 1;
+            }
+        } else {
+            let have_earliest: i32 = 0;
+            let e_sec: i64 = 0;
+            let e_nsec: i64 = 0;
+            let i2: i32 = 0;
+            while (i2 < TD_BRIDGE_MAX) {
+                let e: ptr = td_rt6_timer_entry(i2);
+                if (td_rt6_i32(e) != 0) {
+                    if (have_earliest == 0) {
+                        have_earliest = 1;
+                        e_sec = load_i64(td_rt6_at(e, 16));
+                        e_nsec = load_i64(td_rt6_at(e, 24));
+                    } else {
+                        if (td_rt6_timespec_cmp(load_i64(td_rt6_at(e, 16)),
+                                                load_i64(td_rt6_at(e, 24)),
+                                                e_sec, e_nsec) < 0) {
+                            e_sec = load_i64(td_rt6_at(e, 16));
+                            e_nsec = load_i64(td_rt6_at(e, 24));
+                        }
+                    }
+                }
+                i2 = i2 + 1;
+            }
+            if (have_earliest == 0) {
+                pthread_cond_wait(td_rt6_timer_cond(), td_rt6_timer_lock());
+            } else {
+                let deadline: i64[2] = 0;
+                deadline[0] = e_sec;
+                deadline[1] = e_nsec;
+                pthread_cond_timedwait(td_rt6_timer_cond(),
+                                       td_rt6_timer_lock(),
+                                       ptr(&deadline[0]));
+            }
+            pthread_mutex_unlock(td_rt6_timer_lock());
+        }
+    }
+    return ptr(0);
+}
+fn td_rt6_timer_ensure_locked() : void {
+    if (g_td_rt_timer_started != 0) { return; }
+    if (g_td_rt_timer_cond_ready == 0) {
+        let attr: u8[64] = 0;
+        pthread_condattr_init(ptr(&attr[0]));
+        pthread_condattr_setclock(ptr(&attr[0]), 1);
+        pthread_cond_init(td_rt6_timer_cond(), ptr(&attr[0]));
+        pthread_condattr_destroy(ptr(&attr[0]));
+        g_td_rt_timer_cond_ready = 1;
+    }
+    let th: i64[1] = 0;
+    if (pthread_create(ptr(&th[0]), ptr(0), td_rt6_timer_thread,
+                       ptr(0)) == 0) {
+        pthread_detach(th[0]);
+        g_td_rt_timer_started = 1;
+    } else {
+        td_log(1, "timer thread create failed, timeout disabled");
+    }
+}
+fn td_rt6_timer_register_kind(task: ptr, deadline_ms: i32, kind: i32) : i32 {
+    if (task == ptr(0)) { return 0; }
+    if (deadline_ms <= 0) { return 0; }
+    let deadline: i64[2] = 0;
+    clock_gettime(1, ptr(&deadline[0]));
+    deadline[0] = deadline[0] + i64(deadline_ms / 1000);
+    deadline[1] = deadline[1] + i64(deadline_ms % 1000) * 1000000;
+    if (deadline[1] >= 1000000000) {
+        deadline[0] = deadline[0] + 1;
+        deadline[1] = deadline[1] - 1000000000;
+    }
+    pthread_mutex_lock(td_rt6_timer_lock());
+    td_rt6_timer_ensure_locked();
+    let i: i32 = 0;
+    while (i < TD_BRIDGE_MAX) {
+        let e: ptr = td_rt6_timer_entry(i);
+        if (td_rt6_i32(e) == 0) {
+            td_rt6_store_i32(e, 1);
+            td_rt6_store_i32(td_rt6_at(e, 4), kind);
+            store_i64(td_rt6_at(e, 8), i64(task));
+            store_i64(td_rt6_at(e, 16), deadline[0]);
+            store_i64(td_rt6_at(e, 24), deadline[1]);
+            pthread_cond_signal(td_rt6_timer_cond());
+            pthread_mutex_unlock(td_rt6_timer_lock());
+            return 1;
+        }
+        i = i + 1;
+    }
+    pthread_mutex_unlock(td_rt6_timer_lock());
+    td_log(1, "timer table full, timeout not armed");
+    return 0;
+}
+// Bridge timeout registration contract for R7 (C static
+// td_timer_register).
+fn td_rt_timer_register(task: ptr, deadline_ms: i32) : void {
+    td_rt6_timer_register_kind(task, deadline_ms, 0);
+}
+// R6 delay leaf (new; see header): platform task completed by the
+// timer after deadline_ms. deadline_ms <= 0 completes immediately
+// (no timer entry), so a zero delay never hangs.
+fn td_task_delay_ms(deadline_ms: i32) : ptr {
+    let task: ptr = td_task_new_platform();
+    if (task == ptr(0)) { return ptr(0); }
+    if (deadline_ms <= 0) {
+        td_task_complete_with_result(task, 0);
+        return task;
+    }
+    if (td_rt6_timer_register_kind(task, deadline_ms, 1) == 0) {
+        td_task_fail(task, 1, ptr(0));
+    }
+    return task;
+}
+fn td_test_timer_started() : i32 { return g_td_rt_timer_started; }
+fn td_test_reset_timer() : void {
+    pthread_mutex_lock(td_rt6_timer_lock());
+    let i: i32 = 0;
+    while (i < TD_BRIDGE_MAX) {
+        let e: ptr = td_rt6_timer_entry(i);
+        td_rt6_store_i32(e, 0);
+        store_i64(td_rt6_at(e, 8), 0);
+        i = i + 1;
+    }
+    pthread_mutex_unlock(td_rt6_timer_lock());
+}
+
+// Task groups: registry node 80 bytes (tie_obj +0, members +8,
+// member_count +16, member_cap +24, first_outcome +32,
+// first_err_code +36, first_err_msg +40, waiters +48,
+// waiter_count +56, waiter_cap +64, next +72).
+let g_td_rt_task_groups: ptr = ptr(0);
+fn td_rt6_group_push(g: ptr, arr_off: i64, count_off: i64, cap_off: i64,
+                     t: ptr) : void {
+    let count: i64 = load_i64(td_rt6_at(g, count_off));
+    let cap: i64 = load_i64(td_rt6_at(g, cap_off));
+    if (count == cap) {
+        let ncap: i64 = 4;
+        if (cap != 0) { ncap = cap * 2; }
+        let arr: ptr = td_alloc(ncap * 8);
+        if (arr == ptr(0)) { td_panic_alloc(0, 0); }
+        let old: ptr = load_ptr(td_rt6_at(g, arr_off));
+        if (old != ptr(0)) {
+            memcpy(arr, old, count * 8);
+            free(old);
+        }
+        store_i64(td_rt6_at(g, arr_off), i64(arr));
+        store_i64(td_rt6_at(g, cap_off), ncap);
+    }
+    let arr2: ptr = load_ptr(td_rt6_at(g, arr_off));
+    store_i64(td_rt6_at(arr2, count * 8), i64(t));
+    store_i64(td_rt6_at(g, count_off), count + 1);
+}
+fn td_rt6_group_find_locked(tie_obj: ptr) : ptr {
+    let g: ptr = g_td_rt_task_groups;
+    while (g != ptr(0)) {
+        if (load_ptr(g) == tie_obj) { return g; }
+        g = load_ptr(td_rt6_at(g, 72));
+    }
+    return ptr(0);
+}
+fn td_rt6_group_find_or_create_locked(tie_obj: ptr) : ptr {
+    let g: ptr = td_rt6_group_find_locked(tie_obj);
+    if (g != ptr(0)) { return g; }
+    g = td_alloc(80);
+    if (g == ptr(0)) { td_panic_alloc(0, 0); }
+    memset(g, 0, 80);
+    store_i64(g, i64(tie_obj));
+    store_i64(td_rt6_at(g, 72), i64(g_td_rt_task_groups));
+    g_td_rt_task_groups = g;
+    return g;
+}
+fn td_rt6_group_on_terminal_locked(member: ptr) : ptr {
+    let g: ptr = load_ptr(td_rt6_at(member, 72));
+    if (g == ptr(0)) { return ptr(0); }
+    if (td_rt6_i32(td_rt6_at(g, 32)) == 0) {
+        if (td_rt6_t_state(member) != TD_OK) {
+            td_rt6_store_i32(td_rt6_at(g, 32), td_rt6_t_state(member));
+            td_rt6_store_i32(td_rt6_at(g, 36),
+                             td_rt6_i32(td_rt6_at(member, 4)));
+            store_i64(td_rt6_at(g, 40), load_i64(td_rt6_at(member, 8)));
+        }
+    }
+    let members: ptr = load_ptr(td_rt6_at(g, 8));
+    let count: i64 = load_i64(td_rt6_at(g, 16));
+    let i: i64 = 0;
+    while (i < count) {
+        let m: ptr = load_ptr(td_rt6_at(members, i * 8));
+        if (td_rt6_t_state(m) == TD_PENDING) { return ptr(0); }
+        i = i + 1;
+    }
+    let wake: ptr = ptr(0);
+    let waiters: ptr = load_ptr(td_rt6_at(g, 48));
+    let wcount: i64 = load_i64(td_rt6_at(g, 56));
+    let j: i64 = 0;
+    while (j < wcount) {
+        let w: ptr = load_ptr(td_rt6_at(waiters, j * 8));
+        if (td_rt6_t_state(w) == TD_PENDING) {
+            let w2: ptr = ptr(0);
+            let outcome: i32 = td_rt6_i32(td_rt6_at(g, 32));
+            if (outcome == TD_FAILED) {
+                w2 = td_rt6_terminal_locked(
+                    w, TD_FAILED, td_rt6_i32(td_rt6_at(g, 36)),
+                    load_ptr(td_rt6_at(g, 40)));
+            } else {
+                if (outcome == TD_CANCELLED_STATE) {
+                    w2 = td_rt6_terminal_locked(w, TD_CANCELLED_STATE,
+                                                TD_TASK_CANCELLED, ptr(0));
+                } else {
+                    w2 = td_rt6_terminal_locked(w, TD_OK, 0, ptr(0));
+                }
+            }
+            wake = td_rt6_append_waiters(wake, w2);
+        }
+        j = j + 1;
+    }
+    store_i64(td_rt6_at(g, 56), 0);
+    return wake;
+}
+fn td_task_group_start(group: ptr, task: ptr) : void {
+    if (group == ptr(0)) { return; }
+    if (task == ptr(0)) { return; }
+    pthread_mutex_lock(td_rt6_task_lock());
+    let g: ptr = td_rt6_group_find_locked(group);
+    let existing: ptr = load_ptr(td_rt6_at(task, 72));
+    if (existing != ptr(0)) {
+        if (existing != g) {
+            td_log(1, "task group: task already in another group, ignored");
+        }
+        pthread_mutex_unlock(td_rt6_task_lock());
+        return;
+    }
+    if (g == ptr(0)) { g = td_rt6_group_find_or_create_locked(group); }
+    store_i64(td_rt6_at(task, 72), i64(g));
+    td_rt6_group_push(g, 8, 16, 24, task);
+    let wake: ptr = ptr(0);
+    if (td_rt6_t_state(task) != TD_PENDING) {
+        wake = td_rt6_group_on_terminal_locked(task);
+    }
+    pthread_mutex_unlock(td_rt6_task_lock());
+    td_rt6_resume_list(wake);
+}
+fn td_task_group_all_done(group: ptr) : ptr {
+    if (group == ptr(0)) { return ptr(0); }
+    let task: ptr = td_task_new_platform();
+    pthread_mutex_lock(td_rt6_task_lock());
+    let g: ptr = td_rt6_group_find_or_create_locked(group);
+    td_rt6_group_push(g, 48, 56, 64, task);
+    let all_done: i32 = 1;
+    let members: ptr = load_ptr(td_rt6_at(g, 8));
+    let count: i64 = load_i64(td_rt6_at(g, 16));
+    let i: i64 = 0;
+    while (i < count) {
+        let m: ptr = load_ptr(td_rt6_at(members, i * 8));
+        if (td_rt6_t_state(m) == TD_PENDING) { all_done = 0; }
+        i = i + 1;
+    }
+    let wake: ptr = ptr(0);
+    if (all_done != 0) {
+        store_i64(td_rt6_at(g, 56), load_i64(td_rt6_at(g, 56)) - 1);
+        let w2: ptr = ptr(0);
+        let outcome: i32 = td_rt6_i32(td_rt6_at(g, 32));
+        if (outcome == TD_FAILED) {
+            w2 = td_rt6_terminal_locked(task, TD_FAILED,
+                                        td_rt6_i32(td_rt6_at(g, 36)),
+                                        load_ptr(td_rt6_at(g, 40)));
+        } else {
+            if (outcome == TD_CANCELLED_STATE) {
+                w2 = td_rt6_terminal_locked(task, TD_CANCELLED_STATE,
+                                            TD_TASK_CANCELLED, ptr(0));
+            } else {
+                w2 = td_rt6_terminal_locked(task, TD_OK, 0, ptr(0));
+            }
+        }
+        wake = td_rt6_append_waiters(wake, w2);
+    }
+    pthread_mutex_unlock(td_rt6_task_lock());
+    td_rt6_resume_list(wake);
+    return task;
+}
+fn td_task_group_cancel_all(group: ptr) : void {
+    if (group == ptr(0)) { return; }
+    pthread_mutex_lock(td_rt6_task_lock());
+    let g: ptr = td_rt6_group_find_locked(group);
+    if (g == ptr(0)) {
+        pthread_mutex_unlock(td_rt6_task_lock());
+        return;
+    }
+    let n: i64 = load_i64(td_rt6_at(g, 16));
+    if (n == 0) {
+        pthread_mutex_unlock(td_rt6_task_lock());
+        return;
+    }
+    let members: ptr = td_alloc(n * 8);
+    if (members == ptr(0)) { td_panic_alloc(0, 0); }
+    memcpy(members, load_ptr(td_rt6_at(g, 8)), n * 8);
+    pthread_mutex_unlock(td_rt6_task_lock());
+    let i: i64 = 0;
+    while (i < n) {
+        td_task_cancel(load_ptr(td_rt6_at(members, i * 8)));
+        i = i + 1;
+    }
+    free(members);
+}
+
+// Worker pool: TdPoolWorker 120 bytes (thread +0, started +8,
+// stop +12, lock +16 [40], cond +56 [48], head +104, tail +112).
+let g_td_rt_pool_workers: ptr = ptr(0);
+let g_td_rt_pool_live: i32 = 0;
+let g_td_rt_pool_stopped: i32 = 0;
+fn td_task_pool_size() : i32 {
+    pthread_mutex_lock(td_rt6_sched_lock());
+    let n: i32 = td_rt6_pool_size_locked();
+    pthread_mutex_unlock(td_rt6_sched_lock());
+    return n;
+}
+fn td_task_pool_live_workers() : i32 {
+    pthread_mutex_lock(td_rt6_sched_lock());
+    let n: i32 = g_td_rt_pool_live;
+    pthread_mutex_unlock(td_rt6_sched_lock());
+    return n;
+}
+fn td_rt6_pool_worker(idx: i32) : ptr {
+    return td_rt6_at(g_td_rt_pool_workers, i64(idx) * 120);
+}
+fn td_rt6_pool_main(arg: ptr) : ptr {
+    let idx: i32 = i32(i64(arg));
+    g_td_rt_thread_home = idx + 1;
+    let w: ptr = td_rt6_pool_worker(idx);
+    let running: i32 = 1;
+    while (running != 0) {
+        pthread_mutex_lock(td_rt6_at(w, 16));
+        let wait_more: i32 = 1;
+        while (wait_more != 0) {
+            if (load_ptr(td_rt6_at(w, 104)) != ptr(0)) {
+                wait_more = 0;
+            } else {
+                if (td_rt6_i32(td_rt6_at(w, 12)) != 0) {
+                    wait_more = 0;
+                } else {
+                    pthread_cond_wait(td_rt6_at(w, 56), td_rt6_at(w, 16));
+                }
+            }
+        }
+        if (load_ptr(td_rt6_at(w, 104)) == ptr(0)) {
+            pthread_mutex_unlock(td_rt6_at(w, 16));
+            running = 0;
+        } else {
+            let node: ptr = load_ptr(td_rt6_at(w, 104));
+            store_i64(td_rt6_at(w, 104), load_i64(td_rt6_at(node, 8)));
+            if (load_ptr(td_rt6_at(w, 104)) == ptr(0)) {
+                store_i64(td_rt6_at(w, 112), 0);
+            }
+            pthread_mutex_unlock(td_rt6_at(w, 16));
+            let task: ptr = load_ptr(node);
+            free(node);
+            td_rt6_run_entry(task);
+        }
+    }
+    td_jni_detach_current_thread();
+    pthread_mutex_lock(td_rt6_sched_lock());
+    g_td_rt_pool_live = g_td_rt_pool_live - 1;
+    pthread_mutex_unlock(td_rt6_sched_lock());
+    return ptr(0);
+}
+fn td_rt6_pool_ensure_started() : i32 {
+    pthread_mutex_lock(td_rt6_sched_lock());
+    if (g_td_rt_pool_stopped != 0) {
+        pthread_mutex_unlock(td_rt6_sched_lock());
+        return 0;
+    }
+    if (g_td_rt_pool_workers != ptr(0)) {
+        pthread_mutex_unlock(td_rt6_sched_lock());
+        return 1;
+    }
+    let n: i32 = td_rt6_pool_size_locked();
+    let workers: ptr = calloc(i64(n), 120);
+    if (workers == ptr(0)) {
+        pthread_mutex_unlock(td_rt6_sched_lock());
+        td_panic_alloc(0, 0);
+    }
+    g_td_rt_pool_workers = workers;
+    let i: i32 = 0;
+    while (i < n) {
+        let w: ptr = td_rt6_at(workers, i64(i) * 120);
+        pthread_mutex_init(td_rt6_at(w, 16), ptr(0));
+        pthread_cond_init(td_rt6_at(w, 56), ptr(0));
+        i = i + 1;
+    }
+    i = 0;
+    while (i < n) {
+        let w: ptr = td_rt6_at(workers, i64(i) * 120);
+        let rc: i32 = pthread_create(w, ptr(0), td_rt6_pool_main,
+                                     ptr(i64(i)));
+        if (rc != 0) {
+            td_rt6_log_int2(1, "task pool: worker ", i,
+                            " failed to start (", rc, ")");
+        } else {
+            td_rt6_store_i32(td_rt6_at(w, 8), 1);
+            g_td_rt_pool_live = g_td_rt_pool_live + 1;
+        }
+        i = i + 1;
+    }
+    pthread_mutex_unlock(td_rt6_sched_lock());
+    return 1;
+}
+fn td_rt6_pool_enqueue(t: ptr, home: i32) : void {
+    let idx: i32 = home - 1;
+    if (td_rt6_pool_ensure_started() == 0) {
+        td_rt6_run_entry(t);
+        return;
+    }
+    pthread_mutex_lock(td_rt6_sched_lock());
+    let started: i32 = 0;
+    if (g_td_rt_pool_workers != ptr(0)) {
+        if (idx >= 0) {
+            if (idx < g_td_rt_pool_size) {
+                if (td_rt6_i32(td_rt6_at(td_rt6_pool_worker(idx), 8)) != 0) {
+                    started = 1;
+                }
+            }
+        }
+    }
+    if (started == 0) {
+        pthread_mutex_unlock(td_rt6_sched_lock());
+        td_rt6_run_entry(t);
+        return;
+    }
+    let w: ptr = td_rt6_pool_worker(idx);
+    let node: ptr = td_alloc(16);
+    if (node == ptr(0)) {
+        pthread_mutex_unlock(td_rt6_sched_lock());
+        td_panic_alloc(0, 0);
+    }
+    store_i64(node, i64(t));
+    store_i64(td_rt6_at(node, 8), 0);
+    pthread_mutex_lock(td_rt6_at(w, 16));
+    if (load_ptr(td_rt6_at(w, 112)) != ptr(0)) {
+        store_i64(td_rt6_at(load_ptr(td_rt6_at(w, 112)), 8), i64(node));
+    } else {
+        store_i64(td_rt6_at(w, 104), i64(node));
+    }
+    store_i64(td_rt6_at(w, 112), i64(node));
+    pthread_cond_signal(td_rt6_at(w, 56));
+    pthread_mutex_unlock(td_rt6_at(w, 16));
+    pthread_mutex_unlock(td_rt6_sched_lock());
+}
+fn td_task_pool_stop() : void {
+    pthread_mutex_lock(td_rt6_sched_lock());
+    if (g_td_rt_pool_workers == ptr(0)) {
+        g_td_rt_pool_stopped = 1;
+        pthread_mutex_unlock(td_rt6_sched_lock());
+        return;
+    }
+    g_td_rt_pool_stopped = 1;
+    let n: i32 = g_td_rt_pool_size;
+    pthread_mutex_unlock(td_rt6_sched_lock());
+    let i: i32 = 0;
+    while (i < n) {
+        let w: ptr = td_rt6_pool_worker(i);
+        if (td_rt6_i32(td_rt6_at(w, 8)) != 0) {
+            pthread_mutex_lock(td_rt6_at(w, 16));
+            td_rt6_store_i32(td_rt6_at(w, 12), 1);
+            pthread_cond_broadcast(td_rt6_at(w, 56));
+            pthread_mutex_unlock(td_rt6_at(w, 16));
+        }
+        i = i + 1;
+    }
+}
+fn td_task_pool_wait_stopped() : void {
+    pthread_mutex_lock(td_rt6_sched_lock());
+    let workers: ptr = g_td_rt_pool_workers;
+    let n: i32 = g_td_rt_pool_size;
+    pthread_mutex_unlock(td_rt6_sched_lock());
+    if (workers == ptr(0)) { return; }
+    let i: i32 = 0;
+    while (i < n) {
+        let w: ptr = td_rt6_at(workers, i64(i) * 120);
+        pthread_mutex_lock(td_rt6_sched_lock());
+        let started: i32 = td_rt6_i32(td_rt6_at(w, 8));
+        pthread_mutex_unlock(td_rt6_sched_lock());
+        if (started != 0) {
+            pthread_join(load_i64(w), ptr(0));
+            pthread_mutex_lock(td_rt6_sched_lock());
+            td_rt6_store_i32(td_rt6_at(w, 8), 0);
+            pthread_mutex_unlock(td_rt6_sched_lock());
+        }
+        i = i + 1;
+    }
+}
+
+// Dedicated channels (120 bytes, same lock/cond offsets as pool).
+fn td_task_dedicated_live_count() : i32 {
+    let p: ptr = ptr(&g_td_rt_dedicated_live);
+    return atomic_load_i32(p);
+}
+fn td_rt6_dedicated_main(arg: ptr) : ptr {
+    let t: ptr = arg;
+    g_td_rt_thread_home = td_rt6_i32(td_rt6_at(t, 40));
+    let chan: ptr = load_ptr(td_rt6_at(t, 64));
+    atomic_add_fetch_i32(ptr(&g_td_rt_dedicated_live), 1);
+    let running: i32 = 1;
+    while (running != 0) {
+        pthread_mutex_lock(td_rt6_at(chan, 16));
+        while (load_ptr(td_rt6_at(chan, 104)) == ptr(0)) {
+            pthread_cond_wait(td_rt6_at(chan, 56), td_rt6_at(chan, 16));
+        }
+        let node: ptr = load_ptr(td_rt6_at(chan, 104));
+        store_i64(td_rt6_at(chan, 104), load_i64(td_rt6_at(node, 8)));
+        if (load_ptr(td_rt6_at(chan, 104)) == ptr(0)) {
+            store_i64(td_rt6_at(chan, 112), 0);
+        }
+        pthread_mutex_unlock(td_rt6_at(chan, 16));
+        let task: ptr = load_ptr(node);
+        free(node);
+        td_rt6_run_entry(task);
+        if (td_task_is_done(task) != 0) { running = 0; }
+    }
+    pthread_mutex_lock(td_rt6_at(chan, 16));
+    td_rt6_store_i32(td_rt6_at(chan, 12), 1);
+    let left: ptr = load_ptr(td_rt6_at(chan, 104));
+    store_i64(td_rt6_at(chan, 104), 0);
+    store_i64(td_rt6_at(chan, 112), 0);
+    pthread_mutex_unlock(td_rt6_at(chan, 16));
+    while (left != ptr(0)) {
+        let next: ptr = load_ptr(td_rt6_at(left, 8));
+        free(left);
+        left = next;
+    }
+    td_jni_detach_current_thread();
+    atomic_sub_fetch_i32(ptr(&g_td_rt_dedicated_live), 1);
+    return ptr(0);
+}
+fn td_rt6_dedicated_enqueue(t: ptr) : void {
+    let chan: ptr = load_ptr(td_rt6_at(t, 64));
+    if (chan == ptr(0)) {
+        td_rt6_run_entry(t);
+        return;
+    }
+    pthread_mutex_lock(td_rt6_task_lock());
+    let spawn: i32 = 0;
+    if (td_rt6_i32(td_rt6_at(chan, 8)) == 0) { spawn = 1; }
+    if (spawn != 0) { td_rt6_store_i32(td_rt6_at(chan, 8), 1); }
+    pthread_mutex_unlock(td_rt6_task_lock());
+    if (spawn != 0) {
+        let rc: i32 = pthread_create(chan, ptr(0), td_rt6_dedicated_main, t);
+        if (rc != 0) {
+            td_rt6_log_int(1, "task dedicated: thread create failed (",
+                           rc, "), running inline");
+            pthread_mutex_lock(td_rt6_task_lock());
+            td_rt6_store_i32(td_rt6_at(chan, 8), 0);
+            pthread_mutex_unlock(td_rt6_task_lock());
+            td_rt6_run_entry(t);
+            return;
+        }
+        pthread_detach(load_i64(chan));
+    }
+    let node: ptr = td_alloc(16);
+    if (node == ptr(0)) { td_panic_alloc(0, 0); }
+    store_i64(node, i64(t));
+    store_i64(td_rt6_at(node, 8), 0);
+    pthread_mutex_lock(td_rt6_at(chan, 16));
+    if (td_rt6_i32(td_rt6_at(chan, 12)) != 0) {
+        pthread_mutex_unlock(td_rt6_at(chan, 16));
+        free(node);
+        return;
+    }
+    if (load_ptr(td_rt6_at(chan, 112)) != ptr(0)) {
+        store_i64(td_rt6_at(load_ptr(td_rt6_at(chan, 112)), 8), i64(node));
+    } else {
+        store_i64(td_rt6_at(chan, 104), i64(node));
+    }
+    store_i64(td_rt6_at(chan, 112), i64(node));
+    pthread_cond_signal(td_rt6_at(chan, 56));
+    pthread_mutex_unlock(td_rt6_at(chan, 16));
+}
+
+// UI resume queue + two-tier wake (Handler.post, then eventfd).
+let g_td_rt_ui_queue_head: ptr = ptr(0);
+let g_td_rt_ui_queue_tail: ptr = ptr(0);
+let g_td_rt_ui_wake_pending: i32 = 0;
+let g_td_rt_ui_eventfd: i32 = 0 - 1;
+let g_td_rt_ui_looper: ptr = ptr(0);
+let g_td_rt_alooper_probed: i32 = 0;
+let g_td_rt_alooper_for_thread: ptr = ptr(0);
+let g_td_rt_alooper_add_fd: ptr = ptr(0);
+let g_td_rt_alooper_remove_fd: ptr = ptr(0);
+fn td_rt6_alooper_probe() : void {
+    if (g_td_rt_alooper_probed != 0) { return; }
+    g_td_rt_alooper_probed = 1;
+    let lib: ptr = dlopen("libandroid.so", 2);
+    if (lib == ptr(0)) { return; }
+    g_td_rt_alooper_for_thread = dlsym(lib, "ALooper_forThread");
+    g_td_rt_alooper_add_fd = dlsym(lib, "ALooper_addFd");
+    g_td_rt_alooper_remove_fd = dlsym(lib, "ALooper_removeFd");
+}
+fn td_task_drain_ui_resumes() : i32 {
+    let drained: i32 = 0;
+    let running: i32 = 1;
+    while (running != 0) {
+        pthread_mutex_lock(td_rt6_ui_lock());
+        let node: ptr = g_td_rt_ui_queue_head;
+        if (node != ptr(0)) {
+            g_td_rt_ui_queue_head = load_ptr(td_rt6_at(node, 8));
+            if (g_td_rt_ui_queue_head == ptr(0)) {
+                g_td_rt_ui_queue_tail = ptr(0);
+            }
+        }
+        pthread_mutex_unlock(td_rt6_ui_lock());
+        if (node == ptr(0)) {
+            pthread_mutex_lock(td_rt6_ui_lock());
+            if (g_td_rt_ui_queue_head == ptr(0)) {
+                g_td_rt_ui_wake_pending = 0;
+                pthread_mutex_unlock(td_rt6_ui_lock());
+                running = 0;
+            } else {
+                pthread_mutex_unlock(td_rt6_ui_lock());
+            }
+        } else {
+            let task: ptr = load_ptr(node);
+            free(node);
+            td_rt6_run_entry(task);
+            drained = drained + 1;
+        }
+    }
+    return drained;
+}
+fn td_task_ui_queue_depth() : i32 {
+    let n: i32 = 0;
+    pthread_mutex_lock(td_rt6_ui_lock());
+    let node: ptr = g_td_rt_ui_queue_head;
+    while (node != ptr(0)) {
+        n = n + 1;
+        node = load_ptr(td_rt6_at(node, 8));
+    }
+    pthread_mutex_unlock(td_rt6_ui_lock());
+    return n;
+}
+fn td_on_ui_resume() : void {
+    let n: i32 = td_task_drain_ui_resumes();
+    if (n > 0) {
+        td_rt6_log_int(0, "task ui resume tick: drained ", n, "");
+    }
+}
+fn td_rt6_ui_resume_cb(fd: i32, events: i32, data: ptr) : i32 {
+    let buf: i64[1] = 0;
+    let again: i32 = 1;
+    while (again != 0) {
+        if (read(fd, ptr(&buf[0]), 8) <= 0) { again = 0; }
+    }
+    td_task_drain_ui_resumes();
+    return 1;
+}
+// Attach contract for R5 carriers (C static td_task_ui_attach_looper).
+fn td_rt_task_ui_attach_looper(looper: ptr) : void {
+    if (looper == ptr(0)) { return; }
+    td_rt6_alooper_probe();
+    if (g_td_rt_alooper_add_fd == ptr(0)) { return; }
+    pthread_mutex_lock(td_rt6_sched_lock());
+    let already: i32 = 0;
+    if (g_td_rt_ui_looper == looper) {
+        if (g_td_rt_ui_eventfd >= 0) { already = 1; }
+    }
+    if (already != 0) {
+        pthread_mutex_unlock(td_rt6_sched_lock());
+        return;
+    }
+    if (g_td_rt_ui_eventfd < 0) {
+        let fd: i32 = eventfd(0, 2048 + 524288);
+        if (fd < 0) {
+            td_rt6_log_int(1, "task ui: eventfd failed (",
+                           td_rt6_i32(__errno_location()), ")");
+            pthread_mutex_unlock(td_rt6_sched_lock());
+            return;
+        }
+        g_td_rt_ui_eventfd = fd;
+    }
+    if (g_td_rt_ui_looper != ptr(0)) {
+        if (g_td_rt_ui_looper != looper) {
+            if (g_td_rt_alooper_remove_fd != ptr(0)) {
+                let remove_fd: fn(ptr, i32) : i32 =
+                    g_td_rt_alooper_remove_fd;
+                remove_fd(g_td_rt_ui_looper, g_td_rt_ui_eventfd);
+            }
+        }
+    }
+    let add_fd: fn(ptr, i32, i32, i32, ptr, ptr) : i32 =
+        g_td_rt_alooper_add_fd;
+    let rc: i32 = add_fd(looper, g_td_rt_ui_eventfd, 2, 1,
+                         td_rt6_ui_resume_cb, ptr(0));
+    if (rc != 1) {
+        td_rt6_log_int(1, "task ui: ALooper_addFd failed (", rc, ")");
+        pthread_mutex_unlock(td_rt6_sched_lock());
+        return;
+    }
+    g_td_rt_ui_looper = looper;
+    pthread_mutex_unlock(td_rt6_sched_lock());
+}
+fn td_rt6_eventfd_wake(fd: i32) : void {
+    let one: i64[1] = 0;
+    one[0] = 1;
+    let again: i32 = 1;
+    while (again != 0) {
+        let n: i64 = write(fd, ptr(&one[0]), 8);
+        again = 0;
+        if (n < 0) {
+            if (td_rt6_i32(__errno_location()) == 4) { again = 1; }
+        }
+    }
+}
+let g_td_rt_ui_post_fn: ptr = ptr(0);
+fn td_rt6_ui_post_real(env: ptr, handler: ptr, post_mid: ptr,
+                       runnable: ptr) : i32 {
+    let ok: u8 = td_jni_call_boolean_method(env, handler, post_mid,
+                                            runnable);
+    if (td_jni_check_exception(env) != 0) { return 0; }
+    if (ok != 0) { return 1; }
+    return 0;
+}
+fn td_test_set_ui_post_fn(fn_ptr: ptr) : void {
+    g_td_rt_ui_post_fn = fn_ptr;
+}
+fn td_rt6_ui_handler_built() : i32 {
+    if (td_ui_handler() != ptr(0)) { return 1; }
+    return 0;
+}
+fn td_rt6_ui_wake_eventfd() : void {
+    pthread_mutex_lock(td_rt6_sched_lock());
+    let fd: i32 = g_td_rt_ui_eventfd;
+    pthread_mutex_unlock(td_rt6_sched_lock());
+    if (fd >= 0) {
+        td_rt6_eventfd_wake(fd);
+        return;
+    }
+    td_rt6_alooper_probe();
+    let looper: ptr = ptr(0);
+    if (g_td_rt_alooper_for_thread != ptr(0)) {
+        let for_thread: fn() : ptr = g_td_rt_alooper_for_thread;
+        looper = for_thread();
+    }
+    if (looper != ptr(0)) {
+        td_rt_task_ui_attach_looper(looper);
+        pthread_mutex_lock(td_rt6_sched_lock());
+        fd = g_td_rt_ui_eventfd;
+        pthread_mutex_unlock(td_rt6_sched_lock());
+        if (fd >= 0) { td_rt6_eventfd_wake(fd); }
+    }
+}
+fn td_rt6_ui_wake() : void {
+    let handler: ptr = td_ui_handler();
+    let activity: ptr = td_activity_jobject();
+    if (handler != ptr(0)) {
+        if (activity != ptr(0)) {
+            let env: ptr = td_jni_env();
+            let post_mid: ptr = ptr(0);
+            if (env != ptr(0)) {
+                post_mid = td_jni_cached_method(11);
+            }
+            if (env != ptr(0)) {
+                if (post_mid != ptr(0)) {
+                    let posted: i32 = 0;
+                    if (g_td_rt_ui_post_fn != ptr(0)) {
+                        let post_fn: fn(ptr, ptr, ptr, ptr) : i32 =
+                            g_td_rt_ui_post_fn;
+                        posted = post_fn(env, handler, post_mid, activity);
+                    } else {
+                        posted = td_rt6_ui_post_real(env, handler, post_mid,
+                                                     activity);
+                    }
+                    if (posted != 0) { return; }
+                    td_log(1, "task ui: Handler.post failed, wake lost");
+                    return;
+                }
+            }
+        }
+    }
+    td_rt6_ui_wake_eventfd();
+}
+fn td_rt6_ui_enqueue(t: ptr) : void {
+    let node: ptr = td_alloc(16);
+    if (node == ptr(0)) { td_panic_alloc(0, 0); }
+    store_i64(node, i64(t));
+    store_i64(td_rt6_at(node, 8), 0);
+    pthread_mutex_lock(td_rt6_ui_lock());
+    if (g_td_rt_ui_queue_tail != ptr(0)) {
+        store_i64(td_rt6_at(g_td_rt_ui_queue_tail, 8), i64(node));
+    } else {
+        g_td_rt_ui_queue_head = node;
+    }
+    g_td_rt_ui_queue_tail = node;
+    let need_post: i32 = 1;
+    if (g_td_rt_ui_wake_pending != 0) { need_post = 0; }
+    g_td_rt_ui_wake_pending = 1;
+    pthread_mutex_unlock(td_rt6_ui_lock());
+    if (need_post != 0) {
+        td_rt6_ui_wake();
+        return;
+    }
+    if (td_rt6_ui_handler_built() == 0) {
+        td_rt6_ui_wake_eventfd();
+    }
+}
+fn td_test_reset_tasks() : void {
+    td_task_pool_stop();
+    td_task_pool_wait_stopped();
+    pthread_mutex_lock(td_rt6_ui_lock());
+    let q: ptr = g_td_rt_ui_queue_head;
+    g_td_rt_ui_queue_head = ptr(0);
+    g_td_rt_ui_queue_tail = ptr(0);
+    g_td_rt_ui_wake_pending = 0;
+    pthread_mutex_unlock(td_rt6_ui_lock());
+    while (q != ptr(0)) {
+        let next: ptr = load_ptr(td_rt6_at(q, 8));
+        free(q);
+        q = next;
+    }
+    pthread_mutex_lock(td_rt6_sched_lock());
+    if (g_td_rt_pool_workers != ptr(0)) {
+        let i: i32 = 0;
+        while (i < g_td_rt_pool_size) {
+            let w: ptr = td_rt6_pool_worker(i);
+            pthread_mutex_destroy(td_rt6_at(w, 16));
+            pthread_cond_destroy(td_rt6_at(w, 56));
+            i = i + 1;
+        }
+        free(g_td_rt_pool_workers);
+        g_td_rt_pool_workers = ptr(0);
+    }
+    g_td_rt_pool_stopped = 0;
+    g_td_rt_pool_live = 0;
+    g_td_rt_ui_thread_set = 0;
+    g_td_rt_dedicated_next_home = 0;
+    pthread_mutex_unlock(td_rt6_sched_lock());
+    pthread_mutex_lock(td_rt6_task_lock());
+    let i: i32 = 0;
+    while (i < TD_REGISTRY_MAX) {
+        let e: ptr = td_rt6_registry_entry(i);
+        if (td_rt6_i32(td_rt6_at(e, 16)) != 0) {
+            let t: ptr = load_ptr(td_rt6_at(e, 8));
+            if (t != ptr(0)) { td_rt6_store_i32(td_rt6_at(t, 88), 0); }
+        }
+        td_rt6_store_i32(td_rt6_at(e, 16), 0);
+        store_i64(td_rt6_at(e, 8), 0);
+        i = i + 1;
+    }
+    pthread_mutex_unlock(td_rt6_task_lock());
+}

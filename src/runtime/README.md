@@ -15,7 +15,8 @@ version), earlier batches are untouched.
 | R3 | `td_runtime_r3.ast` | JNI cache + table wrappers, `JNI_OnLoad`, `td_jni_env` | `tools/check-p5-r3.sh` |
 | R4 | `td_runtime_r4.ast` | event registry register/fire/has_handler | `tools/check-p5-r4.sh` |
 | R5 | `td_runtime_r5.ast` | carriers (`td_input_init`/`td_activity_init`), input pump, native-window first frame, destroy/reset carrier state; libandroid via dlopen probe | `tools/check-p5-r5.sh` |
-| R6–R8 | not yet | tasks/threads, bridge/TTS/WebView, whole-package swap | — |
+| R6 | `td_runtime_r6.ast` | TdTask/coroutine scheduler, timer thread, worker pool, dedicated channels, UI resume queue, bridge table + `td_bridge_complete`, task groups | `tools/check-p5-r6.sh` |
+| R7–R8 | not yet | bridge_next/TTS/WebView, whole-package swap | — |
 
 Conventions for later batches:
 
@@ -44,3 +45,12 @@ Conventions for later batches:
   The same inputs run on both sides under qemu-aarch64; stdout,
   stderr, exit codes, logcat captures, and `test-log.txt` must
   match byte for byte (mirror timestamps normalized).
+
+R6 notes: layouts use bionic sizes (`pthread_mutex_t` 40 bytes,
+`pthread_cond_t` 48; P5a offsetof probe). The host differential
+harness interposes `pthread_mutex_*`/`pthread_cond_*` with a
+side table mapping each bionic-sized storage address to a real
+glibc object, so glibc's 48-byte mutex never writes into a 40-byte
+slot. New R6 surfaces not in the C reference: `td_task_delay_ms`
+(the `.t` `延迟任务` leaf) and `td_rt_await_suspend` (race-free
+await registration for the generated state machine).
