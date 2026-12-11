@@ -47,6 +47,16 @@
 #define ASTER_CN_FRONTEND_AVAILABLE 0
 #endif
 
+// v0.23.77-dev: the content hash the build cache and `aster deps` are keyed on.
+// Declared at file scope because both the parser (inside the anonymous
+// namespace) and main() use it. P1: moved above the module includes so
+// src/parser/parser.h (included at the top) sees the declarations too.
+// The definitions live in the packaging region (they need struct SHA256);
+// the packaging step moves both declarations and definitions out.
+std::string sha256Hex(const uint8_t* p,size_t n);
+std::string sha256Hex(const std::string& s);
+std::string sha256Hex(const std::vector<uint8_t>& v);
+
 #include "common/common.h"
 #include "common/ast.h"
 #include "lexer/lexer.h"
@@ -117,13 +127,6 @@ using namespace aster;
 // in `typeOf(a[i])`, and in the address computation, which reaches a struct
 // element whose size is not a power of two through MADD instead of a shift.
 #define ASTER_VERSION_STRING "0.23.82-dev"
-
-// v0.23.77-dev: the content hash the build cache and `aster deps` are keyed on.
-// Declared at file scope because both the parser (inside the anonymous
-// namespace) and main() use it.
-std::string sha256Hex(const uint8_t* p,size_t n);
-std::string sha256Hex(const std::string& s);
-std::string sha256Hex(const std::vector<uint8_t>& v);
 
 namespace {
 constexpr const char* kVersion = ASTER_VERSION_STRING;
