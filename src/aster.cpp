@@ -10771,8 +10771,43 @@ fn p4_show_text(text: ptr) : void {
     let set_bg: ptr = p4_method(env, tv_class, "setBackgroundColor", "(I)V");
     store_i64(g_p4_args + 0, -1);
     p4_call_void(env, tv, set_bg, g_p4_args);
+    let get_class: fn(ptr, ptr) : ptr = p4_fn(env, 248);
+    let act_class: ptr = get_class(env, activity);
     let lp_class: ptr = p4_find_class(env, "android/view/ViewGroup$LayoutParams");
+)AST";
+    // Carrier split (P5c round 2): 安卓窗口 keeps setContentView
+    // (bootstrap text byte-identical to before); 安卓原生窗口 must
+    // addContentView so NativeActivity's SurfaceView stays in the
+    // view tree -- setContentView evicted it, and with the DEX
+    // takeSurface(null) no ANativeWindow ever existed, so the HAL
+    // native driver could only report E_NO_WINDOW. The SurfaceView
+    // keeps its own surface; the TextView overlays it.
+    if(carrier=="native"){
+        bootstrap+=R"AST(    let lp: ptr = z;
     if (lp_class != z) {
+        let lp_ctor: ptr = p4_method(env, lp_class, "<init>", "(II)V");
+        store_i64(g_p4_args + 0, g_p4_width);
+        store_i64(g_p4_args + 8, g_p4_height);
+        lp = p4_new_object(env, lp_class, lp_ctor, g_p4_args);
+    }
+    let add_content: ptr = p4_method(env, act_class, "addContentView", "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V");
+    if (add_content != z && lp != z) {
+        *(g_p4_args + 0) = tv;
+        *(g_p4_args + 8) = lp;
+        p4_call_void(env, activity, add_content, g_p4_args);
+    } else {
+        p4_log("p4 show: addContentView unavailable, setContentView fallback");
+        let set_content: ptr = p4_method(env, act_class, "setContentView", "(Landroid/view/View;)V");
+        if (set_content == z) { p4_log("p4 show: setContentView not found"); return; }
+        *(g_p4_args + 0) = tv;
+        p4_call_void(env, activity, set_content, g_p4_args);
+    }
+    g_p4_shown = 1;
+    p4_log("p4 show: greeting TextView installed (addContentView)");
+}
+)AST";
+    }else{
+        bootstrap+=R"AST(    if (lp_class != z) {
         let lp_ctor: ptr = p4_method(env, lp_class, "<init>", "(II)V");
         store_i64(g_p4_args + 0, g_p4_width);
         store_i64(g_p4_args + 8, g_p4_height);
@@ -10781,8 +10816,6 @@ fn p4_show_text(text: ptr) : void {
         *(g_p4_args + 0) = lp;
         p4_call_void(env, tv, set_lp, g_p4_args);
     }
-    let get_class: fn(ptr, ptr) : ptr = p4_fn(env, 248);
-    let act_class: ptr = get_class(env, activity);
     let set_content: ptr = p4_method(env, act_class, "setContentView", "(Landroid/view/View;)V");
     if (set_content == z) { p4_log("p4 show: setContentView not found"); return; }
     *(g_p4_args + 0) = tv;
@@ -10791,6 +10824,7 @@ fn p4_show_text(text: ptr) : void {
     p4_log("p4 show: greeting TextView installed");
 }
 )AST";
+    }
     // Primitive definitions, renamed to the lowering stub symbols below.
     std::vector<std::pair<std::string,std::string>> renames;
     int primIndex=0;

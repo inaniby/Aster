@@ -5,10 +5,20 @@
 //                 the DEX nativeOnActivityCreate must not repeat
 //                 td_activity_init -- wrapper init is idempotent]
 //   submit      = write_pattern runs inline; frame =
-//                 td_native_window() + td_draw_first_frame(window),
+//                 td_hal_native_window() + td_draw_first_frame,
 //                 presented counted only after its unlockAndPost
-//   fill_launch = ANativeWindow geometry + format (RGBA_8888 = 1
-//                 is what td_on_native_window_created requests)
+//   fill_launch = ANativeWindow geometry + format (RGBA_8888 = 1)
+//
+// Surface ownership (P5c round 2, DESIGN 5.3/5.4): the carrier DEX
+// calls takeSurface(null) so the View tree self-draws, which means
+// td_on_native_window_created never fires and td_native_window()
+// stays null. The frame target is therefore the SurfaceView that
+// NativeActivity put in the view tree (kept there by the bootstrap
+// addContentView overlay): acquire its Surface over JNI and wrap
+// it with ANativeWindow_fromSurface (probe slot 20; release slot
+// 21). td_native_window() still wins when a real native window
+// exists. No valid surface yet -> E_NO_WINDOW, and the M2 step-7
+// retry budget covers surface creation latency.
 //   probe       = shared descriptor scan, own slot
 // alloc/copy/wait_fence/query_info are the common implementations.
 
@@ -21,6 +31,281 @@ extern fn td_jni_get_static_int_field(env: ptr, clazz: ptr, field: ptr) : i32;
 extern fn td_jni_delete_local_ref(env: ptr, obj: ptr) : void;
 extern fn td_jni_check_exception(env: ptr) : i32;
 extern fn td_jni_clear_exception(env: ptr) : void;
+extern fn td_jni_env() : ptr;
+extern fn td_jni_get_object_class(env: ptr, obj: ptr) : ptr;
+extern fn td_jni_get_method_id(env: ptr, clazz: ptr, name: ptr, sig: ptr) : ptr;
+extern fn td_jni_call_object_method(env: ptr, obj: ptr, method: ptr) : ptr;
+extern fn td_jni_call_object_method_int(env: ptr, obj: ptr, method: ptr, arg: i32) : ptr;
+extern fn td_jni_call_int_method0(env: ptr, obj: ptr, method: ptr) : i32;
+extern fn td_jni_call_boolean_method0(env: ptr, obj: ptr, method: ptr) : u8;
+// Raw JNINativeInterface access for the two entries with no r3
+// wrapper: IsInstanceOf (index 32) and NewLocalRef (index 25).
+// Indices derived from jni.h struct order (reserved0-3, then
+// GetVersion=4 ... FindClass=6 ... NewLocalRef=25,
+// GetObjectClass=31, IsInstanceOf=32, GetMethodID=33), the same
+// derivation r3's TD_JNI_IDX_* constants use.
+extern fn td_jni_table_fn(env: ptr, idx: i32) : ptr;
+extern fn td_log_buf_str(buf: ptr, pos: i32, s: ptr) : i32;
+extern fn td_log_buf_int(buf: ptr, pos: i32, v: i32) : i32;
+extern fn td_log_buf_flush(is_warn: i32, buf: ptr) : void;
+
+// Cached ANativeWindow_fromSurface result (owned reference; pair
+// with ANativeWindow_release on invalidation). Geometry is set to
+// RGBA_8888 once per acquired window.
+let g_td_hal_surface_window: ptr = ptr(0);
+let g_td_hal_surface_geom_set: i32 = 0;
+
+// ---- SurfaceView surface acquisition ------------------------------
+// Every helper clears a pending JNI exception before returning and
+// deletes the local refs it created; a returned object is a fresh
+// local ref the caller owns. Null means "not available (yet)".
+
+fn td_hal_jni_is_instance(env: ptr, obj: ptr, clazz: ptr) : i32 {
+    if (obj == ptr(0) || clazz == ptr(0)) { return 0; }
+    let f: fn(ptr, ptr, ptr) : u8 = td_jni_table_fn(env, 32);
+    if (i64(f) == 0) { return 0; }
+    let r: u8 = f(env, obj, clazz);
+    if (td_jni_check_exception(env) != 0) {
+        td_jni_clear_exception(env);
+        return 0;
+    }
+    if (r != 0) { return 1; }
+    return 0;
+}
+
+fn td_hal_jni_new_local_ref(env: ptr, obj: ptr) : ptr {
+    let f: fn(ptr, ptr) : ptr = td_jni_table_fn(env, 25);
+    if (i64(f) == 0) { return ptr(0); }
+    let r: ptr = f(env, obj);
+    if (td_jni_check_exception(env) != 0) {
+        td_jni_clear_exception(env);
+        if (r != ptr(0)) { td_jni_delete_local_ref(env, r); }
+        return ptr(0);
+    }
+    return r;
+}
+
+// obj.name() -> object, or null. Method lookup goes through the
+// object's class, so inherited Activity/View methods resolve.
+fn td_hal_jni_call_obj0(env: ptr, obj: ptr, name: ptr,
+                        sig: ptr) : ptr {
+    if (obj == ptr(0)) { return ptr(0); }
+    let cls: ptr = td_jni_get_object_class(env, obj);
+    if (cls == ptr(0)) { td_jni_clear_exception(env); return ptr(0); }
+    let mid: ptr = td_jni_get_method_id(env, cls, name, sig);
+    td_jni_delete_local_ref(env, cls);
+    if (mid == ptr(0)) { td_jni_clear_exception(env); return ptr(0); }
+    let r: ptr = td_jni_call_object_method(env, obj, mid);
+    if (td_jni_check_exception(env) != 0) {
+        td_jni_clear_exception(env);
+        if (r != ptr(0)) { td_jni_delete_local_ref(env, r); }
+        return ptr(0);
+    }
+    return r;
+}
+
+// obj.name(int) -> object, or null (findViewById / getChildAt).
+fn td_hal_jni_call_obj_int(env: ptr, obj: ptr, name: ptr, sig: ptr,
+                           arg: i32) : ptr {
+    if (obj == ptr(0)) { return ptr(0); }
+    let cls: ptr = td_jni_get_object_class(env, obj);
+    if (cls == ptr(0)) { td_jni_clear_exception(env); return ptr(0); }
+    let mid: ptr = td_jni_get_method_id(env, cls, name, sig);
+    td_jni_delete_local_ref(env, cls);
+    if (mid == ptr(0)) { td_jni_clear_exception(env); return ptr(0); }
+    let r: ptr = td_jni_call_object_method_int(env, obj, mid, arg);
+    if (td_jni_check_exception(env) != 0) {
+        td_jni_clear_exception(env);
+        if (r != ptr(0)) { td_jni_delete_local_ref(env, r); }
+        return ptr(0);
+    }
+    return r;
+}
+
+// Depth-first search for a SurfaceView under `view` (borrowed).
+// Returns a fresh local ref to the SurfaceView, or null. Child
+// position is never assumed: every candidate is IsInstanceOf
+// checked, and only ViewGroups are descended into.
+fn td_hal_find_surface_view(env: ptr, view: ptr, sv_class: ptr,
+                            vg_class: ptr, depth: i32) : ptr {
+    if (view == ptr(0) || depth > 4) { return ptr(0); }
+    if (td_hal_jni_is_instance(env, view, sv_class) != 0) {
+        return td_hal_jni_new_local_ref(env, view);
+    }
+    if (td_hal_jni_is_instance(env, view, vg_class) == 0) {
+        return ptr(0);
+    }
+    let cls: ptr = td_jni_get_object_class(env, view);
+    if (cls == ptr(0)) { td_jni_clear_exception(env); return ptr(0); }
+    let count_mid: ptr = td_jni_get_method_id(env, cls,
+                                              "getChildCount", "()I");
+    td_jni_delete_local_ref(env, cls);
+    if (count_mid == ptr(0)) {
+        td_jni_clear_exception(env);
+        return ptr(0);
+    }
+    let count: i32 = td_jni_call_int_method0(env, view, count_mid);
+    if (td_jni_check_exception(env) != 0) {
+        td_jni_clear_exception(env);
+        return ptr(0);
+    }
+    let i: i32 = 0;
+    while (i < count) {
+        let child: ptr = td_hal_jni_call_obj_int(
+            env, view, "getChildAt", "(I)Landroid/view/View;", i);
+        if (child != ptr(0)) {
+            let found: ptr = td_hal_find_surface_view(
+                env, child, sv_class, vg_class, depth + 1);
+            td_jni_delete_local_ref(env, child);
+            if (found != ptr(0)) { return found; }
+        }
+        i = i + 1;
+    }
+    return ptr(0);
+}
+
+fn td_hal_surface_window_release() : void {
+    if (g_td_hal_surface_window != ptr(0)) {
+        let release: ptr = td_rt_android_fn(21);
+        if (release != ptr(0)) {
+            let f: fn(ptr) : void = release;
+            f(g_td_hal_surface_window);
+        }
+        g_td_hal_surface_window = ptr(0);
+    }
+    g_td_hal_surface_geom_set = 0;
+}
+
+// Acquire (or reuse) the ANativeWindow for the SurfaceView's
+// surface: activity -> getWindow -> getDecorView ->
+// findViewById(android.R.id.content = 16908290) -> SurfaceView ->
+// getHolder -> getSurface -> isValid -> ANativeWindow_fromSurface.
+// Null when any step is not ready; the caller reports
+// E_NO_WINDOW and the retry budget re-asks. Runs on the M2
+// thread: td_jni_env() attaches it (proven on the 安卓窗口
+// carrier), and android/* FindClass works on an attached thread.
+fn td_hal_acquire_surface_window() : ptr {
+    if (g_td_hal_surface_window != ptr(0)) {
+        return g_td_hal_surface_window;
+    }
+    let from_surface: ptr = td_rt_android_fn(20);
+    if (from_surface == ptr(0)) { return ptr(0); }
+    let activity: ptr = g_td_hal_ctx_activity;
+    if (activity == ptr(0)) { return ptr(0); }
+    let env: ptr = td_jni_env();
+    if (env == ptr(0)) { return ptr(0); }
+    let window_obj: ptr = td_hal_jni_call_obj0(
+        env, activity, "getWindow", "()Landroid/view/Window;");
+    if (window_obj == ptr(0)) { return ptr(0); }
+    let decor: ptr = td_hal_jni_call_obj0(
+        env, window_obj, "getDecorView", "()Landroid/view/View;");
+    td_jni_delete_local_ref(env, window_obj);
+    if (decor == ptr(0)) { return ptr(0); }
+    let content: ptr = td_hal_jni_call_obj_int(
+        env, decor, "findViewById", "(I)Landroid/view/View;",
+        16908290);
+    td_jni_delete_local_ref(env, decor);
+    if (content == ptr(0)) { return ptr(0); }
+    let sv_class: ptr = td_jni_find_class(env,
+                                          "android/view/SurfaceView");
+    let vg_class: ptr = td_jni_find_class(env,
+                                          "android/view/ViewGroup");
+    if (sv_class == ptr(0) || vg_class == ptr(0)) {
+        td_jni_clear_exception(env);
+        if (sv_class != ptr(0)) {
+            td_jni_delete_local_ref(env, sv_class);
+        }
+        if (vg_class != ptr(0)) {
+            td_jni_delete_local_ref(env, vg_class);
+        }
+        td_jni_delete_local_ref(env, content);
+        return ptr(0);
+    }
+    let surface_view: ptr = td_hal_find_surface_view(
+        env, content, sv_class, vg_class, 0);
+    td_jni_delete_local_ref(env, sv_class);
+    td_jni_delete_local_ref(env, vg_class);
+    td_jni_delete_local_ref(env, content);
+    if (surface_view == ptr(0)) { return ptr(0); }
+    let holder: ptr = td_hal_jni_call_obj0(
+        env, surface_view, "getHolder",
+        "()Landroid/view/SurfaceHolder;");
+    td_jni_delete_local_ref(env, surface_view);
+    if (holder == ptr(0)) { return ptr(0); }
+    let surface: ptr = td_hal_jni_call_obj0(
+        env, holder, "getSurface", "()Landroid/view/Surface;");
+    td_jni_delete_local_ref(env, holder);
+    if (surface == ptr(0)) { return ptr(0); }
+    // Surface.isValid(): the holder hands out a Surface object
+    // before the underlying buffer queue exists; only a valid one
+    // may be wrapped.
+    let valid: i32 = 0;
+    let surf_cls: ptr = td_jni_get_object_class(env, surface);
+    if (surf_cls != ptr(0)) {
+        let is_valid: ptr = td_jni_get_method_id(env, surf_cls,
+                                                 "isValid", "()Z");
+        td_jni_delete_local_ref(env, surf_cls);
+        if (is_valid != ptr(0)) {
+            let v: u8 = td_jni_call_boolean_method0(env, surface,
+                                                    is_valid);
+            if (td_jni_check_exception(env) != 0) {
+                td_jni_clear_exception(env);
+            } else if (v != 0) {
+                valid = 1;
+            }
+        } else {
+            td_jni_clear_exception(env);
+        }
+    } else {
+        td_jni_clear_exception(env);
+    }
+    if (valid == 0) {
+        td_jni_delete_local_ref(env, surface);
+        return ptr(0);
+    }
+    let wrap: fn(ptr, ptr) : ptr = from_surface;
+    let window: ptr = wrap(env, surface);
+    td_jni_delete_local_ref(env, surface);
+    if (window == ptr(0)) { return ptr(0); }
+    // RGBA_8888 before the first frame, as
+    // td_on_native_window_created does for a real native window
+    // (0,0 keeps the surface size).
+    let set_geom: ptr = td_rt_android_fn(17);
+    if (set_geom != ptr(0)) {
+        let f: fn(ptr, i32, i32, i32) : i32 = set_geom;
+        let rc: i32 = f(window, 0, 0, 1);
+        if (rc == 0) { g_td_hal_surface_geom_set = 1; }
+    }
+    g_td_hal_surface_window = window;
+    let get_width: ptr = td_rt_android_fn(14);
+    let get_height: ptr = td_rt_android_fn(15);
+    let get_format: ptr = td_rt_android_fn(16);
+    if (get_width != ptr(0) && get_height != ptr(0) &&
+        get_format != ptr(0)) {
+        let gw: fn(ptr) : i32 = get_width;
+        let gh: fn(ptr) : i32 = get_height;
+        let gf: fn(ptr) : i32 = get_format;
+        let buf: u8[512] = 0;
+        let pos: i32 = 0;
+        pos = td_log_buf_str(ptr(&buf[0]), pos,
+                             "hal surface window: ");
+        pos = td_log_buf_int(ptr(&buf[0]), pos, gw(window));
+        pos = td_log_buf_str(ptr(&buf[0]), pos, " x ");
+        pos = td_log_buf_int(ptr(&buf[0]), pos, gh(window));
+        pos = td_log_buf_str(ptr(&buf[0]), pos, " format ");
+        pos = td_log_buf_int(ptr(&buf[0]), pos, gf(window));
+        td_log_buf_flush(0, ptr(&buf[0]));
+    }
+    return window;
+}
+
+// The frame target: a real native window when the framework gave
+// one, else the SurfaceView surface. Null -> E_NO_WINDOW.
+fn td_hal_native_window() : ptr {
+    let window: ptr = td_native_window();
+    if (window != ptr(0)) { return window; }
+    return td_hal_acquire_surface_window();
+}
 
 fn td_hal_impl_android_native_probe(target_id: ptr) : ptr {
     let desc: ptr = td_hal_scan_targets(target_id);
@@ -98,7 +383,7 @@ fn td_hal_impl_android_native_fill_launch(out: ptr, prog: ptr) : i32 {
     if (g_td_hal_initialized == 0) {
         return td_hal_fail(TD_HAL_E_NO_WINDOW);
     }
-    let window: ptr = td_native_window();
+    let window: ptr = td_hal_native_window();
     if (window == ptr(0)) { return td_hal_fail(TD_HAL_E_NO_WINDOW); }
     let get_width: ptr = td_rt_android_fn(14);
     let get_height: ptr = td_rt_android_fn(15);
@@ -133,7 +418,7 @@ fn td_hal_impl_android_native_submit(work: ptr) : i32 {
     if (g_td_hal_initialized == 0) {
         return td_hal_fail(TD_HAL_E_NO_WINDOW);
     }
-    let window: ptr = td_native_window();
+    let window: ptr = td_hal_native_window();
     if (window == ptr(0)) { return td_hal_fail(TD_HAL_E_NO_WINDOW); }
     if (td_hal_pending_frame_begin(work) == 0) { return 0; }
     td_hal_count_submitted();
@@ -142,6 +427,13 @@ fn td_hal_impl_android_native_submit(work: ptr) : i32 {
     // never at submit entry. A failed draw aborts the pending
     // frame and reports E_IO; the waiter is not signalled.
     if (td_draw_first_frame(window) == 0) {
+        // A cached SurfaceView window can go stale (surface
+        // destroyed/recreated): drop it so the next retry
+        // re-acquires instead of failing on a dead window for
+        // the whole budget.
+        if (window == g_td_hal_surface_window) {
+            td_hal_surface_window_release();
+        }
         td_hal_pending_frame_abort();
         return td_hal_fail(TD_HAL_E_IO);
     }

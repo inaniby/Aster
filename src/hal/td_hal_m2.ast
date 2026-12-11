@@ -4,6 +4,10 @@
 //   TD-M2 PASS <target_id>          (device, via td_log)
 //   TD-M2-HOST PASS <target_id>     (host)
 // Failure is TD-M2 FAIL <step> <code> plus a query snapshot.
+// Every failure path frees its buffers BEFORE the FAIL snapshot
+// (alloc_bytes=0 in the snapshot; round 2 showed 2048 because the
+// frees ran after the verdict). The watchdog is the one
+// exception: it cannot free buffers owned by a hung M2 thread.
 // The compare loop recomputes i*3+0x1000 per item; it shares no
 // pattern-generation code with the write path.
 
@@ -168,9 +172,11 @@ fn td_hal_m2_run_device() : i32 {
     let out: ptr = td_hal_alloc(1024, 0);
     let host: ptr = td_hal_alloc(1024, 0);
     if (out == ptr(0) || host == ptr(0)) {
-        td_hal_m2_log_fail(0, 2);
+        let fail_code_2: i32 = td_hal_last_error();
         if (out != ptr(0)) { td_hal_free(out); }
         if (host != ptr(0)) { td_hal_free(host); }
+        g_td_hal_last_error = fail_code_2;
+        td_hal_m2_log_fail(0, 2);
         return 0;
     }
     // Step 3: write pattern via submit + wait.
@@ -183,31 +189,39 @@ fn td_hal_m2_run_device() : i32 {
     store_i64(td_hal_at(ptr(&work[0]), 24), 4096);
     store_i64(td_hal_at(ptr(&work[0]), 32), i64(ptr(&sem[0])));
     if (td_hal_submit(ptr(&work[0])) == 0) {
-        td_hal_m2_log_fail(0, 3);
+        let fail_code_3: i32 = td_hal_last_error();
         td_hal_free(out);
         td_hal_free(host);
+        g_td_hal_last_error = fail_code_3;
+        td_hal_m2_log_fail(0, 3);
         return 0;
     }
     if (td_hal_wait_fence(ptr(&sem[0]), 1, 5000) == 0) {
-        td_hal_m2_log_fail(0, 3);
+        let fail_code_3: i32 = td_hal_last_error();
         td_hal_free(out);
         td_hal_free(host);
+        g_td_hal_last_error = fail_code_3;
+        td_hal_m2_log_fail(0, 3);
         return 0;
     }
     // Step 4: copy readback.
     td_hal_m2_log_step(4, "copy");
     if (td_hal_copy(host, out, 1024) == 0) {
-        td_hal_m2_log_fail(0, 4);
+        let fail_code_4: i32 = td_hal_last_error();
         td_hal_free(out);
         td_hal_free(host);
+        g_td_hal_last_error = fail_code_4;
+        td_hal_m2_log_fail(0, 4);
         return 0;
     }
     // Step 5: wait_fence (already signalled; must not time out).
     td_hal_m2_log_step(5, "wait-fence");
     if (td_hal_wait_fence(ptr(&sem[0]), 1, 5000) == 0) {
-        td_hal_m2_log_fail(0, 5);
+        let fail_code_5: i32 = td_hal_last_error();
         td_hal_free(out);
         td_hal_free(host);
+        g_td_hal_last_error = fail_code_5;
+        td_hal_m2_log_fail(0, 5);
         return 0;
     }
     // Step 6: 256/256 compare, expected value recomputed per item.
@@ -233,9 +247,11 @@ fn td_hal_m2_run_device() : i32 {
                              i32(mismatch * 3 + 4096));
         td_log_buf_flush(1, ptr(&buf[0]));
         g_td_hal_last_error = TD_HAL_E_IO;
-        td_hal_m2_log_fail(0, 6);
+        let fail_code_6: i32 = td_hal_last_error();
         td_hal_free(out);
         td_hal_free(host);
+        g_td_hal_last_error = fail_code_6;
+        td_hal_m2_log_fail(0, 6);
         return 0;
     }
     // Step 7: fill_launch + submit one frame, wait for presentation.
@@ -280,9 +296,11 @@ fn td_hal_m2_run_device() : i32 {
         }
     }
     if (frame_ok == 0) {
-        td_hal_m2_log_fail(0, 7);
+        let fail_code_7: i32 = td_hal_last_error();
         td_hal_free(out);
         td_hal_free(host);
+        g_td_hal_last_error = fail_code_7;
+        td_hal_m2_log_fail(0, 7);
         return 0;
     }
     let info_after: u8[128] = 0;
@@ -290,9 +308,11 @@ fn td_hal_m2_run_device() : i32 {
     if (load_i64(td_hal_at(ptr(&info_after[0]), 64)) <=
         presented_before) {
         g_td_hal_last_error = TD_HAL_E_IO;
-        td_hal_m2_log_fail(0, 7);
+        let fail_code_7: i32 = td_hal_last_error();
         td_hal_free(out);
         td_hal_free(host);
+        g_td_hal_last_error = fail_code_7;
+        td_hal_m2_log_fail(0, 7);
         return 0;
     }
     // Step 8: free, then query: identity matches, no leak.
@@ -414,9 +434,11 @@ fn td_hal_m2_run_host(target_id: ptr) : i32 {
     let out: ptr = td_hal_alloc(1024, 1);
     let host: ptr = td_hal_alloc(1024, 0);
     if (out == ptr(0) || host == ptr(0)) {
-        td_hal_m2_log_fail(1, 2);
+        let fail_code_2: i32 = td_hal_last_error();
         if (out != ptr(0)) { td_hal_free(out); }
         if (host != ptr(0)) { td_hal_free(host); }
+        g_td_hal_last_error = fail_code_2;
+        td_hal_m2_log_fail(1, 2);
         return 0;
     }
     let i: i64 = 0;
@@ -425,17 +447,21 @@ fn td_hal_m2_run_host(target_id: ptr) : i32 {
         i = i + 1;
     }
     if (td_hal_copy(host, out, 1024) == 0) {
-        td_hal_m2_log_fail(1, 4);
+        let fail_code_4: i32 = td_hal_last_error();
         td_hal_free(out);
         td_hal_free(host);
+        g_td_hal_last_error = fail_code_4;
+        td_hal_m2_log_fail(1, 4);
         return 0;
     }
     let sem: i64[1] = 0;
     sem[0] = 1;
     if (td_hal_wait_fence(ptr(&sem[0]), 1, 5000) == 0) {
-        td_hal_m2_log_fail(1, 5);
+        let fail_code_5: i32 = td_hal_last_error();
         td_hal_free(out);
         td_hal_free(host);
+        g_td_hal_last_error = fail_code_5;
+        td_hal_m2_log_fail(1, 5);
         return 0;
     }
     // fill/submit a frame before init: expected failure code.
@@ -447,16 +473,20 @@ fn td_hal_m2_run_host(target_id: ptr) : i32 {
     let launch: u8[96] = 0;
     if (td_hal_fill_launch(ptr(&launch[0]), ptr(&prog[0])) != 0 ||
         td_hal_last_error() != expected_frame) {
-        td_hal_m2_log_fail(1, 7);
+        let fail_code_7: i32 = td_hal_last_error();
         td_hal_free(out);
         td_hal_free(host);
+        g_td_hal_last_error = fail_code_7;
+        td_hal_m2_log_fail(1, 7);
         return 0;
     }
     if (td_hal_submit(ptr(&prog[0])) != 0 ||
         td_hal_last_error() != expected_frame) {
-        td_hal_m2_log_fail(1, 7);
+        let fail_code_7: i32 = td_hal_last_error();
         td_hal_free(out);
         td_hal_free(host);
+        g_td_hal_last_error = fail_code_7;
+        td_hal_m2_log_fail(1, 7);
         return 0;
     }
     // 256/256, expected recomputed per item.
@@ -471,9 +501,11 @@ fn td_hal_m2_run_host(target_id: ptr) : i32 {
     }
     if (mismatch >= 0) {
         g_td_hal_last_error = TD_HAL_E_IO;
-        td_hal_m2_log_fail(1, 6);
+        let fail_code_6: i32 = td_hal_last_error();
         td_hal_free(out);
         td_hal_free(host);
+        g_td_hal_last_error = fail_code_6;
+        td_hal_m2_log_fail(1, 6);
         return 0;
     }
     td_hal_free(out);

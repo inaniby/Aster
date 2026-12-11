@@ -277,4 +277,49 @@ if [ -n "${OLD_M2_APK:-}" ]; then
 else
     echo "NOTE: OLD_M2_APK unset; old-fail wiring leg skipped"
 fi
+echo "== SurfaceView surface path (byte proof, P5c round 2) =="
+# Round 2 on device: 安卓窗口 PASS, 安卓原生窗口 FAIL step 7
+# code=6 (E_NO_WINDOW). Root cause: DEX takeSurface(null) means
+# td_on_native_window_created never fires, and the bootstrap
+# setContentView(TextView) evicted NativeActivity's SurfaceView
+# from the view tree, so no surface existed at all. Fix: native
+# bootstrap addContentView overlay + HAL native driver acquiring
+# the SurfaceView surface via ANativeWindow_fromSurface. Prove
+# from the final .so bytes: native M2 .so carries both strings,
+# activity .so carries no addContentView (carrier separation;
+# fromSurface is in both, the HAL is amalgamated into both).
+# With $OLD2_M2_NATIVE_APK set (a round-2 package), the same
+# proof must FAIL (old-fail/new-pass).
+cat > "$WORK/check_surface.py" <<'PYEOF'
+import sys, zipfile
+apk, so_name = sys.argv[1], sys.argv[2]
+data = zipfile.ZipFile(apk).read("lib/arm64-v8a/lib%s.so" % so_name)
+for needle in (b"addContentView", b"ANativeWindow_fromSurface",
+               b"ANativeWindow_release", b"android/view/SurfaceView",
+               b"findViewById", b"getDecorView"):
+    assert needle in data, "missing %s in %s" % (needle, apk)
+    print("found %s" % needle.decode())
+PYEOF
+python3 "$WORK/check_surface.py" "$WORK/hal-m2-native.apk" halm2 \
+    || fail "hal-m2 native SurfaceView surface path"
+python3 "$WORK/check_surface.py" "$WORK/greeting-native.apk" greeting \
+    || fail "greeting native SurfaceView surface path"
+if python3 - "$WORK/hal-m2-activity.apk" <<'PYEOF'
+import sys, zipfile
+data = zipfile.ZipFile(sys.argv[1]).read("lib/arm64-v8a/libhalm2.so")
+sys.exit(0 if b"addContentView" in data else 1)
+PYEOF
+then
+    fail "activity .so carries addContentView (carrier leak)"
+fi
+pass "native .so: addContentView + ANativeWindow_fromSurface; activity .so: no addContentView"
+if [ -n "${OLD2_M2_NATIVE_APK:-}" ]; then
+    if python3 "$WORK/check_surface.py" "$OLD2_M2_NATIVE_APK" halm2 \
+            >/dev/null 2>&1; then
+        fail "round-2 package passed the surface proof"
+    fi
+    pass "round-2 package FAILs surface proof (old-fail/new-pass)"
+else
+    echo "NOTE: OLD2_M2_NATIVE_APK unset; old-fail surface leg skipped"
+fi
 echo "ALL P5C CHECKS PASS (device M2 not claimed; see examples/hal-m2)"

@@ -22,7 +22,7 @@
 // teardown hook, td_test_reset_activity, and the carrier half of
 // td_test_reset_jni (td_rt_reset_carrier_jni_state, called from R3).
 //
-// Weak symbols do not exist in .ast (P5a #8): the 20 libandroid
+// Weak symbols do not exist in .ast (P5a #8): the 22 libandroid
 // functions the C host build declares weak are resolved once by a
 // dlopen("libandroid.so")/dlsym probe into the table below. On
 // device libandroid.so is present and every slot fills (the C
@@ -169,10 +169,14 @@ fn td_rt_sched_lock() : ptr { return ptr(&g_td_sched_lock[0]); }
 //  14 ANativeWindow_getWidth  15 ANativeWindow_getHeight
 //  16 ANativeWindow_getFormat 17 ANativeWindow_setBuffersGeometry
 //  18 ANativeWindow_lock      19 ANativeWindow_unlockAndPost
+//  20 ANativeWindow_fromSurface (P5c round 2: SurfaceView surface
+//     on the 安卓原生窗口 carrier, where takeSurface(null) means
+//     td_on_native_window_created never fires)
+//  21 ANativeWindow_release   (pairs with the fromSurface ref)
 // ------------------------------------------------------------------
 let g_td_rt_android_state: i32 = 0;  // 0 unprobed, 1 probed
 let g_td_rt_android_handle: ptr = ptr(0);
-let g_td_rt_android_fns: i64[20] = 0;
+let g_td_rt_android_fns: i64[22] = 0;
 
 fn td_rt_android_probe() : void {
     if (g_td_rt_android_state != 0) { return; }
@@ -201,6 +205,8 @@ fn td_rt_android_probe() : void {
     g_td_rt_android_fns[17] = i64(dlsym(h, "ANativeWindow_setBuffersGeometry"));
     g_td_rt_android_fns[18] = i64(dlsym(h, "ANativeWindow_lock"));
     g_td_rt_android_fns[19] = i64(dlsym(h, "ANativeWindow_unlockAndPost"));
+    g_td_rt_android_fns[20] = i64(dlsym(h, "ANativeWindow_fromSurface"));
+    g_td_rt_android_fns[21] = i64(dlsym(h, "ANativeWindow_release"));
 }
 
 fn td_rt_android_fn(idx: i32) : ptr {

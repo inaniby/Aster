@@ -74,7 +74,7 @@ ops 表与描述符表是地址值聚合全局（函数名/字符串/`&global`
 | alloc | common：malloc + 记账，bit0 清零/bit1 页对齐/其余位 E_BADARG，`td_hal_free` 校验 magic 扣账 | 同左 | 同左 |
 | copy | common：memcpy + STLR 屏障，0 字节 no-op，空指针/重叠 E_BADARG | 同左 | 同左 |
 | submit kind1 | common write_pattern 同步执行 + 信号量 | 同左 | E_NOTIMPL |
-| submit kind2 | `td_native_window()` + `td_draw_first_frame(window)`，unlockAndPost 成功（返回 1）后才计 presented；无窗口 E_NO_WINDOW，画失败 E_IO | Choreographer `postFrameCallback(activity)` 立即返回，DEX doFrame(J) → `td_hal_on_frame_presented` 计 presented + 信号量；一帧在途再 submit E_IO | E_NOTIMPL |
+| submit kind2 | `td_hal_native_window()`（真原生窗口优先，否则 SurfaceView surface 经 `ANativeWindow_fromSurface` 包装，见下）+ `td_draw_first_frame(window)`，unlockAndPost 成功（返回 1）后才计 presented；无窗口/无有效 surface E_NO_WINDOW，画失败 E_IO 且失效缓存窗口供重试重取 | Choreographer `postFrameCallback(activity)` 立即返回，DEX doFrame(J) → `td_hal_on_frame_presented` 计 presented + 信号量；一帧在途再 submit E_IO | E_NOTIMPL |
 | wait_fence | common：短自旋 + 条件变量（CLOCK_MONOTONIC）挂起，必须超时，timeout=0 只查一次 | 同左 | 同左 |
 | fill_launch | ANativeWindow 几何（libandroid dlopen 探针 getWidth/getHeight/getFormat）+ format（缺省 RGBA_8888=1） | DEX dispatch 对应表（10 条 forwarding native ↔ TD_EVENT_*，含 nativeOnUiResume/nativeOnFrame 事件 0） | E_NOTIMPL |
 | query_info | common：计数/记账/last_error 真实值，窗口几何同 fill_launch，flags bit0 有窗口/bit1 已 init | common；flags bit2\|bit3，win_w/h/format=0（见偏差） | common；flags 0 |
@@ -109,7 +109,9 @@ test-log.txt）。verdict 必达（第一轮真机无 verdict 后加）：每步
 step 7 retry code=），PASS 行仍是唯一判据；verdict 原子抢占
 只落一行，watchdog 线程 8000ms 无 verdict 落
 `TD-M2 FAIL <当前step> 4`（E_TIMEOUT）+ trylock 快照（快照
-拿不到也不挡 FAIL 行）；pthread_create 失败直接落 FAIL。
+拿不到也不挡 FAIL 行）；pthread_create 失败直接落 FAIL。所有失败路径先 free 两块缓冲
+再落 FAIL 快照（快照 alloc_bytes=0；watchdog 除外，它不能 free
+挂死线程的缓冲）。
 第一轮根因不在 HAL：bootstrap 按定义事件签名表找创建完毕
 （示例无签名声明）静默回退布局文本，事件体从未执行；现按
 lowering 导出的 handler 记录接线，check-p5c 有 BL 字节证明
@@ -123,9 +125,18 @@ alloc_bytes==0，打印 `TD-M2-HOST PASS <target_id>`。
 
 - 安卓窗口 query 的 win_w/win_h/win_format 为 0：该载体无
   ANativeWindow，几何要经 Java View 读，v1 未认领。
-- surface_kind=1（SurfaceView）v1 无实现，submit/fill 不区分
-  surface_kind（按 window 路径走）；DESIGN §5.3 的 SurfaceView
-  禁令背景下不冒充已支持。
+- surface_kind 字段 submit/fill 仍不区分；但安卓原生窗口的帧目标
+  本身就是 SurfaceView surface（第二轮真机 FAIL step7 code=6 后
+  落地，DESIGN §5.3/§5.4）：载体 DEX `takeSurface(null)` 保 View
+  自绘、`td_on_native_window_created` 永不触发，bootstrap 原生档
+  改 `addContentView` 叠加 TextView 保 NativeActivity 的
+  SurfaceView 在树里，driver 经 JNI（activity→getWindow→
+  getDecorView→findViewById(16908290)→遍历子 View IsInstanceOf
+  找 SurfaceView→getHolder→getSurface→isValid）+
+  `ANativeWindow_fromSurface`（探针槽 20，release 槽 21，缓存
+  复用，setBuffersGeometry RGBA_8888 后画帧）；安卓窗口档
+  bootstrap 仍 `setContentView`，不走此路。View 树遍历在 M2
+  线程做（非 UI 线程读层级）是真机验证点。
 - 安卓原生窗口 submit kind2 同步 lock/draw/unlockAndPost：
   这就是该载体的提交本身，presented 只在 post 成功后计；
   不是异步队列。
