@@ -268,6 +268,25 @@ inline Ty ptrStrideType(Ty t) {
     return Ty::I32;
 }
 
+// P5a (#7): the one pointer-arithmetic form is ptr +/- i32, a signed
+// byte offset (not element-scaled). The offset operand must be an
+// integer no wider than i32: codegen sign-extends a W register
+// (ADD/SUB Xd, Xn, Wm, SXTW), so a 64-bit offset would silently
+// truncate and a bool/struct offset has no meaning as a byte count.
+// Sema and Codegen share this predicate so the two passes cannot drift.
+inline bool tyIsPtrOffset(Ty t) {
+    return t.k == Ty::I8 || t.k == Ty::I16 || t.k == Ty::I32 ||
+           t.k == Ty::U8 || t.k == Ty::U16 || t.k == Ty::U32 ||
+           t.k == Ty::Char || t.k == Ty::Enum;
+}
+
+// P5a (#7): ptr +/- i32 keeps the pointer operand's full type -- a
+// ptr<S> stays ptr<S> and a strided ptr<T> keeps its element -- so
+// (p + 8).field and *(p + 4) type as the pointee instead of decaying
+// to an untyped ptr. A CN string decays to a plain ptr: the result
+// points into the bytes, it is not itself a string object.
+inline Ty ptrArithResult(Ty p) { p.isString = false; return p; }
+
 inline uint64_t dimsProduct(const std::vector<uint32_t>& d) {
     uint64_t p = 1; for (uint32_t x : d) p *= x; return p;
 }// v0.23.35-dev: the byte size of a *type* spelled as a sizeof argument, with

@@ -677,7 +677,14 @@ struct Codegen {
             case Expr::Add: {
                 const Ty a=exprType(*e.a),b=exprType(*e.b);
                 if(a==Ty::Ptr&&b==Ty::Ptr)throw Error(loc(e.line,e.col,"invalid pointer arithmetic: ptr + ptr is not supported"));
-                if(a==Ty::Ptr||b==Ty::Ptr)return Ty::Ptr;   // ptr +/- i32 stays ptr
+                if(a==Ty::Ptr||b==Ty::Ptr){
+                    // P5a (#7): mirror Sema -- only ptr + i32 / i32 + ptr,
+                    // result keeps the pointer operand's full type.
+                    const Ty off=a==Ty::Ptr?b:a;
+                    if(!tyIsPtrOffset(off))
+                        throw Error(loc(e.line,e.col,"invalid pointer arithmetic: expected ptr + i32 (byte offset), got offset of type "+tyNameFull(off)));
+                    return ptrArithResult(a==Ty::Ptr?a:b);
+                }
                 return promoteInt(a,b);
             }
             case Expr::Sub: {
@@ -692,7 +699,12 @@ struct Codegen {
                         throw Error(loc(e.line,e.col,"pointer difference requires two pointers to the same element type"));
                     return Ty::I32;
                 }
-                if(a==Ty::Ptr&&b!=Ty::Ptr)return Ty::Ptr;
+                if(a==Ty::Ptr&&b!=Ty::Ptr){
+                    // P5a (#7): mirror Sema -- only ptr - i32 (byte offset).
+                    if(!tyIsPtrOffset(b))
+                        throw Error(loc(e.line,e.col,"invalid pointer arithmetic: expected ptr - i32 (byte offset), got offset of type "+tyNameFull(b)));
+                    return ptrArithResult(a);
+                }
                 if(a==Ty::Ptr||b==Ty::Ptr)throw Error(loc(e.line,e.col,"invalid pointer arithmetic: expected ptr - i32"));
                 return promoteInt(a,b);
             }
