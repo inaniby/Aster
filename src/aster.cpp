@@ -74,6 +74,7 @@ std::string sha256Hex(const std::vector<uint8_t>& v);
 #include "cli/cli.h"
 #include "ir/ir.h"  // P2: Cn* types + g_cn* registry externs (namespace aster)
 #include "parser/t_frontend/t_frontend.h"  // P3: .t frontend (diagnose-t)
+#include "ir/t_lowering.h"  // P3: .t lowering (lower-t / build-t)
 
 using namespace aster;
 // P1 common: dirNameOf -> src/common/common.h + src/common/common.cpp
@@ -10230,6 +10231,93 @@ static int daemonStatusCommand(const std::string& projectDir, const std::string&
     return 0;
 }
 
+// P3 .t lowering commands. lower-t lowers each .t file on its own
+// and prints the对照 summary (cross-file references are recorded as
+// notes, TD-F-301 class); build-t merges the given .t files, lowers
+// once, and runs the existing Sema -> Codegen -> compileProgram ->
+// writeObject -> linkObjects/linkSharedObjects pipeline, exactly the
+// tail build-elf/build-so use for classic sources.
+static int runLowerT(int argc,char**argv){
+    bool dump=false;std::vector<std::string> files;
+    for(int i=2;i<argc;++i){std::string a=argv[i];
+        if(a=="-h"||a=="--help"){std::cout<<"aster lower-t: lower .t (Tiecode) files to classic AST and print the lowering summary.\nusage: aster lower-t [--dump] <file.t>...\n";return 0;}
+        else if(a=="--dump")dump=true;
+        else if(a.rfind("--",0)==0){std::cerr<<"aster lower-t: usage: aster lower-t [--dump] <file.t>...\n";return 2;}
+        else files.push_back(a);}
+    if(files.empty()){std::cerr<<"aster lower-t: usage: aster lower-t [--dump] <file.t>...\n";return 2;}
+    bool allOk=true;
+    for(const auto& file:files){
+        try{
+            aster::TProgram program=aster::tfrontend::parseTFile(file);
+            aster::TLoweringResult result=aster::tLowerProgram(program);
+            std::cout<<"PASS "<<file<<" classes="<<result.classCount
+                     <<" structs="<<result.structs.size()
+                     <<" functions="<<result.functions.size()
+                     <<" methods="<<result.methodCount
+                     <<" external="<<result.externalCount
+                     <<" globals="<<result.globals.size()
+                     <<" strings="<<result.stringLiteralCount
+                     <<" code-blocks="<<result.codeBlockCount
+                     <<" events="<<result.events.size()
+                     <<" layouts="<<result.layouts.size()
+                     <<" bindings="<<result.bindings.size()
+                     <<" notes="<<result.notes.size()<<"\n";
+            if(dump)std::cout<<aster::tLoweringDump(program,result);
+        }catch(const std::exception& e){
+            allOk=false;
+            std::cout<<"FAIL "<<file<<" "<<e.what()<<"\n";
+        }
+    }
+    return allOk?0:1;
+}
+static int runBuildT(int argc,char**argv){
+    bool shared=false,strict=false;std::string output;std::vector<std::string> files;
+    for(int i=2;i<argc;++i){std::string a=argv[i];
+        if(a=="-h"||a=="--help"){std::cout<<"aster build-t: compile .t (Tiecode) files through .t lowering and the AArch64 backend.\nusage: aster build-t [--so] [--strict] <file.t>... -o <output>\n";return 0;}
+        else if(a=="--so")shared=true;
+        else if(a=="--strict")strict=true;
+        else if(a=="-o"){if(i+1>=argc){std::cerr<<"aster build-t: usage: aster build-t [--so] [--strict] <file.t>... -o <output>\n";return 2;}output=argv[++i];}
+        else if(a.rfind("--",0)==0){std::cerr<<"aster build-t: usage: aster build-t [--so] [--strict] <file.t>... -o <output>\n";return 2;}
+        else files.push_back(a);}
+    if(files.empty()||output.empty()){std::cerr<<"aster build-t: usage: aster build-t [--so] [--strict] <file.t>... -o <output>\n";return 2;}
+    aster::TProgram merged;
+    for(const auto& file:files){
+        if(!aster::tfrontend::isTSourcePath(file))throw Error("build-t input is not a .t file: "+file);
+        aster::TProgram program=aster::tfrontend::parseTFile(file);
+        if(merged.sourceFile.empty()){merged.sourceFile=program.sourceFile;merged.packageName=program.packageName;}
+        for(auto& cls:program.classes)merged.classes.push_back(std::move(cls));
+    }
+    aster::TLoweringOptions options;options.strictUnresolved=strict;
+    aster::TLoweringResult result=aster::tLowerProgram(merged,options);
+    for(const auto& note:result.notes)std::cerr<<"aster build-t: note: "<<note<<"\n";
+    bool hasMain=false;
+    for(const auto& fn:result.functions)if(fn.name=="main"&&!fn.external)hasMain=true;
+    if(!shared&&!hasMain){
+        // Library .t files declare no entry point; synthesize a main
+        // returning 0 so the ELF links and runs (the lowered library
+        // code and its runtime initializers still execute first).
+        Function mainFn;mainFn.name="main";mainFn.retType=Ty::I32;
+        Stmt ret(Stmt::Return);ret.expr=E(new Expr(Expr::Num,0));
+        mainFn.body.push_back(std::move(ret));
+        result.functions.push_back(std::move(mainFn));
+        std::cerr<<"aster build-t: note: no entry point in .t sources; synthesized main returning 0\n";
+    }
+    auto funcs=compileProgram(result.functions,result.globals,shared,!shared,false,false,false);
+    if(funcs.empty())throw Error("build-t produced no functions");
+    std::string temp=output+".aster-tmp.o";
+    try{
+        writeObject(temp,funcs,result.globals,shared);
+        if(shared)linkSharedObjects({temp},output,output,{});
+        else linkObjects({temp},output,0x400000,2);
+    }catch(...){std::remove(temp.c_str());throw;}
+    std::remove(temp.c_str());
+    size_t instructions=0;for(const auto& fn:funcs)instructions+=fn.code.size();
+    std::cout<<"Aster v"<<kVersion<<": built .t "<<(shared?"shared object":"ELF")
+             <<" ("<<instructions<<" instructions, "<<funcs.size()<<" functions, "
+             <<result.globals.size()<<" globals, "<<result.notes.size()<<" notes): "<<output<<"\n";
+    return 0;
+}
+
 int main(int argc,char**argv){
     const std::string cmd=canonicalCliCommand(argc>1?argv[1]:"");
     std::string output,soname;std::vector<std::string> needed,sources;bool pic=false,haveOutput=false,haveSoname=false,boundsCheck=false,debugLine=false,compactFrames=false,gcSections=false,stripSymtab=false,verbose=false;
@@ -10696,6 +10784,14 @@ int main(int argc,char**argv){
             // P3: .t frontend only — parse .t files, print per-file
             // PASS/FAIL + first error, exit non-zero on any FAIL.
             return aster::tfrontend::runDiagnoseT(argc,argv);
+        }
+        if(cmd=="lower-t"){
+            // P3: .t lowering对照 — lower each file, print counts.
+            return runLowerT(argc,argv);
+        }
+        if(cmd=="build-t"){
+            // P3: .t lowering + existing backend -> ELF/.so.
+            return runBuildT(argc,argv);
         }
         if(cmd=="diagnose"){
             // Phase 3 (DESIGN.md §6.3): structured diagnostics from the

@@ -13,7 +13,7 @@ project commands.
 Build the compiler (strict build, no warnings):
 
 ```sh
-g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror -Isrc src/aster.cpp src/common/common.cpp src/common/ast.cpp src/lexer/cn_lexer.cpp src/parser/cn_parser.cpp src/parser/cn_formatter.cpp src/sema/sema.cpp src/backend-aarch64/linker.cpp src/packaging/packaging.cpp src/cli/cli.cpp src/ir/ir.cpp src/parser/t_frontend/t_lexer.cpp src/parser/t_frontend/t_code_a.cpp src/parser/t_frontend/t_parser.cpp src/parser/t_frontend/t_frontend.cpp -o aster
+g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror -Isrc src/aster.cpp src/common/common.cpp src/common/ast.cpp src/lexer/cn_lexer.cpp src/parser/cn_parser.cpp src/parser/cn_formatter.cpp src/sema/sema.cpp src/backend-aarch64/linker.cpp src/packaging/packaging.cpp src/cli/cli.cpp src/ir/ir.cpp src/ir/t_lowering.cpp src/parser/t_frontend/t_lexer.cpp src/parser/t_frontend/t_code_a.cpp src/parser/t_frontend/t_parser.cpp src/parser/t_frontend/t_frontend.cpp -o aster
 ```
 
 Hello world — `hello.ast`:

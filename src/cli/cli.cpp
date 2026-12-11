@@ -58,6 +58,8 @@ std::string canonicalCliCommand(const std::string& command) {
         {"服务", "serve"},
         {"诊断", "diagnose"},
         {"诊断结绳", "diagnose-t"},
+        {"降解结绳", "lower-t"},
+        {"构建结绳", "build-t"},
         {"链接可执行文件", "link-obj"},
         {"链接PIE", "link-pie"},
         {"链接共享库", "link-so"},
