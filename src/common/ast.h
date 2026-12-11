@@ -414,6 +414,16 @@ inline bool enumValueFits(int64_t v){return v>=-2147483648LL&&v<=2147483647LL;}
 
 bool initializerFits(Ty t, const Expr& e, int64_t folded);
 
+// P1 backend-aarch64: shared by Codegen (src/backend-aarch64/codegen.h) and
+// Sema; declared here, defined in src/aster.cpp (namespace aster) until the
+// sema module owns them.
+bool constantShape(const Expr& e);
+bool foldedIndex(const Expr& index, int64_t& value);
+bool boolArrayValue(const Expr& e, int64_t& out);
+bool isComparison(Expr::Kind k);
+bool isNullConstant(const Expr& e);
+bool tyAssignable(Ty to, Ty from, const Expr& e);
+
 inline bool caseValueFits(Ty t,int64_t folded){
     switch(t.k){
         case Ty::I8:  return folded>=-128&&folded<=127;

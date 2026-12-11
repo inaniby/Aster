@@ -12,7 +12,18 @@
 #include "cn_diagnostics.hpp"
 #include "cn_lexer.hpp"
 
+// v0.23.13-dev: one definition of the version string. The usage banner used to
+// carry its own copy and drifted (it still said 0.23.12-dev while the binary
+// was 0.23.13-dev), so both places now expand this macro and cannot disagree.
+// (P1 backend-aarch64: moved here from src/aster.cpp so the backend, packaging
+// and cli modules share it.)
+#define ASTER_VERSION_STRING "0.23.82-dev"
+
 namespace aster {
+
+// The version string as a value: the linkers' banners and kUsage expand it
+// through this constant, so they cannot disagree with the macro above.
+inline constexpr const char* kVersion = ASTER_VERSION_STRING;
 
 
 
