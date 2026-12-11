@@ -13,7 +13,7 @@ project commands.
 Build the compiler (strict build, no warnings):
 
 ```sh
-g++ -std=c++17 -O2 -Wall -Wextra -pedantic src/aster.cpp -o aster
+g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror -Isrc src/aster.cpp src/common/common.cpp src/common/ast.cpp -o aster
 ```
 
 Hello world — `hello.ast`:

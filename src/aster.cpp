@@ -50,11 +50,11 @@
 #define ASTER_CN_FRONTEND_AVAILABLE 0
 #endif
 
+#include "common/common.h"
+#include "common/ast.h"
 
-// The directory a path lives in, or "" when it has none. A relative path
-// written inside a source file — @embed's, or `include`'s — resolves against
-// the directory of the file that wrote it, which is C's rule for #include.
-std::string dirNameOf(const std::string& p){size_t s=p.find_last_of('/');return s==std::string::npos?std::string():p.substr(0,s);}
+using namespace aster;
+// P1 common: dirNameOf -> src/common/common.h + src/common/common.cpp
 
 // v0.23.13-dev: one definition of the version string. The usage banner used to
 // carry its own copy and drifted (it still said 0.23.12-dev while the binary
@@ -128,19 +128,12 @@ std::string sha256Hex(const std::vector<uint8_t>& v);
 
 namespace {
 constexpr const char* kVersion = ASTER_VERSION_STRING;
-struct Error : std::runtime_error { using std::runtime_error::runtime_error; };
+// P1 common: Error -> src/common/common.h
 // A depth counter for recursively walking the AST. The parser bounds nesting
 // it builds directly, but a long left-associative chain (`a+a+a+...`) is deep
 // on the left while the parser builds it iteratively; sema/codegen then walk
 // that depth. This turns a stack overflow into a diagnostic.
-struct RecursionGuard {
-    unsigned& d; unsigned limit; const char* what;
-    RecursionGuard(unsigned& depth,unsigned maxDepth,const char* label)
-        :d(depth),limit(maxDepth),what(label){
-        if(++d>limit){--d;throw Error(std::string(what)+" is nested too deeply (max "+std::to_string(limit)+")");}
-    }
-    ~RecursionGuard(){--d;}
-};
+// P1 common: RecursionGuard -> src/common/common.h
 // v0.23.85-dev (limits batch 3): the parser/lowering nesting caps, now
 // configurable instead of hard-coded. --max-nesting-depth (default 256,
 // like Clang's -fbracket-depth) bounds how deep the recursive-descent
@@ -153,56 +146,24 @@ struct RecursionGuard {
 // --max-nesting-depth). Defaults are unchanged, so every program that
 // compiled before still compiles. Set once per process from main()
 // (applyDepthOpts) before any compile runs.
-static unsigned g_maxParseDepth=256;
-static unsigned g_maxLoweringDepth=2048;
-std::string readFile(const std::string& p) {
-    std::ifstream f(p, std::ios::binary);
-    if (!f) throw Error("cannot open input: " + p);
-    return {std::istreambuf_iterator<char>(f), {}};
-}
+// P1 common: g_maxParseDepth -> src/common/common.h + src/common/common.cpp
+// P1 common: g_maxLoweringDepth -> src/common/common.h + src/common/common.cpp
+// P1 common: readFile -> src/common/common.h + src/common/common.cpp
 
-// v0.23.77-dev (host adaptation): every image this compiler writes is AArch64,
-// whatever the machine it was built on. On a native AArch64 host execv()
-// succeeds and the fallback is never entered; on an x86 CI/dev box the kernel
-// answers ENOEXEC, so the *same* image is retried under qemu-aarch64 user-mode
-// emulation. `aster run` and `aster test` share this helper so both commands
-// keep the same argv, exit code and binary on both kinds of host — no assertion
-// is relaxed and the cross-development path stays usable. Returns only on
-// failure, with errno set to the original exec error.
-static void execAarch64Image(const std::string& image,const std::vector<std::string>& args){
-    std::vector<char*> av;
-    av.push_back(const_cast<char*>(image.c_str()));
-    for(const auto& a:args)av.push_back(const_cast<char*>(a.c_str()));
-    av.push_back(nullptr);
-    ::execv(image.c_str(),av.data());
-    const int execErrno=errno;
-    if(execErrno==ENOEXEC){
-        std::vector<char*> qv;
-        qv.push_back(const_cast<char*>("qemu-aarch64"));
-        if(::access("/usr/aarch64-linux-gnu",F_OK)==0){
-            qv.push_back(const_cast<char*>("-L"));
-            qv.push_back(const_cast<char*>("/usr/aarch64-linux-gnu"));
-        }
-        qv.push_back(const_cast<char*>(image.c_str()));
-        for(const auto& a:args)qv.push_back(const_cast<char*>(a.c_str()));
-        qv.push_back(nullptr);
-        ::execvp("qemu-aarch64",qv.data());
-    }
-    errno=execErrno;
-}
+// P1 common: execAarch64Image -> src/common/common.h + src/common/common.cpp
 
 // Source-line cache so that diagnostics can show the offending line and a caret.
 // Every parser/lexer diagnostic ends its message with " at L:C"; the top-level
 // handler parses that suffix and renders the context. The AST compile entry
 // points call setSourceCache() right before parsing.
-std::string g_srcFile;
-std::vector<std::string> g_srcLines;
+// P1 common: g_srcFile -> src/common/common.h + src/common/common.cpp
+// P1 common: g_srcLines -> src/common/common.h + src/common/common.cpp
 // v0.23.77-dev (audit A-15): when a diagnostic comes out of an included file,
 // the reporter must name that file and echo its line. The include parser
 // fills these in as the exception passes through it: by the time main prints
 // the message the sub-parse has already been unwound, so a swap would be
 // undone before anyone read it.
-std::string g_diagFile;
+// P1 common: g_diagFile -> src/common/common.h + src/common/common.cpp
 // Diag-cache sharing (§2): g_diagLines used to be an owning vector, so every
 // cnLoadDiagnosticLines hit copied the whole cached line table into it and
 // every switch first destroyed the previous table (~8.6 ms/file, §1). It is
@@ -225,39 +186,19 @@ std::string g_diagFile;
 // it. If diagCache ever gains an erase/clear, this pointer must be
 // re-audited first. cnClearDiagLines nulls the pointer BEFORE clearing the
 // owned vector, so the pointer can never name a just-destroyed buffer.
-const std::vector<std::string>* g_diagLinesPtr = nullptr;
-std::vector<std::string> g_diagLinesOwned;
-static const std::vector<std::string> kEmptyDiagLines;
-static void cnClearDiagLines() {
-    g_diagLinesPtr = nullptr;
-    g_diagLinesOwned.clear();
-}
+// P1 common: g_diagLinesPtr -> src/common/common.h + src/common/common.cpp
+// P1 common: g_diagLinesOwned -> src/common/common.h + src/common/common.cpp
+// P1 common: kEmptyDiagLines -> src/common/common.h + src/common/common.cpp
+// P1 common: cnClearDiagLines -> src/common/common.h + src/common/common.cpp
 // CN semantic and package errors are raised after parsing, where the source
 // language is still known only by the CN command path.  Keep that context for
 // the common top-level reporter so those errors receive the same code and
 // localized summary as lexer/parser errors.
-bool g_cnDiagnosticActive = false;
-aster_cn::Language g_cnDiagnosticLanguage = aster_cn::Language::Zh;
-static void setSourceCache(const std::string& path, const std::string& text) {
-    g_srcFile = path;
-    g_srcLines.clear();
-    std::string cur;
-    for (char ch : text) {
-        if (ch == '\n') { g_srcLines.push_back(std::move(cur)); cur.clear(); }
-        else if (ch != '\r') cur.push_back(ch);
-    }
-    g_srcLines.push_back(std::move(cur));
-}
+// P1 common: g_cnDiagnosticActive -> src/common/common.h + src/common/common.cpp
+// P1 common: g_cnDiagnosticLanguage -> src/common/common.h + src/common/common.cpp
+// P1 common: setSourceCache -> src/common/common.h + src/common/common.cpp
 // Expand tabs to 8-column stops; returns the visual width alongside the text.
-static std::string expandTabs(const std::string& s, unsigned* visWidth = nullptr) {
-    std::string out; unsigned v = 0;
-    for (char ch : s) {
-        if (ch == '\t') { unsigned next = ((v / 8) + 1) * 8; out.append(next - v, ' '); v = next; }
-        else { out.push_back(ch); ++v; }
-    }
-    if (visWidth) *visWidth = v;
-    return out;
-}
+// P1 common: expandTabs -> src/common/common.h + src/common/common.cpp
 // Print a compiler diagnostic. When `msg` ends with " at L:C" and that line is
 // known, also print the source line and a caret under column C. Otherwise the
 // message is printed verbatim. The exact message text is preserved (it still
@@ -268,65 +209,13 @@ static std::string expandTabs(const std::string& s, unsigned* visWidth = nullptr
 // (line==0) keep the bare message and fall back to the single-line diagnostic.
 // The reported message text is preserved (it still carries " at L:C"), so the
 // existing `grep -F` assertions in the test suite keep passing unchanged.
-static std::string loc(unsigned line,unsigned col,std::string msg){
-    if(line==0) return msg;
-    msg += " at ";
-    msg += std::to_string(line);
-    msg += ':';
-    msg += std::to_string(col);
-    return msg;
-}
+// P1 common: loc -> src/common/common.h + src/common/common.cpp
 // Render a compiler diagnostic to text — the exact bytes reportError()
 // prints. Parallel-build workers render the diagnostic in the child
 // (where the source-line globals are set) and hand the text to the
 // parent to print, so a parallel failure reads exactly like a serial one.
-static std::string renderError(const std::string& msg) {
-    const std::string rendered = g_cnDiagnosticActive
-        ? aster_cn::decorateDiagnostic(msg, g_cnDiagnosticLanguage) : msg;
-    const std::string& diagnostic = rendered;
-    const bool fromInclude = !g_diagFile.empty();
-    const char* file = fromInclude ? g_diagFile.c_str()
-                                   : (g_srcFile.empty() ? "<source>" : g_srcFile.c_str());
-    const std::vector<std::string>& srcLines = fromInclude
-        ? (g_diagLinesPtr ? *g_diagLinesPtr : kEmptyDiagLines) : g_srcLines;
-    size_t at = diagnostic.rfind(" at ");
-    unsigned ln = 0, col = 0; bool haveLoc = false;
-    if (at != std::string::npos) {
-        const char* p = diagnostic.c_str() + at + 4;
-        char* end = nullptr;
-        unsigned long L = std::strtoul(p, &end, 10);
-        if (end && *end == ':') {
-            char* end2 = nullptr;
-            unsigned long C = std::strtoul(end + 1, &end2, 10);
-            if (end2 && *end2 == '\0') { ln = (unsigned)L; col = (unsigned)C; haveLoc = true; }
-        }
-    }
-    std::ostringstream out;
-    if (haveLoc) {
-        out << "aster: " << file << ":" << ln << ":" << col << ": error: " << diagnostic << "\n";
-        if (ln > 0 && ln - 1 < srcLines.size()) {
-            const std::string& raw = srcLines[ln - 1];
-            std::string disp = expandTabs(raw);
-            out << "    " << disp << "\n";
-            std::string pointer = "    ";
-            unsigned target = col > 0 ? col - 1 : 0;
-            unsigned v = 0;
-            for (char ch : raw) {
-                if (v >= target) break;
-                if (ch == '\t') { unsigned next = ((v / 8) + 1) * 8; while (v < next) { pointer.push_back(' '); ++v; } }
-                else { pointer.push_back(' '); ++v; }
-            }
-            pointer.push_back('^');
-            out << pointer << "\n";
-        }
-    } else {
-        out << "aster: error: " << diagnostic << "\n";
-    }
-    return out.str();
-}
-static void reportError(const std::string& msg) {
-    std::cerr << renderError(msg);
-}
+// P1 common: renderError -> src/common/common.h + src/common/common.cpp
+// P1 common: reportError -> src/common/common.h + src/common/common.cpp
 
 // ---- Phase 3: structured diagnostics (`aster diagnose`, DESIGN.md §6.3) ----
 // A diagnostic is the same error `aster build` would print, in structured
@@ -340,37 +229,8 @@ static void reportError(const std::string& msg) {
 // aster.proj order, then the front half, then the first TU in source
 // order); it never aggregates multiple errors, because build stops at the
 // first one too.
-struct DiagEntry {
-    std::string file;
-    long line = 0;
-    long col = 0;
-    std::string message;
-    std::string level = "error";
-};
-static DiagEntry diagFromException(const std::string& msg) {
-    DiagEntry d;
-    const std::string diagnostic = g_cnDiagnosticActive
-        ? aster_cn::decorateDiagnostic(msg, g_cnDiagnosticLanguage) : msg;
-    size_t at = diagnostic.rfind(" at ");
-    if (at != std::string::npos) {
-        const char* p = diagnostic.c_str() + at + 4;
-        char* end = nullptr;
-        unsigned long L = std::strtoul(p, &end, 10);
-        if (end && *end == ':') {
-            char* end2 = nullptr;
-            unsigned long C = std::strtoul(end + 1, &end2, 10);
-            if (end2 && *end2 == '\0') {
-                d.line = (long)L;
-                d.col = (long)C;
-                d.message = diagnostic.substr(0, at);
-                d.file = !g_diagFile.empty() ? g_diagFile : g_srcFile;
-                return d;
-            }
-        }
-    }
-    d.message = diagnostic;
-    return d;
-}
+// P1 common: DiagEntry -> src/common/common.h
+// P1 common: diagFromException -> src/common/common.h + src/common/common.cpp
 // B-P4: an error raised while parsing or lowering a file that is not the
 // driver's current source must still name the file it came from.
 // reportError() prints g_diagFile when it is set (audit A-15, which did
@@ -378,172 +238,29 @@ static DiagEntry diagFromException(const std::string& msg) {
 // the file here instead of leaving the driver's file in place. Loading
 // the lines is best-effort: a file that cannot be read still gets its
 // name right, only the caret echo is lost.
-static void cnLoadDiagnosticLines(const std::string& path) {
-    g_diagFile = path;
-    cnClearDiagLines();
-    // v0.23.85-dev (parallel build): this used to re-read the file
-    // char-by-char on every call, and per-source lowering switches files
-    // once per declaration (~151 calls per TU over the same 21 files:
-    // ~144 ms of every ~385 ms TU compile, phase timers). Read in bulk
-    // like setSourceCache, and cache the split lines keyed by path +
-    // size + mtime, so a re-visit is a pointer at the cached lines
-    // (diag-cache sharing §2: no whole-vector copy, no destruction of
-    // the previous table on switch). A same-size same-mtime rewrite
-    // could show a stale caret echo in the (error-only) diagnostic; the
-    // message text itself is unaffected.
-    struct DiagCacheEntry { uint64_t size = 0; std::filesystem::file_time_type mtime{}; std::vector<std::string> lines; };
-    static std::map<std::string, DiagCacheEntry> diagCache;
-    std::error_code diagEc;
-    const uint64_t diagSize = std::filesystem::file_size(path, diagEc);
-    const auto diagMtime = std::filesystem::last_write_time(path, diagEc);
-    bool diagHit = false;
-    if (!diagEc) {
-        const auto it = diagCache.find(path);
-        if (it != diagCache.end() && it->second.size == diagSize && it->second.mtime == diagMtime) {
-            g_diagLinesPtr = &it->second.lines;
-            diagHit = true;
-        }
-    }
-    if (!diagHit) {
-        std::string diagText;
-        try { diagText = readFile(path); } catch (const Error&) { diagText.clear(); }
-        if (!diagText.empty() || !diagEc) {
-            std::vector<std::string> diagLines;
-            std::string cur;
-            for (char ch : diagText) {
-                if (ch == '\n') { diagLines.push_back(std::move(cur)); cur.clear(); }
-                else if (ch != '\r') cur.push_back(ch);
-            }
-            diagLines.push_back(std::move(cur));
-            if (!diagEc) {
-                diagCache[path] = DiagCacheEntry{diagSize, diagMtime, std::move(diagLines)};
-                g_diagLinesPtr = &diagCache[path].lines;
-            } else {
-                // Stat failed: lines are still echoed (as before), just not
-                // cached. Park them in the owned fallback, never a local.
-                g_diagLinesOwned = std::move(diagLines);
-                g_diagLinesPtr = &g_diagLinesOwned;
-            }
-        }
-    }
-}
+// P1 common: cnLoadDiagnosticLines -> src/common/common.h + src/common/common.cpp
 // Set-if-empty, for an error already propagating out of a nested parse:
 // the innermost file owns the diagnostic and an outer one must not
 // overwrite it (the A-15 rule).
-static void cnNoteDiagnosticFile(const std::string& path) {
-    if (path.empty() || !g_diagFile.empty()) return;
-    cnLoadDiagnosticLines(path);
-}
+// P1 common: cnNoteDiagnosticFile -> src/common/common.h + src/common/common.cpp
 // Overwrite-if-changed, for lowering: as the merged program is walked one
 // declaration at a time, the file of the declaration being lowered is the
 // file any error it raises belongs to — direct throws and nested helpers
 // alike, since the helpers only ever see line/column. Re-reading is
 // skipped while the file does not change.
-static void cnSetDiagnosticFile(const std::string& path) {
-    if (path.empty() || path == g_diagFile) return;
-    cnLoadDiagnosticLines(path);
-}
-uint64_t alignUp(uint64_t n,uint64_t a){return (n+a-1u)&~(a-1u);}
+// P1 common: cnSetDiagnosticFile -> src/common/common.h + src/common/common.cpp
+// P1 common: alignUp -> src/common/common.h
 
-enum class TK { End, Ident, Number, String,
-    Char,                // v0.23.50-dev: the character literal — 'a' lexes to a Char token carrying its byte value (0..255)
-    Fn, Extern, Main, Let, Return, If, Else, While, For, Break, Continue, I32, Ptr, Bool, Void,
-    Switch, Case, Default, // v0.23.49-dev: the switch statement — Pascal semantics, so no fallthrough and no per-case break
-    I8, I16, I64, U8, U16, U32,   // integer type keywords
-    U64,                 // v0.23.48-dev: the 64-bit unsigned integer — the cast target the language was missing
-    True, False,         // v0.23.25-dev: Bool literals — the first the language has had
-    Struct,              // v0.23.5-dev (P3.3): struct declarations
-    Enum,                // v0.23.61-dev: enum declarations — C-style named integer constants over an i32
-    Type,                // v0.23.67-dev: `type Name = T;` — a type alias, expanded where a type is spelled
-    Const,               // v0.23.67-dev: `const x : T = e;` — a binding no assignment may change
-    Include,             // v0.23.13-dev (P3.4): include "file.ast" declaration sharing
-    LParen, RParen, LBrace, RBrace, Colon, Semi, Comma, Arrow, Eq, EqEq, Ne,
-    Lt, Le, Gt, Ge, Plus, Minus, Star, Slash, LBracket, RBracket, At, And, Or, Not,
-    // v0.23.17-dev (round 1): the rest of the C operator set. `Amp` doubles as
-    // bitwise AND — it is address-of only where an operand may begin, which is
-    // exactly where primary() sees it, so `a & b` and `&a` cannot be confused.
-    Percent, Shl, Shr, BitXor, BitOr, Tilde, Question,
-    PlusEq, MinusEq, StarEq, SlashEq, PercentEq, ShlEq, ShrEq, AndEq, OrEq, XorEq,
-    PlusPlus, MinusMinus,
-    Dot, Amp,            // v0.23.5-dev (P3.3): '.' field access, '&' address-of
-    CharType,            // v0.23.69-dev: the `char` type keyword (distinct from the `Char` literal token)
-    Union,               // v0.23.70-dev: Union names a `union U { ... }` declaration
-    Do };                // v0.23.77-dev: `do { ... } while (cond);` — the loop body first
+// P1 common: TK -> src/common/ast.h
 // v0.23.77-dev: a hint for a misspelt callee. The diagnostic keeps its exact
 // prefix ("call to undeclared function: NAME") so every suite that greps for it
 // still matches; the hint is appended, and only when a declared function is
 // within two edits or starts with the name (a unique prefix). Nothing is added
 // when nothing is close, so an unknown name reads exactly as it always did.
-static std::string nearestFrom(const std::string& want,const std::vector<std::string>& cands){
-    auto edits=[&](const std::string& a,const std::string& b){
-        const size_t n=a.size(),m=b.size();
-        std::vector<size_t> prev(m+1),cur(m+1);
-        for(size_t j=0;j<=m;++j)prev[j]=j;
-        for(size_t i=1;i<=n;++i){
-            cur[0]=i;
-            for(size_t j=1;j<=m;++j){
-                const size_t sub=prev[j-1]+(a[i-1]==b[j-1]?0u:1u);
-                cur[j]=std::min(sub,std::min(prev[j]+1,cur[j-1]+1));
-            }
-            prev.swap(cur);
-        }
-        return prev[m];
-    };
-    std::string best;
-    size_t bestD=3;
-    for(const auto& cand:cands){
-        if(cand==want)continue;
-        const size_t d=edits(want,cand);
-        const size_t shorter=std::min(want.size(),cand.size());
-        if(d<=2&&d<shorter&&d<bestD){bestD=d;best=cand;}
-    }
-    if(best.empty()&&want.size()>=2){
-        for(const auto& cand:cands){
-            if(cand.size()>want.size()&&cand.compare(0,want.size(),want)==0){
-                if(!best.empty())return std::string();
-                best=cand;
-            }
-        }
-    }
-    return best;
-}
-static std::string nearestDeclared(const std::string& want,const std::map<std::string,size_t>& names){
-    auto edits=[&](const std::string& a,const std::string& b){
-        const size_t n=a.size(),m=b.size();
-        std::vector<size_t> prev(m+1),cur(m+1);
-        for(size_t j=0;j<=m;++j)prev[j]=j;
-        for(size_t i=1;i<=n;++i){
-            cur[0]=i;
-            for(size_t j=1;j<=m;++j){
-                const size_t sub=prev[j-1]+(a[i-1]==b[j-1]?0u:1u);
-                cur[j]=std::min(sub,std::min(prev[j]+1,cur[j-1]+1));
-            }
-            prev.swap(cur);
-        }
-        return prev[m];
-    };
-    std::string best;
-    size_t bestD=3;
-    for(const auto& kv:names){
-        const std::string& cand=kv.first;
-        if(cand==want)continue;
-        const size_t d=edits(want,cand);
-        const size_t shorter=std::min(want.size(),cand.size());
-        if(d<=2&&d<shorter&&d<bestD){bestD=d;best=cand;}
-    }
-    if(best.empty()&&want.size()>=2){
-        for(const auto& kv:names){
-            const std::string& cand=kv.first;
-            if(cand.size()>want.size()&&cand.compare(0,want.size(),want)==0){
-                if(!best.empty())return std::string();   // ambiguous: say nothing
-                best=cand;
-            }
-        }
-    }
-    return best;
-}
+// P1 common: nearestFrom -> src/common/common.h + src/common/common.cpp
+// P1 common: nearestDeclared -> src/common/common.h + src/common/common.cpp
 
-struct Token { TK k; std::string s; unsigned line, col; };
+// P1 common: Token -> src/common/ast.h
 class Lexer {
     const std::string& s; size_t p=0; unsigned line=1, col=1;
     char peek(size_t n=0) const { return p+n<s.size()?s[p+n]:'\0'; }
@@ -824,61 +541,7 @@ public:
         return v;
     }
 };
-// ---------------------------------------------------------------------------
-// Value types (v0.23.2-dev, P3.2)
-//
-// One enumeration describes what a slot, a parameter, a return value, a global
-// or an array element holds. Before this release the answer was split across a
-// handful of booleans (`isPtr`, `isBool`, `paramPtr`, `paramBool`, ...) that
-// every consumer had to interpret in the same order; adding a fifth width would
-// have meant threading another boolean through each of them.
-//
-// The type decides three things downstream:
-//   * how many bytes a value occupies in memory        (tySize)
-//   * whether it lives in a 32-bit W or 64-bit X register (tyIs64)
-//   * which condition code a comparison of it uses      (signed vs unsigned)
-//
-// U8/U16 are 1- and 2-byte *memory* values: loading one zero-extends it into a
-// W register, and storing one truncates. Bool is a 4-byte 0/1, unchanged.
-//
-// v0.23.5-dev (P3.3) turns the enumeration into a (Kind, struct-index) pair.
-// A struct type needs to say *which* struct, and a pointer needs to be able to
-// say what it points at, so the extra index rides along in every Ty instead of
-// travelling beside it in a parallel map that could drift out of step:
-//
-//   k == Struct            -> a struct value; sid names the struct
-//   k == Ptr && sid >= 0   -> a pointer to that struct (`ptr<S>`)
-//   otherwise              -> sid is -1 and carries no meaning
-//
-// The Kind keeps the spelling `Ty::I32`, so every site that asks "is this a
-// pointer?" or "how wide is it?" reads exactly as it did before.
-struct Ty {
-    enum Kind { I8, I16, I32, U32, U8, U16, I64, U64, Ptr, Bool, Enum, Struct, Char, Void,
-                // v0.23.77-dev: the floating-point family. f64 is an eight-byte
-                // IEEE-754 double; it lives in the FP register bank, never in the
-                // integer bank, so every width rule names it explicitly.
-                // f32 is the four-byte single beside it, the same bank's low half.
-                F32, F64 };
-    Kind k = I32;
-    int sid = -1;                      // struct-table index; see above
-    bool isString = false;             // first-class CN UTF-8 string, stored as a ptr
-    // v0.23.34-dev: a pointer may carry the *element* it strides over, so
-    // `p[i]` can scale by the element's real width instead of a hard-coded 4
-    // and `&arr` can hand over an array of any element width (i64/u8/u16/ptr/S).
-    // The element rides along as (ekind, esid) rather than as a nested Ty — a
-    // Ty is not complete inside its own definition — and `ew` is its width in
-    // bytes, or -1 when the pointer is untyped (the legacy `ptr`, a null, an
-    // address taken from an int, or a `ptr<S>`), which is what makes a strided
-    // pointer and a `ptr<S>` two different shapes rather than one.
-    int ew = -1;
-    Kind ekind = I32;
-    int esid = -1;
-    constexpr Ty(Kind kk = I32) : k(kk), sid(-1), ew(-1), ekind(I32), esid(-1) {}
-    static Ty ofStruct(int id) { Ty t(Struct); t.sid = id; return t; }
-    static Ty ofEnum(int id) { Ty t(Enum); t.sid = id; return t; }
-    static Ty ptrTo(int id) { Ty t(Ptr); t.sid = id; return t; }
-    static Ty string() { Ty t(Ptr); t.isString = true; return t; }
-};
+// P1 common: Ty -> src/common/ast.h
 // Comparing a Ty against a Kind is what nearly every call site does. Both
 // argument orders are spelled out so no call ever resolves through the
 // implicit Kind -> Ty conversion and turns into an ambiguity.
@@ -887,28 +550,18 @@ struct Ty {
 // unused ones are marked rather than deleted -- clang's -Wunused-function does
 // fire on an inline function that nothing calls (gcc's does not), and this file
 // is built with -Werror on both.
-[[maybe_unused]] inline bool operator==(const Ty& a, Ty::Kind b) { return a.k == b; }
-[[maybe_unused]] inline bool operator==(Ty::Kind a, const Ty& b) { return b.k == a; }
-[[maybe_unused]] inline bool operator!=(const Ty& a, Ty::Kind b) { return a.k != b; }
-[[maybe_unused]] inline bool operator!=(Ty::Kind a, const Ty& b) { return b.k != a; }
-[[maybe_unused]] inline bool operator==(const Ty& a, const Ty& b) { return a.k == b.k && a.sid == b.sid && a.isString == b.isString; }
-[[maybe_unused]] inline bool operator!=(const Ty& a, const Ty& b) { return !(a == b); }
-[[maybe_unused]] inline bool operator<(const Ty& a, const Ty& b) {
-    if (a.k != b.k) return a.k < b.k;
-    if (a.sid != b.sid) return a.sid < b.sid;
-    return a.isString < b.isString;
-}
+// P1 common: Ty operators -> src/common/ast.h
 // v0.23.37-dev: a function type, carried *beside* a ptr variable rather than
 // as a distinct Ty. A fn-pointer keeps the storage type Ty::Ptr, so gen(Var)
 // addressing and the default byte width are untouched; this parallel record
 // holds the signature an indirect call may consult (parameter types and the
 // return type), exactly as the element type rides beside a ptr<…>.
-struct FuncSig { std::vector<Ty> params; Ty ret=Ty::I32; };
+// P1 common: FuncSig -> src/common/ast.h
 // v0.23.38-dev: one parameter's function type — whether it declares one at
 // all, and the signature if it does. The flag is needed because `fn() : i32`
 // is a real signature whose parameter list is empty, and "no signature
 // declared" has to stay distinguishable from it.
-struct ParamSig { bool isFunc=false; FuncSig sig; };
+// P1 common: ParamSig -> src/common/ast.h
 // B2: a first-class CN string (`string`/`字符串`, Ty::string()) and a bare
 // traditional pointer (`ptr`/`指针`, Ty::Ptr) are the same value at runtime:
 // an eight-byte pointer at UTF-8 text (A-7 verified byte-identical under
@@ -927,28 +580,11 @@ struct ParamSig { bool isFunc=false; FuncSig sig; };
 // (ew/ekind/esid), so exact equality is spelled out here too. A string
 // still does not match a typed pointer, and a typed pointer still does
 // not match a string.
-[[maybe_unused]] static bool tyTextPtrEquivalent(Ty a, Ty b) {
-    if (a.k == b.k && a.sid == b.sid && a.isString == b.isString &&
-        a.ew == b.ew && a.ekind == b.ekind && a.esid == b.esid) return true;
-    const auto isStringPointer = [](Ty t) {
-        return t.k == Ty::Ptr && t.sid < 0 && t.ew < 0 && t.isString;
-    };
-    const auto isBarePointer = [](Ty t) {
-        return t.k == Ty::Ptr && t.sid < 0 && t.ew < 0 && !t.isString;
-    };
-    return (isStringPointer(a) && isBarePointer(b)) ||
-           (isBarePointer(a) && isStringPointer(b));
-}
+// P1 common: tyTextPtrEquivalent -> src/common/ast.h
 // B2: a function type compares by its signature under the same string/ptr
 // equivalence (the bare backend type `ptr` does not carry it), mirroring
 // cnGlobalDeclarationsMatch.
-[[maybe_unused]] static bool tyFuncSigEquivalent(const FuncSig& a, const FuncSig& b) {
-    if (a.params.size() != b.params.size()) return false;
-    if (!tyTextPtrEquivalent(a.ret, b.ret)) return false;
-    for (size_t index = 0; index < a.params.size(); ++index)
-        if (!tyTextPtrEquivalent(a.params[index], b.params[index])) return false;
-    return true;
-}
+// P1 common: tyFuncSigEquivalent -> src/common/ast.h
 // ---------------------------------------------------------------------------
 // Struct types (v0.23.5-dev, P3.3)
 //
@@ -976,93 +612,39 @@ struct ParamSig { bool isFunc=false; FuncSig sig; };
 // v0.23.37-dev. The layout is untouched — a fn-pointer field is an eight-byte
 // ptr — but a call through the field can now be checked and staged by the
 // signature, which is the whole point of writing the type down.
-struct StructField { std::string name; Ty ty; uint32_t offset = 0; uint32_t len = 0; std::vector<uint32_t> dims;
-                     FuncSig funcSig; bool isFunc = false; bool isString = false;
-                     int cnVisibility = 0; int cnOwnerClassId = -1; std::string cnSourceFile = {};
-                     // v0.23.82-dev [fc]: the signature of the fn value this
-                     // field's function returns, when it returns one — beside
-                     // the field's own call signature, exactly as a Function
-                     // carries returnFuncSig beside its own. A vtable slot
-                     // field (cn lowering) or a classic fn field whose type
-                     // is `fn(…): <fn>` fills it; a FieldCall through the
-                     // field is then checked for what it returns.
-                     // The default initializer keeps the existing
-                     // aggregate initializers warning-free under
-                     // -Werror=missing-field-initializers.
-                     bool returnIsFunc = false; FuncSig returnFuncSig{};
-                     // v0.23.82-dev [fv-init] (A): one order further — the
-                     // signature of the fn the field's returned fn returns,
-                     // when it returns one. A vtable slot field copies it
-                     // from CnClassMethodInfo.returnReturnFuncSig; a classic
-                     // field of type `fn(): fn(): <fn>` captures it from the
-                     // third pending slot. A FieldCall through the field is
-                     // then checked one order deeper (its R), the same way
-                     // the first-order slot checks its S.
-                     bool returnReturnIsFunc = false; FuncSig returnReturnFuncSig{}; };
-struct StructDef {
-    std::string name;
-    std::vector<StructField> fields;
-    uint32_t size = 0, align = 1;
-    // v0.23.70-dev: a union reuses the struct table and every struct code path;
-    // the only difference is that all its members overlap at offset 0 and its
-    // size is the widest member, not the sum. It stays a Ty::Struct.
-    bool isUnion = false;
-    const StructField* find(const std::string& n) const {
-        for (const auto& f : fields) if (f.name == n) return &f;
-        return nullptr;
-    }
-};
+// P1 common: StructField -> src/common/ast.h
+// P1 common: StructDef -> src/common/ast.h
 // v0.23.70-dev: one place decides the noun in a diagnostic, so a union never
 // has to say "struct" while the struct spelling stays byte-for-byte what every
 // existing suite asserts.
-static const char* structKindName(const StructDef& s){ return s.isUnion ? "union" : "struct"; }
+// P1 common: structKindName -> src/common/ast.h
 
 // v0.23.77-dev: the same nearest-name hint for a misspelt *field* - the
 // candidates are that struct's own field names. The message keeps its exact
 // prefix ("struct 'S' has no field named 'x'"), so the substring-pinned suites
 // still match, and nothing is appended when no field is close.
-static std::string nearestFieldName(const std::string& want,const StructDef& sd){
-    std::vector<std::string> cands;
-    for(const auto& fld:sd.fields)cands.push_back(fld.name);
-    return nearestFrom(want,cands);
-}
-static std::string noFieldMsg(const StructDef& sd,const std::string& name){
-    std::string msg="struct '"+sd.name+"' has no field named '"+name+"'";
-    const std::string near=nearestFieldName(name,sd);
-    if(!near.empty())msg+=" (did you mean '"+near+"'?)";
-    return msg;
-}
+// P1 common: nearestFieldName -> src/common/ast.h
+// P1 common: noFieldMsg -> src/common/ast.h
 // v0.23.61-dev: an enum is a nominal i32. Its enumerators are compile-time
 // integer constants (folded to Num at parse time in primary()), and the enum
 // name is a type spelling that resolves to Ty::Enum(sid). Two enums are
 // distinct nominal types even though both are four-byte signed integers.
-struct EnumConst { std::string name; int64_t value; };
-struct EnumDef {
-    std::string name;
-    std::vector<EnumConst> consts;
-};
+// P1 common: EnumConst -> src/common/ast.h
+// P1 common: EnumDef -> src/common/ast.h
 // Filled in by the parser as it reads the declarations, before any type is
 // measured: a field's struct type must already be in the table, so a struct
 // has to be declared before it is used, exactly as in C.
-static std::vector<StructDef> g_structs;
-static std::map<std::string, int> g_structIndex;
-static const StructDef& structOf(int sid) {
-    if (sid < 0 || (size_t)sid >= g_structs.size())
-        throw Error("internal compiler error: struct index out of range");
-    return g_structs[(size_t)sid];
-}
+// P1 common: g_structs -> src/common/ast.h + src/common/ast.cpp
+// P1 common: g_structIndex -> src/common/ast.h + src/common/ast.cpp
+// P1 common: structOf -> src/common/ast.h
 // v0.23.61-dev: the enum tables, mirroring the struct tables.
-static std::vector<EnumDef> g_enums;
-static std::map<std::string, int> g_enumIndex;
+// P1 common: g_enums -> src/common/ast.h + src/common/ast.cpp
+// P1 common: g_enumIndex -> src/common/ast.h + src/common/ast.cpp
 // Enumerator name -> folded value. Populated during parsing so primary() can
 // fold `Red` to its integer at the very first reference.
-static std::map<std::string, int64_t> g_enumConsts;
-static const EnumDef& enumOf(int sid) {
-    if (sid < 0 || (size_t)sid >= g_enums.size())
-        throw Error("internal compiler error: enum index out of range");
-    return g_enums[(size_t)sid];
-}
-static const char* enumNameOf(int sid) { return enumOf(sid).name.c_str(); }
+// P1 common: g_enumConsts -> src/common/ast.h + src/common/ast.cpp
+// P1 common: enumOf -> src/common/ast.h
+// P1 common: enumNameOf -> src/common/ast.h
 // v0.23.67-dev: a type alias, `type P = ptr<Point>;`. There is no Ty::Alias —
 // an alias is *expanded* at the moment its name is read by parseType, so every
 // later pass (layout, Sema, codegen) sees the type it stands for and none of
@@ -1072,90 +654,59 @@ static const char* enumNameOf(int sid) { return enumOf(sid).name.c_str(); }
 // carry is a *function* signature, which rides beside one in a parallel record
 // (as it does beside a ptr binding), so an alias to `fn(...) -> ...` keeps the
 // signature here and hands it back at every use.
-struct TypeAlias { Ty ty=Ty::I32; bool isFunc=false; FuncSig sig;
-                     // v0.23.82-dev [fc]: the signature of the fn value a
-                     // function of this type returns, when it returns one —
-                     // beside the alias's own signature, so a struct field
-                     // spelled through the alias carries the same return
-                     // signature a directly spelled one does.
-                     bool returnIsFunc=false; FuncSig returnFuncSig{}; };
-static std::map<std::string,TypeAlias> g_typeAlias;
+// P1 common: TypeAlias -> src/common/ast.h
+// P1 common: g_typeAlias -> src/common/ast.h + src/common/ast.cpp
 // The type an alias name stands for, or null when the name is not one.
-static const TypeAlias* typeAliasOf(const std::string& name){
-    auto it=g_typeAlias.find(name);
-    return it==g_typeAlias.end()?nullptr:&it->second;
-}
+// P1 common: typeAliasOf -> src/common/ast.h
 // Width in bytes of one value of this type as it sits in memory.
-static uint32_t tySize(Ty t) {
-    if (t.k == Ty::Struct) return structOf(t.sid).size;
-    if (t.k == Ty::Void) return 0u;   // v0.23.68-dev: a void has no storage
-    if (t.k == Ty::F64) return 8u;    // v0.23.77-dev: an IEEE-754 double
-    if (t.k == Ty::F32) return 4u;    // and the four-byte single beside it
-    if (t.k == Ty::Char) return 1u;   // v0.23.69-dev: unsigned 8-bit
-    return (t.k == Ty::I8 || t.k == Ty::U8) ? 1u : (t.k == Ty::I16 || t.k == Ty::U16) ? 2u : (t.k == Ty::I64 || t.k == Ty::U64 || t.k == Ty::Ptr) ? 8u : 4u;
-}
+// P1 common: tySize -> src/common/ast.h
 // Alignment in bytes. Structs carry their own; every scalar is naturally
 // aligned. This is the number AAPCS64 rounds a field offset up to.
-static uint32_t tyAlign(Ty t) {
-    if (t.k == Ty::Struct) return structOf(t.sid).align;
-    if (t.k == Ty::Void) return 1u;   // v0.23.68-dev: never used as storage
-    if (t.k == Ty::F64) return 8u;
-    if (t.k == Ty::F32) return 4u;
-    if (t.k == Ty::Char) return 1u;   // v0.23.69-dev: unsigned 8-bit
-    return (t.k == Ty::I8 || t.k == Ty::U8) ? 1u : (t.k == Ty::I16 || t.k == Ty::U16) ? 2u : (t.k == Ty::I64 || t.k == Ty::U64 || t.k == Ty::Ptr) ? 8u : 4u;
-}
-static bool tyIsStruct(Ty t) { return t.k == Ty::Struct; }
+// P1 common: tyAlign -> src/common/ast.h
+// P1 common: tyIsStruct -> src/common/ast.h
 // v0.23.77-dev: the floating-point family, one query for every rule that treats
 // f32 and f64 together (same-type-only arithmetic, the FP register bank).
-static bool tyIsFloat(Ty t) { return t.k == Ty::F32 || t.k == Ty::F64; }
+// P1 common: tyIsFloat -> src/common/ast.h
 // A `ptr<S>`: still a 64-bit address with the ordinary pointer ABI, but field
 // accesses through it know which struct they are reading.
-static bool tyIsPtrToStruct(Ty t) { return t.k == Ty::Ptr && t.sid >= 0; }
+// P1 common: tyIsPtrToStruct -> src/common/ast.h
 // v0.23.34-dev: a pointer that names the element type it strides over
 // (`&arr`, an array parameter's decayed form).  Distinct from `ptr<S>` (which
 // sets sid).  An untyped `ptr` has ew < 0 and is not one.  Defined after
 // tySize because the width is the element's, measured the same way every
 // other width in the file is.
-static bool tyIsPtrToElem(Ty t) { return t.k == Ty::Ptr && t.ew >= 0; }
-static Ty ptrElemType(Ty t) { Ty e(t.ekind); e.sid = t.esid; return e; }
-static Ty tyPtrToElem(Ty e) { Ty t(Ty::Ptr); t.ekind = e.k; t.esid = e.sid; t.ew = (int)tySize(e); return t; }
+// P1 common: tyIsPtrToElem -> src/common/ast.h
+// P1 common: ptrElemType -> src/common/ast.h
+// P1 common: tyPtrToElem -> src/common/ast.h
 // v0.23.57-dev: the element type a pointer strides over for `p[i]` and
 // `p - q` — the same one emitElemAddr chooses (its `pe`). A typed pointer
 // (`ptr<T>` or `ptr<S>`) names its element; an untyped `ptr` keeps the
 // one-i32 stride every untyped pointer has always used so that `p - q` agrees
 // with `p[i]` on the same base. Returns the element type, never the pointer.
-static Ty ptrStrideType(Ty t) {
-    if (tyIsPtrToElem(t)) return ptrElemType(t);
-    if (tyIsPtrToStruct(t)) return Ty::ofStruct(t.sid);
-    return Ty::I32;
-}
+// P1 common: ptrStrideType -> src/common/ast.h
 // v0.23.35-dev: the product of a dimension list. Empty means "one element"
 // (a scalar type spelling), so the same helper serves sizeof's byte count and
 // len's element count.
-static uint64_t dimsProduct(const std::vector<uint32_t>& d) {
-    uint64_t p = 1; for (uint32_t x : d) p *= x; return p;
-}// v0.23.35-dev: the byte size of a *type* spelled as a sizeof argument, with
+// P1 common: dimsProduct -> src/common/ast.h
 // optional array dimensions: `sizeof(i32[4])` = tySize(i32) * 4. The scalar /
 // struct / ptr variants all collapse to tySize through this same path.
-static uint64_t sizeofTypeValue(Ty t, const std::vector<uint32_t>& dims) {
-    return (uint64_t)tySize(t) * dimsProduct(dims);
-}
+// P1 common: sizeofTypeValue -> src/common/ast.h
 // The byte stride `p[i]` applies: the element width when known, else the
 // legacy one-i32 stride every untyped `ptr` has always used.
-[[maybe_unused]] static uint32_t ptrElemWidth(Ty t) { return t.ew >= 0 ? (uint32_t)t.ew : 4u; }
+// P1 common: ptrElemWidth -> src/common/ast.h
 // True for the types that occupy an 8-byte slot and use X registers (and, for
 // pointers, the existing 64-bit load/store forms). A struct is not one of
 // them: it is copied by address, never materialized in a single register.
-static bool tyIs64(Ty t) { return t.k == Ty::I64 || t.k == Ty::U64 || t.k == Ty::Ptr; }
+// P1 common: tyIs64 -> src/common/ast.h
 // I32/U32/U8/U16/I64/U64: arithmetic and comparison operands that are not bool,
 // not an address, and not a composite.
-static bool tyIsSignedNarrow(Ty t) { return t.k == Ty::I8 || t.k == Ty::I16; }
-static bool tyNeedsSignExtend64(Ty t) { return tyIsSignedNarrow(t) || t.k == Ty::I32; }
-static bool tyIsInteger(Ty t) { return tyIsSignedNarrow(t) || t.k == Ty::I32 || t.k == Ty::U32 || t.k == Ty::U8 || t.k == Ty::U16 || t.k == Ty::I64 || t.k == Ty::U64 || t.k == Ty::Char || t.k == Ty::Enum; }
+// P1 common: tyIsSignedNarrow -> src/common/ast.h
+// P1 common: tyNeedsSignExtend64 -> src/common/ast.h
+// P1 common: tyIsInteger -> src/common/ast.h
 // U32/U8/U16/U64 compare with the unsigned condition codes (LO/LS/HI/HS) and divide
 // with UDIV, unlike i32/i64. For a mixed pair the promoted result type decides —
 // see opIsUnsigned (v0.23.75-dev, F-07).
-static bool tyIsUnsigned(Ty t) { return t.k == Ty::U32 || t.k == Ty::U8 || t.k == Ty::U16 || t.k == Ty::U64 || t.k == Ty::Char; }
+// P1 common: tyIsUnsigned -> src/common/ast.h
 // v0.23.28-dev: log2(tySize(t)) when the size is a power of two — or -1 when
 // it is not. Only a struct reaches the second case: a struct's size is a
 // multiple of its alignment, which need not be a power of two
@@ -1169,36 +720,12 @@ static bool tyIsUnsigned(Ty t) { return t.k == Ty::U32 || t.k == Ty::U8 || t.k =
 // defined for sh = 0..4. emitScaledAdd owns that check; the other caller here
 // (pointer difference) uses ASR #sh, whose imm6 has no such limit, so sh>=5
 // remains valid on that path.
-static int elemShiftOf(Ty t){
-    const uint32_t sz=tySize(t);
-    if(sz==0||(sz&(sz-1))!=0u)return -1;
-    int s=0;while((1u<<s)!=sz)++s;
-    return s;
-}
-static const char* tyName(Ty t) {
-    switch (t.k) {
-        case Ty::I8: return "i8"; case Ty::I16: return "i16";
-        case Ty::I32: return "i32"; case Ty::U32: return "u32"; case Ty::U8: return "u8";
-        case Ty::U16: return "u16"; case Ty::I64: return "i64"; case Ty::U64: return "u64";
-        case Ty::Ptr: return t.isString ? "string" : "ptr";
-        case Ty::Bool: return "bool";
-        case Ty::Void: return "void";   // v0.23.68-dev
-        case Ty::Char: return "char";   // v0.23.69-dev
-        case Ty::F64: return "f64";     // v0.23.77-dev
-        case Ty::F32: return "f32";
-        case Ty::Struct: break;
-        // v0.23.61-dev: an enum prints by its declared name, like a struct.
-        case Ty::Enum: break;
-    }
-    return t.k == Ty::Enum ? enumNameOf(t.sid) : structOf(t.sid).name.c_str();
-}
+// P1 common: elemShiftOf -> src/common/ast.h
+// P1 common: tyName -> src/common/ast.h
 // A type name for diagnostics: `ptr` for a plain address, `ptr<S>` for one
 // that knows what it points at. tyName cannot tell them apart, because the
 // pointer path is deliberately identical for both.
-static std::string tyNameFull(Ty t) {
-    if (tyIsPtrToStruct(t)) return std::string("ptr<") + structOf(t.sid).name + ">";
-    return tyName(t);
-}
+// P1 common: tyNameFull -> src/common/ast.h
 // Give every field its offset and the struct its size and alignment.
 //
 // A field starts at the next offset that is a multiple of its own alignment;
@@ -1228,153 +755,15 @@ static std::string tyNameFull(Ty t) {
 // handle large offsets with base-register addressing instead of a single
 // immediate, so a struct past 4 KiB still lays out, passes and returns
 // correctly; only a field offset that cannot be a uint32_t is refused.
-static void layoutStruct(StructDef& s,const Token& id) {
-    static constexpr uint64_t kMaxStructSpan=0xffffffffULL;
-    uint64_t off = 0; uint32_t align = 1;
-    const auto tooLarge=[&](const StructField& f,uint64_t at){
-        throw Error(loc(id.line,id.col,std::string(structKindName(s))+" "+id.s+" is too large: field '"+f.name+
-                        "' reaches offset "+std::to_string(at)+" (field offsets are 32-bit)"));
-    };
-    // v0.23.70-dev: a union is the struct layout with one difference — every
-    // member sits at offset 0, so its alignment is the widest member's and its
-    // size is the widest member's size rounded up to that alignment. That is
-    // exactly C's union layout, so an Aster union is byte-for-byte ABI-equal to
-    // the C header's. `widest` (not fields.back(), which for a union need not
-    // be the largest) names the field a size overflow is reported against.
-    if (s.isUnion) {
-        uint64_t maxSize = 0;
-        const StructField* widest = &s.fields.front();
-        for (auto& f : s.fields) {
-            f.offset = 0;
-            const uint32_t a = tyAlign(f.ty);
-            if (a > align) align = a;
-            const uint64_t elemSize = tySize(f.ty);
-            const uint64_t fieldSize = f.len ? elemSize * f.len : elemSize;
-            if (fieldSize > maxSize) { maxSize = fieldSize; widest = &f; }
-            if (fieldSize > kMaxStructSpan) tooLarge(f,fieldSize);
-        }
-        const uint64_t size = (maxSize + align - 1u) & ~(uint64_t)(align - 1u);
-        if (size > kMaxStructSpan) tooLarge(*widest,size);
-        s.align = align; s.size = (uint32_t)size;
-        return;
-    }
-    for (auto& f : s.fields) {
-        // v0.23.29-dev: an array field owns `sizeof(elem) * len` bytes, aligned
-        // to the element's alignment — exactly the storage a same-element array
-        // would occupy. A scalar field owns `sizeof(ty)` as before.
-        const uint32_t a = tyAlign(f.ty);
-        const uint64_t elemSize = tySize(f.ty);
-        const uint64_t fieldSize = f.len ? elemSize * f.len : elemSize;
-        if (a > align) align = a;
-        off = (off + a - 1u) & ~(uint64_t)(a - 1u);
-        // The check is before the store, not after the loop: `f.offset` is a
-        // uint32_t, and a running offset that has already passed the limit is
-        // a size the struct must never be given.
-        if (off > kMaxStructSpan) tooLarge(f,off);
-        f.offset = (uint32_t)off;
-        off += fieldSize;
-        if (off > kMaxStructSpan) tooLarge(f,off);
-    }
-    s.align = align;
-    // The final round-up can still push a struct that was under the limit on
-    // every field over it, so the limit is asserted on the size too — the same
-    // message, so there is one way to be told.
-    const uint64_t size = (off + align - 1u) & ~(uint64_t)(align - 1u);
-    if (size > kMaxStructSpan) tooLarge(s.fields.back(),size);
-    s.size = (uint32_t)size;
-}
-// The single spelling of "this is not a type name", shared by the parameter,
-// return, local and global declaration sites so they cannot drift apart.
-static const char* kTypeExpected="expected i8, i16, i32, i64, u8, u16, u32, u64, ptr, ptr<S>, bool, or a struct name";
-struct Expr {
-    // Field   : a.field   — a is a struct lvalue or a ptr<S>; name is the field
-    // AddrOf  : &a        — the address of an lvalue, typed ptr<S> for a struct
-    // StructLit: S { .. }  — an aggregate literal, one value per field in order
-    // Embed   : @embed("f") — the address of a file's bytes, which the parser
-    //           has already read into rodata. It is a sibling of String, not a
-    //           kind of it: a string literal's bytes end in a NUL that the
-    //           literal owns, and embedded bytes end exactly where the file does.
-    enum Kind { Num, Var, String, Call, Index, Deref, Add, Sub, Mul, Div, Neg, Eq, Ne, Lt, Le, Gt, Ge, And, Or, Not,
-                Field, AddrOf, StructLit, Embed,
-                // v0.23.17-dev (round 1): remainder, shifts, bitwise ops and the
-                // conditional. Mod is emitted as SDIV+MSUB; Shl/Shr pick LSR or
-                // ASR from the left operand's signedness; BitNot is ORN/xzr.
-                Mod, Shl, Shr, BitAnd, BitOr, BitXor, BitNot, Cond,
-                // v0.23.35-dev: sizeof / len operators. Both fold to an i32
-                // constant at compile time — the type-form at parse time, the
-                // expression-form during sema — so every downstream site treats
-                // them exactly like a Num.
-                SizeOf, Len,
-                // v0.23.38-dev: `h.onClick(x)` — a call through a fn-pointer
-                // *field*. It is deliberately not `Call`: every call site keys
-                // on `e.name`, and a field name that happens to match a
-                // function's (`fn onClick` beside `Handlers.onClick`) would
-                // then be rerouted to the function. `a` is the Field node, so
-                // `a->name` is the field and `a->a` the struct; `name` stays
-                // empty, which keeps `argTypes`/`functionArities` — both keyed
-                // by name — from ever matching.
-                FieldCall,
-                // v0.23.48-dev: `T(x)` — an explicit conversion between the
-                // integer types. `ty` is the target and `a` the operand; the
-                // value is the operand's bits read back at the target's width
-                // and signedness, so a narrowing truncates and a widening
-                // sign- or zero-extends. It reuses the fields sizeof already
-                // carries, so no new storage is added. There is deliberately
-                // no ptr↔integer conversion: an address is not a number in a
-                // language that will not print one.
-                Cast } k;
-    uint64_t n=0; std::string name; std::unique_ptr<Expr> a,b; std::vector<std::unique_ptr<Expr>> args;
-    // C-IMP-4 (§3.6): the source spelling of a callee whose `name` is the
-    // mangled ABI symbol (`__aster_cn_<hex>`). Empty for mainline nodes and
-    // for ASCII callees, where `name` already is the source spelling.
-    // Diagnostics show the source spelling; every lookup keys on `name`.
-    std::string sourceName;
-    const std::string& displayName() const { return sourceName.empty() ? name : sourceName; }
-    // v0.23.35-dev: sizeof / len. `ty` + `idims` carry the *type-form* argument
-    // (e.g. sizeof(i32[4])); `a` carries the *expression-form* argument
-    // (e.g. sizeof(x)). The folded i32 result lives in `n` (set at parse time
-    // for the type-form, during sema for the expression-form).
-    Ty ty=Ty::I32; std::vector<uint32_t> idims;
-    // Typed IR (P3.1 follow-up): the resolved type of this node, filled by
-    // Sema::annotate during the semantic pass and read by Codegen so it no
-    // longer recomputes typeOf. Distinct from `ty`, which only carries the
-    // sizeof/len type-form argument and the Cast target type.
-    Ty type=Ty::I32;
-    // v0.23.82-dev [c10]: the signature of a call on a call's result, filled
-    // by Sema::checkCall's expression-callee branch (the only place the
-    // signature is known — a bare name has no slot for it) and read by
-    // Codegen's callType/gen, the same Sema-fills/Codegen-reads shape as
-    // `type` above. Only an expression-callee Call carries one; every other
-    // node leaves hasCallSig false.
-    FuncSig callSig; bool hasCallSig=false;
-    // v0.23.25-dev: this Num node is a Bool literal (true/false), not the
-    // integer 0 or 1. Every type rule reads the flag: the literal types as
-    // bool, folds as no integer constant at all, and initializes a bool slot
-    // — while `let x: i32 = true;` is the type error it always should
-    // have been.
-    // v0.23.50-dev: a numeric suffix pins a literal's type. LSNone leaves the
-    // literal context-driven (i32, widened by the slot it lands in); the others
-    // answer the named width so operations and codegen see it directly.
-    enum LitSuffix { LSNone, LSU, LSL, LSUL } suffix=LSNone;
-    bool boolLit=false;
-    bool isStringValue=false;           // CN string literal/default, distinct from native ptr literals
-    // v0.23.61-dev: a Num that came from an enumerated constant. It behaves
-    // exactly like an i32 literal downstream (the nominal type is the enum
-    // *name*, not the constant), but the flag lets diagnostics name it.
-    bool enumConst=false;
-    // v0.23.77-dev: a fractional literal. `fv` is the value as a double and the
-    // literal types as f64; the integer machinery (e.n, suffixes, folding)
-    // never sees it.
-    bool isFloat=false; double fv=0;
-    unsigned line=0, col=0;   // P4.1: source location of the token that introduces this node
-    explicit Expr(Kind kind):k(kind){} Expr(Kind kind,uint64_t value):k(kind),n(value){}
-};
-using E=std::unique_ptr<Expr>;
+// P1 common: layoutStruct -> src/common/ast.h + src/common/ast.cpp
+// P1 common: kTypeExpected -> src/common/ast.h
+// P1 common: Expr -> src/common/ast.h
+// P1 common: using E -> src/common/ast.h
 // v0.23.63-dev: an enum is an i32 underneath, so every value that becomes one
 // — an explicit `= value`, an auto-increment, or a constant assigned into an
 // enum slot — has to sit in i32's signed range. One predicate, because three
 // places ask the same question and each of them used to answer "yes".
-static bool enumValueFits(int64_t v){return v>=-2147483648LL&&v<=2147483647LL;}
+// P1 common: enumValueFits -> src/common/ast.h
 
 // Does a folded constant initializer fit in `t`? Used where the value is known
 // at compile time, so a silent truncation would be a bug in the program rather
@@ -1391,56 +780,7 @@ static bool enumValueFits(int64_t v){return v>=-2147483648LL&&v<=2147483647LL;}
 // accepts the full unsigned range, and the declaration site is where a too-wide
 // value is caught — `let x: i64 = 9223372036854775808;` reports the slot it was
 // meant for instead of the token it was written at.
-static bool initializerFits(Ty t,const Expr& e,int64_t folded){
-    // v0.23.28-dev: `true`/`false` fill a bool slot and only a bool slot. A
-    // bool array element is one, so this is where an out-of-range fill is
-    // reported; a bool *scalar* takes its own branch, as it always did.
-    if(e.k==Expr::Num&&e.boolLit)return t==Ty::Bool;
-    if(e.k==Expr::Num){
-        // A bare literal's low bits are what gets stored. It fits a narrow slot
-        // only when its value is inside that slot's range; the 32-bit-and-wider
-        // slots accept any literal (their low bits are stored, as i32 always did).
-        if(t==Ty::I8) return (uint64_t)e.n<=127u;
-        if(t==Ty::I16)return (uint64_t)e.n<=32767u;
-        if(t==Ty::U8) return (uint64_t)e.n<=255u;
-        if(t==Ty::Char)return (uint64_t)e.n<=255u;   // v0.23.69-dev
-        if(t==Ty::U16)return (uint64_t)e.n<=65535u;
-        if(t==Ty::Bool)return (uint64_t)e.n<=1u;
-        // v0.23.61-dev: u32 is 32 bits wide too. Accepting any literal let
-        // `let x: u32 = 4294967296;` silently store 0; the literal has to fit
-        // the slot, exactly as the folded-expression path below requires.
-        if(t==Ty::U32)return (uint64_t)e.n<=0xFFFFFFFFu;
-        // v0.23.48-dev: an i64 slot's signed range, checked here rather than in
-        // the parser — u64 now takes every literal up to 2^64-1, and only the
-        // declaration knows which slot the value was meant for.
-        if(t==Ty::I64) return (uint64_t)e.n<=0x7fffffffffffffffULL;
-        // v0.23.63-dev: an enum slot is an i32 underneath, so a literal has to
-        // fit i32 — `let c: Color = 4294967296;` used to be accepted and
-        // silently truncated. Without this the case falls through to `return
-        // true`, and tyAssignable's own `initializerFits` test is the only
-        // range check on the enum <- i32-constant path.
-        if(t.k==Ty::Enum)return enumValueFits((int64_t)e.n);
-        return true;
-    }
-    switch(t.k){
-        case Ty::I8:  return folded>=-128&&folded<=127;
-        case Ty::I16: return folded>=-32768&&folded<=32767;
-        case Ty::U8:  return folded>=0&&folded<=255;
-        case Ty::Char:return folded>=0&&folded<=255;   // v0.23.69-dev
-        case Ty::U16: return folded>=0&&folded<=65535;
-        case Ty::U32: return folded>=0&&(uint64_t)folded<=0xFFFFFFFFu;
-        // v0.23.48-dev: u64 holds every folded value's bit pattern exactly: a
-        // negative fold is the sign-extended view of a u64 value (-1 is
-        // 2^64-1), never a truncation, so the slot accepts it as it stands.
-        case Ty::U64: return true;
-        case Ty::Bool: return folded==0||folded==1;
-        // v0.23.63-dev: the same i32 range for a folded constant, so
-        // `let c: Color = 1 + 4294967295;` is refused too and not just the
-        // bare literal.
-        case Ty::Enum: return enumValueFits(folded);
-        default:      return true;   // i64 holds everything; i32 truncates as before
-    }
-}
+// P1 common: initializerFits -> src/common/ast.h + src/common/ast.cpp
 // v0.23.49-dev: the range a switch case value must sit in for the subject's
 // type — the same table initializerFits applies to a slot's initializer, and
 // for the same reason: the case value is loaded into the subject's width
@@ -1448,27 +788,7 @@ static bool initializerFits(Ty t,const Expr& e,int64_t folded){
 // against its own truncation. i32 is the one entry that differs from a let
 // initializer's (which truncates): a case label is chosen by value, so a
 // label that does not fit the subject is refused instead of folded away.
-static bool caseValueFits(Ty t,int64_t folded){
-    switch(t.k){
-        case Ty::I8:  return folded>=-128&&folded<=127;
-        case Ty::I16: return folded>=-32768&&folded<=32767;
-        case Ty::U8:  return folded>=0&&folded<=255;
-        case Ty::Char:return folded>=0&&folded<=255;   // v0.23.69-dev
-        case Ty::U16: return folded>=0&&folded<=65535;
-        case Ty::U32: return folded>=0&&(uint64_t)folded<=0xFFFFFFFFu;
-        case Ty::I32: return folded>=INT32_MIN&&folded<=INT32_MAX;
-        // v0.23.74-dev (F-05): an enum is an i32 underneath, exactly as an
-        // enum slot is — initializerFits applies the same predicate. The old
-        // `default: return true` let `case 4294967296` on an enum subject be
-        // accepted, truncated to 0 at the comparison and matched against Red,
-        // even though `let c: Color = 4294967296;` itself was refused.
-        case Ty::Enum: return enumValueFits(folded);
-        // v0.23.48-dev: u64 holds every folded value's bit pattern exactly
-        // (-1 is 2^64-1, never a truncation); i64 holds everything.
-        case Ty::U64: return true;
-        default:      return true;
-    }
-}
+// P1 common: caseValueFits -> src/common/ast.h
 // v0.23.77-dev (audit A-06b): the value a folded constant really has, read at
 // the type the expression itself names. constantInteger() and foldConst() fold
 // in i64, so a u32 expression's wrap never happens there: `4294967295u + 1u`
@@ -1480,212 +800,40 @@ static bool caseValueFits(Ty t,int64_t folded){
 // overflow errors are pinned by operator-checks.sh — and u64 wraps through
 // foldConst()'s u64Target. A u32 cast already folds by castConstValue(), which
 // is why `u32(4294967295u + 1u)` was the workaround before this helper.
-static int64_t foldAtExprType(Ty t,Ty slot,int64_t v){
-    // The wrap applies only when the consumer is not 64-bit: the emitted
-    // operation takes the consumer's width (wideOp's rule 3), so
-    // `let q: u64 = 0u - 1u;` subtracts at 64 bits and holds 2^64-1. Wrapping
-    // there would fold a different value than the program computes.
-    return (t==Ty::U32&&!tyIs64(slot))?(int64_t)(uint32_t)v:v;
-}
+// P1 common: foldAtExprType -> src/common/ast.h
 // The promotion rule is defined with the type helpers further down; the parser
 // needs it early, for the constant-expression type below.
-static Ty promoteInt(Ty a,Ty b);
+// P1 common: promoteInt fwd decl (superseded by inline def) -> src/common/ast.h (superseded)
 // v0.23.77-dev (audit A-06b): the type a *constant* expression has, computed
 // before Sema exists. Global initializers are folded inside the parser, where
 // exprType() is not available, and the shapes a constant can take are few, so
 // the same answer is derived here. Only the u32 answer is consumed today (by
 // the global fold's wrap), and an unrecognised shape answers i32 — the same
 // default exprType gives a literal.
-static Ty constExprType(const Expr& e){
-    switch(e.k){
-        case Expr::Num:
-            if(e.boolLit)return Ty::Bool;
-            switch(e.suffix){
-                case Expr::LSU:  return Ty::U32;
-                case Expr::LSL:  return Ty::I64;
-                case Expr::LSUL: return Ty::U64;
-                default:         return Ty::I32;
-            }
-        case Expr::SizeOf: case Expr::Len: return Ty::I32;
-        case Expr::Cast: return e.ty;
-        case Expr::Neg: case Expr::BitNot: return constExprType(*e.a);
-        case Expr::Add: case Expr::Sub: case Expr::Mul: case Expr::Div: case Expr::Mod:
-        case Expr::BitAnd: case Expr::BitOr: case Expr::BitXor:
-            return promoteInt(constExprType(*e.a),constExprType(*e.b));
-        case Expr::Shl: case Expr::Shr: return constExprType(*e.a);
-        default: return Ty::I32;
-    }
-}
-struct Stmt {
-    enum Kind { Let, Assign, FieldAssign, IndexAssign, DerefAssign, Return, If, While, For, Break, Continue, Switch, Expr, DoWhile, Trap,
-                 // v0.23.77-dev: a `static` declaration is consumed by the parser
-                 // (it defines a global); the statement that stands in its place
-                 // generates nothing and binds nothing.
-                 Nop } k; std::string name; unsigned line=0, col=0;   // P4.1: source location of this statement's leading token
-    E expr; E idx;
-    Ty ty=Ty::I32;          // declared value type (v0.23.2-dev); isPtr/isBool mirror it
-    bool isPtr=false; bool isBool=false;
-    // v0.23.37-dev: when this let declares a fn-pointer, the signature rides
-    // here beside the storage type (Ty::Ptr), for Sema/codegen to read.
-    FuncSig funcSig; bool isFunc=false;
-    // v0.23.82-dev [fv]: when the declared fn-pointer type itself returns a
-    // fn-pointer, that return signature rides here beside funcSig — the
-    // classic parser captures pendingReturnFuncSig at the same point, and
-    // the bilingual lowering fills it from cnReturnFunctionSignature. Sema
-    // copies it onto the Binding, so a call through the variable can be
-    // checked for what it hands back, not just for how it is called.
-    FuncSig returnFuncSig; bool returnIsFunc=false;
-    bool isArray=false; uint32_t count=1;   // local T[count] declaration (count elements of type ty)
-    // v0.23.31-dev: a multi-dimensional local (`T[N][M]`) records every length,
-    // outermost first, in `dims`; `count` stays the *total* element count so the
-    // frame reservation, the broadcast initializer and every other site that
-    // only ever wanted "how many elements" keeps working unchanged. A
-    // one-dimensional array has `dims.size() == 1` and `dims[0] == count`.
-    std::vector<uint32_t> dims;
-    // v0.23.67-dev: `const x : T = e;` — the same declaration a `let` builds,
-    // with every later store to the name refused. One flag rather than a new
-    // statement kind, because a const *is* a let everywhere else: it reserves
-    // a frame slot, takes the same initializer checks, and reads the same way.
-    bool isConst=false;
-    // v0.23.31-dev: how many subscripts an IndexAssign wrote on its target.
-    // One subscript arrives as itself; two or more arrive as an Index chain.
-    // Sema needs the difference to tell "stores an element" from "stores a
-    // row" on a multi-dimensional array, and only the parser knows which
-    // shape it built — a chain and a bare subscript are not told apart by
-    // looking at the expression alone.
-    unsigned subs=1;
-    // Internal list-initializer stores are the one permitted writes that build
-    // a const array before user code can observe the binding.
-    bool isArrayInit=false;
-    std::vector<Stmt> thenBody, elseBody;
-    // for (init; cond; step) body: forInit/forStep hold 0 or 1 statement each
-    // (a let declaration is only legal in the initializer); thenBody is the loop body.
-    std::vector<Stmt> forInit, forStep;
-    // v0.23.49-dev: switch (subject) { case C1: ... default: ... }, with Pascal
-    // semantics — each case body runs to its end and drops out of the
-    // statement, so there is no fallthrough and no per-case break (a `break`
-    // inside a case body still means the innermost loop: a switch never opens
-    // one). caseExprs and caseBodies are index-paired; the default body, when
-    // present, rides in elseBody with hasDefault set. `label` names the
-    // statement: a while or a for may declare one (`outer: while ...`) and a
-    // break or continue may consume one (`break outer;`).
-    std::vector<E> caseExprs;
-    std::vector<std::vector<Stmt>> caseBodies;
-    bool hasDefault=false;
-    std::string label;
-    Stmt(Kind kind):k(kind){}
-    Stmt(Stmt&&)=default; Stmt& operator=(Stmt&&)=default;
-    Stmt(const Stmt&)=delete; Stmt& operator=(const Stmt&)=delete;
-};
-struct Global { std::string name;
-    // C-IMP-4 (§3.6): the source spelling of the name. `name` is the ABI
-    // symbol (mangled when the source name is non-ASCII); DWARF prints the
-    // source spelling, addresses use the ABI symbol.
-    std::string sourceName; bool external=false; int32_t init=0; uint64_t wideInit=0; Ty ty=Ty::I32; bool isArray=false; uint32_t count=1; uint64_t align=4; bool runtimeInit=false; E initExpr; bool isString=false; bool isBool=false; FuncSig funcSig; bool isFunc=false; FuncSig returnFuncSig; bool returnIsFunc=false;
-    std::vector<Stmt> runtimeInitStatements;
-    // v0.23.51-dev: thread-local storage. A `tls let x : T = …` global lives in
-    // a per-thread block addressed through TPIDR_EL0 (local-exec), so each
-    // thread sees its own copy and there is no need for a dynamic loader's
-    // TLS descriptor.
-    bool tls=false;
-    // v0.23.67-dev: `const g : T = e;` — a file-scope binding no assignment
-    // may change. It occupies the same .data/.bss bytes a `let` global does;
-    // the guarantee is the compiler's (every store is refused at check time),
-    // not the image's (nothing marks the bytes read-only).
-    bool isConst=false;
-    // Compiler-generated immutable byte tables (for example CN enumloop
-    // metadata).  They are arrays rather than strings, but belong in rodata.
-    bool readOnlyData=false;
-    std::vector<uint8_t> rawData;
-    // v0.23.31-dev: the per-dimension lengths of a multi-dimensional global
-    // (`T[N][M]`), outermost first. `count` stays the total element count, so
-    // `.data`/`.bss` sizing and the constant image repeat are unchanged; only
-    // the bounds check and the outer stride read the individual lengths.
-    std::vector<uint32_t> dims;
-    // v0.23.13-dev (P3.4): the placeholder @embed puts in `globals` for the bytes
-    // it read. An included file contributes declarations only, and its embedded
-    // bytes are not among them, so this is how the merge tells them apart from a
-    // global the included file actually declared.
-    bool fromEmbed=false;
-    // v0.23.13-dev (P3.4): arrived through `include`, so a definition in the
-    // including file supersedes it rather than colliding with it.
-    bool fromInclude=false; };
-struct Function { std::string name;
-    // C-IMP-4 (§3.6): the source spelling of the name; see Global::sourceName.
-    std::string sourceName; std::vector<std::string> params;
-    // v0.23.77-dev: `static let n: T = e;` inside the body. The pair is the
-    // source name and the mangled global symbol that holds its storage; Sema
-    // resolves the first and renames every reference to the second.
-    std::vector<std::pair<std::string,std::string>> statics; std::vector<bool> paramPtr; std::vector<bool> paramBool; std::vector<Ty> paramTypes; std::vector<std::vector<uint32_t>> paramDims; std::vector<FuncSig> paramFuncSig; std::vector<bool> paramIsFunc; std::vector<FuncSig> paramReturnFuncSig; std::vector<bool> paramReturnIsFunc; Ty retType=Ty::I32; std::vector<Stmt> body; bool external=false; bool returnPtr=false; bool returnBool=false;
-    // v0.23.38-dev: a function may return a fn-pointer, and then the signature
-    // travels beside the ptr return type exactly as it does beside a ptr
-    // parameter. `return inc;` inside `fn get() -> fn(i32) -> i32` can be
-    // checked against it, and a `let f: fn(i32) -> i32 = get();` knows what
-    // it is holding. There is still no first-class function value: what comes
-    // back is an address, and the signature says how to call through it.
-    FuncSig returnFuncSig; bool returnIsFunc=false;
-    // v0.23.82-dev [c10]: one level further — the signature of the fn value
-    // the returned fn itself returns, when it returns one. A function
-    // returning `fn() : Cb2` carries Cb2's signature here, which is what
-    // lets `getGetCb2()()(41, 42)` be checked: the outer call's callee is
-    // the inner call's result, and only this slot names what it returns.
-    // A FuncSig cannot hold another FuncSig (its `ret` is a bare Ty::Ptr),
-    // so the second order rides beside the first, filled at the same
-    // capture point from the same pending slots.
-    FuncSig returnReturnFuncSig; bool returnReturnIsFunc=false;
-    // Position of the declaration (`fn`, or the `extern` in front of it) — the line
-    // a debugger should show for the function's prologue. Filled in v0.23.12-dev.
-    unsigned line=0,col=0;
-    // Sema 报错归属（§3 清单 1）：声明所在源文件（lowering 填），空 = 未知，
-    // compileProgram 逐函数置位时走现有 g_srcFile 回退。
-    std::string sourceFile;
-    // declaration standing in for a definition that lives in another file. A
-    // definition in the including file supersedes it instead of colliding with
-    // it — which is what makes "include the header, then define the functions"
-    // work the way it does in C.
-    bool fromInclude=false; };
+// P1 common: constExprType -> src/common/ast.h
+// P1 common: Stmt -> src/common/ast.h
+// P1 common: Global -> src/common/ast.h
+// P1 common: Function -> src/common/ast.h
 // Declared here so the parser can fold a struct literal's field values;
 // defined below, next to the other shared helpers.
-static bool constantInteger(const Expr& e,int64_t& out);
+// P1 common: constantInteger -> src/common/ast.h + src/common/ast.cpp
 // The struct a `.field` reads through: a struct value, or the struct a ptr<S>
 // points at. An untyped ptr has no layout to index into. One definition,
 // shared by the semantic pass and codegen, so the two cannot disagree about
 // which fields exist.
-static int structBaseId(Ty base,const std::string& field){
-    if(tyIsStruct(base))return base.sid;
-    if(tyIsPtrToStruct(base))return base.sid;
-    throw Error("cannot read field '"+field+"' of "+tyNameFull(base)+": expected a struct or a ptr<S>");
-}
+// P1 common: structBaseId -> src/common/ast.h
 // The field itself, or null when the name is not one of the struct's.
-static const StructField* structFieldOf(Ty base,const std::string& field){
-    const StructField* f=structOf(structBaseId(base,field)).find(field);
-    return f;
-}
+// P1 common: structFieldOf -> src/common/ast.h
 // v0.23.29-dev: a struct literal (`S { … }`) supplies one value per field, so
 // it cannot set an array field (which needs N values) or any array field
 // nested inside a struct field. Such a struct is populated at runtime instead.
-static bool structHasArrayField(uint32_t sid){
-    const StructDef& s=structOf(sid);
-    // v0.23.70-dev: a union literal initializes only its first member, so an
-    // array in any other member does not stand in the way of a literal.
-    if(s.isUnion){
-        const StructField& f=s.fields.front();
-        return f.len>0||(tyIsStruct(f.ty)&&structHasArrayField(f.ty.sid));
-    }
-    for(const auto& f:s.fields){
-        if(f.len>0)return true;
-        if(tyIsStruct(f.ty)&&structHasArrayField(f.ty.sid))return true;
-    }
-    return false;
-}
+// P1 common: structHasArrayField -> src/common/ast.h
 // An lvalue — something whose address can be taken: a variable, an array
 // element, a field of one, or a dereferenced pointer. A call result or an
 // arithmetic result is not. v0.23.28-dev adds the element, which is what makes
 // `&a[i]` a `ptr<S>` for a struct array — and which lets a composite argument
 // be passed by address rather than copied, exactly as `&s` already did.
-static bool isLValue(const Expr& e){
-    return e.k==Expr::Var||e.k==Expr::Index||e.k==Expr::Field||e.k==Expr::Deref;
-}
+// P1 common: isLValue -> src/common/ast.h
 // v0.23.29-dev: if `field` is a Field node whose field is a fixed-length array
 // field (len > 0), return that field; otherwise nullptr. This is how every
 // Index site tells a struct array field element access `s.xs[i]` apart from a
@@ -1695,19 +843,14 @@ static bool isLValue(const Expr& e){
 // array field is read from — computed by the caller as exprType or typeOf,
 // since this is a free function both Sema and Codegen can call. The first line
 // short-circuits on `field.k != Field`, so an unused `base` is never read.
-static const StructField* arrayFieldOf(Ty base,const Expr& field){
-    if(field.k!=Expr::Field)return nullptr;
-    const StructField* f=structFieldOf(base,field.name);
-    if(!f||f->len==0)return nullptr;
-    return f;
-}
+// P1 common: arrayFieldOf -> src/common/ast.h
 // Where a relative path written inside a source file resolves: the file's own
 // directory by default, or the directory one of these flags names. Build-wide
 // rather than threaded through every signature between main() and the parser,
 // so that the top-level source and every file it includes resolve by the same
 // rule — the same reasoning that made the source cache a global.
-struct SrcPathOpts { std::string embedDir, includeDir; };
-static SrcPathOpts g_srcPathOpts;
+// P1 common: SrcPathOpts -> src/common/ast.h
+// P1 common: g_srcPathOpts -> src/common/ast.h + src/common/ast.cpp
 // ---------------------------------------------------------------------------
 // `include` — v0.23.13-dev (P3.4)
 //
@@ -1718,37 +861,19 @@ static SrcPathOpts g_srcPathOpts;
 // the same file twice is not an error — it is a no-op, the same rule @embed
 // uses for "the same file embedded twice is embedded once".
 // ---------------------------------------------------------------------------
-struct IncludeState {
-    std::set<std::string> done;        // resolved paths already pulled in
-    std::vector<std::string> stack;    // the chain currently being parsed, for cycle messages
-};
+// P1 common: IncludeState -> src/common/ast.h
 // v0.23.48-dev: the value of a cast applied to a folded integer constant: the
 // operand's bits narrowed to the target width, then read back with the
 // target's signedness. u8/u16/u32 take the zero-extended view, i32 the
 // sign-extended one, i64/u64 keep every bit — exactly what the four
 // normalization instructions gen(Cast) emits do at run time, so the compile
 // time and run time answers cannot drift apart.
-static int64_t castConstValue(int64_t v,Ty to){
-    switch(to.k){
-        case Ty::I8:  return (int64_t)(int8_t)(uint8_t)(uint64_t)v;
-        case Ty::I16: return (int64_t)(int16_t)(uint16_t)(uint64_t)v;
-        case Ty::U8:  return (int64_t)(uint64_t)(uint8_t)(uint64_t)v;
-        case Ty::Char:return (int64_t)(uint64_t)(uint8_t)(uint64_t)v;   // v0.23.69-dev: truncate to low 8 bits like u8
-        case Ty::U16: return (int64_t)(uint64_t)(uint16_t)(uint64_t)v;
-        case Ty::U32: return (int64_t)(uint64_t)(uint32_t)(uint64_t)v;
-        case Ty::I32: return (int64_t)(int32_t)v;
-        // v0.23.60-dev: integer -> bool folds to 0/1, the same value gen(Cast)
-        // materializes at run time (CSET W, ne), so a constant-folding path and
-        // the code generator cannot disagree about what `(bool)x` means.
-        case Ty::Bool: return v!=0?1:0;
-        default:      return v;   // i64, u64 and ptr keep every bit
-    }
-}
+// P1 common: castConstValue -> src/common/ast.h
 // v0.23.77-dev: what a build read. `include` and `@embed` record the resolved
 // path and a content hash here, so `aster deps` can print a make rule and
 // `aster build` can tell that nothing going into an object changed. Content,
 // not mtime: a fresh checkout or a `cp -p` keeps the bytes and still rebuilds.
-std::map<std::string,std::string> g_buildDeps;
+// P1 common: g_buildDeps -> src/common/common.h + src/common/common.cpp
 
 // Phase 2 (decl-level invalidation, incremental-design §4.2/§4.3): the
 // (struct/class, field) pairs one TU's lowering touched, as "Type.field"
@@ -1760,7 +885,7 @@ std::map<std::string,std::string> g_buildDeps;
 // adapter fields belong to generated types, not user declarations.
 // cachedCnProjectObject clears this before each TU's lowering and takes
 // the snapshot after, exactly like g_buildDeps.
-std::set<std::string> g_cnEmittedFieldAccesses;
+// P1 common: g_cnEmittedFieldAccesses -> src/common/common.h + src/common/common.cpp
 
 // v0.23.84-dev (limits batch 2): the frame and array ceilings the second
 // limits batch establishes. A function's frame is 8192 bytes by default and
@@ -1779,11 +904,9 @@ std::set<std::string> g_cnEmittedFieldAccesses;
 // batch 3): raised from 1048576 so the bootstrap's enlarged 4 MiB source
 // buffers (u8[4194304] globals in bootstrap/aster.ast) can compile at all
 // under this host; a 4 MiB-element u8 array is 4 MiB of .bss.
-static constexpr uint32_t kMaxFrameBytes=32768u;
-static constexpr uint32_t kMaxHighArrayBytes=24568u;
-static constexpr uint32_t kMaxNonFrameArrayElements=4194304u;
+// P1 common: kMax*Bytes/Elements -> src/common/ast.h
 // One local array's element cap, from its byte size (see above).
-static uint32_t localArrayElemLimit(Ty elem){const uint32_t esz=tySize(elem);return esz?kMaxHighArrayBytes/esz:1u;}
+// P1 common: localArrayElemLimit -> src/common/ast.h
 
 class Parser {
     std::vector<Token> t; size_t p=0;
@@ -4145,67 +3268,7 @@ public:
 // and the bitwise operators, so `buf[(1 << 3) | 1]` is checked like `buf[9]`.
 // Overflow, division by zero, and anything else (variables, calls,
 // dereferences) simply do not fold, leaving the index unchecked at run time.
-static bool constantInteger(const Expr& e,int64_t& out){
-    static thread_local unsigned depth=0;
-    RecursionGuard depthGuard(depth,g_maxLoweringDepth,"constant expression");
-    int64_t a=0,b=0;
-    switch(e.k){
-        // v0.23.25-dev: a bool literal is not an integer constant. Folding it
-        // to 0/1 here would let `let x: i32 = true;` and `a[true]` through the
-        // constant paths, which is exactly the interchangeability the type
-        // system forbids; the bool-specific readers test boolLit directly.
-        case Expr::Num: if(e.boolLit||e.isFloat)return false; out=static_cast<int64_t>(e.n); return true;
-        case Expr::SizeOf: case Expr::Len: out=static_cast<int64_t>(e.n); return true;   // v0.23.35-dev
-        // v0.23.48-dev: a cast of a foldable operand folds too, narrowed the
-        // same way gen(Cast) narrows at run time.
-        case Expr::Cast: {
-            if(!constantInteger(*e.a,a))return false;
-            out=castConstValue(a,e.ty);return true;
-        }
-        case Expr::Neg:
-            if(!constantInteger(*e.a,a)||a==INT64_MIN)return false;
-            out=-a;return true;
-        case Expr::Add:
-            if(!constantInteger(*e.a,a)||!constantInteger(*e.b,b))return false;
-            return !__builtin_add_overflow(a,b,&out);
-        case Expr::Sub:
-            if(!constantInteger(*e.a,a)||!constantInteger(*e.b,b))return false;
-            return !__builtin_sub_overflow(a,b,&out);
-        case Expr::Mul:
-            if(!constantInteger(*e.a,a)||!constantInteger(*e.b,b))return false;
-            return !__builtin_mul_overflow(a,b,&out);
-        case Expr::Div:
-            if(!constantInteger(*e.a,a)||!constantInteger(*e.b,b)||b==0||(a==INT64_MIN&&b==-1))return false;
-            out=a/b;return true;
-        case Expr::Mod:
-            if(!constantInteger(*e.a,a)||!constantInteger(*e.b,b)||b==0||(a==INT64_MIN&&b==-1))return false;
-            out=a%b;return true;
-        case Expr::BitAnd:
-            if(!constantInteger(*e.a,a)||!constantInteger(*e.b,b))return false;
-            out=a&b;return true;
-        case Expr::BitOr:
-            if(!constantInteger(*e.a,a)||!constantInteger(*e.b,b))return false;
-            out=a|b;return true;
-        case Expr::BitXor:
-            if(!constantInteger(*e.a,a)||!constantInteger(*e.b,b))return false;
-            out=a^b;return true;
-        case Expr::BitNot:
-            if(!constantInteger(*e.a,a))return false;
-            out=~a;return true;
-        // A shift is the one operator here whose count is not part of the
-        // result's type, and whose C semantics are undefined past the width;
-        // refuse to fold an out-of-range count rather than pick a meaning.
-        case Expr::Shl: case Expr::Shr: {
-            if(!constantInteger(*e.a,a)||!constantInteger(*e.b,b)||b<0||b>63)return false;
-            if(e.k==Expr::Shl){
-                if(__builtin_mul_overflow(a,(int64_t)1<<b,&out))return false;
-                return true;
-            }
-            out=a>>b;return true;
-        }
-        default:return false;
-    }
-}
+// P1 common: constantInteger (definition) -> src/common/ast.cpp
 // v0.23.74-dev (F-06): `constantInteger` answers false for two different
 // reasons — the expression is genuinely dynamic (a variable, a call), or it is
 // built entirely from constants but the arithmetic cannot be evaluated (i64
@@ -4263,29 +3326,8 @@ static bool isComparison(Expr::Kind k){
 // `false` is a Bool literal whose value is also 0, so the boolLit flag must be
 // consulted: a bool is not an address, and never was.
 static bool isNullConstant(const Expr& e){return e.k==Expr::Num&&!e.boolLit&&e.n==0;}
-// Usual arithmetic conversion for the integer types: equal types keep their own
-// width (u8 + u8 wraps at 256), a 64-bit operand wins, and a mixed pair widens
-// to 32 bits taking the unsigned reading when either side is unsigned.
-//
-// v0.23.48-dev: u64 outranks i64 and is tested first. Were the tyIs64 branch
-// reached first, `u64 + i64` would answer I64 and a u64 comparison would be
-// emitted with the signed condition codes — silently wrong for every value
-// past 2^63-1, which is exactly the range u64 exists for.
-static Ty promoteInt(Ty a,Ty b){
-    if(a==b)return a;
-    if(a==Ty::U64||b==Ty::U64)return Ty::U64;
-    if(tyIs64(a)||tyIs64(b))return Ty::I64;
-    return (tyIsUnsigned(a)||tyIsUnsigned(b))?Ty::U32:Ty::I32;
-}
-// v0.23.75-dev (F-07): signedness belongs to the *promoted* result type, not
-// to the individual operands. promoteInt(i64,u32) answers I64 because a
-// signed 64-bit value represents every u32, so `a:i64=-5; b:u32=3; a<b` must
-// use LT and `a/b` must use SDIV. Asking "is either operand unsigned" instead
-// contradicts the very type exprType/promoteInt computed for the expression
-// and read every mixed i64/narrow-unsigned pair as a 2^64 value: 32 of 96
-// comparison probes and 16 of 24 div/mod probes were miscompiled. Condition
-// codes, UDIV/SDIV and the remainder's divide all consult this one answer.
-static bool opIsUnsigned(Ty a,Ty b){return tyIsUnsigned(promoteInt(a,b));}
+// P1 common: promoteInt -> src/common/ast.h
+// P1 common: opIsUnsigned -> src/common/ast.h
 // May a value of type `from` be stored into a slot of type `to`?
 //
 //   * the same type always may;
