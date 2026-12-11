@@ -4,7 +4,7 @@
 包名 示例.问候
 
 @附加权限("android.permission.INTERNET")
-@附加清单("<meta-data android:name=\"aster.p4.greeting\" android:value=\"true\"/>")
+@附加清单([[<meta-data android:name="aster.p4.greeting" android:value="true"/>]])
 类 主窗口
     @组件配置({内容="你好 TieDirect", 宽度=-1, 高度=-2}, 父布局=根布局)
     变量 问候框: 文本框
