@@ -2094,6 +2094,22 @@ static bool semaTypeIsPlaceholder(const Expr& e){
             if(typeOf(*e.args[1])==Ty::Bool)throw Error(loc(e.line,e.col,"store_i64 second argument must be i64"));
             return Ty::I64;
         }
+        // P5 R6 atomic intrinsics (minimal set for the td_runtime
+        // __atomic sites): acquire loads, release stores, relaxed
+        // i32 add/sub-fetch. A user definition shadows them, as with
+        // the load/store intrinsics above.
+        if((e.name=="atomic_load_i32"||e.name=="atomic_load_i64")&&!arities.count(e.name)){
+            if(e.args.size()!=1)throw Error(loc(e.line,e.col,e.name+" expects exactly one ptr argument"));
+            if(typeOf(*e.args[0])!=Ty::Ptr)throw Error(loc(e.line,e.col,e.name+" expects a ptr argument"));
+            return e.name=="atomic_load_i64"?Ty::I64:Ty::I32;
+        }
+        if((e.name=="atomic_store_i32"||e.name=="atomic_store_i64"||e.name=="atomic_store_u8"||
+            e.name=="atomic_add_fetch_i32"||e.name=="atomic_sub_fetch_i32")&&!arities.count(e.name)){
+            if(e.args.size()!=2)throw Error(loc(e.line,e.col,e.name+" expects (ptr, value)"));
+            if(typeOf(*e.args[0])!=Ty::Ptr)throw Error(loc(e.line,e.col,e.name+" first argument must be ptr"));
+            if(typeOf(*e.args[1])==Ty::Ptr||typeOf(*e.args[1])==Ty::Bool)throw Error(loc(e.line,e.col,e.name+" second argument must be an integer"));
+            return e.name=="atomic_store_i64"?Ty::I64:Ty::I32;
+        }
         if(e.name=="write"&&!arities.count(e.name)){
             if(e.args.size()!=3)throw Error(loc(e.line,e.col,"write expects (fd: i32, buf: ptr, len: i32)"));
             if(typeOf(*e.args[0])==Ty::Ptr)throw Error(loc(e.line,e.col,"write first argument must be i32"));

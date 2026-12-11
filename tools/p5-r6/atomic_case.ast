@@ -1,0 +1,71 @@
+// P5 R6 atomic intrinsic case: values, release/acquire visibility
+// through a flag, and relaxed add/sub-fetch under contention.
+extern fn pthread_create(thread: ptr, attr: ptr, start: ptr, arg: ptr) : i32;
+extern fn pthread_join(thread: i64, retval: ptr) : i32;
+extern fn printf(fmt: ptr, a: i64, b: i64, c: i64, d: i64) : i32;
+
+let g_counter: i32 = 0;
+let g_flag: i32 = 0;
+let g_data: i64 = 0;
+let g_seen: i64 = 0 - 1;
+
+fn worker(arg: ptr) : ptr {
+    let i: i32 = 0;
+    while (i < 20000) {
+        let v: i32 = atomic_add_fetch_i32(ptr(&g_counter), 1);
+        if (v == 0 - 999999) { return ptr(0); }
+        i = i + 1;
+    }
+    return ptr(0);
+}
+fn producer(arg: ptr) : ptr {
+    let s: i64 = atomic_store_i64(ptr(&g_data), 424242);
+    if (s == 0) { return ptr(0); }
+    let f: i32 = atomic_store_i32(ptr(&g_flag), 1);
+    if (f == 0) { return ptr(0); }
+    return ptr(0);
+}
+fn consumer(arg: ptr) : ptr {
+    while (atomic_load_i32(ptr(&g_flag)) == 0) {
+    }
+    g_seen = atomic_load_i64(ptr(&g_data));
+    return ptr(0);
+}
+fn main() : i32 {
+    let cell: i64 = 0;
+    let a: i32 = atomic_store_i32(ptr(&cell), 7);
+    let b: i32 = atomic_load_i32(ptr(&cell));
+    let c: i64 = atomic_store_i64(ptr(&cell), 9000000000);
+    let d: i64 = atomic_load_i64(ptr(&cell));
+    let e: i32 = atomic_store_u8(ptr(&cell), 65);
+    let f: i32 = atomic_load_i32(ptr(&cell));
+    printf("atomic basic a=%lld b=%lld c=%lld d=%lld\n", i64(a), i64(b), c, d);
+    printf("atomic u8 e=%lld low=%lld\n", i64(e), i64(f & 255), 0, 0);
+    let threads: i64[8] = 0;
+    let i: i32 = 0;
+    while (i < 4) {
+        pthread_create(ptr(&threads[i]), ptr(0), worker, ptr(0));
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 4) {
+        pthread_join(threads[i], ptr(0));
+        i = i + 1;
+    }
+    let total: i32 = atomic_load_i32(ptr(&g_counter));
+    let after_sub: i32 = atomic_sub_fetch_i32(ptr(&g_counter), 80000);
+    printf("atomic contention total=%lld after_sub=%lld\n", i64(total), i64(after_sub), 0, 0);
+    pthread_create(ptr(&threads[4]), ptr(0), producer, ptr(0));
+    pthread_create(ptr(&threads[5]), ptr(0), consumer, ptr(0));
+    pthread_join(threads[4], ptr(0));
+    pthread_join(threads[5], ptr(0));
+    printf("atomic release-acquire seen=%lld\n", g_seen, 0, 0, 0);
+    if (a != 7) { return 1; }
+    if (b != 7) { return 2; }
+    if (d != 9000000000) { return 3; }
+    if ((f & 255) != 65) { return 4; }
+    if (total != 80000) { return 5; }
+    if (after_sub != 0) { return 6; }
+    if (g_seen != 424242) { return 7; }
+    return 0;
+}

@@ -375,6 +375,7 @@ const TPropInfo* findProp(TLoweringContext& ctx,
                           const std::string& className,
                           const std::string& name, bool isRead);
 void ensureArena(TLoweringContext& ctx, const TNodePos& pos);
+// ---------------------------------------------------------------------------
 void lowerMethodBody(TLoweringContext& ctx, const TClassInfo& cls,
                      const TMethodInfo& method);
 void ensureExternal(TLoweringContext& ctx, const std::string& symbol,
@@ -574,6 +575,11 @@ Ty resolveTy(TLoweringContext& ctx, const std::string& typeNameIn,
     }
     Ty builtin;
     if (isBuiltinScalar(typeName, builtin)) return builtin;
+    // P5 R6: 任务<T> / 任务组 are opaque task-object pointers
+    // (TdTask* / group key); the API lowers to td_task_* calls.
+    if (baseTypeName(typeName) == "任务" ||
+        baseTypeName(typeName) == "任务组")
+        return Ty::Ptr;
     // Generic instantiation 集合<文本>: monomorphize on demand (T-03).
     size_t lt = typeName.find('<');
     if (lt != std::string::npos) {
@@ -858,6 +864,15 @@ bool constIntValue(TLoweringContext& ctx, const std::string& name,
     return false;
 }
 
+// P5 R6: calling an @异步方法 yields 任务<T> (T = declared result
+// type, 空 when omitted); other calls yield their return type.
+std::string asyncCallType(const TMethodInfo& m) {
+    if (!m.async) return m.returnTypeName;
+    return "任务<" +
+           (m.returnTypeName.empty() ? std::string("空")
+                                     : m.returnTypeName) +
+           ">";
+}
 std::string typeOfExpr(TLoweringContext& ctx, const TExprPtr& e) {
     if (!e) return "";
     switch (e->kind) {
@@ -908,24 +923,35 @@ std::string typeOfExpr(TLoweringContext& ctx, const TExprPtr& e) {
         if (const TPropInfo* p = findProp(ctx, objType, e->name, true))
             return p->typeName;
         if (e->name == "长度" || e->name == "大小") return "整数";
+        if (baseTypeName(objType) == "任务") {
+            if (e->name == "是否完成" || e->name == "是否成功" ||
+                e->name == "是否取消")
+                return "逻辑型";
+            if (e->name == "错误码") return "整数";
+            if (e->name == "错误信息") return "文本";
+        }
         return "";
     }
     case TExprKind::Call: {
         if (e->object && e->object->kind == TExprKind::Name) {
             const std::string& callee = e->object->name;
             if (callee == "取数组长度") return "整数";
+            if (callee == "延迟任务" &&
+                !findMethod(ctx, ctx.frame.className, callee,
+                            e->args.size()))
+                return "任务<空>";
             if (const TMethodInfo* m = findMethod(
                     ctx, ctx.frame.className, callee, e->args.size()))
-                return m->returnTypeName;
+                return asyncCallType(*m);
             for (const auto& owner : ctx.globalMembers[callee])
                 if (const TMethodInfo* m =
                         findMethod(ctx, owner, callee, e->args.size()))
-                    return m->returnTypeName;
+                    return asyncCallType(*m);
             auto parts = splitDots(callee);
             if (parts.size() == 2)
                 if (const TMethodInfo* m =
                         findMethod(ctx, parts[0], parts[1], e->args.size()))
-                    return m->returnTypeName;
+                    return asyncCallType(*m);
         }
         if (e->object && e->object->kind == TExprKind::Field) {
             std::string objType = typeOfExpr(ctx, e->object->object);
@@ -933,9 +959,17 @@ std::string typeOfExpr(TLoweringContext& ctx, const TExprPtr& e) {
                 e->object->object->kind == TExprKind::Name &&
                 ctx.classes.count(e->object->object->name))
                 objType = e->object->object->name;
+            if (baseTypeName(objType) == "任务") {
+                if (e->object->name == "取消") return "逻辑型";
+                return "";
+            }
+            if (baseTypeName(objType) == "任务组") {
+                if (e->object->name == "全部完成") return "任务<空>";
+                return "";
+            }
             if (const TMethodInfo* m = findMethod(
                     ctx, objType, e->object->name, e->args.size()))
-                return m->returnTypeName;
+                return asyncCallType(*m);
             if (e->object->name == "为空" || e->object->name == "是否为空")
                 return "逻辑型";
         }
@@ -973,7 +1007,18 @@ std::string typeOfExpr(TLoweringContext& ctx, const TExprPtr& e) {
         if (e->op == "!") return "逻辑型";
         return typeOfExpr(ctx, e->object);
     case TExprKind::Assign: return typeOfExpr(ctx, e->rhs);
-    case TExprKind::Await: return typeOfExpr(ctx, e->object);
+    case TExprKind::Await: {
+        std::string operand = typeOfExpr(ctx, e->object);
+        if (baseTypeName(operand) == "任务") {
+            size_t lt = operand.find('<');
+            size_t gt = operand.rfind('>');
+            if (lt != std::string::npos && gt != std::string::npos &&
+                gt > lt + 1)
+                return operand.substr(lt + 1, gt - lt - 1);
+            return "空";
+        }
+        return operand;
+    }
     case TExprKind::ArrayLiteral:
         if (!e->elements.empty())
             return typeOfExpr(ctx, e->elements[0]) + "[]";
@@ -1299,6 +1344,42 @@ E lowerFieldExpr(TLoweringContext& ctx, const TExprPtr& e,
         call->args.push_back(lowerExpr(ctx, e->object));
         return call;
     }
+    if (baseTypeName(objType) == "任务") {
+        struct Prop { const char* name; const char* symbol; Ty ret;
+                      int cmpValue; };
+        static const Prop kProps[] = {
+            {"是否完成", "td_task_is_done", Ty::I32, -1},
+            {"是否成功", "td_task_state", Ty::I32, 1},
+            {"是否取消", "td_task_state", Ty::I32, 3},
+            {"错误码", "td_task_error_code", Ty::I32, -1},
+            {"错误信息", "td_task_error_message", Ty::Ptr, -1},
+        };
+        for (const auto& prop : kProps) {
+            if (e->name != prop.name) continue;
+            ensureExternal(ctx, prop.symbol, {Ty::Ptr}, prop.ret, e->name);
+            E call = mkCall(prop.symbol, e->pos);
+            call->sourceName = e->name;
+            call->args.push_back(
+                mkCast(lowerExpr(ctx, e->object), Ty::Ptr, e->pos));
+            if (prop.cmpValue >= 0) {
+                E cmp = mkExpr(Expr::Eq, e->pos);
+                cmp->a = std::move(call);
+                cmp->b = mkNum(static_cast<uint64_t>(prop.cmpValue),
+                               e->pos);
+                return cmp;
+            }
+            if (e->name == "是否完成") {
+                E cmp = mkExpr(Expr::Ne, e->pos);
+                cmp->a = std::move(call);
+                cmp->b = mkNum(0, e->pos);
+                return cmp;
+            }
+            if (e->name == "错误信息")
+                return mkCast(std::move(call), Ty::string(), e->pos);
+            return call;
+        }
+        fail(e->pos, "任务 has no property '" + e->name + "' (R6 API)");
+    }
     if (e->name == "长度" || e->name == "大小") {
         // Array/string length: runtime primitive (recorded, P5).
         if (!ctx.arrayLengthDeclared) {
@@ -1356,6 +1437,21 @@ E lowerCallExpr(TLoweringContext& ctx, const TExprPtr& e,
                      std::to_string(e->pos.line));
             return mkNum(0, e->pos);
         }
+        if (name == "延迟任务" && e->args.size() == 1 &&
+            !findMethod(ctx, ctx.frame.className, name, e->args.size())) {
+            // R6 delay leaf: platform task completed by the runtime
+            // timer (td_task_delay_ms). A user method of this name
+            // shadows the builtin.
+            ensureExternal(ctx, "td_task_delay_ms", {Ty::I32}, Ty::Ptr,
+                           name);
+            E call = mkCall("td_task_delay_ms", e->pos);
+            call->sourceName = name;
+            call->args.push_back(lowerExpr(ctx, e->args[0].expr, "整数"));
+            return call;
+        }
+        if (name == "失败")
+            fail(e->pos, "失败 is a statement of an @异步方法, not a "
+                         "value (S4-N5)");
         if (const TMethodInfo* method = findMethod(
                 ctx, ctx.frame.className, name, e->args.size())) {
             TMethodInfo copy = *method;
@@ -1400,6 +1496,48 @@ E lowerCallExpr(TLoweringContext& ctx, const TExprPtr& e,
                                   expectedType, e->pos);
         }
         std::string objType = typeOfExpr(ctx, callee->object);
+        if (baseTypeName(objType) == "任务" ||
+            baseTypeName(objType) == "任务组") {
+            const bool isGroup = baseTypeName(objType) == "任务组";
+            struct Api { const char* member; const char* symbol;
+                         Ty ret; int args; };
+            static const Api kTaskApi[] = {
+                {"取消", "td_task_cancel", Ty::I32, 0},
+            };
+            static const Api kGroupApi[] = {
+                {"启动", "td_task_group_start", Ty::Void, 1},
+                {"全部完成", "td_task_group_all_done", Ty::Ptr, 0},
+                {"取消全部", "td_task_group_cancel_all", Ty::Void, 0},
+            };
+            const Api* table = isGroup ? kGroupApi : kTaskApi;
+            const size_t count = isGroup ? 3 : 1;
+            for (size_t i = 0; i < count; ++i) {
+                if (member != table[i].member) continue;
+                if (static_cast<int>(e->args.size()) != table[i].args)
+                    fail(e->pos, std::string(isGroup ? "任务组." : "任务.") +
+                                     member + " argument count");
+                std::vector<Ty> params = {Ty::Ptr};
+                if (table[i].args == 1) params.push_back(Ty::Ptr);
+                ensureExternal(ctx, table[i].symbol, params, table[i].ret,
+                               member);
+                E call = mkCall(table[i].symbol, e->pos);
+                call->sourceName = member;
+                call->args.push_back(
+                    mkCast(lowerExpr(ctx, callee->object), Ty::Ptr, e->pos));
+                if (table[i].args == 1)
+                    call->args.push_back(mkCast(
+                        lowerExpr(ctx, e->args[0].expr), Ty::Ptr, e->pos));
+                if (member == "取消") {
+                    E cmp = mkExpr(Expr::Ne, e->pos);
+                    cmp->a = std::move(call);
+                    cmp->b = mkNum(0, e->pos);
+                    return cmp;
+                }
+                return call;
+            }
+            fail(e->pos, std::string(isGroup ? "任务组" : "任务") +
+                             " has no member '" + member + "' (R6 API)");
+        }
         if (const TMethodInfo* method =
                 findMethod(ctx, objType, member, e->args.size())) {
             TMethodInfo copy = *method;
@@ -1713,14 +1851,16 @@ E lowerExpr(TLoweringContext& ctx, const TExprPtr& e,
         fail(e->pos, "unsupported unary operator '" + e->op + "'");
     }
     case TExprKind::Await: {
-        // S-11 (P3 choice): the call lowers directly; the resumable
-        // state-machine transform is P5 runtime work, recorded here.
-        if (!e->object || e->object->kind != TExprKind::Call)
-            fail(e->pos, "等待 must be followed by a method call (S-11)");
-        ctx.note("等待 lowered as a direct call at " +
-                 std::to_string(e->pos.line) +
-                 "; async state machine is P5 (S-11-1)");
-        return lowerExpr(ctx, e->object, expectedType);
+        // P5 R6: 等待 is a suspend point of the async state machine,
+        // which handles it as a statement, a variable initializer, or
+        // an assignment right-hand side. Anywhere else (nested in an
+        // expression, or outside an @异步方法) is an explicit error,
+        // never a silent direct call.
+        if (!ctx.frame.async)
+            fail(e->pos, "等待 only inside an @异步方法 (S-11)");
+        fail(e->pos, "等待 nested in an expression is not supported "
+                     "by the R6 state machine; assign it to a "
+                     "variable first");
     }
     case TExprKind::Return:
         fail(e->pos, "返回 in nested expression position");
@@ -2159,8 +2299,8 @@ std::vector<Stmt> lowerStmt(TLoweringContext& ctx, const TStmtPtr& stmtPtr) {
                        "allowed");
     }
     case TStmtKind::Return: {
-        if (ctx.frame.async && stmt.expr)
-            fail(stmt.pos, "异步方法中的返回不能返回值 (S-11)");
+        // @异步方法 返回 is handled by the R6 state-machine
+        // transform, which never routes a Return through here.
         if (!stmt.expr) {
             out.push_back(mkStmt(Stmt::Return, stmt.pos));
             return out;
@@ -2779,10 +2919,879 @@ void appendFallthroughReturn(TLoweringContext& ctx, Function& fn,
 }
 
 void ensureArena(TLoweringContext& ctx, const TNodePos& pos);
+// P5 R6: @异步方法 state-machine transform (S-11-1 resolved as (a)
+// lowering-time transform against the R6 runtime).
+//
+// Each async method lowers to two functions:
+//   starter (the method symbol): allocates the frame, stores this +
+//     parameters into frame slots, creates the task
+//     (td_task_new / td_task_new_dedicated), hot-runs segment 0 by
+//     calling the entry, td_task_finish, returns the task pointer.
+//   entry (<symbol>_async_entry): frame -> void. Hoisted locals are
+//     loaded from the frame, then a dispatch loop runs segments by
+//     __state. A segment ends by setting the next state, returning
+//     (suspend, after spilling locals), or completing/failing the
+//     task and returning.
+// Frame layout: the D-58 prefix (+0 await-result slot used by
+// td_rt_await_suspend, __state +8, __task +16, __err_code +24,
+// __err_msg +32, __cancelled +40, __home_sched +44, __result +48),
+// then the awaited-task slot at +56 (the resume segment re-runs
+// td_rt_await_suspend on it to collect the result / propagate
+// failure, since terminal transition only resumes waiters), then
+// one 8-byte slot per hoisted local from +64. Locals spill on
+// suspend and reload on entry; within one entry invocation they are
+// ordinary stack locals, so segment code is the ordinary lowering.
+//
+// Supported control flow across 等待: sequences, 如果/假如/否则,
+// 循环(条件), 循环(变量, 起, 终[, 步]), 退出循环/跳过循环, 返回,
+// 失败. 等待 positions: statement, variable initializer, assignment
+// right-hand side. Explicitly rejected (error, never silent
+// degradation): 等待 nested in an expression or in a condition,
+// 循环(集合 -> 项)/假如 with 等待/返回/局部变量 inside, array
+// locals, duplicate local names with different types, @code blocks
+// containing 等待 (impossible syntactically), async property
+// accessors / event blocks (only methods), single-expression and
+// placeholder async bodies.
+// ---------------------------------------------------------------------------
+
+bool exprContainsAwait(const TExprPtr& e) {
+    if (!e) return false;
+    if (e->kind == TExprKind::Await) return true;
+    if (exprContainsAwait(e->object) || exprContainsAwait(e->rhs) ||
+        exprContainsAwait(e->index))
+        return true;
+    for (const auto& arg : e->args)
+        if (!arg.isHole && exprContainsAwait(arg.expr)) return true;
+    for (const auto& elem : e->elements)
+        if (exprContainsAwait(elem)) return true;
+    return false;
+}
+bool stmtContainsAwait(const TStmt& stmt) {
+    if (exprContainsAwait(stmt.expr) || exprContainsAwait(stmt.cond) ||
+        exprContainsAwait(stmt.matchValue))
+        return true;
+    if (stmt.field.hasInit && exprContainsAwait(stmt.field.init))
+        return true;
+    if (exprContainsAwait(stmt.loop.cond) ||
+        exprContainsAwait(stmt.loop.start) ||
+        exprContainsAwait(stmt.loop.end) ||
+        exprContainsAwait(stmt.loop.step) ||
+        exprContainsAwait(stmt.loop.iterable))
+        return true;
+    for (const auto& s : stmt.thenStmts)
+        if (s && stmtContainsAwait(*s)) return true;
+    for (const auto& s : stmt.elseStmts)
+        if (s && stmtContainsAwait(*s)) return true;
+    for (const auto& s : stmt.body)
+        if (s && stmtContainsAwait(*s)) return true;
+    for (const auto& branch : stmt.elseIfs) {
+        if (exprContainsAwait(branch.cond)) return true;
+        for (const auto& s : branch.stmts)
+            if (s && stmtContainsAwait(*s)) return true;
+    }
+    for (const auto& matchCase : stmt.cases) {
+        for (const auto& m : matchCase.matches)
+            if (exprContainsAwait(m)) return true;
+        for (const auto& s : matchCase.stmts)
+            if (s && stmtContainsAwait(*s)) return true;
+    }
+    return false;
+}
+// A plain segment (假如 / 循环(集合->项) / @code / event block) runs
+// through the ordinary lowering inside one segment; anything that
+// must interact with the state machine inside it is rejected.
+bool stmtHasStateMachineConstruct(const TStmt& stmt) {
+    if (stmtContainsAwait(stmt)) return true;
+    if (stmt.kind == TStmtKind::Return ||
+        stmt.kind == TStmtKind::VarDecl ||
+        stmt.kind == TStmtKind::BreakLoop ||
+        stmt.kind == TStmtKind::ContinueLoop)
+        return true;
+    if (stmt.expr && (stmt.expr->kind == TExprKind::Return ||
+                      stmt.expr->kind == TExprKind::BreakLoop ||
+                      stmt.expr->kind == TExprKind::ContinueLoop))
+        return true;
+    for (const auto& s : stmt.thenStmts)
+        if (s && stmtHasStateMachineConstruct(*s)) return true;
+    for (const auto& s : stmt.elseStmts)
+        if (s && stmtHasStateMachineConstruct(*s)) return true;
+    for (const auto& s : stmt.body)
+        if (s && stmtHasStateMachineConstruct(*s)) return true;
+    for (const auto& branch : stmt.elseIfs)
+        for (const auto& s : branch.stmts)
+            if (s && stmtHasStateMachineConstruct(*s)) return true;
+    for (const auto& matchCase : stmt.cases)
+        for (const auto& s : matchCase.stmts)
+            if (s && stmtHasStateMachineConstruct(*s)) return true;
+    return false;
+}
+
+struct AsyncLocal {
+    std::string name;
+    std::string typeName;
+    int64_t slotOffset = 0;
+};
+
+struct AsyncTransform {
+    TLoweringContext& ctx;
+    const TClassInfo& cls;
+    const TMethodInfo& method;
+    std::string resultType; // "" = 空
+    std::vector<AsyncLocal> locals;
+    std::vector<std::vector<Stmt>> segments;
+    std::vector<std::pair<int, int>> loopStack; // (break, continue)
+    int nextAwaitTemp = 0;
+
+    AsyncTransform(TLoweringContext& c, const TClassInfo& cl,
+                   const TMethodInfo& m)
+        : ctx(c), cls(cl), method(m), resultType(m.returnTypeName) {}
+
+    int newSegment() {
+        segments.emplace_back();
+        return static_cast<int>(segments.size()) - 1;
+    }
+    void ensureRuntime() {
+        ensureExternal(ctx, "td_alloc", {Ty::I64}, Ty::Ptr, "td_alloc");
+        ensureExternal(ctx, "memset", {Ty::Ptr, Ty::I32, Ty::I64},
+                       Ty::Ptr, "memset");
+        ensureExternal(ctx, "td_task_new", {Ty::Ptr, Ty::Ptr}, Ty::Ptr,
+                       "td_task_new");
+        ensureExternal(ctx, "td_task_new_dedicated", {Ty::Ptr, Ty::Ptr},
+                       Ty::Ptr, "td_task_new_dedicated");
+        ensureExternal(ctx, "td_task_finish", {Ty::Ptr}, Ty::Void,
+                       "td_task_finish");
+        ensureExternal(ctx, "td_task_complete", {Ty::Ptr}, Ty::Void,
+                       "td_task_complete");
+        ensureExternal(ctx, "td_task_fail", {Ty::Ptr, Ty::I32, Ty::Ptr},
+                       Ty::Void, "td_task_fail");
+        ensureExternal(ctx, "td_task_state", {Ty::Ptr}, Ty::I32,
+                       "td_task_state");
+        ensureExternal(ctx, "td_rt_await_suspend",
+                       {Ty::Ptr, Ty::Ptr, Ty::I32}, Ty::I32,
+                       "td_rt_await_suspend");
+        ensureExternal(ctx, "td_rt6_i32", {Ty::Ptr}, Ty::I32, "td_rt6_i32");
+        ensureExternal(ctx, "td_rt_f32_bits", {Ty::F32}, Ty::I64,
+                       "td_rt_f32_bits");
+        ensureExternal(ctx, "td_rt_f64_bits", {Ty::F64}, Ty::I64,
+                       "td_rt_f64_bits");
+        ensureExternal(ctx, "td_rt_bits_f32", {Ty::I64}, Ty::F32,
+                       "td_rt_bits_f32");
+        ensureExternal(ctx, "td_rt_bits_f64", {Ty::I64}, Ty::F64,
+                       "td_rt_bits_f64");
+        ensureExternal(ctx, "td_string_from_utf8", {Ty::Ptr, Ty::I64},
+                       Ty::Ptr, "td_string_from_utf8");
+        ensureExternal(ctx, "td_strlen", {Ty::Ptr}, Ty::I64, "td_strlen");
+    }
+    E frameAt(int64_t offset, const TNodePos& pos) {
+        E add = mkExpr(Expr::Add, pos);
+        add->a = mkVar("__aster_cn_frame", pos);
+        add->b = mkNum(static_cast<uint64_t>(offset), pos);
+        return add;
+    }
+    E toBits(E value, const std::string& typeName, const TNodePos& pos) {
+        Ty ty = resolveTy(ctx, typeName, pos);
+        if (ty == Ty::F32) {
+            E call = mkCall("td_rt_f32_bits", pos);
+            call->args.push_back(std::move(value));
+            return call;
+        }
+        if (ty == Ty::F64) {
+            E call = mkCall("td_rt_f64_bits", pos);
+            call->args.push_back(std::move(value));
+            return call;
+        }
+        return mkCast(std::move(value), Ty::I64, pos);
+    }
+    E fromBits(E bits, const std::string& typeName, const TNodePos& pos) {
+        Ty ty = resolveTy(ctx, typeName, pos);
+        if (ty == Ty::F32) {
+            E call = mkCall("td_rt_bits_f32", pos);
+            call->args.push_back(std::move(bits));
+            return call;
+        }
+        if (ty == Ty::F64) {
+            E call = mkCall("td_rt_bits_f64", pos);
+            call->args.push_back(std::move(bits));
+            return call;
+        }
+        return mkCast(std::move(bits), ty, pos);
+    }
+    Stmt storeSlot(int64_t offset, E bits, const TNodePos& pos) {
+        Stmt stmt = mkStmt(Stmt::Expr, pos);
+        E call = mkCall("store_i64", pos);
+        call->args.push_back(frameAt(offset, pos));
+        call->args.push_back(std::move(bits));
+        stmt.expr = std::move(call);
+        return stmt;
+    }
+    E loadSlot(int64_t offset, const TNodePos& pos) {
+        E call = mkCall("load_i64", pos);
+        call->args.push_back(frameAt(offset, pos));
+        return call;
+    }
+    Stmt setState(int state, const TNodePos& pos) {
+        Stmt stmt = mkStmt(Stmt::Assign, pos);
+        stmt.name = "__aster_cn_state";
+        stmt.expr = mkNum(static_cast<uint64_t>(state), pos);
+        return stmt;
+    }
+    void spillLocals(std::vector<Stmt>& out, const TNodePos& pos) {
+        for (const auto& local : locals)
+            out.push_back(storeSlot(
+                local.slotOffset,
+                toBits(mkVar(local.name, pos), local.typeName, pos), pos));
+    }
+    const AsyncLocal* findLocal(const std::string& name) const {
+        for (const auto& local : locals)
+            if (local.name == name) return &local;
+        return nullptr;
+    }
+
+    // 等待 segment pair. targetName "" discards the result.
+    int compileAwait(const TExprPtr& awaitExpr,
+                     const std::string& targetName,
+                     const std::string& targetType, int next,
+                     const TNodePos& pos) {
+        const TExprPtr& operand = awaitExpr->object;
+        if (!operand)
+            fail(pos, "等待 without an operand (S-11)");
+        std::string operandType = typeOfExpr(ctx, operand);
+        if (baseTypeName(operandType) != "任务")
+            fail(pos, "等待 operand is not a 任务<T> (got '" +
+                          operandType + "') (TD-F-518)");
+        std::string valueType = typeOfExpr(ctx, awaitExpr);
+        int resume = newSegment();
+        int seg = newSegment();
+        std::string temp =
+            "__aster_cn_awaited_" + std::to_string(nextAwaitTemp++);
+        ctx.frame.locals[temp] = operandType;
+        std::vector<Stmt> body;
+        Stmt let = mkStmt(Stmt::Let, pos);
+        let.name = temp;
+        let.ty = Ty::Ptr;
+        let.isPtr = true;
+        let.expr = mkCast(lowerExpr(ctx, operand, operandType), Ty::Ptr,
+                          pos);
+        body.push_back(std::move(let));
+        body.push_back(storeSlot(
+            56, mkCast(mkVar(temp, pos), Ty::I64, pos), pos));
+        Stmt ifStmt = mkStmt(Stmt::If, pos);
+        E suspendCall = mkCall("td_rt_await_suspend", pos);
+        suspendCall->args.push_back(mkVar(temp, pos));
+        suspendCall->args.push_back(mkVar("__aster_cn_task", pos));
+        suspendCall->args.push_back(
+            mkNum(static_cast<uint64_t>(resume), pos));
+        E cond = mkExpr(Expr::Ne, pos);
+        cond->a = std::move(suspendCall);
+        cond->b = mkNum(0, pos);
+        ifStmt.expr = std::move(cond);
+        spillLocals(ifStmt.thenBody, pos);
+        ifStmt.thenBody.push_back(mkStmt(Stmt::Return, pos));
+        body.push_back(std::move(ifStmt));
+        body.push_back(setState(resume, pos));
+        segments[seg] = std::move(body);
+        // Resume segment: terminal transition only resumes waiters;
+        // re-running td_rt_await_suspend on the frame's awaited slot
+        // collects the result bits (OK) or propagates failure/cancel
+        // into this task. A spurious resume while still pending
+        // re-registers and suspends again. Then a terminal state
+        // means stop, not continue.
+        std::vector<Stmt> resumeBody;
+        {
+            Stmt ifStmt = mkStmt(Stmt::If, pos);
+            E collectCall = mkCall("td_rt_await_suspend", pos);
+            E awaitedLoad = mkCall("load_ptr", pos);
+            awaitedLoad->args.push_back(frameAt(56, pos));
+            collectCall->args.push_back(std::move(awaitedLoad));
+            collectCall->args.push_back(mkVar("__aster_cn_task", pos));
+            collectCall->args.push_back(
+                mkNum(static_cast<uint64_t>(resume), pos));
+            E cond = mkExpr(Expr::Ne, pos);
+            cond->a = std::move(collectCall);
+            cond->b = mkNum(0, pos);
+            ifStmt.expr = std::move(cond);
+            spillLocals(ifStmt.thenBody, pos);
+            ifStmt.thenBody.push_back(mkStmt(Stmt::Return, pos));
+            resumeBody.push_back(std::move(ifStmt));
+        }
+        Stmt termIf = mkStmt(Stmt::If, pos);
+        E stateCall = mkCall("td_task_state", pos);
+        stateCall->args.push_back(mkVar("__aster_cn_task", pos));
+        E termCond = mkExpr(Expr::Ne, pos);
+        termCond->a = std::move(stateCall);
+        termCond->b = mkNum(0, pos);
+        termIf.expr = std::move(termCond);
+        termIf.thenBody.push_back(mkStmt(Stmt::Return, pos));
+        resumeBody.push_back(std::move(termIf));
+        if (!targetName.empty() && valueType != "空") {
+            Stmt assign = mkStmt(Stmt::Assign, pos);
+            assign.name = targetName;
+            E value = fromBits(loadSlot(0, pos), valueType, pos);
+            assign.expr = convertValue(ctx, std::move(value), valueType,
+                                       targetType, pos);
+            resumeBody.push_back(std::move(assign));
+        }
+        resumeBody.push_back(setState(next, pos));
+        segments[resume] = std::move(resumeBody);
+        return seg;
+    }
+
+    int compileList(const std::vector<TStmtPtr>& stmts, int next) {
+        int entry = next;
+        for (size_t i = stmts.size(); i-- > 0;) {
+            if (!stmts[i]) continue;
+            entry = compileStmt(*stmts[i], entry);
+        }
+        return entry;
+    }
+
+    int plainSegment(const TStmt& stmt, int next) {
+        if (stmtHasStateMachineConstruct(stmt))
+            fail(stmt.pos, "等待/返回/局部变量/退出循环 inside 假如 or "
+                           "循环(集合 -> 项) is not supported by the "
+                           "R6 state machine; restructure with 如果/"
+                           "循环(条件)");
+        int seg = newSegment();
+        std::vector<Stmt> body = lowerStmt(
+            ctx, std::make_shared<TStmt>(stmt));
+        body.push_back(setState(next, stmt.pos));
+        segments[seg] = std::move(body);
+        return seg;
+    }
+
+    int compileStmt(const TStmt& stmt, int next) {
+        switch (stmt.kind) {
+        case TStmtKind::VarDecl: {
+            const TFieldDecl& field = stmt.field;
+            if (field.hasInit && field.init &&
+                field.init->kind == TExprKind::Await) {
+                const AsyncLocal* local = findLocal(field.name);
+                return compileAwait(field.init, field.name,
+                                    local ? local->typeName : "",
+                                    next, stmt.pos);
+            }
+            if (field.hasInit && exprContainsAwait(field.init))
+                fail(stmt.pos, "等待 nested in an initializer is not "
+                               "supported by the R6 state machine");
+            int seg = newSegment();
+            std::vector<Stmt> body = lowerVarDecl(ctx, field, stmt.pos);
+            for (auto& s : body) {
+                if (s.k == Stmt::Let && s.name == field.name) {
+                    // Hoisted local: declaration becomes assignment.
+                    Stmt assign = mkStmt(Stmt::Assign, stmt.pos);
+                    assign.name = s.name;
+                    assign.expr = std::move(s.expr);
+                    s = std::move(assign);
+                }
+            }
+            body.push_back(setState(next, stmt.pos));
+            segments[seg] = std::move(body);
+            return seg;
+        }
+        case TStmtKind::ExprStmt: {
+            const TExprPtr& e = stmt.expr;
+            if (!e) return next;
+            if (e->kind == TExprKind::Await)
+                return compileAwait(e, "", "", next, stmt.pos);
+            if (e->kind == TExprKind::Assign && e->rhs &&
+                e->rhs->kind == TExprKind::Await) {
+                if (!e->object || e->object->kind != TExprKind::Name ||
+                    !findLocal(e->object->name))
+                    fail(stmt.pos, "等待 assignment target must be a "
+                                   "local variable in the R6 state "
+                                   "machine");
+                const AsyncLocal* local = findLocal(e->object->name);
+                return compileAwait(e->rhs, e->object->name,
+                                    local->typeName, next, stmt.pos);
+            }
+            if (e->kind == TExprKind::Call && e->object &&
+                e->object->kind == TExprKind::Name &&
+                e->object->name == "失败")
+                return compileFail(e, stmt.pos);
+            if (exprContainsAwait(e))
+                fail(stmt.pos, "等待 nested in an expression is not "
+                               "supported by the R6 state machine; "
+                               "assign it to a variable first");
+            if (e->kind == TExprKind::Return) {
+                TStmt ret = stmt;
+                ret.kind = TStmtKind::Return;
+                ret.expr = e->object;
+                return compileStmt(ret, next);
+            }
+            if (e->kind == TExprKind::BreakLoop ||
+                e->kind == TExprKind::ContinueLoop) {
+                if (loopStack.empty())
+                    fail(stmt.pos, "退出循环/跳过循环 outside a loop "
+                                   "(S-09)");
+                int seg = newSegment();
+                int target = e->kind == TExprKind::BreakLoop
+                                 ? loopStack.back().first
+                                 : loopStack.back().second;
+                segments[seg].push_back(setState(target, stmt.pos));
+                return seg;
+            }
+            int seg = newSegment();
+            std::vector<Stmt> body = lowerStmt(
+                ctx, std::make_shared<TStmt>(stmt));
+            body.push_back(setState(next, stmt.pos));
+            segments[seg] = std::move(body);
+            return seg;
+        }
+        case TStmtKind::Return: {
+            int seg = newSegment();
+            std::vector<Stmt> body;
+            if (stmt.expr) {
+                if (resultType.empty())
+                    fail(stmt.pos, "返回 with a value in an @异步方法 "
+                                   "declaring no result type (S4-N4)");
+                if (exprContainsAwait(stmt.expr))
+                    fail(stmt.pos, "等待 in a 返回 value is not "
+                                   "supported by the R6 state machine");
+                std::string srcType = typeOfExpr(ctx, stmt.expr);
+                E value = lowerExpr(ctx, stmt.expr, resultType);
+                value = convertValue(ctx, std::move(value), srcType,
+                                     resultType, stmt.pos);
+                body.push_back(storeSlot(
+                    48, toBits(std::move(value), resultType, stmt.pos),
+                    stmt.pos));
+            } else if (!resultType.empty()) {
+                fail(stmt.pos, "返回 without a value in an @异步方法 "
+                               "declaring " +
+                                   resultType + " (S4-N4)");
+            }
+            Stmt complete = mkStmt(Stmt::Expr, stmt.pos);
+            E call = mkCall("td_task_complete", stmt.pos);
+            call->args.push_back(mkVar("__aster_cn_task", stmt.pos));
+            complete.expr = std::move(call);
+            body.push_back(std::move(complete));
+            body.push_back(mkStmt(Stmt::Return, stmt.pos));
+            segments[seg] = std::move(body);
+            return seg;
+        }
+        case TStmtKind::If: {
+            if (exprContainsAwait(stmt.cond))
+                fail(stmt.pos, "等待 in a condition is not supported "
+                               "by the R6 state machine");
+            int thenEntry = compileList(stmt.thenStmts, next);
+            int elseEntry = next;
+            if (stmt.hasElse)
+                elseEntry = compileList(stmt.elseStmts, next);
+            for (size_t i = stmt.elseIfs.size(); i-- > 0;) {
+                TStmt nested;
+                nested.kind = TStmtKind::If;
+                nested.pos = stmt.elseIfs[i].pos;
+                nested.cond = stmt.elseIfs[i].cond;
+                nested.thenStmts = stmt.elseIfs[i].stmts;
+                int nestedNext = elseEntry;
+                // Compile the nested if with a one-statement list
+                // whose continuation is the current else entry: use
+                // a synthetic segment jumping there.
+                int jump = newSegment();
+                segments[jump].push_back(setState(nestedNext, nested.pos));
+                elseEntry = compileStmt(nested, jump);
+            }
+            int seg = newSegment();
+            Stmt ifStmt = mkStmt(Stmt::If, stmt.pos);
+            ifStmt.expr = lowerExpr(ctx, stmt.cond, "逻辑型");
+            ifStmt.thenBody.push_back(setState(thenEntry, stmt.pos));
+            ifStmt.elseBody.push_back(setState(elseEntry, stmt.pos));
+            segments[seg].push_back(std::move(ifStmt));
+            return seg;
+        }
+        case TStmtKind::Loop: {
+            const TLoopForm& loop = stmt.loop;
+            if (loop.kind == TLoopKind::While) {
+                if (exprContainsAwait(loop.cond))
+                    fail(stmt.pos, "等待 in a loop condition is not "
+                                   "supported by the R6 state machine");
+                int header = newSegment();
+                loopStack.push_back({next, header});
+                int bodyEntry = compileList(stmt.body, header);
+                loopStack.pop_back();
+                Stmt ifStmt = mkStmt(Stmt::If, stmt.pos);
+                ifStmt.expr = lowerExpr(ctx, loop.cond, "逻辑型");
+                ifStmt.thenBody.push_back(setState(bodyEntry, stmt.pos));
+                ifStmt.elseBody.push_back(setState(next, stmt.pos));
+                segments[header].push_back(std::move(ifStmt));
+                return header;
+            }
+            if (loop.kind == TLoopKind::Count) {
+                if (exprContainsAwait(loop.start) ||
+                    exprContainsAwait(loop.end) ||
+                    exprContainsAwait(loop.step))
+                    fail(stmt.pos, "等待 in a count-loop bound is not "
+                                   "supported by the R6 state machine");
+                int header = newSegment();
+                int stepSeg = newSegment();
+                loopStack.push_back({next, stepSeg});
+                int bodyEntry = compileList(stmt.body, stepSeg);
+                loopStack.pop_back();
+                bool negativeStep = loop.step &&
+                    loop.step->kind == TExprKind::Unary &&
+                    loop.step->op == "-";
+                Stmt ifStmt = mkStmt(Stmt::If, stmt.pos);
+                E cond = mkExpr(negativeStep ? Expr::Gt : Expr::Lt,
+                                stmt.pos);
+                cond->a = mkVar(loop.varName, stmt.pos);
+                cond->b = lowerExpr(ctx, loop.end, "整数");
+                ifStmt.expr = std::move(cond);
+                ifStmt.thenBody.push_back(setState(bodyEntry, stmt.pos));
+                ifStmt.elseBody.push_back(setState(next, stmt.pos));
+                segments[header].push_back(std::move(ifStmt));
+                Stmt stepAssign = mkStmt(Stmt::Assign, stmt.pos);
+                stepAssign.name = loop.varName;
+                E add = mkExpr(Expr::Add, stmt.pos);
+                add->a = mkVar(loop.varName, stmt.pos);
+                add->b = loop.step ? lowerExpr(ctx, loop.step, "整数")
+                                   : mkNum(1, stmt.pos);
+                stepAssign.expr = std::move(add);
+                segments[stepSeg].push_back(std::move(stepAssign));
+                segments[stepSeg].push_back(setState(header, stmt.pos));
+                int initSeg = newSegment();
+                Stmt initAssign = mkStmt(Stmt::Assign, stmt.pos);
+                initAssign.name = loop.varName;
+                initAssign.expr = loop.start
+                    ? lowerExpr(ctx, loop.start, "整数")
+                    : mkNum(0, stmt.pos);
+                segments[initSeg].push_back(std::move(initAssign));
+                segments[initSeg].push_back(setState(header, stmt.pos));
+                return initSeg;
+            }
+            return plainSegment(stmt, next);
+        }
+        case TStmtKind::BreakLoop:
+        case TStmtKind::ContinueLoop: {
+            if (loopStack.empty())
+                fail(stmt.pos, "退出循环/跳过循环 outside a loop (S-09)");
+            int seg = newSegment();
+            int target = stmt.kind == TStmtKind::BreakLoop
+                             ? loopStack.back().first
+                             : loopStack.back().second;
+            segments[seg].push_back(setState(target, stmt.pos));
+            return seg;
+        }
+        default:
+            return plainSegment(stmt, next);
+        }
+    }
+
+    int compileFail(const TExprPtr& e, const TNodePos& pos) {
+        if (e->args.size() != 2 || e->args[0].isHole || e->args[1].isHole)
+            fail(pos, "失败(错误码, 信息) takes two arguments (S4-N5)");
+        int seg = newSegment();
+        std::vector<Stmt> body;
+        Stmt failStmt = mkStmt(Stmt::Expr, pos);
+        E call = mkCall("td_task_fail", pos);
+        call->args.push_back(mkVar("__aster_cn_task", pos));
+        call->args.push_back(lowerExpr(ctx, e->args[0].expr, "整数"));
+        std::string msgType = typeOfExpr(ctx, e->args[1].expr);
+        if (msgType == "空") {
+            call->args.push_back(mkCast(mkNum(0, pos), Ty::Ptr, pos));
+        } else {
+            E fromUtf8 = mkCall("td_string_from_utf8", pos);
+            E msg = lowerExpr(ctx, e->args[1].expr, "文本");
+            E lenCall = mkCall("td_strlen", pos);
+            lenCall->args.push_back(
+                mkCast(lowerExpr(ctx, e->args[1].expr, "文本"), Ty::Ptr,
+                       pos));
+            fromUtf8->args.push_back(mkCast(std::move(msg), Ty::Ptr, pos));
+            fromUtf8->args.push_back(std::move(lenCall));
+            call->args.push_back(std::move(fromUtf8));
+        }
+        failStmt.expr = std::move(call);
+        body.push_back(std::move(failStmt));
+        body.push_back(mkStmt(Stmt::Return, pos));
+        segments[seg] = std::move(body);
+        return seg;
+    }
+};
+
+void collectAsyncLocals(TLoweringContext& ctx,
+                        const std::vector<TStmtPtr>& stmts,
+                        std::vector<AsyncLocal>& locals) {
+    auto addLocal = [&](const std::string& name,
+                        const std::string& typeName,
+                        const TNodePos& pos) {
+        for (const auto& local : locals) {
+            if (local.name != name) continue;
+            if (local.typeName != typeName)
+                fail(pos, "local '" + name +
+                              "' redeclared with a different type in "
+                              "an @异步方法 (R6 state machine)");
+            return;
+        }
+        locals.push_back({name, typeName, 0});
+        ctx.frame.locals[name] = typeName;
+    };
+    for (const auto& stmtPtr : stmts) {
+        if (!stmtPtr) continue;
+        const TStmt& stmt = *stmtPtr;
+        if (stmt.kind == TStmtKind::VarDecl) {
+            const TFieldDecl& field = stmt.field;
+            if ((field.hasType && !field.type.arrayDims.empty()) ||
+                (field.hasInit && field.init &&
+                 field.init->kind == TExprKind::ArrayLiteral))
+                fail(stmt.pos, "array locals in an @异步方法 are not "
+                               "supported by the R6 state machine");
+            std::string typeName =
+                field.hasType ? renderTypeName(field.type) : "";
+            if (typeName.empty() && field.hasInit)
+                typeName = typeOfExpr(ctx, field.init);
+            if (typeName.empty())
+                fail(stmt.pos, "variable '" + field.name +
+                                   "' has neither a type nor an "
+                                   "initializer (S-01)");
+            addLocal(field.name, typeName, stmt.pos);
+        }
+        if (stmt.kind == TStmtKind::Loop &&
+            stmt.loop.kind == TLoopKind::Count)
+            addLocal(stmt.loop.varName, "整数", stmt.pos);
+        collectAsyncLocals(ctx, stmt.thenStmts, locals);
+        collectAsyncLocals(ctx, stmt.elseStmts, locals);
+        collectAsyncLocals(ctx, stmt.body, locals);
+        for (const auto& branch : stmt.elseIfs)
+            collectAsyncLocals(ctx, branch.stmts, locals);
+        for (const auto& matchCase : stmt.cases)
+            collectAsyncLocals(ctx, matchCase.stmts, locals);
+    }
+}
+
+void lowerAsyncMethodBody(TLoweringContext& ctx, const TClassInfo& cls,
+                          const TMethodInfo& method) {
+    const TMethodDecl& decl = *method.decl;
+    if (decl.bodyKind != TMethodBodyKind::Block)
+        fail(decl.pos, "@异步方法 '" + decl.name +
+                           "' must have a block body in the R6 state "
+                           "machine");
+    bool dedicated = false;
+    if (const TAnnotation* ann = findAnn(decl.annotations, "异步方法")) {
+        for (const auto& arg : ann->args) {
+            if (arg.name == "独立线程") {
+                std::string value = renderExprText(arg.value);
+                dedicated = value == "真" || value == "true";
+            }
+        }
+    }
+    std::vector<std::pair<std::string, std::string>> params;
+    for (size_t i = 0; i < decl.params.size(); ++i)
+        params.push_back({decl.params[i].name, method.paramTypeNames[i]});
+
+    TLoweringContext::Frame saved = ctx.frame;
+    bool savedInFrame = ctx.inFrame;
+    ctx.frame = TLoweringContext::Frame{};
+    ctx.frame.className = cls.name;
+    ctx.frame.methodName = decl.name;
+    ctx.frame.returnTypeName = method.returnTypeName;
+    ctx.frame.isStatic = method.isStatic;
+    ctx.frame.async = true;
+    ctx.inFrame = true;
+
+    AsyncTransform transform(ctx, cls, method);
+    transform.ensureRuntime();
+    if (!method.isStatic) {
+        transform.locals.push_back(
+            {"__aster_cn_this", cls.name, 0});
+        ctx.frame.locals["__aster_cn_this"] = cls.name;
+    }
+    for (const auto& param : params) {
+        transform.locals.push_back({param.first, param.second, 0});
+        ctx.frame.locals[param.first] = param.second;
+    }
+    collectAsyncLocals(ctx, decl.body, transform.locals);
+    for (size_t i = 0; i < transform.locals.size(); ++i)
+        transform.locals[i].slotOffset =
+            64 + static_cast<int64_t>(i) * 8;
+    const int64_t frameSize =
+        64 + static_cast<int64_t>(transform.locals.size()) * 8;
+
+    // End segment: fallthrough completes (空 result only; a value
+    // result must 返回 on every path the transform can see).
+    int endSeg = transform.newSegment();
+    if (!method.returnTypeName.empty()) {
+        bool lastIsReturn = !decl.body.empty() && decl.body.back() &&
+            (decl.body.back()->kind == TStmtKind::Return ||
+             (decl.body.back()->expr &&
+              decl.body.back()->expr->kind == TExprKind::Return));
+        if (!lastIsReturn)
+            fail(decl.pos, "@异步方法 '" + decl.name + "' declaring " +
+                               method.returnTypeName +
+                               " may complete without 返回 a value "
+                               "(TD-F-519)");
+    }
+    {
+        Stmt complete = mkStmt(Stmt::Expr, decl.pos);
+        E call = mkCall("td_task_complete", decl.pos);
+        call->args.push_back(mkVar("__aster_cn_task", decl.pos));
+        complete.expr = std::move(call);
+        transform.segments[endSeg].push_back(std::move(complete));
+        transform.segments[endSeg].push_back(
+            mkStmt(Stmt::Return, decl.pos));
+    }
+    int entryState = transform.compileList(decl.body, endSeg);
+
+    // Entry function.
+    std::string entrySymbol = method.symbol + "_async_entry";
+    Function entry;
+    entry.name = entrySymbol;
+    entry.sourceName = decl.name;
+    entry.line = decl.pos.line;
+    entry.col = decl.pos.column;
+    entry.sourceFile = ctx.program ? ctx.program->sourceFile : "";
+    entry.retType = Ty::Void;
+    addParam(entry, "__aster_cn_frame", Ty::Ptr);
+    for (const auto& local : transform.locals) {
+        Stmt let = mkStmt(Stmt::Let, decl.pos);
+        let.name = local.name;
+        let.ty = resolveTy(ctx, local.typeName, decl.pos);
+        let.isPtr = let.ty.k == Ty::Ptr;
+        let.isBool = let.ty == Ty::Bool;
+        let.expr = transform.fromBits(
+            transform.loadSlot(local.slotOffset, decl.pos),
+            local.typeName, decl.pos);
+        entry.body.push_back(std::move(let));
+    }
+    {
+        Stmt letTask = mkStmt(Stmt::Let, decl.pos);
+        letTask.name = "__aster_cn_task";
+        letTask.ty = Ty::Ptr;
+        letTask.isPtr = true;
+        E load = mkCall("load_ptr", decl.pos);
+        load->args.push_back(transform.frameAt(16, decl.pos));
+        letTask.expr = std::move(load);
+        entry.body.push_back(std::move(letTask));
+        Stmt letState = mkStmt(Stmt::Let, decl.pos);
+        letState.name = "__aster_cn_state";
+        letState.ty = Ty::I32;
+        E stateCall = mkCall("td_rt6_i32", decl.pos);
+        stateCall->args.push_back(transform.frameAt(8, decl.pos));
+        letState.expr = std::move(stateCall);
+        entry.body.push_back(std::move(letState));
+    }
+    {
+        Stmt loop = mkStmt(Stmt::While, decl.pos);
+        E cond = mkNum(1, decl.pos);
+        cond->boolLit = true;
+        loop.expr = std::move(cond);
+        // Dispatch chain, built inside-out.
+        std::vector<Stmt> dispatch;
+        {
+            Stmt ret = mkStmt(Stmt::Return, decl.pos);
+            dispatch.push_back(std::move(ret));
+        }
+        for (int state = static_cast<int>(transform.segments.size()) - 1;
+             state >= 0; --state) {
+            Stmt ifStmt = mkStmt(Stmt::If, decl.pos);
+            E eq = mkExpr(Expr::Eq, decl.pos);
+            eq->a = mkVar("__aster_cn_state", decl.pos);
+            eq->b = mkNum(static_cast<uint64_t>(state), decl.pos);
+            ifStmt.expr = std::move(eq);
+            ifStmt.thenBody = std::move(transform.segments[state]);
+            ifStmt.elseBody = std::move(dispatch);
+            dispatch.clear();
+            dispatch.push_back(std::move(ifStmt));
+        }
+        loop.thenBody = std::move(dispatch);
+        entry.body.push_back(std::move(loop));
+        entry.body.push_back(mkStmt(Stmt::Return, decl.pos));
+    }
+    (void)entryState; // state 0 is the entry segment by construction
+    // Note: compileList returns the first segment; the frame __state
+    // starts at 0, so renumber by rotating is wrong -- instead the
+    // starter stores entryState into the frame after td_task_new.
+    ctx.result.functions.push_back(std::move(entry));
+
+    // Starter function (the method symbol; returns the task).
+    Function starter = makeFunction(ctx, method.symbol, decl.name,
+                                    cls.name, method.isStatic, params,
+                                    "", decl.pos);
+    starter.retType = Ty::Ptr;
+    starter.returnPtr = true;
+    starter.returnBool = false;
+    {
+        Stmt letFrame = mkStmt(Stmt::Let, decl.pos);
+        letFrame.name = "__aster_cn_frame";
+        letFrame.ty = Ty::Ptr;
+        letFrame.isPtr = true;
+        E alloc = mkCall("td_alloc", decl.pos);
+        alloc->args.push_back(mkNum(static_cast<uint64_t>(frameSize),
+                                    decl.pos));
+        letFrame.expr = std::move(alloc);
+        starter.body.push_back(std::move(letFrame));
+        Stmt zero = mkStmt(Stmt::Expr, decl.pos);
+        E memsetCall = mkCall("memset", decl.pos);
+        memsetCall->args.push_back(mkVar("__aster_cn_frame", decl.pos));
+        memsetCall->args.push_back(mkNum(0, decl.pos));
+        memsetCall->args.push_back(
+            mkNum(static_cast<uint64_t>(frameSize), decl.pos));
+        zero.expr = std::move(memsetCall);
+        starter.body.push_back(std::move(zero));
+        for (const auto& local : transform.locals) {
+            bool isParamOrThis = local.name == "__aster_cn_this";
+            for (const auto& param : params)
+                if (param.first == local.name) isParamOrThis = true;
+            if (!isParamOrThis) continue;
+            starter.body.push_back(transform.storeSlot(
+                local.slotOffset,
+                transform.toBits(mkVar(local.name, decl.pos),
+                                 local.typeName, decl.pos),
+                decl.pos));
+        }
+        Stmt letTask = mkStmt(Stmt::Let, decl.pos);
+        letTask.name = "__aster_cn_task";
+        letTask.ty = Ty::Ptr;
+        letTask.isPtr = true;
+        E newCall = mkCall(dedicated ? "td_task_new_dedicated"
+                                     : "td_task_new",
+                           decl.pos);
+        newCall->args.push_back(mkVar("__aster_cn_frame", decl.pos));
+        newCall->args.push_back(
+            mkCast(mkVar(entrySymbol, decl.pos), Ty::Ptr, decl.pos));
+        letTask.expr = std::move(newCall);
+        starter.body.push_back(std::move(letTask));
+        if (entryState != 0) {
+            // td_task_new zeroes __state; point it at segment entry.
+            Stmt setEntry = mkStmt(Stmt::Expr, decl.pos);
+            E store = mkCall("store_i64", decl.pos);
+            E add = mkExpr(Expr::Add, decl.pos);
+            add->a = mkVar("__aster_cn_frame", decl.pos);
+            add->b = mkNum(8, decl.pos);
+            store->args.push_back(std::move(add));
+            store->args.push_back(
+                mkNum(static_cast<uint64_t>(entryState), decl.pos));
+            setEntry.expr = std::move(store);
+            starter.body.push_back(std::move(setEntry));
+        }
+        Stmt run = mkStmt(Stmt::Expr, decl.pos);
+        E entryCall = mkCall(entrySymbol, decl.pos);
+        entryCall->args.push_back(mkVar("__aster_cn_frame", decl.pos));
+        run.expr = std::move(entryCall);
+        starter.body.push_back(std::move(run));
+        Stmt finish = mkStmt(Stmt::Expr, decl.pos);
+        E finishCall = mkCall("td_task_finish", decl.pos);
+        finishCall->args.push_back(mkVar("__aster_cn_task", decl.pos));
+        finish.expr = std::move(finishCall);
+        starter.body.push_back(std::move(finish));
+        Stmt ret = mkStmt(Stmt::Return, decl.pos);
+        ret.expr = mkVar("__aster_cn_task", decl.pos);
+        starter.body.push_back(std::move(ret));
+    }
+    ctx.frame = saved;
+    ctx.inFrame = savedInFrame;
+    ctx.result.functions.push_back(std::move(starter));
+    ++ctx.result.methodCount;
+}
+
 void lowerMethodBody(TLoweringContext& ctx, const TClassInfo& cls,
                      const TMethodInfo& method) {
     const TMethodDecl& decl = *method.decl;
     if (!ctx.functionNames.insert(method.symbol).second) return;
+    if (method.async) {
+        if (method.isVirtual)
+            fail(decl.pos, "virtual @异步方法 is not supported by the "
+                           "R6 state machine");
+        lowerAsyncMethodBody(ctx, cls, method);
+        return;
+    }
     std::vector<std::pair<std::string, std::string>> params;
     for (size_t i = 0; i < decl.params.size(); ++i)
         params.push_back({decl.params[i].name, method.paramTypeNames[i]});
@@ -2803,10 +3812,6 @@ void lowerMethodBody(TLoweringContext& ctx, const TClassInfo& cls,
     ctx.frame.locals["__aster_cn_this"] = cls.name;
     for (const auto& param : params) ctx.frame.locals[param.first] = param.second;
     ctx.inFrame = true;
-    if (method.async)
-        ctx.note("异步方法 '" + cls.name + "." + decl.name +
-                 "' lowered as a plain function; state machine is P5 "
-                 "(S-11-1)");
     switch (decl.bodyKind) {
     case TMethodBodyKind::Block:
         fn.body = lowerStmts(ctx, decl.body);
@@ -3514,10 +4519,12 @@ void lowerClassInternal(TLoweringContext& ctx, const std::string& owner) {
             field.ty = Ty::Ptr;
             field.isFunc = true;
             field.funcSig.ret =
-                slot.second.returnTypeName.empty()
-                    ? Ty::Void
-                    : resolveTy(ctx, slot.second.returnTypeName,
-                                slot.second.decl->pos);
+                slot.second.async
+                    ? Ty::Ptr
+                    : slot.second.returnTypeName.empty()
+                          ? Ty::Void
+                          : resolveTy(ctx, slot.second.returnTypeName,
+                                      slot.second.decl->pos);
             field.funcSig.params.push_back(Ty::Ptr);
             for (const auto& paramType : slot.second.paramTypeNames)
                 field.funcSig.params.push_back(
@@ -3559,9 +4566,12 @@ void lowerClassInternal(TLoweringContext& ctx, const std::string& owner) {
                     ctx.program ? ctx.program->sourceFile : "";
                 thunk.line = cls.decl->pos.line;
                 thunk.col = cls.decl->pos.column;
-                thunk.retType = slot.second.returnTypeName.empty()
-                                    ? Ty::Void
-                                    : resolveTy(ctx,
+                thunk.retType = slot.second.async
+                                    ? Ty::Ptr
+                                    : slot.second.returnTypeName.empty()
+                                          ? Ty::Void
+                                          : resolveTy(
+                                                ctx,
                                                 slot.second.returnTypeName,
                                                 slot.second.decl->pos);
                 thunk.returnPtr = thunk.retType.k == Ty::Ptr;

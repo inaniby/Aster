@@ -760,7 +760,7 @@ struct Codegen {
         // The quadword intrinsics are i64 in and i64 out (v0.23.23-dev). The
         // halfword pair answers i32 in and i32 out, exactly like the byte
         // pair, and therefore shares the fallthrough below.
-        if((e.name=="load_i64"||e.name=="store_i64")&&!functionArities.count(e.name))return Ty::I64;
+        if((e.name=="load_i64"||e.name=="store_i64"||e.name=="atomic_load_i64"||e.name=="atomic_store_i64")&&!functionArities.count(e.name))return Ty::I64;
         // v0.23.37-dev: a call through a typed fn-pointer answers its declared
         // return type; a bare ptr still falls through to the i32 default.
         if(!functionArities.count(e.name)){
@@ -1406,6 +1406,45 @@ struct Codegen {
                     int v=gen(*e.args[1],Ty::I64);int a=gen(*e.args[0]);
                     emit(0xf9000000u|(uint32_t(a)<<5)|uint32_t(v)); // STR Xv, [Xa]
                     releaseTemp(a);
+                    return v;
+                }
+                // P5 R6 atomic intrinsics: LDAR (acquire load), STLR/
+                // STLRB (release store), LDXR/STXR loop (relaxed i32
+                // add/sub-fetch; no LSE assumption). Encodings checked
+                // against the aarch64 assembler (tools/check-p5-r6.sh
+                // re-derives them). User definitions shadow, as above.
+                if((e.name=="atomic_load_i32"||e.name=="atomic_load_i64")&&!functionArities.count(e.name)){
+                    if(e.args.size()!=1)throw Error(loc(e.line,e.col,e.name+" expects exactly one ptr argument"));
+                    if(!exprIsPtr(*e.args[0]))throw Error(loc(e.line,e.col,e.name+" expects a ptr argument"));
+                    int a=gen(*e.args[0]);
+                    emit((e.name=="atomic_load_i64"?0xc8dffc00u:0x88dffc00u)|(uint32_t(a)<<5)|uint32_t(a)); // LDAR
+                    return a;
+                }
+                if((e.name=="atomic_store_i32"||e.name=="atomic_store_i64"||e.name=="atomic_store_u8")&&!functionArities.count(e.name)){
+                    if(e.args.size()!=2)throw Error(loc(e.line,e.col,e.name+" expects (ptr, value)"));
+                    if(!exprIsPtr(*e.args[0]))throw Error(loc(e.line,e.col,e.name+" first argument must be ptr"));
+                    if(exprIsPtr(*e.args[1])||exprIsBool(*e.args[1]))throw Error(loc(e.line,e.col,e.name+" second argument must be an integer"));
+                    int v=gen(*e.args[1],e.name=="atomic_store_i64"?Ty::I64:Ty::I32);int a=gen(*e.args[0]);
+                    uint32_t base=e.name=="atomic_store_i64"?0xc89ffc00u:(e.name=="atomic_store_u8"?0x089ffc00u:0x889ffc00u);
+                    emit(base|(uint32_t(a)<<5)|uint32_t(v)); // STLR/STLRB
+                    releaseTemp(a);
+                    return v;
+                }
+                if((e.name=="atomic_add_fetch_i32"||e.name=="atomic_sub_fetch_i32")&&!functionArities.count(e.name)){
+                    if(e.args.size()!=2)throw Error(loc(e.line,e.col,e.name+" expects (ptr, i32)"));
+                    if(!exprIsPtr(*e.args[0]))throw Error(loc(e.line,e.col,e.name+" first argument must be ptr"));
+                    if(exprIsPtr(*e.args[1])||exprIsBool(*e.args[1]))throw Error(loc(e.line,e.col,e.name+" second argument must be i32"));
+                    int v=gen(*e.args[1]);int a=gen(*e.args[0]);
+                    int cur=temp();int status=temp();
+                    size_t loop=code.size();
+                    emit(0x885f7c00u|(uint32_t(a)<<5)|uint32_t(cur)); // LDXR Wcur,[Xa]
+                    emit((e.name=="atomic_add_fetch_i32"?0x0b000000u:0x4b000000u)|(uint32_t(v)<<16)|(uint32_t(cur)<<5)|uint32_t(cur)); // ADD/SUB Wcur,Wcur,Wv
+                    emit(0x88007c00u|(uint32_t(status)<<16)|(uint32_t(a)<<5)|uint32_t(cur)); // STXR Wstatus,Wcur,[Xa]
+                    size_t back=code.size();
+                    emit(0x35000000u|((uint32_t(int32_t(loop)-int32_t(back))&0x7ffffu)<<5)|uint32_t(status)); // CBNZ Wstatus,loop
+                    releaseTemp(status);
+                    emit(0x2a0003e0u|(uint32_t(cur)<<16)|uint32_t(v)); // MOV Wv,Wcur (result)
+                    releaseTemp(cur);releaseTemp(a);
                     return v;
                 }
                 // write(fd, buf, len) — v0.23.21-dev: one write(2) system call,
