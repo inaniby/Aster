@@ -1,0 +1,451 @@
+// td_runtime_r2.ast — P5b R2: log + time/file of the TieDirect
+// runtime, rewritten in .ast (S4-AT-23/24/25/26). Reference:
+// TieDirect src/runtime/td_runtime.c td_log / td_print /
+// td_log_file_* / td_test_log_* / td_log_code_call_fail (read-only
+//对照) plus the clock_gettime shapes at the log timestamp
+// (CLOCK_REALTIME) and the timer deadline (CLOCK_MONOTONIC,
+// td_timer_register / td_timespec_cmp — the timer itself is R6).
+//
+// R2 exported symbols:
+//   From td_runtime.h: td_print, td_log_code_call_fail,
+//     td_test_log_init_with_dir, td_test_log_close        (4 个)
+//   New fixed-arity log entry (S4-AT-24, no varargs): td_log
+//     td_log(is_warn, msg) replaces static td_log(is_warn, fmt, ...);
+//     callers format first (td_i64_to_text below is the integer
+//     piece). The C 512-byte formatted-line cap is preserved:
+//     messages are truncated to 511 bytes on every route.
+//   New helpers for R3-R8 callers (differential-tested here):
+//     td_i64_to_text, td_format_log_timestamp,
+//     td_now_realtime, td_now_monotonic, td_deadline_add_ms,
+//     td_deadline_cmp
+//   Internal td_rt_ helpers: td_rt_log_file_write,
+//     td_rt_log_file_open.
+//
+// Three output routes, mirroring the C #ifdef split from outside
+// (probe in R1 td_rt_log_print_fn): Android -> __android_log_print
+// (INFO 4 / WARN 5, tag "TieDirect"); host -> stderr (td_log) /
+// stdout (td_print); both -> test-log.txt mirror when opened.
+// Message shapes are byte-identical to C:
+//   td_log host:  "TieDirect warn: %s\n" / "TieDirect info: %s\n"
+//   td_log logcat: __android_log_print(prio, "TieDirect", "%s", buf)
+//   td_print host: bytes + "\n" on stdout (NULL/empty: just "\n")
+//   td_print logcat: __android_log_print(INFO, "TieDirect",
+//                    "%.*s", (int)len, data)
+//   mirror line:  "HH:MM:SS.mmm I|W <bytes>\n" (local time), or
+//                 "??:??:??.??? I|W <bytes>\n" when the clock or
+//                 localtime_r fails; empty payload writes no line.
+//
+// Pointer arithmetic: integer address + ptr(...) only (td_rt_at
+// from R1); no dependence on the parallel P5a ptr +/- i32 syntax.
+
+extern fn td_alloc(size: i64) : ptr;
+extern fn td_strlen(s: ptr) : i64;
+extern fn td_rt_at(p: ptr, off: i64) : ptr;
+extern fn td_rt_copy(dst: ptr, src: ptr, n: i64) : void;
+extern fn td_rt_cstr_len(s: ptr) : i64;
+extern fn td_rt_log_print_fn() : ptr;
+extern fn td_rt_fwrite_stdout(data: ptr, nbytes: i64) : void;
+extern fn td_rt_fwrite_stderr(data: ptr, nbytes: i64) : void;
+extern fn td_rt_flush_stdout() : void;
+extern fn td_rt_flush_stderr() : void;
+extern fn td_rt_fputc_stdout(c: i32) : void;
+extern fn td_rt_put_i64(buf: ptr, off: i64, value: i64) : i64;
+extern fn td_rt_put_cstr(buf: ptr, off: i64, s: ptr) : i64;
+
+extern fn fopen(path: ptr, mode: ptr) : ptr;
+extern fn fclose(stream: ptr) : i32;
+extern fn fflush(stream: ptr) : i32;
+extern fn fwrite(data: ptr, size: i64, count: i64, stream: ptr) : i64;
+extern fn pthread_mutex_lock(mutex: ptr) : i32;
+extern fn pthread_mutex_unlock(mutex: ptr) : i32;
+extern fn clock_gettime(clk: i32, ts: ptr) : i32;
+extern fn localtime_r(timep: ptr, result: ptr) : ptr;
+extern fn free(p: ptr) : void;
+
+// ---------------------------------------------------------------------------
+// Integer to text (the R2 prerequisite, MASTER-PLAN P5b R2 row).
+// td_i64_to_text(value, buf, cap): decimal, NUL-terminated, returns
+// the length excluding the NUL — snprintf(buf, cap, "%lld", value)
+// restricted to success: when cap <= length (no room for the NUL)
+// or buf is NULL it returns -1 and writes an empty string when
+// cap > 0. Callers that must not fail size buf >= 21.
+// ---------------------------------------------------------------------------
+
+fn td_i64_to_text(value: i64, buf: ptr, cap: i64) : i64 {
+    let z: ptr = 0;
+    if (buf == z) { return -1; }
+    let scratch: u8[24] = 0;
+    let sp: ptr = scratch;
+    let nbytes: i64 = td_rt_put_i64(sp, 0, value);
+    if (cap <= nbytes) {
+        if (cap > 0) { store_u8(buf, 0); }
+        return -1;
+    }
+    td_rt_copy(buf, sp, nbytes);
+    store_u8(td_rt_at(buf, nbytes), 0);
+    return nbytes;
+}
+
+// Zero-padded decimal, minimum width (printf %0*d): wider values
+// print in full, never truncated. Returns the new offset.
+fn td_rt_put_i64_pad(buf: ptr, off: i64, value: i64, width: i64) : i64 {
+    let scratch: u8[24] = 0;
+    let sp: ptr = scratch;
+    let nbytes: i64 = td_rt_put_i64(sp, 0, value);
+    let pos: i64 = off;
+    let pad: i64 = width - nbytes;
+    while (pad > 0) {
+        store_u8(td_rt_at(buf, pos), 48);
+        pos = pos + 1;
+        pad = pad - 1;
+    }
+    td_rt_copy(td_rt_at(buf, pos), sp, nbytes);
+    return pos + nbytes;
+}
+
+// ---------------------------------------------------------------------------
+// Time shapes.
+// struct timespec on aarch64 (bionic and glibc): i64 tv_sec at +0,
+// i64 tv_nsec at +8. CLOCK_REALTIME = 0, CLOCK_MONOTONIC = 1.
+// struct tm: i32 fields sec +0, min +4, hour +8 (both libcs agree
+// on the leading nine i32 fields; only the first three are read).
+// ---------------------------------------------------------------------------
+
+// td_now_realtime / td_now_monotonic(out_sec, out_nsec): the
+// clock_gettime call shapes of the C log timestamp and the timer
+// deadline. Returns clock_gettime's result (0 on success); the
+// outputs are written only on success, like the C callers assume.
+fn td_rt_now(clk: i32, out_sec: ptr, out_nsec: ptr) : i32 {
+    let ts: i64[2] = 0;
+    let tsp: ptr = ts;
+    let rc: i32 = clock_gettime(clk, tsp);
+    if (rc == 0) {
+        store_i64(out_sec, load_i64(tsp));
+        store_i64(out_nsec, load_i64(td_rt_at(tsp, 8)));
+    }
+    return rc;
+}
+
+fn td_now_realtime(out_sec: ptr, out_nsec: ptr) : i32 {
+    return td_rt_now(0, out_sec, out_nsec);
+}
+
+fn td_now_monotonic(out_sec: ptr, out_nsec: ptr) : i32 {
+    return td_rt_now(1, out_sec, out_nsec);
+}
+
+// td_deadline_add_ms(now_sec, now_nsec, deadline_ms, out_sec,
+// out_nsec): the exact arithmetic of td_timer_register's deadline
+// computation (R6 owns the timer table/thread):
+//   deadline = now; sec += ms/1000; nsec += (ms%1000)*1e6;
+//   if nsec >= 1e9 { sec += 1; nsec -= 1e9; }
+// C integer division truncates toward zero; deadline_ms <= 0 is
+// the caller's "no timeout" and is not special-cased here, so the
+// formula is replicated for every i32 input.
+fn td_deadline_add_ms(now_sec: i64, now_nsec: i64, deadline_ms: i32,
+                      out_sec: ptr, out_nsec: ptr) : void {
+    let sec: i64 = now_sec + i64(deadline_ms / 1000);
+    let nsec: i64 = now_nsec + i64(deadline_ms % 1000) * 1000000;
+    if (nsec >= 1000000000) {
+        sec = sec + 1;
+        nsec = nsec - 1000000000;
+    }
+    store_i64(out_sec, sec);
+    store_i64(out_nsec, nsec);
+}
+
+// td_deadline_cmp: td_timespec_cmp verbatim (-1 / 0 / 1).
+fn td_deadline_cmp(a_sec: i64, a_nsec: i64, b_sec: i64,
+                   b_nsec: i64) : i32 {
+    if (a_sec != b_sec) {
+        if (a_sec < b_sec) { return -1; }
+        return 1;
+    }
+    if (a_nsec != b_nsec) {
+        if (a_nsec < b_nsec) { return -1; }
+        return 1;
+    }
+    return 0;
+}
+
+// td_format_log_timestamp(sec, nsec, buf, cap): the mirror line's
+// "HH:MM:SS.mmm" (local time), snprintf("%02d:%02d:%02d.%03d")
+// semantics — millisecond field is nsec/1e6 with minimum width 3,
+// so an out-of-range nsec prints wider, exactly as C. When
+// localtime_r fails the C fallback "??:??:??.???" is produced.
+// Returns the length excluding NUL, or -1 when cap has no room
+// for text + NUL (buf then holds "" when cap > 0).
+// Signed i32 load assembled from bytes (the base compiler has no
+// load_i32 intrinsic; struct tm fields are i32).
+fn td_rt_load_i32(p: ptr) : i64 {
+    let v: i64 = i64(load_u8(p));
+    v = v + i64(load_u8(td_rt_at(p, 1))) * 256;
+    v = v + i64(load_u8(td_rt_at(p, 2))) * 65536;
+    v = v + i64(load_u8(td_rt_at(p, 3))) * 16777216;
+    if (v >= 2147483648) { v = v - 4294967296; }
+    return v;
+}
+
+fn td_format_log_timestamp(sec: i64, nsec: i64, buf: ptr,
+                           cap: i64) : i64 {
+    let z: ptr = 0;
+    if (buf == z) { return -1; }
+    let scratch: u8[40] = 0;
+    let sp: ptr = scratch;
+    let pos: i64 = 0;
+    let sec_slot: i64[1] = 0;
+    let secp: ptr = sec_slot;
+    store_i64(secp, sec);
+    let tm: i64[8] = 0;
+    let tmp: ptr = tm;
+    let ok: ptr = localtime_r(secp, tmp);
+    if (ok == z) {
+        pos = td_rt_put_cstr(sp, pos, "??:??:??.???");
+    } else {
+        let hour: i64 = td_rt_load_i32(td_rt_at(tmp, 8));
+        let minute: i64 = td_rt_load_i32(td_rt_at(tmp, 4));
+        let second: i64 = td_rt_load_i32(tmp);
+        pos = td_rt_put_i64_pad(sp, pos, hour, 2);
+        store_u8(td_rt_at(sp, pos), 58);
+        pos = pos + 1;
+        pos = td_rt_put_i64_pad(sp, pos, minute, 2);
+        store_u8(td_rt_at(sp, pos), 58);
+        pos = pos + 1;
+        pos = td_rt_put_i64_pad(sp, pos, second, 2);
+        store_u8(td_rt_at(sp, pos), 46);
+        pos = pos + 1;
+        pos = td_rt_put_i64_pad(sp, pos, nsec / 1000000, 3);
+    }
+    if (cap <= pos) {
+        if (cap > 0) { store_u8(buf, 0); }
+        return -1;
+    }
+    td_rt_copy(buf, sp, pos);
+    store_u8(td_rt_at(buf, pos), 0);
+    return pos;
+}
+
+// ---------------------------------------------------------------------------
+// Test-log mirror (C td_log_file_*). One file per process; open
+// truncates ("w"); every line flushed; any failure is silent and
+// permanent for that open (dead flag); a mutex serializes writers.
+// The mutex storage is zero-initialized, which is
+// PTHREAD_MUTEX_INITIALIZER for a normal mutex on bionic and glibc;
+// 64 bytes covers both (glibc aarch64 pthread_mutex_t is 48 bytes,
+// bionic's is smaller). Alignment 8 via @align.
+// ---------------------------------------------------------------------------
+
+let g_td_rt_log_file: ptr = 0;
+let g_td_rt_log_dead: i32 = 0;
+let g_td_rt_log_mutex: u8[64] @align(8) = 0;
+
+fn td_rt_log_mutex() : ptr {
+    let m: ptr = g_td_rt_log_mutex;
+    return m;
+}
+
+// td_rt_log_file_write(level, data, nbytes): level is "I" or "W".
+// Empty payload writes nothing (C early return). Never calls
+// td_log (no recursion). The timestamp is taken under the lock,
+// as in C.
+fn td_rt_log_file_write(level: ptr, data: ptr, nbytes_in: i64) : void {
+    let z: ptr = 0;
+    if (data == z || nbytes_in <= 0) { return; }
+    // The C mirror prints the payload with %.*s: it stops at the
+    // first embedded NUL (precision is a cap, not a length). A
+    // payload starting with NUL still produces a line, with an
+    // empty body — the early return above keys on the raw length.
+    let nbytes: i64 = 0;
+    while (nbytes < nbytes_in && load_u8(td_rt_at(data, nbytes)) != 0) {
+        nbytes = nbytes + 1;
+    }
+    pthread_mutex_lock(td_rt_log_mutex());
+    if (g_td_rt_log_file == z || g_td_rt_log_dead != 0) {
+        pthread_mutex_unlock(td_rt_log_mutex());
+        return;
+    }
+    let tbuf: u8[40] = 0;
+    let tb: ptr = tbuf;
+    let sec_slot: i64[1] = 0;
+    let nsec_slot: i64[1] = 0;
+    let secp: ptr = sec_slot;
+    let nsecp: ptr = nsec_slot;
+    let tlen: i64 = 0;
+    if (td_now_realtime(secp, nsecp) == 0) {
+        tlen = td_format_log_timestamp(load_i64(secp), load_i64(nsecp),
+                                       tb, 40);
+    } else {
+        tlen = td_rt_put_cstr(tb, 0, "??:??:??.???");
+        store_u8(td_rt_at(tb, tlen), 0);
+    }
+    // "%s %s %.*s\n" assembled as pieces; any short write or flush
+    // failure kills the mirror (C fprintf/fflush check).
+    let failed: i32 = 0;
+    if (fwrite(tb, 1, tlen, g_td_rt_log_file) != tlen) { failed = 1; }
+    if (fwrite(" ", 1, 1, g_td_rt_log_file) != 1) { failed = 1; }
+    if (fwrite(level, 1, 1, g_td_rt_log_file) != 1) { failed = 1; }
+    if (fwrite(" ", 1, 1, g_td_rt_log_file) != 1) { failed = 1; }
+    if (fwrite(data, 1, nbytes, g_td_rt_log_file) != nbytes) {
+        failed = 1;
+    }
+    if (fwrite("\n", 1, 1, g_td_rt_log_file) != 1) { failed = 1; }
+    if (fflush(g_td_rt_log_file) != 0) { failed = 1; }
+    if (failed != 0) {
+        g_td_rt_log_dead = 1;
+        fclose(g_td_rt_log_file);
+        g_td_rt_log_file = z;
+    }
+    pthread_mutex_unlock(td_rt_log_mutex());
+}
+
+// td_rt_log_file_open(dir): open <dir>/test-log.txt truncated.
+// NULL/empty dir, or a path that cannot fit the C 1024-byte buffer
+// (dir length + 14 >= 1024), is a silent no-op. Reopening closes
+// the previous file first and clears the dead flag.
+fn td_rt_log_file_open(dir: ptr) : void {
+    let z: ptr = 0;
+    if (dir == z || load_u8(dir) == 0) { return; }
+    let n: i64 = td_rt_cstr_len(dir);
+    if (n + 14 >= 1024) { return; }
+    let path: ptr = td_alloc(1024);
+    if (path == z) { return; }
+    td_rt_copy(path, dir, n);
+    td_rt_copy(td_rt_at(path, n), "/test-log.txt", 14);
+    pthread_mutex_lock(td_rt_log_mutex());
+    if (g_td_rt_log_file != z) { fclose(g_td_rt_log_file); }
+    g_td_rt_log_file = fopen(path, "w");
+    g_td_rt_log_dead = 0;
+    pthread_mutex_unlock(td_rt_log_mutex());
+    free(path);
+}
+
+// Test-only entry points (td_runtime.h): explicit directory on the
+// host; the device path (filesDir via JNI) is R5/R7 territory and
+// will call td_rt_log_file_open the same way C calls its static.
+fn td_test_log_init_with_dir(dir: ptr) : void {
+    td_rt_log_file_open(dir);
+}
+
+fn td_test_log_close() : void {
+    let z: ptr = 0;
+    pthread_mutex_lock(td_rt_log_mutex());
+    if (g_td_rt_log_file != z) {
+        fclose(g_td_rt_log_file);
+        g_td_rt_log_file = z;
+    }
+    g_td_rt_log_dead = 0;
+    pthread_mutex_unlock(td_rt_log_mutex());
+}
+
+// ---------------------------------------------------------------------------
+// td_log — fixed-arity replacement for the C variadic static.
+// is_warn != 0 is WARN, else INFO (C is_warn truthiness). msg is a
+// NUL-terminated byte string; NULL reads as "" (the C fmt was never
+// NULL — documented widening, no C caller passes NULL). The line
+// is truncated to 511 bytes, the C char buf[512] vsnprintf cap.
+// ---------------------------------------------------------------------------
+
+fn td_log(is_warn: i32, msg: ptr) : void {
+    let z: ptr = 0;
+    let text: ptr = msg;
+    if (text == z) { text = ""; }
+    let nbytes: i64 = td_rt_cstr_len(text);
+    if (nbytes > 511) { nbytes = 511; }
+    let buf: u8[512] = 0;
+    let bp: ptr = buf;
+    td_rt_copy(bp, text, nbytes);
+    store_u8(td_rt_at(bp, nbytes), 0);
+    let log_fn: ptr = td_rt_log_print_fn();
+    if (log_fn != z) {
+        let prio: i32 = 4;
+        if (is_warn != 0) { prio = 5; }
+        log_fn(prio, "TieDirect", "%s", bp);
+    } else {
+        // One fwrite for the whole line, like the C single fprintf:
+        // concurrent td_log calls must not interleave mid-line.
+        let line: u8[528] = 0;
+        let lp: ptr = line;
+        let pos: i64 = 0;
+        if (is_warn != 0) {
+            pos = td_rt_put_cstr(lp, pos, "TieDirect warn: ");
+        } else {
+            pos = td_rt_put_cstr(lp, pos, "TieDirect info: ");
+        }
+        td_rt_copy(td_rt_at(lp, pos), bp, nbytes);
+        pos = pos + nbytes;
+        store_u8(td_rt_at(lp, pos), 10);
+        pos = pos + 1;
+        td_rt_fwrite_stderr(lp, pos);
+        td_rt_flush_stderr();
+    }
+    if (is_warn != 0) {
+        td_rt_log_file_write("W", bp, nbytes);
+    } else {
+        td_rt_log_file_write("I", bp, nbytes);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// td_print(text): the 文本.输出 builtin. NULL text, NULL data, or
+// negative length reads as empty. No length cap (unlike td_log).
+// Data need not be NUL-terminated; embedded NULs are written on
+// the host/file routes and passed with %.*s precision on logcat,
+// exactly as C.
+// ---------------------------------------------------------------------------
+
+fn td_print(text: ptr) : void {
+    let z: ptr = 0;
+    let data: ptr = "";
+    let nbytes: i64 = 0;
+    if (text != z && load_i64(td_rt_at(text, 16)) != 0) {
+        data = ptr(load_i64(td_rt_at(text, 16)));
+        nbytes = load_i64(td_rt_at(text, 8));
+        if (nbytes < 0) { nbytes = 0; }
+    }
+    let log_fn: ptr = td_rt_log_print_fn();
+    if (log_fn != z) {
+        log_fn(4, "TieDirect", "%.*s", nbytes, data);
+    } else {
+        td_rt_fwrite_stdout(data, nbytes);
+        td_rt_fputc_stdout(10);
+        td_rt_flush_stdout();
+    }
+    td_rt_log_file_write("I", data, nbytes);
+}
+
+// ---------------------------------------------------------------------------
+// td_log_code_call_fail(method_name, reason): D-INT-90 line,
+// "code call %s failed: %s" with "?" for a NULL name and
+// reason 1 = method lookup failed, anything else = call threw.
+// Assembled then logged through td_log, so the 511 cap applies
+// exactly as the C vsnprintf cap did.
+// ---------------------------------------------------------------------------
+
+fn td_log_code_call_fail(method_name: ptr, reason: i32) : void {
+    let z: ptr = 0;
+    let name: ptr = method_name;
+    if (name == z) { name = "?"; }
+    let buf: u8[512] = 0;
+    let bp: ptr = buf;
+    let pos: i64 = td_rt_put_cstr(bp, 0, "code call ");
+    // Copy the name with the same truncation the C 512-byte
+    // formatted buffer would apply to the whole line: td_log
+    // truncates at 511, so copying at most 511 here and letting
+    // td_log cut the tail is byte-identical.
+    let name_len: i64 = td_rt_cstr_len(name);
+    if (name_len > 511 - pos) { name_len = 511 - pos; }
+    td_rt_copy(td_rt_at(bp, pos), name, name_len);
+    pos = pos + name_len;
+    if (pos > 511) { pos = 511; }
+    let tail: ptr = " failed: call threw";
+    if (reason == 1) { tail = " failed: method lookup failed"; }
+    let tail_len: i64 = td_rt_cstr_len(tail);
+    let room: i64 = 511 - pos;
+    if (tail_len > room) { tail_len = room; }
+    if (tail_len > 0) {
+        td_rt_copy(td_rt_at(bp, pos), tail, tail_len);
+        pos = pos + tail_len;
+    }
+    store_u8(td_rt_at(bp, pos), 0);
+    td_log(1, bp);
+}
