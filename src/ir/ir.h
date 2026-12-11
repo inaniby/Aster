@@ -34,6 +34,7 @@
 
 #include "cn_parser.hpp"
 #include "common/ast.h"
+#include "ir/ir_types.h"  // P2: Cn* lowering types (namespace aster)
 
 namespace aster {
 

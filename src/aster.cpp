@@ -72,6 +72,7 @@ std::string sha256Hex(const std::vector<uint8_t>& v);
 #include "backend-aarch64/linker.h"
 #include "packaging/packaging.h"
 #include "cli/cli.h"
+#include "ir/ir_types.h"  // P2: Cn* lowering types (namespace aster)
 
 using namespace aster;
 // P1 common: dirNameOf -> src/common/common.h + src/common/common.cpp
@@ -1089,49 +1090,49 @@ static std::map<std::string, int> g_cnInterfaceVtableIndex;
 static std::map<std::pair<int, std::string>, std::string> g_cnInterfaceTableGlobals;
 static std::map<std::string, std::vector<std::string>> g_cnInterfaceMethodOrder;
 
-struct CnClassMethodInfo {
-    std::string functionName;
-    int ownerClassId = -1;
-    Ty returnType = Ty::I32;
-    bool returnIsFunc = false;
-    FuncSig returnFuncSig;
-    // v0.23.82-dev [c10]: one level further — the signature of the fn value
-    // the returned fn itself returns. Beside the first order, filled at the
-    // same capture points and copied wherever the first order is copied.
-    bool returnReturnIsFunc = false;
-    FuncSig returnReturnFuncSig;
-    std::vector<Ty> parameterTypes;
-    std::vector<std::string> parameterNames;
-    std::vector<std::vector<uint32_t>> parameterDims;
-    std::vector<FuncSig> parameterFuncSigs;
-    std::vector<bool> parameterIsFunc;
-    std::vector<aster_cn::Expression> parentConstructorArguments;
-    int visibility = 0;
-    bool isStatic = false;
-    bool isConstructor = false;
-    bool hasExplicitParentConstructorCall = false;
-    bool isOverride = false;
-    std::string sourceFile;
-};
+// P2: struct CnClassMethodInfo -> src/ir/ir_types.h
 
-struct CnStaticClassFieldInfo {
-    Ty type = Ty::I32;
-    uint32_t arrayLength = 0;
-    bool isFunc = false;
-    FuncSig funcSig;
-    // v0.23.82-dev [fv]: the signature this field's fn type returns, when
-    // it returns one — beside funcSig, exactly as a Global carries
-    // returnFuncSig beside its own. The emitted/static-stub Globals copy
-    // it, so a call through the (global) static field is checked for what
-    // it returns. Per-TU lowering state, not serialized.
-    bool returnIsFunc = false;
-    FuncSig returnFuncSig{};
-    int ownerClassId = -1;
-    int visibility = 0;
-    bool isString = false;
-    std::string globalName;
-    std::string sourceFile;
-};
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+// P2: struct CnStaticClassFieldInfo -> src/ir/ir_types.h
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 static bool cnIsParentConstructorCall(const aster_cn::Expression& expression) {
     return expression.kind == "Call" && !expression.children.empty() &&
@@ -1151,18 +1152,18 @@ static bool cnIsParentConstructorCall(const aster_cn::Expression& expression) {
 // decorateDiagnostic() classifies it A-011. The parser caps (cn_parser.cpp)
 // bound every AST these walkers can see, so these guards are defense in
 // depth; each guarded function has its own function-local counter.
-struct CnLoweringDepthGuard {
-    unsigned& d;
-    CnLoweringDepthGuard(unsigned& depth, const char* what, unsigned line, unsigned column)
-        : d(depth) {
-        if (++d > g_maxLoweringDepth) {
-            --d;
-            throw Error(loc(line, column, std::string("expected ") + what +
-                            " nesting within " + std::to_string(g_maxLoweringDepth) + " levels"));
-        }
-    }
-    ~CnLoweringDepthGuard() { --d; }
-};
+// P2: struct CnLoweringDepthGuard -> src/ir/ir_types.h
+
+
+
+
+
+
+
+
+
+
+
 
 static bool cnParentConstructorArgumentUsesThisOrSuper(
     const aster_cn::Expression& expression) {
@@ -1229,29 +1230,29 @@ static bool cnExtractParentConstructorCall(const aster_cn::MethodDeclaration& me
     return true;
 }
 
-struct CnTopLevelMethodInfo {
-    int visibility = 0;
-    std::shared_ptr<const std::string> sourceFile;
-};
+// P2: struct CnTopLevelMethodInfo -> src/ir/ir_types.h
 
-struct CnFunctionSignature {
-    Ty returnType = Ty::I32;
-    bool returnIsFunc = false;
-    FuncSig returnFuncSig;
-    // v0.23.82-dev [c10]: one level further — the signature of the fn value
-    // the returned fn itself returns (see CnClassMethodInfo).
-    bool returnReturnIsFunc = false;
-    FuncSig returnReturnFuncSig;
-    std::vector<Ty> parameterTypes;
-    std::vector<std::vector<uint32_t>> parameterDims;
-    std::vector<FuncSig> parameterFuncSigs;
-    std::vector<bool> parameterIsFunc;
-};
 
-struct CnTopLevelGlobalInfo {
-    int visibility = 0;
-    std::shared_ptr<const std::string> sourceFile;
-};
+
+
+// P2: struct CnFunctionSignature -> src/ir/ir_types.h
+
+
+
+
+
+
+
+
+
+
+
+
+
+// P2: struct CnTopLevelGlobalInfo -> src/ir/ir_types.h
+
+
+
 
 static std::map<int, std::map<std::string, CnClassMethodInfo>> g_cnClassMethods;
 static std::map<int, std::map<std::string, CnStaticClassFieldInfo>> g_cnClassStaticFields;
@@ -1928,46 +1929,46 @@ static void cnValidateStringLiteralsProgram(const aster_cn::Program& program) {
 // to). Stored in the string pool so the dedup lives exactly as long as
 // one lowering run — one pool per cnProgramToAster call, like the
 // string-literal counter.
-struct CnEmbedEntry {
-    std::string symbol;
-    uint64_t size = 0;
-};
+// P2: struct CnEmbedEntry -> src/ir/ir_types.h
 
-struct CnStringPool {
-    std::vector<Global>* globals = nullptr;
-    std::vector<Function>* functions = nullptr;
-    uint64_t next = 0;
-    uint64_t nextClosure = 0;
-    uint64_t nextInterfaceUpcast = 0;
-    // B-P2: resolved embedded path -> blob (the same file embedded twice
-    // is one copy); owning source file -> symbol prefix (the mainline
-    // per-unit namespace, v0.23.81-dev H-4/C-2, so two TUs embedding
-    // different files never mint the same symbol). nextEmbed counts
-    // blobs minted from this pool; fallbackSourceFile is the merged
-    // program's own file, for lowering that carries no context.
-    std::map<std::string, CnEmbedEntry> embeds;
-    std::map<std::string, std::string> embedPrefixes;
-    uint64_t nextEmbed = 0;
-    std::string fallbackSourceFile;
-    std::map<std::pair<int, int>, std::string> interfaceUpcasts;
-    std::string emptyStringName;
-    bool usesConcat = false;
-    bool usesStringOrder = false;
-    bool usesStringView = false;
-    bool usesStringFromView = false;
-    bool usesClosureEnv = false;
-    bool usesClosureAdapter = false;
-    std::set<int> classConstructors;
-    uint64_t nextEnumTable = 0;
-    std::map<int, std::pair<std::string, std::string>> enumTables;
-};
 
-struct CnClosureTypeInfo {
-    int sid = -1;
-    std::vector<Ty> parameters;
-    Ty returnType = Ty::Void;
-    FuncSig codeSignature;
-};
+
+
+// P2: struct CnStringPool -> src/ir/ir_types.h
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+// P2: struct CnClosureTypeInfo -> src/ir/ir_types.h
+
+
+
+
+
 
 static std::map<int, CnClosureTypeInfo> g_cnClosureTypes;
 static std::map<std::string, int> g_cnClosureTypesBySignature;
@@ -2097,7 +2098,7 @@ static std::string cnTrimTypeName(const std::string& name) {
     return name.substr(first, last - first + 1);
 }
 
-struct CnLoweringContext;
+
 // Language gate (§2.1 (a)): true when the declaration being lowered lives
 // in an English file (looked up by canonical path in the context's table;
 // a missing table or a file the table does not list means Chinese, i.e.
@@ -3111,85 +3112,85 @@ static E cnExpressionToAster(const aster_cn::Expression& source,
     return result;
 }
 
-struct CnBinding {
-    Ty type = Ty::I32;
-    bool isArray = false;
-    uint32_t arrayLength = 0;
-    bool isClosureCapture = false;
-    bool isFunc = false;
-    FuncSig funcSig;
-    // v0.23.82-dev [c10]: the return slot beside funcSig, so a call through
-    // this local/parameter/global (`g()`) is checked for what it returns —
-    // the [fv] slot the classic Stmt/Function/Global records already carry,
-    // which the lowering filled on the converted record but never on the
-    // binding itself. Without it a call on a call's result through a
-    // variable has no signature to answer in cnExpressionType.
-    bool returnIsFunc = false;
-    FuncSig returnFuncSig{};
-    CnBinding() = default;
-    CnBinding(Ty valueType, bool array, uint32_t length,
-              bool closureCapture = false)
-        : type(valueType), isArray(array), arrayLength(length),
-          isClosureCapture(closureCapture) {}
-};
+// P2: struct CnBinding -> src/ir/ir_types.h
 
-struct CnLoweringContext {
-    std::vector<std::map<std::string, CnBinding>> scopes;
-    const std::map<std::string, CnBinding>* globals = nullptr;
-    const std::map<std::string, Ty>* methodReturns = nullptr;
-    const std::map<std::string, CnFunctionSignature>* methodSignatures = nullptr;
-    CnStringPool* strings = nullptr;
-    bool countCheck = true;
-    bool validatingClosureBody = false;
-    Ty thisType = Ty::Void;
-    Ty superType = Ty::Void;
-    Ty returnType = Ty::Void;
-    int currentClassId = -1;
-    std::string sourceFile;
-    // Language gate (§2.1 (a)): per-file resolved languages for this
-    // lowering run (driver table, completed by the resolve funnel with
-    // merged file-import/package files). Null = gate off (fail-open):
-    // a context without a table keeps today's behaviour.
-    const std::map<std::string, aster_cn::Language>* sourceLanguages = nullptr;
-    std::string closureEnvName;
-    Ty closureEnvType = Ty::Void;
-    std::map<std::string, std::string> closureCaptureFields;
 
-    Ty find(const std::string& name, unsigned line, unsigned column) const {
-        for (auto scope = scopes.rbegin(); scope != scopes.rend(); ++scope) {
-            const auto found = scope->find(name);
-            if (found != scope->end()) return found->second.type;
-        }
-        if (globals) {
-            const auto found = globals->find(name);
-            if (found != globals->end()) return found->second.type;
-        }
-        throw Error(loc(line, column, "unknown variable: " + name));
-    }
 
-    CnBinding findBinding(const std::string& name, unsigned line, unsigned column) const {
-        for (auto scope = scopes.rbegin(); scope != scopes.rend(); ++scope) {
-            const auto found = scope->find(name);
-            if (found != scope->end()) return found->second;
-        }
-        if (globals) {
-            const auto found = globals->find(name);
-            if (found != globals->end()) return found->second;
-        }
-        throw Error(loc(line, column, "unknown variable: " + name));
-    }
 
-    bool findLocalBinding(const std::string& name, CnBinding& binding) const {
-        for (auto scope = scopes.rbegin(); scope != scopes.rend(); ++scope) {
-            const auto found = scope->find(name);
-            if (found != scope->end()) {
-                binding = found->second;
-                return true;
-            }
-        }
-        return false;
-    }
-};
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+// P2: struct CnLoweringContext -> src/ir/ir_types.h
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 // C-IMP-4 (§3.6): a lowered reference names a top-level global's ABI symbol
 // only when no local binding claims the name — a local or parameter shadows
@@ -6071,11 +6072,11 @@ static void cnAppendStructEnumDefaults(std::vector<Stmt>& output, const std::str
     }
 }
 
-struct CnObjectPathPart {
-    bool index = false;
-    std::string field;
-    uint32_t element = 0;
-};
+// P2: struct CnObjectPathPart -> src/ir/ir_types.h
+
+
+
+
 
 static E cnObjectPathExpr(const std::string& root,
                           const std::vector<CnObjectPathPart>& path,
@@ -7446,10 +7447,10 @@ static Stmt cnForEachLoopToAster(const aster_cn::Statement& source,
     return result;
 }
 
-struct CnMatchConstant {
-    E value;
-    int64_t folded = 0;
-};
+// P2: struct CnMatchConstant -> src/ir/ir_types.h
+
+
+
 
 static CnMatchConstant cnMatchConstantToAster(const aster_cn::Expression& source,
                                              Ty subjectType,
@@ -8083,49 +8084,49 @@ static std::vector<uint8_t> cnStructConstantImage(
 // of cnRewriteImportedExpression classifies modifier calls with them.
 // They must live here, outside `namespace {`, or they would declare
 // distinct anonymous-namespace entities instead of the globals below.
-struct CnD2aModifierInfo;
+
 static const std::map<std::string, CnD2aModifierInfo>& cnD2aModifierTable();
 static bool cnD2aIsGrow(const std::string& name);
 
 namespace {
 namespace fs = std::filesystem;
 
-struct CnImportedMethod {
-    std::string symbol;
-    std::string visibility;
-};
+// P2: struct CnImportedMethod -> src/ir/ir_types.h
 
-struct CnImportedLayout {
-    std::string symbol;
-    std::string visibility;
-};
 
-struct CnImportedGlobal {
-    std::string symbol;
-    std::string visibility;
-    std::string sourceFile;
-};
 
-struct CnImportedModule {
-    std::string name;
-    std::string prefix;
-    std::vector<aster_cn::Program> sources;
-    std::map<std::string, CnImportedMethod> methods;
-    // Package layouts: original name -> {prefixed name, visibility} (methods-style).
-    std::map<std::string, CnImportedLayout> layouts;
-    std::map<std::string, CnImportedGlobal> globals;
-    std::map<std::string, std::string> classes;
-    std::map<std::string, std::string> structures;
-    std::map<std::string, std::string> interfaces;
-    std::map<std::string, std::string> enums;
-    std::map<std::string, std::string> classBases;
-    std::map<std::string, std::string> interfaceBases;
-    std::map<std::string, std::set<std::string>> classStaticMembers;
-    std::map<std::string, std::string> typeVisibility;
-    // Type aliases declared in package files: original name -> prefixed name.
-    std::map<std::string, std::string> aliases;
-    std::map<std::string, std::map<std::string, std::string>> enumMembers;
-};
+
+// P2: struct CnImportedLayout -> src/ir/ir_types.h
+
+
+
+
+// P2: struct CnImportedGlobal -> src/ir/ir_types.h
+
+
+
+
+
+// P2: struct CnImportedModule -> src/ir/ir_types.h
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 static std::string cnModulePrefix(const std::string& name) {
     static constexpr char digits[] = "0123456789abcdef";
@@ -8137,12 +8138,12 @@ static std::string cnModulePrefix(const std::string& name) {
     return result + "_";
 }
 
-struct CnPackageIndex {
-    std::map<std::string, std::string> canonicalByName;
-    std::map<std::string, std::vector<std::string>> namesByCanonical;
-    std::map<std::string, std::vector<std::string>> filesByCanonical;
-    std::vector<std::string> conflicts;
-};
+// P2: struct CnPackageIndex -> src/ir/ir_types.h
+
+
+
+
+
 
 static CnPackageIndex cnIndexPackages(const fs::path& directory, const fs::path& entry,
                                       aster_cn::ProjectLanguageConfig projectLanguage) {
@@ -8198,7 +8199,7 @@ static CnPackageIndex cnIndexPackages(const fs::path& directory, const fs::path&
     return index;
 }
 
-using CnAliasModules = std::map<std::string, const CnImportedModule*>;
+// P2: using CnAliasModules -> src/ir/ir_types.h
 
 static void cnRequireImportedTypePublic(const CnImportedModule& module,
                                         const std::string& typeName,
@@ -9275,12 +9276,12 @@ static uint32_t cnD2aFnv1a(const std::string& text) {
 // of position arguments after the key; `callback` says the constructor
 // takes (cb, user) after them; `container` says the constructor pushes
 // the framework depth and needs a matching `aui_end()`.
-struct CnD2aKindInfo {
-    const char* ctor;
-    int positional;
-    bool callback;
-    bool container;
-};
+// P2: struct CnD2aKindInfo -> src/ir/ir_types.h
+
+
+
+
+
 
 static const std::map<std::string, CnD2aKindInfo>& cnD2aKindTable() {
     static const std::map<std::string, CnD2aKindInfo> table = {
@@ -9337,11 +9338,11 @@ static const std::map<std::string, std::string>& cnD2aKindCanonical() {
 // Weight); modifiers are emitted in this order, not source order, so
 // the same modifier set in two source orders desugars to byte-identical
 // output (work order P4-3).
-struct CnD2aModifierInfo {
-    const char* call;
-    int args;
-    int order;
-};
+// P2: struct CnD2aModifierInfo -> src/ir/ir_types.h
+
+
+
+
 
 static const std::map<std::string, CnD2aModifierInfo>& cnD2aModifierTable() {
     static const std::map<std::string, CnD2aModifierInfo> table = {
@@ -9494,30 +9495,30 @@ static aster_cn::Statement cnD2aReturnZero(unsigned line, unsigned column) {
     return statement;
 }
 
-struct CnD2aNodeInfo {
-    std::string layoutName;
-    std::string nodeName;
-    std::string kind;
-    uint32_t key = 0;
-    bool hasOverride = false;
-    unsigned line = 0, column = 0;
-    std::string sourceFile;
-};
+// P2: struct CnD2aNodeInfo -> src/ir/ir_types.h
 
-struct CnD2aContext {
-    bool isZh = true;
-    std::set<std::string> methodNames;
-    std::set<std::string> declaredCallables;
-    std::vector<CnD2aNodeInfo> nodes;
-    std::map<std::string, std::vector<size_t>> nodesByName;
-    std::map<uint32_t, size_t> nodesByKey;
-    std::map<std::string, size_t> nodesByLayoutAndName;
-    std::map<std::string, std::set<std::string>> layoutForbidden;
-    std::map<std::string, std::string> layoutUserParam;
-    std::map<std::pair<uint32_t, std::string>, size_t> eventsByKeyAndKind;
-    std::map<size_t, std::string> eventFunctionName;
-    std::map<size_t, size_t> eventNode;
-};
+
+
+
+
+
+
+
+
+// P2: struct CnD2aContext -> src/ir/ir_types.h
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 // D-2a: diagnostic wording follows the program language (ctx.isZh).
 // Interpolated names (layout/node/modifier spellings, numbers) are the
@@ -10511,10 +10512,10 @@ static bool cnGlobalDeclarationsMatch(const aster_cn::Statement& first,
 // re-inserted identically every TU, and the vtable structs are built by
 // the front's table pass. The back's only per-TU tables (closure tables)
 // are its own.
-struct CnSharedRegistry {
-    bool built = false;
-    std::string key;  // registryKey of the program the front was built from
-};
+// P2: struct CnSharedRegistry -> src/ir/ir_types.h
+
+
+
 static CnSharedRegistry g_cnSharedRegistry;
 
 // The entry clears of cnProgramToAster (step 1, section 1.3 step 1):
@@ -11533,11 +11534,11 @@ static void cnRegistryClearAllTables() {
 // exactly the front state. Only the process that built the front ever
 // has it present: the daemon parent never captures (it never builds),
 // and a restore-hit worker never captures (it built nothing).
-struct CnRegistryCache {
-    bool present = false;
-    std::string key;   // registryKey the blob was built for (sha256 hex)
-    std::string blob;  // cnRegistrySerialize() output
-};
+// P2: struct CnRegistryCache -> src/ir/ir_types.h
+
+
+
+
 static CnRegistryCache g_cnRegistryCache;
 static void cnRegistryCapture() {
     if (!g_cnSharedRegistry.built || g_cnSharedRegistry.key.empty()) return;
