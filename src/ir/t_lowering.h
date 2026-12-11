@@ -82,6 +82,19 @@ struct TEventSignature {
     Ty returnType = Ty::Void;
 };
 
+// T-05: one event handler block (事件 <name> in a class), exported
+// so the carrier bootstrap can wire the 创建完毕 handler directly.
+// This is NOT the T-04 signature table above: a handler exists
+// whether or not the class also carries a 定义事件 declaration for
+// it, and the bootstrap must key on the handler, never on the
+// signature (P5c device round 1: keying on signatures silently
+// fell back to the layout text and the handler body never ran).
+struct TEventHandlerRecord {
+    std::string ownerClass;
+    std::string name;   // event name, e.g. 创建完毕
+    std::string symbol; // synthesized handler function symbol
+};
+
 // T-06: one @组件配置 property application. width/height keep the .t
 // encoding: -1 fill, -2 wrap (S4-AT-10 (a)); other integers are dp
 // values as written. isParentProp marks `$权重`-style entries, which
@@ -107,6 +120,7 @@ struct TLoweringResult {
     std::vector<StructDef> structs;
     std::vector<TBindingRecord> bindings;
     std::vector<TEventSignature> events;
+    std::vector<TEventHandlerRecord> eventHandlers;
     std::vector<TLayoutRecord> layouts;
     // Unresolved cross-file references and other recorded gaps, one
     // line each, in first-seen order (deduplicated).

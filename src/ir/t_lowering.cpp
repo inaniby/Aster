@@ -2829,6 +2829,8 @@ void registerClass(TLoweringContext& ctx, const TClassDecl& cls,
                 &member.eventBlock);
             self.eventHandlers.push_back(
                 {member.eventBlock.eventName, symbol});
+            ctx.result.eventHandlers.push_back(
+                {registryName, member.eventBlock.eventName, symbol});
             break;
         }
         case TMemberKind::CodeBlock:
@@ -5118,6 +5120,9 @@ std::string tLoweringDump(const TProgram& program,
     for (const auto& event : result.events)
         out << "event-signature " << event.ownerClass << "." << event.name
             << "\n";
+    for (const auto& handler : result.eventHandlers)
+        out << "event-handler " << handler.ownerClass << "." << handler.name
+            << " -> " << handler.symbol << "\n";
     for (const auto& layout : result.layouts)
         out << "layout " << layout.ownerClass << "." << layout.variable
             << " " << (layout.isParentProp ? "$" : "") << layout.property

@@ -9,9 +9,17 @@
 
 extern fn pthread_create(thread: ptr, attr: ptr, start: ptr, arg: ptr) : i32;
 extern fn pthread_detach(thread: i64) : i32;
+extern fn pthread_mutex_trylock(mutex: ptr) : i32;
 extern fn nanosleep(req: ptr, rem: ptr) : i32;
 
 let g_td_hal_m2_started: i32 = 0;
+// Device verdict is claimed exactly once (atomic add-fetch): the
+// M2 thread's PASS/FAIL and the watchdog's timeout FAIL race, the
+// loser is suppressed, so a device run always ends with exactly
+// one verdict line and never with silence (P5c round 1 had none:
+// the 创建完毕 handler was never wired, so this thread never ran).
+let g_td_hal_m2_verdict: i32 = 0;
+let g_td_hal_m2_step: i32 = 0;
 
 fn td_hal_m2_now_ms() : i64 {
     let now: i64[2] = 0;
@@ -25,7 +33,60 @@ fn td_hal_m2_sleep_ms(ms: i64) : void {
     nanosleep(ptr(&req[0]), ptr(0));
 }
 
+// Step diagnostics: one td_log line per step, before the step's
+// blocking call, so a hang names its step in test-log.txt. The
+// PASS line remains the only pass criterion.
+fn td_hal_m2_log_step(step: i32, name: ptr) : void {
+    g_td_hal_m2_step = step;
+    let buf: u8[128] = 0;
+    let pos: i32 = 0;
+    pos = td_log_buf_str(ptr(&buf[0]), pos, "TD-M2 step ");
+    pos = td_log_buf_int(ptr(&buf[0]), pos, step);
+    pos = td_log_buf_str(ptr(&buf[0]), pos, " ");
+    pos = td_log_buf_str(ptr(&buf[0]), pos, name);
+    td_log_buf_flush(0, ptr(&buf[0]));
+}
+
+fn td_hal_m2_claim_verdict() : i32 {
+    if (atomic_add_fetch_i32(ptr(&g_td_hal_m2_verdict), 1) == 1) {
+        return 1;
+    }
+    return 0;
+}
+
+// Best-effort query snapshot for the FAIL line that can never
+// block the verdict: trylock the HAL lock (brief retries), read
+// the counters directly. If the M2 thread is hung holding the
+// lock, the snapshot is skipped but the FAIL line still lands.
+fn td_hal_m2_snapshot(info: ptr) : i32 {
+    let tries: i32 = 0;
+    while (tries < 50) {
+        if (pthread_mutex_trylock(ptr(&g_td_hal_lock[0])) == 0) {
+            let flags: i32 = 0;
+            if (g_td_hal_initialized != 0) { flags = flags | 2; }
+            if (td_hal_current_target != ptr(0) &&
+                strcmp(load_ptr(td_hal_current_target),
+                       "android-activity-aarch64") == 0) {
+                flags = flags | 4 | 8;
+            }
+            td_hal_store_i32(td_hal_at(info, 52), flags);
+            store_i64(td_hal_at(info, 56), g_td_hal_frames_submitted);
+            store_i64(td_hal_at(info, 64), g_td_hal_frames_presented);
+            store_i64(td_hal_at(info, 72), g_td_hal_alloc_bytes);
+            pthread_mutex_unlock(ptr(&g_td_hal_lock[0]));
+            return 1;
+        }
+        td_hal_m2_sleep_ms(10);
+        tries = tries + 1;
+    }
+    return 0;
+}
+
 fn td_hal_m2_log_pass(host: i32, target_id: ptr) : void {
+    if (host == 0 && td_hal_m2_claim_verdict() == 0) {
+        td_log(1, "TD-M2 step 8 verdict already claimed, PASS suppressed");
+        return;
+    }
     let buf: u8[512] = 0;
     let pos: i32 = 0;
     if (host != 0) {
@@ -38,8 +99,17 @@ fn td_hal_m2_log_pass(host: i32, target_id: ptr) : void {
 }
 
 fn td_hal_m2_log_fail(host: i32, step: i32) : void {
+    if (host == 0 && td_hal_m2_claim_verdict() == 0) {
+        td_log(1, "TD-M2 verdict already claimed, FAIL suppressed");
+        return;
+    }
     let info: u8[128] = 0;
-    let have_info: i32 = td_hal_query_info(ptr(&info[0]));
+    let have_info: i32 = 0;
+    if (host != 0) {
+        have_info = td_hal_query_info(ptr(&info[0]));
+    } else {
+        have_info = td_hal_m2_snapshot(ptr(&info[0]));
+    }
     let buf: u8[512] = 0;
     let pos: i32 = 0;
     if (host != 0) {
@@ -80,11 +150,13 @@ fn td_hal_m2_run_device() : i32 {
     }
     let target_id: ptr = load_ptr(td_hal_current_target);
     // Step 0: probe.
+    td_hal_m2_log_step(0, "probe");
     if (td_hal_probe(target_id) == ptr(0)) {
         td_hal_m2_log_fail(0, 0);
         return 0;
     }
     // Step 1: init (idempotent when the bootstrap already did it).
+    td_hal_m2_log_step(1, "init");
     let ctx: u8[64] = 0;
     store_i64(ptr(&ctx[0]), i64(target_id));
     if (td_hal_init(ptr(&ctx[0])) == 0) {
@@ -92,6 +164,7 @@ fn td_hal_m2_run_device() : i32 {
         return 0;
     }
     // Step 2: alloc two 1024-byte buffers.
+    td_hal_m2_log_step(2, "alloc");
     let out: ptr = td_hal_alloc(1024, 0);
     let host: ptr = td_hal_alloc(1024, 0);
     if (out == ptr(0) || host == ptr(0)) {
@@ -101,6 +174,7 @@ fn td_hal_m2_run_device() : i32 {
         return 0;
     }
     // Step 3: write pattern via submit + wait.
+    td_hal_m2_log_step(3, "submit-write-pattern");
     let sem: i64[1] = 0;
     let work: u8[64] = 0;
     td_hal_store_i32(ptr(&work[0]), 1);
@@ -121,6 +195,7 @@ fn td_hal_m2_run_device() : i32 {
         return 0;
     }
     // Step 4: copy readback.
+    td_hal_m2_log_step(4, "copy");
     if (td_hal_copy(host, out, 1024) == 0) {
         td_hal_m2_log_fail(0, 4);
         td_hal_free(out);
@@ -128,6 +203,7 @@ fn td_hal_m2_run_device() : i32 {
         return 0;
     }
     // Step 5: wait_fence (already signalled; must not time out).
+    td_hal_m2_log_step(5, "wait-fence");
     if (td_hal_wait_fence(ptr(&sem[0]), 1, 5000) == 0) {
         td_hal_m2_log_fail(0, 5);
         td_hal_free(out);
@@ -135,6 +211,7 @@ fn td_hal_m2_run_device() : i32 {
         return 0;
     }
     // Step 6: 256/256 compare, expected value recomputed per item.
+    td_hal_m2_log_step(6, "compare-256");
     let i: i64 = 0;
     let mismatch: i64 = 0 - 1;
     while (i < 256) {
@@ -162,6 +239,7 @@ fn td_hal_m2_run_device() : i32 {
         return 0;
     }
     // Step 7: fill_launch + submit one frame, wait for presentation.
+    td_hal_m2_log_step(7, "fill-submit-frame");
     // Retry inside the 5000 ms budget while the native window is
     // not ready (E_NO_WINDOW) or a frame is still in flight.
     let info_before: u8[128] = 0;
@@ -175,6 +253,7 @@ fn td_hal_m2_run_device() : i32 {
     let launch: u8[96] = 0;
     let deadline: i64 = td_hal_m2_now_ms() + 5000;
     let frame_ok: i32 = 0;
+    let retry_logged: i32 = 0;
     while (frame_ok == 0 && td_hal_m2_now_ms() < deadline) {
         if (td_hal_fill_launch(ptr(&launch[0]), ptr(&prog[0])) != 0) {
             if (td_hal_submit(ptr(&prog[0])) != 0) {
@@ -186,7 +265,19 @@ fn td_hal_m2_run_device() : i32 {
                 }
             }
         }
-        if (frame_ok == 0) { td_hal_m2_sleep_ms(50); }
+        if (frame_ok == 0) {
+            if (retry_logged == 0) {
+                retry_logged = 1;
+                let buf: u8[128] = 0;
+                let pos: i32 = 0;
+                pos = td_log_buf_str(ptr(&buf[0]), pos,
+                                     "TD-M2 step 7 retry code=");
+                pos = td_log_buf_int(ptr(&buf[0]), pos,
+                                     td_hal_last_error());
+                td_log_buf_flush(0, ptr(&buf[0]));
+            }
+            td_hal_m2_sleep_ms(50);
+        }
     }
     if (frame_ok == 0) {
         td_hal_m2_log_fail(0, 7);
@@ -205,6 +296,7 @@ fn td_hal_m2_run_device() : i32 {
         return 0;
     }
     // Step 8: free, then query: identity matches, no leak.
+    td_hal_m2_log_step(8, "free-query");
     td_hal_free(out);
     td_hal_free(host);
     let info: u8[128] = 0;
@@ -223,15 +315,42 @@ fn td_hal_m2_run_device() : i32 {
 }
 
 fn td_hal_m2_thread(arg: ptr) : ptr {
+    td_log(0, "TD-M2 step thread");
     td_hal_m2_run_device();
     return ptr(0);
 }
 
-// Start device M2 on its own thread; returns immediately.
+// Watchdog: the longest legitimate device run is bounded by the
+// 5000 ms wait/step-7 budgets, so 8000 ms without a claimed
+// verdict means a step is hung (submit/wait/frame callback). Land
+// a FAIL with the current step + E_TIMEOUT + snapshot instead of
+// silence; the claim race keeps the verdict exactly one line.
+fn td_hal_m2_watchdog(arg: ptr) : ptr {
+    let waited: i32 = 0;
+    while (waited < 8000) {
+        if (atomic_load_i32(ptr(&g_td_hal_m2_verdict)) != 0) {
+            return ptr(0);
+        }
+        td_hal_m2_sleep_ms(100);
+        waited = waited + 100;
+    }
+    if (atomic_load_i32(ptr(&g_td_hal_m2_verdict)) == 0) {
+        td_log(1, "TD-M2 step watchdog timeout");
+        g_td_hal_last_error = TD_HAL_E_TIMEOUT;
+        td_hal_m2_log_fail(0, g_td_hal_m2_step);
+    }
+    return ptr(0);
+}
+
+// Start device M2 on its own thread; returns immediately. Every
+// failure here lands a verdict line: a swallowed pthread_create
+// error was one of the round-1 suspects, so it is never silent.
 fn td_hal_m2_start() : i32 {
+    td_log(0, "TD-M2 step start");
     td_hal_lock();
     if (g_td_hal_m2_started != 0) {
         td_hal_unlock();
+        td_log(0, "TD-M2 step start-duplicate");
         return 1;
     }
     g_td_hal_m2_started = 1;
@@ -239,12 +358,18 @@ fn td_hal_m2_start() : i32 {
     let thread: i64[1] = 0;
     if (pthread_create(ptr(&thread[0]), ptr(0), td_hal_m2_thread,
                        ptr(0)) != 0) {
-        td_hal_lock();
-        g_td_hal_m2_started = 0;
-        td_hal_unlock();
-        return td_hal_fail(TD_HAL_E_IO);
+        g_td_hal_last_error = TD_HAL_E_IO;
+        td_hal_m2_log_fail(0, 0);
+        return 0;
     }
     pthread_detach(thread[0]);
+    let watchdog: i64[1] = 0;
+    if (pthread_create(ptr(&watchdog[0]), ptr(0), td_hal_m2_watchdog,
+                       ptr(0)) != 0) {
+        td_log(1, "TD-M2 step watchdog-create-failed");
+    } else {
+        pthread_detach(watchdog[0]);
+    }
     return 1;
 }
 

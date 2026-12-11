@@ -10615,15 +10615,33 @@ static int runBuildTApk(int argc,char**argv){
         else if(rec.property=="宽度"&&rec.hasIntValue)layoutWidth=rec.intValue;
         else if(rec.property=="高度"&&rec.hasIntValue)layoutHeight=rec.intValue;
     }
-    // Event entry: the 创建完毕 event of the first class that defines one.
+    // Event entry: the 创建完毕 handler of the first class that
+    // defines one. Key on the handler records, NOT on
+    // result.events: that table holds 定义事件 signatures (T-04),
+    // and a handler normally has no signature declaration. Keying
+    // on signatures (the pre-P5c-fix code) found no owner for the
+    // greeting/M2 examples, silently fell back to showing the
+    // layout text, and the handler body never ran -- on device the
+    // M2 self-check thread was never started and no TD-M2 verdict
+    // was ever emitted (P5c device round 1).
     std::string eventSymbol,newSymbol,eventOwner;
-    for(const auto& ev:result.events)if(ev.name=="创建完毕"){eventOwner=ev.ownerClass;break;}
+    for(const auto& handler:result.eventHandlers)
+        if(handler.name=="创建完毕"){
+            eventOwner=handler.ownerClass;
+            eventSymbol=handler.symbol;
+            break;
+        }
     if(!eventOwner.empty()){
         for(const auto& fn:result.functions){
-            if(!fn.external&&fn.sourceName=="事件 创建完毕")eventSymbol=fn.name;
             if(!fn.external&&fn.sourceName==eventOwner&&
                fn.name.rfind("__aster_cn_new_class_",0)==0)newSymbol=fn.name;
         }
+        if(newSymbol.empty())
+            throw Error("build-t-apk: 创建完毕 handler of '"+eventOwner+
+                        "' has no constructor symbol; refusing to "
+                        "fall back to layout text silently");
+        std::cerr<<"aster build-t-apk: 创建完毕 handler "<<eventOwner
+                 <<" -> "<<eventSymbol<<"\n";
     }
     // External stubs the P4 bootstrap supplies; anything else is a named
     // error (fail-closed), not a link-time surprise.
@@ -10646,6 +10664,14 @@ static int runBuildTApk(int argc,char**argv){
         keptFunctions.push_back(std::move(fn));
     }
     result.functions=std::move(keptFunctions);
+    // Fail-closed: a program that asks for the platform self-check
+    // must have its 创建完毕 handler wired, or the package would
+    // run with no TD-M2 verdict at all (the P5c round-1 failure
+    // shape). Never ship that silently.
+    for(const auto& prim:primitives)
+        if(prim.sourceName=="运行平台自检"&&eventSymbol.empty())
+            throw Error("build-t-apk: 运行平台自检 needs a 创建完毕 "
+                        "event handler to start it; none found");
 
     std::string jniPrefix=aster::dex::jniExportName(packageName,"TieDirectActivity","x");
     jniPrefix.pop_back();  // strip the placeholder method name, keep Java_<pkg>_TieDirectActivity_
@@ -10786,6 +10812,7 @@ fn p4_show_text(text: ptr) : void {
                 throw Error("build-t-apk: 运行平台自检 needs the .ast "
                             "runtime+HAL (drop --no-runtime)");
             bootstrap+="    let started: i32 = td_hal_m2_start();\n";
+            bootstrap+="    if (started == 0) { p4_log(\"p4 m2 start FAILED\"); }\n";
         }
         if(prim.ret.k!=Ty::Void)bootstrap+="    return 0;\n";
         else if(prim.sourceName!="显示问候"&&prim.sourceName!="运行平台自检")bootstrap+="    let captured: i32 = 0;\n";

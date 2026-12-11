@@ -104,7 +104,16 @@ probe/init（幂等）/alloc/write 经 submit+wait/copy/wait/256
 并 wait 呈现（原生窗口未就绪在 5000ms 内重试）/query
 alloc_bytes==0。成功只认 `TD-M2 PASS <target_id>`，失败
 `TD-M2 FAIL <step> <code>` + query 快照（td_log 落 logcat +
-test-log.txt）。`td_hal_m2_run_host(target_id)`：probe 三目标
+test-log.txt）。verdict 必达（第一轮真机无 verdict 后加）：每步
+先打一行 `TD-M2 step <n> <name>`（另有 step start/thread、
+step 7 retry code=），PASS 行仍是唯一判据；verdict 原子抢占
+只落一行，watchdog 线程 8000ms 无 verdict 落
+`TD-M2 FAIL <当前step> 4`（E_TIMEOUT）+ trylock 快照（快照
+拿不到也不挡 FAIL 行）；pthread_create 失败直接落 FAIL。
+第一轮根因不在 HAL：bootstrap 按定义事件签名表找创建完毕
+（示例无签名声明）静默回退布局文本，事件体从未执行；现按
+lowering 导出的 handler 记录接线，check-p5c 有 BL 字节证明
++ 旧包 FAIL 腿。`td_hal_m2_run_host(target_id)`：probe 三目标
 + 未知目标、init 零 ctx 预期错误码、alloc/write/copy/wait/
 query、fill/submit 未 init 预期错误码、256/256、
 alloc_bytes==0，打印 `TD-M2-HOST PASS <target_id>`。

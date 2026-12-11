@@ -193,4 +193,88 @@ for carrier in activity native; do
     echo "greeting-$carrier.apk $(sha256sum "$WORK/greeting-$carrier.apk" | cut -d' ' -f1) $(wc -c < "$WORK/greeting-$carrier.apk") bytes"
 done
 pass "M2 + greeting dual-carrier APKs build + verify-t-apk PASS"
+
+echo "== 创建完毕 handler wiring (byte proof, P5c round-1 regression) =="
+# Round 1 on device: no TD-M2 verdict at all, because the bootstrap
+# keyed the 创建完毕 entry on the 定义事件 signature table (empty
+# for these examples) and fell back to layout text; the handler
+# body never ran. Prove from the final .so bytes that p4_on_create
+# BLs the 创建完毕 handler, and (hal-m2) that the handler reaches
+# td_hal_m2_start in two hops. With $OLD_M2_APK set (a round-1
+# package), the same proof must FAIL (old-fail/new-pass).
+cat > "$WORK/check_wiring.py" <<'PY'
+import struct, subprocess, sys, zipfile
+apk, so_name, need_m2 = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+data = zipfile.ZipFile(apk).read("lib/arm64-v8a/lib%s.so" % so_name)
+open("/tmp/.wiring.so", "wb").write(data)
+syms = {}   # name -> (addr, size)
+by_addr = {}
+for line in subprocess.check_output(
+        ["readelf", "-sW", "/tmp/.wiring.so"], text=True).splitlines():
+    p = line.split()
+    if len(p) >= 8 and p[0].endswith(":") and p[6] != "UND":
+        try:
+            addr, size = int(p[1], 16), int(p[2])
+        except ValueError:
+            continue
+        name = p[7].split("@")[0]
+        if size > 0 and name not in syms:
+            syms[name] = (addr, size)
+            by_addr[addr] = name
+# file offset == vaddr for the load segments this linker emits;
+# verify via program headers instead of assuming.
+segs = []
+for line in subprocess.check_output(
+        ["readelf", "-lW", "/tmp/.wiring.so"], text=True).splitlines():
+    p = line.split()
+    if len(p) >= 6 and p[0] == "LOAD":
+        segs.append((int(p[1], 16), int(p[2], 16), int(p[4], 16)))
+def bl_targets(name):
+    addr, size = syms[name]
+    off = None
+    for foff, vaddr, fsz in segs:
+        if vaddr <= addr < vaddr + fsz:
+            off = foff + (addr - vaddr)
+    assert off is not None, name + " not in a LOAD segment"
+    out = []
+    for i in range(0, size - 3, 4):
+        w = struct.unpack_from("<I", data, off + i)[0]
+        if w & 0xFC000000 == 0x94000000:  # BL imm26
+            imm = w & 0x03FFFFFF
+            if imm & 0x02000000:
+                imm -= 0x04000000
+            out.append(addr + i + imm * 4)
+    return out
+assert "p4_on_create" in syms, "no p4_on_create"
+# 创建完毕 utf8 hex, as minted by cnMangleSymbolPart.
+suffix = "_event_" + "创建完毕".encode().hex()
+handlers = [by_addr[t] for t in bl_targets("p4_on_create")
+            if t in by_addr and by_addr[t].endswith(suffix)]
+assert handlers, "p4_on_create does not call a 创建完毕 handler"
+handler = handlers[0]
+print("p4_on_create -> " + handler)
+if need_m2:
+    assert "td_hal_m2_start" in syms, "no td_hal_m2_start"
+    start = syms["td_hal_m2_start"][0]
+    hops = [by_addr[t] for t in bl_targets(handler) if t in by_addr]
+    reached = [h for h in hops if start in bl_targets(h)]
+    assert reached, "handler does not reach td_hal_m2_start: " + str(hops)
+    print(handler + " -> " + reached[0] + " -> td_hal_m2_start")
+PY
+for carrier in activity native; do
+    python3 "$WORK/check_wiring.py" "$WORK/hal-m2-$carrier.apk" halm2 1 \
+        || fail "hal-m2 $carrier 创建完毕 wiring"
+    python3 "$WORK/check_wiring.py" "$WORK/greeting-$carrier.apk" greeting 0 \
+        || fail "greeting $carrier 创建完毕 wiring"
+done
+pass "创建完毕 handler wired in all four APKs (BL byte proof)"
+if [ -n "${OLD_M2_APK:-}" ]; then
+    if python3 "$WORK/check_wiring.py" "$OLD_M2_APK" halm2 1 \
+            >/dev/null 2>&1; then
+        fail "round-1 package passed the wiring proof"
+    fi
+    pass "round-1 package FAILs wiring proof (old-fail/new-pass)"
+else
+    echo "NOTE: OLD_M2_APK unset; old-fail wiring leg skipped"
+fi
 echo "ALL P5C CHECKS PASS (device M2 not claimed; see examples/hal-m2)"

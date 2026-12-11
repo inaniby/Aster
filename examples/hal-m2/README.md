@@ -22,4 +22,7 @@ aster build-t-apk --carrier native --package com.example.halm2 \
 `TD-M2 PASS android-native-aarch64`（安卓原生窗口包）。失败打印
 `TD-M2 FAIL <step> <code>` + query 快照（flags/submitted/presented/
 alloc_bytes），HAL init 失败另有 `TD-HAL INIT FAIL <code>` 且不跑
-创建完毕事件。
+创建完毕事件。每步另有 `TD-M2 step <n> <name>` 诊断行（PASS 行
+仍是唯一判据）；8000ms 无 verdict 由 watchdog 落
+`TD-M2 FAIL <step> 4`。注意 `test-log.txt` 每次启动截断重开：
+复测须在同一次运行内取日志，重开应用会覆盖上一轮日志。
