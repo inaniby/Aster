@@ -16,7 +16,8 @@ version), earlier batches are untouched.
 | R4 | `td_runtime_r4.ast` | event registry register/fire/has_handler | `tools/check-p5-r4.sh` |
 | R5 | `td_runtime_r5.ast` | carriers (`td_input_init`/`td_activity_init`), input pump, native-window first frame, destroy/reset carrier state; libandroid via dlopen probe | `tools/check-p5-r5.sh` |
 | R6 | `td_runtime_r6.ast` | TdTask/coroutine scheduler, timer thread, worker pool, dedicated channels, UI resume queue, bridge table + `td_bridge_complete`, task groups | `tools/check-p5-r6.sh` |
-| R7–R8 | not yet | bridge_next/TTS/WebView, whole-package swap | — |
+| R7 | `td_runtime_r7.ast` | bridge/JS, permission/broadcast/activity-result, TTS/WebView/Overlay/notification, 7 RegisterNatives tables | `tools/check-p5-r7.sh` |
+| R8 | not yet | whole-package swap | — |
 
 Conventions for later batches:
 

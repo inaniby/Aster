@@ -1,0 +1,2228 @@
+// td_runtime_r7.ast -- P5b R7: bridge/JS + permission/broadcast/
+// activity-result + TTS/WebView/Overlay/notification, rewritten in
+// .ast from TieDirect td_runtime.c (read-only reference).
+// Differential-verified by tools/check-p5-r7.sh (fake JNIEnv
+// transcript vs extracted C, aarch64+qemu; 7 RegisterNatives tables
+// item-by-item; signatures independently checked against android.jar
+// class existence + descriptor grammar + carrier.cpp declarations).
+//
+// Scope (C line ranges): register tables 2269-2492, request/receiver
+// tables 2864-3047, forwarders 3039-3639 (permission/activity/
+// broadcast/WebView/JS-dialog/TTS/overlay; td_on_task_event is R6),
+// permission task 4003-4193, TTS task 4194-4359, notify 4378-4798
+// (td_jni_read_static_int itself is R3), check/rationale/start-for-
+// result 4799-4908, carrier-class-by-suffix 4909-5016, register-for-
+// class + JS hold/arg/result/wrap + register-js-methods 5062-5364,
+// receiver system register/unregister/action/broadcast-send/clear/
+// destroy hook 5365-5926, reset-receiver + R7 half of reset-jni.
+// td_jni_load_app_class (5017-5061) is already R3.
+//
+// Cross-batch extern contracts (stubs in the differential harness):
+//   R1 td_alloc/td_panic_alloc/td_string_from_cstr/td_array_new
+//   R2 td_log(is_warn,msg); R3 td_log_buf_*, td_jni_* wrappers,
+//      td_cstr_from_td, td_jni_copy_string, td_jni_env,
+//      td_jni_cached_class/method, td_jni_load_app_class,
+//      td_set_last_jni_error, td_jni_read_static_int
+//   R4 td_event_fire/td_event_has_handler
+//   R5 td_activity_jobject/td_activity_handle/td_set_activity_handle
+//      and table fn-ptrs td_activity_destroy/td_on_touch_event/
+//      td_on_key_event/td_on_debug_log/td_on_debug_dispatch_probe
+//   R6 td_task_new_platform/td_task_registry_register/lookup,
+//      td_task_fail/complete/complete_with_result,
+//      td_task_on_ui_thread/td_task_drain_ui_resumes,
+//      td_on_task_event/td_on_ui_resume (table fn-ptrs),
+//      td_bridge_fail_handle (C static), td_test_set_ui_post_fn,
+//      td_rt_clear_ui_handler (NEW: lock sched + g_td_ui_handler=NULL
+//      + unlock; R6 owns the handler + sched lock, R7 reset calls it)
+// Weak __td_js_methods/__td_js_method_count: no weak symbols in .ast
+// (S4-AT-24) -> dlsym(RTLD_DEFAULT) probe, absent = no JS methods,
+// same observable semantics as C weak (cf. R1 string table).
+// RegisterNatives tables: byte storage + typed fn ptrs filled at
+// registration time (P5a #3: global struct fn fields cannot be
+// literal-initialized); entry layout name+0/signature+8/fn_ptr+16,
+// 24 bytes, JNINativeMethod-identical.
+
+extern fn td_alloc(size: i64) : ptr;
+extern fn td_panic_alloc(file_id: i32, line: i32) : void;
+extern fn td_string_from_cstr(s: ptr, len: i64) : ptr;
+extern fn td_array_new(elem_size: i64, count: i64) : ptr;
+extern fn td_log(is_warn: i32, msg: ptr) : void;
+extern fn td_log_buf_str(buf: ptr, pos: i32, s: ptr) : i32;
+extern fn td_log_buf_int(buf: ptr, pos: i32, v: i32) : i32;
+extern fn td_log_buf_flush(is_warn: i32, buf: ptr) : void;
+extern fn td_jni_env() : ptr;
+extern fn td_jni_cached_class(slot: i32) : ptr;
+extern fn td_jni_cached_method(slot: i32) : ptr;
+extern fn td_jni_load_app_class(dotted_name: ptr) : ptr;
+extern fn td_jni_read_static_int(env: ptr, class_name: ptr, field_name: ptr) : i32;
+extern fn td_set_last_jni_error(code: i32) : void;
+extern fn td_cstr_from_td(s: ptr) : ptr;
+extern fn td_jni_copy_string(env: ptr, jstr: ptr, len_out: ptr) : ptr;
+extern fn td_jni_find_class(env: ptr, name: ptr) : ptr;
+extern fn td_jni_new_global_ref(env: ptr, obj: ptr) : ptr;
+extern fn td_jni_delete_global_ref(env: ptr, obj: ptr) : void;
+extern fn td_jni_delete_local_ref(env: ptr, obj: ptr) : void;
+extern fn td_jni_is_same_object(env: ptr, a: ptr, b: ptr) : i32;
+extern fn td_jni_get_object_class(env: ptr, obj: ptr) : ptr;
+extern fn td_jni_get_method_id(env: ptr, clazz: ptr, name: ptr, sig: ptr) : ptr;
+extern fn td_jni_get_static_method_id(env: ptr, clazz: ptr, name: ptr, sig: ptr) : ptr;
+extern fn td_jni_get_field_id(env: ptr, clazz: ptr, name: ptr, sig: ptr) : ptr;
+extern fn td_jni_register_natives(env: ptr, clazz: ptr, methods: ptr, n: i32) : i32;
+extern fn td_jni_set_long_field(env: ptr, obj: ptr, field: ptr, value: i64) : void;
+extern fn td_jni_get_array_length(env: ptr, array: ptr) : i32;
+extern fn td_jni_get_object_array_element(env: ptr, array: ptr, index: i32) : ptr;
+extern fn td_jni_set_object_array_element(env: ptr, array: ptr, index: i32, value: ptr) : void;
+extern fn td_jni_get_int_array_elements(env: ptr, array: ptr) : ptr;
+extern fn td_jni_release_int_array_elements(env: ptr, array: ptr, elems: ptr, mode: i32) : void;
+extern fn td_jni_new_string_utf(env: ptr, s: ptr) : ptr;
+extern fn td_jni_new_object_array(env: ptr, n: i32, elem_class: ptr, init: ptr) : ptr;
+extern fn td_jni_new_object0(env: ptr, clazz: ptr, method: ptr) : ptr;
+extern fn td_jni_new_object1(env: ptr, clazz: ptr, method: ptr, arg: ptr) : ptr;
+extern fn td_jni_new_object_long(env: ptr, clazz: ptr, method: ptr, arg: i64) : ptr;
+extern fn td_jni_new_object2(env: ptr, clazz: ptr, method: ptr, a0: ptr, a1: ptr) : ptr;
+extern fn td_jni_new_object3(env: ptr, clazz: ptr, method: ptr, a0: ptr, a1: ptr, a2: i32) : ptr;
+extern fn td_jni_call_object_method(env: ptr, obj: ptr, method: ptr) : ptr;
+extern fn td_jni_call_object_method1(env: ptr, obj: ptr, method: ptr, arg: ptr) : ptr;
+extern fn td_jni_call_object_method2(env: ptr, obj: ptr, method: ptr, a0: ptr, a1: ptr) : ptr;
+extern fn td_jni_call_object_method3(env: ptr, obj: ptr, method: ptr, a0: ptr, a1: ptr, a2: i32) : ptr;
+extern fn td_jni_call_object_method_int(env: ptr, obj: ptr, method: ptr, arg: i32) : ptr;
+extern fn td_jni_call_boolean_method(env: ptr, obj: ptr, method: ptr, arg: ptr) : u8;
+extern fn td_jni_call_int_method(env: ptr, obj: ptr, method: ptr, arg: ptr) : i32;
+extern fn td_jni_call_int_method0(env: ptr, obj: ptr, method: ptr) : i32;
+extern fn td_jni_call_int_method4(env: ptr, obj: ptr, method: ptr, a0: ptr, a1: i32, a2: ptr, a3: ptr) : i32;
+extern fn td_jni_call_float_method(env: ptr, obj: ptr, method: ptr) : f32;
+extern fn td_jni_call_void_method(env: ptr, obj: ptr, method: ptr, a0: ptr, a1: i32) : void;
+extern fn td_jni_call_void_method0(env: ptr, obj: ptr, method: ptr) : void;
+extern fn td_jni_call_void_method1(env: ptr, obj: ptr, method: ptr, arg: ptr) : void;
+extern fn td_jni_call_void_method_int_object(env: ptr, obj: ptr, method: ptr, a0: i32, a1: ptr) : void;
+extern fn td_jni_check_exception(env: ptr) : i32;
+extern fn td_jni_clear_exception(env: ptr) : void;
+extern fn td_jni_describe_exception(env: ptr) : void;
+extern fn td_jni_check_exception_logged(env: ptr, what: ptr) : i32;
+extern fn td_jni_failed(env: ptr, value: ptr, what: ptr) : i32;
+extern fn td_event_fire(handle: ptr, event_no: i32, args: ptr) : i64;
+extern fn td_event_has_handler(handle: ptr, event_no: i32) : i32;
+extern fn td_activity_jobject() : ptr;
+extern fn td_activity_handle() : ptr;
+extern fn td_set_activity_handle(handle: ptr) : void;
+extern fn td_activity_destroy(env: ptr, clazz: ptr, activity: ptr) : void;
+extern fn td_on_touch_event(env: ptr, clazz: ptr, handle: i64, event: ptr) : u8;
+extern fn td_on_key_event(env: ptr, clazz: ptr, handle: i64, event: ptr) : u8;
+extern fn td_on_debug_log(env: ptr, clazz: ptr, msg: ptr) : void;
+extern fn td_on_debug_dispatch_probe(env: ptr, clazz: ptr, activity: ptr, event: ptr, super_result: i32) : void;
+extern fn td_task_new_platform() : ptr;
+extern fn td_task_registry_register(handle: i64, task: ptr) : i32;
+extern fn td_task_registry_lookup(handle: i64) : ptr;
+extern fn td_task_fail(task: ptr, code: i32, msg: ptr) : void;
+extern fn td_task_complete(task: ptr) : void;
+extern fn td_task_complete_with_result(task: ptr, result_bits: i64) : void;
+extern fn td_task_on_ui_thread() : i32;
+extern fn td_task_drain_ui_resumes() : i32;
+extern fn td_on_task_event(env: ptr, clazz: ptr, handle: i64, event_no: i32, arg: i64) : void;
+extern fn td_on_ui_resume() : void;
+// Address getters for table fn-ptrs owned by R5/R6 (.ast cannot take
+// an extern fn's address; the owning batch returns ptr(its_fn) so the
+// table still holds the real function pointer, no trampoline).
+extern fn td_rt_fn_td_activity_destroy() : ptr;
+extern fn td_rt_fn_td_on_touch_event() : ptr;
+extern fn td_rt_fn_td_on_key_event() : ptr;
+extern fn td_rt_fn_td_on_task_event() : ptr;
+extern fn td_rt_fn_td_on_ui_resume() : ptr;
+extern fn td_rt_fn_td_on_debug_log() : ptr;
+extern fn td_rt_fn_td_on_debug_dispatch_probe() : ptr;
+extern fn td_bridge_fail_handle(handle: ptr) : void;
+extern fn td_test_set_ui_post_fn(fn_ptr: ptr) : void;
+extern fn td_rt_clear_ui_handler() : void;
+extern fn free(p: ptr) : void;
+extern fn memcpy(dst: ptr, src: ptr, n: i64) : ptr;
+extern fn memset(dst: ptr, c: i32, n: i64) : ptr;
+extern fn memcmp(a: ptr, b: ptr, n: i64) : i32;
+extern fn strlen(s: ptr) : i64;
+extern fn strcmp(a: ptr, b: ptr) : i32;
+extern fn dlsym(handle: ptr, name: ptr) : ptr;
+extern fn pthread_mutex_lock(mutex: ptr) : i32;
+extern fn pthread_mutex_unlock(mutex: ptr) : i32;
+
+// Event numbers (td_runtime.h TdActivityEvent, R4 owns the full set).
+const TD_EVENT_PERMISSION_RESULT: i32 = 2;
+const TD_EVENT_PAGE_FINISHED: i32 = 10;
+const TD_EVENT_PAGE_ERROR: i32 = 11;
+const TD_EVENT_PAGE_PROGRESS: i32 = 12;
+const TD_EVENT_JS_DIALOG: i32 = 13;
+const TD_EVENT_TTS_READY: i32 = 14;
+const TD_EVENT_TTS_START: i32 = 15;
+const TD_EVENT_TTS_DONE: i32 = 16;
+const TD_EVENT_TTS_ERROR: i32 = 17;
+const TD_EVENT_OVERLAY_TOUCH: i32 = 18;
+const TD_EVENT_TTS_STOPPED: i32 = 19;
+// JNI cache slots (td_jni_cache.h).
+const TD_JNI_CACHE_REQUEST_PERMISSIONS: i32 = 0;
+const TD_JNI_CACHE_CHECK_PERMISSION: i32 = 1;
+const TD_JNI_CACHE_SHOULD_SHOW_RATIONALE: i32 = 2;
+const TD_JNI_CACHE_REGISTER_RECEIVER: i32 = 3;
+const TD_JNI_CACHE_INTENT_GET_DATA: i32 = 5;
+const TD_JNI_CACHE_URI_TO_STRING: i32 = 6;
+const TD_JNI_CACHE_INTENT_FILTER_INIT: i32 = 7;
+const TD_JNI_CACHE_MOTION_EVENT_GET_ACTION: i32 = 8;
+const TD_JNI_CACHE_START_ACTIVITY_FOR_RESULT: i32 = 9;
+const TD_JNI_ABORT: i32 = 2;
+const TD_REQUEST_PERMISSION: i32 = 0;
+const TD_REQUEST_ACTIVITY_RESULT: i32 = 1;
+const TD_REQUEST_MAX: i32 = 16;
+const TD_RECEIVER_MAX_ACTIONS: i32 = 16;
+const TD_JS_INTERFACE_MAX: i32 = 16;
+const TD_RECEIVER_EXPORTED: i32 = 2;
+
+fn td_rt_at7(p: ptr, off: i64) : ptr { return ptr(i64(p) + off); }
+// No load_i32/store_i32 builtin: byte-wise little-endian (aarch64),
+// preserves neighbouring i32 fields / caller upper bytes exactly.
+fn td_rt_load_i32(p: ptr) : i32 {
+    let v: u64 = u64(load_u8(p));
+    v = v + u64(load_u8(td_rt_at7(p, 1))) * 256;
+    v = v + u64(load_u8(td_rt_at7(p, 2))) * 65536;
+    v = v + u64(load_u8(td_rt_at7(p, 3))) * 16777216;
+    return i32(v);
+}
+fn td_rt_store_i32(p: ptr, v: i32) : void {
+    let x: u64 = u64(i64(v));
+    store_u8(p, i32(x % 256));
+    store_u8(td_rt_at7(p, 1), i32((x / 256) % 256));
+    store_u8(td_rt_at7(p, 2), i32((x / 65536) % 256));
+    store_u8(td_rt_at7(p, 3), i32((x / 16777216) % 256));
+}
+
+// Log formatting helpers (C printf forms; 512-byte cap via R3 buf).
+fn td_rt_log_buf_i64(buf: ptr, pos: i32, v: i64) : i32 {
+    let tmp: u8[24] = 0;
+    let n: i32 = 0;
+    let neg: i32 = 0;
+    let x: u64 = u64(v);
+    if (v < 0) { neg = 1; x = u64(0 - v); }
+    if (x == 0) { store_u8(ptr(&tmp[0]), 48); n = 1; }
+    while (x > 0) {
+        store_u8(ptr(i64(&tmp[0]) + i64(n)), i32(48 + (x % 10)));
+        n = n + 1;
+        x = x / 10;
+    }
+    if (neg != 0) {
+        if (pos < 511) { store_u8(ptr(i64(buf) + i64(pos)), 45); pos = pos + 1; }
+    }
+    let i: i32 = n - 1;
+    while (i >= 0) {
+        if (pos < 511) {
+            store_u8(ptr(i64(buf) + i64(pos)), load_u8(ptr(i64(&tmp[0]) + i64(i))));
+            pos = pos + 1;
+        }
+        i = i - 1;
+    }
+    store_u8(ptr(i64(buf) + i64(pos)), 0);
+    return pos;
+}
+fn td_rt_log_buf_strn(buf: ptr, pos: i32, s: ptr, n: i64) : i32 {
+    // printf %.*s with (int)n precision; NULL prints "(null)" capped.
+    if (s == ptr(0)) { s = "(null)"; if (n > 6) { n = 6; } }
+    let i: i64 = 0;
+    while (i < n) {
+        let c: i32 = load_u8(ptr(i64(s) + i));
+        if (c == 0) { i = n; } else {
+            if (pos < 511) { store_u8(ptr(i64(buf) + i64(pos)), c); pos = pos + 1; }
+            i = i + 1;
+        }
+    }
+    store_u8(ptr(i64(buf) + i64(pos)), 0);
+    return pos;
+}
+fn td_rt_log_s(warn: i32, pre: ptr, s: ptr, post: ptr) : void {
+    let buf: u8[512] = 0; let pos: i32 = 0;
+    pos = td_log_buf_str(ptr(&buf[0]), pos, pre);
+    pos = td_log_buf_str(ptr(&buf[0]), pos, s);
+    pos = td_log_buf_str(ptr(&buf[0]), pos, post);
+    td_log_buf_flush(warn, ptr(&buf[0]));
+}
+fn td_rt_log_ss(warn: i32, pre: ptr, s1: ptr, mid: ptr, s2: ptr) : void {
+    let buf: u8[512] = 0; let pos: i32 = 0;
+    pos = td_log_buf_str(ptr(&buf[0]), pos, pre);
+    pos = td_log_buf_str(ptr(&buf[0]), pos, s1);
+    pos = td_log_buf_str(ptr(&buf[0]), pos, mid);
+    pos = td_log_buf_str(ptr(&buf[0]), pos, s2);
+    td_log_buf_flush(warn, ptr(&buf[0]));
+}
+fn td_rt_log_i(warn: i32, pre: ptr, v: i32, post: ptr) : void {
+    let buf: u8[512] = 0; let pos: i32 = 0;
+    pos = td_log_buf_str(ptr(&buf[0]), pos, pre);
+    pos = td_log_buf_int(ptr(&buf[0]), pos, v);
+    pos = td_log_buf_str(ptr(&buf[0]), pos, post);
+    td_log_buf_flush(warn, ptr(&buf[0]));
+}
+fn td_rt_log_si(warn: i32, pre: ptr, s: ptr, mid: ptr, v: i32) : void {
+    let buf: u8[512] = 0; let pos: i32 = 0;
+    pos = td_log_buf_str(ptr(&buf[0]), pos, pre);
+    pos = td_log_buf_str(ptr(&buf[0]), pos, s);
+    pos = td_log_buf_str(ptr(&buf[0]), pos, mid);
+    pos = td_log_buf_int(ptr(&buf[0]), pos, v);
+    td_log_buf_flush(warn, ptr(&buf[0]));
+}
+fn td_rt_log_is(warn: i32, pre: ptr, v: i32, mid: ptr, s: ptr) : void {
+    let buf: u8[512] = 0; let pos: i32 = 0;
+    pos = td_log_buf_str(ptr(&buf[0]), pos, pre);
+    pos = td_log_buf_int(ptr(&buf[0]), pos, v);
+    pos = td_log_buf_str(ptr(&buf[0]), pos, mid);
+    pos = td_log_buf_str(ptr(&buf[0]), pos, s);
+    td_log_buf_flush(warn, ptr(&buf[0]));
+}
+fn td_rt_td_len(s: ptr) : i64 {
+    // TdString len clamped at 0 (C: len < 0 ? 0 : len); s non-NULL.
+    let n: i64 = load_i64(td_rt_at7(s, 8));
+    if (n < 0) { return 0; }
+    return n;
+}
+fn td_rt_td_data(s: ptr) : ptr {
+    if (s == ptr(0)) { return ptr(0); }
+    return load_ptr(td_rt_at7(s, 16));
+}
+
+// ------------------------------------------------------------------
+// RegisterNatives tables (7 groups, 24 entries). Byte storage filled
+// by td_rt_fill_native_tables() at each registration entry (same
+// values every time; C has static const tables).
+// ------------------------------------------------------------------
+let g_td_carrier_natives_registered: i32 = 0;
+let g_td_js_methods_registered: i32 = 0;
+let g_td_k_activity_natives: u8[216] = 0;
+let g_td_k_broadcast_native: u8[24] = 0;
+let g_td_k_webview_client_natives: u8[72] = 0;
+let g_td_k_web_chrome_client_natives: u8[72] = 0;
+let g_td_k_tts_init_natives: u8[48] = 0;
+let g_td_k_tts_progress_natives: u8[120] = 0;
+let g_td_k_overlay_natives: u8[24] = 0;
+
+fn td_rt_native_set(table: ptr, i: i32, name: ptr, sig: ptr, fn_ptr: ptr) : void {
+    let e: ptr = td_rt_at7(table, i64(i) * 24);
+    store_i64(e, i64(name));
+    store_i64(td_rt_at7(e, 8), i64(sig));
+    store_i64(td_rt_at7(e, 16), i64(fn_ptr));
+}
+fn td_rt_fill_native_tables() : void {
+    let t: ptr = ptr(&g_td_k_activity_natives[0]);
+    td_rt_native_set(t, 0, "nativeOnPermissionResult", "(JI[Ljava/lang/String;[I)V", ptr(td_on_permission_result));
+    td_rt_native_set(t, 1, "nativeOnActivityResult", "(JIILandroid/content/Intent;)V", ptr(td_on_activity_result));
+    td_rt_native_set(t, 2, "nativeOnDestroy", "(Landroid/app/Activity;)V", td_rt_fn_td_activity_destroy());
+    td_rt_native_set(t, 3, "nativeOnTouchEvent", "(JLandroid/view/MotionEvent;)Z", td_rt_fn_td_on_touch_event());
+    td_rt_native_set(t, 4, "nativeOnKeyEvent", "(JLandroid/view/KeyEvent;)Z", td_rt_fn_td_on_key_event());
+    td_rt_native_set(t, 5, "nativeOnTaskEvent", "(JIJ)V", td_rt_fn_td_on_task_event());
+    td_rt_native_set(t, 6, "nativeOnUiResume", "()V", td_rt_fn_td_on_ui_resume());
+    td_rt_native_set(t, 7, "nativeOnDebugLog", "(Ljava/lang/String;)V", td_rt_fn_td_on_debug_log());
+    td_rt_native_set(t, 8, "nativeOnDebugDispatchProbe", "(Landroid/app/Activity;Landroid/view/MotionEvent;I)V", td_rt_fn_td_on_debug_dispatch_probe());
+    td_rt_native_set(ptr(&g_td_k_broadcast_native[0]), 0, "nativeOnBroadcast", "(JLjava/lang/String;Landroid/content/Intent;)V", ptr(td_on_broadcast));
+    t = ptr(&g_td_k_webview_client_natives[0]);
+    td_rt_native_set(t, 0, "nativeOnPageFinished", "(JLandroid/webkit/WebView;Ljava/lang/String;)V", ptr(td_on_page_finished));
+    td_rt_native_set(t, 1, "nativeOnReceivedError", "(JLandroid/webkit/WebView;ILjava/lang/String;Ljava/lang/String;)V", ptr(td_on_received_error));
+    td_rt_native_set(t, 2, "nativeShouldOverrideUrlLoading", "(JLandroid/webkit/WebView;Ljava/lang/String;)Z", ptr(td_on_should_override_url_loading));
+    t = ptr(&g_td_k_web_chrome_client_natives[0]);
+    td_rt_native_set(t, 0, "nativeOnProgressChanged", "(JLandroid/webkit/WebView;I)V", ptr(td_on_progress_changed));
+    td_rt_native_set(t, 1, "nativeOnJsAlert", "(JLandroid/webkit/WebView;Ljava/lang/String;Ljava/lang/String;Landroid/webkit/JsResult;)Z", ptr(td_on_js_alert));
+    td_rt_native_set(t, 2, "nativeOnJsConfirm", "(JLandroid/webkit/WebView;Ljava/lang/String;Ljava/lang/String;Landroid/webkit/JsResult;)Z", ptr(td_on_js_confirm));
+    t = ptr(&g_td_k_tts_init_natives[0]);
+    td_rt_native_set(t, 0, "nativeOnTtsInit", "(JI)V", ptr(td_on_tts_init));
+    td_rt_native_set(t, 1, "nativeOnTaskEvent", "(JIJ)V", td_rt_fn_td_on_task_event());
+    t = ptr(&g_td_k_tts_progress_natives[0]);
+    td_rt_native_set(t, 0, "nativeOnTtsStart", "(JLjava/lang/String;)V", ptr(td_on_tts_start));
+    td_rt_native_set(t, 1, "nativeOnTtsDone", "(JLjava/lang/String;)V", ptr(td_on_tts_done));
+    td_rt_native_set(t, 2, "nativeOnTtsError", "(JLjava/lang/String;)V", ptr(td_on_tts_error));
+    td_rt_native_set(t, 3, "nativeOnTtsStop", "(JLjava/lang/String;Z)V", ptr(td_on_tts_stop));
+    td_rt_native_set(t, 4, "nativeOnTaskEvent", "(JIJ)V", td_rt_fn_td_on_task_event());
+    td_rt_native_set(ptr(&g_td_k_overlay_natives[0]), 0, "nativeOnOverlayTouch", "(JLandroid/view/View;Landroid/view/MotionEvent;)Z", ptr(td_on_overlay_touch));
+}
+
+// Probe-then-register one entry (D-INT-45/46 shared shape).
+fn td_rt_register_one(env: ptr, cls: ptr, m: ptr) : i32 {
+    let name: ptr = load_ptr(m);
+    let sig: ptr = load_ptr(td_rt_at7(m, 8));
+    let mid: ptr = td_jni_get_static_method_id(env, cls, name, sig);
+    if (mid == ptr(0)) {
+        td_jni_describe_exception(env);
+        td_set_last_jni_error(0);
+        td_rt_log_s(0, "register natives: ", name, " not declared, skipped");
+        return 0;
+    }
+    if (td_jni_register_natives(env, cls, m, 1) == 0) {
+        td_rt_log_ss(0, "registered native ", name, " ", sig);
+        return 1;
+    }
+    td_jni_describe_exception(env);
+    td_rt_log_s(1, "register natives failed: ", name, "");
+    return 0;
+}
+fn td_register_template_natives(env: ptr, activity_class: ptr, suffix: ptr, methods: ptr, count: i64) : void {
+    let cls: ptr = td_carrier_class_by_suffix(env, activity_class, suffix, 1);
+    if (cls == ptr(0)) {
+        td_rt_log_s(0, "register natives: no ", td_rt_at7(suffix, 1), " class, skipped");
+        return;
+    }
+    let i: i64 = 0;
+    while (i < count) {
+        td_rt_register_one(env, cls, td_rt_at7(methods, i * 24));
+        i = i + 1;
+    }
+    td_jni_delete_local_ref(env, cls);
+}
+fn td_register_carrier_natives() : void {
+    if (g_td_carrier_natives_registered != 0) { return; }
+    let env: ptr = td_jni_env();
+    if (env == ptr(0)) { td_log(1, "register natives: no JNIEnv"); return; }
+    let activity: ptr = td_activity_jobject();
+    if (activity == ptr(0)) { td_log(1, "register natives: no activity"); return; }
+    let activity_class: ptr = td_jni_get_object_class(env, activity);
+    if (td_jni_failed(env, activity_class, "GetObjectClass (activity)") != 0) { return; }
+    td_rt_fill_native_tables();
+    let i: i32 = 0;
+    while (i < 9) {
+        td_rt_register_one(env, activity_class, td_rt_at7(ptr(&g_td_k_activity_natives[0]), i64(i) * 24));
+        i = i + 1;
+    }
+    let recv_class: ptr = td_carrier_receiver_class(env, activity_class, 1);
+    if (recv_class == ptr(0)) {
+        td_log(0, "register natives: no receiver class, skipped");
+    } else {
+        td_rt_register_one(env, recv_class, ptr(&g_td_k_broadcast_native[0]));
+        td_jni_delete_local_ref(env, recv_class);
+    }
+    td_register_template_natives(env, activity_class, ".TieDirectWebViewClient", ptr(&g_td_k_webview_client_natives[0]), 3);
+    td_register_template_natives(env, activity_class, ".TieDirectWebChromeClient", ptr(&g_td_k_web_chrome_client_natives[0]), 3);
+    td_register_template_natives(env, activity_class, ".TieDirectTtsInitListener", ptr(&g_td_k_tts_init_natives[0]), 2);
+    td_register_template_natives(env, activity_class, ".TieDirectTtsProgressListener", ptr(&g_td_k_tts_progress_natives[0]), 5);
+    td_register_template_natives(env, activity_class, ".TieDirectOverlayListener", ptr(&g_td_k_overlay_natives[0]), 1);
+    td_jni_delete_local_ref(env, activity_class);
+    g_td_carrier_natives_registered = 1;
+}
+fn td_register_natives_for_class(dotted_name: ptr, methods: ptr, count: i32) : i32 {
+    if (dotted_name == ptr(0)) { return -1; }
+    if (methods == ptr(0)) { return -1; }
+    if (count <= 0) { return -1; }
+    let env: ptr = td_jni_env();
+    if (env == ptr(0)) { td_log(1, "register natives for class: no JNIEnv"); return -1; }
+    let cls: ptr = td_jni_load_app_class(dotted_name);
+    if (cls == ptr(0)) {
+        td_rt_log_s(1, "register natives for class: cannot load ", dotted_name, "");
+        return -1;
+    }
+    let registered: i32 = 0;
+    let i: i32 = 0;
+    while (i < count) {
+        registered = registered + td_rt_register_one(env, cls, td_rt_at7(methods, i64(i) * 24));
+        i = i + 1;
+    }
+    td_jni_delete_local_ref(env, cls);
+    return registered;
+}
+
+// Carrier class by suffix swap (C 4909-5016; shared by template
+// registration, receiver creation, JS wrap).
+fn td_carrier_class_by_suffix(env: ptr, activity_class: ptr, suffix: ptr, quiet_missing: i32) : ptr {
+    let class_class: ptr = td_jni_get_object_class(env, activity_class);
+    if (td_jni_failed(env, class_class, "GetObjectClass (java/lang/Class)") != 0) { return ptr(0); }
+    let get_name: ptr = td_jni_get_method_id(env, class_class, "getName", "()Ljava/lang/String;");
+    if (td_jni_failed(env, get_name, "GetMethodID Class.getName") != 0) { return ptr(0); }
+    let name_jstr: ptr = td_jni_call_object_method(env, activity_class, get_name);
+    if (td_jni_failed(env, name_jstr, "Class.getName call") != 0) { return ptr(0); }
+    let name_len: i64 = 0;
+    let name: ptr = td_jni_copy_string(env, name_jstr, ptr(&name_len));
+    td_jni_delete_local_ref(env, name_jstr);
+    if (name == ptr(0)) { td_log(1, "carrier class: activity class name unreadable"); return ptr(0); }
+    let nlen: i64 = strlen(name);
+    let alen: i64 = strlen(".TieDirectActivity");
+    let slen: i64 = strlen(suffix);
+    let suffix_ok: i32 = 0;
+    if (nlen > alen) {
+        if (strcmp(td_rt_at7(name, nlen - alen), ".TieDirectActivity") == 0) { suffix_ok = 1; }
+    }
+    if (suffix_ok == 0) {
+        let buf: u8[512] = 0; let pos: i32 = 0;
+        pos = td_log_buf_str(ptr(&buf[0]), pos, "carrier class ");
+        pos = td_log_buf_str(ptr(&buf[0]), pos, suffix);
+        pos = td_log_buf_str(ptr(&buf[0]), pos, ": activity is not a TieDirect carrier (");
+        pos = td_log_buf_str(ptr(&buf[0]), pos, name);
+        pos = td_log_buf_str(ptr(&buf[0]), pos, ")");
+        td_log_buf_flush(1, ptr(&buf[0]));
+        free(name);
+        return ptr(0);
+    }
+    let new_len: i64 = nlen - alen + slen;
+    let carrier_name: ptr = td_alloc(new_len + 1);
+    if (carrier_name == ptr(0)) { td_panic_alloc(0, 0); }
+    memcpy(carrier_name, name, nlen - alen);
+    memcpy(td_rt_at7(carrier_name, nlen - alen), suffix, slen + 1);
+    free(name);
+    let get_loader: ptr = td_jni_get_method_id(env, class_class, "getClassLoader", "()Ljava/lang/ClassLoader;");
+    if (td_jni_failed(env, get_loader, "GetMethodID Class.getClassLoader") != 0) { free(carrier_name); return ptr(0); }
+    let loader: ptr = td_jni_call_object_method(env, activity_class, get_loader);
+    if (td_jni_failed(env, loader, "Class.getClassLoader call") != 0) { free(carrier_name); return ptr(0); }
+    let loader_class: ptr = td_jni_get_object_class(env, loader);
+    if (td_jni_failed(env, loader_class, "GetObjectClass (java/lang/ClassLoader)") != 0) { free(carrier_name); return ptr(0); }
+    let load_class: ptr = td_jni_get_method_id(env, loader_class, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+    if (td_jni_failed(env, load_class, "GetMethodID ClassLoader.loadClass") != 0) { free(carrier_name); return ptr(0); }
+    let carrier_name_jstr: ptr = td_jni_new_string_utf(env, carrier_name);
+    if (td_jni_failed(env, carrier_name_jstr, "NewStringUTF (carrier class name)") != 0) { free(carrier_name); return ptr(0); }
+    let carrier_class: ptr = td_jni_call_object_method1(env, loader, load_class, carrier_name_jstr);
+    td_jni_delete_local_ref(env, carrier_name_jstr);
+    if (carrier_class == ptr(0)) {
+        if (quiet_missing != 0) { td_jni_clear_exception(env); }
+        else { td_jni_failed(env, ptr(0), "ClassLoader.loadClass"); }
+        free(carrier_name);
+        return ptr(0);
+    }
+    if (td_jni_check_exception(env) != 0) { free(carrier_name); return ptr(0); }
+    free(carrier_name);
+    return carrier_class;
+}
+fn td_carrier_receiver_class(env: ptr, activity_class: ptr, quiet_missing: i32) : ptr {
+    return td_carrier_class_by_suffix(env, activity_class, ".TieDirectReceiver", quiet_missing);
+}
+
+// ------------------------------------------------------------------
+// Pending-callback tables. Request entry 32B: in_use+0 kind+4 code+8
+// handle+16 event_no+24 (C TdRequestEntry with padding). Receiver
+// entry 32B: in_use+0 handle+8 event_no+16 action+24.
+// ------------------------------------------------------------------
+let g_td_requests: u8[512] = 0;
+let g_td_receivers: u8[512] = 0;
+let g_td_receiver_obj: ptr = ptr(0);
+let g_td_receiver_owner: ptr = ptr(0);
+let g_td_receiver_filter_obj: ptr = ptr(0);
+
+fn td_rt_request_entry(i: i32) : ptr { return td_rt_at7(ptr(&g_td_requests[0]), i64(i) * 32); }
+fn td_rt_receiver_entry(i: i32) : ptr { return td_rt_at7(ptr(&g_td_receivers[0]), i64(i) * 32); }
+
+fn td_request_register(kind: i32, code: i32, handle: ptr, event_no: i32) : i32 {
+    if (handle == ptr(0)) { return 0; }
+    let i: i32 = 0;
+    while (i < TD_REQUEST_MAX) {
+        let e: ptr = td_rt_request_entry(i);
+        if (td_rt_load_i32(e) != 0) {
+            if (td_rt_load_i32(td_rt_at7(e, 4)) == kind) {
+                if (td_rt_load_i32(td_rt_at7(e, 8)) == code) {
+                    store_i64(td_rt_at7(e, 16), i64(handle));
+                    td_rt_store_i32(td_rt_at7(e, 24), event_no);
+                    return 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < TD_REQUEST_MAX) {
+        let e: ptr = td_rt_request_entry(i);
+        if (td_rt_load_i32(e) == 0) {
+            td_rt_store_i32(e, 1);
+            td_rt_store_i32(td_rt_at7(e, 4), kind);
+            td_rt_store_i32(td_rt_at7(e, 8), code);
+            store_i64(td_rt_at7(e, 16), i64(handle));
+            td_rt_store_i32(td_rt_at7(e, 24), event_no);
+            return 1;
+        }
+        i = i + 1;
+    }
+    let buf: u8[512] = 0; let pos: i32 = 0;
+    pos = td_log_buf_str(ptr(&buf[0]), pos, "request table full (kind=");
+    pos = td_log_buf_int(ptr(&buf[0]), pos, kind);
+    pos = td_log_buf_str(ptr(&buf[0]), pos, " code=");
+    pos = td_log_buf_int(ptr(&buf[0]), pos, code);
+    pos = td_log_buf_str(ptr(&buf[0]), pos, ")");
+    td_log_buf_flush(1, ptr(&buf[0]));
+    return 0;
+}
+fn td_request_lookup(kind: i32, code: i32, handle_out: ptr, event_no_out: ptr) : i32 {
+    let i: i32 = 0;
+    while (i < TD_REQUEST_MAX) {
+        let e: ptr = td_rt_request_entry(i);
+        if (td_rt_load_i32(e) != 0) {
+            if (td_rt_load_i32(td_rt_at7(e, 4)) == kind) {
+                if (td_rt_load_i32(td_rt_at7(e, 8)) == code) {
+                    if (handle_out != ptr(0)) { store_i64(handle_out, load_i64(td_rt_at7(e, 16))); }
+                    if (event_no_out != ptr(0)) { td_rt_store_i32(event_no_out, td_rt_load_i32(td_rt_at7(e, 24))); }
+                    return 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+fn td_request_remove(kind: i32, code: i32) : void {
+    let i: i32 = 0;
+    while (i < TD_REQUEST_MAX) {
+        let e: ptr = td_rt_request_entry(i);
+        if (td_rt_load_i32(e) != 0) {
+            if (td_rt_load_i32(td_rt_at7(e, 4)) == kind) {
+                if (td_rt_load_i32(td_rt_at7(e, 8)) == code) {
+                    td_rt_store_i32(e, 0);
+                    store_i64(td_rt_at7(e, 16), 0);
+                    return;
+                }
+            }
+        }
+        i = i + 1;
+    }
+}
+fn td_receiver_register(handle: ptr, event_no: i32, action: ptr) : i32 {
+    if (handle == ptr(0)) { return 0; }
+    let key: ptr = action;
+    if (key == ptr(0)) { key = ""; }
+    let i: i32 = 0;
+    while (i < TD_RECEIVER_MAX_ACTIONS) {
+        let e: ptr = td_rt_receiver_entry(i);
+        if (td_rt_load_i32(e) != 0) {
+            let a: ptr = load_ptr(td_rt_at7(e, 24));
+            if (a != ptr(0)) {
+                if (strcmp(a, key) == 0) {
+                    td_rt_log_s(1, "broadcast receiver already registered for action ", key, "");
+                    return 0;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < TD_RECEIVER_MAX_ACTIONS) {
+        let e: ptr = td_rt_receiver_entry(i);
+        if (td_rt_load_i32(e) == 0) {
+            let nbytes: i64 = strlen(key);
+            let copy: ptr = td_alloc(nbytes + 1);
+            if (copy == ptr(0)) { td_panic_alloc(0, 0); }
+            memcpy(copy, key, nbytes + 1);
+            td_rt_store_i32(e, 1);
+            store_i64(td_rt_at7(e, 8), i64(handle));
+            td_rt_store_i32(td_rt_at7(e, 16), event_no);
+            store_i64(td_rt_at7(e, 24), i64(copy));
+            return 1;
+        }
+        i = i + 1;
+    }
+    td_rt_log_i(1, "broadcast receiver action table full (", TD_RECEIVER_MAX_ACTIONS, ")");
+    return 0;
+}
+fn td_receiver_lookup(action: ptr, handle_out: ptr, event_no_out: ptr) : i32 {
+    let key: ptr = action;
+    if (key == ptr(0)) { key = ""; }
+    let i: i32 = 0;
+    while (i < TD_RECEIVER_MAX_ACTIONS) {
+        let e: ptr = td_rt_receiver_entry(i);
+        if (td_rt_load_i32(e) != 0) {
+            let a: ptr = load_ptr(td_rt_at7(e, 24));
+            let hit: i32 = 0;
+            if (a == ptr(0)) { hit = 1; }
+            if (a != ptr(0)) { if (strcmp(a, key) == 0) { hit = 1; } }
+            if (hit != 0) {
+                if (handle_out != ptr(0)) { store_i64(handle_out, load_i64(td_rt_at7(e, 8))); }
+                if (event_no_out != ptr(0)) { td_rt_store_i32(event_no_out, td_rt_load_i32(td_rt_at7(e, 16))); }
+                return 1;
+            }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+fn td_receiver_action_count() : i32 {
+    let n: i32 = 0;
+    let i: i32 = 0;
+    while (i < TD_RECEIVER_MAX_ACTIONS) {
+        if (td_rt_load_i32(td_rt_receiver_entry(i)) != 0) { n = n + 1; }
+        i = i + 1;
+    }
+    return n;
+}
+fn td_receiver_remove_action(action: ptr) : i32 {
+    let key: ptr = action;
+    if (key == ptr(0)) { key = ""; }
+    let i: i32 = 0;
+    while (i < TD_RECEIVER_MAX_ACTIONS) {
+        let e: ptr = td_rt_receiver_entry(i);
+        if (td_rt_load_i32(e) != 0) {
+            let a: ptr = load_ptr(td_rt_at7(e, 24));
+            let hit: i32 = 0;
+            if (a == ptr(0)) { hit = 1; }
+            if (a != ptr(0)) { if (strcmp(a, key) == 0) { hit = 1; } }
+            if (hit != 0) {
+                td_rt_store_i32(e, 0);
+                store_i64(td_rt_at7(e, 8), 0);
+                if (a != ptr(0)) { free(a); store_i64(td_rt_at7(e, 24), 0); }
+                return 1;
+            }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+fn td_receiver_clear_state() : void {
+    let i: i32 = 0;
+    while (i < TD_RECEIVER_MAX_ACTIONS) {
+        let e: ptr = td_rt_receiver_entry(i);
+        td_rt_store_i32(e, 0);
+        store_i64(td_rt_at7(e, 8), 0);
+        td_rt_store_i32(td_rt_at7(e, 16), 0);
+        let a: ptr = load_ptr(td_rt_at7(e, 24));
+        if (a != ptr(0)) { free(a); store_i64(td_rt_at7(e, 24), 0); }
+        i = i + 1;
+    }
+    g_td_receiver_obj = ptr(0);
+    g_td_receiver_filter_obj = ptr(0);
+    g_td_receiver_owner = ptr(0);
+}
+fn td_test_reset_receiver() : void { td_receiver_clear_state(); }
+
+// Forwarder helpers.
+fn td_make_pack(count: i64) : ptr {
+    let pack: ptr = td_array_new(8, count);
+    if (pack == ptr(0)) { td_panic_alloc(0, 0); }
+    return pack;
+}
+fn td_rt_pack_set(pack: ptr, i: i64, v: i64) : void {
+    store_i64(td_rt_at7(pack, 16 + i * 8), v);
+}
+fn td_text_from_jstr(env: ptr, jstr: ptr) : ptr {
+    if (jstr == ptr(0)) { return ptr(0); }
+    let nbytes: i64 = 0;
+    let bytes: ptr = td_jni_copy_string(env, jstr, ptr(&nbytes));
+    if (bytes == ptr(0)) { return ptr(0); }
+    let text: ptr = td_string_from_cstr(bytes, nbytes);
+    free(bytes);
+    return text;
+}
+fn td_rt_text_data_or_empty(text: ptr) : ptr {
+    // C: text != NULL ? text->data : "" (data may itself be NULL,
+    // printf then prints "(null)" -- td_log_buf_str does the same).
+    if (text == ptr(0)) { return ""; }
+    return td_rt_td_data(text);
+}
+fn td_forwarder_handle(handle: i64) : ptr {
+    if (handle != 0) { return ptr(handle); }
+    return td_activity_handle();
+}
+fn td_webview_url(env: ptr, webview: ptr) : ptr {
+    if (webview == ptr(0)) { return ptr(0); }
+    let cls: ptr = td_jni_get_object_class(env, webview);
+    if (td_jni_failed(env, cls, "GetObjectClass (WebView)") != 0) { return ptr(0); }
+    let mid: ptr = td_jni_get_method_id(env, cls, "getUrl", "()Ljava/lang/String;");
+    if (td_jni_failed(env, mid, "GetMethodID WebView.getUrl") != 0) {
+        td_jni_delete_local_ref(env, cls);
+        return ptr(0);
+    }
+    let url: ptr = td_jni_call_object_method(env, webview, mid);
+    let text: ptr = ptr(0);
+    if (td_jni_check_exception(env) == 0) {
+        if (url != ptr(0)) {
+            text = td_text_from_jstr(env, url);
+            td_jni_delete_local_ref(env, url);
+        }
+    }
+    td_jni_delete_local_ref(env, cls);
+    return text;
+}
+
+fn td_on_permission_result(env: ptr, clazz: ptr, handle: i64, request_code: i32, permissions: ptr, grant_results: ptr) : void {
+    if (env == ptr(0)) { return; }
+    let fire_handle: ptr = ptr(0);
+    let event_no: i32 = 0;
+    if (td_request_lookup(TD_REQUEST_PERMISSION, request_code, ptr(&fire_handle), ptr(&event_no)) == 0) {
+        td_rt_log_i(1, "permission result: unknown request code ", request_code, "");
+        return;
+    }
+    td_request_remove(TD_REQUEST_PERMISSION, request_code);
+    let perm_jstr: ptr = ptr(0);
+    let perm: ptr = ptr(0);
+    let perm_len: i64 = 0;
+    if (permissions != ptr(0)) {
+        if (td_jni_get_array_length(env, permissions) >= 1) {
+            perm_jstr = td_jni_get_object_array_element(env, permissions, 0);
+            if (perm_jstr != ptr(0)) {
+                perm = td_jni_copy_string(env, perm_jstr, ptr(&perm_len));
+            }
+        }
+    }
+    if (td_jni_check_exception(env) != 0) { perm = ptr(0); perm_len = 0; }
+    let granted: i32 = 0;
+    if (grant_results != ptr(0)) {
+        if (td_jni_get_array_length(env, grant_results) >= 1) {
+            let elems: ptr = td_jni_get_int_array_elements(env, grant_results);
+            if (elems != ptr(0)) {
+                if (td_rt_load_i32(elems) == 0) { granted = 1; }
+                td_jni_release_int_array_elements(env, grant_results, elems, TD_JNI_ABORT);
+            }
+        }
+    }
+    if (td_jni_check_exception(env) != 0) { granted = 0; }
+    let permanent: i32 = 0;
+    if (granted == 0) {
+        if (perm_jstr != ptr(0)) {
+            let mid: ptr = td_jni_cached_method(TD_JNI_CACHE_SHOULD_SHOW_RATIONALE);
+            let activity: ptr = td_activity_jobject();
+            if (mid != ptr(0)) {
+                if (activity != ptr(0)) {
+                    let show: u8 = td_jni_call_boolean_method(env, activity, mid, perm_jstr);
+                    if (td_jni_check_exception(env) == 0) {
+                        if (show == 0) { permanent = 1; }
+                    }
+                }
+            }
+        }
+    }
+    let perm_src: ptr = perm;
+    if (perm_src == ptr(0)) { perm_src = ""; }
+    let perm_text: ptr = td_string_from_cstr(perm_src, perm_len);
+    let pack: ptr = td_make_pack(3);
+    td_rt_pack_set(pack, 0, i64(perm_text));
+    td_rt_pack_set(pack, 1, i64(granted));
+    td_rt_pack_set(pack, 2, i64(permanent));
+    let gtxt: ptr = "假";
+    if (granted != 0) { gtxt = "真"; }
+    let ptxt: ptr = "假";
+    if (permanent != 0) { ptxt = "真"; }
+    let buf: u8[512] = 0; let pos: i32 = 0;
+    pos = td_log_buf_str(ptr(&buf[0]), pos, "permission result ");
+    pos = td_log_buf_str(ptr(&buf[0]), pos, perm_src);
+    pos = td_log_buf_str(ptr(&buf[0]), pos, " granted=");
+    pos = td_log_buf_str(ptr(&buf[0]), pos, gtxt);
+    pos = td_log_buf_str(ptr(&buf[0]), pos, " permanent=");
+    pos = td_log_buf_str(ptr(&buf[0]), pos, ptxt);
+    td_log_buf_flush(0, ptr(&buf[0]));
+    td_event_fire(fire_handle, event_no, pack);
+    td_task_dispatch_permission_result(request_code, granted, permanent);
+    if (perm != ptr(0)) { free(perm); }
+    if (perm_jstr != ptr(0)) { td_jni_delete_local_ref(env, perm_jstr); }
+}
+fn td_on_activity_result(env: ptr, clazz: ptr, handle: i64, request_code: i32, result_code: i32, data: ptr) : void {
+    if (env == ptr(0)) { return; }
+    let fire_handle: ptr = ptr(0);
+    let event_no: i32 = 0;
+    if (td_request_lookup(TD_REQUEST_ACTIVITY_RESULT, request_code, ptr(&fire_handle), ptr(&event_no)) == 0) {
+        td_rt_log_i(1, "activity result: unknown request code ", request_code, "");
+        return;
+    }
+    td_request_remove(TD_REQUEST_ACTIVITY_RESULT, request_code);
+    let data_text: ptr = ptr(0);
+    if (data != ptr(0)) {
+        let get_data: ptr = td_jni_cached_method(TD_JNI_CACHE_INTENT_GET_DATA);
+        let uri: ptr = ptr(0);
+        if (get_data != ptr(0)) { uri = td_jni_call_object_method(env, data, get_data); }
+        if (td_jni_check_exception(env) == 0) {
+            if (uri != ptr(0)) {
+                let to_string: ptr = td_jni_cached_method(TD_JNI_CACHE_URI_TO_STRING);
+                let str: ptr = ptr(0);
+                if (to_string != ptr(0)) { str = td_jni_call_object_method(env, uri, to_string); }
+                if (td_jni_check_exception(env) == 0) {
+                    if (str != ptr(0)) {
+                        let nbytes: i64 = 0;
+                        let bytes: ptr = td_jni_copy_string(env, str, ptr(&nbytes));
+                        if (bytes != ptr(0)) {
+                            data_text = td_string_from_cstr(bytes, nbytes);
+                            free(bytes);
+                        }
+                        td_jni_delete_local_ref(env, str);
+                    }
+                }
+                td_jni_delete_local_ref(env, uri);
+            }
+        }
+    }
+    let pack: ptr = td_make_pack(4);
+    td_rt_pack_set(pack, 0, i64(request_code));
+    td_rt_pack_set(pack, 1, i64(result_code));
+    td_rt_pack_set(pack, 2, i64(data_text));
+    td_rt_pack_set(pack, 3, i64(data));
+    let buf: u8[512] = 0; let pos: i32 = 0;
+    pos = td_log_buf_str(ptr(&buf[0]), pos, "activity result code=");
+    pos = td_log_buf_int(ptr(&buf[0]), pos, request_code);
+    pos = td_log_buf_str(ptr(&buf[0]), pos, " result=");
+    pos = td_log_buf_int(ptr(&buf[0]), pos, result_code);
+    pos = td_log_buf_str(ptr(&buf[0]), pos, " data=");
+    pos = td_log_buf_str(ptr(&buf[0]), pos, td_rt_text_data_or_empty(data_text));
+    td_log_buf_flush(0, ptr(&buf[0]));
+    td_event_fire(fire_handle, event_no, pack);
+}
+fn td_on_broadcast(env: ptr, clazz: ptr, handle: i64, action: ptr, intent: ptr) : void {
+    if (env == ptr(0)) { return; }
+    let action_text: ptr = ptr(0);
+    if (action != ptr(0)) {
+        let nbytes: i64 = 0;
+        let bytes: ptr = td_jni_copy_string(env, action, ptr(&nbytes));
+        if (bytes != ptr(0)) {
+            action_text = td_string_from_cstr(bytes, nbytes);
+            free(bytes);
+        }
+    }
+    td_jni_check_exception(env);
+    let fire_handle: ptr = ptr(0);
+    let event_no: i32 = 0;
+    if (td_receiver_lookup(td_rt_td_data(action_text), ptr(&fire_handle), ptr(&event_no)) == 0) {
+        td_rt_log_s(1, "broadcast received with no receiver for action ", td_rt_text_data_or_empty(action_text), "");
+        return;
+    }
+    let current: ptr = td_activity_handle();
+    if (current != ptr(0)) { fire_handle = current; }
+    let pack: ptr = td_make_pack(2);
+    td_rt_pack_set(pack, 0, i64(action_text));
+    td_rt_pack_set(pack, 1, i64(intent));
+    td_rt_log_s(0, "broadcast received ", td_rt_text_data_or_empty(action_text), "");
+    td_event_fire(fire_handle, event_no, pack);
+}
+
+// WebView / JS-dialog / TTS / overlay forwarders.
+fn td_on_page_finished(env: ptr, clazz: ptr, handle: i64, webview: ptr, url: ptr) : void {
+    if (env == ptr(0)) { return; }
+    let url_text: ptr = td_text_from_jstr(env, url);
+    td_jni_check_exception(env);
+    let pack: ptr = td_make_pack(1);
+    td_rt_pack_set(pack, 0, i64(url_text));
+    td_rt_log_s(0, "webview page finished ", td_rt_text_data_or_empty(url_text), "");
+    td_event_fire(td_forwarder_handle(handle), TD_EVENT_PAGE_FINISHED, pack);
+}
+fn td_on_received_error(env: ptr, clazz: ptr, handle: i64, webview: ptr, error_code: i32, description: ptr, failing_url: ptr) : void {
+    if (env == ptr(0)) { return; }
+    let url_text: ptr = td_text_from_jstr(env, failing_url);
+    let desc_text: ptr = td_text_from_jstr(env, description);
+    td_jni_check_exception(env);
+    let pack: ptr = td_make_pack(3);
+    td_rt_pack_set(pack, 0, i64(url_text));
+    td_rt_pack_set(pack, 1, i64(error_code));
+    td_rt_pack_set(pack, 2, i64(desc_text));
+    td_rt_log_is(0, "webview received error ", error_code, " ", td_rt_text_data_or_empty(url_text));
+    td_event_fire(td_forwarder_handle(handle), TD_EVENT_PAGE_ERROR, pack);
+}
+fn td_on_should_override_url_loading(env: ptr, clazz: ptr, handle: i64, webview: ptr, url: ptr) : u8 {
+    if (env == ptr(0)) { return 0; }
+    td_log(0, "webview should override url loading: false (no event)");
+    return 0;
+}
+fn td_on_progress_changed(env: ptr, clazz: ptr, handle: i64, webview: ptr, progress: i32) : void {
+    if (env == ptr(0)) { return; }
+    let url_text: ptr = td_webview_url(env, webview);
+    td_jni_check_exception(env);
+    let pack: ptr = td_make_pack(2);
+    td_rt_pack_set(pack, 0, i64(url_text));
+    td_rt_pack_set(pack, 1, i64(progress));
+    td_rt_log_is(0, "webview progress ", progress, " ", td_rt_text_data_or_empty(url_text));
+    td_event_fire(td_forwarder_handle(handle), TD_EVENT_PAGE_PROGRESS, pack);
+}
+fn td_js_result_confirm(env: ptr, result: ptr) : void {
+    if (result == ptr(0)) { return; }
+    let cls: ptr = td_jni_get_object_class(env, result);
+    if (td_jni_failed(env, cls, "GetObjectClass (JsResult)") != 0) { return; }
+    let mid: ptr = td_jni_get_method_id(env, cls, "confirm", "()V");
+    if (td_jni_failed(env, mid, "GetMethodID JsResult.confirm") != 0) {
+        td_jni_delete_local_ref(env, cls);
+        return;
+    }
+    td_jni_call_void_method0(env, result, mid);
+    td_jni_check_exception_logged(env, "JsResult.confirm");
+    td_jni_delete_local_ref(env, cls);
+}
+fn td_rt_js_dialog(env: ptr, handle: i64, url: ptr, message: ptr, result: ptr, kind: ptr) : u8 {
+    let url_text: ptr = td_text_from_jstr(env, url);
+    let msg_text: ptr = td_text_from_jstr(env, message);
+    td_jni_check_exception(env);
+    let pack: ptr = td_make_pack(2);
+    td_rt_pack_set(pack, 0, i64(url_text));
+    td_rt_pack_set(pack, 1, i64(msg_text));
+    td_rt_log_ss(0, "webview js ", kind, " ", td_rt_text_data_or_empty(msg_text));
+    let answer: i64 = td_event_fire(td_forwarder_handle(handle), TD_EVENT_JS_DIALOG, pack);
+    if (answer != 0) { td_js_result_confirm(env, result); return 1; }
+    return 0;
+}
+fn td_on_js_alert(env: ptr, clazz: ptr, handle: i64, webview: ptr, url: ptr, message: ptr, result: ptr) : u8 {
+    if (env == ptr(0)) { return 0; }
+    return td_rt_js_dialog(env, handle, url, message, result, "alert");
+}
+fn td_on_js_confirm(env: ptr, clazz: ptr, handle: i64, webview: ptr, url: ptr, message: ptr, result: ptr) : u8 {
+    if (env == ptr(0)) { return 0; }
+    return td_rt_js_dialog(env, handle, url, message, result, "confirm");
+}
+
+// TTS ready state + utterance seq (lock: 64B zero storage covers
+// bionic 40B / glibc-aarch64 48B pthread_mutex_t, PTHREAD_MUTEX_
+// INITIALIZER is all-zero on both; cf. R2 log mutex).
+let g_td_tts_init_status: i32 = 0;
+let g_td_tts_init_seen: i32 = 0;
+let g_td_tts_ready: i32 = 0;
+let g_td_tts_seq: i64 = 1152921504606846976;
+let g_td_tts_lock: u8[64] = 0;
+
+fn td_tts_task_seq_from_id(id: ptr) : i64 {
+    if (id == ptr(0)) { return 0; }
+    let data: ptr = td_rt_td_data(id);
+    if (data == ptr(0)) { return 0; }
+    let nbytes: i64 = td_rt_td_len(id);
+    if (nbytes <= 7) { return 0; }
+    if (memcmp(data, "td-tts-", 7) != 0) { return 0; }
+    let seq: i64 = 0;
+    let i: i64 = 7;
+    while (i < nbytes) {
+        let c: i32 = load_u8(td_rt_at7(data, i));
+        if (c < 48) { return 0; }
+        if (c > 57) { return 0; }
+        seq = seq * 10 + i64(c - 48);
+        if (seq <= 0) { return 0; }
+        i = i + 1;
+    }
+    return seq;
+}
+fn td_on_tts_init(env: ptr, clazz: ptr, handle: i64, status: i32) : void {
+    if (env == ptr(0)) { return; }
+    g_td_tts_init_status = status;
+    g_td_tts_init_seen = 1;
+    g_td_tts_ready = 0;
+    if (status == 0) { g_td_tts_ready = 1; }
+    let pack: ptr = td_make_pack(1);
+    td_rt_pack_set(pack, 0, i64(status));
+    td_rt_log_i(0, "tts init status ", status, "");
+    td_event_fire(td_forwarder_handle(handle), TD_EVENT_TTS_READY, pack);
+}
+fn td_rt_tts_id_event(env: ptr, handle: i64, utterance_id: ptr, event_no: i32, kind: ptr) : ptr {
+    let id_text: ptr = td_text_from_jstr(env, utterance_id);
+    td_jni_check_exception(env);
+    let pack: ptr = td_make_pack(1);
+    td_rt_pack_set(pack, 0, i64(id_text));
+    td_rt_log_ss(0, "tts ", kind, " ", td_rt_text_data_or_empty(id_text));
+    td_event_fire(td_forwarder_handle(handle), event_no, pack);
+    return id_text;
+}
+fn td_on_tts_start(env: ptr, clazz: ptr, handle: i64, utterance_id: ptr) : void {
+    if (env == ptr(0)) { return; }
+    td_rt_tts_id_event(env, handle, utterance_id, TD_EVENT_TTS_START, "start");
+}
+fn td_on_tts_done(env: ptr, clazz: ptr, handle: i64, utterance_id: ptr) : void {
+    if (env == ptr(0)) { return; }
+    let id_text: ptr = td_rt_tts_id_event(env, handle, utterance_id, TD_EVENT_TTS_DONE, "done");
+    td_task_dispatch_tts_done(td_tts_task_seq_from_id(id_text));
+}
+fn td_on_tts_error(env: ptr, clazz: ptr, handle: i64, utterance_id: ptr) : void {
+    if (env == ptr(0)) { return; }
+    let id_text: ptr = td_rt_tts_id_event(env, handle, utterance_id, TD_EVENT_TTS_ERROR, "error");
+    td_task_dispatch_tts_error(td_tts_task_seq_from_id(id_text));
+}
+fn td_on_tts_stop(env: ptr, clazz: ptr, handle: i64, utterance_id: ptr, interrupted: i32) : void {
+    if (env == ptr(0)) { return; }
+    let id_text: ptr = td_text_from_jstr(env, utterance_id);
+    td_jni_check_exception(env);
+    td_rt_log_si(0, "tts stop ", td_rt_text_data_or_empty(id_text), " interrupted=", interrupted);
+    td_task_dispatch_tts_stop(td_tts_task_seq_from_id(id_text));
+    let pack: ptr = td_make_pack(1);
+    td_rt_pack_set(pack, 0, i64(id_text));
+    td_event_fire(td_forwarder_handle(handle), TD_EVENT_TTS_STOPPED, pack);
+}
+fn td_on_overlay_touch(env: ptr, clazz: ptr, handle: i64, view: ptr, event: ptr) : u8 {
+    if (env == ptr(0)) { return 0; }
+    let action: i32 = 0;
+    let fx: f32 = f32(0);
+    let fy: f32 = f32(0);
+    let mid: ptr = td_jni_cached_method(TD_JNI_CACHE_MOTION_EVENT_GET_ACTION);
+    if (mid != ptr(0)) {
+        if (event != ptr(0)) {
+            action = td_jni_call_int_method0(env, event, mid);
+            if (td_jni_check_exception(env) != 0) { action = 0; }
+            let ev_cls: ptr = td_jni_get_object_class(env, event);
+            if (td_jni_failed(env, ev_cls, "GetObjectClass (MotionEvent)") == 0) {
+                let get_x: ptr = td_jni_get_method_id(env, ev_cls, "getX", "()F");
+                let get_y: ptr = td_jni_get_method_id(env, ev_cls, "getY", "()F");
+                let ok: i32 = 1;
+                if (td_jni_failed(env, get_x, "GetMethodID MotionEvent.getX") != 0) { ok = 0; }
+                if (ok != 0) {
+                    if (td_jni_failed(env, get_y, "GetMethodID MotionEvent.getY") != 0) { ok = 0; }
+                }
+                if (ok != 0) {
+                    fx = td_jni_call_float_method(env, event, get_x);
+                    if (td_jni_check_exception(env) == 0) {
+                        fy = td_jni_call_float_method(env, event, get_y);
+                    }
+                    td_jni_check_exception(env);
+                }
+                td_jni_delete_local_ref(env, ev_cls);
+            }
+        }
+    }
+    let pack: ptr = td_make_pack(3);
+    td_rt_pack_set(pack, 0, i64(action));
+    td_rt_pack_set(pack, 1, i64(fx));
+    td_rt_pack_set(pack, 2, i64(fy));
+    let buf: u8[512] = 0; let pos: i32 = 0;
+    pos = td_log_buf_str(ptr(&buf[0]), pos, "overlay touch action ");
+    pos = td_log_buf_int(ptr(&buf[0]), pos, action);
+    pos = td_log_buf_str(ptr(&buf[0]), pos, " (");
+    pos = td_log_buf_int(ptr(&buf[0]), pos, i32(fx));
+    pos = td_log_buf_str(ptr(&buf[0]), pos, ", ");
+    pos = td_log_buf_int(ptr(&buf[0]), pos, i32(fy));
+    pos = td_log_buf_str(ptr(&buf[0]), pos, ")");
+    td_log_buf_flush(0, ptr(&buf[0]));
+    let fh: ptr = td_forwarder_handle(handle);
+    let subscribed: i32 = td_event_has_handler(fh, TD_EVENT_OVERLAY_TOUCH);
+    td_event_fire(fh, TD_EVENT_OVERLAY_TOUCH, pack);
+    if (subscribed != 0) { return 1; }
+    return 0;
+}
+
+// Permission request path (event + task forms share the issue core).
+fn td_rt_log_perm_strn(warn: i32, pre: ptr, data: ptr, n: i64, post: ptr) : void {
+    let buf: u8[512] = 0; let pos: i32 = 0;
+    pos = td_log_buf_str(ptr(&buf[0]), pos, pre);
+    pos = td_rt_log_buf_strn(ptr(&buf[0]), pos, data, i64(i32(n)));
+    pos = td_log_buf_str(ptr(&buf[0]), pos, post);
+    td_log_buf_flush(warn, ptr(&buf[0]));
+}
+fn td_request_permission_issue(handle: ptr, permission: ptr, event_no: i32, request_code: i32, granted_sync: ptr) : i32 {
+    if (granted_sync != ptr(0)) { td_rt_store_i32(granted_sync, 0); }
+    if (handle == ptr(0)) { return 0; }
+    if (permission == ptr(0)) { return 0; }
+    if (td_rt_td_data(permission) == ptr(0)) { return 0; }
+    let perm_len: i64 = td_rt_td_len(permission);
+    let buf: u8[512] = 0; let pos: i32 = 0;
+    pos = td_log_buf_str(ptr(&buf[0]), pos, "request permission ");
+    pos = td_rt_log_buf_strn(ptr(&buf[0]), pos, td_rt_td_data(permission), i64(i32(perm_len)));
+    pos = td_log_buf_str(ptr(&buf[0]), pos, " code=");
+    pos = td_log_buf_int(ptr(&buf[0]), pos, request_code);
+    td_log_buf_flush(0, ptr(&buf[0]));
+    let env: ptr = td_jni_env();
+    if (env == ptr(0)) {
+        td_rt_log_perm_strn(1, "request permission ", td_rt_td_data(permission), perm_len, ": no JNIEnv");
+        return 0;
+    }
+    let activity: ptr = td_activity_jobject();
+    if (activity == ptr(0)) {
+        td_rt_log_perm_strn(1, "request permission ", td_rt_td_data(permission), perm_len, ": no activity");
+        return 0;
+    }
+    let check_mid: ptr = td_jni_cached_method(TD_JNI_CACHE_CHECK_PERMISSION);
+    let req_mid: ptr = td_jni_cached_method(TD_JNI_CACHE_REQUEST_PERMISSIONS);
+    if (check_mid == ptr(0)) {
+        if (req_mid == ptr(0)) {
+            td_rt_log_perm_strn(1, "request permission ", td_rt_td_data(permission), perm_len, ": no JNI bindings (cache empty)");
+            return 0;
+        }
+    }
+    let perm_bytes: ptr = td_cstr_from_td(permission);
+    if (perm_bytes == ptr(0)) { return 0; }
+    let perm_jstr: ptr = td_jni_new_string_utf(env, perm_bytes);
+    if (td_jni_failed(env, perm_jstr, "NewStringUTF (permission)") != 0) {
+        free(perm_bytes);
+        return 0;
+    }
+    let granted: i32 = 0;
+    if (check_mid != ptr(0)) {
+        let r: i32 = td_jni_call_int_method(env, activity, check_mid, perm_jstr);
+        if (td_jni_check_exception(env) == 0) {
+            if (r == 0) { granted = 1; }
+        }
+    }
+    if (granted != 0) {
+        let perm_text: ptr = td_string_from_cstr(perm_bytes, perm_len);
+        let pack: ptr = td_make_pack(3);
+        td_rt_pack_set(pack, 0, i64(perm_text));
+        td_rt_pack_set(pack, 1, 1);
+        td_rt_pack_set(pack, 2, 0);
+        td_rt_log_s(0, "permission result ", perm_bytes, " granted=真 permanent=假");
+        td_event_fire(handle, event_no, pack);
+        td_jni_delete_local_ref(env, perm_jstr);
+        free(perm_bytes);
+        if (granted_sync != ptr(0)) { td_rt_store_i32(granted_sync, 1); }
+        return 1;
+    }
+    if (req_mid == ptr(0)) {
+        td_jni_delete_local_ref(env, perm_jstr);
+        free(perm_bytes);
+        return 0;
+    }
+    if (td_request_register(TD_REQUEST_PERMISSION, request_code, handle, event_no) == 0) {
+        td_log(1, "permission queue full");
+        td_jni_delete_local_ref(env, perm_jstr);
+        free(perm_bytes);
+        return 0;
+    }
+    let str_cls: ptr = td_jni_find_class(env, "java/lang/String");
+    let arr: ptr = ptr(0);
+    if (td_jni_failed(env, str_cls, "FindClass java/lang/String") == 0) {
+        arr = td_jni_new_object_array(env, 1, str_cls, ptr(0));
+    }
+    if (arr != ptr(0)) {
+        td_jni_set_object_array_element(env, arr, 0, perm_jstr);
+        if (td_jni_check_exception(env) != 0) { arr = ptr(0); }
+    }
+    if (arr == ptr(0)) {
+        td_request_remove(TD_REQUEST_PERMISSION, request_code);
+        td_jni_delete_local_ref(env, perm_jstr);
+        free(perm_bytes);
+        return 0;
+    }
+    td_jni_call_void_method(env, activity, req_mid, arr, request_code);
+    if (td_jni_check_exception_logged(env, "requestPermissions") != 0) {
+        td_request_remove(TD_REQUEST_PERMISSION, request_code);
+        td_log(1, "permission request failed");
+        td_jni_delete_local_ref(env, perm_jstr);
+        free(perm_bytes);
+        return 0;
+    }
+    td_rt_log_si(0, "permission request ", perm_bytes, " code=", request_code);
+    td_jni_delete_local_ref(env, perm_jstr);
+    free(perm_bytes);
+    return 1;
+}
+fn td_request_permission(handle: ptr, permission: ptr, event_no: i32, request_code: i32) : i32 {
+    return td_request_permission_issue(handle, permission, event_no, request_code, ptr(0));
+}
+fn td_permission_result_new(granted: i32, permanent: i32) : ptr {
+    let obj: ptr = td_alloc(16);
+    if (obj == ptr(0)) { td_panic_alloc(0, 0); }
+    memset(obj, 0, 16);
+    if (granted != 0) { store_u8(td_rt_at7(obj, 8), 1); }
+    if (permanent != 0) { store_u8(td_rt_at7(obj, 9), 1); }
+    return obj;
+}
+fn td_request_permission_task(handle: ptr, permission: ptr, event_no: i32, request_code: i32) : ptr {
+    if (handle == ptr(0)) { return ptr(0); }
+    if (permission == ptr(0)) { return ptr(0); }
+    let task: ptr = td_task_new_platform();
+    if (task == ptr(0)) { return ptr(0); }
+    if (td_task_registry_register(i64(request_code), task) == 0) {
+        td_task_fail(task, 1, ptr(0));
+        return task;
+    }
+    let granted_sync: i32 = 0;
+    let rc: i32 = td_request_permission_issue(handle, permission, event_no, request_code, ptr(&granted_sync));
+    if (rc == 0) {
+        td_task_fail(task, 1, ptr(0));
+        return task;
+    }
+    if (granted_sync != 0) {
+        let result: ptr = td_permission_result_new(1, 0);
+        td_task_complete_with_result(task, i64(result));
+    }
+    return task;
+}
+fn td_task_dispatch_permission_result(request_code: i32, granted: i32, permanent: i32) : void {
+    let task: ptr = td_task_registry_lookup(i64(request_code));
+    if (task == ptr(0)) {
+        td_rt_log_i(1, "permission result: no pending task for code ", request_code, " (dropped)");
+        return;
+    }
+    let result: ptr = td_permission_result_new(granted, permanent);
+    td_task_complete_with_result(task, i64(result));
+    if (td_task_on_ui_thread() != 0) { td_task_drain_ui_resumes(); }
+}
+
+// TTS speak task + dispatchers + reset.
+fn td_rt_tts_id_buf(buf: ptr, seq: i64) : void {
+    // snprintf "td-tts-%lld" into 32B (seq > 0 here).
+    memcpy(buf, "td-tts-", 7);
+    let tmp: u8[24] = 0;
+    let n: i32 = 0;
+    let x: i64 = seq;
+    if (x == 0) { store_u8(ptr(&tmp[0]), 48); n = 1; }
+    while (x > 0) {
+        store_u8(ptr(i64(&tmp[0]) + i64(n)), i32(48 + (x % 10)));
+        n = n + 1;
+        x = x / 10;
+    }
+    let pos: i32 = 7;
+    let i: i32 = n - 1;
+    while (i >= 0) {
+        store_u8(td_rt_at7(buf, i64(pos)), load_u8(ptr(i64(&tmp[0]) + i64(i))));
+        pos = pos + 1;
+        i = i - 1;
+    }
+    store_u8(td_rt_at7(buf, i64(pos)), 0);
+}
+fn td_tts_speak_task(tts_obj: ptr, text: ptr) : ptr {
+    if (tts_obj == ptr(0)) { return ptr(0); }
+    if (text == ptr(0)) { return ptr(0); }
+    let task: ptr = td_task_new_platform();
+    if (task == ptr(0)) { return ptr(0); }
+    if (g_td_tts_ready == 0) {
+        let code: i32 = 1;
+        if (g_td_tts_init_seen != 0) { code = g_td_tts_init_status; }
+        td_rt_log_i(1, "tts speak: not ready (init status ", code, ")");
+        td_task_fail(task, code, ptr(0));
+        return task;
+    }
+    pthread_mutex_lock(ptr(&g_td_tts_lock[0]));
+    g_td_tts_seq = g_td_tts_seq + 1;
+    let seq: i64 = g_td_tts_seq;
+    pthread_mutex_unlock(ptr(&g_td_tts_lock[0]));
+    if (td_task_registry_register(seq, task) == 0) {
+        td_task_fail(task, 1, ptr(0));
+        return task;
+    }
+    let id_buf: u8[32] = 0;
+    td_rt_tts_id_buf(ptr(&id_buf[0]), seq);
+    let env: ptr = td_jni_env();
+    if (env == ptr(0)) {
+        td_log(1, "tts speak: no JNIEnv");
+        td_task_fail(task, 1, ptr(0));
+        return task;
+    }
+    let cls: ptr = td_jni_get_object_class(env, tts_obj);
+    if (td_jni_failed(env, cls, "GetObjectClass (TextToSpeech)") != 0) {
+        td_task_fail(task, 1, ptr(0));
+        return task;
+    }
+    let speak_mid: ptr = td_jni_get_method_id(env, cls, "speak", "(Ljava/lang/CharSequence;ILandroid/os/Bundle;Ljava/lang/String;)I");
+    if (td_jni_failed(env, speak_mid, "GetMethodID TextToSpeech.speak") != 0) {
+        td_task_fail(task, 1, ptr(0));
+        return task;
+    }
+    let text_bytes: ptr = td_cstr_from_td(text);
+    if (text_bytes == ptr(0)) {
+        td_task_fail(task, 1, ptr(0));
+        return task;
+    }
+    let text_jstr: ptr = td_jni_new_string_utf(env, text_bytes);
+    if (td_jni_failed(env, text_jstr, "NewStringUTF (tts text)") != 0) {
+        free(text_bytes);
+        td_task_fail(task, 1, ptr(0));
+        return task;
+    }
+    let id_jstr: ptr = td_jni_new_string_utf(env, ptr(&id_buf[0]));
+    if (td_jni_failed(env, id_jstr, "NewStringUTF (tts utterance id)") != 0) {
+        td_jni_delete_local_ref(env, text_jstr);
+        free(text_bytes);
+        td_task_fail(task, 1, ptr(0));
+        return task;
+    }
+    let rc: i32 = td_jni_call_int_method4(env, tts_obj, speak_mid, text_jstr, 0, ptr(0), id_jstr);
+    let threw: i32 = td_jni_check_exception(env);
+    td_jni_delete_local_ref(env, text_jstr);
+    td_jni_delete_local_ref(env, id_jstr);
+    free(text_bytes);
+    if (threw != 0) {
+        td_log(1, "tts speak threw");
+        td_task_fail(task, 1, ptr(0));
+        return task;
+    }
+    if (rc != 0) {
+        td_rt_log_i(1, "tts speak returned ", rc, "");
+        td_task_fail(task, rc, ptr(0));
+        return task;
+    }
+    td_rt_log_s(0, "tts speak ", ptr(&id_buf[0]), "");
+    return task;
+}
+fn td_rt_tts_dispatch(utterance_seq: i64, kind: ptr, fail: i32) : void {
+    if (utterance_seq == 0) { return; }
+    let task: ptr = td_task_registry_lookup(utterance_seq);
+    if (task == ptr(0)) {
+        let buf: u8[512] = 0; let pos: i32 = 0;
+        pos = td_log_buf_str(ptr(&buf[0]), pos, "tts ");
+        pos = td_log_buf_str(ptr(&buf[0]), pos, kind);
+        pos = td_log_buf_str(ptr(&buf[0]), pos, ": no pending task for utterance ");
+        pos = td_rt_log_buf_i64(ptr(&buf[0]), pos, utterance_seq);
+        pos = td_log_buf_str(ptr(&buf[0]), pos, " (dropped)");
+        td_log_buf_flush(1, ptr(&buf[0]));
+        return;
+    }
+    if (fail != 0) { td_task_fail(task, 1, ptr(0)); }
+    else { td_task_complete(task); }
+    if (td_task_on_ui_thread() != 0) { td_task_drain_ui_resumes(); }
+}
+fn td_task_dispatch_tts_done(utterance_seq: i64) : void { td_rt_tts_dispatch(utterance_seq, "done", 0); }
+fn td_task_dispatch_tts_error(utterance_seq: i64) : void { td_rt_tts_dispatch(utterance_seq, "error", 1); }
+fn td_task_dispatch_tts_stop(utterance_seq: i64) : void { td_rt_tts_dispatch(utterance_seq, "stop", 1); }
+fn td_test_reset_tts() : void {
+    g_td_tts_init_status = 0;
+    g_td_tts_init_seen = 0;
+    g_td_tts_ready = 0;
+    pthread_mutex_lock(ptr(&g_td_tts_lock[0]));
+    g_td_tts_seq = 1152921504606846976;
+    pthread_mutex_unlock(ptr(&g_td_tts_lock[0]));
+}
+
+// Notification post task (C 4378-4798). Delete-ref order and
+// short-circuit || evaluation replicate C exactly (transcript-checked).
+fn td_rt_del2(env: ptr, a: ptr, b: ptr) : void {
+    td_jni_delete_local_ref(env, a);
+    td_jni_delete_local_ref(env, b);
+}
+fn td_notify_post_task(handle: ptr, title: ptr, body: ptr) : ptr {
+    if (handle == ptr(0)) { return ptr(0); }
+    if (title == ptr(0)) { return ptr(0); }
+    if (body == ptr(0)) { return ptr(0); }
+    let task: ptr = td_task_new_platform();
+    if (task == ptr(0)) { return ptr(0); }
+    let env: ptr = td_jni_env();
+    if (env == ptr(0)) { td_log(1, "notify post: no JNIEnv"); td_task_fail(task, 1, ptr(0)); return task; }
+    let activity: ptr = td_activity_jobject();
+    if (activity == ptr(0)) { td_log(1, "notify post: no activity"); td_task_fail(task, 1, ptr(0)); return task; }
+    let sdk: i32 = td_jni_read_static_int(env, "android/os/Build$VERSION", "SDK_INT");
+    let need_perm: i32 = 0;
+    if (sdk < 0) { need_perm = 1; }
+    if (sdk >= 33) { need_perm = 1; }
+    if (need_perm != 0) {
+        let check_mid: ptr = td_jni_cached_method(TD_JNI_CACHE_CHECK_PERMISSION);
+        if (check_mid == ptr(0)) {
+            td_log(1, "notify post: no JNI bindings (check permission cache empty)");
+            td_task_fail(task, 1, ptr(0));
+            return task;
+        }
+        let perm_jstr: ptr = td_jni_new_string_utf(env, "android.permission.POST_NOTIFICATIONS");
+        if (td_jni_failed(env, perm_jstr, "NewStringUTF (notify permission)") != 0) {
+            td_task_fail(task, 1, ptr(0));
+            return task;
+        }
+        let granted: i32 = td_jni_call_int_method(env, activity, check_mid, perm_jstr);
+        if (td_jni_check_exception(env) != 0) { granted = 1; }
+        td_jni_delete_local_ref(env, perm_jstr);
+        if (granted != 0) {
+            td_log(1, "notify post: not authorized (POST_NOTIFICATIONS denied)");
+            td_task_fail(task, -1, ptr(0));
+            return task;
+        }
+    }
+    let title_bytes: ptr = td_cstr_from_td(title);
+    let body_bytes: ptr = td_cstr_from_td(body);
+    if (title_bytes == ptr(0)) {
+        free(title_bytes); free(body_bytes);
+        td_log(1, "notify post: bad title/body string");
+        td_task_fail(task, 1, ptr(0));
+        return task;
+    }
+    if (body_bytes == ptr(0)) {
+        free(title_bytes); free(body_bytes);
+        td_log(1, "notify post: bad title/body string");
+        td_task_fail(task, 1, ptr(0));
+        return task;
+    }
+    let activity_cls: ptr = td_jni_get_object_class(env, activity);
+    if (td_jni_failed(env, activity_cls, "GetObjectClass (activity)") != 0) {
+        free(title_bytes); free(body_bytes); td_task_fail(task, 1, ptr(0)); return task;
+    }
+    let service_mid: ptr = td_jni_get_method_id(env, activity_cls, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;");
+    if (td_jni_failed(env, service_mid, "GetMethodID Context.getSystemService") != 0) {
+        td_jni_delete_local_ref(env, activity_cls);
+        free(title_bytes); free(body_bytes); td_task_fail(task, 1, ptr(0)); return task;
+    }
+    td_jni_delete_local_ref(env, activity_cls);
+    let service_name: ptr = td_jni_new_string_utf(env, "notification");
+    if (td_jni_failed(env, service_name, "NewStringUTF (notification service)") != 0) {
+        free(title_bytes); free(body_bytes); td_task_fail(task, 1, ptr(0)); return task;
+    }
+    let manager: ptr = td_jni_call_object_method1(env, activity, service_mid, service_name);
+    td_jni_delete_local_ref(env, service_name);
+    if (td_jni_failed(env, manager, "Context.getSystemService(notification)") != 0) {
+        free(title_bytes); free(body_bytes); td_task_fail(task, 1, ptr(0)); return task;
+    }
+    let channel_cls: ptr = td_jni_find_class(env, "android/app/NotificationChannel");
+    if (td_jni_failed(env, channel_cls, "FindClass NotificationChannel") != 0) {
+        td_jni_delete_local_ref(env, manager);
+        free(title_bytes); free(body_bytes);
+        td_log(1, "notify post: channel class missing");
+        td_task_fail(task, -2, ptr(0)); return task;
+    }
+    let channel_ctor: ptr = td_jni_get_method_id(env, channel_cls, "<init>", "(Ljava/lang/String;Ljava/lang/CharSequence;I)V");
+    if (td_jni_failed(env, channel_ctor, "GetMethodID NotificationChannel.<init>") != 0) {
+        td_rt_del2(env, channel_cls, manager);
+        free(title_bytes); free(body_bytes);
+        td_log(1, "notify post: channel constructor missing");
+        td_task_fail(task, -2, ptr(0)); return task;
+    }
+    let channel_id: ptr = td_jni_new_string_utf(env, "tiedirect-default");
+    let channel_name: ptr = td_jni_new_string_utf(env, "通知");
+    let chan_str_fail: i32 = td_jni_failed(env, channel_id, "NewStringUTF (notification channel id)");
+    if (chan_str_fail == 0) {
+        chan_str_fail = td_jni_failed(env, channel_name, "NewStringUTF (notification channel name)");
+    }
+    if (chan_str_fail != 0) {
+        if (channel_id != ptr(0)) { td_jni_delete_local_ref(env, channel_id); }
+        if (channel_name != ptr(0)) { td_jni_delete_local_ref(env, channel_name); }
+        td_rt_del2(env, channel_cls, manager);
+        free(title_bytes); free(body_bytes);
+        td_log(1, "notify post: channel strings failed");
+        td_task_fail(task, -2, ptr(0)); return task;
+    }
+    let channel: ptr = td_jni_new_object3(env, channel_cls, channel_ctor, channel_id, channel_name, 3);
+    td_jni_delete_local_ref(env, channel_id);
+    td_jni_delete_local_ref(env, channel_name);
+    td_jni_delete_local_ref(env, channel_cls);
+    if (td_jni_failed(env, channel, "NewObject NotificationChannel") != 0) {
+        td_jni_delete_local_ref(env, manager);
+        free(title_bytes); free(body_bytes);
+        td_log(1, "notify post: channel construction failed");
+        td_task_fail(task, -2, ptr(0)); return task;
+    }
+    let manager_cls: ptr = td_jni_get_object_class(env, manager);
+    if (td_jni_failed(env, manager_cls, "GetObjectClass (NotificationManager)") != 0) {
+        td_rt_del2(env, channel, manager);
+        free(title_bytes); free(body_bytes);
+        td_log(1, "notify post: manager class missing");
+        td_task_fail(task, -2, ptr(0)); return task;
+    }
+    let create_mid: ptr = td_jni_get_method_id(env, manager_cls, "createNotificationChannel", "(Landroid/app/NotificationChannel;)V");
+    if (td_jni_failed(env, create_mid, "GetMethodID createNotificationChannel") != 0) {
+        td_jni_delete_local_ref(env, manager_cls);
+        td_rt_del2(env, channel, manager);
+        free(title_bytes); free(body_bytes);
+        td_log(1, "notify post: createNotificationChannel missing");
+        td_task_fail(task, -2, ptr(0)); return task;
+    }
+    td_jni_call_void_method1(env, manager, create_mid, channel);
+    td_jni_delete_local_ref(env, channel);
+    if (td_jni_check_exception_logged(env, "createNotificationChannel") != 0) {
+        td_rt_del2(env, manager_cls, manager);
+        free(title_bytes); free(body_bytes);
+        td_log(1, "notify post: createNotificationChannel failed");
+        td_task_fail(task, -2, ptr(0)); return task;
+    }
+    let icon: i32 = td_jni_read_static_int(env, "android/R$drawable", "ic_dialog_info");
+    if (icon < 0) {
+        td_rt_del2(env, manager_cls, manager);
+        free(title_bytes); free(body_bytes);
+        td_log(1, "notify post: cannot resolve ic_dialog_info");
+        td_task_fail(task, 1, ptr(0)); return task;
+    }
+    let builder_cls: ptr = td_jni_find_class(env, "android/app/Notification$Builder");
+    if (td_jni_failed(env, builder_cls, "FindClass Notification$Builder") != 0) {
+        td_rt_del2(env, manager_cls, manager);
+        free(title_bytes); free(body_bytes);
+        td_log(1, "notify post: builder class missing");
+        td_task_fail(task, 1, ptr(0)); return task;
+    }
+    let builder_ctor: ptr = td_jni_get_method_id(env, builder_cls, "<init>", "(Landroid/content/Context;Ljava/lang/String;)V");
+    if (td_jni_failed(env, builder_ctor, "GetMethodID Notification.Builder.<init>") != 0) {
+        td_jni_delete_local_ref(env, builder_cls);
+        td_rt_del2(env, manager_cls, manager);
+        free(title_bytes); free(body_bytes);
+        td_log(1, "notify post: builder constructor missing");
+        td_task_fail(task, 1, ptr(0)); return task;
+    }
+    let builder_channel_id: ptr = td_jni_new_string_utf(env, "tiedirect-default");
+    if (td_jni_failed(env, builder_channel_id, "NewStringUTF (builder channel id)") != 0) {
+        td_jni_delete_local_ref(env, builder_cls);
+        td_rt_del2(env, manager_cls, manager);
+        free(title_bytes); free(body_bytes);
+        td_log(1, "notify post: builder channel id failed");
+        td_task_fail(task, 1, ptr(0)); return task;
+    }
+    let builder: ptr = td_jni_new_object2(env, builder_cls, builder_ctor, activity, builder_channel_id);
+    td_jni_delete_local_ref(env, builder_channel_id);
+    if (td_jni_failed(env, builder, "NewObject Notification.Builder") != 0) {
+        td_jni_delete_local_ref(env, builder_cls);
+        td_rt_del2(env, manager_cls, manager);
+        free(title_bytes); free(body_bytes);
+        td_log(1, "notify post: builder construction failed");
+        td_task_fail(task, 1, ptr(0)); return task;
+    }
+    let title_jstr: ptr = td_jni_new_string_utf(env, title_bytes);
+    let body_jstr: ptr = td_jni_new_string_utf(env, body_bytes);
+    free(title_bytes); free(body_bytes);
+    let tb_fail: i32 = td_jni_failed(env, title_jstr, "NewStringUTF (notify title)");
+    if (tb_fail == 0) { tb_fail = td_jni_failed(env, body_jstr, "NewStringUTF (notify body)"); }
+    if (tb_fail != 0) {
+        if (title_jstr != ptr(0)) { td_jni_delete_local_ref(env, title_jstr); }
+        if (body_jstr != ptr(0)) { td_jni_delete_local_ref(env, body_jstr); }
+        td_jni_delete_local_ref(env, builder);
+        td_jni_delete_local_ref(env, builder_cls);
+        td_rt_del2(env, manager_cls, manager);
+        td_log(1, "notify post: title/body strings failed");
+        td_task_fail(task, 1, ptr(0)); return task;
+    }
+    let title_mid: ptr = td_jni_get_method_id(env, builder_cls, "setContentTitle", "(Ljava/lang/CharSequence;)Landroid/app/Notification$Builder;");
+    if (td_jni_failed(env, title_mid, "GetMethodID setContentTitle") != 0) {
+        td_rt_del2(env, title_jstr, body_jstr);
+        td_jni_delete_local_ref(env, builder);
+        td_jni_delete_local_ref(env, builder_cls);
+        td_rt_del2(env, manager_cls, manager);
+        td_log(1, "notify post: setContentTitle missing");
+        td_task_fail(task, 1, ptr(0)); return task;
+    }
+    let title_ret: ptr = td_jni_call_object_method1(env, builder, title_mid, title_jstr);
+    if (td_jni_failed(env, title_ret, "Builder.setContentTitle") != 0) {
+        td_rt_del2(env, title_jstr, body_jstr);
+        td_jni_delete_local_ref(env, builder);
+        td_jni_delete_local_ref(env, builder_cls);
+        td_rt_del2(env, manager_cls, manager);
+        td_log(1, "notify post: setContentTitle failed");
+        td_task_fail(task, 1, ptr(0)); return task;
+    }
+    if (title_ret != ptr(0)) { td_jni_delete_local_ref(env, title_ret); }
+    let body_mid: ptr = td_jni_get_method_id(env, builder_cls, "setContentText", "(Ljava/lang/CharSequence;)Landroid/app/Notification$Builder;");
+    if (td_jni_failed(env, body_mid, "GetMethodID setContentText") != 0) {
+        td_rt_del2(env, title_jstr, body_jstr);
+        td_jni_delete_local_ref(env, builder);
+        td_jni_delete_local_ref(env, builder_cls);
+        td_rt_del2(env, manager_cls, manager);
+        td_log(1, "notify post: setContentText missing");
+        td_task_fail(task, 1, ptr(0)); return task;
+    }
+    let body_ret: ptr = td_jni_call_object_method1(env, builder, body_mid, body_jstr);
+    if (td_jni_failed(env, body_ret, "Builder.setContentText") != 0) {
+        td_rt_del2(env, title_jstr, body_jstr);
+        td_jni_delete_local_ref(env, builder);
+        td_jni_delete_local_ref(env, builder_cls);
+        td_rt_del2(env, manager_cls, manager);
+        td_log(1, "notify post: setContentText failed");
+        td_task_fail(task, 1, ptr(0)); return task;
+    }
+    if (body_ret != ptr(0)) { td_jni_delete_local_ref(env, body_ret); }
+    td_rt_del2(env, title_jstr, body_jstr);
+    let icon_mid: ptr = td_jni_get_method_id(env, builder_cls, "setSmallIcon", "(I)Landroid/app/Notification$Builder;");
+    if (td_jni_failed(env, icon_mid, "GetMethodID setSmallIcon") != 0) {
+        td_jni_delete_local_ref(env, builder);
+        td_jni_delete_local_ref(env, builder_cls);
+        td_rt_del2(env, manager_cls, manager);
+        td_log(1, "notify post: setSmallIcon missing");
+        td_task_fail(task, 1, ptr(0)); return task;
+    }
+    let icon_ret: ptr = td_jni_call_object_method_int(env, builder, icon_mid, icon);
+    if (td_jni_failed(env, icon_ret, "Builder.setSmallIcon") != 0) {
+        td_jni_delete_local_ref(env, builder);
+        td_jni_delete_local_ref(env, builder_cls);
+        td_rt_del2(env, manager_cls, manager);
+        td_log(1, "notify post: setSmallIcon failed");
+        td_task_fail(task, 1, ptr(0)); return task;
+    }
+    if (icon_ret != ptr(0)) { td_jni_delete_local_ref(env, icon_ret); }
+    let build_mid: ptr = td_jni_get_method_id(env, builder_cls, "build", "()Landroid/app/Notification;");
+    if (td_jni_failed(env, build_mid, "GetMethodID Notification.build") != 0) {
+        td_jni_delete_local_ref(env, builder);
+        td_jni_delete_local_ref(env, builder_cls);
+        td_rt_del2(env, manager_cls, manager);
+        td_log(1, "notify post: build missing");
+        td_task_fail(task, 1, ptr(0)); return task;
+    }
+    let notification: ptr = td_jni_call_object_method(env, builder, build_mid);
+    if (td_jni_failed(env, notification, "Builder.build") != 0) {
+        td_jni_delete_local_ref(env, builder);
+        td_jni_delete_local_ref(env, builder_cls);
+        td_rt_del2(env, manager_cls, manager);
+        td_log(1, "notify post: build failed");
+        td_task_fail(task, 1, ptr(0)); return task;
+    }
+    let notify_mid: ptr = td_jni_get_method_id(env, manager_cls, "notify", "(ILandroid/app/Notification;)V");
+    if (td_jni_failed(env, notify_mid, "GetMethodID NotificationManager.notify") != 0) {
+        td_jni_delete_local_ref(env, notification);
+        td_jni_delete_local_ref(env, builder);
+        td_jni_delete_local_ref(env, builder_cls);
+        td_rt_del2(env, manager_cls, manager);
+        td_log(1, "notify post: notify missing");
+        td_task_fail(task, 1, ptr(0)); return task;
+    }
+    td_jni_call_void_method_int_object(env, manager, notify_mid, 1, notification);
+    if (td_jni_check_exception_logged(env, "NotificationManager.notify") != 0) {
+        td_jni_delete_local_ref(env, notification);
+        td_jni_delete_local_ref(env, builder);
+        td_jni_delete_local_ref(env, builder_cls);
+        td_rt_del2(env, manager_cls, manager);
+        td_log(1, "notify post: notify failed");
+        td_task_fail(task, 1, ptr(0)); return task;
+    }
+    td_jni_delete_local_ref(env, notification);
+    td_jni_delete_local_ref(env, builder);
+    td_jni_delete_local_ref(env, builder_cls);
+    td_rt_del2(env, manager_cls, manager);
+    td_log(0, "notify posted");
+    td_task_complete_with_result(task, 0);
+    return task;
+}
+
+// Check / rationale / start-for-result.
+fn td_check_permission(permission: ptr) : i32 {
+    if (permission == ptr(0)) { return 0; }
+    if (td_rt_td_data(permission) == ptr(0)) { return 0; }
+    let env: ptr = td_jni_env();
+    if (env == ptr(0)) { return 0; }
+    let activity: ptr = td_activity_jobject();
+    if (activity == ptr(0)) { return 0; }
+    let mid: ptr = td_jni_cached_method(TD_JNI_CACHE_CHECK_PERMISSION);
+    if (mid == ptr(0)) { return 0; }
+    let bytes: ptr = td_cstr_from_td(permission);
+    if (bytes == ptr(0)) { return 0; }
+    let jstr: ptr = td_jni_new_string_utf(env, bytes);
+    let result: i32 = 1;
+    if (jstr != ptr(0)) {
+        result = td_jni_call_int_method(env, activity, mid, jstr);
+        if (td_jni_check_exception(env) != 0) { result = 1; }
+        td_jni_delete_local_ref(env, jstr);
+    }
+    free(bytes);
+    if (result == 0) { return 1; }
+    return 0;
+}
+fn td_should_show_rationale(permission: ptr) : i32 {
+    if (permission == ptr(0)) { return 0; }
+    if (td_rt_td_data(permission) == ptr(0)) { return 0; }
+    let env: ptr = td_jni_env();
+    if (env == ptr(0)) { return 0; }
+    let activity: ptr = td_activity_jobject();
+    if (activity == ptr(0)) { return 0; }
+    let mid: ptr = td_jni_cached_method(TD_JNI_CACHE_SHOULD_SHOW_RATIONALE);
+    if (mid == ptr(0)) { return 0; }
+    let bytes: ptr = td_cstr_from_td(permission);
+    if (bytes == ptr(0)) { return 0; }
+    let jstr: ptr = td_jni_new_string_utf(env, bytes);
+    let show: u8 = 0;
+    if (jstr != ptr(0)) {
+        show = td_jni_call_boolean_method(env, activity, mid, jstr);
+        if (td_jni_check_exception(env) != 0) { show = 0; }
+        td_jni_delete_local_ref(env, jstr);
+    }
+    free(bytes);
+    if (show != 0) { return 1; }
+    return 0;
+}
+fn td_start_activity_for_result(handle: ptr, intent: ptr, event_no: i32, request_code: i32) : i32 {
+    if (handle == ptr(0)) { return 0; }
+    if (intent == ptr(0)) { return 0; }
+    td_rt_log_i(0, "start activity for result code=", request_code, "");
+    let env: ptr = td_jni_env();
+    if (env == ptr(0)) { td_log(1, "start activity for result: no JNIEnv"); return 0; }
+    let activity: ptr = td_activity_jobject();
+    if (activity == ptr(0)) { td_log(1, "start activity for result: no activity"); return 0; }
+    let mid: ptr = td_jni_cached_method(TD_JNI_CACHE_START_ACTIVITY_FOR_RESULT);
+    if (mid == ptr(0)) {
+        td_log(1, "start activity for result: no JNI bindings (cache empty)");
+        return 0;
+    }
+    if (td_request_register(TD_REQUEST_ACTIVITY_RESULT, request_code, handle, event_no) == 0) {
+        td_log(1, "activity result queue full");
+        return 0;
+    }
+    td_jni_call_void_method(env, activity, mid, intent, request_code);
+    if (td_jni_check_exception_logged(env, "startActivityForResult") != 0) {
+        td_request_remove(TD_REQUEST_ACTIVITY_RESULT, request_code);
+        td_log(1, "start activity for result failed");
+        return 0;
+    }
+    td_rt_log_i(0, "start activity for result code=", request_code, " sent");
+    return 1;
+}
+
+// JS interface hold table + trampoline helpers + wrap + register.
+let g_td_js_interfaces: u8[128] = 0;
+let g_td_js_interface_count: i32 = 0;
+fn td_js_hold_append(global: ptr) : i32 {
+    if (g_td_js_interface_count >= TD_JS_INTERFACE_MAX) {
+        td_rt_log_i(1, "js interface hold table full (", TD_JS_INTERFACE_MAX, ")");
+        return 0;
+    }
+    store_i64(td_rt_at7(ptr(&g_td_js_interfaces[0]), i64(g_td_js_interface_count) * 8), i64(global));
+    g_td_js_interface_count = g_td_js_interface_count + 1;
+    return 1;
+}
+fn td_js_interface_hold(instance: ptr) : i32 {
+    if (instance == ptr(0)) { return 0; }
+    if (g_td_js_interface_count >= TD_JS_INTERFACE_MAX) {
+        td_rt_log_i(1, "js interface hold table full (", TD_JS_INTERFACE_MAX, ")");
+        return 0;
+    }
+    let env: ptr = td_jni_env();
+    if (env == ptr(0)) { td_log(1, "js interface hold: no JNIEnv"); return 0; }
+    let global: ptr = td_jni_new_global_ref(env, instance);
+    if (global == ptr(0)) {
+        td_jni_describe_exception(env);
+        td_log(1, "js interface hold: NewGlobalRef failed");
+        return 0;
+    }
+    if (td_js_hold_append(global) == 0) {
+        td_jni_delete_global_ref(env, global);
+        return 0;
+    }
+    return 1;
+}
+fn td_js_interface_release_all() : void {
+    let env: ptr = td_jni_env();
+    if (env == ptr(0)) { g_td_js_interface_count = 0; return; }
+    let i: i32 = 0;
+    while (i < g_td_js_interface_count) {
+        let slot: ptr = td_rt_at7(ptr(&g_td_js_interfaces[0]), i64(i) * 8);
+        let g: ptr = load_ptr(slot);
+        if (g != ptr(0)) {
+            td_jni_delete_global_ref(env, g);
+            store_i64(slot, 0);
+        }
+        i = i + 1;
+    }
+    g_td_js_interface_count = 0;
+}
+fn td_js_interface_hold_count() : i32 { return g_td_js_interface_count; }
+fn td_js_arg_string(env: ptr, jstr: ptr) : ptr {
+    if (env == ptr(0)) { return ptr(0); }
+    if (jstr == ptr(0)) { return ptr(0); }
+    let text: ptr = td_text_from_jstr(env, jstr);
+    td_jni_check_exception(env);
+    return text;
+}
+fn td_js_result_string(env: ptr, text: ptr) : ptr {
+    if (env == ptr(0)) { return ptr(0); }
+    if (text == ptr(0)) { return ptr(0); }
+    if (td_rt_td_data(text) == ptr(0)) { return ptr(0); }
+    let bytes: ptr = td_cstr_from_td(text);
+    if (bytes == ptr(0)) { return ptr(0); }
+    let jstr: ptr = td_jni_new_string_utf(env, bytes);
+    if (td_jni_check_exception(env) != 0) { jstr = ptr(0); }
+    free(bytes);
+    return jstr;
+}
+fn td_js_interface_wrap(handle: ptr, simple_name: ptr) : ptr {
+    let name: ptr = td_rt_td_data(simple_name);
+    if (handle == ptr(0)) { return ptr(0); }
+    if (name == ptr(0)) { return ptr(0); }
+    if (load_u8(name) == 0) { return ptr(0); }
+    let env: ptr = td_jni_env();
+    if (env == ptr(0)) { td_log(1, "js interface wrap: no JNIEnv"); return ptr(0); }
+    let activity: ptr = td_activity_jobject();
+    if (activity == ptr(0)) { td_log(1, "js interface wrap: no activity"); return ptr(0); }
+    let activity_class: ptr = td_jni_get_object_class(env, activity);
+    if (td_jni_failed(env, activity_class, "GetObjectClass (activity)") != 0) { return ptr(0); }
+    let suffix: u8[256] = 0;
+    let snlen: i64 = strlen(name);
+    if (snlen + 2 > 256) {
+        td_log(1, "js interface wrap: class name too long");
+        td_jni_delete_local_ref(env, activity_class);
+        return ptr(0);
+    }
+    store_u8(ptr(&suffix[0]), 46);
+    memcpy(td_rt_at7(ptr(&suffix[0]), 1), name, snlen + 1);
+    let cls: ptr = td_carrier_class_by_suffix(env, activity_class, ptr(&suffix[0]), 0);
+    td_jni_delete_local_ref(env, activity_class);
+    if (cls == ptr(0)) { return ptr(0); }
+    let ctor: ptr = td_jni_get_method_id(env, cls, "<init>", "(J)V");
+    if (td_jni_failed(env, ctor, "GetMethodID <init>(J)V") != 0) {
+        td_jni_delete_local_ref(env, cls);
+        return ptr(0);
+    }
+    let instance: ptr = td_jni_new_object_long(env, cls, ctor, i64(handle));
+    td_jni_delete_local_ref(env, cls);
+    if (td_jni_failed(env, instance, "JS class <init>(J)V call") != 0) { return ptr(0); }
+    let global: ptr = td_jni_new_global_ref(env, instance);
+    td_jni_delete_local_ref(env, instance);
+    if (global == ptr(0)) {
+        td_jni_describe_exception(env);
+        td_log(1, "js interface wrap: NewGlobalRef failed");
+        return ptr(0);
+    }
+    if (td_js_hold_append(global) == 0) {
+        td_jni_delete_global_ref(env, global);
+        return ptr(0);
+    }
+    td_rt_log_s(0, "js interface wrapped ", name, "");
+    return global;
+}
+fn td_register_js_methods() : void {
+    // Weak-symbol table via dlsym probe (see header). Entry 32B:
+    // class_name+0 method_name+8 signature+16 fn_ptr+24.
+    let count_ptr: ptr = dlsym(ptr(0), "__td_js_method_count");
+    let methods: ptr = dlsym(ptr(0), "__td_js_methods");
+    if (count_ptr == ptr(0)) { return; }
+    if (methods == ptr(0)) { return; }
+    if (g_td_js_methods_registered != 0) { return; }
+    let count: i64 = load_i64(count_ptr);
+    if (count <= 0) { return; }
+    let i: i64 = 0;
+    while (i < count) {
+        let e: ptr = td_rt_at7(methods, i * 32);
+        let class_name: ptr = load_ptr(e);
+        let method_name: ptr = load_ptr(td_rt_at7(e, 8));
+        let signature: ptr = load_ptr(td_rt_at7(e, 16));
+        let fn_ptr: ptr = load_ptr(td_rt_at7(e, 24));
+        let incomplete: i32 = 0;
+        if (class_name == ptr(0)) { incomplete = 1; }
+        if (method_name == ptr(0)) { incomplete = 1; }
+        if (signature == ptr(0)) { incomplete = 1; }
+        if (fn_ptr == ptr(0)) { incomplete = 1; }
+        if (incomplete != 0) {
+            td_rt_log_i(1, "js method table entry ", i32(i), " incomplete, skipped");
+        } else {
+            let m: u8[24] = 0;
+            store_i64(ptr(&m[0]), i64(method_name));
+            store_i64(td_rt_at7(ptr(&m[0]), 8), i64(signature));
+            store_i64(td_rt_at7(ptr(&m[0]), 16), i64(fn_ptr));
+            td_register_natives_for_class(class_name, ptr(&m[0]), 1);
+        }
+        i = i + 1;
+    }
+    g_td_js_methods_registered = 1;
+}
+
+// Broadcast receiver system registration + user API + destroy hook.
+fn td_build_intent_filter(env: ptr, actions: ptr, count: i32) : ptr {
+    if (count <= 0) { return ptr(0); }
+    if (actions == ptr(0)) { return ptr(0); }
+    let filter_class: ptr = td_jni_cached_class(TD_JNI_CACHE_INTENT_FILTER_INIT);
+    let filter_ctor: ptr = td_jni_cached_method(TD_JNI_CACHE_INTENT_FILTER_INIT);
+    if (filter_class == ptr(0)) { return ptr(0); }
+    if (filter_ctor == ptr(0)) { return ptr(0); }
+    let first_jstr: ptr = td_jni_new_string_utf(env, load_ptr(actions));
+    if (first_jstr == ptr(0)) { return ptr(0); }
+    if (td_jni_check_exception(env) != 0) { return ptr(0); }
+    let filter: ptr = td_jni_new_object1(env, filter_class, filter_ctor, first_jstr);
+    td_jni_delete_local_ref(env, first_jstr);
+    if (filter == ptr(0)) { return ptr(0); }
+    if (td_jni_check_exception(env) != 0) { return ptr(0); }
+    if (count > 1) {
+        let add_mid: ptr = td_jni_get_method_id(env, filter_class, "addAction", "(Ljava/lang/String;)V");
+        if (td_jni_failed(env, add_mid, "GetMethodID IntentFilter.addAction") != 0) { return ptr(0); }
+        let i: i32 = 1;
+        while (i < count) {
+            let jstr: ptr = td_jni_new_string_utf(env, load_ptr(td_rt_at7(actions, i64(i) * 8)));
+            if (jstr == ptr(0)) { return ptr(0); }
+            if (td_jni_check_exception(env) != 0) { return ptr(0); }
+            td_jni_call_void_method1(env, filter, add_mid, jstr);
+            td_jni_delete_local_ref(env, jstr);
+            if (td_jni_check_exception(env) != 0) { return ptr(0); }
+            i = i + 1;
+        }
+    }
+    return filter;
+}
+fn td_system_register_receiver(env: ptr, activity: ptr, receiver: ptr, filter: ptr, overload_out: ptr) : i32 {
+    let reg_mid: ptr = td_jni_cached_method(TD_JNI_CACHE_REGISTER_RECEIVER);
+    if (reg_mid == ptr(0)) { return 0; }
+    let ctx_class: ptr = td_jni_cached_class(TD_JNI_CACHE_REGISTER_RECEIVER);
+    let reg3_mid: ptr = ptr(0);
+    if (ctx_class != ptr(0)) {
+        reg3_mid = td_jni_get_method_id(env, ctx_class, "registerReceiver", "(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;I)Landroid/content/Intent;");
+        if (reg3_mid == ptr(0)) { td_jni_clear_exception(env); }
+    }
+    if (reg3_mid != ptr(0)) {
+        td_jni_call_object_method3(env, activity, reg3_mid, receiver, filter, TD_RECEIVER_EXPORTED);
+        if (overload_out != ptr(0)) { store_i64(overload_out, i64(ptr("registerReceiver 3-arg (flags=2)"))); }
+    } else {
+        td_jni_call_object_method2(env, activity, reg_mid, receiver, filter);
+        if (overload_out != ptr(0)) { store_i64(overload_out, i64(ptr("registerReceiver 2-arg"))); }
+    }
+    if (td_jni_check_exception_logged(env, "registerReceiver") != 0) {
+        td_log(1, "broadcast registerReceiver failed");
+        return 0;
+    }
+    return 1;
+}
+fn td_system_unregister_receiver(env: ptr, activity: ptr, receiver: ptr) : i32 {
+    let ctx_class: ptr = td_jni_cached_class(TD_JNI_CACHE_REGISTER_RECEIVER);
+    if (ctx_class == ptr(0)) { td_log(1, "broadcast unregister: no Context class"); return 0; }
+    let unreg_mid: ptr = td_jni_get_method_id(env, ctx_class, "unregisterReceiver", "(Landroid/content/BroadcastReceiver;)V");
+    if (td_jni_failed(env, unreg_mid, "GetMethodID Context.unregisterReceiver") != 0) { return 0; }
+    td_jni_call_void_method1(env, activity, unreg_mid, receiver);
+    if (td_jni_check_exception_logged(env, "unregisterReceiver") != 0) {
+        td_log(1, "broadcast unregisterReceiver failed");
+        return 0;
+    }
+    return 1;
+}
+fn td_rt_collect_actions(actions: ptr, skip: ptr) : i32 {
+    // Registered actions in table order; skip!=NULL drops that action.
+    let count: i32 = 0;
+    let i: i32 = 0;
+    while (i < TD_RECEIVER_MAX_ACTIONS) {
+        let e: ptr = td_rt_receiver_entry(i);
+        if (td_rt_load_i32(e) != 0) {
+            let a: ptr = load_ptr(td_rt_at7(e, 24));
+            if (a != ptr(0)) {
+                let keep: i32 = 1;
+                if (skip != ptr(0)) {
+                    if (strcmp(a, skip) == 0) { keep = 0; }
+                }
+                if (keep != 0) {
+                    store_i64(td_rt_at7(actions, i64(count) * 8), i64(a));
+                    count = count + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return count;
+}
+fn td_register_receiver(handle: ptr, action: ptr, event_no: i32) : i32 {
+    if (handle == ptr(0)) { return 0; }
+    if (action == ptr(0)) { return 0; }
+    if (td_rt_td_data(action) == ptr(0)) { return 0; }
+    let action_len: i64 = td_rt_td_len(action);
+    let buf: u8[512] = 0; let pos: i32 = 0;
+    pos = td_log_buf_str(ptr(&buf[0]), pos, "register receiver action=");
+    pos = td_rt_log_buf_strn(ptr(&buf[0]), pos, td_rt_td_data(action), i64(i32(action_len)));
+    td_log_buf_flush(0, ptr(&buf[0]));
+    let action_bytes: ptr = td_cstr_from_td(action);
+    if (action_bytes == ptr(0)) { return 0; }
+    let out_h: ptr = ptr(0);
+    let out_ev: i32 = 0;
+    if (td_receiver_lookup(action_bytes, ptr(&out_h), ptr(&out_ev)) != 0) {
+        td_rt_log_s(1, "broadcast receiver already registered for action ", action_bytes, "");
+        free(action_bytes);
+        return 0;
+    }
+    if (td_receiver_action_count() >= TD_RECEIVER_MAX_ACTIONS) {
+        td_rt_log_i(1, "broadcast receiver action table full (", TD_RECEIVER_MAX_ACTIONS, ")");
+        free(action_bytes);
+        return 0;
+    }
+    let env: ptr = td_jni_env();
+    if (env == ptr(0)) { td_log(1, "register receiver: no JNIEnv"); free(action_bytes); return 0; }
+    let activity: ptr = td_activity_jobject();
+    if (activity == ptr(0)) { td_log(1, "register receiver: no activity"); free(action_bytes); return 0; }
+    let created_instance: i32 = 0;
+    if (g_td_receiver_obj == ptr(0)) {
+        let activity_class: ptr = td_jni_get_object_class(env, activity);
+        if (td_jni_failed(env, activity_class, "GetObjectClass (activity)") != 0) {
+            free(action_bytes); return 0;
+        }
+        let recv_class: ptr = td_carrier_receiver_class(env, activity_class, 0);
+        if (recv_class == ptr(0)) { free(action_bytes); return 0; }
+        let ctor: ptr = td_jni_get_method_id(env, recv_class, "<init>", "()V");
+        if (td_jni_failed(env, ctor, "GetMethodID TieDirectReceiver.<init>") != 0) {
+            free(action_bytes); return 0;
+        }
+        let receiver: ptr = td_jni_new_object0(env, recv_class, ctor);
+        if (td_jni_failed(env, receiver, "TieDirectReceiver.<init> call") != 0) {
+            free(action_bytes); return 0;
+        }
+        let fid: ptr = td_jni_get_field_id(env, recv_class, "mNativeHandle", "J");
+        if (td_jni_failed(env, fid, "GetFieldID TieDirectReceiver.mNativeHandle") != 0) {
+            free(action_bytes); return 0;
+        }
+        td_jni_set_long_field(env, receiver, fid, i64(handle));
+        if (td_jni_check_exception_logged(env, "SetLongField mNativeHandle") != 0) {
+            free(action_bytes); return 0;
+        }
+        let global: ptr = td_jni_new_global_ref(env, receiver);
+        if (global == ptr(0)) {
+            td_log(1, "register receiver: NewGlobalRef failed");
+            free(action_bytes); return 0;
+        }
+        g_td_receiver_obj = global;
+        created_instance = 1;
+    }
+    let actions: u8[136] = 0;
+    let count: i32 = td_rt_collect_actions(ptr(&actions[0]), ptr(0));
+    store_i64(td_rt_at7(ptr(&actions[0]), i64(count) * 8), i64(action_bytes));
+    count = count + 1;
+    let filter: ptr = td_build_intent_filter(env, ptr(&actions[0]), count);
+    if (filter == ptr(0)) {
+        if (created_instance != 0) {
+            td_jni_delete_global_ref(env, g_td_receiver_obj);
+            g_td_receiver_obj = ptr(0);
+        }
+        free(action_bytes); return 0;
+    }
+    let filter_global: ptr = td_jni_new_global_ref(env, filter);
+    td_jni_delete_local_ref(env, filter);
+    if (filter_global == ptr(0)) {
+        td_log(1, "register receiver: filter NewGlobalRef failed");
+        if (created_instance != 0) {
+            td_jni_delete_global_ref(env, g_td_receiver_obj);
+            g_td_receiver_obj = ptr(0);
+        }
+        free(action_bytes); return 0;
+    }
+    let overload: ptr = "";
+    if (td_system_register_receiver(env, activity, g_td_receiver_obj, filter_global, ptr(&overload)) == 0) {
+        td_jni_delete_global_ref(env, filter_global);
+        if (created_instance != 0) {
+            td_jni_delete_global_ref(env, g_td_receiver_obj);
+            g_td_receiver_obj = ptr(0);
+        }
+        free(action_bytes); return 0;
+    }
+    g_td_receiver_owner = activity;
+    if (g_td_receiver_filter_obj != ptr(0)) {
+        td_jni_delete_global_ref(env, g_td_receiver_filter_obj);
+    }
+    g_td_receiver_filter_obj = filter_global;
+    if (td_receiver_register(handle, event_no, action_bytes) == 0) {
+        td_rt_log_s(1, "register receiver: table commit failed for ", action_bytes, "");
+        free(action_bytes); return 0;
+    }
+    td_rt_log_ss(0, "broadcast receiver registered ", action_bytes, " via ", overload);
+    free(action_bytes);
+    return 1;
+}
+fn td_unregister_receiver_action(handle: ptr, action: ptr) : i32 {
+    if (action == ptr(0)) { return 0; }
+    if (td_rt_td_data(action) == ptr(0)) { return 0; }
+    let action_bytes: ptr = td_cstr_from_td(action);
+    if (action_bytes == ptr(0)) { return 0; }
+    let out_h: ptr = ptr(0);
+    let out_ev: i32 = 0;
+    if (td_receiver_lookup(action_bytes, ptr(&out_h), ptr(&out_ev)) == 0) {
+        td_rt_log_s(1, "broadcast unregister: action ", action_bytes, " not registered");
+        free(action_bytes); return 0;
+    }
+    let env: ptr = td_jni_env();
+    if (env == ptr(0)) { td_log(1, "broadcast unregister: no JNIEnv"); free(action_bytes); return 0; }
+    let activity: ptr = td_activity_jobject();
+    if (activity == ptr(0)) { td_log(1, "broadcast unregister: no activity"); free(action_bytes); return 0; }
+    let actions: u8[128] = 0;
+    let count: i32 = td_rt_collect_actions(ptr(&actions[0]), action_bytes);
+    if (count > 0) {
+        let filter: ptr = td_build_intent_filter(env, ptr(&actions[0]), count);
+        if (filter == ptr(0)) { free(action_bytes); return 0; }
+        let filter_global: ptr = td_jni_new_global_ref(env, filter);
+        td_jni_delete_local_ref(env, filter);
+        if (filter_global == ptr(0)) {
+            td_log(1, "broadcast unregister: filter NewGlobalRef failed");
+            free(action_bytes); return 0;
+        }
+        if (td_system_register_receiver(env, activity, g_td_receiver_obj, filter_global, ptr(0)) == 0) {
+            td_jni_delete_global_ref(env, filter_global);
+            free(action_bytes); return 0;
+        }
+        if (g_td_receiver_filter_obj != ptr(0)) {
+            td_jni_delete_global_ref(env, g_td_receiver_filter_obj);
+        }
+        g_td_receiver_filter_obj = filter_global;
+    } else {
+        if (td_system_unregister_receiver(env, activity, g_td_receiver_obj) == 0) {
+            free(action_bytes); return 0;
+        }
+        if (g_td_receiver_obj != ptr(0)) {
+            td_jni_delete_global_ref(env, g_td_receiver_obj);
+            g_td_receiver_obj = ptr(0);
+        }
+        if (g_td_receiver_filter_obj != ptr(0)) {
+            td_jni_delete_global_ref(env, g_td_receiver_filter_obj);
+            g_td_receiver_filter_obj = ptr(0);
+        }
+    }
+    td_receiver_remove_action(action_bytes);
+    td_rt_log_s(0, "broadcast receiver unregistered ", action_bytes, "");
+    free(action_bytes);
+    return 1;
+}
+fn td_broadcast_send(handle: ptr, action: ptr) : i32 {
+    if (action == ptr(0)) { return 0; }
+    if (td_rt_td_data(action) == ptr(0)) { return 0; }
+    let action_bytes: ptr = td_cstr_from_td(action);
+    if (action_bytes == ptr(0)) { return 0; }
+    td_rt_log_s(0, "broadcast send ", action_bytes, "");
+    let env: ptr = td_jni_env();
+    if (env == ptr(0)) { td_log(1, "broadcast send: no JNIEnv"); free(action_bytes); return 0; }
+    let activity: ptr = td_activity_jobject();
+    if (activity == ptr(0)) { td_log(1, "broadcast send: no activity"); free(action_bytes); return 0; }
+    let intent_cls: ptr = td_jni_find_class(env, "android/content/Intent");
+    if (td_jni_failed(env, intent_cls, "FindClass android/content/Intent") != 0) {
+        free(action_bytes); return 0;
+    }
+    let ctor: ptr = td_jni_get_method_id(env, intent_cls, "<init>", "(Ljava/lang/String;)V");
+    if (td_jni_failed(env, ctor, "GetMethodID Intent.<init>") != 0) {
+        td_jni_delete_local_ref(env, intent_cls);
+        free(action_bytes); return 0;
+    }
+    let action_jstr: ptr = td_jni_new_string_utf(env, action_bytes);
+    let bad: i32 = 0;
+    if (action_jstr == ptr(0)) { bad = 1; }
+    if (bad == 0) { if (td_jni_check_exception(env) != 0) { bad = 1; } }
+    if (bad != 0) {
+        td_log(1, "broadcast send: NewStringUTF failed");
+        td_jni_delete_local_ref(env, intent_cls);
+        free(action_bytes); return 0;
+    }
+    let intent: ptr = td_jni_new_object1(env, intent_cls, ctor, action_jstr);
+    td_jni_delete_local_ref(env, action_jstr);
+    bad = 0;
+    if (intent == ptr(0)) { bad = 1; }
+    if (bad == 0) { if (td_jni_check_exception(env) != 0) { bad = 1; } }
+    if (bad != 0) {
+        td_log(1, "broadcast send: new Intent failed");
+        td_jni_delete_local_ref(env, intent_cls);
+        free(action_bytes); return 0;
+    }
+    let act_cls: ptr = td_jni_get_object_class(env, activity);
+    if (td_jni_failed(env, act_cls, "GetObjectClass (activity)") != 0) {
+        td_rt_del2(env, intent, intent_cls);
+        free(action_bytes); return 0;
+    }
+    let pkg_mid: ptr = td_jni_get_method_id(env, act_cls, "getPackageName", "()Ljava/lang/String;");
+    if (td_jni_failed(env, pkg_mid, "GetMethodID getPackageName") != 0) {
+        td_jni_delete_local_ref(env, act_cls);
+        td_rt_del2(env, intent, intent_cls);
+        free(action_bytes); return 0;
+    }
+    let pkg_jstr: ptr = td_jni_call_object_method(env, activity, pkg_mid);
+    let pkg_ok: i32 = 0;
+    if (pkg_jstr != ptr(0)) {
+        if (td_jni_check_exception(env) == 0) { pkg_ok = 1; }
+    }
+    if (pkg_ok != 0) {
+        let set_pkg_mid: ptr = td_jni_get_method_id(env, intent_cls, "setPackage", "(Ljava/lang/String;)Landroid/content/Intent;");
+        if (td_jni_failed(env, set_pkg_mid, "GetMethodID Intent.setPackage") == 0) {
+            td_jni_call_object_method1(env, intent, set_pkg_mid, pkg_jstr);
+        }
+        td_jni_delete_local_ref(env, pkg_jstr);
+    }
+    let send_mid: ptr = td_jni_get_method_id(env, act_cls, "sendBroadcast", "(Landroid/content/Intent;)V");
+    if (td_jni_failed(env, send_mid, "GetMethodID sendBroadcast") != 0) {
+        td_jni_delete_local_ref(env, act_cls);
+        td_rt_del2(env, intent, intent_cls);
+        free(action_bytes); return 0;
+    }
+    td_jni_call_void_method1(env, activity, send_mid, intent);
+    td_jni_delete_local_ref(env, act_cls);
+    td_rt_del2(env, intent, intent_cls);
+    if (td_jni_check_exception_logged(env, "sendBroadcast") != 0) {
+        td_log(1, "broadcast send failed");
+        free(action_bytes); return 0;
+    }
+    td_rt_log_s(0, "broadcast send ", action_bytes, " sent");
+    free(action_bytes);
+    return 1;
+}
+fn td_unregister_receiver(activity_obj_in: ptr) : void {
+    if (td_receiver_action_count() == 0) { return; }
+    let env: ptr = td_jni_env();
+    if (env == ptr(0)) { td_log(1, "broadcast unregister: no JNIEnv"); return; }
+    let activity_obj: ptr = activity_obj_in;
+    if (activity_obj == ptr(0)) { activity_obj = td_activity_jobject(); }
+    if (activity_obj == ptr(0)) { td_log(1, "broadcast unregister: no activity"); return; }
+    let receiver: ptr = g_td_receiver_obj;
+    if (td_system_unregister_receiver(env, activity_obj, receiver) != 0) {
+        let i: i32 = 0;
+        while (i < TD_RECEIVER_MAX_ACTIONS) {
+            let e: ptr = td_rt_receiver_entry(i);
+            if (td_rt_load_i32(e) != 0) {
+                let a: ptr = load_ptr(td_rt_at7(e, 24));
+                if (a != ptr(0)) {
+                    td_rt_log_s(0, "broadcast receiver unregistered ", a, "");
+                }
+            }
+            i = i + 1;
+        }
+    }
+    if (receiver != ptr(0)) { td_jni_delete_global_ref(env, receiver); }
+    if (g_td_receiver_filter_obj != ptr(0)) {
+        td_jni_delete_global_ref(env, g_td_receiver_filter_obj);
+    }
+    td_receiver_clear_state();
+}
+fn td_is_current_activity(activity_obj: ptr) : i32 {
+    let env: ptr = td_jni_env();
+    let current: ptr = td_activity_jobject();
+    if (env != ptr(0)) { return td_jni_is_same_object(env, activity_obj, current); }
+    if (activity_obj == current) { return 1; }
+    return 0;
+}
+fn td_on_destroy(activity_obj: ptr) : void {
+    let unregister: i32 = 0;
+    if (g_td_receiver_owner == ptr(0)) { unregister = 1; }
+    if (g_td_receiver_owner == activity_obj) { unregister = 1; }
+    if (unregister != 0) {
+        td_unregister_receiver(activity_obj);
+    } else {
+        td_log(0, "broadcast unregister skipped: receiver owned by another instance");
+    }
+    let handle_to_fail: ptr = ptr(0);
+    if (td_is_current_activity(activity_obj) != 0) {
+        handle_to_fail = td_activity_handle();
+        td_set_activity_handle(ptr(0));
+    }
+    td_js_interface_release_all();
+    td_bridge_fail_handle(handle_to_fail);
+}
+
+// R7 half of td_test_reset_jni (R3 owns VM/env/cache; its reset calls
+// this hook). C order: carrier guard, JS guard, UI handler (locked,
+// R6 contract), ui-post fn reset (R6), JS hold table forget (no
+// global-ref deletes, fresh-process semantics).
+fn td_rt_reset_jni_r7() : void {
+    g_td_carrier_natives_registered = 0;
+    g_td_js_methods_registered = 0;
+    td_rt_clear_ui_handler();
+    td_test_set_ui_post_fn(ptr(0));
+    let i: i32 = 0;
+    while (i < g_td_js_interface_count) {
+        store_i64(td_rt_at7(ptr(&g_td_js_interfaces[0]), i64(i) * 8), 0);
+        i = i + 1;
+    }
+    g_td_js_interface_count = 0;
+}

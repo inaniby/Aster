@@ -37,6 +37,7 @@ extern fn td_panic_alloc(file_id: i32, line: i32) : void;
 extern fn td_log(is_warn: i32, msg: ptr) : void;
 extern fn td_activity_jobject() : ptr;
 extern fn td_rt_reset_carrier_jni_state() : void;
+extern fn td_rt_reset_jni_r7() : void;
 extern fn free(p: ptr) : void;
 extern fn memcpy(dst: ptr, src: ptr, n: i64) : ptr;
 extern fn memcmp(a: ptr, b: ptr, n: i64) : i32;
@@ -1170,17 +1171,22 @@ fn td_jni_cached_method(slot: i32) : ptr {
     return td_jni_slot_method_get(slot);
 }
 
-// Test-only reset (fresh-process simulation). The carrier half
-// (carrier/JS once-guards, UI handler, UI post fn, JS interface
-// table) is R5's td_rt_reset_carrier_jni_state, called here in the
-// C order (td_runtime.c 5944: VM/env/cache-ready, carrier state,
-// then the cache slots).
+// Test-only reset (fresh-process simulation). The carrier/JS half
+// (carrier+JS once-guards, UI handler under sched lock, UI post fn,
+// JS interface table; td_runtime.c 5949-5960) was implemented by
+// both R5 (td_rt_reset_carrier_jni_state, via extern globals) and
+// R7 (td_rt_reset_jni_r7, owning the globals, handler via the R6
+// td_rt_clear_ui_handler contract) while the batches ran in
+// parallel. Integration calls both: each half alone reproduces the
+// C lines exactly, the pair is idempotent, and each batch check
+// keeps testing its own half against C with the other stubbed.
 fn td_test_reset_jni() : void {
     g_td_java_vm = ptr(0);
     g_td_env = ptr(0);
     g_td_env_attached = 0;
     g_td_jni_cache_ready = 0;
     td_rt_reset_carrier_jni_state();
+    td_rt_reset_jni_r7();
     let n: i32 = 0;
     while (n < TD_JNI_CACHE_COUNT) {
         td_jni_slot_class_set(n, ptr(0));
