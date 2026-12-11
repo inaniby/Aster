@@ -2027,6 +2027,25 @@ void writeSharedObject(const std::string& path,std::vector<uint8_t>& text,
     std::string dynstr(1,'\0');
     std::vector<uint32_t> nameOff(exports.size());
     for(size_t i=0;i<exports.size();++i){nameOff[i]=(uint32_t)dynstr.size();dynstr+=exports[i].name;dynstr.push_back('\0');}
+    // Thread-locals get defined STT_TLS .dynsym entries after the exports,
+    // named as GNU ld names them (mangled only on a name collision): the
+    // GD descriptor relocations must reference the TLS symbol itself.
+    // Referencing STN_UNDEF with the offset in the addend made bionic
+    // write module id 0 into the descriptor on device (SDK 36, P5
+    // greeting round 2), and __tls_get_addr returned a small integer.
+    std::vector<uint32_t> tlsNameOff(nTls);
+    {
+        std::set<std::string> taken;
+        for(const auto& e:exports)taken.insert(e.name);
+        for(const auto& g:globals)taken.insert(g.name);
+        for(size_t i=0;i<nTls;++i){
+            std::string name=tlsGlobals[i].name;
+            if(taken.count(name))name="__aster_tls_"+name;
+            while(taken.count(name))name+="_";
+            taken.insert(name);
+            tlsNameOff[i]=(uint32_t)dynstr.size();dynstr+=name;dynstr.push_back('\0');
+        }
+    }
     // v0.23.51-dev: symbol-versioning string pool. The default version name and the
     // libc version requirement live in .dynstr so VERDEF/VERNEED can name them.
     auto addVerStr=[&](const std::string& s)->uint32_t{uint32_t o=(uint32_t)dynstr.size();dynstr+=s;dynstr.push_back('\0');return o;};
@@ -2041,8 +2060,11 @@ void writeSharedObject(const std::string& path,std::vector<uint8_t>& text,
     const uint32_t verLibcStr=addVerStr("libc.so.6");
     const uint32_t verGlibcStr=addVerStr("GLIBC_2.17");
     auto elfHash=[&](const char* q)->uint32_t{uint32_t h=0,g;for(;*q;++q){h=(h<<4)+((uint32_t)(unsigned char)*q);if((g=h&0xf0000000u))h^=g>>24;h&=~g;}return h;};
-    std::vector<Sym> dynsym(1+exports.size());
+    std::vector<Sym> dynsym(1+exports.size()+nTls);
     for(size_t i=0;i<exports.size();++i){Sym& s=dynsym[i+1];s.name=nameOff[i];s.info=0x12;s.other=0;s.shndx=S_TEXT;s.value=exports[i].offset;s.size=exports[i].size;}
+    // shndx is filled once the .tdata/.tbss section indices are known
+    // (below); st_value is the block offset, as GNU ld emits for STT_TLS.
+    for(size_t i=0;i<nTls;++i){Sym& s=dynsym[1+exports.size()+i];s.name=tlsNameOff[i];s.info=0x16;s.other=0;s.shndx=0;s.value=tlsGlobals[i].offset;s.size=tlsGlobals[i].size;}
     // v0.23.51-dev: .gnu.version — one 16-bit version index per .dynsym entry. The null
     // symbol is VER_NDX_LOCAL (0); every exported symbol belongs to the default "aster"
     // version (index 2). A shared object written here has no undefined imports, so no
@@ -2138,20 +2160,21 @@ void writeSharedObject(const std::string& path,std::vector<uint8_t>& text,
         }
     }
     if(hasInit){Rela& r=relas[nglobals+nFuncAddr];r.offset=initArrVaddr;r.info=1027;r.addend=(int64_t)(textVaddr+uint64_t(initOffset));}
-    // P5 device round 1: the thread-local descriptor pairs and their
-    // DTPMOD64/DTPOFF64 relocations. Both reference STN_UNDEF (this
-    // module): DTPMOD64 stores this module's TLS module id, DTPOFF64
-    // stores the variable's block offset from its addend -- the form GNU
-    // ld emits for a local `static __thread` under global-dynamic. The
+    // P5 device rounds 1-2: the thread-local descriptor pairs and their
+    // DTPMOD64/DTPOFF64 relocations. Both reference the variable's defined
+    // STT_TLS dynsym entry with addend 0 -- the form GNU ld emits for
+    // trad global-dynamic (st_value carries the block offset). The
     // offset word is also pre-filled in the file, as ld leaves it. This
-    // replaced the initial-exec TPREL64 slot bionic dlopen refuses.
+    // replaced first the initial-exec TPREL64 slot bionic dlopen refuses,
+    // then the STN_UNDEF descriptor form that got module id 0 on device.
     for(size_t i=0;i<nTls;++i){
         const uint64_t slot=gotVaddr+(nglobals+nFuncAddr+2*i)*8;
         for(int k=0;k<8;++k)got[(nglobals+nFuncAddr+2*i+1)*8+k]=uint8_t(tlsGlobals[i].offset>>(k*8));
+        const uint64_t tlsSymIdx=1+exports.size()+i;
         Rela& rm=relas[nglobals+nFuncAddr+(hasInit?1u:0u)+2*i];
-        rm.offset=slot;rm.info=kRelTlsDtmod;rm.addend=0;
+        rm.offset=slot;rm.info=(tlsSymIdx<<32)|kRelTlsDtmod;rm.addend=0;
         Rela& ro=relas[nglobals+nFuncAddr+(hasInit?1u:0u)+2*i+1];
-        ro.offset=slot+8;ro.info=kRelTlsDtoff;ro.addend=(int64_t)tlsGlobals[i].offset;
+        ro.offset=slot+8;ro.info=(tlsSymIdx<<32)|kRelTlsDtoff;ro.addend=0;
         symbolVaddr[gatTlsSymbol(tlsGlobals[i].name)]=slot;symbolKind[gatTlsSymbol(tlsGlobals[i].name)]=3;
     }
     for(const auto& e:exports){symbolVaddr[e.name]=textVaddr+e.offset;symbolKind[e.name]=0;}
@@ -2269,6 +2292,8 @@ void writeSharedObject(const std::string& path,std::vector<uint8_t>& text,
     const int kShnumAll=kShnum+(hasDebugLine?1:0)+(hasDebugInfo?2:0)+(hasEhFrame?2:0)+3+nTlsSec;
     const int kVerBase=kShnumAll-3;
     const int kTdataIdx=kVerBase-nTlsSec,kTbssIdx=hasTdata?kTdataIdx+1:kTdataIdx;
+    for(size_t i=0;i<nTls;++i)
+        dynsym[1+exports.size()+i].shndx=(uint16_t)(tlsGlobals[i].kind==4?(hasTdata?kTdataIdx:kTbssIdx):(hasTbss?kTbssIdx:kTdataIdx));
     // Source-level symbols: every exported function and every defined global/array. Synthetic
     // internal routines (__aster_init*) are already in .dynsym but are not source-level names.
     std::vector<OutSym> outSymbols;outSymbols.reserve(exports.size()+nglobals);
@@ -2542,15 +2567,49 @@ void writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     const bool hasDebugLine=!spec.debugLine.empty();
     const uint32_t gnuSymOffset=1, gnuBloomShift=6;
     auto gnuHashName=[](const char* q)->uint32_t{uint32_t h=5381;for(;*q;++q)h=h*33u+(uint8_t)*q;return h;};
-    struct GnuDef { bool isGlobal; size_t sourceIndex; uint32_t hash; uint32_t bucket; std::string name; };
-    const uint32_t gnuBucketCount=(uint32_t)std::max<size_t>(1,(nExp+nDef)/2);
-    const uint32_t gnuBloomCount=[&](){uint32_t n=1;while(n<std::max<size_t>(1,(nExp+nDef+7)/8))n<<=1;return n;}();
-    std::vector<GnuDef> gnuDefs; gnuDefs.reserve(nExp+nDef);
-    for(size_t i=0;i<nExp;++i){uint32_t h=gnuHashName(spec.exports[i].name.c_str());gnuDefs.push_back({false,i,h,h%gnuBucketCount,spec.exports[i].name});}
-    for(size_t i=0;i<nDef;++i){uint32_t h=gnuHashName(globals[i].name.c_str());gnuDefs.push_back({true,i,h,h%gnuBucketCount,globals[i].name});}
+    // kind: 0 = export, 1 = ordinary global, 2 = thread-local (STT_TLS).
+    // A thread-local DOES get a defined STT_TLS .dynsym entry: the GD
+    // descriptor relocations must reference it. The round-1 form referenced
+    // STN_UNDEF with the offset in the addend; on device (SDK 36, P5
+    // greeting round 2) bionic wrote module id 0 into the descriptor and
+    // __tls_get_addr returned a small integer (DTV count + offset) instead
+    // of an address. GNU ld's trad-GD output (checked against aarch64
+    // gcc -mtls-dialect=trad linked with the NDK libc stub) references the
+    // TLS symbol itself with addend 0, st_value = block offset.
+    struct GnuDef { int kind; size_t sourceIndex; uint32_t hash; uint32_t bucket; std::string name; };
+    const size_t nGnuDef=nExp+nDef+nTls;
+    const uint32_t gnuBucketCount=(uint32_t)std::max<size_t>(1,nGnuDef/2);
+    const uint32_t gnuBloomCount=[&](){uint32_t n=1;while(n<std::max<size_t>(1,(nGnuDef+7)/8))n<<=1;return n;}();
+    // The TLS dynsym name is the variable's own name, as GNU ld emits,
+    // unless taken by an export/global/import/another thread-local; then
+    // it is mangled, because the descriptor relocations bind by index and
+    // must not collide with or interpose the other definition.
+    std::vector<std::string> tlsDynName(nTls);
+    {
+        std::set<std::string> taken;
+        for(const auto& e:spec.exports)taken.insert(e.name);
+        for(const auto& g:globals)taken.insert(g.name);
+        for(const auto& n:spec.importFuncs)taken.insert(n);
+        for(const auto& n:spec.importObjects)taken.insert(n);
+        for(size_t i=0;i<nTls;++i){
+            std::string name=tlsGlobals[i].name;
+            if(taken.count(name))name="__aster_tls_"+name;
+            while(taken.count(name))name+="_";
+            taken.insert(name);
+            tlsDynName[i]=name;
+        }
+    }
+    std::vector<GnuDef> gnuDefs; gnuDefs.reserve(nGnuDef);
+    for(size_t i=0;i<nExp;++i){uint32_t h=gnuHashName(spec.exports[i].name.c_str());gnuDefs.push_back({0,i,h,h%gnuBucketCount,spec.exports[i].name});}
+    for(size_t i=0;i<nDef;++i){uint32_t h=gnuHashName(globals[i].name.c_str());gnuDefs.push_back({1,i,h,h%gnuBucketCount,globals[i].name});}
+    for(size_t i=0;i<nTls;++i){uint32_t h=gnuHashName(tlsDynName[i].c_str());gnuDefs.push_back({2,i,h,h%gnuBucketCount,tlsDynName[i]});}
     std::stable_sort(gnuDefs.begin(),gnuDefs.end(),[](const GnuDef& a,const GnuDef& b){return a.bucket<b.bucket;});
     std::map<std::string,uint32_t> dynIndex;
-    for(size_t i=0;i<gnuDefs.size();++i)dynIndex[gnuDefs[i].name]=gnuSymOffset+(uint32_t)i;
+    std::vector<uint32_t> tlsDynIndex(nTls,0);
+    for(size_t i=0;i<gnuDefs.size();++i){
+        dynIndex[gnuDefs[i].name]=gnuSymOffset+(uint32_t)i;
+        if(gnuDefs[i].kind==2)tlsDynIndex[gnuDefs[i].sourceIndex]=gnuSymOffset+(uint32_t)i;
+    }
     // v0.23.81-dev (ELF-P2-2): one name may arrive as both a PLT function
     // import and a GOT object import (one TU calls `extern fn f`, another
     // reads `extern let f`). .dynsym must hold it once: the old code indexed
@@ -2574,9 +2633,10 @@ void writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     // ---- .dynstr / .dynsym naming ------------------------------------------------------------
     std::string dynstr(1,'\0');
     auto addDynStr=[&](const std::string& s)->uint32_t{uint32_t o=(uint32_t)dynstr.size();dynstr+=s;dynstr.push_back('\0');return o;};
-    std::vector<uint32_t> expName(nExp),glName(nDef),ifName(nIF),ioName(nIO);
+    std::vector<uint32_t> expName(nExp),glName(nDef),tlsName(nTls),ifName(nIF),ioName(nIO);
     for(size_t i=0;i<nExp;++i)expName[i]=addDynStr(spec.exports[i].name);
     for(size_t i=0;i<nDef;++i)glName[i]=addDynStr(globals[i].name);
+    for(size_t i=0;i<nTls;++i)tlsName[i]=addDynStr(tlsDynName[i]);
     for(size_t i=0;i<nIF;++i)ifName[i]=addDynStr(spec.importFuncs[i]);
     for(size_t i=0;i<nIO;++i)ioName[i]=addDynStr(spec.importObjects[i]);
     const uint32_t sonameOff=spec.soname.empty()?0:addDynStr(spec.soname);
@@ -2629,7 +2689,7 @@ void writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     // ---- fixed layout (link-time vaddr == file offset, load base 0) ---------------------------
     const uint64_t textVaddr=pageSize,textOff=pageSize,textEnd=textOff+text.size();
     const uint64_t pltOff=alignUp(textEnd,16),pltSize=16*nIF;
-    const uint64_t nsym=1+nExp+nDef+nDynImp;
+    const uint64_t nsym=1+nExp+nDef+nTls+nDynImp;
     const uint64_t dynsymOff=alignUp(pltOff+pltSize,8),dynsymSize=nsym*sizeof(Sym);
     const uint64_t dynstrOff=dynsymOff+dynsymSize,dynstrSize=dynstr.size();
     const uint32_t nchain=(uint32_t)nsym,nbucket=nchain<3?3u:nchain;
@@ -2760,18 +2820,20 @@ void writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
         Rela r{};r.offset=slot;r.info=((uint64_t)dynIndex.at(spec.importObjects[i])<<32)|1025;r.addend=0;relas.push_back(r); // R_AARCH64_GLOB_DAT
         gatAddr[gatSymbol(spec.importObjects[i])]=slot;
     }
-    // P5 device round 1: the thread-local descriptor pairs, appended
+    // P5 device rounds 1-2: the thread-local descriptor pairs, appended
     // past every GLOB_DAT so the RELATIVE run the loader fast-paths
-    // stays unbroken. DTPMOD64/DTPOFF64 both reference STN_UNDEF (this
-    // module); the DTPOFF addend is the variable's block offset, also
-    // pre-filled into the pair's second word as GNU ld leaves it. This
-    // replaced the initial-exec TPREL64 slot bionic dlopen refuses
-    // ("TLS symbol \"(null)\" ... using IE access model", SDK 36).
+    // stays unbroken. DTPMOD64/DTPOFF64 both reference the variable's
+    // defined STT_TLS dynsym entry with addend 0 (st_value is the block
+    // offset, also pre-filled into the pair's second word as GNU ld
+    // leaves it). This replaced first the initial-exec TPREL64 slot
+    // bionic dlopen refuses ("TLS symbol \"(null)\" ... using IE access
+    // model", SDK 36), then the STN_UNDEF descriptor form that got
+    // module id 0 written on device and crashed in td_jni_env.
     for(size_t i=0;i<nTls;++i){
         const uint64_t slot=gotVaddr+8*(nDef+nIO+nFunc+2*i);
         put64(got,8*(nDef+nIO+nFunc+2*i+1),tlsGlobals[i].offset);
-        Rela rm{};rm.offset=slot;rm.info=kRelTlsDtmod;rm.addend=0;relas.push_back(rm);
-        Rela ro{};ro.offset=slot+8;ro.info=kRelTlsDtoff;ro.addend=(int64_t)tlsGlobals[i].offset;relas.push_back(ro);
+        Rela rm{};rm.offset=slot;rm.info=(uint64_t(tlsDynIndex[i])<<32)|kRelTlsDtmod;rm.addend=0;relas.push_back(rm);
+        Rela ro{};ro.offset=slot+8;ro.info=(uint64_t(tlsDynIndex[i])<<32)|kRelTlsDtoff;ro.addend=0;relas.push_back(ro);
         gatAddr[gatTlsSymbol(tlsGlobals[i].name)]=slot;
     }
     std::vector<uint8_t> plt((size_t)pltSize,0);
@@ -2800,9 +2862,12 @@ void writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     // ---- .dynsym (null, bucket-sorted definitions, then undefined imports) --------------------
     std::vector<Sym> dynsym((size_t)nsym);
     for(size_t j=0;j<gnuDefs.size();++j){const auto& d=gnuDefs[j];Sym& sym=dynsym[gnuSymOffset+j];
-        if(!d.isGlobal){const auto& e=spec.exports[d.sourceIndex];sym.name=expName[d.sourceIndex];sym.info=0x12;sym.shndx=S_TEXT;sym.value=textVaddr+e.offset;sym.size=e.size;}
-        else {const auto& g=globals[d.sourceIndex];sym.name=glName[d.sourceIndex];sym.info=0x11;sym.shndx=g.kind==1?S_DATA:(g.kind==3?S_RODATA:S_BSS);
-            sym.value=g.kind==1?dataVaddr+g.offset:(g.kind==3?rodataVaddr+g.offset:bssVaddr+g.offset);sym.size=g.size;}}
+        if(d.kind==0){const auto& e=spec.exports[d.sourceIndex];sym.name=expName[d.sourceIndex];sym.info=0x12;sym.shndx=S_TEXT;sym.value=textVaddr+e.offset;sym.size=e.size;}
+        else if(d.kind==1){const auto& g=globals[d.sourceIndex];sym.name=glName[d.sourceIndex];sym.info=0x11;sym.shndx=g.kind==1?S_DATA:(g.kind==3?S_RODATA:S_BSS);
+            sym.value=g.kind==1?dataVaddr+g.offset:(g.kind==3?rodataVaddr+g.offset:bssVaddr+g.offset);sym.size=g.size;}
+        else {const auto& g=tlsGlobals[d.sourceIndex];sym.name=tlsName[d.sourceIndex];sym.info=0x16;
+            sym.shndx=g.kind==4?(S_TDATA?S_TDATA:S_TBSS):(S_TBSS?S_TBSS:S_TDATA);
+            sym.value=g.offset;sym.size=g.size;}}
     for(size_t i=0;i<nIF;++i){Sym& sym=dynsym[dynIndex.at(spec.importFuncs[i])];sym.name=ifName[i];sym.info=0x12;sym.shndx=0;sym.value=0;sym.size=0;}
     // v0.23.81-dev (ELF-P2-2): a name imported both ways keeps the single
     // FUNC entry above: it is the address the GLOB_DAT relocation must bind

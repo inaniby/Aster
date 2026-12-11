@@ -2395,16 +2395,24 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
         }
         ck.check(name + " undefined symbols", bad.empty(), detail);
     }
-    // Initial-exec TLS relocations must not appear in a dlopen'd
-    // library: bionic refuses R_AARCH64_TLS_TPREL64 (1030) at dlopen
-    // time ("TLS symbol \"(null)\" in dlopened ... using IE access
-    // model", SDK 36 device failure, P5 greeting round 1) because a
-    // dlopened module has no static-TLS allocation for the IE offset
-    // to land in. Global-dynamic (DTPMOD64/DTPOFF64 + __tls_get_addr)
-    // is the model that always loads. Scan both relocation tables
-    // straight from the dynamic tags, per the ELF spec.
+    // TLS relocation model must be dlopen-safe on bionic, in the exact
+    // form a reference linker emits (GNU ld trad global-dynamic, checked
+    // against aarch64 gcc -mtls-dialect=trad + NDK libc stub):
+    //  - No initial-exec R_AARCH64_TLS_TPREL64 (1030): bionic refuses it
+    //    at dlopen ("TLS symbol \"(null)\" in dlopened ... using IE
+    //    access model", SDK 36 device failure, P5 greeting round 1).
+    //  - Every global-dynamic R_AARCH64_TLS_DTPMOD64 (1028) /
+    //    R_AARCH64_TLS_DTPREL64 (1029) descriptor relocation must
+    //    reference a defined STT_TLS dynsym entry. The STN_UNDEF form
+    //    (offset in the addend) got module id 0 written into the
+    //    descriptor on device (SDK 36, P5 greeting round 2) and
+    //    __tls_get_addr returned a small integer instead of an address.
+    // Scan both relocation tables straight from the dynamic tags and
+    // resolve symbol indices against DT_SYMTAB, per the ELF spec.
     {
         uint64_t tprelCount = 0, firstOff = 0, firstSym = 0;
+        uint64_t gdCount = 0, badGdCount = 0, firstBadOff = 0,
+                 firstBadSym = 0;
         bool relaOk = relaEnt >= 24;
         auto scanRela = [&](uint64_t va, uint64_t sz) {
             if (!va || !sz) return;
@@ -2415,30 +2423,74 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
             }
             for (uint64_t p = off; p + 24 <= off + sz; p += relaEnt) {
                 uint64_t info = b.u64(size_t(p) + 8);
-                if ((info & 0xffffffffu) == 1030) {  // R_AARCH64_TLS_TPREL64
+                uint32_t type = uint32_t(info & 0xffffffffu);
+                uint64_t symIdx = info >> 32;
+                if (type == 1030) {  // R_AARCH64_TLS_TPREL64
                     if (tprelCount == 0) {
                         firstOff = b.u64(size_t(p));
-                        firstSym = info >> 32;
+                        firstSym = symIdx;
                     }
                     tprelCount++;
+                } else if (type == 1028 || type == 1029) {
+                    // DTPMOD64 / DTPREL64: symbol must be a defined
+                    // STT_TLS (type 6, shndx != SHN_UNDEF) dynsym entry.
+                    gdCount++;
+                    bool symOk = false;
+                    if (symIdx != 0 && symIdx < symCount &&
+                        syment >= 24) {
+                        size_t sp = size_t(symOff + symIdx * syment);
+                        if (b.ok(sp, 24)) {
+                            uint8_t sinfo = b.u8(sp + 4);
+                            uint16_t sshndx = b.u16(sp + 6);
+                            symOk = (sinfo & 0xf) == 6 && sshndx != 0;
+                        }
+                    }
+                    if (!symOk) {
+                        if (badGdCount == 0) {
+                            firstBadOff = b.u64(size_t(p));
+                            firstBadSym = symIdx;
+                        }
+                        badGdCount++;
+                    }
                 }
             }
         };
         scanRela(relaVa, relaSz);
         scanRela(jmprelVa, pltrelSz);
-        ck.check(name + " tls relocations", relaOk && tprelCount == 0,
+        bool tlsOk = relaOk && tprelCount == 0 && badGdCount == 0;
+        ck.check(name + " tls relocations", tlsOk,
                  !relaOk
                      ? "DT_RELA/DT_JMPREL range unresolvable inside PT_LOAD"
-                     : tprelCount == 0
-                           ? "no R_AARCH64_TLS_TPREL64 (initial-exec) "
-                             "relocations; dlopen-safe TLS model"
-                           : num(tprelCount) +
+                     : tprelCount != 0
+                           ? num(tprelCount) +
                                  " R_AARCH64_TLS_TPREL64 (initial-exec) "
                                  "relocation(s), first at offset " +
                                  num(firstOff) + " symbol index " +
                                  num(firstSym) +
                                  "; bionic dlopen refuses IE TLS in a "
-                                 "dlopened library");
+                                 "dlopened library"
+                           : badGdCount != 0
+                                 ? num(badGdCount) + " of " +
+                                       num(gdCount) +
+                                       " DTPMOD64/DTPREL64 relocation(s) "
+                                       "do not reference a defined STT_TLS "
+                                       "symbol, first at offset " +
+                                       num(firstBadOff) +
+                                       " symbol index " +
+                                       num(firstBadSym) +
+                                       "; bionic writes module id 0 for "
+                                       "the STN_UNDEF form and "
+                                       "__tls_get_addr returns a small "
+                                       "integer"
+                                 : "no R_AARCH64_TLS_TPREL64 "
+                                   "(initial-exec) relocations" +
+                                       (gdCount
+                                            ? "; " + num(gdCount) +
+                                                  " DTPMOD64/DTPREL64 "
+                                                  "relocation(s) reference "
+                                                  "defined STT_TLS symbols"
+                                            : "") +
+                                       "; dlopen-safe TLS model");
     }
     // Entry symbol is reported either way: a native-carrier .so is
     // expected to export ANativeActivity_onCreate and an
