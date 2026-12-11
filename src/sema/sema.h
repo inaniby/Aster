@@ -32,16 +32,13 @@
 
 namespace aster {
 
-// Constant folding and comparison classification (defined in sema.cpp).
+// Constant folding helpers (defined in sema.cpp).
 bool constantShape(const Expr& e);
 bool foldedIndex(const Expr& index, int64_t& value);
 bool boolArrayValue(const Expr& e, int64_t& out);
 bool isComparison(Expr::Kind k);
 bool isNullConstant(const Expr& e);
 bool tyAssignable(Ty to, Ty from, const Expr& e);
-int comparisonCond(Expr::Kind k, bool unsignedCompare = false);
-std::string gatSymbol(const std::string& n);
-std::string gatTlsSymbol(const std::string& n);
 
 #if ASTER_CN_FRONTEND_AVAILABLE
 // CN class upcast check (defined in src/aster.cpp, beside the

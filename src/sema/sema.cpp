@@ -122,39 +122,5 @@ bool tyAssignable(Ty to,Ty from,const Expr& e){
     if(wt==wf)return (to==Ty::I32&&from==Ty::U32)||(to==Ty::U32&&from==Ty::I32)||(to==Ty::U32&&tyIsUnsigned(from))||(to==Ty::U64&&from==Ty::I64);
     return true;                                    // u8/u16 -> wider: zero-extension is lossless
 }
-// AArch64 condition code for a comparison: eq, ne, lt, le, gt, ge. The ordered
-// comparisons have two spellings — LO/LS/HI/HS compare the operands as unsigned
-// values, LT/LE/GT/GE as signed ones (v0.23.2-dev). eq/ne do not care.
-int comparisonCond(Expr::Kind k,bool unsignedCompare){
-    switch(k){
-        case Expr::Eq: return 0;
-        case Expr::Ne: return 1;
-        case Expr::Lt: return unsignedCompare?3:11;   // LO : LT
-        case Expr::Le: return unsignedCompare?9:13;   // LS : LE
-        case Expr::Gt: return unsignedCompare?8:12;   // HI : GT
-        default:       return unsignedCompare?2:10;   // HS : GE
-    }
-}
-// Name of the GOT-style address slot that stands in for a global in shared-object output.
-std::string gatSymbol(const std::string& n){return "__aster_gat_"+n;}
-// v0.23.52-dev: the same slot for a thread-local global in shared-object output.
-// Initial-exec addresses a TLS variable as `TPIDR_EL0 + offset`, and in a shared
-// object the offset is not a link-time constant — the loader computes it once per
-// module — so it lives in a GOT slot filled by an R_AARCH64_TLS_TPREL64
-// relocation instead of in an immediate. The slot's name is deliberately its own:
-// a TLS slot must never be confused with the ordinary `__aster_gat_` one, which
-// holds an absolute address and is filled by R_AARCH64_RELATIVE.
-// Like gatSymbol above it names a local slot, not a dynamic symbol: the TPREL
-// relocation carries the block offset in its addend and references STN_UNDEF,
-// which is exactly what GNU ld emits for a local `static __thread` (checked
-// against `-fPIC -shared -ftls-model=initial-exec`), so nothing here reaches
-// .dynsym and the version/hash sections built in v0.23.51-dev stay untouched.
-// v0.23.52-dev: it is spelled as a GAT of the TLS symbol, not as a sibling of
-// it. A PIC object carries a thread-local under `__aster_tls_<name>`, so the
-// slot that names it is the ordinary `__aster_gat_` of that name — which keeps
-// the "strip `__aster_gat_`, then strip `__aster_tls_`" rule a link already
-// applies intact, and keeps a TLS slot out of the same namespace as a plain
-// `__aster_tlsgat_` name would have been ambiguous about.
-std::string gatTlsSymbol(const std::string& n){return gatSymbol("__aster_tls_"+n);}
 
 } // namespace aster
