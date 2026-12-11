@@ -2,6 +2,7 @@
 // P1: moved verbatim out of src/aster.cpp (no semantic change).
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <map>
 #include <set>
@@ -25,6 +26,18 @@ namespace aster {
 // through this constant, so they cannot disagree with the macro above.
 inline constexpr const char* kVersion = ASTER_VERSION_STRING;
 
+// Milliseconds since a steady-clock mark (build --verbose timings).
+// P1: moved here from src/aster.cpp (buildApk and the CLI both use it).
+inline long long msSince(std::chrono::steady_clock::time_point t0){
+    return (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now()-t0).count();
+}
+// Microseconds since a steady-clock mark (Phase 3 completion timings:
+// the whole lookup is sub-millisecond, so ms resolution reads 0).
+inline long long usSince(std::chrono::steady_clock::time_point t0){
+    return (long long)std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now()-t0).count();
+}
 
 
 // The directory a path lives in, or "" when it has none. A relative path

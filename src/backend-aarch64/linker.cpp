@@ -1581,18 +1581,6 @@ ParsedObject parseObject(const std::string& input){
     return result;
 }
 
-// Milliseconds since a steady-clock mark (build --verbose timings).
-long long msSince(std::chrono::steady_clock::time_point t0){
-    return (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now()-t0).count();
-}
-// Microseconds since a steady-clock mark (Phase 3 completion timings:
-// the whole lookup is sub-millisecond, so ms resolution reads 0).
-long long usSince(std::chrono::steady_clock::time_point t0){
-    return (long long)std::chrono::duration_cast<std::chrono::microseconds>(
-        std::chrono::steady_clock::now()-t0).count();
-}
-
 // Size of a named section in an in-memory ELF image (0 when absent or malformed).
 uint64_t elfSectionSize(const std::vector<uint8_t>& elf,const char* want){
     if(elf.size()<sizeof(Ehdr))return 0;

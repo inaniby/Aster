@@ -269,10 +269,6 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
 
 std::string baseNameOf(const std::string& p);
 
-long long msSince(std::chrono::steady_clock::time_point t0);
-
-long long usSince(std::chrono::steady_clock::time_point t0);
-
 uint64_t elfSectionSize(const std::vector<uint8_t>& elf,const char* want);
 
 void dbgPatchAddress(std::vector<uint8_t>& bytes,uint64_t site,uint64_t value);
