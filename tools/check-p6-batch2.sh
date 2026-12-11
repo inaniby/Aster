@@ -6,8 +6,10 @@
 #      anonymous-class annotations, package-level annotations,
 #      split-@code try, nested generics >>, count-loop holes, tuple
 #      conversion. With ASTER_OLD set (pre-segment binary) every
-#      fixture must FAIL there and pass here (old-fail/new-pass);
-#      ctor-fragment must classify TD-F-504 here.
+#      fixture must FAIL there and pass here (old-fail/new-pass).
+#      ctor-fragment classified TD-F-504 in the second segment;
+#      since the third segment (S4-AT-7 (a) member-fragment
+#      extension) it parses here and must still fail on ASTER_OLD.
 #   2. Runtime primitives: array length header + str_concat true
 #      definitions; runtime-primitives.t asserts total=42 in its
 #      static initializer and runs under qemu (exit 0). With
@@ -21,7 +23,7 @@
 #   5. Demo2 dual-carrier APKs build + verify-t-apk PASS, hashes
 #      printed. Device result is NOT claimed here.
 #   6. Batch-2 42-file first-error retest distribution (upstream
-#      present only): PASS / TD-F-504 / TD-F-201 counts asserted.
+#      present only): PASS=42 since the third segment.
 # Env: ASTER (default build/aster; built under flock if missing),
 # ASTER_OLD (optional pre-segment binary for regression legs).
 set -eu
@@ -75,17 +77,15 @@ for name in $FIXTURES; do
     fi
     echo "PASS fixture $name"
 done
-# Constructor member fragment classifies TD-F-504, not TD-F-201.
-if "$ASTER" diagnose-t examples/p6-batch2-syntax/ctor-fragment.t \
-        >"$WORK/ctor.out" 2>&1; then
-    fail "ctor-fragment unexpectedly parses"
-fi
-grep -q "TD-F-504" "$WORK/ctor.out" || fail "ctor-fragment not 504"
+# Constructor member fragment: TD-F-504 in the second segment,
+# accepted since the third segment (S4-AT-7 (a)).
+"$ASTER" diagnose-t examples/p6-batch2-syntax/ctor-fragment.t \
+    >/dev/null 2>&1 || fail "ctor-fragment does not parse"
 if [ -n "${ASTER_OLD:-}" ]; then
-    "$ASTER_OLD" diagnose-t examples/p6-batch2-syntax/ctor-fragment.t \
-        >"$WORK/ctor-old.out" 2>&1 || true
-    grep -q "TD-F-201" "$WORK/ctor-old.out" \
-        || fail "ctor-fragment old classification changed"
+    if "$ASTER_OLD" diagnose-t examples/p6-batch2-syntax/ctor-fragment.t \
+            >"$WORK/ctor-old.out" 2>&1; then
+        fail "ctor-fragment unexpectedly parses on old binary"
+    fi
 fi
 # Tuple conversion is a lowering extension: parse passes on both,
 # lowering must fail on the old binary and pass here.
@@ -303,11 +303,12 @@ if [ -d "$LIB" ]; then
         esac
     done
     echo "42-file distribution: PASS=$n_pass TD-F-504=$n_504 TD-F-201=$n_201 other=$n_other"
-    [ "$n_pass" -eq 14 ] || fail "42-file PASS count $n_pass != 14"
-    [ "$n_504" -eq 27 ] || fail "42-file 504 count $n_504 != 27"
-    [ "$n_201" -eq 1 ] || fail "42-file 201 count $n_201 != 1"
+    # Third segment: member fragments accepted, all 42 parse.
+    [ "$n_pass" -eq 42 ] || fail "42-file PASS count $n_pass != 42"
+    [ "$n_504" -eq 0 ] || fail "42-file 504 count $n_504 != 0"
+    [ "$n_201" -eq 0 ] || fail "42-file 201 count $n_201 != 0"
     [ "$n_other" -eq 0 ] || fail "42-file other count $n_other != 0"
-    pass "42-file distribution PASS=14 504=27 201=1"
+    pass "42-file distribution PASS=42"
 else
     echo "SKIP: upstream library not present at $LIB"
 fi
