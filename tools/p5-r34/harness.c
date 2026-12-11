@@ -125,6 +125,14 @@ void* td_activity_jobject(void) { return g_activity; }
 // R5 carrier half of td_test_reset_jni: no carrier state exists in
 // this harness (R5 differential covers it), so the hook is a no-op.
 void td_rt_reset_carrier_jni_state(void) {}
+/* td_runtime_common.ast (R8) td_on_destroy deps: not exercised by
+   the R3/R4 differential; weak stubs satisfy the link. */
+__attribute__((weak)) void td_unregister_receiver(void* a) { (void)a; }
+__attribute__((weak)) void* td_activity_handle(void) { return NULL; }
+__attribute__((weak)) void td_set_activity_handle(void* h) { (void)h; }
+__attribute__((weak)) void td_js_interface_release_all(void) {}
+__attribute__((weak)) void td_bridge_fail_handle(void* h) { (void)h; }
+__attribute__((weak)) void* g_td_receiver_owner = NULL;
 
 // backend-emitted cache slots
 void* __td_jni_class_0; void* __td_jni_method_0;

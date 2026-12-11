@@ -146,6 +146,10 @@ void td_js_interface_release_all(void) {
   printf("R7 js_interface_release_all\n");
   fflush(stdout);
 }
+/* R8: td_test_reset_jni calls both reset halves; the R7 half is
+   stubbed here (R5 half is the real one under test, and vice versa
+   in the R7 differential). */
+void td_rt_reset_jni_r7(void) {}
 static void td_receiver_clear_state(void) {
   printf("R7 receiver_clear_state\n");
   fflush(stdout);

@@ -61,11 +61,12 @@ REPO="$REPO" WORK="$WORK" python3 - <<'PY'
 import os, re
 repo, work = os.environ["REPO"], os.environ["WORK"]
 parts = []
-seen_fn, seen_const = set(), set()
-defined = set()
+seen_fn, seen_const, seen_let = set(), set(), set()
+defined, defined_let = set(), set()
 for name in ("td_runtime_common.ast", "td_runtime_r3.ast", "td_runtime_r4.ast", "td_runtime_r7.ast"):
     src = open(os.path.join(repo, "src/runtime", name)).read()
     defined |= set(re.findall(r"^fn (\w+)", src, re.M))
+    defined_let |= set(re.findall(r"^(?:tls )?let (\w+)", src, re.M))
 for name in ("td_runtime_common.ast", "td_runtime_r3.ast", "td_runtime_r4.ast", "td_runtime_r7.ast"):
     src = open(os.path.join(repo, "src/runtime", name)).read()
     kept = []
@@ -75,6 +76,11 @@ for name in ("td_runtime_common.ast", "td_runtime_r3.ast", "td_runtime_r4.ast", 
             if m.group(1) in seen_fn or m.group(1) in defined:
                 continue
             seen_fn.add(m.group(1))
+        m = re.match(r"^extern let (\w+)", line)
+        if m:
+            if m.group(1) in seen_let or m.group(1) in defined_let:
+                continue
+            seen_let.add(m.group(1))
         m = re.match(r"^fn (\w+)", line)
         if m:
             seen_fn.add(m.group(1))

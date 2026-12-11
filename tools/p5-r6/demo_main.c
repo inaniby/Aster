@@ -59,6 +59,9 @@ void* td_string_from_cstr(const char* s, int64_t len) {
   out->len = len; out->data = s; return out;
 }
 const char* td_rt_task_error_text(void*);
+/* R8: sched/TTS lock storage single-defined in R5/R7. */
+char g_td_sched_lock[64] __attribute__((aligned(8)));
+char g_td_tts_lock[64] __attribute__((aligned(8)));
 int32_t td_task_is_done(void*);
 int32_t td_task_state(void*);
 int32_t td_task_error_code(void*);

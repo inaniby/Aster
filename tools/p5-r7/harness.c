@@ -226,6 +226,9 @@ void td_rt_clear_ui_handler(void) {
   g_td_ui_handler = NULL;
   printf("STUB sched_unlock\n");
 }
+/* R8: td_test_reset_jni calls both reset halves; the R5 half is
+   stubbed here (R7 half is the real one under test). */
+void td_rt_reset_carrier_jni_state(void) {}
 #endif
 // Backend cache slots.
 void* __td_jni_class_0; void* __td_jni_method_0;
