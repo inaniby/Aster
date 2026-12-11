@@ -56,10 +56,12 @@ struct Body {
                 const std::vector<uint16_t>& regs) {
         if (regs.size() > 5)
             detail::fail("carrier invoke with more than 5 registers");
+        // 35c first unit is A|G|op: A (bits 12-15) is the argument
+        // count, G (bits 8-11) is the fifth register.
         uint16_t first = opcode;
-        first |= static_cast<uint16_t>(regs.size() << 8);
+        first |= static_cast<uint16_t>(regs.size() << 12);
         if (regs.size() == 5)
-            first |= static_cast<uint16_t>(regs[4] << 12);
+            first |= static_cast<uint16_t>(regs[4] << 8);
         unit(first);
         DexRefFixup fixup;
         fixup.kind = DexRefFixup::Kind::Method;

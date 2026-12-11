@@ -985,15 +985,15 @@ void checkCodeItem(Checker& ck, const DexInfo& d, const std::string& name,
                 regs = {uint32_t(u0 >> 8)};
                 refIdx = uint32_t(U(1)) | (uint32_t(U(2)) << 16); break;
             case k35c: case k45cc: {
-                // 35c first unit is B|A|op: A (bits 8-11) is the
-                // argument count, B (bits 12-15) is register G.
-                uint32_t count = (u0 >> 8) & 0xf;
+                // 35c first unit is A|G|op: A (bits 12-15) is the
+                // argument count, G (bits 8-11) is register G (5th).
+                uint32_t count = u0 >> 12;
                 if (count > 5) refErr = "invoke arg count > 5 at " + num(pc);
                 uint32_t all[5] = {uint32_t(U(2) & 0xf),
                                    uint32_t((U(2) >> 4) & 0xf),
                                    uint32_t((U(2) >> 8) & 0xf),
                                    uint32_t(U(2) >> 12),
-                                   uint32_t(u0 >> 12)};
+                                   uint32_t((u0 >> 8) & 0xf)};
                 for (uint32_t i = 0; i < std::min(count, 5u); i++)
                     regs.push_back(all[i]);
                 refIdx = U(1);
@@ -1046,7 +1046,7 @@ void checkCodeItem(Checker& ck, const DexInfo& d, const std::string& name,
                             if (desc == u"J" || desc == u"D") want += 1;
                         }
                     }
-                    uint32_t got = (info.fmt == k35c) ? ((u0 >> 8) & 0xf)
+                    uint32_t got = (info.fmt == k35c) ? (u0 >> 12)
                                                       : (u0 >> 8);
                     if (got != want && refErr.empty())
                         refErr = "invoke arg count " + num(got) +
