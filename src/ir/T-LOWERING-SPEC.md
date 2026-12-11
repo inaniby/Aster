@@ -40,7 +40,7 @@ Sema → Codegen → compileProgram → ELF/链接/APK
 
 ### §0.3 命名修饰：沿用双语侧的既定形态，不另发明号
 
-- 双语侧已有的修饰器（`src/aster.cpp` 实测）：类 vtable 表类型 `__aster_cn_class_vtable_<Mangled>`（:1670）、vtable 值 `__aster_cn_class_vtable_value_<Mangled>`（:1674）、类构造 `__aster_cn_new_class_<Mangled>`（:1652）、类初始化 `__aster_cn_init_class_<Mangled>`（:1656）、通用前缀 `__aster_cn_<Mangled>`（:1283）。`.t` 侧是否直接沿用这套前缀、还是另立 `__aster_t_` 前缀，**须 P3 定**（见 T-01 未定项）；本稿各条只写“按双语修饰规则”，不替 .t 定前缀。
+- 双语侧已有的修饰器（`src/aster.cpp` 实测）：类 vtable 表类型 `__aster_cn_class_vtable_<Mangled>`（:1670）、vtable 值 `__aster_cn_class_vtable_value_<Mangled>`（:1674）、类构造 `__aster_cn_new_class_<Mangled>`（:1652）、类初始化 `__aster_cn_init_class_<Mangled>`（:1656）、通用前缀 `__aster_cn_<Mangled>`（:1283）。`.t` 侧是否直接沿用这套前缀、还是另立 `__aster_t_` 前缀，**已定：沿用 `__aster_cn_`**（用户 2026-12-11 14:18 定“按推荐走”，按本节总则“沿用双语侧的既定形态，不另发明号”；U-01-1）。
 - 冲突红线：.t 与双语共处同一 `src/ir/`、同一经典 AST 符号表，修饰方案必须保证 .t 产物名与双语产物名不冲突；P3 落实现前须先定前缀（见 §12）。
 
 ### §0.4 诊断
@@ -82,7 +82,7 @@ Sema → Codegen → compileProgram → ELF/链接/APK
 
 ### 未定项
 
-- U-01-1 前缀：.t 产物沿用 `__aster_cn_` 前缀还是另立前缀（§0.3）——须 P3 定，无决策编号（新增待批，建议 P3 开工前由用户定）。
+- U-01-1 前缀：**.t 产物沿用 `__aster_cn_` 前缀（已定，用户 2026-12-11 14:18 定，见 §0.3）**。
 - U-01-2 父类字段扁平化算法与 `StructField.offset/size/align` 填写责任——须 P3 对照搬运后的双语代码核实。
 - U-01-3 虚/非虚判定规则与 `@虚拟方法`/`@虚拟事件` 是否进 vtable——须 P3 定。
 - U-01-4 类成员可见性在 .t 自有 AST 里的字段形态——须 P3（t_parser 落定后）补。
@@ -465,7 +465,7 @@ Sema → Codegen → compileProgram → ELF/链接/APK
 
 | 编号 | 内容 | 决策 / 责任 |
 |---|---|---|
-| U-01-1 | .t 产物命名前缀（沿用 `__aster_cn_` 还是另立） | 新增待批，P3 开工前用户定 |
+| U-01-1 | .t 产物命名前缀 | **已定：沿用 `__aster_cn_`**（用户 2026-12-11 14:18 定） |
 | U-01-2 | 父类字段扁平化算法与 offset/size/align 填写责任 | P3 对照搬运后的双语代码核实 |
 | U-01-3 | 虚/非虚判定与 `@虚拟方法`/`@虚拟事件` 是否进 vtable | P3 定 |
 | U-01-4 | 类成员可见性在 .t 自有 AST 里的字段形态 | P3（t_parser 落定后）补 |
