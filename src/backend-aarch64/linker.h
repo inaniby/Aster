@@ -1,0 +1,284 @@
+// ELF emission and linking for AArch64 (P1 backend-aarch64): the object
+// types and the writer/linker entry points, moved verbatim out of
+// src/aster.cpp (no semantic change). Definitions live in linker.cpp.
+#pragma once
+
+#include <chrono>
+#include <cstdint>
+#include <map>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "common/common.h"
+#include "common/ast.h"
+#include "backend-aarch64/codegen.h"
+
+namespace aster {
+
+#pragma pack(push,1)
+struct Ehdr{unsigned char ident[16];uint16_t type,machine;uint32_t version;uint64_t entry,phoff,shoff;uint32_t flags;uint16_t ehsize,phentsize,phnum,shentsize,shnum,shstrndx;};
+struct Phdr{uint32_t type,flags;uint64_t offset,vaddr,paddr,filesz,memsz,align;};
+struct Shdr{uint32_t name,type;uint64_t flags,addr,offset,size;uint32_t link,info;uint64_t addralign,entsize;};
+struct Sym{uint32_t name;uint8_t info,other;uint16_t shndx;uint64_t value,size;};
+#pragma pack(pop)
+// One source-level symbol destined for a final image. kind selects the owning section:
+// 0 = .text (STT_FUNC), 1 = .data (STT_OBJECT), 2 = .bss (STT_OBJECT), 3 = .rodata (STT_OBJECT),
+// 4 = .tdata (STT_TLS), 5 = .tbss (STT_TLS). off is the offset inside
+// that section and size becomes st_size (4 for an i32 scalar, 4*length for an i32[length] array).
+// For kind 4/5 off is the offset inside the TLS block: for kind 5 it is the
+// offset inside the .tbss tail, and the caller supplies tbssBlockOff (the
+// tail's offset inside the block) so the value becomes the block offset.
+struct OutSym { std::string name; int kind; uint64_t off; uint64_t size; };
+// The internal global-initializer symbol that _start calls, and the symbol each object's
+// initializer uses to chain to the next object's initializer in link order (resolution is done
+// by linkObjects; a trailing RET is synthesized as __aster_init_end).
+inline constexpr const char* kInitSymbol="__aster_init";
+inline constexpr const char* kInitNextSymbol="__aster_init_next";
+// debugVars (v0.23.32-dev): the function's parameters and locals, for .debug_info.
+struct CompiledFunction { std::string name; std::vector<uint32_t> code; std::vector<Codegen::Reloc> relocs; std::vector<Codegen::LineRow> lineRows; std::vector<DebugVar> debugVars;
+    uint32_t frameBytes=8192;   // v0.23.77-dev: this function's own frame, for -g's CFI
+    uint8_t frameWords=1;       // 1 = the historical single SUB/ADD, 2 = the compact pair
+    // v0.23.33-dev: this body's prologue stored X30 at the top of its frame, so
+    // an .eh_frame FDE may say where the return address lives. main does not
+    // (it exits instead of returning), and neither does a body generated for a
+    // shared object, where main is an ordinary function that does return.
+    bool preservesRa=false; };
+struct ObjectLayout {
+    std::vector<uint32_t> ins;
+    std::map<std::string,std::pair<uint64_t,uint64_t>> functions; // name -> (text offset, size)
+    // v0.23.77-dev: each function's own frame size, what its FDE's
+    // DW_CFA_def_cfa_offset reports. 8192 for the functions that keep the
+    // historical scratch tail; more for one whose frame grew past it
+    // (large local arrays, v0.23.84-dev), less for a compacted one.
+    std::map<std::string,uint32_t> frameBytes;
+    std::map<std::string,uint8_t> frameWords;   // 1 or 2 instructions for SUB/ADD
+    std::vector<uint8_t> data;
+    std::vector<uint8_t> rodata;
+    // v0.23.71-dev: the alignment declared for this object's .rodata, the
+    // maximum of every @embed request in it. 1 keeps every pre-existing
+    // object byte-identical; writeObject emits it and parseObject/linkObjects
+    // already carry it through to the linked image.
+    uint64_t rodataAlign=1;
+    // v0.23.79-dev (D-05): the TLS block's alignment — the maximum @align of
+    // its members, never below kTlsBlockAlign. Both .so writers receive it.
+    uint64_t tlsAlign=kTlsBlockAlign;
+    uint64_t bssSize=0;
+    // v0.23.51-dev: the thread-local block, one copy per thread. `tls` globals
+    // are laid out here and reached through TPIDR_EL0; the static image carries
+    // one block as a PT_TLS segment, so single-threaded programs see it.
+    // v0.23.52-dev: the block is two sections, not one. `tls` bytes that are not
+    // all zero go in .tdata (kind 4), which occupies file bytes; zero-initialized
+    // ones go in .tbss (kind 5), which occupies only address space — exactly the
+    // .data/.bss split, applied to the per-thread block. `tlsSize` is the size of
+    // the .tdata part alone; `tbssSize` is the size of the .tbss part, which
+    // starts at the block-aligned end of .tdata. PT_TLS reports filesz = tlsSize
+    // and memsz = the whole block, so a loader copies the initializers and zeroes
+    // the rest — the `p_memsz > p_filesz` contract, verified against libgomp.so
+    // (filesz 0x0, memsz 0x88) on this machine.
+    std::vector<uint8_t> tls; uint64_t tlsSize=0,tbssSize=0;
+    // v0.23.52-dev: where the .tbss part begins inside the block. A global's
+    // `offset` is its block offset either way — that is what both access models
+    // need — but a relocatable object stores a symbol's value relative to its
+    // own section (checked against gcc: `__thread int a = 7; __thread int b;`
+    // gives a at 0 in .tdata and b at 0 in .tbss), so emitting `.tbss` symbols
+    // is the one place that wants the section-relative form.
+    uint64_t tbssBase=0;
+    struct GlobalDef { std::string name; int kind; uint64_t offset; uint64_t size; }; // kind 1 = .data, 2 = .bss, 3 = .rodata, 4 = .tdata (TLS), 5 = .tbss (TLS)
+    std::vector<GlobalDef> globals;
+    // -g: (text byte offset, source line) pairs in ascending address order —
+    // one per statement boundary, plus one per function prologue. Empty unless
+    // the build asked for line info, in which case nothing below reads it.
+    std::vector<std::pair<uint64_t,uint32_t>> lineRows;
+};
+// Both shared-object writers put .text at this offset with a link base of 0,
+// so it is the address a linked .so's line table is written against.
+struct DebugLineBlob {
+    std::vector<uint8_t> bytes;
+    std::vector<uint64_t> patchSites;   // byte offset of each 8-byte address field
+};
+struct DebugInfoBlob {
+    std::vector<uint8_t> bytes;
+    std::vector<uint8_t> abbrev;
+    // An address field in .debug_info: its byte offset, the symbol it means,
+    // and how far past that symbol it points. A CU's low_pc is ".text" + 0,
+    // a subprogram's its own function, a global's its own object.
+    struct Patch { uint64_t offset; std::string symbol; int64_t addend; };
+    std::vector<Patch> patches;
+};
+struct EhFrameBlob {
+    std::vector<uint8_t> bytes;
+    // A pcrel sdata4 field: its byte offset in `bytes`, the symbol it means and
+    // how far past that symbol it points. The value to write is
+    // (symbol + addend) - (the section's address + offset).
+    struct Patch { uint64_t offset; std::string symbol; int64_t addend; };
+    std::vector<Patch> patches;
+    // Where each FDE starts, in the same order as `patches` — what a
+    // .eh_frame_hdr row has to name, and the only part of an FDE a writer that
+    // did not build it can still recover from the bytes.
+    std::vector<uint64_t> fdeOffsets;
+};
+// Relocation bookkeeping shared by the executable linker and the shared-object writer.
+struct LinkPending { uint64_t patch; std::string symbol; int64_t addend; uint32_t type; size_t inputIndex=0; };
+struct SoExport { std::string name; uint64_t offset=0, size=0; };
+struct SoDynSpec {
+    std::string soname;                            // DT_SONAME string (empty = no DT_SONAME)
+    std::vector<std::string> needed;               // DT_NEEDED library names, in order
+    std::vector<SoExport> exports;                 // defined functions, with .text offsets
+    std::vector<ObjectLayout::GlobalDef> globals;   // defined objects (kind 1 = .data, 2 = .bss)
+    std::vector<std::string> importFuncs;          // undefined functions, called through .plt
+    std::vector<std::string> importObjects;        // undefined objects, addressed through .got
+    std::vector<std::string> funcAddrRefs;         // defined functions referenced by address (callback tables)
+    std::vector<uint8_t> data;
+    std::vector<uint8_t> rodata;
+    // v0.23.71-dev: the alignment declared for .rodata, carried from the
+    // source object (build-so) or from the merged inputs (link-so).
+    uint64_t rodataAlign=1;
+    // v0.23.76-dev: the merged TLS block's alignment, carried from the input
+    // objects (link-so) or left at the default (build-so). PT_TLS p_align and
+    // the .tdata/.tbss sh_addralign must agree with the address they are laid
+    // out at; the old writer hardcoded 16 and silently downgraded a 32.
+    uint64_t tlsAlign=kTlsBlockAlign;
+    // v0.23.52-dev: the thread-local block. `tls` is its .tdata bytes (empty when
+    // every thread-local is zero-initialized); `tbssSize` is the .tbss tail, which
+    // owns no file bytes. Which globals are thread-local travels in `globals` as
+    // kind 4 (.tdata) / kind 5 (.tbss) and the writer separates them out.
+    std::vector<uint8_t> tls; uint64_t tbssSize=0;
+    // v0.23.82-dev: --strip omits the source-level .symtab/.strtab pair from
+    // the shared object (release shape; the loader binds through .dynsym).
+    bool stripSymtab=false;
+    // -g: already-relocated .debug_line bytes for the whole image.
+    std::vector<uint8_t> debugLine;
+    // v0.23.32-dev: .debug_info, its abbreviation table, and the addresses in
+    // it — resolved here, because only this writer knows where each segment
+    // lands in a shared object.
+    std::vector<uint8_t> debugInfo,debugAbbrev;
+    std::vector<DebugInfoBlob::Patch> debugInfoPatches;
+    // v0.23.33-dev: .eh_frame and the same question again — every FDE's address
+    // is a displacement from itself, so it can only be written here. The FDE
+    // table for .eh_frame_hdr names its function rather than its address,
+    // because the two are resolved together.
+    std::vector<uint8_t> ehFrame;
+    std::vector<EhFrameBlob::Patch> ehFramePatches;
+    std::vector<std::pair<std::string,uint64_t>> ehFrameFdes;
+    uint64_t bssSize=0;
+    int64_t initOffset=-1;                         // offset of __aster_init inside .text, or -1
+};
+
+bool exprYieldsPtr(const Expr& e,const std::set<std::string>& ptrReturnFns,const std::set<std::string>& arrayNames);
+
+ObjectLayout layoutObject(const std::vector<CompiledFunction>& funcs,const std::vector<Global>& globals);
+
+DebugLineBlob encodeDebugLine(const std::vector<std::pair<uint64_t,uint32_t>>& rowsIn,
+                                     uint64_t textSize,
+                                     const std::string& compDir,
+                                     const std::string& fileName);
+
+DebugInfoBlob encodeDebugInfo(const ObjectLayout& L,
+                                     const std::vector<CompiledFunction>& funcs,
+                                     const std::vector<Function>& srcFuncs,
+                                     const std::vector<Global>& globals,
+                                     const std::string& compDir,
+                                     const std::string& fileName);
+
+EhFrameBlob encodeEhFrame(const ObjectLayout& L,const std::vector<CompiledFunction>& funcs);
+
+std::vector<std::pair<std::string,uint64_t>> ehFrameFdeList(const EhFrameBlob& ef);
+
+void writeElfBytes(const std::string& path,const std::vector<uint8_t>& text,uint64_t entryOffset,
+                   const std::vector<uint8_t>& data,uint64_t bssSize,uint64_t base=0x400000,uint16_t etype=2,
+                   const std::vector<OutSym>& symbols={},uint64_t dataAlign=4,uint64_t bssAlign=4,
+                   const std::vector<uint8_t>& rodata={},uint64_t rodataAlign=1,
+                   const std::vector<uint8_t>& debugLine={},
+                   const std::vector<uint8_t>& debugInfo={},const std::vector<uint8_t>& debugAbbrev={},
+                   const std::vector<uint8_t>& ehFrame={},
+                   const std::vector<std::pair<uint64_t,uint64_t>>& ehFramePatches={},
+                   const std::vector<std::pair<uint64_t,uint64_t>>& ehFrameFdes={},
+                   // v0.23.51-dev: the thread-local block and its link-time
+                   // virtual address. tlsVaddr is the base of the PT_TLS image;
+                   // the .tdata section is placed at file offset (tlsVaddr-base)
+                   // inside the data PT_LOAD so a single thread sees one copy.
+                   // v0.23.52-dev: tbssSize is the zero-initialized tail of the
+                   // block. It owns no file bytes — PT_TLS reports it as the
+                   // part of p_memsz that lies past p_filesz, and the kernel
+                   // zeroes it when it maps the PT_LOAD (there is no loader in
+                   // a static image to do it).
+                   const std::vector<uint8_t>& tls={},uint64_t tlsVaddr=0,uint64_t tlsAlign=16,uint64_t tbssSize=0,
+                   // v0.23.54-dev: page size for the loadable segments. 4096 is the
+                   // historical (and default) value; 16384 is required so an app with
+                   // targetSdk >= 35 loads on Android 15+ 16 KB-page devices (the
+                   // dynamic linker rejects a LOAD segment whose p_align or vaddr/offset
+                   // is not page-aligned). The ADRP relocation math stays 4 KB-granular
+                   // (its immediate is scaled by 4096 in the encoding), and 16 KB is a
+                   // superset of 4 KB, so no codegen changes. Default 4096 keeps every
+                   // emitted byte identical to before.
+                   uint64_t pageSize=4096);
+
+void writeObject(const std::string& path,const std::vector<CompiledFunction>& funcs,const std::vector<Global>& globals,bool pic=false,
+                 const DebugLineBlob& debugLine=DebugLineBlob{},const DebugInfoBlob& debugInfo=DebugInfoBlob{},
+                 const EhFrameBlob& ehFrame=EhFrameBlob{});
+
+void writeSharedObject(const std::string& path,std::vector<uint8_t>& text,
+                       const std::vector<LinkPending>& pending,const std::vector<SoExport>& exports,
+                       const std::vector<uint8_t>& data,uint64_t bssSize,
+                       const std::vector<ObjectLayout::GlobalDef>& globalsIn,int64_t initOffset=-1,
+                       const DebugLineBlob& debugLine=DebugLineBlob{},
+                       const DebugInfoBlob& debugInfo=DebugInfoBlob{},
+                       const std::vector<uint8_t>& ehFrame={},
+                       const std::vector<EhFrameBlob::Patch>& ehFramePatches={},
+                       const std::vector<std::pair<std::string,uint64_t>>& ehFrameFdes={},
+                       // v0.23.52-dev: the thread-local block. `tls` is the .tdata
+                       // bytes (may be empty when every thread-local is
+                       // zero-initialized); `tbssSize` is the .tbss tail, which
+                       // owns no file bytes at all. The per-variable block offsets
+                       // travel inside `globalsIn` as kind 4 (.tdata) and kind 5
+                       // (.tbss), the same ObjectLayout entries the object writer
+                       // emits, so nothing here has to recompute an offset.
+                       const std::vector<uint8_t>& tls={},uint64_t tbssSize=0,
+                       // v0.23.54-dev: page size for the loadable segments (see writeElfBytes
+                       // for the Android 16 KB reasoning). Default 4096 keeps bytes identical.
+                       uint64_t pageSize=4096,
+                       // v0.23.79-dev (D-05): the SysV writer used to hardcode
+                       // kTlsBlockAlign everywhere; it now receives the block's
+                       // real alignment, exactly as the Dyn writer does.
+                       uint64_t tlsAlign=kTlsBlockAlign);
+
+void writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
+                          const std::vector<LinkPending>& pendingIn,const SoDynSpec& spec,
+                          // v0.23.54-dev: page size for the loadable segments (see writeElfBytes
+                          // for the Android 16 KB reasoning). Default 4096 keeps bytes identical.
+                          uint64_t pageSize=4096);
+
+void linkObjects(const std::vector<std::string>& inputs,const std::string& output,uint64_t base=0x400000,uint16_t etype=2,
+                  // v0.23.54-dev: page size for the loadable segments (see writeElfBytes
+                  // for the Android 16 KB reasoning). Default 4096 keeps bytes identical.
+                  uint64_t pageSize=4096,bool gcSections=false,bool verbose=false,
+                  const std::vector<std::string>& gcKeep={});
+
+void linkSharedObjects(const std::vector<std::string>& inputs,const std::string& output,
+                       const std::string& sonameIn,const std::vector<std::string>& needed,
+                       // v0.23.54-dev: page size for the loadable segments (see writeElfBytes
+                       // for the Android 16 KB reasoning). Default 4096 keeps bytes identical.
+                       // v0.23.82-dev: --gc-sections prunes functions and data
+                       // unreachable from ANativeActivity_onCreate/main/
+                       // JNI_OnLoad (plus every __aster_init); --strip drops
+                       // the source-level .symtab/.strtab from the output.
+                       uint64_t pageSize=4096,bool gcSections=false,bool stripSymtab=false,bool verbose=false,
+                       const std::vector<std::string>& gcKeep={});
+
+std::string baseNameOf(const std::string& p);
+
+long long msSince(std::chrono::steady_clock::time_point t0);
+
+long long usSince(std::chrono::steady_clock::time_point t0);
+
+uint64_t elfSectionSize(const std::vector<uint8_t>& elf,const char* want);
+
+void dbgPatchAddress(std::vector<uint8_t>& bytes,uint64_t site,uint64_t value);
+
+std::string ndkLibraryFor(const std::string& s);
+
+std::vector<uint8_t> instructionBytes(const std::vector<uint32_t>& ins);
+
+} // namespace aster
