@@ -10544,6 +10544,20 @@ static int runBuildTApk(int argc,char**argv){
         bootstrap+="extern fn "+newSymbol+"() : ptr;\n";
         bootstrap+="extern fn "+eventSymbol+"(self: ptr) : void;\n";
     }
+    // Bootstrap JNI table offsets (byte offset = index * 8 in
+    // JNINativeInterface, NDK jni.h). tools/check-p4-jni-offsets.py
+    // asserts this table against jni.h indices and every p4_fn call
+    // below against this table; keep all three in sync.
+    //   FindClass       index 6    offset 48
+    //   ExceptionClear  index 17   offset 136
+    //   NewObjectA      index 30   offset 240
+    //   GetObjectClass  index 31   offset 248
+    //   GetMethodID     index 33   offset 264
+    //   CallVoidMethodA index 63   offset 504
+    //   NewStringUTF    index 167  offset 1336
+    //   ExceptionCheck  index 228  offset 1824
+    // (1320 is GetStringChars, index 165: the fourth-round device
+    // SIGSEGV came from using it for NewStringUTF.)
     bootstrap+=R"AST(
 let g_p4_env: ptr = 0;
 let g_p4_activity: ptr = 0;
@@ -10597,7 +10611,7 @@ fn p4_show_text(text: ptr) : void {
     let tv: ptr = p4_new_object(env, tv_class, tv_ctor, g_p4_args);
     if (tv == z) { p4_log("p4 show: TextView creation failed"); return; }
     let set_text: ptr = p4_method(env, tv_class, "setText", "(Ljava/lang/CharSequence;)V");
-    let new_string: fn(ptr, ptr) : ptr = p4_fn(env, 1320);
+    let new_string: fn(ptr, ptr) : ptr = p4_fn(env, 1336);
     let jtext: ptr = new_string(env, text);
     let bad: i32 = p4_check(env);
     *(g_p4_args + 0) = jtext;

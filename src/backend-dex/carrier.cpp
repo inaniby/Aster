@@ -214,9 +214,9 @@ std::vector<DexClass> buildCarrierClasses(const CarrierOptions& options) {
         b.moveResultObject(0);
         b.constZero(1);
         b.invoke(kInvokeVirtual, "Landroid/view/Window;", "takeSurface",
-                 "(Landroid/view/Surface;)V", {0, 1});
+                 "(Landroid/view/SurfaceHolder$Callback2;)V", {0, 1});
         b.invoke(kInvokeVirtual, "Landroid/view/Window;", "takeInputQueue",
-                 "(Landroid/view/InputQueue;)V", {0, 1});
+                 "(Landroid/view/InputQueue$Callback;)V", {0, 1});
         b.constStringJumbo(1, options.soName);
         b.invoke(kInvokeStatic, "Ljava/lang/System;", "loadLibrary",
                  "(Ljava/lang/String;)V", {1});
