@@ -1,0 +1,530 @@
+// Manifest declaration handling: record consumption (@附加权限 /
+// @附加清单 in its three decided forms, themes, @全局应用),
+// validation, and building the manifest Node tree that axml::encode
+// turns into binary AndroidManifest.xml. Carriers are named as the
+// user decided: 安卓原生窗口 (NativeActivity) and 安卓窗口
+// (Activity).
+#include "manifest/manifest.h"
+
+#include <algorithm>
+#include <cctype>
+#include <map>
+#include <set>
+
+#include "manifest/axml.h"
+#include "manifest/internal.h"
+#include "manifest/xml.h"
+
+namespace aster::manifest {
+namespace {
+
+using namespace detail;
+
+bool isIdentSegment(const std::string& s, bool allowDigitStart) {
+    if (s.empty()) return false;
+    unsigned char first = static_cast<unsigned char>(s[0]);
+    if (!std::isalpha(first) && first != '_' &&
+        !(allowDigitStart && std::isdigit(first)))
+        return false;
+    for (char ch : s) {
+        unsigned char c = static_cast<unsigned char>(ch);
+        if (!std::isalnum(c) && c != '_') return false;
+    }
+    return true;
+}
+
+std::vector<std::string> splitDots(const std::string& s) {
+    std::vector<std::string> parts;
+    size_t begin = 0;
+    for (;;) {
+        size_t dot = s.find('.', begin);
+        parts.push_back(s.substr(
+            begin, dot == std::string::npos ? dot : dot - begin));
+        if (dot == std::string::npos) break;
+        begin = dot + 1;
+    }
+    return parts;
+}
+
+std::string recordWhere(const Record& r) {
+    std::string where = "manifest record " + r.kind;
+    if (!r.owner.empty()) where += " on " + r.owner;
+    if (r.line) where += " (line " + std::to_string(r.line) + ")";
+    return where;
+}
+
+bool isValidMount(const std::string& mount) {
+    return mount == "manifest" || mount == "application" ||
+           mount == "activity" || mount == "queries";
+}
+
+void checkMount(const std::string& mount, const std::string& where) {
+    if (!isValidMount(mount))
+        throw Error(where + ": illegal @附加清单 mount '" + mount +
+                    "' (expected manifest, application, activity or "
+                    "queries)");
+}
+
+// Split one @附加清单 record value into fragment content and mount.
+// Decided forms (user, 2026-12-10): no node defaults to
+// "application"; the named form 节点="..." and the chained form
+// .节点("...") are both accepted. P3 lowering renders them as
+//   <.../> [节点=application]      (default)
+//   <.../> [节点=activity]         (named, rendered by lowering)
+//   <.../>.节点(manifest)          (chained)
+// The unrendered spellings 节点="activity" / .节点("activity") are
+// accepted too so either rendering works.
+std::pair<std::string, std::string> splitFragmentValue(
+    const std::string& valueIn, const std::string& where) {
+    std::string value = trim(valueIn);
+    auto unquote = [](std::string s) {
+        s = trim(s);
+        if (s.size() >= 2 &&
+            ((s.front() == '"' && s.back() == '"') ||
+             (s.front() == '\'' && s.back() == '\'')))
+            return s.substr(1, s.size() - 2);
+        return s;
+    };
+    // Chained form: <.../>.节点(manifest) / .节点("manifest")
+    size_t chain = value.rfind(".节点(");
+    if (chain != std::string::npos && !value.empty() &&
+        value.back() == ')') {
+        std::string mount =
+            unquote(value.substr(chain + 8, value.size() - chain - 9));
+        std::string content = trim(value.substr(0, chain));
+        if (!content.empty() && content.back() == '>')
+            return {content, mount};
+    }
+    // Bracketed form: <.../> [节点=activity]
+    if (!value.empty() && value.back() == ']') {
+        size_t open = value.rfind("[节点=");
+        if (open != std::string::npos) {
+            std::string mount = unquote(
+                value.substr(open + 8, value.size() - open - 9));
+            return {trim(value.substr(0, open)), mount};
+        }
+    }
+    // Bare named form: <.../> 节点="activity" / 节点=activity
+    size_t named = value.rfind("节点=");
+    if (named != std::string::npos && named > 0 &&
+        std::isspace(static_cast<unsigned char>(value[named - 1]))) {
+        std::string content = trim(value.substr(0, named));
+        if (!content.empty() && content.back() == '>')
+            return {content, unquote(value.substr(named + 7))};
+    }
+    (void)where;
+    return {value, "application"};
+}
+
+void setOnce(std::string& slot, const std::string& value,
+             const std::string& what, const std::string& where) {
+    if (value.empty())
+        throw Error(where + ": " + what + " has an empty value");
+    if (!slot.empty() && slot != value)
+        throw Error(where + ": conflicting " + what + " '" + value +
+                    "' (already '" + slot + "')");
+    slot = value;
+}
+
+bool hasIntentFilter(const Node& node) {
+    for (const Node& child : node.children)
+        if (child.name == "intent-filter") return true;
+    return false;
+}
+
+// Expand relative component names in place and enforce the
+// Android 12+ rule: a component with an intent-filter must declare
+// android:exported explicitly or installation fails.
+void prepareComponent(Node& node, const std::string& packageName,
+                      const std::string& where) {
+    std::string name = node.attribute("android:name");
+    if (name.empty())
+        throw Error(where + ": <" + node.name +
+                    "> has no android:name");
+    setAttribute(node, "android:name", expandClassName(packageName, name));
+    std::string target = node.attribute("android:targetActivity");
+    if (!target.empty())
+        setAttribute(node, "android:targetActivity",
+                     expandClassName(packageName, target));
+    if (hasIntentFilter(node) && !hasAttribute(node, "android:exported"))
+        throw Error(where + ": <" + node.name + " android:name=\"" +
+                    node.attribute("android:name") +
+                    "\"> has an <intent-filter> but no android:exported "
+                    "(required since Android 12; installation would fail)");
+}
+
+void prepareComponentsUnder(Node& parent, const std::string& packageName,
+                            const std::string& where) {
+    for (Node& child : parent.children)
+        if (isComponentTag(child.name))
+            prepareComponent(child, packageName, where);
+}
+
+}  // namespace
+
+bool isValidPackageName(const std::string& name) {
+    std::vector<std::string> parts = splitDots(name);
+    if (parts.size() < 2) return false;
+    for (const std::string& part : parts)
+        if (!isIdentSegment(part, false)) return false;
+    return true;
+}
+
+bool isValidPermissionName(const std::string& name) {
+    std::vector<std::string> parts = splitDots(name);
+    if (parts.size() < 2) return false;
+    for (const std::string& part : parts)
+        if (!isIdentSegment(part, false)) return false;
+    return true;
+}
+
+Node parseFragment(const std::string& content, const std::string& mount) {
+    checkMount(mount, "manifest fragment");
+    std::string text = trim(content);
+    if (text.empty() || text[0] != '<')
+        throw Error(
+            "manifest fragment for mount '" + mount +
+            "' is not an XML element: '" + text +
+            "' (a constant reference such as 常用清单属性.X must be "
+            "resolved to XML text by lowering before it reaches the "
+            "manifest module)");
+    return xml::parse(text, "manifest fragment (mount " + mount + ")");
+}
+
+void consumeRecords(Decl& decl, const std::vector<Record>& records) {
+    for (const Record& r : records) {
+        std::string where = recordWhere(r);
+        std::string value = trim(r.value);
+        if (r.kind == "manifest:附加权限") {
+            if (!isValidPermissionName(value))
+                throw Error(
+                    where + ": '" + value +
+                    "' is not a permission name (a constant reference "
+                    "such as 安卓权限.文件权限_读取 must be resolved "
+                    "to e.g. android.permission.READ_EXTERNAL_STORAGE "
+                    "by lowering before it reaches the manifest module)");
+            addUnique(decl.permissions, value);
+        } else if (r.kind == "manifest:附加清单") {
+            auto [content, mount] = splitFragmentValue(value, where);
+            checkMount(mount, where);
+            // Parse now so a malformed fragment fails at the record,
+            // not later during generation.
+            try {
+                (void)parseFragment(content, mount);
+            } catch (const Error& e) {
+                throw Error(where + ": " + e.what());
+            }
+            Fragment f;
+            f.content = content;
+            f.mount = mount;
+            f.owner = r.owner;
+            f.line = r.line;
+            f.column = r.column;
+            decl.fragments.push_back(f);
+        } else if (r.kind == "manifest:窗口主题") {
+            setOnce(decl.windowTheme, value, "@窗口主题", where);
+        } else if (r.kind == "manifest:全局主题") {
+            setOnce(decl.theme, value, "@全局主题", where);
+        } else if (r.kind == "manifest:全局应用") {
+            // The Application subclass: the annotation argument when
+            // given, otherwise the annotated class. A .t class name
+            // still needs its DEX name from the binding module, so a
+            // non-ASCII name is an error here, not a guess.
+            std::string name = value.empty() ? r.owner : value;
+            bool ascii = true;
+            for (unsigned char c : name)
+                if (c >= 0x80) ascii = false;
+            if (!ascii || name.empty())
+                throw Error(
+                    where + ": @全局应用 class '" + name +
+                    "' has no DEX class name yet (the binding module "
+                    "must map the .t class to its generated name)");
+            setOnce(decl.applicationName, name, "@全局应用", where);
+        } else if (r.kind == "manifest:主题配置") {
+            throw Error(
+                where +
+                ": @主题配置 creates theme resources, which belong "
+                "to the resource module, not the manifest; refusing "
+                "to silently drop it");
+        } else if (r.kind == "manifest:国际化") {
+            throw Error(
+                where +
+                ": @国际化 writes string resources, which belong to "
+                "the resource module, not the manifest; refusing to "
+                "silently drop it");
+        } else {
+            throw Error(where + ": unrecognised manifest record kind '" +
+                        r.kind + "'; refusing to silently drop it");
+        }
+    }
+}
+
+std::vector<std::string> staticReceiverNames(const Decl& decl) {
+    std::vector<std::string> names;
+    for (const Fragment& f : decl.fragments) {
+        if (f.mount != "application") continue;
+        Node node = parseFragment(f.content, f.mount);
+        if (node.name != "receiver") continue;
+        std::string name = node.attribute("android:name");
+        if (!name.empty())
+            addUnique(names, expandClassName(decl.packageName, name));
+    }
+    return names;
+}
+
+std::vector<uint8_t> generateAxml(const Decl& decl) {
+    if (!isValidPackageName(decl.packageName))
+        throw Error("manifest: invalid package name '" + decl.packageName +
+                    "' (expected dotted segments such as com.example.app)");
+    if (decl.versionCode <= 0)
+        throw Error("manifest: versionCode must be positive");
+    if (decl.minSdk <= 0 || decl.targetSdk < decl.minSdk)
+        throw Error("manifest: bad SDK range minSdk=" +
+                    std::to_string(decl.minSdk) + " targetSdk=" +
+                    std::to_string(decl.targetSdk));
+    bool nativeCarrier = decl.carrierKind == CarrierKind::NativeActivity;
+    if (!decl.hasCode && !nativeCarrier)
+        throw Error(
+            "manifest: the 安卓窗口 carrier needs a classes.dex "
+            "(hasCode is false); only 安卓原生窗口 can run without one");
+    if (nativeCarrier && decl.soName.empty())
+        throw Error(
+            "manifest: the 安卓原生窗口 carrier needs soName for the "
+            "android.app.lib_name meta-data");
+
+    std::string label = decl.label.empty() ? decl.packageName : decl.label;
+    std::string mainActivityName =
+        decl.hasCode ? decl.packageName + ".TieDirectActivity"
+                     : "android.app.NativeActivity";
+
+    Node root = makeNode("manifest");
+    setAttribute(root, "xmlns:android",
+                 "http://schemas.android.com/apk/res/android");
+    setAttribute(root, "package", decl.packageName);
+    setAttribute(root, "android:versionCode",
+                 std::to_string(decl.versionCode));
+    setAttribute(root, "android:versionName", decl.versionName);
+
+    Node usesSdk = makeNode("uses-sdk");
+    setAttribute(usesSdk, "android:minSdkVersion",
+                 std::to_string(decl.minSdk));
+    setAttribute(usesSdk, "android:targetSdkVersion",
+                 std::to_string(decl.targetSdk));
+    root.children.push_back(usesSdk);
+
+    // Permissions: validated, deduplicated, sorted for determinism.
+    std::vector<std::string> permissions = decl.permissions;
+    std::sort(permissions.begin(), permissions.end());
+    permissions.erase(
+        std::unique(permissions.begin(), permissions.end()),
+        permissions.end());
+    for (const std::string& p : permissions) {
+        if (!isValidPermissionName(p))
+            throw Error("manifest: invalid permission name '" + p + "'");
+        Node node = makeNode("uses-permission");
+        setAttribute(node, "android:name", p);
+        root.children.push_back(node);
+    }
+
+    // Uses-features: "name", "name=true/false", or
+    // "glEsVersion=0x00030000".
+    {
+        std::map<std::string, std::string> seen;
+        for (const std::string& entry : decl.usesFeatures) {
+            std::string name = entry, required;
+            size_t eq = entry.find('=');
+            if (eq != std::string::npos) {
+                name = entry.substr(0, eq);
+                required = entry.substr(eq + 1);
+            }
+            auto it = seen.find(name);
+            if (it != seen.end()) {
+                if (it->second != required)
+                    throw Error("manifest: conflicting uses-feature '" +
+                                entry + "'");
+                continue;
+            }
+            seen[name] = required;
+            Node node = makeNode("uses-feature");
+            if (name == "glEsVersion") {
+                if (required.empty())
+                    throw Error(
+                        "manifest: glEsVersion uses-feature needs a "
+                        "value such as glEsVersion=0x00030000");
+                setAttribute(node, "android:glEsVersion", required);
+            } else {
+                if (!isValidPermissionName(name))
+                    throw Error("manifest: invalid uses-feature name '" +
+                                name + "'");
+                setAttribute(node, "android:name", name);
+                if (!required.empty()) {
+                    if (required != "true" && required != "false")
+                        throw Error("manifest: uses-feature '" + entry +
+                                    "' required flag must be true/false");
+                    setAttribute(node, "android:required", required);
+                }
+            }
+            root.children.push_back(node);
+        }
+    }
+
+    Node queries = makeNode("queries");
+    for (const Node& q : decl.queries) queries.children.push_back(q);
+
+    Node application = makeNode("application");
+    setAttribute(application, "android:label", label);
+    if (!decl.icon.empty())
+        setAttribute(application, "android:icon", decl.icon);
+    if (!decl.theme.empty())
+        setAttribute(application, "android:theme", decl.theme);
+    if (!decl.applicationName.empty())
+        setAttribute(application, "android:name",
+                     expandClassName(decl.packageName,
+                                     decl.applicationName));
+    setAttribute(application, "android:hasCode",
+                 decl.hasCode ? "true" : "false");
+    setAttribute(application, "android:debuggable",
+                 decl.debuggable ? "true" : "false");
+
+    Node mainActivity = makeNode("activity");
+    setAttribute(mainActivity, "android:name", mainActivityName);
+    setAttribute(mainActivity, "android:exported", "true");
+    setAttribute(mainActivity, "android:configChanges", "0x1F90");
+    setAttribute(mainActivity, "android:label", label);
+    if (!decl.windowTheme.empty())
+        setAttribute(mainActivity, "android:theme", decl.windowTheme);
+    {
+        Node filter = makeNode("intent-filter");
+        Node action = makeNode("action");
+        setAttribute(action, "android:name", "android.intent.action.MAIN");
+        Node category = makeNode("category");
+        setAttribute(category, "android:name",
+                     "android.intent.category.LAUNCHER");
+        filter.children.push_back(action);
+        filter.children.push_back(category);
+        mainActivity.children.push_back(filter);
+    }
+    if (nativeCarrier) {
+        Node meta = makeNode("meta-data");
+        setAttribute(meta, "android:name", "android.app.lib_name");
+        setAttribute(meta, "android:value", decl.soName);
+        mainActivity.children.push_back(meta);
+    }
+
+    // Fragments first pass: activity-mount fragments join the main
+    // activity, queries-mount fragments join <queries>, the rest are
+    // placed after the components are known.
+    std::vector<Node> applicationFragments;
+    std::vector<Node> manifestFragments;
+    for (const Fragment& f : decl.fragments) {
+        std::string where = "manifest fragment";
+        if (!f.owner.empty()) where += " from " + f.owner;
+        if (f.line) where += " (line " + std::to_string(f.line) + ")";
+        checkMount(f.mount, where);
+        Node node = parseFragment(f.content, f.mount);
+        if (f.mount == "activity") {
+            if (isComponentTag(node.name) || node.name == "application" ||
+                node.name == "manifest" ||
+                startsWith(node.name, "uses-"))
+                throw Error(where + ": <" + node.name +
+                            "> cannot mount on the main activity");
+            mainActivity.children.push_back(node);
+        } else if (f.mount == "queries") {
+            if (node.name == "queries") {
+                for (Node& child : node.children)
+                    queries.children.push_back(child);
+            } else {
+                queries.children.push_back(node);
+            }
+        } else if (f.mount == "application") {
+            if (node.name == "application" || node.name == "manifest" ||
+                node.name == "queries" || startsWith(node.name, "uses-"))
+                throw Error(where + ": <" + node.name +
+                            "> cannot mount on <application> (mount it "
+                            "on manifest instead)");
+            applicationFragments.push_back(node);
+        } else {  // manifest
+            if (node.name == "queries") {
+                for (Node& child : node.children)
+                    queries.children.push_back(child);
+            } else if (node.name == "application") {
+                // Merge attributes/children into the generated
+                // <application>; a conflicting attribute is an error.
+                for (const auto& kv : node.attributes) {
+                    if (kv.first == "xmlns" ||
+                        startsWith(kv.first, "xmlns:"))
+                        continue;
+                    std::string existing = application.attribute(kv.first);
+                    if (!existing.empty() && existing != kv.second)
+                        throw Error(where + ": <application> attribute " +
+                                    kv.first + "='" + kv.second +
+                                    "' conflicts with the generated '" +
+                                    existing + "'");
+                    setAttribute(application, kv.first, kv.second);
+                }
+                for (Node& child : node.children)
+                    applicationFragments.push_back(child);
+            } else if (node.name == "manifest") {
+                throw Error(where +
+                            ": a <manifest> fragment cannot mount on "
+                            "manifest; mount its children instead");
+            } else if (isComponentTag(node.name)) {
+                throw Error(where + ": <" + node.name +
+                            "> belongs under <application>, not "
+                            "directly under <manifest>");
+            } else {
+                manifestFragments.push_back(node);
+            }
+        }
+    }
+
+    application.children.push_back(mainActivity);
+    for (Node component : decl.components) {
+        if (!isComponentTag(component.name))
+            throw Error("manifest: Decl component <" + component.name +
+                        "> is not an activity/service/receiver/provider");
+        prepareComponent(component, decl.packageName, "manifest component");
+        application.children.push_back(component);
+    }
+    for (Node& fragment : applicationFragments) {
+        if (isComponentTag(fragment.name))
+            prepareComponent(fragment, decl.packageName,
+                             "manifest fragment");
+        application.children.push_back(fragment);
+    }
+    prepareComponentsUnder(application, decl.packageName, "manifest");
+
+    // Duplicate component declarations are an error (the manifest
+    // merger's rule), including a second declaration of the main
+    // activity. AAR merging has already applied app-wins, so a
+    // duplicate here is a genuine conflict in the app's own input.
+    {
+        std::set<std::string> seen;
+        for (const Node& child : application.children) {
+            if (!isComponentTag(child.name)) continue;
+            std::string key =
+                child.name + " " + child.attribute("android:name");
+            if (!seen.insert(key).second)
+                throw Error("manifest: duplicate <" + child.name +
+                            " android:name=\"" +
+                            child.attribute("android:name") +
+                            "\"> declaration");
+        }
+    }
+
+    for (const Node& q : queries.children) {
+        if (q.name != "package" && q.name != "intent" &&
+            q.name != "provider")
+            throw Error("manifest: <" + q.name +
+                        "> cannot appear inside <queries> (expected "
+                        "package, intent or provider)");
+    }
+    if (!queries.children.empty()) root.children.push_back(queries);
+    root.children.push_back(application);
+    for (const Node& fragment : manifestFragments)
+        root.children.push_back(fragment);
+
+    return axml::encode(root);
+}
+
+}  // namespace aster::manifest
