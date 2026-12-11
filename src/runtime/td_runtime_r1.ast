@@ -1,0 +1,443 @@
+// td_runtime_r1.ast — P5b R1: pure logic of the TieDirect runtime,
+// rewritten in .ast (S4-AT-23/25/26). Reference implementation:
+// TieDirect src/runtime/td_runtime.c (read-only对照, never modified).
+//
+// R1 scope (MASTER-PLAN §3 P5b): memory / strings / arrays + panic.
+// Exported symbols,逐项对 td_runtime.h:
+//   td_alloc, td_strlen, td_strcmp, td_string_from_utf8,
+//   td_string_concat, td_string_eq, td_string_from_cstr,
+//   td_array_new, td_panic_null, td_panic_bounds, td_panic_cast,
+//   td_panic_div_zero, td_panic_alloc            (13 个)
+// td_print is R2 (it writes through the R2 test-log mirror).
+//
+// Object layouts (td_runtime.h §4.4, unchanged):
+//   TdString: +0 vtable ptr (NULL), +8 len i64 (UTF-8 bytes, no NUL),
+//             +16 data ptr (bytes; NOT guaranteed NUL-terminated for
+//             literals from td_string_from_utf8 — len is authoritative)
+//   TdArray:  +0 vtable ptr (NULL), +8 len i64 (element count),
+//             +16 elements inline, zero-initialized
+//   TdStringEntry (backend string table): +0 data ptr, +8 len i64
+//
+// Pointer arithmetic: this file deliberately uses only the base
+// compiler's existing forms — integer address + ptr(...) conversion
+// (td_rt_at) and load_*/store_* at computed addresses. It does not
+// depend on the P5a ptr +/- i32 syntax being added in parallel.
+//
+// Weak symbols: .ast has none (S4-AT-24). The two places the C code
+// relies on weak linkage are replaced by runtime probes, preserving
+// the observable "absent is not a crash" semantics:
+//   * __td_string_table / __td_string_table_count: dlsym(RTLD_DEFAULT)
+//   * __android_log_print (liblog.so): dlopen + dlsym; absent means
+//     the host route (stderr), exactly the C #ifdef __ANDROID__ split
+//     observed from outside. On Android liblog.so is always present.
+//
+// Internal helpers exported for R2 (not in td_runtime.h, td_rt_
+// prefix): td_rt_at, td_rt_copy, td_rt_set, td_rt_cstr_len,
+// td_rt_log_print_fn, td_rt_write_all_fd1/2 via td_rt_fwrite_stdout/
+// stderr. R3-R8 must not grow this list without a differential case.
+
+extern fn malloc(size: i64) : ptr;
+extern fn free(p: ptr) : void;
+extern fn abort() : void;
+extern fn dlopen(name: ptr, flags: i32) : ptr;
+extern fn dlsym(handle: ptr, name: ptr) : ptr;
+extern fn fwrite(data: ptr, size: i64, count: i64, stream: ptr) : i64;
+extern fn fputc(c: i32, stream: ptr) : i32;
+extern fn fflush(stream: ptr) : i32;
+extern let stdout: ptr;
+extern let stderr: ptr;
+
+// ---------------------------------------------------------------------------
+// Address helpers (integer arithmetic only; see header note).
+// ---------------------------------------------------------------------------
+
+fn td_rt_at(p: ptr, off: i64) : ptr {
+    return ptr(i64(p) + off);
+}
+
+fn td_rt_copy(dst: ptr, src: ptr, n: i64) : void {
+    let i: i64 = 0;
+    while (i < n) {
+        store_u8(td_rt_at(dst, i), load_u8(td_rt_at(src, i)));
+        i = i + 1;
+    }
+}
+
+fn td_rt_set(dst: ptr, byte: i32, n: i64) : void {
+    let i: i64 = 0;
+    while (i < n) {
+        store_u8(td_rt_at(dst, i), byte);
+        i = i + 1;
+    }
+}
+
+// Length of a NUL-terminated byte string; NULL reads as 0. The caller
+// guarantees a NUL exists (C strlen contract).
+fn td_rt_cstr_len(s: ptr) : i64 {
+    let z: ptr = 0;
+    if (s == z) { return 0; }
+    let i: i64 = 0;
+    while (load_u8(td_rt_at(s, i)) != 0) { i = i + 1; }
+    return i;
+}
+
+// ---------------------------------------------------------------------------
+// Output route probe (shared with R2).
+// g_td_rt_log_state: 0 = unprobed, 1 = host (no liblog), 2 = Android.
+// The probe runs once; concurrent first calls may both probe, both
+// observe the same result, and the last store wins with the same
+// value — the same benign race the C weak-symbol resolution has.
+// ---------------------------------------------------------------------------
+
+let g_td_rt_log_state: i32 = 0;
+let g_td_rt_log_fn: ptr = 0;
+
+// Returns the __android_log_print function pointer, or NULL on host.
+// RTLD_NOW = 2 (bionic and glibc agree).
+fn td_rt_log_print_fn() : ptr {
+    let z: ptr = 0;
+    if (g_td_rt_log_state == 2) { return g_td_rt_log_fn; }
+    if (g_td_rt_log_state == 1) { return z; }
+    let lib: ptr = dlopen("liblog.so", 2);
+    if (lib == z) {
+        g_td_rt_log_state = 1;
+        return z;
+    }
+    let f: ptr = dlsym(lib, "__android_log_print");
+    if (f == z) {
+        g_td_rt_log_state = 1;
+        return z;
+    }
+    g_td_rt_log_fn = f;
+    g_td_rt_log_state = 2;
+    return f;
+}
+
+// Host-route writers. fwrite with size=1, count=len mirrors the C
+// td_print host branch byte for byte.
+fn td_rt_fwrite_stdout(data: ptr, nbytes: i64) : void {
+    if (nbytes > 0) { fwrite(data, 1, nbytes, stdout); }
+}
+
+fn td_rt_fwrite_stderr(data: ptr, nbytes: i64) : void {
+    if (nbytes > 0) { fwrite(data, 1, nbytes, stderr); }
+}
+
+fn td_rt_flush_stdout() : void { fflush(stdout); }
+fn td_rt_flush_stderr() : void { fflush(stderr); }
+fn td_rt_fputc_stdout(c: i32) : void { fputc(c, stdout); }
+
+// ---------------------------------------------------------------------------
+// td_alloc — malloc wrapper. size <= 0 allocates 1 byte (C contract:
+// callers may store the terminating NUL at data[len] even when the
+// logical length is 0). Returns NULL on failure; never panics.
+// ---------------------------------------------------------------------------
+
+fn td_alloc(size: i64) : ptr {
+    let n: i64 = size;
+    if (n <= 0) { n = 1; }
+    return malloc(n);
+}
+
+// ---------------------------------------------------------------------------
+// Minimal C-string helpers (NULL-tolerant, td_runtime.h).
+// ---------------------------------------------------------------------------
+
+fn td_strlen(s: ptr) : i64 {
+    return td_rt_cstr_len(s);
+}
+
+// C strcmp reading: unsigned bytes, NUL participates, result is the
+// difference of the first differing pair (glibc/bionic both return
+// that difference; the header contract is only the sign, and the
+// differential harness compares sign + exact value on this host).
+// NULL sorts before any string; NULL == NULL.
+fn td_strcmp(a: ptr, b: ptr) : i32 {
+    let z: ptr = 0;
+    if (a == z && b == z) { return 0; }
+    if (a == z) { return -1; }
+    if (b == z) { return 1; }
+    let i: i64 = 0;
+    while (true) {
+        let x: i32 = load_u8(td_rt_at(a, i));
+        let y: i32 = load_u8(td_rt_at(b, i));
+        if (x != y) { return x - y; }
+        if (x == 0) { return 0; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// String objects.
+// ---------------------------------------------------------------------------
+
+// Build a fresh TdString object header over existing bytes (no copy).
+// Panics (td_panic_alloc) when the header allocation fails — the C
+// constructors' fail-closed contract. data may be NULL only when the
+// caller has already normalized len to 0 and passes a valid pointer;
+// this helper stores both verbatim, like the C code.
+fn td_rt_string_obj(data: ptr, nbytes: i64) : ptr {
+    let obj: ptr = td_alloc(24);
+    let z: ptr = 0;
+    if (obj == z) { td_panic_alloc(0, 0); }
+    store_i64(obj, 0);
+    store_i64(td_rt_at(obj, 8), nbytes);
+    store_i64(td_rt_at(obj, 16), i64(data));
+    return obj;
+}
+
+// String-table probe cache. g_td_rt_strtab_state: 0 unprobed,
+// 1 absent, 2 present. The count symbol is probed separately: the C
+// code checks &count != NULL before enforcing the bound, so a table
+// without a count has no upper bound check.
+let g_td_rt_strtab_state: i32 = 0;
+let g_td_rt_strtab: ptr = 0;
+let g_td_rt_strtab_count: ptr = 0;
+
+fn td_rt_string_table_probe() : void {
+    if (g_td_rt_strtab_state != 0) { return; }
+    let z: ptr = 0;
+    // RTLD_DEFAULT is NULL on bionic and glibc.
+    let table: ptr = dlsym(z, "__td_string_table");
+    if (table == z) {
+        g_td_rt_strtab_state = 1;
+        return;
+    }
+    g_td_rt_strtab = table;
+    g_td_rt_strtab_count = dlsym(z, "__td_string_table_count");
+    g_td_rt_strtab_state = 2;
+}
+
+// td_string_from_utf8(table_id): fresh header pointing at the literal
+// bytes in the backend string table (no copy; data is NOT guaranteed
+// NUL-terminated — len rules). NULL for a negative id, an id at or
+// past the count (when a count symbol exists), or no table linked.
+fn td_string_from_utf8(table_id: i32) : ptr {
+    let z: ptr = 0;
+    if (table_id < 0) { return z; }
+    td_rt_string_table_probe();
+    if (g_td_rt_strtab_state != 2) { return z; }
+    if (g_td_rt_strtab_count != z) {
+        let count: i64 = load_i64(g_td_rt_strtab_count);
+        if (i64(table_id) >= count) { return z; }
+    }
+    let entry: ptr = td_rt_at(g_td_rt_strtab, i64(table_id) * 16);
+    let data: ptr = ptr(load_i64(entry));
+    let nbytes: i64 = load_i64(td_rt_at(entry, 8));
+    return td_rt_string_obj(data, nbytes);
+}
+
+// td_string_concat(a, b): fresh object, bytes copied, data
+// NUL-terminated at data[len]. NULL reads as empty. Note the C
+// contract exactly: len is taken from the header even when data is
+// NULL (a NULL-data, positive-len header is a caller bug in C too —
+// memcpy from NULL); only a NULL header means empty. Negative len
+// behaves as in C: td_alloc(len_a+len_b+1) with the sum possibly
+// <= 0 allocating 1 byte, no copies (len > 0 guards), and the NUL
+// store at data[len_a+len_b] — replicated, not sanitized.
+fn td_string_concat(a: ptr, b: ptr) : ptr {
+    let z: ptr = 0;
+    let len_a: i64 = 0;
+    let len_b: i64 = 0;
+    if (a != z) { len_a = load_i64(td_rt_at(a, 8)); }
+    if (b != z) { len_b = load_i64(td_rt_at(b, 8)); }
+    let data: ptr = td_alloc(len_a + len_b + 1);
+    if (data == z) { td_panic_alloc(0, 0); }
+    if (len_a > 0) {
+        td_rt_copy(data, ptr(load_i64(td_rt_at(a, 16))), len_a);
+    }
+    if (len_b > 0) {
+        td_rt_copy(td_rt_at(data, len_a),
+                   ptr(load_i64(td_rt_at(b, 16))), len_b);
+    }
+    store_u8(td_rt_at(data, len_a + len_b), 0);
+    let obj: ptr = td_alloc(24);
+    if (obj == z) {
+        free(data);
+        td_panic_alloc(0, 0);
+    }
+    store_i64(obj, 0);
+    store_i64(td_rt_at(obj, 8), len_a + len_b);
+    store_i64(td_rt_at(obj, 16), i64(data));
+    return obj;
+}
+
+// td_string_eq(a, b): content equality (D-INT-103). NULL header or
+// NULL data reads as empty here (unlike concat). Equal lengths <= 0
+// are equal; otherwise byte equality over len bytes — embedded NULs
+// are ordinary bytes, no NUL termination is assumed.
+fn td_string_eq(a: ptr, b: ptr) : i32 {
+    let z: ptr = 0;
+    let len_a: i64 = 0;
+    let len_b: i64 = 0;
+    if (a != z && load_i64(td_rt_at(a, 16)) != 0) {
+        len_a = load_i64(td_rt_at(a, 8));
+    }
+    if (b != z && load_i64(td_rt_at(b, 16)) != 0) {
+        len_b = load_i64(td_rt_at(b, 8));
+    }
+    if (len_a != len_b) { return 0; }
+    if (len_a <= 0) { return 1; }
+    let data_a: ptr = ptr(load_i64(td_rt_at(a, 16)));
+    let data_b: ptr = ptr(load_i64(td_rt_at(b, 16)));
+    let i: i64 = 0;
+    while (i < len_a) {
+        if (load_u8(td_rt_at(data_a, i)) != load_u8(td_rt_at(data_b, i))) {
+            return 0;
+        }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// td_string_from_cstr(s, len): fresh object, bytes copied,
+// NUL-terminated. NULL s forces len 0; len < 0 means strlen(s)
+// (only reachable with s non-NULL, as in C). An explicit len may
+// include embedded NULs and need not be NUL-terminated at s[len].
+fn td_string_from_cstr(s: ptr, len_in: i64) : ptr {
+    let z: ptr = 0;
+    let nbytes: i64 = len_in;
+    if (s == z) { nbytes = 0; }
+    if (nbytes < 0) { nbytes = td_rt_cstr_len(s); }
+    let data: ptr = td_alloc(nbytes + 1);
+    if (data == z) { td_panic_alloc(0, 0); }
+    if (nbytes > 0) { td_rt_copy(data, s, nbytes); }
+    store_u8(td_rt_at(data, nbytes), 0);
+    let obj: ptr = td_alloc(24);
+    if (obj == z) {
+        free(data);
+        td_panic_alloc(0, 0);
+    }
+    store_i64(obj, 0);
+    store_i64(td_rt_at(obj, 8), nbytes);
+    store_i64(td_rt_at(obj, 16), i64(data));
+    return obj;
+}
+
+// ---------------------------------------------------------------------------
+// Arrays.
+// ---------------------------------------------------------------------------
+
+// td_array_new(elem_size, len): header + inline zeroed elements.
+// NULL on elem_size <= 0, len < 0, overflow of 16 + elem_size*len
+// past INT64_MAX, or allocation failure (no panic — the C contract
+// differs from the string constructors here, replicated as-is).
+fn td_array_new(elem_size: i64, count: i64) : ptr {
+    let z: ptr = 0;
+    if (elem_size <= 0 || count < 0) { return z; }
+    if (count > 0 && elem_size > (9223372036854775807 - 16) / count) {
+        return z;
+    }
+    let total: i64 = 16 + elem_size * count;
+    let obj: ptr = td_alloc(total);
+    if (obj == z) { return z; }
+    store_i64(obj, 0);
+    store_i64(td_rt_at(obj, 8), count);
+    if (count > 0) { td_rt_set(td_rt_at(obj, 16), 0, elem_size * count); }
+    return obj;
+}
+
+// ---------------------------------------------------------------------------
+// Panic traps (never return). Message shapes are the C ones:
+//   logcat: __android_log_print(FATAL=6, "TieDirect",
+//           "panic: %s at file %d:%d", kind, file_id, line)
+//   host:   fprintf(stderr, "TieDirect panic: %s at file %d:%d\n", ...)
+// then abort(). No test-log mirror write (C td_panic has none).
+// The line is assembled by hand (no varargs in .ast); the assembled
+// bytes are what the differential harness compares.
+// ---------------------------------------------------------------------------
+
+// Write value as decimal into buf at off; returns the new offset.
+// Handles INT64_MIN via unsigned magnitude arithmetic on i64 bits:
+// negating INT64_MIN wraps to itself, whose unsigned reading is the
+// correct magnitude 2^63; digit extraction uses unsigned division
+// through u64 casts. Exported for R2's integer-to-text (td_rt_).
+fn td_rt_put_i64(buf: ptr, off: i64, value: i64) : i64 {
+    let pos: i64 = off;
+    let mag: u64 = u64(value);
+    if (value < 0) {
+        store_u8(td_rt_at(buf, pos), 45);
+        pos = pos + 1;
+        mag = u64(0) - mag;
+    }
+    // Digits are reversed into a stack scratch, then copied out.
+    let scratch: u8[24] = 0;
+    let sp: ptr = scratch;
+    let nd: i64 = 0;
+    if (mag == u64(0)) {
+        store_u8(td_rt_at(buf, pos), 48);
+        return pos + 1;
+    }
+    while (mag > u64(0)) {
+        let d: u64 = mag % u64(10);
+        store_u8(td_rt_at(sp, nd), i32(d) + 48);
+        nd = nd + 1;
+        mag = mag / u64(10);
+    }
+    let i: i64 = nd - 1;
+    while (i >= 0) {
+        store_u8(td_rt_at(buf, pos),
+                 load_u8(td_rt_at(sp, i)));
+        pos = pos + 1;
+        i = i - 1;
+    }
+    return pos;
+}
+
+fn td_rt_put_cstr(buf: ptr, off: i64, s: ptr) : i64 {
+    let n: i64 = td_rt_cstr_len(s);
+    td_rt_copy(td_rt_at(buf, off), s, n);
+    return off + n;
+}
+
+fn td_rt_panic(kind: ptr, file_id: i32, line: i32) : void {
+    let buf_arr: u8[160] = 0;
+    let buf: ptr = buf_arr;
+    let log_fn: ptr = td_rt_log_print_fn();
+    let z: ptr = 0;
+    let pos: i64 = 0;
+    if (log_fn == z) {
+        pos = td_rt_put_cstr(buf, pos, "TieDirect panic: ");
+    } else {
+        pos = td_rt_put_cstr(buf, pos, "panic: ");
+    }
+    pos = td_rt_put_cstr(buf, pos, kind);
+    pos = td_rt_put_cstr(buf, pos, " at file ");
+    pos = td_rt_put_i64(buf, pos, i64(file_id));
+    store_u8(td_rt_at(buf, pos), 58);
+    pos = pos + 1;
+    pos = td_rt_put_i64(buf, pos, i64(line));
+    if (log_fn == z) {
+        store_u8(td_rt_at(buf, pos), 10);
+        pos = pos + 1;
+        td_rt_fwrite_stderr(buf, pos);
+        td_rt_flush_stderr();
+    } else {
+        store_u8(td_rt_at(buf, pos), 0);
+        // ANDROID_LOG_FATAL = 7 (android/log.h: INFO 4, WARN 5, ERROR 6). Extra register arguments are the
+        // variadic callee's business; "%s" consumes exactly one.
+        log_fn(7, "TieDirect", "%s", buf);
+    }
+    abort();
+}
+
+fn td_panic_null(file_id: i32, line: i32) : void {
+    td_rt_panic("null dereference", file_id, line);
+}
+
+fn td_panic_bounds(file_id: i32, line: i32) : void {
+    td_rt_panic("index out of bounds", file_id, line);
+}
+
+fn td_panic_cast(file_id: i32, line: i32) : void {
+    td_rt_panic("bad cast", file_id, line);
+}
+
+fn td_panic_div_zero(file_id: i32, line: i32) : void {
+    td_rt_panic("division by zero", file_id, line);
+}
+
+fn td_panic_alloc(file_id: i32, line: i32) : void {
+    td_rt_panic("allocation failed", file_id, line);
+}
