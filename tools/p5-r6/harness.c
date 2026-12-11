@@ -264,12 +264,14 @@ int pthread_cond_broadcast(pthread_cond_t* c) {
 #define td_log td_log_variadic
 #include "td_ref_ctors.c"
 #undef td_log
-void td_rt_timer_register(void* task, int32_t deadline_ms);
-void td_rt_bridge_fail_handle(void* handle);
+void td_timer_register(void* task, int32_t deadline_ms);
+void td_bridge_fail_handle(void* handle);
+/* R8: sched/TTS lock storage is single-definition in R5/R7; the
+   R6-only subset build provides the zero storage here. */
+char g_td_sched_lock[64] __attribute__((aligned(8)));
+char g_td_tts_lock[64] __attribute__((aligned(8)));
 void* td_task_delay_ms(int32_t deadline_ms);
 int32_t td_rt_await_suspend(void* awaited, void* waiter, int32_t next);
-#define td_timer_register td_rt_timer_register
-#define td_bridge_fail_handle td_rt_bridge_fail_handle
 #endif
 
 // ---- shared test helpers

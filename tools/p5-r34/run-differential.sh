@@ -102,17 +102,35 @@ gcc -O1 -Wall -Wextra -Werror -Wno-unused-variable -DC_REF -I"$WORK" \
 # .ast runtime: per-file objects (symbol check) + amalgamated .so.
 "$ASTER" build-obj "$REPO/src/runtime/td_runtime_r3.ast" -o "$WORK/td_runtime_r3.o"
 "$ASTER" build-obj "$REPO/src/runtime/td_runtime_r4.ast" -o "$WORK/td_runtime_r4.o"
+"$ASTER" build-obj "$REPO/src/runtime/td_runtime_common.ast" -o "$WORK/td_runtime_common.o"
 REPO="$REPO" WORK="$WORK" python3 - <<'PY'
 import os, re
 repo, work = os.environ["REPO"], os.environ["WORK"]
-r3 = open(os.path.join(repo, "src/runtime/td_runtime_r3.ast")).read()
-r4 = open(os.path.join(repo, "src/runtime/td_runtime_r4.ast")).read()
-names = set(re.findall(r"^(?:extern )?fn (\w+)", r3, re.M))
-kept = [l for l in r4.splitlines()
-        if not (re.match(r"^extern fn (\w+)", l)
-                and re.match(r"^extern fn (\w+)", l).group(1) in names)]
+names = ("td_runtime_common.ast", "td_runtime_r3.ast", "td_runtime_r4.ast")
+sources = {n: open(os.path.join(repo, "src/runtime", n)).read() for n in names}
+defined_fn = set()
+defined_let = set()
+for src in sources.values():
+    defined_fn |= set(re.findall(r"^fn (\w+)", src, re.M))
+    defined_let |= set(re.findall(r"^(?:tls )?let (\w+)", src, re.M))
+parts, seen_fn, seen_let = [], set(), set()
+for name in names:
+    kept = []
+    for line in sources[name].splitlines():
+        m = re.match(r"^extern fn (\w+)", line)
+        if m:
+            if m.group(1) in seen_fn or m.group(1) in defined_fn:
+                continue
+            seen_fn.add(m.group(1)); kept.append(line); continue
+        m = re.match(r"^extern let (\w+)", line)
+        if m:
+            if m.group(1) in seen_let or m.group(1) in defined_let:
+                continue
+            seen_let.add(m.group(1)); kept.append(line); continue
+        kept.append(line)
+    parts.append("\n".join(kept))
 open(os.path.join(work, "td_runtime_r34.ast"), "w").write(
-    r3 + "\n" + "\n".join(kept) + "\n")
+    "\n".join(parts) + "\n")
 PY
 "$ASTER" build-so "$WORK/td_runtime_r34.ast" -o "$WORK/libtd_r34.so" \
   --soname libtd_r34.so
@@ -144,5 +162,5 @@ for mode in "$@"; do
     echo "PASS $mode (exit=$ref_rc, $lines transcript lines identical)"
   fi
 done
-if [ -n "${P5_WORK_OUT:-}" ]; then cp "$WORK"/td_runtime_r3.o "$WORK"/td_runtime_r4.o "$WORK"/libtd_r34.so "$P5_WORK_OUT/"; fi
+if [ -n "${P5_WORK_OUT:-}" ]; then cp "$WORK"/td_runtime_r3.o "$WORK"/td_runtime_r4.o "$WORK"/td_runtime_common.o "$WORK"/libtd_r34.so "$P5_WORK_OUT/"; fi
 exit $fail

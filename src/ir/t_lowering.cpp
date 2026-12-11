@@ -1352,7 +1352,7 @@ E lowerFieldExpr(TLoweringContext& ctx, const TExprPtr& e,
             {"是否成功", "td_task_state", Ty::I32, 1},
             {"是否取消", "td_task_state", Ty::I32, 3},
             {"错误码", "td_task_error_code", Ty::I32, -1},
-            {"错误信息", "td_task_error_message", Ty::Ptr, -1},
+            {"错误信息", "td_rt_task_error_text", Ty::Ptr, -1},
         };
         for (const auto& prop : kProps) {
             if (e->name != prop.name) continue;
@@ -3078,8 +3078,8 @@ struct AsyncTransform {
                        "td_rt_bits_f32");
         ensureExternal(ctx, "td_rt_bits_f64", {Ty::I64}, Ty::F64,
                        "td_rt_bits_f64");
-        ensureExternal(ctx, "td_string_from_utf8", {Ty::Ptr, Ty::I64},
-                       Ty::Ptr, "td_string_from_utf8");
+        ensureExternal(ctx, "td_string_from_cstr", {Ty::Ptr, Ty::I64},
+                       Ty::Ptr, "td_string_from_cstr");
         ensureExternal(ctx, "td_strlen", {Ty::Ptr}, Ty::I64, "td_strlen");
     }
     E frameAt(int64_t offset, const TNodePos& pos) {
@@ -3488,7 +3488,7 @@ struct AsyncTransform {
         if (msgType == "空") {
             call->args.push_back(mkCast(mkNum(0, pos), Ty::Ptr, pos));
         } else {
-            E fromUtf8 = mkCall("td_string_from_utf8", pos);
+            E fromUtf8 = mkCall("td_string_from_cstr", pos);
             E msg = lowerExpr(ctx, e->args[1].expr, "文本");
             E lenCall = mkCall("td_strlen", pos);
             lenCall->args.push_back(

@@ -50,10 +50,15 @@ void* td_bridge_result_overlay_touch(int32_t a, int32_t x, int32_t y) {
 }
 void* td_bridge_result_progress(void* u, int32_t p) { (void)u; (void)p; return NULL; }
 int64_t td_strlen(const char* s) { return s ? (int64_t)strlen(s) : 0; }
-void* td_string_from_utf8(const char* s, int64_t len) {
-  struct { int64_t len; const char* data; }* out = calloc(1, 16);
+/* Real signature (R1): wrap NUL-terminated bytes into a TdString.
+   The pre-R8 lowering called a nonexistent 2-arg
+   td_string_from_utf8, which only this stub made appear to work. */
+void* td_string_from_cstr(const char* s, int64_t len) {
+  struct { void* vtable; int64_t len; const char* data; }* out =
+      calloc(1, 24);
   out->len = len; out->data = s; return out;
 }
+const char* td_rt_task_error_text(void*);
 int32_t td_task_is_done(void*);
 int32_t td_task_state(void*);
 int32_t td_task_error_code(void*);
@@ -97,5 +102,7 @@ int main(int argc, char** argv) {
   printf("demo %s final order=%d state=%d err=%d result=%lld\n", mode,
          order(), td_task_state(task), td_task_error_code(task),
          (long long)result);
+  if (!strcmp(mode, "fail"))
+    printf("demo fail errmsg=%s\n", td_rt_task_error_text(task));
   return td_task_is_done(task) ? 0 : 1;
 }

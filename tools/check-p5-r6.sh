@@ -94,6 +94,7 @@ run_demo sum 启动累加
 grep -q "demo sum final order=666 state=1 err=0 result=109" "$WORK/demo-sum.out"
 run_demo fail 启动等待失败
 grep -q "demo fail final order=0 state=2 err=7" "$WORK/demo-fail.out"
+grep -q "demo fail errmsg=演示失败" "$WORK/demo-fail.out"
 run_demo cancel 启动流程
 grep -q "demo cancel final order=132 state=3 err=-1" "$WORK/demo-cancel.out"
 

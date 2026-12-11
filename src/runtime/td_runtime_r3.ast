@@ -221,25 +221,7 @@ fn td_last_jni_error() : i32 { return g_last_jni_error; }
 
 fn td_set_last_jni_error(code: i32) : void { g_last_jni_error = code; }
 
-// D-INT-90: log a $code JNI call failure (reason 1 = lookup failed,
-// 2 = call threw; any other reason reads as "call threw", as in C).
-fn td_log_code_call_fail(method_name: ptr, reason: i32) : void {
-    let buf: u8[512] = 0;
-    let pos: i32 = 0;
-    pos = td_log_buf_str(ptr(&buf[0]), pos, "code call ");
-    if (method_name == ptr(0)) {
-        pos = td_log_buf_str(ptr(&buf[0]), pos, "?");
-    } else {
-        pos = td_log_buf_str(ptr(&buf[0]), pos, method_name);
-    }
-    pos = td_log_buf_str(ptr(&buf[0]), pos, " failed: ");
-    if (reason == 1) {
-        pos = td_log_buf_str(ptr(&buf[0]), pos, "method lookup failed");
-    } else {
-        pos = td_log_buf_str(ptr(&buf[0]), pos, "call threw");
-    }
-    td_log_buf_flush(1, ptr(&buf[0]));
-}
+// td_log_code_call_fail lives in td_runtime_common.ast (R8 dedupe).
 
 // Cache slot storage accessors (C: kTdJniClassSlots/kTdJniMethodSlots
 // pointer tables over the backend-emitted .bss pairs).

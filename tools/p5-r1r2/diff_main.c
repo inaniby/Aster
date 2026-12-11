@@ -48,6 +48,23 @@ void td_panic_div_zero(int32_t file_id, int32_t line);
 void td_panic_alloc(int32_t file_id, int32_t line);
 void td_log(int is_warn, const char* msg);
 void td_log_code_call_fail(const char* method_name, int32_t reason);
+/* td_runtime_common.ast (R8 dedupe) also carries td_on_destroy /
+   td_is_current_activity, whose cross-batch deps are not part of
+   R1/R2. Weak stubs satisfy the link on the .ast side and yield to
+   any real definition on the C side; neither function is called
+   by this differential. */
+__attribute__((weak)) void* td_jni_env(void) { return NULL; }
+__attribute__((weak)) void* td_activity_jobject(void) { return NULL; }
+__attribute__((weak)) int32_t td_jni_is_same_object(void* e, void* a,
+                                                     void* b) {
+  (void)e; return a == b;
+}
+__attribute__((weak)) void td_unregister_receiver(void* a) { (void)a; }
+__attribute__((weak)) void* td_activity_handle(void) { return NULL; }
+__attribute__((weak)) void td_set_activity_handle(void* h) { (void)h; }
+__attribute__((weak)) void td_js_interface_release_all(void) {}
+__attribute__((weak)) void td_bridge_fail_handle(void* h) { (void)h; }
+__attribute__((weak)) void* g_td_receiver_owner = NULL;
 void td_test_log_init_with_dir(const char* dir);
 void td_test_log_close(void);
 int64_t td_i64_to_text(int64_t value, char* buf, int64_t cap);

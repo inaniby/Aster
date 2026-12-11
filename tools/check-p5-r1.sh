@@ -51,7 +51,9 @@ echo "[r1] exported symbols in production .so (Aster link-so)"
     -o "$TMP/r1-pic.o" >/dev/null
 "$ASTER" build-obj --pic "$ROOT/src/runtime/td_runtime_r2.ast" \
     -o "$TMP/r2-pic.o" >/dev/null
-"$ASTER" link-so "$TMP/r1-pic.o" "$TMP/r2-pic.o" \
+"$ASTER" build-obj --pic "$ROOT/src/runtime/td_runtime_common.ast" \
+    -o "$TMP/common-pic.o" >/dev/null
+"$ASTER" link-so "$TMP/r1-pic.o" "$TMP/r2-pic.o" "$TMP/common-pic.o" \
     -o "$TMP/libtd_r1r2.so" --soname libtd_r1r2.so >/dev/null
 readelf --dyn-syms -W "$TMP/libtd_r1r2.so" \
     | awk '$7 != "UND" && $4 == "FUNC" {print $8}' \

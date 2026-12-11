@@ -63,10 +63,10 @@ repo, work = os.environ["REPO"], os.environ["WORK"]
 parts = []
 seen_fn, seen_const = set(), set()
 defined = set()
-for name in ("td_runtime_r3.ast", "td_runtime_r4.ast", "td_runtime_r7.ast"):
+for name in ("td_runtime_common.ast", "td_runtime_r3.ast", "td_runtime_r4.ast", "td_runtime_r7.ast"):
     src = open(os.path.join(repo, "src/runtime", name)).read()
     defined |= set(re.findall(r"^fn (\w+)", src, re.M))
-for name in ("td_runtime_r3.ast", "td_runtime_r4.ast", "td_runtime_r7.ast"):
+for name in ("td_runtime_common.ast", "td_runtime_r3.ast", "td_runtime_r4.ast", "td_runtime_r7.ast"):
     src = open(os.path.join(repo, "src/runtime", name)).read()
     kept = []
     for line in src.splitlines():

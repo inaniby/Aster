@@ -176,7 +176,7 @@ const TD_RECEIVER_EXPORTED: i32 = 2;
 fn td_rt_at7(p: ptr, off: i64) : ptr { return ptr(i64(p) + off); }
 // No load_i32/store_i32 builtin: byte-wise little-endian (aarch64),
 // preserves neighbouring i32 fields / caller upper bytes exactly.
-fn td_rt_load_i32(p: ptr) : i32 {
+fn td_rt7_load_i32(p: ptr) : i32 {
     let v: u64 = u64(load_u8(p));
     v = v + u64(load_u8(td_rt_at7(p, 1))) * 256;
     v = v + u64(load_u8(td_rt_at7(p, 2))) * 65536;
@@ -498,9 +498,9 @@ fn td_request_register(kind: i32, code: i32, handle: ptr, event_no: i32) : i32 {
     let i: i32 = 0;
     while (i < TD_REQUEST_MAX) {
         let e: ptr = td_rt_request_entry(i);
-        if (td_rt_load_i32(e) != 0) {
-            if (td_rt_load_i32(td_rt_at7(e, 4)) == kind) {
-                if (td_rt_load_i32(td_rt_at7(e, 8)) == code) {
+        if (td_rt7_load_i32(e) != 0) {
+            if (td_rt7_load_i32(td_rt_at7(e, 4)) == kind) {
+                if (td_rt7_load_i32(td_rt_at7(e, 8)) == code) {
                     store_i64(td_rt_at7(e, 16), i64(handle));
                     td_rt_store_i32(td_rt_at7(e, 24), event_no);
                     return 1;
@@ -512,7 +512,7 @@ fn td_request_register(kind: i32, code: i32, handle: ptr, event_no: i32) : i32 {
     i = 0;
     while (i < TD_REQUEST_MAX) {
         let e: ptr = td_rt_request_entry(i);
-        if (td_rt_load_i32(e) == 0) {
+        if (td_rt7_load_i32(e) == 0) {
             td_rt_store_i32(e, 1);
             td_rt_store_i32(td_rt_at7(e, 4), kind);
             td_rt_store_i32(td_rt_at7(e, 8), code);
@@ -535,11 +535,11 @@ fn td_request_lookup(kind: i32, code: i32, handle_out: ptr, event_no_out: ptr) :
     let i: i32 = 0;
     while (i < TD_REQUEST_MAX) {
         let e: ptr = td_rt_request_entry(i);
-        if (td_rt_load_i32(e) != 0) {
-            if (td_rt_load_i32(td_rt_at7(e, 4)) == kind) {
-                if (td_rt_load_i32(td_rt_at7(e, 8)) == code) {
+        if (td_rt7_load_i32(e) != 0) {
+            if (td_rt7_load_i32(td_rt_at7(e, 4)) == kind) {
+                if (td_rt7_load_i32(td_rt_at7(e, 8)) == code) {
                     if (handle_out != ptr(0)) { store_i64(handle_out, load_i64(td_rt_at7(e, 16))); }
-                    if (event_no_out != ptr(0)) { td_rt_store_i32(event_no_out, td_rt_load_i32(td_rt_at7(e, 24))); }
+                    if (event_no_out != ptr(0)) { td_rt_store_i32(event_no_out, td_rt7_load_i32(td_rt_at7(e, 24))); }
                     return 1;
                 }
             }
@@ -552,9 +552,9 @@ fn td_request_remove(kind: i32, code: i32) : void {
     let i: i32 = 0;
     while (i < TD_REQUEST_MAX) {
         let e: ptr = td_rt_request_entry(i);
-        if (td_rt_load_i32(e) != 0) {
-            if (td_rt_load_i32(td_rt_at7(e, 4)) == kind) {
-                if (td_rt_load_i32(td_rt_at7(e, 8)) == code) {
+        if (td_rt7_load_i32(e) != 0) {
+            if (td_rt7_load_i32(td_rt_at7(e, 4)) == kind) {
+                if (td_rt7_load_i32(td_rt_at7(e, 8)) == code) {
                     td_rt_store_i32(e, 0);
                     store_i64(td_rt_at7(e, 16), 0);
                     return;
@@ -571,7 +571,7 @@ fn td_receiver_register(handle: ptr, event_no: i32, action: ptr) : i32 {
     let i: i32 = 0;
     while (i < TD_RECEIVER_MAX_ACTIONS) {
         let e: ptr = td_rt_receiver_entry(i);
-        if (td_rt_load_i32(e) != 0) {
+        if (td_rt7_load_i32(e) != 0) {
             let a: ptr = load_ptr(td_rt_at7(e, 24));
             if (a != ptr(0)) {
                 if (strcmp(a, key) == 0) {
@@ -585,7 +585,7 @@ fn td_receiver_register(handle: ptr, event_no: i32, action: ptr) : i32 {
     i = 0;
     while (i < TD_RECEIVER_MAX_ACTIONS) {
         let e: ptr = td_rt_receiver_entry(i);
-        if (td_rt_load_i32(e) == 0) {
+        if (td_rt7_load_i32(e) == 0) {
             let nbytes: i64 = strlen(key);
             let copy: ptr = td_alloc(nbytes + 1);
             if (copy == ptr(0)) { td_panic_alloc(0, 0); }
@@ -607,14 +607,14 @@ fn td_receiver_lookup(action: ptr, handle_out: ptr, event_no_out: ptr) : i32 {
     let i: i32 = 0;
     while (i < TD_RECEIVER_MAX_ACTIONS) {
         let e: ptr = td_rt_receiver_entry(i);
-        if (td_rt_load_i32(e) != 0) {
+        if (td_rt7_load_i32(e) != 0) {
             let a: ptr = load_ptr(td_rt_at7(e, 24));
             let hit: i32 = 0;
             if (a == ptr(0)) { hit = 1; }
             if (a != ptr(0)) { if (strcmp(a, key) == 0) { hit = 1; } }
             if (hit != 0) {
                 if (handle_out != ptr(0)) { store_i64(handle_out, load_i64(td_rt_at7(e, 8))); }
-                if (event_no_out != ptr(0)) { td_rt_store_i32(event_no_out, td_rt_load_i32(td_rt_at7(e, 16))); }
+                if (event_no_out != ptr(0)) { td_rt_store_i32(event_no_out, td_rt7_load_i32(td_rt_at7(e, 16))); }
                 return 1;
             }
         }
@@ -626,7 +626,7 @@ fn td_receiver_action_count() : i32 {
     let n: i32 = 0;
     let i: i32 = 0;
     while (i < TD_RECEIVER_MAX_ACTIONS) {
-        if (td_rt_load_i32(td_rt_receiver_entry(i)) != 0) { n = n + 1; }
+        if (td_rt7_load_i32(td_rt_receiver_entry(i)) != 0) { n = n + 1; }
         i = i + 1;
     }
     return n;
@@ -637,7 +637,7 @@ fn td_receiver_remove_action(action: ptr) : i32 {
     let i: i32 = 0;
     while (i < TD_RECEIVER_MAX_ACTIONS) {
         let e: ptr = td_rt_receiver_entry(i);
-        if (td_rt_load_i32(e) != 0) {
+        if (td_rt7_load_i32(e) != 0) {
             let a: ptr = load_ptr(td_rt_at7(e, 24));
             let hit: i32 = 0;
             if (a == ptr(0)) { hit = 1; }
@@ -671,7 +671,7 @@ fn td_receiver_clear_state() : void {
 fn td_test_reset_receiver() : void { td_receiver_clear_state(); }
 
 // Forwarder helpers.
-fn td_make_pack(count: i64) : ptr {
+fn td_rt7_make_pack(count: i64) : ptr {
     let pack: ptr = td_array_new(8, count);
     if (pack == ptr(0)) { td_panic_alloc(0, 0); }
     return pack;
@@ -694,7 +694,7 @@ fn td_rt_text_data_or_empty(text: ptr) : ptr {
     if (text == ptr(0)) { return ""; }
     return td_rt_td_data(text);
 }
-fn td_forwarder_handle(handle: i64) : ptr {
+fn td_rt7_forwarder_handle(handle: i64) : ptr {
     if (handle != 0) { return ptr(handle); }
     return td_activity_handle();
 }
@@ -745,7 +745,7 @@ fn td_on_permission_result(env: ptr, clazz: ptr, handle: i64, request_code: i32,
         if (td_jni_get_array_length(env, grant_results) >= 1) {
             let elems: ptr = td_jni_get_int_array_elements(env, grant_results);
             if (elems != ptr(0)) {
-                if (td_rt_load_i32(elems) == 0) { granted = 1; }
+                if (td_rt7_load_i32(elems) == 0) { granted = 1; }
                 td_jni_release_int_array_elements(env, grant_results, elems, TD_JNI_ABORT);
             }
         }
@@ -769,7 +769,7 @@ fn td_on_permission_result(env: ptr, clazz: ptr, handle: i64, request_code: i32,
     let perm_src: ptr = perm;
     if (perm_src == ptr(0)) { perm_src = ""; }
     let perm_text: ptr = td_string_from_cstr(perm_src, perm_len);
-    let pack: ptr = td_make_pack(3);
+    let pack: ptr = td_rt7_make_pack(3);
     td_rt_pack_set(pack, 0, i64(perm_text));
     td_rt_pack_set(pack, 1, i64(granted));
     td_rt_pack_set(pack, 2, i64(permanent));
@@ -824,7 +824,7 @@ fn td_on_activity_result(env: ptr, clazz: ptr, handle: i64, request_code: i32, r
             }
         }
     }
-    let pack: ptr = td_make_pack(4);
+    let pack: ptr = td_rt7_make_pack(4);
     td_rt_pack_set(pack, 0, i64(request_code));
     td_rt_pack_set(pack, 1, i64(result_code));
     td_rt_pack_set(pack, 2, i64(data_text));
@@ -859,7 +859,7 @@ fn td_on_broadcast(env: ptr, clazz: ptr, handle: i64, action: ptr, intent: ptr) 
     }
     let current: ptr = td_activity_handle();
     if (current != ptr(0)) { fire_handle = current; }
-    let pack: ptr = td_make_pack(2);
+    let pack: ptr = td_rt7_make_pack(2);
     td_rt_pack_set(pack, 0, i64(action_text));
     td_rt_pack_set(pack, 1, i64(intent));
     td_rt_log_s(0, "broadcast received ", td_rt_text_data_or_empty(action_text), "");
@@ -871,22 +871,22 @@ fn td_on_page_finished(env: ptr, clazz: ptr, handle: i64, webview: ptr, url: ptr
     if (env == ptr(0)) { return; }
     let url_text: ptr = td_text_from_jstr(env, url);
     td_jni_check_exception(env);
-    let pack: ptr = td_make_pack(1);
+    let pack: ptr = td_rt7_make_pack(1);
     td_rt_pack_set(pack, 0, i64(url_text));
     td_rt_log_s(0, "webview page finished ", td_rt_text_data_or_empty(url_text), "");
-    td_event_fire(td_forwarder_handle(handle), TD_EVENT_PAGE_FINISHED, pack);
+    td_event_fire(td_rt7_forwarder_handle(handle), TD_EVENT_PAGE_FINISHED, pack);
 }
 fn td_on_received_error(env: ptr, clazz: ptr, handle: i64, webview: ptr, error_code: i32, description: ptr, failing_url: ptr) : void {
     if (env == ptr(0)) { return; }
     let url_text: ptr = td_text_from_jstr(env, failing_url);
     let desc_text: ptr = td_text_from_jstr(env, description);
     td_jni_check_exception(env);
-    let pack: ptr = td_make_pack(3);
+    let pack: ptr = td_rt7_make_pack(3);
     td_rt_pack_set(pack, 0, i64(url_text));
     td_rt_pack_set(pack, 1, i64(error_code));
     td_rt_pack_set(pack, 2, i64(desc_text));
     td_rt_log_is(0, "webview received error ", error_code, " ", td_rt_text_data_or_empty(url_text));
-    td_event_fire(td_forwarder_handle(handle), TD_EVENT_PAGE_ERROR, pack);
+    td_event_fire(td_rt7_forwarder_handle(handle), TD_EVENT_PAGE_ERROR, pack);
 }
 fn td_on_should_override_url_loading(env: ptr, clazz: ptr, handle: i64, webview: ptr, url: ptr) : u8 {
     if (env == ptr(0)) { return 0; }
@@ -897,11 +897,11 @@ fn td_on_progress_changed(env: ptr, clazz: ptr, handle: i64, webview: ptr, progr
     if (env == ptr(0)) { return; }
     let url_text: ptr = td_webview_url(env, webview);
     td_jni_check_exception(env);
-    let pack: ptr = td_make_pack(2);
+    let pack: ptr = td_rt7_make_pack(2);
     td_rt_pack_set(pack, 0, i64(url_text));
     td_rt_pack_set(pack, 1, i64(progress));
     td_rt_log_is(0, "webview progress ", progress, " ", td_rt_text_data_or_empty(url_text));
-    td_event_fire(td_forwarder_handle(handle), TD_EVENT_PAGE_PROGRESS, pack);
+    td_event_fire(td_rt7_forwarder_handle(handle), TD_EVENT_PAGE_PROGRESS, pack);
 }
 fn td_js_result_confirm(env: ptr, result: ptr) : void {
     if (result == ptr(0)) { return; }
@@ -920,11 +920,11 @@ fn td_rt_js_dialog(env: ptr, handle: i64, url: ptr, message: ptr, result: ptr, k
     let url_text: ptr = td_text_from_jstr(env, url);
     let msg_text: ptr = td_text_from_jstr(env, message);
     td_jni_check_exception(env);
-    let pack: ptr = td_make_pack(2);
+    let pack: ptr = td_rt7_make_pack(2);
     td_rt_pack_set(pack, 0, i64(url_text));
     td_rt_pack_set(pack, 1, i64(msg_text));
     td_rt_log_ss(0, "webview js ", kind, " ", td_rt_text_data_or_empty(msg_text));
-    let answer: i64 = td_event_fire(td_forwarder_handle(handle), TD_EVENT_JS_DIALOG, pack);
+    let answer: i64 = td_event_fire(td_rt7_forwarder_handle(handle), TD_EVENT_JS_DIALOG, pack);
     if (answer != 0) { td_js_result_confirm(env, result); return 1; }
     return 0;
 }
@@ -971,18 +971,18 @@ fn td_on_tts_init(env: ptr, clazz: ptr, handle: i64, status: i32) : void {
     g_td_tts_init_seen = 1;
     g_td_tts_ready = 0;
     if (status == 0) { g_td_tts_ready = 1; }
-    let pack: ptr = td_make_pack(1);
+    let pack: ptr = td_rt7_make_pack(1);
     td_rt_pack_set(pack, 0, i64(status));
     td_rt_log_i(0, "tts init status ", status, "");
-    td_event_fire(td_forwarder_handle(handle), TD_EVENT_TTS_READY, pack);
+    td_event_fire(td_rt7_forwarder_handle(handle), TD_EVENT_TTS_READY, pack);
 }
 fn td_rt_tts_id_event(env: ptr, handle: i64, utterance_id: ptr, event_no: i32, kind: ptr) : ptr {
     let id_text: ptr = td_text_from_jstr(env, utterance_id);
     td_jni_check_exception(env);
-    let pack: ptr = td_make_pack(1);
+    let pack: ptr = td_rt7_make_pack(1);
     td_rt_pack_set(pack, 0, i64(id_text));
     td_rt_log_ss(0, "tts ", kind, " ", td_rt_text_data_or_empty(id_text));
-    td_event_fire(td_forwarder_handle(handle), event_no, pack);
+    td_event_fire(td_rt7_forwarder_handle(handle), event_no, pack);
     return id_text;
 }
 fn td_on_tts_start(env: ptr, clazz: ptr, handle: i64, utterance_id: ptr) : void {
@@ -1005,9 +1005,9 @@ fn td_on_tts_stop(env: ptr, clazz: ptr, handle: i64, utterance_id: ptr, interrup
     td_jni_check_exception(env);
     td_rt_log_si(0, "tts stop ", td_rt_text_data_or_empty(id_text), " interrupted=", interrupted);
     td_task_dispatch_tts_stop(td_tts_task_seq_from_id(id_text));
-    let pack: ptr = td_make_pack(1);
+    let pack: ptr = td_rt7_make_pack(1);
     td_rt_pack_set(pack, 0, i64(id_text));
-    td_event_fire(td_forwarder_handle(handle), TD_EVENT_TTS_STOPPED, pack);
+    td_event_fire(td_rt7_forwarder_handle(handle), TD_EVENT_TTS_STOPPED, pack);
 }
 fn td_on_overlay_touch(env: ptr, clazz: ptr, handle: i64, view: ptr, event: ptr) : u8 {
     if (env == ptr(0)) { return 0; }
@@ -1039,7 +1039,7 @@ fn td_on_overlay_touch(env: ptr, clazz: ptr, handle: i64, view: ptr, event: ptr)
             }
         }
     }
-    let pack: ptr = td_make_pack(3);
+    let pack: ptr = td_rt7_make_pack(3);
     td_rt_pack_set(pack, 0, i64(action));
     td_rt_pack_set(pack, 1, i64(fx));
     td_rt_pack_set(pack, 2, i64(fy));
@@ -1052,7 +1052,7 @@ fn td_on_overlay_touch(env: ptr, clazz: ptr, handle: i64, view: ptr, event: ptr)
     pos = td_log_buf_int(ptr(&buf[0]), pos, i32(fy));
     pos = td_log_buf_str(ptr(&buf[0]), pos, ")");
     td_log_buf_flush(0, ptr(&buf[0]));
-    let fh: ptr = td_forwarder_handle(handle);
+    let fh: ptr = td_rt7_forwarder_handle(handle);
     let subscribed: i32 = td_event_has_handler(fh, TD_EVENT_OVERLAY_TOUCH);
     td_event_fire(fh, TD_EVENT_OVERLAY_TOUCH, pack);
     if (subscribed != 0) { return 1; }
@@ -1113,7 +1113,7 @@ fn td_request_permission_issue(handle: ptr, permission: ptr, event_no: i32, requ
     }
     if (granted != 0) {
         let perm_text: ptr = td_string_from_cstr(perm_bytes, perm_len);
-        let pack: ptr = td_make_pack(3);
+        let pack: ptr = td_rt7_make_pack(3);
         td_rt_pack_set(pack, 0, i64(perm_text));
         td_rt_pack_set(pack, 1, 1);
         td_rt_pack_set(pack, 2, 0);
@@ -1908,7 +1908,7 @@ fn td_rt_collect_actions(actions: ptr, skip: ptr) : i32 {
     let i: i32 = 0;
     while (i < TD_RECEIVER_MAX_ACTIONS) {
         let e: ptr = td_rt_receiver_entry(i);
-        if (td_rt_load_i32(e) != 0) {
+        if (td_rt7_load_i32(e) != 0) {
             let a: ptr = load_ptr(td_rt_at7(e, 24));
             if (a != ptr(0)) {
                 let keep: i32 = 1;
@@ -2170,7 +2170,7 @@ fn td_unregister_receiver(activity_obj_in: ptr) : void {
         let i: i32 = 0;
         while (i < TD_RECEIVER_MAX_ACTIONS) {
             let e: ptr = td_rt_receiver_entry(i);
-            if (td_rt_load_i32(e) != 0) {
+            if (td_rt7_load_i32(e) != 0) {
                 let a: ptr = load_ptr(td_rt_at7(e, 24));
                 if (a != ptr(0)) {
                     td_rt_log_s(0, "broadcast receiver unregistered ", a, "");
@@ -2184,30 +2184,6 @@ fn td_unregister_receiver(activity_obj_in: ptr) : void {
         td_jni_delete_global_ref(env, g_td_receiver_filter_obj);
     }
     td_receiver_clear_state();
-}
-fn td_is_current_activity(activity_obj: ptr) : i32 {
-    let env: ptr = td_jni_env();
-    let current: ptr = td_activity_jobject();
-    if (env != ptr(0)) { return td_jni_is_same_object(env, activity_obj, current); }
-    if (activity_obj == current) { return 1; }
-    return 0;
-}
-fn td_on_destroy(activity_obj: ptr) : void {
-    let unregister: i32 = 0;
-    if (g_td_receiver_owner == ptr(0)) { unregister = 1; }
-    if (g_td_receiver_owner == activity_obj) { unregister = 1; }
-    if (unregister != 0) {
-        td_unregister_receiver(activity_obj);
-    } else {
-        td_log(0, "broadcast unregister skipped: receiver owned by another instance");
-    }
-    let handle_to_fail: ptr = ptr(0);
-    if (td_is_current_activity(activity_obj) != 0) {
-        handle_to_fail = td_activity_handle();
-        td_set_activity_handle(ptr(0));
-    }
-    td_js_interface_release_all();
-    td_bridge_fail_handle(handle_to_fail);
 }
 
 // R7 half of td_test_reset_jni (R3 owns VM/env/cache; its reset calls

@@ -1,0 +1,97 @@
+// td_runtime_common.ast -- P5 second-half integration (R8): the few
+// functions that two parallel batches each implemented because both
+// subset differentials needed them. One definition lives here; every
+// batch check that merges a subset including a caller also merges
+// this file, and the whole-package runtime (check-p5-r8) concatenates
+// common + r1..r8 as a single source.
+//
+//   td_log_code_call_fail  was in both R2 and R3 (identical output;
+//                          this copy is self-contained over td_log)
+//   td_is_current_activity was in both R5 and R7 (identical)
+//   td_on_destroy          was in both R5 and R7 (identical modulo
+//                          direct-global vs accessor handle access;
+//                          the accessor form is kept, C semantics)
+//
+// Everything else stays in its batch file. Do not grow this file
+// with single-batch functions.
+
+extern fn td_log(is_warn: i32, msg: ptr) : void;
+extern fn td_jni_env() : ptr;
+extern fn td_activity_jobject() : ptr;
+extern fn td_jni_is_same_object(env: ptr, a: ptr, b: ptr) : i32;
+extern fn td_unregister_receiver(activity_obj: ptr) : void;
+extern fn td_activity_handle() : ptr;
+extern fn td_set_activity_handle(handle: ptr) : void;
+extern fn td_js_interface_release_all() : void;
+extern fn td_bridge_fail_handle(handle: ptr) : void;
+extern let g_td_receiver_owner: ptr;
+
+// D-INT-90: log a $code JNI call failure (reason 1 = lookup failed,
+// any other reason reads as "call threw", as in C td_runtime.c 692).
+// The line is built in a 512-byte buffer; td_log truncates at 511,
+// matching the C formatted buffer byte for byte.
+fn td_rt_common_put(buf: ptr, pos: i32, s: ptr) : i32 {
+    let i: i32 = 0;
+    while (load_u8(ptr(i64(s) + i64(i))) != 0) {
+        if (pos < 511) {
+            store_u8(ptr(i64(buf) + i64(pos)),
+                     load_u8(ptr(i64(s) + i64(i))));
+            pos = pos + 1;
+        }
+        i = i + 1;
+    }
+    store_u8(ptr(i64(buf) + i64(pos)), 0);
+    return pos;
+}
+
+fn td_log_code_call_fail(method_name: ptr, reason: i32) : void {
+    let buf: u8[512] = 0;
+    let pos: i32 = 0;
+    pos = td_rt_common_put(ptr(&buf[0]), pos, "code call ");
+    if (method_name == ptr(0)) {
+        pos = td_rt_common_put(ptr(&buf[0]), pos, "?");
+    } else {
+        pos = td_rt_common_put(ptr(&buf[0]), pos, method_name);
+    }
+    pos = td_rt_common_put(ptr(&buf[0]), pos, " failed: ");
+    if (reason == 1) {
+        pos = td_rt_common_put(ptr(&buf[0]), pos,
+                               "method lookup failed");
+    } else {
+        pos = td_rt_common_put(ptr(&buf[0]), pos, "call threw");
+    }
+    td_log(1, ptr(&buf[0]));
+}
+
+// C td_is_current_activity: IsSameObject when an env is available,
+// pointer equality otherwise.
+fn td_is_current_activity(activity_obj: ptr) : i32 {
+    let env: ptr = td_jni_env();
+    let current: ptr = td_activity_jobject();
+    if (env != ptr(0)) {
+        return td_jni_is_same_object(env, activity_obj, current);
+    }
+    if (activity_obj == current) { return 1; }
+    return 0;
+}
+
+// C td_on_destroy: unregister the broadcast receiver when this
+// instance owns it (or nobody does), fail bridge waiters of the
+// current handle, release held JS interfaces.
+fn td_on_destroy(activity_obj: ptr) : void {
+    let unregister: i32 = 0;
+    if (g_td_receiver_owner == ptr(0)) { unregister = 1; }
+    if (g_td_receiver_owner == activity_obj) { unregister = 1; }
+    if (unregister != 0) {
+        td_unregister_receiver(activity_obj);
+    } else {
+        td_log(0, "broadcast unregister skipped: receiver owned by another instance");
+    }
+    let handle_to_fail: ptr = ptr(0);
+    if (td_is_current_activity(activity_obj) != 0) {
+        handle_to_fail = td_activity_handle();
+        td_set_activity_handle(ptr(0));
+    }
+    td_js_interface_release_all();
+    td_bridge_fail_handle(handle_to_fail);
+}

@@ -70,7 +70,6 @@ extern fn clock_gettime(clk: i32, ts: ptr) : i32;
 extern fn eventfd(initval: u32, flags: i32) : i32;
 extern fn read(fd: i32, buf: ptr, n: i64) : i64;
 extern fn write(fd: i32, buf: ptr, n: i64) : i64;
-extern fn __errno_location() : ptr;
 extern fn pthread_create(thread: ptr, attr: ptr, start: ptr, arg: ptr) : i32;
 extern fn pthread_join(thread: i64, retval: ptr) : i32;
 extern fn pthread_detach(thread: i64) : i32;
@@ -154,22 +153,20 @@ fn td_rt_bits_f32(v: i64) : f32 { let u: TdRt6Bits; u.bits = i32(v); return u.f;
 
 // Global locks (64-byte zero storage; see header).
 let g_td_rt_task_lock: u8[64] @align(8) = 0;
-let g_td_rt_sched_lock: u8[64] @align(8) = 0;
-let g_td_rt_tts_lock: u8[64] @align(8) = 0;
+extern let g_td_sched_lock: u8[64]; // defined in R5 (one C lock)
+extern let g_td_tts_lock: u8[64]; // defined in R7 (one C lock)
 let g_td_rt_timer_lock: u8[64] @align(8) = 0;
 let g_td_rt_ui_queue_lock: u8[64] @align(8) = 0;
 fn td_rt6_task_lock() : ptr { let m: ptr = g_td_rt_task_lock; return m; }
-fn td_rt6_sched_lock() : ptr { let m: ptr = g_td_rt_sched_lock; return m; }
+fn td_rt6_sched_lock() : ptr { return ptr(&g_td_sched_lock[0]); }
 fn td_rt6_timer_lock() : ptr { let m: ptr = g_td_rt_timer_lock; return m; }
 fn td_rt6_ui_lock() : ptr { let m: ptr = g_td_rt_ui_queue_lock; return m; }
 // TTS lock contract for R7 (C g_td_tts_lock granularity).
 fn td_rt_tts_lock() : void {
-    let m: ptr = g_td_rt_tts_lock;
-    pthread_mutex_lock(m);
+    pthread_mutex_lock(ptr(&g_td_tts_lock[0]));
 }
 fn td_rt_tts_unlock() : void {
-    let m: ptr = g_td_rt_tts_lock;
-    pthread_mutex_unlock(m);
+    pthread_mutex_unlock(ptr(&g_td_tts_lock[0]));
 }
 
 tls let g_td_rt_thread_home: i32 = 0;
@@ -319,7 +316,7 @@ fn td_rt6_current_home_locked() : i32 {
 
 // Record-UI-thread contract for R5 carriers (C static
 // td_task_record_ui_thread, called from input/activity init).
-fn td_rt_task_record_ui_thread() : void {
+fn td_task_record_ui_thread() : void {
     pthread_mutex_lock(td_rt6_sched_lock());
     if (g_td_rt_ui_thread_set == 0) {
         g_td_rt_ui_thread = pthread_self();
@@ -929,7 +926,7 @@ fn td_bridge_remove_task(task: ptr) : void {
     pthread_mutex_unlock(td_rt6_task_lock());
 }
 // Destroy-path contract for R5 (C static td_bridge_fail_handle).
-fn td_rt_bridge_fail_handle(handle: ptr) : void {
+fn td_bridge_fail_handle(handle: ptr) : void {
     if (handle == ptr(0)) { return; }
     let tasks: ptr[32] = 0;
     let n: i32 = 0;
@@ -1333,7 +1330,7 @@ fn td_rt6_timer_register_kind(task: ptr, deadline_ms: i32, kind: i32) : i32 {
 }
 // Bridge timeout registration contract for R7 (C static
 // td_timer_register).
-fn td_rt_timer_register(task: ptr, deadline_ms: i32) : void {
+fn td_timer_register(task: ptr, deadline_ms: i32) : void {
     td_rt6_timer_register_kind(task, deadline_ms, 0);
 }
 // R6 delay leaf (new; see header): platform task completed by the
@@ -1891,7 +1888,7 @@ fn td_rt6_ui_resume_cb(fd: i32, events: i32, data: ptr) : i32 {
     return 1;
 }
 // Attach contract for R5 carriers (C static td_task_ui_attach_looper).
-fn td_rt_task_ui_attach_looper(looper: ptr) : void {
+fn td_task_ui_attach_looper(looper: ptr) : void {
     if (looper == ptr(0)) { return; }
     td_rt6_alooper_probe();
     if (g_td_rt_alooper_add_fd == ptr(0)) { return; }
@@ -1908,7 +1905,7 @@ fn td_rt_task_ui_attach_looper(looper: ptr) : void {
         let fd: i32 = eventfd(0, 2048 + 524288);
         if (fd < 0) {
             td_rt6_log_int(1, "task ui: eventfd failed (",
-                           td_rt6_i32(__errno_location()), ")");
+                           td_rt6_errno(), ")");
             pthread_mutex_unlock(td_rt6_sched_lock());
             return;
         }
@@ -1943,7 +1940,7 @@ fn td_rt6_eventfd_wake(fd: i32) : void {
         let n: i64 = write(fd, ptr(&one[0]), 8);
         again = 0;
         if (n < 0) {
-            if (td_rt6_i32(__errno_location()) == 4) { again = 1; }
+            if (td_rt6_errno() == 4) { again = 1; }
         }
     }
 }
@@ -1978,7 +1975,7 @@ fn td_rt6_ui_wake_eventfd() : void {
         looper = for_thread();
     }
     if (looper != ptr(0)) {
-        td_rt_task_ui_attach_looper(looper);
+        td_task_ui_attach_looper(looper);
         pthread_mutex_lock(td_rt6_sched_lock());
         fd = g_td_rt_ui_eventfd;
         pthread_mutex_unlock(td_rt6_sched_lock());
@@ -2083,4 +2080,39 @@ fn td_test_reset_tasks() : void {
         i = i + 1;
     }
     pthread_mutex_unlock(td_rt6_task_lock());
+}
+
+// ------------------------------------------------------------------
+// R8 integration contracts + fixes.
+// errno access: bionic exports __errno(), glibc __errno_location();
+// neither name exists on the other libc, so resolve once via
+// dlsym(RTLD_DEFAULT) (same probe shape as the weak-symbol
+// replacements). The pre-R8 direct __errno_location extern would
+// have failed to load on device.
+let g_td_rt_errno_fn: ptr = ptr(0);
+let g_td_rt_errno_resolved: i32 = 0;
+fn td_rt6_errno() : i32 {
+    if (g_td_rt_errno_resolved == 0) {
+        g_td_rt_errno_resolved = 1;
+        g_td_rt_errno_fn = dlsym(ptr(0), "__errno");
+        if (g_td_rt_errno_fn == ptr(0)) {
+            g_td_rt_errno_fn = dlsym(ptr(0), "__errno_location");
+        }
+    }
+    if (g_td_rt_errno_fn == ptr(0)) { return 0; }
+    let f: fn() : ptr = g_td_rt_errno_fn;
+    return td_rt6_i32(f());
+}
+// Address getter for the R7 RegisterNatives tables (real pointer).
+fn td_rt_fn_td_on_ui_resume() : ptr { return td_on_ui_resume; }
+// .t 任务.错误信息: the C contract td_task_error_message returns the
+// borrowed TdString*; .t 文本 is NUL-terminated bytes, so the
+// lowering reads this text form instead of casting the TdString*
+// (R6 deviation, unified at R8). No error / no data reads as "".
+fn td_rt_task_error_text(task: ptr) : ptr {
+    let msg: ptr = td_task_error_message(task);
+    if (msg == ptr(0)) { return ""; }
+    let data: ptr = load_ptr(td_rt6_at(msg, 16));
+    if (data == ptr(0)) { return ""; }
+    return data;
 }

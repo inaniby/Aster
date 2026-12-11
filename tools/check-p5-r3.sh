@@ -33,12 +33,19 @@ for sym in JNI_OnLoad td_jni_env td_jni_detach_current_thread \
            td_jni_init_cache td_jni_cached_class td_jni_cached_method \
            td_jni_exception_code td_jni_load_app_class \
            td_last_jni_error td_set_last_jni_error \
-           td_log_code_call_fail td_log_code_call_exception \
+           td_log_code_call_exception \
            td_test_reset_jni; do
   if nm "$WORK/td_runtime_r3.o" | grep -q " T $sym\$"; then
     echo "  T $sym"
   else
     echo "FAIL: $sym not a defined text symbol in td_runtime_r3.o"; exit 1
+  fi
+done
+for sym in td_log_code_call_fail td_on_destroy td_is_current_activity; do
+  if nm "$WORK/td_runtime_common.o" | grep -q " T $sym\$"; then
+    echo "  T $sym (common)"
+  else
+    echo "FAIL: $sym not a defined text symbol in td_runtime_common.o"; exit 1
   fi
 done
 echo "check-p5-r3: PASS"

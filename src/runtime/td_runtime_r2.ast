@@ -413,39 +413,6 @@ fn td_print(text: ptr) : void {
     td_rt_log_file_write("I", data, nbytes);
 }
 
-// ---------------------------------------------------------------------------
-// td_log_code_call_fail(method_name, reason): D-INT-90 line,
-// "code call %s failed: %s" with "?" for a NULL name and
-// reason 1 = method lookup failed, anything else = call threw.
-// Assembled then logged through td_log, so the 511 cap applies
-// exactly as the C vsnprintf cap did.
-// ---------------------------------------------------------------------------
+// td_log_code_call_fail lives in td_runtime_common.ast (R8 dedupe;
+// it was duplicated in R2 and R3).
 
-fn td_log_code_call_fail(method_name: ptr, reason: i32) : void {
-    let z: ptr = 0;
-    let name: ptr = method_name;
-    if (name == z) { name = "?"; }
-    let buf: u8[512] = 0;
-    let bp: ptr = buf;
-    let pos: i64 = td_rt_put_cstr(bp, 0, "code call ");
-    // Copy the name with the same truncation the C 512-byte
-    // formatted buffer would apply to the whole line: td_log
-    // truncates at 511, so copying at most 511 here and letting
-    // td_log cut the tail is byte-identical.
-    let name_len: i64 = td_rt_cstr_len(name);
-    if (name_len > 511 - pos) { name_len = 511 - pos; }
-    td_rt_copy(td_rt_at(bp, pos), name, name_len);
-    pos = pos + name_len;
-    if (pos > 511) { pos = 511; }
-    let tail: ptr = " failed: call threw";
-    if (reason == 1) { tail = " failed: method lookup failed"; }
-    let tail_len: i64 = td_rt_cstr_len(tail);
-    let room: i64 = 511 - pos;
-    if (tail_len > room) { tail_len = room; }
-    if (tail_len > 0) {
-        td_rt_copy(td_rt_at(bp, pos), tail, tail_len);
-        pos = pos + tail_len;
-    }
-    store_u8(td_rt_at(bp, pos), 0);
-    td_log(1, bp);
-}

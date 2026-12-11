@@ -117,6 +117,7 @@ extern fn td_event_has_handler(handle: ptr, event_no: i32) : i32;
 extern fn td_task_record_ui_thread() : void;
 extern fn td_task_ui_attach_looper(looper: ptr) : void;
 extern fn td_bridge_fail_handle(handle: ptr) : void;
+extern fn td_on_destroy(activity_obj: ptr) : void; // td_runtime_common.ast (R8 dedupe)
 extern fn td_test_set_ui_post_fn(f: ptr) : void;
 extern fn td_register_carrier_natives() : void;
 extern fn td_register_js_methods() : void;
@@ -132,7 +133,7 @@ extern fn pthread_mutex_unlock(mutex: ptr) : i32;
 extern let g_td_java_vm: ptr;
 extern let g_td_carrier_natives_registered: i32;
 extern let g_td_js_methods_registered: i32;
-extern let g_td_js_interfaces: ptr[16];
+extern let g_td_js_interfaces: u8[128]; // R7 storage (16 ptr slots)
 extern let g_td_js_interface_count: i32;
 extern let g_td_receiver_owner: ptr;
 
@@ -495,31 +496,7 @@ fn td_on_native_window_redraw_needed(activity: ptr, window: ptr) : void {
 // Destroy teardown (D-INT-47/64/106, B2-1). Receiver unregister,
 // JS release and bridge failure are R7/R6 externs (see header).
 // ------------------------------------------------------------------
-fn td_is_current_activity(activity_obj: ptr) : i32 {
-    let env: ptr = td_jni_env();
-    let current: ptr = td_activity_jobject();
-    if (env != ptr(0)) {
-        return td_jni_is_same_object(env, activity_obj, current);
-    }
-    if (activity_obj == current) { return 1; }
-    return 0;
-}
 
-fn td_on_destroy(activity_obj: ptr) : void {
-    if (g_td_receiver_owner == ptr(0) ||
-        g_td_receiver_owner == activity_obj) {
-        td_unregister_receiver(activity_obj);
-    } else {
-        td_log(0, "broadcast unregister skipped: receiver owned by another instance");
-    }
-    let handle_to_fail: ptr = ptr(0);
-    if (td_is_current_activity(activity_obj) != 0) {
-        handle_to_fail = g_td_activity_handle;
-        g_td_activity_handle = ptr(0);
-    }
-    td_js_interface_release_all();
-    td_bridge_fail_handle(handle_to_fail);
-}
 
 // ANativeActivityCallbacks.onDestroy slot shape (activity struct
 // pointer in, jobject extracted -- C td_on_destroy_android/host).
@@ -920,8 +897,24 @@ fn td_rt_reset_carrier_jni_state() : void {
     td_test_set_ui_post_fn(ptr(0));
     let i: i32 = 0;
     while (i < g_td_js_interface_count) {
-        g_td_js_interfaces[i] = ptr(0);
+        store_i64(ptr(i64(ptr(&g_td_js_interfaces[0])) + i64(i) * 8), 0);
         i = i + 1;
     }
     g_td_js_interface_count = 0;
+}
+
+// ------------------------------------------------------------------
+// R8 integration contracts. Address getters for the R7
+// RegisterNatives tables (.ast cannot take an extern function's
+// address, so the owning batch returns ptr(its function); the table
+// holds the real pointer, no trampoline). td_rt_clear_ui_handler is
+// the R7 reset contract: handler + sched lock live here in R5, so
+// the clear lives here too (R7's note assumed R6 owned both).
+fn td_rt_fn_td_activity_destroy() : ptr { return td_activity_destroy; }
+fn td_rt_fn_td_on_touch_event() : ptr { return td_on_touch_event; }
+fn td_rt_fn_td_on_key_event() : ptr { return td_on_key_event; }
+fn td_rt_clear_ui_handler() : void {
+    pthread_mutex_lock(td_rt_sched_lock());
+    g_td_ui_handler = ptr(0);
+    pthread_mutex_unlock(td_rt_sched_lock());
 }

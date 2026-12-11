@@ -96,12 +96,12 @@ seen_let = set()
 sources = {}
 defined_fn = set()
 defined_let = set()
-for name in ("td_runtime_r3.ast", "td_runtime_r4.ast", "td_runtime_r5.ast"):
+for name in ("td_runtime_common.ast", "td_runtime_r3.ast", "td_runtime_r4.ast", "td_runtime_r5.ast"):
     src = open(os.path.join(repo, "src/runtime", name)).read()
     sources[name] = src
     defined_fn |= set(re.findall(r"^fn (\w+)", src, re.M))
     defined_let |= set(re.findall(r"^(?:tls )?let (\w+)", src, re.M))
-for name in ("td_runtime_r3.ast", "td_runtime_r4.ast", "td_runtime_r5.ast"):
+for name in ("td_runtime_common.ast", "td_runtime_r3.ast", "td_runtime_r4.ast", "td_runtime_r5.ast"):
     src = sources[name]
     kept = []
     for line in src.splitlines():

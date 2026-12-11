@@ -57,9 +57,11 @@ echo "[build] .ast runtime objects"
     -o "$TMP/r1.o" >/dev/null
 "$ASTER" build-obj "$ROOT/src/runtime/td_runtime_r2.ast" \
     -o "$TMP/r2.o" >/dev/null
+"$ASTER" build-obj "$ROOT/src/runtime/td_runtime_common.ast" \
+    -o "$TMP/common.o" >/dev/null
 # Aster's own linker renames __aster_string_* per input object;
 # a gcc link needs them localized instead (harness-only step).
-for o in r1 r2; do
+for o in r1 r2 common; do
     nm "$TMP/$o.o" | awk '$2=="D"||$2=="R"||$2=="B"{print $3}' \
         | grep '^__aster_string_' > "$TMP/$o.strsyms" || true
     $CROSS_OBJCOPY --localize-symbols="$TMP/$o.strsyms" \
@@ -76,7 +78,7 @@ $CROSS_CC $CFLAGS -fPIC -shared "$ROOT/tools/p5-r1r2/stub_liblog.c" \
 # __td_string_table from the main program.
 $CROSS_CC -no-pie -rdynamic $CFLAGS \
     "$ROOT/tools/p5-r1r2/diff_main.c" "$TMP/r1-loc.o" "$TMP/r2-loc.o" \
-    -o "$TMP/ast-bin" -lpthread -ldl
+    "$TMP/common-loc.o" -o "$TMP/ast-bin" -lpthread -ldl
 AST_BIN="$TMP/ast-bin"
 $CROSS_CC -no-pie -rdynamic $CFLAGS \
     "$ROOT/tools/p5-r1r2/diff_main.c" "$TMP/ref.o" \
@@ -92,7 +94,7 @@ REF_ANDROID_BIN="$TMP/ref-android-bin"
 for v in TD_NO_STRTAB TD_NO_STRTAB_COUNT; do
     $CROSS_CC -no-pie -rdynamic $CFLAGS -D$v \
         "$ROOT/tools/p5-r1r2/diff_main.c" "$TMP/r1-loc.o" \
-        "$TMP/r2-loc.o" -o "$TMP/ast-$v" -lpthread -ldl
+        "$TMP/r2-loc.o" "$TMP/common-loc.o" -o "$TMP/ast-$v" -lpthread -ldl
     $CROSS_CC -no-pie -rdynamic $CFLAGS -D$v \
         "$ROOT/tools/p5-r1r2/diff_main.c" "$TMP/ref.o" \
         -o "$TMP/ref-$v" -lpthread -ldl

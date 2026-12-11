@@ -422,6 +422,11 @@ fn td_rt_panic(kind: ptr, file_id: i32, line: i32) : void {
     abort();
 }
 
+// C static td_panic(kind, ...): R3/R4 call it by this name.
+fn td_panic(kind: ptr, file_id: i32, line: i32) : void {
+    td_rt_panic(kind, file_id, line);
+}
+
 fn td_panic_null(file_id: i32, line: i32) : void {
     td_rt_panic("null dereference", file_id, line);
 }
