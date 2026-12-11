@@ -78,7 +78,9 @@ bool isTSourcePath(const std::string& path) {
 }
 
 TProgram parseTFile(const std::string& path) {
-    return parseTProgram(readFileOrThrow(path), path);
+    TProgram program = parseTProgram(readFileOrThrow(path), path);
+    for (auto& cls : program.classes) cls.sourceFile = path;
+    return program;
 }
 
 std::string dumpTOutline(const TProgram& prog) {

@@ -130,6 +130,12 @@ struct TLoweringResult {
     int externalCount = 0;    // external stubs/placeholders declared
     int codeBlockCount = 0;   // @code/code blocks externalised
     int stringLiteralCount = 0;
+    // P6: annotation arguments that were constant references
+    // (e.g. @附加权限（安卓权限.文件权限_读取）) resolved to the
+    // literal value of a class defined in the same program. Zero in
+    // single-file lowering when the defining file is absent (the
+    // reference is then a TD-F-301 note instead).
+    int resolvedAnnotationConstants = 0;
 };
 
 // Opaque lowering state (class registry, scopes, string pool, ...).

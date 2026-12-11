@@ -415,6 +415,10 @@ struct TClassDecl {
     // Members in declaration order.
     std::vector<TMember> members;
     TNodePos pos;
+    // P6 program-level lowering: the file this class was parsed from.
+    // A merged program keeps per-class provenance so diagnostics and
+    // TD-F-301 notes name the right file. Stamped by parseTFile.
+    std::string sourceFile;
 };
 
 // Whole-file program. This definition completes the forward declaration in

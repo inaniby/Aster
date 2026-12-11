@@ -301,6 +301,14 @@ struct TLoweringContext {
     std::set<std::string> functionNames;
     std::set<std::string> globalNames;
     std::set<std::string> notesSeen;
+    // P6 program-level state: file of the class currently being
+    // registered/lowered (for note provenance), every class name the
+    // program defines (forward base-class references resolve against
+    // it regardless of file order), and literal static constants by
+    // "类.常量" for annotation-argument resolution.
+    std::string currentFile;
+    std::set<std::string> programClassNames;
+    std::map<std::string, std::string> constValues;
     // @全局类 members: member name -> owning classes (AN-5).
     std::map<std::string, std::vector<std::string>> globalMembers;
     // Layout initializer statements per class, folded into the
@@ -336,6 +344,8 @@ struct TLoweringContext {
     }
     void unresolved(const TNodePos& pos, const std::string& what) {
         std::string text = "TD-F-301 unresolved " + what + " at " +
+                           (currentFile.empty() ? std::string()
+                                                : currentFile + ":") +
                            std::to_string(pos.line) + ":" +
                            std::to_string(pos.column) +
                            " (cross-file reference, placeholder lowered)";
@@ -485,6 +495,26 @@ void checkAnnotations(TLoweringContext& ctx,
         auto bound = kBinding.find(a.name);
         if (bound != kBinding.end()) {
             std::string value = annArgText(a);
+            // P6 program-level: an annotation argument that is a
+            // constant reference (安卓权限.文件权限_读取) resolves to
+            // the literal defined by a class in the same program, so
+            // the manifest/binding modules receive the value, not the
+            // reference (they explicitly require this). When the
+            // defining class is not in the program the reference is
+            // a TD-F-301 note and the text is kept verbatim.
+            if (!a.args.empty() && a.args[0].value &&
+                (a.args[0].value->kind == TExprKind::Name ||
+                 a.args[0].value->kind == TExprKind::Field)) {
+                auto cit = ctx.constValues.find(value);
+                if (cit != ctx.constValues.end()) {
+                    value = cit->second;
+                    ++ctx.result.resolvedAnnotationConstants;
+                } else if (a.name == "附加权限" || a.name == "附加清单" ||
+                           a.name == "窗口主题" || a.name == "全局主题") {
+                    ctx.unresolved(a.pos, "annotation constant '" +
+                                              value + "' for @" + a.name);
+                }
+            }
             for (const auto& chain : a.chain) {
                 value += "." + chain.name;
                 if (!chain.args.empty())
@@ -2621,6 +2651,7 @@ void registerClass(TLoweringContext& ctx, const TClassDecl& cls,
                    const std::map<std::string, std::string>& subst,
                    bool isTemplate) {
     if (ctx.classes.count(registryName)) return;
+    if (!cls.sourceFile.empty()) ctx.currentFile = cls.sourceFile;
     if (annSkipsDecl(cls.annotations)) {
         ctx.note("class '" + cls.name + "' skipped by @编译条件");
         return;
@@ -2652,6 +2683,11 @@ void registerClass(TLoweringContext& ctx, const TClassDecl& cls,
                 fail(cls.pos, "class '" + registryName +
                                   "' inherits @禁止继承 class '" + base +
                                   "'");
+            info.baseName = baseTypeName(base);
+        } else if (ctx.programClassNames.count(baseTypeName(base))) {
+            // P6: base class defined later in the program (another
+            // file, or later in this file). It registers before any
+            // body is lowered, so the reference truly resolves.
             info.baseName = baseTypeName(base);
         } else if (isBuiltinScalar(baseTypeName(base), builtin)) {
             ctx.note("class '" + registryName + "' base '" + base +
@@ -4430,6 +4466,8 @@ void lowerClassInternal(TLoweringContext& ctx, const std::string& owner) {
     auto it = ctx.classes.find(owner);
     if (it == ctx.classes.end() || it->second.bodiesLowered) return;
     it->second.bodiesLowered = true;
+    if (it->second.decl && !it->second.decl->sourceFile.empty())
+        ctx.currentFile = it->second.decl->sourceFile;
     TClassInfo cls = it->second;
     if (cls.isGenericTemplate) {
         ctx.note("generic template '" + owner +
@@ -4715,6 +4753,8 @@ void lowerConstructorInternal(TLoweringContext& ctx,
     auto it = ctx.classes.find(owner);
     if (it == ctx.classes.end() || it->second.ctorLowered) return;
     it->second.ctorLowered = true;
+    if (it->second.decl && !it->second.decl->sourceFile.empty())
+        ctx.currentFile = it->second.decl->sourceFile;
     TClassInfo cls = it->second;
     if (cls.isGenericTemplate || cls.isProxy ||
         !cls.valueTypeName.empty() || cls.noCreate || cls.sid < 0)
@@ -4991,6 +5031,40 @@ TLoweringResult tLowerProgram(const TProgram& program,
     TLoweringContext ctx;
     ctx.program = &program;
     ctx.options = options;
+    // P6 program-level pre-scan over every file merged into this
+    // program: duplicate class definitions are an error naming both
+    // files (never silently first-wins), forward references resolve
+    // against the full class-name set, and literal static constants
+    // are tabled for annotation-argument resolution.
+    {
+        std::map<std::string, std::string> definedIn;
+        for (const auto& cls : program.classes) {
+            auto dup = definedIn.find(cls.name);
+            if (dup != definedIn.end())
+                fail(cls.pos, "duplicate class '" + cls.name +
+                                  "' in program: defined in " +
+                                  dup->second + " and " +
+                                  (cls.sourceFile.empty()
+                                       ? program.sourceFile
+                                       : cls.sourceFile));
+            definedIn[cls.name] = cls.sourceFile.empty()
+                                      ? program.sourceFile
+                                      : cls.sourceFile;
+            ctx.programClassNames.insert(cls.name);
+            for (const auto& member : cls.members) {
+                if (member.kind != TMemberKind::Field) continue;
+                const TFieldDecl& field = member.field;
+                if (!field.isConst || !field.hasInit || !field.init)
+                    continue;
+                if (field.init->kind == TExprKind::Literal &&
+                    (field.init->literalKind == TLiteralKind::String ||
+                     field.init->literalKind == TLiteralKind::LongString ||
+                     field.init->literalKind == TLiteralKind::Int))
+                    ctx.constValues[cls.name + "." + field.name] =
+                        renderExprText(field.init);
+            }
+        }
+    }
     for (const auto& cls : program.classes)
         registerClass(ctx, cls, cls.name, {},
                       !cls.genericParams.empty());

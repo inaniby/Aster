@@ -10250,14 +10250,134 @@ static int daemonStatusCommand(const std::string& projectDir, const std::string&
 // once, and runs the existing Sema -> Codegen -> compileProgram ->
 // writeObject -> linkObjects/linkSharedObjects pipeline, exactly the
 // tail build-elf/build-so use for classic sources.
+//
+// P6 program-level: lower-t --program, build-t and build-t-apk all
+// merge their inputs through mergeTProgramFiles into ONE program and
+// lower once, so cross-file class/constant/method references resolve
+// to their definitions (per-class sourceFile provenance is kept for
+// diagnostics). References to classes outside the program remain
+// TD-F-301 notes; @code blocks remain scheme-A placeholders (P7).
+static aster::TProgram mergeTProgramFiles(const std::vector<std::string>& files,
+                                          const char* cmd){
+    aster::TProgram merged;
+    for(const auto& file:files){
+        if(!aster::tfrontend::isTSourcePath(file))
+            throw Error(std::string(cmd)+" input is not a .t file: "+file);
+        aster::TProgram program=aster::tfrontend::parseTFile(file);
+        if(merged.sourceFile.empty()){
+            merged.sourceFile=program.sourceFile;
+            merged.packageName=program.packageName;
+        }
+        for(auto& cls:program.classes)merged.classes.push_back(std::move(cls));
+    }
+    return merged;
+}
+// External-symbol classes in a lowering result: @code placeholders
+// (scheme A, P7), unresolved references to outside the program
+// (TD-F-301), lowering runtime primitives with no definition yet
+// (__aster_cn_t_array_length: .t arrays carry no length header yet;
+// __aster_cn_str_concat: defined in stdlib/aster_std.ast for the
+// bilingual line, not spliced into .t builds), and everything else.
+static std::string tExternalClass(const Function& fn){
+    if(fn.name.rfind("__aster_cn_t_code_",0)==0)return "code-placeholder";
+    if(fn.name.rfind("__aster_cn_t_unresolved_",0)==0)return "unresolved";
+    if(fn.name.rfind("__aster_cn_t_",0)==0||
+       fn.name.rfind("__aster_cn_str_",0)==0)return "runtime-primitive";
+    return "other-external";
+}
+// P6 explicit placeholder traps: define @code/unresolved externals as
+// functions returning the zero value, so a program whose Java bodies
+// land in P7 (and whose later-batch references are not yet migrated)
+// can link and run its pure-.t paths. This is registration, not
+// implementation: every trapped symbol is printed by the caller, the
+// symbol names stay greppable in the output, and without the opt-in
+// flag builds stay fail-closed. Other externals are never trapped.
+static std::vector<std::string> trapTPlaceholderExternals(
+        std::vector<Function>& functions){
+    std::vector<std::string> trapped;
+    for(auto& fn:functions){
+        if(!fn.external)continue;
+        std::string cls=tExternalClass(fn);
+        if(cls=="other-external")continue;
+        // Carrier primitives are supplied by the APK bootstrap, never
+        // trapped (trapping 显示问候 would silently eat the greeting).
+        if(fn.sourceName=="显示问候"||fn.sourceName=="内容"||
+           fn.sourceName=="宽度"||fn.sourceName=="高度"||
+           fn.sourceName=="根布局"||fn.sourceName=="运行平台自检"||
+           fn.name=="__aster_cn_t_layout_set_root")continue;
+        if(fn.retType.k==Ty::Struct)continue; // no zero literal; stays external
+        fn.external=false; // params/paramTypes already set by lowering
+        Stmt ret(Stmt::Return);
+        if(fn.retType.k!=Ty::Void){
+            ret.expr=E(new Expr(Expr::Num,0));
+            if(fn.retType.k==Ty::F32||fn.retType.k==Ty::F64){
+                ret.expr->isFloat=true;ret.expr->fv=0;
+                E cast(new Expr(Expr::Cast));
+                cast->ty=fn.retType;
+                cast->a=std::move(ret.expr);
+                ret.expr=std::move(cast);
+            }
+        }
+        fn.body.clear();
+        fn.body.push_back(std::move(ret));
+        trapped.push_back(cls+" "+fn.name+
+            (fn.sourceName.empty()?"":" ("+fn.sourceName+")"));
+    }
+    return trapped;
+}
 static int runLowerT(int argc,char**argv){
-    bool dump=false;std::vector<std::string> files;
+    bool dump=false,program=false;std::vector<std::string> files;
     for(int i=2;i<argc;++i){std::string a=argv[i];
-        if(a=="-h"||a=="--help"){std::cout<<"aster lower-t: lower .t (Tiecode) files to classic AST and print the lowering summary.\nusage: aster lower-t [--dump] <file.t>...\n";return 0;}
+        if(a=="-h"||a=="--help"){std::cout<<"aster lower-t: lower .t (Tiecode) files to classic AST and print the lowering summary.\nusage: aster lower-t [--dump] <file.t>...\n       aster lower-t --program [--dump] <file.t>...  (one program, cross-file resolution)\n";return 0;}
         else if(a=="--dump")dump=true;
-        else if(a.rfind("--",0)==0){std::cerr<<"aster lower-t: usage: aster lower-t [--dump] <file.t>...\n";return 2;}
+        else if(a=="--program")program=true;
+        else if(a.rfind("--",0)==0){std::cerr<<"aster lower-t: usage: aster lower-t [--program] [--dump] <file.t>...\n";return 2;}
         else files.push_back(a);}
-    if(files.empty()){std::cerr<<"aster lower-t: usage: aster lower-t [--dump] <file.t>...\n";return 2;}
+    if(files.empty()){std::cerr<<"aster lower-t: usage: aster lower-t [--program] [--dump] <file.t>...\n";return 2;}
+    if(program){
+        // P6: all files as one program; cross-file references resolve
+        // to definitions, remaining TD-F-301 notes point outside the
+        // program, @code placeholders are listed separately.
+        aster::TProgram merged=mergeTProgramFiles(files,"lower-t");
+        aster::TLoweringResult result=aster::tLowerProgram(merged);
+        int codeExt=0,unresolvedExt=0,runtimeExt=0,otherExt=0;
+        for(const auto& fn:result.functions){
+            if(!fn.external)continue;
+            std::string cls=tExternalClass(fn);
+            if(cls=="code-placeholder")++codeExt;
+            else if(cls=="unresolved")++unresolvedExt;
+            else if(cls=="runtime-primitive")++runtimeExt;
+            else ++otherExt;
+        }
+        std::cout<<"PASS program files="<<files.size()
+                 <<" classes="<<result.classCount
+                 <<" structs="<<result.structs.size()
+                 <<" functions="<<result.functions.size()
+                 <<" methods="<<result.methodCount
+                 <<" external="<<result.externalCount
+                 <<" code-placeholder-external="<<codeExt
+                 <<" unresolved-external="<<unresolvedExt
+                 <<" runtime-primitive-external="<<runtimeExt
+                 <<" other-external="<<otherExt
+                 <<" globals="<<result.globals.size()
+                 <<" strings="<<result.stringLiteralCount
+                 <<" code-blocks="<<result.codeBlockCount
+                 <<" events="<<result.events.size()
+                 <<" layouts="<<result.layouts.size()
+                 <<" bindings="<<result.bindings.size()
+                 <<" resolved-annotation-constants="
+                 <<result.resolvedAnnotationConstants
+                 <<" notes="<<result.notes.size()<<"\n";
+        for(const auto& note:result.notes)
+            std::cout<<"note "<<note<<"\n";
+        for(const auto& fn:result.functions)
+            if(fn.external)
+                std::cout<<"external "<<tExternalClass(fn)<<" "<<fn.name
+                         <<(fn.sourceName.empty()?"":" ("+fn.sourceName+")")
+                         <<"\n";
+        if(dump)std::cout<<aster::tLoweringDump(merged,result);
+        return 0;
+    }
     bool allOk=true;
     for(const auto& file:files){
         try{
@@ -10274,6 +10394,8 @@ static int runLowerT(int argc,char**argv){
                      <<" events="<<result.events.size()
                      <<" layouts="<<result.layouts.size()
                      <<" bindings="<<result.bindings.size()
+                     <<" resolved-annotation-constants="
+                     <<result.resolvedAnnotationConstants
                      <<" notes="<<result.notes.size()<<"\n";
             if(dump)std::cout<<aster::tLoweringDump(program,result);
         }catch(const std::exception& e){
@@ -10284,25 +10406,24 @@ static int runLowerT(int argc,char**argv){
     return allOk?0:1;
 }
 static int runBuildT(int argc,char**argv){
-    bool shared=false,strict=false;std::string output;std::vector<std::string> files;
+    bool shared=false,strict=false,placeholder=false;std::string output;std::vector<std::string> files;
     for(int i=2;i<argc;++i){std::string a=argv[i];
-        if(a=="-h"||a=="--help"){std::cout<<"aster build-t: compile .t (Tiecode) files through .t lowering and the AArch64 backend.\nusage: aster build-t [--so] [--strict] <file.t>... -o <output>\n";return 0;}
+        if(a=="-h"||a=="--help"){std::cout<<"aster build-t: compile .t (Tiecode) files through .t lowering and the AArch64 backend.\nusage: aster build-t [--so] [--strict] [--placeholder-externals] <file.t>... -o <output>\n";return 0;}
         else if(a=="--so")shared=true;
         else if(a=="--strict")strict=true;
-        else if(a=="-o"){if(i+1>=argc){std::cerr<<"aster build-t: usage: aster build-t [--so] [--strict] <file.t>... -o <output>\n";return 2;}output=argv[++i];}
-        else if(a.rfind("--",0)==0){std::cerr<<"aster build-t: usage: aster build-t [--so] [--strict] <file.t>... -o <output>\n";return 2;}
+        else if(a=="--placeholder-externals")placeholder=true;
+        else if(a=="-o"){if(i+1>=argc){std::cerr<<"aster build-t: usage: aster build-t [--so] [--strict] [--placeholder-externals] <file.t>... -o <output>\n";return 2;}output=argv[++i];}
+        else if(a.rfind("--",0)==0){std::cerr<<"aster build-t: usage: aster build-t [--so] [--strict] [--placeholder-externals] <file.t>... -o <output>\n";return 2;}
         else files.push_back(a);}
-    if(files.empty()||output.empty()){std::cerr<<"aster build-t: usage: aster build-t [--so] [--strict] <file.t>... -o <output>\n";return 2;}
-    aster::TProgram merged;
-    for(const auto& file:files){
-        if(!aster::tfrontend::isTSourcePath(file))throw Error("build-t input is not a .t file: "+file);
-        aster::TProgram program=aster::tfrontend::parseTFile(file);
-        if(merged.sourceFile.empty()){merged.sourceFile=program.sourceFile;merged.packageName=program.packageName;}
-        for(auto& cls:program.classes)merged.classes.push_back(std::move(cls));
-    }
+    if(files.empty()||output.empty()){std::cerr<<"aster build-t: usage: aster build-t [--so] [--strict] [--placeholder-externals] <file.t>... -o <output>\n";return 2;}
+    aster::TProgram merged=mergeTProgramFiles(files,"build-t");
     aster::TLoweringOptions options;options.strictUnresolved=strict;
     aster::TLoweringResult result=aster::tLowerProgram(merged,options);
     for(const auto& note:result.notes)std::cerr<<"aster build-t: note: "<<note<<"\n";
+    if(placeholder){
+        for(const auto& t:trapTPlaceholderExternals(result.functions))
+            std::cerr<<"aster build-t: placeholder trap "<<t<<"\n";
+    }
     bool hasMain=false;
     for(const auto& fn:result.functions)if(fn.name=="main"&&!fn.external)hasMain=true;
     if(!shared&&!hasMain){
@@ -10469,9 +10590,9 @@ static int runBuildTApk(int argc,char**argv){
     std::string carrier="activity",packageName,label,soName="greeting",output;
     std::string androidJar;int minSdk=26,targetSdk=35,versionCode=1;
     std::string versionName="1.0";bool debuggable=false,useD8=false;
-    std::string runtimeDir;bool useRuntime=true;
+    std::string runtimeDir;bool useRuntime=true;bool placeholder=false;
     std::vector<std::string> files,cliDeps,cliDepsCompileOnly;
-    auto usage=[&](){std::cerr<<"aster build-t-apk: usage: aster build-t-apk [--carrier activity|native] --package <dotted.package> [--label <label>] [--so-name <name>] [--min-sdk N] [--target-sdk N] [--android-jar <path>] [--dependency <jar|aar|dir>]... [--dependency-compile-only <path>]... [--d8] [--debuggable] [--runtime-dir <dir>] [--no-runtime] <file.t>... -o <output.apk>\n";return 2;};
+    auto usage=[&](){std::cerr<<"aster build-t-apk: usage: aster build-t-apk [--carrier activity|native] --package <dotted.package> [--label <label>] [--so-name <name>] [--min-sdk N] [--target-sdk N] [--android-jar <path>] [--dependency <jar|aar|dir>]... [--dependency-compile-only <path>]... [--d8] [--debuggable] [--runtime-dir <dir>] [--no-runtime] [--placeholder-externals] <file.t>... -o <output.apk>\n";return 2;};
     for(int i=2;i<argc;++i){std::string a=argv[i];
         auto need=[&](std::string& dst)->bool{if(i+1>=argc)return false;dst=argv[++i];return true;};
         if(a=="-h"||a=="--help"){std::cout<<"aster build-t-apk: build a .t (Tiecode) program into a signed APK on the 安卓窗口 (activity) or 安卓原生窗口 (native) carrier.\n";return usage()==2?0:0;}
@@ -10488,6 +10609,7 @@ static int runBuildTApk(int argc,char**argv){
         else if(a=="--version-name"){if(!need(versionName))return usage();}
         else if(a=="--runtime-dir"){if(!need(runtimeDir))return usage();}
         else if(a=="--no-runtime")useRuntime=false;
+        else if(a=="--placeholder-externals")placeholder=true;
         else if(a=="--d8")useD8=true;
         else if(a=="--debuggable")debuggable=true;
         else if(a=="-o"){if(!need(output))return usage();}
@@ -10499,15 +10621,13 @@ static int runBuildTApk(int argc,char**argv){
     if(label.empty())label=packageName;
     const CarrierKind carrierKind=carrier=="native"?CarrierKind::NativeActivity:CarrierKind::Activity;
 
-    aster::TProgram merged;
-    for(const auto& file:files){
-        if(!aster::tfrontend::isTSourcePath(file))throw Error("build-t-apk input is not a .t file: "+file);
-        aster::TProgram program=aster::tfrontend::parseTFile(file);
-        if(merged.sourceFile.empty()){merged.sourceFile=program.sourceFile;merged.packageName=program.packageName;}
-        for(auto& cls:program.classes)merged.classes.push_back(std::move(cls));
-    }
+    aster::TProgram merged=mergeTProgramFiles(files,"build-t-apk");
     aster::TLoweringResult result=aster::tLowerProgram(merged);
     for(const auto& note:result.notes)std::cerr<<"aster build-t-apk: note: "<<note<<"\n";
+    if(placeholder){
+        for(const auto& t:trapTPlaceholderExternals(result.functions))
+            std::cerr<<"aster build-t-apk: placeholder trap "<<t<<"\n";
+    }
 
     // Split P3 records by consumer. Resource/other records are reported,
     // never silently dropped (resource pipeline is P6).
@@ -10557,6 +10677,18 @@ static int runBuildTApk(int argc,char**argv){
     for(const auto& imp:consumption.javaImports){
         std::string binary=imp;
         for(auto& c:binary)if(c=='.')c='/';
+        // P6: wildcard package imports (@导入Java("android.graphics.*"),
+        // common in the stdlib) resolve when the package exists in
+        // android.jar/dependencies; a missing package still errors.
+        if(binary.size()>2&&binary.compare(binary.size()-2,2,"/*")==0){
+            std::string prefix=binary.substr(0,binary.size()-1);
+            bool found=false;
+            for(const auto& cls:table.classes())
+                if(cls.binaryName.rfind(prefix,0)==0){found=true;break;}
+            if(!found)
+                throw Error("build-t-apk: @导入Java "+imp+" package not found in android.jar/dependencies");
+            continue;
+        }
         if(!table.findClass(binary))
             throw Error("build-t-apk: @导入Java "+imp+" not found in android.jar/dependencies");
     }
@@ -10660,7 +10792,9 @@ static int runBuildTApk(int argc,char**argv){
         if(fn.external)
             throw Error("build-t-apk: unresolved external '"+fn.sourceName+
                         "' ("+fn.name+") has no P4 carrier primitive; "+
-                        "the full runtime/standard library lands in P5/P6");
+                        "pass --placeholder-externals to trap @code/"+
+                        "unresolved placeholders explicitly (P6/P7), "+
+                        "other externals need the runtime/standard library");
         keptFunctions.push_back(std::move(fn));
     }
     result.functions=std::move(keptFunctions);
