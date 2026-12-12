@@ -10751,9 +10751,31 @@ static int runBuildTApk(int argc,char**argv){
         return false;
     };
     for(const auto& kv:consumption.proxyTargets){
-        if(!findBinaryClass(kv.second))
-            throw Error("build-t-apk: @指代类 target "+kv.second+" (owner "+kv.first+
-                        ") not found in android.jar/dependencies");
+        if(findBinaryClass(kv.second))continue;
+        // P6 fifth segment: JVM_基本类型 proxy targets are Java
+        // primitives (@指代类("int"/"float"/...)) and bare
+        // java.lang names (@指代类("Object"/"String"/...)).
+        // Primitives have no class file; bare names resolve
+        // against java.lang in android.jar. Anything else still
+        // fails closed below.
+        static const std::set<std::string> kPrimitiveTargets={
+            "boolean","byte","char","short","int","long","float",
+            "double","void"};
+        if(kPrimitiveTargets.count(kv.second)){
+            std::cerr<<"aster build-t-apk: note: @指代类 target "
+                     <<kv.second<<" (owner "<<kv.first
+                     <<") is a Java primitive, no class file\n";
+            continue;
+        }
+        if(kv.second.find('.')==std::string::npos&&
+           findBinaryClass("java.lang."+kv.second)){
+            std::cerr<<"aster build-t-apk: note: @指代类 target "
+                     <<kv.second<<" (owner "<<kv.first
+                     <<") resolved as java.lang."<<kv.second<<"\n";
+            continue;
+        }
+        throw Error("build-t-apk: @指代类 target "+kv.second+" (owner "+kv.first+
+                    ") not found in android.jar/dependencies");
     }
     for(const auto& imp:consumption.javaImports){
         std::string binary=imp;
@@ -10787,8 +10809,18 @@ static int runBuildTApk(int argc,char**argv){
                 throw Error("build-t-apk: @导入Java "+imp+" package not found in android.jar/dependencies");
             continue;
         }
-        if(!findBinaryClass(imp)&&!extraJavaPlaceholder(imp))
-            throw Error("build-t-apk: @导入Java "+imp+" not found in android.jar/dependencies");
+        if(!findBinaryClass(imp)&&!extraJavaPlaceholder(imp)){
+            // P6 fifth segment: an import whose class is in no
+            // jar/aar (tdr.util.TDRSender from 结绳_调试工具,
+            // the Tiecode debug sender) registers as a
+            // placeholder trap under the explicit
+            // --placeholder-externals switch, like extra_java;
+            // without the switch it stays fail-closed.
+            if(!placeholder)
+                throw Error("build-t-apk: @导入Java "+imp+" not found in android.jar/dependencies");
+            std::cerr<<"aster build-t-apk: placeholder trap java-import "
+                     <<imp<<" (not in android.jar/dependencies)\n";
+        }
     }
     if(!consumption.codeBlocks.empty())
         std::cerr<<"aster build-t-apk: note: "<<consumption.codeBlocks.size()
