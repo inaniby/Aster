@@ -11,7 +11,10 @@
 // 全部吻合才显示 TD-P7B PASS 行。自检 score=416 口径：
 // 颜色工具 create+5 叶子+release=7 checks，计数器
 // create+accessor+Java 字段+2 转发+2 叶子+release+dead=9
-// checks，转发返回值和 sum=4，score=sum*100+checks=416。
+// checks，转发返回值和 sum=4（增加(2)=2、取值=2；accessor
+// 往返 set 40/get 40 后恢复原值 0，探针不污染字段——首轮真机
+// 未恢复，转发返回 42/42、score=8416 而 FAIL），
+// score=sum*100+checks=416。FAIL 时屏显与 test-log 都带实际值。
 包名 示例.P7叶子演示
 
 @附加清单([[<meta-data android:name="aster.p7.leaf-demo" android:value="true"/>]])
@@ -81,7 +84,7 @@
         如果 分数 == 416 且 红 == 17 且 绿 == 34 且 蓝 == 51 且 合成 == -15654349 且 长 == 5 则
             显示问候([[TD-P7B PASS score=416 red=17 green=34 blue=51 len=5]])
         否则
-            显示问候([[TD-P7B FAIL leaf values mismatch]])
+            显示问候([[TD-P7B FAIL score=]] + 整数到文本(分数) + [[ red=]] + 整数到文本(红) + [[ green=]] + 整数到文本(绿) + [[ blue=]] + 整数到文本(蓝) + [[ rgb=]] + 整数到文本(合成) + [[ len=]] + 整数到文本(长))
         结束 如果
     结束 事件
 结束 类

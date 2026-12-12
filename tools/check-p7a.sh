@@ -16,7 +16,11 @@
 #      --expect-peer for both peer classes (shape +
 #      RegisterNatives strings), dexdump cross-check when the
 #      workspace dexdump is present. Device result NOT claimed;
-#      screen criterion is TD-P7A PASS score=12613.
+#      screen criterion is TD-P7A PASS score=613 (P7b device fix:
+#      the accessor round-trip now restores the original field
+#      value instead of leaving its probe 40 behind, so the
+#      forwarded sum is 2+2+2=6, not 42+42+42=126; see
+#      check-p7b score simulation).
 #   4. Old-fail/new-pass: with ASTER_OLD set (pre-P7a binary),
 #      the demo build must fail there (--peer-class unknown /
 #      运行Peer自检 has no primitive), and verify --expect-peer

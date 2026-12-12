@@ -5,11 +5,12 @@
 //   消息处理器：@后缀代码 extends android.os.Handler（真父类），
 //     .t 字段 已处理 + 方法 处理。
 // 创建完毕事件调用 运行Peer自检 原语：native 侧创建 peer、
-// accessor 往返（set 40/get 40）、Java 字段 JNI 往返（set 7）、
-// 经 peer 调用 .t 方法（参数 2：增加 40+2=42、取值 42、
-// 处理 40+2=42，sum=126）、Handler 可赋值检查、显式 release
-// 后句柄读回 0 且转发 accessor 返回 0。checks=13，
-// score = 126*100+13 = 12613。屏幕判据只认这个真值。
+// accessor 往返（set 40/get 40 后恢复原值 0，探针不污染字段；
+// P7b 真机修复前未恢复、score 口径含 40）、Java 字段 JNI 往返
+// （set 7 后恢复）、经 peer 调用 .t 方法（参数 2：增加 0+2=2、
+// 取值 2、处理 0+2=2，sum=6）、Handler 可赋值检查、显式
+// release 后句柄读回 0 且转发 accessor 返回 0。checks=13，
+// score = 6*100+13 = 613。屏幕判据只认这个真值；FAIL 带实际值。
 包名 示例.P7Peer演示
 
 @附加清单([[<meta-data android:name="aster.p7.peer-demo" android:value="true"/>]])
@@ -46,10 +47,10 @@
 
     事件 主窗口:创建完毕()
         变量 分数 : 整数 = 运行Peer自检()
-        如果 分数 == 12613 则
-            显示问候("TD-P7A PASS score=12613 peer=42+42+42 checks=13")
+        如果 分数 == 613 则
+            显示问候([[TD-P7A PASS score=613 peer=2+2+2 checks=13]])
         否则
-            显示问候("TD-P7A FAIL score!=12613")
+            显示问候([[TD-P7A FAIL score=]] + 整数到文本(分数))
         结束 如果
     结束 事件
 结束 类

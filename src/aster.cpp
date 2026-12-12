@@ -10311,7 +10311,7 @@ static std::vector<std::string> trapTPlaceholderExternals(
         if(fn.sourceName=="显示问候"||fn.sourceName=="内容"||
            fn.sourceName=="宽度"||fn.sourceName=="高度"||
            fn.sourceName=="根布局"||fn.sourceName=="运行平台自检"||
-           fn.sourceName=="运行Peer自检"||
+           fn.sourceName=="运行Peer自检"||fn.sourceName=="整数到文本"||
            fn.name=="__aster_cn_t_layout_set_root")continue;
         if(fn.retType.k==Ty::Struct)continue; // no zero literal; stays external
         fn.external=false; // params/paramTypes already set by lowering
@@ -12146,6 +12146,37 @@ fn p7_copy_str(dst: ptr, pos: i32, src: ptr) : i32 {
     store_u8(dst + pos, 0);
     return pos;
 }
+// Append a signed decimal i32 at dst+pos (NUL-terminated);
+// returns the new pos. Self-test verdicts log actual values so a
+// device FAIL shows the numbers, not just a mismatch (P7b round:
+// score was 8416 vs the expected 416 and the log could not say).
+fn p7_append_i32(dst: ptr, pos: i32, v: i32) : i32 {
+    let x: i64 = i64(v);
+    if (x < 0) {
+        store_u8(dst + pos, 45);
+        pos = pos + 1;
+        x = 0 - x;
+    }
+    let rev: u8[16] = 0;
+    let n: i32 = 0;
+    if (x == 0) {
+        store_u8(rev + n, 48);
+        n = n + 1;
+    }
+    while (x > 0) {
+        store_u8(rev + n, u8(48 + i32(x % 10)));
+        n = n + 1;
+        x = x / 10;
+    }
+    let i: i32 = n - 1;
+    while (i >= 0) {
+        store_u8(dst + pos, load_u8(rev + i));
+        pos = pos + 1;
+        i = i - 1;
+    }
+    store_u8(dst + pos, 0);
+    return pos;
+}
 fn p7_exc_pending(env: ptr) : i32 {
     let f: fn(ptr) : i32 = p4_fn(env, 1824);
     return f(env);
@@ -12922,9 +12953,16 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                        "    let bad_super: i32 = p4_check(env);\n"
                        "    checks = checks + 1;\n";
             }
-            // .t field accessor round-trips (set 40, get 40; scalar
-            // descriptors only, String/reference accessors are
-            // exercised through leaf/forwarded calls).
+            // .t field accessor round-trips (set 40, get 40, then
+            // restore the original value; scalar descriptors only,
+            // String/reference accessors are exercised through
+            // leaf/forwarded calls). The restore matters: the
+            // P7b device run failed with score 8416 instead of the
+            // expected 416 because the probe value 40 stayed in
+            // the field and the forwarded 增加(2)/取值 then
+            // returned 42/42 (sum 84) instead of 2/2 (sum 4).
+            // A self-test probe must not pollute the state later
+            // checks (and their expected score) depend on.
             for (const auto& field : peer.fields) {
                 if (field.isJavaField) continue;
                 const std::string& d = field.descriptor;
@@ -12941,6 +12979,15 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                        "\"nativeGet" + p4EscapeAstString(field.name) +
                        "\", \"" + getDesc + "\");\n"
                        "    if (set_m == z || get_m == z) { return -5; }\n";
+                int inst, stat;
+                std::string astType;
+                callOffsets(d, inst, stat, astType);
+                out += "    let call_get: fn(ptr, ptr, ptr, ptr) : " +
+                       astType + " = p4_fn(env, " +
+                       std::to_string(inst) + ");\n"
+                       "    let orig: " + astType +
+                       " = call_get(env, peer, get_m, g_p7_args);\n"
+                       "    if (p4_check(env) != 0) { return -6; }\n";
                 if (d == "Z")
                     out += "    store_i64(g_p7_args + 0, 1);\n";
                 else if (d == "F")
@@ -12952,13 +12999,7 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                 else
                     out += "    store_i64(g_p7_args + 0, 40);\n";
                 out += "    p4_call_void(env, peer, set_m, g_p7_args);\n";
-                int inst, stat;
-                std::string astType;
-                callOffsets(d, inst, stat, astType);
-                out += "    let call_get: fn(ptr, ptr, ptr, ptr) : " +
-                       astType + " = p4_fn(env, " +
-                       std::to_string(inst) + ");\n"
-                       "    let got: " + astType +
+                out += "    let got: " + astType +
                        " = call_get(env, peer, get_m, g_p7_args);\n";
                 if (d == "Z")
                     out += "    if (p4_check(env) != 0 || got == 0) { "
@@ -12972,9 +13013,28 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                 else
                     out += "    if (p4_check(env) != 0 || got != 40) { "
                            "return -6; }\n";
-                out += "    checks = checks + 1;\n    }\n";
+                // Restore the original field value (probe must not
+                // pollute later forwarded/leaf checks).
+                if (d == "Z")
+                    out += "    if (orig != 0) { store_i64(g_p7_args + 0, "
+                           "1); } else { store_i64(g_p7_args + 0, 0); }\n";
+                else if (d == "F")
+                    out += "    store_i64(g_p7_args + 0, "
+                           "p7_f32_bits(orig));\n";
+                else if (d == "D")
+                    out += "    store_i64(g_p7_args + 0, "
+                           "p7_f64_bits(orig));\n";
+                else if (d == "J")
+                    out += "    store_i64(g_p7_args + 0, orig);\n";
+                else
+                    out += "    store_i64(g_p7_args + 0, i64(orig));\n";
+                out += "    p4_call_void(env, peer, set_m, g_p7_args);\n"
+                       "    if (p4_check(env) != 0) { return -6; }\n"
+                       "    checks = checks + 1;\n    }\n";
             }
-            // Java field round-trips via JNI field access (set 7).
+            // Java field round-trips via JNI field access (set 7,
+            // then restore the original value, same no-pollution
+            // rule as the accessor round-trip above).
             for (const auto& field : peer.fields) {
                 if (!field.isJavaField || field.isStatic) continue;
                 const std::string& d = field.descriptor;
@@ -12990,27 +13050,33 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                 if (d == "I") {
                     out += "    let set_int: fn(ptr, ptr, ptr, i32) : void "
                            "= p4_fn(env, 872);\n"
-                           "    set_int(env, peer, fid, 7);\n"
                            "    let get_int: fn(ptr, ptr, ptr) : i32 = "
                            "p4_fn(env, 800);\n"
+                           "    let orig: i32 = get_int(env, peer, fid);\n"
+                           "    set_int(env, peer, fid, 7);\n"
                            "    if (get_int(env, peer, fid) != 7) { "
-                           "return -8; }\n";
+                           "return -8; }\n"
+                           "    set_int(env, peer, fid, orig);\n";
                 } else if (d == "J") {
                     out += "    let set_long: fn(ptr, ptr, ptr, i64) : void "
                            "= p4_fn(env, 880);\n"
-                           "    set_long(env, peer, fid, 7);\n"
                            "    let get_long: fn(ptr, ptr, ptr) : i64 = "
                            "p4_fn(env, 808);\n"
+                           "    let orig: i64 = get_long(env, peer, fid);\n"
+                           "    set_long(env, peer, fid, 7);\n"
                            "    if (get_long(env, peer, fid) != 7) { "
-                           "return -8; }\n";
+                           "return -8; }\n"
+                           "    set_long(env, peer, fid, orig);\n";
                 } else {
                     out += "    let set_bool: fn(ptr, ptr, ptr, i32) : void "
                            "= p4_fn(env, 840);\n"
-                           "    set_bool(env, peer, fid, 1);\n"
                            "    let get_bool: fn(ptr, ptr, ptr) : i32 = "
                            "p4_fn(env, 768);\n"
+                           "    let orig: i32 = get_bool(env, peer, fid);\n"
+                           "    set_bool(env, peer, fid, 1);\n"
                            "    if (get_bool(env, peer, fid) == 0) { "
-                           "return -8; }\n";
+                           "return -8; }\n"
+                           "    set_bool(env, peer, fid, orig);\n";
                 }
                 out += "    let bad_field: i32 = p4_check(env);\n"
                        "    checks = checks + 1;\n    }\n";
@@ -13150,9 +13216,34 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
         out += "    let r" + std::to_string(pi) +
                ": i32 = p7_selftest_" + std::to_string(pi) +
                "(env);\n"
-               "    if (r" + std::to_string(pi) + " != 0) { return r" +
-               std::to_string(pi) + "; }\n";
-    out += "    p4_show_log(\"p7 selftest done\");\n"
+               "    if (r" + std::to_string(pi) + " != 0) {\n"
+               "        let pos: i32 = 0;\n"
+               "        pos = p7_copy_str(g_p7_fail_buf, pos, "
+               "\"p7 selftest FAILED code=\");\n"
+               "        pos = p7_append_i32(g_p7_fail_buf, pos, r" +
+               std::to_string(pi) + ");\n"
+               "        pos = p7_copy_str(g_p7_fail_buf, pos, \" sum=\");\n"
+               "        pos = p7_append_i32(g_p7_fail_buf, pos, "
+               "g_p7_selftest_sum);\n"
+               "        pos = p7_copy_str(g_p7_fail_buf, pos, "
+               "\" checks=\");\n"
+               "        pos = p7_append_i32(g_p7_fail_buf, pos, "
+               "g_p7_selftest_checks);\n"
+               "        p4_show_log(g_p7_fail_buf);\n"
+               "        return r" + std::to_string(pi) + ";\n"
+               "    }\n";
+    out += "    let pos: i32 = 0;\n"
+           "    pos = p7_copy_str(g_p7_fail_buf, pos, "
+           "\"p7 selftest done sum=\");\n"
+           "    pos = p7_append_i32(g_p7_fail_buf, pos, "
+           "g_p7_selftest_sum);\n"
+           "    pos = p7_copy_str(g_p7_fail_buf, pos, \" checks=\");\n"
+           "    pos = p7_append_i32(g_p7_fail_buf, pos, "
+           "g_p7_selftest_checks);\n"
+           "    pos = p7_copy_str(g_p7_fail_buf, pos, \" score=\");\n"
+           "    pos = p7_append_i32(g_p7_fail_buf, pos, "
+           "g_p7_selftest_sum * 100 + g_p7_selftest_checks);\n"
+           "    p4_show_log(g_p7_fail_buf);\n"
            "    return g_p7_selftest_sum * 100 + "
            "g_p7_selftest_checks;\n"
            "}\n";
@@ -13575,8 +13666,17 @@ static int runBuildTApk(int argc,char**argv){
                          fn.sourceName=="根布局"||
                          fn.name=="__aster_cn_t_layout_set_root"||
                          fn.sourceName=="运行平台自检"||
-                         fn.sourceName=="运行Peer自检")){
-            primitives.push_back({fn.name,fn.sourceName,fn.paramTypes,fn.retType});
+                         fn.sourceName=="运行Peer自检"||
+                         fn.sourceName=="整数到文本")){
+            // 整数到文本 returns 文本 (Ty::string) at the .t
+            // call site, but the bootstrap definition can only
+            // spell ptr (classic .ast has no string type/cast);
+            // representation is one word and the concat call
+            // site casts to ptr<u8> either way, so strip the
+            // string flag for the primitive signature.
+            Ty primRet=fn.retType;
+            if(fn.sourceName=="整数到文本")primRet=Ty::Ptr;
+            primitives.push_back({fn.name,fn.sourceName,fn.paramTypes,primRet});
             continue;
         }
         if(fn.external&&fn.name.rfind("p7_leaf_",0)==0){
@@ -13668,7 +13768,45 @@ let g_p4_shown: i32 = 0;
 let g_p4_sv_added: i32 = 0;
 let g_p4_hal_ok: i32 = 0;
 let g_p4_hal_ctx: u8[64] = 0;
+let g_p4_itoa_buf: u8[256] = 0;
+let g_p4_itoa_idx: i32 = 0;
 fn p4_log(msg: ptr) : void { let r: i32 = __android_log_print(4, "AsterP4", msg); }
+// Signed decimal i32 -> text in a rotating 16-slot buffer (the
+// 整数到文本 carrier primitive; several calls in one string
+// concatenation each keep their own slot). .t 文本 + 整数 does
+// not convert (it would cast the integer to a pointer), so demo
+// FAIL lines format actual values through this instead.
+fn p4_itoa(v: i32) : ptr {
+    let slot: i32 = g_p4_itoa_idx * 16;
+    g_p4_itoa_idx = (g_p4_itoa_idx + 1) % 16;
+    let dst: ptr = g_p4_itoa_buf + slot;
+    let x: i64 = i64(v);
+    let pos: i32 = 0;
+    if (x < 0) {
+        store_u8(dst + pos, 45);
+        pos = pos + 1;
+        x = 0 - x;
+    }
+    let rev: u8[16] = 0;
+    let n: i32 = 0;
+    if (x == 0) {
+        store_u8(rev + n, 48);
+        n = n + 1;
+    }
+    while (x > 0) {
+        store_u8(rev + n, u8(48 + i32(x % 10)));
+        n = n + 1;
+        x = x / 10;
+    }
+    let i: i32 = n - 1;
+    while (i >= 0) {
+        store_u8(dst + pos, load_u8(rev + i));
+        pos = pos + 1;
+        i = i - 1;
+    }
+    store_u8(dst + pos, 0);
+    return dst;
+}
 )AST";
     // Show-path verdicts must reach test-log.txt (the file the user
     // returns from the device), not only logcat: in runtime mode
@@ -13718,6 +13856,10 @@ fn p4_call_obj(env: ptr, obj: ptr, method: ptr, args: ptr) : ptr {
     return r;
 }
 fn p4_show_text(text: ptr) : void {
+    // The shown verdict text itself goes to test-log.txt, so a
+    // device FAIL line (with actual values) is in the returned
+    // log, not only in a screenshot.
+    p4_show_log(text);
     let env: ptr = g_p4_env;
     let activity: ptr = g_p4_activity;
     let z: ptr = 0;
@@ -13903,6 +14045,8 @@ fn p4_show_text(text: ptr) : void {
                             "one --peer-class to self-test");
             bootstrap+="    return p7_peer_selftest();\n";
         }
+        if(prim.sourceName=="整数到文本"&&!prim.params.empty())
+            bootstrap+="    return p4_itoa(a0);\n";
         if(prim.sourceName=="运行平台自检"){
             // P5c M2: starts the device self-check thread and
             // returns at once. Needs the runtime+HAL; fail-closed
@@ -13913,8 +14057,9 @@ fn p4_show_text(text: ptr) : void {
             bootstrap+="    let started: i32 = td_hal_m2_start();\n";
             bootstrap+="    if (started == 0) { p4_log(\"p4 m2 start FAILED\"); }\n";
         }
-        if(prim.ret.k!=Ty::Void)bootstrap+="    return 0;\n";
-        else if(prim.sourceName!="显示问候"&&prim.sourceName!="运行平台自检"&&prim.sourceName!="运行Peer自检")bootstrap+="    let captured: i32 = 0;\n";
+        if(prim.ret.k!=Ty::Void&&prim.sourceName!="整数到文本")
+            bootstrap+="    return 0;\n";
+        else if(prim.sourceName!="显示问候"&&prim.sourceName!="运行平台自检"&&prim.sourceName!="运行Peer自检"&&prim.sourceName!="整数到文本")bootstrap+="    let captured: i32 = 0;\n";
         bootstrap+="}\n";
         renames.push_back({name,prim.symbol});
     }

@@ -22,9 +22,23 @@
 #      return-types check while the new demo PASSes; a peerless
 #      APK must FAIL --expect-peer. With ASTER_OLD set
 #      (pre-P7b binary), the demo build must fail there.
+#   4. Self-test score simulation (device-fix regression): the
+#      first device packages scored 8416, not 416, because the
+#      accessor round-trip left its probe value 40 in 计数器.值
+#      and the forwarded 增加(2)/取值 returned 42/42. The
+#      generated bootstrap is dumped and simulated: accessor
+#      restore present => score 416; a mutant bootstrap with the
+#      restore stripped (the old shape) must simulate to 8416
+#      and FAIL by name. FAIL lines must carry actual values:
+#      the new .so contains the TD-P7B FAIL score= format and
+#      the p7 selftest done sum= log; with OLD_P7_LEAF_*_APK set
+#      (first device packages) those strings must be absent
+#      there (old-fail) and present in the new packages.
 # Env: ASTER (default build/aster; built under flock if missing),
 # ASTER_OLD (optional pre-segment binary), P7_DEMO_OUT (optional
-# directory to copy the demo APKs into for device handoff).
+# directory to copy the demo APKs into for device handoff),
+# OLD_P7_LEAF_ACTIVITY_APK / OLD_P7_LEAF_NATIVE_APK (optional
+# first-device leaf demo packages).
 set -eu
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 cd "$REPO"
@@ -170,6 +184,84 @@ if [ -x "$DEXDUMP" ]; then
 else
     echo "SKIP: dexdump not present at $DEXDUMP"
 fi
+
+echo "== self-test score simulation (accessor restore) =="
+ASTER_P7_DUMP_BOOTSTRAP="$WORK/bootstrap.ast" "$ASTER" build-t-apk \
+    --carrier activity --package com.example.p7leaf \
+    --label P7b叶子演示 --so-name p7leaf \
+    examples/p7-leaf-demo/main.t -o "$WORK/sim.apk" \
+    >"$WORK/sim.log" 2>&1 \
+    || { cat "$WORK/sim.log" >&2; fail "bootstrap dump build"; }
+python3 - "$WORK/bootstrap.ast" <<'PYEOF' || fail "self-test score simulation"
+import re, sys
+text = open(sys.argv[1]).read()
+def simulate(boot):
+    parts = re.split(r"\n(?=fn )", boot)
+    checks = 0
+    restore = False
+    for part in parts:
+        m = re.match(r"fn (p7_selftest_\d+)\(", part)
+        if not m:
+            continue
+        checks += part.count("checks = checks + 1;")
+        # Accessor round-trip: set probe 40, then restore orig
+        # through the same setter (two set_m calls, orig read).
+        if "let orig:" in part and \
+                part.count("p4_call_void(env, peer, set_m") >= 2:
+            restore = True
+    # 计数器.值 starts 0; accessor probe leaves 40 unless the
+    # restore runs; forwarded 增加(2) then 取值 sum to 2*(v+2).
+    v = 0 if restore else 40
+    v += 2
+    return (v + v) * 100 + checks, checks, restore
+score, checks, restore = simulate(text)
+assert restore, "accessor restore missing in generated self-test"
+assert checks == 16, checks
+assert score == 416, score
+assert "p7 selftest done sum=" in text, "selftest done log lacks sum"
+print("simulated score=%d checks=%d restore=%s" % (score, checks, restore))
+# Mutant: strip the restore (the first-device shape) and the
+# simulation must land on the device-observed 8416, named.
+mutant = re.sub(r"    store_i64\(g_p7_args \+ 0, i64\(orig\)\);\n"
+                r"    p4_call_void\(env, peer, set_m, g_p7_args\);\n",
+                "", text)
+assert mutant != text, "restore strip mutant did not apply"
+mscore, mchecks, mrestore = simulate(mutant)
+assert not mrestore and mscore == 8416, (mscore, mchecks, mrestore)
+print("mutant (no restore) simulated score=%d != 416: "
+      "self-test score simulation FAILs the old shape by name" % mscore)
+PYEOF
+pass "self-test score simulation (new 416, old shape 8416)"
+python3 - "$WORK/p7-leaf-activity.apk" "$WORK/p7-leaf-native.apk" <<'PYEOF' \
+    || fail "FAIL actual-values strings in new packages"
+import sys, zipfile
+for path in sys.argv[1:]:
+    z = zipfile.ZipFile(path)
+    so = [n for n in z.namelist() if n.endswith(".so")][0]
+    data = z.read(so)
+    for needle in (b"TD-P7B FAIL score=", b"p7 selftest done sum=",
+                   b"p7 selftest FAILED code="):
+        assert needle in data, (path, needle)
+print("new packages carry FAIL actual-values format + selftest sum log")
+PYEOF
+pass "FAIL actual-values strings present (new-pass)"
+for old_var in OLD_P7_LEAF_ACTIVITY_APK OLD_P7_LEAF_NATIVE_APK; do
+    eval "old_apk=\${$old_var:-}"
+    if [ -n "$old_apk" ]; then
+        python3 - "$old_apk" <<'PYEOF' \
+            || fail "old leaf APK ($old_var) unexpectedly carries FAIL values"
+import sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+so = [n for n in z.namelist() if n.endswith(".so")][0]
+data = z.read(so)
+assert b"TD-P7B FAIL score=" not in data, "old FAIL format present"
+assert b"p7 selftest done sum=" not in data, "old sum log present"
+assert b"TD-P7B FAIL leaf values mismatch" in data, "old FAIL line missing"
+print("old package lacks actual-values FAIL line (old-fail, named)")
+PYEOF
+        pass "old leaf APK ($old_var) fails actual-values check (old-fail)"
+    fi
+done
 
 echo "== old-fail / new-pass =="
 # Rollback switch: without on-demand peers the demo leaves stay
