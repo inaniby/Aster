@@ -25,11 +25,17 @@
 #      wrote mNativeHandle:J with iput-object 0x5b instead of
 #      iput-wide 0x5a), verify-t-apk must FAIL them by name on
 #      the field-access types check while the new demo PASSes.
+#      With OLD2_P7_PEER_ACTIVITY_APK / OLD2_P7_PEER_NATIVE_APK
+#      set (the second device packages, whose peer release/
+#      finalize tested the wide mNativeHandle pair with if-eqz
+#      on its low half instead of cmp-long), verify-t-apk must
+#      FAIL them by name on the register types check.
 # Env: ASTER (default build/aster; built under flock if missing),
 # ASTER_OLD (optional pre-segment binary), P7_DEMO_OUT (optional
 # directory to copy the demo APKs into for device handoff),
-# OLD_P7_PEER_ACTIVITY_APK / OLD_P7_PEER_NATIVE_APK (optional
-# pre-fix device packages for the old-fail leg).
+# OLD_P7_PEER_ACTIVITY_APK / OLD_P7_PEER_NATIVE_APK and
+# OLD2_P7_PEER_ACTIVITY_APK / OLD2_P7_PEER_NATIVE_APK (optional
+# pre-fix device packages for the old-fail legs).
 set -eu
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 cd "$REPO"
@@ -179,6 +185,11 @@ if [ -x "$DEXDUMP" ]; then
     if grep -q "iput-object.*mNativeHandle:J" "$WORK/dexdump.txt"; then
         fail "dexdump: iput-object on mNativeHandle:J (pre-fix opcode)"
     fi
+    grep -q "cmp-long" "$WORK/dexdump.txt" \
+        || fail "dexdump: cmp-long handle zero test missing"
+    if grep -q "if-eqz v0," "$WORK/dexdump.txt"; then
+        fail "dexdump: if-eqz on wide handle low half (pre-fix test)"
+    fi
     pass "dexdump cross-check"
 else
     echo "SKIP: dexdump not present at $DEXDUMP"
@@ -221,6 +232,26 @@ done
 grep -q "PASS .*field-access types" "$WORK/verify-activity.out" \
     || fail "new demo field-access types check missing"
 pass "new demo passes field-access types (new-pass)"
+# Old-fail leg 2: the second P7a device packages tested the
+# wide mNativeHandle pair with if-eqz on its low half; the
+# register types check must FAIL them by name.
+for old_var in OLD2_P7_PEER_ACTIVITY_APK OLD2_P7_PEER_NATIVE_APK; do
+    eval "old_apk=\${$old_var:-}"
+    if [ -n "$old_apk" ]; then
+        if "$ASTER" verify-t-apk "$old_apk" \
+                >"$WORK/verify-old2-peer.out" 2>&1; then
+            fail "old2 peer APK ($old_var) unexpectedly passes verifier"
+        fi
+        grep -q "FAIL .*register types: if-eqz (0x00000038) reads wide register v0" \
+            "$WORK/verify-old2-peer.out" \
+            || { cat "$WORK/verify-old2-peer.out" >&2; \
+                 fail "old2 peer APK ($old_var) register-types failure not named"; }
+        pass "old2 peer APK ($old_var) fails register types (old-fail)"
+    fi
+done
+grep -q "PASS .*register types" "$WORK/verify-activity.out" \
+    || fail "new demo register types check missing"
+pass "new demo passes register types (new-pass)"
 if [ -n "${ASTER_OLD:-}" ]; then
     if "$ASTER_OLD" build-t-apk --carrier activity \
             --package com.example.p7peer --label P7aPeer演示 \

@@ -11093,7 +11093,8 @@ let g_p7_native: u8[512] = 0;
 let g_p7_ref: u8[512] = 0;
 let g_p7_args: u8[64] = 0;
 let g_p7_exc: u8[256] = 0;
-let g_p7_fail_buf: u8[512] = 0;
+let g_p7_exc_msg: u8[512] = 0;
+let g_p7_fail_buf: u8[1024] = 0;
 fn p7_copy_str(dst: ptr, pos: i32, src: ptr) : i32 {
     let i: i32 = 0;
     while (load_u8(src + i) != 0) {
@@ -11108,8 +11109,42 @@ fn p7_exc_pending(env: ptr) : i32 {
     let f: fn(ptr) : i32 = p4_fn(env, 1824);
     return f(env);
 }
+// Call a no-arg String method (Class.getName on the exception
+// class, Throwable.getMessage on the exception) and copy the
+// result into dst (cap bytes incl. NUL; newlines flattened so
+// the log stays one line). Leaves dst untouched on any failure
+// and clears any secondary exception, so no pending exception
+// survives. GetMethodID on the exception class finds the
+// inherited Throwable.getMessage.
+fn p7_exc_string(env: ptr, method_cls: ptr, receiver: ptr,
+                 name: ptr, dst: ptr, cap: i32) : void {
+    let z: ptr = 0;
+    let mid: ptr = p4_method(env, method_cls, name,
+                              "()Ljava/lang/String;");
+    if (mid == z) { return; }
+    let call_obj: fn(ptr, ptr, ptr, ptr) : ptr = p4_fn(env, 288);
+    let str_obj: ptr = call_obj(env, receiver, mid, g_p7_args);
+    if (p4_check(env) != 0 || str_obj == z) { return; }
+    let get_chars: fn(ptr, ptr, ptr) : ptr = p4_fn(env, 1352);
+    let chars: ptr = get_chars(env, str_obj, z);
+    if (p4_check(env) != 0 || chars == z) { return; }
+    let i: i32 = 0;
+    while (i < cap - 1 && load_u8(chars + i) != 0) {
+        let c: i32 = i32(load_u8(chars + i));
+        if (c == 10 || c == 13) { c = 32; }
+        store_u8(dst + i, u8(c));
+        i = i + 1;
+    }
+    store_u8(dst + i, 0);
+    let release: fn(ptr, ptr, ptr) : void = p4_fn(env, 1360);
+    release(env, str_obj, chars);
+    let bad: i32 = p4_check(env);
+}
 // Capture the pending exception's class name into g_p7_exc
 // ("none" if no exception, "unknown" if the name lookup fails)
+// and its getMessage() text into g_p7_exc_msg ("" if none; the
+// ART VerifyError message names the rejected class/method and
+// the reason, which the second P7a device run could not show),
 // and clear the exception. This must run before p4_check, which
 // clears without recording: that is how the first P7a device
 // run lost its VerifyError and reported only "create FAILED".
@@ -11118,6 +11153,7 @@ fn p7_exc_pending(env: ptr) : i32 {
 fn p7_note_exc(env: ptr) : void {
     let z: ptr = 0;
     let pos: i32 = 0;
+    pos = p7_copy_str(g_p7_exc_msg, 0, "");
     let occurred: fn(ptr) : ptr = p4_fn(env, 120);
     let exc: ptr = occurred(env);
     if (exc == z) {
@@ -11131,29 +11167,18 @@ fn p7_note_exc(env: ptr) : void {
     let exc_cls: ptr = get_class(env, exc);
     if (p4_check(env) != 0 || exc_cls == z) { return; }
     let cls_cls: ptr = p4_find_class(env, "java/lang/Class");
-    if (cls_cls == z) { return; }
-    let get_name: ptr = p4_method(env, cls_cls, "getName",
-                                   "()Ljava/lang/String;");
-    if (get_name == z) { return; }
-    let call_obj: fn(ptr, ptr, ptr, ptr) : ptr = p4_fn(env, 288);
-    let name_obj: ptr = call_obj(env, exc_cls, get_name, g_p7_args);
-    if (p4_check(env) != 0 || name_obj == z) { return; }
-    let get_chars: fn(ptr, ptr, ptr) : ptr = p4_fn(env, 1352);
-    let chars: ptr = get_chars(env, name_obj, z);
-    if (p4_check(env) != 0 || chars == z) { return; }
-    let i: i32 = 0;
-    while (i < 255 && load_u8(chars + i) != 0) {
-        store_u8(g_p7_exc + i, load_u8(chars + i));
-        i = i + 1;
+    if (cls_cls != z) {
+        p7_exc_string(env, cls_cls, exc_cls, "getName",
+                      g_p7_exc, 256);
     }
-    store_u8(g_p7_exc + i, 0);
-    let release: fn(ptr, ptr, ptr) : void = p4_fn(env, 1360);
-    release(env, name_obj, chars);
+    p7_exc_string(env, exc_cls, exc, "getMessage",
+                  g_p7_exc_msg, 400);
     let bad: i32 = p4_check(env);
 }
 // Log one create-step failure with the captured exception class
-// and return null, e.g. "p7 selftest: create <name> FAILED
-// step=new-object exc=java.lang.VerifyError".
+// and message and return null, e.g. "p7 selftest: create <name>
+// FAILED step=ctor exc=java.lang.VerifyError msg=Verifier
+// rejected class ...". Bounded: exc <= 255, msg <= 399 chars.
 fn p7_create_fail(peer_name: ptr, step: ptr) : ptr {
     let pos: i32 = 0;
     pos = p7_copy_str(g_p7_fail_buf, pos, "p7 selftest: create ");
@@ -11162,6 +11187,8 @@ fn p7_create_fail(peer_name: ptr, step: ptr) : ptr {
     pos = p7_copy_str(g_p7_fail_buf, pos, step);
     pos = p7_copy_str(g_p7_fail_buf, pos, " exc=");
     pos = p7_copy_str(g_p7_fail_buf, pos, g_p7_exc);
+    pos = p7_copy_str(g_p7_fail_buf, pos, " msg=");
+    pos = p7_copy_str(g_p7_fail_buf, pos, g_p7_exc_msg);
     p4_show_log(g_p7_fail_buf);
     let z: ptr = 0;
     return z;

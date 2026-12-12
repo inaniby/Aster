@@ -2,7 +2,12 @@
 // bodies are hand-written Dalvik code units with reference fixups,
 // in the carrier style. Opcodes/formats per the DEX instruction
 // reference: invoke-* 35c, iget-wide/iput-wide 22c,
-// const-wide/16 21s, if-eqz 21t, return-void 10x.
+// const-wide/16 21s, cmp-long 23x, if-eqz 21t, return-void 10x.
+// The handle zero test must go through cmp-long: if-eqz takes a
+// single (int/reference) register, so testing the low half of the
+// wide handle pair directly is a VerifyError (second P7a device
+// failure; javac+d8 emit const-wide/16 + cmp-long + if-eqz on the
+// int result for `if (handle != 0)`).
 #include "backend-dex/peer.h"
 
 #include <set>
@@ -22,6 +27,7 @@ constexpr uint32_t kConstructor = 0x10000;
 
 constexpr uint16_t kReturnVoid = 0x0E;
 constexpr uint16_t kConstWide16 = 0x16;
+constexpr uint16_t kCmpLong = 0x31;
 constexpr uint16_t kIfEqz = 0x38;
 constexpr uint16_t kIgetWide = 0x53;
 constexpr uint16_t kIputWide = 0x5A;  // 0x5B is iput-object
@@ -77,6 +83,12 @@ struct Body {
     void constWideZero(uint16_t reg) {
         unit(static_cast<uint16_t>(kConstWide16 | (reg << 8)));
         unit(0);  // sign-extended 16-bit literal 0
+    }
+    // cmp-long dest, src1, src2 (23x): dest is a single int
+    // register (-1/0/1), src1/src2 are wide register pairs.
+    void cmpLong(uint16_t dest, uint16_t src1, uint16_t src2) {
+        unit(static_cast<uint16_t>(kCmpLong | (dest << 8)));
+        unit(static_cast<uint16_t>(src1 | (src2 << 8)));
     }
     // if-eqz reg, +offset (code units from this instruction);
     // returns the branch position for patching.
@@ -176,34 +188,34 @@ DexClass buildPeerClass(const PeerSpec& spec) {
         addMethod(method("<init>", "()V", kPublic | kConstructor, 1, 1,
                          1, std::move(b)));
     }
-    {  // release()V: explicit release (S4-AT-32). Idempotent: a
-       // zero handle skips nativeRelease; the field is zeroed
-       // either way so a stale peer reads handle 0.
-        // v0/v1 handle pair, v2 this.
+    // Shared release path for release()/finalize(): idempotent,
+    // a zero handle skips nativeRelease; the field is zeroed
+    // either way so a stale peer reads handle 0. Register map
+    // mirrors javac+d8 for the equivalent Java: v0/v1 handle
+    // pair, v2/v3 zero pair, v4 cmp-long int result, v5 this.
+    auto releaseBody = [&]() {
         Body b;
-        b.fieldWide(kIgetWide, 0, 2, selfDesc);
-        uint32_t branch = b.ifEqz(0);
+        b.fieldWide(kIgetWide, 0, 5, selfDesc);
+        b.constWideZero(2);
+        b.cmpLong(4, 0, 2);
+        uint32_t branch = b.ifEqz(4);
         b.invoke(kInvokeStatic, selfDesc, "nativeRelease", "(J)V",
                  {0, 1});
         b.patchBranch(branch);
-        b.constWideZero(0);
-        b.fieldWide(kIputWide, 0, 2, selfDesc);
+        b.fieldWide(kIputWide, 2, 5, selfDesc);
+        return b;
+    };
+    {  // release()V: explicit release (S4-AT-32).
+        Body b = releaseBody();
         b.returnVoid();
-        addMethod(method("release", "()V", kPublic, 3, 1, 2,
+        addMethod(method("release", "()V", kPublic, 6, 1, 2,
                          std::move(b)));
     }
     {  // finalize()V: 终结兜底, same release path, then super.
-        Body b;
-        b.fieldWide(kIgetWide, 0, 2, selfDesc);
-        uint32_t branch = b.ifEqz(0);
-        b.invoke(kInvokeStatic, selfDesc, "nativeRelease", "(J)V",
-                 {0, 1});
-        b.patchBranch(branch);
-        b.constWideZero(0);
-        b.fieldWide(kIputWide, 0, 2, selfDesc);
-        b.invoke(kInvokeSuper, superDesc, "finalize", "()V", {2});
+        Body b = releaseBody();
+        b.invoke(kInvokeSuper, superDesc, "finalize", "()V", {5});
         b.returnVoid();
-        addMethod(method("finalize", "()V", kProtected, 3, 1, 2,
+        addMethod(method("finalize", "()V", kProtected, 6, 1, 2,
                          std::move(b)));
     }
     {  // private static native nativeRelease(J)V

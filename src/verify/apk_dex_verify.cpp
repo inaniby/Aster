@@ -826,11 +826,377 @@ bool checkDebugInfo(const DexInfo& d, uint32_t off, std::string& err) {
     }
 }
 
+// One decoded instruction, recorded during the decode pass for the
+// register-type flow check below.
+struct DecodedInsn {
+    uint32_t pc = 0;
+    uint8_t op = 0;
+    uint32_t len = 0;
+    std::vector<uint32_t> regs;
+    uint32_t refIdx = 0;
+    uint16_t u0 = 0, u2 = 0;
+    int64_t branchTarget = -1;
+    int64_t payloadTarget = -1;
+    bool isPayload = false;
+};
+
+// Register-type flow check, from the Dalvik instruction reference:
+// long/double values occupy a register *pair*, and single-register
+// instructions (if-test/if-testz, return, move, field/array/invoke
+// single operands, ...) must not read either half of a pair, while
+// wide instructions (cmp-long, return-wide, move-wide, wide field/
+// array/invoke operands, ...) must read the low half of a pair.
+// Testing a wide handle with if-eqz on its low half -- instead of
+// const-wide/16 + cmp-long + if-eqz on the int result, as javac+d8
+// emit for `if (handle != 0)` -- is a VerifyError at class
+// verification (second P7a peer device failure; the field-access
+// check above cannot see it because every opcode/field pairing was
+// individually correct). This is a conservative abstract
+// interpretation over the CFG: each register is Unknown / Int
+// (any single non-reference) / Ref / WideLo / WideHi, merges that
+// disagree widen to Unknown, catch handlers start all-Unknown, and
+// only a *known* category mismatch fails, so valid code (including
+// d8 output, where a register is reused across types on different
+// paths) cannot false-positive. Returns the first error, or "".
+std::string checkRegisterTypes(const DexInfo& d,
+                               const std::vector<DecodedInsn>& insns,
+                               uint32_t insnsOff, uint32_t insnsSize,
+                               uint16_t registers, uint16_t ins,
+                               uint32_t access,
+                               const std::string& descriptor,
+                               const std::set<uint32_t>& handlerAddrs,
+                               int& branchTests) {
+    enum Cat : uint8_t { kUnknown, kInt, kRef, kWideLo, kWideHi };
+    if (registers == 0 || insns.empty()) return "";
+    auto unit = [&](uint32_t i) {
+        return d.b.u16(insnsOff + 2 * size_t(i));
+    };
+    // Parameter kinds from the method descriptor: 'J'/'D' wide,
+    // 'L' reference (class or array), anything else single.
+    auto paramKinds = [](const std::string& desc) {
+        std::vector<char> kinds;
+        size_t i = desc.find('(');
+        if (i == std::string::npos) return kinds;
+        for (i++; i < desc.size() && desc[i] != ')'; i++) {
+            if (desc[i] == 'L') {
+                kinds.push_back('L');
+                while (i < desc.size() && desc[i] != ';') i++;
+            } else if (desc[i] == '[') {
+                kinds.push_back('L');
+                while (i < desc.size() && desc[i] == '[') i++;
+                if (i < desc.size() && desc[i] == 'L')
+                    while (i < desc.size() && desc[i] != ';') i++;
+            } else {
+                kinds.push_back(desc[i]);
+            }
+        }
+        return kinds;
+    };
+    std::map<uint32_t, size_t> byPc;
+    for (size_t i = 0; i < insns.size(); i++) byPc[insns[i].pc] = i;
+    using State = std::vector<uint8_t>;
+    std::map<uint32_t, State> inState;
+    std::vector<uint32_t> work;
+    auto mergeInto = [&](uint32_t pc, const State& st) {
+        auto it = byPc.find(pc);
+        if (it == byPc.end() || insns[it->second].isPayload) return;
+        auto cur = inState.find(pc);
+        if (cur == inState.end()) {
+            inState[pc] = st;
+            work.push_back(pc);
+            return;
+        }
+        bool changed = false;
+        for (size_t r = 0; r < st.size(); r++)
+            if (cur->second[r] != st[r] &&
+                cur->second[r] != kUnknown) {
+                cur->second[r] = kUnknown;
+                changed = true;
+            }
+        if (changed) work.push_back(pc);
+    };
+    // Catch handlers: register state on exception entry is not
+    // modelled, so seed all-Unknown (merges stay conservative).
+    for (uint32_t h : handlerAddrs)
+        mergeInto(h, State(registers, kUnknown));
+    // Entry state: `this` (non-static) + parameters in the last
+    // `ins` registers, wide parameters occupying a pair.
+    {
+        State entry(registers, kUnknown);
+        uint32_t pos = registers >= ins ? registers - ins : 0;
+        if (!(access & 0x0008) && pos < registers)
+            entry[pos++] = kRef;
+        for (char kind : paramKinds(descriptor)) {
+            if (kind == 'J' || kind == 'D') {
+                if (pos + 1 < registers) {
+                    entry[pos] = kWideLo;
+                    entry[pos + 1] = kWideHi;
+                }
+                pos += 2;
+            } else {
+                if (pos < registers)
+                    entry[pos] = kind == 'L' ? kRef : kInt;
+                pos += 1;
+            }
+        }
+        mergeInto(insns[0].pc, entry);
+    }
+    std::set<uint32_t> countedBranch;
+    while (!work.empty()) {
+        uint32_t pc = work.back();
+        work.pop_back();
+        const DecodedInsn& in = insns[byPc[pc]];
+        State st = inState[pc];
+        uint8_t op = in.op;
+        std::string err;
+        auto cat = [&](uint32_t r) -> uint8_t {
+            return r < registers ? st[r] : uint8_t(kUnknown);
+        };
+        auto single = [&](uint32_t r, const char* what) {
+            uint8_t c = cat(r);
+            if ((c == kWideLo || c == kWideHi) && err.empty())
+                err = std::string(what) + " (" + hex32(op) +
+                      ") reads wide register v" + num(r) + " (" +
+                      (c == kWideLo ? "low" : "high") +
+                      " half of a J/D pair) at " + num(pc) +
+                      "; wide values must go through cmp-long/"
+                      "cmp-double before a single-register use";
+        };
+        auto wide = [&](uint32_t r, const char* what) {
+            uint8_t c = cat(r);
+            if (c != kUnknown && c != kWideLo && err.empty())
+                err = std::string(what) + " (" + hex32(op) +
+                      ") reads v" + num(r) +
+                      " as a wide pair but it holds a " +
+                      (c == kWideHi ? "wide high half"
+                                    : "single/reference value") +
+                      " at " + num(pc);
+        };
+        auto setSingle = [&](uint32_t r, uint8_t c) {
+            if (r >= registers) return;
+            if (st[r] == kWideLo && r + 1 < registers &&
+                st[r + 1] == kWideHi)
+                st[r + 1] = kUnknown;
+            if (st[r] == kWideHi && r > 0 && st[r - 1] == kWideLo)
+                st[r - 1] = kUnknown;
+            st[r] = c;
+        };
+        auto setWide = [&](uint32_t r) {
+            if (r + 1 >= registers) {
+                if (err.empty())
+                    err = "wide destination v" + num(r) + " (" +
+                          hex32(op) + ") has no pair register within "
+                          "registers_size " + num(registers) +
+                          " at " + num(pc);
+                return;
+            }
+            if (r > 0 && st[r - 1] == kWideLo && st[r] == kWideHi)
+                st[r - 1] = kUnknown;
+            if (r + 2 < registers && st[r + 1] == kWideLo &&
+                st[r + 2] == kWideHi)
+                st[r + 2] = kUnknown;
+            st[r] = kWideLo;
+            st[r + 1] = kWideHi;
+        };
+        const std::vector<uint32_t>& R = in.regs;
+        auto reg = [&](size_t i) -> uint32_t {
+            return i < R.size() ? R[i] : 0xffffffffu;
+        };
+        static const char* kIfNames[12] = {
+            "if-eq", "if-ne", "if-lt", "if-ge", "if-gt", "if-le",
+            "if-eqz", "if-nez", "if-ltz", "if-gez", "if-gtz",
+            "if-lez"};
+        if (op >= 0x01 && op <= 0x03) {          // move*
+            single(reg(1), "move");
+            setSingle(reg(0), cat(reg(1)) == kRef ? kRef
+                              : cat(reg(1)) == kInt ? kInt
+                                                    : kUnknown);
+        } else if (op >= 0x04 && op <= 0x06) {   // move-wide*
+            wide(reg(1), "move-wide");
+            setWide(reg(0));
+        } else if (op >= 0x07 && op <= 0x09) {   // move-object*
+            single(reg(1), "move-object");
+            setSingle(reg(0), kRef);
+        } else if (op == 0x0a) {                 // move-result
+            uint8_t c = kUnknown;
+            size_t idx = byPc[pc];
+            if (idx > 0) {
+                const DecodedInsn& prev = insns[idx - 1];
+                if (prev.op == 0x24 || prev.op == 0x25) {
+                    c = kRef;  // filled-new-array
+                } else if (prev.refIdx < d.methodIds.size()) {
+                    const std::string& desc =
+                        d.methodIds[prev.refIdx].descriptor;
+                    size_t close = desc.rfind(')');
+                    if (close != std::string::npos &&
+                        close + 1 < desc.size())
+                        c = (desc[close + 1] == 'L' ||
+                             desc[close + 1] == '[')
+                                ? kRef
+                                : kInt;
+                }
+            }
+            setSingle(reg(0), c);
+        } else if (op == 0x0b) {                 // move-result-wide
+            setWide(reg(0));
+        } else if (op == 0x0c || op == 0x0d) {   // move-result-object,
+            setSingle(reg(0), kRef);             // move-exception
+        } else if (op == 0x0f) {                 // return
+            single(reg(0), "return");
+        } else if (op == 0x10) {                 // return-wide
+            wide(reg(0), "return-wide");
+        } else if (op == 0x11) {                 // return-object
+            single(reg(0), "return-object");
+        } else if (op >= 0x12 && op <= 0x15) {   // const*
+            setSingle(reg(0), kInt);
+        } else if (op >= 0x16 && op <= 0x19) {   // const-wide*
+            setWide(reg(0));
+        } else if (op >= 0x1a && op <= 0x1c) {   // const-string/class
+            setSingle(reg(0), kRef);
+        } else if (op == 0x1d || op == 0x1e || op == 0x1f ||
+                   op == 0x26 || op == 0x27) {
+            // monitor-enter/exit, check-cast, fill-array-data, throw
+            single(reg(0), "single-register operand");
+        } else if (op == 0x20 || op == 0x21) {   // instance-of,
+            single(reg(1), "single-register operand");  // array-length
+            setSingle(reg(0), kInt);
+        } else if (op == 0x22) {                 // new-instance
+            setSingle(reg(0), kRef);
+        } else if (op == 0x23) {                 // new-array
+            single(reg(1), "new-array size");
+            setSingle(reg(0), kRef);
+        } else if (op >= 0x2d && op <= 0x31) {   // cmp*
+            if (op >= 0x2f) {  // cmpl/cmpg-double, cmp-long
+                wide(reg(1), "cmp-wide");
+                wide(reg(2), "cmp-wide");
+            } else {            // cmpl/cmpg-float
+                single(reg(1), "cmp-float");
+                single(reg(2), "cmp-float");
+            }
+            setSingle(reg(0), kInt);
+        } else if (op >= 0x32 && op <= 0x3d) {   // if-test / if-testz
+            if (countedBranch.insert(pc).second) branchTests++;
+            single(reg(0), kIfNames[op - 0x32]);
+            if (op <= 0x37) single(reg(1), kIfNames[op - 0x32]);
+        } else if (op >= 0x44 && op <= 0x51) {   // aget*/aput*
+            single(reg(1), "array register");
+            single(reg(2), "array index");
+            int variant = (op - 0x44) % 7;
+            if (op <= 0x4a) {  // aget family: regs[0] destination
+                if (variant == 1) setWide(reg(0));
+                else setSingle(reg(0), variant == 2 ? kRef : kInt);
+            } else {           // aput family: regs[0] value source
+                if (variant == 1) wide(reg(0), "aput-wide");
+                else single(reg(0), "aput");
+            }
+        } else if (op >= 0x52 && op <= 0x6d) {   // iget/iput/sget/sput
+            int family = (op - 0x52) / 7;  // 0 iget 1 iput 2 sget 3 sput
+            int variant = (op - 0x52) % 7;
+            if (family == 0 || family == 1)
+                single(reg(1), "field object register");
+            if (family == 0 || family == 2) {  // get: destination
+                if (variant == 1) setWide(reg(0));
+                else setSingle(reg(0), variant == 2 ? kRef : kInt);
+            } else {                           // put: value source
+                if (variant == 1) wide(reg(0), "put-wide");
+                else single(reg(0), "put");
+            }
+        } else if ((op >= 0x6e && op <= 0x72) ||
+                   (op >= 0x74 && op <= 0x78)) {  // invoke-*
+            std::vector<uint32_t> args;
+            if (op <= 0x72) {
+                args = R;
+            } else {
+                uint32_t count = in.u0 >> 8;
+                for (uint32_t i = 0; i < count; i++)
+                    args.push_back(uint32_t(in.u2) + i);
+            }
+            if (in.refIdx < d.methodIds.size()) {
+                size_t ai = 0;
+                if (op != 0x71 && op != 0x77 && ai < args.size())
+                    single(args[ai++], "invoke this");
+                for (char kind : paramKinds(
+                         d.methodIds[in.refIdx].descriptor)) {
+                    if (ai >= args.size()) break;
+                    if (kind == 'J' || kind == 'D') {
+                        wide(args[ai], "invoke wide argument");
+                        ai += 2;
+                    } else {
+                        single(args[ai], "invoke argument");
+                        ai += 1;
+                    }
+                }
+            }
+        } else if (op >= 0x7b && op <= 0x8f) {   // neg/not/conversions
+            // Wide destination: neg/not-long, neg-double,
+            // int/float-to-long/double, long/double-to-long/double.
+            bool wideDest = op == 0x7d || op == 0x7e || op == 0x80 ||
+                            op == 0x81 || op == 0x83 || op == 0x86 ||
+                            op == 0x88 || op == 0x89 || op == 0x8b;
+            bool wideSrc = op == 0x7d || op == 0x7e || op == 0x80 ||
+                           op == 0x84 || op == 0x85 || op == 0x86 ||
+                           op == 0x8a || op == 0x8b || op == 0x8c;
+            if (wideSrc) wide(reg(1), "unary wide operand");
+            else single(reg(1), "unary operand");
+            if (wideDest) setWide(reg(0));
+            else setSingle(reg(0), kInt);
+        } else if (op >= 0x90 && op <= 0xcf) {   // binop / binop-2addr
+            bool twoAddr = op >= 0xb0;
+            int base = twoAddr ? op - 0xb0 : op - 0x90;
+            // Groups of 11 (int), 11 (long), 5 (float), 5 (double);
+            // long shifts (base 19..21) take a single shift count.
+            bool wideGroup = (base >= 11 && base <= 21) || base >= 27;
+            bool shift = base >= 19 && base <= 21;
+            uint32_t src1 = twoAddr ? reg(0) : reg(1);
+            uint32_t src2 = twoAddr ? reg(1) : reg(2);
+            if (wideGroup) wide(src1, "binop wide operand");
+            else single(src1, "binop operand");
+            if (wideGroup && !shift) wide(src2, "binop wide operand");
+            else single(src2, "binop operand");
+            if (wideGroup) setWide(reg(0));
+            else setSingle(reg(0), kInt);
+        } else if (op >= 0xd0 && op <= 0xe2) {   // binop/lit16, lit8
+            single(reg(1), "binop/lit operand");
+            setSingle(reg(0), kInt);
+        } else if (op == 0xfe || op == 0xff) {   // const-method-*
+            setSingle(reg(0), kRef);
+        }
+        // Opcodes not modelled (nop, goto, switch, filled-new-array,
+        // invoke-custom/polymorphic) write no register directly.
+        if (!err.empty()) return err;
+        // Successors.
+        bool terminal = (op >= 0x0e && op <= 0x11) || op == 0x27;
+        bool unconditional = op >= 0x28 && op <= 0x2a;
+        if (!terminal && !unconditional && pc + in.len < insnsSize)
+            mergeInto(pc + in.len, st);
+        if (in.branchTarget >= 0 &&
+            in.branchTarget < int64_t(insnsSize))
+            mergeInto(uint32_t(in.branchTarget), st);
+        if ((op == 0x2b || op == 0x2c) && in.payloadTarget >= 0 &&
+            in.payloadTarget + 2 <= int64_t(insnsSize)) {
+            uint32_t t = uint32_t(in.payloadTarget);
+            uint32_t size = unit(t + 1);
+            uint32_t first = op == 0x2b ? t + 4 : t + 2 + 2 * size;
+            for (uint32_t i = 0; i < size; i++) {
+                uint32_t at = first + 2 * i;
+                if (at + 2 > insnsSize) break;
+                int64_t target = int64_t(pc) +
+                    int32_t(uint32_t(unit(at)) |
+                            (uint32_t(unit(at + 1)) << 16));
+                if (target >= 0 && target < int64_t(insnsSize))
+                    mergeInto(uint32_t(target), st);
+            }
+        }
+    }
+    return "";
+}
+
 // One code_item: header, instruction stream decode with reference /
 // branch / register bounds, try/catch tables, debug_info offset.
 // Appends at most one FAIL line per sub-check category via `bad`.
 void checkCodeItem(Checker& ck, const DexInfo& d, const std::string& name,
-                   uint32_t off, uint32_t methodIdx) {
+                   uint32_t off, uint32_t methodIdx,
+                   uint32_t accessFlags) {
     const Bytes& b = d.b;
     std::string at = name + " code@" + num(off);
     if (off % 4 != 0 || !b.ok(off, 16)) {
@@ -939,6 +1305,7 @@ void checkCodeItem(Checker& ck, const DexInfo& d, const std::string& name,
     std::vector<std::pair<uint32_t, uint16_t>> payloadRefs;  // addr, ident
     std::string decodeErr, refErr, regErr, seqErr, fieldTypeErr;
     int fieldAccesses = 0;
+    std::vector<DecodedInsn> decoded;
     int prevOp = -1;
     uint32_t lastRealOp = 0;
     bool haveReal = false;
@@ -979,6 +1346,11 @@ void checkCodeItem(Checker& ck, const DexInfo& d, const std::string& name,
             // Note: real compilers (d8) place payloads after
             // non-terminal instructions, so no fall-through rule is
             // enforced here; payload references are checked below.
+            DecodedInsn payload;
+            payload.pc = pc;
+            payload.len = len;
+            payload.isPayload = true;
+            decoded.push_back(payload);
             prevOp = -2;  // payload marker
             pc += len;
             continue;
@@ -1036,7 +1408,8 @@ void checkCodeItem(Checker& ck, const DexInfo& d, const std::string& name,
                 refIdx = U(1);
                 break;
             }
-            default: break;  // 10x/10t/20t/30t/51l: no register operands
+            case k51l: regs = {uint32_t(u0 >> 8)}; break;  // const-wide
+            default: break;  // 10x/10t/20t/30t: no register operands
         }
         for (uint32_t r : regs)
             if (r >= registers && regErr.empty())
@@ -1128,6 +1501,7 @@ void checkCodeItem(Checker& ck, const DexInfo& d, const std::string& name,
                     fid.name + ":" + desc + " at " + num(pc);
         }
         // Branch / payload targets (boundary check after decode).
+        int64_t branchTarget = -1, payloadTarget = -1;
         if (info.ref == kRefBranch) {
             int64_t delta = 0;
             if (info.fmt == k10t) delta = int8_t(u0 >> 8);
@@ -1136,10 +1510,12 @@ void checkCodeItem(Checker& ck, const DexInfo& d, const std::string& name,
                 delta = int32_t(uint32_t(U(1)) | (uint32_t(U(2)) << 16));
             else if (info.fmt == k22t) delta = int16_t(U(1));
             else if (info.fmt == k21t) delta = int16_t(U(1));
-            branches.push_back({pc, int64_t(pc) + delta});
+            branchTarget = int64_t(pc) + delta;
+            branches.push_back({pc, branchTarget});
         } else if (info.ref == kRefPayload) {
             int32_t delta = int32_t(uint32_t(U(1)) | (uint32_t(U(2)) << 16));
             int64_t target = int64_t(pc) + delta;
+            payloadTarget = target;
             uint16_t ident = op == 0x26 ? 0x03 : op == 0x2b ? 0x01 : 0x02;
             if (target < 0 || target >= insnsSize)
                 refErr = "payload target out of insns at " + num(pc);
@@ -1164,9 +1540,19 @@ void checkCodeItem(Checker& ck, const DexInfo& d, const std::string& name,
             lastRealOp = op;
             haveReal = true;
         }
+        DecodedInsn rec;
+        rec.pc = pc;
+        rec.op = op;
+        rec.len = uint32_t(len);
+        rec.regs = regs;
+        rec.refIdx = refIdx;
+        rec.u0 = u0;
+        rec.u2 = len >= 3 ? U(2) : 0;
+        rec.branchTarget = branchTarget;
+        rec.payloadTarget = payloadTarget;
+        decoded.push_back(std::move(rec));
         pc += uint32_t(len);
     }
-    (void)methodIdx;
     ck.check(at + " instruction decode", decodeErr.empty(),
              decodeErr.empty() ? num(insnsSize) + " code units decoded"
                                : decodeErr);
@@ -1209,6 +1595,24 @@ void checkCodeItem(Checker& ck, const DexInfo& d, const std::string& name,
     ck.check(at + " registers", regErr.empty(),
              regErr.empty() ? "all register operands < registers_size"
                             : regErr);
+    // Register-type flow (wide pairs vs single-register uses);
+    // only on a cleanly decoded stream.
+    if (decodeErr.empty()) {
+        int branchTests = 0;
+        std::string descriptor =
+            methodIdx < d.methodIds.size()
+                ? d.methodIds[methodIdx].descriptor
+                : std::string("()V");
+        std::string regTypeErr = checkRegisterTypes(
+            d, decoded, uint32_t(insnsOff), insnsSize, registers, ins,
+            accessFlags, descriptor, handlerAddrs, branchTests);
+        ck.check(at + " register types", regTypeErr.empty(),
+                 regTypeErr.empty()
+                     ? num(uint64_t(branchTests)) +
+                           " branch test(s) on single registers, "
+                           "wide pairs consistent"
+                     : regTypeErr);
+    }
     // The stream must not fall off the end: the last real instruction
     // is a return, throw or unconditional goto (payloads may trail).
     bool terminal = haveReal &&
@@ -1541,7 +1945,7 @@ void verifyDexInto(Checker& ck, const std::vector<uint8_t>& bytes,
     // Class defs + class_data + code items.
     bool classesOk = true;
     std::string classErr;
-    struct CodeRef { uint32_t off; uint32_t methodIdx; };
+    struct CodeRef { uint32_t off; uint32_t methodIdx; uint32_t access; };
     std::vector<CodeRef> codeRefs;
     if (b.ok(d.classOff, size_t(d.classCount) * 32)) {
         uint32_t prevClass = 0;
@@ -1636,7 +2040,7 @@ void verifyDexInto(Checker& ck, const std::vector<uint8_t>& bytes,
                             {d.methodIds[idx].name,
                              d.methodIds[idx].descriptor, access,
                              codeOff != 0});
-                    if (codeOff != 0) codeRefs.push_back({codeOff, idx});
+                    if (codeOff != 0) codeRefs.push_back({codeOff, idx, access});
                     else if (!(access & 0x0400) && !(access & 0x0100))
                         bad("method without code is neither abstract nor native");
                 }
@@ -1662,7 +2066,7 @@ void verifyDexInto(Checker& ck, const std::vector<uint8_t>& bytes,
                                              : ""))
                        : classErr);
     for (auto& cr : codeRefs)
-        checkCodeItem(ck, d, name, cr.off, cr.methodIdx);
+        checkCodeItem(ck, d, name, cr.off, cr.methodIdx, cr.access);
     for (auto& cn : d.classNames) ck.rep.dexClassNames.push_back(cn);
 }
 
