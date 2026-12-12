@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "backend-dex/carrier.h"
+#include "backend-dex/peer.h"
 #include "backend-dex/dex_emit.h"
 
 using namespace aster::dex;
@@ -541,6 +542,70 @@ int main() {
                       "annotation default directory");
         }
         CHECK(sawRich, "rich class present");
+    }
+
+
+    // P7a peer class: true superclass, mNativeHandle, Java field,
+    // lifecycle methods (release/finalize/nativeRelease), native
+    // forwarding declarations; emission stays sound.
+    {
+        PeerSpec spec;
+        spec.binaryName = "com/example/peer/PCounter";
+        spec.superBinary = "android/os/Handler";
+        spec.interfaces = {"java/lang/Runnable"};
+        spec.fields.push_back({"javaValue", "I", 0x0002});
+        spec.nativeMethods.push_back(
+            {"\xE5\xA2\x9E\xE5\x8A\xA0", "(I)I", 0x0001, false});
+        spec.nativeMethods.push_back(
+            {"nativeGet\xE5\x80\xBC", "()I", 0x0001, false});
+        DexClass peer = buildPeerClass(spec);
+        CHECK(peer.superName == "android/os/Handler",
+              "peer true superclass");
+        CHECK(peer.interfaces.size() == 1, "peer interface");
+        bool sawHandle = false, sawJavaField = false;
+        for (const DexField& f : peer.fields) {
+            if (f.name == "mNativeHandle" && f.type == "J" &&
+                f.accessFlags == 0x0002)
+                sawHandle = true;
+            if (f.name == "javaValue" && f.type == "I")
+                sawJavaField = true;
+        }
+        CHECK(sawHandle, "peer mNativeHandle:J private");
+        CHECK(sawJavaField, "peer Java field");
+        std::set<std::string> methodNames;
+        for (const DexMethod& m : peer.methods) {
+            methodNames.insert(m.name + m.descriptor);
+            if (m.name == "nativeRelease")
+                CHECK(m.accessFlags == (0x0002 | 0x0008 | 0x0100) &&
+                          m.code.empty(),
+                      "peer nativeRelease private static native");
+            if (m.name == "release" || m.name == "finalize" ||
+                m.name == "<init>")
+                CHECK(!m.code.empty(), "peer lifecycle method has code");
+        }
+        CHECK(methodNames.count("<init>()V") == 1, "peer ctor");
+        CHECK(methodNames.count("release()V") == 1, "peer release");
+        CHECK(methodNames.count("finalize()V") == 1, "peer finalize");
+        CHECK(methodNames.count("nativeRelease(J)V") == 1,
+              "peer nativeRelease decl");
+        DexFile file = emitDexFile({peer});
+        checkDexBytes(file, "peer dex");
+        CHECK(file.classNames.size() == 1 &&
+                  file.classNames[0] == "com/example/peer/PCounter",
+              "peer class_def");
+        // Model errors fail closed.
+        PeerSpec bad = spec;
+        bad.fields.push_back({"mNativeHandle", "J", 0x0002});
+        CHECK(throwsError([&] { buildPeerClass(bad); }),
+              "peer mNativeHandle collision throws");
+        bad = spec;
+        bad.nativeMethods.push_back({"release", "()V", 0x0001, false});
+        CHECK(throwsError([&] { buildPeerClass(bad); }),
+              "peer lifecycle name collision throws");
+        bad = spec;
+        bad.superBinary = bad.binaryName;
+        CHECK(throwsError([&] { buildPeerClass(bad); }),
+              "peer self-extend throws");
     }
 
     // Malformed models throw instead of truncating silently.

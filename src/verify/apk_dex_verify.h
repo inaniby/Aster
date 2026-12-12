@@ -43,6 +43,16 @@ Report verifyApk(const std::string& path,
 Report verifyApk(const std::string& path,
                  const std::string& expectedCarrierClass,
                  const HalExpect& halExpect);
+// P7a peer expectation: each named DEX peer class (binary name,
+// slash form) must be defined exactly once with the peer shape
+// (private mNativeHandle:J, <init>/release/finalize with code,
+// private static native nativeRelease(J)V, at least one more
+// native forwarding/accessor method) and its RegisterNatives
+// name/signature strings must be present in a packaged .so.
+Report verifyApk(const std::string& path,
+                 const std::string& expectedCarrierClass,
+                 const HalExpect& halExpect,
+                 const std::vector<std::string>& expectedPeers);
 
 // Verify raw DEX bytes (header, tables, class defs, code items).
 Report verifyDexBytes(const std::vector<uint8_t>& bytes,

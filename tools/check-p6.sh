@@ -45,7 +45,7 @@ if [ ! -x "$ASTER" ]; then
         src/parser/t_frontend/t_parser.cpp \
         src/parser/t_frontend/t_frontend.cpp \
         src/backend-dex/dex_emit.cpp src/backend-dex/multidex.cpp \
-        src/backend-dex/carrier.cpp src/binding/zip_reader.cpp \
+        src/backend-dex/carrier.cpp src/backend-dex/peer.cpp src/binding/zip_reader.cpp \
         src/binding/class_file.cpp src/binding/archive.cpp \
         src/binding/binding_table.cpp src/binding/d8_convert.cpp \
         src/binding/sha256.cpp src/manifest/xml.cpp \

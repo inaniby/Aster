@@ -23,12 +23,26 @@ from collections import Counter
 # struct JNINativeInterface, 233 entries) on 2026-12-11.
 JNI_INDEX = {
     "FindClass": 6,
+    "IsAssignableFrom": 11,
     "ExceptionClear": 17,
+    "NewGlobalRef": 21,
+    "DeleteGlobalRef": 22,
     "NewObjectA": 30,
     "GetObjectClass": 31,
     "GetMethodID": 33,
     "CallObjectMethodA": 36,
+    "CallBooleanMethodA": 39,
+    "CallIntMethodA": 51,
+    "CallLongMethodA": 54,
     "CallVoidMethodA": 63,
+    "GetFieldID": 94,
+    "GetBooleanField": 96,
+    "GetIntField": 100,
+    "GetLongField": 101,
+    "SetBooleanField": 105,
+    "SetIntField": 109,
+    "SetLongField": 110,
+    "RegisterNatives": 215,
     "GetStringChars": 165,
     "ReleaseStringChars": 166,
     "NewStringUTF": 167,
@@ -37,9 +51,14 @@ JNI_INDEX = {
 }
 # Functions the bootstrap is expected to call.
 EXPECTED = {
-    "FindClass", "ExceptionClear", "NewObjectA", "GetObjectClass",
-    "GetMethodID", "CallObjectMethodA", "CallVoidMethodA",
-    "NewStringUTF", "ExceptionCheck",
+    "FindClass", "IsAssignableFrom", "ExceptionClear",
+    "NewGlobalRef", "DeleteGlobalRef", "NewObjectA",
+    "GetObjectClass", "GetMethodID", "CallObjectMethodA",
+    "CallBooleanMethodA", "CallIntMethodA", "CallLongMethodA",
+    "CallVoidMethodA", "GetFieldID", "GetBooleanField",
+    "GetIntField", "GetLongField", "SetBooleanField",
+    "SetIntField", "SetLongField", "NewStringUTF",
+    "RegisterNatives", "ExceptionCheck",
 }
 
 failures = []
@@ -132,16 +151,19 @@ def main():
     # 2. Every p4_fn(env, OFF) call site.
     calls = [int(m.group(1))
              for m in re.finditer(r"p4_fn\(env,\s*(\d+)\)", src)]
-    want_offsets = Counter(JNI_INDEX[name] * 8 for name in EXPECTED)
-    got_offsets = Counter(calls)
-    if got_offsets != want_offsets:
-        by_offset = {v * 8: k for k, v in JNI_INDEX.items()}
-        for off in sorted((got_offsets - want_offsets).elements()):
-            fail("p4_fn offset %d is %s (index %d), not a bootstrap "
-                 "JNI function" % (off, by_offset.get(off, "?"), off // 8))
-        for off in sorted((want_offsets - got_offsets).elements()):
-            fail("p4_fn offset %d (%s, index %d) missing from bootstrap"
-                 % (off, by_offset.get(off, "?"), off // 8))
+    # P7a peer glue calls the same offsets from many generated
+    # sites: every call offset must be in the table, and every
+    # table entry must be used at least once (not an exact
+    # multiset any more).
+    want_offsets = {JNI_INDEX[name] * 8 for name in EXPECTED}
+    got_offsets = set(calls)
+    by_offset = {v * 8: k for k, v in JNI_INDEX.items()}
+    for off in sorted(got_offsets - want_offsets):
+        fail("p4_fn offset %d is %s (index %d), not a bootstrap "
+             "JNI function" % (off, by_offset.get(off, "?"), off // 8))
+    for off in sorted(want_offsets - got_offsets):
+        fail("p4_fn offset %d (%s, index %d) missing from bootstrap"
+             % (off, by_offset.get(off, "?"), off // 8))
 
     if failures:
         print("check-p4-jni-offsets: %d failure(s)" % len(failures))

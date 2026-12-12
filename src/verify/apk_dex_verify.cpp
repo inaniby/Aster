@@ -23,8 +23,18 @@ namespace {
 // ------------------------------------------------------------------
 // Report plumbing: one PASS/FAIL line per check; any FAIL flips ok.
 // ------------------------------------------------------------------
+struct DefinedMember {
+    std::string name, descriptor;
+    uint32_t access = 0;
+    bool hasCode = false;
+};
+struct DefinedClass {
+    std::string binary, superBinary;
+    std::vector<DefinedMember> fields, methods;
+};
 struct Checker {
     Report rep;
+    std::vector<DefinedClass> definedClasses;  // across all DEXes
     Checker() { rep.ok = true; }
     void pass(const std::string& name, const std::string& detail = "") {
         rep.lines.push_back("PASS " + name +
@@ -492,6 +502,12 @@ struct DexInfo {
     std::vector<uint32_t> protoReturn;     // return type index
     std::vector<std::vector<uint16_t>> protoParams;
     std::vector<std::string> classNames;   // binary names of defined classes
+    // field_ids / method_ids resolved to strings (owner descriptor,
+    // name, type/method descriptor) for class_data member records.
+    struct FieldId { std::string owner, name, descriptor; };
+    struct MethodId { std::string owner, name, descriptor; };
+    std::vector<FieldId> fieldIds;
+    std::vector<MethodId> methodIds;
     bool headerOk = false;
 };
 
@@ -1404,6 +1420,14 @@ void verifyDexInto(Checker& ck, const std::vector<uint8_t>& bytes,
                 fieldsOk = false;
                 fieldErr = "field " + num(i) + " index out of range";
             }
+            if (cls < d.typeCount && type < d.typeCount &&
+                nm < d.stringCount &&
+                d.typeDesc[cls] < d.stringCount &&
+                d.typeDesc[type] < d.stringCount)
+                d.fieldIds.push_back(
+                    {utf8Of(d.strings[d.typeDesc[cls]]),
+                     utf8Of(d.strings[nm]),
+                     utf8Of(d.strings[d.typeDesc[type]])});
             uint64_t key = (uint64_t(cls) << 48) | (uint64_t(nm) << 16) | type;
             // Spec sort: class, then name, then type. (The tuple order
             // in the spec text is class/type/name fields, but ordering
@@ -1415,6 +1439,7 @@ void verifyDexInto(Checker& ck, const std::vector<uint8_t>& bytes,
             prevKey = key;
         }
     } else { fieldsOk = false; fieldErr = "field_ids table out of bounds"; }
+    if (d.fieldIds.size() != d.fieldCount) d.fieldIds.clear();
     ck.check(name + " field_ids", fieldsOk,
              fieldsOk ? num(d.fieldCount) + " fields, sorted" : fieldErr);
 
@@ -1430,6 +1455,29 @@ void verifyDexInto(Checker& ck, const std::vector<uint8_t>& bytes,
                 methodsOk = false;
                 methodErr = "method " + num(i) + " index out of range";
             }
+            if (cls < d.typeCount && proto < d.protoCount &&
+                nm < d.stringCount &&
+                d.typeDesc[cls] < d.stringCount &&
+                d.protoReturn[proto] < d.typeCount &&
+                d.typeDesc[d.protoReturn[proto]] < d.stringCount) {
+                std::string desc = "(";
+                bool protoOk = true;
+                for (uint16_t pt : d.protoParams[proto]) {
+                    if (pt >= d.typeCount ||
+                        d.typeDesc[pt] >= d.stringCount) {
+                        protoOk = false;
+                        break;
+                    }
+                    desc += utf8Of(d.strings[d.typeDesc[pt]]);
+                }
+                desc += ")";
+                desc += utf8Of(
+                    d.strings[d.typeDesc[d.protoReturn[proto]]]);
+                if (protoOk)
+                    d.methodIds.push_back(
+                        {utf8Of(d.strings[d.typeDesc[cls]]),
+                         utf8Of(d.strings[nm]), desc});
+            }
             uint64_t key = (uint64_t(cls) << 48) | (uint64_t(nm) << 16) | proto;
             if (i > 0 && key <= prevKey) {
                 methodsOk = false;
@@ -1438,6 +1486,7 @@ void verifyDexInto(Checker& ck, const std::vector<uint8_t>& bytes,
             prevKey = key;
         }
     } else { methodsOk = false; methodErr = "method_ids table out of bounds"; }
+    if (d.methodIds.size() != d.methodCount) d.methodIds.clear();
     ck.check(name + " method_ids", methodsOk,
              methodsOk ? num(d.methodCount) + " methods, sorted" : methodErr);
 
@@ -1472,6 +1521,21 @@ void verifyDexInto(Checker& ck, const std::vector<uint8_t>& bytes,
             }
             if (superIdx != kNoIndex && superIdx >= d.typeCount)
                 bad("superclass_idx out of range");
+            DefinedClass defined;
+            if (classIdx < d.typeCount &&
+                d.typeDesc[classIdx] < d.stringCount) {
+                std::string cd = utf8Of(d.strings[d.typeDesc[classIdx]]);
+                if (cd.size() >= 3 && cd.front() == 'L' &&
+                    cd.back() == ';')
+                    defined.binary = cd.substr(1, cd.size() - 2);
+            }
+            if (superIdx != kNoIndex && superIdx < d.typeCount &&
+                d.typeDesc[superIdx] < d.stringCount) {
+                std::string sd = utf8Of(d.strings[d.typeDesc[superIdx]]);
+                if (sd.size() >= 3 && sd.front() == 'L' &&
+                    sd.back() == ';')
+                    defined.superBinary = sd.substr(1, sd.size() - 2);
+            }
             std::vector<uint16_t> ifaces;
             std::string e;
             if (!readTypeList(d, interfacesOff, ifaces, e))
@@ -1502,6 +1566,10 @@ void verifyDexInto(Checker& ck, const std::vector<uint8_t>& bytes,
                     if (k > 0 && diff == 0) bad("encoded field indices not increasing");
                     idx += diff;
                     if (idx >= d.fieldCount) bad("encoded field index out of range");
+                    else if (idx < d.fieldIds.size())
+                        defined.fields.push_back({d.fieldIds[idx].name,
+                                                  d.fieldIds[idx].descriptor,
+                                                  access, false});
                 }
             };
             auto encodedMethods = [&](uint32_t count) {
@@ -1515,6 +1583,11 @@ void verifyDexInto(Checker& ck, const std::vector<uint8_t>& bytes,
                     if (k > 0 && diff == 0) bad("encoded method indices not increasing");
                     idx += diff;
                     if (idx >= d.methodCount) bad("encoded method index out of range");
+                    else if (idx < d.methodIds.size())
+                        defined.methods.push_back(
+                            {d.methodIds[idx].name,
+                             d.methodIds[idx].descriptor, access,
+                             codeOff != 0});
                     if (codeOff != 0) codeRefs.push_back({codeOff, idx});
                     else if (!(access & 0x0400) && !(access & 0x0100))
                         bad("method without code is neither abstract nor native");
@@ -1524,6 +1597,8 @@ void verifyDexInto(Checker& ck, const std::vector<uint8_t>& bytes,
             encodedFields(counts[1]);   // instance fields
             encodedMethods(counts[2]);  // direct methods
             encodedMethods(counts[3]);  // virtual methods
+            if (!defined.binary.empty())
+                ck.definedClasses.push_back(std::move(defined));
         }
     } else {
         classesOk = false;
@@ -3669,6 +3744,12 @@ Report verifyApk(const std::string& path,
 Report verifyApk(const std::string& path,
                  const std::string& expectedCarrierClass,
                  const HalExpect& halExpect) {
+    return verifyApk(path, expectedCarrierClass, halExpect, {});
+}
+Report verifyApk(const std::string& path,
+                 const std::string& expectedCarrierClass,
+                 const HalExpect& halExpect,
+                 const std::vector<std::string>& expectedPeers) {
     Checker ck;
     std::ifstream in(path, std::ios::binary);
     if (!in) {
@@ -4096,7 +4177,107 @@ Report verifyApk(const std::string& path,
                  "expected " + want + ", defined: " +
                      (got.empty() ? std::string("(none)") : got));
     }
+// P7a expected peer classes: shape from the DEX class_data
+    // (DEX规范 member records) + RegisterNatives strings in a
+    // packaged .so (JNI registration needs the name/signature
+    // strings at runtime; their absence means the native side
+    // cannot bind the declared native methods).
+    for (const std::string& wantRaw : expectedPeers) {
+        std::string want = wantRaw;
+        if (want.size() >= 3 && want.front() == 'L' && want.back() == ';')
+            want = want.substr(1, want.size() - 2);
+        std::replace(want.begin(), want.end(), '.', '/');
+        const DefinedClass* found = nullptr;
+        size_t foundCount = 0;
+        for (const auto& dc : ck.definedClasses)
+            if (dc.binary == want) { found = &dc; ++foundCount; }
+        std::string shapeErr;
+        std::vector<const DefinedMember*> nativeMethods;
+        if (foundCount != 1) {
+            shapeErr = "defined " + num(foundCount) +
+                       " time(s), expected exactly once";
+        } else {
+            size_t handles = 0;
+            for (const auto& f : found->fields)
+                if (f.name == "mNativeHandle") {
+                    ++handles;
+                    if (f.descriptor != "J" ||
+                        !(f.access & 0x0002) || (f.access & 0x0008))
+                        shapeErr = "mNativeHandle is not private "
+                                   "instance long";
+                }
+            if (handles != 1 && shapeErr.empty())
+                shapeErr = num(handles) + " mNativeHandle field(s)";
+            if (found->superBinary.empty() && shapeErr.empty())
+                shapeErr = "no superclass";
+            auto method = [&](const std::string& n,
+                              const std::string& d)
+                -> const DefinedMember* {
+                for (const auto& m : found->methods)
+                    if (m.name == n && m.descriptor == d) return &m;
+                return nullptr;
+            };
+            const DefinedMember* ctor = method("<init>", "()V");
+            const DefinedMember* release = method("release", "()V");
+            const DefinedMember* finalize = method("finalize", "()V");
+            const DefinedMember* nativeRelease =
+                method("nativeRelease", "(J)V");
+            if (!ctor || !ctor->hasCode)
+                shapeErr = "<init>()V missing or codeless";
+            else if (!release || !release->hasCode ||
+                     !(release->access & 0x0001))
+                shapeErr = "public release()V missing or codeless";
+            else if (!finalize || !finalize->hasCode ||
+                     !(finalize->access & 0x0004))
+                shapeErr = "protected finalize()V missing or codeless";
+            else if (!nativeRelease || nativeRelease->hasCode ||
+                     !(nativeRelease->access & 0x0100) ||
+                     !(nativeRelease->access & 0x0008) ||
+                     !(nativeRelease->access & 0x0002))
+                shapeErr = "private static native nativeRelease(J)V "
+                           "missing or malformed";
+            for (const auto& m : found->methods)
+                if (m.access & 0x0100) nativeMethods.push_back(&m);
+            if (shapeErr.empty() && nativeMethods.size() < 2)
+                shapeErr = "no native forwarding/accessor method "
+                           "besides nativeRelease";
+        }
+        ck.check("peer[" + want + "] shape", shapeErr.empty(),
+                 shapeErr.empty()
+                     ? "extends " + found->superBinary + ", " +
+                           num(found->fields.size()) + " fields, " +
+                           num(nativeMethods.size()) +
+                           " native methods"
+                     : shapeErr);
+        if (!shapeErr.empty()) continue;
+        std::string missing;
+        auto soHasString = [&](const std::string& needle) {
+            std::string withNul = needle + '\0';
+            for (auto& e : entries) {
+                if (!endsWith(e.name, ".so") || !e.dataOk) continue;
+                const std::string hay(
+                    reinterpret_cast<const char*>(e.data.data()),
+                    e.data.size());
+                if (hay.find(withNul) != std::string::npos)
+                    return true;
+            }
+            return false;
+        };
+        if (!soHasString(want)) missing += " class-name";
+        for (const DefinedMember* m : nativeMethods) {
+            if (!soHasString(m->name)) missing += " " + m->name;
+            if (!soHasString(m->descriptor))
+                missing += " " + m->descriptor;
+        }
+        ck.check("peer[" + want + "] RegisterNatives strings in .so",
+                 missing.empty(),
+                 missing.empty()
+                     ? num(nativeMethods.size()) +
+                           " native name/signature pairs present"
+                     : "missing:" + missing);
+    }
     return ck.rep;
 }
+
 
 }  // namespace aster::verify

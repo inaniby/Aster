@@ -14,6 +14,7 @@ g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror -I"$ROOT/src" \
     "$ROOT/src/backend-dex/dex_emit.cpp" \
     "$ROOT/src/backend-dex/multidex.cpp" \
     "$ROOT/src/backend-dex/carrier.cpp" \
+    "$ROOT/src/backend-dex/peer.cpp" \
     "$ROOT/tests/p4-dex/p4_dex_test.cpp" \
     -o "$TMP/p4-dex-test"
 "$TMP/p4-dex-test"
