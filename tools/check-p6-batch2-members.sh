@@ -14,8 +14,9 @@
 #      one placeholder trap); variable-array.t builds+runs without
 #      traps. Both must fail on ASTER_OLD.
 #   3. Migrated files verbatim vs upstream (28 new files), parse
-#      PASS all; lowering PASS for the 23 program files, AN-2/AN-9
-#      refusal for the other 5 (undecided, registered, not in the
+#      PASS all; lowering PASS for the 23 program files; the
+#      other 5 (AN-2/AN-9) pass through since the fifth
+#      segment (check-p6-an.sh; originally registered, not in the
 #      program).
 #   4. Program-level build: 42 files one program (lower-t --program
 #      counts asserted, binding:code-member count asserted), ELF +
@@ -156,18 +157,18 @@ for rel in $MIGRATED28; do
 done
 pass "28 files parse PASS, byte-identical to upstream"
 
-echo "== lowering: program 23 PASS, AN-2/AN-9 5 refuse =="
+echo "== lowering: program 23 PASS, AN-2/AN-9 5 pass-through =="
+# P6 fifth segment: AN-2/AN-9 pass-through registration; the
+# 5 files lower now (check-p6-an.sh).
 for rel in $PROGRAM23; do
     "$ASTER" lower-t "stdlib-t/$rel" >/dev/null 2>&1 \
         || fail "lowering $rel"
 done
 for rel in $AN_UNDECIDED; do
-    if "$ASTER" lower-t "stdlib-t/$rel" >"$WORK/an.out" 2>&1; then
-        fail "undecided file $rel unexpectedly lowers"
-    fi
-    grep -q "AN-" "$WORK/an.out" || fail "$rel refusal is not AN-*"
+    "$ASTER" lower-t "stdlib-t/$rel" >/dev/null 2>&1 \
+        || fail "AN pass-through lowering $rel"
 done
-pass "lowering 23 PASS + 5 AN-2/AN-9 refusals registered"
+pass "lowering 23 PASS + 5 AN-2/AN-9 pass-through registered"
 
 BATCH01="stdlib-t/AndroidX/AndroidX_常用常量定义.t
 stdlib-t/AndroidX/安卓_MD主题类型.t

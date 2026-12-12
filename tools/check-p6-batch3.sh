@@ -178,16 +178,26 @@ if [ -d "$HOME/workspace/tiecode-compiler-public/stdlibs/安卓基本库" ]; the
     pass "依赖库/extra_java/extra_xml verbatim vs upstream"
 fi
 
-echo "== lowering: program 20 PASS, AN-2 4 + await 1 refuse =="
+echo "== lowering: program 20 PASS, AN-2 3 pass-through + await 2 refuse =="
+# P6 fifth segment: AN-2 pass-through registration; 3 of the 4
+# lower now. 工具类/安卓_网络相关.t still refuses on 等待
+# non-task operand (TD-F-518), like 安卓_图像类组件 below
+# (check-p6-an.sh; options in P6-LOG fifth segment).
 for rel in $PROGRAM20; do
     "$ASTER" lower-t "stdlib-t/$rel" >/dev/null 2>&1 \
         || fail "lowering $rel"
 done
 for rel in $AN4; do
-    if "$ASTER" lower-t "stdlib-t/$rel" >"$WORK/an.out" 2>&1; then
-        fail "AN-2 file $rel unexpectedly lowers"
+    if [ "$rel" = "工具类/安卓_网络相关.t" ]; then
+        if "$ASTER" lower-t "stdlib-t/$rel" >"$WORK/an.out" 2>&1; then
+            fail "安卓_网络相关 unexpectedly lowers (await blocker gone?)"
+        fi
+        grep -q "TD-F-518" "$WORK/an.out" \
+            || fail "安卓_网络相关 refusal is not await TD-F-518"
+        continue
     fi
-    grep -q "AN-2" "$WORK/an.out" || fail "$rel refusal is not AN-2"
+    "$ASTER" lower-t "stdlib-t/$rel" >/dev/null 2>&1 \
+        || fail "AN-2 pass-through lowering $rel"
 done
 if "$ASTER" lower-t "stdlib-t/组件/安卓_图像类组件.t" \
         >"$WORK/await.out" 2>&1; then
@@ -195,7 +205,7 @@ if "$ASTER" lower-t "stdlib-t/组件/安卓_图像类组件.t" \
 fi
 grep -q "字节集" "$WORK/await.out" \
     || fail "安卓_图像类组件 refusal changed: $(cat "$WORK/await.out")"
-pass "lowering 20 PASS + 4 AN-2 + 1 await refusals registered"
+pass "lowering 20 PASS + 3 AN-2 pass-through + 2 await refusals registered"
 
 PROGRAM62="stdlib-t/AndroidX/AndroidX_常用常量定义.t
 stdlib-t/AndroidX/安卓_MD主题类型.t stdlib-t/配置/安卓_清单配置常量.t

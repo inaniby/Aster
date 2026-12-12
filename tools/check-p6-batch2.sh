@@ -15,8 +15,9 @@
 #      static initializer and runs under qemu (exit 0). With
 #      ASTER_OLD it must crash/fail there (placeholder traps).
 #   3. Migrated files verbatim vs upstream (14 new files), parse
-#      PASS all; lowering PASS for the 7 program files, AN-2
-#      (@嵌入式代码 undecided) refusal for the other 7.
+#      PASS all; lowering PASS for the 7 program files; the
+#      other 7 (@嵌入式代码 AN-2) pass through since the
+#      fifth segment (check-p6-an.sh).
 #   4. Program-level build: 19 files one program (lower-t
 #      --program counts asserted), ELF + qemu and .so with explicit
 #      --placeholder-externals; without it fail-closed.
@@ -163,18 +164,27 @@ for rel in $BATCH2_NEW; do
 done
 pass "14 files parse PASS, byte-identical to upstream"
 
-echo "== lowering: program 7 PASS, AN-2 7 refuse =="
+echo "== lowering: program 7 PASS, AN-2 7 pass-through =="
+# P6 fifth segment: AN-2 pass-through registration; the 7 files
+# lower now (结绳_对象操作 single-file tuple target is
+# program-external, resolves in the 77-file program; see
+# check-p6-an.sh).
 for rel in $PROGRAM7; do
     "$ASTER" lower-t "stdlib-t/$rel" >/dev/null 2>&1 \
         || fail "lowering $rel"
 done
 for rel in $AN2; do
-    if "$ASTER" lower-t "stdlib-t/$rel" >"$WORK/an2.out" 2>&1; then
-        fail "AN-2 file $rel unexpectedly lowers"
+    if [ "$rel" = "工具类/结绳_对象操作.t" ]; then
+        if ! "$ASTER" lower-t "stdlib-t/$rel" >"$WORK/an2.out" 2>&1; then
+            grep -q "E-06-1" "$WORK/an2.out" \
+                || fail "$rel refusal changed: $(cat "$WORK/an2.out")"
+        fi
+        continue
     fi
-    grep -q "AN-2" "$WORK/an2.out" || fail "$rel refusal is not AN-2"
+    "$ASTER" lower-t "stdlib-t/$rel" >/dev/null 2>&1 \
+        || fail "AN-2 pass-through lowering $rel"
 done
-pass "lowering 7 PASS + 7 AN-2 refusals registered"
+pass "lowering 7 PASS + 7 AN-2 pass-through registered"
 
 BATCH01="stdlib-t/AndroidX/AndroidX_常用常量定义.t
 stdlib-t/AndroidX/安卓_MD主题类型.t

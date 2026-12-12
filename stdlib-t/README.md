@@ -125,3 +125,20 @@ dex 须 jar/aar 形态，现仅登记 placeholder trap、不进 dex）、
 `extra_xml/` 1 个 xml（`@安卓资源.XML` 引用；资源管线已接：
 编译为二进制 AXML 入 `res/xml/` + resources.arsc，清单
 `@xml/...` 发射为 TYPE_REFERENCE，2026-12-12 安装失败轮）。
+
+## 第五段（AN-2/AN-9 透传登记）
+
+用户 2026-12-12 定：透传登记占位，先让文件进程序，真语义
+进 P7。`@嵌入式代码`（裸 73 处 + 带参 4 处）逐处登记
+`binding:embedded-code`（form/role/pair/refs/var-refs/
+context/marker/next/block-type/params/return），方法体与
+@code 叶子同纪律：placeholder external，
+`--placeholder-externals` 显式开关才 trap 返零、无开关
+fail-closed。`@全局基础类`（`Java/JVM_基本类型.t` 类
+`对象` 1 处）登记 `binding:global-base-class`，继承布局
+不改。16 个 AN 文件中 15 个进程序，程序级扩到 77 文件
+（`tools/check-p6-an.sh`）；`工具类/安卓_网络相关.t`
+被 AN 掩盖的 `等待` 非任务调用（TD-F-518）与
+`组件/安卓_图像类组件.t` 同为等待 blocker，未进程序，
+选项材料见 P6-LOG 第五段。`stdlib-t/` 现 79 文件：
+77 进程序、2 等等待语义。
