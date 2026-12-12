@@ -10740,6 +10740,13 @@ struct P7LeafGlue {
     std::vector<std::string> captureDescs;
     int writeBackIndex = -1;
     bool eventBody = false;
+    // Body is exactly one unconditional `throw ...;` statement:
+    // the generic self-test must not call it (registration only,
+    // like holder/synthetic/event leaves). P7e device round: the
+    // demo's intentional 计数盒.抛错 probe leaf was called by the
+    // self-test, returned -15, and polluted the score even though
+    // every actual value was correct.
+    bool throwsUnconditionally = false;
 };
 struct P7Peer {
     std::string tName, binaryName, superBinary, newSymbol;
@@ -12855,6 +12862,9 @@ static std::vector<P7Peer> p7DerivePeers(
             glue.captureDescs = leaf.captureDescs;
             glue.writeBackIndex = leaf.writeBackIndex;
             glue.eventBody = leaf.eventBody;
+            glue.throwsUnconditionally =
+                leaf.stmts.size() == 1 && leaf.stmts[0] &&
+                leaf.stmts[0]->kind == aster::TJStmtKind::Throw;
             peer.leafGlues.push_back(glue);
         }
         // P7d injected @code member methods/constructors/clinit:
@@ -15385,7 +15395,14 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
         // not have here, so they are registration-checked only.
         if (!peer.isHolder) {
             for (const P7LeafGlue& glue : peer.leafGlues) {
-                if (glue.kind == "code-member" || glue.synthetic)
+                // Unconditional-throw leaves are intentional
+                // probes (e.g. a paired try/catch demo's 抛错):
+                // calling one here fails the self-test with -15
+                // and pollutes the score (P7e device round, all
+                // actual values correct, score=-15). Registration
+                // only, same as holder/synthetic/event leaves.
+                if (glue.kind == "code-member" || glue.synthetic ||
+                    glue.throwsUnconditionally)
                     continue;
                 if (!instancePeer && !glue.isStatic) continue;
                 out += "    if (1 == 1) {\n";
@@ -16293,23 +16310,70 @@ fn p4_call_obj(env: ptr, obj: ptr, method: ptr, args: ptr) : ptr {
     if (p4_check(env) != 0) { let z: ptr = 0; return z; }
     return r;
 }
+// Capture the Activity as a GLOBAL ref (NewGlobalRef, offset
+// 168) plus the JavaVM (GetJavaVM, offset 1752). The jobject
+// handed to nativeOnActivityCreate is a local ref: it dies when
+// that native call returns. P7d showed its verdict synchronously
+// inside onCreate and worked; P7e shows from a main-looper
+// posted Runnable after onCreate returned, so the stale local
+// ref made TextView creation fail and the body stayed blank
+// (both carriers; the FAIL line reached test-log.txt but no
+// "greeting TextView installed" followed). Any deferred show
+// (posted Runnable, thread segment) needs the global ref, and
+// p4_show_text attaches the current thread through the VM
+// instead of trusting the creating thread's JNIEnv.
+fn p4_capture_activity(env: ptr, activity: ptr) : void {
+    let z: ptr = 0;
+    g_p4_env = env;
+    if (env == z || activity == z) { return; }
+    if (g_p4_vm == z) {
+        let get_vm: fn(ptr, ptr) : i32 = p4_fn(env, 1752);
+        let vm_slot: ptr = 0;
+        let r: i32 = get_vm(env, ptr(&vm_slot));
+        if (r == 0) { g_p4_vm = vm_slot; }
+        let bad_vm: i32 = p4_check(env);
+    }
+    let new_global: fn(ptr, ptr) : ptr = p4_fn(env, 168);
+    let global: ptr = new_global(env, activity);
+    if (global == z || p4_check(env) != 0) {
+        p4_show_log("p4 show: activity global ref FAILED, keeping local ref");
+        g_p4_activity = activity;
+        return;
+    }
+    if (g_p4_activity != z) {
+        let del_global: fn(ptr, ptr) : void = p4_fn(env, 176);
+        del_global(env, g_p4_activity);
+        let bad_del: i32 = p4_check(env);
+    }
+    g_p4_activity = global;
+    p4_show_log("p4 show: activity captured as global ref");
+}
 fn p4_show_text(text: ptr) : void {
     // The shown verdict text itself goes to test-log.txt, so a
     // device FAIL line (with actual values) is in the returned
-    // log, not only in a screenshot.
+    // log, not only in a screenshot. Show-path failures also go
+    // through p4_show_log (not logcat-only p4_log): the P7e
+    // blank-body round left no reason in the returned log.
     p4_show_log(text);
-    let env: ptr = g_p4_env;
-    let activity: ptr = g_p4_activity;
     let z: ptr = 0;
-    if (env == z) { p4_log("p4 show: no JNIEnv"); return; }
-    if (activity == z) { p4_log("p4 show: no Activity"); return; }
+    let env: ptr = g_p4_env;
+    if (g_p4_vm != z) {
+        let table: ptr = load_ptr(g_p4_vm);
+        let attach: fn(ptr, ptr, ptr) : i32 = load_ptr(table + 32);
+        let env_slot: ptr = 0;
+        let r: i32 = attach(g_p4_vm, ptr(&env_slot), z);
+        if (r == 0 && env_slot != z) { env = env_slot; }
+    }
+    let activity: ptr = g_p4_activity;
+    if (env == z) { p4_show_log("p4 show: no JNIEnv"); return; }
+    if (activity == z) { p4_show_log("p4 show: no Activity"); return; }
     let tv_class: ptr = p4_find_class(env, "android/widget/TextView");
-    if (tv_class == z) { p4_log("p4 show: TextView class not found"); return; }
+    if (tv_class == z) { p4_show_log("p4 show: TextView class not found"); return; }
     let tv_ctor: ptr = p4_method(env, tv_class, "<init>", "(Landroid/content/Context;)V");
-    if (tv_ctor == z) { p4_log("p4 show: TextView ctor not found"); return; }
+    if (tv_ctor == z) { p4_show_log("p4 show: TextView ctor not found"); return; }
     *(g_p4_args + 0) = activity;
     let tv: ptr = p4_new_object(env, tv_class, tv_ctor, g_p4_args);
-    if (tv == z) { p4_log("p4 show: TextView creation failed"); return; }
+    if (tv == z) { p4_show_log("p4 show: TextView creation failed"); return; }
     let set_text: ptr = p4_method(env, tv_class, "setText", "(Ljava/lang/CharSequence;)V");
     let new_string: fn(ptr, ptr) : ptr = p4_fn(env, 1336);
     let jtext: ptr = new_string(env, text);
@@ -16455,11 +16519,11 @@ fn p4_show_text(text: ptr) : void {
         p4_call_void(env, tv, set_lp, g_p4_args);
     }
     let set_content: ptr = p4_method(env, act_class, "setContentView", "(Landroid/view/View;)V");
-    if (set_content == z) { p4_log("p4 show: setContentView not found"); return; }
+    if (set_content == z) { p4_show_log("p4 show: setContentView not found"); return; }
     *(g_p4_args + 0) = tv;
     p4_call_void(env, activity, set_content, g_p4_args);
     g_p4_shown = 1;
-    p4_log("p4 show: greeting TextView installed");
+    p4_show_log("p4 show: greeting TextView installed");
 }
 )AST";
     }
@@ -16571,8 +16635,7 @@ fn p4_hal_init(target: ptr, carrier_name: ptr, env: ptr, activity: ptr, native_a
             bootstrap+=R"AST(
 fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     g_p4_vm = load_ptr(activity + 8);
-    g_p4_env = load_ptr(activity + 16);
-    g_p4_activity = load_ptr(activity + 24);
+    p4_capture_activity(load_ptr(activity + 16), load_ptr(activity + 24));
     let ok: i32 = p4_hal_init("android-native-aarch64", "native", g_p4_env, g_p4_activity, activity);
     p4_log("p4 ANativeActivity_onCreate （安卓原生窗口）");
 }
@@ -16594,8 +16657,7 @@ fn p4_native_destroy(activity: ptr) : void { p4_log("p4 onDestroy"); g_p4_shown 
 fn p4_native_low_memory(activity: ptr) : void { p4_log("p4 onLowMemory"); }
 fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     g_p4_vm = load_ptr(activity + 8);
-    g_p4_env = load_ptr(activity + 16);
-    g_p4_activity = load_ptr(activity + 24);
+    p4_capture_activity(load_ptr(activity + 16), load_ptr(activity + 24));
     let callbacks: ptr = load_ptr(activity + 0);
     let z: ptr = 0;
     if (callbacks != z) {
@@ -16623,12 +16685,12 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             // td_activity_init in ANativeActivity_onCreate; do not
             // init twice. On HAL failure the app event must not run.
             jniFn("nativeOnActivityCreate","env: ptr, clazz: ptr, activity: ptr","void",
-                  "    g_p4_env = env;\n    g_p4_activity = activity;\n"
+                  "    p4_capture_activity(env, activity);\n"
                   "    p4_log(\"p4 nativeOnActivityCreate\");\n"
                   "    if (g_p4_hal_ok != 0) { p4_on_create(); }\n");
         }else{
             jniFn("nativeOnActivityCreate","env: ptr, clazz: ptr, activity: ptr","void",
-                  "    g_p4_env = env;\n    g_p4_activity = activity;\n"
+                  "    p4_capture_activity(env, activity);\n"
                   "    let z: ptr = 0;\n"
                   "    let ok: i32 = p4_hal_init(\"android-activity-aarch64\", \"activity\", env, activity, z);\n"
                   "    p4_log(\"p4 nativeOnActivityCreate\");\n"
@@ -16659,7 +16721,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
               "    td_hal_on_frame_presented(frame_time);\n");
     }else{
         jniFn("nativeOnActivityCreate","env: ptr, clazz: ptr, activity: ptr","void",
-              "    g_p4_env = env;\n    g_p4_activity = activity;\n"
+              "    p4_capture_activity(env, activity);\n"
               "    p4_log(\"p4 nativeOnActivityCreate\");\n    p4_on_create();\n");
         jniFn("nativeOnStart","env: ptr, clazz: ptr, handle: i64","void",
               "    p4_log(\"p4 nativeOnStart\");\n");

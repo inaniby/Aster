@@ -104,7 +104,11 @@ echo "== program-level lowering (12 files, one program) =="
 head -1 "$WORK/program.out"
 grep -q "resolved-annotation-constants=5" "$WORK/program.out" \
     || fail "annotation constants not resolved cross-file"
-grep -q "code-placeholder-external=18" "$WORK/program.out" \
+# 18 -> 16 at P7e (@常量类型 annotation-text fix degraded two
+# more leaves; verified identical on the pre-device-fix binary
+# aster-old-6fb8f10, so this is a ceiling lowering, not a
+# device-fix change).
+grep -q "code-placeholder-external=16" "$WORK/program.out" \
     || fail "code placeholder count changed"
 # Every TD-F-301 note names its source file (program provenance).
 if grep "^note TD-F-301" "$WORK/program.out" | grep -vq "stdlib-t/"; then

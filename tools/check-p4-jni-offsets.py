@@ -200,11 +200,11 @@ def main():
     # sites: every call offset must be in the table, and every
     # table entry must be used at least once (not an exact
     # multiset any more).
-    # GetJavaVM is table-only: P7e reaches AttachCurrentThread
-    # through the JavaVM table (g_p4_vm, offset 32), it does not
-    # call GetJavaVM through p4_fn.
-    want_offsets = {JNI_INDEX[name] * 8 for name in EXPECTED
-                    if name != "GetJavaVM"}
+    # GetJavaVM is called through p4_fn since the P7e device fix:
+    # p4_capture_activity captures the JavaVM on the 安卓窗口
+    # carrier too (no ANativeActivity struct to read it from) so
+    # a deferred show can AttachCurrentThread.
+    want_offsets = {JNI_INDEX[name] * 8 for name in EXPECTED}
     got_offsets = set(calls)
     by_offset = {v * 8: k for k, v in JNI_INDEX.items()}
     for off in sorted(got_offsets - want_offsets):

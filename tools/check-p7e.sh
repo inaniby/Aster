@@ -22,7 +22,25 @@
 #      global-base) build naked + qemu (assertions inside).
 #   4. Old-fail: with ASTER_OLD set (pre-P7e binary) the demo
 #      build must FAIL (embedded placeholders unresolved).
-# Env: ASTER, ASTER_OLD, P7_DEMO_OUT.
+#   5. P7e device-fix regression (score=-15 + blank body):
+#      bootstrap dump must show the self-test does NOT call the
+#      unconditional-throw leaf 计数盒.抛错 (probe must not
+#      pollute the score; simulated score = sum*100+checks from
+#      the generated self-test, sum=1 from 混合加一 forwarded,
+#      checks = generated increments), and the show path must
+#      capture the Activity as a global ref (NewGlobalRef 168 +
+#      GetJavaVM 1752 + current-thread attach) because the demo
+#      verdict is shown from a main-looper posted Runnable after
+#      onCreate returns (the local ref is dead by then; P7d
+#      showed synchronously and worked). New .so must not carry
+#      the selftest-throw log string and must carry the global-
+#      ref capture log string. With ASTER_OLD_P7E set (pre-fix
+#      binary) its bootstrap must show the opposite (old-fail);
+#      with OLD_P7_EMBEDDED_ACTIVITY_APK / _NATIVE_APK set the
+#      archived device-failed packages must likewise show the
+#      old strings (old-fail) while the new packages pass.
+# Env: ASTER, ASTER_OLD, ASTER_OLD_P7E, P7_DEMO_OUT,
+#      OLD_P7_EMBEDDED_ACTIVITY_APK, OLD_P7_EMBEDDED_NATIVE_APK.
 set -eu
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 cd "$REPO"
@@ -130,6 +148,7 @@ for carrier in activity native; do
     else
         hal_target=android-native-aarch64
     fi
+    ASTER_P7_DUMP_BOOTSTRAP="$WORK/bootstrap-$carrier.ast" \
     "$ASTER" build-t-apk --carrier "$carrier" \
         --package com.example.p7embedded --label P7e嵌入演示 \
         --so-name p7embedded \
@@ -156,6 +175,55 @@ for carrier in activity native; do
     fi
 done
 pass "embedded demo dual-carrier build + verify"
+
+echo "== device-fix: selftest probe purity + global-ref show path =="
+python3 - "$WORK/bootstrap-activity.ast" \
+    "$WORK/bootstrap-native.ast" <<'PYEOF' || fail "device-fix bootstrap assertions"
+import re, sys
+for path in sys.argv[1:]:
+    text = open(path).read()
+    # (a) Score simulation from the generated self-test: the
+    # unconditional-throw probe leaf must not be called, every
+    # generated checks increment executes on success, and the
+    # only forwarded integer summed is 混合加一 on a fresh peer
+    # (计数 0 -> 1), so score = 1*100 + checks. The device
+    # failure was score=-15 (return -15 from the 抛错 leaf call,
+    # checks frozen at the previous peer's 3, sum=0).
+    assert "p7 selftest leaf 计数盒.抛错" not in text, path
+    checks = 0
+    selftest = ""
+    for m in re.finditer(
+            r"fn (p7_selftest_\d+)\(env: ptr\) : i32 \{(.*?)\n\}\n",
+            text, re.S):
+        selftest += m.group(2)
+        checks += m.group(2).count("checks = checks + 1")
+    # The leaf glue itself still resolves 抛错 for real calls;
+    # only the self-test must not call it.
+    assert '"抛错"' not in selftest, path
+    assert checks == 16, (path, checks)
+    assert text.count("sum = sum + got;") == 1, path
+    print(path, "simulated selftest score=%d (sum=1 checks=%d),"
+          " throw probe not called" % (100 + checks, checks))
+    # (b) Show path: Activity captured as global ref + JavaVM,
+    # current-thread attach in p4_show_text, show failures and
+    # the installed verdict logged to test-log (p4_show_log).
+    for needle in ("fn p4_capture_activity(env: ptr, activity: ptr)",
+                   "p4_fn(env, 168)", "p4_fn(env, 1752)",
+                   "p4_capture_activity(env, activity);",
+                   "p4 show: activity captured as global ref",
+                   'p4_show_log("p4 show: greeting TextView installed',
+                   'p4_show_log("p4 show: TextView creation failed")'):
+        assert needle in text, (path, needle)
+    # Only the logged global-ref-failure fallback may keep the
+    # local ref; the create entries must go through capture.
+    assert text.count("g_p4_activity = activity;") == 1, path
+    show = text[text.index("fn p4_show_text"):]
+    show = show[:show.index("\n}\n")]
+    assert "attach(g_p4_vm" in show, path
+    print(path, "global-ref capture + attach show path ok")
+print("device-fix bootstrap check ok")
+PYEOF
+pass "selftest probe purity (simulated score) + global-ref show path"
 
 echo "== independent DEX parse: Runnable/event/synthetic shape =="
 cat > "$WORK/dex-check.py" <<'PYEOF'
@@ -198,8 +266,12 @@ for path in sys.argv[1:]:
     data = z.read(so)
     for needle in (b"TD-P7E PASS score=", b"TD-P7E FAIL score=",
                    b"__aster_cn_t_event_register",
-                   b"__aster_cn_t_submit"):
+                   b"__aster_cn_t_submit",
+                   b"p4 show: activity captured as global ref",
+                   "p7 leaf 计数盒.抛错".encode()):
         assert needle in data, (path, needle)
+    # Device-fix: self-test must not call the throw probe.
+    assert "p7 selftest leaf 计数盒.抛错".encode() not in data, path
     classes = {}
     order = []
     class_size, class_off = u32(d, 96), u32(d, 100)
@@ -301,6 +373,49 @@ if [ -n "${ASTER_OLD:-}" ]; then
         fail "demo unexpectedly builds on pre-P7e binary"
     fi
     pass "demo old-fail on pre-P7e binary"
+fi
+
+if [ -n "${ASTER_OLD_P7E:-}" ]; then
+    echo "== old-fail: pre-fix binary bootstrap pollutes + local ref =="
+    ASTER_P7_DUMP_BOOTSTRAP="$WORK/bootstrap-old-p7e.ast" \
+    "$ASTER_OLD_P7E" build-t-apk --carrier activity \
+        --package com.example.p7embedded --label P7e嵌入演示 \
+        --so-name p7embedded \
+        examples/p7-embedded-demo/main.t \
+        -o "$WORK/old-p7e-demo.apk" >"$WORK/old-p7e-demo.log" 2>&1 \
+        || { cat "$WORK/old-p7e-demo.log" >&2; fail "pre-fix demo build"; }
+    python3 - "$WORK/bootstrap-old-p7e.ast" <<'PYEOF' || fail "pre-fix bootstrap old-fail assertions"
+import sys
+text = open(sys.argv[1]).read()
+# Old behaviour that failed on device: self-test calls the
+# intentional throw leaf (score=-15) and the Activity is kept
+# as a bare local ref with no global-ref capture.
+assert "p7 selftest leaf 计数盒.抛错" in text
+assert "return -15;" in text
+assert "p4_capture_activity" not in text
+assert "g_p4_activity = activity;" in text
+print("pre-fix bootstrap: throw probe called + local ref (old-fail)")
+PYEOF
+    pass "pre-fix binary old-fail (probe pollution + local ref)"
+fi
+
+if [ -n "${OLD_P7_EMBEDDED_ACTIVITY_APK:-}" ] || \
+   [ -n "${OLD_P7_EMBEDDED_NATIVE_APK:-}" ]; then
+    echo "== old-fail: archived device-failed packages =="
+    python3 - "$OLD_P7_EMBEDDED_ACTIVITY_APK" \
+        "$OLD_P7_EMBEDDED_NATIVE_APK" <<'PYEOF' || fail "archived old package assertions"
+import sys, zipfile
+for path in sys.argv[1:]:
+    if not path:
+        continue
+    z = zipfile.ZipFile(path)
+    so = [n for n in z.namelist() if n.endswith(".so")][0]
+    data = z.read(so)
+    assert "p7 selftest leaf 计数盒.抛错".encode() in data, path
+    assert b"p4 show: activity captured as global ref" not in data, path
+    print(path, "old package: selftest throw + no global ref (old-fail)")
+PYEOF
+    pass "archived device-failed packages old-fail"
 fi
 
 echo "check-p7e: all PASS"
