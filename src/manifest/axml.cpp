@@ -41,6 +41,10 @@ const std::map<std::string, uint32_t>& androidAttrIds() {
         {"backupAgent", 0x0101027f},
         {"banner", 0x010103f2},
         {"canDisplayOnRemoteDevices", 0x01010650},
+        // Accessibility-service config (res/xml) attributes;
+        // ids from android.R.attr (javap android.jar, 2026-12-12).
+        {"canPerformGestures", 0x0101050d},
+        {"canRetrieveWindowContent", 0x01010385},
         {"category", 0x010103e8},
         {"clearTaskOnLaunch", 0x01010015},
         {"compatibleWidthLimitDp", 0x01010365},
@@ -182,6 +186,7 @@ const std::set<std::string>& boolAttrs() {
         "stopWithTask", "supportsRtl", "syncable", "testOnly", "turnScreenOn",
         "useEmbeddedDex", "usesCleartextTraffic", "visibleToInstantApps",
         "vmSafeMode", "xlargeScreens", "enableOnBackInvokedCallback",
+        "canPerformGestures", "canRetrieveWindowContent",
     };
     return s;
 }
@@ -283,11 +288,129 @@ bool parseInt64(const std::string& s, int base, int64_t& out) {
     }
 }
 
+// Framework style ids (android.R.style public constants, javap
+// android.jar 2026-12-12) for the themes the stdlib names. A
+// framework reference outside this table is an error, not a
+// string: add the id here deliberately.
+const std::map<std::string, uint32_t>& frameworkStyleIds() {
+    static const std::map<std::string, uint32_t> table = {
+        {"Theme.Holo", 0x0103006b},
+        {"Theme.Holo.Light", 0x0103006e},
+        {"Theme.Holo.Light.DarkActionBar", 0x01030119},
+        {"Theme.Holo.Light.NoActionBar", 0x010300f0},
+        {"Theme.Holo.NoActionBar", 0x0103006c},
+        {"Theme.Material", 0x01030224},
+        {"Theme.Material.Light", 0x01030237},
+        {"Theme.Material.Light.DarkActionBar", 0x01030238},
+        {"Theme.Material.Light.NoActionBar", 0x01030241},
+        {"Theme.Material.NoActionBar", 0x0103022e},
+    };
+    return table;
+}
+
+bool isRefNameChar(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_' || c == '.';
+}
+
+// Resolve a symbolic resource reference to a typed reference, or
+// return false when the value is not reference-shaped. Shapes:
+//   @type/name  @android:type/name  @pkg:type/name
+//   ?attr/name  ?android:attr/name  ?name
+// A reference-shaped value that cannot be resolved throws: in
+// binary AXML a reference must be TYPE_REFERENCE (0x01) /
+// TYPE_ATTRIBUTE (0x02); emitting it TYPE_STRING makes the
+// installer reject the package (meta-data android:resource) or
+// silently ignore the attribute (icon/theme). This was the P4
+// known deviation that failed P6 demo4 installation on device.
+bool resolveSymbolicRef(const std::string& full, const std::string& value,
+                        const std::map<std::string, uint32_t>& resourceIds,
+                        TypedValue& tv) {
+    if (value.size() < 3 || (value[0] != '@' && value[0] != '?'))
+        return false;
+    std::string rest = value.substr(1);
+    if (rest.rfind("0x", 0) == 0) return false;  // numeric, handled above
+    std::string pkg, type, name;
+    size_t colon = rest.find(':');
+    size_t slash = rest.find('/');
+    if (slash != std::string::npos) {
+        if (colon != std::string::npos && colon < slash) {
+            pkg = rest.substr(0, colon);
+            type = rest.substr(colon + 1, slash - colon - 1);
+        } else {
+            type = rest.substr(0, slash);
+        }
+        name = rest.substr(slash + 1);
+    } else if (value[0] == '?') {
+        type = "attr";
+        name = rest;
+    } else {
+        return false;  // "@something" with no type is not a reference
+    }
+    if (type.empty() || name.empty()) return false;
+    for (char c : type)
+        if (!isRefNameChar(c)) return false;
+    for (char c : name)
+        if (!isRefNameChar(c)) return false;
+    auto unresolved = [&]() {
+        throw Error(
+            "manifest: unresolved symbolic resource reference '" + value +
+            "' for attribute " + full +
+            " (no declared resource " + type + "/" + name +
+            "; declare it via @安卓资源/@附加资源 so it is packaged "
+            "with an id, or use a numeric @0x........ reference; "
+            "refusing to emit it string-typed, which the installer "
+            "rejects)");
+    };
+    if (value[0] == '?') {
+        // Theme attribute reference: id is the framework attr id.
+        if (!pkg.empty() && pkg != "android") unresolved();
+        auto it = androidAttrIds().find(name);
+        if (type != "attr" || it == androidAttrIds().end()) unresolved();
+        tv.type = 0x02;  // TYPE_ATTRIBUTE
+        tv.data = it->second;
+        return true;
+    }
+    if (pkg == "android") {
+        if (type == "style") {
+            auto it = frameworkStyleIds().find(name);
+            if (it != frameworkStyleIds().end()) {
+                tv.type = 0x01;  // TYPE_REFERENCE
+                tv.data = it->second;
+                return true;
+            }
+        }
+        unresolved();
+    }
+    if (!pkg.empty()) unresolved();  // other packages' resources: no ids here
+    auto it = resourceIds.find(type + "/" + name);
+    if (it != resourceIds.end()) {
+        tv.type = 0x01;
+        tv.data = it->second;
+        return true;
+    }
+    // Packaging built-ins (packaging.cpp ARSC table: drawable is
+    // type 1, string type 2, first entry each).
+    if (type == "drawable" && name == "ic_launcher") {
+        tv.type = 0x01;
+        tv.data = 0x7f010000u;
+        return true;
+    }
+    if (type == "string" && name == "app_name") {
+        tv.type = 0x01;
+        tv.data = 0x7f020000u;
+        return true;
+    }
+    unresolved();
+    return true;  // unreachable; unresolved() throws
+}
+
 // Type one attribute value. `local` is the attribute name without a
 // namespace prefix; `full` is as written, for diagnostics. The raw
 // text is always kept in the string pool by the caller.
 TypedValue typeValue(const std::string& full, const std::string& local,
-                     const std::string& value, uint32_t rawIndex) {
+                     const std::string& value, uint32_t rawIndex,
+                     const std::map<std::string, uint32_t>& resourceIds) {
     TypedValue tv;
     tv.data = rawIndex;
     // Numeric resource / attribute references (the form a binary
@@ -303,6 +426,7 @@ TypedValue typeValue(const std::string& full, const std::string& local,
         throw Error("manifest: malformed resource reference '" + value +
                     "' for attribute " + full);
     }
+    if (resolveSymbolicRef(full, value, resourceIds, tv)) return tv;
     if (boolAttrs().count(local) &&
         (value == "true" || value == "false")) {
         tv.type = 0x12;  // TYPE_INT_BOOLEAN
@@ -386,10 +510,9 @@ TypedValue typeValue(const std::string& full, const std::string& local,
         }
         // Not a colour: fall through to string (e.g. a fragment id).
     }
-    // Everything else stays a string, including symbolic resource
-    // references ("@mipmap/ic_launcher", "@android:style/..."):
-    // resolving those to ids is the resource linker's job, and the
-    // raw text is preserved verbatim here.
+    // Everything else stays a string. Symbolic resource references
+    // never reach here: resolveSymbolicRef above either types them
+    // as references or throws.
     return tv;
 }
 
@@ -484,6 +607,7 @@ void writePoolLength(Writer& w, size_t len) {
 
 struct Encoder {
     StringPool pool;
+    std::map<std::string, uint32_t> resourceIds;
     std::map<std::string, std::string> prefixToUri;
     std::vector<std::string> androidAttrNames;  // pool order = map order
     std::set<std::string> namespacesUsed;       // uris needing decls
@@ -549,8 +673,28 @@ struct Encoder {
             a.ns = uri.empty() ? 0xFFFFFFFFu : pool.index.at(uri);
             a.name = pool.index.at(local);
             a.raw = pool.index.at(kv.second);
-            a.typed = typeValue(kv.first, local, kv.second, a.raw);
+            a.typed = typeValue(kv.first, local, kv.second, a.raw,
+                                resourceIds);
             attrs.push_back(a);
+        }
+        // AndroidManifest spec: <meta-data> requires android:value
+        // or android:resource; the installer rejects the package
+        // otherwise (INSTALL_PARSE_FAILED_MANIFEST_MALFORMED).
+        // android:resource must additionally be reference-typed,
+        // which resolveSymbolicRef/typeValue already enforce.
+        if (node.name == "meta-data") {
+            bool hasValue = false, hasResource = false;
+            std::string metaName;
+            for (const auto& kv : node.attributes) {
+                if (kv.first == "android:value") hasValue = true;
+                if (kv.first == "android:resource") hasResource = true;
+                if (kv.first == "android:name") metaName = kv.second;
+            }
+            if (!hasValue && !hasResource)
+                throw Error("manifest: <meta-data android:name=\"" +
+                            metaName +
+                            "\"> requires an android:value or "
+                            "android:resource attribute");
         }
         // ResXMLTree_node + ResXMLTree_attrExt + attributes.
         w.u16(0x0102);  // RES_XML_START_ELEMENT_TYPE
@@ -609,8 +753,11 @@ std::string prefixForUri(const std::string& uri) {
 
 }  // namespace
 
-std::vector<uint8_t> encode(const Node& root) {
+std::vector<uint8_t> encode(
+    const Node& root,
+    const std::map<std::string, uint32_t>& resourceIds) {
     Encoder enc;
+    enc.resourceIds = resourceIds;
     enc.prefixToUri = {{"android", kAndroidNs},
                        {"tools", kToolsNs},
                        {"app", kResAutoNs}};

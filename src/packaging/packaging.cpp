@@ -3124,6 +3124,18 @@ int buildApk(const std::string& out, const std::string& pkg, const std::string& 
                         (s.first == "app_name" ? "string/" : "drawable/") + s.first + " resource");
         ARSC::Entry e; e.type="string"; e.name=s.first; e.value=s.second; table.add(e);
     }
+    for (const auto& r : extras.resources) {
+        ARSC::Entry e; e.type=r.type; e.name=r.name; e.value=r.path;
+        e.isFile=true;
+        table.add(e);
+        uint32_t id = table.resId(r.type, r.name);
+        if (r.expectedId != 0 && id != r.expectedId)
+            throw Error("build-apk: resource " + r.type + "/" + r.name +
+                        " id drift: manifest references " +
+                        std::to_string(r.expectedId) +
+                        " but resources.arsc assigns " +
+                        std::to_string(id));
+    }
     const uint32_t iconResId  = table.resId("drawable", iconName);    // 0x7f010000
     const uint32_t labelResId = table.resId("string",   "app_name");  // 0x7f020000
     // A project-supplied icon replaces the built-in one byte for byte: the
@@ -3219,6 +3231,7 @@ int buildApk(const std::string& out, const std::string& pkg, const std::string& 
     append("AndroidManifest.xml", manifest, 4);
     append(iconPath, icon, 0);
     append("resources.arsc", arsc, 4);
+    for (const auto& r : extras.resources) append(r.path, r.bytes, 4);
     std::string soname = "lib/" + abi + "/lib" + libname + ".so";
     append(soname, soPacked, pageSize);
     // P4: DEX files after the .so, STORED + 4-byte aligned like the
@@ -3235,6 +3248,7 @@ int buildApk(const std::string& out, const std::string& pkg, const std::string& 
     auto addMF=[&](const std::string& n, const std::vector<uint8_t>& d){ SHA256 s; s.upd(d.data(), d.size()); std::vector<uint8_t> h=s.fin(); mf += "Name: "+n+"\r\nSHA-256-Digest: "+b64(h)+"\r\n\r\n"; };
     addMF("AndroidManifest.xml", manifest); addMF(iconPath, icon);
     addMF("resources.arsc", arsc); addMF(soname, soPacked);
+    for (const auto& r : extras.resources) addMF(r.path, r.bytes);
     for (size_t i = 0; i < dexNames.size(); ++i)
         addMF(dexNames[i], extras.dexFiles[i]);
     std::vector<uint8_t> mfBytes(mf.begin(), mf.end());

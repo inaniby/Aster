@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -57,6 +58,17 @@ struct Decl {
     std::vector<Node> components;
     std::vector<Node> queries;
     bool aarMerged = false;
+    // Declared app resources, "type/name" -> assigned resource id
+    // (0x7fTTNNNN). Symbolic references in fragments/attributes
+    // (@xml/accessibility_config, @style/WindowTheme, ...) resolve
+    // through this table at AXML encode time and are emitted as
+    // TYPE_REFERENCE; an unresolved symbolic reference is a build
+    // error, never a string-typed attribute (the installer rejects
+    // e.g. <meta-data android:resource="@xml/..."> string-typed:
+    // INSTALL_PARSE_FAILED_MANIFEST_MALFORMED, P6 demo4 device).
+    // The driver assigns ids and packages the resource files;
+    // packaging asserts the ids match its resources.arsc table.
+    std::map<std::string, uint32_t> resourceIds;
 };
 
 // One P3 lowering record, copied by the driver.

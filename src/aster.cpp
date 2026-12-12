@@ -80,6 +80,8 @@ std::string sha256Hex(const std::vector<uint8_t>& v);
 #include "binding/binding.h"  // P4: binding table / dependencies
 #include "binding/d8_convert.h"  // P4: D8 subset conversion
 #include "manifest/manifest.h"  // P4: manifest merge + AXML
+#include "manifest/axml.h"  // resource XML -> binary AXML
+#include "manifest/xml.h"   // text XML parse for resources
 #include "verify/apk_dex_verify.h"  // P4: independent APK/DEX verifier
 
 using namespace aster;
@@ -10632,13 +10634,16 @@ static int runBuildTApk(int argc,char**argv){
             std::cerr<<"aster build-t-apk: placeholder trap "<<t<<"\n";
     }
 
-    // Split P3 records by consumer. Resource/other records are reported,
-    // never silently dropped (resource pipeline is P6).
+    // Split P3 records by consumer. Resource records are packaged
+    // (below); other records are reported, never silently dropped.
     std::vector<aster::binding::Record> bindingRecords;
     std::vector<aster::manifest::Record> manifestRecords;
+    std::vector<aster::manifest::Record> resourceRecords;
     for(const auto& r:result.bindings){
         if(r.kind.rfind("manifest:",0)==0)
             manifestRecords.push_back({r.kind,r.owner,r.name,r.value,r.line,r.column});
+        else if(r.kind.rfind("resource:",0)==0)
+            resourceRecords.push_back({r.kind,r.owner,r.name,r.value,r.line,r.column});
         else if(r.kind.rfind("binding:",0)==0||r.kind=="interface-relation"||
                 r.kind.rfind("interface-passthrough:",0)==0)
             bindingRecords.push_back({r.kind,r.owner,r.name,r.value,r.line,r.column});
@@ -10795,6 +10800,88 @@ static int runBuildTApk(int argc,char**argv){
     decl.minSdk=minSdk;decl.targetSdk=targetSdk;
     decl.carrierKind=carrierKind;decl.hasCode=true;decl.debuggable=debuggable;
     aster::manifest::consumeRecords(decl,manifestRecords);
+    // Declared app resources (@安卓资源.XML etc.): compile and
+    // package them for real -- assign ids (packaging table rule:
+    // drawable=1, string=2 built-ins, then resource types in
+    // first-appearance order from 3), register the ids on the
+    // manifest declaration so symbolic references (@xml/...) emit
+    // as TYPE_REFERENCE, and hand the bytes to the packager for
+    // resources.arsc + res/ entries. Before this, the reference
+    // was emitted string-typed and the file was not packaged at
+    // all: the installer rejected P6 demo4 on device
+    // (INSTALL_PARSE_FAILED_MANIFEST_MALFORMED, meta-data
+    // android:resource). Unsupported resource kinds fail closed.
+    std::vector<ApkExtras::Resource> apkResources;
+    {
+        std::vector<std::string> resTypes;
+        std::map<std::string,uint32_t> resCount;
+        for(const auto& rec:resourceRecords){
+            std::string where=rec.kind+" from "+rec.owner;
+            if(rec.line)where+=" (line "+std::to_string(rec.line)+")";
+            std::string type;
+            if(rec.kind=="resource:安卓资源.XML")type="xml";
+            else throw Error("build-t-apk: "+where+": resource kind "+
+                             rec.kind+" is not packaged yet (only "+
+                             "@安卓资源.XML); refusing to drop it silently");
+            // Value is the declared path, e.g.
+            // ../extra_xml/accessibility_config.xml (relative to
+            // the library root in the upstream layout). Resolve
+            // against each input file's directory and its parents.
+            std::string declared=rec.value;
+            std::string found;
+            {
+                std::vector<std::string> candidates;
+                candidates.push_back(declared);
+                for(const auto& f:files){
+                    std::string dir=dirNameOf(f);
+                    for(int up=0;up<4;++up){
+                        candidates.push_back(dir.empty()?declared:
+                                             dir+"/"+declared);
+                        std::string parent=dirNameOf(dir);
+                        if(parent==dir)break;
+                        dir=parent;
+                    }
+                }
+                for(const auto& c:candidates)
+                    if(fileExists(c)){found=c;break;}
+            }
+            if(found.empty())
+                throw Error("build-t-apk: "+where+": resource file '"+
+                            declared+"' not found (searched relative "+
+                            "to the input files and their parents)");
+            std::string base=found.substr(found.find_last_of('/')+1);
+            std::string name=base;
+            size_t dot=name.find_last_of('.');
+            if(dot!=std::string::npos)name=name.substr(0,dot);
+            if(name.empty())
+                throw Error("build-t-apk: "+where+": cannot derive "+
+                            "resource name from '"+declared+"'");
+            std::string key=type+"/"+name;
+            if(decl.resourceIds.count(key))
+                throw Error("build-t-apk: "+where+": duplicate "+
+                            "resource "+key);
+            if(std::find(resTypes.begin(),resTypes.end(),type)==
+               resTypes.end())
+                resTypes.push_back(type);
+            uint32_t typeId=3;
+            for(size_t i=0;i<resTypes.size();++i)
+                if(resTypes[i]==type)typeId=3+(uint32_t)i;
+            uint32_t id=(0x7fu<<24)|(typeId<<16)|resCount[type]++;
+            decl.resourceIds[key]=id;
+            std::vector<uint8_t> raw=p4ReadBytes(found);
+            std::string text(raw.begin(),raw.end());
+            aster::manifest::Node node=
+                aster::manifest::xml::parse(text,found);
+            ApkExtras::Resource res;
+            res.type=type;res.name=name;
+            res.path="res/"+type+"/"+name+".xml";
+            res.bytes=aster::manifest::axml::encode(node);
+            res.expectedId=id;
+            apkResources.push_back(std::move(res));
+            std::cerr<<"aster build-t-apk: resource "<<key<<" <- "
+                     <<found<<" (id 0x"<<std::hex<<id<<std::dec<<")\n";
+        }
+    }
     std::vector<aster::manifest::AarManifest> aarManifests;
     for(const auto& archive:archives)
         if(archive.packaged&&!archive.manifestBytes.empty())
@@ -11493,6 +11580,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     ApkExtras extras;
     extras.dexFiles=dexBytes;
     extras.manifestOverride=manifestBytes;
+    extras.resources=apkResources;
     SigningKey key=debugKeyFor(projectKeyDir(""),2048);
     int rc=buildApk(output,packageName,soName,"arm64-v8a",soBytes,minSdk,targetSdk,
                     label,versionCode,versionName,{},key,true,false,debuggable,

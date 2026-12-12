@@ -272,15 +272,45 @@ for carrier in activity native; do
         || { cat "$WORK/apk-$carrier.log" >&2; fail "demo4 $carrier build"; }
     grep -q "placeholder trap extra-java" "$WORK/apk-$carrier.log" \
         || fail "demo4 $carrier extra-java placeholder not registered"
+    # @安卓资源.XML must be packaged for real: symbolic
+    # @xml/accessibility_config resolves to a TYPE_REFERENCE id
+    # and res/xml/accessibility_config.xml is in the APK (the
+    # string-typed form was rejected by the device installer).
+    grep -q "resource xml/accessibility_config" "$WORK/apk-$carrier.log" \
+        || fail "demo4 $carrier accessibility resource not packaged"
+    unzip -l "$WORK/p6-demo4-$carrier.apk" | grep -q "res/xml/accessibility_config.xml" \
+        || fail "demo4 $carrier res/xml entry missing"
     "$ASTER" verify-t-apk --hal-target "$hal_target" \
         --hal-manifest "targets/$hal_target.mk" \
         "$WORK/p6-demo4-$carrier.apk" >"$WORK/verify-$carrier.out" \
         || { cat "$WORK/verify-$carrier.out" >&2; fail "demo4 $carrier verify"; }
     grep -qi "PASS" "$WORK/verify-$carrier.out" \
         || fail "demo4 $carrier verify no PASS"
+    grep -q "PASS axml\[AndroidManifest.xml\] meta-data value/resource" \
+        "$WORK/verify-$carrier.out" \
+        || fail "demo4 $carrier meta-data check missing"
+    grep -q "PASS axml resource references resolve" \
+        "$WORK/verify-$carrier.out" \
+        || fail "demo4 $carrier resource resolve check missing"
     echo "p6-demo4-$carrier.apk $(sha256sum "$WORK/p6-demo4-$carrier.apk" | cut -d' ' -f1) $(wc -c < "$WORK/p6-demo4-$carrier.apk") bytes"
 done
 pass "demo4 dual-carrier APKs build + verify-t-apk PASS"
+
+# Old-fail leg: the pre-fix demo4 APK (string-typed
+# android:resource, resource file absent) must FAIL the new
+# verifier checks by name.
+if [ -n "${OLD_DEMO4_APK:-}" ]; then
+    if "$ASTER" verify-t-apk "$OLD_DEMO4_APK" >"$WORK/verify-old.out" 2>&1; then
+        fail "old demo4 APK unexpectedly passes verifier"
+    fi
+    grep -q "FAIL axml\[AndroidManifest.xml\] meta-data value/resource" \
+        "$WORK/verify-old.out" \
+        || fail "old demo4 meta-data failure not named"
+    grep -q "FAIL axml\[AndroidManifest.xml\] symbolic references typed" \
+        "$WORK/verify-old.out" \
+        || fail "old demo4 symbolic failure not named"
+    pass "old demo4 APK fails meta-data/symbolic checks (old-fail)"
+fi
 
 echo "== 79-file parse total =="
 if [ -d "$LIB" ]; then

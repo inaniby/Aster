@@ -122,4 +122,6 @@ PASS 进 62 文件程序；4 文件裸 `@嵌入式代码`（AN-2）未进
 21 个 aar/jar（AndroidX 文件 `@外部依赖库` 引用）、
 `extra_java/` 16 个 .java（`@外部Java文件` 引用；按 S4-M-5
 dex 须 jar/aar 形态，现仅登记 placeholder trap、不进 dex）、
-`extra_xml/` 1 个 xml（`@安卓资源.XML` 引用，资源管线未接）。
+`extra_xml/` 1 个 xml（`@安卓资源.XML` 引用；资源管线已接：
+编译为二进制 AXML 入 `res/xml/` + resources.arsc，清单
+`@xml/...` 发射为 TYPE_REFERENCE，2026-12-12 安装失败轮）。

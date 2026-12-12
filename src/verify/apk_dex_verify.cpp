@@ -1558,6 +1558,9 @@ struct ManifestInfo {
     bool hasCodeSeen = false;
     std::string libName;
     bool nativeActivity = false;
+    // TYPE_REFERENCE (0x01) attribute values, for the
+    // resources.arsc resolution check in verifyApk.
+    std::vector<uint32_t> referenceIds;
 };
 
 std::string axmlStringPoolDecode(const Bytes& b, size_t poolOff,
@@ -1629,6 +1632,30 @@ ManifestInfo verifyAxml(Checker& ck, const std::vector<uint8_t>& bytes) {
     std::vector<Elem> stack;
     size_t pos = 8;
     int namespaces = 0;
+    // Manifest-spec checks (derived from the AndroidManifest
+    // documentation, not from the emitter): <meta-data> requires
+    // android:value or android:resource, android:resource must be
+    // TYPE_REFERENCE, and a symbolic reference (@xml/foo,
+    // @android:style/Bar, ?attr/baz) must never be TYPE_STRING.
+    // P6 demo4 shipped the last form and the installer rejected
+    // it (INSTALL_PARSE_FAILED_MANIFEST_MALFORMED) while every
+    // host check passed.
+    int metaDataCount = 0;
+    std::string metaDataErr, symbolicErr;
+    auto symbolicRef = [](const std::string& v) {
+        if (v.size() < 3 || (v[0] != '@' && v[0] != '?')) return false;
+        if (v.compare(1, 2, "0x") == 0) return false;
+        size_t slash = v.find('/');
+        if (slash == std::string::npos) return v[0] == '?';
+        for (size_t i = 1; i < v.size(); ++i) {
+            char c = v[i];
+            bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                      (c >= '0' && c <= '9') || c == '_' || c == '.' ||
+                      c == ':' || c == '/';
+            if (!ok) return false;
+        }
+        return slash > 1 && slash + 1 < v.size();
+    };
     while (pos + 8 <= b.n) {
         uint16_t type = b.u16(pos);
         uint16_t headerSize = b.u16(pos + 2);
@@ -1677,6 +1704,7 @@ ManifestInfo verifyAxml(Checker& ck, const std::vector<uint8_t>& bytes) {
                 uint16_t attrCount = b.u16(pos + 28);
                 std::map<std::string, std::string> attrs;
                 std::map<std::string, bool> boolAttrs;
+                std::map<std::string, uint8_t> attrTypes;
                 for (uint16_t i = 0; i < attrCount; i++) {
                     size_t ap = pos + 16 + attrStart + size_t(i) * attrSize;
                     if (attrSize < 20 || !b.ok(ap, 20)) {
@@ -1697,6 +1725,8 @@ ManifestInfo verifyAxml(Checker& ck, const std::vector<uint8_t>& bytes) {
                             {0x01010003, "name"}, {0x01010006, "permission"},
                             {0x0101000c, "hasCode"}, {0x0101000f, "debuggable"},
                             {0x01010010, "exported"}, {0x01010024, "value"},
+                            {0x01010025, "resource"},
+                            {0x01010000, "theme"}, {0x01010002, "icon"},
                             {0x0101021b, "versionCode"},
                             {0x0101021c, "versionName"},
                             {0x0101020c, "minSdkVersion"},
@@ -1717,6 +1747,32 @@ ManifestInfo verifyAxml(Checker& ck, const std::vector<uint8_t>& bytes) {
                     else if (dataType == 0x01)  // TYPE_REFERENCE
                         value = "@" + hex32(data);
                     attrs[attrName] = value;
+                    attrTypes[attrName] = dataType;
+                    if (dataType == 0x01) mi.referenceIds.push_back(data);
+                    if (dataType == 0x03 && symbolicRef(value) &&
+                        symbolicErr.empty())
+                        symbolicErr = "<" + tag + " " + attrName + "=\"" +
+                                      value +
+                                      "\"> is string-typed (0x03); a "
+                                      "symbolic reference must be "
+                                      "TYPE_REFERENCE (0x01)";
+                }
+                if (tag == "meta-data") {
+                    ++metaDataCount;
+                    bool hasValue = attrTypes.count("value") != 0;
+                    bool hasResource = attrTypes.count("resource") != 0;
+                    if (!hasValue && !hasResource && metaDataErr.empty())
+                        metaDataErr = "<meta-data android:name=\"" +
+                                      attrs["name"] +
+                                      "\"> has neither android:value "
+                                      "nor android:resource";
+                    if (hasResource && attrTypes["resource"] != 0x01 &&
+                        metaDataErr.empty())
+                        metaDataErr = "<meta-data android:name=\"" +
+                                      attrs["name"] +
+                                      "\"> android:resource is typed " +
+                                      hex32(attrTypes["resource"]) +
+                                      ", not TYPE_REFERENCE (0x01)";
                 }
                 Elem elem;
                 elem.tag = tag;
@@ -1809,6 +1865,16 @@ ManifestInfo verifyAxml(Checker& ck, const std::vector<uint8_t>& bytes) {
                                " namespace chunk(s), element tree balanced"
                          : structureErr);
     mi.parsed = structureOk;
+    ck.check(name + " meta-data value/resource", metaDataErr.empty(),
+             metaDataErr.empty()
+                 ? num(metaDataCount) +
+                       " meta-data element(s), each with android:value "
+                       "or reference-typed android:resource"
+                 : metaDataErr);
+    ck.check(name + " symbolic references typed", symbolicErr.empty(),
+             symbolicErr.empty()
+                 ? "no string-typed symbolic resource references"
+                 : symbolicErr);
     ck.check(name + " package", !mi.packageName.empty(),
              mi.packageName.empty() ? "manifest package attribute missing"
                                     : mi.packageName);
@@ -3265,6 +3331,88 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
                 : entry);
 }
 
+// resources.arsc (ResTable) parse, from the Android resource
+// format: header, global string pool, then package chunks holding
+// typeSpec/type chunks. Returns id -> string value (file path or
+// inline string) for simple (non-complex) TYPE_STRING entries;
+// other entry kinds map to "" (present, value not a path).
+std::map<uint32_t, std::string> parseArsc(
+    const std::vector<uint8_t>& bytes, std::string& err) {
+    std::map<uint32_t, std::string> out;
+    Bytes b{bytes.data(), bytes.size()};
+    if (b.n < 12 || b.u16(0) != 0x0002) {  // RES_TABLE_TYPE
+        err = "not a resource table (type != 0x0002)";
+        return out;
+    }
+    size_t pos = b.u16(2);  // headerSize
+    size_t globalPool = SIZE_MAX;
+    while (pos + 8 <= b.n) {
+        uint16_t type = b.u16(pos);
+        uint32_t chunkSize = b.u32(pos + 4);
+        if (chunkSize < 8 || pos + chunkSize > b.n) {
+            err = "chunk at " + num(pos) + " has invalid size";
+            return out;
+        }
+        if (type == 0x0001) {  // RES_STRING_POOL_TYPE (global)
+            if (globalPool == SIZE_MAX) globalPool = pos;
+        } else if (type == 0x0200) {  // RES_TABLE_PACKAGE_TYPE
+            if (chunkSize < 288) {
+                err = "package chunk too small";
+                return out;
+            }
+            uint32_t pkgId = b.u32(pos + 8);
+            // ResTable_package: header(8) id(4) name(256)
+            // typeStrings(4) lastPublicType(4) keyStrings(4) ...
+            uint32_t keyStrings = b.u32(pos + 276);
+            size_t sub = pos + keyStrings;
+            if (sub + 8 > pos + chunkSize) {
+                err = "key string pool outside package chunk";
+                return out;
+            }
+            sub += b.u32(sub + 4);  // skip key pool
+            while (sub + 8 <= pos + chunkSize) {
+                uint16_t st = b.u16(sub);
+                uint16_t sh = b.u16(sub + 2);
+                uint32_t ss = b.u32(sub + 4);
+                if (ss < 8 || sub + ss > pos + chunkSize) {
+                    err = "package subchunk at " + num(sub) +
+                          " has invalid size";
+                    return out;
+                }
+                if (st == 0x0201) {  // RES_TABLE_TYPE_TYPE
+                    uint8_t typeId = b.u8(sub + 8);
+                    uint32_t entryCount = b.u32(sub + 12);
+                    uint32_t entriesStart = b.u32(sub + 16);
+                    for (uint32_t i = 0; i < entryCount; ++i) {
+                        size_t offPos = sub + sh + size_t(i) * 4;
+                        if (!b.ok(offPos, 4)) break;
+                        uint32_t off = b.u32(offPos);
+                        if (off == 0xFFFFFFFFu) continue;  // absent
+                        size_t e = sub + entriesStart + off;
+                        if (!b.ok(e, 16)) continue;
+                        uint16_t flags = b.u16(e + 2);
+                        uint32_t id = (pkgId << 24) |
+                                      (uint32_t(typeId) << 16) | i;
+                        std::string value;
+                        if (!(flags & 0x0001) &&  // not complex
+                            b.u8(e + 11) == 0x03 &&  // TYPE_STRING
+                            globalPool != SIZE_MAX) {
+                            bool ok;
+                            value = axmlStringPoolDecode(
+                                b, globalPool, b.u32(e + 12), ok);
+                            if (!ok) value = "";
+                        }
+                        out[id] = value;
+                    }
+                }
+                sub += ss;
+            }
+        }
+        pos += chunkSize;
+    }
+    return out;
+}
+
 // ------------------------------------------------------------------
 // ZIP / APK container verification (APNOTE + APK signing schemes).
 // ------------------------------------------------------------------
@@ -3598,6 +3746,41 @@ Report verifyApk(const std::string& path,
         ck.rep.packageName = mi.packageName;
         ck.rep.mainActivity = mi.mainActivity;
         ck.rep.permissions = mi.permissions;
+    }
+    // App-package (0x7f) references in the manifest must resolve
+    // through resources.arsc, and file-valued entries must name a
+    // ZIP entry that is actually packaged.
+    {
+        std::string err;
+        const ZipEntry* arsc = findEntry("resources.arsc");
+        std::map<uint32_t, std::string> table;
+        if (arsc && arsc->dataOk) table = parseArsc(arsc->data, err);
+        std::string bad;
+        int appRefs = 0;
+        for (uint32_t id : mi.referenceIds) {
+            if ((id >> 24) != 0x7f) continue;  // framework reference
+            ++appRefs;
+            auto it = table.find(id);
+            if (it == table.end()) {
+                if (bad.empty())
+                    bad = "manifest reference " + hex32(id) +
+                          " has no resources.arsc entry";
+            } else if (!it->second.empty() &&
+                       it->second.rfind("res/", 0) == 0 &&
+                       !findEntry(it->second)) {
+                if (bad.empty())
+                    bad = "resource " + hex32(id) + " names " +
+                          it->second + ", not packaged in the APK";
+            }
+        }
+        if (!err.empty() && bad.empty())
+            bad = "resources.arsc parse: " + err;
+        ck.check("axml resource references resolve", bad.empty(),
+                 bad.empty() ? num(appRefs) +
+                                   " app reference(s) resolve through "
+                                   "resources.arsc (" +
+                                   num(table.size()) + " entries)"
+                             : bad);
     }
 
     // DEX files.

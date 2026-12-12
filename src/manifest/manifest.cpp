@@ -619,7 +619,7 @@ std::vector<uint8_t> generateAxml(const Decl& decl) {
     for (const Node& fragment : manifestFragments)
         root.children.push_back(fragment);
 
-    return axml::encode(root);
+    return axml::encode(root, decl.resourceIds);
 }
 
 }  // namespace aster::manifest

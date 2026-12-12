@@ -143,6 +143,23 @@ int keygenCommand(const std::string& projectDir, int bits, bool force);
 struct ApkExtras {
     std::vector<std::vector<uint8_t>> dexFiles;
     std::vector<uint8_t> manifestOverride;
+    // Declared app resources (e.g. @安卓资源.XML): each becomes a
+    // resources.arsc entry (type/name -> path) plus a ZIP entry at
+    // path with the given bytes (binary AXML for xml resources).
+    // expectedId is the id the manifest already references; the
+    // packager asserts its table assigns exactly that id, so the
+    // manifest and resources.arsc cannot drift apart. Id rule:
+    // drawable=type 1, string=type 2 (built-ins), then resource
+    // types in first-appearance order from 3, entry index per type
+    // in declaration order.
+    struct Resource {
+        std::string type;  // "xml", ...
+        std::string name;  // "accessibility_config"
+        std::string path;  // "res/xml/accessibility_config.xml"
+        std::vector<uint8_t> bytes;
+        uint32_t expectedId = 0;
+    };
+    std::vector<Resource> resources;
 };
 
 // Assemble + sign a whole APK from one shared object (bytes in, APK out).

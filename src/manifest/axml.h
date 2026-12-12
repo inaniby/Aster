@@ -8,6 +8,7 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -15,7 +16,14 @@
 
 namespace aster::manifest::axml {
 
-std::vector<uint8_t> encode(const Node& root);
+// resourceIds maps declared app resources "type/name" to their
+// assigned ids; symbolic references (@xml/foo, @style/Bar) resolve
+// through it (plus built-in drawable/ic_launcher, string/app_name
+// and tabled framework @android:style/* themes) and are emitted as
+// TYPE_REFERENCE. Unresolved symbolic references throw.
+std::vector<uint8_t> encode(
+    const Node& root,
+    const std::map<std::string, uint32_t>& resourceIds = {});
 
 // Decode binary AXML to a Node tree. Attribute names come back as
 // written ("android:name"); values come back in their raw text form

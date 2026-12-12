@@ -124,6 +124,11 @@ int main() {
             dd.carrierKind = carrier;
             dd.permissions.push_back("android.permission.INTERNET");
             dd.icon = "@mipmap/ic_launcher";
+            // Declared resources resolve symbolic references to
+            // TYPE_REFERENCE ids; undeclared ones are build errors
+            // (P6 demo4 install failure).
+            dd.resourceIds["mipmap/ic_launcher"] = 0x7f030000;
+            dd.resourceIds["style/WindowTheme"] = 0x7f040000;
             std::vector<uint8_t> bytes = generateAxml(dd);
             CHECK(axml::looksLikeAxml(bytes), "axml magic");
             Node root = axml::decode(bytes, "generated");
@@ -441,6 +446,8 @@ int main() {
                              {"android:exported", "true"}};
         d.components.push_back(shared);
         mergeAarManifests(d, {aar});
+        d.resourceIds["mipmap/lib_icon"] = 0x7f030000;
+        d.resourceIds["style/LibTheme"] = 0x7f040000;
         CHECK(d.aarMerged, "aarMerged set");
         CHECK(d.label == "Lib One", "label filled from AAR");
         CHECK(d.icon == "@mipmap/lib_icon", "icon filled from AAR");
@@ -595,6 +602,53 @@ int main() {
         CHECK(second &&
                   second->attribute("android:launchMode") == "singleTop",
               "enum raw value round trip");
+    }
+
+    {
+        // P6 demo4 device install failure: meta-data
+        // android:resource="@xml/..." must be reference-typed and
+        // the resource declared; string-typed emission is refused.
+        Decl d = baseDecl(CarrierKind::Activity);
+        d.fragments.push_back(
+            {"<service android:name=\".Svc\">"
+             "<meta-data android:name=\"android.accessibilityservice\" "
+             "android:resource=\"@xml/accessibility_config\"/></service>",
+             "application", "", 1, 1});
+        CHECK(throwsWith([&] { generateAxml(d); },
+                         "unresolved symbolic resource reference"),
+              "undeclared @xml resource refused");
+        d.resourceIds["xml/accessibility_config"] = 0x7f030000;
+        Node root = axml::decode(generateAxml(d), "meta-resource");
+        const Node* app = findChild(root, "application");
+        const Node* svc = findComponent(*app, "service",
+                                        "com.example.app.Svc");
+        const Node* meta = svc ? findChild(*svc, "meta-data") : nullptr;
+        CHECK(meta && meta->attribute("android:resource") ==
+                          "@xml/accessibility_config",
+              "declared @xml resource round trip (raw preserved)");
+    }
+    {
+        // meta-data with neither value nor resource: installer
+        // rejects; generation must refuse.
+        Decl d = baseDecl(CarrierKind::Activity);
+        d.fragments.push_back(
+            {"<meta-data android:name=\"a\"/>", "application", "", 1, 1});
+        CHECK(throwsWith([&] { generateAxml(d); },
+                         "requires an android:value or "
+                         "android:resource"),
+              "meta-data without value/resource refused");
+    }
+    {
+        // Unresolved icon/theme symbolic references refuse too.
+        Decl d = baseDecl(CarrierKind::Activity);
+        d.icon = "@mipmap/missing";
+        CHECK(throwsWith([&] { generateAxml(d); },
+                         "unresolved symbolic resource reference"),
+              "undeclared @mipmap icon refused");
+        Decl d2 = baseDecl(CarrierKind::Activity);
+        d2.theme = "@android:style/Theme.Material";
+        CHECK(!generateAxml(d2).empty(),
+              "framework theme resolves from R.style table");
     }
 
     std::printf("%s p4-manifest: %d checks, %d failures\n",
