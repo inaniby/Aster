@@ -342,6 +342,15 @@ struct TLoweringContext {
     int nextArrayLit = 0;
     std::map<std::string, std::vector<const TEventBlock*>> pendingEventBlocks;
     std::map<const TEventBlock*, std::string> eventBlockSymbols;
+    // P6 fifth segment AN-2 pass-through registration: open
+    // statement-block pairs per owner class (declaration order
+    // stack), the most recently closed pair per owner (context
+    // references after the close, e.g. 等待新线程执行完毕 reads
+    // the `thread` variable the pair introduced), and the pair
+    // counter. Registration only; true inline semantics are P7.
+    int nextEmbeddedPair = 0;
+    std::map<std::string, std::vector<std::string>> embeddedOpenPairs;
+    std::map<std::string, std::string> embeddedLastPair;
 
     struct Frame {
         std::string className;
@@ -703,9 +712,19 @@ void registerClass(TLoweringContext& ctx, const TClassDecl& cls,
                    const std::string& registryName,
                    const std::map<std::string, std::string>& subst,
                    bool isTemplate);
+// P6 fifth segment: what AN-2 registration needs from the
+// annotated method/property (body code text + signature), so the
+// binding record can classify the form and preserve pairing /
+// variable-reference / caller-context information for P7.
+struct TEmbeddedInfo {
+    std::string bodyText; // raw code/@code text of the body
+    std::vector<std::pair<std::string, std::string>> params; // name, type
+    std::string returnTypeName; // "" = void
+};
 void checkAnnotations(TLoweringContext& ctx,
                       const std::vector<TAnnotation>& anns,
-                      const std::string& owner, const std::string& member);
+                      const std::string& owner, const std::string& member,
+                      const TEmbeddedInfo* embedded = nullptr);
 bool annSkipsDecl(const std::vector<TAnnotation>& anns);
 
 // --- annotation dispatch (T-ANNOTATION-TABLE.md) ---
@@ -749,13 +768,335 @@ bool annSkipsDecl(const std::vector<TAnnotation>& anns) {
            !evalCompileCondition(cond->args[0].value);
 }
 
+// --- AN-2 @嵌入式代码 / AN-9 @全局基础类 pass-through registration --
+// P6 fifth segment (user decision 2026-12-12: 透传登记占位，先让
+// 16 文件进程序，真语义进 P7). Registration, not semantics: the
+// annotated method keeps its signature and its body lowers exactly
+// like any other code/@code leaf -- a placeholder external
+// (__aster_cn_t_code_N) trapped returning zero only under the
+// explicit --placeholder-externals switch, fail-closed without,
+// never silently dropped. Each site additionally records one
+// binding:embedded-code record classifying the form and preserving
+// what P7 true inline semantics will need:
+//   form=expression|paired-block|caller-context|variable-reference
+//   role=open|middle|close|context|none   (paired/context forms)
+//   pair=<pair id|->  open-pairs=<ids|->  (pairing, incl. the
+//     alternative-opener ambiguity: GET/POST异步请求 both open and
+//     share one 结束网络请求 close, so the leftover opener stays
+//     on the stack and is noted, not force-paired)
+//   refs=<#name,...|->       every #reference in the body
+//   var-refs=<name,...|->    变体型 parameters the body splices
+//                            (assignment target / statement splice)
+//   context=<#sys<line>|#sys<source>|bare:<name>|thread|->
+//   marker=/next=/block-type=  带参 annotation arguments verbatim
+//   params=<name:type,...|-> return=<type|void>
+//   placeholder=code-external
+// Classification is a documented registration heuristic over the
+// body text (brace balance outside string/char literals, #sys<>,
+// bare context variable, 变体型 assignment/splice); it decides
+// only the record, never code generation. AN-9 @全局基础类 is
+// registered as binding:global-base-class with inheritance layout
+// explicitly unchanged (对象 stays the special builtin type; making
+// it every class's implicit base is the P7 decision).
+
+std::string trimText(const std::string& text) {
+    size_t begin = 0, end = text.size();
+    while (begin < end &&
+           std::isspace(static_cast<unsigned char>(text[begin])))
+        ++begin;
+    while (end > begin &&
+           std::isspace(static_cast<unsigned char>(text[end - 1])))
+        --end;
+    return text.substr(begin, end - begin);
+}
+bool isIdentByte(unsigned char c) {
+    return c >= 0x80 || std::isalnum(c) || c == '_';
+}
+// Brace balance of Java body text, ignoring braces inside string
+// and char literals and // /* */ comments.
+int braceDelta(const std::string& text) {
+    int delta = 0;
+    for (size_t i = 0; i < text.size(); ++i) {
+        char c = text[i];
+        if (c == '"' || c == '\'') {
+            char quote = c;
+            ++i;
+            while (i < text.size() && text[i] != quote) {
+                if (text[i] == '\\') ++i;
+                ++i;
+            }
+            continue;
+        }
+        if (c == '/' && i + 1 < text.size() && text[i + 1] == '/') {
+            while (i < text.size() && text[i] != '\n') ++i;
+            continue;
+        }
+        if (c == '/' && i + 1 < text.size() && text[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < text.size() &&
+                   !(text[i] == '*' && text[i + 1] == '/'))
+                ++i;
+            ++i;
+            continue;
+        }
+        if (c == '{') ++delta;
+        else if (c == '}') --delta;
+    }
+    return delta;
+}
+// Every #reference in body order, deduplicated. #cls<X>/#mem<X>/
+// #sys<X> keep their bracket form; plain #name stops at the first
+// non-identifier byte.
+std::vector<std::string> embeddedRefs(const std::string& text) {
+    std::vector<std::string> refs;
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] != '#') continue;
+        size_t j = i + 1;
+        while (j < text.size() &&
+               isIdentByte(static_cast<unsigned char>(text[j])))
+            ++j;
+        if (j == i + 1) continue;
+        std::string ref = text.substr(i, j - i);
+        if (j < text.size() && text[j] == '<') {
+            size_t close = text.find('>', j);
+            if (close != std::string::npos)
+                ref = text.substr(i, close - i + 1);
+        }
+        if (std::find(refs.begin(), refs.end(), ref) == refs.end())
+            refs.push_back(ref);
+        i = j - 1;
+    }
+    return refs;
+}
+std::string joinOrDash(const std::vector<std::string>& parts) {
+    if (parts.empty()) return "-";
+    std::string out;
+    for (size_t i = 0; i < parts.size(); ++i) {
+        if (i) out += ",";
+        out += parts[i];
+    }
+    return out;
+}
+// True when `#name` is assigned ( =, +=, -=, *=, /= ) or spliced
+// as a statement (`#name;` / `#name }`) in the body: the caller-
+// variable reference form, as opposed to a value/type use such as
+// `#类型.class` or `new #类型()`.
+bool isVarRefUse(const std::string& text, const std::string& name) {
+    const std::string needle = "#" + name;
+    size_t at = 0;
+    while ((at = text.find(needle, at)) != std::string::npos) {
+        size_t j = at + needle.size();
+        if (j < text.size() &&
+            isIdentByte(static_cast<unsigned char>(text[j]))) {
+            at = j;
+            continue;
+        }
+        while (j < text.size() &&
+               std::isspace(static_cast<unsigned char>(text[j])))
+            ++j;
+        if (j < text.size() && (text[j] == ';' || text[j] == '}')) {
+            // Statement splice only when the reference itself
+            // starts a statement (`{ #代码; }`), not when it is
+            // the right-hand side (`#变量名 = #值;`).
+            size_t k = at;
+            while (k > 0 &&
+                   std::isspace(static_cast<unsigned char>(text[k - 1])))
+                --k;
+            if (k == 0 || text[k - 1] == '{' || text[k - 1] == ';')
+                return true;
+        }
+        if (text.compare(j, 2, "+=") == 0 ||
+            text.compare(j, 2, "-=") == 0 ||
+            text.compare(j, 2, "*=") == 0 ||
+            text.compare(j, 2, "/=") == 0)
+            return true;
+        if (j < text.size() && text[j] == '=' &&
+            text.compare(j, 2, "==") != 0)
+            return true;
+        at = j;
+    }
+    return false;
+}
+
+void registerEmbeddedCode(TLoweringContext& ctx, const TAnnotation& ann,
+                          const std::string& owner,
+                          const std::string& member,
+                          const TEmbeddedInfo& info) {
+    std::string marker, next, blockType;
+    for (const auto& arg : ann.args) {
+        if (arg.name == "语句块标记") marker = renderExprText(arg.value);
+        else if (arg.name == "下一条语句") next = renderExprText(arg.value);
+        else if (arg.name == "语句块类型")
+            blockType = renderExprText(arg.value);
+        else if (!arg.name.empty())
+            fail(arg.pos, "AN-2: unknown @嵌入式代码 argument '" +
+                              arg.name +
+                              "' (known: 语句块标记/下一条语句/"
+                              "语句块类型); refusing to drop it");
+    }
+    const std::string body = trimText(info.bodyText);
+    const int delta = braceDelta(body);
+    const bool startsClose = !body.empty() && body[0] == '}';
+    std::vector<std::string> varRefs;
+    for (const auto& param : info.params)
+        if (param.second == "变体型" && isVarRefUse(body, param.first))
+            varRefs.push_back(param.first);
+    std::string form, role = "none", context = "-";
+    if (!marker.empty() || !next.empty() || !blockType.empty()) {
+        form = "paired-block";
+        role = blockType == "start" || !next.empty() ? "open" : "close";
+    } else if (body.find("#sys<line>") != std::string::npos ||
+               body.find("#sys<source>") != std::string::npos) {
+        form = "caller-context";
+        role = "context";
+        context = body.find("#sys<line>") != std::string::npos
+                      ? "#sys<line>"
+                      : "#sys<source>";
+    } else if (delta != 0 || startsClose) {
+        form = "paired-block";
+        role = delta > 0 ? "open" : (delta < 0 ? "close" : "middle");
+    } else if (!varRefs.empty()) {
+        form = "variable-reference";
+    } else {
+        // Bare context variable (`code e`, `code httpGetResult`):
+        // a name the paired block introduced in the caller, not a
+        // parameter or a #reference.
+        std::string bare = body;
+        if (!bare.empty() && bare.back() == ';') bare.pop_back();
+        bare = trimText(bare);
+        bool bareName = !bare.empty() && bare[0] != '#';
+        for (char c : bare)
+            if (!isIdentByte(static_cast<unsigned char>(c)))
+                bareName = false;
+        if (bareName) {
+            form = "caller-context";
+            role = "context";
+            context = "bare:" + bare;
+        } else if (member.find("等待") != std::string::npos &&
+                   body.find("thread") != std::string::npos &&
+                   (ctx.embeddedOpenPairs[owner].size() > 0 ||
+                    ctx.embeddedLastPair.count(owner))) {
+            // 等待新线程执行完毕: balanced body, but it reads the
+            // `thread` variable the 提交到新线程运行/结束 pair
+            // introduced in the caller.
+            form = "paired-block";
+            role = "context";
+            context = "thread";
+        } else {
+            form = "expression";
+        }
+    }
+    // Pairing. 带参 pairs key on the end marker (start carries it
+    // in 下一条语句, end in 语句块标记); bare pairs use the
+    // per-owner declaration-order stack.
+    std::string pair = "-";
+    std::vector<std::string>& open = ctx.embeddedOpenPairs[owner];
+    if (form == "paired-block" && !marker.empty()) {
+        pair = role == "open" && !next.empty() ? next : marker;
+        if (role == "open") open.push_back(pair);
+        else if (role == "close") {
+            auto it = std::find(open.begin(), open.end(), pair);
+            if (it != open.end()) open.erase(it);
+            ctx.embeddedLastPair[owner] = pair;
+        }
+    } else if (role == "open") {
+        pair = "embedded-pair-" + std::to_string(ctx.nextEmbeddedPair++);
+        open.push_back(pair);
+    } else if (role == "middle" || role == "close" ||
+               role == "context") {
+        if (!open.empty())
+            pair = open.back();
+        else if (ctx.embeddedLastPair.count(owner))
+            pair = ctx.embeddedLastPair[owner];
+        if (role == "close") {
+            if (!open.empty()) open.pop_back();
+            else
+                ctx.note("AN-2 @嵌入式代码 close '" + owner + "." +
+                         member +
+                         "' has no open pair in declaration order; "
+                         "registered unpaired (P7 pairing)");
+            if (pair != "-") ctx.embeddedLastPair[owner] = pair;
+        }
+    }
+    std::vector<std::string> params;
+    for (const auto& param : info.params)
+        params.push_back(param.first + ":" + param.second);
+    ctx.binding(
+        "binding:embedded-code", owner, member,
+        "form=" + form + " role=" + role + " pair=" + pair +
+            " open-pairs=" + joinOrDash(open) +
+            " refs=" + joinOrDash(embeddedRefs(body)) +
+            " var-refs=" + joinOrDash(varRefs) +
+            " context=" + context +
+            " marker=" + (marker.empty() ? "-" : marker) +
+            " next=" + (next.empty() ? "-" : next) +
+            " block-type=" + (blockType.empty() ? "-" : blockType) +
+            " params=" + joinOrDash(params) +
+            " return=" +
+            (info.returnTypeName.empty() ? "void" : info.returnTypeName) +
+            " placeholder=code-external",
+        ann.pos);
+}
+
+
+// Body code text for AN-2 registration: SingleCode raw text, or
+// the raw text of every code/@code statement in a block body.
+void collectBodyCodeText(const std::vector<TStmtPtr>& stmts,
+                         std::string& out) {
+    for (const auto& stmt : stmts) {
+        if (!stmt) continue;
+        if (stmt->kind == TStmtKind::CodeBlock ||
+            stmt->kind == TStmtKind::CodeStmt) {
+            if (!out.empty()) out += "\n";
+            out += stmt->javaRawText;
+        }
+        collectBodyCodeText(stmt->thenStmts, out);
+        for (const auto& branch : stmt->elseIfs)
+            collectBodyCodeText(branch.stmts, out);
+        collectBodyCodeText(stmt->elseStmts, out);
+        collectBodyCodeText(stmt->body, out);
+        for (const auto& matchCase : stmt->cases)
+            collectBodyCodeText(matchCase.stmts, out);
+    }
+}
+TEmbeddedInfo embeddedInfoOf(const TMethodDecl& method) {
+    TEmbeddedInfo info;
+    if (method.bodyKind == TMethodBodyKind::SingleCode)
+        info.bodyText = method.singleCodeRaw;
+    else
+        collectBodyCodeText(method.body, info.bodyText);
+    for (const auto& param : method.params)
+        info.params.push_back(
+            {param.name,
+             param.hasType ? renderTypeName(param.type) : "对象"});
+    info.returnTypeName = method.hasReturnType
+                              ? renderTypeName(method.returnType)
+                              : "";
+    return info;
+}
+TEmbeddedInfo embeddedInfoOf(const TPropertyDecl& property) {
+    TEmbeddedInfo info;
+    collectBodyCodeText(property.body, info.bodyText);
+    for (const auto& param : property.params)
+        info.params.push_back(
+            {param.name,
+             param.hasType ? renderTypeName(param.type) : "对象"});
+    info.returnTypeName = property.hasReturnType
+                              ? renderTypeName(property.returnType)
+                              : "";
+    return info;
+}
+
 // Validate + register every annotation on a declaration. Digested
 // annotations are consumed by their rule; P4-bound ones become
-// binding records; undecided AN-* annotations are errors, never
-// silently dropped (only @废弃使用/@调试 pass with no behaviour).
+// binding records; AN-2/AN-9 pass through as registration records
+// (P6 fifth segment, see registerEmbeddedCode); the remaining
+// undecided AN-* annotations are errors, never silently dropped
+// (only @废弃使用/@调试 pass with no behaviour).
 void checkAnnotations(TLoweringContext& ctx,
                       const std::vector<TAnnotation>& anns,
-                      const std::string& owner, const std::string& member) {
+                      const std::string& owner, const std::string& member,
+                      const TEmbeddedInfo* embedded) {
     static const std::set<std::string> kDigested = {
         "静态", "隐藏", "禁止创建对象", "禁止继承", "运算符重载",
         "虚拟方法", "虚拟事件", "布局属性", "属性读", "属性写",
@@ -788,11 +1129,35 @@ void checkAnnotations(TLoweringContext& ctx,
         {"强制输出", "output-mark"}, {"禁止输出", "output-mark"},
     };
     static const std::map<std::string, std::string> kUndecided = {
-        {"嵌入式代码", "AN-2"}, {"全局基础类", "AN-9"},
         {"禁用指针", "AN-11"}, {"外部基础类", "U-08-3"},
     };
     for (const auto& a : anns) {
         if (kDigested.count(a.name)) continue;
+        if (a.name == "嵌入式代码") {
+            // AN-2 pass-through registration (P6 fifth segment).
+            // Only method/property placement is registered; any
+            // other placement stays fail-closed.
+            if (!embedded)
+                fail(a.pos, "AN-2: @嵌入式代码 on '" + owner + "." +
+                                member +
+                                "' is not a method/property; only "
+                                "method/property placement is "
+                                "registered, refusing to drop it");
+            registerEmbeddedCode(ctx, a, owner, member, *embedded);
+            continue;
+        }
+        if (a.name == "全局基础类") {
+            // AN-9 pass-through registration: record the global
+            // default base class declaration; inheritance layout
+            // is NOT changed (对象 remains the special builtin
+            // type, no implicit base is added -- P7 decision).
+            ctx.binding("binding:global-base-class", owner, member,
+                        "global-default-base=" + owner +
+                            " placeholder=registration"
+                            " inheritance-layout=unchanged",
+                        a.pos);
+            continue;
+        }
         auto undecided = kUndecided.find(a.name);
         if (undecided != kUndecided.end())
             fail(a.pos, "未定项 " + undecided->second + ": annotation @" +
@@ -1419,6 +1784,15 @@ std::string paramTypeNameOf(TLoweringContext& ctx, const TParam& param) {
 // 适配器组件): the classic AST wants ptr<owner> exactly, as
 // callMethod already casts method receivers. Property read/write
 // sites share this so they cannot drift from method calls.
+// Proxy scalar receiver -> ptr `this` (P6 fifth segment). Float
+// receivers go through i64 (the backend rejects float->ptr
+// casts); the placeholder code leaf traps and ignores `this`
+// today, P7 inline semantics use #this at its scalar type.
+E castProxyScalarReceiver(E receiver, Ty scalar, const TNodePos& pos) {
+    if (tyIsFloat(scalar))
+        receiver = mkCast(std::move(receiver), Ty::I64, pos);
+    return mkCast(std::move(receiver), Ty::Ptr, pos);
+}
 E castReceiverToOwner(TLoweringContext& ctx, const std::string& owner,
                       const std::string& receiverType, E receiver,
                       const TNodePos& pos) {
@@ -1427,6 +1801,19 @@ E castReceiverToOwner(TLoweringContext& ctx, const std::string& owner,
         baseTypeName(receiverType) != owner)
         return mkCast(std::move(receiver),
                       Ty::ptrTo(ownerCls->second.sid), pos);
+    if (ownerCls != ctx.classes.end() && ownerCls->second.sid < 0) {
+        // Proxy scalar owner (文本.长度, P6 fifth segment): same
+        // ptr-this cast as callMethod, noted there by method;
+        // property sites note by owner.
+        Ty scalar;
+        if (isBuiltinScalar(baseTypeName(receiverType), scalar)) {
+            ctx.note("proxy scalar receiver '" + receiverType +
+                     "' cast to ptr for '" + owner +
+                     "' property placeholder call (P7 #this)");
+            return castProxyScalarReceiver(std::move(receiver), scalar,
+                                           pos);
+        }
+    }
     return receiver;
 }
 
@@ -1439,7 +1826,13 @@ E convertValue(TLoweringContext& ctx, E value, const std::string& srcType,
     if (targetType.empty() || srcType == targetType) return value;
     const std::string srcBase = baseTypeName(srcType);
     const std::string targetBase = baseTypeName(targetType);
-    if (srcBase == targetBase) return value;
+    // Same base name is identity only at the same array depth:
+    // 对象[] -> 对象 (结绳_数组操作 复制数组(数组1, ...) with
+    // 源数组: 对象, exposed when JVM_基本类型 defined 对象)
+    // still needs the pointer cast below.
+    if (srcBase == targetBase &&
+        isArrayTypeName(srcType) == isArrayTypeName(targetType))
+        return value;
     // `=` operator conversion on the target class (static, no receiver).
     if (isClassType(ctx, targetBase) && srcType != "空") {
         if (const TMethodInfo* conv = findOperator(ctx, targetBase, "=")) {
@@ -1658,6 +2051,24 @@ E callMethod(TLoweringContext& ctx, const TMethodInfo& method,
             baseTypeName(receiverType) != method.owner)
             receiver = mkCast(std::move(receiver),
                               Ty::ptrTo(owner->second.sid), pos);
+        else if (owner != ctx.classes.end() && owner->second.sid < 0) {
+            // P6 fifth segment: proxy scalar classes (文本/整数
+            // from JVM_基本类型, @指代类 String/int) have a ptr
+            // `this`, but the receiver value is the builtin
+            // scalar (string ptr / i32). Cast to ptr for the
+            // placeholder call; the code leaf traps today and
+            // P7 inline semantics use #this at its scalar type.
+            Ty scalar;
+            if (isBuiltinScalar(baseTypeName(receiverType), scalar)) {
+                receiver = castProxyScalarReceiver(std::move(receiver),
+                                                   scalar, pos);
+                ctx.note("proxy scalar receiver '" + receiverType +
+                         "' cast to ptr for '" + method.owner + "." +
+                         (method.decl ? method.decl->name
+                                      : method.name) +
+                         "' placeholder call (P7 #this)");
+            }
+        }
         call->args.push_back(std::move(receiver));
     } else if (ctx.frame.isStatic) {
         // Bare instance call from a static context (the @静态 `=`
@@ -3331,8 +3742,9 @@ void registerClass(TLoweringContext& ctx, const TClassDecl& cls,
         case TMemberKind::Method: {
             const TMethodDecl& method = member.method;
             if (annSkipsDecl(method.annotations)) continue;
+            TEmbeddedInfo embedded = embeddedInfoOf(method);
             checkAnnotations(ctx, method.annotations, registryName,
-                             method.name);
+                             method.name, &embedded);
             if (hasAnn(method.annotations, "布局属性"))
                 ctx.binding("layout-property", registryName, method.name,
                             "", method.pos);
@@ -3407,8 +3819,9 @@ void registerClass(TLoweringContext& ctx, const TClassDecl& cls,
         case TMemberKind::Property: {
             const TPropertyDecl& property = member.property;
             if (annSkipsDecl(property.annotations)) continue;
+            TEmbeddedInfo embedded = embeddedInfoOf(property);
             checkAnnotations(ctx, property.annotations, registryName,
-                             property.name);
+                             property.name, &embedded);
             if (property.kind == TPropertyKind::Read &&
                 !property.params.empty())
                 fail(property.pos, "属性读 must take no parameters (T-07)");
@@ -3470,6 +3883,15 @@ void registerClass(TLoweringContext& ctx, const TClassDecl& cls,
         }
         }
     }
+    // AN-2: statement-block openers still open at class end are
+    // alternative openers sharing a later close (GET/POST异步请求
+    // -> 结束网络请求) or genuinely unpaired; note them, never
+    // force-pair or drop (P7 pairing).
+    for (const std::string& pair : ctx.embeddedOpenPairs[registryName])
+        ctx.note("AN-2 @嵌入式代码 pair " + pair + " in '" +
+                 registryName +
+                 "' remains open at class end (alternative opener "
+                 "or unpaired; registered, P7 pairing)");
     // AN-6: @属性需求 targets must name a property writer taking a
     // 逻辑型 parameter, when the target is visible in this program.
     for (const auto& member : cls.members) {
