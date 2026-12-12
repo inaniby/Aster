@@ -111,6 +111,23 @@ struct TLayoutRecord {
     int64_t intValue = 0; // -1/-2 preserved verbatim for 宽度/高度
 };
 
+// P7b: one code placeholder external and the leaf it stands for, so
+// the driver can map a degraded single-line leaf back to the exact
+// placeholder symbol(s) it replaces (generic instantiations mint one
+// symbol per instantiation of the same leaf). kind is "single-line"
+// (CodeStmt), "single-code" (method = code <expr>), "code-block"
+// (@code), "code-expr" (code in value position) or "code-member"
+// (@code member method). owner is the registry class name
+// (instantiations keep their <...> suffix), member the enclosing
+// .t method/property name, line the leaf's source line.
+struct TCodeLeafRecord {
+    std::string symbol;
+    std::string owner;
+    std::string member;
+    std::string kind;
+    unsigned line = 0;
+};
+
 struct TLoweringResult {
     std::vector<Function> functions;
     std::vector<Global> globals;
@@ -136,6 +153,7 @@ struct TLoweringResult {
     // single-file lowering when the defining file is absent (the
     // reference is then a TD-F-301 note instead).
     int resolvedAnnotationConstants = 0;
+    std::vector<TCodeLeafRecord> codeLeaves;
 };
 
 // Opaque lowering state (class registry, scopes, string pool, ...).

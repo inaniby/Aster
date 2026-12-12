@@ -33,9 +33,25 @@ JNI_INDEX = {
     "GetMethodID": 33,
     "CallObjectMethodA": 36,
     "CallBooleanMethodA": 39,
+    "CallByteMethodA": 42,
+    "CallCharMethodA": 45,
+    "CallShortMethodA": 48,
     "CallIntMethodA": 51,
     "CallLongMethodA": 54,
+    "CallFloatMethodA": 57,
+    "CallDoubleMethodA": 60,
     "CallVoidMethodA": 63,
+    "GetStaticMethodID": 113,
+    "CallStaticObjectMethodA": 116,
+    "CallStaticBooleanMethodA": 119,
+    "CallStaticByteMethodA": 122,
+    "CallStaticCharMethodA": 125,
+    "CallStaticShortMethodA": 128,
+    "CallStaticIntMethodA": 131,
+    "CallStaticLongMethodA": 134,
+    "CallStaticFloatMethodA": 137,
+    "CallStaticDoubleMethodA": 140,
+    "CallStaticVoidMethodA": 143,
     "GetFieldID": 94,
     "GetBooleanField": 96,
     "GetIntField": 100,
@@ -57,8 +73,16 @@ EXPECTED = {
     "ExceptionClear",
     "NewGlobalRef", "DeleteGlobalRef", "NewObjectA",
     "GetObjectClass", "GetMethodID", "CallObjectMethodA",
-    "CallBooleanMethodA", "CallIntMethodA", "CallLongMethodA",
-    "CallVoidMethodA", "GetFieldID", "GetBooleanField",
+    "CallBooleanMethodA", "CallByteMethodA", "CallCharMethodA",
+    "CallShortMethodA", "CallIntMethodA", "CallLongMethodA",
+    "CallFloatMethodA", "CallDoubleMethodA", "CallVoidMethodA",
+    "GetStaticMethodID", "CallStaticObjectMethodA",
+    "CallStaticBooleanMethodA", "CallStaticByteMethodA",
+    "CallStaticCharMethodA", "CallStaticShortMethodA",
+    "CallStaticIntMethodA", "CallStaticLongMethodA",
+    "CallStaticFloatMethodA", "CallStaticDoubleMethodA",
+    "CallStaticVoidMethodA",
+    "GetFieldID", "GetBooleanField",
     "GetIntField", "GetLongField", "SetBooleanField",
     "SetIntField", "SetLongField", "NewStringUTF",
     "GetStringUTFChars", "ReleaseStringUTFChars",
@@ -155,6 +179,16 @@ def main():
     # 2. Every p4_fn(env, OFF) call site.
     calls = [int(m.group(1))
              for m in re.finditer(r"p4_fn\(env,\s*(\d+)\)", src)]
+    # P7b leaf/self-test glue selects Call*MethodA offsets from
+    # generated tables (descriptor -> instance/static offset) and
+    # emits p4_fn(env, <off>) through std::to_string, so the table
+    # literals are call sites too.
+    for m in re.finditer(r'ci = \{"\w+", (\d+), (\d+)\}', src):
+        calls += [int(m.group(1)), int(m.group(2))]
+    for m in re.finditer(r'ci\{"void", (\d+), (\d+)\}', src):
+        calls += [int(m.group(1)), int(m.group(2))]
+    for m in re.finditer(r"\b(?:inst|stat) = (\d+)", src):
+        calls.append(int(m.group(1)))
     # P7a peer glue calls the same offsets from many generated
     # sites: every call offset must be in the table, and every
     # table entry must be used at least once (not an exact

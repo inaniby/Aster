@@ -553,7 +553,7 @@ int main() {
         spec.binaryName = "com/example/peer/PCounter";
         spec.superBinary = "android/os/Handler";
         spec.interfaces = {"java/lang/Runnable"};
-        spec.fields.push_back({"javaValue", "I", 0x0002});
+        spec.fields.push_back({"javaValue", "I", 0x0002, std::nullopt});
         spec.nativeMethods.push_back(
             {"\xE5\xA2\x9E\xE5\x8A\xA0", "(I)I", 0x0001, false});
         spec.nativeMethods.push_back(
@@ -608,7 +608,7 @@ int main() {
               "peer class_def");
         // Model errors fail closed.
         PeerSpec bad = spec;
-        bad.fields.push_back({"mNativeHandle", "J", 0x0002});
+        bad.fields.push_back({"mNativeHandle", "J", 0x0002, std::nullopt});
         CHECK(throwsError([&] { buildPeerClass(bad); }),
               "peer mNativeHandle collision throws");
         bad = spec;

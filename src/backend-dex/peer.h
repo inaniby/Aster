@@ -29,6 +29,8 @@ struct PeerFieldSpec {
     std::string name;
     std::string descriptor;  // Java field descriptor, e.g. "I"
     uint32_t accessFlags = 0x0002;  // private
+    // P7b: .t constant fields carry their literal value.
+    std::optional<DexValue> constantValue;
 };
 
 struct PeerNativeMethodSpec {
@@ -45,6 +47,13 @@ struct PeerSpec {
     uint32_t accessFlags = 0x0001;        // public (+abstract/final)
     std::vector<PeerFieldSpec> fields;    // Java-typed @code fields
     std::vector<PeerNativeMethodSpec> nativeMethods;
+    // P7b: methods with real DEX bodies (degraded single-line code
+    // leaves) and declared-only members (@code member methods whose
+    // bodies land in P7d, declared native so leaf bodies can call
+    // them; RegisterNatives traps them until then). Duplicate
+    // name+descriptor against any other peer method is an error,
+    // except a declared-only native that a real body replaces.
+    std::vector<DexMethod> extraMethods;
 };
 
 // Build one peer DexClass: <init> (super chain), release(),

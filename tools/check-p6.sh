@@ -45,7 +45,7 @@ if [ ! -x "$ASTER" ]; then
         src/parser/t_frontend/t_parser.cpp \
         src/parser/t_frontend/t_frontend.cpp \
         src/backend-dex/dex_emit.cpp src/backend-dex/multidex.cpp \
-        src/backend-dex/carrier.cpp src/backend-dex/peer.cpp src/binding/zip_reader.cpp \
+        src/backend-dex/carrier.cpp src/backend-dex/peer.cpp src/backend-dex/tj_lower.cpp src/binding/zip_reader.cpp \
         src/binding/class_file.cpp src/binding/archive.cpp \
         src/binding/binding_table.cpp src/binding/d8_convert.cpp \
         src/binding/sha256.cpp src/manifest/xml.cpp \
@@ -104,7 +104,7 @@ echo "== program-level lowering (12 files, one program) =="
 head -1 "$WORK/program.out"
 grep -q "resolved-annotation-constants=5" "$WORK/program.out" \
     || fail "annotation constants not resolved cross-file"
-grep -q "code-placeholder-external=95" "$WORK/program.out" \
+grep -q "code-placeholder-external=41" "$WORK/program.out" \
     || fail "code placeholder count changed"
 # Every TD-F-301 note names its source file (program provenance).
 if grep "^note TD-F-301" "$WORK/program.out" | grep -vq "stdlib-t/"; then

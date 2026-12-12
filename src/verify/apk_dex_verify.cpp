@@ -1304,6 +1304,8 @@ void checkCodeItem(Checker& ck, const DexInfo& d, const std::string& name,
     std::vector<Branch> branches;
     std::vector<std::pair<uint32_t, uint16_t>> payloadRefs;  // addr, ident
     std::string decodeErr, refErr, regErr, seqErr, fieldTypeErr;
+    std::string returnTypeErr;
+    int returnCount = 0;
     int fieldAccesses = 0;
     std::vector<DecodedInsn> decoded;
     int prevOp = -1;
@@ -1532,6 +1534,32 @@ void checkCodeItem(Checker& ck, const DexInfo& d, const std::string& name,
                 seqErr = "move-result not immediately after invoke/"
                          "filled-new-array at " + num(pc);
         }
+        if (op >= 0x0e && op <= 0x11) {
+            // Return opcode must match the method descriptor's
+            // return kind (DEX instruction reference: return-void
+            // for V, return for single non-reference, return-wide
+            // for J/D, return-object for L...;/[...). A mismatch
+            // is a VerifyError; generated leaf bodies (P7b) return
+            // through every one of these forms.
+            returnCount++;
+            std::string desc = methodIdx < d.methodIds.size()
+                                   ? d.methodIds[methodIdx].descriptor
+                                   : std::string("()V");
+            size_t close = desc.rfind(')');
+            char ret = close != std::string::npos &&
+                               close + 1 < desc.size()
+                           ? desc[close + 1]
+                           : 'V';
+            uint8_t want = ret == 'V' ? 0x0e
+                           : (ret == 'J' || ret == 'D') ? 0x10
+                           : (ret == 'L' || ret == '[') ? 0x11
+                                                         : 0x0f;
+            if (op != want && returnTypeErr.empty())
+                returnTypeErr =
+                    "return opcode " + hex32(op) + " does not match " +
+                    "descriptor return " + std::string(1, ret) +
+                    " (want " + hex32(want) + ") at " + num(pc);
+        }
         if (op == 0x0d && !handlerAddrs.count(pc) && seqErr.empty())
             seqErr = "move-exception not at a catch handler start, at " +
                      num(pc);
@@ -1592,6 +1620,11 @@ void checkCodeItem(Checker& ck, const DexInfo& d, const std::string& name,
                  ? num(uint64_t(fieldAccesses)) +
                        " iget/iput/sget/sput opcode(s) match field types"
                  : fieldTypeErr);
+    ck.check(at + " return types", returnTypeErr.empty(),
+             returnTypeErr.empty()
+                 ? num(uint64_t(returnCount)) +
+                       " return opcode(s) match descriptor return kind"
+                 : returnTypeErr);
     ck.check(at + " registers", regErr.empty(),
              regErr.empty() ? "all register operands < registers_size"
                             : regErr);
@@ -4690,9 +4723,21 @@ Report verifyApk(const std::string& path,
                            "missing or malformed";
             for (const auto& m : found->methods)
                 if (m.access & 0x0100) nativeMethods.push_back(&m);
-            if (shapeErr.empty() && nativeMethods.size() < 2)
+            // P7b: a peer whose members all degraded to DEX leaf
+            // bodies legitimately has no native forwarding method
+            // besides nativeRelease; require at least one of the
+            // two shapes (native forwarding/accessor, or coded
+            // leaf methods beyond ctor/release/finalize).
+            int codedLeaves = 0;
+            for (const auto& m : found->methods)
+                if (m.hasCode && m.name != "<init>" &&
+                    m.name != "release" && m.name != "finalize")
+                    ++codedLeaves;
+            if (shapeErr.empty() && nativeMethods.size() < 2 &&
+                codedLeaves == 0)
                 shapeErr = "no native forwarding/accessor method "
-                           "besides nativeRelease";
+                           "besides nativeRelease and no coded "
+                           "leaf method";
         }
         ck.check("peer[" + want + "] shape", shapeErr.empty(),
                  shapeErr.empty()

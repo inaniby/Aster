@@ -168,6 +168,7 @@ DexClass buildPeerClass(const PeerSpec& spec) {
         field.name = f.name;
         field.type = f.descriptor;
         field.accessFlags = f.accessFlags;
+        field.constantValue = f.constantValue;
         cls.fields.push_back(field);
     }
 
@@ -224,6 +225,26 @@ DexClass buildPeerClass(const PeerSpec& spec) {
         m.descriptor = "(J)V";
         m.accessFlags = kPrivate | kStatic | kNative;
         addMethod(std::move(m));
+    }
+    for (const DexMethod& extra : spec.extraMethods) {
+        // Coded argument constructors (P7b trap bodies for @code
+        // constructors) are allowed; native constructors and a
+        // second ()V constructor are not.
+        bool codedCtor = extra.name == "<init>" &&
+                         extra.descriptor != "()V" &&
+                         !extra.code.empty() &&
+                         !(extra.accessFlags & kNative);
+        if (extra.name.empty() ||
+            (extra.name == "<init>" && !codedCtor) ||
+            extra.name == "nativeRelease" || extra.name == "release" ||
+            extra.name == "finalize")
+            detail::fail("peer " + spec.binaryName +
+                         " extra method name collides with the "
+                         "generated lifecycle surface: " +
+                         extra.name);
+        detail::parseMethodDescriptor(extra.descriptor,
+                                      "peer extra method " + extra.name);
+        addMethod(extra);
     }
     for (const PeerNativeMethodSpec& nm : spec.nativeMethods) {
         if (nm.name.empty() || nm.name == "<init>" ||

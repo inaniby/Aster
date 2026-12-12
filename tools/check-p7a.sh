@@ -7,8 +7,9 @@
 #      receiver-unknown ceilings at the P7a measured baseline
 #      (monotonic: later segments may only improve these).
 #   2. Placeholder baseline: 77-file program code-placeholder
-#      external count pinned at 3,190 (single monotonic ceiling;
-#      P7b+ lowers it and updates this assertion downward only).
+#      external count ceiling 1,521 (P7a baseline 3,190; P7b
+#      single-line leaf degradation lowered it; monotonic:
+#      later segments may only lower it further).
 #   3. Peer demo (examples/p7-peer-demo) dual-carrier APKs
 #      （安卓窗口/安卓原生窗口） with --peer-class 计数器
 #      --peer-class 消息处理器: build, verify-t-apk with
@@ -56,7 +57,7 @@ if [ ! -x "$ASTER" ]; then
         src/parser/t_frontend/t_parser.cpp \
         src/parser/t_frontend/t_frontend.cpp \
         src/backend-dex/dex_emit.cpp src/backend-dex/multidex.cpp \
-        src/backend-dex/carrier.cpp src/backend-dex/peer.cpp \
+        src/backend-dex/carrier.cpp src/backend-dex/peer.cpp src/backend-dex/tj_lower.cpp \
         src/binding/zip_reader.cpp \
         src/binding/class_file.cpp src/binding/archive.cpp \
         src/binding/binding_table.cpp src/binding/d8_convert.cpp \
@@ -111,10 +112,10 @@ head -1 "$WORK/program77.dump"
 grep -q "files=77" "$WORK/program77.dump" || fail "77 files"
 placeholder=$(sed -n 's/.*code-placeholder-external=\([0-9]*\).*/\1/p' \
     "$WORK/program77.dump" | head -1)
-echo "code-placeholder-external=$placeholder (P7a baseline ceiling 3190)"
+echo "code-placeholder-external=$placeholder (ceiling 1521; P7a baseline 3190)"
 [ -n "$placeholder" ] || fail "placeholder count missing"
-[ "$placeholder" -le 3190 ] \
-    || fail "placeholder count $placeholder above P7a baseline 3190"
+[ "$placeholder" -le 1521 ] \
+    || fail "placeholder count $placeholder above ceiling 1521"
 pass "placeholder baseline"
 
 echo "== peer demo dual-carrier APKs =="

@@ -661,6 +661,9 @@ void injectCodeMember(TLoweringContext& ctx, TClassInfo* self,
         ensureExternal(ctx, info.symbol, paramTys, ret,
                        "code-member " + registryName + "." +
                            member.name);
+        ctx.result.codeLeaves.push_back(
+            {info.symbol, registryName, member.name, "code-member",
+             member.pos.line});
         self->methods[member.name].push_back(info);
         if (self->globalClass && info.isStatic)
             ctx.globalMembers[member.name].push_back(registryName);
@@ -2845,6 +2848,9 @@ E lowerExpr(TLoweringContext& ctx, const TExprPtr& e,
         ctx.binding("binding:code", ctx.frame.className,
                     ctx.frame.methodName, e->javaRawText, e->pos);
         ++ctx.result.codeBlockCount;
+        ctx.result.codeLeaves.push_back(
+            {symbol, ctx.frame.className, ctx.frame.methodName,
+             "code-expr", e->pos.line});
         Ty ret = expectedType.empty()
                      ? Ty::Ptr
                      : resolveTy(ctx, expectedType, e->pos);
@@ -3200,6 +3206,10 @@ std::vector<Stmt> lowerCodeStmt(TLoweringContext& ctx, const TStmt& stmt) {
     ctx.binding("binding:code", ctx.frame.className, ctx.frame.methodName,
                 stmt.javaRawText, stmt.pos);
     ++ctx.result.codeBlockCount;
+    ctx.result.codeLeaves.push_back(
+        {symbol, ctx.frame.className, ctx.frame.methodName,
+         stmt.kind == TStmtKind::CodeStmt ? "single-line" : "code-block",
+         stmt.pos.line});
     // Member fragments inside a statement-level @code block (local
     // class, ...) register their signatures too; the placeholder
     // call below covers the block body until P7.
@@ -4885,6 +4895,8 @@ void lowerMethodBody(TLoweringContext& ctx, const TClassInfo& cls,
         ctx.binding("binding:code", cls.name, decl.name,
                     decl.singleCodeRaw, decl.pos);
         ++ctx.result.codeBlockCount;
+        ctx.result.codeLeaves.push_back(
+            {symbol, cls.name, decl.name, "single-code", decl.pos.line});
         Ty ret = method.returnTypeName.empty()
                      ? Ty::Void
                      : resolveTy(ctx, method.returnTypeName, decl.pos);
