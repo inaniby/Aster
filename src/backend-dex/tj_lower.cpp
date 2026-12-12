@@ -292,6 +292,7 @@ struct ClassView {
     std::string superBinary;
     std::vector<std::string> interfaces;
     bool isInterface = false;
+    bool isEnum = false;
     uint32_t access = 0;
     std::vector<MemberInfo> members;
 };
@@ -317,6 +318,16 @@ struct Compiler {
     int anonClasses = 0;
     int lambdaClasses = 0;
     int anonCounter = 0;
+    // Synthetic nest accessors requested by this body tree
+    // (deduplicated by owner+name+descriptor) and the private
+    // nestmate access sites rewritten to call them, by kind.
+    std::vector<TjAccessor> accessorRequests;
+    std::map<std::string, int> nestAccessSites;
+    // Generated class binary -> nest host binary, for classes
+    // whose binary name does not carry the nest host as its
+    // $-prefix (anonymous/lambda/local classes seeded from a
+    // proxy target name in earlier segments).
+    std::map<std::string, std::string> generatedNestRoots;
     // Code emission.
     std::vector<uint16_t> code;
     std::vector<DexRefFixup> fixups;
@@ -645,6 +656,7 @@ struct Compiler {
             v.interfaces = cf->interfaces;
             v.access = cf->accessFlags;
             v.isInterface = (cf->accessFlags & 0x0200) != 0;
+            v.isEnum = (cf->accessFlags & 0x4000) != 0;
             for (const binding::ClassField& f : cf->fields)
                 v.members.push_back({binary, f.name, f.descriptor,
                                      f.accessFlags,
@@ -671,6 +683,7 @@ struct Compiler {
                               i) == v.interfaces.end())
                     v.interfaces.push_back(i);
             if (pit->second.isInterface) v.isInterface = true;
+            if (pit->second.isEnum) v.isEnum = true;
             for (const TjPeerMember& m : pit->second.members)
                 v.members.push_back({binary, m.name, m.descriptor,
                                      m.accessFlags, m.isStatic, m.isField,
@@ -1291,6 +1304,355 @@ struct Compiler {
         }
         return *best;
     }
+    // -- nest private access (P7d device round 2) -----------------
+    // DEX has no nestmates: NestHost/NestMembers are Java 11
+    // class-file attributes with no DEX equivalent, and ART
+    // rejects a direct iget/iput/invoke of another class's
+    // private member with IllegalAccessError even between
+    // nestmates (device: anonymous $1 reading the outer peer's
+    // private total). javac<=10 and D8 nest desugaring rewrite
+    // such accesses through a synthetic accessor on the
+    // declaring class; do the same. The accessor is public
+    // static synthetic (not javac's package-private) because a
+    // generated caller class is not guaranteed to share the
+    // owner's package. A private member of a class outside the
+    // nest (external Java class, another peer, a superclass
+    // peer) has no declaring class we can inject an accessor
+    // into and is not Java-accessible either: fail by category
+    // instead of emitting an instruction ART will reject.
+    std::string currentBinary() const {
+        if (ctx.ownerIsProxy) {
+            auto it = ctx.holderByTarget.find(ctx.ownerBinary);
+            if (it != ctx.holderByTarget.end()) return it->second;
+        }
+        return ctx.ownerBinary;
+    }
+    static std::string nestPrefix(const std::string& binary) {
+        size_t dollar = binary.find('$');
+        return dollar == std::string::npos
+                   ? binary
+                   : binary.substr(0, dollar);
+    }
+    std::string nestRootBinary() const {
+        if (!ctx.nestRoot.empty()) return ctx.nestRoot;
+        return nestPrefix(currentBinary());
+    }
+    bool sameNest(const std::string& owner) const {
+        std::string root = nestRootBinary();
+        if (owner == root) return true;
+        if (owner.rfind(root + "$", 0) == 0) return true;
+        auto it = generatedNestRoots.find(owner);
+        return it != generatedNestRoots.end() && it->second == root;
+    }
+    bool privateCrossClass(const MemberInfo& member) const {
+        return (member.access & 0x0002) &&
+               member.owner != currentBinary();
+    }
+    [[noreturn]] void failPrivateAccess(const MemberInfo& member) {
+        fail("private-access",
+             "private member " + member.owner + "." + member.name +
+                 member.descriptor + " is not accessible from " +
+                 currentBinary() +
+                 " (not nestmates; DEX has no nestmate access)");
+    }
+    // Deterministic accessor name for a target: the same
+    // private member reached from several bodies (member pass,
+    // leaf pass) must request the identical accessor so the
+    // injection pass deduplicates it.
+    std::string accessorName(const std::string& kind,
+                             const MemberInfo& member,
+                             const std::string& accessorDesc) {
+        std::string key = kind + "|" + member.owner + "|" +
+                          member.name + "|" + member.descriptor +
+                          (member.isStatic ? "|S" : "|I");
+        uint32_t hash = 2166136261u;
+        for (char c : key) {
+            hash ^= static_cast<uint8_t>(c);
+            hash *= 16777619u;
+        }
+        const char* digits = "0123456789abcdef";
+        std::string base = "access$";
+        for (int i = 7; i >= 0; i--)
+            base += digits[(hash >> (i * 4)) & 0xf];
+        std::string name = base;
+        for (int suffix = 1;; suffix++) {
+            bool clash = false;
+            for (const MemberInfo& m :
+                 viewOf(member.owner).members)
+                if (m.name == name &&
+                    m.descriptor == accessorDesc)
+                    clash = true;
+            for (const TjAccessor& a : accessorRequests)
+                if (a.owner == member.owner &&
+                    a.method.name == name &&
+                    a.method.descriptor == accessorDesc &&
+                    a.kind != kind)
+                    clash = true;
+            if (!clash) return name;
+            name = base + "$" + std::to_string(suffix);
+        }
+    }
+    // Build the accessor method body. Register layout is the
+    // javac shape: scratch (result/object) below the ins.
+    DexMethod buildAccessor(const std::string& kind,
+                            const MemberInfo& member,
+                            const std::string& name,
+                            const std::string& accessorDesc) {
+        DexMethod m;
+        m.name = name;
+        m.descriptor = accessorDesc;
+        auto fixup = [&](DexRefFixup::Kind fk,
+                         const std::string& owner,
+                         const std::string& fname,
+                         const std::string& fdesc) {
+            DexRefFixup f;
+            f.kind = fk;
+            f.codeUnitOffset =
+                static_cast<uint32_t>(m.code.size());
+            f.owner = owner;
+            f.name = fname;
+            f.descriptor = fdesc;
+            m.fixups.push_back(f);
+            m.code.push_back(0);  // index operand placeholder
+        };
+        auto returnOp = [](const std::string& desc) -> uint16_t {
+            if (desc == "V") return 0x000e;
+            if (isWideDesc(desc)) return 0x0010;
+            if (isRefDesc(desc)) return 0x0011;
+            return 0x000f;
+        };
+        if (kind == "synthetic-ctor") {
+            m.accessFlags = 0x0001 | 0x1000 | 0x10000;
+            MethodSig sig = parseMethodDesc(member.descriptor);
+            int words = 1;
+            for (const std::string& pd : sig.params)
+                words += descWords(pd);
+            MethodSig accSig = parseMethodDesc(accessorDesc);
+            int ins = 1;
+            for (const std::string& pd : accSig.params)
+                ins += descWords(pd);
+            m.registersSize = static_cast<uint16_t>(ins);
+            m.insSize = static_cast<uint16_t>(ins);
+            m.outsSize = static_cast<uint16_t>(words);
+            m.code.push_back(
+                static_cast<uint16_t>(0x76 | (words << 8)));
+            fixup(DexRefFixup::Kind::Method,
+                  classDesc(member.owner), "<init>",
+                  member.descriptor);
+            m.code.push_back(0);
+            m.code.push_back(0x000e);
+            return m;
+        }
+        m.accessFlags = 0x0001 | 0x0008 | 0x1000;
+        if (kind == "field-get" || kind == "field-put") {
+            int words = descWords(member.descriptor);
+            int variant = fieldVariant(member.descriptor);
+            if (kind == "field-get") {
+                int objReg = member.isStatic ? -1 : words;
+                m.registersSize =
+                    static_cast<uint16_t>(words +
+                                          (member.isStatic ? 0 : 1));
+                m.insSize = member.isStatic ? 0 : 1;
+                uint8_t op = static_cast<uint8_t>(
+                    (member.isStatic ? 0x60 : 0x52) + variant);
+                m.code.push_back(static_cast<uint16_t>(
+                    op | (member.isStatic ? 0 : (objReg << 12))));
+                fixup(DexRefFixup::Kind::Field,
+                      classDesc(member.owner), member.name,
+                      member.descriptor);
+                m.code.push_back(returnOp(member.descriptor));
+            } else {
+                int valueReg = member.isStatic ? 0 : 1;
+                m.registersSize =
+                    static_cast<uint16_t>(words +
+                                          (member.isStatic ? 0 : 1));
+                m.insSize = m.registersSize;
+                uint8_t op = static_cast<uint8_t>(
+                    (member.isStatic ? 0x67 : 0x59) + variant);
+                m.code.push_back(static_cast<uint16_t>(
+                    op | (valueReg << 8)));
+                fixup(DexRefFixup::Kind::Field,
+                      classDesc(member.owner), member.name,
+                      member.descriptor);
+                m.code.push_back(0x000e);
+            }
+            return m;
+        }
+        if (kind == "ctor-factory") {
+            MethodSig sig = parseMethodDesc(member.descriptor);
+            int paramWords = 0;
+            for (const std::string& pd : sig.params)
+                paramWords += descWords(pd);
+            int blockWords = 1 + paramWords;
+            m.registersSize =
+                static_cast<uint16_t>(blockWords + paramWords);
+            m.insSize = static_cast<uint16_t>(paramWords);
+            m.outsSize = static_cast<uint16_t>(blockWords);
+            m.code.push_back(0x0022);  // new-instance v0
+            fixup(DexRefFixup::Kind::Type, "", "",
+                  classDesc(member.owner));
+            int at = 1;
+            for (const std::string& pd : sig.params) {
+                uint8_t op = isWideDesc(pd) ? 0x05
+                             : isRefDesc(pd) ? 0x08
+                                             : 0x02;
+                m.code.push_back(
+                    static_cast<uint16_t>(op | (at << 8)));
+                m.code.push_back(
+                    static_cast<uint16_t>(blockWords + at - 1));
+                at += descWords(pd);
+            }
+            m.code.push_back(
+                static_cast<uint16_t>(0x76 | (blockWords << 8)));
+            fixup(DexRefFixup::Kind::Method,
+                  classDesc(member.owner), "<init>",
+                  member.descriptor);
+            m.code.push_back(0);
+            m.code.push_back(0x0011);  // return-object v0
+            return m;
+        }
+        // method: forward to the private method on its owner.
+        MethodSig sig = parseMethodDesc(member.descriptor);
+        int insWords = member.isStatic ? 0 : 1;
+        for (const std::string& pd : sig.params)
+            insWords += descWords(pd);
+        int retWords =
+            sig.ret == "V" ? 0 : descWords(sig.ret);
+        m.registersSize =
+            static_cast<uint16_t>(insWords + retWords);
+        m.insSize = static_cast<uint16_t>(insWords);
+        m.outsSize = static_cast<uint16_t>(insWords);
+        uint8_t op = member.isStatic ? 0x77 : 0x76;
+        m.code.push_back(
+            static_cast<uint16_t>(op | (insWords << 8)));
+        fixup(DexRefFixup::Kind::Method, classDesc(member.owner),
+              member.name, member.descriptor);
+        m.code.push_back(static_cast<uint16_t>(retWords));
+        if (sig.ret != "V") {
+            uint8_t mr = isWideDesc(sig.ret) ? 0x0b
+                         : isRefDesc(sig.ret) ? 0x0c
+                                              : 0x0a;
+            m.code.push_back(mr);
+        }
+        m.code.push_back(returnOp(sig.ret));
+        return m;
+    }
+    // Register (or reuse) the accessor for one private nestmate
+    // access site and return it as an invocable member. Counts
+    // the site even when the accessor already exists.
+    MemberInfo requestAccessor(const std::string& kind,
+                               const MemberInfo& member,
+                               const std::string& accessorDesc) {
+        nestAccessSites[kind]++;
+        std::string name = kind == "synthetic-ctor"
+                               ? "<init>"
+                               : accessorName(kind, member,
+                                              accessorDesc);
+        for (const TjAccessor& a : accessorRequests)
+            if (a.owner == member.owner &&
+                a.method.name == name &&
+                a.method.descriptor == accessorDesc) {
+                MemberInfo out;
+                out.owner = member.owner;
+                out.name = name;
+                out.descriptor = accessorDesc;
+                out.access = a.method.accessFlags;
+                out.isStatic = kind != "synthetic-ctor";
+                return out;
+            }
+        TjAccessor accessor;
+        accessor.owner = member.owner;
+        accessor.kind = kind;
+        accessor.method =
+            buildAccessor(kind, member, name, accessorDesc);
+        accessorRequests.push_back(accessor);
+        MemberInfo out;
+        out.owner = member.owner;
+        out.name = name;
+        out.descriptor = accessorDesc;
+        out.access = accessor.method.accessFlags;
+        out.isStatic = kind != "synthetic-ctor";
+        return out;
+    }
+    // Constructor delegation call (this(...)/super(...),
+    // explicit or implicit). A private super-constructor of a
+    // nestmate class cannot be invoke-direct'ed from the
+    // subclass (no nestmate access in DEX); javac's shape is a
+    // synthetic constructor on the superclass with a trailing
+    // dummy parameter, delegating to the private constructor.
+    Value emitDelegation(const MemberInfo& ctor,
+                         const std::vector<Value>& argsIn,
+                         bool usedVarargs) {
+        if (!privateCrossClass(ctor))
+            return emitInvoke(ctor, thisReg, thisDesc, argsIn,
+                              usedVarargs, 0x70);
+        if (!sameNest(ctor.owner)) failPrivateAccess(ctor);
+        std::vector<Value> args = argsIn;
+        if (usedVarargs) {
+            // Materialize the varargs array first: the dummy
+            // parameter trails it, so the synthetic constructor
+            // itself is not varargs.
+            MethodSig vsig = parseMethodDesc(ctor.descriptor);
+            std::string arrayDesc = vsig.params.back();
+            std::string elemDesc = arrayDesc.substr(1);
+            size_t fixed = vsig.params.size() - 1;
+            int count = static_cast<int>(args.size() - fixed);
+            int sizeReg = alloc(1);
+            constInt(sizeReg, count);
+            int arrayReg = alloc(1);
+            emitNewArray(arrayReg, sizeReg, arrayDesc);
+            for (int i = 0; i < count; i++) {
+                int idxReg = alloc(1);
+                constInt(idxReg, i);
+                int valReg = convert(args[fixed + i], elemDesc,
+                                     "constructor vararg");
+                emitArrayStore(arrayReg, idxReg, valReg, elemDesc);
+            }
+            args.resize(fixed);
+            Value array;
+            array.reg = arrayReg;
+            array.desc = arrayDesc;
+            args.push_back(array);
+        }
+        MethodSig sig = parseMethodDesc(ctor.descriptor);
+        std::string accessorDesc;
+        int dummies = 0;
+        for (int k = 1;; k++) {
+            accessorDesc = "(";
+            for (const std::string& pd : sig.params)
+                accessorDesc += pd;
+            for (int i = 0; i < k; i++)
+                accessorDesc += "Ljava/lang/Object;";
+            accessorDesc += ")V";
+            bool clash = false;
+            for (const MemberInfo& m : viewOf(ctor.owner).members)
+                if (m.name == "<init>" &&
+                    m.descriptor == accessorDesc)
+                    clash = true;
+            if (!clash) {
+                dummies = k;
+                break;
+            }
+        }
+        MemberInfo accessor = requestAccessor(
+            "synthetic-ctor", ctor, accessorDesc);
+        for (int i = 0; i < dummies; i++) {
+            Value nullValue = makeValue("Ljava/lang/Object;");
+            constInt(nullValue.reg, 0);
+            args.push_back(nullValue);
+        }
+        return emitInvoke(accessor, thisReg, thisDesc, args,
+                          false, 0x70);
+    }
+    std::string fieldAccessorDesc(const std::string& kind,
+                                  const MemberInfo& field) {
+        std::string desc = "(";
+        if (!field.isStatic) desc += classDesc(field.owner);
+        if (kind == "field-put") desc += field.descriptor;
+        desc += ")";
+        desc += kind == "field-get" ? field.descriptor : "V";
+        return desc;
+    }
     // Emit an invoke of `member` on receiver value (reg -1 = static)
     // with already-compiled argument values; returns result value
     // (desc V with reg -1 for void).
@@ -1298,6 +1660,39 @@ struct Compiler {
                      const std::string& receiverDesc,
                      const std::vector<Value>& args, bool usedVarargs,
                      uint8_t forceOp = 0) {
+        // Private method of another class: ART has no nestmate
+        // access, so route through a synthetic accessor on the
+        // declaring class (same nest only). Constructors are
+        // transformed by their call sites (new -> factory
+        // accessor, super(...) -> synthetic constructor); a
+        // private <init> reaching here is an unhandled shape
+        // and must not emit an illegal invoke-direct.
+        if (privateCrossClass(member)) {
+            if (member.name == "<init>" || !sameNest(member.owner))
+                failPrivateAccess(member);
+            MethodSig msig = parseMethodDesc(member.descriptor);
+            std::string accessorDesc = "(";
+            if (!member.isStatic)
+                accessorDesc += classDesc(member.owner);
+            for (const std::string& pd : msig.params)
+                accessorDesc += pd;
+            accessorDesc += ")" + msig.ret;
+            MemberInfo accessor =
+                requestAccessor("method", member, accessorDesc);
+            std::vector<Value> accessorArgs;
+            if (!member.isStatic) {
+                Value receiver;
+                receiver.reg = receiverReg;
+                receiver.desc = receiverDesc.empty()
+                                    ? classDesc(member.owner)
+                                    : receiverDesc;
+                accessorArgs.push_back(receiver);
+            }
+            for (const Value& arg : args)
+                accessorArgs.push_back(arg);
+            return emitInvoke(accessor, -1, "", accessorArgs,
+                              usedVarargs);
+        }
         MethodSig sig = parseMethodDesc(member.descriptor);
         // Argument block: contiguous words.
         int words = (receiverReg >= 0 ? 1 : 0);
@@ -1416,6 +1811,23 @@ struct Compiler {
         return 0;
     }
     Value emitFieldRead(const MemberInfo& field, int objectReg) {
+        // Private field of a nestmate class: synthetic accessor
+        // (see emitInvoke). Same-class reads stay direct iget.
+        if (privateCrossClass(field)) {
+            if (!sameNest(field.owner)) failPrivateAccess(field);
+            MemberInfo accessor = requestAccessor(
+                "field-get", field,
+                fieldAccessorDesc("field-get", field));
+            std::vector<Value> accessorArgs;
+            if (!field.isStatic) {
+                Value object;
+                object.reg = objectReg;
+                object.desc = classDesc(field.owner);
+                accessorArgs.push_back(object);
+            }
+            return emitInvoke(accessor, -1, "", accessorArgs,
+                              false);
+        }
         Value v = makeValue(field.descriptor);
         uint8_t base = field.isStatic ? 0x60 : 0x52;  // sget / iget
         int valueReg = v.reg, objReg = objectReg;
@@ -1434,6 +1846,23 @@ struct Compiler {
     }
     void emitFieldWrite(const MemberInfo& field, int objectReg,
                         const Value& value) {
+        if (privateCrossClass(field)) {
+            if (!sameNest(field.owner)) failPrivateAccess(field);
+            MemberInfo accessor = requestAccessor(
+                "field-put", field,
+                fieldAccessorDesc("field-put", field));
+            std::vector<Value> accessorArgs;
+            if (!field.isStatic) {
+                Value object;
+                object.reg = objectReg;
+                object.desc = classDesc(field.owner);
+                accessorArgs.push_back(object);
+            }
+            accessorArgs.push_back(value);
+            (void)emitInvoke(accessor, -1, "", accessorArgs,
+                             false);
+            return;
+        }
         int convertedReg = convert(value, field.descriptor,
                                    field.name + " assignment");
         uint8_t base = field.isStatic ? 0x67 : 0x59;  // sput / iput
@@ -1835,6 +2264,7 @@ struct Compiler {
     // Register a model reconstructed from a generated DexClass so
     // later code in the same body resolves its members.
     void registerGeneratedModel(const DexClass& cls) {
+        generatedNestRoots[cls.binaryName] = nestRootBinary();
         TjClassModel model;
         model.binaryName = cls.binaryName;
         model.superBinary = cls.superName.empty()
@@ -1842,6 +2272,7 @@ struct Compiler {
                                 : cls.superName;
         model.interfaces = cls.interfaces;
         model.isInterface = (cls.accessFlags & 0x0200) != 0;
+        model.isEnum = (cls.accessFlags & 0x4000) != 0;
         for (const DexField& f : cls.fields) {
             TjPeerMember m;
             m.name = f.name;
@@ -1864,8 +2295,26 @@ struct Compiler {
     }
     // Lower a sub-body (generated class member) and merge its
     // generated classes into this compiler's collection.
+    // Merge accessor requests + site counts from a sub-result
+    // (deduplicated by owner+name+descriptor).
+    void mergeAccessors(const std::vector<TjAccessor>& accessors,
+                        const std::map<std::string, int>& sites) {
+        for (const TjAccessor& a : accessors) {
+            bool duplicate = false;
+            for (const TjAccessor& have : accessorRequests)
+                if (have.owner == a.owner &&
+                    have.method.name == a.method.name &&
+                    have.method.descriptor ==
+                        a.method.descriptor)
+                    duplicate = true;
+            if (!duplicate) accessorRequests.push_back(a);
+        }
+        for (const auto& kv : sites)
+            nestAccessSites[kv.first] += kv.second;
+    }
     TjResult lowerSubBody(const std::vector<TJStmtPtr>& stmts,
-                          const TjLeafContext& sub) {
+                          const TjLeafContext& sub,
+                          bool mergeAccess = true) {
         TjResult result = runBody(stmts, sub);
         if (result.ok) {
             for (const DexClass& cls : result.generatedClasses) {
@@ -1874,6 +2323,12 @@ struct Compiler {
             }
             anonClasses += result.anonClasses;
             lambdaClasses += result.lambdaClasses;
+            // Probe lowerings (initializer segments re-lowered
+            // into the real constructor/clinit) pass
+            // mergeAccess=false so sites are not double-counted
+            // and accessors come from the real lowering.
+            if (mergeAccess)
+                mergeAccessors(result.accessors, result.nestAccess);
         }
         return result;
     }
@@ -2761,15 +3216,31 @@ struct Compiler {
         std::string binary = binaryOfDesc(desc);
         if (binary.empty())
             fail("unsupported-shape", "new of non-class " + desc);
+        if (viewOf(binary).isEnum && binary != currentBinary())
+            fail("private-access",
+                 "enum " + binary +
+                     " cannot be instantiated outside its own "
+                     "class initializer");
         Value object = makeValue(desc);
-        unit(static_cast<uint16_t>(0x22 | (object.reg << 8)));
-        fixup(DexRefFixup::Kind::Type, "", "", desc);
-        std::vector<Value> args = compileArgs(e.args);
         std::vector<MemberInfo> candidates;
         for (const MemberInfo& m : lookupMembers(binary, "<init>", false))
             if (m.owner == binary) candidates.push_back(m);
         if (candidates.empty())
             fail("unresolved-method", "no constructor on " + binary);
+        // A private constructor of a nestmate class is reached
+        // through a factory accessor on that class (DEX has no
+        // nestmate access); defer new-instance until the
+        // constructor is picked so the factory path emits no
+        // uninitialized object. The common path keeps the
+        // original new-instance-before-arguments order.
+        bool mayFactory = false;
+        for (const MemberInfo& m : candidates)
+            if (privateCrossClass(m)) mayFactory = true;
+        if (!mayFactory) {
+            unit(static_cast<uint16_t>(0x22 | (object.reg << 8)));
+            fixup(DexRefFixup::Kind::Type, "", "", desc);
+        }
+        std::vector<Value> args = compileArgs(e.args);
         bool varargs = false;
         MemberInfo ctor;
         bool picked = false;
@@ -2838,6 +3309,21 @@ struct Compiler {
             ctor = pickOverload(candidates, args,
                                 binary + " constructor", true,
                                 varargs);
+        if (privateCrossClass(ctor)) {
+            if (!sameNest(ctor.owner)) failPrivateAccess(ctor);
+            MethodSig csig = parseMethodDesc(ctor.descriptor);
+            std::string accessorDesc = "(";
+            for (const std::string& pd : csig.params)
+                accessorDesc += pd;
+            accessorDesc += ")" + desc;
+            MemberInfo accessor = requestAccessor(
+                "ctor-factory", ctor, accessorDesc);
+            return emitInvoke(accessor, -1, "", args, varargs);
+        }
+        if (mayFactory) {
+            unit(static_cast<uint16_t>(0x22 | (object.reg << 8)));
+            fixup(DexRefFixup::Kind::Type, "", "", desc);
+        }
         emitInvoke(ctor, object.reg, desc, args, varargs, 0x70);
         return object;
     }
@@ -2974,6 +3460,20 @@ struct Compiler {
                         return lv;
                     }
             }
+            // Static fallback class field (static nested class
+            // assigning an outer static, holder/target statics),
+            // mirroring identValue's read path.
+            if (!ctx.staticFallbackBinary.empty())
+                for (const MemberInfo& f : lookupMembers(
+                         ctx.staticFallbackBinary, e->name, true)) {
+                    if (!f.isStatic) continue;
+                    Lvalue lv;
+                    lv.kind = Lvalue::Field;
+                    lv.field = f;
+                    lv.desc = f.descriptor;
+                    lv.objectReg = -1;
+                    return lv;
+                }
             auto tf = ctx.tFields.find(e->name);
             if (tf != ctx.tFields.end()) {
                 Lvalue lv;
@@ -3805,6 +4305,7 @@ struct Compiler {
                     generatedClasses.push_back(g);
                     registerGeneratedModel(g);
                 }
+                mergeAccessors(nested.accessors, nested.nestAccess);
                 anonClasses += 1 + nested.anonClasses;
                 lambdaClasses += nested.lambdaClasses;
                 localTypes[decl.name] = binary;
@@ -4306,7 +4807,7 @@ struct Compiler {
                          "constructor delegates to itself " +
                              ownDesc);
             }
-            emitInvoke(ctor, thisReg, thisDesc, args, varargs, 0x70);
+            emitDelegation(ctor, args, varargs);
             start = 1;
         }
         if (!hasDelegation) {
@@ -4323,7 +4824,7 @@ struct Compiler {
                 fail("unresolved-method",
                      "no implicit super() constructor on " + super +
                          " (explicit super(...) required)");
-            emitInvoke(ctor, thisReg, thisDesc, {}, false, 0x70);
+            emitDelegation(ctor, {}, false);
         }
         if (!delegatedThis) stmtList(ctx.initStmts);
         std::vector<TJStmtPtr> rest(stmts.begin() +
@@ -4468,6 +4969,10 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
     sub.ownerBinary = spec.binary;
     sub.ownerIsProxy = false;
     sub.receiverDesc = "";
+    if (sub.nestRoot.empty())
+        sub.nestRoot = nestPrefix(enc.ownerBinary.empty()
+                                      ? spec.binary
+                                      : enc.ownerBinary);
     sub.captures = spec.captures;
     sub.tFields.clear();
     sub.tFieldStatic.clear();
@@ -4636,6 +5141,7 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
             registerGeneratedModel(nested.cls);
             for (const DexClass& g : nested.generatedClasses)
                 nestedGenerated.push_back(g);
+            mergeAccessors(nested.accessors, nested.nestAccess);
         } else {
             memberInjected[i] = false;
             memberFail(static_cast<int>(i), m.name, nested.category,
@@ -4791,6 +5297,7 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
         model.superBinary = spec.superBinary;
         model.interfaces = spec.interfaces;
         model.isInterface = spec.isInterface;
+        model.isEnum = spec.isEnum;
         for (const FieldPlan& f : fields) {
             TjPeerMember member;
             member.name = f.field.name;
@@ -4855,7 +5362,8 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
 
     auto lowerMemberBody = [&](const MethodPlan& plan, bool isCtor,
                                const std::vector<TJStmtPtr>& bodyStmts,
-                               const std::vector<TJStmtPtr>& inits) {
+                               const std::vector<TJStmtPtr>& inits,
+                               bool mergeAccess = true) {
         TjLeafContext bodyCtx = sub;
         bodyCtx.methodName = isCtor ? "<init>" : plan.decl.name;
         bodyCtx.isStatic = !isCtor && (plan.access & 0x0008) != 0;
@@ -4885,7 +5393,7 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
         if (!spec.captures.empty() || !spec.outerBinary.empty()) {
             // (captures/outer already in sub)
         }
-        return lowerSubBody(bodyStmts, bodyCtx);
+        return lowerSubBody(bodyStmts, bodyCtx, mergeAccess);
     };
 
     // Instance initializer segments: test each segment in a
@@ -4901,7 +5409,8 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
             probe.descriptor = ctors[0].descriptor;
             probe.paramDescs = ctors[0].paramDescs;
             probe.access = ctors[0].access;
-            TjResult test = lowerMemberBody(probe, true, {}, seg.stmts);
+            TjResult test =
+                lowerMemberBody(probe, true, {}, seg.stmts, false);
             if (!test.ok) {
                 if (seg.memberIndex >= 0)
                     memberInjected[seg.memberIndex] = false;
@@ -5404,7 +5913,7 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
             probeCtx.isClinit = true;
             probeCtx.returnDesc = "V";
             probeCtx.accessOverride = 0x0008 | 0x10000;
-            TjResult test = lowerSubBody(seg.stmts, probeCtx);
+            TjResult test = lowerSubBody(seg.stmts, probeCtx, false);
             if (!test.ok) {
                 if (seg.memberIndex >= 0)
                     memberInjected[seg.memberIndex] = false;
@@ -5721,6 +6230,7 @@ int Compiler::generateLambda(const Value& v, const std::string& to,
         peers[spec.binary] = model;
     }
     TjLeafContext sub = ctx;
+    sub.nestRoot = nestRootBinary();
     sub.ownerBinary = spec.binary;
     sub.ownerIsProxy = false;
     sub.receiverDesc = "";
@@ -5894,6 +6404,8 @@ TjClassResult Compiler::generateNested(
     if (outerInstance) spec.outerBinary = enclosing.ownerBinary;
     spec.captures = captures;
     size_t generatedBefore = generatedClasses.size();
+    size_t accessorsBefore = accessorRequests.size();
+    std::map<std::string, int> sitesBefore = nestAccessSites;
     int anonBefore = anonClasses;
     int lambdaBefore = lambdaClasses;
     try {
@@ -5901,6 +6413,11 @@ TjClassResult Compiler::generateNested(
     } catch (const Fail& f) {
         result.category = f.category;
         result.detail = f.detail;
+        generatedClasses.resize(generatedBefore);
+        accessorRequests.resize(accessorsBefore);
+        nestAccessSites = sitesBefore;
+        anonClasses = anonBefore;
+        lambdaClasses = lambdaBefore;
         return result;
     }
     result.ok = true;
@@ -5910,6 +6427,15 @@ TjClassResult Compiler::generateNested(
          k++)
         result.generatedClasses.push_back(generatedClasses[k]);
     generatedClasses.resize(generatedBefore);
+    for (size_t k = accessorsBefore; k < accessorRequests.size();
+         k++)
+        result.accessors.push_back(accessorRequests[k]);
+    accessorRequests.resize(accessorsBefore);
+    for (const auto& kv : nestAccessSites) {
+        int delta = kv.second - sitesBefore[kv.first];
+        if (delta > 0) result.nestAccess[kv.first] = delta;
+    }
+    nestAccessSites = sitesBefore;
     anonClasses = anonBefore;
     lambdaClasses = lambdaBefore;
     return result;
@@ -5931,6 +6457,8 @@ TjResult runBody(const std::vector<TJStmtPtr>& stmts,
         result.generatedClasses = compiler.generatedClasses;
         result.anonClasses = compiler.anonClasses;
         result.lambdaClasses = compiler.lambdaClasses;
+        result.accessors = compiler.accessorRequests;
+        result.nestAccess = compiler.nestAccessSites;
         result.ok = true;
     } catch (const Fail& f) {
         result.ok = false;
@@ -6012,6 +6540,8 @@ TjClassResult lowerClassMembers(
     result.generatedClasses = compiler.generatedClasses;
     result.anonClasses = compiler.anonClasses;
     result.lambdaClasses = compiler.lambdaClasses;
+    result.accessors = compiler.accessorRequests;
+    result.nestAccess = compiler.nestAccessSites;
     return result;
 }
 

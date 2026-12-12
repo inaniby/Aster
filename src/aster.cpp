@@ -10355,6 +10355,10 @@ struct P7DegradeSummary {
     std::map<std::string, int> memberKindTotal, memberKindInjected;
     int anonClasses = 0;
     int lambdaClasses = 0;
+    // Private nestmate access sites rewritten to synthetic
+    // access$ accessor calls, by kind (DEX has no nestmates).
+    std::map<std::string, int> nestAccess;
+    int nestAccessors = 0;  // distinct accessors requested
 };
 static P7DegradeSummary p7DegradeSummary(
         const aster::TProgram& program,
@@ -10432,6 +10436,11 @@ static int runLowerT(int argc,char**argv){
                 std::cout<<" "<<kv.first<<"="
                          <<degrade.memberKindInjected[kv.first]
                          <<"/"<<kv.second;
+            std::cout<<"\n";
+            std::cout<<"code-nest-access accessors="
+                     <<degrade.nestAccessors;
+            for(const auto& kv:degrade.nestAccess)
+                std::cout<<" "<<kv.first<<"="<<kv.second;
             std::cout<<"\n";
         }
         for(const auto& note:result.notes)
@@ -10778,6 +10787,8 @@ struct P7MemberResult {
         std::string descriptor;
     };
     std::vector<DegradedMethod> degradedMethods;
+    std::vector<aster::dex::TjAccessor> accessors;
+    std::map<std::string, int> nestAccess;
 };
 struct P7DegradeResult {
     std::map<std::string, aster::dex::TjClassModel> peers;
@@ -10804,6 +10815,10 @@ struct P7DegradeResult {
     std::map<std::string, int> memberKindTotal, memberKindInjected;
     int anonClasses = 0;
     int lambdaClasses = 0;
+    // Synthetic nest accessors requested by member/leaf bodies
+    // (deduplicated at injection) + rewritten site counts.
+    std::vector<aster::dex::TjAccessor> accessors;
+    std::map<std::string, int> nestAccess;
 };
 
 static std::string p7TypeNameOf(const aster::TTypeRef& type) {
@@ -11154,6 +11169,7 @@ static P7DegradeResult p7DegradeLeaves(
                     nested.isInterface =
                         decl.nestedKind == "interface" ||
                         decl.nestedKind == "@interface";
+                    nested.isEnum = decl.nestedKind == "enum";
                     bool isEnum = decl.nestedKind == "enum";
                     for (const auto& m : decl.nestedMembers)
                         if (m.kind ==
@@ -11591,6 +11607,7 @@ static P7DegradeResult p7DegradeLeaves(
             ctx.tFields = fields.first;
             ctx.tFieldStatic = fields.second;
             ctx.anonSeed = ownerBinary + "$members";
+            ctx.nestRoot = ownerBinary;
             for (const auto& kv : out.holderBinary)
                 ctx.holderByTarget[out.tClassBinary[kv.first]] =
                     kv.second;
@@ -11622,6 +11639,12 @@ static P7DegradeResult p7DegradeLeaves(
                     result.fieldConstants[field.name] =
                         *field.constantValue;
             result.generatedClasses = lowered.generatedClasses;
+            result.accessors = lowered.accessors;
+            result.nestAccess = lowered.nestAccess;
+            for (const auto& accessor : lowered.accessors)
+                out.accessors.push_back(accessor);
+            for (const auto& kv : lowered.nestAccess)
+                out.nestAccess[kv.first] += kv.second;
             result.total += lowered.membersTotal;
             result.injected += lowered.membersInjected;
             for (const auto& kv : lowered.memberCategories)
@@ -11907,7 +11930,18 @@ static P7DegradeResult p7DegradeLeaves(
         ctx.tFields = fields.first;
         ctx.tFieldStatic = fields.second;
         ctx.nestedTypes = out.nestedTypesByOwner[leaf.owner];
-        ctx.anonSeed = ctx.ownerBinary + "$" +
+        // Nest host is the peer (or proxy holder), and generated
+        // anonymous/lambda/local classes are seeded from it so
+        // they live in the peer package, not the proxy target's
+        // package (a class defined in android.* from a leaf of
+        // a Context proxy could not reach the holder's private
+        // members even through an accessor on the holder if the
+        // accessor were package-private, and its binary name
+        // would not carry the nest host as prefix).
+        ctx.nestRoot = ctx.ownerIsProxy
+                           ? out.holderBinary[leaf.owner]
+                           : ctx.ownerBinary;
+        ctx.anonSeed = ctx.nestRoot + "$" +
                        aster::cnMangleSymbolPart(leaf.member) +
                        std::to_string(leaf.line);
         if (ctx.ownerIsProxy)
@@ -11926,6 +11960,14 @@ static P7DegradeResult p7DegradeLeaves(
                 out.memberResults[leaf.owner];
             for (const auto& generated : result.generatedClasses)
                 ownerResult.generatedClasses.push_back(generated);
+            for (const auto& accessor : result.accessors) {
+                ownerResult.accessors.push_back(accessor);
+                out.accessors.push_back(accessor);
+            }
+            for (const auto& kv : result.nestAccess) {
+                ownerResult.nestAccess[kv.first] += kv.second;
+                out.nestAccess[kv.first] += kv.second;
+            }
             out.anonClasses += result.anonClasses;
             out.lambdaClasses += result.lambdaClasses;
         } else if (leaf.isBlock) {
@@ -11993,6 +12035,15 @@ static P7DegradeSummary p7DegradeSummary(
     summary.memberKindInjected = degraded.memberKindInjected;
     summary.anonClasses = degraded.anonClasses;
     summary.lambdaClasses = degraded.lambdaClasses;
+    summary.nestAccess = degraded.nestAccess;
+    {
+        std::set<std::tuple<std::string, std::string, std::string>>
+            distinct;
+        for (const auto& accessor : degraded.accessors)
+            distinct.insert({accessor.owner, accessor.method.name,
+                             accessor.method.descriptor});
+        summary.nestAccessors = static_cast<int>(distinct.size());
+    }
     if (std::getenv("ASTER_P7_DEBUG")) {
         for (const auto& kv : degraded.memberResults)
             for (const std::string& failure : kv.second.failures)
@@ -14653,6 +14704,71 @@ static int runBuildTApk(int argc,char**argv){
                  <<converted.stats.convertedMethods<<" methods, excluded "
                  <<converted.stats.excludedClasses<<" classes\n";
         for(auto& cls:converted.classes)dexClasses.push_back(std::move(cls));
+    }
+    // Synthetic nest accessors: private nestmate accesses in
+    // degraded bodies call access$ methods on the declaring
+    // class (DEX/ART has no nestmate access). Inject each
+    // requested accessor into its owner class definition now
+    // that every peer/generated class is assembled; a request
+    // whose owner is not in the APK is a build error, never a
+    // dangling call site.
+    {
+        int injectedAccessors = 0;
+        std::set<std::tuple<std::string, std::string, std::string>>
+            seenAccessors;
+        // Only accessors requested by bodies of selected peers:
+        // degrade lowers every leaf/member, but bodies of
+        // unselected classes are not emitted (--no-peer-auto),
+        // so their accessor requests must not dangle either.
+        std::vector<aster::dex::TjAccessor> wantedAccessors;
+        for (const auto& peer : peers) {
+            auto memberIt = degrade.memberResults.find(peer.tName);
+            if (memberIt == degrade.memberResults.end()) continue;
+            for (const auto& accessor : memberIt->second.accessors)
+                wantedAccessors.push_back(accessor);
+        }
+        for (const auto& accessor : wantedAccessors) {
+            auto key = std::make_tuple(accessor.owner,
+                                       accessor.method.name,
+                                       accessor.method.descriptor);
+            if (!seenAccessors.insert(key).second) continue;
+            aster::dex::DexClass* ownerClass = nullptr;
+            for (auto& cls : dexClasses)
+                if (cls.binaryName == accessor.owner)
+                    ownerClass = &cls;
+            if (!ownerClass)
+                throw Error(
+                    "build-t-apk: nest accessor " +
+                    accessor.method.name +
+                    accessor.method.descriptor + " owner class " +
+                    accessor.owner +
+                    " is not in the APK (private nestmate access "
+                    "would dangle)");
+            bool duplicate = false;
+            for (const auto& method : ownerClass->methods)
+                if (method.name == accessor.method.name &&
+                    method.descriptor ==
+                        accessor.method.descriptor)
+                    duplicate = true;
+            if (duplicate) continue;
+            ownerClass->methods.push_back(accessor.method);
+            injectedAccessors++;
+        }
+        if (injectedAccessors > 0) {
+            int nestSites = 0;
+            for (const auto& peer : peers) {
+                auto memberIt =
+                    degrade.memberResults.find(peer.tName);
+                if (memberIt == degrade.memberResults.end())
+                    continue;
+                for (const auto& kv : memberIt->second.nestAccess)
+                    nestSites += kv.second;
+            }
+            std::cerr << "aster build-t-apk: nest accessors "
+                      << injectedAccessors << " injected for "
+                      << nestSites
+                      << " private nestmate access site(s)\n";
+        }
     }
     std::vector<aster::dex::DexFile> dexFiles=
         aster::dex::emitDexFiles(dexClasses,{carrierBinary});

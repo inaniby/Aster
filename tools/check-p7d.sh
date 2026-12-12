@@ -33,10 +33,30 @@
 #      OLD_P7_MEMBER_ACTIVITY_APK / OLD_P7_MEMBER_NATIVE_APK set
 #      (first device packages) they must lack the bridge and
 #      the exc= log (old-fail).
+#   5. Nest private access (P7d device fix round 2): DEX/ART
+#      has no nestmates, so anonymous/lambda/nested classes
+#      reaching a nestmate's private field/method (and the
+#      reverse) go through synthetic public static access$
+#      accessors on the declaring class, private constructors
+#      through a factory accessor / synthetic constructor.
+#      The demo $1/$2/$Inner must invoke-static access$ instead
+#      of iget-ing the outer peer's private total/seed (device
+#      IllegalAccessError, compute=0), the independent
+#      verifier's dex private-access check must PASS the new
+#      packages and FAIL the round-2 device packages
+#      (OLD2_P7_MEMBER_*_APK) naming total/seed, and a nest
+#      probe covering every form (field get/put instance and
+#      static, method instance and static, reverse inner
+#      access, lambda, method reference, local class, private
+#      constructor factory, private super-constructor) must
+#      build + verify with no private-access violation. The
+#      77-file program nest-access site counts are asserted
+#      with floors (accessors/field-get/field-put/method).
 # Env: ASTER (default build/aster; built under flock if missing),
 # ASTER_OLD (optional pre-segment binary), P7_DEMO_OUT (optional
 # directory to copy the demo APKs into for device handoff),
-# OLD_P7_MEMBER_*_APK (optional first device packages).
+# OLD_P7_MEMBER_*_APK (first device packages),
+# OLD2_P7_MEMBER_*_APK (round-2 device packages).
 set -eu
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 cd "$REPO"
@@ -115,10 +135,21 @@ for k, v in cats.items():
     assert v <= ceilings[k], (k, v, ceilings[k])
 assert sum(cats.values()) == member_total - member_injected, \
     (cats, member_injected, member_total)
+na = re.search(r"^code-nest-access (.*)$", text, re.M)
+assert na, "code-nest-access line missing"
+nest = dict((k, int(v)) for k, v in
+            re.findall(r"([\w-]+)=(\d+)", na.group(1)))
+# Floors measured 2026-12-12: 49 private nestmate sites in the
+# 77-file program rewritten to 25 distinct accessors; counts
+# may only grow as more bodies degrade.
+assert nest.get("accessors", 0) >= 25, nest
+assert nest.get("field-get", 0) >= 38, nest
+assert nest.get("field-put", 0) >= 9, nest
+assert nest.get("method", 0) >= 2, nest
 print("member injected %d/%d anon %d lambda %d placeholder %d "
-      "member categories %s" % (member_injected, member_total,
-                                anon_classes, lambda_classes,
-                                placeholder, cats))
+      "member categories %s nest-access %s"
+      % (member_injected, member_total, anon_classes,
+         lambda_classes, placeholder, cats, nest))
 PYEOF
 pass "77-file member injection counts"
 
@@ -162,6 +193,8 @@ for carrier in activity native; do
         || fail "register types check missing"
     grep -q "PASS .*field-access types" "$WORK/verify-$carrier.out" \
         || fail "field-access types check missing"
+    grep -q "PASS dex private-access" "$WORK/verify-$carrier.out" \
+        || fail "dex private-access check missing"
     echo "p7-member-$carrier.apk $(sha256sum "$WORK/p7-member-$carrier.apk" | cut -d' ' -f1) $(wc -c < "$WORK/p7-member-$carrier.apk") bytes"
     if [ -n "${P7_DEMO_OUT:-}" ]; then
         mkdir -p "$P7_DEMO_OUT"
@@ -395,6 +428,310 @@ if [ -x "$DEXDUMP" ]; then
         || fail "probe bridges not BRIDGE SYNTHETIC"
 fi
 pass "parameter-narrowing bridges compare/apply (new-pass)"
+
+echo "== nest private access: synthetic accessors (P7d device fix round 2) =="
+# Independent DEX parse (format spec offsets + opcode lengths,
+# not the emitter): resolve every field/invoke reference site
+# against the defined classes and report private-access
+# violations (private member reached from another class --
+# ART IllegalAccessError, DEX has no nestmates), plus the
+# access$ accessor shape on the demo peer.
+cat > "$WORK/nest-check.py" <<'PYEOF'
+import struct, sys, zipfile
+def u16(d, o): return struct.unpack_from("<H", d, o)[0]
+def u32(d, o): return struct.unpack_from("<I", d, o)[0]
+def uleb(d, o):
+    r = s = 0
+    while True:
+        b = d[o]; o += 1; r |= (b & 0x7f) << s
+        if not b & 0x80: return r, o
+        s += 7
+def string_at(d, idx):
+    off = u32(d, u32(d, 60) + idx * 4)
+    _, p = uleb(d, off)
+    return d[p:d.index(b"\x00", p)].decode("utf-8", "replace")
+def type_at(d, idx):
+    return string_at(d, u32(d, u32(d, 68) + idx * 4))
+def proto_at(d, idx):
+    off = u32(d, 76) + idx * 12
+    ret = type_at(d, u32(d, off + 4))
+    params_off = u32(d, off + 8)
+    params = ""
+    if params_off:
+        for i in range(u32(d, params_off)):
+            params += type_at(d, u16(d, params_off + 4 + i * 2))
+    return "(" + params + ")" + ret
+def field_at(d, idx):
+    off = u32(d, 84) + idx * 8
+    return (type_at(d, u16(d, off)), string_at(d, u32(d, off + 4)),
+            type_at(d, u16(d, off + 2)))
+def method_at(d, idx):
+    off = u32(d, 92) + idx * 8
+    return (type_at(d, u16(d, off)), string_at(d, u32(d, off + 4)),
+            proto_at(d, u16(d, off + 2)))
+def binary(desc):
+    return desc[1:-1] if desc.startswith("L") and desc.endswith(";") else ""
+# DEX opcode lengths in code units, from the instruction
+# format table (payloads handled separately).
+LENGTHS = [1]*256
+for lo, hi, n in [(0x02,0x02,2),(0x03,0x03,3),(0x05,0x05,2),
+                  (0x06,0x06,3),(0x08,0x08,2),(0x09,0x09,3),
+                  (0x13,0x13,2),(0x14,0x14,3),(0x15,0x16,2),
+                  (0x17,0x17,3),(0x18,0x18,5),(0x19,0x1a,2),
+                  (0x1b,0x1b,3),(0x1c,0x1c,2),(0x1f,0x20,2),
+                  (0x22,0x23,2),(0x24,0x26,3),(0x29,0x29,2),
+                  (0x2a,0x2c,3),(0x2d,0x6d,2),(0x6e,0x78,3),
+                  (0x90,0xaf,2),(0xd0,0xe2,2),(0xfa,0xfb,4),
+                  (0xfc,0xfd,3),(0xfe,0xff,2)]:
+    for op in range(lo, hi + 1):
+        LENGTHS[op] = n
+def parse(path):
+    d = zipfile.ZipFile(path).read("classes.dex")
+    defined = {}
+    sites = []
+    class_size, class_off = u32(d, 96), u32(d, 100)
+    for ci in range(class_size):
+        base = class_off + ci * 32
+        desc = type_at(d, u32(d, base))
+        super_idx = u32(d, base + 8)
+        cls = {"super": binary(type_at(d, super_idx))
+               if super_idx != 0xffffffff else "",
+               "fields": {}, "methods": {}}
+        defined[binary(desc)] = cls
+        data_off = u32(d, base + 24)
+        if not data_off:
+            continue
+        p = data_off
+        sf, p = uleb(d, p); inf, p = uleb(d, p)
+        dm, p = uleb(d, p); vm, p = uleb(d, p)
+        for count in (sf, inf):
+            idx = 0
+            for _ in range(count):
+                diff, p = uleb(d, p); idx += diff
+                access, p = uleb(d, p)
+                _, name, fdesc = field_at(d, idx)
+                cls["fields"][(name, fdesc)] = access
+        for count in (dm, vm):
+            idx = 0
+            for _ in range(count):
+                diff, p = uleb(d, p); idx += diff
+                access, p = uleb(d, p); code_off, p = uleb(d, p)
+                _, name, mdesc = method_at(d, idx)
+                cls["methods"][(name, mdesc)] = access
+                if not code_off:
+                    continue
+                insns = u32(d, code_off + 12)
+                pc = 0
+                while pc < insns:
+                    unit = u16(d, code_off + 16 + pc * 2)
+                    op = unit & 0xff
+                    if op == 0 and (unit >> 8) != 0:
+                        ident = unit >> 8
+                        if ident == 1:
+                            pc += 4 + 2 * u16(d, code_off + 16 + (pc + 1) * 2)
+                        elif ident == 2:
+                            pc += 2 + 4 * u16(d, code_off + 16 + (pc + 1) * 2)
+                        elif ident == 3:
+                            width = u16(d, code_off + 16 + (pc + 1) * 2)
+                            count = u32(d, code_off + 16 + (pc + 2) * 2)
+                            pc += 4 + (width * count + 1) // 2
+                        else:
+                            pc += 1
+                        continue
+                    if 0x52 <= op <= 0x6d:
+                        ref = u16(d, code_off + 16 + (pc + 1) * 2)
+                        owner, mname, mdesc2 = field_at(d, ref)
+                        sites.append((binary(desc), binary(owner),
+                                      mname, mdesc2, True, op))
+                    elif 0x6e <= op <= 0x78 and op != 0x73:
+                        ref = u16(d, code_off + 16 + (pc + 1) * 2)
+                        owner, mname, mdesc2 = method_at(d, ref)
+                        sites.append((binary(desc), binary(owner),
+                                      mname, mdesc2, False, op))
+                    pc += LENGTHS[op]
+    violations = []
+    for frm, owner, mname, mdesc, is_field, op in sites:
+        cur, seen = owner, set()
+        while cur and cur in defined and cur not in seen:
+            seen.add(cur)
+            members = defined[cur]["fields" if is_field else "methods"]
+            if (mname, mdesc) in members:
+                if members[(mname, mdesc)] & 0x0002 and frm != cur:
+                    violations.append((frm, cur, mname, mdesc))
+                break
+            cur = defined[cur]["super"]
+    return defined, sites, violations
+mode, paths = sys.argv[1], sys.argv[2:]
+for path in paths:
+    defined, sites, violations = parse(path)
+    accessors = [(cls, name, desc, access)
+                 for cls, c in defined.items()
+                 for (name, desc), access in c["methods"].items()
+                 if name.startswith("access$")]
+    print(path, "private-access violations", len(violations),
+          "accessors", len(accessors))
+    for v in violations[:5]:
+        print("  violation", v)
+    if mode == "new":
+        assert not violations, (path, violations)
+        peer = None
+        for cls, c in defined.items():
+            if (("total", "I") in c["fields"] and
+                    ("seed", "I") in c["fields"] and
+                    c["fields"][("total", "I")] & 0x0002):
+                peer = cls
+        assert peer, (path, "demo peer with private total/seed missing")
+        peer_accessors = [a for a in accessors if a[0] == peer]
+        assert len(peer_accessors) >= 2, (path, peer_accessors)
+        for _, name, desc, access in peer_accessors:
+            assert access == 0x1009, (path, name, hex(access))
+            assert desc == "(L%s;)I" % peer, (path, name, desc)
+        for suffix in ("$1", "$2", "$Inner"):
+            caller = peer + suffix
+            calls = [s for s in sites
+                     if s[0] == caller and s[1] == peer and
+                     s[2].startswith("access$") and s[5] == 0x71]
+            assert calls, (path, caller, "no invoke-static access$")
+            direct = [s for s in sites
+                      if s[0] == caller and s[1] == peer and
+                      s[2] in ("total", "seed")]
+            assert not direct, (path, caller, direct)
+    elif mode == "old":
+        assert len(violations) >= 3, (path, violations)
+        assert any(v[2] == "total" for v in violations), violations
+        assert any(v[2] == "seed" for v in violations), violations
+        assert not accessors, (path, accessors)
+    elif mode == "probe":
+        assert not violations, (path, violations)
+        assert len(accessors) >= 10, (path, accessors)
+        for _, name, desc, access in accessors:
+            assert access == 0x1009, (path, name, hex(access))
+        synthetic_ctors = [(cls, desc)
+                           for cls, c in defined.items()
+                           for (name, desc), access
+                           in c["methods"].items()
+                           if name == "<init>" and access & 0x1000]
+        assert synthetic_ctors, (path, "synthetic constructor missing")
+        factories = [a for a in accessors
+                     if a[0].endswith("$Nested") and
+                     a[2].endswith("L%s;" % a[0])]
+        assert factories, (path, "private constructor factory missing")
+print(mode, "nest check ok")
+PYEOF
+python3 "$WORK/nest-check.py" new \
+    "$WORK/p7-member-activity.apk" "$WORK/p7-member-native.apk" \
+    || fail "nest accessors in new demo packages"
+pass "demo \$1/\$2/\$Inner invoke-static access\$ (new-pass)"
+for old_var in OLD2_P7_MEMBER_ACTIVITY_APK OLD2_P7_MEMBER_NATIVE_APK; do
+    eval "old_path=\${$old_var:-}"
+    if [ -n "$old_path" ]; then
+        python3 "$WORK/nest-check.py" old "$old_path" \
+            || fail "$old_var does not reproduce private nest access"
+        pass "$old_var direct private iget, no accessors (old-fail)"
+        if "$ASTER" verify-t-apk "$old_path" \
+                >"$WORK/old2-verify.out" 2>&1; then
+            fail "$old_var unexpectedly passes verifier"
+        fi
+        grep -q "FAIL dex private-access" "$WORK/old2-verify.out" \
+            || { cat "$WORK/old2-verify.out" >&2; \
+                 fail "$old_var verifier failure is not private-access"; }
+        grep -q "total" "$WORK/old2-verify.out" \
+            || fail "$old_var private-access failure does not name total"
+        pass "$old_var verifier FAILs dex private-access naming total (old-fail)"
+    fi
+done
+
+echo "== nest probe: every private-access form =="
+mkdir -p "$WORK/nest-probe"
+cat > "$WORK/nest-probe/main.t" <<'TEOF'
+包名 示例.巢探针
+类 探针盒
+    @code
+    private int value = 10;
+    private static int staticValue = 20;
+    private int secret() { return 3; }
+    private static int staticSecret() { return 4; }
+    class Inner {
+        private int hidden = 5;
+        private int hiddenMethod() { return 6; }
+        int readOuter() { value += 1; return value + secret(); }
+    }
+    static class Nested {
+        private Nested() {}
+        int readStatic() {
+            staticValue += 2;
+            return staticValue + staticSecret();
+        }
+    }
+    private static class SecretBase {
+        private int baseValue;
+        private SecretBase(int v) { baseValue = v; }
+        int getBase() { return baseValue; }
+    }
+    public int run() {
+        Inner inner = new Inner();
+        int a = inner.readOuter();
+        int b = inner.hidden + inner.hiddenMethod();
+        inner.hidden = 7;
+        b += inner.hidden;
+        Nested nested = new Nested();
+        int c = nested.readStatic();
+        java.util.concurrent.Callable<Integer> anon =
+            new java.util.concurrent.Callable<Integer>() {
+                public Integer call() {
+                    return value + staticValue + secret()
+                        + staticSecret();
+                }
+            };
+        java.util.function.IntSupplier lambda =
+            () -> value + staticValue;
+        java.util.function.IntSupplier ref = this::secret;
+        SecretBase anonBase = new SecretBase(9) {
+            int extra() { return 1; }
+        };
+        class Local {
+            private int localHidden = 2;
+            int read() { return localHidden + value; }
+        }
+        Local local = new Local();
+        int d = local.read() + local.localHidden;
+        try {
+            return a + b + c + anon.call() + lambda.getAsInt()
+                + ref.getAsInt() + anonBase.getBase() + d;
+        } catch (Exception e) {
+            return -1;
+        }
+    }
+    @end
+    方法 跑() : 整数
+        code return run();
+    结束 方法
+结束 类
+类 主窗口
+    @组件配置({内容="巢探针", 宽度=-1, 高度=-2}, 父布局=根布局)
+    变量 状态框 : 文本框
+    事件 主窗口:创建完毕()
+        变量 盒子 : 探针盒 = 创建 探针盒()
+        显示问候([[TD-NEST ]] + 整数到文本(盒子.跑()))
+    结束 事件
+结束 类
+TEOF
+"$ASTER" build-t-apk --carrier activity \
+    --package com.example.nestprobe --label 巢探针 \
+    --so-name nestprobe "$WORK/nest-probe/main.t" \
+    -o "$WORK/nest-probe.apk" >"$WORK/nest-probe.log" 2>&1 \
+    || { cat "$WORK/nest-probe.log" >&2; fail "nest probe build"; }
+grep -q "nest accessors" "$WORK/nest-probe.log" \
+    || fail "nest probe injected no accessors"
+"$ASTER" verify-t-apk "$WORK/nest-probe.apk" \
+    >"$WORK/nest-probe-verify.out" 2>&1 \
+    || { cat "$WORK/nest-probe-verify.out" >&2; \
+         fail "nest probe verify"; }
+grep -q "PASS dex private-access" "$WORK/nest-probe-verify.out" \
+    || fail "nest probe private-access check missing"
+python3 "$WORK/nest-check.py" probe "$WORK/nest-probe.apk" \
+    || fail "nest probe accessor forms"
+pass "nest probe all forms build + verify (new-pass)"
 
 echo "== old-fail / new-pass =="
 if "$ASTER" build-t-apk --carrier activity \

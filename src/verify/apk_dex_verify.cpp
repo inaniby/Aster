@@ -35,6 +35,17 @@ struct DefinedClass {
 struct Checker {
     Report rep;
     std::vector<DefinedClass> definedClasses;  // across all DEXes
+    // Field/method reference sites for the private-access
+    // check, resolved after every DEX is read (the declaring
+    // class may live in a later DEX than the reference).
+    struct AccessSite {
+        std::string from;       // containing class binary
+        std::string owner;      // reference owner binary
+        std::string member;
+        std::string descriptor;
+        bool isField = false;
+    };
+    std::vector<AccessSite> accessSites;
     Checker() { rep.ok = true; }
     void pass(const std::string& name, const std::string& detail = "") {
         rep.lines.push_back("PASS " + name +
@@ -1196,7 +1207,8 @@ std::string checkRegisterTypes(const DexInfo& d,
 // Appends at most one FAIL line per sub-check category via `bad`.
 void checkCodeItem(Checker& ck, const DexInfo& d, const std::string& name,
                    uint32_t off, uint32_t methodIdx,
-                   uint32_t accessFlags) {
+                   uint32_t accessFlags,
+                   const std::string& containingBinary) {
     const Bytes& b = d.b;
     std::string at = name + " code@" + num(off);
     if (off % 4 != 0 || !b.ok(off, 16)) {
@@ -1513,6 +1525,35 @@ void checkCodeItem(Checker& ck, const DexInfo& d, const std::string& name,
                     kVariants[variant] + " (" + hex32(op) +
                     ") on " + desc + " field " + fid.owner + "." +
                     fid.name + ":" + desc + " at " + num(pc);
+        }
+        // Access sites for the private-access check below:
+        // every iget/iput/sget/sput and invoke-* reference,
+        // with its containing class. Resolution against the
+        // defined classes happens after all DEXes are read.
+        if (!containingBinary.empty()) {
+            auto binaryOf = [](const std::string& desc) {
+                if (desc.size() >= 3 && desc.front() == 'L' &&
+                    desc.back() == ';')
+                    return desc.substr(1, desc.size() - 2);
+                return std::string();
+            };
+            if (op >= 0x52 && op <= 0x6d &&
+                refIdx < d.fieldIds.size()) {
+                const DexInfo::FieldId& fid = d.fieldIds[refIdx];
+                std::string owner = binaryOf(fid.owner);
+                if (!owner.empty())
+                    ck.accessSites.push_back(
+                        {containingBinary, owner, fid.name,
+                         fid.descriptor, true});
+            } else if (op >= 0x6e && op <= 0x78 && op != 0x73 &&
+                       refIdx < d.methodIds.size()) {
+                const DexInfo::MethodId& mid = d.methodIds[refIdx];
+                std::string owner = binaryOf(mid.owner);
+                if (!owner.empty())
+                    ck.accessSites.push_back(
+                        {containingBinary, owner, mid.name,
+                         mid.descriptor, false});
+            }
         }
         // Branch / payload targets (boundary check after decode).
         int64_t branchTarget = -1, payloadTarget = -1;
@@ -2010,7 +2051,10 @@ void verifyDexInto(Checker& ck, const std::vector<uint8_t>& bytes,
     // Class defs + class_data + code items.
     bool classesOk = true;
     std::string classErr;
-    struct CodeRef { uint32_t off; uint32_t methodIdx; uint32_t access; };
+    struct CodeRef {
+        uint32_t off; uint32_t methodIdx; uint32_t access;
+        std::string binary;
+    };
     std::vector<CodeRef> codeRefs;
     if (b.ok(d.classOff, size_t(d.classCount) * 32)) {
         // DEX format, class_def_item: entries are sorted by
@@ -2127,7 +2171,9 @@ void verifyDexInto(Checker& ck, const std::vector<uint8_t>& bytes,
                             {d.methodIds[idx].name,
                              d.methodIds[idx].descriptor, access,
                              codeOff != 0});
-                    if (codeOff != 0) codeRefs.push_back({codeOff, idx, access});
+                    if (codeOff != 0)
+                        codeRefs.push_back(
+                            {codeOff, idx, access, defined.binary});
                     else if (!(access & 0x0400) && !(access & 0x0100))
                         bad("method without code is neither abstract nor native");
                     // DEX format / JVMS constructor shape: <init>
@@ -2246,8 +2292,80 @@ void verifyDexInto(Checker& ck, const std::vector<uint8_t>& bytes,
                                              : ""))
                        : classErr);
     for (auto& cr : codeRefs)
-        checkCodeItem(ck, d, name, cr.off, cr.methodIdx, cr.access);
+        checkCodeItem(ck, d, name, cr.off, cr.methodIdx, cr.access,
+                      cr.binary);
     for (auto& cn : d.classNames) ck.rep.dexClassNames.push_back(cn);
+}
+
+// Private-access check, from the access-control rules of the
+// DEX/JVMS model: a private field or method is accessible
+// only from its declaring class. DEX has no nestmate
+// mechanism (NestHost/NestMembers are class-file attributes
+// with no DEX equivalent), so a nestmate class reaching a
+// private member directly -- iget of the outer class's
+// private field from an anonymous class, the P7d device
+// round-2 IllegalAccessError -- is rejected by ART at first
+// execution even though the DEX is structurally valid and
+// dexdump accepts it. Every field/invoke reference site
+// whose member resolves to a class defined in this APK is
+// checked; references resolving outside the APK (framework
+// members) cannot be judged from these bytes and are skipped.
+void checkPrivateAccess(Checker& ck) {
+    std::map<std::string, const DefinedClass*> byBinary;
+    for (const DefinedClass& dc : ck.definedClasses)
+        if (!byBinary.count(dc.binary)) byBinary[dc.binary] = &dc;
+    int resolved = 0;
+    std::vector<std::string> violations;
+    for (const Checker::AccessSite& site : ck.accessSites) {
+        // Resolve the member on the reference owner, walking
+        // the defined superclass chain (a reference may name a
+        // subclass of the declaring class).
+        const DefinedClass* declaring = nullptr;
+        const DefinedMember* member = nullptr;
+        std::set<std::string> seen;
+        std::string cur = site.owner;
+        while (!cur.empty() && seen.insert(cur).second) {
+            auto it = byBinary.find(cur);
+            if (it == byBinary.end()) break;
+            const std::vector<DefinedMember>& members =
+                site.isField ? it->second->fields
+                             : it->second->methods;
+            for (const DefinedMember& m : members)
+                if (m.name == site.member &&
+                    m.descriptor == site.descriptor) {
+                    declaring = it->second;
+                    member = &m;
+                    break;
+                }
+            if (member) break;
+            cur = it->second->superBinary;
+        }
+        if (!member) continue;
+        resolved++;
+        if ((member->access & 0x0002) &&
+            site.from != declaring->binary)
+            violations.push_back(site.from + " -> " +
+                                 declaring->binary + "." +
+                                 site.member + site.descriptor +
+                                 " is private");
+    }
+    std::string detail;
+    if (violations.empty()) {
+        detail = num(uint64_t(resolved)) +
+                 " field/invoke site(s) resolving to defined "
+                 "classes, none reaching a private member of "
+                 "another class";
+    } else {
+        detail = num(uint64_t(violations.size())) +
+                 " private-access violation(s): " +
+                 violations[0];
+        for (size_t i = 1; i < violations.size() && i < 3; i++)
+            detail += "; " + violations[i];
+        if (violations.size() > 3)
+            detail += "; +" + num(uint64_t(violations.size() - 3)) +
+                      " more";
+    }
+    ck.check("dex private-access", violations.empty(), detail);
 }
 
 // ------------------------------------------------------------------
@@ -4365,6 +4483,7 @@ Report verifyDexBytes(const std::vector<uint8_t>& bytes,
                       const std::string& what) {
     Checker ck;
     verifyDexInto(ck, bytes, "dex[" + what + "]");
+    checkPrivateAccess(ck);
     return ck.rep;
 }
 
@@ -4763,6 +4882,8 @@ Report verifyApk(const std::string& path,
                      (mi.hasCode && !hasDex
                           ? " (hasCode true but no classes.dex)"
                           : ""));
+
+    checkPrivateAccess(ck);
 
     // Native libraries.
     bool anySo = false;

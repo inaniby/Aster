@@ -56,6 +56,7 @@ struct TjClassModel {
     std::vector<std::string> interfaces;
     std::vector<TjPeerMember> members;
     bool isInterface = false;
+    bool isEnum = false;
 };
 
 struct TjLeafContext {
@@ -141,6 +142,32 @@ struct TjLeafContext {
     // the Java target also searches the holder (holder members
     // shadow same-signature Java statics, as .t definitions do).
     std::map<std::string, std::string> holderByTarget;
+    // Nest host binary for private-access control: the top-level
+    // peer/holder class whose @code nest (nested/anonymous/
+    // lambda/local classes generated from its fragments) this
+    // body belongs to. DEX/ART has no nestmates (NestHost/
+    // NestMembers are class-file attributes with no DEX
+    // equivalent; ART rejects a direct iget of another class's
+    // private field with IllegalAccessError even between
+    // nestmates, P7d device round 2), so a private member of a
+    // nestmate class is reached through a synthetic access$
+    // accessor on the declaring class, the javac<=10 / D8
+    // nest-desugaring shape. Empty = derive from ownerBinary.
+    std::string nestRoot;
+};
+
+// One synthetic nest accessor to inject into its owner class
+// definition after all classes are assembled (the owner may be
+// a peer/holder/nested/anonymous class built by a different
+// pass than the accessing body). `method` is complete: public
+// static synthetic access$<hash> for field/method/constructor-
+// factory access, or a public synthetic <init> with trailing
+// dummy parameter(s) for a private super-constructor call.
+struct TjAccessor {
+    std::string owner;  // binary name of the declaring class
+    DexMethod method;
+    std::string kind;  // field-get/field-put/method/ctor-factory/
+                       // synthetic-ctor
 };
 
 struct TjResult {
@@ -156,6 +183,14 @@ struct TjResult {
     std::vector<DexClass> generatedClasses;
     int anonClasses = 0;    // anonymous classes in generatedClasses
     int lambdaClasses = 0;  // lambda/method-ref desugarings
+    // Synthetic nest accessors this body (and its generated
+    // classes) call, deduplicated by owner+name+descriptor;
+    // the caller injects them into the owner class definitions.
+    std::vector<TjAccessor> accessors;
+    // Private nestmate access sites rewritten to accessor calls,
+    // by kind (field-get/field-put/method/ctor-factory/
+    // synthetic-ctor). Inventory for the program counts.
+    std::map<std::string, int> nestAccess;
 };
 
 // Lower a single-line leaf statement list (CodeStmt javaStmts) into a
@@ -203,6 +238,11 @@ struct TjClassResult {
     std::map<std::string, int> kindInjected;
     std::map<std::string, int> memberCategories;
     std::vector<std::string> memberFailures;
+    // Synthetic nest accessors called from this class's member
+    // bodies and generated classes (see TjResult::accessors),
+    // plus the rewritten private-access site counts by kind.
+    std::vector<TjAccessor> accessors;
+    std::map<std::string, int> nestAccess;
 };
 TjClassResult lowerNestedClass(const TJMemberDecl& decl,
                                const TjLeafContext& ctx,
