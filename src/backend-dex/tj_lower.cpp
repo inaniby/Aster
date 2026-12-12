@@ -145,6 +145,16 @@ std::string resolveJavaBinary(const std::string& name,
             for (auto& c : rest) if (c == '.') c = '$';
             std::string cand = head + "$" + rest;
             if (table.findClass(cand)) return cand;
+            // Inherited member type: WebView.LayoutParams is
+            // ViewGroup$LayoutParams through the superclass chain.
+            std::string cur = head;
+            for (int depth = 0; depth < 64; depth++) {
+                const binding::ClassFile* cls = table.findClass(cur);
+                if (!cls || cls->superName.empty()) break;
+                cur = cls->superName;
+                cand = cur + "$" + rest;
+                if (table.findClass(cand)) return cand;
+            }
         }
         err = "unresolved Java type " + name;
         return "";
@@ -197,7 +207,8 @@ std::string javaTypeDescriptor(
     const TJTypeRef& type, const std::vector<std::string>& imports,
     const binding::BindingTable& table,
     const std::map<std::string, std::string>& tClassBinary,
-    std::string& err) {
+    std::string& err,
+    const std::map<std::string, std::string>& nestedTypes) {
     std::string name = type.name;
     std::string base;
     if (name.rfind("#cls<", 0) == 0 || name.rfind("#ncls<", 0) == 0) {
@@ -220,19 +231,38 @@ std::string javaTypeDescriptor(
         // Wildcard: erasure is the bound, or Object.
         if (!type.genericArgs.empty() && type.wildcardBound == "extends")
             return javaTypeDescriptor(type.genericArgs[0], imports, table,
-                                      tClassBinary, err);
+                                      tClassBinary, err, nestedTypes);
         base = "Ljava/lang/Object;";
     } else {
         auto it = primDescs().find(name);
         if (it != primDescs().end()) {
             base = it->second;
+        } else if (nestedTypes.count(name)) {
+            // Nested type declared in the enclosing @code class
+            // scope shadows imports (Java member type rule).
+            base = classDesc(nestedTypes.at(name));
         } else {
             auto tit = tClassBinary.find(name);
             if (tit != tClassBinary.end()) {
                 base = classDesc(tit->second);
             } else {
-                std::string binary =
-                    resolveJavaBinary(name, imports, table, err);
+                // Outer.Inner where Outer is a .t peer or a nested
+                // type in scope: binary is Outer$Inner.
+                std::string binary;
+                size_t dot = name.find('.');
+                if (dot != std::string::npos) {
+                    std::string head = name.substr(0, dot);
+                    std::string rest = name.substr(dot + 1);
+                    for (auto& c : rest) if (c == '.') c = '$';
+                    auto hit = tClassBinary.find(head);
+                    auto nit = nestedTypes.find(head);
+                    if (hit != tClassBinary.end())
+                        binary = hit->second + "$" + rest;
+                    else if (nit != nestedTypes.end())
+                        binary = nit->second + "$" + rest;
+                }
+                if (binary.empty())
+                    binary = resolveJavaBinary(name, imports, table, err);
                 if (binary.empty()) return "";
                 base = classDesc(binary);
             }
@@ -266,8 +296,27 @@ struct ClassView {
     std::vector<MemberInfo> members;
 };
 
+TjResult runBody(const std::vector<TJStmtPtr>& stmts,
+                 const TjLeafContext& ctx);
+
 struct Compiler {
     const TjLeafContext& ctx;
+    // Peer models visible to resolution; starts as ctx.peers and
+    // grows with generated anonymous/lambda/nested classes so
+    // later code in the same body can reference them.
+    std::map<std::string, TjClassModel> peers;
+    std::vector<DexClass> generatedClasses;
+    // Local classes declared in this body: simple name -> binary,
+    // and capture shape for instantiation sites.
+    std::map<std::string, std::string> localTypes;
+    struct LocalClassInfo {
+        std::map<std::string, std::string> captures;
+        bool outer = false;
+    };
+    std::map<std::string, LocalClassInfo> localClasses;
+    int anonClasses = 0;
+    int lambdaClasses = 0;
+    int anonCounter = 0;
     // Code emission.
     std::vector<uint16_t> code;
     std::vector<DexRefFixup> fixups;
@@ -356,7 +405,7 @@ struct Compiler {
     std::vector<HandlerConstruct> handlerConstructs;
     bool sawReturn = false;
 
-    explicit Compiler(const TjLeafContext& c) : ctx(c) {}
+    explicit Compiler(const TjLeafContext& c) : ctx(c), peers(c.peers) {}
 
     // -- register allocation (temps from 0; ins appended on top) --
     int alloc(int words = 1) {
@@ -606,8 +655,8 @@ struct Compiler {
                                      (m.accessFlags & 0x0008) != 0, false,
                                      (m.accessFlags & 0x0080) != 0});
         }
-        auto pit = ctx.peers.find(binary);
-        if (pit != ctx.peers.end()) {
+        auto pit = peers.find(binary);
+        if (pit != peers.end()) {
             // Peer model merges over the table class: a proxy owner
             // shares its Java target's binary name, and both member
             // sets are visible (Java members + .t members).
@@ -690,24 +739,48 @@ struct Compiler {
             ClassView v = viewOf(c);
             for (const std::string& i : v.interfaces) ifaces.push_back(i);
         }
-        std::vector<std::string> order = chain;
+        std::vector<std::string> order;
+        auto holderIt = ctx.holderByTarget.find(binary);
+        if (holderIt != ctx.holderByTarget.end() &&
+            holderIt->second != binary)
+            order.push_back(holderIt->second);
+        for (const std::string& c : chain) order.push_back(c);
         for (const std::string& i : ifaces)
             for (const std::string& anc : hierarchy(i))
                 if (std::find(order.begin(), order.end(), anc) ==
                     order.end())
                     order.push_back(anc);
+        std::string holderBinary =
+            holderIt != ctx.holderByTarget.end() ? holderIt->second
+                                                 : "";
         for (const std::string& c : order) {
             ClassView v = viewOf(c);
             for (const MemberInfo& m : v.members) {
                 if (m.name != name || m.isField != wantField) continue;
                 // Override shadowing: same name+parameters, nearest
                 // declaration wins even when the return type is
-                // covariant (getView(): View vs TextView).
+                // covariant (getView(): View vs TextView). Static
+                // and instance members do not shadow each other,
+                // and holder members (proxy statics, outside the
+                // hierarchy) never shadow the target's own
+                // members -- constructor lookup filters by owner
+                // and must still see the target <init>.
                 std::string key = m.descriptor;
                 if (!wantField) {
                     size_t close = key.rfind(')');
                     if (close != std::string::npos)
                         key = key.substr(0, close + 1);
+                }
+                key += m.isStatic ? "|S" : "|I";
+                if (c == holderBinary) {
+                    bool duplicate = false;
+                    for (const MemberInfo& have : out)
+                        if (have.descriptor == m.descriptor &&
+                            have.isStatic == m.isStatic &&
+                            have.owner == m.owner)
+                            duplicate = true;
+                    if (!duplicate) out.push_back(m);
+                    continue;
                 }
                 if (!seenDesc.insert(key).second) continue;
                 out.push_back(m);
@@ -722,6 +795,10 @@ struct Compiler {
         std::string desc;        // "" when classRef pending
         std::string classRef;    // binary name of a type used as value
         bool isNull = false;
+        // Lambda/method-reference pending a target type: desc is
+        // a placeholder until convert() desugars it against the
+        // functional interface it is converted to.
+        TJExprPtr lambdaExpr;
     };
     Value makeValue(const std::string& desc) {
         Value v;
@@ -731,6 +808,7 @@ struct Compiler {
     }
     // Conversion cost from -> to, -1 when impossible. Lower is better.
     int conversionCost(const Value& v, const std::string& to) const {
+        if (v.lambdaExpr) return lambdaConversionCost(v, to);
         const std::string& from = v.desc;
         if (from.empty()) return -1;
         if (from == to) return 0;
@@ -786,6 +864,7 @@ struct Compiler {
     // the converted value (may be the same register).
     int convert(const Value& v, const std::string& to,
                 const std::string& what, bool allowDowncast = false) {
+        if (v.lambdaExpr) return generateLambda(v, to, what);
         if (v.desc == to && !v.isNull) return v.reg;
         if (v.isNull && isRefDesc(to)) {
             int dst = alloc(1);
@@ -1056,6 +1135,10 @@ struct Compiler {
 
     // -- type resolution ---------------------------------------------
     std::string resolveTypeName(const std::string& name) {
+        auto lit = localTypes.find(name);
+        if (lit != localTypes.end()) return lit->second;
+        auto nit = ctx.nestedTypes.find(name);
+        if (nit != ctx.nestedTypes.end()) return nit->second;
         auto tit = ctx.tClassBinary.find(name);
         if (tit != ctx.tClassBinary.end()) return tit->second;
         std::string err;
@@ -1065,14 +1148,48 @@ struct Compiler {
         return binary;
     }
     std::string typeDescOf(const TJTypeRef& type) {
+        auto lit = localTypes.find(type.name);
+        if (lit != localTypes.end())
+            return std::string(
+                       static_cast<size_t>(type.arrayDims), '[') +
+                   classDesc(lit->second);
         std::string err;
         std::string desc = javaTypeDescriptor(type, ctx.imports,
                                               *ctx.table,
-                                              ctx.tClassBinary, err);
+                                              ctx.tClassBinary, err,
+                                              ctx.nestedTypes);
         if (desc.empty()) fail("unresolved-type", err);
         return desc;
     }
     bool tryResolveTypeName(const std::string& name, std::string& binary) {
+        auto lit = localTypes.find(name);
+        if (lit != localTypes.end()) {
+            binary = lit->second;
+            return true;
+        }
+        auto nit = ctx.nestedTypes.find(name);
+        if (nit != ctx.nestedTypes.end()) {
+            binary = nit->second;
+            return true;
+        }
+        // Outer.Inner with a .t/nested head.
+        size_t dot = name.find('.');
+        if (dot != std::string::npos) {
+            std::string head = name.substr(0, dot);
+            std::string rest = name.substr(dot + 1);
+            for (auto& c : rest) if (c == '.') c = '$';
+            auto hit = ctx.tClassBinary.find(head);
+            auto nhit = ctx.nestedTypes.find(head);
+            std::string cand;
+            if (hit != ctx.tClassBinary.end())
+                cand = hit->second + "$" + rest;
+            else if (nhit != ctx.nestedTypes.end())
+                cand = nhit->second + "$" + rest;
+            if (!cand.empty() && viewOf(cand).found) {
+                binary = cand;
+                return true;
+            }
+        }
         auto tit = ctx.tClassBinary.find(name);
         if (tit != ctx.tClassBinary.end()) {
             binary = tit->second;
@@ -1080,7 +1197,31 @@ struct Compiler {
         }
         std::string err;
         binary = resolveJavaBinary(name, ctx.imports, *ctx.table, err);
-        return !binary.empty();
+        if (!binary.empty()) return true;
+        // Inherited member type: WebView.LayoutParams resolves to
+        // ViewGroup$LayoutParams through the superclass chain
+        // (javac member-type inheritance).
+        if (dot != std::string::npos) {
+            std::string head = name.substr(0, dot);
+            std::string rest = name.substr(dot + 1);
+            for (auto& c : rest) if (c == '.') c = '$';
+            std::string headBinary;
+            if (tryResolveTypeName(head, headBinary)) {
+                std::string cur = headBinary;
+                for (int depth = 0; depth < 64 && !cur.empty();
+                     depth++) {
+                    std::string cand = cur + "$" + rest;
+                    if (viewOf(cand).found) {
+                        binary = cand;
+                        return true;
+                    }
+                    ClassView view = viewOf(cur);
+                    if (!view.found) break;
+                    cur = view.superBinary;
+                }
+            }
+        }
+        return false;
     }
 
     // -- member invocation -------------------------------------------
@@ -1308,6 +1449,545 @@ struct Compiler {
                     field.name, field.descriptor, field.isStatic);
     }
 
+    // -- P7d inner classes: anonymous, lambda, nested -------------
+    // Generated classes are complete DexClass definitions with
+    // deterministic names (anonSeed + "$" + counter for anonymous
+    // and lambda classes, Outer$Inner for nested types), synthetic
+    // this$0/val$ capture fields in the javac shape, and real DEX
+    // bodies lowered by the same compiler recursively. A body
+    // that fails to lower fails its enclosing leaf/member by
+    // category (strict) or is declared native/abstract with the
+    // failure counted (nested class members), never silently
+    // dropped.
+    static uint32_t accessOfModifiers(
+            const std::vector<std::string>& modifiers,
+            uint32_t defaultAccess) {
+        uint32_t access = defaultAccess;
+        bool sawVisibility = false;
+        for (const std::string& mod : modifiers) {
+            if (mod == "public") { access = (access & ~0x0007u) | 0x0001; sawVisibility = true; }
+            else if (mod == "private") { access = (access & ~0x0007u) | 0x0002; sawVisibility = true; }
+            else if (mod == "protected") { access = (access & ~0x0007u) | 0x0004; sawVisibility = true; }
+            else if (mod == "static") access |= 0x0008;
+            else if (mod == "final") access |= 0x0010;
+            else if (mod == "synchronized") access |= 0x0020;
+            else if (mod == "volatile") access |= 0x0040;
+            else if (mod == "transient") access |= 0x0080;
+            else if (mod == "native") access |= 0x0100;
+            else if (mod == "abstract") access |= 0x0400;
+            else if (mod == "strictfp") access |= 0x0800;
+            else if (mod == "default") access &= ~0x0400u;
+        }
+        (void)sawVisibility;
+        return access;
+    }
+    static bool hasModifier(const TJMemberDecl& m, const char* word) {
+        for (const std::string& mod : m.modifiers)
+            if (mod == word) return true;
+        return false;
+    }
+    std::string typeDescIn(const TjLeafContext& c,
+                           const TJTypeRef& type) {
+        std::string err;
+        std::string desc = javaTypeDescriptor(
+            type, c.imports, *ctx.table, c.tClassBinary, err,
+            c.nestedTypes);
+        if (desc.empty()) fail("unresolved-type", err);
+        return desc;
+    }
+    // Descriptor + parameter descriptors for a member method or
+    // constructor declaration in context c. prefixDescs are the
+    // synthetic constructor prefix (outer/captures/enum).
+    std::string memberDescriptorIn(
+            const TjLeafContext& c, const TJMemberDecl& m,
+            const std::vector<std::string>& prefixDescs,
+            std::vector<std::string>& paramDescs,
+            std::string& returnDesc) {
+        returnDesc = m.kind == TJMemberKind::Constructor
+                         ? "V"
+                         : m.hasType ? typeDescIn(c, m.type) : "V";
+        std::string desc = "(";
+        paramDescs = prefixDescs;
+        for (const std::string& pd : prefixDescs) desc += pd;
+        for (const TJParam& param : m.params) {
+            std::string pd = typeDescIn(c, param.type);
+            if (pd == "V")
+                fail("signature", "void parameter in " + m.name);
+            if (param.isVarArgs) pd = "[" + pd;
+            paramDescs.push_back(pd);
+            desc += pd;
+        }
+        desc += ")" + returnDesc;
+        return desc;
+    }
+    static TJExprPtr synthIdent(const std::string& name) {
+        auto e = std::make_shared<TJExpr>();
+        e->kind = TJExprKind::Ident;
+        e->name = name;
+        return e;
+    }
+    static TJStmtPtr synthAssign(const TJExprPtr& lhs,
+                                 const TJExprPtr& rhs) {
+        auto e = std::make_shared<TJExpr>();
+        e->kind = TJExprKind::Assign;
+        e->op = "=";
+        e->lhs = lhs;
+        e->rhs = rhs;
+        auto s = std::make_shared<TJStmt>();
+        s->kind = TJStmtKind::ExprStmt;
+        s->expr = e;
+        return s;
+    }
+    static TJStmtPtr synthFieldAssign(const std::string& field,
+                                      const TJExprPtr& rhs) {
+        auto lhs = std::make_shared<TJExpr>();
+        lhs->kind = TJExprKind::Field;
+        auto self = std::make_shared<TJExpr>();
+        self->kind = TJExprKind::This;
+        lhs->object = self;
+        lhs->name = field;
+        return synthAssign(lhs, rhs);
+    }
+    static TJStmtPtr synthDelegation(bool isSuper,
+                                     const std::vector<TJExprPtr>& args) {
+        auto callee = std::make_shared<TJExpr>();
+        callee->kind = isSuper ? TJExprKind::Super : TJExprKind::This;
+        auto call = std::make_shared<TJExpr>();
+        call->kind = TJExprKind::Call;
+        call->object = callee;
+        call->args = args;
+        auto s = std::make_shared<TJStmt>();
+        s->kind = TJStmtKind::ExprStmt;
+        s->expr = call;
+        return s;
+    }
+    // Compile-time constant value of a literal initializer, for
+    // static final fields (DEX static_values). False when the
+    // initializer is not a literal (it then runs in <clinit>).
+    bool literalConstant(const TJExprPtr& e, const std::string& desc,
+                         DexValue& out) {
+        if (!e) return false;
+        if (e->kind == TJExprKind::Paren)
+            return literalConstant(e->object, desc, out);
+        if (e->kind == TJExprKind::Unary && e->op == "-" &&
+            e->object && e->object->kind == TJExprKind::Literal) {
+            TJExpr neg = *e->object;
+            neg.literalText = "-" + neg.literalText;
+            auto holder = std::make_shared<TJExpr>(neg);
+            return literalConstant(holder, desc, out);
+        }
+        if (e->kind != TJExprKind::Literal) return false;
+        const std::string& kind = e->literalKind;
+        std::string text = e->literalText;
+        if (desc == "Ljava/lang/String;" && kind == "string") {
+            out = DexValue::string(decodeJavaString(text));
+            return true;
+        }
+        if (desc == "Z" && kind == "bool") {
+            out = DexValue::boolean(text == "true" || text == "真");
+            return true;
+        }
+        if ((desc == "F" || desc == "D") &&
+            (kind == "float" || kind == "double" || kind == "int" ||
+             kind == "long")) {
+            std::string t;
+            for (char ch : text) if (ch != '_') t += ch;
+            if (!t.empty() && (t.back() == 'f' || t.back() == 'F' ||
+                               t.back() == 'd' || t.back() == 'D' ||
+                               t.back() == 'l' || t.back() == 'L'))
+                t.pop_back();
+            double dv = std::strtod(t.c_str(), nullptr);
+            out.kind = desc == "F" ? DexValue::Kind::Float
+                                   : DexValue::Kind::Double;
+            if (desc == "F") {
+                float fv = static_cast<float>(dv);
+                std::memcpy(&out.bits, &fv, 4);
+            } else {
+                std::memcpy(&out.bits, &dv, 8);
+            }
+            return true;
+        }
+        if (kind == "char" && (desc == "C" || desc == "I" ||
+                               desc == "J")) {
+            std::string decoded = decodeJavaString(text);
+            unsigned cp = decoded.empty()
+                              ? 0
+                              : static_cast<unsigned char>(decoded[0]);
+            out = DexValue::integerValue(
+                desc == "J" ? DexValue::Kind::Long
+                : desc == "C" ? DexValue::Kind::Char
+                              : DexValue::Kind::Int,
+                cp);
+            return true;
+        }
+        if ((kind == "int" || kind == "long") &&
+            (desc == "B" || desc == "S" || desc == "C" ||
+             desc == "I" || desc == "J")) {
+            std::string t;
+            for (char ch : text) if (ch != '_') t += ch;
+            bool neg = false;
+            if (!t.empty() && t[0] == '-') { neg = true; t = t.substr(1); }
+            if (!t.empty() && (t.back() == 'l' || t.back() == 'L'))
+                t.pop_back();
+            int base = 10;
+            size_t start = 0;
+            if (t.size() > 2 && t[0] == '0' &&
+                (t[1] == 'x' || t[1] == 'X')) { base = 16; start = 2; }
+            else if (t.size() > 2 && t[0] == '0' &&
+                     (t[1] == 'b' || t[1] == 'B')) { base = 2; start = 2; }
+            else if (t.size() > 1 && t[0] == '0') base = 8;
+            uint64_t uv = std::strtoull(t.c_str() + start, nullptr, base);
+            int64_t v = neg ? -static_cast<int64_t>(uv)
+                            : static_cast<int64_t>(uv);
+            if (desc == "B") v = static_cast<int8_t>(v);
+            else if (desc == "S") v = static_cast<int16_t>(v);
+            else if (desc == "C") v = static_cast<uint16_t>(v);
+            else if (desc == "I") v = static_cast<int32_t>(v);
+            out = DexValue::integerValue(
+                desc == "J" ? DexValue::Kind::Long
+                : desc == "B" ? DexValue::Kind::Byte
+                : desc == "S" ? DexValue::Kind::Short
+                : desc == "C" ? DexValue::Kind::Char
+                              : DexValue::Kind::Int,
+                v);
+            return true;
+        }
+        return false;
+    }
+    // Free-name scan for capture analysis. Scope-insensitive for
+    // declarations (a name declared anywhere in the body shadows
+    // an enclosing local of the same name), which is the safe
+    // direction: a missed capture fails by name at resolution,
+    // a spurious capture would silently read the wrong slot.
+    struct Scan {
+        std::set<std::string> idents;
+        std::set<std::string> callNames;
+        std::set<std::string> hashNames;
+        std::set<std::string> declared;
+        bool hashThis = false;
+        bool qualifiedThis = false;
+        bool plainThis = false;
+    };
+    void scanExpr(const TJExprPtr& e, Scan& scan) {
+        if (!e) return;
+        switch (e->kind) {
+            case TJExprKind::Ident:
+                scan.idents.insert(e->name);
+                return;
+            case TJExprKind::This:
+                scan.plainThis = true;
+                return;
+            case TJExprKind::Ref:
+                if (e->refKind == TJRefKind::This) scan.hashThis = true;
+                else if (e->refKind == TJRefKind::Name)
+                    scan.hashNames.insert(e->refText);
+                scanExpr(e->refInner, scan);
+                return;
+            case TJExprKind::Field:
+                if (e->name == "this") scan.qualifiedThis = true;
+                scanExpr(e->object, scan);
+                return;
+            case TJExprKind::Call:
+                if (e->object &&
+                    e->object->kind == TJExprKind::Ident)
+                    scan.callNames.insert(e->object->name);
+                else if (e->object &&
+                         e->object->kind == TJExprKind::Ref &&
+                         e->object->refKind == TJRefKind::Name)
+                    scan.callNames.insert(e->object->refText);
+                else
+                    scanExpr(e->object, scan);
+                for (const TJExprPtr& a : e->args) scanExpr(a, scan);
+                return;
+            case TJExprKind::Lambda:
+                for (const auto& p : e->lambdaParams)
+                    scan.declared.insert(p.second);
+                scanExpr(e->lambdaExpr, scan);
+                scanStmt(e->lambdaBlock, scan);
+                return;
+            case TJExprKind::New:
+                for (const TJExprPtr& a : e->args) scanExpr(a, scan);
+                for (const TJAnonMethod& m : e->anonMethods) {
+                    for (const TJParam& p : m.params)
+                        scan.declared.insert(p.name);
+                    scanStmt(m.body, scan);
+                }
+                for (const TJStmtPtr& s : e->anonMembers)
+                    scanStmt(s, scan);
+                return;
+            default:
+                scanExpr(e->object, scan);
+                scanExpr(e->index, scan);
+                scanExpr(e->lhs, scan);
+                scanExpr(e->rhs, scan);
+                scanExpr(e->ternaryElse, scan);
+                scanExpr(e->refInner, scan);
+                for (const TJExprPtr& a : e->args) scanExpr(a, scan);
+                for (const TJExprPtr& a : e->arraySizes)
+                    scanExpr(a, scan);
+                for (const TJExprPtr& a : e->arrayInit)
+                    scanExpr(a, scan);
+                return;
+        }
+    }
+    void scanMember(const TJMemberDecl& m, Scan& scan) {
+        for (const TJParam& p : m.params) scan.declared.insert(p.name);
+        for (const TJVarDeclarator& d : m.declarators) {
+            scan.declared.insert(d.name);
+            scanExpr(d.init, scan);
+        }
+        scanStmt(m.body, scan);
+        for (const TJMemberDecl& n : m.nestedMembers)
+            scanMember(n, scan);
+        for (const auto& args : m.enumConstantArgs)
+            for (const TJExprPtr& a : args) scanExpr(a, scan);
+    }
+    void scanStmt(const TJStmtPtr& s, Scan& scan) {
+        if (!s) return;
+        if (s->kind == TJStmtKind::Member) {
+            scanMember(s->member, scan);
+            return;
+        }
+        if (s->kind == TJStmtKind::VarDecl)
+            for (const TJVarDeclarator& d : s->declarators) {
+                scan.declared.insert(d.name);
+                scanExpr(d.init, scan);
+            }
+        for (const TJStmtPtr& inner : s->stmts) scanStmt(inner, scan);
+        scanExpr(s->expr, scan);
+        scanExpr(s->cond, scan);
+        scanStmt(s->thenBranch, scan);
+        for (const auto& branch : s->elseIfs) {
+            scanExpr(branch.first, scan);
+            scanStmt(branch.second, scan);
+        }
+        scanStmt(s->elseBranch, scan);
+        for (const TJStmtPtr& inner : s->inits) scanStmt(inner, scan);
+        scanExpr(s->forCond, scan);
+        for (const TJStmtPtr& inner : s->updates) scanStmt(inner, scan);
+        scanStmt(s->enhancedVar, scan);
+        scanExpr(s->iterable, scan);
+        scanStmt(s->body, scan);
+        scanStmt(s->tryBody, scan);
+        for (const TJCatch& c : s->catches) {
+            scan.declared.insert(c.name);
+            scanStmt(c.body, scan);
+        }
+        scanStmt(s->finallyBody, scan);
+        for (const TJStmtPtr& inner : s->resources)
+            scanStmt(inner, scan);
+        for (const TJSwitchCase& group : s->switchCases) {
+            scanExpr(group.label, scan);
+            for (const TJStmtPtr& inner : group.stmts)
+                scanStmt(inner, scan);
+        }
+    }
+    struct CaptureInfo {
+        std::map<std::string, std::string> captures;  // name -> desc
+        bool outer = false;
+    };
+    bool inInstanceContext() const {
+        return !ctx.isStatic || ctx.ownerIsProxy;
+    }
+    // Decide captures + enclosing-instance need for an anonymous
+    // class / lambda body. ownFields/ownMethods are the generated
+    // class's declared member names (they shadow enclosing names).
+    CaptureInfo analyzeCaptures(
+            const Scan& scan,
+            const std::set<std::string>& ownFields,
+            const std::set<std::string>& ownMethods,
+            bool thisIsOuter) {
+        CaptureInfo info;
+        std::set<std::string> names = scan.idents;
+        names.insert(scan.hashNames.begin(), scan.hashNames.end());
+        for (const std::string& name : names) {
+            if (scan.declared.count(name) || ownFields.count(name))
+                continue;
+            auto lit = locals.find(name);
+            if (lit != locals.end()) {
+                info.captures[name] = lit->second.desc;
+                continue;
+            }
+            if (!inInstanceContext()) continue;
+            for (const MemberInfo& f :
+                 lookupMembers(ctx.ownerBinary, name, true))
+                if (!f.isStatic) info.outer = true;
+            if (ctx.tFields.count(name)) info.outer = true;
+        }
+        for (const std::string& name : scan.callNames) {
+            if (ownMethods.count(name) || !inInstanceContext())
+                continue;
+            for (const MemberInfo& m :
+                 lookupMembers(ctx.ownerBinary, name, false))
+                if (!m.isStatic) info.outer = true;
+        }
+        if (inInstanceContext() &&
+            (scan.hashThis || scan.qualifiedThis ||
+             (thisIsOuter && scan.plainThis)))
+            info.outer = true;
+        if (info.outer && !ctx.receiverDesc.empty() &&
+            !isRefDesc(ctx.receiverDesc))
+            fail("anon-class",
+                 "anonymous class captures a primitive proxy "
+                 "receiver, which has no instance to capture");
+        return info;
+    }
+    // Register a model reconstructed from a generated DexClass so
+    // later code in the same body resolves its members.
+    void registerGeneratedModel(const DexClass& cls) {
+        TjClassModel model;
+        model.binaryName = cls.binaryName;
+        model.superBinary = cls.superName.empty()
+                                ? "java/lang/Object"
+                                : cls.superName;
+        model.interfaces = cls.interfaces;
+        model.isInterface = (cls.accessFlags & 0x0200) != 0;
+        for (const DexField& f : cls.fields) {
+            TjPeerMember m;
+            m.name = f.name;
+            m.descriptor = f.type;
+            m.accessFlags = f.accessFlags;
+            m.isStatic = (f.accessFlags & 0x0008) != 0;
+            m.isField = true;
+            model.members.push_back(m);
+        }
+        for (const DexMethod& dm : cls.methods) {
+            TjPeerMember m;
+            m.name = dm.name;
+            m.descriptor = dm.descriptor;
+            m.accessFlags = dm.accessFlags;
+            m.isStatic = (dm.accessFlags & 0x0008) != 0;
+            m.isField = false;
+            model.members.push_back(m);
+        }
+        peers[cls.binaryName] = model;
+    }
+    // Lower a sub-body (generated class member) and merge its
+    // generated classes into this compiler's collection.
+    TjResult lowerSubBody(const std::vector<TJStmtPtr>& stmts,
+                          const TjLeafContext& sub) {
+        TjResult result = runBody(stmts, sub);
+        if (result.ok) {
+            for (const DexClass& cls : result.generatedClasses) {
+                generatedClasses.push_back(cls);
+                registerGeneratedModel(cls);
+            }
+            anonClasses += result.anonClasses;
+            lambdaClasses += result.lambdaClasses;
+        }
+        return result;
+    }
+    std::string nextAnonBinary() {
+        std::string seed = ctx.anonSeed.empty() ? ctx.ownerBinary
+                                                : ctx.anonSeed;
+        return seed + "$" + std::to_string(++anonCounter);
+    }
+    // The single abstract method of a functional interface, or
+    // nullptr-shaped empty MemberInfo when not functional.
+    bool samMethod(const std::string& binary, MemberInfo& out) const {
+        ClassView view = viewOf(binary);
+        if (!view.found || !view.isInterface) return false;
+        std::map<std::string, MemberInfo> abstractMethods;
+        for (const std::string& anc : hierarchy(binary)) {
+            if (anc == "java/lang/Object") continue;
+            ClassView v = viewOf(anc);
+            for (const MemberInfo& m : v.members) {
+                if (m.isField || m.isStatic) continue;
+                if (m.access & 0x0002) continue;  // private
+                if (!(m.access & 0x0400)) continue;  // not abstract
+                if (m.name == "equals" || m.name == "hashCode" ||
+                    m.name == "toString")
+                    continue;
+                std::string key = m.name + m.descriptor.substr(
+                    0, m.descriptor.rfind(')') + 1);
+                abstractMethods[key] = m;
+            }
+        }
+        if (abstractMethods.size() != 1) return false;
+        out = abstractMethods.begin()->second;
+        return true;
+    }
+    int lambdaConversionCost(const Value& v,
+                             const std::string& to) const {
+        std::string binary = binaryOfDesc(to);
+        if (binary.empty()) return -1;
+        MemberInfo sam;
+        if (!samMethod(binary, sam)) return -1;
+        MethodSig sig = parseMethodDesc(sam.descriptor);
+        if (v.lambdaExpr->kind == TJExprKind::Lambda &&
+            v.lambdaExpr->lambdaParams.size() != sig.params.size())
+            return -1;
+        return 6;
+    }
+    struct ClassBuildSpec {
+        std::string binary;
+        std::string superBinary = "java/lang/Object";
+        std::vector<std::string> interfaces;
+        uint32_t accessFlags = 0x0001;
+        bool isInterface = false;
+        bool isEnum = false;
+        std::vector<TJMemberDecl> members;
+        // Enclosing instance type ("" = none): this$0 field +
+        // constructor prefix parameter.
+        std::string outerBinary;
+        std::map<std::string, std::string> captures;
+        // Anonymous class super-constructor arguments (already
+        // compiled values at the creation site); the generated
+        // constructor takes them as trailing synthetic parameters.
+        std::vector<std::string> superArgDescs;
+        std::vector<std::string> enumConstants;
+        std::vector<std::vector<TJExprPtr>> enumConstantArgs;
+        bool strict = false;  // anon/lambda: member failure throws
+        bool peerDefaultCtor = false;
+        TjClassResult* accounting = nullptr;
+        const TjLeafContext* enclosing = nullptr;
+        std::string simpleName;  // for nestedTypes self entry
+    };
+    DexClass buildClassMembers(const ClassBuildSpec& spec);
+    // Generate an anonymous class for `new T(args) { ... }` and
+    // emit the instantiation; returns the object value.
+    Value generateAnonClass(const TJExpr& e);
+    // Desugar a lambda/method-reference against target functional
+    // interface descriptor; emits instantiation, returns register.
+    int generateLambda(const Value& v, const std::string& to,
+                       const std::string& what);
+    // Nested type member -> inner class (tolerant accounting).
+    TjClassResult generateNested(
+        const TJMemberDecl& decl, const std::string& binary,
+        bool outerInstance, const TjLeafContext& enclosing,
+        const std::map<std::string, std::string>& captures = {});
+    // Enclosing-instance register chain: (binary, reg) pairs from
+    // the immediate outer outward, reading this$0 fields.
+    std::vector<std::pair<std::string, int>> outerChainRegs() {
+        std::vector<std::string> chain = ctx.outerChain;
+        if (chain.empty() && !ctx.outerBinary.empty())
+            chain.push_back(ctx.outerBinary);
+        std::vector<std::pair<std::string, int>> out;
+        int reg = thisReg;
+        std::string owner = ctx.ownerBinary;
+        for (const std::string& binary : chain) {
+            MemberInfo field;
+            field.owner = owner;
+            field.name = "this$0";
+            field.descriptor = classDesc(binary);
+            Value v = emitFieldRead(field, reg);
+            out.push_back({binary, v.reg});
+            reg = v.reg;
+            owner = binary;
+        }
+        return out;
+    }
+    Value outerInstanceValue() {
+        auto chain = outerChainRegs();
+        if (chain.empty())
+            fail("this-in-static",
+                 "enclosing instance referenced without capture");
+        Value v;
+        v.reg = chain[0].second;
+        v.desc = classDesc(chain[0].first);
+        return v;
+    }
+
     // -- expressions --------------------------------------------------
     Value expr(const TJExprPtr& e) {
         if (!e) fail("unsupported-shape", "empty expression");
@@ -1345,6 +2025,12 @@ struct Compiler {
             case TJExprKind::Cast: {
                 std::string target = typeDescOf(e->type);
                 Value v = expr(e->object);
+                if (v.lambdaExpr) {
+                    Value out;
+                    out.desc = target;
+                    out.reg = convert(v, target, "cast");
+                    return out;
+                }
                 if (!v.classRef.empty())
                     fail("unsupported-shape", "cast of a type name");
                 if (isRefDesc(target) && isRefDesc(v.desc)) {
@@ -1405,9 +2091,14 @@ struct Compiler {
             }
             case TJExprKind::Assign: return assignValue(*e);
             case TJExprKind::Lambda:
-                fail("lambda", "lambda expression (P7d desugaring)");
-            case TJExprKind::MethodRef:
-                fail("method-ref", "method reference (P7d desugaring)");
+            case TJExprKind::MethodRef: {
+                // Pending a target functional interface; convert()
+                // desugars it into a generated inner class.
+                Value v;
+                v.desc = "Ljava/lang/Object;";
+                v.lambdaExpr = e;
+                return v;
+            }
         }
         fail("unsupported-shape", "expression form");
     }
@@ -1416,12 +2107,21 @@ struct Compiler {
         return v.superBinary.empty() ? "java/lang/Object" : v.superBinary;
     }
     Value thisValue() {
+        if (ctx.lambdaThisOuter) return outerInstanceValue();
         if (ctx.isStatic && !ctx.ownerIsProxy)
             fail("this-in-static", "#this/this in a static leaf");
         Value v;
         v.reg = thisReg;
         v.desc = thisDesc;
         return v;
+    }
+    // #this: the enclosing .t peer instance. Inside a generated
+    // inner/anonymous/lambda class that is the outer instance;
+    // in a leaf/member body it is `this` itself.
+    Value hashThisValue() {
+        if (!ctx.outerBinary.empty() || !ctx.outerChain.empty())
+            return outerInstanceValue();
+        return thisValue();
     }
     Value identValue(const std::string& name) {
         auto lit = locals.find(name);
@@ -1431,7 +2131,10 @@ struct Compiler {
             v.desc = lit->second.desc;
             return v;
         }
-        // Field of this / static field of owner.
+        // Field of this / static field of owner. Nearest
+        // declaration wins, so a hiding field in this class
+        // shadows the superclass field of the same name (each
+        // keeps its own DEX slot; super.name reaches the other).
         std::vector<MemberInfo> fields =
             lookupMembers(ctx.ownerBinary, name, true);
         for (const MemberInfo& f : fields) {
@@ -1439,9 +2142,36 @@ struct Compiler {
             if (!ctx.isStatic || ctx.ownerIsProxy)
                 return emitFieldRead(f, thisReg);
         }
+        // Captured enclosing local (val$ field).
+        auto cap = ctx.captures.find(name);
+        if (cap != ctx.captures.end()) {
+            MemberInfo field;
+            field.owner = ctx.ownerBinary;
+            field.name = "val$" + name;
+            field.descriptor = cap->second;
+            return emitFieldRead(field, thisReg);
+        }
+        // Enclosing instance field through the this$0 chain.
+        if (!ctx.outerBinary.empty() || !ctx.outerChain.empty()) {
+            for (const auto& outer : outerChainRegs()) {
+                for (const MemberInfo& f :
+                     lookupMembers(outer.first, name, true)) {
+                    if (f.isStatic) return emitFieldRead(f, -1);
+                    return emitFieldRead(f, outer.second);
+                }
+            }
+        }
+        // Static fallback class field (holder/target/outer).
+        if (!ctx.staticFallbackBinary.empty())
+            for (const MemberInfo& f : lookupMembers(
+                     ctx.staticFallbackBinary, name, true))
+                if (f.isStatic) return emitFieldRead(f, -1);
         // .t field through accessor.
         auto tf = ctx.tFields.find(name);
         if (tf != ctx.tFields.end()) return tFieldRead(name, tf->second);
+        auto otf = ctx.outerTFields.find(name);
+        if (otf != ctx.outerTFields.end())
+            return tFieldRead(name, otf->second);
         // A type name used as a value (static access head).
         std::string binary;
         if (tryResolveTypeName(name, binary)) {
@@ -1465,7 +2195,26 @@ struct Compiler {
              lookupMembers(ctx.ownerBinary, getter, false)) {
             if (m.isStatic)
                 return emitInvoke(m, -1, "", {}, false);
-            return emitInvoke(m, thisReg, thisDesc, {}, false);
+            if (!ctx.isStatic || ctx.ownerIsProxy)
+                return emitInvoke(m, thisReg, thisDesc, {}, false);
+        }
+        // Outer peer .t field through the this$0 chain.
+        if (!ctx.outerBinary.empty() || !ctx.outerChain.empty()) {
+            for (const auto& outer : outerChainRegs()) {
+                for (const MemberInfo& f :
+                     lookupMembers(outer.first, name, true)) {
+                    if (f.isStatic) return emitFieldRead(f, -1);
+                    return emitFieldRead(f, outer.second);
+                }
+                for (const MemberInfo& m :
+                     lookupMembers(outer.first, getter, false)) {
+                    if (m.isStatic)
+                        return emitInvoke(m, -1, "", {}, false);
+                    return emitInvoke(m, outer.second,
+                                      classDesc(outer.first), {},
+                                      false);
+                }
+            }
         }
         (void)desc;
         fail("t-field", ".t field " + name +
@@ -1473,7 +2222,7 @@ struct Compiler {
     }
     Value refValue(const TJExpr& e) {
         switch (e.refKind) {
-            case TJRefKind::This: return thisValue();
+            case TJRefKind::This: return hashThisValue();
             case TJRefKind::Name: {
                 // #参数 or #字段.
                 auto lit = locals.find(e.refText);
@@ -1486,6 +2235,17 @@ struct Compiler {
                 auto tf = ctx.tFields.find(e.refText);
                 if (tf != ctx.tFields.end())
                     return tFieldRead(e.refText, tf->second);
+                auto otf = ctx.outerTFields.find(e.refText);
+                if (otf != ctx.outerTFields.end())
+                    return tFieldRead(e.refText, otf->second);
+                auto cap = ctx.captures.find(e.refText);
+                if (cap != ctx.captures.end()) {
+                    MemberInfo field;
+                    field.owner = ctx.ownerBinary;
+                    field.name = "val$" + e.refText;
+                    field.descriptor = cap->second;
+                    return emitFieldRead(field, thisReg);
+                }
                 if (lit != locals.end()) {
                     Value v;
                     v.reg = lit->second.reg;
@@ -1568,6 +2328,63 @@ struct Compiler {
         return false;
     }
     Value fieldValue(const TJExpr& e) {
+        // super.field: the superclass slot, bypassing a hiding
+        // field in this class.
+        if (e.object && e.object->kind == TJExprKind::Super) {
+            std::string super = superBinary();
+            for (const MemberInfo& f :
+                 lookupMembers(super, e.name, true)) {
+                if (f.isStatic) return emitFieldRead(f, -1);
+                return emitFieldRead(f, thisReg);
+            }
+            fail("unresolved-field",
+                 "no super field " + e.name + " on " + super);
+        }
+        // #cls<X>.this: qualified enclosing instance via .t class.
+        if (e.name == "this" && e.object &&
+            e.object->kind == TJExprKind::Ref &&
+            e.object->refKind == TJRefKind::Cls) {
+            std::string clsName = e.object->name;
+            if (clsName.empty()) {
+                clsName = e.object->refText;
+                size_t lt = clsName.find('<');
+                size_t gt = clsName.rfind('>');
+                if (lt != std::string::npos &&
+                    gt != std::string::npos && gt > lt)
+                    clsName = clsName.substr(lt + 1, gt - lt - 1);
+            }
+            auto it = ctx.tClassBinary.find(clsName);
+            if (it != ctx.tClassBinary.end()) {
+                if (it->second == ctx.ownerBinary)
+                    return thisValue();
+                for (const auto& outer : outerChainRegs())
+                    if (outer.first == it->second) {
+                        Value v;
+                        v.reg = outer.second;
+                        v.desc = classDesc(it->second);
+                        return v;
+                    }
+            }
+            fail("unresolved-name",
+                 "no enclosing instance of " + clsName);
+        }
+        // Outer.this: qualified enclosing instance.
+        if (e.name == "this" && e.object &&
+            e.object->kind == TJExprKind::Ident) {
+            std::string binary;
+            if (tryResolveTypeName(e.object->name, binary)) {
+                if (binary == ctx.ownerBinary) return thisValue();
+                if (!ctx.outerBinary.empty() ||
+                    !ctx.outerChain.empty())
+                    for (const auto& outer : outerChainRegs())
+                        if (outer.first == binary) {
+                            Value v;
+                            v.reg = outer.second;
+                            v.desc = classDesc(binary);
+                            return v;
+                        }
+            }
+        }
         // Class-name head: android.graphics.Color.RED, Color.RED,
         // Outer.Inner.CONST -- longest class prefix wins.
         std::vector<std::string> segments;
@@ -1591,6 +2408,12 @@ struct Compiler {
                     else { ok = false; break; }
                 }
                 if (!ok) continue;
+                if (segments.back() == "class" &&
+                    take == segments.size() - 1) {
+                    Value v = makeValue("Ljava/lang/Class;");
+                    constClass(v.reg, classDesc(cur));
+                    return v;
+                }
                 std::string fieldName = segments.back();
                 std::vector<MemberInfo> fields =
                     lookupMembers(cur, fieldName, true);
@@ -1600,7 +2423,27 @@ struct Compiler {
                      "no static field " + fieldName + " on " + cur);
             }
         }
+        if (e.name == "class" && e.object &&
+            e.object->kind == TJExprKind::Ident &&
+            !locals.count(e.object->name)) {
+            static const std::map<std::string, std::string>
+                primitives = {{"byte", "B"}, {"short", "S"},
+                              {"int", "I"},  {"long", "J"},
+                              {"float", "F"}, {"double", "D"},
+                              {"boolean", "Z"}, {"char", "C"},
+                              {"void", "V"}};
+            auto pit = primitives.find(e.object->name);
+            if (pit != primitives.end()) {
+                Value v = makeValue("Ljava/lang/Class;");
+                constClass(v.reg, pit->second);
+                return v;
+            }
+        }
         Value object = expr(e.object);
+        if (e.name == "class" &&
+            object.desc == "Ljava/lang/Class;" &&
+            object.classRef.empty())
+            return object;
         if (!object.classRef.empty()) {
             if (e.name == "class") {
                 Value v = makeValue("Ljava/lang/Class;");
@@ -1665,20 +2508,73 @@ struct Compiler {
             std::vector<Value> args = compileArgs(e.args);
             std::vector<MemberInfo> candidates =
                 lookupMembers(ctx.ownerBinary, name, false);
-            if (candidates.empty())
-                fail("unresolved-method",
-                     "no method " + name + " on owner " +
-                         ctx.ownerBinary);
             bool varargs = false;
-            MemberInfo member = pickOverload(
-                candidates, args, name + " on " + ctx.ownerBinary, true,
-                varargs);
-            if (member.isStatic)
-                return emitInvoke(member, -1, "", args, varargs);
-            if (ctx.isStatic && !ctx.ownerIsProxy)
-                fail("this-in-static",
-                     "instance method " + name + " from static leaf");
-            return emitInvoke(member, thisReg, thisDesc, args, varargs);
+            MemberInfo member;
+            bool picked = false;
+            if (!candidates.empty()) {
+                try {
+                    member = pickOverload(
+                        candidates, args,
+                        name + " on " + ctx.ownerBinary, true,
+                        varargs);
+                    picked = true;
+                } catch (const Fail&) {
+                    if (ctx.outerBinary.empty() &&
+                        ctx.outerChain.empty())
+                        throw;
+                }
+            }
+            if (picked) {
+                if (member.isStatic)
+                    return emitInvoke(member, -1, "", args, varargs);
+                if (ctx.isStatic && !ctx.ownerIsProxy)
+                    fail("this-in-static",
+                         "instance method " + name +
+                             " from static leaf");
+                return emitInvoke(member, thisReg, thisDesc, args,
+                                  varargs);
+            }
+            // Enclosing instance method through the this$0 chain
+            // (anonymous/inner/lambda body calling an outer
+            // method unqualified).
+            if (!ctx.outerBinary.empty() || !ctx.outerChain.empty()) {
+                for (const auto& outer : outerChainRegs()) {
+                    std::vector<MemberInfo> outerCandidates =
+                        lookupMembers(outer.first, name, false);
+                    if (outerCandidates.empty()) continue;
+                    try {
+                        MemberInfo outerMember = pickOverload(
+                            outerCandidates, args,
+                            name + " on " + outer.first, true,
+                            varargs);
+                        if (outerMember.isStatic)
+                            return emitInvoke(outerMember, -1, "",
+                                              args, varargs);
+                        return emitInvoke(outerMember, outer.second,
+                                          classDesc(outer.first),
+                                          args, varargs);
+                    } catch (const Fail&) {
+                        continue;
+                    }
+                }
+            }
+            if (!ctx.staticFallbackBinary.empty()) {
+                std::vector<MemberInfo> fallbackCandidates;
+                for (const MemberInfo& m : lookupMembers(
+                         ctx.staticFallbackBinary, name, false))
+                    if (m.isStatic) fallbackCandidates.push_back(m);
+                if (!fallbackCandidates.empty()) {
+                    MemberInfo fallbackMember = pickOverload(
+                        fallbackCandidates, args,
+                        name + " on " + ctx.staticFallbackBinary,
+                        true, varargs);
+                    return emitInvoke(fallbackMember, -1, "", args,
+                                      varargs);
+                }
+            }
+            fail("unresolved-method",
+                 "no method " + name + " on owner " +
+                     ctx.ownerBinary);
         }
         if (e.object->kind == TJExprKind::Ref &&
             e.object->refKind == TJRefKind::Name) {
@@ -1687,20 +2583,56 @@ struct Compiler {
             std::vector<Value> args = compileArgs(e.args);
             std::vector<MemberInfo> candidates =
                 lookupMembers(ctx.ownerBinary, name, false);
-            if (candidates.empty())
-                fail("unresolved-method",
-                     "no method #" + name + " on owner " +
-                         ctx.ownerBinary);
-            bool varargs = false;
-            MemberInfo member = pickOverload(
-                candidates, args, "#" + name + " on " + ctx.ownerBinary,
-                true, varargs);
-            if (member.isStatic)
-                return emitInvoke(member, -1, "", args, varargs);
-            if (ctx.isStatic && !ctx.ownerIsProxy)
-                fail("this-in-static",
-                     "instance method #" + name + " from static leaf");
-            return emitInvoke(member, thisReg, thisDesc, args, varargs);
+            if (!candidates.empty()) {
+                bool varargs = false;
+                try {
+                    MemberInfo member = pickOverload(
+                        candidates, args,
+                        "#" + name + " on " + ctx.ownerBinary, true,
+                        varargs);
+                    if (member.isStatic)
+                        return emitInvoke(member, -1, "", args,
+                                          varargs);
+                    if (ctx.isStatic && !ctx.ownerIsProxy &&
+                        ctx.outerChain.empty())
+                        fail("this-in-static",
+                             "instance method #" + name +
+                                 " from static leaf");
+                    if (!ctx.isStatic || ctx.ownerIsProxy)
+                        return emitInvoke(member, thisReg, thisDesc,
+                                          args, varargs);
+                } catch (const Fail&) {
+                    if (ctx.outerChain.empty() &&
+                        ctx.outerBinary.empty())
+                        throw;
+                }
+            }
+            // Inside an anonymous/nested class, #事件 refers to
+            // the enclosing .t class's event method (Tiecode
+            // semantics): dispatch on the outer instance.
+            for (const auto& outer : outerChainRegs()) {
+                std::vector<MemberInfo> outerCandidates =
+                    lookupMembers(outer.first, name, false);
+                if (outerCandidates.empty()) continue;
+                bool varargs = false;
+                try {
+                    MemberInfo member = pickOverload(
+                        outerCandidates, args,
+                        "#" + name + " on " + outer.first, true,
+                        varargs);
+                    if (member.isStatic)
+                        return emitInvoke(member, -1, "", args,
+                                          varargs);
+                    return emitInvoke(member, outer.second,
+                                      classDesc(outer.first), args,
+                                      varargs);
+                } catch (const Fail&) {
+                    continue;
+                }
+            }
+            fail("unresolved-method",
+                 "no method #" + name + " on owner " +
+                     ctx.ownerBinary);
         }
         if (e.object->kind == TJExprKind::Ref &&
             e.object->refKind == TJRefKind::Mem) {
@@ -1824,8 +2756,7 @@ struct Compiler {
     }
     Value newValue(const TJExpr& e) {
         if (!e.anonMethods.empty() || !e.anonMembers.empty())
-            fail("anon-class",
-                 "anonymous class body (P7d peer inner class)");
+            return generateAnonClass(e);
         std::string desc = typeDescOf(e.type);
         std::string binary = binaryOfDesc(desc);
         if (binary.empty())
@@ -1840,9 +2771,73 @@ struct Compiler {
         if (candidates.empty())
             fail("unresolved-method", "no constructor on " + binary);
         bool varargs = false;
-        MemberInfo ctor = pickOverload(candidates, args,
-                                       binary + " constructor", true,
-                                       varargs);
+        MemberInfo ctor;
+        bool picked = false;
+        auto localIt = localClasses.find(binary);
+        if (localIt != localClasses.end()) {
+            std::vector<Value> prefixed;
+            if (localIt->second.outer) {
+                Value outer;
+                outer.reg = thisReg;
+                outer.desc = classDesc(ctx.ownerBinary);
+                prefixed.push_back(outer);
+            }
+            for (const auto& kv : localIt->second.captures) {
+                Value captured;
+                captured.reg = locals[kv.first].reg;
+                captured.desc = kv.second;
+                prefixed.push_back(captured);
+            }
+            for (const Value& a : args) prefixed.push_back(a);
+            ctor = pickOverload(candidates, prefixed,
+                                binary + " constructor", true,
+                                varargs);
+            args = prefixed;
+            picked = true;
+        }
+        // Non-static inner class: the generated constructor's
+        // first parameter is the enclosing instance. When the
+        // creation site is inside that outer class (or a class
+        // nested in it), prepend `this`/this$0 like javac.
+        if (binary.find('$') != std::string::npos &&
+            inInstanceContext()) {
+            std::vector<std::pair<std::string, int>> scopes;
+            scopes.push_back({ctx.ownerBinary, thisReg});
+            if (!ctx.outerBinary.empty() || !ctx.outerChain.empty())
+                for (const auto& outer : outerChainRegs())
+                    scopes.push_back(outer);
+            for (const auto& scope : scopes) {
+                std::string outerDesc = classDesc(scope.first);
+                bool wantsOuter = false;
+                for (const MemberInfo& cand : candidates) {
+                    MethodSig sig = parseMethodDesc(cand.descriptor);
+                    if (!sig.params.empty() &&
+                        sig.params[0] == outerDesc)
+                        wantsOuter = true;
+                }
+                if (!wantsOuter) continue;
+                std::vector<Value> prefixed;
+                Value outerValue;
+                outerValue.reg = scope.second;
+                outerValue.desc = outerDesc;
+                prefixed.push_back(outerValue);
+                for (const Value& a : args) prefixed.push_back(a);
+                try {
+                    ctor = pickOverload(candidates, prefixed,
+                                        binary + " constructor",
+                                        true, varargs);
+                    args = prefixed;
+                    picked = true;
+                    break;
+                } catch (const Fail&) {
+                    continue;
+                }
+            }
+        }
+        if (!picked)
+            ctor = pickOverload(candidates, args,
+                                binary + " constructor", true,
+                                varargs);
         emitInvoke(ctor, object.reg, desc, args, varargs, 0x70);
         return object;
     }
@@ -1954,12 +2949,45 @@ struct Compiler {
                 lv.objectReg = f.isStatic ? -1 : thisReg;
                 return lv;
             }
+            auto cap = ctx.captures.find(e->name);
+            if (cap != ctx.captures.end()) {
+                Lvalue lv;
+                lv.kind = Lvalue::Field;
+                lv.field.owner = ctx.ownerBinary;
+                lv.field.name = "val$" + e->name;
+                lv.field.descriptor = cap->second;
+                lv.field.isField = true;
+                lv.desc = cap->second;
+                lv.objectReg = thisReg;
+                return lv;
+            }
+            if (!ctx.outerBinary.empty() || !ctx.outerChain.empty()) {
+                for (const auto& outer : outerChainRegs())
+                    for (const MemberInfo& f :
+                         lookupMembers(outer.first, e->name, true)) {
+                        Lvalue lv;
+                        lv.kind = Lvalue::Field;
+                        lv.field = f;
+                        lv.desc = f.descriptor;
+                        lv.objectReg =
+                            f.isStatic ? -1 : outer.second;
+                        return lv;
+                    }
+            }
             auto tf = ctx.tFields.find(e->name);
             if (tf != ctx.tFields.end()) {
                 Lvalue lv;
                 lv.kind = Lvalue::TField;
                 lv.tFieldName = e->name;
                 lv.desc = tf->second;
+                return lv;
+            }
+            auto otf = ctx.outerTFields.find(e->name);
+            if (otf != ctx.outerTFields.end()) {
+                Lvalue lv;
+                lv.kind = Lvalue::TField;
+                lv.tFieldName = e->name;
+                lv.desc = otf->second;
                 return lv;
             }
             fail("unresolved-name", "assignment to unresolved " + e->name);
@@ -1974,6 +3002,14 @@ struct Compiler {
                 lv.desc = tf->second;
                 return lv;
             }
+            auto otf = ctx.outerTFields.find(e->refText);
+            if (otf != ctx.outerTFields.end()) {
+                Lvalue lv;
+                lv.kind = Lvalue::TField;
+                lv.tFieldName = e->refText;
+                lv.desc = otf->second;
+                return lv;
+            }
             auto lit = locals.find(e->refText);
             if (lit != locals.end()) {
                 Lvalue lv;
@@ -1985,6 +3021,21 @@ struct Compiler {
             fail("hash-ref", "assignment to unresolved #" + e->refText);
         }
         if (e->kind == TJExprKind::Field) {
+            if (e->object &&
+                e->object->kind == TJExprKind::Super) {
+                std::string super = superBinary();
+                for (const MemberInfo& f :
+                     lookupMembers(super, e->name, true)) {
+                    Lvalue lv;
+                    lv.kind = Lvalue::Field;
+                    lv.field = f;
+                    lv.desc = f.descriptor;
+                    lv.objectReg = f.isStatic ? -1 : thisReg;
+                    return lv;
+                }
+                fail("unresolved-field",
+                     "no super field " + e->name + " on " + super);
+            }
             Value object = expr(e->object);
             if (!object.classRef.empty()) {
                 for (const MemberInfo& f :
@@ -2059,7 +3110,8 @@ struct Compiler {
                 emitFieldWrite(lv.field, lv.objectReg, value);
                 return;
             case Lvalue::Index: {
-                int convertedReg = convert(value, lv.desc, "assignment");
+                int convertedReg =
+                    convert(value, lv.desc, "assignment", true);
                 emitArrayStore(lv.objectReg, lv.indexReg, convertedReg,
                                lv.desc);
                 return;
@@ -2072,8 +3124,34 @@ struct Compiler {
                         emitInvoke(m, -1, "", {value}, false);
                         return;
                     }
-                    emitInvoke(m, thisReg, thisDesc, {value}, false);
-                    return;
+                    if (!ctx.isStatic || ctx.ownerIsProxy) {
+                        emitInvoke(m, thisReg, thisDesc, {value},
+                                   false);
+                        return;
+                    }
+                }
+                if (!ctx.outerBinary.empty() ||
+                    !ctx.outerChain.empty()) {
+                    for (const auto& outer : outerChainRegs()) {
+                        for (const MemberInfo& f : lookupMembers(
+                                 outer.first, lv.tFieldName, true)) {
+                            emitFieldWrite(
+                                f, f.isStatic ? -1 : outer.second,
+                                value);
+                            return;
+                        }
+                        for (const MemberInfo& m : lookupMembers(
+                                 outer.first, setter, false)) {
+                            if (m.isStatic)
+                                emitInvoke(m, -1, "", {value},
+                                           false);
+                            else
+                                emitInvoke(m, outer.second,
+                                           classDesc(outer.first),
+                                           {value}, false);
+                            return;
+                        }
+                    }
                 }
                 fail("t-field", ".t field " + lv.tFieldName +
                                     " has no peer setter in this leaf");
@@ -2165,6 +3243,38 @@ struct Compiler {
         Value lhs = lhsIn, rhs = rhsIn;
         if (!lhs.classRef.empty() || !rhs.classRef.empty())
             fail("unsupported-shape", "binary op over a type name");
+        // Unboxing conversion in numeric contexts (Integer > int),
+        // except reference equality between two wrappers.
+        // Generic erasure: Callable<Integer>.call() returns
+        // Object; in a numeric context javac emits check-cast to
+        // Integer then unbox.
+        auto fixErased = [&](Value& v, const Value& other) {
+            if (v.desc != "Ljava/lang/Object;") return;
+            std::string prim = isNumericDesc(other.desc)
+                                   ? other.desc
+                                   : unboxedDesc(other.desc);
+            if (prim.empty() || prim == "Z") return;
+            if (isIntLike(prim)) prim = "I";
+            std::string boxed = boxedDesc(prim);
+            if (boxed.empty()) return;
+            Value out;
+            out.desc = boxed;
+            out.reg = convert(v, boxed, "generic erasure", true);
+            v = out;
+        };
+        if (op != "==" && op != "!=") {
+            fixErased(lhs, rhs);
+            fixErased(rhs, lhs);
+        }
+        if (!(op == "==" || op == "!=") ||
+            isNumericDesc(lhs.desc) || isNumericDesc(rhs.desc)) {
+            std::string un = unboxedDesc(lhs.desc);
+            if (!un.empty() && un != "Z")
+                lhs = converted(lhs, un, "unbox");
+            un = unboxedDesc(rhs.desc);
+            if (!un.empty() && un != "Z")
+                rhs = converted(rhs, un, "unbox");
+        }
         if (op == "+" &&
             (lhs.desc == "Ljava/lang/String;" ||
              rhs.desc == "Ljava/lang/String;")) {
@@ -2654,9 +3764,54 @@ struct Compiler {
                 sawReturn = true;   // terminal for fallthrough
                 return false;
             }
-            case TJStmtKind::Member:
-                fail("member-fragment",
-                     "class-member fragment (P7d member injection)");
+            case TJStmtKind::Member: {
+                if (s->member.kind !=
+                    TJMemberKind::NestedClass)
+                    fail("member-fragment",
+                         "class-member fragment in method body "
+                         "(split @code, P7e)");
+                // Local class: captures effectively-final locals
+                // and the enclosing instance like an anonymous
+                // class, under a deterministic Outer$NName binary.
+                const TJMemberDecl& decl = s->member;
+                std::set<std::string> ownFields, ownMethods;
+                for (const TJMemberDecl& m : decl.nestedMembers) {
+                    if (m.kind == TJMemberKind::Field)
+                        for (const TJVarDeclarator& d :
+                             m.declarators)
+                            ownFields.insert(d.name);
+                    if (m.kind == TJMemberKind::Method)
+                        ownMethods.insert(m.name);
+                }
+                Scan scan;
+                for (const TJMemberDecl& m : decl.nestedMembers)
+                    scanMember(m, scan);
+                CaptureInfo capture = analyzeCaptures(
+                    scan, ownFields, ownMethods, false);
+                std::string binary =
+                    nextAnonBinary() + decl.name;
+                TjLeafContext enclosing = ctx;
+                for (const auto& kv : localTypes)
+                    enclosing.nestedTypes[kv.first] = kv.second;
+                enclosing.peers = peers;
+                TjClassResult nested = generateNested(
+                    decl, binary, capture.outer, enclosing,
+                    capture.captures);
+                if (!nested.ok)
+                    fail(nested.category, nested.detail);
+                generatedClasses.push_back(nested.cls);
+                registerGeneratedModel(nested.cls);
+                for (const DexClass& g : nested.generatedClasses) {
+                    generatedClasses.push_back(g);
+                    registerGeneratedModel(g);
+                }
+                anonClasses += 1 + nested.anonClasses;
+                lambdaClasses += nested.lambdaClasses;
+                localTypes[decl.name] = binary;
+                localClasses[binary] = {capture.captures,
+                                        capture.outer};
+                return true;
+            }
             case TJStmtKind::Fragment:
                 fail("fragment", "split @code fragment (P7e)");
         }
@@ -3090,6 +4245,93 @@ struct Compiler {
         return array;
     }
 
+    // Body entry with constructor/clinit semantics. A constructor
+    // body's explicit super(...)/this(...) first statement is the
+    // delegation call; field/instance initializers (ctx.initStmts)
+    // run after a super call and are skipped on this(...)
+    // delegation, exactly like javac. Without an explicit call an
+    // implicit super() is emitted and must exist.
+    bool compileBody(const std::vector<TJStmtPtr>& stmts) {
+        if (!ctx.isConstructor) return stmtList(stmts);
+        size_t start = 0;
+        bool delegatedThis = false;
+        bool hasDelegation = false;
+        if (!stmts.empty() && stmts[0] &&
+            stmts[0]->kind == TJStmtKind::ExprStmt && stmts[0]->expr &&
+            stmts[0]->expr->kind == TJExprKind::Call &&
+            stmts[0]->expr->object &&
+            (stmts[0]->expr->object->kind == TJExprKind::Super ||
+             stmts[0]->expr->object->kind == TJExprKind::This)) {
+            hasDelegation = true;
+            delegatedThis = stmts[0]->expr->object->kind ==
+                            TJExprKind::This;
+            std::vector<Value> args = compileArgs(stmts[0]->expr->args);
+            std::string target = delegatedThis ? ctx.ownerBinary
+                                               : superBinary();
+            if (delegatedThis) {
+                std::vector<Value> prefixed;
+                for (const std::string& name : ctx.ctorPrefixParams) {
+                    auto lit = locals.find(name);
+                    if (lit == locals.end())
+                        fail("internal",
+                             "constructor prefix parameter " + name +
+                                 " not in scope");
+                    Value v;
+                    v.reg = lit->second.reg;
+                    v.desc = lit->second.desc;
+                    prefixed.push_back(v);
+                }
+                for (const Value& a : args) prefixed.push_back(a);
+                args = prefixed;
+            }
+            std::vector<MemberInfo> candidates;
+            for (const MemberInfo& m :
+                 lookupMembers(target, "<init>", false))
+                if (m.owner == target) candidates.push_back(m);
+            if (candidates.empty())
+                fail("unresolved-method",
+                     "no constructor on " + target + " for " +
+                         (delegatedThis ? "this(...)" : "super(...)") +
+                         " delegation");
+            bool varargs = false;
+            MemberInfo ctor = pickOverload(
+                candidates, args,
+                target + " constructor delegation", true, varargs);
+            if (delegatedThis) {
+                std::string ownDesc = "(";
+                for (const auto& p : ctx.params) ownDesc += p.second;
+                ownDesc += ")V";
+                if (ctor.descriptor == ownDesc)
+                    fail("ctor-cycle",
+                         "constructor delegates to itself " +
+                             ownDesc);
+            }
+            emitInvoke(ctor, thisReg, thisDesc, args, varargs, 0x70);
+            start = 1;
+        }
+        if (!hasDelegation) {
+            std::string super = superBinary();
+            MemberInfo ctor;
+            bool found = false;
+            for (const MemberInfo& m :
+                 lookupMembers(super, "<init>", false))
+                if (m.owner == super && m.descriptor == "()V") {
+                    ctor = m;
+                    found = true;
+                }
+            if (!found)
+                fail("unresolved-method",
+                     "no implicit super() constructor on " + super +
+                         " (explicit super(...) required)");
+            emitInvoke(ctor, thisReg, thisDesc, {}, false, 0x70);
+        }
+        if (!delegatedThis) stmtList(ctx.initStmts);
+        std::vector<TJStmtPtr> rest(stmts.begin() +
+                                        static_cast<long>(start),
+                                    stmts.end());
+        return stmtList(rest);
+    }
+
     // -- entry ----------------------------------------------------------
     // Two-pass layout: pass 1 seeds ins at a high base to measure
     // the temp high-water mark; pass 2 seeds ins directly above the
@@ -3140,9 +4382,15 @@ struct Compiler {
                                 : ctx.receiverDesc;
         for (const auto& param : ctx.params) m.descriptor += param.second;
         m.descriptor += ")" + ctx.returnDesc;
-        m.accessFlags = 0x0001 | ((ctx.isStatic || ctx.ownerIsProxy)
-                                      ? 0x0008
-                                      : 0);
+        m.accessFlags = ctx.accessOverride
+                            ? ctx.accessOverride
+                            : 0x0001 |
+                                  ((ctx.isStatic || ctx.ownerIsProxy)
+                                       ? 0x0008
+                                       : 0);
+        if (ctx.isConstructor || ctx.isClinit)
+            m.accessFlags |= 0x10000;  // ACC_CONSTRUCTOR
+        if (ctx.isClinit) m.accessFlags |= 0x0008;
         m.registersSize = static_cast<uint16_t>(maxTemp + insWords);
         m.insSize = static_cast<uint16_t>(insWords);
         m.outsSize = static_cast<uint16_t>(outsWords);
@@ -3183,26 +4431,1247 @@ struct Compiler {
     }
 };
 
-TjResult runLeaf(const std::vector<TJStmtPtr>& stmts,
+// -- P7d generated class construction -------------------------------
+// One builder for anonymous classes, lambda desugarings, and
+// nested class/interface/enum members. Strict mode (anonymous /
+// lambda): a member that fails to lower fails the whole class by
+// category, so the enclosing leaf/member is counted as not
+// degraded. Tolerant mode (nested type): the failing member is
+// declared native/abstract, counted in the accounting, and the
+// class still loads -- the failure is registered, never hidden.
+DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
+    DexClass cls;
+    cls.binaryName = spec.binary;
+    cls.superName = spec.superBinary;
+    cls.interfaces = spec.interfaces;
+    cls.accessFlags = spec.accessFlags;
+    if (spec.isInterface) cls.accessFlags |= 0x0200 | 0x0400;
+    if (spec.isEnum) cls.accessFlags |= 0x4000 | 0x0010;
+
+    TjClassResult* acc = spec.accounting;
+    auto memberFail = [&](int index, const std::string& name,
+                          const std::string& category,
+                          const std::string& detail) {
+        if (spec.strict) fail(category, detail);
+        if (acc) {
+            acc->memberCategories[category]++;
+            acc->memberFailures.push_back(
+                spec.binary + "." + name + " [" + category + "] " +
+                detail);
+        }
+        (void)index;
+    };
+
+    // Sub-context for member bodies.
+    const TjLeafContext& enc = spec.enclosing ? *spec.enclosing : ctx;
+    TjLeafContext sub = enc;
+    sub.ownerBinary = spec.binary;
+    sub.ownerIsProxy = false;
+    sub.receiverDesc = "";
+    sub.captures = spec.captures;
+    sub.tFields.clear();
+    sub.tFieldStatic.clear();
+    if (!spec.outerBinary.empty()) {
+        sub.outerBinary = spec.outerBinary;
+        sub.outerChain = {spec.outerBinary};
+        for (const std::string& b : enc.outerChain)
+            sub.outerChain.push_back(b);
+        if (sub.outerChain.size() == 1 && !enc.outerBinary.empty() &&
+            enc.outerBinary != spec.outerBinary)
+            sub.outerChain.push_back(enc.outerBinary);
+        sub.outerTFields = !enc.tFields.empty() ? enc.tFields
+                                                 : enc.outerTFields;
+        sub.outerTFieldStatic = !enc.tFields.empty()
+                                    ? enc.tFieldStatic
+                                    : enc.outerTFieldStatic;
+    } else {
+        sub.outerBinary = "";
+        sub.outerChain.clear();
+        sub.outerTFields.clear();
+        sub.outerTFieldStatic.clear();
+        // Static nested/anonymous class: outer statics remain
+        // visible unqualified.
+        if (enc.ownerBinary != spec.binary)
+            sub.staticFallbackBinary = enc.ownerBinary;
+    }
+    sub.anonSeed = spec.binary;
+    sub.isConstructor = false;
+    sub.isClinit = false;
+    sub.initStmts.clear();
+    sub.ctorPrefixParams.clear();
+    sub.accessOverride = 0;
+    sub.lambdaThisOuter = false;
+    // Nested types in scope: enclosing scope + own nested members
+    // + self by simple name.
+    for (const TJMemberDecl& m : spec.members)
+        if (m.kind == TJMemberKind::NestedClass)
+            sub.nestedTypes[m.name] = spec.binary + "$" + m.name;
+    if (!spec.simpleName.empty())
+        sub.nestedTypes[spec.simpleName] = spec.binary;
+
+    // Constructor prefix: outer instance, captures, enum
+    // name/ordinal. Synthetic parameter names ride in the
+    // sub-context params; initStmts assign this$0/val$ after the
+    // super call (javac assigns this$0 before super, but DEX
+    // verification accepts either and field initializers here run
+    // after both, so capture reads in initializers are safe).
+    std::vector<std::string> prefixDescs;
+    std::vector<std::pair<std::string, std::string>> prefixParams;
+    std::vector<TJStmtPtr> captureAssigns;
+    if (!spec.outerBinary.empty()) {
+        prefixDescs.push_back(classDesc(spec.outerBinary));
+        prefixParams.push_back({"this$0", prefixDescs.back()});
+        captureAssigns.push_back(
+            synthFieldAssign("this$0", synthIdent("this$0")));
+    }
+    for (const auto& kv : spec.captures) {
+        prefixDescs.push_back(kv.second);
+        prefixParams.push_back({"val$" + kv.first, kv.second});
+        captureAssigns.push_back(synthFieldAssign(
+            "val$" + kv.first, synthIdent("val$" + kv.first)));
+    }
+    if (spec.isEnum) {
+        prefixDescs.push_back("Ljava/lang/String;");
+        prefixParams.push_back({"$enum$name", prefixDescs.back()});
+        prefixDescs.push_back("I");
+        prefixParams.push_back({"$enum$ordinal", "I"});
+    }
+
+    struct FieldPlan {
+        DexField field;
+        int memberIndex = -1;
+    };
+    struct MethodPlan {
+        TJMemberDecl decl;
+        int memberIndex = -1;
+        std::string descriptor;
+        std::vector<std::string> paramDescs;
+        std::string returnDesc = "V";
+        uint32_t access = 0x0001;
+    };
+    std::vector<FieldPlan> fields;
+    std::vector<MethodPlan> methods;
+    std::vector<MethodPlan> ctors;
+    // Initializer segments in textual order, per member index.
+    struct InitSegment {
+        int memberIndex;
+        std::string memberName;
+        std::vector<TJStmtPtr> stmts;
+    };
+    std::vector<InitSegment> staticInits;
+    std::vector<InitSegment> instanceInits;
+    std::vector<bool> memberInjected(spec.members.size(), true);
+    if (acc) acc->membersTotal += static_cast<int>(spec.members.size());
+    auto kindName = [](TJMemberKind kind) {
+        switch (kind) {
+            case TJMemberKind::Field: return "field";
+            case TJMemberKind::Method: return "method";
+            case TJMemberKind::Constructor: return "constructor";
+            case TJMemberKind::NestedClass: return "nested";
+            case TJMemberKind::StaticInit: return "static-init";
+            case TJMemberKind::InstanceInit: return "instance-init";
+        }
+        return "other";
+    };
+    if (acc)
+        for (const TJMemberDecl& m : spec.members)
+            acc->kindTotal[kindName(m.kind)]++;
+
+    auto addField = [&](const std::string& name,
+                        const std::string& desc, uint32_t access,
+                        int memberIndex) {
+        for (const FieldPlan& f : fields)
+            if (f.field.name == name && f.field.type == desc)
+                return;
+        DexField field;
+        field.name = name;
+        field.type = desc;
+        field.accessFlags = access;
+        fields.push_back({field, memberIndex});
+    };
+    if (!spec.outerBinary.empty())
+        addField("this$0", classDesc(spec.outerBinary),
+                 0x0010 | 0x1000, -1);  // final synthetic
+    for (const auto& kv : spec.captures)
+        addField("val$" + kv.first, kv.second,
+                 0x0002 | 0x0010 | 0x1000, -1);
+    if (spec.isEnum) {
+        for (const std::string& name : spec.enumConstants)
+            addField(name, classDesc(spec.binary),
+                     0x0001 | 0x0008 | 0x0010 | 0x4000, -1);
+        addField("$VALUES", "[" + classDesc(spec.binary),
+                 0x0002 | 0x0008 | 0x0010 | 0x1000, -1);
+    }
+
+    // Nested type members first: generate them (recursively) so
+    // their models are registered before other member bodies
+    // lower. Their own accounting merges into ours.
+    std::vector<DexClass> nestedGenerated;
+    for (size_t i = 0; i < spec.members.size(); i++) {
+        const TJMemberDecl& m = spec.members[i];
+        if (m.kind != TJMemberKind::NestedClass) continue;
+        bool outerInstance = !hasModifier(m, "static") &&
+                             !spec.isInterface && !spec.isEnum &&
+                             m.nestedKind != "interface" &&
+                             m.nestedKind != "enum" &&
+                             m.nestedKind != "@interface";
+        TjClassResult nested = generateNested(
+            m, spec.binary + "$" + m.name, outerInstance, sub);
+        if (acc) {
+            acc->membersTotal += nested.membersTotal;
+            acc->membersInjected += nested.membersInjected;
+            for (const auto& kv : nested.kindTotal)
+                acc->kindTotal[kv.first] += kv.second;
+            for (const auto& kv : nested.kindInjected)
+                acc->kindInjected[kv.first] += kv.second;
+            for (const auto& kv : nested.memberCategories)
+                acc->memberCategories[kv.first] += kv.second;
+            for (const std::string& f : nested.memberFailures)
+                acc->memberFailures.push_back(f);
+        }
+        anonClasses += nested.anonClasses;
+        lambdaClasses += nested.lambdaClasses;
+        if (nested.ok) {
+            nestedGenerated.push_back(nested.cls);
+            registerGeneratedModel(nested.cls);
+            for (const DexClass& g : nested.generatedClasses)
+                nestedGenerated.push_back(g);
+        } else {
+            memberInjected[i] = false;
+            memberFail(static_cast<int>(i), m.name, nested.category,
+                       nested.detail);
+        }
+    }
+
+    // Member plans: fields, methods, constructors, initializers.
+    for (size_t i = 0; i < spec.members.size(); i++) {
+        const TJMemberDecl& m = spec.members[i];
+        int index = static_cast<int>(i);
+        try {
+            switch (m.kind) {
+                case TJMemberKind::Field: {
+                    std::string baseDesc = typeDescIn(sub, m.type);
+                    uint32_t access = accessOfModifiers(m.modifiers, 0);
+                    if (spec.isInterface)
+                        access |= 0x0001 | 0x0008 | 0x0010;
+                    bool isStatic = (access & 0x0008) != 0;
+                    for (const TJVarDeclarator& d : m.declarators) {
+                        std::string desc = baseDesc;
+                        for (int k = 0; k < d.arrayDims; k++)
+                            desc = "[" + desc;
+                        addField(d.name, desc, access, index);
+                        if (d.hasInit && d.init) {
+                            DexValue constant;
+                            bool isConstant =
+                                isStatic && (access & 0x0010) &&
+                                literalConstant(d.init, desc,
+                                                constant);
+                            if (isConstant) {
+                                for (FieldPlan& f : fields)
+                                    if (f.field.name == d.name &&
+                                        f.field.type == desc)
+                                        f.field.constantValue = constant;
+                            } else {
+                                TJStmtPtr assign =
+                                    isStatic
+                                        ? synthAssign(synthIdent(d.name),
+                                                      d.init)
+                                        : synthFieldAssign(d.name,
+                                                           d.init);
+                                InitSegment seg;
+                                seg.memberIndex = index;
+                                seg.memberName = d.name;
+                                seg.stmts = {assign};
+                                (isStatic ? staticInits
+                                          : instanceInits)
+                                    .push_back(seg);
+                            }
+                        }
+                    }
+                    break;
+                }
+                case TJMemberKind::Method: {
+                    MethodPlan plan;
+                    plan.decl = m;
+                    plan.memberIndex = index;
+                    plan.descriptor = memberDescriptorIn(
+                        sub, m, {}, plan.paramDescs, plan.returnDesc);
+                    plan.access = accessOfModifiers(
+                        m.modifiers, spec.isInterface ? 0x0001 : 0);
+                    if (spec.isInterface &&
+                        !(plan.access & (0x0008 | 0x0002)) &&
+                        !hasModifier(m, "default"))
+                        plan.access |= 0x0400;  // abstract
+                    if (hasModifier(m, "default"))
+                        plan.access &= ~0x0400u;
+                    for (const TJParam& p : m.params)
+                        if (p.isVarArgs) plan.access |= 0x0080;
+                    methods.push_back(plan);
+                    break;
+                }
+                case TJMemberKind::Constructor: {
+                    if (spec.isInterface)
+                        fail("signature",
+                             "constructor in interface " + spec.binary);
+                    MethodPlan plan;
+                    plan.decl = m;
+                    plan.memberIndex = index;
+                    plan.descriptor = memberDescriptorIn(
+                        sub, m, prefixDescs, plan.paramDescs,
+                        plan.returnDesc);
+                    plan.access = accessOfModifiers(m.modifiers, 0);
+                    plan.access &= ~(0x0008u | 0x0400u | 0x0100u |
+                                     0x0010u);
+                    ctors.push_back(plan);
+                    break;
+                }
+                case TJMemberKind::StaticInit: {
+                    InitSegment seg;
+                    seg.memberIndex = index;
+                    seg.memberName = "<clinit>";
+                    if (m.body) seg.stmts = m.body->stmts;
+                    staticInits.push_back(seg);
+                    break;
+                }
+                case TJMemberKind::InstanceInit: {
+                    InitSegment seg;
+                    seg.memberIndex = index;
+                    seg.memberName = "<init>";
+                    if (m.body) seg.stmts = m.body->stmts;
+                    instanceInits.push_back(seg);
+                    break;
+                }
+                case TJMemberKind::NestedClass:
+                    break;  // generated above
+            }
+        } catch (const Fail& f) {
+            memberInjected[i] = false;
+            memberFail(index, m.name, f.category, f.detail);
+        }
+    }
+    bool hasNoArgCtor = false;
+    for (const MethodPlan& plan : ctors)
+        if (plan.decl.params.empty() && spec.superArgDescs.empty())
+            hasNoArgCtor = true;
+    if ((ctors.empty() || (spec.peerDefaultCtor && !hasNoArgCtor)) &&
+        !spec.isInterface) {
+        // Default constructor: prefix parameters only.
+        MethodPlan plan;
+        plan.memberIndex = -1;
+        plan.decl.kind = TJMemberKind::Constructor;
+        plan.decl.name = spec.simpleName;
+        plan.decl.hasBody = true;
+        auto body = std::make_shared<TJStmt>();
+        body->kind = TJStmtKind::Block;
+        plan.decl.body = body;
+        plan.paramDescs = prefixDescs;
+        plan.descriptor = "(";
+        for (const std::string& pd : prefixDescs)
+            plan.descriptor += pd;
+        // Anonymous class super arguments trail the prefix.
+        for (size_t k = 0; k < spec.superArgDescs.size(); k++) {
+            plan.paramDescs.push_back(spec.superArgDescs[k]);
+            plan.descriptor += spec.superArgDescs[k];
+        }
+        plan.descriptor += ")V";
+        plan.access = spec.isEnum ? 0x0002
+                      : (spec.accessFlags & 0x0001) ? 0x0001
+                                                    : 0;
+        ctors.push_back(plan);
+    }
+
+    // Register the class model before lowering bodies so member
+    // bodies can reference the class itself, its fields, and its
+    // constructors (field hiding resolves nearest-first through
+    // lookupMembers, so a same-named superclass field keeps its
+    // own slot and super.field reaches it).
+    {
+        TjClassModel model;
+        model.binaryName = spec.binary;
+        model.superBinary = spec.superBinary;
+        model.interfaces = spec.interfaces;
+        model.isInterface = spec.isInterface;
+        for (const FieldPlan& f : fields) {
+            TjPeerMember member;
+            member.name = f.field.name;
+            member.descriptor = f.field.type;
+            member.accessFlags = f.field.accessFlags;
+            member.isStatic = (f.field.accessFlags & 0x0008) != 0;
+            member.isField = true;
+            model.members.push_back(member);
+        }
+        for (const MethodPlan& plan : methods) {
+            TjPeerMember member;
+            member.name = plan.decl.name;
+            member.descriptor = plan.descriptor;
+            member.accessFlags = plan.access;
+            member.isStatic = (plan.access & 0x0008) != 0;
+            model.members.push_back(member);
+        }
+        for (const MethodPlan& plan : ctors) {
+            TjPeerMember member;
+            member.name = "<init>";
+            member.descriptor = plan.descriptor;
+            member.accessFlags = plan.access;
+            model.members.push_back(member);
+        }
+        if (spec.isEnum) {
+            TjPeerMember values;
+            values.name = "values";
+            values.descriptor = "()[" + classDesc(spec.binary);
+            values.accessFlags = 0x0001 | 0x0008;
+            values.isStatic = true;
+            model.members.push_back(values);
+            TjPeerMember valueOf;
+            valueOf.name = "valueOf";
+            valueOf.descriptor =
+                "(Ljava/lang/String;)" + classDesc(spec.binary);
+            valueOf.accessFlags = 0x0001 | 0x0008;
+            valueOf.isStatic = true;
+            model.members.push_back(valueOf);
+        }
+        // Top-level peer member injection: the peer model already
+        // carries .t methods/fields/accessors; merge them in
+        // instead of replacing the model with @code members only
+        // (member bodies call #事件/.t methods on the owner).
+        auto existing = peers.find(spec.binary);
+        if (existing != peers.end()) {
+            for (const TjPeerMember& member :
+                 existing->second.members) {
+                bool duplicate = false;
+                for (const TjPeerMember& have : model.members)
+                    if (have.name == member.name &&
+                        have.descriptor == member.descriptor &&
+                        have.isField == member.isField)
+                        duplicate = true;
+                if (!duplicate) model.members.push_back(member);
+            }
+        }
+        peers[spec.binary] = model;
+        sub.peers = peers;
+    }
+
+    for (const FieldPlan& f : fields) cls.fields.push_back(f.field);
+
+    auto lowerMemberBody = [&](const MethodPlan& plan, bool isCtor,
+                               const std::vector<TJStmtPtr>& bodyStmts,
+                               const std::vector<TJStmtPtr>& inits) {
+        TjLeafContext bodyCtx = sub;
+        bodyCtx.methodName = isCtor ? "<init>" : plan.decl.name;
+        bodyCtx.isStatic = !isCtor && (plan.access & 0x0008) != 0;
+        bodyCtx.returnDesc = plan.returnDesc;
+        bodyCtx.accessOverride = plan.access;
+        bodyCtx.params.clear();
+        if (isCtor) {
+            bodyCtx.params = prefixParams;
+            for (size_t k = 0; k < spec.superArgDescs.size() &&
+                               plan.memberIndex < 0;
+                 k++)
+                bodyCtx.params.push_back(
+                    {"arg$" + std::to_string(k),
+                     spec.superArgDescs[k]});
+            bodyCtx.isConstructor = true;
+            bodyCtx.initStmts = inits;
+            for (const auto& p : prefixParams)
+                bodyCtx.ctorPrefixParams.push_back(p.first);
+        }
+        for (size_t k = 0; k < plan.decl.params.size(); k++) {
+            std::string pd = plan.paramDescs[
+                (isCtor ? prefixDescs.size() : 0) + k];
+            bodyCtx.params.push_back({plan.decl.params[k].name, pd});
+        }
+        // Lambda desugaring: the SAM body sees `this` as the
+        // enclosing instance.
+        if (!spec.captures.empty() || !spec.outerBinary.empty()) {
+            // (captures/outer already in sub)
+        }
+        return lowerSubBody(bodyStmts, bodyCtx);
+    };
+
+    // Instance initializer segments: test each segment in a
+    // synthetic constructor so one failing initializer does not
+    // take down the whole constructor set (tolerant mode). The
+    // segment's member is then counted not injected.
+    std::vector<TJStmtPtr> instanceInitStmts = captureAssigns;
+    for (const InitSegment& seg : instanceInits) {
+        if (!spec.strict && !ctors.empty()) {
+            MethodPlan probe;
+            probe.memberIndex = -1;
+            probe.decl.kind = TJMemberKind::Constructor;
+            probe.descriptor = ctors[0].descriptor;
+            probe.paramDescs = ctors[0].paramDescs;
+            probe.access = ctors[0].access;
+            TjResult test = lowerMemberBody(probe, true, {}, seg.stmts);
+            if (!test.ok) {
+                if (seg.memberIndex >= 0)
+                    memberInjected[seg.memberIndex] = false;
+                memberFail(seg.memberIndex, seg.memberName,
+                           test.category, test.detail);
+                continue;
+            }
+        }
+        instanceInitStmts.insert(instanceInitStmts.end(),
+                                 seg.stmts.begin(), seg.stmts.end());
+    }
+
+    // Constructors.
+    for (const MethodPlan& plan : ctors) {
+        std::vector<TJStmtPtr> bodyStmts;
+        if (plan.decl.body) bodyStmts = plan.decl.body->stmts;
+        if (spec.isEnum) {
+            // Enum constructors chain to Enum.<init>(String,int)
+            // with the synthetic name/ordinal parameters; source
+            // enum constructors cannot write the super call.
+            bool hasDelegation =
+                !bodyStmts.empty() && bodyStmts[0] &&
+                bodyStmts[0]->kind == TJStmtKind::ExprStmt &&
+                bodyStmts[0]->expr &&
+                bodyStmts[0]->expr->kind == TJExprKind::Call &&
+                bodyStmts[0]->expr->object &&
+                (bodyStmts[0]->expr->object->kind ==
+                     TJExprKind::Super ||
+                 bodyStmts[0]->expr->object->kind ==
+                     TJExprKind::This);
+            if (!hasDelegation)
+                bodyStmts.insert(
+                    bodyStmts.begin(),
+                    synthDelegation(true,
+                                    {synthIdent("$enum$name"),
+                                     synthIdent("$enum$ordinal")}));
+        }
+        if (plan.memberIndex < 0 && !spec.superArgDescs.empty()) {
+            // Anonymous class default constructor forwards the
+            // creation-site arguments to the superclass.
+            std::vector<TJExprPtr> args;
+            for (size_t k = 0; k < spec.superArgDescs.size(); k++)
+                args.push_back(
+                    synthIdent("arg$" + std::to_string(k)));
+            bodyStmts.insert(bodyStmts.begin(),
+                             synthDelegation(true, args));
+        }
+        TjResult result =
+            lowerMemberBody(plan, true, bodyStmts, instanceInitStmts);
+        if (result.ok) {
+            cls.methods.push_back(result.method);
+        } else {
+            if (plan.memberIndex >= 0)
+                memberInjected[plan.memberIndex] = false;
+            memberFail(plan.memberIndex, "<init>", result.category,
+                       result.detail);
+            // Trap constructor: chain to the superclass ()V
+            // constructor and ignore arguments, so the class
+            // loads and instantiation does not crash the verifier.
+            // The failure is counted above, never hidden.
+            DexMethod trap;
+            trap.name = "<init>";
+            trap.descriptor = plan.descriptor;
+            trap.accessFlags = plan.access | 0x10000;
+            int ins = 1;
+            for (const std::string& pd : plan.paramDescs)
+                ins += descWords(pd);
+            trap.registersSize = static_cast<uint16_t>(ins);
+            trap.insSize = static_cast<uint16_t>(ins);
+            trap.outsSize = 1;
+            trap.code = {0x1070, 0x0000, 0x0000, 0x000e};
+            DexRefFixup fix;
+            fix.kind = DexRefFixup::Kind::Method;
+            fix.codeUnitOffset = 1;
+            fix.owner = classDesc(spec.superBinary);
+            fix.name = "<init>";
+            fix.descriptor = "()V";
+            trap.fixups.push_back(fix);
+            cls.methods.push_back(trap);
+        }
+    }
+
+    // Methods.
+    for (const MethodPlan& plan : methods) {
+        bool isAbstract = (plan.access & 0x0400) != 0;
+        if (isAbstract || !plan.decl.hasBody) {
+            DexMethod decl;
+            decl.name = plan.decl.name;
+            decl.descriptor = plan.descriptor;
+            decl.accessFlags = plan.access;
+            if (!isAbstract && !(plan.access & 0x0100))
+                decl.accessFlags |= 0x0400;
+            if (decl.accessFlags & 0x0400)
+                cls.accessFlags |= 0x0400;
+            cls.methods.push_back(decl);
+            continue;
+        }
+        std::vector<TJStmtPtr> bodyStmts;
+        if (plan.decl.body) bodyStmts = plan.decl.body->stmts;
+        TjResult result = lowerMemberBody(plan, false, bodyStmts, {});
+        if (result.ok) {
+            cls.methods.push_back(result.method);
+        } else {
+            if (plan.memberIndex >= 0)
+                memberInjected[plan.memberIndex] = false;
+            memberFail(plan.memberIndex, plan.decl.name,
+                       result.category, result.detail);
+            DexMethod trap;
+            trap.name = plan.decl.name;
+            trap.descriptor = plan.descriptor;
+            trap.accessFlags = plan.access | 0x0100;
+            trap.accessFlags &= ~0x0400u;
+            cls.methods.push_back(trap);
+        }
+    }
+
+    // Enum values()/valueOf() in the javac shape.
+    if (spec.isEnum) {
+        std::string selfDesc = classDesc(spec.binary);
+        std::string arrayDesc = "[" + selfDesc;
+        {
+            DexMethod values;
+            values.name = "values";
+            values.descriptor = "()" + arrayDesc;
+            values.accessFlags = 0x0001 | 0x0008;
+            values.registersSize = 1;
+            values.insSize = 0;
+            values.outsSize = 1;
+            // sget-object v0, $VALUES; invoke-virtual {v0},
+            // Object.clone; move-result-object v0;
+            // check-cast v0, [L...;; return-object v0
+            values.code = {0x0062, 0x0000, 0x106e, 0x0000, 0x0000,
+                           0x000c, 0x001f, 0x0000, 0x0011};
+            DexRefFixup f1;
+            f1.kind = DexRefFixup::Kind::Field;
+            f1.codeUnitOffset = 1;
+            f1.owner = selfDesc;
+            f1.name = "$VALUES";
+            f1.descriptor = arrayDesc;
+            DexRefFixup f2;
+            f2.kind = DexRefFixup::Kind::Method;
+            f2.codeUnitOffset = 3;
+            f2.owner = arrayDesc;
+            f2.name = "clone";
+            f2.descriptor = "()Ljava/lang/Object;";
+            DexRefFixup f3;
+            f3.kind = DexRefFixup::Kind::Type;
+            f3.codeUnitOffset = 7;
+            f3.descriptor = arrayDesc;
+            values.fixups = {f1, f2, f3};
+            cls.methods.push_back(values);
+        }
+        {
+            DexMethod valueOf;
+            valueOf.name = "valueOf";
+            valueOf.descriptor =
+                "(Ljava/lang/String;)" + selfDesc;
+            valueOf.accessFlags = 0x0001 | 0x0008;
+            valueOf.registersSize = 2;
+            valueOf.insSize = 1;
+            valueOf.outsSize = 2;
+            // const-class v0, L...;; invoke-static {v0, v1},
+            // Enum.valueOf; move-result-object v0;
+            // check-cast v0, L...;; return-object v0
+            valueOf.code = {0x001c, 0x0000, 0x2071, 0x0000, 0x0010,
+                            0x000c, 0x001f, 0x0000, 0x0011};
+            DexRefFixup f1;
+            f1.kind = DexRefFixup::Kind::Type;
+            f1.codeUnitOffset = 1;
+            f1.descriptor = selfDesc;
+            DexRefFixup f2;
+            f2.kind = DexRefFixup::Kind::Method;
+            f2.codeUnitOffset = 3;
+            f2.owner = "Ljava/lang/Enum;";
+            f2.name = "valueOf";
+            f2.descriptor =
+                "(Ljava/lang/Class;Ljava/lang/String;)"
+                "Ljava/lang/Enum;";
+            DexRefFixup f3;
+            f3.kind = DexRefFixup::Kind::Type;
+            f3.codeUnitOffset = 7;
+            f3.descriptor = selfDesc;
+            valueOf.fixups = {f1, f2, f3};
+            cls.methods.push_back(valueOf);
+        }
+    }
+
+    // <clinit>: enum constant construction first, then static
+    // initializer segments in textual order.
+    std::vector<TJStmtPtr> clinitStmts;
+    if (spec.isEnum) {
+        for (size_t k = 0; k < spec.enumConstants.size(); k++) {
+            auto created = std::make_shared<TJExpr>();
+            created->kind = TJExprKind::New;
+            created->type.name = spec.simpleName;
+            auto nameLit = std::make_shared<TJExpr>();
+            nameLit->kind = TJExprKind::Literal;
+            nameLit->literalKind = "string";
+            nameLit->literalText =
+                "\"" + spec.enumConstants[k] + "\"";
+            auto ordLit = std::make_shared<TJExpr>();
+            ordLit->kind = TJExprKind::Literal;
+            ordLit->literalKind = "int";
+            ordLit->literalText = std::to_string(k);
+            created->args = {nameLit, ordLit};
+            if (k < spec.enumConstantArgs.size())
+                for (const TJExprPtr& a : spec.enumConstantArgs[k])
+                    created->args.push_back(a);
+            clinitStmts.push_back(synthAssign(
+                synthIdent(spec.enumConstants[k]), created));
+        }
+        auto arrayInit = std::make_shared<TJExpr>();
+        arrayInit->kind = TJExprKind::NewArray;
+        arrayInit->type.name = spec.simpleName;
+        arrayInit->type.arrayDims = 1;
+        for (const std::string& name : spec.enumConstants)
+            arrayInit->arrayInit.push_back(synthIdent(name));
+        clinitStmts.push_back(
+            synthAssign(synthIdent("$VALUES"), arrayInit));
+    }
+    std::vector<InitSegment> keptStaticInits;
+    for (const InitSegment& seg : staticInits) {
+        if (!spec.strict) {
+            TjLeafContext probeCtx = sub;
+            probeCtx.methodName = "<clinit>";
+            probeCtx.isStatic = true;
+            probeCtx.isClinit = true;
+            probeCtx.returnDesc = "V";
+            probeCtx.accessOverride = 0x0008 | 0x10000;
+            TjResult test = lowerSubBody(seg.stmts, probeCtx);
+            if (!test.ok) {
+                if (seg.memberIndex >= 0)
+                    memberInjected[seg.memberIndex] = false;
+                memberFail(seg.memberIndex, seg.memberName,
+                           test.category, test.detail);
+                continue;
+            }
+        }
+        keptStaticInits.push_back(seg);
+    }
+    for (const InitSegment& seg : keptStaticInits)
+        clinitStmts.insert(clinitStmts.end(), seg.stmts.begin(),
+                           seg.stmts.end());
+    if (!clinitStmts.empty()) {
+        TjLeafContext clinitCtx = sub;
+        clinitCtx.methodName = "<clinit>";
+        clinitCtx.isStatic = true;
+        clinitCtx.isClinit = true;
+        clinitCtx.returnDesc = "V";
+        clinitCtx.accessOverride = 0x0008 | 0x10000;
+        TjResult result = lowerSubBody(clinitStmts, clinitCtx);
+        if (result.ok) {
+            cls.methods.push_back(result.method);
+        } else {
+            memberFail(-1, "<clinit>", result.category,
+                       result.detail);
+        }
+    }
+
+    if (acc)
+        for (size_t i = 0; i < memberInjected.size(); i++)
+            if (memberInjected[i]) {
+                acc->membersInjected++;
+                acc->kindInjected[kindName(spec.members[i].kind)]++;
+            }
+    for (const DexClass& g : nestedGenerated)
+        generatedClasses.push_back(g);
+    return cls;
+}
+
+Compiler::Value Compiler::generateAnonClass(const TJExpr& e) {
+    std::string desc = typeDescOf(e.type);
+    std::string binary = binaryOfDesc(desc);
+    if (binary.empty())
+        fail("anon-class", "anonymous class of non-class " + desc);
+    ClassView view = viewOf(binary);
+    if (!view.found)
+        fail("unresolved-type",
+             "anonymous class supertype " + binary + " not found");
+    // Normalize members: anonMethods + anonMembers.
+    std::vector<TJMemberDecl> members;
+    std::set<std::string> ownFields, ownMethods;
+    for (const TJAnonMethod& m : e.anonMethods) {
+        TJMemberDecl decl;
+        decl.kind = TJMemberKind::Method;
+        decl.annotations = m.annotations;
+        decl.modifiers = m.modifiers;
+        decl.hasType = m.hasReturnType;
+        decl.type = m.returnType;
+        decl.name = m.name;
+        decl.params = m.params;
+        decl.hasBody = m.body != nullptr;
+        decl.body = m.body;
+        decl.pos = m.pos;
+        members.push_back(decl);
+        ownMethods.insert(m.name);
+    }
+    for (const TJStmtPtr& s : e.anonMembers) {
+        if (!s || s->kind != TJStmtKind::Member) continue;
+        members.push_back(s->member);
+        if (s->member.kind == TJMemberKind::Field)
+            for (const TJVarDeclarator& d : s->member.declarators)
+                ownFields.insert(d.name);
+        if (s->member.kind == TJMemberKind::Method)
+            ownMethods.insert(s->member.name);
+    }
+    Scan scan;
+    for (const TJMemberDecl& m : members) scanMember(m, scan);
+    CaptureInfo capture =
+        analyzeCaptures(scan, ownFields, ownMethods, false);
+
+    // Super-constructor arguments are compiled at the creation
+    // site in the enclosing scope.
+    std::vector<Value> superArgs = compileArgs(e.args);
+
+    ClassBuildSpec spec;
+    spec.binary = nextAnonBinary();
+    spec.accessFlags = 0x0001 | 0x0010 | 0x1000;  // public final synthetic
+    spec.members = members;
+    spec.captures = capture.captures;
+    spec.strict = true;
+    if (view.isInterface) {
+        spec.superBinary = "java/lang/Object";
+        spec.interfaces = {binary};
+        if (!superArgs.empty())
+            fail("anon-class",
+                 "anonymous interface implementation with "
+                 "constructor arguments");
+    } else {
+        spec.superBinary = binary;
+        for (const Value& arg : superArgs)
+            spec.superArgDescs.push_back(arg.desc);
+    }
+    if (capture.outer) spec.outerBinary = ctx.ownerBinary;
+    DexClass cls = buildClassMembers(spec);
+    generatedClasses.push_back(cls);
+    registerGeneratedModel(cls);
+    anonClasses++;
+
+    // Instantiate: new-instance + invoke-direct <init> with
+    // (outer?, captures..., super args...).
+    Value object = makeValue(classDesc(spec.binary));
+    unit(static_cast<uint16_t>(0x22 | (object.reg << 8)));
+    fixup(DexRefFixup::Kind::Type, "", "", classDesc(spec.binary));
+    std::vector<Value> ctorArgs;
+    if (capture.outer) {
+        Value outer;
+        outer.reg = thisReg;
+        outer.desc = classDesc(ctx.ownerBinary);
+        ctorArgs.push_back(outer);
+    }
+    for (const auto& kv : capture.captures) {
+        Value captured;
+        captured.reg = locals[kv.first].reg;
+        captured.desc = kv.second;
+        ctorArgs.push_back(captured);
+    }
+    for (const Value& arg : superArgs) ctorArgs.push_back(arg);
+    std::string ctorDesc = "(";
+    for (const Value& arg : ctorArgs) ctorDesc += arg.desc;
+    ctorDesc += ")V";
+    MemberInfo ctor;
+    ctor.owner = spec.binary;
+    ctor.name = "<init>";
+    ctor.descriptor = ctorDesc;
+    ctor.access = 0x0001;
+    emitInvoke(ctor, object.reg, classDesc(spec.binary), ctorArgs,
+               false, 0x70);
+    // The value's static type is the supertype/interface.
+    object.desc = desc;
+    return object;
+}
+
+int Compiler::generateLambda(const Value& v, const std::string& to,
+                             const std::string& what) {
+    const TJExpr& e = *v.lambdaExpr;
+    std::string binary = binaryOfDesc(to);
+    MemberInfo sam;
+    if (binary.empty() || !samMethod(binary, sam))
+        fail("lambda", "lambda target " + to +
+                           " is not a functional interface (" +
+                           what + ")");
+    MethodSig sig = parseMethodDesc(sam.descriptor);
+
+    TJMemberDecl method;
+    method.kind = TJMemberKind::Method;
+    method.modifiers = {"public"};
+    method.name = sam.name;
+    method.hasType = true;
+    // Return/parameter descriptors are taken from the SAM
+    // directly (erasure); the declaration types below only feed
+    // descriptor construction, so spell them via a synthetic
+    // context-free path: build the method plan by hand instead.
+    Scan scan;
+    std::vector<TJStmtPtr> bodyStmts;
+    if (e.kind == TJExprKind::Lambda) {
+        if (e.lambdaParams.size() != sig.params.size())
+            fail("lambda", "lambda parameter count does not match " +
+                               binary + "." + sam.name);
+        for (size_t k = 0; k < e.lambdaParams.size(); k++) {
+            TJParam param;
+            param.name = e.lambdaParams[k].second;
+            // Explicit parameter type wins when written; the
+            // descriptor still comes from the SAM (erasure), so
+            // record the type name for body resolution only via
+            // the parameter descriptor override below.
+            param.type.name = e.lambdaParams[k].first;
+            method.params.push_back(param);
+            scan.declared.insert(param.name);
+        }
+        if (e.lambdaBlock) {
+            bodyStmts = e.lambdaBlock->stmts;
+            scanStmt(e.lambdaBlock, scan);
+        } else if (e.lambdaExpr) {
+            auto stmt = std::make_shared<TJStmt>();
+            stmt->kind = sig.ret == "V" ? TJStmtKind::ExprStmt
+                                        : TJStmtKind::Return;
+            stmt->expr = e.lambdaExpr;
+            bodyStmts = {stmt};
+            scanExpr(e.lambdaExpr, scan);
+        }
+    } else {
+        // Method reference: Class::method, expr::method,
+        // Class::new. Desugar to a SAM body calling the target
+        // with the SAM parameters.
+        for (size_t k = 0; k < sig.params.size(); k++) {
+            TJParam param;
+            param.name = "arg$" + std::to_string(k);
+            method.params.push_back(param);
+            scan.declared.insert(param.name);
+        }
+        std::string refName = e.name;
+        size_t sep = refName.rfind("::");
+        std::string targetName =
+            sep == std::string::npos ? refName
+                                     : refName.substr(sep + 2);
+        std::vector<TJExprPtr> callArgs;
+        for (size_t k = 0; k < sig.params.size(); k++)
+            callArgs.push_back(
+                synthIdent("arg$" + std::to_string(k)));
+        TJExprPtr call;
+        if (targetName == "new") {
+            std::vector<std::string> segments;
+            if (!flattenChain(e.object, segments))
+                fail("method-ref", "constructor reference qualifier");
+            std::string dotted;
+            for (size_t k = 0; k < segments.size(); k++) {
+                if (k) dotted += ".";
+                dotted += segments[k];
+            }
+            auto created = std::make_shared<TJExpr>();
+            created->kind = TJExprKind::New;
+            created->type.name = dotted;
+            created->args = callArgs;
+            call = created;
+        } else {
+            auto callee = std::make_shared<TJExpr>();
+            callee->kind = TJExprKind::Field;
+            callee->object = e.object;
+            callee->name = targetName;
+            call = std::make_shared<TJExpr>();
+            call->kind = TJExprKind::Call;
+            call->object = callee;
+            call->args = callArgs;
+        }
+        auto stmt = std::make_shared<TJStmt>();
+        stmt->kind = sig.ret == "V" ? TJStmtKind::ExprStmt
+                                    : TJStmtKind::Return;
+        stmt->expr = call;
+        bodyStmts = {stmt};
+        scanExpr(e.object, scan);
+    }
+    CaptureInfo capture = analyzeCaptures(scan, {}, {}, true);
+
+    // Build the class by hand: the SAM method descriptor is the
+    // erased interface descriptor, not derived from source types.
+    ClassBuildSpec spec;
+    spec.binary = nextAnonBinary();
+    spec.superBinary = "java/lang/Object";
+    spec.interfaces = {binary};
+    spec.accessFlags = 0x0001 | 0x0010 | 0x1000;
+    spec.captures = capture.captures;
+    spec.strict = true;
+    if (capture.outer) spec.outerBinary = ctx.ownerBinary;
+    // Member with synthetic parameter types spelled as descriptors
+    // through #cls-free names is not possible, so lower the SAM
+    // body directly and assemble the class here.
+    DexClass cls;
+    cls.binaryName = spec.binary;
+    cls.superName = "java/lang/Object";
+    cls.interfaces = {binary};
+    cls.accessFlags = spec.accessFlags;
+    std::vector<std::string> prefixDescs;
+    std::vector<std::pair<std::string, std::string>> prefixParams;
+    std::vector<TJStmtPtr> captureAssigns;
+    if (capture.outer) {
+        prefixDescs.push_back(classDesc(ctx.ownerBinary));
+        prefixParams.push_back({"this$0", prefixDescs.back()});
+        captureAssigns.push_back(
+            synthFieldAssign("this$0", synthIdent("this$0")));
+        DexField field;
+        field.name = "this$0";
+        field.type = prefixDescs.back();
+        field.accessFlags = 0x0010 | 0x1000;
+        cls.fields.push_back(field);
+    }
+    for (const auto& kv : capture.captures) {
+        prefixDescs.push_back(kv.second);
+        prefixParams.push_back({"val$" + kv.first, kv.second});
+        captureAssigns.push_back(synthFieldAssign(
+            "val$" + kv.first, synthIdent("val$" + kv.first)));
+        DexField field;
+        field.name = "val$" + kv.first;
+        field.type = kv.second;
+        field.accessFlags = 0x0002 | 0x0010 | 0x1000;
+        cls.fields.push_back(field);
+    }
+    std::string ctorDesc = "(";
+    for (const std::string& pd : prefixDescs) ctorDesc += pd;
+    ctorDesc += ")V";
+    {
+        TjClassModel model;
+        model.binaryName = spec.binary;
+        model.superBinary = "java/lang/Object";
+        model.interfaces = {binary};
+        for (const DexField& f : cls.fields) {
+            TjPeerMember member;
+            member.name = f.name;
+            member.descriptor = f.type;
+            member.accessFlags = f.accessFlags;
+            member.isField = true;
+            model.members.push_back(member);
+        }
+        TjPeerMember ctor;
+        ctor.name = "<init>";
+        ctor.descriptor = ctorDesc;
+        ctor.accessFlags = 0x0001;
+        model.members.push_back(ctor);
+        TjPeerMember samMember;
+        samMember.name = sam.name;
+        samMember.descriptor = sam.descriptor;
+        samMember.accessFlags = 0x0001;
+        model.members.push_back(samMember);
+        peers[spec.binary] = model;
+    }
+    TjLeafContext sub = ctx;
+    sub.ownerBinary = spec.binary;
+    sub.ownerIsProxy = false;
+    sub.receiverDesc = "";
+    sub.captures = capture.captures;
+    sub.peers = peers;
+    sub.anonSeed = spec.binary;
+    if (capture.outer) {
+        sub.outerBinary = ctx.ownerBinary;
+        sub.outerChain = {ctx.ownerBinary};
+        for (const std::string& b : ctx.outerChain)
+            sub.outerChain.push_back(b);
+        sub.outerTFields = !ctx.tFields.empty() ? ctx.tFields
+                                                 : ctx.outerTFields;
+        sub.outerTFieldStatic = !ctx.tFields.empty()
+                                    ? ctx.tFieldStatic
+                                    : ctx.outerTFieldStatic;
+    } else {
+        sub.outerBinary = "";
+        sub.outerChain.clear();
+    }
+    sub.tFields.clear();
+    sub.tFieldStatic.clear();
+    // Constructor.
+    {
+        TjLeafContext ctorCtx = sub;
+        ctorCtx.methodName = "<init>";
+        ctorCtx.isStatic = false;
+        ctorCtx.isConstructor = true;
+        ctorCtx.returnDesc = "V";
+        ctorCtx.accessOverride = 0x0001;
+        ctorCtx.params = prefixParams;
+        ctorCtx.initStmts = captureAssigns;
+        TjResult result = lowerSubBody({}, ctorCtx);
+        if (!result.ok) fail(result.category, result.detail);
+        cls.methods.push_back(result.method);
+    }
+    // SAM method body. Explicit lambda parameter types, when
+    // written, refine the parameter descriptors for body
+    // resolution (the method descriptor stays the SAM erasure;
+    // a narrower parameter type would need a bridge, which the
+    // common cases -- View, String -- do not).
+    {
+        TjLeafContext bodyCtx = sub;
+        bodyCtx.methodName = sam.name;
+        bodyCtx.isStatic = false;
+        bodyCtx.returnDesc = sig.ret;
+        bodyCtx.accessOverride = 0x0001;
+        bodyCtx.lambdaThisOuter = capture.outer;
+        bodyCtx.params.clear();
+        for (size_t k = 0; k < method.params.size(); k++) {
+            std::string pd = sig.params[k];
+            if (e.kind == TJExprKind::Lambda &&
+                !e.lambdaParams[k].first.empty()) {
+                TJTypeRef type;
+                type.name = e.lambdaParams[k].first;
+                std::string err;
+                std::string explicitDesc = javaTypeDescriptor(
+                    type, ctx.imports, *ctx.table, ctx.tClassBinary,
+                    err, ctx.nestedTypes);
+                if (!explicitDesc.empty() &&
+                    isSubtypeDesc(explicitDesc, pd))
+                    pd = explicitDesc;
+            }
+            bodyCtx.params.push_back({method.params[k].name, pd});
+        }
+        TjResult result = lowerSubBody(bodyStmts, bodyCtx);
+        if (!result.ok) fail(result.category, result.detail);
+        DexMethod samMethod = result.method;
+        samMethod.descriptor = sam.descriptor;
+        cls.methods.push_back(samMethod);
+    }
+    generatedClasses.push_back(cls);
+    registerGeneratedModel(cls);
+    lambdaClasses++;
+
+    Value object = makeValue(to);
+    unit(static_cast<uint16_t>(0x22 | (object.reg << 8)));
+    fixup(DexRefFixup::Kind::Type, "", "", classDesc(spec.binary));
+    std::vector<Value> ctorArgs;
+    if (capture.outer) {
+        Value outer;
+        outer.reg = thisReg;
+        outer.desc = classDesc(ctx.ownerBinary);
+        ctorArgs.push_back(outer);
+    }
+    for (const auto& kv : capture.captures) {
+        Value captured;
+        captured.reg = locals[kv.first].reg;
+        captured.desc = kv.second;
+        ctorArgs.push_back(captured);
+    }
+    MemberInfo ctor;
+    ctor.owner = spec.binary;
+    ctor.name = "<init>";
+    ctor.descriptor = ctorDesc;
+    ctor.access = 0x0001;
+    emitInvoke(ctor, object.reg, classDesc(spec.binary), ctorArgs,
+               false, 0x70);
+    return object.reg;
+}
+
+TjClassResult Compiler::generateNested(
+    const TJMemberDecl& decl, const std::string& binary,
+    bool outerInstance, const TjLeafContext& enclosing,
+    const std::map<std::string, std::string>& captures) {
+    TjClassResult result;
+    if (decl.nestedKind == "record") {
+        result.category = "record";
+        result.detail = "record nested type " + decl.name +
+                        " is not generated yet";
+        return result;
+    }
+    for (const auto& body : decl.enumConstantBodies)
+        if (!body.empty()) {
+            result.category = "enum-constant-body";
+            result.detail = "enum " + decl.name +
+                            " has constant-specific class bodies";
+            return result;
+    }
+    ClassBuildSpec spec;
+    spec.binary = binary;
+    spec.simpleName = decl.name;
+    spec.members = decl.nestedMembers;
+    spec.strict = false;
+    spec.accounting = &result;
+    spec.enclosing = &enclosing;
+    spec.accessFlags =
+        accessOfModifiers(decl.modifiers, 0) & ~0x0008u;
+    spec.isInterface = decl.nestedKind == "interface" ||
+                       decl.nestedKind == "@interface";
+    spec.isEnum = decl.nestedKind == "enum";
+    if (decl.nestedKind == "@interface")
+        spec.accessFlags |= 0x2000;
+    try {
+        if (spec.isEnum) {
+            spec.superBinary = "java/lang/Enum";
+            spec.enumConstants = decl.enumConstants;
+            spec.enumConstantArgs = decl.enumConstantArgs;
+        } else if (!decl.extendsType.empty()) {
+            TJTypeRef type;
+            type.name = decl.extendsType;
+            std::string desc = typeDescIn(enclosing, type);
+            spec.superBinary = binaryOfDesc(desc);
+            if (spec.superBinary.empty())
+                fail("unresolved-type",
+                     "nested supertype " + decl.extendsType);
+            if (spec.isInterface) {
+                // Interface extends: supertypes are interfaces.
+                spec.interfaces.push_back(spec.superBinary);
+                spec.superBinary = "java/lang/Object";
+            }
+        }
+        for (const std::string& ifaceName : decl.implementsTypes) {
+            TJTypeRef type;
+            type.name = ifaceName;
+            std::string desc = typeDescIn(enclosing, type);
+            std::string iface = binaryOfDesc(desc);
+            if (iface.empty())
+                fail("unresolved-type",
+                     "nested interface " + ifaceName);
+            spec.interfaces.push_back(iface);
+        }
+        if (decl.nestedKind == "@interface")
+            spec.interfaces.push_back(
+                "java/lang/annotation/Annotation");
+    } catch (const Fail& f) {
+        result.category = f.category;
+        result.detail = f.detail;
+        return result;
+    }
+    if (outerInstance) spec.outerBinary = enclosing.ownerBinary;
+    spec.captures = captures;
+    size_t generatedBefore = generatedClasses.size();
+    int anonBefore = anonClasses;
+    int lambdaBefore = lambdaClasses;
+    try {
+        result.cls = buildClassMembers(spec);
+    } catch (const Fail& f) {
+        result.category = f.category;
+        result.detail = f.detail;
+        return result;
+    }
+    result.ok = true;
+    result.anonClasses = anonClasses - anonBefore;
+    result.lambdaClasses = lambdaClasses - lambdaBefore;
+    for (size_t k = generatedBefore; k < generatedClasses.size();
+         k++)
+        result.generatedClasses.push_back(generatedClasses[k]);
+    generatedClasses.resize(generatedBefore);
+    anonClasses = anonBefore;
+    lambdaClasses = lambdaBefore;
+    return result;
+}
+
+TjResult runBody(const std::vector<TJStmtPtr>& stmts,
                  const TjLeafContext& ctx) {
     TjResult result;
     try {
         if (!ctx.table) fail("internal", "no binding table");
         Compiler probe(ctx);
         probe.setup(180);
-        bool completes = probe.stmtList(stmts);
+        bool completes = probe.compileBody(stmts);
         (void)probe.finish(completes);
         Compiler compiler(ctx);
         compiler.setup(probe.maxTemp);
-        completes = compiler.stmtList(stmts);
+        completes = compiler.compileBody(stmts);
         result.method = compiler.finish(completes);
+        result.generatedClasses = compiler.generatedClasses;
+        result.anonClasses = compiler.anonClasses;
+        result.lambdaClasses = compiler.lambdaClasses;
         result.ok = true;
     } catch (const Fail& f) {
         result.ok = false;
         result.category = f.category;
         result.detail = f.detail;
+        result.generatedClasses.clear();
+        result.anonClasses = 0;
+        result.lambdaClasses = 0;
     }
     return result;
+}
+TjResult runLeaf(const std::vector<TJStmtPtr>& stmts,
+                 const TjLeafContext& ctx) {
+    return runBody(stmts, ctx);
 }
 
 }  // namespace
@@ -3219,6 +5688,58 @@ TjResult lowerSingleLineLeaf(const std::vector<TJStmtPtr>& stmts,
         return runLeaf({stmt}, ctx);
     }
     return runLeaf(stmts, ctx);
+}
+
+TjResult lowerJavaBody(const std::vector<TJStmtPtr>& stmts,
+                       const TjLeafContext& ctx) {
+    return runBody(stmts, ctx);
+}
+
+TjClassResult lowerNestedClass(const TJMemberDecl& decl,
+                               const TjLeafContext& ctx,
+                               const std::string& binaryName,
+                               bool outerInstance) {
+    Compiler compiler(ctx);
+    TjClassResult result =
+        compiler.generateNested(decl, binaryName, outerInstance, ctx);
+    // generateNested collects generated classes into the result;
+    // anything left in the compiler collection belongs to it too.
+    for (const DexClass& cls : compiler.generatedClasses)
+        result.generatedClasses.push_back(cls);
+    result.anonClasses += compiler.anonClasses;
+    result.lambdaClasses += compiler.lambdaClasses;
+    return result;
+}
+
+TjClassResult lowerClassMembers(
+    const std::vector<TJMemberDecl>& members,
+    const TjLeafContext& ctx, const std::string& binaryName,
+    const std::string& superBinary,
+    const std::vector<std::string>& interfaces,
+    uint32_t accessFlags, bool peerDefaultCtor) {
+    Compiler compiler(ctx);
+    Compiler::ClassBuildSpec spec;
+    spec.binary = binaryName;
+    spec.superBinary = superBinary;
+    spec.interfaces = interfaces;
+    spec.accessFlags = accessFlags;
+    spec.members = members;
+    spec.strict = false;
+    spec.peerDefaultCtor = peerDefaultCtor;
+    TjClassResult result;
+    spec.accounting = &result;
+    spec.enclosing = &ctx;
+    try {
+        result.cls = compiler.buildClassMembers(spec);
+        result.ok = true;
+    } catch (const Fail& f) {
+        result.category = f.category;
+        result.detail = f.detail;
+    }
+    result.generatedClasses = compiler.generatedClasses;
+    result.anonClasses = compiler.anonClasses;
+    result.lambdaClasses = compiler.lambdaClasses;
+    return result;
 }
 
 TjResult lowerSingleCodeExpr(const TJExprPtr& expr,

@@ -511,7 +511,15 @@ ClassRefs collectClassRefs(const DexClass& cls) {
                     c.addFieldRef(fixup.owner, fixup.name, fixup.descriptor);
                     break;
                 case DexRefFixup::Kind::Method:
-                    validateClassDescriptor(fixup.owner, mwhat);
+                    // Method refs may name an array type as the
+                    // defining class (DEX method_id class_idx is a
+                    // type_idx; [LKind;.clone() is the enum
+                    // values() shape javac emits).
+                    validateTypeDescriptor(fixup.owner, false, mwhat);
+                    if (!isReferenceDescriptor(fixup.owner))
+                        fail(mwhat + ": method owner is not a "
+                                     "reference type " +
+                             quoted(fixup.owner));
                     validateMemberName(fixup.name, true, mwhat);
                     c.addMethodRef(fixup.owner, fixup.name,
                                    fixup.descriptor, mwhat);
@@ -701,15 +709,59 @@ RefTables buildRefTables(const std::vector<DexClass>& classes,
         tables.methodIndex[tables.methods[i]] = static_cast<uint32_t>(i);
 
     if (classOrder) {
-        classOrder->resize(classes.size());
-        for (size_t i = 0; i < classes.size(); ++i) (*classOrder)[i] = i;
-        std::sort(classOrder->begin(), classOrder->end(),
-                  [&tables, &classes](size_t a, size_t b) {
-                      return tables.typeIdx(
-                                 classDescriptorOf(classes[a].binaryName)) <
-                             tables.typeIdx(
-                                 classDescriptorOf(classes[b].binaryName));
-                  });
+        // class_defs order: a superclass or implemented interface
+        // defined in the same dex must precede the class (DEX
+        // class definition ordering; dexdump rejects violations).
+        // class_defs are not sorted by class_idx -- an anonymous
+        // class Outer$1 implementing Outer$Greeter sorts before
+        // its interface by descriptor, so topological order with
+        // a type-index tie-break is the only correct order.
+        std::map<std::string, size_t> byBinary;
+        for (size_t i = 0; i < classes.size(); ++i)
+            byBinary[classes[i].binaryName] = i;
+        std::vector<size_t> remaining(classes.size());
+        for (size_t i = 0; i < classes.size(); ++i) remaining[i] = i;
+        std::set<size_t> placed;
+        classOrder->clear();
+        auto typeIdxOf = [&](size_t i) {
+            return tables.typeIdx(
+                classDescriptorOf(classes[i].binaryName));
+        };
+        while (!remaining.empty()) {
+            size_t best = remaining.size();
+            for (size_t k = 0; k < remaining.size(); ++k) {
+                size_t i = remaining[k];
+                bool ready = true;
+                auto depReady = [&](const std::string& dep) {
+                    auto it = byBinary.find(dep);
+                    return it == byBinary.end() ||
+                           placed.count(it->second);
+                };
+                if (!classes[i].superName.empty() &&
+                    !depReady(classes[i].superName))
+                    ready = false;
+                for (const std::string& iface : classes[i].interfaces)
+                    if (!depReady(iface)) ready = false;
+                if (!ready) continue;
+                if (best == remaining.size() ||
+                    typeIdxOf(i) < typeIdxOf(remaining[best]))
+                    best = k;
+            }
+            if (best == remaining.size()) {
+                // Inheritance cycle: emit the rest in type order;
+                // the verifier reports the ordering violation.
+                std::sort(remaining.begin(), remaining.end(),
+                          [&](size_t a, size_t b) {
+                              return typeIdxOf(a) < typeIdxOf(b);
+                          });
+                for (size_t i : remaining) classOrder->push_back(i);
+                break;
+            }
+            placed.insert(remaining[best]);
+            classOrder->push_back(remaining[best]);
+            remaining.erase(remaining.begin() +
+                            static_cast<long>(best));
+        }
     }
     return tables;
 }

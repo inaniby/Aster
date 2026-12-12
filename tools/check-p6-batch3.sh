@@ -238,7 +238,7 @@ echo "== program-level lowering (62 files, one program) =="
 "$ASTER" lower-t --program --dump $PROGRAM62 > "$WORK/program.out" 2>&1 \
     || { cat "$WORK/program.out" >&2; fail "lower-t --program 62"; }
 head -1 "$WORK/program.out"
-grep -q "files=62 classes=260 structs=281 functions=6142 methods=2205 external=2431 code-placeholder-external=751 unresolved-external=71 runtime-primitive-external=1 other-external=0 globals=1087 strings=400 code-blocks=2184 events=111 layouts=0 bindings=3449 resolved-annotation-constants=34 notes=514" "$WORK/program.out" \
+grep -q "files=62 classes=260 structs=281 functions=6142 methods=2205 external=2431 code-placeholder-external=484 unresolved-external=71 runtime-primitive-external=1 other-external=0 globals=1087 strings=400 code-blocks=2184 events=111 layouts=0 bindings=3449 resolved-annotation-constants=34 notes=514" "$WORK/program.out" \
     || fail "program counts changed"
 members=$(grep -c "^binding binding:code-member" "$WORK/program.out" || true)
 echo "binding:code-member records: $members"

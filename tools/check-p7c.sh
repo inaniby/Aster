@@ -2,10 +2,11 @@
 # P7c check: @code method/property block degradation (TJ AST ->
 # DEX method bodies with control flow: for/enhanced-for/while/
 # switch/try-catch-finally/synchronized, locals with scope reuse).
-#   1. 77-file program: @code block leaves degraded >= 615
-#      of 756, code-placeholder-external ceiling 904
-#      (P7b 1,521; monotonic downward only), single-line leaves
-#      still >= 1,636 of 1,845 (no P7b regression), remaining
+#   1. 77-file program: @code block leaves degraded >= 649
+#      of 756, code-placeholder-external ceiling 574
+#      (P7b 1,521; P7d member injection lowered it; monotonic
+#      downward only), single-line leaves still >= 1,639 of
+#      1,845 (no P7b regression), remaining
 #      block leaves classified by category with per-category
 #      ceilings (sum must equal total - degraded).
 #   2. Block demo (examples/p7-block-demo) dual-carrier APKs
@@ -83,21 +84,21 @@ assert m, "degradation counts missing"
 (placeholder, degraded, total, degraded_ext,
  block_degraded, block_total) = map(int, m.groups())
 assert total == 1845, total
-assert degraded >= 1638, degraded
+assert degraded >= 1639, degraded
 assert block_total == 756, block_total
-assert block_degraded >= 615, block_degraded
-assert placeholder <= 904, placeholder
-assert degraded_ext >= 2286, degraded_ext
+assert block_degraded >= 649, block_degraded
+assert placeholder <= 574, placeholder
+assert degraded_ext >= 2616, degraded_ext
 cm = re.search(r"^code-block-categories (.*)$", text, re.M)
 assert cm, "block categories line missing"
 cats = dict((k, int(v)) for k, v in
             re.findall(r"([\w-]+)=(\d+)", cm.group(1)))
 ceilings = {
-    "anon-class": 35, "conversion": 4, "event-body": 2,
-    "fragment": 11, "lambda": 2, "mixed-body": 44,
-    "signature": 1, "unresolved-field": 8,
-    "unresolved-method": 9, "unresolved-name": 7,
-    "unresolved-type": 18,
+    "conversion": 4, "event-body": 2,
+    "fragment": 11, "hash-ref": 2, "mixed-body": 44,
+    "signature": 1, "unresolved-field": 7,
+    "unresolved-method": 15, "unresolved-name": 6,
+    "unresolved-type": 15,
 }
 for k, v in cats.items():
     assert k in ceilings, ("unknown block category", k, v)

@@ -180,14 +180,22 @@ DexClass buildPeerClass(const PeerSpec& spec) {
         cls.methods.push_back(std::move(m));
     };
 
-    {  // <init>()V: super chain only; the native half is attached
-       // by the creator (slot handle + global ref) right after
-       // NewObject, before the peer escapes.
+    bool hasInjectedNoArgCtor = false;
+    for (const DexMethod& extra : spec.extraMethods)
+        if (extra.name == "<init>" && extra.descriptor == "()V" &&
+            !extra.code.empty())
+            hasInjectedNoArgCtor = true;
+    if (!hasInjectedNoArgCtor) {
+        // <init>()V: super chain only; the native half is
+        // attached by the creator (slot handle + global ref)
+        // right after NewObject, before the peer escapes. An
+        // injected @code constructor (P7d, field/instance
+        // initializers included) replaces this default.
         Body b;
         b.invoke(kInvokeDirect, superDesc, "<init>", "()V", {0});
         b.returnVoid();
-        addMethod(method("<init>", "()V", kPublic | kConstructor, 1, 1,
-                         1, std::move(b)));
+        addMethod(method("<init>", "()V", kPublic | kConstructor, 1,
+                         1, 1, std::move(b)));
     }
     // Shared release path for release()/finalize(): idempotent,
     // a zero handle skips nativeRelease; the field is zeroed
@@ -227,15 +235,22 @@ DexClass buildPeerClass(const PeerSpec& spec) {
         addMethod(std::move(m));
     }
     for (const DexMethod& extra : spec.extraMethods) {
-        // Coded argument constructors (P7b trap bodies for @code
-        // constructors) are allowed; native constructors and a
-        // second ()V constructor are not.
+        // Coded constructors (P7d injected @code constructors and
+        // initializer-running default) and a coded <clinit>
+        // (static field/initializer injection) are allowed;
+        // native constructors/clinit are not.
         bool codedCtor = extra.name == "<init>" &&
-                         extra.descriptor != "()V" &&
                          !extra.code.empty() &&
-                         !(extra.accessFlags & kNative);
+                         !(extra.accessFlags & kNative) &&
+                         !(extra.accessFlags & kStatic);
+        bool codedClinit = extra.name == "<clinit>" &&
+                           extra.descriptor == "()V" &&
+                           !extra.code.empty() &&
+                           (extra.accessFlags & kStatic) &&
+                           !(extra.accessFlags & kNative);
         if (extra.name.empty() ||
             (extra.name == "<init>" && !codedCtor) ||
+            (extra.name == "<clinit>" && !codedClinit) ||
             extra.name == "nativeRelease" || extra.name == "release" ||
             extra.name == "finalize")
             detail::fail("peer " + spec.binaryName +

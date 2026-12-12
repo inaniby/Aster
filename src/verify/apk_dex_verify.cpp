@@ -2035,7 +2035,11 @@ void verifyDexInto(Checker& ck, const std::vector<uint8_t>& bytes,
                 if (classesOk) { classesOk = false; classErr = "class_def " + num(i) + ": " + e; }
             };
             if (classIdx >= d.typeCount) { bad("class_idx out of range"); continue; }
-            if (i > 0 && classIdx <= prevClass) bad("class_defs not strictly sorted");
+            // class_defs are in class definition order (superclass
+            // and interfaces first), not sorted by class_idx:
+            // dexdump accepts e.g. Outer$Greeter defined before
+            // Outer$1 although its type index is larger.
+            (void)prevClass;
             prevClass = classIdx;
             std::string desc = utf8Of(d.strings[d.typeDesc[classIdx]]);
             if (desc.size() < 3 || desc.front() != 'L' || desc.back() != ';')
@@ -2107,7 +2111,7 @@ void verifyDexInto(Checker& ck, const std::vector<uint8_t>& bytes,
                                                   access, false});
                 }
             };
-            auto encodedMethods = [&](uint32_t count) {
+            auto encodedMethods = [&](uint32_t count, bool direct) {
                 uint32_t idx = 0;
                 for (uint32_t k = 0; k < count; k++) {
                     uint32_t diff, access, codeOff;
@@ -2126,14 +2130,90 @@ void verifyDexInto(Checker& ck, const std::vector<uint8_t>& bytes,
                     if (codeOff != 0) codeRefs.push_back({codeOff, idx, access});
                     else if (!(access & 0x0400) && !(access & 0x0100))
                         bad("method without code is neither abstract nor native");
+                    // DEX format / JVMS constructor shape: <init>
+                    // and <clinit> are direct methods carrying
+                    // ACC_CONSTRUCTOR (0x10000); <init> is an
+                    // instance method returning void, never
+                    // static/abstract/native/final/synchronized;
+                    // <clinit> is static ()V. ART rejects other
+                    // shapes at class load (VerifyError), so the
+                    // verifier derives them from the spec here.
+                    if (idx < d.methodIds.size()) {
+                        const std::string& mname =
+                            d.methodIds[idx].name;
+                        const std::string& mdesc =
+                            d.methodIds[idx].descriptor;
+                        if (mname == "<init>") {
+                            if (!direct)
+                                bad("<init> is not a direct method");
+                            if (!(access & 0x10000))
+                                bad("<init> lacks ACC_CONSTRUCTOR");
+                            if (access & (0x0008 | 0x0400 | 0x0100 |
+                                          0x0010 | 0x0020))
+                                bad("<init> has disallowed access "
+                                    "flags " + num(access));
+                            if (mdesc.size() < 2 ||
+                                mdesc.compare(mdesc.size() - 2, 2,
+                                              ")V") != 0)
+                                bad("<init> does not return void: " +
+                                    mdesc);
+                            if (codeOff == 0)
+                                bad("<init> has no code");
+                        } else if (mname == "<clinit>") {
+                            if (!direct)
+                                bad("<clinit> is not a direct "
+                                    "method");
+                            if (!(access & 0x10000))
+                                bad("<clinit> lacks "
+                                    "ACC_CONSTRUCTOR");
+                            if (!(access & 0x0008))
+                                bad("<clinit> is not static");
+                            if (access & (0x0400 | 0x0100))
+                                bad("<clinit> is abstract/native");
+                            if (mdesc != "()V")
+                                bad("<clinit> descriptor is not "
+                                    "()V: " + mdesc);
+                            if (codeOff == 0)
+                                bad("<clinit> has no code");
+                        } else if (access & 0x10000) {
+                            bad("method " + mname +
+                                " carries ACC_CONSTRUCTOR but is "
+                                "not a constructor");
+                        }
+                        if ((access & 0x0008) && !direct &&
+                            mname != "<clinit>")
+                            bad("static method " + mname +
+                                " is not a direct method");
+                    }
                 }
             };
             encodedFields(counts[0]);   // static fields
             encodedFields(counts[1]);   // instance fields
-            encodedMethods(counts[2]);  // direct methods
-            encodedMethods(counts[3]);  // virtual methods
+            encodedMethods(counts[2], true);   // direct methods
+            encodedMethods(counts[3], false);  // virtual methods
             {
                 uint32_t classAccess = b.u32(p + 4);
+                // JVMS class shape: final and abstract are
+                // mutually exclusive; an interface is abstract
+                // with superclass java/lang/Object; an enum
+                // class extends java/lang/Enum directly.
+                if ((classAccess & 0x0010) &&
+                    (classAccess & 0x0400))
+                    bad("class is both final and abstract");
+                if (classAccess & 0x0200) {
+                    if (!(classAccess & 0x0400))
+                        bad("interface is not abstract");
+                    if (defined.superBinary != "java/lang/Object" &&
+                        !defined.binary.empty() &&
+                        defined.binary != "java/lang/Object")
+                        bad("interface superclass is not "
+                            "java/lang/Object: " +
+                            defined.superBinary);
+                }
+                if ((classAccess & 0x4000) &&
+                    defined.superBinary != "java/lang/Enum")
+                    bad("enum class superclass is not "
+                        "java/lang/Enum: " + defined.superBinary);
                 for (const auto& m : defined.methods) {
                     if (!(m.access & 0x0400)) continue;
                     if (m.access & (0x0002 | 0x0008 | 0x0010 |

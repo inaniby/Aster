@@ -1302,18 +1302,34 @@ private:
                        !check(TTokenKind::Semicolon)) {
                     (void)parseJavaAnnotations();
                     if (atEnd() || !isIdentTok(current())) break;
-                    // A member declaration after the constants has
-                    // no separating `;` only when constants end the
-                    // body; look ahead for a declaration shape.
-                    if (looksLikeMemberDecl(true)) break;
+                    // Enum constants run until `;` or `}` (JLS
+                    // EnumBody); a constant with arguments
+                    // `A(3)` must not be mistaken for a
+                    // constructor declaration. Tolerate a member
+                    // declaration without the separating `;` only
+                    // when it starts with a modifier keyword,
+                    // which a constant name cannot be.
+                    if (isCurIdent("public") ||
+                        isCurIdent("private") ||
+                        isCurIdent("protected") ||
+                        isCurIdent("static") ||
+                        isCurIdent("final") ||
+                        isCurIdent("abstract"))
+                        break;
                     member.enumConstants.push_back(advance().text);
+                    member.enumConstantArgs.emplace_back();
+                    member.enumConstantBodies.emplace_back();
                     if (check(TTokenKind::LParen)) {
-                        int depth = 0;
-                        do {
-                            if (check(TTokenKind::LParen)) ++depth;
-                            else if (check(TTokenKind::RParen)) --depth;
-                            advance();
-                        } while (!atEnd() && depth > 0);
+                        advance();
+                        if (!check(TTokenKind::RParen)) {
+                            while (true) {
+                                member.enumConstantArgs.back()
+                                    .push_back(parseExpression());
+                                if (!check(TTokenKind::Comma)) break;
+                                advance();
+                            }
+                        }
+                        expect(TTokenKind::RParen, ")");
                     }
                     if (check(TTokenKind::LBrace)) {
                         // Constant-specific class body.
@@ -1324,8 +1340,8 @@ private:
                                 advance();
                                 continue;
                             }
-                            member.nestedMembers.push_back(
-                                parseMemberDecl());
+                            member.enumConstantBodies.back()
+                                .push_back(parseMemberDecl());
                         }
                         expect(TTokenKind::RBrace, "}");
                     }

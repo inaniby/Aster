@@ -2,8 +2,9 @@
 # P7b check: single-line `code` leaf degradation (TJ AST -> DEX
 # method bodies on on-demand peer/holder classes + native JNI glue).
 #   1. 77-file program: degraded leaves >= 1,636 of 1,845
-#      single-line leaves, code-placeholder-external ceiling 904
-#      (P7a baseline 3,190; monotonic downward only), remaining
+#      single-line leaves, code-placeholder-external ceiling 574
+#      (P7a baseline 3,190; P7d member injection lowered it;
+#      monotonic downward only), remaining
 #      leaves classified by category with per-category ceilings
 #      (sum must equal total - degraded; nothing silently dropped).
 #   2. Leaf demo (examples/p7-leaf-demo) dual-carrier APKs
@@ -89,9 +90,9 @@ m = re.search(r"code-placeholder-external=(\d+).*?"
 assert m, "degradation counts missing"
 placeholder, degraded, total, degraded_ext = map(int, m.groups())
 assert total == 1845, total
-assert degraded >= 1638, degraded
-assert placeholder <= 904, placeholder
-assert degraded_ext >= 2286, degraded_ext
+assert degraded >= 1639, degraded
+assert placeholder <= 574, placeholder
+assert degraded_ext >= 2616, degraded_ext
 cm = re.search(r"^code-leaf-categories (.*)$", text, re.M)
 assert cm, "categories line missing"
 cats = dict((k, int(v)) for k, v in
@@ -101,7 +102,7 @@ ceilings = {
     "fragment": 11, "hash-ref": 4, "mixed-body": 40,
     "signature": 40, "try": 0, "unresolved-field": 8,
     "unresolved-method": 59, "unresolved-name": 2,
-    "unresolved-type": 3, "unsupported-shape": 4,
+    "unresolved-type": 2, "unsupported-shape": 4,
 }
 for k, v in cats.items():
     assert k in ceilings, ("unknown category", k, v)

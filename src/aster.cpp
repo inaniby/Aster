@@ -10348,6 +10348,13 @@ struct P7DegradeSummary {
     int degradedSymbols = 0;
     std::map<std::string, int> categories;
     std::map<std::string, int> blockCategories;
+    // P7d member injection + generated inner classes.
+    int memberInjected = 0;
+    int memberTotal = 0;
+    std::map<std::string, int> memberCategories;
+    std::map<std::string, int> memberKindTotal, memberKindInjected;
+    int anonClasses = 0;
+    int lambdaClasses = 0;
 };
 static P7DegradeSummary p7DegradeSummary(
         const aster::TProgram& program,
@@ -10402,6 +10409,10 @@ static int runLowerT(int argc,char**argv){
                  <<" code-degraded-external="<<degrade.degradedSymbols
                  <<" code-block-degraded="<<degrade.degradedBlockLeaves
                  <<"/"<<degrade.totalBlockLeaves
+                 <<" code-member-injected="<<degrade.memberInjected
+                 <<"/"<<degrade.memberTotal
+                 <<" anon-classes="<<degrade.anonClasses
+                 <<" lambda-classes="<<degrade.lambdaClasses
                  <<"\n";
         if(degrade.available){
             std::cout<<"code-leaf-categories";
@@ -10411,6 +10422,16 @@ static int runLowerT(int argc,char**argv){
             std::cout<<"code-block-categories";
             for(const auto& kv:degrade.blockCategories)
                 std::cout<<" "<<kv.first<<"="<<kv.second;
+            std::cout<<"\n";
+            std::cout<<"code-member-categories";
+            for(const auto& kv:degrade.memberCategories)
+                std::cout<<" "<<kv.first<<"="<<kv.second;
+            std::cout<<"\n";
+            std::cout<<"code-member-kinds";
+            for(const auto& kv:degrade.memberKindTotal)
+                std::cout<<" "<<kv.first<<"="
+                         <<degrade.memberKindInjected[kv.first]
+                         <<"/"<<kv.second;
             std::cout<<"\n";
         }
         for(const auto& note:result.notes)
@@ -10650,6 +10671,7 @@ struct P7PeerMethod {
     bool isStatic = false;
     bool isAccessor = false;
     bool isDeclaredTrap = false;  // @code member declared native (P7d)
+    bool isEventNoHandler = false;  // 定义事件 with no subscriber
     std::vector<std::string> astParams;   // .ast param types
     std::string astRet = "void";
     std::vector<std::string> paramDescs;  // Java descriptors
@@ -10684,6 +10706,8 @@ struct P7Peer {
     std::vector<P7PeerMethod> methods;  // incl. accessors
     std::vector<P7PeerField> fields;    // .t fields + Java fields
     std::vector<P7LeafGlue> leafGlues;  // P7b degraded leaves
+    // P7d generated inner/anonymous/lambda classes of this owner.
+    std::vector<aster::dex::DexClass> extraClasses;
     bool isHolder = false;  // proxy owner: static holder peer
     bool isAbstract = false;  // abstract peer: no instantiation
 };
@@ -10733,6 +10757,28 @@ struct P7Leaf {
     std::vector<std::string> imports;
     std::string raw;
 };
+// P7d class-level @code member injection result for one .t class:
+// real DEX methods (member method/constructor/<clinit> bodies,
+// abstract/native declarations, trap constructors for failures),
+// static-final field constants, and generated inner/anonymous/
+// lambda classes from member and leaf bodies of this owner.
+struct P7MemberResult {
+    std::vector<aster::dex::DexMethod> methods;
+    std::map<std::string, aster::dex::DexValue> fieldConstants;
+    std::vector<aster::dex::DexClass> generatedClasses;
+    int total = 0;
+    int injected = 0;
+    std::map<std::string, int> categories;
+    std::vector<std::string> failures;
+    // Degraded member methods for placeholder mapping:
+    // (member name, source line) of methods with real bodies.
+    struct DegradedMethod {
+        std::string name;
+        unsigned line = 0;
+        std::string descriptor;
+    };
+    std::vector<DegradedMethod> degradedMethods;
+};
 struct P7DegradeResult {
     std::map<std::string, aster::dex::TjClassModel> peers;
     std::map<std::string, std::string> tClassBinary;
@@ -10747,6 +10793,17 @@ struct P7DegradeResult {
     int degradedBlock = 0;   // P7c @code block leaves degraded
     int singleLineTotal = 0;  // leaves + categorised shapes
     int blockTotal = 0;       // P7c block leaves + categorised shapes
+    // P7d member injection + generated inner classes.
+    std::map<std::string, P7MemberResult> memberResults;
+    std::map<std::string, std::map<std::string, std::string>>
+        nestedTypesByOwner;
+    std::map<std::string, std::string> holderBinary;  // proxy -> holder
+    int memberTotal = 0;
+    int memberInjected = 0;
+    std::map<std::string, int> memberCategories;
+    std::map<std::string, int> memberKindTotal, memberKindInjected;
+    int anonClasses = 0;
+    int lambdaClasses = 0;
 };
 
 static std::string p7TypeNameOf(const aster::TTypeRef& type) {
@@ -10769,6 +10826,8 @@ static std::string p7TTypeDesc(
         const std::map<std::string, std::string>& tClassBinary,
         const std::map<std::string, std::string>& valueTypes = {}) {
     std::string base = typeName;
+    if (!base.empty() && base.back() == '?')
+        base.pop_back();  // nullable marker 位图配置?
     int dims = 0;
     while (base.size() > 2 &&
            base.compare(base.size() - 2, 2, "[]") == 0) {
@@ -10929,6 +10988,8 @@ static P7DegradeResult p7DegradeLeaves(
                 out.receiverDesc[cls.name] = pit->second;
                 out.proxyTarget[cls.name] = kBoxed.at(pit->second);
                 out.tClassBinary[cls.name] = kBoxed.at(pit->second);
+                out.holderBinary[cls.name] =
+                    p7PeerBinary(packageBinary, cls.name, byName);
                 continue;
             }
             std::vector<std::string> imports =
@@ -10945,15 +11006,78 @@ static P7DegradeResult p7DegradeLeaves(
             }
             out.proxyTarget[cls.name] = binary;
             out.tClassBinary[cls.name] = binary;
+            out.holderBinary[cls.name] =
+                p7PeerBinary(packageBinary, cls.name, byName);
         } else {
             out.tClassBinary[cls.name] =
                 p7PeerBinary(packageBinary, cls.name, byName);
         }
     }
+    // Nested type simple names per owner (P7d): a nested type
+    // declared in class-level @code is visible unqualified in the
+    // owner and inherited by subclasses (binary stays with the
+    // declaring class). Proxy owners nest under the holder.
+    for (const auto& cls : program.classes) {
+        std::string ownerBinary = out.holderBinary.count(cls.name)
+                                      ? out.holderBinary[cls.name]
+                                      : out.tClassBinary[cls.name];
+        for (const auto& member : cls.members) {
+            if (member.kind != aster::TMemberKind::CodeBlock)
+                continue;
+            for (const auto& stmt : member.javaStmts) {
+                if (!stmt || stmt->kind != aster::TJStmtKind::Member)
+                    continue;
+                if (stmt->member.kind ==
+                    aster::TJMemberKind::NestedClass)
+                    out.nestedTypesByOwner[cls.name][stmt->member.name] =
+                        ownerBinary + "$" + stmt->member.name;
+            }
+        }
+    }
+    for (const auto& cls : program.classes) {
+        std::set<std::string> seen;
+        const aster::TClassDecl* cur = &cls;
+        while (cur && cur->hasBase && byName.count(cur->base.name) &&
+               seen.insert(cur->name).second) {
+            cur = byName[cur->base.name];
+            for (const auto& kv : out.nestedTypesByOwner[cur->name])
+                out.nestedTypesByOwner[cls.name].emplace(kv.first,
+                                                        kv.second);
+        }
+    }
+    auto memberAccess = [](const aster::TJMemberDecl& jm,
+                           uint32_t defaultAccess) {
+        uint32_t access = defaultAccess;
+        for (const auto& mod : jm.modifiers) {
+            if (mod == "public") access = (access & ~0x0007u) | 0x0001;
+            else if (mod == "private") access = (access & ~0x0007u) | 0x0002;
+            else if (mod == "protected") access = (access & ~0x0007u) | 0x0004;
+            else if (mod == "static") access |= 0x0008;
+            else if (mod == "final") access |= 0x0010;
+            else if (mod == "synchronized") access |= 0x0020;
+            else if (mod == "volatile") access |= 0x0040;
+            else if (mod == "transient") access |= 0x0080;
+            else if (mod == "native") access |= 0x0100;
+            else if (mod == "abstract") access |= 0x0400;
+            else if (mod == "strictfp") access |= 0x0800;
+            else if (mod == "default") access &= ~0x0400u;
+        }
+        return access;
+    };
+    auto hasMod = [](const aster::TJMemberDecl& jm, const char* word) {
+        for (const auto& mod : jm.modifiers)
+            if (mod == word) return true;
+        return false;
+    };
     // Pass 2: peer models (members for resolution).
     for (const auto& cls : program.classes) {
         std::string binary = out.tClassBinary[cls.name];
-        if (out.peers.count(binary)) continue;
+        bool isProxy = out.proxyTarget.count(cls.name) > 0;
+        std::string holderBinary =
+            isProxy ? out.holderBinary[cls.name] : "";
+        if (out.peers.count(binary) &&
+            (!isProxy || out.peers.count(holderBinary)))
+            continue;
         aster::dex::TjClassModel model;
         model.binaryName = binary;
         std::vector<std::string> imports = p7ImportsOf(cls.annotations);
@@ -10967,18 +11091,18 @@ static P7DegradeResult p7DegradeLeaves(
         }
         model.superBinary =
             superBinary.empty() ? "java/lang/Object" : superBinary;
-        // Generated peer <init>()V plus @code constructors below.
-        {
-            aster::dex::TjPeerMember ctor;
-            ctor.name = "<init>";
-            ctor.descriptor = "()V";
-            model.members.push_back(ctor);
-        }
-        auto addMember = [&](const std::string& name,
-                             const std::string& desc, bool isStatic,
-                             bool isField, uint32_t access = 0x0001) {
+        aster::dex::TjClassModel holderModel;
+        holderModel.binaryName = holderBinary;
+        holderModel.superBinary = "java/lang/Object";
+        const std::map<std::string, std::string>& nestedTypes =
+            out.nestedTypesByOwner[cls.name];
+        auto addMemberTo = [](aster::dex::TjClassModel& target,
+                              const std::string& name,
+                              const std::string& desc, bool isStatic,
+                              bool isField,
+                              uint32_t access = 0x0001) {
             if (name.empty() || desc.empty()) return;
-            for (const auto& m : model.members)
+            for (const auto& m : target.members)
                 if (m.name == name && m.descriptor == desc &&
                     m.isField == isField)
                     return;
@@ -10988,8 +11112,214 @@ static P7DegradeResult p7DegradeLeaves(
             member.isStatic = isStatic;
             member.isField = isField;
             member.accessFlags = access;
-            model.members.push_back(member);
+            target.members.push_back(member);
         };
+        auto addMember = [&](const std::string& name,
+                             const std::string& desc, bool isStatic,
+                             bool isField, uint32_t access = 0x0001) {
+            // Proxy static members live on the holder peer (the
+            // Java target class cannot gain members); instance
+            // members stay on the target model for resolution.
+            if (isProxy && isStatic)
+                addMemberTo(holderModel, name, desc, isStatic,
+                            isField, access);
+            else
+                addMemberTo(model, name, desc, isStatic, isField,
+                            access);
+        };
+        // Generated peer <init>()V plus @code constructors below.
+        {
+            aster::dex::TjPeerMember ctor;
+            ctor.name = "<init>";
+            ctor.descriptor = "()V";
+            model.members.push_back(ctor);
+            if (isProxy) holderModel.members.push_back(ctor);
+        }
+        // Nested type models (recursive): signatures only, so leaf
+        // and member bodies resolve nested members before the
+        // nested class itself is generated in the member pass.
+        std::function<void(const aster::TJMemberDecl&,
+                           const std::string&, bool,
+                           std::map<std::string, std::string>,
+                           const std::string&)>
+            addNestedModel =
+                [&](const aster::TJMemberDecl& decl,
+                    const std::string& nestedBinary,
+                    bool outerInstance,
+                    std::map<std::string, std::string> scope,
+                    const std::string& outerBinary) {
+                    if (out.peers.count(nestedBinary)) return;
+                    aster::dex::TjClassModel nested;
+                    nested.binaryName = nestedBinary;
+                    nested.isInterface =
+                        decl.nestedKind == "interface" ||
+                        decl.nestedKind == "@interface";
+                    bool isEnum = decl.nestedKind == "enum";
+                    for (const auto& m : decl.nestedMembers)
+                        if (m.kind ==
+                            aster::TJMemberKind::NestedClass)
+                            scope[m.name] =
+                                nestedBinary + "$" + m.name;
+                    scope[decl.name] = nestedBinary;
+                    auto resolveName =
+                        [&](const std::string& typeName) {
+                            aster::TJTypeRef type;
+                            type.name = typeName;
+                            std::string err;
+                            std::string desc =
+                                aster::dex::javaTypeDescriptor(
+                                    type, imports, table,
+                                    out.tClassBinary, err, scope);
+                            if (desc.size() >= 3 && desc[0] == 'L')
+                                return desc.substr(1,
+                                                   desc.size() - 2);
+                            return std::string();
+                        };
+                    if (isEnum) {
+                        nested.superBinary = "java/lang/Enum";
+                    } else if (!decl.extendsType.empty()) {
+                        std::string super =
+                            resolveName(decl.extendsType);
+                        if (nested.isInterface) {
+                            if (!super.empty())
+                                nested.interfaces.push_back(super);
+                            nested.superBinary = "java/lang/Object";
+                        } else {
+                            nested.superBinary =
+                                super.empty() ? "java/lang/Object"
+                                              : super;
+                        }
+                    } else {
+                        nested.superBinary = "java/lang/Object";
+                    }
+                    for (const auto& iface : decl.implementsTypes) {
+                        std::string resolved = resolveName(iface);
+                        if (!resolved.empty())
+                            nested.interfaces.push_back(resolved);
+                    }
+                    if (decl.nestedKind == "@interface")
+                        nested.interfaces.push_back(
+                            "java/lang/annotation/Annotation");
+                    std::string prefix;
+                    if (outerInstance)
+                        prefix += "L" + outerBinary + ";";
+                    if (isEnum) prefix += "Ljava/lang/String;I";
+                    bool hasCtor = false;
+                    for (const auto& m : decl.nestedMembers) {
+                        uint32_t access = memberAccess(
+                            m, nested.isInterface ? 0x0001 : 0);
+                        bool isStatic = (access & 0x0008) != 0;
+                        std::string err;
+                        if (m.kind == aster::TJMemberKind::Field) {
+                            std::string desc =
+                                aster::dex::javaTypeDescriptor(
+                                    m.type, imports, table,
+                                    out.tClassBinary, err, scope);
+                            if (desc.empty()) continue;
+                            if (nested.isInterface)
+                                access |= 0x0001 | 0x0008 | 0x0010;
+                            for (const auto& d : m.declarators) {
+                                std::string fd = desc;
+                                for (int k = 0; k < d.arrayDims; k++)
+                                    fd = "[" + fd;
+                                addMemberTo(nested, d.name, fd,
+                                            (access & 0x0008) != 0,
+                                            true, access);
+                            }
+                        } else if (m.kind ==
+                                       aster::TJMemberKind::Method ||
+                                   m.kind == aster::TJMemberKind::
+                                                 Constructor) {
+                            std::string rd =
+                                m.kind == aster::TJMemberKind::
+                                              Constructor
+                                    ? "V"
+                                    : m.hasType
+                                          ? aster::dex::
+                                                javaTypeDescriptor(
+                                                    m.type, imports,
+                                                    table,
+                                                    out.tClassBinary,
+                                                    err, scope)
+                                          : "V";
+                            if (rd.empty()) continue;
+                            std::string desc = "(";
+                            if (m.kind ==
+                                aster::TJMemberKind::Constructor)
+                                desc += prefix;
+                            bool ok = true;
+                            for (const auto& param : m.params) {
+                                std::string pd =
+                                    aster::dex::javaTypeDescriptor(
+                                        param.type, imports, table,
+                                        out.tClassBinary, err, scope);
+                                if (pd.empty() || pd == "V") {
+                                    ok = false;
+                                    break;
+                                }
+                                if (param.isVarArgs) {
+                                    pd = "[" + pd;
+                                    access |= 0x0080;
+                                }
+                                desc += pd;
+                            }
+                            if (!ok) continue;
+                            desc += ")" + rd;
+                            if (nested.isInterface &&
+                                m.kind ==
+                                    aster::TJMemberKind::Method &&
+                                !isStatic &&
+                                !(access & 0x0002) &&
+                                !hasMod(m, "default"))
+                                access |= 0x0400;
+                            if (m.kind ==
+                                aster::TJMemberKind::Constructor)
+                                hasCtor = true;
+                            addMemberTo(
+                                nested,
+                                m.kind == aster::TJMemberKind::
+                                              Constructor
+                                    ? "<init>"
+                                    : m.name,
+                                desc, isStatic, false, access);
+                        }
+                    }
+                    if (!hasCtor && !nested.isInterface)
+                        addMemberTo(nested, "<init>",
+                                    "(" + prefix + ")V", false,
+                                    false,
+                                    isEnum ? 0x0002 : 0x0001);
+                    if (isEnum) {
+                        for (const auto& name : decl.enumConstants)
+                            addMemberTo(nested, name,
+                                        "L" + nestedBinary + ";",
+                                        true, true,
+                                        0x0001 | 0x0008 | 0x0010 |
+                                            0x4000);
+                        addMemberTo(nested, "values",
+                                    "()[L" + nestedBinary + ";",
+                                    true, false, 0x0001 | 0x0008);
+                        addMemberTo(
+                            nested, "valueOf",
+                            "(Ljava/lang/String;)L" + nestedBinary +
+                                ";",
+                            true, false, 0x0001 | 0x0008);
+                    }
+                    out.peers[nestedBinary] = nested;
+                    for (const auto& m : decl.nestedMembers)
+                        if (m.kind ==
+                            aster::TJMemberKind::NestedClass) {
+                            bool innerOuter =
+                                !hasMod(m, "static") &&
+                                !nested.isInterface && !isEnum &&
+                                m.nestedKind != "interface" &&
+                                m.nestedKind != "enum" &&
+                                m.nestedKind != "@interface";
+                            addNestedModel(
+                                m, nestedBinary + "$" + m.name,
+                                innerOuter, scope, nestedBinary);
+                        }
+                };
         for (const auto& member : cls.members) {
             if (member.kind == aster::TMemberKind::Field) {
                 const auto& field = member.field;
@@ -11051,24 +11381,52 @@ static P7DegradeResult p7DegradeLeaves(
                     desc = "(" + pd + ")V";
                 }
                 addMember(prop.name, desc, false, false);
+            } else if (member.kind ==
+                       aster::TMemberKind::EventDecl) {
+                // 定义事件: #事件(args) in @code bodies dispatches
+                // to a peer native method forwarding to the .t
+                // event handler (or no-op without a subscriber).
+                // Proxy classes cannot gain instance methods on
+                // the Java target, so their events stay unresolved
+                // and fail by name in member bodies.
+                if (!isProxy) {
+                    const auto& event = member.eventDecl;
+                    std::string desc = "(";
+                    bool ok = true;
+                    for (const auto& param : event.params) {
+                        std::string pd = param.hasType
+                            ? p7TTypeDesc(p7TypeNameOf(param.type),
+                                          out.tClassBinary,
+                                          out.valueTypes)
+                            : "";
+                        if (pd.empty() || pd == "V") {
+                            ok = false;
+                            break;
+                        }
+                        desc += pd;
+                    }
+                    std::string rd = event.hasReturnType
+                        ? p7TTypeDesc(p7TypeNameOf(event.returnType),
+                                      out.tClassBinary,
+                                      out.valueTypes)
+                        : "V";
+                    if (ok && !rd.empty()) {
+                        desc += ")" + rd;
+                        addMember(event.name, desc, false, false);
+                    }
+                }
             } else if (member.kind == aster::TMemberKind::CodeBlock) {
                 for (const auto& stmt : member.javaStmts) {
                     if (!stmt || stmt->kind != aster::TJStmtKind::Member)
                         continue;
                     const auto& jm = stmt->member;
-                    bool isStatic = false;
-                    uint32_t access = 0x0001;
-                    for (const auto& mod : jm.modifiers) {
-                        if (mod == "static") isStatic = true;
-                        else if (mod == "private") access = 0x0002;
-                        else if (mod == "protected") access = 0x0004;
-                        else if (mod == "public") access = 0x0001;
-                    }
+                    uint32_t access = memberAccess(jm, 0x0001);
+                    bool isStatic = (access & 0x0008) != 0;
                     if (jm.kind == aster::TJMemberKind::Field) {
                         std::string err;
                         std::string desc = aster::dex::javaTypeDescriptor(
                             jm.type, imports, table, out.tClassBinary,
-                            err);
+                            err, nestedTypes);
                         if (desc.empty()) continue;
                         for (const auto& declarator : jm.declarators) {
                             std::string d = desc;
@@ -11087,7 +11445,8 @@ static P7DegradeResult p7DegradeLeaves(
                                 : jm.hasType
                                       ? aster::dex::javaTypeDescriptor(
                                             jm.type, imports, table,
-                                            out.tClassBinary, err)
+                                            out.tClassBinary, err,
+                                            nestedTypes)
                                       : "V";
                         if (rd.empty()) continue;
                         std::string desc = "(";
@@ -11096,7 +11455,7 @@ static P7DegradeResult p7DegradeLeaves(
                             std::string pd =
                                 aster::dex::javaTypeDescriptor(
                                     param.type, imports, table,
-                                    out.tClassBinary, err);
+                                    out.tClassBinary, err, nestedTypes);
                             if (pd.empty() || pd == "V") {
                                 ok = false;
                                 break;
@@ -11114,11 +11473,25 @@ static P7DegradeResult p7DegradeLeaves(
                                       ? "<init>"
                                       : jm.name,
                                   desc, isStatic, false, access);
+                    } else if (jm.kind ==
+                               aster::TJMemberKind::NestedClass) {
+                        bool outerInstance =
+                            !isProxy && !hasMod(jm, "static") &&
+                            jm.nestedKind != "interface" &&
+                            jm.nestedKind != "enum" &&
+                            jm.nestedKind != "@interface";
+                        std::string ownerBinary =
+                            isProxy ? holderBinary : binary;
+                        addNestedModel(jm,
+                                       ownerBinary + "$" + jm.name,
+                                       outerInstance, nestedTypes,
+                                       ownerBinary);
                     }
                 }
             }
         }
         out.peers[binary] = model;
+        if (isProxy) out.peers[holderBinary] = holderModel;
     }
     // .t fields on the owner chain (for #字段).
     auto tFieldsOf = [&](const aster::TClassDecl& cls) {
@@ -11145,6 +11518,174 @@ static P7DegradeResult p7DegradeLeaves(
         }
         return std::pair(fields, statics);
     };
+    // Pass 2.5: class-level @code member injection (P7d). Each
+    // class's member fragments lower into real DEX fields/methods
+    // for its peer (or, for @指代类 proxy owners, the static
+    // holder peer; instance members of a proxy have no Java class
+    // to inject into and are counted proxy-owner, never silently
+    // dropped). Nested types generate Outer$Inner classes;
+    // anonymous/lambda classes inside member bodies generate
+    // deterministic inner classes collected per owner.
+    for (const auto& cls : program.classes) {
+        std::vector<aster::TJMemberDecl> decls;
+        int nonMemberStmts = 0;
+        for (const auto& member : cls.members) {
+            if (member.kind != aster::TMemberKind::CodeBlock)
+                continue;
+            for (const auto& stmt : member.javaStmts) {
+                if (stmt && stmt->kind == aster::TJStmtKind::Member)
+                    decls.push_back(stmt->member);
+                else
+                    nonMemberStmts++;
+            }
+        }
+        if (decls.empty() && nonMemberStmts == 0) continue;
+        P7MemberResult& result = out.memberResults[cls.name];
+        bool isProxy = out.proxyTarget.count(cls.name) > 0;
+        std::string ownerBinary = isProxy
+                                      ? out.holderBinary[cls.name]
+                                      : out.tClassBinary[cls.name];
+        std::vector<aster::TJMemberDecl> injectDecls;
+        for (const auto& decl : decls) {
+            bool isStatic = false;
+            for (const auto& mod : decl.modifiers)
+                if (mod == "static") isStatic = true;
+            bool injectable = !isProxy || isStatic ||
+                              decl.kind ==
+                                  aster::TJMemberKind::StaticInit ||
+                              (decl.kind ==
+                                   aster::TJMemberKind::NestedClass &&
+                               (decl.nestedKind == "interface" ||
+                                decl.nestedKind == "enum" ||
+                                decl.nestedKind == "@interface"));
+            if (injectable) {
+                injectDecls.push_back(decl);
+            } else {
+                result.total++;
+                result.categories["proxy-owner"]++;
+                result.failures.push_back(
+                    cls.name + "." + decl.name +
+                    " [proxy-owner] instance @code member of a "
+                    "@指代类 proxy has no peer class to inject into");
+            }
+        }
+        if (nonMemberStmts > 0) {
+            result.total += nonMemberStmts;
+            result.categories["class-level-statement"] +=
+                nonMemberStmts;
+            result.failures.push_back(
+                cls.name + " [class-level-statement] " +
+                std::to_string(nonMemberStmts) +
+                " non-member statement(s) in class-level @code");
+        }
+        if (!injectDecls.empty()) {
+            aster::dex::TjLeafContext ctx;
+            ctx.table = &table;
+            ctx.peers = out.peers;
+            ctx.tClassBinary = out.tClassBinary;
+            ctx.ownerTName = cls.name;
+            ctx.ownerBinary = ownerBinary;
+            ctx.imports = p7ImportsOf(cls.annotations);
+            ctx.nestedTypes = out.nestedTypesByOwner[cls.name];
+            auto fields = tFieldsOf(cls);
+            ctx.tFields = fields.first;
+            ctx.tFieldStatic = fields.second;
+            ctx.anonSeed = ownerBinary + "$members";
+            for (const auto& kv : out.holderBinary)
+                ctx.holderByTarget[out.tClassBinary[kv.first]] =
+                    kv.second;
+            if (isProxy)
+                ctx.staticFallbackBinary = out.tClassBinary[cls.name];
+            std::string superBinary = "java/lang/Object";
+            std::vector<std::string> interfaces;
+            auto modelIt = out.peers.find(ownerBinary);
+            if (modelIt != out.peers.end()) {
+                superBinary = modelIt->second.superBinary;
+                interfaces = modelIt->second.interfaces;
+            }
+            uint32_t accessFlags = 0x0001;
+            for (const auto& ann : cls.annotations) {
+                if (ann.name != "前缀代码") continue;
+                std::string prefix = p7AnnText(ann);
+                if (prefix.find("abstract") != std::string::npos)
+                    accessFlags |= 0x0400;
+                if (prefix.find("final") != std::string::npos)
+                    accessFlags |= 0x0010;
+            }
+            aster::dex::TjClassResult lowered =
+                aster::dex::lowerClassMembers(
+                    injectDecls, ctx, ownerBinary, superBinary,
+                    interfaces, accessFlags, !isProxy);
+            result.methods = lowered.cls.methods;
+            for (const auto& field : lowered.cls.fields)
+                if (field.constantValue)
+                    result.fieldConstants[field.name] =
+                        *field.constantValue;
+            result.generatedClasses = lowered.generatedClasses;
+            result.total += lowered.membersTotal;
+            result.injected += lowered.membersInjected;
+            for (const auto& kv : lowered.memberCategories)
+                result.categories[kv.first] += kv.second;
+            for (const std::string& failure :
+                 lowered.memberFailures)
+                result.failures.push_back(cls.name + ": " + failure);
+            out.anonClasses += lowered.anonClasses;
+            out.lambdaClasses += lowered.lambdaClasses;
+            for (const auto& kv : lowered.kindTotal)
+                out.memberKindTotal[kv.first] += kv.second;
+            for (const auto& kv : lowered.kindInjected)
+                out.memberKindInjected[kv.first] += kv.second;
+            // Map degraded member methods back to placeholder
+            // symbols (code-member records) by name+descriptor.
+            for (const auto& decl : injectDecls) {
+                if (decl.kind != aster::TJMemberKind::Method ||
+                    !decl.hasBody)
+                    continue;
+                bool isAbstract = false, isNative = false;
+                for (const auto& mod : decl.modifiers) {
+                    if (mod == "abstract") isAbstract = true;
+                    if (mod == "native") isNative = true;
+                }
+                if (isAbstract || isNative) continue;
+                std::string err;
+                std::string rd = decl.hasType
+                    ? aster::dex::javaTypeDescriptor(
+                          decl.type, ctx.imports, table,
+                          out.tClassBinary, err, ctx.nestedTypes)
+                    : "V";
+                if (rd.empty()) continue;
+                std::string desc = "(";
+                bool ok = true;
+                for (const auto& param : decl.params) {
+                    std::string pd =
+                        aster::dex::javaTypeDescriptor(
+                            param.type, ctx.imports, table,
+                            out.tClassBinary, err, ctx.nestedTypes);
+                    if (pd.empty() || pd == "V") { ok = false; break; }
+                    if (param.isVarArgs) pd = "[" + pd;
+                    desc += pd;
+                }
+                if (!ok) continue;
+                desc += ")" + rd;
+                for (const auto& method : result.methods)
+                    if (method.name == decl.name &&
+                        method.descriptor == desc &&
+                        !method.code.empty() &&
+                        !(method.accessFlags & 0x0100)) {
+                        result.degradedMethods.push_back(
+                            {decl.name, decl.pos.line, desc});
+                        break;
+                    }
+            }
+        }
+        out.memberTotal += result.total;
+        out.memberInjected += result.injected;
+        if (std::getenv("ASTER_P7_DEBUG"))
+            for (const std::string& failure : result.failures)
+                std::cerr << "p7 member fail " << failure << "\n";
+        for (const auto& kv : result.categories)
+            out.memberCategories[kv.first] += kv.second;
+    }
     // Pass 3: leaf inventory.
     auto countCodeStmts =
         [](const std::vector<aster::TStmtPtr>& body) {
@@ -11365,6 +11906,15 @@ static P7DegradeResult p7DegradeLeaves(
         auto fields = tFieldsOf(*byName[leaf.owner]);
         ctx.tFields = fields.first;
         ctx.tFieldStatic = fields.second;
+        ctx.nestedTypes = out.nestedTypesByOwner[leaf.owner];
+        ctx.anonSeed = ctx.ownerBinary + "$" +
+                       aster::cnMangleSymbolPart(leaf.member) +
+                       std::to_string(leaf.line);
+        if (ctx.ownerIsProxy)
+            ctx.staticFallbackBinary = out.holderBinary[leaf.owner];
+        for (const auto& kv : out.holderBinary)
+            ctx.holderByTarget[out.tClassBinary[kv.first]] =
+                kv.second;
         aster::dex::TjResult result =
             leaf.singleCode
                 ? aster::dex::lowerSingleCodeExpr(leaf.singleExpr, ctx)
@@ -11372,6 +11922,12 @@ static P7DegradeResult p7DegradeLeaves(
         if (result.ok) {
             if (leaf.isBlock) out.degradedBlock++;
             else out.degraded++;
+            P7MemberResult& ownerResult =
+                out.memberResults[leaf.owner];
+            for (const auto& generated : result.generatedClasses)
+                ownerResult.generatedClasses.push_back(generated);
+            out.anonClasses += result.anonClasses;
+            out.lambdaClasses += result.lambdaClasses;
         } else if (leaf.isBlock) {
             out.blockCategories[result.category]++;
         } else {
@@ -11430,7 +11986,17 @@ static P7DegradeSummary p7DegradeSummary(
     summary.totalBlockLeaves = degraded.blockTotal;
     summary.categories = degraded.categories;
     summary.blockCategories = degraded.blockCategories;
+    summary.memberInjected = degraded.memberInjected;
+    summary.memberTotal = degraded.memberTotal;
+    summary.memberCategories = degraded.memberCategories;
+    summary.memberKindTotal = degraded.memberKindTotal;
+    summary.memberKindInjected = degraded.memberKindInjected;
+    summary.anonClasses = degraded.anonClasses;
+    summary.lambdaClasses = degraded.lambdaClasses;
     if (std::getenv("ASTER_P7_DEBUG")) {
+        for (const auto& kv : degraded.memberResults)
+            for (const std::string& failure : kv.second.failures)
+                std::cerr << "p7 member fail " << failure << "\n";
         for (size_t i = 0; i < degraded.leaves.size(); i++) {
             if (degraded.results[i].ok) continue;
             const P7Leaf& leaf = degraded.leaves[i];
@@ -11451,15 +12017,28 @@ static P7DegradeSummary p7DegradeSummary(
         const P7Leaf& leaf = degraded.leaves[i];
         keys.insert({leaf.owner, leaf.member, leaf.line});
     }
+    std::set<std::tuple<std::string, std::string, unsigned>>
+        memberKeys;
+    for (const auto& kv : degraded.memberResults)
+        for (const auto& degradedMethod :
+             kv.second.degradedMethods)
+            memberKeys.insert(
+                {kv.first, degradedMethod.name,
+                 degradedMethod.line});
     for (const auto& record : result.codeLeaves) {
         if (record.kind != "single-line" &&
             record.kind != "single-code" &&
-            record.kind != "code-block")
+            record.kind != "code-block" &&
+            record.kind != "code-member")
             continue;
         std::string owner = record.owner;
         size_t lt = owner.find('<');
         if (lt != std::string::npos) owner = owner.substr(0, lt);
-        if (keys.count({owner, record.member, record.line}))
+        if (record.kind == "code-member"
+                ? memberKeys.count({owner, record.member,
+                                    record.line}) > 0
+                : keys.count({owner, record.member,
+                              record.line}) > 0)
             summary.degradedSymbols++;
     }
     return summary;
@@ -11527,6 +12106,10 @@ static std::vector<P7Peer> p7DerivePeers(
     if (autoPeers) {
         for (size_t i = 0; i < degrade.leaves.size(); i++)
             if (degrade.results[i].ok) select(degrade.leaves[i].owner);
+        // P7d: a class with injected @code members needs its peer
+        // (field storage, constructors, clinit, nested classes).
+        for (const auto& kv : degrade.memberResults)
+            if (kv.second.injected > 0) select(kv.first);
     }
     // Pull in .t base classes (peer hierarchy completeness).
     for (size_t i = 0; i < selected.size(); i++) {
@@ -11541,6 +12124,7 @@ static std::vector<P7Peer> p7DerivePeers(
         if (degrade.results[i].ok)
             leavesByOwner[degrade.leaves[i].owner].push_back(i);
     int glueIndex = 0;
+    static const std::map<std::string, std::string> emptyNested;
     for (const std::string& tName : selected) {
         const aster::TClassDecl& decl = *byName[tName];
         bool isExplicit = explicitNames.count(tName) > 0;
@@ -11616,11 +12200,124 @@ static std::vector<P7Peer> p7DerivePeers(
             glue.line = leaf.line;
             peer.leafGlues.push_back(glue);
         }
-        if (!isProxy) {
+        // P7d injected @code member methods/constructors/clinit:
+        // real DEX bodies (or abstract/native declarations and
+        // trap constructors for counted failures) from the member
+        // pass. Lifecycle names keep the generated peer surface.
+        {
+            auto memberIt = degrade.memberResults.find(tName);
+            if (memberIt != degrade.memberResults.end()) {
+                const P7MemberResult& memberResult = memberIt->second;
+                for (const auto& method : memberResult.methods) {
+                    if (method.name == "release" ||
+                        method.name == "finalize" ||
+                        method.name == "nativeRelease") {
+                        noteSkip("@code method " + method.name +
+                                 " (peer lifecycle name)");
+                        continue;
+                    }
+                    auto key =
+                        std::make_pair(method.name, method.descriptor);
+                    if (!dexMethodKeys.insert(key).second) continue;
+                    peer.spec.extraMethods.push_back(method);
+                    if (method.accessFlags & 0x0400) {
+                        peer.spec.accessFlags |= 0x0400;
+                        peer.isAbstract = true;
+                    }
+                    if ((method.accessFlags & 0x0100) &&
+                        method.code.empty()) {
+                        // Native declaration without a body:
+                        // register a trap so a call logs and
+                        // returns zero instead of UnsatisfiedLink.
+                        P7PeerMethod trap;
+                        trap.dexName = method.name;
+                        trap.descriptor = method.descriptor;
+                        trap.isStatic =
+                            (method.accessFlags & 0x0008) != 0;
+                        trap.isDeclaredTrap = true;
+                        trap.retDesc =
+                            method.descriptor.substr(
+                                method.descriptor.rfind(')') + 1);
+                        trap.glueFn =
+                            "p7_peer_" +
+                            std::to_string(peers.size()) + "_trap_" +
+                            std::to_string(methodIndex++);
+                        peer.methods.push_back(trap);
+                    }
+                }
+                // Native glue for degraded member methods: .t code
+                // calling the @code member method reaches the peer
+                // DEX body through JNI, replacing the placeholder
+                // external (transformed in the rewrite pass below).
+                for (const auto& degradedMethod :
+                     memberResult.degradedMethods) {
+                    for (const auto& method : memberResult.methods) {
+                        if (method.name != degradedMethod.name ||
+                            method.descriptor !=
+                                degradedMethod.descriptor ||
+                            method.code.empty() ||
+                            (method.accessFlags & 0x0100))
+                            continue;
+                        P7LeafGlue glue;
+                        glue.glueFn = "p7_leaf_" +
+                                      std::to_string(glueIndex++);
+                        glue.dexName = method.name;
+                        glue.descriptor = method.descriptor;
+                        glue.isStatic =
+                            (method.accessFlags & 0x0008) != 0;
+                        glue.ownerIsProxy = false;
+                        glue.hasSelf = !glue.isStatic;
+                        // Parse descriptor parameter types.
+                        size_t pos = 1;
+                        while (pos < method.descriptor.size() &&
+                               method.descriptor[pos] != ')') {
+                            size_t start = pos;
+                            while (pos < method.descriptor.size() &&
+                                   method.descriptor[pos] == '[')
+                                pos++;
+                            if (pos < method.descriptor.size() &&
+                                method.descriptor[pos] == 'L') {
+                                while (pos <
+                                           method.descriptor.size() &&
+                                       method.descriptor[pos] != ';')
+                                    pos++;
+                                if (pos < method.descriptor.size())
+                                    pos++;
+                            } else if (pos <
+                                       method.descriptor.size()) {
+                                pos++;
+                            }
+                            glue.paramDescs.push_back(
+                                method.descriptor.substr(
+                                    start, pos - start));
+                        }
+                        glue.retDesc = method.descriptor.substr(
+                            method.descriptor.rfind(')') + 1);
+                        glue.owner = tName;
+                        glue.member = method.name;
+                        glue.kind = "code-member";
+                        glue.line = degradedMethod.line;
+                        peer.leafGlues.push_back(glue);
+                        break;
+                    }
+                }
+                std::set<std::string> extraClassNames;
+                for (const auto& generated :
+                     memberResult.generatedClasses)
+                    if (extraClassNames.insert(generated.binaryName)
+                            .second)
+                        peer.extraClasses.push_back(generated);
+            }
+        }
+        {
             for (const auto& member : decl.members) {
                 if (member.kind == aster::TMemberKind::Field) {
                     const auto& field = member.field;
                     if (!field.hasType) continue;
+                    // Proxy holder carries only static members.
+                    if (isProxy && !field.isConst &&
+                        !p7HasAnn(field.annotations, "静态"))
+                        continue;
                     std::string desc = p7TTypeDesc(
                         p7TypeNameOf(field.type), degrade.tClassBinary,
                         degrade.valueTypes);
@@ -11868,6 +12565,7 @@ static std::vector<P7Peer> p7DerivePeers(
                     for (const std::string& pd : paramDescs)
                         descriptor += pd;
                     descriptor += ")" + retDesc;
+                    if (isProxy && !isStatic) continue;
                     if (dexMethodKeys.count({name, descriptor})) {
                         if (!isLeafBody)
                             noteSkip("method " + name +
@@ -11912,6 +12610,66 @@ static std::vector<P7Peer> p7DerivePeers(
                                 std::to_string(methodIndex++);
                     peer.methods.push_back(pm);
                 } else if (member.kind ==
+                           aster::TMemberKind::EventDecl) {
+                    if (isProxy) continue;
+                    const auto& event = member.eventDecl;
+                    std::vector<std::string> paramDescs;
+                    bool ok = true;
+                    for (const auto& param : event.params) {
+                        std::string pd = param.hasType
+                            ? p7TTypeDesc(p7TypeNameOf(param.type),
+                                          degrade.tClassBinary,
+                                          degrade.valueTypes)
+                            : "";
+                        if (pd.empty() || pd == "V") {
+                            ok = false;
+                            break;
+                        }
+                        paramDescs.push_back(pd);
+                    }
+                    std::string retDesc = event.hasReturnType
+                        ? p7TTypeDesc(p7TypeNameOf(event.returnType),
+                                      degrade.tClassBinary,
+                                      degrade.valueTypes)
+                        : "V";
+                    if (!ok || retDesc.empty()) continue;
+                    std::string descriptor = "(";
+                    for (const std::string& pd : paramDescs)
+                        descriptor += pd;
+                    descriptor += ")" + retDesc;
+                    if (dexMethodKeys.count({event.name, descriptor}))
+                        continue;
+                    dexMethodKeys.insert({event.name, descriptor});
+                    P7PeerMethod pm;
+                    pm.dexName = event.name;
+                    pm.descriptor = descriptor;
+                    pm.paramDescs = paramDescs;
+                    pm.retDesc = retDesc;
+                    for (const std::string& pd : paramDescs)
+                        pm.astParams.push_back(p7AstTypeOfDesc(pd));
+                    pm.astRet = p7AstTypeOfDesc(retDesc);
+                    // Handler defined for this class wins; else
+                    // any subscriber handler of the same event
+                    // name (derived-class 事件 block). No
+                    // subscriber: native no-op.
+                    for (const auto& handler : result.eventHandlers)
+                        if (handler.name == event.name &&
+                            handler.ownerClass == tName)
+                            pm.symbol = handler.symbol;
+                    if (pm.symbol.empty())
+                        for (const auto& handler :
+                             result.eventHandlers)
+                            if (handler.name == event.name) {
+                                pm.symbol = handler.symbol;
+                                break;
+                            }
+                    pm.isEventNoHandler = pm.symbol.empty();
+                    pm.glueFn = "p7_peer_" +
+                                std::to_string(peers.size()) +
+                                "_ev_" +
+                                std::to_string(methodIndex++);
+                    peer.methods.push_back(pm);
+                } else if (member.kind ==
                            aster::TMemberKind::CodeBlock) {
                     for (const auto& stmt : member.javaStmts) {
                         if (!stmt ||
@@ -11931,11 +12689,13 @@ static std::vector<P7Peer> p7DerivePeers(
                             else if (mod == "transient") access |= 0x0080;
                         }
                         if (jm.kind == aster::TJMemberKind::Field) {
+                            if (isProxy && !isStatic) continue;
                             std::string err;
                             std::string desc =
                                 aster::dex::javaTypeDescriptor(
                                     jm.type, imports, table,
-                                    degrade.tClassBinary, err);
+                                    degrade.tClassBinary, err,
+                                    (degrade.nestedTypesByOwner.count(tName) ? degrade.nestedTypesByOwner.at(tName) : emptyNested));
                             if (desc.empty()) {
                                 noteSkip("@code field " + jm.name +
                                          " (" + err + ")");
@@ -11953,6 +12713,13 @@ static std::vector<P7Peer> p7DerivePeers(
                                         f.name == declarator.name)
                                         duplicate = true;
                                 if (duplicate) continue;
+                                if (declarator.name ==
+                                    "mNativeHandle") {
+                                    noteSkip("@code field " +
+                                             declarator.name +
+                                             " (peer handle name)");
+                                    continue;
+                                }
                                 P7PeerField pf;
                                 pf.name = declarator.name;
                                 pf.descriptor = d;
@@ -11966,13 +12733,31 @@ static std::vector<P7Peer> p7DerivePeers(
                                 spec.name = pf.name;
                                 spec.descriptor = d;
                                 spec.accessFlags = pf.accessFlags;
+                                auto memberIt =
+                                    degrade.memberResults.find(tName);
+                                if (memberIt !=
+                                    degrade.memberResults.end()) {
+                                    auto constIt =
+                                        memberIt->second
+                                            .fieldConstants.find(
+                                                pf.name);
+                                    if (constIt !=
+                                        memberIt->second
+                                            .fieldConstants.end())
+                                        spec.constantValue =
+                                            constIt->second;
+                                }
                                 peer.spec.fields.push_back(spec);
                             }
                         } else if (jm.kind ==
                                        aster::TJMemberKind::Method ||
                                    jm.kind ==
                                        aster::TJMemberKind::Constructor) {
-                            // Declared native; body lands in P7d.
+                            if (isProxy && !isStatic) continue;
+                            // Not covered by member injection
+                            // (descriptor unresolved there): declared
+                            // native trap, counted in the member
+                            // pass categories.
                             std::string err;
                             std::string rd =
                                 jm.kind ==
@@ -11984,7 +12769,8 @@ static std::vector<P7Peer> p7DerivePeers(
                                                     jm.type, imports,
                                                     table,
                                                     degrade.tClassBinary,
-                                                    err)
+                                                    err,
+                                                    (degrade.nestedTypesByOwner.count(tName) ? degrade.nestedTypesByOwner.at(tName) : emptyNested))
                                           : "V";
                             if (rd.empty()) continue;
                             std::string descriptor = "(";
@@ -11994,7 +12780,8 @@ static std::vector<P7Peer> p7DerivePeers(
                                 std::string pd =
                                     aster::dex::javaTypeDescriptor(
                                         param.type, imports, table,
-                                        degrade.tClassBinary, err);
+                                        degrade.tClassBinary, err,
+                                        (degrade.nestedTypesByOwner.count(tName) ? degrade.nestedTypesByOwner.at(tName) : emptyNested));
                                 if (pd.empty() || pd == "V") {
                                     ok = false;
                                     break;
@@ -12122,12 +12909,34 @@ static std::vector<P7Peer> p7DerivePeers(
             else if (glue.kind == "property-write") symbol += "_set_";
             else symbol += "_";
             symbol += aster::cnMangleSymbolPart(glue.member);
+            // Code-member glue rewrites the placeholder external
+            // itself into a defined function calling the JNI glue
+            // (native call sites already call that symbol).
+            std::set<std::string> memberSymbols;
+            if (glue.kind == "code-member") {
+                for (const auto& record : result.codeLeaves) {
+                    if (record.kind != "code-member" ||
+                        record.member != glue.member ||
+                        record.line != glue.line)
+                        continue;
+                    std::string owner = record.owner;
+                    size_t lt = owner.find('<');
+                    if (lt != std::string::npos)
+                        owner = owner.substr(0, lt);
+                    if (owner == glue.owner)
+                        memberSymbols.insert(record.symbol);
+                }
+            }
             int rewritten = 0;
             for (auto& fn : result.functions) {
-                if (fn.external) continue;
-                if (fn.name != symbol &&
-                    fn.name.rfind(symbol + "_", 0) != 0)
-                    continue;
+                if (glue.kind == "code-member") {
+                    if (!memberSymbols.count(fn.name)) continue;
+                } else {
+                    if (fn.external) continue;
+                    if (fn.name != symbol &&
+                        fn.name.rfind(symbol + "_", 0) != 0)
+                        continue;
+                }
                 if (fn.params.size() !=
                     glue.paramDescs.size() + (glue.hasSelf ? 1 : 0))
                     continue;
@@ -12169,6 +12978,7 @@ static std::vector<P7Peer> p7DerivePeers(
                 }
                 fn.body.clear();
                 fn.body.push_back(std::move(stmt));
+                fn.external = false;
                 if (glue.retDesc == "V") {
                     Stmt ret(Stmt::Return);
                     fn.body.push_back(std::move(ret));
@@ -12212,7 +13022,8 @@ static std::vector<P7Peer> p7DerivePeers(
         for (const auto& record : result.codeLeaves) {
             if (record.kind != "single-line" &&
                 record.kind != "single-code" &&
-                record.kind != "code-block")
+                record.kind != "code-block" &&
+                record.kind != "code-member")
                 continue;
             std::string owner = record.owner;
             size_t lt = owner.find('<');
@@ -12273,15 +13084,22 @@ static std::string p7PeerBootstrap(const std::vector<P7Peer>& peers) {
     }
     if (needStringDup)
         out += "extern fn td_alloc(size: i64) : ptr;\n";
+    std::set<std::string> declaredExterns;
     for (const auto& peer : peers) {
-        if (!peer.newSymbol.empty())
+        if (!peer.newSymbol.empty() &&
+            declaredExterns.insert(peer.newSymbol).second)
             out += "extern fn " + peer.newSymbol + "() : ptr;\n";
         for (const auto& field : peer.fields)
-            if (!field.globalName.empty())
+            if (!field.globalName.empty() &&
+                declaredExterns.insert(field.globalName).second)
                 out += "extern let " + field.globalName + ": " +
                        field.astType + ";\n";
         for (const auto& pm : peer.methods) {
-            if (pm.isAccessor || pm.isDeclaredTrap) continue;
+            if (pm.isAccessor || pm.isDeclaredTrap ||
+                pm.isEventNoHandler)
+                continue;
+            if (!declaredExterns.insert(pm.symbol).second)
+                continue;
             out += "extern fn " + pm.symbol + "(";
             bool first = true;
             if (!pm.isStatic) { out += "self: ptr"; first = false; }
@@ -12601,7 +13419,12 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                 if (pm.astRet == "f64") return std::string("0.0");
                 return std::string("0");
             };
-            if (pm.isDeclaredTrap) {
+            if (pm.isEventNoHandler) {
+                if (pm.astRet != "void")
+                    out += "    return " + zeroRet() + ";\n";
+                else
+                    out += "    return;\n";
+            } else if (pm.isDeclaredTrap) {
                 out += "    p4_show_log(\"p7 @code member " +
                        p4EscapeAstString(peer.tName + "." + pm.dexName) +
                        " not degraded yet (P7d)\");\n";
@@ -13282,7 +14105,9 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
         }
         // Forwarded .t method calls (instance and static).
         for (const auto& pm : peer.methods) {
-            if (pm.isAccessor || pm.isDeclaredTrap) continue;
+            if (pm.isAccessor || pm.isDeclaredTrap ||
+                pm.isEventNoHandler)
+                continue;
             if (!instancePeer && !pm.isStatic) continue;
             out += "    if (1 == 1) {\n";
             if (pm.isStatic) {
@@ -13328,6 +14153,7 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
         // not have here, so they are registration-checked only.
         if (!peer.isHolder) {
             for (const P7LeafGlue& glue : peer.leafGlues) {
+                if (glue.kind == "code-member") continue;
                 if (!instancePeer && !glue.isStatic) continue;
                 out += "    if (1 == 1) {\n";
                 if (glue.isStatic) {
@@ -13792,9 +14618,16 @@ static int runBuildTApk(int argc,char**argv){
              <<degrade.degraded<<"/"<<degrade.singleLineTotal<<"\n";
     std::cerr<<"aster build-t-apk: @code block leaves degraded "
              <<degrade.degradedBlock<<"/"<<degrade.blockTotal<<"\n";
+    std::cerr<<"aster build-t-apk: @code members injected "
+             <<degrade.memberInjected<<"/"<<degrade.memberTotal
+             <<" anon-classes="<<degrade.anonClasses
+             <<" lambda-classes="<<degrade.lambdaClasses<<"\n";
     std::vector<P7Peer> peers=p7DerivePeers(peerClassNames,merged,result,table,packageName,degrade,peerAuto);
-    for(const auto& peer:peers)
+    for(const auto& peer:peers){
         dexClasses.push_back(aster::dex::buildPeerClass(peer.spec));
+        for(const auto& extra:peer.extraClasses)
+            dexClasses.push_back(extra);
+    }
     std::string carrierBinary=packageName;
     for(auto& c:carrierBinary)if(c=='.')c='/';
     carrierBinary+="/TieDirectActivity";
@@ -13906,8 +14739,22 @@ static int runBuildTApk(int argc,char**argv){
     std::string bootstrap;
     bootstrap+="extern fn __android_log_print(prio: i32, tag: ptr, fmt: ptr) : i32;\n";
     if(!eventSymbol.empty()&&!newSymbol.empty()){
-        bootstrap+="extern fn "+newSymbol+"() : ptr;\n";
-        bootstrap+="extern fn "+eventSymbol+"(self: ptr) : void;\n";
+        // The peer bootstrap (appended below) already declares
+        // externs for peer new symbols and forwarded .t method /
+        // event handler symbols; redeclaring one is a duplicate
+        // function declaration in the bootstrap TU. This bites
+        // when the 创建完毕 owner class is itself auto-selected
+        // as a peer (P7d member injection widened selection).
+        bool newDeclared=false,eventDeclared=false;
+        for(const auto& peer:peers){
+            if(peer.newSymbol==newSymbol)newDeclared=true;
+            for(const auto& pm:peer.methods)
+                if(pm.symbol==eventSymbol)eventDeclared=true;
+        }
+        if(!newDeclared)
+            bootstrap+="extern fn "+newSymbol+"() : ptr;\n";
+        if(!eventDeclared)
+            bootstrap+="extern fn "+eventSymbol+"(self: ptr) : void;\n";
     }
     // Bootstrap JNI table offsets (byte offset = index * 8 in
     // JNINativeInterface, NDK jni.h). tools/check-p4-jni-offsets.py

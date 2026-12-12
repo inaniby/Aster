@@ -83,6 +83,64 @@ struct TjLeafContext {
     // peer model carries one; a same-named Java (@code) field wins.
     std::map<std::string, std::string> tFields;
     std::map<std::string, bool> tFieldStatic;
+    // P7d class-level member injection + inner classes.
+    // Nested type simple names visible in this owner (Outer.Inner
+    // declared in @code): simple name -> generated binary name.
+    std::map<std::string, std::string> nestedTypes;
+    // Captured enclosing locals (anonymous class / lambda / inner
+    // class method): name -> descriptor; reads/writes go through
+    // the synthetic val$<name> field on `this`.
+    std::map<std::string, std::string> captures;
+    // Enclosing instance (inner/anonymous class in instance
+    // context): binary name of the outer class; the instance rides
+    // in the synthetic this$0 field. Unqualified member access and
+    // #this/#字段 resolve against it when the inner class itself
+    // does not declare the name. "" = no enclosing instance.
+    std::string outerBinary;
+    // Enclosing instance chain, immediate outer first (for
+    // member access through several nesting levels via this$0
+    // fields). Empty = just outerBinary when set.
+    std::vector<std::string> outerChain;
+    // .t fields of the outer class (for #字段 in inner bodies).
+    std::map<std::string, std::string> outerTFields;
+    std::map<std::string, bool> outerTFieldStatic;
+    // Deterministic naming seed for generated anonymous/lambda
+    // classes: binary = anonSeed + "$" + counter. The caller sets
+    // a seed unique per leaf/member so generated classes from
+    // different leaves never collide; empty = ownerBinary.
+    std::string anonSeed;
+    // Constructor / class-initializer mode (member injection):
+    // methodName is "<init>"/"<clinit>", returnDesc "V". In
+    // constructor mode an explicit super(...)/this(...) first
+    // statement is the delegation call; otherwise an implicit
+    // super() is emitted. initStmts (field/instance initializers
+    // in textual order) run after the super call, skipped on
+    // this(...) delegation, exactly like javac.
+    bool isConstructor = false;
+    bool isClinit = false;
+    std::vector<TJStmtPtr> initStmts;
+    // Synthetic constructor prefix parameter names (outer
+    // instance, captures, enum name/ordinal) prepended to a
+    // this(...) delegation call, matching the generated
+    // constructor descriptor's prefix.
+    std::vector<std::string> ctorPrefixParams;
+    // Access flags override for the emitted method (member
+    // modifiers); 0 = default public (+static).
+    uint32_t accessOverride = 0;
+    // Lambda body: `this` is the enclosing instance (Java lambda
+    // semantics), reached through this$0 like outer access.
+    bool lambdaThisOuter = false;
+    // Static member fallback class: unqualified static field /
+    // method access resolves here when the owner does not declare
+    // it (proxy holder leaves reaching @code static members on
+    // the holder; static nested class reaching outer statics;
+    // holder member bodies reaching the Java target's statics).
+    std::string staticFallbackBinary;
+    // Proxy target binary -> holder binary: static members of a
+    // @指代类 proxy live on its holder peer, so member lookup on
+    // the Java target also searches the holder (holder members
+    // shadow same-signature Java statics, as .t definitions do).
+    std::map<std::string, std::string> holderByTarget;
 };
 
 struct TjResult {
@@ -91,6 +149,13 @@ struct TjResult {
                             // for holder form; here the leaf signature)
     std::string category;   // failure category when !ok
     std::string detail;     // human-readable reason (names the form)
+    // P7d: anonymous/lambda classes generated while lowering this
+    // body (complete DexClass definitions, deterministic names).
+    // The caller emits them alongside the owner peer and counts
+    // them; a failed body generates none (never half-emitted).
+    std::vector<DexClass> generatedClasses;
+    int anonClasses = 0;    // anonymous classes in generatedClasses
+    int lambdaClasses = 0;  // lambda/method-ref desugarings
 };
 
 // Lower a single-line leaf statement list (CodeStmt javaStmts) into a
@@ -104,6 +169,63 @@ TjResult lowerSingleLineLeaf(const std::vector<TJStmtPtr>& stmts,
 // the expression is the return value (or a statement when void).
 TjResult lowerSingleCodeExpr(const TJExprPtr& expr,
                              const TjLeafContext& ctx);
+// P7d: lower a Java member body (@code method / constructor /
+// <clinit> initializer sequence / anonymous or nested class
+// method) exactly as written -- no sole-expression return
+// transform. Constructor/clinit semantics ride in the context.
+TjResult lowerJavaBody(const std::vector<TJStmtPtr>& stmts,
+                       const TjLeafContext& ctx);
+
+// P7d nested type generation: a class/interface/enum member
+// declared in @code becomes a real DEX inner class at
+// binaryName (Outer$Inner form). ctx is the enclosing class
+// context (imports, peer models incl. this nested model,
+// nestedTypes incl. siblings); outerInstance is true for a
+// non-static inner class (synthetic this$0 + outer constructor
+// parameter). Member bodies that fail to lower are reported
+// per member in memberFailures (name -> category: detail) and
+// declared native/abstract so the class still loads; the
+// caller counts them, never silently drops them.
+struct TjClassResult {
+    bool ok = false;
+    DexClass cls;
+    std::vector<DexClass> generatedClasses;  // anon/lambda/nested
+    int anonClasses = 0;
+    int lambdaClasses = 0;
+    std::string category;
+    std::string detail;
+    // Per-member accounting for the caller's inventory.
+    int membersTotal = 0;
+    int membersInjected = 0;
+    // Per-kind accounting: field/method/constructor/static-init/
+    // instance-init/nested.
+    std::map<std::string, int> kindTotal;
+    std::map<std::string, int> kindInjected;
+    std::map<std::string, int> memberCategories;
+    std::vector<std::string> memberFailures;
+};
+TjClassResult lowerNestedClass(const TJMemberDecl& decl,
+                               const TjLeafContext& ctx,
+                               const std::string& binaryName,
+                               bool outerInstance);
+// P7d top-level peer member injection: lower a .t class's
+// class-level @code members (fields with initializers, methods,
+// constructors, static/instance initializer blocks, nested
+// types) into DEX fields/methods for the peer class at
+// binaryName. The returned cls is a shell carrying exactly the
+// injected fields/methods (the caller merges them into the peer
+// spec alongside lifecycle/forwarding members); generated
+// inner/anonymous/lambda classes ride in generatedClasses.
+// peerDefaultCtor keeps a public <init>()V running instance
+// initializers for the native creation path even when declared
+// constructors have arguments (registered deviation from Java,
+// where such a class has no ()V constructor).
+TjClassResult lowerClassMembers(
+    const std::vector<TJMemberDecl>& members,
+    const TjLeafContext& ctx, const std::string& binaryName,
+    const std::string& superBinary,
+    const std::vector<std::string>& interfaces,
+    uint32_t accessFlags, bool peerDefaultCtor);
 
 // Java simple/dotted name -> binary name, Java resolution order.
 // Returns "" and sets err on unresolved/conflict; never guesses.
@@ -117,6 +239,7 @@ std::string javaTypeDescriptor(
     const TJTypeRef& type, const std::vector<std::string>& imports,
     const binding::BindingTable& table,
     const std::map<std::string, std::string>& tClassBinary,
-    std::string& err);
+    std::string& err,
+    const std::map<std::string, std::string>& nestedTypes = {});
 
 }  // namespace aster::dex

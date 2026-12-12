@@ -624,6 +624,12 @@ struct TJMemberDecl {
     std::string extendsType;
     std::vector<std::string> implementsTypes;
     std::vector<std::string> enumConstants;
+    // P7d: enum constant constructor arguments and constant-
+    // specific class bodies, parallel to enumConstants (empty
+    // entry = none). Kept so enum generation is faithful or
+    // fails by name, never silently drops arguments.
+    std::vector<std::vector<TJExprPtr>> enumConstantArgs;
+    std::vector<std::vector<TJMemberDecl>> enumConstantBodies;
     std::vector<TJMemberDecl> nestedMembers;
     TNodePos pos;
 };
