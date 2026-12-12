@@ -11061,12 +11061,14 @@ static std::vector<P7Peer> p7DerivePeers(
 // Generated bootstrap glue (.ast) for the peer set. JNI offsets
 // (JNINativeInterface index * 8, NDK jni.h; asserted by
 // tools/check-p4-jni-offsets.py): FindClass 48, IsAssignableFrom
-// 88, ExceptionClear 136, NewGlobalRef 168, DeleteGlobalRef 176,
-// NewObjectA 240, GetObjectClass 248, GetMethodID 264,
-// CallBooleanMethodA 312, CallIntMethodA 408, CallLongMethodA
-// 432, CallVoidMethodA 504, GetFieldID 752, GetBooleanField 768,
-// GetIntField 800, GetLongField 808, SetBooleanField 840,
-// SetIntField 872, SetLongField 880, RegisterNatives 1720,
+// 88, ExceptionOccurred 120, ExceptionClear 136, NewGlobalRef
+// 168, DeleteGlobalRef 176, NewObjectA 240, GetObjectClass 248,
+// GetMethodID 264, CallObjectMethodA 288, CallBooleanMethodA
+// 312, CallIntMethodA 408, CallLongMethodA 432, CallVoidMethodA
+// 504, GetFieldID 752, GetBooleanField 768, GetIntField 800,
+// GetLongField 808, SetBooleanField 840, SetIntField 872,
+// SetLongField 880, GetStringUTFChars 1352,
+// ReleaseStringUTFChars 1360, RegisterNatives 1720,
 // ExceptionCheck 1824.
 static std::string p7PeerBootstrap(const std::vector<P7Peer>& peers) {
     std::string out;
@@ -11090,6 +11092,80 @@ static std::string p7PeerBootstrap(const std::vector<P7Peer>& peers) {
 let g_p7_native: u8[512] = 0;
 let g_p7_ref: u8[512] = 0;
 let g_p7_args: u8[64] = 0;
+let g_p7_exc: u8[256] = 0;
+let g_p7_fail_buf: u8[512] = 0;
+fn p7_copy_str(dst: ptr, pos: i32, src: ptr) : i32 {
+    let i: i32 = 0;
+    while (load_u8(src + i) != 0) {
+        store_u8(dst + pos, load_u8(src + i));
+        pos = pos + 1;
+        i = i + 1;
+    }
+    store_u8(dst + pos, 0);
+    return pos;
+}
+fn p7_exc_pending(env: ptr) : i32 {
+    let f: fn(ptr) : i32 = p4_fn(env, 1824);
+    return f(env);
+}
+// Capture the pending exception's class name into g_p7_exc
+// ("none" if no exception, "unknown" if the name lookup fails)
+// and clear the exception. This must run before p4_check, which
+// clears without recording: that is how the first P7a device
+// run lost its VerifyError and reported only "create FAILED".
+// The throwable is captured first, then cleared, because most
+// JNI calls are illegal with an exception pending.
+fn p7_note_exc(env: ptr) : void {
+    let z: ptr = 0;
+    let pos: i32 = 0;
+    let occurred: fn(ptr) : ptr = p4_fn(env, 120);
+    let exc: ptr = occurred(env);
+    if (exc == z) {
+        pos = p7_copy_str(g_p7_exc, 0, "none");
+        return;
+    }
+    let clear: fn(ptr) : void = p4_fn(env, 136);
+    clear(env);
+    pos = p7_copy_str(g_p7_exc, 0, "unknown");
+    let get_class: fn(ptr, ptr) : ptr = p4_fn(env, 248);
+    let exc_cls: ptr = get_class(env, exc);
+    if (p4_check(env) != 0 || exc_cls == z) { return; }
+    let cls_cls: ptr = p4_find_class(env, "java/lang/Class");
+    if (cls_cls == z) { return; }
+    let get_name: ptr = p4_method(env, cls_cls, "getName",
+                                   "()Ljava/lang/String;");
+    if (get_name == z) { return; }
+    let call_obj: fn(ptr, ptr, ptr, ptr) : ptr = p4_fn(env, 288);
+    let name_obj: ptr = call_obj(env, exc_cls, get_name, g_p7_args);
+    if (p4_check(env) != 0 || name_obj == z) { return; }
+    let get_chars: fn(ptr, ptr, ptr) : ptr = p4_fn(env, 1352);
+    let chars: ptr = get_chars(env, name_obj, z);
+    if (p4_check(env) != 0 || chars == z) { return; }
+    let i: i32 = 0;
+    while (i < 255 && load_u8(chars + i) != 0) {
+        store_u8(g_p7_exc + i, load_u8(chars + i));
+        i = i + 1;
+    }
+    store_u8(g_p7_exc + i, 0);
+    let release: fn(ptr, ptr, ptr) : void = p4_fn(env, 1360);
+    release(env, name_obj, chars);
+    let bad: i32 = p4_check(env);
+}
+// Log one create-step failure with the captured exception class
+// and return null, e.g. "p7 selftest: create <name> FAILED
+// step=new-object exc=java.lang.VerifyError".
+fn p7_create_fail(peer_name: ptr, step: ptr) : ptr {
+    let pos: i32 = 0;
+    pos = p7_copy_str(g_p7_fail_buf, pos, "p7 selftest: create ");
+    pos = p7_copy_str(g_p7_fail_buf, pos, peer_name);
+    pos = p7_copy_str(g_p7_fail_buf, pos, " FAILED step=");
+    pos = p7_copy_str(g_p7_fail_buf, pos, step);
+    pos = p7_copy_str(g_p7_fail_buf, pos, " exc=");
+    pos = p7_copy_str(g_p7_fail_buf, pos, g_p7_exc);
+    p4_show_log(g_p7_fail_buf);
+    let z: ptr = 0;
+    return z;
+}
 fn p7_load_i32(p: ptr) : i32 {
     let v: i64 = i64(load_u8(p)) + i64(load_u8(p + 1)) * 256 +
         i64(load_u8(p + 2)) * 65536 + i64(load_u8(p + 3)) * 16777216;
@@ -11157,19 +11233,31 @@ fn p7_set_handle(env: ptr, self: ptr, handle: i64) : i32 {
     let z: ptr = 0;
     let get_class: fn(ptr, ptr) : ptr = p4_fn(env, 248);
     let cls: ptr = get_class(env, self);
-    if (p4_check(env) != 0 || cls == z) { return 0; }
+    if (cls == z || p7_exc_pending(env) != 0) {
+        p7_note_exc(env);
+        return 0;
+    }
     let get_field: fn(ptr, ptr, ptr, ptr) : ptr = p4_fn(env, 752);
     let fid: ptr = get_field(env, cls, "mNativeHandle", "J");
-    if (p4_check(env) != 0 || fid == z) { return 0; }
+    if (fid == z || p7_exc_pending(env) != 0) {
+        p7_note_exc(env);
+        return 0;
+    }
     let set_long: fn(ptr, ptr, ptr, i64) : void = p4_fn(env, 880);
     set_long(env, self, fid, handle);
-    if (p4_check(env) != 0) { return 0; }
+    if (p7_exc_pending(env) != 0) {
+        p7_note_exc(env);
+        return 0;
+    }
     return 1;
 }
 fn p7_register(env: ptr, cls: ptr, table: ptr, count: i32) : i32 {
     let f: fn(ptr, ptr, ptr, i32) : i32 = p4_fn(env, 1720);
     let r: i32 = f(env, cls, table, count);
-    if (p4_check(env) != 0 || r != 0) { return 0; }
+    if (r != 0 || p7_exc_pending(env) != 0) {
+        p7_note_exc(env);
+        return 0;
+    }
     return 1;
 }
 fn p7_native_set(table: ptr, i: i32, name: ptr, sig: ptr, fn_ptr: ptr) : void {
@@ -11261,16 +11349,30 @@ fn p7_native_set(table: ptr, i: i32, name: ptr, sig: ptr, fn_ptr: ptr) : void {
         out += "let g_p7_class_" + idx + ": ptr = 0;\n";
         out += "let g_p7_table_" + idx + ": u8[" +
                std::to_string(tableEntries * 24) + "] = 0;\n";
+        // Registration and creation log every failure step with
+        // the pending exception's class name (p7_note_exc before
+        // any p4_check clears it).
+        std::string failName = "\"" + p4EscapeAstString(peer.tName) +
+                               "\"";
         out += "fn p7_register_" + idx + "(env: ptr) : i32 {\n"
                "    let z: ptr = 0;\n"
                "    if (g_p7_class_" + idx + " != z) { return 1; }\n"
-               "    let cls: ptr = p4_find_class(env, \"" +
+               "    let find_class: fn(ptr, ptr) : ptr = "
+               "p4_fn(env, 48);\n"
+               "    let cls: ptr = find_class(env, \"" +
                peer.binaryName + "\");\n"
-               "    if (cls == z) { p4_show_log(\"p7 peer " + peer.tName +
-               " class not found\"); return 0; }\n"
+               "    if (cls == z || p7_exc_pending(env) != 0) {\n"
+               "        p7_note_exc(env);\n"
+               "        p4_show_log(\"p7 peer " + peer.tName +
+               " class not found\");\n"
+               "        return 0;\n"
+               "    }\n"
                "    let new_global: fn(ptr, ptr) : ptr = p4_fn(env, 168);\n"
                "    let gcls: ptr = new_global(env, cls);\n"
-               "    if (p4_check(env) != 0 || gcls == z) { return 0; }\n"
+               "    if (gcls == z || p7_exc_pending(env) != 0) {\n"
+               "        p7_note_exc(env);\n"
+               "        return 0;\n"
+               "    }\n"
                "    let t: ptr = g_p7_table_" + idx + ";\n";
         out += "    p7_native_set(t, 0, \"nativeRelease\", \"(J)V\", "
                "ptr(p7_native_release));\n";
@@ -11293,24 +11395,54 @@ fn p7_native_set(table: ptr, i: i32, name: ptr, sig: ptr, fn_ptr: ptr) : void {
                "}\n";
         out += "fn p7_create_" + idx + "(env: ptr) : ptr {\n"
                "    let z: ptr = 0;\n"
-               "    if (p7_register_" + idx + "(env) == 0) { return z; }\n"
+               "    if (p7_register_" + idx + "(env) == 0) {\n"
+               "        return p7_create_fail(" + failName +
+               ", \"register\");\n"
+               "    }\n"
                "    let cls: ptr = g_p7_class_" + idx + ";\n"
-               "    let ctor: ptr = p4_method(env, cls, \"<init>\", "
+               "    let get_method: fn(ptr, ptr, ptr, ptr) : ptr = "
+               "p4_fn(env, 264);\n"
+               "    let ctor: ptr = get_method(env, cls, \"<init>\", "
                "\"()V\");\n"
-               "    if (ctor == z) { return z; }\n"
-               "    let peer: ptr = p4_new_object(env, cls, ctor, "
+               "    if (ctor == z || p7_exc_pending(env) != 0) {\n"
+               "        p7_note_exc(env);\n"
+               "        return p7_create_fail(" + failName +
+               ", \"ctor\");\n"
+               "    }\n"
+               "    let new_object: fn(ptr, ptr, ptr, ptr) : ptr = "
+               "p4_fn(env, 240);\n"
+               "    let peer: ptr = new_object(env, cls, ctor, "
                "g_p7_args);\n"
-               "    if (peer == z) { return z; }\n"
+               "    if (peer == z || p7_exc_pending(env) != 0) {\n"
+               "        p7_note_exc(env);\n"
+               "        return p7_create_fail(" + failName +
+               ", \"new-object\");\n"
+               "    }\n"
                "    let native: ptr = " + peer.newSymbol + "();\n"
-               "    if (native == z) { return z; }\n"
+               "    if (native == z) {\n"
+               "        p7_note_exc(env);\n"
+               "        return p7_create_fail(" + failName +
+               ", \"native-alloc\");\n"
+               "    }\n"
                "    let new_global: fn(ptr, ptr) : ptr = p4_fn(env, 168);\n"
                "    let ref: ptr = new_global(env, peer);\n"
-               "    if (p4_check(env) != 0 || ref == z) { return z; }\n"
+               "    if (ref == z || p7_exc_pending(env) != 0) {\n"
+               "        p7_note_exc(env);\n"
+               "        return p7_create_fail(" + failName +
+               ", \"global-ref\");\n"
+               "    }\n"
                "    let handle: i64 = p7_alloc_slot(native, ref);\n"
-               "    if (handle == 0) { return z; }\n"
+               "    if (handle == 0) {\n"
+               "        let del: fn(ptr, ptr) : void = p4_fn(env, 176);\n"
+               "        del(env, ref);\n"
+               "        p7_note_exc(env);\n"
+               "        return p7_create_fail(" + failName +
+               ", \"slot\");\n"
+               "    }\n"
                "    if (p7_set_handle(env, peer, handle) == 0) {\n"
                "        p7_release_handle(env, handle);\n"
-               "        return z;\n"
+               "        return p7_create_fail(" + failName +
+               ", \"set-handle\");\n"
                "    }\n"
                "    return peer;\n"
                "}\n";
@@ -11338,8 +11470,9 @@ fn p7_native_set(table: ptr, i: i32, name: ptr, sig: ptr, fn_ptr: ptr) : void {
         std::string idx = std::to_string(pi);
         out += "    if (1 == 1) {\n"
                "    let peer: ptr = p7_create_" + idx + "(env);\n"
-               "    if (peer == z) { p4_show_log(\"p7 selftest: create " +
-               peer.tName + " FAILED\"); return -2; }\n"
+               // p7_create already logged the failing step and
+               // exception class (p7_create_fail).
+               "    if (peer == z) { return -2; }\n"
                "    checks = checks + 1;\n"
                "    let cls: ptr = g_p7_class_" + idx + ";\n";
         if (peer.superBinary != "java/lang/Object") {
@@ -11954,6 +12087,7 @@ static int runBuildTApk(int argc,char**argv){
     // below against this table; keep all three in sync.
     //   FindClass       index 6    offset 48
     //   IsAssignableFrom index 11  offset 88
+    //   ExceptionOccurred index 15 offset 120
     //   ExceptionClear  index 17   offset 136
     //   NewGlobalRef    index 21   offset 168
     //   DeleteGlobalRef index 22   offset 176
@@ -11973,6 +12107,8 @@ static int runBuildTApk(int argc,char**argv){
     //   SetIntField     index 109  offset 872
     //   SetLongField    index 110  offset 880
     //   NewStringUTF    index 167  offset 1336
+    //   GetStringUTFChars index 169 offset 1352
+    //   ReleaseStringUTFChars index 170 offset 1360
     //   RegisterNatives index 215  offset 1720
     //   ExceptionCheck  index 228  offset 1824
     // (1320 is GetStringChars, index 165: the fourth-round device

@@ -472,7 +472,8 @@ const OpInfo* opcodeTable() {
     range(0x32, 0x37, k22t, kRefBranch);               // if-eq..if-le
     range(0x38, 0x3d, k21t, kRefBranch);               // if-eqz..if-lez
     range(0x44, 0x51, k23x);                           // aget*/aput*
-    range(0x52, 0x6d, k22c, kRefField);                // iget*/iput*/sget*/sput*
+    range(0x52, 0x5f, k22c, kRefField);                // iget*/iput*
+    range(0x60, 0x6d, k21c, kRefField);                // sget*/sput*
     range(0x6e, 0x72, k35c, kRefMethod);               // invoke-{virtual,super,direct,static,interface}
     range(0x74, 0x78, k3rc, kRefMethod);               // invoke-*/range
     range(0x7b, 0x8f, k12x);                           // neg*/not*/conversions
@@ -936,7 +937,8 @@ void checkCodeItem(Checker& ck, const DexInfo& d, const std::string& name,
     struct Branch { uint32_t from; int64_t target; };
     std::vector<Branch> branches;
     std::vector<std::pair<uint32_t, uint16_t>> payloadRefs;  // addr, ident
-    std::string decodeErr, refErr, regErr, seqErr;
+    std::string decodeErr, refErr, regErr, seqErr, fieldTypeErr;
+    int fieldAccesses = 0;
     int prevOp = -1;
     uint32_t lastRealOp = 0;
     bool haveReal = false;
@@ -1084,6 +1086,47 @@ void checkCodeItem(Checker& ck, const DexInfo& d, const std::string& name,
                 }
             }
         }
+        // Field-access opcode category vs field type, from the
+        // Dalvik instruction reference: each iget/iput/sget/sput
+        // family (0x52/0x59/0x60/0x67 bases) has seven variants
+        // in the same order -- plain (I/F), -wide (J/D), -object
+        // (L...;/[...), -boolean (Z), -byte (B), -char (C),
+        // -short (S). A mismatch (e.g. iput-object 0x5b on a J
+        // field, the P7a peer device failure) is a VerifyError
+        // at class verification, which FindClass/RegisterNatives
+        // do not trigger, so it must be caught here from the
+        // field_id descriptor, not from the emitter's intent.
+        if (op >= 0x52 && op <= 0x6d &&
+            refIdx < d.fieldIds.size()) {
+            fieldAccesses++;
+            static const char* kFamilies[4] = {"iget", "iput",
+                                               "sget", "sput"};
+            static const char* kVariants[7] = {
+                "", "-wide", "-object", "-boolean",
+                "-byte", "-char", "-short"};
+            int variant = (op - 0x52) % 7;
+            const DexInfo::FieldId& fid = d.fieldIds[refIdx];
+            const std::string& desc = fid.descriptor;
+            bool ok = false;
+            switch (variant) {
+                case 0: ok = desc == "I" || desc == "F"; break;
+                case 1: ok = desc == "J" || desc == "D"; break;
+                case 2:
+                    ok = !desc.empty() &&
+                         (desc[0] == 'L' || desc[0] == '[');
+                    break;
+                case 3: ok = desc == "Z"; break;
+                case 4: ok = desc == "B"; break;
+                case 5: ok = desc == "C"; break;
+                case 6: ok = desc == "S"; break;
+            }
+            if (!ok && fieldTypeErr.empty())
+                fieldTypeErr =
+                    std::string(kFamilies[(op - 0x52) / 7]) +
+                    kVariants[variant] + " (" + hex32(op) +
+                    ") on " + desc + " field " + fid.owner + "." +
+                    fid.name + ":" + desc + " at " + num(pc);
+        }
         // Branch / payload targets (boundary check after decode).
         if (info.ref == kRefBranch) {
             int64_t delta = 0;
@@ -1158,6 +1201,11 @@ void checkCodeItem(Checker& ck, const DexInfo& d, const std::string& name,
     ck.check(at + " reference indices", refErr.empty(),
              refErr.empty() ? "string/type/field/method/proto indices in range"
                             : refErr);
+    ck.check(at + " field-access types", fieldTypeErr.empty(),
+             fieldTypeErr.empty()
+                 ? num(uint64_t(fieldAccesses)) +
+                       " iget/iput/sget/sput opcode(s) match field types"
+                 : fieldTypeErr);
     ck.check(at + " registers", regErr.empty(),
              regErr.empty() ? "all register operands < registers_size"
                             : regErr);

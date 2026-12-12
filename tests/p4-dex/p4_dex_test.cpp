@@ -582,6 +582,19 @@ int main() {
             if (m.name == "release" || m.name == "finalize" ||
                 m.name == "<init>")
                 CHECK(!m.code.empty(), "peer lifecycle method has code");
+            if (m.name == "release" || m.name == "finalize") {
+                // mNativeHandle:J is written with iput-wide
+                // (0x5a), never iput-object (0x5b): the latter
+                // VerifyErrors at class verification (P7a device
+                // failure). First code unit low byte is opcode.
+                bool sawIputWide = false, sawIputObject = false;
+                for (uint16_t unit : m.code) {
+                    if ((unit & 0xff) == 0x5a) sawIputWide = true;
+                    if ((unit & 0xff) == 0x5b) sawIputObject = true;
+                }
+                CHECK(sawIputWide && !sawIputObject,
+                      "peer release/finalize iput-wide not iput-object");
+            }
         }
         CHECK(methodNames.count("<init>()V") == 1, "peer ctor");
         CHECK(methodNames.count("release()V") == 1, "peer release");

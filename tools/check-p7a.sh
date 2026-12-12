@@ -20,9 +20,16 @@
 #      the demo build must fail there (--peer-class unknown /
 #      运行Peer自检 has no primitive), and verify --expect-peer
 #      on a peerless APK must FAIL while the new demo PASSes.
+#      With OLD_P7_PEER_ACTIVITY_APK / OLD_P7_PEER_NATIVE_APK set
+#      (the first device packages, whose peer release/finalize
+#      wrote mNativeHandle:J with iput-object 0x5b instead of
+#      iput-wide 0x5a), verify-t-apk must FAIL them by name on
+#      the field-access types check while the new demo PASSes.
 # Env: ASTER (default build/aster; built under flock if missing),
 # ASTER_OLD (optional pre-segment binary), P7_DEMO_OUT (optional
-# directory to copy the demo APKs into for device handoff).
+# directory to copy the demo APKs into for device handoff),
+# OLD_P7_PEER_ACTIVITY_APK / OLD_P7_PEER_NATIVE_APK (optional
+# pre-fix device packages for the old-fail leg).
 set -eu
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 cd "$REPO"
@@ -167,6 +174,11 @@ if [ -x "$DEXDUMP" ]; then
         || fail "dexdump: Handler superclass missing"
     grep -q "release:()V" "$WORK/dexdump.txt" \
         || fail "dexdump: release method missing"
+    grep -q "iput-wide.*mNativeHandle:J" "$WORK/dexdump.txt" \
+        || fail "dexdump: iput-wide mNativeHandle:J missing"
+    if grep -q "iput-object.*mNativeHandle:J" "$WORK/dexdump.txt"; then
+        fail "dexdump: iput-object on mNativeHandle:J (pre-fix opcode)"
+    fi
     pass "dexdump cross-check"
 else
     echo "SKIP: dexdump not present at $DEXDUMP"
@@ -189,6 +201,26 @@ fi
 grep -q "FAIL peer\[$peer1\] shape" "$WORK/peerless-verify.out" \
     || fail "peerless failure is not the peer shape check"
 pass "peerless APK fails --expect-peer (old shape)"
+# Old-fail leg: the first P7a device packages wrote
+# mNativeHandle:J with iput-object (0x5b) instead of iput-wide
+# (0x5a); the field-access types check must FAIL them by name.
+for old_var in OLD_P7_PEER_ACTIVITY_APK OLD_P7_PEER_NATIVE_APK; do
+    eval "old_apk=\${$old_var:-}"
+    if [ -n "$old_apk" ]; then
+        if "$ASTER" verify-t-apk "$old_apk" \
+                >"$WORK/verify-old-peer.out" 2>&1; then
+            fail "old peer APK ($old_var) unexpectedly passes verifier"
+        fi
+        grep -q "FAIL .*field-access types: iput-object (0x0000005b) on J field .*mNativeHandle:J" \
+            "$WORK/verify-old-peer.out" \
+            || { cat "$WORK/verify-old-peer.out" >&2; \
+                 fail "old peer APK ($old_var) field-access failure not named"; }
+        pass "old peer APK ($old_var) fails field-access types (old-fail)"
+    fi
+done
+grep -q "PASS .*field-access types" "$WORK/verify-activity.out" \
+    || fail "new demo field-access types check missing"
+pass "new demo passes field-access types (new-pass)"
 if [ -n "${ASTER_OLD:-}" ]; then
     if "$ASTER_OLD" build-t-apk --carrier activity \
             --package com.example.p7peer --label P7aPeer演示 \

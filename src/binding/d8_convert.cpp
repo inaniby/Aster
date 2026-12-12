@@ -1174,8 +1174,9 @@ void emitInstr(Emitter& em, const Instr& in, const std::vector<Kind>& stack) {
         return;
     }
     if (op >= 0x99 && op <= 0x9e) {  // if<cond>
-        static const uint8_t kOps[] = {0x38, 0x39, 0x3a, 0x3d, 0x3c, 0x3b};
-        // ifeq, ifne, iflt, ifge, ifgt, ifle
+        static const uint8_t kOps[] = {0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d};
+        // ifeq, ifne, iflt, ifge, ifgt, ifle ->
+        // if-eqz, if-nez, if-ltz, if-gez, if-gtz, if-lez
         em.condBranch(kOps[op - 0x99], topReg(1), 0, false, Kind::Int,
                       in.branchTarget, in.pc);
         return;

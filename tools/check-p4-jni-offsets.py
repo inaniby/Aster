@@ -24,6 +24,7 @@ from collections import Counter
 JNI_INDEX = {
     "FindClass": 6,
     "IsAssignableFrom": 11,
+    "ExceptionOccurred": 15,
     "ExceptionClear": 17,
     "NewGlobalRef": 21,
     "DeleteGlobalRef": 22,
@@ -47,17 +48,20 @@ JNI_INDEX = {
     "ReleaseStringChars": 166,
     "NewStringUTF": 167,
     "GetStringUTFChars": 169,
+    "ReleaseStringUTFChars": 170,
     "ExceptionCheck": 228,
 }
 # Functions the bootstrap is expected to call.
 EXPECTED = {
-    "FindClass", "IsAssignableFrom", "ExceptionClear",
+    "FindClass", "IsAssignableFrom", "ExceptionOccurred",
+    "ExceptionClear",
     "NewGlobalRef", "DeleteGlobalRef", "NewObjectA",
     "GetObjectClass", "GetMethodID", "CallObjectMethodA",
     "CallBooleanMethodA", "CallIntMethodA", "CallLongMethodA",
     "CallVoidMethodA", "GetFieldID", "GetBooleanField",
     "GetIntField", "GetLongField", "SetBooleanField",
     "SetIntField", "SetLongField", "NewStringUTF",
+    "GetStringUTFChars", "ReleaseStringUTFChars",
     "RegisterNatives", "ExceptionCheck",
 }
 
