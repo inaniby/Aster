@@ -104,7 +104,7 @@ echo "== program-level lowering (12 files, one program) =="
 head -1 "$WORK/program.out"
 grep -q "resolved-annotation-constants=5" "$WORK/program.out" \
     || fail "annotation constants not resolved cross-file"
-grep -q "code-placeholder-external=27" "$WORK/program.out" \
+grep -q "code-placeholder-external=18" "$WORK/program.out" \
     || fail "code placeholder count changed"
 # Every TD-F-301 note names its source file (program provenance).
 if grep "^note TD-F-301" "$WORK/program.out" | grep -vq "stdlib-t/"; then
@@ -150,7 +150,7 @@ echo "placeholder traps registered: $traps"
 # P6 second segment: __aster_cn_t_array_length and
 # __aster_cn_str_concat are true definitions now, so the 2 former
 # runtime-primitive traps are gone (110 -> 108).
-[ "$traps" -eq 108 ] || fail "trap count $traps != 108 (95 code + 13 unresolved; runtime primitives defined)"
+[ "$traps" -eq 108 ] || fail "trap count $traps != 108 (external total; P7e synthetic leaves keep placeholder symbols in ELF)"
 "$QEMU" "$WORK/batch01-elf" || fail "batch01 ELF run under qemu"
 # shellcheck disable=SC2086
 "$ASTER" build-t --so --placeholder-externals $ALL12 -o "$WORK/batch01.so" \

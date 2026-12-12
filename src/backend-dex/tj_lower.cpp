@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <set>
 
 namespace aster::dex {
@@ -869,6 +870,27 @@ struct Compiler {
                 if (to == "Ljava/lang/Object;") return 3;
                 return 2;
             }
+            // P7e 变体型 splice: a 变体型 parameter rides as
+            // Object in the leaf descriptor, but at the Tiecode
+            // call site it splices the caller's actual type
+            // (数组到文本(数组:变体型) -> Arrays.toString(#数组)
+            // only resolves for an array type; 置入(数据:对象)
+            // -> putExtra(#键名,#数据) only for Serializable).
+            // As a last resort (cost far above every Java
+            // conversion, so existing picks never change) an
+            // Object argument may downcast to the parameter
+            // type; convert() emits the check-cast, so a wrong
+            // runtime type fails loudly instead of corrupting.
+            // Broad targets rank first: Object[] and
+            // Serializable cover the library's splice shapes.
+            if (from == "Ljava/lang/Object;") {
+                if (to == "[Ljava/lang/Object;") return 50;
+                if (to == "Ljava/io/Serializable;") return 51;
+                if (to == "Ljava/lang/CharSequence;") return 52;
+                if (to == "Landroid/os/Parcelable;") return 53;
+                if (!to.empty() && to[0] == '[') return 61;
+                return 60;
+            }
             return -1;
         }
         return -1;
@@ -921,7 +943,16 @@ struct Compiler {
             fail("conversion", "cannot convert " + v.desc + " to " + to +
                                    " (" + what + ")");
         }
-        if (isRefDesc(v.desc) && isRefDesc(to)) return v.reg;
+        if (isRefDesc(v.desc) && isRefDesc(to)) {
+            if (isSubtypeDesc(v.desc, to)) return v.reg;
+            // 变体型 splice downcast (see conversionCost): the
+            // check-cast is what makes the invoke verifier-legal.
+            int dst = alloc(1);
+            moveReg(dst, v.reg, v.desc);
+            unit(static_cast<uint16_t>(0x1f | (dst << 8)));
+            fixup(DexRefFixup::Kind::Type, "", "", to);
+            return dst;
+        }
         if (v.desc == "Z" && to == "I") return v.reg;
         if (isPrimDesc(v.desc) && isRefDesc(to)) {
             std::string boxed = boxedDesc(v.desc);
@@ -2762,6 +2793,44 @@ struct Compiler {
             case TJRefKind::Expr:
                 if (e.refInner) return expr(e.refInner);
                 fail("hash-ref", "#expr<" + e.refText + ">");
+            case TJRefKind::Sys: {
+                // P7e: #sys<line|source|main_pkg|time> expands
+                // at the leaf site (caller-context embedded
+                // methods are inlined earlier by t_lowering, so
+                // their line/source are the call site's).
+                // #sys<time> is the build timestamp in
+                // milliseconds; ASTER_BUILD_TIME_MS pins it for
+                // reproducible builds/tests.
+                if (e.refText == "line") {
+                    Value v = makeValue("I");
+                    constInt(v.reg,
+                             static_cast<int32_t>(ctx.sysLine));
+                    return v;
+                }
+                if (e.refText == "source") {
+                    Value v = makeValue("Ljava/lang/String;");
+                    constString(v.reg, ctx.sysSourceFile);
+                    return v;
+                }
+                if (e.refText == "main_pkg") {
+                    Value v = makeValue("Ljava/lang/String;");
+                    constString(v.reg, ctx.sysPackage);
+                    return v;
+                }
+                if (e.refText == "time") {
+                    int64_t ms = 0;
+                    if (const char* pinned =
+                            std::getenv("ASTER_BUILD_TIME_MS"))
+                        ms = std::atoll(pinned);
+                    else
+                        ms = static_cast<int64_t>(std::time(nullptr)) *
+                             1000;
+                    Value v = makeValue("J");
+                    constWide(v.reg, ms);
+                    return v;
+                }
+                fail("hash-ref", "#sys<" + e.refText + ">");
+            }
             default:
                 fail("hash-ref", "hash reference form in single-line "
                                  "leaf (P7e embedded-code semantics)");
@@ -2899,6 +2968,28 @@ struct Compiler {
             object.desc == "Ljava/lang/Class;" &&
             object.classRef.empty())
             return object;
+        // P7e: #参数.class / 变量.class -- in Tiecode splice
+        // semantics the reference names the parameter's declared
+        // type (安卓窗口.启动服务: new Intent(#this,
+        // #欲启动服务.class) is the service class literal, not a
+        // field read). A 变体型 (Object) parameter has no
+        // declared class to name; those methods are inlined at
+        // the call site by t_lowering and never reach here as
+        // leaves, so Object here is a named failure.
+        if (e.name == "class" && object.classRef.empty() &&
+            e.object &&
+            (e.object->kind == TJExprKind::Ref ||
+             (e.object->kind == TJExprKind::Ident &&
+              locals.count(e.object->name)))) {
+            if (object.desc == "Ljava/lang/Object;" ||
+                object.desc.empty() || !isRefDesc(object.desc))
+                fail("hash-ref",
+                     "#参数.class on a 变体型/Object parameter has "
+                     "no declared class (call-site inline form)");
+            Value v = makeValue("Ljava/lang/Class;");
+            constClass(v.reg, object.desc);
+            return v;
+        }
         if (!object.classRef.empty()) {
             if (e.name == "class") {
                 Value v = makeValue("Ljava/lang/Class;");

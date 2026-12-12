@@ -75,6 +75,7 @@ std::string sha256Hex(const std::vector<uint8_t>& v);
 #include "ir/ir.h"  // P2: Cn* types + g_cn* registry externs (namespace aster)
 #include "parser/t_frontend/t_frontend.h"  // P3: .t frontend (diagnose-t)
 #include "ir/t_lowering.h"  // P3: .t lowering (lower-t / build-t)
+#include "parser/t_frontend/t_code_a.h"
 #include "backend-dex/carrier.h"  // P4: carrier DEX classes
 #include "backend-dex/peer.h"  // P7a: generated DEX peer classes
 #include "backend-dex/tj_lower.h"  // P7b: single-line code leaf degradation
@@ -10299,8 +10300,16 @@ static std::string tExternalClass(const Function& fn){
 // implementation: every trapped symbol is printed by the caller, the
 // symbol names stay greppable in the output, and without the opt-in
 // flag builds stay fail-closed. Other externals are never trapped.
+static bool p7IsEmbeddedExternal(const std::string& name){
+    return name=="__aster_cn_t_submit"||
+           name=="__aster_cn_t_join_thread"||
+           name=="__aster_cn_t_monitor_enter"||
+           name=="__aster_cn_t_monitor_exit"||
+           name=="__aster_cn_t_class_of";
+}
 static std::vector<std::string> trapTPlaceholderExternals(
-        std::vector<Function>& functions){
+        std::vector<Function>& functions,
+        bool keepEmbedded=false){
     std::vector<std::string> trapped;
     for(auto& fn:functions){
         if(!fn.external)continue;
@@ -10313,6 +10322,10 @@ static std::vector<std::string> trapTPlaceholderExternals(
            fn.sourceName=="根布局"||fn.sourceName=="运行平台自检"||
            fn.sourceName=="运行Peer自检"||fn.sourceName=="整数到文本"||
            fn.name=="__aster_cn_t_layout_set_root")continue;
+        // P7e embedded bootstrap primitives are supplied by the
+        // APK bootstrap; trapping them there would silently eat
+        // submit/monitor/class-of semantics.
+        if(keepEmbedded&&p7IsEmbeddedExternal(fn.name))continue;
         if(fn.retType.k==Ty::Struct)continue; // no zero literal; stays external
         fn.external=false; // params/paramTypes already set by lowering
         Stmt ret(Stmt::Return);
@@ -10359,6 +10372,8 @@ struct P7DegradeSummary {
     // access$ accessor calls, by kind (DEX has no nestmates).
     std::map<std::string, int> nestAccess;
     int nestAccessors = 0;  // distinct accessors requested
+    int syntheticDegraded = 0;
+    int syntheticTotal = 0;
 };
 static P7DegradeSummary p7DegradeSummary(
         const aster::TProgram& program,
@@ -10417,7 +10432,13 @@ static int runLowerT(int argc,char**argv){
                  <<"/"<<degrade.memberTotal
                  <<" anon-classes="<<degrade.anonClasses
                  <<" lambda-classes="<<degrade.lambdaClasses
-                 <<"\n";
+                 <<" code-synthetic-degraded="
+                 <<degrade.syntheticDegraded<<"/"
+                 <<degrade.syntheticTotal
+                 <<" embedded-inline="<<result.embeddedInline.size();
+        for(const auto& fc:result.embeddedForms)
+            std::cout<<" embedded-form-"<<fc.first<<"="<<fc.second;
+        std::cout<<"\n";
         if(degrade.available){
             std::cout<<"code-leaf-categories";
             for(const auto& kv:degrade.categories)
@@ -10681,6 +10702,8 @@ struct P7PeerMethod {
     bool isAccessor = false;
     bool isDeclaredTrap = false;  // @code member declared native (P7d)
     bool isEventNoHandler = false;  // 定义事件 with no subscriber
+    bool isEvent = false;  // P7e 定义事件: registry dispatch
+    std::string eventName;
     std::vector<std::string> astParams;   // .ast param types
     std::string astRet = "void";
     std::vector<std::string> paramDescs;  // Java descriptors
@@ -10708,6 +10731,15 @@ struct P7LeafGlue {
     std::string member;
     std::string kind;  // method/property-read/property-write
     unsigned line = 0;
+    // P7e synthetic mixed/event-body leaf: placeholder call sites
+    // are rewritten to the glue with capture arguments; a single
+    // write-back capture returns through the leaf result.
+    bool synthetic = false;
+    std::string placeholderSymbol;
+    std::vector<std::string> captureNames;
+    std::vector<std::string> captureDescs;
+    int writeBackIndex = -1;
+    bool eventBody = false;
 };
 struct P7Peer {
     std::string tName, binaryName, superBinary, newSymbol;
@@ -10723,7 +10755,10 @@ struct P7Peer {
 
 static std::string p7AnnText(const aster::TAnnotation& ann) {
     if (ann.args.empty() || !ann.args[0].value) return "";
-    return ann.args[0].value->literalValue;
+    if (!ann.args[0].value->literalValue.empty())
+        return ann.args[0].value->literalValue;
+    // Type-name argument form (@常量类型(整数)).
+    return ann.args[0].value->name;
 }
 static bool p7HasAnn(const std::vector<aster::TAnnotation>& anns,
                      const std::string& name) {
@@ -10765,6 +10800,15 @@ struct P7Leaf {
     std::string returnDesc = "V";
     std::vector<std::string> imports;
     std::string raw;
+    // P7e synthetic mixed/event-body leaf (see P7LeafGlue).
+    bool synthetic = false;
+    std::string placeholderSymbol;
+    std::vector<std::string> captureNames;
+    std::vector<std::string> captureDescs;
+    int writeBackIndex = -1;
+    bool eventBody = false;
+    std::string dexName;  // synthetic DEX method name override
+    std::string sourceFile;
 };
 // P7d class-level @code member injection result for one .t class:
 // real DEX methods (member method/constructor/<clinit> bodies,
@@ -10819,6 +10863,11 @@ struct P7DegradeResult {
     // (deduplicated at injection) + rewritten site counts.
     std::vector<aster::dex::TjAccessor> accessors;
     std::map<std::string, int> nestAccess;
+    // P7e placeholder symbols replaced by synthetic leaves.
+    std::set<std::string> syntheticDegradedSymbols;
+    int syntheticDegraded = 0;
+    std::set<std::string> embeddedInline;  // owner.member
+    int syntheticTotal = 0;
 };
 
 static std::string p7TypeNameOf(const aster::TTypeRef& type) {
@@ -10971,11 +11020,164 @@ static std::string p7PeerBinary(
            aster::cnMangleSymbolPart(name);
 }
 
+// P7e synthetic-leaf helpers: locate the code statement/expression
+// a lowering record stands for inside its member body (mixed and
+// event bodies nest code under if/loop/try segments, so the
+// search is recursive), and map placeholder return types.
+static bool p7FindCodeStmt(const std::vector<aster::TStmtPtr>& body,
+                           unsigned line, bool wantBlock,
+                           aster::TStmtPtr& found) {
+    for (const auto& stmt : body) {
+        if (!stmt) continue;
+        if ((wantBlock &&
+             stmt->kind == aster::TStmtKind::CodeBlock) ||
+            (!wantBlock &&
+             stmt->kind == aster::TStmtKind::CodeStmt)) {
+            if (stmt->pos.line == line) {
+                found = stmt;
+                return true;
+            }
+        }
+        if (p7FindCodeStmt(stmt->thenStmts, line, wantBlock, found) ||
+            p7FindCodeStmt(stmt->elseStmts, line, wantBlock, found) ||
+            p7FindCodeStmt(stmt->body, line, wantBlock, found))
+            return true;
+        for (const auto& branch : stmt->elseIfs)
+            if (p7FindCodeStmt(branch.stmts, line, wantBlock, found))
+                return true;
+        for (const auto& matchCase : stmt->cases)
+            if (p7FindCodeStmt(matchCase.stmts, line, wantBlock,
+                               found))
+                return true;
+        if (stmt->eventBlock &&
+            p7FindCodeStmt(stmt->eventBlock->body, line, wantBlock,
+                           found))
+            return true;
+    }
+    return false;
+}
+static bool p7FindCodeExprInExpr(const aster::TExprPtr& e,
+                                 unsigned line,
+                                 aster::TExprPtr& found) {
+    if (!e) return false;
+    if (e->kind == aster::TExprKind::Code && e->pos.line == line) {
+        found = e;
+        return true;
+    }
+    if (p7FindCodeExprInExpr(e->object, line, found) ||
+        p7FindCodeExprInExpr(e->rhs, line, found) ||
+        p7FindCodeExprInExpr(e->index, line, found))
+        return true;
+    for (const auto& arg : e->args)
+        if (!arg.isHole &&
+            p7FindCodeExprInExpr(arg.expr, line, found))
+            return true;
+    for (const auto& elem : e->elements)
+        if (p7FindCodeExprInExpr(elem, line, found)) return true;
+    for (const auto& entry : e->tableEntries)
+        if (p7FindCodeExprInExpr(entry.value, line, found))
+            return true;
+    return false;
+}
+static bool p7FindCodeExpr(const std::vector<aster::TStmtPtr>& body,
+                           unsigned line, aster::TExprPtr& found) {
+    for (const auto& stmt : body) {
+        if (!stmt) continue;
+        if (p7FindCodeExprInExpr(stmt->expr, line, found) ||
+            p7FindCodeExprInExpr(stmt->cond, line, found) ||
+            p7FindCodeExprInExpr(stmt->matchValue, line, found))
+            return true;
+        if (stmt->field.hasInit &&
+            p7FindCodeExprInExpr(stmt->field.init, line, found))
+            return true;
+        if (p7FindCodeExpr(stmt->thenStmts, line, found) ||
+            p7FindCodeExpr(stmt->elseStmts, line, found) ||
+            p7FindCodeExpr(stmt->body, line, found))
+            return true;
+        for (const auto& branch : stmt->elseIfs) {
+            if (p7FindCodeExprInExpr(branch.cond, line, found) ||
+                p7FindCodeExpr(branch.stmts, line, found))
+                return true;
+        }
+        for (const auto& matchCase : stmt->cases) {
+            for (const auto& match : matchCase.matches)
+                if (p7FindCodeExprInExpr(match, line, found))
+                    return true;
+            if (p7FindCodeExpr(matchCase.stmts, line, found))
+                return true;
+        }
+        if (stmt->eventBlock &&
+            p7FindCodeExpr(stmt->eventBlock->body, line, found))
+            return true;
+        if (p7FindCodeExprInExpr(stmt->loop.start, line, found) ||
+            p7FindCodeExprInExpr(stmt->loop.end, line, found) ||
+            p7FindCodeExprInExpr(stmt->loop.step, line, found) ||
+            p7FindCodeExprInExpr(stmt->loop.iterable, line, found) ||
+            p7FindCodeExprInExpr(stmt->loop.cond, line, found))
+            return true;
+    }
+    return false;
+}
+static std::string p7DescOfTy(Ty ty) {
+    switch (ty.k) {
+    case Ty::Void: return "V";
+    case Ty::Bool: return "Z";
+    case Ty::I8: return "B";
+    case Ty::I16: return "S";
+    case Ty::U16: return "C";
+    case Ty::I32: case Ty::U32: return "I";
+    case Ty::I64: case Ty::U64: return "J";
+    case Ty::F32: return "F";
+    case Ty::F64: return "D";
+    default:
+        return ty.isString ? "Ljava/lang/String;"
+                          : "Ljava/lang/Object;";
+    }
+}
+static bool p7JavaReturnsOne(const aster::TJStmtPtr& stmt) {
+    if (!stmt) return false;
+    if (stmt->kind == aster::TJStmtKind::Return) return true;
+    // Returns inside a nested anonymous/lambda/member body do not
+    // return from the leaf; TJ member fragments are not walked.
+    if (stmt->kind == aster::TJStmtKind::Member) return false;
+    if (p7JavaReturnsOne(stmt->thenBranch) ||
+        p7JavaReturnsOne(stmt->elseBranch) ||
+        p7JavaReturnsOne(stmt->body) ||
+        p7JavaReturnsOne(stmt->tryBody) ||
+        p7JavaReturnsOne(stmt->finallyBody))
+        return true;
+    for (const auto& branch : stmt->elseIfs)
+        if (p7JavaReturnsOne(branch.second)) return true;
+    for (const auto& catchClause : stmt->catches)
+        if (p7JavaReturnsOne(catchClause.body)) return true;
+    for (const auto& switchCase : stmt->switchCases)
+        for (const auto& inner : switchCase.stmts)
+            if (p7JavaReturnsOne(inner)) return true;
+    return false;
+}
+static bool p7JavaReturns(
+        const std::vector<aster::TJStmtPtr>& stmts) {
+    for (const auto& stmt : stmts) {
+        if (!stmt) continue;
+        if (p7JavaReturnsOne(stmt)) return true;
+        if (p7JavaReturns(stmt->stmts)) return true;
+    }
+    return false;
+}
+
 static P7DegradeResult p7DegradeLeaves(
         const aster::TProgram& program,
         const aster::binding::BindingTable& table,
-        const std::string& packageName) {
+        const std::string& packageName,
+        const aster::TLoweringResult* lowering = nullptr) {
     P7DegradeResult out;
+    if (lowering)
+        for (const std::string& key : lowering->embeddedInline) {
+            size_t at = key.rfind('@');
+            out.embeddedInline.insert(
+                at == std::string::npos ? key
+                                        : key.substr(0, at));
+        }
     std::string packageBinary = packageName;
     for (auto& c : packageBinary) if (c == '.') c = '/';
     if (packageBinary.empty()) packageBinary = "aster/t";
@@ -11608,6 +11810,8 @@ static P7DegradeResult p7DegradeLeaves(
             ctx.tFieldStatic = fields.second;
             ctx.anonSeed = ownerBinary + "$members";
             ctx.nestRoot = ownerBinary;
+            ctx.sysSourceFile = cls.sourceFile;
+            ctx.sysPackage = packageName;
             for (const auto& kv : out.holderBinary)
                 ctx.holderByTarget[out.tClassBinary[kv.first]] =
                     kv.second;
@@ -11733,13 +11937,15 @@ static P7DegradeResult p7DegradeLeaves(
             if (member.kind == aster::TMemberKind::Field) {
                 if (member.field.hasInit && member.field.init &&
                     member.field.init->kind ==
-                        aster::TExprKind::Code) {
+                        aster::TExprKind::Code &&
+                    !lowering) {
                     out.categories["class-level"]++;
                     out.singleLineTotal++;
                 }
                 continue;
             }
             if (member.kind == aster::TMemberKind::EventBlock) {
+                if (lowering) continue;  // synthetic records count
                 int n = countCodeStmts(member.eventBlock.body);
                 if (n > 0) {
                     out.categories["event-body"] += n;
@@ -11755,6 +11961,14 @@ static P7DegradeResult p7DegradeLeaves(
             if (member.kind == aster::TMemberKind::Method) {
                 const auto& method = member.method;
                 if (method.isOperator) continue;
+                if (lowering) {
+                    std::string key = cls.name + "." + method.name +
+                        "@" + std::to_string(method.pos.line);
+                    bool inlineOnly = false;
+                    for (const auto& k : lowering->embeddedInline)
+                        if (k == key) inlineOnly = true;
+                    if (inlineOnly) continue;
+                }
                 bool isStatic = p7HasAnn(method.annotations, "静态");
                 std::vector<std::string> imports = classImports;
                 for (const auto& imp : p7ImportsOf(method.annotations))
@@ -11797,13 +12011,15 @@ static P7DegradeResult p7DegradeLeaves(
                 int nb = countCodeBlocks(method.body);
                 if (n == 0 && nb == 0) continue;
                 if (method.body.size() != 1 || n + nb != 1) {
-                    if (n > 0) {
-                        out.categories["mixed-body"] += n;
-                        out.singleLineTotal += n;
-                    }
-                    if (nb > 0) {
-                        out.blockCategories["mixed-body"] += nb;
-                        out.blockTotal += nb;
+                    if (!lowering) {
+                        if (n > 0) {
+                            out.categories["mixed-body"] += n;
+                            out.singleLineTotal += n;
+                        }
+                        if (nb > 0) {
+                            out.blockCategories["mixed-body"] += nb;
+                            out.blockTotal += nb;
+                        }
                     }
                     continue;
                 }
@@ -11850,13 +12066,15 @@ static P7DegradeResult p7DegradeLeaves(
                 int nb = countCodeBlocks(prop.body);
                 if (n == 0 && nb == 0) continue;
                 if (prop.body.size() != 1 || n + nb != 1) {
-                    if (n > 0) {
-                        out.categories["mixed-body"] += n;
-                        out.singleLineTotal += n;
-                    }
-                    if (nb > 0) {
-                        out.blockCategories["mixed-body"] += nb;
-                        out.blockTotal += nb;
+                    if (!lowering) {
+                        if (n > 0) {
+                            out.categories["mixed-body"] += n;
+                            out.singleLineTotal += n;
+                        }
+                        if (nb > 0) {
+                            out.blockCategories["mixed-body"] += nb;
+                            out.blockTotal += nb;
+                        }
                     }
                     continue;
                 }
@@ -11910,6 +12128,259 @@ static P7DegradeResult p7DegradeLeaves(
             }
         }
     }
+    // P7e synthetic leaves from lowering records: every code
+    // placeholder that is not a whole-body leaf (mixed-body,
+    // event-body, nested code, code-expr, operator bodies,
+    // class-level code) becomes a synthetic DEX method on the
+    // owner peer with captures as parameters.
+    if (lowering) {
+        std::set<std::tuple<std::string, std::string, unsigned,
+                            std::string>>
+            wholeBody;
+        for (const auto& leaf : out.leaves)
+            wholeBody.insert(
+                {leaf.owner, leaf.member, leaf.line,
+                 leaf.singleCode
+                     ? "single-code"
+                     : (leaf.isBlock ? "code-block"
+                                     : "single-line")});
+        std::set<std::string> inlineKeys(
+            lowering->embeddedInline.begin(),
+            lowering->embeddedInline.end());
+        (void)inlineKeys;
+        for (const auto& record : lowering->codeLeaves) {
+            if (record.kind == "code-member") continue;
+            std::string owner = record.owner;
+            size_t lt = owner.find('<');
+            if (lt != std::string::npos)
+                owner = owner.substr(0, lt);
+            if (wholeBody.count(
+                    {owner, record.member, record.line,
+                     record.kind}))
+                continue;
+            bool isBlock = record.kind == "code-block";
+            auto countTotal = [&] {
+                if (isBlock) out.blockTotal++;
+                else out.singleLineTotal++;
+                out.syntheticTotal++;
+            };
+            auto failCategory = [&](const std::string& category) {
+                countTotal();
+                if (isBlock) out.blockCategories[category]++;
+                else out.categories[category]++;
+                if (std::getenv("ASTER_P7_DEBUG"))
+                    std::cerr << "p7 synthetic fail " << owner
+                              << "." << record.member << ":"
+                              << record.line << " [" << category
+                              << "] " << record.symbol << "\n";
+            };
+            auto clsIt = byName.find(owner);
+            if (clsIt == byName.end()) {
+                failCategory("synthetic-owner");
+                continue;
+            }
+            const aster::TClassDecl& cls = *clsIt->second;
+            // Locate the enclosing member body.
+            const std::vector<aster::TStmtPtr>* body = nullptr;
+            bool isStatic = false;
+            std::string returnTypeName;
+            std::vector<std::string> imports =
+                p7ImportsOf(cls.annotations);
+            if (record.member.rfind("事件 ", 0) == 0) {
+                std::string eventName = record.member.substr(7);
+                for (const auto& member : cls.members) {
+                    if (member.kind !=
+                            aster::TMemberKind::EventBlock ||
+                        member.eventBlock.eventName != eventName)
+                        continue;
+                    body = &member.eventBlock.body;
+                    if (member.eventBlock.hasReturnType)
+                        returnTypeName = p7TypeNameOf(
+                            member.eventBlock.returnType);
+                    break;
+                }
+            } else {
+                for (const auto& member : cls.members) {
+                    if (member.kind ==
+                            aster::TMemberKind::Method &&
+                        member.method.name == record.member) {
+                        body = &member.method.body;
+                        isStatic = p7HasAnn(
+                            member.method.annotations, "静态");
+                        for (const auto& imp : p7ImportsOf(
+                                 member.method.annotations))
+                            imports.push_back(imp);
+                        if (member.method.hasReturnType)
+                            returnTypeName = p7TypeNameOf(
+                                member.method.returnType);
+                        break;
+                    }
+                    if (member.kind ==
+                            aster::TMemberKind::Property &&
+                        member.property.name == record.member) {
+                        body = &member.property.body;
+                        if (member.property.kind ==
+                                aster::TPropertyKind::Read &&
+                            member.property.hasReturnType)
+                            returnTypeName = p7TypeNameOf(
+                                member.property.returnType);
+                        break;
+                    }
+                    if (member.kind == aster::TMemberKind::Field &&
+                        member.field.name == record.member) {
+                        isStatic = p7HasAnn(
+                            member.field.annotations, "静态");
+                        break;
+                    }
+                }
+            }
+            P7Leaf leaf;
+            leaf.owner = owner;
+            leaf.member = record.member;
+            leaf.kind = "synthetic";
+            leaf.line = record.line;
+            leaf.isStatic = isStatic;
+            leaf.isBlock = isBlock;
+            leaf.synthetic = true;
+            leaf.placeholderSymbol = record.symbol;
+            leaf.eventBody = record.eventBody;
+            leaf.imports = imports;
+            leaf.sourceFile = cls.sourceFile;
+            std::string suffix = record.symbol;
+            size_t us = suffix.rfind('_');
+            leaf.dexName = "p7syn" +
+                           (us == std::string::npos
+                                ? suffix
+                                : suffix.substr(us + 1));
+            bool javaReturns = false;
+            if (record.kind == "code-expr") {
+                aster::TExprPtr found;
+                bool located = false;
+                if (body)
+                    located =
+                        p7FindCodeExpr(*body, record.line, found);
+                if (!located) {
+                    // Field initializer code expression.
+                    for (const auto& member : cls.members) {
+                        if (member.kind !=
+                                aster::TMemberKind::Field ||
+                            !member.field.hasInit)
+                            continue;
+                        if (p7FindCodeExprInExpr(
+                                member.field.init, record.line,
+                                found)) {
+                            located = true;
+                            leaf.member = member.field.name;
+                            isStatic = p7HasAnn(
+                                member.field.annotations,
+                                "静态");
+                            leaf.isStatic = isStatic;
+                            break;
+                        }
+                    }
+                }
+                if (!located || !found || !found->javaExpr) {
+                    failCategory("synthetic-not-found");
+                    continue;
+                }
+                leaf.singleCode = true;
+                leaf.singleExpr = found->javaExpr;
+                leaf.raw = found->javaRawText;
+                javaReturns = true;  // value position
+            } else {
+                aster::TStmtPtr found;
+                bool located = body &&
+                    p7FindCodeStmt(*body, record.line, isBlock,
+                                   found);
+                if (!record.javaText.empty() &&
+                    (!located ||
+                     found->javaRawText != record.javaText)) {
+                    // Split-fragment synthetic text: parse it
+                    // directly (scheme A), independent of the
+                    // source statement at the same line.
+                    try {
+                        auto tokens =
+                            aster::tfrontend::lexTSource(
+                                record.javaText, "<p7e-fragment>");
+                        while (!tokens.empty() &&
+                               tokens.back().kind ==
+                                   aster::tfrontend::TTokenKind::Eof)
+                            tokens.pop_back();
+                        aster::TNodePos range;
+                        range.line = record.line;
+                        leaf.stmts =
+                            aster::tfrontend::parseCodeBlock(
+                                tokens, record.javaText, range);
+                        leaf.raw = record.javaText;
+                        javaReturns = p7JavaReturns(leaf.stmts);
+                    } catch (...) {
+                        failCategory("synthetic-not-found");
+                        continue;
+                    }
+                } else if (!located) {
+                    failCategory("synthetic-not-found");
+                    continue;
+                } else {
+                    leaf.stmts = found->javaStmts;
+                    leaf.raw = found->javaRawText;
+                    javaReturns = p7JavaReturns(leaf.stmts);
+                }
+            }
+            int writeBacks = 0;
+            bool signatureOk = true;
+            for (const auto& capture : record.captures) {
+                std::string desc = p7TTypeDesc(
+                    capture.typeName, out.tClassBinary,
+                    out.valueTypes);
+                if (desc.empty() || desc == "V") {
+                    signatureOk = false;
+                    break;
+                }
+                if (capture.writeBack) {
+                    leaf.writeBackIndex =
+                        static_cast<int>(leaf.params.size());
+                    writeBacks++;
+                }
+                leaf.params.push_back({capture.name, desc});
+                leaf.captureNames.push_back(capture.name);
+                leaf.captureDescs.push_back(desc);
+            }
+            if (!signatureOk) {
+                failCategory("signature");
+                continue;
+            }
+            if (writeBacks > 1 ||
+                (writeBacks == 1 &&
+                 (record.kind == "code-expr" ||
+                  p7JavaReturns(leaf.stmts)))) {
+                failCategory("write-back-multi");
+                continue;
+            }
+            if (writeBacks == 1) {
+                leaf.returnDesc =
+                    leaf.captureDescs[leaf.writeBackIndex];
+            } else if (javaReturns) {
+                // Placeholder external return type is the
+                // authoritative native-side expectation.
+                std::string desc;
+                for (const auto& fn : lowering->functions)
+                    if (fn.name == record.symbol) {
+                        desc = p7DescOfTy(fn.retType);
+                        break;
+                    }
+                if (desc.empty() && !returnTypeName.empty())
+                    desc = p7TTypeDesc(returnTypeName,
+                                       out.tClassBinary,
+                                       out.valueTypes);
+                if (desc.empty()) desc = "Ljava/lang/Object;";
+                leaf.returnDesc = desc;
+            } else {
+                leaf.returnDesc = "V";
+            }
+            countTotal();
+            out.leaves.push_back(leaf);
+        }
+    }
     // Pass 4: attempt degradation.
     for (const P7Leaf& leaf : out.leaves) {
         aster::dex::TjLeafContext ctx;
@@ -11922,7 +12393,12 @@ static P7DegradeResult p7DegradeLeaves(
         auto rit = out.receiverDesc.find(leaf.owner);
         if (rit != out.receiverDesc.end()) ctx.receiverDesc = rit->second;
         ctx.imports = leaf.imports;
-        ctx.methodName = leaf.member;
+        ctx.methodName = leaf.synthetic ? leaf.dexName : leaf.member;
+        ctx.sysSourceFile = leaf.sourceFile.empty()
+                                ? byName[leaf.owner]->sourceFile
+                                : leaf.sourceFile;
+        ctx.sysLine = leaf.line;
+        ctx.sysPackage = packageName;
         ctx.isStatic = leaf.isStatic;
         ctx.params = leaf.params;
         ctx.returnDesc = leaf.returnDesc;
@@ -11949,13 +12425,30 @@ static P7DegradeResult p7DegradeLeaves(
         for (const auto& kv : out.holderBinary)
             ctx.holderByTarget[out.tClassBinary[kv.first]] =
                 kv.second;
+        std::vector<aster::TJStmtPtr> leafStmts = leaf.stmts;
+        if (leaf.synthetic && leaf.writeBackIndex >= 0) {
+            auto ret = std::make_shared<aster::TJStmt>();
+            ret->kind = aster::TJStmtKind::Return;
+            auto ref = std::make_shared<aster::TJExpr>();
+            ref->kind = aster::TJExprKind::Ref;
+            ref->refKind = aster::TJRefKind::Name;
+            ref->refText =
+                leaf.captureNames[leaf.writeBackIndex];
+            ret->expr = ref;
+            leafStmts.push_back(ret);
+        }
         aster::dex::TjResult result =
             leaf.singleCode
                 ? aster::dex::lowerSingleCodeExpr(leaf.singleExpr, ctx)
-                : aster::dex::lowerSingleLineLeaf(leaf.stmts, ctx);
+                : aster::dex::lowerSingleLineLeaf(leafStmts, ctx);
         if (result.ok) {
             if (leaf.isBlock) out.degradedBlock++;
             else out.degraded++;
+            if (leaf.synthetic) {
+                out.syntheticDegraded++;
+                out.syntheticDegradedSymbols.insert(
+                    leaf.placeholderSymbol);
+            }
             P7MemberResult& ownerResult =
                 out.memberResults[leaf.owner];
             for (const auto& generated : result.generatedClasses)
@@ -12019,8 +12512,8 @@ static P7DegradeSummary p7DegradeSummary(
     } catch (const std::exception&) {
         return summary;  // available=false
     }
-    P7DegradeResult degraded =
-        p7DegradeLeaves(program, table, program.packageName);
+    P7DegradeResult degraded = p7DegradeLeaves(
+        program, table, program.packageName, &result);
     summary.available = true;
     summary.degradedLeaves = degraded.degraded;
     summary.totalLeaves = degraded.singleLineTotal;
@@ -12035,6 +12528,8 @@ static P7DegradeSummary p7DegradeSummary(
     summary.memberKindInjected = degraded.memberKindInjected;
     summary.anonClasses = degraded.anonClasses;
     summary.lambdaClasses = degraded.lambdaClasses;
+    summary.syntheticDegraded = degraded.syntheticDegraded;
+    summary.syntheticTotal = degraded.syntheticTotal;
     summary.nestAccess = degraded.nestAccess;
     {
         std::set<std::tuple<std::string, std::string, std::string>>
@@ -12085,11 +12580,12 @@ static P7DegradeSummary p7DegradeSummary(
         std::string owner = record.owner;
         size_t lt = owner.find('<');
         if (lt != std::string::npos) owner = owner.substr(0, lt);
-        if (record.kind == "code-member"
-                ? memberKeys.count({owner, record.member,
-                                    record.line}) > 0
-                : keys.count({owner, record.member,
-                              record.line}) > 0)
+        if (degraded.syntheticDegradedSymbols.count(record.symbol) ||
+            (record.kind == "code-member"
+                 ? memberKeys.count({owner, record.member,
+                                     record.line}) > 0
+                 : keys.count({owner, record.member,
+                               record.line}) > 0))
             summary.degradedSymbols++;
     }
     return summary;
@@ -12126,6 +12622,110 @@ static Ty p7TyOfDesc(const std::string& desc) {
     if (desc == "I" || desc == "B" || desc == "S" || desc == "C")
         return Ty::I32;
     return Ty::Ptr;
+}
+
+// P7e synthetic-leaf call-site rewrite: placeholder external
+// calls inside native bodies become glue calls with capture
+// arguments (and a single write-back capture assigned from the
+// glue result). Whole-body leaves rewrite the method body
+// instead (below); synthetic leaves rewrite the exact call.
+static E p7GlueCall(const P7LeafGlue& glue, const Function& fn) {
+    E call(new Expr(Expr::Call));
+    call->name = glue.glueFn;
+    call->sourceName = glue.member;
+    if (glue.hasSelf) {
+        std::string selfName;
+        for (const auto& param : fn.params)
+            if (param == "__aster_cn_this" ||
+                param == "__aster_cn_event_target" ||
+                param == "__aster_cn_vtable_object")
+                selfName = param;
+        E self;
+        if (!selfName.empty()) {
+            self = E(new Expr(Expr::Var));
+            self->name = selfName;
+        } else {
+            self = E(new Expr(Expr::Num, 0));
+        }
+        E cast(new Expr(Expr::Cast));
+        cast->ty = Ty::Ptr;
+        cast->a = std::move(self);
+        call->args.push_back(std::move(cast));
+    }
+    for (size_t i = 0; i < glue.captureNames.size(); ++i) {
+        E arg(new Expr(Expr::Var));
+        arg->name = glue.captureNames[i];
+        Ty want = p7TyOfDesc(glue.captureDescs[i]);
+        if (want == Ty::Bool) {
+            // bool->bool cast is rejected; go through i32.
+            E inner(new Expr(Expr::Cast));
+            inner->ty = Ty::I32;
+            inner->a = std::move(arg);
+            arg = std::move(inner);
+        }
+        E cast(new Expr(Expr::Cast));
+        cast->ty = want;
+        cast->a = std::move(arg);
+        call->args.push_back(std::move(cast));
+    }
+    return call;
+}
+static bool p7IsPlaceholderCall(const E& e,
+                                const P7LeafGlue& glue) {
+    return e && e->k == Expr::Call &&
+           e->name == glue.placeholderSymbol;
+}
+static int p7RewriteExpr(E& e, const P7LeafGlue& glue,
+                         const Function& fn) {
+    if (!e) return 0;
+    if (p7IsPlaceholderCall(e, glue)) {
+        e = p7GlueCall(glue, fn);
+        if (glue.retDesc == "Ljava/lang/String;") {
+            E cast(new Expr(Expr::Cast));
+            cast->ty = Ty::string();
+            cast->a = std::move(e);
+            e = std::move(cast);
+        }
+        return 1;
+    }
+    int n = 0;
+    n += p7RewriteExpr(e->a, glue, fn);
+    n += p7RewriteExpr(e->b, glue, fn);
+    for (auto& arg : e->args) n += p7RewriteExpr(arg, glue, fn);
+    return n;
+}
+static int p7RewriteStmt(Stmt& stmt, const P7LeafGlue& glue,
+                         const Function& fn) {
+    int n = 0;
+    if (stmt.k == Stmt::Expr && glue.writeBackIndex >= 0 &&
+        p7IsPlaceholderCall(stmt.expr, glue)) {
+        stmt.k = Stmt::Assign;
+        stmt.name = glue.captureNames[glue.writeBackIndex];
+        E call = p7GlueCall(glue, fn);
+        E cast(new Expr(Expr::Cast));
+        cast->ty = glue.captureDescs[glue.writeBackIndex] ==
+                           "Ljava/lang/String;"
+                       ? Ty::string()
+                       : p7TyOfDesc(
+                             glue.captureDescs[glue.writeBackIndex]);
+        cast->a = std::move(call);
+        stmt.expr = std::move(cast);
+        return 1;
+    }
+    n += p7RewriteExpr(stmt.expr, glue, fn);
+    n += p7RewriteExpr(stmt.idx, glue, fn);
+    for (auto& inner : stmt.thenBody)
+        n += p7RewriteStmt(inner, glue, fn);
+    for (auto& inner : stmt.elseBody)
+        n += p7RewriteStmt(inner, glue, fn);
+    for (auto& inner : stmt.forInit)
+        n += p7RewriteStmt(inner, glue, fn);
+    for (auto& inner : stmt.forStep)
+        n += p7RewriteStmt(inner, glue, fn);
+    for (auto& body : stmt.caseBodies)
+        for (auto& inner : body)
+            n += p7RewriteStmt(inner, glue, fn);
+    return n;
 }
 
 static std::vector<P7Peer> p7DerivePeers(
@@ -12249,6 +12849,12 @@ static std::vector<P7Peer> p7DerivePeers(
             glue.member = leaf.member;
             glue.kind = leaf.kind;
             glue.line = leaf.line;
+            glue.synthetic = leaf.synthetic;
+            glue.placeholderSymbol = leaf.placeholderSymbol;
+            glue.captureNames = leaf.captureNames;
+            glue.captureDescs = leaf.captureDescs;
+            glue.writeBackIndex = leaf.writeBackIndex;
+            glue.eventBody = leaf.eventBody;
             peer.leafGlues.push_back(glue);
         }
         // P7d injected @code member methods/constructors/clinit:
@@ -12624,6 +13230,9 @@ static std::vector<P7Peer> p7DerivePeers(
                         continue;
                     }
                     if (isLeafBody) {
+                        if (degrade.embeddedInline.count(
+                                tName + "." + name))
+                            continue;  // inlined at call sites
                         std::cerr
                             << "aster build-t-apk: note: peer " << tName
                             << " method " << name
@@ -12699,22 +13308,14 @@ static std::vector<P7Peer> p7DerivePeers(
                     for (const std::string& pd : paramDescs)
                         pm.astParams.push_back(p7AstTypeOfDesc(pd));
                     pm.astRet = p7AstTypeOfDesc(retDesc);
-                    // Handler defined for this class wins; else
-                    // any subscriber handler of the same event
-                    // name (derived-class 事件 block). No
-                    // subscriber: native no-op.
-                    for (const auto& handler : result.eventHandlers)
-                        if (handler.name == event.name &&
-                            handler.ownerClass == tName)
-                            pm.symbol = handler.symbol;
-                    if (pm.symbol.empty())
-                        for (const auto& handler :
-                             result.eventHandlers)
-                            if (handler.name == event.name) {
-                                pm.symbol = handler.symbol;
-                                break;
-                            }
-                    pm.isEventNoHandler = pm.symbol.empty();
+                    // P7e: dispatch through the by-name event
+                    // registry (订阅事件 registration), keyed
+                    // by (event name, defining object). No
+                    // registered handler: native no-op at
+                    // dispatch time, never a static binding.
+                    pm.isEvent = true;
+                    pm.eventName = event.name;
+                    pm.isEventNoHandler = false;
                     pm.glueFn = "p7_peer_" +
                                 std::to_string(peers.size()) +
                                 "_ev_" +
@@ -12954,6 +13555,44 @@ static std::vector<P7Peer> p7DerivePeers(
     // declare the glue functions external for the bootstrap TU.
     for (const P7Peer& peer : peers) {
         for (const P7LeafGlue& glue : peer.leafGlues) {
+            if (glue.synthetic) {
+                int rewritten = 0;
+                for (auto& fn : result.functions) {
+                    if (fn.external) continue;
+                    for (auto& stmt : fn.body)
+                        rewritten += p7RewriteStmt(stmt, glue, fn);
+                }
+                if (rewritten == 0)
+                    std::cerr
+                        << "aster build-t-apk: note: synthetic "
+                           "leaf glue for "
+                        << glue.owner << "." << glue.member
+                        << " found no placeholder call site\n";
+                Function ext;
+                ext.name = glue.glueFn;
+                ext.external = true;
+                ext.retType = p7TyOfDesc(glue.retDesc);
+                ext.returnPtr = ext.retType.k == Ty::Ptr;
+                ext.returnBool = ext.retType == Ty::Bool;
+                auto addExtParam = [&](const std::string& name,
+                                       Ty ty) {
+                    ext.params.push_back(name);
+                    ext.paramTypes.push_back(ty);
+                    ext.paramPtr.push_back(ty.k == Ty::Ptr);
+                    ext.paramBool.push_back(ty == Ty::Bool);
+                    ext.paramDims.emplace_back();
+                    ext.paramFuncSig.emplace_back();
+                    ext.paramIsFunc.push_back(false);
+                    ext.paramReturnFuncSig.emplace_back();
+                    ext.paramReturnIsFunc.push_back(false);
+                };
+                if (glue.hasSelf) addExtParam("self", Ty::Ptr);
+                for (size_t i = 0; i < glue.paramDescs.size(); i++)
+                    addExtParam("a" + std::to_string(i),
+                                p7TyOfDesc(glue.paramDescs[i]));
+                result.functions.push_back(std::move(ext));
+                continue;
+            }
             std::string symbol = "__aster_cn_method_" +
                                  aster::cnMangleSymbolPart(glue.owner);
             if (glue.kind == "property-read") symbol += "_get_";
@@ -13070,6 +13709,10 @@ static std::vector<P7Peer> p7DerivePeers(
             for (const P7LeafGlue& glue : peer.leafGlues)
                 keys.insert({glue.owner, glue.member, glue.line});
         std::set<std::string> degradedSymbols;
+        for (const P7Peer& peer : peers)
+            for (const P7LeafGlue& glue : peer.leafGlues)
+                if (glue.synthetic)
+                    degradedSymbols.insert(glue.placeholderSymbol);
         for (const auto& record : result.codeLeaves) {
             if (record.kind != "single-line" &&
                 record.kind != "single-code" &&
@@ -13114,7 +13757,466 @@ static std::vector<P7Peer> p7DerivePeers(
 // ExceptionCheck 1824, CallFloatMethodA 456,
 // CallDoubleMethodA 480. (Indices verified against NDK jni.h
 // JNINativeInterface order, reserved slots included.)
-static std::string p7PeerBootstrap(const std::vector<P7Peer>& peers) {
+
+// P7e embedded bootstrap primitives (.ast), generated with the
+// holder binaries and .t-class -> binary map of this program.
+static std::string p7EmbeddedBootstrap(
+        const P7DegradeResult& degrade,
+        const std::string& packageBinary) {
+    std::string out = R"AST(
+// P7e embedded bootstrap primitives: Runnable submit, thread
+// join, monitor enter/exit, class-of. JNI offsets (index*8,
+// NDK jni.h, asserted by check-p4-jni-offsets.py): FindClass 48,
+// ExceptionOccurred 120, ExceptionClear 136, NewGlobalRef 168,
+// DeleteGlobalRef 176, NewObjectA 240, GetObjectClass 248,
+// GetMethodID 264, CallObjectMethodA 288, CallBooleanMethodA
+// 312, CallVoidMethodA 504, GetFieldID 752, GetLongField 776,
+// GetStaticMethodID 904, CallStaticObjectMethodA 928,
+// CallStaticVoidMethodA 1144, GetStaticFieldID 1152,
+// GetStaticObjectField 1160, MonitorEnter 1736, MonitorExit
+// 1744, RegisterNatives 1720, ExceptionCheck 1824.
+// JavaVM AttachCurrentThread is JNIInvokeInterface index 4,
+// offset 32.
+let g_p7_runnable_class: ptr = 0;
+let g_p7_runnable_table: u8[24] = 0;
+let g_p7_env_out: u8[8] = 0;
+let g_p7_name_buf: u8[512] = 0;
+fn p7_str_eq(a: ptr, b: ptr) : i32 {
+    let z: ptr = 0;
+    if (a == z || b == z) { return 0; }
+    let i: i32 = 0;
+    while (load_u8(a + i) != 0 && load_u8(b + i) != 0) {
+        if (load_u8(a + i) != load_u8(b + i)) { return 0; }
+        i = i + 1;
+    }
+    if (load_u8(a + i) == load_u8(b + i)) { return 1; }
+    return 0;
+}
+fn p7_env_current() : ptr {
+    let z: ptr = 0;
+    if (g_p4_vm == z) { return g_p4_env; }
+    let table: ptr = load_ptr(g_p4_vm);
+    let attach: fn(ptr, ptr, ptr) : i32 = load_ptr(table + 32);
+    store_i64(g_p7_env_out, 0);
+    let r: i32 = attach(g_p4_vm, g_p7_env_out, z);
+    let env: ptr = load_ptr(g_p7_env_out);
+    if (r != 0 || env == z) { return g_p4_env; }
+    return env;
+}
+fn p7_java_of_native(native: ptr) : ptr {
+    let ref: ptr = p7_ref_of_native(native);
+    let z: ptr = 0;
+    if (ref != z) { return ref; }
+    return native;
+}
+fn p7_runnable_field(env: ptr, self: ptr, name: ptr) : i64 {
+    let z: ptr = 0;
+    let get_class: fn(ptr, ptr) : ptr = p4_fn(env, 248);
+    let cls: ptr = get_class(env, self);
+    if (p4_check(env) != 0 || cls == z) { return 0; }
+    let get_field: fn(ptr, ptr, ptr, ptr) : ptr = p4_fn(env, 752);
+    let fid: ptr = get_field(env, cls, name, "J");
+    if (p4_check(env) != 0 || fid == z) { return 0; }
+    let get_long: fn(ptr, ptr, ptr) : i64 = p4_fn(env, 808);
+    let v: i64 = get_long(env, self, fid);
+    let bad: i32 = p4_check(env);
+    return v;
+}
+fn p7_runnable_run(env: ptr, self: ptr) : void {
+    let fn_ptr: ptr = ptr(p7_runnable_field(env, self, "nativeFn"));
+    let self_ptr: ptr = ptr(p7_runnable_field(env, self, "selfPtr"));
+    let pack: ptr = ptr(p7_runnable_field(env, self, "packPtr"));
+    let z: ptr = 0;
+    if (fn_ptr == z) { return; }
+    let call_fn: fn(ptr, ptr) : void = fn_ptr;
+    call_fn(self_ptr, pack);
+}
+fn p7_runnable_register(env: ptr) : i32 {
+    let z: ptr = 0;
+    if (g_p7_runnable_class != z) { return 1; }
+    let cls: ptr = p4_find_class(env, "__RUNNABLE_BINARY__");
+    if (cls == z) {
+        p4_show_log("p7 submit: Runnable class not found");
+        return 0;
+    }
+    let new_global: fn(ptr, ptr) : ptr = p4_fn(env, 168);
+    let gcls: ptr = new_global(env, cls);
+    if (gcls == z || p7_exc_pending(env) != 0) {
+        p7_note_exc(env);
+        return 0;
+    }
+    p7_native_set(g_p7_runnable_table, 0, "run", "()V",
+                  ptr(p7_runnable_run));
+    if (p7_register(env, gcls, g_p7_runnable_table, 1) == 0) {
+        p4_show_log("p7 submit: Runnable RegisterNatives FAILED");
+        return 0;
+    }
+    g_p7_runnable_class = gcls;
+    return 1;
+}
+fn p7_make_runnable(env: ptr, fn_ptr: ptr, self: ptr, pack: ptr,
+                    target: ptr) : ptr {
+    let z: ptr = 0;
+    if (p7_runnable_register(env) == 0) { return z; }
+    let ctor: ptr = p4_method(env, g_p7_runnable_class, "<init>",
+                              "(JJJJ)V");
+    if (ctor == z) { return z; }
+    store_i64(g_p7_args + 0, i64(fn_ptr));
+    store_i64(g_p7_args + 8, i64(self));
+    store_i64(g_p7_args + 16, i64(pack));
+    store_i64(g_p7_args + 24, i64(target));
+    let obj: ptr = p4_new_object(env, g_p7_runnable_class, ctor,
+                                 g_p7_args);
+    return obj;
+}
+fn p7_call_runnable(env: ptr, obj: ptr, name: ptr, desc: ptr,
+                    runnable: ptr) : i32 {
+    let z: ptr = 0;
+    if (obj == z) { return 0; }
+    let get_class: fn(ptr, ptr) : ptr = p4_fn(env, 248);
+    let cls: ptr = get_class(env, obj);
+    if (p4_check(env) != 0 || cls == z) { return 0; }
+    let m: ptr = p4_method(env, cls, name, desc);
+    if (m == z) { return 0; }
+    *(g_p7_args + 0) = runnable;
+    let call_void: fn(ptr, ptr, ptr, ptr) : void = p4_fn(env, 504);
+    call_void(env, obj, m, g_p7_args);
+    if (p7_exc_pending(env) != 0) {
+        p7_note_exc(env);
+        p7_threw_log("p7 submit");
+        return 0;
+    }
+    return 1;
+}
+fn p7_static_runnable(env: ptr, binary: ptr, name: ptr,
+                      runnable: ptr) : i32 {
+    let z: ptr = 0;
+    if (binary == z || load_u8(binary) == 0) {
+        p4_show_log("p7 submit: holder class unavailable");
+        return 0;
+    }
+    let cls: ptr = p4_find_class(env, binary);
+    if (cls == z) { return 0; }
+    let get_static: fn(ptr, ptr, ptr, ptr) : ptr = p4_fn(env, 904);
+    let m: ptr = get_static(env, cls, name,
+                            "(Ljava/lang/Runnable;)V");
+    if (m == z || p7_exc_pending(env) != 0) {
+        p7_note_exc(env);
+        return 0;
+    }
+    *(g_p7_args + 0) = runnable;
+    let call_static: fn(ptr, ptr, ptr, ptr) : void =
+        p4_fn(env, 1144);
+    call_static(env, cls, m, g_p7_args);
+    if (p7_exc_pending(env) != 0) {
+        p7_note_exc(env);
+        p7_threw_log("p7 submit");
+        return 0;
+    }
+    return 1;
+}
+fn p7_static_field_obj(env: ptr, binary: ptr, name: ptr,
+                       desc: ptr) : ptr {
+    let z: ptr = 0;
+    if (binary == z || load_u8(binary) == 0) { return z; }
+    let cls: ptr = p4_find_class(env, binary);
+    if (cls == z) { return z; }
+    let get_field: fn(ptr, ptr, ptr, ptr) : ptr = p4_fn(env, 1152);
+    let fid: ptr = get_field(env, cls, name, desc);
+    if (fid == z || p7_exc_pending(env) != 0) {
+        p7_note_exc(env);
+        return z;
+    }
+    let get_obj: fn(ptr, ptr, ptr) : ptr = p4_fn(env, 1160);
+    let v: ptr = get_obj(env, cls, fid);
+    if (p7_exc_pending(env) != 0) {
+        p7_note_exc(env);
+        return z;
+    }
+    return v;
+}
+fn __aster_cn_t_submit(kind: i32, fn_ptr: ptr, self: ptr,
+                       pack: ptr, target: ptr) : ptr {
+    let z: ptr = 0;
+    let env: ptr = p7_env_current();
+    if (env == z) {
+        p4_show_log("p7 submit: no JNIEnv");
+        return z;
+    }
+    let runnable: ptr = p7_make_runnable(env, fn_ptr, self, pack,
+                                         target);
+    if (runnable == z) { return z; }
+    if (kind == 0) {
+        let thread_cls: ptr = p4_find_class(env, "java/lang/Thread");
+        if (thread_cls == z) { return z; }
+        let ctor: ptr = p4_method(env, thread_cls, "<init>",
+                                  "(Ljava/lang/Runnable;)V");
+        if (ctor == z) { return z; }
+        *(g_p7_args + 0) = runnable;
+        let thread: ptr = p4_new_object(env, thread_cls, ctor,
+                                        g_p7_args);
+        if (thread == z) { return z; }
+        let new_global: fn(ptr, ptr) : ptr = p4_fn(env, 168);
+        let handle: ptr = new_global(env, thread);
+        if (handle == z || p7_exc_pending(env) != 0) {
+            p7_note_exc(env);
+            return z;
+        }
+        let start: ptr = p4_method(env, thread_cls, "start", "()V");
+        if (start == z) { return handle; }
+        let call_void: fn(ptr, ptr, ptr, ptr) : void =
+            p4_fn(env, 504);
+        call_void(env, thread, start, g_p7_args);
+        if (p7_exc_pending(env) != 0) {
+            p7_note_exc(env);
+            p7_threw_log("p7 submit thread start");
+        }
+        return handle;
+    }
+    if (kind == 1) {
+        let obj: ptr = p7_java_of_native(target);
+        let ok: i32 = p7_call_runnable(
+            env, obj, "runOnUiThread", "(Ljava/lang/Runnable;)V",
+            runnable);
+        return z;
+    }
+    if (kind == 2) {
+        let looper_cls: ptr =
+            p4_find_class(env, "android/os/Looper");
+        if (looper_cls == z) { return z; }
+        let get_static: fn(ptr, ptr, ptr, ptr) : ptr =
+            p4_fn(env, 904);
+        let get_main: ptr = get_static(env, looper_cls,
+                                       "getMainLooper",
+                                       "()Landroid/os/Looper;");
+        if (get_main == z || p7_exc_pending(env) != 0) {
+            p7_note_exc(env);
+            return z;
+        }
+        let call_obj: fn(ptr, ptr, ptr, ptr) : ptr =
+            p4_fn(env, 928);
+        let looper: ptr = call_obj(env, looper_cls, get_main,
+                                   g_p7_args);
+        if (p7_exc_pending(env) != 0 || looper == z) {
+            p7_note_exc(env);
+            return z;
+        }
+        let handler_cls: ptr =
+            p4_find_class(env, "android/os/Handler");
+        if (handler_cls == z) { return z; }
+        let ctor: ptr = p4_method(env, handler_cls, "<init>",
+                                  "(Landroid/os/Looper;)V");
+        if (ctor == z) { return z; }
+        *(g_p7_args + 0) = looper;
+        let handler: ptr = p4_new_object(env, handler_cls, ctor,
+                                         g_p7_args);
+        if (handler == z) { return z; }
+        let ok: i32 = p7_call_runnable(
+            env, handler, "post", "(Ljava/lang/Runnable;)Z",
+            runnable);
+        return z;
+    }
+    if (kind == 3) {
+        let ok: i32 = p7_static_runnable(
+            env, "__ASYNC_HOLDER__", "submitGlobal", runnable);
+        return z;
+    }
+    if (kind == 4) {
+        let ok: i32 = p7_static_runnable(
+            env, "__ASYNC_HOLDER__", "submitMain", runnable);
+        return z;
+    }
+    if (kind == 5) {
+        let obj: ptr = p7_java_of_native(target);
+        let ok: i32 = p7_call_runnable(
+            env, obj, "submit", "(Ljava/lang/Runnable;)V",
+            runnable);
+        return z;
+    }
+    if (kind == 6 || kind == 7) {
+        let field_name: ptr = "cachedThreadPool";
+        if (kind == 7) { field_name = "fixedThreadPool"; }
+        let pool: ptr = p7_static_field_obj(
+            env, "__POOL_HOLDER__", field_name,
+            "Ljava/util/concurrent/ExecutorService;");
+        if (pool == z && kind == 7) {
+            let cls: ptr = p4_find_class(env, "__POOL_HOLDER__");
+            if (cls != z) {
+                let get_static: fn(ptr, ptr, ptr, ptr) : ptr =
+                    p4_fn(env, 904);
+                let setter: ptr = get_static(
+                    env, cls, "__POOL_SETTER_NAME__", "(I)V");
+                if (setter != z &&
+                    p7_exc_pending(env) == 0) {
+                    store_i64(g_p7_args + 0,
+                              i64(__POOL_SIZE_EXPR__));
+                    let call_static: fn(ptr, ptr, ptr, ptr) : void =
+                        p4_fn(env, 1144);
+                    call_static(env, cls, setter, g_p7_args);
+                    if (p7_exc_pending(env) != 0) {
+                        p7_note_exc(env);
+                    }
+                } else {
+                    p7_note_exc(env);
+                }
+                pool = p7_static_field_obj(
+                    env, "__POOL_HOLDER__", field_name,
+                    "Ljava/util/concurrent/ExecutorService;");
+            }
+        }
+        if (pool == z) {
+            // Pool not initialised by the library fragment yet:
+            // a fresh cached pool still runs the segment (the
+            // open fragment normally initialises the field;
+            // this path is logged, never silent).
+            p4_show_log("p7 submit: thread pool field null, using a fresh cached pool");
+            let exec_cls: ptr = p4_find_class(
+                env, "java/util/concurrent/Executors");
+            if (exec_cls == z) { return z; }
+            let get_static: fn(ptr, ptr, ptr, ptr) : ptr =
+                p4_fn(env, 904);
+            let make: ptr = get_static(
+                env, exec_cls, "newCachedThreadPool",
+                "()Ljava/util/concurrent/ExecutorService;");
+            if (make == z || p7_exc_pending(env) != 0) {
+                p7_note_exc(env);
+                return z;
+            }
+            let call_obj: fn(ptr, ptr, ptr, ptr) : ptr =
+                p4_fn(env, 928);
+            pool = call_obj(env, exec_cls, make, g_p7_args);
+            if (p7_exc_pending(env) != 0 || pool == z) {
+                p7_note_exc(env);
+                return z;
+            }
+        }
+        let ok: i32 = p7_call_runnable(
+            env, pool, "execute", "(Ljava/lang/Runnable;)V",
+            runnable);
+        return z;
+    }
+    p4_show_log("p7 submit: unknown kind");
+    return z;
+}
+fn __aster_cn_t_join_thread(handle: ptr) : void {
+    let z: ptr = 0;
+    if (handle == z) { return; }
+    let env: ptr = p7_env_current();
+    if (env == z) { return; }
+    let get_class: fn(ptr, ptr) : ptr = p4_fn(env, 248);
+    let cls: ptr = get_class(env, handle);
+    if (p4_check(env) == 0 && cls != z) {
+        let join: ptr = p4_method(env, cls, "join", "()V");
+        if (join != z) {
+            let call_void: fn(ptr, ptr, ptr, ptr) : void =
+                p4_fn(env, 504);
+            call_void(env, handle, join, g_p7_args);
+            if (p7_exc_pending(env) != 0) {
+                p7_note_exc(env);
+                p7_threw_log("p7 join thread");
+            }
+        }
+    }
+    let del: fn(ptr, ptr) : void = p4_fn(env, 176);
+    del(env, handle);
+    let bad: i32 = p4_check(env);
+}
+fn __aster_cn_t_monitor_enter(obj: ptr) : void {
+    let z: ptr = 0;
+    let env: ptr = p7_env_current();
+    if (env == z || obj == z) { return; }
+    let target: ptr = p7_java_of_native(obj);
+    let enter: fn(ptr, ptr) : i32 = p4_fn(env, 1736);
+    let r: i32 = enter(env, target);
+    if (r != 0 || p7_exc_pending(env) != 0) {
+        p7_note_exc(env);
+        p7_threw_log("p7 monitor enter");
+    }
+}
+fn __aster_cn_t_monitor_exit(obj: ptr) : void {
+    let z: ptr = 0;
+    let env: ptr = p7_env_current();
+    if (env == z || obj == z) { return; }
+    let target: ptr = p7_java_of_native(obj);
+    let exit_fn: fn(ptr, ptr) : i32 = p4_fn(env, 1744);
+    let r: i32 = exit_fn(env, target);
+    if (r != 0 || p7_exc_pending(env) != 0) {
+        p7_note_exc(env);
+        p7_threw_log("p7 monitor exit");
+    }
+}
+fn __aster_cn_t_class_of(name: ptr) : ptr {
+    let z: ptr = 0;
+    let env: ptr = p7_env_current();
+    if (env == z || name == z) { return z; }
+    let binary: ptr = z;
+__CLASS_MAP__
+    if (binary == z) {
+        let i: i32 = 0;
+        while (i < 500 && load_u8(name + i) != 0) {
+            let c: i32 = i32(load_u8(name + i));
+            if (c == 46) { c = 47; }
+            store_u8(g_p7_name_buf + i, u8(c));
+            i = i + 1;
+        }
+        store_u8(g_p7_name_buf + i, 0);
+        binary = g_p7_name_buf;
+    }
+    let cls: ptr = p4_find_class(env, binary);
+    if (cls == z) { return z; }
+    let new_global: fn(ptr, ptr) : ptr = p4_fn(env, 168);
+    let ref: ptr = new_global(env, cls);
+    if (ref == z || p7_exc_pending(env) != 0) {
+        p7_note_exc(env);
+        return z;
+    }
+    return ref;
+}
+)AST";
+    auto holder = [&](const std::string& name) {
+        auto it = degrade.holderBinary.find(name);
+        return it == degrade.holderBinary.end()
+                   ? std::string()
+                   : it->second;
+    };
+    auto replaceAll = [&](const std::string& from,
+                          const std::string& to) {
+        size_t at = 0;
+        while ((at = out.find(from, at)) != std::string::npos) {
+            out.replace(at, from.size(), to);
+            at += to.size();
+        }
+    };
+    replaceAll("__RUNNABLE_BINARY__",
+               packageBinary + "/peer/P7Runnable");
+    replaceAll("__ASYNC_HOLDER__", holder("异步调度器"));
+    replaceAll("__POOL_HOLDER__", holder("线程池"));
+    replaceAll("__POOL_SETTER_NAME__", "置固定线程池大小");
+    if (!holder("线程池").empty()) {
+        std::string globalName =
+            "__aster_cn_static_field_" +
+            aster::cnMangleSymbolPart("线程池") + "_" +
+            aster::cnMangleSymbolPart("线程池大小");
+        out = "extern let " + globalName + ": i32;\n" + out;
+        replaceAll("__POOL_SIZE_EXPR__", globalName);
+    } else {
+        replaceAll("__POOL_SIZE_EXPR__", "0");
+    }
+    std::string classMap;
+    for (const auto& kv : degrade.tClassBinary) {
+        classMap += "    if (binary == z && p7_str_eq(name, \"" +
+                    p4EscapeAstString(kv.first) +
+                    "\") != 0) { binary = \"" + kv.second +
+                    "\"; }\n";
+    }
+    replaceAll("__CLASS_MAP__", classMap);
+    return out;
+}
+
+static std::string p7PeerBootstrap(
+        const std::vector<P7Peer>& peers,
+        const P7DegradeResult& degrade,
+        const std::string& packageBinary) {
     std::string out;
     out += "// P7a peer glue (generated; see p7DerivePeers)\n";
     bool needStringDup = false;
@@ -13135,6 +14237,14 @@ static std::string p7PeerBootstrap(const std::vector<P7Peer>& peers) {
     }
     if (needStringDup)
         out += "extern fn td_alloc(size: i64) : ptr;\n";
+    // P7e lowering-defined primitives the bootstrap references:
+    // pending-exception slot + by-name event registry.
+    out += "extern fn __aster_cn_t_exc_set(obj: ptr) : void;\n"
+           "extern fn __aster_cn_t_exc_clear() : void;\n"
+           "extern fn __aster_cn_t_event_lookup_fn(name: ptr, "
+           "target: ptr) : ptr;\n"
+           "extern fn __aster_cn_t_event_lookup_self(name: ptr, "
+           "target: ptr) : ptr;\n";
     std::set<std::string> declaredExterns;
     for (const auto& peer : peers) {
         if (!peer.newSymbol.empty() &&
@@ -13147,7 +14257,8 @@ static std::string p7PeerBootstrap(const std::vector<P7Peer>& peers) {
                        field.astType + ";\n";
         for (const auto& pm : peer.methods) {
             if (pm.isAccessor || pm.isDeclaredTrap ||
-                pm.isEventNoHandler)
+                pm.isEventNoHandler || pm.isEvent ||
+                pm.symbol.empty())
                 continue;
             if (!declaredExterns.insert(pm.symbol).second)
                 continue;
@@ -13265,6 +14376,12 @@ fn p7_note_exc(env: ptr) : void {
         pos = p7_copy_str(g_p7_exc, 0, "none");
         return;
     }
+    // P7e: keep the throwable in the pending-exception slot
+    // (global ref) so a paired try/catch segment and
+    // 取俘获异常 observe it after the JNI exception clears.
+    let new_global: fn(ptr, ptr) : ptr = p4_fn(env, 168);
+    let exc_ref: ptr = new_global(env, exc);
+    if (exc_ref != z) { __aster_cn_t_exc_set(exc_ref); }
     let clear: fn(ptr) : void = p4_fn(env, 136);
     clear(env);
     pos = p7_copy_str(g_p7_exc, 0, "unknown");
@@ -13470,6 +14587,7 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
 }
 )AST";
     }
+    out += p7EmbeddedBootstrap(degrade, packageBinary);
     // Forwarding functions.
     for (size_t pi = 0; pi < peers.size(); ++pi) {
         const P7Peer& peer = peers[pi];
@@ -13489,6 +14607,55 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                     out += "    return " + zeroRet() + ";\n";
                 else
                     out += "    return;\n";
+            } else if (pm.isEvent) {
+                // P7e registry dispatch by (event name, defining
+                // object native half); handler self is the
+                // subscriber registered by 订阅事件.
+                out += "    let native: ptr = p7_native_of(env, "
+                       "self);\n"
+                       "    let z: ptr = 0;\n"
+                       "    let handler_fn: ptr = "
+                       "__aster_cn_t_event_lookup_fn(\"" +
+                       p4EscapeAstString(pm.eventName) +
+                       "\", native);\n"
+                       "    if (handler_fn == z) { " +
+                       (pm.astRet != "void"
+                            ? "return " + zeroRet() + ";"
+                            : std::string("return;")) +
+                       " }\n"
+                       "    let handler_self: ptr = "
+                       "__aster_cn_t_event_lookup_self(\"" +
+                       p4EscapeAstString(pm.eventName) +
+                       "\", native);\n";
+                std::string callArgs = "handler_self";
+                for (size_t i = 0; i < pm.astParams.size(); ++i) {
+                    std::string arg = "a" + std::to_string(i);
+                    if (i < pm.paramDescs.size() &&
+                        pm.paramDescs[i] ==
+                            "Ljava/lang/String;") {
+                        out += "    let s" + std::to_string(i) +
+                               ": ptr = p7_string_dup(env, " +
+                               arg + ");\n";
+                        arg = "s" + std::to_string(i);
+                    }
+                    callArgs += ", " + arg;
+                }
+                std::string fnSig = "fn(ptr";
+                for (const std::string& ap : pm.astParams)
+                    fnSig += ", " + ap;
+                fnSig += ") : " + pm.astRet;
+                out += "    let call_handler: " + fnSig +
+                       " = handler_fn;\n";
+                if (pm.retDesc == "Ljava/lang/String;") {
+                    out += "    let text: ptr = call_handler(" +
+                           callArgs + ");\n"
+                           "    return p7_jstring(env, text);\n";
+                } else if (pm.astRet != "void") {
+                    out += "    return call_handler(" + callArgs +
+                           ");\n";
+                } else {
+                    out += "    call_handler(" + callArgs + ");\n";
+                }
             } else if (pm.isDeclaredTrap) {
                 out += "    p4_show_log(\"p7 @code member " +
                        p4EscapeAstString(peer.tName + "." + pm.dexName) +
@@ -13790,7 +14957,7 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                        p7AstTypeOfDesc(glue.paramDescs[i]);
             }
             out += ") : " + astRet + " {\n";
-            out += "    let env: ptr = g_p4_env;\n"
+            out += "    let env: ptr = p7_env_current();\n"
                    "    let z: ptr = 0;\n"
                    "    if (env == z) { p4_show_log(\"p7 leaf " +
                    p4EscapeAstString(glue.owner + "." + glue.member) +
@@ -14171,7 +15338,7 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
         // Forwarded .t method calls (instance and static).
         for (const auto& pm : peer.methods) {
             if (pm.isAccessor || pm.isDeclaredTrap ||
-                pm.isEventNoHandler)
+                pm.isEventNoHandler || pm.isEvent)
                 continue;
             if (!instancePeer && !pm.isStatic) continue;
             out += "    if (1 == 1) {\n";
@@ -14218,7 +15385,8 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
         // not have here, so they are registration-checked only.
         if (!peer.isHolder) {
             for (const P7LeafGlue& glue : peer.leafGlues) {
-                if (glue.kind == "code-member") continue;
+                if (glue.kind == "code-member" || glue.synthetic)
+                    continue;
                 if (!instancePeer && !glue.isStatic) continue;
                 out += "    if (1 == 1) {\n";
                 if (glue.isStatic) {
@@ -14319,6 +15487,7 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                "        pos = p7_append_i32(g_p7_fail_buf, pos, "
                "g_p7_selftest_checks);\n"
                "        p4_show_log(g_p7_fail_buf);\n"
+               "        __aster_cn_t_exc_clear();\n"
                "        return r;\n"
                "    }\n";
     out += "    pos = 0;\n"
@@ -14333,6 +15502,7 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
            "    pos = p7_append_i32(g_p7_fail_buf, pos, "
            "g_p7_selftest_sum * 100 + g_p7_selftest_checks);\n"
            "    p4_show_log(g_p7_fail_buf);\n"
+           "    __aster_cn_t_exc_clear();\n"
            "    return g_p7_selftest_sum * 100 + "
            "g_p7_selftest_checks;\n"
            "}\n";
@@ -14381,7 +15551,7 @@ static int runBuildTApk(int argc,char**argv){
     aster::TLoweringResult result=aster::tLowerProgram(merged);
     for(const auto& note:result.notes)std::cerr<<"aster build-t-apk: note: "<<note<<"\n";
     if(placeholder){
-        for(const auto& t:trapTPlaceholderExternals(result.functions))
+        for(const auto& t:trapTPlaceholderExternals(result.functions,true))
             std::cerr<<"aster build-t-apk: placeholder trap "<<t<<"\n";
     }
 
@@ -14678,7 +15848,9 @@ static int runBuildTApk(int argc,char**argv){
     carrierOptions.carrierKind=carrierKind;carrierOptions.includeReceiver=includeReceiver;
     std::vector<aster::dex::DexClass> dexClasses=
         aster::dex::buildCarrierClasses(carrierOptions);
-    P7DegradeResult degrade=p7DegradeLeaves(merged,table,packageName);
+    P7DegradeResult degrade=p7DegradeLeaves(merged,table,packageName,&result);
+    std::cerr<<"aster build-t-apk: synthetic mixed/event leaves degraded "
+             <<degrade.syntheticDegraded<<"/"<<degrade.syntheticTotal<<"\n";
     std::cerr<<"aster build-t-apk: single-line code leaves degraded "
              <<degrade.degraded<<"/"<<degrade.singleLineTotal<<"\n";
     std::cerr<<"aster build-t-apk: @code block leaves degraded "
@@ -14704,6 +15876,83 @@ static int runBuildTApk(int argc,char**argv){
                  <<converted.stats.convertedMethods<<" methods, excluded "
                  <<converted.stats.excludedClasses<<" classes\n";
         for(auto& cls:converted.classes)dexClasses.push_back(std::move(cls));
+    }
+    // P7e Runnable carrier for paired submit blocks: fields carry
+    // the native function/self/capture-pack/target pointers as
+    // longs; run() is native (bootstrap p7_runnable_run).
+    bool needRunnable = false;
+    for (const auto& fn : result.functions)
+        if (fn.name == "__aster_cn_t_submit") needRunnable = true;
+    if (needRunnable) {
+        std::string packageBinary = packageName;
+        for (auto& c : packageBinary)
+            if (c == '.') c = '/';
+        std::string binary = packageBinary + "/peer/P7Runnable";
+        std::string selfDesc = "L" + binary + ";";
+        aster::dex::DexClass runnable;
+        runnable.binaryName = binary;
+        runnable.superName = "java/lang/Object";
+        runnable.interfaces.push_back("java/lang/Runnable");
+        runnable.accessFlags = 0x0001 | 0x0010;  // public final
+        runnable.sourceFile = "P7Runnable.java";
+        for (const char* fieldName :
+             {"nativeFn", "selfPtr", "packPtr", "targetPtr"}) {
+            aster::dex::DexField field;
+            field.name = fieldName;
+            field.type = "J";
+            field.accessFlags = 0x0001;
+            runnable.fields.push_back(field);
+        }
+        {
+            // <init>(JJJJ)V: super(), then iput-wide each field.
+            // Registers: v0 this, v1/v2, v3/v4, v5/v6, v7/v8.
+            aster::dex::DexMethod ctor;
+            ctor.name = "<init>";
+            ctor.descriptor = "(JJJJ)V";
+            ctor.accessFlags = 0x0001 | 0x10000;
+            ctor.registersSize = 9;
+            ctor.insSize = 9;
+            ctor.outsSize = 1;
+            auto unit = [&](uint16_t u) { ctor.code.push_back(u); };
+            unit(0x1070);  // invoke-direct {v0}
+            aster::dex::DexRefFixup superFix;
+            superFix.kind = aster::dex::DexRefFixup::Kind::Method;
+            superFix.codeUnitOffset = 1;
+            superFix.owner = "Ljava/lang/Object;";
+            superFix.name = "<init>";
+            superFix.descriptor = "()V";
+            ctor.fixups.push_back(superFix);
+            unit(0);
+            unit(0);
+            const char* names[4] = {"nativeFn", "selfPtr",
+                                    "packPtr", "targetPtr"};
+            for (int i = 0; i < 4; ++i) {
+                uint16_t reg = static_cast<uint16_t>(1 + i * 2);
+                // iput-wide vReg, v0, field (22c)
+                unit(static_cast<uint16_t>(0x5A | (reg << 8)));
+                aster::dex::DexRefFixup fix;
+                fix.kind = aster::dex::DexRefFixup::Kind::Field;
+                fix.codeUnitOffset =
+                    static_cast<uint32_t>(ctor.code.size());
+                fix.owner = selfDesc;
+                fix.name = names[i];
+                fix.descriptor = "J";
+                ctor.fixups.push_back(fix);
+                unit(0);
+            }
+            unit(0x000E);  // return-void
+            runnable.methods.push_back(ctor);
+        }
+        {
+            aster::dex::DexMethod run;
+            run.name = "run";
+            run.descriptor = "()V";
+            run.accessFlags = 0x0001 | 0x0100;  // public native
+            runnable.methods.push_back(run);
+        }
+        dexClasses.push_back(runnable);
+        std::cerr << "aster build-t-apk: P7e Runnable carrier "
+                  << binary << "\n";
     }
     // Synthetic nest accessors: private nestmate accesses in
     // degraded bodies call access$ methods on the declaring
@@ -14846,6 +16095,12 @@ static int runBuildTApk(int argc,char**argv){
             keptFunctions.push_back(std::move(fn));
             continue;
         }
+        if(fn.external&&p7IsEmbeddedExternal(fn.name)){
+            // Defined by the generated bootstrap (JNI submit /
+            // monitor / class-of); kept external for the link.
+            keptFunctions.push_back(std::move(fn));
+            continue;
+        }
         if(fn.external)
             throw Error("build-t-apk: unresolved external '"+fn.sourceName+
                         "' ("+fn.name+") has no P4 carrier primitive; "+
@@ -14931,6 +16186,12 @@ static int runBuildTApk(int argc,char**argv){
     //   GetStringUTFChars index 169 offset 1352
     //   ReleaseStringUTFChars index 170 offset 1360
     //   RegisterNatives index 215  offset 1720
+    //   MonitorEnter    index 217  offset 1736
+    //   MonitorExit     index 218  offset 1744
+    //   GetJavaVM       index 219  offset 1752
+    //   GetLongField    index 101  offset 808
+    //   GetStaticFieldID index 144 offset 1152
+    //   GetStaticObjectField index 145 offset 1160
     //   ExceptionCheck  index 228  offset 1824
     // (1320 is GetStringChars, index 165: the fourth-round device
     // SIGSEGV came from using it for NewStringUTF.)
@@ -15202,7 +16463,16 @@ fn p4_show_text(text: ptr) : void {
 }
 )AST";
     }
-    if(!peers.empty())bootstrap+=p7PeerBootstrap(peers);
+    {
+        bool needEmbedded=false;
+        for(const auto& fn:result.functions)
+            if(p7IsEmbeddedExternal(fn.name))needEmbedded=true;
+        if(!peers.empty()||needEmbedded){
+            std::string packageBinary=packageName;
+            for(auto& c:packageBinary)if(c=='.')c='/';
+            bootstrap+=p7PeerBootstrap(peers,degrade,packageBinary);
+        }
+    }
     // Primitive definitions, renamed to the lowering stub symbols below.
     std::vector<std::pair<std::string,std::string>> renames;
     int primIndex=0;
@@ -15241,8 +16511,13 @@ fn p4_show_text(text: ptr) : void {
         renames.push_back({name,prim.symbol});
     }
     bootstrap+="fn p4_on_create() : void {\n";
-    if(!peers.empty())
-        bootstrap+="    p7_peer_register_all(g_p4_env);\n";
+    {
+        bool needEmbedded=false;
+        for(const auto& fn:result.functions)
+            if(p7IsEmbeddedExternal(fn.name))needEmbedded=true;
+        if(!peers.empty()||needEmbedded)
+            bootstrap+="    p7_peer_register_all(g_p4_env);\n";
+    }
     bootstrap+="    g_p4_width = "+std::to_string(layoutWidth)+";\n";
     bootstrap+="    g_p4_height = "+std::to_string(layoutHeight)+";\n";
     if(!eventSymbol.empty()&&!newSymbol.empty()){

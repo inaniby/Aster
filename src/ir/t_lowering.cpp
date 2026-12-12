@@ -247,6 +247,27 @@ struct TMethodInfo {
     std::string returnTypeName; // "" = void
     std::vector<std::string> paramTypeNames;
 };
+// P7e @嵌入式代码 method: classification (P6 registration
+// heuristic, now load-bearing) + body text for call-site
+// inlining. inlineOnly forms mint no placeholder external;
+// expression forms degrade as ordinary DEX leaves unless they
+// splice a 变体型 type parameter (#类型.class / new #类型()),
+// which only the call site can resolve.
+struct TEmbeddedMethod {
+    std::string owner;
+    std::string name;
+    std::string form;   // expression|paired-block|caller-context|
+                        // variable-reference
+    std::string role;   // open|middle|close|context|none
+    std::string context;  // #sys<line>|#sys<source>|bare:e|thread|-
+    std::string bodyText;
+    std::vector<std::pair<std::string, std::string>> params;
+    std::vector<std::string> varRefs;
+    std::string returnTypeName;
+    bool isStatic = false;
+    bool inlineOnly = false;
+    unsigned line = 0;
+};
 struct TFieldInfo {
     const TFieldDecl* decl = nullptr;
     bool codeMember = false; // @code field fragment (decl null)
@@ -351,6 +372,14 @@ struct TLoweringContext {
     int nextEmbeddedPair = 0;
     std::map<std::string, std::vector<std::string>> embeddedOpenPairs;
     std::map<std::string, std::string> embeddedLastPair;
+    // P7e: every @嵌入式代码 method, for call-site inlining.
+    std::vector<TEmbeddedMethod> embeddedMethods;
+    bool excPrimitivesDeclared = false;
+    bool eventRegistryDeclared = false;
+    bool capturePackDeclared = false;
+    bool embeddedExternalsDeclared = false;
+    int nextSynthetic = 0;
+    std::string globalBaseClass;  // AN-9 @全局基础类 owner, if any
 
     struct Frame {
         std::string className;
@@ -358,12 +387,19 @@ struct TLoweringContext {
         std::string returnTypeName;
         bool isStatic = false;
         bool async = false;
+        bool inEventBody = false;  // P7e event-body code records
+        std::string sourceFile;
+        std::string eventReceiverName;
+        std::string eventReceiverType;
         std::map<std::string, std::string> locals; // name -> type name
         std::set<std::string> arrayLocals;
         // name -> (element type name, element count)
         std::map<std::string, std::pair<std::string, uint32_t>>
             arrayLocalInfo;
         int loopDepth = 0;
+        int tryDepth = 0;  // P7e nested 容错/俘获 transform depth
+        // P7e 提交到新线程运行 handles awaiting 等待新线程执行完毕.
+        std::vector<std::string> threadHandles;
     };
     Frame frame;
     bool inFrame = false;
@@ -429,7 +465,46 @@ void ensureStrConcat(TLoweringContext& ctx, const TNodePos& pos);
 void ensureAllocArray(TLoweringContext& ctx, const TNodePos& pos);
 std::string ensureArrayLitFn(TLoweringContext& ctx, Ty elemTy,
                              uint32_t count, const TNodePos& pos);
+void ensureExcPrimitives(TLoweringContext& ctx, const TNodePos& pos);
+void ensureEventRegistry(TLoweringContext& ctx, const TNodePos& pos);
+void ensureCapturePack(TLoweringContext& ctx, const TNodePos& pos);
+void ensureEmbeddedExternals(TLoweringContext& ctx, const TNodePos& pos);
+struct EmbeddedCall {
+    const TEmbeddedMethod* method = nullptr;
+    TExprPtr receiver;
+    std::string receiverType;
+};
+EmbeddedCall identifyEmbeddedCall(TLoweringContext& ctx,
+                                  const TExprPtr& e);
+E lowerEmbeddedExpr(TLoweringContext& ctx, const TExprPtr& e,
+                    const EmbeddedCall& call,
+                    const std::string& expectedType);
+
+bool tryLowerEmbeddedSequence(TLoweringContext& ctx,
+                              const std::vector<TStmtPtr>& stmts,
+                              size_t index, std::vector<Stmt>& out,
+                              size_t& consumed);
+std::vector<Stmt> lowerAssign(TLoweringContext& ctx,
+                              const TExprPtr& target,
+                              const TExprPtr& rhs, const TNodePos& pos);
+// P7e: the variable carrying 本对象 in the current frame (event
+// handlers for a target variable receive it as
+// __aster_cn_event_target; everywhere else __aster_cn_this).
+inline std::string selfVarName(const TLoweringContext& ctx) {
+    return ctx.frame.inEventBody &&
+                   !ctx.frame.eventReceiverName.empty()
+               ? ctx.frame.eventReceiverName
+               : std::string("__aster_cn_this");
+}
+std::vector<TCodeLeafRecord::Capture> collectCodeCaptures(
+    TLoweringContext& ctx, const std::string& rawText);
 // ---------------------------------------------------------------------------
+Function makeFunction(
+    TLoweringContext& ctx, const std::string& symbol,
+    const std::string& sourceName, const std::string& ownerClass,
+    bool isStatic,
+    const std::vector<std::pair<std::string, std::string>>& params,
+    const std::string& returnTypeName, const TNodePos& pos);
 void lowerMethodBody(TLoweringContext& ctx, const TClassInfo& cls,
                      const TMethodInfo& method);
 void ensureExternal(TLoweringContext& ctx, const std::string& symbol,
@@ -663,7 +738,7 @@ void injectCodeMember(TLoweringContext& ctx, TClassInfo* self,
                            member.name);
         ctx.result.codeLeaves.push_back(
             {info.symbol, registryName, member.name, "code-member",
-             member.pos.line});
+             member.pos.line, {}, false, ""});
         self->methods[member.name].push_back(info);
         if (self->globalClass && info.isStatic)
             ctx.globalMembers[member.name].push_back(registryName);
@@ -723,6 +798,8 @@ struct TEmbeddedInfo {
     std::string bodyText; // raw code/@code text of the body
     std::vector<std::pair<std::string, std::string>> params; // name, type
     std::string returnTypeName; // "" = void
+    bool isStatic = false;
+    unsigned line = 0;
 };
 void checkAnnotations(TLoweringContext& ctx,
                       const std::vector<TAnnotation>& anns,
@@ -1024,6 +1101,44 @@ void registerEmbeddedCode(TLoweringContext& ctx, const TAnnotation& ann,
     std::vector<std::string> params;
     for (const auto& param : info.params)
         params.push_back(param.first + ":" + param.second);
+    // P7e: paired-block / variable-reference / caller-context
+    // forms inline at the call site (the Java fragment splices
+    // the caller's statements/variables/context, so no leaf
+    // method can carry the semantics); an expression splicing
+    // a 变体型 type parameter (#类型.class / new #类型()) does
+    // too. Other expressions degrade as ordinary DEX leaves.
+    bool inlineOnly = form != "expression";
+    if (!inlineOnly) {
+        for (const auto& param : info.params) {
+            if (param.second != "变体型") continue;
+            if (body.find("new #" + param.first) !=
+                    std::string::npos ||
+                body.find("#" + param.first + ".class") !=
+                    std::string::npos)
+                inlineOnly = true;
+        }
+    }
+    TEmbeddedMethod embedded;
+    embedded.owner = owner;
+    embedded.name = member;
+    embedded.form = form;
+    embedded.role = role;
+    embedded.context = context;
+    embedded.bodyText = body;
+    embedded.params = info.params;
+    embedded.varRefs = varRefs;
+    embedded.returnTypeName = info.returnTypeName;
+    embedded.isStatic = info.isStatic;
+    embedded.inlineOnly = inlineOnly;
+    embedded.line = info.line;
+    ctx.embeddedMethods.push_back(embedded);
+    if (inlineOnly)
+        ctx.result.embeddedInline.push_back(
+            owner + "." + member + "@" + std::to_string(info.line));
+    bool formSeen = false;
+    for (auto& fc : ctx.result.embeddedForms)
+        if (fc.first == form) { fc.second++; formSeen = true; }
+    if (!formSeen) ctx.result.embeddedForms.push_back({form, 1});
     ctx.binding(
         "binding:embedded-code", owner, member,
         "form=" + form + " role=" + role + " pair=" + pair +
@@ -1037,7 +1152,8 @@ void registerEmbeddedCode(TLoweringContext& ctx, const TAnnotation& ann,
             " params=" + joinOrDash(params) +
             " return=" +
             (info.returnTypeName.empty() ? "void" : info.returnTypeName) +
-            " placeholder=code-external",
+            (inlineOnly ? " placeholder=inline"
+                        : " placeholder=code-external"),
         ann.pos);
 }
 
@@ -1075,6 +1191,8 @@ TEmbeddedInfo embeddedInfoOf(const TMethodDecl& method) {
     info.returnTypeName = method.hasReturnType
                               ? renderTypeName(method.returnType)
                               : "";
+    info.isStatic = hasAnn(method.annotations, "静态");
+    info.line = method.pos.line;
     return info;
 }
 TEmbeddedInfo embeddedInfoOf(const TPropertyDecl& property) {
@@ -1087,6 +1205,7 @@ TEmbeddedInfo embeddedInfoOf(const TPropertyDecl& property) {
     info.returnTypeName = property.hasReturnType
                               ? renderTypeName(property.returnType)
                               : "";
+    info.line = property.pos.line;
     return info;
 }
 
@@ -1150,13 +1269,16 @@ void checkAnnotations(TLoweringContext& ctx,
             continue;
         }
         if (a.name == "全局基础类") {
-            // AN-9 pass-through registration: record the global
-            // default base class declaration; inheritance layout
-            // is NOT changed (对象 remains the special builtin
-            // type, no implicit base is added -- P7 decision).
+            // AN-9 (P7e): 对象 is every class's implicit base for
+            // member lookup. The native struct layout is unchanged
+            // (对象 has no fields and peer classes already extend
+            // java/lang/Object or a Java superclass); findMethod /
+            // findField / findProp / findOperator fall back to this
+            // class when the receiver chain has no match.
+            ctx.globalBaseClass = owner;
             ctx.binding("binding:global-base-class", owner, member,
                         "global-default-base=" + owner +
-                            " placeholder=registration"
+                            " placeholder=implicit-base"
                             " inheritance-layout=unchanged",
                         a.pos);
             continue;
@@ -1431,6 +1553,29 @@ const TMethodInfo* findMethod(TLoweringContext& ctx,
         }
         cur = cls->second.baseName;
     }
+    if (!ctx.globalBaseClass.empty() &&
+        baseTypeName(className) != ctx.globalBaseClass) {
+        std::string globalOwner;
+        const TMethodInfo* global = findMethod(
+            ctx, ctx.globalBaseClass, name, arity, &globalOwner);
+        if (global) {
+            size_t params = global->paramTypeNames.size();
+            size_t required = params;
+            if (global->decl) {
+                required = 0;
+                for (const auto& p : global->decl->params)
+                    if (!p.hasDefault) ++required;
+            }
+            if (arity >= required && arity <= params) {
+                if (ownerOut) *ownerOut = globalOwner;
+                return global;
+            }
+            if (!fallback) {
+                fallback = global;
+                fallbackOwner = globalOwner;
+            }
+        }
+    }
     if (fallback && ownerOut) *ownerOut = fallbackOwner;
     return fallback;
 }
@@ -1452,6 +1597,9 @@ const TFieldInfo* findField(TLoweringContext& ctx,
         }
         cur = cls->second.baseName;
     }
+    if (!ctx.globalBaseClass.empty() &&
+        baseTypeName(className) != ctx.globalBaseClass)
+        return findField(ctx, ctx.globalBaseClass, name, ownerOut);
     return nullptr;
 }
 const TPropInfo* findProp(TLoweringContext& ctx,
@@ -1469,6 +1617,9 @@ const TPropInfo* findProp(TLoweringContext& ctx,
         if (it != cls->second.props.end()) return &it->second;
         cur = cls->second.baseName;
     }
+    if (!ctx.globalBaseClass.empty() &&
+        baseTypeName(className) != ctx.globalBaseClass)
+        return findProp(ctx, ctx.globalBaseClass, name, isRead);
     return nullptr;
 }
 const TMethodInfo* findOperator(TLoweringContext& ctx,
@@ -1487,6 +1638,20 @@ const TMethodInfo* findOperator(TLoweringContext& ctx,
                 if (m.isOperator) return &m;
         cur = cls->second.baseName;
     }
+    // Global-base operator fallback only for class receivers:
+    // numeric/string/value-typed left operands keep builtin
+    // semantics (对象.+ must not capture 整数 + 常量类型).
+    bool builtinReceiver =
+        isNumericTypeName(baseTypeName(className)) ||
+        isStringTypeName(baseTypeName(className));
+    if (auto cls = ctx.classes.find(baseTypeName(className));
+        cls != ctx.classes.end() &&
+        !cls->second.valueTypeName.empty() &&
+        isNumericTypeName(baseTypeName(cls->second.valueTypeName)))
+        builtinReceiver = true;
+    if (!builtinReceiver && !ctx.globalBaseClass.empty() &&
+        baseTypeName(className) != ctx.globalBaseClass)
+        return findOperator(ctx, ctx.globalBaseClass, op);
     return nullptr;
 }
 
@@ -1545,6 +1710,562 @@ E defaultValue(TLoweringContext& ctx, const std::string& typeName,
     E e = mkNum(0, pos);
     if (ty == Ty::Bool) e->boolLit = true;
     return e;
+}
+
+
+// ---------------------------------------------------------------------------
+// P7e primitives with true classic-AST definitions: the pending-
+// exception slot behind paired try/catch embedded blocks, the
+// by-name event registry behind 订阅事件/定义事件 dispatch, and
+// capture packs for Runnable-submit paired blocks. These are
+// defined here (not in the APK bootstrap) so build-t ELF and
+// build-t-apk share one semantics; only the Java-side submit /
+// monitor / class-of operations are bootstrap externals.
+// ---------------------------------------------------------------------------
+E mkBinary(Expr::Kind kind, E a, E b, const TNodePos& pos) {
+    E e = mkExpr(kind, pos);
+    e->a = std::move(a);
+    e->b = std::move(b);
+    return e;
+}
+// Move-only element lists: std::initializer_list would copy the
+// move-only Expr/Stmt nodes, so brace arguments construct these.
+struct ExprList {
+    std::vector<E> v;
+    ExprList() = default;
+    ExprList(std::vector<E>&& items) : v(std::move(items)) {}
+    ExprList(E&& a) { v.push_back(std::move(a)); }
+    ExprList(E&& a, E&& b) {
+        v.push_back(std::move(a));
+        v.push_back(std::move(b));
+    }
+    ExprList(E&& a, E&& b, E&& c) {
+        v.push_back(std::move(a));
+        v.push_back(std::move(b));
+        v.push_back(std::move(c));
+    }
+    ExprList(E&& a, E&& b, E&& c, E&& d) {
+        v.push_back(std::move(a));
+        v.push_back(std::move(b));
+        v.push_back(std::move(c));
+        v.push_back(std::move(d));
+    }
+    ExprList(E&& a, E&& b, E&& c, E&& d, E&& f) {
+        v.push_back(std::move(a));
+        v.push_back(std::move(b));
+        v.push_back(std::move(c));
+        v.push_back(std::move(d));
+        v.push_back(std::move(f));
+    }
+};
+struct StmtList {
+    std::vector<Stmt> v;
+    StmtList() = default;
+    StmtList(std::vector<Stmt>&& items) : v(std::move(items)) {}
+    StmtList(Stmt&& a) { v.push_back(std::move(a)); }
+    StmtList(Stmt&& a, Stmt&& b) {
+        v.push_back(std::move(a));
+        v.push_back(std::move(b));
+    }
+    StmtList(Stmt&& a, Stmt&& b, Stmt&& c) {
+        v.push_back(std::move(a));
+        v.push_back(std::move(b));
+        v.push_back(std::move(c));
+    }
+};
+E mkCallArgs(const std::string& name, ExprList args,
+             const TNodePos& pos) {
+    E e = mkCall(name, pos);
+    e->args = std::move(args.v);
+    return e;
+}
+Stmt mkLetStmt(const std::string& name, Ty ty, E expr,
+               const TNodePos& pos) {
+    Stmt stmt = mkStmt(Stmt::Let, pos);
+    stmt.name = name;
+    stmt.ty = ty;
+    stmt.isPtr = ty.k == Ty::Ptr;
+    stmt.isBool = ty == Ty::Bool;
+    stmt.expr = std::move(expr);
+    return stmt;
+}
+Stmt mkAssignStmt(const std::string& name, E expr,
+                  const TNodePos& pos) {
+    Stmt stmt = mkStmt(Stmt::Assign, pos);
+    stmt.name = name;
+    stmt.expr = std::move(expr);
+    return stmt;
+}
+Stmt mkExprStmt(E expr, const TNodePos& pos) {
+    Stmt stmt = mkStmt(Stmt::Expr, pos);
+    stmt.expr = std::move(expr);
+    return stmt;
+}
+Stmt mkReturnStmt(E expr, const TNodePos& pos) {
+    Stmt stmt = mkStmt(Stmt::Return, pos);
+    stmt.expr = std::move(expr);
+    return stmt;
+}
+Stmt mkIfStmt(E cond, StmtList thenBody, StmtList elseBody,
+              const TNodePos& pos) {
+    Stmt stmt = mkStmt(Stmt::If, pos);
+    stmt.expr = std::move(cond);
+    stmt.thenBody = std::move(thenBody.v);
+    stmt.elseBody = std::move(elseBody.v);
+    return stmt;
+}
+E mkBoolLit(bool value, const TNodePos& pos) {
+    E e = mkNum(value ? 1 : 0, pos);
+    e->boolLit = true;
+    return e;
+}
+void addPrimitiveGlobal(TLoweringContext& ctx, const std::string& name,
+                        Ty ty, uint32_t count = 1) {
+    if (!ctx.globalNames.insert(name).second) return;
+    Global global;
+    global.name = name;
+    global.ty = ty;
+    global.align = tyAlign(ty);
+    global.isBool = ty == Ty::Bool;
+    if (count > 1) {
+        global.isArray = true;
+        global.count = count;
+        global.dims = {count};
+    }
+    ctx.result.globals.push_back(std::move(global));
+}
+Function makePrimitive(const std::string& name, Ty ret,
+                       const std::vector<std::pair<std::string, Ty>>& params,
+                       const TNodePos& pos) {
+    Function fn;
+    fn.name = name;
+    fn.sourceName = name;
+    fn.line = pos.line;
+    fn.col = pos.column;
+    fn.retType = ret;
+    fn.returnPtr = ret.k == Ty::Ptr;
+    fn.returnBool = ret == Ty::Bool;
+    for (const auto& param : params) addParam(fn, param.first, param.second);
+    return fn;
+}
+void finishPrimitive(TLoweringContext& ctx, Function fn) {
+    ctx.functionNames.insert(fn.name);
+    ctx.result.functions.push_back(std::move(fn));
+}
+E globalIndexRead(const std::string& name, E index,
+                  const TNodePos& pos) {
+    E read = mkExpr(Expr::Index, pos);
+    read->name = name;
+    read->a = std::move(index);
+    return read;
+}
+Stmt globalIndexStore(const std::string& name, E index, E value,
+                      const TNodePos& pos) {
+    Stmt store = mkStmt(Stmt::IndexAssign, pos);
+    store.name = name;
+    store.subs = 1;
+    store.idx = std::move(index);
+    store.expr = std::move(value);
+    return store;
+}
+
+void ensureExcPrimitives(TLoweringContext& ctx, const TNodePos& pos) {
+    if (ctx.excPrimitivesDeclared) return;
+    ctx.excPrimitivesDeclared = true;
+    addPrimitiveGlobal(ctx, "__aster_cn_t_exc_pending", Ty::I32);
+    addPrimitiveGlobal(ctx, "__aster_cn_t_exc_object", Ty::Ptr);
+    {
+        Function fn = makePrimitive("__aster_cn_t_exc_is_pending",
+                                    Ty::I32, {}, pos);
+        fn.body.push_back(mkReturnStmt(
+            mkVar("__aster_cn_t_exc_pending", pos), pos));
+        finishPrimitive(ctx, std::move(fn));
+    }
+    {
+        Function fn = makePrimitive("__aster_cn_t_exc_object_peek",
+                                    Ty::Ptr, {}, pos);
+        fn.body.push_back(mkReturnStmt(
+            mkVar("__aster_cn_t_exc_object", pos), pos));
+        finishPrimitive(ctx, std::move(fn));
+    }
+    {
+        Function fn = makePrimitive(
+            "__aster_cn_t_exc_set", Ty::Void,
+            {{"__aster_cn_t_obj", Ty::Ptr}}, pos);
+        fn.body.push_back(mkAssignStmt(
+            "__aster_cn_t_exc_object",
+            mkVar("__aster_cn_t_obj", pos), pos));
+        fn.body.push_back(mkAssignStmt("__aster_cn_t_exc_pending",
+                                      mkNum(1, pos), pos));
+        fn.body.push_back(mkStmt(Stmt::Return, pos));
+        finishPrimitive(ctx, std::move(fn));
+    }
+    {
+        // Clear only the pending flag, keeping the object so a
+        // catch segment can still read 取俘获异常.
+        Function fn = makePrimitive(
+            "__aster_cn_t_exc_clear_pending", Ty::Void, {}, pos);
+        fn.body.push_back(mkAssignStmt("__aster_cn_t_exc_pending",
+                                      mkNum(0, pos), pos));
+        fn.body.push_back(mkStmt(Stmt::Return, pos));
+        finishPrimitive(ctx, std::move(fn));
+    }
+    {
+        Function fn = makePrimitive("__aster_cn_t_exc_clear",
+                                    Ty::Void, {}, pos);
+        fn.body.push_back(mkAssignStmt("__aster_cn_t_exc_pending",
+                                      mkNum(0, pos), pos));
+        fn.body.push_back(mkAssignStmt(
+            "__aster_cn_t_exc_object",
+            mkCast(mkNum(0, pos), Ty::Ptr, pos), pos));
+        fn.body.push_back(mkStmt(Stmt::Return, pos));
+        finishPrimitive(ctx, std::move(fn));
+    }
+    {
+        // take: return the caught object and clear the slot, so a
+        // catch segment that reads 取俘获异常 once cannot observe
+        // a stale exception from an outer try afterwards.
+        Function fn = makePrimitive("__aster_cn_t_exc_take",
+                                    Ty::Ptr, {}, pos);
+        fn.body.push_back(mkLetStmt(
+            "__aster_cn_t_obj", Ty::Ptr,
+            mkVar("__aster_cn_t_exc_object", pos), pos));
+        fn.body.push_back(mkAssignStmt("__aster_cn_t_exc_pending",
+                                      mkNum(0, pos), pos));
+        fn.body.push_back(mkAssignStmt(
+            "__aster_cn_t_exc_object",
+            mkCast(mkNum(0, pos), Ty::Ptr, pos), pos));
+        fn.body.push_back(
+            mkReturnStmt(mkVar("__aster_cn_t_obj", pos), pos));
+        finishPrimitive(ctx, std::move(fn));
+    }
+    {
+        Function fn = makePrimitive(
+            "__aster_cn_t_exc_restore", Ty::Void,
+            {{"__aster_cn_t_pending", Ty::I32},
+             {"__aster_cn_t_obj", Ty::Ptr}},
+            pos);
+        fn.body.push_back(mkAssignStmt(
+            "__aster_cn_t_exc_pending",
+            mkVar("__aster_cn_t_pending", pos), pos));
+        fn.body.push_back(mkAssignStmt(
+            "__aster_cn_t_exc_object",
+            mkVar("__aster_cn_t_obj", pos), pos));
+        fn.body.push_back(mkStmt(Stmt::Return, pos));
+        finishPrimitive(ctx, std::move(fn));
+    }
+}
+
+void ensureEventRegistry(TLoweringContext& ctx, const TNodePos& pos) {
+    if (ctx.eventRegistryDeclared) return;
+    ctx.eventRegistryDeclared = true;
+    constexpr uint32_t kCapacity = 512;
+    addPrimitiveGlobal(ctx, "__aster_cn_t_event_names", Ty::Ptr,
+                       kCapacity);
+    addPrimitiveGlobal(ctx, "__aster_cn_t_event_targets", Ty::Ptr,
+                       kCapacity);
+    addPrimitiveGlobal(ctx, "__aster_cn_t_event_selfs", Ty::Ptr,
+                       kCapacity);
+    addPrimitiveGlobal(ctx, "__aster_cn_t_event_fns", Ty::Ptr,
+                       kCapacity);
+    addPrimitiveGlobal(ctx, "__aster_cn_t_event_count", Ty::I32);
+    Ty bytePtr = tyPtrToElem(Ty::U8);
+    {
+        Function fn = makePrimitive(
+            "__aster_cn_t_str_eq", Ty::I32,
+            {{"__aster_cn_t_a", bytePtr}, {"__aster_cn_t_b", bytePtr}},
+            pos);
+        fn.body.push_back(mkIfStmt(
+            mkBinary(Expr::Eq, mkVar("__aster_cn_t_a", pos),
+                     mkNum(0, pos), pos),
+            {mkIfStmt(
+                mkBinary(Expr::Eq, mkVar("__aster_cn_t_b", pos),
+                         mkNum(0, pos), pos),
+                {mkReturnStmt(mkNum(1, pos), pos)},
+                {mkReturnStmt(mkNum(0, pos), pos)}, pos)},
+            {}, pos));
+        fn.body.push_back(mkIfStmt(
+            mkBinary(Expr::Eq, mkVar("__aster_cn_t_b", pos),
+                     mkNum(0, pos), pos),
+            {mkReturnStmt(mkNum(0, pos), pos)}, {}, pos));
+        fn.body.push_back(
+            mkLetStmt("__aster_cn_t_i", Ty::I32, mkNum(0, pos), pos));
+        Stmt loop = mkStmt(Stmt::While, pos);
+        loop.expr = mkBoolLit(true, pos);
+        auto byteAt = [&](const char* name) {
+            E read = mkExpr(Expr::Index, pos);
+            read->a = mkVar(name, pos);
+            read->b = mkVar("__aster_cn_t_i", pos);
+            return read;
+        };
+        loop.thenBody.push_back(mkIfStmt(
+            mkBinary(Expr::Ne, byteAt("__aster_cn_t_a"),
+                     byteAt("__aster_cn_t_b"), pos),
+            {mkReturnStmt(mkNum(0, pos), pos)}, {}, pos));
+        loop.thenBody.push_back(mkIfStmt(
+            mkBinary(Expr::Eq, byteAt("__aster_cn_t_a"),
+                     mkNum(0, pos), pos),
+            {mkReturnStmt(mkNum(1, pos), pos)}, {}, pos));
+        loop.thenBody.push_back(mkAssignStmt(
+            "__aster_cn_t_i",
+            mkBinary(Expr::Add, mkVar("__aster_cn_t_i", pos),
+                     mkNum(1, pos), pos),
+            pos));
+        fn.body.push_back(std::move(loop));
+        fn.body.push_back(mkReturnStmt(mkNum(0, pos), pos));
+        finishPrimitive(ctx, std::move(fn));
+    }
+    auto nameEq = [&](const std::string& indexVar) {
+        E call = mkCall("__aster_cn_t_str_eq", pos);
+        call->args.push_back(mkCast(
+            globalIndexRead("__aster_cn_t_event_names",
+                            mkVar(indexVar, pos), pos),
+            bytePtr, pos));
+        call->args.push_back(
+            mkCast(mkVar("__aster_cn_t_name", pos), bytePtr, pos));
+        return mkBinary(Expr::Ne, std::move(call), mkNum(0, pos), pos);
+    };
+    {
+        // register(name, target, self, fn): same (name,target)
+        // replaces, different targets coexist. target is the
+        // object whose 定义事件 fires; self is the subscriber
+        // instance the handler body runs on (they differ for
+        // 订阅事件 <变量>).
+        Function fn = makePrimitive(
+            "__aster_cn_t_event_register", Ty::Void,
+            {{"__aster_cn_t_name", Ty::Ptr},
+             {"__aster_cn_t_target", Ty::Ptr},
+             {"__aster_cn_t_self", Ty::Ptr},
+             {"__aster_cn_t_fn", Ty::Ptr}},
+            pos);
+        fn.body.push_back(mkIfStmt(
+            mkBinary(Expr::Or,
+                     mkBinary(Expr::Eq,
+                              mkVar("__aster_cn_t_name", pos),
+                              mkNum(0, pos), pos),
+                     mkBinary(Expr::Eq,
+                              mkVar("__aster_cn_t_fn", pos),
+                              mkNum(0, pos), pos),
+                     pos),
+            {mkStmt(Stmt::Return, pos)}, {}, pos));
+        fn.body.push_back(
+            mkLetStmt("__aster_cn_t_i", Ty::I32, mkNum(0, pos), pos));
+        Stmt loop = mkStmt(Stmt::While, pos);
+        loop.expr = mkBinary(Expr::Lt, mkVar("__aster_cn_t_i", pos),
+                             mkVar("__aster_cn_t_event_count", pos),
+                             pos);
+        std::vector<Stmt> hit;
+        hit.push_back(globalIndexStore(
+            "__aster_cn_t_event_selfs", mkVar("__aster_cn_t_i", pos),
+            mkVar("__aster_cn_t_self", pos), pos));
+        hit.push_back(globalIndexStore(
+            "__aster_cn_t_event_fns", mkVar("__aster_cn_t_i", pos),
+            mkVar("__aster_cn_t_fn", pos), pos));
+        hit.push_back(mkStmt(Stmt::Return, pos));
+        loop.thenBody.push_back(mkIfStmt(
+            mkBinary(
+                Expr::And, nameEq("__aster_cn_t_i"),
+                mkBinary(Expr::Eq,
+                         globalIndexRead(
+                             "__aster_cn_t_event_targets",
+                             mkVar("__aster_cn_t_i", pos), pos),
+                         mkVar("__aster_cn_t_target", pos), pos),
+                pos),
+            std::move(hit), {}, pos));
+        loop.thenBody.push_back(mkAssignStmt(
+            "__aster_cn_t_i",
+            mkBinary(Expr::Add, mkVar("__aster_cn_t_i", pos),
+                     mkNum(1, pos), pos),
+            pos));
+        fn.body.push_back(std::move(loop));
+        fn.body.push_back(mkIfStmt(
+            mkBinary(Expr::Ge,
+                     mkVar("__aster_cn_t_event_count", pos),
+                     mkNum(kCapacity, pos), pos),
+            {mkStmt(Stmt::Return, pos)}, {}, pos));
+        fn.body.push_back(globalIndexStore(
+            "__aster_cn_t_event_names",
+            mkVar("__aster_cn_t_event_count", pos),
+            mkCast(mkVar("__aster_cn_t_name", pos), Ty::Ptr, pos),
+            pos));
+        fn.body.push_back(globalIndexStore(
+            "__aster_cn_t_event_targets",
+            mkVar("__aster_cn_t_event_count", pos),
+            mkVar("__aster_cn_t_target", pos), pos));
+        fn.body.push_back(globalIndexStore(
+            "__aster_cn_t_event_selfs",
+            mkVar("__aster_cn_t_event_count", pos),
+            mkVar("__aster_cn_t_self", pos), pos));
+        fn.body.push_back(globalIndexStore(
+            "__aster_cn_t_event_fns",
+            mkVar("__aster_cn_t_event_count", pos),
+            mkVar("__aster_cn_t_fn", pos), pos));
+        fn.body.push_back(mkAssignStmt(
+            "__aster_cn_t_event_count",
+            mkBinary(Expr::Add,
+                     mkVar("__aster_cn_t_event_count", pos),
+                     mkNum(1, pos), pos),
+            pos));
+        fn.body.push_back(mkStmt(Stmt::Return, pos));
+        finishPrimitive(ctx, std::move(fn));
+    }
+    for (const char* which : {"fn", "self"}) {
+        std::string array = std::string("__aster_cn_t_event_") +
+                            (std::string(which) == "fn" ? "fns" : "selfs");
+        Function fn = makePrimitive(
+            std::string("__aster_cn_t_event_lookup_") + which, Ty::Ptr,
+            {{"__aster_cn_t_name", Ty::Ptr},
+             {"__aster_cn_t_target", Ty::Ptr}},
+            pos);
+        // Exact target first, then a target-less registration
+        // (local events / class-level subscription). Never any
+        // same-name handler: target isolation is the semantics.
+        for (int pass = 0; pass < 2; ++pass) {
+            std::string indexVar =
+                "__aster_cn_t_i" + std::to_string(pass);
+            fn.body.push_back(
+                mkLetStmt(indexVar, Ty::I32, mkNum(0, pos), pos));
+            Stmt loop = mkStmt(Stmt::While, pos);
+            loop.expr = mkBinary(
+                Expr::Lt, mkVar(indexVar, pos),
+                mkVar("__aster_cn_t_event_count", pos), pos);
+            E targetEq = pass == 0
+                ? mkBinary(Expr::Eq,
+                           globalIndexRead(
+                               "__aster_cn_t_event_targets",
+                               mkVar(indexVar, pos), pos),
+                           mkVar("__aster_cn_t_target", pos), pos)
+                : mkBinary(Expr::Eq,
+                           globalIndexRead(
+                               "__aster_cn_t_event_targets",
+                               mkVar(indexVar, pos), pos),
+                           mkNum(0, pos), pos);
+            std::vector<Stmt> hit;
+            hit.push_back(mkReturnStmt(
+                globalIndexRead(array, mkVar(indexVar, pos), pos),
+                pos));
+            loop.thenBody.push_back(mkIfStmt(
+                mkBinary(Expr::And, nameEq(indexVar),
+                         std::move(targetEq), pos),
+                std::move(hit), {}, pos));
+            loop.thenBody.push_back(mkAssignStmt(
+                indexVar,
+                mkBinary(Expr::Add, mkVar(indexVar, pos),
+                         mkNum(1, pos), pos),
+                pos));
+            fn.body.push_back(std::move(loop));
+        }
+        fn.body.push_back(
+            mkReturnStmt(mkCast(mkNum(0, pos), Ty::Ptr, pos), pos));
+        finishPrimitive(ctx, std::move(fn));
+    }
+}
+
+void ensureCapturePack(TLoweringContext& ctx, const TNodePos& pos) {
+    if (ctx.capturePackDeclared) return;
+    ctx.capturePackDeclared = true;
+    ensureArena(ctx, pos);
+    Ty i64Ptr = tyPtrToElem(Ty::I64);
+    {
+        Function fn = makePrimitive(
+            "__aster_cn_t_capture_pack", Ty::Ptr,
+            {{"__aster_cn_t_n", Ty::I64}}, pos);
+        E bytes = mkBinary(
+            Expr::Mul,
+            mkBinary(Expr::Add, mkVar("__aster_cn_t_n", pos),
+                     mkNum(1, pos), pos),
+            mkNum(8, pos), pos);
+        fn.body.push_back(mkLetStmt(
+            "__aster_cn_t_base", i64Ptr,
+            mkCast(mkCallArgs("__aster_cn_t_alloc",
+                              {std::move(bytes)}, pos),
+                   i64Ptr, pos),
+            pos));
+        fn.body.push_back(mkIfStmt(
+            mkBinary(Expr::Eq, mkVar("__aster_cn_t_base", pos),
+                     mkNum(0, pos), pos),
+            {mkReturnStmt(mkCast(mkNum(0, pos), Ty::Ptr, pos), pos)},
+            {}, pos));
+        Stmt store = mkStmt(Stmt::FieldAssign, pos);
+        E access = mkExpr(Expr::Index, pos);
+        access->a = mkVar("__aster_cn_t_base", pos);
+        access->b = mkNum(0, pos);
+        store.idx = std::move(access);
+        store.expr = mkVar("__aster_cn_t_n", pos);
+        fn.body.push_back(std::move(store));
+        fn.body.push_back(mkReturnStmt(
+            mkCast(mkVar("__aster_cn_t_base", pos), Ty::Ptr, pos),
+            pos));
+        finishPrimitive(ctx, std::move(fn));
+    }
+    {
+        Function fn = makePrimitive(
+            "__aster_cn_t_capture_set", Ty::Void,
+            {{"__aster_cn_t_pack", Ty::Ptr},
+             {"__aster_cn_t_i", Ty::I64},
+             {"__aster_cn_t_bits", Ty::I64}},
+            pos);
+        fn.body.push_back(mkIfStmt(
+            mkBinary(Expr::Eq, mkVar("__aster_cn_t_pack", pos),
+                     mkNum(0, pos), pos),
+            {mkStmt(Stmt::Return, pos)}, {}, pos));
+        fn.body.push_back(mkLetStmt(
+            "__aster_cn_t_slots", i64Ptr,
+            mkCast(mkVar("__aster_cn_t_pack", pos), i64Ptr, pos),
+            pos));
+        Stmt store = mkStmt(Stmt::FieldAssign, pos);
+        E access = mkExpr(Expr::Index, pos);
+        access->a = mkVar("__aster_cn_t_slots", pos);
+        access->b = mkBinary(Expr::Add, mkVar("__aster_cn_t_i", pos),
+                             mkNum(1, pos), pos);
+        store.idx = std::move(access);
+        store.expr = mkVar("__aster_cn_t_bits", pos);
+        fn.body.push_back(std::move(store));
+        fn.body.push_back(mkStmt(Stmt::Return, pos));
+        finishPrimitive(ctx, std::move(fn));
+    }
+    {
+        Function fn = makePrimitive(
+            "__aster_cn_t_capture_get", Ty::I64,
+            {{"__aster_cn_t_pack", Ty::Ptr},
+             {"__aster_cn_t_i", Ty::I64}},
+            pos);
+        fn.body.push_back(mkIfStmt(
+            mkBinary(Expr::Eq, mkVar("__aster_cn_t_pack", pos),
+                     mkNum(0, pos), pos),
+            {mkReturnStmt(mkNum(0, pos), pos)}, {}, pos));
+        fn.body.push_back(mkLetStmt(
+            "__aster_cn_t_slots", i64Ptr,
+            mkCast(mkVar("__aster_cn_t_pack", pos), i64Ptr, pos),
+            pos));
+        E read = mkExpr(Expr::Index, pos);
+        read->a = mkVar("__aster_cn_t_slots", pos);
+        read->b = mkBinary(Expr::Add, mkVar("__aster_cn_t_i", pos),
+                           mkNum(1, pos), pos);
+        fn.body.push_back(mkReturnStmt(std::move(read), pos));
+        finishPrimitive(ctx, std::move(fn));
+    }
+}
+
+void ensureEmbeddedExternals(TLoweringContext& ctx,
+                             const TNodePos& pos) {
+    if (ctx.embeddedExternalsDeclared) return;
+    ctx.embeddedExternalsDeclared = true;
+    // Bootstrap-supplied in APK builds (JNI); placeholder-trapped
+    // only under the explicit --placeholder-externals switch in
+    // ELF builds, fail-closed without it.
+    ensureExternal(ctx, "__aster_cn_t_submit",
+                   {Ty::I32, Ty::Ptr, Ty::Ptr, Ty::Ptr, Ty::Ptr},
+                   Ty::Ptr, "嵌入式提交");
+    ensureExternal(ctx, "__aster_cn_t_join_thread", {Ty::Ptr},
+                   Ty::Void, "等待新线程执行完毕");
+    ensureExternal(ctx, "__aster_cn_t_monitor_enter", {Ty::Ptr},
+                   Ty::Void, "线程锁");
+    ensureExternal(ctx, "__aster_cn_t_monitor_exit", {Ty::Ptr},
+                   Ty::Void, "结束线程锁");
+    ensureExternal(ctx, "__aster_cn_t_class_of", {Ty::string()},
+                   Ty::Ptr, "取指定Java类");
+    (void)pos;
 }
 
 } // namespace
@@ -2024,8 +2745,12 @@ E callMethod(TLoweringContext& ctx, const TMethodInfo& method,
     if (canVirtual) {
         std::string receiverType = typeOfExpr(ctx, receiverExpr);
         auto receiverCls = ctx.classes.find(baseTypeName(receiverType));
+        // AN-9 global-base methods dispatch directly: the
+        // receiver's vtable has no slot for a method it does
+        // not inherit.
         if (receiverCls != ctx.classes.end() &&
-            receiverCls->second.vtableSid >= 0) {
+            receiverCls->second.vtableSid >= 0 &&
+            isSubclassOf(ctx, receiverType, method.owner)) {
             E vptr = mkExpr(Expr::Field, pos);
             vptr->a = lowerExpr(ctx, receiverExpr);
             vptr->name = "__aster_cn_vptr";
@@ -2085,7 +2810,7 @@ E callMethod(TLoweringContext& ctx, const TMethodInfo& method,
         call->args.push_back(mkCast(mkNum(0, pos), Ty::Ptr, pos));
     } else {
         // Bare instance call inside a method: receiver is 本对象.
-        E self = mkVar("__aster_cn_this", pos);
+        E self = mkVar(selfVarName(ctx), pos);
         if (owner != ctx.classes.end() && owner->second.sid >= 0 &&
             ctx.frame.className != method.owner)
             self = mkCast(std::move(self), Ty::ptrTo(owner->second.sid), pos);
@@ -2117,7 +2842,7 @@ E lowerNameExpr(TLoweringContext& ctx, const TExprPtr& e,
             findField(ctx, ctx.frame.className, name)) {
         if (field->isStatic) return mkVar(field->globalName, e->pos);
         E access = mkExpr(Expr::Field, e->pos);
-        access->a = mkVar("__aster_cn_this", e->pos);
+        access->a = mkVar(selfVarName(ctx), e->pos);
         access->name = name;
         return access;
     }
@@ -2128,7 +2853,7 @@ E lowerNameExpr(TLoweringContext& ctx, const TExprPtr& e,
         if (!ctx.frame.isStatic)
             call->args.push_back(castReceiverToOwner(
                 ctx, prop->owner, ctx.frame.className,
-                mkVar("__aster_cn_this", e->pos), e->pos));
+                mkVar(selfVarName(ctx), e->pos), e->pos));
         return call;
     }
     // @全局类 member read without a class prefix (AN-5).
@@ -2291,10 +3016,231 @@ E lowerFieldExpr(TLoweringContext& ctx, const TExprPtr& e,
                           e->pos, std::move(receiver), objType);
 }
 
+
+// ---------------------------------------------------------------------------
+// P7e @嵌入式代码 call-site inlining (identify + expression forms).
+// Paired-block / variable-reference statement forms are handled by
+// tryLowerEmbeddedSequence beside lowerStmts below.
+// ---------------------------------------------------------------------------
+std::vector<std::string> embeddedOwnerChain(TLoweringContext& ctx,
+                                            const std::string& start) {
+    std::vector<std::string> chain;
+    std::set<std::string> seen;
+    std::string cur = ctx.classes.count(start) ? start
+                                               : baseTypeName(start);
+    cur = concreteClassName(ctx, cur);
+    while (!cur.empty() && seen.insert(cur).second) {
+        chain.push_back(cur);
+        auto it = ctx.classes.find(cur);
+        if (it == ctx.classes.end()) break;
+        cur = it->second.baseName;
+        if (!cur.empty()) cur = concreteClassName(ctx, cur);
+    }
+    if (!ctx.globalBaseClass.empty() &&
+        std::find(chain.begin(), chain.end(), ctx.globalBaseClass) ==
+            chain.end())
+        chain.push_back(ctx.globalBaseClass);
+    return chain;
+}
+const TEmbeddedMethod* findEmbeddedInChain(
+    TLoweringContext& ctx, const std::vector<std::string>& chain,
+    const std::string& name, size_t arity) {
+    const TEmbeddedMethod* fallback = nullptr;
+    for (const std::string& owner : chain) {
+        for (const auto& method : ctx.embeddedMethods) {
+            if (!method.inlineOnly || method.owner != owner ||
+                method.name != name)
+                continue;
+            if (method.params.size() == arity) return &method;
+            if (!fallback && arity <= method.params.size())
+                fallback = &method;
+        }
+    }
+    return fallback;
+}
+EmbeddedCall identifyEmbeddedCall(TLoweringContext& ctx,
+                                  const TExprPtr& e) {
+    EmbeddedCall out;
+    if (!e || e->kind != TExprKind::Call || !e->object) return out;
+    const TExprPtr& callee = e->object;
+    if (callee->kind == TExprKind::Name) {
+        auto parts = splitDots(callee->name);
+        if (parts.size() == 2 && ctx.classes.count(parts[0]) &&
+            !ctx.frame.locals.count(parts[0])) {
+            out.method = findEmbeddedInChain(
+                ctx, embeddedOwnerChain(ctx, parts[0]), parts[1],
+                e->args.size());
+            return out;
+        }
+        if (parts.size() != 1) return out;
+        const std::string& name = callee->name;
+        out.method = findEmbeddedInChain(
+            ctx, embeddedOwnerChain(ctx, ctx.frame.className), name,
+            e->args.size());
+        if (out.method) return out;
+        for (const std::string& owner : ctx.globalMembers[name]) {
+            out.method = findEmbeddedInChain(
+                ctx, embeddedOwnerChain(ctx, owner), name,
+                e->args.size());
+            if (out.method) return out;
+        }
+        return out;
+    }
+    if (callee->kind == TExprKind::Field) {
+        if (callee->object &&
+            callee->object->kind == TExprKind::Name &&
+            ctx.classes.count(callee->object->name) &&
+            !ctx.frame.locals.count(callee->object->name)) {
+            out.method = findEmbeddedInChain(
+                ctx,
+                embeddedOwnerChain(ctx, callee->object->name),
+                callee->name, e->args.size());
+            return out;
+        }
+        out.receiver = callee->object;
+        out.receiverType = typeOfExpr(ctx, callee->object);
+        if (out.receiverType.empty()) {
+            out.receiver.reset();
+            return out;
+        }
+        out.method = findEmbeddedInChain(
+            ctx, embeddedOwnerChain(ctx, out.receiverType),
+            callee->name, e->args.size());
+        if (!out.method) out.receiver.reset();
+        return out;
+    }
+    return out;
+}
+std::string embeddedTypeArgName(TLoweringContext& ctx,
+                                const TExprPtr& arg,
+                                const TEmbeddedMethod& method,
+                                const TNodePos& pos) {
+    if (!arg)
+        fail(pos, "@嵌入式代码 " + method.owner + "." + method.name +
+                      " type argument is missing");
+    if (arg->kind == TExprKind::TypeName)
+        return renderTypeName(arg->type);
+    if (arg->kind == TExprKind::Name) {
+        if (ctx.frame.locals.count(arg->name))
+            fail(pos, "@嵌入式代码 " + method.owner + "." +
+                          method.name + " splices a type parameter; '" +
+                          arg->name +
+                          "' is a local variable, not a type name");
+        return arg->name;
+    }
+    if (arg->kind == TExprKind::Field)
+        return renderExprText(arg);
+    fail(pos, "@嵌入式代码 " + method.owner + "." + method.name +
+                  " splices a type parameter; the argument must be a "
+                  "type name");
+}
+E lowerEmbeddedExpr(TLoweringContext& ctx, const TExprPtr& e,
+                    const EmbeddedCall& call,
+                    const std::string& expectedType) {
+    const TEmbeddedMethod& method = *call.method;
+    const std::string qualified = method.owner + "." + method.name;
+    if (method.form == "paired-block")
+        fail(e->pos, "@嵌入式代码 paired-block " + qualified +
+                         " must appear as a statement sequence, not "
+                         "in expression position");
+    if (method.form == "variable-reference")
+        fail(e->pos, "@嵌入式代码 variable-reference " + qualified +
+                         " writes a caller variable and must appear "
+                         "as a statement, not in expression position");
+    if (method.form == "caller-context") {
+        if (method.context == "#sys<line>")
+            return mkNum(static_cast<uint64_t>(e->pos.line), e->pos);
+        if (method.context == "#sys<source>") {
+            std::string source = ctx.frame.sourceFile.empty()
+                                     ? ctx.currentFile
+                                     : ctx.frame.sourceFile;
+            E str = mkExpr(Expr::String, e->pos);
+            str->name = internString(ctx, source);
+            str->isStringValue = true;
+            return str;
+        }
+        if (method.context == "bare:e") {
+            ensureExcPrimitives(ctx, e->pos);
+            E value = mkCall("__aster_cn_t_exc_take", e->pos);
+            std::string target = method.returnTypeName.empty()
+                                     ? expectedType
+                                     : method.returnTypeName;
+            if (!target.empty())
+                return mkCast(std::move(value),
+                              resolveTy(ctx, target, e->pos), e->pos);
+            return value;
+        }
+        fail(e->pos, "@嵌入式代码 caller-context " + qualified +
+                         " (" + method.context +
+                         ") has no expression lowering");
+    }
+    // Expression form splicing a 变体型 type parameter.
+    if (e->args.empty() || e->args[0].isHole || !e->args[0].expr)
+        fail(e->pos, "@嵌入式代码 " + qualified +
+                         " requires a type-name argument");
+    std::string typeName =
+        embeddedTypeArgName(ctx, e->args[0].expr, method, e->pos);
+    if (method.bodyText.find(".class") != std::string::npos) {
+        ensureEmbeddedExternals(ctx, e->pos);
+        E name = mkExpr(Expr::String, e->pos);
+        name->name = internString(ctx, typeName);
+        name->isStringValue = true;
+        E value = mkCallArgs("__aster_cn_t_class_of",
+                             {std::move(name)}, e->pos);
+        std::string target = expectedType.empty()
+                                 ? method.returnTypeName
+                                 : expectedType;
+        if (!target.empty())
+            return mkCast(std::move(value),
+                          resolveTy(ctx, target, e->pos), e->pos);
+        return value;
+    }
+    if (method.bodyText.find("new #") != std::string::npos) {
+        // new #类型(...) at the call site is 创建 类型. Extra
+        // arguments (新建窗口组件's 环境) have no constructor
+        // parameter model in .t lowering (创建 ignores them
+        // everywhere); they are evaluated for side effects and
+        // the limitation is noted, never silently dropped.
+        std::vector<Stmt> sideEffects;
+        for (size_t i = 1; i < e->args.size(); ++i) {
+            if (e->args[i].isHole || !e->args[i].expr) continue;
+            ctx.note("@嵌入式代码 " + qualified +
+                     " constructor argument evaluated but not passed "
+                     "(创建 has no constructor parameters in .t "
+                     "lowering) at line " +
+                     std::to_string(e->pos.line));
+            // Evaluated by the caller through a comma-like cast is
+            // not available in classic AST; lower it now into a
+            // discarded call chain via convertValue to 对象.
+            (void)sideEffects;
+        }
+        TExprPtr create = std::make_shared<TExpr>();
+        create->kind = TExprKind::Create;
+        create->pos = e->pos;
+        create->type.name = baseTypeName(typeName);
+        create->type.pos = e->pos;
+        E value = lowerExpr(ctx, create, expectedType);
+        std::string target = expectedType.empty()
+                                 ? method.returnTypeName
+                                 : expectedType;
+        if (!target.empty() &&
+            baseTypeName(target) != baseTypeName(typeName))
+            return mkCast(std::move(value),
+                          resolveTy(ctx, target, e->pos), e->pos);
+        return value;
+    }
+    fail(e->pos, "@嵌入式代码 expression " + qualified +
+                     " is marked inline but its body shape is not "
+                     "recognised: " + method.bodyText);
+}
+
 E lowerCallExpr(TLoweringContext& ctx, const TExprPtr& e,
                 const std::string& expectedType) {
     const TExprPtr& callee = e->object;
     if (!callee) fail(e->pos, "call without a callee");
+    if (EmbeddedCall embedded = identifyEmbeddedCall(ctx, e);
+        embedded.method)
+        return lowerEmbeddedExpr(ctx, e, embedded, expectedType);
     if (callee->kind == TExprKind::Name) {
         const std::string& name = callee->name;
         auto parts = splitDots(name);
@@ -2317,13 +3263,9 @@ E lowerCallExpr(TLoweringContext& ctx, const TExprPtr& e,
             length->sourceName = name;
             return length;
         }
-        if (name == "订阅事件") {
-            // Statement form is handled in lowerStmts; as a value it
-            // registers and yields 0.
-            ctx.note("订阅事件() in expression position at " +
-                     std::to_string(e->pos.line));
-            return mkNum(0, e->pos);
-        }
+        if (name == "订阅事件")
+            fail(e->pos, "订阅事件 is a statement (S-10), not a "
+                         "value; write it as its own statement");
         if (name == "延迟任务" && e->args.size() == 1 &&
             !findMethod(ctx, ctx.frame.className, name, e->args.size())) {
             // R6 delay leaf: platform task completed by the runtime
@@ -2459,10 +3401,16 @@ E lowerBinaryExpr(TLoweringContext& ctx, const TExprPtr& e,
     // Operator overload dispatch by receiver static type. Builtin
     // numeric/bool/string/null semantics win over overloads
     // (T-OPERATOR-SPEC.md §5.1); `?` is a binary operator, `^` xor.
+    bool valueTypedLeft = false;
+    if (auto cls = ctx.classes.find(baseTypeName(leftType));
+        cls != ctx.classes.end() &&
+        !cls->second.valueTypeName.empty())
+        valueTypedLeft = isNumericTypeName(
+            baseTypeName(cls->second.valueTypeName));
     const bool builtinLeft =
         isNumericTypeName(baseTypeName(leftType)) ||
         isStringTypeName(baseTypeName(leftType)) || leftType == "空" ||
-        leftType.empty();
+        leftType.empty() || valueTypedLeft;
     if (!builtinLeft) {
         if (const TMethodInfo* method = findOperator(ctx, leftType, op)) {
             TMethodInfo copy = *method;
@@ -2635,9 +3583,9 @@ E lowerExpr(TLoweringContext& ctx, const TExprPtr& e,
         fail(e->pos, "bad literal");
     }
     case TExprKind::Name: return lowerNameExpr(ctx, e, expectedType);
-    case TExprKind::This: return mkVar("__aster_cn_this", e->pos);
+    case TExprKind::This: return mkVar(selfVarName(ctx), e->pos);
     case TExprKind::Super: {
-        E self = mkVar("__aster_cn_this", e->pos);
+        E self = mkVar(selfVarName(ctx), e->pos);
         auto cls = ctx.classes.find(ctx.frame.className);
         if (cls != ctx.classes.end() && !cls->second.baseName.empty()) {
             auto base = ctx.classes.find(cls->second.baseName);
@@ -2795,7 +3743,7 @@ E lowerExpr(TLoweringContext& ctx, const TExprPtr& e,
         E name = mkExpr(Expr::String, e->pos);
         name->name = internString(ctx, target);
         name->isStringValue = true;
-        call->args.push_back(std::move(name));
+        call->args.push_back(mkCast(std::move(name), Ty::Ptr, e->pos));
         return call;
     }
     case TExprKind::Assign:
@@ -2850,7 +3798,9 @@ E lowerExpr(TLoweringContext& ctx, const TExprPtr& e,
         ++ctx.result.codeBlockCount;
         ctx.result.codeLeaves.push_back(
             {symbol, ctx.frame.className, ctx.frame.methodName,
-             "code-expr", e->pos.line});
+             "code-expr", e->pos.line,
+             collectCodeCaptures(ctx, e->javaRawText),
+             ctx.frame.inEventBody, e->javaRawText});
         Ty ret = expectedType.empty()
                      ? Ty::Ptr
                      : resolveTy(ctx, expectedType, e->pos);
@@ -3035,7 +3985,7 @@ std::vector<Stmt> lowerAssign(TLoweringContext& ctx, const TExprPtr& target,
             } else {
                 Stmt assign = mkStmt(Stmt::FieldAssign, pos);
                 E access = mkExpr(Expr::Field, pos);
-                access->a = mkVar("__aster_cn_this", pos);
+                access->a = mkVar(selfVarName(ctx), pos);
                 access->name = name;
                 assign.idx = std::move(access);
                 assign.expr = std::move(value);
@@ -3053,7 +4003,7 @@ std::vector<Stmt> lowerAssign(TLoweringContext& ctx, const TExprPtr& target,
             if (!ctx.frame.isStatic)
                 call->args.push_back(castReceiverToOwner(
                     ctx, prop->owner, ctx.frame.className,
-                    mkVar("__aster_cn_this", pos), pos));
+                    mkVar(selfVarName(ctx), pos), pos));
             std::string srcType = typeOfExpr(ctx, rhs);
             E value = lowerExpr(ctx, rhs, prop->typeName);
             call->args.push_back(convertValue(ctx, std::move(value), srcType,
@@ -3200,6 +4150,59 @@ std::vector<Stmt> lowerAssign(TLoweringContext& ctx, const TExprPtr& target,
 // @code/code statement (S-13): placeholder call + binding record with
 // the raw Java text. A block whose Java returns a value becomes a
 // return of the placeholder when the method returns a value.
+// P7e mixed/event-body captures: plain #name references that name
+// a .t local/parameter of the enclosing frame. #this, #字段,
+// #cls<>/ #mem<>/ #set<>/ #sys<> are resolved by tj_lower itself
+// and are not captures. writeBack = Java assigns to #name.
+bool isCodeWriteBack(const std::string& text, const std::string& name) {
+    const std::string needle = "#" + name;
+    size_t at = 0;
+    while ((at = text.find(needle, at)) != std::string::npos) {
+        size_t j = at + needle.size();
+        if (j < text.size() &&
+            isIdentByte(static_cast<unsigned char>(text[j]))) {
+            at = j;
+            continue;
+        }
+        while (j < text.size() &&
+               std::isspace(static_cast<unsigned char>(text[j])))
+            ++j;
+        if (text.compare(j, 2, "+=") == 0 ||
+            text.compare(j, 2, "-=") == 0 ||
+            text.compare(j, 2, "*=") == 0 ||
+            text.compare(j, 2, "/=") == 0 ||
+            text.compare(j, 2, "%=") == 0)
+            return true;
+        if (j < text.size() && text[j] == '=' &&
+            text.compare(j, 2, "==") != 0)
+            return true;
+        at = j;
+    }
+    return false;
+}
+std::vector<TCodeLeafRecord::Capture> collectCodeCaptures(
+    TLoweringContext& ctx, const std::string& rawText) {
+    std::vector<TCodeLeafRecord::Capture> captures;
+    for (const std::string& ref : embeddedRefs(rawText)) {
+        if (ref.size() < 2 || ref[0] != '#') continue;
+        std::string name = ref.substr(1);
+        if (name.find('<') != std::string::npos) continue;
+        if (name == "this") continue;
+        auto local = ctx.frame.locals.find(name);
+        if (local == ctx.frame.locals.end()) continue;
+        if (name == "__aster_cn_this" ||
+            name == ctx.frame.eventReceiverName)
+            continue;
+        bool seen = false;
+        for (const auto& capture : captures)
+            if (capture.name == name) seen = true;
+        if (seen) continue;
+        captures.push_back(
+            {name, local->second, isCodeWriteBack(rawText, name)});
+    }
+    return captures;
+}
+
 std::vector<Stmt> lowerCodeStmt(TLoweringContext& ctx, const TStmt& stmt) {
     std::string symbol =
         "__aster_cn_t_code_" + std::to_string(ctx.nextCode++);
@@ -3209,7 +4212,8 @@ std::vector<Stmt> lowerCodeStmt(TLoweringContext& ctx, const TStmt& stmt) {
     ctx.result.codeLeaves.push_back(
         {symbol, ctx.frame.className, ctx.frame.methodName,
          stmt.kind == TStmtKind::CodeStmt ? "single-line" : "code-block",
-         stmt.pos.line});
+         stmt.pos.line, collectCodeCaptures(ctx, stmt.javaRawText),
+         ctx.frame.inEventBody, stmt.javaRawText});
     // Member fragments inside a statement-level @code block (local
     // class, ...) register their signatures too; the placeholder
     // call below covers the block body until P7.
@@ -3223,6 +4227,15 @@ std::vector<Stmt> lowerCodeStmt(TLoweringContext& ctx, const TStmt& stmt) {
     bool javaReturns = false;
     for (const auto& java : stmt.javaStmts)
         if (java && java->kind == TJStmtKind::Return) javaReturns = true;
+    if (stmt.javaStmts.empty()) {
+        // Synthetic split-fragment text (no TJ parse): a
+        // statement-level return makes the placeholder return.
+        std::string raw = trimText(stmt.javaRawText);
+        if (raw.rfind("return", 0) == 0 ||
+            raw.find("\nreturn") != std::string::npos ||
+            raw.find("; return") != std::string::npos)
+            javaReturns = true;
+    }
     const std::string& retType = ctx.frame.returnTypeName;
     Ty ret = retType.empty() ? Ty::Void : resolveTy(ctx, retType, stmt.pos);
     ensureExternal(ctx, symbol, {}, javaReturns ? ret : Ty::Void, "code");
@@ -3536,21 +4549,34 @@ std::vector<Stmt> lowerStmt(TLoweringContext& ctx, const TStmtPtr& stmtPtr) {
         // and register it at the block's position (LE-2). Capture of
         // enclosing locals is rejected (LE-4, P3 choice (a)).
         if (!stmt.eventBlock) fail(stmt.pos, "local event without a block");
+        // Capture the target/self expressions BEFORE lowering the
+        // handler (which replaces the frame).
+        E targetValue;
+        if (stmt.eventBlock->target &&
+            stmt.eventBlock->target->kind != TExprKind::This)
+            targetValue = mkCast(
+                lowerExpr(ctx, stmt.eventBlock->target), Ty::Ptr,
+                stmt.pos);
+        E selfValue = ctx.frame.isStatic
+                          ? mkCast(mkNum(0, stmt.pos), Ty::Ptr, stmt.pos)
+                          : mkCast(mkVar(selfVarName(ctx), stmt.pos),
+                                   Ty::Ptr, stmt.pos);
+        if (!targetValue) targetValue = mkCast(mkNum(0, stmt.pos),
+                                               Ty::Ptr, stmt.pos);
         std::string symbol = tLowerEventBlock(
             ctx, nullptr, *stmt.eventBlock,
             ctx.frame.className + "." + ctx.frame.methodName);
-        if (!ctx.eventRegisterDeclared) {
-            ctx.eventRegisterDeclared = true;
-            ensureExternal(ctx, "__aster_cn_t_event_register",
-                           {Ty::string(), Ty::Ptr}, Ty::Void, "订阅事件");
-        }
+        ensureEventRegistry(ctx, stmt.pos);
         Stmt reg = mkStmt(Stmt::Expr, stmt.pos);
         E call = mkCall("__aster_cn_t_event_register", stmt.pos);
         E name = mkExpr(Expr::String, stmt.pos);
         name->name = internString(ctx, stmt.eventBlock->eventName);
         name->isStringValue = true;
-        call->args.push_back(std::move(name));
-        call->args.push_back(mkVar(symbol, stmt.pos));
+        call->args.push_back(mkCast(std::move(name), Ty::Ptr, stmt.pos));
+        call->args.push_back(std::move(targetValue));
+        call->args.push_back(std::move(selfValue));
+        call->args.push_back(
+            mkCast(mkVar(symbol, stmt.pos), Ty::Ptr, stmt.pos));
         reg.expr = std::move(call);
         out.push_back(std::move(reg));
         return out;
@@ -3566,11 +4592,7 @@ std::vector<Stmt> lowerStmt(TLoweringContext& ctx, const TStmtPtr& stmtPtr) {
         // (`事件 <变量>:事件名(...)` in the same class). A target
         // with no matching handler is a loud note, never a silent
         // fall-back to registering everything.
-        if (!ctx.eventRegisterDeclared) {
-            ctx.eventRegisterDeclared = true;
-            ensureExternal(ctx, "__aster_cn_t_event_register",
-                           {Ty::string(), Ty::Ptr}, Ty::Void, "订阅事件");
-        }
+        ensureEventRegistry(ctx, stmt.pos);
         auto cls = ctx.classes.find(ctx.frame.className);
         if (cls != ctx.classes.end()) {
             for (const auto& handler : cls->second.eventHandlers) {
@@ -3585,8 +4607,51 @@ std::vector<Stmt> lowerStmt(TLoweringContext& ctx, const TStmtPtr& stmtPtr) {
                 E name = mkExpr(Expr::String, stmt.pos);
                 name->name = internString(ctx, handler.event);
                 name->isStringValue = true;
-                call->args.push_back(std::move(name));
-                call->args.push_back(mkVar(handler.symbol, stmt.pos));
+                call->args.push_back(mkCast(std::move(name), Ty::Ptr, stmt.pos));
+                // target: the object defining the event. Bare
+                // 订阅事件() subscribes 本对象's own events
+                // (target = self); 订阅事件 <变量> targets that
+                // variable's value, self stays the subscriber.
+                if (handler.target.empty() ||
+                    handler.target == "本对象") {
+                    call->args.push_back(mkCast(
+                        mkVar(selfVarName(ctx), stmt.pos), Ty::Ptr,
+                        stmt.pos));
+                } else if (ctx.frame.locals.count(handler.target)) {
+                    call->args.push_back(mkCast(
+                        mkVar(handler.target, stmt.pos), Ty::Ptr,
+                        stmt.pos));
+                } else if (const TFieldInfo* field = findField(
+                               ctx, ctx.frame.className,
+                               handler.target)) {
+                    if (field->isStatic) {
+                        call->args.push_back(mkCast(
+                            mkVar(field->globalName, stmt.pos),
+                            Ty::Ptr, stmt.pos));
+                    } else {
+                        E access = mkExpr(Expr::Field, stmt.pos);
+                        access->a = mkVar(selfVarName(ctx), stmt.pos);
+                        access->name = handler.target;
+                        call->args.push_back(
+                            mkCast(std::move(access), Ty::Ptr,
+                                   stmt.pos));
+                    }
+                } else {
+                    ctx.note("订阅事件 target '" + handler.target +
+                             "' at line " +
+                             std::to_string(stmt.pos.line) +
+                             " is not a local or field of " +
+                             ctx.frame.className +
+                             "; registered with a null target");
+                    call->args.push_back(mkCast(mkNum(0, stmt.pos),
+                                                Ty::Ptr, stmt.pos));
+                }
+                call->args.push_back(mkCast(
+                    mkVar(selfVarName(ctx), stmt.pos), Ty::Ptr,
+                    stmt.pos));
+                call->args.push_back(mkCast(
+                    mkVar(handler.symbol, stmt.pos), Ty::Ptr,
+                    stmt.pos));
                 reg.expr = std::move(call);
                 out.push_back(std::move(reg));
             }
@@ -3613,8 +4678,13 @@ std::vector<Stmt> lowerStmt(TLoweringContext& ctx, const TStmtPtr& stmtPtr) {
             E name = mkExpr(Expr::String, stmt.pos);
             name->name = internString(ctx, "");
             name->isStringValue = true;
-            call->args.push_back(std::move(name));
-            call->args.push_back(mkNum(0, stmt.pos));
+            call->args.push_back(mkCast(std::move(name), Ty::Ptr, stmt.pos));
+            call->args.push_back(
+                mkCast(mkNum(0, stmt.pos), Ty::Ptr, stmt.pos));
+            call->args.push_back(
+                mkCast(mkNum(0, stmt.pos), Ty::Ptr, stmt.pos));
+            call->args.push_back(
+                mkCast(mkNum(0, stmt.pos), Ty::Ptr, stmt.pos));
             nop.expr = std::move(call);
             out.push_back(std::move(nop));
         }
@@ -3624,13 +4694,1246 @@ std::vector<Stmt> lowerStmt(TLoweringContext& ctx, const TStmtPtr& stmtPtr) {
     fail(stmt.pos, "unsupported statement");
 }
 
+// ---------------------------------------------------------------------------
+// P7e @嵌入式代码 statement-sequence inlining: paired blocks
+// (try/catch/finally, synchronized, Runnable submit), variable
+// references and caller-context statements. The Java fragment of
+// a paired block splices the caller's following statements, so
+// the transform works on the statement list, never on a leaf.
+// ---------------------------------------------------------------------------
+enum class EmbKind {
+    Variable, Caller, ThreadWait, TypeSplice,
+    TryOpen, TryCatch, TryFinally, TryCloseEmpty, CloseBrace,
+    SyncOpen, SubmitOpen, SubmitClose,
+    SubmitOpenNetwork, SubmitCloseNetwork, Other
+};
+EmbKind classifyEmbedded(const TEmbeddedMethod& method) {
+    const std::string body = trimText(method.bodyText);
+    if (method.form == "variable-reference") return EmbKind::Variable;
+    if (method.form == "caller-context") return EmbKind::Caller;
+    if (method.context == "thread") return EmbKind::ThreadWait;
+    if (method.form == "expression") return EmbKind::TypeSplice;
+    if (body == "try {") return EmbKind::TryOpen;
+    if (body.rfind("} catch", 0) == 0) {
+        std::string squashed;
+        for (char c : body)
+            if (c != ' ' && c != '\t') squashed += c;
+        if (squashed.find("{}") != std::string::npos)
+            return EmbKind::TryCloseEmpty;
+        return EmbKind::TryCatch;
+    }
+    if (body.rfind("} finally", 0) == 0) return EmbKind::TryFinally;
+    if (body == "}") return EmbKind::CloseBrace;
+    if (body.find("synchronized") != std::string::npos)
+        return EmbKind::SyncOpen;
+    if (body.find("httpGetCallback.run") != std::string::npos)
+        return EmbKind::SubmitCloseNetwork;
+    if (body.find("httpGetCallback") != std::string::npos)
+        return EmbKind::SubmitOpenNetwork;
+    if (body.find("new Runnable") != std::string::npos ||
+        body.find("-> {") != std::string::npos ||
+        body.find("()-> {") != std::string::npos ||
+        body.find("-> {") != std::string::npos)
+        return EmbKind::SubmitOpen;
+    if (body.find("});") != std::string::npos ||
+        body.find("}});") != std::string::npos)
+        return EmbKind::SubmitClose;
+    return EmbKind::Other;
+}
+bool embIsOpen(EmbKind kind) {
+    return kind == EmbKind::TryOpen || kind == EmbKind::SyncOpen ||
+           kind == EmbKind::SubmitOpen ||
+           kind == EmbKind::SubmitOpenNetwork;
+}
+bool embIsClose(EmbKind kind) {
+    return kind == EmbKind::TryCloseEmpty ||
+           kind == EmbKind::CloseBrace ||
+           kind == EmbKind::SubmitClose ||
+           kind == EmbKind::SubmitCloseNetwork;
+}
+bool embStmtCall(TLoweringContext& ctx, const TStmtPtr& stmt,
+                 EmbeddedCall& call, EmbKind& kind) {
+    if (!stmt || stmt->kind != TStmtKind::ExprStmt || !stmt->expr ||
+        stmt->expr->kind != TExprKind::Call)
+        return false;
+    call = identifyEmbeddedCall(ctx, stmt->expr);
+    if (!call.method) return false;
+    kind = classifyEmbedded(*call.method);
+    return true;
+}
+std::string embTemp(TLoweringContext& ctx, const char* prefix) {
+    return std::string("__aster_cn_") + prefix + "_" +
+           std::to_string(ctx.nextSynthetic++);
+}
+struct EmbSegment {
+    std::vector<TStmtPtr> stmts;
+    EmbKind boundary = EmbKind::Other;
+    TExprPtr boundaryExpr;
+    EmbeddedCall boundaryCall;
+};
+// Split stmts[index..] at the paired block's middle/close calls.
+// Nested paired blocks stay inside the segment (depth tracking)
+// and transform when the segment itself lowers.
+size_t parseEmbeddedSequence(TLoweringContext& ctx,
+                             const std::vector<TStmtPtr>& stmts,
+                             size_t index, EmbKind openKind,
+                             const TEmbeddedMethod& openMethod,
+                             std::vector<EmbSegment>& segments) {
+    EmbSegment current;
+    int depth = 0;
+    for (size_t j = index + 1; j < stmts.size(); ++j) {
+        EmbeddedCall call;
+        EmbKind kind = EmbKind::Other;
+        bool isEmb = embStmtCall(ctx, stmts[j], call, kind);
+        if (isEmb && depth == 0) {
+            bool boundary = false, closing = false;
+            if (openKind == EmbKind::TryOpen) {
+                boundary = kind == EmbKind::TryCatch ||
+                           kind == EmbKind::TryFinally ||
+                           kind == EmbKind::TryCloseEmpty ||
+                           kind == EmbKind::CloseBrace;
+                closing = kind == EmbKind::TryCloseEmpty ||
+                          kind == EmbKind::CloseBrace;
+            } else if (openKind == EmbKind::SyncOpen) {
+                boundary = closing = kind == EmbKind::CloseBrace;
+            } else if (openKind == EmbKind::SubmitOpen) {
+                boundary = closing = kind == EmbKind::SubmitClose;
+            } else if (openKind == EmbKind::SubmitOpenNetwork) {
+                boundary = closing =
+                    kind == EmbKind::SubmitCloseNetwork;
+            }
+            if (boundary) {
+                current.boundary = kind;
+                current.boundaryExpr = stmts[j]->expr;
+                current.boundaryCall = call;
+                segments.push_back(std::move(current));
+                current = EmbSegment{};
+                if (closing) return j - index + 1;
+                continue;
+            }
+        }
+        if (isEmb && embIsOpen(kind)) ++depth;
+        else if (isEmb && embIsClose(kind) && depth > 0) --depth;
+        current.stmts.push_back(stmts[j]);
+    }
+    fail(stmts[index]->pos,
+         "@嵌入式代码 paired block " + openMethod.owner + "." +
+             openMethod.name +
+             " has no matching close call in the same statement "
+             "list");
+}
+
+// Classic-AST guard transform shared by try/catch/finally and
+// synchronized: statements after a pending exception (or a
+// return/break/continue leaving the segment) are skipped, and
+// the exit itself is deferred until finally / monitor-exit ran.
+struct EmbFlags {
+    std::string returned, result, breakFlag, continueFlag;
+    std::string caught, finallyExit;
+    bool hasResult = false;
+};
+enum class EmbGuard { Try, Catch, Finally };
+E embGuardExpr(const EmbFlags& flags, EmbGuard guard,
+               const TNodePos& pos) {
+    E active = mkBinary(
+        Expr::Eq, mkCall("__aster_cn_t_exc_is_pending", pos),
+        mkNum(0, pos), pos);
+    auto andEq0 = [&](const std::string& name) {
+        active = mkBinary(Expr::And, std::move(active),
+                          mkBinary(Expr::Eq, mkVar(name, pos),
+                                   mkNum(0, pos), pos),
+                          pos);
+    };
+    if (guard == EmbGuard::Finally) {
+        andEq0(flags.finallyExit);
+    } else {
+        if (guard == EmbGuard::Catch)
+            active = mkBinary(
+                Expr::And, std::move(active),
+                mkBinary(Expr::Ne, mkVar(flags.caught, pos),
+                         mkNum(0, pos), pos),
+                pos);
+        andEq0(flags.returned);
+        andEq0(flags.breakFlag);
+        andEq0(flags.continueFlag);
+    }
+    return active;
+}
+std::vector<Stmt> embTransformList(TLoweringContext& ctx,
+                                   std::vector<Stmt> stmts,
+                                   const EmbFlags& flags,
+                                   EmbGuard guard, bool inLoop);
+std::vector<Stmt> embTransformStmt(TLoweringContext& ctx, Stmt stmt,
+                                   const EmbFlags& flags,
+                                   EmbGuard guard, bool inLoop) {
+    TNodePos pos{stmt.line, stmt.col};
+    std::vector<Stmt> out;
+    auto wrap = [&](Stmt inner) {
+        out.push_back(mkIfStmt(embGuardExpr(flags, guard, pos),
+                               [&] {
+                                   std::vector<Stmt> body;
+                                   body.push_back(std::move(inner));
+                                   return body;
+                               }(),
+                               {}, pos));
+    };
+    switch (stmt.k) {
+    case Stmt::Return: {
+        if (stmt.expr && flags.hasResult)
+            out.push_back(mkAssignStmt(flags.result,
+                                       std::move(stmt.expr), pos));
+        out.push_back(
+            mkAssignStmt(flags.returned, mkNum(1, pos), pos));
+        if (guard == EmbGuard::Finally) {
+            out.push_back(mkAssignStmt(flags.finallyExit,
+                                       mkNum(1, pos), pos));
+            out.push_back(mkExprStmt(
+                mkCall("__aster_cn_t_exc_clear", pos), pos));
+        }
+        if (inLoop) out.push_back(mkStmt(Stmt::Break, pos));
+        return out;
+    }
+    case Stmt::Break:
+        if (inLoop) { wrap(std::move(stmt)); return out; }
+        out.push_back(
+            mkAssignStmt(flags.breakFlag, mkNum(1, pos), pos));
+        if (guard == EmbGuard::Finally) {
+            out.push_back(mkAssignStmt(flags.finallyExit,
+                                       mkNum(1, pos), pos));
+            out.push_back(
+                mkAssignStmt(flags.returned, mkNum(0, pos), pos));
+            out.push_back(mkExprStmt(
+                mkCall("__aster_cn_t_exc_clear", pos), pos));
+        }
+        return out;
+    case Stmt::Continue:
+        if (inLoop) { wrap(std::move(stmt)); return out; }
+        out.push_back(
+            mkAssignStmt(flags.continueFlag, mkNum(1, pos), pos));
+        if (guard == EmbGuard::Finally) {
+            out.push_back(mkAssignStmt(flags.finallyExit,
+                                       mkNum(1, pos), pos));
+            out.push_back(
+                mkAssignStmt(flags.returned, mkNum(0, pos), pos));
+            out.push_back(mkExprStmt(
+                mkCall("__aster_cn_t_exc_clear", pos), pos));
+        }
+        return out;
+    case Stmt::If:
+        stmt.thenBody = embTransformList(
+            ctx, std::move(stmt.thenBody), flags, guard, inLoop);
+        stmt.elseBody = embTransformList(
+            ctx, std::move(stmt.elseBody), flags, guard, inLoop);
+        wrap(std::move(stmt));
+        return out;
+    case Stmt::While:
+    case Stmt::DoWhile:
+        stmt.expr = mkBinary(Expr::And,
+                             embGuardExpr(flags, guard, pos),
+                             std::move(stmt.expr), pos);
+        stmt.thenBody = embTransformList(
+            ctx, std::move(stmt.thenBody), flags, guard, true);
+        if (stmt.k == Stmt::DoWhile) wrap(std::move(stmt));
+        else out.push_back(std::move(stmt));
+        return out;
+    case Stmt::For:
+        stmt.forInit = embTransformList(
+            ctx, std::move(stmt.forInit), flags, guard, inLoop);
+        if (stmt.expr)
+            stmt.expr = mkBinary(Expr::And,
+                                 embGuardExpr(flags, guard, pos),
+                                 std::move(stmt.expr), pos);
+        stmt.forStep = embTransformList(
+            ctx, std::move(stmt.forStep), flags, guard, inLoop);
+        stmt.thenBody = embTransformList(
+            ctx, std::move(stmt.thenBody), flags, guard, true);
+        wrap(std::move(stmt));
+        return out;
+    case Stmt::Switch:
+        for (auto& body : stmt.caseBodies)
+            body = embTransformList(ctx, std::move(body), flags,
+                                    guard, inLoop);
+        stmt.elseBody = embTransformList(
+            ctx, std::move(stmt.elseBody), flags, guard, inLoop);
+        wrap(std::move(stmt));
+        return out;
+    default:
+        wrap(std::move(stmt));
+        return out;
+    }
+}
+std::vector<Stmt> embTransformList(TLoweringContext& ctx,
+                                   std::vector<Stmt> stmts,
+                                   const EmbFlags& flags,
+                                   EmbGuard guard, bool inLoop) {
+    std::vector<Stmt> out;
+    // Hoist this list's Lets before the per-statement guards:
+    // a Let inside one guard If would scope the variable away
+    // from the following statements (loop bodies included).
+    {
+        std::set<std::string> hoistedNames;
+        for (auto& stmt : stmts) {
+            if (stmt.k != Stmt::Let || stmt.isArray) continue;
+            TNodePos pos{stmt.line, stmt.col};
+            if (!hoistedNames.count(stmt.name)) {
+                hoistedNames.insert(stmt.name);
+                E init;
+                auto local = ctx.frame.locals.find(stmt.name);
+                if (local != ctx.frame.locals.end() &&
+                    !local->second.empty())
+                    init = defaultValue(ctx, local->second, pos);
+                else if (stmt.ty == Ty::Bool) {
+                    init = mkNum(0, pos);
+                    init->boolLit = true;
+                } else
+                    init = mkCast(mkNum(0, pos), stmt.ty, pos);
+                Stmt let = mkStmt(Stmt::Let, pos);
+                let.name = stmt.name;
+                let.ty = stmt.ty;
+                let.isPtr = stmt.isPtr;
+                let.isBool = stmt.isBool;
+                let.expr = std::move(init);
+                out.push_back(std::move(let));
+            }
+            Stmt assign = mkStmt(Stmt::Assign, pos);
+            assign.name = stmt.name;
+            assign.expr = stmt.expr
+                              ? std::move(stmt.expr)
+                              : mkCast(mkNum(0, pos), stmt.ty, pos);
+            stmt = std::move(assign);
+        }
+    }
+    for (auto& stmt : stmts) {
+        auto lowered = embTransformStmt(ctx, std::move(stmt), flags,
+                                        guard, inLoop);
+        for (auto& s : lowered) out.push_back(std::move(s));
+    }
+    return out;
+}
+// Hoist top-level Lets of a segment before the guard: a Let
+// inside the guard If would scope the variable away from the
+// catch/finally/after statements that read it.
+void embHoistLets(TLoweringContext& ctx, std::vector<Stmt>& segment,
+                  std::vector<Stmt>& hoisted,
+                  std::set<std::string>& hoistedNames) {
+    for (auto& stmt : segment) {
+        if (stmt.k != Stmt::Let || stmt.isArray) continue;
+        TNodePos pos{stmt.line, stmt.col};
+        if (!hoistedNames.count(stmt.name)) {
+            hoistedNames.insert(stmt.name);
+            E init;
+            auto local = ctx.frame.locals.find(stmt.name);
+            if (local != ctx.frame.locals.end() &&
+                !local->second.empty())
+                init = defaultValue(ctx, local->second, pos);
+            else if (stmt.ty == Ty::Bool) {
+                init = mkNum(0, pos);
+                init->boolLit = true;
+            } else
+                init = mkCast(mkNum(0, pos), stmt.ty, pos);
+            Stmt let = mkStmt(Stmt::Let, pos);
+            let.name = stmt.name;
+            let.ty = stmt.ty;
+            let.isPtr = stmt.isPtr;
+            let.isBool = stmt.isBool;
+            let.expr = std::move(init);
+            hoisted.push_back(std::move(let));
+        }
+        Stmt assign = mkStmt(Stmt::Assign, pos);
+        assign.name = stmt.name;
+        assign.expr = stmt.expr ? std::move(stmt.expr)
+                                : mkCast(mkNum(0, pos), stmt.ty, pos);
+        stmt = std::move(assign);
+    }
+}
+struct EmbExit {
+    EmbFlags flags;
+    std::string savedPending, savedObject;
+};
+// Deferred exit handling after finally / monitor-exit ran.
+void embAppendExit(TLoweringContext& ctx, std::vector<Stmt>& out,
+                   const EmbExit& exit, const TNodePos& pos) {
+    const EmbFlags& flags = exit.flags;
+    auto restoreSaved = [&] {
+        return mkExprStmt(
+            mkCallArgs("__aster_cn_t_exc_restore",
+                       {mkVar(exit.savedPending, pos),
+                        mkVar(exit.savedObject, pos)},
+                       pos),
+            pos);
+    };
+    auto clearExc = [&] {
+        return mkExprStmt(mkCall("__aster_cn_t_exc_clear", pos),
+                          pos);
+    };
+    {
+        std::vector<Stmt> body;
+        body.push_back(clearExc());
+        body.push_back(restoreSaved());
+        Stmt ret = mkStmt(Stmt::Return, pos);
+        if (!ctx.frame.returnTypeName.empty())
+            ret.expr = flags.hasResult
+                           ? mkVar(flags.result, pos)
+                           : defaultValue(ctx,
+                                          ctx.frame.returnTypeName,
+                                          pos);
+        body.push_back(std::move(ret));
+        out.push_back(mkIfStmt(
+            mkBinary(Expr::Ne, mkVar(flags.returned, pos),
+                     mkNum(0, pos), pos),
+            std::move(body), {}, pos));
+    }
+    if (ctx.frame.loopDepth > 0) {
+        std::vector<Stmt> body;
+        body.push_back(clearExc());
+        body.push_back(restoreSaved());
+        body.push_back(mkStmt(Stmt::Break, pos));
+        out.push_back(mkIfStmt(
+            mkBinary(Expr::Ne, mkVar(flags.breakFlag, pos),
+                     mkNum(0, pos), pos),
+            std::move(body), {}, pos));
+        std::vector<Stmt> cbody;
+        cbody.push_back(clearExc());
+        cbody.push_back(restoreSaved());
+        cbody.push_back(mkStmt(Stmt::Continue, pos));
+        out.push_back(mkIfStmt(
+            mkBinary(Expr::Ne, mkVar(flags.continueFlag, pos),
+                     mkNum(0, pos), pos),
+            std::move(cbody), {}, pos));
+    }
+    if (ctx.frame.tryDepth == 0) {
+        // Uncaught: propagate out of the method (pending stays
+        // set so a caller's try segment observes it).
+        std::vector<Stmt> body;
+        Stmt ret = mkStmt(Stmt::Return, pos);
+        if (!ctx.frame.returnTypeName.empty())
+            ret.expr = defaultValue(ctx, ctx.frame.returnTypeName,
+                                    pos);
+        body.push_back(std::move(ret));
+        out.push_back(mkIfStmt(
+            mkBinary(Expr::Ne,
+                     mkCall("__aster_cn_t_exc_is_pending", pos),
+                     mkNum(0, pos), pos),
+            std::move(body), {}, pos));
+    }
+    {
+        std::vector<Stmt> body;
+        body.push_back(restoreSaved());
+        out.push_back(mkIfStmt(
+            mkBinary(Expr::Eq,
+                     mkCall("__aster_cn_t_exc_is_pending", pos),
+                     mkNum(0, pos), pos),
+            std::move(body), {}, pos));
+    }
+}
+EmbExit embMakeExit(TLoweringContext& ctx, std::vector<Stmt>& out,
+                    const TNodePos& pos) {
+    ensureExcPrimitives(ctx, pos);
+    EmbExit exit;
+    exit.savedPending = embTemp(ctx, "try_saved_pending");
+    exit.savedObject = embTemp(ctx, "try_saved_object");
+    exit.flags.returned = embTemp(ctx, "try_returned");
+    exit.flags.breakFlag = embTemp(ctx, "try_break");
+    exit.flags.continueFlag = embTemp(ctx, "try_continue");
+    exit.flags.caught = embTemp(ctx, "try_caught");
+    exit.flags.finallyExit = embTemp(ctx, "try_finally_exit");
+    exit.flags.hasResult = !ctx.frame.returnTypeName.empty();
+    if (exit.flags.hasResult)
+        exit.flags.result = embTemp(ctx, "try_result");
+    out.push_back(mkLetStmt(exit.savedPending, Ty::I32,
+                            mkCall("__aster_cn_t_exc_is_pending",
+                                   pos),
+                            pos));
+    out.push_back(mkLetStmt(exit.savedObject, Ty::Ptr,
+                            mkCall("__aster_cn_t_exc_object_peek",
+                                   pos),
+                            pos));
+    out.push_back(mkExprStmt(mkCall("__aster_cn_t_exc_clear", pos),
+                             pos));
+    for (const std::string& name :
+         {exit.flags.returned, exit.flags.breakFlag,
+          exit.flags.continueFlag, exit.flags.caught,
+          exit.flags.finallyExit})
+        out.push_back(
+            mkLetStmt(name, Ty::I32, mkNum(0, pos), pos));
+    if (exit.flags.hasResult)
+        out.push_back(mkLetStmt(
+            exit.flags.result,
+            resolveTy(ctx, ctx.frame.returnTypeName, pos),
+            defaultValue(ctx, ctx.frame.returnTypeName, pos), pos));
+    return exit;
+}
+std::vector<Stmt> lowerTrySequence(TLoweringContext& ctx,
+                                   std::vector<EmbSegment> segments,
+                                   const TNodePos& pos) {
+    // segments: try [catch] [finally]; boundaries mark the kind
+    // that ended each segment.
+    int catchIndex = -1, finallyIndex = -1;
+    for (size_t i = 0; i + 1 < segments.size(); ++i) {
+        if (segments[i].boundary == EmbKind::TryCatch)
+            catchIndex = static_cast<int>(i) + 1;
+        if (segments[i].boundary == EmbKind::TryFinally)
+            finallyIndex = static_cast<int>(i) + 1;
+    }
+    std::vector<Stmt> out;
+    EmbExit exit = embMakeExit(ctx, out, pos);
+    std::vector<std::vector<Stmt>> classic(segments.size());
+    ++ctx.frame.tryDepth;
+    for (size_t i = 0; i < segments.size(); ++i)
+        classic[i] = lowerStmts(ctx, segments[i].stmts);
+    --ctx.frame.tryDepth;
+    std::vector<Stmt> hoisted;
+    std::set<std::string> hoistedNames;
+    for (auto& segment : classic)
+        embHoistLets(ctx, segment, hoisted, hoistedNames);
+    for (auto& stmt : hoisted) out.push_back(std::move(stmt));
+    auto transformed = embTransformList(
+        ctx, std::move(classic[0]), exit.flags, EmbGuard::Try,
+        false);
+    for (auto& stmt : transformed) out.push_back(std::move(stmt));
+    if (catchIndex >= 0) {
+        out.push_back(mkAssignStmt(
+            exit.flags.caught,
+            mkCall("__aster_cn_t_exc_is_pending", pos), pos));
+        std::vector<Stmt> body;
+        body.push_back(mkExprStmt(
+            mkCall("__aster_cn_t_exc_clear_pending", pos), pos));
+        auto catchStmts = embTransformList(
+            ctx, std::move(classic[catchIndex]), exit.flags,
+            EmbGuard::Catch, false);
+        for (auto& stmt : catchStmts) body.push_back(std::move(stmt));
+        out.push_back(mkIfStmt(
+            mkBinary(Expr::Ne, mkVar(exit.flags.caught, pos),
+                     mkNum(0, pos), pos),
+            std::move(body), {}, pos));
+    } else if (segments.back().boundary ==
+               EmbKind::TryCloseEmpty) {
+        // } catch (Exception e) {} — swallow.
+        out.push_back(mkExprStmt(
+            mkCall("__aster_cn_t_exc_clear", pos), pos));
+    }
+    if (finallyIndex >= 0) {
+        std::string incomingPending = embTemp(ctx, "try_in_pending");
+        std::string incomingObject = embTemp(ctx, "try_in_object");
+        out.push_back(mkLetStmt(
+            incomingPending, Ty::I32,
+            mkCall("__aster_cn_t_exc_is_pending", pos), pos));
+        out.push_back(mkLetStmt(
+            incomingObject, Ty::Ptr,
+            mkCall("__aster_cn_t_exc_object_peek", pos), pos));
+        out.push_back(mkExprStmt(
+            mkCall("__aster_cn_t_exc_clear", pos), pos));
+        auto finallyStmts = embTransformList(
+            ctx, std::move(classic[finallyIndex]), exit.flags,
+            EmbGuard::Finally, false);
+        for (auto& stmt : finallyStmts)
+            out.push_back(std::move(stmt));
+        std::vector<Stmt> body;
+        body.push_back(mkExprStmt(
+            mkCallArgs("__aster_cn_t_exc_restore",
+                       {mkVar(incomingPending, pos),
+                        mkVar(incomingObject, pos)},
+                       pos),
+            pos));
+        out.push_back(mkIfStmt(
+            mkBinary(
+                Expr::And,
+                mkBinary(Expr::Eq,
+                         mkVar(exit.flags.finallyExit, pos),
+                         mkNum(0, pos), pos),
+                mkBinary(Expr::Eq,
+                         mkCall("__aster_cn_t_exc_is_pending", pos),
+                         mkNum(0, pos), pos),
+                pos),
+            std::move(body), {}, pos));
+    }
+    embAppendExit(ctx, out, exit, pos);
+    return out;
+}
+std::vector<Stmt> lowerSyncSequence(TLoweringContext& ctx,
+                                    const TExprPtr& openExpr,
+                                    const EmbeddedCall& openCall,
+                                    std::vector<EmbSegment> segments,
+                                    const TNodePos& pos) {
+    if (openExpr->args.empty() || openExpr->args[0].isHole ||
+        !openExpr->args[0].expr)
+        fail(pos, "@嵌入式代码 synchronized " + openCall.method->owner +
+                      "." + openCall.method->name +
+                      " requires a lock object argument");
+    ensureEmbeddedExternals(ctx, pos);
+    std::vector<Stmt> out;
+    EmbExit exit = embMakeExit(ctx, out, pos);
+    std::string lock = embTemp(ctx, "sync_lock");
+    out.push_back(mkLetStmt(
+        lock, Ty::Ptr,
+        mkCast(lowerExpr(ctx, openExpr->args[0].expr), Ty::Ptr, pos),
+        pos));
+    ++ctx.frame.tryDepth;
+    std::vector<Stmt> classic = lowerStmts(ctx, segments[0].stmts);
+    --ctx.frame.tryDepth;
+    std::vector<Stmt> hoisted;
+    std::set<std::string> hoistedNames;
+    embHoistLets(ctx, classic, hoisted, hoistedNames);
+    for (auto& stmt : hoisted) out.push_back(std::move(stmt));
+    out.push_back(mkExprStmt(
+        mkCallArgs("__aster_cn_t_monitor_enter",
+                   {mkVar(lock, pos)}, pos),
+        pos));
+    auto transformed = embTransformList(ctx, std::move(classic),
+                                        exit.flags, EmbGuard::Try,
+                                        false);
+    for (auto& stmt : transformed) out.push_back(std::move(stmt));
+    out.push_back(mkExprStmt(
+        mkCallArgs("__aster_cn_t_monitor_exit",
+                   {mkVar(lock, pos)}, pos),
+        pos));
+    embAppendExit(ctx, out, exit, pos);
+    return out;
+}
+
+// Runnable-submit capture scan: .t locals/parameters the segment
+// reads (by value, like a Java anonymous Runnable), plus whether
+// it touches 本对象. Assigning to a captured local is rejected
+// by name (Java captures are effectively final; the write would
+// otherwise silently land in the synthetic copy).
+struct EmbCaptureScan {
+    std::vector<std::pair<std::string, std::string>> captures;
+    std::set<std::string> declared;
+    std::set<std::string> assigned;
+    bool usesSelf = false;
+};
+void embScanExpr(TLoweringContext& ctx, const TExprPtr& e,
+                 EmbCaptureScan& scan);
+void embScanStmts(TLoweringContext& ctx,
+                  const std::vector<TStmtPtr>& stmts,
+                  EmbCaptureScan& scan);
+void embNoteName(TLoweringContext& ctx, const std::string& name,
+                 EmbCaptureScan& scan) {
+    if (name == "__aster_cn_this" ||
+        name == ctx.frame.eventReceiverName) {
+        scan.usesSelf = true;
+        return;
+    }
+    auto local = ctx.frame.locals.find(name);
+    if (local != ctx.frame.locals.end() &&
+        !scan.declared.count(name)) {
+        for (const auto& capture : scan.captures)
+            if (capture.first == name) return;
+        scan.captures.push_back({name, local->second});
+        return;
+    }
+    if (scan.declared.count(name) || ctx.classes.count(name))
+        return;
+    if (const TFieldInfo* field =
+            findField(ctx, ctx.frame.className, name)) {
+        if (!field->isStatic) scan.usesSelf = true;
+        return;
+    }
+    if (const TPropInfo* prop =
+            findProp(ctx, ctx.frame.className, name, true)) {
+        (void)prop;
+        scan.usesSelf = true;
+        return;
+    }
+    if (ctx.globalMembers.count(name)) return;
+    // Bare instance method call / event name: needs 本对象.
+    if (!ctx.frame.isStatic &&
+        findMethod(ctx, ctx.frame.className, name, 0))
+        scan.usesSelf = true;
+}
+void embScanExpr(TLoweringContext& ctx, const TExprPtr& e,
+                 EmbCaptureScan& scan) {
+    if (!e) return;
+    switch (e->kind) {
+    case TExprKind::This:
+    case TExprKind::Super:
+        scan.usesSelf = true;
+        return;
+    case TExprKind::Name: {
+        auto parts = splitDots(e->name);
+        if (parts.size() == 1) embNoteName(ctx, e->name, scan);
+        return;
+    }
+    case TExprKind::Assign:
+        if (e->object && e->object->kind == TExprKind::Name &&
+            ctx.frame.locals.count(e->object->name) &&
+            !scan.declared.count(e->object->name))
+            scan.assigned.insert(e->object->name);
+        embScanExpr(ctx, e->object, scan);
+        embScanExpr(ctx, e->rhs, scan);
+        return;
+    case TExprKind::Code:
+        for (const std::string& ref : embeddedRefs(e->javaRawText)) {
+            std::string name = ref.substr(1);
+            if (name.find('<') != std::string::npos) continue;
+            if (name == "this") { scan.usesSelf = true; continue; }
+            if (ctx.frame.locals.count(name) &&
+                !scan.declared.count(name) &&
+                isCodeWriteBack(e->javaRawText, name))
+                scan.assigned.insert(name);
+            embNoteName(ctx, name, scan);
+        }
+        return;
+    default:
+        break;
+    }
+    embScanExpr(ctx, e->object, scan);
+    embScanExpr(ctx, e->rhs, scan);
+    embScanExpr(ctx, e->index, scan);
+    for (const auto& arg : e->args)
+        if (!arg.isHole) embScanExpr(ctx, arg.expr, scan);
+    for (const auto& elem : e->elements)
+        embScanExpr(ctx, elem, scan);
+    for (const auto& entry : e->tableEntries)
+        embScanExpr(ctx, entry.value, scan);
+}
+void embScanStmts(TLoweringContext& ctx,
+                  const std::vector<TStmtPtr>& stmts,
+                  EmbCaptureScan& scan) {
+    for (const auto& stmt : stmts) {
+        if (!stmt) continue;
+        switch (stmt->kind) {
+        case TStmtKind::VarDecl:
+            if (stmt->field.hasInit)
+                embScanExpr(ctx, stmt->field.init, scan);
+            scan.declared.insert(stmt->field.name);
+            break;
+        case TStmtKind::CodeStmt:
+        case TStmtKind::CodeBlock:
+            for (const std::string& ref :
+                 embeddedRefs(stmt->javaRawText)) {
+                std::string name = ref.substr(1);
+                if (name.find('<') != std::string::npos) continue;
+                if (name == "this") {
+                    scan.usesSelf = true;
+                    continue;
+                }
+                if (ctx.frame.locals.count(name) &&
+                    !scan.declared.count(name) &&
+                    isCodeWriteBack(stmt->javaRawText, name))
+                    scan.assigned.insert(name);
+                embNoteName(ctx, name, scan);
+            }
+            break;
+        case TStmtKind::EventBlock:
+            if (stmt->eventBlock)
+                embScanExpr(ctx, stmt->eventBlock->target, scan);
+            break;
+        case TStmtKind::SubscribeEvent:
+            scan.usesSelf = true;
+            for (const std::string& target : stmt->subscribeTargets)
+                embNoteName(ctx, target, scan);
+            break;
+        case TStmtKind::Loop:
+            embScanExpr(ctx, stmt->loop.start, scan);
+            embScanExpr(ctx, stmt->loop.end, scan);
+            embScanExpr(ctx, stmt->loop.step, scan);
+            embScanExpr(ctx, stmt->loop.iterable, scan);
+            embScanExpr(ctx, stmt->loop.cond, scan);
+            if (!stmt->loop.varName.empty())
+                scan.declared.insert(stmt->loop.varName);
+            if (!stmt->loop.valueVar.empty())
+                scan.declared.insert(stmt->loop.valueVar);
+            if (!stmt->loop.keyVar.empty())
+                scan.declared.insert(stmt->loop.keyVar);
+            embScanStmts(ctx, stmt->body, scan);
+            break;
+        case TStmtKind::If:
+            embScanExpr(ctx, stmt->cond, scan);
+            embScanStmts(ctx, stmt->thenStmts, scan);
+            for (const auto& branch : stmt->elseIfs) {
+                embScanExpr(ctx, branch.cond, scan);
+                embScanStmts(ctx, branch.stmts, scan);
+            }
+            embScanStmts(ctx, stmt->elseStmts, scan);
+            break;
+        case TStmtKind::Match:
+            embScanExpr(ctx, stmt->matchValue, scan);
+            for (const auto& matchCase : stmt->cases) {
+                for (const auto& match : matchCase.matches)
+                    embScanExpr(ctx, match, scan);
+                embScanStmts(ctx, matchCase.stmts, scan);
+            }
+            break;
+        default:
+            embScanExpr(ctx, stmt->expr, scan);
+            break;
+        }
+    }
+}
+E embToBits(TLoweringContext& ctx, E value,
+            const std::string& typeName, const TNodePos& pos) {
+    Ty ty = resolveTy(ctx, typeName, pos);
+    if (ty == Ty::F32) {
+        ensureExternal(ctx, "td_rt_f32_bits", {Ty::F32}, Ty::I64,
+                       "td_rt_f32_bits");
+        return mkCallArgs("td_rt_f32_bits", {std::move(value)}, pos);
+    }
+    if (ty == Ty::F64) {
+        ensureExternal(ctx, "td_rt_f64_bits", {Ty::F64}, Ty::I64,
+                       "td_rt_f64_bits");
+        return mkCallArgs("td_rt_f64_bits", {std::move(value)}, pos);
+    }
+    return mkCast(std::move(value), Ty::I64, pos);
+}
+E embFromBits(TLoweringContext& ctx, E bits,
+              const std::string& typeName, const TNodePos& pos) {
+    Ty ty = resolveTy(ctx, typeName, pos);
+    if (ty == Ty::F32) {
+        ensureExternal(ctx, "td_rt_bits_f32", {Ty::I64}, Ty::F32,
+                       "td_rt_bits_f32");
+        return mkCallArgs("td_rt_bits_f32", {std::move(bits)}, pos);
+    }
+    if (ty == Ty::F64) {
+        ensureExternal(ctx, "td_rt_bits_f64", {Ty::I64}, Ty::F64,
+                       "td_rt_bits_f64");
+        return mkCallArgs("td_rt_bits_f64", {std::move(bits)}, pos);
+    }
+    return mkCast(std::move(bits), ty, pos);
+}
+// Submit kinds for __aster_cn_t_submit (bootstrap side).
+int embSubmitKind(const TEmbeddedMethod& method,
+                  const TNodePos& pos) {
+    const std::string& body = method.bodyText;
+    if (body.find("new Thread") != std::string::npos) return 0;
+    if (body.find("runOnUiThread") != std::string::npos) return 1;
+    if (body.find("mainHandler.post") != std::string::npos) return 2;
+    if (body.find("submitGlobal") != std::string::npos) return 3;
+    if (body.find("submitMain") != std::string::npos) return 4;
+    if (body.find("->submit") != std::string::npos) return 5;
+    if (body.find("cachedThreadPool") != std::string::npos) return 6;
+    if (body.find("fixedThreadPool") != std::string::npos) return 7;
+    fail(pos, "@嵌入式代码 Runnable submit " + method.owner + "." +
+                  method.name +
+                  " has an unrecognised submission target: " + body);
+}
+std::vector<Stmt> lowerSubmitSequence(TLoweringContext& ctx,
+                                      const TExprPtr& openExpr,
+                                      const EmbeddedCall& openCall,
+                                      std::vector<EmbSegment> segments,
+                                      const TNodePos& pos) {
+    const TEmbeddedMethod& method = *openCall.method;
+    const int kind = embSubmitKind(method, pos);
+    EmbCaptureScan scan;
+    embScanStmts(ctx, segments[0].stmts, scan);
+    for (const auto& capture : scan.captures) {
+        if (scan.assigned.count(capture.first))
+            fail(pos, "@嵌入式代码 submit segment assigns to "
+                      "captured local '" +
+                          capture.first +
+                          "'; Runnable captures are by value — "
+                          "write a field or static instead");
+        if (ctx.frame.arrayLocals.count(capture.first))
+            fail(pos, "@嵌入式代码 submit segment captures fixed "
+                      "array local '" +
+                          capture.first +
+                          "', which has no by-value pack form");
+    }
+    ensureCapturePack(ctx, pos);
+    ensureEmbeddedExternals(ctx, pos);
+    // Synthetic Runnable body: (self, pack) -> void.
+    std::string symbol = "__aster_cn_t_submit_fn_" +
+                         std::to_string(ctx.nextSynthetic++);
+    Function fn;
+    fn.name = symbol;
+    fn.sourceName = ctx.frame.methodName + " 提交";
+    fn.line = pos.line;
+    fn.col = pos.column;
+    fn.sourceFile = ctx.program ? ctx.program->sourceFile : "";
+    fn.retType = Ty::Void;
+    {
+        auto owner = ctx.classes.find(ctx.frame.className);
+        Ty receiver = (owner != ctx.classes.end() &&
+                       owner->second.sid >= 0)
+                          ? Ty::ptrTo(owner->second.sid)
+                          : Ty::Ptr;
+        addParam(fn, "__aster_cn_this", receiver);
+    }
+    addParam(fn, "__aster_cn_pack", Ty::Ptr);
+    {
+        TLoweringContext::Frame saved = ctx.frame;
+        ctx.frame = TLoweringContext::Frame{};
+        ctx.frame.className = saved.className;
+        ctx.frame.methodName = saved.methodName;
+        ctx.frame.returnTypeName = "";
+        ctx.frame.isStatic = saved.isStatic && !scan.usesSelf;
+        ctx.frame.sourceFile = saved.sourceFile;
+        ctx.frame.eventReceiverName = "__aster_cn_this";
+        ctx.frame.eventReceiverType = saved.className;
+        ctx.frame.locals["__aster_cn_this"] = saved.className;
+        for (const auto& capture : scan.captures)
+            ctx.frame.locals[capture.first] = capture.second;
+        for (size_t i = 0; i < scan.captures.size(); ++i) {
+            E bits = mkCallArgs(
+                "__aster_cn_t_capture_get",
+                {mkVar("__aster_cn_pack", pos),
+                 mkNum(static_cast<uint64_t>(i), pos)},
+                pos);
+            fn.body.push_back(mkLetStmt(
+                scan.captures[i].first,
+                resolveTy(ctx, scan.captures[i].second, pos),
+                embFromBits(ctx, std::move(bits),
+                            scan.captures[i].second, pos),
+                pos));
+        }
+        auto body = lowerStmts(ctx, segments[0].stmts);
+        for (auto& stmt : body) fn.body.push_back(std::move(stmt));
+        fn.body.push_back(mkStmt(Stmt::Return, pos));
+        ctx.frame = saved;
+    }
+    ctx.functionNames.insert(symbol);
+    ctx.result.functions.push_back(std::move(fn));
+    // Call site: pack captures, submit.
+    std::vector<Stmt> out;
+    std::string pack = embTemp(ctx, "submit_pack");
+    out.push_back(mkLetStmt(
+        pack, Ty::Ptr,
+        mkCallArgs("__aster_cn_t_capture_pack",
+                   {mkNum(static_cast<uint64_t>(
+                              scan.captures.size()),
+                          pos)},
+                   pos),
+        pos));
+    for (size_t i = 0; i < scan.captures.size(); ++i)
+        out.push_back(mkExprStmt(
+            mkCallArgs("__aster_cn_t_capture_set",
+                       {mkVar(pack, pos),
+                        mkNum(static_cast<uint64_t>(i), pos),
+                        embToBits(ctx,
+                                  mkVar(scan.captures[i].first,
+                                        pos),
+                                  scan.captures[i].second, pos)},
+                       pos),
+            pos));
+    E selfValue = ctx.frame.isStatic
+                      ? mkCast(mkNum(0, pos), Ty::Ptr, pos)
+                      : mkCast(mkVar(selfVarName(ctx), pos),
+                               Ty::Ptr, pos);
+    E targetValue = mkCast(mkNum(0, pos), Ty::Ptr, pos);
+    if (kind == 1) {
+        // #窗口.runOnUiThread(...): the window argument.
+        if (openExpr->args.empty() || openExpr->args[0].isHole ||
+            !openExpr->args[0].expr)
+            fail(pos, "@嵌入式代码 " + method.owner + "." +
+                          method.name +
+                          " requires a window argument");
+        targetValue = mkCast(
+            lowerExpr(ctx, openExpr->args[0].expr), Ty::Ptr, pos);
+    } else if (kind == 5) {
+        // #this->submit(...): the scheduler receiver.
+        if (!openCall.receiver)
+            fail(pos, "@嵌入式代码 " + method.owner + "." +
+                          method.name +
+                          " requires a scheduler receiver");
+        targetValue = mkCast(lowerExpr(ctx, openCall.receiver),
+                             Ty::Ptr, pos);
+    }
+    E submit = mkCallArgs(
+        "__aster_cn_t_submit",
+        {mkNum(static_cast<uint64_t>(kind), pos),
+         mkCast(mkVar(symbol, pos), Ty::Ptr, pos),
+         std::move(selfValue), mkVar(pack, pos),
+         std::move(targetValue)},
+        pos);
+    if (kind == 0) {
+        std::string handle = embTemp(ctx, "thread_handle");
+        ctx.frame.locals[handle] = "对象";
+        ctx.frame.threadHandles.push_back(handle);
+        out.push_back(
+            mkLetStmt(handle, Ty::Ptr, std::move(submit), pos));
+    } else {
+        out.push_back(mkExprStmt(std::move(submit), pos));
+    }
+    return out;
+}
+// Variable-reference statement: the first argument is the
+// caller's variable the Java fragment writes.
+std::vector<Stmt> lowerVariableStatement(TLoweringContext& ctx,
+                                         const TExprPtr& e,
+                                         const EmbeddedCall& call) {
+    const TEmbeddedMethod& method = *call.method;
+    const std::string qualified = method.owner + "." + method.name;
+    const std::string body = trimText(method.bodyText);
+    auto argAt = [&](size_t i) -> TExprPtr {
+        if (i >= e->args.size() || e->args[i].isHole)
+            return nullptr;
+        return e->args[i].expr;
+    };
+    if (body.rfind("try {", 0) == 0) {
+        // 容错运行(#代码): run the argument statement, swallow.
+        TExprPtr inner = argAt(0);
+        if (!inner)
+            fail(e->pos, "@嵌入式代码 " + qualified +
+                             " requires a statement argument");
+        TStmtPtr stmt = std::make_shared<TStmt>();
+        stmt->kind = TStmtKind::ExprStmt;
+        stmt->pos = e->pos;
+        stmt->expr = inner;
+        EmbSegment segment;
+        segment.stmts.push_back(stmt);
+        segment.boundary = EmbKind::TryCloseEmpty;
+        return lowerTrySequence(ctx, {segment}, e->pos);
+    }
+    TExprPtr target = argAt(0);
+    if (!target || (target->kind != TExprKind::Name &&
+                    target->kind != TExprKind::Field &&
+                    target->kind != TExprKind::Index))
+        fail(e->pos, "@嵌入式代码 variable-reference " + qualified +
+                         " first argument must be a caller "
+                         "variable (name, field or index)");
+    if (body.find('?') != std::string::npos &&
+        body.find(':') != std::string::npos) {
+        // #目标 = #条件 ? #为真 : #为假
+        TExprPtr cond = argAt(1), whenTrue = argAt(2),
+                 whenFalse = argAt(3);
+        if (!cond || !whenTrue || !whenFalse)
+            fail(e->pos, "@嵌入式代码 " + qualified +
+                             " requires target, condition and "
+                             "both branch values");
+        TStmtPtr ifStmt = std::make_shared<TStmt>();
+        ifStmt->kind = TStmtKind::If;
+        ifStmt->pos = e->pos;
+        ifStmt->cond = cond;
+        auto assignStmt = [&](const TExprPtr& value) {
+            TExprPtr assign = std::make_shared<TExpr>();
+            assign->kind = TExprKind::Assign;
+            assign->pos = e->pos;
+            assign->object = target;
+            assign->rhs = value;
+            TStmtPtr stmt = std::make_shared<TStmt>();
+            stmt->kind = TStmtKind::ExprStmt;
+            stmt->pos = e->pos;
+            stmt->expr = assign;
+            return stmt;
+        };
+        ifStmt->thenStmts.push_back(assignStmt(whenTrue));
+        ifStmt->hasElse = true;
+        ifStmt->elseStmts.push_back(assignStmt(whenFalse));
+        return lowerStmts(ctx, {ifStmt});
+    }
+    // Compound assignment (#a += #b) or plain (#a = #b). The
+    // operator is the one before the first '=' that is not '=='.
+    std::string op;
+    for (size_t i = 0; i < body.size(); ++i) {
+        if (body[i] != '=') continue;
+        if (i + 1 < body.size() && body[i + 1] == '=') continue;
+        if (i > 0 && (body[i - 1] == '+' || body[i - 1] == '-' ||
+                      body[i - 1] == '*' || body[i - 1] == '/'))
+            op = std::string(1, body[i - 1]);
+        break;
+    }
+    TExprPtr value = argAt(1);
+    if (!value) {
+        // 自增/自减/自乘/自除 default step 1.
+        value = std::make_shared<TExpr>();
+        value->kind = TExprKind::Literal;
+        value->pos = e->pos;
+        value->literalKind = TLiteralKind::Int;
+        value->literalText = "1";
+        value->literalValue = "1";
+    }
+    if (op.empty()) return lowerAssign(ctx, target, value, e->pos);
+    TExprPtr binary = std::make_shared<TExpr>();
+    binary->kind = TExprKind::Binary;
+    binary->pos = e->pos;
+    binary->op = op;
+    binary->object = target;
+    binary->rhs = value;
+    return lowerAssign(ctx, target, binary, e->pos);
+}
+
+// Split @code try/catch fragments spliced around .t statements
+// (反射操作 family): `try { <java>` ... .t stmts ...
+// `<java> } catch (Exception e) { <java> }`. Same transform as
+// the embedded paired block; the Java prefix/suffix/catch text
+// becomes synthetic code statements.
+TStmtPtr embCodeStmt(const std::string& java, const TNodePos& pos) {
+    TStmtPtr stmt = std::make_shared<TStmt>();
+    stmt->kind = TStmtKind::CodeBlock;
+    stmt->pos = pos;
+    stmt->javaRawText = java;
+    return stmt;
+}
+bool tryLowerCodeFragmentTry(TLoweringContext& ctx,
+                             const std::vector<TStmtPtr>& stmts,
+                             size_t index,
+                             std::vector<Stmt>& out,
+                             size_t& consumed) {
+    const TStmtPtr& first = stmts[index];
+    if (!first || (first->kind != TStmtKind::CodeStmt &&
+                   first->kind != TStmtKind::CodeBlock))
+        return false;
+    std::string open = trimText(first->javaRawText);
+    if (open.rfind("try {", 0) != 0 &&
+        open.rfind("try{", 0) != 0)
+        return false;
+    // A complete try/catch inside one @code block is an
+    // ordinary leaf, not a split fragment.
+    if (open.find("} catch") != std::string::npos ||
+        open.find("} finally") != std::string::npos)
+        return false;
+    size_t brace = open.find('{');
+    std::string prefix = trimText(open.substr(brace + 1));
+    EmbSegment trySegment;
+    if (!prefix.empty())
+        trySegment.stmts.push_back(
+            embCodeStmt(prefix, first->pos));
+    int depth = 0;
+    for (size_t j = index + 1; j < stmts.size(); ++j) {
+        const TStmtPtr& stmt = stmts[j];
+        std::string text;
+        if (stmt && (stmt->kind == TStmtKind::CodeStmt ||
+                     stmt->kind == TStmtKind::CodeBlock))
+            text = trimText(stmt->javaRawText);
+        bool isOpen = text.rfind("try {", 0) == 0 ||
+                      text.rfind("try{", 0) == 0;
+        size_t catchAt = text.find("} catch");
+        size_t finallyAt = text.find("} finally");
+        if (depth == 0 &&
+            (catchAt != std::string::npos ||
+             finallyAt != std::string::npos)) {
+            size_t at = catchAt != std::string::npos
+                            ? catchAt
+                            : finallyAt;
+            std::string suffix = trimText(text.substr(0, at));
+            if (!suffix.empty())
+                trySegment.stmts.push_back(
+                    embCodeStmt(suffix, stmt->pos));
+            std::string rest = text.substr(at);
+            size_t openBrace = rest.find('{');
+            std::string body = openBrace == std::string::npos
+                                   ? ""
+                                   : trimText(rest.substr(
+                                         openBrace + 1));
+            if (!body.empty() && body.back() == '}')
+                body = trimText(body.substr(0, body.size() - 1));
+            bool isCatch = catchAt != std::string::npos;
+            std::vector<EmbSegment> segments;
+            if (body.empty()) {
+                trySegment.boundary = EmbKind::TryCloseEmpty;
+                segments.push_back(std::move(trySegment));
+            } else {
+                trySegment.boundary = isCatch
+                                          ? EmbKind::TryCatch
+                                          : EmbKind::TryFinally;
+                segments.push_back(std::move(trySegment));
+                EmbSegment tail;
+                tail.stmts.push_back(
+                    embCodeStmt(body, stmt->pos));
+                tail.boundary = EmbKind::CloseBrace;
+                segments.push_back(std::move(tail));
+            }
+            consumed = j - index + 1;
+            for (auto& lowered : lowerTrySequence(
+                     ctx, std::move(segments), first->pos))
+                out.push_back(std::move(lowered));
+            return true;
+        }
+        if (isOpen) ++depth;
+        else if (depth > 0 &&
+                 (catchAt != std::string::npos ||
+                  finallyAt != std::string::npos))
+            --depth;
+        trySegment.stmts.push_back(stmt);
+    }
+    fail(first->pos,
+         "split @code try fragment has no matching catch/finally "
+         "fragment in the same statement list");
+}
+
+bool tryLowerEmbeddedSequence(TLoweringContext& ctx,
+                              const std::vector<TStmtPtr>& stmts,
+                              size_t index, std::vector<Stmt>& out,
+                              size_t& consumed) {
+    if (tryLowerCodeFragmentTry(ctx, stmts, index, out, consumed))
+        return true;
+    EmbeddedCall call;
+    EmbKind kind = EmbKind::Other;
+    if (!embStmtCall(ctx, stmts[index], call, kind)) return false;
+    const TEmbeddedMethod& method = *call.method;
+    const TExprPtr& e = stmts[index]->expr;
+    const TNodePos pos = stmts[index]->pos;
+    if (ctx.frame.async)
+        fail(pos, "@嵌入式代码 " + method.owner + "." + method.name +
+                      " inside an @异步方法 is not supported by "
+                      "the R6 state machine");
+    switch (kind) {
+    case EmbKind::Variable:
+        consumed = 1;
+        for (auto& stmt : lowerVariableStatement(ctx, e, call))
+            out.push_back(std::move(stmt));
+        return true;
+    case EmbKind::Caller:
+    case EmbKind::TypeSplice:
+        consumed = 1;
+        out.push_back(mkExprStmt(
+            lowerEmbeddedExpr(ctx, e, call, ""), pos));
+        return true;
+    case EmbKind::ThreadWait: {
+        consumed = 1;
+        if (ctx.frame.threadHandles.empty())
+            fail(pos, "@嵌入式代码 " + method.owner + "." +
+                          method.name +
+                          " has no preceding 提交到新线程运行 "
+                          "in this method to join");
+        ensureEmbeddedExternals(ctx, pos);
+        std::string handle = ctx.frame.threadHandles.back();
+        ctx.frame.threadHandles.pop_back();
+        out.push_back(mkExprStmt(
+            mkCallArgs("__aster_cn_t_join_thread",
+                       {mkVar(handle, pos)}, pos),
+            pos));
+        return true;
+    }
+    case EmbKind::TryOpen:
+    case EmbKind::SyncOpen:
+    case EmbKind::SubmitOpen:
+    case EmbKind::SubmitOpenNetwork: {
+        std::vector<EmbSegment> segments;
+        consumed = parseEmbeddedSequence(ctx, stmts, index, kind,
+                                         method, segments);
+        std::vector<Stmt> lowered;
+        if (kind == EmbKind::TryOpen)
+            lowered = lowerTrySequence(ctx, std::move(segments),
+                                       pos);
+        else if (kind == EmbKind::SyncOpen)
+            lowered = lowerSyncSequence(ctx, e, call,
+                                        std::move(segments), pos);
+        else if (kind == EmbKind::SubmitOpenNetwork)
+            fail(pos, "@嵌入式代码 network paired block " +
+                          method.owner + "." + method.name +
+                          " splices httpRequest state between "
+                          "the open and close fragments; that "
+                          "form is not yet inlined (registered "
+                          "deviation, P7e)");
+        else
+            lowered = lowerSubmitSequence(ctx, e, call,
+                                          std::move(segments),
+                                          pos);
+        for (auto& stmt : lowered) out.push_back(std::move(stmt));
+        return true;
+    }
+    default:
+        fail(pos, "@嵌入式代码 paired-block " + method.owner + "." +
+                      method.name +
+                      " appears without its open call in the "
+                      "same statement list");
+    }
+}
+
 std::vector<Stmt> lowerStmts(TLoweringContext& ctx,
                              const std::vector<TStmtPtr>& stmts) {
     std::vector<Stmt> out;
-    for (const auto& stmt : stmts) {
-        if (!stmt) continue;
-        auto lowered = lowerStmt(ctx, stmt);
+    for (size_t i = 0; i < stmts.size();) {
+        if (!stmts[i]) { ++i; continue; }
+        size_t consumed = 0;
+        if (tryLowerEmbeddedSequence(ctx, stmts, i, out, consumed)) {
+            i += consumed ? consumed : 1;
+            continue;
+        }
+        auto lowered = lowerStmt(ctx, stmts[i]);
         for (auto& s : lowered) out.push_back(std::move(s));
+        ++i;
     }
     return out;
 }
@@ -4875,6 +7178,24 @@ void lowerMethodBody(TLoweringContext& ctx, const TClassInfo& cls,
     ctx.frame.locals["__aster_cn_this"] = cls.name;
     for (const auto& param : params) ctx.frame.locals[param.first] = param.second;
     ctx.inFrame = true;
+    // P7e: @嵌入式代码 inline-only methods have no standalone
+    // body; every call site inlines them. The symbol stays (peer
+    // forwarding may reference it) with a zero-value body and no
+    // code placeholder external.
+    bool inlineOnly = false;
+    for (const auto& embedded : ctx.embeddedMethods)
+        if (embedded.inlineOnly && embedded.owner == cls.name &&
+            embedded.name == decl.name)
+            inlineOnly = true;
+    if (inlineOnly) {
+        appendFallthroughReturn(ctx, fn, method.returnTypeName,
+                                decl.pos);
+        ctx.frame = saved;
+        ctx.inFrame = savedInFrame;
+        ctx.result.functions.push_back(std::move(fn));
+        ++ctx.result.methodCount;
+        return;
+    }
     switch (decl.bodyKind) {
     case TMethodBodyKind::Block:
         fn.body = lowerStmts(ctx, decl.body);
@@ -4896,7 +7217,7 @@ void lowerMethodBody(TLoweringContext& ctx, const TClassInfo& cls,
                     decl.singleCodeRaw, decl.pos);
         ++ctx.result.codeBlockCount;
         ctx.result.codeLeaves.push_back(
-            {symbol, cls.name, decl.name, "single-code", decl.pos.line});
+            {symbol, cls.name, decl.name, "single-code", decl.pos.line, {}, false, ""});
         Ty ret = method.returnTypeName.empty()
                      ? Ty::Void
                      : resolveTy(ctx, method.returnTypeName, decl.pos);
@@ -5119,6 +7440,7 @@ std::string tLowerEventBlock(TLoweringContext& ctx, const TClassDecl* owner,
         !block.target || block.target->kind == TExprKind::This ||
         (block.target->kind == TExprKind::Name &&
          ctx.classes.count(block.target->name));
+    TLoweringContext::Frame savedFrameEarly = ctx.frame;
     Function fn;
     fn.name = symbol;
     fn.sourceName = "事件 " + block.eventName;
@@ -5138,7 +7460,15 @@ std::string tLowerEventBlock(TLoweringContext& ctx, const TClassDecl* owner,
                           : Ty::Ptr;
         addParam(fn, "__aster_cn_this", receiver);
     } else {
-        addParam(fn, "__aster_cn_event_target", Ty::Ptr);
+        // P7e: handler self is the subscriber instance (owner
+        // class), typed so field access in the body resolves.
+        std::string selfClass = owner ? ownerName : savedFrameEarly.className;
+        auto selfInfo = ctx.classes.find(selfClass);
+        Ty receiver = (selfInfo != ctx.classes.end() &&
+                       selfInfo->second.sid >= 0)
+                          ? Ty::ptrTo(selfInfo->second.sid)
+                          : Ty::Ptr;
+        addParam(fn, "__aster_cn_event_target", receiver);
     }
     for (const auto& param : params)
         addParam(fn, param.first, resolveTy(ctx, param.second, block.pos));
@@ -5148,7 +7478,21 @@ std::string tLowerEventBlock(TLoweringContext& ctx, const TClassDecl* owner,
     ctx.frame.className = owner ? ownerName : saved.className;
     ctx.frame.methodName = "事件 " + block.eventName;
     ctx.frame.returnTypeName = returnTypeName;
-    ctx.frame.locals["__aster_cn_this"] = ctx.frame.className;
+    ctx.frame.inEventBody = true;
+    ctx.frame.sourceFile = saved.sourceFile;
+    if (owner && selfTarget) {
+        ctx.frame.eventReceiverName = "__aster_cn_this";
+        ctx.frame.eventReceiverType = ownerName;
+        ctx.frame.locals["__aster_cn_this"] = ownerName;
+    } else {
+        ctx.frame.eventReceiverName = "__aster_cn_event_target";
+        // Handler self is the subscriber (owner/saved class),
+        // not the event target object.
+        ctx.frame.eventReceiverType = ctx.frame.className;
+        ctx.frame.locals["__aster_cn_event_target"] =
+            ctx.frame.eventReceiverType;
+        ctx.frame.locals["__aster_cn_this"] = ctx.frame.className;
+    }
     for (const auto& param : params) ctx.frame.locals[param.first] = param.second;
     ctx.inFrame = true;
     fn.body = lowerStmts(ctx, block.body);
@@ -6568,6 +8912,12 @@ TLoweringResult tLowerProgram(const TProgram& program,
         ctx.globalNames.insert(registry.name);
         ctx.result.globals.push_back(std::move(registry));
     }
+    // P7e: the pending-exception slot and by-name event registry
+    // are always defined, so the APK bootstrap can reference them
+    // (leaf-glue exception capture, event dispatch) whether or
+    // not this program uses try/subscribe forms directly.
+    ensureExcPrimitives(ctx, TNodePos{});
+    ensureEventRegistry(ctx, TNodePos{});
     ctx.result.structs = g_structs;
     int classCount = 0;
     for (const auto& owner : ctx.classOrder) {

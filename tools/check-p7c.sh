@@ -34,6 +34,10 @@
 # OLD_P7_BLOCK_ACTIVITY_APK / OLD_P7_BLOCK_NATIVE_APK (optional
 # first-device block demo packages).
 set -eu
+# P7e: placeholder ceiling 148 (574 at P7d); leaf/block totals
+# grew (1845->1997, 756->819) because synthetic mixed/event/
+# nested/operator code records now enter the inventory instead
+# of being uncounted shapes; degraded floors rose with them.
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 cd "$REPO"
 ASTER=${ASTER:-$REPO/build/aster}
@@ -83,22 +87,25 @@ m = re.search(r"code-placeholder-external=(\d+).*?"
 assert m, "degradation counts missing"
 (placeholder, degraded, total, degraded_ext,
  block_degraded, block_total) = map(int, m.groups())
-assert total == 1845, total
-assert degraded >= 1639, degraded
-assert block_total == 756, block_total
-assert block_degraded >= 649, block_degraded
-assert placeholder <= 574, placeholder
-assert degraded_ext >= 2616, degraded_ext
+assert total == 1997, total
+assert degraded >= 1910, degraded
+assert block_total == 819, block_total
+assert block_degraded >= 772, block_degraded
+assert placeholder <= 148, placeholder
+assert degraded_ext >= 2991, degraded_ext
 cm = re.search(r"^code-block-categories (.*)$", text, re.M)
 assert cm, "block categories line missing"
 cats = dict((k, int(v)) for k, v in
             re.findall(r"([\w-]+)=(\d+)", cm.group(1)))
+# P7e ceilings: event-body/fragment/mixed-body gone;
+# unresolved-type/write-back-multi are measured counts of the
+# expanded synthetic inventory (see header note).
 ceilings = {
-    "conversion": 4, "event-body": 2,
-    "fragment": 11, "hash-ref": 2, "mixed-body": 44,
-    "signature": 1, "unresolved-field": 7,
-    "unresolved-method": 15, "unresolved-name": 6,
-    "unresolved-type": 15,
+    "conversion": 1, "event-body": 0,
+    "fragment": 0, "hash-ref": 2, "mixed-body": 0,
+    "signature": 1, "unresolved-field": 1,
+    "unresolved-method": 7, "unresolved-name": 6,
+    "unresolved-type": 26, "write-back-multi": 3,
 }
 for k, v in cats.items():
     assert k in ceilings, ("unknown block category", k, v)

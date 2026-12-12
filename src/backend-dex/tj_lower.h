@@ -154,6 +154,15 @@ struct TjLeafContext {
     // accessor on the declaring class, the javac<=10 / D8
     // nest-desugaring shape. Empty = derive from ownerBinary.
     std::string nestRoot;
+    // P7e #sys<line|source|main_pkg|time> expansion site: the
+    // source file/line of the leaf being lowered and the app
+    // package. Caller-context embedded methods are inlined at
+    // their call sites by t_lowering (line/source of the call);
+    // a #sys reference reaching a leaf body directly (e.g.
+    // #sys<time> in 取构建时间) expands to this site.
+    std::string sysSourceFile;
+    unsigned sysLine = 0;
+    std::string sysPackage;
 };
 
 // One synthetic nest accessor to inject into its owner class

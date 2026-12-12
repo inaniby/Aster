@@ -104,7 +104,7 @@ grep -q "pair=submitEnd .*marker=submitStart next=submitEnd block-type=start" \
     "$WORK/annotated-args.dump" || fail "annotated open not registered"
 grep -q "pair=submitEnd .*marker=submitEnd .*block-type=end" \
     "$WORK/annotated-args.dump" || fail "annotated close not registered"
-grep -q "binding:global-base-class .*inheritance-layout=unchanged" \
+grep -q "binding:global-base-class .*placeholder=implicit-base inheritance-layout=unchanged" \
     "$WORK/global-base.dump" || fail "AN-9 not registered"
 grep -q "proxy scalar receiver" "$WORK/proxy-scalar-receiver.dump" \
     || fail "proxy scalar receiver note missing"
@@ -130,9 +130,23 @@ if [ -n "${ASTER_OLD:-}" ]; then
     fi
     pass "fixtures old-fail on pre-segment binary"
 fi
-for name in expression paired-block caller-context \
-        variable-reference annotated-args proxy-scalar-receiver \
-        array-to-object; do
+# P7e: paired-block / caller-context / variable-reference /
+# annotated-args now inline at the call site (no placeholder,
+# naked build links, qemu runs the true-value assertions);
+# expression / proxy / array fixtures still carry code leaves
+# with trap + fail-closed discipline.
+for name in paired-block caller-context variable-reference \
+        annotated-args; do
+    "$ASTER" build-t "examples/p6-an/$name.t" -o "$WORK/$name" \
+        >"$WORK/$name.log" 2>&1 \
+        || { cat "$WORK/$name.log" >&2; fail "fixture $name build"; }
+    if grep -q "placeholder trap" "$WORK/$name.log"; then
+        fail "fixture $name still placeholder traps after P7e inline"
+    fi
+    "$QEMU" "$WORK/$name" || fail "fixture $name qemu"
+    echo "PASS fixture $name inlined, naked build + qemu"
+done
+for name in expression proxy-scalar-receiver array-to-object; do
     "$ASTER" build-t --placeholder-externals \
         "examples/p6-an/$name.t" -o "$WORK/$name" \
         >"$WORK/$name.log" 2>&1 \
@@ -190,20 +204,24 @@ pass "15 AN files enter; network+image await-blocked registered"
 
 PROGRAM62="stdlib-t/AndroidX/AndroidX_常用常量定义.t stdlib-t/AndroidX/安卓_MD主题类型.t stdlib-t/配置/安卓_清单配置常量.t stdlib-t/Java/JVM_字符串相关.t stdlib-t/UI样式/安卓_组件样式.t stdlib-t/工具类/安卓_ROOT操作.t stdlib-t/工具类/安卓_像素单位转换.t stdlib-t/工具类/安卓_存储卡操作.t stdlib-t/工具类/安卓_颜色操作.t stdlib-t/数据存储/安卓_数据库.t stdlib-t/环境/安卓_资源.t stdlib-t/组件/安卓_可视化组件属性基础类.t stdlib-t/工具类/安卓_APK操作.t stdlib-t/Java/JVM_ZIP文件.t stdlib-t/Java/JVM_基本数据结构.t stdlib-t/Java/JVM_多线程数据结构.t stdlib-t/工具类/安卓_系统操作工具.t stdlib-t/组件/安卓_可视化组件_动画.t stdlib-t/数据存储/结绳_加解密工具.t stdlib-t/Java/JVM_定时器.t stdlib-t/Java/JVM_工具类.t stdlib-t/Java/JVM_控制台相关.t stdlib-t/图像/安卓_图像类.t stdlib-t/工具类/安卓_图片操作.t stdlib-t/工具类/结绳_数学工具.t stdlib-t/工具类/结绳_文件操作.t stdlib-t/工具类/结绳_类型数据互转.t stdlib-t/工具类/结绳_编码操作.t stdlib-t/数据存储/安卓_私有目录数据.t stdlib-t/数据存储/结绳_JSON.t stdlib-t/数据存储/结绳_Properties.t stdlib-t/数据存储/结绳_XML.t stdlib-t/环境/安卓_Wifi管理.t stdlib-t/环境/安卓_广播接收器.t stdlib-t/环境/安卓_应用.t stdlib-t/环境/安卓_通知栏.t stdlib-t/组件/安卓_TTS.t stdlib-t/组件/安卓_提示框.t stdlib-t/组件/安卓_文本框类组件.t stdlib-t/组件/安卓_浏览框组件.t stdlib-t/组件/安卓_窗口组件基础类.t stdlib-t/配置/安卓_设备信息.t stdlib-t/AndroidX/AndroidX_布局.t stdlib-t/AndroidX/AndroidX_窗口.t stdlib-t/AndroidX/AndroidX_组件.t stdlib-t/AndroidX/Google_弹性布局.t stdlib-t/AndroidX/高级列表框_分割装饰线.t stdlib-t/AndroidX/高级列表框_布局管理器.t stdlib-t/UI样式/安卓_文本样式.t stdlib-t/工具类/安卓_APP崩溃处理.t stdlib-t/工具类/安卓_无障碍.t stdlib-t/环境/安卓_传感器.t stdlib-t/环境/安卓_服务.t stdlib-t/组件/安卓_列表框类组件.t stdlib-t/组件/安卓_可视化组件.t stdlib-t/组件/安卓_可视化组件_布局.t stdlib-t/组件/安卓_可视化组件_用户事件.t stdlib-t/组件/安卓_对话框.t stdlib-t/组件/安卓_悬浮窗.t stdlib-t/组件/安卓_按钮类组件.t stdlib-t/组件/安卓_画板.t stdlib-t/组件/安卓_进度条类组件.t"
 PROGRAM77="$PROGRAM62 $AN15"
-echo "== 62-file program: no drift vs pre-segment =="
+echo "== 62-file program: P7e lowering counts =="
 # shellcheck disable=SC2086
 "$ASTER" lower-t --program --dump $PROGRAM62 > "$WORK/program62.dump" 2>&1 \
     || { cat "$WORK/program62.dump" >&2; fail "lower-t --program 62"; }
-grep -q "files=62 classes=260 structs=281 functions=6142 methods=2205 external=2431" \
+grep -q "files=62 classes=260 structs=281 functions=6152 methods=2205 external=2430" \
     "$WORK/program62.dump" || fail "62 program counts changed"
 if [ -n "${ASTER_OLD:-}" ]; then
     # shellcheck disable=SC2086
     "$ASTER_OLD" lower-t --program --dump $PROGRAM62 \
         > "$WORK/program62-old.dump" 2>&1 \
         || fail "old lower-t --program 62"
-    cmp -s "$WORK/program62.dump" "$WORK/program62-old.dump" \
-        || fail "62-file lowering dump drifted vs pre-segment"
-    pass "62-file dump byte-identical to pre-segment"
+    # P7e intentionally changes lowering (embedded inlining,
+    # synthetic leaves, event registry): the dump must DIFFER
+    # from the pre-P7e binary, and the new counts above pin it.
+    if cmp -s "$WORK/program62.dump" "$WORK/program62-old.dump"; then
+        fail "62-file dump unchanged vs old binary (P7e lowering missing?)"
+    fi
+    pass "62-file dump differs from pre-P7e (embedded/event lowering)"
 fi
 
 echo "== program-level lowering (77 files, one program) =="
@@ -211,7 +229,7 @@ echo "== program-level lowering (77 files, one program) =="
 "$ASTER" lower-t --program --dump $PROGRAM77 > "$WORK/program77.dump" 2>&1 \
     || { cat "$WORK/program77.dump" >&2; fail "lower-t --program 77"; }
 head -1 "$WORK/program77.dump"
-grep -q "files=77 classes=375 structs=347 functions=8386 methods=3021 external=3196 code-placeholder-external=574 unresolved-external=4 runtime-primitive-external=2 other-external=0 globals=1286 strings=499 code-blocks=2992 events=142 layouts=0 bindings=4612 resolved-annotation-constants=39 notes=75" "$WORK/program77.dump" \
+grep -q "files=77 classes=375 structs=347 functions=8356 methods=3021 external=3149 code-placeholder-external=148 unresolved-external=4 runtime-primitive-external=6 other-external=0 globals=1293 strings=499 code-blocks=2941 events=142 layouts=0 bindings=4561 resolved-annotation-constants=39 notes=75" "$WORK/program77.dump" \
     || fail "77 program counts changed"
 embedded=$(grep -c "binding binding:embedded-code" "$WORK/program77.dump" || true)
 echo "binding:embedded-code records: $embedded"
@@ -245,7 +263,7 @@ fi
     || { cat "$WORK/elf.log" >&2; fail "program ELF build"; }
 traps=$(grep -c "placeholder trap" "$WORK/elf.log" || true)
 echo "placeholder traps registered: $traps"
-[ "$traps" -eq 3196 ] || fail "trap count $traps != 3196"
+[ "$traps" -eq 3149 ] || fail "trap count $traps != 3149"
 "$QEMU" "$WORK/program-elf" || fail "program ELF qemu"
 # shellcheck disable=SC2086
 "$ASTER" build-t --so --placeholder-externals $PROGRAM77 \

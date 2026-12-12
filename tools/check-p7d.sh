@@ -58,6 +58,10 @@
 # OLD_P7_MEMBER_*_APK (first device packages),
 # OLD2_P7_MEMBER_*_APK (round-2 device packages).
 set -eu
+# P7e: placeholder ceiling 148 (574 at P7d); leaf/block totals
+# grew (1845->1997, 756->819) because synthetic mixed/event/
+# nested/operator code records now enter the inventory instead
+# of being uncounted shapes; degraded floors rose with them.
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 cd "$REPO"
 ASTER=${ASTER:-$REPO/build/aster}
@@ -110,12 +114,12 @@ assert m, "degradation counts missing"
 (placeholder, degraded, total, degraded_ext,
  block_degraded, block_total, member_injected, member_total,
  anon_classes, lambda_classes) = map(int, m.groups())
-assert total == 1845, total
-assert degraded >= 1639, degraded
-assert block_total == 756, block_total
-assert block_degraded >= 649, block_degraded
-assert placeholder <= 574, placeholder
-assert degraded_ext >= 2616, degraded_ext
+assert total == 1997, total
+assert degraded >= 1910, degraded
+assert block_total == 819, block_total
+assert block_degraded >= 772, block_degraded
+assert placeholder <= 148, placeholder
+assert degraded_ext >= 2991, degraded_ext
 assert member_total == 700, member_total
 assert member_injected >= 642, member_injected
 assert anon_classes >= 80, anon_classes
@@ -125,7 +129,7 @@ assert cm, "member categories line missing"
 cats = dict((k, int(v)) for k, v in
             re.findall(r"([\w-]+)=(\d+)", cm.group(1)))
 ceilings = {
-    "class-level-statement": 9, "conversion": 1, "hash-ref": 13,
+    "class-level-statement": 9, "conversion": 0, "hash-ref": 14,
     "missing-return": 2, "register-overflow": 2,
     "unresolved-field": 8, "unresolved-method": 4,
     "unresolved-name": 6, "unresolved-type": 13,

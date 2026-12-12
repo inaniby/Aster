@@ -126,6 +126,25 @@ struct TCodeLeafRecord {
     std::string member;
     std::string kind;
     unsigned line = 0;
+    // P7e mixed/event-body code: .t locals/parameters the Java
+    // text references as #name (captures for the synthetic DEX
+    // leaf), with their .t type names from the lowering frame.
+    // writeBack = the Java text assigns to #name, so the leaf
+    // must return the new value for the native side to store.
+    struct Capture {
+        std::string name;
+        std::string typeName;
+        bool writeBack = false;
+    };
+    std::vector<Capture> captures;
+    // P7e: the enclosing body is an event handler block (the
+    // code statement sits in 事件 ... 结束 事件), so the
+    // synthetic leaf's receiver is the event target.
+    bool eventBody = false;
+    // P7e split-fragment code (try { ... } catch spliced around
+    // .t statements): the exact Java text for this record when
+    // it does not correspond to one source code statement.
+    std::string javaText;
 };
 
 struct TLoweringResult {
@@ -154,6 +173,16 @@ struct TLoweringResult {
     // reference is then a TD-F-301 note instead).
     int resolvedAnnotationConstants = 0;
     std::vector<TCodeLeafRecord> codeLeaves;
+    // P7e @嵌入式代码 call-site inlining: methods whose form is
+    // paired-block / variable-reference / caller-context (or an
+    // expression splicing a 变体型 type parameter) are inlined
+    // at every call site and mint no placeholder external.
+    // Keys are "owner.member@line"; the driver skips these in
+    // the leaf inventory and counts them as embedded-degraded.
+    std::vector<std::string> embeddedInline;
+    // Embedded sites by form (expression/paired-block/
+    // caller-context/variable-reference), for the summary line.
+    std::vector<std::pair<std::string, int>> embeddedForms;
 };
 
 // Opaque lowering state (class registry, scopes, string pool, ...).

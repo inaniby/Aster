@@ -2,9 +2,10 @@
 // P6 第五段 AN-2 表达式型：方法体是单行 code 表达式
 // （基本库 JVM_大数字 大整数构造、JVM_正则 编译同形）。
 // 透传登记占位：签名保留、binding:embedded-code
-// form=expression 登记、code 叶子是 placeholder external
-// （--placeholder-externals trap 返零，无开关 fail-closed）；
-// 真内联语义进 P7。旧二进制 AN-2 拒绝 lowering。
+// form=expression 登记。P7e 真语义：表达式型走普通 DEX
+// 叶子降解（APK）/占位纪律（ELF）；本夹具断言占位 trap
+// 路径仍返零值且无开关 fail-closed，真值由 P7e 演示
+// （加倍(21)=42）与 check-p7e 覆盖。
 类 嵌入表达式检查
     @静态
     @嵌入式代码

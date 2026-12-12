@@ -41,6 +41,10 @@
 # OLD_P7_LEAF_ACTIVITY_APK / OLD_P7_LEAF_NATIVE_APK (optional
 # first-device leaf demo packages).
 set -eu
+# P7e: placeholder ceiling 148 (574 at P7d); leaf/block totals
+# grew (1845->1997, 756->819) because synthetic mixed/event/
+# nested/operator code records now enter the inventory instead
+# of being uncounted shapes; degraded floors rose with them.
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 cd "$REPO"
 ASTER=${ASTER:-$REPO/build/aster}
@@ -89,20 +93,25 @@ m = re.search(r"code-placeholder-external=(\d+).*?"
               text)
 assert m, "degradation counts missing"
 placeholder, degraded, total, degraded_ext = map(int, m.groups())
-assert total == 1845, total
-assert degraded >= 1639, degraded
-assert placeholder <= 574, placeholder
-assert degraded_ext >= 2616, degraded_ext
+assert total == 1997, total
+assert degraded >= 1910, degraded
+assert placeholder <= 148, placeholder
+assert degraded_ext >= 2991, degraded_ext
 cm = re.search(r"^code-leaf-categories (.*)$", text, re.M)
 assert cm, "categories line missing"
 cats = dict((k, int(v)) for k, v in
             re.findall(r"([\w-]+)=(\d+)", cm.group(1)))
+# P7e ceilings: class-level/fragment/mixed-body/hash-ref are
+# gone (synthetic leaves + embedded inlining); signature /
+# unresolved-name / unresolved-type ceilings are the measured
+# counts of the expanded synthetic inventory (records that
+# were previously uncounted), not regressions of counted ones.
 ceilings = {
-    "ambiguous-overload": 0, "class-level": 21, "conversion": 15,
-    "fragment": 11, "hash-ref": 4, "mixed-body": 40,
-    "signature": 40, "try": 0, "unresolved-field": 8,
-    "unresolved-method": 59, "unresolved-name": 2,
-    "unresolved-type": 2, "unsupported-shape": 4,
+    "ambiguous-overload": 0, "class-level": 0, "conversion": 1,
+    "fragment": 0, "hash-ref": 0, "mixed-body": 0,
+    "signature": 42, "try": 0, "unresolved-field": 7,
+    "unresolved-method": 27, "unresolved-name": 4,
+    "unresolved-type": 5, "unsupported-shape": 1,
 }
 for k, v in cats.items():
     assert k in ceilings, ("unknown category", k, v)

@@ -60,6 +60,11 @@ JNI_INDEX = {
     "SetIntField": 109,
     "SetLongField": 110,
     "RegisterNatives": 215,
+    "MonitorEnter": 217,
+    "MonitorExit": 218,
+    "GetJavaVM": 219,
+    "GetStaticFieldID": 144,
+    "GetStaticObjectField": 145,
     "GetStringChars": 165,
     "ReleaseStringChars": 166,
     "NewStringUTF": 167,
@@ -86,7 +91,9 @@ EXPECTED = {
     "GetIntField", "GetLongField", "SetBooleanField",
     "SetIntField", "SetLongField", "NewStringUTF",
     "GetStringUTFChars", "ReleaseStringUTFChars",
-    "RegisterNatives", "ExceptionCheck",
+    "RegisterNatives", "ExceptionCheck", "MonitorEnter",
+    "MonitorExit", "GetJavaVM", "GetStaticFieldID",
+    "GetStaticObjectField",
 }
 
 failures = []
@@ -193,7 +200,11 @@ def main():
     # sites: every call offset must be in the table, and every
     # table entry must be used at least once (not an exact
     # multiset any more).
-    want_offsets = {JNI_INDEX[name] * 8 for name in EXPECTED}
+    # GetJavaVM is table-only: P7e reaches AttachCurrentThread
+    # through the JavaVM table (g_p4_vm, offset 32), it does not
+    # call GetJavaVM through p4_fn.
+    want_offsets = {JNI_INDEX[name] * 8 for name in EXPECTED
+                    if name != "GetJavaVM"}
     got_offsets = set(calls)
     by_offset = {v * 8: k for k, v in JNI_INDEX.items()}
     for off in sorted(got_offsets - want_offsets):
