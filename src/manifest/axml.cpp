@@ -660,6 +660,7 @@ struct Encoder {
     void writeElement(Writer& w, const Node& node) {
         struct Attr {
             uint32_t ns, name, raw;
+            uint32_t resId;  // android.R.attr id, 0 when none
             TypedValue typed;
         };
         std::vector<Attr> attrs;
@@ -673,10 +674,29 @@ struct Encoder {
             a.ns = uri.empty() ? 0xFFFFFFFFu : pool.index.at(uri);
             a.name = pool.index.at(local);
             a.raw = pool.index.at(kv.second);
+            // collectAndroidAttrs already refused android: names
+            // outside the id table, so this lookup cannot miss.
+            a.resId = uri == kAndroidNs ? androidAttrIds().at(local) : 0;
             a.typed = typeValue(kv.first, local, kv.second, a.raw,
                                 resourceIds);
             attrs.push_back(a);
         }
+        // Attributes must be emitted in ascending resource-id
+        // order: Android's TypedArray/ResXMLTree attribute lookup
+        // binary-searches the id sequence, so an out-of-order
+        // attribute is simply not found. P6 demo4 round 2: the
+        // service element carried exported (0x01010010) after
+        // configChanges (0x0101001f) and the installer reported
+        // exported missing on a targetSdk 35 package. aapt2
+        // output is always id-ascending; attributes with no id
+        // (package=, other namespaces -- this emitter assigns
+        // ids only to android:) sort first with id 0, matching
+        // aapt2's package-first manifest element, and keep
+        // their relative order (stable sort).
+        std::stable_sort(attrs.begin(), attrs.end(),
+                         [](const Attr& x, const Attr& y) {
+                             return x.resId < y.resId;
+                         });
         // AndroidManifest spec: <meta-data> requires android:value
         // or android:resource; the installer rejects the package
         // otherwise (INSTALL_PARSE_FAILED_MANIFEST_MALFORMED).

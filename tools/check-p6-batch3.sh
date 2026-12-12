@@ -292,6 +292,12 @@ for carrier in activity native; do
     grep -q "PASS axml resource references resolve" \
         "$WORK/verify-$carrier.out" \
         || fail "demo4 $carrier resource resolve check missing"
+    grep -q "PASS axml\[AndroidManifest.xml\] attribute id order" \
+        "$WORK/verify-$carrier.out" \
+        || fail "demo4 $carrier attribute id order check missing"
+    grep -q "PASS axml\[res/\*.xml\] attribute id order" \
+        "$WORK/verify-$carrier.out" \
+        || fail "demo4 $carrier res xml attribute id order missing"
     echo "p6-demo4-$carrier.apk $(sha256sum "$WORK/p6-demo4-$carrier.apk" | cut -d' ' -f1) $(wc -c < "$WORK/p6-demo4-$carrier.apk") bytes"
 done
 pass "demo4 dual-carrier APKs build + verify-t-apk PASS"
@@ -310,6 +316,24 @@ if [ -n "${OLD_DEMO4_APK:-}" ]; then
         "$WORK/verify-old.out" \
         || fail "old demo4 symbolic failure not named"
     pass "old demo4 APK fails meta-data/symbolic checks (old-fail)"
+fi
+
+# Old-fail leg round 2: the demo4 APK after the meta-data fix
+# still emitted attributes out of resource-id order (service
+# configChanges before exported); the installer reported
+# exported missing. It must FAIL the attribute-order checks by
+# name, naming the service/activity disorder.
+if [ -n "${OLD2_DEMO4_APK:-}" ]; then
+    if "$ASTER" verify-t-apk "$OLD2_DEMO4_APK" >"$WORK/verify-old2.out" 2>&1; then
+        fail "round-2 old demo4 APK unexpectedly passes verifier"
+    fi
+    grep -q "FAIL axml\[AndroidManifest.xml\] attribute id order" \
+        "$WORK/verify-old2.out" \
+        || fail "round-2 old demo4 attribute order failure not named"
+    grep -q "FAIL axml\[res/\*.xml\] attribute id order" \
+        "$WORK/verify-old2.out" \
+        || fail "round-2 old demo4 res xml order failure not named"
+    pass "round-2 old demo4 APK fails attribute id order (old-fail)"
 fi
 
 echo "== 79-file parse total =="

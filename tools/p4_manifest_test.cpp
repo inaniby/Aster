@@ -651,6 +651,32 @@ int main() {
               "framework theme resolves from R.style table");
     }
 
+    {
+        // P6 demo4 install failure round 2: attribute resource
+        // ids must ascend strictly within an element (Android
+        // binary-searches them; configChanges 0x0101001f before
+        // exported 0x01010010 made exported read as absent).
+        // Source order here is deliberately scrambled; decode
+        // preserves emission order.
+        Decl d = baseDecl(CarrierKind::Activity);
+        d.fragments.push_back(
+            {"<service android:configChanges=\"orientation\" "
+             "android:name=\".Svc\" android:exported=\"true\" "
+             "android:permission=\"android.permission.BIND\"/>",
+             "application", "", 1, 1});
+        Node root = axml::decode(generateAxml(d), "attr-order");
+        const Node* app = findChild(root, "application");
+        const Node* svc = findComponent(*app, "service",
+                                        "com.example.app.Svc");
+        std::string order;
+        if (svc)
+            for (const auto& kv : svc->attributes)
+                order += (order.empty() ? "" : ",") + kv.first;
+        CHECK(order == "android:name,android:permission,"
+                       "android:exported,android:configChanges",
+              "service attributes emitted in ascending id order");
+    }
+
     std::printf("%s p4-manifest: %d checks, %d failures\n",
                 failures ? "FAIL" : "PASS", checks, failures);
     return failures ? 1 : 0;

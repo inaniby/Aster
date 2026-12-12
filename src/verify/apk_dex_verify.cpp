@@ -1642,6 +1642,25 @@ ManifestInfo verifyAxml(Checker& ck, const std::vector<uint8_t>& bytes) {
     // host check passed.
     int metaDataCount = 0;
     std::string metaDataErr, symbolicErr;
+    // Attribute resource ids must ascend strictly within each
+    // element: Android's TypedArray/ResXMLTree lookup
+    // binary-searches the id sequence (resource map entry for
+    // the attribute name index), so an out-of-order attribute
+    // reads as absent. P6 demo4 round 2: <service> carried
+    // configChanges (0x0101001f) before exported (0x01010010)
+    // and the installer reported exported missing on a
+    // targetSdk 35 package, while every host check passed.
+    // Cross-line repeated lesson (AGENTS.md 2026-12-12):
+    // resource-id ordering has bitten TieDirect many times;
+    // every emitter table a consumer binary-searches gets an
+    // ascending-order check here, old-package FAIL / new PASS.
+    // Attributes with no id (name index outside the resource
+    // map, or map entry 0) are not part of the searched
+    // sequence and are skipped here. The string pool itself is
+    // index-addressed; only a claimed SORTED_FLAG (0x0001)
+    // makes it binary-searched by string, checked below.
+    std::string orderErr;
+    int orderElements = 0, orderViolations = 0;
     auto symbolicRef = [](const std::string& v) {
         if (v.size() < 3 || (v[0] != '@' && v[0] != '?')) return false;
         if (v.compare(1, 2, "0x") == 0) return false;
@@ -1677,7 +1696,32 @@ ManifestInfo verifyAxml(Checker& ck, const std::vector<uint8_t>& bytes) {
         };
         switch (type) {
             case 0x0001:  // RES_STRING_POOL_TYPE
-                if (poolOff == SIZE_MAX) poolOff = pos;
+                if (poolOff == SIZE_MAX) {
+                    poolOff = pos;
+                    // SORTED_FLAG claimed => binary-searched by
+                    // string; the pool must actually be sorted.
+                    if ((b.u32(pos + 16) & 0x0001) &&
+                        orderErr.empty()) {
+                        uint32_t count = b.u32(pos + 8);
+                        std::string prev;
+                        for (uint32_t i = 0; i < count; ++i) {
+                            bool ok;
+                            std::string s = axmlStringPoolDecode(
+                                b, poolOff, i, ok);
+                            if (!ok) break;
+                            if (i > 0 && s < prev) {
+                                orderErr =
+                                    "string pool claims "
+                                    "SORTED_FLAG but \"" +
+                                    s + "\" follows \"" + prev +
+                                    "\"";
+                                ++orderViolations;
+                                break;
+                            }
+                            prev = s;
+                        }
+                    }
+                }
                 break;
             case 0x0180: {  // RES_XML_RESOURCE_MAP_TYPE
                 for (size_t p = pos + headerSize; p + 4 <= pos + chunkSize;
@@ -1705,6 +1749,9 @@ ManifestInfo verifyAxml(Checker& ck, const std::vector<uint8_t>& bytes) {
                 std::map<std::string, std::string> attrs;
                 std::map<std::string, bool> boolAttrs;
                 std::map<std::string, uint8_t> attrTypes;
+                uint32_t prevAttrId = 0;
+                std::string prevAttrName;
+                bool countedOrder = false;
                 for (uint16_t i = 0; i < attrCount; i++) {
                     size_t ap = pos + 16 + attrStart + size_t(i) * attrSize;
                     if (attrSize < 20 || !b.ok(ap, 20)) {
@@ -1748,6 +1795,31 @@ ManifestInfo verifyAxml(Checker& ck, const std::vector<uint8_t>& bytes) {
                         value = "@" + hex32(data);
                     attrs[attrName] = value;
                     attrTypes[attrName] = dataType;
+                    if (nameIdx < resourceMap.size() &&
+                        resourceMap[nameIdx] != 0) {
+                        uint32_t attrId = resourceMap[nameIdx];
+                        if (!countedOrder) {
+                            countedOrder = true;
+                            ++orderElements;
+                        }
+                        if (attrId <= prevAttrId) {
+                            // Name every disordered element (up to
+                            // three), not just the first: demo4
+                            // round 2 had both <activity> and
+                            // <service> out of order.
+                            ++orderViolations;
+                            if (orderViolations <= 3)
+                                orderErr +=
+                                    (orderErr.empty() ? "" : "; ") +
+                                    std::string("<") + tag +
+                                    "> attribute " + attrName +
+                                    " id " + hex32(attrId) +
+                                    " follows " + prevAttrName +
+                                    " id " + hex32(prevAttrId);
+                        }
+                        prevAttrId = attrId;
+                        prevAttrName = attrName;
+                    }
                     if (dataType == 0x01) mi.referenceIds.push_back(data);
                     if (dataType == 0x03 && symbolicRef(value) &&
                         symbolicErr.empty())
@@ -1875,6 +1947,14 @@ ManifestInfo verifyAxml(Checker& ck, const std::vector<uint8_t>& bytes) {
              symbolicErr.empty()
                  ? "no string-typed symbolic resource references"
                  : symbolicErr);
+    ck.check(name + " attribute id order", orderErr.empty(),
+             orderErr.empty()
+                 ? "attribute resource ids ascend strictly on " +
+                       num(orderElements) + " element(s)"
+                 : orderErr + " (" + num(orderViolations) +
+                       " violation(s); attribute ids must ascend "
+                       "strictly -- binary-search lookup reads "
+                       "out-of-order attributes as absent)");
     ck.check(name + " package", !mi.packageName.empty(),
              mi.packageName.empty() ? "manifest package attribute missing"
                                     : mi.packageName);
@@ -1901,6 +1981,74 @@ ManifestInfo verifyAxml(Checker& ck, const std::vector<uint8_t>& bytes) {
     return mi;
 }
 
+
+// Attribute-id order for a compiled res/*.xml AXML entry (same
+// binary-search rule as the manifest; accessibility-service
+// config attributes are looked up the same way). Returns "" when
+// ordered, else the first violation. Non-AXML bytes return "":
+// plain-text res entries are not this check's business.
+std::string axmlAttrOrderError(const std::vector<uint8_t>& bytes,
+                               int& elementsChecked) {
+    Bytes b{bytes.data(), bytes.size()};
+    if (b.n < 8 || b.u16(0) != 0x0003) return "";
+    size_t poolOff = SIZE_MAX;
+    std::vector<uint32_t> resourceMap;
+    size_t pos = 8;
+    while (pos + 8 <= b.n) {
+        uint16_t type = b.u16(pos);
+        uint16_t headerSize = b.u16(pos + 2);
+        uint32_t chunkSize = b.u32(pos + 4);
+        if (chunkSize < 8 || pos + chunkSize > b.n ||
+            headerSize > chunkSize)
+            return "chunk at " + num(pos) + " has invalid size";
+        if (type == 0x0001) {
+            if (poolOff == SIZE_MAX) poolOff = pos;
+        } else if (type == 0x0180) {
+            for (size_t p = pos + headerSize; p + 4 <= pos + chunkSize;
+                 p += 4)
+                resourceMap.push_back(b.u32(p));
+        } else if (type == 0x0102 && chunkSize >= 36) {
+            auto poolStr = [&](uint32_t idx) -> std::string {
+                if (idx == kNoIndex || poolOff == SIZE_MAX) return "";
+                bool ok;
+                std::string s =
+                    axmlStringPoolDecode(b, poolOff, idx, ok);
+                return ok ? s : "";
+            };
+            std::string tag = poolStr(b.u32(pos + 20));
+            uint16_t attrStart = b.u16(pos + 24);
+            uint16_t attrSize = b.u16(pos + 26);
+            uint16_t attrCount = b.u16(pos + 28);
+            uint32_t prevId = 0;
+            std::string prevName;
+            bool counted = false;
+            for (uint16_t i = 0; i < attrCount; i++) {
+                size_t ap = pos + 16 + attrStart + size_t(i) * attrSize;
+                if (attrSize < 20 || !b.ok(ap, 20))
+                    return "attribute overruns chunk in <" + tag + ">";
+                uint32_t nameIdx = b.u32(ap + 4);
+                if (nameIdx >= resourceMap.size() ||
+                    resourceMap[nameIdx] == 0)
+                    continue;
+                uint32_t attrId = resourceMap[nameIdx];
+                std::string attrName = poolStr(nameIdx);
+                if (!counted) {
+                    counted = true;
+                    ++elementsChecked;
+                }
+                if (attrId <= prevId)
+                    return "<" + tag + "> attribute " + attrName +
+                           " id " + hex32(attrId) + " follows " +
+                           prevName + " id " + hex32(prevId) +
+                           "; attribute ids must ascend strictly";
+                prevId = attrId;
+                prevName = attrName;
+            }
+        }
+        pos += chunkSize;
+    }
+    return "";
+}
 
 // System-library symbol allowlist for the undefined-symbol check
 // below: every defined dynamic symbol of the NDK sysroot stubs
@@ -3336,8 +3484,38 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
 // typeSpec/type chunks. Returns id -> string value (file path or
 // inline string) for simple (non-complex) TYPE_STRING entries;
 // other entry kinds map to "" (present, value not a path).
+//
+// Ordering audit (cross-line repeated lesson, AGENTS.md
+// 2026-12-12: resource-id order has bitten TieDirect many times
+// and this line at P6 demo4 round 2 -- every table a consumer
+// binary-searches must ascend by id, and the verifier must
+// carry the check): typeSpec/type chunks ascend by type id,
+// entry offsets within a type chunk ascend by entry id, and a
+// string pool claiming SORTED_FLAG must actually be sorted.
+// Violations land in orderErr, separate from parse errors.
+std::string poolSortedError(const Bytes& b, size_t poolOff,
+                            const std::string& what) {
+    if (!b.ok(poolOff, 28)) return "";
+    uint32_t count = b.u32(poolOff + 8);
+    uint32_t flags = b.u32(poolOff + 16);
+    if (!(flags & 0x0001)) return "";  // SORTED_FLAG not claimed
+    std::string prev;
+    for (uint32_t i = 0; i < count; ++i) {
+        bool ok;
+        std::string s = axmlStringPoolDecode(b, poolOff, i, ok);
+        if (!ok) return what + " string pool index " + num(i) +
+                        " undecodable";
+        if (i > 0 && s < prev)
+            return what + " string pool claims SORTED_FLAG but \"" +
+                   s + "\" follows \"" + prev + "\"";
+        prev = s;
+    }
+    return "";
+}
+
 std::map<uint32_t, std::string> parseArsc(
-    const std::vector<uint8_t>& bytes, std::string& err) {
+    const std::vector<uint8_t>& bytes, std::string& err,
+    std::string& orderErr) {
     std::map<uint32_t, std::string> out;
     Bytes b{bytes.data(), bytes.size()};
     if (b.n < 12 || b.u16(0) != 0x0002) {  // RES_TABLE_TYPE
@@ -3354,7 +3532,11 @@ std::map<uint32_t, std::string> parseArsc(
             return out;
         }
         if (type == 0x0001) {  // RES_STRING_POOL_TYPE (global)
-            if (globalPool == SIZE_MAX) globalPool = pos;
+            if (globalPool == SIZE_MAX) {
+                globalPool = pos;
+                if (orderErr.empty())
+                    orderErr = poolSortedError(b, pos, "arsc global");
+            }
         } else if (type == 0x0200) {  // RES_TABLE_PACKAGE_TYPE
             if (chunkSize < 288) {
                 err = "package chunk too small";
@@ -3364,12 +3546,23 @@ std::map<uint32_t, std::string> parseArsc(
             // ResTable_package: header(8) id(4) name(256)
             // typeStrings(4) lastPublicType(4) keyStrings(4) ...
             uint32_t keyStrings = b.u32(pos + 276);
+            // Type/key pools sit between the package header and
+            // the type chunks; both are index-addressed, but a
+            // claimed SORTED_FLAG must hold.
+            uint32_t typeStrings = b.u32(pos + 268);
+            if (orderErr.empty() &&
+                pos + typeStrings + 8 <= pos + chunkSize)
+                orderErr =
+                    poolSortedError(b, pos + typeStrings, "arsc type");
             size_t sub = pos + keyStrings;
             if (sub + 8 > pos + chunkSize) {
                 err = "key string pool outside package chunk";
                 return out;
             }
+            if (orderErr.empty())
+                orderErr = poolSortedError(b, sub, "arsc key");
             sub += b.u32(sub + 4);  // skip key pool
+            uint32_t prevTypeId = 0;
             while (sub + 8 <= pos + chunkSize) {
                 uint16_t st = b.u16(sub);
                 uint16_t sh = b.u16(sub + 2);
@@ -3379,15 +3572,43 @@ std::map<uint32_t, std::string> parseArsc(
                           " has invalid size";
                     return out;
                 }
+                if ((st == 0x0201 || st == 0x0202) &&
+                    orderErr.empty()) {
+                    // RES_TABLE_TYPE_TYPE / _TYPE_SPEC: chunks
+                    // ascend by type id (a type chunk may repeat
+                    // its typeSpec's id; configs of one type
+                    // stay together).
+                    uint32_t tid = b.u8(sub + 8);
+                    if (tid < prevTypeId)
+                        orderErr = "arsc type chunk id " + num(tid) +
+                                   " follows type id " +
+                                   num(prevTypeId) +
+                                   "; type chunks must ascend by "
+                                   "type id";
+                    prevTypeId = tid;
+                }
                 if (st == 0x0201) {  // RES_TABLE_TYPE_TYPE
                     uint8_t typeId = b.u8(sub + 8);
                     uint32_t entryCount = b.u32(sub + 12);
                     uint32_t entriesStart = b.u32(sub + 16);
+                    uint32_t prevOff = 0;
+                    bool havePrevOff = false;
                     for (uint32_t i = 0; i < entryCount; ++i) {
                         size_t offPos = sub + sh + size_t(i) * 4;
                         if (!b.ok(offPos, 4)) break;
                         uint32_t off = b.u32(offPos);
                         if (off == 0xFFFFFFFFu) continue;  // absent
+                        if (havePrevOff && off <= prevOff &&
+                            orderErr.empty())
+                            orderErr =
+                                "arsc type " + num(typeId) +
+                                " entry " + num(i) + " offset " +
+                                num(off) + " follows offset " +
+                                num(prevOff) +
+                                "; entry offsets must ascend by "
+                                "entry id";
+                        prevOff = off;
+                        havePrevOff = true;
                         size_t e = sub + entriesStart + off;
                         if (!b.ok(e, 16)) continue;
                         uint16_t flags = b.u16(e + 2);
@@ -3751,10 +3972,11 @@ Report verifyApk(const std::string& path,
     // through resources.arsc, and file-valued entries must name a
     // ZIP entry that is actually packaged.
     {
-        std::string err;
+        std::string err, arscOrderErr;
         const ZipEntry* arsc = findEntry("resources.arsc");
         std::map<uint32_t, std::string> table;
-        if (arsc && arsc->dataOk) table = parseArsc(arsc->data, err);
+        if (arsc && arsc->dataOk)
+            table = parseArsc(arsc->data, err, arscOrderErr);
         std::string bad;
         int appRefs = 0;
         for (uint32_t id : mi.referenceIds) {
@@ -3781,6 +4003,38 @@ Report verifyApk(const std::string& path,
                                    "resources.arsc (" +
                                    num(table.size()) + " entries)"
                              : bad);
+        // Cross-line repeated lesson (AGENTS.md 2026-12-12):
+        // every id table a consumer binary-searches ascends.
+        ck.check("arsc type/entry id order", arscOrderErr.empty(),
+                 arscOrderErr.empty()
+                     ? "type chunks and entry offsets ascend by id; "
+                       "no string pool falsely claims SORTED_FLAG"
+                     : arscOrderErr);
+    }
+    // Compiled res/*.xml entries: same attribute-id order rule.
+    {
+        std::string bad;
+        int resXml = 0, elementsChecked = 0;
+        for (auto& e : entries) {
+            if (e.name.rfind("res/", 0) != 0 ||
+                !endsWith(e.name, ".xml") || !e.dataOk)
+                continue;
+            if (e.data.size() < 8 || e.data[0] != 0x03 ||
+                e.data[1] != 0x00)
+                continue;  // not compiled AXML
+            ++resXml;
+            std::string err =
+                axmlAttrOrderError(e.data, elementsChecked);
+            if (!err.empty() && bad.empty())
+                bad = e.name + ": " + err;
+        }
+        ck.check("axml[res/*.xml] attribute id order", bad.empty(),
+                 bad.empty()
+                     ? num(resXml) + " compiled res xml entr" +
+                           (resXml == 1 ? "y" : "ies") +
+                           ", attribute ids ascend strictly on " +
+                           num(elementsChecked) + " element(s)"
+                     : bad);
     }
 
     // DEX files.

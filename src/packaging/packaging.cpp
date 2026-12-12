@@ -1599,8 +1599,21 @@ struct Builder {
     }
     std::vector<uint8_t> element(const Node& n) {
         int nameIdx = strIdx(n.name, false);
+        // Attributes in ascending resource-id order: Android's
+        // attribute lookup binary-searches the id sequence, so an
+        // out-of-order attribute reads as absent (P6 demo4 round
+        // 2: exported after configChanges -> installer reported
+        // exported missing). No-id attributes (package) sort
+        // first with id 0, as in aapt2 output; stable sort keeps
+        // their relative order.
+        std::vector<std::vector<std::string>> attrs = n.attrs;
+        std::stable_sort(attrs.begin(), attrs.end(),
+                         [](const std::vector<std::string>& x,
+                            const std::vector<std::string>& y) {
+                             return ATTRID(x[0]) < ATTRID(y[0]);
+                         });
         std::vector<uint8_t> ab;
-        for (auto& a : n.attrs) { auto x = attrBytes(a[0], a[1], a[2]); ab.insert(ab.end(), x.begin(), x.end()); }
+        for (auto& a : attrs) { auto x = attrBytes(a[0], a[1], a[2]); ab.insert(ab.end(), x.begin(), x.end()); }
         size_t acount = n.attrs.size();
         std::vector<uint8_t> start;
         put16(start, 0x0102); put16(start, 16); put32(start, (uint32_t)(36 + ab.size()));
