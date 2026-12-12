@@ -206,7 +206,7 @@ echo "== program-level lowering (19 files, one program) =="
 "$ASTER" lower-t --program $PROGRAM19 > "$WORK/program.out" 2>&1 \
     || { cat "$WORK/program.out" >&2; fail "lower-t --program 19"; }
 head -1 "$WORK/program.out"
-grep -q "files=19 classes=96 structs=70 functions=1668 methods=756 external=729 code-placeholder-external=320 unresolved-external=46 runtime-primitive-external=0 other-external=0 globals=527 strings=196 code-blocks=683 events=0 layouts=0 bindings=841 resolved-annotation-constants=7 notes=338" "$WORK/program.out" \
+grep -q "files=19 classes=96 structs=70 functions=1668 methods=756 external=729 code-placeholder-external=212 unresolved-external=46 runtime-primitive-external=0 other-external=0 globals=527 strings=196 code-blocks=683 events=0 layouts=0 bindings=841 resolved-annotation-constants=7 notes=338" "$WORK/program.out" \
     || fail "program counts changed"
 # array_length/str_concat are defined now: no runtime-primitive
 # external for them may remain.

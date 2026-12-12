@@ -104,7 +104,7 @@ echo "== program-level lowering (12 files, one program) =="
 head -1 "$WORK/program.out"
 grep -q "resolved-annotation-constants=5" "$WORK/program.out" \
     || fail "annotation constants not resolved cross-file"
-grep -q "code-placeholder-external=41" "$WORK/program.out" \
+grep -q "code-placeholder-external=27" "$WORK/program.out" \
     || fail "code placeholder count changed"
 # Every TD-F-301 note names its source file (program provenance).
 if grep "^note TD-F-301" "$WORK/program.out" | grep -vq "stdlib-t/"; then

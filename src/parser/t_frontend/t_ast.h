@@ -693,6 +693,10 @@ struct TJStmt {
     std::vector<std::string> annotations;
     // Switch: selector in `expr`, label groups below.
     std::vector<TJSwitchCase> switchCases;
+    // Break/Continue: optional label text ("" when unlabeled). The
+    // TJ -> DEX compiler rejects labeled forms by name rather than
+    // silently treating them as unlabeled.
+    std::string label;
     // Assert: condition in `expr`, optional message in `cond`.
 };
 

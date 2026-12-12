@@ -211,7 +211,7 @@ echo "== program-level lowering (77 files, one program) =="
 "$ASTER" lower-t --program --dump $PROGRAM77 > "$WORK/program77.dump" 2>&1 \
     || { cat "$WORK/program77.dump" >&2; fail "lower-t --program 77"; }
 head -1 "$WORK/program77.dump"
-grep -q "files=77 classes=375 structs=347 functions=8386 methods=3021 external=3196 code-placeholder-external=1521 unresolved-external=4 runtime-primitive-external=2 other-external=0 globals=1286 strings=499 code-blocks=2992 events=142 layouts=0 bindings=4612 resolved-annotation-constants=39 notes=75" "$WORK/program77.dump" \
+grep -q "files=77 classes=375 structs=347 functions=8386 methods=3021 external=3196 code-placeholder-external=904 unresolved-external=4 runtime-primitive-external=2 other-external=0 globals=1286 strings=499 code-blocks=2992 events=142 layouts=0 bindings=4612 resolved-annotation-constants=39 notes=75" "$WORK/program77.dump" \
     || fail "77 program counts changed"
 embedded=$(grep -c "binding binding:embedded-code" "$WORK/program77.dump" || true)
 echo "binding:embedded-code records: $embedded"

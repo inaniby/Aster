@@ -7,7 +7,7 @@
 #      receiver-unknown ceilings at the P7a measured baseline
 #      (monotonic: later segments may only improve these).
 #   2. Placeholder baseline: 77-file program code-placeholder
-#      external count ceiling 1,521 (P7a baseline 3,190; P7b
+#      external count ceiling 904 (P7a baseline 3,190; P7b
 #      single-line leaf degradation lowered it; monotonic:
 #      later segments may only lower it further).
 #   3. Peer demo (examples/p7-peer-demo) dual-carrier APKs
@@ -116,10 +116,10 @@ head -1 "$WORK/program77.dump"
 grep -q "files=77" "$WORK/program77.dump" || fail "77 files"
 placeholder=$(sed -n 's/.*code-placeholder-external=\([0-9]*\).*/\1/p' \
     "$WORK/program77.dump" | head -1)
-echo "code-placeholder-external=$placeholder (ceiling 1521; P7a baseline 3190)"
+echo "code-placeholder-external=$placeholder (ceiling 904; P7a baseline 3190)"
 [ -n "$placeholder" ] || fail "placeholder count missing"
-[ "$placeholder" -le 1521 ] \
-    || fail "placeholder count $placeholder above ceiling 1521"
+[ "$placeholder" -le 904 ] \
+    || fail "placeholder count $placeholder above ceiling 904"
 pass "placeholder baseline"
 
 echo "== peer demo dual-carrier APKs =="

@@ -198,7 +198,7 @@ head -1 "$WORK/program.out"
 # Segment 4: bare-generic default instantiation (集合<对象>)
 # and untyped-param default inference legitimately move these
 # counts (classes 141->142, external 1340->1355); see P6-LOG.
-grep -q "files=42 classes=142 structs=124 functions=3016 methods=1351 external=1355 code-placeholder-external=611 unresolved-external=57 runtime-primitive-external=0 other-external=0 globals=727 strings=264 code-blocks=1274 events=17 layouts=0 bindings=1704 resolved-annotation-constants=31 notes=399" "$WORK/program.out" \
+grep -q "files=42 classes=142 structs=124 functions=3016 methods=1351 external=1355 code-placeholder-external=339 unresolved-external=57 runtime-primitive-external=0 other-external=0 globals=727 strings=264 code-blocks=1274 events=17 layouts=0 bindings=1704 resolved-annotation-constants=31 notes=399" "$WORK/program.out" \
     || fail "program counts changed"
 members=$(grep -c "binding:code-member" "$WORK/program.out" || true)
 echo "binding:code-member records: $members"

@@ -1279,16 +1279,28 @@ void checkCodeItem(Checker& ck, const DexInfo& d, const std::string& name,
                     }
                 }
             }
+            // DEX format: try_items are sorted by start_addr and
+            // do not overlap; each range covers at least one code
+            // unit. (Nested JVM exception tables must already be
+            // normalized into disjoint segments by the emitter.)
+            uint32_t coveredUntil = 0;
             for (uint16_t t = 0; tryOk && t < tries; t++) {
                 size_t tp = triesOff + size_t(t) * 8;
                 uint32_t start = b.u32(tp);
                 uint16_t count = b.u16(tp + 4);
                 uint16_t handlerOff = b.u16(tp + 6);
-                if (start >= insnsSize || uint64_t(start) + count > insnsSize) {
+                if (count == 0 || start >= insnsSize ||
+                    uint64_t(start) + count > insnsSize) {
                     tryOk = false; tryErr = "try range outside insns";
+                } else if (start < coveredUntil) {
+                    tryOk = false;
+                    tryErr = "try_items overlap or out of order at " +
+                             num(start);
                 } else if (!handlerOffsets.count(handlerOff)) {
                     tryOk = false;
                     tryErr = "try handler_off does not point at a handler";
+                } else {
+                    coveredUntil = start + count;
                 }
             }
         }
@@ -1600,6 +1612,26 @@ void checkCodeItem(Checker& ck, const DexInfo& d, const std::string& name,
         if (branchErr.empty() && !boundaries.count(h))
             branchErr = "catch handler " + num(h) +
                         " is not an instruction boundary";
+    // Dalvik instruction reference: move-exception is only valid
+    // as the first instruction of a catch handler, and every
+    // handler must start with it (the exception object is only
+    // available there). A handler starting with anything else is
+    // a VerifyError on device.
+    std::string handlerErr;
+    for (uint32_t h : handlerAddrs) {
+        if (h >= insnsSize || (unit(h) & 0xff) != 0x0d) {
+            handlerErr = "catch handler at " + num(h) +
+                         " does not start with move-exception "
+                         "(0x0000000d)";
+            break;
+        }
+    }
+    if (tries > 0)
+        ck.check(at + " try handler shape", handlerErr.empty(),
+                 handlerErr.empty()
+                     ? num(uint64_t(handlerAddrs.size())) +
+                           " handler(s) start with move-exception"
+                     : handlerErr);
     for (auto& pr : payloadRefs) {
         if (!branchErr.empty()) break;
         if (!boundaries.count(pr.first) ||
@@ -1981,6 +2013,14 @@ void verifyDexInto(Checker& ck, const std::vector<uint8_t>& bytes,
     struct CodeRef { uint32_t off; uint32_t methodIdx; uint32_t access; };
     std::vector<CodeRef> codeRefs;
     if (b.ok(d.classOff, size_t(d.classCount) * 32)) {
+        // DEX format, class_def_item: entries are sorted by
+        // type_idx, and a superclass or interface defined in the
+        // same dex must appear before the class that extends or
+        // implements it (dexdump rejects violations with
+        // "Invalid class definition ordering").
+        std::set<uint32_t> allDefined, seenDefined;
+        for (uint32_t i = 0; i < d.classCount; i++)
+            allDefined.insert(b.u32(d.classOff + 32 * size_t(i)));
         uint32_t prevClass = 0;
         for (uint32_t i = 0; i < d.classCount; i++) {
             size_t p = d.classOff + 32 * size_t(i);
@@ -2021,10 +2061,20 @@ void verifyDexInto(Checker& ck, const std::vector<uint8_t>& bytes,
                     sd.back() == ';')
                     defined.superBinary = sd.substr(1, sd.size() - 2);
             }
+            if (superIdx != kNoIndex && allDefined.count(superIdx) &&
+                !seenDefined.count(superIdx))
+                bad("superclass defined after subclass "
+                    "(class definition ordering)");
             std::vector<uint16_t> ifaces;
             std::string e;
             if (!readTypeList(d, interfacesOff, ifaces, e))
                 bad("interfaces: " + e);
+            for (uint16_t iface : ifaces)
+                if (allDefined.count(iface) &&
+                    !seenDefined.count(iface))
+                    bad("interface defined after implementer "
+                        "(class definition ordering)");
+            seenDefined.insert(classIdx);
             if (sourceIdx != kNoIndex && sourceIdx >= d.stringCount)
                 bad("source_file_idx out of range");
             if (!checkAnnotationsDirectory(d, annotationsOff, e))
@@ -2082,6 +2132,23 @@ void verifyDexInto(Checker& ck, const std::vector<uint8_t>& bytes,
             encodedFields(counts[1]);   // instance fields
             encodedMethods(counts[2]);  // direct methods
             encodedMethods(counts[3]);  // virtual methods
+            {
+                uint32_t classAccess = b.u32(p + 4);
+                for (const auto& m : defined.methods) {
+                    if (!(m.access & 0x0400)) continue;
+                    if (m.access & (0x0002 | 0x0008 | 0x0010 |
+                                    0x0100 | 0x0020 | 0x0800))
+                        bad("abstract method " + m.name +
+                            " has disallowed access flags " +
+                            num(m.access));
+                    if (!(classAccess & (0x0400 | 0x0200)))
+                        bad("abstract method " + m.name +
+                            " in non-abstract class");
+                    if (m.hasCode)
+                        bad("abstract method " + m.name +
+                            " has code");
+                }
+            }
             if (!defined.binary.empty())
                 ck.definedClasses.push_back(std::move(defined));
         }

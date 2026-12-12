@@ -838,7 +838,8 @@ private:
         // Optional label: `break outer;`
         bool hasLabel = !atEnd() && isIdentTok(current()) &&
                         current().line() == begin.line();
-        if (hasLabel) advance();
+        std::string label;
+        if (hasLabel) label = advance().text;
         if (!hasLabel && loopDepth_ == 0 &&
             !(isBreak && switchDepth_ > 0))
             fail("TD-F-201",
@@ -848,6 +849,7 @@ private:
         expectStmtEnd();
         auto stmt = std::make_shared<TJStmt>();
         stmt->kind = isBreak ? TJStmtKind::Break : TJStmtKind::Continue;
+        stmt->label = label;
         stmt->pos = rangeFrom(begin, prev());
         return stmt;
     }

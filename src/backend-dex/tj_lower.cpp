@@ -299,11 +299,28 @@ struct Compiler {
     std::vector<Patch> patches;
     std::map<int, size_t> labels;
     int nextLabel = 0;
-    struct Loop {
+    // Breakable constructs (loops and switch): break/continue run
+    // the finally actions pushed since the construct was entered.
+    struct Breakable {
         int breakLabel;
-        int continueLabel;
+        int continueLabel;  // -1 for switch (continue targets a loop)
+        size_t finallyDepth = 0;
+        bool breakSeen = false;
     };
-    std::vector<Loop> loops;
+    std::vector<Breakable> loops;
+    // Finally actions (try/finally, try-with-resources close,
+    // synchronized monitor-exit), innermost last. Exits (return /
+    // throw / break / continue) inline the actions they cross, the
+    // way javac duplicates finally bodies; exceptional exits go
+    // through a catch-all handler that runs the action and
+    // rethrows. DexTry ranges are recorded for the emitter, which
+    // normalizes nesting (inner ranges are pushed first).
+    struct FinallyAction {
+        TJStmtPtr block;     // finally body (or synthesized closes)
+        int monitorReg = -1; // synchronized: monitor-exit this reg
+    };
+    std::vector<FinallyAction> finallys;
+    std::vector<DexTry> tries;
     bool sawReturn = false;
 
     explicit Compiler(const TjLeafContext& c) : ctx(c) {}
@@ -744,8 +761,32 @@ struct Compiler {
         }
         int cost = conversionCost(v, to);
         if (cost < 0) {
-            if (allowDowncast && isRefDesc(v.desc) && isRefDesc(to) &&
-                isSubtypeDesc(to, v.desc)) {
+            // Explicit numeric cast (byte -> char and friends are
+            // legal casts though not method-invocation conversions).
+            if (isNumericDesc(v.desc) && isNumericDesc(to) &&
+                v.desc != "Z" && to != "Z") {
+                cost = 0;
+            } else if (allowDowncast && isRefDesc(v.desc) &&
+                       isPrimDesc(to)) {
+                // (int) erasedGenericValue: check-cast to the boxed
+                // type, then unbox (javac emits exactly that).
+                std::string boxed = boxedDesc(to);
+                if (!boxed.empty()) {
+                    int dst = alloc(1);
+                    moveReg(dst, v.reg, v.desc);
+                    unit(static_cast<uint16_t>(0x1f | (dst << 8)));
+                    fixup(DexRefFixup::Kind::Type, "", "", boxed);
+                    Value tmp;
+                    tmp.reg = dst;
+                    tmp.desc = boxed;
+                    return convert(tmp, to, what);
+                }
+                fail("conversion", "cannot convert " + v.desc +
+                                       " to " + to + " (" + what +
+                                       ")");
+            } else if (allowDowncast && isRefDesc(v.desc) &&
+                       isRefDesc(to) &&
+                       isSubtypeDesc(to, v.desc)) {
                 int dst = alloc(1);
                 moveReg(dst, v.reg, v.desc);
                 unit(static_cast<uint16_t>(0x1f | (dst << 8)));
@@ -1288,7 +1329,10 @@ struct Compiler {
                     out.desc = target;
                     return out;
                 }
-                return converted(v, target, "cast");
+                Value out;
+                out.desc = target;
+                out.reg = convert(v, target, "cast", true);
+                return out;
             }
             case TJExprKind::Unary: return unaryValue(*e);
             case TJExprKind::Binary: return binaryValue(*e);
@@ -1386,7 +1430,8 @@ struct Compiler {
         std::string getter = "nativeGet" + name;
         for (const MemberInfo& m :
              lookupMembers(ctx.ownerBinary, getter, false)) {
-            if (m.isStatic) continue;
+            if (m.isStatic)
+                return emitInvoke(m, -1, "", {}, false);
             return emitInvoke(m, thisReg, thisDesc, {}, false);
         }
         (void)desc;
@@ -1603,6 +1648,28 @@ struct Compiler {
             return emitInvoke(member, thisReg, thisDesc, args, varargs);
         }
         if (e.object->kind == TJExprKind::Ref &&
+            e.object->refKind == TJRefKind::Name) {
+            // #方法名(args): .t method of the owner class.
+            std::string name = e.object->refText;
+            std::vector<Value> args = compileArgs(e.args);
+            std::vector<MemberInfo> candidates =
+                lookupMembers(ctx.ownerBinary, name, false);
+            if (candidates.empty())
+                fail("unresolved-method",
+                     "no method #" + name + " on owner " +
+                         ctx.ownerBinary);
+            bool varargs = false;
+            MemberInfo member = pickOverload(
+                candidates, args, "#" + name + " on " + ctx.ownerBinary,
+                true, varargs);
+            if (member.isStatic)
+                return emitInvoke(member, -1, "", args, varargs);
+            if (ctx.isStatic && !ctx.ownerIsProxy)
+                fail("this-in-static",
+                     "instance method #" + name + " from static leaf");
+            return emitInvoke(member, thisReg, thisDesc, args, varargs);
+        }
+        if (e.object->kind == TJExprKind::Ref &&
             e.object->refKind == TJRefKind::Mem) {
             // #mem<类.方法>(args): .t method on the peer class.
             std::vector<std::string> segments;
@@ -1772,12 +1839,55 @@ struct Compiler {
             }
             return array;
         }
-        if (e.arraySizes.size() != 1 || !e.arraySizes[0])
-            fail("unsupported-shape",
-                 "multi-dimensional array creation in single-line leaf");
+        bool allEmpty = true;
+        for (const TJExprPtr& sizeExpr : e.arraySizes)
+            if (sizeExpr) allEmpty = false;
+        if (allEmpty) {
+            // new int[]{} -- zero-length array.
+            int sizeReg = alloc(1);
+            constInt(sizeReg, 0);
+            Value array = makeValue(arrayDesc);
+            emitNewArray(array.reg, sizeReg, arrayDesc);
+            return array;
+        }
+        if (!e.arraySizes[0])
+            fail("unsupported-shape", "array creation dimension form");
         Value size = converted(expr(e.arraySizes[0]), "I", "array size");
         Value array = makeValue(arrayDesc);
         emitNewArray(array.reg, size.reg, arrayDesc);
+        if (e.arraySizes.size() > 1) {
+            // new T[a][b]...: fill each outer slot with a nested
+            // creation (dimensions after an empty one stay null,
+            // matching Java).
+            if (e.arraySizes[1]) {
+                int arrayReg = saveToLocal(array, arrayDesc,
+                                           "multi-dim array");
+                int lenReg = saveToLocal(size, "I", "array size");
+                int idxReg = alloc(1);
+                localsEnd = nextTemp;
+                constInt(idxReg, 0);
+                int top = newLabel(), done = newLabel();
+                markLabel(top);
+                moveReg(0, idxReg, "I");
+                moveReg(1, lenReg, "I");
+                ifTest(0x35, 0, 1, done);  // if-ge
+                TJExpr inner = e;
+                inner.arraySizes.erase(inner.arraySizes.begin());
+                Value innerArray = newArrayValue(inner);
+                emitArrayStore(arrayReg, idxReg, innerArray.reg,
+                               arrayDesc.substr(1));
+                Value idxVal;
+                idxVal.reg = idxReg;
+                idxVal.desc = "I";
+                Value one = makeValue("I");
+                constInt(one.reg, 1);
+                Value next = binaryOp("+", idxVal, one);
+                moveReg(idxReg, next.reg, "I");
+                gotoLabel(top);
+                markLabel(done);
+                array.reg = arrayReg;
+            }
+        }
         return array;
     }
 
@@ -1907,7 +2017,8 @@ struct Compiler {
     void storeLvalue(const Lvalue& lv, const Value& value) {
         switch (lv.kind) {
             case Lvalue::Local: {
-                int convertedReg = convert(value, lv.desc, "assignment");
+                int convertedReg =
+                    convert(value, lv.desc, "assignment", true);
                 moveReg(lv.reg, convertedReg, lv.desc);
                 return;
             }
@@ -1924,7 +2035,10 @@ struct Compiler {
                 std::string setter = "nativeSet" + lv.tFieldName;
                 for (const MemberInfo& m :
                      lookupMembers(ctx.ownerBinary, setter, false)) {
-                    if (m.isStatic) continue;
+                    if (m.isStatic) {
+                        emitInvoke(m, -1, "", {value}, false);
+                        return;
+                    }
                     emitInvoke(m, thisReg, thisDesc, {value}, false);
                     return;
                 }
@@ -2184,38 +2298,100 @@ struct Compiler {
     }
 
     // -- statements ---------------------------------------------------
-    void stmt(const TJStmtPtr& s) {
-        if (!s) return;
-        int savedTemp = nextTemp;
-        stmtInner(s);
-        // Temps die at statement end; locals (VarDecl) raised
-        // localsEnd and survive.
-        nextTemp = std::max(localsEnd, savedTemp);
+    // Each statement reports whether it can complete normally (fall
+    // through), so finish() can tell a value-returning leaf with a
+    // fallthrough path (missing-return) from one whose every path
+    // returns/throws. Temps die at statement end; locals survive
+    // until their scope closes (Block/loop/try snapshots restore
+    // the locals map and the register watermark, so sibling scopes
+    // reuse registers instead of exhausting them on large blocks).
+    struct Scope {
+        std::map<std::string, Local> locals;
+        int localsEnd;
+        int nextTemp;
+    };
+    Scope saveScope() const { return {locals, localsEnd, nextTemp}; }
+    void restoreScope(const Scope& scope) {
+        locals = scope.locals;
+        localsEnd = scope.localsEnd;
+        nextTemp = std::max(scope.nextTemp, localsEnd);
     }
-    void stmtList(const std::vector<TJStmtPtr>& stmts) {
-        for (const TJStmtPtr& s : stmts) stmt(s);
+    // Inline the finally actions above `depth`, innermost first.
+    // Each action emits with the stack truncated below it, so an
+    // exit inside a finally runs the outer actions (Java: a return
+    // in finally overrides, outer finallys still run).
+    void emitFinallys(size_t depth) {
+        for (size_t i = finallys.size(); i-- > depth;) {
+            FinallyAction action = finallys[i];
+            Scope scope = saveScope();
+            finallys.resize(i);
+            if (action.monitorReg >= 0) {
+                op11x(0x1e, action.monitorReg);  // monitor-exit
+            } else if (action.block) {
+                stmt(action.block);
+            }
+            finallys.resize(i + 1);
+            finallys[i] = action;
+            restoreScope(scope);
+        }
+    }
+    // Save a value into a fresh local register that finally
+    // emission cannot clobber (its scope snapshot includes it).
+    int saveToLocal(const Value& value, const std::string& desc,
+                    const std::string& what) {
+        int convertedReg = convert(value, desc, what, true);
+        int reg = alloc(descWords(desc));
+        localsEnd = nextTemp;
+        moveReg(reg, convertedReg, desc);
+        return reg;
+    }
+    bool stmt(const TJStmtPtr& s) {
+        if (!s) return true;
+        int savedTemp = nextTemp;
+        bool completes = stmtInner(s);
+        nextTemp = std::max(localsEnd, savedTemp);
+        return completes;
+    }
+    bool stmtList(const std::vector<TJStmtPtr>& stmts) {
+        bool completes = true;
+        for (const TJStmtPtr& s : stmts)
+            if (!stmt(s)) completes = false;
+        return completes;
     }
     void emitReturn(const Value* value) {
         sawReturn = true;
         if (ctx.returnDesc == "V") {
+            emitFinallys(0);
             unit(0x0e);  // return-void
             return;
         }
         if (!value)
             fail("missing-return",
                  "bare return in a value-returning leaf");
-        int reg = convert(*value, ctx.returnDesc, "return", true);
+        int reg = finallys.empty()
+                      ? convert(*value, ctx.returnDesc, "return", true)
+                      : saveToLocal(*value, ctx.returnDesc, "return");
+        emitFinallys(0);
         uint8_t op = isWideDesc(ctx.returnDesc) ? 0x10
                      : isRefDesc(ctx.returnDesc) ? 0x11
                                                  : 0x0f;
         op11x(op, reg);
     }
-    void stmtInner(const TJStmtPtr& s) {
+    bool isTrueLiteral(const TJExprPtr& e) {
+        return e && e->kind == TJExprKind::Literal &&
+               e->literalKind == "bool" && e->literalText == "true";
+    }
+    bool stmtInner(const TJStmtPtr& s) {
         switch (s->kind) {
-            case TJStmtKind::Empty: return;
-            case TJStmtKind::Block: stmtList(s->stmts); return;
+            case TJStmtKind::Empty: return true;
+            case TJStmtKind::Block: {
+                Scope scope = saveScope();
+                bool completes = stmtList(s->stmts);
+                restoreScope(scope);
+                return completes;
+            }
             case TJStmtKind::Return: {
-                if (!s->expr) { emitReturn(nullptr); return; }
+                if (!s->expr) { emitReturn(nullptr); return false; }
                 Value v = expr(s->expr);
                 if (!v.classRef.empty()) {
                     Value cls = makeValue("Ljava/lang/Class;");
@@ -2223,11 +2399,11 @@ struct Compiler {
                     v = cls;
                 }
                 emitReturn(&v);
-                return;
+                return false;
             }
             case TJStmtKind::ExprStmt: {
                 if (s->expr) (void)expr(s->expr);
-                return;
+                return true;
             }
             case TJStmtKind::VarDecl: {
                 for (const TJVarDeclarator& decl : s->declarators) {
@@ -2256,8 +2432,8 @@ struct Compiler {
                     localsEnd = nextTemp;
                     locals[decl.name] = {reg, desc, false};
                     if (hasInit) {
-                        int convertedReg =
-                            convert(init, desc, "variable initializer");
+                        int convertedReg = convert(
+                            init, desc, "variable initializer", true);
                         moveReg(reg, convertedReg, desc);
                     } else if (isWideDesc(desc)) {
                         constWide(reg, 0);
@@ -2265,90 +2441,575 @@ struct Compiler {
                         constInt(reg, 0);
                     }
                 }
-                return;
+                return true;
             }
             case TJStmtKind::If: {
                 Value cond = converted(expr(s->cond), "Z", "if");
                 int elseLabel = newLabel();
                 int doneLabel = newLabel();
                 ifTestz(0x38, cond.reg, elseLabel);
-                if (s->thenBranch) stmt(s->thenBranch);
+                Scope scope = saveScope();
+                bool completes = s->thenBranch ? stmt(s->thenBranch)
+                                               : true;
+                restoreScope(scope);
                 gotoLabel(doneLabel);
                 markLabel(elseLabel);
-                bool chained = false;
-                for (const auto& branch : s->elseIfs) {
-                    chained = true;
-                    Value c = converted(expr(branch.first), "Z",
-                                        "else-if");
-                    int nextLabel = newLabel();
-                    ifTestz(0x38, c.reg, nextLabel);
-                    if (branch.second) stmt(branch.second);
-                    gotoLabel(doneLabel);
-                    markLabel(nextLabel);
+                bool elseCompletes = true;
+                if (!s->elseIfs.empty() || s->hasElse) {
+                    elseCompletes = false;
+                    for (const auto& branch : s->elseIfs) {
+                        Value c = converted(expr(branch.first), "Z",
+                                            "else-if");
+                        int nextLabel = newLabel();
+                        ifTestz(0x38, c.reg, nextLabel);
+                        Scope branchScope = saveScope();
+                        if (branch.second && stmt(branch.second))
+                            elseCompletes = true;
+                        restoreScope(branchScope);
+                        gotoLabel(doneLabel);
+                        markLabel(nextLabel);
+                    }
+                    if (s->hasElse && s->elseBranch) {
+                        Scope elseScope = saveScope();
+                        if (stmt(s->elseBranch)) elseCompletes = true;
+                        restoreScope(elseScope);
+                    } else {
+                        elseCompletes = true;
+                    }
                 }
-                (void)chained;
-                if (s->hasElse && s->elseBranch) stmt(s->elseBranch);
                 markLabel(doneLabel);
-                return;
+                return completes || elseCompletes;
             }
             case TJStmtKind::While: {
+                Scope scope = saveScope();
                 int top = newLabel(), done = newLabel();
                 markLabel(top);
                 Value cond = converted(expr(s->cond), "Z", "while");
                 ifTestz(0x38, cond.reg, done);
-                loops.push_back({done, top});
+                loops.push_back({done, top, finallys.size(), false});
+                size_t loopIdx = loops.size() - 1;
                 if (s->body) stmt(s->body);
+                bool breakSeen = loops[loopIdx].breakSeen;
                 loops.pop_back();
                 gotoLabel(top);
                 markLabel(done);
-                return;
+                restoreScope(scope);
+                return !isTrueLiteral(s->cond) || breakSeen;
             }
             case TJStmtKind::DoWhile: {
+                Scope scope = saveScope();
                 int top = newLabel(), done = newLabel();
                 int condLabel = newLabel();
                 markLabel(top);
-                loops.push_back({done, condLabel});
+                loops.push_back(
+                    {done, condLabel, finallys.size(), false});
+                size_t loopIdx = loops.size() - 1;
                 if (s->body) stmt(s->body);
+                bool breakSeen = loops[loopIdx].breakSeen;
                 loops.pop_back();
                 markLabel(condLabel);
                 Value cond = converted(expr(s->cond), "Z", "do-while");
                 ifTestz(0x39, cond.reg, top);  // if-nez
                 markLabel(done);
-                return;
+                restoreScope(scope);
+                return !isTrueLiteral(s->cond) || breakSeen;
             }
-            case TJStmtKind::Break:
+            case TJStmtKind::For: return forStmt(s);
+            case TJStmtKind::Try: return tryStmt(s);
+            case TJStmtKind::Switch: return switchStmt(s);
+            case TJStmtKind::Synchronized: {
+                Value lock = expr(s->expr);
+                if (!isRefDesc(lock.desc))
+                    fail("synchronized",
+                         "synchronized on non-reference " + lock.desc);
+                int lockReg = saveToLocal(lock, lock.desc,
+                                          "synchronized lock");
+                op11x(0x1d, lockReg);  // monitor-enter
+                Scope scope = saveScope();
+                finallys.push_back({nullptr, lockReg});
+                size_t start = here();
+                bool completes = s->body ? stmt(s->body) : true;
+                size_t end = here();
+                finallys.pop_back();
+                if (end > start) {
+                    int handler = newLabel();
+                    int done = newLabel();
+                    op11x(0x1e, lockReg);  // monitor-exit (normal)
+                    gotoLabel(done);
+                    markLabel(handler);
+                    int excReg = alloc(1);
+                    localsEnd = nextTemp;
+                    op11x(0x0d, excReg);  // move-exception
+                    op11x(0x1e, lockReg);
+                    op11x(0x27, excReg);  // throw
+                    markLabel(done);
+                    DexTry t;
+                    t.startAddress = static_cast<uint32_t>(start);
+                    t.endAddress = static_cast<uint32_t>(end);
+                    t.catchAllAddress =
+                        static_cast<uint32_t>(labels[handler]);
+                    tries.push_back(t);
+                } else {
+                    op11x(0x1e, lockReg);
+                }
+                restoreScope(scope);
+                return completes;
+            }
+            case TJStmtKind::Assert: {
+                // Android runs with assertions disabled (javac's
+                // $assertionsDisabled guard is false there), so the
+                // condition is evaluated for side effects and the
+                // optional message is not.
+                if (s->expr) (void)expr(s->expr);
+                return true;
+            }
+            case TJStmtKind::Break: {
+                if (!s->label.empty())
+                    fail("labeled-break",
+                         "break " + s->label +
+                             " (labeled forms not degraded)");
                 if (loops.empty())
-                    fail("unsupported-shape", "break outside loop");
+                    fail("unsupported-shape", "break outside loop/switch");
+                loops.back().breakSeen = true;
+                emitFinallys(loops.back().finallyDepth);
                 gotoLabel(loops.back().breakLabel);
-                return;
-            case TJStmtKind::Continue:
-                if (loops.empty())
-                    fail("unsupported-shape", "continue outside loop");
-                gotoLabel(loops.back().continueLabel);
-                return;
+                return false;
+            }
+            case TJStmtKind::Continue: {
+                if (!s->label.empty())
+                    fail("labeled-break",
+                         "continue " + s->label +
+                             " (labeled forms not degraded)");
+                for (size_t i = loops.size(); i-- > 0;) {
+                    if (loops[i].continueLabel < 0) continue;
+                    emitFinallys(loops[i].finallyDepth);
+                    gotoLabel(loops[i].continueLabel);
+                    return false;
+                }
+                fail("unsupported-shape", "continue outside loop");
+            }
             case TJStmtKind::Throw: {
                 Value v = expr(s->expr);
-                op11x(0x27, v.reg);  // throw
-                sawReturn = true;    // terminal for fallthrough
-                return;
+                int reg = finallys.empty()
+                              ? v.reg
+                              : saveToLocal(v, v.desc, "throw");
+                emitFinallys(0);
+                op11x(0x27, reg);  // throw
+                sawReturn = true;   // terminal for fallthrough
+                return false;
             }
-            case TJStmtKind::For:
-                fail("for-loop",
-                     "for loop in single-line leaf (P7c @code)");
-            case TJStmtKind::Try:
-                fail("try", "try/catch in single-line leaf (P7c @code)");
-            case TJStmtKind::Switch:
-                fail("switch", "switch in single-line leaf (P7c)");
-            case TJStmtKind::Synchronized:
-                fail("synchronized", "synchronized in single-line leaf");
-            case TJStmtKind::Assert:
-                fail("assert", "assert in single-line leaf");
             case TJStmtKind::Member:
                 fail("member-fragment",
                      "class-member fragment (P7d member injection)");
             case TJStmtKind::Fragment:
-                fail("fragment", "split @code fragment (P7c/P7e)");
+                fail("fragment", "split @code fragment (P7e)");
         }
+        return true;
+    }
+    bool forStmt(const TJStmtPtr& s) {
+        Scope scope = saveScope();
+        if (s->isEnhanced) {
+            if (!s->enhancedVar ||
+                s->enhancedVar->declarators.empty())
+                fail("for-loop", "enhanced for without variable");
+            const TJVarDeclarator& decl =
+                s->enhancedVar->declarators[0];
+            TJTypeRef varType = s->enhancedVar->varType;
+            varType.arrayDims += decl.arrayDims;
+            std::string varDesc = typeDescOf(varType);
+            Value iterable = expr(s->iterable);
+            int varReg = alloc(descWords(varDesc));
+            localsEnd = nextTemp;
+            locals[decl.name] = {varReg, varDesc, false};
+            int top = newLabel(), done = newLabel();
+            int cont = newLabel();
+            if (!iterable.desc.empty() && iterable.desc[0] == '[') {
+                std::string elemDesc = iterable.desc.substr(1);
+                int arrayReg = saveToLocal(iterable, iterable.desc,
+                                           "enhanced for array");
+                int idxReg = alloc(1);
+                localsEnd = nextTemp;
+                constInt(idxReg, 0);
+                int lenReg = alloc(1);
+                localsEnd = nextTemp;
+                Value len = makeValue("I");
+                op12xStaged(0x21, len.reg, arrayReg, iterable.desc,
+                            "I");  // array-length
+                moveReg(lenReg, len.reg, "I");
+                markLabel(top);
+                // if idx >= len goto done (22t via scratch pair)
+                moveReg(0, idxReg, "I");
+                moveReg(1, lenReg, "I");
+                ifTest(0x35, 0, 1, done);  // if-ge
+                Value elem = emitArrayLoad(arrayReg, idxReg, elemDesc);
+                int convertedReg =
+                    convert(elem, varDesc, "enhanced for element");
+                moveReg(varReg, convertedReg, varDesc);
+                loops.push_back({done, cont, finallys.size(), false});
+                if (s->body) stmt(s->body);
+                loops.pop_back();
+                markLabel(cont);
+                Value idxVal;
+                idxVal.reg = idxReg;
+                idxVal.desc = "I";
+                Value one = makeValue("I");
+                constInt(one.reg, 1);
+                Value next = binaryOp("+", idxVal, one);
+                moveReg(idxReg, next.reg, "I");
+                gotoLabel(top);
+                markLabel(done);
+            } else {
+                std::string binary = binaryOfDesc(iterable.desc);
+                if (binary.empty())
+                    fail("for-loop",
+                         "enhanced for over " + iterable.desc);
+                std::vector<MemberInfo> iterators =
+                    lookupMembers(binary, "iterator", false);
+                if (iterators.empty())
+                    fail("for-loop",
+                         "no iterator() on " + binary +
+                             " (enhanced for)");
+                bool varargs = false;
+                MemberInfo iteratorMethod = pickOverload(
+                    iterators, {}, "iterator on " + binary, true,
+                    varargs);
+                Value iterator = emitInvoke(iteratorMethod,
+                                            iterable.reg,
+                                            iterable.desc, {}, false);
+                int iterReg = saveToLocal(iterator, iterator.desc,
+                                          "enhanced for iterator");
+                std::string iterBinary = binaryOfDesc(iterator.desc);
+                markLabel(top);
+                std::vector<MemberInfo> hasNexts =
+                    lookupMembers(iterBinary, "hasNext", false);
+                if (hasNexts.empty())
+                    fail("for-loop", "no hasNext on " + iterBinary);
+                bool va2 = false;
+                MemberInfo hasNext = pickOverload(
+                    hasNexts, {}, "hasNext on " + iterBinary, true, va2);
+                Value has = emitInvoke(hasNext, iterReg, iterator.desc,
+                                       {}, false);
+                ifTestz(0x38, has.reg, done);  // if-eqz
+                std::vector<MemberInfo> nexts =
+                    lookupMembers(iterBinary, "next", false);
+                if (nexts.empty())
+                    fail("for-loop", "no next on " + iterBinary);
+                bool va3 = false;
+                MemberInfo nextMethod = pickOverload(
+                    nexts, {}, "next on " + iterBinary, true, va3);
+                Value elem = emitInvoke(nextMethod, iterReg,
+                                        iterator.desc, {}, false);
+                int convertedReg = convert(elem, varDesc,
+                                           "enhanced for element",
+                                           true);
+                moveReg(varReg, convertedReg, varDesc);
+                loops.push_back({done, top, finallys.size(), false});
+                if (s->body) stmt(s->body);
+                loops.pop_back();
+                gotoLabel(top);
+                markLabel(done);
+                (void)cont;
+            }
+            restoreScope(scope);
+            return true;
+        }
+        for (const TJStmtPtr& init : s->inits) stmt(init);
+        int top = newLabel(), done = newLabel(), cont = newLabel();
+        markLabel(top);
+        if (s->forCond) {
+            Value cond = converted(expr(s->forCond), "Z", "for");
+            ifTestz(0x38, cond.reg, done);
+        }
+        loops.push_back({done, cont, finallys.size(), false});
+        size_t loopIdx = loops.size() - 1;
+        if (s->body) stmt(s->body);
+        bool breakSeen = loops[loopIdx].breakSeen;
+        loops.pop_back();
+        markLabel(cont);
+        for (const TJStmtPtr& update : s->updates) stmt(update);
+        gotoLabel(top);
+        markLabel(done);
+        restoreScope(scope);
+        return s->forCond && !isTrueLiteral(s->forCond)
+                   ? true
+                   : breakSeen;
+    }
+    // Synthesized `if (name != null) name.close();` for one
+    // try-with-resources variable.
+    TJStmtPtr closeStmt(const std::string& name) {
+        auto ident = std::make_shared<TJExpr>();
+        ident->kind = TJExprKind::Ident;
+        ident->name = name;
+        auto nullLit = std::make_shared<TJExpr>();
+        nullLit->kind = TJExprKind::Literal;
+        nullLit->literalKind = "null";
+        nullLit->literalText = "null";
+        auto cond = std::make_shared<TJExpr>();
+        cond->kind = TJExprKind::Binary;
+        cond->op = "!=";
+        cond->lhs = ident;
+        cond->rhs = nullLit;
+        auto field = std::make_shared<TJExpr>();
+        field->kind = TJExprKind::Field;
+        field->object = ident;
+        field->name = "close";
+        auto call = std::make_shared<TJExpr>();
+        call->kind = TJExprKind::Call;
+        call->object = field;
+        auto exprStmt = std::make_shared<TJStmt>();
+        exprStmt->kind = TJStmtKind::ExprStmt;
+        exprStmt->expr = call;
+        auto ifStmt = std::make_shared<TJStmt>();
+        ifStmt->kind = TJStmtKind::If;
+        ifStmt->cond = cond;
+        ifStmt->thenBranch = exprStmt;
+        return ifStmt;
+    }
+    bool tryStmt(const TJStmtPtr& s) {
+        Scope scope = saveScope();
+        // Resources declare in the try scope; their close() calls
+        // join the finally action (closed before the finally body,
+        // reverse declaration order). A close() exception replaces
+        // an in-flight one instead of being suppressed onto it --
+        // the one documented deviation from JLS try-with-resources.
+        std::vector<std::string> resourceNames;
+        for (const TJStmtPtr& resource : s->resources) {
+            if (!resource ||
+                resource->kind != TJStmtKind::VarDecl ||
+                resource->declarators.empty())
+                fail("try", "try-with-resources resource form");
+            stmt(resource);
+            for (const TJVarDeclarator& decl : resource->declarators)
+                resourceNames.push_back(decl.name);
+        }
+        TJStmtPtr finallyBlock;
+        if (s->hasFinally || !resourceNames.empty()) {
+            finallyBlock = std::make_shared<TJStmt>();
+            finallyBlock->kind = TJStmtKind::Block;
+            for (size_t i = resourceNames.size(); i-- > 0;)
+                finallyBlock->stmts.push_back(
+                    closeStmt(resourceNames[i]));
+            if (s->hasFinally && s->finallyBody) {
+                if (s->finallyBody->kind == TJStmtKind::Block) {
+                    for (const TJStmtPtr& inner :
+                         s->finallyBody->stmts)
+                        finallyBlock->stmts.push_back(inner);
+                } else {
+                    finallyBlock->stmts.push_back(s->finallyBody);
+                }
+            }
+        }
+        bool hasFinally = finallyBlock != nullptr;
+        if (hasFinally) finallys.push_back({finallyBlock, -1});
+        size_t start = here();
+        bool bodyCompletes = s->tryBody ? stmt(s->tryBody) : true;
+        if (here() == start &&
+            (!s->catches.empty() || hasFinally))
+            unit(0x0000);  // nop: DEX try ranges must be non-empty
+        size_t end = here();
+        if (hasFinally) finallys.pop_back();
+        int done = newLabel();
+        bool finallyCompletes = true;
+        if (hasFinally) {
+            finallys.push_back({finallyBlock, -1});
+            finallys.pop_back();
+            Scope finScope = saveScope();
+            finallyCompletes = stmt(finallyBlock);
+            restoreScope(finScope);
+        }
+        gotoLabel(done);
+        // Catch handlers. Each handler body runs under the finally
+        // action, and its exceptional exit joins the catch-all
+        // rethrow handler below.
+        struct HandlerRange { size_t start, end; };
+        std::vector<HandlerRange> catchRanges;
+        std::vector<std::pair<std::string, uint32_t>> handlers;
+        bool catchCompletes = false;
+        for (const TJCatch& catchClause : s->catches) {
+            std::vector<std::string> types;
+            types.push_back(typeDescOf(catchClause.type));
+            for (const TJTypeRef& extra : catchClause.extraTypes)
+                types.push_back(typeDescOf(extra));
+            // Catch variable type: the single type, or the least
+            // upper bound of a multi-catch (Throwable fallback).
+            std::string varDesc = types[0];
+            if (types.size() > 1) {
+                varDesc = "Ljava/lang/Throwable;";
+                std::string first = binaryOfDesc(types[0]);
+                for (const std::string& anc : hierarchy(first)) {
+                    std::string ancDesc = classDesc(anc);
+                    bool all = true;
+                    for (const std::string& t : types)
+                        if (!isSubtypeDesc(t, ancDesc)) all = false;
+                    if (all) { varDesc = ancDesc; break; }
+                }
+            }
+            int handlerLabel = newLabel();
+            markLabel(handlerLabel);
+            Scope catchScope = saveScope();
+            int varReg = alloc(1);
+            localsEnd = nextTemp;
+            op11x(0x0d, varReg);  // move-exception
+            if (!catchClause.name.empty())
+                locals[catchClause.name] = {varReg, varDesc, false};
+            if (hasFinally) finallys.push_back({finallyBlock, -1});
+            size_t catchStart = here();
+            bool completes =
+                catchClause.body ? stmt(catchClause.body) : true;
+            size_t catchEnd = here();
+            if (hasFinally) finallys.pop_back();
+            if (completes) catchCompletes = true;
+            catchRanges.push_back({catchStart, catchEnd});
+            restoreScope(catchScope);
+            if (hasFinally) {
+                Scope finScope = saveScope();
+                stmt(finallyBlock);
+                restoreScope(finScope);
+            }
+            gotoLabel(done);
+            for (const std::string& t : types)
+                handlers.push_back(
+                    {t, static_cast<uint32_t>(labels[handlerLabel])});
+        }
+        std::optional<uint32_t> catchAll;
+        if (hasFinally) {
+            int rethrowLabel = newLabel();
+            markLabel(rethrowLabel);
+            int excReg = alloc(1);
+            localsEnd = nextTemp;
+            op11x(0x0d, excReg);  // move-exception
+            Scope finScope = saveScope();
+            stmt(finallyBlock);
+            restoreScope(finScope);
+            op11x(0x27, excReg);  // throw
+            catchAll = static_cast<uint32_t>(labels[rethrowLabel]);
+        }
+        markLabel(done);
+        if (end > start &&
+            (!handlers.empty() || catchAll.has_value())) {
+            DexTry t;
+            t.startAddress = static_cast<uint32_t>(start);
+            t.endAddress = static_cast<uint32_t>(end);
+            t.handlers = handlers;
+            t.catchAllAddress = catchAll;
+            tries.push_back(t);
+        }
+        if (catchAll.has_value()) {
+            for (const HandlerRange& range : catchRanges) {
+                if (range.end <= range.start) continue;
+                DexTry t;
+                t.startAddress = static_cast<uint32_t>(range.start);
+                t.endAddress = static_cast<uint32_t>(range.end);
+                t.catchAllAddress = catchAll;
+                tries.push_back(t);
+            }
+        }
+        restoreScope(scope);
+        return (bodyCompletes || catchCompletes) && finallyCompletes;
+    }
+    bool switchStmt(const TJStmtPtr& s) {
+        Value selector = expr(s->expr);
+        if (!selector.classRef.empty())
+            fail("switch", "switch over a type name");
+        bool isString = selector.desc == "Ljava/lang/String;";
+        bool isInt = isIntLike(selector.desc);
+        std::string selectorBinary = binaryOfDesc(selector.desc);
+        bool isEnum = false;
+        if (!isString && !isInt && !selectorBinary.empty())
+            isEnum = (viewOf(selectorBinary).access & 0x4000) != 0;
+        if (!isString && !isInt && !isEnum)
+            fail("switch", "switch over " + selector.desc);
+        int selectorReg =
+            saveToLocal(selector, selector.desc, "switch selector");
+        Scope scope = saveScope();
+        if (isString || isEnum) {
+            // Java switch throws NullPointerException on a null
+            // selector before any case test.
+            Value sel;
+            sel.reg = selectorReg;
+            sel.desc = selector.desc;
+            std::vector<MemberInfo> probes = lookupMembers(
+                selectorBinary, isString ? "hashCode" : "ordinal",
+                false);
+            bool va = false;
+            MemberInfo probe = pickOverload(
+                probes, {}, "switch null check", true, va);
+            (void)emitInvoke(probe, selectorReg, selector.desc, {},
+                             false);
+        }
+        int done = newLabel();
+        std::vector<int> groupLabels;
+        int defaultLabel = -1;
+        for (const TJSwitchCase& group : s->switchCases) {
+            int label = newLabel();
+            groupLabels.push_back(label);
+            if (group.isDefault) defaultLabel = label;
+        }
+        // Dispatch: if-chain over case values (constant field /
+        // enum constant / literal evaluated in place; valid Java
+        // case labels are side-effect-free constants). Fallthrough
+        // is the sequential group layout below.
+        for (size_t i = 0; i < s->switchCases.size(); i++) {
+            const TJSwitchCase& group = s->switchCases[i];
+            if (group.isDefault || !group.label) continue;
+            Value caseValue;
+            if (isEnum &&
+                group.label->kind == TJExprKind::Ident) {
+                std::vector<MemberInfo> fields = lookupMembers(
+                    selectorBinary, group.label->name, true);
+                bool found = false;
+                for (const MemberInfo& f : fields) {
+                    if (!f.isStatic) continue;
+                    caseValue = emitFieldRead(f, -1);
+                    found = true;
+                    break;
+                }
+                if (!found)
+                    fail("switch", "enum case " + group.label->name +
+                                       " on " + selectorBinary);
+            } else {
+                caseValue = expr(group.label);
+            }
+            if (isInt) {
+                Value convertedCase = converted(caseValue, "I",
+                                                "switch case");
+                moveReg(0, selectorReg, "I");
+                moveReg(1, convertedCase.reg, "I");
+                ifTest(0x32, 0, 1, groupLabels[i]);  // if-eq
+            } else if (isString) {
+                Value caseString = converted(
+                    caseValue, "Ljava/lang/String;", "switch case");
+                std::vector<MemberInfo> equalsMethods =
+                    lookupMembers("java/lang/String", "equals", false);
+                bool va = false;
+                MemberInfo equals = pickOverload(
+                    equalsMethods, {caseString}, "String.equals", true,
+                    va);
+                Value eq = emitInvoke(equals, selectorReg,
+                                      selector.desc, {caseString},
+                                      false);
+                ifTestz(0x39, eq.reg, groupLabels[i]);  // if-nez
+            } else {  // enum reference equality
+                moveReg(0, selectorReg, selector.desc);
+                moveReg(1, caseValue.reg, caseValue.desc);
+                ifTest(0x32, 0, 1, groupLabels[i]);  // if-eq
+            }
+        }
+        gotoLabel(defaultLabel >= 0 ? defaultLabel : done);
+        loops.push_back({done, -1, finallys.size(), false});
+        size_t switchIdx = loops.size() - 1;
+        bool completes = defaultLabel < 0;
+        for (size_t i = 0; i < s->switchCases.size(); i++) {
+            markLabel(groupLabels[i]);
+            Scope groupScope = saveScope();
+            if (stmtList(s->switchCases[i].stmts)) completes = true;
+            restoreScope(groupScope);
+        }
+        if (loops[switchIdx].breakSeen) completes = true;
+        loops.pop_back();
+        markLabel(done);
+        restoreScope(scope);
+        return completes;
     }
     Value arrayInitValue(const TJExprPtr& e, const std::string& desc) {
         if (desc.empty() || desc[0] != '[')
@@ -2392,12 +3053,23 @@ struct Compiler {
         }
         insWords = at - insBase;
     }
-    DexMethod finish() {
-        if (!sawReturn) {
-            if (ctx.returnDesc != "V")
-                fail("missing-return",
-                     "leaf has no return for " + ctx.returnDesc);
+    DexMethod finish(bool completes = true) {
+        if (completes && ctx.returnDesc != "V")
+            fail("missing-return",
+                 "leaf can fall through without returning " +
+                     ctx.returnDesc);
+        // Terminator: live on the fallthrough path of a void leaf,
+        // dead (but type-correct) after an unconditional exit.
+        if (ctx.returnDesc == "V") {
             unit(0x0e);  // return-void
+        } else {
+            int reg = alloc(descWords(ctx.returnDesc));
+            if (isWideDesc(ctx.returnDesc)) constWide(reg, 0);
+            else constInt(reg, 0);
+            uint8_t op = isWideDesc(ctx.returnDesc) ? 0x10
+                         : isRefDesc(ctx.returnDesc) ? 0x11
+                                                     : 0x0f;
+            op11x(op, reg);
         }
         finishBranches();
         DexMethod m;
@@ -2417,6 +3089,7 @@ struct Compiler {
         m.outsSize = static_cast<uint16_t>(outsWords);
         m.code = code;
         m.fixups = fixups;
+        m.tries = tries;
         return m;
     }
 };
@@ -2428,12 +3101,12 @@ TjResult runLeaf(const std::vector<TJStmtPtr>& stmts,
         if (!ctx.table) fail("internal", "no binding table");
         Compiler probe(ctx);
         probe.setup(180);
-        probe.stmtList(stmts);
-        (void)probe.finish();
+        bool completes = probe.stmtList(stmts);
+        (void)probe.finish(completes);
         Compiler compiler(ctx);
         compiler.setup(probe.maxTemp);
-        compiler.stmtList(stmts);
-        result.method = compiler.finish();
+        completes = compiler.stmtList(stmts);
+        result.method = compiler.finish(completes);
         result.ok = true;
     } catch (const Fail& f) {
         result.ok = false;
