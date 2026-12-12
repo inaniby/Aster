@@ -21,9 +21,17 @@
 #      to move-result-object must FAIL verify by name on the
 #      try handler shape check while the new demo PASSes; with
 #      ASTER_OLD set (pre-P7c binary) the demo build must fail.
+#   4. Finally exactly-once: a spec-derived mini DEX interpreter
+#      simulates the demo leaf 异常路径(I)I from the built dex;
+#      mode 0 (throw/catch/finally) must count 7 and mode 1
+#      (normal/finally) 3. The first device packages simulated
+#      8/3 (finally inlined before throw, then run again after
+#      catch) and must FAIL by name when supplied.
 # Env: ASTER (default build/aster; built under flock if missing),
 # ASTER_OLD (optional pre-segment binary), P7_DEMO_OUT (optional
-# directory to copy the demo APKs into for device handoff).
+# directory to copy the demo APKs into for device handoff),
+# OLD_P7_BLOCK_ACTIVITY_APK / OLD_P7_BLOCK_NATIVE_APK (optional
+# first-device block demo packages).
 set -eu
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 cd "$REPO"
@@ -185,6 +193,274 @@ for path in sys.argv[1:]:
 print("new packages carry FAIL actual-values format + selftest sum log")
 PYEOF
 pass "FAIL actual-values strings present (new-pass)"
+
+echo "== finally exactly-once simulation (block demo leaf) =="
+# Host reproduction of the P7c device FAIL (exc=8/3, expected
+# 7/3): a mini DEX interpreter (instruction lengths and handler
+# dispatch from the DEX format spec, not the emitter) executes
+# the demo leaf 异常路径(I)I from the built dex for mode 0
+# (throw -> catch -> finally: "caught!" = 7) and mode 1
+# ("ok!" = 3), counting StringBuilder appends along the real
+# handler dispatch. Throw must not inline the finally before
+# dispatching, and an inlined finally copy must not be covered
+# by its own handlers, or the finally runs twice and the count
+# is 8. New packages must simulate 7/3; with
+# OLD_P7_BLOCK_*_APK set (first device packages) they must
+# simulate 8/3 and FAIL by name (old-fail).
+cat > "$WORK/finally-sim.py" <<'PYEOF'
+import struct, sys, zipfile
+
+# Mini DEX interpreter for the p7-block demo leaf 异常路径(I)I.
+# Instruction lengths and handler dispatch follow the DEX format
+# specification (code_item try_item / encoded_catch_handler_list),
+# not the emitter. Concrete registers: ints, strings, a
+# StringBuilder as a list of appended strings, exception objects
+# as ("exc", type-descriptor). Only the opcode subset this leaf
+# uses is implemented; anything else fails loudly.
+
+def insn_len(op):
+    if op in (0x02, 0x05, 0x08): return 2
+    if op in (0x03, 0x06, 0x09): return 3
+    if op in (0x13, 0x15, 0x16, 0x19, 0x1a, 0x1c): return 2
+    if op in (0x14, 0x17, 0x1b): return 3
+    if op == 0x18: return 5
+    if 0x1f <= op <= 0x23: return 2
+    if op in (0x24, 0x25, 0x26): return 3
+    if op == 0x29: return 2
+    if op in (0x2a, 0x2b, 0x2c): return 3
+    if 0x2d <= op <= 0x3d: return 2
+    if 0x44 <= op <= 0x6d: return 2
+    if 0x6e <= op <= 0x72: return 3
+    if 0x74 <= op <= 0x78: return 3
+    if 0x90 <= op <= 0xaf: return 2
+    if 0xd0 <= op <= 0xe2: return 2
+    return 1
+
+class Dex:
+    def __init__(self, data):
+        self.d = data
+        def u32(o): return struct.unpack_from("<I", data, o)[0]
+        self.u32 = u32
+        ssz, soff = u32(56), u32(60)
+        self.strings = []
+        for i in range(ssz):
+            o = u32(soff + i * 4)
+            # uleb128 utf16 length, then MUTF-8 bytes
+            while data[o] & 0x80: o += 1
+            o += 1
+            end = data.index(b"\x00", o)
+            self.strings.append(data[o:end].decode("utf-8", "replace"))
+        tsz, toff = u32(64), u32(68)
+        self.types = [self.strings[u32(toff + i * 4)] for i in range(tsz)]
+        msz, moff = u32(88), u32(92)
+        self.methods = []
+        for i in range(msz):
+            cls, proto, name = struct.unpack_from("<HHI", data, moff + i * 8)
+            self.methods.append((self.types[cls], self.strings[name]))
+    def uleb(self, o):
+        r = s = 0
+        while True:
+            b = self.d[o]; o += 1
+            r |= (b & 0x7f) << s
+            if not b & 0x80: return r, o
+            s += 7
+    def find_method(self, name):
+        u32 = self.u32
+        csz, coff = u32(96), u32(100)
+        for ci in range(csz):
+            class_data = u32(coff + ci * 32 + 24)
+            if not class_data: continue
+            p = class_data
+            sf, p = self.uleb(p); inf, p = self.uleb(p)
+            dm, p = self.uleb(p); vm, p = self.uleb(p)
+            for _ in range(sf + inf):
+                _, p = self.uleb(p); _, p = self.uleb(p)
+            for count in (dm, vm):
+                midx = 0
+                for _ in range(count):
+                    diff, p = self.uleb(p); midx += diff
+                    _, p = self.uleb(p); code, p = self.uleb(p)
+                    if code and self.methods[midx][1] == name:
+                        return code
+        raise AssertionError("method %s not found" % name)
+    def code_item(self, code):
+        d = self.d
+        regs, ins, outs, tries_n = struct.unpack_from("<HHHH", d, code)
+        insns_n = self.u32(code + 12)
+        insns = list(struct.unpack_from("<%dH" % insns_n, d, code + 16))
+        tries = []
+        if tries_n:
+            toff = code + 16 + insns_n * 2 + (2 if insns_n % 2 else 0)
+            hoff = toff + tries_n * 8
+            q = hoff
+            list_size, q = self.uleb(q)
+            handlers = {}
+            for _ in range(list_size):
+                handlers[q - hoff] = None  # placeholder, filled below
+                start_q = q
+                # sleb128 count
+                shift = cnt = 0
+                while True:
+                    b = d[q]; q += 1
+                    cnt |= (b & 0x7f) << shift; shift += 7
+                    if not b & 0x80:
+                        if b & 0x40: cnt -= 1 << shift
+                        break
+                typed = []
+                for _ in range(abs(cnt)):
+                    tidx, q = self.uleb(q); addr, q = self.uleb(q)
+                    typed.append((self.types[tidx], addr))
+                catch_all = None
+                if cnt <= 0:
+                    catch_all, q = self.uleb(q)
+                handlers[start_q - hoff] = (typed, catch_all)
+            for i in range(tries_n):
+                start, count, hoff_i = struct.unpack_from(
+                    "<IHH", d, toff + i * 8)
+                tries.append((start, start + count, handlers[hoff_i]))
+        return regs, ins, insns, tries
+
+def simulate(dex, code, arg):
+    regs_n, ins_n, insns, tries = dex.code_item(code)
+    regs = [None] * regs_n
+    regs[regs_n - ins_n] = arg
+    pc = 0
+    result = None
+    pending_exc = None
+    steps = 0
+    while True:
+        steps += 1
+        assert steps < 10000, "simulation did not terminate"
+        unit = insns[pc]
+        op = unit & 0xff
+        a = (unit >> 8) & 0xf
+        b = (unit >> 12) & 0xf
+        nxt = pc + insn_len(op)
+        if op == 0x00:  # nop
+            pass
+        elif op in (0x01, 0x04, 0x07):  # move* 12x
+            regs[a] = regs[b]
+        elif op in (0x02, 0x05, 0x08):  # move*/from16
+            regs[(unit >> 8) & 0xff] = regs[insns[pc + 1]]
+        elif op in (0x03, 0x06, 0x09):  # move*/16
+            regs[insns[pc + 1]] = regs[insns[pc + 2]]
+        elif op in (0x0a, 0x0b, 0x0c):  # move-result*
+            regs[(unit >> 8) & 0xff] = result
+        elif op == 0x0d:  # move-exception
+            regs[(unit >> 8) & 0xff] = pending_exc
+            pending_exc = None
+        elif op == 0x0e:
+            return None
+        elif op in (0x0f, 0x10, 0x11):
+            return regs[(unit >> 8) & 0xff]
+        elif op == 0x12:  # const/4
+            v = b
+            if v & 0x8: v -= 16
+            regs[a] = v
+        elif op == 0x13:  # const/16
+            regs[(unit >> 8) & 0xff] = struct.unpack_from(
+                "<h", struct.pack("<H", insns[pc + 1]))[0]
+        elif op == 0x14:  # const
+            regs[(unit >> 8) & 0xff] = struct.unpack_from(
+                "<i", struct.pack("<HH", insns[pc + 1], insns[pc + 2]))[0]
+        elif op == 0x1a:  # const-string
+            regs[(unit >> 8) & 0xff] = dex.strings[insns[pc + 1]]
+        elif op == 0x22:  # new-instance
+            t = dex.types[insns[pc + 1]]
+            if t == "Ljava/lang/StringBuilder;":
+                regs[(unit >> 8) & 0xff] = []
+            else:
+                regs[(unit >> 8) & 0xff] = ("exc", t)
+        elif op == 0x27:  # throw
+            exc = regs[(unit >> 8) & 0xff]
+            assert isinstance(exc, tuple) and exc[0] == "exc", exc
+            target = None
+            for start, end, (typed, catch_all) in tries:
+                if start <= pc < end:
+                    for tdesc, addr in typed:
+                        if tdesc == exc[1] or tdesc == "Ljava/lang/Throwable;":
+                            target = addr; break
+                    if target is None and catch_all is not None:
+                        target = catch_all
+                    break
+            if target is None:
+                raise AssertionError("uncaught %s at pc %d" % (exc[1], pc))
+            pending_exc = exc
+            nxt = target
+        elif op == 0x28:  # goto
+            off = (unit >> 8) & 0xff
+            if off & 0x80: off -= 256
+            nxt = pc + off
+        elif op == 0x29:  # goto/16
+            off = struct.unpack_from(
+                "<h", struct.pack("<H", insns[pc + 1]))[0]
+            nxt = pc + off
+        elif op == 0x2a:  # goto/32
+            off = struct.unpack_from(
+                "<i", struct.pack("<HH", insns[pc + 1], insns[pc + 2]))[0]
+            nxt = pc + off
+        elif 0x32 <= op <= 0x37:  # if-test
+            off = struct.unpack_from(
+                "<h", struct.pack("<H", insns[pc + 1]))[0]
+            x, y = regs[a], regs[b]
+            take = {0x32: x == y, 0x33: x != y, 0x34: x < y,
+                    0x35: x >= y, 0x36: x > y, 0x37: x <= y}[op]
+            if take: nxt = pc + off
+        elif 0x38 <= op <= 0x3d:  # if-testz
+            off = struct.unpack_from(
+                "<h", struct.pack("<H", insns[pc + 1]))[0]
+            x = regs[(unit >> 8) & 0xff]
+            take = {0x38: not x, 0x39: bool(x), 0x3a: x is not None and x < 0,
+                    0x3b: x is not None and x >= 0,
+                    0x3c: x is not None and x > 0,
+                    0x3d: x is not None and x <= 0}[op]
+            if take: nxt = pc + off
+        elif 0x6e <= op <= 0x72 or 0x74 <= op <= 0x78:  # invoke*
+            midx = insns[pc + 1]
+            cls, mname = dex.methods[midx]
+            if op >= 0x74:  # range
+                count = (unit >> 8) & 0xff
+                args = regs[insns[pc + 2]:insns[pc + 2] + count]
+            else:
+                count = b
+                nib = insns[pc + 2]
+                argregs = [nib & 0xf, (nib >> 4) & 0xf, (nib >> 8) & 0xf,
+                           (nib >> 12) & 0xf, a][:count]
+                args = [regs[r] for r in argregs]
+            if mname == "<init>":
+                result = None
+            elif cls == "Ljava/lang/StringBuilder;" and mname == "append":
+                args[0].append(args[1])
+                result = args[0]
+            elif cls == "Ljava/lang/StringBuilder;" and mname == "length":
+                result = sum(len(s) for s in args[0])
+            else:
+                raise AssertionError("unmodelled invoke %s.%s" % (cls, mname))
+        else:
+            raise AssertionError("unmodelled opcode %#04x at pc %d" % (op, pc))
+        pc = nxt
+
+expected = (int(sys.argv[1]), int(sys.argv[2]))
+for path in sys.argv[3:]:
+    z = zipfile.ZipFile(path)
+    dex = Dex(z.read("classes.dex"))
+    code = dex.find_method("异常路径")
+    got = (simulate(dex, code, 0), simulate(dex, code, 1))
+    assert got == expected, (path, "exc simulation", got, expected)
+    print("%s exc simulation %d/%d" % (path, got[0], got[1]))
+PYEOF
+python3 "$WORK/finally-sim.py" 7 3 \
+    "$WORK/p7-block-activity.apk" "$WORK/p7-block-native.apk" \
+    || fail "finally exactly-once simulation (new packages)"
+pass "finally runs exactly once on catch/normal paths (new-pass)"
+for old_var in OLD_P7_BLOCK_ACTIVITY_APK OLD_P7_BLOCK_NATIVE_APK; do
+    eval "old_apk=\${$old_var:-}"
+    if [ -n "$old_apk" ]; then
+        python3 "$WORK/finally-sim.py" 8 3 "$old_apk" \
+            || fail "old block APK ($old_var) does not reproduce exc=8/3"
+        pass "old block APK finally double-run exc=8/3 ($old_var, old-fail)"
+    fi
+done
 
 echo "== old-fail / new-pass =="
 if "$ASTER" build-t-apk --carrier activity \

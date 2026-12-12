@@ -309,18 +309,51 @@ struct Compiler {
     };
     std::vector<Breakable> loops;
     // Finally actions (try/finally, try-with-resources close,
-    // synchronized monitor-exit), innermost last. Exits (return /
-    // throw / break / continue) inline the actions they cross, the
-    // way javac duplicates finally bodies; exceptional exits go
-    // through a catch-all handler that runs the action and
-    // rethrows. DexTry ranges are recorded for the emitter, which
+    // synchronized monitor-exit), innermost last. Abrupt exits that
+    // do not dispatch (return / break / continue) inline the
+    // actions they cross, the way javac duplicates finally bodies.
+    // Throw does NOT inline: the throw instruction sits inside the
+    // try/synchronized ranges, so dispatch runs the catch (then the
+    // finally copy after it) or the catch-all handler (finally +
+    // rethrow / monitor-exit + rethrow) exactly once. Inlining
+    // before throw ran the finally twice on the catch path
+    // (P7c device FAIL: exc=8/3 instead of 7/3). Likewise an
+    // inlined finally copy must not be covered by the handlers of
+    // the actions it has already crossed, or an exception inside
+    // the copy would re-run them; javac's exception table excludes
+    // finally copies the same way. Copy intervals are recorded as
+    // exclusions and the DexTry ranges are split around them in
+    // finish(). DexTry ranges are recorded for the emitter, which
     // normalizes nesting (inner ranges are pushed first).
     struct FinallyAction {
         TJStmtPtr block;     // finally body (or synthesized closes)
         int monitorReg = -1; // synchronized: monitor-exit this reg
+        uint64_t id = 0;     // construct identity for exclusions
     };
     std::vector<FinallyAction> finallys;
-    std::vector<DexTry> tries;
+    uint64_t nextFinallyId = 0;
+    struct TryRange {
+        DexTry range;
+        uint64_t finallyId = 0; // owning construct, 0 = none
+    };
+    std::vector<TryRange> tries;
+    struct FinallyExclusion {
+        size_t start, end; // code units of an inlined finally copy
+        uint64_t finallyId;
+    };
+    std::vector<FinallyExclusion> finallyExclusions;
+    // Handler constructs (try / synchronized) enclosing the code
+    // being emitted, with the finally-stack depth at entry. An
+    // inlined copy of finally action i sits semantically outside
+    // every construct entered inside action i (entry depth > i),
+    // so those handlers must not cover the copy either -- e.g. a
+    // finally copy inside a nested try/catch body must not be
+    // caught by that catch.
+    struct HandlerConstruct {
+        uint64_t id;
+        size_t entryDepth;
+    };
+    std::vector<HandlerConstruct> handlerConstructs;
     bool sawReturn = false;
 
     explicit Compiler(const TjLeafContext& c) : ctx(c) {}
@@ -2321,14 +2354,34 @@ struct Compiler {
     // exit inside a finally runs the outer actions (Java: a return
     // in finally overrides, outer finallys still run).
     void emitFinallys(size_t depth) {
+        // Snapshot the crossed actions: the copy of action i runs
+        // after the innermost actions above i have already run, so
+        // its interval is excluded from the handlers of action i
+        // and every crossed action inside it. Handlers of actions
+        // outside the crossed set still cover the copy.
+        std::vector<FinallyAction> crossed(
+            finallys.begin() + static_cast<long>(depth),
+            finallys.end());
         for (size_t i = finallys.size(); i-- > depth;) {
             FinallyAction action = finallys[i];
             Scope scope = saveScope();
             finallys.resize(i);
+            std::vector<uint64_t> excludeIds;
+            for (size_t j = i - depth; j < crossed.size(); ++j)
+                if (crossed[j].id) excludeIds.push_back(crossed[j].id);
+            for (const HandlerConstruct& hc : handlerConstructs)
+                if (hc.entryDepth > i) excludeIds.push_back(hc.id);
+            size_t copyStart = here();
             if (action.monitorReg >= 0) {
                 op11x(0x1e, action.monitorReg);  // monitor-exit
             } else if (action.block) {
                 stmt(action.block);
+            }
+            size_t copyEnd = here();
+            if (copyEnd > copyStart) {
+                for (uint64_t id : excludeIds)
+                    finallyExclusions.push_back(
+                        {copyStart, copyEnd, id});
             }
             finallys.resize(i + 1);
             finallys[i] = action;
@@ -2526,7 +2579,9 @@ struct Compiler {
                                           "synchronized lock");
                 op11x(0x1d, lockReg);  // monitor-enter
                 Scope scope = saveScope();
-                finallys.push_back({nullptr, lockReg});
+                uint64_t syncId = ++nextFinallyId;
+                handlerConstructs.push_back({syncId, finallys.size()});
+                finallys.push_back({nullptr, lockReg, syncId});
                 size_t start = here();
                 bool completes = s->body ? stmt(s->body) : true;
                 size_t end = here();
@@ -2548,10 +2603,11 @@ struct Compiler {
                     t.endAddress = static_cast<uint32_t>(end);
                     t.catchAllAddress =
                         static_cast<uint32_t>(labels[handler]);
-                    tries.push_back(t);
+                    tries.push_back({t, syncId});
                 } else {
                     op11x(0x1e, lockReg);
                 }
+                handlerConstructs.pop_back();
                 restoreScope(scope);
                 return completes;
             }
@@ -2589,12 +2645,12 @@ struct Compiler {
                 fail("unsupported-shape", "continue outside loop");
             }
             case TJStmtKind::Throw: {
+                // No finally inline here: the throw dispatches
+                // through the enclosing try/synchronized ranges,
+                // whose catch/catch-all handlers run each finally
+                // action exactly once (see FinallyAction comment).
                 Value v = expr(s->expr);
-                int reg = finallys.empty()
-                              ? v.reg
-                              : saveToLocal(v, v.desc, "throw");
-                emitFinallys(0);
-                op11x(0x27, reg);  // throw
+                op11x(0x27, v.reg);  // throw
                 sawReturn = true;   // terminal for fallthrough
                 return false;
             }
@@ -2767,6 +2823,8 @@ struct Compiler {
     }
     bool tryStmt(const TJStmtPtr& s) {
         Scope scope = saveScope();
+        uint64_t finallyId = ++nextFinallyId;
+        handlerConstructs.push_back({finallyId, finallys.size()});
         // Resources declare in the try scope; their close() calls
         // join the finally action (closed before the finally body,
         // reverse declaration order). A close() exception replaces
@@ -2800,7 +2858,8 @@ struct Compiler {
             }
         }
         bool hasFinally = finallyBlock != nullptr;
-        if (hasFinally) finallys.push_back({finallyBlock, -1});
+        if (hasFinally)
+            finallys.push_back({finallyBlock, -1, finallyId});
         size_t start = here();
         bool bodyCompletes = s->tryBody ? stmt(s->tryBody) : true;
         if (here() == start &&
@@ -2811,8 +2870,6 @@ struct Compiler {
         int done = newLabel();
         bool finallyCompletes = true;
         if (hasFinally) {
-            finallys.push_back({finallyBlock, -1});
-            finallys.pop_back();
             Scope finScope = saveScope();
             finallyCompletes = stmt(finallyBlock);
             restoreScope(finScope);
@@ -2852,7 +2909,8 @@ struct Compiler {
             op11x(0x0d, varReg);  // move-exception
             if (!catchClause.name.empty())
                 locals[catchClause.name] = {varReg, varDesc, false};
-            if (hasFinally) finallys.push_back({finallyBlock, -1});
+            if (hasFinally)
+                finallys.push_back({finallyBlock, -1, finallyId});
             size_t catchStart = here();
             bool completes =
                 catchClause.body ? stmt(catchClause.body) : true;
@@ -2892,7 +2950,7 @@ struct Compiler {
             t.endAddress = static_cast<uint32_t>(end);
             t.handlers = handlers;
             t.catchAllAddress = catchAll;
-            tries.push_back(t);
+            tries.push_back({t, finallyId});
         }
         if (catchAll.has_value()) {
             for (const HandlerRange& range : catchRanges) {
@@ -2901,9 +2959,10 @@ struct Compiler {
                 t.startAddress = static_cast<uint32_t>(range.start);
                 t.endAddress = static_cast<uint32_t>(range.end);
                 t.catchAllAddress = catchAll;
-                tries.push_back(t);
+                tries.push_back({t, finallyId});
             }
         }
+        handlerConstructs.pop_back();
         restoreScope(scope);
         return (bodyCompletes || catchCompletes) && finallyCompletes;
     }
@@ -3089,7 +3148,37 @@ struct Compiler {
         m.outsSize = static_cast<uint16_t>(outsWords);
         m.code = code;
         m.fixups = fixups;
-        m.tries = tries;
+        // Split each try range around the inlined finally copies
+        // excluded from its handlers, so an exception inside a copy
+        // cannot re-run an action that already ran on this path.
+        for (const TryRange& tr : tries) {
+            std::vector<std::pair<size_t, size_t>> cuts;
+            if (tr.finallyId) {
+                for (const FinallyExclusion& ex : finallyExclusions)
+                    if (ex.finallyId == tr.finallyId)
+                        cuts.push_back({ex.start, ex.end});
+            }
+            std::sort(cuts.begin(), cuts.end());
+            size_t cursor = tr.range.startAddress;
+            auto emitSegment = [&](size_t segEnd) {
+                if (segEnd <= cursor) return;
+                DexTry seg = tr.range;
+                seg.startAddress = static_cast<uint32_t>(cursor);
+                seg.endAddress = static_cast<uint32_t>(segEnd);
+                m.tries.push_back(seg);
+            };
+            for (const auto& cut : cuts) {
+                if (cut.second <= cursor) continue;
+                if (cut.first >= tr.range.endAddress) break;
+                emitSegment(std::min(cut.first,
+                                     static_cast<size_t>(
+                                         tr.range.endAddress)));
+                cursor = std::max(cursor, cut.second);
+                if (cursor >= tr.range.endAddress) break;
+            }
+            if (cursor < tr.range.endAddress)
+                emitSegment(tr.range.endAddress);
+        }
         return m;
     }
 };
