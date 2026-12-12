@@ -23,9 +23,20 @@
 #      name on the constructor/clinit shape check while the new
 #      demo PASSes; with ASTER_OLD set (pre-P7d binary) the demo
 #      build must fail.
+#   4. Bridge methods (P7d device fix): the anonymous
+#      Callable<Integer> class must carry a synthetic bridge
+#      call()Ljava/lang/Object; (ACC_BRIDGE|ACC_SYNTHETIC)
+#      delegating to call()Ljava/lang/Integer;, or dispatch
+#      through the erased interface descriptor throws
+#      AbstractMethodError (device compute=0). Leaf/selftest
+#      throw logs must carry exc=/msg=. With
+#      OLD_P7_MEMBER_ACTIVITY_APK / OLD_P7_MEMBER_NATIVE_APK set
+#      (first device packages) they must lack the bridge and
+#      the exc= log (old-fail).
 # Env: ASTER (default build/aster; built under flock if missing),
 # ASTER_OLD (optional pre-segment binary), P7_DEMO_OUT (optional
-# directory to copy the demo APKs into for device handoff).
+# directory to copy the demo APKs into for device handoff),
+# OLD_P7_MEMBER_*_APK (optional first device packages).
 set -eu
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 cd "$REPO"
@@ -196,6 +207,194 @@ for path in sys.argv[1:]:
 print("new packages carry PASS/FAIL actual-values format")
 PYEOF
 pass "FAIL actual-values strings present (new-pass)"
+
+echo "== bridge method + exception log (P7d device fix) =="
+# Independent DEX parse (format spec offsets, not the emitter):
+# find defined classes implementing Ljava/util/concurrent/
+# Callable; and report their call() descriptors + access flags,
+# plus whether the .so carries the " threw exc=" log format.
+cat > "$WORK/bridge-check.py" <<'PYEOF'
+import struct, sys, zipfile
+def u16(d, o): return struct.unpack_from("<H", d, o)[0]
+def u32(d, o): return struct.unpack_from("<I", d, o)[0]
+def uleb(d, o):
+    r = s = 0
+    while True:
+        b = d[o]; o += 1; r |= (b & 0x7f) << s
+        if not b & 0x80: return r, o
+        s += 7
+def string_at(d, idx):
+    off = u32(d, u32(d, 60) + idx * 4)
+    _, p = uleb(d, off)
+    return d[p:d.index(b"\x00", p)].decode("utf-8", "replace")
+def type_at(d, idx):
+    return string_at(d, u32(d, u32(d, 68) + idx * 4))
+def proto_at(d, idx):
+    off = u32(d, 76) + idx * 12
+    ret = type_at(d, u32(d, off + 4))
+    params_off = u32(d, off + 8)
+    params = ""
+    if params_off:
+        for i in range(u32(d, params_off)):
+            params += type_at(d, u16(d, params_off + 4 + i * 2))
+    return "(" + params + ")" + ret
+def method_at(d, idx):
+    off = u32(d, 92) + idx * 8
+    return (type_at(d, u16(d, off)), string_at(d, u32(d, off + 4)),
+            proto_at(d, u16(d, off + 2)))
+def callable_impls(path):
+    z = zipfile.ZipFile(path)
+    d = z.read("classes.dex")
+    so = [n for n in z.namelist() if n.endswith(".so")][0]
+    exc_log = b" threw exc=" in z.read(so)
+    impls = []
+    class_size, class_off = u32(d, 96), u32(d, 100)
+    for ci in range(class_size):
+        base = class_off + ci * 32
+        desc = type_at(d, u32(d, base))
+        ifaces_off = u32(d, base + 12)
+        ifaces = []
+        if ifaces_off:
+            for i in range(u32(d, ifaces_off)):
+                ifaces.append(type_at(d, u16(d, ifaces_off + 4 + i * 2)))
+        if "Ljava/util/concurrent/Callable;" not in ifaces:
+            continue
+        methods = {}
+        data_off = u32(d, base + 24)
+        if data_off:
+            p = data_off
+            sf, p = uleb(d, p); inf, p = uleb(d, p)
+            dm, p = uleb(d, p); vm, p = uleb(d, p)
+            for _ in range(sf + inf):
+                _, p = uleb(d, p); _, p = uleb(d, p)
+            for count in (dm, vm):
+                idx = 0
+                for _ in range(count):
+                    diff, p = uleb(d, p); idx += diff
+                    access, p = uleb(d, p); code_off, p = uleb(d, p)
+                    _, name, proto = method_at(d, idx)
+                    methods[name + proto] = (access, code_off)
+        impls.append((desc, methods))
+    return impls, exc_log, d
+mode, paths = sys.argv[1], sys.argv[2:]
+for path in paths:
+    impls, exc_log, dex = callable_impls(path)
+    assert impls, (path, "no Callable implementation class")
+    for desc, methods in impls:
+        bridge = methods.get("call()Ljava/lang/Object;", (None, 0))[0]
+        declared = methods.get("call()Ljava/lang/Integer;", (None, 0))[0]
+        bridge_code = methods.get("call()Ljava/lang/Object;", (None, 0))[1]
+        print(path, desc, "call()Object access=",
+              None if bridge is None else hex(bridge),
+              "call()Integer access=",
+              None if declared is None else hex(declared),
+              "exc_log=", exc_log)
+        if mode == "new":
+            assert declared is not None, (path, desc, "declared call missing")
+            assert bridge is not None, (
+                path, desc,
+                "bridge call()Ljava/lang/Object; missing: erased "
+                "interface dispatch would throw AbstractMethodError")
+            assert bridge & 0x0040, (path, desc, "bridge lacks ACC_BRIDGE")
+            assert bridge & 0x1000, (path, desc, "bridge lacks ACC_SYNTHETIC")
+            assert exc_log, (path, "threw exc= log format missing")
+            # Bridge body must invoke-virtual the declared
+            # call()Ljava/lang/Integer; (invoke-virtual/range
+            # 0x74, method index in the following code unit).
+            assert bridge_code, (path, desc, "bridge has no code")
+            insns_size = u32(dex, bridge_code + 12)
+            targets = []
+            for i in range(insns_size - 1):
+                unit = u16(dex, bridge_code + 16 + i * 2)
+                if unit & 0xff == 0x74:
+                    targets.append(method_at(
+                        dex, u16(dex, bridge_code + 16 + (i + 1) * 2)))
+            assert any(t[1] == "call" and
+                       t[2] == "()Ljava/lang/Integer;"
+                       for t in targets), (path, desc, targets)
+        else:
+            assert bridge is None, (
+                path, desc, "old package unexpectedly has the bridge")
+            assert not exc_log, (path, "old package has exc= log")
+print(mode, "bridge check ok")
+PYEOF
+python3 "$WORK/bridge-check.py" new \
+    "$WORK/p7-member-activity.apk" "$WORK/p7-member-native.apk" \
+    || fail "bridge method / exception log in new packages"
+pass "bridge call()Object synthetic + threw exc= log (new-pass)"
+for old_var in OLD_P7_MEMBER_ACTIVITY_APK OLD_P7_MEMBER_NATIVE_APK; do
+    eval "old_path=\${$old_var:-}"
+    if [ -n "$old_path" ]; then
+        python3 "$WORK/bridge-check.py" old "$old_path" \
+            || fail "$old_var does not reproduce the missing bridge"
+        pass "$old_var lacks bridge + exc= log (old-fail: AbstractMethodError dispatch)"
+    fi
+done
+
+echo "== bridge probe: generic parameter narrowing =="
+# Comparator<String>.compare(String,String) and
+# Function<String,Integer>.apply(String) override erased
+# compare(Object,Object)I / apply(Object)Object; both need
+# synthetic bridges with check-cast parameter conversion.
+mkdir -p "$WORK/bridge-probe"
+cat > "$WORK/bridge-probe/main.t" <<'TEOF'
+包名 示例.桥探针
+类 盒
+    @code
+    public int run() {
+        java.util.Comparator<String> cmp =
+            new java.util.Comparator<String>() {
+                public int compare(String a, String b) {
+                    return a.length() - b.length();
+                }
+            };
+        java.util.function.Function<String, Integer> fn =
+            new java.util.function.Function<String, Integer>() {
+                public Integer apply(String s) {
+                    return s.length();
+                }
+            };
+        return cmp.compare("abcd", "a") + fn.apply("xy");
+    }
+    @end
+    方法 跑() : 整数
+        code return run();
+    结束 方法
+结束 类
+类 主窗口
+    @组件配置({内容="桥探针", 宽度=-1, 高度=-2}, 父布局=根布局)
+    变量 状态框 : 文本框
+    事件 主窗口:创建完毕()
+        变量 盒子 : 盒 = 创建 盒()
+        显示问候([[TD-BRIDGE ]] + 整数到文本(盒子.跑()))
+    结束 事件
+结束 类
+TEOF
+"$ASTER" build-t-apk --carrier activity \
+    --package com.example.bridgeprobe --label 桥探针 \
+    --so-name bridgeprobe "$WORK/bridge-probe/main.t" \
+    -o "$WORK/bridge-probe.apk" >"$WORK/bridge-probe.log" 2>&1 \
+    || { cat "$WORK/bridge-probe.log" >&2; fail "bridge probe build"; }
+"$ASTER" verify-t-apk "$WORK/bridge-probe.apk" \
+    >"$WORK/bridge-probe-verify.out" 2>&1 \
+    || { cat "$WORK/bridge-probe-verify.out" >&2; \
+         fail "bridge probe verify"; }
+if [ -x "$DEXDUMP" ]; then
+    mkdir -p "$WORK/unzip-probe"
+    (cd "$WORK/unzip-probe" && unzip -oq "$WORK/bridge-probe.apk" classes.dex)
+    "$DEXDUMP" -d "$WORK/unzip-probe/classes.dex" \
+        > "$WORK/dexdump-probe.txt" 2>&1 \
+        || { cat "$WORK/dexdump-probe.txt" >&2; fail "probe dexdump"; }
+    grep -q "type          : '(Ljava/lang/Object;Ljava/lang/Object;)I'" \
+        "$WORK/dexdump-probe.txt" \
+        || fail "compare bridge (Object,Object)I missing"
+    grep -q "type          : '(Ljava/lang/Object;)Ljava/lang/Object;'" \
+        "$WORK/dexdump-probe.txt" \
+        || fail "apply bridge (Object)Object missing"
+    grep -q "BRIDGE SYNTHETIC" "$WORK/dexdump-probe.txt" \
+        || fail "probe bridges not BRIDGE SYNTHETIC"
+fi
+pass "parameter-narrowing bridges compare/apply (new-pass)"
 
 echo "== old-fail / new-pass =="
 if "$ASTER" build-t-apk --carrier activity \

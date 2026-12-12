@@ -13247,6 +13247,20 @@ fn p7_create_fail(peer_name: ptr, step: ptr) : ptr {
     let z: ptr = 0;
     return z;
 }
+// Log one leaf/selftest throw with the captured exception class
+// and message (p7_note_exc must run first), e.g. "p7 selftest
+// leaf <owner>.<member> threw exc=java.lang.AbstractMethodError
+// msg=...". The P7d device run logged only "threw", which hid
+// that an Error (not an Exception) escaped the source catch.
+fn p7_threw_log(prefix: ptr) : void {
+    let pos: i32 = 0;
+    pos = p7_copy_str(g_p7_fail_buf, pos, prefix);
+    pos = p7_copy_str(g_p7_fail_buf, pos, " threw exc=");
+    pos = p7_copy_str(g_p7_fail_buf, pos, g_p7_exc);
+    pos = p7_copy_str(g_p7_fail_buf, pos, " msg=");
+    pos = p7_copy_str(g_p7_fail_buf, pos, g_p7_exc_msg);
+    p4_show_log(g_p7_fail_buf);
+}
 fn p7_load_i32(p: ptr) : i32 {
     let v: i64 = i64(load_u8(p)) + i64(load_u8(p + 1)) * 256 +
         i64(load_u8(p + 2)) * 65536 + i64(load_u8(p + 3)) * 16777216;
@@ -13848,10 +13862,10 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                        ", m, g_p7_args);\n"
                        "    if (p7_exc_pending(env) != 0) {\n"
                        "        p7_note_exc(env);\n"
-                       "        p4_show_log(\"p7 leaf " +
+                       "        p7_threw_log(\"p7 leaf " +
                        p4EscapeAstString(glue.owner + "." +
                                          glue.member) +
-                       " threw\");\n"
+                       "\");\n"
                        "    }\n"
                        "    return;\n";
             } else {
@@ -13860,10 +13874,10 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                        ", m, g_p7_args);\n"
                        "    if (p7_exc_pending(env) != 0) {\n"
                        "        p7_note_exc(env);\n"
-                       "        p4_show_log(\"p7 leaf " +
+                       "        p7_threw_log(\"p7 leaf " +
                        p4EscapeAstString(glue.owner + "." +
                                          glue.member) +
-                       " threw\");\n"
+                       "\");\n"
                        "        " + failRet() + "\n"
                        "    }\n";
                 if (rd == "Z")
@@ -14189,9 +14203,9 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                 }
                 out += "    if (p7_exc_pending(env) != 0) {\n"
                        "        p7_note_exc(env);\n"
-                       "        p4_show_log(\"p7 selftest leaf " +
+                       "        p7_threw_log(\"p7 selftest leaf " +
                        p4EscapeAstString(glue.owner + "." + glue.member) +
-                       " threw\");\n"
+                       "\");\n"
                        "        return -15;\n"
                        "    }\n"
                        "    checks = checks + 1;\n    }\n";

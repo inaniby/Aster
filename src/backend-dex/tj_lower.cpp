@@ -5018,6 +5018,279 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
         }
     }
 
+    // Bridge methods (JVMS 4.6 / JLS 8.4.8.3, javac shape): a
+    // declared method that overrides a supertype method under a
+    // different erased descriptor -- covariant return
+    // (Callable<Integer>.call(): Integer vs erased call(): Object)
+    // or generic parameter narrowing (Comparator<String>
+    // .compare(String,String) vs erased compare(Object,Object)) --
+    // does not satisfy dispatch through the erased descriptor;
+    // without a synthetic bridge the VM throws
+    // AbstractMethodError at the invoke-interface/virtual site
+    // (P7d device failure: compute=0, the Error escaped the
+    // source catch (Exception) and the leaf glue returned 0).
+    // Generate ACC_BRIDGE|ACC_SYNTHETIC delegating methods for
+    // every such override. Parameter narrowing only bridges an
+    // abstract supertype method: against a concrete supertype
+    // method a narrower parameter is an overload in Java, and
+    // bridging it would hijack the supertype implementation.
+    // Same-parameter covariant return is always an override
+    // (overloads cannot differ only in return type).
+    if (!spec.isInterface) {
+        auto packageOf = [](const std::string& binary) {
+            size_t slash = binary.rfind('/');
+            return slash == std::string::npos
+                       ? std::string()
+                       : binary.substr(0, slash);
+        };
+        auto unboxName = [](const std::string& prim) {
+            static const std::map<std::string, std::string> m = {
+                {"Z", "booleanValue"}, {"B", "byteValue"},
+                {"C", "charValue"},    {"S", "shortValue"},
+                {"I", "intValue"},     {"J", "longValue"},
+                {"F", "floatValue"},   {"D", "doubleValue"}};
+            auto it = m.find(prim);
+            return it == m.end() ? std::string() : it->second;
+        };
+        // Ancestors: superclass chain + interfaces, transitively.
+        std::vector<std::string> ancestors;
+        {
+            std::set<std::string> seen{spec.binary};
+            std::vector<std::string> seeds;
+            if (!spec.superBinary.empty())
+                seeds.push_back(spec.superBinary);
+            for (const std::string& i : spec.interfaces)
+                seeds.push_back(i);
+            for (const std::string& seed : seeds)
+                for (const std::string& anc : hierarchy(seed))
+                    if (seen.insert(anc).second)
+                        ancestors.push_back(anc);
+        }
+        std::set<std::string> have;
+        for (const DexMethod& m : cls.methods)
+            have.insert(m.name + m.descriptor);
+        std::vector<DexMethod> bridges;
+        for (const DexMethod& declared : cls.methods) {
+            if (declared.name == "<init>" ||
+                declared.name == "<clinit>")
+                continue;
+            if (declared.accessFlags & (0x0008 | 0x0002 | 0x0400))
+                continue;  // static / private / abstract
+            if (declared.code.empty() &&
+                !(declared.accessFlags & 0x0100))
+                continue;  // no implementation to delegate to
+            MethodSig dsig = parseMethodDesc(declared.descriptor);
+            for (const std::string& anc : ancestors) {
+                ClassView view = viewOf(anc);
+                for (const MemberInfo& super : view.members) {
+                    if (super.isField || super.isStatic ||
+                        super.name != declared.name ||
+                        super.descriptor == declared.descriptor)
+                        continue;
+                    if (super.access & (0x0002 | 0x0010))
+                        continue;  // private / final: no override
+                    if (!(super.access & (0x0001 | 0x0004)) &&
+                        packageOf(anc) != packageOf(spec.binary))
+                        continue;  // package-private, other package
+                    if (have.count(super.name + super.descriptor))
+                        continue;
+                    MethodSig bsig =
+                        parseMethodDesc(super.descriptor);
+                    if (bsig.params.size() != dsig.params.size())
+                        continue;
+                    bool paramsDiffer = false;
+                    bool compatible = true;
+                    for (size_t k = 0; k < bsig.params.size(); k++) {
+                        const std::string& bp = bsig.params[k];
+                        const std::string& dp = dsig.params[k];
+                        if (bp == dp) continue;
+                        paramsDiffer = true;
+                        if (isRefDesc(bp) && isRefDesc(dp) &&
+                            isSubtypeDesc(dp, bp))
+                            continue;
+                        if (isRefDesc(bp) && isPrimDesc(dp) &&
+                            isSubtypeDesc(boxedDesc(dp), bp))
+                            continue;
+                        if (isPrimDesc(bp) && isRefDesc(dp) &&
+                            unboxedDesc(dp) == bp)
+                            continue;
+                        compatible = false;
+                    }
+                    if (!compatible) continue;
+                    if (paramsDiffer && !(super.access & 0x0400))
+                        continue;  // overload, not an override
+                    const std::string& br = bsig.ret;
+                    const std::string& dr = dsig.ret;
+                    if (br != dr) {
+                        bool retOk =
+                            (isRefDesc(br) && isRefDesc(dr) &&
+                             isSubtypeDesc(dr, br)) ||
+                            (isRefDesc(br) && isPrimDesc(dr) &&
+                             isSubtypeDesc(boxedDesc(dr), br)) ||
+                            (isPrimDesc(br) && isRefDesc(dr) &&
+                             unboxedDesc(dr) == br);
+                        if (!retOk) continue;
+                    }
+                    have.insert(super.name + super.descriptor);
+                    // Emit the delegating bridge body by hand
+                    // (DEX formats: move*/from16 22x, check-cast
+                    // 21c, invoke-*/range 3rc, move-result* 11x,
+                    // return* 11x).
+                    DexMethod bridge;
+                    bridge.name = super.name;
+                    bridge.descriptor = super.descriptor;
+                    bridge.accessFlags =
+                        (declared.accessFlags & 0x0007) | 0x0040 |
+                        0x1000;  // ACC_BRIDGE | ACC_SYNTHETIC
+                    int insWords = 1;
+                    for (const std::string& p : bsig.params)
+                        insWords += descWords(p);
+                    int blockWords = 1;
+                    for (const std::string& p : dsig.params)
+                        blockWords += descWords(p);
+                    int registers = insWords + blockWords + 2;
+                    int thisReg = registers - insWords;
+                    bridge.registersSize =
+                        static_cast<uint16_t>(registers);
+                    bridge.insSize = static_cast<uint16_t>(insWords);
+                    int outs = blockWords;
+                    auto unit = [&](uint16_t u) {
+                        bridge.code.push_back(u);
+                    };
+                    auto fixup = [&](DexRefFixup::Kind kind,
+                                     const std::string& owner,
+                                     const std::string& name,
+                                     const std::string& desc) {
+                        DexRefFixup fix;
+                        fix.kind = kind;
+                        fix.codeUnitOffset =
+                            static_cast<uint32_t>(bridge.code.size());
+                        fix.owner = owner;
+                        fix.name = name;
+                        fix.descriptor = desc;
+                        bridge.fixups.push_back(fix);
+                        unit(0);
+                    };
+                    auto moveReg = [&](int dst, int src,
+                                       const std::string& desc) {
+                        uint16_t op = isWideDesc(desc)   ? 0x03
+                                      : isRefDesc(desc) ? 0x08
+                                                        : 0x02;
+                        unit(static_cast<uint16_t>(
+                            op | (dst << 8)));
+                        unit(static_cast<uint16_t>(src));
+                    };
+                    moveReg(0, thisReg, "Ljava/lang/Object;");
+                    int srcReg = thisReg + 1;
+                    int dstReg = 1;
+                    for (size_t k = 0; k < bsig.params.size(); k++) {
+                        const std::string& bp = bsig.params[k];
+                        const std::string& dp = dsig.params[k];
+                        if (bp == dp) {
+                            moveReg(dstReg, srcReg, dp);
+                        } else if (isRefDesc(bp) && isRefDesc(dp)) {
+                            moveReg(dstReg, srcReg, bp);
+                            unit(static_cast<uint16_t>(
+                                0x1f | (dstReg << 8)));
+                            fixup(DexRefFixup::Kind::Type, "", "",
+                                  dp);
+                        } else if (isRefDesc(bp) && isPrimDesc(dp)) {
+                            std::string boxed = boxedDesc(dp);
+                            moveReg(dstReg, srcReg, bp);
+                            unit(static_cast<uint16_t>(
+                                0x1f | (dstReg << 8)));
+                            fixup(DexRefFixup::Kind::Type, "", "",
+                                  boxed);
+                            unit(static_cast<uint16_t>(0x74 |
+                                                       (1 << 8)));
+                            fixup(DexRefFixup::Kind::Method, boxed,
+                                  unboxName(dp), "()" + dp);
+                            unit(static_cast<uint16_t>(dstReg));
+                            unit(static_cast<uint16_t>(
+                                (isWideDesc(dp) ? 0x0b : 0x0a) |
+                                (dstReg << 8)));
+                            if (outs < 1) outs = 1;
+                        } else {  // prim bridge param, wrapper declared
+                            std::string boxed = boxedDesc(bp);
+                            unit(static_cast<uint16_t>(
+                                0x77 | (descWords(bp) << 8)));
+                            fixup(DexRefFixup::Kind::Method, boxed,
+                                  "valueOf",
+                                  "(" + bp + ")" + boxed);
+                            unit(static_cast<uint16_t>(srcReg));
+                            unit(static_cast<uint16_t>(
+                                0x0c | (dstReg << 8)));
+                            if (outs < descWords(bp))
+                                outs = descWords(bp);
+                        }
+                        srcReg += descWords(bp);
+                        dstReg += descWords(dp);
+                    }
+                    unit(static_cast<uint16_t>(0x74 |
+                                               (blockWords << 8)));
+                    fixup(DexRefFixup::Kind::Method,
+                          classDesc(spec.binary), declared.name,
+                          declared.descriptor);
+                    unit(0);
+                    if (br == "V") {
+                        unit(0x000e);  // return-void
+                    } else if (isRefDesc(dr)) {
+                        unit(0x000c);  // move-result-object v0
+                        if (isPrimDesc(br)) {
+                            std::string boxed = boxedDesc(br);
+                            unit(0x001f);  // check-cast v0
+                            fixup(DexRefFixup::Kind::Type, "", "",
+                                  boxed);
+                            unit(static_cast<uint16_t>(0x74 |
+                                                       (1 << 8)));
+                            fixup(DexRefFixup::Kind::Method, boxed,
+                                  unboxName(br), "()" + br);
+                            unit(0);
+                            unit(static_cast<uint16_t>(
+                                isWideDesc(br) ? 0x0b : 0x0a));
+                            unit(static_cast<uint16_t>(
+                                (isWideDesc(br) ? 0x10 : 0x0f)));
+                            if (outs < 1) outs = 1;
+                        } else {
+                            unit(0x0011);  // return-object v0
+                        }
+                    } else {  // declared prim return
+                        unit(static_cast<uint16_t>(
+                            isWideDesc(dr) ? 0x0b : 0x0a));
+                        if (isRefDesc(br)) {
+                            std::string boxed = boxedDesc(dr);
+                            unit(static_cast<uint16_t>(
+                                0x77 | (descWords(dr) << 8)));
+                            fixup(DexRefFixup::Kind::Method, boxed,
+                                  "valueOf",
+                                  "(" + dr + ")" + boxed);
+                            unit(0);
+                            unit(0x000c);  // move-result-object v0
+                            unit(0x0011);  // return-object v0
+                            if (outs < descWords(dr))
+                                outs = descWords(dr);
+                        } else {
+                            unit(static_cast<uint16_t>(
+                                isWideDesc(br) ? 0x10 : 0x0f));
+                        }
+                    }
+                    bridge.outsSize = static_cast<uint16_t>(outs);
+                    bridges.push_back(bridge);
+                }
+            }
+        }
+        for (const DexMethod& bridge : bridges) {
+            cls.methods.push_back(bridge);
+            TjPeerMember member;
+            member.name = bridge.name;
+            member.descriptor = bridge.descriptor;
+            member.accessFlags = bridge.accessFlags;
+            auto pit = peers.find(spec.binary);
+            if (pit != peers.end())
+                pit->second.members.push_back(member);
+        }
+    }
+
     // Enum values()/valueOf() in the javac shape.
     if (spec.isEnum) {
         std::string selfDesc = classDesc(spec.binary);
