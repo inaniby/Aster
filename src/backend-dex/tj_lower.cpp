@@ -5065,8 +5065,15 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
                                       ? spec.binary
                                       : enc.ownerBinary);
     sub.captures = spec.captures;
-    sub.tFields.clear();
-    sub.tFieldStatic.clear();
+    // P7f: member bodies of the peer itself still see the
+    // owner's .t fields as #name (e.g. 网络请求.httpRequest
+    // reads #全局网络请求超时 through the nativeGet accessor);
+    // only nested/anonymous classes (different binary) lose
+    // them, reaching outer fields via outerTFields instead.
+    if (spec.binary != enc.ownerBinary) {
+        sub.tFields.clear();
+        sub.tFieldStatic.clear();
+    }
     if (!spec.outerBinary.empty()) {
         sub.outerBinary = spec.outerBinary;
         sub.outerChain = {spec.outerBinary};

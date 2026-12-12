@@ -1,6 +1,6 @@
 #!/bin/sh
 # P7e check: @嵌入式代码 true semantics + event true dispatch.
-#   1. 77-file program: placeholder ceiling 148 (P7d 574),
+#   1. 77-file program: placeholder ceiling 145 (P7e 148, P7d 574; P7f member tFields fix),
 #      embedded-inline=37 (paired 24 + caller 3 + variable 7 +
 #      type-splice expression 3; forms expression=39
 #      paired-block=24 caller-context=3 variable-reference=7),
@@ -92,7 +92,9 @@ m = re.search(r"code-placeholder-external=(\d+).*?"
               r"code-member-injected=(\d+)/(\d+) "
               r"anon-classes=(\d+) lambda-classes=(\d+) "
               r"code-synthetic-degraded=(\d+)/(\d+) "
-              r"embedded-inline=(\d+) "
+              r"embedded-inline=(\d+) await-sync=0 "
+              r"embedded-network-inline=0 "
+              r"prefix-suffix-consumed=21/21 "
               r"embedded-form-expression=(\d+) "
               r"embedded-form-paired-block=(\d+) "
               r"embedded-form-caller-context=(\d+) "
@@ -103,12 +105,12 @@ assert m, "embedded counts missing"
  lambda_classes, synthetic, synthetic_total, inline,
  form_expr, form_paired, form_caller, form_var) = \
     map(int, m.groups())
-assert placeholder <= 148, placeholder
+assert placeholder <= 145, placeholder
 assert (total, block_total) == (1997, 819), (total, block_total)
 assert degraded >= 1910, degraded
 assert block_degraded >= 772, block_degraded
-assert degraded_ext >= 2991, degraded_ext
-assert member_injected >= 642 and member_total == 700
+assert degraded_ext >= 2994, degraded_ext
+assert member_injected >= 647 and member_total == 700
 assert synthetic_total == 359, synthetic_total
 assert synthetic >= 331, synthetic
 assert inline == 37, inline

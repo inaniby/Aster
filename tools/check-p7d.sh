@@ -1,7 +1,7 @@
 #!/bin/sh
 # P7d check: class-level @code member injection + anonymous
 # classes / lambda desugaring.
-#   1. 77-file program: @code members injected >= 642 of 700
+#   1. 77-file program: @code members injected >= 647 of 700 (642 at P7e)
 #      (691 binding:code-member records + 9 class-level
 #      statements), remaining members classified by category
 #      with per-category ceilings (sum = total - injected),
@@ -58,7 +58,7 @@
 # OLD_P7_MEMBER_*_APK (first device packages),
 # OLD2_P7_MEMBER_*_APK (round-2 device packages).
 set -eu
-# P7e: placeholder ceiling 148 (574 at P7d); leaf/block totals
+# P7e: placeholder ceiling 145 (148 at P7e, 574 at P7d; P7f member tFields fix); leaf/block totals
 # grew (1845->1997, 756->819) because synthetic mixed/event/
 # nested/operator code records now enter the inventory instead
 # of being uncounted shapes; degraded floors rose with them.
@@ -118,20 +118,28 @@ assert total == 1997, total
 assert degraded >= 1910, degraded
 assert block_total == 819, block_total
 assert block_degraded >= 772, block_degraded
-assert placeholder <= 148, placeholder
-assert degraded_ext >= 2991, degraded_ext
+assert placeholder <= 145, placeholder
+assert degraded_ext >= 2994, degraded_ext
 assert member_total == 700, member_total
-assert member_injected >= 642, member_injected
+assert member_injected >= 647, member_injected
 assert anon_classes >= 80, anon_classes
 assert lambda_classes >= 4, lambda_classes
 cm = re.search(r"^code-member-categories (.*)$", text, re.M)
 assert cm, "member categories line missing"
 cats = dict((k, int(v)) for k, v in
             re.findall(r"([\w-]+)=(\d+)", cm.group(1)))
+# P7f: member bodies of the peer itself now see owner .t
+# fields (#name via nativeGet/Set), so hash-ref failures
+# became real injections (647/700) or the narrower t-field
+# category; ambiguous-overload is the one constructor whose
+# overload set is genuinely ambiguous. Ceilings only move
+# down from the P7e values.
 ceilings = {
-    "class-level-statement": 9, "conversion": 0, "hash-ref": 14,
+    "ambiguous-overload": 1, "class-level-statement": 9,
+    "conversion": 0, "hash-ref": 0,
     "missing-return": 2, "register-overflow": 2,
-    "unresolved-field": 8, "unresolved-method": 4,
+    "t-field": 8, "unresolved-field": 8,
+    "unresolved-method": 4,
     "unresolved-name": 6, "unresolved-type": 13,
 }
 for k, v in cats.items():

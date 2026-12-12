@@ -12,9 +12,8 @@
 #      type mismatch). New: binding records asserted by form,
 #      placeholder trap build + qemu, no-switch fail-closed.
 #   2. The 16 AN files: 15 lower and enter the program;
-#      工具类/安卓_网络相关.t still refuses on 等待 non-task
-#      operand (TD-F-518, same blocker as 安卓_图像类组件;
-#      options in P6-LOG fifth segment, semantics not guessed).
+#      工具类/安卓_网络相关.t lowers since P7f (await-sync
+#      wrapper; 79/79 in check-p7f).
 #      结绳_对象操作 single-file lowering stops on the tuple
 #      conversion whose target class is program-external; in
 #      the 77-file program it resolves.
@@ -29,7 +28,7 @@
 #   4. Demo5 dual-carrier APKs build + verify-t-apk PASS,
 #      hashes printed. Device result is NOT claimed here.
 #   5. 79-file total: parse PASS=79 (upstream present only);
-#      lowering 77 in program + 2 await-blocked.
+#      lowering 77 in program here; 79/79 in check-p7f.
 # Env: ASTER (default build/aster; built under flock if missing),
 # ASTER_OLD (optional pre-segment binary for regression legs).
 set -eu
@@ -170,7 +169,7 @@ fi
 pass "AN fixtures"
 
 AN15="stdlib-t/AndroidX/高级列表框.t stdlib-t/Java/JVM_反射.t stdlib-t/Java/JVM_基本类型.t stdlib-t/Java/JVM_多线程.t stdlib-t/Java/JVM_大数字.t stdlib-t/Java/JVM_文件IO.t stdlib-t/Java/JVM_正则.t stdlib-t/Java/JVM_网络相关.t stdlib-t/工具类/结绳_对象操作.t stdlib-t/工具类/结绳_快捷嵌入式代码.t stdlib-t/工具类/结绳_数组操作.t stdlib-t/工具类/结绳_调试工具.t stdlib-t/环境/安卓_基本类型.t stdlib-t/环境/安卓_窗口.t stdlib-t/环境/安卓_系统组件.t"
-echo "== 16 AN files: 15 enter, network await-blocked =="
+echo "== 16 AN files: 15 enter, network lowers (P7f) =="
 for rel in $AN15; do
     if [ "$rel" = "stdlib-t/工具类/结绳_对象操作.t" ]; then
         # Single-file: tuple conversion target 键值对 is defined
@@ -188,19 +187,20 @@ for rel in $AN15; do
         || fail "lowering $rel"
     echo "PASS lowering $rel"
 done
-if "$ASTER" lower-t "stdlib-t/工具类/安卓_网络相关.t" \
-        >"$WORK/net.out" 2>&1; then
-    fail "安卓_网络相关 unexpectedly lowers (await blocker gone?)"
-fi
-grep -q "TD-F-518" "$WORK/net.out" \
-    || fail "安卓_网络相关 refusal is not await TD-F-518: $(cat "$WORK/net.out")"
+# P7f: the await-sync wrapper landed; the file lowers
+# (16 等待 synchronous calls wrapped, check-p7f 79/79).
+"$ASTER" lower-t "stdlib-t/工具类/安卓_网络相关.t" \
+        >"$WORK/net.out" 2>&1 \
+    || { cat "$WORK/net.out" >&2; fail "安卓_网络相关 lowering (P7f await-sync)"; }
+grep -q "^PASS " "$WORK/net.out" \
+    || fail "安卓_网络相关 lowering PASS line missing: $(cat "$WORK/net.out")"
 if "$ASTER" lower-t "stdlib-t/组件/安卓_图像类组件.t" \
         >"$WORK/img.out" 2>&1; then
-    fail "安卓_图像类组件 unexpectedly lowers (await blocker gone?)"
+    fail "安卓_图像类组件 single-file unexpectedly lowers (cross-file type now resolves?)"
 fi
 grep -q "字节集" "$WORK/img.out" \
     || fail "安卓_图像类组件 refusal changed: $(cat "$WORK/img.out")"
-pass "15 AN files enter; network+image await-blocked registered"
+pass "15 AN files enter; network lowers (P7f), image single-file refusal registered"
 
 PROGRAM62="stdlib-t/AndroidX/AndroidX_常用常量定义.t stdlib-t/AndroidX/安卓_MD主题类型.t stdlib-t/配置/安卓_清单配置常量.t stdlib-t/Java/JVM_字符串相关.t stdlib-t/UI样式/安卓_组件样式.t stdlib-t/工具类/安卓_ROOT操作.t stdlib-t/工具类/安卓_像素单位转换.t stdlib-t/工具类/安卓_存储卡操作.t stdlib-t/工具类/安卓_颜色操作.t stdlib-t/数据存储/安卓_数据库.t stdlib-t/环境/安卓_资源.t stdlib-t/组件/安卓_可视化组件属性基础类.t stdlib-t/工具类/安卓_APK操作.t stdlib-t/Java/JVM_ZIP文件.t stdlib-t/Java/JVM_基本数据结构.t stdlib-t/Java/JVM_多线程数据结构.t stdlib-t/工具类/安卓_系统操作工具.t stdlib-t/组件/安卓_可视化组件_动画.t stdlib-t/数据存储/结绳_加解密工具.t stdlib-t/Java/JVM_定时器.t stdlib-t/Java/JVM_工具类.t stdlib-t/Java/JVM_控制台相关.t stdlib-t/图像/安卓_图像类.t stdlib-t/工具类/安卓_图片操作.t stdlib-t/工具类/结绳_数学工具.t stdlib-t/工具类/结绳_文件操作.t stdlib-t/工具类/结绳_类型数据互转.t stdlib-t/工具类/结绳_编码操作.t stdlib-t/数据存储/安卓_私有目录数据.t stdlib-t/数据存储/结绳_JSON.t stdlib-t/数据存储/结绳_Properties.t stdlib-t/数据存储/结绳_XML.t stdlib-t/环境/安卓_Wifi管理.t stdlib-t/环境/安卓_广播接收器.t stdlib-t/环境/安卓_应用.t stdlib-t/环境/安卓_通知栏.t stdlib-t/组件/安卓_TTS.t stdlib-t/组件/安卓_提示框.t stdlib-t/组件/安卓_文本框类组件.t stdlib-t/组件/安卓_浏览框组件.t stdlib-t/组件/安卓_窗口组件基础类.t stdlib-t/配置/安卓_设备信息.t stdlib-t/AndroidX/AndroidX_布局.t stdlib-t/AndroidX/AndroidX_窗口.t stdlib-t/AndroidX/AndroidX_组件.t stdlib-t/AndroidX/Google_弹性布局.t stdlib-t/AndroidX/高级列表框_分割装饰线.t stdlib-t/AndroidX/高级列表框_布局管理器.t stdlib-t/UI样式/安卓_文本样式.t stdlib-t/工具类/安卓_APP崩溃处理.t stdlib-t/工具类/安卓_无障碍.t stdlib-t/环境/安卓_传感器.t stdlib-t/环境/安卓_服务.t stdlib-t/组件/安卓_列表框类组件.t stdlib-t/组件/安卓_可视化组件.t stdlib-t/组件/安卓_可视化组件_布局.t stdlib-t/组件/安卓_可视化组件_用户事件.t stdlib-t/组件/安卓_对话框.t stdlib-t/组件/安卓_悬浮窗.t stdlib-t/组件/安卓_按钮类组件.t stdlib-t/组件/安卓_画板.t stdlib-t/组件/安卓_进度条类组件.t"
 PROGRAM77="$PROGRAM62 $AN15"
@@ -229,7 +229,7 @@ echo "== program-level lowering (77 files, one program) =="
 "$ASTER" lower-t --program --dump $PROGRAM77 > "$WORK/program77.dump" 2>&1 \
     || { cat "$WORK/program77.dump" >&2; fail "lower-t --program 77"; }
 head -1 "$WORK/program77.dump"
-grep -q "files=77 classes=375 structs=347 functions=8356 methods=3021 external=3149 code-placeholder-external=148 unresolved-external=4 runtime-primitive-external=6 other-external=0 globals=1293 strings=499 code-blocks=2941 events=142 layouts=0 bindings=4561 resolved-annotation-constants=39 notes=75" "$WORK/program77.dump" \
+grep -q "files=77 classes=375 structs=347 functions=8356 methods=3021 external=3148 code-placeholder-external=145 unresolved-external=4 runtime-primitive-external=5 other-external=0 globals=1293 strings=499 code-blocks=2941 events=142 layouts=0 bindings=4561 resolved-annotation-constants=39 notes=75" "$WORK/program77.dump" \
     || fail "77 program counts changed"
 embedded=$(grep -c "binding binding:embedded-code" "$WORK/program77.dump" || true)
 echo "binding:embedded-code records: $embedded"
@@ -263,7 +263,8 @@ fi
     || { cat "$WORK/elf.log" >&2; fail "program ELF build"; }
 traps=$(grep -c "placeholder trap" "$WORK/elf.log" || true)
 echo "placeholder traps registered: $traps"
-[ "$traps" -eq 3149 ] || fail "trap count $traps != 3149"
+# P7f: 3149 -> 3148 (__aster_cn_str_order now defined, not trapped)
+[ "$traps" -eq 3148 ] || fail "trap count $traps != 3148"
 "$QEMU" "$WORK/program-elf" || fail "program ELF qemu"
 # shellcheck disable=SC2086
 "$ASTER" build-t --so --placeholder-externals $PROGRAM77 \

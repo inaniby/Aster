@@ -183,6 +183,13 @@ struct TLoweringResult {
     // Embedded sites by form (expression/paired-block/
     // caller-context/variable-reference), for the summary line.
     std::vector<std::pair<std::string, int>> embeddedForms;
+    // P7f 等待 <同步调用> sites wrapped as worker tasks
+    // (S4-AT-37: worker-thread execution, resume on the
+    // calling thread), for the summary line.
+    int awaitSyncCalls = 0;
+    // P7f network paired-block sequences inlined
+    // (GET/POST异步请求 ... 结束网络请求）, call sites.
+    int embeddedNetworkInline = 0;
 };
 
 // Opaque lowering state (class registry, scopes, string pool, ...).

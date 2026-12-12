@@ -400,6 +400,10 @@ struct TLoweringContext {
         int tryDepth = 0;  // P7e nested 容错/俘获 transform depth
         // P7e 提交到新线程运行 handles awaiting 等待新线程执行完毕.
         std::vector<std::string> threadHandles;
+        // P7f network paired-block callback: local carrying the
+        // httpGetResult object 取网络请求结果() reads.
+        std::string httpResultLocal;
+        std::string httpResultType;
     };
     Frame frame;
     bool inFrame = false;
@@ -462,6 +466,7 @@ void collectCodeMembers(const TJStmtPtr& stmt,
 void ensureArrayLength(TLoweringContext& ctx, const TNodePos& pos);
 void ensureStrLength(TLoweringContext& ctx, const TNodePos& pos);
 void ensureStrConcat(TLoweringContext& ctx, const TNodePos& pos);
+void ensureStrOrder(TLoweringContext& ctx, const TNodePos& pos);
 void ensureAllocArray(TLoweringContext& ctx, const TNodePos& pos);
 std::string ensureArrayLitFn(TLoweringContext& ctx, Ty elemTy,
                              uint32_t count, const TNodePos& pos);
@@ -3170,6 +3175,26 @@ E lowerEmbeddedExpr(TLoweringContext& ctx, const TExprPtr& e,
                               resolveTy(ctx, target, e->pos), e->pos);
             return value;
         }
+        if (method.context == "bare:httpGetResult") {
+            // P7f: 取网络请求结果() inside the GET/POST异步请求
+            // callback reads the result object the paired block
+            // created; outside that callback there is no such
+            // object and the call fails by name.
+            if (ctx.frame.httpResultLocal.empty())
+                fail(e->pos, "@嵌入式代码 caller-context " +
+                                 qualified +
+                                 " (httpGetResult) is only valid "
+                                 "inside a GET/POST异步请求 ... "
+                                 "结束网络请求 callback");
+            std::string target = method.returnTypeName.empty()
+                                     ? ctx.frame.httpResultType
+                                     : method.returnTypeName;
+            E value = mkVar(ctx.frame.httpResultLocal, e->pos);
+            if (!target.empty())
+                return mkCast(std::move(value),
+                              resolveTy(ctx, target, e->pos), e->pos);
+            return value;
+        }
         fail(e->pos, "@嵌入式代码 caller-context " + qualified +
                          " (" + method.context +
                          ") has no expression lowering");
@@ -3439,12 +3464,7 @@ E lowerBinaryExpr(TLoweringContext& ctx, const TExprPtr& e,
          op == "<=" || op == ">=") &&
         isStringTypeName(baseTypeName(leftType)) &&
         isStringTypeName(baseTypeName(rightType))) {
-        if (!ctx.orderDeclared) {
-            ctx.orderDeclared = true;
-            Ty bytePtr = tyPtrToElem(Ty::U8);
-            ensureExternal(ctx, "__aster_cn_str_order", {bytePtr, bytePtr},
-                           Ty::I32, op);
-        }
+        ensureStrOrder(ctx, e->pos);
         E call = mkCall("__aster_cn_str_order", e->pos);
         call->args.push_back(mkCast(lowerExpr(ctx, e->object, "文本"),
                                     tyPtrToElem(Ty::U8), e->pos));
@@ -5646,6 +5666,329 @@ std::vector<Stmt> lowerSubmitSequence(TLoweringContext& ctx,
     }
     return out;
 }
+// P7f network paired block: GET/POST异步请求（网址[, Cookie[,
+// 编码]]) <callback .t statements> 结束网络请求(). The open
+// fragment defines httpGetUrl/Cookie/Charset/Method and
+// httpGetResult = new 网络请求结果, wraps the callback
+// statements in a Runnable; the close fragment submits a
+// worker that fills the result via httpRequest and posts the
+// callback to the main looper. Lowering mirrors that shape:
+// a result object and a capture pack (user captures, result,
+// url, cookie, charset) are created at the call site, a
+// synthetic worker function (new thread, submit kind 0) runs
+// a synthetic DEX leaf carrying the close fragment's fill
+// logic verbatim in shape, then posts the synthetic callback
+// function to the main handler (submit kind 2).
+// 取网络请求结果() inside the callback reads the result
+// local (frame.httpResultLocal). Deviations from the Java
+// fragment, registered: the worker is a fresh thread, not
+// 网络请求.cachedThreadPool; the callback always posts
+// (the worker is never the main thread, so the fragment's
+// direct-run branch cannot fire).
+std::vector<Stmt> lowerNetworkSequence(
+        TLoweringContext& ctx, const TExprPtr& openExpr,
+        const EmbeddedCall& openCall,
+        std::vector<EmbSegment> segments, const TNodePos& pos) {
+    const TEmbeddedMethod& method = *openCall.method;
+    const std::string qualified = method.owner + "." + method.name;
+    // httpRequestMethod = "GET"/"POST" from the open fragment.
+    std::string httpMethod;
+    {
+        const std::string marker = "httpRequestMethod = \"";
+        size_t at = method.bodyText.find(marker);
+        if (at != std::string::npos) {
+            size_t begin = at + marker.size();
+            size_t end = method.bodyText.find('"', begin);
+            if (end != std::string::npos)
+                httpMethod =
+                    method.bodyText.substr(begin, end - begin);
+        }
+    }
+    if (httpMethod.empty())
+        fail(pos, "@嵌入式代码 network paired block " + qualified +
+                      " has no httpRequestMethod in its open "
+                      "fragment; not inlined");
+    // Result class from #cls<...> httpGetResult = new #cls<...>().
+    std::string resultClass;
+    {
+        const std::string marker = "#cls<";
+        size_t at = method.bodyText.find(marker);
+        if (at != std::string::npos) {
+            size_t begin = at + marker.size();
+            size_t end = method.bodyText.find('>', begin);
+            if (end != std::string::npos)
+                resultClass =
+                    method.bodyText.substr(begin, end - begin);
+        }
+    }
+    if (resultClass.empty() || !ctx.classes.count(resultClass))
+        fail(pos, "@嵌入式代码 network paired block " + qualified +
+                      " result class '" + resultClass +
+                      "' is not in this program; not inlined");
+    EmbCaptureScan scan;
+    embScanStmts(ctx, segments[0].stmts, scan);
+    for (const auto& capture : scan.captures) {
+        if (scan.assigned.count(capture.first))
+            fail(pos, "@嵌入式代码 network callback assigns to "
+                      "captured local '" +
+                          capture.first +
+                          "'; Runnable captures are by value");
+        if (ctx.frame.arrayLocals.count(capture.first))
+            fail(pos, "@嵌入式代码 network callback captures "
+                      "fixed array local '" +
+                          capture.first +
+                          "', which has no by-value pack form");
+    }
+    ensureCapturePack(ctx, pos);
+    ensureEmbeddedExternals(ctx, pos);
+    const std::string resultLocal = "__aster_cn_http_result";
+    // Pack layout: user captures, result, url, cookie, charset.
+    const size_t resultIndex = scan.captures.size();
+    const size_t packSize = resultIndex + 4;
+    auto unpackCaptures = [&](Function& fn,
+                              const std::string& packName) {
+        for (size_t i = 0; i < scan.captures.size(); ++i) {
+            const std::string typeName =
+                scan.captures[i].second.empty()
+                    ? "对象"
+                    : scan.captures[i].second;
+            E bits = mkCallArgs(
+                "__aster_cn_t_capture_get",
+                {mkVar(packName, pos),
+                 mkNum(static_cast<uint64_t>(i), pos)},
+                pos);
+            fn.body.push_back(mkLetStmt(
+                scan.captures[i].first,
+                resolveTy(ctx, typeName, pos),
+                embFromBits(ctx, std::move(bits), typeName, pos),
+                pos));
+        }
+        E bits = mkCallArgs(
+            "__aster_cn_t_capture_get",
+            {mkVar(packName, pos),
+             mkNum(static_cast<uint64_t>(resultIndex), pos)},
+            pos);
+        fn.body.push_back(mkLetStmt(
+            resultLocal, resolveTy(ctx, resultClass, pos),
+            embFromBits(ctx, std::move(bits), resultClass, pos),
+            pos));
+    };
+    auto makeSynthetic = [&](const std::string& symbol,
+                             const std::string& sourceName) {
+        Function fn;
+        fn.name = symbol;
+        fn.sourceName = sourceName;
+        fn.line = pos.line;
+        fn.col = pos.column;
+        fn.sourceFile = ctx.program ? ctx.program->sourceFile : "";
+        fn.retType = Ty::Void;
+        auto owner = ctx.classes.find(ctx.frame.className);
+        Ty receiver = (owner != ctx.classes.end() &&
+                       owner->second.sid >= 0)
+                          ? Ty::ptrTo(owner->second.sid)
+                          : Ty::Ptr;
+        addParam(fn, "__aster_cn_this", receiver);
+        addParam(fn, "__aster_cn_pack", Ty::Ptr);
+        return fn;
+    };
+    // Callback function: user statements on the main thread.
+    std::string callbackSymbol = "__aster_cn_t_net_cb_" +
+                                 std::to_string(ctx.nextSynthetic++);
+    {
+        Function fn = makeSynthetic(callbackSymbol,
+                                    ctx.frame.methodName + " 网络回调");
+        TLoweringContext::Frame saved = ctx.frame;
+        ctx.frame = TLoweringContext::Frame{};
+        ctx.frame.className = saved.className;
+        ctx.frame.methodName = saved.methodName;
+        ctx.frame.returnTypeName = "";
+        ctx.frame.isStatic = saved.isStatic && !scan.usesSelf;
+        ctx.frame.sourceFile = saved.sourceFile;
+        ctx.frame.eventReceiverName = "__aster_cn_this";
+        ctx.frame.eventReceiverType = saved.className;
+        ctx.frame.locals["__aster_cn_this"] = saved.className;
+        for (const auto& capture : scan.captures)
+            ctx.frame.locals[capture.first] =
+                capture.second.empty() ? "对象" : capture.second;
+        ctx.frame.locals[resultLocal] = resultClass;
+        ctx.frame.httpResultLocal = resultLocal;
+        ctx.frame.httpResultType = resultClass;
+        unpackCaptures(fn, "__aster_cn_pack");
+        auto body = lowerStmts(ctx, segments[0].stmts);
+        for (auto& stmt : body) fn.body.push_back(std::move(stmt));
+        fn.body.push_back(mkStmt(Stmt::Return, pos));
+        ctx.frame = saved;
+        ctx.functionNames.insert(callbackSymbol);
+        ctx.result.functions.push_back(std::move(fn));
+    }
+    // Synthetic fill leaf (close fragment logic) placeholder.
+    std::string leafSymbol =
+        "__aster_cn_t_code_" + std::to_string(ctx.nextCode++);
+    {
+        std::string javaText =
+            "try {\n"
+            "#httpGetResult.bytes = #cls<" +
+            method.owner +
+            ">.httpRequest(#httpGetResult, #httpGetUrl, "
+            "#httpGetCookie, #httpGetCharset, #httpGetMethod);\n"
+            "#httpGetResult.text = new String(#httpGetResult.bytes, "
+            "#httpGetCharset);\n"
+            "} catch (Exception e) {\n"
+            "#httpGetResult.resCode = -1;\n"
+            "#httpGetResult.text = e.toString();\n"
+            "}";
+        ctx.binding("binding:code", method.owner, method.name,
+                    javaText, pos);
+        ++ctx.result.codeBlockCount;
+        ctx.result.codeLeaves.push_back(
+            {leafSymbol, method.owner, method.name, "code-block",
+             pos.line,
+             {{"httpGetResult", resultClass, false},
+              {"httpGetUrl", "文本", false},
+              {"httpGetCookie", "文本", false},
+              {"httpGetCharset", "文本", false},
+              {"httpGetMethod", "文本", false}},
+             false, javaText});
+        ensureExternal(ctx, leafSymbol, {}, Ty::Void, "code");
+    }
+    // Worker function: fill, then post the callback.
+    std::string workerSymbol = "__aster_cn_t_net_worker_" +
+                               std::to_string(ctx.nextSynthetic++);
+    {
+        Function fn = makeSynthetic(workerSymbol,
+                                    ctx.frame.methodName + " 网络请求");
+        TLoweringContext::Frame saved = ctx.frame;
+        ctx.frame = TLoweringContext::Frame{};
+        ctx.frame.className = saved.className;
+        ctx.frame.methodName = saved.methodName;
+        ctx.frame.returnTypeName = "";
+        ctx.frame.isStatic = saved.isStatic && !scan.usesSelf;
+        ctx.frame.sourceFile = saved.sourceFile;
+        ctx.frame.locals["__aster_cn_this"] = saved.className;
+        for (const auto& capture : scan.captures)
+            ctx.frame.locals[capture.first] =
+                capture.second.empty() ? "对象" : capture.second;
+        ctx.frame.locals[resultLocal] = resultClass;
+        ctx.frame.locals["httpGetResult"] = resultClass;
+        ctx.frame.locals["httpGetUrl"] = "文本";
+        ctx.frame.locals["httpGetCookie"] = "文本";
+        ctx.frame.locals["httpGetCharset"] = "文本";
+        ctx.frame.locals["httpGetMethod"] = "文本";
+        unpackCaptures(fn, "__aster_cn_pack");
+        fn.body.push_back(mkLetStmt(
+            "httpGetResult", resolveTy(ctx, resultClass, pos),
+            mkVar(resultLocal, pos), pos));
+        const char* argNames[3] = {"httpGetUrl", "httpGetCookie",
+                                   "httpGetCharset"};
+        for (size_t i = 0; i < 3; ++i) {
+            E bits = mkCallArgs(
+                "__aster_cn_t_capture_get",
+                {mkVar("__aster_cn_pack", pos),
+                 mkNum(static_cast<uint64_t>(resultIndex + 1 + i),
+                       pos)},
+                pos);
+            fn.body.push_back(mkLetStmt(
+                argNames[i], Ty::string(),
+                embFromBits(ctx, std::move(bits), "文本", pos),
+                pos));
+        }
+        {
+            E methodText = mkExpr(Expr::String, pos);
+            methodText->name = internString(ctx, httpMethod);
+            methodText->isStringValue = true;
+            fn.body.push_back(mkLetStmt("httpGetMethod",
+                                        Ty::string(),
+                                        std::move(methodText), pos));
+        }
+        fn.body.push_back(
+            mkExprStmt(mkCall(leafSymbol, pos), pos));
+        E submit = mkCallArgs(
+            "__aster_cn_t_submit",
+            {mkNum(2, pos),
+             mkCast(mkVar(callbackSymbol, pos), Ty::Ptr, pos),
+             mkCast(mkVar("__aster_cn_this", pos), Ty::Ptr, pos),
+             mkVar("__aster_cn_pack", pos),
+             mkCast(mkNum(0, pos), Ty::Ptr, pos)},
+            pos);
+        fn.body.push_back(mkExprStmt(std::move(submit), pos));
+        fn.body.push_back(mkStmt(Stmt::Return, pos));
+        ctx.frame = saved;
+        ctx.functionNames.insert(workerSymbol);
+        ctx.result.functions.push_back(std::move(fn));
+    }
+    // Call site: create result, pack, submit worker (kind 0).
+    std::vector<Stmt> out;
+    std::string resultName = embTemp(ctx, "net_result");
+    {
+        TExprPtr create = std::make_shared<TExpr>();
+        create->kind = TExprKind::Create;
+        create->pos = pos;
+        create->type.name = resultClass;
+        create->type.pos = pos;
+        out.push_back(mkLetStmt(
+            resultName, resolveTy(ctx, resultClass, pos),
+            lowerExpr(ctx, create, resultClass), pos));
+    }
+    std::string pack = embTemp(ctx, "net_pack");
+    out.push_back(mkLetStmt(
+        pack, Ty::Ptr,
+        mkCallArgs("__aster_cn_t_capture_pack",
+                   {mkNum(static_cast<uint64_t>(packSize), pos)},
+                   pos),
+        pos));
+    auto packSet = [&](size_t index, E value,
+                       const std::string& typeName) {
+        out.push_back(mkExprStmt(
+            mkCallArgs("__aster_cn_t_capture_set",
+                       {mkVar(pack, pos),
+                        mkNum(static_cast<uint64_t>(index), pos),
+                        embToBits(ctx, std::move(value), typeName,
+                                  pos)},
+                       pos),
+            pos));
+    };
+    for (size_t i = 0; i < scan.captures.size(); ++i)
+        packSet(i, mkVar(scan.captures[i].first, pos),
+                scan.captures[i].second.empty()
+                    ? "对象"
+                    : scan.captures[i].second);
+    packSet(resultIndex, mkVar(resultName, pos), resultClass);
+    // Open arguments: 网址 required, Cookie defaults 空,
+    // 编码 defaults "UTF-8" (library signature defaults).
+    for (size_t i = 0; i < 3; ++i) {
+        E value;
+        if (i < openExpr->args.size() && !openExpr->args[i].isHole &&
+            openExpr->args[i].expr) {
+            value = lowerExpr(ctx, openExpr->args[i].expr, "文本");
+        } else if (i == 1) {
+            value = mkCast(mkNum(0, pos), Ty::string(), pos);
+        } else if (i == 2) {
+            value = mkExpr(Expr::String, pos);
+            value->name = internString(ctx, "UTF-8");
+            value->isStringValue = true;
+        } else {
+            fail(pos, "@嵌入式代码 network paired block " +
+                          qualified +
+                          " requires a 网址 argument");
+        }
+        packSet(resultIndex + 1 + i, std::move(value), "文本");
+    }
+    E selfValue = ctx.frame.isStatic
+                      ? mkCast(mkNum(0, pos), Ty::Ptr, pos)
+                      : mkCast(mkVar(selfVarName(ctx), pos),
+                               Ty::Ptr, pos);
+    E submit = mkCallArgs(
+        "__aster_cn_t_submit",
+        {mkNum(0, pos),
+         mkCast(mkVar(workerSymbol, pos), Ty::Ptr, pos),
+         std::move(selfValue), mkVar(pack, pos),
+         mkCast(mkNum(0, pos), Ty::Ptr, pos)},
+        pos);
+    out.push_back(mkExprStmt(std::move(submit), pos));
+    ++ctx.result.embeddedNetworkInline;
+    return out;
+}
+
 // Variable-reference statement: the first argument is the
 // caller's variable the Java fragment writes.
 std::vector<Stmt> lowerVariableStatement(TLoweringContext& ctx,
@@ -5900,12 +6243,9 @@ bool tryLowerEmbeddedSequence(TLoweringContext& ctx,
             lowered = lowerSyncSequence(ctx, e, call,
                                         std::move(segments), pos);
         else if (kind == EmbKind::SubmitOpenNetwork)
-            fail(pos, "@嵌入式代码 network paired block " +
-                          method.owner + "." + method.name +
-                          " splices httpRequest state between "
-                          "the open and close fragments; that "
-                          "form is not yet inlined (registered "
-                          "deviation, P7e)");
+            lowered = lowerNetworkSequence(ctx, e, call,
+                                           std::move(segments),
+                                           pos);
         else
             lowered = lowerSubmitSequence(ctx, e, call,
                                           std::move(segments),
@@ -6432,6 +6772,8 @@ struct AsyncTransform {
                        Ty::Void, "td_task_fail");
         ensureExternal(ctx, "td_task_state", {Ty::Ptr}, Ty::I32,
                        "td_task_state");
+        ensureExternal(ctx, "td_task_resume", {Ty::Ptr}, Ty::Void,
+                       "td_task_resume");
         ensureExternal(ctx, "td_rt_await_suspend",
                        {Ty::Ptr, Ty::Ptr, Ty::I32}, Ty::I32,
                        "td_rt_await_suspend");
@@ -6513,6 +6855,263 @@ struct AsyncTransform {
         return nullptr;
     }
 
+    // P7f 等待 <同步调用> (S4-AT-37): wrap the synchronous call
+    // as a dedicated-thread task. Receiver/arguments are
+    // captured by value on the calling thread (capture pack,
+    // like the P7e Runnable submit); the wrapper entry runs the
+    // call on its worker thread, stores the result bits in the
+    // frame +48 slot and completes, or fails the task with
+    // code -15 when a Java exception is pending after the call
+    // (the leaf-glue throw convention; the exception object is
+    // taken and dropped, message slot stays null). The waiter
+    // then suspends/resumes through the ordinary R6 path, so
+    // resumption lands on the calling thread's home (UI queue
+    // for a UI caller) — never on the worker. Frame layout is
+    // the D-58 prefix plus pack at +56 and self at +64.
+    // Returns the wrapper entry symbol; appends the call-site
+    // prelude (pack + frame + task creation + schedule) to
+    // `prelude` and yields the awaited-task temp name.
+    std::string wrapSyncCall(const TExprPtr& operand,
+                             const std::string& valueType,
+                             std::vector<Stmt>& prelude,
+                             const TNodePos& pos) {
+        if (operand->kind != TExprKind::Call)
+            fail(pos, "等待 operand is neither a 任务<T> nor a "
+                      "synchronous call (TD-F-518)");
+        if (exprContainsAwait(operand))
+            fail(pos, "等待 nested inside the awaited synchronous "
+                      "call is not supported (TD-F-518)");
+        if (EmbeddedCall embedded = identifyEmbeddedCall(ctx, operand);
+            embedded.method)
+            fail(pos, "等待 of @嵌入式代码 " + embedded.method->owner +
+                          "." + embedded.method->name +
+                          " is not supported; it inlines at the "
+                          "call site and has no worker-call form");
+        EmbCaptureScan scan;
+        embScanExpr(ctx, operand, scan);
+        for (const auto& capture : scan.captures) {
+            if (scan.assigned.count(capture.first))
+                fail(pos, "等待 synchronous call assigns to "
+                          "captured local '" +
+                              capture.first +
+                              "'; captures are by value");
+            if (ctx.frame.arrayLocals.count(capture.first))
+                fail(pos, "等待 synchronous call captures fixed "
+                          "array local '" +
+                              capture.first +
+                              "', which has no by-value pack form");
+        }
+        const bool hasResult =
+            !valueType.empty() && valueType != "空";
+        if (hasResult &&
+            resolveTy(ctx, valueType, pos).k == Ty::Struct)
+            fail(pos, "等待 synchronous call returning struct type '" +
+                          valueType +
+                          "' has no task result-bits form");
+        ensureCapturePack(ctx, pos);
+        ensureExcPrimitives(ctx, pos);
+        std::string symbol = "__aster_cn_t_await_fn_" +
+                             std::to_string(ctx.nextSynthetic++);
+        // Wrapper entry function.
+        Function fn;
+        fn.name = symbol;
+        fn.sourceName = method.name + " 等待同步调用";
+        fn.line = pos.line;
+        fn.col = pos.column;
+        fn.sourceFile = ctx.program ? ctx.program->sourceFile : "";
+        fn.retType = Ty::Void;
+        addParam(fn, "__aster_cn_frame", Ty::Ptr);
+        {
+            TLoweringContext::Frame saved = ctx.frame;
+            ctx.frame = TLoweringContext::Frame{};
+            ctx.frame.className = cls.name;
+            ctx.frame.methodName = method.name;
+            ctx.frame.returnTypeName = "";
+            ctx.frame.isStatic = method.isStatic && !scan.usesSelf;
+            ctx.frame.sourceFile = saved.sourceFile;
+            ctx.frame.locals["__aster_cn_this"] = cls.name;
+            for (const auto& capture : scan.captures)
+                ctx.frame.locals[capture.first] =
+                    capture.second.empty() ? "对象" : capture.second;
+            auto loadPtrAt = [&](int64_t offset) {
+                E load = mkCall("load_ptr", pos);
+                load->args.push_back(frameAt(offset, pos));
+                return load;
+            };
+            Ty receiverTy = Ty::Ptr;
+            if (auto owner = ctx.classes.find(cls.name);
+                owner != ctx.classes.end() && owner->second.sid >= 0)
+                receiverTy = Ty::ptrTo(owner->second.sid);
+            fn.body.push_back(mkLetStmt(
+                "__aster_cn_this", receiverTy,
+                mkCast(loadPtrAt(64), receiverTy, pos), pos));
+            fn.body.push_back(mkLetStmt("__aster_cn_pack", Ty::Ptr,
+                                        loadPtrAt(56), pos));
+            fn.body.push_back(mkLetStmt("__aster_cn_task", Ty::Ptr,
+                                        loadPtrAt(16), pos));
+            for (size_t i = 0; i < scan.captures.size(); ++i) {
+                const std::string typeName =
+                    scan.captures[i].second.empty()
+                        ? "对象"
+                        : scan.captures[i].second;
+                E bits = mkCallArgs(
+                    "__aster_cn_t_capture_get",
+                    {mkVar("__aster_cn_pack", pos),
+                     mkNum(static_cast<uint64_t>(i), pos)},
+                    pos);
+                fn.body.push_back(mkLetStmt(
+                    scan.captures[i].first,
+                    resolveTy(ctx, typeName, pos),
+                    embFromBits(ctx, std::move(bits), typeName, pos),
+                    pos));
+            }
+            // Save and clear the (global) pending-exception slot
+            // so only this call's exception fails the task; the
+            // saved state is restored before completion/failure
+            // is published to the waiter.
+            fn.body.push_back(mkLetStmt(
+                "__aster_cn_await_exc_pending", Ty::I32,
+                mkCall("__aster_cn_t_exc_is_pending", pos), pos));
+            fn.body.push_back(mkLetStmt(
+                "__aster_cn_await_exc_object", Ty::Ptr,
+                mkCall("__aster_cn_t_exc_object_peek", pos), pos));
+            fn.body.push_back(mkExprStmt(
+                mkCall("__aster_cn_t_exc_clear", pos), pos));
+            if (hasResult) {
+                fn.body.push_back(mkLetStmt(
+                    "__aster_cn_await_result",
+                    resolveTy(ctx, valueType, pos),
+                    lowerExpr(ctx, operand, valueType), pos));
+            } else {
+                fn.body.push_back(mkExprStmt(
+                    lowerExpr(ctx, operand, valueType), pos));
+            }
+            auto restoreExc = [&] {
+                return mkExprStmt(
+                    mkCallArgs("__aster_cn_t_exc_restore",
+                               {mkVar("__aster_cn_await_exc_pending",
+                                      pos),
+                                mkVar("__aster_cn_await_exc_object",
+                                      pos)},
+                               pos),
+                    pos);
+            };
+            {
+                std::vector<Stmt> failBody;
+                failBody.push_back(mkExprStmt(
+                    mkCall("__aster_cn_t_exc_take", pos), pos));
+                failBody.push_back(restoreExc());
+                E failCall = mkCall("td_task_fail", pos);
+                failCall->args.push_back(
+                    mkVar("__aster_cn_task", pos));
+                E code = mkExpr(Expr::Neg, pos);
+                code->a = mkNum(15, pos);
+                failCall->args.push_back(std::move(code));
+                failCall->args.push_back(
+                    mkCast(mkNum(0, pos), Ty::Ptr, pos));
+                failBody.push_back(
+                    mkExprStmt(std::move(failCall), pos));
+                failBody.push_back(mkStmt(Stmt::Return, pos));
+                fn.body.push_back(mkIfStmt(
+                    mkBinary(Expr::Ne,
+                             mkCall("__aster_cn_t_exc_is_pending",
+                                    pos),
+                             mkNum(0, pos), pos),
+                    std::move(failBody), {}, pos));
+            }
+            if (hasResult)
+                fn.body.push_back(storeSlot(
+                    48,
+                    toBits(mkVar("__aster_cn_await_result", pos),
+                           valueType, pos),
+                    pos));
+            fn.body.push_back(restoreExc());
+            E complete = mkCall("td_task_complete", pos);
+            complete->args.push_back(mkVar("__aster_cn_task", pos));
+            fn.body.push_back(mkExprStmt(std::move(complete), pos));
+            fn.body.push_back(mkStmt(Stmt::Return, pos));
+            ctx.frame = saved;
+        }
+        ctx.functionNames.insert(symbol);
+        ctx.result.functions.push_back(std::move(fn));
+        ++ctx.result.awaitSyncCalls;
+        // Call-site prelude on the calling thread: pack the
+        // captures, allocate the wrapper frame, create the
+        // dedicated task and schedule it on its worker thread
+        // before the waiter registers (a fast completion is
+        // then collected inline by td_rt_await_suspend).
+        std::string pack = "__aster_cn_await_pack_" +
+                           std::to_string(nextAwaitTemp);
+        std::string frame = "__aster_cn_await_frame_" +
+                            std::to_string(nextAwaitTemp);
+        prelude.push_back(mkLetStmt(
+            pack, Ty::Ptr,
+            mkCallArgs("__aster_cn_t_capture_pack",
+                       {mkNum(static_cast<uint64_t>(
+                                  scan.captures.size()),
+                              pos)},
+                       pos),
+            pos));
+        for (size_t i = 0; i < scan.captures.size(); ++i) {
+            const std::string typeName =
+                scan.captures[i].second.empty()
+                    ? "对象"
+                    : scan.captures[i].second;
+            prelude.push_back(mkExprStmt(
+                mkCallArgs("__aster_cn_t_capture_set",
+                           {mkVar(pack, pos),
+                            mkNum(static_cast<uint64_t>(i), pos),
+                            embToBits(ctx,
+                                      mkVar(scan.captures[i].first,
+                                            pos),
+                                      typeName, pos)},
+                           pos),
+                pos));
+        }
+        E alloc = mkCall("td_alloc", pos);
+        alloc->args.push_back(mkNum(72, pos));
+        prelude.push_back(
+            mkLetStmt(frame, Ty::Ptr, std::move(alloc), pos));
+        E memsetCall = mkCall("memset", pos);
+        memsetCall->args.push_back(mkVar(frame, pos));
+        memsetCall->args.push_back(mkNum(0, pos));
+        memsetCall->args.push_back(mkNum(72, pos));
+        prelude.push_back(
+            mkExprStmt(std::move(memsetCall), pos));
+        auto storeAt = [&](int64_t offset, E value) {
+            Stmt stmt = mkStmt(Stmt::Expr, pos);
+            E call = mkCall("store_i64", pos);
+            E add = mkExpr(Expr::Add, pos);
+            add->a = mkVar(frame, pos);
+            add->b = mkNum(static_cast<uint64_t>(offset), pos);
+            call->args.push_back(std::move(add));
+            call->args.push_back(std::move(value));
+            stmt.expr = std::move(call);
+            return stmt;
+        };
+        prelude.push_back(storeAt(
+            56, mkCast(mkVar(pack, pos), Ty::I64, pos)));
+        E selfValue = method.isStatic
+                          ? mkCast(mkNum(0, pos), Ty::Ptr, pos)
+                          : mkCast(mkVar(selfVarName(ctx), pos),
+                                   Ty::Ptr, pos);
+        prelude.push_back(
+            storeAt(64, mkCast(std::move(selfValue), Ty::I64, pos)));
+        std::string temp =
+            "__aster_cn_awaited_" + std::to_string(nextAwaitTemp++);
+        E newCall = mkCall("td_task_new_dedicated", pos);
+        newCall->args.push_back(mkVar(frame, pos));
+        newCall->args.push_back(
+            mkCast(mkVar(symbol, pos), Ty::Ptr, pos));
+        prelude.push_back(
+            mkLetStmt(temp, Ty::Ptr, std::move(newCall), pos));
+        E resumeCall = mkCall("td_task_resume", pos);
+        resumeCall->args.push_back(mkVar(temp, pos));
+        prelude.push_back(
+            mkExprStmt(std::move(resumeCall), pos));
+        return temp;
+    }
+
     // 等待 segment pair. targetName "" discards the result.
     int compileAwait(const TExprPtr& awaitExpr,
                      const std::string& targetName,
@@ -6522,23 +7121,28 @@ struct AsyncTransform {
         if (!operand)
             fail(pos, "等待 without an operand (S-11)");
         std::string operandType = typeOfExpr(ctx, operand);
-        if (baseTypeName(operandType) != "任务")
-            fail(pos, "等待 operand is not a 任务<T> (got '" +
-                          operandType + "') (TD-F-518)");
+        const bool isTask = baseTypeName(operandType) == "任务";
         std::string valueType = typeOfExpr(ctx, awaitExpr);
+        if (!isTask && valueType.empty()) valueType = "对象";
         int resume = newSegment();
         int seg = newSegment();
-        std::string temp =
-            "__aster_cn_awaited_" + std::to_string(nextAwaitTemp++);
-        ctx.frame.locals[temp] = operandType;
         std::vector<Stmt> body;
-        Stmt let = mkStmt(Stmt::Let, pos);
-        let.name = temp;
-        let.ty = Ty::Ptr;
-        let.isPtr = true;
-        let.expr = mkCast(lowerExpr(ctx, operand, operandType), Ty::Ptr,
-                          pos);
-        body.push_back(std::move(let));
+        std::string temp;
+        if (isTask) {
+            temp = "__aster_cn_awaited_" +
+                   std::to_string(nextAwaitTemp++);
+            ctx.frame.locals[temp] = operandType;
+            Stmt let = mkStmt(Stmt::Let, pos);
+            let.name = temp;
+            let.ty = Ty::Ptr;
+            let.isPtr = true;
+            let.expr = mkCast(lowerExpr(ctx, operand, operandType),
+                              Ty::Ptr, pos);
+            body.push_back(std::move(let));
+        } else {
+            temp = wrapSyncCall(operand, valueType, body, pos);
+            ctx.frame.locals[temp] = "任务<" + valueType + ">";
+        }
         body.push_back(storeSlot(
             56, mkCast(mkVar(temp, pos), Ty::I64, pos), pos));
         Stmt ifStmt = mkStmt(Stmt::If, pos);
@@ -8448,6 +9052,82 @@ void ensureStrConcat(TLoweringContext& ctx, const TNodePos& pos) {
     fn.body.push_back(std::move(term));
     fn.body.push_back(
         returnStmt(mkVar("__aster_cn_t_out", pos), pos));
+    ctx.functionNames.insert(fn.name);
+    ctx.result.functions.push_back(std::move(fn));
+}
+
+// P7f: __aster_cn_str_order true definition (was a bilingual
+// runtime external with no definition in the APK link; the
+// await demo's 文本 == surfaced it). Byte-wise strcmp over
+// NUL-terminated UTF-8, null operand = empty (same convention
+// as concat/length above).
+void ensureStrOrder(TLoweringContext& ctx, const TNodePos& pos) {
+    if (ctx.orderDeclared) return;
+    ctx.orderDeclared = true;
+    Ty bytePtr = tyPtrToElem(Ty::U8);
+    Function fn;
+    fn.name = "__aster_cn_str_order";
+    fn.sourceName = "==";
+    fn.retType = Ty::I32;
+    addParam(fn, "__aster_cn_t_left", bytePtr);
+    addParam(fn, "__aster_cn_t_right", bytePtr);
+    for (const char* side : {"left", "right"}) {
+        std::string name = std::string("__aster_cn_t_") + side;
+        Stmt fix = mkStmt(Stmt::If, pos);
+        fix.expr = cmpExpr(Expr::Eq, mkVar(name, pos),
+                           mkNum(0, pos), pos);
+        Stmt assign = mkStmt(Stmt::Assign, pos);
+        assign.name = name;
+        E empty = mkExpr(Expr::String, pos);
+        empty->name = internString(ctx, "");
+        empty->isStringValue = true;
+        assign.expr = mkCast(std::move(empty), bytePtr, pos);
+        fix.thenBody.push_back(std::move(assign));
+        fn.body.push_back(std::move(fix));
+    }
+    Stmt letI = mkStmt(Stmt::Let, pos);
+    letI.name = "__aster_cn_t_i";
+    letI.ty = Ty::I32;
+    letI.expr = mkNum(0, pos);
+    fn.body.push_back(std::move(letI));
+    Stmt loop = mkStmt(Stmt::While, pos);
+    loop.expr = mkNum(1, pos);
+    for (const char* side : {"left", "right"}) {
+        std::string src = std::string("__aster_cn_t_") + side;
+        Stmt let = mkStmt(Stmt::Let, pos);
+        let.name = src + "_byte";
+        let.ty = Ty::I32;
+        E read = mkExpr(Expr::Index, pos);
+        read->a = mkVar(src, pos);
+        read->b = mkVar("__aster_cn_t_i", pos);
+        let.expr = mkCast(std::move(read), Ty::I32, pos);
+        loop.thenBody.push_back(std::move(let));
+    }
+    {
+        Stmt diff = mkStmt(Stmt::If, pos);
+        diff.expr = cmpExpr(Expr::Ne,
+                            mkVar("__aster_cn_t_left_byte", pos),
+                            mkVar("__aster_cn_t_right_byte", pos),
+                            pos);
+        E sub = mkExpr(Expr::Sub, pos);
+        sub->a = mkVar("__aster_cn_t_left_byte", pos);
+        sub->b = mkVar("__aster_cn_t_right_byte", pos);
+        diff.thenBody.push_back(returnStmt(std::move(sub), pos));
+        loop.thenBody.push_back(std::move(diff));
+    }
+    loop.thenBody.push_back(ifReturn(
+        cmpExpr(Expr::Eq, mkVar("__aster_cn_t_left_byte", pos),
+                mkNum(0, pos), pos),
+        mkNum(0, pos), pos));
+    Stmt step = mkStmt(Stmt::Assign, pos);
+    step.name = "__aster_cn_t_i";
+    E add = mkExpr(Expr::Add, pos);
+    add->a = mkVar("__aster_cn_t_i", pos);
+    add->b = mkNum(1, pos);
+    step.expr = std::move(add);
+    loop.thenBody.push_back(std::move(step));
+    fn.body.push_back(std::move(loop));
+    fn.body.push_back(returnStmt(mkNum(0, pos), pos));
     ctx.functionNames.insert(fn.name);
     ctx.result.functions.push_back(std::move(fn));
 }

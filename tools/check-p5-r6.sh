@@ -120,17 +120,15 @@ cat >"$WORK/reject/nested.t" <<'T'
     结束 方法
 结束 类
 T
+# P7f: 等待 <同步调用> is now the await-sync wrapper (legal);
+# a non-call, non-task operand stays rejected.
 cat >"$WORK/reject/sync.t" <<'T'
 包名 示例.拒绝
 @全局类
 类 拒绝
-    @静态
-    方法 同步(): 整数
-        返回 1
-    结束 方法
     @异步方法
     方法 流程(): 整数
-        变量 值: 整数 = 等待 同步()
+        变量 值: 整数 = 等待 41
         返回 值
     结束 方法
 结束 类

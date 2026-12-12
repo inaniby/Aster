@@ -10374,6 +10374,13 @@ struct P7DegradeSummary {
     int nestAccessors = 0;  // distinct accessors requested
     int syntheticDegraded = 0;
     int syntheticTotal = 0;
+    // P7f @前缀代码/@后缀代码 mechanical consumption:
+    // sites fully mapped to peer modifiers/superclass/
+    // interfaces vs total annotation sites, plus the
+    // unresolved relation names (never silently dropped).
+    int prefixSuffixConsumed = 0;
+    int prefixSuffixTotal = 0;
+    std::vector<std::string> prefixSuffixUnresolved;
 };
 static P7DegradeSummary p7DegradeSummary(
         const aster::TProgram& program,
@@ -10435,10 +10442,18 @@ static int runLowerT(int argc,char**argv){
                  <<" code-synthetic-degraded="
                  <<degrade.syntheticDegraded<<"/"
                  <<degrade.syntheticTotal
-                 <<" embedded-inline="<<result.embeddedInline.size();
+                 <<" embedded-inline="<<result.embeddedInline.size()
+                 <<" await-sync="<<result.awaitSyncCalls
+                 <<" embedded-network-inline="
+                 <<result.embeddedNetworkInline
+                 <<" prefix-suffix-consumed="
+                 <<degrade.prefixSuffixConsumed<<"/"
+                 <<degrade.prefixSuffixTotal;
         for(const auto& fc:result.embeddedForms)
             std::cout<<" embedded-form-"<<fc.first<<"="<<fc.second;
         std::cout<<"\n";
+        for(const auto& unresolved:degrade.prefixSuffixUnresolved)
+            std::cout<<"prefix-suffix-unresolved "<<unresolved<<"\n";
         if(degrade.available){
             std::cout<<"code-leaf-categories";
             for(const auto& kv:degrade.categories)
@@ -10951,11 +10966,15 @@ static std::string p7AnnValue(const std::vector<aster::TAnnotation>& anns,
     return "";
 }
 // Parse @后缀代码 extends/implements lists into binary names.
+// Unresolvable names are reported through `unresolved` when
+// given (P7f: never silently dropped; peer derivation fails
+// closed on them, the summary counts them).
 static void p7SuffixRelations(
         const aster::TClassDecl& decl,
         const std::vector<std::string>& imports,
         const aster::binding::BindingTable& table,
-        std::string& superBinary, std::vector<std::string>& interfaces) {
+        std::string& superBinary, std::vector<std::string>& interfaces,
+        std::vector<std::string>* unresolved = nullptr) {
     for (const auto& ann : decl.annotations) {
         if (ann.name != "后缀代码") continue;
         std::string text = p7AnnText(ann);
@@ -10985,6 +11004,10 @@ static void p7SuffixRelations(
                     if (!binary.empty()) {
                         if (isExtends) superBinary = binary;
                         else interfaces.push_back(binary);
+                    } else if (unresolved) {
+                        unresolved->push_back(
+                            decl.name + " " + keyword + " " + part +
+                            (err.empty() ? "" : " (" + err + ")"));
                     }
                 }
                 if (comma == std::string::npos) break;
@@ -12537,6 +12560,47 @@ static P7DegradeSummary p7DegradeSummary(
     summary.lambdaClasses = degraded.lambdaClasses;
     summary.syntheticDegraded = degraded.syntheticDegraded;
     summary.syntheticTotal = degraded.syntheticTotal;
+    // P7f @前缀代码/@后缀代码 consumption audit over every
+    // class in the program: a site counts as consumed only
+    // when it maps mechanically (abstract/final modifier, or
+    // extends/implements names that all resolve); anything
+    // else is listed unresolved, never silently dropped.
+    for (const auto& cls : program.classes) {
+        std::vector<std::string> imports =
+            p7ImportsOf(cls.annotations);
+        for (const auto& ann : cls.annotations) {
+            if (ann.name == "前缀代码") {
+                summary.prefixSuffixTotal++;
+                std::string text = p7AnnText(ann);
+                if (text.find("abstract") != std::string::npos ||
+                    text.find("final") != std::string::npos)
+                    summary.prefixSuffixConsumed++;
+                else
+                    summary.prefixSuffixUnresolved.push_back(
+                        cls.name + " @前缀代码(\"" + text + "\")");
+            } else if (ann.name == "后缀代码") {
+                summary.prefixSuffixTotal++;
+                std::string superBinary;
+                std::vector<std::string> interfaces;
+                std::vector<std::string> unresolved;
+                // Resolve this one annotation in isolation.
+                aster::TClassDecl single = cls;
+                single.annotations = {ann};
+                p7SuffixRelations(single, imports, table,
+                                  superBinary, interfaces,
+                                  &unresolved);
+                if (unresolved.empty() &&
+                    (!superBinary.empty() || !interfaces.empty()))
+                    summary.prefixSuffixConsumed++;
+                else if (unresolved.empty())
+                    summary.prefixSuffixUnresolved.push_back(
+                        cls.name + " @后缀代码(\"" +
+                        p7AnnText(ann) + "\")");
+                for (const std::string& u : unresolved)
+                    summary.prefixSuffixUnresolved.push_back(u);
+            }
+        }
+    }
     summary.nestAccess = degraded.nestAccess;
     {
         std::set<std::tuple<std::string, std::string, std::string>>
@@ -12801,8 +12865,17 @@ static std::vector<P7Peer> p7DerivePeers(
         peer.superBinary = "java/lang/Object";
         if (!isProxy) {
             std::string superBinary;
+            std::vector<std::string> unresolvedRelations;
             p7SuffixRelations(decl, imports, table, superBinary,
-                              peer.spec.interfaces);
+                              peer.spec.interfaces,
+                              &unresolvedRelations);
+            // P7f: an unresolvable extends/implements name must
+            // not silently degrade to Object/no interface.
+            if (!unresolvedRelations.empty())
+                throw Error(
+                    "build-t-apk: peer " + tName +
+                    " @后缀代码 relation unresolved: " +
+                    unresolvedRelations.front());
             if (!superBinary.empty()) peer.superBinary = superBinary;
             else if (decl.hasBase && byName.count(decl.base.name)) {
                 auto bit = degrade.tClassBinary.find(decl.base.name);
@@ -12812,12 +12885,22 @@ static std::vector<P7Peer> p7DerivePeers(
             for (const auto& ann : decl.annotations) {
                 if (ann.name != "前缀代码") continue;
                 std::string prefix = p7AnnText(ann);
+                bool mapped = false;
                 if (prefix.find("abstract") != std::string::npos) {
                     peer.spec.accessFlags |= 0x0400;
                     peer.isAbstract = true;
+                    mapped = true;
                 }
-                if (prefix.find("final") != std::string::npos)
+                if (prefix.find("final") != std::string::npos) {
                     peer.spec.accessFlags |= 0x0010;
+                    mapped = true;
+                }
+                if (!mapped)
+                    throw Error(
+                        "build-t-apk: peer " + tName +
+                        " @前缀代码(\"" + prefix +
+                        "\") has no mechanical peer mapping "
+                        "(abstract/final only)");
             }
         }
         peer.spec.superBinary = peer.superBinary;
@@ -13147,6 +13230,18 @@ static std::vector<P7Peer> p7DerivePeers(
                     if (member.kind == aster::TMemberKind::Method) {
                         const auto& method = member.method;
                         if (method.isOperator) continue;
+                        // P7f: an @异步方法 starter returns a
+                        // 任务<T> task pointer, not the declared
+                        // result type; forwarding it under the
+                        // declared descriptor would lie and the
+                        // self-test would hot-run it with dummy
+                        // arguments. Not forwarded (noted).
+                        if (p7HasAnn(method.annotations, "异步方法")) {
+                            noteSkip("method " + method.name +
+                                     " (@异步方法 returns 任务<T>, "
+                                     "no peer descriptor)");
+                            continue;
+                        }
                         name = method.name;
                         isStatic = p7HasAnn(method.annotations, "静态");
                         isLeafBody =
@@ -15056,6 +15151,34 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                     return "    store_i64(" + at + ", i64(" +
                            (isSelf ? std::string("i32(self)") : expr) +
                            "));\n";
+                // P7f: a peer-typed argument crosses as its
+                // Java half (created lazily around the native
+                // half when absent, like an instance receiver);
+                // passing the native pointer as a jobject would
+                // crash the leaf. Other object descriptors are
+                // already Java references on the native side.
+                if (!isSelf && desc.size() > 2 && desc[0] == 'L') {
+                    std::string binary =
+                        desc.substr(1, desc.size() - 2);
+                    for (size_t pj = 0; pj < peers.size(); ++pj) {
+                        if (peers[pj].binaryName != binary ||
+                            peers[pj].isHolder)
+                            continue;
+                        std::string tmp = "a_obj_" +
+                            std::to_string(slot - 1);
+                        return "    let " + tmp +
+                               ": ptr = p7_ref_of_native(" + expr +
+                               ");\n"
+                               "    if (" +
+                               tmp + " == z && " + expr +
+                               " != z) { " + tmp +
+                               " = p7_create_" +
+                               std::to_string(pj) + "(env, " +
+                               expr + "); }\n"
+                               "    *(" +
+                               at + ") = " + tmp + ";\n";
+                    }
+                }
                 return "    *(" + at + ") = " + expr + ";\n";
             };
             if (glue.ownerIsProxy && glue.hasSelf) {
@@ -16115,6 +16238,18 @@ static int runBuildTApk(int argc,char**argv){
         if(fn.external&&p7IsEmbeddedExternal(fn.name)){
             // Defined by the generated bootstrap (JNI submit /
             // monitor / class-of); kept external for the link.
+            keptFunctions.push_back(std::move(fn));
+            continue;
+        }
+        if(fn.external&&useRuntime&&(fn.name.rfind("td_",0)==0||
+           fn.name=="memset"||fn.name=="memcpy"||
+           fn.name=="memmove"||fn.name=="memcmp")){
+            // P7f: R6 task-model externals (td_task_*, td_alloc,
+            // td_rt_await_suspend, ...) are defined by the .ast
+            // runtime TU spliced below, and the await wrapper's
+            // frame memset resolves from libc; kept external for
+            // the link, which still fails closed if one is
+            // missing.
             keptFunctions.push_back(std::move(fn));
             continue;
         }

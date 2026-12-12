@@ -179,22 +179,22 @@ if [ -d "$HOME/workspace/tiecode-compiler-public/stdlibs/安卓基本库" ]; the
     pass "依赖库/extra_java/extra_xml verbatim vs upstream"
 fi
 
-echo "== lowering: program 20 PASS, AN-2 3 pass-through + await 2 refuse =="
+echo "== lowering: program 20 PASS, AN-2 3 pass-through + network lowers (P7f) =="
 # P6 fifth segment: AN-2 pass-through registration; 3 of the 4
-# lower now. 工具类/安卓_网络相关.t still refuses on 等待
-# non-task operand (TD-F-518), like 安卓_图像类组件 below
-# (check-p6-an.sh; options in P6-LOG fifth segment).
+# lower now. 工具类/安卓_网络相关.t lowers since P7f
+# (await-sync wrapper; check-p7f 79/79).
 for rel in $PROGRAM20; do
     "$ASTER" lower-t "stdlib-t/$rel" >/dev/null 2>&1 \
         || fail "lowering $rel"
 done
 for rel in $AN4; do
     if [ "$rel" = "工具类/安卓_网络相关.t" ]; then
-        if "$ASTER" lower-t "stdlib-t/$rel" >"$WORK/an.out" 2>&1; then
-            fail "安卓_网络相关 unexpectedly lowers (await blocker gone?)"
-        fi
-        grep -q "TD-F-518" "$WORK/an.out" \
-            || fail "安卓_网络相关 refusal is not await TD-F-518"
+        # P7f: the await-sync wrapper landed; the file lowers
+        # (16 等待 synchronous calls wrapped, check-p7f).
+        "$ASTER" lower-t "stdlib-t/$rel" >"$WORK/an.out" 2>&1 \
+            || { cat "$WORK/an.out" >&2; fail "安卓_网络相关 lowering (P7f await-sync)"; }
+        grep -q "^PASS " "$WORK/an.out" \
+            || fail "安卓_网络相关 lowering PASS line missing"
         continue
     fi
     "$ASTER" lower-t "stdlib-t/$rel" >/dev/null 2>&1 \
@@ -202,11 +202,11 @@ for rel in $AN4; do
 done
 if "$ASTER" lower-t "stdlib-t/组件/安卓_图像类组件.t" \
         >"$WORK/await.out" 2>&1; then
-    fail "安卓_图像类组件 unexpectedly lowers (await blocker gone?)"
+    fail "安卓_图像类组件 single-file unexpectedly lowers (cross-file type now resolves?)"
 fi
 grep -q "字节集" "$WORK/await.out" \
     || fail "安卓_图像类组件 refusal changed: $(cat "$WORK/await.out")"
-pass "lowering 20 PASS + 3 AN-2 pass-through + 2 await refusals registered"
+pass "lowering 20 PASS + 3 AN-2 pass-through + network lowers (P7f) + image single-file refusal registered"
 
 PROGRAM62="stdlib-t/AndroidX/AndroidX_常用常量定义.t
 stdlib-t/AndroidX/安卓_MD主题类型.t stdlib-t/配置/安卓_清单配置常量.t
@@ -239,7 +239,7 @@ echo "== program-level lowering (62 files, one program) =="
 "$ASTER" lower-t --program --dump $PROGRAM62 > "$WORK/program.out" 2>&1 \
     || { cat "$WORK/program.out" >&2; fail "lower-t --program 62"; }
 head -1 "$WORK/program.out"
-grep -q "files=62 classes=260 structs=281 functions=6152 methods=2205 external=2430 code-placeholder-external=238 unresolved-external=71 runtime-primitive-external=0 other-external=0 globals=1094 strings=400 code-blocks=2184 events=111 layouts=0 bindings=3449 resolved-annotation-constants=34 notes=514" "$WORK/program.out" \
+grep -q "files=62 classes=260 structs=281 functions=6152 methods=2205 external=2430 code-placeholder-external=237 unresolved-external=71 runtime-primitive-external=0 other-external=0 globals=1094 strings=400 code-blocks=2184 events=111 layouts=0 bindings=3449 resolved-annotation-constants=34 notes=514" "$WORK/program.out" \
     || fail "program counts changed"
 members=$(grep -c "^binding binding:code-member" "$WORK/program.out" || true)
 echo "binding:code-member records: $members"

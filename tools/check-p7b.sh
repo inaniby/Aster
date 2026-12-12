@@ -41,7 +41,7 @@
 # OLD_P7_LEAF_ACTIVITY_APK / OLD_P7_LEAF_NATIVE_APK (optional
 # first-device leaf demo packages).
 set -eu
-# P7e: placeholder ceiling 148 (574 at P7d); leaf/block totals
+# P7e: placeholder ceiling 145 (148 at P7e, 574 at P7d; P7f member tFields fix); leaf/block totals
 # grew (1845->1997, 756->819) because synthetic mixed/event/
 # nested/operator code records now enter the inventory instead
 # of being uncounted shapes; degraded floors rose with them.
@@ -95,8 +95,8 @@ assert m, "degradation counts missing"
 placeholder, degraded, total, degraded_ext = map(int, m.groups())
 assert total == 1997, total
 assert degraded >= 1910, degraded
-assert placeholder <= 148, placeholder
-assert degraded_ext >= 2991, degraded_ext
+assert placeholder <= 145, placeholder
+assert degraded_ext >= 2994, degraded_ext
 cm = re.search(r"^code-leaf-categories (.*)$", text, re.M)
 assert cm, "categories line missing"
 cats = dict((k, int(v)) for k, v in
