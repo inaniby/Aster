@@ -144,6 +144,19 @@ struct SoDynSpec {
     // (the TLSDESC relocation binds by dynsym index).
     bool restrictGlobals=false;
     std::set<std::string> exportedGlobals;
+    // GOT relaxation (runtime-gc 2026-12-13): when set, a defined
+    // global / address-taken function that is NOT exported (hidden
+    // by the export restriction, so no other object can interpose
+    // it) gets no GOT slot and no RELATIVE relocation; its
+    // ADRP+ADD+LDR address sequence is retargeted at the symbol
+    // itself and the LDR becomes a NOP (the writer validates the
+    // exact triple shape and fails closed on any other shape).
+    // Exported definitions and imports keep their slots, so
+    // interposition semantics for the dynamic surface are
+    // unchanged. linkSharedObjects sets this exactly when an
+    // export restriction is in force; every other path keeps the
+    // historical slot-per-global layout byte for byte.
+    bool relaxGot=false;
     std::vector<std::string> importFuncs;          // undefined functions, called through .plt
     std::vector<std::string> importObjects;        // undefined objects, addressed through .got
     std::vector<std::string> funcAddrRefs;         // defined functions referenced by address (callback tables)
@@ -276,7 +289,8 @@ void linkObjects(const std::vector<std::string>& inputs,const std::string& outpu
                   // v0.23.54-dev: page size for the loadable segments (see writeElfBytes
                   // for the Android 16 KB reasoning). Default 4096 keeps bytes identical.
                   uint64_t pageSize=4096,bool gcSections=false,bool verbose=false,
-                  const std::vector<std::string>& gcKeep={});
+                  const std::vector<std::string>& gcKeep={},
+                  const std::vector<std::string>& gcWeak={});
 
 // Outcome of one gc-sections pass, for callers that must fail closed
 // when pruning was requested but skipped (build-t-apk): a skipped pass
@@ -293,6 +307,10 @@ struct GcReport {
     // build-t-apk derives its DEX peer roots from the kept
     // p7_register_<i> names, so the report must name them.
     std::set<std::string> keptNames;
+    // Weak symbols (see linkSharedObjects gcWeak) that no strong
+    // edge reached and were pruned; their address-taken sites
+    // were patched to null.
+    std::set<std::string> weakPrunedNames;
 };
 
 void linkSharedObjects(const std::vector<std::string>& inputs,const std::string& output,
@@ -310,7 +328,24 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
                        // is hidden, GOT/addressing unchanged). A name
                        // the link does not define is an error, never
                        // a silently missing export.
-                       const std::vector<std::string>* exportOnly=nullptr);
+                       const std::vector<std::string>* exportOnly=nullptr,
+                       // Weak gc symbols (runtime-gc 2026-12-13):
+                       // address-taken references (ADRP/ADD GAT
+                       // pairs, .rela.data slots) to these names do
+                       // not root them. If nothing strong (a
+                       // CALL26, a root, __aster_init) reaches one,
+                       // it is pruned and each address site is
+                       // patched to null (MOVZ X16,0 + NOPs; data
+                       // slots zeroed, reloc dropped). The caller
+                       // must prove the null is never dereferenced
+                       // or registered -- build-t-apk only weakens
+                       // carrier handlers whose DEX class/method
+                       // is absent from the package, so the
+                       // RegisterNatives probe skips them, and the
+                       // runtime refuses a null fn_ptr outright.
+                       // A site of any other shape skips the whole
+                       // pass naming the symbol (fail-closed).
+                       const std::vector<std::string>& gcWeak={});
 
 std::string baseNameOf(const std::string& p);
 

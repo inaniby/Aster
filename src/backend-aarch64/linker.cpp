@@ -1690,9 +1690,11 @@ struct GcStats {
     // "kept 0/N functions" for a .so that still holds all N.
     bool skipped=false; std::string skipReason;
     std::set<std::string> keptNames;
+    std::set<std::string> weakPrunedNames;
 };
 static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
-                                         const std::vector<std::string>& entryRoots){
+                                         const std::vector<std::string>& entryRoots,
+                                         const std::set<std::string>& weakNames={}){
     GcStats stats;
     struct Node { size_t object=0; size_t symIndex=0; std::string name; uint64_t start=0,size=0; int section=0; bool isFunc=false; bool live=false; };
     std::vector<Node> nodes;
@@ -1807,6 +1809,10 @@ static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
                 const size_t target=resolve(n.object,r.symbol);
                 if(target==SIZE_MAX)continue;
                 if(r.addend<0||(uint64_t)r.addend>nodes[target].size)valid=false;
+                // Weak edge: taking a weak symbol's address does
+                // not root it; only a direct call (or a root /
+                // init) does. See gcWeak in linker.h.
+                if(r.type!=283&&weakNames.count(nodes[target].name))continue;
                 markLive(target);
             }
         }else if(n.section==1){
@@ -1819,6 +1825,7 @@ static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
                 const size_t target=resolve(n.object,r.symbol);
                 if(target==SIZE_MAX)continue;
                 if(r.addend<0||(uint64_t)r.addend>nodes[target].size)valid=false;
+                if(weakNames.count(nodes[target].name))continue;
                 markLive(target);
             }
         }
@@ -1829,6 +1836,79 @@ static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
         if(n.isFunc){stats.functionsKept++;stats.textBytesKept+=n.size;}
         else {stats.dataKept++;if(n.section==2||n.section==5)stats.bssBytesKept+=n.size;else stats.dataBytesKept+=n.size;}
     }
+    // Weak sites: every address-taken reference from live code/data
+    // to a weak symbol that stayed dead is patched to null. All
+    // sites are validated before any byte changes; a shape this
+    // pass does not model skips the whole pass naming the symbol
+    // (objects untouched), never a guessed patch.
+    std::map<size_t,std::set<uint64_t>> weakDropRelocs; // object -> old text offsets
+    if(!weakNames.empty()){
+        struct WeakPatch { size_t object; uint64_t offset; bool hasLdr; };
+        std::vector<WeakPatch> patches;
+        std::vector<std::pair<size_t,uint64_t>> dataZero; // object, .data slot offset
+        for(const auto& n:nodes)if(!n.live&&weakNames.count(n.name))
+            stats.weakPrunedNames.insert(n.name);
+        for(size_t oi=0;oi<objects.size();++oi){
+            const ParsedObject& obj=objects[oi];
+            // Map each text reloc offset to its reloc for pair checks.
+            std::map<uint64_t,const ParsedReloc*> byOffset;
+            for(const auto& r:obj.relocs)byOffset[r.offset]=&r;
+            for(const auto& n:nodes){
+                if(n.object!=oi||!n.live)continue;
+                if(n.isFunc){
+                    for(const auto& r:obj.relocs){
+                        if(r.type==283)continue;
+                        if(r.offset<n.start||r.offset>n.start+n.size||4>n.start+n.size-r.offset)continue;
+                        const size_t target=resolve(oi,r.symbol);
+                        if(target==SIZE_MAX||nodes[target].live)continue;
+                        if(!weakNames.count(nodes[target].name))continue;
+                        if(r.type!=275)continue; // the ADD half is handled with its ADRP
+                        auto addIt=byOffset.find(r.offset+4);
+                        if(addIt==byOffset.end()||addIt->second->type!=277||addIt->second->symbol!=r.symbol){
+                            stats.skipped=true;
+                            stats.skipReason="weak symbol '"+nodes[target].name+"' address site is not an ADRP/ADD pair, nothing pruned";
+                            return stats;
+                        }
+                        auto wordAt=[&](uint64_t off)->uint32_t{
+                            if(off+4>obj.text.size())return 0;
+                            uint32_t w=0;for(int k=0;k<4;++k)w|=uint32_t(obj.text[(size_t)off+k])<<(k*8);return w;
+                        };
+                        const uint32_t adrp=wordAt(r.offset),add=wordAt(r.offset+4);
+                        if((adrp&0x9f00001fu)!=0x90000010u||(add&0xff8003ffu)!=0x91000210u){
+                            stats.skipped=true;
+                            stats.skipReason="weak symbol '"+nodes[target].name+"' address site is not ADRP X16 / ADD X16,X16, nothing pruned";
+                            return stats;
+                        }
+                        patches.push_back({oi,r.offset,wordAt(r.offset+8)==0xf9400210u});
+                        weakDropRelocs[oi].insert(r.offset);
+                        weakDropRelocs[oi].insert(r.offset+4);
+                    }
+                }else if(n.section==1){
+                    for(const auto& r:obj.dataRelocs){
+                        if(r.offset<n.start||r.offset>n.start+n.size||8>n.start+n.size-r.offset)continue;
+                        const size_t target=resolve(oi,r.symbol);
+                        if(target==SIZE_MAX||nodes[target].live)continue;
+                        if(!weakNames.count(nodes[target].name))continue;
+                        dataZero.push_back({oi,r.offset});
+                    }
+                }
+            }
+        }
+        if(!valid){stats.skipped=true;stats.skipReason="unexpected object shape, nothing pruned";return stats;}
+        for(const auto& p:patches){
+            auto& text=objects[p.object].text;
+            auto putWord=[&](uint64_t off,uint32_t w){
+                for(int k=0;k<4;++k)text[(size_t)off+k]=uint8_t(w>>(k*8));
+            };
+            putWord(p.offset,0xd2800010u);      // MOVZ X16, #0
+            putWord(p.offset+4,0xd503201fu);    // NOP (was ADD lo12)
+            if(p.hasLdr)putWord(p.offset+8,0xd503201fu); // NOP (was LDR X16,[X16])
+        }
+        for(const auto& z:dataZero){
+            auto& data=objects[z.first].data;
+            for(int k=0;k<8;++k)data[(size_t)z.second+k]=0;
+        }
+    }
     for(size_t oi=0;oi<objects.size();++oi){
         ParsedObject& obj=objects[oi];
         const auto& idxs=byObject[oi];
@@ -1837,7 +1917,7 @@ static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
             std::vector<size_t> funcs;
             for(size_t ni:idxs)if(nodes[ni].isFunc)funcs.push_back(ni);
             if(!funcs.empty()){
-                bool changed=false;
+                bool changed=!weakDropRelocs[oi].empty();
                 for(size_t ni:funcs)if(!nodes[ni].live){changed=true;break;}
                 if(changed){
                     struct Segment { uint64_t oldStart=0,oldEnd=0,newStart=0; };
@@ -1860,6 +1940,7 @@ static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
                     }
                     std::vector<ParsedReloc> relocs;
                     for(const auto& r:obj.relocs){
+                        if(weakDropRelocs[oi].count(r.offset))continue;
                         const uint64_t mapped=remap(r.offset);
                         if(mapped==UINT64_MAX)continue;
                         ParsedReloc copy=r;copy.offset=mapped;relocs.push_back(std::move(copy));
@@ -1918,9 +1999,13 @@ static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
                     if(n.section!=1)continue;
                     if(r.offset<n.start||r.offset>n.start+n.size||8>n.start+n.size-r.offset)continue;
                     if(n.live){
-                        DataReloc copy=r;
-                        copy.offset=obj.symbols[n.symIndex].value+(r.offset-n.start);
-                        kept.push_back(std::move(copy));
+                        const size_t target=resolve(oi,r.symbol);
+                        const bool weakDead=target!=SIZE_MAX&&!nodes[target].live&&weakNames.count(nodes[target].name);
+                        if(!weakDead){
+                            DataReloc copy=r;
+                            copy.offset=obj.symbols[n.symIndex].value+(r.offset-n.start);
+                            kept.push_back(std::move(copy));
+                        }
                     }
                     break;
                 }
@@ -1954,7 +2039,8 @@ static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
 // raw function symbol is a bug, and the check below catches it.
 void resolveRelocations(std::vector<uint8_t>& text,const std::vector<LinkPending>& pending,
                         const std::map<std::string,uint64_t>& symbolVaddr,const std::map<std::string,int>& symbolKind,
-                        uint64_t textVaddr,bool funcAddrDirect=false,uint64_t tlsVaddr=0){
+                        uint64_t textVaddr,bool funcAddrDirect=false,uint64_t tlsVaddr=0,
+                        const std::set<std::string>* directAddrOk=nullptr){
     for(const auto& r:pending){
         // v0.23.81-dev (audit ELF-P2-5 / S-01): the patch is an offset into
         // `text`, and every branch below reads (and, for TLS, writes) 4 or 8
@@ -2024,7 +2110,7 @@ void resolveRelocations(std::vector<uint8_t>& text,const std::vector<LinkPending
             if((ins&0xfc000000u)!=0x94000000u)throw Error("CALL26 relocation does not point to a BL instruction");
             ins=(ins&0xfc000000u)|(uint32_t(delta>>2)&0x03ffffffu);
         } else if(r.type==275){
-            if(kind==0&&!funcAddrDirect)throw Error("global address relocation references a function symbol '"+r.symbol+"'");
+            if(kind==0&&!funcAddrDirect&&!(directAddrOk&&directAddrOk->count(r.symbol)))throw Error("global address relocation references a function symbol '"+r.symbol+"'");
             if((ins&0x9f000000u)!=0x90000000u)throw Error("ADRP relocation does not point to an ADRP instruction");
             const uint64_t p=textVaddr+r.patch;
             int64_t pageDelta=(int64_t)((target&~uint64_t(0xfff))-(p&~uint64_t(0xfff)))>>12;
@@ -2032,7 +2118,7 @@ void resolveRelocations(std::vector<uint8_t>& text,const std::vector<LinkPending
             uint32_t immlo=uint32_t(pageDelta)&0x3u,immhi=(uint32_t(pageDelta)>>2)&0x7ffffu;
             ins=(ins&~((0x3u<<29)|(0x7ffffu<<5)))|(immlo<<29)|(immhi<<5);
         } else if(r.type==277) {
-            if(kind==0&&!funcAddrDirect)throw Error("global address relocation references a function symbol '"+r.symbol+"'");
+            if(kind==0&&!funcAddrDirect&&!(directAddrOk&&directAddrOk->count(r.symbol)))throw Error("global address relocation references a function symbol '"+r.symbol+"'");
             if((ins&0xff800000u)!=0x91000000u)throw Error("low-12 relocation does not point to an ADD immediate instruction");
             ins=(ins&~(0xfffu<<10))|(uint32_t(target&0xfffu)<<10);
         } else {
@@ -2699,6 +2785,28 @@ void writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
         }
     }
     const size_t nIF=spec.importFuncs.size(),nIO=spec.importObjects.size(),nFunc=spec.funcAddrRefs.size();
+    // GOT relaxation (see SoDynSpec::relaxGot): hidden defined
+    // globals and hidden address-taken functions lose their slot.
+    // A plain global spelled __aster_tls_* is excluded: its GAT
+    // name collides with a thread-local's descriptor name, and
+    // that ambiguity must keep the historical slot.
+    std::set<std::string> relaxNames;
+    size_t nGotGlobals=nDef,nGotFunc=nFunc;
+    if(spec.relaxGot){
+        std::set<std::string> exportNames;
+        for(const auto& e:spec.exports)exportNames.insert(e.name);
+        nGotGlobals=0;
+        for(size_t i=0;i<nDef;++i){
+            if(!globalExported[i]&&globals[i].name.compare(0,12,"__aster_tls_")!=0)
+                relaxNames.insert(globals[i].name);
+            else ++nGotGlobals;
+        }
+        nGotFunc=0;
+        for(const auto& name:spec.funcAddrRefs){
+            if(!exportNames.count(name))relaxNames.insert(name);
+            else ++nGotFunc;
+        }
+    }
     const bool hasDebugLine=!spec.debugLine.empty();
     const uint32_t gnuSymOffset=1, gnuBloomShift=6;
     auto gnuHashName=[](const char* q)->uint32_t{uint32_t h=5381;for(;*q;++q)h=h*33u+(uint8_t)*q;return h;};
@@ -2842,7 +2950,7 @@ void writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     uint64_t nDataRelDefined=0,nDataRelImport=0;
     for(const auto& r:spec.dataRelocs)
         (definedNames.count(r.symbol)?nDataRelDefined:nDataRelImport)++;
-    const uint64_t nRel=1+nDef+nFunc+(hasInit?1u:0u)+nDataRelDefined;  // R_AARCH64_RELATIVE entries come first
+    const uint64_t nRel=1+nGotGlobals+nGotFunc+(hasInit?1u:0u)+nDataRelDefined;  // R_AARCH64_RELATIVE entries come first
     // P5 device rounds 1-3: + one TLSDESC descriptor relocation per
     // thread-local. They go last: DT_RELACOUNT below counts the run of
     // RELATIVE entries the loader may apply in one pass, and that only
@@ -2874,7 +2982,7 @@ void writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     // P5 device rounds 1-3: one 16-byte TLSDESC descriptor pair per
     // thread-local, after every other GOT slot, so no existing slot
     // moves. The loader fills {resolver, arg}.
-    const uint64_t gotVaddr=gotPltVaddr+gotPltSize,gotSize=8*(nDef+nIO+nFunc+2*nTls);
+    const uint64_t gotVaddr=gotPltVaddr+gotPltSize,gotSize=8*(nGotGlobals+nIO+nGotFunc+2*nTls);
     const uint64_t dynOff=alignUp(gotVaddr+gotSize,8);
 
     // ---- .dynamic ----------------------------------------------------------------------------
@@ -2938,11 +3046,18 @@ void writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     put64(gotPlt,0,dynOff);                                 // GOT[0] = &_DYNAMIC
     {Rela r{};r.offset=gotPltVaddr;r.info=1027;r.addend=(int64_t)dynOff;relas.push_back(r);}
     std::map<std::string,uint64_t> gatAddr;
+    // Slot order is the historical one (defined globals, imports,
+    // address-taken functions, TLS descriptors) with relaxed
+    // definitions simply absent, so a non-relaxed link is
+    // byte-identical to before.
+    size_t gotSlot=0;
     for(size_t i=0;i<nDef;++i){
+        if(relaxNames.count(globals[i].name))continue;
         const uint64_t v=globals[i].kind==1?dataVaddr+globals[i].offset:(globals[i].kind==3?rodataVaddr+globals[i].offset:bssVaddr+globals[i].offset);
-        put64(got,8*i,v);
-        Rela r{};r.offset=gotVaddr+8*i;r.info=1027;r.addend=(int64_t)v;relas.push_back(r);
-        gatAddr[gatSymbol(globals[i].name)]=gotVaddr+8*i;
+        put64(got,8*gotSlot,v);
+        Rela r{};r.offset=gotVaddr+8*gotSlot;r.info=1027;r.addend=(int64_t)v;relas.push_back(r);
+        gatAddr[gatSymbol(globals[i].name)]=gotVaddr+8*gotSlot;
+        ++gotSlot;
     }
     if(hasInit){Rela r{};r.offset=initArrVaddr;r.info=1027;r.addend=(int64_t)(textVaddr+uint64_t(spec.initOffset));relas.push_back(r);}
     // Functions referenced by address (e.g. NativeActivity callback tables) each get a GOT slot
@@ -2953,12 +3068,15 @@ void writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
         for(const auto& e:spec.exports)exportVaddr[e.name]=textVaddr+e.offset;
         for(const auto& e:spec.hiddenFuncs)exportVaddr[e.name]=textVaddr+e.offset;
         for(size_t i=0;i<nFunc;++i){
+            if(relaxNames.count(spec.funcAddrRefs[i]))continue;
             const auto it=exportVaddr.find(spec.funcAddrRefs[i]);
             if(it==exportVaddr.end())throw Error("internal error: FuncAddr target is not a defined function: "+spec.funcAddrRefs[i]);
             const uint64_t v=it->second;
-            put64(got,8*(nDef+nIO+i),v);
-            Rela r{};r.offset=gotVaddr+8*(nDef+nIO+i);r.info=1027;r.addend=(int64_t)v;relas.push_back(r);
-            gatAddr[gatSymbol(spec.funcAddrRefs[i])]=gotVaddr+8*(nDef+nIO+i);
+            const size_t slot=gotSlot+nIO;
+            put64(got,8*slot,v);
+            Rela r{};r.offset=gotVaddr+8*slot;r.info=1027;r.addend=(int64_t)v;relas.push_back(r);
+            gatAddr[gatSymbol(spec.funcAddrRefs[i])]=gotVaddr+8*slot;
+            ++gotSlot;
         }
     }
     std::vector<uint8_t> dataBytes=spec.data;
@@ -2997,7 +3115,7 @@ void writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
         // in any order.
     }
     for(size_t i=0;i<nIO;++i){
-        const uint64_t slot=gotVaddr+8*(nDef+i);
+        const uint64_t slot=gotVaddr+8*(nGotGlobals+i);
         Rela r{};r.offset=slot;r.info=((uint64_t)dynIndex.at(spec.importObjects[i])<<32)|1025;r.addend=0;relas.push_back(r); // R_AARCH64_GLOB_DAT
         gatAddr[gatSymbol(spec.importObjects[i])]=slot;
     }
@@ -3012,7 +3130,7 @@ void writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     // global-dynamic descriptor pair whose __tls_get_addr returned a
     // small integer on device (td_jni_env / td_set_last_jni_error).
     for(size_t i=0;i<nTls;++i){
-        const uint64_t slot=gotVaddr+8*(nDef+nIO+nFunc+2*i);
+        const uint64_t slot=gotVaddr+8*(nGotGlobals+nIO+nGotFunc+2*i);
         Rela rm{};rm.offset=slot;rm.info=(uint64_t(tlsDynIndex[i])<<32)|kRelTlsDesc;rm.addend=0;relas.push_back(rm);
         gatAddr[gatTlsSymbol(tlsGlobals[i].name)]=slot;
     }
@@ -3141,7 +3259,55 @@ void writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     for(const auto& e:spec.hiddenFuncs){symbolVaddr[e.name]=textVaddr+e.offset;symbolKind[e.name]=0;}
     for(const auto& kv:gatAddr){symbolVaddr[kv.first]=kv.second;symbolKind[kv.first]=3;}
     for(size_t i=0;i<nIF;++i){symbolVaddr[pltSymbol(spec.importFuncs[i])]=pltOff+16*i;symbolKind[pltSymbol(spec.importFuncs[i])]=0;}
-    resolveRelocations(text,pending,symbolVaddr,symbolKind,textVaddr);
+    if(!relaxNames.empty()){
+        // Retarget every GAT reference to a relaxed definition at
+        // the definition itself. Codegen emits exactly
+        // ADRP X16 / ADD X16,X16,:lo12: / LDR X16,[X16] for a
+        // global address (emitGlobalAddress); the pair resolves
+        // PC-relative against the symbol and the LDR becomes a
+        // NOP. Any other shape around a relaxed reference fails
+        // closed naming the symbol, never a silent mis-address.
+        for(size_t i=0;i<nDef;++i)if(relaxNames.count(globals[i].name)){
+            symbolVaddr[globals[i].name]=(globals[i].kind==1?dataVaddr:(globals[i].kind==3?rodataVaddr:bssVaddr))+globals[i].offset;
+            symbolKind[globals[i].name]=3;
+        }
+        for(const auto& e:spec.hiddenFuncs)if(relaxNames.count(e.name)){
+            // Kind stays 0: the same name may also be a CALL26
+            // target. directAddrOk below is what licenses the
+            // ADRP/ADD pair against it.
+            symbolVaddr[e.name]=textVaddr+e.offset;
+            symbolKind[e.name]=0;
+        }
+        std::map<uint64_t,size_t> byPatch;
+        for(size_t i=0;i<pending.size();++i)
+            if(!byPatch.emplace(pending[i].patch,i).second)
+                throw Error("internal error: duplicate relocation patch offset "+std::to_string(pending[i].patch));
+        auto wordAt=[&](uint64_t off)->uint32_t{
+            if(off+4>text.size())throw Error("internal error: GOT relaxation site out of .text");
+            uint32_t w=0;for(int k=0;k<4;++k)w|=uint32_t(text[(size_t)off+k])<<(k*8);return w;
+        };
+        for(auto& r:pending){
+            if(r.symbol.compare(0,12,"__aster_gat_")!=0)continue;
+            const std::string base=r.symbol.substr(12);
+            if(!relaxNames.count(base))continue;
+            if(r.type==275){
+                auto it=byPatch.find(r.patch+4);
+                if(it==byPatch.end()||pending[it->second].type!=277||(pending[it->second].symbol!=r.symbol&&pending[it->second].symbol!=base))
+                    throw Error("GOT relaxation: ADRP for '"+base+"' is not followed by its ADD lo12; refusing to relax");
+                if(wordAt(r.patch+8)!=0xf9400210u)
+                    throw Error("GOT relaxation: address sequence for '"+base+"' does not end in LDR X16,[X16]; refusing to relax");
+                for(int k=0;k<4;++k)text[(size_t)r.patch+8+k]=uint8_t(0xd503201fu>>(k*8)); // NOP
+            }else if(r.type==277){
+                auto it=byPatch.find(r.patch-4);
+                if(r.patch<4||it==byPatch.end()||pending[it->second].type!=275||(pending[it->second].symbol!=r.symbol&&pending[it->second].symbol!=base))
+                    throw Error("GOT relaxation: ADD lo12 for '"+base+"' is not preceded by its ADRP; refusing to relax");
+            }else{
+                throw Error("GOT relaxation: unexpected relocation type "+std::to_string(r.type)+" for '"+base+"'");
+            }
+            r.symbol=base;
+        }
+    }
+    resolveRelocations(text,pending,symbolVaddr,symbolKind,textVaddr,false,0,&relaxNames);
 
     // ---- source-level .symtab/.strtab --------------------------------------------------------
     std::vector<OutSym> outSymbols;
@@ -3371,7 +3537,8 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
                        // the source-level .symtab/.strtab from the output.
                        uint64_t pageSize,bool gcSections,bool stripSymtab,bool verbose,
                        const std::vector<std::string>& gcKeep,GcReport* gcReport,
-                       const std::vector<std::string>* exportOnly){
+                       const std::vector<std::string>* exportOnly,
+                       const std::vector<std::string>& gcWeak){
     if(inputs.empty())throw Error("link-so requires at least one input object");
     std::vector<ParsedObject> parsedObjects;
     parsedObjects.reserve(inputs.size());
@@ -3379,7 +3546,8 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
     if(gcSections){
         std::vector<std::string> roots={"ANativeActivity_onCreate","main","JNI_OnLoad"};
         roots.insert(roots.end(),gcKeep.begin(),gcKeep.end());
-        const GcStats gcStats=pruneUnreachableFunctions(parsedObjects,roots);
+        const std::set<std::string> weakSet(gcWeak.begin(),gcWeak.end());
+        const GcStats gcStats=pruneUnreachableFunctions(parsedObjects,roots,weakSet);
         if(gcReport){
             gcReport->ran=true;
             gcReport->skipped=gcStats.skipped;
@@ -3393,6 +3561,7 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
             gcReport->textBytesTotal=gcStats.textBytesTotal;
             gcReport->textBytesKept=gcStats.textBytesKept;
             gcReport->keptNames=gcStats.keptNames;
+            gcReport->weakPrunedNames=gcStats.weakPrunedNames;
         }
         if(verbose){
             if(gcStats.skipped)
@@ -3404,6 +3573,12 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
                          <<gcStats.dataBytesKept<<"/"<<gcStats.dataBytesTotal<<" file bytes, "
                          <<gcStats.bssBytesKept<<"/"<<gcStats.bssBytesTotal<<" bss bytes, "
                          <<gcStats.dataRelocsKept<<"/"<<gcStats.dataRelocsTotal<<" data relocations)\n"<<std::flush;
+            if(!gcStats.weakPrunedNames.empty()){
+                std::cout<<"aster: verbose: link-so: weak-pruned "
+                         <<gcStats.weakPrunedNames.size()<<" symbol(s):";
+                for(const auto& n:gcStats.weakPrunedNames)std::cout<<" "<<n;
+                std::cout<<"\n"<<std::flush;
+            }
         }
     }
     std::vector<uint8_t> mergedText,mergedData,mergedRodata,mergedTls;uint64_t mergedBss=0,mergedTbss=0,maxTlsAlign=kTlsBlockAlign,maxRodataAlign=1;
@@ -3567,6 +3742,59 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
             for(auto& pr:pending)if(pr.inputIndex==initOrder[oi]&&pr.symbol==kInitNextSymbol)pr.symbol=next;}
         initEndOff=mergedText.size();for(int k=0;k<4;++k)mergedText.push_back(uint8_t(0xd65f03c0u>>(k*8)));hasInitEnd=true;
     }
+    if(exportOnly&&!mergedRodata.empty()){
+        // Runtime-gc .rodata string dedup: each TU interns its own
+        // string literals, so identical bytes repeat across the
+        // app/bootstrap/runtime objects (template: 1,506 rodata
+        // symbols, 475 duplicate contents, 6,825 B). Under an
+        // export restriction the string globals are hidden, so
+        // aliasing identical contents to one copy is unobservable
+        // except through pointer equality of distinct literals,
+        // which no contract here promises. Only compiler string
+        // globals dedup; embed/other rodata keeps its own bytes
+        // and an alignment its merged offset already proves.
+        // Rebuild .rodata from the defined globals in offset
+        // order; padding between them is dropped.
+        std::vector<std::pair<uint64_t,std::string>> roOrder;
+        for(const auto& d:definitions)
+            if(d.second.kind==3)roOrder.push_back({d.second.off,d.first});
+        std::sort(roOrder.begin(),roOrder.end());
+        std::map<std::string,uint64_t> seen; // content -> new offset
+        std::vector<uint8_t> packed;
+        for(const auto& entry:roOrder){
+            Def& def=definitions.at(entry.second);
+            const bool isString=
+                entry.second.rfind("__aster_string_",0)==0||
+                entry.second.rfind("__aster_p4_string_",0)==0||
+                entry.second.rfind("__aster_empty_string",0)==0;
+            std::string content;
+            if(isString&&def.off+def.size<=mergedRodata.size())
+                content.assign((const char*)mergedRodata.data()+def.off,
+                               (size_t)def.size);
+            auto it=isString?seen.find(content):seen.end();
+            if(it!=seen.end()){
+                def.off=it->second;
+                continue;
+            }
+            uint64_t align=maxRodataAlign;
+            if(def.off>0){
+                const uint64_t low=def.off&(~def.off+1);
+                if(low<align)align=low;
+            }
+            if(align==0)align=1;
+            const uint64_t off=alignUp(packed.size(),align);
+            if(packed.size()<off)packed.resize((size_t)off,0);
+            if(def.off+def.size<=mergedRodata.size())
+                packed.insert(packed.end(),
+                              mergedRodata.begin()+(size_t)def.off,
+                              mergedRodata.begin()+(size_t)(def.off+def.size));
+            else
+                packed.resize((size_t)(off+def.size),0);
+            def.off=off;
+            if(isString)seen.emplace(std::move(content),off);
+        }
+        mergedRodata.swap(packed);
+    }
     SoDynSpec spec;spec.soname=sonameIn.empty()?baseNameOf(output):sonameIn;spec.needed=needed;spec.stripSymtab=stripSymtab;
     spec.data=mergedData;spec.dataRelocs=mergedDataRelocs;spec.rodata=mergedRodata;spec.bssSize=mergedBss;
     spec.rodataAlign=maxRodataAlign;
@@ -3630,6 +3858,7 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
         }
         spec.exports=std::move(keptExports);
         spec.restrictGlobals=true;
+        spec.relaxGot=true;
         for(const auto& g:spec.globals)
             if(want.count(g.name))spec.exportedGlobals.insert(g.name);
         std::set<std::string> defined;
@@ -3704,7 +3933,8 @@ void linkObjects(const std::vector<std::string>& inputs,const std::string& outpu
                   // v0.23.54-dev: page size for the loadable segments (see writeElfBytes
                   // for the Android 16 KB reasoning). Default 4096 keeps bytes identical.
                   uint64_t pageSize,bool gcSections,bool verbose,
-                  const std::vector<std::string>& gcKeep){
+                  const std::vector<std::string>& gcKeep,
+                  const std::vector<std::string>& gcWeak){
     if(base%pageSize)throw Error("internal error: link base must be page aligned");
     if(inputs.empty())throw Error("link-obj requires at least one input object");
     std::vector<uint8_t> mergedText,mergedData,mergedRodata;uint64_t mergedBss=0;
@@ -3758,7 +3988,8 @@ void linkObjects(const std::vector<std::string>& inputs,const std::string& outpu
     if(gcSections){
         std::vector<std::string> roots={"_start"};
         roots.insert(roots.end(),gcKeep.begin(),gcKeep.end());
-        const GcStats gcStats=pruneUnreachableFunctions(parsedObjects,roots);
+        const std::set<std::string> weakSet(gcWeak.begin(),gcWeak.end());
+        const GcStats gcStats=pruneUnreachableFunctions(parsedObjects,roots,weakSet);
         if(verbose){
             if(gcStats.skipped)
                 std::cout<<"aster: verbose: link: gc-sections skipped ("<<(gcStats.skipReason.empty()?"nothing pruned":gcStats.skipReason)<<")\n"<<std::flush;
@@ -3768,6 +3999,12 @@ void linkObjects(const std::vector<std::string>& inputs,const std::string& outpu
                          <<gcStats.dataKept<<"/"<<gcStats.dataTotal<<" data objects ("
                          <<gcStats.dataBytesKept<<"/"<<gcStats.dataBytesTotal<<" file bytes, "
                          <<gcStats.bssBytesKept<<"/"<<gcStats.bssBytesTotal<<" bss bytes)\n"<<std::flush;
+            if(!gcStats.weakPrunedNames.empty()){
+                std::cout<<"aster: verbose: link: weak-pruned "
+                         <<gcStats.weakPrunedNames.size()<<" symbol(s):";
+                for(const auto& n:gcStats.weakPrunedNames)std::cout<<" "<<n;
+                std::cout<<"\n"<<std::flush;
+            }
         }
     }
     for(size_t i=0;i<inputs.size();++i){const std::string& input=inputs[i];const ParsedObject& obj=parsedObjects[i];
