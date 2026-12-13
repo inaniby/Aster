@@ -43,6 +43,17 @@
 # Old-fail: a pre-deep-gc binary (dex-gc present, --export-all
 # absent) exports every symbol, roots every peer and carries
 # no nativeRegister hook.
+# Runtime-gc (section 8, 2026-12-13): wide local-array fills in
+# shared output (u8[512] log buffers were 512 STRB WZR each),
+# GOT relaxation for hidden definitions under --export-only
+# (no slot/RELATIVE, ADRP+ADD direct, LDR -> NOP), weak gc
+# symbols (--gc-weak: address-taken refs do not root, sites
+# patch to null; build-t-apk weakens carrier handlers whose
+# DEX class/method is absent), mmap-chunked .t arena (was a
+# fixed 1 MiB .bss array, null past 1 MiB), .rodata string
+# dedup across TUs. verify-t-apk audits global-address sites
+# independently (GOT loads must carry a relocation, relaxed
+# targets must land in the image).
 set -eu
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 cd "$REPO"
@@ -82,6 +93,7 @@ fail() { echo "FAIL: $1" >&2; exit 1; }
 OLD_NO_NATIVE_GC=0
 OLD_NO_DEX_GC=0
 OLD_NO_DEEP_GC=0
+OLD_NO_RUNTIME_GC=0
 if [ -n "${ASTER_OLD:-}" ]; then
     if ! "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--no-gc-sections"; then
         OLD_NO_NATIVE_GC=1
@@ -91,6 +103,9 @@ if [ -n "${ASTER_OLD:-}" ]; then
     fi
     if ! "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--export-all"; then
         OLD_NO_DEEP_GC=1
+    fi
+    if ! "$ASTER_OLD" --help 2>&1 | grep -q -- "--gc-weak"; then
+        OLD_NO_RUNTIME_GC=1
     fi
 fi
 
@@ -727,6 +742,235 @@ PYEOF
         fail "old binary hid internal symbols (old-fail shape gone)"
     fi
     pass "old binary: peers all rooted, no lazy hook, internals exported"
+fi
+
+# --- 8. runtime-gc: wide fills, GOT relaxation, weak, arena ------
+# Wide fill + GOT relaxation fixture: a u8[512] zero buffer, a
+# u8[300] nonzero fill, and hidden globals read/written from the
+# exported entry. Independent decode (AArch64 encodings + ELF
+# section headers): shared output must not contain a long
+# STRB WZR run, and under --export-only the .got/.rela.dyn must
+# shrink to the exported/imported residue with ADRP+ADD+NOP
+# direct sites present.
+cat > "$WORK/rtgc.ast" <<'EOF'
+let counter: i32 = 0;
+let table: i32[4] = 10;
+fn fill_sum() : i32 {
+    let buf: u8[512] = 0;
+    buf[0] = 7;
+    buf[511] = 9;
+    let five: u8[300] = 5;
+    counter = counter + table[2];
+    return buf[0] + buf[511] + five[299] + counter;
+}
+fn ANativeActivity_onCreate(a: ptr, b: ptr, c: i64) : void {
+    let r: i32 = fill_sum();
+    counter = r;
+}
+EOF
+"$ASTER" build-obj --pic "$WORK/rtgc.ast" -o "$WORK/rtgc.o" >/dev/null
+"$ASTER" link-so --gc-sections --export-only ANativeActivity_onCreate \
+    "$WORK/rtgc.o" -o "$WORK/rtgc.so" > "$WORK/rtgc.out" 2>&1 \
+    || { cat "$WORK/rtgc.out"; fail "rtgc link-so"; }
+cat > "$WORK/rtgcprobe.py" <<'PYEOF'
+import struct, sys
+d = open(sys.argv[1], "rb").read()
+shoff = struct.unpack_from("<Q", d, 0x28)[0]
+shentsize, shnum, shstrndx = struct.unpack_from("<HHH", d, 0x3a)
+secs = {}
+for i in range(shnum):
+    name, typ = struct.unpack_from("<II", d, shoff + i * shentsize)
+    addr, off, size = struct.unpack_from("<QQQ", d, shoff + i * shentsize + 16)
+    secs.setdefault(name, (addr, off, size))
+strtab = shoff + shstrndx * shentsize
+stroff = struct.unpack_from("<Q", d, strtab + 24)[0]
+def secname(n):
+    end = d.index(b"\0", stroff + n)
+    return d[stroff + n:end].decode()
+byname = {secname(n): v for n, v in secs.items()}
+for want in (".text", ".got", ".rela.dyn", ".bss"):
+    print("section", want, byname.get(want, (0, 0, 0))[2])
+addr, off, size = byname[".text"]
+words = struct.unpack_from("<%dI" % (size // 4), d, off)
+run = best = 0
+for w in words:
+    run = run + 1 if (w & 0xffc003ff) == 0x390003ff else 0
+    best = max(best, run)
+print("strb_wzr_run", best)
+print("str_xzr_sp", sum(1 for w in words if (w & 0xffc003ff) == 0xf90003ff))
+print("nop", sum(1 for w in words if w == 0xd503201f))
+PYEOF
+python3 "$WORK/rtgcprobe.py" "$WORK/rtgc.so" > "$WORK/rtgc.probe"
+cat "$WORK/rtgc.probe"
+python3 - "$WORK/rtgc.probe" <<'PYEOF'
+import sys
+facts = {}
+for line in open(sys.argv[1]):
+    parts = line.split()
+    if parts[0] == "section":
+        facts[parts[1]] = int(parts[2])
+    else:
+        facts[parts[0]] = int(parts[1])
+assert facts["strb_wzr_run"] < 16, facts          # was 512
+assert facts["str_xzr_sp"] >= 60, facts           # 512/8 wide stores
+assert facts[".got"] <= 64, facts                 # hidden globals: no slots
+assert facts[".rela.dyn"] <= 24 * 4, facts        # no RELATIVE per global
+assert facts["nop"] >= 2, facts                   # relaxed LDR -> NOP
+print("rtgc fixture facts ok")
+PYEOF
+pass "wide fills + GOT relaxation: no STRB run, .got/.rela.dyn residue only"
+
+# Weak gc: opt_fn is only address-taken into a table the entry
+# reads; --gc-weak prunes it and patches the table slot + the
+# address site to null. A direct call is a strong edge and keeps
+# it. Without --gc-weak the table roots it (control).
+cat > "$WORK/weak.ast" <<'EOF'
+struct Ops { run: fn() : i32 }
+fn opt_fn() : i32 { return 5; }
+let ops: Ops = Ops { opt_fn };
+fn ANativeActivity_onCreate(a: ptr, b: ptr, c: i64) : void {
+    let p: i64 = i64(ops.run);
+    if (p == 0) { return; }
+}
+EOF
+"$ASTER" build-obj --pic "$WORK/weak.ast" -o "$WORK/weak.o" >/dev/null
+"$ASTER" link-so --gc-sections --verbose --gc-weak opt_fn \
+    --export-only ANativeActivity_onCreate "$WORK/weak.o" \
+    -o "$WORK/weak.so" > "$WORK/weak.out" 2>&1 \
+    || { cat "$WORK/weak.out"; fail "weak link-so"; }
+grep -q "weak-pruned 1 symbol(s): opt_fn" "$WORK/weak.out" \
+    || { cat "$WORK/weak.out"; fail "weak-pruned line missing"; }
+python3 "$WORK/elfprobe.py" "$WORK/weak.so" opt_fn > "$WORK/weak.probe"
+grep -q "^count opt_fn 0$" "$WORK/weak.probe" \
+    || fail "weak opt_fn still exported/present"
+if grep -q "^data_reloc" "$WORK/weak.probe"; then
+    cat "$WORK/weak.probe"; fail "weak table slot still relocates"
+fi
+"$ASTER" link-so --gc-sections \
+    "$WORK/weak.o" -o "$WORK/weak-ctl.so" > "$WORK/weak-ctl.out" 2>&1 \
+    || { cat "$WORK/weak-ctl.out"; fail "weak control link-so"; }
+python3 "$WORK/elfprobe.py" "$WORK/weak-ctl.so" opt_fn \
+    > "$WORK/weak-ctl.probe"
+grep -q "opt_fn$" "$WORK/weak-ctl.probe" \
+    || fail "control (no --gc-weak) lost the table relocation"
+sed 's/let p: i64 = i64(ops.run);/let p: i64 = i64(opt_fn());/' \
+    "$WORK/weak.ast" > "$WORK/weak-strong.ast"
+"$ASTER" build-obj --pic "$WORK/weak-strong.ast" \
+    -o "$WORK/weak-strong.o" >/dev/null
+"$ASTER" link-so --gc-sections --verbose --gc-weak opt_fn \
+    --export-only ANativeActivity_onCreate "$WORK/weak-strong.o" \
+    -o "$WORK/weak-strong.so" > "$WORK/weak-strong.out" 2>&1 \
+    || { cat "$WORK/weak-strong.out"; fail "weak strong link-so"; }
+if grep -q "weak-pruned" "$WORK/weak-strong.out"; then
+    fail "directly called weak symbol was pruned"
+fi
+pass "weak gc: address-taken pruned+null-patched, control rooted, call keeps"
+
+# Carrier weak integration: the greeting package has no
+# WebView/TTS/overlay/receiver/debug DEX surface, so those
+# handlers prune and the build log names them; verify audits
+# the global-address sites (GOT loads relocated, relaxed
+# targets in image, weak nulls counted).
+"$ASTER" build-t-apk --carrier activity \
+    --package com.example.greeting --label 问候 --so-name greeting \
+    examples/t-greeting/main.t -o "$WORK/greeting-rtgc.apk" \
+    > "$WORK/greeting-rtgc.out" 2>&1 \
+    || { cat "$WORK/greeting-rtgc.out"; fail "greeting rtgc build"; }
+grep -q "weak-pruned 15 optional carrier handler" \
+    "$WORK/greeting-rtgc.out" \
+    || { grep weak "$WORK/greeting-rtgc.out"; fail "carrier weak line missing"; }
+for h in td_on_debug_log td_on_page_finished td_on_tts_init \
+         td_on_overlay_touch td_on_broadcast; do
+    grep -q "$h" "$WORK/greeting-rtgc.out" \
+        || fail "weak-pruned list missing $h"
+done
+"$ASTER" verify-t-apk "$WORK/greeting-rtgc.apk" \
+    > "$WORK/greeting-rtgc.verify" 2>&1 \
+    || { cat "$WORK/greeting-rtgc.verify"; fail "greeting rtgc verify"; }
+grep -q "PASS .* global address sites" "$WORK/greeting-rtgc.verify" \
+    || fail "verify lacks global address sites audit"
+grep "global address sites" "$WORK/greeting-rtgc.verify"
+pass "carrier handlers weak-pruned by absent DEX surface, verify audits sites"
+
+# Arena: two 400k-element i32 arrays (1.6 MB each) plus string
+# growth cross the old fixed 1 MiB arena; the mmap-chunked
+# arena serves them. Old binary: allocation returns null past
+# 1 MiB and the program traps/segfaults under qemu.
+cat > "$WORK/arena.t" <<'EOF'
+包名 示例.竞技场探针
+类 数组检查
+    @静态
+    方法 计算() : 整数
+        变量 甲 : 整数[400000]
+        甲[399999] = 21
+        变量 乙 : 整数[400000]
+        乙[0] = 21
+        变量 文本一 : 文本 = ""
+        变量 i : 整数 = 0
+        循环(i < 5000)
+            文本一 = 文本一 + "0123456789"
+            i = i + 1
+        结束 循环
+        如果 甲[399999] + 乙[0] != 42 则
+            变量 空数组 : 整数[]? = 空
+            返回 空数组[0]
+        结束 如果
+        如果 文本一.长度 != 50000 则
+            变量 空数组 : 整数[]? = 空
+            返回 空数组[0]
+        结束 如果
+        返回 42
+    结束 方法
+    @静态
+    变量 校验 : 整数 = 计算()
+结束 类
+EOF
+"$ASTER" build-t "$WORK/arena.t" -o "$WORK/arena" \
+    > "$WORK/arena.log" 2>&1 \
+    || { cat "$WORK/arena.log"; fail "arena build-t"; }
+if command -v qemu-aarch64 >/dev/null 2>&1; then
+    qemu-aarch64 "$WORK/arena" || fail "arena qemu (past-1MiB alloc failed)"
+fi
+pass "arena mmap chunks: >3 MiB of .t allocation under qemu"
+
+if [ "$OLD_NO_RUNTIME_GC" -eq 1 ]; then
+    "$ASTER_OLD" build-obj --pic "$WORK/rtgc.ast" \
+        -o "$WORK/rtgc-old.o" >/dev/null
+    "$ASTER_OLD" link-so --gc-sections --export-only ANativeActivity_onCreate \
+        "$WORK/rtgc-old.o" -o "$WORK/rtgc-old.so" \
+        > "$WORK/rtgc-old.out" 2>&1 \
+        || { cat "$WORK/rtgc-old.out"; fail "old rtgc link-so"; }
+    python3 "$WORK/rtgcprobe.py" "$WORK/rtgc-old.so" \
+        > "$WORK/rtgc-old.probe"
+    cat "$WORK/rtgc-old.probe"
+    python3 - "$WORK/rtgc-old.probe" <<'PYEOF'
+import sys
+facts = {}
+for line in open(sys.argv[1]):
+    parts = line.split()
+    if parts[0] == "section":
+        facts[parts[1]] = int(parts[2])
+    else:
+        facts[parts[0]] = int(parts[1])
+assert facts["strb_wzr_run"] >= 512, facts        # byte-wise fill
+assert facts[".got"] > 0, facts                   # slot per global
+assert facts[".rela.dyn"] > 24, facts
+print("old rtgc shape ok")
+PYEOF
+    if "$ASTER_OLD" link-so --gc-sections --gc-weak opt_fn \
+            --export-only ANativeActivity_onCreate "$WORK/weak.o" \
+            -o "$WORK/weak-old.so" > "$WORK/weak-old.out" 2>&1; then
+        fail "old binary accepted --gc-weak (old-fail shape gone)"
+    fi
+    "$ASTER_OLD" build-t "$WORK/arena.t" -o "$WORK/arena-old" \
+        > "$WORK/arena-old.log" 2>&1 \
+        || { cat "$WORK/arena-old.log"; fail "old arena build-t"; }
+    if command -v qemu-aarch64 >/dev/null 2>&1; then
+        if qemu-aarch64 "$WORK/arena-old" >/dev/null 2>&1; then
+            fail "old arena served >1 MiB (old-fail shape gone)"
+        fi
+    fi
+    pass "old binary: STRB fill run, GOT slot per global, no --gc-weak, 1 MiB arena cap"
 fi
 
 echo "ALL PASS: check-gc-sections"
