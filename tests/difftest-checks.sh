@@ -17,6 +17,7 @@
 #   [7] no compiler change: the baseline reproduces 393 rows
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 # v0.23.77-dev (host adaptation): run AArch64 products through the shared
 # runner. It executes them natively on an AArch64/Termux host and under qemu
 # elsewhere, so the very same suite is valid on both kinds of machine.
@@ -86,10 +87,9 @@ printf '%s\n' '[5/7] family 2: call shapes'
 run_family 2 'calls'
 
 printf '%s\n' '[6/7] the harness has teeth: a mutated compiler is caught'
-sed 's|else                      base=wide?0xca000000u:0x4a000000u;   // EOR|else                      base=wide?0xca000000u:0x2a000000u;   // EOR->ORR (mutant)|' \
-    src/aster.cpp > "$OUT/mutant.cpp"
-cmp -s src/aster.cpp "$OUT/mutant.cpp" && fail 'the EOR mutation stopped applying'
-$CXX -std=c++17 -O2 -w -I src "$OUT/mutant.cpp" -o "$OUT/mutant" || fail 'the mutant compiler did not build'
+_rc=0; aster_mutant_sed 's|else                      base=wide?0xca000000u:0x4a000000u;   // EOR|else                      base=wide?0xca000000u:0x2a000000u;   // EOR->ORR (mutant)|' "$OUT/mutant" "$OUT/mut-shadow" 2>/dev/null || _rc=$?
+[ "$_rc" != 3 ] || fail 'the EOR mutation stopped applying'
+[ "$_rc" = 0 ] || fail 'the mutant compiler did not build'
 caught=0
 seed=1
 while [ "$seed" -le 8 ]; do

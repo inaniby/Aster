@@ -38,6 +38,7 @@
 #   9. THE SUITE CAN STILL FAIL.
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 CXX=${CXX:-g++}
 OUT=${OUT:-tmp-ehframe-checks}
 rm -rf "$OUT"; mkdir -p "$OUT"
@@ -430,20 +431,16 @@ printf '%s\n' '[9/9] the suite can still fail'
 # A test that cannot fail is decoration. The CFA offset is the function's own
 # frame size; forcing a constant 4096 makes every FDE describe the wrong frame,
 # and the checks above have to notice. If the mutation ever stops applying,
-sed 's|body.push_back(0x0e);ehUleb(body,frame);|body.push_back(0x0e);ehUleb(body,4096);|' \
-    src/aster.cpp > "$OUT/mutant.cpp"
-grep -q 'ehUleb(body,4096)' "$OUT/mutant.cpp" \
-    || fail "the halved-CFA mutation no longer applies to src/aster.cpp"
-$CXX -std=c++17 -O2 -w -I src "$OUT/mutant.cpp" -o "$OUT/aster-mutant"
+_rc=0; aster_mutant_sed 's|body.push_back(0x0e);ehUleb(body,frame);|body.push_back(0x0e);ehUleb(body,4096);|' "$OUT/aster-mutant" "$OUT/mut-shadow" 2>/dev/null || _rc=$?
+[ "$_rc" != 3 ] || fail "the halved-CFA mutation no longer applies to the source tree"
+[ "$_rc" = 0 ] || fail "the halved-CFA mutant does not build"
 "$OUT/aster-mutant" build-elf "$SRC" -g -o "$OUT/mutant.elf" >/dev/null
 $DECODE --fdes "$OUT/mutant.elf" | grep -q 'r31+8192' \
     && fail "a halved CFA offset went unnoticed"
 # And drop the return-address rule: every callee must lose it.
-sed 's|body.push_back(0x9e);ehUleb(body,1);|body.push_back(0x00);|' \
-    src/aster.cpp > "$OUT/mutant2.cpp"
-grep -q 'body.push_back(0x00);     // DW_CFA_offset' "$OUT/mutant2.cpp" \
-    || fail "the dropped-return-address mutation no longer applies"
-$CXX -std=c++17 -O2 -w -I src "$OUT/mutant2.cpp" -o "$OUT/aster-mutant2"
+_rc=0; aster_mutant_sed 's|body.push_back(0x9e);ehUleb(body,1);|body.push_back(0x00);|' "$OUT/aster-mutant2" "$OUT/mut2-shadow" 2>/dev/null || _rc=$?
+[ "$_rc" != 3 ] || fail "the dropped-return-address mutation no longer applies"
+[ "$_rc" = 0 ] || fail "the dropped-return-address mutant does not build"
 "$OUT/aster-mutant2" build-elf "$SRC" -g -o "$OUT/mutant2.elf" >/dev/null
 $DECODE --fdes "$OUT/mutant2.elf" | grep -q 'cfa-8' \
     && fail "losing the return-address rule went unnoticed"

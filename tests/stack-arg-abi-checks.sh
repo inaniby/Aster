@@ -17,6 +17,7 @@
 # coverage counting; six mutations; and the byte baseline.
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 . tests/lib/tools.sh
 . tests/lib/baseline.sh
 . tests/lib/verdict.sh
@@ -45,7 +46,7 @@ bump
 printf '%s\n' '[2/9] Source guards: both ends of the C.12 rule'
 python3 - <<'PY'
 import pathlib
-s = pathlib.Path('src/aster.cpp').read_text(encoding='utf-8')
+s = '\n'.join(p.read_text(encoding='utf-8') for p in sorted(pathlib.Path('src').rglob('*')) if p.is_file() and p.suffix in ('.cpp', '.h', '.hpp'))  # post-split: the whole tree
 guards = [
     ('NGRN pinned on the first spill',
      '                ngrn=8;\n                l.stackOff[i]=nsaa;nsaa+=argBytes(t);'),
@@ -294,19 +295,8 @@ mut_check(){ # $1 mutant binary -> 0 when the damaged compiler still behaves
     return 0
 }
 mutate(){ # $1 label, $2 old text, $3 new text
-    python3 - "$2" "$3" <<'PY'
-import pathlib, sys
-s = pathlib.Path('src/aster.cpp').read_text(encoding='utf-8')
-# The shell passes embedded newlines as literal \n; decode them so a guard can
-# pin a multi-line fragment exactly once.
-old = sys.argv[1].replace('\\n', '\n')
-new = sys.argv[2].replace('\\n', '\n')
-assert s.count(old) == 1, (s.count(old), old[:70])
-pathlib.Path('tmp-mut.cpp').write_text(s.replace(old, new), encoding='utf-8')
-PY
-    mv tmp-mut.cpp "$W/mut.cpp"
-    $CXX -std=c++17 -O2 -w -I src "$W/mut.cpp" -o "$W/mut.aster" >/dev/null 2>&1 \
-        || { echo "FAIL: $1 mutant does not compile" >&2; exit 1; }
+    ASTER_REPLACE_DECODE_NL=1 aster_mutant_replace_triples "$W/mut.aster" "$W/mut-shadow" "$2" "$3" 1 >/dev/null 2>&1 \
+        || { echo "FAIL: $1 mutant does not compile (or its anchor moved)" >&2; exit 1; }
     if mut_check "$W/mut.aster"; then
         # "went unnoticed" is the survivor-assertion wording the aggregate
         # mutation-score census greps for; keep this failing path visible.

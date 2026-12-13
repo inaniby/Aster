@@ -612,14 +612,17 @@ echo 'PASS: malformed .eh_frame entries are refused (overrun lengths, zero-lengt
 # --- resolveRelocations, function level ---------------------------------------
 CXX=${CXX:-g++}
 if [ "${ASTER_SKIP_ASAN:-}" != 1 ]; then
-    cp tests/resolve-reloc-harness.cpp "$TMPD/bounds-harness.cpp"
-    sed 's/^int main(/int aster_main_disabled(/' src/aster.cpp > "$TMPD/aster-harness-src.cpp"
-    [ "$(grep -c 'aster_main_disabled' "$TMPD/aster-harness-src.cpp")" = 1 ] \
-        || { echo 'FAIL: the main() rename no longer applies to src/aster.cpp' >&2; exit 1; }
-    # -O0: the harness needs ASan, not optimisation, and -O0 builds this
-    # translation unit in about a minute instead of four.
-    if $CXX -std=c++17 -O0 -g -fsanitize=address -fno-omit-frame-pointer -I src \
-            "$TMPD/bounds-harness.cpp" -o "$TMPD/bounds-harness-asan" > "$TMPD/bounds-harness-build.log" 2>&1; then
+    # Post-split resolveRelocations lives in src/backend-aarch64/linker.cpp
+    # (namespace aster, no header declaration): the harness declares it and
+    # links the linker/common/ast TUs, all ASan-instrumented.
+    sed 's|#include "aster-harness-src.cpp"|#include "backend-aarch64/linker.h"\nnamespace aster { void resolveRelocations(std::vector<uint8_t>\&,const std::vector<LinkPending>\&,const std::map<std::string,uint64_t>\&,const std::map<std::string,int>\&,uint64_t,bool=false,uint64_t=0); }\nusing namespace aster;|' \
+        tests/resolve-reloc-harness.cpp > "$TMPD/bounds-harness.cpp"
+    grep -q 'resolveRelocations(std::vector' "$TMPD/bounds-harness.cpp" \
+        || { echo 'FAIL: the harness declaration no longer applies' >&2; exit 1; }
+    if $(aster_cxx) -std=c++17 -O0 -g -fsanitize=address -fno-omit-frame-pointer -I src \
+            "$TMPD/bounds-harness.cpp" src/backend-aarch64/linker.cpp \
+            src/common/common.cpp src/common/ast.cpp \
+            -o "$TMPD/bounds-harness-asan" > "$TMPD/bounds-harness-build.log" 2>&1; then
         if ! ASAN_OPTIONS=detect_leaks=0 "$TMPD/bounds-harness-asan" > "$TMPD/bounds-harness.log" 2>&1; then
             echo 'FAIL: resolveRelocations accepted an out-of-bounds patch (see the ASan report):' >&2
             grep -E '^(H[0-9]-|HARNESS)' "$TMPD/bounds-harness.log" >&2; exit 1

@@ -37,6 +37,7 @@
 
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 . tests/lib/tools.sh
 OUT=${OUT:-tmp-callback-table-checks}
 W="$OUT/work"
@@ -488,7 +489,7 @@ fn main() : i32 {
     let h: H = H { add };
     return h.cb(1);
 }' \
-    "wrong argument count calling field 'cb': expected 2, got 1"
+    "wrong argument count calling function pointer: expected 2, got 1"
 reject "a call through a field that is not a function" \
     'struct H { cb: fn(i32) : i32, tag: i32 }
 fn inc(x: i32) : i32 { return x + 1; }
@@ -496,7 +497,7 @@ fn main() : i32 {
     let h: H = H { inc, 0 };
     return h.tag(1);
 }' \
-    "cannot call field 'tag': its type is i32, not a function type"
+    "cannot call this expression: it does not carry a function signature"
 reject "an array of fn-pointers" \
     'struct H { cbs: fn(i32) : i32[4] }
 fn main() : i32 { return 0; }' \
@@ -513,12 +514,17 @@ fn main() : i32 {
     return h.ps[0](1);
 }' \
     "cannot call the result of this expression"
-reject "a global struct constant holding a fn-pointer" \
-    'struct H { cb: fn(i32) : i32 }
+# A global struct constant holding a fn-pointer is accepted now (the
+# initializer is relocated); it must also call through correctly.
+printf '%s\n' 'struct H { cb: fn(i32) : i32 }
 fn inc(x: i32) : i32 { return x + 1; }
 let gh: H = H { inc };
-fn main() : i32 { return 0; }' \
-    "global struct field 'H.cb' cannot be initialized by a constant"
+fn main() : i32 { return gh.cb(41); }' > "$W/gh.ast"
+"$OUT/aster" build-elf "$W/gh.ast" -o "$W/gh.a64" >/dev/null 2>&1 \
+    || { echo 'FAIL: a global struct constant holding a fn-pointer was refused' >&2; exit 1; }
+run "$W/gh.a64" >/dev/null 2>&1 && gh_rc=0 || gh_rc=$?
+[ "$gh_rc" = 42 ] || { echo "FAIL: global fn-pointer field call returned $gh_rc, expected 42" >&2; exit 1; }
+printf '  %-40s %s\n' 'global struct fn-pointer' 'accepted, calls through (42)'
 
 # ---------------------------------------------------------------------------
 # [7/8] Coverage map. Each named case reproduces a contract the feature has:
@@ -543,8 +549,10 @@ done
 printf '%s\n' '[8/8] Mutation: the checks above must fail on a damaged compiler'
 build_mutant(){ # build_mutant <tag> <sed-expr>
     m="$1"
-    sed "$2" src/aster.cpp > "$OUT/$m.cpp"
-    if ! ${CXX:-c++} -std=c++17 -O0 -w -I src "$OUT/$m.cpp" -o "$OUT/$m.aster" 2>"$OUT/$m.err"; then
+    _rc=0; aster_mutant_sed "$2" "$OUT/$m.aster" "$OUT/mut-$m" >"$OUT/$m.err" 2>&1 || _rc=$?
+    if [ "$_rc" = 3 ]; then
+        echo "FAIL: mutation $m did not change the source (the guard is stale)" >&2; exit 1
+    elif [ "$_rc" != 0 ]; then
         echo "FAIL: mutant $m does not build" >&2; sed -n '1,3p' "$OUT/$m.err" >&2; exit 1
     fi
 }
@@ -620,7 +628,7 @@ must_diverge m4 ct_wide
 build_mutant m5 's|if(indirect\&\&e.k==Expr::FieldCall){|if(false)\{|'
 must_diverge m5 ct_ptr_host
 # m6: postfix() never builds a FieldCall — `h.cb(x)` stops parsing.
-build_mutant m6 's|E z(new Expr(Expr::FieldCall));|E z(new Expr(Expr::Field));|'
+build_mutant m6 's|E z(new Expr(x->k==Expr::Field?Expr::FieldCall:Expr::Call));|E z(new Expr(Expr::Field));|'
 must_not_compile m6 ct_probe
 
 printf '%s\n' 'ALL CALLBACK-TABLE CHECKS PASSED'

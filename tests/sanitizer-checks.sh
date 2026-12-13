@@ -58,6 +58,7 @@
 set -eu
 . tests/lib/tmpdir.sh
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 ROOT=$PWD
 
 REAL_CXX=${REAL_CXX:-${CXX:-c++}}
@@ -100,9 +101,9 @@ if ! $REAL_CXX $SAN_FLAGS "$WORK/probe.cpp" -o "$WORK/probe" 2>"$WORK/probe.log"
     echo "SKIP: ASan/UBSan toolchain unavailable: $(head -1 "$WORK/probe.log" 2>/dev/null)"
     exit 77
 fi
-if ! $REAL_CXX $SAN_FLAGS src/aster.cpp -o "$WORK/aster-asan" 2>"$WORK/build.log"; then
+if ! aster_build_all "$WORK/aster-asan" "$WORK/asan-obj" $SAN_FLAGS -w >"$WORK/build.log" 2>&1; then
     cat "$WORK/build.log" >&2
-    echo "FAIL: the sanitizer build of src/aster.cpp failed"
+    echo "FAIL: the sanitizer build of the compiler failed"
     exit 1
 fi
 "$WORK/aster-asan" --version 2>/dev/null | head -1
@@ -267,17 +268,24 @@ no_crash key
 echo "PASS: $n mutated keys, $OK accepted and $REJ rejected cleanly"
 
 printf '%s\n' '[7/9] Proof the sanitizer harness can fail: re-inject the nameLen bug'
-cp src/aster.cpp "$WORK/broken.cpp"
 BEFORE='if (nameAt > end || nameLen > end - nameAt) { err = "a central directory entry name runs past the directory"; return false; }'
 AFTER='if (false) { err = "a central directory entry name runs past the directory"; return false; }'
-grep -qF "$BEFORE" "$WORK/broken.cpp" \
+grep -rqF "$BEFORE" src \
     || { echo "FAIL: the nameLen bound is gone -- update this step, do not drop it" >&2; exit 1; }
-sed "s@$BEFORE@$AFTER@" "$WORK/broken.cpp" > "$WORK/broken.injected" \
-    || { echo "FAIL: sed injection failed"; exit 1; }
-mv "$WORK/broken.injected" "$WORK/broken.cpp"
-grep -qF "$AFTER" "$WORK/broken.cpp" \
+# Shadow tree with the bug re-injected, built with the sanitizer flags
+# on every TU (the cache objects are uninstrumented and cannot be reused).
+aster_shadow_init "$WORK/broken-shadow"
+BEFORE=$BEFORE AFTER=$AFTER python3 - "$WORK/broken-shadow" <<'PY'
+import os,pathlib,sys
+for p in sorted(pathlib.Path(sys.argv[1],'src').rglob('*')):
+    if p.is_file() and p.suffix in ('.cpp','.h','.hpp','.def'):
+        s=p.read_text(errors='replace')
+        if os.environ['BEFORE'] in s:
+            p.write_text(s.replace(os.environ['BEFORE'],os.environ['AFTER']))
+PY
+grep -rqF "$AFTER" "$WORK/broken-shadow/src" \
     || { echo "FAIL: the bug injection did not apply -- the proof would be vacuous"; exit 1; }
-if ! $REAL_CXX $SAN_FLAGS -I src "$WORK/broken.cpp" -o "$WORK/broken-asan" 2>"$WORK/broken-build.log"; then
+if ! (cd "$WORK/broken-shadow" && aster_build_all "$WORK/broken-asan" "$WORK/broken-obj" $SAN_FLAGS -w) >"$WORK/broken-build.log" 2>&1; then
     cat "$WORK/broken-build.log" >&2
     echo "FAIL: the injected-bug build failed"
     exit 1

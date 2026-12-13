@@ -24,6 +24,7 @@
 
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 OUT=${OUT:-tmp-syscall-io-checks}
 W="$OUT/work"
 mkdir -p "$W"; trap 'rm -rf "$OUT"' EXIT HUP INT TERM
@@ -380,12 +381,11 @@ printf '%s\n' '[5/5] Mutation probes: the aarch64 numbering and dispatch stay lo
 # (dirfd, path, flags) and never fills the stat buffer, so fstat_size's st_size
 # dump diverges from the C oracle (or errors). This is the exact bug that
 # shipped with the first cut of this feature.
-cp src/aster.cpp "$W/m_fstat.cpp"
-sed -i 's/syscallInsn(80,e\.args/syscallInsn(79,e.args/' "$W/m_fstat.cpp"
-if ! grep -q 'syscallInsn(79,e.args' "$W/m_fstat.cpp"; then
+_rc=0; aster_mutant_sed 's/syscallInsn(80,e\.args/syscallInsn(79,e.args/' "$OUT/aster_m_fstat" "$W/m_fstat-shadow" 2>/dev/null || _rc=$?
+if [ "$_rc" = 3 ]; then
     echo "FAIL: m_fstat — sed did not apply (the 80->79 renumber is gone?)" >&2; exit 1
 fi
-${CXX:-c++} -std=c++17 -O2 -w -I src "$W/m_fstat.cpp" -o "$OUT/aster_m_fstat" 2>/dev/null
+[ "$_rc" = 0 ] || { echo "FAIL: m_fstat mutant does not build" >&2; exit 1; }
 emit_case fstat_size
 if "$OUT/aster_m_fstat" build-elf "$W/fstat_size.ast" -o "$W/fstat_size.mab" >/dev/null 2>&1; then
     mrc=0
@@ -403,12 +403,11 @@ fi
 # m_read_dispatch: delete the read() dispatch block. read(...) is then an
 # undeclared function, so cat_stdin no longer compiles — the input primitive is
 # load-bearing, not accidentally satisfied some other way.
-cp src/aster.cpp "$W/m_read.cpp"
-sed -i '/if(e.name=="read"&&!functionArities.count(e.name)){/,/^                }$/d' "$W/m_read.cpp"
-if grep -q 'if(e.name=="read"&&!functionArities.count(e.name)){' "$W/m_read.cpp"; then
+_rc=0; aster_mutant_sed '/if(e.name=="read"&&!functionArities.count(e.name)){/,/^                }$/d' "$OUT/aster_m_read" "$W/m_read-shadow" 2>/dev/null || _rc=$?
+if [ "$_rc" = 3 ]; then
     echo "FAIL: m_read_dispatch — sed did not remove the read dispatch" >&2; exit 1
 fi
-${CXX:-c++} -std=c++17 -O2 -w -I src "$W/m_read.cpp" -o "$OUT/aster_m_read" 2>/dev/null
+[ "$_rc" = 0 ] || { echo "FAIL: m_read mutant does not build" >&2; exit 1; }
 emit_case cat_stdin
 if "$OUT/aster_m_read" build-elf "$W/cat_stdin.ast" -o "$W/cat_stdin.mab" >/dev/null 2>&1; then
     echo "FAIL: m_read_dispatch — cat_stdin still compiled without the read dispatch" >&2; exit 1
@@ -419,12 +418,11 @@ printf 'PASS: m_read_dispatch — removing the read dispatch breaks the compiler
 # The call then answers -ENOSYS (-38), so clock_mono's first check fails
 # and its exit status diverges from the C oracle (0). A wrong number is
 # exactly the silent breakage this suite exists to catch.
-cp src/aster.cpp "$W/m_clock.cpp"
-sed -i 's/syscallInsn(113,e\.args/syscallInsn(9999,e.args/' "$W/m_clock.cpp"
-if ! grep -q 'syscallInsn(9999,e.args' "$W/m_clock.cpp"; then
+_rc=0; aster_mutant_sed 's/syscallInsn(113,e\.args/syscallInsn(9999,e.args/' "$OUT/aster_m_clock" "$W/m_clock-shadow" 2>/dev/null || _rc=$?
+if [ "$_rc" = 3 ]; then
     echo "FAIL: m_clock_num — sed did not apply (the 113->9999 renumber is gone?)" >&2; exit 1
 fi
-${CXX:-c++} -std=c++17 -O2 -w -I src "$W/m_clock.cpp" -o "$OUT/aster_m_clock" 2>/dev/null
+[ "$_rc" = 0 ] || { echo "FAIL: m_clock mutant does not build" >&2; exit 1; }
 emit_case clock_mono
 if "$OUT/aster_m_clock" build-elf "$W/clock_mono.ast" -o "$W/clock_mono.mab" >/dev/null 2>&1; then
     mrc=0
@@ -441,12 +439,11 @@ fi
 
 # m_clock_dispatch: delete the clock_gettime() dispatch block. The call is
 # then an undeclared function, so clock_mono no longer compiles.
-cp src/aster.cpp "$W/m_clockd.cpp"
-sed -i '/if(e.name=="clock_gettime"&&!functionArities.count(e.name)){/,/^                }$/d' "$W/m_clockd.cpp"
-if grep -q 'if(e.name=="clock_gettime"&&!functionArities.count(e.name)){' "$W/m_clockd.cpp"; then
+_rc=0; aster_mutant_sed '/if(e.name=="clock_gettime"&&!functionArities.count(e.name)){/,/^                }$/d' "$OUT/aster_m_clockd" "$W/m_clockd-shadow" 2>/dev/null || _rc=$?
+if [ "$_rc" = 3 ]; then
     echo "FAIL: m_clock_dispatch — sed did not remove the clock_gettime dispatch" >&2; exit 1
 fi
-${CXX:-c++} -std=c++17 -O2 -w -I src "$W/m_clockd.cpp" -o "$OUT/aster_m_clockd" 2>/dev/null
+[ "$_rc" = 0 ] || { echo "FAIL: m_clockd mutant does not build" >&2; exit 1; }
 emit_case clock_mono
 if "$OUT/aster_m_clockd" build-elf "$W/clock_mono.ast" -o "$W/clock_mono.mab2" >/dev/null 2>&1; then
     echo "FAIL: m_clock_dispatch — clock_mono still compiled without the clock_gettime dispatch" >&2; exit 1

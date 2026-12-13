@@ -78,11 +78,12 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
+. tests/lib/srcs.sh
 
 export ASTER_KEY_DIR="$HOME/workspace/projects/Aster"
 ASTER_BIN="${ASTER_BIN:-$TMPD/aster-dcs}"
 COLD_BIN="${DC_COLD_BIN:-$TMPD/aster-dcs-base}"
-PROBE_SCRIPT="${DC_PROBE_SCRIPT:-$HOME/workspace/cold-compile/diag-cache-sharing/probes/make_probe_v4.py}"
+PROBE_SCRIPT="${DC_PROBE_SCRIPT:-tests/diag-probe.py}"
 W="$TMPD/dcs-checks"
 rm -rf "$W"; mkdir -p "$W"
 PASS_N=0
@@ -171,10 +172,7 @@ else
     # anonymous-namespace mangling seed follows the input file name, so
     # building the identical source as base.cpp hashes differently
     # (fe91530a… vs the §3 baseline 0c045c00…; verified 2026-11-28).
-    git show HEAD:src/aster.cpp > "$W/aster.cpp" || fail "could not read HEAD:src/aster.cpp for the cold binary"
-    # NOTE: aster.cpp lives in $W, not src/, so the sibling cn_*.hpp
-    # headers only resolve with -I src (same trap as the §1 probe build).
-    ${CXX:-c++} -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror -I src -o "$COLD_BIN" "$W/aster.cpp"
+    aster_cold_build "$COLD_BIN" "$W/cold-tree" || fail "could not build the cold binary from HEAD"
     printf '  %-44s %s\n' 'strict rebuild (cold binary, HEAD)' 'ok'
 fi
 [ "$(sha_file "$ASTER_BIN")" != "$(sha_file "$COLD_BIN")" ] || fail "ASTER_BIN hashes identically to COLD_BIN: no worktree change, suite would pass vacuously"
@@ -186,9 +184,11 @@ done
 grep -qF -- 'diagCache' src/aster.cpp src/common/common.cpp || fail "source guard missing: diagCache"
 ok 'source guards (pointer + owned fallback)'
 [ -f "$PROBE_SCRIPT" ] || fail "probe script missing: $PROBE_SCRIPT"
-python3 "$PROBE_SCRIPT" src/aster.cpp "$W/probe.cpp" > "$W/probe-gen.log" 2>&1 || fail "probe generation failed (see $W/probe-gen.log)"
+aster_shadow_init "$W/probe-shadow"
+python3 "$PROBE_SCRIPT" "$W/probe-shadow" > "$W/probe-gen.log" 2>&1 || fail "probe generation failed (see $W/probe-gen.log)"
 PROBE_BIN="$W/aster-dcs-probe"
-${CXX:-c++} -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror -I src -o "$PROBE_BIN" "$W/probe.cpp"
+_rc=0; aster_shadow_build "$W/probe-shadow" "$PROBE_BIN" > "$W/probe-build.log" 2>&1 || _rc=$?
+[ "$_rc" = 0 ] || fail "probe build failed (see $W/probe-build.log)"
 ok 'probe v4 regenerated + strict build'
 
 # ---------------------------------------------------------------------------

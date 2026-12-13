@@ -618,13 +618,10 @@ done
 printf '%s\n' '[7/7] Mutation: the checks above must fail on a damaged compiler'
 build_mutant(){ # build_mutant <tag> <sed-expr>
     m="$1"
-    if ! sed "$2" src/aster.cpp > "$OUT/$m.cpp"; then
-        echo "FAIL: mutation $m sed failed" >&2; exit 1
-    fi
-    if cmp -s src/aster.cpp "$OUT/$m.cpp"; then
+    _rc=0; aster_mutant_sed "$2" "$OUT/$m.aster" "$OUT/mut-$m" >"$OUT/$m.err" 2>&1 || _rc=$?
+    if [ "$_rc" = 3 ]; then
         echo "FAIL: mutation $m did not change the source (the guard is stale)" >&2; exit 1
-    fi
-    if ! ${CXX:-c++} -std=c++17 -O0 -w -I src "$OUT/$m.cpp" -o "$OUT/$m.aster" 2>"$OUT/$m.err"; then
+    elif [ "$_rc" != 0 ]; then
         echo "FAIL: mutant $m does not build" >&2; sed -n '1,3p' "$OUT/$m.err" >&2; exit 1
     fi
 }
@@ -667,7 +664,7 @@ must_not_compile m4 i64_widen_neg
 # the guard is ever removed, this row fails and the mutation must be
 # re-pointed at an emission-site width instead — which is exactly the
 # discipline the mutation layer exists to enforce.
-build_mutant m5 's/if((e.name=="load_i64"||e.name=="store_i64")&&!functionArities.count(e.name))return Ty::I64;//'
+build_mutant m5 's/if((e.name=="load_i64"||e.name=="store_i64"||e.name=="atomic_load_i64"||e.name=="atomic_store_i64")&&!functionArities.count(e.name))return Ty::I64;//'
 must_not_compile m5 i64_call_arith
 build_mutant m6 's/int v=gen(\*e.args\[1\],Ty::I64);int a=gen(\*e.args\[0\]);/int v=gen(*e.args[1]);int a=gen(*e.args[0]);/'
 must_diverge m6 i64_widen_neg

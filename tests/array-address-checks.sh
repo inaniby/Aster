@@ -36,6 +36,7 @@
 # *build*, so each layer that cannot run says SKIP and the rest still runs.
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 . tests/lib/baseline.sh
 CXX=${CXX:-c++}
 RUNNER=${RUNNER:-tests/run-aarch64.sh}
@@ -63,7 +64,7 @@ printf '%s\n' '[2/9] Source guards: the new rule and its three arms'
 # The predicate, and the reason it asks the length rather than the type.
 grep -qF 'bool arrayOperandOf(const Expr& e,Ty& elem,uint32_t& len){' src/sema/sema.h \
     || { echo 'FAIL: arrayOperandOf is gone' >&2; exit 1; }
-grep -qF "// v0.23.30-dev: is `e` the name of a fixed-length array" src/sema/sema.h \
+grep -qF '// v0.23.30-dev: is `e` the name of a fixed-length array' src/sema/sema.h \
     || { echo 'FAIL: the comment explaining why the length is asked is gone' >&2; exit 1; }
 # All three arms: a local T[N] (elem from b->elem, not from the decayed b->ty),
 # a global T[N], and a struct's array field.
@@ -473,18 +474,11 @@ must_differ() {   # must_differ <label> <want-from-the-real-compiler> <source>
 }
 mutate() {   # mutate <name> <sed-script> <expectation...>
     name=$1; script=$2; shift 2
-    cp src/aster.cpp "$OUT/mut.cpp"
-    if ! sed -i.bak "$script" "$OUT/mut.cpp" 2>/dev/null; then
-        echo "FAIL: mutant $name could not be applied" >&2; exit 1
-    fi
-    if ! $CXX -std=c++17 -O2 -w -I src "$OUT/mut.cpp" -o "$OUT/mut.aster" >"$OUT/mut.build" 2>&1; then
-        echo "FAIL: mutant $name does not build" >&2
-        # A mutant that could not be compiled is a broken *mutant*, not a
-        # caught rule: say so with the compiler's own words, and do not let a
-        # missing log turn into a second, unrelated error nobody can act on.
-        if [ -f "$OUT/mut.build" ]; then sed -n '1,3p' "$OUT/mut.build" >&2
-        else echo "  (the compiler produced no log: $CXX exited before writing one)" >&2; fi
-        exit 1
+    _rc=0; aster_mutant_sed "$script" "$OUT/mut.aster" "$OUT/mut-shadow" >"$OUT/mut.build" 2>&1 || _rc=$?
+    if [ "$_rc" = 3 ]; then
+        echo "FAIL: mutant $name changed nothing — its source pin is stale" >&2; exit 1
+    elif [ "$_rc" != 0 ]; then
+        echo "FAIL: mutant $name does not build" >&2; sed -n '1,3p' "$OUT/mut.build" >&2; exit 1
     fi
     "$@"
     printf '  %-34s caught\n' "$name"

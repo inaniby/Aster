@@ -492,27 +492,27 @@ fi
 # other half of an element read instead: its WIDTH. An i64 element loaded with
 # LDR W is sign-extended garbage at 64 bits (81/82/87).
 printf '%s\n' '[6/7] Mutation layer: 16 single-rule mutants, each must be caught'
-cp src/aster.cpp "$W/orig.cpp"
-n=0; pids=""
-drain() { for p in $pids; do wait "$p" || true; done; pids=""; }
+n=0
 while IFS='~' read -r label kind program codes; do
     [ -n "$label" ] || continue
     n=$((n+1))
     printf '%s\n' "$label"  > "$W/m$n.label"
     printf '%s\n' "$codes"  > "$W/m$n.codes"
+    # Serial shadow-tree mutants (post-split): the sed/awk program runs
+    # on every source file, only reached TUs recompile.  The old
+    # four-at-a-time single-file builds are gone with the single file.
     if [ "$kind" = sed ]; then
-        cp "$W/orig.cpp" "$W/m$n.cpp"
-        sed -i "$program" "$W/m$n.cpp"
+        _rc=0; aster_mutant_sed "$program" "$W/m$n-aster" "$W/m$n-shadow" >"$W/m$n.build.log" 2>&1 || _rc=$?
     else
-        awk "$program" "$W/orig.cpp" > "$W/m$n.cpp"
+        aster_shadow_init "$W/m$n-shadow"
+        for _f in $(cd "$W/m$n-shadow" && aster_src_files); do
+            awk "$program" "$W/m$n-shadow/$_f" > "$W/m$n-shadow/$_f.awk" && mv "$W/m$n-shadow/$_f.awk" "$W/m$n-shadow/$_f"
+        done
+        _rc=0; aster_shadow_build "$W/m$n-shadow" "$W/m$n-aster" >"$W/m$n.build.log" 2>&1 || _rc=$?
     fi
-    if diff -q "$W/orig.cpp" "$W/m$n.cpp" >/dev/null; then
+    if [ "$_rc" = 3 ]; then
         echo "FAIL: mutation '$label' did not apply (sed/awk matched nothing)" >&2; exit 1
     fi
-    # shellcheck disable=SC2086
-    c++ -std=c++17 -O2 -w -I src "$W/m$n.cpp" -o "$W/m$n-aster" 2>"$W/m$n.build.log" &
-    pids="$pids $!"
-    if [ $((n % 4)) -eq 0 ]; then drain; fi
 done <<'MUT_EOF'
 M1 wideOp drops const~sed~s/||constExceedsI32(a)||constExceedsI32(b)//~36 37
 M2a genBool cmp drops const~sed~s/constExceedsI32(\*e\.a)||constExceedsI32(\*e\.b)/false/~47
@@ -531,7 +531,6 @@ M13 pos threshold raised~sed~s/(p->n>0x7fffffffull)/(p->n>0x80000000ull)/~60
 M14 neg peel removed~sed~s/if(p->k==Expr::Neg){ neg=true; p=p->a.get(); }//~65
 M15 local var SXTW removed~sed~s/tyNeedsSignExtend64(slotType(slot))/false/~66 59
 MUT_EOF
-drain
 i=0; missing=""
 while [ "$i" -lt "$n" ]; do
     i=$((i+1))

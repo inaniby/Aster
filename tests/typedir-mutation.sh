@@ -19,16 +19,18 @@
 # i32) and fail for the wrong reason. An i64 field makes the default wrong.
 set -u
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
-SRC="$HERE/src/aster.cpp"
+SRC="$HERE/src/backend-aarch64/codegen.h"
 OUT="${OUT:-$(mktemp -d)}"
 CXX="${CXX:-g++}"
 STRICT="-std=c++17 -O2 -Wall -Wextra -pedantic -Werror"
 trap 'rm -rf "$OUT"' EXIT
 fail(){ echo "FAIL: $*" >&2; exit 1; }
+cd "$HERE"
+. tests/lib/srcs.sh
 
 # The guard must exist before anything else is worth measuring.
 grep -q 'TypedIR MISMATCH' "$SRC" \
-    || fail "the gen() contract guard is gone from src/aster.cpp"
+    || fail "the gen() contract guard is gone from src/backend-aarch64/codegen.h"
 
 # The probe: an i64 struct field read first (the mutation-2 discriminator),
 # then an i32 field store and a literal return (the mutation-1
@@ -54,17 +56,16 @@ fn main() : i32 {
 AST
 
 # Baseline: pristine source builds strict and the probe compiles silently.
-"$CXX" $STRICT "$SRC" -o "$OUT/aster" 2>/dev/null || fail "strict build of pristine source"
+"$CXX" $STRICT src/aster.cpp -o "$OUT/aster" 2>/dev/null || fail "strict build of pristine source"
 "$OUT/aster" build-obj "$OUT/probe.ast" -o "$OUT/probe.o" >/dev/null 2>&1 \
     || fail "pristine compiler rejected the probe"
 echo "PASS: pristine strict build and probe clean"
 
 # Mutation 1: annotate writes a wrong type into every node. The gen-entry
 # contract guard must abort with TypedIR MISMATCH, not silently generate.
-cp "$SRC" "$OUT/mut1.cpp"
-sed -i 's/^        e\.type=t;$/        e.type=Ty::I64;  \/\/ MUTATION1/' "$OUT/mut1.cpp"
-grep -q 'MUTATION1' "$OUT/mut1.cpp" || fail "mutation 1 did not apply"
-"$CXX" $STRICT -I "$HERE/src" "$OUT/mut1.cpp" -o "$OUT/aster_mut1" 2>/dev/null || fail "mutation 1 failed to build"
+_rc=0; aster_mutant_sed 's/^        e\.type=t;$/        e.type=Ty::I64;  \/\/ MUTATION1/' "$OUT/aster_mut1" "$OUT/mut1-shadow" >/dev/null 2>&1 || _rc=$?
+[ "$_rc" != 3 ] || fail "mutation 1 did not apply"
+[ "$_rc" = 0 ] || fail "mutation 1 failed to build"
 if "$OUT/aster_mut1" build-obj "$OUT/probe.ast" -o "$OUT/p1.o" >"$OUT/m1.log" 2>&1; then
     fail "mutation 1 (annotate writes Ty::I64) was NOT caught -- guard/annotate not consumed"
 fi
@@ -74,10 +75,9 @@ echo "PASS: mutation 1 (annotate corruption) caught by the contract guard"
 
 # Mutation 2: annotate never runs (stubbed to return before writing e.type), so
 # every node keeps the default I32. The guard must abort on the i64 field read.
-cp "$SRC" "$OUT/mut2.cpp"
-sed -i 's/^    Ty annotateExpr(Expr& e){$/    Ty annotateExpr(Expr\& e){ if(true) return Ty::I32;  \/\/ MUTATION2: no annotate/' "$OUT/mut2.cpp"
-grep -q 'MUTATION2' "$OUT/mut2.cpp" || fail "mutation 2 did not apply"
-"$CXX" $STRICT -I "$HERE/src" "$OUT/mut2.cpp" -o "$OUT/aster_mut2" 2>/dev/null || fail "mutation 2 failed to build"
+_rc=0; aster_mutant_sed 's/^    Ty annotateExpr(Expr& e){$/    Ty annotateExpr(Expr\& e){ if(true) return Ty::I32;  \/\/ MUTATION2: no annotate/' "$OUT/aster_mut2" "$OUT/mut2-shadow" >/dev/null 2>&1 || _rc=$?
+[ "$_rc" != 3 ] || fail "mutation 2 did not apply"
+[ "$_rc" = 0 ] || fail "mutation 2 failed to build"
 if "$OUT/aster_mut2" build-obj "$OUT/probe.ast" -o "$OUT/p2.o" >"$OUT/m2.log" 2>&1; then
     fail "mutation 2 (annotate removed) was NOT caught -- e.type not consumed"
 fi

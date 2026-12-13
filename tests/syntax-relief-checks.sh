@@ -32,6 +32,7 @@
 
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 OUT=${OUT:-tmp-syntax-relief-checks}
 W="$OUT/work"
 mkdir -p "$W"; trap 'rm -rf "$OUT"' EXIT HUP INT TERM
@@ -502,14 +503,10 @@ reject 'a bare 0x as an array length' rej_bare_hex_arrlen.ast 'hexadecimal liter
 # checking anything. Both mutations are exact reversions to v0.23.21-dev
 # behaviour: the mandatory `else`, and the decimal-only lexer.
 printf '%s\n' '[7/7] Mutation: the checks above must fail on a damaged compiler'
-if ! sed 's/if(eat(TK::Else)){/need(TK::Else,"expected else branch");if(1){/' \
-        src/aster.cpp > "$OUT/m1.cpp"; then
-    echo 'FAIL: mutation 1 sed failed' >&2; exit 1
-fi
-if cmp -s src/aster.cpp "$OUT/m1.cpp"; then
+_rc=0; aster_mutant_sed 's/if(eat(TK::Else)){/need(TK::Else,"expected else branch");if(1){/' "$OUT/m1.aster" "$OUT/mut1-shadow" >"$OUT/m1.err" 2>&1 || _rc=$?
+if [ "$_rc" = 3 ]; then
     echo 'FAIL: mutation 1 did not change the source (the guard is stale)' >&2; exit 1
-fi
-if ! ${CXX:-c++} -std=c++17 -O0 -w -I src "$OUT/m1.cpp" -o "$OUT/m1.aster" 2>"$OUT/m1.err"; then
+elif [ "$_rc" != 0 ]; then
     echo 'FAIL: mutant 1 does not build' >&2; sed -n '1,3p' "$OUT/m1.err" >&2; exit 1
 fi
 if "$OUT/m1.aster" build-elf "$W/plain_no_else.ast" -o "$OUT/m1.a64" >/dev/null 2>&1; then
@@ -519,14 +516,10 @@ printf '  %-40s the plain if is rejected again\n' 'else re-mandated (v0.23.21-de
 # v0.23.50-dev: the prefix test grew the 0b/0B arms for binary literals, so the
 # mutant now disables the whole test — the intent is unchanged (with it gone,
 # `0x10` lexes as `0` followed by the identifier `x10` and is a parse error).
-if ! sed "s/if(x==\"0\"&&(peek()=='x'||peek()=='X'||peek()=='b'||peek()=='B')){/if(false){/" \
-        src/aster.cpp > "$OUT/m2.cpp"; then
-    echo 'FAIL: mutation 2 sed failed' >&2; exit 1
-fi
-if cmp -s src/aster.cpp "$OUT/m2.cpp"; then
+_rc=0; aster_mutant_sed "s/if(x==\"0\"&&(peek()=='x'||peek()=='X'||peek()=='b'||peek()=='B')){/if(false){/" "$OUT/m2.aster" "$OUT/mut2-shadow" >"$OUT/m2.err" 2>&1 || _rc=$?
+if [ "$_rc" = 3 ]; then
     echo 'FAIL: mutation 2 did not change the source (the guard is stale)' >&2; exit 1
-fi
-if ! ${CXX:-c++} -std=c++17 -O0 -w -I src "$OUT/m2.cpp" -o "$OUT/m2.aster" 2>"$OUT/m2.err"; then
+elif [ "$_rc" != 0 ]; then
     echo 'FAIL: mutant 2 does not build' >&2; sed -n '1,3p' "$OUT/m2.err" >&2; exit 1
 fi
 if "$OUT/m2.aster" build-elf "$W/hex_small.ast" -o "$OUT/m2.a64" >/dev/null 2>&1; then

@@ -393,19 +393,19 @@ printf '  %-30s %s\n' "gcc differential cases" "$diff_n"
 # [8/9] Mutations. Each piece has to be load-bearing.
 printf '%s\n' '[8/9] The suite can still fail (six mutations)'
 mutate(){ # $1 = label, $2 = sed script
-    sed "$2" src/aster.cpp > "$OUT/$1.cpp"
-    if cmp -s src/aster.cpp "$OUT/$1.cpp"; then
+    _rc=0; aster_mutant_sed "$2" "$OUT/$1" "$OUT/mut-$1" 2>/dev/null || _rc=$?
+    if [ "$_rc" = 3 ]; then
         echo "FAIL: mutation $1 did not apply — blind" >&2; exit 1
+    elif [ "$_rc" != 0 ]; then
+        echo "FAIL: mutation $1 no longer compiles" >&2; exit 1
     fi
-    $CXX -std=c++17 -O2 -w -I src "$OUT/$1.cpp" -o "$OUT/$1" 2>/dev/null \
-        || { echo "FAIL: mutation $1 no longer compiles" >&2; exit 1; }
 }
 # (a) A char slot must reject an out-of-range constant. The check rides on
 # initializerFits(char), which has two paths: a bare-literal path (line ~873,
 # `if(t==Ty::Char)return (uint64_t)e.n<=255u;`) and a folded-expression path
 # (the switch case at ~894). Neutralise both so a literal assignment builds —
 # proving the refusal is load-bearing.
-mutate m1 '/static bool initializerFits/,/static bool caseValueFits/ { s/if(t==Ty::Char)return (uint64_t)e.n<=255u;/if(t==Ty::Char)return true;/; s/case Ty::Char:return folded>=0&&folded<=255;/case Ty::Char:return true;/; }'
+mutate m1 '/bool initializerFits/,/bool caseValueFits/ { s/if(t==Ty::Char)return (uint64_t)e.n<=255u;/if(t==Ty::Char)return true;/; s/case Ty::Char:return folded>=0&&folded<=255;/case Ty::Char:return true;/; }'
 printf '%s\n' 'fn main() : i32 { let c: char = 0; c = 300; return 0; }' > "$W/m1.ast"
 # The original refuses `c = 300`; the mutant accepts it, so it builds.
 if "$OUT/m1" build-elf "$W/m1.ast" -o "$W/m1" >/dev/null 2>&1; then
@@ -435,7 +435,7 @@ printf '  %-40s %s\n' 'c) char ceases to be a cast target' 'noticed'
 # rides on caseValueFits(char) returning false for the case value. Neutralise it
 # so a switch over a char with an out-of-range case builds — proving the case
 # refusal is load-bearing.
-mutate m4 '/static bool caseValueFits/,/^}/ s/case Ty::Char:return folded>=0&&folded<=255;/case Ty::Char:return true;/'
+mutate m4 '/bool caseValueFits/,/^}/ s/case Ty::Char:return folded>=0&&folded<=255;/case Ty::Char:return true;/'
 printf '%s\n' 'fn main() : i32 { let c: char = 0; switch (c) { case 300: return 0; } return 1; }' > "$W/m4.ast"
 # The original refuses `return 300;`; the mutant accepts it, so it builds.
 if "$OUT/m4" build-elf "$W/m4.ast" -o "$W/m4" >/dev/null 2>&1; then
@@ -448,8 +448,9 @@ fi
 # the mutant treats char as non-integer so tyAssignable to a char from an i32
 # constant now fails, and the witness does not build.
 mutate m5 's/|| t.k == Ty::Char //'
-printf '%s\n' "fn main() : i32 { let a: char = 'A'; return 0; }" > "$W/m5.ast"
-# The original builds; the mutant refuses the char slot, so it does not build.
+printf '%s\n' "fn main() : i32 { let a: char = 'A'; if (a) { return 1; } return 0; }" > "$W/m5.ast"
+# The original builds (char is an integer condition); the mutant refuses
+# the condition, so it does not build.
 if "$OUT/m5" build-elf "$W/m5.ast" -o "$W/m5" >/dev/null 2>&1; then
     echo 'FAIL: mutation (e) went unnoticed — tyIsInteger is not what admits char arithmetic' >&2; exit 1
 fi

@@ -214,8 +214,8 @@ fi
 # baseline.sh
 # ---------------------------------------------------------------------------
 BASE_TMP="$TMP/baseline"
-mkdir -p "$BASE_TMP/src" "$BASE_TMP/tests/baseline/v9.9-dev" "$BASE_TMP/examples"
-printf '%s\n' '#define ASTER_VERSION_STRING "9.9-dev"' > "$BASE_TMP/src/aster.cpp"
+mkdir -p "$BASE_TMP/src/common" "$BASE_TMP/tests/baseline/v9.9-dev" "$BASE_TMP/examples"
+printf '%s\n' '#define ASTER_VERSION_STRING "9.9-dev"' > "$BASE_TMP/src/common/common.h"
 : > "$BASE_TMP/examples/foo.ast"
 GOOD_SHA=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 
@@ -264,10 +264,10 @@ check_baseline "baseline fails when the version has no snapshot" 1 \
     "no frozen baseline for v9.9-dev"
 mv "$BASE_TMP/tests/baseline/v9.9-dev.off" "$BASE_TMP/tests/baseline/v9.9-dev"
 
-printf '%s\n' '/* no version here */' > "$BASE_TMP/src/aster.cpp"
+printf '%s\n' '/* no version here */' > "$BASE_TMP/src/common/common.h"
 check_baseline "baseline fails when ASTER_VERSION_STRING is missing" 1 \
     "cannot read ASTER_VERSION_STRING"
-printf '%s\n' '#define ASTER_VERSION_STRING "9.9-dev"' > "$BASE_TMP/src/aster.cpp"
+printf '%s\n' '#define ASTER_VERSION_STRING "9.9-dev"' > "$BASE_TMP/src/common/common.h"
 
 hardcoded=""
 for f in "$HERE"/*.sh; do
@@ -407,6 +407,9 @@ for f in "$ROOT"/tests/*.sh; do
         # it in CI would run all of them twice. The check below keeps that
         # claim true.
         smoke.sh)                     continue ;;
+        # Release tool, not a suite: it rewrites the tree (selftest is
+        # run by hand at bump time, docs/CONTRIBUTING.md).
+        bump-version.sh)              continue ;;
     esac
     orphans="$orphans $b"
 done

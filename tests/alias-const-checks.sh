@@ -509,12 +509,12 @@ printf '  %-30s %s\n' "gcc differential cases" "$diff_n"
 # [8/9] Mutations. Each piece has to be load-bearing.
 printf '%s\n' '[8/9] The suite can still fail (six mutations)'
 mutate(){ # $1 = label, $2 = sed script
-    sed "$2" src/aster.cpp > "$OUT/$1.cpp"
-    if cmp -s src/aster.cpp "$OUT/$1.cpp"; then
+    _rc=0; aster_mutant_sed "$2" "$OUT/$1" "$OUT/mut-$1" 2>/dev/null || _rc=$?
+    if [ "$_rc" = 3 ]; then
         echo "FAIL: mutation $1 did not apply — blind" >&2; exit 1
+    elif [ "$_rc" != 0 ]; then
+        echo "FAIL: mutation $1 no longer compiles" >&2; exit 1
     fi
-    $CXX -std=c++17 -O2 -w -I src "$OUT/$1.cpp" -o "$OUT/$1" 2>/dev/null \
-        || { echo "FAIL: mutation $1 no longer compiles" >&2; exit 1; }
 }
 # (a) An alias expands to whatever it was declared as — mutate that to "every
 # alias means i32". examples/type_alias.ast stops building.
@@ -642,13 +642,17 @@ printf '  %-30s %s\n' "baseline rows reproduced" "$rows"
 # 16-slot ANativeActivityCallbacks table (the old 7-slot install at 0..48
 # omitted onSaveInstanceState and onWindowFocusChanged), and that row was
 # re-pinned in this version's snapshot.
+# v0.24.0-dev (P5/P8): the same exclusion extends to the two TLS examples'
+# .build-obj_--pic rows — shared-object TLS moved to TLSDESC (bionic
+# refused the initial-exec form on device), which changes the PIC object
+# bytes; those rows were re-pinned in this version's snapshot.
 _cur_v=$(aster_baseline_version)
 _prev_v=$(ls tests/baseline/ | grep -v "^v${_cur_v}\$" | sort -V | tail -1)
 if [ -n "$_prev_v" ]; then
     PREV="tests/baseline/${_prev_v}/example-hashes.txt"
     if [ -f "$PREV" ]; then
         moved=$( (awk 'NR==FNR{a[$1]=$2;next} ($1 in a) && a[$1]!=$2 {print $1}' \
-                     "$PREV" "$OUT/hashes.filtered.txt" | grep -v '\.build-so$' | grep -v -e '^embed_align\.build-obj_--pic$' -e '^icon_text_demo\.build-obj_--pic$' -e '^lifecycle\.build-obj_--pic$') || true)
+                     "$PREV" "$OUT/hashes.filtered.txt" | grep -v '\.build-so$' | grep -v -e '^embed_align\.build-obj_--pic$' -e '^icon_text_demo\.build-obj_--pic$' -e '^lifecycle\.build-obj_--pic$' -e '^so_tls_demo\.build-obj_--pic$' -e '^tls_demo\.build-obj_--pic$') || true)
         prev_rows=$(wc -l < "$PREV")
         if [ -n "$moved" ]; then
             echo 'FAIL: this round moved bytes of a program written before it:' >&2

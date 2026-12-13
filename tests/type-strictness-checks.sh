@@ -300,14 +300,10 @@ mutant_refuses() {   # mutant_refuses <name> <source> <want>
 }
 mutate() {   # mutate <name> <perl -0pi script> <expectation...>
     name=$1; script=$2; shift 2
-    cp src/aster.cpp "$OUT/mut.cpp"
-    if ! perl -0pi -e "$script" "$OUT/mut.cpp" 2>"$OUT/mut.perl"; then
-        echo "FAIL: mutant $name could not be applied" >&2; sed -n '1,3p' "$OUT/mut.perl" >&2; exit 1
-    fi
-    if cmp -s src/aster.cpp "$OUT/mut.cpp"; then
+    _rc=0; aster_mutant_perl "$script" "$OUT/mut.aster" "$OUT/mut-shadow" >"$OUT/mut.build" 2>&1 || _rc=$?
+    if [ "$_rc" = 3 ]; then
         echo "FAIL: mutant $name did not change the source" >&2; exit 1
-    fi
-    if ! $CXX -std=c++17 -O2 -w -I src "$OUT/mut.cpp" -o "$OUT/mut.aster" >"$OUT/mut.build" 2>&1; then
+    elif [ "$_rc" != 0 ]; then
         echo "FAIL: mutant $name does not build" >&2; sed -n '1,3p' "$OUT/mut.build" >&2; exit 1
     fi
     "$@"

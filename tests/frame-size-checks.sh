@@ -32,6 +32,7 @@
 #       X30 at frame-8, FDE CFA 16384, stack args and main argc still arrive
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 # v0.23.77-dev (host adaptation): run AArch64 products through the shared
 # runner. It executes them natively on an AArch64/Termux host and under qemu
 # elsewhere, so the very same suite is valid on both kinds of machine.
@@ -165,10 +166,9 @@ chmod +x "$OUT/args.elf"; set +e; "$RUNNER" "$OUT/args.elf" x y; rc=$?; set -e
 printf '  %-40s %s\n' 'argc = 3 with two arguments' 'ok'
 
 printf '%s\n' '[9/15] mutation: the fixup recording is what lets the grid move'
-sed 's|if(!recordingScratch)return;|if(true)return;|' \
-    src/aster.cpp > "$OUT/mutant.cpp"
-grep -q 'if(true)return;' "$OUT/mutant.cpp" || fail 'the fixup-recording mutation stopped applying'
-$CXX -std=c++17 -O2 -w -I src "$OUT/mutant.cpp" -o "$OUT/mutant" || fail 'the mutant no longer compiles'
+_rc=0; aster_mutant_sed 's|if(!recordingScratch)return;|if(true)return;|' "$OUT/mutant" "$OUT/mut-shadow" 2>/dev/null || _rc=$?
+[ "$_rc" != 3 ] || fail 'the fixup-recording mutation stopped applying'
+[ "$_rc" = 0 ] || fail 'the mutant no longer compiles'
 "$OUT/mutant" build-elf --compact-frames "$OUT/leaf.ast" -o "$OUT/mut" >/dev/null 2>&1 || fail 'the mutant refused the caller example'
 mf=$(frame_of "$OUT/mut" caller)
 [ "$mf" = 8192 ] || fail "with no fixups recorded the caller's frame is $mf — the grid move is not driven by the recording"

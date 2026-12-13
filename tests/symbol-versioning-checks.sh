@@ -378,6 +378,12 @@ elif [ "$host_ok" = yes ]; then
     # file agree; len() calls the unversioned strlen import (11 characters).
     "$A" build-obj --pic examples/so_verstrlen.ast -o "$OUT/verstrlen.o" >/dev/null
     "$A" link-so "$OUT/verstrlen.o" -o "$OUT/verstrlen.so" --needed libc.so.6 >/dev/null
+    # The import auto-needed adds the bionic soname libc.so beside the
+    # explicit libc.so.6; on a glibc sysroot that name is an ld script,
+    # so give the loader an ELF under that name in $OUT.
+    if [ -f /usr/aarch64-linux-gnu/lib/libc.so.6 ]; then
+        ln -sf /usr/aarch64-linux-gnu/lib/libc.so.6 "$OUT/libc.so"
+    fi
     set +e
     out=$(LD_LIBRARY_PATH="$OUT" "$PWD/$RUNNER" "$OUT/so-init-host" "$OUT/verstrlen.so" len 11 2>&1); rc=$?
     set -e
@@ -463,11 +469,11 @@ printf '%s\n' '[9/9] The suite can still fail (mutation)'
 # own: the aux then claims index 1, which glibc's l_versions keeps reserved for
 # the unversioned form, so the VERNEED and the BASE form collide. The [4/9]
 # reader asserts vna_other == 3, so it must fail.
-sed 's|pv16(verNeed,22,3);|pv16(verNeed,22,1);|' src/aster.cpp > "$OUT/mutant.cpp"
-[ "$(grep -cF 'pv16(verNeed,22,1);' "$OUT/mutant.cpp")" = 2 ] \
+_rc=0; aster_mutant_sed 's|pv16(verNeed,22,3);|pv16(verNeed,22,1);|' "$OUT/mutant" "$OUT/mut-shadow" 2>/dev/null || _rc=$?
+[ "$_rc" != 3 ] || fail "the vna_other mutation stopped applying — the [9/9] guard is stale"
+[ "$(aster_count_oF 'pv16(verNeed,22,1);' "$OUT/mut-shadow/src/backend-aarch64/linker.cpp")" = 2 ] \
     || fail "the vna_other mutation stopped applying — the [9/9] guard is stale"
-${CXX:-c++} -std=c++17 -O2 -I src "$OUT/mutant.cpp" -o "$OUT/mutant" 2>/dev/null \
-    || fail "the vna_other mutation no longer compiles"
+[ "$_rc" = 0 ] || fail "the vna_other mutation no longer compiles"
 "$OUT/mutant" build-so examples/so_link_import.ast -o "$OUT/mut.so" --needed libdyn.so >/dev/null 2>&1
 # The mutant must be *rejected* by the same reader the suite uses: if the
 # reader still accepts the broken VERNEED index, the suite is not really

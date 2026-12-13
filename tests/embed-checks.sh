@@ -28,6 +28,7 @@
 #   6. compiler mutations, each a way to get the bytes subtly wrong
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 ROOT=$PWD  # absolute: the mutant builds below cd into $OUT/mut-*
 OUT=${OUT:-tmp-embed-checks}
 mkdir -p "$OUT"; trap 'rm -rf "$OUT"' EXIT HUP INT TERM
@@ -64,8 +65,7 @@ ${CXX:-c++} -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror src/aster.cpp -o "$A
 printf '%s\n' '[2/6] Source guards: @embed, @embed_len, dedup, global ptr init'
 grep -qF 'case Expr::Embed:{emitGlobalAddress(e.name);' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: @embed no longer emits the address of its rodata object' >&2; exit 1; }
-grep -qF 'if (kw.s != "embed" \
-    && kw.s != "embed_len")' src/parser/parser.h      || { echo 'FAIL: the @embed / @embed_len keyword check is gone' >&2; exit 1; }
+grep -qF 'if (kw.s != "embed" && kw.s != "embed_len")' src/parser/parser.h      || { echo 'FAIL: the @embed / @embed_len keyword check is gone' >&2; exit 1; }
 # A single-quoted shell string cannot hold a single quote, and half of these
 # messages are full of them, so the guards match the part that carries the
 # meaning and leave the punctuation to the compiler.
@@ -358,18 +358,28 @@ if ! command -v qemu-aarch64 > /dev/null 2>&1; then
 fi
 printf '%s\n' '[6/6] Compiler mutations: four ways to get the bytes wrong'
 python3 - "$OUT" <<'PY'
-import os, sys
+import os, sys, shutil, pathlib
 root = sys.argv[1]
-src = open('src/aster.cpp').read()
 
 def w(name, pairs):
-    s = src
-    for old, new in pairs:
-        assert s.count(old) == 1, 'anchor for %s appears %d times' % (name, s.count(old))
-        s = s.replace(old, new)
+    # Post-split: the mutant is a shadow copy of the whole src/ tree;
+    # each anchor must occur exactly once across the tree (the count
+    # the old single-file w() asserted on src/aster.cpp).
     d = os.path.join(root, 'mut-' + name)
-    os.makedirs(d, exist_ok=True)
-    open(os.path.join(d, 'aster.cpp'), 'w').write(s)
+    if os.path.exists(d):
+        shutil.rmtree(d)
+    shutil.copytree('src', os.path.join(d, 'src'))
+    files = [p for p in pathlib.Path(d, 'src').rglob('*')
+             if p.is_file() and p.suffix in ('.cpp', '.h', '.hpp', '.def')]
+    texts = {p: p.read_text(errors='replace') for p in files}
+    for old, new in pairs:
+        got = sum(s.count(old) for s in texts.values())
+        assert got == 1, 'anchor for %s appears %d times' % (name, got)
+        for p in files:
+            if old in texts[p]:
+                texts[p] = texts[p].replace(old, new)
+    for p in files:
+        p.write_text(texts[p])
 
 # 1. embed_len off by one: every loop stops one byte early and nothing looks wrong
 w('len-off-by-one', [
@@ -399,16 +409,8 @@ print('\n'.join(sorted(n for n in os.listdir(root) if n.startswith('mut-'))))
 PY
 
 for m in len-off-by-one no-dedup adds-nul ignores-embed-dir; do
-    # The mutant is a copy of src/aster.cpp in $OUT/mut-*, so the bilingual
-    # headers (src/cn_*.hpp/.cpp, pulled in via __has_include since the
-    # bilingual base) are only found with -I src — without it the build
-    # fails with 'aster_cn' not declared and, as a knock-on, the B-P4
-    # diagnostic-file helpers look unused. Same precedent as the other
-    # suites' mutant builds (e.g. lang-completion [9/9] uses -I src).
-    ( cd "$OUT/mut-$m" && c++ -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror \
-        -I "$ROOT/src" -o aster aster.cpp ) &
+    aster_shadow_build "$OUT/mut-$m" "$OUT/mut-$m/aster" >/dev/null 2>&1 || true
 done
-wait
 for m in len-off-by-one no-dedup adds-nul ignores-embed-dir; do
     [ -x "$OUT/mut-$m/aster" ] || { echo "FAIL: mutated compiler '$m' did not build"; exit 1; }
 done

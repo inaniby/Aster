@@ -15,6 +15,7 @@
 #       caught by layer [2]
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 # v0.23.77-dev (host adaptation): run AArch64 products through the shared
 # runner. It executes them natively on an AArch64/Termux host and under qemu
 # elsewhere, so the very same suite is valid on both kinds of machine.
@@ -110,7 +111,8 @@ printf '  %-40s %s\n' 'one parameter and a ptr argc refused' 'ok'
 printf '%s\n' '[8/9] the token generator agrees with the compiler'
 python3 - <<'PY' || exit 1
 import re
-src = open('src/aster.cpp').read()
+import pathlib
+src = '\n'.join(p.read_text(encoding='utf-8') for p in sorted(pathlib.Path('src').rglob('*')) if p.is_file() and p.suffix in ('.cpp', '.h', '.hpp'))  # post-split: the whole tree
 assert 'Do };' in src, 'TK::Do missing from the token enum'
 assert 'else if(x=="do")k=TK::Do;' in src, 'the lexer does not map `do`'
 gen = open('bootstrap/gen_lexer_names.py').read()
@@ -127,11 +129,9 @@ python3 bootstrap/gen_lexer_names.py --check >/dev/null || fail 'the generated r
 printf '  %-40s %s\n' '84 -> 86 kinds, 35 reserved words, --check clean' 'ok'
 
 printf '%s\n' '[9/9] mutation: continue in a do-while must reach the condition'
-sed 's|for(size_t at:loops.back().continues)patchBranch(at,condAt);|for(size_t at:loops.back().continues)patchBranch(at,bodyStart);|' \
-    src/aster.cpp > "$OUT/mutant.cpp"
-grep -q 'for(size_t at:loops.back().continues)patchBranch(at,bodyStart);' "$OUT/mutant.cpp" \
-    || fail 'the continue-target mutation stopped applying'
-$CXX -std=c++17 -O2 -w -I src "$OUT/mutant.cpp" -o "$OUT/mutant" || fail 'the mutant no longer compiles'
+_rc=0; aster_mutant_sed 's|for(size_t at:loops.back().continues)patchBranch(at,condAt);|for(size_t at:loops.back().continues)patchBranch(at,bodyStart);|' "$OUT/mutant" "$OUT/mut-shadow" 2>/dev/null || _rc=$?
+[ "$_rc" != 3 ] || fail 'the continue-target mutation stopped applying'
+[ "$_rc" = 0 ] || fail 'the mutant no longer compiles'
 printf 'fn main() : i32 { let i: i32 = 0; let s: i32 = 0; do { i = i + 1; if (i == 3) { continue; } s = s + 1; } while (i < 3); return s * 10 + i; }\n' > "$OUT/mut.ast"
 "$OUT/mutant" build-elf "$OUT/mut.ast" -o "$OUT/mut.elf" >/dev/null 2>&1 || fail 'the mutant refused the continue case'
 chmod +x "$OUT/mut.elf"

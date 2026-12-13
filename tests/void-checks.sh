@@ -395,12 +395,12 @@ printf '  %-30s %s\n' "gcc differential cases" "$diff_n"
 # [8/9] Mutations. Each piece has to be load-bearing.
 printf '%s\n' '[8/9] The suite can still fail (six mutations)'
 mutate(){ # $1 = label, $2 = sed script
-    sed "$2" src/aster.cpp > "$OUT/$1.cpp"
-    if cmp -s src/aster.cpp "$OUT/$1.cpp"; then
+    _rc=0; aster_mutant_sed "$2" "$OUT/$1" "$OUT/mut-$1" 2>/dev/null || _rc=$?
+    if [ "$_rc" = 3 ]; then
         echo "FAIL: mutation $1 did not apply — blind" >&2; exit 1
+    elif [ "$_rc" != 0 ]; then
+        echo "FAIL: mutation $1 no longer compiles" >&2; exit 1
     fi
-    $CXX -std=c++17 -O2 -w -I src "$OUT/$1.cpp" -o "$OUT/$1" 2>/dev/null \
-        || { echo "FAIL: mutation $1 no longer compiles" >&2; exit 1; }
 }
 # (a) A void function must not return a value. The refusal is enforced at
 # two sites: the dedicated Sema message (7936) and the integer/struct return

@@ -21,6 +21,7 @@
 # the rest still runs.
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 CXX=${CXX:-c++}
 RUNNER=${RUNNER:-tests/run-aarch64.sh}
 OUT=${OUT:-tmp-operator-checks}
@@ -331,11 +332,10 @@ fi
 if [ "$have_qemu" = yes ]; then
 printf '%s\n' '[8/8] Mutation: the checks above must fail on a damaged compiler'
 mutate() { # mutate <name> <sed-expr> <expected-value-source> <expected-value>
-    sed "$2" src/aster.cpp > "$OUT/m.cpp"
-    if cmp -s src/aster.cpp "$OUT/m.cpp"; then
+    _rc=0; aster_mutant_sed "$2" "$OUT/m.aster" "$OUT/mut-shadow" >"$OUT/m.err" 2>&1 || _rc=$?
+    if [ "$_rc" = 3 ]; then
         echo "FAIL: mutation $1 did not change the source (the guard is stale)" >&2; exit 1
-    fi
-    if ! $CXX -std=c++17 -O0 -w -I src "$OUT/m.cpp" -o "$OUT/m.aster" 2>"$OUT/m.err"; then
+    elif [ "$_rc" != 0 ]; then
         echo "FAIL: mutant $1 does not build" >&2; sed -n '1,3p' "$OUT/m.err" >&2; exit 1
     fi
     printf '%s\n' "$3" > "$OUT/m.ast"

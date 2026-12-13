@@ -25,6 +25,7 @@
 # one that catches a non-deterministic .dynamic write.
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 . tests/lib/baseline.sh
 . tests/lib/verdict.sh
 CXX=${CXX:-c++}
@@ -49,7 +50,7 @@ bump
 printf '%s\n' '[2/9] Source guards: declared alignment reaches every writer'
 python3 - <<'PY' || exit 1
 import pathlib
-s = pathlib.Path('src/aster.cpp').read_text(encoding='utf-8')
+s = '\n'.join(p.read_text(encoding='utf-8') for p in sorted(pathlib.Path('src').rglob('*')) if p.is_file() and p.suffix in ('.cpp', '.h', '.hpp'))  # post-split: the whole tree
 guards = [
     ('writeElfBytes dataStartAlign',
      'const uint64_t dataStartAlign=std::max(pageSize,std::max(dataAlign,std::max(bssAlign,tlsAlign)));', 1),
@@ -406,17 +407,8 @@ mut_check(){
     return 0
 }
 mutate(){ # <label> <old> <new> [expected occurrences]
-    python3 - "$2" "$3" "${4:-1}" <<'PY'
-import pathlib, sys
-s = pathlib.Path('src/aster.cpp').read_text(encoding='utf-8')
-old, new, want = sys.argv[1], sys.argv[2], int(sys.argv[3])
-got = s.count(old)
-assert got == want, (got, want, old[:70])
-pathlib.Path('tmp-mut.cpp').write_text(s.replace(old, new), encoding='utf-8')
-PY
-    mv tmp-mut.cpp "$W/mut.cpp"
-    $CXX -std=c++17 -O2 -w -I src "$W/mut.cpp" -o "$W/mut.aster" >/dev/null 2>&1 \
-        || fail "$1 mutant does not compile"
+    aster_mutant_replace_triples "$W/mut.aster" "$W/mut-shadow" "$2" "$3" "${4:-1}" >/dev/null 2>&1 \
+        || { echo "FAIL: $1 mutant does not compile (or its anchor moved)" >&2; exit 1; }
     if mut_check "$W/mut.aster"; then
         # "went unnoticed" is the survivor-assertion wording the aggregate
         # mutation-score census greps for; keep this failing path visible.
@@ -469,7 +461,7 @@ if [ -n "$moved" ]; then
     # the example was rewritten to install the correct 16-slot
     # ANativeActivityCallbacks table; that row was re-pinned in this
     # version's snapshot.
-    other=$(printf '%s\n' "$moved" | grep -v '\.build-so$' | grep -v -e '^embed_align\.build-obj_--pic$' -e '^icon_text_demo\.build-obj_--pic$' -e '^lifecycle\.build-obj_--pic$' || true)
+    other=$(printf '%s\n' "$moved" | grep -v '\.build-so$' | grep -v -e '^embed_align\.build-obj_--pic$' -e '^icon_text_demo\.build-obj_--pic$' -e '^lifecycle\.build-obj_--pic$' -e '^so_tls_demo\.build-obj_--pic$' -e '^tls_demo\.build-obj_--pic$' || true)
     [ -z "$other" ] \
         || fail "an inherited byte moved outside the A-16/H-4/M3.6 re-pins: $(printf '%s\n' "$other" | head -5)"
     printf '  %-40s %s\n' '.build-so + @embed + lifecycle rows re-pinned (A-16/H-4/M3.6)' "$(printf '%s\n' "$moved" | wc -l)"

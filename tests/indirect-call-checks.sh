@@ -652,13 +652,10 @@ done
 printf '%s\n' '[7/7] Mutation: the checks above must fail on a damaged compiler'
 build_mutant(){ # build_mutant <tag> <sed-expr>
     m="$1"
-    if ! sed "$2" src/aster.cpp > "$OUT/$m.cpp"; then
-        echo "FAIL: mutation $m sed failed" >&2; exit 1
-    fi
-    if cmp -s src/aster.cpp "$OUT/$m.cpp"; then
+    _rc=0; aster_mutant_sed "$2" "$OUT/$m.aster" "$OUT/mut-$m" >"$OUT/$m.err" 2>&1 || _rc=$?
+    if [ "$_rc" = 3 ]; then
         echo "FAIL: mutation $m did not change the source (the guard is stale)" >&2; exit 1
-    fi
-    if ! ${CXX:-c++} -std=c++17 -O0 -w -I src "$OUT/$m.cpp" -o "$OUT/$m.aster" 2>"$OUT/$m.err"; then
+    elif [ "$_rc" != 0 ]; then
         echo "FAIL: mutant $m does not build" >&2; sed -n '1,3p' "$OUT/$m.err" >&2; exit 1
     fi
 }
@@ -695,7 +692,7 @@ build_mutant m1 's/if(!indirectCallee(e.name))/if(true)/'
 must_not_compile m1 call_local
 build_mutant m2 's/emit(0xd63f0000u|(9u<<5));/emit(0xd61f0000u|(9u<<5));/'
 must_diverge m2 call_local
-build_mutant m3 's/if(indirect&&e.k!=Expr::FieldCall)emitCalleeAddr(9,e.name);/if(false)emitCalleeAddr(9,e.name);/'
+build_mutant m3 's/if(indirect&&e.k!=Expr::FieldCall&&!e.a)emitCalleeAddr(9,e.name);/if(false)emitCalleeAddr(9,e.name);/'
 must_diverge m3 call_local
 build_mutant m4 's/if(const Binding\* b=find(e.name)){/if(const Binding* b=find(e.name);false){/'
 must_not_compile m4 call_local

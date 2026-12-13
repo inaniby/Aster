@@ -25,6 +25,7 @@
 set -eu
 . tests/lib/tmpdir.sh
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 OUT=${OUT:-tmp-icon-checks}
 mkdir -p "$OUT"; trap 'rm -rf "$OUT"' EXIT HUP INT TERM
 
@@ -288,26 +289,28 @@ printf '%s\n' '[5/6] Compiler mutations: five ways to ship an invisible icon'
 # compile a variant, let it build an APK, and require the validator to reject it
 # for the specific reason that mutation is supposed to cause.
 python3 - "$OUT" <<'PY'
-import os, sys, shutil
+import os, sys, shutil, pathlib
 root = sys.argv[1]
-src = open('src/aster.cpp').read()
 
 def w(name, pairs):
-    s = src
-    for old, new in pairs:
-        assert s.count(old) == 1, 'anchor for %s appears %d times' % (name, s.count(old))
-        s = s.replace(old, new)
+    # Post-split: the mutant is a shadow copy of the whole src/ tree;
+    # each anchor must occur exactly once across the tree (the count
+    # the old single-file w() asserted on src/aster.cpp).
     d = os.path.join(root, 'mut-' + name)
-    os.makedirs(d, exist_ok=True)
-    open(os.path.join(d, 'aster.cpp'), 'w').write(s)
-    # aster.cpp #includes its bilingual-frontend siblings by quoted relative
-    # path (cn_*.hpp/.cpp, cn_keywords.def); a lone copy in mut-$name would
-    # fail __has_include and lose namespace aster_cn entirely, so copy them
-    # alongside. The mutation still only touches aster.cpp.
-    for f in ('cn_parser.hpp', 'cn_lexer.hpp', 'cn_lexer.cpp', 'cn_parser.cpp',
-              'cn_formatter.hpp', 'cn_formatter.cpp', 'cn_diagnostics.hpp',
-              'cn_keywords.def'):
-        shutil.copy(os.path.join('src', f), os.path.join(d, f))
+    if os.path.exists(d):
+        shutil.rmtree(d)
+    shutil.copytree('src', os.path.join(d, 'src'))
+    files = [p for p in pathlib.Path(d, 'src').rglob('*')
+             if p.is_file() and p.suffix in ('.cpp', '.h', '.hpp', '.def')]
+    texts = {p: p.read_text(errors='replace') for p in files}
+    for old, new in pairs:
+        got = sum(s.count(old) for s in texts.values())
+        assert got == 1, 'anchor for %s appears %d times' % (name, got)
+        for p in files:
+            if old in texts[p]:
+                texts[p] = texts[p].replace(old, new)
+    for p in files:
+        p.write_text(texts[p])
 
 # 1. no resources.arsc in the APK: the id has no table to resolve against
 w('no-arsc', [
@@ -337,11 +340,9 @@ w('no-icon-file', [
 print('\n'.join(sorted(os.listdir(root))))
 PY
 
-# Sequential: five parallel -O2 builds of this 32k-line TU OOM a 6 GB VM
-# (cc1plus killed), so build the mutants one at a time.
+# Sequential shadow-tree builds (five parallel -O2 builds OOM a 6 GB VM).
 for m in no-arsc bad-datatype int-hex-icon bad-png-crc no-icon-file; do
-    ( cd "$OUT/mut-$m" && c++ -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror \
-        -o aster aster.cpp )
+    aster_shadow_build "$OUT/mut-$m" "$OUT/mut-$m/aster" >/dev/null 2>&1 || true
 done
 for m in no-arsc bad-datatype int-hex-icon bad-png-crc no-icon-file; do
     [ -x "$OUT/mut-$m/aster" ] || { echo "FAIL: mutated compiler '$m' did not build"; exit 1; }

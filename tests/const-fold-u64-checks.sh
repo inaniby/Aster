@@ -20,6 +20,7 @@
 # every ELF writer; a coverage census; six mutations; the byte baseline.
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 . tests/lib/tools.sh
 . tests/lib/baseline.sh
 . tests/lib/verdict.sh
@@ -48,14 +49,14 @@ bump
 printf '%s\n' '[2/9] Source guards: one wrap flag, one folding-failure gate'
 python3 - <<'PY'
 import pathlib
-s = pathlib.Path('src/aster.cpp').read_text(encoding='utf-8')
+s = '\n'.join(p.read_text(encoding='utf-8') for p in sorted(pathlib.Path('src').rglob('*')) if p.is_file() and p.suffix in ('.cpp', '.h', '.hpp'))  # post-split: the whole tree
 guards = [
     ('u64Target parameter',            'int64_t foldConst(const Expr& e,bool u64Target=false){', 1),
     ('add wraps under u64',            'if(u64Target)return (int64_t)((uint64_t)a+(uint64_t)b);', 1),
     ('shl wraps under u64',            'if(u64Target)return (int64_t)((uint64_t)a<<b);', 1),
     ('u64 initializer slots',          'const int64_t value=foldConst(*init,ty.k==Ty::U64);', 2),
-    ('constantShape helper',           'static bool constantShape(const Expr& e){', 1),
-    ('foldedIndex helper',             'static bool foldedIndex(const Expr& index,int64_t& value){', 1),
+    ('constantShape helper',           'bool constantShape(const Expr& e){', 1),
+    ('foldedIndex helper',             'bool foldedIndex(const Expr& index,int64_t& value){', 1),
     ('one gate per bounds check',      'int64_t value=0;if(!foldedIndex(index,value))return;', 3),
     ('explicit folding-failure error', 'array index constant expression overflows or is invalid', 1),
     ('old silent bypass is gone',      'int64_t value=0;if(!constantInteger(index,value))return;', 0),
@@ -265,17 +266,8 @@ mut_check(){ # <mutant binary> -> 0 when the damaged compiler still behaves
     return 0
 }
 mutate(){ # <label> <old> <new> [expected occurrences]
-    python3 - "$2" "$3" "${4:-1}" <<'PY'
-import pathlib, sys
-s = pathlib.Path('src/aster.cpp').read_text(encoding='utf-8')
-old, new, want = sys.argv[1], sys.argv[2], int(sys.argv[3])
-got = s.count(old)
-assert got == want, (got, want, old[:70])
-pathlib.Path('tmp-mut.cpp').write_text(s.replace(old, new), encoding='utf-8')
-PY
-    mv tmp-mut.cpp "$W/mut.cpp"
-    $CXX -std=c++17 -O2 -w -I src "$W/mut.cpp" -o "$W/mut.aster" >/dev/null 2>&1 \
-        || { echo "FAIL: $1 mutant does not compile" >&2; exit 1; }
+    aster_mutant_replace_triples "$W/mut.aster" "$W/mut-shadow" "$2" "$3" "${4:-1}" >/dev/null 2>&1 \
+        || { echo "FAIL: $1 mutant does not compile (or its anchor moved)" >&2; exit 1; }
     if mut_check "$W/mut.aster"; then
         # "went unnoticed" is the survivor-assertion wording the aggregate
         # mutation-score census greps for; keep this failing path visible.

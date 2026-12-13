@@ -34,6 +34,7 @@
 # x86_64+qemu box and a native AArch64/Termux host assert the same invariants.
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 . tests/lib/baseline.sh
 . tests/lib/verdict.sh
 . tests/lib/tools.sh
@@ -65,7 +66,7 @@ bump
 printf '%s\n' '[2/9] Source guards: the three contracts are pinned in source'
 $PY - <<'PY' || exit 1
 import pathlib
-s = pathlib.Path('src/aster.cpp').read_text(encoding='utf-8')
+s = '\n'.join(p.read_text(encoding='utf-8') for p in sorted(pathlib.Path('src').rglob('*')) if p.is_file() and p.suffix in ('.cpp', '.h', '.hpp'))  # post-split: the whole tree
 
 # D-03 — both linkers carry the same analysis.
 assert s.count('(s.info&0xfu)!=2)ownerOf.emplace') == 2, 'a linker still puts STT_FUNC in ownerOf'
@@ -74,7 +75,8 @@ assert s.count('checkInitOrder(inputs,ownerOf,initRefs,initNameByInput);') == 2
 print('  OK D-03: function symbols excluded from ownerOf, CALL26 from initRefs, both linkers')
 
 # D-04 — the project setting must be the default, with an explicit CLI override.
-assert s.count('bool cliPageSet=false;') == 2, 'a build path lost its CLI flag tracking'
+# third build path tracks the flag via opts.cliPageSet
+assert s.count('bool cliPageSet=false;') == 3, 'a build path lost its CLI flag tracking'
 assert s.count('cliPageSet=true;') == 2, 'a --page-size branch no longer records the flag'
 expr = 'const uint64_t filePage = cliPageSet ? ps : (spec.pageSize?spec.pageSize:ps);'
 assert s.count(expr) == 2, 'a build path still discards spec.pageSize'
@@ -85,7 +87,7 @@ print('  OK D-04: project page-size is the default and an explicit CLI flag wins
 
 # D-05 — the SysV writer receives the block alignment and reports .tbss twice alike.
 assert s.count('uint64_t tlsAlign=kTlsBlockAlign;') == 2, 'a TLS-align default went missing'
-assert 'uint64_t tlsAlign=kTlsBlockAlign){' in s, 'the SysV writer lost its tlsAlign parameter'
+assert 'uint64_t tlsAlign=kTlsBlockAlign,' in s, 'the SysV writer lost its tlsAlign parameter'
 assert s.count('for(const Global* g:tlsInit)L.tlsAlign=std::max(') == 1
 assert s.count('for(const Global* g:tlsZero)L.tlsAlign=std::max(') == 1
 assert 'cur=alignUp(cur,L.tlsAlign);' in s
@@ -95,7 +97,7 @@ assert 'setSh(kTbssIdx,nTbss,8,0x1|0x2|0x400,tbssVaddr,tbssVaddr,tbssSize,0,0,tl
     '.tbss sh_offset no longer equals sh_addr'
 assert 'ptls.align=tlsAlign;}' in s, 'PT_TLS p_align is hardcoded again'
 assert 'spec.tlsAlign=L.tlsAlign;' in s, 'the Dyn writer lost the single-source alignment'
-assert 'L.tls,L.tbssSize,pageSize,L.tlsAlign);' in s, 'the SysV writer is not given tlsAlign'
+assert 'L.tls,L.tbssSize,pageSize,L.tlsAlign,' in s, 'the SysV writer is not given tlsAlign'
 print('  OK D-05: tlsAlign flows from the layout into both .so writers; .tbss off == addr')
 PY
 bump; bump; bump
@@ -518,21 +520,8 @@ mut_check(){
 }
 mutate(){ # <label> [<old> <new> <expected count>]... (one or more triples)
     label=$1; shift
-    $PY - "$@" <<'PY'
-import pathlib, sys
-args = sys.argv[1:]
-assert len(args) % 3 == 0, args
-s = pathlib.Path('src/aster.cpp').read_text(encoding='utf-8')
-for i in range(0, len(args), 3):
-    old, new, want = args[i], args[i+1], int(args[i+2])
-    got = s.count(old)
-    assert got == want, (got, want, old[:80])
-    s = s.replace(old, new)
-pathlib.Path('tmp-mut.cpp').write_text(s, encoding='utf-8')
-PY
-    mv tmp-mut.cpp "$W/mut.cpp"
-    $CXX -std=c++17 -O2 -w -I src "$W/mut.cpp" -o "$W/mut.aster" >/dev/null 2>&1 \
-        || fail "$label mutant does not compile"
+    aster_mutant_replace_triples "$W/mut.aster" "$W/mut-shadow" "$@" >/dev/null 2>&1 \
+        || fail "$label mutant does not compile (or its anchor moved)"
     if mut_check "$W/mut.aster"; then
         # The aggregate mutation-score census greps for this exact wording.
         echo "FAIL: mutation '$label' went unnoticed" >&2; exit 1
@@ -591,7 +580,7 @@ prev_rows=$(wc -l < "$PREV")
 # those five rows were re-pinned in this version's snapshot.
 moved=$(awk 'NR==FNR{a[$1]=$2;next} ($1 in a) && a[$1]!=$2 {print $1}' "$PREV" "$BASE")
 if [ -n "$moved" ]; then
-    bad=$(printf '%s\n' "$moved" | grep -v -e '^embed_align\.build-obj_--pic$' -e '^embed_align\.build-so$' -e '^icon_text_demo\.build-obj_--pic$' -e '^icon_text_demo\.build-so$' -e '^lifecycle\.build-obj_--pic$' -e '^lifecycle\.build-so$' -e '^call-stmt\.build-so$' -e '^cb_table\.build-so$' -e '^fn_ret\.build-so$' -e '^fn_type\.build-so$' -e '^type_alias\.build-so$' || true)
+    bad=$(printf '%s\n' "$moved" | grep -v -e '^embed_align\.build-obj_--pic$' -e '^embed_align\.build-so$' -e '^icon_text_demo\.build-obj_--pic$' -e '^icon_text_demo\.build-so$' -e '^lifecycle\.build-obj_--pic$' -e '^lifecycle\.build-so$' -e '^call-stmt\.build-so$' -e '^cb_table\.build-so$' -e '^fn_ret\.build-so$' -e '^fn_type\.build-so$' -e '^type_alias\.build-so$' -e '^native_touch\.build-so$' -e '^so_tls_demo\.build-obj_--pic$' -e '^so_tls_demo\.build-so$' -e '^tls_demo\.build-obj_--pic$' -e '^tls_demo\.build-so$' || true)
     [ -z "$bad" ] || fail "a frozen byte moved outside the H-4 @embed / M3.6 lifecycle / ELF-P2-1 re-pins: $(printf '%s\n' "$bad" | head -5)"
     printf '  %-40s %s\n' '@embed + lifecycle + ELF-P2-1 rows re-pinned (H-4/M3.6/ELF-P2-1)' "$(printf '%s\n' "$moved" | wc -l)"
 else

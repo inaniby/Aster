@@ -35,6 +35,7 @@
 
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 OUT=${OUT:-tmp-discard-call-checks}
 W="$OUT/work"
 mkdir -p "$W"; trap 'rm -rf "$OUT"' EXIT HUP INT TERM
@@ -362,7 +363,7 @@ reject "a discarded field call is still checked for argument count" \
     'struct H { cb: fn(i32) : i32 }
 fn impl(a: i32) : i32 { return a; }
 fn main() : i32 { let h: H = H { impl }; h.cb(1, 2); return 0; }' \
-    "wrong argument count calling field 'cb': expected 1, got 2"
+    "wrong argument count calling function pointer: expected 1, got 2"
 
 # ---------------------------------------------------------------------------
 # [7/8] Coverage map. Each named case reproduces a contract the feature has:
@@ -388,8 +389,10 @@ done
 printf '%s\n' '[8/8] Mutation: the checks above must fail on a damaged compiler'
 build_mutant(){ # build_mutant <tag> <sed-expr>
     m="$1"
-    sed "$2" src/aster.cpp > "$OUT/$m.cpp"
-    if ! ${CXX:-c++} -std=c++17 -O0 -w -I src "$OUT/$m.cpp" -o "$OUT/$m.aster" 2>"$OUT/$m.err"; then
+    _rc=0; aster_mutant_sed "$2" "$OUT/$m.aster" "$OUT/mut-$m" >"$OUT/$m.err" 2>&1 || _rc=$?
+    if [ "$_rc" = 3 ]; then
+        echo "FAIL: mutation $m did not change the source (the guard is stale)" >&2; exit 1
+    elif [ "$_rc" != 0 ]; then
         echo "FAIL: mutant $m does not build" >&2; sed -n '1,3p' "$OUT/$m.err" >&2; exit 1
     fi
 }

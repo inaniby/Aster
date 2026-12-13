@@ -26,6 +26,7 @@
 
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 OUT=${OUT:-tmp-heap-checks}
 W="$OUT/work"
 mkdir -p "$W"; trap 'rm -rf "$OUT"' EXIT HUP INT TERM
@@ -393,12 +394,11 @@ printf '%s\n' '[6/6] Mutation probes: the numbering, widths and dispatch stay lo
 # m_mmap_num: renumber mmap from 222 to 223. The call then fails (-ENOSYS or
 # worse), the intrinsic answers a negative as a ptr, and the poke faults —
 # mmap_anon's stdout goes empty and its exit status moves.
-cp src/aster.cpp "$W/m_mmap.cpp"
-sed -i 's/syscallInsn(222,e\.args/syscallInsn(223,e.args/' "$W/m_mmap.cpp"
-if ! grep -q 'syscallInsn(223,e.args' "$W/m_mmap.cpp"; then
+_rc=0; aster_mutant_sed 's/syscallInsn(222,e\.args/syscallInsn(223,e.args/' "$OUT/aster_m_mmap" "$W/m_mmap-shadow" 2>/dev/null || _rc=$?
+if [ "$_rc" = 3 ]; then
     echo "FAIL: m_mmap_num — sed did not apply (the 222 renumber is gone?)" >&2; exit 1
 fi
-${CXX:-c++} -std=c++17 -O2 -w -I src "$W/m_mmap.cpp" -o "$OUT/aster_m_mmap" 2>/dev/null
+[ "$_rc" = 0 ] || { echo "FAIL: m_mmap mutant does not build" >&2; exit 1; }
 emit_case mmap_anon
 if "$OUT/aster_m_mmap" build-elf "$W/mmap_anon.ast" -o "$W/mmap_anon.mab" >/dev/null 2>&1; then
     mrc=0
@@ -415,12 +415,11 @@ fi
 
 # m_brk_num: renumber brk from 214 to 215. The query then answers -ENOSYS as
 # a ptr, the growth request is computed off it, and the poke faults.
-cp src/aster.cpp "$W/m_brk.cpp"
-sed -i 's/syscallInsn(214,e\.args/syscallInsn(215,e.args/' "$W/m_brk.cpp"
-if ! grep -q 'syscallInsn(215,e.args' "$W/m_brk.cpp"; then
+_rc=0; aster_mutant_sed 's/syscallInsn(214,e\.args/syscallInsn(215,e.args/' "$OUT/aster_m_brk" "$W/m_brk-shadow" 2>/dev/null || _rc=$?
+if [ "$_rc" = 3 ]; then
     echo "FAIL: m_brk_num — sed did not apply (the 214 renumber is gone?)" >&2; exit 1
 fi
-${CXX:-c++} -std=c++17 -O2 -w -I src "$W/m_brk.cpp" -o "$OUT/aster_m_brk" 2>/dev/null
+[ "$_rc" = 0 ] || { echo "FAIL: m_brk mutant does not build" >&2; exit 1; }
 emit_case brk_grow
 if "$OUT/aster_m_brk" build-elf "$W/brk_grow.ast" -o "$W/brk_grow.mab" >/dev/null 2>&1; then
     mrc=0
@@ -440,12 +439,11 @@ fi
 # the guest mapping lives far above 4 GiB, so the poke lands on an unmapped
 # low address and faults. This is the bug class the 64-bit result read exists
 # to prevent, pinned so it can never regress silently.
-cp src/aster.cpp "$W/m_res.cpp"
-sed -i 's/tyIs64(resultTy)?0xaa0003e0u:0x2a0003e0u/0x2a0003e0u/' "$W/m_res.cpp"
-if grep -q 'tyIs64(resultTy)?0xaa0003e0u:0x2a0003e0u' "$W/m_res.cpp"; then
+_rc=0; aster_mutant_sed 's/tyIs64(resultTy)?0xaa0003e0u:0x2a0003e0u/0x2a0003e0u/' "$OUT/aster_m_res" "$W/m_res-shadow" 2>/dev/null || _rc=$?
+if [ "$_rc" = 3 ]; then
     echo "FAIL: m_mmap_result — sed did not apply (the result-width choice is gone?)" >&2; exit 1
 fi
-${CXX:-c++} -std=c++17 -O2 -w -I src "$W/m_res.cpp" -o "$OUT/aster_m_res" 2>/dev/null
+[ "$_rc" = 0 ] || { echo "FAIL: m_res mutant does not build" >&2; exit 1; }
 emit_case mmap_anon
 if "$OUT/aster_m_res" build-elf "$W/mmap_anon.ast" -o "$W/mmap_anon.rab" >/dev/null 2>&1; then
     mrc=0
@@ -462,12 +460,11 @@ fi
 # mmap_huge's 4 GiB length truncates to 0, the kernel answers EINVAL, and the
 # poke at the returned -22 faults — the length that matters is the one above
 # 32 bits, which is exactly what the wider staging carries.
-cp src/aster.cpp "$W/m_arg.cpp"
-sed -i 's/tyIs64(tys\[i\])?0xaa0003e0u/(tys[i]==Ty::Ptr)?0xaa0003e0u/' "$W/m_arg.cpp"
-if grep -q 'tyIs64(tys\[i\])?0xaa0003e0u' "$W/m_arg.cpp"; then
+_rc=0; aster_mutant_sed 's/tyIs64(tys\[i\])?0xaa0003e0u/(tys[i]==Ty::Ptr)?0xaa0003e0u/' "$OUT/aster_m_arg" "$W/m_arg-shadow" 2>/dev/null || _rc=$?
+if [ "$_rc" = 3 ]; then
     echo "FAIL: m_mmap_argwidth — sed did not apply (the i64 argument width is gone?)" >&2; exit 1
 fi
-${CXX:-c++} -std=c++17 -O2 -w -I src "$W/m_arg.cpp" -o "$OUT/aster_m_arg" 2>/dev/null
+[ "$_rc" = 0 ] || { echo "FAIL: m_arg mutant does not build" >&2; exit 1; }
 emit_case mmap_huge
 if "$OUT/aster_m_arg" build-elf "$W/mmap_huge.ast" -o "$W/mmap_huge.gab" >/dev/null 2>&1; then
     mrc=0
@@ -485,12 +482,11 @@ fi
 # m_mmap_dispatch: delete the mmap dispatch block from codegen. mmap(...) is
 # then an undeclared function, so mmap_anon no longer compiles — the heap
 # primitive is load-bearing, not accidentally satisfied some other way.
-cp src/aster.cpp "$W/m_disp.cpp"
-sed -i '/if(e.name=="mmap"&&!functionArities.count(e.name)){/,/^                }$/d' "$W/m_disp.cpp"
-if grep -q 'if(e.name=="mmap"&&!functionArities.count(e.name)){' "$W/m_disp.cpp"; then
+_rc=0; aster_mutant_sed '/if(e.name=="mmap"&&!functionArities.count(e.name)){/,/^                }$/d' "$OUT/aster_m_disp" "$W/m_disp-shadow" 2>/dev/null || _rc=$?
+if [ "$_rc" = 3 ]; then
     echo "FAIL: m_mmap_dispatch — sed did not remove the mmap dispatch" >&2; exit 1
 fi
-${CXX:-c++} -std=c++17 -O2 -w -I src "$W/m_disp.cpp" -o "$OUT/aster_m_disp" 2>/dev/null
+[ "$_rc" = 0 ] || { echo "FAIL: m_disp mutant does not build" >&2; exit 1; }
 emit_case mmap_anon
 if "$OUT/aster_m_disp" build-elf "$W/mmap_anon.ast" -o "$W/mmap_anon.dab" >/dev/null 2>&1; then
     echo "FAIL: m_mmap_dispatch — mmap_anon still compiled without the mmap dispatch" >&2; exit 1

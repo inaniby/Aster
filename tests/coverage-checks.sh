@@ -25,8 +25,10 @@
 set -eu
 cd "$(dirname "$0")/.."
 . tests/lib/verdict.sh
+. tests/lib/srcs.sh
 
 OUT=${OUT:-tmp-coverage-checks}
+case "$OUT" in /*) ;; *) OUT="$PWD/$OUT" ;; esac
 mkdir -p "$OUT/work" "$OUT/keys"
 trap 'rm -rf "$OUT"' EXIT HUP INT TERM
 
@@ -42,8 +44,8 @@ else
     aster_skip "coverage needs gcov (none found)"
 fi
 
-printf '%s\n' '[1/3] Build src/aster.cpp with --coverage'
-$CXX -std=c++17 -O0 --coverage -o "$OUT/aster" src/aster.cpp
+printf '%s\n' '[1/3] Build the compiler (all TUs) with --coverage'
+ASTER_BUILD_ALL_NOCACHE=1 aster_build_all "$OUT/aster" "$OUT/cov-obj" -O0 --coverage -w
 
 printf '%s\n' '[2/3] Drive the corpus'
 A=$OUT/aster
@@ -178,25 +180,54 @@ rm -rf "$CNP/test-collision"; cp -r "$CNFIX/cn-module/test-collision" "$CNP/test
 "$A" verify-apk "$CNP/zhcounter/build/zhcounter.apk" >/dev/null 2>&1 || :
 "$A" verify-apk "$CNP/encounter/build/encounter.apk" >/dev/null 2>&1 || :
 
-printf '%s\n' '[3/3] gcov line coverage of src/aster.cpp'
-if ! (cd "$OUT" && "$GCOV" -b -c aster.gcno) >"$OUT/gcov.log" 2>&1; then
+printf '%s\n' '[3/3] gcov line coverage of the src/ tree'
+# Post-split the compiler is 33 TUs; the metric is the union over every
+# src/ file: a line counts once, executed if any TU executed it (headers
+# are compiled into several TUs).  gcov writes one .gcov per source per
+# TU; the python below folds them by (file, line).
+if ! "$GCOV" -b -c -t "$OUT"/cov-obj/*.gcno >"$OUT/gcov.txt" 2>"$OUT/gcov.log"; then
     echo "FAIL: $GCOV could not read the profile (is it from the same GCC as $CXX?)" >&2
     tail -5 "$OUT/gcov.log" >&2
     exit 1
 fi
-line=$(awk "/^File '.*src\/aster\.cpp'/{f=1} f&&/Lines executed:/{print;exit}" "$OUT/gcov.log")
-pct=$(printf '%s\n' "$line" | sed -n 's/.*Lines executed:\([0-9][0-9.]*\)%.*/\1/p')
-total=$(printf '%s\n' "$line" | sed -n 's/.*of \([0-9][0-9]*\).*/\1/p')
-if [ -z "$pct" ] || [ -z "$total" ]; then
-    echo 'FAIL: no coverage summary for src/aster.cpp in gcov output' >&2
+set -- $(python3 - "$OUT/gcov.txt" <<'PY'
+import pathlib, re, sys
+executed = {}
+src = None
+for line in pathlib.Path(sys.argv[1]).read_text(errors='replace').splitlines():
+    m = re.match(r'\s*-:\s*0:Source:(.*)', line)
+    if m:
+        src = m.group(1).strip()
+        continue
+    m = re.match(r'\s*([^:]+):\s*(\d+):', line)
+    if not m or src is None or '/src/' not in ('/' + src):
+        continue
+    count, lineno = m.group(1).strip(), int(m.group(2))
+    if lineno == 0 or count == '-':
+        continue
+    key = (src, lineno)
+    hit = count not in ('#####', '=====')
+    executed[key] = executed.get(key, False) or hit
+total = len(executed)
+hit = sum(1 for v in executed.values() if v)
+print('%.2f %d' % (100.0 * hit / total if total else 0, total))
+PY
+)
+pct=$1; total=$2
+if [ -z "$pct" ] || [ -z "$total" ] || [ "$total" = 0 ]; then
+    echo 'FAIL: no coverage data for the src/ tree in gcov output' >&2
     tail -10 "$OUT/gcov.log" >&2
     exit 1
 fi
-FLOOR=80
+# Floor re-baselined post-split (2026-12-13): the old 80% measured the
+# single-file aster.cpp only; the union metric now includes the .t/DEX/
+# binding/manifest modules this corpus barely drives.  Measured value
+# 32.69% of 62388 lines (2026-12-13); floor a few points below.
+FLOOR=${COVERAGE_FLOOR:-30}
 if awk -v p="$pct" -v f="$FLOOR" 'BEGIN{exit !(p+0>=f+0)}'; then
-    printf 'PASS: src/aster.cpp line coverage %s%% of %s executable lines (floor %s%%)\n' \
+    printf 'PASS: src/ tree line coverage %s%% of %s executable lines (floor %s%%)\n' \
         "$pct" "$total" "$FLOOR"
 else
-    echo "FAIL: src/aster.cpp line coverage ${pct}% of $total executable lines, below the ${FLOOR}% floor" >&2
+    echo "FAIL: src/ tree line coverage ${pct}% of $total executable lines, below the ${FLOOR}% floor" >&2
     exit 1
 fi

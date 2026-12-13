@@ -35,6 +35,7 @@
 #      huge input stmt_list value is overwritten, never trusted.
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 CXX=${CXX:-g++}
 OUT=${OUT:-tmp-debuginfo-checks}
 rm -rf "$OUT"; mkdir -p "$OUT"
@@ -44,7 +45,7 @@ $CXX -std=c++17 -O2 -Wall -Wextra -pedantic -Werror src/aster.cpp -o "$OUT/aster
 ASTER="$OUT/aster"
 # The version the producer string must name, read from the source rather than
 # from a hard-coded literal, so bumping it cannot quietly break this check.
-VER=$(sed -n 's/^#define ASTER_VERSION_STRING "\(.*\)"$/\1/p' src/aster.cpp | head -1)
+VER=$(sed -n 's/^#define ASTER_VERSION_STRING "\(.*\)"$/\1/p' src/common/common.h | head -1)
 [ -n "$VER" ] || { echo "FAIL: could not read ASTER_VERSION_STRING"; exit 1; }
 
 if ! command -v python3 >/dev/null 2>&1; then
@@ -501,10 +502,9 @@ eqaddr "$(awk '{print $2}' "$OUT/units.pie")" "$(section_addr "$OUT/dbg.pie" .te
 # helper that returns an expression — the writer passes a byte offset
 # (v.byteOff for arrays, v.slot*8 for the rest), so the shift moves both
 # arms by one slot.
-sed 's|fbregOps(v.byteOff>=0?v.byteOff:v.slot\*8)|fbregOps(v.byteOff>=0?v.byteOff+8:v.slot*8+8)|' src/aster.cpp > "$OUT/mutant.cpp"
-grep -q 'v.byteOff+8:v.slot\*8+8' "$OUT/mutant.cpp" \
-    || fail "the shifted-slot mutation no longer applies to src/aster.cpp"
-$CXX -std=c++17 -O2 -w -I src "$OUT/mutant.cpp" -o "$OUT/aster-mutant"
+_rc=0; aster_mutant_sed 's|fbregOps(v.byteOff>=0?v.byteOff:v.slot\*8)|fbregOps(v.byteOff>=0?v.byteOff+8:v.slot*8+8)|' "$OUT/aster-mutant" "$OUT/mut-shadow" 2>/dev/null || _rc=$?
+[ "$_rc" != 3 ] || fail "the shifted-slot mutation no longer applies to the source tree"
+[ "$_rc" = 0 ] || fail "the shifted-slot mutant does not build"
 "$OUT/aster-mutant" build-elf "$SRC" -g -o "$OUT/mutant.elf" >/dev/null
 $DECODE --vars "$OUT/mutant.elf" > "$OUT/vars.mutant"
 # --- 10. a malformed .debug_info is refused (S-10) --------------------------------
@@ -587,8 +587,7 @@ stmt_link d7
 # ASan: the refusals above must come from the check, not from luck. The same
 # mutated objects under an AddressSanitizer build must report no memory
 # error (the pattern tests/elf-metadata-checks.sh uses).
-if [ "${ASTER_SKIP_ASAN:-}" != 1 ] && $CXX -std=c++17 -O1 -g -fsanitize=address \
-        -fno-omit-frame-pointer src/aster.cpp -o "$OUT/aster-asan" > "$OUT/asan-build.log" 2>&1; then
+if [ "${ASTER_SKIP_ASAN:-}" != 1 ] && aster_build_all "$OUT/aster-asan" "$OUT/asan-obj" -O1 -g -fsanitize=address -fno-omit-frame-pointer -w > "$OUT/asan-build.log" 2>&1; then
     for c in d3 d1 d4 d5 d10 d13; do
         ASAN_OPTIONS=detect_leaks=0 "$OUT/aster-asan" link-obj "$OUT/stmt-$c.o" \
             -o "$OUT/stmt-$c.asan.elf" > "$OUT/stmt-$c.asan.log" 2>&1 && rc=0 || rc=$?

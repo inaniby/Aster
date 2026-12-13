@@ -32,6 +32,7 @@
 # *build*, so each layer that cannot run says SKIP and the rest still runs.
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 . tests/lib/baseline.sh
 CXX=${CXX:-c++}
 RUNNER=${RUNNER:-tests/run-aarch64.sh}
@@ -339,19 +340,10 @@ must_differ() {   # must_differ <label> <want-from-the-real-compiler> <source>
 }
 mutate() {   # mutate <name> <sed-script> <expectation...>
     name=$1; script=$2; shift 2
-    cp src/aster.cpp "$OUT/mut.cpp"
-    if ! sed -i.bak "$script" "$OUT/mut.cpp" 2>/dev/null; then
-        echo "FAIL: mutant $name could not be applied" >&2; exit 1
-    fi
-    # v0.23.73-dev: a sed script that matches nothing still exits 0 and leaves
-    # the file byte-identical, so the "mutant" is really the unmodified compiler
-    # and every expectation below turns into a false positive (this is exactly
-    # how m5's stale pin to the removed MOVZ immediate went unnoticed). Require
-    # the script to change the source before compiling it.
-    if cmp -s "$OUT/mut.cpp" "$OUT/mut.cpp.bak"; then
+    _rc=0; aster_mutant_sed "$script" "$OUT/mut.aster" "$OUT/mut-shadow" >"$OUT/mut.build" 2>&1 || _rc=$?
+    if [ "$_rc" = 3 ]; then
         echo "FAIL: mutant $name changed nothing — its source pin is stale" >&2; exit 1
-    fi
-    if ! $CXX -std=c++17 -O2 -w -I src "$OUT/mut.cpp" -o "$OUT/mut.aster" >"$OUT/mut.build" 2>&1; then
+    elif [ "$_rc" != 0 ]; then
         echo "FAIL: mutant $name does not build" >&2; sed -n '1,3p' "$OUT/mut.build" >&2; exit 1
     fi
     "$@"
@@ -369,7 +361,7 @@ fn main() : i32 { let b: B; b.nums[0] = 1; return b.nums[0]; }'
 # m2: postfix() splits `.` and `[` into two passes again, so `s.xs[i].f`
 # fails to parse — the bracket after a field is no longer consumed.
 mutate 'm2: postfix splits . and [' \
-    's/while(cur().k==TK::Dot||cur().k==TK::LBracket||(cur().k==TK::LParen\&\&x->k==Expr::Field)){/while(cur().k==TK::Dot||(cur().k==TK::LParen\&\&x->k==Expr::Field)){/' \
+    's/while(cur().k==TK::Dot||cur().k==TK::LBracket||(cur().k==TK::LParen\&\&(x->k==Expr::Field||x->k==Expr::Call||x->k==Expr::Index||x->k==Expr::Deref||x->k==Expr::FieldCall))){/while(cur().k==TK::Dot||(cur().k==TK::LParen\&\&x->k==Expr::Field)){/' \
     must_not_compile 's.xs[i].f' 'struct V3 { a: i32 }
 struct B { pts: V3[2] }
 fn main() : i32 { let b: B; b.pts[1].a = 1; return b.pts[1].a; }'
@@ -417,7 +409,7 @@ fn main() : i32 { let cell: P = P { 42 };
 # m7: disabling the shared signed-widening predicate makes an i32 field element
 # read as zero-extended when the consumer wants 64 bits.
 mutate 'm7: i32 field element not widened' \
-    's/static bool tyNeedsSignExtend64(Ty t) { return tyIsSignedNarrow(t) || t.k == Ty::I32; }/static bool tyNeedsSignExtend64(Ty t) { return false; }/' \
+    's/inline bool tyNeedsSignExtend64(Ty t) { return tyIsSignedNarrow(t) || t.k == Ty::I32; }/inline bool tyNeedsSignExtend64(Ty t) { return false; }/' \
     must_differ 'i32 field element into i64' 64 'struct B { nums: i32[4] }
 fn main() : i32 { let b: B; b.nums[0] = 0 - 5;
     let x: i64 = b.nums[0];

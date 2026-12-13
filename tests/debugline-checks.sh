@@ -20,6 +20,7 @@
 #      object's final text address, and a shared object keeps the table too.
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 CXX=${CXX:-g++}
 OUT=${OUT:-tmp-debugline-checks}
 rm -rf "$OUT"; mkdir -p "$OUT"
@@ -236,11 +237,9 @@ got=$(awk '{print $2}' "$OUT/rows.so" | sort -n -u | tr '\n' ' ' | sed 's/ *$//'
 # A test that cannot fail is decoration. Shift every recorded line by one and
 # require the assertion above to notice; if the injected change ever stops
 # applying, this step fails so the guard gets fixed instead of quietly passing.
-sed 's|if(emitLineInfo&&s.line!=0)lineRows.push_back({(uint32_t)code.size(),s.line});|if(emitLineInfo\&\&s.line!=0)lineRows.push_back({(uint32_t)code.size(),s.line+1});|' \
-    src/aster.cpp > "$OUT/mutant.cpp"
-grep -q 's.line+1' "$OUT/mutant.cpp" \
-    || fail "the off-by-one mutation no longer applies to src/aster.cpp"
-$CXX -std=c++17 -O2 -w -I src "$OUT/mutant.cpp" -o "$OUT/aster-mutant"
+_rc=0; aster_mutant_sed 's|if(emitLineInfo&&s.line!=0)lineRows.push_back({(uint32_t)code.size(),s.line});|if(emitLineInfo\&\&s.line!=0)lineRows.push_back({(uint32_t)code.size(),s.line+1});|' "$OUT/aster-mutant" "$OUT/mut-shadow" 2>/dev/null || _rc=$?
+[ "$_rc" != 3 ] || fail "the off-by-one mutation no longer applies to the source tree"
+[ "$_rc" = 0 ] || fail "the off-by-one mutant does not build"
 "$OUT/aster-mutant" build-elf "$OUT/lines.ast" -g -o "$OUT/mutant.elf" >/dev/null
 $DECODE "$OUT/mutant.elf" > "$OUT/rows.mutant"
 mut=$(awk '{print $2}' "$OUT/rows.mutant" | sort -n -u | tr '\n' ' ' | sed 's/ *$//')

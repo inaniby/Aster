@@ -398,27 +398,27 @@ fi
 #     Four at a time: launching them all at once starved the box (measured).
 # ---------------------------------------------------------------------------
 printf '%s\n' '[6/7] Mutation layer: 6 mutants of the range test and the fallbacks'
-cp src/aster.cpp "$W/orig.cpp"
-n=0; pids=""
-drain() { for p in $pids; do wait "$p" || true; done; pids=""; }
+n=0
 while IFS='~' read -r label kind program codes; do
     [ -n "$label" ] || continue
     n=$((n+1))
     printf '%s\n' "$label"  > "$W/m$n.label"
     printf '%s\n' "$codes"  > "$W/m$n.codes"
+    # Serial shadow-tree mutants (post-split): the sed/awk program runs
+    # on every source file, only reached TUs recompile.  The old
+    # four-at-a-time single-file builds are gone with the single file.
     if [ "$kind" = sed ]; then
-        cp "$W/orig.cpp" "$W/m$n.cpp"
-        sed -i "$program" "$W/m$n.cpp"
+        _rc=0; aster_mutant_sed "$program" "$W/m$n-aster" "$W/m$n-shadow" >"$W/m$n.build.log" 2>&1 || _rc=$?
     else
-        awk "$program" "$W/orig.cpp" > "$W/m$n.cpp"
+        aster_shadow_init "$W/m$n-shadow"
+        for _f in $(cd "$W/m$n-shadow" && aster_src_files); do
+            awk "$program" "$W/m$n-shadow/$_f" > "$W/m$n-shadow/$_f.awk" && mv "$W/m$n-shadow/$_f.awk" "$W/m$n-shadow/$_f"
+        done
+        _rc=0; aster_shadow_build "$W/m$n-shadow" "$W/m$n-aster" >"$W/m$n.build.log" 2>&1 || _rc=$?
     fi
-    if diff -q "$W/orig.cpp" "$W/m$n.cpp" >/dev/null; then
+    if [ "$_rc" = 3 ]; then
         echo "FAIL: mutation '$label' did not apply (sed/awk matched nothing)" >&2; exit 1
     fi
-    # shellcheck disable=SC2086
-    c++ -std=c++17 -O2 -w -I src "$W/m$n.cpp" -o "$W/m$n-aster" 2>"$W/m$n.build.log" &
-    pids="$pids $!"
-    if [ $((n % 4)) -eq 0 ]; then drain; fi
 done <<'MUT_EOF'
 M1 I8/U8/char range test always true~sed~s/if(t==Ty::I8||t==Ty::U8||t==Ty::Char) return off<=4095u;/if(t==Ty::I8||t==Ty::U8||t==Ty::Char) return true;/~11 12
 M2 I8/U8/char limit raised past range~sed~s/if(t==Ty::I8||t==Ty::U8||t==Ty::Char) return off<=4095u;/if(t==Ty::I8||t==Ty::U8||t==Ty::Char) return off<=8190u;/~11 12
@@ -427,7 +427,6 @@ M4 store fallback stages the wrong offset~sed~s/emitAddOff(kGlobalBase,31,off);e
 M5 load fallback reads past the staged address~sed~s/emitAddOff(17,31,off);emit(loadAtT(reg,17,0,t));return;/emitAddOff(17,31,off);emit(loadAtT(reg,17,8,t));return;/~21 23 24
 M6 load side skips the range test~sed~s/if(stackOffFits(off,t)){emit(loadStackT(reg,off,t));return;}/if(true){emit(loadStackT(reg,off,t));return;}/~11 12 21 23 24 35
 MUT_EOF
-drain
 i=0; missing=""
 while [ "$i" -lt "$n" ]; do
     i=$((i+1))

@@ -595,21 +595,10 @@ must_differ() {   # must_differ <label> <want-from-the-real-compiler> <source>
 }
 mutate() {   # mutate <name> <sed-script> <expectation...>
     name=$1; script=$2; shift 2
-    cp src/aster.cpp "$OUT/mut.cpp"
-    # One sed program: a mutant that has to damage both passes, or the second
-    # of three identical lines, writes its substitutions with the usual `;`
-    # separator, so the script stays one word.
-    if ! sed -i.bak "$script" "$OUT/mut.cpp" 2>/dev/null; then
-        echo "FAIL: mutant $name could not be applied" >&2; exit 1
-    fi
-    # v0.23.73-dev: a sed script that matches nothing still exits 0 and leaves
-    # the file byte-identical, so the "mutant" is really the unmodified compiler
-    # and every expectation below becomes a false positive. Require the script
-    # to change the source before compiling it.
-    if cmp -s "$OUT/mut.cpp" "$OUT/mut.cpp.bak"; then
+    _rc=0; aster_mutant_sed "$script" "$OUT/mut.aster" "$OUT/mut-shadow" >"$OUT/mut.build" 2>&1 || _rc=$?
+    if [ "$_rc" = 3 ]; then
         echo "FAIL: mutant $name changed nothing — its source pin is stale" >&2; exit 1
-    fi
-    if ! $CXX -std=c++17 -O2 -w -I src "$OUT/mut.cpp" -o "$OUT/mut.aster" >"$OUT/mut.build" 2>&1; then
+    elif [ "$_rc" != 0 ]; then
         echo "FAIL: mutant $name does not build" >&2; sed -n '1,3p' "$OUT/mut.build" >&2; exit 1
     fi
     "$@"
@@ -666,7 +655,7 @@ fn main() : i32 { g[2].a = 5; return g[0].c; }'
 # the witness is refused in sema, so the rename-then-edit-then-restore trick
 # picks the second occurrence — sema's — exactly as m4 picks its second one.
 mutate 'm5: typeOf(Index) is i32 again' \
-    '0,/return ch.level+1<ch.dims->size()?Ty::Ptr:ch.elem;/s//ZZMUTZZ;/;0,/return ch.level+1<ch.dims->size()?Ty::Ptr:ch.elem;/s//return Ty::I32;/;0,/ZZMUTZZ/s//return ch.level+1<ch.dims->size()?Ty::Ptr:ch.elem;/' \
+    '/if(l>0)n=n->a.get();/,/return ch.level+1<ch.dims->size()?Ty::Ptr:ch.elem;/s/return ch.level+1<ch.dims->size()?Ty::Ptr:ch.elem;/return Ty::I32;/' \
     must_not_compile 'a Point from a Point element' 'struct Point { x: i32, y: i32 }
 fn main() : i32 { let p: Point[2] = Point { 0, 0 }; let c: Point = p[1]; return c.y; }'
 # m6: an element is not an lvalue again. isLValue is what `&` asks, so the

@@ -414,9 +414,10 @@ r 'union: first field is an array' \
 fn main() : i32 { let u: U = U { 1 }; return 0; }" \
 "union 'U' contains an array field and cannot be initialized by a literal"
 r 'union: too large' \
-"union U { a: i32[300], w: i32 }
+"struct L { a: i64[4194304] }
+union U { a: L[200], w: i32 }
 fn main() : i32 { return 0; }" \
-"union U is too large: field 'a' reaches offset 1200"
+"union U is too large: field 'a' reaches offset 6710886400"
 r 'union: non-literal global init' \
 "union U { w: i32, q: i64 }
 let g: U = 5;
@@ -482,12 +483,12 @@ printf '  %-30s %s\n' "gcc differential cases" "$diff_n"
 # `return` statement, so every mutant still compiles under -w.
 printf '%s\n' '[8/9] The suite can still fail (six mutations)'
 mutate(){ # $1 = label, $2 = sed script
-    sed "$2" src/aster.cpp > "$OUT/$1.cpp"
-    if cmp -s src/aster.cpp "$OUT/$1.cpp"; then
+    _rc=0; aster_mutant_sed "$2" "$OUT/$1" "$OUT/mut-$1" 2>/dev/null || _rc=$?
+    if [ "$_rc" = 3 ]; then
         echo "FAIL: mutation $1 did not apply — blind" >&2; exit 1
+    elif [ "$_rc" != 0 ]; then
+        echo "FAIL: mutation $1 no longer compiles" >&2; exit 1
     fi
-    $CXX -std=c++17 -O2 -w -I src "$OUT/$1.cpp" -o "$OUT/$1" 2>/dev/null \
-        || { echo "FAIL: mutation $1 no longer compiles" >&2; exit 1; }
 }
 # (a) The declaration bit decides whether an aggregate is a union. With it
 # forced off, `U { 5 }` is checked as a struct and refused for having one value
@@ -513,10 +514,10 @@ fi
 printf '  %-40s %s\n' 'b) value-count fork lost' 'noticed'
 # (c) XZR (reg 31) is what zeroes the union target. X0 is not zero, so the
 # emitted bytes must differ.
-mutate m3 's/storeAtT(31,17,b,Ty::I64)/storeAtT(0,17,b,Ty::I64)/'
+mutate m3 's/storeAtT(31,17,b-base,Ty::I64)/storeAtT(0,17,b-base,Ty::I64)/'
 # (d) The union branch of structHasArrayField only looks at the first member.
 # With it disabled, an array in a later member wrongly blocks the literal.
-mutate m4 '/static bool structHasArrayField/,/^}/ s/    if(s.isUnion){/    if(false){/'
+mutate m4 '/bool structHasArrayField/,/^}/ s/    if(s.isUnion){/    if(false){/'
 printf '%s\n' 'union U { w: i32, a: i32[4] } fn main() : i32 { let u: U = U { 5 }; return 0; }' > "$W/m4.ast"
 "$A" build-elf "$W/m4.ast" -o "$W/m4.orig" >/dev/null 2>&1 \
     || { echo 'FAIL: m4 witness does not build with the shipping compiler' >&2; exit 1; }

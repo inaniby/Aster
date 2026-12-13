@@ -367,16 +367,8 @@ mut_check(){ # $1 mutant binary -> 0 when every invariant still holds
     return 0
 }
 mutate(){ # $1 label, $2 old text, $3 new text
-    python3 - "$2" "$3" <<'PY'
-import pathlib, sys
-s = pathlib.Path('src/aster.cpp').read_text(encoding='utf-8')
-old, new = sys.argv[1], sys.argv[2]
-assert s.count(old) == 1, (s.count(old), old[:60])
-pathlib.Path('tmp-mut.cpp').write_text(s.replace(old, new), encoding='utf-8')
-PY
-    mv tmp-mut.cpp "$W/mut.cpp"
-    $CXX -std=c++17 -O2 -w -I src "$W/mut.cpp" -o "$W/mut.aster" >/dev/null 2>&1 \
-        || { echo "FAIL: $1 mutant does not compile" >&2; exit 1; }
+    aster_mutant_replace_triples "$W/mut.aster" "$W/mut-shadow" "$2" "$3" 1 >/dev/null 2>&1 \
+        || { echo "FAIL: $1 mutant does not compile (or its anchor moved)" >&2; exit 1; }
     if mut_check "$W/mut.aster"; then
         # "went unnoticed" is the survivor-assertion wording the aggregate
         # mutation-score census greps for; keep this failing path visible to it.

@@ -20,6 +20,7 @@
 #       statics would share one symbol and the suite must notice
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 # v0.23.77-dev (host adaptation): run AArch64 products through the shared
 # runner. It executes them natively on an AArch64/Termux host and under qemu
 # elsewhere, so the very same suite is valid on both kinds of machine.
@@ -125,10 +126,9 @@ rows=$(wc -l < "$base")
 ok '393 baseline rows unchanged'
 
 printf '%s\n' '[9/9] mutation: the sequence number keeps two statics apart'
-sed 's|"__aster_static_"+std::to_string(staticSeq++)+"_"+local|"__aster_static_"+local|' \
-    src/aster.cpp > "$OUT/mutant.cpp"
-cmp -s src/aster.cpp "$OUT/mutant.cpp" && fail 'the mangling mutation stopped applying'
-$CXX -std=c++17 -O2 -w -I src "$OUT/mutant.cpp" -o "$OUT/mutant" || fail 'the mutant compiler did not build'
+_rc=0; aster_mutant_sed 's|"__aster_static_"+std::to_string(staticSeq++)+"_"+local|"__aster_static_"+local|' "$OUT/mutant" "$OUT/mut-shadow" 2>/dev/null || _rc=$?
+[ "$_rc" != 3 ] || fail 'the mangling mutation stopped applying'
+[ "$_rc" = 0 ] || fail 'the mutant compiler did not build'
 set +e
 "$OUT/mutant" build-elf "$OUT/twon.ast" -o "$OUT/mut.elf" >"$OUT/mut.log" 2>&1; mrc=$?
 if [ "$mrc" = 0 ]; then

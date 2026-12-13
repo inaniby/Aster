@@ -25,6 +25,7 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
+. tests/lib/srcs.sh
 
 ASTER_BIN="${ASTER_BIN:-$TMPD/aster-apk-test}"
 SO="${SO:-$TMPD/aster-apk-test.so}"
@@ -46,7 +47,8 @@ rm -rf "$KEY_DIR" && mkdir -p "$KEY_DIR"
 echo "[2/7] v2 + v3 source guards"
 python3 - <<'PY'
 import sys
-src = open('src/aster.cpp').read()
+import pathlib
+src = '\n'.join(p.read_text(encoding='utf-8') for p in sorted(pathlib.Path('src').rglob('*')) if p.is_file() and p.suffix in ('.cpp', '.h', '.hpp'))  # post-split: the whole tree
 needles = [
     # APK Signing Block framing
     ('namespace APKv2', 'v2 signing module'),
@@ -77,7 +79,7 @@ needles = [
     ('release signing key not provided', 'release mode fails closed without a key'),
     ('--sign-mode', 'sign-mode CLI option'),
     ('--keystore-dir', 'keystore-dir CLI option'),
-    ('static int keygenCommand(', 'aster keygen'),
+    ('int keygenCommand(const std::string& projectDir, int bits, bool force) {', 'aster keygen'),
     ('millerRabin', 'prime generation for keygen'),
     ('namespace Verify', 'the built-in APK verifier'),
     ('Verify::verify(apk, log)', 'build-apk verifies the APK it just built'),
@@ -90,8 +92,11 @@ if missing:
 # after the v2 pair, and verify-apk requires it. What must never appear is
 # the wrong v3 ID (0x71777777, an error that circulated for a while) or v3.1
 # (Aster signs v1+v2+v3 only, so a v3.1 pair stays an unknown ID).
+# The verifier (src/verify) may name the v3.1 ID to recognise it; the
+# packager must never emit it, so this negative guard scopes to packaging.
+packager = open('src/packaging/packaging.cpp').read()
 for bad in ('0x71777777', '0x1b93ad61'):
-    if bad in src:
+    if bad in packager:
         print('FAIL: unexpected v3/v3.1 signature code in the packager (%s)' % bad)
         sys.exit(1)
 # nor may any key material still be compiled in: since v0.23.4 every APK is
@@ -327,17 +332,9 @@ echo "PASS: corrupted v2 signature rejected by the RSASSA-PKCS1-v1_5 verify"
 # the attribute is never really required.
 # ---------------------------------------------------------------------------
 echo "[5/7] compiler mutation: build aster without X-Android-APK-Signed"
-rm -rf $TMPD/aster-apk-mut && mkdir -p $TMPD/aster-apk-mut
-cp src/aster.cpp $TMPD/aster-apk-mut/
-python3 - <<'PY'
-import os
-p = os.environ["TMPD"]+"/aster-apk-mut/aster.cpp"
-s = open(p).read()
-old = '    sf += "X-Android-APK-Signed: 2,3\\r\\n";\n'
-assert old in s, 'anti-stripping attribute anchor not found'
-open(p, 'w').write(s.replace(old, ''))
-PY
-c++ -std=c++17 -O2 -Wall -Wextra -Werror -I src -o $TMPD/aster-apk-mut-bin $TMPD/aster-apk-mut/aster.cpp
+_rc=0; aster_mutant_replace_triples $TMPD/aster-apk-mut-bin $TMPD/aster-apk-mut \
+    '    sf += "X-Android-APK-Signed: 2,3\r\n";' '' 1 >/dev/null 2>&1 || _rc=$?
+[ "$_rc" = 0 ] || { echo "FAIL: anti-stripping attribute mutant does not build (anchor moved?)"; exit 1; }
 $TMPD/aster-apk-mut-bin build-so examples/so_math.ast -o $TMPD/aster-apk-mut.so > /dev/null
 rm -f $TMPD/aster-apk-mut.apk
 # Since v0.23.4 build-apk verifies the APK in memory before writing it, so the

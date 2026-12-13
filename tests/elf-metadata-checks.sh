@@ -53,6 +53,7 @@
 # baseline.
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 . tests/lib/baseline.sh
 CXX=${CXX:-c++}
 RUNNER=${RUNNER:-tests/run-aarch64.sh}
@@ -369,8 +370,7 @@ grep -q 'needs 8 bytes of .text' "$OUT/refuse.txt" \
 sed 's/^/  /' "$OUT/refuse.txt" | head -2
 # ASAN: the refusal has to come from the check, not from luck. A build with
 # AddressSanitizer must report no heap-buffer-overflow on the same input.
-if [ "${ASTER_SKIP_ASAN:-}" != 1 ] && $CXX -std=c++17 -O1 -g -fsanitize=address \
-        src/aster.cpp -o "$OUT/aster-asan" > "$OUT/asan-build.log" 2>&1; then
+if [ "${ASTER_SKIP_ASAN:-}" != 1 ] && aster_build_all "$OUT/aster-asan" "$OUT/asan-obj" -O1 -g -fsanitize=address -w > "$OUT/asan-build.log" 2>&1; then
     ASAN_OPTIONS=detect_leaks=0 "$OUT/aster-asan" link-obj "$OUT/tls.bad.o" \
         -o "$OUT/asan.elf" > "$OUT/asan.txt" 2>&1 && rc=0 || rc=$?
     [ "$rc" != 0 ] || { echo 'FAIL: the ASAN build accepted the tampered object' >&2; exit 1; }
@@ -439,14 +439,12 @@ printf '%s\n' '[8/9] The suite can still fail (three mutations)'
 # guard (r.type), so this mutation must neuter both checks; neutering only
 # parseObject leaves the downstream guard refusing the object and the
 # mutation invisible.
-sed -e 's|const uint64_t need=(type==kRelTlsOff)?8u:4u;|const uint64_t need=(type==kRelTlsOff)?4u:4u;|' \
-    -e 's|const uint64_t need=(r.type==kRelTlsOff)?8u:4u;|const uint64_t need=(r.type==kRelTlsOff)?4u:4u;|' \
-    src/aster.cpp > "$OUT/m1.cpp"
-grep -q '(type==kRelTlsOff)?4u:4u' "$OUT/m1.cpp" \
-    && grep -q '(r.type==kRelTlsOff)?4u:4u' "$OUT/m1.cpp" \
+_rc=0; aster_mutant_sed 's|const uint64_t need=(type==kRelTlsOff)?8u:4u;|const uint64_t need=(type==kRelTlsOff)?4u:4u;|;s|const uint64_t need=(r.type==kRelTlsOff)?8u:4u;|const uint64_t need=(r.type==kRelTlsOff)?4u:4u;|' "$OUT/m1" "$OUT/mut1-shadow" 2>/dev/null || _rc=$?
+[ "$_rc" != 3 ] || { echo 'FAIL: mutation (a) stopped applying' >&2; exit 1; }
+grep -q '(type==kRelTlsOff)?4u:4u' "$OUT/mut1-shadow/src/backend-aarch64/linker.cpp" \
+    && grep -q '(r.type==kRelTlsOff)?4u:4u' "$OUT/mut1-shadow/src/backend-aarch64/linker.cpp" \
     || { echo 'FAIL: mutation (a) stopped applying' >&2; exit 1; }
-$CXX -std=c++17 -O2 -w -I src "$OUT/m1.cpp" -o "$OUT/m1" 2>/dev/null \
-    || { echo 'FAIL: mutation (a) no longer compiles' >&2; exit 1; }
+[ "$_rc" = 0 ] || { echo 'FAIL: mutation (a) no longer compiles' >&2; exit 1; }
 if "$OUT/m1" link-obj "$OUT/tls.bad.o" -o "$OUT/m1.elf" >/dev/null 2>&1; then
     printf '  %-40s %s\n' 'mutation a) footprint back to 4 bytes' 'noticed ([5/9] catches it)'
 else
@@ -454,11 +452,9 @@ else
     exit 1
 fi
 # (b) sh_info back to the constant 1: readelf must warn again.
-sed 's|sh\[idxSym\].info=symBase;|sh[idxSym].info=1;|' src/aster.cpp > "$OUT/m2.cpp"
-grep -q 'sh\[idxSym\].info=1;' "$OUT/m2.cpp" \
-    || { echo 'FAIL: mutation (b) stopped applying' >&2; exit 1; }
-$CXX -std=c++17 -O2 -w -I src "$OUT/m2.cpp" -o "$OUT/m2" 2>/dev/null \
-    || { echo 'FAIL: mutation (b) no longer compiles' >&2; exit 1; }
+_rc=0; aster_mutant_sed 's|sh\[idxSym\].info=symBase;|sh[idxSym].info=1;|' "$OUT/m2" "$OUT/mut2-shadow" 2>/dev/null || _rc=$?
+[ "$_rc" != 3 ] || { echo 'FAIL: mutation (b) stopped applying' >&2; exit 1; }
+[ "$_rc" = 0 ] || { echo 'FAIL: mutation (b) no longer compiles' >&2; exit 1; }
 "$OUT/m2" build-obj --pic -g "$OUT/full.ast" -o "$OUT/m2.o" >/dev/null 2>&1
 # v0.23.77-dev (audit): the "local symbol" complaint is GNU readelf's own
 # diagnostic; LLVM's readelf (the only readelf on a Termux host) stays quiet,
@@ -475,12 +471,9 @@ else
     printf '  %-40s %s\n' 'mutation b) sh_info back to 1' 'skipped (no GNU readelf)'
 fi
 # (c) .hash entsize back to 0: the decoder must object.
-sed 's|setSh(S_HASH,5,0x2,hashOff,hashOff,hashSize,S_DYNSYM,0,4,4);|setSh(S_HASH,5,0x2,hashOff,hashOff,hashSize,S_DYNSYM,0,4,0);|' \
-    src/aster.cpp > "$OUT/m3.cpp"
-grep -q 'S_DYNSYM,0,4,0);' "$OUT/m3.cpp" \
-    || { echo 'FAIL: mutation (c) stopped applying' >&2; exit 1; }
-$CXX -std=c++17 -O2 -w -I src "$OUT/m3.cpp" -o "$OUT/m3" 2>/dev/null \
-    || { echo 'FAIL: mutation (c) no longer compiles' >&2; exit 1; }
+_rc=0; aster_mutant_sed 's|setSh(S_HASH,5,0x2,hashOff,hashOff,hashSize,S_DYNSYM,0,4,4);|setSh(S_HASH,5,0x2,hashOff,hashOff,hashSize,S_DYNSYM,0,4,0);|' "$OUT/m3" "$OUT/mut3-shadow" 2>/dev/null || _rc=$?
+[ "$_rc" != 3 ] || { echo 'FAIL: mutation (c) stopped applying' >&2; exit 1; }
+[ "$_rc" = 0 ] || { echo 'FAIL: mutation (c) no longer compiles' >&2; exit 1; }
 "$OUT/m3" build-so --soname libm3.so "$OUT/sofull.ast" -o "$OUT/m3.so" >/dev/null 2>&1
 if python3 "$OUT/decode.py" check "$OUT/m3.so" mutant-c | grep -q 'BAD:'; then
     printf '  %-40s %s\n' 'mutation c) .hash entsize back to 0' 'noticed'

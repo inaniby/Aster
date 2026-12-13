@@ -489,13 +489,10 @@ must_differ() {   # must_differ <label> <want-from-the-real-compiler> <source>
 }
 mutate() {   # mutate <name> <sed-script> <expectation...>
     name=$1; script=$2; shift 2
-    cp src/aster.cpp "$OUT/mut.cpp"
-    # One sed program: a mutant that has to damage both passes writes its two
-    # substitutions with the usual `;` separator, so the script stays one word.
-    if ! sed -i.bak "$script" "$OUT/mut.cpp" 2>/dev/null; then
-        echo "FAIL: mutant $name could not be applied" >&2; exit 1
-    fi
-    if ! $CXX -std=c++17 -O2 -w -I src "$OUT/mut.cpp" -o "$OUT/mut.aster" >"$OUT/mut.build" 2>&1; then
+    _rc=0; aster_mutant_sed "$script" "$OUT/mut.aster" "$OUT/mut-shadow" >"$OUT/mut.build" 2>&1 || _rc=$?
+    if [ "$_rc" = 3 ]; then
+        echo "FAIL: mutant $name changed nothing — its source pin is stale" >&2; exit 1
+    elif [ "$_rc" != 0 ]; then
         echo "FAIL: mutant $name does not build" >&2; sed -n '1,3p' "$OUT/mut.build" >&2; exit 1
     fi
     "$@"
@@ -580,7 +577,7 @@ mutate 'm11: both drop the array check' \
 # possible withdrawal, and the one that would silently restore truncation
 # everywhere, globals included.
 mutate 'm12: initializerFits always true' \
-    's/static bool initializerFits(Ty t,const Expr& e,int64_t folded){/static bool initializerFits(Ty t,const Expr\& e,int64_t folded){return true;/' \
+    's/bool initializerFits(Ty t,const Expr& e,int64_t folded){/bool initializerFits(Ty t,const Expr\& e,int64_t folded){return true;/' \
     must_now_compile 'global u32 = 0 - 1' 'let b: u32 = 0 - 1;
 fn main() : i32 { return 0; }'
 printf '%s\n' 'PASS: twelve mutated compilers each lose exactly one rule, and the checks notice'

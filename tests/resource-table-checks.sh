@@ -34,6 +34,7 @@
 set -eu
 . tests/lib/tmpdir.sh
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 OUT=${OUT:-tmp-restable-checks}
 mkdir -p "$OUT"; trap 'rm -rf "$OUT"' EXIT HUP INT TERM
 
@@ -221,17 +222,27 @@ check_msg 'a duplicate resource' 'duplicate --string resource' --string "a=1" --
 
 printf '%s\n' '[5/6] Compiler mutations and an external witness'
 python3 - "$OUT" <<'PY'
-import os, sys
+import os, sys, shutil, pathlib
 root = sys.argv[1]
-src = open('src/aster.cpp').read()
 def w(name, pairs):
-    s = src
-    for old, new in pairs:
-        assert s.count(old) == 1, 'anchor for %s appears %d times' % (name, s.count(old))
-        s = s.replace(old, new)
+    # Post-split: the mutant is a shadow copy of the whole src/ tree;
+    # each anchor must occur exactly once across the tree (the count
+    # the old single-file w() asserted on src/aster.cpp).
     d = os.path.join(root, 'mut-' + name)
-    os.makedirs(d, exist_ok=True)
-    open(os.path.join(d, 'aster.cpp'), 'w').write(s)
+    if os.path.exists(d):
+        shutil.rmtree(d)
+    shutil.copytree('src', os.path.join(d, 'src'))
+    files = [p for p in pathlib.Path(d, 'src').rglob('*')
+             if p.is_file() and p.suffix in ('.cpp', '.h', '.hpp', '.def')]
+    texts = {p: p.read_text(errors='replace') for p in files}
+    for old, new in pairs:
+        got = sum(s.count(old) for s in texts.values())
+        assert got == 1, 'anchor for %s appears %d times' % (name, got)
+        for p in files:
+            if old in texts[p]:
+                texts[p] = texts[p].replace(old, new)
+    for p in files:
+        p.write_text(texts[p])
 
 # 1. the literal in the manifest drifting away from the table: the one failure
 #    mode the "two copies of one name" argument warns about, made real
@@ -254,10 +265,8 @@ w('one-type', [
 print('\n'.join(sorted(n for n in os.listdir(root) if n.startswith('mut-'))))
 PY
 for m in label-mismatch label-is-icon one-type; do
-    ( cd "$OUT/mut-$m" && c++ -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror \
-        -o aster aster.cpp ) &
+    aster_shadow_build "$OUT/mut-$m" "$OUT/mut-$m/aster" >/dev/null 2>&1 || true
 done
-wait
 for m in label-mismatch label-is-icon one-type; do
     [ -x "$OUT/mut-$m/aster" ] || { echo "FAIL: mutated compiler '$m' did not build"; exit 1; }
 done

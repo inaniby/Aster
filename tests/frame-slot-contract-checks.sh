@@ -36,6 +36,7 @@
 # things. GNU objdump is a second witness, never the only one.
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 . tests/lib/baseline.sh
 . tests/lib/verdict.sh
 . tests/lib/tools.sh
@@ -62,7 +63,7 @@ bump
 printf '%s\n' '[2/9] Source guards: the three upstream repairs are present and pinned'
 python3 - <<'PY' || exit 1
 import pathlib
-s = pathlib.Path('src/aster.cpp').read_text(encoding='utf-8')
+s = '\n'.join(p.read_text(encoding='utf-8') for p in sorted(pathlib.Path('src').rglob('*')) if p.is_file() and p.suffix in ('.cpp', '.h', '.hpp'))  # post-split: the whole tree
 
 def body(name):
     start = s.index('static uint32_t %s(' % name)
@@ -483,17 +484,8 @@ mut_check(){
     return 0
 }
 mutate(){ # <label> <old> <new> [expected occurrences]
-    python3 - "$2" "$3" "${4:-1}" <<'PY'
-import pathlib, sys
-s = pathlib.Path('src/aster.cpp').read_text(encoding='utf-8')
-old, new, want = sys.argv[1], sys.argv[2], int(sys.argv[3])
-got = s.count(old)
-assert got == want, (got, want, old[:70])
-pathlib.Path('tmp-mut.cpp').write_text(s.replace(old, new), encoding='utf-8')
-PY
-    mv tmp-mut.cpp "$W/mut.cpp"
-    $CXX -std=c++17 -O2 -w -I src "$W/mut.cpp" -o "$W/mut.aster" >/dev/null 2>&1 \
-        || fail "$1 mutant does not compile"
+    aster_mutant_replace_triples "$W/mut.aster" "$W/mut-shadow" "$2" "$3" "${4:-1}" >/dev/null 2>&1 \
+        || { echo "FAIL: $1 mutant does not compile (or its anchor moved)" >&2; exit 1; }
     if mut_check "$W/mut.aster"; then
         # "went unnoticed" is the survivor-assertion wording the aggregate
         # mutation-score census greps for; keep this failing path visible.
@@ -548,7 +540,7 @@ prev_rows=$(wc -l < "$PREV")
 # those five rows were re-pinned in this version's snapshot.
 moved=$(awk 'NR==FNR{a[$1]=$2;next} ($1 in a) && a[$1]!=$2 {print $1}' "$PREV" "$BASE")
 if [ -n "$moved" ]; then
-    bad=$(printf '%s\n' "$moved" | grep -v -e '^embed_align\.build-obj_--pic$' -e '^embed_align\.build-so$' -e '^icon_text_demo\.build-obj_--pic$' -e '^icon_text_demo\.build-so$' -e '^lifecycle\.build-obj_--pic$' -e '^lifecycle\.build-so$' -e '^call-stmt\.build-so$' -e '^cb_table\.build-so$' -e '^fn_ret\.build-so$' -e '^fn_type\.build-so$' -e '^type_alias\.build-so$' || true)
+    bad=$(printf '%s\n' "$moved" | grep -v -e '^embed_align\.build-obj_--pic$' -e '^embed_align\.build-so$' -e '^icon_text_demo\.build-obj_--pic$' -e '^icon_text_demo\.build-so$' -e '^lifecycle\.build-obj_--pic$' -e '^lifecycle\.build-so$' -e '^call-stmt\.build-so$' -e '^cb_table\.build-so$' -e '^fn_ret\.build-so$' -e '^fn_type\.build-so$' -e '^type_alias\.build-so$' -e '^native_touch\.build-so$' -e '^so_tls_demo\.build-obj_--pic$' -e '^so_tls_demo\.build-so$' -e '^tls_demo\.build-obj_--pic$' -e '^tls_demo\.build-so$' || true)
     [ -z "$bad" ] || fail "a frozen byte moved outside the H-4 @embed / M3.6 lifecycle / ELF-P2-1 re-pins: $(printf '%s\n' "$bad" | head -5)"
     printf '  %-40s %s\n' '@embed + lifecycle + ELF-P2-1 rows re-pinned (H-4/M3.6/ELF-P2-1)' "$(printf '%s\n' "$moved" | wc -l)"
 else

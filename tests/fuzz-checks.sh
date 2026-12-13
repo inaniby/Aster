@@ -32,6 +32,7 @@
 #     fuzzer to crash it. A fuzzer that cannot fail is not evidence.
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 CXX=${CXX:-c++}
 OUT=${OUT:-tmp-fuzz-checks}
 FUZZ_COUNT=${FUZZ_COUNT:-2000}
@@ -112,22 +113,17 @@ echo "PASS: $sub inputs through build-obj --pic and build-so -- 0 crashes"
 printf '%s\n' '[6/7] Proof the suite can still fail: re-inject the move-then-deref bug'
 # The v0.23.10-dev bug, verbatim: move the child into the parent, THEN read
 # the (now null) child's position. Injected into a COPY, never src/aster.cpp.
-cp src/aster.cpp "$OUT/broken.cpp"
 # The bug is spelled with whichever level `-` parses at: the prefix operators
 # were moved out of primary() into the new unary() level in v0.23.27-dev, so
 # the injection names that level now. (The line is pinned by a grep below, so a
 # future move makes this step fail loudly instead of proving nothing.)
 BEFORE='if(eat(TK::Minus)){E x=unary();E z(new Expr(Expr::Neg));z->line=x->line;z->col=x->col;z->a=std::move(x);return z;}'
 AFTER='if(eat(TK::Minus)){E x=unary();E z(new Expr(Expr::Neg));z->a=std::move(x);z->line=x->line;z->col=x->col;return z;}'
-grep -qF "$BEFORE" "$OUT/broken.cpp" \
+grep -rqF "$BEFORE" src \
     || { echo "FAIL: the injection site is gone -- update this step, do not drop it" >&2; exit 1; }
-sed "s|$BEFORE|$AFTER|" \
-    "$OUT/broken.cpp" > "$OUT/broken.injected" \
-    || { echo "FAIL: sed injection failed"; exit 1; }
-mv "$OUT/broken.injected" "$OUT/broken.cpp"
-grep -q 'TK::Minus)){E x=unary();E z(new Expr(Expr::Neg));z->a=std::move(x);z->line=x->line' "$OUT/broken.cpp" \
-    || { echo "FAIL: bug injection did not apply -- the proof would be vacuous"; exit 1; }
-$CXX -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror -I src "$OUT/broken.cpp" -o "$OUT/broken-aster"
+_rc=0; aster_mutant_replace "$OUT/broken-aster" "$OUT/broken-shadow" "$BEFORE" "$AFTER" >/dev/null 2>&1 || _rc=$?
+[ "$_rc" != 3 ] || { echo "FAIL: bug injection did not apply -- the proof would be vacuous"; exit 1; }
+[ "$_rc" = 0 ] || { echo "FAIL: injected-bug build failed"; exit 1; }
 
 caught=0
 for f in "$OUT"/corpus/*.ast; do

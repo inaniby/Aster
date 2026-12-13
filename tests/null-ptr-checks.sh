@@ -419,13 +419,10 @@ if [ "$have_qemu" = no ]; then
 else
 mutate() {   # mutate <name> <sed-script...> <expectation-args...>
     name=$1; script=$2; shift 2
-    cp src/aster.cpp "$OUT/mut.cpp"
-    # A single sed program: several mutations of one rule are written with the
-    # usual `;` separator, so the script stays one word and needs no word-split.
-    if ! sed -i.bak "$script" "$OUT/mut.cpp" 2>/dev/null; then
-        echo "FAIL: mutant $name could not be applied" >&2; exit 1
-    fi
-    if ! $CXX -std=c++17 -O2 -w -I src "$OUT/mut.cpp" -o "$OUT/mut.aster" >"$OUT/mut.build" 2>&1; then
+    _rc=0; aster_mutant_sed "$script" "$OUT/mut.aster" "$OUT/mut-shadow" >"$OUT/mut.build" 2>&1 || _rc=$?
+    if [ "$_rc" = 3 ]; then
+        echo "FAIL: mutant $name changed nothing — its source pin is stale" >&2; exit 1
+    elif [ "$_rc" != 0 ]; then
         echo "FAIL: mutant $name does not build" >&2; sed -n '1,3p' "$OUT/mut.build" >&2; exit 1
     fi
     "$@"
@@ -455,7 +452,7 @@ must_now_compile() {   # must_now_compile <label> <source>
 }
 # m1: the null constant stops being recognized anywhere.
 mutate 'm1: no null constant' \
-    's/static bool isNullConstant(const Expr& e){return e.k==Expr::Num&&!e.boolLit&&e.n==0;}/static bool isNullConstant(const Expr\&){return false;}/' \
+    's/bool isNullConstant(const Expr& e){return e.k==Expr::Num&&!e.boolLit&&e.n==0;}/bool isNullConstant(const Expr\&){return false;}/' \
     must_not_compile 'let p: ptr = 0' 'fn main() : i32 { let p: ptr = 0; if (p == 0) { return 1; } return 0; }'
 # m2: codegen withdraws ptr equality again — the pre-round state. A condition
 # goes through emitCondition (whose operand is `c`), so that is the twin that

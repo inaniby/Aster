@@ -18,6 +18,7 @@
 #   [8] mutation: dropping the sign must be caught
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 # v0.23.77-dev (host adaptation): run AArch64 products through the shared
 # runner. It executes them natively on an AArch64/Termux host and under qemu
 # elsewhere, so the very same suite is valid on both kinds of machine.
@@ -110,10 +111,9 @@ rows=$(wc -l < "$base")
 ok '393 baseline rows unchanged'
 
 printf '%s\n' '[8/8] mutation: the exponent sign is load-bearing'
-sed "s~if(peek()=='+'||peek()=='-')x+=take();~if(false)x+=take();~" \
-    src/aster.cpp > "$OUT/mutant.cpp"
-cmp -s src/aster.cpp "$OUT/mutant.cpp" && fail 'the sign mutation stopped applying'
-$CXX -std=c++17 -O2 -w -I src "$OUT/mutant.cpp" -o "$OUT/mutant" || fail 'the mutant compiler did not build'
+_rc=0; aster_mutant_sed "s~if(peek()=='+'||peek()=='-')x+=take();~if(false)x+=take();~" "$OUT/mutant" "$OUT/mut-shadow" 2>/dev/null || _rc=$?
+[ "$_rc" != 3 ] || fail 'the sign mutation stopped applying'
+[ "$_rc" = 0 ] || fail 'the mutant compiler did not build'
 set +e
 "$OUT/mutant" build-elf "$OUT/e_down.ast" -o "$OUT/mut.elf" >"$OUT/mut.log" 2>&1; mrc=$?
 if [ "$mrc" = 0 ]; then chmod +x "$OUT/mut.elf"; "$RUNNER" "$OUT/mut.elf" >/dev/null 2>&1; mrun=$?; else mrun=-1; fi

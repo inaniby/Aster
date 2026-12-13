@@ -94,6 +94,7 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
+. tests/lib/srcs.sh
 
 ASTER_BIN="${ASTER_BIN:-$TMPD/aster-pc}"
 COLD_BIN="${PC_COLD_BIN:-$TMPD/aster-pc-base}"
@@ -122,8 +123,7 @@ fi
 if [ -n "${PC_COLD_BIN:-}" ]; then
     [ -x "$COLD_BIN" ] || fail "PC_COLD_BIN is not executable: $COLD_BIN"
 else
-    git show HEAD:src/aster.cpp > "$W/aster.cpp" || fail "could not read HEAD:src/aster.cpp for the cold binary"
-    ${CXX:-c++} -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror -I src -o "$COLD_BIN" "$W/aster.cpp"
+    aster_cold_build "$COLD_BIN" "$W/cold-tree" || fail "could not build the cold binary from HEAD"
     printf '  %-44s %s\n' 'strict rebuild (cold binary, HEAD)' 'ok'
 fi
 [ "$(sha_file "$ASTER_BIN")" != "$(sha_file "$COLD_BIN")" ] || fail "ASTER_BIN hashes identically to COLD_BIN: no worktree change, suite would pass vacuously"

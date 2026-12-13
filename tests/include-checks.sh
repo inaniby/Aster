@@ -27,6 +27,7 @@
 #   6. COMPILER MUTATIONS, each a way to get one of the above subtly wrong.
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 CXX=${CXX:-g++}
 OUT=${OUT:-tmp-include-checks}
 rm -rf "$OUT"; mkdir -p "$OUT"
@@ -370,15 +371,20 @@ fi
 # quietly compile the unmutated file and "pass" every check.
 mutate() {
     desc=$1; script=$2; kind=$3; needle=$4
-    sed "$script" src/aster.cpp >"$OUT/mutant.cpp"
+    aster_shadow_init "$OUT/mut-shadow"
+    for _f in $(cd "$OUT/mut-shadow" && aster_src_files); do
+        sed -i "$script" "$OUT/mut-shadow/$_f"
+    done
     if [ "$kind" = present ]; then
-        grep -qF "$needle" "$OUT/mutant.cpp" \
-            || fail "the mutation '$desc' no longer applies to src/aster.cpp (fix the guard)"
+        grep -rqF "$needle" "$OUT/mut-shadow/src" \
+            || fail "the mutation '$desc' no longer applies to the source tree (fix the guard)"
     else
-        grep -qF "$needle" "$OUT/mutant.cpp" \
-            && fail "the mutation '$desc' no longer applies to src/aster.cpp (fix the guard)"
+        grep -rqF "$needle" "$OUT/mut-shadow/src" \
+            && fail "the mutation '$desc' no longer applies to the source tree (fix the guard)"
     fi
-    $CXX -std=c++17 -O2 -w -I src "$OUT/mutant.cpp" -o "$OUT/aster-mutant"
+    _rc=0; aster_shadow_build "$OUT/mut-shadow" "$OUT/aster-mutant" >/dev/null 2>&1 || _rc=$?
+    [ "$_rc" != 3 ] || fail "the mutation '$desc' no longer applies to the source tree (fix the guard)"
+    [ "$_rc" = 0 ] || fail "the mutation '$desc' no longer builds"
     echo "   mutated: $desc"
 }
 

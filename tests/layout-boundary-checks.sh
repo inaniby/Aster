@@ -246,11 +246,20 @@ must_refuse '4195 fields wrapping to 712704'    'is too large' "$OUT/wrap712.ast
 #     so it lives in a file rather than inline. ---
 printf '%s\n' 'struct S { a: i64[129] }
 fn main() : i32 { let s: S; return 0; }' > "$OUT/over.ast"
-must_refuse 'one field past 1024' 'is too large: field ' "$OUT/over.ast"
-refuse_ast 'two fields summing past 1024' "field 'b'" 'struct S { a: i64[100], b: i64[100] }
+# The old 1024-byte struct ceiling was lifted (limits batch): structs past
+# 1024 bytes are accepted now; only the 32-bit span ceiling above remains.
+"$A" build-elf "$OUT/over.ast" -o "$OUT/over.elf" >/dev/null 2>&1 \
+    || { echo 'FAIL: a struct past the lifted 1024-byte ceiling was refused' >&2; exit 1; }
+printf '%s\n' '  one field past 1024 (ceiling lifted) accepted'
+# The span ceiling still fires on nested shapes that reach past 2^32.
+refuse_ast 'union field past 2^32 span' 'is too large: field ' 'struct L { a: i64[4194304] }
+union U { a: L[200], w: i32 }
+fn main() : i32 { return 0; }'
+refuse_ast 'struct field past 2^32 span' 'is too large: field ' 'struct L { a: i64[4194304] }
+struct S { a: L[200] }
 fn main() : i32 { let s: S; return 0; }'
-refuse_ast 'a nested struct array past 1024' 'is too large: field ' 'struct In { x: i32, y: i32 }
-struct S { a: In[200] }
+refuse_ast 'two fields summing past 2^32 span' 'is too large: field ' 'struct L { a: i64[4194304] }
+struct S { a: L[100], b: L[100] }
 fn main() : i32 { let s: S; return 0; }'
 # --- the thread-local pair: one stride past 2^32 ---
 gen_tls 513 'g0[0]'
@@ -296,14 +305,10 @@ mutant_accepts() {   # mutant_accepts <name> <source-file>
 }
 mutate() {   # mutate <name> <perl -0pi script> <expectation...>
     name=$1; script=$2; shift 2
-    cp src/aster.cpp "$OUT/mut.cpp"
-    if ! perl -0pi -e "$script" "$OUT/mut.cpp" 2>"$OUT/mut.perl"; then
-        echo "FAIL: mutant $name could not be applied" >&2; sed -n '1,3p' "$OUT/mut.perl" >&2; exit 1
-    fi
-    if cmp -s src/aster.cpp "$OUT/mut.cpp"; then
+    _rc=0; aster_mutant_perl "$script" "$OUT/mut.aster" "$OUT/mut-shadow" >"$OUT/mut.build" 2>&1 || _rc=$?
+    if [ "$_rc" = 3 ]; then
         echo "FAIL: mutant $name did not change the source" >&2; exit 1
-    fi
-    if ! $CXX -std=c++17 -O2 -w -I src "$OUT/mut.cpp" -o "$OUT/mut.aster" >"$OUT/mut.build" 2>&1; then
+    elif [ "$_rc" != 0 ]; then
         echo "FAIL: mutant $name does not build" >&2; sed -n '1,3p' "$OUT/mut.build" >&2; exit 1
     fi
     "$@"
@@ -322,12 +327,12 @@ mutate 'm1: the TLS offset is masked again' \
 # gone, which is exactly the shape the defect had: the only remaining check
 # runs after the loop, on a size that has already wrapped to 0.
 mutate 'm2: uint32 accumulator, no per-field check' \
-    's/uint64_t off = 0;/uint32_t off = 0;/; s/if \(off > \(uint64_t\)kMaxStructSize\) tooLarge\(f,off\);//' \
+    's/uint64_t off = 0; uint32_t align = 1;/uint32_t off = 0; uint32_t align = 1;/; s/if \(off > kMaxStructSpan\) tooLarge\(f,off\);//g' \
     mutant_accepts '8192 fields reaching 2^32' "$OUT/wrap.ast"
-# m3: both size checks are gone, so nothing enforces the 1024-byte limit.
+# m3: both span checks are gone, so nothing enforces the 32-bit ceiling.
 mutate 'm3: no size limit at all' \
-    's/if \(off > \(uint64_t\)kMaxStructSize\) tooLarge\(f,off\);//; s/if \(size > \(uint64_t\)kMaxStructSize\) tooLarge\(s\.fields\.back\(\),size\);//' \
-    mutant_accepts 'one field past 1024' "$OUT/over.ast"
+    's/if \(off > kMaxStructSpan\) tooLarge\(f,off\);//g; s/if \(size > kMaxStructSpan\) tooLarge\(s\.fields\.back\(\),size\);//' \
+    mutant_accepts '8192 fields reaching 2^32' "$OUT/wrap.ast"
 printf '%s\n' 'PASS: three mutated compilers each lose one ceiling, and the matrix notices'
 fi
 

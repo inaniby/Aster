@@ -50,6 +50,7 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
+. tests/lib/srcs.sh
 
 export ASTER_KEY_DIR="$HOME/workspace/projects/Aster"
 ASTER_BIN="${ASTER_BIN:-$TMPD/aster-pa}"
@@ -86,10 +87,7 @@ if [ -n "${PA_COLD_BIN:-}" ]; then
 else
     # The HEAD source must be compiled from a file NAMED aster.cpp: the
     # anonymous-namespace mangling seed follows the input file name.
-    git show HEAD:src/aster.cpp > "$W/aster.cpp" || fail "could not read HEAD:src/aster.cpp for the cold binary"
-    # NOTE: aster.cpp lives in $W, not src/, so the sibling cn_*.hpp
-    # headers only resolve with -I src (same trap as the §1 probe build).
-    ${CXX:-c++} -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror -I src -o "$COLD_BIN" "$W/aster.cpp"
+    aster_cold_build "$COLD_BIN" "$W/cold-tree" || fail "could not build the cold binary from HEAD"
     printf '  %-44s %s\n' 'strict rebuild (cold binary, HEAD)' 'ok'
 fi
 [ "$(sha_file "$ASTER_BIN")" != "$(sha_file "$COLD_BIN")" ] || fail "ASTER_BIN hashes identically to COLD_BIN: no worktree change"
