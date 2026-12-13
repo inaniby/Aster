@@ -4643,6 +4643,89 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
                                             : "") +
                                        "; dlopen-safe TLS model");
     }
+    // GOT-relaxation / weak-site audit (runtime-gc 2026-12-13),
+    // from the AArch64 encoding and the ELF relocation tables
+    // alone: an ADRP X16 / ADD X16,X16,#lo12 pair in executable
+    // PT_LOAD is a global-address sequence. Followed by
+    // LDR X16,[X16] it loads through a GOT slot, and that slot
+    // must carry a dynamic relocation (RELATIVE/GLOB_DAT/
+    // TLSDESC/JUMP_SLOT) or the loader never fills it. Followed
+    // by a NOP it is a relaxed direct address (or, as
+    // MOVZ X16,#0 / NOP, a weak-pruned null), and the direct
+    // target must land inside the loadable image (PT_LOAD file
+    // range, or the .bss tail past it -- bounded by the next
+    // page-rounded load end plus 16 MiB, far past any .bss this
+    // verifier has seen, tight enough to catch a wrong page).
+    {
+        std::set<uint64_t> relocSlots;
+        for (auto& rel : elfRels) relocSlots.insert(rel.offset);
+        uint64_t imageLo = UINT64_MAX, imageHi = 0;
+        for (auto& l : loads) {
+            if (l.vaddr < imageLo) imageLo = l.vaddr;
+            uint64_t end = l.vaddr + l.filesz;
+            if (end > imageHi) imageHi = end;
+        }
+        uint64_t gotSites = 0, directSites = 0, weakSites = 0;
+        uint64_t badSites = 0, firstBad = 0;
+        for (auto& l : loads) {
+            if (!(l.flags & 1)) continue;  // PF_X
+            for (uint64_t va = l.vaddr; va + 12 <= l.vaddr + l.filesz;
+                 va += 4) {
+                uint64_t off = 0;
+                if (!vaddrToOff(va, off) || !b.ok(size_t(off), 12))
+                    continue;
+                uint32_t w0 = b.u32(size_t(off));
+                uint32_t w1 = b.u32(size_t(off) + 4);
+                uint32_t w2 = b.u32(size_t(off) + 8);
+                if (w0 == 0xd2800010u && w1 == 0xd503201fu) {
+                    weakSites++;  // MOVZ X16,#0 / NOP: weak null
+                    continue;
+                }
+                if ((w0 & 0x9f00001fu) != 0x90000010u) continue;
+                if ((w1 & 0xff8003ffu) != 0x91000210u) continue;
+                int64_t imm21 = int64_t(((w0 >> 5) & 0x7ffff) << 2 |
+                                        ((w0 >> 29) & 0x3));
+                if (imm21 & 0x100000) imm21 -= 0x200000;
+                uint64_t target =
+                    uint64_t(int64_t(va & ~uint64_t(0xfff)) +
+                             (imm21 << 12)) +
+                    ((w1 >> 10) & 0xfff);
+                if (w2 == 0xf9400210u) {  // LDR X16,[X16]: GOT load
+                    gotSites++;
+                    if (!relocSlots.count(target)) {
+                        if (!badSites) firstBad = va;
+                        badSites++;
+                    }
+                } else if (w2 == 0xd503201fu) {  // NOP: relaxed
+                    directSites++;
+                    if (target < imageLo ||
+                        target >= imageHi + (16ull << 20)) {
+                        if (!badSites) firstBad = va;
+                        badSites++;
+                    }
+                }
+            }
+        }
+        bool addrOk = relaOk && badSites == 0;
+        ck.check(name + " global address sites", addrOk,
+                 !relaOk
+                     ? "relocation tables unresolvable; GOT sites "
+                       "cannot be audited"
+                     : badSites
+                           ? num(badSites) +
+                                 " ADRP/ADD global-address site(s) "
+                                 "load through a slot with no dynamic "
+                                 "relocation or address outside the "
+                                 "image, first at vaddr " +
+                                 num(firstBad)
+                           : num(gotSites) + " GOT slot load(s) all "
+                             "relocated, " +
+                                 num(directSites) +
+                                 " relaxed direct address(es) in "
+                                 "image, " +
+                                 num(weakSites) +
+                                 " weak null site(s)");
+    }
     // P5c HAL structure (ops tables / descriptors / manifest /
     // wrapper call sites), from the same parsed dynsym+relocations.
     if (symOk && relaOk) {
