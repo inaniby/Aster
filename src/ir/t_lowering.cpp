@@ -9247,71 +9247,111 @@ void lowerClassInternal(TLoweringContext& ctx, const std::string& owner) {
 void ensureArena(TLoweringContext& ctx, const TNodePos& pos) {
     if (ctx.arenaDeclared) return;
     ctx.arenaDeclared = true;
-    // U-02-1 (P3 choice): bump arena, never freed (no GC, T-10);
-    // P5 runtime memory replaces this. 1 MiB of .bss.
-    Global arena;
-    arena.name = "__aster_cn_t_arena";
-    arena.ty = Ty::U8;
-    arena.isArray = true;
-    arena.count = 1048576;
-    arena.dims = {arena.count};
-    arena.align = 16;
-    ctx.globalNames.insert(arena.name);
-    ctx.result.globals.push_back(std::move(arena));
-    Global offset;
-    offset.name = "__aster_cn_t_arena_offset";
-    offset.ty = Ty::I64;
-    offset.align = 8;
-    ctx.globalNames.insert(offset.name);
-    ctx.result.globals.push_back(std::move(offset));
+    // U-02-1 (P3 choice): bump arena, never freed (no GC, T-10).
+    // Runtime-gc (2026-12-13): the backing store is no longer a
+    // fixed 1 MiB .bss array (the template .so carried 1,048,576 B
+    // of .bss for a Toast demo, and a program that allocated past
+    // 1 MiB got null). Chunks are mmap'd on demand (64 KiB, or
+    // the request rounded up to a page when larger) through the
+    // codegen mmap intrinsic -- zero libc, so build-t ELF and
+    // build-t-apk share the path, and the kernel zero-fills each
+    // chunk, preserving the arena zero-fill contract. Overflow
+    // now means mmap itself failed, which still answers null,
+    // the same failure shape callers already check. The bump
+    // pointers are the only .bss left (16 B). Not atomic, exactly
+    // as the .bss bump was not.
+    addPrimitiveGlobal(ctx, "__aster_cn_t_arena_cur", Ty::Ptr);
+    addPrimitiveGlobal(ctx, "__aster_cn_t_arena_end", Ty::Ptr);
     Function alloc;
     alloc.name = "__aster_cn_t_alloc";
     alloc.sourceName = "alloc";
     alloc.retType = Ty::Ptr;
     alloc.returnPtr = true;
     addParam(alloc, "n", Ty::I64);
-    // if (offset + n > 1048576) return 0;
-    Stmt check = mkStmt(Stmt::If, pos);
-    E over = mkExpr(Expr::Gt, pos);
-    E sum = mkExpr(Expr::Add, pos);
-    sum->a = mkVar("__aster_cn_t_arena_offset", pos);
-    sum->b = mkVar("n", pos);
-    over->a = std::move(sum);
-    over->b = mkNum(1048576, pos);
-    check.expr = std::move(over);
-    Stmt failReturn = mkStmt(Stmt::Return, pos);
-    failReturn.expr = mkNum(0, pos);
-    check.thenBody.push_back(std::move(failReturn));
-    alloc.body.push_back(std::move(check));
-    // let result: ptr = &arena[offset];
-    Stmt let = mkStmt(Stmt::Let, pos);
-    let.name = "__aster_cn_t_result";
-    let.ty = tyPtrToElem(Ty::U8);
-    let.isPtr = true;
-    E addr = mkExpr(Expr::AddrOf, pos);
-    E index = mkExpr(Expr::Index, pos);
-    index->name = "__aster_cn_t_arena";
-    index->a = mkVar("__aster_cn_t_arena_offset", pos);
-    addr->a = std::move(index);
-    let.expr = std::move(addr);
-    alloc.body.push_back(std::move(let));
-    // offset = offset + ((n + 15) & ~15);
-    Stmt advance = mkStmt(Stmt::Assign, pos);
-    advance.name = "__aster_cn_t_arena_offset";
-    E add = mkExpr(Expr::Add, pos);
-    add->a = mkVar("__aster_cn_t_arena_offset", pos);
-    E aligned = mkExpr(Expr::BitAnd, pos);
-    E plus = mkExpr(Expr::Add, pos);
-    plus->a = mkVar("n", pos);
-    plus->b = mkNum(15, pos);
-    aligned->a = std::move(plus);
-    aligned->b = mkNum(static_cast<uint64_t>(~15LL), pos);
-    add->b = std::move(aligned);
-    advance.expr = std::move(add);
-    alloc.body.push_back(std::move(advance));
-    Stmt ret = mkStmt(Stmt::Return, pos);
-    ret.expr = mkCast(mkVar("__aster_cn_t_result", pos), Ty::Ptr, pos);
-    alloc.body.push_back(std::move(ret));
+    auto i64Of = [&](E v) { return mkCast(std::move(v), Ty::I64, pos); };
+    auto ptrOf = [&](E v) { return mkCast(std::move(v), Ty::Ptr, pos); };
+    // let aligned: i64 = (n + 15) & ~15; if (aligned < 16) aligned = 16;
+    alloc.body.push_back(mkLetStmt(
+        "__aster_cn_t_aligned", Ty::I64,
+        mkBinary(Expr::BitAnd,
+                 mkBinary(Expr::Add, mkVar("n", pos), mkNum(15, pos), pos),
+                 mkNum(static_cast<uint64_t>(~15LL), pos), pos),
+        pos));
+    alloc.body.push_back(mkIfStmt(
+        mkBinary(Expr::Lt, mkVar("__aster_cn_t_aligned", pos),
+                 mkNum(16, pos), pos),
+        {mkAssignStmt("__aster_cn_t_aligned", mkNum(16, pos), pos)},
+        {}, pos));
+    // if (end - cur < aligned) { chunk + mmap }
+    // (cur/end start null, so the first allocation always maps.)
+    StmtList refill;
+    // let chunk: i64 = 65536;
+    // if (aligned > 65536) chunk = (aligned + 4095) & ~4095;
+    refill.v.push_back(mkLetStmt("__aster_cn_t_chunk", Ty::I64,
+                                 mkNum(65536, pos), pos));
+    refill.v.push_back(mkIfStmt(
+        mkBinary(Expr::Gt, mkVar("__aster_cn_t_aligned", pos),
+                 mkNum(65536, pos), pos),
+        {mkAssignStmt(
+            "__aster_cn_t_chunk",
+            mkBinary(Expr::BitAnd,
+                     mkBinary(Expr::Add,
+                              mkVar("__aster_cn_t_aligned", pos),
+                              mkNum(4095, pos), pos),
+                     mkNum(static_cast<uint64_t>(~4095LL), pos), pos),
+            pos)},
+        {}, pos));
+    // let p: ptr = __aster_cn_t_mmap(0, chunk, 3, 34, -1, 0);
+    // PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS.
+    {
+        E call = mkCall("__aster_cn_t_mmap", pos);
+        call->args.push_back(ptrOf(mkNum(0, pos)));
+        call->args.push_back(mkVar("__aster_cn_t_chunk", pos));
+        call->args.push_back(mkNum(3, pos));
+        call->args.push_back(mkNum(34, pos));
+        E neg = mkExpr(Expr::Neg, pos);
+        neg->a = mkNum(1, pos);
+        call->args.push_back(std::move(neg));
+        call->args.push_back(i64Of(mkNum(0, pos)));
+        refill.v.push_back(
+            mkLetStmt("__aster_cn_t_chunk_ptr", Ty::Ptr,
+                      std::move(call), pos));
+    }
+    // if (i64(p) < 0) return 0;  // mmap answers -errno on failure
+    refill.v.push_back(mkIfStmt(
+        mkBinary(Expr::Lt,
+                 i64Of(mkVar("__aster_cn_t_chunk_ptr", pos)),
+                 mkNum(0, pos), pos),
+        {mkReturnStmt(ptrOf(mkNum(0, pos)), pos)}, {}, pos));
+    refill.v.push_back(mkAssignStmt(
+        "__aster_cn_t_arena_cur",
+        mkVar("__aster_cn_t_chunk_ptr", pos), pos));
+    refill.v.push_back(mkAssignStmt(
+        "__aster_cn_t_arena_end",
+        ptrOf(mkBinary(Expr::Add,
+                       i64Of(mkVar("__aster_cn_t_chunk_ptr", pos)),
+                       mkVar("__aster_cn_t_chunk", pos), pos)),
+        pos));
+    alloc.body.push_back(mkIfStmt(
+        mkBinary(Expr::Lt,
+                 mkBinary(Expr::Sub,
+                          i64Of(mkVar("__aster_cn_t_arena_end", pos)),
+                          i64Of(mkVar("__aster_cn_t_arena_cur", pos)),
+                          pos),
+                 mkVar("__aster_cn_t_aligned", pos), pos),
+        std::move(refill), {}, pos));
+    // let result: ptr = cur; cur = cur + aligned; return result;
+    alloc.body.push_back(mkLetStmt(
+        "__aster_cn_t_result", Ty::Ptr,
+        mkVar("__aster_cn_t_arena_cur", pos), pos));
+    alloc.body.push_back(mkAssignStmt(
+        "__aster_cn_t_arena_cur",
+        ptrOf(mkBinary(Expr::Add,
+                       i64Of(mkVar("__aster_cn_t_arena_cur", pos)),
+                       mkVar("__aster_cn_t_aligned", pos), pos)),
+        pos));
+    alloc.body.push_back(
+        mkReturnStmt(mkVar("__aster_cn_t_result", pos), pos));
     ctx.functionNames.insert(alloc.name);
     ctx.result.functions.push_back(std::move(alloc));
 }

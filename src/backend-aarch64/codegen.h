@@ -760,7 +760,7 @@ struct Codegen {
         // so without this a `let heap: ptr = mmap(...)` declaration is typed
         // i32 and refused as a mismatch — Sema's checkCall answers Ptr, and
         // the two passes must not disagree about what a call yields.
-        if((e.name=="mmap"||e.name=="brk")&&!functionArities.count(e.name))return Ty::Ptr;
+        if((e.name=="mmap"||e.name=="brk"||e.name=="__aster_cn_t_mmap")&&!functionArities.count(e.name))return Ty::Ptr;
         // The quadword intrinsics are i64 in and i64 out (v0.23.23-dev). The
         // halfword pair answers i32 in and i32 out, exactly like the byte
         // pair, and therefore shares the fallthrough below.
@@ -1585,7 +1585,10 @@ struct Codegen {
                 // carries; the staging discipline above is unchanged — all six
                 // destination temporaries are allocated up front and distinct,
                 // then loaded, then released top-down.
-                if(e.name=="mmap"&&!functionArities.count(e.name)){
+                // Runtime-gc: __aster_cn_t_mmap is the .t arena's private
+                // spelling of the same intrinsic, so a user function
+                // named mmap cannot shadow the arena's chunk source.
+                if((e.name=="mmap"||e.name=="__aster_cn_t_mmap")&&!functionArities.count(e.name)){
                     if(e.args.size()!=6)throw Error(loc(e.line,e.col,"mmap expects (addr: ptr, length: i64, prot: i32, flags: i32, fd: i32, offset: i64)"));
                     if(!exprIsPtr(*e.args[0]))throw Error(loc(e.line,e.col,"mmap first argument must be ptr"));
                     if(exprIsPtr(*e.args[1]))throw Error(loc(e.line,e.col,"mmap second argument must be i64"));
@@ -3578,6 +3581,48 @@ struct Codegen {
                     if(emitLineInfo)debugVars.push_back({s.name,elem,slot,false,true,s.dims,s.line,(int)baseOff});
                         return;
                     }
+                    // Runtime-gc (2026-12-13): in shared-object output a
+                    // narrow-element constant fill is emitted as 8-byte
+                    // stores of the repeated element pattern (XZR for a
+                    // zero fill) plus an element-width tail, instead of
+                    // one store per element. The template .so carried
+                    // 18,936 STRB WZR instructions (75,744 B, 21% of
+                    // .text) zeroing u8[512] log buffers one byte at a
+                    // time. The array base is 8-aligned in both areas
+                    // (slot*8 low, 8192+storageBytes high, storageBytes
+                    // a multiple of 8), full chunks stay inside
+                    // count*esz bytes, and the tail keeps the element
+                    // width, so no neighbouring slot is touched. The
+                    // pattern register's low esz bytes are the element
+                    // value itself, which is what the tail stores.
+                    // Gated on `shared`: static images keep the
+                    // historical per-element emission byte for byte.
+                    const bool wideFill=shared&&esz<8&&arrayBytes>=16;
+                    if(wideFill){
+                        uint64_t pattern=0;
+                        for(int b=0;b<8;b+=(int)esz)pattern|=init<<(b*8);
+                        const int d=init==0?31:temp();
+                        if(init!=0)emitMov64(d,pattern);
+                        const uint32_t chunkBytes=(uint32_t)(arrayBytes&~uint64_t(7));
+                        if(isHigh){
+                            emitAddOff(kGlobalBase,31,baseOff);
+                            uint32_t chunk=0;
+                            for(uint32_t rel=0;rel<chunkBytes;rel+=8){
+                                if(rel-chunk>32760u){emitAddOff(kGlobalBase,kGlobalBase,32768u);chunk+=32768u;}
+                                emit(0xf9000000u|(((rel-chunk)/8u)<<10)|0x200u|uint32_t(d)); // STR Xd, [X16, #rel]
+                            }
+                            for(uint32_t rel=chunkBytes;rel<arrayBytes;rel+=esz){
+                                if(rel-chunk>(esz==1?4095u:esz==2?8190u:16380u)){emitAddOff(kGlobalBase,kGlobalBase,4096u);chunk+=4096u;}
+                                emit(strBase|(((rel-chunk)/esz)<<10)|0x200u|uint32_t(d));
+                            }
+                        }else{
+                            for(uint32_t rel=0;rel<chunkBytes;rel+=8)
+                                emit(0xf9000000u|(((baseOff+rel)/8u)<<10)|0x3e0u|uint32_t(d)); // STR Xd, [SP, #baseOff+rel]
+                            for(uint32_t rel=chunkBytes;rel<arrayBytes;rel+=esz)
+                                emit(strBase|(((baseOff+rel)/esz)<<10)|0x3e0u|uint32_t(d));
+                        }
+                        if(init!=0)releaseTemp(d);
+                    }
                     // v0.23.84-dev (limits batch 2): a high array cannot use
                     // the single [SP, #imm] store — its base alone is past
                     // the scaled imm12 range — so it stores through X16,
@@ -3585,7 +3630,7 @@ struct Codegen {
                     // the width's STR window (4095 for u8, 8190 for u16,
                     // 16380 for i32, 32760 for i64). A low array keeps the
                     // loop below it, instruction for instruction.
-                    if(isHigh){
+                    else if(isHigh){
                         emitAddOff(kGlobalBase,31,baseOff);
                         uint32_t chunk=0;
                         const uint32_t maxRel=esz==1?4095u:esz==2?8190u:esz==8?32760u:16380u;
