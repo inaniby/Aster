@@ -232,6 +232,151 @@ Node parseFragment(const std::string& content, const std::string& mount) {
     return xml::parse(text, "manifest fragment (mount " + mount + ")");
 }
 
+// @主题配置 item aliases (结绳语法 alias table) and the Android
+// item names they map to; ids are android.R.attr public
+// constants (verified against android.jar R$attr, 2026-12-13).
+uint32_t themeAttrId(const std::string& name) {
+    static const std::map<std::string, uint32_t> table = {
+        {"主题色", 0x01010433},       // colorPrimary
+        {"colorPrimary", 0x01010433},
+        {"强调色", 0x01010434},       // colorPrimaryDark
+        {"colorPrimaryDark", 0x01010434},
+        {"组件选中色", 0x01010435},   // colorAccent
+        {"colorAccent", 0x01010435},
+        {"按钮背景色", 0x0101042b},   // colorButtonNormal
+        {"colorButtonNormal", 0x0101042b},
+        {"组件前景色", 0x01010030},   // colorForeground
+        {"colorForeground", 0x01010030},
+        {"组件背景色", 0x01010031},   // colorBackground
+        {"colorBackground", 0x01010031},
+        {"组件默认色", 0x01010429},   // colorControlNormal
+        {"colorControlNormal", 0x01010429},
+        {"状态栏颜色", 0x01010451},   // statusBarColor
+        {"statusBarColor", 0x01010451},
+        {"导航栏颜色", 0x01010452},   // navigationBarColor
+        {"navigationBarColor", 0x01010452},
+        {"窗口背景色", 0x01010054},   // windowBackground
+        {"windowBackground", 0x01010054},
+        {"文本主题色", 0x01010036},   // textColorPrimary
+        {"textColorPrimary", 0x01010036},
+    };
+    auto it = table.find(name);
+    return it == table.end() ? 0 : it->second;
+}
+
+// #RGB / #ARGB / #RRGGBB / #AARRGGBB -> ARGB word.
+bool parseThemeColor(const std::string& text, uint32_t& argb) {
+    if (text.size() < 2 || text[0] != '#') return false;
+    std::string hex = text.substr(1);
+    for (char c : hex)
+        if (!std::isxdigit(static_cast<unsigned char>(c))) return false;
+    auto nib = [](char c) -> uint32_t {
+        if (c >= '0' && c <= '9') return uint32_t(c - '0');
+        if (c >= 'a' && c <= 'f') return uint32_t(c - 'a' + 10);
+        return uint32_t(c - 'A' + 10);
+    };
+    auto byteAt = [&](size_t i) {
+        return (nib(hex[i]) << 4) | nib(hex[i + 1]);
+    };
+    if (hex.size() == 3) {
+        argb = 0xff000000u | (nib(hex[0]) * 0x11u << 16) |
+               (nib(hex[1]) * 0x11u << 8) | nib(hex[2]) * 0x11u;
+    } else if (hex.size() == 4) {
+        argb = (nib(hex[0]) * 0x11u << 24) |
+               (nib(hex[1]) * 0x11u << 16) |
+               (nib(hex[2]) * 0x11u << 8) | nib(hex[3]) * 0x11u;
+    } else if (hex.size() == 6) {
+        argb = 0xff000000u | (byteAt(0) << 16) | (byteAt(2) << 8) |
+               byteAt(4);
+    } else if (hex.size() == 8) {
+        argb = (byteAt(0) << 24) | (byteAt(2) << 16) |
+               (byteAt(4) << 8) | byteAt(6);
+    } else {
+        return false;
+    }
+    return true;
+}
+
+// Pull a trailing " [key=value]" group (lowering's rendering of
+// named annotation arguments) out of a record value.
+bool extractBracket(std::string& value, const std::string& key,
+                    std::string& out) {
+    std::string marker = " [" + key + "=";
+    size_t at = value.rfind(marker);
+    if (at == std::string::npos || value.empty() ||
+        value.back() != ']')
+        return false;
+    out = trim(value.substr(at + marker.size(),
+                            value.size() - at - marker.size() - 1));
+    value = trim(value.substr(0, at));
+    return true;
+}
+
+Decl::ThemeDecl& themeFor(Decl& decl, const std::string& name) {
+    for (auto& theme : decl.themes)
+        if (theme.name == name) return theme;
+    decl.themes.push_back(Decl::ThemeDecl{});
+    decl.themes.back().name = name;
+    return decl.themes.back();
+}
+
+void setThemeParent(Decl::ThemeDecl& theme, const std::string& rawIn,
+                    const std::string& where) {
+    std::string raw = trim(rawIn);
+    std::string name = raw;
+    for (const char* prefix :
+         {"@android:style/", "android:style/", "@style/", "style/",
+          "android:"}) {
+        std::string p = prefix;
+        if (name.rfind(p, 0) == 0) {
+            name = name.substr(p.size());
+            break;
+        }
+    }
+    uint32_t frameworkId = axml::frameworkStyleId(name);
+    std::string appName = frameworkId ? "" : name;
+    if (name.empty())
+        throw Error(where + ": @主题配置 parent theme is empty");
+    if ((theme.parentId && theme.parentId != frameworkId) ||
+        (!theme.parentApp.empty() && theme.parentApp != appName) ||
+        (theme.parentId && !appName.empty()) ||
+        (!theme.parentApp.empty() && frameworkId))
+        throw Error(where + ": conflicting @主题配置 parent '" + raw +
+                    "' for theme '" + theme.name + "'");
+    theme.parentId = frameworkId;
+    theme.parentApp = appName;
+}
+
+void addThemeItem(Decl::ThemeDecl& theme, const std::string& itemName,
+                  const std::string& rawValue,
+                  const std::string& where) {
+    uint32_t attrId = themeAttrId(itemName);
+    if (!attrId)
+        throw Error(where + ": @主题配置 item '" + itemName +
+                    "' is not a known theme item (结绳 alias or "
+                    "Android item name); refusing to drop it");
+    std::string value = trim(rawValue);
+    if (value.size() >= 2 && value.front() == '"' &&
+        value.back() == '"')
+        value = value.substr(1, value.size() - 2);
+    uint32_t argb = 0;
+    if (!parseThemeColor(value, argb))
+        throw Error(where + ": @主题配置 item '" + itemName +
+                    "' value '" + value +
+                    "' is not a colour (#RGB/#ARGB/#RRGGBB/"
+                    "#AARRGGBB); other value forms are not "
+                    "packaged yet, refusing to drop it");
+    for (const auto& item : theme.items) {
+        if (item.attrId != attrId) continue;
+        if (item.colorArgb != argb)
+            throw Error(where + ": conflicting @主题配置 item '" +
+                        itemName + "' for theme '" + theme.name +
+                        "'");
+        return;
+    }
+    theme.items.push_back({attrId, argb, itemName});
+}
+
 void consumeRecords(Decl& decl, const std::vector<Record>& records) {
     for (const Record& r : records) {
         std::string where = recordWhere(r);
@@ -290,12 +435,66 @@ void consumeRecords(Decl& decl, const std::vector<Record>& records) {
                     "' has no DEX class name yet (the binding module "
                     "must map the .t class to its generated name)");
             setOnce(decl.applicationName, name, "@全局应用", where);
-        } else if (r.kind == "manifest:主题配置") {
-            throw Error(
-                where +
-                ": @主题配置 creates theme resources, which belong "
-                "to the resource module, not the manifest; refusing "
-                "to silently drop it");
+        } else if (r.kind == "manifest:主题配置" ||
+                   r.kind.rfind("manifest:主题配置.", 0) == 0) {
+            // Theme creation (template-fix): chain form
+            // @主题配置.主题类型(parent) / @主题配置.主题色("#..")
+            // and table form @主题配置({主题色=#..}, 类型=parent)
+            // both land in decl.themes; the driver packages each
+            // as a style resource. The theme name rides in the
+            // record as [主题名=Name] (lowering, from the
+            // annotated variable's constant initializer).
+            std::string rest = value;
+            std::string themeName;
+            if (!extractBracket(rest, "主题名", themeName) ||
+                themeName.empty())
+                throw Error(where +
+                            ": @主题配置 record carries no theme "
+                            "name ([主题名=..] from the annotated "
+                            "variable's initializer); refusing to "
+                            "create an unnamed style");
+            Decl::ThemeDecl& theme = themeFor(decl, themeName);
+            if (r.kind == "manifest:主题配置") {
+                std::string parent;
+                if (extractBracket(rest, "类型", parent))
+                    setThemeParent(theme, parent, where);
+                std::string table = trim(rest);
+                if (table.size() < 2 || table.front() != '{' ||
+                    table.back() != '}')
+                    throw Error(where +
+                                ": @主题配置 argument '" + table +
+                                "' is not a {item=value} table");
+                std::string inner =
+                    table.substr(1, table.size() - 2);
+                size_t begin = 0;
+                while (begin <= inner.size()) {
+                    size_t comma = inner.find(',', begin);
+                    std::string entry = trim(inner.substr(
+                        begin, comma == std::string::npos
+                                   ? comma
+                                   : comma - begin));
+                    if (!entry.empty()) {
+                        size_t eq = entry.find('=');
+                        if (eq == std::string::npos)
+                            throw Error(where +
+                                        ": @主题配置 entry '" +
+                                        entry +
+                                        "' is not item=value");
+                        addThemeItem(theme,
+                                     trim(entry.substr(0, eq)),
+                                     entry.substr(eq + 1), where);
+                    }
+                    if (comma == std::string::npos) break;
+                    begin = comma + 1;
+                }
+            } else {
+                std::string sub = r.kind.substr(
+                    std::string("manifest:主题配置.").size());
+                if (sub == "主题类型")
+                    setThemeParent(theme, rest, where);
+                else
+                    addThemeItem(theme, sub, rest, where);
+            }
         } else if (r.kind == "manifest:国际化") {
             throw Error(
                 where +
@@ -307,6 +506,39 @@ void consumeRecords(Decl& decl, const std::vector<Record>& records) {
                         r.kind + "'; refusing to silently drop it");
         }
     }
+    // Every declared theme needs a parent (@主题配置.主题类型 or
+    // 类型=): a parentless style would silently lose the base
+    // theme the author named.
+    for (const auto& theme : decl.themes)
+        if (!theme.parentId && theme.parentApp.empty())
+            throw Error("manifest: theme '" + theme.name +
+                        "' declared by @主题配置 has no parent "
+                        "theme (@主题配置.主题类型 / 类型=..)");
+    // @全局主题("Blue") / @窗口主题("Blue") name a declared
+    // theme (or a framework theme) by bare name; map it to the
+    // resource reference the manifest must carry. A bare name
+    // matching neither is an error, not a string-typed theme
+    // attribute Android would silently ignore.
+    auto normalizeThemeRef = [&](std::string& slot,
+                                 const char* what) {
+        if (slot.empty() || slot[0] == '@' || slot[0] == '?') return;
+        if (axml::frameworkStyleId(slot)) {
+            slot = "@android:style/" + slot;
+            return;
+        }
+        for (const auto& theme : decl.themes)
+            if (theme.name == slot) {
+                slot = "@style/" + slot;
+                return;
+            }
+        throw Error(std::string("manifest: ") + what + " theme '" +
+                    slot +
+                    "' names no @主题配置-declared theme and no "
+                    "tabled framework theme; refusing to emit it "
+                    "as a string-typed android:theme");
+    };
+    normalizeThemeRef(decl.theme, "@全局主题");
+    normalizeThemeRef(decl.windowTheme, "@窗口主题");
 }
 
 std::vector<std::string> staticReceiverNames(const Decl& decl) {

@@ -773,6 +773,11 @@ std::string prefixForUri(const std::string& uri) {
 
 }  // namespace
 
+uint32_t frameworkStyleId(const std::string& name) {
+    auto it = frameworkStyleIds().find(name);
+    return it == frameworkStyleIds().end() ? 0 : it->second;
+}
+
 std::vector<uint8_t> encode(
     const Node& root,
     const std::map<std::string, uint32_t>& resourceIds) {

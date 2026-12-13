@@ -153,11 +153,21 @@ struct ApkExtras {
     // types in first-appearance order from 3, entry index per type
     // in declaration order.
     struct Resource {
-        std::string type;  // "xml", ...
-        std::string name;  // "accessibility_config"
-        std::string path;  // "res/xml/accessibility_config.xml"
+        std::string type;  // "xml", "style", ...
+        std::string name;  // "accessibility_config", "Blue"
+        std::string path;  // "res/xml/accessibility_config.xml";
+                           // empty for table-only resources
         std::vector<uint8_t> bytes;
         uint32_t expectedId = 0;
+        // Style resources (@主题配置): a complex arsc entry
+        // (ResTable_map_entry) with a parent style id and
+        // colour items (android.R.attr id -> ARGB). No ZIP
+        // entry: the table is the value. Items are emitted in
+        // ascending attr-id order (the consumer binary-
+        // searches the map).
+        bool isStyle = false;
+        uint32_t styleParentId = 0;
+        std::vector<std::pair<uint32_t, uint32_t>> styleItems;
     };
     std::vector<Resource> resources;
 };

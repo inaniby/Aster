@@ -1412,6 +1412,11 @@ struct Entry {
     std::string name;      // "ic_launcher", "app_name", ...
     std::string value;     // a path inside the APK, or the string itself
     bool isFile = false;
+    // Complex (style) entry: ResTable_map_entry with parent +
+    // colour items (attr id -> ARGB, TYPE_INT_COLOR_ARGB8).
+    bool isStyle = false;
+    uint32_t styleParentId = 0;
+    std::vector<std::pair<uint32_t, uint32_t>> styleItems;
 };
 struct Table {
     std::vector<Entry> entries;
@@ -1476,7 +1481,10 @@ static std::vector<uint8_t> build(const std::string& pkgName, const Table& table
     std::vector<std::vector<const Entry*>> byType;
     for (const auto& t : table.types) {
         std::vector<const Entry*> es = entriesOfType(table, t);
-        for (const auto* e : es) { gintern(e->value); kintern(e->name); }
+        for (const auto* e : es) {
+            if (!e->isStyle) gintern(e->value);
+            kintern(e->name);
+        }
         byType.push_back(std::move(es));
     }
     std::vector<uint8_t> gsp = stringPool(gstrings);
@@ -1510,8 +1518,42 @@ static std::vector<uint8_t> build(const std::string& pkgName, const Table& table
         put32(type, kConfigSize);                   // config.size — the field that tells
         for (uint32_t i = 4; i < kConfigSize; ++i) type.push_back(0x00);  // the reader how much config follows
         uint32_t run = 0;
-        for (uint32_t i = 0; i < n; ++i) { put32(type, run); run += 8 + 8; }  // ResTable_entry + Res_value
         for (const Entry* e : es) {
+            put32(type, run);
+            // Simple: ResTable_entry + Res_value (8+8). Complex
+            // (style): entry header 16 (incl. parent + count)
+            // plus one ResTable_map (name + Res_value = 12) per
+            // item.
+            run += e->isStyle
+                       ? 16 + 12 * (uint32_t)e->styleItems.size()
+                       : 8 + 8;
+        }
+        for (const Entry* e : es) {
+            if (e->isStyle) {
+                // ResTable_entry size=16, FLAG_COMPLEX=0x0001,
+                // then ResTable_map_entry parent + count, then
+                // maps sorted by attr id ascending: Android
+                // binary-searches the map by name id, so an
+                // out-of-order item reads as absent.
+                std::vector<std::pair<uint32_t, uint32_t>> items =
+                    e->styleItems;
+                std::sort(items.begin(), items.end());
+                for (size_t i = 1; i < items.size(); ++i)
+                    if (items[i].first == items[i - 1].first)
+                        throw Error("duplicate style item attr id in " +
+                                    e->type + "/" + e->name);
+                put16(type, 16); put16(type, 0x0001);
+                put32(type, kintern(e->name));
+                put32(type, e->styleParentId);
+                put32(type, (uint32_t)items.size());
+                for (const auto& item : items) {
+                    put32(type, item.first);
+                    put16(type, 8); type.push_back(0);
+                    type.push_back(0x1c);  // TYPE_INT_COLOR_ARGB8
+                    put32(type, item.second);
+                }
+                continue;
+            }
             put16(type, 8); put16(type, 0); put32(type, kintern(e->name));   // size, flags, key
             put16(type, 8); type.push_back(0); type.push_back(0x03); put32(type, gintern(e->value));
             //                                     ^ Res_value: TYPE_STRING, data = index into the global pool
@@ -3139,7 +3181,9 @@ int buildApk(const std::string& out, const std::string& pkg, const std::string& 
     }
     for (const auto& r : extras.resources) {
         ARSC::Entry e; e.type=r.type; e.name=r.name; e.value=r.path;
-        e.isFile=true;
+        e.isFile=!r.path.empty();
+        e.isStyle=r.isStyle; e.styleParentId=r.styleParentId;
+        e.styleItems=r.styleItems;
         table.add(e);
         uint32_t id = table.resId(r.type, r.name);
         if (r.expectedId != 0 && id != r.expectedId)
@@ -3244,7 +3288,8 @@ int buildApk(const std::string& out, const std::string& pkg, const std::string& 
     append("AndroidManifest.xml", manifest, 4);
     append(iconPath, icon, 0);
     append("resources.arsc", arsc, 4);
-    for (const auto& r : extras.resources) append(r.path, r.bytes, 4);
+    for (const auto& r : extras.resources)
+        if (!r.path.empty()) append(r.path, r.bytes, 4);
     std::string soname = "lib/" + abi + "/lib" + libname + ".so";
     append(soname, soPacked, pageSize);
     // P4: DEX files after the .so, STORED + 4-byte aligned like the
@@ -3261,7 +3306,8 @@ int buildApk(const std::string& out, const std::string& pkg, const std::string& 
     auto addMF=[&](const std::string& n, const std::vector<uint8_t>& d){ SHA256 s; s.upd(d.data(), d.size()); std::vector<uint8_t> h=s.fin(); mf += "Name: "+n+"\r\nSHA-256-Digest: "+b64(h)+"\r\n\r\n"; };
     addMF("AndroidManifest.xml", manifest); addMF(iconPath, icon);
     addMF("resources.arsc", arsc); addMF(soname, soPacked);
-    for (const auto& r : extras.resources) addMF(r.path, r.bytes);
+    for (const auto& r : extras.resources)
+        if (!r.path.empty()) addMF(r.path, r.bytes);
     for (size_t i = 0; i < dexNames.size(); ++i)
         addMF(dexNames[i], extras.dexFiles[i]);
     std::vector<uint8_t> mfBytes(mf.begin(), mf.end());

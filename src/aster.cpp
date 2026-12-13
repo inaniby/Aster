@@ -16076,9 +16076,18 @@ static int runBuildTApk(int argc,char**argv){
             // it stays fail-closed. (extra_java classes compile
             // for real since P7g and resolve above.)
             if(!placeholder)
-                throw Error("build-t-apk: @导入Java "+imp+" not found in android.jar/dependencies");
+                throw Error("build-t-apk: @导入Java "+imp+" not found in android.jar/dependencies"+
+                            (imp=="tdr.util.TDRSender"
+                                 ? " (Tiecode host-internal debug sender from 结绳_调试工具, missing upstream: supply it via --dependency, or rerun with --placeholder-externals to register an explicit placeholder trap that traps at runtime if reached; it is never silently faked)"
+                                 : " (supply it via --dependency, or rerun with --placeholder-externals to register an explicit placeholder trap that traps at runtime if reached)"));
             std::cerr<<"aster build-t-apk: placeholder trap java-import "
-                     <<imp<<" (not in android.jar/dependencies)\n";
+                     <<imp<<" (not in android.jar/dependencies"
+                     <<(imp=="tdr.util.TDRSender"
+                            ? "; upstream-missing Tiecode host class, "
+                              "runtime trap if the debug sender is "
+                              "reached"
+                            : "")
+                     <<")\n";
         }
     }
     if(!consumption.codeBlocks.empty())
@@ -16106,6 +16115,76 @@ static int runBuildTApk(int argc,char**argv){
     {
         std::vector<std::string> resTypes;
         std::map<std::string,uint32_t> resCount;
+        auto assignResId=[&](const std::string& type,
+                             const std::string& name){
+            std::string key=type+"/"+name;
+            if(decl.resourceIds.count(key))
+                throw Error("build-t-apk: duplicate resource "+key);
+            if(std::find(resTypes.begin(),resTypes.end(),type)==
+               resTypes.end())
+                resTypes.push_back(type);
+            uint32_t typeId=3;
+            for(size_t i=0;i<resTypes.size();++i)
+                if(resTypes[i]==type)typeId=3+(uint32_t)i;
+            uint32_t id=(0x7fu<<24)|(typeId<<16)|resCount[type]++;
+            decl.resourceIds[key]=id;
+            return id;
+        };
+        // Declared themes (@主题配置): style resources first, so
+        // a theme parent naming another declared theme resolves
+        // to its assigned id. Id order matches the packager's
+        // table (extras order, types by first appearance).
+        for(const auto& theme:decl.themes)
+            assignResId("style",theme.name);
+        for(const auto& theme:decl.themes){
+            ApkExtras::Resource res;
+            res.type="style";res.name=theme.name;res.isStyle=true;
+            res.expectedId=decl.resourceIds["style/"+theme.name];
+            if(theme.parentId)res.styleParentId=theme.parentId;
+            else{
+                auto pit=decl.resourceIds.find("style/"+
+                                              theme.parentApp);
+                if(pit==decl.resourceIds.end())
+                    throw Error("build-t-apk: theme '"+theme.name+
+                                "' parent '"+theme.parentApp+
+                                "' is not a declared @主题配置 "
+                                "theme and no tabled framework "
+                                "theme; refusing to guess");
+                res.styleParentId=pit->second;
+            }
+            for(const auto& item:theme.items)
+                res.styleItems.push_back({item.attrId,
+                                          item.colorArgb});
+            apkResources.push_back(std::move(res));
+            std::cerr<<"aster build-t-apk: theme style/"<<theme.name
+                     <<" parent 0x"<<std::hex
+                     <<apkResources.back().styleParentId<<std::dec
+                     <<" items "<<theme.items.size()<<" (id 0x"
+                     <<std::hex<<apkResources.back().expectedId
+                     <<std::dec<<")\n";
+        }
+        // 主题资源 variables lowered to symbolic style-id globals
+        // (__aster_cn_style_id_<mangled theme name>, sourceName
+        // "style/<name>"): fill each with the assigned id (or a
+        // tabled framework theme id). A reference to a theme no
+        // @主题配置 declares is an error, never a silent 0 that
+        // setTheme would reject at runtime.
+        for(auto& global:result.globals){
+            if(global.name.rfind("__aster_cn_style_id_",0)!=0)continue;
+            std::string themeName=global.sourceName.size()>6
+                ? global.sourceName.substr(6) : "";
+            uint32_t id=0;
+            auto it=decl.resourceIds.find("style/"+themeName);
+            if(it!=decl.resourceIds.end())id=it->second;
+            else id=aster::manifest::axml::frameworkStyleId(themeName);
+            if(!id)
+                throw Error("build-t-apk: 主题资源 variable references theme '"+
+                            themeName+"' which no @主题配置 declares and "+
+                            "no tabled framework theme matches; refusing "+
+                            "to emit style id 0");
+            global.init=static_cast<int32_t>(id);
+            global.wideInit=id;
+        }
         for(const auto& rec:resourceRecords){
             std::string where=rec.kind+" from "+rec.owner;
             if(rec.line)where+=" (line "+std::to_string(rec.line)+")";

@@ -1,0 +1,320 @@
+#!/bin/sh
+# Template-fix check (2026-12-13): the three blockers from the
+# Tiecode host template test-compile (REPORT.md in
+# aster-adapt-t/template-test):
+#   1. await result slot: 等待 of a resolved void synchronous
+#      call must not wrap as an 对象 (ptr) result; build-t of
+#      the fixture passes (sema), where the old binary died
+#      with "type mismatch initializing
+#      '__aster_cn_await_result': expected ptr" (the
+#      full-library build-t-apk failure at 安卓_网络相关
+#      等待 发送字节集_同步).
+#   2. @主题配置.* / @布局配置 registration + consumption:
+#      theme chain form builds a style resource (independent
+#      Python ResTable parse: complex entry, parent
+#      Theme.Material.Light.DarkActionBar 0x01030238, colour
+#      items sorted by attr id, manifest android:theme is a
+#      TYPE_REFERENCE to the style id); layout long-text table
+#      form lowers to layout records + property calls.
+#   3. tdr.util.TDRSender (upstream-missing host class):
+#      without --placeholder-externals the build fails naming
+#      the disposition; with it, the placeholder trap is
+#      logged by name and the APK builds. Never faked.
+# Old-fail: with ASTER_OLD set (pre-fix binary), fixtures 1/2
+# fail with the old errors and fixture 3's error does not name
+# the placeholder disposition.
+# Env: ASTER (default build/aster; built under flock if
+# missing), ASTER_OLD (optional pre-fix binary).
+set -eu
+REPO=$(cd "$(dirname "$0")/.." && pwd)
+cd "$REPO"
+ASTER=${ASTER:-$REPO/build/aster}
+WORK=$(mktemp -d "$REPO/build/check-template-fix.XXXXXX")
+trap 'rm -rf "$WORK"' EXIT
+mkdir -p "$REPO/build"
+if [ ! -x "$ASTER" ]; then
+    echo "== building compiler (flock, serial) =="
+    flock /tmp/aster-build.lock g++ -std=c++17 -O1 -Wall -Wextra \
+        -Wpedantic -Werror -Isrc src/aster.cpp src/common/common.cpp \
+        src/common/ast.cpp src/lexer/cn_lexer.cpp \
+        src/parser/cn_parser.cpp src/parser/cn_formatter.cpp \
+        src/sema/sema.cpp src/backend-aarch64/linker.cpp \
+        src/packaging/packaging.cpp src/cli/cli.cpp src/ir/ir.cpp \
+        src/ir/t_lowering.cpp src/parser/t_frontend/t_lexer.cpp \
+        src/parser/t_frontend/t_code_a.cpp \
+        src/parser/t_frontend/t_parser.cpp \
+        src/parser/t_frontend/t_frontend.cpp \
+        src/backend-dex/dex_emit.cpp src/backend-dex/multidex.cpp \
+        src/backend-dex/carrier.cpp src/backend-dex/peer.cpp \
+        src/backend-dex/tj_lower.cpp \
+        src/parser/java_frontend/java_frontend.cpp \
+        src/backend-dex/java_compile.cpp src/binding/zip_reader.cpp \
+        src/binding/class_file.cpp src/binding/archive.cpp \
+        src/binding/binding_table.cpp src/binding/d8_convert.cpp \
+        src/binding/sha256.cpp src/manifest/xml.cpp \
+        src/manifest/axml.cpp src/manifest/manifest.cpp \
+        src/manifest/aar_manifest.cpp src/verify/apk_dex_verify.cpp \
+        -o "$ASTER"
+fi
+pass() { echo "PASS: $1"; }
+fail() { echo "FAIL: $1" >&2; exit 1; }
+
+# --- 1. await void synchronous call -------------------------------
+cat > "$WORK/await-void.t" <<'EOF'
+类 演示
+	@异步方法
+	方法 运行()
+		等待 同步空()
+		等待 同步逻辑()
+		变量 结果 = 等待 同步文本()
+	结束 方法
+	方法 同步空()
+	结束 方法
+	方法 同步逻辑() : 逻辑型
+		返回 真
+	结束 方法
+	方法 同步文本() : 文本
+		返回 [[ok]]
+	结束 方法
+结束 类
+EOF
+"$ASTER" build-t --so "$WORK/await-void.t" -o "$WORK/await.so" \
+    > "$WORK/await.out" 2>&1 || { cat "$WORK/await.out"; fail "await-void build-t"; }
+pass "await of resolved void sync call builds (no ptr result slot)"
+
+# --- 2a. @主题配置.* chain form -> style resource ------------------
+cat > "$WORK/theme.t" <<'EOF'
+@禁止创建对象
+@常量类型(整数)
+@需求值类型(文本)
+@值输出规则("@android/theme")
+类 主题资源
+结束 类
+类 主题类型
+	@静态
+	常量 MD亮主题_暗色标题栏 : 文本 = "@android:style/Theme.Material.Light.DarkActionBar"
+结束 类
+@全局主题("Blue")
+类 主题演示
+	@主题配置.主题类型(主题类型.MD亮主题_暗色标题栏)
+	@主题配置.主题色("#2196f3")
+	@主题配置.强调色("#2196f3")
+	@主题配置.按钮背景色("#2196f3")
+	变量 蓝色主题 : 主题资源 = "Blue"
+结束 类
+EOF
+"$ASTER" build-t-apk --carrier activity --placeholder-externals \
+    --runtime-dir "$REPO/src/runtime" \
+    --package com.example.themefix --label themefix --so-name tpl \
+    "$WORK/theme.t" -o "$WORK/theme.apk" \
+    > "$WORK/theme.out" 2>&1 || { cat "$WORK/theme.out"; fail "theme build-t-apk"; }
+grep -q "theme style/Blue parent 0x1030238 items 3" "$WORK/theme.out" \
+    || { cat "$WORK/theme.out"; fail "theme log line"; }
+"$ASTER" verify-t-apk "$WORK/theme.apk" > "$WORK/theme-verify.out" 2>&1 \
+    || { cat "$WORK/theme-verify.out"; fail "theme verify-t-apk"; }
+grep -q "^PASS verify-t-apk" "$WORK/theme-verify.out" \
+    || { cat "$WORK/theme-verify.out"; fail "theme verify PASS line"; }
+# Independent ResTable + AXML parse (from the Android resource
+# format, not the emitter): style/Blue complex entry, parent id,
+# items ascending by attr id with the template colour, and the
+# manifest android:theme as TYPE_REFERENCE to the style id.
+python3 - "$WORK/theme.apk" <<'PYEOF'
+import struct, sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+arsc = z.read("resources.arsc")
+man = z.read("AndroidManifest.xml")
+def u16(b, o): return struct.unpack_from("<H", b, o)[0]
+def u32(b, o): return struct.unpack_from("<I", b, o)[0]
+assert u16(arsc, 0) == 0x0002, "arsc magic"
+# walk chunks: global pool, then package
+pos = u16(arsc, 2)
+style = None
+while pos + 8 <= len(arsc):
+    typ, size = u16(arsc, pos), u32(arsc, pos + 4)
+    if typ == 0x0200:  # package
+        pkg_id = u32(arsc, pos + 8)
+        key_strings = u32(arsc, pos + 276)
+        # key pool strings
+        def pool_str(pool_off, idx):
+            count = u32(arsc, pool_off + 8)
+            assert idx < count
+            off = u32(arsc, pool_off + 28 + 4 * idx)
+            start = u32(arsc, pool_off + 20)
+            p = pool_off + start + off
+            # UTF-8 pool: two length fields (1-2 bytes each)
+            for _ in range(2):
+                if arsc[p] & 0x80: p += 2
+                else: p += 1
+            end = arsc.index(b"\0", p)
+            return arsc[p:end].decode()
+        sub = pos + key_strings
+        sub += u32(arsc, sub + 4)  # skip key pool
+        while sub + 8 <= pos + size:
+            st, sh, ss = u16(arsc, sub), u16(arsc, sub + 2), u32(arsc, sub + 4)
+            if st == 0x0201:  # type chunk
+                tid = arsc[sub + 8]
+                count = u32(arsc, sub + 12)
+                entries_start = u32(arsc, sub + 16)
+                for i in range(count):
+                    off = u32(arsc, sub + sh + 4 * i)
+                    if off == 0xFFFFFFFF: continue
+                    e = sub + entries_start + off
+                    flags = u16(arsc, e + 2)
+                    key = pool_str(pos + key_strings, u32(arsc, e + 4))
+                    if key == "Blue":
+                        assert flags & 0x0001, "style entry not complex"
+                        parent = u32(arsc, e + 8)
+                        n = u32(arsc, e + 12)
+                        items = []
+                        for k in range(n):
+                            m = e + 16 + 12 * k
+                            items.append((u32(arsc, m), arsc[m + 7],
+                                          u32(arsc, m + 8)))
+                        style = ((pkg_id << 24) | (tid << 16) | i,
+                                 parent, items)
+            sub += ss
+    pos += size
+assert style, "style/Blue entry missing"
+style_id, parent, items = style
+assert parent == 0x01030238, hex(parent)  # Theme.Material.Light.DarkActionBar
+ids = [i[0] for i in items]
+assert ids == sorted(ids), "style items not ascending by attr id"
+# colorButtonNormal, colorPrimary, colorPrimaryDark (R$attr ids)
+assert ids == [0x0101042b, 0x01010433, 0x01010434], [hex(i) for i in ids]
+assert all(t == 0x1c for _, t, _ in items), "item type not ARGB8"
+assert all(v == 0xFF2196F3 for _, _, v in items), [hex(v) for _, _, v in items]
+# Manifest: android:theme (attr id 0x01010000) TYPE_REFERENCE
+# to the style id.
+assert u16(man, 0) == 0x0003, "axml magic"
+found = []
+pos = u16(man, 2)
+res_ids = []
+while pos + 8 <= len(man):
+    typ, size = u16(man, pos), u32(man, pos + 4)
+    if typ == 0x0180:  # resource map
+        res_ids = [u32(man, pos + 8 + 4 * i)
+                   for i in range((size - 8) // 4)]
+    if typ == 0x0102:  # start element
+        attr_start = u16(man, pos + 24)
+        attr_count = u16(man, pos + 28)
+        for i in range(attr_count):
+            a = pos + 16 + attr_start + 20 * i
+            name_idx = u32(man, a + 4)
+            if name_idx < len(res_ids) and res_ids[name_idx] == 0x01010000:
+                found.append((man[a + 15], u32(man, a + 16)))
+    pos += size
+assert (0x01, style_id) in found, f"manifest theme ref {found} != style {hex(style_id)}"
+print("style/Blue id", hex(style_id), "parent", hex(parent),
+      "items", [(hex(i), hex(v)) for i, _, v in items])
+PYEOF
+# The 主题资源 variable holds the style id: the symbolic global
+# must be filled with 0x7f030000 in the packaged .so (.data word,
+# little-endian), not left 0 or a string pointer.
+python3 - "$WORK/theme.apk" <<'PYEOF2'
+import struct, sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+so = z.read("lib/arm64-v8a/libtpl.so")
+assert struct.pack("<I", 0x7F030000) in so, "style id global not filled in .so"
+print("style id 0x7f030000 present in libtpl.so")
+PYEOF2
+pass "@主题配置.* style resource + manifest theme reference (independent parse)"
+
+cat > "$WORK/theme-undeclared.t" <<'EOF'
+@禁止创建对象
+@常量类型(整数)
+@需求值类型(文本)
+@值输出规则("@android/theme")
+类 主题资源
+结束 类
+类 未声明演示
+	变量 某主题 : 主题资源 = "NoSuchTheme"
+结束 类
+EOF
+if "$ASTER" build-t-apk --carrier activity --placeholder-externals \
+    --runtime-dir "$REPO/src/runtime" \
+    --package com.example.themefix2 --label themefix2 --so-name tpl \
+    "$WORK/theme-undeclared.t" -o "$WORK/theme-undeclared.apk" \
+    > "$WORK/theme-undeclared.out" 2>&1; then
+    fail "undeclared 主题资源 reference must fail closed"
+fi
+grep -q "NoSuchTheme.*no @主题配置 declares" "$WORK/theme-undeclared.out" \
+    || { cat "$WORK/theme-undeclared.out"; fail "undeclared theme error names theme"; }
+pass "undeclared 主题资源 reference fails closed by name"
+
+# --- 2b. @布局配置 long-text table ---------------------------------
+cat > "$WORK/layout.t" <<'EOF'
+类 弹性布局
+	变量 方向 : 文本
+	属性写 布局方向(值 : 文本)
+		方向 = 值
+	结束 属性
+结束 类
+类 按钮
+	变量 文本内容 : 文本
+	属性写 内容(值 : 文本)
+		文本内容 = 值
+	结束 属性
+结束 类
+类 启动页
+	@布局配置([[根布局=真,布局方向="横向"]])
+	变量 弹性布局1 : 弹性布局
+	@布局配置([[父布局=弹性布局1,内容="测试"]])
+	变量 按钮1 : 按钮
+结束 类
+EOF
+"$ASTER" lower-t "$WORK/layout.t" > "$WORK/layout.out" 2>&1 \
+    || { cat "$WORK/layout.out"; fail "layout lower-t"; }
+grep -Eq "layouts=[1-9]" "$WORK/layout.out" \
+    || { cat "$WORK/layout.out"; fail "layout records present"; }
+pass "@布局配置 long-text table lowers to layout records"
+
+# --- 3. TDRSender disposition ---------------------------------------
+cat > "$WORK/tdr.t" <<'EOF'
+类 调试演示
+	@静态
+	@导入Java("tdr.util.TDRSender")
+	方法 发送(信息 : 对象)
+	结束 方法
+结束 类
+EOF
+if "$ASTER" build-t-apk --carrier activity \
+    --runtime-dir "$REPO/src/runtime" \
+    --package com.example.tdrfix --label tdrfix --so-name tpl \
+    "$WORK/tdr.t" -o "$WORK/tdr.apk" > "$WORK/tdr.out" 2>&1; then
+    fail "TDRSender without placeholder switch must fail closed"
+fi
+grep -q "tdr.util.TDRSender not found" "$WORK/tdr.out" \
+    && grep -q "missing upstream" "$WORK/tdr.out" \
+    && grep -q -- "--placeholder-externals" "$WORK/tdr.out" \
+    || { cat "$WORK/tdr.out"; fail "TDRSender error names disposition"; }
+"$ASTER" build-t-apk --carrier activity --placeholder-externals \
+    --runtime-dir "$REPO/src/runtime" \
+    --package com.example.tdrfix --label tdrfix --so-name tpl \
+    "$WORK/tdr.t" -o "$WORK/tdr.apk" > "$WORK/tdr-ph.out" 2>&1 \
+    || { cat "$WORK/tdr-ph.out"; fail "TDRSender placeholder build"; }
+grep -q "placeholder trap java-import tdr.util.TDRSender" "$WORK/tdr-ph.out" \
+    && grep -q "runtime trap if the debug sender is reached" "$WORK/tdr-ph.out" \
+    || { cat "$WORK/tdr-ph.out"; fail "TDRSender placeholder logged by name"; }
+pass "TDRSender fail-closed by name; explicit placeholder trap logged"
+
+# --- old-fail ---------------------------------------------------------
+if [ -n "${ASTER_OLD:-}" ]; then
+    if "$ASTER_OLD" build-t --so "$WORK/await-void.t" \
+        -o "$WORK/await-old.so" > "$WORK/await-old.out" 2>&1; then
+        fail "old binary must fail await-void"
+    fi
+    grep -q "__aster_cn_await_result.*expected ptr" "$WORK/await-old.out" \
+        || { cat "$WORK/await-old.out"; fail "old await error shape"; }
+    if "$ASTER_OLD" lower-t "$WORK/theme.t" > "$WORK/theme-old.out" 2>&1; then
+        fail "old binary must fail @主题配置.*"
+    fi
+    grep -q "unknown annotation @主题配置.主题类型" "$WORK/theme-old.out" \
+        || { cat "$WORK/theme-old.out"; fail "old theme error shape"; }
+    if "$ASTER_OLD" lower-t "$WORK/layout.t" > "$WORK/layout-old.out" 2>&1; then
+        fail "old binary must fail @布局配置"
+    fi
+    grep -q "unknown annotation @布局配置" "$WORK/layout-old.out" \
+        || { cat "$WORK/layout-old.out"; fail "old layout error shape"; }
+    pass "old-fail: await ptr slot / @主题配置.* / @布局配置 on pre-fix binary"
+fi
+echo "check-template-fix: ALL PASS"
