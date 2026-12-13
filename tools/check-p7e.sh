@@ -215,7 +215,7 @@ for path in sys.argv[1:]:
         assert needle in text, (path, needle)
     # Only the logged global-ref-failure fallback may keep the
     # local ref; the create entries must go through capture.
-    assert text.count("g_p4_activity = activity;") == 1, path
+    assert text.count("g_p4_activity = p7_note_known_ref(activity);") == 1, path
     show = text[text.index("fn p4_show_text"):]
     show = show[:show.index("\n}\n")]
     assert "attach(g_p4_vm" in show, path
@@ -392,7 +392,7 @@ text = open(sys.argv[1]).read()
 assert "p7 selftest leaf 计数盒.抛错" in text
 assert "return -15;" in text
 assert "p4_capture_activity" not in text
-assert "g_p4_activity = activity;" in text
+assert "g_p4_activity = p7_note_known_ref(activity);" in text
 print("pre-fix bootstrap: throw probe called + local ref (old-fail)")
 PYEOF
     pass "pre-fix binary old-fail (probe pollution + local ref)"

@@ -33,4 +33,9 @@ Node decode(const std::vector<uint8_t>& bytes, const std::string& what);
 
 bool looksLikeAxml(const std::vector<uint8_t>& bytes);
 
+// Framework style id (android.R.style) for a bare style name
+// such as "Theme.Material.Light.DarkActionBar", 0 when the
+// name is not in the tabled set. Used for @主题配置 parents.
+uint32_t frameworkStyleId(const std::string& name);
+
 }  // namespace aster::manifest::axml

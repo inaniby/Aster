@@ -69,6 +69,26 @@ struct Decl {
     // The driver assigns ids and packages the resource files;
     // packaging asserts the ids match its resources.arsc table.
     std::map<std::string, uint32_t> resourceIds;
+    // Declared themes (@主题配置 / @主题配置.* on a 主题资源
+    // variable): each becomes a style resource (complex arsc
+    // entry: parent + colour items) packaged by the driver.
+    // parentId is the framework parent (android.R.style) when
+    // the parent names one; otherwise parentApp names another
+    // declared theme whose id the driver resolves. Exactly one
+    // of the two is set; a theme with neither is an error at
+    // consumption time, never a parentless guess.
+    struct ThemeItem {
+        uint32_t attrId = 0;     // android.R.attr id
+        uint32_t colorArgb = 0;  // TYPE_INT_COLOR_ARGB8 data
+        std::string name;        // item name as written (alias)
+    };
+    struct ThemeDecl {
+        std::string name;       // style name, e.g. "Blue"
+        uint32_t parentId = 0;  // framework parent id, or 0
+        std::string parentApp;  // declared-theme parent name, or ""
+        std::vector<ThemeItem> items;
+    };
+    std::vector<ThemeDecl> themes;
 };
 
 // One P3 lowering record, copied by the driver.

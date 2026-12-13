@@ -111,6 +111,17 @@ std::string annArgText(const TAnnotation& a, size_t index = 0) {
     if (index >= a.args.size()) return "";
     return renderExprText(a.args[index].value);
 }
+// Constant text initializer of a field (`= "Blue"` / `= [[Blue]]`),
+// "" when absent or not a text literal. @主题配置 takes its theme
+// name from this initializer.
+std::string fieldInitTextOf(const TFieldDecl& field) {
+    if (!field.hasInit || !field.init) return "";
+    if (field.init->kind != TExprKind::Literal) return "";
+    if (field.init->literalKind != TLiteralKind::String &&
+        field.init->literalKind != TLiteralKind::LongString)
+        return "";
+    return field.init->literalValue;
+}
 
 // Split "a.b.c" into parts (dotted names in Name expressions /
 // annotation arguments).
@@ -809,7 +820,8 @@ struct TEmbeddedInfo {
 void checkAnnotations(TLoweringContext& ctx,
                       const std::vector<TAnnotation>& anns,
                       const std::string& owner, const std::string& member,
-                      const TEmbeddedInfo* embedded = nullptr);
+                      const TEmbeddedInfo* embedded = nullptr,
+                      const std::string& fieldInitText = "");
 bool annSkipsDecl(const std::vector<TAnnotation>& anns);
 
 // --- annotation dispatch (T-ANNOTATION-TABLE.md) ---
@@ -1223,12 +1235,15 @@ TEmbeddedInfo embeddedInfoOf(const TPropertyDecl& property) {
 void checkAnnotations(TLoweringContext& ctx,
                       const std::vector<TAnnotation>& anns,
                       const std::string& owner, const std::string& member,
-                      const TEmbeddedInfo* embedded) {
+                      const TEmbeddedInfo* embedded,
+                      const std::string& fieldInitText) {
     static const std::set<std::string> kDigested = {
         "静态", "隐藏", "禁止创建对象", "禁止继承", "运算符重载",
         "虚拟方法", "虚拟事件", "布局属性", "属性读", "属性写",
-        "组件配置", "编译条件", "异步方法", "隐式操作", "全局类",
-        "废弃使用", "调试"};
+        // @布局配置 is the webpage spelling of @组件配置 (long-text
+        // table form); tLowerLayout consumes both (template-fix).
+        "组件配置", "布局配置", "编译条件", "异步方法", "隐式操作",
+        "全局类", "废弃使用", "调试"};
     static const std::map<std::string, std::string> kBinding = {
         {"指代类", "binding"}, {"导入Java", "binding"},
         {"外部依赖库", "binding"}, {"外部Java文件", "binding"},
@@ -1238,6 +1253,35 @@ void checkAnnotations(TLoweringContext& ctx,
         {"附加权限", "manifest"}, {"附加清单", "manifest"},
         {"窗口主题", "manifest"}, {"全局主题", "manifest"},
         {"全局应用", "manifest"}, {"主题配置", "manifest"},
+        // @主题配置.* chain form (tieapp_olduser_md template):
+        // .主题类型 sets the parent theme, the rest are theme
+        // items by 结绳 alias or Android item name. The manifest
+        // module consumes them into a style resource; the theme
+        // name comes from the annotated variable's constant
+        // initializer (结绳语法 @主题配置), appended below.
+        {"主题配置.主题类型", "manifest"},
+        {"主题配置.主题色", "manifest"},
+        {"主题配置.强调色", "manifest"},
+        {"主题配置.状态栏颜色", "manifest"},
+        {"主题配置.导航栏颜色", "manifest"},
+        {"主题配置.窗口背景色", "manifest"},
+        {"主题配置.组件前景色", "manifest"},
+        {"主题配置.组件背景色", "manifest"},
+        {"主题配置.组件选中色", "manifest"},
+        {"主题配置.组件默认色", "manifest"},
+        {"主题配置.按钮背景色", "manifest"},
+        {"主题配置.文本主题色", "manifest"},
+        {"主题配置.colorPrimary", "manifest"},
+        {"主题配置.colorPrimaryDark", "manifest"},
+        {"主题配置.colorAccent", "manifest"},
+        {"主题配置.colorButtonNormal", "manifest"},
+        {"主题配置.colorForeground", "manifest"},
+        {"主题配置.colorBackground", "manifest"},
+        {"主题配置.colorControlNormal", "manifest"},
+        {"主题配置.statusBarColor", "manifest"},
+        {"主题配置.navigationBarColor", "manifest"},
+        {"主题配置.windowBackground", "manifest"},
+        {"主题配置.textColorPrimary", "manifest"},
         {"国际化", "manifest"}, {"附加资源", "resource"},
         {"安卓资源", "resource"}, {"安卓资源.图片", "resource"},
         {"安卓资源.动画", "resource"}, {"安卓资源.布局", "resource"},
@@ -1341,6 +1385,23 @@ void checkAnnotations(TLoweringContext& ctx,
             if (a.name == "附加清单" && a.chain.empty() &&
                 (a.args.size() < 2 || a.args[1].name != "节点"))
                 value += " [节点=application]";
+            // @主题配置 / @主题配置.*: the theme name is the
+            // annotated variable's constant initializer
+            // (`变量 蓝色主题 : 主题资源 = "Blue"`); without it
+            // there is no style to create, so fail by name
+            // instead of recording an unnamed theme.
+            if (a.name == "主题配置" ||
+                a.name.rfind("主题配置.", 0) == 0) {
+                if (fieldInitText.empty())
+                    fail(a.pos, "@" + a.name + " on '" + owner + "." +
+                                    member +
+                                    "' has no theme name: the "
+                                    "annotated variable needs a "
+                                    "constant text initializer "
+                                    "(e.g. 变量 主题 : 主题资源 = "
+                                    "[[Blue]])");
+                value += " [主题名=" + fieldInitText + "]";
+            }
             ctx.binding(bound->second + ":" + a.name, owner, member, value,
                         a.pos);
             continue;
@@ -2308,6 +2369,31 @@ void ensureEmbeddedExternals(TLoweringContext& ctx,
     (void)pos;
 }
 
+// 对象/变体型 slot representation (template device crash,
+// 2026-12-13): an 对象 value is a jobject (java/lang/Object),
+// while 文本 is a native char* and scalars are native bits.
+// convertValue is the one place the source type is still known,
+// so the crossing conversions are emitted there and supplied by
+// the APK bootstrap (JNI), like the embedded externals above:
+// placeholder-trapped only under --placeholder-externals in ELF
+// builds, fail-closed without it. Kind codes for box/unbox:
+// int family 0=Integer 1=Long 2=Boolean 3=Character 4=Byte
+// 5=Short; float family 0=Float 1=Double.
+void ensureObjectConversionExternals(TLoweringContext& ctx) {
+    ensureExternal(ctx, "__aster_cn_t_text_to_object", {Ty::Ptr},
+                   Ty::Ptr, "文本到对象");
+    ensureExternal(ctx, "__aster_cn_t_object_to_text", {Ty::Ptr},
+                   Ty::Ptr, "对象到文本");
+    ensureExternal(ctx, "__aster_cn_t_box_int", {Ty::I64, Ty::I32},
+                   Ty::Ptr, "整数装箱");
+    ensureExternal(ctx, "__aster_cn_t_box_float", {Ty::F64, Ty::I32},
+                   Ty::Ptr, "小数装箱");
+    ensureExternal(ctx, "__aster_cn_t_unbox_int", {Ty::Ptr, Ty::I32},
+                   Ty::I64, "整数拆箱");
+    ensureExternal(ctx, "__aster_cn_t_unbox_float",
+                   {Ty::Ptr, Ty::I32}, Ty::F64, "小数拆箱");
+}
+
 } // namespace
 
 namespace {
@@ -2621,16 +2707,122 @@ E convertValue(TLoweringContext& ctx, E value, const std::string& srcType,
                         return call;
                     }
     }
-    // Upcast to a base class / to 对象.
+    // 对象/变体型 slot crossing (template device crash
+    // 2026-12-13): the slot holds a jobject, so a native 文本
+    // char* or scalar bits stored raw crash ART DecodeGlobal
+    // when a leaf packs the slot as Ljava/lang/Object;
+    // (安卓环境.弹出提示(内容: 对象) called with a string
+    // literal). Convert here, where the source type is known;
+    // the reverse conversions keep tag-style read-back
+    // (标记: 对象 = "x"; 文本 s = 标记) working. 指针 keeps
+    // native-pointer semantics and is not converted.
+    {
+        auto isObjectSlot = [](const std::string& base) {
+            return base == "对象" || base == "Object" ||
+                   base == "变体型";
+        };
+        const bool srcObject = isObjectSlot(srcBase) &&
+                               !isArrayTypeName(srcType);
+        const bool targetObject = isObjectSlot(targetBase) &&
+                                  !isArrayTypeName(targetType);
+        if (targetObject && isStringTypeName(srcBase) &&
+            !isArrayTypeName(srcType)) {
+            ensureObjectConversionExternals(ctx);
+            E call = mkCall("__aster_cn_t_text_to_object", pos);
+            call->args.push_back(
+                mkCast(std::move(value), Ty::Ptr, pos));
+            return call;
+        }
+        if (srcObject && isStringTypeName(targetBase) &&
+            !isArrayTypeName(targetType)) {
+            ensureObjectConversionExternals(ctx);
+            E call = mkCall("__aster_cn_t_object_to_text", pos);
+            call->args.push_back(
+                mkCast(std::move(value), Ty::Ptr, pos));
+            return mkCast(std::move(call), Ty::string(), pos);
+        }
+        if (targetObject && isNumericTypeName(srcBase) &&
+            !isArrayTypeName(srcType)) {
+            ensureObjectConversionExternals(ctx);
+            Ty srcTy;
+            isBuiltinScalar(srcBase, srcTy);
+            if (tyIsFloat(srcTy)) {
+                E call = mkCall("__aster_cn_t_box_float", pos);
+                call->args.push_back(
+                    mkCast(std::move(value), Ty::F64, pos));
+                call->args.push_back(
+                    mkNum(srcTy == Ty::F32 ? 0 : 1, pos));
+                return call;
+            }
+            int kind = 0;  // Integer
+            if (srcBase == "长整数" || srcBase == "长整型" ||
+                srcBase == "long")
+                kind = 1;
+            else if (srcBase == "逻辑型" || srcBase == "布尔" ||
+                     srcBase == "bool" || srcBase == "boolean")
+                kind = 2;
+            else if (srcBase == "字符" || srcBase == "char")
+                kind = 3;
+            else if (srcBase == "字节" || srcBase == "byte")
+                kind = 4;
+            else if (srcBase == "短整数" || srcBase == "short")
+                kind = 5;
+            E call = mkCall("__aster_cn_t_box_int", pos);
+            if (kind == 2)  // bool -> i32 -> i64 (no direct cast)
+                value = mkCast(std::move(value), Ty::I32, pos);
+            call->args.push_back(
+                mkCast(std::move(value), Ty::I64, pos));
+            call->args.push_back(mkNum(kind, pos));
+            return call;
+        }
+        if (srcObject && isNumericTypeName(targetBase) &&
+            !isArrayTypeName(targetType)) {
+            ensureObjectConversionExternals(ctx);
+            Ty targetTy;
+            isBuiltinScalar(targetBase, targetTy);
+            if (tyIsFloat(targetTy)) {
+                E call = mkCall("__aster_cn_t_unbox_float", pos);
+                call->args.push_back(
+                    mkCast(std::move(value), Ty::Ptr, pos));
+                call->args.push_back(
+                    mkNum(targetTy == Ty::F32 ? 0 : 1, pos));
+                return mkCast(std::move(call), targetTy, pos);
+            }
+            int kind = 0;
+            if (targetBase == "长整数" || targetBase == "长整型" ||
+                targetBase == "long")
+                kind = 1;
+            else if (targetBase == "逻辑型" ||
+                     targetBase == "布尔" || targetBase == "bool" ||
+                     targetBase == "boolean")
+                kind = 2;
+            else if (targetBase == "字符" || targetBase == "char")
+                kind = 3;
+            else if (targetBase == "字节" || targetBase == "byte")
+                kind = 4;
+            else if (targetBase == "短整数" ||
+                     targetBase == "short")
+                kind = 5;
+            E call = mkCall("__aster_cn_t_unbox_int", pos);
+            call->args.push_back(
+                mkCast(std::move(value), Ty::Ptr, pos));
+            call->args.push_back(mkNum(kind, pos));
+            return mkCast(std::move(call), targetTy, pos);
+        }
+    }
+    // Upcast to a base class / to 对象. A peer/proxy instance
+    // upcast to 对象 keeps its native/proxy representation; the
+    // leaf pack resolves a peer native half to its Java half
+    // (p7_java_of_native) at the Object slot.
     if (isClassType(ctx, srcBase) &&
         (targetBase == "对象" || isSubclassOf(ctx, srcBase, targetBase)))
         return mkCast(std::move(value), resolveTy(ctx, targetType, pos), pos);
     // Numeric / bool / char conversion.
     if (isNumericTypeName(srcBase) && isNumericTypeName(targetBase))
         return mkCast(std::move(value), resolveTy(ctx, targetType, pos), pos);
-    // Scalar boxed into 对象 / a class-typed slot (`属性写
-    // 宽度(宽度: 对象)` with @组件配置 宽度=-1): placeholder
-    // pointer cast until P7 @code lowering boxes for real.
+    // Scalar into a non-对象 class-typed slot: placeholder
+    // pointer cast (no Java representation is known for the
+    // target class here).
     if ((isNumericTypeName(srcBase) || srcBase == "逻辑型" ||
          srcBase == "字符") &&
         resolveTy(ctx, targetType, pos).k == Ty::Ptr)
@@ -3576,6 +3768,35 @@ E lowerBinaryExpr(TLoweringContext& ctx, const TExprPtr& e,
     return result;
 }
 
+// 主题资源 is a resource-constant class (@常量类型（整数）
+// @需求值类型（文本） @值输出规则（"@android/theme"） in
+// 安卓_资源.t): its value is the style resource id, and the text
+// initializer is the theme name (`变量 蓝色主题 : 主题资源 =
+// "Blue"`, tieapp_olduser_md). The id is assigned by the
+// packaging driver, after lowering, so the initializer lowers to
+// a symbolic global the driver fills with the assigned
+// style/<name> id (and rejects when no @主题配置 declares that
+// theme). Without packaging (build-t) the global stays 0: no
+// resources exist to reference.
+E themeStyleIdExpr(TLoweringContext& ctx, const std::string& themeName,
+                   const TNodePos& pos) {
+    std::string symbol =
+        "__aster_cn_style_id_" + hexPart(themeName);
+    if (ctx.globalNames.insert(symbol).second) {
+        Global global;
+        global.name = symbol;
+        global.sourceName = "style/" + themeName;
+        global.ty = Ty::I32;
+        global.align = 4;
+        global.isConst = true;
+        ctx.result.globals.push_back(std::move(global));
+        ctx.note("主题资源 '" + themeName +
+                 "' lowers to symbolic style id " + symbol +
+                 " (filled by build-t-apk packaging)");
+    }
+    return mkVar(symbol, pos);
+}
+
 E lowerExpr(TLoweringContext& ctx, const TExprPtr& e,
             const std::string& expectedType) {
     if (!e) fail(TNodePos{}, "missing expression");
@@ -3619,6 +3840,8 @@ E lowerExpr(TLoweringContext& ctx, const TExprPtr& e,
         }
         case TLiteralKind::String:
         case TLiteralKind::LongString: {
+            if (baseTypeName(expectedType) == "主题资源")
+                return themeStyleIdExpr(ctx, e->literalValue, e->pos);
             E str = mkExpr(Expr::String, e->pos);
             str->name = internString(ctx, e->literalValue);
             str->isStringValue = true;
@@ -3881,7 +4104,8 @@ std::vector<Stmt> lowerAssign(TLoweringContext& ctx, const TExprPtr& target,
 
 std::vector<Stmt> lowerVarDecl(TLoweringContext& ctx, const TFieldDecl& field,
                                const TNodePos& pos) {
-    checkAnnotations(ctx, field.annotations, ctx.frame.className, field.name);
+    checkAnnotations(ctx, field.annotations, ctx.frame.className, field.name,
+                     nullptr, fieldInitTextOf(field));
     std::string typeName =
         field.hasType ? renderTypeName(field.type) : "";
     if (!ctx.frame.className.empty()) {
@@ -4075,7 +4299,11 @@ std::vector<Stmt> lowerAssign(TLoweringContext& ctx, const TExprPtr& target,
                     fail(pos, "cannot assign to constant '" + name + "'");
                 Stmt assign = mkStmt(Stmt::Assign, pos);
                 assign.name = field->globalName;
-                assign.expr = lowerExpr(ctx, rhs, field->typeName);
+                std::string srcType = typeOfExpr(ctx, rhs);
+                E value = lowerExpr(ctx, rhs, field->typeName);
+                assign.expr = convertValue(ctx, std::move(value),
+                                           srcType, field->typeName,
+                                           pos);
                 out.push_back(std::move(assign));
                 return out;
             }
@@ -4110,7 +4338,11 @@ std::vector<Stmt> lowerAssign(TLoweringContext& ctx, const TExprPtr& target,
                     findProp(ctx, className, target->name, false)) {
                 E call = mkCall(prop->symbol, pos);
                 call->sourceName = target->name;
-                call->args.push_back(lowerExpr(ctx, rhs, prop->typeName));
+                std::string srcType = typeOfExpr(ctx, rhs);
+                E value = lowerExpr(ctx, rhs, prop->typeName);
+                call->args.push_back(convertValue(
+                    ctx, std::move(value), srcType, prop->typeName,
+                    pos));
                 Stmt stmt = mkStmt(Stmt::Expr, pos);
                 stmt.expr = std::move(call);
                 out.push_back(std::move(stmt));
@@ -4185,7 +4417,11 @@ std::vector<Stmt> lowerAssign(TLoweringContext& ctx, const TExprPtr& target,
             assign.name = target->object->name;
             assign.subs = 1;
             assign.idx = lowerExpr(ctx, target->index, "整数");
-            assign.expr = lowerExpr(ctx, rhs, elemTypeName(objType));
+            std::string srcType = typeOfExpr(ctx, rhs);
+            E value = lowerExpr(ctx, rhs, elemTypeName(objType));
+            assign.expr = convertValue(ctx, std::move(value),
+                                       srcType,
+                                       elemTypeName(objType), pos);
             out.push_back(std::move(assign));
             return out;
         }
@@ -4195,7 +4431,10 @@ std::vector<Stmt> lowerAssign(TLoweringContext& ctx, const TExprPtr& target,
         access->a = lowerExpr(ctx, target->object);
         access->b = lowerExpr(ctx, target->index, "整数");
         assign.idx = std::move(access);
-        assign.expr = lowerExpr(ctx, rhs, elemTypeName(objType));
+        std::string srcType = typeOfExpr(ctx, rhs);
+        E value = lowerExpr(ctx, rhs, elemTypeName(objType));
+        assign.expr = convertValue(ctx, std::move(value), srcType,
+                                   elemTypeName(objType), pos);
         out.push_back(std::move(assign));
         return out;
     }
@@ -6417,7 +6656,8 @@ void registerClass(TLoweringContext& ctx, const TClassDecl& cls,
             const TFieldDecl& field = member.field;
             if (annSkipsDecl(field.annotations)) continue;
             checkAnnotations(ctx, field.annotations, registryName,
-                             field.name);
+                             field.name, nullptr,
+                             fieldInitTextOf(field));
             TFieldInfo fieldInfo;
             fieldInfo.decl = &field;
             fieldInfo.owner = registryName;
@@ -7221,6 +7461,50 @@ struct AsyncTransform {
         return temp;
     }
 
+    // True when the awaited operand is a synchronous call whose
+    // callee resolves in this program and returns void (no
+    // declared return type). typeOfExpr reports "" both for a
+    // resolved void call and for an unresolved callee; only the
+    // unresolved case may fall back to the opaque 对象 result
+    // slot. A resolved void call wrapped as 对象 made the
+    // wrapper declare `__aster_cn_await_result : ptr` and
+    // initialize it with a void call, which sema rejects
+    // (template-fix: stdlib 安卓_网络相关 等待 发送字节集_同步
+    // in the full-library build-t-apk).
+    bool resolvedSyncVoidCall(const TExprPtr& operand) {
+        if (!operand || operand->kind != TExprKind::Call ||
+            !operand->object)
+            return false;
+        const TMethodInfo* m = nullptr;
+        if (operand->object->kind == TExprKind::Name) {
+            const std::string& callee = operand->object->name;
+            m = findMethod(ctx, ctx.frame.className, callee,
+                           operand->args.size());
+            if (!m)
+                for (const auto& owner : ctx.globalMembers[callee]) {
+                    m = findMethod(ctx, owner, callee,
+                                   operand->args.size());
+                    if (m) break;
+                }
+            if (!m) {
+                auto parts = splitDots(callee);
+                if (parts.size() == 2)
+                    m = findMethod(ctx, parts[0], parts[1],
+                                   operand->args.size());
+            }
+        } else if (operand->object->kind == TExprKind::Field) {
+            std::string objType =
+                typeOfExpr(ctx, operand->object->object);
+            if (operand->object->object &&
+                operand->object->object->kind == TExprKind::Name &&
+                ctx.classes.count(operand->object->object->name))
+                objType = operand->object->object->name;
+            m = findMethod(ctx, objType, operand->object->name,
+                           operand->args.size());
+        }
+        return m && !m->async && m->returnTypeName.empty();
+    }
+
     // 等待 segment pair. targetName "" discards the result.
     int compileAwait(const TExprPtr& awaitExpr,
                      const std::string& targetName,
@@ -7232,7 +7516,8 @@ struct AsyncTransform {
         std::string operandType = typeOfExpr(ctx, operand);
         const bool isTask = baseTypeName(operandType) == "任务";
         std::string valueType = typeOfExpr(ctx, awaitExpr);
-        if (!isTask && valueType.empty()) valueType = "对象";
+        if (!isTask && valueType.empty())
+            valueType = resolvedSyncVoidCall(operand) ? "空" : "对象";
         int resume = newSegment();
         int seg = newSegment();
         std::vector<Stmt> body;
@@ -8263,11 +8548,123 @@ void tLowerInterfaceEquivalent(TLoweringContext& ctx, const TClassDecl& cls) {
 // T-06 布局
 // ---------------------------------------------------------------------------
 
+// @布局配置 long-text table form (webpage template):
+//   @布局配置([[根布局=真,布局方向="横向"]])
+//   @布局配置([[父布局=弹性布局1,内容="测试"]])
+// The table is text, not a {..} literal; parse it into the same
+// entries @组件配置 carries. Values: text, 真/假, integers,
+// decimals, and bare names （父布局 variable / enum-like). A
+// malformed entry fails by name, never silently dropped.
+std::vector<TTableEntry> parseLayoutTextTable(const std::string& text,
+                                              const TNodePos& pos) {
+    auto trim = [](std::string s) {
+        size_t b = s.find_first_not_of(" \t\r\n");
+        if (b == std::string::npos) return std::string();
+        size_t e = s.find_last_not_of(" \t\r\n");
+        return s.substr(b, e - b + 1);
+    };
+    std::vector<std::string> parts;
+    std::string cur;
+    bool inString = false;
+    for (size_t i = 0; i < text.size(); ++i) {
+        char c = text[i];
+        if (inString) {
+            cur += c;
+            if (c == '\\' && i + 1 < text.size()) cur += text[++i];
+            else if (c == '"') inString = false;
+        } else if (c == '"') {
+            inString = true;
+            cur += c;
+        } else if (c == ',') {
+            parts.push_back(cur);
+            cur.clear();
+        } else {
+            cur += c;
+        }
+    }
+    if (inString)
+        fail(pos, "@布局配置 table has an unterminated text value: " +
+                      text);
+    if (!trim(cur).empty()) parts.push_back(cur);
+    std::vector<TTableEntry> entries;
+    for (const std::string& part : parts) {
+        std::string item = trim(part);
+        if (item.empty()) continue;
+        size_t eq = item.find('=');
+        if (eq == std::string::npos)
+            fail(pos, "@布局配置 entry '" + item +
+                          "' is not key=value; refusing to drop it");
+        TTableEntry entry;
+        entry.pos = pos;
+        entry.name = trim(item.substr(0, eq));
+        if (!entry.name.empty() && entry.name[0] == '$') {
+            entry.isParentLayoutProp = true;
+            entry.name = trim(entry.name.substr(1));
+        }
+        std::string raw = trim(item.substr(eq + 1));
+        if (entry.name.empty() || raw.empty())
+            fail(pos, "@布局配置 entry '" + item +
+                          "' has an empty key or value");
+        auto value = std::make_shared<TExpr>();
+        value->pos = pos;
+        if (raw.size() >= 2 && raw.front() == '"' && raw.back() == '"') {
+            value->kind = TExprKind::Literal;
+            value->literalKind = TLiteralKind::String;
+            value->literalText = raw;
+            std::string decoded;
+            for (size_t i = 1; i + 1 < raw.size(); ++i) {
+                if (raw[i] == '\\' && i + 2 < raw.size()) {
+                    char n = raw[++i];
+                    decoded += n == 'n' ? '\n' : n == 't' ? '\t' : n;
+                } else {
+                    decoded += raw[i];
+                }
+            }
+            value->literalValue = decoded;
+        } else if (raw == "真" || raw == "假" || raw == "true" ||
+                   raw == "false") {
+            value->kind = TExprKind::Literal;
+            value->literalKind = TLiteralKind::Bool;
+            value->literalText = raw;
+            value->literalValue = raw;
+        } else if (raw.find_first_not_of("-0123456789") ==
+                   std::string::npos) {
+            if (raw[0] == '-') {
+                value->kind = TExprKind::Unary;
+                value->op = "-";
+                auto inner = std::make_shared<TExpr>();
+                inner->kind = TExprKind::Literal;
+                inner->literalKind = TLiteralKind::Int;
+                inner->literalText = raw.substr(1);
+                inner->pos = pos;
+                value->object = inner;
+            } else {
+                value->kind = TExprKind::Literal;
+                value->literalKind = TLiteralKind::Int;
+                value->literalText = raw;
+            }
+        } else if (raw.find_first_not_of("-0123456789.") ==
+                       std::string::npos &&
+                   raw.find('.') != std::string::npos) {
+            value->kind = TExprKind::Literal;
+            value->literalKind = TLiteralKind::Double;
+            value->literalText = raw;
+        } else {
+            value->kind = TExprKind::Name;
+            value->name = raw;
+        }
+        entry.value = value;
+        entries.push_back(entry);
+    }
+    return entries;
+}
+
 std::vector<Stmt> tLowerLayout(TLoweringContext& ctx, const TClassDecl& cls,
                                const TFieldDecl& field) {
     std::string owner = registryNameOf(ctx, cls);
     std::vector<Stmt> out;
     const TAnnotation* config = findAnn(field.annotations, "组件配置");
+    if (!config) config = findAnn(field.annotations, "布局配置");
     if (!config) return out;
     std::string fieldType =
         field.hasType ? renderTypeName(field.type) : "";
@@ -8278,6 +8675,39 @@ std::vector<Stmt> tLowerLayout(TLoweringContext& ctx, const TClassDecl& cls,
         if (arg.name == "根布局")
             isRoot = renderExprText(arg.value) == "真" ||
                      renderExprText(arg.value) == "true";
+    }
+    // Entries from the {..} table (@组件配置) or the long-text
+    // table (@布局配置). 根布局/父布局 entries inside the table
+    // are the root/parent markers, not property applications.
+    std::vector<TTableEntry> entries;
+    if (!config->args.empty() && config->args[0].value) {
+        const TExprPtr& first = config->args[0].value;
+        if (first->kind == TExprKind::Table) {
+            entries = first->tableEntries;
+        } else if (first->kind == TExprKind::Literal &&
+                   (first->literalKind == TLiteralKind::String ||
+                    first->literalKind == TLiteralKind::LongString)) {
+            entries = parseLayoutTextTable(first->literalValue,
+                                           config->pos);
+        } else {
+            fail(config->pos,
+                 "@" + config->name +
+                     " argument is neither a {..} property table nor "
+                     "a long-text [[key=value,...]] table; refusing "
+                     "to drop it");
+        }
+    }
+    std::vector<TTableEntry> propertyEntries;
+    for (const auto& entry : entries) {
+        if (entry.name == "根布局" && !entry.isParentLayoutProp) {
+            std::string v = renderExprText(entry.value);
+            isRoot = v == "真" || v == "true";
+        } else if (entry.name == "父布局" &&
+                   !entry.isParentLayoutProp) {
+            parentVariable = renderExprText(entry.value);
+        } else {
+            propertyEntries.push_back(entry);
+        }
     }
     TLoweringContext::Frame saved = ctx.frame;
     ctx.frame = TLoweringContext::Frame{};
@@ -8298,9 +8728,8 @@ std::vector<Stmt> tLowerLayout(TLoweringContext& ctx, const TClassDecl& cls,
                 findField(ctx, owner, parentVariable))
             ctx.frame.locals["__aster_cn_parent_type"] = parent->typeName;
     }
-    if (!config->args.empty() && config->args[0].value &&
-        config->args[0].value->kind == TExprKind::Table) {
-        for (const auto& entry : config->args[0].value->tableEntries) {
+    {
+        for (const auto& entry : propertyEntries) {
             TLayoutRecord record;
             record.ownerClass = owner;
             record.variable = field.name;
@@ -8788,11 +9217,14 @@ void lowerClassInternal(TLoweringContext& ctx, const std::string& owner) {
         for (const TEventBlock* block : blocks)
             tLowerEventBlock(ctx, cls.decl, *block, owner);
     }
-    // Layout fields (@组件配置): initializer statements are folded
-    // into the class initializer by the constructor lowering.
+    // Layout fields (@组件配置 / @布局配置): initializer
+    // statements are folded into the class initializer by the
+    // constructor lowering.
     for (const auto& member : cls.decl->members) {
         if (member.kind != TMemberKind::Field) continue;
-        if (!hasAnn(member.field.annotations, "组件配置")) continue;
+        if (!hasAnn(member.field.annotations, "组件配置") &&
+            !hasAnn(member.field.annotations, "布局配置"))
+            continue;
         auto stmts = tLowerLayout(ctx, *cls.decl, member.field);
         auto& slot = ctx.layoutStmts[owner];
         for (auto& stmt : stmts) slot.push_back(std::move(stmt));

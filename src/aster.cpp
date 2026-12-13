@@ -10306,7 +10306,15 @@ static bool p7IsEmbeddedExternal(const std::string& name){
            name=="__aster_cn_t_join_thread"||
            name=="__aster_cn_t_monitor_enter"||
            name=="__aster_cn_t_monitor_exit"||
-           name=="__aster_cn_t_class_of";
+           name=="__aster_cn_t_class_of"||
+           // 对象 slot conversions (t_lowering convertValue):
+           // 文本/scalar <-> jobject, bootstrap-supplied.
+           name=="__aster_cn_t_text_to_object"||
+           name=="__aster_cn_t_object_to_text"||
+           name=="__aster_cn_t_box_int"||
+           name=="__aster_cn_t_box_float"||
+           name=="__aster_cn_t_unbox_int"||
+           name=="__aster_cn_t_unbox_float";
 }
 static std::vector<std::string> trapTPlaceholderExternals(
         std::vector<Function>& functions,
@@ -14122,6 +14130,109 @@ fn p7_java_of_native(native: ptr) : ptr {
     if (ref != z) { return ref; }
     return native;
 }
+// Template device crash round 2 (2026-12-13): the entry window
+// native half (p4_on_create new_class) has no peer half and no
+// slot binding to the carrier Activity, so a proxy-owner leaf
+// （安卓环境.弹出提示 / 安卓窗口.申请所有权限） packed the native
+// heap pointer as the Context/Activity jobject. ART decodes an
+// invalid indirect reference to null: 申请所有权限 NPE was
+// swallowed by its try/catch (no permission dialog) and
+// Toast.makeText(null, ...) faulted in Toast.<init> (0x428).
+// The 文本->对象 conversion was not at fault (JNIEnv present,
+// String.valueOf entered). Resolution for a Context-family
+// proxy receiver/argument, in order: slot peer half when it is
+// really an instance of the descriptor class (a 窗口 peer half
+// extends Object, not Context, so a blind slot hit is wrong
+// after an instance leaf lazily created it); the value itself
+// when it already is such a jobject （取全局环境/取安卓环境
+// results); the carrier Activity (the only real Activity in
+// this carrier model) for Context/Activity descriptors.
+// fallback: 0 = no carrier (Application/Service/
+// BroadcastReceiver/AppCompatActivity -- the carrier is none
+// of those, fail closed), 1 = carrier even for a null self
+// （环境 variable never assigned), 2 = carrier only for a
+// non-null native argument (an explicit 空 argument stays
+// null). Returns null when nothing resolves; the leaf glue
+// logs and returns the zero value instead of packing a bogus
+// reference. Round 3 correction: probing the native value
+// itself with IsInstanceOf is NOT safe (see the known-ref
+// registry in the p4 bootstrap): the entry window native
+// half faulted inside IsInstanceOf before the carrier
+// fallback was reached. Only noted jobjects are probed; an
+// unnoted value is a native half and answers false without
+// any JNI call. The jclass is never null here either: a
+// failed FindClass (exception already cleared by
+// p4_find_class) logs by name and answers false.
+fn p7_is_instance_of(env: ptr, obj: ptr, binary: ptr) : i32 {
+    let z: ptr = 0;
+    if (env == z || obj == z || binary == z) { return 0; }
+    if (p7_is_known_ref(obj) == 0) { return 0; }
+    let cls: ptr = p4_find_class(env, binary);
+    if (cls == z) {
+        let pos: i32 = 0;
+        pos = p7_copy_str(g_p7_fail_buf, pos,
+            "p7 is-instance-of: class not found for ");
+        pos = p7_copy_str(g_p7_fail_buf, pos, binary);
+        p4_show_log(g_p7_fail_buf);
+        return 0;
+    }
+    let is_inst: fn(ptr, ptr, ptr) : i32 = p4_fn(env, 256);
+    let r: i32 = is_inst(env, obj, cls);
+    let bad: i32 = p4_check(env);
+    return r;
+}
+fn p7_proxy_receiver(env: ptr, native: ptr, binary: ptr,
+                     fallback: i32) : ptr {
+    let z: ptr = 0;
+    let ref: ptr = p7_ref_of_native(native);
+    if (ref != z && p7_is_instance_of(env, ref, binary) != 0) {
+        return ref;
+    }
+    if (native != z &&
+        p7_is_instance_of(env, native, binary) != 0) {
+        return native;
+    }
+    if (fallback == 1 ||
+        (fallback == 2 && native != z)) {
+        if (g_p4_activity != z) { return g_p4_activity; }
+    }
+    if (native != z || fallback == 1) {
+        let pos: i32 = 0;
+        pos = p7_copy_str(g_p7_fail_buf, pos,
+            "p7 proxy receiver unresolved for ");
+        pos = p7_copy_str(g_p7_fail_buf, pos, binary);
+        pos = p7_copy_str(g_p7_fail_buf, pos,
+            " (native half has no Java half of that type, no carrier fallback)");
+        p4_show_log(g_p7_fail_buf);
+    }
+    return z;
+}
+// 窗口组件 family: the peer holds `protected Context context`
+// set by its (Context) constructor in the host model, but
+// p7_create uses the no-arg constructor, so 取安卓环境()
+// returned null and every Context leaf on a component (or on
+// the environment taken from it) hit the same null-Context
+// shape. Seed a still-null context field from the carrier
+// Activity at peer creation; peers without the field probe
+// fail with a cleared exception and are untouched, and a
+// context set by a @code constructor is never overwritten.
+// GetObjectField index 95 offset 760, SetObjectField index
+// 104 offset 832 (NDK jni.h, asserted by
+// check-p4-jni-offsets.py).
+fn p7_seed_context_field(env: ptr, peer: ptr, cls: ptr) : void {
+    let z: ptr = 0;
+    if (g_p4_activity == z || peer == z || cls == z) { return; }
+    let get_field: fn(ptr, ptr, ptr, ptr) : ptr = p4_fn(env, 752);
+    let fid: ptr = get_field(env, cls, "context",
+                             "Landroid/content/Context;");
+    if (fid == z || p4_check(env) != 0) { return; }
+    let get_obj: fn(ptr, ptr, ptr) : ptr = p4_fn(env, 760);
+    let cur: ptr = get_obj(env, peer, fid);
+    if (p4_check(env) != 0 || cur != z) { return; }
+    let set_obj: fn(ptr, ptr, ptr, ptr) : void = p4_fn(env, 832);
+    set_obj(env, peer, fid, g_p4_activity);
+    let bad: i32 = p4_check(env);
+}
 fn p7_runnable_field(env: ptr, self: ptr, name: ptr) : i64 {
     let z: ptr = 0;
     let get_class: fn(ptr, ptr) : ptr = p4_fn(env, 248);
@@ -14164,7 +14275,7 @@ fn p7_runnable_register(env: ptr) : i32 {
         p4_show_log("p7 submit: Runnable RegisterNatives FAILED");
         return 0;
     }
-    g_p7_runnable_class = gcls;
+    g_p7_runnable_class = p7_note_known_ref(gcls);
     return 1;
 }
 fn p7_make_runnable(env: ptr, fn_ptr: ptr, self: ptr, pack: ptr,
@@ -14180,12 +14291,20 @@ fn p7_make_runnable(env: ptr, fn_ptr: ptr, self: ptr, pack: ptr,
     store_i64(g_p7_args + 24, i64(target));
     let obj: ptr = p4_new_object(env, g_p7_runnable_class, ctor,
                                  g_p7_args);
-    return obj;
+    return p7_note_known_ref(obj);
 }
 fn p7_call_runnable(env: ptr, obj: ptr, name: ptr, desc: ptr,
                     runnable: ptr) : i32 {
     let z: ptr = 0;
     if (obj == z) { return 0; }
+    // Round-3 rule: GetObjectClass on an unnoted value (a
+    // native half with no Java half, e.g. the entry window
+    // as a runOnUiThread target) is the same crash shape as
+    // IsInstanceOf on it. Fail closed with a named log.
+    if (p7_is_known_ref(obj) == 0) {
+        p4_show_log("p7 submit: target is not a noted jobject (native half with no Java half), segment not submitted");
+        return 0;
+    }
     let get_class: fn(ptr, ptr) : ptr = p4_fn(env, 248);
     let cls: ptr = get_class(env, obj);
     if (p4_check(env) != 0 || cls == z) { return 0; }
@@ -14246,7 +14365,7 @@ fn p7_static_field_obj(env: ptr, binary: ptr, name: ptr,
         p7_note_exc(env);
         return z;
     }
-    return v;
+    return p7_note_known_ref(v);
 }
 fn __aster_cn_t_submit(kind: i32, fn_ptr: ptr, self: ptr,
                        pack: ptr, target: ptr) : ptr {
@@ -14275,6 +14394,7 @@ fn __aster_cn_t_submit(kind: i32, fn_ptr: ptr, self: ptr,
             p7_note_exc(env);
             return z;
         }
+        handle = p7_note_known_ref(handle);
         let start: ptr = p4_method(env, thread_cls, "start", "()V");
         if (start == z) { return handle; }
         let call_void: fn(ptr, ptr, ptr, ptr) : void =
@@ -14287,7 +14407,16 @@ fn __aster_cn_t_submit(kind: i32, fn_ptr: ptr, self: ptr,
         return handle;
     }
     if (kind == 1) {
-        let obj: ptr = p7_java_of_native(target);
+        // runOnUiThread target: the entry window native half
+        // has no Java half; resolve like a Context-family
+        // leaf receiver (slot half / noted jobject / carrier
+        // Activity) instead of probing the native pointer.
+        let obj: ptr = p7_proxy_receiver(
+            env, target, "android/app/Activity", 2);
+        if (obj == z) {
+            p4_show_log("p7 submit: runOnUiThread target unresolved, segment not submitted");
+            return z;
+        }
         let ok: i32 = p7_call_runnable(
             env, obj, "runOnUiThread", "(Ljava/lang/Runnable;)V",
             runnable);
@@ -14324,6 +14453,7 @@ fn __aster_cn_t_submit(kind: i32, fn_ptr: ptr, self: ptr,
         let handler: ptr = p4_new_object(env, handler_cls, ctor,
                                          g_p7_args);
         if (handler == z) { return z; }
+        handler = p7_note_known_ref(handler);
         let ok: i32 = p7_call_runnable(
             env, handler, "post", "(Ljava/lang/Runnable;)Z",
             runnable);
@@ -14402,6 +14532,7 @@ fn __aster_cn_t_submit(kind: i32, fn_ptr: ptr, self: ptr,
                 p7_note_exc(env);
                 return z;
             }
+            pool = p7_note_known_ref(pool);
         }
         let ok: i32 = p7_call_runnable(
             env, pool, "execute", "(Ljava/lang/Runnable;)V",
@@ -14416,6 +14547,10 @@ fn __aster_cn_t_join_thread(handle: ptr) : void {
     if (handle == z) { return; }
     let env: ptr = p7_env_current();
     if (env == z) { return; }
+    if (p7_is_known_ref(handle) == 0) {
+        p4_show_log("p7 join thread: handle is not a noted jobject, ignored");
+        return;
+    }
     let get_class: fn(ptr, ptr) : ptr = p4_fn(env, 248);
     let cls: ptr = get_class(env, handle);
     if (p4_check(env) == 0 && cls != z) {
@@ -14439,6 +14574,10 @@ fn __aster_cn_t_monitor_enter(obj: ptr) : void {
     let env: ptr = p7_env_current();
     if (env == z || obj == z) { return; }
     let target: ptr = p7_java_of_native(obj);
+    if (p7_is_known_ref(target) == 0) {
+        p4_show_log("p7 monitor enter: unnoted value (native half with no Java half), ignored");
+        return;
+    }
     let enter: fn(ptr, ptr) : i32 = p4_fn(env, 1736);
     let r: i32 = enter(env, target);
     if (r != 0 || p7_exc_pending(env) != 0) {
@@ -14451,6 +14590,10 @@ fn __aster_cn_t_monitor_exit(obj: ptr) : void {
     let env: ptr = p7_env_current();
     if (env == z || obj == z) { return; }
     let target: ptr = p7_java_of_native(obj);
+    if (p7_is_known_ref(target) == 0) {
+        p4_show_log("p7 monitor exit: unnoted value (native half with no Java half), ignored");
+        return;
+    }
     let exit_fn: fn(ptr, ptr) : i32 = p4_fn(env, 1744);
     let r: i32 = exit_fn(env, target);
     if (r != 0 || p7_exc_pending(env) != 0) {
@@ -14483,7 +14626,278 @@ __CLASS_MAP__
         p7_note_exc(env);
         return z;
     }
-    return ref;
+    return p7_note_known_ref(ref);
+}
+// 对象/变体型 slot conversions (template device crash
+// 2026-12-13): the slot holds a jobject. A converted value may
+// be stored in a field/tag across native calls, so results are
+// global refs (leaked, matching the arena/no-free model), never
+// local refs. With no JNIEnv yet (static initializers run at
+// load time, before the carrier captures the VM) the conversion
+// logs and yields null instead of a raw native pointer that
+// would crash ART DecodeGlobal at the first leaf pack.
+fn p7_global_ref(env: ptr, obj: ptr) : ptr {
+    let z: ptr = 0;
+    if (obj == z) { return z; }
+    let new_global: fn(ptr, ptr) : ptr = p4_fn(env, 168);
+    let ref: ptr = new_global(env, obj);
+    if (ref == z || p7_exc_pending(env) != 0) {
+        p7_note_exc(env);
+        return z;
+    }
+    return p7_note_known_ref(ref);
+}
+fn p7_is_instance(env: ptr, obj: ptr, class_name: ptr) : i32 {
+    let z: ptr = 0;
+    if (env == z || obj == z || class_name == z) { return 0; }
+    // Same round-3 rule as p7_is_instance_of: an unnoted
+    // value (native half with no peer slot) is never probed.
+    if (p7_is_known_ref(obj) == 0) { return 0; }
+    let cls: ptr = p4_find_class(env, class_name);
+    if (cls == z) {
+        let pos: i32 = 0;
+        pos = p7_copy_str(g_p7_fail_buf, pos,
+            "p7 is-instance: class not found for ");
+        pos = p7_copy_str(g_p7_fail_buf, pos, class_name);
+        p4_show_log(g_p7_fail_buf);
+        return 0;
+    }
+    let is_inst: fn(ptr, ptr, ptr) : i32 = p4_fn(env, 256);
+    let r: i32 = is_inst(env, obj, cls);
+    let bad: i32 = p4_check(env);
+    return r;
+}
+fn __aster_cn_t_text_to_object(text: ptr) : ptr {
+    let z: ptr = 0;
+    if (text == z) { return z; }
+    let env: ptr = p7_env_current();
+    if (env == z) {
+        p4_show_log("p7 text-to-object: no JNIEnv, null");
+        return z;
+    }
+    return p7_global_ref(env, p7_jstring(env, text));
+}
+fn p7_dup_jstring(env: ptr, str_obj: ptr) : ptr {
+    let z: ptr = 0;
+    if (str_obj == z) { return ""; }
+    let get_chars: fn(ptr, ptr, ptr) : ptr = p4_fn(env, 1352);
+    let chars: ptr = get_chars(env, str_obj, z);
+    if (p4_check(env) != 0 || chars == z) { return ""; }
+    let nbytes: i64 = 0;
+    while (load_u8(chars + i32(nbytes)) != 0) {
+        nbytes = nbytes + 1;
+    }
+    let copy: ptr = td_alloc(nbytes + 1);
+    let i: i64 = 0;
+    while (i < nbytes) {
+        store_u8(copy + i32(i), load_u8(chars + i32(i)));
+        i = i + 1;
+    }
+    store_u8(copy + i32(nbytes), 0);
+    let release: fn(ptr, ptr, ptr) : void = p4_fn(env, 1360);
+    release(env, str_obj, chars);
+    let bad: i32 = p4_check(env);
+    return copy;
+}
+fn __aster_cn_t_object_to_text(obj: ptr) : ptr {
+    let z: ptr = 0;
+    if (obj == z) { return ""; }
+    let env: ptr = p7_env_current();
+    if (env == z) {
+        p4_show_log("p7 object-to-text: no JNIEnv, empty");
+        return "";
+    }
+    let target: ptr = p7_java_of_native(obj);
+    if (p7_is_known_ref(target) == 0) {
+        p4_show_log("p7 object-to-text: unnoted value (native half with no Java half), empty");
+        return "";
+    }
+    if (p7_is_instance(env, target, "java/lang/String") != 0) {
+        return p7_dup_jstring(env, target);
+    }
+    // Non-String object: Object.toString(), like 到文本.
+    let get_class: fn(ptr, ptr) : ptr = p4_fn(env, 248);
+    let cls: ptr = get_class(env, target);
+    if (p4_check(env) != 0 || cls == z) { return ""; }
+    let mid: ptr = p4_method(env, cls, "toString",
+                              "()Ljava/lang/String;");
+    if (mid == z) { return ""; }
+    let call_obj: fn(ptr, ptr, ptr, ptr) : ptr = p4_fn(env, 288);
+    let str_obj: ptr = call_obj(env, target, mid, g_p7_args);
+    if (p7_exc_pending(env) != 0) {
+        p7_note_exc(env);
+        return "";
+    }
+    return p7_dup_jstring(env, str_obj);
+}
+fn __aster_cn_t_box_int(v: i64, kind: i32) : ptr {
+    let z: ptr = 0;
+    let env: ptr = p7_env_current();
+    if (env == z) {
+        p4_show_log("p7 box-int: no JNIEnv, null");
+        return z;
+    }
+    let class_name: ptr = "java/lang/Integer";
+    let desc: ptr = "(I)Ljava/lang/Integer;";
+    if (kind == 1) {
+        class_name = "java/lang/Long";
+        desc = "(J)Ljava/lang/Long;";
+    }
+    if (kind == 2) {
+        class_name = "java/lang/Boolean";
+        desc = "(Z)Ljava/lang/Boolean;";
+    }
+    if (kind == 3) {
+        class_name = "java/lang/Character";
+        desc = "(C)Ljava/lang/Character;";
+    }
+    if (kind == 4) {
+        class_name = "java/lang/Byte";
+        desc = "(B)Ljava/lang/Byte;";
+    }
+    if (kind == 5) {
+        class_name = "java/lang/Short";
+        desc = "(S)Ljava/lang/Short;";
+    }
+    let cls: ptr = p4_find_class(env, class_name);
+    if (cls == z) { return z; }
+    let get_static: fn(ptr, ptr, ptr, ptr) : ptr =
+        p4_fn(env, 904);
+    let m: ptr = get_static(env, cls, "valueOf", desc);
+    if (m == z || p7_exc_pending(env) != 0) {
+        p7_note_exc(env);
+        return z;
+    }
+    store_i64(g_p7_args + 0, v);
+    let call_static: fn(ptr, ptr, ptr, ptr) : ptr =
+        p4_fn(env, 928);
+    let boxed: ptr = call_static(env, cls, m, g_p7_args);
+    if (p7_exc_pending(env) != 0) {
+        p7_note_exc(env);
+        return z;
+    }
+    return p7_global_ref(env, boxed);
+}
+fn __aster_cn_t_box_float(v: f64, kind: i32) : ptr {
+    let z: ptr = 0;
+    let env: ptr = p7_env_current();
+    if (env == z) {
+        p4_show_log("p7 box-float: no JNIEnv, null");
+        return z;
+    }
+    let class_name: ptr = "java/lang/Double";
+    let desc: ptr = "(D)Ljava/lang/Double;";
+    if (kind == 0) {
+        class_name = "java/lang/Float";
+        desc = "(F)Ljava/lang/Float;";
+    }
+    let cls: ptr = p4_find_class(env, class_name);
+    if (cls == z) { return z; }
+    let get_static: fn(ptr, ptr, ptr, ptr) : ptr =
+        p4_fn(env, 904);
+    let m: ptr = get_static(env, cls, "valueOf", desc);
+    if (m == z || p7_exc_pending(env) != 0) {
+        p7_note_exc(env);
+        return z;
+    }
+    if (kind == 0) {
+        store_i64(g_p7_args + 0, p7_f32_bits(f32(v)));
+    }
+    if (kind != 0) {
+        store_i64(g_p7_args + 0, p7_f64_bits(v));
+    }
+    let call_static: fn(ptr, ptr, ptr, ptr) : ptr =
+        p4_fn(env, 928);
+    let boxed: ptr = call_static(env, cls, m, g_p7_args);
+    if (p7_exc_pending(env) != 0) {
+        p7_note_exc(env);
+        return z;
+    }
+    return p7_global_ref(env, boxed);
+}
+fn __aster_cn_t_unbox_int(obj: ptr, kind: i32) : i64 {
+    let z: ptr = 0;
+    if (obj == z) { return 0; }
+    let env: ptr = p7_env_current();
+    if (env == z) {
+        p4_show_log("p7 unbox-int: no JNIEnv, 0");
+        return 0;
+    }
+    let target: ptr = p7_java_of_native(obj);
+    let class_name: ptr = "java/lang/Number";
+    let method_name: ptr = "longValue";
+    let desc: ptr = "()J";
+    if (kind == 2) {
+        class_name = "java/lang/Boolean";
+        method_name = "booleanValue";
+        desc = "()Z";
+    }
+    if (kind == 3) {
+        class_name = "java/lang/Character";
+        method_name = "charValue";
+        desc = "()C";
+    }
+    if (p7_is_instance(env, target, class_name) == 0) {
+        p4_show_log("p7 unbox-int: not a boxed value, 0");
+        return 0;
+    }
+    let get_class: fn(ptr, ptr) : ptr = p4_fn(env, 248);
+    let cls: ptr = get_class(env, target);
+    if (p4_check(env) != 0 || cls == z) { return 0; }
+    let mid: ptr = p4_method(env, cls, method_name, desc);
+    if (mid == z) { return 0; }
+    if (kind == 2) {
+        let call_bool: fn(ptr, ptr, ptr, ptr) : i32 =
+            p4_fn(env, 312);
+        let r: i32 = call_bool(env, target, mid, g_p7_args);
+        let bad: i32 = p4_check(env);
+        return i64(r);
+    }
+    if (kind == 3) {
+        let call_char: fn(ptr, ptr, ptr, ptr) : i32 =
+            p4_fn(env, 360);
+        let r: i32 = call_char(env, target, mid, g_p7_args);
+        let bad: i32 = p4_check(env);
+        return i64(r);
+    }
+    let call_long: fn(ptr, ptr, ptr, ptr) : i64 =
+        p4_fn(env, 432);
+    let r: i64 = call_long(env, target, mid, g_p7_args);
+    let bad: i32 = p4_check(env);
+    return r;
+}
+fn __aster_cn_t_unbox_float(obj: ptr, kind: i32) : f64 {
+    let z: ptr = 0;
+    if (obj == z) { return 0.0; }
+    let env: ptr = p7_env_current();
+    if (env == z) {
+        p4_show_log("p7 unbox-float: no JNIEnv, 0");
+        return 0.0;
+    }
+    let target: ptr = p7_java_of_native(obj);
+    if (p7_is_instance(env, target, "java/lang/Number") == 0) {
+        p4_show_log("p7 unbox-float: not a boxed value, 0");
+        return 0.0;
+    }
+    let get_class: fn(ptr, ptr) : ptr = p4_fn(env, 248);
+    let cls: ptr = get_class(env, target);
+    if (p4_check(env) != 0 || cls == z) { return 0.0; }
+    if (kind == 0) {
+        let mid: ptr = p4_method(env, cls, "floatValue", "()F");
+        if (mid == z) { return 0.0; }
+        let call_float: fn(ptr, ptr, ptr, ptr) : f32 =
+            p4_fn(env, 456);
+        let r: f32 = call_float(env, target, mid, g_p7_args);
+        let bad: i32 = p4_check(env);
+        return f64(r);
+    }
+    let mid: ptr = p4_method(env, cls, "doubleValue", "()D");
+    if (mid == z) { return 0.0; }
+    let call_double: fn(ptr, ptr, ptr, ptr) : f64 =
+        p4_fn(env, 480);
+    let r: f64 = call_double(env, target, mid, g_p7_args);
+    let bad: i32 = p4_check(env);
+    return r;
 }
 )AST";
     auto holder = [&](const std::string& name) {
@@ -14696,7 +15110,7 @@ fn p7_note_exc(env: ptr) : void {
     // 取俘获异常 observe it after the JNI exception clears.
     let new_global: fn(ptr, ptr) : ptr = p4_fn(env, 168);
     let exc_ref: ptr = new_global(env, exc);
-    if (exc_ref != z) { __aster_cn_t_exc_set(exc_ref); }
+    if (exc_ref != z) { __aster_cn_t_exc_set(p7_note_known_ref(exc_ref)); }
     let clear: fn(ptr) : void = p4_fn(env, 136);
     clear(env);
     pos = p7_copy_str(g_p7_exc, 0, "unknown");
@@ -14814,7 +15228,7 @@ fn p7_alloc_slot(native: ptr, ref: ptr) : i64 {
     while (i < 64) {
         if (load_ptr(g_p7_native + i32(i * 8)) == z) {
             *(g_p7_native + i32(i * 8)) = native;
-            *(g_p7_ref + i32(i * 8)) = ref;
+            *(g_p7_ref + i32(i * 8)) = p7_note_known_ref(ref);
             return i + 1;
         }
         i = i + 1;
@@ -14925,6 +15339,22 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
             for (size_t i = 0; i < pm.astParams.size(); ++i)
                 out += ", a" + std::to_string(i) + ": " + pm.astParams[i];
             out += ") : " + pm.astRet + " {\n";
+            // Java->native entry: self and reference arguments
+            // are real jobjects; note them so a later
+            // Context-family pack / conversion may probe them
+            // (round-3 known-ref registry). String arguments
+            // cross as owned copies and are not noted.
+            out += "    let noted_self: ptr = "
+                   "p7_note_known_ref(self);\n";
+            for (size_t i = 0; i < pm.astParams.size(); ++i) {
+                if (pm.astParams[i] != "ptr") continue;
+                if (i < pm.paramDescs.size() &&
+                    pm.paramDescs[i] == "Ljava/lang/String;")
+                    continue;
+                out += "    let noted_a" + std::to_string(i) +
+                       ": ptr = p7_note_known_ref(a" +
+                       std::to_string(i) + ");\n";
+            }
             auto zeroRet = [&]() {
                 if (pm.astRet == "bool") return std::string("false");
                 if (pm.astRet == "f32") return std::string("f32(0.0)");
@@ -15235,6 +15665,7 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                "        return p7_create_fail(" + failName +
                ", \"set-handle\");\n"
                "    }\n"
+               "    p7_seed_context_field(env, peer, cls);\n"
                "    return peer;\n"
                "}\n";
     }
@@ -15375,12 +15806,70 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                     return "    store_i64(" + at + ", i64(" +
                            (isSelf ? std::string("i32(self)") : expr) +
                            "));\n";
+                // Context-family proxy receiver/argument
+                // (template crash round 2): the native half of
+                // a 窗口/安卓环境 instance is not a jobject and
+                // its slot peer half (when an instance leaf
+                // lazily created one) is not a Context either;
+                // resolve through p7_proxy_receiver (slot half
+                // if really that type, else the value itself
+                // if already a jobject, else the carrier
+                // Activity for Context/Activity). Unresolved
+                // fails the leaf with a log instead of packing
+                // a bogus reference that ART decodes to a null
+                // Context (Toast.<init> fault 0x428). An
+                // explicit null argument stays null.
+                {
+                    static const std::map<std::string, int>
+                        kContextFamily = {
+                            {"Landroid/content/Context;", 1},
+                            {"Landroid/app/Activity;", 1},
+                            {"Landroidx/appcompat/app/"
+                             "AppCompatActivity;", 0},
+                            {"Landroid/app/Application;", 0},
+                            {"Landroid/app/Service;", 0},
+                            {"Landroid/content/"
+                             "BroadcastReceiver;", 0},
+                        };
+                    auto fam = kContextFamily.find(desc);
+                    if (fam != kContextFamily.end()) {
+                        std::string binary =
+                            desc.substr(1, desc.size() - 2);
+                        int fallback = fam->second == 0
+                                           ? 0
+                                           : (isSelf ? 1 : 2);
+                        std::string tmp = "a_ctx_" +
+                            std::to_string(slot - 1);
+                        std::string code =
+                            "    let " + tmp +
+                            ": ptr = p7_proxy_receiver(env, " +
+                            expr + ", \"" + binary + "\", " +
+                            std::to_string(fallback) + ");\n";
+                        if (isSelf)
+                            code += "    if (" + tmp +
+                                    " == z) { " + failRet() +
+                                    " }\n";
+                        else
+                            code += "    if (" + tmp +
+                                    " == z && " + expr +
+                                    " != z) { " + failRet() +
+                                    " }\n";
+                        code += "    *(" + at + ") = " + tmp +
+                                ";\n";
+                        return code;
+                    }
+                }
                 // P7f: a peer-typed argument crosses as its
                 // Java half (created lazily around the native
                 // half when absent, like an instance receiver);
                 // passing the native pointer as a jobject would
                 // crash the leaf. Other object descriptors are
-                // already Java references on the native side.
+                // Java references on the native side (对象 slots
+                // hold jobjects since the 2026-12-13 template
+                // crash fix: 文本/scalar conversions happen in
+                // t_lowering convertValue), except a peer
+                // instance upcast to 对象, whose native half is
+                // resolved to its Java half below.
                 if (!isSelf && desc.size() > 2 && desc[0] == 'L') {
                     std::string binary =
                         desc.substr(1, desc.size() - 2);
@@ -15403,7 +15892,8 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                                at + ") = " + tmp + ";\n";
                     }
                 }
-                return "    *(" + at + ") = " + expr + ";\n";
+                return "    *(" + at + ") = p7_java_of_native(" +
+                       expr + ");\n";
             };
             if (glue.ownerIsProxy && glue.hasSelf) {
                 std::vector<std::string> dp = descParams(glue.descriptor);
@@ -15460,6 +15950,13 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                            "    return false;\n";
                 else if (rd == "Ljava/lang/String;")
                     out += "    return p7_string_dup(env, got);\n";
+                else if (std::string(ci.astType) == "ptr")
+                    // Note the jobject before it enters native
+                    // slots: a later Context-family pack or
+                    // conversion may only probe noted values
+                    // (round-3 known-ref registry). Scalar
+                    // returns (i32/i64/f32/f64) are not refs.
+                    out += "    return p7_note_known_ref(got);\n";
                 else
                     out += "    return got;\n";
             }
@@ -16076,9 +16573,18 @@ static int runBuildTApk(int argc,char**argv){
             // it stays fail-closed. (extra_java classes compile
             // for real since P7g and resolve above.)
             if(!placeholder)
-                throw Error("build-t-apk: @导入Java "+imp+" not found in android.jar/dependencies");
+                throw Error("build-t-apk: @导入Java "+imp+" not found in android.jar/dependencies"+
+                            (imp=="tdr.util.TDRSender"
+                                 ? " (Tiecode host-internal debug sender from 结绳_调试工具, missing upstream: supply it via --dependency, or rerun with --placeholder-externals to register an explicit placeholder trap that traps at runtime if reached; it is never silently faked)"
+                                 : " (supply it via --dependency, or rerun with --placeholder-externals to register an explicit placeholder trap that traps at runtime if reached)"));
             std::cerr<<"aster build-t-apk: placeholder trap java-import "
-                     <<imp<<" (not in android.jar/dependencies)\n";
+                     <<imp<<" (not in android.jar/dependencies"
+                     <<(imp=="tdr.util.TDRSender"
+                            ? "; upstream-missing Tiecode host class, "
+                              "runtime trap if the debug sender is "
+                              "reached"
+                            : "")
+                     <<")\n";
         }
     }
     if(!consumption.codeBlocks.empty())
@@ -16106,6 +16612,76 @@ static int runBuildTApk(int argc,char**argv){
     {
         std::vector<std::string> resTypes;
         std::map<std::string,uint32_t> resCount;
+        auto assignResId=[&](const std::string& type,
+                             const std::string& name){
+            std::string key=type+"/"+name;
+            if(decl.resourceIds.count(key))
+                throw Error("build-t-apk: duplicate resource "+key);
+            if(std::find(resTypes.begin(),resTypes.end(),type)==
+               resTypes.end())
+                resTypes.push_back(type);
+            uint32_t typeId=3;
+            for(size_t i=0;i<resTypes.size();++i)
+                if(resTypes[i]==type)typeId=3+(uint32_t)i;
+            uint32_t id=(0x7fu<<24)|(typeId<<16)|resCount[type]++;
+            decl.resourceIds[key]=id;
+            return id;
+        };
+        // Declared themes (@主题配置): style resources first, so
+        // a theme parent naming another declared theme resolves
+        // to its assigned id. Id order matches the packager's
+        // table (extras order, types by first appearance).
+        for(const auto& theme:decl.themes)
+            assignResId("style",theme.name);
+        for(const auto& theme:decl.themes){
+            ApkExtras::Resource res;
+            res.type="style";res.name=theme.name;res.isStyle=true;
+            res.expectedId=decl.resourceIds["style/"+theme.name];
+            if(theme.parentId)res.styleParentId=theme.parentId;
+            else{
+                auto pit=decl.resourceIds.find("style/"+
+                                              theme.parentApp);
+                if(pit==decl.resourceIds.end())
+                    throw Error("build-t-apk: theme '"+theme.name+
+                                "' parent '"+theme.parentApp+
+                                "' is not a declared @主题配置 "
+                                "theme and no tabled framework "
+                                "theme; refusing to guess");
+                res.styleParentId=pit->second;
+            }
+            for(const auto& item:theme.items)
+                res.styleItems.push_back({item.attrId,
+                                          item.colorArgb});
+            apkResources.push_back(std::move(res));
+            std::cerr<<"aster build-t-apk: theme style/"<<theme.name
+                     <<" parent 0x"<<std::hex
+                     <<apkResources.back().styleParentId<<std::dec
+                     <<" items "<<theme.items.size()<<" (id 0x"
+                     <<std::hex<<apkResources.back().expectedId
+                     <<std::dec<<")\n";
+        }
+        // 主题资源 variables lowered to symbolic style-id globals
+        // (__aster_cn_style_id_<mangled theme name>, sourceName
+        // "style/<name>"): fill each with the assigned id (or a
+        // tabled framework theme id). A reference to a theme no
+        // @主题配置 declares is an error, never a silent 0 that
+        // setTheme would reject at runtime.
+        for(auto& global:result.globals){
+            if(global.name.rfind("__aster_cn_style_id_",0)!=0)continue;
+            std::string themeName=global.sourceName.size()>6
+                ? global.sourceName.substr(6) : "";
+            uint32_t id=0;
+            auto it=decl.resourceIds.find("style/"+themeName);
+            if(it!=decl.resourceIds.end())id=it->second;
+            else id=aster::manifest::axml::frameworkStyleId(themeName);
+            if(!id)
+                throw Error("build-t-apk: 主题资源 variable references theme '"+
+                            themeName+"' which no @主题配置 declares and "+
+                            "no tabled framework theme matches; refusing "+
+                            "to emit style id 0");
+            global.init=static_cast<int32_t>(id);
+            global.wideInit=id;
+        }
         for(const auto& rec:resourceRecords){
             std::string where=rec.kind+" from "+rec.owner;
             if(rec.line)where+=" (line "+std::to_string(rec.line)+")";
@@ -16524,6 +17100,7 @@ static int runBuildTApk(int argc,char**argv){
     //   DeleteGlobalRef index 22   offset 176
     //   NewObjectA      index 30   offset 240
     //   GetObjectClass  index 31   offset 248
+    //   IsInstanceOf    index 32   offset 256
     //   GetMethodID     index 33   offset 264
     //   CallObjectMethodA index 36 offset 288
     //   CallBooleanMethodA index 39 offset 312
@@ -16547,9 +17124,11 @@ static int runBuildTApk(int argc,char**argv){
     //   CallStaticDoubleMethodA index 140 offset 1120
     //   CallStaticVoidMethodA index 143 offset 1144
     //   GetFieldID      index 94   offset 752
+    //   GetObjectField  index 95   offset 760
     //   GetBooleanField index 96   offset 768
     //   GetIntField     index 100  offset 800
     //   GetLongField    index 101  offset 808
+    //   SetObjectField  index 104  offset 832
     //   SetBooleanField index 105  offset 840
     //   SetIntField     index 109  offset 872
     //   SetLongField    index 110  offset 880
@@ -16579,6 +17158,48 @@ let g_p4_hal_ok: i32 = 0;
 let g_p4_hal_ctx: u8[64] = 0;
 let g_p4_itoa_buf: u8[256] = 0;
 let g_p4_itoa_idx: i32 = 0;
+// Known-jobject registry (template device crash round 3,
+// 2026-12-13): IsInstanceOf on a native heap pointer is NOT
+// safe -- round 2 assumed ART decodes an invalid indirect
+// reference to null (true for a bogus jvalue in
+// CallStaticVoidMethodA, which produced the null Context),
+// but IsInstanceOf dereferences the value as an object and
+// faulted at 0xc in art::JNI::IsInstanceOf <-
+// p7_is_instance_of+212 (the blr; the jclass was NOT null --
+// p4_find_class had returned android/content/Context and the
+// null guard passed, proven by disassembly of the crashed
+// a83a4a83 package). A value may only be probed through JNI
+// (IsInstanceOf/GetObjectClass/MonitorEnter/...) when we
+// obtained it from JNI ourselves, so every such jobject is
+// noted here (carrier Activity, peer slot refs, leaf ptr
+// returns, conversion global refs, Java->native forwarding
+// arguments, submit/runnable/class-of/exception refs).
+// Direct-mapped 4096 slots: a collision evicts, which only
+// downgrades resolution to the carrier fallback or a
+// fail-closed log -- never to probing an untrusted pointer.
+// An unnoted value is treated as a native half, full stop.
+let g_p7_known_refs: u8[32768] = 0;
+fn p7_known_slot(ref: ptr) : i32 {
+    let h: i64 = i64(ref) / 16;
+    h = h % 4096;
+    if (h < 0) { h = h + 4096; }
+    return i32(h) * 8;
+}
+fn p7_note_known_ref(ref: ptr) : ptr {
+    let z: ptr = 0;
+    if (ref != z) {
+        *(g_p7_known_refs + p7_known_slot(ref)) = ref;
+    }
+    return ref;
+}
+fn p7_is_known_ref(ref: ptr) : i32 {
+    let z: ptr = 0;
+    if (ref == z) { return 0; }
+    if (load_ptr(g_p7_known_refs + p7_known_slot(ref)) == ref) {
+        return 1;
+    }
+    return 0;
+}
 fn p4_log(msg: ptr) : void { let r: i32 = __android_log_print(4, "AsterP4", msg); }
 // Signed decimal i32 -> text in a rotating 16-slot buffer (the
 // 整数到文本 carrier primitive; several calls in one string
@@ -16691,7 +17312,7 @@ fn p4_capture_activity(env: ptr, activity: ptr) : void {
     let global: ptr = new_global(env, activity);
     if (global == z || p4_check(env) != 0) {
         p4_show_log("p4 show: activity global ref FAILED, keeping local ref");
-        g_p4_activity = activity;
+        g_p4_activity = p7_note_known_ref(activity);
         return;
     }
     if (g_p4_activity != z) {
@@ -16699,7 +17320,7 @@ fn p4_capture_activity(env: ptr, activity: ptr) : void {
         del_global(env, g_p4_activity);
         let bad_del: i32 = p4_check(env);
     }
-    g_p4_activity = global;
+    g_p4_activity = p7_note_known_ref(global);
     p4_show_log("p4 show: activity captured as global ref");
 }
 fn p4_show_text(text: ptr) : void {

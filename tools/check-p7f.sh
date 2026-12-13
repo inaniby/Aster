@@ -92,10 +92,13 @@ python3 - "$WORK/program79.out" <<'PYEOF' || fail "79 count assertions"
 import re, sys
 text = open(sys.argv[1]).read()
 m = re.search(
-    r"files=79 classes=388 structs=369 functions=8863 "
-    r"methods=3177 external=3313 "
+    r"files=79 classes=388 structs=369 functions=8869 "
+    r"methods=3177 external=3319 "
     r"code-placeholder-external=(\d+) unresolved-external=18 "
-    r"runtime-primitive-external=5 other-external=20 "
+    # 11 = 5 embedded + 6 对象 slot conversion helpers
+    # (bootstrap-supplied, 2026-12-13 template crash fix);
+    # functions/external likewise +6.
+    r"runtime-primitive-external=11 other-external=20 "
     r"globals=1348 strings=527 code-blocks=3068 events=172 "
     r"layouts=0 bindings=4796 resolved-annotation-constants=50 "
     r"notes=108 code-degraded=(\d+)/1962 "
@@ -255,7 +258,7 @@ for path in sys.argv[1:]:
                    "p4_fn(env, 168)", "p4_fn(env, 1752)",
                    "p4 show: activity captured as global ref"):
         assert needle in text, (path, needle)
-    assert text.count("g_p4_activity = activity;") == 1, path
+    assert text.count("g_p4_activity = p7_note_known_ref(activity);") == 1, path
     print(path, "global-ref capture show path ok")
 print("bootstrap check ok")
 PYEOF
