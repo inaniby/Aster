@@ -15,6 +15,7 @@
 # out and pay the real build.
 
 REAL_CXX=${REAL_CXX:-g++}
+case "$REAL_CXX" in */cxx-cache.sh) REAL_CXX=g++ ;; esac
 
 if [ -z "${ASTER_BIN:-}" ] || [ ! -x "$ASTER_BIN" ] || [ -z "${ASTER_SOURCE_HASH:-}" ]; then
     exec "$REAL_CXX" "$@"

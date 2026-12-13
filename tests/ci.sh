@@ -72,7 +72,8 @@ if [ -n "${TMPDIR:-}" ]; then
     export TMPDIR
 fi
 
-REAL_CXX=${CXX:-g++}
+REAL_CXX=${REAL_CXX:-${CXX:-g++}}
+case "$REAL_CXX" in */cxx-cache.sh) REAL_CXX=g++ ;; esac
 if [ -n "${HOSTCC:-}" ]; then
     :
 elif command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
@@ -309,6 +310,7 @@ fi
 # cxx-cache.sh keys its hit on src/aster.cpp alone (the file suites ask to
 # compile); the stamp above is the full-tree hash that decides rebuilds.
 ASTER_SOURCE_HASH=$(sha256sum src/aster.cpp | awk '{print $1}')
+ASTER_OBJ_CACHE="$OUT/obj-cache"; export ASTER_OBJ_CACHE
 export ASTER_BIN ASTER_SOURCE_HASH
 export REAL_CXX
 CXX="$PWD/tests/lib/cxx-cache.sh"
@@ -342,7 +344,7 @@ null-ptr-checks.sh
 embed-checks.sh error-checks.sh for-loop-checks.sh global-checks.sh
 global-deep-checks.sh tls-checks.sh gnu-hash-checks.sh icon-checks.sh icon-text-demo-checks.sh
 indirect-call-checks.sh function-type-checks.sh
-callback-table-checks.sh function-return-fn-checks.sh discard-call-checks.sh
+callback-table-checks.sh function-return-fn-checks.sh discard-call-checks.sh array-elem-fn-sig-checks.sh init-point-return-sig-checks.sh package-checks.sh package-manager-checks.sh
 linker-checks.sh local-array-checks.sh object-checks.sh operator-checks.sh pie-so-checks.sh
 pixel-offset-checks.sh pointer-index-checks.sh precedence-checks.sh
 array-elem-types-checks.sh array-param-bounds-checks.sh relro-checks.sh struct-array-field-checks.sh
