@@ -83,38 +83,38 @@ printf '%s\n' '[2/9] Source guards: the width check, the symbol order, and three
 grep -qF '#define ASTER_VERSION_STRING "0.24.0-dev"' src/common/common.h \
     || { echo "FAIL: the version constant is not 0.23.77-dev" >&2; exit 1; }
 # (1) a relocation's footprint is per-type, not always one instruction
-grep -qF 'const uint64_t need=(type==kRelTlsOff)?8u:4u;' src/aster.cpp \
+grep -qF 'const uint64_t need=(type==kRelTlsOff)?8u:4u;' src/backend-aarch64/linker.cpp \
     || { echo "FAIL: the relocation footprint is a constant again" >&2; exit 1; }
-grep -qF 'bytes of .text and only' src/aster.cpp \
+grep -qF 'bytes of .text and only' src/backend-aarch64/linker.cpp \
     || { echo "FAIL: the out-of-bounds relocation no longer says what it needed" >&2; exit 1; }
 # (2) locals first, and sh_info names the first global
-grep -qF 'const uint32_t symBase=1u+dbgSym;' src/aster.cpp \
+grep -qF 'const uint32_t symBase=1u+dbgSym;' src/backend-aarch64/linker.cpp \
     || { echo "FAIL: the globals no longer start after the local section symbol" >&2; exit 1; }
-grep -qF 'sh[idxSym].info=symBase;' src/aster.cpp \
+grep -qF 'sh[idxSym].info=symBase;' src/backend-aarch64/linker.cpp \
     || { echo "FAIL: .symtab sh_info is a constant again" >&2; exit 1; }
 # (3) .hash is an array of 32-bit words; .gnu.hash genuinely is not
-grep -qF 'setSh(S_HASH,nHash,5,0x2,hashOff,hashOff,hashSize,S_DYNSYM,0,4,4);' src/aster.cpp \
+grep -qF 'setSh(S_HASH,nHash,5,0x2,hashOff,hashOff,hashSize,S_DYNSYM,0,4,4);' src/backend-aarch64/linker.cpp \
     || { echo "FAIL: the no-PLT .hash no longer declares entsize 4" >&2; exit 1; }
-grep -qF 'setSh(S_HASH,5,0x2,hashOff,hashOff,hashSize,S_DYNSYM,0,4,4);' src/aster.cpp \
+grep -qF 'setSh(S_HASH,5,0x2,hashOff,hashOff,hashSize,S_DYNSYM,0,4,4);' src/backend-aarch64/linker.cpp \
     || { echo "FAIL: .hash no longer declares entsize 4" >&2; exit 1; }
-grep -qF 'setSh(S_GNUHASH,0x6ffffff6,0x2,gnuHashOff,gnuHashOff,gnuHashSize,S_DYNSYM,0,8,0);' src/aster.cpp \
+grep -qF 'setSh(S_GNUHASH,0x6ffffff6,0x2,gnuHashOff,gnuHashOff,gnuHashSize,S_DYNSYM,0,8,0);' src/backend-aarch64/linker.cpp \
     || { echo "FAIL: .gnu.hash changed — GNU ld writes entsize 0 there too, it is not a defect" >&2; exit 1; }
 # (4) .rela.plt applies to .plt
-grep -qF 'setSh(S_RELAPLT,4,0x2,relaPltOff,relaPltOff,relaPltSize,S_DYNSYM,S_GOTPLT,8,sizeof(Rela));' src/aster.cpp \
+grep -qF 'setSh(S_RELAPLT,4,0x2,relaPltOff,relaPltOff,relaPltSize,S_DYNSYM,S_GOTPLT,8,sizeof(Rela));' src/backend-aarch64/linker.cpp \
     || { echo "FAIL: .rela.plt no longer names .got.plt in sh_info" >&2; exit 1; }
 # (5) NOBITS offset follows the address, and (6) the PLT ADRP is checked
-grep -qF 'e.offset=bssVaddr-base;' src/aster.cpp \
+grep -qF 'e.offset=bssVaddr-base;' src/backend-aarch64/linker.cpp \
     || { echo "FAIL: .bss offset no longer follows its address" >&2; exit 1; }
-grep -qF 'e.offset=tbssFileOff;' src/aster.cpp \
+grep -qF 'e.offset=tbssFileOff;' src/backend-aarch64/linker.cpp \
     || { echo "FAIL: .tbss offset no longer follows its address" >&2; exit 1; }
-grep -qF 'setSh(S_TBSS,8,0x1|0x2|0x400,tbssVaddr,tbssVaddr,spec.tbssSize,0,0,spec.tlsAlign,0);' src/aster.cpp \
+grep -qF 'setSh(S_TBSS,8,0x1|0x2|0x400,tbssVaddr,tbssVaddr,spec.tbssSize,0,0,spec.tlsAlign,0);' src/backend-aarch64/linker.cpp \
     || { echo "FAIL: the .so .tbss offset no longer follows its address" >&2; exit 1; }
-grep -qF 'PLT stub for ' src/aster.cpp \
+grep -qF 'PLT stub for ' src/backend-aarch64/linker.cpp \
     || { echo "FAIL: the PLT ADRP is written unchecked again" >&2; exit 1; }
 # (7) a thread-local block with no .tdata still contributes its alignment
-grep -qF 'std::vector<uint8_t> tdata; uint64_t tdataAlign=16,tbssSize=0,tbssAlign=16;' src/aster.cpp \
+grep -qF 'std::vector<uint8_t> tdata; uint64_t tdataAlign=16,tbssSize=0,tbssAlign=16;' src/backend-aarch64/linker.cpp \
     || { echo "FAIL: .tbss no longer carries an alignment of its own" >&2; exit 1; }
-grep -qF 'if(obj.tbssAlign>maxTlsAlign)maxTlsAlign=obj.tbssAlign;' src/aster.cpp \
+grep -qF 'if(obj.tbssAlign>maxTlsAlign)maxTlsAlign=obj.tbssAlign;' src/backend-aarch64/linker.cpp \
     || { echo "FAIL: a pure-.tbss object contributes no alignment again" >&2; exit 1; }
 printf '%s\n' 'PASS: all seven fixes are pinned in the source'
 

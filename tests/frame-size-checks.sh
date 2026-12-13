@@ -180,7 +180,7 @@ printf '  %-40s %s\n' "mutant falls back to 8192 (frame ${mf}) and still returns
 # framePairX16 two-word encoding, which holds frames up to 4096 + 4095 =
 # 8191. A compact frame larger than a single ADD imm12 used to write the
 # size into the Rn/Rd fields; it now compacts instead of staying at 8192.
-grep -qF 'if(want<=8191u){' src/aster.cpp \
+grep -qF 'if(want<=8191u){' src/backend-aarch64/codegen.h \
     || fail 'the compact frame no longer checks that its size fits the two-word encoding'
 
 printf '%s\n' '[10/15] compact: recursion goes far deeper than the 8 KiB layout allows'

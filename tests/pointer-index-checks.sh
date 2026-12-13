@@ -17,11 +17,11 @@ printf '%s\n' '[2/5] Source guard: ptr-typed base is loaded into X16, then scale
 # mirrors it; both then fold the index scale into ADD X16, X16, Wr, UXTW #2.
 # A regression that reverts to "cannot index non-array variable" for ptr slots,
 # or drops the 4-byte stride, must fail here first.
-grep -qF 'loadVar64(kGlobalBase,slot)' src/aster.cpp \
+grep -qF 'loadVar64(kGlobalBase,slot)' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: pointer-index base load (LDR X16, [SP, #slot*8]) missing' >&2; exit 1; }
-grep -qF 'const bool localPtr=slot>=0&&!localArray&&pointerSlots.count(slot)&&pointerSlots.at(slot);' src/aster.cpp \
+grep -qF 'const bool localPtr=slot>=0&&!localArray&&pointerSlots.count(slot)&&pointerSlots.at(slot);' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: localPtr classification missing from Stmt::IndexAssign' >&2; exit 1; }
-grep -qF 'if(pointerSlots.count(slot)&&pointerSlots.at(slot)){' src/aster.cpp \
+grep -qF 'if(pointerSlots.count(slot)&&pointerSlots.at(slot)){' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: pointer-index branch missing from Expr::Index' >&2; exit 1; }
 printf '%s\n' 'PASS: both index paths recognize ptr-typed bases and use the 4-byte stride'
 

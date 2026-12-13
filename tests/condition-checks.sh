@@ -24,6 +24,7 @@
 # run says SKIP and the rest still runs.
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 . tests/lib/baseline.sh
 CXX=${CXX:-c++}
 RUNNER=${RUNNER:-tests/run-aarch64.sh}
@@ -52,71 +53,71 @@ fi
 # ---------------------------------------------------------------------------
 printf '%s\n' '[2/9] Source guards: keywords, literal flag, type rules, encodings, refusals'
 # The tokens and the lexer entries that produce them.
-grep -qF 'True, False,         // v0.23.25-dev: Bool literals' src/aster.cpp \
+grep -qF 'True, False,         // v0.23.25-dev: Bool literals' src/common/ast.h \
     || { echo 'FAIL: true/false token kinds missing' >&2; exit 1; }
-grep -qF 'else if(x=="true")k=TK::True; else if(x=="false")k=TK::False;' src/aster.cpp \
+grep -qF 'else if(x=="true")k=TK::True; else if(x=="false")k=TK::False;' src/lexer/lexer.h \
     || { echo 'FAIL: true/false are not lexed as keywords' >&2; exit 1; }
 # The literal flag on the Num node and the parser branch that sets it.
-grep -qF 'bool boolLit=false;' src/aster.cpp \
+grep -qF 'bool boolLit=false;' src/common/ast.h \
     || { echo 'FAIL: the Expr bool-literal flag is missing' >&2; exit 1; }
-grep -qF 'if(cur().k==TK::True||cur().k==TK::False){' src/aster.cpp \
+grep -qF 'if(cur().k==TK::True||cur().k==TK::False){' src/parser/parser.h \
     || { echo 'FAIL: primary() does not recognize the true/false tokens' >&2; exit 1; }
 # Both typeOf copies must read the flag: sema's and codegen's. The one-liner
 # this used to pin (`case Expr::Num: return e.boolLit?Ty::Bool:Ty::I32;`)
 # became a multi-line switch when v0.23.50-dev's numeric suffix landed, so the
 # pin now reads the branch it is really about: a bool literal answers Bool
 # first, and only then does the suffix decide the width — in both copies.
-[ "$(grep -cF 'if(e.boolLit) return Ty::Bool;' src/aster.cpp)" -eq 2 ] \
+[ "$(aster_count_cF 'if(e.boolLit) return Ty::Bool;' src/backend-aarch64/codegen.h src/sema/sema.h)" -eq 2 ] \
     || { echo 'FAIL: both exprType copies must type a bool literal as bool' >&2; exit 1; }
 # v0.23.77-dev (audit A-06b/A-11): three sites answer a literal's type from its
 # suffix now — Sema's typeOf, codegen's exprType (the uncached half of a memoised
 # wrapper) and constExprType, which the parser-side constant fold needs. The pin
 # is about the rule, so it counts every site that implements it.
-[ "$(grep -cF 'case Expr::LSU:  return Ty::U32;' src/aster.cpp)" -eq 3 ] \
+[ "$(aster_count_cF 'case Expr::LSU:  return Ty::U32;' src/backend-aarch64/codegen.h src/common/ast.h src/sema/sema.h)" -eq 3 ] \
     || { echo 'FAIL: every site that types a literal from its suffix must agree (Sema, codegen, constExprType)' >&2; exit 1; }
 # The fold chokepoint: a bool literal is not an integer constant. (v0.23.28-dev:
 # every bool-literal path now carries its own type check, so this is defence in
 # depth rather than the only door — it stays pinned here, and m4 targets the
 # 0/1-constant rule that is the other half of the same "bool is not int" story.)
-grep -qF 'case Expr::Num: if(e.boolLit||e.isFloat)return false; out=static_cast<int64_t>(e.n); return true;' src/aster.cpp \
+grep -qF 'case Expr::Num: if(e.boolLit||e.isFloat)return false; out=static_cast<int64_t>(e.n); return true;' src/common/ast.cpp \
     || { echo 'FAIL: constantInteger must not fold a bool literal' >&2; exit 1; }
 # genBool: the literal itself, and the two bool-valued shapes that used to die
 # in its fallthrough (a struct field and a ?: selection).
-grep -qF 'if(e.k==Expr::Num&&e.boolLit){' src/aster.cpp \
+grep -qF 'if(e.k==Expr::Num&&e.boolLit){' src/backend-aarch64/codegen.h src/parser/parser.h src/sema/sema.cpp \
     || { echo 'FAIL: genBool cannot materialize a bool literal' >&2; exit 1; }
 # v0.23.28-dev: an array element is a condition too (`if (flags[2])` on a
 # `bool[N]`), so it joins the field and `?:` forms in the same delegation.
-grep -qF 'if(e.k==Expr::Field||e.k==Expr::Cond||e.k==Expr::Index){' src/aster.cpp \
+grep -qF 'if(e.k==Expr::Field||e.k==Expr::Cond||e.k==Expr::Index){' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: genBool lost the field/?: delegation' >&2; exit 1; }
 # The 64-bit zero test, and the integer condition path that chooses it.
-grep -qF 'static uint32_t cmpZeroX(int reg){return 0xf1000000u|(uint32_t(reg)<<5)|31u;}' src/aster.cpp \
+grep -qF 'static uint32_t cmpZeroX(int reg){return 0xf1000000u|(uint32_t(reg)<<5)|31u;}' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: CMP Xn, #0 (cmpZeroX) missing or damaged' >&2; exit 1; }
-grep -qF 'if(tyIsInteger(t)){' src/aster.cpp \
+grep -qF 'if(tyIsInteger(t)){' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: emitCondition has no integer-condition path' >&2; exit 1; }
-grep -qF 'emit(tyIs64(t)?cmpZeroX(r):cmpZero(r));releaseTemp(r);' src/aster.cpp \
+grep -qF 'emit(tyIs64(t)?cmpZeroX(r):cmpZero(r));releaseTemp(r);' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: an integer condition must be tested at its own width' >&2; exit 1; }
 # The shared condition message, in both the sema and the codegen copy (sema
 # wraps it in loc(), so the message itself is what is counted).
-[ "$(grep -o 'condition must be a comparison, a bool expression, or an integer' src/aster.cpp | wc -l)" -eq 2 ] \
+[ "$(aster_count_o 'condition must be a comparison, a bool expression, or an integer' src/backend-aarch64/codegen.h src/sema/sema.h)" -eq 2 ] \
     || { echo 'FAIL: the condition refusal must be the new shared message, twice' >&2; exit 1; }
-grep -qF 'if(!isComparison(e.k)&&t!=Ty::Bool&&!tyIsInteger(t))' src/aster.cpp \
+grep -qF 'if(!isComparison(e.k)&&t!=Ty::Bool&&!tyIsInteger(t))' src/sema/sema.h \
     || { echo 'FAIL: checkCondition must accept an integer condition' >&2; exit 1; }
 # The arithmetic refusal: one helper, called at every integer-only operator.
-grep -qF 'static void rejectBool(Ty t,const char* what){' src/aster.cpp \
+grep -qF 'static void rejectBool(Ty t,const char* what){' src/sema/sema.h \
     || { echo 'FAIL: rejectBool helper missing' >&2; exit 1; }
 # v0.23.31-dev: the 17th call site is the per-level chain walk, which checks
 # *every* subscript of `a[i][j]` against its own dimension — the 16th was
 # v0.23.29-dev's array-field index. v0.23.34-dev added an 18th call at the
 # ptr-to-elem Index branch, refusing a bool subscript on `(&arr)[i]`. One
 # definition, eighteen calls.
-[ "$(grep -o 'rejectBool(' src/aster.cpp | wc -l)" -eq 19 ] \
-    || { echo "FAIL: rejectBool occurrences moved (expected 19: 1 definition + 18 calls (the 18th is v0.23.34-dev's ptr-to-elem index)), found $(grep -o 'rejectBool(' src/aster.cpp | wc -l)" >&2; exit 1; }
+[ "$(aster_count_o 'rejectBool(' src/sema/sema.h)" -eq 19 ] \
+    || { echo "FAIL: rejectBool occurrences moved (expected 19: 1 definition + 18 calls (the 18th is v0.23.34-dev's ptr-to-elem index)), found $(grep -o 'rejectBool(' src/sema/sema.h | wc -l)" >&2; exit 1; }
 # The two initializer gates the literals would otherwise walk through.
-grep -qF 'if(init->k==Expr::Num&&init->boolLit)' src/aster.cpp \
+grep -qF 'if(init->k==Expr::Num&&init->boolLit)' src/parser/parser.h \
     || { echo 'FAIL: a bool literal must not initialize a non-bool global' >&2; exit 1; }
-grep -qF "global struct initializer type mismatch: field '" src/aster.cpp \
+grep -qF "global struct initializer type mismatch: field '" src/parser/parser.h \
     || { echo 'FAIL: a bool literal must not initialize a non-bool struct field' >&2; exit 1; }
-grep -qF 'rejectBool(idxTy,"an array index");' src/aster.cpp \
+grep -qF 'rejectBool(idxTy,"an array index");' src/sema/sema.h \
     || { echo 'FAIL: an array index must refuse a bool literal' >&2; exit 1; }
 printf '%s\n' 'PASS: keywords, boolLit flag, type rules, cmpZeroX, integer condition path and every refusal present'
 

@@ -13,6 +13,7 @@
 # intentional non-zero success codes).
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 OUT=${OUT:-tmp-wide-int-checks}
 mkdir -p "$OUT"; trap 'rm -rf "$OUT"' EXIT HUP INT TERM
 
@@ -25,48 +26,47 @@ printf '%s\n' '[2/8] Source guard: the unified value-lattice and width helpers e
 # not move this guard — the lattice itself is what this suite owns (the same
 # discipline pins FieldCall in callback-table-checks.sh and SizeOf/Len in
 # sizeof-len-checks.sh).
-grep -qF 'enum Kind { I8, I16, I32,' src/aster.cpp \
-    && grep -qF 'Void,' src/aster.cpp \
-    || { echo 'FAIL: unified Ty lattice missing' >&2; exit 1; }
-grep -qF 'static bool tyIs64(Ty t)' src/aster.cpp \
+grep -qF 'enum Kind { I8, I16, I32,' src/common/ast.h \
+    && grep -qF 'Void,' src/common/ast.h      || { echo 'FAIL: unified Ty lattice missing' >&2; exit 1; }
+grep -qF 'inline bool tyIs64(Ty t)' src/common/ast.h \
     || { echo 'FAIL: tyIs64 helper missing' >&2; exit 1; }
-grep -qF 'static bool tyIsUnsigned(Ty t)' src/aster.cpp \
+grep -qF 'inline bool tyIsUnsigned(Ty t)' src/common/ast.h \
     || { echo 'FAIL: tyIsUnsigned helper missing' >&2; exit 1; }
 # v0.23.28-dev: tyShift became elemShiftOf. It answers log2(tySize(t)) for
 # every scalar — the same numbers tyShift did — and -1 for a type whose size is
 # not a power of two (a struct), which tyShift's "2 for anything I do not
 # name" could not express. A struct element therefore scales by UMADDL in
 # emitElemIndex instead of folding into the extended-register ADD.
-grep -qF 'static int elemShiftOf(Ty t){' src/aster.cpp \
+grep -qF 'inline int elemShiftOf(Ty t){' src/common/ast.h \
     || { echo 'FAIL: elemShiftOf helper missing' >&2; exit 1; }
 # The MOVZ+MOVK literal materializer must use the unbiased MOVK base 0xf2800000
 # (hw=0). The earlier 0xf2a00000 base had lsl #16 baked in, which pushed every
 # chunk one shift too far and corrupted every i64 literal wider than 32 bits.
-test "$(grep -cF '0xf2800000u' src/aster.cpp)" -ge 3 \
+test "$(aster_count_cF '0xf2800000u' src/backend-aarch64/codegen.h)" -ge 3 \
     || { echo 'FAIL: emitMov64 must use the unbiased MOVK base 0xf2800000 (lsl #0)' >&2; exit 1; }
 # Narrow (zero-extending) load/store forms must be emitted for u8/u16.
-grep -qF '0x39400000u' src/aster.cpp || { echo 'FAIL: LDRB (u8 load) missing' >&2; exit 1; }
-grep -qF '0x79400000u' src/aster.cpp || { echo 'FAIL: LDRH (u16 load) missing' >&2; exit 1; }
-grep -qF '0x39000000u' src/aster.cpp || { echo 'FAIL: STRB (u8 store) missing' >&2; exit 1; }
-grep -qF '0x79000000u' src/aster.cpp || { echo 'FAIL: STRH (u16 store) missing' >&2; exit 1; }
+grep -qF '0x39400000u' src/backend-aarch64/codegen.h || { echo 'FAIL: LDRB (u8 load) missing' >&2; exit 1; }
+grep -qF '0x79400000u' src/backend-aarch64/codegen.h || { echo 'FAIL: LDRH (u16 load) missing' >&2; exit 1; }
+grep -qF '0x39000000u' src/backend-aarch64/codegen.h || { echo 'FAIL: STRB (u8 store) missing' >&2; exit 1; }
+grep -qF '0x79000000u' src/backend-aarch64/codegen.h || { echo 'FAIL: STRH (u16 store) missing' >&2; exit 1; }
 # An incoming stack argument (the 9th and later) must be loaded with the width
 # of its DECLARED parameter type. Hardcoding the 64-bit form made every i32
 # example with more than eight arguments differ byte-for-byte from v0.23.1-dev
 # (caught by an A/B comparison of all 82 examples against the previous release).
-grep -qF 'static uint32_t loadIncomingArgT(uint32_t off,Ty t)' src/aster.cpp \
+grep -qF 'static uint32_t loadIncomingArgT(uint32_t off,Ty t)' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: loadIncomingArgT helper missing' >&2; exit 1; }
-grep -qF '0xb9400210u|((off/4)<<10)' src/aster.cpp \
+grep -qF '0xb9400210u|((off/4)<<10)' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: incoming i32 stack argument must keep the 32-bit load' >&2; exit 1; }
 # LDRH/STRH immediates are scaled by the 2-byte access size (verified against
 # GAS: `ldrh w16, [x16, #8]` assembles to imm12 = 4); the byte forms are
 # unscaled. A wrong scale silently moves the access onto a neighbouring slot.
-grep -qF '0x794003e0u|((off/2)<<10)' src/aster.cpp \
+grep -qF '0x794003e0u|((off/2)<<10)' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: loadStackT u16 must scale the offset by 2' >&2; exit 1; }
-grep -qF '0x790003e0u|((off/2)<<10)' src/aster.cpp \
+grep -qF '0x790003e0u|((off/2)<<10)' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: storeStackT u16 must scale the offset by 2' >&2; exit 1; }
-grep -qF '0x794003e0u|(uint32_t(slot*4)<<10)' src/aster.cpp \
+grep -qF '0x794003e0u|(uint32_t(slot*4)<<10)' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: loadVar16 must encode slot*8 bytes as imm12 = slot*4' >&2; exit 1; }
-grep -qF '0x790003e0u|(uint32_t(slot*4)<<10)' src/aster.cpp \
+grep -qF '0x790003e0u|(uint32_t(slot*4)<<10)' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: storeVar16 must encode slot*8 bytes as imm12 = slot*4' >&2; exit 1; }
 printf '%s\n' 'PASS: Ty lattice, tyIs64/tyIsUnsigned/elemShiftOf, MOVK base and narrow LDRB/LDRH/STRB/STRH present'
 

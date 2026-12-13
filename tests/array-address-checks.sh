@@ -61,71 +61,71 @@ fi
 # ---------------------------------------------------------------------------
 printf '%s\n' '[2/9] Source guards: the new rule and its three arms'
 # The predicate, and the reason it asks the length rather than the type.
-grep -qF 'bool arrayOperandOf(const Expr& e,Ty& elem,uint32_t& len){' src/aster.cpp \
+grep -qF 'bool arrayOperandOf(const Expr& e,Ty& elem,uint32_t& len){' src/sema/sema.h \
     || { echo 'FAIL: arrayOperandOf is gone' >&2; exit 1; }
-grep -qF "// v0.23.30-dev: is \`e\` the name of a fixed-length array" src/aster.cpp \
+grep -qF "// v0.23.30-dev: is `e` the name of a fixed-length array" src/sema/sema.h \
     || { echo 'FAIL: the comment explaining why the length is asked is gone' >&2; exit 1; }
 # All three arms: a local T[N] (elem from b->elem, not from the decayed b->ty),
 # a global T[N], and a struct's array field.
-grep -qF 'elem=b->elem; len=b->len; return true;' src/aster.cpp \
+grep -qF 'elem=b->elem; len=b->len; return true;' src/sema/sema.h \
     || { echo 'FAIL: the local-array arm is gone' >&2; exit 1; }
-grep -qF 'elem=arrayElemTypeOf(e.name); len=arrayLengthOf(e.name); return true;' src/aster.cpp \
+grep -qF 'elem=arrayElemTypeOf(e.name); len=arrayLengthOf(e.name); return true;' src/sema/sema.h \
     || { echo 'FAIL: the global-array arm is gone' >&2; exit 1; }
-grep -qF 'const StructField* f=arrayFieldOf(typeOf(*e.a),e);' src/aster.cpp \
+grep -qF 'const StructField* f=arrayFieldOf(typeOf(*e.a),e);' src/sema/sema.h \
     || { echo 'FAIL: the struct-array-field arm is gone' >&2; exit 1; }
 # The rule itself: consulted by AddrOf, answering a pointer that carries the
 # element's stride. v0.23.34-dev lifted the 4-byte gate that used to stand
 # here: `&arr` is now legal for *any* element width, because the pointer it
 # answers remembers how wide an element is (tyPtrToElem) instead of every
 # holder assuming four bytes.
-grep -qF 'if(arrayOperandOf(*e.a,aelem,alen))' src/aster.cpp \
+grep -qF 'if(arrayOperandOf(*e.a,aelem,alen))' src/sema/sema.h \
     || { echo 'FAIL: AddrOf no longer consults arrayOperandOf' >&2; exit 1; }
-grep -qF 'return tyPtrToElem(aelem);' src/aster.cpp \
+grep -qF 'return tyPtrToElem(aelem);' src/sema/sema.h \
     || { echo 'FAIL: &arr no longer answers a strided element pointer' >&2; exit 1; }
-grep -qF 'static Ty tyPtrToElem(Ty e)' src/aster.cpp \
+grep -qF 'inline Ty tyPtrToElem(Ty e)' src/common/ast.h \
     || { echo 'FAIL: the strided-pointer constructor is gone' >&2; exit 1; }
-grep -qF 'static bool tyIsPtrToElem(Ty t)' src/aster.cpp \
+grep -qF 'inline bool tyIsPtrToElem(Ty t)' src/common/ast.h \
     || { echo 'FAIL: the strided-pointer predicate is gone' >&2; exit 1; }
-grep -qF '// v0.23.34-dev: an array has an address too' src/aster.cpp \
+grep -qF '// v0.23.34-dev: an array has an address too' src/sema/sema.h \
     || { echo 'FAIL: the comment naming the new rule is gone' >&2; exit 1; }
 # What replaces the gate: a strided pointer must not land in a slot that would
 # index it at the wrong width — an untyped `ptr` does so at four bytes, and
 # reading the wrong element silently is the failure the gate used to prevent
 # at the `&`. A negative guard says the gate itself is really gone: a suite
 # that only ever asserted presence would keep passing if it came back.
-if grep -qF 'if(tySize(aelem)!=4u)' src/aster.cpp; then
+if grep -qF 'if(tySize(aelem)!=4u)' src/sema/sema.h src/backend-aarch64/codegen.h; then
     echo 'FAIL: the 4-byte element gate is back' >&2; exit 1
 fi
-if grep -qF "on an array needs a 4-byte element type" src/aster.cpp; then
+if grep -qF "on an array needs a 4-byte element type" src/sema/sema.h src/backend-aarch64/codegen.h; then
     echo 'FAIL: the 4-byte gate message is back' >&2; exit 1
 fi
-grep -qF 'return ptrElemWidth(from)==4u;' src/aster.cpp \
+grep -qF 'return ptrElemWidth(from)==4u;' src/sema/sema.h \
     || { echo 'FAIL: the stride guard in ptrToAssignable is gone' >&2; exit 1; }
 # A ptr<S> strides at sizeof(S), not at four bytes: the arm that accepts its
 # own element width, and the one that hands the width to the index.
-grep -qF 'if(tyIsPtrToStruct(to))return ptrElemWidth(from)==tySize(Ty::ofStruct(to.sid));' src/aster.cpp \
+grep -qF 'if(tyIsPtrToStruct(to))return ptrElemWidth(from)==tySize(Ty::ofStruct(to.sid));' src/sema/sema.h \
     || { echo 'FAIL: a ptr<S> slot no longer accepts its own element width' >&2; exit 1; }
-grep -qF 'if(tyIsPtrToStruct(st))pe=Ty::ofStruct(st.sid);' src/aster.cpp \
+grep -qF 'if(tyIsPtrToStruct(st))pe=Ty::ofStruct(st.sid);' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: a ptr<S> no longer strides at sizeof(S)' >&2; exit 1; }
-grep -qF 'cannot store a pointer to ' src/aster.cpp \
+grep -qF 'cannot store a pointer to ' src/sema/sema.h \
     || { echo 'FAIL: the stride-guard diagnostic is gone' >&2; exit 1; }
 # `(&arr)[i]`: a `[` may follow an `&` — the pointer `&arr` answers is the one
 # an array parameter is, so it subscripts where it is written — and no other
 # expression that has no stride.
-grep -qF 'if(x->k!=Expr::Field&&x->k!=Expr::Index&&x->k!=Expr::AddrOf)' src/aster.cpp \
+grep -qF 'if(x->k!=Expr::Field&&x->k!=Expr::Index&&x->k!=Expr::AddrOf)' src/parser/parser.h \
     || { echo 'FAIL: postfix() no longer lets a subscript follow an &' >&2; exit 1; }
 # The rule that must NOT have moved: `&` still requires an lvalue. (The
 # *other* half — that `&` was struct-only for everything else — was deliberately
 # relaxed in v0.23.58-dev: any lvalue now answers a typed `ptr<T>`, so the
 # old "only defined for a struct lvalue" refusal is gone, not just moved.)
-grep -qF "'&' requires a variable, a field, or a dereferenced ptr<S>" src/aster.cpp \
+grep -qF "'&' requires a variable, a field, or a dereferenced ptr<S>" src/sema/sema.h \
     || { echo 'FAIL: the lvalue rule for & moved' >&2; exit 1; }
 # v0.23.58-dev: the struct-only refusal is genuinely gone.
-if grep -qF "'&' is only defined for a struct lvalue, not " src/aster.cpp; then
+if grep -qF "'&' is only defined for a struct lvalue, not " src/sema/sema.h src/backend-aarch64/codegen.h; then
     echo 'FAIL: the struct-only refusal for & is back' >&2; exit 1
 fi
 # v0.23.58-dev: in its place, a non-struct lvalue now answers tyPtrToElem.
-grep -qF 'return tyPtrToElem(inner);' src/aster.cpp \
+grep -qF 'return tyPtrToElem(inner);' src/backend-aarch64/codegen.h src/sema/sema.h \
     || { echo 'FAIL: & no longer answers tyPtrToElem for a non-struct lvalue' >&2; exit 1; }
 printf '  %-34s %s\n' 'all guards present' 'ok'
 

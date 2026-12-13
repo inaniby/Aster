@@ -46,27 +46,27 @@ ${CXX:-c++} -std=c++17 -O2 -Wall -Wextra -pedantic -Werror src/aster.cpp -o "$OU
 # must fail here, before a behavioural check has to explain it. Each guard
 # pins the new shape; two more assert the old shapes are gone for good.
 printf '%s\n' '[2/7] Source guards: optional else, hexadecimal literals'
-grep -qF 'if(eat(TK::Else)){' src/aster.cpp \
+grep -qF 'if(eat(TK::Else)){' src/parser/parser.h \
     || { echo 'FAIL: the if statement no longer treats else as optional' >&2; exit 1; }
-if grep -qF 'need(TK::Else,"expected else branch")' src/aster.cpp; then
+if grep -qF 'need(TK::Else,"expected else branch")' src/parser/parser.h; then
     echo 'FAIL: the mandatory-else diagnostic is back — else must be optional' >&2; exit 1
 fi
 # v0.23.50-dev: the same condition now also admits 0b/0B for binary literals,
 # so the pin reads the hex half of it rather than the whole `if` line — the
 # 0x/0X prefix is still what it recognises, and adding a third prefix will not
 # break this pin again.
-grep -qF "peek()=='x'||peek()=='X'" src/aster.cpp \
+grep -qF "peek()=='x'||peek()=='X'" src/lexer/lexer.h \
     || { echo 'FAIL: the lexer no longer recognises the 0x/0X prefix' >&2; exit 1; }
 # v0.23.50-dev: the bare-hex and bare-binary throws became one ternary over
 # isBin, so "hexadecimal" and " literal has no digits at " are now two literals
 # concatenated at run time. The pin reads the branch as written.
-grep -qF 'std::string(isBin?"binary":"hexadecimal")+" literal has no digits at "' src/aster.cpp \
+grep -qF 'std::string(isBin?"binary":"hexadecimal")+" literal has no digits at "' src/lexer/lexer.h \
     || { echo 'FAIL: the bare-0x diagnostic is missing' >&2; exit 1; }
-grep -qF 'const bool hex=digits.size()>1&&digits[0]=='\''0'\''&&(digits[1]=='\''x'\''||digits[1]=='\''X'\'');' src/aster.cpp \
+grep -qF 'const bool hex=digits.size()>1&&digits[0]=='\''0'\''&&(digits[1]=='\''x'\''||digits[1]=='\''X'\'');' src/parser/parser.h \
     || { echo 'FAIL: unsignedLiteral no longer detects the hexadecimal prefix' >&2; exit 1; }
-grep -qF 'hex?16:10' src/aster.cpp \
+grep -qF 'hex?16:10' src/parser/parser.h \
     || { echo 'FAIL: unsignedLiteral no longer selects base 16 for hex' >&2; exit 1; }
-if grep -qF 'std::stoull(tok.s,&used,10)' src/aster.cpp; then
+if grep -qF 'std::stoull(tok.s,&used,10)' src/parser/parser.h; then
     echo 'FAIL: unsignedLiteral is back to a hardcoded base 10' >&2; exit 1
 fi
 echo 'OK: guards hold — else optional, hex lexed and parsed, both old shapes absent'

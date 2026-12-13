@@ -29,6 +29,7 @@
 
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 . tests/lib/baseline.sh
 . tests/lib/verdict.sh
 CXX=${CXX:-c++}
@@ -111,7 +112,7 @@ guard 'f.offset = 0;' 'every union member overlaps at offset 0'
 guard 'tooLarge(*widest,size);' 'the size overflow names the widest member'
 guard 'return f.len>0||(tyIsStruct(f.ty)&&structHasArrayField(f.ty.sid));' 'the union array-field branch'
 guard 'union literal for' 'the one-value literal refusal'
-[ "$(grep -c 'const size_t want=isU?1u:sd.fields.size();' src/aster.cpp)" = 2 ] \
+[ "$(aster_count_c 'const size_t want=isU?1u:sd.fields.size();' src/parser/parser.h src/sema/sema.h)" = 2 ] \
     || { echo 'FAIL: both literal passes must fork their value count' >&2; exit 1; }
 guard_count=$((guard_count + 1))
 guard 'std::vector<uint8_t> raw(sd.size,0);' 'the constant image is zero-filled'

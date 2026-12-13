@@ -36,6 +36,7 @@
 # *build*, so each layer that cannot run says SKIP and the rest still runs.
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 . tests/lib/baseline.sh
 CXX=${CXX:-c++}
 RUNNER=${RUNNER:-tests/run-aarch64.sh}
@@ -63,70 +64,70 @@ fi
 printf '%s\n' '[2/9] Source guards: the four rules, where they live'
 
 # (1) Two levels: logicalAnd() collects `&&`, logical() collects `||` over it.
-grep -qF '    E logicalAnd(){' src/aster.cpp \
+grep -qF '    E logicalAnd(){' src/parser/parser.h \
     || { echo 'FAIL: logicalAnd() is missing — && and || are one level again' >&2; exit 1; }
-grep -qF '        while(cur().k==TK::And){' src/aster.cpp \
+grep -qF '        while(cur().k==TK::And){' src/parser/parser.h \
     || { echo 'FAIL: logicalAnd() no longer loops on &&' >&2; exit 1; }
-grep -qF '        while(cur().k==TK::Or){' src/aster.cpp \
+grep -qF '        while(cur().k==TK::Or){' src/parser/parser.h \
     || { echo 'FAIL: logical() no longer loops on ||' >&2; exit 1; }
-grep -qF '        E x=logicalAnd();' src/aster.cpp \
+grep -qF '        E x=logicalAnd();' src/parser/parser.h \
     || { echo 'FAIL: logical() does not sit above logicalAnd()' >&2; exit 1; }
 # The pre-round shape — one loop over both operators — is gone.
-grep -q 'while(cur().k==TK::And||cur().k==TK::Or)' src/aster.cpp \
+grep -q 'while(cur().k==TK::And||cur().k==TK::Or)' src/parser/parser.h \
     && { echo 'FAIL: && and || are still collected by one loop' >&2; exit 1; }
 
 # (2) unary(): five prefix operators, each recursing to unary(), falling
 # through to postfix().
-grep -qF '    E unary(){' src/aster.cpp \
+grep -qF '    E unary(){' src/parser/parser.h \
     || { echo 'FAIL: unary() is missing' >&2; exit 1; }
 for op in Star Amp Minus Not Tilde; do
     grep -qF "if(eat(TK::$op)){E x=unary();" src/aster.cpp \
         || { echo "FAIL: the '$op' prefix no longer takes a unary() operand" >&2; exit 1; }
 done
-grep -qF '        return postfix();' src/aster.cpp \
+grep -qF '        return postfix();' src/parser/parser.h \
     || { echo 'FAIL: unary() does not fall through to postfix()' >&2; exit 1; }
-grep -qF 'E product(){E x=unary();' src/aster.cpp \
+grep -qF 'E product(){E x=unary();' src/parser/parser.h \
     || { echo 'FAIL: product() no longer starts at unary()' >&2; exit 1; }
 # The old shape: a prefix operator taking primary() or postfix() inside
 # primary(). `product()` used to start at postfix().
-grep -q 'E product(){E x=postfix();' src/aster.cpp \
+grep -q 'E product(){E x=postfix();' src/parser/parser.h \
     && { echo 'FAIL: product() still starts at postfix()' >&2; exit 1; }
 # A dereference-assignment target reads the same way as a dereference
 # expression, so `*p.f = v` is `*(p.f) = v` in both places.
-[ "$(grep -o 'E ptr=unary();' src/aster.cpp | wc -l)" -eq 2 ] \
+[ "$(aster_count_o 'E ptr=unary();' src/parser/parser.h)" -eq 2 ] \
     || { echo 'FAIL: both dereference-assignment targets must parse at unary() depth' >&2; exit 1; }
 
 # (3) Two narrower predicates, and each level refusing a chain within itself.
-grep -qF 'bool isRelationalOp(TK op)const{return op==TK::Lt||op==TK::Le||op==TK::Gt||op==TK::Ge;}' src/aster.cpp \
+grep -qF 'bool isRelationalOp(TK op)const{return op==TK::Lt||op==TK::Le||op==TK::Gt||op==TK::Ge;}' src/parser/parser.h \
     || { echo 'FAIL: isRelationalOp is missing' >&2; exit 1; }
-grep -qF 'bool isEqualityOp(TK op)const{return op==TK::EqEq||op==TK::Ne;}' src/aster.cpp \
+grep -qF 'bool isEqualityOp(TK op)const{return op==TK::EqEq||op==TK::Ne;}' src/parser/parser.h \
     || { echo 'FAIL: isEqualityOp is missing' >&2; exit 1; }
-grep -qF 'if(isRelationalOp(cur().k))throw Error("chained comparisons are not supported' src/aster.cpp \
+grep -qF 'if(isRelationalOp(cur().k))throw Error("chained comparisons are not supported' src/parser/parser.h \
     || { echo 'FAIL: relational() no longer refuses a chain within its own level' >&2; exit 1; }
-grep -qF 'if(isEqualityOp(cur().k))throw Error("chained comparisons are not supported' src/aster.cpp \
+grep -qF 'if(isEqualityOp(cur().k))throw Error("chained comparisons are not supported' src/parser/parser.h \
     || { echo 'FAIL: equality() no longer refuses a chain within its own level' >&2; exit 1; }
 # The over-wide predicate the two used to share is gone.
-grep -q 'bool isComparisonOp' src/aster.cpp \
+grep -q 'bool isComparisonOp' src/parser/parser.h \
     && { echo 'FAIL: the over-wide isComparisonOp is still in the source' >&2; exit 1; }
 
 # (4) The range check, in sema and in codegen, for a scalar and for an array.
-grep -qF 'if(!initializerFits(s.ty,*s.expr,v))' src/aster.cpp \
+grep -qF 'if(!initializerFits(s.ty,*s.expr,v))' src/sema/sema.h \
     || { echo 'FAIL: sema no longer range-checks a local array initializer' >&2; exit 1; }
-grep -qF 'if(!initializerFits(s.ty,*s.expr,v))' src/aster.cpp \
+grep -qF 'if(!initializerFits(s.ty,*s.expr,v))' src/sema/sema.h \
     || { echo 'FAIL: sema no longer range-checks a local scalar initializer' >&2; exit 1; }
-grep -qF 'if(!initializerFits(elem,*s.expr,value))' src/aster.cpp \
+grep -qF 'if(!initializerFits(elem,*s.expr,value))' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: codegen no longer range-checks a local array initializer' >&2; exit 1; }
-grep -qF 'if(!initializerFits(s.ty,*s.expr,cv))' src/aster.cpp \
+grep -qF 'if(!initializerFits(s.ty,*s.expr,cv))' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: codegen no longer range-checks a local scalar initializer' >&2; exit 1; }
 # Each message appears twice — once per pass — because sema is the rule and
 # codegen is its defensive twin.
-[ "$(grep -o 'local initializer does not fit in ' src/aster.cpp | wc -l)" -eq 2 ] \
+[ "$(aster_count_o 'local initializer does not fit in ' src/backend-aarch64/codegen.h src/sema/sema.h)" -eq 2 ] \
     || { echo 'FAIL: the local scalar range message must appear twice (sema + codegen)' >&2; exit 1; }
 # Three since v0.23.28-dev: sema's array branch answers the element type now, so
 # a bool array and an integer array each carry the check, and codegen's twin is
 # the third. (One mutant below withdraws the two sema copies at once, which is
 # why the codegen one still has to fire.)
-[ "$(grep -o 'local array initializer does not fit in ' src/aster.cpp | wc -l)" -eq 3 ] \
+[ "$(aster_count_o 'local array initializer does not fit in ' src/backend-aarch64/codegen.h src/sema/sema.h)" -eq 3 ] \
     || { echo 'FAIL: the local array range message must appear three times (sema x2 + codegen)' >&2; exit 1; }
 printf '%s\n' '  all four rules present, in both passes'
 

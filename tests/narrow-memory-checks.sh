@@ -41,6 +41,7 @@
 
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 OUT=${OUT:-tmp-narrow-memory-checks}
 W="$OUT/work"
 mkdir -p "$W"; trap 'rm -rf "$OUT"' EXIT HUP INT TERM
@@ -65,22 +66,22 @@ for n in load_u16 store_u16 load_i64 store_i64; do
     grep -qF "if(e.name==\"$n\"&&!arities.count(e.name)){" src/aster.cpp \
         || { echo "FAIL: sema no longer checks $n (or lost its shadow guard)" >&2; exit 1; }
 done
-grep -qF 'if((e.name=="load_i64"||e.name=="store_i64")&&!functionArities.count(e.name))return Ty::I64;' src/aster.cpp \
+grep -qF 'if((e.name=="load_i64"||e.name=="store_i64"||e.name=="atomic_load_i64"||e.name=="atomic_store_i64")&&!functionArities.count(e.name))return Ty::I64;' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: callType no longer answers i64 for the quadword intrinsics' >&2; exit 1; }
-grep -qF 'emit(0x79400000u|(uint32_t(a)<<5)|uint32_t(a)); // LDRH Wa, [Xa]' src/aster.cpp \
+grep -qF 'emit(0x79400000u|(uint32_t(a)<<5)|uint32_t(a)); // LDRH Wa, [Xa]' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: the LDRH emission is missing from the intrinsic path' >&2; exit 1; }
-grep -qF 'emit(0x79000000u|(uint32_t(a)<<5)|uint32_t(v)); // STRH Wv, [Xa]' src/aster.cpp \
+grep -qF 'emit(0x79000000u|(uint32_t(a)<<5)|uint32_t(v)); // STRH Wv, [Xa]' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: the STRH emission is missing from the intrinsic path' >&2; exit 1; }
-grep -qF 'emit(0xf9000000u|(uint32_t(a)<<5)|uint32_t(v)); // STR Xv, [Xa]' src/aster.cpp \
+grep -qF 'emit(0xf9000000u|(uint32_t(a)<<5)|uint32_t(v)); // STR Xv, [Xa]' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: the STR X emission is missing from the intrinsic path' >&2; exit 1; }
 # load_ptr already emits LDR X with this comment; load_i64 must add a second.
-if [ "$(grep -cF '// LDR Xa, [Xa]' src/aster.cpp)" -lt 2 ]; then
+if [ "$(aster_count_cF '// LDR Xa, [Xa]' src/backend-aarch64/codegen.h)" -lt 2 ]; then
     echo 'FAIL: load_i64 does not emit its own LDR X (only load_ptr has one)' >&2; exit 1
 fi
 # The widening call: store_i64 must generate its value in an i64 context, or
 # a negative i32 is stored zero-extended. Without this exact text the
 # i64_widen_neg case below would silently agree with a broken compiler.
-grep -qF 'int v=gen(*e.args[1],Ty::I64);int a=gen(*e.args[0]);' src/aster.cpp \
+grep -qF 'int v=gen(*e.args[1],Ty::I64);int a=gen(*e.args[0]);' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: store_i64 no longer generates its value at 64-bit width' >&2; exit 1; }
 echo 'OK: guards hold — four intrinsics dispatched in three sites, encodings pinned'
 

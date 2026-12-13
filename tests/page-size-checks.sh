@@ -57,7 +57,7 @@ AS="$OUT/aster"
 # dead kSharedTextVaddr constant (the old shared-object .text base) is gone,
 # and no bare 0x1000 literal remains in the file.
 printf '%s\n' '[2/7] Source guards: no hard-coded 0x1000 segment layout'
-if grep -q 'kSharedTextVaddr' src/aster.cpp; then
+if grep -q 'kSharedTextVaddr' src/aster.cpp src/backend-aarch64/linker.cpp src/backend-aarch64/linker.h src/packaging/packaging.cpp; then
     echo "FAIL: kSharedTextVaddr still present in src/aster.cpp" >&2
     exit 1
 fi

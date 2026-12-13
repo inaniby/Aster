@@ -44,6 +44,7 @@
 # *build*, so each layer that cannot run says SKIP and the rest still runs.
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 . tests/lib/baseline.sh
 CXX=${CXX:-c++}
 RUNNER=${RUNNER:-tests/run-aarch64.sh}
@@ -71,12 +72,12 @@ fi
 printf '%s\n' '[2/9] Source guards: the three holes and the addressing rule'
 
 # (1) A local array suffix is open to every element type — no gate on the type.
-grep -qF 'v0.23.28-dev: a local array extension, open to every element type.' src/aster.cpp \
+grep -qF 'v0.23.28-dev: a local array extension, open to every element type.' src/parser/parser.h \
     || { echo 'FAIL: the local array extension is no longer marked' >&2; exit 1; }
 # v0.23.31-dev: the suffix is one `[N]` per dimension, read by arrayDimList()
 # and totalled by dimsTotal(); the recorded array is the same one — `isArray`
 # and the total element `count` — only the spelling of how they are set moved.
-grep -qF 'if(!s.dims.empty()){s.isArray=true;s.count=dimsTotal(s.dims,localLimit,"local array length",id.s,id.line,id.col);}' src/aster.cpp \
+grep -qF 'if(!s.dims.empty()){s.isArray=true;s.count=dimsTotal(s.dims,localLimit,"local array length",id.s,id.line,id.col);}' src/parser/parser.h \
     || { echo 'FAIL: letStatement() no longer records a local array' >&2; exit 1; }
 # The element type is carried on the binding, not re-derived from the name.
 # v0.23.31-dev: the binding also carries every dimension length now, so a
@@ -85,91 +86,91 @@ grep -qF 'if(!s.dims.empty()){s.isArray=true;s.count=dimsTotal(s.dims,localLimit
 # (FuncSig funcSig; bool isFunc) and became multi-line — the head line is
 # pinned here, the new fields by function-type-checks.sh's own guard, so
 # nothing about the element type or the dimensions is left unpinned.
-grep -qF 'struct Binding { Ty ty=Ty::I32; uint32_t len=0; Ty elem=Ty::I32; std::vector<uint32_t> dims;' src/aster.cpp \
+grep -qF 'struct Binding { Ty ty=Ty::I32; uint32_t len=0; Ty elem=Ty::I32; std::vector<uint32_t> dims;' src/sema/sema.h \
     || { echo 'FAIL: Sema::Binding no longer carries the element type' >&2; exit 1; }
-grep -qF '    Ty arrayElemTypeOf(const std::string& n) const {' src/aster.cpp \
+grep -qF '    Ty arrayElemTypeOf(const std::string& n) const {' src/sema/sema.h \
     || { echo 'FAIL: arrayElemTypeOf() is missing' >&2; exit 1; }
 
 # (2) Both closed global branches look for a `[` now.
-grep -qF 'v0.23.28-dev: `let flags : bool [ 4 ] = true;`' src/aster.cpp \
+grep -qF 'v0.23.28-dev: `let flags : bool [ 4 ] = true;`' src/parser/parser.h \
     || { echo 'FAIL: the Bool global branch is no longer marked' >&2; exit 1; }
-grep -qF 'v0.23.28-dev: `let pts : Point [ 4 ] = Point { 0, 0 };`' src/aster.cpp \
+grep -qF 'v0.23.28-dev: `let pts : Point [ 4 ] = Point { 0, 0 };`' src/parser/parser.h \
     || { echo 'FAIL: the Struct global branch is no longer marked' >&2; exit 1; }
 # Five `[N]` parsers in globalDeclaration: the f32 and f64 float branches, the
 # Bool one, the composite (struct/union) one, and the scalar one. It was three
 # when this guard was written; the float globals joined in v0.23.77-dev, so the
 # count moved with them — what the guard pins is that *every* branch that opens a
 # `[` totals its dimension list through dimsTotal().
-[ "$(grep -c 'g.isArray=true;g.count=dimsTotal(g.dims,kMaxNonFrameArrayElements,"array length",g.name,id.line,id.col);' src/aster.cpp)" -eq 5 ] \
+[ "$(aster_count_c 'g.isArray=true;g.count=dimsTotal(g.dims,kMaxNonFrameArrayElements,"array length",g.name,id.line,id.col);' src/parser/parser.h)" -eq 5 ] \
     || { echo 'FAIL: globalDeclaration() must open [N] in all three branches' >&2; exit 1; }
 # And the struct image is repeated once per element when it is an array.
-grep -qF '            const uint64_t n=g.isArray?g.count:1;' src/aster.cpp \
+grep -qF '            const uint64_t n=g.isArray?g.count:1;' src/backend-aarch64/linker.cpp \
     || { echo 'FAIL: layoutObject() no longer repeats a struct image per element' >&2; exit 1; }
 
 # (3) typeOf(Index) answers the element type, read from the binding.
-grep -qF '                return arrayElemTypeOf(e.name);' src/aster.cpp \
+grep -qF '                return arrayElemTypeOf(e.name);' src/sema/sema.h \
     || { echo 'FAIL: typeOf(Expr::Index) no longer answers the element type' >&2; exit 1; }
 # ...and it must not go back to naming the element type itself, which is the
 # shape this guard forbids. (A negative pin: the string must be *absent*, so a
 # missing match here is the good outcome.)
-grep -qF 'case Ty::I32: return arrayElemTypeOf' src/aster.cpp \
+grep -qF 'case Ty::I32: return arrayElemTypeOf' src/sema/sema.h src/backend-aarch64/codegen.h \
     && { echo 'FAIL: typeOf(Expr::Index) is back to a hardcoded i32' >&2; exit 1; }
 
 # The addressing rule: one shifter that admits it cannot shift, and one index
 # emitter that falls back to a multiply. v0.23.73-dev (F-02) moved the element
 # scaling decision into emitScaledAdd; elemShiftOf now serves only the ASR
 # pointer-difference path, so pin both halves and the new decision itself.
-grep -qF 'static int elemShiftOf(Ty t){' src/aster.cpp \
+grep -qF 'inline int elemShiftOf(Ty t){' src/common/ast.h \
     || { echo 'FAIL: elemShiftOf() is missing' >&2; exit 1; }
-grep -qF 'if(sz==0||(sz&(sz-1))!=0u)return -1;' src/aster.cpp \
+grep -qF 'if(sz==0||(sz&(sz-1))!=0u)return -1;' src/common/ast.h \
     || { echo 'FAIL: elemShiftOf() no longer admits a non-power-of-two element' >&2; exit 1; }
-grep -q 'int tyShift' src/aster.cpp \
+grep -q 'int tyShift' src/common/ast.h src/backend-aarch64/codegen.h \
     && { echo 'FAIL: the old tyShift is still in the source' >&2; exit 1; }
-grep -qF 'const bool pow2=(scale&(scale-1))==0;' src/aster.cpp \
+grep -qF 'const bool pow2=(scale&(scale-1))==0;' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: emitScaledAdd() no longer decides the scale itself' >&2; exit 1; }
-grep -qF '    void emitElemIndex(int idxReg,Ty elem){' src/aster.cpp \
+grep -qF '    void emitElemIndex(int idxReg,Ty elem){' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: emitElemIndex() is missing' >&2; exit 1; }
-grep -qF 'emit(0x9ba00000u' src/aster.cpp \
+grep -qF 'emit(0x9ba00000u' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: the UMADDL fallback is gone — a 12-byte element cannot be scaled' >&2; exit 1; }
-grep -qF '    void emitElemAddr(const std::string& name,const Expr& index){' src/aster.cpp \
+grep -qF '    void emitElemAddr(const std::string& name,const Expr& index){' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: emitElemAddr() is missing — element addresses are computed twice again' >&2; exit 1; }
 # The extended add with XZR as Rn is SP, not zero — that spelling walked every
 # struct array read off the frame, so the trap is recorded next to the emit it
 # replaced and the fallback stays a multiply. v0.23.73-dev (F-02) folded the
 # scaling rule into emitScaledAdd and shortened the wording; the trap is still
 # recorded beside the UMADDL fallback, so the guard pins the current phrase.
-grep -qF 'Rn == 31 is SP and not XZR' src/aster.cpp \
+grep -qF 'Rn == 31 is SP and not XZR' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: the XZR/SP trap is no longer recorded where the emit can see it' >&2; exit 1; }
 
 # An element is an lvalue, so &a[i] and a[i].f are addressable; a struct
 # element is a struct lvalue, so emitStructAddr reaches it; and a bool element
 # is a bool condition, so the condition walker reaches it.
-grep -qF 'return e.k==Expr::Var||e.k==Expr::Index||e.k==Expr::Field||e.k==Expr::Deref;' src/aster.cpp \
+grep -qF 'return e.k==Expr::Var||e.k==Expr::Index||e.k==Expr::Field||e.k==Expr::Deref;' src/common/ast.h \
     || { echo 'FAIL: isLValue() no longer admits an array element' >&2; exit 1; }
-grep -qF '            emitElemAddr(e.name,*e.a);' src/aster.cpp \
+grep -qF '            emitElemAddr(e.name,*e.a);' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: emitStructAddr() no longer reaches an array element' >&2; exit 1; }
-grep -qF 'if(e.k==Expr::Field||e.k==Expr::Cond||e.k==Expr::Index){' src/aster.cpp \
+grep -qF 'if(e.k==Expr::Field||e.k==Expr::Cond||e.k==Expr::Index){' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: the condition walker no longer admits an array element' >&2; exit 1; }
 # `a[i].f = v` needs its own dispatch: the token that distinguishes it from
 # `a[i] = v` is the one *after* the closing bracket, so the brackets are
 # matched by depth (they nest: `a[b[i]].f`).
-grep -qF '    bool indexedThenField() const {' src/aster.cpp \
+grep -qF '    bool indexedThenField() const {' src/parser/parser.h \
     || { echo 'FAIL: indexedThenField() is missing' >&2; exit 1; }
-grep -qF 'if(indexedThenField())return fieldAssignStatement();' src/aster.cpp \
+grep -qF 'if(indexedThenField())return fieldAssignStatement();' src/parser/parser.h \
     || { echo 'FAIL: statement() no longer dispatches a[i].f = v' >&2; exit 1; }
 # A bool element accepts `true`/`false`, which no integer folder can read, and
 # a bool initializer is range-checked like any other narrow one.
-grep -qF 'static bool boolArrayValue(const Expr& e,int64_t& out){' src/aster.cpp \
+grep -qF 'bool boolArrayValue(const Expr& e,int64_t& out){' src/sema/sema.cpp \
     || { echo 'FAIL: boolArrayValue() is missing' >&2; exit 1; }
-grep -qF 'if(t==Ty::Bool)return (uint64_t)e.n<=1u;' src/aster.cpp \
+grep -qF 'if(t==Ty::Bool)return (uint64_t)e.n<=1u;' src/common/ast.cpp \
     || { echo 'FAIL: initializerFits() no longer range-checks a bool literal' >&2; exit 1; }
-grep -qF 'case Ty::Bool: return folded==0||folded==1;' src/aster.cpp \
+grep -qF 'case Ty::Bool: return folded==0||folded==1;' src/common/ast.cpp \
     || { echo 'FAIL: initializerFits() no longer range-checks a folded bool' >&2; exit 1; }
 # A ptr element takes the null constant or another address, and the fill stores
 # the register the address arrives in rather than folding it.
-grep -qF 'const bool addrFill=(elem.k==Ty::Ptr)&&!constantInteger(*s.expr,value)&&exprIsPtr(*s.expr);' src/aster.cpp \
+grep -qF 'const bool addrFill=(elem.k==Ty::Ptr)&&!constantInteger(*s.expr,value)&&exprIsPtr(*s.expr);' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: a ptr element no longer has an address fill' >&2; exit 1; }
-grep -qF 'v0.23.28-dev: T is any type now.' src/aster.cpp \
+grep -qF 'v0.23.28-dev: T is any type now.' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: the codegen array branch is no longer marked' >&2; exit 1; }
 printf '%s\n' '  all three holes closed and the rule pinned, in both passes'
 

@@ -44,6 +44,7 @@
 # *build*, so each layer that cannot run says SKIP and the rest still runs.
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 . tests/lib/baseline.sh
 CXX=${CXX:-c++}
 RUNNER=${RUNNER:-tests/run-aarch64.sh}
@@ -72,82 +73,82 @@ printf '%s\n' '[2/9] Source guards: the five changes'
 # (1) One `[N]` per dimension, and the leading `[` is consumed — the bug that
 # made every array declaration (one-dimensional included) unparseable until it
 # was fixed.
-grep -qF "++p;                                                    // the '['" src/aster.cpp \
+grep -qF "++p;                                                    // the '['" src/parser/parser.h \
     || { echo "FAIL: arrayDimList() no longer consumes the leading '['" >&2; exit 1; }
-grep -qF 'std::vector<uint32_t> arrayDimList(const std::string& what,uint32_t limit,const std::string& subject){' src/aster.cpp \
+grep -qF 'std::vector<uint32_t> arrayDimList(const std::string& what,uint32_t limit,const std::string& subject){' src/parser/parser.h \
     || { echo 'FAIL: arrayDimList() is missing' >&2; exit 1; }
-grep -qF 'uint32_t dimsTotal(std::vector<uint32_t>& dims,uint32_t limit,const std::string& what,' src/aster.cpp \
+grep -qF 'uint32_t dimsTotal(std::vector<uint32_t>& dims,uint32_t limit,const std::string& what,' src/parser/parser.h \
     || { echo 'FAIL: dimsTotal() is missing' >&2; exit 1; }
 # v0.23.77-dev: globalDeclaration has five `[N]` branches now (f32, f64, bool,
 # composite, scalar), so the count below is five rather than three.
 # `count` is still the total element count — that is what kept the frame
 # reservation and the initializer broadcast unchanged.
-grep -qF 's.count=dimsTotal(s.dims,localLimit,"local array length",id.s,id.line,id.col);' src/aster.cpp \
+grep -qF 's.count=dimsTotal(s.dims,localLimit,"local array length",id.s,id.line,id.col);' src/parser/parser.h \
     || { echo 'FAIL: a local multi-dimensional declaration no longer totals its count' >&2; exit 1; }
-[ "$(grep -c 'g.isArray=true;g.count=dimsTotal(g.dims,kMaxNonFrameArrayElements,"array length",g.name,id.line,id.col);' src/aster.cpp)" -eq 5 ] \
+[ "$(aster_count_c 'g.isArray=true;g.count=dimsTotal(g.dims,kMaxNonFrameArrayElements,"array length",g.name,id.line,id.col);' src/parser/parser.h)" -eq 5 ] \
     || { echo 'FAIL: globalDeclaration() must open a dimension list in all three branches' >&2; exit 1; }
-grep -qF 's.fields.push_back({fn.s,fty,0,flen,std::move(dims),std::move(fieldFuncSig),fieldIsFunc});' src/aster.cpp \
+grep -qF 's.fields.push_back({fn.s,fty,0,flen,std::move(dims),std::move(fieldFuncSig),fieldIsFunc});' src/parser/parser.h \
     || { echo 'FAIL: structDeclaration() no longer records a field dimension list' >&2; exit 1; }
 # The main-program registration feeds Sema's global dimension map.
 grep -qF 'arrayDims[g.name]=g.dims;' src/aster.cpp \
     || { echo 'FAIL: a multi-dimensional global is not registered with its dimensions' >&2; exit 1; }
 
 # (2) One chain shape, and the name rides on the innermost node.
-grep -qF 'E indexSubscripts(const std::string& name,unsigned line,unsigned col,unsigned& subs){' src/aster.cpp \
+grep -qF 'E indexSubscripts(const std::string& name,unsigned line,unsigned col,unsigned& subs){' src/parser/parser.h \
     || { echo 'FAIL: indexSubscripts() no longer reports its subscript count' >&2; exit 1; }
-grep -qF 'if(cur().k!=TK::LBracket)return first;' src/aster.cpp \
+grep -qF 'if(cur().k!=TK::LBracket)return first;' src/parser/parser.h \
     || { echo 'FAIL: indexSubscripts() no longer keeps the one-subscript shape' >&2; exit 1; }
-grep -qF 'if(x->k!=Expr::Field&&x->k!=Expr::Index&&x->k!=Expr::AddrOf)' src/aster.cpp \
+grep -qF 'if(x->k!=Expr::Field&&x->k!=Expr::Index&&x->k!=Expr::AddrOf)' src/parser/parser.h \
     || { echo 'FAIL: postfix() no longer allows a [ after a Field, an Index or an AddrOf' >&2; exit 1; }
 
 # (3) Sema: the chain walk, and the per-level checks it now performs.
-grep -qF 'struct IndexChain {' src/aster.cpp \
+grep -qF 'struct IndexChain {' src/sema/sema.h \
     || { echo 'FAIL: IndexChain is missing' >&2; exit 1; }
-grep -qF 'bool indexChainOf(const Expr& e,IndexChain& out){' src/aster.cpp \
+grep -qF 'bool indexChainOf(const Expr& e,IndexChain& out){' src/sema/sema.h \
     || { echo 'FAIL: Sema indexChainOf() is missing' >&2; exit 1; }
-grep -qF 'bool indexChainIsRow(const Expr& e,std::string* what=nullptr){' src/aster.cpp \
+grep -qF 'bool indexChainIsRow(const Expr& e,std::string* what=nullptr){' src/sema/sema.h \
     || { echo 'FAIL: indexChainIsRow() is missing' >&2; exit 1; }
-grep -qF 'const std::vector<uint32_t>* arrayDimsOfName(const std::string& name){' src/aster.cpp \
+grep -qF 'const std::vector<uint32_t>* arrayDimsOfName(const std::string& name){' src/sema/sema.h \
     || { echo 'FAIL: arrayDimsOfName() is missing' >&2; exit 1; }
 # Every subscript in the chain is checked, not just the outermost one.
-grep -qF 'for(uint32_t l=ch.level+1;l-->0;){' src/aster.cpp \
+grep -qF 'for(uint32_t l=ch.level+1;l-->0;){' src/sema/sema.h \
     || { echo 'FAIL: typeOf(Index) no longer checks every subscript in the chain' >&2; exit 1; }
-grep -qF 'checkArrayBounds((*ch.dims)[l],index);' src/aster.cpp \
+grep -qF 'checkArrayBounds((*ch.dims)[l],index);' src/sema/sema.h \
     || { echo 'FAIL: a chain subscript is no longer bounds-checked against its own dimension' >&2; exit 1; }
 # The one-dimensional answer is unchanged: the named overload, with the name.
-grep -qF 'if(l==0&&!n->name.empty())checkArrayBounds(n->name,index);' src/aster.cpp \
+grep -qF 'if(l==0&&!n->name.empty())checkArrayBounds(n->name,index);' src/sema/sema.h \
     || { echo 'FAIL: a one-dimensional subscript lost its named bounds diagnostic' >&2; exit 1; }
 # The binding carries the dimensions; `len` is still the outer length.
 # v0.23.37-dev: the struct gained a function signature beside these fields
 # (FuncSig funcSig; bool isFunc) and became multi-line — the head line is
 # pinned here, the new fields by function-type-checks.sh's own guard.
-grep -qF 'struct Binding { Ty ty=Ty::I32; uint32_t len=0; Ty elem=Ty::I32; std::vector<uint32_t> dims;' src/aster.cpp \
+grep -qF 'struct Binding { Ty ty=Ty::I32; uint32_t len=0; Ty elem=Ty::I32; std::vector<uint32_t> dims;' src/sema/sema.h \
     || { echo 'FAIL: Sema::Binding no longer carries the dimension list' >&2; exit 1; }
 
 # (4) Codegen: the address computation, in the order that keeps X16 safe.
-grep -qF 'void emitIndexAddr(const Expr& e){' src/aster.cpp \
+grep -qF 'void emitIndexAddr(const Expr& e){' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: emitIndexAddr() is missing' >&2; exit 1; }
-grep -qF 'void emitElemStride(int idxReg,uint64_t stride){' src/aster.cpp \
+grep -qF 'void emitElemStride(int idxReg,uint64_t stride){' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: emitElemStride() is missing' >&2; exit 1; }
-grep -qF 'std::map<int,std::vector<uint32_t>> slotDims;' src/aster.cpp \
+grep -qF 'std::map<int,std::vector<uint32_t>> slotDims;' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: Codegen no longer remembers a local array dimension list' >&2; exit 1; }
-grep -qF 'const std::map<std::string,std::vector<uint32_t>>& globalArrayDims;' src/aster.cpp \
+grep -qF 'const std::map<std::string,std::vector<uint32_t>>& globalArrayDims;' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: Codegen no longer receives the global dimension map' >&2; exit 1; }
-grep -qF 'localArrayLength[slot]=s.dims[0];slotDims[slot]=s.dims;' src/aster.cpp \
+grep -qF 'localArrayLength[slot]=s.dims[0];slotDims[slot]=s.dims;' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: a local array registration no longer records its dimensions' >&2; exit 1; }
 # Subscripts first, base address after — the order the X16 rule requires.
-grep -qF 'const unsigned levels=depth+1;' src/aster.cpp \
+grep -qF 'const unsigned levels=depth+1;' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: emitIndexAddr() no longer counts the subscripts it was given' >&2; exit 1; }
-grep -qF 'for(size_t k=levels;k<dims->size();++k)stride*=(*dims)[k];' src/aster.cpp \
+grep -qF 'for(size_t k=levels;k<dims->size();++k)stride*=(*dims)[k];' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: a short chain no longer strides by the dimensions below it' >&2; exit 1; }
 
 # (5) A row is not a store target, in both assignment forms, and a single
 # subscript is told apart from a chain by the count the parser recorded.
-grep -qF 'if(rowWhat.empty()&&s.subs<2){' src/aster.cpp \
+grep -qF 'if(rowWhat.empty()&&s.subs<2){' src/sema/sema.h \
     || { echo 'FAIL: the single-subscript row store is no longer refused' >&2; exit 1; }
-grep -qF 'unsigned subs=1;' src/aster.cpp \
+grep -qF 'unsigned subs=1;' src/common/ast.h \
     || { echo 'FAIL: Stmt no longer records its subscript count' >&2; exit 1; }
-grep -qF "if(e.name.empty())" src/aster.cpp \
+grep -qF "if(e.name.empty())" src/backend-aarch64/codegen.h src/sema/sema.h \
     || { echo 'FAIL: a two-level subscript on a ptr lost its diagnostic' >&2; exit 1; }
 printf '%s\n' '  all five changes pinned, in both passes'
 

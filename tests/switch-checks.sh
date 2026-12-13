@@ -48,48 +48,48 @@ fi
 # ---------------------------------------------------------------------------
 printf '%s\n' '[2/9] Source guards: the switch and label changes'
 # The three new token kinds, grouped with the loop-control words.
-grep -qF 'Switch, Case, Default, // v0.23.49-dev: the switch statement' src/aster.cpp \
+grep -qF 'Switch, Case, Default, // v0.23.49-dev: the switch statement' src/common/ast.h \
     || { echo 'FAIL: TK no longer declares Switch, Case, Default' >&2; exit 1; }
 # Their spellings in the lexer chain, after the loop-control words.
-grep -qF 'else if(x=="switch")k=TK::Switch; else if(x=="case")k=TK::Case; else if(x=="default")k=TK::Default;' src/aster.cpp \
+grep -qF 'else if(x=="switch")k=TK::Switch; else if(x=="case")k=TK::Case; else if(x=="default")k=TK::Default;' src/lexer/lexer.h \
     || { echo 'FAIL: the lexer no longer recognises switch/case/default' >&2; exit 1; }
 # Stmt gains the Switch kind and the case/default/label fields.
-grep -qF 'Break, Continue, Switch, Expr' src/aster.cpp \
+grep -qF 'Break, Continue, Switch, Expr' src/common/ast.h \
     || { echo 'FAIL: Stmt::Kind no longer declares Switch' >&2; exit 1; }
-grep -qF 'std::vector<std::vector<Stmt>> caseBodies;' src/aster.cpp \
+grep -qF 'std::vector<std::vector<Stmt>> caseBodies;' src/common/ast.h \
     || { echo 'FAIL: Stmt no longer carries caseBodies' >&2; exit 1; }
-grep -qF 'std::string label;' src/aster.cpp \
+grep -qF 'std::string label;' src/common/ast.h \
     || { echo 'FAIL: Stmt no longer carries the loop/break label' >&2; exit 1; }
 # The range a case value must fit, mirroring initializerFits for a slot.
-grep -qF 'static bool caseValueFits(Ty t,int64_t folded){' src/aster.cpp \
+grep -qF 'inline bool caseValueFits(Ty t,int64_t folded){' src/common/ast.h \
     || { echo 'FAIL: caseValueFits() is missing' >&2; exit 1; }
 # The parser entry points and the brace-less case body collector.
-grep -qF 'Stmt switchStatement(){' src/aster.cpp \
+grep -qF 'Stmt switchStatement(){' src/parser/parser.h \
     || { echo 'FAIL: switchStatement() is missing' >&2; exit 1; }
-grep -qF 'std::vector<Stmt> caseBody(){' src/aster.cpp \
+grep -qF 'std::vector<Stmt> caseBody(){' src/parser/parser.h \
     || { echo 'FAIL: caseBody() is missing' >&2; exit 1; }
 # The label dispatch: a while, a for or a do may carry one (the `do` form
 # joined them in the do-while round, which is why this text says all three).
-grep -qF 'only a while, for or do loop may be labeled: ' src/aster.cpp \
+grep -qF 'only a while, for or do loop may be labeled: ' src/parser/parser.h \
     || { echo 'FAIL: the label dispatch is missing' >&2; exit 1; }
 # A labeled break/continue reads the following identifier as its target.
-grep -qF 'if(cur().k==TK::Ident){s.label=cur().s;++p;}' src/aster.cpp \
+grep -qF 'if(cur().k==TK::Ident){s.label=cur().s;++p;}' src/parser/parser.h \
     || { echo 'FAIL: break/continue no longer read a label' >&2; exit 1; }
 # Sema pins the subject to integers and refuses a duplicate / out-of-range case.
-grep -qF 'switch subject must be an integer, not ' src/aster.cpp \
+grep -qF 'switch subject must be an integer, not ' src/backend-aarch64/codegen.h src/sema/sema.h \
     || { echo 'FAIL: Sema no longer checks the switch subject is an integer' >&2; exit 1; }
-grep -qF 'duplicate case value ' src/aster.cpp \
+grep -qF 'duplicate case value ' src/sema/sema.h \
     || { echo 'FAIL: Sema no longer refuses a duplicate case value' >&2; exit 1; }
-grep -qF 'case value does not fit the switch subject type' src/aster.cpp \
+grep -qF 'case value does not fit the switch subject type' src/sema/sema.h \
     || { echo 'FAIL: Sema no longer checks the case value fits the subject' >&2; exit 1; }
 # The named-loop stack, consumed by labeled break/continue.
-grep -qF 'std::vector<std::string> loopNames;' src/aster.cpp \
+grep -qF 'std::vector<std::string> loopNames;' src/sema/sema.h \
     || { echo 'FAIL: Sema no longer tracks named loops' >&2; exit 1; }
 # Codegen resolves a labeled break/continue by name, innermost first.
-grep -qF 'size_t loopIndexFor(const Stmt& s) const {' src/aster.cpp \
+grep -qF 'size_t loopIndexFor(const Stmt& s) const {' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: loopIndexFor() is missing' >&2; exit 1; }
 # The comparison chain: a mismatch branches over this case's body.
-grep -qF 'patchCond(skip,1,code.size())' src/aster.cpp \
+grep -qF 'patchCond(skip,1,code.size())' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: the switch no longer branches on mismatch' >&2; exit 1; }
 printf '%s\n' 'PASS: all the switch and label changes are pinned in the source'
 

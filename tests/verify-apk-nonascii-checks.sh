@@ -137,7 +137,7 @@ for variant in stored deflated; do
 done
 
 echo "[4/4] the fixed comparison is an unsigned byte comparison"
-grep -qF 'std::memcmp(ze.name.data(), b.data() + localNameAt, nameLen) != 0' src/aster.cpp || {
+grep -qF 'std::memcmp(ze.name.data(), b.data() + localNameAt, nameLen) != 0' src/packaging/packaging.cpp || {
     echo "FAIL: the readZip name comparison is not the unsigned-byte memcmp"; exit 1; }
 echo "PASS: readZip compares entry names with memcmp over unsigned bytes"
 

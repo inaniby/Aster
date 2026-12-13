@@ -50,42 +50,42 @@ printf '%s\n' '[2/9] Source guards: the literal surface'
 grep -qF '#define ASTER_VERSION_STRING "0.24.0-dev"' src/common/common.h \
     || { echo "FAIL: the version constant is not 0.23.77-dev" >&2; exit 1; }
 # the character-literal token, sitting beside the other value tokens
-grep -qF '    Char,                // v0.23.50-dev: the character literal' src/aster.cpp \
+grep -qF '    Char,                // v0.23.50-dev: the character literal' src/common/ast.h \
     || { echo "FAIL: TK no longer declares Char" >&2; exit 1; }
 # the literal-suffix state on Num, and the shared escape table
-grep -qF '    enum LitSuffix { LSNone, LSU, LSL, LSUL } suffix=LSNone;' src/aster.cpp \
+grep -qF '    enum LitSuffix { LSNone, LSU, LSL, LSUL } suffix=LSNone;' src/common/ast.h \
     || { echo "FAIL: Expr no longer carries a literal suffix" >&2; exit 1; }
-grep -qF '    int unescape(char e, unsigned l, unsigned c) {' src/aster.cpp \
+grep -qF '    int unescape(char e, unsigned l, unsigned c) {' src/lexer/lexer.h \
     || { echo "FAIL: the shared escape table (unescape) is missing" >&2; exit 1; }
 # the extended escapes the string table used to refuse
-grep -qF 'case '"'"'a'"'"': return '"'"'\a'"'"';    // v0.23.50-dev: the escapes the string table used to refuse' src/aster.cpp \
+grep -qF 'case '"'"'a'"'"': return '"'"'\a'"'"';    // v0.23.50-dev: the escapes the string table used to refuse' src/lexer/lexer.h \
     || { echo "FAIL: unescape no longer handles the extended escapes" >&2; exit 1; }
 # the character literal dispatches to a Char token
-grep -qF 'v.push_back({TK::Char, std::string(1,(char)(unsigned char)value), l, c}); continue;' src/aster.cpp \
+grep -qF 'v.push_back({TK::Char, std::string(1,(char)(unsigned char)value), l, c}); continue;' src/lexer/lexer.h \
     || { echo "FAIL: the lexer no longer emits a Char token" >&2; exit 1; }
 # binary and hex prefix detection, and the digit-separator rule
-grep -qF 'bool isHex=false, isBin=false;' src/aster.cpp \
+grep -qF 'bool isHex=false, isBin=false;' src/lexer/lexer.h \
     || { echo "FAIL: the lexer no longer detects the binary prefix" >&2; exit 1; }
-grep -qF 'digit separator '"'"'_'"'"' must be between two digits in ' src/aster.cpp \
+grep -qF 'digit separator '"'"'_'"'"' must be between two digits in ' src/parser/parser.h \
     || { echo "FAIL: the digit-separator rule is missing" >&2; exit 1; }
 # the suffix maps to the three pinned widths
-grep -qF 'if(low=="u"){nn->suffix=Expr::LSU;' src/aster.cpp \
+grep -qF 'if(low=="u"){nn->suffix=Expr::LSU;' src/parser/parser.h \
     || { echo "FAIL: primary() no longer pins a u32 suffix" >&2; exit 1; }
-grep -qF 'else if(low=="l"){nn->suffix=Expr::LSL;' src/aster.cpp \
+grep -qF 'else if(low=="l"){nn->suffix=Expr::LSL;' src/parser/parser.h \
     || { echo "FAIL: primary() no longer pins an i64 suffix" >&2; exit 1; }
-grep -qF 'else {nn->suffix=Expr::LSUL;}' src/aster.cpp \
+grep -qF 'else {nn->suffix=Expr::LSUL;}' src/parser/parser.h \
     || { echo "FAIL: primary() no longer pins a u64 suffix" >&2; exit 1; }
 # the suffix range ceilings
-grep -qF 'throw Error("u32 literal out of range at "' src/aster.cpp \
+grep -qF 'throw Error("u32 literal out of range at "' src/parser/parser.h \
     || { echo "FAIL: the u32 suffix range check is missing" >&2; exit 1; }
-grep -qF 'throw Error("i64 literal out of range at "' src/aster.cpp \
+grep -qF 'throw Error("i64 literal out of range at "' src/parser/parser.h \
     || { echo "FAIL: the i64 suffix range check is missing" >&2; exit 1; }
 # the pinned type answers for every suffix
-grep -qF 'case Expr::LSU:  return Ty::U32;' src/aster.cpp \
+grep -qF 'case Expr::LSU:  return Ty::U32;' src/backend-aarch64/codegen.h src/common/ast.h src/sema/sema.h \
     || { echo "FAIL: a sufixed literal no longer answers u32" >&2; exit 1; }
-grep -qF 'case Expr::LSL:  return Ty::I64;' src/aster.cpp \
+grep -qF 'case Expr::LSL:  return Ty::I64;' src/backend-aarch64/codegen.h src/common/ast.h src/sema/sema.h \
     || { echo "FAIL: a sufixed literal no longer answers i64" >&2; exit 1; }
-grep -qF 'case Expr::LSUL: return Ty::U64;' src/aster.cpp \
+grep -qF 'case Expr::LSUL: return Ty::U64;' src/backend-aarch64/codegen.h src/common/ast.h src/sema/sema.h \
     || { echo "FAIL: a sufixed literal no longer answers u64" >&2; exit 1; }
 printf '%s\n' 'PASS: the literal surface is pinned in the source'
 

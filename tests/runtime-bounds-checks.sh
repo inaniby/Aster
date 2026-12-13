@@ -17,6 +17,7 @@
 # encoding.
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 OUT=${OUT:-tmp-runtime-bounds-checks}
 mkdir -p "$OUT"; trap 'rm -rf "$OUT"' EXIT HUP INT TERM
 
@@ -32,32 +33,32 @@ printf '%s\n' '[2/8] Source guard: --bounds-check plumbing and the trap sequence
 # encoding, or the skip-over-the-trap branch must fail here first.
 grep -qF 'else if(a=="--bounds-check")boundsCheck=true;' src/aster.cpp \
     || { echo 'FAIL: --bounds-check missing from the command line' >&2; exit 1; }
-grep -qF 'bool boundsCheck=false;' src/aster.cpp \
+grep -qF 'bool boundsCheck=false;' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: boundsCheck member missing from Codegen' >&2; exit 1; }
 # Matched on the member init rather than on the whole constructor signature:
 # the signature gains a parameter whenever Codegen grows an option (v0.23.12-dev
 # added -g), and re-spelling it here every time is churn that hides the real
 # intent — the flag has to reach the member.
-grep -qF 'boundsCheck(runtimeBoundsCheck)' src/aster.cpp \
+grep -qF 'boundsCheck(runtimeBoundsCheck)' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: boundsCheck is not threaded into Codegen' >&2; exit 1; }
-grep -qF 'void emitBoundsCheck(const std::string& name,const Expr& index,int idxReg){' src/aster.cpp \
+grep -qF 'void emitBoundsCheck(const std::string& name,const Expr& index,int idxReg){' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: emitBoundsCheck missing from codegen' >&2; exit 1; }
-grep -qF 'static uint32_t brk(uint32_t imm){return 0xd4200000u|((imm&0xffffu)<<5);}' src/aster.cpp \
+grep -qF 'static uint32_t brk(uint32_t imm){return 0xd4200000u|((imm&0xffffu)<<5);}' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: BRK encoding helper missing' >&2; exit 1; }
 # The trap sits on the fall-through path, so the branch must jump *over* it
 # (B.LO = cond 3) — branching *to* it would trap on every index.
-grep -qF 'patchCond(at,3,(int)code.size());' src/aster.cpp \
+grep -qF 'patchCond(at,3,(int)code.size());' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: bounds check must branch over the BRK, not to it' >&2; exit 1; }
 # v0.23.28-dev: both read paths (a local array and a global one) compute their
 # element address in emitElemAddr, so the two calls there are the read side's
 # bounds check; the write path's own call is pinned separately below.
-test "$(grep -cF 'emitBoundsCheck(name,index,r);' src/aster.cpp)" -eq 2 \
+test "$(aster_count_cF 'emitBoundsCheck(name,index,r);' src/backend-aarch64/codegen.h)" -eq 2 \
     || { echo 'FAIL: array reads are not bounds-checked' >&2; exit 1; }
-grep -qF 'void emitBoundsCheck(uint32_t length,const Expr& index,int idxReg){' src/aster.cpp \
+grep -qF 'void emitBoundsCheck(uint32_t length,const Expr& index,int idxReg){' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: array writes are not bounds-checked' >&2; exit 1; }
 # Constant indexes are already proved in range by checkArrayBounds, so the
 # run-time test must skip them: turning the flag on cannot change such a build.
-grep -qF 'if(constantInteger(index,folded))return; // compile-time check already covers it' src/aster.cpp \
+grep -qF 'if(constantInteger(index,folded))return; // compile-time check already covers it' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: bounds check must skip constant indexes' >&2; exit 1; }
 printf '%s\n' 'PASS: --bounds-check flag, Codegen plumbing, range test and BRK encoding present'
 

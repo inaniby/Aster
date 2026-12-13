@@ -51,31 +51,31 @@ printf '%s\n' '[1/6] Strictly build Aster compiler'
 ${CXX:-c++} -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror src/aster.cpp -o "$ASTER"
 
 printf '%s\n' '[2/6] Source guards: a table, not a constant'
-grep -qF 'struct Entry {' src/aster.cpp \
+grep -qF 'struct Entry {' src/packaging/packaging.cpp \
     || { echo 'FAIL: the resource table entry type is gone' >&2; exit 1; }
-grep -qF 'uint32_t resId(const std::string& type, const std::string& name) const {' src/aster.cpp \
+grep -qF 'uint32_t resId(const std::string& type, const std::string& name) const {' src/packaging/packaging.cpp \
     || { echo 'FAIL: resource ids are no longer assigned by the table' >&2; exit 1; }
-grep -qF 'table.add(iconEntry);' src/aster.cpp \
+grep -qF 'table.add(iconEntry);' src/packaging/packaging.cpp \
     || { echo 'FAIL: the icon is no longer added as a resource' >&2; exit 1; }
-grep -qF 'nameEntry.value=label; nameEntry.isFile=false;' src/aster.cpp \
+grep -qF 'nameEntry.value=label; nameEntry.isFile=false;' src/packaging/packaging.cpp \
     || { echo 'FAIL: the app name is no longer stored as a string resource' >&2; exit 1; }
-grep -qF 'const uint32_t labelResId = table.resId("string",   "app_name");' src/aster.cpp \
+grep -qF 'const uint32_t labelResId = table.resId("string",   "app_name");' src/packaging/packaging.cpp \
     || { echo 'FAIL: android:label no longer comes from the table' >&2; exit 1; }
 # The reference is still the fallback base and --label-as-reference is what
 # leaves it in the manifest; the literal is applied over the top of it.
-grep -qF 'application.attrs={{"label","ref",labelId},' src/aster.cpp \
+grep -qF 'application.attrs={{"label","ref",labelId},' src/packaging/packaging.cpp \
     || { echo 'FAIL: android:label is no longer written as TYPE_REFERENCE' >&2; exit 1; }
-grep -qF 'labelAsReference ? std::string() : label,' src/aster.cpp \
+grep -qF 'labelAsReference ? std::string() : label,' src/packaging/packaging.cpp \
     || { echo 'FAIL: --label-as-reference no longer selects the aapt spelling' >&2; exit 1; }
-grep -qF 'if(!labelLiteral.empty()) application.attrs[0]={"label","str",labelLiteral};' src/aster.cpp \
+grep -qF 'if(!labelLiteral.empty()) application.attrs[0]={"label","str",labelLiteral};' src/packaging/packaging.cpp \
     || { echo 'FAIL: the literal spelling is no longer applied over the reference' >&2; exit 1; }
 # Type ids are handed out in order of first appearance, so the chunks have to
 # be written in that order too.
-grep -qF 'for (size_t ti = 0; ti < table.types.size(); ++ti) {' src/aster.cpp \
+grep -qF 'for (size_t ti = 0; ti < table.types.size(); ++ti) {' src/packaging/packaging.cpp \
     || { echo 'FAIL: the table no longer emits one chunk pair per type' >&2; exit 1; }
-grep -qF 'put32(spec, 16 + 4 * n);' src/aster.cpp \
+grep -qF 'put32(spec, 16 + 4 * n);' src/packaging/packaging.cpp \
     || { echo 'FAIL: ResTable_typeSpec size no longer accounts for every entry' >&2; exit 1; }
-grep -qF 'static bool validResourceName(const std::string& s) {' src/aster.cpp \
+grep -qF 'static bool validResourceName(const std::string& s) {' src/packaging/packaging.cpp \
     || { echo 'FAIL: --string names are no longer validated' >&2; exit 1; }
 printf '%s\n' 'PASS: resource table, id assignment, label reference and --string present'
 

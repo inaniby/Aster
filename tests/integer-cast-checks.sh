@@ -69,60 +69,60 @@ printf '%s\n' '[2/10] Source guards: the u64 grid and the cast'
 grep -qF '#define ASTER_VERSION_STRING "0.24.0-dev"' src/common/common.h \
     || { echo "FAIL: the version constant is not 0.23.77-dev" >&2; exit 1; }
 # the token and the keyword
-grep -qF '    U64,' src/aster.cpp \
+grep -qF '    U64,' src/common/ast.h \
     || { echo "FAIL: enum class TK no longer declares U64" >&2; exit 1; }
-grep -qF 'else if(x=="u64")k=TK::U64;' src/aster.cpp \
+grep -qF 'else if(x=="u64")k=TK::U64;' src/lexer/lexer.h \
     || { echo "FAIL: the lexer no longer maps the u64 keyword" >&2; exit 1; }
 # the type kind, its size/align, and its three predicates
-grep -qF 'U64' src/aster.cpp >/dev/null \
+grep -qF 'U64' src/common/ast.h >/dev/null \
     || { echo "FAIL: Ty::Kind no longer mentions U64" >&2; exit 1; }
-grep -qF '|| t.k == Ty::U64' src/aster.cpp >/dev/null \
+grep -qF '|| t.k == Ty::U64' src/common/ast.h >/dev/null \
     || { echo "FAIL: tySize/tyAlign no longer covers U64" >&2; exit 1; }
-grep -qF 'case Ty::U64: return "u64";' src/aster.cpp \
+grep -qF 'case Ty::U64: return "u64";' src/common/ast.h \
     || { echo "FAIL: tyName no longer names u64" >&2; exit 1; }
-grep -qF 'expected i8, i16, i32, i64, u8, u16, u32, u64, ptr, ptr<S>, bool, or a struct name' src/aster.cpp \
+grep -qF 'expected i8, i16, i32, i64, u8, u16, u32, u64, ptr, ptr<S>, bool, or a struct name' src/common/ast.h \
     || { echo "FAIL: kTypeExpected no longer lists u64" >&2; exit 1; }
 # the declaration-site range check and the u64 slot's acceptance
-grep -qF 'if(t==Ty::I64) return (uint64_t)e.n<=0x7fffffffffffffffULL;' src/aster.cpp \
+grep -qF 'if(t==Ty::I64) return (uint64_t)e.n<=0x7fffffffffffffffULL;' src/common/ast.cpp \
     || { echo "FAIL: initializerFits no longer range-checks an i64 slot at the declaration" >&2; exit 1; }
-grep -qF 'case Ty::U64: return true;' src/aster.cpp \
+grep -qF 'case Ty::U64: return true;' src/common/ast.cpp src/common/ast.h \
     || { echo "FAIL: initializerFits no longer accepts every folded value for a u64 slot" >&2; exit 1; }
 # the parser: the type, the literal range, the cast interception
-grep -qF 'case TK::U64: out=Ty::U64;  ++p; return true;' src/aster.cpp \
+grep -qF 'case TK::U64: out=Ty::U64;  ++p; return true;' src/parser/parser.h \
     || { echo "FAIL: parseType no longer accepts the u64 keyword" >&2; exit 1; }
-grep -qF 'if(n>0xffffffffffffffffULL)throw Error("integer literal exceeds u64 range at "' src/aster.cpp \
+grep -qF 'if(n>0xffffffffffffffffULL)throw Error("integer literal exceeds u64 range at "' src/parser/parser.h \
     || { echo "FAIL: the literal guard is no longer the full u64 range" >&2; exit 1; }
-grep -qF 'need(TK::LParen,"expected '"'"'('"'"' after cast type")' src/aster.cpp >/dev/null \
+grep -qF 'need(TK::LParen,"expected '"'"'('"'"' after cast type")' src/parser/parser.h >/dev/null \
     || { echo "FAIL: primary() no longer requires the cast's open paren" >&2; exit 1; }
-grep -qF "need(TK::RParen,\"expected ')' after cast operand\")" src/aster.cpp \
+grep -qF "need(TK::RParen,\"expected ')' after cast operand\")" src/parser/parser.h \
     || { echo "FAIL: primary() no longer requires the cast's close paren" >&2; exit 1; }
 # the expression kind and the constant folder's twin
-grep -qF 'Cast } k;' src/aster.cpp \
+grep -qF 'Cast } k;' src/common/ast.h \
     || { echo "FAIL: Expr::Kind no longer declares Cast" >&2; exit 1; }
-grep -qF 'static int64_t castConstValue(int64_t v,Ty to){' src/aster.cpp \
+grep -qF 'inline int64_t castConstValue(int64_t v,Ty to){' src/common/ast.h \
     || { echo "FAIL: castConstValue() is missing" >&2; exit 1; }
-grep -qF 'case Expr::Cast: return castConstValue(foldConst(*e.a,u64Target),e.ty);' src/aster.cpp \
+grep -qF 'case Expr::Cast: return castConstValue(foldConst(*e.a,u64Target),e.ty);' src/parser/parser.h \
     || { echo "FAIL: foldConst no longer folds a cast" >&2; exit 1; }
-grep -qF 'case Expr::Cast: return isConstExpr(*e.a);' src/aster.cpp \
+grep -qF 'case Expr::Cast: return isConstExpr(*e.a);' src/parser/parser.h \
     || { echo "FAIL: isConstExpr no longer looks through a cast" >&2; exit 1; }
 # both type systems, and the promotion and assignment rules
-grep -qF 'case Expr::Cast: return e.ty;' src/aster.cpp \
+grep -qF 'case Expr::Cast: return e.ty;' src/backend-aarch64/codegen.h src/common/ast.h \
     || { echo "FAIL: a type system no longer answers the cast target" >&2; exit 1; }
-grep -qF 'a cast must be between integers, between a bool and an integer, between an integer and a ptr, or between two pointers' src/aster.cpp \
+grep -qF 'a cast must be between integers, between a bool and an integer, between an integer and a ptr, or between two pointers' src/sema/sema.h \
     || { echo "FAIL: Sema no longer refuses an illegal cast (struct, or a bool<->ptr crossing)" >&2; exit 1; }
-grep -qF 'if(a==Ty::U64||b==Ty::U64)return Ty::U64;' src/aster.cpp \
+grep -qF 'if(a==Ty::U64||b==Ty::U64)return Ty::U64;' src/common/ast.h \
     || { echo "FAIL: promoteInt no longer puts u64 first" >&2; exit 1; }
-grep -qF '||(to==Ty::U64&&from==Ty::I64)' src/aster.cpp \
+grep -qF '||(to==Ty::U64&&from==Ty::I64)' src/sema/sema.cpp \
     || { echo "FAIL: tyAssignable no longer shares the 64-bit representation" >&2; exit 1; }
 # the backend: the operand is generated at the target width, then normalised
-grep -qF 'int a=gen(*e.a,e.ty);' src/aster.cpp \
+grep -qF 'int a=gen(*e.a,e.ty);' src/backend-aarch64/codegen.h \
     || { echo "FAIL: gen() no longer generates a cast operand at the target width" >&2; exit 1; }
-grep -qF 'if(tyIs64(want)&&tyNeedsSignExtend64(e.ty)&&!(wf>wt&&e.ty==Ty::I32))' src/aster.cpp \
+grep -qF 'if(tyIs64(want)&&tyNeedsSignExtend64(e.ty)&&!(wf>wt&&e.ty==Ty::I32))' src/backend-aarch64/codegen.h \
     || { echo "FAIL: an i32 cast no longer answers a 64-bit consumer" >&2; exit 1; }
-grep -qF 'emit(0x93407c00u|(uint32_t(a)<<5)|uint32_t(a)); // SXTW Xa, Wa' src/aster.cpp \
+grep -qF 'emit(0x93407c00u|(uint32_t(a)<<5)|uint32_t(a)); // SXTW Xa, Wa' src/backend-aarch64/codegen.h \
     || { echo "FAIL: the cast's SXTW normalisation is missing" >&2; exit 1; }
 # the DWARF table
-grep -qF 'case Ty::U64:  nm="u64"; size=8;enc=0x07;break;' src/aster.cpp \
+grep -qF 'case Ty::U64:  nm="u64"; size=8;enc=0x07;break;' src/backend-aarch64/linker.cpp \
     || { echo "FAIL: the DWARF typeRef no longer carries u64" >&2; exit 1; }
 printf '%s\n' 'PASS: the u64 grid and the cast are pinned in the source'
 

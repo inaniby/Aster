@@ -38,20 +38,20 @@ printf '%s\n' '[2/5] Source guards: the relaxed & rule and its ptr-base branch'
 # The type rule keeps the dedicated ptr<S> shape for a struct (byte-identical
 # with every prior round) but now answers every other lvalue with tyPtrToElem,
 # which carries the element type so the result strides at its real width.
-grep -qF 'if(tyIsStruct(inner))return Ty::ptrTo(inner.sid);' src/aster.cpp \
+grep -qF 'if(tyIsStruct(inner))return Ty::ptrTo(inner.sid);' src/sema/sema.h \
     || { echo 'FAIL: & no longer keeps the ptr<S> shape for a struct' >&2; exit 1; }
-grep -qF '// v0.23.58-dev: the address of any lvalue' src/aster.cpp \
+grep -qF '// v0.23.58-dev: the address of any lvalue' src/sema/sema.h \
     || { echo 'FAIL: the new & type rule comment is gone' >&2; exit 1; }
 # The codegen branch that addresses an element through a typed pointer: &p[i].
-grep -qF 'if(tyIsPtrToElem(baseType)){' src/aster.cpp \
+grep -qF 'if(tyIsPtrToElem(baseType)){' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: emitStructAddr no longer handles a typed-pointer base' >&2; exit 1; }
-grep -qF 'emitPtrElemAddr(*e.a,*e.b,ptrElemType(baseType));' src/aster.cpp \
+grep -qF 'emitPtrElemAddr(*e.a,*e.b,ptrElemType(baseType));' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: &p[i] no longer routes to emitPtrElemAddr' >&2; exit 1; }
-grep -qF '// v0.23.58-dev: a typed-pointer base' src/aster.cpp \
+grep -qF '// v0.23.58-dev: a typed-pointer base' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: the &p[i] codegen comment is gone' >&2; exit 1; }
 # The old struct-only refusal is genuinely gone — a suite that only ever
 # asserted presence would keep passing if it crept back.
-if grep -qF "'&' is only defined for a struct lvalue, not " src/aster.cpp; then
+if grep -qF "'&' is only defined for a struct lvalue, not " src/sema/sema.h src/backend-aarch64/codegen.h; then
     echo 'FAIL: the struct-only refusal for & is back' >&2; exit 1
 fi
 printf '  %-34s %s\n' 'all guards present' 'ok'

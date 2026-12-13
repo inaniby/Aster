@@ -72,61 +72,61 @@ printf '%s\n' '[2/9] Source guards: the five changes'
 # Cond and v0.23.38-dev has since appended FieldCall after them, so the tail
 # moves every time a round adds a kind — the pair itself is what this suite
 # owns, and `callback-table-checks.sh` pins FieldCall.
-grep -qF 'SizeOf, Len,' src/aster.cpp \
+grep -qF 'SizeOf, Len,' src/common/ast.h \
     || { echo "FAIL: Expr::Kind no longer declares SizeOf and Len" >&2; exit 1; }
-grep -qF 'Ty ty=Ty::I32; std::vector<uint32_t> idims;' src/aster.cpp \
+grep -qF 'Ty ty=Ty::I32; std::vector<uint32_t> idims;' src/common/ast.h \
     || { echo "FAIL: Expr no longer carries the sizeof/len type-form fields" >&2; exit 1; }
 # The fold helpers, shared by the two type systems.
-grep -qF 'static uint64_t dimsProduct(const std::vector<uint32_t>& d) {' src/aster.cpp \
+grep -qF 'inline uint64_t dimsProduct(const std::vector<uint32_t>& d) {' src/common/ast.h \
     || { echo "FAIL: dimsProduct() is missing" >&2; exit 1; }
-grep -qF 'static uint64_t sizeofTypeValue(Ty t, const std::vector<uint32_t>& dims) {' src/aster.cpp \
+grep -qF 'inline uint64_t sizeofTypeValue(Ty t, const std::vector<uint32_t>& dims) {' src/common/ast.h \
     || { echo "FAIL: sizeofTypeValue() is missing" >&2; exit 1; }
 
 # (2) The parser intercept, before the generic name path, and the fold on the spot.
-grep -qF 'if(cur().k==TK::Ident&&(cur().s=="sizeof"||cur().s=="len")){' src/aster.cpp \
+grep -qF 'if(cur().k==TK::Ident&&(cur().s=="sizeof"||cur().s=="len")){' src/parser/parser.h \
     || { echo "FAIL: primary() no longer intercepts sizeof/len" >&2; exit 1; }
-grep -qF 'E x(new Expr(op=="sizeof"?Expr::SizeOf:Expr::Len));' src/aster.cpp \
+grep -qF 'E x(new Expr(op=="sizeof"?Expr::SizeOf:Expr::Len));' src/parser/parser.h \
     || { echo "FAIL: primary() no longer builds a SizeOf/Len node" >&2; exit 1; }
 # The type-form folds while parsing (no context needed); len of a non-array type
 # is refused rather than silently answered.
-grep -qF 'if(dims.empty())throw Error(loc(ln,cl,"len() requires an array type, e.g. len(i32[4])"));' src/aster.cpp \
+grep -qF 'if(dims.empty())throw Error(loc(ln,cl,"len() requires an array type, e.g. len(i32[4])"));' src/parser/parser.h \
     || { echo "FAIL: len() of a scalar type is no longer refused at parse time" >&2; exit 1; }
 
 # (3) arrayParamType() hands back the dimensions, and the parser keeps them.
-grep -qF 'Ty arrayParamType(std::vector<uint32_t>* outDims=nullptr){' src/aster.cpp \
+grep -qF 'Ty arrayParamType(std::vector<uint32_t>* outDims=nullptr){' src/parser/parser.h \
     || { echo "FAIL: arrayParamType() no longer reports the dimension list" >&2; exit 1; }
-grep -qF 'if(outDims)*outDims=dims;' src/aster.cpp \
+grep -qF 'if(outDims)*outDims=dims;' src/parser/parser.h \
     || { echo "FAIL: arrayParamType() no longer fills its dimension out-parameter" >&2; exit 1; }
-grep -qF 'std::vector<std::vector<uint32_t>> paramDims;' src/aster.cpp \
+grep -qF 'std::vector<std::vector<uint32_t>> paramDims;' src/common/ast.h \
     || { echo "FAIL: Function no longer carries per-parameter dimensions" >&2; exit 1; }
-grep -qF 'const Ty pty=arrayParamType(&pd);' src/aster.cpp \
+grep -qF 'const Ty pty=arrayParamType(&pd);' src/parser/parser.h \
     || { echo "FAIL: the parameter parse loop no longer collects dimensions" >&2; exit 1; }
 
 # (4) Sema fills the binding with those dimensions; len is the product.
-grep -qF 'const std::vector<uint32_t>& pd = i<f.paramDims.size()?f.paramDims[i]:kEmptyDims;' src/aster.cpp \
+grep -qF 'const std::vector<uint32_t>& pd = i<f.paramDims.size()?f.paramDims[i]:kEmptyDims;' src/sema/sema.h \
     || { echo "FAIL: Sema::check no longer reads the parameter dimensions" >&2; exit 1; }
-grep -qF 'const uint32_t plen = pd.empty()?0:(uint32_t)dimsProduct(pd);' src/aster.cpp \
+grep -qF 'const uint32_t plen = pd.empty()?0:(uint32_t)dimsProduct(pd);' src/sema/sema.h \
     || { echo "FAIL: Sema::check no longer totals the parameter length" >&2; exit 1; }
 # v0.23.37-dev: the aggregate gained the signature pair on a second line; the
 # head line — the dimensions fill this guard exists for — is pinned here, the
 # signature pair by function-type-checks.sh's own guard.
-grep -qF 'scopes.back()[f.params[i]]=Binding{pty, plen, tyIsPtrToElem(pty)?ptrElemType(pty):Ty::I32, pd,' src/aster.cpp \
+grep -qF 'scopes.back()[f.params[i]]=Binding{pty, plen, tyIsPtrToElem(pty)?ptrElemType(pty):Ty::I32, pd,' src/sema/sema.h \
     || { echo "FAIL: Sema::check no longer fills the binding with the dimensions" >&2; exit 1; }
 # The grand-total count (not the outermost dimension) is what len reports.
-grep -qF 'bool arrayElemCountOf(const Expr& operand,Ty& elem,uint64_t& count) {' src/aster.cpp \
+grep -qF 'bool arrayElemCountOf(const Expr& operand,Ty& elem,uint64_t& count) {' src/sema/sema.h \
     || { echo "FAIL: arrayElemCountOf() is missing" >&2; exit 1; }
-grep -qF 'uint64_t foldSizeOfExpr(const Expr& e) {' src/aster.cpp \
+grep -qF 'uint64_t foldSizeOfExpr(const Expr& e) {' src/sema/sema.h \
     || { echo "FAIL: foldSizeOfExpr() is missing" >&2; exit 1; }
 
 # (5) Both type systems answer i32 and fold the expression-form; gen materialises
 # the value like a Num; the constant paths read the folded e.n.
-grep -qF 'if(e.a) const_cast<Expr&>(e).n = foldSizeOfExpr(e);' src/aster.cpp \
+grep -qF 'if(e.a) const_cast<Expr&>(e).n = foldSizeOfExpr(e);' src/sema/sema.h \
     || { echo "FAIL: Sema::typeOf no longer folds the expression-form" >&2; exit 1; }
-grep -qF 'case Expr::SizeOf: case Expr::Len: return Ty::I32;' src/aster.cpp \
+grep -qF 'case Expr::SizeOf: case Expr::Len: return Ty::I32;' src/backend-aarch64/codegen.h src/common/ast.h \
     || { echo "FAIL: a type system no longer answers i32 for sizeof/len" >&2; exit 1; }
-grep -qF 'case Expr::SizeOf: case Expr::Len: {' src/aster.cpp \
+grep -qF 'case Expr::SizeOf: case Expr::Len: {' src/backend-aarch64/codegen.h \
     || { echo "FAIL: gen() no longer materialises sizeof/len" >&2; exit 1; }
-grep -qF 'case Expr::SizeOf: case Expr::Len: out=static_cast<int64_t>(e.n); return true;' src/aster.cpp \
+grep -qF 'case Expr::SizeOf: case Expr::Len: out=static_cast<int64_t>(e.n); return true;' src/common/ast.cpp \
     || { echo "FAIL: constantInteger() no longer folds sizeof/len" >&2; exit 1; }
 printf '%s\n' 'PASS: all five changes are pinned in the source'
 

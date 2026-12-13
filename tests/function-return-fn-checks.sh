@@ -57,33 +57,33 @@ ${CXX:-c++} -std=c++17 -O2 -Wall -Wextra -pedantic -Werror src/aster.cpp -o "$OU
 # [2/8] Source guards. Each piece of the machinery is pinned by its exact text.
 printf '%s\n' '[2/8] Source guards: the function-returning-fn machinery is pinned'
 # The return slot carries a signature beside the ptr it already was.
-grep -qF 'FuncSig returnFuncSig; bool returnIsFunc=false;' src/aster.cpp \
+grep -qF 'FuncSig returnFuncSig; bool returnIsFunc=false;' src/common/ast.h \
     || { echo 'FAIL: a function no longer carries a return-slot signature' >&2; exit 1; }
 # The capture, where v0.23.37-dev refused the type outright.
-grep -qF 'if(pendingFuncType){f.returnFuncSig=pendingFuncSig;f.returnIsFunc=true;' src/aster.cpp \
+grep -qF 'if(pendingFuncType){f.returnFuncSig=pendingFuncSig;f.returnIsFunc=true;' src/parser/parser.h \
     || { echo 'FAIL: a return type no longer captures its function type' >&2; exit 1; }
 # Sema reads it: the member, the per-function seed, and the return check.
-grep -qF 'const std::map<std::string,FuncSig>& returnFuncSig;' src/aster.cpp \
+grep -qF 'const std::map<std::string,FuncSig>& returnFuncSig;' src/sema/sema.h \
     || { echo "FAIL: sema no longer holds the return-signature map" >&2; exit 1; }
-grep -qF 'bool retIsFunc=false; FuncSig retFuncSig;' src/aster.cpp \
+grep -qF 'bool retIsFunc=false; FuncSig retFuncSig;' src/sema/sema.h \
     || { echo 'FAIL: sema no longer seeds the return signature per function' >&2; exit 1; }
-grep -qF 'retIsFunc=f.returnIsFunc;retFuncSig=f.returnFuncSig;' src/aster.cpp \
+grep -qF 'retIsFunc=f.returnIsFunc;retFuncSig=f.returnFuncSig;' src/sema/sema.h \
     || { echo 'FAIL: sema no longer picks up the function it is checking' >&2; exit 1; }
-grep -qF 'if(retIsFunc&&actual==Ty::Ptr)' src/aster.cpp \
+grep -qF 'if(retIsFunc&&actual==Ty::Ptr)' src/sema/sema.h \
     || { echo 'FAIL: a returned pointer is no longer checked by signature' >&2; exit 1; }
 # A call's *result* answers that signature, which is how the return slot's
 # contract reaches a parameter slot two functions away.
-grep -qF 'auto it=returnFuncSig.find(e.name);' src/aster.cpp \
+grep -qF 'auto it=returnFuncSig.find(e.name);' src/sema/sema.h \
     || { echo "FAIL: the value resolver no longer consults the return slot" >&2; exit 1; }
-grep -qF 'if(it!=returnFuncSig.end()){out=it->second;return true;}' src/aster.cpp \
+grep -qF 'if(it!=returnFuncSig.end()){out=it->second;return true;}' src/sema/sema.h \
     || { echo 'FAIL: a call returning a fn-pointer no longer answers its signature' >&2; exit 1; }
 # The parameter side it flows into, keyed by function name so a callee's
 # declaration is visible at every call site.
-grep -qF 'struct ParamSig { bool isFunc=false; FuncSig sig; };' src/aster.cpp \
+grep -qF 'struct ParamSig { bool isFunc=false; FuncSig sig; };' src/common/ast.h \
     || { echo 'FAIL: the per-parameter signature record is missing' >&2; exit 1; }
-grep -qF 'const std::map<std::string,std::vector<ParamSig>>& paramFuncSig;' src/aster.cpp \
+grep -qF 'const std::map<std::string,std::vector<ParamSig>>& paramFuncSig;' src/sema/sema.h \
     || { echo "FAIL: sema no longer holds the parameter-signature map" >&2; exit 1; }
-grep -qF 'const FuncSig* wantSig=(i<ps.size()&&ps[i].isFunc)?&ps[i].sig:nullptr;' src/aster.cpp \
+grep -qF 'const FuncSig* wantSig=(i<ps.size()&&ps[i].isFunc)?&ps[i].sig:nullptr;' src/sema/sema.h \
     || { echo 'FAIL: an argument is no longer checked against a parameter signature' >&2; exit 1; }
 # The driver's three collections and the wiring into sema. (v0.23.82-dev
 # [c10]: a call's result may itself return a fn, so the driver also collects
@@ -99,7 +99,7 @@ grep -qF 'if(f.returnReturnIsFunc)returnReturnFuncSigMap[f.name]=f.returnReturnF
 grep -qF 'returnFuncSigMap,returnReturnFuncSigMap,paramFuncSigMap};' src/aster.cpp \
     || { echo 'FAIL: sema is no longer handed the three signature maps' >&2; exit 1; }
 # The refusal that keeps an *untyped* result from being called on the spot.
-grep -qF 'cannot call the result of this expression' src/aster.cpp \
+grep -qF 'cannot call the result of this expression' src/sema/sema.h \
     || { echo 'FAIL: calling an untyped call result is no longer diagnosed' >&2; exit 1; }
 
 # ---------------------------------------------------------------------------

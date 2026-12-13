@@ -60,34 +60,34 @@ printf '%s\n' '[2/9] Source guards: the four changes'
 # multi-dimensional field (`xs: i32[2][3]`) can be subscripted like any other
 # array; `len` stays the outer length, which is what every earlier guard and
 # every 1-D path still reads.
-grep -qF 'struct StructField { std::string name; Ty ty; uint32_t offset = 0; uint32_t len = 0; std::vector<uint32_t> dims;' src/aster.cpp \
+grep -qF 'struct StructField { std::string name; Ty ty; uint32_t offset = 0; uint32_t len = 0; std::vector<uint32_t> dims;' src/common/ast.h \
     || { echo 'FAIL: StructField no longer carries a length' >&2; exit 1; }
-grep -qF 'static bool structHasArrayField(uint32_t sid){' src/aster.cpp \
+grep -qF 'inline bool structHasArrayField(uint32_t sid){' src/common/ast.h \
     || { echo 'FAIL: structHasArrayField() is missing' >&2; exit 1; }
 # A field may be a fixed-length array: the parser records flen from the [N].
 # v0.23.31-dev: it records the whole dimension list now, flen still first.
-grep -qF 'v0.23.29-dev: a field may be a fixed-length array' src/aster.cpp \
+grep -qF 'v0.23.29-dev: a field may be a fixed-length array' src/parser/parser.h \
     || { echo 'FAIL: structDeclaration() no longer parses an array field' >&2; exit 1; }
-grep -qF 's.fields.push_back({fn.s,fty,0,flen,std::move(dims),std::move(fieldFuncSig),fieldIsFunc});' src/aster.cpp \
+grep -qF 's.fields.push_back({fn.s,fty,0,flen,std::move(dims),std::move(fieldFuncSig),fieldIsFunc});' src/parser/parser.h \
     || { echo 'FAIL: structDeclaration() no longer records flen' >&2; exit 1; }
 # postfix() interleaves `.` and `[` in one loop.
-grep -qF 'v0.23.29-dev folds the once-separate `[]` pass into this' src/aster.cpp \
+grep -qF 'v0.23.29-dev folds the once-separate `[]` pass into this' src/parser/parser.h \
     || { echo 'FAIL: postfix() no longer interleaves . and [' >&2; exit 1; }
 # arrayFieldOf is a free function both passes call.
-grep -qF 'static const StructField* arrayFieldOf(Ty base,const Expr& field){' src/aster.cpp \
+grep -qF 'inline const StructField* arrayFieldOf(Ty base,const Expr& field){' src/common/ast.h \
     || { echo 'FAIL: arrayFieldOf() is missing as a free function' >&2; exit 1; }
 # A struct-with-array-field local is zero-filled: the parser and sema agree.
-grep -qF 'v0.23.29-dev: a struct local may be declared without an initializer' src/aster.cpp \
+grep -qF 'v0.23.29-dev: a struct local may be declared without an initializer' src/parser/parser.h \
     || { echo 'FAIL: letStatement() no longer allows a struct local with no initializer' >&2; exit 1; }
-grep -qF 'v0.23.29-dev: a struct local declared without an' src/aster.cpp \
+grep -qF 'v0.23.29-dev: a struct local declared without an' src/sema/sema.h \
     || { echo 'FAIL: checkStmt() no longer skips type-checking a zero-filled struct local' >&2; exit 1; }
 # A struct-with-array-field global is zero-filled in .bss; a literal is refused.
-grep -qF 'v0.23.29-dev: a struct with an array field cannot be set by a' src/aster.cpp \
+grep -qF 'v0.23.29-dev: a struct with an array field cannot be set by a' src/parser/parser.h \
     || { echo 'FAIL: the global no-initializer branch is not marked' >&2; exit 1; }
-grep -qF "contains an array field and cannot be initialized by a literal" src/aster.cpp \
+grep -qF "contains an array field and cannot be initialized by a literal" src/parser/parser.h src/backend-aarch64/codegen.h \
     || { echo 'FAIL: structConstantImage()/emitStructStore() no longer refuse an array-field struct' >&2; exit 1; }
 # The element address is shared with the named-array path.
-grep -qF 'void emitElemAddrField(const Expr& fbase,const Expr& index){' src/aster.cpp \
+grep -qF 'void emitElemAddrField(const Expr& fbase,const Expr& index){' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: emitElemAddrField() is missing' >&2; exit 1; }
 printf '%s\n' '  all four changes pinned, in both passes'
 

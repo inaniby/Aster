@@ -39,6 +39,7 @@
 # modes.
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 . tests/lib/baseline.sh
 CXX=${CXX:-c++}
 RUNNER=${RUNNER:-tests/run-aarch64.sh}
@@ -69,23 +70,23 @@ grep -qF '#define ASTER_VERSION_STRING "0.24.0-dev"' src/common/common.h \
     || { echo "FAIL: the version constant is not 0.23.77-dev" >&2; exit 1; }
 # (1) the thread-local offset must fit the MOVZ/MOVK pair, and the refusal is
 # at the point of the lossy conversion rather than in the caller.
-grep -qF 'if(off>0xffffffffULL)' src/aster.cpp \
+grep -qF 'if(off>0xffffffffULL)' src/backend-aarch64/linker.cpp \
     || { echo "FAIL: a thread-local offset is no longer range-checked" >&2; exit 1; }
-grep -qF '32-bit MOVZ/MOVK pair' src/aster.cpp \
+grep -qF '32-bit MOVZ/MOVK pair' src/backend-aarch64/codegen.h src/backend-aarch64/linker.cpp \
     || { echo "FAIL: the thread-local refusal no longer says what did not fit" >&2; exit 1; }
-[ "$(grep -c '& 0xffffffffu)' src/aster.cpp)" = 0 ] \
+[ "$(aster_count_c '& 0xffffffffu)' src/backend-aarch64/codegen.h src/backend-aarch64/linker.cpp)" = 0 ] \
     || { echo "FAIL: a thread-local offset is masked again instead of being checked" >&2; exit 1; }
 # (2) the struct accumulation is 64-bit, and the size limit is enforced inside
 # layoutStruct — which is why the constant had to move to namespace scope.
-grep -qF 'uint64_t off = 0; uint32_t align = 1;' src/aster.cpp \
+grep -qF 'uint64_t off = 0; uint32_t align = 1;' src/common/ast.cpp \
     || { echo "FAIL: the struct accumulation is no longer 64-bit" >&2; exit 1; }
-grep -qF 'static void layoutStruct(StructDef& s,const Token& id)' src/aster.cpp \
+grep -qF 'void layoutStruct(StructDef& s,const Token& id) {' src/common/ast.cpp \
     || { echo "FAIL: layoutStruct no longer carries the position it reports" >&2; exit 1; }
-grep -qF 'layoutStruct(s,id);' src/aster.cpp \
+grep -qF 'layoutStruct(s,id);' src/parser/parser.h \
     || { echo "FAIL: the caller no longer hands the declaration to layoutStruct" >&2; exit 1; }
-grep -qF 'if (off > (uint64_t)kMaxStructSize) tooLarge(f,off);' src/aster.cpp \
+grep -qF 'if (off > kMaxStructSpan) tooLarge(f,off);' src/common/ast.cpp \
     || { echo "FAIL: the size limit is no longer checked while fields are placed" >&2; exit 1; }
-grep -qF 'if (size > (uint64_t)kMaxStructSize) tooLarge(s.fields.back(),size);' src/aster.cpp \
+grep -qF 'if (size > kMaxStructSpan) tooLarge(*widest,size);' src/common/ast.cpp \
     || { echo "FAIL: the size limit is no longer asserted on the rounded-up size" >&2; exit 1; }
 printf '%s\n' 'PASS: both ceilings are pinned in the source'
 

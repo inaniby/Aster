@@ -33,6 +33,7 @@
 
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 . tests/lib/tools.sh
 . tests/lib/baseline.sh
 . tests/lib/verdict.sh
@@ -206,10 +207,10 @@ guard 'if(obj.rodataAlign>maxRodataAlign)maxRodataAlign=obj.rodataAlign;' 'the m
 guard 'if(spec.rodataAlign>1&&rodataVaddr%spec.rodataAlign)'   'the dyn writer checks congruence'
 guard 'setSh(S_RODATA,1,0x2,rodataVaddr,rodataVaddr,rodataSize,0,0,spec.rodataAlign,0);' 'the dyn section header declares it'
 guard 'result.rodataAlign=r.addralign<1?1:r.addralign;'        'parseObject still reads it back'
-[ "$(grep -c 'uint64_t rodataAlign=1;' src/aster.cpp)" = 2 ] \
+[ "$(aster_count_c 'uint64_t rodataAlign=1;' src/backend-aarch64/linker.h)" = 2 ] \
     || { echo 'FAIL: both ObjectLayout and SoDynSpec must carry rodataAlign' >&2; exit 1; }
 guards=$((guards + 1)); bump
-[ "$(grep -c 'while(obj.rodataAlign>1&&mergedRodata.size()%obj.rodataAlign)' src/aster.cpp)" = 2 ] \
+[ "$(aster_count_c 'while(obj.rodataAlign>1&&mergedRodata.size()%obj.rodataAlign)' src/backend-aarch64/linker.cpp)" = 2 ] \
     || { echo 'FAIL: both linkers must pad the merged rodata' >&2; exit 1; }
 guards=$((guards + 1)); bump
 printf '  %-30s %s\n' "guards passed" "$guards"

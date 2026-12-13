@@ -46,6 +46,7 @@
 
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 . tests/lib/baseline.sh
 . tests/lib/verdict.sh
 CXX=${CXX:-c++}
@@ -117,10 +118,10 @@ guard '"cannot take the address of a const: "+e.a->name' 'the refusal at address
 guard '"a const must have an initializer: "+id.s' 'the initializer requirement'
 # The refusals appear once per store site; the count is part of the guard so a
 # later round cannot quietly drop one of them.
-[ "$(grep -c 'cannot assign to a const: ' src/aster.cpp)" = 4 ] \
+[ "$(aster_count_c 'cannot assign to a const: ' src/sema/sema.h)" = 4 ] \
     || { echo 'FAIL: expected four "cannot assign to a const" sites' >&2; exit 1; }
 guard_count=$((guard_count + 1))
-[ "$(grep -c 'a const must have an initializer: ' src/aster.cpp)" = 3 ] \
+[ "$(aster_count_c 'a const must have an initializer: ' src/parser/parser.h)" = 3 ] \
     || { echo 'FAIL: expected three "a const must have an initializer" sites' >&2; exit 1; }
 guard_count=$((guard_count + 1))
 # The reserved-word list is generated, not hand-written: 35 words including

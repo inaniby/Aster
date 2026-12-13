@@ -46,6 +46,7 @@
 
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 . tests/lib/tools.sh
 . tests/lib/baseline.sh
 . tests/lib/verdict.sh
@@ -102,14 +103,14 @@ guard 'case TK::CharType: out=Ty::Char; ++p; return true;' 'char parsed as a typ
 guard 'case TK::CharType: t=Ty::Char; break;' 'the char cast'
 # tySize and tyAlign both say char is one byte; the count is part of the guard.
 guard 'if (t.k == Ty::Char) return 1u;' 'char is one byte (tySize/tyAlign)'
-[ "$(grep -c 'if (t.k == Ty::Char) return 1u;' src/aster.cpp)" = 2 ] \
+[ "$(aster_count_c 'if (t.k == Ty::Char) return 1u;' src/common/ast.h)" = 2 ] \
     || { echo 'FAIL: expected two "char is one byte" sites (tySize + tyAlign)' >&2; exit 1; }
 guard_count=$((guard_count + 1))
 guard 'case Ty::Char: return "char";' 'char names itself'
 # initializerFits and caseValueFits both reject out-of-range char; the count is
 # part of the guard so a later round cannot quietly drop one.
 guard 'case Ty::Char:return folded>=0&&folded<=255;' 'char range check in fit tables'
-[ "$(grep -c 'case Ty::Char:return folded>=0&&folded<=255;' src/aster.cpp)" = 2 ] \
+[ "$(aster_count_c 'case Ty::Char:return folded>=0&&folded<=255;' src/common/ast.cpp src/common/ast.h)" = 2 ] \
     || { echo 'FAIL: expected two "char range" sites (initializerFits + caseValueFits)' >&2; exit 1; }
 guard_count=$((guard_count + 1))
 guard 'case Ty::Char:return (int64_t)(uint64_t)(uint8_t)(uint64_t)v;' 'char constant truncation'
@@ -117,7 +118,7 @@ guard 'case Ty::Char: nm="char";size=1;enc=0x08;break;' 'char DWARF base type'
 guard '|| t.k == Ty::Char || t.k == Ty::Enum' 'char is an integer (tyIsInteger)'
 guard '|| t.k == Ty::U64 || t.k == Ty::Char;' 'char is unsigned (tyIsUnsigned)'
 # The 13 U8/char codegen sites reuse the u8 path; at least ten must remain.
-[ "$(grep -c 't==Ty::U8||t==Ty::Char' src/aster.cpp)" -ge 10 ] \
+[ "$(aster_count_c 't==Ty::U8||t==Ty::Char' src/backend-aarch64/codegen.h)" -ge 10 ] \
     || { echo 'FAIL: fewer than ten u8/char codegen sites remain' >&2; exit 1; }
 guard_count=$((guard_count + 1))
 # The reserved-word list is generated, not hand-written: 35 words including

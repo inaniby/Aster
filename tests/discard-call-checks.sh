@@ -49,31 +49,31 @@ ${CXX:-c++} -std=c++17 -O2 -Wall -Wextra -pedantic -Werror src/aster.cpp -o "$OU
 printf '%s\n' '[2/8] Source guards: the discarded-call machinery is pinned'
 # The new statement kind. v0.23.49-dev inserted Switch between Continue and
 # Expr (Round B); Expr still closes the enum as the discarded-call kind.
-grep -qF 'Continue, Switch, Expr, DoWhile,' src/aster.cpp \
+grep -qF 'Continue, Switch, Expr, DoWhile,' src/common/ast.h \
     || { echo 'FAIL: Stmt no longer carries the Expr (discarded call) kind' >&2; exit 1; }
 # The peek that tells a discarded call from a field store.
-grep -qF 'bool isCallStatement() const {' src/aster.cpp \
+grep -qF 'bool isCallStatement() const {' src/parser/parser.h \
     || { echo 'FAIL: the parser no longer peeks for a call statement' >&2; exit 1; }
 # The parser branch that builds the statement.
-grep -qF 'if(isCallStatement()){' src/aster.cpp \
+grep -qF 'if(isCallStatement()){' src/parser/parser.h \
     || { echo 'FAIL: the parser no longer builds a discarded-call statement' >&2; exit 1; }
-grep -qF 'Stmt s(Stmt::Expr);s.expr=std::move(e);' src/aster.cpp \
+grep -qF 'Stmt s(Stmt::Expr);s.expr=std::move(e);' src/parser/parser.h \
     || { echo 'FAIL: the parser no longer attaches the call to the statement' >&2; exit 1; }
 # The Sema check — a discarded call is type-checked like a value.
-grep -qF 'a discarded call — type-check it exactly as a' src/aster.cpp \
+grep -qF 'a discarded call — type-check it exactly as a' src/sema/sema.h \
     || { echo 'FAIL: sema no longer checks a discarded call' >&2; exit 1; }
 # v0.23.53-dev: the check enters through annotateExpr, which answers typeOf
 # for the node (and recurses into its children) and throws exactly where the
 # direct typeOf call did — the discarded call is still type-checked as a value.
-grep -qF 'annotateExpr(*s.expr);' src/aster.cpp \
+grep -qF 'annotateExpr(*s.expr);' src/sema/sema.h \
     || { echo 'FAIL: sema no longer type-checks the discarded call expression' >&2; exit 1; }
 # The codegen — generate the call, then drop the result register.
-grep -qF '} else if(s.k==Stmt::Expr){' src/aster.cpp \
+grep -qF '} else if(s.k==Stmt::Expr){' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: codegen no longer handles a discarded-call statement' >&2; exit 1; }
-grep -qF 'int d=gen(*s.expr);releaseTemp(d);' src/aster.cpp \
+grep -qF 'int d=gen(*s.expr);releaseTemp(d);' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: codegen no longer generates and releases the discarded call' >&2; exit 1; }
 # The narrowing is explicit: only Call / FieldCall reach the branch.
-grep -qF 'expression whose outermost node is a Call or a FieldCall qualifies' src/aster.cpp \
+grep -qF 'expression whose outermost node is a Call or a FieldCall qualifies' src/parser/parser.h \
     || { echo 'FAIL: the discarded-call statement is no longer narrowed to calls' >&2; exit 1; }
 
 # ---------------------------------------------------------------------------

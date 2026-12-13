@@ -43,39 +43,39 @@ ${CXX:-c++} -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror src/aster.cpp -o "$A
 printf '%s\n' '[2/6] Source guards: PNG encoder, resource table, reference attribute'
 # A regression that removes any one of these changes behaviour before a test
 # that exercises it can fail, so the guards come first.
-grep -qF 'namespace PNG {' src/aster.cpp \
+grep -qF 'namespace PNG {' src/packaging/packaging.cpp \
     || { echo 'FAIL: the PNG encoder is gone' >&2; exit 1; }
-grep -qF 'static uint32_t adler32(const uint8_t* p, size_t n) {' src/aster.cpp \
+grep -qF 'static uint32_t adler32(const uint8_t* p, size_t n) {' src/packaging/packaging.cpp \
     || { echo 'FAIL: PNG::adler32 missing (the zlib trailer would be wrong)' >&2; exit 1; }
-grep -qF 'static void deflateStored(std::vector<uint8_t>& o, const uint8_t* p, size_t n) {' src/aster.cpp \
+grep -qF 'static void deflateStored(std::vector<uint8_t>& o, const uint8_t* p, size_t n) {' src/packaging/packaging.cpp \
     || { echo 'FAIL: PNG::deflateStored missing' >&2; exit 1; }
-grep -qF 'put32be(o, crc32(t.data(), t.size()));' src/aster.cpp \
+grep -qF 'put32be(o, crc32(t.data(), t.size()));' src/packaging/packaging.cpp \
     || { echo 'FAIL: PNG chunk CRC-32 is no longer written' >&2; exit 1; }
-grep -qF 'z.push_back(0x78); z.push_back(0x01);' src/aster.cpp \
+grep -qF 'z.push_back(0x78); z.push_back(0x01);' src/packaging/packaging.cpp \
     || { echo 'FAIL: the zlib header is missing' >&2; exit 1; }
-grep -qF 'std::vector<uint8_t> trns = {0xFF, 0xFF, 0x00};' src/aster.cpp \
+grep -qF 'std::vector<uint8_t> trns = {0xFF, 0xFF, 0x00};' src/packaging/packaging.cpp \
     || { echo 'FAIL: the icon no longer has a real alpha channel (tRNS)' >&2; exit 1; }
-grep -qF 'namespace ARSC {' src/aster.cpp \
+grep -qF 'namespace ARSC {' src/packaging/packaging.cpp \
     || { echo 'FAIL: the resource table generator is gone' >&2; exit 1; }
-grep -qF 'put32(sp, 0x00000100u);                     // UTF8_FLAG' src/aster.cpp \
+grep -qF 'put32(sp, 0x00000100u);                     // UTF8_FLAG' src/packaging/packaging.cpp \
     || { echo 'FAIL: resource string pools are no longer UTF-8 flagged' >&2; exit 1; }
-grep -qF 'const uint32_t kConfigSize = 56;' src/aster.cpp \
+grep -qF 'const uint32_t kConfigSize = 56;' src/packaging/packaging.cpp \
     || { echo 'FAIL: ResTable_type no longer declares a 56-byte default config' >&2; exit 1; }
-grep -qF 'const uint32_t entriesStart = headerSize + 4 * n;' src/aster.cpp \
+grep -qF 'const uint32_t entriesStart = headerSize + 4 * n;' src/packaging/packaging.cpp \
     || { echo 'FAIL: entriesStart no longer skips the entry offset array' >&2; exit 1; }
-grep -qF 'put16(type, 8); type.push_back(0); type.push_back(0x03); put32(type, gintern(e->value));' src/aster.cpp \
+grep -qF 'put16(type, 8); type.push_back(0); type.push_back(0x03); put32(type, gintern(e->value));' src/packaging/packaging.cpp \
     || { echo 'FAIL: the icon Res_value is no longer TYPE_STRING' >&2; exit 1; }
 # TYPE_REFERENCE, not TYPE_INT_HEX: identical bytes, completely different meaning.
-grep -qF 'else if (kind=="ref") { dtype=0x01; data=(uint32_t)std::stoul(val, nullptr, 0); }' src/aster.cpp \
+grep -qF 'else if (kind=="ref") { dtype=0x01; data=(uint32_t)std::stoul(val, nullptr, 0); }' src/packaging/packaging.cpp \
     || { echo 'FAIL: android:icon is no longer encoded as TYPE_REFERENCE' >&2; exit 1; }
-grep -qF 'const uint32_t iconResId  = table.resId("drawable", iconName);    // 0x7f010000' src/aster.cpp \
+grep -qF 'const uint32_t iconResId  = table.resId("drawable", iconName);    // 0x7f010000' src/packaging/packaging.cpp \
     || { echo 'FAIL: the icon resource id no longer comes from the table' >&2; exit 1; }
-grep -qF 'append("resources.arsc", arsc, 4);' src/aster.cpp \
+grep -qF 'append("resources.arsc", arsc, 4);' src/packaging/packaging.cpp \
     || { echo 'FAIL: resources.arsc is no longer added to the APK' >&2; exit 1; }
 # The centring guard: (x - pad) / cell truncates towards zero, so without an
 # explicit x >= pad test the leftmost glyph column stretches 17px further left
 # than the rightmost reaches right and the letter sits off-centre.
-grep -qF 'int gx = (x >= pad) ? (x - pad) / cell : -1;' src/aster.cpp \
+grep -qF 'int gx = (x >= pad) ? (x - pad) / cell : -1;' src/packaging/packaging.cpp \
     || { echo 'FAIL: the glyph grid no longer guards the negative-index truncation' >&2; exit 1; }
 printf '%s\n' 'PASS: PNG encoder, ARSC generator, TYPE_REFERENCE attribute and icon injection present'
 

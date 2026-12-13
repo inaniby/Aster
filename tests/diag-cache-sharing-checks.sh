@@ -183,7 +183,7 @@ printf '  %-44s %s\n' 'cold binary md5' "$(md5sum "$COLD_BIN" | cut -d' ' -f1)"
 for needle in 'g_diagLinesPtr' 'g_diagLinesOwned' 'cnClearDiagLines' 'kEmptyDiagLines'; do
     grep -qF -- "$needle" src/aster.cpp || fail "source guard missing: $needle"
 done
-grep -qF -- 'diagCache' src/aster.cpp || fail "source guard missing: diagCache"
+grep -qF -- 'diagCache' src/aster.cpp src/common/common.cpp || fail "source guard missing: diagCache"
 ok 'source guards (pointer + owned fallback)'
 [ -f "$PROBE_SCRIPT" ] || fail "probe script missing: $PROBE_SCRIPT"
 python3 "$PROBE_SCRIPT" src/aster.cpp "$W/probe.cpp" > "$W/probe-gen.log" 2>&1 || fail "probe generation failed (see $W/probe-gen.log)"

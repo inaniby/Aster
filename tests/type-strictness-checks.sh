@@ -35,6 +35,7 @@
 # modes.
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 . tests/lib/baseline.sh
 CXX=${CXX:-c++}
 RUNNER=${RUNNER:-tests/run-aarch64.sh}
@@ -62,27 +63,27 @@ A=$OUT/aster
 printf '%s\n' '[2/9] Source guards: the five rules'
 grep -qF '#define ASTER_VERSION_STRING "0.24.0-dev"' src/common/common.h \
     || { echo "FAIL: the version constant is not 0.23.77-dev" >&2; exit 1; }
-grep -qF 'case Expr::Shl: case Expr::Shr: case Expr::BitNot:' src/aster.cpp \
+grep -qF 'case Expr::Shl: case Expr::Shr: case Expr::BitNot:' src/backend-aarch64/codegen.h src/sema/sema.h \
     || { echo "FAIL: the shift family is no longer in the TypedIR exemption" >&2; exit 1; }
-grep -qF 'if(t.k==Ty::Enum)return enumValueFits((int64_t)e.n);' src/aster.cpp \
+grep -qF 'if(t.k==Ty::Enum)return enumValueFits((int64_t)e.n);' src/common/ast.cpp \
     || { echo "FAIL: a bare literal is no longer range-checked for an enum slot" >&2; exit 1; }
-grep -qF 'case Ty::Enum: return enumValueFits(folded);' src/aster.cpp \
+grep -qF 'case Ty::Enum: return enumValueFits(folded);' src/common/ast.cpp src/common/ast.h \
     || { echo "FAIL: a folded constant is no longer range-checked for an enum slot" >&2; exit 1; }
-grep -qF 'else if(!enumValueFits(val))throw Error(loc(cn.line,cn.col,"enumerator value out of i32 range: "+cn.s));' src/aster.cpp \
+grep -qF 'else if(!enumValueFits(val))throw Error(loc(cn.line,cn.col,"enumerator value out of i32 range: "+cn.s));' src/parser/parser.h \
     || { echo "FAIL: the auto-increment is no longer range-checked" >&2; exit 1; }
-grep -qF 'cannot compare two different enum types: ' src/aster.cpp \
+grep -qF 'cannot compare two different enum types: ' src/sema/sema.h \
     || { echo "FAIL: a comparison no longer isolates two enums" >&2; exit 1; }
-grep -qF 'if(!refuseNarrow||semaTypeIsPlaceholder(e))return;' src/aster.cpp \
+grep -qF 'if(!refuseNarrow||semaTypeIsPlaceholder(e))return;' src/sema/sema.h \
     || { echo "FAIL: an arithmetic result is no longer exempt from the narrowing check" >&2; exit 1; }
 # The positions the round leaves alone are pinned too, so the carve-out cannot
 # quietly become universal or quietly disappear: `refuseNarrow` is the
 # parameter that names it. v0.23.74-dev (F-11) adds a third call site — the
 # store through a typed pointer — so three call sites now pass false.
-grep -qF 'const std::string& what,bool refuseNarrow=true)' src/aster.cpp \
+grep -qF 'const std::string& what,bool refuseNarrow=true)' src/sema/sema.h \
     || { echo "FAIL: the narrowing rule no longer has a named exemption" >&2; exit 1; }
-[ "$(grep -c 'checkValue(.*,\*s\.expr,actual,.*,false);' src/aster.cpp)" = 3 ] \
+[ "$(aster_count_c 'checkValue(.*,\*s\.expr,actual,.*,false);' src/sema/sema.h)" = 3 ] \
     || { echo "FAIL: the element/field/DerefAssign store exemption is not exactly three call sites" >&2; exit 1; }
-grep -qF 'checkValue(retType,*s.expr,actual,"return type mismatch in function "+fn);' src/aster.cpp \
+grep -qF 'checkValue(retType,*s.expr,actual,"return type mismatch in function "+fn);' src/sema/sema.h \
     || { echo "FAIL: a return no longer goes through the same rule an argument does" >&2; exit 1; }
 printf '%s\n' 'PASS: all five rules are pinned in the source'
 

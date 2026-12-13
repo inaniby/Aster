@@ -31,6 +31,7 @@
 # With ASTER_BIN unset it builds the compiler itself (the strict build).
 set -u
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 W=out/array-elem-fn-sig
 OUT="$W/bin"
 case "$W" in /*) ;; *) W="$PWD/$W";; esac  # zh_run/reject_zh cd into
@@ -89,7 +90,7 @@ guard 'the snapshot carries the element tables' \
     'std::vector<std::map<std::string,std::map<uint32_t,PointeeTrack>>> elemScopes;'
 guard 'check() resets the global element table' \
     'globalElemPointee.clear();'
-if [ "$(grep -c 'nativeField.returnIsFunc = true;' src/aster.cpp)" != 2 ]; then
+if [ "$(aster_count_c 'nativeField.returnIsFunc = true;' src/ir/ir.cpp)" != 2 ]; then
     echo "FAIL: guard lost — both cn class passes must fill the return slot" >&2; exit 1
 fi
 printf 'PASS: guard holds — both cn class passes fill the return slot\n'

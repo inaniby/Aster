@@ -42,6 +42,7 @@
 
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 . tests/lib/baseline.sh
 . tests/lib/verdict.sh
 CXX=${CXX:-c++}
@@ -113,13 +114,13 @@ guard 'if(retType==Ty::Void){' 'the Sema void return branch'
 guard 'cannot return a value from a void function ' 'the refusal to return a value from void'
 # The void refusals appear at distinct sites; the count is part of the guard so
 # a later round cannot quietly drop one.
-[ "$(grep -c 'void is only a function return type at ' src/aster.cpp)" = 1 ] \
+[ "$(aster_count_c 'void is only a function return type at ' src/parser/parser.h)" = 1 ] \
     || { echo 'FAIL: expected one "void is only a function return type" site' >&2; exit 1; }
 guard_count=$((guard_count + 1))
-[ "$(grep -c 'cannot return a value from a void function ' src/aster.cpp)" = 1 ] \
+[ "$(aster_count_c 'cannot return a value from a void function ' src/sema/sema.h)" = 1 ] \
     || { echo 'FAIL: expected one "cannot return a value from a void function" site' >&2; exit 1; }
 guard_count=$((guard_count + 1))
-[ "$(grep -c 'a void value cannot be used in an expression' src/aster.cpp)" = 2 ] \
+[ "$(aster_count_c 'a void value cannot be used in an expression' src/backend-aarch64/codegen.h)" = 2 ] \
     || { echo 'FAIL: expected two "a void value cannot be used in an expression" sites' >&2; exit 1; }
 guard_count=$((guard_count + 1))
 # The reserved-word list is generated, not hand-written: 35 words including

@@ -7,6 +7,7 @@
 # correct for an array that does NOT sit in slot 0).
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 OUT=${OUT:-tmp-local-array-checks}
 mkdir -p "$OUT"; trap 'rm -rf "$OUT"' EXIT HUP INT TERM
 
@@ -16,9 +17,9 @@ ${CXX:-c++} -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror src/aster.cpp -o "$O
 printf '%s\n' '[2/9] Source guard: local arrays are allocated, initialized and indexed in the frame'
 # A regression that drops the frame allocation, the per-element initialization,
 # or either index path must fail here before any behavioral test runs.
-grep -qF 'std::map<int,uint32_t> localArrayLength' src/aster.cpp \
-    || { echo 'FAIL: localArrayLength (slot -> element count) missing from src/aster.cpp' >&2; exit 1; }
-grep -qF 'is too large: length ' src/aster.cpp \
+grep -qF 'std::map<int,uint32_t> localArrayLength' src/backend-aarch64/codegen.h \
+    || { echo 'FAIL: localArrayLength (slot -> element count) missing from src/backend-aarch64/codegen.h' >&2; exit 1; }
+grep -qF 'is too large: length ' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: local-array frame limit diagnostic missing' >&2; exit 1; }
 # v0.23.18-dev: the slot packing stopped being ceil(N/2) the moment element
 # types were recorded. A local T[N] now reserves ceil(N*sizeof(T)/8) slots with
@@ -26,17 +27,17 @@ grep -qF 'is too large: length ' src/aster.cpp \
 # before — (4N+7)/8 == (N+1)/2 for every N — so the i32 frame layout and every
 # byte of i32 output is unchanged; only the packing formula, the element-width
 # store base and the slotElemTypes record are new, and those are guarded here.
-grep -qF 'const uint32_t esz=tySize(elem);' src/aster.cpp \
+grep -qF 'const uint32_t esz=tySize(elem);' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: local-array element width (esz) missing from Stmt::Let' >&2; exit 1; }
-grep -qF 'const uint64_t arrayBytes=(uint64_t)s.count*esz;' src/aster.cpp \
+grep -qF 'const uint64_t arrayBytes=(uint64_t)s.count*esz;' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: local-array byte size (count*esz) missing from Stmt::Let' >&2; exit 1; }
-grep -qF 'const uint32_t slots=(uint32_t)((arrayBytes+7u)/8u);' src/aster.cpp \
+grep -qF 'const uint32_t slots=(uint32_t)((arrayBytes+7u)/8u);' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: local-array slot packing (ceil(arrayBytes/8)) missing from Stmt::Let' >&2; exit 1; }
-grep -qF 'const uint32_t strBase=esz==1?0x39000000u:esz==2?0x79000000u:esz==8?0xf9000000u:0xb9000000u;' src/aster.cpp \
+grep -qF 'const uint32_t strBase=esz==1?0x39000000u:esz==2?0x79000000u:esz==8?0xf9000000u:0xb9000000u;' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: element-width store base (STRB/STRH/STR X/STR W) missing from Stmt::Let' >&2; exit 1; }
-grep -qF 'STR[W|H|B] WZR / STR XZR' src/aster.cpp \
+grep -qF 'STR[W|H|B] WZR / STR XZR' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: zero-initialization store for local arrays missing' >&2; exit 1; }
-grep -qF 'slotElemTypes[slot]=elem;' src/aster.cpp \
+grep -qF 'slotElemTypes[slot]=elem;' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: local-array element type is not recorded in slotElemTypes' >&2; exit 1; }
 # Five base materializations (name decay, the shared element-address emitter,
 # the two store paths through a subscript, and the chain path's own base) must
@@ -51,9 +52,9 @@ grep -qF 'slotElemTypes[slot]=elem;' src/aster.cpp \
 # identical single ADD Xd, SP, #slot*8; for a high array (base at 8192 or
 # above) it emits the multi-ADD sequence that reaches the high base, so the
 # sh=0 single-word form can no longer be grepped for directly.
-test "$(grep -cF 'arrayBaseOff(slot)' src/aster.cpp)" -eq 6 \
+test "$(aster_count_cF 'arrayBaseOff(slot)' src/backend-aarch64/codegen.h)" -eq 6 \
     || { echo 'FAIL: expected exactly six arrayBaseOff(slot) base materializations' >&2; exit 1; }
-grep -qF 'cannot return a local array' src/aster.cpp \
+grep -qF 'cannot return a local array' src/backend-aarch64/codegen.h src/sema/sema.h \
     || { echo 'FAIL: dangling-frame guard (returning a local array) missing' >&2; exit 1; }
 printf '%s\n' 'PASS: local-array allocation, initialization and both index paths present'
 

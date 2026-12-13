@@ -37,6 +37,7 @@
 
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 . tests/lib/tools.sh
 OUT=${OUT:-tmp-function-type-checks}
 W="$OUT/work"
@@ -50,44 +51,44 @@ ${CXX:-c++} -std=c++17 -O2 -Wall -Wextra -pedantic -Werror src/aster.cpp -o "$OU
 # ---------------------------------------------------------------------------
 # [2/8] Source guards. Each piece of the machinery is pinned by its exact text.
 printf '%s\n' '[2/8] Source guards: the function-type machinery is pinned'
-grep -qF 'struct FuncSig { std::vector<Ty> params; Ty ret=Ty::I32; };' src/aster.cpp \
+grep -qF 'struct FuncSig { std::vector<Ty> params; Ty ret=Ty::I32; };' src/common/ast.h \
     || { echo 'FAIL: the FuncSig record is missing' >&2; exit 1; }
 # The parser's fn branch and the signature it parks.
-grep -qF 'case TK::Fn: {' src/aster.cpp \
+grep -qF 'case TK::Fn: {' src/parser/parser.h \
     || { echo "FAIL: parseType no longer has a 'fn' branch" >&2; exit 1; }
-grep -qF 'out=Ty::Ptr; pendingFuncType=true; pendingFuncSig=std::move(sig);' src/aster.cpp \
+grep -qF 'out=Ty::Ptr; pendingFuncType=true; pendingFuncSig=std::move(sig);' src/parser/parser.h \
     || { echo 'FAIL: a fn type no longer parks its signature for the declaration to capture' >&2; exit 1; }
 # The capture at each declaration site (local let, parameter, global).
-grep -qF 'if(pendingFuncType){s.funcSig=pendingFuncSig;s.isFunc=true;' src/aster.cpp \
+grep -qF 'if(pendingFuncType){s.funcSig=pendingFuncSig;s.isFunc=true;' src/parser/parser.h \
     || { echo 'FAIL: a local fn-pointer no longer captures its signature' >&2; exit 1; }
-grep -qF 'if(pendingFuncType){f.paramFuncSig.push_back(pendingFuncSig);f.paramIsFunc.push_back(true);' src/aster.cpp \
+grep -qF 'if(pendingFuncType){f.paramFuncSig.push_back(pendingFuncSig);f.paramIsFunc.push_back(true);' src/parser/parser.h \
     || { echo 'FAIL: a fn-pointer parameter no longer captures its signature' >&2; exit 1; }
 # The Binding carries it (fn-pointer machinery + the new read-only bit).
-grep -qF 'FuncSig funcSig; bool isFunc=false;' src/aster.cpp \
+grep -qF 'FuncSig funcSig; bool isFunc=false;' src/common/ast.h src/sema/sema.h \
     || { echo 'FAIL: Binding no longer carries a function signature' >&2; exit 1; }
-grep -qF 'bool isConst=false;' src/aster.cpp \
+grep -qF 'bool isConst=false;' src/common/ast.h src/sema/sema.h \
     || { echo 'FAIL: Binding no longer carries the read-only const bit' >&2; exit 1; }
 # The two resolvers.
-grep -qF 'const FuncSig* funcSigOf(const std::string& n) const {' src/aster.cpp \
+grep -qF 'const FuncSig* funcSigOf(const std::string& n) const {' src/sema/sema.h \
     || { echo "FAIL: sema's funcSigOf resolver is missing" >&2; exit 1; }
-grep -qF 'const FuncSig* funcSigOf(const std::string& name) const {' src/aster.cpp \
+grep -qF 'const FuncSig* funcSigOf(const std::string& name) const {' src/backend-aarch64/codegen.h \
     || { echo "FAIL: codegen's funcSigOf resolver is missing" >&2; exit 1; }
 # The sema signature check.
-grep -qF 'if(const FuncSig* fs=funcSigOf(e.name)){' src/aster.cpp \
+grep -qF 'if(const FuncSig* fs=funcSigOf(e.name)){' src/sema/sema.h \
     || { echo 'FAIL: sema no longer checks an indirect call against its signature' >&2; exit 1; }
 # The gen call hands the signature to the staging sequence.
-grep -qF 'int d=emitCallSeq(e,fs,0,0,true);' src/aster.cpp \
+grep -qF 'int d=emitCallSeq(e,fs,0,0,true);' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: gen no longer hands the callee signature to the indirect call sequence' >&2; exit 1; }
 # The staging sequence: signature-first width, signature return type.
-grep -qF 'if(sig&&i<sig->params.size())return sig->params[i];' src/aster.cpp \
+grep -qF 'if(sig&&i<sig->params.size())return sig->params[i];' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: the staging sequence no longer stages an argument at its signature width' >&2; exit 1; }
-grep -qF 'const Ty rt=indirect?(sig?sig->ret:Ty::I32):returnTypeOf(e.name);' src/aster.cpp \
+grep -qF 'const Ty rt=indirect?(sig?sig->ret:Ty::I32):returnTypeOf(e.name);' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: the staging sequence no longer reads the result at the signature return type' >&2; exit 1; }
 # callType answers the typed return.
-grep -qF 'if(const FuncSig* fs=funcSigOf(e.name))return fs->ret;' src/aster.cpp \
+grep -qF 'if(const FuncSig* fs=funcSigOf(e.name))return fs->ret;' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: callType no longer answers a typed fn-pointer its return type' >&2; exit 1; }
 # The global wiring, both the codegen member and the driver's build step.
-grep -qF 'std::map<std::string,FuncSig> globalFuncSig;' src/aster.cpp \
+grep -qF 'const std::map<std::string,FuncSig>& globalFuncSig;' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: codegen no longer holds a global function-signature map' >&2; exit 1; }
 grep -qF 'if(g.isFunc)globalFuncSigMap[g.name]=g.funcSig;' src/aster.cpp \
     || { echo 'FAIL: the driver no longer collects global function signatures' >&2; exit 1; }
@@ -96,19 +97,19 @@ grep -qF 'if(g.isFunc)globalFuncSigMap[g.name]=g.funcSig;' src/aster.cpp \
 # may now hold one (callback-table-checks.sh owns it). What this suite pins is
 # that the retired text stays retired — a refusal nobody is watching for is
 # worse than no refusal at all — plus the captures the round added.
-if grep -qF 'a function cannot return a function type' src/aster.cpp; then
+if grep -qF 'a function cannot return a function type' src/parser/parser.h src/sema/sema.h; then
     echo 'FAIL: v0.23.38-dev lets a function return a fn-pointer; the refusal came back' >&2; exit 1
 fi
-if grep -qF 'a struct field cannot have a function type' src/aster.cpp; then
+if grep -qF 'a struct field cannot have a function type' src/parser/parser.h src/sema/sema.h; then
     echo 'FAIL: v0.23.38-dev lets a struct field hold a fn-pointer; the refusal came back' >&2; exit 1
 fi
-grep -qF 'if(pendingFuncType){f.returnFuncSig=pendingFuncSig;f.returnIsFunc=true;' src/aster.cpp \
+grep -qF 'if(pendingFuncType){f.returnFuncSig=pendingFuncSig;f.returnIsFunc=true;' src/parser/parser.h \
     || { echo 'FAIL: a function returning a fn-pointer no longer captures the signature' >&2; exit 1; }
 grep -qF 'if(f.returnIsFunc)returnFuncSigMap[f.name]=f.returnFuncSig;' src/aster.cpp \
     || { echo 'FAIL: the driver no longer collects return signatures' >&2; exit 1; }
-grep -qF 'else if(isFuncType&&cur().k!=TK::Eq){' src/aster.cpp \
+grep -qF 'else if(isFuncType&&cur().k!=TK::Eq){' src/parser/parser.h \
     || { echo 'FAIL: a fn-pointer global may no longer be declared without an initializer' >&2; exit 1; }
-if [ "$(grep -cF 'const FuncSig* funcSigOf(' src/aster.cpp)" -ne 2 ]; then
+if [ "$(aster_count_cF 'const FuncSig* funcSigOf(' src/backend-aarch64/codegen.h src/sema/sema.h)" -ne 2 ]; then
     echo 'FAIL: there must be exactly two funcSigOf resolvers (sema and codegen)' >&2; exit 1
 fi
 

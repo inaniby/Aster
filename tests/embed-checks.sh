@@ -62,29 +62,29 @@ printf '%s\n' '[1/6] Strictly build Aster compiler'
 ${CXX:-c++} -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror src/aster.cpp -o "$ASTER"
 
 printf '%s\n' '[2/6] Source guards: @embed, @embed_len, dedup, global ptr init'
-grep -qF 'case Expr::Embed:{emitGlobalAddress(e.name);' src/aster.cpp \
+grep -qF 'case Expr::Embed:{emitGlobalAddress(e.name);' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: @embed no longer emits the address of its rodata object' >&2; exit 1; }
-grep -qF 'if (kw.s != "embed" && kw.s != "embed_len")' src/aster.cpp \
-    || { echo 'FAIL: the @embed / @embed_len keyword check is gone' >&2; exit 1; }
+grep -qF 'if (kw.s != "embed" \
+    && kw.s != "embed_len")' src/parser/parser.h      || { echo 'FAIL: the @embed / @embed_len keyword check is gone' >&2; exit 1; }
 # A single-quoted shell string cannot hold a single quote, and half of these
 # messages are full of them, so the guards match the part that carries the
 # meaning and leave the punctuation to the compiler.
-grep -qF "unknown attribute '@" src/aster.cpp \
+grep -qF "unknown attribute '@" src/parser/parser.h \
     || { echo 'FAIL: an unknown @attribute is no longer diagnosed' >&2; exit 1; }
-grep -qF 'cannot open embedded file' src/aster.cpp \
+grep -qF 'cannot open embedded file' src/parser/parser.h \
     || { echo 'FAIL: a missing embedded file is no longer diagnosed' >&2; exit 1; }
-grep -qF 'embedded file is a directory' src/aster.cpp \
+grep -qF 'embedded file is a directory' src/parser/parser.h \
     || { echo 'FAIL: embedding a directory is no longer diagnosed' >&2; exit 1; }
-grep -qF 'embedded file is empty' src/aster.cpp \
+grep -qF 'embedded file is empty' src/parser/parser.h \
     || { echo 'FAIL: embedding an empty file is no longer diagnosed' >&2; exit 1; }
 # Deduplication: the bytes live in a map, because a vector would move the first
 # blob out from under a reference already handed back to the parser.
-grep -qF 'embedBlobs.emplace(full, std::move(bytes)).first->second;' src/aster.cpp \
+grep -qF 'embedBlobs.emplace(full, std::move(bytes)).first->second;' src/parser/parser.h \
     || { echo 'FAIL: embedded blobs are no longer deduplicated' >&2; exit 1; }
 # A ptr global may now be initialized with a pointer.
 grep -qF 'if(g.ty!=Ty::Ptr&&g.initExpr&&exprYieldsPtr(' src/aster.cpp \
     || { echo 'FAIL: global ptr initialization is rejected again' >&2; exit 1; }
-grep -qF 'case Expr::Embed: return Ty::Ptr;' src/aster.cpp \
+grep -qF 'case Expr::Embed: return Ty::Ptr;' src/backend-aarch64/codegen.h src/sema/sema.h \
     || { echo 'FAIL: @embed no longer types as ptr' >&2; exit 1; }
 grep -qF 'else if(a=="--embed-dir"){if(i+1>=argc)return false;embedDir=argv[++i];}' src/aster.cpp \
     || { echo 'FAIL: --embed-dir is gone' >&2; exit 1; }

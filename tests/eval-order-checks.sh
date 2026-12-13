@@ -55,13 +55,13 @@ fi
 printf '%s\n' '[2/9] Source guards: evaluation order and width'
 grep -qF '#define ASTER_VERSION_STRING "0.24.0-dev"' src/common/common.h \
     || { echo "FAIL: the version constant is not 0.23.77-dev" >&2; exit 1; }
-grep -qF 'v0.23.62-dev: a struct store parks the destination in the' src/aster.cpp \
+grep -qF 'v0.23.62-dev: a struct store parks the destination in the' src/backend-aarch64/codegen.h \
     || { echo "FAIL: the multi-dimensional store no longer generates its value first" >&2; exit 1; }
-grep -qF 'v0.23.62-dev: the subscript is evaluated BEFORE the field' src/aster.cpp \
+grep -qF 'v0.23.62-dev: the subscript is evaluated BEFORE the field' src/backend-aarch64/codegen.h \
     || { echo "FAIL: emitElemAddrField no longer evaluates the subscript first" >&2; exit 1; }
-grep -qF 'int address=gen(*s.idx);int value=gen(*s.expr,elem);' src/aster.cpp \
+grep -qF 'int address=gen(*s.idx);int value=gen(*s.expr,elem);' src/backend-aarch64/codegen.h \
     || { echo "FAIL: a dereference store no longer generates its value at the element width" >&2; exit 1; }
-grep -qF 'emit(tyIs64(from)?cmpZeroX(a):cmpZero(a));' src/aster.cpp \
+grep -qF 'emit(tyIs64(from)?cmpZeroX(a):cmpZero(a));' src/backend-aarch64/codegen.h \
     || { echo "FAIL: (bool) no longer compares at the operand width" >&2; exit 1; }
 printf '%s\n' 'PASS: all four fixes are pinned in the source'
 

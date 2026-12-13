@@ -54,61 +54,61 @@ ${CXX:-c++} -std=c++17 -O2 -Wall -Wextra -pedantic -Werror src/aster.cpp -o "$OU
 # [2/8] Source guards. Each piece of the machinery is pinned by its exact text.
 printf '%s\n' '[2/8] Source guards: the initializer return-signature machinery is pinned'
 # The R helper itself, and its wrapper beside checkPtrSig.
-grep -qF 'bool returnFuncSigOfExpr(const Expr& e,FuncSig& out){' src/aster.cpp \
+grep -qF 'bool returnFuncSigOfExpr(const Expr& e,FuncSig& out){' src/sema/sema.h \
     || { echo 'FAIL: the R helper returnFuncSigOfExpr is missing' >&2; exit 1; }
-grep -qF 'void checkReturnPtrSig(const FuncSig* toSig,const Expr& e,const std::string& what){' src/aster.cpp \
+grep -qF 'void checkReturnPtrSig(const FuncSig* toSig,const Expr& e,const std::string& what){' src/sema/sema.h \
     || { echo 'FAIL: the R wrapper checkReturnPtrSig is missing' >&2; exit 1; }
 # R of a bare function name is S of calling it — the first-order map, not
 # the second. (The second-order map is what the Call arm reads.)
-grep -qF 'auto it=returnFuncSig.find(e.name);' src/aster.cpp \
+grep -qF 'auto it=returnFuncSig.find(e.name);' src/sema/sema.h \
     || { echo 'FAIL: R of a bare name no longer reads the first-order map' >&2; exit 1; }
 # The pointee track's return slot, and the join that merges it optimistically.
-grep -qF 'FuncSig returnSig; bool returnKnown=false; };' src/aster.cpp \
+grep -qF 'FuncSig returnSig; bool returnKnown=false; };' src/sema/sema.h \
     || { echo 'FAIL: PointeeTrack no longer carries a return slot' >&2; exit 1; }
-grep -qF 'static bool joinReturnSlot(const PointeeTrack& a,const PointeeTrack& b,FuncSig& out){' src/aster.cpp \
+grep -qF 'static bool joinReturnSlot(const PointeeTrack& a,const PointeeTrack& b,FuncSig& out){' src/sema/sema.h \
     || { echo 'FAIL: the return-slot join is missing' >&2; exit 1; }
 # The struct field's second-order slot, and the classic parser's third
 # pending slot that fills it.
-grep -qF 'bool returnReturnIsFunc = false; FuncSig returnReturnFuncSig{}; };' src/aster.cpp \
+grep -qF 'bool returnReturnIsFunc = false; FuncSig returnReturnFuncSig{}; };' src/common/ast.h \
     || { echo 'FAIL: StructField no longer carries a second-order slot' >&2; exit 1; }
-grep -qF 'bool pendingReturnReturnFuncType=false; FuncSig pendingReturnReturnFuncSig;' src/aster.cpp \
+grep -qF 'bool pendingReturnReturnFuncType=false; FuncSig pendingReturnReturnFuncSig;' src/parser/parser.h \
     || { echo 'FAIL: the third pending slot is missing' >&2; exit 1; }
 # The registry blob carries the second-order slot, at format version 4.
-grep -qF 'put32(4);  // format version' src/aster.cpp \
+grep -qF 'put32(4);  // format version' src/ir/ir.cpp \
     || { echo 'FAIL: the registry blob is no longer version 4' >&2; exit 1; }
-grep -qF 'if (version != 4) return false;' src/aster.cpp \
+grep -qF 'if (version != 4) return false;' src/ir/ir.cpp \
     || { echo 'FAIL: the registry blob header no longer requires version 4' >&2; exit 1; }
 # The twelve classic wiring lines (a representative pin each: let scalar,
 # let broadcast, struct literal, assign, index assign, field assign,
 # dereference assign, return, global initializer).
-grep -qF 'if(s.returnIsFunc)checkReturnPtrSig(&s.returnFuncSig,*s.expr,' src/aster.cpp \
+grep -qF 'if(s.returnIsFunc)checkReturnPtrSig(&s.returnFuncSig,*s.expr,' src/sema/sema.h \
     || { echo 'FAIL: a let initializer is no longer R-checked' >&2; exit 1; }
-grep -qF 'if(s.returnIsFunc)checkReturnPtrSig(&s.returnFuncSig,*s.expr,"array initializer type mismatch: "+s.name);' src/aster.cpp \
+grep -qF 'if(s.returnIsFunc)checkReturnPtrSig(&s.returnFuncSig,*s.expr,"array initializer type mismatch: "+s.name);' src/sema/sema.h \
     || { echo 'FAIL: an array broadcast initializer is no longer R-checked' >&2; exit 1; }
-grep -qF 'if(f.returnIsFunc)checkReturnPtrSig(&f.returnFuncSig,*e.args[i],' src/aster.cpp \
+grep -qF 'if(f.returnIsFunc)checkReturnPtrSig(&f.returnFuncSig,*e.args[i],' src/sema/sema.h \
     || { echo 'FAIL: a struct literal field is no longer R-checked' >&2; exit 1; }
-grep -qF 'if(const FuncSig* rsig=returnFuncSigOfVar(s.name))' src/aster.cpp \
+grep -qF 'if(const FuncSig* rsig=returnFuncSigOfVar(s.name))' src/sema/sema.h \
     || { echo 'FAIL: an assignment is no longer R-checked' >&2; exit 1; }
-grep -qF 'if(retIsFunc&&retReturnIsFunc&&actual==Ty::Ptr)' src/aster.cpp \
+grep -qF 'if(retIsFunc&&retReturnIsFunc&&actual==Ty::Ptr)' src/sema/sema.h \
     || { echo 'FAIL: a return is no longer R-checked' >&2; exit 1; }
 grep -qF 'if (g.isFunc && g.returnIsFunc && g.initExpr)' src/aster.cpp \
     || { echo 'FAIL: a global initializer is no longer R-checked' >&2; exit 1; }
 # Sema's second-order return slot, seeded per function beside the first.
-grep -qF 'bool retReturnIsFunc=false; FuncSig retReturnFuncSig;' src/aster.cpp \
+grep -qF 'bool retReturnIsFunc=false; FuncSig retReturnFuncSig;' src/sema/sema.h \
     || { echo 'FAIL: sema no longer holds a second-order return slot' >&2; exit 1; }
-grep -qF 'retReturnIsFunc=f.returnReturnIsFunc;retReturnFuncSig=f.returnReturnFuncSig;' src/aster.cpp \
+grep -qF 'retReturnIsFunc=f.returnReturnIsFunc;retReturnFuncSig=f.returnReturnFuncSig;' src/sema/sema.h \
     || { echo 'FAIL: sema no longer seeds the second-order return slot' >&2; exit 1; }
 # The Deref arm that refuses [fv-derefcall] at S: `(*p)()` answers the
 # pointee track's return slot.
-grep -qF 'if(e.a->k==Expr::Deref&&e.a->a){' src/aster.cpp \
+grep -qF 'if(e.a->k==Expr::Deref&&e.a->a){' src/sema/sema.h \
     || { echo 'FAIL: the unnamed-call Deref arm is missing' >&2; exit 1; }
 # The cn side: G's Index arm, the field-initializer R helper, and the
 # static fn-array element R-check.
-grep -qF 'if (callee.kind == "Index" && callee.children.size() == 2) {' src/aster.cpp \
-    || { echo 'FAIL: cnReturnedFunctionSignature no longer handles an index callee' >&2; exit 1; }
-grep -qF 'static bool cnInitializerReturnFunctionSignature(const aster_cn::Expression& source,' src/aster.cpp \
+grep -qF 'if (callee.kind == "Index" \
+    && callee.children.size() == 2) {' src/ir/ir.cpp      || { echo 'FAIL: cnReturnedFunctionSignature no longer handles an index callee' >&2; exit 1; }
+grep -qF 'static bool cnInitializerReturnFunctionSignature(const aster_cn::Expression& source,' src/ir/ir.cpp \
     || { echo 'FAIL: the cn field-initializer R helper is missing' >&2; exit 1; }
-grep -qF 'if (info.returnIsFunc &&' src/aster.cpp \
+grep -qF 'if (info.returnIsFunc &&' src/ir/ir.cpp \
     || { echo 'FAIL: a static fn-array element is no longer R-checked' >&2; exit 1; }
 
 # ---------------------------------------------------------------------------

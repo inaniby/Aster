@@ -2,6 +2,7 @@
 # Verify ET_REL parsing/linking, output equivalence, and malformed-input rejection.
 set -eu
 . tests/lib/tmpdir.sh
+. tests/lib/srcs.sh
 # v0.23.77-dev (host adaptation): run AArch64 products through the shared
 # runner. It executes them natively on an AArch64/Termux host and under qemu
 # elsewhere, so the very same suite is valid on both kinds of machine.
@@ -258,9 +259,9 @@ ls "$TMPD"/ms.elf.aster-tmp* "$TMPD"/ms.so.aster-tmp* 2>/dev/null | grep -q . \
 # now report the write failure instead. A small output never reaches a real
 # write before close, so the probes below use a 3000-function source to force
 # the stream buffer to flush mid-write.
-grep -qF 'failed closing relocatable ELF object' src/aster.cpp \
+grep -qF 'failed closing relocatable ELF object' src/backend-aarch64/linker.cpp \
     || { echo 'FAIL: writeObject lost its close() check' >&2; exit 1; }
-so_close=$(grep -c 'failed closing shared object' src/aster.cpp || true)
+so_close=$(aster_count_c 'failed closing shared object' src/backend-aarch64/linker.cpp || true)
 [ "$so_close" = 2 ] \
     || { echo "FAIL: a shared-object writer lost its close() check (found $so_close, expected 2)" >&2; exit 1; }
 if ./aster build-obj examples/hello.ast -o /dev/full 2>"$TMPD/full-obj.log"; then

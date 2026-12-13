@@ -30,6 +30,7 @@
 # *build*, so each layer that cannot run says SKIP and the rest still runs.
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 . tests/lib/baseline.sh
 CXX=${CXX:-c++}
 RUNNER=${RUNNER:-tests/run-aarch64.sh}
@@ -57,15 +58,15 @@ fi
 printf '%s\n' '[2/9] Source guards: the null constant, the gates, the comparison rules'
 # The predicate itself. `false` is a Bool literal whose value is also 0, so the
 # boolLit test is the whole reason this function exists.
-grep -qF 'static bool isNullConstant(const Expr& e){return e.k==Expr::Num&&!e.boolLit&&e.n==0;}' src/aster.cpp \
+grep -qF 'bool isNullConstant(const Expr& e){return e.k==Expr::Num&&!e.boolLit&&e.n==0;}' src/sema/sema.cpp \
     || { echo 'FAIL: isNullConstant is missing or no longer excludes a bool literal' >&2; exit 1; }
 # The two general assignment rules that must admit it: the value lattice's
 # tyAssignable, and sema's ptr-specific ptrToAssignable.
-grep -qF 'if(to==Ty::Ptr)return isNullConstant(e);' src/aster.cpp \
+grep -qF 'if(to==Ty::Ptr)return isNullConstant(e);' src/sema/sema.cpp \
     || { echo 'FAIL: tyAssignable no longer admits the null constant into a ptr slot' >&2; exit 1; }
-grep -qF 'static bool ptrToAssignable(Ty to,Ty from,const Expr& e){' src/aster.cpp \
+grep -qF 'static bool ptrToAssignable(Ty to,Ty from,const Expr& e){' src/sema/sema.h \
     || { echo 'FAIL: ptrToAssignable no longer takes the expression it needs' >&2; exit 1; }
-[ "$(grep -o 'ptrToAssignable(' src/aster.cpp | wc -l)" -ge 5 ] \
+[ "$(aster_count_o 'ptrToAssignable(' src/sema/sema.h)" -ge 5 ] \
     || { echo 'FAIL: expected ptrToAssignable at its definition and call gates' >&2; exit 1; }
 # The four gates: a ptr argument, a ptr return, a ptr local, a ptr assignment —
 # in both passes, because sema is the rule and codegen is its defensive twin.
@@ -88,12 +89,12 @@ do
 done
 # The comparison rules: `==`/`!=` let a ptr through, ordering does not, and a
 # ptr compared with an integer that is not 0 does not.
-[ "$(grep -o "only == and != are defined for a ptr" src/aster.cpp | wc -l)" -eq 3 ] \
+[ "$(aster_count_o "only == and != are defined for a ptr" src/backend-aarch64/codegen.h src/sema/sema.h)" -eq 3 ] \
     || { echo 'FAIL: the ptr-ordering message must appear 3 times (sema + both codegen twins)' >&2; exit 1; }
-grep -qF 'a ptr may only be compared with another ptr, or with the literal 0' src/aster.cpp \
+grep -qF 'a ptr may only be compared with another ptr, or with the literal 0' src/sema/sema.h \
     || { echo 'FAIL: the ptr-vs-integer refusal is missing' >&2; exit 1; }
 # The old blanket refusal is gone: a ptr comparison is supported now.
-grep -q 'pointer comparison is not supported yet' src/aster.cpp \
+grep -q 'pointer comparison is not supported yet' src/sema/sema.h src/backend-aarch64/codegen.h \
     && { echo 'FAIL: the blanket "pointer comparison is not supported yet" is still in the source' >&2; exit 1; }
 printf '%s\n' '  all null-constant gates and comparison rules present'
 

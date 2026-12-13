@@ -49,6 +49,7 @@
 # hashes recomputed independently, and a mutation that proves the suite fails.
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 . tests/lib/tools.sh
 OUT=${OUT:-tmp-symbol-versioning-checks}
 mkdir -p "$OUT"; trap 'rm -rf "$OUT"' EXIT HUP INT TERM
@@ -88,40 +89,40 @@ done
 # its DT_NEEDED entries — otherwise bionic refuses to dlopen the library
 # ("cannot find \"libc.so.6\" from verneed[0] in DT_NEEDED list"). The section is
 # still written (layout), the tag is what follows the dependency.
-[ "$(grep -cF 'dyn.push_back({0x6ffffffe,(uint64_t)verNeedOff});' src/aster.cpp)" = 1 ] \
+[ "$(aster_count_cF 'dyn.push_back({0x6ffffffe,(uint64_t)verNeedOff});' src/backend-aarch64/linker.cpp)" = 1 ] \
     || fail "the VERNEED tag is no longer a single, gated site (A-16)"
-[ "$(grep -cF 'bool needsLibcVerneed=false;' src/aster.cpp)" = 1 ] \
+[ "$(aster_count_cF 'bool needsLibcVerneed=false;' src/backend-aarch64/linker.cpp)" = 1 ] \
     || fail "the VERNEED gate is missing (A-16)"
 # The SysV writer: its own section-table row, its own index loop, its own string
 # pool helpers — and the kDynEntries count that must cover all fifteen tags.
-grep -qF 'const uint32_t verBaseStr=addVerStr(baseName);' src/aster.cpp \
+grep -qF 'const uint32_t verBaseStr=addVerStr(baseName);' src/backend-aarch64/linker.cpp \
     || fail "the SysV writer no longer puts the BASE version name in .dynstr"
-grep -qF 'const uint32_t verAsterStr=addVerStr("aster");' src/aster.cpp \
+grep -qF 'const uint32_t verAsterStr=addVerStr("aster");' src/backend-aarch64/linker.cpp \
     || fail "the SysV writer no longer puts the version name in .dynstr"
-grep -qF 'for(size_t i=1;i<dynsym.size();++i)gnuVersion[i*2]=2;' src/aster.cpp \
+grep -qF 'for(size_t i=1;i<dynsym.size();++i)gnuVersion[i*2]=2;' src/backend-aarch64/linker.cpp \
     || fail "the SysV writer no longer marks every defined symbol with index 2"
-grep -qF 'setSh(kVerBase,nGnuVersion,0x6fffffff,0x2,gnuVersionOff,gnuVersionOff,gnuVersionSize,S_DYNSYM,0,2,2);' src/aster.cpp \
+grep -qF 'setSh(kVerBase,nGnuVersion,0x6fffffff,0x2,gnuVersionOff,gnuVersionOff,gnuVersionSize,S_DYNSYM,0,2,2);' src/backend-aarch64/linker.cpp \
     || fail "the SysV writer no longer describes .gnu.version as SHT_GNU_VERSYM linked to .dynsym"
-grep -qF 'setSh(kVerBase+1,nGnuVersionD,0x6ffffffd,0x2,verDefOff,verDefOff,verDefSize,S_DYNSTR,2,8,0);' src/aster.cpp \
+grep -qF 'setSh(kVerBase+1,nGnuVersionD,0x6ffffffd,0x2,verDefOff,verDefOff,verDefSize,S_DYNSTR,2,8,0);' src/backend-aarch64/linker.cpp \
     || fail "the SysV writer no longer describes .gnu.version_d with sh_info = two verdefs"
-grep -qF 'const uint32_t kDynEntries=15u+(hasInit?2u:0u);' src/aster.cpp \
+grep -qF 'const uint32_t kDynEntries=15u+(hasInit?2u:0u);' src/backend-aarch64/linker.cpp \
     || fail "kDynEntries lost the five version tags (the .dynamic truncation bug is back)"
 # The GNU writer: its own section row, its own import mapping, its sized table.
-grep -qF 'const uint32_t verBaseStr=addDynStr(baseName);' src/aster.cpp \
+grep -qF 'const uint32_t verBaseStr=addDynStr(baseName);' src/backend-aarch64/linker.cpp \
     || fail "the GNU writer no longer puts the BASE version name in .dynstr"
-grep -qF 'const uint32_t verAsterStr=addDynStr("aster");' src/aster.cpp \
+grep -qF 'const uint32_t verAsterStr=addDynStr("aster");' src/backend-aarch64/linker.cpp \
     || fail "the GNU writer no longer puts the version name in .dynstr"
-grep -qF 'const uint64_t gnuVersionSize=nsym*2;' src/aster.cpp \
+grep -qF 'const uint64_t gnuVersionSize=nsym*2;' src/backend-aarch64/linker.cpp \
     || fail "the GNU writer no longer sizes .gnu.version at two bytes per dynamic symbol"
-grep -qF 'gnuVersion[(gnuSymOffset+(uint32_t)j)*2]=2;' src/aster.cpp \
+grep -qF 'gnuVersion[(gnuSymOffset+(uint32_t)j)*2]=2;' src/backend-aarch64/linker.cpp \
     || fail "the GNU writer no longer marks its defined symbols with index 2"
-grep -qF 'gnuVersion[dynIndex.at(spec.importFuncs[i])*2]=1;' src/aster.cpp \
+grep -qF 'gnuVersion[dynIndex.at(spec.importFuncs[i])*2]=1;' src/backend-aarch64/linker.cpp \
     || fail "the GNU writer no longer marks an imported function with index 1 (the BASE form)"
-grep -qF 'gnuVersion[dynIndex.at(spec.importObjects[i])*2]=1;' src/aster.cpp \
+grep -qF 'gnuVersion[dynIndex.at(spec.importObjects[i])*2]=1;' src/backend-aarch64/linker.cpp \
     || fail "the GNU writer no longer marks an imported object with index 1 (the BASE form)"
-grep -qF 'setSh(S_GNUVERSION,0x6fffffff,0x2,gnuVersionOff,gnuVersionOff,gnuVersionSize,S_DYNSYM,0,2,2);' src/aster.cpp \
+grep -qF 'setSh(S_GNUVERSION,0x6fffffff,0x2,gnuVersionOff,gnuVersionOff,gnuVersionSize,S_DYNSYM,0,2,2);' src/backend-aarch64/linker.cpp \
     || fail "the GNU writer no longer describes .gnu.version as SHT_GNU_VERSYM linked to .dynsym"
-grep -qF 'setSh(S_GNUVERSIOND,0x6ffffffd,0x2,verDefOff,verDefOff,verDefSize,S_DYNSTR,2,8,0);' src/aster.cpp \
+grep -qF 'setSh(S_GNUVERSIOND,0x6ffffffd,0x2,verDefOff,verDefOff,verDefSize,S_DYNSTR,2,8,0);' src/backend-aarch64/linker.cpp \
     || fail "the GNU writer no longer describes .gnu.version_d with sh_info = two verdefs"
 printf '  %-40s %s\n' 'both writers: triad, five DT tags, index maps' 'pinned'
 

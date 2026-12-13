@@ -43,6 +43,7 @@
 # is a cross-check, never the expectation.
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 . tests/lib/baseline.sh
 CXX=${CXX:-c++}
 RUNNER=${RUNNER:-tests/run-aarch64.sh}
@@ -72,25 +73,25 @@ fi
 # [2/9] Source guards. Each rule is pinned at the line that implements it.
 # ---------------------------------------------------------------------------
 printf '%s\n' '[2/9] Source guards: the literal typing and comparison rules'
-grep -qF 'if(suf.empty()&&n>0x7fffffffffffffffULL)nn->suffix=Expr::LSUL;' src/aster.cpp \
+grep -qF 'if(suf.empty()&&n>0x7fffffffffffffffULL)nn->suffix=Expr::LSUL;' src/parser/parser.h \
     || { echo 'FAIL: primary() no longer types an unsuffixed literal past 2^63-1 as u64 (F-01)' >&2; exit 1; }
-grep -qF 'if(p->suffix==Expr::LSU)return false;' src/aster.cpp \
+grep -qF 'if(p->suffix==Expr::LSU)return false;' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: constExceedsI32 no longer lets the `u` suffix win (F-06)' >&2; exit 1; }
-[ "$(grep -c 'case Expr::LSUL: return Ty::U64;' src/aster.cpp)" -eq 3 ] \
+[ "$(aster_count_c 'case Expr::LSUL: return Ty::U64;' src/backend-aarch64/codegen.h src/common/ast.h src/sema/sema.h)" -eq 3 ] \
     || { echo 'FAIL: exprType(Num) (both copies) and constExprType no longer all answer U64 for LSUL' >&2; exit 1; }
-grep -qF 'result.relocs.push_back({r.offset,namesByIndex[si],type,r.addend});}' src/aster.cpp \
+grep -qF 'result.relocs.push_back({r.offset,namesByIndex[si],type,r.addend});}' src/backend-aarch64/linker.cpp \
     || { echo 'FAIL: the relocation push_back is missing (F-05)' >&2; exit 1; }
-if grep -qF 'remain");result.relocs' src/aster.cpp; then
+if grep -qF 'remain");result.relocs' src/parser/parser.h src/backend-aarch64/linker.cpp; then
     echo 'FAIL: the push_back is glued to the throw line again — -Werror rejects it (F-05)' >&2; exit 1
 fi
 # v0.23.77-dev (audit A-11): exprType is memoised, so the cache and the pure
 # implementation both exist. Removing either brings back exponential type
 # computation (a 20-term chain already ran 11M type computations).
-[ "$(grep -c 'Ty exprTypeUncached(const Expr& e) const {' src/aster.cpp)" -eq 1 ] \
+[ "$(aster_count_c 'Ty exprTypeUncached(const Expr& e) const {' src/backend-aarch64/codegen.h)" -eq 1 ] \
     || { echo 'FAIL: exprType lost its uncached implementation (A-11)' >&2; exit 1; }
-[ "$(grep -c 'exprTypeCache.find(&e)' src/aster.cpp)" -eq 1 ] \
+[ "$(aster_count_c 'exprTypeCache.find(&e)' src/backend-aarch64/codegen.h)" -eq 1 ] \
     || { echo 'FAIL: exprType is not memoised any more (A-11)' >&2; exit 1; }
-grep -qF 'throw Error(std::string(what)+" is too large at ' src/aster.cpp \
+grep -qF 'throw Error(std::string(what)+" is too large at ' src/parser/parser.h \
     || { echo 'FAIL: unsignedLiteral no longer names the overflow it reports (F-07)' >&2; exit 1; }
 printf '%s\n' 'PASS: the typing, suffix and formatting rules are pinned'
 

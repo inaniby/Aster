@@ -53,6 +53,7 @@
 
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 . tests/lib/tools.sh
 OUT=${OUT:-tmp-indirect-call-checks}
 W="$OUT/work"
@@ -73,48 +74,48 @@ ${CXX:-c++} -std=c++17 -O2 -Wall -Wextra -pedantic -Werror src/aster.cpp -o "$OU
 # of this round branched to the data and segfaulted), and the linker flag with
 # its two guarded sites.
 printf '%s\n' '[2/7] Source guards: the indirect-call machinery is pinned'
-grep -qF 'bool indirectCallee(const std::string& name) const {' src/aster.cpp \
+grep -qF 'bool indirectCallee(const std::string& name) const {' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: the ptr-variable callee resolver is missing' >&2; exit 1; }
-grep -qF 'if(!indirectCallee(e.name))' src/aster.cpp \
+grep -qF 'if(!indirectCallee(e.name))' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: gen no longer dispatches an indirect call (or lost its resolution)' >&2; exit 1; }
-grep -qF 'int d=emitCallSeq(e,fs,0,0,true);' src/aster.cpp \
+grep -qF 'int d=emitCallSeq(e,fs,0,0,true);' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: gen no longer passes the callee signature to the indirect call sequence' >&2; exit 1; }
-grep -qF 'if(indirect&&e.k!=Expr::FieldCall)emitCalleeAddr(9,e.name);' src/aster.cpp \
+grep -qF 'if(indirect&&e.k!=Expr::FieldCall&&!e.a)emitCalleeAddr(9,e.name);' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: the callee address is no longer materialized into X9' >&2; exit 1; }
-grep -qF 'emit(0xd63f0000u|(9u<<5));' src/aster.cpp \
+grep -qF 'emit(0xd63f0000u|(9u<<5));' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: the BLR X9 emission is missing (or changed register)' >&2; exit 1; }
 # v0.23.37-dev: a typed fn-pointer stages each argument at the width its
 # signature declares; a bare ptr keeps the legacy 64-bit rule. Both paths are
 # pinned — the first is the new behaviour, the second must not move.
-grep -qF 'if(sig&&i<sig->params.size())return sig->params[i];' src/aster.cpp \
+grep -qF 'if(sig&&i<sig->params.size())return sig->params[i];' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: a typed indirect call no longer stages arguments at their signature width' >&2; exit 1; }
-grep -qF 'return indirect?Ty::I64:(i<argT.size()?argT[i]:Ty::I32);' src/aster.cpp \
+grep -qF 'return indirect?Ty::I64:(i<argT.size()?argT[i]:Ty::I32);' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: a bare-ptr indirect call no longer stages every scalar argument at 64-bit width' >&2; exit 1; }
-grep -qF 'emit(loadGlobalT(reg,Ty::Ptr));' src/aster.cpp \
+grep -qF 'emit(loadGlobalT(reg,Ty::Ptr));' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: a global callee no longer loads the pointer it holds' >&2; exit 1; }
-grep -qF 'void emitCalleeAddr(int reg,const std::string& name){' src/aster.cpp \
+grep -qF 'void emitCalleeAddr(int reg,const std::string& name){' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: the callee-address materializer is missing' >&2; exit 1; }
-grep -qF 'if(const Binding* b=find(e.name)){' src/aster.cpp \
+grep -qF 'if(const Binding* b=find(e.name)){' src/sema/sema.h \
     || { echo 'FAIL: sema no longer resolves a ptr-variable callee' >&2; exit 1; }
-grep -qF "cannot call through '" src/aster.cpp \
+grep -qF "cannot call through '" src/sema/sema.h \
     || { echo "FAIL: sema no longer names the offending callee in its diagnostic" >&2; exit 1; }
-grep -qF 'an indirect call cannot take a struct argument' src/aster.cpp \
+grep -qF 'an indirect call cannot take a struct argument' src/sema/sema.h \
     || { echo 'FAIL: sema no longer refuses a struct argument to an indirect call' >&2; exit 1; }
-grep -qF "cannot take the address of extern function '" src/aster.cpp \
+grep -qF "cannot take the address of extern function '" src/sema/sema.h \
     || { echo "FAIL: sema no longer explains why an extern function has no address to take" >&2; exit 1; }
-grep -qF 'uint64_t textVaddr,bool funcAddrDirect=false' src/aster.cpp \
+grep -qF 'uint64_t textVaddr,bool funcAddrDirect=false' src/backend-aarch64/linker.cpp \
     || { echo 'FAIL: resolveRelocations lost its funcAddrDirect parameter' >&2; exit 1; }
-if [ "$(grep -cF 'if(kind==0&&!funcAddrDirect)' src/aster.cpp)" -ne 2 ]; then
+if [ "$(aster_count_cF 'if(kind==0&&!funcAddrDirect)' src/backend-aarch64/linker.cpp)" -ne 2 ]; then
     echo 'FAIL: the two ADRP/ADD sites no longer guard on funcAddrDirect' >&2; exit 1
 fi
 # v0.23.51-dev: the TLS round added resolveRelocations' trailing tlsVaddr
 # parameter (the kRelTlsOff fill needs the PT_TLS base); the call site carries
 # it after the funcAddrDirect flag.
-grep -qF 'resolveRelocations(mergedText,pending,symbolVaddr,symbolKind,textVaddr,/*funcAddrDirect=*/true,tlsVaddr);' src/aster.cpp \
+grep -qF 'resolveRelocations(mergedText,pending,symbolVaddr,symbolKind,textVaddr,/*funcAddrDirect=*/true,tlsVaddr);' src/backend-aarch64/linker.cpp \
     || { echo 'FAIL: the static linker no longer permits a direct function address' >&2; exit 1; }
 # A direct call must keep its relocated BL — the indirect path is an addition,
 # not a replacement.
-grep -qF 'relocations.push_back({uint64_t(at2)*4,e.name,kRelCall26});' src/aster.cpp \
+grep -qF 'relocations.push_back({uint64_t(at2)*4,e.name,kRelCall26});' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: the direct-call BL relocation is missing' >&2; exit 1; }
 echo 'OK: guards hold — sema, gen, staging, BLR, global load and linker flag all pinned'
 

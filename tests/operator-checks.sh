@@ -40,16 +40,16 @@ fi
 printf '%s\n' '[2/8] Source guards: tokens, AST kinds, grammar levels, encodings'
 # A regression that drops any piece of the new operator set must fail here,
 # before a behavioural check has to explain it.
-grep -qF 'Percent, Shl, Shr, BitXor, BitOr, Tilde, Question,' src/aster.cpp \
+grep -qF 'Percent, Shl, Shr, BitXor, BitOr, Tilde, Question,' src/common/ast.h \
     || { echo 'FAIL: % << >> ^ | ~ ? tokens missing from the token kinds' >&2; exit 1; }
-grep -qF 'PlusEq, MinusEq, StarEq, SlashEq, PercentEq, ShlEq, ShrEq, AndEq, OrEq, XorEq,' src/aster.cpp \
+grep -qF 'PlusEq, MinusEq, StarEq, SlashEq, PercentEq, ShlEq, ShrEq, AndEq, OrEq, XorEq,' src/common/ast.h \
     || { echo 'FAIL: compound-assignment tokens missing' >&2; exit 1; }
-grep -qF 'PlusPlus, MinusMinus,' src/aster.cpp \
+grep -qF 'PlusPlus, MinusMinus,' src/common/ast.h \
     || { echo 'FAIL: ++ / -- tokens missing' >&2; exit 1; }
 # The kinds are pinned without the enum's tail: v0.23.35-dev appended
 # `SizeOf, Len` after Cond, and that pair is guarded by its own suite
 # (tests/sizeof-len-checks.sh), so this guard stays a v0.23.17-round check.
-grep -qF 'Mod, Shl, Shr, BitAnd, BitOr, BitXor, BitNot, Cond,' src/aster.cpp \
+grep -qF 'Mod, Shl, Shr, BitAnd, BitOr, BitXor, BitNot, Cond,' src/common/ast.h \
     || { echo 'FAIL: new expression kinds missing from Expr::Kind' >&2; exit 1; }
 # The precedence chain: every level is named, so a level that disappears or is
 # bypassed (e.g. shift() calling sum() instead of the other way round) fails.
@@ -57,32 +57,32 @@ for fn in 'E shift(){' 'E relational(){' 'E equality(){' 'E bitand_(){' 'E bitxo
     grep -qF "$fn" src/aster.cpp \
         || { echo "FAIL: grammar level $fn missing from the parser" >&2; exit 1; }
 done
-grep -qF 'E x=shift();' src/aster.cpp \
+grep -qF 'E x=shift();' src/parser/parser.h \
     || { echo 'FAIL: shift() is not wired into the expression chain' >&2; exit 1; }
 # `<<=` must be one token, not `<<` followed by `=`: the lexer decides by
 # lookahead, and a regression here turns `x <<= 1` into a syntax error at best.
-grep -qF "if(peek()=='='){take();v.push_back({TK::ShlEq,\"<<=\",l,c});}" src/aster.cpp \
+grep -qF "if(peek()=='='){take();v.push_back({TK::ShlEq,\"<<=\",l,c});}" src/lexer/lexer.h \
     || { echo 'FAIL: <<= must be lexed as a single token' >&2; exit 1; }
 # The encodings, each read off gcc output for the equivalent C.
-grep -qF '0x9b008000u:0x1b008000u' src/aster.cpp \
+grep -qF '0x9b008000u:0x1b008000u' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: MSUB (the second half of %) missing or damaged' >&2; exit 1; }
-grep -qF 'if(e.k==Expr::Shr)base|=(tyIsUnsigned(ta)?0x400u:0x800u);' src/aster.cpp \
+grep -qF 'if(e.k==Expr::Shr)base|=(tyIsUnsigned(ta)?0x400u:0x800u);' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: >> must pick LSR for unsigned and ASR for signed' >&2; exit 1; }
-grep -qF '0x8a000000u:0x0a000000u' src/aster.cpp \
+grep -qF '0x8a000000u:0x0a000000u' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: AND encoding missing' >&2; exit 1; }
-grep -qF '0xaa000000u:0x2a000000u' src/aster.cpp \
+grep -qF '0xaa000000u:0x2a000000u' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: ORR encoding missing' >&2; exit 1; }
-grep -qF '0xca000000u:0x4a000000u' src/aster.cpp \
+grep -qF '0xca000000u:0x4a000000u' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: EOR encoding missing' >&2; exit 1; }
-grep -qF '0xaa200000u:0x2a200000u' src/aster.cpp \
+grep -qF '0xaa200000u:0x2a200000u' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: ORN (the ~ encoding) missing' >&2; exit 1; }
-grep -qF 'Stmt incDecStore(const Token& opTok,const Token& idTok)' src/aster.cpp \
+grep -qF 'Stmt incDecStore(const Token& opTok,const Token& idTok)' src/parser/parser.h \
     || { echo 'FAIL: the ++ / -- store is missing' >&2; exit 1; }
-grep -qF 'bool isCompoundAssign(TK t)const' src/aster.cpp \
+grep -qF 'bool isCompoundAssign(TK t)const' src/parser/parser.h \
     || { echo 'FAIL: compound-assignment recognition missing' >&2; exit 1; }
 # Constant folding has to cover the new operators too, or a global initializer
 # that uses one silently becomes a runtime store.
-grep -qF 'case Expr::BitNot: return ~foldConst(*e.a,u64Target);' src/aster.cpp \
+grep -qF 'case Expr::BitNot: return ~foldConst(*e.a,u64Target);' src/parser/parser.h \
     || { echo 'FAIL: ~ is missing from the constant folder' >&2; exit 1; }
 
 printf '%s\n' '[3/8] Rejection matrix: every misuse the new operators allow'

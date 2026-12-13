@@ -51,60 +51,60 @@ ${CXX:-c++} -std=c++17 -O2 -Wall -Wextra -pedantic -Werror src/aster.cpp -o "$OU
 # [2/8] Source guards. Each piece of the machinery is pinned by its exact text.
 printf '%s\n' '[2/8] Source guards: the callback-table machinery is pinned'
 # The field carries the signature.
-grep -qF 'FuncSig funcSig; bool isFunc = false;' src/aster.cpp \
+grep -qF 'FuncSig funcSig; bool isFunc = false;' src/common/ast.h \
     || { echo 'FAIL: a struct field no longer carries a function signature' >&2; exit 1; }
 # The field's capture, where v0.23.37-dev refused.
-grep -qF 'if(pendingFuncType){fieldIsFunc=true;fieldFuncSig=pendingFuncSig;' src/aster.cpp \
+grep -qF 'if(pendingFuncType){fieldIsFunc=true;fieldFuncSig=pendingFuncSig;' src/parser/parser.h \
     || { echo 'FAIL: a struct field no longer captures its function type' >&2; exit 1; }
-grep -qF 's.fields.push_back({fn.s,fty,0,flen,std::move(dims),std::move(fieldFuncSig),fieldIsFunc});' src/aster.cpp \
+grep -qF 's.fields.push_back({fn.s,fty,0,flen,std::move(dims),std::move(fieldFuncSig),fieldIsFunc});' src/parser/parser.h \
     || { echo 'FAIL: the captured signature no longer reaches the layout table' >&2; exit 1; }
-grep -qF '"an array of function pointers is not supported: "+id.s+"."+fn.s' src/aster.cpp \
+grep -qF '"an array of function pointers is not supported: "+id.s+"."+fn.s' src/parser/parser.h \
     || { echo 'FAIL: an array of fn-pointers is no longer refused' >&2; exit 1; }
 # The call through a field is its own expression kind.
 # Pinned without the enum's tail: v0.23.48-dev appended Cast after FieldCall,
 # and every round that adds a kind moves the tail. The kind itself is what this
 # suite owns — sizeof-len-checks.sh documents the same discipline for SizeOf.
-grep -qF 'FieldCall,' src/aster.cpp \
+grep -qF 'FieldCall,' src/common/ast.h \
     || { echo 'FAIL: Expr::FieldCall is missing from the expression kinds' >&2; exit 1; }
-grep -qF '(cur().k==TK::LParen&&(x->k==Expr::Field||x->k==Expr::Call||x->k==Expr::Index||x->k==Expr::Deref||x->k==Expr::FieldCall))' src/aster.cpp \
+grep -qF '(cur().k==TK::LParen&&(x->k==Expr::Field||x->k==Expr::Call||x->k==Expr::Index||x->k==Expr::Deref||x->k==Expr::FieldCall))' src/parser/parser.h \
     || { echo 'FAIL: postfix() no longer lets a `(` follow a field' >&2; exit 1; }
-grep -qF 'E z(new Expr(x->k==Expr::Field?Expr::FieldCall:Expr::Call));' src/aster.cpp \
+grep -qF 'E z(new Expr(x->k==Expr::Field?Expr::FieldCall:Expr::Call));' src/parser/parser.h \
     || { echo 'FAIL: postfix() no longer builds a FieldCall for a field' >&2; exit 1; }
-grep -qF 'cannot call the result of this expression' src/aster.cpp \
+grep -qF 'cannot call the result of this expression' src/sema/sema.h \
     || { echo 'FAIL: calling a call result is no longer diagnosed' >&2; exit 1; }
 # Sema: the resolver, the comparison, and the field-call check.
-grep -qF 'bool funcSigOfExpr(const Expr& e,FuncSig& out){' src/aster.cpp \
+grep -qF 'bool funcSigOfExpr(const Expr& e,FuncSig& out){' src/sema/sema.h \
     || { echo "FAIL: sema's value-signature resolver is missing" >&2; exit 1; }
-grep -qF 'static bool sigEqual(const FuncSig& a,const FuncSig& b){' src/aster.cpp \
+grep -qF 'static bool sigEqual(const FuncSig& a,const FuncSig& b){' src/sema/sema.h \
     || { echo 'FAIL: the signature comparison is missing' >&2; exit 1; }
-grep -qF 'void checkPtrSig(const FuncSig* toSig,const Expr& e,const std::string& what){' src/aster.cpp \
+grep -qF 'void checkPtrSig(const FuncSig* toSig,const Expr& e,const std::string& what){' src/sema/sema.h \
     || { echo 'FAIL: the ptr-signature check is missing' >&2; exit 1; }
-grep -qF 'case Expr::FieldCall: return checkFieldCall(e);' src/aster.cpp \
+grep -qF 'case Expr::FieldCall: return checkFieldCall(e);' src/sema/sema.h \
     || { echo 'FAIL: sema no longer types a call through a field' >&2; exit 1; }
-grep -qF 'cannot call field '"'"'"+field.name+"'"'"': its type is ' src/aster.cpp \
+grep -qF 'cannot call this expression: it does not carry a function signature' src/sema/sema.h \
     || { echo 'FAIL: calling a non-function field is no longer diagnosed' >&2; exit 1; }
-grep -qF 'if(f.isFunc)checkPtrSig(&f.funcSig,*e.args[i],' src/aster.cpp \
+grep -qF 'if(f.isFunc)checkPtrSig(&f.funcSig,*e.args[i],' src/sema/sema.h \
     || { echo 'FAIL: a struct literal no longer checks a fn field by signature' >&2; exit 1; }
 # The parameter side: a fn-pointer argument is checked against the signature
 # the callee asked for.
 grep -qF 'paramFuncSigMap[f.name]=std::move(ps);' src/aster.cpp \
     || { echo 'FAIL: the driver no longer collects parameter signatures' >&2; exit 1; }
-grep -qF 'const FuncSig* wantSig=(i<ps.size()&&ps[i].isFunc)?&ps[i].sig:nullptr;' src/aster.cpp \
+grep -qF 'const FuncSig* wantSig=(i<ps.size()&&ps[i].isFunc)?&ps[i].sig:nullptr;' src/sema/sema.h \
     || { echo 'FAIL: an argument is no longer checked against a parameter signature' >&2; exit 1; }
 # Codegen: the type, the signature lookup, and the emission.
-grep -qF 'case Expr::FieldCall: return fieldCallType(e);' src/aster.cpp \
+grep -qF 'case Expr::FieldCall: return fieldCallType(e);' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: codegen no longer types a call through a field' >&2; exit 1; }
-grep -qF 'const FuncSig* fieldSigOf(const Expr& e) const {' src/aster.cpp \
+grep -qF 'const FuncSig* fieldSigOf(const Expr& e) const {' src/backend-aarch64/codegen.h \
     || { echo "FAIL: codegen's field-signature resolver is missing" >&2; exit 1; }
-grep -qF 'int d=emitCallSeq(e,fs,0,0,true);' src/aster.cpp \
+grep -qF 'int d=emitCallSeq(e,fs,0,0,true);' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: gen no longer hands the field signature to the call sequence' >&2; exit 1; }
 # The callee is read before the arguments take X0-X7: reading a field needs a
 # temporary, and a temporary comes out of that very pool.
-grep -qF 'if(indirect&&e.k==Expr::FieldCall){' src/aster.cpp \
+grep -qF 'if(indirect&&e.k==Expr::FieldCall){' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: the field callee is no longer read before the argument loads' >&2; exit 1; }
-grep -qF 'emit(loadGlobalT(9,Ty::Ptr));           // LDR X9, [X16]' src/aster.cpp \
+grep -qF 'emit(loadGlobalT(9,Ty::Ptr));           // LDR X9, [X16]' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: the field callee is no longer loaded into X9' >&2; exit 1; }
-grep -qF 'if(indirect&&e.k!=Expr::FieldCall&&!e.a)emitCalleeAddr(9,e.name);' src/aster.cpp \
+grep -qF 'if(indirect&&e.k!=Expr::FieldCall&&!e.a)emitCalleeAddr(9,e.name);' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: an ordinary indirect call no longer takes its old path' >&2; exit 1; }
 
 # ---------------------------------------------------------------------------

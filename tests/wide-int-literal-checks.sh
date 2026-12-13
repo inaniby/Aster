@@ -330,7 +330,7 @@ guard 'array init store width by esz'     'const uint32_t strBase=esz==1?0x39000
 # i32 cast needs when it is consumed at 64 bits. The float round added the
 # fourteenth site for a narrow integer result consumed at 64 bits.
 guard 'total SXTW sites'                  '0x93407c00u'                                                14
-if grep -qF 'extendTo64' src/aster.cpp; then
+if grep -qF 'extendTo64' src/backend-aarch64/codegen.h src/sema/sema.h; then
     echo 'FAIL: extendTo64 (the post-hoc widening helper) must stay deleted' >&2; exit 1
 fi
 printf '%s\n' 'PASS: three width rules, fourteen SXTW sites (eleven leaves, two integer-cast sites, one float-cast site), slotElemTypes write and no post-hoc widening'

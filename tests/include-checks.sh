@@ -41,13 +41,13 @@ fail() { echo "FAIL: $1" >&2; exit 1; }
 # ---------------------------------------------------------------------------
 # 1. Source guards: the syntax and the three rules it rests on
 # ---------------------------------------------------------------------------
-grep -q 'Include, *// v0.23.13-dev' src/aster.cpp \
+grep -q 'Include, *// v0.23.13-dev' src/common/ast.h \
     || fail 'the `include` keyword is gone from the token set'
-grep -qF 'if(eat(TK::Include)){includeDirective();continue;}' src/aster.cpp \
+grep -qF 'if(eat(TK::Include)){includeDirective();continue;}' src/parser/parser.h \
     || fail '`include` is no longer handled at the top level'
-grep -qF 'f.external=true;f.fromInclude=true;f.body.clear();' src/aster.cpp \
+grep -qF 'f.external=true;f.fromInclude=true;f.body.clear();' src/parser/parser.h \
     || fail 'an included function is no longer reduced to a declaration'
-grep -qF 'if(g.fromEmbed)continue;' src/aster.cpp \
+grep -qF 'if(g.fromEmbed)continue;' src/parser/parser.h \
     || fail 'an included file no longer keeps its @embed bytes to itself'
 echo 'OK: source guards'
 

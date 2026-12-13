@@ -23,52 +23,52 @@ printf '%s\n' '[2/8] Source guard: bool type, logical operators, else-if sugar'
 # A regression that drops the bool keyword, the And/Or/Not expression kinds,
 # the short-circuit code shape, the CSET encoding, or the else-if desugaring
 # must fail here first, before any behavioral check runs.
-grep -qF 'else if(x=="bool")k=TK::Bool;' src/aster.cpp \
+grep -qF 'else if(x=="bool")k=TK::Bool;' src/lexer/lexer.h \
     || { echo 'FAIL: bool keyword missing from the lexer' >&2; exit 1; }
-grep -qF 'Lt, Le, Gt, Ge, Plus, Minus, Star, Slash, LBracket, RBracket, At, And, Or, Not,' src/aster.cpp \
+grep -qF 'Lt, Le, Gt, Ge, Plus, Minus, Star, Slash, LBracket, RBracket, At, And, Or, Not,' src/common/ast.h \
     || { echo 'FAIL: And/Or/Not tokens missing from the token kinds' >&2; exit 1; }
-grep -qF 'Eq, Ne, Lt, Le, Gt, Ge, And, Or, Not,' src/aster.cpp \
+grep -qF 'Eq, Ne, Lt, Le, Gt, Ge, And, Or, Not,' src/common/ast.h \
     || { echo 'FAIL: And/Or/Not missing from the expression kinds' >&2; exit 1; }
-grep -qF 'bool isBool=false;' src/aster.cpp \
+grep -qF 'bool isBool=false;' src/common/ast.h \
     || { echo 'FAIL: bool flag missing from Stmt/Global' >&2; exit 1; }
-grep -qF 'std::vector<bool> paramBool;' src/aster.cpp \
+grep -qF 'std::vector<bool> paramBool;' src/common/ast.h \
     || { echo 'FAIL: bool parameter slots missing from Function' >&2; exit 1; }
-grep -qF 'bool returnBool=false;' src/aster.cpp \
+grep -qF 'bool returnBool=false;' src/common/ast.h \
     || { echo 'FAIL: bool return slot missing from Function' >&2; exit 1; }
-grep -qF 'E logical(){' src/aster.cpp \
+grep -qF 'E logical(){' src/parser/parser.h \
     || { echo 'FAIL: logical-operator grammar level missing from the parser' >&2; exit 1; }
-grep -qF 'bool exprIsBool(const Expr& e) const {' src/aster.cpp \
+grep -qF 'bool exprIsBool(const Expr& e) const {' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: bool expression classification missing' >&2; exit 1; }
-grep -qF 'int genBool(const Expr& e){' src/aster.cpp \
+grep -qF 'int genBool(const Expr& e){' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: bool materialization missing from codegen' >&2; exit 1; }
-grep -qF 'emit(movInt(t,isAnd?0:1));' src/aster.cpp \
+grep -qF 'emit(movInt(t,isAnd?0:1));' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: short-circuit prologue missing (&& / || must preload the deciding value)' >&2; exit 1; }
-grep -qF 'patchCond(jump,isAnd?0:1,code.size());' src/aster.cpp \
+grep -qF 'patchCond(jump,isAnd?0:1,code.size());' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: short-circuit skip branch missing' >&2; exit 1; }
 # 0x1a9f07e0 is CSINC with Rn = Rm = WZR (31) and op2 = 01 — i.e. CSET. The low
 # three bits (0xe0) are part of Rn/Rm; dropping them silently turns the encode
 # into `csinc wD, w24, wzr`, which materializes whatever w24 happens to hold.
-grep -qF 'static uint32_t csetBool(int reg,int cond){return 0x1a9f07e0u|(uint32_t(cond^1)<<12)|uint32_t(reg);}' src/aster.cpp \
+grep -qF 'static uint32_t csetBool(int reg,int cond){return 0x1a9f07e0u|(uint32_t(cond^1)<<12)|uint32_t(reg);}' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: CSET encoding missing or damaged (Rn/Rm = WZR must stay in the base word)' >&2; exit 1; }
 # CMP Wn, #0 is SUBS with Rd = WZR.  Leaving Rd at 0 encodes `subs w0, Wn, #0`,
 # which overwrites w0 — a live expression temporary — with Wn's value.
-grep -qF 'static uint32_t cmpZero(int reg){return 0x71000000u|(uint32_t(reg)<<5)|31u;}' src/aster.cpp \
+grep -qF 'static uint32_t cmpZero(int reg){return 0x71000000u|(uint32_t(reg)<<5)|31u;}' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: cmpZero must discard its result (Rd = WZR), not write w0' >&2; exit 1; }
 # Comparisons must keep the original CMP + conditional-branch shape so that
 # every pre-existing if/while/for compiles byte-identically.
-grep -qF 'int emitCondition(const Expr& c,size_t& at){' src/aster.cpp \
+grep -qF 'int emitCondition(const Expr& c,size_t& at){' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: emitCondition fast path missing' >&2; exit 1; }
-grep -qF 'return comparisonCond(c.k,opIsUnsigned(ta,tb))^1;' src/aster.cpp \
+grep -qF 'return comparisonCond(c.k,opIsUnsigned(ta,tb))^1;' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: emitCondition must keep the CMP + conditional-branch shape for comparisons' >&2; exit 1; }
 # v0.23.25-dev: the condition refusal message grew a third kind ("or an
 # integer") when integer truthiness arrived; the ptr/struct refusal it covers
 # is asserted in the rejection matrix below and in condition-checks.sh.
-grep -qF 'condition must be a comparison, a bool expression, or an integer' src/aster.cpp \
+grep -qF 'condition must be a comparison, a bool expression, or an integer' src/backend-aarch64/codegen.h src/sema/sema.h \
     || { echo 'FAIL: the shared condition refusal message is missing' >&2; exit 1; }
 # else-if: the mandatory else is followed by another if statement (not a block).
-grep -qF 'Stmt ifStatement(){' src/aster.cpp \
+grep -qF 'Stmt ifStatement(){' src/parser/parser.h \
     || { echo 'FAIL: ifStatement() helper missing' >&2; exit 1; }
-grep -qF 'if(eat(TK::If)){std::vector<Stmt> eb;eb.push_back(ifStatement());s.elseBody=std::move(eb);}' src/aster.cpp \
+grep -qF 'if(eat(TK::If)){std::vector<Stmt> eb;eb.push_back(ifStatement());s.elseBody=std::move(eb);}' src/parser/parser.h \
     || { echo 'FAIL: else-if desugaring missing' >&2; exit 1; }
 printf '%s\n' 'PASS: bool type, And/Or/Not, short-circuiting, CSET encoding and else-if sugar present'
 

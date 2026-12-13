@@ -7,6 +7,7 @@
 # scope model matches codegen's (no false rejections).
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 OUT=${OUT:-tmp-sema-checks}
 mkdir -p "$OUT"; trap 'rm -rf "$OUT"' EXIT HUP INT TERM
 
@@ -21,9 +22,8 @@ printf '%s\n' '[2/6] Source guard: a semantic pass exists and runs before codege
 # not move this guard — the lattice itself is what this suite owns (the same
 # discipline pins FieldCall in callback-table-checks.sh and SizeOf/Len in
 # sizeof-len-checks.sh).
-grep -qF 'enum Kind { I8, I16, I32,' src/aster.cpp \
-    && grep -qF 'Void,' src/aster.cpp \
-    || { echo 'FAIL: semantic type lattice missing' >&2; exit 1; }
+grep -qF 'enum Kind { I8, I16, I32,' src/common/ast.h \
+    && grep -qF 'Void,' src/common/ast.h      || { echo 'FAIL: semantic type lattice missing' >&2; exit 1; }
 # v0.23.28-dev: a binding also carries the array's element type, which is what
 # lets `a[i]` answer its own type instead of a hardcoded i32. v0.23.31-dev: and
 # the whole dimension list (`T[N][M]`), of which `len` is the outer length —
@@ -32,11 +32,11 @@ grep -qF 'enum Kind { I8, I16, I32,' src/aster.cpp \
 # v0.23.37-dev: the struct gained a function signature beside these fields
 # (FuncSig funcSig; bool isFunc) and became multi-line — the head line is
 # pinned here, the new fields by function-type-checks.sh's own guard.
-grep -qF 'struct Binding { Ty ty=Ty::I32; uint32_t len=0; Ty elem=Ty::I32; std::vector<uint32_t> dims;' src/aster.cpp \
+grep -qF 'struct Binding { Ty ty=Ty::I32; uint32_t len=0; Ty elem=Ty::I32; std::vector<uint32_t> dims;' src/sema/sema.h \
     || { echo 'FAIL: semantic scope binding missing (local i32[N] must carry its length, element type and dimension list)' >&2; exit 1; }
-grep -qF 'void check(const Function& f){' src/aster.cpp \
+grep -qF 'void check(const Function& f){' src/sema/sema.h \
     || { echo 'FAIL: per-function semantic entry point missing' >&2; exit 1; }
-grep -qF 'void checkCondition(const Expr& e){' src/aster.cpp \
+grep -qF 'void checkCondition(const Expr& e){' src/sema/sema.h \
     || { echo 'FAIL: semantic condition rule missing' >&2; exit 1; }
 grep -qF 'Sema sema{arities,globalNames,externFunctions,arrayGlobals,boolGlobals,constGlobals,pointerReturnFunctions,boolReturnFunctions,' src/aster.cpp \
     || { echo 'FAIL: semantic pass not constructed in compileProgram' >&2; exit 1; }
@@ -46,9 +46,9 @@ grep -qF 'sema.check(init);' src/aster.cpp \
     || { echo 'FAIL: the synthetic run-time initializer is not type-checked' >&2; exit 1; }
 # The pass and codegen must share ONE definition of constant folding and of
 # "is this a comparison", or the two passes can disagree about a program.
-test "$(grep -cF 'static bool constantInteger(const Expr& e,int64_t& out){' src/aster.cpp)" -eq 1 \
+test "$(aster_count_cF 'bool constantInteger(const Expr& e,int64_t& out){' src/common/ast.cpp)" -eq 1 \
     || { echo 'FAIL: constantInteger must exist exactly once (shared by the semantic pass and codegen)' >&2; exit 1; }
-test "$(grep -cF 'static bool isComparison(Expr::Kind k){' src/aster.cpp)" -eq 1 \
+test "$(aster_count_cF 'bool isComparison(Expr::Kind k){' src/sema/sema.cpp)" -eq 1 \
     || { echo 'FAIL: isComparison must exist exactly once (shared by the semantic pass and codegen)' >&2; exit 1; }
 printf '%s\n' 'PASS: semantic pass present, wired ahead of both codegen call sites, sharing one constant folder'
 

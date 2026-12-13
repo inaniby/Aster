@@ -9,6 +9,7 @@
 # targets, empty clauses, and for over a local array).
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 OUT=${OUT:-tmp-for-loop-checks}
 mkdir -p "$OUT"; trap 'rm -rf "$OUT"' EXIT HUP INT TERM
 
@@ -18,32 +19,32 @@ ${CXX:-c++} -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror src/aster.cpp -o "$O
 printf '%s\n' '[2/7] Source guard: for is a first-class statement with a deferred continue target'
 # A regression that drops the for statement kind, the clause grammar, the
 # step placement, or the continue-to-step patching must fail here first.
-grep -qF 'else if(x=="for")k=TK::For;' src/aster.cpp \
+grep -qF 'else if(x=="for")k=TK::For;' src/lexer/lexer.h \
     || { echo 'FAIL: for keyword missing from the lexer' >&2; exit 1; }
-grep -qF 'For, Break, Continue' src/aster.cpp \
+grep -qF 'For, Break, Continue' src/common/ast.h \
     || { echo 'FAIL: Stmt::For missing from the statement kinds' >&2; exit 1; }
-grep -qF 'std::vector<Stmt> forInit, forStep;' src/aster.cpp \
+grep -qF 'std::vector<Stmt> forInit, forStep;' src/common/ast.h \
     || { echo 'FAIL: for initializer/step slots missing from Stmt' >&2; exit 1; }
-grep -qF "expected '(' after for" src/aster.cpp \
+grep -qF "expected '(' after for" src/parser/parser.h \
     || { echo 'FAIL: for header grammar diagnostics missing' >&2; exit 1; }
-grep -qF 'for condition cannot be empty' src/aster.cpp \
+grep -qF 'for condition cannot be empty' src/parser/parser.h \
     || { echo 'FAIL: empty-condition rejection missing' >&2; exit 1; }
-grep -qF 'for step cannot declare a variable' src/aster.cpp \
+grep -qF 'for step cannot declare a variable' src/parser/parser.h \
     || { echo 'FAIL: let-in-step rejection missing' >&2; exit 1; }
 # v0.22.51-dev: for/if/while conditions share emitCondition, whose fallback
 # message is the shared one. v0.23.25-dev grew it a third kind: an integer
 # condition is legal now (zero is false), so the refusal covers ptr/struct.
-grep -qF 'condition must be a comparison, a bool expression, or an integer' src/aster.cpp \
+grep -qF 'condition must be a comparison, a bool expression, or an integer' src/backend-aarch64/codegen.h src/sema/sema.h \
     || { echo 'FAIL: for condition type check missing' >&2; exit 1; }
-grep -qF 'for(size_t at:loops.back().continues)patchBranch(at,stepAt);' src/aster.cpp \
+grep -qF 'for(size_t at:loops.back().continues)patchBranch(at,stepAt);' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: continue-to-step patching missing from Stmt::For' >&2; exit 1; }
 # v0.23.49-dev: the while/for continue push now indexes the loop by label
 # (loopIndexFor) so a labeled break/continue can reach an enclosing loop; for an
 # unlabeled loop loopIndexFor returns loops.size()-1 == loops.back(), so the
 # deferred continue target still lands on the while condition.
-grep -qF 'loops[loopIndexFor(s)].continues.push_back(code.size());' src/aster.cpp \
+grep -qF 'loops[loopIndexFor(s)].continues.push_back(code.size());' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: deferred continue sites missing (while must keep branching to its condition)' >&2; exit 1; }
-grep -qF 'for(size_t at:loops.back().continues)patchBranch(at,loopStart);' src/aster.cpp \
+grep -qF 'for(size_t at:loops.back().continues)patchBranch(at,loopStart);' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: while continue target must stay the loop condition' >&2; exit 1; }
 # The step-7 self-check indexes a local array from inside a for loop, so the
 # frame base encoding is part of this suite's contract too (sh bit must be 0).
@@ -51,7 +52,7 @@ grep -qF 'for(size_t at:loops.back().continues)patchBranch(at,loopStart);' src/a
 # array's element address is computed, shared by a read, a store and &a[i]
 # (v0.23.28-dev), and the fifth is emitIndexAddr's — a subscript chain's own
 # local base, added by the multi-dimensional round.
-test "$(grep -cF '0x91000000u|(uint32_t(slot*8)<<10)' src/aster.cpp)" -eq 5 \
+test "$(aster_count_cF 'emitAddOff(kGlobalBase,31,arrayBaseOff(slot))' src/backend-aarch64/codegen.h)" -eq 5 \
     || { echo 'FAIL: local-array frame base must use the sh=0 ADD encoding (0x91000000)' >&2; exit 1; }
 printf '%s\n' 'PASS: for statement kind, clause grammar, step placement and both continue targets present'
 

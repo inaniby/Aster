@@ -11,13 +11,13 @@ printf '%s\n' '[2/6] Source guard: constant folder and bounds check are wired in
 # (checkArrayBounds) invoked from BOTH the read path (Expr::Index) and the
 # write path (Stmt::IndexAssign). A regression that drops either call site, or
 # the folder itself, must fail here before any behavioral test runs.
-grep -qF 'static bool constantInteger' src/aster.cpp \
-    || { echo 'FAIL: constant folder (constantInteger) missing from src/aster.cpp' >&2; exit 1; }
-grep -qF 'void checkArrayBounds' src/aster.cpp \
+grep -qF 'bool constantInteger(const Expr& e,int64_t& out){' src/common/ast.cpp \
+    || { echo 'FAIL: constant folder (constantInteger) missing from src/common/ast.cpp' >&2; exit 1; }
+grep -qF 'void checkArrayBounds' src/backend-aarch64/codegen.h src/sema/sema.h \
     || { echo 'FAIL: checkArrayBounds missing from src/aster.cpp' >&2; exit 1; }
-grep -qF 'checkArrayBounds(e.name,*e.a)' src/aster.cpp \
+grep -qF 'checkArrayBounds(e.name,*e.a)' src/sema/sema.h \
     || { echo 'FAIL: bounds check not invoked on the array READ path (Expr::Index)' >&2; exit 1; }
-grep -qF 'checkArrayBounds(s.name,*s.idx)' src/aster.cpp \
+grep -qF 'checkArrayBounds(s.name,*s.idx)' src/sema/sema.h \
     || { echo 'FAIL: bounds check not invoked on the array WRITE path (Stmt::IndexAssign)' >&2; exit 1; }
 printf '%s\n' 'PASS: both index paths route through the constant-folding bounds check'
 

@@ -62,27 +62,27 @@ printf '%s\n' '[2/9] Source guards: the widened cast'
 grep -qF '#define ASTER_VERSION_STRING "0.24.0-dev"' src/common/common.h \
     || { echo "FAIL: the version constant is not 0.23.77-dev" >&2; exit 1; }
 # the parser now admits bool and ptr (and ptr<S>) as cast targets
-grep -qF 'case TK::Bool: t=Ty::Bool; break;' src/aster.cpp \
+grep -qF 'case TK::Bool: t=Ty::Bool; break;' src/parser/parser.h \
     || { echo "FAIL: primary() no longer accepts a bool cast target" >&2; exit 1; }
-grep -qF 'case TK::Ptr: {' src/aster.cpp \
+grep -qF 'case TK::Ptr: {' src/parser/parser.h \
     || { echo "FAIL: primary() no longer accepts a ptr cast target" >&2; exit 1; }
 # the backend normalizes integer -> bool to 0/1
-grep -qF 'if(e.ty==Ty::Bool){' src/aster.cpp \
+grep -qF 'if(e.ty==Ty::Bool){' src/backend-aarch64/codegen.h \
     || { echo "FAIL: gen() no longer normalizes integer -> bool to 0/1" >&2; exit 1; }
-grep -qF 'emit(csetBool(a,1));   // CSET Wa, ne  -> 1 when a != 0' src/aster.cpp \
+grep -qF 'emit(csetBool(a,1));   // CSET Wa, ne  -> 1 when a != 0' src/backend-aarch64/codegen.h \
     || { echo "FAIL: gen() no longer emits the integer -> bool CSET" >&2; exit 1; }
 # the constant folder agrees (integer -> bool folds to 0/1)
-grep -qF 'case Ty::Bool: return v!=0?1:0;' src/aster.cpp \
+grep -qF 'case Ty::Bool: return v!=0?1:0;' src/common/ast.h \
     || { echo "FAIL: castConstValue no longer folds integer -> bool to 0/1" >&2; exit 1; }
 # Sema admits the new combinations and refuses the rest with one message
-grep -qF 'toPtr&&!fromBool' src/aster.cpp \
+grep -qF 'toPtr&&!fromBool' src/sema/sema.h \
     || { echo "FAIL: typeOf no longer admits integer/ptr -> ptr" >&2; exit 1; }
-grep -qF 'toBool&&fromInt' src/aster.cpp \
+grep -qF 'toBool&&fromInt' src/sema/sema.h \
     || { echo "FAIL: typeOf no longer admits integer -> bool" >&2; exit 1; }
-grep -qF 'a cast must be between integers, between a bool and an integer' src/aster.cpp \
+grep -qF 'a cast must be between integers, between a bool and an integer' src/sema/sema.h \
     || { echo "FAIL: typeOf no longer refuses the illegal cast combinations" >&2; exit 1; }
 # genBool routes a cast to bool through gen(Cast), so `(bool)x` is a bool expr
-grep -qF 'if(e.k==Expr::Cast) return gen(e,Ty::Bool);' src/aster.cpp \
+grep -qF 'if(e.k==Expr::Cast) return gen(e,Ty::Bool);' src/backend-aarch64/codegen.h \
     || { echo "FAIL: genBool no longer handles a cast to bool" >&2; exit 1; }
 printf '%s\n' 'PASS: the widened cast is pinned in the source'
 

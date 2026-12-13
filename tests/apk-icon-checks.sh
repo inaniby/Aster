@@ -67,11 +67,11 @@ print('test PNG written:', len(png), 'bytes')
 PY
 
 echo "[2/6] source guards: icon plumbing"
-grep -qF 'std::string icon;' src/aster.cpp || { echo 'FAIL: ProjectSpec.icon missing'; exit 1; }
-grep -qF 'else if(k=="icon")' src/aster.cpp || { echo 'FAIL: parseProjectFile icon key missing'; exit 1; }
-grep -qF 'const std::vector<uint8_t>& iconBytes = {}' src/aster.cpp || { echo 'FAIL: buildApk iconBytes parameter missing'; exit 1; }
-grep -qF 'static std::pair<int,int> validate(const std::vector<uint8_t>& png, const std::string& what)' src/aster.cpp || { echo 'FAIL: PNG::validate missing'; exit 1; }
-grep -qF 'static std::vector<uint8_t> loadIconBytes(' src/aster.cpp || { echo 'FAIL: loadIconBytes missing'; exit 1; }
+grep -qF 'std::string icon;' src/packaging/packaging.h || { echo 'FAIL: ProjectSpec.icon missing'; exit 1; }
+grep -qF 'else if(k=="icon")' src/packaging/packaging.cpp || { echo 'FAIL: parseProjectFile icon key missing'; exit 1; }
+grep -qF 'const std::vector<uint8_t>& iconBytes = {}' src/packaging/packaging.h || { echo 'FAIL: buildApk iconBytes parameter missing'; exit 1; }
+grep -qF 'static std::pair<int,int> validate(const std::vector<uint8_t>& png, const std::string& what)' src/packaging/packaging.cpp || { echo 'FAIL: PNG::validate missing'; exit 1; }
+grep -qF 'std::vector<uint8_t> loadIconBytes(const std::string& path, const std::string& what) {' src/packaging/packaging.cpp || { echo 'FAIL: loadIconBytes missing'; exit 1; }
 echo "PASS: icon plumbing present in source"
 
 echo "[3/6] build-apk --icon: configured PNG packaged byte-identical, verify-apk passes"
@@ -213,7 +213,7 @@ echo "PASS: truncated icon fails with a clear error, no APK written"
 cd "$ROOT"
 
 echo "[6/6] the packaged icon is the one buildApk was given"
-grep -qF 'std::vector<uint8_t> icon = iconBytes.empty() ? PNG::build(192, 192) : iconBytes;' src/aster.cpp || {
+grep -qF 'std::vector<uint8_t> icon = iconBytes.empty() ? PNG::build(192, 192) : iconBytes;' src/packaging/packaging.cpp || {
     echo 'FAIL: buildApk does not use the supplied icon bytes'; exit 1; }
 echo "PASS: buildApk uses the supplied icon bytes, built-in otherwise"
 

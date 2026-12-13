@@ -18,15 +18,15 @@ printf '%s\n' '[2/6] Source guard: ptr - ptr byte gap divided by the element str
 # the element stride: an arithmetic shift for a power-of-two stride and a signed
 # divide for a struct stride that is not. The element type is resolved by the
 # shared ptrStrideType helper (the same one emitElemAddr uses for p[i]).
-grep -qF 'ptrStrideType' src/aster.cpp \
+grep -qF 'ptrStrideType' src/common/ast.h \
     || { echo 'FAIL: ptrStrideType helper missing' >&2; exit 1; }
-grep -qF 'const Ty elem=ptrStrideType(exprType(*e.a));' src/aster.cpp \
+grep -qF 'const Ty elem=ptrStrideType(exprType(*e.a));' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: pointer-difference codegen does not resolve the element stride' >&2; exit 1; }
-grep -qF '0x93400000u|(uint32_t(sh)<<16)|0xfc00u' src/aster.cpp \
+grep -qF '0x93400000u|(uint32_t(sh)<<16)|0xfc00u' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: power-of-two stride does not fold into ASR X, #sh' >&2; exit 1; }
-grep -qF '0x9ac00c00u' src/aster.cpp \
+grep -qF '0x9ac00c00u' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: struct (non-power-of-two) stride does not use signed SDIV' >&2; exit 1; }
-grep -qF 'pointer difference requires two pointers to the same element type' src/aster.cpp \
+grep -qF 'pointer difference requires two pointers to the same element type' src/backend-aarch64/codegen.h src/sema/sema.h \
     || { echo 'FAIL: element-type mismatch diagnostic for pointer difference missing' >&2; exit 1; }
 printf '%s\n' 'PASS: pointer difference takes the byte gap and divides by the element stride'
 

@@ -35,33 +35,31 @@ printf '%s\n' '[2/8] Source guard: the type lattice, the layout pass and the ABI
 # v0.23.77-dev: the second half used to pin the enum's closing brace (`Void };`),
 # which the float round invalidated by appending F32/F64 after Void. Pin the
 # members instead - the same stale-guard trap the union suite hit.
-grep -qF 'enum Kind { I8, I16, I32,' src/aster.cpp \
-    && grep -qF ', Struct,' src/aster.cpp \
-    && grep -qF 'Void,' src/aster.cpp \
-    || { echo 'FAIL: Ty::Kind no longer carries Struct' >&2; exit 1; }
+grep -qF 'enum Kind { I8, I16, I32,' src/common/ast.h \
+    && grep -qF ', Struct,' src/common/ast.h      && grep -qF 'Void,' src/common/ast.h      || { echo 'FAIL: Ty::Kind no longer carries Struct' >&2; exit 1; }
 # v0.23.65-dev: layoutStruct carries the declaration token so that a size-limit
 # failure can name the field that crossed it (and reports at its declaration).
-grep -qF 'static void layoutStruct(StructDef& s,const Token& id) {' src/aster.cpp \
+grep -qF 'void layoutStruct(StructDef& s,const Token& id) {' src/common/ast.cpp \
     || { echo 'FAIL: layoutStruct missing' >&2; exit 1; }
-grep -qF 'static uint32_t aapcs64Slots(Ty t){ return (tyIsStruct(t)&&tySize(t)>8u)?2u:1u; }' src/aster.cpp \
+grep -qF 'static uint32_t aapcs64Slots(Ty t){ return (tyIsStruct(t)&&tySize(t)>8u)?2u:1u; }' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: AAPCS64 register classification missing' >&2; exit 1; }
-grep -qF 'static bool structInMemory(Ty t){ return tyIsStruct(t)&&tySize(t)>16u; }' src/aster.cpp \
+grep -qF 'static bool structInMemory(Ty t){ return tyIsStruct(t)&&tySize(t)>16u; }' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: the >16-byte "copy to memory" classification is missing' >&2; exit 1; }
-grep -qF 'static ArgLayout layoutArgs(const std::vector<Ty>& ts,size_t n){' src/aster.cpp \
+grep -qF 'static ArgLayout layoutArgs(const std::vector<Ty>& ts,size_t n){' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: one shared argument layout is missing (caller and callee must agree)' >&2; exit 1; }
 # Stack arguments start at SP+0 as the callee sees it; the copies and the sret
 # buffer have no fixed home, so they must sit above them.
-grep -qF 'const uint32_t stackBase=0,copyBase=stackBytes,sretBase=stackBytes+copyArea;' src/aster.cpp \
+grep -qF 'const uint32_t stackBase=0,copyBase=stackBytes,sretBase=stackBytes+copyArea;' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: outgoing area no longer puts stack arguments at SP+0' >&2; exit 1; }
-grep -qF 'void emitStructAddr(const Expr& e){' src/aster.cpp \
+grep -qF 'void emitStructAddr(const Expr& e){' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: emitStructAddr missing' >&2; exit 1; }
-grep -qF 'void emitStructCopy(int dst,int src,uint32_t size){' src/aster.cpp \
+grep -qF 'void emitStructCopy(int dst,int src,uint32_t size){' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: emitStructCopy missing' >&2; exit 1; }
-grep -qF 'void emitStructStore(const Expr& e){' src/aster.cpp \
+grep -qF 'void emitStructStore(const Expr& e){' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: emitStructStore missing' >&2; exit 1; }
-grep -qF 'void structDeclaration(){' src/aster.cpp \
+grep -qF 'void structDeclaration(){' src/parser/parser.h \
     || { echo 'FAIL: struct declaration parsing missing' >&2; exit 1; }
-grep -qF 'std::vector<uint8_t> structConstantImage(Ty ty,const Expr& init,const std::string& name){' src/aster.cpp \
+grep -qF 'std::vector<uint8_t> structConstantImage(Ty ty,const Expr& init,const std::string& name,' src/parser/parser.h \
     || { echo 'FAIL: constant aggregate folding for globals missing' >&2; exit 1; }
 # The hidden result pointer: saved on entry (X8 is caller-saved scratch) and
 # returned in X0 so a nesting sret call cannot lose it.
@@ -69,9 +67,9 @@ grep -qF 'std::vector<uint8_t> structConstantImage(Ty ty,const Expr& init,const 
 # also carries the scratch buffer, so the pinned line grew a
 # `usesStructScratch=true;` between the condition and the store. Pin the store
 # itself, which is the part this suite owns.
-grep -qF 'storeStackOff(8,kSretSlot,Ty::I64);}' src/aster.cpp \
+grep -qF 'storeStackOff(8,kSretSlot,Ty::I64);}' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: the sret pointer is not saved in the prologue' >&2; exit 1; }
-grep -qF 'loadStackOff(0,kSretSlot,Ty::I64);       // a nested call may have taken X8' src/aster.cpp \
+grep -qF 'loadStackOff(0,kSretSlot,Ty::I64);       // a nested call may have taken X8' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: the sret pointer is not reloaded for the return value' >&2; exit 1; }
 printf '%s\n' 'PASS: Ty lattice, layout pass, AAPCS64 classification, shared ArgLayout and sret plumbing present'
 

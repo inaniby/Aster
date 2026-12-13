@@ -63,36 +63,36 @@ printf '%s\n' '[2/9] Source guards: enum'
 grep -qF '#define ASTER_VERSION_STRING "0.24.0-dev"' src/common/common.h \
     || { echo "FAIL: the version constant is not 0.23.77-dev" >&2; exit 1; }
 # the lexer recognises `enum` as a reserved word
-grep -qF 'else if(x=="enum")k=TK::Enum;' src/aster.cpp \
+grep -qF 'else if(x=="enum")k=TK::Enum;' src/lexer/lexer.h \
     || { echo "FAIL: the lexer no longer recognises enum" >&2; exit 1; }
 # the type system carries a distinct enum kind
 # v0.23.77-dev: the enum's tail moved when the float round appended F32/F64
 # after Void, so this pins the members (the same stale-guard trap the struct and
 # union suites hit) instead of one exact spelling.
-grep -qF 'enum Kind { I8, I16, I32, U32, U8, U16, I64, U64, Ptr, Bool, Enum, Struct, Char, Void,' src/aster.cpp \
+grep -qF 'enum Kind { I8, I16, I32, U32, U8, U16, I64, U64, Ptr, Bool, Enum, Struct, Char, Void,' src/common/ast.h \
     || { echo "FAIL: Ty::Kind no longer lists Enum" >&2; exit 1; }
 # the declaration parser builds the enum tables
-grep -qF 'void enumDeclaration(){' src/aster.cpp \
+grep -qF 'void enumDeclaration(){' src/parser/parser.h \
     || { echo "FAIL: enumDeclaration is gone" >&2; exit 1; }
 # an enumerator folds to its integer at parse time
-grep -qF 'if(g_enumConsts.count(tok.s)){' src/aster.cpp \
+grep -qF 'if(g_enumConsts.count(tok.s)){' src/parser/parser.h \
     || { echo "FAIL: primary() no longer folds an enumerator to a Num" >&2; exit 1; }
 # the nominal isolation lives in tyAssignable
-grep -qF 'if(to.k==Ty::Enum||from.k==Ty::Enum){' src/aster.cpp \
+grep -qF 'if(to.k==Ty::Enum||from.k==Ty::Enum){' src/sema/sema.cpp \
     || { echo "FAIL: tyAssignable no longer branches on enum" >&2; exit 1; }
-grep -qF 'if(to.k==Ty::Enum&&from.k==Ty::Enum)return to.sid==from.sid;' src/aster.cpp \
+grep -qF 'if(to.k==Ty::Enum&&from.k==Ty::Enum)return to.sid==from.sid;' src/sema/sema.cpp \
     || { echo "FAIL: tyAssignable no longer isolates distinct enums by sid" >&2; exit 1; }
 # an enum prints by its declared name, like a struct
-grep -qF 'case Ty::Enum: break;' src/aster.cpp \
+grep -qF 'case Ty::Enum: break;' src/common/ast.h \
     || { echo "FAIL: tyName no longer handles Enum" >&2; exit 1; }
 # DWARF records the enum by name as a four-byte signed base type
-grep -qF 'case Ty::Enum: nm=enumNameOf(t.sid);size=4;enc=0x05;break;' src/aster.cpp \
+grep -qF 'case Ty::Enum: nm=enumNameOf(t.sid);size=4;enc=0x05;break;' src/backend-aarch64/linker.cpp \
     || { echo "FAIL: typeRef no longer emits an enum base type" >&2; exit 1; }
 # tyIsInteger now admits enum (so codegen treats it as i32)
-grep -qF '|| t.k == Ty::Enum' src/aster.cpp \
+grep -qF '|| t.k == Ty::Enum' src/common/ast.h \
     || { echo "FAIL: tyIsInteger no longer admits Enum" >&2; exit 1; }
 # out-of-range enumerator initialisers are refused
-grep -qF 'enumerator value out of i32 range:' src/aster.cpp \
+grep -qF 'enumerator value out of i32 range:' src/parser/parser.h \
     || { echo "FAIL: an out-of-i32-range enumerator is no longer refused" >&2; exit 1; }
 printf '%s\n' 'PASS: enum is pinned in the source'
 

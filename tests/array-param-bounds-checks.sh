@@ -44,26 +44,26 @@ fi
 printf '%s\n' '[2/9] Source guards: the parameter length map, its init, and the read-side check'
 # A regression that drops the design must fail here, before a behavioural check
 # has to explain it.
-grep -qF 'std::map<int,uint32_t> paramArrayLength;' src/aster.cpp \
+grep -qF 'std::map<int,uint32_t> paramArrayLength;' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: paramArrayLength member missing from Codegen' >&2; exit 1; }
 # The init fill inside the `if(tyIsPtrToElem(pt))` block: both the dimension
 # list (multi-dimensional chain) and the element count (single-dimensional read
 # and write) must be populated from the parameter's recorded dims.
-grep -qF 'slotDims[slot]=f.paramDims[i];' src/aster.cpp \
+grep -qF 'slotDims[slot]=f.paramDims[i];' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: parameter dimensions are not carried into slotDims' >&2; exit 1; }
-grep -qF 'paramArrayLength[slot]=(uint32_t)dimsProduct(f.paramDims[i]);' src/aster.cpp \
+grep -qF 'paramArrayLength[slot]=(uint32_t)dimsProduct(f.paramDims[i]);' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: parameter element count is not carried into paramArrayLength' >&2; exit 1; }
 # The read-side check sits in emitElemAddr's pointer branch, gated on
 # paramArrayLength so a plain pointer is left unchecked as before.
-grep -qF 'if(paramArrayLength.count(slot)){' src/aster.cpp \
+grep -qF 'if(paramArrayLength.count(slot)){' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: array-parameter read is not bounds-checked' >&2; exit 1; }
 # The write-side check mirrors it.
-grep -qF 'if(!an.empty()){int aslot=lookup(an);' src/aster.cpp \
+grep -qF 'if(!an.empty()){int aslot=lookup(an);' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: array-parameter write is not bounds-checked' >&2; exit 1; }
 # arrayLengthOf must still consult localArrayLength first: changing it would
 # retype `&a` on a parameter (AddrOf at the arrayLengthOf call site) and move
 # default bytes, so the guard proves we did not regress there.
-grep -qF 'auto it=localArrayLength.find(slot);return it==localArrayLength.end()?0:it->second;' src/aster.cpp \
+grep -qF 'auto it=localArrayLength.find(slot);return it==localArrayLength.end()?0:it->second;' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: arrayLengthOf must still short-circuit on localArrayLength' >&2; exit 1; }
 printf '%s\n' 'PASS: paramArrayLength member, its init fill, and both check sites pinned'
 
