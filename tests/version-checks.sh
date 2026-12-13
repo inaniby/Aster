@@ -14,9 +14,9 @@ cd "$(dirname "$0")/.."
 # The single source of truth: the macro both kVersion and the usage banner
 # expand. It is read out of the source rather than out of the binary so that a
 # banner that disagrees with the source is a finding, not the thing measured.
-VER=$(sed -n 's/^#define ASTER_VERSION_STRING "\(.*\)"$/\1/p' src/aster.cpp | head -1)
+VER=$(sed -n 's/^#define ASTER_VERSION_STRING "\(.*\)"$/\1/p' src/common/common.h | head -1)
 if [ -z "$VER" ]; then
-    echo "FAIL: could not read ASTER_VERSION_STRING from src/aster.cpp" >&2
+    echo "FAIL: could not read ASTER_VERSION_STRING from src/common/common.h" >&2
     exit 1
 fi
 
@@ -31,7 +31,7 @@ echo "OK: usage banner names the version the binary was built with ($VER)"
 # 2) kVersion must be *that macro*, not a second literal someone has to remember
 #    to edit — which is exactly how the banner came to name a version the binary
 #    did not have.
-grep -q '^constexpr const char\* kVersion = ASTER_VERSION_STRING;$' src/aster.cpp \
+grep -q '^inline constexpr const char\* kVersion = ASTER_VERSION_STRING;$' src/common/common.h \
     || { echo "FAIL: kVersion is no longer defined from ASTER_VERSION_STRING" >&2; exit 1; }
 echo "OK: kVersion expands the shared version macro"
 
@@ -55,9 +55,9 @@ echo "OK: CMakeLists.txt project version matches the source ($expect_ver)"
 #    itself. A second copy is a second chance to forget to update it.
 # Quoted, because the version is also mentioned in comments ("// v0.23.13-dev:
 # ...") and those are not copies of the literal -- only a `"..."` occurrence is.
-count=$(grep -c "\"$VER\"" src/aster.cpp || true)
+count=$(grep -c "\"$VER\"" src/common/common.h || true)
 if [ "$count" != "1" ]; then
-    echo "FAIL: the literal \"$VER\" appears $count times in src/aster.cpp; it must appear once (the shared macro)" >&2
+    echo "FAIL: the literal \"$VER\" appears $count times in src/common/common.h; it must appear once (the shared macro)" >&2
     exit 1
 fi
 echo "OK: the version literal has exactly one home in the source"
@@ -73,7 +73,7 @@ echo "OK: README.md title names $VER"
 # "~2.5k lines" while the file had grown past 13k; a stale size is how a reader
 # concludes the document is about a compiler that no longer exists. Keep the
 # claim within 10% of the real file so a major change forces a doc review.
-arch_k=$(sed -n 's/^One C++17 translation unit, ~\([0-9][0-9]*\)k lines,.*/\1/p' \
+arch_k=$(sed -n 's/^One C++17 driver translation unit, ~\([0-9][0-9]*\)k lines,.*/\1/p' \
     docs/ARCHITECTURE.md | head -1)
 if [ -z "$arch_k" ]; then
     echo "FAIL: could not read the line-count claim from docs/ARCHITECTURE.md" >&2

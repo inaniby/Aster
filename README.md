@@ -1,4 +1,4 @@
-# Aster Bootstrap Compiler v0.23.82-dev
+# Aster Bootstrap Compiler v0.24.0-dev
 
 Aster is a self-hosting compiler for AArch64: one C++17 program that reads
 Aster source and directly emits AArch64 machine code and ELF files — no
@@ -122,7 +122,7 @@ does not optimize. The full rules are in
 
 | Path | What lives there |
 | --- | --- |
-| `src/aster.cpp` | The compiler: one C++17 translation unit, `src/aster.cpp` is 32,184 lines with no dependencies beyond the standard library |
+| `src/aster.cpp` | The compiler: one C++17 translation unit, `src/aster.cpp` is 20,073 lines with no dependencies beyond the standard library |
 | `stdlib/` | The standard library, written in Aster (`aster_std.ast`) |
 | `bootstrap/` | The self-hosting compiler, written in Aster (lexer → parser → semantic pass → codegen) |
 | `examples/` | Example programs, including the Android `native_activity`, `native_render` and `native_touch` demos |
@@ -139,10 +139,10 @@ does not optimize. The full rules are in
 
 The gate enforces an exit-code protocol: **0 = PASS**, **77 = the whole
 suite could not run** (a `SKIP: <reason>` line is mandatory), and anything
-else = FAIL. The gate now runs **173** suites — the count in
+else = FAIL. The gate now runs **192** suites — the count in
 `DEFAULT_SUITES` in `tests/ci.sh` — and `tests/coverage-checks.sh` floors
 `src/aster.cpp` line coverage at **80%**. `tests/mutation-score-checks.sh`
-censuses the standardized mutation corpus — 41 suites declaring 254 mutant builds — and a green gate reports **254/254 caught**.
+censuses the standardized mutation corpus — 43 suites declaring 266 mutant builds — and a green gate reports **266/266 caught**.
 The e2e suites
 execute generated AArch64 binaries natively on an ARM64 host and under
 `qemu-aarch64` elsewhere (`HOSTCC=aarch64-linux-gnu-gcc` for the

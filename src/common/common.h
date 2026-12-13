@@ -18,7 +18,7 @@
 // was 0.23.13-dev), so both places now expand this macro and cannot disagree.
 // (P1 backend-aarch64: moved here from src/aster.cpp so the backend, packaging
 // and cli modules share it.)
-#define ASTER_VERSION_STRING "0.23.82-dev"
+#define ASTER_VERSION_STRING "0.24.0-dev"
 
 namespace aster {
 

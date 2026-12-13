@@ -31,7 +31,7 @@ import json, sys
 m = json.load(open(sys.argv[1]))
 assert m["name"] == "standard", m["name"]
 assert m["name_zh"] == "标准库", m["name_zh"]
-assert m["version"] == "0.23.82-dev", m["version"]
+assert m["version"] == "0.24.0-dev", m["version"]
 assert [f["path"] for f in m["files"]] == [
     "aster_std.ast", "aster_core.ast", "cn/string-zh.ast", "cn/string-en.ast", "std.o"], m["files"]
 kinds = {}
@@ -157,7 +157,7 @@ SRC
 cat > "$TMP/proj-tamper/aster.proj" <<'EOF'
 name tamper
 [package]
-standard = "0.23.82-dev"
+standard = "0.24.0-dev"
 [language]
 default = "zh"
 src/main.ast
@@ -220,7 +220,7 @@ cp "$TMP/proj-tamper/src/main.ast" "$TMP/proj-extra/src/main.ast"
 cat > "$TMP/proj-extra/aster.proj" <<'EOF'
 name extra
 [package]
-standard = "0.23.82-dev"
+standard = "0.24.0-dev"
 [language]
 default = "zh"
 src/main.ast
@@ -306,7 +306,7 @@ SRC
 cat > "$TMP/proj-ok/aster.proj" <<'EOF'
 name ok
 [package]
-standard = "0.23.82-dev"
+standard = "0.24.0-dev"
 [language]
 default = "zh"
 src/main.ast
@@ -323,13 +323,13 @@ cp "$TMP/proj-ok/src/main.ast" "$TMP/proj-mismatch/src/main.ast"
 cat > "$TMP/proj-missing/aster.proj" <<'EOF'
 name missing
 [package]
-standard = "0.23.82-dev"
+standard = "0.24.0-dev"
 src/main.ast
 EOF
 if (cd "$TMP/proj-missing" && "$ASTER_BIN" build > build.log 2>&1); then
     fail 'build passed with no package installed'
 fi
-grep -q "package 'standard' version \"0.23.82-dev\" required by aster.proj was not found" \
+grep -q "package 'standard' version \"0.24.0-dev\" required by aster.proj was not found" \
     "$TMP/proj-missing/build.log" || { cat "$TMP/proj-missing/build.log" >&2; fail 'missing-package diagnostic is wrong'; }
 cp -r "$TMP/proj-ok/packages" "$TMP/proj-mismatch/"
 cat > "$TMP/proj-mismatch/aster.proj" <<'EOF'
@@ -343,14 +343,14 @@ EOF
 if (cd "$TMP/proj-mismatch" && "$ASTER_BIN" build > build.log 2>&1); then
     fail 'build passed with a mismatched package version'
 fi
-grep -q "package 'standard' version mismatch: aster.proj requires \"0.0.0\" but .* has \"0.23.82-dev\"" \
+grep -q "package 'standard' version mismatch: aster.proj requires \"0.0.0\" but .* has \"0.24.0-dev\"" \
     "$TMP/proj-mismatch/build.log" || { cat "$TMP/proj-mismatch/build.log" >&2; fail 'version-mismatch diagnostic is wrong'; }
 # A [package] section after the sources, and the Chinese package name, parse too.
 cat > "$TMP/proj-mismatch/aster.proj" <<'EOF'
 name mismatch2
 src/main.ast
 [package]
-标准库 = "0.23.82-dev"
+标准库 = "0.24.0-dev"
 EOF
 (cd "$TMP/proj-mismatch" && "$ASTER_BIN" build > build.log 2>&1) \
     || { cat "$TMP/proj-mismatch/build.log" >&2; fail 'build with [package] after sources / Chinese name failed'; }
@@ -372,13 +372,13 @@ SRC
 cat > "$TMP/proj-test/aster.proj" <<'EOF'
 name testok
 [package]
-standard = "0.23.82-dev"
+standard = "0.24.0-dev"
 src/main.ast
 test tests/t.ast
 EOF
 (cd "$TMP/proj-test" && "$ASTER_BIN" test > test.log 2>&1) \
     || { cat "$TMP/proj-test/test.log" >&2; fail 'test with a matching [package] version failed'; }
-sed 's/"0.23.82-dev"/"9.9.9"/' "$TMP/proj-test/aster.proj" > "$TMP/proj-test/aster.proj.bad"
+sed 's/"0.24.0-dev"/"9.9.9"/' "$TMP/proj-test/aster.proj" > "$TMP/proj-test/aster.proj.bad"
 mv "$TMP/proj-test/aster.proj.bad" "$TMP/proj-test/aster.proj"
 if (cd "$TMP/proj-test" && "$ASTER_BIN" test > test.log 2>&1); then
     fail 'test passed with a mismatched package version'
@@ -459,13 +459,13 @@ if "$ASTER_BIN" build-cn-obj --project "$TMP/proj-cnobj-mismatch/aster.proj" \
     "$TMP/proj-cnobj-mismatch/src/main.ast" -o "$TMP/cnobj-mismatch.o" > "$TMP/cnobj-mismatch.log" 2>&1; then
     fail 'build-cn-obj --project passed with a mismatched package version'
 fi
-grep -q "aster build-cn-obj: package 'standard' version mismatch: aster.proj requires \"0.0.0\" but .* has \"0.23.82-dev\"" \
+grep -q "aster build-cn-obj: package 'standard' version mismatch: aster.proj requires \"0.0.0\" but .* has \"0.24.0-dev\"" \
     "$TMP/cnobj-mismatch.log" || { cat "$TMP/cnobj-mismatch.log" >&2; fail 'build-cn-obj version-mismatch diagnostic is wrong'; }
 if "$ASTER_BIN" build-cn-obj --project "$TMP/proj-missing/aster.proj" \
     "$TMP/proj-missing/src/main.ast" -o "$TMP/cnobj-missing.o" > "$TMP/cnobj-missing.log" 2>&1; then
     fail 'build-cn-obj --project passed with no package installed'
 fi
-grep -q "package 'standard' version \"0.23.82-dev\" required by aster.proj was not found" \
+grep -q "package 'standard' version \"0.24.0-dev\" required by aster.proj was not found" \
     "$TMP/cnobj-missing.log" || { cat "$TMP/cnobj-missing.log" >&2; fail 'build-cn-obj missing-package diagnostic is wrong'; }
 if "$ASTER_BIN" build-cn-obj --project "$TMP/proj-tamper2/aster.proj" \
     "$TMP/proj-tamper2/src/main.ast" -o "$TMP/cnobj-tamper2.o" > "$TMP/cnobj-tamper2.log" 2>&1; then

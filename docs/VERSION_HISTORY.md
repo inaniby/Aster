@@ -1,3 +1,23 @@
+## v0.24.0-dev — the .t （结绳） line merges: .t frontend, DEX backend, Android carriers, rewritten runtime
+
+> **Status**: P8 merge of the `aster-t` branch (P0–P7, S4-AT-43–53 all as
+> recommended, 2026-12-13). `main` fast-forwards from `6218d21` (tagged
+> `pre-t-merge-6218d21`) — it had not advanced since the fork, so the merge
+> is conflict-free and history stays linear. Not pushed yet: the full gate
+> runs first (nightly 01:00), push follows a green gate. See
+> `validations/VALIDATION-v0.24.0-dev.md`.
+
+### What this version adds
+
+| Area | Change |
+| --- | --- |
+| .t frontend | `src/parser/t_frontend/` parses 结绳 `.t` source (79/79 basic-library files, zero-change migration into `stdlib-t/`); `@code` member fragments, annotations, generics, anonymous classes and lambdas lower through `src/ir/t_lowering.cpp` onto the classic AST. 3,005 Java leaf fragments lower for real; 17 named placeholders remain (14 clearable, 2 upstream registrations, 1 accessor). |
+| DEX + carriers | `src/backend-dex/` emits DEX directly (peer classes + native logic, handle pairs), D8-subset conversion for dependency jars/aars (3,583/3,591 classes; 8 invokedynamic classes named-excluded), `src/binding/` + `src/manifest/` merge aar manifests and emit binary AXML with resource-ID-sorted attribute tables. Both carriers ship: 安卓窗口 (Activity) and 安卓原生窗口 (NativeActivity), each device-verified per phase P4–P7g. |
+| Runtime | The TieDirect C runtime is rewritten in `.ast` (`src/runtime/`, 8,377 lines, 160/160 exports, differential-equal to the C original, which stays frozen in the TieDirect repo as the differential baseline — S4-AT-47). Shared-object TLS is TLSDESC (bionic's native arm64 model; initial-exec and trad global-dynamic both failed on device). `src/hal/` carries the 8-function HAL table + M2 smoke, device-passed on both carriers. |
+| Verification | `src/verify/` is an independent APK/DEX/AXML verifier derived from the format specs and external tools, never aligned to the emitter; every device bug fix carries an old-package-FAIL / new-package-PASS regression that stays in the suite. `tests/tls-checks.sh` moves to TLSDESC assertions with the old IE form kept as a permanent FAIL leg (S4-AT-50). |
+| Structure | The single-file compiler is split into modules (`src/common`, `lexer`, `parser`, `sema`, `ir`, `backend-aarch64`, `backend-dex`, `binding`, `manifest`, `verify`, `hal`, `runtime`, `packaging`, `cli`); `src/aster.cpp` (20,073 lines) remains the driver — S4-AT-17 (delete it) is closed as moot (S4-AT-52). `tests/ci.sh` builds the multi-file compiler; `tests/lib/baseline.sh` and `tests/version-checks.sh` read the version from its new home. |
+| Version | `ASTER_VERSION_STRING` (`src/common/common.h`) and the CMake project version move to `0.24.0-dev` / `0.24.0`; 21 hard version guards re-pinned and repointed; a byte-identical 393-row snapshot under `tests/baseline/v0.24.0-dev/` (elf/obj/so rows carry no version string; APK `Created-By` does, and no baseline row is an APK). |
+
 ## v0.23.82-dev — §6.3 linker/DWARF/ABI, and the project-mode DT_NEEDED fix
 
 > **Status**: the §6.3 round of the audit report (linker/DWARF/ABI hardening, plus the audit-remediation batches it carries: F1–F6, E-01/E-02, the P1 batch, §6.2 P2, H-1–H-4, gate hardening and governance), the post-gate re-pins and `resources.arsc` alignment, `version-code`/`version-name` in `aster.proj`, the AsterUI submodule pointer to v2.10, and a `DT_NEEDED` derivation fix for project-mode APKs that the AsterUI migration caught. See `validations/VALIDATION-v0.23.82-dev.md`.

@@ -4,7 +4,7 @@
 # Scripted from the real bump commit a53ca33 (0.23.79-dev -> 0.23.82-dev,
 # 26 files). It moves only the mechanical version positions:
 #
-#   src/aster.cpp                  #define ASTER_VERSION_STRING "X"
+#   src/common/common.h            #define ASTER_VERSION_STRING "X"
 #   CMakeLists.txt                 project(aster_bootstrap VERSION X.Y.Z ...)
 #   README.md                      # Aster Bootstrap Compiler vX
 #   docs/language-reference.md     **Applies to: vX** ...
@@ -84,8 +84,8 @@ replace_once() {
 # current_version — read the old version out of the source, never hardcoded,
 # so the same script bumps 0.23.82-dev -> 0.23.83-dev and the next one after.
 current_version() {
-    ver=$(sed -n 's/^#define ASTER_VERSION_STRING "\(.*\)"$/\1/p' src/aster.cpp | head -1)
-    [ -n "$ver" ] || die "could not read ASTER_VERSION_STRING from src/aster.cpp"
+    ver=$(sed -n 's/^#define ASTER_VERSION_STRING "\(.*\)"$/\1/p' src/common/common.h | head -1)
+    [ -n "$ver" ] || die "could not read ASTER_VERSION_STRING from src/common/common.h"
     printf '%s' "$ver"
 }
 
@@ -114,16 +114,16 @@ do_bump() {
 
     # Preflight: every needle must occur exactly once, checked before any
     # write, so a drift aborts with the tree untouched.
-    check_once src/aster.cpp "#define ASTER_VERSION_STRING \"$OLD\""
+    check_once src/common/common.h "#define ASTER_VERSION_STRING \"$OLD\""
     check_once CMakeLists.txt "project(aster_bootstrap VERSION $OLD_BASE LANGUAGES CXX)"
     check_once README.md "# Aster Bootstrap Compiler v$OLD"
     check_once docs/language-reference.md "**Applies to: v$OLD**"
     for suite in $GUARD_SUITES; do
         check_once "tests/$suite" \
-            "grep -qF '#define ASTER_VERSION_STRING \"$OLD\"' src/aster.cpp"
+            "grep -qF '#define ASTER_VERSION_STRING \"$OLD\"' src/common/common.h"
     done
 
-    replace_once src/aster.cpp \
+    replace_once src/common/common.h \
         "#define ASTER_VERSION_STRING \"$OLD\"" \
         "#define ASTER_VERSION_STRING \"$NEW\""
     replace_once CMakeLists.txt \
@@ -137,8 +137,8 @@ do_bump() {
         "**Applies to: v$NEW**"
     for suite in $GUARD_SUITES; do
         replace_once "tests/$suite" \
-            "grep -qF '#define ASTER_VERSION_STRING \"$OLD\"' src/aster.cpp" \
-            "grep -qF '#define ASTER_VERSION_STRING \"$NEW\"' src/aster.cpp"
+            "grep -qF '#define ASTER_VERSION_STRING \"$OLD\"' src/common/common.h" \
+            "grep -qF '#define ASTER_VERSION_STRING \"$NEW\"' src/common/common.h"
     done
 
     # New frozen baseline: a verbatim copy of the latest one. The version
@@ -199,7 +199,7 @@ do_selftest() {
     # dryrun.log itself is new, so compare excluding it.
     after_wo_log=$(printf '%s\n' "$after" | grep -v 'dryrun.log' || true)
     [ "$before" = "$after_wo_log" ] || die "dry-run changed files in the copy"
-    grep -q "would change src/aster.cpp" "$TMP/dryrun.log" || die "dry-run output did not list src/aster.cpp"
+    grep -q "would change src/common/common.h" "$TMP/dryrun.log" || die "dry-run output did not list src/common/common.h"
     grep -q "would create tests/baseline/v$FAKE/example-hashes.txt" "$TMP/dryrun.log" \
         || die "dry-run output did not list the new baseline"
     echo "OK: --dry-run lists the bump and writes nothing"
@@ -209,7 +209,7 @@ do_selftest() {
     echo "OK: bump to $FAKE ran in the copy"
 
     # 3) The four version positions name the fake version, and only it.
-    grep -qF "#define ASTER_VERSION_STRING \"$FAKE\"" src/aster.cpp \
+    grep -qF "#define ASTER_VERSION_STRING \"$FAKE\"" src/common/common.h \
         || die "ASTER_VERSION_STRING is not $FAKE in the copy"
     grep -qF "project(aster_bootstrap VERSION ${FAKE%-dev} LANGUAGES CXX)" CMakeLists.txt \
         || die "CMakeLists.txt project version is not ${FAKE%-dev} in the copy"
@@ -222,9 +222,9 @@ do_selftest() {
     # 4) All 21 guard pins point at the fake version; none still names old.
     pins=0
     for suite in $GUARD_SUITES; do
-        n=$(grep -cF "grep -qF '#define ASTER_VERSION_STRING \"$FAKE\"' src/aster.cpp" "tests/$suite" || true)
+        n=$(grep -cF "grep -qF '#define ASTER_VERSION_STRING \"$FAKE\"' src/common/common.h" "tests/$suite" || true)
         [ "$n" = "1" ] || die "tests/$suite: expected 1 pin for $FAKE, found $n"
-        old_n=$(grep -cF "grep -qF '#define ASTER_VERSION_STRING \"$OLD\"' src/aster.cpp" "tests/$suite" || true)
+        old_n=$(grep -cF "grep -qF '#define ASTER_VERSION_STRING \"$OLD\"' src/common/common.h" "tests/$suite" || true)
         [ "$old_n" = "0" ] || die "tests/$suite: still pins $OLD"
         pins=$((pins + 1))
     done

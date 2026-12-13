@@ -1,7 +1,8 @@
 # Aster — Architecture
 
-**As of v0.23.82-dev.** This document is a structural map of the compiler in
-`src/aster.cpp` — a single translation unit, and since v0.23.4-dev one that
+**As of v0.24.0-dev.** This document is a structural map of the compiler
+whose driver is `src/aster.cpp` — one translation unit among the modules
+under `src/`, and since v0.23.4-dev one that
 carries **no signing key of its own**. It is descriptive, not a feature
 catalogue: `FEATURE_STATUS.md` is the authoritative inventory of what the
 language and toolchain accept. When code and this file disagree, the code wins
@@ -9,7 +10,7 @@ and this file is the bug.
 
 ## Shape of the system
 
-One C++17 translation unit, ~30k lines, zero dependencies beyond the standard
+One C++17 driver translation unit, ~20k lines, zero dependencies beyond the standard
 library. There is no intermediate representation, no assembler, no external
 linker: the parser's AST is consumed directly by a code generator that emits
 AArch64 instruction words, which an in-process ELF writer serializes. The APK

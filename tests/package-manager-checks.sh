@@ -45,14 +45,14 @@ SRC
 cat > "$TMP/proj/aster.proj" <<'EOF'
 name pkgtest
 [package]
-standard = "0.23.82-dev"
+standard = "0.24.0-dev"
 [language]
 default = "zh"
 src/main.ast
 EOF
 "$ASTER_BIN" pkg install "$TMP/pkg-src" --project "$TMP/proj" > "$TMP/install.log" 2>&1 \
     || { cat "$TMP/install.log" >&2; fail 'pkg install of the standard library failed'; }
-grep -q 'installed standard (标准库) 0.23.82-dev' "$TMP/install.log" \
+grep -q 'installed standard (标准库) 0.24.0-dev' "$TMP/install.log" \
     || fail 'install output does not name the package and version'
 [ -f "$TMP/proj/packages/standard/manifest.json" ] || fail 'installed manifest.json missing'
 [ -f "$TMP/proj/packages/standard/std.o" ] || fail 'installed std.o missing'
@@ -65,7 +65,7 @@ grep -q "\"name\": \"standard\"" "$TMP/proj/packages/.aster-pkg-sources" \
     || fail 'lock file does not record the package name'
 grep -q "\"source\": \"$TMP/pkg-src\"" "$TMP/proj/packages/.aster-pkg-sources" \
     || fail 'lock file does not record the source'
-grep -q "\"version\": \"0.23.82-dev\"" "$TMP/proj/packages/.aster-pkg-sources" \
+grep -q "\"version\": \"0.24.0-dev\"" "$TMP/proj/packages/.aster-pkg-sources" \
     || fail 'lock file does not record the version'
 (cd "$TMP/proj" && "$ASTER_BIN" build > build.log 2>&1) \
     || { cat "$TMP/proj/build.log" >&2; fail 'build with the installed package failed'; }
