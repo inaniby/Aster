@@ -30,6 +30,7 @@ JNI_INDEX = {
     "DeleteGlobalRef": 22,
     "NewObjectA": 30,
     "GetObjectClass": 31,
+    "IsInstanceOf": 32,
     "GetMethodID": 33,
     "CallObjectMethodA": 36,
     "CallBooleanMethodA": 39,
@@ -75,6 +76,7 @@ JNI_INDEX = {
 # Functions the bootstrap is expected to call.
 EXPECTED = {
     "FindClass", "IsAssignableFrom", "ExceptionOccurred",
+    "IsInstanceOf",
     "ExceptionClear",
     "NewGlobalRef", "DeleteGlobalRef", "NewObjectA",
     "GetObjectClass", "GetMethodID", "CallObjectMethodA",

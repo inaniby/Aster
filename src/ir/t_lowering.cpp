@@ -2369,6 +2369,31 @@ void ensureEmbeddedExternals(TLoweringContext& ctx,
     (void)pos;
 }
 
+// 对象/变体型 slot representation (template device crash,
+// 2026-12-13): an 对象 value is a jobject (java/lang/Object),
+// while 文本 is a native char* and scalars are native bits.
+// convertValue is the one place the source type is still known,
+// so the crossing conversions are emitted there and supplied by
+// the APK bootstrap (JNI), like the embedded externals above:
+// placeholder-trapped only under --placeholder-externals in ELF
+// builds, fail-closed without it. Kind codes for box/unbox:
+// int family 0=Integer 1=Long 2=Boolean 3=Character 4=Byte
+// 5=Short; float family 0=Float 1=Double.
+void ensureObjectConversionExternals(TLoweringContext& ctx) {
+    ensureExternal(ctx, "__aster_cn_t_text_to_object", {Ty::Ptr},
+                   Ty::Ptr, "文本到对象");
+    ensureExternal(ctx, "__aster_cn_t_object_to_text", {Ty::Ptr},
+                   Ty::Ptr, "对象到文本");
+    ensureExternal(ctx, "__aster_cn_t_box_int", {Ty::I64, Ty::I32},
+                   Ty::Ptr, "整数装箱");
+    ensureExternal(ctx, "__aster_cn_t_box_float", {Ty::F64, Ty::I32},
+                   Ty::Ptr, "小数装箱");
+    ensureExternal(ctx, "__aster_cn_t_unbox_int", {Ty::Ptr, Ty::I32},
+                   Ty::I64, "整数拆箱");
+    ensureExternal(ctx, "__aster_cn_t_unbox_float",
+                   {Ty::Ptr, Ty::I32}, Ty::F64, "小数拆箱");
+}
+
 } // namespace
 
 namespace {
@@ -2682,16 +2707,122 @@ E convertValue(TLoweringContext& ctx, E value, const std::string& srcType,
                         return call;
                     }
     }
-    // Upcast to a base class / to 对象.
+    // 对象/变体型 slot crossing (template device crash
+    // 2026-12-13): the slot holds a jobject, so a native 文本
+    // char* or scalar bits stored raw crash ART DecodeGlobal
+    // when a leaf packs the slot as Ljava/lang/Object;
+    // (安卓环境.弹出提示(内容: 对象) called with a string
+    // literal). Convert here, where the source type is known;
+    // the reverse conversions keep tag-style read-back
+    // (标记: 对象 = "x"; 文本 s = 标记) working. 指针 keeps
+    // native-pointer semantics and is not converted.
+    {
+        auto isObjectSlot = [](const std::string& base) {
+            return base == "对象" || base == "Object" ||
+                   base == "变体型";
+        };
+        const bool srcObject = isObjectSlot(srcBase) &&
+                               !isArrayTypeName(srcType);
+        const bool targetObject = isObjectSlot(targetBase) &&
+                                  !isArrayTypeName(targetType);
+        if (targetObject && isStringTypeName(srcBase) &&
+            !isArrayTypeName(srcType)) {
+            ensureObjectConversionExternals(ctx);
+            E call = mkCall("__aster_cn_t_text_to_object", pos);
+            call->args.push_back(
+                mkCast(std::move(value), Ty::Ptr, pos));
+            return call;
+        }
+        if (srcObject && isStringTypeName(targetBase) &&
+            !isArrayTypeName(targetType)) {
+            ensureObjectConversionExternals(ctx);
+            E call = mkCall("__aster_cn_t_object_to_text", pos);
+            call->args.push_back(
+                mkCast(std::move(value), Ty::Ptr, pos));
+            return mkCast(std::move(call), Ty::string(), pos);
+        }
+        if (targetObject && isNumericTypeName(srcBase) &&
+            !isArrayTypeName(srcType)) {
+            ensureObjectConversionExternals(ctx);
+            Ty srcTy;
+            isBuiltinScalar(srcBase, srcTy);
+            if (tyIsFloat(srcTy)) {
+                E call = mkCall("__aster_cn_t_box_float", pos);
+                call->args.push_back(
+                    mkCast(std::move(value), Ty::F64, pos));
+                call->args.push_back(
+                    mkNum(srcTy == Ty::F32 ? 0 : 1, pos));
+                return call;
+            }
+            int kind = 0;  // Integer
+            if (srcBase == "长整数" || srcBase == "长整型" ||
+                srcBase == "long")
+                kind = 1;
+            else if (srcBase == "逻辑型" || srcBase == "布尔" ||
+                     srcBase == "bool" || srcBase == "boolean")
+                kind = 2;
+            else if (srcBase == "字符" || srcBase == "char")
+                kind = 3;
+            else if (srcBase == "字节" || srcBase == "byte")
+                kind = 4;
+            else if (srcBase == "短整数" || srcBase == "short")
+                kind = 5;
+            E call = mkCall("__aster_cn_t_box_int", pos);
+            if (kind == 2)  // bool -> i32 -> i64 (no direct cast)
+                value = mkCast(std::move(value), Ty::I32, pos);
+            call->args.push_back(
+                mkCast(std::move(value), Ty::I64, pos));
+            call->args.push_back(mkNum(kind, pos));
+            return call;
+        }
+        if (srcObject && isNumericTypeName(targetBase) &&
+            !isArrayTypeName(targetType)) {
+            ensureObjectConversionExternals(ctx);
+            Ty targetTy;
+            isBuiltinScalar(targetBase, targetTy);
+            if (tyIsFloat(targetTy)) {
+                E call = mkCall("__aster_cn_t_unbox_float", pos);
+                call->args.push_back(
+                    mkCast(std::move(value), Ty::Ptr, pos));
+                call->args.push_back(
+                    mkNum(targetTy == Ty::F32 ? 0 : 1, pos));
+                return mkCast(std::move(call), targetTy, pos);
+            }
+            int kind = 0;
+            if (targetBase == "长整数" || targetBase == "长整型" ||
+                targetBase == "long")
+                kind = 1;
+            else if (targetBase == "逻辑型" ||
+                     targetBase == "布尔" || targetBase == "bool" ||
+                     targetBase == "boolean")
+                kind = 2;
+            else if (targetBase == "字符" || targetBase == "char")
+                kind = 3;
+            else if (targetBase == "字节" || targetBase == "byte")
+                kind = 4;
+            else if (targetBase == "短整数" ||
+                     targetBase == "short")
+                kind = 5;
+            E call = mkCall("__aster_cn_t_unbox_int", pos);
+            call->args.push_back(
+                mkCast(std::move(value), Ty::Ptr, pos));
+            call->args.push_back(mkNum(kind, pos));
+            return mkCast(std::move(call), targetTy, pos);
+        }
+    }
+    // Upcast to a base class / to 对象. A peer/proxy instance
+    // upcast to 对象 keeps its native/proxy representation; the
+    // leaf pack resolves a peer native half to its Java half
+    // (p7_java_of_native) at the Object slot.
     if (isClassType(ctx, srcBase) &&
         (targetBase == "对象" || isSubclassOf(ctx, srcBase, targetBase)))
         return mkCast(std::move(value), resolveTy(ctx, targetType, pos), pos);
     // Numeric / bool / char conversion.
     if (isNumericTypeName(srcBase) && isNumericTypeName(targetBase))
         return mkCast(std::move(value), resolveTy(ctx, targetType, pos), pos);
-    // Scalar boxed into 对象 / a class-typed slot (`属性写
-    // 宽度(宽度: 对象)` with @组件配置 宽度=-1): placeholder
-    // pointer cast until P7 @code lowering boxes for real.
+    // Scalar into a non-对象 class-typed slot: placeholder
+    // pointer cast (no Java representation is known for the
+    // target class here).
     if ((isNumericTypeName(srcBase) || srcBase == "逻辑型" ||
          srcBase == "字符") &&
         resolveTy(ctx, targetType, pos).k == Ty::Ptr)
@@ -4168,7 +4299,11 @@ std::vector<Stmt> lowerAssign(TLoweringContext& ctx, const TExprPtr& target,
                     fail(pos, "cannot assign to constant '" + name + "'");
                 Stmt assign = mkStmt(Stmt::Assign, pos);
                 assign.name = field->globalName;
-                assign.expr = lowerExpr(ctx, rhs, field->typeName);
+                std::string srcType = typeOfExpr(ctx, rhs);
+                E value = lowerExpr(ctx, rhs, field->typeName);
+                assign.expr = convertValue(ctx, std::move(value),
+                                           srcType, field->typeName,
+                                           pos);
                 out.push_back(std::move(assign));
                 return out;
             }
@@ -4203,7 +4338,11 @@ std::vector<Stmt> lowerAssign(TLoweringContext& ctx, const TExprPtr& target,
                     findProp(ctx, className, target->name, false)) {
                 E call = mkCall(prop->symbol, pos);
                 call->sourceName = target->name;
-                call->args.push_back(lowerExpr(ctx, rhs, prop->typeName));
+                std::string srcType = typeOfExpr(ctx, rhs);
+                E value = lowerExpr(ctx, rhs, prop->typeName);
+                call->args.push_back(convertValue(
+                    ctx, std::move(value), srcType, prop->typeName,
+                    pos));
                 Stmt stmt = mkStmt(Stmt::Expr, pos);
                 stmt.expr = std::move(call);
                 out.push_back(std::move(stmt));
@@ -4278,7 +4417,11 @@ std::vector<Stmt> lowerAssign(TLoweringContext& ctx, const TExprPtr& target,
             assign.name = target->object->name;
             assign.subs = 1;
             assign.idx = lowerExpr(ctx, target->index, "整数");
-            assign.expr = lowerExpr(ctx, rhs, elemTypeName(objType));
+            std::string srcType = typeOfExpr(ctx, rhs);
+            E value = lowerExpr(ctx, rhs, elemTypeName(objType));
+            assign.expr = convertValue(ctx, std::move(value),
+                                       srcType,
+                                       elemTypeName(objType), pos);
             out.push_back(std::move(assign));
             return out;
         }
@@ -4288,7 +4431,10 @@ std::vector<Stmt> lowerAssign(TLoweringContext& ctx, const TExprPtr& target,
         access->a = lowerExpr(ctx, target->object);
         access->b = lowerExpr(ctx, target->index, "整数");
         assign.idx = std::move(access);
-        assign.expr = lowerExpr(ctx, rhs, elemTypeName(objType));
+        std::string srcType = typeOfExpr(ctx, rhs);
+        E value = lowerExpr(ctx, rhs, elemTypeName(objType));
+        assign.expr = convertValue(ctx, std::move(value), srcType,
+                                   elemTypeName(objType), pos);
         out.push_back(std::move(assign));
         return out;
     }

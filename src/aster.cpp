@@ -10306,7 +10306,15 @@ static bool p7IsEmbeddedExternal(const std::string& name){
            name=="__aster_cn_t_join_thread"||
            name=="__aster_cn_t_monitor_enter"||
            name=="__aster_cn_t_monitor_exit"||
-           name=="__aster_cn_t_class_of";
+           name=="__aster_cn_t_class_of"||
+           // 对象 slot conversions (t_lowering convertValue):
+           // 文本/scalar <-> jobject, bootstrap-supplied.
+           name=="__aster_cn_t_text_to_object"||
+           name=="__aster_cn_t_object_to_text"||
+           name=="__aster_cn_t_box_int"||
+           name=="__aster_cn_t_box_float"||
+           name=="__aster_cn_t_unbox_int"||
+           name=="__aster_cn_t_unbox_float";
 }
 static std::vector<std::string> trapTPlaceholderExternals(
         std::vector<Function>& functions,
@@ -14485,6 +14493,263 @@ __CLASS_MAP__
     }
     return ref;
 }
+// 对象/变体型 slot conversions (template device crash
+// 2026-12-13): the slot holds a jobject. A converted value may
+// be stored in a field/tag across native calls, so results are
+// global refs (leaked, matching the arena/no-free model), never
+// local refs. With no JNIEnv yet (static initializers run at
+// load time, before the carrier captures the VM) the conversion
+// logs and yields null instead of a raw native pointer that
+// would crash ART DecodeGlobal at the first leaf pack.
+fn p7_global_ref(env: ptr, obj: ptr) : ptr {
+    let z: ptr = 0;
+    if (obj == z) { return z; }
+    let new_global: fn(ptr, ptr) : ptr = p4_fn(env, 168);
+    let ref: ptr = new_global(env, obj);
+    if (ref == z || p7_exc_pending(env) != 0) {
+        p7_note_exc(env);
+        return z;
+    }
+    return ref;
+}
+fn p7_is_instance(env: ptr, obj: ptr, class_name: ptr) : i32 {
+    let z: ptr = 0;
+    if (obj == z) { return 0; }
+    let cls: ptr = p4_find_class(env, class_name);
+    if (cls == z) { return 0; }
+    let is_inst: fn(ptr, ptr, ptr) : i32 = p4_fn(env, 256);
+    let r: i32 = is_inst(env, obj, cls);
+    let bad: i32 = p4_check(env);
+    return r;
+}
+fn __aster_cn_t_text_to_object(text: ptr) : ptr {
+    let z: ptr = 0;
+    if (text == z) { return z; }
+    let env: ptr = p7_env_current();
+    if (env == z) {
+        p4_show_log("p7 text-to-object: no JNIEnv, null");
+        return z;
+    }
+    return p7_global_ref(env, p7_jstring(env, text));
+}
+fn p7_dup_jstring(env: ptr, str_obj: ptr) : ptr {
+    let z: ptr = 0;
+    if (str_obj == z) { return ""; }
+    let get_chars: fn(ptr, ptr, ptr) : ptr = p4_fn(env, 1352);
+    let chars: ptr = get_chars(env, str_obj, z);
+    if (p4_check(env) != 0 || chars == z) { return ""; }
+    let nbytes: i64 = 0;
+    while (load_u8(chars + i32(nbytes)) != 0) {
+        nbytes = nbytes + 1;
+    }
+    let copy: ptr = td_alloc(nbytes + 1);
+    let i: i64 = 0;
+    while (i < nbytes) {
+        store_u8(copy + i32(i), load_u8(chars + i32(i)));
+        i = i + 1;
+    }
+    store_u8(copy + i32(nbytes), 0);
+    let release: fn(ptr, ptr, ptr) : void = p4_fn(env, 1360);
+    release(env, str_obj, chars);
+    let bad: i32 = p4_check(env);
+    return copy;
+}
+fn __aster_cn_t_object_to_text(obj: ptr) : ptr {
+    let z: ptr = 0;
+    if (obj == z) { return ""; }
+    let env: ptr = p7_env_current();
+    if (env == z) {
+        p4_show_log("p7 object-to-text: no JNIEnv, empty");
+        return "";
+    }
+    let target: ptr = p7_java_of_native(obj);
+    if (p7_is_instance(env, target, "java/lang/String") != 0) {
+        return p7_dup_jstring(env, target);
+    }
+    // Non-String object: Object.toString(), like 到文本.
+    let get_class: fn(ptr, ptr) : ptr = p4_fn(env, 248);
+    let cls: ptr = get_class(env, target);
+    if (p4_check(env) != 0 || cls == z) { return ""; }
+    let mid: ptr = p4_method(env, cls, "toString",
+                              "()Ljava/lang/String;");
+    if (mid == z) { return ""; }
+    let call_obj: fn(ptr, ptr, ptr, ptr) : ptr = p4_fn(env, 288);
+    let str_obj: ptr = call_obj(env, target, mid, g_p7_args);
+    if (p7_exc_pending(env) != 0) {
+        p7_note_exc(env);
+        return "";
+    }
+    return p7_dup_jstring(env, str_obj);
+}
+fn __aster_cn_t_box_int(v: i64, kind: i32) : ptr {
+    let z: ptr = 0;
+    let env: ptr = p7_env_current();
+    if (env == z) {
+        p4_show_log("p7 box-int: no JNIEnv, null");
+        return z;
+    }
+    let class_name: ptr = "java/lang/Integer";
+    let desc: ptr = "(I)Ljava/lang/Integer;";
+    if (kind == 1) {
+        class_name = "java/lang/Long";
+        desc = "(J)Ljava/lang/Long;";
+    }
+    if (kind == 2) {
+        class_name = "java/lang/Boolean";
+        desc = "(Z)Ljava/lang/Boolean;";
+    }
+    if (kind == 3) {
+        class_name = "java/lang/Character";
+        desc = "(C)Ljava/lang/Character;";
+    }
+    if (kind == 4) {
+        class_name = "java/lang/Byte";
+        desc = "(B)Ljava/lang/Byte;";
+    }
+    if (kind == 5) {
+        class_name = "java/lang/Short";
+        desc = "(S)Ljava/lang/Short;";
+    }
+    let cls: ptr = p4_find_class(env, class_name);
+    if (cls == z) { return z; }
+    let get_static: fn(ptr, ptr, ptr, ptr) : ptr =
+        p4_fn(env, 904);
+    let m: ptr = get_static(env, cls, "valueOf", desc);
+    if (m == z || p7_exc_pending(env) != 0) {
+        p7_note_exc(env);
+        return z;
+    }
+    store_i64(g_p7_args + 0, v);
+    let call_static: fn(ptr, ptr, ptr, ptr) : ptr =
+        p4_fn(env, 928);
+    let boxed: ptr = call_static(env, cls, m, g_p7_args);
+    if (p7_exc_pending(env) != 0) {
+        p7_note_exc(env);
+        return z;
+    }
+    return p7_global_ref(env, boxed);
+}
+fn __aster_cn_t_box_float(v: f64, kind: i32) : ptr {
+    let z: ptr = 0;
+    let env: ptr = p7_env_current();
+    if (env == z) {
+        p4_show_log("p7 box-float: no JNIEnv, null");
+        return z;
+    }
+    let class_name: ptr = "java/lang/Double";
+    let desc: ptr = "(D)Ljava/lang/Double;";
+    if (kind == 0) {
+        class_name = "java/lang/Float";
+        desc = "(F)Ljava/lang/Float;";
+    }
+    let cls: ptr = p4_find_class(env, class_name);
+    if (cls == z) { return z; }
+    let get_static: fn(ptr, ptr, ptr, ptr) : ptr =
+        p4_fn(env, 904);
+    let m: ptr = get_static(env, cls, "valueOf", desc);
+    if (m == z || p7_exc_pending(env) != 0) {
+        p7_note_exc(env);
+        return z;
+    }
+    if (kind == 0) {
+        store_i64(g_p7_args + 0, p7_f32_bits(f32(v)));
+    }
+    if (kind != 0) {
+        store_i64(g_p7_args + 0, p7_f64_bits(v));
+    }
+    let call_static: fn(ptr, ptr, ptr, ptr) : ptr =
+        p4_fn(env, 928);
+    let boxed: ptr = call_static(env, cls, m, g_p7_args);
+    if (p7_exc_pending(env) != 0) {
+        p7_note_exc(env);
+        return z;
+    }
+    return p7_global_ref(env, boxed);
+}
+fn __aster_cn_t_unbox_int(obj: ptr, kind: i32) : i64 {
+    let z: ptr = 0;
+    if (obj == z) { return 0; }
+    let env: ptr = p7_env_current();
+    if (env == z) {
+        p4_show_log("p7 unbox-int: no JNIEnv, 0");
+        return 0;
+    }
+    let target: ptr = p7_java_of_native(obj);
+    let class_name: ptr = "java/lang/Number";
+    let method_name: ptr = "longValue";
+    let desc: ptr = "()J";
+    if (kind == 2) {
+        class_name = "java/lang/Boolean";
+        method_name = "booleanValue";
+        desc = "()Z";
+    }
+    if (kind == 3) {
+        class_name = "java/lang/Character";
+        method_name = "charValue";
+        desc = "()C";
+    }
+    if (p7_is_instance(env, target, class_name) == 0) {
+        p4_show_log("p7 unbox-int: not a boxed value, 0");
+        return 0;
+    }
+    let get_class: fn(ptr, ptr) : ptr = p4_fn(env, 248);
+    let cls: ptr = get_class(env, target);
+    if (p4_check(env) != 0 || cls == z) { return 0; }
+    let mid: ptr = p4_method(env, cls, method_name, desc);
+    if (mid == z) { return 0; }
+    if (kind == 2) {
+        let call_bool: fn(ptr, ptr, ptr, ptr) : i32 =
+            p4_fn(env, 312);
+        let r: i32 = call_bool(env, target, mid, g_p7_args);
+        let bad: i32 = p4_check(env);
+        return i64(r);
+    }
+    if (kind == 3) {
+        let call_char: fn(ptr, ptr, ptr, ptr) : i32 =
+            p4_fn(env, 360);
+        let r: i32 = call_char(env, target, mid, g_p7_args);
+        let bad: i32 = p4_check(env);
+        return i64(r);
+    }
+    let call_long: fn(ptr, ptr, ptr, ptr) : i64 =
+        p4_fn(env, 432);
+    let r: i64 = call_long(env, target, mid, g_p7_args);
+    let bad: i32 = p4_check(env);
+    return r;
+}
+fn __aster_cn_t_unbox_float(obj: ptr, kind: i32) : f64 {
+    let z: ptr = 0;
+    if (obj == z) { return 0.0; }
+    let env: ptr = p7_env_current();
+    if (env == z) {
+        p4_show_log("p7 unbox-float: no JNIEnv, 0");
+        return 0.0;
+    }
+    let target: ptr = p7_java_of_native(obj);
+    if (p7_is_instance(env, target, "java/lang/Number") == 0) {
+        p4_show_log("p7 unbox-float: not a boxed value, 0");
+        return 0.0;
+    }
+    let get_class: fn(ptr, ptr) : ptr = p4_fn(env, 248);
+    let cls: ptr = get_class(env, target);
+    if (p4_check(env) != 0 || cls == z) { return 0.0; }
+    if (kind == 0) {
+        let mid: ptr = p4_method(env, cls, "floatValue", "()F");
+        if (mid == z) { return 0.0; }
+        let call_float: fn(ptr, ptr, ptr, ptr) : f32 =
+            p4_fn(env, 456);
+        let r: f32 = call_float(env, target, mid, g_p7_args);
+        let bad: i32 = p4_check(env);
+        return f64(r);
+    }
+    let mid: ptr = p4_method(env, cls, "doubleValue", "()D");
+    if (mid == z) { return 0.0; }
+    let call_double: fn(ptr, ptr, ptr, ptr) : f64 =
+        p4_fn(env, 480);
+    let r: f64 = call_double(env, target, mid, g_p7_args);
+    let bad: i32 = p4_check(env);
+    return r;
+}
 )AST";
     auto holder = [&](const std::string& name) {
         auto it = degrade.holderBinary.find(name);
@@ -15380,7 +15645,12 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                 // half when absent, like an instance receiver);
                 // passing the native pointer as a jobject would
                 // crash the leaf. Other object descriptors are
-                // already Java references on the native side.
+                // Java references on the native side (对象 slots
+                // hold jobjects since the 2026-12-13 template
+                // crash fix: 文本/scalar conversions happen in
+                // t_lowering convertValue), except a peer
+                // instance upcast to 对象, whose native half is
+                // resolved to its Java half below.
                 if (!isSelf && desc.size() > 2 && desc[0] == 'L') {
                     std::string binary =
                         desc.substr(1, desc.size() - 2);
@@ -15403,7 +15673,8 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                                at + ") = " + tmp + ";\n";
                     }
                 }
-                return "    *(" + at + ") = " + expr + ";\n";
+                return "    *(" + at + ") = p7_java_of_native(" +
+                       expr + ");\n";
             };
             if (glue.ownerIsProxy && glue.hasSelf) {
                 std::vector<std::string> dp = descParams(glue.descriptor);
@@ -16603,6 +16874,7 @@ static int runBuildTApk(int argc,char**argv){
     //   DeleteGlobalRef index 22   offset 176
     //   NewObjectA      index 30   offset 240
     //   GetObjectClass  index 31   offset 248
+    //   IsInstanceOf    index 32   offset 256
     //   GetMethodID     index 33   offset 264
     //   CallObjectMethodA index 36 offset 288
     //   CallBooleanMethodA index 39 offset 312

@@ -20,9 +20,14 @@
 #      without --placeholder-externals the build fails naming
 #      the disposition; with it, the placeholder trap is
 #      logged by name and the APK builds. Never faked.
+#   4. 对象 slot crossing (device crash 2026-12-13, all three
+#      templates, both carriers): 文本/scalar passed to an
+#      对象 parameter was packed raw into the Object jvalue
+#      slot (DecodeGlobal SIGSEGV in the 弹出提示 leaf).
 # Old-fail: with ASTER_OLD set (pre-fix binary), fixtures 1/2
-# fail with the old errors and fixture 3's error does not name
-# the placeholder disposition.
+# fail with the old errors, fixture 3's error does not name
+# the placeholder disposition, and fixture 4's .so (both
+# carriers) has the leaf descriptor but no conversion helpers.
 # Env: ASTER (default build/aster; built under flock if
 # missing), ASTER_OLD (optional pre-fix binary).
 set -eu
@@ -297,6 +302,90 @@ grep -q "placeholder trap java-import tdr.util.TDRSender" "$WORK/tdr-ph.out" \
     || { cat "$WORK/tdr-ph.out"; fail "TDRSender placeholder logged by name"; }
 pass "TDRSender fail-closed by name; explicit placeholder trap logged"
 
+# --- 4. 对象 slot crossing (device crash 2026-12-13) ----------------
+# new_default/old_md device SIGSEGV: art DecodeGlobal <-
+# CallStaticVoidMethodA <- p7_leaf_1943+664, the
+# 安卓环境.弹出提示 leaf (Landroid/content/Context;
+# Ljava/lang/Object;Z)V. The template passes a string literal
+# to 内容: 对象; the native 文本 char* was packed raw into the
+# Object jvalue slot. Fix: 对象/变体型 slots hold jobjects;
+# 文本/scalar -> 对象 converts in t_lowering convertValue
+# (bootstrap JNI helpers), 对象 -> 文本/scalar converts back,
+# and the leaf pack resolves a peer native half upcast to
+# 对象. Host assertion (independent of the emitter): the
+# packaged .so, both carriers, exports the conversion helpers
+# and still carries the exact leaf descriptor; the pre-fix
+# binary's .so has the descriptor but no conversion helpers
+# (old-fail below), which is the crash shape.
+cat > "$WORK/object-slot.t" <<'EOF'
+@导入Java("android.content.Context")
+@指代类("android.content.Context")
+@禁止创建对象
+类 演示环境
+	方法 弹出提示(内容 : 对象, 长时显示 : 逻辑型 = 假)
+		code android.widget.Toast.makeText(#this, String.valueOf(#内容), #长时显示 ? 1 : 0).show();
+	结束 方法
+结束 类
+类 启动演示
+	变量 环境 : 演示环境
+	方法 创建完毕()
+		环境.弹出提示([[你好，结绳！]])
+		变量 标记 : 对象 = [[tag-text]]
+		变量 回读 : 文本 = 标记
+		变量 数字标记 : 对象 = 42
+		变量 数字回读 : 整数 = 数字标记
+		变量 逻辑标记 : 对象 = 真
+		变量 逻辑回读 : 逻辑型 = 逻辑标记
+		变量 小数标记 : 对象 = 1.5
+		变量 小数回读 : 小数 = 小数标记
+		环境.弹出提示(回读)
+		环境.弹出提示(123)
+		环境.弹出提示(真)
+		接收字节集(标记)
+	结束 方法
+	方法 接收字节集(数据 : 字节[])
+	结束 方法
+结束 类
+EOF
+for carrier in activity native; do
+    "$ASTER" build-t-apk --carrier $carrier \
+        --placeholder-externals \
+        --runtime-dir "$REPO/src/runtime" \
+        --package com.example.objectslot --label objectslot \
+        --so-name tpl "$WORK/object-slot.t" \
+        -o "$WORK/object-slot-$carrier.apk" \
+        > "$WORK/object-slot-$carrier.out" 2>&1 \
+        || { cat "$WORK/object-slot-$carrier.out"; \
+             fail "object-slot build-t-apk $carrier"; }
+    "$ASTER" verify-t-apk "$WORK/object-slot-$carrier.apk" \
+        > "$WORK/object-slot-$carrier-verify.out" 2>&1 \
+        || { cat "$WORK/object-slot-$carrier-verify.out"; \
+             fail "object-slot verify-t-apk $carrier"; }
+    grep -q "^PASS verify-t-apk" \
+        "$WORK/object-slot-$carrier-verify.out" \
+        || fail "object-slot verify PASS line $carrier"
+    python3 - "$WORK/object-slot-$carrier.apk" <<'PYEOF3'
+import re, struct, sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+so = z.read("lib/arm64-v8a/libtpl.so")
+# Exact crash-shape leaf descriptor must be present.
+assert b"(Landroid/content/Context;Ljava/lang/Object;Z)V" in so, \
+    "toast leaf descriptor missing"
+# Conversion helpers must be defined symbols in .dynsym/.symtab
+# string tables (name presence in the .so is the host-visible
+# evidence the conversion call sites were emitted and linked).
+for name in (b"__aster_cn_t_text_to_object",
+             b"__aster_cn_t_object_to_text",
+             b"__aster_cn_t_box_int",
+             b"__aster_cn_t_box_float",
+             b"__aster_cn_t_unbox_int",
+             b"__aster_cn_t_unbox_float"):
+    assert name in so, name
+print("object-slot helpers present in libtpl.so")
+PYEOF3
+    pass "object-slot conversion helpers linked ($carrier)"
+done
+
 # --- old-fail ---------------------------------------------------------
 if [ -n "${ASTER_OLD:-}" ]; then
     if "$ASTER_OLD" build-t --so "$WORK/await-void.t" \
@@ -315,6 +404,60 @@ if [ -n "${ASTER_OLD:-}" ]; then
     fi
     grep -q "unknown annotation @布局配置" "$WORK/layout-old.out" \
         || { cat "$WORK/layout-old.out"; fail "old layout error shape"; }
-    pass "old-fail: await ptr slot / @主题配置.* / @布局配置 on pre-fix binary"
+    # Object-slot crash shape: the pre-fix binary builds the
+    # crash-shape fixture (the crash is at runtime) but its
+    # .so, both carriers, has the toast leaf descriptor and
+    # none of the conversion helpers -- the raw char* pack
+    # that segfaulted in DecodeGlobal on device. (The full
+    # fixture's 对象 -> 整数 read-back does not even
+    # typecheck pre-fix: expected i32, got ptr.)
+    cat > "$WORK/object-slot-old.t" <<'EOF'
+@导入Java("android.content.Context")
+@指代类("android.content.Context")
+@禁止创建对象
+类 演示环境
+	方法 弹出提示(内容 : 对象, 长时显示 : 逻辑型 = 假)
+		code android.widget.Toast.makeText(#this, String.valueOf(#内容), #长时显示 ? 1 : 0).show();
+	结束 方法
+结束 类
+类 启动演示
+	变量 环境 : 演示环境
+	方法 创建完毕()
+		环境.弹出提示([[你好，结绳！]])
+		环境.弹出提示(123)
+	结束 方法
+结束 类
+EOF
+    for carrier in activity native; do
+        if ! "$ASTER_OLD" build-t-apk --carrier $carrier \
+            --placeholder-externals \
+            --runtime-dir "$REPO/src/runtime" \
+            --package com.example.objectslot --label objectslot \
+            --so-name tpl "$WORK/object-slot-old.t" \
+            -o "$WORK/object-slot-old-$carrier.apk" \
+            > "$WORK/object-slot-old-$carrier.out" 2>&1; then
+            # Older still: 对象 -> 整数 read-back does not even
+            # typecheck pre-fix (expected i32, got ptr).
+            grep -q "type mismatch initializing '数字回读'" \
+                "$WORK/object-slot-old-$carrier.out" \
+                || { cat "$WORK/object-slot-old-$carrier.out"; \
+                     fail "old object-slot build $carrier"; }
+            echo "old object-slot build fails sema ($carrier)"
+            continue
+        fi
+        python3 - "$WORK/object-slot-old-$carrier.apk" <<'PYEOF4'
+import sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+so = z.read("lib/arm64-v8a/libtpl.so")
+assert b"(Landroid/content/Context;Ljava/lang/Object;Z)V" in so, \
+    "old toast leaf descriptor missing"
+for name in (b"__aster_cn_t_text_to_object",
+             b"__aster_cn_t_box_int"):
+    assert name not in so, \
+        "pre-fix .so unexpectedly has %s" % name
+print("old object-slot crash shape confirmed")
+PYEOF4
+    done
+    pass "old-fail: await ptr slot / @主题配置.* / @布局配置 / object-slot raw pack on pre-fix binary"
 fi
 echo "check-template-fix: ALL PASS"
