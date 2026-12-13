@@ -34,7 +34,20 @@
 #   8. Old-fail: with ASTER_OLD set (pre-P7g binary) there is
 #      no build-java-dex command and the 79 program reports
 #      the old placeholder count 170.
-# Env: ASTER, ASTER_OLD, P7_DEMO_OUT.
+#   9. Device-fix regression (P7g dual-carrier device FAIL):
+#      every value was true but msg arrived bracketed
+#      ([p7g-probe]) -- a code leaf's .t long text [[...]] was
+#      decoded like a Java quoted literal (one char stripped
+#      per end). The new demo DEX must carry the exact string
+#      "p7g-probe" and no "[p7g-probe]"; the demo judgment is
+#      simulated at the device-observed values: new msg PASS,
+#      old bracketed msg FAIL, mutated msg FAIL (exact match
+#      not relaxed). With OLD_P7_EXTRA_ACTIVITY_APK /
+#      OLD_P7_EXTRA_NATIVE_APK set, the archived device-failed
+#      packages must show the bracketed DEX string and judge
+#      FAIL (old-fail).
+# Env: ASTER, ASTER_OLD, P7_DEMO_OUT,
+#      OLD_P7_EXTRA_ACTIVITY_APK, OLD_P7_EXTRA_NATIVE_APK.
 set -eu
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 cd "$REPO"
@@ -416,6 +429,62 @@ python3 "$WORK/dex-check.py" "$WORK/extra.dex" "$WORK/shapes.dex" \
     "$WORK/p7-extra-activity.apk" "$WORK/p7-extra-native.apk" \
     "$WORK/p7-alldeps.apk" || fail "independent DEX parse"
 pass "independent DEX parse (extra/shapes/demo/all-deps)"
+
+echo "== device-fix: long-text probe exact, judgment old/new/mutant =="
+python3 - "$WORK/p7-extra-activity.apk" \
+    "$WORK/p7-extra-native.apk" \
+    "${OLD_P7_EXTRA_ACTIVITY_APK:-}" \
+    "${OLD_P7_EXTRA_NATIVE_APK:-}" <<'PYEOF' || fail "long-text probe judgment assertions"
+import sys, zipfile
+# DEX string_data_item: uleb128 utf16 length + MUTF-8 + NUL.
+EXACT = b"\x09p7g-probe\x00"
+BRACKETED = b"\x0b[p7g-probe]\x00"
+EXPECTED = "java.lang.RuntimeException: p7g-probe"
+def probe_of(path):
+    z = zipfile.ZipFile(path)
+    dex = b"".join(z.read(n) for n in z.namelist()
+                   if n.endswith(".dex"))
+    so = b"".join(z.read(n) for n in z.namelist()
+                  if n.endswith(".so"))
+    # The .t-side expectation in the .so is unbracketed in both
+    # old and new packages; only the DEX probe constant moved.
+    assert EXPECTED.encode() in so, (path, "expected msg in .so")
+    if BRACKETED in dex:
+        assert EXACT not in dex, (path, "both probe forms")
+        return "[p7g-probe]"
+    assert EXACT in dex, (path, "exact probe string missing")
+    return "p7g-probe"
+def judge(msg):
+    # Demo 判定 at the device-observed true values (score=313
+    # extra=17 dep=42 order=1234 result=42 worker=0 resume=1
+    # fail=-15); only msg varies. Exact equality, as in main.t.
+    return msg == EXPECTED
+for path in sys.argv[1:3]:
+    msg = "java.lang.RuntimeException: " + probe_of(path)
+    assert judge(msg), (path, msg)
+    print(path, "new probe exact, judgment PASS msg=" + msg)
+# Old behaviour (pre-fix decode of [[p7g-probe]]) judges FAIL.
+assert not judge("java.lang.RuntimeException: [p7g-probe]")
+print("simulated old bracketed msg judgment FAIL")
+# Mutated messages still FAIL: exact match was not relaxed.
+for mutant in ("java.lang.RuntimeException: p7g-probeX",
+               "java.lang.RuntimeException: p7g-prob",
+               "java.lang.RuntimeException:p7g-probe",
+               "java.lang.IllegalStateException: p7g-probe",
+               "p7g-probe", ""):
+    assert not judge(mutant), mutant
+print("mutated msg judgment FAIL (exact match kept)")
+for path in sys.argv[3:5]:
+    if not path:
+        continue
+    msg = "java.lang.RuntimeException: " + probe_of(path)
+    assert msg == "java.lang.RuntimeException: [p7g-probe]", \
+        (path, msg)
+    assert not judge(msg), (path, msg)
+    print(path, "archived old package bracketed, judgment FAIL")
+print("long-text probe judgment check ok")
+PYEOF
+pass "long-text probe exact (new PASS / old FAIL / mutant FAIL)"
 
 DEXDUMP="$HOME/workspace/aster-tiecode-plugin/tools/android-14/dexdump"
 if [ -x "$DEXDUMP" ]; then

@@ -1142,6 +1142,18 @@ struct Compiler {
 
     // -- literals ---------------------------------------------------
     static std::string decodeJavaString(const std::string& raw) {
+        // .t long text [[...]] written inside a code leaf arrives
+        // as the raw token text (t_code_a keeps literalText as
+        // written, kind "string"). Its content is raw (no escapes,
+        // t_lexer lexLongString), so strip both bracket pairs and
+        // return the content verbatim. Stripping one char per end
+        // like a quoted literal turned [[p7g-probe]] into the DEX
+        // constant "[p7g-probe]" (P7g device FAIL: every value
+        // true, msg bracketed). A Java quoted literal starts with
+        // '"' (char with '\''), never "[[", so this is unambiguous.
+        if (raw.size() >= 4 && raw[0] == '[' && raw[1] == '[' &&
+            raw[raw.size() - 2] == ']' && raw[raw.size() - 1] == ']')
+            return raw.substr(2, raw.size() - 4);
         // raw includes the surrounding quotes (or char quotes).
         std::string out;
         size_t i = 1;
