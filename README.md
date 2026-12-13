@@ -139,7 +139,7 @@ does not optimize. The full rules are in
 
 The gate enforces an exit-code protocol: **0 = PASS**, **77 = the whole
 suite could not run** (a `SKIP: <reason>` line is mandatory), and anything
-else = FAIL. The gate now runs **192** suites — the count in
+else = FAIL. The gate now runs **196** suites — the count in
 `DEFAULT_SUITES` in `tests/ci.sh` — and `tests/coverage-checks.sh` floors
 `src/aster.cpp` line coverage at **80%**. `tests/mutation-score-checks.sh`
 censuses the standardized mutation corpus — 43 suites declaring 266 mutant builds — and a green gate reports **266/266 caught**.

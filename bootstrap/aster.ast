@@ -42,7 +42,7 @@
 
 // ---- BEGIN GENERATED: lexer names (bootstrap/gen_lexer_names.py) ----
 // The 86 token kinds, numbered exactly as `enum class TK`
-// in src/aster.cpp. Regenerate: python3 bootstrap/gen_lexer_names.py
+// in src/common/ast.h + src/lexer/lexer.h. Regenerate: python3 bootstrap/gen_lexer_names.py
 let K_End: i32 = 0;
 let K_Ident: i32 = 1;
 let K_Number: i32 = 2;

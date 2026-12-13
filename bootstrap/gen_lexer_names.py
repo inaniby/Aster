@@ -15,7 +15,7 @@ Deterministic and idempotent: running it twice changes nothing. The region
 inside bootstrap/aster.ast is replaced in place between the BEGIN/END markers;
 hand-written code is never touched.
 
-Before emitting, the list is cross-checked against src/aster.cpp itself — the
+Before emitting, the list is cross-checked against src/common/ast.h + src/lexer/lexer.h itself — the
 `enum class TK` order and the lexer's keyword chain — so a token set that
 drifts between this file and the host compiler fails here rather than in the
 differential suite.
@@ -32,7 +32,7 @@ import re
 import sys
 
 # ---------------------------------------------------------------------------
-# The token kinds, in the exact order of `enum class TK` in src/aster.cpp.
+# The token kinds, in the exact order of `enum class TK` in src/common/ast.h + src/lexer/lexer.h.
 # The number is part of the contract (LEXER-SPEC.md §2): the dump prints the
 # name, but both implementations and this generator key off the number.
 # ---------------------------------------------------------------------------
@@ -109,7 +109,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 ASTER_PATH = os.path.join(HERE, "aster.ast")
 HEADER_PATH = os.path.join(ROOT, "tests", "lexer_names.h")
-CPP_PATH = os.path.join(ROOT, "src", "aster.cpp")
+CPP_PATHS = [os.path.join(ROOT, "src", "common", "ast.h"),
+             os.path.join(ROOT, "src", "lexer", "lexer.h")]
 
 BEGIN = "// ---- BEGIN GENERATED: lexer names (bootstrap/gen_lexer_names.py) ----"
 END = "// ---- END GENERATED: lexer names ----"
@@ -150,16 +151,19 @@ def check_list():
 
 
 # ---------------------------------------------------------------------------
-# Cross-checks against src/aster.cpp. The Python is the source of truth, so
+# Cross-checks against src/common/ast.h + src/lexer/lexer.h. The Python is the source of truth, so
 # these run Python -> C++ : if the host compiler's enum or keyword chain has
 # moved, this file has to be updated first, and it says so.
 # ---------------------------------------------------------------------------
 def cpp_text():
-    try:
-        with open(CPP_PATH, "r", encoding="utf-8") as f:
-            return f.read()
-    except OSError:
-        return ""
+    parts = []
+    for path in CPP_PATHS:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                parts.append(f.read())
+        except OSError:
+            pass
+    return "\n".join(parts)
 
 
 def cpp_enum_tokens():
@@ -167,7 +171,7 @@ def cpp_enum_tokens():
     src = cpp_text()
     m = re.search(r"enum\s+class\s+TK\s*\{(.*?)\}\s*;", src, re.S)
     if not m:
-        die("cannot find `enum class TK` in src/aster.cpp")
+        die("cannot find `enum class TK` in src/common/ast.h + src/lexer/lexer.h")
     body = re.sub(r"/\*.*?\*/", " ", m.group(1), flags=re.S)
     body = re.sub(r"//[^\n]*", " ", body)
     return [t for t in re.split(r"[,\s]+", body) if t]
@@ -178,7 +182,7 @@ def cpp_keyword_pairs():
     src = cpp_text()
     pairs = re.findall(r'x=="([a-z0-9]+)"\)k=TK::(\w+)', src)
     if not pairs:
-        die("cannot find the lexer's keyword chain in src/aster.cpp")
+        die("cannot find the lexer's keyword chain in src/common/ast.h + src/lexer/lexer.h")
     return pairs
 
 
@@ -187,11 +191,11 @@ def check_against_cpp():
     if enum_names != TOKENS:
         only_cpp = [n for n in enum_names if n not in TOKENS]
         only_py = [n for n in TOKENS if n not in enum_names]
-        die("`enum class TK` in src/aster.cpp disagrees with TOKENS\n"
-            "    in src/aster.cpp only: %s\n"
+        die("`enum class TK` in src/common/ast.h + src/lexer/lexer.h disagrees with TOKENS\n"
+            "    in src/common/ast.h + src/lexer/lexer.h only: %s\n"
             "    in this file only:     %s\n"
             "The Python list is the source of truth (LEXER-SPEC.md §12): "
-            "update it here first, then src/aster.cpp."
+            "update it here first, then src/common/ast.h + src/lexer/lexer.h."
             % (only_cpp or "nothing", only_py or "nothing"))
     pairs = cpp_keyword_pairs()
     # The host chain holds the reserved words only; the context keywords
@@ -200,8 +204,8 @@ def check_against_cpp():
     # bootstrap lexer and the C twin reserve.
     host_keywords = [p for p in KEYWORDS if p not in CONTEXT_KEYWORDS]
     if pairs != host_keywords:
-        die("the lexer's keyword chain in src/aster.cpp disagrees with "
-            "KEYWORDS minus CONTEXT_KEYWORDS\n    src/aster.cpp: %s\n    this file:     %s"
+        die("the lexer's keyword chain in src/common/ast.h + src/lexer/lexer.h disagrees with "
+            "KEYWORDS minus CONTEXT_KEYWORDS\n    src/common/ast.h + src/lexer/lexer.h: %s\n    this file:     %s"
             % (pairs, host_keywords))
 
 
@@ -212,7 +216,7 @@ def aster_region():
     lines = [BEGIN]
     lines.append("// The %d token kinds, numbered exactly as `enum class TK`"
                  % TOKEN_COUNT)
-    lines.append("// in src/aster.cpp. Regenerate: python3 "
+    lines.append("// in src/common/ast.h + src/lexer/lexer.h. Regenerate: python3 "
                  "bootstrap/gen_lexer_names.py")
     for i, name in enumerate(TOKENS):
         lines.append("let K_%s: i32 = %d;" % (name, i))

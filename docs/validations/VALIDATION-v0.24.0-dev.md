@@ -22,7 +22,7 @@ an APK, and elf/obj/so products embed no version string).
 - Post-merge directed verification (strict -O2 -Werror rebuild,
   tools/check-*.sh directed suites, 8-sample three-diff) is recorded in
   `~/workspace/aster-adapt-t/P8-LOG.md`.
-- The full gate (tests/ci.sh, 192 suites) runs at the nightly 01:00
+- The full gate (tests/ci.sh, 196 suites) runs at the nightly 01:00
   slot; push to origin follows a green gate (S4-AT-44/45). Known
   pre-existing staleness the gate will surface: ~540 source-guard greps
   in 64 suites still name `src/aster.cpp` for strings that moved to
