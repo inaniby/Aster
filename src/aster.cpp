@@ -14130,6 +14130,95 @@ fn p7_java_of_native(native: ptr) : ptr {
     if (ref != z) { return ref; }
     return native;
 }
+// Template device crash round 2 (2026-12-13): the entry window
+// native half (p4_on_create new_class) has no peer half and no
+// slot binding to the carrier Activity, so a proxy-owner leaf
+// （安卓环境.弹出提示 / 安卓窗口.申请所有权限） packed the native
+// heap pointer as the Context/Activity jobject. ART decodes an
+// invalid indirect reference to null: 申请所有权限 NPE was
+// swallowed by its try/catch (no permission dialog) and
+// Toast.makeText(null, ...) faulted in Toast.<init> (0x428).
+// The 文本->对象 conversion was not at fault (JNIEnv present,
+// String.valueOf entered). Resolution for a Context-family
+// proxy receiver/argument, in order: slot peer half when it is
+// really an instance of the descriptor class (a 窗口 peer half
+// extends Object, not Context, so a blind slot hit is wrong
+// after an instance leaf lazily created it); the value itself
+// when it already is such a jobject （取全局环境/取安卓环境
+// results); the carrier Activity (the only real Activity in
+// this carrier model) for Context/Activity descriptors.
+// fallback: 0 = no carrier (Application/Service/
+// BroadcastReceiver/AppCompatActivity -- the carrier is none
+// of those, fail closed), 1 = carrier even for a null self
+// （环境 variable never assigned), 2 = carrier only for a
+// non-null native argument (an explicit 空 argument stays
+// null). Returns null when nothing resolves; the leaf glue
+// logs and returns the zero value instead of packing a bogus
+// reference. IsInstanceOf on a native pointer is safe in the
+// same way the crash proved: ART decodes the invalid indirect
+// reference to null and answers false.
+fn p7_is_instance_of(env: ptr, obj: ptr, binary: ptr) : i32 {
+    let z: ptr = 0;
+    if (obj == z) { return 0; }
+    let cls: ptr = p4_find_class(env, binary);
+    if (cls == z) { return 0; }
+    let is_inst: fn(ptr, ptr, ptr) : i32 = p4_fn(env, 256);
+    let r: i32 = is_inst(env, obj, cls);
+    let bad: i32 = p4_check(env);
+    return r;
+}
+fn p7_proxy_receiver(env: ptr, native: ptr, binary: ptr,
+                     fallback: i32) : ptr {
+    let z: ptr = 0;
+    let ref: ptr = p7_ref_of_native(native);
+    if (ref != z && p7_is_instance_of(env, ref, binary) != 0) {
+        return ref;
+    }
+    if (native != z &&
+        p7_is_instance_of(env, native, binary) != 0) {
+        return native;
+    }
+    if (fallback == 1 ||
+        (fallback == 2 && native != z)) {
+        if (g_p4_activity != z) { return g_p4_activity; }
+    }
+    if (native != z || fallback == 1) {
+        let pos: i32 = 0;
+        pos = p7_copy_str(g_p7_fail_buf, pos,
+            "p7 proxy receiver unresolved for ");
+        pos = p7_copy_str(g_p7_fail_buf, pos, binary);
+        pos = p7_copy_str(g_p7_fail_buf, pos,
+            " (native half has no Java half of that type, no carrier fallback)");
+        p4_show_log(g_p7_fail_buf);
+    }
+    return z;
+}
+// 窗口组件 family: the peer holds `protected Context context`
+// set by its (Context) constructor in the host model, but
+// p7_create uses the no-arg constructor, so 取安卓环境()
+// returned null and every Context leaf on a component (or on
+// the environment taken from it) hit the same null-Context
+// shape. Seed a still-null context field from the carrier
+// Activity at peer creation; peers without the field probe
+// fail with a cleared exception and are untouched, and a
+// context set by a @code constructor is never overwritten.
+// GetObjectField index 95 offset 760, SetObjectField index
+// 104 offset 832 (NDK jni.h, asserted by
+// check-p4-jni-offsets.py).
+fn p7_seed_context_field(env: ptr, peer: ptr, cls: ptr) : void {
+    let z: ptr = 0;
+    if (g_p4_activity == z || peer == z || cls == z) { return; }
+    let get_field: fn(ptr, ptr, ptr, ptr) : ptr = p4_fn(env, 752);
+    let fid: ptr = get_field(env, cls, "context",
+                             "Landroid/content/Context;");
+    if (fid == z || p4_check(env) != 0) { return; }
+    let get_obj: fn(ptr, ptr, ptr) : ptr = p4_fn(env, 760);
+    let cur: ptr = get_obj(env, peer, fid);
+    if (p4_check(env) != 0 || cur != z) { return; }
+    let set_obj: fn(ptr, ptr, ptr, ptr) : void = p4_fn(env, 832);
+    set_obj(env, peer, fid, g_p4_activity);
+    let bad: i32 = p4_check(env);
+}
 fn p7_runnable_field(env: ptr, self: ptr, name: ptr) : i64 {
     let z: ptr = 0;
     let get_class: fn(ptr, ptr) : ptr = p4_fn(env, 248);
@@ -15500,6 +15589,7 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                "        return p7_create_fail(" + failName +
                ", \"set-handle\");\n"
                "    }\n"
+               "    p7_seed_context_field(env, peer, cls);\n"
                "    return peer;\n"
                "}\n";
     }
@@ -15640,6 +15730,59 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                     return "    store_i64(" + at + ", i64(" +
                            (isSelf ? std::string("i32(self)") : expr) +
                            "));\n";
+                // Context-family proxy receiver/argument
+                // (template crash round 2): the native half of
+                // a 窗口/安卓环境 instance is not a jobject and
+                // its slot peer half (when an instance leaf
+                // lazily created one) is not a Context either;
+                // resolve through p7_proxy_receiver (slot half
+                // if really that type, else the value itself
+                // if already a jobject, else the carrier
+                // Activity for Context/Activity). Unresolved
+                // fails the leaf with a log instead of packing
+                // a bogus reference that ART decodes to a null
+                // Context (Toast.<init> fault 0x428). An
+                // explicit null argument stays null.
+                {
+                    static const std::map<std::string, int>
+                        kContextFamily = {
+                            {"Landroid/content/Context;", 1},
+                            {"Landroid/app/Activity;", 1},
+                            {"Landroidx/appcompat/app/"
+                             "AppCompatActivity;", 0},
+                            {"Landroid/app/Application;", 0},
+                            {"Landroid/app/Service;", 0},
+                            {"Landroid/content/"
+                             "BroadcastReceiver;", 0},
+                        };
+                    auto fam = kContextFamily.find(desc);
+                    if (fam != kContextFamily.end()) {
+                        std::string binary =
+                            desc.substr(1, desc.size() - 2);
+                        int fallback = fam->second == 0
+                                           ? 0
+                                           : (isSelf ? 1 : 2);
+                        std::string tmp = "a_ctx_" +
+                            std::to_string(slot - 1);
+                        std::string code =
+                            "    let " + tmp +
+                            ": ptr = p7_proxy_receiver(env, " +
+                            expr + ", \"" + binary + "\", " +
+                            std::to_string(fallback) + ");\n";
+                        if (isSelf)
+                            code += "    if (" + tmp +
+                                    " == z) { " + failRet() +
+                                    " }\n";
+                        else
+                            code += "    if (" + tmp +
+                                    " == z && " + expr +
+                                    " != z) { " + failRet() +
+                                    " }\n";
+                        code += "    *(" + at + ") = " + tmp +
+                                ";\n";
+                        return code;
+                    }
+                }
                 // P7f: a peer-typed argument crosses as its
                 // Java half (created lazily around the native
                 // half when absent, like an instance receiver);
@@ -16898,9 +17041,11 @@ static int runBuildTApk(int argc,char**argv){
     //   CallStaticDoubleMethodA index 140 offset 1120
     //   CallStaticVoidMethodA index 143 offset 1144
     //   GetFieldID      index 94   offset 752
+    //   GetObjectField  index 95   offset 760
     //   GetBooleanField index 96   offset 768
     //   GetIntField     index 100  offset 800
     //   GetLongField    index 101  offset 808
+    //   SetObjectField  index 104  offset 832
     //   SetBooleanField index 105  offset 840
     //   SetIntField     index 109  offset 872
     //   SetLongField    index 110  offset 880

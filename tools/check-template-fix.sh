@@ -28,8 +28,22 @@
 # fail with the old errors, fixture 3's error does not name
 # the placeholder disposition, and fixture 4's .so (both
 # carriers) has the leaf descriptor but no conversion helpers.
+#   5. Context receiver (device crash round 2, 2026-12-13):
+#      the entry window native half had no slot binding to the
+#      carrier Activity, so proxy-owner leaves packed the
+#      native heap pointer as the Context/Activity jobject;
+#      ART decoded the invalid indirect reference to null
+#      (申请所有权限 NPE swallowed by try/catch, Toast.makeText
+#      null Context fault 0x428 in Toast.<init>). Fix:
+#      p7_proxy_receiver resolution at leaf pack (slot half if
+#      really that type / value itself if already a jobject /
+#      carrier Activity for Context/Activity, fail-closed log
+#      otherwise) for proxy self and Context-family arguments,
+#      plus p7_seed_context_field seeding a 窗口组件 peer's
+#      still-null context field from the carrier at creation.
 # Env: ASTER (default build/aster; built under flock if
-# missing), ASTER_OLD (optional pre-fix binary).
+# missing), ASTER_OLD (optional pre-fix binary for 1-4),
+# ASTER_OLD_CTX (optional pre-Context-fix binary for 5).
 set -eu
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 cd "$REPO"
@@ -386,6 +400,154 @@ PYEOF3
     pass "object-slot conversion helpers linked ($carrier)"
 done
 
+
+# --- 5. Context receiver (device crash round 2) ---------------------
+# Fixture mirrors the template shape: entry class deriving from
+# a Context proxy （演示环境） through an Activity proxy
+# （演示窗口）, 申请权限-shaped leaf first (its NPE was swallowed
+# on device), then 弹出提示 with a 文本 literal; plus the same
+# Context acquisition forms: Context-typed argument （本对象
+# passed as 环境）, component 取安卓环境() (peer context field),
+# and 取全局环境() result used as receiver. Host assertion
+# (independent of the emitter): the packaged .so, both
+# carriers, carries the exact leaf descriptors and real BL
+# call sites to p7_proxy_receiver / p7_seed_context_field
+# (ELF symtab + AArch64 BL scan in Python); the pre-fix
+# binary's .so has the descriptors but no such helper or call
+# site -- the raw native-pointer pack that decoded to a null
+# Context on device (old-fail under ASTER_OLD_CTX below).
+cat > "$WORK/context-receiver.t" <<'EOF'
+@导入Java("android.content.Context")
+@指代类("android.content.Context")
+@禁止创建对象
+类 演示环境
+	方法 弹出提示(内容 : 对象, 长时显示 : 逻辑型 = 假)
+		code android.widget.Toast.makeText(#this, String.valueOf(#内容), #长时显示 ? 1 : 0).show();
+	结束 方法
+	方法 取全局环境() : 演示环境
+		code return #this.getApplicationContext();
+	结束 方法
+结束 类
+@导入Java("android.app.Activity")
+@指代类("android.app.Activity")
+@禁止创建对象
+类 演示窗口 : 演示环境
+	方法 申请演示权限(请求码 : 整数 = 1)
+		@code
+		try { #this.requestPermissions(new String[0], #请求码); } catch (Exception e) { e.printStackTrace(); }
+		@end
+	结束 方法
+	方法 以环境弹出(环境 : 演示环境, 内容 : 对象)
+		code android.widget.Toast.makeText(#环境, String.valueOf(#内容), 0).show();
+	结束 方法
+结束 类
+类 演示组件
+	@code
+	protected android.content.Context context;
+	@end
+	方法 取安卓环境() : 演示环境
+		code return context;
+	结束 方法
+结束 类
+类 启动演示 : 演示窗口
+	事件 启动演示:创建完毕()
+		申请演示权限()
+		弹出提示([[你好，结绳！]])
+		以环境弹出(本对象, [[参数环境]])
+		变量 组件 : 演示组件 = 创建 演示组件()
+		组件.取安卓环境().弹出提示([[组件环境]])
+		取全局环境().弹出提示([[全局环境]])
+	结束 事件
+结束 类
+EOF
+cat > "$WORK/check-context-so.py" <<'PYEOF5'
+import struct, sys, zipfile
+# usage: check-context-so.py <apk> <new|old>
+z = zipfile.ZipFile(sys.argv[1])
+so = z.read("lib/arm64-v8a/libtpl.so")
+mode = sys.argv[2]
+for desc in (b"(Landroid/content/Context;Ljava/lang/Object;Z)V",
+             b"(Landroid/app/Activity;I)V"):
+    assert desc in so, desc
+# ELF64 section/symbol parse (independent of the emitter).
+e_shoff = struct.unpack_from("<Q", so, 0x28)[0]
+e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", so, 0x3A)
+secs = []
+for i in range(e_shnum):
+    off = e_shoff + i * e_shentsize
+    name, typ = struct.unpack_from("<II", so, off)
+    addr, offset, size = struct.unpack_from("<QQQ", so, off + 16)
+    link, entsize = struct.unpack_from("<I", so, off + 40)[0], \
+        struct.unpack_from("<Q", so, off + 56)[0]
+    secs.append((name, typ, addr, offset, size, link, entsize))
+shstr = secs[e_shstrndx]
+def sec_name(sec):
+    start = shstr[3] + sec[0]
+    end = so.index(b"\0", start)
+    return so[start:end].decode()
+syms = {}
+text = None
+for sec in secs:
+    if sec_name(sec) == ".text":
+        text = sec
+    if sec[1] == 2:  # SHT_SYMTAB
+        strsec = secs[sec[5]]
+        for j in range(sec[4] // sec[6]):
+            off = sec[3] + j * sec[6]
+            nm = struct.unpack_from("<I", so, off)[0]
+            val = struct.unpack_from("<Q", so, off + 8)[0]
+            if nm:
+                start = strsec[3] + nm
+                end = so.index(b"\0", start)
+                syms[so[start:end].decode()] = val
+assert text is not None
+def bl_calls(target):
+    n = 0
+    for k in range(0, text[4] - 3, 4):
+        w = struct.unpack_from("<I", so, text[3] + k)[0]
+        if w & 0xFC000000 == 0x94000000:
+            imm = w & 0x03FFFFFF
+            if imm & 0x02000000:
+                imm -= 0x04000000
+            if text[2] + k + imm * 4 == target:
+                n += 1
+    return n
+if mode == "new":
+    assert b"p7 proxy receiver unresolved for " in so
+    for name in ("p7_proxy_receiver", "p7_seed_context_field"):
+        assert name in syms, name
+        calls = bl_calls(syms[name])
+        assert calls >= 1, (name, calls)
+        print("%s: %d BL call site(s)" % (name, calls))
+else:
+    for name in ("p7_proxy_receiver", "p7_seed_context_field"):
+        assert name not in syms, \
+            "pre-fix .so unexpectedly has %s" % name
+    print("old context-receiver crash shape confirmed")
+PYEOF5
+for carrier in activity native; do
+    "$ASTER" build-t-apk --carrier $carrier \
+        --placeholder-externals \
+        --runtime-dir "$REPO/src/runtime" \
+        --package com.example.contextfix --label contextfix \
+        --so-name tpl "$WORK/context-receiver.t" \
+        -o "$WORK/context-receiver-$carrier.apk" \
+        > "$WORK/context-receiver-$carrier.out" 2>&1 \
+        || { cat "$WORK/context-receiver-$carrier.out"; \
+             fail "context-receiver build-t-apk $carrier"; }
+    "$ASTER" verify-t-apk "$WORK/context-receiver-$carrier.apk" \
+        > "$WORK/context-receiver-$carrier-verify.out" 2>&1 \
+        || { cat "$WORK/context-receiver-$carrier-verify.out"; \
+             fail "context-receiver verify-t-apk $carrier"; }
+    grep -q "^PASS verify-t-apk" \
+        "$WORK/context-receiver-$carrier-verify.out" \
+        || fail "context-receiver verify PASS line $carrier"
+    python3 "$WORK/check-context-so.py" \
+        "$WORK/context-receiver-$carrier.apk" new \
+        || fail "context-receiver .so call sites $carrier"
+    pass "context receiver resolution linked ($carrier)"
+done
+
 # --- old-fail ---------------------------------------------------------
 if [ -n "${ASTER_OLD:-}" ]; then
     if "$ASTER_OLD" build-t --so "$WORK/await-void.t" \
@@ -459,5 +621,24 @@ print("old object-slot crash shape confirmed")
 PYEOF4
     done
     pass "old-fail: await ptr slot / @主题配置.* / @布局配置 / object-slot raw pack on pre-fix binary"
+fi
+
+# --- old-fail: Context receiver (pre-round-2 binary) ----------------
+if [ -n "${ASTER_OLD_CTX:-}" ]; then
+    for carrier in activity native; do
+        "$ASTER_OLD_CTX" build-t-apk --carrier $carrier \
+            --placeholder-externals \
+            --runtime-dir "$REPO/src/runtime" \
+            --package com.example.contextfix --label contextfix \
+            --so-name tpl "$WORK/context-receiver.t" \
+            -o "$WORK/context-receiver-old-$carrier.apk" \
+            > "$WORK/context-receiver-old-$carrier.out" 2>&1 \
+            || { cat "$WORK/context-receiver-old-$carrier.out"; \
+                 fail "old context-receiver build $carrier"; }
+        python3 "$WORK/check-context-so.py" \
+            "$WORK/context-receiver-old-$carrier.apk" old \
+            || fail "old context-receiver crash shape $carrier"
+    done
+    pass "old-fail: context receiver raw native-pointer pack on pre-fix binary (both carriers)"
 fi
 echo "check-template-fix: ALL PASS"
