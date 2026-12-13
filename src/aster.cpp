@@ -10626,6 +10626,62 @@ static std::vector<uint8_t> p4ReadBytes(const std::string& path){
                                  std::istreambuf_iterator<char>());
 }
 
+// Defined .dynsym names of a linked .so, parsed from the ELF section
+// headers (ELF64 spec: e_shoff at 0x28, section header 64 bytes,
+// Elf64_Sym 24 bytes with st_name/st_info/st_shndx at 0/4/6). Used
+// after the gc-sections link to assert the platform entry roots
+// survived pruning; a missing root fails the build before packaging
+// instead of shipping an APK whose JNI fallback path is severed.
+static std::set<std::string> p4DynsymDefinedNames(
+        const std::vector<uint8_t>& elf){
+    auto u16=[&](size_t at)->uint16_t{
+        return at+2<=elf.size()
+            ? uint16_t(elf[at]|(elf[at+1]<<8)) : uint16_t(0);};
+    auto u32=[&](size_t at)->uint32_t{
+        uint32_t v=0;
+        for(int i=0;i<4;++i)if(at+i<elf.size())v|=uint32_t(elf[at+i])<<(8*i);
+        return v;};
+    auto u64=[&](size_t at)->uint64_t{
+        uint64_t v=0;
+        for(int i=0;i<8;++i)if(at+i<elf.size())v|=uint64_t(elf[at+i])<<(8*i);
+        return v;};
+    std::set<std::string> names;
+    if(elf.size()<64||elf[0]!=0x7f||elf[1]!='E'||elf[2]!='L'||elf[3]!='F')
+        return names;
+    const uint64_t shoff=u64(0x28);
+    const uint16_t shnum=u16(0x3c), shstrndx=u16(0x3e);
+    if(!shoff||shstrndx>=shnum)return names;
+    auto shField=[&](uint16_t i,size_t field)->uint64_t{
+        const size_t at=size_t(shoff)+size_t(i)*64+field;
+        return field==0||field==4 ? u32(at) : u64(at);};
+    const uint64_t shstrOff=shField(shstrndx,24);
+    auto secName=[&](uint16_t i)->std::string{
+        const size_t at=size_t(shstrOff)+size_t(shField(i,0));
+        std::string s;
+        for(size_t p=at;p<elf.size()&&elf[p];++p)s.push_back(char(elf[p]));
+        return s;};
+    for(uint16_t i=0;i<shnum;++i){
+        if(secName(i)!=".dynsym")continue;
+        const uint64_t off=shField(i,24), size=shField(i,32);
+        const uint32_t link=u32(size_t(shoff)+size_t(i)*64+40);
+        if(link>=shnum)break;
+        const uint64_t strOff=shField(uint16_t(link),24);
+        const uint64_t strSize=shField(uint16_t(link),32);
+        for(uint64_t p=off;p+24<=off+size&&p+24<=elf.size();p+=24){
+            const uint32_t nameOff=u32(size_t(p));
+            const uint16_t shndx=u16(size_t(p)+6);
+            if(!nameOff||!shndx||nameOff>=strSize)continue;
+            std::string s;
+            for(size_t q=size_t(strOff)+nameOff;
+                q<elf.size()&&q<strOff+strSize&&elf[q];++q)
+                s.push_back(char(elf[q]));
+            if(!s.empty())names.insert(s);
+        }
+        break;
+    }
+    return names;
+}
+
 // P5 R8: the .ast runtime (src/runtime/td_runtime_common.ast +
 // td_runtime_r1..r8.ast) is spliced into the app .so by single-source
 // amalgamation: .ast has no private symbols and two separately
@@ -16375,9 +16431,13 @@ static int runBuildTApk(int argc,char**argv){
     std::string androidJar;int minSdk=26,targetSdk=35,versionCode=1;
     std::string versionName="1.0";bool debuggable=false,useD8=true;
     std::string runtimeDir;bool useRuntime=true;bool placeholder=false;
+    // gc-sections + strip default on, matching the ordinary APK path;
+    // the .t stdlib is linked whole, so without pruning every package
+    // carries the full library (template .so 12.5 MB before this).
+    bool noGcSections=false,noStrip=false;
     std::vector<std::string> files,cliDeps,cliDepsCompileOnly,peerClassNames;
     bool peerAuto=true;
-    auto usage=[&](){std::cerr<<"aster build-t-apk: usage: aster build-t-apk [--carrier activity|native] --package <dotted.package> [--label <label>] [--so-name <name>] [--min-sdk N] [--target-sdk N] [--android-jar <path>] [--dependency <jar|aar|dir>]... [--dependency-compile-only <path>]... [--d8|--no-d8] [--debuggable] [--runtime-dir <dir>] [--no-runtime] [--placeholder-externals] [--peer-class <类名>]... [--no-peer-auto] <file.t>... -o <output.apk>\n";return 2;};
+    auto usage=[&](){std::cerr<<"aster build-t-apk: usage: aster build-t-apk [--carrier activity|native] --package <dotted.package> [--label <label>] [--so-name <name>] [--min-sdk N] [--target-sdk N] [--android-jar <path>] [--dependency <jar|aar|dir>]... [--dependency-compile-only <path>]... [--d8|--no-d8] [--debuggable] [--runtime-dir <dir>] [--no-runtime] [--placeholder-externals] [--peer-class <类名>]... [--no-peer-auto] [--no-gc-sections] [--no-strip] <file.t>... -o <output.apk>\n";return 2;};
     for(int i=2;i<argc;++i){std::string a=argv[i];
         auto need=[&](std::string& dst)->bool{if(i+1>=argc)return false;dst=argv[++i];return true;};
         if(a=="-h"||a=="--help"){std::cout<<"aster build-t-apk: build a .t (Tiecode) program into a signed APK on the 安卓窗口 (activity) or 安卓原生窗口 (native) carrier.\n";return usage()==2?0:0;}
@@ -16399,6 +16459,10 @@ static int runBuildTApk(int argc,char**argv){
         else if(a=="--no-peer-auto"){peerAuto=false;}
         else if(a=="--d8")useD8=true;
         else if(a=="--no-d8")useD8=false;
+        else if(a=="--gc-sections")noGcSections=false;
+        else if(a=="--no-gc-sections")noGcSections=true;
+        else if(a=="--strip")noStrip=false;
+        else if(a=="--no-strip")noStrip=true;
         else if(a=="--debuggable")debuggable=true;
         else if(a=="-o"){if(!need(output))return usage();}
         else if(a.rfind("--",0)==0)return usage();
@@ -17853,16 +17917,71 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             g_enumConsts=savedEnumConsts;g_typeAlias=savedTypeAlias;
             linkObjs.push_back(tempRuntimeObj);
         }
+        // GC roots beyond the linker's defaults (ANativeActivity_
+        // onCreate/main/JNI_OnLoad + every __aster_init): the eleven
+        // Java_<pkg>_TieDirectActivity_nativeOn* JNI fallbacks, which
+        // ART resolves by name when RegisterNatives does not bind.
+        // jniPrefix already carries the JNI escaping (_ -> _1 etc).
+        static const char* const kJniMethods[]={
+            "nativeOnActivityCreate","nativeOnStart","nativeOnDestroy",
+            "nativeOnTouchEvent","nativeOnKeyEvent",
+            "nativeOnPermissionResult","nativeOnActivityResult",
+            "nativeOnTaskEvent","nativeOnBroadcast","nativeOnUiResume",
+            "nativeOnFrame"};
+        std::vector<std::string> gcKeep;
+        for(const char* m:kJniMethods)gcKeep.push_back(jniPrefix+m);
+        // Driver-filled symbolic style-id globals: packaging assigns
+        // the id after lowering, so the global is a resource
+        // constant of the package (like an R.style field), kept
+        // even when the referencing class is itself unreachable.
+        for(const auto& global:result.globals)
+            if(global.name.rfind("__aster_cn_style_id_",0)==0)
+                gcKeep.push_back(global.name);
+        aster::GcReport gcReport;
         linkSharedObjects(linkObjs,tempSo,"lib"+soName+".so",
                           useRuntime
                               ? std::vector<std::string>{
                                     "liblog.so","libc.so","libdl.so"}
                               : std::vector<std::string>{
                                     "liblog.so","libandroid.so",
-                                    "libc.so","libm.so","libdl.so"});
+                                    "libc.so","libm.so","libdl.so"},
+                          4096,!noGcSections,!noStrip,false,gcKeep,
+                          &gcReport);
+        if(!noGcSections){
+            if(gcReport.skipped)
+                throw Error("build-t-apk: gc-sections skipped ("+
+                            gcReport.skipReason+
+                            "); refusing to package an unpruned .so "
+                            "(pass --no-gc-sections to ship it whole)");
+            std::cerr<<"aster build-t-apk: gc-sections kept "
+                     <<gcReport.functionsKept<<"/"
+                     <<gcReport.functionsTotal<<" functions ("
+                     <<gcReport.textBytesKept<<"/"
+                     <<gcReport.textBytesTotal<<" .text bytes), "
+                     <<gcReport.dataKept<<"/"<<gcReport.dataTotal
+                     <<" data objects, "<<gcReport.dataRelocsKept
+                     <<"/"<<gcReport.dataRelocsTotal
+                     <<" data relocations\n";
+            // Fail closed on a severed entry root: every name the
+            // platform looks up must be a defined .dynsym entry.
+            const std::set<std::string> defined=
+                p4DynsymDefinedNames(p4ReadBytes(tempSo));
+            std::vector<std::string> roots={"ANativeActivity_onCreate"};
+            if(useRuntime)roots.push_back("JNI_OnLoad");
+            roots.insert(roots.end(),gcKeep.begin(),gcKeep.end());
+            std::string missing;
+            for(const auto& root:roots)
+                if(!defined.count(root))
+                    missing+=(missing.empty()?"":", ")+root;
+            if(!missing.empty())
+                throw Error("build-t-apk: gc-sections dropped entry "
+                            "root(s) from .dynsym: "+missing+
+                            "; refusing to package");
+        }
     }catch(...){
         std::remove(tempObj.c_str());
         std::remove(tempRuntimeObj.c_str());
+        std::remove(tempSo.c_str());
         throw;
     }
     std::remove(tempObj.c_str());

@@ -3975,23 +3975,25 @@ void verifyHal(Checker& ck, const Bytes& b, const std::string& name,
                      : "direct impl call(s) bypassing wrappers: " +
                            detail);
     }
-    ck.check(P + " wrapper usage",
-             initCalls > 0 && m2SubmitCalls > 0,
+    // td_hal_init is called by the carrier bootstrap in every
+    // runtime package, so its call site must exist. The M2/submit
+    // wrappers are program-dependent (only a program asking for
+    // the platform self-check or submitting work reaches them);
+    // under gc-sections an unreached wrapper is pruned, and the
+    // ELF alone cannot prove the program intended it, so those
+    // calls are reported, not required.
+    ck.check(P + " wrapper usage", initCalls > 0,
              std::string("td_hal_init called ") + num(initCalls) +
                  "x" +
                  (initCaller.empty() ? "" : " (e.g. by " + initCaller + ")") +
                  ", td_hal_m2_start/td_hal_submit called " +
                  num(m2SubmitCalls) + "x" +
                  (m2SubmitCaller.empty()
-                      ? ""
+                      ? " (pruned or unused)"
                       : " (e.g. by " + m2SubmitCaller + ")") +
-                 (initCalls && m2SubmitCalls
+                 (initCalls
                       ? "; upper layer goes through wrappers"
-                      : "; missing wrapper call(s):" +
-                            std::string(initCalls ? "" : " td_hal_init") +
-                            (m2SubmitCalls
-                                 ? ""
-                                 : " td_hal_m2_start|td_hal_submit")));
+                      : "; missing wrapper call: td_hal_init"));
 }
 
 // ------------------------------------------------------------------
@@ -3999,7 +4001,8 @@ void verifyHal(Checker& ck, const Bytes& b, const std::string& name,
 // ------------------------------------------------------------------
 void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
                const std::string& entryName,
-               const HalExpect& halExpect) {
+               const HalExpect& halExpect,
+               const std::string& packageName = "") {
     Bytes b{bytes.data(), bytes.size()};
     std::string name = "elf[" + entryName + "]";
     bool identOk = b.n >= 64 && b.tag(0, "\x7f""ELF", 4) && b.u8(4) == 2 &&
@@ -4161,6 +4164,77 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
              symOk ? num(symCount) + " symbol(s), " + num(defined.size()) +
                          " defined"
                    : "symbol table unreadable or name index out of strtab");
+    // GC entry roots (gc-sections): a .t carrier .so must export the
+    // names the platform resolves by lookup — ANativeActivity_
+    // onCreate, JNI_OnLoad when the runtime/HAL is linked
+    // (td_hal_targets present), and the eleven Java_<pkg>_
+    // TieDirectActivity_nativeOn* fallbacks ART binds by name when
+    // RegisterNatives does not. Names are derived here from the
+    // manifest package with the JNI escaping rules (JNI spec,
+    // "Resolving Native Method Names": '_' -> "_1", ';' -> "_2",
+    // '[' -> "_3", '.'/'/' -> '_', other non-alphanumerics ->
+    // "_0xxxx"), not from emitter tables. A .so defining none of
+    // the carrier entries (a plain library) is reported, not
+    // failed; defining some but not all fails naming the missing.
+    {
+        auto jniEscape = [](const std::string& s) {
+            std::string out;
+            for (unsigned char c : s) {
+                if (c == '_') out += "_1";
+                else if (c == ';') out += "_2";
+                else if (c == '[') out += "_3";
+                else if (c == '.' || c == '/') out += '_';
+                else if ((c >= 'a' && c <= 'z') ||
+                         (c >= 'A' && c <= 'Z') ||
+                         (c >= '0' && c <= '9'))
+                    out.push_back(char(c));
+                else {
+                    const char* hex = "0123456789abcdef";
+                    out += "_0";
+                    out.push_back(hex[(c >> 12) & 0xf]);
+                    out.push_back(hex[(c >> 8) & 0xf]);
+                    out.push_back(hex[(c >> 4) & 0xf]);
+                    out.push_back(hex[c & 0xf]);
+                }
+            }
+            return out;
+        };
+        std::set<std::string> definedSet(defined.begin(),
+                                         defined.end());
+        static const char* const kMethods[] = {
+            "nativeOnActivityCreate", "nativeOnStart",
+            "nativeOnDestroy", "nativeOnTouchEvent",
+            "nativeOnKeyEvent", "nativeOnPermissionResult",
+            "nativeOnActivityResult", "nativeOnTaskEvent",
+            "nativeOnBroadcast", "nativeOnUiResume",
+            "nativeOnFrame"};
+        std::vector<std::string> roots = {"ANativeActivity_onCreate"};
+        if (definedSet.count("td_hal_targets"))
+            roots.push_back("JNI_OnLoad");
+        if (!packageName.empty())
+            for (const char* m : kMethods)
+                roots.push_back("Java_" + jniEscape(packageName) +
+                                "_TieDirectActivity_" + m);
+        size_t present = 0;
+        std::string missing;
+        for (auto& r : roots)
+            if (definedSet.count(r)) present++;
+            else missing += (missing.empty() ? "" : ", ") + r;
+        if (!symOk)
+            ck.fail(name + " gc entry roots",
+                    "dynsym unreadable; entry roots cannot be checked");
+        else if (present == 0)
+            ck.pass(name + " gc entry roots",
+                    "no carrier entry exports (plain library, "
+                    "reported)");
+        else
+            ck.check(name + " gc entry roots", missing.empty(),
+                     missing.empty()
+                         ? num(roots.size()) +
+                               " entry root(s) defined in dynsym"
+                         : "missing from dynsym: " + missing +
+                               " (platform name lookup would fail)");
+    }
     // Undefined strong symbols must be resolvable from DT_NEEDED.
     // When every needed library is one of the five system libraries,
     // the allowlist above decides; a needed library outside that set
@@ -4957,7 +5031,8 @@ Report verifyApk(const std::string& path,
     for (auto& e : entries) {
         if (!endsWith(e.name, ".so")) continue;
         anySo = true;
-        if (e.dataOk) verifyElf(ck, e.data, e.name, halExpect);
+        if (e.dataOk) verifyElf(ck, e.data, e.name, halExpect,
+                                mi.packageName);
         else ck.fail("elf[" + e.name + "]", "entry data unreadable");
     }
     if (!anySo) {

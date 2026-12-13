@@ -266,6 +266,19 @@ void linkObjects(const std::vector<std::string>& inputs,const std::string& outpu
                   uint64_t pageSize=4096,bool gcSections=false,bool verbose=false,
                   const std::vector<std::string>& gcKeep={});
 
+// Outcome of one gc-sections pass, for callers that must fail closed
+// when pruning was requested but skipped (build-t-apk): a skipped pass
+// pruned nothing, so shipping the result as "gc-sections on" would be
+// a silent size lie. skipReason names the shape that bailed out.
+struct GcReport {
+    bool ran=false;
+    bool skipped=false;
+    std::string skipReason;
+    size_t functionsTotal=0, functionsKept=0, dataTotal=0, dataKept=0;
+    size_t dataRelocsTotal=0, dataRelocsKept=0;
+    uint64_t textBytesTotal=0, textBytesKept=0;
+};
+
 void linkSharedObjects(const std::vector<std::string>& inputs,const std::string& output,
                        const std::string& sonameIn,const std::vector<std::string>& needed,
                        // v0.23.54-dev: page size for the loadable segments (see writeElfBytes
@@ -275,7 +288,7 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
                        // JNI_OnLoad (plus every __aster_init); --strip drops
                        // the source-level .symtab/.strtab from the output.
                        uint64_t pageSize=4096,bool gcSections=false,bool stripSymtab=false,bool verbose=false,
-                       const std::vector<std::string>& gcKeep={});
+                       const std::vector<std::string>& gcKeep={},GcReport* gcReport=nullptr);
 
 std::string baseNameOf(const std::string& p);
 

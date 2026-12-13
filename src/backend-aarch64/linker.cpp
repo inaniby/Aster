@@ -1664,22 +1664,31 @@ uint64_t elfSectionSize(const std::vector<uint8_t>& elf,const char* want){
 //     way as .text: only live symbols' bytes survive, packed in order with
 //     each symbol kept at an alignment its original offset already proves
 //     (the low set bit of the original offset, capped at the section
-//     alignment). There are no .rela.data/.rela.rodata sections in Aster
-//     objects — every data reference flows through a .text relocation — so
-//     no data-to-data edge can be missed. A relocation whose addend runs
-//     past its symbol, overlapping symbols, or any local (non-global)
-//     defined symbol bails the pass out: it only runs when the object
-//     files have exactly the shape codegen emits.
+//     alignment). A relocation whose addend runs past its symbol,
+//     overlapping symbols, or any local (non-global) defined symbol bails
+//     the pass out: it only runs when the object files have exactly the
+//     shape codegen emits.
+//   * .rela.data address fields (P5c aggregate tables: HAL ops tables,
+//     .t vtable values, the event registry) are data-to-symbol edges: a
+//     live .data object's reloc targets are marked live, compaction
+//     remaps each kept reloc's offset by its owner symbol's move, and a
+//     dead owner's relocs are dropped with it. A reloc whose slot lies
+//     outside every .data symbol, or two relocs on one slot, is a shape
+//     this pass does not model: the whole pass bails out and names the
+//     slot instead of guessing (gc-sections, 2026-12-13; before this the
+//     mere presence of .rela.data skipped pruning entirely, which made
+//     gc a no-op for every build-t-apk link carrying the HAL tables).
 //   * Debug objects (.debug_line/.debug_info/.eh_frame) still bail out
 //     entirely: pruning .text under a line program would invalidate DWARF.
 struct GcStats {
     size_t functionsTotal=0, functionsKept=0, dataTotal=0, dataKept=0;
+    size_t dataRelocsTotal=0, dataRelocsKept=0;
     uint64_t textBytesTotal=0, textBytesKept=0, dataBytesTotal=0, dataBytesKept=0, bssBytesTotal=0, bssBytesKept=0;
     // v0.23.82-dev: the pass bailed out and pruned nothing (debug objects,
     // or an object shape it does not understand). Callers report this as a
     // skip: without it the kept counts stay 0 and --verbose would claim
     // "kept 0/N functions" for a .so that still holds all N.
-    bool skipped=false; const char* skipReason=nullptr;
+    bool skipped=false; std::string skipReason;
 };
 static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
                                          const std::vector<std::string>& entryRoots){
@@ -1693,10 +1702,7 @@ static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
     for(size_t oi=0;oi<objects.size();++oi){
         ParsedObject& obj=objects[oi];
         if(!obj.debugLine.empty()||!obj.debugInfo.empty()||!obj.ehFrameFdes.empty()){stats.skipped=true;stats.skipReason="debug info present, DWARF mapping preserved";return stats;}
-        // P5c: data-to-symbol edges (.rela.data) are not modelled by
-        // the compaction below; pruning could drop a table's target
-        // or leave a stale offset. Bail out whole, like debug info.
-        if(!obj.dataRelocs.empty()){stats.skipped=true;stats.skipReason="data relocations present, table targets preserved";return stats;}
+        stats.dataRelocsTotal+=obj.dataRelocs.size();
         for(size_t si=0;si<obj.symbols.size();++si){
             const auto& s=obj.symbols[si];
             if(s.shndx!=0&&(s.info>>4)==0&&!s.name.empty()&&((s.info&0xfu)==1||(s.info&0xfu)==2))valid=false;
@@ -1743,6 +1749,30 @@ static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
             }
             if(!covered)valid=false;
         }
+        // Every .rela.data slot must sit wholly inside exactly one
+        // .data symbol (its owner): the owner decides whether the
+        // edge is followed and where the slot lands after compaction.
+        // A slot in padding between symbols, or two relocs on one
+        // slot, bails the pass out naming the slot and target.
+        std::set<uint64_t> dataSlots;
+        for(const auto& r:objects[oi].dataRelocs){
+            if(!dataSlots.insert(r.offset).second){
+                stats.skipped=true;
+                stats.skipReason="duplicate .data relocation at offset "+std::to_string(r.offset)+" (target '"+r.symbol+"'), nothing pruned";
+                return stats;
+            }
+            bool owned=false;
+            for(size_t fi:idxs){
+                const auto& f=nodes[fi];
+                if(f.section!=1)continue;
+                if(r.offset>=f.start&&r.offset<=f.start+f.size&&8<=f.start+f.size-r.offset){owned=true;break;}
+            }
+            if(!owned){
+                stats.skipped=true;
+                stats.skipReason=".data relocation at offset "+std::to_string(r.offset)+" (target '"+r.symbol+"') lies outside every .data symbol, nothing pruned";
+                return stats;
+            }
+        }
     }
     if(!valid){stats.skipped=true;stats.skipReason="unexpected object shape, nothing pruned";return stats;}
     std::map<std::string,size_t> globalOwner;
@@ -1769,14 +1799,27 @@ static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
     while(!work.empty()){
         const size_t ni=work.back();work.pop_back();
         const Node& n=nodes[ni];
-        if(!n.isFunc)continue;
-        for(const auto& r:objects[n.object].relocs){
-            const uint64_t need=r.type==kRelTlsOff?8u:4u;
-            if(r.offset<n.start||r.offset>n.start+n.size||need>n.start+n.size-r.offset)continue;
-            const size_t target=resolve(n.object,r.symbol);
-            if(target==SIZE_MAX)continue;
-            if(r.addend<0||(uint64_t)r.addend>nodes[target].size)valid=false;
-            markLive(target);
+        if(n.isFunc){
+            for(const auto& r:objects[n.object].relocs){
+                const uint64_t need=r.type==kRelTlsOff?8u:4u;
+                if(r.offset<n.start||r.offset>n.start+n.size||need>n.start+n.size-r.offset)continue;
+                const size_t target=resolve(n.object,r.symbol);
+                if(target==SIZE_MAX)continue;
+                if(r.addend<0||(uint64_t)r.addend>nodes[target].size)valid=false;
+                markLive(target);
+            }
+        }else if(n.section==1){
+            // Data-to-symbol edges: a live table keeps its targets
+            // (vtable thunks, HAL ops functions, descriptor strings).
+            // An unresolved target is an import (extern function or
+            // data): no node to mark, the reloc itself is kept below.
+            for(const auto& r:objects[n.object].dataRelocs){
+                if(r.offset<n.start||r.offset>n.start+n.size||8>n.start+n.size-r.offset)continue;
+                const size_t target=resolve(n.object,r.symbol);
+                if(target==SIZE_MAX)continue;
+                if(r.addend<0||(uint64_t)r.addend>nodes[target].size)valid=false;
+                markLive(target);
+            }
         }
     }
     if(!valid){stats.skipped=true;stats.skipReason="unexpected object shape, nothing pruned";return stats;}
@@ -1862,6 +1905,27 @@ static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
             if(totalSize)*totalSize=cur;
         };
         compactData(1,obj.dataIndex>=0?&obj.data:nullptr,nullptr,obj.dataAlign);
+        // Remap .rela.data slots by their owner symbol's move; a dead
+        // owner's relocs die with it. Validation above proved every
+        // slot has exactly one owner, so no slot is silently lost.
+        if(!obj.dataRelocs.empty()){
+            std::vector<DataReloc> kept;
+            for(const auto& r:obj.dataRelocs){
+                for(size_t ni:idxs){
+                    const auto& n=nodes[ni];
+                    if(n.section!=1)continue;
+                    if(r.offset<n.start||r.offset>n.start+n.size||8>n.start+n.size-r.offset)continue;
+                    if(n.live){
+                        DataReloc copy=r;
+                        copy.offset=obj.symbols[n.symIndex].value+(r.offset-n.start);
+                        kept.push_back(std::move(copy));
+                    }
+                    break;
+                }
+            }
+            stats.dataRelocsKept+=kept.size();
+            obj.dataRelocs.swap(kept);
+        }
         compactData(3,obj.rodataIndex>=0?&obj.rodata:nullptr,nullptr,obj.rodataAlign);
         compactData(4,obj.tlsIndex>=0?&obj.tdata:nullptr,nullptr,obj.tdataAlign);
         compactData(2,nullptr,obj.bssIndex>=0?&obj.bssSize:nullptr,obj.bssAlign);
@@ -3284,7 +3348,7 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
                        // JNI_OnLoad (plus every __aster_init); --strip drops
                        // the source-level .symtab/.strtab from the output.
                        uint64_t pageSize,bool gcSections,bool stripSymtab,bool verbose,
-                       const std::vector<std::string>& gcKeep){
+                       const std::vector<std::string>& gcKeep,GcReport* gcReport){
     if(inputs.empty())throw Error("link-so requires at least one input object");
     std::vector<ParsedObject> parsedObjects;
     parsedObjects.reserve(inputs.size());
@@ -3293,15 +3357,29 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
         std::vector<std::string> roots={"ANativeActivity_onCreate","main","JNI_OnLoad"};
         roots.insert(roots.end(),gcKeep.begin(),gcKeep.end());
         const GcStats gcStats=pruneUnreachableFunctions(parsedObjects,roots);
+        if(gcReport){
+            gcReport->ran=true;
+            gcReport->skipped=gcStats.skipped;
+            gcReport->skipReason=gcStats.skipReason;
+            gcReport->functionsTotal=gcStats.functionsTotal;
+            gcReport->functionsKept=gcStats.functionsKept;
+            gcReport->dataTotal=gcStats.dataTotal;
+            gcReport->dataKept=gcStats.dataKept;
+            gcReport->dataRelocsTotal=gcStats.dataRelocsTotal;
+            gcReport->dataRelocsKept=gcStats.dataRelocsKept;
+            gcReport->textBytesTotal=gcStats.textBytesTotal;
+            gcReport->textBytesKept=gcStats.textBytesKept;
+        }
         if(verbose){
             if(gcStats.skipped)
-                std::cout<<"aster: verbose: link-so: gc-sections skipped ("<<(gcStats.skipReason?gcStats.skipReason:"nothing pruned")<<")\n"<<std::flush;
+                std::cout<<"aster: verbose: link-so: gc-sections skipped ("<<(gcStats.skipReason.empty()?"nothing pruned":gcStats.skipReason)<<")\n"<<std::flush;
             else
                 std::cout<<"aster: verbose: link-so: gc-sections kept "<<gcStats.functionsKept<<"/"<<gcStats.functionsTotal
                          <<" functions ("<<gcStats.textBytesKept<<"/"<<gcStats.textBytesTotal<<" .text bytes) and "
                          <<gcStats.dataKept<<"/"<<gcStats.dataTotal<<" data objects ("
                          <<gcStats.dataBytesKept<<"/"<<gcStats.dataBytesTotal<<" file bytes, "
-                         <<gcStats.bssBytesKept<<"/"<<gcStats.bssBytesTotal<<" bss bytes)\n"<<std::flush;
+                         <<gcStats.bssBytesKept<<"/"<<gcStats.bssBytesTotal<<" bss bytes, "
+                         <<gcStats.dataRelocsKept<<"/"<<gcStats.dataRelocsTotal<<" data relocations)\n"<<std::flush;
         }
     }
     std::vector<uint8_t> mergedText,mergedData,mergedRodata,mergedTls;uint64_t mergedBss=0,mergedTbss=0,maxTlsAlign=kTlsBlockAlign,maxRodataAlign=1;
@@ -3633,7 +3711,7 @@ void linkObjects(const std::vector<std::string>& inputs,const std::string& outpu
         const GcStats gcStats=pruneUnreachableFunctions(parsedObjects,roots);
         if(verbose){
             if(gcStats.skipped)
-                std::cout<<"aster: verbose: link: gc-sections skipped ("<<(gcStats.skipReason?gcStats.skipReason:"nothing pruned")<<")\n"<<std::flush;
+                std::cout<<"aster: verbose: link: gc-sections skipped ("<<(gcStats.skipReason.empty()?"nothing pruned":gcStats.skipReason)<<")\n"<<std::flush;
             else
                 std::cout<<"aster: verbose: link: gc-sections kept "<<gcStats.functionsKept<<"/"<<gcStats.functionsTotal
                          <<" functions ("<<gcStats.textBytesKept<<"/"<<gcStats.textBytesTotal<<" .text bytes) and "

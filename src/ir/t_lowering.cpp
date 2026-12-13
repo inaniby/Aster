@@ -9141,9 +9141,19 @@ void lowerClassInternal(TLoweringContext& ctx, const std::string& owner) {
         value.name = valueName;
         value.ty = Ty::ofStruct(tableSid);
         value.align = tyAlign(value.ty);
-        value.runtimeInit = true;
-        value.initExpr = mkExpr(Expr::StructLit, cls.decl->pos);
-        value.initExpr->name = table.name;
+        // Constant aggregate, not a runtime initializer: each slot is
+        // an address-valued .data field (.rela.data -> thunk), the
+        // same shape the HAL ops tables use. As a runtimeInit struct
+        // literal every vtable was stored by __aster_init, so rooting
+        // init (which gc-sections must) rooted every class's thunks
+        // and methods and pruning a .t program kept the whole
+        // library (template .so: init 58,392 B, 185 vtables, 2,071
+        // thunks). As data edges, a vtable keeps its thunks exactly
+        // when the class itself is reachable. init=1 forces .data
+        // placement so the relocation slots exist in the file.
+        value.rawData.assign(table.size, 0);
+        value.init = slots.empty() ? 0 : 1;
+        size_t slotIndex = 0;
         for (const auto& slot : slots) {
             std::string thunkName = "__aster_cn_class_thunk_" +
                                     hexPart(owner) + "_" +
@@ -9200,7 +9210,9 @@ void lowerClassInternal(TLoweringContext& ctx, const std::string& owner) {
                 }
                 ctx.result.functions.push_back(std::move(thunk));
             }
-            value.initExpr->args.push_back(mkVar(thunkName, cls.decl->pos));
+            value.dataRelocs.push_back(
+                {table.fields[slotIndex].offset, thunkName, 0});
+            ++slotIndex;
         }
         ctx.globalNames.insert(valueName);
         ctx.result.globals.push_back(std::move(value));
@@ -10114,21 +10126,30 @@ TLoweringResult tLowerProgram(const TProgram& program,
         registry.count = static_cast<uint32_t>(handlers.size());
         registry.dims = {registry.count};
         registry.align = tyAlign(registry.ty);
-        registry.runtimeInit = true;
+        // Constant aggregate like the vtable values above: name is a
+        // string fat pointer {ptr, len} and the handler an address
+        // field, both .rela.data edges. As runtime-init stores the
+        // registry rooted every event handler through __aster_init
+        // whether or not anything subscribed; as data it keeps its
+        // handlers only while the registry itself is reachable
+        // (subscription points take handler addresses directly).
+        registry.rawData.assign(
+            static_cast<size_t>(entry.size) * handlers.size(), 0);
+        registry.init = 1;
         for (size_t i = 0; i < handlers.size(); ++i) {
-            Stmt store(Stmt::IndexAssign);
-            store.name = registry.name;
-            store.subs = 1;
-            store.idx = mkNum(i, TNodePos{});
-            E literal = mkExpr(Expr::StructLit, TNodePos{});
-            literal->name = entry.name;
-            E name = mkExpr(Expr::String, TNodePos{});
-            name->name = internString(ctx, handlers[i].first);
-            name->isStringValue = true;
-            literal->args.push_back(std::move(name));
-            literal->args.push_back(mkVar(handlers[i].second, TNodePos{}));
-            store.expr = std::move(literal);
-            registry.runtimeInitStatements.push_back(std::move(store));
+            const uint64_t base =
+                static_cast<uint64_t>(entry.size) * i;
+            registry.dataRelocs.push_back(
+                {base + entry.fields[0].offset,
+                 internString(ctx, handlers[i].first), 0});
+            const uint64_t len = handlers[i].first.size();
+            const size_t lenAt = static_cast<size_t>(
+                base + entry.fields[0].offset + 8);
+            for (int b = 0; b < 8; ++b)
+                registry.rawData[lenAt + b] =
+                    static_cast<uint8_t>(len >> (8 * b));
+            registry.dataRelocs.push_back(
+                {base + entry.fields[1].offset, handlers[i].second, 0});
         }
         ctx.globalNames.insert(registry.name);
         ctx.result.globals.push_back(std::move(registry));
