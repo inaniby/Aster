@@ -304,8 +304,11 @@ for f in $(find 依赖库 -name '*.aar' -o -name '*.jar' | sort); do
 done
 [ "$(find 依赖库 -name '*.aar' -o -name '*.jar' | wc -l)" -eq 21 ] \
     || fail "dependency archive count != 21"
+# --no-dex-gc: this fixture measures D8 conversion completeness
+# (1930 converted classes all present); dex-gc pruning of the
+# unreachable ones is check-gc-sections section 6.
 # shellcheck disable=SC2086
-"$ASTER" build-t-apk --carrier activity \
+"$ASTER" build-t-apk --carrier activity --no-dex-gc \
     --package com.example.p7extra --label P7g扩展演示 \
     --so-name p7extra $DEPS \
     examples/p7-extra-demo/main.t \
@@ -399,8 +402,10 @@ assert any("$$Lambda" in c or "$lambda" in c or c.count("$") >= 1
             "Lfix/Shapes$Mark;", "Lfix/Shapes$Inner;")
            for c in order), order
 print("shapes.dex classes", order)
-# demo + all-deps APKs
-for path, want_count in ((sys.argv[3], 877), (sys.argv[4], 877),
+# demo + all-deps APKs (demo counts are post-dex-gc: 877 shipped
+# whole before pruning, 295 reachable from the demo roots;
+# all-deps above builds --no-dex-gc for conversion completeness)
+for path, want_count in ((sys.argv[3], 295), (sys.argv[4], 295),
                          (sys.argv[5], 1933)):
     z = zipfile.ZipFile(path)
     dex_names = [n for n in z.namelist() if n.endswith(".dex")]

@@ -11179,7 +11179,39 @@ static int p7PeerDepth(
 }
 static std::string p7PeerBinary(
         const std::string& packageBinary, const std::string& name,
-        const std::map<std::string, const aster::TClassDecl*>& byName) {
+        const std::map<std::string, const aster::TClassDecl*>& byName,
+        bool holder = false) {
+    // A class-level @输出名("SimpleName") is the Java output class
+    // name in the app package （结绳 semantics): the manifest
+    // fragment in 安卓_无障碍.t declares
+    // android:name=".SimpleAccessibilityService" for 简易无障碍，
+    // and the framework instantiates that exact name. Naming the
+    // peer P<hex> instead left the manifest component class
+    // missing from the DEX (dex-gc root inventory, 2026-12-13).
+    // Holder peers (proxy static-leaf carriers) keep the generated
+    // name: their identity is the proxied Java class, and an
+    // @输出名 there would collide with it. A dotted @输出名 is an
+    // output-package declaration, not a class name, and is not
+    // consumed here.
+    if (!holder) {
+        auto dit = byName.find(name);
+        if (dit != byName.end()) {
+            std::string output =
+                p7AnnValue(dit->second->annotations, "输出名");
+            bool simple = !output.empty() &&
+                ((output[0] >= 'A' && output[0] <= 'Z') ||
+                 (output[0] >= 'a' && output[0] <= 'z') ||
+                 output[0] == '_' || output[0] == '$');
+            for (char c : output) {
+                bool ok = (c >= 'A' && c <= 'Z') ||
+                          (c >= 'a' && c <= 'z') ||
+                          (c >= '0' && c <= '9') || c == '_' ||
+                          c == '$';
+                if (!ok) simple = false;
+            }
+            if (simple) return packageBinary + "/" + output;
+        }
+    }
     std::set<std::string> visiting;
     int depth = p7PeerDepth(name, byName, visiting);
     std::string prefix = std::to_string(depth);
@@ -11374,7 +11406,7 @@ static P7DegradeResult p7DegradeLeaves(
                 out.proxyTarget[cls.name] = kBoxed.at(pit->second);
                 out.tClassBinary[cls.name] = kBoxed.at(pit->second);
                 out.holderBinary[cls.name] =
-                    p7PeerBinary(packageBinary, cls.name, byName);
+                    p7PeerBinary(packageBinary, cls.name, byName, true);
                 continue;
             }
             std::vector<std::string> imports =
@@ -11387,12 +11419,12 @@ static P7DegradeResult p7DegradeLeaves(
                 // unresolved-type; the class still gets a peer binary
                 // so type references elsewhere do not cascade.
                 binary = p7PeerBinary(packageBinary, cls.name,
-                                      byName);
+                                      byName, true);
             }
             out.proxyTarget[cls.name] = binary;
             out.tClassBinary[cls.name] = binary;
             out.holderBinary[cls.name] =
-                p7PeerBinary(packageBinary, cls.name, byName);
+                p7PeerBinary(packageBinary, cls.name, byName, true);
         } else {
             out.tClassBinary[cls.name] =
                 p7PeerBinary(packageBinary, cls.name, byName);
@@ -13132,7 +13164,7 @@ static std::vector<P7Peer> p7DerivePeers(
         peer.tName = tName;
         peer.isHolder = isProxy;
         peer.binaryName =
-            p7PeerBinary(packageBinary, tName, byName);
+            p7PeerBinary(packageBinary, tName, byName, isProxy);
         peer.spec.binaryName = peer.binaryName;
         peer.superBinary = "java/lang/Object";
         if (!isProxy) {
@@ -16434,10 +16466,10 @@ static int runBuildTApk(int argc,char**argv){
     // gc-sections + strip default on, matching the ordinary APK path;
     // the .t stdlib is linked whole, so without pruning every package
     // carries the full library (template .so 12.5 MB before this).
-    bool noGcSections=false,noStrip=false;
+    bool noGcSections=false,noStrip=false,noDexGc=false;
     std::vector<std::string> files,cliDeps,cliDepsCompileOnly,peerClassNames;
     bool peerAuto=true;
-    auto usage=[&](){std::cerr<<"aster build-t-apk: usage: aster build-t-apk [--carrier activity|native] --package <dotted.package> [--label <label>] [--so-name <name>] [--min-sdk N] [--target-sdk N] [--android-jar <path>] [--dependency <jar|aar|dir>]... [--dependency-compile-only <path>]... [--d8|--no-d8] [--debuggable] [--runtime-dir <dir>] [--no-runtime] [--placeholder-externals] [--peer-class <类名>]... [--no-peer-auto] [--no-gc-sections] [--no-strip] <file.t>... -o <output.apk>\n";return 2;};
+    auto usage=[&](){std::cerr<<"aster build-t-apk: usage: aster build-t-apk [--carrier activity|native] --package <dotted.package> [--label <label>] [--so-name <name>] [--min-sdk N] [--target-sdk N] [--android-jar <path>] [--dependency <jar|aar|dir>]... [--dependency-compile-only <path>]... [--d8|--no-d8] [--debuggable] [--runtime-dir <dir>] [--no-runtime] [--placeholder-externals] [--peer-class <类名>]... [--no-peer-auto] [--no-gc-sections] [--no-strip] [--no-dex-gc] <file.t>... -o <output.apk>\n";return 2;};
     for(int i=2;i<argc;++i){std::string a=argv[i];
         auto need=[&](std::string& dst)->bool{if(i+1>=argc)return false;dst=argv[++i];return true;};
         if(a=="-h"||a=="--help"){std::cout<<"aster build-t-apk: build a .t (Tiecode) program into a signed APK on the 安卓窗口 (activity) or 安卓原生窗口 (native) carrier.\n";return usage()==2?0:0;}
@@ -16463,6 +16495,8 @@ static int runBuildTApk(int argc,char**argv){
         else if(a=="--no-gc-sections")noGcSections=true;
         else if(a=="--strip")noStrip=false;
         else if(a=="--no-strip")noStrip=true;
+        else if(a=="--dex-gc")noDexGc=false;
+        else if(a=="--no-dex-gc")noDexGc=true;
         else if(a=="--debuggable")debuggable=true;
         else if(a=="-o"){if(!need(output))return usage();}
         else if(a.rfind("--",0)==0)return usage();
@@ -17015,6 +17049,262 @@ static int runBuildTApk(int argc,char**argv){
                       << injectedAccessors << " injected for "
                       << nestSites
                       << " private nestmate access site(s)\n";
+        }
+    }
+    // DEX pruning (dex-gc, default on; --no-dex-gc ships the whole
+    // class set). The dependency conversion links whole archives
+    // the way the native side linked the whole .t library: the
+    // template DEX carried 2,436 classes / 5.04 MB, most of them
+    // androidx classes no root reaches. Roots, inventoried
+    // 2026-12-13 (GC-SECTIONS-LOG.md):
+    //   carrier classes (TieDirectActivity both carriers,
+    //     TieDirectReceiver when a static receiver is declared);
+    //   manifest components (activity/activity-alias/service/
+    //     receiver/provider android:name + targetActivity,
+    //     application android:name, meta-data values naming a
+    //     defined class) from fragments and merged AAR manifests;
+    //   every peer class + its generated extra classes: the
+    //     native bootstrap registers all peers eagerly
+    //     (p7_peer_register_all FindClass + RegisterNatives), so
+    //     pruning a peer would break registration and any Java-side
+    //     instantiation (fragment restore, framework lifecycle);
+    //   extra_java classes (layout inflation / reflection reach
+    //     them by name; they are the declared Java surface);
+    //   the P7Runnable carrier when submit blocks need it;
+    //   META-INF/services providers of packaged archives
+    //     (ServiceLoader instantiates by name);
+    //   defined classes named exactly (dotted/slash) in packaged
+    //     resource XML or in the .t sources (class_of /
+    //     is-instance / reflection string literals).
+    // Closure edges live in pruneDexClasses. A manifest component
+    // or application class that resolves to no defined class is a
+    // named build error, never a silently broken package; a
+    // ServiceLoader provider with no converted class is named in
+    // the log (it may legitimately come from another package).
+    {
+        std::set<std::string> defined;
+        std::map<std::string, const aster::dex::DexClass*> byBinary;
+        for (const auto& cls : dexClasses) {
+            defined.insert(cls.binaryName);
+            byBinary[cls.binaryName] = &cls;
+        }
+        // RegisterNatives targets must exist on the peer class:
+        // the native table binds these name/descriptor pairs, and
+        // a missing one is UnsatisfiedLinkError at registration.
+        for (const auto& peer : peers) {
+            auto it = byBinary.find(peer.binaryName);
+            if (it == byBinary.end())
+                throw Error("build-t-apk: peer class " +
+                            peer.binaryName + " (" + peer.tName +
+                            ") missing from the DEX class set");
+            std::set<std::pair<std::string, std::string>> members;
+            for (const auto& m : it->second->methods)
+                members.insert({m.name, m.descriptor});
+            if (!members.count({"nativeRelease", "(J)V"}))
+                throw Error("build-t-apk: peer class " +
+                            peer.binaryName +
+                            " lacks nativeRelease(J)V "
+                            "(RegisterNatives target)");
+            for (const auto& pm : peer.methods)
+                if (!members.count({pm.dexName, pm.descriptor}))
+                    throw Error(
+                        "build-t-apk: peer class " + peer.binaryName +
+                        " lacks RegisterNatives target " + pm.dexName +
+                        pm.descriptor);
+        }
+        if (!noDexGc) {
+            std::vector<std::string> roots;
+            std::set<std::string> rootSet;
+            std::map<std::string, size_t> rootKinds;
+            auto addRoot = [&](const std::string& binary,
+                               const char* kind) {
+                if (rootSet.insert(binary).second) {
+                    roots.push_back(binary);
+                    rootKinds[kind]++;
+                }
+            };
+            for (const auto& cls : dexClasses)
+                if (cls.carrier) addRoot(cls.binaryName, "carrier");
+            auto expandDotted = [&](const std::string& name) {
+                std::string dotted = name;
+                if (!dotted.empty() && dotted[0] == '.')
+                    dotted = packageName + dotted;
+                else if (dotted.find('.') == std::string::npos)
+                    dotted = packageName + "." + dotted;
+                std::string binary = dotted;
+                for (char& c : binary)
+                    if (c == '.') c = '/';
+                return binary;
+            };
+            auto isFramework = [](const std::string& binary) {
+                return binary.rfind("android/", 0) == 0 ||
+                       binary.rfind("com/android/", 0) == 0 ||
+                       binary.rfind("java/", 0) == 0 ||
+                       binary.rfind("javax/", 0) == 0;
+            };
+            std::function<void(const aster::manifest::Node&)> walkNode =
+                [&](const aster::manifest::Node& node) {
+                    static const std::set<std::string> kComponents = {
+                        "activity", "activity-alias", "service",
+                        "receiver", "provider"};
+                    if (kComponents.count(node.name)) {
+                        for (const char* attr :
+                             {"android:name", "android:targetActivity"}) {
+                            std::string value = node.attribute(attr);
+                            if (value.empty()) continue;
+                            std::string binary = expandDotted(value);
+                            if (defined.count(binary))
+                                addRoot(binary, "manifest");
+                            else if (!isFramework(binary))
+                                throw Error(
+                                    "build-t-apk: manifest <" +
+                                    node.name + " " + attr + "=\"" +
+                                    value +
+                                    "\"> names class " + binary +
+                                    " which is not defined in the "
+                                    "DEX class set; refusing to ship "
+                                    "a component the framework "
+                                    "cannot instantiate");
+                        }
+                    } else if (node.name == "application") {
+                        std::string value =
+                            node.attribute("android:name");
+                        if (!value.empty()) {
+                            std::string binary = expandDotted(value);
+                            if (defined.count(binary))
+                                addRoot(binary, "manifest");
+                            else if (!isFramework(binary))
+                                throw Error(
+                                    "build-t-apk: manifest "
+                                    "<application android:name=\"" +
+                                    value + "\"> names class " +
+                                    binary +
+                                    " which is not defined in the "
+                                    "DEX class set");
+                        }
+                    } else if (node.name == "meta-data") {
+                        std::string value =
+                            node.attribute("android:value");
+                        if (!value.empty()) {
+                            std::string binary = value;
+                            for (char& c : binary)
+                                if (c == '.') c = '/';
+                            if (defined.count(binary))
+                                addRoot(binary, "manifest");
+                        }
+                    }
+                    for (const auto& child : node.children)
+                        walkNode(child);
+                };
+            if (!decl.applicationName.empty()) {
+                std::string binary = expandDotted(decl.applicationName);
+                if (defined.count(binary))
+                    addRoot(binary, "manifest");
+                else if (!isFramework(binary))
+                    throw Error(
+                        "build-t-apk: application class " +
+                        decl.applicationName + " (" + binary +
+                        ") is not defined in the DEX class set");
+            }
+            for (const auto& node : decl.components) walkNode(node);
+            for (const auto& fragment : decl.fragments) {
+                aster::manifest::Node node =
+                    aster::manifest::parseFragment(fragment.content,
+                                                   fragment.mount);
+                walkNode(node);
+            }
+            for (const auto& peer : peers) {
+                addRoot(peer.binaryName, "peer");
+                for (const auto& extra : peer.extraClasses)
+                    addRoot(extra.binaryName, "peer");
+            }
+            for (const auto& cls : extraJava.classes)
+                addRoot(cls.binaryName, "extra-java");
+            if (needRunnable) {
+                std::string packageBinary = packageName;
+                for (char& c : packageBinary)
+                    if (c == '.') c = '/';
+                addRoot(packageBinary + "/peer/P7Runnable", "runnable");
+            }
+            for (const auto& archive : archives) {
+                if (!archive.packaged) continue;
+                for (const std::string& provider :
+                     archive.serviceProviders) {
+                    std::string binary = provider;
+                    for (char& c : binary)
+                        if (c == '.') c = '/';
+                    if (defined.count(binary))
+                        addRoot(binary, "services");
+                    else
+                        std::cerr << "aster build-t-apk: note: "
+                                     "ServiceLoader provider "
+                                  << provider << " from "
+                                  << archive.path
+                                  << " has no converted class in "
+                                     "the DEX set (not rooted)\n";
+                }
+            }
+            // Defined classes named exactly in resource XML or .t
+            // sources: reflection / class_of / layout inflation
+            // resolve these strings with no static edge.
+            {
+                std::map<std::string, std::string> nameForms;
+                for (const auto& binary : defined) {
+                    nameForms[binary] = binary;
+                    std::string dotted = binary;
+                    for (char& c : dotted)
+                        if (c == '/') c = '.';
+                    nameForms[dotted] = binary;
+                }
+                auto scanText = [&](const std::string& text) {
+                    std::string token;
+                    auto flush = [&]() {
+                        if (!token.empty()) {
+                            auto it = nameForms.find(token);
+                            if (it != nameForms.end())
+                                addRoot(it->second, "named-string");
+                            token.clear();
+                        }
+                    };
+                    for (char c : text) {
+                        bool part = (c >= 'a' && c <= 'z') ||
+                                    (c >= 'A' && c <= 'Z') ||
+                                    (c >= '0' && c <= '9') ||
+                                    c == '_' || c == '$' || c == '.' ||
+                                    c == '/';
+                        if (part) token.push_back(c);
+                        else flush();
+                    }
+                    flush();
+                };
+                for (const auto& res : apkResources) {
+                    std::string text(res.bytes.begin(),
+                                     res.bytes.end());
+                    scanText(text);
+                }
+                for (const auto& file : files) {
+                    std::vector<uint8_t> raw = p4ReadBytes(file);
+                    scanText(std::string(raw.begin(), raw.end()));
+                }
+            }
+            aster::dex::DexGcResult gc =
+                aster::dex::pruneDexClasses(std::move(dexClasses),
+                                            roots);
+            dexClasses = std::move(gc.classes);
+            std::cerr << "aster build-t-apk: dex-gc kept "
+                      << gc.report.keptClasses << "/"
+                      << gc.report.totalClasses << " classes (roots "
+                      << gc.report.rootClasses << ":";
+            for (const auto& kv : rootKinds)
+                std::cerr << " " << kv.first << "=" << kv.second;
+            std::cerr << "; reflection-kept "
+                      << gc.report.reflectionKept << ", pruned "
+                      << gc.report.prunedNames.size() << ")\n";
+        } else {
+            std::cerr << "aster build-t-apk: dex-gc disabled "
+                         "(--no-dex-gc): "
+                      << dexClasses.size()
+                      << " classes shipped whole\n";
         }
     }
     std::vector<aster::dex::DexFile> dexFiles=

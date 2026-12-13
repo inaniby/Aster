@@ -2453,6 +2453,13 @@ struct ManifestInfo {
     // TYPE_REFERENCE (0x01) attribute values, for the
     // resources.arsc resolution check in verifyApk.
     std::vector<uint32_t> referenceIds;
+    // Component class names as written (activity/activity-alias/
+    // service/receiver/provider android:name, activity-alias
+    // android:targetActivity, application android:name), for the
+    // dex-gc root check: the framework instantiates these by
+    // name, so each must be defined in a DEX (framework classes
+    // excepted).
+    std::vector<std::pair<std::string, std::string>> components;
 };
 
 std::string axmlStringPoolDecode(const Bytes& b, size_t poolOff,
@@ -2751,10 +2758,21 @@ ManifestInfo verifyAxml(Checker& ck, const std::vector<uint8_t>& bytes) {
                         mi.hasCode = it->second;
                         mi.hasCodeSeen = true;
                     }
+                    if (!attrs["name"].empty())
+                        mi.components.push_back({tag, attrs["name"]});
                 } else if (tag == "activity" || tag == "activity-alias") {
                     elem.activityName = attrs["name"];
                     if (elem.activityName == "android.app.NativeActivity")
                         mi.nativeActivity = true;
+                    if (!attrs["name"].empty())
+                        mi.components.push_back({tag, attrs["name"]});
+                    if (!attrs["targetActivity"].empty())
+                        mi.components.push_back(
+                            {tag, attrs["targetActivity"]});
+                } else if (tag == "service" || tag == "receiver" ||
+                           tag == "provider") {
+                    if (!attrs["name"].empty())
+                        mi.components.push_back({tag, attrs["name"]});
                 } else if (tag == "action") {
                     if (attrs["name"] == "android.intent.action.MAIN")
                         for (auto& e : stack)
@@ -5025,6 +5043,174 @@ Report verifyApk(const std::string& path,
                           : ""));
 
     checkPrivateAccess(ck);
+
+    // DEX pruning roots (dex-gc), derived from the manifest, the
+    // DEX class_defs and the packaged .so bytes only: every class
+    // the platform resolves by name must still be defined after
+    // pruning. That is the manifest component classes (the
+    // framework instantiates activity/service/receiver/provider/
+    // application classes by android:name; relative names expand
+    // against the manifest package, framework classes are not in
+    // the DEX by design) and, for app-package classes declaring
+    // native methods, the RegisterNatives binding surface: the
+    // class binary name (FindClass) and each native method's
+    // name + descriptor must appear as strings in a packaged .so,
+    // or registration cannot bind the method (the carrier's
+    // nativeOn* methods additionally have Java_ exports, checked
+    // with the ELF gc entry roots). A pruned root class or a
+    // renamed native method fails here by name; the class_defs
+    // topological order and id-table sort orders are checked with
+    // each DEX above.
+    if (mi.parsed && hasDex) {
+        std::set<std::string> defined;
+        for (const auto& dc : ck.definedClasses)
+            defined.insert(dc.binary);
+        auto expandBinary = [&](const std::string& name) {
+            std::string dotted = name;
+            if (!dotted.empty() && dotted[0] == '.')
+                dotted = mi.packageName + dotted;
+            else if (dotted.find('.') == std::string::npos &&
+                     !mi.packageName.empty())
+                dotted = mi.packageName + "." + dotted;
+            for (char& c : dotted)
+                if (c == '.') c = '/';
+            return dotted;
+        };
+        auto isFramework = [](const std::string& binary) {
+            return binary.rfind("android/", 0) == 0 ||
+                   binary.rfind("com/android/", 0) == 0 ||
+                   binary.rfind("java/", 0) == 0 ||
+                   binary.rfind("javax/", 0) == 0;
+        };
+        std::vector<std::string> missing;
+        size_t componentRoots = 0;
+        for (const auto& component : mi.components) {
+            std::string binary = expandBinary(component.second);
+            if (isFramework(binary)) continue;
+            ++componentRoots;
+            if (!defined.count(binary))
+                missing.push_back("<" + component.first + "> " +
+                                  binary);
+        }
+        // Carrier root: a TieDirect package's launcher activity
+        // class must be defined even if a future manifest shape
+        // stops naming it as a component above.
+        std::string packageBinary = mi.packageName;
+        for (char& c : packageBinary)
+            if (c == '.') c = '/';
+        std::string carrier = packageBinary + "/TieDirectActivity";
+        bool carrierExpected =
+            !packageBinary.empty() &&
+            expandBinary(mi.mainActivityClass) == carrier;
+        if (carrierExpected && !defined.count(carrier) &&
+            std::find(missing.begin(), missing.end(),
+                      "<activity> " + carrier) == missing.end())
+            missing.push_back("carrier " + carrier);
+        // RegisterNatives surface for app-package native classes.
+        std::string soBytes;
+        for (auto& e : entries) {
+            if (!endsWith(e.name, ".so") || !e.dataOk) continue;
+            soBytes.append(
+                reinterpret_cast<const char*>(e.data.data()),
+                e.data.size());
+            soBytes.push_back('\0');
+        }
+        auto soHasString = [&](const std::string& needle) {
+            return soBytes.find(needle + '\0') !=
+                   std::string::npos;
+        };
+        // The carrier class is bound by Java_ export names rather
+        // than a FindClass string; accept the JNI-escaped binary
+        // name inside a Java_ symbol as the class-name evidence
+        // (JNI spec escaping: '_' -> "_1", ';' -> "_2", '[' ->
+        // "_3", '/' -> '_', other non-alphanumerics -> "_0xxxx").
+        auto soHasClassName = [&](const std::string& binary) {
+            if (soHasString(binary)) return true;
+            std::string escaped = "Java_";
+            for (unsigned char c : binary) {
+                if (c == '_') escaped += "_1";
+                else if (c == ';') escaped += "_2";
+                else if (c == '[') escaped += "_3";
+                else if (c == '/') escaped += '_';
+                else if ((c >= 'a' && c <= 'z') ||
+                         (c >= 'A' && c <= 'Z') ||
+                         (c >= '0' && c <= '9'))
+                    escaped.push_back(char(c));
+                else {
+                    const char* hex = "0123456789abcdef";
+                    escaped += "_0";
+                    escaped.push_back(hex[(c >> 12) & 0xf]);
+                    escaped.push_back(hex[(c >> 8) & 0xf]);
+                    escaped.push_back(hex[(c >> 4) & 0xf]);
+                    escaped.push_back(hex[c & 0xf]);
+                }
+            }
+            escaped += '_';
+            return soBytes.find(escaped) != std::string::npos;
+        };
+        size_t nativeClasses = 0, nativeMethods = 0;
+        if (!packageBinary.empty() && !soBytes.empty()) {
+            for (const auto& dc : ck.definedClasses) {
+                if (dc.binary.rfind(packageBinary + "/", 0) != 0)
+                    continue;
+                // Scope: carrier classes and peer-shaped classes
+                // (mNativeHandle:J field). Generated extra classes
+                // (nested/anonymous @code classes) may declare
+                // native methods no RegisterNatives table binds --
+                // a pre-existing declared-only shape, not a
+                // pruning root. P7Runnable registers lazily from
+                // the submit path; when no submit call is
+                // reachable the native pruner drops the
+                // registration strings with the dead path and the
+                // kept class is inert, so it is exempt too.
+                bool peerShaped =
+                    dc.binary == carrier ||
+                    dc.binary ==
+                        packageBinary + "/TieDirectReceiver";
+                for (const auto& f : dc.fields)
+                    if (f.name == "mNativeHandle" &&
+                        f.descriptor == "J")
+                        peerShaped = true;
+                if (!peerShaped) continue;
+                std::vector<const DefinedMember*> natives;
+                for (const auto& m : dc.methods)
+                    if (m.access & 0x0100) natives.push_back(&m);
+                if (natives.empty()) continue;
+                ++nativeClasses;
+                if (!soHasClassName(dc.binary))
+                    missing.push_back("native class " + dc.binary +
+                                      " (no FindClass/Java_ name "
+                                      "in .so)");
+                for (const DefinedMember* m : natives) {
+                    ++nativeMethods;
+                    if (!soHasString(m->name) ||
+                        !soHasString(m->descriptor))
+                        missing.push_back(
+                            "RegisterNatives target " + dc.binary +
+                            "." + m->name + m->descriptor +
+                            " (name/descriptor string absent "
+                            "from .so)");
+                }
+            }
+        }
+        std::string detail;
+        if (missing.empty()) {
+            detail = num(componentRoots) +
+                     " manifest component class(es) defined";
+            if (carrierExpected) detail += ", carrier defined";
+            detail += ", " + num(nativeMethods) +
+                      " native method(s) on " + num(nativeClasses) +
+                      " app-package class(es) have RegisterNatives "
+                      "strings in .so";
+        } else {
+            detail = "missing root(s): ";
+            for (size_t i = 0; i < missing.size() && i < 6; ++i)
+                detail += (i ? "; " : "") + missing[i];
+            if (missing.size() > 6)
+                detail += "; +" + num(missing.size() - 6) + " more";
+        }
+        ck.check("dex gc roots", missing.empty(), detail);
+    }
 
     // Native libraries.
     bool anySo = false;

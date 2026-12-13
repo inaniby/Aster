@@ -874,6 +874,107 @@ std::vector<std::vector<DexClass>> partitionDexClasses(
     return result;
 }
 
+DexGcResult pruneDexClasses(
+    std::vector<DexClass> classes,
+    const std::vector<std::string>& rootBinaryNames) {
+    detail::validateClassSet(classes);
+    std::map<std::string, size_t> byBinary;
+    for (size_t i = 0; i < classes.size(); ++i)
+        byBinary[classes[i].binaryName] = i;
+    // Reflection name forms -> class index: dotted (Class.forName,
+    // layout XML, manifest), slash (FindClass, saved state) and
+    // descriptor (Signature text, class literals in strings).
+    std::map<std::string, size_t> byNameForm;
+    for (size_t i = 0; i < classes.size(); ++i) {
+        const std::string& binary = classes[i].binaryName;
+        byNameForm[binary] = i;
+        byNameForm["L" + binary + ";"] = i;
+        std::string dotted = binary;
+        for (char& c : dotted)
+            if (c == '/') c = '.';
+        byNameForm[dotted] = i;
+    }
+    std::vector<char> kept(classes.size(), 0);
+    std::vector<char> typeReached(classes.size(), 0);
+    std::vector<size_t> work;
+    auto keep = [&](size_t i, bool viaType) {
+        if (viaType) typeReached[i] = 1;
+        if (!kept[i]) {
+            kept[i] = 1;
+            work.push_back(i);
+        }
+    };
+    std::set<std::string> roots;
+    for (const std::string& root : rootBinaryNames) {
+        auto it = byBinary.find(root);
+        if (it == byBinary.end())
+            detail::fail("dex-gc root class '" + root +
+                         "' is not defined in the class set; "
+                         "refusing to prune around a missing root");
+        if (roots.insert(root).second) keep(it->second, true);
+    }
+    auto keepBinary = [&](const std::string& binary, bool viaType) {
+        auto it = byBinary.find(binary);
+        if (it != byBinary.end()) keep(it->second, viaType);
+    };
+    while (!work.empty()) {
+        size_t i = work.back();
+        work.pop_back();
+        const DexClass& cls = classes[i];
+        // Inner class keeps its outer class (nest accessors and
+        // EnclosingClass semantics assume the outer identity).
+        size_t dollar = cls.binaryName.rfind('$');
+        if (dollar != std::string::npos && dollar > 0)
+            keepBinary(cls.binaryName.substr(0, dollar), true);
+        detail::ClassRefs refs = detail::collectClassRefs(cls);
+        for (const std::string& desc : refs.types) {
+            size_t pos = 0;
+            while (pos < desc.size() && desc[pos] == '[') ++pos;
+            if (desc.size() >= pos + 3 && desc[pos] == 'L' &&
+                desc.back() == ';')
+                keepBinary(desc.substr(pos + 1, desc.size() - pos - 2),
+                           true);
+        }
+        for (const std::string& s : refs.strings) {
+            auto it = byNameForm.find(s);
+            if (it != byNameForm.end() && it->second != i)
+                keep(it->second, false);
+            // Embedded descriptors (generic Signature strings and
+            // any other text carrying L<binary>;): conservative
+            // reflection edge, never a guess at a partial name.
+            for (size_t at = s.find('L'); at != std::string::npos;
+                 at = s.find('L', at + 1)) {
+                size_t semi = s.find(';', at + 1);
+                if (semi == std::string::npos) break;
+                std::string cand = s.substr(at + 1, semi - at - 1);
+                if (cand.find('/') == std::string::npos) continue;
+                bool shape = true;
+                for (char c : cand) {
+                    bool ok = (c >= 'a' && c <= 'z') ||
+                              (c >= 'A' && c <= 'Z') ||
+                              (c >= '0' && c <= '9') || c == '_' ||
+                              c == '$' || c == '/';
+                    if (!ok) { shape = false; break; }
+                }
+                if (shape) keepBinary(cand, false);
+            }
+        }
+    }
+    DexGcResult result;
+    result.report.totalClasses = classes.size();
+    result.report.rootClasses = roots.size();
+    for (size_t i = 0; i < classes.size(); ++i) {
+        if (kept[i]) {
+            if (!typeReached[i]) ++result.report.reflectionKept;
+            result.classes.push_back(std::move(classes[i]));
+        } else {
+            result.report.prunedNames.push_back(classes[i].binaryName);
+        }
+    }
+    result.report.keptClasses = result.classes.size();
+    return result;
+}
+
 std::vector<DexFile> emitDexFiles(
     const std::vector<DexClass>& classes,
     const std::vector<std::string>& mainClassNames, uint32_t maxRefs,

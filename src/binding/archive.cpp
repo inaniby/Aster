@@ -9,9 +9,39 @@
 namespace aster::binding {
 namespace {
 
+// META-INF/services/<interface> files list provider class names,
+// one per line ('#' comments). Record them for dex-gc rooting; a
+// malformed line is kept verbatim and the root check names it
+// rather than guessing.
+void addServiceProviders(const std::vector<uint8_t>& bytes,
+                         Archive& archive) {
+    std::string text(bytes.begin(), bytes.end());
+    size_t pos = 0;
+    while (pos <= text.size()) {
+        size_t eol = text.find('\n', pos);
+        std::string line = text.substr(
+            pos, eol == std::string::npos ? std::string::npos
+                                          : eol - pos);
+        pos = eol == std::string::npos ? text.size() + 1 : eol + 1;
+        size_t hash = line.find('#');
+        if (hash != std::string::npos) line.erase(hash);
+        size_t first = line.find_first_not_of(" \t\r");
+        if (first == std::string::npos) continue;
+        size_t last = line.find_last_not_of(" \t\r");
+        archive.serviceProviders.push_back(
+            line.substr(first, last - first + 1));
+    }
+}
+
 void addJarClasses(const std::vector<uint8_t>& jarBytes,
                    const std::string& originPrefix, Archive& archive) {
     for (const auto& entry : detail::readZip(jarBytes, originPrefix)) {
+        if (entry.name.rfind("META-INF/services/", 0) == 0 &&
+            entry.name.size() > 18 &&
+            entry.name.find('/', 18) == std::string::npos) {
+            addServiceProviders(entry.bytes, archive);
+            continue;
+        }
         if (!detail::endsWith(entry.name, ".class")) continue;
         if (entry.name.rfind("META-INF/versions/", 0) == 0)
             continue;  // multi-release variant; base class already read

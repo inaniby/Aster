@@ -22,6 +22,16 @@
 # Old-fail: ASTER_OLD (pre-gc binary) skips pruning on the table
 # fixture (dead function exported) and ships all four thunks of
 # the .t probe with no gc-sections line.
+# DEX pruning (dex-gc, section 6): dependency classes convert
+# whole the same way (template DEX 2,436 classes / 5.04 MB);
+# build-t-apk now prunes unreachable DEX classes from named roots
+# (carrier, manifest components, peers + RegisterNatives targets,
+# extra_java, P7Runnable, ServiceLoader providers, classes named
+# in resource/.t strings) with --no-dex-gc as opt-out, and
+# verify-t-apk checks the root surface from manifest + DEX + .so
+# bytes. Mutant packages (root class renamed away, native target
+# renamed) must fail that check by name; the pre-dex-gc verifier
+# passed both.
 set -eu
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 cd "$REPO"
@@ -55,6 +65,19 @@ if [ ! -x "$ASTER" ]; then
 fi
 pass() { echo "PASS: $1"; }
 fail() { echo "FAIL: $1" >&2; exit 1; }
+# ASTER_OLD may be pre-native-gc or only pre-dex-gc; each old-fail
+# section runs only against a binary that lacks its feature
+# (usage line is the capability probe).
+OLD_NO_NATIVE_GC=0
+OLD_NO_DEX_GC=0
+if [ -n "${ASTER_OLD:-}" ]; then
+    if ! "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--no-gc-sections"; then
+        OLD_NO_NATIVE_GC=1
+    fi
+    if ! "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--no-dex-gc"; then
+        OLD_NO_DEX_GC=1
+    fi
+fi
 
 # Independent ELF64 reader (section headers + .dynsym + .rela.dyn
 # from the ELF spec, not emitter tables). Prints one fact per line.
@@ -178,7 +201,7 @@ if command -v qemu-aarch64 >/dev/null 2>&1; then
 fi
 pass "link-obj gc: data slot resolves to table_fn (exit 3 under qemu)"
 
-if [ -n "${ASTER_OLD:-}" ]; then
+if [ "$OLD_NO_NATIVE_GC" -eq 1 ]; then
     "$ASTER_OLD" build-obj --pic "$WORK/table.ast" \
         -o "$WORK/table-old.o" >/dev/null
     "$ASTER_OLD" link-so --gc-sections --verbose "$WORK/table-old.o" \
@@ -272,7 +295,7 @@ grep -q "^section .symtab" "$WORK/probe-whole.probe" \
     || fail "probe whole verify"
 pass "--no-gc-sections/--no-strip ship the whole library, verify PASS"
 
-if [ -n "${ASTER_OLD:-}" ]; then
+if [ "$OLD_NO_NATIVE_GC" -eq 1 ]; then
     "$ASTER_OLD" build-t-apk --carrier activity \
         --package com.example.gc_probe --label probe --so-name probe \
         "$WORK/probe.t" -o "$WORK/probe-old.apk" \
@@ -328,5 +351,179 @@ print("submit/monitor gate strings present")
 PYEOF
 done
 pass "P7 embedded demo dual-carrier pruned + verify PASS, submit/monitor gates kept"
+
+# --- 6. dex-gc: unreachable dependency classes pruned ---------------
+# The annotation jar converts whole (66 classes); the greeting
+# probe reaches none of them, so dex-gc must keep only the carrier
+# class. --no-dex-gc ships all 67. Mutants rename a root class /
+# a RegisterNatives target method inside the DEX string pool
+# (sort order preserved, SHA-1/Adler32 repaired, in-place in the
+# APK): the verifier must fail naming the missing root, where the
+# pre-dex-gc verifier passed both mutants.
+cat > "$WORK/dexprobe.py" <<'PYEOF'
+import struct, sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+dex = z.read("classes.dex")
+def u32(o):
+    return struct.unpack_from("<I", dex, o)[0]
+print("dex_size", len(dex))
+print("class_defs", u32(96))
+PYEOF
+for carrier in activity native; do
+    "$ASTER" build-t-apk --carrier $carrier \
+        --package com.example.gc_probe --label probe --so-name probe \
+        --dependency 依赖库/androidx/annotation-1.3.0.jar \
+        examples/t-greeting/main.t -o "$WORK/dexgc-$carrier.apk" \
+        > "$WORK/dexgc-$carrier.out" 2>&1 \
+        || { cat "$WORK/dexgc-$carrier.out"; fail "dexgc $carrier build"; }
+    grep -q "dex-gc kept 1/67 classes" "$WORK/dexgc-$carrier.out" \
+        || { cat "$WORK/dexgc-$carrier.out"; fail "dexgc $carrier did not prune dependency classes"; }
+    python3 "$WORK/dexprobe.py" "$WORK/dexgc-$carrier.apk" \
+        > "$WORK/dexgc-$carrier.probe"
+    grep -q "^class_defs 1$" "$WORK/dexgc-$carrier.probe" \
+        || { cat "$WORK/dexgc-$carrier.probe"; fail "dexgc $carrier class_defs != 1"; }
+    "$ASTER" verify-t-apk "$WORK/dexgc-$carrier.apk" \
+        > "$WORK/dexgc-$carrier.verify" 2>&1 \
+        || { cat "$WORK/dexgc-$carrier.verify"; fail "dexgc $carrier verify"; }
+    grep -q "PASS dex gc roots" "$WORK/dexgc-$carrier.verify" \
+        || fail "dexgc $carrier verify lacks dex gc roots check"
+done
+pass "dex-gc dual-carrier: 66 unreachable dependency classes pruned, carrier root kept, verify PASS"
+
+"$ASTER" build-t-apk --carrier activity --no-dex-gc \
+    --package com.example.gc_probe --label probe --so-name probe \
+    --dependency 依赖库/androidx/annotation-1.3.0.jar \
+    examples/t-greeting/main.t -o "$WORK/dexgc-whole.apk" \
+    > "$WORK/dexgc-whole.out" 2>&1 \
+    || { cat "$WORK/dexgc-whole.out"; fail "dexgc whole build"; }
+grep -q "dex-gc disabled (--no-dex-gc): 67 classes" \
+    "$WORK/dexgc-whole.out" \
+    || { cat "$WORK/dexgc-whole.out"; fail "--no-dex-gc line missing"; }
+python3 "$WORK/dexprobe.py" "$WORK/dexgc-whole.apk" \
+    > "$WORK/dexgc-whole.probe"
+grep -q "^class_defs 67$" "$WORK/dexgc-whole.probe" \
+    || fail "--no-dex-gc dropped dependency classes"
+"$ASTER" verify-t-apk "$WORK/dexgc-whole.apk" >/dev/null 2>&1 \
+    || fail "dexgc whole verify"
+pass "--no-dex-gc ships the whole DEX class set, verify PASS"
+
+# Mutants: rename one string-pool entry in place (same length,
+# sort order preserved), repair DEX SHA-1 + Adler32, splice back
+# into the APK at the same offset. Everything else stays valid,
+# so only the dex-gc root check can catch them.
+cat > "$WORK/dexmutant.py" <<'PYEOF'
+import hashlib, struct, sys, zipfile, zlib
+apk_path, needle, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
+apk = bytearray(open(apk_path, "rb").read())
+z = zipfile.ZipFile(apk_path)
+info = z.getinfo("classes.dex")
+dex = bytearray(z.read("classes.dex"))
+def u32(o):
+    return struct.unpack_from("<I", dex, o)[0]
+count, soff = u32(56), u32(60)
+def pool_string(idx):
+    o = u32(soff + 4 * idx)
+    p = o
+    while dex[p] & 0x80:
+        p += 1
+    p += 1
+    e = dex.index(b"\0", p)
+    return o, p, dex[p:e].decode()
+strings = [pool_string(i) for i in range(count)]
+target = [i for i, (_o, _p, s) in enumerate(strings) if s == needle]
+assert len(target) == 1, (needle, target)
+i = target[0]
+_o, p, s = strings[i]
+prev_s = strings[i - 1][2] if i > 0 else ""
+next_s = strings[i + 1][2] if i + 1 < count else "\U0010ffff"
+mutated = None
+for pos in range(len(s) - 1, -1, -1):
+    if not s[pos].isalnum():
+        continue  # keep descriptor shape (L...;, slashes, dots)
+    for ch in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789":
+        if ch == s[pos]:
+            continue
+        cand = s[:pos] + ch + s[pos + 1:]
+        if prev_s < cand < next_s and cand != s:
+            mutated = cand
+            break
+    if mutated:
+        break
+assert mutated, needle
+dex[p:p + len(s)] = mutated.encode()
+# DEX header: magic[0:8], Adler32 checksum[8:12], SHA-1
+# signature[12:32] over bytes[32:], file_size at 32.
+dex[12:32] = hashlib.sha1(bytes(dex[32:])).digest()
+struct.pack_into("<I", dex, 8, zlib.adler32(bytes(dex[12:])))
+# Splice into the APK: local header at header_offset, data after
+# the name/extra fields; the entry is stored uncompressed.
+lh = info.header_offset
+assert apk[lh:lh + 4] == b"PK\x03\x04"
+nlen, elen = struct.unpack_from("<HH", apk, lh + 26)
+data_off = lh + 30 + nlen + elen
+assert bytes(apk[data_off:data_off + len(dex)]) == z.read("classes.dex")
+apk[data_off:data_off + len(dex)] = dex
+# Repair the entry CRC32 in the local header and the central
+# directory so only the root check can catch the mutant.
+crc = zlib.crc32(bytes(dex))
+struct.pack_into("<I", apk, lh + 14, crc)
+pos = 0
+while True:
+    pos = apk.find(b"PK\x01\x02", pos)
+    assert pos >= 0
+    cnlen, celen, cclen = struct.unpack_from("<HHH", apk, pos + 28)
+    cname = bytes(apk[pos + 46:pos + 46 + cnlen]).decode()
+    if cname == "classes.dex":
+        struct.pack_into("<I", apk, pos + 16, crc)
+        break
+    pos += 46 + cnlen + celen + cclen
+open(out_path, "wb").write(apk)
+print("mutated", needle, "->", mutated)
+PYEOF
+python3 "$WORK/dexmutant.py" "$WORK/dexgc-activity.apk" \
+    "Lcom/example/gc_probe/TieDirectActivity;" \
+    "$WORK/dexgc-mutant-root.apk"
+if "$ASTER" verify-t-apk "$WORK/dexgc-mutant-root.apk" \
+        > "$WORK/dexgc-mutant-root.verify" 2>&1; then
+    fail "mutant root class removal passed verify"
+fi
+grep -q "FAIL dex gc roots: missing root(s): <activity> com/example/gc_probe/TieDirectActivity" \
+    "$WORK/dexgc-mutant-root.verify" \
+    || { grep -E "FAIL" "$WORK/dexgc-mutant-root.verify"; fail "mutant root not named by dex gc roots check"; }
+python3 "$WORK/dexmutant.py" "$WORK/dexgc-activity.apk" \
+    "nativeOnFrame" "$WORK/dexgc-mutant-native.apk"
+if "$ASTER" verify-t-apk "$WORK/dexgc-mutant-native.apk" \
+        > "$WORK/dexgc-mutant-native.verify" 2>&1; then
+    fail "mutant RegisterNatives target rename passed verify"
+fi
+grep -q "FAIL dex gc roots: missing root(s): RegisterNatives target com/example/gc_probe/TieDirectActivity.nativeOnFram" \
+    "$WORK/dexgc-mutant-native.verify" \
+    || { grep -E "FAIL" "$WORK/dexgc-mutant-native.verify"; fail "mutant native target not named by dex gc roots check"; }
+pass "mutants: removed root class and renamed RegisterNatives target fail verify by name"
+
+if [ "$OLD_NO_DEX_GC" -eq 1 ]; then
+    # Old binary: no dex pruning (67 classes shipped, no dex-gc
+    # line) and its verifier passes both mutants (no root check).
+    "$ASTER_OLD" build-t-apk --carrier activity \
+        --package com.example.gc_probe --label probe --so-name probe \
+        --dependency 依赖库/androidx/annotation-1.3.0.jar \
+        examples/t-greeting/main.t -o "$WORK/dexgc-old.apk" \
+        > "$WORK/dexgc-old.out" 2>&1 \
+        || { cat "$WORK/dexgc-old.out"; fail "old dexgc build"; }
+    if grep -q "dex-gc kept" "$WORK/dexgc-old.out"; then
+        fail "old binary pruned DEX (old-fail shape gone)"
+    fi
+    python3 "$WORK/dexprobe.py" "$WORK/dexgc-old.apk" \
+        > "$WORK/dexgc-old.probe"
+    grep -q "^class_defs 67$" "$WORK/dexgc-old.probe" \
+        || fail "old binary dropped dependency classes (old-fail shape gone)"
+    "$ASTER_OLD" verify-t-apk "$WORK/dexgc-mutant-root.apk" \
+        >/dev/null 2>&1 \
+        || fail "old verifier caught root mutant (old-fail shape gone)"
+    "$ASTER_OLD" verify-t-apk "$WORK/dexgc-mutant-native.apk" \
+        >/dev/null 2>&1 \
+        || fail "old verifier caught native mutant (old-fail shape gone)"
+    pass "old binary: DEX shipped whole, verifier passes both mutants"
+fi
 
 echo "ALL PASS: check-gc-sections"
