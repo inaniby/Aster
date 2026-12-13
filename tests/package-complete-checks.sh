@@ -129,7 +129,13 @@ fi
 [ "$(sha_file "$ASTER_BIN")" != "$(sha_file "$COLD_BIN")" ] || fail "ASTER_BIN hashes identically to COLD_BIN: no worktree change, suite would pass vacuously"
 printf '  %-44s %s\n' 'test binary md5' "$(md5sum "$ASTER_BIN" | cut -d' ' -f1)"
 printf '  %-44s %s\n' 'cold binary md5' "$(md5sum "$COLD_BIN" | cut -d' ' -f1)"
-for needle in 'enum class Kind { Unknown, Module, Type, Package, Chain, ChainFailed }' 'cmpLoadPackage' 'daemonRefreshPackages' 'onlyPublic' 'cmpRepairEnglishType' 'cmpEnglishTerminator'; do
+for needle in \
+    'enum class Kind { Unknown, Module, Type, Package, Chain, ChainFailed }' \
+    'cmpLoadPackage' \
+    'daemonRefreshPackages' \
+    'onlyPublic' \
+    'cmpRepairEnglishType' \
+    'cmpEnglishTerminator'; do
     grep -qF -- "$needle" src/aster.cpp || fail "source guard missing: $needle"
 done
 ok 'source guards (Package Kind + cmpLoadPackage + daemonRefreshPackages + onlyPublic + isType repair)'

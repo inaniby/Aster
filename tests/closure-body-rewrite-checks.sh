@@ -124,7 +124,7 @@ fi
 printf '  %-44s %s\n' 'test binary md5' "$(md5sum "$ASTER_BIN" | cut -d' ' -f1)"
 printf '  %-44s %s\n' 'cold binary md5' "$(md5sum "$COLD_BIN" | cut -d' ' -f1)"
 for needle in 'expression.closure->returnType' 'prefixLen'; do
-    grep -qF -- "$needle" src/aster.cpp || fail "source guard missing: $needle"
+    grep -qF -- "$needle" src/ir/ir.cpp || fail "source guard missing: $needle"
 done
 ok 'source guards (closure-body branch + closure-type rewrite)'
 

@@ -43,6 +43,7 @@
 # intentional non-zero success codes).
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 OUT=${OUT:-tmp-wide-int-literal-checks}
 W="$OUT/work"
 mkdir -p "$W"; trap 'rm -rf "$OUT"' EXIT HUP INT TERM
@@ -240,31 +241,32 @@ ${CXX:-c++} -std=c++17 -O2 -Wall -Wextra -pedantic -Werror src/aster.cpp -o "$OU
 #     slotElemTypes write, and the absence of any post-hoc widening helper.
 # ---------------------------------------------------------------------------
 printf '%s\n' '[2/7] Source guards: the three width rules and the leaf widening'
-guard() { # $1 = description, $2 = pattern, $3 = expected count
-    n=$(grep -cF -- "$2" src/aster.cpp || true)
-    if [ "$n" != "$3" ]; then
-        echo "FAIL: $1: expected $3 occurrence(s) of '$2', found $n" >&2; exit 1
+guard() { # $1 = description, $2 = pattern, $3 = expected count, $4.. = files
+    _desc=$1; _pat=$2; _want=$3; shift 3
+    n=$(aster_count_cF "$_pat" "$@")
+    if [ "$n" != "$_want" ]; then
+        echo "FAIL: $_desc: expected $_want occurrence(s) of '$_pat', found $n" >&2; exit 1
     fi
 }
-guard 'constExceedsI32 helper'            'static bool constExceedsI32(const Expr& e){'                1
-guard 'constExceedsI32 peels Neg'         'if(p->k==Expr::Neg){ neg=true; p=p->a.get(); }'             1
-guard 'constExceedsI32 thresholds'        'return neg ? (p->n>0x80000000ull) : (p->n>0x7fffffffull);'  1
-guard 'wideOp helper'                     'static bool wideOp(Ty want,Ty ta,Ty tb,const Expr& a,const Expr& b){' 1
-guard 'wideOp combines all four inputs'   'return tyIs64(want)||tyIs64(ta)||tyIs64(tb)||constExceedsI32(a)||constExceedsI32(b);' 1
-guard 'wideOp arithmetic sites'           'const bool wide=wideOp(want,ta,tb,*e.a,*e.b);'               3
-guard 'shift/bitnot width sites'          'const bool wide=tyIs64(want)||tyIs64(ta)||constExceedsI32(*e.a);' 2
-guard 'genBool comparison width'          'const bool wide=tyIs64(ta)||tyIs64(tb)||constExceedsI32(*e.a)||constExceedsI32(*e.b);' 1
-guard 'emitCondition comparison width'    'const bool wide=tyIs64(ta)||tyIs64(tb)||constExceedsI32(*c.a)||constExceedsI32(*c.b);' 1
-guard 'signed narrow SXTW helper'         'static bool tyNeedsSignExtend64(Ty t) { return tyIsSignedNarrow(t) || t.k == Ty::I32; }' 1
-guard 'local Var leaf SXTW'               'tyNeedsSignExtend64(slotType(slot))'  1
-guard 'global Var leaf SXTW'              'tyNeedsSignExtend64(globalTypeOf(e.name))' 1
+guard 'constExceedsI32 helper'            'bool constExceedsI32(const Expr& e){'                1 src/backend-aarch64/codegen.h
+guard 'constExceedsI32 peels Neg'         'if(p->k==Expr::Neg){ neg=true; p=p->a.get(); }'             1 src/backend-aarch64/codegen.h
+guard 'constExceedsI32 thresholds'        'return neg ? (p->n>0x80000000ull) : (p->n>0x7fffffffull);'  1 src/backend-aarch64/codegen.h
+guard 'wideOp helper'                     'bool wideOp(Ty want,Ty ta,Ty tb,const Expr& a,const Expr& b){' 1 src/backend-aarch64/codegen.h
+guard 'wideOp combines all four inputs'   'return tyIs64(want)||tyIs64(ta)||tyIs64(tb)||constExceedsI32(a)||constExceedsI32(b);' 1 src/backend-aarch64/codegen.h
+guard 'wideOp arithmetic sites'           'const bool wide=wideOp(want,ta,tb,*e.a,*e.b);'               3 src/backend-aarch64/codegen.h
+guard 'shift/bitnot width sites'          'const bool wide=tyIs64(want)||tyIs64(ta)||constExceedsI32(*e.a);' 2 src/backend-aarch64/codegen.h
+guard 'genBool comparison width'          'const bool wide=tyIs64(ta)||tyIs64(tb)||constExceedsI32(*e.a)||constExceedsI32(*e.b);' 1 src/backend-aarch64/codegen.h
+guard 'emitCondition comparison width'    'const bool wide=tyIs64(ta)||tyIs64(tb)||constExceedsI32(*c.a)||constExceedsI32(*c.b);' 1 src/backend-aarch64/codegen.h
+guard 'signed narrow SXTW helper'         'inline bool tyNeedsSignExtend64(Ty t) { return tyIsSignedNarrow(t) || t.k == Ty::I32; }' 1 src/common/ast.h
+guard 'local Var leaf SXTW'               'tyNeedsSignExtend64(slotType(slot))'  1 src/backend-aarch64/codegen.h
+guard 'global Var leaf SXTW'              'tyNeedsSignExtend64(globalTypeOf(e.name))' 1 src/backend-aarch64/codegen.h
 # v0.23.37-dev: a typed indirect call gained the same leaf — its rt is the
 # signature's return type (i32 for a bare ptr, which is the old rule), so the
 # sign-extension a direct call's i32 result has always had now covers a typed
 # fn-pointer's i32 result too. Two sites, one rule.
-guard 'Call leaf SXTW'                    'tyNeedsSignExtend64(rt)'              2
-guard 'Deref leaf SXTW'                   'if(tyIs64(want)&&tyNeedsSignExtend64(elem))emit(0x93407c00u|(uint32_t(a)<<5)|uint32_t(a));' 1
-guard 'Field leaf SXTW'                   'tyNeedsSignExtend64(f->ty)'           1
+guard 'Call leaf SXTW'                    'tyNeedsSignExtend64(rt)'              3 src/backend-aarch64/codegen.h
+guard 'Deref leaf SXTW'                   'if(tyIs64(want)&&tyNeedsSignExtend64(elem))emit(0x93407c00u|(uint32_t(a)<<5)|uint32_t(a));' 1 src/backend-aarch64/codegen.h
+guard 'Field leaf SXTW'                   'tyNeedsSignExtend64(f->ty)'           1 src/backend-aarch64/codegen.h
 # v0.23.28-dev: the local, global and ptr index paths compute their address in
 # one place (emitElemAddr) and read it through one leaf, so the three SXTW
 # sites this guard used to count are now one statement — a ptr local indexes
@@ -278,31 +280,31 @@ guard 'Field leaf SXTW'                   'tyNeedsSignExtend64(f->ty)'          
 # an i32 element through a ptr-to-elem base whose address emitPtrElemAddr
 # materializes, so that read sign-extends through its own copy of the same leaf.
 # The count is 4 with this third shape named rather than merged.
-guard 'Index leaf SXTW (named+chain+field+ptrToElem)' 'if(tyIs64(want)&&tyNeedsSignExtend64(elem))emit(0x93407c00u|(uint32_t(d)<<5)'  4
-guard 'Index leaf SXTW (chain read)'      'const Ty elem=ch.elem;'                                          1
+guard 'Index leaf SXTW (named+chain+field+ptrToElem)' 'if(tyIs64(want)&&tyNeedsSignExtend64(elem))emit(0x93407c00u|(uint32_t(d)<<5)'  4 src/backend-aarch64/codegen.h
+guard 'Index leaf SXTW (chain read)'      'const Ty elem=ch.elem;'                                          1 src/backend-aarch64/codegen.h
 # v0.23.37-dev: the indirect leaf gained the rt test — its rt is the
 # signature's return type for a typed callee and i32 for a bare ptr, which is
 # the old rule — so its text is now the direct call's, one rule at two sites.
-guard 'indirect-call leaf SXTW'          'tyNeedsSignExtend64(rt)'              2
+guard 'indirect-call leaf SXTW'          'tyNeedsSignExtend64(rt)'              3 src/backend-aarch64/codegen.h
 # v0.23.34-dev: the ptr-index path no longer hard-codes i32 — it derives the
 # element from the slot's pointer type and reaches the shared emitElemIndex leaf
 # with it, so a typed pointer strides at its real width while an untyped ptr
 # keeps the one-i32 stride. The old pin was the literal `emitElemIndex(r,Ty::I32);`.
-guard 'ptr index derives ptr<T> element'  'if(tyIsPtrToElem(st))pe=ptrElemType(st);'                          1
-guard 'ptr index derives ptr<S> element'  'else if(tyIsPtrToStruct(st))pe=Ty::ofStruct(st.sid);'              1
-guard 'ptr index reaches the shared leaf' 'emitElemIndex(r,pe);'                                                1
+guard 'ptr index derives ptr<T> element'  'if(tyIsPtrToElem(st))pe=ptrElemType(st);'                          1 src/backend-aarch64/codegen.h
+guard 'ptr index derives ptr<S> element'  'else if(tyIsPtrToStruct(st))pe=Ty::ofStruct(st.sid);'              1 src/backend-aarch64/codegen.h
+guard 'ptr index reaches the shared leaf' 'emitElemIndex(r,pe);'                                                1 src/backend-aarch64/codegen.h
 # v0.23.53-dev: the arm type is read from the annotation annotate filled
 # (e.type) instead of being recomputed — same value, one resolver. The i64
 # consumer still widens the arm explicitly, which is what this pin is about.
-guard 'Cond arm width'                    'const Ty armTy=tyIs64(want)?Ty::I64:e.type;'           1
-guard 'Neg passes want through'           'int a=gen(*e.a,want);'                                      1
+guard 'Cond arm width'                    'const Ty armTy=tyIs64(want)?Ty::I64:e.type;'           1 src/backend-aarch64/codegen.h
+guard 'Neg passes want through'           'int a=gen(*e.a,want);'                                      1 src/backend-aarch64/codegen.h
 # v0.23.28-dev: three paths allocate a local array now — a struct element
 # (one store per element), a ptr element (an address per element) and the
 # constant fill every element type before this round used — and each one
 # has to record the element type, or a later a[i] reads it at i32 width.
-guard 'slotElemTypes is written'          'slotElemTypes[slot]=elem;'                                  3
-guard 'array slot size from element type' 'const uint32_t esz=tySize(elem);'                           1
-guard 'array init store width by esz'     'const uint32_t strBase=esz==1?0x39000000u:esz==2?0x79000000u:esz==8?0xf9000000u:0xb9000000u;' 1
+guard 'slotElemTypes is written'          'slotElemTypes[slot]=elem;'                                  3 src/backend-aarch64/codegen.h
+guard 'array slot size from element type' 'const uint32_t esz=tySize(elem);'                           1 src/backend-aarch64/codegen.h
+guard 'array init store width by esz'     'const uint32_t strBase=esz==1?0x39000000u:esz==2?0x79000000u:esz==8?0xf9000000u:0xb9000000u;' 1 src/backend-aarch64/codegen.h
 # Rule (2) says no consumer widens after the fact, so the SXTW instruction may
 # appear at the leaf sites above and NOWHERE else — in particular not in a
 # shared helper that an arithmetic site could call. v0.23.24-dev added a leaf
@@ -329,7 +331,8 @@ guard 'array init store width by esz'     'const uint32_t strBase=esz==1?0x39000
 # form (`i32` of something wider) and once as the consumer-width extension an
 # i32 cast needs when it is consumed at 64 bits. The float round added the
 # fourteenth site for a narrow integer result consumed at 64 bits.
-guard 'total SXTW sites'                  '0x93407c00u'                                                14
+# Fifteenth site: the FieldCall leaf (h.cb(x) result widening).
+guard 'total SXTW sites'                  '0x93407c00u'                                                15 src/backend-aarch64/codegen.h
 if grep -qF 'extendTo64' src/backend-aarch64/codegen.h src/sema/sema.h; then
     echo 'FAIL: extendTo64 (the post-hoc widening helper) must stay deleted' >&2; exit 1
 fi

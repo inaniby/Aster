@@ -79,9 +79,8 @@ for lit in \
     'pv16(verDef,32,2);' \
     'pv32(verDef,36,elfHash("aster"));' \
     'pv16(verNeed,22,3);' \
-    'pv32(verNeed,16,elfHash("GLIBC_2.17"));'
-do
-    [ "$(grep -cF "$lit" src/aster.cpp)" = 2 ] \
+    'pv32(verNeed,16,elfHash("GLIBC_2.17"));'; do
+    [ "$(grep -cF "$lit" src/backend-aarch64/linker.cpp)" = 2 ] \
         || fail "the version literal is not present in both writers (or moved): $lit"
 done
 # v0.23.77-dev (audit A-16): a VERNEED names the object that must supply the

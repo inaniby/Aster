@@ -61,9 +61,9 @@ ${CXX:-c++} -std=c++17 -O2 -Wall -Wextra -pedantic -Werror src/aster.cpp -o "$OU
 # and LDR X/STR X must exist there in addition to load_ptr's own.
 printf '%s\n' '[2/7] Source guards: four intrinsics, three sites, encodings'
 for n in load_u16 store_u16 load_i64 store_i64; do
-    grep -qF "if(e.name==\"$n\"&&!functionArities.count(e.name)){" src/aster.cpp \
+    grep -qF "if(e.name==\"$n\"&&!functionArities.count(e.name)){" src/backend-aarch64/codegen.h \
         || { echo "FAIL: gen no longer dispatches $n (or lost its shadow guard)" >&2; exit 1; }
-    grep -qF "if(e.name==\"$n\"&&!arities.count(e.name)){" src/aster.cpp \
+    grep -qF "if(e.name==\"$n\"&&!arities.count(e.name)){" src/sema/sema.h \
         || { echo "FAIL: sema no longer checks $n (or lost its shadow guard)" >&2; exit 1; }
 done
 grep -qF 'if((e.name=="load_i64"||e.name=="store_i64"||e.name=="atomic_load_i64"||e.name=="atomic_store_i64")&&!functionArities.count(e.name))return Ty::I64;' src/backend-aarch64/codegen.h \

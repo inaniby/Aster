@@ -87,35 +87,35 @@ A=$OUT/aster
 printf '%s\n' '[2/9] Source guards: the alias machinery and the const machinery'
 guard_count=0
 guard(){ # $1 = literal source text, $2 = what it is
-    grep -qF "$1" src/aster.cpp \
-        || { printf 'FAIL: %s is gone\n' "$2" >&2; exit 1; }
+    _pat=$1; _what=$2; shift 2; grep -qF -- "$_pat" "$@" \
+        || { printf 'FAIL: %s is gone\n' "$_what" >&2; exit 1; }
     guard_count=$((guard_count + 1))
 }
 grep -qF '#define ASTER_VERSION_STRING "0.24.0-dev"' src/common/common.h \
     || { echo "FAIL: the version constant is not 0.23.77-dev" >&2; exit 1; }
-guard '    Type,                // v0.23.67-dev: `type Name = T;`' 'the Type token'
-guard '    Const,               // v0.23.67-dev: `const x : T = e;`' 'the Const token'
-guard 'else if(x=="type")k=TK::Type; else if(x=="const")k=TK::Const;' 'the two new reserved words'
-guard 'struct TypeAlias { Ty ty=Ty::I32; bool isFunc=false; FuncSig sig; };' 'the alias record'
-guard 'static std::map<std::string,TypeAlias> g_typeAlias;' 'the alias table'
-guard 'static const TypeAlias* typeAliasOf(const std::string& name){' 'the alias lookup'
-guard 'if(const TypeAlias* ta=typeAliasOf(cur().s)){' 'the expansion in parseType'
-guard 'if(ta->isFunc){pendingFuncType=true;pendingFuncSig=ta->sig;}' 'the signature an alias carries'
-guard 'void typeAliasDeclaration(){' 'the type-alias declaration'
-guard 'if(eat(TK::Type)){typeAliasDeclaration();continue;}' 'the file-scope hook'
-guard '"duplicate type alias: "+name' 'the duplicate-name refusal'
-guard '"type alias conflicts with a struct: "+name' 'the struct-name collision refusal'
-guard 'if(eat(TK::Const)){globalDeclaration(false,false,true);continue;}' 'the file-scope const hook'
-guard 'if(eat(TK::Const))return letStatement(true);' 'the local const hook'
-guard 'Stmt letStatement(bool isConst=false){' 'the const flag on a let'
-guard 'bool isConst=false;' 'the const flag in a Sema binding'
-guard 'bool isConstName(const std::string& n) const {' 'the one read-only question'
-guard 'const std::set<std::string>& constGlobals;' 'the const globals reaching Sema'
-guard 'if(b->isConst)throw Error(loc(s.line,s.col,"cannot assign to a const: "+s.name));' 'the refusal at an assignment'
-guard 'if(isConstName(s.name)&&!s.isArrayInit)throw Error(loc(s.line,s.col,"cannot assign to a const: "+s.name));' 'the refusal at an element store'
-guard 'if(s.idx->a&&s.idx->a->k==Expr::Var&&isConstName(s.idx->a->name))' 'the refusal at a field store'
-guard '"cannot take the address of a const: "+e.a->name' 'the refusal at address-of'
-guard '"a const must have an initializer: "+id.s' 'the initializer requirement'
+guard '    Type,                // v0.23.67-dev: `type Name = T;`' 'the Type token' src/common/ast.h
+guard '    Const,               // v0.23.67-dev: `const x : T = e;`' 'the Const token' src/common/ast.h
+guard 'else if(x=="type")k=TK::Type; else if(x=="const")k=TK::Const;' 'the two new reserved words' src/lexer/lexer.h
+guard 'struct TypeAlias { Ty ty=Ty::I32; bool isFunc=false; FuncSig sig;' 'the alias record' src/common/ast.h
+guard 'extern std::map<std::string,TypeAlias> g_typeAlias;' 'the alias table' src/common/ast.h
+guard 'inline const TypeAlias* typeAliasOf(const std::string& name){' 'the alias lookup' src/common/ast.h
+guard 'if(const TypeAlias* ta=typeAliasOf(cur().s)){' 'the expansion in parseType' src/parser/parser.h
+guard 'if(ta->isFunc){pendingFuncType=true;pendingFuncSig=ta->sig;}' 'the signature an alias carries' src/parser/parser.h
+guard 'void typeAliasDeclaration(){' 'the type-alias declaration' src/parser/parser.h
+guard 'if(eat(TK::Type)){typeAliasDeclaration();continue;}' 'the file-scope hook' src/parser/parser.h
+guard '"duplicate type alias: "+name' 'the duplicate-name refusal' src/parser/parser.h
+guard '"type alias conflicts with a struct: "+name' 'the struct-name collision refusal' src/parser/parser.h
+guard 'if(eat(TK::Const)){globalDeclaration(false,false,true);continue;}' 'the file-scope const hook' src/parser/parser.h
+guard 'if(eat(TK::Const))return letStatement(true);' 'the local const hook' src/parser/parser.h
+guard 'Stmt letStatement(bool isConst=false){' 'the const flag on a let' src/parser/parser.h
+guard 'bool isConst=false;' 'the const flag in a Sema binding' src/common/ast.h src/sema/sema.h
+guard 'bool isConstName(const std::string& n) const {' 'the one read-only question' src/sema/sema.h
+guard 'const std::set<std::string>& constGlobals;' 'the const globals reaching Sema' src/sema/sema.h
+guard 'if(b->isConst)throw Error(loc(s.line,s.col,"cannot assign to a const: "+s.name));' 'the refusal at an assignment' src/sema/sema.h
+guard 'if(isConstName(s.name)&&!s.isArrayInit)throw Error(loc(s.line,s.col,"cannot assign to a const: "+s.name));' 'the refusal at an element store' src/sema/sema.h
+guard 'if(s.idx->a&&s.idx->a->k==Expr::Var&&isConstName(s.idx->a->name))' 'the refusal at a field store' src/sema/sema.h
+guard '"cannot take the address of a const: "+e.a->name' 'the refusal at address-of' src/sema/sema.h
+guard '"a const must have an initializer: "+id.s' 'the initializer requirement' src/parser/parser.h
 # The refusals appear once per store site; the count is part of the guard so a
 # later round cannot quietly drop one of them.
 [ "$(aster_count_c 'cannot assign to a const: ' src/sema/sema.h)" = 4 ] \

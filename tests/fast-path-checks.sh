@@ -79,10 +79,11 @@ for needle in \
     'apkFastPathFingerprint' \
     'apkFastPathCertSha256' \
     'last-apk.json' \
-    'fast-path: reused ' \
     'apkFastPathHit' \
-    'apkFastPathRecord' \
-    'TuWorkResult' ; do
+    'apkFastPathRecord'; do
+    grep -qF "$needle" src/packaging/packaging.cpp || fail "source guard missing: $needle"
+done
+for needle in 'fast-path: reused ' 'TuWorkResult'; do
     grep -qF "$needle" src/aster.cpp || fail "source guard missing: $needle"
 done
 printf '  %-40s %s\n' 'fingerprint + sidecar plumbing present' 'ok'

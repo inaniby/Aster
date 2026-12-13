@@ -61,35 +61,24 @@ fi
 # ---------------------------------------------------------------------------
 printf '%s\n' '[2/8] Source guards: the (A) wiring is present'
 guard(){ # guard <description> <fixed string>
-    if ! grep -qF "$2" src/aster.cpp; then
-        echo "FAIL: guard lost — $1" >&2; exit 1
+    _desc=$1; _pat=$2; shift 2
+    if ! grep -qF -- "$_pat" "$@"; then
+        echo "FAIL: guard lost — $_desc" >&2; exit 1
     fi
-    printf 'PASS: guard holds — %s\n' "$1"
+    printf 'PASS: guard holds — %s\n' "$_desc"
 }
-guard 'Binding carries the per-element table' \
-    'std::map<uint32_t,PointeeTrack> elemPointee{};'
-guard 'Sema carries the global per-element table' \
-    'std::map<std::string,std::map<uint32_t,PointeeTrack>> globalElemPointee;'
-guard 'the element-track lookup helper exists' \
-    'const PointeeTrack* elemPointeeTrackOf(const Expr& e) const {'
-guard 'the pointee-S arm reads an element track' \
-    '// v0.23.82-dev [d1idx] (A) A1b: an array element carries the'
-guard 'the decay arm in evalPointeeRhs' \
-    '// v0.23.82-dev [d1idx] (A) A3: an array name decays to the'
-guard 'IndexAssign stores the RHS track into the element table' \
-    'tbl[ix]=evalPointeeRhs(PointeeTrack{},*s.expr);'
-guard 'AddrOf broadcast fills every element track' \
-    'scopes.back()[s.name].elemPointee[i]=bt;'
-guard 'FieldAssign has the Index arm' \
-    'if(field==Ty::Ptr&&s.idx->k==Expr::Index&&s.idx->a&&s.idx->a->k==Expr::Field){'
-guard 'DerefAssign S falls back to the declared element signature' \
-    '// v0.23.82-dev [d1idx] (A) A1: when the element track'
-guard 'DerefAssign R falls back to the declared element signature' \
-    '// v0.23.82-dev [d1idx] (A) A1: the R twin of the'
-guard 'the snapshot carries the element tables' \
-    'std::vector<std::map<std::string,std::map<uint32_t,PointeeTrack>>> elemScopes;'
-guard 'check() resets the global element table' \
-    'globalElemPointee.clear();'
+guard 'Binding carries the per-element table'      'std::map<uint32_t,PointeeTrack> elemPointee{};' src/sema/sema.h
+guard 'Sema carries the global per-element table'      'std::map<std::string,std::map<uint32_t,PointeeTrack>> globalElemPointee;' src/sema/sema.h
+guard 'the element-track lookup helper exists'      'const PointeeTrack* elemPointeeTrackOf(const Expr& e) const {' src/sema/sema.h
+guard 'the pointee-S arm reads an element track'      '// v0.23.82-dev [d1idx] (A) A1b: an array element carries the' src/sema/sema.h
+guard 'the decay arm in evalPointeeRhs'      '// v0.23.82-dev [d1idx] (A) A3: an array name decays to the' src/sema/sema.h
+guard 'IndexAssign stores the RHS track into the element table'      'tbl[ix]=evalPointeeRhs(PointeeTrack{},*s.expr);' src/sema/sema.h
+guard 'AddrOf broadcast fills every element track'      'scopes.back()[s.name].elemPointee[i]=bt;' src/sema/sema.h
+guard 'FieldAssign has the Index arm'      'if(field==Ty::Ptr&&s.idx->k==Expr::Index&&s.idx->a&&s.idx->a->k==Expr::Field){' src/sema/sema.h
+guard 'DerefAssign S falls back to the declared element signature'      '// v0.23.82-dev [d1idx] (A) A1: when the element track' src/sema/sema.h
+guard 'DerefAssign R falls back to the declared element signature'      '// v0.23.82-dev [d1idx] (A) A1: the R twin of the' src/sema/sema.h
+guard 'the snapshot carries the element tables'      'std::vector<std::map<std::string,std::map<uint32_t,PointeeTrack>>> elemScopes;' src/sema/sema.h
+guard 'check() resets the global element table'      'globalElemPointee.clear();' src/sema/sema.h
 if [ "$(aster_count_c 'nativeField.returnIsFunc = true;' src/ir/ir.cpp)" != 2 ]; then
     echo "FAIL: guard lost — both cn class passes must fill the return slot" >&2; exit 1
 fi

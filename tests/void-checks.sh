@@ -83,35 +83,35 @@ A=$OUT/aster
 printf '%s\n' '[2/9] Source guards: the void machinery'
 guard_count=0
 guard(){ # $1 = literal source text, $2 = what it is
-    grep -qF "$1" src/aster.cpp \
-        || { printf 'FAIL: %s is gone\n' "$2" >&2; exit 1; }
+    _pat=$1; _what=$2; shift 2; grep -qF -- "$_pat" "$@" \
+        || { printf 'FAIL: %s is gone\n' "$_what" >&2; exit 1; }
     guard_count=$((guard_count + 1))
 }
 grep -qF '#define ASTER_VERSION_STRING "0.24.0-dev"' src/common/common.h \
     || { echo "FAIL: the version constant is not 0.23.77-dev" >&2; exit 1; }
-guard ' Fn, Extern, Main, Let, Return, If, Else, While, For, Break, Continue, I32, Ptr, Bool, Void,' 'the Void token'
-guard 'else if(x=="void")k=TK::Void;' 'the void reserved word'
+guard ' Fn, Extern, Main, Let, Return, If, Else, While, For, Break, Continue, I32, Ptr, Bool, Void,' 'the Void token' src/common/ast.h
+guard 'else if(x=="void")k=TK::Void;' 'the void reserved word' src/lexer/lexer.h
 # v0.23.77-dev: the float round appended F32/F64 after Void, so the
 # enum's closing brace moved - pin the members (the struct/union/enum suites
 # hit the same trap).
-guard 'enum Kind { I8, I16, I32, U32, U8, U16, I64, U64, Ptr, Bool, Enum, Struct, Char, Void,' 'the Void type'
-guard 'if (t.k == Ty::Void) return 0u;' 'void has no storage (tySize)'
-guard 'if (t.k == Ty::Void) return 1u;' 'void never used as storage (tyAlign)'
-guard 'case Ty::Void: return "void";' 'void names itself'
-guard 'case TK::Void:out=Ty::Void; ++p; return true;' 'void parsed as a type'
-guard 'Ty needType(const char* what, bool allowVoid=false){' 'the allowVoid gate on type parsing'
-guard 'void is only a function return type at ' 'the one refusal message for void-as-value'
-guard 'const Ty rty=needType(kTypeExpected,/*allowVoid=*/true);' 'the return-type position allows void'
-guard 'sig.ret=needType("<function return type>",/*allowVoid=*/true);' 'the fn-type return position allows void'
-guard 'a type alias cannot be void: ' 'the refusal to alias void'
-guard 'static bool isVoidUsingOp(Expr::Kind k){' 'the operator-side void check'
-guard 'a void value cannot be used in an expression' 'the operator refusal message'
-guard 'void retVoid(){' 'the shared void epilogue'
-guard 'if(s.expr)ret(*s.expr);else retVoid();' 'the return statement honours void'
-guard 'if(f.retType!=Ty::Void&&!definitelyReturns(f.body))' 'a void function may fall off the end'
-guard 'if(f.retType==Ty::Void&&!definitelyReturns(f.body))retVoid();' 'a void function epilogues on fall-through'
-guard 'if(retType==Ty::Void){' 'the Sema void return branch'
-guard 'cannot return a value from a void function ' 'the refusal to return a value from void'
+guard 'enum Kind { I8, I16, I32, U32, U8, U16, I64, U64, Ptr, Bool, Enum, Struct, Char, Void,' 'the Void type' src/common/ast.h
+guard 'if (t.k == Ty::Void) return 0u;' 'void has no storage (tySize)' src/common/ast.h
+guard 'if (t.k == Ty::Void) return 1u;' 'void never used as storage (tyAlign)' src/common/ast.h
+guard 'case Ty::Void: return "void";' 'void names itself' src/aster.cpp src/common/ast.h
+guard 'case TK::Void:out=Ty::Void; ++p; return true;' 'void parsed as a type' src/parser/parser.h
+guard 'Ty needType(const char* what, bool allowVoid=false){' 'the allowVoid gate on type parsing' src/parser/parser.h
+guard 'void is only a function return type at ' 'the one refusal message for void-as-value' src/parser/parser.h
+guard 'const Ty rty=needType(kTypeExpected,/*allowVoid=*/true);' 'the return-type position allows void' src/parser/parser.h
+guard 'sig.ret=needType("<function return type>",/*allowVoid=*/true);' 'the fn-type return position allows void' src/parser/parser.h
+guard 'a type alias cannot be void: ' 'the refusal to alias void' src/parser/parser.h
+guard 'static bool isVoidUsingOp(Expr::Kind k){' 'the operator-side void check' src/backend-aarch64/codegen.h
+guard 'a void value cannot be used in an expression' 'the operator refusal message' src/backend-aarch64/codegen.h
+guard 'void retVoid(){' 'the shared void epilogue' src/backend-aarch64/codegen.h
+guard 'if(s.expr)ret(*s.expr);else retVoid();' 'the return statement honours void' src/backend-aarch64/codegen.h
+guard 'if(f.retType!=Ty::Void&&!definitelyReturns(f.body))' 'a void function may fall off the end' src/backend-aarch64/codegen.h
+guard 'if(f.retType==Ty::Void&&!definitelyReturns(f.body))retVoid();' 'a void function epilogues on fall-through' src/backend-aarch64/codegen.h
+guard 'if(retType==Ty::Void){' 'the Sema void return branch' src/sema/sema.h
+guard 'cannot return a value from a void function ' 'the refusal to return a value from void' src/sema/sema.h
 # The void refusals appear at distinct sites; the count is part of the guard so
 # a later round cannot quietly drop one.
 [ "$(aster_count_c 'void is only a function return type at ' src/parser/parser.h)" = 1 ] \

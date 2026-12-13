@@ -208,7 +208,12 @@ else
     ${CXX:-c++} -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror -o "$ASTER_BIN" src/aster.cpp
     printf '  %-44s %s\n' 'strict rebuild' 'ok'
 fi
-for needle in '--registry-sharing' '--no-registry-sharing' 'registrySharing' 'cnComputeRegistryKey' 'cnBuildRegistryFront'; do
+for needle in \
+    '--registry-sharing' \
+    '--no-registry-sharing' \
+    'registrySharing' \
+    'cnComputeRegistryKey' \
+    'cnBuildRegistryFront'; do
     grep -qF -- "$needle" src/aster.cpp || fail "source guard missing: $needle"
 done
 ok 'source guards'

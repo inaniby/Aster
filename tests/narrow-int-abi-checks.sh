@@ -49,6 +49,7 @@
 # cannot masquerade as a clean run.
 set -eu
 cd "$(dirname "$0")/.."
+. tests/lib/srcs.sh
 OUT=${OUT:-tmp-narrow-int-abi-checks}
 W="$OUT/work"
 mkdir -p "$W"; trap 'rm -rf "$OUT"' EXIT HUP INT TERM
@@ -64,32 +65,33 @@ ${CXX:-c++} -std=c++17 -O2 -Wall -Wextra -pedantic -Werror src/aster.cpp -o "$OU
 #     was the bug), and that no site emits the raw encoding any more.
 # ---------------------------------------------------------------------------
 printf '%s\n' '[2/7] Source guards: per-width immediate range and both fallbacks'
-guard() { # $1 = description, $2 = pattern, $3 = expected count
-    n=$(grep -cF -- "$2" src/aster.cpp || true)
-    if [ "$n" != "$3" ]; then
-        echo "FAIL: $1: expected $3 occurrence(s) of '$2', found $n" >&2; exit 1
+guard() { # $1 = description, $2 = pattern, $3 = expected count, $4.. = files
+    _desc=$1; _pat=$2; _want=$3; shift 3
+    n=$(aster_count_cF "$_pat" "$@")
+    if [ "$n" != "$_want" ]; then
+        echo "FAIL: $_desc: expected $_want occurrence(s) of '$_pat', found $n" >&2; exit 1
     fi
 }
-guard 'stackOffFits helper'            'static bool stackOffFits(uint32_t off,Ty t){'  1
-guard 'I8/U8/char unscaled 12-bit range' 'if(t==Ty::I8||t==Ty::U8||t==Ty::Char) return off<=4095u;' 1
-guard 'I16/U16 range, scaled by 2'     'if(t==Ty::I16||t==Ty::U16)return off<=8190u&&(off&1u)==0u;' 1
-guard '64-bit range, scaled by 8'      'if(tyIs64(t)) return off<=32760u&&(off&7u)==0u;' 1
+guard 'stackOffFits helper'            'bool stackOffFits(uint32_t off,Ty t){'  1 src/backend-aarch64/codegen.h
+guard 'I8/U8/char unscaled 12-bit range' 'if(t==Ty::I8||t==Ty::U8||t==Ty::Char) return off<=4095u;' 1 src/backend-aarch64/codegen.h
+guard 'I16/U16 range, scaled by 2'     'if(t==Ty::I16||t==Ty::U16)return off<=8190u&&(off&1u)==0u;' 1 src/backend-aarch64/codegen.h
+guard '64-bit range, scaled by 8'      'if(tyIs64(t)) return off<=32760u&&(off&7u)==0u;' 1 src/backend-aarch64/codegen.h
 # Two sites since v0.23.77-dev: the f32 arm spells this range out and the
 # default arm repeats it - the same predicate, reached from two types.
-guard '32-bit range, scaled by 4'      'return off<=16380u&&(off&3u)==0u;'             2
-guard 'load with fallback'             'void loadStackOff(int reg,uint32_t off,Ty t){' 1
-guard 'store with fallback'            'void storeStackOff(int reg,uint32_t off,Ty t){' 1
-guard 'load fallback via x16'          'emitAddOff(kGlobalBase,31,off);emit(loadGlobalT(reg,t));' 1
-guard 'store fallback via x16'         'emitAddOff(kGlobalBase,31,off);emit(storeGlobalT(reg,t));' 1
+guard '32-bit range, scaled by 4'      'return off<=16380u&&(off&3u)==0u;'             2 src/backend-aarch64/codegen.h
+guard 'load with fallback'             'void loadStackOff(int reg,uint32_t off,Ty t){' 1 src/backend-aarch64/codegen.h
+guard 'store with fallback'            'void storeStackOff(int reg,uint32_t off,Ty t){' 1 src/backend-aarch64/codegen.h
+guard 'load fallback via x16'          'emitAddOff(kGlobalBase,31,off);emit(loadGlobalT(reg,t));' 1 src/backend-aarch64/codegen.h
+guard 'store fallback via x16'         'emitAddOff(kGlobalBase,31,off);emit(storeGlobalT(reg,t));' 1 src/backend-aarch64/codegen.h
 # x16 cannot stage an address for itself: when it is the operand, x17 carries
 # the address instead. A stack argument (the 9th onward) is exactly that case.
-guard 'load fallback when x16 is the target'  'if(reg==kGlobalBase){emitAddOff(17,31,off);emit(loadAtT(reg,17,0,t));return;}' 1
-guard 'store fallback when x16 is the target' 'if(reg==kGlobalBase){emitAddOff(17,31,off);emit(storeAtT(reg,17,0,t));return;}' 1
+guard 'load fallback when x16 is the target'  'if(reg==kGlobalBase){emitAddOff(17,31,off);emit(loadAtT(reg,17,0,t));return;}' 1 src/backend-aarch64/codegen.h
+guard 'store fallback when x16 is the target' 'if(reg==kGlobalBase){emitAddOff(17,31,off);emit(storeAtT(reg,17,0,t));return;}' 1 src/backend-aarch64/codegen.h
 # The two raw encodings may now be emitted from exactly one place each — inside
 # the fallback-aware wrappers. A direct emit() anywhere else would silently
 # reintroduce the defect.
-guard 'raw loadStackT emitted once'    'emit(loadStackT(reg,off,t));'                  1
-guard 'raw storeStackT emitted once'   'emit(storeStackT(reg,off,t));'                 1
+guard 'raw loadStackT emitted once'    'emit(loadStackT(reg,off,t));'                  1 src/backend-aarch64/codegen.h
+guard 'raw storeStackT emitted once'   'emit(storeStackT(reg,off,t));'                 1 src/backend-aarch64/codegen.h
 # The wrapper call-site counts: every stack access that can land past 4095 goes
 # through the fallback-aware pair, and these counts are the tripwire. v0.23.21-dev
 # raised both by the `write` intrinsic, which stages its three syscall arguments
@@ -105,9 +107,10 @@ guard 'raw storeStackT emitted once'   'emit(storeStackT(reg,off,t));'          
 # second eight-byte half through storeStackOff (+2). Nothing else moved.
 # Two more since v0.23.77-dev: the f32 slice stages its loads through the same
 # helper, so the call-site count moved from 18 to 20.
-guard 'loadStackOff call sites'        'loadStackOff('                                 20
+# +1 since the fp spill/restore staging (spillTemps/restoreTemps F64 arms).
+guard 'loadStackOff call sites'        'loadStackOff('                                 21 src/backend-aarch64/codegen.h
 # One more since v0.23.77-dev, for the same reason as the load side.
-guard 'storeStackOff call sites'       'storeStackOff('                                16
+guard 'storeStackOff call sites'       'storeStackOff('                                17 src/backend-aarch64/codegen.h
 printf '%s\n' 'PASS: per-width ranges, both fallbacks, and no raw encoding at a call site'
 
 # ---------------------------------------------------------------------------

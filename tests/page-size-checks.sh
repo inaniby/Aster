@@ -58,15 +58,15 @@ AS="$OUT/aster"
 # and no bare 0x1000 literal remains in the file.
 printf '%s\n' '[2/7] Source guards: no hard-coded 0x1000 segment layout'
 if grep -q 'kSharedTextVaddr' src/aster.cpp src/backend-aarch64/linker.cpp src/backend-aarch64/linker.h src/packaging/packaging.cpp; then
-    echo "FAIL: kSharedTextVaddr still present in src/aster.cpp" >&2
+    echo "FAIL: kSharedTextVaddr still present in an ELF writer" >&2
     exit 1
 fi
-echo "OK: kSharedTextVaddr removed from src/aster.cpp"
-if grep -Eq '(^|[^0-9A-Fa-f])0x1000([^0-9A-Fa-f]|$)' src/aster.cpp; then
-    echo "FAIL: bare 0x1000 literal remains in src/aster.cpp (segment layout must derive from pageSize)" >&2
+echo "OK: kSharedTextVaddr removed from the ELF writers"
+if grep -Eq '(^|[^0-9A-Fa-f])0x1000([^0-9A-Fa-f]|$)' src/aster.cpp src/backend-aarch64/linker.cpp src/backend-aarch64/linker.h src/packaging/packaging.cpp src/packaging/packaging.h; then
+    echo "FAIL: bare 0x1000 literal remains in an ELF writer (segment layout must derive from pageSize)" >&2
     exit 1
 fi
-echo "OK: no bare 0x1000 literal in src/aster.cpp"
+echo "OK: no bare 0x1000 literal in the ELF writers"
 
 # ---------------------------------------------------------------------------
 # [3/7] The test corpus. A global (data segment) plus a string literal

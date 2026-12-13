@@ -88,35 +88,35 @@ A=$OUT/aster
 printf '%s\n' '[2/9] Source guards: the char machinery'
 guard_count=0
 guard(){ # $1 = literal source text, $2 = what it is
-    grep -qF "$1" src/aster.cpp \
-        || { printf 'FAIL: %s is gone\n' "$2" >&2; exit 1; }
+    _pat=$1; _what=$2; shift 2; grep -qF -- "$_pat" "$@" \
+        || { printf 'FAIL: %s is gone\n' "$_what" >&2; exit 1; }
     guard_count=$((guard_count + 1))
 }
 grep -qF '#define ASTER_VERSION_STRING "0.24.0-dev"' src/common/common.h \
     || { echo "FAIL: the version constant is not 0.23.77-dev" >&2; exit 1; }
-guard 'else if(x=="char")k=TK::CharType;' 'the char reserved word'
+guard 'else if(x=="char")k=TK::CharType;' 'the char reserved word' src/lexer/lexer.h
 # v0.23.77-dev: the float round appended F32/F64 after Void, so the
 # enum's closing brace moved - pin the members (the struct/union/enum suites
 # hit the same trap).
-guard 'enum Kind { I8, I16, I32, U32, U8, U16, I64, U64, Ptr, Bool, Enum, Struct, Char, Void,' 'the Char type'
-guard 'case TK::CharType: out=Ty::Char; ++p; return true;' 'char parsed as a type'
-guard 'case TK::CharType: t=Ty::Char; break;' 'the char cast'
+guard 'enum Kind { I8, I16, I32, U32, U8, U16, I64, U64, Ptr, Bool, Enum, Struct, Char, Void,' 'the Char type' src/common/ast.h
+guard 'case TK::CharType: out=Ty::Char; ++p; return true;' 'char parsed as a type' src/parser/parser.h
+guard 'case TK::CharType: t=Ty::Char; break;' 'the char cast' src/parser/parser.h
 # tySize and tyAlign both say char is one byte; the count is part of the guard.
-guard 'if (t.k == Ty::Char) return 1u;' 'char is one byte (tySize/tyAlign)'
+guard 'if (t.k == Ty::Char) return 1u;' 'char is one byte (tySize/tyAlign)' src/common/ast.h
 [ "$(aster_count_c 'if (t.k == Ty::Char) return 1u;' src/common/ast.h)" = 2 ] \
     || { echo 'FAIL: expected two "char is one byte" sites (tySize + tyAlign)' >&2; exit 1; }
 guard_count=$((guard_count + 1))
-guard 'case Ty::Char: return "char";' 'char names itself'
+guard 'case Ty::Char: return "char";' 'char names itself' src/common/ast.h
 # initializerFits and caseValueFits both reject out-of-range char; the count is
 # part of the guard so a later round cannot quietly drop one.
-guard 'case Ty::Char:return folded>=0&&folded<=255;' 'char range check in fit tables'
+guard 'case Ty::Char:return folded>=0&&folded<=255;' 'char range check in fit tables' src/common/ast.cpp src/common/ast.h
 [ "$(aster_count_c 'case Ty::Char:return folded>=0&&folded<=255;' src/common/ast.cpp src/common/ast.h)" = 2 ] \
     || { echo 'FAIL: expected two "char range" sites (initializerFits + caseValueFits)' >&2; exit 1; }
 guard_count=$((guard_count + 1))
-guard 'case Ty::Char:return (int64_t)(uint64_t)(uint8_t)(uint64_t)v;' 'char constant truncation'
-guard 'case Ty::Char: nm="char";size=1;enc=0x08;break;' 'char DWARF base type'
-guard '|| t.k == Ty::Char || t.k == Ty::Enum' 'char is an integer (tyIsInteger)'
-guard '|| t.k == Ty::U64 || t.k == Ty::Char;' 'char is unsigned (tyIsUnsigned)'
+guard 'case Ty::Char:return (int64_t)(uint64_t)(uint8_t)(uint64_t)v;' 'char constant truncation' src/common/ast.h
+guard 'case Ty::Char: nm="char";size=1;enc=0x08;break;' 'char DWARF base type' src/backend-aarch64/linker.cpp
+guard '|| t.k == Ty::Char || t.k == Ty::Enum' 'char is an integer (tyIsInteger)' src/common/ast.h
+guard '|| t.k == Ty::U64 || t.k == Ty::Char;' 'char is unsigned (tyIsUnsigned)' src/common/ast.h
 # The 13 U8/char codegen sites reuse the u8 path; at least ten must remain.
 [ "$(aster_count_c 't==Ty::U8||t==Ty::Char' src/backend-aarch64/codegen.h)" -ge 10 ] \
     || { echo 'FAIL: fewer than ten u8/char codegen sites remain' >&2; exit 1; }

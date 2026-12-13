@@ -151,7 +151,7 @@ for needle in \
     'memoryState' \
     'resident memory limit exceeded' \
     'memory degrade:' \
-    'memory refuse:' ; do
+    'memory refuse:'; do
     grep -qF -- "$needle" src/aster.cpp || fail "source guard missing: $needle"
 done
 ok "Q8 memory-budget code present"

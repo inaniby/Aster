@@ -81,7 +81,7 @@ grep -q 'while(cur().k==TK::And||cur().k==TK::Or)' src/parser/parser.h \
 grep -qF '    E unary(){' src/parser/parser.h \
     || { echo 'FAIL: unary() is missing' >&2; exit 1; }
 for op in Star Amp Minus Not Tilde; do
-    grep -qF "if(eat(TK::$op)){E x=unary();" src/aster.cpp \
+    grep -qF "if(eat(TK::$op)){E x=unary();" src/parser/parser.h \
         || { echo "FAIL: the '$op' prefix no longer takes a unary() operand" >&2; exit 1; }
 done
 grep -qF '        return postfix();' src/parser/parser.h \

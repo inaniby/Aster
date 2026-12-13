@@ -80,7 +80,7 @@ for needle in \
     '--no-daemon' \
     'asterd-' \
     'jsonrpc' \
-    'daemon went away mid-build' ; do
+    'daemon went away mid-build'; do
     grep -qF -- "$needle" src/aster.cpp || fail "source guard missing: $needle"
 done
 printf '  %-40s %s\n' 'service layer present' 'ok'

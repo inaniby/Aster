@@ -54,7 +54,7 @@ grep -qF 'Mod, Shl, Shr, BitAnd, BitOr, BitXor, BitNot, Cond,' src/common/ast.h 
 # The precedence chain: every level is named, so a level that disappears or is
 # bypassed (e.g. shift() calling sum() instead of the other way round) fails.
 for fn in 'E shift(){' 'E relational(){' 'E equality(){' 'E bitand_(){' 'E bitxor_(){' 'E bitor_(){'; do
-    grep -qF "$fn" src/aster.cpp \
+    grep -qF "$fn" src/parser/parser.h \
         || { echo "FAIL: grammar level $fn missing from the parser" >&2; exit 1; }
 done
 grep -qF 'E x=shift();' src/parser/parser.h \

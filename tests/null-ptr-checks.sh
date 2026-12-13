@@ -75,16 +75,19 @@ grep -qF 'static bool ptrToAssignable(Ty to,Ty from,const Expr& e){' src/sema/se
 # stride rule still applies at `let` initialization, so the gate pinned here
 # is the local form plus the global form's `(expected ptr)` throw.
 for pat in \
-  'if(actual!=Ty::Ptr&&!isNullConstant(*e.args[i]))throw Error("argument type mismatch calling "' \
-  '} else if(isPtr!=currentReturnPtr&&!(currentReturnPtr&&isNullConstant(e)))' \
-  'if(!actualPtr&&!isNullConstant(*s.expr))throw Error("type mismatch initializing '"'"'"' \
-  'if(!actualPtr&&!isNullConstant(*s.expr))throw Error("type mismatch assigning variable: "+an);' \
-  'if(actual.k!=Ty::Ptr&&!isNullConstant(*s.expr))' \
-  'if(actual!=Ty::Ptr&&!isNullConstant(*s.expr))throw Error(loc(s.line,s.col,"type mismatch assigning variable: "+s.name));' \
-  'throw Error(loc(s.line,s.col,"type mismatch assigning variable: "+s.name+" (expected ptr)"));' \
-  'if(!(retPtr&&isNullConstant(*s.expr)))'
-do
-    grep -qF "$pat" src/aster.cpp \
+    'if(actual!=Ty::Ptr&&!isNullConstant(*e.args[i]))throw Error("argument type mismatch calling "' \
+    '} else if(isPtr!=currentReturnPtr&&!(currentReturnPtr&&isNullConstant(e)))' \
+    "if(!actualPtr&&!isNullConstant(*s.expr))throw Error(\"type mismatch initializing '\"" \
+    'if(!actualPtr&&!isNullConstant(*s.expr))throw Error("type mismatch assigning variable: "+an);'; do
+    grep -qF "$pat" src/backend-aarch64/codegen.h \
+        || { echo "FAIL: a null-constant gate is missing: $pat" >&2; exit 1; }
+done
+for pat in \
+    'if(actual.k!=Ty::Ptr&&!isNullConstant(*s.expr))' \
+    'if(actual!=Ty::Ptr&&!isNullConstant(*s.expr))throw Error(loc(s.line,s.col,"type mismatch assigning variable: "+s.name));' \
+    'throw Error(loc(s.line,s.col,"type mismatch assigning variable: "+s.name+" (expected ptr)"));' \
+    'if(!(retPtr&&isNullConstant(*s.expr)))'; do
+    grep -qF "$pat" src/sema/sema.h \
         || { echo "FAIL: a null-constant gate is missing: $pat" >&2; exit 1; }
 done
 # The comparison rules: `==`/`!=` let a ptr through, ordering does not, and a

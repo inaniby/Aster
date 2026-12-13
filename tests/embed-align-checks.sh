@@ -179,34 +179,34 @@ bump
 printf '%s\n' '[2/9] Source guards: every end of the alignment contract'
 guards=0
 guard(){ # $1 literal source text, $2 what it is
-    grep -qF "$1" src/aster.cpp \
-        || { printf 'FAIL: %s is gone\n' "$2" >&2; exit 1; }
+    _pat=$1; _what=$2; shift 2; grep -qF -- "$_pat" "$@" \
+        || { printf 'FAIL: %s is gone\n' "$_what" >&2; exit 1; }
     guards=$((guards + 1)); bump
 }
-guard 'uint64_t embedAlign=1;'                                  'the default alignment'
-guard 'if(eat(TK::Comma)){'                                     'the optional second argument'
-guard '@embed_len takes no alignment argument'                  '@embed_len stays one-argument'
-guard 'expected a power-of-two alignment after'                 'a non-literal is refused'
-guard 'embedAlign=unsignedLiteral(av,"embedded alignment")'   'the literal is parsed by the shared helper'
-guard 'embedded alignment must be a power of two'              'the power-of-two rule'
-guard 'embedded alignment must not exceed 4096 bytes'          'the 4096 ceiling'
-guard 'embedFile(pathTok.s, at.line, at.col, embedAlign)'      'the request reaches embedFile'
-guard 'const std::string& path, unsigned line, unsigned col, uint64_t align' 'embedFile takes the alignment'
-guard 'if(align>g.align)g.align=align;'                        'dedup raises, never lowers'
-guard 'g.align = align;'                                       'the placeholder carries the request'
-guard 'uint64_t rodataAlign=1;'                                'the section alignment field'
-guard 'if(a>L.rodataAlign)L.rodataAlign=a;'                    'layout records the maximum'
-guard 'g.isString?(g.fromEmbed?g.align:1)'                     'only @embed blobs ask for a boundary'
-guard 'const uint64_t rodataAlign=L.rodataAlign;'              'writeObject reads the layout'
-guard 'alignUp((hasData?dataOff+L.data.size():textOff+textSize),rodataAlign)' 'the section offset is aligned'
-guard 'sh[idxRodata].addralign=rodataAlign;'                    'the object declares it'
-guard 'spec.rodataAlign=L.rodataAlign;'                        'build-so forwards it'
-guard 'spec.rodataAlign=maxRodataAlign;'                       'link-so forwards the merged maximum'
-guard 'maxTlsAlign=kTlsBlockAlign,maxRodataAlign=1;'           'link-so accumulates a maximum'
-guard 'if(obj.rodataAlign>maxRodataAlign)maxRodataAlign=obj.rodataAlign;' 'the merge tracks the maximum'
-guard 'if(spec.rodataAlign>1&&rodataVaddr%spec.rodataAlign)'   'the dyn writer checks congruence'
-guard 'setSh(S_RODATA,1,0x2,rodataVaddr,rodataVaddr,rodataSize,0,0,spec.rodataAlign,0);' 'the dyn section header declares it'
-guard 'result.rodataAlign=r.addralign<1?1:r.addralign;'        'parseObject still reads it back'
+guard 'uint64_t embedAlign=1;'                                  'the default alignment' src/parser/parser.h
+guard 'if(eat(TK::Comma)){'                                     'the optional second argument' src/parser/parser.h
+guard '@embed_len takes no alignment argument'                  '@embed_len stays one-argument' src/parser/parser.h
+guard 'expected a power-of-two alignment after'                 'a non-literal is refused' src/parser/cn_parser.cpp src/parser/parser.h
+guard 'embedAlign=unsignedLiteral(av,"embedded alignment")'   'the literal is parsed by the shared helper' src/parser/parser.h
+guard 'embedded alignment must be a power of two'              'the power-of-two rule' src/ir/ir.cpp src/parser/parser.h
+guard 'embedded alignment must not exceed 4096 bytes'          'the 4096 ceiling' src/ir/ir.cpp src/parser/parser.h
+guard 'embedFile(pathTok.s, at.line, at.col, embedAlign)'      'the request reaches embedFile' src/parser/parser.h
+guard 'const std::string& path, unsigned line, unsigned col, uint64_t align' 'embedFile takes the alignment' src/parser/parser.h
+guard 'if(align>g.align)g.align=align;'                        'dedup raises, never lowers' src/parser/parser.h
+guard 'g.align = align;'                                       'the placeholder carries the request' src/parser/parser.h
+guard 'uint64_t rodataAlign=1;'                                'the section alignment field' src/backend-aarch64/linker.h
+guard 'if(a>L.rodataAlign)L.rodataAlign=a;'                    'layout records the maximum' src/backend-aarch64/linker.cpp
+guard 'g.isString?(g.fromEmbed?g.align:1)'                     'only @embed blobs ask for a boundary' src/backend-aarch64/linker.cpp
+guard 'const uint64_t rodataAlign=L.rodataAlign;'              'writeObject reads the layout' src/backend-aarch64/linker.cpp
+guard 'alignUp((hasData?dataOff+L.data.size():textOff+textSize),rodataAlign)' 'the section offset is aligned' src/backend-aarch64/linker.cpp
+guard 'sh[idxRodata].addralign=rodataAlign;'                    'the object declares it' src/backend-aarch64/linker.cpp
+guard 'spec.rodataAlign=L.rodataAlign;'                        'build-so forwards it' src/aster.cpp
+guard 'spec.rodataAlign=maxRodataAlign;'                       'link-so forwards the merged maximum' src/backend-aarch64/linker.cpp
+guard 'maxTlsAlign=kTlsBlockAlign,maxRodataAlign=1;'           'link-so accumulates a maximum' src/backend-aarch64/linker.cpp
+guard 'if(obj.rodataAlign>maxRodataAlign)maxRodataAlign=obj.rodataAlign;' 'the merge tracks the maximum' src/backend-aarch64/linker.cpp
+guard 'if(spec.rodataAlign>1&&rodataVaddr%spec.rodataAlign)'   'the dyn writer checks congruence' src/backend-aarch64/linker.cpp
+guard 'setSh(S_RODATA,1,0x2,rodataVaddr,rodataVaddr,rodataSize,0,0,spec.rodataAlign,0);' 'the dyn section header declares it' src/backend-aarch64/linker.cpp
+guard 'result.rodataAlign=r.addralign<1?1:r.addralign;'        'parseObject still reads it back' src/backend-aarch64/linker.cpp
 [ "$(aster_count_c 'uint64_t rodataAlign=1;' src/backend-aarch64/linker.h)" = 2 ] \
     || { echo 'FAIL: both ObjectLayout and SoDynSpec must carry rodataAlign' >&2; exit 1; }
 guards=$((guards + 1)); bump

@@ -87,7 +87,7 @@ for needle in \
     'declParseRefs' \
     'g_cnEmittedFieldAccesses' \
     'declSkipDepFiles' \
-    'declDirtyTus' ; do
+    'declDirtyTus'; do
     grep -qF -- "$needle" src/aster.cpp || fail "source guard missing: $needle"
 done
 printf '  %-40s %s\n' 'decl-invalidation layer present' 'ok'

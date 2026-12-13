@@ -89,38 +89,37 @@ A=$OUT/aster
 printf '%s\n' '[2/9] Source guards: the union machinery'
 guard_count=0
 guard(){ # $1 = literal source text, $2 = what it is
-    grep -qF "$1" src/aster.cpp \
-        || { printf 'FAIL: %s is gone\n' "$2" >&2; exit 1; }
+    _pat=$1; _what=$2; shift 2; grep -qF -- "$_pat" "$@" \
+        || { printf 'FAIL: %s is gone\n' "$_what" >&2; exit 1; }
     guard_count=$((guard_count + 1))
 }
 grep -qF '#define ASTER_VERSION_STRING "0.24.0-dev"' src/common/common.h \
     || { echo 'FAIL: the version constant is not 0.23.77-dev' >&2; exit 1; }
-guard 'bool isUnion = false;' 'the StructDef union bit'
-guard 'static const char* structKindName(const StructDef& s){ return s.isUnion ? "union" : "struct"; }' 'the kind-name helper'
-guard 'void structDeclaration(bool isUnion){' 'the shared aggregate parser'
-guard 'StructDef s;s.name=id.s;s.isUnion=isUnion;' 'the declaration bit is set'
-guard 'void structDeclaration(){ structDeclaration(false); }' 'the struct entry point is unchanged'
-guard 'if(eat(TK::Union)){structDeclaration(true);continue;}' 'the union top-level dispatch'
-guard 'else if(x=="union")k=TK::Union;' 'the union reserved word'
+guard 'bool isUnion = false;' 'the StructDef union bit' src/common/ast.h
+guard 'inline const char* structKindName(const StructDef& s){ return s.isUnion ? "union" : "struct"; }' 'the kind-name helper' src/common/ast.h
+guard 'void structDeclaration(bool isUnion){' 'the shared aggregate parser' src/parser/parser.h
+guard 'StructDef s;s.name=id.s;s.isUnion=isUnion;' 'the declaration bit is set' src/parser/parser.h
+guard 'void structDeclaration(){ structDeclaration(false); }' 'the struct entry point is unchanged' src/parser/parser.h
+guard 'if(eat(TK::Union)){structDeclaration(true);continue;}' 'the union top-level dispatch' src/parser/parser.h
+guard 'else if(x=="union")k=TK::Union;' 'the union reserved word' src/lexer/lexer.h
 # v0.23.77-dev: `Union` is no longer the *last* token kind — the do-while round
 # appended `Do` after it — so the guard pins the member itself (its trailing
 # comma and the comment) rather than the closing brace of the enum.
-guard 'Union,               // v0.23.70-dev: Union names a `union U { ... }` declaration' \
-    'the union token kind'
-guard 'if (s.isUnion) {' 'the union layout branch'
-guard 'f.offset = 0;' 'every union member overlaps at offset 0'
-guard 'tooLarge(*widest,size);' 'the size overflow names the widest member'
-guard 'return f.len>0||(tyIsStruct(f.ty)&&structHasArrayField(f.ty.sid));' 'the union array-field branch'
-guard 'union literal for' 'the one-value literal refusal'
+guard 'Union,               // v0.23.70-dev: Union names a `union U { ... }` declaration'      'the union token kind' src/common/ast.h
+guard 'if (s.isUnion) {' 'the union layout branch' src/common/ast.cpp
+guard 'f.offset = 0;' 'every union member overlaps at offset 0' src/common/ast.cpp
+guard 'tooLarge(*widest,size);' 'the size overflow names the widest member' src/common/ast.cpp
+guard 'return f.len>0||(tyIsStruct(f.ty)&&structHasArrayField(f.ty.sid));' 'the union array-field branch' src/common/ast.h
+guard 'union literal for' 'the one-value literal refusal' src/parser/parser.h src/sema/sema.h
 [ "$(aster_count_c 'const size_t want=isU?1u:sd.fields.size();' src/parser/parser.h src/sema/sema.h)" = 2 ] \
     || { echo 'FAIL: both literal passes must fork their value count' >&2; exit 1; }
 guard_count=$((guard_count + 1))
-guard 'std::vector<uint8_t> raw(sd.size,0);' 'the constant image is zero-filled'
-guard 'storeAtT(31,17,b,Ty::I64)' 'the runtime target is zeroed with XZR'
-guard 'const size_t n=sd.isUnion?1u:sd.fields.size();' 'the runtime store writes exactly one member'
-guard 'kAbbrUnion=15' 'the DW_TAG_union_type abbreviation code'
-guard '{kAbbrUnion,0x17,1,{{kName,fStr},{kByteSize,fData2}}},' 'the unconditional abbrev table entry'
-guard 'sd.isUnion ? kAbbrUnion : kAbbrStruct' 'typeRef selects the union tag'
+guard 'std::vector<uint8_t> raw(sd.size,0);' 'the constant image is zero-filled' src/parser/parser.h
+guard 'emit(storeAtT(31,17,b-base,Ty::I64));' 'the runtime target is zeroed with XZR' src/backend-aarch64/codegen.h
+guard 'const size_t n=sd.isUnion?1u:sd.fields.size();' 'the runtime store writes exactly one member' src/backend-aarch64/codegen.h
+guard 'kAbbrUnion=15' 'the DW_TAG_union_type abbreviation code' src/backend-aarch64/linker.cpp
+guard '{kAbbrUnion,0x17,1,{{kName,fStr},{kByteSize,fData2}}},' 'the unconditional abbrev table entry' src/backend-aarch64/linker.cpp
+guard 'sd.isUnion ? kAbbrUnion : kAbbrStruct' 'typeRef selects the union tag' src/backend-aarch64/linker.cpp
 # The decoder must know the tag, and the generated tables must carry the word.
 grep -qF '0x17: "UNION_TYPE"' tests/debuginfo-decode.py \
     || { echo 'FAIL: debuginfo-decode.py cannot name a union' >&2; exit 1; }

@@ -111,8 +111,15 @@ fi
 [ "$(sha_file "$ASTER_BIN")" != "$(sha_file "$COLD_BIN")" ] || fail "ASTER_BIN hashes identically to COLD_BIN: no worktree change"
 printf '  %-44s %s\n' 'test binary md5' "$(md5sum "$ASTER_BIN" | cut -d' ' -f1)"
 printf '  %-44s %s\n' 'cold binary md5' "$(md5sum "$COLD_BIN" | cut -d' ' -f1)"
-for needle in 'CnImportedLayout' 'duplicate package layout: ' 'merged.layouts' 'merged.events' 'cnMergeFileImportInto' 'target.layouts.insert' 'target.events.insert'; do
-    grep -qF -- "$needle" src/aster.cpp || fail "source guard missing: $needle"
+for needle in \
+    'CnImportedLayout' \
+    'duplicate package layout: ' \
+    'merged.layouts' \
+    'merged.events' \
+    'cnMergeFileImportInto' \
+    'target.layouts.insert' \
+    'target.events.insert'; do
+    grep -qF -- "$needle" src/ir/ir.cpp || fail "source guard missing: $needle"
 done
 ok 'source guards (layout table + dup error + merged/file inserts)'
 

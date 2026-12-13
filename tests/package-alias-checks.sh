@@ -95,8 +95,11 @@ fi
 [ "$(sha_file "$ASTER_BIN")" != "$(sha_file "$COLD_BIN")" ] || fail "ASTER_BIN hashes identically to COLD_BIN: no worktree change"
 printf '  %-44s %s\n' 'test binary md5' "$(md5sum "$ASTER_BIN" | cut -d' ' -f1)"
 printf '  %-44s %s\n' 'cold binary md5' "$(md5sum "$COLD_BIN" | cut -d' ' -f1)"
-for needle in 'map<std::string, std::string> aliases;' 'duplicate package type alias: ' 'merged.aliases.insert' 'module.aliases.emplace'; do
-    grep -qF -- "$needle" src/aster.cpp || fail "source guard missing: $needle"
+for needle in 'map<std::string, std::string> aliases;'; do
+    grep -qF -- "$needle" src/ir/ir_types.h || fail "source guard missing: $needle"
+done
+for needle in 'duplicate package type alias: ' 'merged.aliases.insert' 'module.aliases.emplace'; do
+    grep -qF -- "$needle" src/ir/ir.cpp || fail "source guard missing: $needle"
 done
 ok 'source guards (module aliases table + dup error + merged inserts + collect)'
 
