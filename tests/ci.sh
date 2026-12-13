@@ -251,7 +251,25 @@ command -v llvm-dwarfdump >/dev/null 2>&1 && export ASTER_HAVE_LLVM_DWARFDUMP=1
 # 2. Strict build — once
 # ---------------------------------------------------------------------------
 printf '\n=== Building aster (strict: -Wall -Wextra -pedantic -Werror) ===\n'
-SOURCE_HASH=$(sha256sum src/aster.cpp src/parser/cn_parser.cpp src/cn_parser.hpp src/lexer/cn_lexer.cpp src/lexer/cn_lexer.hpp src/lexer/cn_keywords.def src/parser/cn_formatter.cpp src/parser/cn_formatter.hpp src/cn_diagnostics.hpp | sha256sum | awk '{print $1}')
+# P8: the compiler is multi-file since the P1 module split. The stamp hash
+# covers every source/header under src/; ASTER_SRCS is the README build
+# command's list, kept in step with it (and with tests/tls-checks.sh).
+ASTER_SRCS='src/aster.cpp src/common/common.cpp src/common/ast.cpp
+src/lexer/cn_lexer.cpp src/parser/cn_parser.cpp src/parser/cn_formatter.cpp
+src/sema/sema.cpp src/backend-aarch64/linker.cpp src/packaging/packaging.cpp
+src/cli/cli.cpp src/ir/ir.cpp src/ir/t_lowering.cpp
+src/parser/t_frontend/t_lexer.cpp src/parser/t_frontend/t_code_a.cpp
+src/parser/t_frontend/t_parser.cpp src/parser/t_frontend/t_frontend.cpp
+src/backend-dex/dex_emit.cpp src/backend-dex/multidex.cpp
+src/backend-dex/carrier.cpp src/backend-dex/peer.cpp
+src/backend-dex/tj_lower.cpp src/parser/java_frontend/java_frontend.cpp
+src/backend-dex/java_compile.cpp src/binding/zip_reader.cpp
+src/binding/class_file.cpp src/binding/archive.cpp
+src/binding/binding_table.cpp src/binding/d8_convert.cpp
+src/binding/sha256.cpp src/manifest/xml.cpp src/manifest/axml.cpp
+src/manifest/manifest.cpp src/manifest/aar_manifest.cpp
+src/verify/apk_dex_verify.cpp'
+SOURCE_HASH=$(find src -type f \( -name '*.cpp' -o -name '*.h' -o -name '*.hpp' -o -name '*.def' \) | LC_ALL=C sort | xargs sha256sum | sha256sum | awk '{print $1}')
 STAMP="$OUT/aster.sha256"
 ASTER_BIN=${ASTER_BIN:-$OUT/aster}
 case "$ASTER_BIN" in
@@ -265,8 +283,8 @@ if [ "${CI_REBUILD:-0}" != "1" ] && [ -x "$ASTER_BIN" ] && [ -f "$STAMP" ] \
     printf 'BUILD CACHED: %s (%s)\n' "$ASTER_BIN" "$SOURCE_HASH"
 else
     build_tmp="$ASTER_BIN.tmp.$$"
-    if ! "$REAL_CXX" -std=c++17 -O2 -Wall -Wextra -pedantic -Werror \
-            src/aster.cpp -o "$build_tmp" 2>"$OUT/build.log"; then
+    if ! "$REAL_CXX" -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror -Isrc \
+            $ASTER_SRCS -o "$build_tmp" 2>"$OUT/build.log"; then
         cat "$OUT/build.log" >&2
         printf 'BUILD FAILED (any warning is a hard error under -Werror)\n' >&2
         exit 1
@@ -288,7 +306,9 @@ if [ "$ASTER_BIN" != "$PWD/aster" ]; then
     fi
 fi
 
-ASTER_SOURCE_HASH=$SOURCE_HASH
+# cxx-cache.sh keys its hit on src/aster.cpp alone (the file suites ask to
+# compile); the stamp above is the full-tree hash that decides rebuilds.
+ASTER_SOURCE_HASH=$(sha256sum src/aster.cpp | awk '{print $1}')
 export ASTER_BIN ASTER_SOURCE_HASH
 export REAL_CXX
 CXX="$PWD/tests/lib/cxx-cache.sh"

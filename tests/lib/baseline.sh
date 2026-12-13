@@ -2,7 +2,7 @@
 # tests/lib/baseline.sh — resolve the frozen per-release byte baseline.
 #
 # Each release owns tests/baseline/v<version>/example-hashes.txt, where
-# <version> is ASTER_VERSION_STRING in src/aster.cpp.  Suites compare against
+# <version> is ASTER_VERSION_STRING in src/common/common.h.  Suites compare against
 # exactly that file: bumping the version without adding a snapshot is a hard
 # failure, never a silent comparison against the previous release.  Old
 # snapshots are immutable; a new release starts by copying the newest one and
@@ -24,7 +24,7 @@ ASTER_BASELINE_ROOT=${ASTER_BASELINE_ROOT:-tests/baseline}
 
 # Print the version named by the compiler's single source of truth.
 aster_baseline_version() {
-    sed -n 's/^#define ASTER_VERSION_STRING "\([^"]*\)".*$/\1/p' src/aster.cpp | head -1
+    sed -n 's/^#define ASTER_VERSION_STRING "\([^"]*\)".*$/\1/p' src/common/common.h | head -1
 }
 
 # aster_baseline_check FILE
@@ -99,11 +99,11 @@ aster_baseline_check() {
 }
 
 # aster_baseline_file
-# Prints the frozen baseline for the version in src/aster.cpp, or exits 1.
+# Prints the frozen baseline for the version in src/common/common.h, or exits 1.
 aster_baseline_file() {
     _version=$(aster_baseline_version)
     if [ -z "$_version" ]; then
-        printf 'FAIL: cannot read ASTER_VERSION_STRING from src/aster.cpp\n' >&2
+        printf 'FAIL: cannot read ASTER_VERSION_STRING from src/common/common.h\n' >&2
         exit 1
     fi
     _file="$ASTER_BASELINE_ROOT/v$_version/example-hashes.txt"
