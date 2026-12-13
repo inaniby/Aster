@@ -41,9 +41,27 @@
 #      otherwise) for proxy self and Context-family arguments,
 #      plus p7_seed_context_field seeding a 窗口组件 peer's
 #      still-null context field from the carrier at creation.
+#   6. IsInstanceOf probe (device crash round 3, 2026-12-13):
+#      round 2's p7_proxy_receiver probed the native half
+#      itself with IsInstanceOf, assuming ART decodes an
+#      invalid indirect reference to null. It does not:
+#      SIGSEGV fault 0xc in art::JNI::IsInstanceOf <-
+#      p7_is_instance_of+212 (the blr; jclass was not null --
+#      FindClass("android/content/Context") had succeeded
+#      and the null guard passed). Fix: known-jobject
+#      registry (p7_note_known_ref / p7_is_known_ref); only
+#      values obtained from JNI (carrier, slot refs, leaf
+#      ptr returns, conversion global refs, forwarding
+#      arguments) may be probed, everything else resolves
+#      via carrier fallback or fail-closed named log. Same
+#      gate on p7_is_instance (conversions), object-to-text
+#      GetObjectClass, submit GetObjectClass (runOnUiThread
+#      target resolves via p7_proxy_receiver), monitor
+#      enter/exit and join-thread.
 # Env: ASTER (default build/aster; built under flock if
 # missing), ASTER_OLD (optional pre-fix binary for 1-4),
-# ASTER_OLD_CTX (optional pre-Context-fix binary for 5).
+# ASTER_OLD_CTX (optional pre-Context-fix binary for 5),
+# ASTER_OLD_ISINST (optional pre-round-3 binary for 6).
 set -eu
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 cd "$REPO"
@@ -548,6 +566,98 @@ for carrier in activity native; do
     pass "context receiver resolution linked ($carrier)"
 done
 
+# --- 6. IsInstanceOf probe gate (device crash round 3) --------------
+# Same context-receiver fixture (entry native half self reaches
+# p7_proxy_receiver, whose round-2 form probed that native
+# pointer with IsInstanceOf and faulted on device). Host
+# assertion (independent ELF parse): new .so, both carriers,
+# defines p7_is_known_ref/p7_note_known_ref with real BL call
+# sites, p7_is_instance_of itself calls p7_is_known_ref (the
+# gate is inside the probe, not at one call site), and the
+# fail-closed log strings are present; the pre-round-3
+# binary's .so has p7_is_instance_of but neither registry
+# helper -- the unguarded-probe crash shape (old-fail under
+# ASTER_OLD_ISINST below).
+cat > "$WORK/check-isinst-so.py" <<'PYEOF6'
+import struct, sys, zipfile
+# usage: check-isinst-so.py <apk> <new|old>
+z = zipfile.ZipFile(sys.argv[1])
+so = z.read("lib/arm64-v8a/libtpl.so")
+mode = sys.argv[2]
+e_shoff = struct.unpack_from("<Q", so, 0x28)[0]
+e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", so, 0x3A)
+secs = []
+for i in range(e_shnum):
+    off = e_shoff + i * e_shentsize
+    name, typ = struct.unpack_from("<II", so, off)
+    addr, offset, size = struct.unpack_from("<QQQ", so, off + 16)
+    link, entsize = struct.unpack_from("<I", so, off + 40)[0], \
+        struct.unpack_from("<Q", so, off + 56)[0]
+    secs.append((name, typ, addr, offset, size, link, entsize))
+shstr = secs[e_shstrndx]
+def sec_name(sec):
+    start = shstr[3] + sec[0]
+    end = so.index(b"\0", start)
+    return so[start:end].decode()
+syms = {}
+text = None
+for sec in secs:
+    if sec_name(sec) == ".text":
+        text = sec
+    if sec[1] == 2:  # SHT_SYMTAB
+        strsec = secs[sec[5]]
+        for j in range(sec[4] // sec[6]):
+            off = sec[3] + j * sec[6]
+            nm = struct.unpack_from("<I", so, off)[0]
+            val, size = struct.unpack_from("<QQ", so, off + 8)
+            if nm:
+                start = strsec[3] + nm
+                end = so.index(b"\0", start)
+                syms[so[start:end].decode()] = (val, size)
+assert text is not None
+def bl_targets(lo, hi):
+    out = []
+    for k in range(0, text[4] - 3, 4):
+        at = text[2] + k
+        if not (lo <= at < hi):
+            continue
+        w = struct.unpack_from("<I", so, text[3] + k)[0]
+        if w & 0xFC000000 == 0x94000000:
+            imm = w & 0x03FFFFFF
+            if imm & 0x02000000:
+                imm -= 0x04000000
+            out.append(at + imm * 4)
+    return out
+assert "p7_is_instance_of" in syms
+if mode == "new":
+    for name in ("p7_is_known_ref", "p7_note_known_ref"):
+        assert name in syms, name
+        calls = bl_targets(text[2], text[2] + text[4]).count(syms[name][0])
+        assert calls >= 1, (name, calls)
+        print("%s: %d BL call site(s)" % (name, calls))
+    lo, size = syms["p7_is_instance_of"]
+    assert syms["p7_is_known_ref"][0] in bl_targets(lo, lo + size), \
+        "p7_is_instance_of does not gate on p7_is_known_ref"
+    print("p7_is_instance_of gates on p7_is_known_ref")
+    for msg in (b"p7 is-instance-of: class not found for ",
+                b"p7 object-to-text: unnoted value",
+                b"p7 submit: target is not a noted jobject",
+                b"p7 monitor enter: unnoted value"):
+        assert msg in so, msg
+    print("fail-closed log strings present")
+else:
+    for name in ("p7_is_known_ref", "p7_note_known_ref"):
+        assert name not in syms, \
+            "pre-round-3 .so unexpectedly has %s" % name
+    print("old unguarded IsInstanceOf probe shape confirmed")
+PYEOF6
+for carrier in activity native; do
+    python3 "$WORK/check-isinst-so.py" \
+        "$WORK/context-receiver-$carrier.apk" new \
+        || fail "isinstance probe gate $carrier"
+    pass "IsInstanceOf probe gated on known-ref registry ($carrier)"
+done
+
 # --- old-fail ---------------------------------------------------------
 if [ -n "${ASTER_OLD:-}" ]; then
     if "$ASTER_OLD" build-t --so "$WORK/await-void.t" \
@@ -640,5 +750,23 @@ if [ -n "${ASTER_OLD_CTX:-}" ]; then
             || fail "old context-receiver crash shape $carrier"
     done
     pass "old-fail: context receiver raw native-pointer pack on pre-fix binary (both carriers)"
+fi
+# --- old-fail: IsInstanceOf probe (pre-round-3 binary) --------------
+if [ -n "${ASTER_OLD_ISINST:-}" ]; then
+    for carrier in activity native; do
+        "$ASTER_OLD_ISINST" build-t-apk --carrier $carrier \
+            --placeholder-externals \
+            --runtime-dir "$REPO/src/runtime" \
+            --package com.example.contextfix --label contextfix \
+            --so-name tpl "$WORK/context-receiver.t" \
+            -o "$WORK/context-receiver-isinstold-$carrier.apk" \
+            > "$WORK/context-receiver-isinstold-$carrier.out" 2>&1 \
+            || { cat "$WORK/context-receiver-isinstold-$carrier.out"; \
+                 fail "old isinst context-receiver build $carrier"; }
+        python3 "$WORK/check-isinst-so.py" \
+            "$WORK/context-receiver-isinstold-$carrier.apk" old \
+            || fail "old isinst crash shape $carrier"
+    done
+    pass "old-fail: unguarded IsInstanceOf probe of native half on pre-round-3 binary (both carriers)"
 fi
 echo "check-template-fix: ALL PASS"

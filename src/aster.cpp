@@ -14154,14 +14154,28 @@ fn p7_java_of_native(native: ptr) : ptr {
 // non-null native argument (an explicit 空 argument stays
 // null). Returns null when nothing resolves; the leaf glue
 // logs and returns the zero value instead of packing a bogus
-// reference. IsInstanceOf on a native pointer is safe in the
-// same way the crash proved: ART decodes the invalid indirect
-// reference to null and answers false.
+// reference. Round 3 correction: probing the native value
+// itself with IsInstanceOf is NOT safe (see the known-ref
+// registry in the p4 bootstrap): the entry window native
+// half faulted inside IsInstanceOf before the carrier
+// fallback was reached. Only noted jobjects are probed; an
+// unnoted value is a native half and answers false without
+// any JNI call. The jclass is never null here either: a
+// failed FindClass (exception already cleared by
+// p4_find_class) logs by name and answers false.
 fn p7_is_instance_of(env: ptr, obj: ptr, binary: ptr) : i32 {
     let z: ptr = 0;
-    if (obj == z) { return 0; }
+    if (env == z || obj == z || binary == z) { return 0; }
+    if (p7_is_known_ref(obj) == 0) { return 0; }
     let cls: ptr = p4_find_class(env, binary);
-    if (cls == z) { return 0; }
+    if (cls == z) {
+        let pos: i32 = 0;
+        pos = p7_copy_str(g_p7_fail_buf, pos,
+            "p7 is-instance-of: class not found for ");
+        pos = p7_copy_str(g_p7_fail_buf, pos, binary);
+        p4_show_log(g_p7_fail_buf);
+        return 0;
+    }
     let is_inst: fn(ptr, ptr, ptr) : i32 = p4_fn(env, 256);
     let r: i32 = is_inst(env, obj, cls);
     let bad: i32 = p4_check(env);
@@ -14261,7 +14275,7 @@ fn p7_runnable_register(env: ptr) : i32 {
         p4_show_log("p7 submit: Runnable RegisterNatives FAILED");
         return 0;
     }
-    g_p7_runnable_class = gcls;
+    g_p7_runnable_class = p7_note_known_ref(gcls);
     return 1;
 }
 fn p7_make_runnable(env: ptr, fn_ptr: ptr, self: ptr, pack: ptr,
@@ -14277,12 +14291,20 @@ fn p7_make_runnable(env: ptr, fn_ptr: ptr, self: ptr, pack: ptr,
     store_i64(g_p7_args + 24, i64(target));
     let obj: ptr = p4_new_object(env, g_p7_runnable_class, ctor,
                                  g_p7_args);
-    return obj;
+    return p7_note_known_ref(obj);
 }
 fn p7_call_runnable(env: ptr, obj: ptr, name: ptr, desc: ptr,
                     runnable: ptr) : i32 {
     let z: ptr = 0;
     if (obj == z) { return 0; }
+    // Round-3 rule: GetObjectClass on an unnoted value (a
+    // native half with no Java half, e.g. the entry window
+    // as a runOnUiThread target) is the same crash shape as
+    // IsInstanceOf on it. Fail closed with a named log.
+    if (p7_is_known_ref(obj) == 0) {
+        p4_show_log("p7 submit: target is not a noted jobject (native half with no Java half), segment not submitted");
+        return 0;
+    }
     let get_class: fn(ptr, ptr) : ptr = p4_fn(env, 248);
     let cls: ptr = get_class(env, obj);
     if (p4_check(env) != 0 || cls == z) { return 0; }
@@ -14343,7 +14365,7 @@ fn p7_static_field_obj(env: ptr, binary: ptr, name: ptr,
         p7_note_exc(env);
         return z;
     }
-    return v;
+    return p7_note_known_ref(v);
 }
 fn __aster_cn_t_submit(kind: i32, fn_ptr: ptr, self: ptr,
                        pack: ptr, target: ptr) : ptr {
@@ -14372,6 +14394,7 @@ fn __aster_cn_t_submit(kind: i32, fn_ptr: ptr, self: ptr,
             p7_note_exc(env);
             return z;
         }
+        handle = p7_note_known_ref(handle);
         let start: ptr = p4_method(env, thread_cls, "start", "()V");
         if (start == z) { return handle; }
         let call_void: fn(ptr, ptr, ptr, ptr) : void =
@@ -14384,7 +14407,16 @@ fn __aster_cn_t_submit(kind: i32, fn_ptr: ptr, self: ptr,
         return handle;
     }
     if (kind == 1) {
-        let obj: ptr = p7_java_of_native(target);
+        // runOnUiThread target: the entry window native half
+        // has no Java half; resolve like a Context-family
+        // leaf receiver (slot half / noted jobject / carrier
+        // Activity) instead of probing the native pointer.
+        let obj: ptr = p7_proxy_receiver(
+            env, target, "android/app/Activity", 2);
+        if (obj == z) {
+            p4_show_log("p7 submit: runOnUiThread target unresolved, segment not submitted");
+            return z;
+        }
         let ok: i32 = p7_call_runnable(
             env, obj, "runOnUiThread", "(Ljava/lang/Runnable;)V",
             runnable);
@@ -14421,6 +14453,7 @@ fn __aster_cn_t_submit(kind: i32, fn_ptr: ptr, self: ptr,
         let handler: ptr = p4_new_object(env, handler_cls, ctor,
                                          g_p7_args);
         if (handler == z) { return z; }
+        handler = p7_note_known_ref(handler);
         let ok: i32 = p7_call_runnable(
             env, handler, "post", "(Ljava/lang/Runnable;)Z",
             runnable);
@@ -14499,6 +14532,7 @@ fn __aster_cn_t_submit(kind: i32, fn_ptr: ptr, self: ptr,
                 p7_note_exc(env);
                 return z;
             }
+            pool = p7_note_known_ref(pool);
         }
         let ok: i32 = p7_call_runnable(
             env, pool, "execute", "(Ljava/lang/Runnable;)V",
@@ -14513,6 +14547,10 @@ fn __aster_cn_t_join_thread(handle: ptr) : void {
     if (handle == z) { return; }
     let env: ptr = p7_env_current();
     if (env == z) { return; }
+    if (p7_is_known_ref(handle) == 0) {
+        p4_show_log("p7 join thread: handle is not a noted jobject, ignored");
+        return;
+    }
     let get_class: fn(ptr, ptr) : ptr = p4_fn(env, 248);
     let cls: ptr = get_class(env, handle);
     if (p4_check(env) == 0 && cls != z) {
@@ -14536,6 +14574,10 @@ fn __aster_cn_t_monitor_enter(obj: ptr) : void {
     let env: ptr = p7_env_current();
     if (env == z || obj == z) { return; }
     let target: ptr = p7_java_of_native(obj);
+    if (p7_is_known_ref(target) == 0) {
+        p4_show_log("p7 monitor enter: unnoted value (native half with no Java half), ignored");
+        return;
+    }
     let enter: fn(ptr, ptr) : i32 = p4_fn(env, 1736);
     let r: i32 = enter(env, target);
     if (r != 0 || p7_exc_pending(env) != 0) {
@@ -14548,6 +14590,10 @@ fn __aster_cn_t_monitor_exit(obj: ptr) : void {
     let env: ptr = p7_env_current();
     if (env == z || obj == z) { return; }
     let target: ptr = p7_java_of_native(obj);
+    if (p7_is_known_ref(target) == 0) {
+        p4_show_log("p7 monitor exit: unnoted value (native half with no Java half), ignored");
+        return;
+    }
     let exit_fn: fn(ptr, ptr) : i32 = p4_fn(env, 1744);
     let r: i32 = exit_fn(env, target);
     if (r != 0 || p7_exc_pending(env) != 0) {
@@ -14580,7 +14626,7 @@ __CLASS_MAP__
         p7_note_exc(env);
         return z;
     }
-    return ref;
+    return p7_note_known_ref(ref);
 }
 // 对象/变体型 slot conversions (template device crash
 // 2026-12-13): the slot holds a jobject. A converted value may
@@ -14599,13 +14645,23 @@ fn p7_global_ref(env: ptr, obj: ptr) : ptr {
         p7_note_exc(env);
         return z;
     }
-    return ref;
+    return p7_note_known_ref(ref);
 }
 fn p7_is_instance(env: ptr, obj: ptr, class_name: ptr) : i32 {
     let z: ptr = 0;
-    if (obj == z) { return 0; }
+    if (env == z || obj == z || class_name == z) { return 0; }
+    // Same round-3 rule as p7_is_instance_of: an unnoted
+    // value (native half with no peer slot) is never probed.
+    if (p7_is_known_ref(obj) == 0) { return 0; }
     let cls: ptr = p4_find_class(env, class_name);
-    if (cls == z) { return 0; }
+    if (cls == z) {
+        let pos: i32 = 0;
+        pos = p7_copy_str(g_p7_fail_buf, pos,
+            "p7 is-instance: class not found for ");
+        pos = p7_copy_str(g_p7_fail_buf, pos, class_name);
+        p4_show_log(g_p7_fail_buf);
+        return 0;
+    }
     let is_inst: fn(ptr, ptr, ptr) : i32 = p4_fn(env, 256);
     let r: i32 = is_inst(env, obj, cls);
     let bad: i32 = p4_check(env);
@@ -14652,6 +14708,10 @@ fn __aster_cn_t_object_to_text(obj: ptr) : ptr {
         return "";
     }
     let target: ptr = p7_java_of_native(obj);
+    if (p7_is_known_ref(target) == 0) {
+        p4_show_log("p7 object-to-text: unnoted value (native half with no Java half), empty");
+        return "";
+    }
     if (p7_is_instance(env, target, "java/lang/String") != 0) {
         return p7_dup_jstring(env, target);
     }
@@ -15050,7 +15110,7 @@ fn p7_note_exc(env: ptr) : void {
     // 取俘获异常 observe it after the JNI exception clears.
     let new_global: fn(ptr, ptr) : ptr = p4_fn(env, 168);
     let exc_ref: ptr = new_global(env, exc);
-    if (exc_ref != z) { __aster_cn_t_exc_set(exc_ref); }
+    if (exc_ref != z) { __aster_cn_t_exc_set(p7_note_known_ref(exc_ref)); }
     let clear: fn(ptr) : void = p4_fn(env, 136);
     clear(env);
     pos = p7_copy_str(g_p7_exc, 0, "unknown");
@@ -15168,7 +15228,7 @@ fn p7_alloc_slot(native: ptr, ref: ptr) : i64 {
     while (i < 64) {
         if (load_ptr(g_p7_native + i32(i * 8)) == z) {
             *(g_p7_native + i32(i * 8)) = native;
-            *(g_p7_ref + i32(i * 8)) = ref;
+            *(g_p7_ref + i32(i * 8)) = p7_note_known_ref(ref);
             return i + 1;
         }
         i = i + 1;
@@ -15279,6 +15339,22 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
             for (size_t i = 0; i < pm.astParams.size(); ++i)
                 out += ", a" + std::to_string(i) + ": " + pm.astParams[i];
             out += ") : " + pm.astRet + " {\n";
+            // Java->native entry: self and reference arguments
+            // are real jobjects; note them so a later
+            // Context-family pack / conversion may probe them
+            // (round-3 known-ref registry). String arguments
+            // cross as owned copies and are not noted.
+            out += "    let noted_self: ptr = "
+                   "p7_note_known_ref(self);\n";
+            for (size_t i = 0; i < pm.astParams.size(); ++i) {
+                if (pm.astParams[i] != "ptr") continue;
+                if (i < pm.paramDescs.size() &&
+                    pm.paramDescs[i] == "Ljava/lang/String;")
+                    continue;
+                out += "    let noted_a" + std::to_string(i) +
+                       ": ptr = p7_note_known_ref(a" +
+                       std::to_string(i) + ");\n";
+            }
             auto zeroRet = [&]() {
                 if (pm.astRet == "bool") return std::string("false");
                 if (pm.astRet == "f32") return std::string("f32(0.0)");
@@ -15874,6 +15950,13 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                            "    return false;\n";
                 else if (rd == "Ljava/lang/String;")
                     out += "    return p7_string_dup(env, got);\n";
+                else if (std::string(ci.astType) == "ptr")
+                    // Note the jobject before it enters native
+                    // slots: a later Context-family pack or
+                    // conversion may only probe noted values
+                    // (round-3 known-ref registry). Scalar
+                    // returns (i32/i64/f32/f64) are not refs.
+                    out += "    return p7_note_known_ref(got);\n";
                 else
                     out += "    return got;\n";
             }
@@ -17075,6 +17158,48 @@ let g_p4_hal_ok: i32 = 0;
 let g_p4_hal_ctx: u8[64] = 0;
 let g_p4_itoa_buf: u8[256] = 0;
 let g_p4_itoa_idx: i32 = 0;
+// Known-jobject registry (template device crash round 3,
+// 2026-12-13): IsInstanceOf on a native heap pointer is NOT
+// safe -- round 2 assumed ART decodes an invalid indirect
+// reference to null (true for a bogus jvalue in
+// CallStaticVoidMethodA, which produced the null Context),
+// but IsInstanceOf dereferences the value as an object and
+// faulted at 0xc in art::JNI::IsInstanceOf <-
+// p7_is_instance_of+212 (the blr; the jclass was NOT null --
+// p4_find_class had returned android/content/Context and the
+// null guard passed, proven by disassembly of the crashed
+// a83a4a83 package). A value may only be probed through JNI
+// (IsInstanceOf/GetObjectClass/MonitorEnter/...) when we
+// obtained it from JNI ourselves, so every such jobject is
+// noted here (carrier Activity, peer slot refs, leaf ptr
+// returns, conversion global refs, Java->native forwarding
+// arguments, submit/runnable/class-of/exception refs).
+// Direct-mapped 4096 slots: a collision evicts, which only
+// downgrades resolution to the carrier fallback or a
+// fail-closed log -- never to probing an untrusted pointer.
+// An unnoted value is treated as a native half, full stop.
+let g_p7_known_refs: u8[32768] = 0;
+fn p7_known_slot(ref: ptr) : i32 {
+    let h: i64 = i64(ref) / 16;
+    h = h % 4096;
+    if (h < 0) { h = h + 4096; }
+    return i32(h) * 8;
+}
+fn p7_note_known_ref(ref: ptr) : ptr {
+    let z: ptr = 0;
+    if (ref != z) {
+        *(g_p7_known_refs + p7_known_slot(ref)) = ref;
+    }
+    return ref;
+}
+fn p7_is_known_ref(ref: ptr) : i32 {
+    let z: ptr = 0;
+    if (ref == z) { return 0; }
+    if (load_ptr(g_p7_known_refs + p7_known_slot(ref)) == ref) {
+        return 1;
+    }
+    return 0;
+}
 fn p4_log(msg: ptr) : void { let r: i32 = __android_log_print(4, "AsterP4", msg); }
 // Signed decimal i32 -> text in a rotating 16-slot buffer (the
 // 整数到文本 carrier primitive; several calls in one string
@@ -17187,7 +17312,7 @@ fn p4_capture_activity(env: ptr, activity: ptr) : void {
     let global: ptr = new_global(env, activity);
     if (global == z || p4_check(env) != 0) {
         p4_show_log("p4 show: activity global ref FAILED, keeping local ref");
-        g_p4_activity = activity;
+        g_p4_activity = p7_note_known_ref(activity);
         return;
     }
     if (g_p4_activity != z) {
@@ -17195,7 +17320,7 @@ fn p4_capture_activity(env: ptr, activity: ptr) : void {
         del_global(env, g_p4_activity);
         let bad_del: i32 = p4_check(env);
     }
-    g_p4_activity = global;
+    g_p4_activity = p7_note_known_ref(global);
     p4_show_log("p4 show: activity captured as global ref");
 }
 fn p4_show_text(text: ptr) : void {

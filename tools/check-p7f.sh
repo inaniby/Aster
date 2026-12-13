@@ -258,7 +258,7 @@ for path in sys.argv[1:]:
                    "p4_fn(env, 168)", "p4_fn(env, 1752)",
                    "p4 show: activity captured as global ref"):
         assert needle in text, (path, needle)
-    assert text.count("g_p4_activity = activity;") == 1, path
+    assert text.count("g_p4_activity = p7_note_known_ref(activity);") == 1, path
     print(path, "global-ref capture show path ok")
 print("bootstrap check ok")
 PYEOF
