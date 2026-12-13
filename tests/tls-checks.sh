@@ -10,14 +10,21 @@
 #     link-time constant the linker fills into a MOVZ/MOVK pair (kRelTlsOff).
 #
 #   * a SHARED OBJECT (build-so / link-so) has no base of its own — the loader
-#     decides where this module's block sits. So an access is INITIAL-EXEC:
-#     `MRS X16,TPIDR_EL0` / `ADRP X17,slot` / `ADD X17,X17,#lo12` / `LDR X17,
-#     [X17]` / `ADD X16,X16,X17`, and the slot is filled at load time by one
-#     R_AARCH64_TLS_TPREL64 (1030) per variable, with the block offset in its
-#     addend and STN_UNDEF as its symbol — the form GNU ld emits for a local
-#     `static __thread` under -ftls-model=initial-exec (read off this machine).
-#     The slot holds an offset from TP, never an address: the ADD is what proves
-#     it, and it is what makes each dlopen'd thread get its own copy.
+#     decides where this module's block sits. So an access is TLSDESC (the
+#     P5 device rounds 1-3 settlement, 2026-12-11/12): ADRP/ADD form the
+#     address of a 16-byte descriptor pair {resolver, arg} in X0, `LDR X1,[X0]`
+#     loads the loader's resolver, `BLR X1` calls it, and `MRS X16,TPIDR_EL0` /
+#     `ADD X16,X16,X0` adds its TP-relative answer. One R_AARCH64_TLSDESC
+#     (1031) per variable fills the descriptor at load time; it references the
+#     variable's defined STT_TLS .dynsym entry (st_value = block offset) with
+#     addend 0 — the form NDK clang emits for arm64. The two earlier forms are
+#     dead and must stay dead: initial-exec (one GOT slot + R_AARCH64_TLS_
+#     TPREL64 1030, STN_UNDEF, addend = block offset) is refused by bionic
+#     dlopen outright, and trad global-dynamic (DTPMOD64 1028 / DTPREL64 1029
+#     + __tls_get_addr) returned a small integer instead of an address on the
+#     SDK 36 device. Layer 5 asserts no 1028/1029/1030 survives; layer 9c
+#     proves the old IE form still FAILS these assertions (old-fail/new-pass,
+#     kept permanently).
 #
 # The block is two sections now, not one: non-zero initializers go in .tdata
 # (SHT_PROGBITS), zero-initialized ones in .tbss (SHT_NOBITS), and .tbss starts
@@ -25,11 +32,9 @@
 # to the per-thread block, which is what GNU ld does. PT_TLS reports
 # p_filesz = .tdata and p_memsz = the whole block; the difference is .tbss, and
 # a loader zeroes it per thread. There is **no compile-time cap** on the block
-# size: glibc 2.35+ allocates a dlopen'd module's block dynamically (a megabyte
-# dlopens cleanly here), and the loader still reports "cannot allocate memory in
-# static TLS block" at load time if it genuinely cannot — a fixed surplus
-# constant would only reject modules that load fine, while staying blind to the
-# host process's own TLS footprint at compile time.
+# size: under TLSDESC the loader (glibc and bionic alike) allocates a dlopen'd
+# module's block dynamically per thread, so no static-TLS surplus bounds it —
+# a fixed surplus constant would only reject modules that load fine.
 #
 # `tls` is a *context keyword* — only special at the start of a top-level
 # declaration — so it stays a usable identifier elsewhere and is absent from the
@@ -61,7 +66,32 @@ fail(){ echo "FAIL: $*" >&2; exit 1; }
 
 # ---------------------------------------------------------------- 1. strict build
 printf '%s\n' '[1/9] Strictly build Aster compiler'
-${CXX:-c++} -std=c++17 -O2 -Wall -Wextra -pedantic -Werror src/aster.cpp -o "$OUT/aster"
+# The compiler is multi-file since the P1 module split; the source list is the
+# README build command's. Objects are kept so the layer-9 mutations relink
+# against them and only recompile the one mutated TU.
+ASTER_SRCS='src/aster.cpp src/common/common.cpp src/common/ast.cpp
+src/lexer/cn_lexer.cpp src/parser/cn_parser.cpp src/parser/cn_formatter.cpp
+src/sema/sema.cpp src/backend-aarch64/linker.cpp src/packaging/packaging.cpp
+src/cli/cli.cpp src/ir/ir.cpp src/ir/t_lowering.cpp
+src/parser/t_frontend/t_lexer.cpp src/parser/t_frontend/t_code_a.cpp
+src/parser/t_frontend/t_parser.cpp src/parser/t_frontend/t_frontend.cpp
+src/backend-dex/dex_emit.cpp src/backend-dex/multidex.cpp
+src/backend-dex/carrier.cpp src/backend-dex/peer.cpp
+src/backend-dex/tj_lower.cpp src/parser/java_frontend/java_frontend.cpp
+src/backend-dex/java_compile.cpp src/binding/zip_reader.cpp
+src/binding/class_file.cpp src/binding/archive.cpp
+src/binding/binding_table.cpp src/binding/d8_convert.cpp
+src/binding/sha256.cpp src/manifest/xml.cpp src/manifest/axml.cpp
+src/manifest/manifest.cpp src/manifest/aar_manifest.cpp
+src/verify/apk_dex_verify.cpp'
+mkdir -p "$OUT/obj"
+OBJS=''
+for src in $ASTER_SRCS; do
+    obj="$OUT/obj/$(echo "$src" | tr / _).o"
+    ${CXX:-c++} -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror -Isrc -c "$src" -o "$obj"
+    OBJS="$OBJS $obj"
+done
+${CXX:-c++} $OBJS -o "$OUT/aster"
 A="$OUT/aster"
 
 # ---------------------------------------------------------------- 2. source guards
@@ -69,54 +99,68 @@ printf '%s\n' '[2/9] Source guard: both access models, .tbss, PT_TLS'
 # A regression that drops the `tls` context keyword, either access shape, the
 # .tdata/.tbss split, or the PT_TLS segment must fail here first, before any
 # behavioral check runs.
-grep -qF 'if(cur().k==TK::Ident&&cur().s=="tls"){' src/aster.cpp \
+grep -qF 'if(cur().k==TK::Ident&&cur().s=="tls"){' src/parser/parser.h \
     || fail "the tls context keyword is missing from the top-level declaration parser"
-grep -qF 'need(TK::Let,"expected '"'"'let'"'"' after '"'"'tls'"'"'");' src/aster.cpp \
+grep -qF 'need(TK::Let,"expected '"'"'let'"'"' after '"'"'tls'"'"'");' src/parser/parser.h \
     || fail "tls no longer requires a following let"
 # kRelTlsOff must be 4096 — the internal relocation type. 1024 collides with the
 # ELF-standard R_AARCH64_COPY and made readelf mislabel the fill.
-grep -qF 'static constexpr uint32_t kRelTlsOff=4096;' src/aster.cpp \
+grep -qF 'inline constexpr uint32_t kRelTlsOff=4096;' src/backend-aarch64/codegen.h \
     || fail "kRelTlsOff is not 4096 (a collision with R_AARCH64_COPY crept back in)"
 # Local-exec: MRS X16,TPIDR_EL0 (0xd53bd050) then ADD X16,X16,X17.
-grep -qF 'emit(0xd53bd050u);' src/aster.cpp \
+grep -qF 'emit(0xd53bd050u);' src/backend-aarch64/codegen.h \
     || fail "the TPIDR_EL0 read (MRS X16,TPIDR_EL0) is missing from a TLS access"
-grep -qF 'emit(0x8b110210u);' src/aster.cpp \
-    || fail "the ADD X16,X16,X17 that both models end with is missing"
+grep -qF 'emit(0x8b110210u);' src/backend-aarch64/codegen.h \
+    || fail "the local-exec ADD X16,X16,X17 is missing"
 # The entry stub: ADRP X17,__aster_tls_block / ADD / MSR TPIDR_EL0,X17 (0xd51bd051).
-grep -qF 'emit(0xd51bd051u);' src/aster.cpp \
+grep -qF 'emit(0xd51bd051u);' src/backend-aarch64/codegen.h \
     || fail "the entry stub does not set TPIDR_EL0 (MSR TPIDR_EL0,X17 missing)"
-grep -qF 'relocations.push_back({uint64_t(adrp)*4,"__aster_tls_block",kRelAdrp});' src/aster.cpp \
+grep -qF 'relocations.push_back({uint64_t(adrp)*4,"__aster_tls_block",kRelAdrp});' src/backend-aarch64/codegen.h \
     || fail "the entry stub no longer addresses __aster_tls_block"
-# Initial-exec: ADRP/ADD/#lo12 into X17, LDR X17,[X17] — the GOT slot the loader fills.
-grep -qF 'emit(0x90000011u);' src/aster.cpp \
-    || fail "the initial-exec ADRP X17,slot is missing from the shared-object access"
-grep -qF 'emit(0x91000231u);' src/aster.cpp \
-    || fail "the initial-exec ADD X17,X17,#lo12:slot is missing"
-grep -qF 'emit(0xf9400231u);' src/aster.cpp \
-    || fail "the initial-exec LDR X17,[X17] is missing (the slot holds an offset, not an address)"
-grep -qF 'static constexpr uint32_t kRelTlsTprel=1030;' src/aster.cpp \
-    || fail "R_AARCH64_TLS_TPREL64 (1030) is no longer a named relocation type"
-grep -qF 'static constexpr uint64_t kTlsBlockAlign=16;' src/aster.cpp \
+# TLSDESC: ADRP/ADD form the descriptor address in X0 (relocated against the
+# gat slot), LDR X1,[X0] loads the resolver, BLR X1 calls it, and the answer
+# in X0 is added to TPIDR_EL0.
+grep -qF 'relocations.push_back({uint64_t(adrp)*4,gatTlsSymbol(name),kRelAdrp});' src/backend-aarch64/codegen.h \
+    || fail "the TLSDESC descriptor ADRP is missing from the shared-object access"
+grep -qF 'emit(0xf9400001u);' src/backend-aarch64/codegen.h \
+    || fail "the TLSDESC LDR X1,[X0] (resolver load) is missing"
+grep -qF 'emit(0xd63f0020u);' src/backend-aarch64/codegen.h \
+    || fail "the TLSDESC BLR X1 (resolver call) is missing"
+grep -qF 'emit(0x8b000210u);' src/backend-aarch64/codegen.h \
+    || fail "the TLSDESC ADD X16,X16,X0 is missing"
+grep -qF 'inline constexpr uint32_t kRelTlsDesc=1031;' src/backend-aarch64/codegen.h \
+    || fail "R_AARCH64_TLSDESC (1031) is no longer a named relocation type"
+# Both shared writers (build-so and link-so) emit the descriptor relocation
+# against the defined STT_TLS dynsym entry with addend 0.
+[ "$(grep -c 'kRelTlsDesc;rm.addend=0;' src/backend-aarch64/linker.cpp)" = 2 ] \
+    || fail "a shared writer no longer emits R_AARCH64_TLSDESC with addend 0"
+# The dead forms stay dead in the access sequence: no initial-exec
+# ADRP/ADD/LDR into X17 may come back (bionic dlopen refuses IE outright).
+for dead in 'emit(0x90000011u);' 'emit(0x91000231u);' 'emit(0xf9400231u);'; do
+    [ "$(grep -cF "$dead" src/backend-aarch64/codegen.h)" = 0 ] \
+        || fail "the initial-exec access $dead is back — bionic dlopen refuses IE TLS"
+done
+grep -qF 'inline constexpr uint64_t kTlsBlockAlign=16;' src/backend-aarch64/codegen.h \
     || fail "kTlsBlockAlign is not 16 — .tbss no longer starts at the block-aligned end of .tdata"
 # The static writer's PT_TLS and the shared writers' PT_TLS, and the two sections.
-grep -qF 'Phdr tl{};if(hasTlsSection){tl.type=7;' src/aster.cpp \
+grep -qF 'Phdr tl{};if(hasTlsSection){tl.type=7;' src/backend-aarch64/linker.cpp \
     || fail "writeElfBytes no longer emits a PT_TLS program header (type 7)"
-grep -qF 'Phdr ptls{};if(hasTls){ptls.type=7;' src/aster.cpp \
+grep -qF 'Phdr ptls{};if(hasTls){ptls.type=7;' src/backend-aarch64/linker.cpp \
     || fail "the shared-object writers no longer emit a PT_TLS program header (type 7)"
-grep -qF 'e.type=1;e.flags=0x1|0x2|0x400;e.addr=tlsVaddr;' src/aster.cpp \
+grep -qF 'e.type=1;e.flags=0x1|0x2|0x400;e.addr=tlsVaddr;' src/backend-aarch64/linker.cpp \
     || fail "the .tdata section is not SHF_WRITE|SHF_ALLOC|SHF_TLS (0x1|0x2|0x400)"
-grep -qF 'e.type=8;e.flags=0x1|0x2|0x400;' src/aster.cpp \
+grep -qF 'e.type=8;e.flags=0x1|0x2|0x400;' src/backend-aarch64/linker.cpp \
     || fail "the .tbss section is not SHT_NOBITS with SHF_WRITE|SHF_ALLOC|SHF_TLS"
 # The kRelTlsOff fill must subtract the PT_TLS base (block-relative offset).
-grep -qF 'const uint32_t val=uint32_t(off);' src/aster.cpp \
+grep -qF 'const uint32_t val=uint32_t(off);' src/backend-aarch64/linker.cpp \
     || fail "kRelTlsOff no longer fills the block-relative offset (target-tlsVaddr)"
 # v0.23.65-dev: the offset used to be masked with `& 0xffffffffu`, which aliased
 # a variable whose offset passed 4 GiB onto another one 4 GiB earlier in the
 # block. It is refused now, so the mask must stay gone. (The witness lives in
 # layout-boundary-checks.sh; this guard is what stops the mask coming back.)
-grep -qF 'if(off>0xffffffffULL)' src/aster.cpp \
+grep -qF 'if(off>0xffffffffULL)' src/backend-aarch64/linker.cpp \
     || fail "kRelTlsOff no longer refuses an offset that overflows the 32-bit MOVZ/MOVK pair"
-[ "$(grep -c '& 0xffffffffu)' src/aster.cpp)" = 0 ] \
+[ "$(grep -c '& 0xffffffffu)' src/backend-aarch64/linker.cpp)" = 0 ] \
     || fail "the 32-bit mask is back — a thread-local past 4 GiB would alias again"
 # What a shared object still refuses: an `extern tls let`, which has no way to
 # name another module's thread-local through .dynsym.
@@ -253,7 +297,7 @@ print('PASS: a TLS block plus 4000-byte .bss keeps .bss and its symbols inside t
 PY
 
 # ---------------------------------------------------------------- 5. the two models
-printf '%s\n' '[5/9] The relocations: kRelTlsOff (local-exec) and TLS_TPREL64 (initial-exec)'
+printf '%s\n' '[5/9] The relocations: kRelTlsOff (local-exec) and TLSDESC (shared object)'
 "$A" build-obj "$OUT/split.ast" -o "$OUT/split.o" >/dev/null
 python3 - "$OUT/split.o" <<'PY' || exit 1
 import struct, sys
@@ -292,16 +336,18 @@ for want in ('__aster_tls_a', '__aster_tls_b', '__aster_tls_zero'):
     assert want in seen, ('no kRelTlsOff relocation for', want, sorted(seen))
 print('PASS: kRelTlsOff names __aster_tls_a/b/zero; .tbss offsets are section-relative')
 PY
-# The shared object: one TPREL64 per thread-local, sym 0 (STN_UNDEF), addend the
-# block offset — and .tbss's 0x10 is what proves the addend is a block offset.
-"$A" build-so examples/so_tls_demo.ast -o "$OUT/demo.so" >/dev/null
-"$A" build-obj --pic examples/so_tls_demo.ast -o "$OUT/demo.o" >/dev/null
-"$A" link-so "$OUT/demo.o" -o "$OUT/demo-linked.so" >/dev/null
-python3 - "$OUT/demo.so" "$OUT/demo-linked.so" <<'PY' || exit 1
+# The shared object: one R_AARCH64_TLSDESC (1031) per thread-local, referencing
+# its defined STT_TLS .dynsym entry (st_value = block offset) with addend 0,
+# the 16-byte descriptor pair left zeroed in the file for the loader to fill —
+# and none of the dead forms (DTPMOD64 1028 / DTPREL64 1029 / TPREL64 1030).
+# The checker is a file so layer 9 can run it against mutated/old-form
+# artifacts and require it to FAIL there (old-fail/new-pass).
+cat > "$OUT/check_tlsdesc.py" <<'PY'
 import struct, sys
+# usage: check_tlsdesc.py <so>...  — exit 0 iff every .so is TLSDESC-form
 for path in sys.argv[1:]:
     b = open(path, 'rb').read()
-    assert b[:6] == b'\x7fELF\x02\x01'
+    assert b[:6] == b'\x7fELF\x02\x01', path
     phoff = struct.unpack_from('<Q', b, 32)[0]
     phentsize, phnum = struct.unpack_from('<HH', b, 54)
     segs = [struct.unpack_from('<IIQQQQQQ', b, phoff + i*phentsize) for i in range(phnum)]
@@ -318,18 +364,57 @@ for path in sys.argv[1:]:
     assert sec['.tdata'][1] == 1 and sec['.tdata'][2] == (0x1|0x2|0x400), ('.tdata', path)
     assert sec['.tbss'][1] == 8 and sec['.tbss'][2] == (0x1|0x2|0x400) and sec['.tbss'][5] == 16, ('.tbss', path)
     assert sec['.tbss'][3] == sec['.tdata'][3] + 0x10, ('.tbss must follow .tdata', path)
+    # .dynsym entries: (name, info, shndx, value, size)
+    dsym, dstr = sec['.dynsym'], sec['.dynstr']
+    dstrs = b[dstr[4]:dstr[4]+dstr[5]]
+    dyn = []
+    for i in range(dsym[5] // 24):
+        n, info, other, shndx, val, size = struct.unpack_from('<IBBHQQ', b, dsym[4] + i*24)
+        dyn.append((dstrs[n:].split(b'\0')[0].decode(), info, shndx, val, size))
     rela = sec['.rela.dyn']
-    tp = []
+    desc, dead = [], []
     for off in range(rela[4], rela[4]+rela[5], 24):
         r_off, r_info, r_add = struct.unpack_from('<QQq', b, off)
-        if (r_info & 0xffffffff) == 1030: tp.append((r_info >> 32, r_add))
-    assert len(tp) == 5, ('expected one TPREL64 per thread-local (scalars + 2 arrays)', path, len(tp))
-    assert all(sym == 0 for sym, _ in tp), ('TPREL64 must reference STN_UNDEF', path, tp)
-    # hits at 0, total at 4, acc (i32[2] base) at 8, spare at 0x10, zeros
-    # (i32[3] base) at 0x14 — each TPREL is the array's base, not per element.
-    assert sorted(a for _, a in tp) == [0, 4, 8, 0x10, 0x14], ('addends must be block offsets', path, tp)
-print('PASS: both .so writers carry 5 TPREL64 (sym 0, addends 0 / 4 / 8 / 0x10 / 0x14)')
+        rtype = r_info & 0xffffffff
+        if rtype == 1031: desc.append((r_off, r_info >> 32, r_add))
+        if rtype in (1028, 1029, 1030): dead.append(rtype)
+    assert not dead, ('dead TLS relocation form(s) present (1028/1029/1030)', path, dead)
+    assert len(desc) == 5, ('expected one TLSDESC per thread-local (scalars + 2 arrays)', path, len(desc))
+    assert all(add == 0 for _, _, add in desc), ('TLSDESC addend must be 0', path, desc)
+    # Each descriptor relocation references a defined GLOBAL STT_TLS entry
+    # whose st_value is the block offset: hits 0, total 4, acc (i32[2] base)
+    # 8, spare 0x10, zeros (i32[3] base) 0x14 — the array's base, not an element.
+    vals = []
+    for r_off, sym, _ in desc:
+        assert 0 < sym < len(dyn), ('TLSDESC must reference a real dynsym entry', path, sym)
+        name, info, shndx, val, size = dyn[sym]
+        assert (info & 0xf) == 6, ('TLSDESC symbol must be STT_TLS', path, name, hex(info))
+        assert (info >> 4) == 1, ('TLSDESC symbol must be GLOBAL', path, name)
+        assert shndx != 0, ('TLSDESC symbol must be defined', path, name)
+        vals.append(val)
+        # The descriptor pair is 16 bytes, zeroed in the file (the loader
+        # fills {resolver, arg}); r_offset is its vaddr, file offset = vaddr
+        # in these writers' layout only via its section — resolve through
+        # the section that contains it.
+        for sname, s in sec.items():
+            if s[1] == 1 and s[3] <= r_off < s[3] + s[5]:
+                foff = s[4] + (r_off - s[3])
+                assert b[foff:foff+16] == b'\0' * 16, \
+                    ('descriptor pair must be zeroed in the file', path, name)
+                break
+        else:
+            raise AssertionError(('descriptor offset in no PROGBITS section', path, hex(r_off)))
+    assert sorted(vals) == [0, 4, 8, 0x10, 0x14], ('STT_TLS st_values must be block offsets', path, vals)
+    # Descriptor pairs do not overlap: offsets are 16-byte spaced at least.
+    offs = sorted(o for o, _, _ in desc)
+    assert all(offs[i+1] - offs[i] >= 16 for i in range(len(offs)-1)), \
+        ('descriptor pairs overlap', path, [hex(o) for o in offs])
+print('PASS: both .so writers carry 5 TLSDESC (defined STT_TLS, addend 0, zeroed 16-byte descriptors, no 1028/1029/1030)')
 PY
+"$A" build-so examples/so_tls_demo.ast -o "$OUT/demo.so" >/dev/null
+"$A" build-obj --pic examples/so_tls_demo.ast -o "$OUT/demo.o" >/dev/null
+"$A" link-so "$OUT/demo.o" -o "$OUT/demo-linked.so" >/dev/null
+python3 "$OUT/check_tlsdesc.py" "$OUT/demo.so" "$OUT/demo-linked.so" || exit 1
 
 # ---------------------------------------------------------------- 6. independent readers
 printf '%s\n' '[6/9] Independent readers (readelf, objdump) agree on the segments and the code'
@@ -352,18 +437,19 @@ else
 fi
 if "$OBJDUMP" -d "$OUT/demo.so" >/dev/null 2>&1; then
     "$OBJDUMP" -d "$OUT/demo.so" > "$OUT/dis.txt"
-    # The initial-exec shape, in order: MRS, ADRP, ADD (lo12), LDR, ADD — the
-    # last ADD is what says the slot holds an offset from TP, not an address.
+    # The TLSDESC shape, in order: ADRP, ADD (descriptor address in X0), LDR
+    # (resolver), BLR (call it), MRS (TPIDR_EL0), ADD — the BLR is what says
+    # the descriptor holds a resolver to call, not an offset to load.
     python3 - "$OUT/dis.txt" <<'PY' || exit 1
 import re, sys
 rows = re.findall(r'^\s*[0-9a-f]+:\s+([0-9a-f]{8})\s+(\S+)', open(sys.argv[1]).read(), re.M)
 ops = [o for _, o in rows]
-want = ['mrs', 'adrp', 'add', 'ldr', 'add']
-found = any(ops[i:i+5] == want for i in range(len(ops) - 4))
-assert found, 'the initial-exec sequence (mrs/adrp/add/ldr/add) is not in the .so text'
-print('PASS: objdump shows the initial-exec sequence (MRS, ADRP, ADD, LDR, ADD)')
+want = ['adrp', 'add', 'ldr', 'blr', 'mrs', 'add']
+found = any(ops[i:i+6] == want for i in range(len(ops) - 5))
+assert found, 'the TLSDESC sequence (adrp/add/ldr/blr/mrs/add) is not in the .so text'
+print('PASS: objdump shows the TLSDESC sequence (ADRP, ADD, LDR, BLR, MRS, ADD)')
 PY
-    printf '  %-40s %s\n' 'objdump: initial-exec instruction sequence' 'agree'
+    printf '  %-40s %s\n' 'objdump: TLSDESC instruction sequence' 'agree'
 else
     printf '  %-40s %s\n' 'objdump' 'skipped (no AArch64 objdump)'
 fi
@@ -433,11 +519,11 @@ else
     printf '  %-40s %s\n' 'qemu: read/write the TLS block' 'skipped (no runner)'
 fi
 if [ "$can_run" = yes ] && ! aster_can_dlopen_ie_tls; then
-    # v0.23.77-dev (audit): bionic cannot give a dlopened library an
-    # initial-exec TLS block ("using IE access model"), so this witness skips on
-    # Android; the static block, the structural layers and the executable
-    # witnesses above all ran.
-    printf '  %-40s %s\n' 'dlopen: scalars + tls arrays per-thread' 'skipped (host loader has no IE TLS for dlopen)'
+    # The witness host links glibc (libc.so.6 + pthread), so it skips on
+    # Android hosts even though TLSDESC itself is bionic's native model and
+    # the device rounds proved it there; the static block, the structural
+    # layers and the executable witnesses above all ran.
+    printf '  %-40s %s\n' 'dlopen: scalars + tls arrays per-thread' 'skipped (no glibc dlopen host here)'
 elif [ "$can_run" = yes ] && command -v "$HOSTCC" >/dev/null 2>&1 \
    && echo 'int main(){return 0;}' | "$HOSTCC" -x c - -o "$OUT/probe" 2>/dev/null; then
     "$HOSTCC" -O2 -o "$OUT/so-tls-host" tests/so-tls-host.c -ldl -lpthread
@@ -483,15 +569,27 @@ AST
 for pair in "al_i32.o al_u64.o" "al_u64.o al_i32.o"; do
     set -- $pair
     "$A" link-so --soname libal.so "$OUT/$1" "$OUT/$2" -o "$OUT/al.so" >/dev/null
-    offs=$("${AST_READELF:-readelf}" -rW "$OUT/al.so" | grep -i tprel | sed 's/.*TLS_TPREL64 *//' | tr '\n' ' ')
-    [ -n "$offs" ] || fail "the $pair merge carries no TLS_TPREL64 relocation"
-    for o in $offs; do
-        # readelf prints those addends in hex ("10" is 16); compare in decimal.
-        dec=$((0x$o))
-        [ $((dec % 8)) -eq 0 ] || fail "the $pair merge left a thread-local at offset $dec, not 8-aligned"
-    done
+    # Under TLSDESC the block offset rides in the STT_TLS entry's st_value.
+    python3 - "$OUT/al.so" "$pair" <<'PY' || exit 1
+import struct, sys
+b = open(sys.argv[1], 'rb').read()
+shoff = struct.unpack_from('<Q', b, 40)[0]
+shentsize, shnum, shstrndx = struct.unpack_from('<HHH', b, 58)
+raw = [struct.unpack_from('<IIQQQQIIQQ', b, shoff + i*shentsize) for i in range(shnum)]
+shstr = raw[shstrndx]; names = b[shstr[4]:shstr[4]+shstr[5]]
+def nm(s): return names[s[0]:names.index(b'\0', s[0])].decode()
+sec = {nm(s): s for s in raw}
+dsym = sec['.dynsym']
+vals = []
+for i in range(dsym[5] // 24):
+    n, info, other, shndx, val, size = struct.unpack_from('<IBBHQQ', b, dsym[4] + i*24)
+    if (info & 0xf) == 6: vals.append(val)
+assert len(vals) == 2, ('expected 2 STT_TLS entries in the merge', sys.argv[2], vals)
+for v in vals:
+    assert v % 8 == 0, ('the %s merge left a thread-local at offset %d, not 8-aligned' % (sys.argv[2], v))
+PY
 done
-printf '  %-40s %s\n' 'both link orders: every TLS_TPREL64 offset 8-aligned' 'ok'
+printf '  %-40s %s\n' 'both link orders: every STT_TLS offset 8-aligned' 'ok'
 
 printf '%s\n' '[9/9] The suite can still fail (two mutations)'
 # (a) Halve the local-exec offset fill: layer 8 must notice (wrong value ->
@@ -499,11 +597,14 @@ printf '%s\n' '[9/9] The suite can still fail (two mutations)'
 # v0.23.65-dev: the fill is `const uint32_t val=uint32_t(off);` now — `off` being
 # the checked block-relative offset, not `(target-tlsVaddr)&0xffffffffu`.
 sed 's|const uint32_t val=uint32_t(off);|const uint32_t val=uint32_t(off/2);|' \
-    src/aster.cpp > "$OUT/mutant.cpp"
-grep -q 'const uint32_t val=uint32_t(off/2);' "$OUT/mutant.cpp" \
+    src/backend-aarch64/linker.cpp > "$OUT/mutant-linker.cpp"
+grep -q 'const uint32_t val=uint32_t(off/2);' "$OUT/mutant-linker.cpp" \
     || fail "the local-exec mutation stopped applying — the [9/9] guard is stale"
-${CXX:-c++} -std=c++17 -O2 -I src "$OUT/mutant.cpp" -o "$OUT/mutant" 2>/dev/null \
+${CXX:-c++} -std=c++17 -O2 -Isrc -c "$OUT/mutant-linker.cpp" -o "$OUT/mutant-linker.o" 2>/dev/null \
     || fail "the local-exec mutation no longer compiles"
+${CXX:-c++} $(echo "$OBJS" | sed "s|$OUT/obj/src_backend-aarch64_linker.cpp.o|$OUT/mutant-linker.o|") \
+    -o "$OUT/mutant" 2>/dev/null \
+    || fail "the local-exec mutation no longer links"
 if [ "$can_run" = yes ]; then
     "$OUT/mutant" build-elf "$OUT/split.ast" -o "$OUT/mut.elf" >/dev/null 2>&1
     set +e
@@ -514,33 +615,62 @@ if [ "$can_run" = yes ]; then
 else
     printf '  %-40s %s\n' 'mutation a) local-exec offset halved' 'skipped (no runner)'
 fi
-# (b) Drop the TCB/block distinction the other way round: make the initial-exec
-# addend a plain 0 for every thread-local, so all three slots hold the same
-# offset. Layer 5 catches it exactly (sorted addends 0/0/0, not 0/4/0x10).
-sed 's|r.info=kRelTlsTprel;r.addend=(int64_t)tlsGlobals\[i\].offset;|r.info=kRelTlsTprel;r.addend=0;|' \
-    src/aster.cpp > "$OUT/mutant2.cpp"
-grep -q 'r.info=kRelTlsTprel;r.addend=0;' "$OUT/mutant2.cpp" \
+# (b) Regress the shared writer to the dead initial-exec form: emit
+# R_AARCH64_TLS_TPREL64 (1030) where TLSDESC belongs. Layer 5's checker must
+# reject the product exactly (dead form present, no TLSDESC) — this is the
+# old-form FAIL leg for the P5 settlement.
+sed 's#rm.info=(tlsSymIdx<<32)|kRelTlsDesc;#rm.info=(tlsSymIdx<<32)|kRelTlsTprel;#' \
+    src/backend-aarch64/linker.cpp > "$OUT/mutant2-linker.cpp"
+grep -q 'rm.info=(tlsSymIdx<<32)|kRelTlsTprel;' "$OUT/mutant2-linker.cpp" \
     || fail "the initial-exec mutation stopped applying — the [9/9] guard is stale"
-${CXX:-c++} -std=c++17 -O2 -I src "$OUT/mutant2.cpp" -o "$OUT/mutant2" 2>/dev/null \
+${CXX:-c++} -std=c++17 -O2 -Isrc -c "$OUT/mutant2-linker.cpp" -o "$OUT/mutant2-linker.o" 2>/dev/null \
     || fail "the initial-exec mutation no longer compiles"
+${CXX:-c++} $(echo "$OBJS" | sed "s|$OUT/obj/src_backend-aarch64_linker.cpp.o|$OUT/mutant2-linker.o|") \
+    -o "$OUT/mutant2" 2>/dev/null \
+    || fail "the initial-exec mutation no longer links"
 "$OUT/mutant2" build-so examples/so_tls_demo.ast -o "$OUT/mut2.so" >/dev/null 2>&1
-if python3 - "$OUT/mut2.so" <<'PY'
+if python3 "$OUT/check_tlsdesc.py" "$OUT/mut2.so" >/dev/null 2>&1; then
+    fail "the initial-exec (TPREL64) mutation passed the TLSDESC checker — layer 5 is not really checking the form"
+fi
+printf '  %-40s %s\n' 'mutation b) TLSDESC regressed to TPREL64 (old IE form)' 'noticed'
+# (c) Old assertions against the new product, and the new checker against an
+# old-form artifact, must both FAIL (old-fail/new-pass, P8): the pre-P5 suite
+# demanded 5 TPREL64 with STN_UNDEF; the current .so has none. And patching a
+# current .so's descriptor relocations back to 1030 (the old IE artifact
+# shape) must fail the TLSDESC checker, while the unpatched .so passes it.
+python3 - "$OUT/demo.so" "$OUT/old-form.so" <<'PY' || exit 1
 import struct, sys
-b = open(sys.argv[1], 'rb').read()
+b = bytearray(open(sys.argv[1], 'rb').read())
 shoff = struct.unpack_from('<Q', b, 40)[0]
 shentsize, shnum, shstrndx = struct.unpack_from('<HHH', b, 58)
 raw = [struct.unpack_from('<IIQQQQIIQQ', b, shoff + i*shentsize) for i in range(shnum)]
-shstr = raw[shstrndx]; names = b[shstr[4]:shstr[4]+shstr[5]]
+shstr = raw[shstrndx]; names = bytes(b[shstr[4]:shstr[4]+shstr[5]])
 def nm(s): return names[s[0]:names.index(b'\0', s[0])].decode()
-rela = [s for s in raw if nm(s) == '.rela.dyn'][0]
-adds = []
+sec = {nm(s): s for s in raw}
+rela = sec['.rela.dyn']
+patched = 0
 for off in range(rela[4], rela[4]+rela[5], 24):
     r_off, r_info, r_add = struct.unpack_from('<QQq', b, off)
-    if (r_info & 0xffffffff) == 1030: adds.append(r_add)
-sys.exit(0 if sorted(adds) == [0, 4, 8, 0x10, 0x14] else 1)
+    if (r_info & 0xffffffff) == 1031:
+        struct.pack_into('<Q', b, off+8, (r_info & ~0xffffffff) | 1030)
+        patched += 1
+assert patched == 5, ('expected 5 TLSDESC to patch back to TPREL64', patched)
+open(sys.argv[2], 'wb').write(b)
+# The old IE assertion (5 TPREL64, sym 0, addends = block offsets) against
+# the NEW product must fail: there is no TPREL64 left to find.
+tp = []
+for off in range(rela[4], rela[4]+rela[5], 24):
+    r_off, r_info, r_add = struct.unpack_from('<QQq', open(sys.argv[1], 'rb').read(), off)
+    if (r_info & 0xffffffff) == 1030: tp.append((r_info >> 32, r_add))
+assert not (len(tp) == 5 and all(sym == 0 for sym, _ in tp)
+            and sorted(a for _, a in tp) == [0, 4, 8, 0x10, 0x14]), \
+    'the old initial-exec assertion still passes on the TLSDESC product'
+print('PASS: old IE assertion FAILS on the new TLSDESC product')
 PY
-then
-    fail "the zeroed-addend mutation still wrote block offsets — layer 5 is not really checking it"
+if python3 "$OUT/check_tlsdesc.py" "$OUT/old-form.so" >/dev/null 2>&1; then
+    fail "the TLSDESC checker passed an old-form (TPREL64) artifact — old-fail leg is broken"
 fi
-printf '  %-40s %s\n' 'mutation b) every TPREL64 addend zeroed' 'noticed'
-echo "PASS: all v0.23.52-dev thread-local-storage checks"
+python3 "$OUT/check_tlsdesc.py" "$OUT/demo.so" >/dev/null \
+    || fail "the TLSDESC checker failed the current product — new-pass leg is broken"
+printf '  %-40s %s\n' 'old-form artifact FAIL / new product PASS (permanent)' 'ok'
+echo "PASS: all thread-local-storage checks (local-exec static + TLSDESC shared)"
