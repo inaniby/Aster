@@ -175,6 +175,7 @@ let g_td_rt_ui_thread_set: i32 = 0;
 let g_td_rt_pool_rr: i32 = 0;
 let g_td_rt_dedicated_next_home: i32 = 0;
 let g_td_rt_dedicated_live: i32 = 0;
+let g_td_rt_await_rr: i32 = 0;
 
 // Frame prefix accessors (atomic, as in C).
 fn td_rt6_frame_set_i32(frame: ptr, off: i64, v: i32) : void {
@@ -348,6 +349,16 @@ fn td_rt6_task_new_impl(frame: ptr, entry: ptr, dedicated: i32) : ptr {
         pthread_mutex_init(td_rt6_at(chan, 16), ptr(0));
         pthread_cond_init(td_rt6_at(chan, 56), ptr(0));
         store_i64(td_rt6_at(t, 64), i64(chan));
+    } else if (dedicated == 2) {
+        // P7g await pool: 等待 synchronous calls run on a fixed
+        // 4-worker pool (not one dedicated thread per wait, not
+        // the coroutine pool a blocking call could starve).
+        // Home encodes the await worker as -(idx+1).
+        pthread_mutex_lock(td_rt6_sched_lock());
+        let idx: i32 = g_td_rt_await_rr % 4;
+        g_td_rt_await_rr = g_td_rt_await_rr + 1;
+        td_rt6_store_i32(td_rt6_at(t, 40), 0 - (idx + 1));
+        pthread_mutex_unlock(td_rt6_sched_lock());
     } else {
         pthread_mutex_lock(td_rt6_sched_lock());
         td_rt6_store_i32(td_rt6_at(t, 40), td_rt6_current_home_locked());
@@ -369,6 +380,9 @@ fn td_task_new(frame: ptr, entry: ptr) : ptr {
 }
 fn td_task_new_dedicated(frame: ptr, entry: ptr) : ptr {
     return td_rt6_task_new_impl(frame, entry, 1);
+}
+fn td_task_new_await(frame: ptr, entry: ptr) : ptr {
+    return td_rt6_task_new_impl(frame, entry, 2);
 }
 
 // Terminal transition, task lock held; returns waiter list to resume
@@ -627,6 +641,10 @@ fn td_task_resume(task: ptr) : void {
     pthread_mutex_unlock(td_rt6_task_lock());
     if (home == 0) {
         td_rt6_ui_enqueue(task);
+        return;
+    }
+    if (home < 0) {
+        td_rt6_await_enqueue(task, 0 - home - 1);
         return;
     }
     let pool_n: i32 = td_task_pool_size();
@@ -1681,7 +1699,166 @@ fn td_rt6_pool_enqueue(t: ptr, home: i32) : void {
     pthread_mutex_unlock(td_rt6_at(w, 16));
     pthread_mutex_unlock(td_rt6_sched_lock());
 }
+
+// P7g await pool: fixed 4 workers for 等待 synchronous calls.
+// Same 120-byte worker layout as the coroutine pool. Workers
+// publish a coroutine-pool home (idx+1) as their thread home so
+// tasks created inside a synchronous call resume on the
+// coroutine pool, never back onto an await worker.
+let g_td_rt_await_workers: ptr = ptr(0);
+let g_td_rt_await_live: i32 = 0;
+let g_td_rt_await_stopped: i32 = 0;
+fn td_task_await_pool_size() : i32 { return 4; }
+fn td_task_await_pool_live_workers() : i32 {
+    pthread_mutex_lock(td_rt6_sched_lock());
+    let n: i32 = g_td_rt_await_live;
+    pthread_mutex_unlock(td_rt6_sched_lock());
+    return n;
+}
+fn td_rt6_await_worker(idx: i32) : ptr {
+    return td_rt6_at(g_td_rt_await_workers, i64(idx) * 120);
+}
+fn td_rt6_await_main(arg: ptr) : ptr {
+    let idx: i32 = i32(i64(arg));
+    g_td_rt_thread_home = idx + 1;
+    let w: ptr = td_rt6_await_worker(idx);
+    let running: i32 = 1;
+    while (running != 0) {
+        pthread_mutex_lock(td_rt6_at(w, 16));
+        let wait_more: i32 = 1;
+        while (wait_more != 0) {
+            if (load_ptr(td_rt6_at(w, 104)) != ptr(0)) {
+                wait_more = 0;
+            } else {
+                if (td_rt6_i32(td_rt6_at(w, 12)) != 0) {
+                    wait_more = 0;
+                } else {
+                    pthread_cond_wait(td_rt6_at(w, 56), td_rt6_at(w, 16));
+                }
+            }
+        }
+        if (load_ptr(td_rt6_at(w, 104)) == ptr(0)) {
+            pthread_mutex_unlock(td_rt6_at(w, 16));
+            running = 0;
+        } else {
+            let node: ptr = load_ptr(td_rt6_at(w, 104));
+            store_i64(td_rt6_at(w, 104), load_i64(td_rt6_at(node, 8)));
+            if (load_ptr(td_rt6_at(w, 104)) == ptr(0)) {
+                store_i64(td_rt6_at(w, 112), 0);
+            }
+            pthread_mutex_unlock(td_rt6_at(w, 16));
+            let task: ptr = load_ptr(node);
+            free(node);
+            td_rt6_run_entry(task);
+        }
+    }
+    td_jni_detach_current_thread();
+    pthread_mutex_lock(td_rt6_sched_lock());
+    g_td_rt_await_live = g_td_rt_await_live - 1;
+    pthread_mutex_unlock(td_rt6_sched_lock());
+    return ptr(0);
+}
+fn td_rt6_await_ensure_started() : i32 {
+    pthread_mutex_lock(td_rt6_sched_lock());
+    if (g_td_rt_await_stopped != 0) {
+        pthread_mutex_unlock(td_rt6_sched_lock());
+        return 0;
+    }
+    if (g_td_rt_await_workers != ptr(0)) {
+        pthread_mutex_unlock(td_rt6_sched_lock());
+        return 1;
+    }
+    let workers: ptr = calloc(4, 120);
+    if (workers == ptr(0)) {
+        pthread_mutex_unlock(td_rt6_sched_lock());
+        td_panic_alloc(0, 0);
+    }
+    g_td_rt_await_workers = workers;
+    let i: i32 = 0;
+    while (i < 4) {
+        let w: ptr = td_rt6_at(workers, i64(i) * 120);
+        pthread_mutex_init(td_rt6_at(w, 16), ptr(0));
+        pthread_cond_init(td_rt6_at(w, 56), ptr(0));
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 4) {
+        let w: ptr = td_rt6_at(workers, i64(i) * 120);
+        let rc: i32 = pthread_create(w, ptr(0), td_rt6_await_main,
+                                     ptr(i64(i)));
+        if (rc != 0) {
+            td_rt6_log_int2(1, "await pool: worker ", i,
+                            " failed to start (", rc, ")");
+        } else {
+            td_rt6_store_i32(td_rt6_at(w, 8), 1);
+            g_td_rt_await_live = g_td_rt_await_live + 1;
+        }
+        i = i + 1;
+    }
+    pthread_mutex_unlock(td_rt6_sched_lock());
+    return 1;
+}
+fn td_rt6_await_enqueue(t: ptr, idx: i32) : void {
+    if (td_rt6_await_ensure_started() == 0) {
+        td_rt6_run_entry(t);
+        return;
+    }
+    pthread_mutex_lock(td_rt6_sched_lock());
+    let started: i32 = 0;
+    if (g_td_rt_await_workers != ptr(0)) {
+        if (idx >= 0) {
+            if (idx < 4) {
+                if (td_rt6_i32(td_rt6_at(td_rt6_await_worker(idx), 8)) != 0) {
+                    started = 1;
+                }
+            }
+        }
+    }
+    if (started == 0) {
+        pthread_mutex_unlock(td_rt6_sched_lock());
+        td_rt6_run_entry(t);
+        return;
+    }
+    let w: ptr = td_rt6_await_worker(idx);
+    let node: ptr = td_alloc(16);
+    if (node == ptr(0)) {
+        pthread_mutex_unlock(td_rt6_sched_lock());
+        td_panic_alloc(0, 0);
+    }
+    store_i64(node, i64(t));
+    store_i64(td_rt6_at(node, 8), 0);
+    pthread_mutex_lock(td_rt6_at(w, 16));
+    if (load_ptr(td_rt6_at(w, 112)) != ptr(0)) {
+        store_i64(td_rt6_at(load_ptr(td_rt6_at(w, 112)), 8), i64(node));
+    } else {
+        store_i64(td_rt6_at(w, 104), i64(node));
+    }
+    store_i64(td_rt6_at(w, 112), i64(node));
+    pthread_cond_signal(td_rt6_at(w, 56));
+    pthread_mutex_unlock(td_rt6_at(w, 16));
+    pthread_mutex_unlock(td_rt6_sched_lock());
+}
+fn td_rt6_await_stop() : void {
+    pthread_mutex_lock(td_rt6_sched_lock());
+    g_td_rt_await_stopped = 1;
+    let workers: ptr = g_td_rt_await_workers;
+    pthread_mutex_unlock(td_rt6_sched_lock());
+    if (workers == ptr(0)) { return; }
+    let i: i32 = 0;
+    while (i < 4) {
+        let w: ptr = td_rt6_at(workers, i64(i) * 120);
+        if (td_rt6_i32(td_rt6_at(w, 8)) != 0) {
+            pthread_mutex_lock(td_rt6_at(w, 16));
+            td_rt6_store_i32(td_rt6_at(w, 12), 1);
+            pthread_cond_broadcast(td_rt6_at(w, 56));
+            pthread_mutex_unlock(td_rt6_at(w, 16));
+        }
+        i = i + 1;
+    }
+}
+
 fn td_task_pool_stop() : void {
+    td_rt6_await_stop();
     pthread_mutex_lock(td_rt6_sched_lock());
     if (g_td_rt_pool_workers == ptr(0)) {
         g_td_rt_pool_stopped = 1;

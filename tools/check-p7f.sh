@@ -4,7 +4,7 @@
 #   1. 79/79 program (stdlib-t whole library): await-sync=17
 #      (安卓_图像类组件 1 + 安卓_网络相关 16), prefix-suffix
 #      consumed 21/21 (7 modifiers + 14 extends/implements),
-#      placeholder ceiling 170 on the 79-file inventory (the
+#      placeholder ceiling 17 on the 79-file inventory (P7g; 170 at P7f) (the
 #      two files that could not enter the program before P7f
 #      bring their own leaves; on the comparable 77-file
 #      inventory the placeholder count fell 148 -> 145 and
@@ -59,7 +59,7 @@ if [ ! -x "$ASTER" ]; then
         src/parser/t_frontend/t_parser.cpp \
         src/parser/t_frontend/t_frontend.cpp \
         src/backend-dex/dex_emit.cpp src/backend-dex/multidex.cpp \
-        src/backend-dex/carrier.cpp src/backend-dex/peer.cpp src/backend-dex/tj_lower.cpp \
+        src/backend-dex/carrier.cpp src/backend-dex/peer.cpp src/backend-dex/tj_lower.cpp src/parser/java_frontend/java_frontend.cpp src/backend-dex/java_compile.cpp \
         src/binding/zip_reader.cpp \
         src/binding/class_file.cpp src/binding/archive.cpp \
         src/binding/binding_table.cpp src/binding/d8_convert.cpp \
@@ -92,16 +92,16 @@ python3 - "$WORK/program79.out" <<'PYEOF' || fail "79 count assertions"
 import re, sys
 text = open(sys.argv[1]).read()
 m = re.search(
-    r"files=79 classes=388 structs=369 functions=8858 "
-    r"methods=3177 external=3310 "
+    r"files=79 classes=388 structs=369 functions=8863 "
+    r"methods=3177 external=3313 "
     r"code-placeholder-external=(\d+) unresolved-external=18 "
-    r"runtime-primitive-external=5 other-external=17 "
-    r"globals=1347 strings=527 code-blocks=3068 events=172 "
+    r"runtime-primitive-external=5 other-external=20 "
+    r"globals=1348 strings=527 code-blocks=3068 events=172 "
     r"layouts=0 bindings=4796 resolved-annotation-constants=50 "
-    r"notes=108 code-degraded=(\d+)/2074 "
-    r"code-degraded-external=(\d+) code-block-degraded=(\d+)/854 "
+    r"notes=108 code-degraded=(\d+)/1962 "
+    r"code-degraded-external=(\d+) code-block-degraded=(\d+)/849 "
     r"code-member-injected=(\d+)/739 anon-classes=(\d+) "
-    r"lambda-classes=4 code-synthetic-degraded=(\d+)/367 "
+    r"lambda-classes=4 code-synthetic-degraded=(\d+)/250 "
     r"embedded-inline=41 await-sync=(\d+) "
     r"embedded-network-inline=(\d+) "
     r"prefix-suffix-consumed=(\d+)/(\d+) "
@@ -113,32 +113,24 @@ assert m, "79 summary line mismatch"
 (placeholder, degraded, degraded_ext, block_degraded,
  member_injected, anon_classes, synthetic, await_sync,
  network_inline, ps_consumed, ps_total) = map(int, m.groups())
-assert placeholder <= 170, placeholder
-assert degraded >= 1976, degraded
-assert degraded_ext >= 3100, degraded_ext
-assert block_degraded >= 800, block_degraded
-assert member_injected >= 681, member_injected
-assert anon_classes >= 111, anon_classes
-assert synthetic >= 336, synthetic
+assert placeholder <= 17, placeholder
+assert degraded >= 1953, degraded
+assert degraded_ext >= 3253, degraded_ext
+assert block_degraded >= 840, block_degraded
+assert member_injected >= 728, member_injected
+assert anon_classes >= 121, anon_classes
+assert synthetic >= 239, synthetic
 assert await_sync == 17, await_sync
 assert network_inline == 0, network_inline
 assert (ps_consumed, ps_total) == (21, 21), (ps_consumed, ps_total)
 for line, ceilings in (
     ("code-leaf-categories", {
-        "conversion": 1, "signature": 37, "unresolved-field": 7,
-        "unresolved-method": 39, "unresolved-name": 8,
-        "unresolved-type": 5, "unsupported-shape": 1}),
+        "unresolved-method": 2, "unresolved-name": 7}),
     ("code-block-categories", {
-        "conversion": 1, "hash-ref": 2, "signature": 1,
-        "unresolved-field": 1, "unresolved-method": 11,
-        "unresolved-name": 9, "unresolved-type": 26,
-        "write-back-multi": 3}),
+        "t-field": 1, "unresolved-method": 1,
+        "unresolved-name": 4, "write-back-multi": 3}),
     ("code-member-categories", {
-        "ambiguous-overload": 1, "class-level-statement": 9,
-        "missing-return": 2, "register-overflow": 2,
-        "t-field": 9, "unresolved-field": 8,
-        "unresolved-method": 4, "unresolved-name": 6,
-        "unresolved-type": 17}),
+        "class-level-statement": 9, "register-overflow": 2}),
 ):
     cm = re.search(r"^" + line + r" (.*)$", text, re.M)
     assert cm, line + " missing"
@@ -152,7 +144,7 @@ print("79/79 placeholder %d await-sync %d prefix-suffix %d/%d"
 PYEOF
 pass "79/79 program counts"
 
-echo "== 77-file placeholder ceiling (148 -> 145) =="
+echo "== 77-file placeholder ceiling (145 -> 13, P7g) =="
 PROGRAM62=$(sed -n 's/^PROGRAM62="\(.*\)"$/\1/p' tools/check-p6-an.sh)
 AN15=$(sed -n 's/^AN15="\(.*\)"$/\1/p' tools/check-p6-an.sh)
 [ -n "$PROGRAM62" ] && [ -n "$AN15" ] || fail "program list extraction"
@@ -161,9 +153,9 @@ AN15=$(sed -n 's/^AN15="\(.*\)"$/\1/p' tools/check-p6-an.sh)
     > "$WORK/program77.out" 2>&1 \
     || { cat "$WORK/program77.out" >&2; fail "lower-t --program 77"; }
 head -1 "$WORK/program77.out"
-grep -q "files=77 .*code-placeholder-external=145 .*await-sync=0 embedded-network-inline=0 prefix-suffix-consumed=21/21" \
+grep -q "files=77 .*code-placeholder-external=13 .*await-sync=0 embedded-network-inline=0 prefix-suffix-consumed=21/21" \
     "$WORK/program77.out" || fail "77 placeholder/prefix-suffix line"
-pass "77-file placeholder 145 (ceiling lowered from 148)"
+pass "77-file placeholder 13 (ceiling lowered from 145, P7g)"
 
 echo "== true-library network paired-block call site =="
 cat > "$WORK/net-main.t" <<'T'
@@ -307,7 +299,7 @@ for path in sys.argv[1:]:
     for needle in (b"TD-P7F PASS score=", b"TD-P7F FAIL score=",
                    b"order=1234 result=42 worker=0 resume=1 "
                    b"fail=-15 net=p7f-ok",
-                   b"td_task_new_dedicated",
+                   b"td_task_new_await",
                    b"__aster_cn_t_await_fn",
                    b"__aster_cn_t_net_worker",
                    b"__aster_cn_t_net_cb",

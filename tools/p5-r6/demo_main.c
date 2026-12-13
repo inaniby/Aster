@@ -36,6 +36,9 @@ unsigned char td_jni_call_boolean_method(void* a, void* b, void* c, void* d) {
 }
 int td_jni_check_exception(void* e) { (void)e; return 0; }
 void td_jni_detach_current_thread(void) {}
+/* P7g await wrapper deletes the captured throwable ref;
+   host has no VM, so this is a no-op (r3 defines the real one). */
+void td_jni_delete_global_ref_current(void* o) { (void)o; }
 void* td_activity_jobject(void) { return NULL; }
 void* td_ui_handler(void) { return NULL; }
 void* td_bridge_result_touch(int64_t x, int64_t y) { (void)x; (void)y; return NULL; }

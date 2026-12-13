@@ -58,7 +58,7 @@
 # OLD_P7_MEMBER_*_APK (first device packages),
 # OLD2_P7_MEMBER_*_APK (round-2 device packages).
 set -eu
-# P7e: placeholder ceiling 145 (148 at P7e, 574 at P7d; P7f member tFields fix); leaf/block totals
+# P7e: placeholder ceiling 13 (P7g; 145 at P7f) (148 at P7e, 574 at P7d; P7f member tFields fix); leaf/block totals
 # grew (1845->1997, 756->819) because synthetic mixed/event/
 # nested/operator code records now enter the inventory instead
 # of being uncounted shapes; degraded floors rose with them.
@@ -81,7 +81,7 @@ if [ ! -x "$ASTER" ]; then
         src/parser/t_frontend/t_parser.cpp \
         src/parser/t_frontend/t_frontend.cpp \
         src/backend-dex/dex_emit.cpp src/backend-dex/multidex.cpp \
-        src/backend-dex/carrier.cpp src/backend-dex/peer.cpp src/backend-dex/tj_lower.cpp \
+        src/backend-dex/carrier.cpp src/backend-dex/peer.cpp src/backend-dex/tj_lower.cpp src/parser/java_frontend/java_frontend.cpp src/backend-dex/java_compile.cpp \
         src/binding/zip_reader.cpp \
         src/binding/class_file.cpp src/binding/archive.cpp \
         src/binding/binding_table.cpp src/binding/d8_convert.cpp \
@@ -114,14 +114,14 @@ assert m, "degradation counts missing"
 (placeholder, degraded, total, degraded_ext,
  block_degraded, block_total, member_injected, member_total,
  anon_classes, lambda_classes) = map(int, m.groups())
-assert total == 1997, total
-assert degraded >= 1910, degraded
-assert block_total == 819, block_total
-assert block_degraded >= 772, block_degraded
-assert placeholder <= 145, placeholder
-assert degraded_ext >= 2994, degraded_ext
+assert total == 1885, total  # P7g: extra_java real peers reclassify leaves
+assert degraded >= 1875, degraded
+assert block_total == 814, block_total
+assert block_degraded >= 807, block_degraded
+assert placeholder <= 13, placeholder
+assert degraded_ext >= 3126, degraded_ext
 assert member_total == 700, member_total
-assert member_injected >= 647, member_injected
+assert member_injected >= 689, member_injected
 assert anon_classes >= 80, anon_classes
 assert lambda_classes >= 4, lambda_classes
 cm = re.search(r"^code-member-categories (.*)$", text, re.M)
@@ -598,16 +598,29 @@ for path in paths:
         for _, name, desc, access in peer_accessors:
             assert access == 0x1009, (path, name, hex(access))
             assert desc == "(L%s;)I" % peer, (path, name, desc)
-        for suffix in ("$1", "$2", "$Inner"):
-            caller = peer + suffix
+        # P7g: anonymous classes are named for their enclosing
+        # member (peer$computeAll__I$1), not bare $1/$2.
+        anon_callers = sorted(
+            cls for cls in defined
+            if cls.startswith(peer + "$") and
+            cls.rsplit("$", 1)[-1].isdigit())
+        assert len(anon_callers) >= 2, (path, anon_callers)
+        access_callers = 0
+        for caller in anon_callers + [peer + "$Inner"]:
             calls = [s for s in sites
                      if s[0] == caller and s[1] == peer and
                      s[2].startswith("access$") and s[5] == 0x71]
-            assert calls, (path, caller, "no invoke-static access$")
+            if calls:
+                access_callers += 1
             direct = [s for s in sites
                       if s[0] == caller and s[1] == peer and
                       s[2] in ("total", "seed")]
             assert not direct, (path, caller, direct)
+        # $1/$2 in the old naming (two anonymous classes reading
+        # private total/seed) plus $Inner: at least three
+        # callers go through the synthetic accessors.
+        assert access_callers >= 3, (path, access_callers,
+                                     anon_callers)
     elif mode == "old":
         assert len(violations) >= 3, (path, violations)
         assert any(v[2] == "total" for v in violations), violations

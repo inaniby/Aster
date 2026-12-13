@@ -53,7 +53,7 @@ if [ ! -x "$ASTER" ]; then
         src/parser/t_frontend/t_parser.cpp \
         src/parser/t_frontend/t_frontend.cpp \
         src/backend-dex/dex_emit.cpp src/backend-dex/multidex.cpp \
-        src/backend-dex/carrier.cpp src/backend-dex/peer.cpp src/backend-dex/tj_lower.cpp src/binding/zip_reader.cpp \
+        src/backend-dex/carrier.cpp src/backend-dex/peer.cpp src/backend-dex/tj_lower.cpp src/parser/java_frontend/java_frontend.cpp src/backend-dex/java_compile.cpp src/binding/zip_reader.cpp \
         src/binding/class_file.cpp src/binding/archive.cpp \
         src/binding/binding_table.cpp src/binding/d8_convert.cpp \
         src/binding/sha256.cpp src/manifest/xml.cpp \
@@ -239,7 +239,7 @@ echo "== program-level lowering (62 files, one program) =="
 "$ASTER" lower-t --program --dump $PROGRAM62 > "$WORK/program.out" 2>&1 \
     || { cat "$WORK/program.out" >&2; fail "lower-t --program 62"; }
 head -1 "$WORK/program.out"
-grep -q "files=62 classes=260 structs=281 functions=6152 methods=2205 external=2430 code-placeholder-external=237 unresolved-external=71 runtime-primitive-external=0 other-external=0 globals=1094 strings=400 code-blocks=2184 events=111 layouts=0 bindings=3449 resolved-annotation-constants=34 notes=514" "$WORK/program.out" \
+grep -q "files=62 classes=260 structs=281 functions=6154 methods=2205 external=2430 code-placeholder-external=139 unresolved-external=71 runtime-primitive-external=0 other-external=0 globals=1095 strings=400 code-blocks=2184 events=111 layouts=0 bindings=3449 resolved-annotation-constants=34 notes=514" "$WORK/program.out" \
     || fail "program counts changed"
 members=$(grep -c "^binding binding:code-member" "$WORK/program.out" || true)
 echo "binding:code-member records: $members"
@@ -281,8 +281,8 @@ for carrier in activity native; do
         examples/p6-stdlib-demo4/main.t $PROGRAM62 \
         -o "$WORK/p6-demo4-$carrier.apk" >"$WORK/apk-$carrier.log" 2>&1 \
         || { cat "$WORK/apk-$carrier.log" >&2; fail "demo4 $carrier build"; }
-    grep -q "placeholder trap extra-java" "$WORK/apk-$carrier.log" \
-        || fail "demo4 $carrier extra-java placeholder not registered"
+    grep -q "extra-java compiled" "$WORK/apk-$carrier.log" \
+        || fail "demo4 $carrier extra-java not compiled (P7g)"
     # @安卓资源.XML must be packaged for real: symbolic
     # @xml/accessibility_config resolves to a TYPE_REFERENCE id
     # and res/xml/accessibility_config.xml is in the APK (the

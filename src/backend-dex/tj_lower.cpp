@@ -41,6 +41,68 @@ int descWords(const std::string& d) { return isWideDesc(d) ? 2 : 1; }
 std::string classDesc(const std::string& binary) {
     return "L" + binary + ";";
 }
+// Generic element descriptor from a field Signature attribute:
+// Ljava/util/ArrayList<Lpkg/Item;>; -> Lpkg/Item;. Map<K,V>
+// yields V. Anything unparsable yields "" (erasure stands).
+std::string genericElemOfSignature(const std::string& signature) {
+    size_t lt = signature.find('<');
+    if (lt == std::string::npos) return "";
+    std::vector<std::string> args;
+    size_t i = lt + 1;
+    while (i < signature.size() && signature[i] != '>') {
+        if (signature[i] == 'L') {
+            size_t semi = signature.find(';', i);
+            if (semi == std::string::npos) return "";
+            // Nested generics: Lpkg/List<Lpkg/Item;>; erases to
+            // the raw outer descriptor.
+            size_t innerLt = signature.find('<', i);
+            if (innerLt != std::string::npos && innerLt < semi) {
+                args.push_back(signature.substr(i, innerLt - i) + ";");
+                int depth = 0;
+                size_t j = innerLt;
+                for (; j < signature.size(); j++) {
+                    if (signature[j] == '<') depth++;
+                    else if (signature[j] == '>' && --depth == 0)
+                        break;
+                }
+                i = j + 2;  // past >;
+                continue;
+            }
+            args.push_back(signature.substr(i, semi - i + 1));
+            i = semi + 1;
+        } else if (signature[i] == '[') {
+            size_t j = i;
+            while (j < signature.size() && signature[j] == '[') j++;
+            if (j < signature.size() && signature[j] == 'L') {
+                size_t semi = signature.find(';', j);
+                if (semi == std::string::npos) return "";
+                args.push_back(signature.substr(i, semi - i + 1));
+                i = semi + 1;
+            } else {
+                args.push_back(signature.substr(i, j - i + 1));
+                i = j + 1;
+            }
+        } else if (signature[i] == 'T') {
+            size_t semi = signature.find(';', i);
+            if (semi == std::string::npos) return "";
+            args.push_back("Ljava/lang/Object;");
+            i = semi + 1;
+        } else if (signature[i] == '*' ||
+                   signature[i] == '+' || signature[i] == '-') {
+            i++;
+            if (signature[i - 1] == '*')
+                args.push_back("Ljava/lang/Object;");
+        } else {
+            args.push_back(signature.substr(i, 1));
+            i++;
+        }
+    }
+    if (args.empty()) return "";
+    bool isMap = signature.find("Map<") != std::string::npos ||
+                 signature.find("Map;") != std::string::npos;
+    if (isMap && args.size() >= 2) return args[1];
+    return args[0];
+}
 std::string binaryOfDesc(const std::string& d) {
     if (d.size() >= 3 && d[0] == 'L' && d.back() == ';')
         return d.substr(1, d.size() - 2);
@@ -227,7 +289,14 @@ std::string javaTypeDescriptor(
             err = "unresolved #cls type " + inner;
             return "";
         }
-        base = classDesc(it->second);
+        std::string binary = it->second;
+        // #cls<高级适配器>.VH: nested type of the .t peer.
+        if (close + 1 < name.size() && name[close + 1] == '.') {
+            std::string rest = name.substr(close + 2);
+            for (char& c : rest) if (c == '.') c = '$';
+            binary += "$" + rest;
+        }
+        base = classDesc(binary);
     } else if (name == "?") {
         // Wildcard: erasure is the bound, or Object.
         if (!type.genericArgs.empty() && type.wildcardBound == "extends")
@@ -287,6 +356,7 @@ struct MemberInfo {
     bool isStatic = false;
     bool isField = false;
     bool isVarargs = false;  // ACC_VARARGS (0x0080)
+    std::string genericElem;  // container field element desc
 };
 struct ClassView {
     bool found = false;
@@ -345,6 +415,7 @@ struct Compiler {
         int reg;
         std::string desc;
         bool isParam = false;
+        std::string genericElem;
     };
     std::map<std::string, Local> locals;
     int thisReg = -1;      // placeholder until layout
@@ -658,15 +729,20 @@ struct Compiler {
             v.access = cf->accessFlags;
             v.isInterface = (cf->accessFlags & 0x0200) != 0;
             v.isEnum = (cf->accessFlags & 0x4000) != 0;
-            for (const binding::ClassField& f : cf->fields)
-                v.members.push_back({binary, f.name, f.descriptor,
-                                     f.accessFlags,
-                                     (f.accessFlags & 0x0008) != 0, true});
+            for (const binding::ClassField& f : cf->fields) {
+                MemberInfo member{binary, f.name, f.descriptor,
+                                  f.accessFlags,
+                                  (f.accessFlags & 0x0008) != 0, true,
+                                  false, ""};
+                member.genericElem =
+                    genericElemOfSignature(f.signature);
+                v.members.push_back(member);
+            }
             for (const binding::ClassMethod& m : cf->methods)
                 v.members.push_back({binary, m.name, m.descriptor,
                                      m.accessFlags,
                                      (m.accessFlags & 0x0008) != 0, false,
-                                     (m.accessFlags & 0x0080) != 0});
+                                     (m.accessFlags & 0x0080) != 0, ""});
         }
         auto pit = peers.find(binary);
         if (pit != peers.end()) {
@@ -685,10 +761,28 @@ struct Compiler {
                     v.interfaces.push_back(i);
             if (pit->second.isInterface) v.isInterface = true;
             if (pit->second.isEnum) v.isEnum = true;
-            for (const TjPeerMember& m : pit->second.members)
-                v.members.push_back({binary, m.name, m.descriptor,
-                                     m.accessFlags, m.isStatic, m.isField,
-                                     (m.accessFlags & 0x0080) != 0});
+            for (const TjPeerMember& m : pit->second.members) {
+                MemberInfo member{binary, m.name, m.descriptor,
+                                  m.accessFlags, m.isStatic, m.isField,
+                                  (m.accessFlags & 0x0080) != 0, ""};
+                member.genericElem = m.genericElem;
+                // The peer model is generated from source and
+                // carries what the table class cannot (generic
+                // element types); it overrides a same-signature
+                // table member instead of duplicating it.
+                bool replaced = false;
+                for (MemberInfo& have : v.members) {
+                    if (have.name == member.name &&
+                        have.descriptor == member.descriptor &&
+                        have.isField == member.isField &&
+                        have.isStatic == member.isStatic) {
+                        have = member;
+                        replaced = true;
+                        break;
+                    }
+                }
+                if (!replaced) v.members.push_back(member);
+            }
         }
         return v;
     }
@@ -809,6 +903,7 @@ struct Compiler {
         std::string desc;        // "" when classRef pending
         std::string classRef;    // binary name of a type used as value
         bool isNull = false;
+        std::string genericElem;  // container element descriptor
         // Lambda/method-reference pending a target type: desc is
         // a placeholder until convert() desugars it against the
         // functional interface it is converted to.
@@ -848,6 +943,12 @@ struct Compiler {
         }
         if (from == "Z" && to == "I") return 1;
         if (from == "I" && to == "Z") return 4;
+        // 结绳 source passes an int where Java wants a char
+        // (SpannableStringBuilder.insert(int, int) for a char
+        // code): a narrowing conversion, priced above every
+        // widening/boxing so it only applies when nothing else
+        // does. convert() emits int-to-char for it.
+        if (from == "I" && to == "C") return 20;
         if (isPrimDesc(from) && isRefDesc(to)) {
             std::string boxed = boxedDesc(from);
             if (!boxed.empty() && isSubtypeDesc(boxed, to)) return 10;
@@ -940,8 +1041,10 @@ struct Compiler {
                 fixup(DexRefFixup::Kind::Type, "", "", to);
                 return dst;
             }
-            fail("conversion", "cannot convert " + v.desc + " to " + to +
-                                   " (" + what + ")");
+            if (cost < 0)
+                fail("conversion",
+                     "cannot convert " + v.desc + " to " + to +
+                         " (" + what + ")");
         }
         if (isRefDesc(v.desc) && isRefDesc(to)) {
             if (isSubtypeDesc(v.desc, to)) return v.reg;
@@ -1178,6 +1281,30 @@ struct Compiler {
     }
 
     // -- type resolution ---------------------------------------------
+    // Inherited member type (JLS 8.5): a nested type of a
+    // superclass/interface is visible unqualified in the subclass
+    // (MeasureSpec inside a View subclass, ScaleType inside an
+    // ImageView subclass, BaseSavedState, MarginLayoutParams).
+    // Search the owner hierarchy, then enclosing-instance
+    // hierarchies; nearest declaration wins.
+    std::string inheritedNestedType(const std::string& name) {
+        if (name.find('.') != std::string::npos ||
+            name.find('#') != std::string::npos)
+            return "";
+        std::vector<std::string> roots;
+        if (!ctx.ownerBinary.empty()) roots.push_back(ctx.ownerBinary);
+        for (const std::string& outer : ctx.outerChain)
+            roots.push_back(outer);
+        if (!ctx.outerBinary.empty()) roots.push_back(ctx.outerBinary);
+        for (const std::string& root : roots) {
+            for (const std::string& anc : hierarchy(root)) {
+                if (anc == root) continue;
+                std::string cand = anc + "$" + name;
+                if (viewOf(cand).found) return cand;
+            }
+        }
+        return "";
+    }
     std::string resolveTypeName(const std::string& name) {
         auto lit = localTypes.find(name);
         if (lit != localTypes.end()) return lit->second;
@@ -1188,8 +1315,10 @@ struct Compiler {
         std::string err;
         std::string binary =
             resolveJavaBinary(name, ctx.imports, *ctx.table, err);
-        if (binary.empty()) fail("unresolved-type", err);
-        return binary;
+        if (!binary.empty()) return binary;
+        binary = inheritedNestedType(name);
+        if (!binary.empty()) return binary;
+        fail("unresolved-type", err);
     }
     std::string typeDescOf(const TJTypeRef& type) {
         auto lit = localTypes.find(type.name);
@@ -1202,8 +1331,13 @@ struct Compiler {
                                               *ctx.table,
                                               ctx.tClassBinary, err,
                                               ctx.nestedTypes);
-        if (desc.empty()) fail("unresolved-type", err);
-        return desc;
+        if (!desc.empty()) return desc;
+        std::string inherited = inheritedNestedType(type.name);
+        if (!inherited.empty())
+            return std::string(
+                       static_cast<size_t>(type.arrayDims), '[') +
+                   classDesc(inherited);
+        fail("unresolved-type", err);
     }
     bool tryResolveTypeName(const std::string& name, std::string& binary) {
         auto lit = localTypes.find(name);
@@ -1242,6 +1376,8 @@ struct Compiler {
         std::string err;
         binary = resolveJavaBinary(name, ctx.imports, *ctx.table, err);
         if (!binary.empty()) return true;
+        binary = inheritedNestedType(name);
+        if (!binary.empty()) return true;
         // Inherited member type: WebView.LayoutParams resolves to
         // ViewGroup$LayoutParams through the superclass chain
         // (javac member-type inheritance).
@@ -1270,6 +1406,48 @@ struct Compiler {
 
     // -- member invocation -------------------------------------------
     // Choose the best overload among candidates for argument values.
+    // JLS 15.12.2.5 most-specific: descriptor a is more specific
+    // than b when every parameter of a converts to the matching
+    // parameter of b by subtyping (reference) or widening
+    // (primitive), and at least one differs. Equal-cost overloads
+    // that are incomparable stay ambiguous; a strictly more
+    // specific one wins (startUpdate(ViewGroup) over
+    // startUpdate(View) for a ViewGroup argument,
+    // setAdapter(ListAdapter) over setAdapter(Adapter)).
+    bool moreSpecificDesc(const std::string& a,
+                          const std::string& b) {
+        MethodSig sa = parseMethodDesc(a);
+        MethodSig sb = parseMethodDesc(b);
+        if (sa.params.size() != sb.params.size()) return false;
+        auto primRank = [](const std::string& d) {
+            if (d == "B") return 1;
+            if (d == "S" || d == "C") return 2;
+            if (d == "I") return 3;
+            if (d == "J") return 4;
+            if (d == "F") return 5;
+            if (d == "D") return 6;
+            return 0;
+        };
+        bool strict = false;
+        for (size_t i = 0; i < sa.params.size(); i++) {
+            const std::string& pa = sa.params[i];
+            const std::string& pb = sb.params[i];
+            if (pa == pb) continue;
+            strict = true;
+            if (isRefDesc(pa) && isRefDesc(pb)) {
+                if (!isSubtypeDesc(pa, pb)) return false;
+            } else if (primRank(pa) && primRank(pb)) {
+                if (primRank(pa) > primRank(pb)) return false;
+                // char is not a subtype of short and vice versa.
+                if ((pa == "C") != (pb == "C") &&
+                    primRank(pa) == primRank(pb))
+                    return false;
+            } else {
+                return false;
+            }
+        }
+        return strict;
+    }
     MemberInfo pickOverload(const std::vector<MemberInfo>& candidates,
                             const std::vector<Value>& args,
                             const std::string& what,
@@ -1309,7 +1487,7 @@ struct Compiler {
                 cost += c;
             }
             if (!ok) continue;
-            if (bestCost < 0 || cost < bestCost) {
+            auto take = [&]() {
                 bestCost = cost;
                 best = &cand;
                 ambiguous = false;
@@ -1317,9 +1495,17 @@ struct Compiler {
                               !(args.size() == sig.params.size() &&
                                 conversionCost(args.back(),
                                                sig.params.back()) >= 0);
+            };
+            if (bestCost < 0 || cost < bestCost) {
+                take();
             } else if (cost == bestCost && best &&
                        cand.descriptor != best->descriptor) {
-                ambiguous = true;
+                if (moreSpecificDesc(cand.descriptor,
+                                     best->descriptor))
+                    take();
+                else if (!moreSpecificDesc(best->descriptor,
+                                           cand.descriptor))
+                    ambiguous = true;
             }
         }
         if (!best)
@@ -1690,7 +1876,8 @@ struct Compiler {
     Value emitInvoke(const MemberInfo& member, int receiverReg,
                      const std::string& receiverDesc,
                      const std::vector<Value>& args, bool usedVarargs,
-                     uint8_t forceOp = 0) {
+                     uint8_t forceOp = 0,
+                     const std::string& receiverElem = "") {
         // Private method of another class: ART has no nestmate
         // access, so route through a synthetic accessor on the
         // declaring class (same nest only). Constructors are
@@ -1792,6 +1979,32 @@ struct Compiler {
                                               : 0x0a;
             op11x(mr, result.reg);
         }
+        // Generic erasure restoration: a container receiver with
+        // a known element type (ArrayList<ItemInfo>) returns
+        // Object from get()/next()/... in the erased descriptor;
+        // javac emits a checkcast to the element type, and
+        // member access on the result resolves against it.
+        if (!receiverElem.empty() &&
+            sig.ret == "Ljava/lang/Object;") {
+            static const std::set<std::string> elemReturns = {
+                "get", "next", "remove", "peek", "poll", "element",
+                "getFirst", "getLast", "firstElement",
+                "lastElement", "pop", "first", "last", "getValue"};
+            if (elemReturns.count(member.name)) {
+                if (isRefDesc(receiverElem) && result.reg <= 255) {
+                    unit(static_cast<uint16_t>(
+                        0x1f | (result.reg << 8)));  // check-cast
+                    fixup(DexRefFixup::Kind::Type, "", "",
+                          receiverElem);
+                }
+                result.desc = receiverElem;
+            }
+        }
+        if (!receiverElem.empty() &&
+            (member.name == "iterator" ||
+             member.name == "listIterator" ||
+             member.name == "descendingIterator"))
+            result.genericElem = receiverElem;
         return result;
     }
     // new-array 22c: dest/size are nibbles; stage when high.
@@ -1856,10 +2069,13 @@ struct Compiler {
                 object.desc = classDesc(field.owner);
                 accessorArgs.push_back(object);
             }
-            return emitInvoke(accessor, -1, "", accessorArgs,
-                              false);
+            Value v = emitInvoke(accessor, -1, "", accessorArgs,
+                                 false);
+            v.genericElem = field.genericElem;
+            return v;
         }
         Value v = makeValue(field.descriptor);
+        v.genericElem = field.genericElem;
         uint8_t base = field.isStatic ? 0x60 : 0x52;  // sget / iget
         int valueReg = v.reg, objReg = objectReg;
         // iget/iput are 22c: both registers are nibbles. Stage
@@ -1952,8 +2168,81 @@ struct Compiler {
         std::string desc = javaTypeDescriptor(
             type, c.imports, *ctx.table, c.tClassBinary, err,
             c.nestedTypes);
-        if (desc.empty()) fail("unresolved-type", err);
-        return desc;
+        if (!desc.empty()) return desc;
+        // Inherited member type of the class being built, or of
+        // an enclosing class (MarginLayoutParams inside a nested
+        // interface of a ViewGroup subclass).
+        if (type.name.find('.') == std::string::npos &&
+            type.name.find('#') == std::string::npos) {
+            std::vector<std::string> roots;
+            if (!c.ownerBinary.empty()) roots.push_back(c.ownerBinary);
+            for (const std::string& outer : c.outerChain)
+                roots.push_back(outer);
+            if (!c.outerBinary.empty())
+                roots.push_back(c.outerBinary);
+            if (!c.staticFallbackBinary.empty())
+                roots.push_back(c.staticFallbackBinary);
+            for (const std::string& root : roots)
+                for (const std::string& anc : hierarchy(root)) {
+                    if (anc == root) continue;
+                    std::string cand = anc + "$" + type.name;
+                    if (viewOf(cand).found)
+                        return std::string(
+                                   static_cast<size_t>(
+                                       type.arrayDims),
+                                   '[') +
+                               classDesc(cand);
+                }
+        }
+        fail("unresolved-type", err);
+    }
+    // Erasure map for a declaration's generic parameters:
+    // name -> first-bound binary name, Object when unbounded or
+    // when the bound is another parameter of the same list whose
+    // own erasure is Object. A bound that does not resolve fails
+    // by name (unresolved-type), never silently Object.
+    std::map<std::string, std::string> erasureTypes(
+            const TJMemberDecl& decl, const TjLeafContext& c) {
+        std::map<std::string, std::string> out;
+        for (size_t i = 0; i < decl.genericParams.size(); i++) {
+            std::string bound = i < decl.genericBounds.size()
+                                    ? decl.genericBounds[i]
+                                    : "";
+            if (bound.empty()) {
+                out[decl.genericParams[i]] = "java/lang/Object";
+                continue;
+            }
+            auto peer = out.find(bound);
+            if (peer != out.end()) {
+                out[decl.genericParams[i]] = peer->second;
+                continue;
+            }
+            bool sibling = false;
+            for (const std::string& name : decl.genericParams)
+                if (name == bound) sibling = true;
+            if (sibling) {
+                // Forward reference to a later parameter; its
+                // erasure is applied in the second pass below.
+                out[decl.genericParams[i]] = "\x01" + bound;
+                continue;
+            }
+            TJTypeRef type;
+            type.name = bound;
+            std::string binary = binaryOfDesc(typeDescIn(c, type));
+            out[decl.genericParams[i]] =
+                binary.empty() ? "java/lang/Object" : binary;
+        }
+        for (auto& kv : out) {
+            if (!kv.second.empty() && kv.second[0] == '\x01') {
+                auto it = out.find(kv.second.substr(1));
+                kv.second = it != out.end() &&
+                                    (it->second.empty() ||
+                                     it->second[0] != '\x01')
+                                ? it->second
+                                : "java/lang/Object";
+            }
+        }
+        return out;
     }
     // Descriptor + parameter descriptors for a member method or
     // constructor declaration in context c. prefixDescs are the
@@ -2273,6 +2562,18 @@ struct Compiler {
                  lookupMembers(ctx.ownerBinary, name, true))
                 if (!f.isStatic) info.outer = true;
             if (ctx.tFields.count(name)) info.outer = true;
+            // Enclosing-instance members two levels up (an
+            // anonymous Runnable inside an inner class reading
+            // the outer peer's field: longEvent).
+            if (ctx.outerTFields.count(name)) info.outer = true;
+            for (const std::string& outer : ctx.outerChain)
+                for (const MemberInfo& f :
+                     lookupMembers(outer, name, true))
+                    if (!f.isStatic) info.outer = true;
+            if (!ctx.outerBinary.empty())
+                for (const MemberInfo& f :
+                     lookupMembers(ctx.outerBinary, name, true))
+                    if (!f.isStatic) info.outer = true;
         }
         for (const std::string& name : scan.callNames) {
             if (ownMethods.count(name) || !inInstanceContext())
@@ -2280,7 +2581,24 @@ struct Compiler {
             for (const MemberInfo& m :
                  lookupMembers(ctx.ownerBinary, name, false))
                 if (!m.isStatic) info.outer = true;
+            for (const std::string& outer : ctx.outerChain)
+                for (const MemberInfo& m :
+                     lookupMembers(outer, name, false))
+                    if (!m.isStatic) info.outer = true;
+            if (!ctx.outerBinary.empty())
+                for (const MemberInfo& m :
+                     lookupMembers(ctx.outerBinary, name, false))
+                    if (!m.isStatic) info.outer = true;
         }
+        // #事件 dispatch to an enclosing peer also needs the
+        // enclosing instance.
+        if (inInstanceContext())
+            for (const std::string& name : scan.hashNames) {
+                for (const std::string& outer : ctx.outerChain)
+                    for (const MemberInfo& m :
+                         lookupMembers(outer, name, false))
+                        if (!m.isStatic) info.outer = true;
+            }
         if (inInstanceContext() &&
             (scan.hashThis || scan.qualifiedThis ||
              (thisIsOuter && scan.plainThis)))
@@ -2347,19 +2665,21 @@ struct Compiler {
                           const TjLeafContext& sub,
                           bool mergeAccess = true) {
         TjResult result = runBody(stmts, sub);
-        if (result.ok) {
+        if (result.ok && mergeAccess) {
+            // Probe lowerings (initializer segments re-lowered
+            // into the real constructor/clinit) pass
+            // mergeAccess=false: nothing merges from a probe --
+            // generated classes would duplicate the real
+            // lowering's (SavedState$1 CREATOR), sites would
+            // double-count, and accessors come from the real
+            // lowering.
             for (const DexClass& cls : result.generatedClasses) {
                 generatedClasses.push_back(cls);
                 registerGeneratedModel(cls);
             }
             anonClasses += result.anonClasses;
             lambdaClasses += result.lambdaClasses;
-            // Probe lowerings (initializer segments re-lowered
-            // into the real constructor/clinit) pass
-            // mergeAccess=false so sites are not double-counted
-            // and accessors come from the real lowering.
-            if (mergeAccess)
-                mergeAccessors(result.accessors, result.nestAccess);
+            mergeAccessors(result.accessors, result.nestAccess);
         }
         return result;
     }
@@ -2428,6 +2748,11 @@ struct Compiler {
         TjClassResult* accounting = nullptr;
         const TjLeafContext* enclosing = nullptr;
         std::string simpleName;  // for nestedTypes self entry
+        // Generic parameter erasures of this class declaration:
+        // parameter name -> bound binary name (Object when
+        // unbounded). Merged into member-body contexts so a
+        // T-typed field/parameter erases to its bound (JLS 4.6).
+        std::map<std::string, std::string> genericTypes;
     };
     DexClass buildClassMembers(const ClassBuildSpec& spec);
     // Generate an anonymous class for `new T(args) { ... }` and
@@ -2615,6 +2940,7 @@ struct Compiler {
             Value v;
             v.reg = lit->second.reg;
             v.desc = lit->second.desc;
+            v.genericElem = lit->second.genericElem;
             return v;
         }
         // Field of this / static field of owner. Nearest
@@ -2652,6 +2978,13 @@ struct Compiler {
             for (const MemberInfo& f : lookupMembers(
                      ctx.staticFallbackBinary, name, true))
                 if (f.isStatic) return emitFieldRead(f, -1);
+        // Static-imported field (Java frontend).
+        for (const auto& imp : ctx.staticImports) {
+            if (imp.second != "*" && imp.second != name) continue;
+            for (const MemberInfo& f :
+                 lookupMembers(imp.first, name, true))
+                if (f.isStatic) return emitFieldRead(f, -1);
+        }
         // .t field through accessor.
         auto tf = ctx.tFields.find(name);
         if (tf != ctx.tFields.end()) return tFieldRead(name, tf->second);
@@ -2679,8 +3012,18 @@ struct Compiler {
         std::string getter = "nativeGet" + name;
         for (const MemberInfo& m :
              lookupMembers(ctx.ownerBinary, getter, false)) {
-            if (m.isStatic)
+            if (m.isStatic) {
+                // Proxy holder accessor: receiver-prefixed.
+                MethodSig sig = parseMethodDesc(m.descriptor);
+                if (sig.params.size() == 1 &&
+                    inInstanceContext()) {
+                    Value self;
+                    self.reg = thisReg;
+                    self.desc = thisDesc;
+                    return emitInvoke(m, -1, "", {self}, false);
+                }
                 return emitInvoke(m, -1, "", {}, false);
+            }
             if (!ctx.isStatic || ctx.ownerIsProxy)
                 return emitInvoke(m, thisReg, thisDesc, {}, false);
         }
@@ -2701,6 +3044,15 @@ struct Compiler {
                                       false);
                 }
             }
+        }
+        if (!ctx.staticFallbackBinary.empty()) {
+            for (const MemberInfo& f : lookupMembers(
+                     ctx.staticFallbackBinary, name, true))
+                if (f.isStatic) return emitFieldRead(f, -1);
+            for (const MemberInfo& m : lookupMembers(
+                     ctx.staticFallbackBinary, getter, false))
+                if (m.isStatic)
+                    return emitInvoke(m, -1, "", {}, false);
         }
         (void)desc;
         fail("t-field", ".t field " + name +
@@ -2852,6 +3204,47 @@ struct Compiler {
         return false;
     }
     Value fieldValue(const TJExpr& e) {
+        // this.#列表 / obj.#字段: .t field through the hash form.
+        if (!e.name.empty() && e.name[0] == '#') {
+            std::string name = e.name.substr(1);
+            if (e.object &&
+                e.object->kind != TJExprKind::This) {
+                Value receiver = expr(e.object);
+                std::string receiverBinary =
+                    binaryOfDesc(receiver.desc);
+                if (!receiverBinary.empty()) {
+                    for (const MemberInfo& f : lookupMembers(
+                             receiverBinary, name, true)) {
+                        if (f.isStatic)
+                            return emitFieldRead(f, -1);
+                        return emitFieldRead(f, receiver.reg);
+                    }
+                    std::string getter = "nativeGet" + name;
+                    for (const MemberInfo& m : lookupMembers(
+                             receiverBinary, getter, false)) {
+                        if (m.isStatic) {
+                            MethodSig sig =
+                                parseMethodDesc(m.descriptor);
+                            if (sig.params.size() == 1)
+                                return emitInvoke(
+                                    m, -1, "", {receiver}, false);
+                            return emitInvoke(m, -1, "", {},
+                                              false);
+                        }
+                        return emitInvoke(m, receiver.reg,
+                                          receiver.desc, {}, false);
+                    }
+                }
+            }
+            auto tf = ctx.tFields.find(name);
+            if (tf != ctx.tFields.end())
+                return tFieldRead(name, tf->second);
+            auto otf = ctx.outerTFields.find(name);
+            if (otf != ctx.outerTFields.end())
+                return tFieldRead(name, otf->second);
+            fail("unresolved-field", "no field #" + name + " on " +
+                                         ctx.ownerBinary);
+        }
         // super.field: the superclass slot, bypassing a hiding
         // field in this class.
         if (e.object && e.object->kind == TJExprKind::Super) {
@@ -3118,6 +3511,22 @@ struct Compiler {
                                       varargs);
                 }
             }
+            // Static-imported method (Java frontend).
+            for (const auto& imp : ctx.staticImports) {
+                if (imp.second != "*" && imp.second != name)
+                    continue;
+                std::vector<MemberInfo> imported;
+                for (const MemberInfo& m :
+                     lookupMembers(imp.first, name, false))
+                    if (m.isStatic) imported.push_back(m);
+                if (imported.empty()) continue;
+                bool importedVarargs = false;
+                MemberInfo importedMember = pickOverload(
+                    imported, args, name + " on " + imp.first, true,
+                    importedVarargs);
+                return emitInvoke(importedMember, -1, "", args,
+                                  importedVarargs);
+            }
             fail("unresolved-method",
                  "no method " + name + " on owner " +
                      ctx.ownerBinary);
@@ -3132,10 +3541,30 @@ struct Compiler {
             if (!candidates.empty()) {
                 bool varargs = false;
                 try {
-                    MemberInfo member = pickOverload(
-                        candidates, args,
-                        "#" + name + " on " + ctx.ownerBinary, true,
-                        varargs);
+                    MemberInfo member;
+                    try {
+                        member = pickOverload(
+                            candidates, args,
+                            "#" + name + " on " + ctx.ownerBinary,
+                            true, varargs);
+                    } catch (const Fail&) {
+                        // Proxy holder form: the receiver is the
+                        // first parameter of a static holder
+                        // method; #方法(args) inside the leaf
+                        // supplies it implicitly.
+                        if (!inInstanceContext()) throw;
+                        Value self;
+                        self.reg = thisReg;
+                        self.desc = thisDesc;
+                        std::vector<Value> prefixed{self};
+                        for (const Value& a : args)
+                            prefixed.push_back(a);
+                        member = pickOverload(
+                            candidates, prefixed,
+                            "#" + name + " on " + ctx.ownerBinary,
+                            true, varargs);
+                        args = prefixed;
+                    }
                     if (member.isStatic)
                         return emitInvoke(member, -1, "", args,
                                           varargs);
@@ -3181,6 +3610,44 @@ struct Compiler {
                      ctx.ownerBinary);
         }
         if (e.object->kind == TJExprKind::Ref &&
+            (e.object->refKind == TJRefKind::Set ||
+             e.object->refKind == TJRefKind::Get)) {
+            // #set<属性>(v) / #get<属性>(): property accessor on
+            // this, declared on the peer under the property name.
+            std::string name = e.object->refText;
+            size_t dot = name.rfind('.');
+            if (dot != std::string::npos)
+                name = name.substr(dot + 1);
+            std::vector<Value> args = compileArgs(e.args);
+            std::vector<MemberInfo> candidates;
+            for (const MemberInfo& m :
+                 lookupMembers(ctx.ownerBinary, name, false)) {
+                MethodSig sig = parseMethodDesc(m.descriptor);
+                bool wantSet =
+                    e.object->refKind == TJRefKind::Set;
+                if (wantSet && sig.params.size() == 1)
+                    candidates.push_back(m);
+                if (!wantSet && sig.params.empty() &&
+                    sig.ret != "V")
+                    candidates.push_back(m);
+            }
+            if (candidates.empty())
+                fail("hash-ref", "#" +
+                                     std::string(
+                                         e.object->refKind ==
+                                                 TJRefKind::Set
+                                             ? "set<"
+                                             : "get<") +
+                                     e.object->refText + ">");
+            bool varargs = false;
+            MemberInfo member = pickOverload(
+                candidates, args, name + " property", true, varargs);
+            if (member.isStatic)
+                return emitInvoke(member, -1, "", args, varargs);
+            return emitInvoke(member, thisReg, thisDesc, args,
+                              varargs);
+        }
+        if (e.object->kind == TJExprKind::Ref &&
             e.object->refKind == TJRefKind::Mem) {
             // #mem<类.方法>(args): .t method on the peer class.
             std::vector<std::string> segments;
@@ -3188,9 +3655,52 @@ struct Compiler {
                 segments.size() != 2)
                 fail("hash-ref", "#mem call form " + e.object->refText);
             auto cit = ctx.tClassBinary.find(segments[0]);
-            if (cit == ctx.tClassBinary.end())
-                fail("unresolved-type",
-                     "#mem owner " + segments[0]);
+            if (cit == ctx.tClassBinary.end()) {
+                // #mem<参数.方法>(args) / #mem<字段.方法>(args):
+                // the owner segment names a value (parameter or
+                // .t field), and the method is its .t method.
+                Value receiver;
+                bool haveReceiver = false;
+                auto lit = locals.find(segments[0]);
+                if (lit != locals.end()) {
+                    receiver.reg = lit->second.reg;
+                    receiver.desc = lit->second.desc;
+                    receiver.genericElem = lit->second.genericElem;
+                    haveReceiver = true;
+                } else {
+                    auto tf = ctx.tFields.find(segments[0]);
+                    if (tf != ctx.tFields.end()) {
+                        receiver = tFieldRead(segments[0], tf->second);
+                        haveReceiver = true;
+                    }
+                }
+                if (!haveReceiver)
+                    fail("unresolved-type",
+                         "#mem owner " + segments[0]);
+                std::string receiverBinary =
+                    binaryOfDesc(receiver.desc);
+                if (receiverBinary.empty())
+                    fail("receiver-unknown",
+                         "#mem<" + e.object->refText + "> on " +
+                             receiver.desc);
+                std::vector<Value> args = compileArgs(e.args);
+                std::vector<MemberInfo> candidates = lookupMembers(
+                    receiverBinary, segments[1], false);
+                if (candidates.empty())
+                    fail("unresolved-method",
+                         "#mem<" + e.object->refText + ">");
+                bool varargs = false;
+                MemberInfo member = pickOverload(
+                    candidates, args,
+                    "#mem<" + e.object->refText + ">", true,
+                    varargs);
+                if (member.isStatic)
+                    return emitInvoke(member, -1, "", args,
+                                      varargs);
+                return emitInvoke(member, receiver.reg,
+                                  receiver.desc, args, varargs, 0,
+                                  receiver.genericElem);
+            }
             std::vector<Value> args = compileArgs(e.args);
             std::vector<MemberInfo> candidates =
                 lookupMembers(cit->second, segments[1], false);
@@ -3292,13 +3802,33 @@ struct Compiler {
             fail("unresolved-method",
                  "no method " + name + " on " + objectBinary);
         bool varargs = false;
-        MemberInfo member = pickOverload(
-            candidates, args, name + " on " + objectBinary, true,
-            varargs);
+        MemberInfo member;
+        try {
+            member = pickOverload(candidates, args,
+                                  name + " on " + objectBinary,
+                                  true, varargs);
+        } catch (const Fail&) {
+            // Proxy holder form (receiver-prefixed static).
+            bool prefixedForm = false;
+            for (const MemberInfo& cand : candidates) {
+                if (!cand.isStatic) continue;
+                MethodSig sig = parseMethodDesc(cand.descriptor);
+                if (sig.params.size() == args.size() + 1 &&
+                    conversionCost(object, sig.params[0]) >= 0)
+                    prefixedForm = true;
+            }
+            if (!prefixedForm) throw;
+            std::vector<Value> prefixed{object};
+            for (const Value& a : args) prefixed.push_back(a);
+            member = pickOverload(candidates, prefixed,
+                                  name + " on " + objectBinary,
+                                  true, varargs);
+            args = prefixed;
+        }
         if (member.isStatic)
             return emitInvoke(member, -1, "", args, varargs);
         return emitInvoke(member, object.reg, object.desc, args,
-                          varargs);
+                          varargs, 0, object.genericElem);
     }
     Value newValue(const TJExpr& e) {
         if (!e.anonMethods.empty() || !e.anonMembers.empty())
@@ -3565,6 +4095,21 @@ struct Compiler {
                     lv.objectReg = -1;
                     return lv;
                 }
+            // Static-imported field assignment (Java frontend).
+            for (const auto& imp : ctx.staticImports) {
+                if (imp.second != "*" && imp.second != e->name)
+                    continue;
+                for (const MemberInfo& f :
+                     lookupMembers(imp.first, e->name, true)) {
+                    if (!f.isStatic) continue;
+                    Lvalue lv;
+                    lv.kind = Lvalue::Field;
+                    lv.field = f;
+                    lv.desc = f.descriptor;
+                    lv.objectReg = -1;
+                    return lv;
+                }
+            }
             auto tf = ctx.tFields.find(e->name);
             if (tf != ctx.tFields.end()) {
                 Lvalue lv;
@@ -3612,6 +4157,58 @@ struct Compiler {
             fail("hash-ref", "assignment to unresolved #" + e->refText);
         }
         if (e->kind == TJExprKind::Field) {
+            if (!e->name.empty() && e->name[0] == '#') {
+                std::string name = e->name.substr(1);
+                if (e->object &&
+                    e->object->kind != TJExprKind::This) {
+                    Value receiver = expr(e->object);
+                    std::string receiverBinary =
+                        binaryOfDesc(receiver.desc);
+                    if (!receiverBinary.empty()) {
+                        for (const MemberInfo& f : lookupMembers(
+                                 receiverBinary, name, true)) {
+                            Lvalue lv;
+                            lv.kind = Lvalue::Field;
+                            lv.field = f;
+                            lv.desc = f.descriptor;
+                            lv.objectReg =
+                                f.isStatic ? -1 : receiver.reg;
+                            return lv;
+                        }
+                        std::string setter = "nativeSet" + name;
+                        for (const MemberInfo& m : lookupMembers(
+                                 receiverBinary, setter, false)) {
+                            Lvalue lv;
+                            lv.kind = Lvalue::TField;
+                            lv.tFieldName = name;
+                            lv.desc =
+                                parseMethodDesc(m.descriptor)
+                                    .params.back();
+                            lv.objectReg = receiver.reg;
+                            lv.field = m;
+                            return lv;
+                        }
+                    }
+                }
+                auto tf = ctx.tFields.find(name);
+                if (tf != ctx.tFields.end()) {
+                    Lvalue lv;
+                    lv.kind = Lvalue::TField;
+                    lv.tFieldName = name;
+                    lv.desc = tf->second;
+                    return lv;
+                }
+                auto otf = ctx.outerTFields.find(name);
+                if (otf != ctx.outerTFields.end()) {
+                    Lvalue lv;
+                    lv.kind = Lvalue::TField;
+                    lv.tFieldName = name;
+                    lv.desc = otf->second;
+                    return lv;
+                }
+                fail("unresolved-field",
+                     "no field #" + name + " on " + ctx.ownerBinary);
+            }
             if (e->object &&
                 e->object->kind == TJExprKind::Super) {
                 std::string super = superBinary();
@@ -3708,11 +4305,54 @@ struct Compiler {
                 return;
             }
             case Lvalue::TField: {
+                if (!lv.field.name.empty() && lv.objectReg >= 0) {
+                    // Explicit-receiver setter (fw.#字段 = v).
+                    if (lv.field.isStatic) {
+                        Value receiver;
+                        receiver.reg = lv.objectReg;
+                        receiver.desc =
+                            parseMethodDesc(lv.field.descriptor)
+                                .params[0];
+                        emitInvoke(lv.field, -1, "",
+                                   {receiver, value}, false);
+                    } else {
+                        emitInvoke(lv.field, lv.objectReg,
+                                   classDesc(lv.field.owner),
+                                   {value}, false);
+                    }
+                    return;
+                }
+                // A same-named peer field (a .t const field
+                // initialized in <clinit>, e.g. 语言环境.中文)
+                // is written directly; only accessor-backed
+                // fields go through nativeSet.
+                for (const MemberInfo& f : lookupMembers(
+                         ctx.ownerBinary, lv.tFieldName, true)) {
+                    if (f.isStatic) {
+                        emitFieldWrite(f, -1, value);
+                        return;
+                    }
+                    if (!ctx.isStatic || ctx.ownerIsProxy) {
+                        emitFieldWrite(f, thisReg, value);
+                        return;
+                    }
+                }
                 std::string setter = "nativeSet" + lv.tFieldName;
                 for (const MemberInfo& m :
                      lookupMembers(ctx.ownerBinary, setter, false)) {
                     if (m.isStatic) {
-                        emitInvoke(m, -1, "", {value}, false);
+                        MethodSig sig =
+                            parseMethodDesc(m.descriptor);
+                        if (sig.params.size() == 2 &&
+                            inInstanceContext()) {
+                            Value self;
+                            self.reg = thisReg;
+                            self.desc = thisDesc;
+                            emitInvoke(m, -1, "", {self, value},
+                                       false);
+                        } else {
+                            emitInvoke(m, -1, "", {value}, false);
+                        }
                         return;
                     }
                     if (!ctx.isStatic || ctx.ownerIsProxy) {
@@ -3752,7 +4392,12 @@ struct Compiler {
     Value assignValue(const TJExpr& e) {
         Lvalue lv = lvalue(e.lhs);
         if (e.op == "=") {
-            Value rhs = expr(e.rhs);
+            // Bare array initializer takes the target type
+            // (field initializer `int[] A = {1, 2}` reaches here
+            // as a synthesized assignment in <clinit>/<init>).
+            Value rhs = e.rhs->kind == TJExprKind::ArrayInit
+                            ? arrayInitValue(e.rhs, lv.desc)
+                            : expr(e.rhs);
             if (!rhs.classRef.empty()) {
                 Value cls = makeValue("Ljava/lang/Class;");
                 constClass(cls.reg, classDesc(rhs.classRef));
@@ -4184,7 +4829,22 @@ struct Compiler {
                     }
                     int reg = alloc(descWords(desc));
                     localsEnd = nextTemp;
-                    locals[decl.name] = {reg, desc, false};
+                    std::string elem;
+                    if (!s->isVar &&
+                        !s->varType.genericArgs.empty()) {
+                        size_t pick = 0;
+                        if (s->varType.genericArgs.size() >= 2 &&
+                            s->varType.name.find("Map") !=
+                                std::string::npos)
+                            pick = 1;
+                        try {
+                            elem = typeDescOf(
+                                s->varType.genericArgs[pick]);
+                        } catch (const Fail&) {
+                            elem.clear();
+                        }
+                    }
+                    locals[decl.name] = {reg, desc, false, elem};
                     if (hasInit) {
                         int convertedReg = convert(
                             init, desc, "variable initializer", true);
@@ -4423,7 +5083,7 @@ struct Compiler {
             Value iterable = expr(s->iterable);
             int varReg = alloc(descWords(varDesc));
             localsEnd = nextTemp;
-            locals[decl.name] = {varReg, varDesc, false};
+            locals[decl.name] = {varReg, varDesc, false, ""};
             int top = newLabel(), done = newLabel();
             int cont = newLabel();
             if (!iterable.desc.empty() && iterable.desc[0] == '[') {
@@ -4655,7 +5315,7 @@ struct Compiler {
             localsEnd = nextTemp;
             op11x(0x0d, varReg);  // move-exception
             if (!catchClause.name.empty())
-                locals[catchClause.name] = {varReg, varDesc, false};
+                locals[catchClause.name] = {varReg, varDesc, false, ""};
             if (hasFinally)
                 finallys.push_back({finallyBlock, -1, finallyId});
             size_t catchStart = here();
@@ -4804,12 +5464,24 @@ struct Compiler {
         gotoLabel(defaultLabel >= 0 ? defaultLabel : done);
         loops.push_back({done, -1, finallys.size(), false});
         size_t switchIdx = loops.size() - 1;
-        bool completes = defaultLabel < 0;
+        // Fallthrough flow: entering group i reaches the end
+        // only when group i completes normally AND every group
+        // below it does too (an empty case label falls into the
+        // next group; it does not complete the switch).
+        std::vector<char> groupCompletes;
         for (size_t i = 0; i < s->switchCases.size(); i++) {
             markLabel(groupLabels[i]);
             Scope groupScope = saveScope();
-            if (stmtList(s->switchCases[i].stmts)) completes = true;
+            groupCompletes.push_back(
+                stmtList(s->switchCases[i].stmts) ? 1 : 0);
             restoreScope(groupScope);
+        }
+        bool completes = defaultLabel < 0;
+        bool suffixReachesEnd = true;
+        for (size_t i = groupCompletes.size(); i-- > 0;) {
+            suffixReachesEnd =
+                groupCompletes[i] && suffixReachesEnd;
+            if (suffixReachesEnd) completes = true;
         }
         if (loops[switchIdx].breakSeen) completes = true;
         loops.pop_back();
@@ -4886,9 +5558,32 @@ struct Compiler {
                          (delegatedThis ? "this(...)" : "super(...)") +
                          " delegation");
             bool varargs = false;
-            MemberInfo ctor = pickOverload(
-                candidates, args,
-                target + " constructor delegation", true, varargs);
+            MemberInfo ctor;
+            try {
+                ctor = pickOverload(
+                    candidates, args,
+                    target + " constructor delegation", true,
+                    varargs);
+            } catch (const Fail&) {
+                // Superclass is a non-static inner class: its
+                // constructor takes the enclosing instance first
+                // (anonymous subclass of ItemClickListener).
+                if (delegatedThis || ctx.ctorPrefixParams.empty())
+                    throw;
+                auto lit =
+                    locals.find(ctx.ctorPrefixParams[0]);
+                if (lit == locals.end()) throw;
+                Value outer;
+                outer.reg = lit->second.reg;
+                outer.desc = lit->second.desc;
+                std::vector<Value> prefixed{outer};
+                for (const Value& a : args) prefixed.push_back(a);
+                ctor = pickOverload(
+                    candidates, prefixed,
+                    target + " constructor delegation", true,
+                    varargs);
+                args = prefixed;
+            }
             if (delegatedThis) {
                 std::string ownDesc = "(";
                 for (const auto& p : ctx.params) ownDesc += p.second;
@@ -4941,7 +5636,10 @@ struct Compiler {
             at += descWords(thisDesc);  // wide primitive receiver
         }
         for (const auto& param : ctx.params) {
-            locals[param.first] = {at, param.second, true};
+            std::string elem;
+            auto eit = ctx.paramGenericElems.find(param.first);
+            if (eit != ctx.paramGenericElems.end()) elem = eit->second;
+            locals[param.first] = {at, param.second, true, elem};
             at += descWords(param.second);
         }
         insWords = at - insBase;
@@ -5090,13 +5788,19 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
     } else {
         sub.outerBinary = "";
         sub.outerChain.clear();
-        sub.outerTFields.clear();
-        sub.outerTFieldStatic.clear();
         // Static nested/anonymous class: outer statics remain
-        // visible unqualified.
+        // visible unqualified, and #name still reaches the
+        // outer peer's .t const/static fields.
+        sub.outerTFields = !enc.tFields.empty() ? enc.tFields
+                                                 : enc.outerTFields;
+        sub.outerTFieldStatic = !enc.tFields.empty()
+                                    ? enc.tFieldStatic
+                                    : enc.outerTFieldStatic;
         if (enc.ownerBinary != spec.binary)
             sub.staticFallbackBinary = enc.ownerBinary;
     }
+    for (const auto& kv : spec.genericTypes)
+        sub.tClassBinary[kv.first] = kv.second;
     sub.anonSeed = spec.binary;
     sub.isConstructor = false;
     sub.isClinit = false;
@@ -5143,6 +5847,7 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
     struct FieldPlan {
         DexField field;
         int memberIndex = -1;
+        std::string genericElem;
     };
     struct MethodPlan {
         TJMemberDecl decl;
@@ -5151,6 +5856,7 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
         std::vector<std::string> paramDescs;
         std::string returnDesc = "V";
         uint32_t access = 0x0001;
+        std::map<std::string, std::string> genericTypes;
     };
     std::vector<FieldPlan> fields;
     std::vector<MethodPlan> methods;
@@ -5182,7 +5888,8 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
 
     auto addField = [&](const std::string& name,
                         const std::string& desc, uint32_t access,
-                        int memberIndex) {
+                        int memberIndex,
+                        const std::string& genericElem = "") {
         for (const FieldPlan& f : fields)
             if (f.field.name == name && f.field.type == desc)
                 return;
@@ -5190,7 +5897,7 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
         field.name = name;
         field.type = desc;
         field.accessFlags = access;
-        fields.push_back({field, memberIndex});
+        fields.push_back({field, memberIndex, genericElem});
     };
     if (!spec.outerBinary.empty())
         addField("this$0", classDesc(spec.outerBinary),
@@ -5206,6 +5913,16 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
                  0x0002 | 0x0008 | 0x0010 | 0x1000, -1);
     }
 
+    {
+        TjClassModel provisional;
+        provisional.binaryName = spec.binary;
+        provisional.superBinary = spec.superBinary;
+        provisional.interfaces = spec.interfaces;
+        provisional.isInterface = spec.isInterface;
+        provisional.isEnum = spec.isEnum;
+        if (!peers.count(spec.binary))
+            peers[spec.binary] = provisional;
+    }
     // Nested type members first: generate them (recursively) so
     // their models are registered before other member bodies
     // lower. Their own accounting merges into ours.
@@ -5255,6 +5972,20 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
             switch (m.kind) {
                 case TJMemberKind::Field: {
                     std::string baseDesc = typeDescIn(sub, m.type);
+                    std::string genericElem;
+                    if (!m.type.genericArgs.empty()) {
+                        size_t pick = 0;
+                        if (m.type.genericArgs.size() >= 2 &&
+                            m.type.name.find("Map") !=
+                                std::string::npos)
+                            pick = 1;
+                        try {
+                            genericElem = typeDescIn(
+                                sub, m.type.genericArgs[pick]);
+                        } catch (const Fail&) {
+                            genericElem.clear();
+                        }
+                    }
                     uint32_t access = accessOfModifiers(m.modifiers, 0);
                     if (spec.isInterface)
                         access |= 0x0001 | 0x0008 | 0x0010;
@@ -5263,7 +5994,8 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
                         std::string desc = baseDesc;
                         for (int k = 0; k < d.arrayDims; k++)
                             desc = "[" + desc;
-                        addField(d.name, desc, access, index);
+                        addField(d.name, desc, access, index,
+                                 genericElem);
                         if (d.hasInit && d.init) {
                             DexValue constant;
                             bool isConstant =
@@ -5298,8 +6030,13 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
                     MethodPlan plan;
                     plan.decl = m;
                     plan.memberIndex = index;
+                    plan.genericTypes = erasureTypes(m, sub);
+                    TjLeafContext methodCtx = sub;
+                    for (const auto& kv : plan.genericTypes)
+                        methodCtx.tClassBinary[kv.first] = kv.second;
                     plan.descriptor = memberDescriptorIn(
-                        sub, m, {}, plan.paramDescs, plan.returnDesc);
+                        methodCtx, m, {}, plan.paramDescs,
+                        plan.returnDesc);
                     plan.access = accessOfModifiers(
                         m.modifiers, spec.isInterface ? 0x0001 : 0);
                     if (spec.isInterface &&
@@ -5320,8 +6057,12 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
                     MethodPlan plan;
                     plan.decl = m;
                     plan.memberIndex = index;
+                    plan.genericTypes = erasureTypes(m, sub);
+                    TjLeafContext methodCtx = sub;
+                    for (const auto& kv : plan.genericTypes)
+                        methodCtx.tClassBinary[kv.first] = kv.second;
                     plan.descriptor = memberDescriptorIn(
-                        sub, m, prefixDescs, plan.paramDescs,
+                        methodCtx, m, prefixDescs, plan.paramDescs,
                         plan.returnDesc);
                     plan.access = accessOfModifiers(m.modifiers, 0);
                     plan.access &= ~(0x0008u | 0x0400u | 0x0100u |
@@ -5403,6 +6144,7 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
             member.accessFlags = f.field.accessFlags;
             member.isStatic = (f.field.accessFlags & 0x0008) != 0;
             member.isField = true;
+            member.genericElem = f.genericElem;
             model.members.push_back(member);
         }
         for (const MethodPlan& plan : methods) {
@@ -5463,6 +6205,24 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
                                const std::vector<TJStmtPtr>& inits,
                                bool mergeAccess = true) {
         TjLeafContext bodyCtx = sub;
+        // Anonymous/lambda classes generated from different
+        // member bodies must not collide: each body compiles in
+        // a fresh Compiler whose counter restarts, so the seed
+        // carries the member identity (name + descriptor).
+        {
+            std::string seed = spec.binary + "$" +
+                               (isCtor ? std::string("init")
+                                       : plan.decl.name);
+            for (char c : plan.descriptor)
+                seed += (c >= 'a' && c <= 'z') ||
+                                (c >= 'A' && c <= 'Z') ||
+                                (c >= '0' && c <= '9')
+                            ? c
+                            : '_';
+            bodyCtx.anonSeed = seed;
+        }
+        for (const auto& kv : plan.genericTypes)
+            bodyCtx.tClassBinary[kv.first] = kv.second;
         bodyCtx.methodName = isCtor ? "<init>" : plan.decl.name;
         bodyCtx.isStatic = !isCtor && (plan.access & 0x0008) != 0;
         bodyCtx.returnDesc = plan.returnDesc;
@@ -5485,6 +6245,19 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
             std::string pd = plan.paramDescs[
                 (isCtor ? prefixDescs.size() : 0) + k];
             bodyCtx.params.push_back({plan.decl.params[k].name, pd});
+            const TJTypeRef& ptype = plan.decl.params[k].type;
+            if (!ptype.genericArgs.empty()) {
+                size_t pick = 0;
+                if (ptype.genericArgs.size() >= 2 &&
+                    ptype.name.find("Map") != std::string::npos)
+                    pick = 1;
+                try {
+                    bodyCtx.paramGenericElems[plan.decl.params[k]
+                                                  .name] =
+                        typeDescIn(bodyCtx, ptype.genericArgs[pick]);
+                } catch (const Fail&) {
+                }
+            }
         }
         // Lambda desugaring: the SAM body sees `this` as the
         // enclosing instance.
@@ -5501,14 +6274,28 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
     std::vector<TJStmtPtr> instanceInitStmts = captureAssigns;
     for (const InitSegment& seg : instanceInits) {
         if (!spec.strict && !ctors.empty()) {
-            MethodPlan probe;
+            // Probe in a copy of the first constructor, keeping
+            // its explicit super(...)/this(...) delegation: a
+            // bare synthetic constructor would demand an implicit
+            // super() the superclass may not have (View and
+            // friends), failing every field initializer of a
+            // perfectly valid class.
+            MethodPlan probe = ctors[0];
             probe.memberIndex = -1;
-            probe.decl.kind = TJMemberKind::Constructor;
-            probe.descriptor = ctors[0].descriptor;
-            probe.paramDescs = ctors[0].paramDescs;
-            probe.access = ctors[0].access;
-            TjResult test =
-                lowerMemberBody(probe, true, {}, seg.stmts, false);
+            std::vector<TJStmtPtr> delegation;
+            if (probe.decl.body && !probe.decl.body->stmts.empty()) {
+                const TJStmtPtr& first = probe.decl.body->stmts[0];
+                if (first && first->kind == TJStmtKind::ExprStmt &&
+                    first->expr &&
+                    first->expr->kind == TJExprKind::Call &&
+                    first->expr->object &&
+                    (first->expr->object->kind ==
+                         TJExprKind::Super ||
+                     first->expr->object->kind == TJExprKind::This))
+                    delegation.push_back(first);
+            }
+            TjResult test = lowerMemberBody(probe, true, delegation,
+                                            seg.stmts, false);
             if (!test.ok) {
                 if (seg.memberIndex >= 0)
                     memberInjected[seg.memberIndex] = false;
@@ -6348,6 +7135,10 @@ int Compiler::generateLambda(const Value& v, const std::string& to,
     } else {
         sub.outerBinary = "";
         sub.outerChain.clear();
+        // Static context: outer peer statics (const fields)
+        // remain visible unqualified / through #name.
+        if (sub.staticFallbackBinary.empty())
+            sub.staticFallbackBinary = ctx.ownerBinary;
     }
     sub.tFields.clear();
     sub.tFieldStatic.clear();
@@ -6459,6 +7250,13 @@ TjClassResult Compiler::generateNested(
         accessOfModifiers(decl.modifiers, 0) & ~0x0008u;
     spec.isInterface = decl.nestedKind == "interface" ||
                        decl.nestedKind == "@interface";
+    try {
+        spec.genericTypes = erasureTypes(decl, enclosing);
+    } catch (const Fail& f) {
+        result.category = f.category;
+        result.detail = f.detail;
+        return result;
+    }
     spec.isEnum = decl.nestedKind == "enum";
     if (decl.nestedKind == "@interface")
         spec.accessFlags |= 0x2000;

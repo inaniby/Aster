@@ -62,6 +62,7 @@ std::string canonicalCliCommand(const std::string& command) {
         {"构建结绳", "build-t"},
         {"构建结绳APK", "build-t-apk"},
         {"验证结绳APK", "verify-t-apk"},
+        {"编译Java", "build-java-dex"},
         {"链接可执行文件", "link-obj"},
         {"链接PIE", "link-pie"},
         {"链接共享库", "link-so"},

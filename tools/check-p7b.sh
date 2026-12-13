@@ -41,7 +41,7 @@
 # OLD_P7_LEAF_ACTIVITY_APK / OLD_P7_LEAF_NATIVE_APK (optional
 # first-device leaf demo packages).
 set -eu
-# P7e: placeholder ceiling 145 (148 at P7e, 574 at P7d; P7f member tFields fix); leaf/block totals
+# P7e: placeholder ceiling 13 (P7g; 145 at P7f) (148 at P7e, 574 at P7d; P7f member tFields fix); leaf/block totals
 # grew (1845->1997, 756->819) because synthetic mixed/event/
 # nested/operator code records now enter the inventory instead
 # of being uncounted shapes; degraded floors rose with them.
@@ -64,7 +64,7 @@ if [ ! -x "$ASTER" ]; then
         src/parser/t_frontend/t_parser.cpp \
         src/parser/t_frontend/t_frontend.cpp \
         src/backend-dex/dex_emit.cpp src/backend-dex/multidex.cpp \
-        src/backend-dex/carrier.cpp src/backend-dex/peer.cpp src/backend-dex/tj_lower.cpp \
+        src/backend-dex/carrier.cpp src/backend-dex/peer.cpp src/backend-dex/tj_lower.cpp src/parser/java_frontend/java_frontend.cpp src/backend-dex/java_compile.cpp \
         src/binding/zip_reader.cpp \
         src/binding/class_file.cpp src/binding/archive.cpp \
         src/binding/binding_table.cpp src/binding/d8_convert.cpp \
@@ -93,10 +93,10 @@ m = re.search(r"code-placeholder-external=(\d+).*?"
               text)
 assert m, "degradation counts missing"
 placeholder, degraded, total, degraded_ext = map(int, m.groups())
-assert total == 1997, total
-assert degraded >= 1910, degraded
-assert placeholder <= 145, placeholder
-assert degraded_ext >= 2994, degraded_ext
+assert total == 1885, total  # P7g: extra_java real peers reclassify leaves
+assert degraded >= 1875, degraded
+assert placeholder <= 13, placeholder
+assert degraded_ext >= 3126, degraded_ext
 cm = re.search(r"^code-leaf-categories (.*)$", text, re.M)
 assert cm, "categories line missing"
 cats = dict((k, int(v)) for k, v in
@@ -107,11 +107,11 @@ cats = dict((k, int(v)) for k, v in
 # counts of the expanded synthetic inventory (records that
 # were previously uncounted), not regressions of counted ones.
 ceilings = {
-    "ambiguous-overload": 0, "class-level": 0, "conversion": 1,
+    "ambiguous-overload": 0, "class-level": 0, "conversion": 0,
     "fragment": 0, "hash-ref": 0, "mixed-body": 0,
-    "signature": 42, "try": 0, "unresolved-field": 7,
-    "unresolved-method": 27, "unresolved-name": 4,
-    "unresolved-type": 5, "unsupported-shape": 1,
+    "signature": 5, "try": 0, "unresolved-field": 0,
+    "unresolved-method": 2, "unresolved-name": 3,
+    "unresolved-type": 0, "unsupported-shape": 0,
 }
 for k, v in cats.items():
     assert k in ceilings, ("unknown category", k, v)

@@ -53,7 +53,7 @@ if [ ! -x "$ASTER" ]; then
         src/parser/t_frontend/t_parser.cpp \
         src/parser/t_frontend/t_frontend.cpp \
         src/backend-dex/dex_emit.cpp src/backend-dex/multidex.cpp \
-        src/backend-dex/carrier.cpp src/backend-dex/peer.cpp src/backend-dex/tj_lower.cpp src/binding/zip_reader.cpp \
+        src/backend-dex/carrier.cpp src/backend-dex/peer.cpp src/backend-dex/tj_lower.cpp src/parser/java_frontend/java_frontend.cpp src/backend-dex/java_compile.cpp src/binding/zip_reader.cpp \
         src/binding/class_file.cpp src/binding/archive.cpp \
         src/binding/binding_table.cpp src/binding/d8_convert.cpp \
         src/binding/sha256.cpp src/manifest/xml.cpp \
@@ -206,7 +206,7 @@ echo "== program-level lowering (19 files, one program) =="
 "$ASTER" lower-t --program $PROGRAM19 > "$WORK/program.out" 2>&1 \
     || { cat "$WORK/program.out" >&2; fail "lower-t --program 19"; }
 head -1 "$WORK/program.out"
-grep -q "files=19 classes=96 structs=70 functions=1679 methods=756 external=729 code-placeholder-external=72 unresolved-external=46 runtime-primitive-external=0 other-external=0 globals=534 strings=196 code-blocks=683 events=0 layouts=0 bindings=841 resolved-annotation-constants=7 notes=338" "$WORK/program.out" \
+grep -q "files=19 classes=96 structs=70 functions=1681 methods=756 external=729 code-placeholder-external=59 unresolved-external=46 runtime-primitive-external=0 other-external=0 globals=535 strings=196 code-blocks=683 events=0 layouts=0 bindings=841 resolved-annotation-constants=7 notes=338" "$WORK/program.out" \
     || fail "program counts changed"
 # array_length/str_concat are defined now: no runtime-primitive
 # external for them may remain.

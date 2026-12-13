@@ -39,6 +39,8 @@ if [ ! -x "$ASTER" ]; then
     "$REPO"/src/backend-dex/dex_emit.cpp \
     "$REPO"/src/backend-dex/multidex.cpp \
     "$REPO"/src/backend-dex/carrier.cpp "$REPO"/src/backend-dex/peer.cpp "$REPO"/src/backend-dex/tj_lower.cpp \
+    "$REPO"/src/parser/java_frontend/java_frontend.cpp \
+    "$REPO"/src/backend-dex/java_compile.cpp \
     "$REPO"/src/binding/zip_reader.cpp "$REPO"/src/binding/class_file.cpp \
     "$REPO"/src/binding/archive.cpp "$REPO"/src/binding/binding_table.cpp \
     "$REPO"/src/binding/d8_convert.cpp "$REPO"/src/binding/sha256.cpp \

@@ -604,6 +604,11 @@ struct TJMemberDecl {
     std::vector<std::string> annotations; // @Override etc., args dropped
     std::vector<std::string> modifiers;   // public/static/final/...
     std::vector<std::string> genericParams; // <T, U> on method/class
+    // P7g: first bound of each generic parameter, parallel to
+    // genericParams ("" = unbounded, erasure Object; a bound's
+    // erasure is the bound type, JLS 4.6). Only the first bound
+    // matters for erasure; further `&` bounds are not kept.
+    std::vector<std::string> genericBounds;
     // Field: the field type. Method: the return type. NestedClass:
     // unused (extends/implements below).
     bool hasType = false;

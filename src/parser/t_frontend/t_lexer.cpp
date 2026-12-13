@@ -491,27 +491,49 @@ private:
         bool isFloat = false;
         bool isHex = false;
         if (src_[pos_] == '0' && pos_ + 1 < src_.size() &&
+            (src_[pos_ + 1] == 'b' || src_[pos_ + 1] == 'B')) {
+            advanceCp();
+            advanceCp();
+            bool any = false;
+            while (pos_ < src_.size() &&
+                   (src_[pos_] == '0' || src_[pos_] == '1' ||
+                    src_[pos_] == '_')) {
+                if (src_[pos_] != '_') any = true;
+                advanceCp();
+            }
+            if (!any)
+                fail("TD-F-201", "二进制字面量缺少数字", begin);
+        } else if (src_[pos_] == '0' && pos_ + 1 < src_.size() &&
             (src_[pos_ + 1] == 'x' || src_[pos_ + 1] == 'X')) {
             isHex = true;
             advanceCp();
             advanceCp();
             bool any = false;
-            while (pos_ < src_.size() && isHexDigit(peekCp())) {
+            while (pos_ < src_.size() &&
+                   (isHexDigit(peekCp()) || src_[pos_] == '_')) {
                 advanceCp();
                 any = true;
             }
             if (!any)
                 fail("TD-F-201", "十六进制字面量缺少数字", begin);
         } else {
-            while (pos_ < src_.size() && isDigit(peekCp())) advanceCp();
+            while (pos_ < src_.size() &&
+                   (isDigit(peekCp()) || src_[pos_] == '_'))
+                advanceCp();
             if (pos_ < src_.size() && src_[pos_] == '.' &&
                 !(pos_ + 1 < src_.size() && src_[pos_ + 1] == '.')) {
-                // `.` starts a fraction only when followed by a digit.
-                if (pos_ + 1 < src_.size() && src_[pos_ + 1] >= '0' &&
-                    src_[pos_ + 1] <= '9') {
+                // `.` starts a fraction when followed by a digit,
+                // or by a float suffix/exponent (Java `1.f`,
+                // `1.e3`); otherwise it is member access.
+                char next = pos_ + 1 < src_.size() ? src_[pos_ + 1]
+                                                   : '\0';
+                if ((next >= '0' && next <= '9') || next == 'f' ||
+                    next == 'F' || next == 'd' || next == 'D' ||
+                    next == 'e' || next == 'E') {
                     isFloat = true;
                     advanceCp();
-                    while (pos_ < src_.size() && isDigit(peekCp()))
+                    while (pos_ < src_.size() &&
+                           (isDigit(peekCp()) || src_[pos_] == '_'))
                         advanceCp();
                 }
             }

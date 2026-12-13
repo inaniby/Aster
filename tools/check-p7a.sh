@@ -62,7 +62,7 @@ if [ ! -x "$ASTER" ]; then
         src/parser/t_frontend/t_parser.cpp \
         src/parser/t_frontend/t_frontend.cpp \
         src/backend-dex/dex_emit.cpp src/backend-dex/multidex.cpp \
-        src/backend-dex/carrier.cpp src/backend-dex/peer.cpp src/backend-dex/tj_lower.cpp \
+        src/backend-dex/carrier.cpp src/backend-dex/peer.cpp src/backend-dex/tj_lower.cpp src/parser/java_frontend/java_frontend.cpp src/backend-dex/java_compile.cpp \
         src/binding/zip_reader.cpp \
         src/binding/class_file.cpp src/binding/archive.cpp \
         src/binding/binding_table.cpp src/binding/d8_convert.cpp \
@@ -117,10 +117,10 @@ head -1 "$WORK/program77.dump"
 grep -q "files=77" "$WORK/program77.dump" || fail "77 files"
 placeholder=$(sed -n 's/.*code-placeholder-external=\([0-9]*\).*/\1/p' \
     "$WORK/program77.dump" | head -1)
-echo "code-placeholder-external=$placeholder (ceiling 145; P7e 148, P7a baseline 3190)"
+echo "code-placeholder-external=$placeholder (ceiling 13 (P7g; 145 at P7f); P7e 148, P7a baseline 3190)"
 [ -n "$placeholder" ] || fail "placeholder count missing"
-[ "$placeholder" -le 145 ] \
-    || fail "placeholder count $placeholder above ceiling 145"
+[ "$placeholder" -le 13 ] \
+    || fail "placeholder count $placeholder above ceiling 13 (P7g; 145 at P7f)"
 pass "placeholder baseline"
 
 echo "== peer demo dual-carrier APKs =="

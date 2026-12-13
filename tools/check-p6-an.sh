@@ -57,7 +57,7 @@ if [ ! -x "$ASTER" ]; then
         src/parser/t_frontend/t_parser.cpp \
         src/parser/t_frontend/t_frontend.cpp \
         src/backend-dex/dex_emit.cpp src/backend-dex/multidex.cpp \
-        src/backend-dex/carrier.cpp src/backend-dex/peer.cpp src/backend-dex/tj_lower.cpp src/binding/zip_reader.cpp \
+        src/backend-dex/carrier.cpp src/backend-dex/peer.cpp src/backend-dex/tj_lower.cpp src/parser/java_frontend/java_frontend.cpp src/backend-dex/java_compile.cpp src/binding/zip_reader.cpp \
         src/binding/class_file.cpp src/binding/archive.cpp \
         src/binding/binding_table.cpp src/binding/d8_convert.cpp \
         src/binding/sha256.cpp src/manifest/xml.cpp \
@@ -208,7 +208,7 @@ echo "== 62-file program: P7e lowering counts =="
 # shellcheck disable=SC2086
 "$ASTER" lower-t --program --dump $PROGRAM62 > "$WORK/program62.dump" 2>&1 \
     || { cat "$WORK/program62.dump" >&2; fail "lower-t --program 62"; }
-grep -q "files=62 classes=260 structs=281 functions=6152 methods=2205 external=2430" \
+grep -q "files=62 classes=260 structs=281 functions=6154 methods=2205 external=2430" \
     "$WORK/program62.dump" || fail "62 program counts changed"
 if [ -n "${ASTER_OLD:-}" ]; then
     # shellcheck disable=SC2086
@@ -229,7 +229,7 @@ echo "== program-level lowering (77 files, one program) =="
 "$ASTER" lower-t --program --dump $PROGRAM77 > "$WORK/program77.dump" 2>&1 \
     || { cat "$WORK/program77.dump" >&2; fail "lower-t --program 77"; }
 head -1 "$WORK/program77.dump"
-grep -q "files=77 classes=375 structs=347 functions=8356 methods=3021 external=3148 code-placeholder-external=145 unresolved-external=4 runtime-primitive-external=5 other-external=0 globals=1293 strings=499 code-blocks=2941 events=142 layouts=0 bindings=4561 resolved-annotation-constants=39 notes=75" "$WORK/program77.dump" \
+grep -q "files=77 classes=375 structs=347 functions=8358 methods=3021 external=3148 code-placeholder-external=13 unresolved-external=4 runtime-primitive-external=5 other-external=0 globals=1294 strings=499 code-blocks=2941 events=142 layouts=0 bindings=4561 resolved-annotation-constants=39 notes=75" "$WORK/program77.dump" \
     || fail "77 program counts changed"
 embedded=$(grep -c "binding binding:embedded-code" "$WORK/program77.dump" || true)
 echo "binding:embedded-code records: $embedded"
@@ -289,8 +289,8 @@ for carrier in activity native; do
         examples/p6-stdlib-demo5/main.t $PROGRAM77 \
         -o "$WORK/p6-demo5-$carrier.apk" >"$WORK/apk-$carrier.log" 2>&1 \
         || { cat "$WORK/apk-$carrier.log" >&2; fail "demo5 $carrier build"; }
-    grep -q "placeholder trap extra-java" "$WORK/apk-$carrier.log" \
-        || fail "demo5 $carrier extra-java placeholder not registered"
+    grep -q "extra-java compiled" "$WORK/apk-$carrier.log" \
+        || fail "demo5 $carrier extra-java not compiled (P7g)"
     grep -q "placeholder trap java-import tdr.util.TDRSender" \
         "$WORK/apk-$carrier.log" \
         || fail "demo5 $carrier TDRSender placeholder not registered"

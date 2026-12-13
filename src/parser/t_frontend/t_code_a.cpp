@@ -470,13 +470,17 @@ private:
         if (looksLikeVarDecl()) {
             std::vector<TJStmtPtr> decls = parseVarDeclList();
             if (decls.size() == 1) return decls[0];
-            auto block = std::make_shared<TJStmt>();
-            block->kind = TJStmtKind::Block;
-            block->stmts = decls;
-            block->pos = decls.front()->pos;
-            block->pos.endLine = decls.back()->pos.endLine;
-            block->pos.endColumn = decls.back()->pos.endColumn;
-            return block;
+            // One VarDecl holding every declarator: wrapping in a
+            // synthetic Block would scope the locals to the block
+            // and lose them for the rest of the method (P7g:
+            // `int clipLeft = 0, clipRight = getWidth();`).
+            auto merged = decls[0];
+            for (size_t i = 1; i < decls.size(); i++)
+                for (const TJVarDeclarator& d : decls[i]->declarators)
+                    merged->declarators.push_back(d);
+            merged->pos.endLine = decls.back()->pos.endLine;
+            merged->pos.endColumn = decls.back()->pos.endColumn;
+            return merged;
         }
         // Expression statement (incl. assignment).
         TToken begin = current();
@@ -1104,11 +1108,18 @@ private:
     // Skip a balanced `<...>` generic parameter/argument list at the
     // cursor, returning the first identifier of each top-level
     // comma segment (`<T extends Foo, U>` -> {T, U}).
-    std::vector<std::string> skipGenericParams() {
+    // Generic parameter list `<T extends Bound & Other, U>`:
+    // names plus each parameter's first bound ("" when unbounded)
+    // for erasure (P7g). Bounds are dotted type names as written;
+    // generic arguments of the bound erase away.
+    std::vector<std::string> skipGenericParams(
+            std::vector<std::string>* bounds = nullptr) {
         std::vector<std::string> names;
+        if (bounds) bounds->clear();
         if (!check(TTokenKind::Less)) return names;
         int depth = 0;
         bool segmentStart = true;
+        bool inBound = false;
         while (!atEnd()) {
             TTokenKind k = current().kind;
             if (k == TTokenKind::Less) {
@@ -1136,12 +1147,35 @@ private:
             }
             if (depth == 1 && k == TTokenKind::Comma) {
                 segmentStart = true;
+                inBound = false;
                 advance();
                 continue;
             }
             if (depth == 1 && segmentStart && isIdentTok(current())) {
                 names.push_back(current().text);
+                if (bounds) bounds->push_back("");
                 segmentStart = false;
+                advance();
+                continue;
+            }
+            if (depth == 1 && isCurIdent("extends") && !names.empty()) {
+                inBound = true;
+                advance();
+                continue;
+            }
+            if (depth == 1 && inBound && bounds && !bounds->empty() &&
+                bounds->back().empty() && isIdentTok(current())) {
+                // Dotted bound name; stop at `<` (arguments erase)
+                // or `&` (further bounds do not affect erasure).
+                std::string bound = advance().text;
+                while (check(TTokenKind::Dot) &&
+                       isIdentTok(peekAt(1))) {
+                    advance();  // .
+                    bound += "." + advance().text;
+                }
+                bounds->back() = bound;
+                inBound = false;
+                continue;
             }
             advance();
         }
@@ -1275,7 +1309,8 @@ private:
             }
             member.name = expectIdent("嵌套类名").text;
             if (check(TTokenKind::Less))
-                member.genericParams = skipGenericParams();
+                member.genericParams =
+                    skipGenericParams(&member.genericBounds);
             if (member.nestedKind == "record" &&
                 check(TTokenKind::LParen))
                 member.params = parseJavaParams();
@@ -1381,7 +1416,8 @@ private:
             return member;
         }
         if (check(TTokenKind::Less))
-            member.genericParams = skipGenericParams();
+            member.genericParams =
+                    skipGenericParams(&member.genericBounds);
         TJTypeRef type = parseType();
         member.hasType = true;
         member.type = type;

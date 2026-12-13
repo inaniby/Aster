@@ -142,6 +142,13 @@ class BindingTable {
     // bytes merge; different bytes are an error naming both origins.
     void addArchive(Archive archive);
     void addClass(ClassFile cls);
+    // App-priority insert (P7g extra_java): when the binary name
+    // is already defined, the new definition replaces it in
+    // place and the replaced origin is returned; otherwise the
+    // class is added and "" is returned. The caller logs the
+    // exclusion by name and keeps the replaced archive class out
+    // of the packaged dex — never a silent shadow.
+    std::string replaceClass(ClassFile cls);
 
     const ClassFile* findClass(const std::string& binaryName) const;
     const ClassMethod* findMethod(const std::string& binaryName,

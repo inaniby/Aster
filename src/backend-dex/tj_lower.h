@@ -47,6 +47,12 @@ struct TjPeerMember {
     uint32_t accessFlags = 0x0001;  // public
     bool isStatic = false;
     bool isField = false;
+    // Generic element descriptor for a container field
+    // (ArrayList<ItemInfo> -> L.../ItemInfo;), "" when unknown.
+    // Erasure makes List.get return Object; the element type is
+    // what javac's checkcast restores, so member access on the
+    // result resolves against it.
+    std::string genericElem;
 };
 
 // A generated peer (or proxy target) class as seen by resolution.
@@ -163,6 +169,16 @@ struct TjLeafContext {
     std::string sysSourceFile;
     unsigned sysLine = 0;
     std::string sysPackage;
+    // P7g Java static imports (whole-file Java frontend):
+    // (binary name, member name) pairs; member "*" imports every
+    // static member of the class. Unqualified static field/method
+    // access falls back to these after owner/outer/static-fallback
+    // resolution, matching JLS 6.5.2 shadowing (a member of the
+    // enclosing class wins over a static import).
+    std::vector<std::pair<std::string, std::string>> staticImports;
+    // Generic element descriptors of parameters by name
+    // (List<ItemInfo> items), for the same erasure restoration.
+    std::map<std::string, std::string> paramGenericElems;
 };
 
 // One synthetic nest accessor to inject into its owner class

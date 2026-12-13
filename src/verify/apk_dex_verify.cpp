@@ -11,6 +11,7 @@
 #include "apk_dex_verify.h"
 
 #include <algorithm>
+#include <tuple>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -1862,6 +1863,72 @@ void verifyDexInto(Checker& ck, const std::vector<uint8_t>& bytes,
                 fit = false;
             if (off >= b.n && size > 0) fit = false;
         }
+        // Variable-size annotation sections must be contiguous:
+        // dexdump/ART walk a section's count items from its map
+        // offset. Interleaving annotation sets with directories
+        // (P7g D8 evidence) is rejected by dexdump although every
+        // individual offset is in bounds, so walk each section.
+        bool sectionsOk = true;
+        std::string sectionErr;
+        {
+            std::vector<std::tuple<uint32_t, uint16_t, uint32_t>>
+                sections;
+            for (uint32_t i = 0; i < mapCount; i++) {
+                size_t p = mapOff + 4 + size_t(i) * 12;
+                sections.emplace_back(b.u32(p + 8), b.u16(p),
+                                      b.u32(p + 4));
+            }
+            std::sort(sections.begin(), sections.end());
+            for (size_t i = 0; i < sections.size(); i++) {
+                uint32_t off, count;
+                uint16_t type;
+                std::tie(off, type, count) = sections[i];
+                if (type != 0x1002 && type != 0x1003 &&
+                    type != 0x2006)
+                    continue;
+                uint64_t end = i + 1 < sections.size()
+                                   ? std::get<0>(sections[i + 1])
+                                   : b.n;
+                uint64_t pos = off;
+                for (uint32_t item = 0; item < count; item++) {
+                    if (pos + 4 > end || !b.ok(pos, 4)) {
+                        sectionsOk = false;
+                        sectionErr = "section type " + num(type) +
+                                     " item " + num(item) +
+                                     " overruns its map section";
+                        break;
+                    }
+                    uint64_t itemSize = 0;
+                    if (type == 0x2006) {
+                        if (pos + 16 > end) {
+                            sectionsOk = false;
+                            sectionErr = "annotations directory "
+                                         "overruns its map section";
+                            break;
+                        }
+                        uint64_t entries =
+                            uint64_t(b.u32(pos + 4)) +
+                            b.u32(pos + 8) + b.u32(pos + 12);
+                        itemSize = 16 + entries * 8;
+                    } else {
+                        itemSize = 4 + uint64_t(b.u32(pos)) * 4;
+                    }
+                    pos += itemSize;
+                    if (pos > end) {
+                        sectionsOk = false;
+                        sectionErr = "section type " + num(type) +
+                                     " items overrun its map section";
+                        break;
+                    }
+                }
+                if (!sectionsOk) break;
+            }
+        }
+        ck.check(name + " map_list annotation sections contiguous",
+                 sectionsOk,
+                 sectionsOk ? "annotation set/ref-list/directory "
+                              "sections walk within their map bounds"
+                            : sectionErr);
         ck.check(name + " map_list sorted/in-bounds", sorted && fit,
                  sorted ? (fit ? "entries sorted by offset, items fit"
                                : "an entry overruns the file or repeats a type")

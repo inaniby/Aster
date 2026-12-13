@@ -15,6 +15,10 @@ g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror -I"$ROOT/src" \
     "$ROOT/src/backend-dex/multidex.cpp" \
     "$ROOT/src/backend-dex/carrier.cpp" \
     "$ROOT/src/backend-dex/peer.cpp" "$ROOT/src/backend-dex/tj_lower.cpp" \
+    "$ROOT/src/parser/t_frontend/t_lexer.cpp" \
+    "$ROOT/src/parser/t_frontend/t_code_a.cpp" \
+    "$ROOT/src/parser/java_frontend/java_frontend.cpp" \
+    "$ROOT/src/backend-dex/java_compile.cpp" \
     "$ROOT/src/binding/zip_reader.cpp" \
     "$ROOT/src/binding/class_file.cpp" \
     "$ROOT/src/binding/archive.cpp" \

@@ -1078,6 +1078,17 @@ fn td_jni_env() : ptr {
     return ptr(0);
 }
 
+// DeleteGlobalRef (JNINativeInterface index 22, byte offset
+// 176; NDK jni.h). No-op without a VM/env (host fixtures) or
+// for a null ref. P7g: the await wrapper deletes the captured
+// throwable global ref instead of leaking one per failure.
+fn td_jni_delete_global_ref_current(obj: ptr) : void {
+    if (obj == ptr(0)) { return; }
+    let env: ptr = td_jni_env();
+    if (env == ptr(0)) { return; }
+    td_jni_delete_global_ref(env, obj);
+}
+
 // Detach this thread, only when td_jni_env attached it (main and
 // Java-originated threads are never detached).
 fn td_jni_detach_current_thread() : void {

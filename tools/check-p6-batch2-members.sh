@@ -55,7 +55,7 @@ if [ ! -x "$ASTER" ]; then
         src/parser/t_frontend/t_parser.cpp \
         src/parser/t_frontend/t_frontend.cpp \
         src/backend-dex/dex_emit.cpp src/backend-dex/multidex.cpp \
-        src/backend-dex/carrier.cpp src/backend-dex/peer.cpp src/backend-dex/tj_lower.cpp src/binding/zip_reader.cpp \
+        src/backend-dex/carrier.cpp src/backend-dex/peer.cpp src/backend-dex/tj_lower.cpp src/parser/java_frontend/java_frontend.cpp src/backend-dex/java_compile.cpp src/binding/zip_reader.cpp \
         src/binding/class_file.cpp src/binding/archive.cpp \
         src/binding/binding_table.cpp src/binding/d8_convert.cpp \
         src/binding/sha256.cpp src/manifest/xml.cpp \
@@ -198,7 +198,7 @@ head -1 "$WORK/program.out"
 # Segment 4: bare-generic default instantiation (集合<对象>)
 # and untyped-param default inference legitimately move these
 # counts (classes 141->142, external 1340->1355); see P6-LOG.
-grep -q "files=42 classes=142 structs=124 functions=3027 methods=1351 external=1355 code-placeholder-external=125 unresolved-external=57 runtime-primitive-external=0 other-external=0 globals=734 strings=264 code-blocks=1274 events=17 layouts=0 bindings=1704 resolved-annotation-constants=31 notes=399" "$WORK/program.out" \
+grep -q "files=42 classes=142 structs=124 functions=3029 methods=1351 external=1355 code-placeholder-external=96 unresolved-external=57 runtime-primitive-external=0 other-external=0 globals=735 strings=264 code-blocks=1274 events=17 layouts=0 bindings=1704 resolved-annotation-constants=31 notes=399" "$WORK/program.out" \
     || fail "program counts changed"
 members=$(grep -c "binding:code-member" "$WORK/program.out" || true)
 echo "binding:code-member records: $members"

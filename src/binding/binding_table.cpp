@@ -246,6 +246,18 @@ void BindingTable::addClass(ClassFile cls) {
     classes_.push_back(std::move(cls));
 }
 
+std::string BindingTable::replaceClass(ClassFile cls) {
+    auto it = byName_.find(cls.binaryName);
+    if (it == byName_.end()) {
+        byName_[cls.binaryName] = classes_.size();
+        classes_.push_back(std::move(cls));
+        return "";
+    }
+    std::string replacedOrigin = classes_[it->second].origin;
+    classes_[it->second] = std::move(cls);
+    return replacedOrigin;
+}
+
 void BindingTable::addArchive(Archive archive) {
     for (const ClassFile& cls : archive.classes) addClass(cls);
     archives_.push_back(std::move(archive));

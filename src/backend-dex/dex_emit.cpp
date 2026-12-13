@@ -533,8 +533,35 @@ DexFile emitDexFile(const std::vector<DexClass>& classes,
         uint32_t staticValuesOff = 0;
         uint32_t classDataOff = 0;
         std::map<const DexMethod*, uint32_t> codeOffsets;
+        std::map<const DexMethod*, uint32_t> debugOffsets;
     };
     std::vector<ClassPieces> pieces(classes.size());
+
+    // Map-list sections must be contiguous by type (dexdump
+    // verifies a section by walking its count items from its
+    // offset; P7g D8 evidence: annotation sets interleaved
+    // with directories made dexdump reject the dex). Emit all
+    // annotation sets first, then all ref lists, then the
+    // directories below; the dedup maps make the directory
+    // pass reuse these offsets without emitting again.
+    for (size_t order = 0; order < classOrder.size(); ++order) {
+        const DexClass& cls = classes[classOrder[order]];
+        annotationSetOff(effectiveClassAnnotations(cls));
+        for (const DexField& field : cls.fields)
+            annotationSetOff(field.annotations);
+        for (const DexMethod& method : cls.methods) {
+            annotationSetOff(method.annotations);
+            for (const auto& paramAnns :
+                 method.parameterAnnotations)
+                annotationSetOff(paramAnns);
+        }
+    }
+    for (size_t order = 0; order < classOrder.size(); ++order) {
+        const DexClass& cls = classes[classOrder[order]];
+        for (const DexMethod& method : cls.methods)
+            if (!method.parameterAnnotations.empty())
+                annotationRefListOff(method.parameterAnnotations);
+    }
 
     // Annotation directories.
     for (size_t order = 0; order < classOrder.size(); ++order) {
@@ -615,16 +642,16 @@ DexFile emitDexFile(const std::vector<DexClass>& classes,
         }
     }
 
-    // Debug info + code items.
+    // Debug info items (contiguous section; see annotation
+    // note above), then code items in their own section.
     for (size_t order = 0; order < classOrder.size(); ++order) {
         const DexClass& cls = classes[classOrder[order]];
         for (const DexMethod& method : cls.methods) {
             if (method.accessFlags & (kAccNative | kAccAbstract)) continue;
-            uint32_t debugOff = 0;
             if (!method.debugPositions.empty()) {
                 if (map.entries.count(0x2003) == 0) map.note(0x2003, w.pos(), 0);
                 map.entries[0x2003].first += 1;
-                debugOff = w.pos();
+                pieces[order].debugOffsets[&method] = w.pos();
                 detail::MethodDescriptor md = detail::parseMethodDescriptor(
                     method.descriptor, "method");
                 w.uleb(method.debugPositions.front().second);
@@ -648,7 +675,16 @@ DexFile emitDexFile(const std::vector<DexClass>& classes,
                 }
                 w.u8(0x00);  // DBG_END_SEQUENCE
             }
-
+        }
+    }
+    for (size_t order = 0; order < classOrder.size(); ++order) {
+        const DexClass& cls = classes[classOrder[order]];
+        for (const DexMethod& method : cls.methods) {
+            if (method.accessFlags & (kAccNative | kAccAbstract)) continue;
+            uint32_t debugOff = 0;
+            auto debugIt = pieces[order].debugOffsets.find(&method);
+            if (debugIt != pieces[order].debugOffsets.end())
+                debugOff = debugIt->second;
             std::vector<uint16_t> code = method.code;
             for (const DexRefFixup& fixup : method.fixups) {
                 uint32_t idx = 0;

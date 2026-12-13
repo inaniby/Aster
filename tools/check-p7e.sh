@@ -1,6 +1,6 @@
 #!/bin/sh
 # P7e check: @嵌入式代码 true semantics + event true dispatch.
-#   1. 77-file program: placeholder ceiling 145 (P7e 148, P7d 574; P7f member tFields fix),
+#   1. 77-file program: placeholder ceiling 13 (P7g; 145 at P7f) (P7e 148, P7d 574; P7f member tFields fix),
 #      embedded-inline=37 (paired 24 + caller 3 + variable 7 +
 #      type-splice expression 3; forms expression=39
 #      paired-block=24 caller-context=3 variable-reference=7),
@@ -62,7 +62,7 @@ if [ ! -x "$ASTER" ]; then
         src/parser/t_frontend/t_parser.cpp \
         src/parser/t_frontend/t_frontend.cpp \
         src/backend-dex/dex_emit.cpp src/backend-dex/multidex.cpp \
-        src/backend-dex/carrier.cpp src/backend-dex/peer.cpp src/backend-dex/tj_lower.cpp \
+        src/backend-dex/carrier.cpp src/backend-dex/peer.cpp src/backend-dex/tj_lower.cpp src/parser/java_frontend/java_frontend.cpp src/backend-dex/java_compile.cpp \
         src/binding/zip_reader.cpp \
         src/binding/class_file.cpp src/binding/archive.cpp \
         src/binding/binding_table.cpp src/binding/d8_convert.cpp \
@@ -105,27 +105,24 @@ assert m, "embedded counts missing"
  lambda_classes, synthetic, synthetic_total, inline,
  form_expr, form_paired, form_caller, form_var) = \
     map(int, m.groups())
-assert placeholder <= 145, placeholder
-assert (total, block_total) == (1997, 819), (total, block_total)
-assert degraded >= 1910, degraded
-assert block_degraded >= 772, block_degraded
-assert degraded_ext >= 2994, degraded_ext
-assert member_injected >= 647 and member_total == 700
-assert synthetic_total == 359, synthetic_total
-assert synthetic >= 331, synthetic
+assert placeholder <= 13, placeholder
+assert (total, block_total) == (1885, 814), (total, block_total)
+assert degraded >= 1875, degraded
+assert block_degraded >= 807, block_degraded
+assert degraded_ext >= 3126, degraded_ext
+assert member_injected >= 689 and member_total == 700
+assert synthetic_total == 242, synthetic_total
+assert synthetic >= 233, synthetic
 assert inline == 37, inline
 assert (form_expr, form_paired, form_caller, form_var) == \
     (39, 24, 3, 7), (form_expr, form_paired, form_caller, form_var)
 for line, ceilings in (
     ("code-leaf-categories", {
-        "conversion": 1, "signature": 42, "unresolved-field": 7,
-        "unresolved-method": 27, "unresolved-name": 4,
-        "unresolved-type": 5, "unsupported-shape": 1}),
+        "signature": 5, "unresolved-method": 2,
+        "unresolved-name": 3}),
     ("code-block-categories", {
-        "conversion": 1, "hash-ref": 2, "signature": 1,
-        "unresolved-field": 1, "unresolved-method": 7,
-        "unresolved-name": 6, "unresolved-type": 26,
-        "write-back-multi": 3}),
+        "t-field": 1, "unresolved-method": 1,
+        "unresolved-name": 2, "write-back-multi": 3}),
 ):
     cm = re.search(r"^" + line + r" (.*)$", text, re.M)
     assert cm, line + " missing"

@@ -79,6 +79,7 @@ std::string sha256Hex(const std::vector<uint8_t>& v);
 #include "backend-dex/carrier.h"  // P4: carrier DEX classes
 #include "backend-dex/peer.h"  // P7a: generated DEX peer classes
 #include "backend-dex/tj_lower.h"  // P7b: single-line code leaf degradation
+#include "backend-dex/java_compile.h"  // P7g: Java source -> DEX (extra_java)
 #include "backend-dex/dex_emit.h"  // P4: DEX emission + multidex
 #include "binding/binding.h"  // P4: binding table / dependencies
 #include "binding/d8_convert.h"  // P4: D8 subset conversion
@@ -10381,6 +10382,15 @@ struct P7DegradeSummary {
     int prefixSuffixConsumed = 0;
     int prefixSuffixTotal = 0;
     std::vector<std::string> prefixSuffixUnresolved;
+    // P7g extra_java compilation against the same table.
+    int extraJavaFiles = 0;
+    int extraJavaFilesOk = 0;
+    int extraJavaClasses = 0;
+    int extraJavaMembers = 0;
+    int extraJavaMembersTotal = 0;
+    int extraJavaFailures = 0;
+    int extraJavaConflicts = 0;
+    std::vector<std::string> extraJavaFailureLines;
 };
 static P7DegradeSummary p7DegradeSummary(
         const aster::TProgram& program,
@@ -10478,6 +10488,16 @@ static int runLowerT(int argc,char**argv){
             for(const auto& kv:degrade.nestAccess)
                 std::cout<<" "<<kv.first<<"="<<kv.second;
             std::cout<<"\n";
+            std::cout<<"extra-java files="<<degrade.extraJavaFilesOk
+                     <<"/"<<degrade.extraJavaFiles
+                     <<" classes="<<degrade.extraJavaClasses
+                     <<" members="<<degrade.extraJavaMembers<<"/"
+                     <<degrade.extraJavaMembersTotal
+                     <<" failures="<<degrade.extraJavaFailures
+                     <<" conflicts="<<degrade.extraJavaConflicts
+                     <<"\n";
+            for(const auto& line:degrade.extraJavaFailureLines)
+                std::cout<<"extra-java-failure "<<line<<"\n";
         }
         for(const auto& note:result.notes)
             std::cout<<"note "<<note<<"\n";
@@ -10786,6 +10806,60 @@ static bool p7HasAnn(const std::vector<aster::TAnnotation>& anns,
                      const std::string& name) {
     for (const auto& a : anns) if (a.name == name) return true;
     return false;
+}
+// P7g: @外部Java文件 sources of a program, resolved relative to
+// the declaring class's .t file (the library writes
+// ../../extra_java/... from stdlib-t/<group>/). A directory
+// contributes its direct .java children in sorted order; the
+// same file reached through several classes is compiled once.
+// A missing path is an error naming the declaration, never a
+// silently skipped source.
+static std::vector<std::string> p7ExtraJavaFiles(
+        const aster::TProgram& program) {
+    std::vector<std::string> files;
+    std::set<std::string> seen;
+    for (const auto& cls : program.classes) {
+        for (const auto& ann : cls.annotations) {
+            if (ann.name != "外部Java文件") continue;
+            std::string value = p7AnnText(ann);
+            if (value.empty())
+                throw Error("@外部Java文件 on " + cls.name +
+                            " has an empty path");
+            std::filesystem::path path(value);
+            if (path.is_relative() && !cls.sourceFile.empty())
+                path = std::filesystem::path(
+                           dirNameOf(cls.sourceFile)) / path;
+            path = path.lexically_normal();
+            std::error_code ec;
+            std::vector<std::filesystem::path> sources;
+            if (std::filesystem::is_directory(path, ec)) {
+                for (const auto& entry :
+                     std::filesystem::directory_iterator(path, ec))
+                    if (entry.path().extension() == ".java")
+                        sources.push_back(entry.path());
+                std::sort(sources.begin(), sources.end());
+                if (sources.empty())
+                    throw Error("@外部Java文件 directory " +
+                                path.string() + " (from " + cls.name +
+                                ") contains no .java files");
+            } else if (std::filesystem::is_regular_file(path, ec)) {
+                sources.push_back(path);
+            } else {
+                throw Error("@外部Java文件 not found: " +
+                            path.string() + " (from " + cls.name +
+                            ", declared " + value + ")");
+            }
+            for (const auto& source : sources) {
+                std::string key =
+                    std::filesystem::absolute(source, ec)
+                        .lexically_normal()
+                        .string();
+                if (seen.insert(key).second)
+                    files.push_back(source.string());
+            }
+        }
+    }
+    return files;
 }
 // Java simple/dotted name -> binary name, Java resolution order:
 // fully-qualified > single-type import > java.lang > wildcard
@@ -11260,6 +11334,17 @@ static P7DegradeResult p7DegradeLeaves(
                 p7PeerBinary(packageBinary, cls.name, byName);
         }
     }
+    // Generic parameter erasure (P7g): a .t generic class's
+    // parameter （模板类型1 and friends) erases to Object in DEX
+    // descriptors, the same rule Java applies to an unbounded
+    // parameter. Without this every leaf whose signature or body
+    // mentions the parameter counted signature/unresolved-type
+    // even though the erased form is well-defined. A real class
+    // of the same name wins (already in the map).
+    for (const auto& cls : program.classes)
+        for (const auto& param : cls.genericParams)
+            if (!out.tClassBinary.count(param.name))
+                out.tClassBinary[param.name] = "java/lang/Object";
     // Nested type simple names per owner (P7d): a nested type
     // declared in class-level @code is visible unqualified in the
     // owner and inherited by subclasses (binary stays with the
@@ -11347,7 +11432,8 @@ static P7DegradeResult p7DegradeLeaves(
                               const std::string& name,
                               const std::string& desc, bool isStatic,
                               bool isField,
-                              uint32_t access = 0x0001) {
+                              uint32_t access = 0x0001,
+                              const std::string& genericElem = "") {
             if (name.empty() || desc.empty()) return;
             for (const auto& m : target.members)
                 if (m.name == name && m.descriptor == desc &&
@@ -11359,20 +11445,39 @@ static P7DegradeResult p7DegradeLeaves(
             member.isStatic = isStatic;
             member.isField = isField;
             member.accessFlags = access;
+            member.genericElem = genericElem;
             target.members.push_back(member);
         };
         auto addMember = [&](const std::string& name,
                              const std::string& desc, bool isStatic,
                              bool isField, uint32_t access = 0x0001) {
-            // Proxy static members live on the holder peer (the
-            // Java target class cannot gain members); instance
-            // members stay on the target model for resolution.
-            if (isProxy && isStatic)
+            // Proxy members live on the holder peer (the Java
+            // target class cannot gain members): static members
+            // as-is, instance methods/accessors as static holder
+            // methods with the receiver as first parameter --
+            // exactly the DEX shape leaf bodies are emitted in
+            // (finish(): ownerIsProxy prefixes the receiver).
+            // #画位图(#this, ...) and #mem<类.方法>(#this) are
+            // this form written out at the call site.
+            if (isProxy && !isField) {
+                std::string holderDesc = desc;
+                if (!isStatic && !desc.empty() && desc[0] == '(') {
+                    std::string receiver;
+                    auto rit = out.receiverDesc.find(cls.name);
+                    receiver = rit != out.receiverDesc.end()
+                                   ? rit->second
+                                   : "L" + binary + ";";
+                    holderDesc = "(" + receiver + desc.substr(1);
+                }
+                addMemberTo(holderModel, name, holderDesc, true,
+                            isField, access | 0x0008);
+            } else if (isProxy && isStatic) {
                 addMemberTo(holderModel, name, desc, isStatic,
                             isField, access);
-            else
+            } else {
                 addMemberTo(model, name, desc, isStatic, isField,
                             access);
+            }
         };
         // Generated peer <init>()V plus @code constructors below.
         {
@@ -11676,12 +11781,37 @@ static P7DegradeResult p7DegradeLeaves(
                             jm.type, imports, table, out.tClassBinary,
                             err, nestedTypes);
                         if (desc.empty()) continue;
+                        std::string genericElem;
+                        if (!jm.type.genericArgs.empty()) {
+                            size_t pick = 0;
+                            if (jm.type.genericArgs.size() >= 2 &&
+                                jm.type.name.find("Map") !=
+                                    std::string::npos)
+                                pick = 1;
+                            std::string gerr;
+                            genericElem =
+                                aster::dex::javaTypeDescriptor(
+                                    jm.type.genericArgs[pick],
+                                    imports, table,
+                                    out.tClassBinary, gerr,
+                                    nestedTypes);
+                        }
                         for (const auto& declarator : jm.declarators) {
                             std::string d = desc;
                             for (int i = 0; i < declarator.arrayDims; i++)
                                 d = "[" + d;
-                            addMember(declarator.name, d, isStatic, true,
-                                      access);
+                            // addMember routes proxy fields; the
+                            // generic element rides along through
+                            // a direct model/holder insert.
+                            if (isProxy && isStatic)
+                                addMemberTo(holderModel,
+                                            declarator.name, d,
+                                            isStatic, true, access,
+                                            genericElem);
+                            else
+                                addMemberTo(model, declarator.name,
+                                            d, isStatic, true, access,
+                                            genericElem);
                         }
                     } else if (jm.kind ==
                                    aster::TJMemberKind::Constructor ||
@@ -11895,15 +12025,20 @@ static P7DegradeResult p7DegradeLeaves(
             // Map degraded member methods back to placeholder
             // symbols (code-member records) by name+descriptor.
             for (const auto& decl : injectDecls) {
-                if (decl.kind != aster::TJMemberKind::Method ||
-                    !decl.hasBody)
+                if (decl.kind != aster::TJMemberKind::Method)
                     continue;
                 bool isAbstract = false, isNative = false;
                 for (const auto& mod : decl.modifiers) {
                     if (mod == "abstract") isAbstract = true;
                     if (mod == "native") isNative = true;
                 }
-                if (isAbstract || isNative) continue;
+                // P7g: an abstract @code member is a real peer
+                // declaration; native callers dispatch through
+                // the peer virtually, so its placeholder is
+                // degraded like a bodied member's. (Native
+                // members keep their trap glue path.)
+                if (isNative) continue;
+                if (!decl.hasBody && !isAbstract) continue;
                 std::string err;
                 std::string rd = decl.hasType
                     ? aster::dex::javaTypeDescriptor(
@@ -11927,7 +12062,9 @@ static P7DegradeResult p7DegradeLeaves(
                 for (const auto& method : result.methods)
                     if (method.name == decl.name &&
                         method.descriptor == desc &&
-                        !method.code.empty() &&
+                        (!method.code.empty() ||
+                         (isAbstract &&
+                          (method.accessFlags & 0x0400))) &&
                         !(method.accessFlags & 0x0100)) {
                         result.degradedMethods.push_back(
                             {decl.name, decl.pos.line, desc});
@@ -12119,6 +12256,9 @@ static P7DegradeResult p7DegradeLeaves(
                 leaf.isBlock = nb == 1;
                 leaf.stmts = stmt->javaStmts;
                 leaf.imports = classImports;
+                for (const auto& imp :
+                     p7ImportsOf(prop.annotations))
+                    leaf.imports.push_back(imp);
                 leaf.raw = stmt->javaRawText;
                 bool ok = true;
                 if (prop.kind == aster::TPropertyKind::Read) {
@@ -12249,6 +12389,9 @@ static P7DegradeResult p7DegradeLeaves(
                             aster::TMemberKind::Property &&
                         member.property.name == record.member) {
                         body = &member.property.body;
+                        for (const auto& imp : p7ImportsOf(
+                                 member.property.annotations))
+                            imports.push_back(imp);
                         if (member.property.kind ==
                                 aster::TPropertyKind::Read &&
                             member.property.hasReturnType)
@@ -12542,6 +12685,44 @@ static P7DegradeSummary p7DegradeSummary(
     } catch (const std::exception&) {
         return summary;  // available=false
     }
+    // P7g: extra_java sources compile against the same table
+    // and register their classes in it, so .t leaves referencing
+    // rn_1.CardView / com.Meng.decoration.* resolve as real
+    // types instead of unresolved-type placeholders. A compile
+    // error is reported in the summary counts, not hidden;
+    // lower-t stays a report (build-t-apk fails closed).
+    try {
+        std::vector<std::string> javaFiles =
+            p7ExtraJavaFiles(program);
+        if (!javaFiles.empty()) {
+            aster::dex::JavaCompileResult java =
+                aster::dex::compileJavaSources(javaFiles, table);
+            summary.extraJavaFiles = java.filesTotal;
+            summary.extraJavaFilesOk = java.filesOk;
+            summary.extraJavaClasses =
+                static_cast<int>(java.classes.size());
+            summary.extraJavaMembers = java.membersInjected;
+            summary.extraJavaMembersTotal = java.membersTotal;
+            summary.extraJavaFailures =
+                static_cast<int>(java.fileFailures.size() +
+                                 java.memberFailures.size());
+            summary.extraJavaConflicts =
+                static_cast<int>(java.conflicts.size());
+            for (const std::string& line : java.fileFailures)
+                summary.extraJavaFailureLines.push_back(line);
+            for (const std::string& line : java.memberFailures)
+                summary.extraJavaFailureLines.push_back(line);
+            for (const std::string& line : java.conflicts)
+                summary.extraJavaFailureLines.push_back(
+                    "conflict app-priority " + line);
+            if (std::getenv("ASTER_P7_DEBUG"))
+                for (const std::string& line : java.fileReports)
+                    std::cerr << "p7 extra-java " << line << "\n";
+        }
+    } catch (const std::exception& e) {
+        summary.extraJavaFailures++;
+        summary.extraJavaFailureLines.push_back(e.what());
+    }
     P7DegradeResult degraded = p7DegradeLeaves(
         program, table, program.packageName, &result);
     summary.available = true;
@@ -12642,10 +12823,16 @@ static P7DegradeSummary p7DegradeSummary(
             memberKeys.insert(
                 {kv.first, degradedMethod.name,
                  degradedMethod.line});
+    std::set<std::string> degradedNames;
     for (const auto& record : result.codeLeaves) {
+        // code-expr records degrade through synthetic leaves
+        // (syntheticDegradedSymbols); excluding them here left
+        // 21 already-replaced placeholders counted as remaining
+        // (P7g placeholder accounting fix, measured 44 -> 23).
         if (record.kind != "single-line" &&
             record.kind != "single-code" &&
             record.kind != "code-block" &&
+            record.kind != "code-expr" &&
             record.kind != "code-member")
             continue;
         std::string owner = record.owner;
@@ -12656,8 +12843,29 @@ static P7DegradeSummary p7DegradeSummary(
                  ? memberKeys.count({owner, record.member,
                                      record.line}) > 0
                  : keys.count({owner, record.member,
-                               record.line}) > 0))
+                               record.line}) > 0)) {
             summary.degradedSymbols++;
+            degradedNames.insert(record.symbol);
+        } else if (std::getenv("ASTER_P7_DEBUG"))
+            std::cerr << "p7 placeholder " << owner << "."
+                      << record.member << ":" << record.line
+                      << " [" << record.kind << "] "
+                      << record.symbol << "\n";
+    }
+    if (std::getenv("ASTER_P7_DEBUG")) {
+        int remaining = 0;
+        for (const auto& fn : result.functions) {
+            if (!fn.external ||
+                tExternalClass(fn) != "code-placeholder" ||
+                degradedNames.count(fn.name))
+                continue;
+            remaining++;
+            std::cerr << "p7 placeholder-external " << fn.name
+                      << " (" << fn.sourceName << ")\n";
+        }
+        std::cerr << "p7 placeholder-external-total " << remaining
+                  << " degraded-names " << degradedNames.size()
+                  << "\n";
     }
     return summary;
 }
@@ -14340,11 +14548,13 @@ static std::string p7PeerBootstrap(
                 field.descriptor == "Ljava/lang/String;")
                 needStringDup = true;
     }
-    if (needStringDup)
-        out += "extern fn td_alloc(size: i64) : ptr;\n";
+    // td_alloc is always referenced by p7_note_exc's message
+    // capture (P7g), not only by string duplication.
+    out += "extern fn td_alloc(size: i64) : ptr;\n";
     // P7e lowering-defined primitives the bootstrap references:
     // pending-exception slot + by-name event registry.
     out += "extern fn __aster_cn_t_exc_set(obj: ptr) : void;\n"
+           "extern fn __aster_cn_t_exc_set_message(msg: ptr) : void;\n"
            "extern fn __aster_cn_t_exc_clear() : void;\n"
            "extern fn __aster_cn_t_event_lookup_fn(name: ptr, "
            "target: ptr) : ptr;\n"
@@ -14382,8 +14592,8 @@ static std::string p7PeerBootstrap(
 let g_p7_native: u8[512] = 0;
 let g_p7_ref: u8[512] = 0;
 let g_p7_args: u8[256] = 0;
-let g_p7_exc: u8[256] = 0;
-let g_p7_exc_msg: u8[512] = 0;
+tls let g_p7_exc: u8[256] = 0;
+tls let g_p7_exc_msg: u8[512] = 0;
 let g_p7_fail_buf: u8[1024] = 0;
 fn p7_copy_str(dst: ptr, pos: i32, src: ptr) : i32 {
     let i: i32 = 0;
@@ -14501,6 +14711,20 @@ fn p7_note_exc(env: ptr) : void {
     p7_exc_string(env, exc_cls, exc, "getMessage",
                   g_p7_exc_msg, 400);
     let bad: i32 = p4_check(env);
+    // P7g: publish "class: message" (or the class alone when
+    // getMessage was empty) into the TLS exception slot, so a
+    // 等待 synchronous-call failure carries the message in the
+    // task (错误信息), not only code -15. The copy is td_alloc'd
+    // and owned by the slot until take/clear.
+    let dup: ptr = td_alloc(768);
+    if (dup != z) {
+        let dpos: i32 = p7_copy_str(dup, 0, g_p7_exc);
+        if (load_u8(g_p7_exc_msg) != 0) {
+            dpos = p7_copy_str(dup, dpos, ": ");
+            dpos = p7_copy_str(dup, dpos, g_p7_exc_msg);
+        }
+        __aster_cn_t_exc_set_message(dup);
+    }
 }
 // Log one create-step failure with the captured exception class
 // and message and return null, e.g. "p7 selftest: create <name>
@@ -15652,11 +15876,11 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
 static int runBuildTApk(int argc,char**argv){
     std::string carrier="activity",packageName,label,soName="greeting",output;
     std::string androidJar;int minSdk=26,targetSdk=35,versionCode=1;
-    std::string versionName="1.0";bool debuggable=false,useD8=false;
+    std::string versionName="1.0";bool debuggable=false,useD8=true;
     std::string runtimeDir;bool useRuntime=true;bool placeholder=false;
     std::vector<std::string> files,cliDeps,cliDepsCompileOnly,peerClassNames;
     bool peerAuto=true;
-    auto usage=[&](){std::cerr<<"aster build-t-apk: usage: aster build-t-apk [--carrier activity|native] --package <dotted.package> [--label <label>] [--so-name <name>] [--min-sdk N] [--target-sdk N] [--android-jar <path>] [--dependency <jar|aar|dir>]... [--dependency-compile-only <path>]... [--d8] [--debuggable] [--runtime-dir <dir>] [--no-runtime] [--placeholder-externals] [--peer-class <类名>]... [--no-peer-auto] <file.t>... -o <output.apk>\n";return 2;};
+    auto usage=[&](){std::cerr<<"aster build-t-apk: usage: aster build-t-apk [--carrier activity|native] --package <dotted.package> [--label <label>] [--so-name <name>] [--min-sdk N] [--target-sdk N] [--android-jar <path>] [--dependency <jar|aar|dir>]... [--dependency-compile-only <path>]... [--d8|--no-d8] [--debuggable] [--runtime-dir <dir>] [--no-runtime] [--placeholder-externals] [--peer-class <类名>]... [--no-peer-auto] <file.t>... -o <output.apk>\n";return 2;};
     for(int i=2;i<argc;++i){std::string a=argv[i];
         auto need=[&](std::string& dst)->bool{if(i+1>=argc)return false;dst=argv[++i];return true;};
         if(a=="-h"||a=="--help"){std::cout<<"aster build-t-apk: build a .t (Tiecode) program into a signed APK on the 安卓窗口 (activity) or 安卓原生窗口 (native) carrier.\n";return usage()==2?0:0;}
@@ -15677,6 +15901,7 @@ static int runBuildTApk(int argc,char**argv){
         else if(a=="--peer-class"){std::string v;if(!need(v))return usage();peerClassNames.push_back(v);}
         else if(a=="--no-peer-auto"){peerAuto=false;}
         else if(a=="--d8")useD8=true;
+        else if(a=="--no-d8")useD8=false;
         else if(a=="--debuggable")debuggable=true;
         else if(a=="-o"){if(!need(output))return usage();}
         else if(a.rfind("--",0)==0)return usage();
@@ -15716,62 +15941,16 @@ static int runBuildTApk(int argc,char**argv){
     if(baseDir.empty())baseDir=".";
     aster::binding::Consumption consumption=
         aster::binding::consumeRecords(bindingRecords,baseDir);
-    // P6 batch 3: @外部Java文件 extra_java sources (S4-M-5: the
-    // dex form must be jar/aar; .java sources are not compiled
-    // here). Their declared classes are known import targets only
-    // as explicit placeholders under --placeholder-externals;
-    // without it a missing extra_java class still fails closed.
-    std::set<std::string> extraJavaClasses;
-    for(const auto& record:consumption.other){
-        if(record.kind!="binding:外部Java文件")continue;
-        std::filesystem::path p(record.value);
-        if(p.is_relative())p=std::filesystem::path(baseDir)/p;
-        p=p.lexically_normal();
-        std::vector<std::filesystem::path> sources;
-        std::error_code ec;
-        if(std::filesystem::is_directory(p,ec)){
-            for(const auto& entry:std::filesystem::directory_iterator(p,ec))
-                if(entry.path().extension()==".java")
-                    sources.push_back(entry.path());
-        }else if(std::filesystem::is_regular_file(p,ec)){
-            sources.push_back(p);
-        }else{
-            throw Error("build-t-apk: @外部Java文件 not found: "+
-                        p.string()+" (from "+record.value+")");
-        }
-        for(const auto& source:sources){
-            std::ifstream in(source);
-            std::string packageName,line;
-            while(std::getline(in,line)){
-                size_t b=line.find_first_not_of(" \t\r");
-                if(b==std::string::npos)continue;
-                if(line.compare(b,8,"package ")==0){
-                    size_t semi=line.find(';',b);
-                    packageName=line.substr(b+8,semi-(b+8));
-                    size_t pb=packageName.find_first_not_of(" \t");
-                    size_t pe=packageName.find_last_not_of(" \t\r");
-                    packageName=packageName.substr(pb,pe-pb+1);
-                    break;
-                }
-            }
-            std::string className=source.stem().string();
-            extraJavaClasses.insert(packageName.empty()
-                                        ?className
-                                        :packageName+"."+className);
-        }
-    }
-    auto extraJavaPlaceholder=[&](const std::string& dotted)->bool{
-        if(!extraJavaClasses.count(dotted))return false;
-        if(!placeholder)
-            throw Error("build-t-apk: @导入Java "+dotted+
-                        " is an extra_java source class; jar/aar form "
-                        "required for dex (S4-M-5), or "
-                        "--placeholder-externals to register it as a "
-                        "placeholder");
-        std::cerr<<"aster build-t-apk: placeholder trap extra-java "
-                 <<dotted<<" (@外部Java文件 source, not in dex)\n";
-        return true;
-    };
+    // P7g: @外部Java文件 extra_java sources compile to DEX with
+    // the Java frontend (user decision: expand the compiler, no
+    // prebuilt jar). Files are collected here and compiled once
+    // the binding table holds dependencies + android.jar, below;
+    // their classes then resolve as real types for @导入Java /
+    // @指代类 validation and .t leaf degradation, and their DEX
+    // classes enter the package. A source class shadowing a
+    // dependency class wins (app优先) with the exclusion logged
+    // by name; a platform collision is an error.
+    std::vector<std::string> extraJavaFiles=p7ExtraJavaFiles(merged);
     std::vector<aster::binding::Dependency> dependencies=consumption.dependencies;
     for(const auto& d:cliDeps)dependencies.push_back({d,"",true,{}});
     for(const auto& d:cliDepsCompileOnly)dependencies.push_back({d,"",false,{}});
@@ -15791,6 +15970,33 @@ static int runBuildTApk(int argc,char**argv){
         std::cerr<<"aster build-t-apk: android.jar "<<jarPath<<" ("
                  <<platform.classes.size()<<" platform classes, compile-only)\n";
         table.addArchive(std::move(platform));
+    }
+    aster::dex::JavaCompileResult extraJava;
+    if(!extraJavaFiles.empty()){
+        extraJava=aster::dex::compileJavaSources(extraJavaFiles,table);
+        for(const auto& line:extraJava.fileReports)
+            std::cerr<<"aster build-t-apk: extra-java "<<line<<"\n";
+        for(const auto& conflict:extraJava.conflicts)
+            std::cerr<<"aster build-t-apk: extra-java conflict "
+                        "app-priority: "<<conflict
+                     <<" (archive copy excluded from dex)\n";
+        for(const auto& failure:extraJava.memberFailures)
+            std::cerr<<"aster build-t-apk: extra-java member "
+                        "failure "<<failure<<"\n";
+        std::cerr<<"aster build-t-apk: extra-java compiled "
+                 <<extraJava.filesOk<<"/"<<extraJava.filesTotal
+                 <<" files, "<<extraJava.classes.size()
+                 <<" classes, members "<<extraJava.membersInjected
+                 <<"/"<<extraJava.membersTotal<<", failures "
+                 <<(extraJava.fileFailures.size()+
+                    extraJava.memberFailures.size())<<"\n";
+        if(!extraJava.fileFailures.empty()){
+            std::string message="build-t-apk: extra_java "
+                                "compilation failed:";
+            for(const auto& failure:extraJava.fileFailures)
+                message+="\n  "+failure;
+            throw Error(message);
+        }
     }
     // Inner classes are written with dots in .t (@指代类(
     // "android.content.pm.ActivityInfo.WindowLayout")) but stored
@@ -15857,26 +16063,18 @@ static int runBuildTApk(int argc,char**argv){
                    cls.binaryName.rfind(innerPrefix,0)==0){
                     found=true;break;
                 }
-            if(!found){
-                std::string dottedPrefix=imp.substr(0,imp.size()-1);
-                for(const auto& cls:extraJavaClasses)
-                    if(cls.rfind(dottedPrefix,0)==0){
-                        extraJavaPlaceholder(cls);
-                        found=true;
-                        break;
-                    }
-            }
             if(!found)
                 throw Error("build-t-apk: @导入Java "+imp+" package not found in android.jar/dependencies");
             continue;
         }
-        if(!findBinaryClass(imp)&&!extraJavaPlaceholder(imp)){
+        if(!findBinaryClass(imp)){
             // P6 fifth segment: an import whose class is in no
             // jar/aar (tdr.util.TDRSender from 结绳_调试工具,
             // the Tiecode debug sender) registers as a
             // placeholder trap under the explicit
-            // --placeholder-externals switch, like extra_java;
-            // without the switch it stays fail-closed.
+            // --placeholder-externals switch; without the switch
+            // it stays fail-closed. (extra_java classes compile
+            // for real since P7g and resolve above.)
             if(!placeholder)
                 throw Error("build-t-apk: @导入Java "+imp+" not found in android.jar/dependencies");
             std::cerr<<"aster build-t-apk: placeholder trap java-import "
@@ -16005,17 +16203,35 @@ static int runBuildTApk(int argc,char**argv){
         for(const auto& extra:peer.extraClasses)
             dexClasses.push_back(extra);
     }
+    for(const auto& cls:extraJava.classes)dexClasses.push_back(cls);
     std::string carrierBinary=packageName;
     for(auto& c:carrierBinary)if(c=='.')c='/';
     carrierBinary+="/TieDirectActivity";
     if(useD8){
+        // P7g: packaged dependencies convert into the dex by
+        // default (--no-d8 opts out; .仅编译 archives stay out
+        // because convertArchivesToDex only converts packaged
+        // classes). App-priority: dependency copies of
+        // extra_java / peer / carrier classes stay out, each
+        // exclusion logged by name below; the 8 invokedynamic
+        // classes are excluded by name inside the converter.
+        aster::binding::D8Options d8Options;
+        d8Options.excludedClasses=extraJava.definedBinaries;
+        for(const auto& cls:dexClasses)
+            d8Options.excludedClasses.push_back(cls.binaryName);
         aster::binding::D8Result converted=
-            aster::binding::convertArchivesToDex(archives);
+            aster::binding::convertArchivesToDex(archives,d8Options);
         std::cerr<<"aster build-t-apk: D8 subset converted "
                  <<converted.stats.convertedClasses<<" classes / "
                  <<converted.stats.convertedMethods<<" methods, excluded "
                  <<converted.stats.excludedClasses<<" classes\n";
+        for(const auto& name:converted.excludedClassNames)
+            std::cerr<<"aster build-t-apk: D8 excluded "<<name
+                     <<"\n";
         for(auto& cls:converted.classes)dexClasses.push_back(std::move(cls));
+    } else {
+        std::cerr<<"aster build-t-apk: --no-d8: packaged "
+                    "dependencies NOT converted into dex\n";
     }
     // P7e Runnable carrier for paired submit blocks: fields carry
     // the native function/self/capture-pack/target pointers as
@@ -16116,6 +16332,8 @@ static int runBuildTApk(int argc,char**argv){
             for (const auto& accessor : memberIt->second.accessors)
                 wantedAccessors.push_back(accessor);
         }
+        for (const auto& accessor : extraJava.accessors)
+            wantedAccessors.push_back(accessor);
         for (const auto& accessor : wantedAccessors) {
             auto key = std::make_tuple(accessor.owner,
                                        accessor.method.name,
@@ -16243,7 +16461,8 @@ static int runBuildTApk(int argc,char**argv){
         }
         if(fn.external&&useRuntime&&(fn.name.rfind("td_",0)==0||
            fn.name=="memset"||fn.name=="memcpy"||
-           fn.name=="memmove"||fn.name=="memcmp")){
+           fn.name=="memmove"||fn.name=="memcmp"||
+           fn.name=="free"||fn.name=="malloc")){
             // P7f: R6 task-model externals (td_task_*, td_alloc,
             // td_rt_await_suspend, ...) are defined by the .ast
             // runtime TU spliced below, and the await wrapper's
@@ -17047,6 +17266,107 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
 }
 
 
+// P7g Java source -> DEX command: compile .java files against
+// android.jar + dependencies with the Java frontend and emit a
+// .dex (multidex writes classes.dex, classes2.dex, ... beside
+// the -o path). Per-file and per-member accounting is printed;
+// any file failure or member failure exits non-zero after
+// printing every failure by name (never a silent trap).
+static int runBuildJavaDex(int argc,char**argv){
+    std::string output,androidJar;int minSdk=26;
+    std::vector<std::string> files,deps;
+    auto usage=[&](){std::cerr<<"aster build-java-dex: usage: aster build-java-dex [--android-jar <path>] [--min-sdk N] [--dependency <jar|aar>]... <file.java>... -o <out.dex>\n";return 2;};
+    for(int i=2;i<argc;++i){std::string a=argv[i];
+        auto need=[&](std::string& dst)->bool{if(i+1>=argc)return false;dst=argv[++i];return true;};
+        if(a=="-h"||a=="--help"){std::cout<<"aster build-java-dex: compile Java sources to DEX (extra_java frontend, P7g).\n";return usage()==2?0:0;}
+        else if(a=="--android-jar"){if(!need(androidJar))return usage();}
+        else if(a=="--min-sdk"){std::string v;if(!need(v))return usage();minSdk=std::stoi(v);}
+        else if(a=="--dependency"){std::string v;if(!need(v))return usage();deps.push_back(v);}
+        else if(a=="-o"){if(!need(output))return usage();}
+        else if(a.rfind("--",0)==0)return usage();
+        else files.push_back(a);}
+    if(files.empty()||output.empty())return usage();
+    aster::binding::BindingTable table;
+    for(const auto& dep:deps){
+        aster::binding::Archive archive=
+            aster::binding::readArchive(dep,true);
+        table.addArchive(archive);
+    }
+    const std::string jarPath=
+        aster::binding::findAndroidJar(androidJar,minSdk);
+    {
+        aster::binding::Archive platform=
+            aster::binding::readArchive(jarPath,false);
+        std::cerr<<"aster build-java-dex: android.jar "<<jarPath
+                 <<" ("<<platform.classes.size()
+                 <<" platform classes, compile-only)\n";
+        table.addArchive(std::move(platform));
+    }
+    aster::dex::JavaCompileResult result=
+        aster::dex::compileJavaSources(files,table);
+    for(const auto& line:result.fileReports)
+        std::cout<<"extra-java "<<line<<"\n";
+    for(const auto& conflict:result.conflicts)
+        std::cout<<"extra-java conflict app-priority: "<<conflict
+                 <<" (archive copy excluded from dex)\n";
+    for(const auto& failure:result.memberFailures)
+        std::cout<<"extra-java member failure "<<failure<<"\n";
+    for(const auto& failure:result.fileFailures)
+        std::cout<<"extra-java file failure "<<failure<<"\n";
+    std::cout<<"extra-java compiled "<<result.filesOk<<"/"
+             <<result.filesTotal<<" files, "<<result.classes.size()
+             <<" classes, members "<<result.membersInjected<<"/"
+             <<result.membersTotal<<", anon="<<result.anonClasses
+             <<" lambda="<<result.lambdaClasses<<"\n";
+    if(!result.fileFailures.empty())return 1;
+    // Inject synthetic nest accessors into their owner classes.
+    std::set<std::tuple<std::string,std::string,std::string>> seen;
+    for(const auto& accessor:result.accessors){
+        auto key=std::make_tuple(accessor.owner,accessor.method.name,
+                                 accessor.method.descriptor);
+        if(!seen.insert(key).second)continue;
+        aster::dex::DexClass* owner=nullptr;
+        for(auto& cls:result.classes)
+            if(cls.binaryName==accessor.owner)owner=&cls;
+        if(!owner)
+            throw Error("build-java-dex: nest accessor "+
+                        accessor.method.name+
+                        accessor.method.descriptor+
+                        " owner class "+accessor.owner+
+                        " is not in the output");
+        bool duplicate=false;
+        for(const auto& method:owner->methods)
+            if(method.name==accessor.method.name&&
+               method.descriptor==accessor.method.descriptor)
+                duplicate=true;
+        if(!duplicate)owner->methods.push_back(accessor.method);
+    }
+    std::vector<aster::dex::DexFile> dexFiles=
+        aster::dex::emitDexFiles(result.classes,{});
+    for(size_t i=0;i<dexFiles.size();++i){
+        std::string path=output;
+        if(i>0){
+            size_t dot=path.rfind(".dex");
+            std::string suffix=std::to_string(i+1);
+            if(dot!=std::string::npos)
+                path=path.substr(0,dot)+suffix+".dex";
+            else
+                path+=suffix;
+        }
+        std::ofstream out(path,std::ios::binary);
+        if(!out)throw Error("build-java-dex: cannot write "+path);
+        out.write(reinterpret_cast<const char*>(
+                      dexFiles[i].bytes.data()),
+                  static_cast<std::streamsize>(
+                      dexFiles[i].bytes.size()));
+        std::cout<<"dex "<<path<<" "<<dexFiles[i].bytes.size()
+                 <<" bytes, "<<dexFiles[i].classNames.size()
+                 <<" classes sha256 "
+                 <<sha256Hex(dexFiles[i].bytes)<<"\n";
+    }
+    return result.memberFailures.empty()?0:1;
+}
+
 // P4 independent verification command: reads the final APK bytes with
 // src/verify (no shared tables with the emitter/packager).
 static int runVerifyTApk(int argc,char**argv){
@@ -17553,6 +17873,10 @@ int main(int argc,char**argv){
         if(cmd=="verify-t-apk"){
             // P4: independent byte-level APK/DEX verification.
             return runVerifyTApk(argc,argv);
+        }
+        if(cmd=="build-java-dex"){
+            // P7g: Java source -> DEX (extra_java frontend).
+            return runBuildJavaDex(argc,argv);
         }
         if(cmd=="diagnose"){
             // Phase 3 (DESIGN.md §6.3): structured diagnostics from the

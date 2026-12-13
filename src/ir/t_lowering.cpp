@@ -1825,11 +1825,12 @@ E mkBoolLit(bool value, const TNodePos& pos) {
     return e;
 }
 void addPrimitiveGlobal(TLoweringContext& ctx, const std::string& name,
-                        Ty ty, uint32_t count = 1) {
+                        Ty ty, uint32_t count = 1, bool tls = false) {
     if (!ctx.globalNames.insert(name).second) return;
     Global global;
     global.name = name;
     global.ty = ty;
+    global.tls = tls;
     global.align = tyAlign(ty);
     global.isBool = ty == Ty::Bool;
     if (count > 1) {
@@ -1877,8 +1878,15 @@ Stmt globalIndexStore(const std::string& name, E index, E value,
 void ensureExcPrimitives(TLoweringContext& ctx, const TNodePos& pos) {
     if (ctx.excPrimitivesDeclared) return;
     ctx.excPrimitivesDeclared = true;
-    addPrimitiveGlobal(ctx, "__aster_cn_t_exc_pending", Ty::I32);
-    addPrimitiveGlobal(ctx, "__aster_cn_t_exc_object", Ty::Ptr);
+    // P7g: the pending-exception slot is thread-local. Await
+    // workers run synchronous calls concurrently; a global slot
+    // let one worker's exception fail another worker's task.
+    addPrimitiveGlobal(ctx, "__aster_cn_t_exc_pending", Ty::I32, 1,
+                       true);
+    addPrimitiveGlobal(ctx, "__aster_cn_t_exc_object", Ty::Ptr, 1,
+                       true);
+    addPrimitiveGlobal(ctx, "__aster_cn_t_exc_message", Ty::Ptr, 1,
+                       true);
     {
         Function fn = makePrimitive("__aster_cn_t_exc_is_pending",
                                     Ty::I32, {}, pos);
@@ -1891,6 +1899,23 @@ void ensureExcPrimitives(TLoweringContext& ctx, const TNodePos& pos) {
                                     Ty::Ptr, {}, pos);
         fn.body.push_back(mkReturnStmt(
             mkVar("__aster_cn_t_exc_object", pos), pos));
+        finishPrimitive(ctx, std::move(fn));
+    }
+    {
+        Function fn = makePrimitive("__aster_cn_t_exc_message_get",
+                                    Ty::Ptr, {}, pos);
+        fn.body.push_back(mkReturnStmt(
+            mkVar("__aster_cn_t_exc_message", pos), pos));
+        finishPrimitive(ctx, std::move(fn));
+    }
+    {
+        Function fn = makePrimitive(
+            "__aster_cn_t_exc_set_message", Ty::Void,
+            {{"__aster_cn_t_msg", Ty::Ptr}}, pos);
+        fn.body.push_back(mkAssignStmt(
+            "__aster_cn_t_exc_message",
+            mkVar("__aster_cn_t_msg", pos), pos));
+        fn.body.push_back(mkStmt(Stmt::Return, pos));
         finishPrimitive(ctx, std::move(fn));
     }
     {
@@ -1923,6 +1948,9 @@ void ensureExcPrimitives(TLoweringContext& ctx, const TNodePos& pos) {
         fn.body.push_back(mkAssignStmt(
             "__aster_cn_t_exc_object",
             mkCast(mkNum(0, pos), Ty::Ptr, pos), pos));
+        fn.body.push_back(mkAssignStmt(
+            "__aster_cn_t_exc_message",
+            mkCast(mkNum(0, pos), Ty::Ptr, pos), pos));
         fn.body.push_back(mkStmt(Stmt::Return, pos));
         finishPrimitive(ctx, std::move(fn));
     }
@@ -1940,6 +1968,9 @@ void ensureExcPrimitives(TLoweringContext& ctx, const TNodePos& pos) {
         fn.body.push_back(mkAssignStmt(
             "__aster_cn_t_exc_object",
             mkCast(mkNum(0, pos), Ty::Ptr, pos), pos));
+        fn.body.push_back(mkAssignStmt(
+            "__aster_cn_t_exc_message",
+            mkCast(mkNum(0, pos), Ty::Ptr, pos), pos));
         fn.body.push_back(
             mkReturnStmt(mkVar("__aster_cn_t_obj", pos), pos));
         finishPrimitive(ctx, std::move(fn));
@@ -1948,7 +1979,8 @@ void ensureExcPrimitives(TLoweringContext& ctx, const TNodePos& pos) {
         Function fn = makePrimitive(
             "__aster_cn_t_exc_restore", Ty::Void,
             {{"__aster_cn_t_pending", Ty::I32},
-             {"__aster_cn_t_obj", Ty::Ptr}},
+             {"__aster_cn_t_obj", Ty::Ptr},
+             {"__aster_cn_t_msg", Ty::Ptr}},
             pos);
         fn.body.push_back(mkAssignStmt(
             "__aster_cn_t_exc_pending",
@@ -1956,6 +1988,9 @@ void ensureExcPrimitives(TLoweringContext& ctx, const TNodePos& pos) {
         fn.body.push_back(mkAssignStmt(
             "__aster_cn_t_exc_object",
             mkVar("__aster_cn_t_obj", pos), pos));
+        fn.body.push_back(mkAssignStmt(
+            "__aster_cn_t_exc_message",
+            mkVar("__aster_cn_t_msg", pos), pos));
         fn.body.push_back(mkStmt(Stmt::Return, pos));
         finishPrimitive(ctx, std::move(fn));
     }
@@ -5068,7 +5103,7 @@ void embHoistLets(TLoweringContext& ctx, std::vector<Stmt>& segment,
 }
 struct EmbExit {
     EmbFlags flags;
-    std::string savedPending, savedObject;
+    std::string savedPending, savedObject, savedMessage;
 };
 // Deferred exit handling after finally / monitor-exit ran.
 void embAppendExit(TLoweringContext& ctx, std::vector<Stmt>& out,
@@ -5078,7 +5113,8 @@ void embAppendExit(TLoweringContext& ctx, std::vector<Stmt>& out,
         return mkExprStmt(
             mkCallArgs("__aster_cn_t_exc_restore",
                        {mkVar(exit.savedPending, pos),
-                        mkVar(exit.savedObject, pos)},
+                        mkVar(exit.savedObject, pos),
+                        mkVar(exit.savedMessage, pos)},
                        pos),
             pos);
     };
@@ -5152,6 +5188,7 @@ EmbExit embMakeExit(TLoweringContext& ctx, std::vector<Stmt>& out,
     EmbExit exit;
     exit.savedPending = embTemp(ctx, "try_saved_pending");
     exit.savedObject = embTemp(ctx, "try_saved_object");
+    exit.savedMessage = embTemp(ctx, "try_saved_message");
     exit.flags.returned = embTemp(ctx, "try_returned");
     exit.flags.breakFlag = embTemp(ctx, "try_break");
     exit.flags.continueFlag = embTemp(ctx, "try_continue");
@@ -5166,6 +5203,10 @@ EmbExit embMakeExit(TLoweringContext& ctx, std::vector<Stmt>& out,
                             pos));
     out.push_back(mkLetStmt(exit.savedObject, Ty::Ptr,
                             mkCall("__aster_cn_t_exc_object_peek",
+                                   pos),
+                            pos));
+    out.push_back(mkLetStmt(exit.savedMessage, Ty::Ptr,
+                            mkCall("__aster_cn_t_exc_message_get",
                                    pos),
                             pos));
     out.push_back(mkExprStmt(mkCall("__aster_cn_t_exc_clear", pos),
@@ -5235,12 +5276,16 @@ std::vector<Stmt> lowerTrySequence(TLoweringContext& ctx,
     if (finallyIndex >= 0) {
         std::string incomingPending = embTemp(ctx, "try_in_pending");
         std::string incomingObject = embTemp(ctx, "try_in_object");
+        std::string incomingMessage = embTemp(ctx, "try_in_message");
         out.push_back(mkLetStmt(
             incomingPending, Ty::I32,
             mkCall("__aster_cn_t_exc_is_pending", pos), pos));
         out.push_back(mkLetStmt(
             incomingObject, Ty::Ptr,
             mkCall("__aster_cn_t_exc_object_peek", pos), pos));
+        out.push_back(mkLetStmt(
+            incomingMessage, Ty::Ptr,
+            mkCall("__aster_cn_t_exc_message_get", pos), pos));
         out.push_back(mkExprStmt(
             mkCall("__aster_cn_t_exc_clear", pos), pos));
         auto finallyStmts = embTransformList(
@@ -5252,7 +5297,8 @@ std::vector<Stmt> lowerTrySequence(TLoweringContext& ctx,
         body.push_back(mkExprStmt(
             mkCallArgs("__aster_cn_t_exc_restore",
                        {mkVar(incomingPending, pos),
-                        mkVar(incomingObject, pos)},
+                        mkVar(incomingObject, pos),
+                        mkVar(incomingMessage, pos)},
                        pos),
             pos));
         out.push_back(mkIfStmt(
@@ -6764,6 +6810,11 @@ struct AsyncTransform {
                        "td_task_new");
         ensureExternal(ctx, "td_task_new_dedicated", {Ty::Ptr, Ty::Ptr},
                        Ty::Ptr, "td_task_new_dedicated");
+        ensureExternal(ctx, "td_task_new_await", {Ty::Ptr, Ty::Ptr},
+                       Ty::Ptr, "td_task_new_await");
+        ensureExternal(ctx, "td_jni_delete_global_ref_current", {Ty::Ptr},
+                       Ty::Void, "td_jni_delete_global_ref_current");
+        ensureExternal(ctx, "free", {Ty::Ptr}, Ty::Void, "free");
         ensureExternal(ctx, "td_task_finish", {Ty::Ptr}, Ty::Void,
                        "td_task_finish");
         ensureExternal(ctx, "td_task_complete", {Ty::Ptr}, Ty::Void,
@@ -6975,6 +7026,9 @@ struct AsyncTransform {
             fn.body.push_back(mkLetStmt(
                 "__aster_cn_await_exc_object", Ty::Ptr,
                 mkCall("__aster_cn_t_exc_object_peek", pos), pos));
+            fn.body.push_back(mkLetStmt(
+                "__aster_cn_await_exc_message", Ty::Ptr,
+                mkCall("__aster_cn_t_exc_message_get", pos), pos));
             fn.body.push_back(mkExprStmt(
                 mkCall("__aster_cn_t_exc_clear", pos), pos));
             if (hasResult) {
@@ -6992,14 +7046,33 @@ struct AsyncTransform {
                                {mkVar("__aster_cn_await_exc_pending",
                                       pos),
                                 mkVar("__aster_cn_await_exc_object",
+                                      pos),
+                                mkVar("__aster_cn_await_exc_message",
                                       pos)},
                                pos),
                     pos);
             };
             {
                 std::vector<Stmt> failBody;
-                failBody.push_back(mkExprStmt(
+                // P7g: failure carries the exception message
+                // (class: getMessage, captured by the bootstrap
+                // into the TLS slot), not only code -15. The
+                // throwable global ref is deleted, not leaked.
+                failBody.push_back(mkLetStmt(
+                    "__aster_cn_await_fail_msg", Ty::Ptr,
+                    mkCall("__aster_cn_t_exc_message_get", pos),
+                    pos));
+                failBody.push_back(mkLetStmt(
+                    "__aster_cn_await_fail_obj", Ty::Ptr,
                     mkCall("__aster_cn_t_exc_take", pos), pos));
+                {
+                    E del = mkCall("td_jni_delete_global_ref_current",
+                                   pos);
+                    del->args.push_back(mkVar(
+                        "__aster_cn_await_fail_obj", pos));
+                    failBody.push_back(
+                        mkExprStmt(std::move(del), pos));
+                }
                 failBody.push_back(restoreExc());
                 E failCall = mkCall("td_task_fail", pos);
                 failCall->args.push_back(
@@ -7007,10 +7080,45 @@ struct AsyncTransform {
                 E code = mkExpr(Expr::Neg, pos);
                 code->a = mkNum(15, pos);
                 failCall->args.push_back(std::move(code));
-                failCall->args.push_back(
-                    mkCast(mkNum(0, pos), Ty::Ptr, pos));
+                {
+                    // td_task_fail message is a TdString*
+                    // (td_string_from_cstr), as in 失败(码,信息).
+                    // (No pointer ?:: the classic AST rejects it.)
+                    failBody.push_back(mkLetStmt(
+                        "__aster_cn_await_fail_str", Ty::Ptr,
+                        mkCast(mkNum(0, pos), Ty::Ptr, pos), pos));
+                    E fromUtf8 =
+                        mkCall("td_string_from_cstr", pos);
+                    E lenCall = mkCall("td_strlen", pos);
+                    lenCall->args.push_back(mkVar(
+                        "__aster_cn_await_fail_msg", pos));
+                    fromUtf8->args.push_back(mkVar(
+                        "__aster_cn_await_fail_msg", pos));
+                    fromUtf8->args.push_back(std::move(lenCall));
+                    std::vector<Stmt> setStr;
+                    setStr.push_back(mkAssignStmt(
+                        "__aster_cn_await_fail_str",
+                        std::move(fromUtf8), pos));
+                    failBody.push_back(mkIfStmt(
+                        mkBinary(
+                            Expr::Ne,
+                            mkVar("__aster_cn_await_fail_msg",
+                                  pos),
+                            mkCast(mkNum(0, pos), Ty::Ptr, pos),
+                            pos),
+                        std::move(setStr), {}, pos));
+                    failCall->args.push_back(mkVar(
+                        "__aster_cn_await_fail_str", pos));
+                }
                 failBody.push_back(
                     mkExprStmt(std::move(failCall), pos));
+                {
+                    E freeCall = mkCall("free", pos);
+                    freeCall->args.push_back(mkVar(
+                        "__aster_cn_await_fail_msg", pos));
+                    failBody.push_back(
+                        mkExprStmt(std::move(freeCall), pos));
+                }
                 failBody.push_back(mkStmt(Stmt::Return, pos));
                 fn.body.push_back(mkIfStmt(
                     mkBinary(Expr::Ne,
@@ -7037,7 +7145,8 @@ struct AsyncTransform {
         ++ctx.result.awaitSyncCalls;
         // Call-site prelude on the calling thread: pack the
         // captures, allocate the wrapper frame, create the
-        // dedicated task and schedule it on its worker thread
+        // pooled await task and schedule it on an await-pool
+        // worker thread (P7g: fixed 4-worker pool)
         // before the waiter registers (a fast completion is
         // then collected inline by td_rt_await_suspend).
         std::string pack = "__aster_cn_await_pack_" +
@@ -7099,7 +7208,7 @@ struct AsyncTransform {
             storeAt(64, mkCast(std::move(selfValue), Ty::I64, pos)));
         std::string temp =
             "__aster_cn_awaited_" + std::to_string(nextAwaitTemp++);
-        E newCall = mkCall("td_task_new_dedicated", pos);
+        E newCall = mkCall("td_task_new_await", pos);
         newCall->args.push_back(mkVar(frame, pos));
         newCall->args.push_back(
             mkCast(mkVar(symbol, pos), Ty::Ptr, pos));
