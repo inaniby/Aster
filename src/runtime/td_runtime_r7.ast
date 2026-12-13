@@ -338,6 +338,17 @@ fn td_rt_fill_native_tables() : void {
 fn td_rt_register_one(env: ptr, cls: ptr, m: ptr) : i32 {
     let name: ptr = load_ptr(m);
     let sig: ptr = load_ptr(td_rt_at7(m, 8));
+    // Runtime-gc weak pruning: an optional handler whose DEX
+    // class/method is not in the package is pruned and its table
+    // slot filled with null. Never register a null fn_ptr (ART
+    // would bind the native method to address 0); the probe
+    // below would skip it anyway because the method is not
+    // declared, this guard keeps that fail-closed if the class
+    // surface ever changes independently.
+    if (load_ptr(td_rt_at7(m, 16)) == ptr(0)) {
+        td_rt_log_s(0, "register natives: ", name, " pruned (no DEX surface), skipped");
+        return 0;
+    }
     let mid: ptr = td_jni_get_static_method_id(env, cls, name, sig);
     if (mid == ptr(0)) {
         td_jni_describe_exception(env);

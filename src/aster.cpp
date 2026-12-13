@@ -29,6 +29,7 @@
 #include <string>
 #include <vector>
 #include <functional>            // AXML builder uses std::function
+#include <initializer_list>
 #include <cassert>              // Typed IR guard (P3.1 follow-up)
 #include <chrono>               // steady_clock for build --verbose timings
 #include <filesystem>
@@ -17448,6 +17449,62 @@ static int runBuildTApk(int argc,char**argv){
 
     std::string jniPrefix=aster::dex::jniExportName(packageName,"TieDirectActivity","x");
     jniPrefix.pop_back();  // strip the placeholder method name, keep Java_<pkg>_TieDirectActivity_
+    // Runtime-gc weak carrier handlers (2026-12-13): the runtime
+    // registers optional native tables (WebView/TTS/overlay
+    // listeners, debug natives, broadcast receiver) by probing
+    // for their DEX class/method and skipping when absent. When
+    // the class/method is not even defined in this package, the
+    // handler can never be registered or called, so its
+    // address-taken table slot must not root it: name it weak
+    // and gc-sections prunes it, patching the slot to null (the
+    // runtime refuses a null fn_ptr). A defined class -- carrier,
+    // peer, extra_java or dependency -- keeps its handlers
+    // strong, exactly as before. Decided on the defined set,
+    // before DEX pruning, so a defined-but-pruned class still
+    // keeps its handlers (conservative).
+    std::vector<std::string> gcWeak;
+    bool receiverDefined=false;
+    if(useRuntime){
+        std::string packageBinary=packageName;
+        for(auto& c:packageBinary)if(c=='.')c='/';
+        auto classDefined=[&](const std::string& simple){
+            return dexDefinedNames.count(packageBinary+"/"+simple)!=0;
+        };
+        auto methodDefined=[&](const std::string& simple,
+                               const std::string& method){
+            for(const auto& cls:dexClasses){
+                if(cls.binaryName!=packageBinary+"/"+simple)continue;
+                for(const auto& m:cls.methods)
+                    if(m.name==method)return true;
+            }
+            return false;
+        };
+        auto weaken=[&](bool surfaceAbsent,
+                        std::initializer_list<const char*> names){
+            if(!surfaceAbsent)return;
+            for(const char* n:names)gcWeak.push_back(n);
+        };
+        weaken(!methodDefined("TieDirectActivity","nativeOnDebugLog"),
+               {"td_on_debug_log"});
+        weaken(!methodDefined("TieDirectActivity",
+                              "nativeOnDebugDispatchProbe"),
+               {"td_on_debug_dispatch_probe"});
+        weaken(!classDefined("TieDirectWebViewClient"),
+               {"td_on_page_finished","td_on_received_error",
+                "td_on_should_override_url_loading"});
+        weaken(!classDefined("TieDirectWebChromeClient"),
+               {"td_on_progress_changed","td_on_js_alert",
+                "td_on_js_confirm"});
+        weaken(!classDefined("TieDirectTtsInitListener"),
+               {"td_on_tts_init"});
+        weaken(!classDefined("TieDirectTtsProgressListener"),
+               {"td_on_tts_start","td_on_tts_done","td_on_tts_error",
+                "td_on_tts_stop"});
+        weaken(!classDefined("TieDirectOverlayListener"),
+               {"td_on_overlay_touch"});
+        receiverDefined=classDefined("TieDirectReceiver");
+        weaken(!receiverDefined,{"td_on_broadcast"});
+    }
     std::string bootstrap;
     bootstrap+="extern fn __android_log_print(prio: i32, tag: ptr, fmt: ptr) : i32;\n";
     if(!eventSymbol.empty()&&!newSymbol.empty()){
@@ -18063,8 +18120,13 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
               "    td_on_activity_result(env, clazz, handle, request, result, data);\n");
         jniFn("nativeOnTaskEvent","env: ptr, clazz: ptr, handle: i64, kind: i32, task: i64","void",
               "    td_on_task_event(env, clazz, handle, kind, task);\n");
+        // No TieDirectReceiver class in the package: nothing can
+        // instantiate a receiver or call this fallback, so it is
+        // a log stub and td_on_broadcast is weak-pruned (above).
         jniFn("nativeOnBroadcast","env: ptr, clazz: ptr, handle: i64, action: ptr, intent: ptr","void",
-              "    td_on_broadcast(env, clazz, handle, action, intent);\n");
+              receiverDefined
+                  ? "    td_on_broadcast(env, clazz, handle, action, intent);\n"
+                  : "    p4_log(\"p4 broadcast (no receiver class)\");\n");
         jniFn("nativeOnUiResume","env: ptr, clazz: ptr","void",
               "    td_on_ui_resume();\n");
         jniFn("nativeOnFrame","env: ptr, clazz: ptr, frame_time: i64","void",
@@ -18306,7 +18368,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                                         "libc.so","libm.so","libdl.so"},
                               4096,!noGcSections,!noStrip,false,gcKeep,
                               &gcReport,
-                              exportAll?nullptr:&exportNames);
+                              exportAll?nullptr:&exportNames,gcWeak);
             if(!noGcSections&&gcReport.skipped)
                 throw Error("build-t-apk: gc-sections skipped ("+
                             gcReport.skipReason+
@@ -18405,6 +18467,14 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 throw Error("build-t-apk: gc-sections dropped entry "
                             "root(s) from .dynsym: "+missing+
                             "; refusing to package");
+            if(!gcReport.weakPrunedNames.empty()){
+                std::cerr<<"aster build-t-apk: weak-pruned "
+                         <<gcReport.weakPrunedNames.size()
+                         <<" optional carrier handler(s) with no DEX surface:";
+                for(const auto& n:gcReport.weakPrunedNames)
+                    std::cerr<<" "<<n;
+                std::cerr<<"\n";
+            }
             if(!exportAll)
                 std::cerr<<"aster build-t-apk: exports restricted "
                          <<"to "<<exportNames.size()
@@ -18633,6 +18703,7 @@ int main(int argc,char**argv){
     const std::string cmd=canonicalCliCommand(argc>1?argv[1]:"");
     std::string output,soname;std::vector<std::string> needed,sources;bool pic=false,haveOutput=false,haveSoname=false,boundsCheck=false,debugLine=false,compactFrames=false,gcSections=false,stripSymtab=false,verbose=false;
     std::vector<std::string> gcKeep; // v0.23.82-dev: extra GC roots, see --gc-keep.
+    std::vector<std::string> gcWeak; // runtime-gc: weak gc symbols, see --gc-weak.
     std::vector<std::string> exportOnly; // deep-gc: --export-only names (link-so)
     bool haveExportOnly=false;
     // v0.23.54-dev: load-segment page size. 4096 is the default (and the historical
@@ -18703,6 +18774,20 @@ int main(int argc,char**argv){
             else if(a=="--gc-sections")gcSections=true;
             else if(a=="--gc-keep"){if(i+1>=argc)return false;addGcKeep(argv[++i]);}
             else if(a.rfind("--gc-keep=",0)==0)addGcKeep(a.substr(10));
+            else if(a=="--gc-weak"){if(i+1>=argc)return false;
+                const std::string v=argv[++i];size_t at=0;
+                while(at<=v.size()){const size_t comma=v.find(',',at);
+                    const std::string name=v.substr(at,comma==std::string::npos?std::string::npos:comma-at);
+                    if(!name.empty())gcWeak.push_back(name);
+                    if(comma==std::string::npos)break;
+                    at=comma+1;}}
+            else if(a.rfind("--gc-weak=",0)==0){
+                const std::string v=a.substr(10);size_t at=0;
+                while(at<=v.size()){const size_t comma=v.find(',',at);
+                    const std::string name=v.substr(at,comma==std::string::npos?std::string::npos:comma-at);
+                    if(!name.empty())gcWeak.push_back(name);
+                    if(comma==std::string::npos)break;
+                    at=comma+1;}}
             else if(a=="--export-only"){if(i+1>=argc)return false;haveExportOnly=true;
                 const std::string v=argv[++i];size_t at=0;
                 while(at<=v.size()){const size_t comma=v.find(',',at);
@@ -21205,7 +21290,7 @@ int main(int argc,char**argv){
 #endif
         if(cmd=="link-obj"||cmd=="link-pie"){
             if(!parseArgs(2)||sources.empty()||pic||boundsCheck||stripSymtab||!soname.empty()||!needed.empty()||maxParseDepthOpt!=256||maxLoweringDepthOpt!=2048){std::cerr<<kUsage;return 2;}
-            if(cmd=="link-obj")linkObjects(sources,output,0x400000,2,pageSize,gcSections,verbose,gcKeep);else linkObjects(sources,output,0,3,pageSize,gcSections,verbose,gcKeep);
+            if(cmd=="link-obj")linkObjects(sources,output,0x400000,2,pageSize,gcSections,verbose,gcKeep,gcWeak);else linkObjects(sources,output,0,3,pageSize,gcSections,verbose,gcKeep,gcWeak);
             return 0;
         }
         if(cmd=="link-so"){
@@ -21216,7 +21301,7 @@ int main(int argc,char**argv){
             // functions go away.
             if(!parseArgs(2)||sources.empty()||pic||boundsCheck||maxParseDepthOpt!=256||maxLoweringDepthOpt!=2048){std::cerr<<kUsage;return 2;}
             linkSharedObjects(sources,output,soname,needed,pageSize,gcSections,stripSymtab,verbose,gcKeep,nullptr,
-                              haveExportOnly?&exportOnly:nullptr);
+                              haveExportOnly?&exportOnly:nullptr,gcWeak);
             return 0;
         }
         if(cmd!="build-elf"&&cmd!="build-pie"&&cmd!="build-obj"&&cmd!="build-so"){std::cerr<<kUsage;return 2;}
