@@ -408,17 +408,18 @@ so = z.read("lib/arm64-v8a/libtpl.so")
 # Exact crash-shape leaf descriptor must be present.
 assert b"(Landroid/content/Context;Ljava/lang/Object;Z)V" in so, \
     "toast leaf descriptor missing"
-# Conversion helpers must be defined symbols in .dynsym/.symtab
-# string tables (name presence in the .so is the host-visible
-# evidence the conversion call sites were emitted and linked).
-for name in (b"__aster_cn_t_text_to_object",
-             b"__aster_cn_t_object_to_text",
-             b"__aster_cn_t_box_int",
-             b"__aster_cn_t_box_float",
-             b"__aster_cn_t_unbox_int",
-             b"__aster_cn_t_unbox_float"):
+# Conversion helpers must be linked: deep-gc hides internal
+# symbols from .dynsym and strips .symtab, so the helpers' log
+# strings are the host-visible evidence the conversion call
+# sites were emitted and kept (a pruned helper takes its
+# strings with it).
+for name in (b"p7 text-to-object: no JNIEnv",
+             b"p7 object-to-text: unnoted value",
+             b"p7 box-int: no JNIEnv",
+             b"p7 box-float: no JNIEnv",
+             b"p7 unbox-int: no JNIEnv",
+             b"p7 unbox-float: no JNIEnv"):
     assert name in so, name
-assert b"p7 object-to-text: unnoted value" in so
 print("object-slot helpers present in libtpl.so")
 PYEOF3
     pass "object-slot conversion helpers linked ($carrier)"
@@ -551,7 +552,10 @@ else:
     print("old context-receiver crash shape confirmed")
 PYEOF5
 for carrier in activity native; do
-    "$ASTER" build-t-apk --carrier $carrier \
+    # --export-all: the call-site scan below names internal
+    # symbols in .dynsym; deep-gc hides them by default, so this
+    # fixture builds the inspection shape (same code, names kept).
+    "$ASTER" build-t-apk --carrier $carrier --export-all \
         --placeholder-externals \
         --runtime-dir "$REPO/src/runtime" \
         --package com.example.contextfix --label contextfix \
@@ -728,8 +732,8 @@ z = zipfile.ZipFile(sys.argv[1])
 so = z.read("lib/arm64-v8a/libtpl.so")
 assert b"(Landroid/content/Context;Ljava/lang/Object;Z)V" in so, \
     "old toast leaf descriptor missing"
-for name in (b"__aster_cn_t_text_to_object",
-             b"__aster_cn_t_box_int"):
+for name in (b"p7 text-to-object: no JNIEnv",
+             b"p7 box-int: no JNIEnv"):
     assert name not in so, \
         "pre-fix .so unexpectedly has %s" % name
 print("old object-slot crash shape confirmed")

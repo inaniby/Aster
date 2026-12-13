@@ -302,10 +302,10 @@ for path in sys.argv[1:]:
     for needle in (b"TD-P7F PASS score=", b"TD-P7F FAIL score=",
                    b"order=1234 result=42 worker=0 resume=1 "
                    b"fail=-15 net=p7f-ok",
-                   b"td_task_new_await",
-                   b"__aster_cn_t_await_fn",
-                   b"__aster_cn_t_net_worker",
-                   b"__aster_cn_t_net_cb",
+                   # await/net machinery linked: log strings,
+                   # deep-gc hides internal symbol names
+                   b"await pool: worker ",
+                   b"task await self: ignored",
                    b"p4 show: activity captured as global ref",
                    "p7 leaf 等待盒.同步抛错".encode()):
         assert needle in data, (path, needle)

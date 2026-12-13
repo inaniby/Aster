@@ -264,8 +264,10 @@ for path in sys.argv[1:]:
     so = [n for n in z.namelist() if n.endswith(".so")][0]
     data = z.read(so)
     for needle in (b"TD-P7E PASS score=", b"TD-P7E FAIL score=",
-                   b"__aster_cn_t_event_register",
-                   b"__aster_cn_t_submit",
+                   # submit machinery linked: log strings,
+                   # deep-gc hides internal symbol names
+                   b"p7 submit: no JNIEnv",
+                   b"p7 submit: unknown kind",
                    b"p4 show: activity captured as global ref",
                    "p7 leaf 计数盒.抛错".encode()):
         assert needle in data, (path, needle)

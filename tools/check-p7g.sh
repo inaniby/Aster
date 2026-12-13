@@ -425,8 +425,11 @@ for path, want_count in ((sys.argv[3], 295), (sys.argv[4], 295),
     for needle in (b"TD-P7G PASS score=", b"TD-P7G FAIL score=",
                    b"extra=17 dep=42 order=1234 result=42 "
                    b"worker=0 resume=1 fail=-15 msg=",
-                   b"td_task_new_await",
-                   b"__aster_cn_t_await_fn",
+                   # await machinery linked: log strings, since
+                   # deep-gc hides internal symbol names
+                   # (td_task_new_await/__aster_cn_t_await_fn)
+                   b"await pool: worker ",
+                   b"task await self: ignored",
                    b"p4 show: activity captured as global ref"):
         assert needle in data, (path, needle)
     print(path, want_count, "classes definition-ordered, no duplicates")
