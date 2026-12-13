@@ -212,11 +212,12 @@ SRC
 "$ASTER_BIN" build-cn-obj --language en "$TMP/constructor-en.ast" \
     -o "$TMP/constructor-en.o"
 "$ASTER_BIN" build-obj "$ROOT/stdlib/aster_std.ast" -o "$TMP/aster_std.o"
+"$ASTER_BIN" build-cn-obj --language en "$ROOT/stdlib/json.ast" -o "$TMP/json.o"
 
 if [ "$CAN_RUN" -eq 1 ]; then
     for language in zh en; do
         "$ASTER_BIN" link-obj "$TMP/constructor-$language.o" \
-            "$TMP/aster_std.o" -o "$TMP/constructor-$language"
+            "$TMP/aster_std.o" "$TMP/json.o" -o "$TMP/constructor-$language"
         if "$RUNNER" "$TMP/constructor-$language"; then status=0; else status=$?; fi
         [ "$status" -eq 0 ]
     done
@@ -252,7 +253,7 @@ SRC
 SRC
     "$ASTER_BIN" build-cn-obj --module-dir "$TMP/packages" \
         "$TMP/app/import.ast" -o "$TMP/import.o"
-    "$ASTER_BIN" link-obj "$TMP/import.o" "$TMP/aster_std.o" -o "$TMP/import"
+    "$ASTER_BIN" link-obj "$TMP/import.o" "$TMP/aster_std.o" "$TMP/json.o" -o "$TMP/import"
     if "$RUNNER" "$TMP/import"; then status=0; else status=$?; fi
     [ "$status" -eq 0 ]
     cat > "$TMP/app/hidden-import.ast" <<'SRC'

@@ -13,9 +13,10 @@ fi
 
 echo '[1/3] standard-library link keeps the historical whole-object output'
 "$ASTER_BIN" build-obj stdlib/aster_std.ast -o "$TMP/std.o" >/dev/null
+"$ASTER_BIN" build-cn-obj --language en stdlib/json.ast -o "$TMP/json.o" >/dev/null
 "$ASTER_BIN" build-obj examples/stdlib_demo.ast -o "$TMP/demo.o" >/dev/null
-"$ASTER_BIN" link-obj "$TMP/demo.o" "$TMP/std.o" -o "$TMP/full" >/dev/null
-"$ASTER_BIN" link-obj "$TMP/demo.o" "$TMP/std.o" -o "$TMP/gc" --gc-sections >/dev/null
+"$ASTER_BIN" link-obj "$TMP/demo.o" "$TMP/std.o" "$TMP/json.o" -o "$TMP/full" >/dev/null
+"$ASTER_BIN" link-obj "$TMP/demo.o" "$TMP/std.o" "$TMP/json.o" -o "$TMP/gc" --gc-sections >/dev/null
 
 full_size=$(wc -c < "$TMP/full" | tr -d ' ')
 gc_size=$(wc -c < "$TMP/gc" | tr -d ' ')
@@ -41,7 +42,7 @@ cmp "$TMP/full.out" "$TMP/gc.out" || { echo "FAIL: \$TMP/full.out and \$TMP/gc.o
 echo '[3/3] debug links retain complete text for valid DWARF'
 "$ASTER_BIN" build-obj -g stdlib/aster_std.ast -o "$TMP/std-g.o" >/dev/null
 "$ASTER_BIN" build-obj -g examples/stdlib_demo.ast -o "$TMP/demo-g.o" >/dev/null
-"$ASTER_BIN" link-obj "$TMP/demo-g.o" "$TMP/std-g.o" -o "$TMP/gc-g" --gc-sections >/dev/null
+"$ASTER_BIN" link-obj "$TMP/demo-g.o" "$TMP/std-g.o" "$TMP/json.o" -o "$TMP/gc-g" --gc-sections >/dev/null
 readelf -sW "$TMP/gc-g" | grep -E '[[:space:]]sort_i32$' >/dev/null || {
     echo 'FAIL: a debug link pruned text and invalidated its DWARF mapping' >&2
     exit 1

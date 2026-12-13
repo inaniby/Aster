@@ -1,0 +1,949 @@
+// json.ast — JSON (pure Aster), standard library group 4.16.
+//
+// JSON is a pure data format: no platform dependency, no JNI, no callback,
+// no libc. This file implements parsing, canonical serialisation and lookup
+// for JSON values on top of the existing Buf / VecPtr / string groups only.
+//
+// BUILD: this file contains non-ASCII identifiers (struct Json值 and its
+// Chinese field names), so it must be built with the bilingual path, never
+// with plain build-obj (which rejects non-ASCII source):
+//
+//   aster build-cn-obj --language en stdlib/json.ast -o json.o
+//
+// WIRING (not done here; integration round): json.o must be linked next to
+// std.o, and the manifest / aster.proj list must gain the 4.16 entries.
+// This file only declares the stdlib routines it uses as extern fns; it
+// does not include aster_std.ast, so it links against any std.o built from
+// the same spec.
+//
+// MEMORY: every node, member and decoded string lives in the growable arena
+// (alloc) and stays valid for the life of the program. There is no json_free:
+// the arena never hands memory back, exactly like the rest of the library
+// (spec section 1.5). A parsed tree is therefore cheap to keep and must not
+// be freed by the caller.
+//
+// VALUE MODEL (spec 4.16): a Json值 is one node. Its kind field selects
+// which of the other fields is live:
+//
+//   kind 0 null    : no live field
+//   kind 1 bool    : 整数 is 1 (true) or 0 (false)
+//   kind 2 integer : 整数 holds the i64 value
+//   kind 3 frac    : 小数 holds a Q16.16 fixed-point value (see below)
+//   kind 4 text    : 文本 points at the decoded bytes, 长度 is the byte count
+//   kind 5 array   : 子 points at a VecPtr of ptr<Json值>, 数 is the count
+//   kind 6 object  : 子 points at a VecPtr of ptr<JsonMember>, 数 is the count
+//
+// FIXED POINT (spec 4.16): the language has no floating point, so a JSON
+// fraction is stored as Q16.16 in the 小数 field: value = 小数 / 65536.
+// Only fixed-point precision is kept; parsing rounds the fraction to the
+// nearest Q16.16 step, and writing prints 6 decimal digits (rounded), which
+// is enough to round-trip every Q16.16 value exactly. An integer part whose
+// magnitude does not fit Q16.16 scaling is a number-overflow error, even
+// when a negative exponent would in principle bring it back into range
+// (documented limitation, spec 4.16).
+//
+// OBJECT MEMBERS (spec 4.16): members live in a member array in first-seen
+// order, NOT in the existing Map. Two reasons: Map hashes keys, so it
+// cannot preserve member order, and write(parse(x)) would then come out in
+// hash order instead of input order; and Map never copies keys, so a parsed
+// key would need a lifetime the parser cannot promise. The member array
+// keeps order, so serialisation is a stable canonical form.
+//
+// ERROR MODEL (spec 1.4): json_parse returns 0 on success, otherwise a
+// negative sentinel. A syntax error returns -(byte offset + 1), so the
+// caller recovers the offset as -rc - 1; offset 0 reports -1 and offset
+// len (unexpected end of input) reports -(len + 1). Allocation failure
+// returns kJsonErrNoMem (-2147483647), which cannot collide with a syntax
+// offset for any input shorter than 2 GiB.
+
+// aster:language=en
+package 标准库.JSON = standard.json;
+
+
+// --- routines this file reuses from std.o (declared, not defined) --------
+extern fn alloc(n: i32) : ptr;
+extern fn strlen(s: ptr<u8>) : i32;
+extern fn memcmp(a: ptr<u8>, b: ptr<u8>, n: i32) : i32;
+extern fn utf8_encode(cp: i32, buf: ptr<u8>) : i32;
+extern fn utf8_decode(s: ptr<u8>, at: i32) : i32;
+extern fn buf_init(b: ptr<Buf>, cap: i32) : i32;
+extern fn buf_append(b: ptr<Buf>, s: ptr<u8>, n: i32) : i32;
+extern fn buf_putc(b: ptr<Buf>, c: i32) : i32;
+extern fn vecptr_init(v: ptr<VecPtr>, cap: i32) : i32;
+extern fn vecptr_push(v: ptr<VecPtr>, x: ptr) : i32;
+extern fn vecptr_get(v: ptr<VecPtr>, i: i32) : ptr;
+
+// --- containers reused from the standard library (layout must match) ----
+// Buf and VecPtr are the triple from spec 4.9, declared here so this file
+// stays self-contained; the layout is identical to aster_std.ast.
+struct Buf { data: ptr, count: i32, cap: i32 }
+struct VecPtr { data: ptr, count: i32, cap: i32 }
+
+// --- JSON kinds -----------------------------------------------------------
+/** JSON 空值种。
+ * @en JSON null kind.
+ */
+const kJsonNull: i32 = 0;
+/** JSON 逻辑值种。
+ * @en JSON boolean kind.
+ */
+const kJsonBool: i32 = 1;
+/** JSON 整数种。
+ * @en JSON integer kind.
+ */
+const kJsonInt: i32 = 2;
+/** JSON 小数种（Q16.16 定点）。
+ * @en JSON fraction kind (Q16.16 fixed point).
+ */
+const kJsonFrac: i32 = 3;
+/** JSON 文本种。
+ * @en JSON text kind.
+ */
+const kJsonText: i32 = 4;
+/** JSON 数组种。
+ * @en JSON array kind.
+ */
+const kJsonArray: i32 = 5;
+/** JSON 对象种。
+ * @en JSON object kind.
+ */
+const kJsonObject: i32 = 6;
+
+// --- limits ---------------------------------------------------------------
+/** 最大嵌套深度（容器层数）。
+ * @en Maximum nesting depth (container levels).
+ */
+const kJsonMaxDepth: i32 = 64;
+/** 分配失败哨兵。
+ * @en Allocation failure sentinel.
+ */
+const kJsonErrNoMem: i32 = 0 - 2147483647;
+
+/** JSON 值，一个节点；种决定其余字段中哪个有效，见文件头。
+ * @en One JSON value node; the kind field selects which of the other fields is live, see the file header.
+ */
+struct Json值 { 种: i32, 整数: i64, 小数: i64, 文本: ptr, 长度: i32, 子: ptr, 数: i32 }
+
+// One object member: the decoded key bytes (NUL-terminated, keylen is the
+// byte count without the terminator) and the member value node. Internal:
+// callers use json_get, never this struct.
+/** 一个对象成员：解码后键字节与成员值节点；内部结构，调用方用 json_get。
+ * @en One object member: decoded key bytes and the member value node. Internal: callers use json_get, never this struct.
+ */
+struct JsonMember { key: ptr<u8>, keylen: i32, val: ptr }
+
+// Parser cursor. Passed by pointer so parsing is reentrant: no globals.
+/** 解析游标；按指针传递，解析可重入，无全局量。
+ * @en Parser cursor. Passed by pointer so parsing is reentrant: no globals.
+ */
+struct JsonParser { src: ptr<u8>, len: i32, pos: i32, depth: i32 }
+
+// --- small internal helpers -----------------------------------------------
+
+// Zero every field of a node, so a value of any kind is well-defined.
+/** 清零一个节点的全部字段。
+ * @en Zero every field of a node.
+ */
+fn __json_init_node(v: ptr<Json值>) : i32 {
+    v.种 = 0;
+    v.整数 = 0;
+    v.小数 = 0;
+    v.文本 = 0;
+    v.长度 = 0;
+    v.子 = 0;
+    v.数 = 0;
+    return 0;
+}
+
+// Skip JSON whitespace: space, tab, LF, CR.
+/** 跳过 JSON 空白：空格、制表符、换行、回车。
+ * @en Skip JSON whitespace: space, tab, LF, CR.
+ */
+fn __json_skip_ws(p: ptr<JsonParser>) : i32 {
+    while (p.pos < p.len) {
+        let c: i32 = load_u8(p.src + p.pos);
+        if (c == 32 || c == 9 || c == 10 || c == 13) {
+            p.pos = p.pos + 1;
+        } else {
+            return 0;
+        }
+    }
+    return 0;
+}
+
+// Hex digit value, or -1.
+/** 十六进制数字的值，否则返回 -1。
+ * @en Hex digit value, or -1.
+ */
+fn __json_hexval(h: i32) : i32 {
+    if (h >= 48 && h <= 57) { return h - 48; }
+    if (h >= 97 && h <= 102) { return h - 97 + 10; }
+    if (h >= 65 && h <= 70) { return h - 65 + 10; }
+    return 0 - 1;
+}
+
+// Hex digit character for a value 0..15 (lowercase).
+/** 0..15 对应的十六进制字符（小写）。
+ * @en Hex digit character for a value 0..15 (lowercase).
+ */
+fn __json_hexchar(d: i32) : i32 {
+    if (d < 10) { return 48 + d; }
+    return 97 + d - 10;
+}
+
+// Is this byte a JSON digit?
+/** 该字节是否为 JSON 数字。
+ * @en Is this byte a JSON digit?
+ */
+fn __json_is_digit(c: i32) : i32 {
+    if (c >= 48 && c <= 57) { return 1; }
+    return 0;
+}
+
+// Index of the member with this key in a member VecPtr, or -1. Comparison
+// is by exact byte length plus memcmp, so a key containing NUL compares
+// exactly (streq would stop at the first NUL).
+/** 成员数组中该键的下标，否则返回 -1；按键长加 memcmp 精确比较。
+ * @en Index of the member with this key in a member VecPtr, or -1. Comparison is by exact byte length plus memcmp.
+ */
+fn __json_member_index(vp: ptr<VecPtr>, key: ptr<u8>, keylen: i32) : i32 {
+    let i: i32 = 0;
+    while (i < vp.count) {
+        let mem: ptr<JsonMember> = ptr<JsonMember>(vecptr_get(vp, i));
+        if (mem != 0) {
+            if (mem.keylen == keylen) {
+                if (memcmp(mem.key, key, keylen) == 0) { return i; }
+            }
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// --- string parsing -------------------------------------------------------
+
+// Parse a quoted string starting at p.pos (which must be at '"') and append
+// the decoded bytes to sb. Escapes are decoded: \" \\ \/ \b \f \n \r \t and
+// \uXXXX, including surrogate pairs. Returns 0, a syntax sentinel
+// -(offset + 1), or kJsonErrNoMem. Error offsets: a bad escape or a bad
+// surrogate reports the offset of its backslash; a raw control character
+// or an invalid UTF-8 byte reports its own offset; an unterminated string
+// reports offset len.
+/** 解析引号串并把解码后字节追加进缓冲；返回 0、语法哨兵或 kJsonErrNoMem。
+ * @en Parse a quoted string and append the decoded bytes; return 0, a syntax sentinel, or kJsonErrNoMem.
+ */
+fn __json_parse_string(p: ptr<JsonParser>, sb: ptr<Buf>) : i32 {
+    p.pos = p.pos + 1;
+    while (p.pos < p.len) {
+        let c: i32 = load_u8(p.src + p.pos);
+        if (c == 34) {
+            p.pos = p.pos + 1;
+            return 0;
+        }
+        if (c == 92) {
+            let bs: i32 = p.pos;
+            p.pos = p.pos + 1;
+            if (p.pos >= p.len) { return 0 - (p.len + 1); }
+            let e: i32 = load_u8(p.src + p.pos);
+            if (e == 34) {
+                if (buf_putc(sb, 34) < 0) { return kJsonErrNoMem; }
+                p.pos = p.pos + 1;
+            } else if (e == 92) {
+                if (buf_putc(sb, 92) < 0) { return kJsonErrNoMem; }
+                p.pos = p.pos + 1;
+            } else if (e == 47) {
+                if (buf_putc(sb, 47) < 0) { return kJsonErrNoMem; }
+                p.pos = p.pos + 1;
+            } else if (e == 98) {
+                if (buf_putc(sb, 8) < 0) { return kJsonErrNoMem; }
+                p.pos = p.pos + 1;
+            } else if (e == 102) {
+                if (buf_putc(sb, 12) < 0) { return kJsonErrNoMem; }
+                p.pos = p.pos + 1;
+            } else if (e == 110) {
+                if (buf_putc(sb, 10) < 0) { return kJsonErrNoMem; }
+                p.pos = p.pos + 1;
+            } else if (e == 114) {
+                if (buf_putc(sb, 13) < 0) { return kJsonErrNoMem; }
+                p.pos = p.pos + 1;
+            } else if (e == 116) {
+                if (buf_putc(sb, 9) < 0) { return kJsonErrNoMem; }
+                p.pos = p.pos + 1;
+            } else if (e == 117) {
+                p.pos = p.pos + 1;
+                let cp: i32 = 0;
+                let i: i32 = 0;
+                while (i < 4) {
+                    if (p.pos >= p.len) { return 0 - (p.len + 1); }
+                    let hv: i32 = __json_hexval(load_u8(p.src + p.pos));
+                    if (hv < 0) { return 0 - (bs + 1); }
+                    cp = cp * 16 + hv;
+                    p.pos = p.pos + 1;
+                    i = i + 1;
+                }
+                if (cp >= 55296 && cp <= 56319) {
+                    if (p.pos + 1 >= p.len) { return 0 - (bs + 1); }
+                    if (load_u8(p.src + p.pos) != 92) { return 0 - (bs + 1); }
+                    if (load_u8(p.src + p.pos + 1) != 117) { return 0 - (bs + 1); }
+                    p.pos = p.pos + 2;
+                    let lo: i32 = 0;
+                    let j: i32 = 0;
+                    while (j < 4) {
+                        if (p.pos >= p.len) { return 0 - (p.len + 1); }
+                        let hv: i32 = __json_hexval(load_u8(p.src + p.pos));
+                        if (hv < 0) { return 0 - (bs + 1); }
+                        lo = lo * 16 + hv;
+                        p.pos = p.pos + 1;
+                        j = j + 1;
+                    }
+                    if (lo < 56320 || lo > 57343) { return 0 - (bs + 1); }
+                    cp = 65536 + (cp - 55296) * 1024 + (lo - 56320);
+                } else if (cp >= 56320 && cp <= 57343) {
+                    return 0 - (bs + 1);
+                }
+                let enc: u8[4];
+                let n: i32 = utf8_encode(cp, &enc);
+                if (n <= 0) { return 0 - (bs + 1); }
+                if (buf_append(sb, &enc, n) < 0) { return kJsonErrNoMem; }
+            } else {
+                return 0 - (bs + 1);
+            }
+        } else if (c < 32) {
+            return 0 - (p.pos + 1);
+        } else if (c < 128) {
+            if (buf_putc(sb, c) < 0) { return kJsonErrNoMem; }
+            p.pos = p.pos + 1;
+        } else {
+            let need: i32 = 0;
+            if (c >= 192 && c < 224) { need = 2; }
+            else if (c >= 224 && c < 240) { need = 3; }
+            else if (c >= 240 && c < 248) { need = 4; }
+            else { return 0 - (p.pos + 1); }
+            if (p.pos + need > p.len) { return 0 - (p.len + 1); }
+            if (utf8_decode(p.src, p.pos) < 0) { return 0 - (p.pos + 1); }
+            if (buf_append(sb, p.src + p.pos, need) < 0) { return kJsonErrNoMem; }
+            p.pos = p.pos + need;
+        }
+    }
+    return 0 - (p.len + 1);
+}
+
+// --- literals -------------------------------------------------------------
+
+// Expect the exact bytes of word at p.pos and consume them. A mismatch
+// reports the first differing byte; running out of input reports len.
+/** 匹配并消费字面量；失配报首个不同字节。
+ * @en Expect the exact bytes of word and consume them; a mismatch reports the first differing byte.
+ */
+fn __json_expect(p: ptr<JsonParser>, word: ptr<u8>) : i32 {
+    let n: i32 = strlen(word);
+    let i: i32 = 0;
+    while (i < n) {
+        if (p.pos + i >= p.len) { return 0 - (p.len + 1); }
+        if (load_u8(p.src + p.pos + i) != load_u8(word + i)) {
+            return 0 - (p.pos + i + 1);
+        }
+        i = i + 1;
+    }
+    p.pos = p.pos + n;
+    return 0;
+}
+
+// --- number parsing -------------------------------------------------------
+
+// Parse a JSON number starting at p.pos into v. Integers keep the plain i64
+// value; fractions and exponents become kind 3 with a Q16.16 value in 小数.
+// Only the first 9 fraction digits affect the fixed-point value; further
+// digits are consumed and ignored (their contribution is below half a
+// Q16.16 step). The exponent saturates at magnitude 1000 while its digits
+// are still consumed. Number overflow (integer magnitude past i64, or a
+// fraction integer part past Q16.16 range) reports the offset of the
+// number's first character.
+/** 解析 JSON 数字进节点；整数存 i64，小数存 Q16.16 定点。
+ * @en Parse a JSON number into a node; integers keep the i64 value, fractions become Q16.16.
+ */
+fn __json_parse_number(p: ptr<JsonParser>, v: ptr<Json值>) : i32 {
+    let start: i32 = p.pos;
+    let neg: i32 = 0;
+    if (load_u8(p.src + p.pos) == 45) {
+        neg = 1;
+        p.pos = p.pos + 1;
+    }
+    if (p.pos >= p.len) { return 0 - (p.len + 1); }
+    let c: i32 = load_u8(p.src + p.pos);
+    if (__json_is_digit(c) == 0) { return 0 - (p.pos + 1); }
+    let intpart: i64 = 0;
+    let minmag: i32 = 0;
+    if (c == 48) {
+        p.pos = p.pos + 1;
+        if (p.pos < p.len) {
+            if (__json_is_digit(load_u8(p.src + p.pos)) == 1) {
+                return 0 - (p.pos + 1);
+            }
+        }
+    } else {
+        while (p.pos < p.len) {
+            let d: i32 = load_u8(p.src + p.pos);
+            if (__json_is_digit(d) == 0) { break; }
+            let dv: i64 = i64(d - 48);
+            if (intpart > (9223372036854775807 - dv) / 10) {
+                if (neg == 1 && minmag == 0 && intpart == 922337203685477580 && dv == 8) {
+                    intpart = 0 - 9223372036854775807 - 1;
+                    minmag = 1;
+                    p.pos = p.pos + 1;
+                } else {
+                    return 0 - (start + 1);
+                }
+            } else {
+                if (minmag == 1) { return 0 - (start + 1); }
+                intpart = intpart * 10 + dv;
+                p.pos = p.pos + 1;
+            }
+        }
+    }
+    let is_frac: i32 = 0;
+    let frac_q: i64 = 0;
+    if (p.pos < p.len && load_u8(p.src + p.pos) == 46) {
+        is_frac = 1;
+        p.pos = p.pos + 1;
+        if (p.pos >= p.len) { return 0 - (p.pos + 1); }
+        if (__json_is_digit(load_u8(p.src + p.pos)) == 0) {
+            return 0 - (p.pos + 1);
+        }
+        let frac9: i64 = 0;
+        let k: i32 = 0;
+        while (p.pos < p.len) {
+            let d: i32 = load_u8(p.src + p.pos);
+            if (__json_is_digit(d) == 0) { break; }
+            if (k < 9) {
+                frac9 = frac9 * 10 + i64(d - 48);
+                k = k + 1;
+            }
+            p.pos = p.pos + 1;
+        }
+        let pow10: i64 = 1;
+        let i: i32 = 0;
+        while (i < k) {
+            pow10 = pow10 * 10;
+            i = i + 1;
+        }
+        frac_q = (frac9 * 65536 + pow10 / 2) / pow10;
+        if (frac_q >= 65536) {
+            frac_q = 0;
+            intpart = intpart + 1;
+        }
+    }
+    let exp: i32 = 0;
+    if (p.pos < p.len) {
+        let e: i32 = load_u8(p.src + p.pos);
+        if (e == 101 || e == 69) {
+            is_frac = 1;
+            p.pos = p.pos + 1;
+            let expneg: i32 = 0;
+            if (p.pos < p.len) {
+                let s: i32 = load_u8(p.src + p.pos);
+                if (s == 43 || s == 45) {
+                    if (s == 45) { expneg = 1; }
+                    p.pos = p.pos + 1;
+                }
+            }
+            if (p.pos >= p.len) { return 0 - (p.pos + 1); }
+            if (__json_is_digit(load_u8(p.src + p.pos)) == 0) {
+                return 0 - (p.pos + 1);
+            }
+            let eval: i32 = 0;
+            while (p.pos < p.len) {
+                let d: i32 = load_u8(p.src + p.pos);
+                if (__json_is_digit(d) == 0) { break; }
+                if (eval < 1000) {
+                    eval = eval * 10 + (d - 48);
+                    if (eval > 1000) { eval = 1000; }
+                }
+                p.pos = p.pos + 1;
+            }
+            if (expneg == 1) { exp = 0 - eval; } else { exp = eval; }
+        }
+    }
+    if (is_frac == 0) {
+        v.种 = kJsonInt;
+        if (neg == 1 && minmag == 0) { intpart = 0 - intpart; }
+        v.整数 = intpart;
+        return 0;
+    }
+    if (intpart < 0 || intpart > 140737488355327) {
+        return 0 - (start + 1);
+    }
+    let q: i64 = intpart * 65536 + frac_q;
+    if (exp > 0) {
+        while (exp > 0) {
+            if (q == 0) {
+                exp = 0;
+            } else {
+                if (q > 922337203685477580) { return 0 - (start + 1); }
+                q = q * 10;
+                exp = exp - 1;
+            }
+        }
+    } else if (exp < 0) {
+        let e: i32 = 0 - exp;
+        while (e > 0 && q != 0) {
+            q = (q + 5) / 10;
+            e = e - 1;
+        }
+    }
+    if (neg == 1) { q = 0 - q; }
+    v.种 = kJsonFrac;
+    v.小数 = q;
+    return 0;
+}
+
+// --- composite values -----------------------------------------------------
+
+// Parse an object starting at p.pos (which must be at '{'). The opening
+// brace is consumed here. Members are stored in first-seen order; a
+// duplicate key is an error at the offset of the duplicate key's opening
+// quote. A trailing comma is an error at the '}' offset.
+/** 解析对象；成员按首次出现顺序存放，重复键报错。
+ * @en Parse an object; members are stored in first-seen order, a duplicate key is an error.
+ */
+fn __json_parse_object(p: ptr<JsonParser>, v: ptr<Json值>) : i32 {
+    p.pos = p.pos + 1;
+    let vp: ptr<VecPtr> = ptr<VecPtr>(alloc(sizeof(VecPtr)));
+    if (vp == 0) { return kJsonErrNoMem; }
+    if (vecptr_init(vp, 8) != 0) { return kJsonErrNoMem; }
+    v.种 = kJsonObject;
+    v.子 = ptr(vp);
+    v.数 = 0;
+    __json_skip_ws(p);
+    if (p.pos < p.len && load_u8(p.src + p.pos) == 125) {
+        p.pos = p.pos + 1;
+        return 0;
+    }
+    let first: i32 = 1;
+    while (p.pos < p.len) {
+        if (first == 0) {
+            let c: i32 = load_u8(p.src + p.pos);
+            if (c == 125) {
+                p.pos = p.pos + 1;
+                v.数 = vp.count;
+                return 0;
+            }
+            if (c != 44) { return 0 - (p.pos + 1); }
+            p.pos = p.pos + 1;
+            __json_skip_ws(p);
+        }
+        first = 0;
+        if (p.pos >= p.len) { return 0 - (p.len + 1); }
+        if (load_u8(p.src + p.pos) != 34) { return 0 - (p.pos + 1); }
+        let keystart: i32 = p.pos;
+        let kb: Buf;
+        if (buf_init(&kb, 16) != 0) { return kJsonErrNoMem; }
+        let rc: i32 = __json_parse_string(p, &kb);
+        if (rc != 0) { return rc; }
+        if (__json_member_index(vp, ptr<u8>(kb.data), kb.count) >= 0) {
+            return 0 - (keystart + 1);
+        }
+        __json_skip_ws(p);
+        if (p.pos >= p.len) { return 0 - (p.len + 1); }
+        if (load_u8(p.src + p.pos) != 58) { return 0 - (p.pos + 1); }
+        p.pos = p.pos + 1;
+        let child: ptr<Json值> = ptr<Json值>(alloc(sizeof(Json值)));
+        if (child == 0) { return kJsonErrNoMem; }
+        __json_init_node(child);
+        rc = __json_parse_value(p, child);
+        if (rc != 0) { return rc; }
+        let mem: ptr<JsonMember> = ptr<JsonMember>(alloc(sizeof(JsonMember)));
+        if (mem == 0) { return kJsonErrNoMem; }
+        mem.key = ptr<u8>(kb.data);
+        mem.keylen = kb.count;
+        mem.val = ptr(child);
+        if (vecptr_push(vp, ptr(mem)) < 0) { return kJsonErrNoMem; }
+        __json_skip_ws(p);
+    }
+    return 0 - (p.len + 1);
+}
+
+// Parse an array starting at p.pos (which must be at '['). Elements are
+// stored in order. A trailing comma is an error at the ']' offset, because
+// ']' is not a value start.
+/** 解析数组；元素按序存放。
+ * @en Parse an array; elements are stored in order.
+ */
+fn __json_parse_array(p: ptr<JsonParser>, v: ptr<Json值>) : i32 {
+    p.pos = p.pos + 1;
+    let vp: ptr<VecPtr> = ptr<VecPtr>(alloc(sizeof(VecPtr)));
+    if (vp == 0) { return kJsonErrNoMem; }
+    if (vecptr_init(vp, 8) != 0) { return kJsonErrNoMem; }
+    v.种 = kJsonArray;
+    v.子 = ptr(vp);
+    v.数 = 0;
+    __json_skip_ws(p);
+    if (p.pos < p.len && load_u8(p.src + p.pos) == 93) {
+        p.pos = p.pos + 1;
+        return 0;
+    }
+    let first: i32 = 1;
+    while (p.pos < p.len) {
+        if (first == 0) {
+            let c: i32 = load_u8(p.src + p.pos);
+            if (c == 93) {
+                p.pos = p.pos + 1;
+                v.数 = vp.count;
+                return 0;
+            }
+            if (c != 44) { return 0 - (p.pos + 1); }
+            p.pos = p.pos + 1;
+        }
+        first = 0;
+        let child: ptr<Json值> = ptr<Json值>(alloc(sizeof(Json值)));
+        if (child == 0) { return kJsonErrNoMem; }
+        __json_init_node(child);
+        let rc: i32 = __json_parse_value(p, child);
+        if (rc != 0) { return rc; }
+        if (vecptr_push(vp, ptr(child)) < 0) { return kJsonErrNoMem; }
+        __json_skip_ws(p);
+    }
+    return 0 - (p.len + 1);
+}
+
+// Parse one JSON value at p.pos into v (already zeroed by the caller via
+// __json_init_node, or zeroed here). Returns 0, a syntax sentinel, or
+// kJsonErrNoMem. Nesting deeper than kJsonMaxDepth containers reports the
+// offset of the bracket that would exceed the depth.
+/** 解析一个 JSON 值；超深嵌套报错。
+ * @en Parse one JSON value; nesting deeper than kJsonMaxDepth is an error.
+ */
+fn __json_parse_value(p: ptr<JsonParser>, v: ptr<Json值>) : i32 {
+    __json_init_node(v);
+    __json_skip_ws(p);
+    if (p.pos >= p.len) { return 0 - (p.len + 1); }
+    let c: i32 = load_u8(p.src + p.pos);
+    if (c == 123) {
+        if (p.depth >= kJsonMaxDepth) { return 0 - (p.pos + 1); }
+        p.depth = p.depth + 1;
+        let rc: i32 = __json_parse_object(p, v);
+        p.depth = p.depth - 1;
+        return rc;
+    }
+    if (c == 91) {
+        if (p.depth >= kJsonMaxDepth) { return 0 - (p.pos + 1); }
+        p.depth = p.depth + 1;
+        let rc: i32 = __json_parse_array(p, v);
+        p.depth = p.depth - 1;
+        return rc;
+    }
+    if (c == 34) {
+        let sb: Buf;
+        if (buf_init(&sb, 16) != 0) { return kJsonErrNoMem; }
+        let rc: i32 = __json_parse_string(p, &sb);
+        if (rc != 0) { return rc; }
+        v.种 = kJsonText;
+        v.文本 = sb.data;
+        v.长度 = sb.count;
+        return 0;
+    }
+    if (c == 116) {
+        let rc: i32 = __json_expect(p, "true");
+        if (rc != 0) { return rc; }
+        v.种 = kJsonBool;
+        v.整数 = 1;
+        return 0;
+    }
+    if (c == 102) {
+        let rc: i32 = __json_expect(p, "false");
+        if (rc != 0) { return rc; }
+        v.种 = kJsonBool;
+        v.整数 = 0;
+        return 0;
+    }
+    if (c == 110) {
+        let rc: i32 = __json_expect(p, "null");
+        if (rc != 0) { return rc; }
+        v.种 = kJsonNull;
+        return 0;
+    }
+    if (c == 45 || __json_is_digit(c) == 1) {
+        return __json_parse_number(p, v);
+    }
+    return 0 - (p.pos + 1);
+}
+
+// --- public: parse --------------------------------------------------------
+
+/** 解析 JSON 文本，成功返回 0 并把根值写进 out 指向的 Json值；失败返回负哨兵：语法错误返回 -(出错字节偏移+1)，偏移 0 报 -1、输入意外结束报 -(len+1)，调用方可由 -rc-1 还原偏移；分配失败返回 -2147483647。src/out 为 0 或 len < 0 返回 -1。解析后的整棵树住在 arena 里，调用方不释放。
+ * @en Parse JSON text; return 0 on success with the root value written to the Json值 at out, or a negative sentinel on failure: a syntax error returns -(byte offset + 1), so the caller recovers the offset as -rc - 1; allocation failure returns -2147483647. A null src/out or len < 0 returns -1. The parsed tree lives in the arena and is never freed by the caller.
+ */
+fn json_parse(src: ptr<u8>, len: i32, out: ptr) : i32 {
+    if (src == 0 || out == 0 || len < 0) { return 0 - 1; }
+    let p: JsonParser;
+    p.src = src;
+    p.len = len;
+    p.pos = 0;
+    p.depth = 0;
+    let v: ptr<Json值> = ptr<Json值>(out);
+    let rc: i32 = __json_parse_value(&p, v);
+    if (rc != 0) { return rc; }
+    __json_skip_ws(&p);
+    if (p.pos != p.len) { return 0 - (p.pos + 1); }
+    return 0;
+}
+
+// --- serialisation --------------------------------------------------------
+
+// Write one byte into buf without growing it; -1 when the buffer is full.
+/** 向缓冲写一字节，不扩容；满时返回 -1。
+ * @en Write one byte into buf without growing it; -1 when the buffer is full.
+ */
+fn __json_wb(b: ptr<Buf>, c: i32) : i32 {
+    if (b.count >= b.cap) { return 0 - 1; }
+    store_u8(b.data + b.count, c);
+    b.count = b.count + 1;
+    return 0;
+}
+
+// Write n bytes into buf without growing it; -1 when the buffer is full.
+/** 向缓冲写 n 字节，不扩容；满时返回 -1。
+ * @en Write n bytes into buf without growing it; -1 when the buffer is full.
+ */
+fn __json_ws(b: ptr<Buf>, s: ptr<u8>, n: i32) : i32 {
+    let i: i32 = 0;
+    while (i < n) {
+        if (__json_wb(b, load_u8(s + i)) != 0) { return 0 - 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// Reverse tmp[0..i) in place.
+/** 原地反转 tmp[0..i)。
+ * @en Reverse tmp[0..i) in place.
+ */
+fn __json_reverse(tmp: ptr<u8>, i: i32) : i32 {
+    let a: i32 = 0;
+    let c: i32 = i - 1;
+    while (a < c) {
+        let t: i32 = load_u8(tmp + a);
+        store_u8(tmp + a, load_u8(tmp + c));
+        store_u8(tmp + c, t);
+        a = a + 1;
+        c = c - 1;
+    }
+    return i;
+}
+
+// Write an i64 in decimal. The magnitude is taken in u64 so i64 minimum
+// (-9223372036854775808, whose magnitude does not fit i64) also works;
+// itoa leaves that value out of its contract, so it is not used here.
+/** 写十进制 i64（含 i64 最小值）。
+ * @en Write an i64 in decimal, including i64 minimum.
+ */
+fn __json_write_i64(b: ptr<Buf>, v: i64) : i32 {
+    let tmp: u8[24];
+    let neg: i32 = 0;
+    let mag: u64 = u64(v);
+    if (v < 0) {
+        neg = 1;
+        mag = u64(0) - mag;
+    }
+    let i: i32 = 0;
+    if (mag == u64(0)) {
+        store_u8(&tmp, 48);
+        i = 1;
+    } else {
+        while (mag != u64(0)) {
+            let d: u64 = mag % u64(10);
+            store_u8(&tmp + i, 48 + i32(d));
+            i = i + 1;
+            mag = mag / u64(10);
+        }
+    }
+    __json_reverse(&tmp, i);
+    if (neg == 1) {
+        if (__json_wb(b, 45) != 0) { return 0 - 1; }
+    }
+    return __json_ws(b, &tmp, i);
+}
+
+// Write a Q16.16 fixed-point value in decimal: the integer part, a point,
+// then 6 fraction digits rounded to nearest, trailing zeros trimmed (at
+// least one digit stays, so a fraction always keeps its point and its kind
+// survives a re-parse: 2.0 writes as "2.0", never as "2"). Six digits are
+// enough to round-trip every Q16.16 value exactly: the rounding error is
+// at most 5e-7, under half a Q16.16 step (about 7.6e-6).
+/** 写 Q16.16 定点小数：6 位小数，四舍五入，恒带小数点。
+ * @en Write a Q16.16 fixed-point value in decimal: 6 fraction digits, rounded, always with a point.
+ */
+fn __json_write_frac(b: ptr<Buf>, q: i64) : i32 {
+    if (q < 0) {
+        if (__json_wb(b, 45) != 0) { return 0 - 1; }
+    }
+    let ip: i64 = q / 65536;
+    let fp: i64 = q % 65536;
+    if (ip < 0) { ip = 0 - ip; }
+    if (fp < 0) { fp = 0 - fp; }
+    if (__json_write_i64(b, ip) != 0) { return 0 - 1; }
+    if (__json_wb(b, 46) != 0) { return 0 - 1; }
+    let scaled: i64 = (fp * 1000000 + 32768) / 65536;
+    let digits: u8[6];
+    let v: i64 = scaled;
+    let i: i32 = 5;
+    while (i >= 0) {
+        store_u8(&digits + i, 48 + i32(v % 10));
+        v = v / 10;
+        i = i - 1;
+    }
+    let end: i32 = 6;
+    while (end > 1 && load_u8(&digits + end - 1) == 48) {
+        end = end - 1;
+    }
+    return __json_ws(b, &digits, end);
+}
+
+// Write n bytes as a quoted JSON string, escaping '"' and '\', the short
+// forms \b \f \n \r \t, and any other byte below 0x20 as \u00XX. Bytes
+// 0x20 and above, including multi-byte UTF-8, pass through unchanged.
+/** 写 n 字节作带引号 JSON 串并转义。
+ * @en Write n bytes as a quoted JSON string, escaping as needed.
+ */
+fn __json_write_text(b: ptr<Buf>, s: ptr<u8>, n: i32) : i32 {
+    if (__json_wb(b, 34) != 0) { return 0 - 1; }
+    let i: i32 = 0;
+    while (i < n) {
+        let c: i32 = load_u8(s + i);
+        if (c == 34) {
+            if (__json_ws(b, "\\\"", 2) != 0) { return 0 - 1; }
+        } else if (c == 92) {
+            if (__json_ws(b, "\\\\", 2) != 0) { return 0 - 1; }
+        } else if (c == 8) {
+            if (__json_ws(b, "\\b", 2) != 0) { return 0 - 1; }
+        } else if (c == 12) {
+            if (__json_ws(b, "\\f", 2) != 0) { return 0 - 1; }
+        } else if (c == 10) {
+            if (__json_ws(b, "\\n", 2) != 0) { return 0 - 1; }
+        } else if (c == 13) {
+            if (__json_ws(b, "\\r", 2) != 0) { return 0 - 1; }
+        } else if (c == 9) {
+            if (__json_ws(b, "\\t", 2) != 0) { return 0 - 1; }
+        } else if (c < 32) {
+            if (__json_ws(b, "\\u00", 4) != 0) { return 0 - 1; }
+            if (__json_wb(b, __json_hexchar(c / 16)) != 0) { return 0 - 1; }
+            if (__json_wb(b, __json_hexchar(c % 16)) != 0) { return 0 - 1; }
+        } else {
+            if (__json_wb(b, c) != 0) { return 0 - 1; }
+        }
+        i = i + 1;
+    }
+    if (__json_wb(b, 34) != 0) { return 0 - 1; }
+    return 0;
+}
+
+// Write one value into buf (bounded, never grows it). Returns 0, or -1
+// when the buffer fills up or the value is malformed (unknown kind, or a
+// non-empty array/object with a null child list).
+/** 写一个 JSON 值进缓冲（有界，不扩容）；满时返回 -1。
+ * @en Write one value into buf (bounded, never grows it); -1 when the buffer fills.
+ */
+fn __json_write_value(v: ptr<Json值>, b: ptr<Buf>) : i32 {
+    if (v.种 == kJsonNull) {
+        return __json_ws(b, "null", 4);
+    }
+    if (v.种 == kJsonBool) {
+        if (v.整数 != 0) { return __json_ws(b, "true", 4); }
+        return __json_ws(b, "false", 5);
+    }
+    if (v.种 == kJsonInt) {
+        return __json_write_i64(b, v.整数);
+    }
+    if (v.种 == kJsonFrac) {
+        return __json_write_frac(b, v.小数);
+    }
+    if (v.种 == kJsonText) {
+        return __json_write_text(b, ptr<u8>(v.文本), v.长度);
+    }
+    if (v.种 == kJsonArray) {
+        if (v.子 == 0 && v.数 != 0) { return 0 - 1; }
+        if (__json_wb(b, 91) != 0) { return 0 - 1; }
+        let vp: ptr<VecPtr> = ptr<VecPtr>(v.子);
+        let i: i32 = 0;
+        while (i < v.数) {
+            if (i > 0) {
+                if (__json_wb(b, 44) != 0) { return 0 - 1; }
+            }
+            let el: ptr<Json值> = ptr<Json值>(vecptr_get(vp, i));
+            if (el == 0) { return 0 - 1; }
+            if (__json_write_value(el, b) != 0) { return 0 - 1; }
+            i = i + 1;
+        }
+        if (__json_wb(b, 93) != 0) { return 0 - 1; }
+        return 0;
+    }
+    if (v.种 == kJsonObject) {
+        if (v.子 == 0 && v.数 != 0) { return 0 - 1; }
+        if (__json_wb(b, 123) != 0) { return 0 - 1; }
+        let vp: ptr<VecPtr> = ptr<VecPtr>(v.子);
+        let i: i32 = 0;
+        while (i < v.数) {
+            if (i > 0) {
+                if (__json_wb(b, 44) != 0) { return 0 - 1; }
+            }
+            let mem: ptr<JsonMember> = ptr<JsonMember>(vecptr_get(vp, i));
+            if (mem == 0) { return 0 - 1; }
+            if (__json_write_text(b, mem.key, mem.keylen) != 0) {
+                return 0 - 1;
+            }
+            if (__json_wb(b, 58) != 0) { return 0 - 1; }
+            let val: ptr<Json值> = ptr<Json值>(mem.val);
+            if (val == 0) { return 0 - 1; }
+            if (__json_write_value(val, b) != 0) { return 0 - 1; }
+            i = i + 1;
+        }
+        if (__json_wb(b, 125) != 0) { return 0 - 1; }
+        return 0;
+    }
+    return 0 - 1;
+}
+
+/** 把 JSON 值写进调用方 Buf（从当前 count 起追加，不扩容、不重置），成功返回本次写入的字节数并在末尾补 NUL；缓冲满返回 -1（此时 Buf 里留的是已写的前缀）。调用方须给输出留 1 字节终结符位：输出恰好占满 cap 时也返回 -1。val 或 buf 为 0、buf.data 为 0 返回 -1。
+ * @en Write a JSON value into the caller's Buf (appended at the current count, never grown or reset); return the bytes written this call and add a NUL terminator on success, or -1 when the buffer fills (the Buf then holds the truncated prefix). The caller must leave 1 byte for the terminator: output exactly filling cap also returns -1. A null val or buf, or a null buf.data, returns -1.
+ */
+fn json_write(val: ptr, buf: ptr<Buf>) : i32 {
+    if (val == 0 || buf == 0) { return 0 - 1; }
+    if (buf.data == 0) { return 0 - 1; }
+    let start: i32 = buf.count;
+    if (__json_write_value(ptr<Json值>(val), buf) != 0) { return 0 - 1; }
+    if (buf.count >= buf.cap) { return 0 - 1; }
+    store_u8(buf.data + buf.count, 0);
+    return buf.count - start;
+}
+
+// --- public: lookup --------------------------------------------------------
+
+/** 取对象成员，返回成员值的指针；obj 不是对象、无此成员、或任一参数为 0 返回 0。键按 NUL 结尾串读，比较按字节精确（含键长）。
+ * @en Get an object member; return a pointer to the member value, or 0 when obj is not an object, the key is absent, or either argument is null. The key is read as a NUL-terminated string and compared byte-exactly, including its length.
+ */
+fn json_get(obj: ptr, key: ptr) : ptr {
+    if (obj == 0 || key == 0) { return 0; }
+    let o: ptr<Json值> = ptr<Json值>(obj);
+    if (o.种 != kJsonObject) { return 0; }
+    if (o.子 == 0) { return 0; }
+    let k: ptr<u8> = ptr<u8>(key);
+    let klen: i32 = strlen(k);
+    let vp: ptr<VecPtr> = ptr<VecPtr>(o.子);
+    let idx: i32 = __json_member_index(vp, k, klen);
+    if (idx < 0) { return 0; }
+    let mem: ptr<JsonMember> = ptr<JsonMember>(vecptr_get(vp, idx));
+    if (mem == 0) { return 0; }
+    return mem.val;
+}
+
+/** 取数组下标，返回元素值的指针；arr 不是数组、下标越界、或 arr 为 0 返回 0。
+ * @en Get an array element; return a pointer to the element value, or 0 when arr is not an array, the index is out of range, or arr is null.
+ */
+fn json_at(arr: ptr, index: i32) : ptr {
+    if (arr == 0) { return 0; }
+    let a: ptr<Json值> = ptr<Json值>(arr);
+    if (a.种 != kJsonArray) { return 0; }
+    if (index < 0 || index >= a.数) { return 0; }
+    if (a.子 == 0) { return 0; }
+    return vecptr_get(ptr<VecPtr>(a.子), index);
+}

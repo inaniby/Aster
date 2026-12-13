@@ -37,7 +37,8 @@ SRC
 "$ASTER_BIN" build-cn-obj "$TMP/closure-capture-zh.ast" -o "$TMP/closure-capture-zh.o"
 if [ "$CAN_RUN" -eq 1 ]; then
     "$ASTER_BIN" build-obj "$ROOT/stdlib/aster_std.ast" -o "$TMP/aster_std.o"
-    "$ASTER_BIN" link-obj "$TMP/closure-capture-zh.o" "$TMP/aster_std.o" -o "$TMP/closure-capture-zh"
+"$ASTER_BIN" build-cn-obj --language en "$ROOT/stdlib/json.ast" -o "$TMP/json.o"
+    "$ASTER_BIN" link-obj "$TMP/closure-capture-zh.o" "$TMP/aster_std.o" "$TMP/json.o" -o "$TMP/closure-capture-zh"
     if "$RUNNER" "$TMP/closure-capture-zh"; then status=0; else status=$?; fi
     [ "$status" -eq 42 ] || { echo "FAIL: capturing closure returned $status, expected 42" >&2; exit 1; }
 else
@@ -56,7 +57,7 @@ return callback(41);
 SRC
 "$ASTER_BIN" build-cn-obj --language en "$TMP/closure-zero-en.ast" -o "$TMP/closure-zero-en.o"
 if [ "$CAN_RUN" -eq 1 ]; then
-    "$ASTER_BIN" link-obj "$TMP/closure-zero-en.o" "$TMP/aster_std.o" -o "$TMP/closure-zero-en"
+    "$ASTER_BIN" link-obj "$TMP/closure-zero-en.o" "$TMP/aster_std.o" "$TMP/json.o" -o "$TMP/closure-zero-en"
     if "$RUNNER" "$TMP/closure-zero-en"; then status=0; else status=$?; fi
     [ "$status" -eq 42 ] || { echo "FAIL: zero-capture closure returned $status, expected 42" >&2; exit 1; }
 else

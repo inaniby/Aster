@@ -4823,8 +4823,14 @@ static void pkgCollectExports(std::vector<PkgExport>& out, std::set<std::string>
         if (!seen.insert(key).second) return;
         out.push_back(PkgExport{name, nameZh, kind, sig, package, doc.zh, doc.en});
     };
+    // An `extern fn` / `extern let` declares a symbol defined elsewhere;
+    // it provides no implementation, so it is not an export of this file.
+    // (Without this, the json_parse extern in aster_std.ast — the §4.17
+    // KV group's link to json.o — would claim the name first and hide
+    // the real json_parse from json.ast, with empty docs and the wrong
+    // package and parameter name.)
     for (const auto& m : prog.methods)
-        if (m.visibility == "public")
+        if (m.visibility == "public" && !m.isExternal)
             add(m.name, "", "function", pkgMethodSignature(m), pkgDocForDecl(docs, lines, m.line));
     for (const auto& s : prog.structures)
         if (s.visibility == "public")
@@ -4840,6 +4846,7 @@ static void pkgCollectExports(std::vector<PkgExport>& out, std::set<std::string>
             add(i.name, "", "class", pkgInterfaceSignature(i), pkgDocForDecl(docs, lines, i.line));
     for (const auto& g : prog.globals) {
         if (g.visibility != "public") continue;
+        if (g.isExternal) continue;
         if (g.kind == "ConstantDeclaration")
             add(g.name, "", "const", pkgGlobalSignature(g), pkgDocForDecl(docs, lines, g.line));
         else if (g.kind == "VariableDeclaration")
@@ -4848,7 +4855,7 @@ static void pkgCollectExports(std::vector<PkgExport>& out, std::set<std::string>
 }
 static PkgManifest pkgBuildManifest(const std::string& srcDir) {
     static const char* kPkgFiles[] = {
-        "aster_std.ast", "aster_core.ast", "cn/string-zh.ast", "cn/string-en.ast"};
+        "aster_std.ast", "aster_core.ast", "cn/string-zh.ast", "cn/string-en.ast", "json.ast"};
     PkgManifest manifest;
     manifest.version = ASTER_VERSION_STRING;
     for (const char* rel : kPkgFiles) {
@@ -4872,6 +4879,15 @@ static PkgManifest pkgBuildManifest(const std::string& srcDir) {
     // routines are byte-identical copies, so collecting them only adds
     // names the full library does not already export (today: none).
     pkgCollectExports(manifest.exports, seen, programs[1], "standard", docsByFile[1], linesByFile[1]);
+    // json.ast is the §4.16 JSON group: a separate source file (it
+    // re-declares Buf / VecPtr and carries non-ASCII identifiers, so it
+    // cannot be merged into aster_std.ast) with its own object json.o.
+    // Its exports are the "standard.json" sub-package, the same logical
+    // sub-package labelling as "standard.text" for the string methods:
+    // one installed package, one manifest, one version. Buf / VecPtr are
+    // already in the manifest from aster_std.ast, so the dedup in
+    // pkgCollectExports skips the re-declarations here.
+    pkgCollectExports(manifest.exports, seen, programs[4], "standard.json", docsByFile[4], linesByFile[4]);
     // The bilingual string files are mirrors: pair the n-th Chinese method
     // with the n-th English method into one export with two names.
     std::vector<const aster_cn::MethodDeclaration*> zhMethods, enMethods;
@@ -4901,16 +4917,25 @@ static PkgManifest pkgBuildManifest(const std::string& srcDir) {
     return manifest;
 }
 // std.o is package content too (stdlib §11.1): the manifest records its
-// sha256 alongside the four sources, so a tampered std.o inside a package
+// sha256 alongside the five sources, so a tampered std.o inside a package
 // is caught by --check and by the [package] build check. The object is
 // deterministic (the same bytes on every pack), so the hash is stable.
 // The caller builds the object first and passes its path; the hash is
-// appended last, after the four sources, in both the pack and the
-// --check paths, so the two manifests agree.
+// appended last, after the five sources, in both the pack and the
+// --check paths, so the two manifests agree. json.o is hashed the same
+// way (pkgAppendJsonObjectHash below); both objects are appended in the
+// same order (std.o, then json.o) in both paths.
+static void pkgAppendObjectHash(PkgManifest& manifest, const std::string& objectPath,
+                                const std::string& objectName) {
+    if (!fileExists(objectPath))
+        throw Error("aster pack: missing standard library object: " + objectPath);
+    manifest.files.emplace_back(objectName, sha256Hex(readFile(objectPath)));
+}
 static void pkgAppendStdObjectHash(PkgManifest& manifest, const std::string& stdObjectPath) {
-    if (!fileExists(stdObjectPath))
-        throw Error("aster pack: missing standard library object: " + stdObjectPath);
-    manifest.files.emplace_back("std.o", sha256Hex(readFile(stdObjectPath)));
+    pkgAppendObjectHash(manifest, stdObjectPath, "std.o");
+}
+static void pkgAppendJsonObjectHash(PkgManifest& manifest, const std::string& jsonObjectPath) {
+    pkgAppendObjectHash(manifest, jsonObjectPath, "json.o");
 }
 // std.o: the same path as `aster build-obj` for this file (mainline parser
 // + compileProgram + writeObject), so the object is byte-identical to the
@@ -4926,6 +4951,165 @@ static void pkgBuildStdObject(const std::string& srcPath, const std::string& out
     auto funcs = compileProgram(p.functions, p.globals, false, true, false, false, false);
     writeObject(outPath, funcs, p.globals, false);
 }
+// json.o: the same path as `aster build-cn-obj --language en` for this
+// file (bilingual parse in en + cnProgramToAster + compileProgram +
+// writeObject), so the object is byte-identical to the one build-cn-obj
+// produces from the same source path. json.ast cannot go through
+// pkgBuildStdObject: it re-declares Buf / VecPtr and carries non-ASCII
+// identifiers, so the mainline parser refuses it. The file has no
+// project, no imports and no classes, so the standalone single-file
+// path below is exact — keep it in sync with the build-cn-obj branch;
+// if json.ast ever gains a project, an import or a class, this must
+// grow the same project-merge logic instead of silently diverging.
+static void pkgBuildJsonObject(const std::string& srcPath, const std::string& outPath) {
+    const std::string src = readFile(srcPath);
+    setSourceCache(srcPath, src);
+    const bool savedDiag = g_cnDiagnosticActive;
+    const aster_cn::Language savedLang = g_cnDiagnosticLanguage;
+    g_cnDiagnosticActive = true;
+    g_cnDiagnosticLanguage = aster_cn::Language::En;
+    try {
+        const aster_cn::ProjectLanguageConfig emptyConfig;
+        const aster_cn::Language language = aster_cn::selectLanguage(
+            src, true, aster_cn::Language::En, emptyConfig, srcPath);
+        g_cnDiagnosticLanguage = language;
+        const aster_cn::Program parsed = aster_cn::parseProgram(src, language, srcPath);
+        const std::map<std::string, aster_cn::Language> singleSourceLanguages{
+            {cnCanonicalPath(srcPath), parsed.language}};
+        aster_cn::Program resolved = cnResolvePackageImports(
+            parsed, emptyConfig, {}, {}, singleSourceLanguages);
+        std::vector<std::pair<std::string, const aster_cn::Program*>> objLinkSet{
+            {srcPath, &parsed}};
+        const std::map<std::string, std::string> packageOwners = cnPackageFileOwners(objLinkSet);
+        std::map<std::string, std::string> fileImportOwners;
+        for (const auto& entry : g_cnFileImporters)
+            fileImportOwners[entry.first] = srcPath;
+        const std::set<std::string> constructedClasses = cnFindConstructedClasses(resolved);
+        uint64_t helperSalt = 1000000000ULL;
+        {
+            const std::string saltHex = sha256Hex(cnCanonicalPath(srcPath));
+            uint64_t saltValue = 0;
+            for (size_t i = 0; i < 12 && i < saltHex.size(); ++i) {
+                const char c = saltHex[i];
+                unsigned nibble = 0;
+                if (c >= '0' && c <= '9') nibble = static_cast<unsigned>(c - '0');
+                else if (c >= 'a' && c <= 'f') nibble = static_cast<unsigned>(c - 'a' + 10);
+                else if (c >= 'A' && c <= 'F') nibble = static_cast<unsigned>(c - 'A' + 10);
+                saltValue = (saltValue << 4) | nibble;
+            }
+            helperSalt += saltValue % 1000000000000ULL;
+        }
+        std::vector<Global> globals;
+        std::vector<Function> functions = cnProgramToAster(resolved, globals, true,
+            srcPath, false, &constructedClasses, 0, &packageOwners,
+            &fileImportOwners, helperSalt);
+        std::set<std::string> referencedSymbols, referencedTypes;
+        cnCollectEmittedReferences(functions, globals, referencedSymbols, referencedTypes);
+        cnAddExternalStubs(functions, globals, resolved, referencedSymbols);
+        const auto compiled = compileProgram(functions, globals, false, true, false, false);
+        for (const auto& warning : cnStableValueWarnings(resolved, language)) {
+            std::cerr << srcPath << ":" << warning.line << ":" << warning.column
+                      << ": warning: " << warning.message << "\n";
+        }
+        writeObject(outPath, compiled, globals, false);
+    } catch (...) {
+        g_cnDiagnosticActive = savedDiag;
+        g_cnDiagnosticLanguage = savedLang;
+        throw;
+    }
+    g_cnDiagnosticActive = savedDiag;
+    g_cnDiagnosticLanguage = savedLang;
+}
+
+// ---- json-link (a1): auto-link json.o for bilingual project builds ----
+// Stage 1 (§4.16/§4.17) left `extern fn json_parse` in aster_std.ast
+// (KV's kv_json_ok calls it) while the project build only links each TU's
+// own object: any project that merges the standard library fails at link
+// time with `undefined function symbol 'json_parse'`. When the link set
+// contains the standard library, compile json.ast once — the
+// pkgBuildJsonObject recipe, byte-identical to `build-cn-obj` and `pack` —
+// into build/.cache and append the object to the link set. The object file
+// is named by a content hash (version + canonical json path + source
+// hash), so a changed json.ast can never reuse a stale object; the .meta
+// beside it carries the same version/flags/src/obj discipline as a TU
+// .meta (readProjectCacheMetaForReuse), so the daemon's dep sweep sees
+// json.ast as a tracked dep and the APK fingerprint covers the object
+// hash. A standard library without a neighbouring json.ast is skipped
+// silently: the old 1728-line copy has none, and failing there would
+// break Gallery today — the old link error stands in that case.
+static bool jsonLinkFindStdlib(const std::vector<std::string>& candidates,
+                               std::string& jsonPathOut) {
+    for (const auto& cand : candidates) {
+        if (baseNameOf(cand) != "aster_std.ast") continue;
+        const std::string dir = dirNameOf(cand);
+        const std::string jsonPath = dir.empty() ? "json.ast" : dir + "/json.ast";
+        if (fileExists(jsonPath)) { jsonPathOut = jsonPath; return true; }
+        // This copy has no json.ast beside it — try the next candidate
+        // instead of letting the old copy shadow a real one.
+    }
+    return false;
+}
+
+// Appends json.o to `objs` (and, when given, to the parallel report
+// arrays) when the link set contains the standard library. `candidates`
+// are the link set's paths in link order: listed sources, then merged
+// file imports, then loaded package files. Returns false when nothing
+// was appended (no standard library, or no json.ast beside it).
+// The TU compiled/reused counts are untouched: json.o is not a TU.
+// `noCache` forces a fresh compile, like the TU loop.
+static bool appendJsonObjectIfStdlibLinked(const std::vector<std::string>& candidates,
+                                           const std::string& cacheDir, bool noCache, bool verbose,
+                                           std::vector<std::string>& objs,
+                                           std::vector<std::pair<std::string, std::string>>* objInputs,
+                                           std::vector<std::string>* objPaths,
+                                           std::vector<long long>* tuMs) {
+    std::string jsonPath;
+    if (!jsonLinkFindStdlib(candidates, jsonPath)) return false;
+    const std::string src = readFile(jsonPath);
+    const std::string srcHash = sha256Hex(src);
+    const std::string key = sha256Hex(std::string(kVersion) + "|cn-json|" +
+                                      cnCanonicalPath(jsonPath) + "|" + srcHash);
+    const std::string objPath = cacheDir + "/cn-json-" + key + ".o";
+    const std::string metaPath = cacheDir + "/cn-json-" + key + ".meta";
+    bool compiled = false;
+    std::string objHash;
+    long long jsonMs = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!noCache && fileExists(objPath) && fileExists(metaPath) &&
+        readProjectCacheMetaForReuse(metaPath, objPath, "json", jsonPath, srcHash, &objHash)) {
+        jsonMs = 0;
+    } else {
+        // Atomic write, like cachedCnProjectObject: compile to a temp
+        // file, then rename into place, so a visible object is complete.
+        const std::string tmp = mkTempPath(cacheDir, ".aster-tmp");
+        try {
+            pkgBuildJsonObject(jsonPath, tmp);
+        } catch (...) {
+            std::remove(tmp.c_str());
+            throw;
+        }
+        const std::string objBytes = readFile(tmp);
+        objHash = sha256Hex(objBytes);
+        if (std::rename(tmp.c_str(), objPath.c_str()) != 0) {
+            const int e = errno;
+            std::remove(tmp.c_str());
+            throw Error("cannot move " + tmp + " into place: " + std::strerror(e));
+        }
+        writeFileAtomic(metaPath, projectCacheMetaText("json", jsonPath, srcHash, objHash,
+                                                       {{jsonPath, srcHash}}),
+                        false);  // Step 4: cache meta, not durable (hash-gated reuse).
+        compiled = true;
+        jsonMs = msSince(t0);
+    }
+    objs.push_back(objPath);
+    if (objInputs) objInputs->emplace_back(jsonPath, objHash);
+    if (objPaths) objPaths->push_back(objPath);
+    if (tuMs) tuMs->push_back(jsonMs);
+    if (verbose)
+        std::cout << "aster: verbose: " << (compiled ? "compiled " : "reused ")
+                  << jsonPath << " in " << jsonMs << " ms\n" << std::flush;
+    return true;
+}
 static std::string pkgManifestPathFor(const std::string& dirOrFile) {
     if (dirExists(dirOrFile)) return dirOrFile + "/manifest.json";
     return dirOrFile;
@@ -4935,6 +5119,12 @@ static std::string pkgManifestPathFor(const std::string& dirOrFile) {
 static std::string pkgCanonicalPackageName(const std::string& name) {
     if (name == "标准库") return "standard";
     if (name == "标准库.文本") return "standard.text";
+    // "标准库.JSON" is the §4.16 JSON group: a logical sub-package label
+    // inside the one installed `standard` package, like "标准库.文本" —
+    // not a separately installable package (pkgFindPackage requires the
+    // manifest name to equal the canonical name, so neither .text nor
+    // .json resolves as its own [package] today).
+    if (name == "标准库.JSON") return "standard.json";
     return name;
 }
 // 0 = found, 1 = not found, 2 = a candidate manifest exists but is unusable.
@@ -7892,6 +8082,24 @@ static int runBilingualProjectBuild(const ProjectSpec& spec,
         return 0;
     }
     if(bilingualObjs.empty()){std::cerr<<"aster "<<cmd<<": no objects to link\n";return 1;}
+    // json-link (a1): when the link set contains the standard library,
+    // append a separately compiled json.o (cached by content hash).
+    // After the diagnoseOnly return above (diagnose never links) and
+    // before either link branch, so both the exe and the APK path — and
+    // the APK fingerprint computed inside the APK branch — see it.
+    {
+        std::vector<std::string> jsonLinkCandidates;
+        jsonLinkCandidates.reserve(spec.sources.size() +
+                                   bilingualCtx.fileImportOwners.size() +
+                                   bilingualPackageFiles.size());
+        for (const auto& source : spec.sources) jsonLinkCandidates.push_back(source);
+        for (const auto& entry : bilingualCtx.fileImportOwners)
+            jsonLinkCandidates.push_back(entry.first);
+        for (const auto& file : bilingualPackageFiles) jsonLinkCandidates.push_back(file);
+        appendJsonObjectIfStdlibLinked(jsonLinkCandidates, cacheDir, noCache, verbose,
+                                       bilingualObjs, &bilingualObjInputs,
+                                       &bilingualObjPaths, &bilingualTuMs);
+    }
     if(bilingualIsApk){
         // C-1: the same packaging as the mainline project build
         // below — one shared object, then buildApk (v1 + v2 + v3
@@ -18245,20 +18453,27 @@ int main(int argc,char**argv){
             PkgManifest manifest=pkgBuildManifest(srcDir);
             if(checkOnly){
                 // --check regenerates the manifest from the canonical
-                // sources, std.o included: build the object to a scratch
-                // file (never inside the package under check), hash it
-                // into the manifest, then remove the scratch file.
+                // sources, std.o and json.o included: build the objects
+                // to scratch files (never inside the package under
+                // check), hash them into the manifest, then remove the
+                // scratch files.
                 const std::string tmpDir=std::getenv("TMPDIR")?std::getenv("TMPDIR"):"/tmp";
                 std::string tmpStdObject;
+                std::string tmpJsonObject;
                 try {
                     tmpStdObject=mkTempPath(tmpDir,"aster-pack-std");
                     pkgBuildStdObject(srcDir+"/aster_std.ast",tmpStdObject);
                     pkgAppendStdObjectHash(manifest,tmpStdObject);
+                    tmpJsonObject=mkTempPath(tmpDir,"aster-pack-json");
+                    pkgBuildJsonObject(srcDir+"/json.ast",tmpJsonObject);
+                    pkgAppendJsonObjectHash(manifest,tmpJsonObject);
                 } catch (...) {
                     if(!tmpStdObject.empty()) std::remove(tmpStdObject.c_str());
+                    if(!tmpJsonObject.empty()) std::remove(tmpJsonObject.c_str());
                     throw;
                 }
                 std::remove(tmpStdObject.c_str());
+                std::remove(tmpJsonObject.c_str());
                 const std::string storedPath=pkgManifestPathFor(checkDir);
                 if(!fileExists(storedPath)){std::cerr<<"aster pack: no manifest in "<<checkDir<<"\n";return 1;}
                 const PkgManifest stored=pkgManifestFromJson(
@@ -18288,28 +18503,31 @@ int main(int argc,char**argv){
             // pack, so restore the owner write bit (recursively) before
             // overwriting it; re-packing into the same directory must work.
             // Pack never deletes the directory: it only overwrites the
-            // five files it owns. The --check scratch file above is
-            // untouched: it is a temporary file that is deleted, not
-            // package content.
+            // seven files it owns (five sources + std.o + json.o). The
+            // --check scratch files above are untouched: they are
+            // temporary files that are deleted, not package content.
             if (dirExists(outDir)) pkgChmodTree(outDir, false);
             if(!makeDirs(outDir)){std::cerr<<"aster pack: cannot create "<<outDir<<"\n";return 1;}
             if(!makeDirs(outDir+"/cn")){std::cerr<<"aster pack: cannot create "<<outDir<<"/cn\n";return 1;}
-            // Copy the four sources while manifest.files still holds only
-            // them: std.o is a build product, not a file in srcDir, so it
-            // must never be read from there. It is built next and its
-            // hash appended to the manifest before manifest.json is
-            // written, so the stored manifest and the file agree.
+            // Copy the five sources while manifest.files still holds only
+            // them: std.o and json.o are build products, not files in
+            // srcDir, so they must never be read from there. They are
+            // built next and their hashes appended to the manifest before
+            // manifest.json is written, so the stored manifest and the
+            // files agree.
             for(const auto& f:manifest.files)
                 writeFileAtomic(outDir+"/"+f.first,readFile(srcDir+"/"+f.first));
             pkgBuildStdObject(srcDir+"/aster_std.ast",outDir+"/std.o");
             pkgAppendStdObjectHash(manifest,outDir+"/std.o");
+            pkgBuildJsonObject(srcDir+"/json.ast",outDir+"/json.o");
+            pkgAppendJsonObjectHash(manifest,outDir+"/json.o");
             writeFileAtomic(outDir+"/manifest.json",pkgManifestJson(manifest));
             // §11.1: the package is read-only on disk. Lock the directory
             // tree (files and subdirectories alike, so nothing can be
             // added inside cn/ either) only after every write succeeded.
             pkgChmodTree(outDir, true);
             std::cout<<"Aster v"<<kVersion<<": packed "<<manifest.name<<" ("<<manifest.nameZh<<") "
-                     <<manifest.version<<" ("<<(manifest.files.size()-1)<<" sources + std.o, "
+                     <<manifest.version<<" ("<<(manifest.files.size()-2)<<" sources + std.o + json.o, "
                      <<manifest.exports.size()<<" exports) into "<<outDir<<"\n";
             return 0;
         }
@@ -19297,6 +19515,25 @@ int main(int argc,char**argv){
                             testCtx,testProgram,testPath,
                             (testLibraries.size()+1)*1000000,compiled,reused,noCache);
                         if(!obj.empty()) testObjs.push_back(obj);
+                    }
+                    // json-link (a1): same rule as the project build —
+                    // a test whose link set contains the standard library
+                    // needs its json.o too (the test TU's object carries
+                    // the json_parse UND). Candidates in link order:
+                    // libraries, then the test file, then its merged file
+                    // imports and loaded package files.
+                    {
+                        std::vector<std::string> testLinkCandidates;
+                        for (const auto& library : testLibraries)
+                            testLinkCandidates.push_back(library.first);
+                        testLinkCandidates.push_back(testPath);
+                        for (const auto& entry : testCtx.fileImportOwners)
+                            testLinkCandidates.push_back(entry.first);
+                        for (const auto& file : testPackageFiles)
+                            testLinkCandidates.push_back(file);
+                        appendJsonObjectIfStdlibLinked(testLinkCandidates, "build/.cache",
+                                                       noCache, false, testObjs,
+                                                       nullptr, nullptr, nullptr);
                     }
                     if(testObjs.empty()){std::cerr<<"aster test: no objects to link\n";return 1;}
                     // No GC here, like the mainline project build: GC prunes
