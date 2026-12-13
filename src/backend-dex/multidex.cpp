@@ -975,6 +975,233 @@ DexGcResult pruneDexClasses(
     return result;
 }
 
+
+DexMemberGcReport pruneDexMembers(
+    std::vector<DexClass>& classes,
+    const std::vector<std::string>& entryBinaryNames) {
+    constexpr uint32_t kPublic = 0x0001, kPrivate = 0x0002,
+                       kProtected = 0x0004, kStatic = 0x0008,
+                       kFinal = 0x0010, kNative = 0x0100,
+                       kAbstract = 0x0400, kAnnotation = 0x2000,
+                       kEnum = 0x4000;
+    DexMemberGcReport report;
+    // Iterate to a fixpoint: a member referenced only by a pruned
+    // member is itself unreferenced in the next round.
+    for (int round = 0;; ++round) {
+    const size_t methodsBefore = [&] {
+        size_t n = 0;
+        for (const DexClass& c : classes) n += c.methods.size();
+        return n;
+    }();
+    const size_t fieldsBefore = [&] {
+        size_t n = 0;
+        for (const DexClass& c : classes) n += c.fields.size();
+        return n;
+    }();
+    if (round == 0) {
+        report.methodsTotal = methodsBefore;
+        report.fieldsTotal = fieldsBefore;
+    }
+    report.methodsKept = 0;
+    report.fieldsKept = 0;
+    report.emptyMethodsKept = 0;
+    report.emptyClassesKept = 0;
+    std::map<std::string, size_t> byBinary;
+    for (size_t i = 0; i < classes.size(); ++i)
+        byBinary[classes[i].binaryName] = i;
+    std::set<std::string> entry(entryBinaryNames.begin(),
+                                entryBinaryNames.end());
+    // Referenced members from code fixups of kept classes. The
+    // fixup set is the reference set: the emitter patches every
+    // reference operand from a fixup, so a reference without one
+    // would already ship a stale index.
+    using MemberKey = std::tuple<std::string, std::string, std::string>;
+    std::set<MemberKey> refMethods, refFields;
+    auto ownerBinary = [](const std::string& desc) {
+        if (desc.size() >= 3 && desc.front() == 'L' &&
+            desc.back() == ';')
+            return desc.substr(1, desc.size() - 2);
+        return std::string();
+    };
+    for (const DexClass& cls : classes)
+        for (const DexMethod& m : cls.methods)
+            for (const DexRefFixup& f : m.fixups) {
+                if (f.kind == DexRefFixup::Kind::Method)
+                    refMethods.insert(
+                        {ownerBinary(f.owner), f.name, f.descriptor});
+                else if (f.kind == DexRefFixup::Kind::Field)
+                    refFields.insert(
+                        {ownerBinary(f.owner), f.name, f.descriptor});
+            }
+    // A reference to a member through a subclass names the
+    // subclass as owner while the definition sits on a superclass
+    // (invoke-virtual on an inherited method, iget of an
+    // inherited field). Resolve each reference up the kept
+    // hierarchy so the defining member is marked, not just the
+    // named owner.
+    auto markInherited = [&](std::set<MemberKey>& refs) {
+        std::vector<MemberKey> extra;
+        for (const MemberKey& key : refs) {
+            std::string cur = std::get<0>(key);
+            std::set<std::string> seen;
+            while (!cur.empty() && seen.insert(cur).second) {
+                auto it = byBinary.find(cur);
+                if (it == byBinary.end()) break;
+                const DexClass& cls = classes[it->second];
+                extra.push_back(
+                    {cur, std::get<1>(key), std::get<2>(key)});
+                // Interfaces can hold the definition too (default
+                // methods, constants).
+                for (const std::string& iface : cls.interfaces)
+                    extra.push_back(
+                        {iface, std::get<1>(key), std::get<2>(key)});
+                cur = cls.superName;
+            }
+        }
+        for (const MemberKey& key : extra) refs.insert(key);
+    };
+    markInherited(refMethods);
+    markInherited(refFields);
+    // Override relation inside the kept set: a method whose
+    // name+descriptor is declared by both a class and a kept
+    // subclass (or implemented interface) is a dispatch target
+    // from either side.
+    std::set<MemberKey> overrideMethods;
+    for (const DexClass& cls : classes) {
+        std::set<std::pair<std::string, std::string>> mine;
+        for (const DexMethod& m : cls.methods)
+            mine.insert({m.name, m.descriptor});
+        std::string cur = cls.superName;
+        std::set<std::string> seen;
+        std::vector<std::string> supers;
+        while (!cur.empty() && seen.insert(cur).second) {
+            supers.push_back(cur);
+            auto it = byBinary.find(cur);
+            if (it == byBinary.end()) break;
+            for (const std::string& iface :
+                 classes[it->second].interfaces)
+                supers.push_back(iface);
+            cur = classes[it->second].superName;
+        }
+        for (const std::string& iface : cls.interfaces)
+            supers.push_back(iface);
+        for (const std::string& sup : supers) {
+            auto it = byBinary.find(sup);
+            if (it == byBinary.end()) continue;
+            for (const DexMethod& m : classes[it->second].methods)
+                if (mine.count({m.name, m.descriptor})) {
+                    overrideMethods.insert(
+                        {sup, m.name, m.descriptor});
+                    overrideMethods.insert(
+                        {cls.binaryName, m.name, m.descriptor});
+                }
+        }
+    }
+    auto isEmptyBody = [](const DexMethod& m) {
+        // return-void alone, or const/4 + return: no observable
+        // effect beyond the dispatch itself.
+        if (m.code.size() == 1 && m.code[0] == 0x000E) return true;
+        if (m.code.size() == 2 && (m.code[0] & 0x00FF) == 0x12 &&
+            (m.code[1] & 0x00FF) >= 0x0F &&
+            (m.code[1] & 0x00FF) <= 0x11)
+            return true;  // const/4 + return
+        return false;
+    };
+    for (DexClass& cls : classes) {
+        const bool isEntry = entry.count(cls.binaryName) != 0;
+        bool externalSuper = false;
+        if (!cls.superName.empty() &&
+            cls.superName != "java/lang/Object" &&
+            !byBinary.count(cls.superName))
+            externalSuper = true;
+        for (const std::string& iface : cls.interfaces)
+            if (!byBinary.count(iface)) externalSuper = true;
+        const bool isAnnotation =
+            (cls.accessFlags & kAnnotation) != 0;
+        bool serializable = false, parcelable = false;
+        for (const std::string& iface : cls.interfaces) {
+            if (iface == "java/io/Serializable") serializable = true;
+            if (iface == "android/os/Parcelable") parcelable = true;
+        }
+        std::vector<DexMethod> keptMethods;
+        for (const DexMethod& m : cls.methods) {
+            const bool empty = isEmptyBody(m);
+            bool keep = false;
+            if (m.name == "<init>" || m.name == "<clinit>") keep = true;
+            if (m.accessFlags & (kNative | kAbstract)) keep = true;
+            if (refMethods.count(
+                    {cls.binaryName, m.name, m.descriptor}))
+                keep = true;
+            if (overrideMethods.count(
+                    {cls.binaryName, m.name, m.descriptor}))
+                keep = true;
+            if (isAnnotation) keep = true;
+            if ((m.accessFlags & (kPublic | kProtected)) &&
+                !(m.accessFlags & kPrivate) &&
+                (isEntry || externalSuper))
+                keep = true;
+            if (serializable &&
+                (m.name == "readObject" || m.name == "writeObject" ||
+                 m.name == "readResolve" ||
+                 m.name == "writeReplace" ||
+                 m.name == "readObjectNoData"))
+                keep = true;
+            if (keep) {
+                ++report.methodsKept;
+                if (empty) ++report.emptyMethodsKept;
+                keptMethods.push_back(m);
+            } else {
+                if (empty) ++report.emptyMethodsPruned;
+                report.codeBytesPruned += 16 + m.code.size() * 2;
+            }
+        }
+        cls.methods = std::move(keptMethods);
+        std::vector<DexField> keptFields;
+        for (const DexField& f : cls.fields) {
+            bool keep = false;
+            if (refFields.count({cls.binaryName, f.name, f.type}))
+                keep = true;
+            if ((f.accessFlags & (kPublic | kProtected)) &&
+                (isEntry || externalSuper))
+                keep = true;
+            if ((f.accessFlags & (kStatic | kFinal)) ==
+                    (kStatic | kFinal) &&
+                f.constantValue)
+                keep = true;
+            if (f.name == "serialVersionUID" ||
+                f.name == "serialPersistentFields")
+                keep = true;
+            if (parcelable && f.name == "CREATOR") keep = true;
+            if ((cls.accessFlags & kEnum) &&
+                (f.accessFlags & kEnum))
+                keep = true;
+            if (keep) {
+                ++report.fieldsKept;
+                keptFields.push_back(f);
+            }
+        }
+        cls.fields = std::move(keptFields);
+        // Empty class: nothing but constructors (and maybe the
+        // lazy-registration hook). Kept as a type identity; the
+        // count is reported, the class is not dropped here --
+        // class-level reachability already decided it is named.
+        bool emptyClass = cls.fields.empty();
+        if (emptyClass)
+            for (const DexMethod& m : cls.methods)
+                if (m.name != "<init>" && m.name != "<clinit>" &&
+                    m.name != "nativeRegister" &&
+                    m.name != "nativeRelease" &&
+                    m.name != "release" && m.name != "finalize")
+                    emptyClass = false;
+        if (emptyClass) ++report.emptyClassesKept;
+    }
+    if (report.methodsKept == methodsBefore &&
+        report.fieldsKept == fieldsBefore)
+        break;
+    }
+    return report;
+}
+
 std::vector<DexFile> emitDexFiles(
     const std::vector<DexClass>& classes,
     const std::vector<std::string>& mainClassNames, uint32_t maxRefs,

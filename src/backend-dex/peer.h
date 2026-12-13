@@ -54,11 +54,24 @@ struct PeerSpec {
     // name+descriptor against any other peer method is an error,
     // except a declared-only native that a real body replaces.
     std::vector<DexMethod> extraMethods;
+    // Lazy registration (deep-gc 2026-12-13): when non-empty, the
+    // peer class carries a private static native nativeRegister()V
+    // and a <clinit> that System.loadLibrary(nativeLibName) then
+    // calls it, so a Java-first instantiation (framework lifecycle,
+    // fragment restore, layout inflation) binds the RegisterNatives
+    // table on first class initialization instead of needing the
+    // carrier bootstrap to register every peer eagerly. The native
+    // side exports Java_<binary>_nativeRegister for kept peers.
+    // Empty = no hook (historical shape; eager registration only).
+    std::string nativeLibName;
 };
 
 // Build one peer DexClass: <init> (super chain), release(),
 // finalize(), private static native nativeRelease(J)V, the spec
 // fields plus mNativeHandle:J, and the spec native methods.
+// With nativeLibName set it also carries nativeRegister()V and
+// the lazy-registration <clinit> (prepended to a coded @code
+// <clinit> when one exists).
 // Throws aster::Error on a malformed spec (bad binary name,
 // duplicate member, mNativeHandle collision).
 DexClass buildPeerClass(const PeerSpec& spec);

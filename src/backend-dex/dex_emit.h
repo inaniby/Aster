@@ -62,6 +62,30 @@ struct DexGcResult {
 DexGcResult pruneDexClasses(std::vector<DexClass> classes,
                             const std::vector<std::string>& rootBinaryNames);
 
+// Member-level pruning inside kept classes (deep-gc 2026-12-13):
+// unreferenced methods/fields of a kept class are dropped only
+// when no keep rule can reach them. A member is kept when it is
+// referenced by a kept class's code fixup, is a constructor /
+// <clinit> / native / abstract, overrides or is overridden
+// within the kept hierarchy, is public/protected on a class
+// with an external (framework) supertype or on an entry (root)
+// class, belongs to an annotation type, or is a serialization /
+// Parcelable surface name. Everything else (private and
+// package-private members nothing references, empty or not) is
+// pruned; empty bodies and empty classes are counted in the
+// report whether kept or pruned, so the size accounting names
+// them instead of hiding them in the class total.
+struct DexMemberGcReport {
+    size_t methodsTotal = 0, methodsKept = 0;
+    size_t fieldsTotal = 0, fieldsKept = 0;
+    size_t emptyMethodsKept = 0, emptyMethodsPruned = 0;
+    size_t emptyClassesKept = 0;
+    uint64_t codeBytesPruned = 0;
+};
+DexMemberGcReport pruneDexMembers(
+    std::vector<DexClass>& classes,
+    const std::vector<std::string>& entryBinaryNames);
+
 // Partition + emit. classes[0] of the result is classes.dex.
 std::vector<DexFile> emitDexFiles(
     const std::vector<DexClass>& classes,

@@ -32,6 +32,17 @@
 # bytes. Mutant packages (root class renamed away, native target
 # renamed) must fail that check by name; the pre-dex-gc verifier
 # passed both.
+# Deep-gc (section 7, 2026-12-13): peer registration is lazy
+# (<clinit> loadLibrary + nativeRegister JNI hook, create/leaf
+# register on native use), peer/extra_java roots come from
+# native reachability + DEX closure instead of all-root, only
+# platform entry names are exported in .dynsym, DEX members
+# prune under keep rules and DEX debug info strips by default.
+# Each has an opt-out (--export-all / --no-member-gc /
+# --keep-dex-debug) the suite uses as the inspection shape.
+# Old-fail: a pre-deep-gc binary (dex-gc present, --export-all
+# absent) exports every symbol, roots every peer and carries
+# no nativeRegister hook.
 set -eu
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 cd "$REPO"
@@ -70,12 +81,16 @@ fail() { echo "FAIL: $1" >&2; exit 1; }
 # (usage line is the capability probe).
 OLD_NO_NATIVE_GC=0
 OLD_NO_DEX_GC=0
+OLD_NO_DEEP_GC=0
 if [ -n "${ASTER_OLD:-}" ]; then
     if ! "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--no-gc-sections"; then
         OLD_NO_NATIVE_GC=1
     fi
     if ! "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--no-dex-gc"; then
         OLD_NO_DEX_GC=1
+    fi
+    if ! "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--export-all"; then
+        OLD_NO_DEEP_GC=1
     fi
 fi
 
@@ -256,10 +271,27 @@ for carrier in activity native; do
     python3 "$WORK/elfprobe.py" "$WORK/probe-$carrier.apk" \
         class_thunk vtable_value Java_ ANativeActivity_onCreate \
         JNI_OnLoad > "$WORK/probe-$carrier.probe"
-    # Dead class gone: only the entry class's two thunks + vtable.
-    grep -q "^count class_thunk 2$" "$WORK/probe-$carrier.probe" \
-        || { cat "$WORK/probe-$carrier.probe"; fail "probe $carrier dead thunks kept"; }
-    grep -q "^count vtable_value 1$" "$WORK/probe-$carrier.probe" \
+    # Export restriction: internal symbols are hidden by default;
+    # only the platform entry names are in .dynsym.
+    grep -q "^count class_thunk 0$" "$WORK/probe-$carrier.probe" \
+        || { cat "$WORK/probe-$carrier.probe"; fail "probe $carrier internal thunks exported"; }
+    grep -q "^count vtable_value 0$" "$WORK/probe-$carrier.probe" \
+        || fail "probe $carrier internal vtable exported"
+    grep -q "exports restricted to 13 platform entry" \
+        "$WORK/probe-$carrier.out" \
+        || fail "probe $carrier export restriction line missing"
+    # Dead class gone, inspected through --export-all: only the
+    # entry class's two thunks + vtable survive pruning.
+    "$ASTER" build-t-apk --carrier $carrier --export-all \
+        --package com.example.gc_probe --label probe --so-name probe \
+        "$WORK/probe.t" -o "$WORK/probe-$carrier-exportall.apk" \
+        > "$WORK/probe-$carrier-exportall.out" 2>&1 \
+        || { cat "$WORK/probe-$carrier-exportall.out"; fail "probe $carrier export-all build"; }
+    python3 "$WORK/elfprobe.py" "$WORK/probe-$carrier-exportall.apk" \
+        class_thunk vtable_value > "$WORK/probe-$carrier-exportall.probe"
+    grep -q "^count class_thunk 2$" "$WORK/probe-$carrier-exportall.probe" \
+        || { cat "$WORK/probe-$carrier-exportall.probe"; fail "probe $carrier dead thunks kept"; }
+    grep -q "^count vtable_value 1$" "$WORK/probe-$carrier-exportall.probe" \
         || fail "probe $carrier dead vtable kept"
     grep -q "^count Java_ 11$" "$WORK/probe-$carrier.probe" \
         || fail "probe $carrier Java_ roots incomplete"
@@ -273,11 +305,11 @@ for carrier in activity native; do
     if grep -q "^section .symtab" "$WORK/probe-$carrier.probe"; then
         fail "probe $carrier not stripped by default"
     fi
-    pass "probe $carrier: dead class pruned, 13 roots in dynsym, stripped, verify PASS"
+    pass "probe $carrier: dead class pruned, exports restricted to 13 roots, stripped, verify PASS"
 done
 
 # --- 3. opt-outs keep the whole library ------------------------------
-"$ASTER" build-t-apk --carrier activity --no-gc-sections --no-strip \
+"$ASTER" build-t-apk --carrier activity --no-gc-sections --no-strip --export-all \
     --package com.example.gc_probe --label probe --so-name probe \
     "$WORK/probe.t" -o "$WORK/probe-whole.apk" \
     > "$WORK/probe-whole.out" 2>&1 \
@@ -524,6 +556,177 @@ if [ "$OLD_NO_DEX_GC" -eq 1 ]; then
         >/dev/null 2>&1 \
         || fail "old verifier caught native mutant (old-fail shape gone)"
     pass "old binary: DEX shipped whole, verifier passes both mutants"
+fi
+
+
+# --- 7. deep-gc: lazy peer registration, peer roots, exports -----
+# link-so --export-only: only the named entry is in .dynsym, the
+# internal call/table targets stay hidden but linked (the data
+# slot still relocates into .text), and naming an undefined
+# export fails closed.
+"$ASTER" link-so --gc-sections --verbose \
+    --export-only ANativeActivity_onCreate "$WORK/table.o" \
+    -o "$WORK/table-export.so" > "$WORK/table-export.out" 2>&1 \
+    || { cat "$WORK/table-export.out"; fail "table export-only link-so"; }
+python3 "$WORK/elfprobe.py" "$WORK/table-export.so" \
+    ANativeActivity_onCreate used_fn table_fn ops \
+    > "$WORK/table-export.probe"
+grep -q "^count ANativeActivity_onCreate 1$" "$WORK/table-export.probe" \
+    || fail "export-only dropped the named entry"
+grep -q "^count used_fn 0$" "$WORK/table-export.probe" \
+    || fail "export-only exported internal used_fn"
+grep -q "^count table_fn 0$" "$WORK/table-export.probe" \
+    || fail "export-only exported internal table_fn"
+grep -q "^count ops 0$" "$WORK/table-export.probe" \
+    || fail "export-only exported internal ops global"
+grep -q "^data_reloc .* 1027 " "$WORK/table-export.probe" \
+    || { cat "$WORK/table-export.probe"; fail "export-only lost the data slot relocation"; }
+if "$ASTER" link-so --gc-sections --export-only no_such_symbol \
+        "$WORK/table.o" -o "$WORK/table-badexport.so" \
+        > "$WORK/table-badexport.out" 2>&1; then
+    fail "export-only accepted an undefined export name"
+fi
+grep -q "no_such_symbol" "$WORK/table-badexport.out" \
+    || fail "undefined export not named"
+pass "link-so --export-only: entry exported, internals hidden, undefined name fails closed"
+
+# Peer fixture: two peer classes, entry reaches neither (no
+# selftest). Both peers must prune from DEX and native (no
+# nativeRegister export, carrier-only DEX). Naming one peer in
+# a class_of-style string literal roots exactly that peer, with
+# its <clinit> lazy-registration hook in DEX and its
+# Java_..._nativeRegister export in .dynsym.
+cat > "$WORK/peerprobe.t" <<'EOF'
+包名 示例.裁包Peer探针
+类 计数器
+    变量 值 : 整数
+    方法 增加(步长 : 整数) : 整数
+        值 = 值 + 步长
+        返回 值
+    结束 方法
+结束 类
+类 未用类
+    变量 值 : 整数
+    方法 增加(步长 : 整数) : 整数
+        值 = 值 + 步长
+        返回 值
+    结束 方法
+结束 类
+类 主窗口
+    事件 主窗口:创建完毕()
+        显示问候("hi")
+    结束 事件
+结束 类
+EOF
+"$ASTER" build-t-apk --carrier activity \
+    --package com.example.gc_peer --label peer --so-name peer \
+    --peer-class 计数器 --peer-class 未用类 \
+    "$WORK/peerprobe.t" -o "$WORK/peer-pruned.apk" \
+    > "$WORK/peer-pruned.out" 2>&1 \
+    || { cat "$WORK/peer-pruned.out"; fail "peer pruned build"; }
+grep -q "dex-gc kept 1/3 classes" "$WORK/peer-pruned.out" \
+    || { grep "dex-gc" "$WORK/peer-pruned.out"; fail "unreached peers not pruned from DEX"; }
+python3 "$WORK/elfprobe.py" "$WORK/peer-pruned.apk" nativeRegister \
+    > "$WORK/peer-pruned.probe"
+grep -q "^count nativeRegister 0$" "$WORK/peer-pruned.probe" \
+    || fail "pruned peer nativeRegister exported"
+"$ASTER" verify-t-apk "$WORK/peer-pruned.apk" >/dev/null 2>&1 \
+    || fail "peer pruned verify"
+pass "unreached peers pruned from DEX and native, verify PASS"
+
+sed 's/显示问候("hi")/显示问候("计数器")/' "$WORK/peerprobe.t" \
+    > "$WORK/peerprobe-named.t"
+"$ASTER" build-t-apk --carrier activity \
+    --package com.example.gc_peer --label peer --so-name peer \
+    --peer-class 计数器 --peer-class 未用类 \
+    "$WORK/peerprobe-named.t" -o "$WORK/peer-named.apk" \
+    > "$WORK/peer-named.out" 2>&1 \
+    || { cat "$WORK/peer-named.out"; fail "peer named build"; }
+grep -q "dex-gc kept 2/3 classes" "$WORK/peer-named.out" \
+    || { grep "dex-gc" "$WORK/peer-named.out"; fail "class-of named peer not rooted exactly"; }
+grep -q "class-of=1" "$WORK/peer-named.out" \
+    || fail "class-of root kind not reported"
+python3 "$WORK/elfprobe.py" "$WORK/peer-named.apk" nativeRegister \
+    > "$WORK/peer-named.probe"
+grep -q "^count nativeRegister 1$" "$WORK/peer-named.probe" \
+    || { cat "$WORK/peer-named.probe"; fail "kept peer nativeRegister export missing/duplicated"; }
+python3 - "$WORK/peer-named.apk" <<'PYEOF'
+import sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+dex = z.read("classes.dex")
+for needle in (b"nativeRegister", b"loadLibrary", b"nativeRelease"):
+    assert needle in dex, needle
+print("lazy registration hook in DEX")
+PYEOF
+"$ASTER" verify-t-apk "$WORK/peer-named.apk" \
+    > "$WORK/peer-named.verify" 2>&1 \
+    || { cat "$WORK/peer-named.verify"; fail "peer named verify"; }
+grep -q "PASS dex gc roots" "$WORK/peer-named.verify" \
+    || fail "peer named verify lacks dex gc roots"
+pass "class-of named peer kept with <clinit> hook + nativeRegister export, other peer pruned"
+
+# DEX debug strip: dependency DEX carries debug_info by default
+# in the old shape; deep-gc strips it, --keep-dex-debug keeps it.
+cat > "$WORK/dexdebug.py" <<'PYEOF'
+import struct, sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+dex = z.read("classes.dex")
+def u32(o):
+    return struct.unpack_from("<I", dex, o)[0]
+mo = u32(52)
+types = set()
+for i in range(u32(mo)):
+    t, _u, _sz, _off = struct.unpack_from("<HHII", dex, mo + 4 + i * 12)
+    types.add(t)
+print("debug_info", 1 if 0x2003 in types else 0)
+PYEOF
+"$ASTER" build-t-apk --carrier activity --no-dex-gc \
+    --package com.example.gc_probe --label probe --so-name probe \
+    --dependency 依赖库/androidx/annotation-1.3.0.jar \
+    examples/t-greeting/main.t -o "$WORK/dexdebug-strip.apk" \
+    > "$WORK/dexdebug-strip.out" 2>&1 \
+    || { cat "$WORK/dexdebug-strip.out"; fail "dex debug strip build"; }
+grep -q "dex debug stripped" "$WORK/dexdebug-strip.out" \
+    || fail "dex debug strip line missing"
+python3 "$WORK/dexdebug.py" "$WORK/dexdebug-strip.apk" \
+    > "$WORK/dexdebug-strip.probe"
+grep -q "^debug_info 0$" "$WORK/dexdebug-strip.probe" \
+    || fail "debug_info section survived strip"
+"$ASTER" build-t-apk --carrier activity --no-dex-gc --keep-dex-debug \
+    --package com.example.gc_probe --label probe --so-name probe \
+    --dependency 依赖库/androidx/annotation-1.3.0.jar \
+    examples/t-greeting/main.t -o "$WORK/dexdebug-keep.apk" \
+    > "$WORK/dexdebug-keep.out" 2>&1 \
+    || { cat "$WORK/dexdebug-keep.out"; fail "dex debug keep build"; }
+python3 "$WORK/dexdebug.py" "$WORK/dexdebug-keep.apk" \
+    > "$WORK/dexdebug-keep.probe"
+grep -q "^debug_info 1$" "$WORK/dexdebug-keep.probe" \
+    || fail "--keep-dex-debug dropped debug_info"
+pass "DEX debug info stripped by default, --keep-dex-debug keeps it"
+
+if [ "$OLD_NO_DEEP_GC" -eq 1 ]; then
+    # Old binary: every peer rooted (3/3 classes), no
+    # nativeRegister hook anywhere, internal symbols exported.
+    "$ASTER_OLD" build-t-apk --carrier activity \
+        --package com.example.gc_peer --label peer --so-name peer \
+        --peer-class 计数器 --peer-class 未用类 \
+        "$WORK/peerprobe.t" -o "$WORK/peer-old.apk" \
+        > "$WORK/peer-old.out" 2>&1 \
+        || { cat "$WORK/peer-old.out"; fail "old peer build"; }
+    grep -q "dex-gc kept 3/3 classes" "$WORK/peer-old.out" \
+        || { grep "dex-gc" "$WORK/peer-old.out"; fail "old binary pruned peers (old-fail shape gone)"; }
+    python3 - "$WORK/peer-old.apk" <<'PYEOF'
+import sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+assert b"nativeRegister" not in z.read("classes.dex")
+print("old DEX has no lazy registration hook")
+PYEOF
+    python3 "$WORK/elfprobe.py" "$WORK/peer-old.apk" p7_register_ \
+        > "$WORK/peer-old.probe"
+    if grep -q "^count p7_register_ 0$" "$WORK/peer-old.probe"; then
+        fail "old binary hid internal symbols (old-fail shape gone)"
+    fi
+    pass "old binary: peers all rooted, no lazy hook, internals exported"
 fi
 
 echo "ALL PASS: check-gc-sections"

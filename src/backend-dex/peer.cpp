@@ -34,6 +34,7 @@ constexpr uint16_t kIputWide = 0x5A;  // 0x5B is iput-object
 constexpr uint16_t kInvokeSuper = 0x6F;
 constexpr uint16_t kInvokeDirect = 0x70;
 constexpr uint16_t kInvokeStatic = 0x71;
+constexpr uint16_t kConstStringJumbo = 0x1B;  // 31c
 
 struct Body {
     std::vector<uint16_t> code;
@@ -106,6 +107,16 @@ struct Body {
         code[at + 1] = static_cast<uint16_t>(offset);
     }
     void returnVoid() { unit(kReturnVoid); }
+    void constStringJumbo(uint16_t dest, const std::string& value) {
+        unit(static_cast<uint16_t>(kConstStringJumbo | (dest << 8)));
+        DexRefFixup fixup;
+        fixup.kind = DexRefFixup::Kind::String;
+        fixup.codeUnitOffset = here();
+        fixup.name = value;
+        fixups.push_back(fixup);
+        unit(0);  // string index, low half
+        unit(0);  // string index, high half
+    }
 };
 
 DexMethod method(std::string name, std::string descriptor,
@@ -234,6 +245,46 @@ DexClass buildPeerClass(const PeerSpec& spec) {
         m.accessFlags = kPrivate | kStatic | kNative;
         addMethod(std::move(m));
     }
+    const bool lazyRegister = !spec.nativeLibName.empty();
+    if (lazyRegister) {
+        // private static native nativeRegister()V, bound by the
+        // Java_<binary>_nativeRegister export (JNI name lookup),
+        // not by the RegisterNatives table it installs.
+        DexMethod m;
+        m.name = "nativeRegister";
+        m.descriptor = "()V";
+        m.accessFlags = kPrivate | kStatic | kNative;
+        addMethod(std::move(m));
+    }
+    // Lazy-registration prologue for <clinit>: load the library
+    // (a no-op once loaded; makes a framework-first peer
+    // instantiation work before the carrier runs), then bind the
+    // RegisterNatives table. Register v0 is scratch: a coded
+    // @code <clinit> body follows with its own allocation, and
+    // branch offsets inside it are relative, so prepending only
+    // shifts fixup/try/debug addresses by the prologue size.
+    auto lazyPrologue = [&]() {
+        Body b;
+        b.constStringJumbo(0, spec.nativeLibName);
+        b.invoke(kInvokeStatic, "Ljava/lang/System;", "loadLibrary",
+                 "(Ljava/lang/String;)V", {0});
+        b.invoke(kInvokeStatic, selfDesc, "nativeRegister", "()V",
+                 {});
+        return b;
+    };
+    bool hasCodedClinit = false;
+    if (lazyRegister)
+        for (const DexMethod& extra : spec.extraMethods)
+            if (extra.name == "<clinit>" &&
+                extra.descriptor == "()V" && !extra.code.empty())
+                hasCodedClinit = true;
+    if (lazyRegister && !hasCodedClinit) {
+        Body b = lazyPrologue();
+        b.returnVoid();
+        addMethod(method("<clinit>", "()V",
+                         kStatic | kConstructor, 1, 0, 1,
+                         std::move(b)));
+    }
     for (const DexMethod& extra : spec.extraMethods) {
         // Coded constructors (P7d injected @code constructors and
         // initializer-running default) and a coded <clinit>
@@ -252,14 +303,43 @@ DexClass buildPeerClass(const PeerSpec& spec) {
             (extra.name == "<init>" && !codedCtor) ||
             (extra.name == "<clinit>" && !codedClinit) ||
             extra.name == "nativeRelease" || extra.name == "release" ||
-            extra.name == "finalize")
+            extra.name == "finalize" ||
+            (lazyRegister && extra.name == "nativeRegister"))
             detail::fail("peer " + spec.binaryName +
                          " extra method name collides with the "
                          "generated lifecycle surface: " +
                          extra.name);
         detail::parseMethodDescriptor(extra.descriptor,
                                       "peer extra method " + extra.name);
-        addMethod(extra);
+        if (lazyRegister && codedClinit) {
+            DexMethod merged = extra;
+            Body prologue = lazyPrologue();
+            const uint32_t shift =
+                static_cast<uint32_t>(prologue.code.size());
+            merged.code.insert(merged.code.begin(),
+                               prologue.code.begin(),
+                               prologue.code.end());
+            for (DexRefFixup& fixup : merged.fixups)
+                fixup.codeUnitOffset += shift;
+            merged.fixups.insert(merged.fixups.begin(),
+                                 prologue.fixups.begin(),
+                                 prologue.fixups.end());
+            for (DexTry& t : merged.tries) {
+                t.startAddress += shift;
+                t.endAddress += shift;
+                for (auto& handler : t.handlers)
+                    handler.second += shift;
+                if (t.catchAllAddress)
+                    *t.catchAllAddress += shift;
+            }
+            for (auto& pos : merged.debugPositions)
+                pos.first += shift;
+            if (merged.registersSize < 1) merged.registersSize = 1;
+            if (merged.outsSize < 1) merged.outsSize = 1;
+            addMethod(std::move(merged));
+        } else {
+            addMethod(extra);
+        }
     }
     for (const PeerNativeMethodSpec& nm : spec.nativeMethods) {
         if (nm.name.empty() || nm.name == "<init>" ||

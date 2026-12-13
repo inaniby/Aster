@@ -5183,8 +5183,50 @@ Report verifyApk(const std::string& path,
                                       "in .so)");
                 for (const DefinedMember* m : natives) {
                     ++nativeMethods;
-                    if (!soHasString(m->name) ||
-                        !soHasString(m->descriptor))
+                    if (soHasString(m->name) &&
+                        soHasString(m->descriptor))
+                        continue;
+                    // Lazy registration (deep-gc): nativeRegister
+                    // binds by JNI name lookup, not by the
+                    // RegisterNatives table it installs, so its
+                    // evidence is the Java_<escaped class>_
+                    // <escaped method> export name in the .so
+                    // (JNI spec escaping, as in soHasClassName).
+                    // Any other native method still needs its
+                    // RegisterNatives name/descriptor strings.
+                    bool jniBound = false;
+                    if (m->name == "nativeRegister" &&
+                        m->descriptor == "()V") {
+                        std::string escaped = "Java_";
+                        auto escapeInto = [&](const std::string& in) {
+                            for (unsigned char c : in) {
+                                if (c == '_') escaped += "_1";
+                                else if (c == ';') escaped += "_2";
+                                else if (c == '[') escaped += "_3";
+                                else if (c == '/') escaped += '_';
+                                else if ((c >= 'a' && c <= 'z') ||
+                                         (c >= 'A' && c <= 'Z') ||
+                                         (c >= '0' && c <= '9'))
+                                    escaped.push_back(char(c));
+                                else {
+                                    const char* hex =
+                                        "0123456789abcdef";
+                                    escaped += "_0";
+                                    escaped += hex[(c >> 12) & 0xf];
+                                    escaped += hex[(c >> 8) & 0xf];
+                                    escaped += hex[(c >> 4) & 0xf];
+                                    escaped += hex[c & 0xf];
+                                }
+                            }
+                        };
+                        escapeInto(dc.binary);
+                        escaped += '_';
+                        escapeInto(m->name);
+                        jniBound =
+                            soBytes.find(escaped) !=
+                            std::string::npos;
+                    }
+                    if (!jniBound)
                         missing.push_back(
                             "RegisterNatives target " + dc.binary +
                             "." + m->name + m->descriptor +

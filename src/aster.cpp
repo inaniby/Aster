@@ -15756,6 +15756,18 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                "    p7_seed_context_field(env, peer, cls);\n"
                "    return peer;\n"
                "}\n";
+        // Lazy-registration entry (deep-gc): the peer class
+        // <clinit> loadLibrary + nativeRegister()V binds here by
+        // JNI name lookup, so a Java-first instantiation registers
+        // its own table. Kept/exported only for peers the DEX
+        // closure keeps (driver gcKeep + export list); pruned
+        // peers take this glue, register and create with them.
+        out += "fn " +
+               aster::dex::jniExportNameForBinary(peer.binaryName,
+                                                  "nativeRegister") +
+               "(env: ptr, clazz: ptr) : void {\n"
+               "    let ok: i32 = p7_register_" + idx + "(env);\n"
+               "}\n";
     }
 
     // P7b leaf glue: native .t method -> JNI call into the degraded
@@ -16051,16 +16063,13 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
             out += "}\n";
         }
     }
-    // One reused local: a let per peer would hit the .ast
-    // local-declaration limit (500) at stdlib scale (253 peers).
-    out += "fn p7_peer_register_all(env: ptr) : void {\n"
-           "    let z: ptr = 0;\n"
-           "    let ok: i32 = 0;\n"
-           "    if (env == z) { return; }\n";
-    for (size_t pi = 0; pi < peers.size(); ++pi)
-        out += "    ok = p7_register_" + std::to_string(pi) +
-               "(env);\n";
-    out += "}\n";
+    // No p7_peer_register_all (deep-gc 2026-12-13): registration
+    // is lazy -- p7_create_<i> and leaf glue register on first
+    // native use, and the peer <clinit> nativeRegister hook
+    // registers on first Java-side class initialization. The
+    // eager all-peer registration rooted every peer (307
+    // register functions, 295 KB of template .text) and forced
+    // every peer class into the DEX.
     // Generic self-test: register each peer; holder peers (proxy
     // owners) and static-only peers get registration + static leaf
     // calls, instance peers are created, round-trip field accessors
@@ -16467,9 +16476,14 @@ static int runBuildTApk(int argc,char**argv){
     // the .t stdlib is linked whole, so without pruning every package
     // carries the full library (template .so 12.5 MB before this).
     bool noGcSections=false,noStrip=false,noDexGc=false;
+    // Deep-gc (2026-12-13): export restriction (only platform
+    // entry names in .dynsym), DEX debug-info strip and DEX
+    // member pruning are default-on like gc-sections/dex-gc,
+    // each with an opt-out for inspection builds.
+    bool exportAll=false,keepDexDebug=false,noMemberGc=false;
     std::vector<std::string> files,cliDeps,cliDepsCompileOnly,peerClassNames;
     bool peerAuto=true;
-    auto usage=[&](){std::cerr<<"aster build-t-apk: usage: aster build-t-apk [--carrier activity|native] --package <dotted.package> [--label <label>] [--so-name <name>] [--min-sdk N] [--target-sdk N] [--android-jar <path>] [--dependency <jar|aar|dir>]... [--dependency-compile-only <path>]... [--d8|--no-d8] [--debuggable] [--runtime-dir <dir>] [--no-runtime] [--placeholder-externals] [--peer-class <类名>]... [--no-peer-auto] [--no-gc-sections] [--no-strip] [--no-dex-gc] <file.t>... -o <output.apk>\n";return 2;};
+    auto usage=[&](){std::cerr<<"aster build-t-apk: usage: aster build-t-apk [--carrier activity|native] --package <dotted.package> [--label <label>] [--so-name <name>] [--min-sdk N] [--target-sdk N] [--android-jar <path>] [--dependency <jar|aar|dir>]... [--dependency-compile-only <path>]... [--d8|--no-d8] [--debuggable] [--runtime-dir <dir>] [--no-runtime] [--placeholder-externals] [--peer-class <类名>]... [--no-peer-auto] [--no-gc-sections] [--no-strip] [--no-dex-gc] [--export-all] [--keep-dex-debug] [--no-member-gc] <file.t>... -o <output.apk>\n";return 2;};
     for(int i=2;i<argc;++i){std::string a=argv[i];
         auto need=[&](std::string& dst)->bool{if(i+1>=argc)return false;dst=argv[++i];return true;};
         if(a=="-h"||a=="--help"){std::cout<<"aster build-t-apk: build a .t (Tiecode) program into a signed APK on the 安卓窗口 (activity) or 安卓原生窗口 (native) carrier.\n";return usage()==2?0:0;}
@@ -16497,6 +16511,9 @@ static int runBuildTApk(int argc,char**argv){
         else if(a=="--no-strip")noStrip=true;
         else if(a=="--dex-gc")noDexGc=false;
         else if(a=="--no-dex-gc")noDexGc=true;
+        else if(a=="--export-all")exportAll=true;
+        else if(a=="--keep-dex-debug")keepDexDebug=true;
+        else if(a=="--no-member-gc")noMemberGc=true;
         else if(a=="--debuggable")debuggable=true;
         else if(a=="-o"){if(!need(output))return usage();}
         else if(a.rfind("--",0)==0)return usage();
@@ -16873,7 +16890,9 @@ static int runBuildTApk(int argc,char**argv){
              <<" lambda-classes="<<degrade.lambdaClasses<<"\n";
     std::vector<P7Peer> peers=p7DerivePeers(peerClassNames,merged,result,table,packageName,degrade,peerAuto);
     for(const auto& peer:peers){
-        dexClasses.push_back(aster::dex::buildPeerClass(peer.spec));
+        aster::dex::PeerSpec peerSpec=peer.spec;
+        peerSpec.nativeLibName=soName;  // lazy registration hook
+        dexClasses.push_back(aster::dex::buildPeerClass(peerSpec));
         for(const auto& extra:peer.extraClasses)
             dexClasses.push_back(extra);
     }
@@ -17063,26 +17082,37 @@ static int runBuildTApk(int argc,char**argv){
     //     receiver/provider android:name + targetActivity,
     //     application android:name, meta-data values naming a
     //     defined class) from fragments and merged AAR manifests;
-    //   every peer class + its generated extra classes: the
-    //     native bootstrap registers all peers eagerly
-    //     (p7_peer_register_all FindClass + RegisterNatives), so
-    //     pruning a peer would break registration and any Java-side
-    //     instantiation (fragment restore, framework lifecycle);
-    //   extra_java classes (layout inflation / reflection reach
-    //     them by name; they are the declared Java surface);
-    //   the P7Runnable carrier when submit blocks need it;
+    //   peer classes the native side reaches (p7_register_<i>
+    //     kept by gc-sections) plus peers the DEX closure of the
+    //     static roots reaches -- registration is lazy now
+    //     (create/leaf on native use, <clinit> nativeRegister on
+    //     Java-first instantiation), so an unreached peer prunes
+    //     with its register/create/glue instead of rooting the
+    //     whole library (deep-gc 2026-12-13). Peer roots are
+    //     therefore decided after the native link, in a fixpoint
+    //     with the DEX closure (see the link loop below);
+    //   extra_java classes only through the closure (peer @code
+    //     bodies and kept classes reference them; a layout /
+    //     reflection name still roots via manifest/named-string);
+    //   the P7Runnable carrier when the submit path survives
+    //     native pruning;
     //   META-INF/services providers of packaged archives
     //     (ServiceLoader instantiates by name);
     //   defined classes named exactly (dotted/slash) in packaged
     //     resource XML or in the .t sources (class_of /
     //     is-instance / reflection string literals).
+    // Static roots are computed here; peer/runnable roots and
+    // the prune itself wait for the native link fixpoint below.
     // Closure edges live in pruneDexClasses. A manifest component
     // or application class that resolves to no defined class is a
     // named build error, never a silently broken package; a
     // ServiceLoader provider with no converted class is named in
     // the log (it may legitimately come from another package).
+    std::vector<std::string> dexStaticRoots;
+    std::map<std::string, size_t> dexRootKinds;
+    std::set<std::string> dexDefinedNames;
     {
-        std::set<std::string> defined;
+        std::set<std::string>& defined=dexDefinedNames;
         std::map<std::string, const aster::dex::DexClass*> byBinary;
         for (const auto& cls : dexClasses) {
             defined.insert(cls.binaryName);
@@ -17112,15 +17142,13 @@ static int runBuildTApk(int argc,char**argv){
                         " lacks RegisterNatives target " + pm.dexName +
                         pm.descriptor);
         }
-        if (!noDexGc) {
-            std::vector<std::string> roots;
+        {
             std::set<std::string> rootSet;
-            std::map<std::string, size_t> rootKinds;
             auto addRoot = [&](const std::string& binary,
                                const char* kind) {
                 if (rootSet.insert(binary).second) {
-                    roots.push_back(binary);
-                    rootKinds[kind]++;
+                    dexStaticRoots.push_back(binary);
+                    dexRootKinds[kind]++;
                 }
             };
             for (const auto& cls : dexClasses)
@@ -17213,19 +17241,11 @@ static int runBuildTApk(int argc,char**argv){
                                                    fragment.mount);
                 walkNode(node);
             }
-            for (const auto& peer : peers) {
-                addRoot(peer.binaryName, "peer");
-                for (const auto& extra : peer.extraClasses)
-                    addRoot(extra.binaryName, "peer");
-            }
-            for (const auto& cls : extraJava.classes)
-                addRoot(cls.binaryName, "extra-java");
-            if (needRunnable) {
-                std::string packageBinary = packageName;
-                for (char& c : packageBinary)
-                    if (c == '.') c = '/';
-                addRoot(packageBinary + "/peer/P7Runnable", "runnable");
-            }
+            // Peer, extra_java and P7Runnable roots are NOT
+            // static (deep-gc): peers root from native
+            // reachability + DEX closure in the link fixpoint,
+            // extra_java only through the closure, P7Runnable
+            // only when the submit path survives native pruning.
             for (const auto& archive : archives) {
                 if (!archive.packaged) continue;
                 for (const std::string& provider :
@@ -17282,41 +17302,47 @@ static int runBuildTApk(int argc,char**argv){
                                      res.bytes.end());
                     scanText(text);
                 }
+                // .t sources are NOT token-scanned (deep-gc):
+                // @指代类/@导入Java declarations and @code bodies
+                // in dead basic-library classes name dependency
+                // classes (AppCompatActivity, RecyclerView, ...)
+                // that only a kept peer actually reaches, through
+                // its superclass/descriptor closure edges.
+                // Scanning the whole library rooted 17 such
+                // classes and their androidx closure in the
+                // template. A class-name string literal in live
+                // .t code roots through the .so string scan in
+                // the link fixpoint instead (the literal is in
+                // .rodata exactly when its function is kept).
+                // class_of / is-instance with a .t class-name
+                // literal: the native class map resolves the
+                // Chinese name to the peer binary name at runtime
+                // with no static DEX edge, so a quoted .t name in
+                // the sources roots its peer class. A computed
+                // (non-literal) name cannot be rooted statically;
+                // that shape is a registered deviation, same as
+                //拼接式 Class.forName.
                 for (const auto& file : files) {
                     std::vector<uint8_t> raw = p4ReadBytes(file);
-                    scanText(std::string(raw.begin(), raw.end()));
+                    std::string text(raw.begin(), raw.end());
+                    for (const auto& kv : degrade.tClassBinary) {
+                        if (!defined.count(kv.second)) continue;
+                        if (text.find("\"" + kv.first + "\"") !=
+                                std::string::npos ||
+                            text.find("[[" + kv.first + "]]") !=
+                                std::string::npos)
+                            addRoot(kv.second, "class-of");
+                    }
                 }
             }
-            aster::dex::DexGcResult gc =
-                aster::dex::pruneDexClasses(std::move(dexClasses),
-                                            roots);
-            dexClasses = std::move(gc.classes);
-            std::cerr << "aster build-t-apk: dex-gc kept "
-                      << gc.report.keptClasses << "/"
-                      << gc.report.totalClasses << " classes (roots "
-                      << gc.report.rootClasses << ":";
-            for (const auto& kv : rootKinds)
-                std::cerr << " " << kv.first << "=" << kv.second;
-            std::cerr << "; reflection-kept "
-                      << gc.report.reflectionKept << ", pruned "
-                      << gc.report.prunedNames.size() << ")\n";
-        } else {
-            std::cerr << "aster build-t-apk: dex-gc disabled "
-                         "(--no-dex-gc): "
-                      << dexClasses.size()
-                      << " classes shipped whole\n";
         }
     }
-    std::vector<aster::dex::DexFile> dexFiles=
-        aster::dex::emitDexFiles(dexClasses,{carrierBinary});
+    // DEX prune + emit are deferred to after the native link:
+    // peer roots come from gc-sections reachability, and the
+    // kept-peer set feeds back as nativeRegister roots, so the
+    // two pruners iterate to a fixpoint (link loop below).
+    std::vector<aster::dex::DexFile> dexFiles;
     std::vector<std::vector<uint8_t>> dexBytes;
-    for(const auto& f:dexFiles){
-        dexBytes.push_back(f.bytes);
-        std::cerr<<"aster build-t-apk: dex "<<f.bytes.size()<<" bytes, "
-                 <<f.classNames.size()<<" class(es):";
-        for(const auto& n:f.classNames)std::cerr<<" "<<n;
-        std::cerr<<"\n";
-    }
     std::vector<uint8_t> manifestBytes=aster::manifest::generateAxml(decl);
 
     // Layout records: 内容 text + 宽度/高度 in the .t encoding (-1 fill,
@@ -17904,13 +17930,8 @@ fn p4_show_text(text: ptr) : void {
         renames.push_back({name,prim.symbol});
     }
     bootstrap+="fn p4_on_create() : void {\n";
-    {
-        bool needEmbedded=false;
-        for(const auto& fn:result.functions)
-            if(p7IsEmbeddedExternal(fn.name))needEmbedded=true;
-        if(!peers.empty()||needEmbedded)
-            bootstrap+="    p7_peer_register_all(g_p4_env);\n";
-    }
+    // Peer registration is lazy (deep-gc): no eager register-all
+    // here; see p7PeerBootstrap.
     bootstrap+="    g_p4_width = "+std::to_string(layoutWidth)+";\n";
     bootstrap+="    g_p4_height = "+std::to_string(layoutHeight)+";\n";
     if(!eventSymbol.empty()&&!newSymbol.empty()){
@@ -18218,31 +18239,151 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             "nativeOnPermissionResult","nativeOnActivityResult",
             "nativeOnTaskEvent","nativeOnBroadcast","nativeOnUiResume",
             "nativeOnFrame"};
-        std::vector<std::string> gcKeep;
-        for(const char* m:kJniMethods)gcKeep.push_back(jniPrefix+m);
+        std::vector<std::string> gcKeepBase;
+        for(const char* m:kJniMethods)gcKeepBase.push_back(jniPrefix+m);
         // Driver-filled symbolic style-id globals: packaging assigns
         // the id after lowering, so the global is a resource
         // constant of the package (like an R.style field), kept
         // even when the referencing class is itself unreachable.
+        // A GC root, not an export: nothing looks it up by name.
         for(const auto& global:result.globals)
             if(global.name.rfind("__aster_cn_style_id_",0)==0)
-                gcKeep.push_back(global.name);
+                gcKeepBase.push_back(global.name);
+        // Deep-gc fixpoint (2026-12-13): peer registration is
+        // lazy, so which peers exist is decided by reachability
+        // from both sides at once. Native gc-sections keeps
+        // p7_register_<i> for peers native code reaches (create /
+        // leaf / selftest); those peers root the DEX prune. The
+        // DEX closure in turn keeps peers Java code references;
+        // those peers need their <clinit> nativeRegister glue
+        // kept and exported, which can keep more native code
+        // (glue -> .t methods -> leaf glue of further peers).
+        // Iterate link + DEX prune until the kept-peer set stops
+        // growing; it only grows, so this terminates, and the
+        // bound is a fail-closed guard, not an expected path.
+        // --no-dex-gc keeps every peer class, so every
+        // nativeRegister must bind: all peers are kept up front.
+        // --no-gc-sections keeps all native code, so native
+        // reachability says nothing: all peers root the DEX.
+        std::set<size_t> keptPeers;
+        if(noDexGc||noGcSections){
+            for(size_t i=0;i<peers.size();++i)keptPeers.insert(i);
+        }else{
+            std::set<std::string> staticRootSet(
+                dexStaticRoots.begin(),dexStaticRoots.end());
+            for(size_t i=0;i<peers.size();++i)
+                if(staticRootSet.count(peers[i].binaryName))
+                    keptPeers.insert(i);
+        }
+        auto peerRegisterSymbol=[&](size_t i){
+            return aster::dex::jniExportNameForBinary(
+                peers[i].binaryName,"nativeRegister");
+        };
         aster::GcReport gcReport;
-        linkSharedObjects(linkObjs,tempSo,"lib"+soName+".so",
-                          useRuntime
-                              ? std::vector<std::string>{
-                                    "liblog.so","libc.so","libdl.so"}
-                              : std::vector<std::string>{
-                                    "liblog.so","libandroid.so",
-                                    "libc.so","libm.so","libdl.so"},
-                          4096,!noGcSections,!noStrip,false,gcKeep,
-                          &gcReport);
-        if(!noGcSections){
-            if(gcReport.skipped)
+        aster::dex::DexGcResult dexGc;
+        bool haveDexGc=false;
+        std::vector<std::string> exportNames;
+        for(size_t iter=0;;++iter){
+            if(iter>peers.size()+2)
+                throw Error("build-t-apk: peer reachability "
+                            "fixpoint did not converge; refusing "
+                            "to package");
+            std::vector<std::string> gcKeep=gcKeepBase;
+            for(size_t i:keptPeers)
+                gcKeep.push_back(peerRegisterSymbol(i));
+            exportNames={"ANativeActivity_onCreate"};
+            if(useRuntime)exportNames.push_back("JNI_OnLoad");
+            for(const char* m:kJniMethods)
+                exportNames.push_back(jniPrefix+m);
+            for(size_t i:keptPeers)
+                exportNames.push_back(peerRegisterSymbol(i));
+            linkSharedObjects(linkObjs,tempSo,"lib"+soName+".so",
+                              useRuntime
+                                  ? std::vector<std::string>{
+                                        "liblog.so","libc.so","libdl.so"}
+                                  : std::vector<std::string>{
+                                        "liblog.so","libandroid.so",
+                                        "libc.so","libm.so","libdl.so"},
+                              4096,!noGcSections,!noStrip,false,gcKeep,
+                              &gcReport,
+                              exportAll?nullptr:&exportNames);
+            if(!noGcSections&&gcReport.skipped)
                 throw Error("build-t-apk: gc-sections skipped ("+
                             gcReport.skipReason+
                             "); refusing to package an unpruned .so "
                             "(pass --no-gc-sections to ship it whole)");
+            if(noDexGc)break;
+            std::set<size_t> nativePeers;
+            if(!noGcSections)
+                for(size_t i=0;i<peers.size();++i)
+                    if(gcReport.keptNames.count(
+                           "p7_register_"+std::to_string(i)))
+                        nativePeers.insert(i);
+            std::vector<std::string> roots=dexStaticRoots;
+            std::set<std::string> rootSet(roots.begin(),roots.end());
+            auto addPeerRoot=[&](size_t i){
+                if(rootSet.insert(peers[i].binaryName).second)
+                    roots.push_back(peers[i].binaryName);
+            };
+            for(size_t i:keptPeers)addPeerRoot(i);
+            for(size_t i:nativePeers)addPeerRoot(i);
+            const bool runnableRoot=needRunnable&&
+                (noGcSections||
+                 gcReport.keptNames.count("__aster_cn_t_submit")||
+                 gcReport.keptNames.count("p7_runnable_register"));
+            if(runnableRoot){
+                std::string packageBinary=packageName;
+                for(auto& c:packageBinary)if(c=='.')c='/';
+                std::string runnable=packageBinary+"/peer/P7Runnable";
+                if(rootSet.insert(runnable).second){
+                    roots.push_back(runnable);
+                    dexRootKinds["runnable"]=1;
+                }
+            }
+            {
+                // Class-name literals in kept native code
+                // (class_of / Class.forName arguments, FindClass
+                // names): a defined class whose binary or dotted
+                // name is a NUL-terminated string in the linked
+                // .so is resolved by name at runtime with no
+                // static DEX edge. Peer classes are excluded --
+                // their roots come from register reachability and
+                // the closure, and the class_of map would
+                // otherwise root every peer it names.
+                std::vector<uint8_t> soRaw=p4ReadBytes(tempSo);
+                std::string soText(soRaw.begin(),soRaw.end());
+                std::set<std::string> peerBinaries;
+                for(const auto& peer:peers)
+                    peerBinaries.insert(peer.binaryName);
+                size_t named=0;
+                for(const std::string& binary:dexDefinedNames){
+                    if(rootSet.count(binary)||
+                       peerBinaries.count(binary))continue;
+                    std::string dotted=binary;
+                    for(auto& c:dotted)if(c=='/')c='.';
+                    if(soText.find(binary+'\0')!=std::string::npos||
+                       soText.find(dotted+'\0')!=std::string::npos){
+                        rootSet.insert(binary);
+                        roots.push_back(binary);
+                        named++;
+                    }
+                }
+                if(named)dexRootKinds["named-string"]=named;
+            }
+            dexGc=aster::dex::pruneDexClasses(dexClasses,roots);
+            haveDexGc=true;
+            std::set<std::string> keptClassNames;
+            for(const auto& cls:dexGc.classes)
+                keptClassNames.insert(cls.binaryName);
+            std::set<size_t> grown=keptPeers;
+            grown.insert(nativePeers.begin(),nativePeers.end());
+            for(size_t i=0;i<peers.size();++i)
+                if(keptClassNames.count(peers[i].binaryName))
+                    grown.insert(i);
+            if(grown==keptPeers)break;
+            keptPeers=std::move(grown);
+        }
+        if(!noGcSections){
             std::cerr<<"aster build-t-apk: gc-sections kept "
                      <<gcReport.functionsKept<<"/"
                      <<gcReport.functionsTotal<<" functions ("
@@ -18256,17 +18397,84 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             // platform looks up must be a defined .dynsym entry.
             const std::set<std::string> defined=
                 p4DynsymDefinedNames(p4ReadBytes(tempSo));
-            std::vector<std::string> roots={"ANativeActivity_onCreate"};
-            if(useRuntime)roots.push_back("JNI_OnLoad");
-            roots.insert(roots.end(),gcKeep.begin(),gcKeep.end());
             std::string missing;
-            for(const auto& root:roots)
+            for(const auto& root:exportNames)
                 if(!defined.count(root))
                     missing+=(missing.empty()?"":", ")+root;
             if(!missing.empty())
                 throw Error("build-t-apk: gc-sections dropped entry "
                             "root(s) from .dynsym: "+missing+
                             "; refusing to package");
+            if(!exportAll)
+                std::cerr<<"aster build-t-apk: exports restricted "
+                         <<"to "<<exportNames.size()
+                         <<" platform entry name(s) in .dynsym\n";
+        }
+        // Final DEX class set: prune result, or the whole set
+        // under --no-dex-gc. Member pruning and debug strip are
+        // independent defaults with their own opt-outs.
+        std::vector<std::string> entryClasses=dexStaticRoots;
+        for(size_t i:keptPeers)
+            entryClasses.push_back(peers[i].binaryName);
+        if(haveDexGc){
+            std::set<std::string> extraBinaries;
+            for(const auto& cls:extraJava.classes)
+                extraBinaries.insert(cls.binaryName);
+            size_t extraKept=0;
+            for(const auto& cls:dexGc.classes)
+                if(extraBinaries.count(cls.binaryName))extraKept++;
+            std::cerr<<"aster build-t-apk: dex-gc kept "
+                     <<dexGc.report.keptClasses<<"/"
+                     <<dexGc.report.totalClasses<<" classes (roots "
+                     <<dexGc.report.rootClasses<<":";
+            for(const auto& kv:dexRootKinds)
+                std::cerr<<" "<<kv.first<<"="<<kv.second;
+            std::cerr<<" peer="<<keptPeers.size()
+                     <<" extra-java-kept="<<extraKept<<"/"
+                     <<extraJava.classes.size()
+                     <<"; reflection-kept "
+                     <<dexGc.report.reflectionKept<<", pruned "
+                     <<dexGc.report.prunedNames.size()<<")\n";
+            dexClasses=std::move(dexGc.classes);
+        }else{
+            std::cerr<<"aster build-t-apk: dex-gc disabled "
+                     <<"(--no-dex-gc): "<<dexClasses.size()
+                     <<" classes shipped whole\n";
+        }
+        if(!noMemberGc){
+            aster::dex::DexMemberGcReport member=
+                aster::dex::pruneDexMembers(dexClasses,entryClasses);
+            std::cerr<<"aster build-t-apk: dex member-gc kept "
+                     <<member.methodsKept<<"/"<<member.methodsTotal
+                     <<" methods, "<<member.fieldsKept<<"/"
+                     <<member.fieldsTotal<<" fields (empty methods "
+                     <<member.emptyMethodsPruned<<" pruned/"
+                     <<member.emptyMethodsKept<<" kept, empty "
+                     <<"classes kept "<<member.emptyClassesKept
+                     <<", code pruned "<<member.codeBytesPruned
+                     <<" bytes)\n";
+        }
+        if(!keepDexDebug){
+            size_t debugMethods=0;
+            for(auto& cls:dexClasses){
+                cls.sourceFile.clear();
+                for(auto& m:cls.methods)
+                    if(!m.debugPositions.empty()){
+                        m.debugPositions.clear();
+                        debugMethods++;
+                    }
+            }
+            std::cerr<<"aster build-t-apk: dex debug stripped "
+                     <<"(source files + line positions of "
+                     <<debugMethods<<" methods; --keep-dex-debug "
+                     <<"to keep)\n";
+        }
+        dexFiles=aster::dex::emitDexFiles(dexClasses,{carrierBinary});
+        for(const auto& f:dexFiles){
+            dexBytes.push_back(f.bytes);
+            std::cerr<<"aster build-t-apk: dex "<<f.bytes.size()
+                     <<" bytes, "<<f.classNames.size()
+                     <<" class(es)\n";
         }
     }catch(...){
         std::remove(tempObj.c_str());
@@ -18425,6 +18633,8 @@ int main(int argc,char**argv){
     const std::string cmd=canonicalCliCommand(argc>1?argv[1]:"");
     std::string output,soname;std::vector<std::string> needed,sources;bool pic=false,haveOutput=false,haveSoname=false,boundsCheck=false,debugLine=false,compactFrames=false,gcSections=false,stripSymtab=false,verbose=false;
     std::vector<std::string> gcKeep; // v0.23.82-dev: extra GC roots, see --gc-keep.
+    std::vector<std::string> exportOnly; // deep-gc: --export-only names (link-so)
+    bool haveExportOnly=false;
     // v0.23.54-dev: load-segment page size. 4096 is the default (and the historical
     // value); 16384 is required so an app with targetSdk >= 35 loads on Android 15+
     // 16 KB-page devices. Only these two are accepted.
@@ -18493,6 +18703,20 @@ int main(int argc,char**argv){
             else if(a=="--gc-sections")gcSections=true;
             else if(a=="--gc-keep"){if(i+1>=argc)return false;addGcKeep(argv[++i]);}
             else if(a.rfind("--gc-keep=",0)==0)addGcKeep(a.substr(10));
+            else if(a=="--export-only"){if(i+1>=argc)return false;haveExportOnly=true;
+                const std::string v=argv[++i];size_t at=0;
+                while(at<=v.size()){const size_t comma=v.find(',',at);
+                    const std::string name=v.substr(at,comma==std::string::npos?std::string::npos:comma-at);
+                    if(!name.empty())exportOnly.push_back(name);
+                    if(comma==std::string::npos)break;
+                    at=comma+1;}}
+            else if(a.rfind("--export-only=",0)==0){haveExportOnly=true;
+                const std::string v=a.substr(14);size_t at=0;
+                while(at<=v.size()){const size_t comma=v.find(',',at);
+                    const std::string name=v.substr(at,comma==std::string::npos?std::string::npos:comma-at);
+                    if(!name.empty())exportOnly.push_back(name);
+                    if(comma==std::string::npos)break;
+                    at=comma+1;}}
             else if(a=="--strip")stripSymtab=true;
             else if(a=="--verbose")verbose=true;
             else if(a=="-g"||a=="--debug-line")debugLine=true;
@@ -20991,7 +21215,8 @@ int main(int argc,char**argv){
             // many entry points must NOT pass --gc-sections, or its public
             // functions go away.
             if(!parseArgs(2)||sources.empty()||pic||boundsCheck||maxParseDepthOpt!=256||maxLoweringDepthOpt!=2048){std::cerr<<kUsage;return 2;}
-            linkSharedObjects(sources,output,soname,needed,pageSize,gcSections,stripSymtab,verbose,gcKeep);
+            linkSharedObjects(sources,output,soname,needed,pageSize,gcSections,stripSymtab,verbose,gcKeep,nullptr,
+                              haveExportOnly?&exportOnly:nullptr);
             return 0;
         }
         if(cmd!="build-elf"&&cmd!="build-pie"&&cmd!="build-obj"&&cmd!="build-so"){std::cerr<<kUsage;return 2;}

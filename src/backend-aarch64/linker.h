@@ -131,7 +131,19 @@ struct SoDynSpec {
     std::string soname;                            // DT_SONAME string (empty = no DT_SONAME)
     std::vector<std::string> needed;               // DT_NEEDED library names, in order
     std::vector<SoExport> exports;                 // defined functions, with .text offsets
+    // Defined functions kept out of .dynsym (export restriction,
+    // deep-gc 2026-12-13): internal calls, callback-table GOT
+    // slots and data relocations still resolve against them, but
+    // the loader cannot look them up by name. Empty = every
+    // defined function is exported (historical shape).
+    std::vector<SoExport> hiddenFuncs;
     std::vector<ObjectLayout::GlobalDef> globals;   // defined objects (kind 1 = .data, 2 = .bss)
+    // When restrictGlobals is set, only globals named here enter
+    // .dynsym; the rest keep their GOT slot (addressing is
+    // unchanged) but no dynamic name. TLS globals always enter
+    // (the TLSDESC relocation binds by dynsym index).
+    bool restrictGlobals=false;
+    std::set<std::string> exportedGlobals;
     std::vector<std::string> importFuncs;          // undefined functions, called through .plt
     std::vector<std::string> importObjects;        // undefined objects, addressed through .got
     std::vector<std::string> funcAddrRefs;         // defined functions referenced by address (callback tables)
@@ -277,6 +289,10 @@ struct GcReport {
     size_t functionsTotal=0, functionsKept=0, dataTotal=0, dataKept=0;
     size_t dataRelocsTotal=0, dataRelocsKept=0;
     uint64_t textBytesTotal=0, textBytesKept=0;
+    // Names of every symbol the pass kept (functions and data).
+    // build-t-apk derives its DEX peer roots from the kept
+    // p7_register_<i> names, so the report must name them.
+    std::set<std::string> keptNames;
 };
 
 void linkSharedObjects(const std::vector<std::string>& inputs,const std::string& output,
@@ -288,7 +304,13 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
                        // JNI_OnLoad (plus every __aster_init); --strip drops
                        // the source-level .symtab/.strtab from the output.
                        uint64_t pageSize=4096,bool gcSections=false,bool stripSymtab=false,bool verbose=false,
-                       const std::vector<std::string>& gcKeep={},GcReport* gcReport=nullptr);
+                       const std::vector<std::string>& gcKeep={},GcReport* gcReport=nullptr,
+                       // Export restriction: when non-null, only these
+                       // defined names enter .dynsym (everything else
+                       // is hidden, GOT/addressing unchanged). A name
+                       // the link does not define is an error, never
+                       // a silently missing export.
+                       const std::vector<std::string>* exportOnly=nullptr);
 
 std::string baseNameOf(const std::string& p);
 

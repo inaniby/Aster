@@ -1689,6 +1689,7 @@ struct GcStats {
     // skip: without it the kept counts stay 0 and --verbose would claim
     // "kept 0/N functions" for a .so that still holds all N.
     bool skipped=false; std::string skipReason;
+    std::set<std::string> keptNames;
 };
 static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
                                          const std::vector<std::string>& entryRoots){
@@ -1824,6 +1825,7 @@ static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
     }
     if(!valid){stats.skipped=true;stats.skipReason="unexpected object shape, nothing pruned";return stats;}
     for(const auto& n:nodes)if(n.live){
+        stats.keptNames.insert(n.name);
         if(n.isFunc){stats.functionsKept++;stats.textBytesKept+=n.size;}
         else {stats.dataKept++;if(n.section==2||n.section==5)stats.bssBytesKept+=n.size;else stats.dataBytesKept+=n.size;}
     }
@@ -2683,6 +2685,19 @@ void writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     const size_t nTls=tlsGlobals.size();
     const bool hasTdata=!spec.tls.empty(),hasTbss=spec.tbssSize>0,hasTls=hasTdata||hasTbss||nTls>0;
     const size_t nExp=spec.exports.size(),nDef=globals.size();
+    // Export restriction: hidden functions and (when
+    // restrictGlobals) unlisted globals stay out of .dynsym.
+    // Their GOT slots, relocations and internal references are
+    // resolved exactly as before; only the dynamic name goes.
+    std::vector<char> globalExported(nDef,1);
+    size_t nDefExp=nDef;
+    if(spec.restrictGlobals){
+        nDefExp=0;
+        for(size_t i=0;i<nDef;++i){
+            globalExported[i]=spec.exportedGlobals.count(globals[i].name)?1:0;
+            if(globalExported[i])nDefExp++;
+        }
+    }
     const size_t nIF=spec.importFuncs.size(),nIO=spec.importObjects.size(),nFunc=spec.funcAddrRefs.size();
     const bool hasDebugLine=!spec.debugLine.empty();
     const uint32_t gnuSymOffset=1, gnuBloomShift=6;
@@ -2696,7 +2711,7 @@ void writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     // green). TLSDESC is bionic's native arm64 model, the form NDK
     // clang emits; st_value = block offset, addend 0.
     struct GnuDef { int kind; size_t sourceIndex; uint32_t hash; uint32_t bucket; std::string name; };
-    const size_t nGnuDef=nExp+nDef+nTls;
+    const size_t nGnuDef=nExp+nDefExp+nTls;
     const uint32_t gnuBucketCount=(uint32_t)std::max<size_t>(1,nGnuDef/2);
     const uint32_t gnuBloomCount=[&](){uint32_t n=1;while(n<std::max<size_t>(1,(nGnuDef+7)/8))n<<=1;return n;}();
     // The TLS dynsym name is the variable's own name, as GNU ld emits,
@@ -2720,7 +2735,7 @@ void writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     }
     std::vector<GnuDef> gnuDefs; gnuDefs.reserve(nGnuDef);
     for(size_t i=0;i<nExp;++i){uint32_t h=gnuHashName(spec.exports[i].name.c_str());gnuDefs.push_back({0,i,h,h%gnuBucketCount,spec.exports[i].name});}
-    for(size_t i=0;i<nDef;++i){uint32_t h=gnuHashName(globals[i].name.c_str());gnuDefs.push_back({1,i,h,h%gnuBucketCount,globals[i].name});}
+    for(size_t i=0;i<nDef;++i)if(globalExported[i]){uint32_t h=gnuHashName(globals[i].name.c_str());gnuDefs.push_back({1,i,h,h%gnuBucketCount,globals[i].name});}
     for(size_t i=0;i<nTls;++i){uint32_t h=gnuHashName(tlsDynName[i].c_str());gnuDefs.push_back({2,i,h,h%gnuBucketCount,tlsDynName[i]});}
     std::stable_sort(gnuDefs.begin(),gnuDefs.end(),[](const GnuDef& a,const GnuDef& b){return a.bucket<b.bucket;});
     std::map<std::string,uint32_t> dynIndex;
@@ -2754,7 +2769,7 @@ void writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     auto addDynStr=[&](const std::string& s)->uint32_t{uint32_t o=(uint32_t)dynstr.size();dynstr+=s;dynstr.push_back('\0');return o;};
     std::vector<uint32_t> expName(nExp),glName(nDef),tlsName(nTls),ifName(nIF),ioName(nIO);
     for(size_t i=0;i<nExp;++i)expName[i]=addDynStr(spec.exports[i].name);
-    for(size_t i=0;i<nDef;++i)glName[i]=addDynStr(globals[i].name);
+    for(size_t i=0;i<nDef;++i)if(globalExported[i])glName[i]=addDynStr(globals[i].name);
     for(size_t i=0;i<nTls;++i)tlsName[i]=addDynStr(tlsDynName[i]);
     for(size_t i=0;i<nIF;++i)ifName[i]=addDynStr(spec.importFuncs[i]);
     for(size_t i=0;i<nIO;++i)ioName[i]=addDynStr(spec.importObjects[i]);
@@ -2808,7 +2823,7 @@ void writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     // ---- fixed layout (link-time vaddr == file offset, load base 0) ---------------------------
     const uint64_t textVaddr=pageSize,textOff=pageSize,textEnd=textOff+text.size();
     const uint64_t pltOff=alignUp(textEnd,16),pltSize=16*nIF;
-    const uint64_t nsym=1+nExp+nDef+nTls+nDynImp;
+    const uint64_t nsym=1+nExp+nDefExp+nTls+nDynImp;
     const uint64_t dynsymOff=alignUp(pltOff+pltSize,8),dynsymSize=nsym*sizeof(Sym);
     const uint64_t dynstrOff=dynsymOff+dynsymSize,dynstrSize=dynstr.size();
     const uint32_t nchain=(uint32_t)nsym,nbucket=nchain<3?3u:nchain;
@@ -2822,6 +2837,7 @@ void writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     // RELATIVE run, like the GLOB_DATs.
     std::set<std::string> definedNames;
     for(const auto& e:spec.exports)definedNames.insert(e.name);
+    for(const auto& e:spec.hiddenFuncs)definedNames.insert(e.name);
     for(const auto& g:globals)definedNames.insert(g.name);
     uint64_t nDataRelDefined=0,nDataRelImport=0;
     for(const auto& r:spec.dataRelocs)
@@ -2935,9 +2951,10 @@ void writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     if(nFunc>0){
         std::map<std::string,uint64_t> exportVaddr;
         for(const auto& e:spec.exports)exportVaddr[e.name]=textVaddr+e.offset;
+        for(const auto& e:spec.hiddenFuncs)exportVaddr[e.name]=textVaddr+e.offset;
         for(size_t i=0;i<nFunc;++i){
             const auto it=exportVaddr.find(spec.funcAddrRefs[i]);
-            if(it==exportVaddr.end())throw Error("internal error: FuncAddr target is not an exported function: "+spec.funcAddrRefs[i]);
+            if(it==exportVaddr.end())throw Error("internal error: FuncAddr target is not a defined function: "+spec.funcAddrRefs[i]);
             const uint64_t v=it->second;
             put64(got,8*(nDef+nIO+i),v);
             Rela r{};r.offset=gotVaddr+8*(nDef+nIO+i);r.info=1027;r.addend=(int64_t)v;relas.push_back(r);
@@ -2948,6 +2965,7 @@ void writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     {
         std::map<std::string,uint64_t> definedVaddr;
         for(const auto& e:spec.exports)definedVaddr[e.name]=textVaddr+e.offset;
+        for(const auto& e:spec.hiddenFuncs)definedVaddr[e.name]=textVaddr+e.offset;
         for(const auto& g:globals)
             definedVaddr[g.name]=(g.kind==1?dataVaddr:(g.kind==3?rodataVaddr:bssVaddr))+g.offset;
         std::vector<Rela> importRelas;
@@ -3120,6 +3138,7 @@ void writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     // ---- relocation resolution ---------------------------------------------------------------
     std::map<std::string,uint64_t> symbolVaddr;std::map<std::string,int> symbolKind;
     for(const auto& e:spec.exports){symbolVaddr[e.name]=textVaddr+e.offset;symbolKind[e.name]=0;}
+    for(const auto& e:spec.hiddenFuncs){symbolVaddr[e.name]=textVaddr+e.offset;symbolKind[e.name]=0;}
     for(const auto& kv:gatAddr){symbolVaddr[kv.first]=kv.second;symbolKind[kv.first]=3;}
     for(size_t i=0;i<nIF;++i){symbolVaddr[pltSymbol(spec.importFuncs[i])]=pltOff+16*i;symbolKind[pltSymbol(spec.importFuncs[i])]=0;}
     resolveRelocations(text,pending,symbolVaddr,symbolKind,textVaddr);
@@ -3127,6 +3146,7 @@ void writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     // ---- source-level .symtab/.strtab --------------------------------------------------------
     std::vector<OutSym> outSymbols;
     for(size_t i=0;i<nExp;++i)if(spec.exports[i].name.compare(0,8,"__aster_")!=0)outSymbols.push_back({spec.exports[i].name,0,spec.exports[i].offset,spec.exports[i].size});
+    for(const auto& e:spec.hiddenFuncs)if(e.name.compare(0,8,"__aster_")!=0)outSymbols.push_back({e.name,0,e.offset,e.size});
     for(size_t i=0;i<nDef;++i)outSymbols.push_back({globals[i].name,globals[i].kind,globals[i].offset,globals[i].size});
     // v0.23.82-dev (--strip): no source-level table at all — the layout
     // below then places .shstrtab where .symtab would have started, and
@@ -3148,6 +3168,7 @@ void writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
         std::map<std::string,uint64_t> symVaddr;
         symVaddr[".text"]=textVaddr;
         for(const auto& e:spec.exports)symVaddr[e.name]=textVaddr+e.offset;
+        for(const auto& e:spec.hiddenFuncs)symVaddr[e.name]=textVaddr+e.offset;
         for(const auto& g:globals)symVaddr[g.name]=(g.kind==1?dataVaddr:(g.kind==3?rodataVaddr:bssVaddr))+g.offset;
         for(const auto& p:spec.debugInfoPatches){
             auto it=symVaddr.find(p.symbol);
@@ -3167,6 +3188,7 @@ void writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
         std::map<std::string,uint64_t> symVaddr;
         symVaddr[".text"]=textVaddr;
         for(const auto& e:spec.exports)symVaddr[e.name]=textVaddr+e.offset;
+        for(const auto& e:spec.hiddenFuncs)symVaddr[e.name]=textVaddr+e.offset;
         for(const auto& g:globals)symVaddr[g.name]=(g.kind==1?dataVaddr:(g.kind==3?rodataVaddr:bssVaddr))+g.offset;
         for(const auto& p:spec.ehFramePatches){
             auto it=symVaddr.find(p.symbol);
@@ -3348,7 +3370,8 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
                        // JNI_OnLoad (plus every __aster_init); --strip drops
                        // the source-level .symtab/.strtab from the output.
                        uint64_t pageSize,bool gcSections,bool stripSymtab,bool verbose,
-                       const std::vector<std::string>& gcKeep,GcReport* gcReport){
+                       const std::vector<std::string>& gcKeep,GcReport* gcReport,
+                       const std::vector<std::string>* exportOnly){
     if(inputs.empty())throw Error("link-so requires at least one input object");
     std::vector<ParsedObject> parsedObjects;
     parsedObjects.reserve(inputs.size());
@@ -3369,6 +3392,7 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
             gcReport->dataRelocsKept=gcStats.dataRelocsKept;
             gcReport->textBytesTotal=gcStats.textBytesTotal;
             gcReport->textBytesKept=gcStats.textBytesKept;
+            gcReport->keptNames=gcStats.keptNames;
         }
         if(verbose){
             if(gcStats.skipped)
@@ -3591,6 +3615,32 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
     for(const auto& r:mergedDataRelocs){
         if(defFuncs.count(r.symbol)||defObjs.count(r.symbol))continue;
         if(impO.insert(r.symbol).second)spec.importObjects.push_back(r.symbol);
+    }
+    if(exportOnly){
+        // Export restriction (deep-gc): only the named defined
+        // symbols enter .dynsym; the rest are hidden. A named
+        // symbol this link does not define is a caller bug (the
+        // platform would look it up and not find it), so fail
+        // closed naming it instead of shipping without it.
+        std::set<std::string> want(exportOnly->begin(),exportOnly->end());
+        std::vector<SoExport> keptExports;
+        for(const auto& e:spec.exports){
+            if(want.count(e.name))keptExports.push_back(e);
+            else spec.hiddenFuncs.push_back(e);
+        }
+        spec.exports=std::move(keptExports);
+        spec.restrictGlobals=true;
+        for(const auto& g:spec.globals)
+            if(want.count(g.name))spec.exportedGlobals.insert(g.name);
+        std::set<std::string> defined;
+        for(const auto& e:spec.exports)defined.insert(e.name);
+        for(const auto& e:spec.hiddenFuncs)defined.insert(e.name);
+        for(const auto& g:spec.globals)defined.insert(g.name);
+        for(const auto& name:want)
+            if(!defined.count(name))
+                throw Error("export restriction names symbol '"+name+
+                            "' which this link does not define; "
+                            "refusing to ship without the export");
     }
     if(spec.exports.empty())throw Error("shared object must export at least one function");
     // v0.23.82-dev: auto-emit DT_NEEDED for extern NDK/system imports, the

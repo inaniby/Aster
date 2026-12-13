@@ -439,4 +439,12 @@ std::string jniExportName(const std::string& packageName,
     return out;
 }
 
+std::string jniExportNameForBinary(const std::string& binaryName,
+                                   const std::string& methodName) {
+    if (binaryName.empty() || methodName.empty())
+        detail::fail("jni export name needs a class and method name");
+    return "Java_" + jniEscape(binaryName) + "_" +
+           jniEscape(methodName);
+}
+
 }  // namespace aster::dex
