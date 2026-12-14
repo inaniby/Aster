@@ -5674,6 +5674,18 @@ Report verifyApk(const std::string& path,
                     if (soHasString(m->name) &&
                         soHasString(m->descriptor))
                         continue;
+                    // Packed fill blob evidence (slim
+                    // 2026-12-14): the register table is built
+                    // at runtime from a "name|sig|name|sig"
+                    // blob, so the adjacent pair in the .so
+                    // bytes is the RegisterNatives evidence.
+                    if (soBytes.find(m->name + "|" +
+                                     m->descriptor + "|") !=
+                            std::string::npos ||
+                        soBytes.find(m->name + "|" +
+                                     m->descriptor + '\0') !=
+                            std::string::npos)
+                        continue;
                     // JNI name lookup (JNI spec "Resolving
                     // Native Method Names"): a native method
                     // also binds when the .so exports

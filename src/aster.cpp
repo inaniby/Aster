@@ -15229,12 +15229,13 @@ static std::string p7PeerBootstrap(
     if (registerOut) {
         reg += "// P7 peer registration (generated; own TU, see "
                "p7PeerBootstrap)\n"
-               "extern fn p7_native_set(table: ptr, i: i32, "
-               "name: ptr, sig: ptr, fn_ptr: ptr) : i32;\n"
+               "extern fn p7_fill_common(table: ptr, blob: ptr, "
+               "addrs: ptr, count: i32) : i32;\n"
                "extern fn p7_register_common(env: ptr, "
                "class_slot: ptr, binary: ptr, table: ptr, "
                "fill: ptr) : i32;\n"
-               "extern fn p7_native_release_addr() : ptr;\n";
+               "extern fn p7_native_release(env: ptr, clazz: ptr, "
+               "handle: i64) : void;\n";
         std::set<std::string> addrDeclared;
         for (const auto& peer : peers)
             for (const auto& pm : peer.methods) {
@@ -15243,7 +15244,7 @@ static std::string p7PeerBootstrap(
                     continue;
                 if (addrDeclared.insert(pm.glueFn).second)
                     reg += "extern fn " + pm.glueFn +
-                           "_addr() : ptr;\n";
+                           "(env: ptr) : void;\n";
             }
     }
     out += "// P7a peer glue (generated; see p7DerivePeers)\n";
@@ -15524,7 +15525,6 @@ fn p7_release_handle(env: ptr, handle: i64) : void {
 fn p7_native_release(env: ptr, clazz: ptr, handle: i64) : void {
     p7_release_handle(env, handle);
 }
-fn p7_native_release_addr() : ptr { return ptr(p7_native_release); }
 fn p7_alloc_slot(native: ptr, ref: ptr) : i64 {
     let z: ptr = 0;
     let i: i64 = 0;
@@ -15582,6 +15582,43 @@ fn p7_native_set(table: ptr, i: i32, name: ptr, sig: ptr, fn_ptr: ptr) : i32 {
     *(e + 8) = sig;
     *(e + 16) = fn_ptr;
     return i + 1;
+}
+// Slim (2026-12-14): data-driven table fill. Each peer's entries
+// are one packed blob ("name|sig|name|sig...") plus an address
+// table whose slots are the weak-patch sites for pruned glue
+// (null slots skip, same semantics as p7_native_set above).
+// Replaces per-entry fill code (~104 B/entry) and the per-glue
+// _addr() accessors (40 B each).
+fn p7_fill_common(table: ptr, blob: ptr, addrs: ptr, count: i32) : i32 {
+    let tn: i32 = 0;
+    let pos: i64 = 0;
+    let name_buf: u8[256] = 0;
+    let sig_buf: u8[256] = 0;
+    let i: i32 = 0;
+    while (i < count) {
+        let n: i64 = 0;
+        while (load_u8(blob + i32(pos)) != 124) {
+            store_u8(ptr(&name_buf[0]) + i32(n), load_u8(blob + i32(pos)));
+            n = n + 1;
+            pos = pos + 1;
+        }
+        store_u8(ptr(&name_buf[0]) + i32(n), 0);
+        pos = pos + 1;
+        n = 0;
+        while (load_u8(blob + i32(pos)) != 0 &&
+               load_u8(blob + i32(pos)) != 124) {
+            store_u8(ptr(&sig_buf[0]) + i32(n), load_u8(blob + i32(pos)));
+            n = n + 1;
+            pos = pos + 1;
+        }
+        store_u8(ptr(&sig_buf[0]) + i32(n), 0);
+        if (load_u8(blob + i32(pos)) == 124) { pos = pos + 1; }
+        tn = p7_native_set(table, tn, ptr(&name_buf[0]),
+                           ptr(&sig_buf[0]),
+                           load_ptr(addrs + i * 8));
+        i = i + 1;
+    }
+    return tn;
 }
 // Shared peer registration (slim 2026-12-14): every
 // p7_register_<i> used to carry this FindClass/global-ref/
@@ -15902,9 +15939,6 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                 }
             }
             out += "}\n";
-            out += "fn " + pm.glueFn +
-                   "_addr() : ptr { return ptr(" + pm.glueFn +
-                   "); }\n";
         }
     }
     // Per-peer class globals, registration, creation.
@@ -15935,22 +15969,42 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
         std::string failName = "\"" + p4EscapeAstString(peer.tName) +
                                "\"";
         if (!staticHolder) {
-            regOut += "fn p7_fill_" + idx + "(t: ptr) : i32 {\n"
-                      "    let tn: i32 = 0;\n"
-                      "    tn = p7_native_set(t, tn, "
-                      "\"nativeRelease\", \"(J)V\", "
-                      "p7_native_release_addr());\n";
+            // Packed blob + address table (see p7_fill_common).
+            // A name/descriptor containing '|' or longer than
+            // the 255-byte parse buffers cannot ride the blob;
+            // fail closed rather than emit a corrupt table.
+            std::string blob = "nativeRelease|(J)V";
+            std::string addrFields = "a0: ptr";
+            std::string addrInit = "p7_native_release";
+            size_t entryCount = 1;
             for (size_t mi = 0; mi < peer.methods.size(); ++mi) {
                 const P7PeerMethod& pm = peer.methods[mi];
                 if (keptGlueFilter &&
                     !keptGlueFilter->count(pm.glueFn))
                     continue;
-                regOut += "    tn = p7_native_set(t, tn, \"" +
-                          p4EscapeAstString(pm.dexName) +
-                          "\", \"" + pm.descriptor + "\", " +
-                          pm.glueFn + "_addr());\n";
+                if (pm.dexName.find('|') != std::string::npos ||
+                    pm.descriptor.find('|') != std::string::npos ||
+                    pm.dexName.size() > 255 ||
+                    pm.descriptor.size() > 255)
+                    throw Error("build-t-apk: peer method name/"
+                                "descriptor cannot ride the "
+                                "packed fill blob: " + pm.dexName);
+                blob += "|" + pm.dexName + "|" + pm.descriptor;
+                addrFields += ", a" + std::to_string(entryCount) +
+                              ": ptr";
+                addrInit += ", " + pm.glueFn;
+                entryCount++;
             }
-            regOut += "    return tn;\n}\n";
+            regOut += "struct P7Addrs" + idx + " { " + addrFields +
+                      " }\n";
+            regOut += "let g_p7_addrs_" + idx + ": P7Addrs" + idx +
+                      " = P7Addrs" + idx + " { " + addrInit +
+                      " };\n";
+            regOut += "fn p7_fill_" + idx + "(t: ptr) : i32 {\n"
+                      "    return p7_fill_common(t, \"" +
+                      p4EscapeAstString(blob) +
+                      "\", ptr(&g_p7_addrs_" + idx + "), " +
+                      std::to_string(entryCount) + ");\n}\n";
         }
         regOut += "fn p7_register_" + idx + "(env: ptr) : i32 {\n"
                   "    let z: ptr = 0;\n"
