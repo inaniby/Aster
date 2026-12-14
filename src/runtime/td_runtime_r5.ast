@@ -185,28 +185,28 @@ fn td_rt_android_probe() : void {
     let h: ptr = dlopen("libandroid.so", 2);
     g_td_rt_android_handle = h;
     if (h == ptr(0)) { return; }
-    g_td_rt_android_fns[0] = i64(dlsym(h, "ALooper_forThread"));
-    g_td_rt_android_fns[1] = i64(dlsym(h, "ALooper_prepare"));
-    g_td_rt_android_fns[2] = i64(dlsym(h, "AInputQueue_attachLooper"));
-    g_td_rt_android_fns[3] = i64(dlsym(h, "AInputQueue_detachLooper"));
-    g_td_rt_android_fns[4] = i64(dlsym(h, "AInputQueue_getEvent"));
-    g_td_rt_android_fns[5] = i64(dlsym(h, "AInputQueue_preDispatchEvent"));
-    g_td_rt_android_fns[6] = i64(dlsym(h, "AInputQueue_finishEvent"));
-    g_td_rt_android_fns[7] = i64(dlsym(h, "AInputEvent_getType"));
-    g_td_rt_android_fns[8] = i64(dlsym(h, "AKeyEvent_getAction"));
-    g_td_rt_android_fns[9] = i64(dlsym(h, "AKeyEvent_getKeyCode"));
-    g_td_rt_android_fns[10] = i64(dlsym(h, "AMotionEvent_getAction"));
-    g_td_rt_android_fns[11] = i64(dlsym(h, "AMotionEvent_getX"));
-    g_td_rt_android_fns[12] = i64(dlsym(h, "AMotionEvent_getY"));
-    g_td_rt_android_fns[13] = i64(dlsym(h, "ANativeActivity_finish"));
-    g_td_rt_android_fns[14] = i64(dlsym(h, "ANativeWindow_getWidth"));
-    g_td_rt_android_fns[15] = i64(dlsym(h, "ANativeWindow_getHeight"));
-    g_td_rt_android_fns[16] = i64(dlsym(h, "ANativeWindow_getFormat"));
-    g_td_rt_android_fns[17] = i64(dlsym(h, "ANativeWindow_setBuffersGeometry"));
-    g_td_rt_android_fns[18] = i64(dlsym(h, "ANativeWindow_lock"));
-    g_td_rt_android_fns[19] = i64(dlsym(h, "ANativeWindow_unlockAndPost"));
-    g_td_rt_android_fns[20] = i64(dlsym(h, "ANativeWindow_fromSurface"));
-    g_td_rt_android_fns[21] = i64(dlsym(h, "ANativeWindow_release"));
+    // Slim (2026-12-14): packed name table + loop instead of 22
+    // straight-line dlsym stores (~84 B of .text per slot). Order
+    // is the slot order documented above; a missing name leaves
+    // its slot null exactly as the straight-line form did.
+    let names: ptr = "ALooper_forThread|ALooper_prepare|AInputQueue_attachLooper|AInputQueue_detachLooper|AInputQueue_getEvent|AInputQueue_preDispatchEvent|AInputQueue_finishEvent|AInputEvent_getType|AKeyEvent_getAction|AKeyEvent_getKeyCode|AMotionEvent_getAction|AMotionEvent_getX|AMotionEvent_getY|ANativeActivity_finish|ANativeWindow_getWidth|ANativeWindow_getHeight|ANativeWindow_getFormat|ANativeWindow_setBuffersGeometry|ANativeWindow_lock|ANativeWindow_unlockAndPost|ANativeWindow_fromSurface|ANativeWindow_release";
+    let buf: u8[40] = 0;
+    let pos: i64 = 0;
+    let i: i32 = 0;
+    while (i < 22) {
+        let n: i64 = 0;
+        while (load_u8(ptr(i64(names) + pos)) != 0 &&
+               load_u8(ptr(i64(names) + pos)) != 124) {
+            store_u8(ptr(i64(ptr(&buf[0])) + n),
+                     load_u8(ptr(i64(names) + pos)));
+            n = n + 1;
+            pos = pos + 1;
+        }
+        store_u8(ptr(i64(ptr(&buf[0])) + n), 0);
+        if (load_u8(ptr(i64(names) + pos)) == 124) { pos = pos + 1; }
+        g_td_rt_android_fns[i] = i64(dlsym(h, ptr(&buf[0])));
+        i = i + 1;
+    }
 }
 
 fn td_rt_android_fn(idx: i32) : ptr {
