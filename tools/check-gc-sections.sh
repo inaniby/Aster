@@ -124,9 +124,12 @@ if [ -n "${ASTER_OLD:-}" ]; then
     if ! "$ASTER_OLD" --help 2>&1 | grep -q -- "--gc-weak"; then
         OLD_NO_RUNTIME_GC=1
     fi
-    # Round 5 has no new flag; the greeting build log line is
-    # the capability probe, checked in section 9 itself.
-    OLD_NO_ROUND5=1
+    # Round 5 has no new flag; its link log line in the binary
+    # is the capability probe (a static-leaf old binary already
+    # compacts, so its old-fail section must not run).
+    if ! grep -aq "NOP compaction" "$ASTER_OLD"; then
+        OLD_NO_ROUND5=1
+    fi
 fi
 
 # Independent ELF64 reader (section headers + .dynsym + .rela.dyn
@@ -1328,5 +1331,39 @@ grep -q "^count __aster_cn_class_thunk_ 2$" "$WORK/slot.probe" \
     || fail "slot probe verify"
 pass "R2 vtable slots: dispatched kept, undispatched weakened, verify PASS"
 
+
+# --- 11. joint peer method-level + icon closure ---------------
+grep -q "joint peer method-level" "$WORK/greeting-report.out" \
+    || fail "joint peer method-level pass not in build log"
+grep -q "joint-gc forwarding glue kept" "$WORK/greeting-report.out" \
+    || fail "joint forwarding glue line missing"
+grep -q "built-in launcher icon pruned" "$WORK/greeting-report.out" \
+    || fail "unreferenced built-in icon not pruned"
+python3 - "$WORK/greeting-report.apk" <<'PYEOF'
+import sys, zipfile
+names = zipfile.ZipFile(sys.argv[1]).namelist()
+assert not any("ic_launcher" in n for n in names), names
+print("icon entry absent ok")
+PYEOF
+pass "joint pass + icon closure: no ic_launcher entry, verify PASS above"
+if [ -n "${ASTER_OLD:-}" ]; then
+    "$ASTER_OLD" build-t-apk --carrier activity \
+        --package com.example.greeting --label 问候 \
+        --so-name greeting examples/t-greeting/main.t \
+        -o "$WORK/greeting-old-icon.apk" \
+        > "$WORK/greeting-old-icon.out" 2>&1 \
+        || { cat "$WORK/greeting-old-icon.out"; \
+             fail "old greeting icon build"; }
+    if grep -q "joint peer method-level" "$WORK/greeting-old-icon.out"; then
+        fail "old binary runs joint pass (old-fail shape gone)"
+    fi
+    python3 - "$WORK/greeting-old-icon.apk" <<'PYEOF'
+import sys, zipfile
+names = zipfile.ZipFile(sys.argv[1]).namelist()
+assert any("ic_launcher" in n for n in names), names
+print("old icon entry present ok")
+PYEOF
+    pass "old binary: no joint pass, icon shipped unreferenced"
+fi
 
 echo "ALL PASS: check-gc-sections"
