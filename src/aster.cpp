@@ -11349,24 +11349,35 @@ static std::string p7PeerBinary(
     }
     std::set<std::string> visiting;
     int depth = p7PeerDepth(name, byName, visiting);
-    std::string prefix = std::to_string(depth);
-    prefix = std::string(3 - prefix.size(), '0') + prefix;
-    // R9 slim: the name tail is a 40-bit FNV-1a hash (10 hex)
-    // instead of the full UTF-8 hex of the .t class name (6 hex
-    // per Chinese character). The binary name is repeated in the
-    // DEX string pool, FindClass strings, log strings and the
-    // nativeRegister export names, so the tail length is paid
-    // dozens of times per kept peer. The depth prefix stays (DEX
-    // superclass ordering). A hash collision between two class
-    // names is a build error, never a silent alias: the registry
-    // below is process-wide, and one aster invocation builds one
-    // package, so a second name claiming a binary name is a real
-    // collision. The size report keeps the binary -> .t mapping.
+    // R5 slim: the depth prefix is one base-36 digit (depths
+    // past 35 keep the old zero-padded three-digit form, a
+    // different length so the forms cannot collide).
+    std::string prefix;
+    if (depth >= 0 && depth < 36) {
+        const char* digits = "0123456789abcdefghijklmnopqrstuvwxyz";
+        prefix = std::string(1, digits[depth]);
+    } else {
+        prefix = std::to_string(depth);
+        if (prefix.size() < 3)
+            prefix = std::string(3 - prefix.size(), '0') + prefix;
+    }
+    // R9 slim: the name tail is an FNV-1a hash instead of the
+    // full UTF-8 hex of the .t class name (6 hex per Chinese
+    // character); R5 shortens it to 24 bits (6 hex). The binary
+    // name is repeated in the DEX string pool, FindClass
+    // strings, log strings and the nativeRegister export names,
+    // so the tail length is paid dozens of times per kept peer.
+    // The depth prefix stays (DEX superclass ordering). A hash
+    // collision between two class names is a build error, never
+    // a silent alias: the registry below is process-wide, and
+    // one aster invocation builds one package, so a second name
+    // claiming a binary name is a real collision. The size
+    // report keeps the binary -> .t mapping.
     uint64_t h = 1469598103934665603ull;
     for (unsigned char c : name) { h ^= c; h *= 1099511628211ull; }
-    char tail[11];
-    std::snprintf(tail, sizeof tail, "%010llx",
-                  (unsigned long long)(h & 0xffffffffffull));
+    char tail[7];
+    std::snprintf(tail, sizeof tail, "%06llx",
+                  (unsigned long long)(h & 0xffffffull));
     std::string binary = packageBinary + "/peer/P" + prefix + tail;
     static std::map<std::string, std::string> claimed;
     auto it = claimed.find(binary);
