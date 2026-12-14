@@ -4794,6 +4794,22 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
         uint64_t gotSites = 0, directSites = 0, weakSites = 0;
         uint64_t branchSites = 0, badBranches = 0, firstBadBranch = 0;
         uint64_t badSites = 0, firstBad = 0;
+        // Context-seed exception-clear audit (bench device
+        // crash 2026-12-14): the bootstrap probes a peer class
+        // for a "context" field via JNI GetFieldID (jni.h
+        // index 94). On a peer without that field GetFieldID
+        // returns null AND leaves NoSuchFieldError pending;
+        // JNI rules require ExceptionCheck/ExceptionClear
+        // before any further JNI call, or ART aborts with
+        // "No pending exception expected". The buggy shape
+        // tested the null result first with short-circuit ||
+        // and branched around the check call. Audit from the
+        // bytes alone: an ADRP/ADD xref to the exact string
+        // "context" is the probe site; after the indirect
+        // GetFieldID call (BLR) a direct BL (the check/clear
+        // helper) must appear before any conditional branch
+        // that could skip it.
+        uint64_t seedSites = 0, badSeedSites = 0, firstBadSeed = 0;
         // Scan ranges: SHF_EXECINSTR sections when a section
         // header table exists (the exec PT_LOAD also covers
         // .dynsym/.dynstr, whose bytes decode as bogus
@@ -4911,6 +4927,44 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
                         badSites++;
                     }
                 }
+                // Context-seed probe site? (see seedSites note)
+                {
+                    uint64_t strOff = 0;
+                    if (vaddrToOff(target, strOff) &&
+                        b.ok(size_t(strOff), 8) &&
+                        b.u32(size_t(strOff)) == 0x746e6f63u &&
+                        b.u32(size_t(strOff) + 4) == 0x00747865u) {
+                        // "context\0" little-endian.
+                        seedSites++;
+                        bool sawBlr = false, cleared = false;
+                        for (uint64_t k = 1; k <= 80; k++) {
+                            uint64_t iva = va + k * 4;
+                            uint64_t ioff = 0;
+                            if (!inExec(iva) ||
+                                !vaddrToOff(iva, ioff) ||
+                                !b.ok(size_t(ioff), 4))
+                                break;
+                            uint32_t iw = b.u32(size_t(ioff));
+                            if (!sawBlr) {
+                                if ((iw & 0xfffffc1fu) == 0xd63f0000u)
+                                    sawBlr = true;  // BLR: GetFieldID
+                                continue;
+                            }
+                            if ((iw >> 26) == 0x25) {  // BL: check call
+                                cleared = true;
+                                break;
+                            }
+                            if ((iw >> 24) == 0x54 && !(iw & 0x10u))
+                                break;  // B.cond skips the check
+                            if ((iw & 0xfffffc1fu) == 0xd65f0000u)
+                                break;  // RET with exception pending
+                        }
+                        if (!cleared) {
+                            if (!badSeedSites) firstBadSeed = va;
+                            badSeedSites++;
+                        }
+                    }
+                }
             }
         }
         bool addrOk = relaOk && badSites == 0 && badBranches == 0;
@@ -4942,6 +4996,19 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
                                        num(branchSites) +
                                        " PC-relative branch(es) "
                                        "in executable image");
+        ck.check(name + " context-seed exception clear",
+                 badSeedSites == 0,
+                 badSeedSites
+                     ? num(badSeedSites) +
+                           " context-field probe site(s) branch "
+                           "around the JNI exception check after "
+                           "GetFieldID, leaving NoSuchFieldError "
+                           "pending (ART abort shape), first at "
+                           "vaddr " +
+                           num(firstBadSeed)
+                     : num(seedSites) +
+                           " context-field probe site(s) clear "
+                           "the JNI exception before branching");
     }
     // P5c HAL structure (ops tables / descriptors / manifest /
     // wrapper call sites), from the same parsed dynsym+relocations.

@@ -14493,6 +14493,11 @@ fn p7_proxy_receiver(env: ptr, native: ptr, binary: ptr,
 // Activity at peer creation; peers without the field probe
 // fail with a cleared exception and are untouched, and a
 // context set by a @code constructor is never overwritten.
+// p4_check MUST come first in the fid test below: ||
+// short-circuits, so `fid == z || p4_check(...)` returned
+// with the NoSuchFieldError still pending on peers without
+// a context field (bench 2026-12-14: ART abort "No pending
+// exception expected" at the next JNI call).
 // GetObjectField index 95 offset 760, SetObjectField index
 // 104 offset 832 (NDK jni.h, asserted by
 // check-p4-jni-offsets.py).
@@ -14502,7 +14507,7 @@ fn p7_seed_context_field(env: ptr, peer: ptr, cls: ptr) : void {
     let get_field: fn(ptr, ptr, ptr, ptr) : ptr = p4_fn(env, 752);
     let fid: ptr = get_field(env, cls, "context",
                              "Landroid/content/Context;");
-    if (fid == z || p4_check(env) != 0) { return; }
+    if (p4_check(env) != 0 || fid == z) { return; }
     let get_obj: fn(ptr, ptr, ptr) : ptr = p4_fn(env, 760);
     let cur: ptr = get_obj(env, peer, fid);
     if (p4_check(env) != 0 || cur != z) { return; }
@@ -18335,7 +18340,7 @@ fn p4_capture_activity(env: ptr, activity: ptr) : void {
     }
     let new_global: fn(ptr, ptr) : ptr = p4_fn(env, 168);
     let global: ptr = new_global(env, activity);
-    if (global == z || p4_check(env) != 0) {
+    if (p4_check(env) != 0 || global == z) {
         p4_show_log("p4 show: activity global ref FAILED, keeping local ref");
         g_p4_activity = p7_note_known_ref(activity);
         return;

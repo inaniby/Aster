@@ -117,6 +117,7 @@ OLD_NO_SLIM=0
 OLD_NO_SLIM4=0
 OLD_NO_SLIM5=0
 OLD_NO_COMPRESS=0
+OLD_NO_SEEDCLEAR=0
 if [ -n "${ASTER_OLD:-}" ]; then
     if ! "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--no-gc-sections"; then
         OLD_NO_NATIVE_GC=1
@@ -163,6 +164,11 @@ if [ -n "${ASTER_OLD:-}" ]; then
     # in build-t-apk help is the capability probe.
     if ! "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--no-compress"; then
         OLD_NO_COMPRESS=1
+    fi
+    # Context-seed exception clear (2026-12-14 bench device
+    # abort): the verifier diagnostic string is the probe.
+    if ! grep -aq "context-seed exception clear" "$ASTER_OLD"; then
+        OLD_NO_SEEDCLEAR=1
     fi
 fi
 
@@ -1900,6 +1906,61 @@ assert "extractNativeLibs".encode("utf-16-le") not in manifest
 print("old all-stored ok")
 PYEOF
     pass "old binary: no --no-compress, all entries STORED, no extractNativeLibs"
+fi
+
+# --- 17. context-seed exception clear (bench abort 2026-12-14) ------
+# A window subclass with a code leaf: its peer has no "context"
+# field, so the creation-time GetFieldID probe throws
+# NoSuchFieldError. The buggy bootstrap tested the null fid
+# before p4_check with short-circuit ||, leaving the exception
+# pending; ART aborted at the next JNI call. New shape checks
+# (and clears) first; the verifier audits the probe site in
+# the .so bytes.
+cat > "$WORK/seedprobe.t" <<'EOF'
+包名 示例.种子探针
+类 主窗口
+    方法 数到文本(值 : 长整数) : 文本
+        code return String.valueOf(#值);
+    结束 方法
+    事件 主窗口:创建完毕()
+        显示问候(数到文本(42))
+    结束 事件
+结束 类
+EOF
+"$ASTER" build-t-apk --carrier activity \
+    --package com.example.seedprobe --label seedprobe \
+    --so-name seedprobe \
+    "$WORK/seedprobe.t" -o "$WORK/seedprobe.apk" \
+    > "$WORK/seedprobe.out" 2>&1 \
+    || { cat "$WORK/seedprobe.out"; fail "seedprobe build"; }
+"$ASTER" verify-t-apk "$WORK/seedprobe.apk" \
+    > "$WORK/seedprobe.verify" 2>&1 \
+    || { cat "$WORK/seedprobe.verify"; fail "seedprobe verify"; }
+grep -q "PASS .* context-seed exception clear" \
+    "$WORK/seedprobe.verify" \
+    || { cat "$WORK/seedprobe.verify"; \
+         fail "seedprobe verify lacks context-seed check"; }
+pass "context-seed: exception cleared before branch, verify PASS"
+if [ "$OLD_NO_SEEDCLEAR" -eq 1 ]; then
+    "$ASTER_OLD" build-t-apk --carrier activity \
+        --package com.example.seedprobe --label seedprobe \
+        --so-name seedprobe \
+        "$WORK/seedprobe.t" -o "$WORK/seedprobe-old.apk" \
+        > "$WORK/seedprobe-old.out" 2>&1 \
+        || { cat "$WORK/seedprobe-old.out"; \
+             fail "old seedprobe build"; }
+    if "$ASTER" verify-t-apk "$WORK/seedprobe-old.apk" \
+            > "$WORK/seedprobe-old.verify" 2>&1; then
+        fail "new verifier accepted old seedprobe (pending-exception shape)"
+    fi
+    grep -q "FAIL .* context-seed exception clear" \
+        "$WORK/seedprobe-old.verify" \
+        || { cat "$WORK/seedprobe-old.verify"; \
+             fail "old seedprobe not named by context-seed check"; }
+    "$ASTER_OLD" verify-t-apk "$WORK/seedprobe-old.apk" \
+        >/dev/null 2>&1 \
+        || fail "old verifier rejected old seedprobe (old-fail shape gone)"
+    pass "old binary: context-seed pending-exception shape, new verifier FAILs by name, old verifier PASSes"
 fi
 
 echo "ALL PASS: check-gc-sections"
