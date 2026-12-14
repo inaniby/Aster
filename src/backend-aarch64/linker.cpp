@@ -3606,15 +3606,15 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
 
     // ---- program and section headers ---------------------------------------------------------
     Ehdr h{};initIdent(h,3);h.entry=0;h.phoff=sizeof(Ehdr);h.phentsize=sizeof(Phdr);h.phnum=phnum;
-    // Compact drops the section header table and .shstrtab
-    // entirely (e_shoff/e_shnum/e_shstrndx = 0): the loader
-    // binds through program headers + .dynamic alone. This is
-    // the high-risk R8 step -- section headers historically
-    // hid an alignment bug that failed loading -- so it is its
-    // own commit and first on the device checklist; the
-    // inspection shape keeps full section headers.
-    if(compact){h.shoff=0;h.shentsize=0;h.shnum=0;h.shstrndx=0;}
-    else{h.shoff=shoff;h.shentsize=sizeof(Shdr);h.shnum=shnum;h.shstrndx=S_SHSTR;}
+    // Section headers stay in every shape, compact included:
+    // dropping them (e_shentsize=0) was device-rejected by
+    // bionic's loader ("unsupported e_shentsize: 0x0 (expected
+    // 0x40)", NX789J SDK 36, 2026-12-14) even though the ELF
+    // spec allows e_shoff=0. The compact shape keeps the
+    // minimal table (stripped .symtab/.strtab already gone);
+    // verify-t-apk requires e_shentsize=64 so this cannot
+    // regress silently.
+    h.shoff=shoff;h.shentsize=sizeof(Shdr);h.shnum=shnum;h.shstrndx=S_SHSTR;
     Phdr p0{};p0.type=1;p0.flags=5;p0.offset=0;p0.vaddr=0;p0.paddr=0;p0.filesz=seg0FileEnd;p0.memsz=seg0FileEnd;p0.align=pageSize;
     Phdr pr{};pr.type=1;pr.flags=4;pr.offset=rodataVaddr;pr.vaddr=rodataVaddr;pr.paddr=rodataVaddr;pr.filesz=rodataSize;pr.memsz=rodataSize;pr.align=pageSize;
     // v0.23.52-dev: the writable PT_LOAD reaches past .bss to the end of the
@@ -3716,11 +3716,9 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     // RELRO in both the address space and the file, so the file offsets keep
     // ascending. .tbss writes nothing — every byte of it is zero by definition.
     if(hasTdata){pad(tdataVaddr);o.write((const char*)spec.tls.data(),(std::streamsize)tdataSize);}
-    if(!compact){
     pad(symOff);o.write((const char*)st.syms.data(),(std::streamsize)symSize);
     o.write(st.strtab.data(),(std::streamsize)st.strtab.size());o.write(shstr.data(),(std::streamsize)shstr.size());
     pad(shoff);o.write((const char*)sh.data(),(std::streamsize)(shnum*sizeof(Shdr)));
-    }
     if(hasDebugLine){pad(debugLineOff);o.write((const char*)spec.debugLine.data(),(std::streamsize)spec.debugLine.size());}
     if(hasDebugInfo){pad(debugAbbrevOff);o.write((const char*)spec.debugAbbrev.data(),(std::streamsize)spec.debugAbbrev.size());
         pad(debugInfoOff);o.write((const char*)debugInfo.data(),(std::streamsize)debugInfo.size());}

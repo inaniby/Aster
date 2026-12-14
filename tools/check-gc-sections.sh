@@ -111,6 +111,9 @@ OLD_NO_DEX_GC=0
 OLD_NO_DEEP_GC=0
 OLD_NO_RUNTIME_GC=0
 OLD_NO_ROUND5=0
+OLD_NO_SHENTSIZE=0
+OLD_NO_JOINT=0
+OLD_NO_SLIM=0
 if [ -n "${ASTER_OLD:-}" ]; then
     if ! "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--no-gc-sections"; then
         OLD_NO_NATIVE_GC=1
@@ -129,6 +132,18 @@ if [ -n "${ASTER_OLD:-}" ]; then
     # compacts, so its old-fail section must not run).
     if ! grep -aq "NOP compaction" "$ASTER_OLD"; then
         OLD_NO_ROUND5=1
+    fi
+    # e_shentsize verifier check (2026-12-14 device dlopen
+    # rejection of sectionless compact ELF): the diagnostic
+    # string is the capability probe.
+    if ! grep -aq "unsupported e_shentsize" "$ASTER_OLD"; then
+        OLD_NO_SHENTSIZE=1
+    fi
+    if ! grep -aq "joint peer method-level" "$ASTER_OLD"; then
+        OLD_NO_JOINT=1
+    fi
+    if ! "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--debug-log"; then
+        OLD_NO_SLIM=1
     fi
 fi
 
@@ -1404,7 +1419,7 @@ assert not any("ic_launcher" in n for n in names), names
 print("icon entry absent ok")
 PYEOF
 pass "joint pass + icon closure: no ic_launcher entry, verify PASS above"
-if [ -n "${ASTER_OLD:-}" ]; then
+if [ "$OLD_NO_JOINT" -eq 1 ]; then
     "$ASTER_OLD" build-t-apk --carrier activity \
         --package com.example.greeting --label 问候 \
         --so-name greeting examples/t-greeting/main.t \
@@ -1466,8 +1481,13 @@ def dyntags(b, secs):
     return tags
 b = load(sys.argv[1])
 shoff, = struct.unpack_from("<Q", b, 0x28)
-shnum, = struct.unpack_from("<H", b, 0x3c)
-assert shoff == 0 and shnum == 0, (shoff, shnum)           # no section headers
+shentsize, shnum = struct.unpack_from("<HH", b, 0x3a)
+# Section headers stay (minimal table): bionic dlopen rejects
+# e_shentsize=0 ("unsupported e_shentsize: 0x0 (expected
+# 0x40)", device 2026-12-14) despite ELF spec allowing it.
+assert shentsize == 0x40 and shoff != 0 and shnum != 0, \
+    (shoff, shentsize, shnum)
+assert shoff % 8 == 0 and shoff + shnum * shentsize <= len(b)
 dyn_ph = [p for p in phdrs(b) if p[0] == 2][0]
 tags = []
 for off in range(dyn_ph[2], dyn_ph[2] + dyn_ph[5], 16):
@@ -1487,8 +1507,55 @@ assert ".hash" in secs2 and ".gnu.version" in secs2, sorted(secs2)
 assert secs2[".text"][4] == 4096, secs2[".text"][4]
 print("compact ELF ok")
 PYEOF
-pass "compact ELF: no section headers, GNU-hash only, 2 PT_LOAD; export-all keeps historical layout"
-if [ -n "${ASTER_OLD:-}" ]; then
+pass "compact ELF: minimal section headers (e_shentsize=0x40), GNU-hash only, 2 PT_LOAD; export-all keeps historical layout"
+# Mutant: zero e_shentsize in the shipped .so (the exact
+# sectionless shape bionic rejected on device) must fail
+# verify by name; the pre-fix verifier passed it.
+python3 - "$WORK/probe-activity.apk" "$WORK/probe-shentsize0.apk" <<'PYEOF'
+import struct, sys, zipfile, zlib
+src, out = sys.argv[1], sys.argv[2]
+apk = bytearray(open(src, "rb").read())
+z = zipfile.ZipFile(src)
+info = [i for i in z.infolist() if i.filename.endswith(".so")][0]
+assert info.compress_type == zipfile.ZIP_STORED
+nlen, elen = struct.unpack_from("<HH", apk, info.header_offset + 26)
+data_off = info.header_offset + 30 + nlen + elen
+assert bytes(apk[data_off:data_off + 4]) == b"\x7fELF"
+struct.pack_into("<Q", apk, data_off + 0x28, 0)   # e_shoff = 0
+struct.pack_into("<H", apk, data_off + 0x3a, 0)   # e_shentsize = 0
+struct.pack_into("<H", apk, data_off + 0x3c, 0)   # e_shnum = 0
+struct.pack_into("<H", apk, data_off + 0x3e, 0)   # e_shstrndx = 0
+crc = zlib.crc32(bytes(apk[data_off:data_off + info.file_size]))
+struct.pack_into("<I", apk, info.header_offset + 14, crc)
+pos = 0
+while True:
+    pos = apk.find(b"PK\x01\x02", pos)
+    assert pos >= 0
+    cnlen, celen, cclen = struct.unpack_from("<HHH", apk, pos + 28)
+    cname = bytes(apk[pos + 46:pos + 46 + cnlen]).decode()
+    if cname == info.filename:
+        struct.pack_into("<I", apk, pos + 16, crc)
+        break
+    pos += 46 + cnlen + celen + cclen
+open(out, "wb").write(apk)
+print("mutated e_shentsize -> 0")
+PYEOF
+if "$ASTER" verify-t-apk "$WORK/probe-shentsize0.apk" \
+        > "$WORK/probe-shentsize0.verify" 2>&1; then
+    fail "e_shentsize=0 mutant passed verify"
+fi
+grep -q "FAIL elf\[.*\] section headers: .*unsupported e_shentsize" \
+    "$WORK/probe-shentsize0.verify" \
+    || { grep -E "FAIL" "$WORK/probe-shentsize0.verify"; \
+         fail "e_shentsize mutant not named by section headers check"; }
+pass "mutant: e_shentsize=0 fails verify by name (bionic dlopen shape)"
+if [ "$OLD_NO_SHENTSIZE" -eq 1 ]; then
+    "$ASTER_OLD" verify-t-apk "$WORK/probe-shentsize0.apk" \
+        >/dev/null 2>&1 \
+        || fail "old verifier caught e_shentsize mutant (old-fail shape gone)"
+    pass "old binary: verifier passes e_shentsize=0 mutant"
+fi
+if [ "$OLD_NO_SLIM" -eq 1 ]; then
     "$ASTER_OLD" build-t-apk --carrier activity \
         --package com.example.gc_probe --label probe --so-name probe \
         "$WORK/probe.t" -o "$WORK/probe-old-compact.apk" \
@@ -1537,10 +1604,7 @@ assert len(release) < len(debug), (len(release), len(debug))
 print("log strip ok", len(release), len(debug))
 PYEOF
 pass "release log strip: log strings + file mirror gone by default, --debug-log restores"
-if [ -n "${ASTER_OLD:-}" ]; then
-    if "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--debug-log"; then
-        fail "old binary has --debug-log (old-fail shape gone)"
-    fi
+if [ "$OLD_NO_SLIM" -eq 1 ]; then
     python3 - "$WORK/probe-old-compact.apk" <<'PYEOF'
 import sys, zipfile
 z = zipfile.ZipFile(sys.argv[1])
