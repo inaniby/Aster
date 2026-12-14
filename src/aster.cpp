@@ -15175,11 +15175,49 @@ fn __aster_cn_t_unbox_float(obj: ptr, kind: i32) : f64 {
     return out;
 }
 
+// Register-table slim (2026-12-14): p7_register_<i> and its
+// class/table globals live in their own TU (registerOut) so the
+// driver can regenerate them after the joint peer fixpoint
+// converges, with only the kept forwarding-glue entries. Dead
+// entries otherwise ship their fill code plus name/descriptor
+// strings even though the weak-patched null glue makes
+// p7_native_set skip them at runtime. keptGlueFilter=nullptr
+// emits every entry (first pass / opt-outs). Glue addresses
+// cross the TU boundary through <glue>_addr() accessors in the
+// main bootstrap: ptr(extern fn) is refused by the language,
+// and the accessor's address-taken reference is exactly the
+// weak-patch site the joint pass nulls for pruned glue.
 static std::string p7PeerBootstrap(
         const std::vector<P7Peer>& peers,
         const P7DegradeResult& degrade,
-        const std::string& packageBinary) {
+        const std::string& packageBinary,
+        std::string* registerOut = nullptr,
+        const std::set<std::string>* keptGlueFilter = nullptr) {
     std::string out;
+    std::string reg;
+    if (registerOut) {
+        reg += "// P7 peer registration (generated; own TU, see "
+               "p7PeerBootstrap)\n"
+               "extern fn p4_fn(env: ptr, off: i32) : ptr;\n"
+               "extern fn p7_exc_pending(env: ptr) : i32;\n"
+               "extern fn p7_note_exc(env: ptr) : void;\n"
+               "extern fn p4_show_log(msg: ptr) : void;\n"
+               "extern fn p7_native_set(table: ptr, i: i32, "
+               "name: ptr, sig: ptr, fn_ptr: ptr) : i32;\n"
+               "extern fn p7_register(env: ptr, cls: ptr, "
+               "table: ptr, count: i32) : i32;\n"
+               "extern fn p7_native_release_addr() : ptr;\n";
+        std::set<std::string> addrDeclared;
+        for (const auto& peer : peers)
+            for (const auto& pm : peer.methods) {
+                if (keptGlueFilter &&
+                    !keptGlueFilter->count(pm.glueFn))
+                    continue;
+                if (addrDeclared.insert(pm.glueFn).second)
+                    reg += "extern fn " + pm.glueFn +
+                           "_addr() : ptr;\n";
+            }
+    }
     out += "// P7a peer glue (generated; see p7DerivePeers)\n";
     bool needStringDup = false;
     for (const auto& peer : peers) {
@@ -15458,6 +15496,7 @@ fn p7_release_handle(env: ptr, handle: i64) : void {
 fn p7_native_release(env: ptr, clazz: ptr, handle: i64) : void {
     p7_release_handle(env, handle);
 }
+fn p7_native_release_addr() : ptr { return ptr(p7_native_release); }
 fn p7_alloc_slot(native: ptr, ref: ptr) : i64 {
     let z: ptr = 0;
     let i: i64 = 0;
@@ -15798,6 +15837,9 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                 }
             }
             out += "}\n";
+            out += "fn " + pm.glueFn +
+                   "_addr() : ptr { return ptr(" + pm.glueFn +
+                   "); }\n";
         }
     }
     // Per-peer class globals, registration, creation.
@@ -15805,17 +15847,29 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
         const P7Peer& peer = peers[pi];
         std::string idx = std::to_string(pi);
         const bool staticHolder = p7StaticHolder(peer);
-        size_t tableEntries = peer.methods.size() + 1;  // +nativeRelease
-        out += "let g_p7_class_" + idx + ": ptr = 0;\n";
+        size_t keptEntries = 0;
+        for (const auto& pm : peer.methods)
+            if (!keptGlueFilter || keptGlueFilter->count(pm.glueFn))
+                keptEntries++;
+        size_t tableEntries = keptEntries + 1;  // +nativeRelease
+        // Class/table globals + register fn go to the register
+        // TU; the main bootstrap keeps extern declarations (the
+        // create/leaf glue below reads g_p7_class_<i>).
+        std::string& regOut = registerOut ? reg : out;
+        if (registerOut)
+            out += "extern let g_p7_class_" + idx + ": ptr;\n"
+                   "extern fn p7_register_" + idx +
+                   "(env: ptr) : i32;\n";
+        regOut += "let g_p7_class_" + idx + ": ptr = 0;\n";
         if (!staticHolder)
-            out += "let g_p7_table_" + idx + ": u8[" +
-                   std::to_string(tableEntries * 24) + "] = 0;\n";
+            regOut += "let g_p7_table_" + idx + ": u8[" +
+                      std::to_string(tableEntries * 24) + "] = 0;\n";
         // Registration and creation log every failure step with
         // the pending exception's class name (p7_note_exc before
         // any p4_check clears it).
         std::string failName = "\"" + p4EscapeAstString(peer.tName) +
                                "\"";
-        out += "fn p7_register_" + idx + "(env: ptr) : i32 {\n"
+        regOut += "fn p7_register_" + idx + "(env: ptr) : i32 {\n"
                "    let z: ptr = 0;\n"
                "    if (g_p7_class_" + idx + " != z) { return 1; }\n"
                "    let find_class: fn(ptr, ptr) : ptr = "
@@ -15838,26 +15892,30 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                              : "    let t: ptr = g_p7_table_" + idx +
                                    ";\n");
         if (!staticHolder)
-            out += "    let tn: i32 = 0;\n"
-                   "    tn = p7_native_set(t, tn, \"nativeRelease\", "
-                   "\"(J)V\", ptr(p7_native_release));\n";
+            regOut += "    let tn: i32 = 0;\n"
+                      "    tn = p7_native_set(t, tn, "
+                      "\"nativeRelease\", \"(J)V\", "
+                      "p7_native_release_addr());\n";
         for (size_t mi = 0; mi < peer.methods.size(); ++mi) {
             const P7PeerMethod& pm = peer.methods[mi];
-            out += "    tn = p7_native_set(t, tn, \"" +
-                   p4EscapeAstString(pm.dexName) + "\", \"" +
-                   pm.descriptor + "\", ptr(" + pm.glueFn + "));\n";
+            if (keptGlueFilter && !keptGlueFilter->count(pm.glueFn))
+                continue;
+            regOut += "    tn = p7_native_set(t, tn, \"" +
+                      p4EscapeAstString(pm.dexName) + "\", \"" +
+                      pm.descriptor + "\", " + pm.glueFn +
+                      "_addr());\n";
         }
         if (!staticHolder)
-            out += "    if (p7_register(env, gcls, t, tn) == 0) {\n"
+            regOut += "    if (p7_register(env, gcls, t, tn) == 0) {\n"
                    "        p4_show_log(\"p7 peer " + peer.tName +
                    " RegisterNatives FAILED\");\n"
                    "        return 0;\n"
                    "    }\n";
-        out += "    g_p7_class_" + idx + " = gcls;\n"
-               "    p4_show_log(\"p7 peer " + peer.tName +
-               " registered " + peer.binaryName + "\");\n"
-               "    return 1;\n"
-               "}\n";
+        regOut += "    g_p7_class_" + idx + " = gcls;\n"
+                  "    p4_show_log(\"p7 peer " + peer.tName +
+                  " registered " + peer.binaryName + "\");\n"
+                  "    return 1;\n"
+                  "}\n";
         out += "fn p7_create_" + idx +
                "(env: ptr, native_in: ptr) : ptr {\n"
                "    let z: ptr = 0;\n"
@@ -16635,6 +16693,7 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
            "    return g_p7_selftest_sum * 100 + "
            "g_p7_selftest_checks;\n"
            "}\n";
+    if (registerOut) *registerOut = reg;
     return out;
 }
 
@@ -17751,6 +17810,7 @@ static int runBuildTApk(int argc,char**argv){
         gcWeak.push_back("td_event_has_registered");
     }
     std::string bootstrap;
+    std::string registerSource;
     bootstrap+="extern fn __android_log_print(prio: i32, tag: ptr, fmt: ptr) : i32;\n";
     if(!eventSymbol.empty()&&!newSymbol.empty()){
         // The peer bootstrap (appended below) already declares
@@ -18194,7 +18254,8 @@ fn p4_show_text(text: ptr) : void {
         if(!peers.empty()||needEmbedded){
             std::string packageBinary=packageName;
             for(auto& c:packageBinary)if(c=='.')c='/';
-            bootstrap+=p7PeerBootstrap(peers,degrade,packageBinary);
+            bootstrap+=p7PeerBootstrap(peers,degrade,packageBinary,
+                                       &registerSource);
         }
     }
     // Primitive definitions, renamed to the lowering stub symbols below.
@@ -18515,6 +18576,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     if(funcs.empty())throw Error("build-t-apk produced no functions");
     std::string tempObj=output+".aster-tmp.o";
     std::string tempRuntimeObj=output+".aster-tmp-runtime.o";
+    std::string tempRegisterObj=output+".aster-tmp-register.o";
     std::string sizeReportBody;
     std::string tempSo=output+".aster-tmp.so";
     std::vector<std::string> linkObjs={tempObj};
@@ -18535,6 +18597,67 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             g_enums=savedEnums;g_enumIndex=savedEnumIndex;
             g_enumConsts=savedEnumConsts;g_typeAlias=savedTypeAlias;
             linkObjs.push_back(tempRuntimeObj);
+        }
+        // Register TU (slim 2026-12-14): p7_register_<i> in its
+        // own object so the post-fixpoint pass below can
+        // regenerate it with only kept-glue entries and relink.
+        // String literals rename apart from both other TUs, the
+        // same way the bootstrap rename above does.
+        auto compileRegisterTu=[&](const std::string& source){
+            Parser regParser(source,false,"",nullptr,
+                             "<p7-register>");
+            regParser.parse();
+            std::map<std::string,std::string> renames;
+            for(auto& g:regParser.globals)
+                if(g.name.rfind("__aster_string_",0)==0){
+                    std::string renamed="__aster_reg_string_"+
+                        g.name.substr(15);
+                    renames[g.name]=renamed;g.name=renamed;
+                }
+            std::function<void(Expr*)> fixExpr=[&](Expr* e){
+                if(!e)return;
+                if(e->k==Expr::String){
+                    auto it=renames.find(e->name);
+                    if(it!=renames.end())e->name=it->second;
+                }
+                fixExpr(e->a.get());fixExpr(e->b.get());
+                for(auto& arg:e->args)fixExpr(arg.get());
+            };
+            std::function<void(std::vector<Stmt>&)> fixStmts=
+                [&](std::vector<Stmt>& body){
+                    for(auto& stmt:body){
+                        fixExpr(stmt.expr.get());
+                        fixExpr(stmt.idx.get());
+                        for(auto& ce:stmt.caseExprs)
+                            fixExpr(ce.get());
+                        fixStmts(stmt.thenBody);
+                        fixStmts(stmt.elseBody);
+                        fixStmts(stmt.forInit);
+                        fixStmts(stmt.forStep);
+                        for(auto& cb:stmt.caseBodies)
+                            fixStmts(cb);
+                    }
+                };
+            for(auto& fn:regParser.functions)fixStmts(fn.body);
+            for(auto& g:regParser.globals){
+                fixExpr(g.initExpr.get());
+                fixStmts(g.runtimeInitStatements);
+            }
+            auto regFuncs=compileProgram(
+                regParser.functions,regParser.globals,
+                true,false,false,false,false);
+            if(regFuncs.empty())
+                throw Error("build-t-apk: register TU produced "
+                            "no functions");
+            writeObject(tempRegisterObj,regFuncs,
+                        regParser.globals,true);
+            g_structs=savedStructs;g_structIndex=savedStructIndex;
+            g_enums=savedEnums;g_enumIndex=savedEnumIndex;
+            g_enumConsts=savedEnumConsts;g_typeAlias=savedTypeAlias;
+        };
+        if(!registerSource.empty()){
+            compileRegisterTu(registerSource);
+            linkObjs.push_back(tempRegisterObj);
         }
         // GC roots beyond the linker's defaults (ANativeActivity_
         // onCreate/main/JNI_OnLoad + every __aster_init): the eleven
@@ -19033,6 +19156,80 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             slotWeak=std::move(newSlotWeak);
             keptGlue=std::move(newKeptGlue);
         }
+        // Register-table filter (slim 2026-12-14): the fixpoint
+        // above ran with every register entry present (dead glue
+        // weak-patched to null, skipped at runtime). Now that
+        // keptGlue is final, regenerate the register TU with
+        // only kept entries and relink once. The kept peer set
+        // must not move: a register function that was kept
+        // stays kept, none appears; anything else means the
+        // filter changed reachability and the package would
+        // not match the DEX side the joint pass decided, so
+        // refuse rather than ship it.
+        if(jointGc&&!registerSource.empty()){
+            std::string packageBinary=packageName;
+            for(auto& c:packageBinary)if(c=='.')c='/';
+            std::string filtered;
+            p7PeerBootstrap(peers,degrade,packageBinary,
+                            &filtered,&keptGlue);
+            if(filtered!=registerSource){
+                std::set<std::string> regBefore;
+                for(size_t i=0;i<peers.size();++i){
+                    std::string n="p7_register_"+std::to_string(i);
+                    if(gcReport.keptNames.count(n))
+                        regBefore.insert(n);
+                }
+                size_t entriesTotal=0;
+                for(const auto& peer:peers)
+                    entriesTotal+=peer.methods.size();
+                compileRegisterTu(filtered);
+                std::vector<std::string> gcKeep=gcKeepBase;
+                for(size_t i:keptPeers)
+                    if(!p7StaticHolder(peers[i]))
+                        gcKeep.push_back(peerRegisterSymbol(i));
+                for(const std::string& glue:keptGlue)
+                    gcKeep.push_back(glue);
+                std::vector<std::string> weakAll=gcWeak;
+                weakAll.insert(weakAll.end(),slotWeak.begin(),
+                               slotWeak.end());
+                for(const auto& kv:glueMethod)
+                    if(!keptGlue.count(kv.first))
+                        weakAll.push_back(kv.first);
+                linkSharedObjects(linkObjs,tempSo,
+                                  "lib"+soName+".so",
+                                  useRuntime
+                                      ? std::vector<std::string>{
+                                            "liblog.so","libc.so",
+                                            "libdl.so"}
+                                      : std::vector<std::string>{
+                                            "liblog.so",
+                                            "libandroid.so",
+                                            "libc.so","libm.so",
+                                            "libdl.so"},
+                                  4096,!noGcSections,!noStrip,
+                                  false,gcKeep,&gcReport,
+                                  exportAll?nullptr:&exportNames,
+                                  weakAll);
+                if(gcReport.skipped)
+                    throw Error("build-t-apk: gc-sections "
+                                "skipped after register filter ("+
+                                gcReport.skipReason+
+                                "); refusing to package");
+                std::set<std::string> regAfter;
+                for(size_t i=0;i<peers.size();++i){
+                    std::string n="p7_register_"+std::to_string(i);
+                    if(gcReport.keptNames.count(n))
+                        regAfter.insert(n);
+                }
+                if(regAfter!=regBefore)
+                    throw Error("build-t-apk: register filter "
+                                "changed the kept peer set; "
+                                "refusing to package");
+                std::cerr<<"aster build-t-apk: register table "
+                            "filtered to "<<keptGlue.size()<<"/"
+                         <<entriesTotal<<" kept-glue entries\n";
+            }
+        }
         if(!noGcSections){
             std::cerr<<"aster build-t-apk: gc-sections kept "
                      <<gcReport.functionsKept<<"/"
@@ -19504,11 +19701,13 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     }catch(...){
         std::remove(tempObj.c_str());
         std::remove(tempRuntimeObj.c_str());
+        std::remove(tempRegisterObj.c_str());
         std::remove(tempSo.c_str());
         throw;
     }
     std::remove(tempObj.c_str());
     std::remove(tempRuntimeObj.c_str());
+    std::remove(tempRegisterObj.c_str());
     std::vector<uint8_t> soBytes=p4ReadBytes(tempSo);
     std::remove(tempSo.c_str());
 
