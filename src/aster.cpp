@@ -17476,26 +17476,20 @@ static int runBuildTApk(int argc,char**argv){
                 // .t code roots through the .so string scan in
                 // the link fixpoint instead (the literal is in
                 // .rodata exactly when its function is kept).
-                // class_of / is-instance with a .t class-name
-                // literal: the native class map resolves the
-                // Chinese name to the peer binary name at runtime
-                // with no static DEX edge, so a quoted .t name in
-                // the sources roots its peer class. A computed
-                // (non-literal) name cannot be rooted statically;
-                // that shape is a registered deviation, same as
-                //拼接式 Class.forName.
-                for (const auto& file : files) {
-                    std::vector<uint8_t> raw = p4ReadBytes(file);
-                    std::string text(raw.begin(), raw.end());
-                    for (const auto& kv : degrade.tClassBinary) {
-                        if (!defined.count(kv.second)) continue;
-                        if (text.find("\"" + kv.first + "\"") !=
-                                std::string::npos ||
-                            text.find("[[" + kv.first + "]]") !=
-                                std::string::npos)
-                            addRoot(kv.second, "class-of");
-                    }
-                }
+                // class_of with a .t class-name literal roots its
+                // peer class -- but only from a kept call site.
+                // Scanning every input source rooted 自定义组件 in
+                // the template from a dead library class's
+                // text = "自定义组件" assignment, and its DEX
+                // closure (LayoutComponent/ViewComponent/...) plus
+                // the peer fixpoint then kept 20 peers for a
+                // two-call demo. The precise root is computed in
+                // the link fixpoint below: __aster_cn_t_class_of
+                // kept AND a string literal naming the class in a
+                // gc-kept function. A computed (non-literal) name
+                // cannot be rooted statically; that shape is a
+                // registered deviation, same as 拼接式
+                // Class.forName.
             }
         }
     }
@@ -18636,6 +18630,56 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     }
                 }
                 if(named)dexRootKinds["named-string"]=named;
+            }
+            if(gcReport.keptNames.count("__aster_cn_t_class_of")){
+                // Precise class-of roots (see above): string
+                // literals in gc-kept functions naming a .t class.
+                std::map<std::string,std::string> stringText;
+                for(const auto& global:result.globals)
+                    if(global.isString&&!global.rawData.empty())
+                        stringText[global.name]=std::string(
+                            (const char*)global.rawData.data(),
+                            global.rawData.size()-1);
+                std::set<std::string> literals;
+                std::function<void(const Expr*)> scanExpr=
+                    [&](const Expr* e){
+                    if(!e)return;
+                    if(e->k==Expr::String){
+                        auto it=stringText.find(e->name);
+                        if(it!=stringText.end())
+                            literals.insert(it->second);
+                    }
+                    scanExpr(e->a.get());scanExpr(e->b.get());
+                    for(const auto& arg:e->args)scanExpr(arg.get());
+                };
+                std::function<void(const Stmt&)> scanStmt=
+                    [&](const Stmt& st){
+                    scanExpr(st.expr.get());scanExpr(st.idx.get());
+                    for(const auto& x:st.thenBody)scanStmt(x);
+                    for(const auto& x:st.elseBody)scanStmt(x);
+                    for(const auto& x:st.forInit)scanStmt(x);
+                    for(const auto& x:st.forStep)scanStmt(x);
+                    for(const auto& x:st.caseExprs)scanExpr(x.get());
+                    for(const auto& body:st.caseBodies)
+                        for(const auto& x:body)scanStmt(x);
+                };
+                for(const auto& fn:result.functions){
+                    if(fn.external||
+                       !gcReport.keptNames.count(fn.name))continue;
+                    for(const auto& st:fn.body)scanStmt(st);
+                }
+                size_t classOf=0;
+                for(const auto& kv:degrade.tClassBinary){
+                    if(!literals.count(kv.first))continue;
+                    if(!dexDefinedNames.count(kv.second))continue;
+                    if(rootSet.insert(kv.second).second){
+                        roots.push_back(kv.second);
+                        dexRootReasonByBinary[kv.second]=
+                            "root:class-of-literal-in-kept-code";
+                        classOf++;
+                    }
+                }
+                if(classOf)dexRootKinds["class-of"]=classOf;
             }
             std::map<std::string,std::string> rootReasons=
                 dexRootReasonByBinary;
