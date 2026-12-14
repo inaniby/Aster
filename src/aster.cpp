@@ -11320,8 +11320,31 @@ static std::string p7PeerBinary(
     int depth = p7PeerDepth(name, byName, visiting);
     std::string prefix = std::to_string(depth);
     prefix = std::string(3 - prefix.size(), '0') + prefix;
-    return packageBinary + "/peer/P" + prefix +
-           aster::cnMangleSymbolPart(name);
+    // R9 slim: the name tail is a 40-bit FNV-1a hash (10 hex)
+    // instead of the full UTF-8 hex of the .t class name (6 hex
+    // per Chinese character). The binary name is repeated in the
+    // DEX string pool, FindClass strings, log strings and the
+    // nativeRegister export names, so the tail length is paid
+    // dozens of times per kept peer. The depth prefix stays (DEX
+    // superclass ordering). A hash collision between two class
+    // names is a build error, never a silent alias: the registry
+    // below is process-wide, and one aster invocation builds one
+    // package, so a second name claiming a binary name is a real
+    // collision. The size report keeps the binary -> .t mapping.
+    uint64_t h = 1469598103934665603ull;
+    for (unsigned char c : name) { h ^= c; h *= 1099511628211ull; }
+    char tail[11];
+    std::snprintf(tail, sizeof tail, "%010llx",
+                  (unsigned long long)(h & 0xffffffffffull));
+    std::string binary = packageBinary + "/peer/P" + prefix + tail;
+    static std::map<std::string, std::string> claimed;
+    auto it = claimed.find(binary);
+    if (it == claimed.end()) claimed[binary] = name;
+    else if (it->second != name)
+        throw aster::Error("build-t-apk: peer binary name collision: '" +
+                           it->second + "' and '" + name + "' both map to " +
+                           binary + "; rename one class");
+    return binary;
 }
 
 // P7e synthetic-leaf helpers: locate the code statement/expression
