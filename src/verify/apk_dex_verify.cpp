@@ -4782,11 +4782,34 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
                     scanRanges.emplace_back(shAddr, shAddr + shSize);
             }
         }
-        if (scanRanges.empty())
-            for (auto& l : loads)
-                if (l.flags & 1)
-                    scanRanges.emplace_back(l.vaddr,
-                                            l.vaddr + l.filesz);
+        if (scanRanges.empty()) {
+            // Sectionless image (compact release shape): the
+            // exec PT_LOAD also carries .dynsym/.dynstr/.rodata,
+            // whose bytes decode as bogus branches. Bound the
+            // scan by the ELF structures themselves: code sits
+            // after the program headers and before the first
+            // dynamic metadata table (DT_SYMTAB/DT_STRTAB/
+            // DT_HASH/DT_GNU_HASH/DT_RELA/DT_JMPREL) inside the
+            // segment. This is a bound derived from the spec
+            // structures in the file, not from emitter tables;
+            // metadata interleaved after code would narrow the
+            // audit, never widen it past a table.
+            uint64_t metaVa = UINT64_MAX;
+            for (uint64_t va : {symtabVa, strtabVa, hashVa,
+                                gnuHashVa, relaVa, jmprelVa})
+                if (va && va < metaVa) metaVa = va;
+            for (auto& l : loads) {
+                if (!(l.flags & 1)) continue;
+                uint64_t start = l.vaddr;
+                uint64_t hdrEnd = phOff + uint64_t(phNum) * phEntSize;
+                if (hdrEnd > l.off && hdrEnd < l.off + l.filesz)
+                    start = l.vaddr + (hdrEnd - l.off);
+                start = (start + 3) & ~uint64_t(3);
+                uint64_t end = l.vaddr + l.filesz;
+                if (metaVa > start && metaVa < end) end = metaVa;
+                if (end > start) scanRanges.emplace_back(start, end);
+            }
+        }
         auto inExec = [&](uint64_t va) {
             for (auto& r : scanRanges)
                 if (va >= r.first && va < r.second) return true;

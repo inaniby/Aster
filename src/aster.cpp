@@ -10627,12 +10627,17 @@ static std::vector<uint8_t> p4ReadBytes(const std::string& path){
                                  std::istreambuf_iterator<char>());
 }
 
-// Defined .dynsym names of a linked .so, parsed from the ELF section
-// headers (ELF64 spec: e_shoff at 0x28, section header 64 bytes,
-// Elf64_Sym 24 bytes with st_name/st_info/st_shndx at 0/4/6). Used
-// after the gc-sections link to assert the platform entry roots
-// survived pruning; a missing root fails the build before packaging
-// instead of shipping an APK whose JNI fallback path is severed.
+// Defined .dynsym names of a linked .so, parsed from the ELF
+// program headers + .dynamic (ELF64 spec: e_phoff at 0x20,
+// Elf64_Phdr 56 bytes, Elf64_Dyn 16 bytes, Elf64_Sym 24 bytes
+// with st_name/st_shndx at 0/6) -- the surface the loader binds
+// through, since the compact release shape ships no section
+// headers. Symbol count comes from the DT_GNU_HASH bucket
+// chains, bounded by DT_STRTAB when it follows the symbol
+// table. Used after the gc-sections link to assert the
+// platform entry roots survived pruning; a missing root fails
+// the build before packaging instead of shipping an APK whose
+// JNI fallback path is severed.
 static std::set<std::string> p4DynsymDefinedNames(
         const std::vector<uint8_t>& elf){
     auto u16=[&](size_t at)->uint16_t{
@@ -10649,36 +10654,62 @@ static std::set<std::string> p4DynsymDefinedNames(
     std::set<std::string> names;
     if(elf.size()<64||elf[0]!=0x7f||elf[1]!='E'||elf[2]!='L'||elf[3]!='F')
         return names;
-    const uint64_t shoff=u64(0x28);
-    const uint16_t shnum=u16(0x3c), shstrndx=u16(0x3e);
-    if(!shoff||shstrndx>=shnum)return names;
-    auto shField=[&](uint16_t i,size_t field)->uint64_t{
-        const size_t at=size_t(shoff)+size_t(i)*64+field;
-        return field==0||field==4 ? u32(at) : u64(at);};
-    const uint64_t shstrOff=shField(shstrndx,24);
-    auto secName=[&](uint16_t i)->std::string{
-        const size_t at=size_t(shstrOff)+size_t(shField(i,0));
-        std::string s;
-        for(size_t p=at;p<elf.size()&&elf[p];++p)s.push_back(char(elf[p]));
-        return s;};
-    for(uint16_t i=0;i<shnum;++i){
-        if(secName(i)!=".dynsym")continue;
-        const uint64_t off=shField(i,24), size=shField(i,32);
-        const uint32_t link=u32(size_t(shoff)+size_t(i)*64+40);
-        if(link>=shnum)break;
-        const uint64_t strOff=shField(uint16_t(link),24);
-        const uint64_t strSize=shField(uint16_t(link),32);
-        for(uint64_t p=off;p+24<=off+size&&p+24<=elf.size();p+=24){
-            const uint32_t nameOff=u32(size_t(p));
-            const uint16_t shndx=u16(size_t(p)+6);
-            if(!nameOff||!shndx||nameOff>=strSize)continue;
-            std::string s;
-            for(size_t q=size_t(strOff)+nameOff;
-                q<elf.size()&&q<strOff+strSize&&elf[q];++q)
-                s.push_back(char(elf[q]));
-            if(!s.empty())names.insert(s);
+    const uint64_t phoff=u64(0x20);
+    const uint16_t phentsize=u16(0x36), phnum=u16(0x38);
+    uint64_t dynOff=0,dynSize=0;
+    for(uint16_t i=0;i<phnum;++i){
+        const size_t at=size_t(phoff)+size_t(i)*phentsize;
+        if(u32(at)==2){dynOff=u64(at+8);dynSize=u64(at+32);}
+    }
+    if(!dynOff)return names;
+    std::map<int64_t,uint64_t> tags;
+    for(uint64_t p=dynOff;p+16<=dynOff+dynSize&&p+16<=elf.size();p+=16){
+        const int64_t tag=int64_t(u64(size_t(p)));
+        if(tag==0)break;
+        tags[tag]=u64(size_t(p)+8);
+    }
+    // Link-time vaddr == file offset in these images (base 0).
+    const uint64_t symtab=tags.count(6)?tags[6]:0;
+    const uint64_t strtab=tags.count(5)?tags[5]:0;
+    const uint64_t strsz=tags.count(10)?tags[10]:0;
+    if(!symtab||!strtab||!strsz)return names;
+    uint64_t nsym=0;
+    if(tags.count(0x6ffffef5)){
+        const uint64_t gnu=tags[0x6ffffef5];
+        const uint32_t nbuckets=u32(size_t(gnu));
+        const uint32_t symoffset=u32(size_t(gnu)+4);
+        const uint32_t bloom=u32(size_t(gnu)+8);
+        const uint64_t buckets=gnu+16+8ull*bloom;
+        const uint64_t chain=buckets+4ull*nbuckets;
+        nsym=symoffset;
+        for(uint32_t i=0;i<nbuckets;++i){
+            const uint32_t start=u32(size_t(buckets)+4ull*i);
+            if(!start)continue;
+            uint64_t j=start;
+            while(j<symoffset+1000000){
+                const uint32_t h=
+                    u32(size_t(chain)+4*(j-symoffset));
+                ++j;
+                if(h&1)break;
+            }
+            if(j>nsym)nsym=j;
         }
-        break;
+    }
+    if(strtab>symtab){
+        const uint64_t bound=(strtab-symtab)/24;
+        if(bound>nsym)nsym=bound;
+    }
+    for(uint64_t i=0;i<nsym;++i){
+        const uint64_t p=symtab+i*24;
+        if(p+24>elf.size())break;
+        const uint32_t nameOff=u32(size_t(p));
+        const uint16_t shndx=u16(size_t(p)+6);
+        if(!nameOff||!shndx||nameOff>=strsz)continue;
+        std::string s;
+        for(size_t q=size_t(strtab)+nameOff;
+            q<elf.size()&&q<strtab+strsz&&elf[q];++q)
+            s.push_back(char(elf[q]));
+        if(!s.empty())names.insert(s);
     }
     return names;
 }

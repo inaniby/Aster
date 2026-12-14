@@ -146,13 +146,71 @@ else:
 print("so_size", len(so))
 shoff, = struct.unpack_from("<Q", so, 0x28)
 shnum, shstrndx = struct.unpack_from("<HH", so, 0x3c)
-secs = [list(struct.unpack_from("<IIQQQQIIQQ", so, shoff + i * 64))
-        for i in range(shnum)]
-shstr = secs[shstrndx]
-for s in secs:
-    e = so.index(b"\0", shstr[4] + s[0])
-    s.append(so[shstr[4] + s[0]:e].decode())
-    print("section", s[-1], s[5])
+secs = []
+if shoff and shnum:
+    secs = [list(struct.unpack_from("<IIQQQQIIQQ", so, shoff + i * 64))
+            for i in range(shnum)]
+    shstr = secs[shstrndx]
+    for s in secs:
+        e = so.index(b"\0", shstr[4] + s[0])
+        s.append(so[shstr[4] + s[0]:e].decode())
+        print("section", s[-1], s[5])
+else:
+    # Compact release shape: no section headers. Read .dynsym
+    # through PT_DYNAMIC + DT_GNU_HASH (ELF spec), the same
+    # surface the loader binds through.
+    print("section_headers none")
+    phoff, = struct.unpack_from("<Q", so, 0x20)
+    phentsize, phnum = struct.unpack_from("<HH", so, 0x36)
+    dyn_off = dyn_size = 0
+    for i in range(phnum):
+        p_type, _f, p_off, _v, _p, p_filesz, _m, _a = \
+            struct.unpack_from("<IIQQQQQQ", so, phoff + i * phentsize)
+        if p_type == 2:
+            dyn_off, dyn_size = p_off, p_filesz
+    tags = {}
+    for off in range(dyn_off, dyn_off + dyn_size, 16):
+        tag, val = struct.unpack_from("<qQ", so, off)
+        if tag == 0:
+            break
+        tags[tag] = val
+    # vaddr == file offset in these images (load base 0).
+    symtab, strtab = tags[6], tags[5]
+    gnu = tags[0x6ffffef5]
+    nbuckets, symoffset, bloom_size, _shift = \
+        struct.unpack_from("<IIII", so, gnu)
+    buckets = gnu + 16 + 8 * bloom_size
+    chain = buckets + 4 * nbuckets
+    nsym = symoffset
+    for i in range(nbuckets):
+        start, = struct.unpack_from("<I", so, buckets + 4 * i)
+        if not start:
+            continue
+        j = start
+        while True:
+            h, = struct.unpack_from("<I", so, chain + 4 * (j - symoffset))
+            j += 1
+            if h & 1:
+                break
+        nsym = max(nsym, j)
+    # Undefined imports follow the defined run; walk until the
+    # string table (dynsym ends where dynstr begins here, but
+    # bound by DT_STRTAB only when it follows).
+    if strtab > symtab:
+        nsym = max(nsym, (strtab - symtab) // 24)
+    dyn = []
+    for i in range(nsym):
+        nm, info, _o, shndx, val, size = struct.unpack_from(
+            "<IBBHQQ", so, symtab + i * 24)
+        e = so.index(b"\0", strtab + nm)
+        dyn.append((so[strtab + nm:e].decode(), shndx, val, size))
+    defined = {n: (v, sz) for n, sh, v, sz in dyn if sh != 0 and n}
+    for pat in sys.argv[2:]:
+        hits = [n for n in defined if pat in n]
+        print("count", pat, len(hits))
+        for n in sorted(hits):
+            print("sym", n, defined[n][0], defined[n][1])
+    sys.exit(0)
 def syms(name):
     m = [x for x in secs if x[-1] == name]
     if not m:
@@ -1406,14 +1464,22 @@ def dyntags(b, secs):
         if tag == 0:
             break
     return tags
-b = load(sys.argv[1]); secs = sections(b); tags = dyntags(b, secs)
-assert ".hash" not in secs, sorted(secs)
-assert not any(n.startswith(".gnu.version") for n in secs), sorted(secs)
-assert secs[".text"][4] < 4096, secs[".text"][4]
+b = load(sys.argv[1])
+shoff, = struct.unpack_from("<Q", b, 0x28)
+shnum, = struct.unpack_from("<H", b, 0x3c)
+assert shoff == 0 and shnum == 0, (shoff, shnum)           # no section headers
+dyn_ph = [p for p in phdrs(b) if p[0] == 2][0]
+tags = []
+for off in range(dyn_ph[2], dyn_ph[2] + dyn_ph[5], 16):
+    tag, val = struct.unpack_from("<qQ", b, off)
+    tags.append(tag)
+    if tag == 0:
+        break
 assert 0x6ffffef5 in tags and 4 not in tags, tags          # GNU_HASH, no HASH
 assert 0x6ffffff0 not in tags and 0x6ffffffc not in tags, tags
 loads = [p for p in phdrs(b) if p[0] == 1]
 assert len(loads) == 2, loads                              # RX + RW, no R-only
+assert loads[0][2] == 0 and loads[0][5] < len(b), loads[0]
 relro = [p for p in phdrs(b) if p[0] == 0x6474e552][0]
 assert relro[5] < relro[6], relro                          # filesz < memsz
 b2 = load(sys.argv[2]); secs2 = sections(b2)
@@ -1421,7 +1487,7 @@ assert ".hash" in secs2 and ".gnu.version" in secs2, sorted(secs2)
 assert secs2[".text"][4] == 4096, secs2[".text"][4]
 print("compact ELF ok")
 PYEOF
-pass "compact ELF: no .hash/version sections, .text unpaged, GNU-hash only; export-all keeps historical layout"
+pass "compact ELF: no section headers, GNU-hash only, 2 PT_LOAD; export-all keeps historical layout"
 if [ -n "${ASTER_OLD:-}" ]; then
     "$ASTER_OLD" build-t-apk --carrier activity \
         --package com.example.gc_probe --label probe --so-name probe \
