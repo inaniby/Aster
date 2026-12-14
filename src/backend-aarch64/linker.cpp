@@ -2825,6 +2825,15 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
         }
     }
     const bool hasDebugLine=!spec.debugLine.empty();
+    // Compact layout (R8): see SoDynSpec::compactLayout. Debug /
+    // eh_frame images keep the historical layout; asking for
+    // both is a caller bug, refused rather than silently
+    // producing a layout the debug address maps do not describe.
+    const bool compact=spec.compactLayout;
+    if(compact&&(hasDebugLine||!spec.debugInfo.empty()||
+                 !spec.ehFrame.empty()))
+        throw Error("compact ELF layout does not combine with "
+                    "debug/eh_frame sections; refusing to link");
     const uint32_t gnuSymOffset=1, gnuBloomShift=6;
     auto gnuHashName=[](const char* q)->uint32_t{uint32_t h=5381;for(;*q;++q)h=h*33u+(uint8_t)*q;return h;};
     // kind: 0 = export, 1 = ordinary global, 2 = thread-local (STT_TLS).
@@ -3081,17 +3090,17 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     // same way.
     std::string baseName=!spec.soname.empty()?spec.soname:std::string(path);
     if(spec.soname.empty()){if(size_t slash=baseName.find_last_of('/');slash!=std::string::npos)baseName=baseName.substr(slash+1);}
-    const uint32_t verBaseStr=addDynStr(baseName);
-    const uint32_t verAsterStr=addDynStr("aster");
-    const uint32_t verLibcStr=addDynStr("libc.so.6");
-    const uint32_t verGlibcStr=addDynStr("GLIBC_2.17");
+    const uint32_t verBaseStr=compact?0:addDynStr(baseName);
+    const uint32_t verAsterStr=compact?0:addDynStr("aster");
+    const uint32_t verLibcStr=compact?0:addDynStr("libc.so.6");
+    const uint32_t verGlibcStr=compact?0:addDynStr("GLIBC_2.17");
     auto elfHash=[&](const char* q)->uint32_t{uint32_t h=0,g;for(;*q;++q){h=(h<<4)+((uint32_t)(unsigned char)*q);if((g=h&0xf0000000u))h^=g>>24;h&=~g;}return h;};
 
     // ---- section names and indices -----------------------------------------------------------
     std::vector<std::string> shnames(1,std::string());
     auto addSec=[&](const char* n){shnames.push_back(n);return (uint16_t)(shnames.size()-1);};
     const uint16_t S_TEXT=addSec(".text"),S_PLT=addSec(".plt"),S_DYNSYM=addSec(".dynsym"),S_DYNSTR=addSec(".dynstr"),
-        S_HASH=addSec(".hash"),S_RELADYN=addSec(".rela.dyn"),S_RELAPLT=addSec(".rela.plt");
+        S_HASH=compact?0:addSec(".hash"),S_RELADYN=addSec(".rela.dyn"),S_RELAPLT=addSec(".rela.plt");
     const uint16_t S_RODATA=spec.rodata.empty()?0:addSec(".rodata");
     const uint16_t S_DATA=addSec(".data"),S_GOTPLT=addSec(".got.plt"),S_GOT=addSec(".got"),S_DYNAMIC=addSec(".dynamic"),S_BSS=addSec(".bss");
     uint16_t S_INITARR=0;if(hasInit)S_INITARR=addSec(".init_array");
@@ -3110,7 +3119,7 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     const uint16_t S_EHFRAME=hasEhFrame?addSec(".eh_frame"):0;
     const uint16_t S_EHFRAMEHDR=hasEhFrame?addSec(".eh_frame_hdr"):0;
     // v0.23.51-dev: the three GNU version sections, appended so no earlier index moves.
-    const uint16_t S_GNUVERSION=addSec(".gnu.version"),S_GNUVERSIOND=addSec(".gnu.version_d"),S_GNUVERSIONR=addSec(".gnu.version_r");
+    const uint16_t S_GNUVERSION=compact?0:addSec(".gnu.version"),S_GNUVERSIOND=compact?0:addSec(".gnu.version_d"),S_GNUVERSIONR=compact?0:addSec(".gnu.version_r");
     // v0.23.52-dev: the thread-local sections, after them for the same reason —
     // every index above keeps the value it had.
     const uint16_t S_TDATA=hasTdata?addSec(".tdata"):0,S_TBSS=hasTbss?addSec(".tbss"):0;
@@ -3119,13 +3128,20 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     for(uint16_t i=1;i<shnum;++i){shNameOff[i]=(uint32_t)shstr.size();shstr+=shnames[i];shstr.push_back('\0');}
 
     // ---- fixed layout (link-time vaddr == file offset, load base 0) ---------------------------
-    const uint64_t textVaddr=pageSize,textOff=pageSize,textEnd=textOff+text.size();
+    // Compact: .text starts right after ehdr+phdrs (the first
+    // PT_LOAD is RX from offset 0, the shape ld emits); the
+    // historical layout page-aligns .text, wasting most of the
+    // first page. phnum must be known before textOff, so it is
+    // computed here and reused for the header below.
+    const uint16_t phnum=(uint16_t)((compact?4:(spec.rodata.empty()?4:5))+(hasEhFrame?2:0)+(hasTls?1:0));
+    const uint64_t textOff=compact?alignUp(sizeof(Ehdr)+uint64_t(phnum)*sizeof(Phdr),16):pageSize;
+    const uint64_t textVaddr=textOff,textEnd=textOff+text.size();
     const uint64_t pltOff=alignUp(textEnd,16),pltSize=16*nIF;
     const uint64_t nsym=1+nExp+nDefExp+nTls+nDynImp;
     const uint64_t dynsymOff=alignUp(pltOff+pltSize,8),dynsymSize=nsym*sizeof(Sym);
     const uint64_t dynstrOff=dynsymOff+dynsymSize,dynstrSize=dynstr.size();
     const uint32_t nchain=(uint32_t)nsym,nbucket=nchain<3?3u:nchain;
-    const uint64_t hashOff=alignUp(dynstrOff+dynstrSize,4),hashSize=(2+uint64_t(nbucket)+uint64_t(nchain))*4;
+    const uint64_t hashOff=alignUp(dynstrOff+dynstrSize,4),hashSize=compact?0:(2+uint64_t(nbucket)+uint64_t(nchain))*4;
     // Defined symbols are bucket-sorted in .dynsym; undefined imports follow them.
     const uint64_t gnuHashOff=alignUp(hashOff+hashSize,8);
     const uint64_t gnuHashSize=16+8*uint64_t(gnuBloomCount)+4*uint64_t(gnuBucketCount)+4*uint64_t(gnuDefs.size());
@@ -3156,13 +3172,17 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     const uint64_t gnuVersionOff=seg0End;
     // .gnu.version itself is sized once the .dynsym order is known (below); the two
     // version tables have fixed layouts (56 / 32 bytes). Reserve the offsets now.
-    const uint64_t gnuVersionSize=nsym*2;
+    const uint64_t gnuVersionSize=compact?0:nsym*2;
     const uint64_t verDefOff=alignUp(gnuVersionOff+gnuVersionSize,8);
-    const uint64_t verDefSize=56;                                    // two (Elf64_Verdef(20) + Elf64_Verdaux(8)) records
+    const uint64_t verDefSize=compact?0:56;                          // two (Elf64_Verdef(20) + Elf64_Verdaux(8)) records
     const uint64_t verNeedOff=alignUp(verDefOff+verDefSize,8);
-    const uint64_t verNeedSize=32;                                   // Elf64_Verneed(16) + Elf64_Vernaux(16)
+    const uint64_t verNeedSize=compact?0:32;                         // Elf64_Verneed(16) + Elf64_Vernaux(16)
     seg0End=verNeedOff+verNeedSize;
-    const uint64_t rodataVaddr=alignUp(seg0End,pageSize),rodataSize=spec.rodata.size();
+    // Compact: .rodata rides in the executable PT_LOAD right
+    // after the relocation tables (ld's shape); the writable
+    // segment still starts on a fresh page (W^X).
+    const uint64_t rodataVaddr=compact?alignUp(seg0End,std::max<uint64_t>(16,spec.rodataAlign)):alignUp(seg0End,pageSize),rodataSize=spec.rodata.size();
+    const uint64_t seg0FileEnd=compact?rodataVaddr+rodataSize:seg0End;
     const uint64_t dataVaddr=alignUp(rodataVaddr+rodataSize,pageSize),dataSize=spec.data.size();
     // Dedicated page boundary between ordinary writable globals and loader-relocated data.
     // This prevents page-granular RELRO from changing .data permissions.
@@ -3179,7 +3199,7 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     std::vector<Elf64Dyn> dyn;
     for(uint32_t o:neededOff)dyn.push_back({1,(uint64_t)o});
     if(!spec.soname.empty())dyn.push_back({14,(uint64_t)sonameOff});
-    dyn.push_back({4,hashOff});
+    if(!compact)dyn.push_back({4,hashOff});                 // DT_HASH (compact: DT_GNU_HASH alone)
     dyn.push_back({0x6ffffef5,gnuHashOff});                  // DT_GNU_HASH
     dyn.push_back({5,dynstrOff});
     dyn.push_back({6,dynsymOff});
@@ -3198,8 +3218,10 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
         dyn.push_back({30,0x8});                           // DT_FLAGS = DF_BIND_NOW
     }
     if(hasInit){dyn.push_back({25,initArrVaddr});dyn.push_back({27,initArrSize});}
+    if(!compact){
     dyn.push_back({0x6ffffffc,(uint64_t)verDefOff});   // DT_VERDEF -> .gnu.version_d
     dyn.push_back({0x6ffffffd,2});                     // DT_VERDEFNUM (BASE + "aster")
+    }
     // v0.23.77-dev (audit A-16): a VERNEED must name an object this one really
     // depends on. The section below declares libc.so.6 / GLIBC_2.17, but no
     // symbol here takes that version index (imports are unversioned on purpose,
@@ -3208,11 +3230,11 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     // tags only when libc.so.6 is genuinely one of the dependencies.
     bool needsLibcVerneed=false;
     for(const auto& n:spec.needed)if(n=="libc.so.6")needsLibcVerneed=true;
-    if(needsLibcVerneed){
+    if(needsLibcVerneed&&!compact){
         dyn.push_back({0x6ffffffe,(uint64_t)verNeedOff});  // DT_VERNEED -> .gnu.version_r
         dyn.push_back({0x6fffffff,1});                     // DT_VERNEEDNUM
     }
-    dyn.push_back({0x6ffffff0,(uint64_t)gnuVersionOff}); // DT_VERSYM -> .gnu.version
+    if(!compact)dyn.push_back({0x6ffffff0,(uint64_t)gnuVersionOff}); // DT_VERSYM -> .gnu.version
     dyn.push_back({0,0});
     const uint64_t dynSize=dyn.size()*sizeof(Elf64Dyn);
     const uint64_t seg1End=dynOff+dynSize;
@@ -3378,15 +3400,18 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     // the declared build baseline (the round's triad); no symbol references it, so it
     // cannot mis-bind anything.
     std::vector<uint8_t> gnuVersion(gnuVersionSize,0);
+    if(!compact){
     for(size_t j=0;j<gnuDefs.size();++j)gnuVersion[(gnuSymOffset+(uint32_t)j)*2]=2;
     for(size_t i=0;i<nIF;++i)gnuVersion[dynIndex.at(spec.importFuncs[i])*2]=1;
     for(size_t i=0;i<nIO;++i)gnuVersion[dynIndex.at(spec.importObjects[i])*2]=1;
+    }
     // v0.23.51-dev: the two version tables, laid out little-endian as in writeSharedObject:
     // BASE (VER_FLG_BASE, hash 0) at index 1, "aster" at index 2, verneed aux at 3 —
     // the shape ld itself emits (checked against gcc).
     std::vector<uint8_t> verDef(verDefSize,0),verNeed(verNeedSize,0);
     auto pv32=[&](std::vector<uint8_t>& v,size_t o,uint32_t x){for(int k=0;k<4;++k)v[o+(size_t)k]=uint8_t(x>>(8*k));};
     auto pv16=[&](std::vector<uint8_t>& v,size_t o,uint32_t x){v[o]=uint8_t(x);v[o+1]=uint8_t(x>>8);};
+    if(!compact){
     pv16(verDef,0,1);                 // vd_version = 1
     pv16(verDef,2,1);                 // vd_flags = VER_FLG_BASE
     pv16(verDef,4,1);                 // vd_ndx = 1
@@ -3415,14 +3440,17 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     pv16(verNeed,22,3);               // vna_other = 3
     pv32(verNeed,24,verGlibcStr);     // vna_name -> "GLIBC_2.17"
     pv16(verNeed,28,0);               // vna_next
+    }
 
     // ---- DT_HASH over every dynamic symbol ---------------------------------------------------
-    std::vector<uint32_t> hash((size_t)(2+uint64_t(nbucket)+uint64_t(nchain)),0u);
+    std::vector<uint32_t> hash(compact?0:(size_t)(2+uint64_t(nbucket)+uint64_t(nchain)),0u);
+    if(!compact){
     hash[0]=nbucket;hash[1]=nchain;
     uint32_t* buckets=hash.data()+2;uint32_t* chains=buckets+nbucket;
     for(uint32_t i=1;i<nchain;++i){const char* q=dynstr.c_str()+dynsym[i].name;uint32_t h=0;
         for(;*q;++q){h=(h<<4)+uint32_t((unsigned char)*q);const uint32_t g=h&0xf0000000u;if(g)h^=g>>24;h&=~g;}
         const uint32_t b=(uint32_t)(h%nbucket);chains[i]=buckets[b];buckets[b]=i;}
+    }
 
     // ---- .gnu.hash (bucket-sorted definitions; undefined imports are not hashed) ----------
     std::vector<uint8_t> gnuHash((size_t)gnuHashSize,0);
@@ -3512,7 +3540,10 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     // below then places .shstrtab where .symtab would have started, and
     // the emit writes zero table bytes before it.
     const SymTable st=spec.stripSymtab?SymTable{}:buildSymbolTable(outSymbols,textVaddr,dataVaddr,bssVaddr,S_TEXT,S_DATA,S_BSS,rodataVaddr,S_RODATA);
-    const uint64_t symOff=alignUp(hasTdata?tdataVaddr+tdataSize:relroEnd,8),symSize=uint64_t(st.syms.size())*sizeof(Sym);
+    // Compact (no .tdata file bytes to reach): the section
+    // string table and headers follow .dynamic directly; the
+    // RELRO page tail is memory-only zero fill, not file bytes.
+    const uint64_t symOff=alignUp((compact&&!hasTdata)?dynOff+dynSize:(hasTdata?tdataVaddr+tdataSize:relroEnd),8),symSize=uint64_t(st.syms.size())*sizeof(Sym);
     const uint64_t strOff=symOff+symSize,shstrOff=strOff+st.strtab.size();
     const uint64_t shoff=alignUp(shstrOff+shstr.size(),8);
     // Past the section-header table, as in writeSharedObject: no earlier offset moves.
@@ -3574,19 +3605,19 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     }
 
     // ---- program and section headers ---------------------------------------------------------
-    Ehdr h{};initIdent(h,3);h.entry=0;h.phoff=sizeof(Ehdr);h.phentsize=sizeof(Phdr);h.phnum=(uint16_t)((spec.rodata.empty()?4:5)+(hasEhFrame?2:0)+(hasTls?1:0));
+    Ehdr h{};initIdent(h,3);h.entry=0;h.phoff=sizeof(Ehdr);h.phentsize=sizeof(Phdr);h.phnum=phnum;
     h.shoff=shoff;h.shentsize=sizeof(Shdr);h.shnum=shnum;h.shstrndx=S_SHSTR;
-    Phdr p0{};p0.type=1;p0.flags=5;p0.offset=0;p0.vaddr=0;p0.paddr=0;p0.filesz=seg0End;p0.memsz=seg0End;p0.align=pageSize;
+    Phdr p0{};p0.type=1;p0.flags=5;p0.offset=0;p0.vaddr=0;p0.paddr=0;p0.filesz=seg0FileEnd;p0.memsz=seg0FileEnd;p0.align=pageSize;
     Phdr pr{};pr.type=1;pr.flags=4;pr.offset=rodataVaddr;pr.vaddr=rodataVaddr;pr.paddr=rodataVaddr;pr.filesz=rodataSize;pr.memsz=rodataSize;pr.align=pageSize;
     // v0.23.52-dev: the writable PT_LOAD reaches past .bss to the end of the
     // thread-local block: .tdata extends its filesz, .tbss only its memsz.
     Phdr p1{};p1.type=1;p1.flags=6;p1.offset=dataVaddr;p1.vaddr=dataVaddr;p1.paddr=dataVaddr;
-    p1.filesz=(hasTdata?tdataVaddr+tdataSize:relroEnd)-dataVaddr;p1.memsz=dataMemEnd-dataVaddr;p1.align=pageSize;
+    p1.filesz=((compact&&!hasTdata)?dynOff+dynSize:(hasTdata?tdataVaddr+tdataSize:relroEnd))-dataVaddr;p1.memsz=dataMemEnd-dataVaddr;p1.align=pageSize;
     Phdr p2{};p2.type=2;p2.flags=6;p2.offset=dynOff;p2.vaddr=dynOff;p2.paddr=dynOff;p2.filesz=dynSize;p2.memsz=dynSize;p2.align=8;
     // v0.23.52-dev: PT_TLS, after PT_DYNAMIC and before PT_GNU_RELRO — the region
     // it describes is deliberately outside RELRO, because .tdata is SHF_WRITE.
     Phdr ptls{};if(hasTls){ptls.type=7;ptls.flags=6;ptls.offset=tdataVaddr;ptls.vaddr=tdataVaddr;ptls.paddr=tdataVaddr;ptls.filesz=tdataSize;ptls.memsz=tlsMemEnd-tdataVaddr;ptls.align=spec.tlsAlign;}
-    Phdr p3{};p3.type=0x6474e552;p3.flags=4;p3.offset=relroVaddr;p3.vaddr=relroVaddr;p3.paddr=relroVaddr;p3.filesz=relroEnd-relroVaddr;p3.memsz=relroEnd-relroVaddr;p3.align=1;
+    Phdr p3{};p3.type=0x6474e552;p3.flags=4;p3.offset=relroVaddr;p3.vaddr=relroVaddr;p3.paddr=relroVaddr;p3.filesz=(compact&&!hasTdata)?dynOff+dynSize-relroVaddr:relroEnd-relroVaddr;p3.memsz=relroEnd-relroVaddr;p3.align=1;
     // v0.23.33-dev: the unwind table is read out of the running image, so it
     // rides in a PT_LOAD of its own past every other segment.
     Phdr p4{};if(hasEhFrame){p4.type=1;p4.flags=4;p4.offset=ehFrameOff;p4.vaddr=ehFrameOff;p4.paddr=ehFrameOff;p4.filesz=ehFrameHdrOff+ehFrameHdr.size()-ehFrameOff;p4.memsz=ehFrameHdrOff+ehFrameHdr.size()-ehFrameOff;p4.align=pageSize;}
@@ -3598,7 +3629,7 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     setSh(S_PLT,1,0x6,pltOff,pltOff,pltSize,0,0,16,16);
     setSh(S_DYNSYM,11,0x2,dynsymOff,dynsymOff,dynsymSize,S_DYNSTR,1,8,sizeof(Sym));
     setSh(S_DYNSTR,3,0x2,dynstrOff,dynstrOff,dynstrSize,0,0,1,0);
-    setSh(S_HASH,5,0x2,hashOff,hashOff,hashSize,S_DYNSYM,0,4,4);
+    if(S_HASH)setSh(S_HASH,5,0x2,hashOff,hashOff,hashSize,S_DYNSYM,0,4,4);
     setSh(S_GNUHASH,0x6ffffff6,0x2,gnuHashOff,gnuHashOff,gnuHashSize,S_DYNSYM,0,8,0);
     setSh(S_RELADYN,4,0x2,relaDynOff,relaDynOff,relaDynSize,S_DYNSYM,0,8,sizeof(Rela));
     // v0.23.66-dev: sh_info names the section the relocations apply to, which
@@ -3639,9 +3670,9 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     if(hasEhFrame){setSh(S_EHFRAME,1,0x2,ehFrameOff,ehFrameOff,ehFrameBytes.size(),0,0,4,0);
         setSh(S_EHFRAMEHDR,1,0x2,ehFrameHdrOff,ehFrameHdrOff,ehFrameHdr.size(),0,0,4,0);}
     // v0.23.51-dev: the three GNU version sections (addr == file offset, loaded read-only).
-    setSh(S_GNUVERSION,0x6fffffff,0x2,gnuVersionOff,gnuVersionOff,gnuVersionSize,S_DYNSYM,0,2,2);
-    setSh(S_GNUVERSIOND,0x6ffffffd,0x2,verDefOff,verDefOff,verDefSize,S_DYNSTR,2,8,0);
-    setSh(S_GNUVERSIONR,0x6ffffffe,0x2,verNeedOff,verNeedOff,verNeedSize,S_DYNSTR,1,8,0);
+    if(S_GNUVERSION)setSh(S_GNUVERSION,0x6fffffff,0x2,gnuVersionOff,gnuVersionOff,gnuVersionSize,S_DYNSYM,0,2,2);
+    if(S_GNUVERSIOND)setSh(S_GNUVERSIOND,0x6ffffffd,0x2,verDefOff,verDefOff,verDefSize,S_DYNSTR,2,8,0);
+    if(S_GNUVERSIONR)setSh(S_GNUVERSIONR,0x6ffffffe,0x2,verNeedOff,verNeedOff,verNeedSize,S_DYNSTR,1,8,0);
 
     // ---- emit --------------------------------------------------------------------------------
     std::ofstream o(path,std::ios::binary);if(!o)throw Error("cannot create output: "+path);
@@ -3649,7 +3680,7 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     // to uint64_t looks like a position past the target; report the write
     // failure instead of a bogus layout error.
     auto pad=[&](uint64_t target){if(!o)throw Error("failed writing output: "+path);auto pos=(uint64_t)o.tellp();if(pos>target)throw Error("internal ELF layout error");std::vector<char> z((size_t)(target-pos),0);if(!z.empty())o.write(z.data(),z.size());};
-    o.write((char*)&h,sizeof h);o.write((char*)&p0,sizeof p0);if(!spec.rodata.empty())o.write((char*)&pr,sizeof pr);o.write((char*)&p1,sizeof p1);o.write((char*)&p2,sizeof p2);
+    o.write((char*)&h,sizeof h);o.write((char*)&p0,sizeof p0);if(!compact&&!spec.rodata.empty())o.write((char*)&pr,sizeof pr);o.write((char*)&p1,sizeof p1);o.write((char*)&p2,sizeof p2);
     if(hasTls)o.write((char*)&ptls,sizeof ptls);
     o.write((char*)&p3,sizeof p3);
     if(hasEhFrame){o.write((char*)&p4,sizeof p4);o.write((char*)&p5,sizeof p5);}
@@ -3657,14 +3688,16 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     pad(pltOff);if(pltSize)o.write((const char*)plt.data(),(std::streamsize)plt.size());
     pad(dynsymOff);o.write((const char*)dynsym.data(),(std::streamsize)dynsymSize);
     o.write(dynstr.data(),(std::streamsize)dynstr.size());
-    pad(hashOff);o.write((const char*)hash.data(),(std::streamsize)hashSize);
+    if(!compact){pad(hashOff);o.write((const char*)hash.data(),(std::streamsize)hashSize);}
     pad(gnuHashOff);o.write((const char*)gnuHash.data(),(std::streamsize)gnuHashSize);
     pad(relaDynOff);if(relaDynSize)o.write((const char*)relas.data(),(std::streamsize)relaDynSize);
     pad(relaPltOff);if(relaPltSize)o.write((const char*)relasPlt.data(),(std::streamsize)relaPltSize);
     // v0.23.51-dev: the three GNU version sections, immediately after .rela.plt.
+    if(!compact){
     o.write((const char*)gnuVersion.data(),(std::streamsize)gnuVersionSize);
     pad(verDefOff);o.write((const char*)verDef.data(),(std::streamsize)verDefSize);
     pad(verNeedOff);o.write((const char*)verNeed.data(),(std::streamsize)verNeedSize);
+    }
     pad(rodataVaddr);if(rodataSize)o.write((const char*)spec.rodata.data(),(std::streamsize)spec.rodata.size());
     pad(dataVaddr);if(dataSize)o.write((const char*)dataBytes.data(),(std::streamsize)dataBytes.size());
     if(hasInit){pad(initArrVaddr);uint64_t v=textVaddr+uint64_t(spec.initOffset);for(int k=0;k<8;++k)o.put((char)uint8_t(v>>(k*8)));}
@@ -4122,6 +4155,13 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
         if(ehFdes.empty())mergedEhFrame.clear();
     }
     spec.ehFrame=mergedEhFrame;spec.ehFramePatches=ehPatches;spec.ehFrameFdes=ehFdes;
+    // R8 compact layout for the release shape only (export
+    // restriction + strip, no debug/eh_frame): the build-t-apk
+    // package .so. Inspection shapes (--export-all/--no-strip)
+    // and every other link keep the historical layout.
+    spec.compactLayout=exportOnly&&stripSymtab&&
+        mergedDebugLine.empty()&&mergedDebugInfo.empty()&&
+        mergedEhFrame.empty();
     for(const auto& site:gcStats.weakNopSites)
         if(site.first<textBases.size())
             spec.removableNops.push_back(textBases[site.first]+site.second);

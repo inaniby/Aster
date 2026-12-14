@@ -206,6 +206,21 @@ struct SoDynSpec {
     // every non-gc path, and compaction only runs under
     // relaxGot, so historical output is byte-identical.
     std::vector<uint64_t> removableNops;
+    // Compact ELF layout (R8 slim, 2026-12-14): the release
+    // shape (export restriction + strip, no debug/eh_frame)
+    // packs .text right after the program headers instead of
+    // on its own page, rides .rodata in the executable PT_LOAD
+    // instead of a page-aligned read-only one, drops the SysV
+    // .hash (DT_GNU_HASH alone; bionic has supported it since
+    // API 23 and minSdk is 26) and the GNU version sections
+    // (imports were already unversioned; exports become
+    // unversioned too), and stops the writable PT_LOAD's file
+    // size at .dynamic instead of padding the RELRO page out
+    // to its end in the file (memsz unchanged; the loader
+    // zero-fills the tail). Section headers stay (dropping
+    // them is a separate, device-gated step). Every other
+    // path keeps the historical layout byte for byte.
+    bool compactLayout=false;
 };
 
 bool exprYieldsPtr(const Expr& e,const std::set<std::string>& ptrReturnFns,const std::set<std::string>& arrayNames);

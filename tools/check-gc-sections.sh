@@ -1366,4 +1366,86 @@ PYEOF
     pass "old binary: no joint pass, icon shipped unreferenced"
 fi
 
+# --- 12. slim round: compact ELF layout (R8) ------------------------
+# Release shape (export restriction + strip): .text right after
+# the program headers, .rodata in the executable PT_LOAD, no
+# SysV .hash (DT_GNU_HASH alone; bionic >= API 23, minSdk 26),
+# no GNU version sections (exports unversioned), writable
+# PT_LOAD/RELRO file size stops at .dynamic. The inspection
+# shape (--export-all) keeps the historical layout byte for
+# byte. Old-fail: a pre-slim binary ships .hash + version
+# sections with .text page-aligned at 4096.
+python3 - "$WORK/probe-activity.apk" "$WORK/probe-activity-exportall.apk" <<'PYEOF'
+import struct, sys, zipfile
+def load(path):
+    z = zipfile.ZipFile(path)
+    name = [n for n in z.namelist() if n.endswith(".so")][0]
+    return z.read(name)
+def sections(b):
+    shoff, = struct.unpack_from("<Q", b, 0x28)
+    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", b, 0x3a)
+    raw = [struct.unpack_from("<IIQQQQIIQQ", b, shoff + i * shentsize)
+           for i in range(shnum)]
+    strtab = raw[shstrndx]
+    out = {}
+    for sh in raw:
+        end = b.index(b"\0", strtab[4] + sh[0])
+        out[b[strtab[4] + sh[0]:end].decode()] = sh
+    return out
+def phdrs(b):
+    phoff, = struct.unpack_from("<Q", b, 0x20)
+    phentsize, phnum = struct.unpack_from("<HH", b, 0x36)
+    return [struct.unpack_from("<IIQQQQQQ", b, phoff + i * phentsize)
+            for i in range(phnum)]
+def dyntags(b, secs):
+    dyn = secs[".dynamic"]
+    tags = []
+    for off in range(dyn[4], dyn[4] + dyn[5], 16):
+        tag, val = struct.unpack_from("<qQ", b, off)
+        tags.append(tag)
+        if tag == 0:
+            break
+    return tags
+b = load(sys.argv[1]); secs = sections(b); tags = dyntags(b, secs)
+assert ".hash" not in secs, sorted(secs)
+assert not any(n.startswith(".gnu.version") for n in secs), sorted(secs)
+assert secs[".text"][4] < 4096, secs[".text"][4]
+assert 0x6ffffef5 in tags and 4 not in tags, tags          # GNU_HASH, no HASH
+assert 0x6ffffff0 not in tags and 0x6ffffffc not in tags, tags
+loads = [p for p in phdrs(b) if p[0] == 1]
+assert len(loads) == 2, loads                              # RX + RW, no R-only
+relro = [p for p in phdrs(b) if p[0] == 0x6474e552][0]
+assert relro[5] < relro[6], relro                          # filesz < memsz
+b2 = load(sys.argv[2]); secs2 = sections(b2)
+assert ".hash" in secs2 and ".gnu.version" in secs2, sorted(secs2)
+assert secs2[".text"][4] == 4096, secs2[".text"][4]
+print("compact ELF ok")
+PYEOF
+pass "compact ELF: no .hash/version sections, .text unpaged, GNU-hash only; export-all keeps historical layout"
+if [ -n "${ASTER_OLD:-}" ]; then
+    "$ASTER_OLD" build-t-apk --carrier activity \
+        --package com.example.gc_probe --label probe --so-name probe \
+        "$WORK/probe.t" -o "$WORK/probe-old-compact.apk" \
+        > "$WORK/probe-old-compact.out" 2>&1 \
+        || { cat "$WORK/probe-old-compact.out"; fail "old probe compact build"; }
+    python3 - "$WORK/probe-old-compact.apk" <<'PYEOF'
+import struct, sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+b = z.read([n for n in z.namelist() if n.endswith(".so")][0])
+shoff, = struct.unpack_from("<Q", b, 0x28)
+shentsize, shnum, shstrndx = struct.unpack_from("<HHH", b, 0x3a)
+raw = [struct.unpack_from("<IIQQQQIIQQ", b, shoff + i * shentsize)
+       for i in range(shnum)]
+strtab = raw[shstrndx]
+names = {}
+for sh in raw:
+    end = b.index(b"\0", strtab[4] + sh[0])
+    names[b[strtab[4] + sh[0]:end].decode()] = sh
+assert ".hash" in names and ".gnu.version" in names, sorted(names)
+assert names[".text"][4] == 4096, names[".text"][4]
+print("old ELF layout ok")
+PYEOF
+    pass "old binary: .hash + version sections shipped, .text page-aligned"
+fi
+
 echo "ALL PASS: check-gc-sections"
