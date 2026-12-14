@@ -18649,6 +18649,99 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     }
     for(auto& g:parser.globals)result.globals.push_back(std::move(g));
 
+    // Static-init by owner reachability (slim 2026-12-14):
+    // __aster_init used to run every .t class's static-field
+    // initializer at load, rooting dead classes' fields and
+    // their strings (template init 4,532 B + ~3.4 KB strings).
+    // Group each owner's field initializers into
+    // __aster_cn_init_static_<ownerhex>, weak-called from a
+    // dispatcher global placed at the owner's first field (so
+    // declaration order against other globals is preserved as
+    // closely as grouping allows; fields of one owner keep
+    // their relative order). The fixpoint below roots the
+    // init fn of every owner native reachability kept; a dead
+    // owner's init, fields and strings prune together. The
+    // semantic deviation is the R1(b) one: a dead class's
+    // static initializer side effects no longer run at load.
+    std::map<std::string,std::string> staticInitByOwner;
+    if(!noGcSections){
+        const std::string kField="__aster_cn_static_field_";
+        std::map<std::string,size_t> ownerFirst;
+        std::vector<std::string> ownerOrder;
+        for(size_t gi=0;gi<result.globals.size();++gi){
+            const auto& g=result.globals[gi];
+            if(g.external||!g.runtimeInit)continue;
+            if(g.name.rfind(kField,0)!=0)continue;
+            std::string rest=g.name.substr(kField.size());
+            size_t cut=rest.find('_');
+            if(cut==std::string::npos)continue;
+            std::string owner=rest.substr(0,cut);
+            if(!ownerFirst.count(owner)){
+                ownerFirst[owner]=gi;
+                ownerOrder.push_back(owner);
+            }
+        }
+        for(const std::string& owner:ownerOrder){
+            std::string initFn="__aster_cn_init_static_"+owner;
+            staticInitByOwner[owner]=initFn;
+            Function fn;fn.name=initFn;fn.external=false;
+            fn.retType=Ty::Void;
+            for(auto& g:result.globals){
+                if(g.external||!g.runtimeInit)continue;
+                if(g.name.rfind(kField+owner+"_",0)!=0)continue;
+                if(!g.runtimeInitStatements.empty()){
+                    for(auto& statement:g.runtimeInitStatements)
+                        fn.body.push_back(std::move(statement));
+                    g.runtimeInitStatements.clear();
+                }else{
+                    Stmt st(Stmt::Assign);st.name=g.name;
+                    st.expr=std::move(g.initExpr);
+                    fn.body.push_back(std::move(st));
+                }
+                g.runtimeInit=false;
+            }
+            Stmt r(Stmt::Return);
+            fn.body.push_back(std::move(r));
+            result.functions.push_back(std::move(fn));
+            gcWeak.push_back(initFn);
+            // Dispatcher global at the owner's first field.
+            Global dispatch;
+            dispatch.name="__aster_cn_static_dispatch_"+owner;
+            dispatch.ty=Ty::I32;dispatch.runtimeInit=true;
+            Stmt let(Stmt::Let);let.name="f_"+owner;let.ty=Ty::Ptr;
+            let.isPtr=true;let.isFunc=true;
+            let.funcSig.ret=Ty::Void;
+            E addr(new Expr(Expr::Var));addr->name=initFn;
+            let.expr=std::move(addr);
+            dispatch.runtimeInitStatements.push_back(std::move(let));
+            Stmt zlet(Stmt::Let);zlet.name="z_"+owner;zlet.ty=Ty::Ptr;
+            zlet.isPtr=true;
+            zlet.expr=E(new Expr(Expr::Num,0));
+            dispatch.runtimeInitStatements.push_back(
+                std::move(zlet));
+            Stmt ifs(Stmt::If);
+            E cond(new Expr(Expr::Ne));
+            E fv(new Expr(Expr::Var));fv->name="f_"+owner;
+            E zv(new Expr(Expr::Var));zv->name="z_"+owner;
+            cond->a=std::move(fv);cond->b=std::move(zv);
+            ifs.expr=std::move(cond);
+            Stmt call(Stmt::Expr);
+            E ce(new Expr(Expr::Call));ce->name="f_"+owner;
+            call.expr=std::move(ce);
+            ifs.thenBody.push_back(std::move(call));
+            dispatch.runtimeInitStatements.push_back(
+                std::move(ifs));
+            size_t at=ownerFirst[owner];
+            result.globals.insert(result.globals.begin()+
+                                  (long)at,std::move(dispatch));
+            for(auto& kv:ownerFirst)
+                if(kv.second>=at)kv.second++;
+        }
+        if(!ownerOrder.empty())
+            std::cerr<<"aster build-t-apk: static-init grouped "
+                        "by owner ("<<ownerOrder.size()
+                     <<" owner(s), weak-called)\n";
+    }
     if(!debugLog){
         size_t stripped=p7StripLogFunctions(result.functions);
         std::cerr<<"aster build-t-apk: release log strip removed "
@@ -18841,6 +18934,30 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             generatedClasses.insert(packageBinary+"/peer/P7Runnable");
         }
         std::set<std::string> keptGlue;
+        std::set<std::string> keptStaticInits;
+        auto scanStaticInits=[&](const std::set<std::string>& cur){
+            std::set<std::string> grown=cur;
+            if(staticInitByOwner.empty()||noGcSections)
+                return grown;
+            static const char* const kOwnerPrefixes[]={
+                "__aster_cn_method_","__aster_cn_new_class_",
+                "__aster_cn_init_class_",
+                "__aster_cn_class_thunk_",
+                "__aster_cn_static_field_"};
+            for(const auto& kv:staticInitByOwner){
+                if(grown.count(kv.second))continue;
+                for(const char* pre:kOwnerPrefixes){
+                    std::string pfx=std::string(pre)+kv.first;
+                    bool hit=false;
+                    for(const std::string& name:gcReport.keptNames)
+                        if(name==pfx||name.rfind(pfx+"_",0)==0){
+                            hit=true;break;
+                        }
+                    if(hit){grown.insert(kv.second);break;}
+                }
+            }
+            return grown;
+        };
         aster::dex::DexJointResult jointResult;
         bool haveJoint=false;
         // Vtable slot reachability (R2, 2026-12-14): a .t class
@@ -18876,6 +18993,8 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     gcKeep.push_back(peerRegisterSymbol(i));
             for(const std::string& glue:keptGlue)
                 gcKeep.push_back(glue);
+            for(const std::string& init:keptStaticInits)
+                gcKeep.push_back(init);
             exportNames={"ANativeActivity_onCreate"};
             if(useRuntime)exportNames.push_back("JNI_OnLoad");
             for(const char* m:kJniMethods)
@@ -18908,7 +19027,13 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                             gcReport.skipReason+
                             "); refusing to package an unpruned .so "
                             "(pass --no-gc-sections to ship it whole)");
-            if(noDexGc)break;
+            if(noDexGc){
+                std::set<std::string> grownStaticInits=
+                    scanStaticInits(keptStaticInits);
+                if(grownStaticInits==keptStaticInits)break;
+                keptStaticInits=std::move(grownStaticInits);
+                continue;
+            }
             std::set<size_t> nativePeers;
             if(!noGcSections)
                 for(size_t i=0;i<peers.size();++i)
@@ -19241,11 +19366,15 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     }
                 }
             }
+            std::set<std::string> grownStaticInits=
+                scanStaticInits(keptStaticInits);
             if(grown==keptPeers&&newSlotWeak==slotWeak&&
-               newKeptGlue==keptGlue)break;
+               newKeptGlue==keptGlue&&
+               grownStaticInits==keptStaticInits)break;
             keptPeers=std::move(grown);
             slotWeak=std::move(newSlotWeak);
             keptGlue=std::move(newKeptGlue);
+            keptStaticInits=std::move(grownStaticInits);
         }
         // Register-table filter (slim 2026-12-14): the fixpoint
         // above ran with every register entry present (dead glue
@@ -19280,6 +19409,8 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                         gcKeep.push_back(peerRegisterSymbol(i));
                 for(const std::string& glue:keptGlue)
                     gcKeep.push_back(glue);
+                for(const std::string& init:keptStaticInits)
+                    gcKeep.push_back(init);
                 std::vector<std::string> weakAll=gcWeak;
                 weakAll.insert(weakAll.end(),slotWeak.begin(),
                                slotWeak.end());
@@ -19319,6 +19450,26 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 std::cerr<<"aster build-t-apk: register table "
                             "filtered to "<<keptGlue.size()<<"/"
                          <<entriesTotal<<" kept-glue entries\n";
+            }
+        }
+        // Fail closed: a kept static field whose owner's
+        // grouped initializer was pruned would read as zero.
+        if(!staticInitByOwner.empty()&&!noGcSections){
+            const std::string kField="__aster_cn_static_field_";
+            for(const std::string& name:gcReport.keptNames){
+                if(name.rfind(kField,0)!=0)continue;
+                std::string rest=name.substr(kField.size());
+                size_t cut=rest.find('_');
+                if(cut==std::string::npos)continue;
+                auto it=staticInitByOwner.find(
+                    rest.substr(0,cut));
+                if(it!=staticInitByOwner.end()&&
+                   !gcReport.keptNames.count(it->second))
+                    throw Error("build-t-apk: static field "+
+                                name+" kept but its owner "
+                                "initializer "+it->second+
+                                " was pruned; refusing to "
+                                "package");
             }
         }
         if(!noGcSections){
