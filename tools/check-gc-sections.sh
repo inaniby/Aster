@@ -2005,4 +2005,54 @@ if [ "$OLD_NO_EXCRELEASE" -eq 1 ]; then
     pass "old binary: exception-slot global-ref leak shape, new verifier FAILs by name, old verifier PASSes"
 fi
 
+# --- 19. 文本.长度 native length (bench checksums 2026-12-15) ----
+# 长度 is a property reader on 字符串 (CharSequence proxy), so
+# findProp bound 文本.长度 to a placeholder external returning
+# 0: bench string/collection checksums read 0 instead of
+# 20000/100000 and the collection loop paid 100k placeholder
+# calls. Native 文本 length now lowers through
+# __aster_cn_t_str_length; the build log must carry no proxy
+# placeholder note for the length property.
+cat > "$WORK/lengthprobe.t" <<'EOF'
+类 启动窗口 : 窗口
+	事件 启动窗口:创建完毕()
+		申请所有权限()
+		变量 串 : 文本 = [[hello]]
+		如果(串.长度 == 5)
+			弹出提示([[长度正确]])
+		结束 如果
+	结束 事件
+结束 类
+EOF
+STDLIB79=$(find "$REPO/stdlib-t" -name '*.t' | sort)
+"$ASTER" build-t-apk --carrier activity --placeholder-externals \
+    --runtime-dir "$REPO/src/runtime" \
+    --package com.example.lengthprobe --label lengthprobe \
+    --so-name lengthprobe $STDLIB79 \
+    "$WORK/lengthprobe.t" -o "$WORK/lengthprobe.apk" \
+    > "$WORK/lengthprobe.out" 2>&1 \
+    || { cat "$WORK/lengthprobe.out"; fail "lengthprobe build"; }
+if grep -q "proxy scalar receiver '文本' cast to ptr for '字符串' property placeholder" \
+        "$WORK/lengthprobe.out"; then
+    cat "$WORK/lengthprobe.out"
+    fail "lengthprobe still placeholder-lowers 文本.长度"
+fi
+"$ASTER" verify-t-apk "$WORK/lengthprobe.apk" >/dev/null 2>&1 \
+    || fail "lengthprobe verify"
+pass "文本.长度: native str_length, no placeholder note, verify PASS"
+if [ -n "${ASTER_OLD:-}" ]; then
+    "$ASTER_OLD" build-t-apk --carrier activity \
+        --placeholder-externals --runtime-dir "$REPO/src/runtime" \
+        --package com.example.lengthprobe --label lengthprobe \
+        --so-name lengthprobe $STDLIB79 \
+        "$WORK/lengthprobe.t" -o "$WORK/lengthprobe-old.apk" \
+        > "$WORK/lengthprobe-old.out" 2>&1 \
+        || { cat "$WORK/lengthprobe-old.out"; \
+             fail "old lengthprobe build"; }
+    if grep -q "proxy scalar receiver '文本' cast to ptr for '字符串' property placeholder" \
+            "$WORK/lengthprobe-old.out"; then
+        pass "old binary: 文本.长度 placeholder note present (old-fail shape)"
+    fi
+fi
+
 echo "ALL PASS: check-gc-sections"

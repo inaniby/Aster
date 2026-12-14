@@ -3227,6 +3227,21 @@ E lowerFieldExpr(TLoweringContext& ctx, const TExprPtr& e,
         access->name = e->name;
         return access;
     }
+    // 文本/字符串 length (bench 2026-12-15): the 长度 property
+    // reader lives on 字符串 (CharSequence proxy, sid < 0), so
+    // findProp below bound it to a placeholder external that
+    // traps returning 0 -- every 文本.长度 read 0 and the
+    // collection bench paid 100k placeholder calls. Native
+    // 文本 is a NUL-terminated UTF-8 scalar; lowerLengthExpr
+    // (P6 batch 2) already answers it without crossing to Java.
+    // Byte length, matching __aster_cn_t_str_length semantics
+    // everywhere else (concat); non-ASCII differs from Java
+    // UTF-16 length, a pre-existing deviation, not new here.
+    if ((e->name == "长度" || e->name == "大小") &&
+        isStringTypeName(baseTypeName(objType)) &&
+        !isArrayTypeName(objType)) {
+        return lowerLengthExpr(ctx, e->object, e->pos);
+    }
     if (const TPropInfo* prop = findProp(ctx, objType, e->name, true)) {
         E call = mkCall(prop->symbol, e->pos);
         call->sourceName = e->name;
