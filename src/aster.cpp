@@ -17956,6 +17956,29 @@ static int runBuildTApk(int argc,char**argv){
         // and the log-pointer builder only it used.
         gcWeak.push_back("td_event_dispatch_registered");
         gcWeak.push_back("td_event_has_registered");
+        // Slim (2026-12-14): HAL ops impls (alloc/copy/submit/
+        // wait_fence/fill_launch/query_info) are only reachable
+        // through their wrappers, whose only caller is the M2
+        // self-test. When the program neither asks for 运行平台
+        // 自检 nor references a td_hal_* wrapper/m2 symbol, weaken
+        // the impls: the ops slots patch to null and the
+        // wrappers (themselves pruned, no caller) would return
+        // E_NOTIMPL. probe/init stay strong (carrier init path).
+        bool halSurfaceLive=false;
+        for(const auto& prim:primitives)
+            if(prim.sourceName=="运行平台自检")
+                halSurfaceLive=true;
+        for(const auto& fn:result.functions)
+            if(fn.name.rfind("td_hal_",0)==0)
+                halSurfaceLive=true;
+        weaken(!halSurfaceLive,
+               {"td_hal_impl_common_alloc","td_hal_impl_common_copy",
+                "td_hal_impl_common_wait_fence",
+                "td_hal_impl_common_query_info",
+                "td_hal_impl_android_activity_submit",
+                "td_hal_impl_android_activity_fill_launch",
+                "td_hal_impl_android_native_submit",
+                "td_hal_impl_android_native_fill_launch"});
     }
     std::string bootstrap;
     std::string registerSource;

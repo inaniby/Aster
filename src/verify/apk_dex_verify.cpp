@@ -3649,11 +3649,14 @@ void verifyHal(Checker& ck, const Bytes& b, const std::string& name,
                     "restriction), " +
                     num(uint64_t(present.size()) + 1) +
                     " descriptors x 48 (incl. terminator)");
-        // Ops tables: 8 slots each resolving into an executable
-        // segment; common slots (alloc/copy/wait_fence/
-        // query_info) are the same function in all three
-        // tables, driver slots (init/submit/fill_launch, and
-        // probe for the Android tables) differ per table.
+        // Ops tables: probe/init slots resolve into an
+        // executable segment; the work slots (alloc/copy/
+        // submit/wait_fence/fill_launch/query_info) either
+        // resolve likewise or are null -- a null work slot is
+        // the pruned shape (slim 2026-12-14: no wrapper caller
+        // in the package, the wrapper returns E_NOTIMPL on a
+        // null slot). Common slots are the same function in
+        // all three tables, driver slots differ per table.
         uint64_t slotTarget[3][8] = {};
         for (size_t pi = 0; pi < present.size(); pi++) {
             const int i = present[pi];
@@ -3670,6 +3673,8 @@ void verifyHal(Checker& ck, const Bytes& b, const std::string& name,
                 for (int slot = 0; slot < 8; slot++) {
                     PtrRes r =
                         resolvePtr(ops.target + uint64_t(slot) * 8);
+                    if (r.ok && r.target == 0 && slot >= 2)
+                        continue;  // pruned work slot (null)
                     if (!r.ok || r.target == 0) {
                         bad.push_back(std::string("ops[") +
                                       kSlots[slot] +
@@ -3714,16 +3719,16 @@ void verifyHal(Checker& ck, const Bytes& b, const std::string& name,
             for (int slot : {2, 3, 5, 7})
                 for (size_t pi = 1; pi < present.size(); pi++)
                     if (slotTarget[pi][slot] !=
-                            slotTarget[0][slot] ||
-                        slotTarget[0][slot] == 0)
+                        slotTarget[0][slot])
                         bad.push_back(std::string("common slot ") +
                                       kSlots[slot] +
                                       " differs across tables");
             for (int slot : {1, 4, 6})
                 for (size_t a = 0; a < present.size(); a++)
                     for (size_t c = a + 1; c < present.size(); c++)
-                        if (slotTarget[a][slot] ==
-                            slotTarget[c][slot])
+                        if (slotTarget[a][slot] != 0 &&
+                            slotTarget[a][slot] ==
+                                slotTarget[c][slot])
                             bad.push_back(std::string("driver slot ") +
                                           kSlots[slot] +
                                           " shared across tables");
