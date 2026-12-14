@@ -38,6 +38,10 @@
 #      with TD-F-518.
 # Env: ASTER, ASTER_OLD, P7_DEMO_OUT.
 set -eu
+# Release log strip (R10) removes diagnostic log strings by
+# default; this suite asserts on them as host-visible evidence
+# the helpers were emitted and kept, so build with them.
+export ASTER_DEBUG_LOG=1
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 cd "$REPO"
 ASTER=${ASTER:-$REPO/build/aster}
@@ -345,8 +349,13 @@ for path in sys.argv[1:]:
         classes[desc] = (access, super_desc, ifaces, methods)
     assert order == sorted(order), (path, "class_defs not sorted", order)
     def peer(tname):
-        suffix = "P" + "000" + tname.encode().hex()
-        hits = [c for c in classes if c.endswith(suffix + ";")]
+        # R9 slim name: P<depth3><40-bit FNV-1a of the .t name>.
+        h = 1469598103934665603
+        for c in tname.encode():
+            h = ((h ^ c) * 1099511628211) & 0xffffffffffffffff
+        suffix = "%010x" % (h & 0xffffffffff)
+        hits = [c for c in classes
+                if "/peer/P" in c and c.endswith(suffix + ";")]
         assert len(hits) == 1, (path, tname, hits, list(classes))
         return classes[hits[0]]
     access, super_desc, ifaces, _ = peer("抽象盒")

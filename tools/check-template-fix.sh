@@ -68,6 +68,10 @@
 # ASTER_OLD_CTX (optional pre-Context-fix binary for 5),
 # ASTER_OLD_ISINST (optional pre-round-3 binary for 6).
 set -eu
+# Release log strip (R10) removes diagnostic log strings by
+# default; this suite asserts on them as host-visible evidence
+# the helpers were emitted and kept, so build with them.
+export ASTER_DEBUG_LOG=1
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 cd "$REPO"
 ASTER=${ASTER:-$REPO/build/aster}

@@ -42,6 +42,10 @@
 # Env: ASTER, ASTER_OLD, ASTER_OLD_P7E, P7_DEMO_OUT,
 #      OLD_P7_EMBEDDED_ACTIVITY_APK, OLD_P7_EMBEDDED_NATIVE_APK.
 set -eu
+# Release log strip (R10) removes diagnostic log strings by
+# default; this suite asserts on them as host-visible evidence
+# the helpers were emitted and kept, so build with them.
+export ASTER_DEBUG_LOG=1
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 cd "$REPO"
 ASTER=${ASTER:-$REPO/build/aster}

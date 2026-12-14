@@ -16832,7 +16832,10 @@ static int runBuildTApk(int argc,char**argv){
     // member pruning are default-on like gc-sections/dex-gc,
     // each with an opt-out for inspection builds.
     bool exportAll=false,keepDexDebug=false,noMemberGc=false;
-    bool debugLog=false;
+    // --debug-log, or ASTER_DEBUG_LOG=1 for suites that assert
+    // on log-string evidence in the shipped .so.
+    bool debugLog=std::getenv("ASTER_DEBUG_LOG")&&
+                  std::string(std::getenv("ASTER_DEBUG_LOG"))=="1";
     std::string sizeReportPath;
     std::vector<std::string> files,cliDeps,cliDepsCompileOnly,peerClassNames;
     bool peerAuto=true;

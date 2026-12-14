@@ -461,7 +461,7 @@ pass "greeting dual-carrier builds pruned + verify PASS"
 # embedded demo does, so pruning must retain them (and the
 # Runnable carrier registration) while dropping the rest.
 for carrier in activity native; do
-    "$ASTER" build-t-apk --carrier $carrier \
+    "$ASTER" build-t-apk --carrier $carrier --debug-log \
         --package com.example.p7embedded --label P7e嵌入演示 \
         --so-name p7embedded \
         examples/p7-embedded-demo/main.t \
