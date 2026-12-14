@@ -18578,6 +18578,25 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     if(gcReport.keptNames.count(
                            "p7_register_"+std::to_string(i)))
                         nativePeers.insert(i);
+            // R6: .t-side use of a declared-class component's
+            // owner (kept method/constructor/init symbol) keeps
+            // both the manifest fragment and its peer class --
+            // the declaration is part of that class API's
+            // contract even when no leaf reaches the peer.
+            if(!noGcSections)
+                for(const auto& cf:conditionalFragments){
+                    std::string hex=
+                        aster::cnMangleSymbolPart(cf.owner);
+                    for(const char* pre:
+                        {"__aster_cn_method_",
+                         "__aster_cn_new_class_",
+                         "__aster_cn_init_class_",
+                         "__aster_cn_class_thunk_"})
+                        for(const auto& name:gcReport.keptNames)
+                            if(name.rfind(
+                                   std::string(pre)+hex,0)==0)
+                                nativePeers.insert(cf.peerIndex);
+                }
             std::vector<std::string> roots=dexStaticRoots;
             std::set<std::string> rootSet(roots.begin(),roots.end());
             auto addPeerRoot=[&](size_t i){
@@ -18861,6 +18880,24 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             for(const auto& cf:conditionalFragments){
                 bool reached=keptPeers.count(cf.peerIndex)!=0||
                     keptClassNames.count(cf.binary)!=0;
+                // .t-side use of the declaring class counts too:
+                // a kept method/constructor/init symbol of the
+                // class means program code uses its API (e.g.
+                // 简易无障碍.申请权限) even when no leaf reaches
+                // the peer, and the service declaration is part
+                // of that API's contract.
+                if(!reached){
+                    std::string hex=
+                        aster::cnMangleSymbolPart(cf.owner);
+                    for(const char* pre:
+                        {"__aster_cn_method_",
+                         "__aster_cn_new_class_",
+                         "__aster_cn_init_class_",
+                         "__aster_cn_class_thunk_"})
+                        for(const auto& name:gcReport.keptNames)
+                            if(name.rfind(std::string(pre)+hex,0)==0)
+                                reached=true;
+                }
                 if(reached){
                     conditionalLog.push_back(
                         "declared-class component <"+cf.tag+" "+

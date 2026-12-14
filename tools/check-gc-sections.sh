@@ -54,6 +54,12 @@
 # dedup across TUs. verify-t-apk audits global-address sites
 # independently (GOT loads must carry a relocation, relaxed
 # targets must land in the image).
+# R0/R6/R2 (section 10, 2026-12-14): --size-report keep-alive
+# reasons + APK byte reconciliation (diff 0, signature listed
+# separately); declared-class manifest components pruned by
+# declaring-class reachability (permissions untouched);
+# vtable slot reachability weakens undispatched thunks while
+# a dispatched slot stays.
 # Round 5 (section 9, 2026-12-14): NOP compaction removes the
 # relaxed LDRs and weak-patch NOPs outright (full PC-relative
 # decode fixup in the linker, branch-target audit in the
@@ -310,7 +316,9 @@ for carrier in activity native; do
         "$WORK/probe-$carrier.out" \
         || fail "probe $carrier export restriction line missing"
     # Dead class gone, inspected through --export-all: only the
-    # entry class's two thunks + vtable survive pruning.
+    # entry class's vtable survives pruning; its two thunks are
+    # undispatched, so R2 slot reachability weakens them too
+    # (section 10 covers the dispatched-kept leg).
     "$ASTER" build-t-apk --carrier $carrier --export-all \
         --package com.example.gc_probe --label probe --so-name probe \
         "$WORK/probe.t" -o "$WORK/probe-$carrier-exportall.apk" \
@@ -318,7 +326,7 @@ for carrier in activity native; do
         || { cat "$WORK/probe-$carrier-exportall.out"; fail "probe $carrier export-all build"; }
     python3 "$WORK/elfprobe.py" "$WORK/probe-$carrier-exportall.apk" \
         class_thunk vtable_value > "$WORK/probe-$carrier-exportall.probe"
-    grep -q "^count class_thunk 2$" "$WORK/probe-$carrier-exportall.probe" \
+    grep -q "^count class_thunk 0$" "$WORK/probe-$carrier-exportall.probe" \
         || { cat "$WORK/probe-$carrier-exportall.probe"; fail "probe $carrier dead thunks kept"; }
     grep -q "^count vtable_value 1$" "$WORK/probe-$carrier-exportall.probe" \
         || fail "probe $carrier dead vtable kept"
@@ -671,28 +679,23 @@ sed 's/显示问候("hi")/显示问候("计数器")/' "$WORK/peerprobe.t" \
     "$WORK/peerprobe-named.t" -o "$WORK/peer-named.apk" \
     > "$WORK/peer-named.out" 2>&1 \
     || { cat "$WORK/peer-named.out"; fail "peer named build"; }
-grep -q "dex-gc kept 2/3 classes" "$WORK/peer-named.out" \
-    || { grep "dex-gc" "$WORK/peer-named.out"; fail "class-of named peer not rooted exactly"; }
-grep -q "class-of=1" "$WORK/peer-named.out" \
-    || fail "class-of root kind not reported"
+# Precise class-of (2026-12-14): a class-name string literal
+# alone does not root the peer -- only a kept
+# __aster_cn_t_class_of call site naming it does. The old
+# source scan rooted 自定义组件 in the template from a dead
+# library assignment and amplified to 20 peers via closure.
+grep -q "dex-gc kept 1/3 classes" "$WORK/peer-named.out" \
+    || { grep "dex-gc" "$WORK/peer-named.out"; fail "bare class-name literal still roots peer"; }
 python3 "$WORK/elfprobe.py" "$WORK/peer-named.apk" nativeRegister \
     > "$WORK/peer-named.probe"
-grep -q "^count nativeRegister 1$" "$WORK/peer-named.probe" \
-    || { cat "$WORK/peer-named.probe"; fail "kept peer nativeRegister export missing/duplicated"; }
-python3 - "$WORK/peer-named.apk" <<'PYEOF'
-import sys, zipfile
-z = zipfile.ZipFile(sys.argv[1])
-dex = z.read("classes.dex")
-for needle in (b"nativeRegister", b"loadLibrary", b"nativeRelease"):
-    assert needle in dex, needle
-print("lazy registration hook in DEX")
-PYEOF
+grep -q "^count nativeRegister 0$" "$WORK/peer-named.probe" \
+    || { cat "$WORK/peer-named.probe"; fail "bare literal kept a nativeRegister export"; }
 "$ASTER" verify-t-apk "$WORK/peer-named.apk" \
     > "$WORK/peer-named.verify" 2>&1 \
     || { cat "$WORK/peer-named.verify"; fail "peer named verify"; }
 grep -q "PASS dex gc roots" "$WORK/peer-named.verify" \
     || fail "peer named verify lacks dex gc roots"
-pass "class-of named peer kept with <clinit> hook + nativeRegister export, other peer pruned"
+pass "bare class-name literal does not root peer (precise class-of)"
 
 # DEX debug strip: dependency DEX carries debug_info by default
 # in the old shape; deep-gc strips it, --keep-dex-debug keeps it.
@@ -1212,6 +1215,118 @@ PYEOF
         pass "old binary: NOPs remain, both HAL drivers shipped"
     fi
 fi
+
+# --- 10. R0 report / R6 declared-class / R2 vtable slots -------
+"$ASTER" build-t-apk --carrier activity \
+    --package com.example.greeting --label 问候 \
+    --so-name greeting --size-report "$WORK/greeting-report.md" \
+    examples/t-greeting/main.t -o "$WORK/greeting-report.apk" \
+    > "$WORK/greeting-report.out" 2>&1 \
+    || { cat "$WORK/greeting-report.out"; fail "size-report build"; }
+grep -q "size report .*reconciled diff 0" "$WORK/greeting-report.out" \
+    || fail "size report did not reconcile"
+grep -q "APK total .* diff 0" "$WORK/greeting-report.md" \
+    || fail "report APK reconciliation diff not 0"
+grep -q "signature overhead total" "$WORK/greeting-report.md" \
+    || fail "report lacks signature overhead line"
+grep -q "TieDirectActivity .*reason: root:carrier" \
+    "$WORK/greeting-report.md" \
+    || fail "report lacks carrier keep-alive reason"
+grep -q "Native subsystem increments" "$WORK/greeting-report.md" \
+    || fail "report lacks subsystem increments"
+grep -q "permissions .*never pruned" "$WORK/greeting-report.md" \
+    || fail "report lacks permissions note"
+"$ASTER" verify-t-apk "$WORK/greeting-report.apk" >/dev/null 2>&1 \
+    || fail "size-report package verify"
+pass "R0 size report: reconciliation diff 0, keep-alive reasons, signature separate"
+
+cat > "$WORK/svcprobe.t" <<'EOF'
+包名 示例.服务探针
+@输出名("ProbeService")
+@附加清单([[<service android:name=".ProbeService" android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"><intent-filter><action android:name="android.accessibilityservice.AccessibilityService" /></intent-filter></service>]])
+@导入Java("android.accessibilityservice.AccessibilityService")
+@后缀代码("extends AccessibilityService")
+类 探针服务
+    @静态
+    方法 标记() : 整数
+        返回 7
+    结束 方法
+结束 类
+类 主窗口
+    事件 主窗口:创建完毕()
+        显示问候("hi")
+    结束 事件
+结束 类
+EOF
+"$ASTER" build-t-apk --carrier activity \
+    --package com.example.svc --label svc --so-name svc \
+    --peer-class 探针服务 \
+    "$WORK/svcprobe.t" -o "$WORK/svc-pruned.apk" \
+    > "$WORK/svc-pruned.out" 2>&1 \
+    || { cat "$WORK/svc-pruned.out"; fail "svc pruned build"; }
+grep -q "declared-class component <service com/example/svc/ProbeService> from 探针服务 pruned" \
+    "$WORK/svc-pruned.out" \
+    || { grep declared "$WORK/svc-pruned.out"; fail "unused declared-class service not pruned"; }
+grep -q "dex-gc kept 1/2 classes" "$WORK/svc-pruned.out" \
+    || fail "pruned service peer still in DEX"
+"$ASTER" verify-t-apk "$WORK/svc-pruned.apk" >/dev/null 2>&1 \
+    || fail "svc pruned verify"
+sed 's/显示问候("hi")/如果 探针服务.标记() == 7 则\n            显示问候("svc")\n        结束 如果/' \
+    "$WORK/svcprobe.t" > "$WORK/svcprobe-used.t"
+"$ASTER" build-t-apk --carrier activity \
+    --package com.example.svc --label svc --so-name svc \
+    --peer-class 探针服务 \
+    "$WORK/svcprobe-used.t" -o "$WORK/svc-used.apk" \
+    > "$WORK/svc-used.out" 2>&1 \
+    || { cat "$WORK/svc-used.out"; fail "svc used build"; }
+grep -q "declared-class component <service com/example/svc/ProbeService> from 探针服务 kept" \
+    "$WORK/svc-used.out" \
+    || { grep declared "$WORK/svc-used.out"; fail "used declared-class service not kept"; }
+grep -q "dex-gc kept 2/2 classes" "$WORK/svc-used.out" \
+    || fail "used service peer not in DEX"
+"$ASTER" verify-t-apk "$WORK/svc-used.apk" >/dev/null 2>&1 \
+    || fail "svc used verify"
+pass "R6 declared-class component: unused pruned, used kept, verify PASS"
+
+cat > "$WORK/slotprobe.t" <<'EOF'
+包名 示例.槽探针
+类 基类
+    方法 打招呼() : 整数
+        返回 1
+    结束 方法
+    方法 未用方法() : 整数
+        返回 2
+    结束 方法
+结束 类
+类 子类 : 基类
+    方法 打招呼() : 整数
+        返回 3
+    结束 方法
+结束 类
+类 主窗口
+    事件 主窗口:创建完毕()
+        变量 对象 : 基类 = 创建 子类()
+        如果 对象.打招呼() == 3 则
+            显示问候("slot-ok")
+        结束 如果
+    结束 事件
+结束 类
+EOF
+"$ASTER" build-t-apk --carrier activity --export-all --no-strip \
+    --package com.example.slot --label slot --so-name slot \
+    "$WORK/slotprobe.t" -o "$WORK/slot.apk" \
+    > "$WORK/slot.out" 2>&1 \
+    || { cat "$WORK/slot.out"; fail "slot probe build"; }
+grep -q "vtable slot pruning weakened 2 undispatched thunk(s), 1 dispatched slot name(s) kept" \
+    "$WORK/slot.out" \
+    || { grep "vtable slot" "$WORK/slot.out"; fail "vtable slot pruning counts wrong"; }
+python3 "$WORK/elfprobe.py" "$WORK/slot.apk" __aster_cn_class_thunk_ \
+    > "$WORK/slot.probe"
+grep -q "^count __aster_cn_class_thunk_ 2$" "$WORK/slot.probe" \
+    || { cat "$WORK/slot.probe"; fail "dispatched thunks not kept exactly"; }
+"$ASTER" verify-t-apk "$WORK/slot.apk" >/dev/null 2>&1 \
+    || fail "slot probe verify"
+pass "R2 vtable slots: dispatched kept, undispatched weakened, verify PASS"
 
 
 echo "ALL PASS: check-gc-sections"
