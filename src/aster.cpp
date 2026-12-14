@@ -15198,14 +15198,11 @@ static std::string p7PeerBootstrap(
     if (registerOut) {
         reg += "// P7 peer registration (generated; own TU, see "
                "p7PeerBootstrap)\n"
-               "extern fn p4_fn(env: ptr, off: i32) : ptr;\n"
-               "extern fn p7_exc_pending(env: ptr) : i32;\n"
-               "extern fn p7_note_exc(env: ptr) : void;\n"
-               "extern fn p4_show_log(msg: ptr) : void;\n"
                "extern fn p7_native_set(table: ptr, i: i32, "
                "name: ptr, sig: ptr, fn_ptr: ptr) : i32;\n"
-               "extern fn p7_register(env: ptr, cls: ptr, "
-               "table: ptr, count: i32) : i32;\n"
+               "extern fn p7_register_common(env: ptr, "
+               "class_slot: ptr, binary: ptr, table: ptr, "
+               "fill: ptr) : i32;\n"
                "extern fn p7_native_release_addr() : ptr;\n";
         std::set<std::string> addrDeclared;
         for (const auto& peer : peers)
@@ -15555,6 +15552,43 @@ fn p7_native_set(table: ptr, i: i32, name: ptr, sig: ptr, fn_ptr: ptr) : i32 {
     *(e + 16) = fn_ptr;
     return i + 1;
 }
+// Shared peer registration (slim 2026-12-14): every
+// p7_register_<i> used to carry this FindClass/global-ref/
+// RegisterNatives sequence inline (~516 B base each, 12 kept
+// in the template). The per-peer register TU now emits only a
+// table-fill function plus a one-line wrapper naming its class
+// slot, binary name and table. fill is a fn(ptr) : i32 table
+// fill, or null for a static holder (no natives to bind).
+// Failure logs name the binary class; the per-peer tName
+// messages the inline form printed are gone (debug-log only).
+fn p7_register_common(env: ptr, class_slot: ptr, binary: ptr,
+                      table: ptr, fill: ptr) : i32 {
+    let z: ptr = 0;
+    if (load_ptr(class_slot) != z) { return 1; }
+    let find_class: fn(ptr, ptr) : ptr = p4_fn(env, 48);
+    let cls: ptr = find_class(env, binary);
+    if (cls == z || p7_exc_pending(env) != 0) {
+        p7_note_exc(env);
+        p4_show_log(binary);
+        return 0;
+    }
+    let new_global: fn(ptr, ptr) : ptr = p4_fn(env, 168);
+    let gcls: ptr = new_global(env, cls);
+    if (gcls == z || p7_exc_pending(env) != 0) {
+        p7_note_exc(env);
+        return 0;
+    }
+    if (fill != z) {
+        let fill_fn: fn(ptr) : i32 = fill;
+        let tn: i32 = fill_fn(table);
+        if (p7_register(env, gcls, table, tn) == 0) {
+            p4_show_log(binary);
+            return 0;
+        }
+    }
+    *(class_slot) = gcls;
+    return 1;
+}
 // Bit casts via a stack buffer + typed pointer (a union declared
 // in the bootstrap TU would register into the lowering struct
 // table that is restored away after parsing, so it cannot be used
@@ -15869,53 +15903,34 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
         // any p4_check clears it).
         std::string failName = "\"" + p4EscapeAstString(peer.tName) +
                                "\"";
-        regOut += "fn p7_register_" + idx + "(env: ptr) : i32 {\n"
-               "    let z: ptr = 0;\n"
-               "    if (g_p7_class_" + idx + " != z) { return 1; }\n"
-               "    let find_class: fn(ptr, ptr) : ptr = "
-               "p4_fn(env, 48);\n"
-               "    let cls: ptr = find_class(env, \"" +
-               peer.binaryName + "\");\n"
-               "    if (cls == z || p7_exc_pending(env) != 0) {\n"
-               "        p7_note_exc(env);\n"
-               "        p4_show_log(\"p7 peer " + peer.tName +
-               " class not found\");\n"
-               "        return 0;\n"
-               "    }\n"
-               "    let new_global: fn(ptr, ptr) : ptr = p4_fn(env, 168);\n"
-               "    let gcls: ptr = new_global(env, cls);\n"
-               "    if (gcls == z || p7_exc_pending(env) != 0) {\n"
-               "        p7_note_exc(env);\n"
-               "        return 0;\n"
-               "    }\n" +
-               (staticHolder ? std::string("")
-                             : "    let t: ptr = g_p7_table_" + idx +
-                                   ";\n");
-        if (!staticHolder)
-            regOut += "    let tn: i32 = 0;\n"
+        if (!staticHolder) {
+            regOut += "fn p7_fill_" + idx + "(t: ptr) : i32 {\n"
+                      "    let tn: i32 = 0;\n"
                       "    tn = p7_native_set(t, tn, "
                       "\"nativeRelease\", \"(J)V\", "
                       "p7_native_release_addr());\n";
-        for (size_t mi = 0; mi < peer.methods.size(); ++mi) {
-            const P7PeerMethod& pm = peer.methods[mi];
-            if (keptGlueFilter && !keptGlueFilter->count(pm.glueFn))
-                continue;
-            regOut += "    tn = p7_native_set(t, tn, \"" +
-                      p4EscapeAstString(pm.dexName) + "\", \"" +
-                      pm.descriptor + "\", " + pm.glueFn +
-                      "_addr());\n";
+            for (size_t mi = 0; mi < peer.methods.size(); ++mi) {
+                const P7PeerMethod& pm = peer.methods[mi];
+                if (keptGlueFilter &&
+                    !keptGlueFilter->count(pm.glueFn))
+                    continue;
+                regOut += "    tn = p7_native_set(t, tn, \"" +
+                          p4EscapeAstString(pm.dexName) +
+                          "\", \"" + pm.descriptor + "\", " +
+                          pm.glueFn + "_addr());\n";
+            }
+            regOut += "    return tn;\n}\n";
         }
-        if (!staticHolder)
-            regOut += "    if (p7_register(env, gcls, t, tn) == 0) {\n"
-                   "        p4_show_log(\"p7 peer " + peer.tName +
-                   " RegisterNatives FAILED\");\n"
-                   "        return 0;\n"
-                   "    }\n";
-        regOut += "    g_p7_class_" + idx + " = gcls;\n"
-                  "    p4_show_log(\"p7 peer " + peer.tName +
-                  " registered " + peer.binaryName + "\");\n"
-                  "    return 1;\n"
-                  "}\n";
+        regOut += "fn p7_register_" + idx + "(env: ptr) : i32 {\n"
+                  "    let z: ptr = 0;\n"
+                  "    return p7_register_common(env, "
+                  "ptr(&g_p7_class_" + idx + "), \"" +
+                  peer.binaryName + "\", " +
+                  (staticHolder
+                       ? std::string("z, z")
+                       : "g_p7_table_" + idx + ", ptr(p7_fill_" +
+                             idx + ")") +
+                  ");\n}\n";
         out += "fn p7_create_" + idx +
                "(env: ptr, native_in: ptr) : ptr {\n"
                "    let z: ptr = 0;\n"
