@@ -56,7 +56,7 @@ ASTER_BIN="${ASTER_BIN:-$TMPD/aster-rm}"
 COLD_BIN="${ASTER_BIN_COLD:-$ASTER_BIN}"
 if [ "$COLD_BIN" = "$ASTER_BIN" ]; then COLD_FLAGS="--no-registry-sharing"; else COLD_FLAGS=""; fi
 W="$TMPD/rm-checks"
-rm -rf "$W"; mkdir -p "$W"
+chmod -R u+w "$W" 2>/dev/null || true; rm -rf "$W"; mkdir -p "$W"
 PASS_N=0
 
 fail() { echo "FAIL: $*" >&2; exit 1; }

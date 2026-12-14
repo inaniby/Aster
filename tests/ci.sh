@@ -345,7 +345,7 @@ printf 'CACHE     : compiler builds through %s\n' "$CXX"
 # 3. Suites
 # ---------------------------------------------------------------------------
 DEFAULT_SUITES="
-cn-lexer-checks.sh cn-parser-checks.sh cn-format-checks.sh cn-backend-checks.sh cn-module-checks.sh cn-runtime-checks.sh cn-diag-checks.sh cn-constructor-checks.sh cn-override-checks.sh cn-interface-checks.sh cn-link-gc-checks.sh cn-link-so-gc-checks.sh cn-apk-checks.sh cn-ast-equiv-checks.sh cn-sema-checks.sh cn-types-checks.sh cn-closure-checks.sh cn-class-checks.sh cn-traditional-surface-checks.sh cn-embed-checks.sh decl-layout-checks.sh
+cn-lexer-checks.sh cn-parser-checks.sh cn-format-checks.sh cn-backend-checks.sh cn-module-checks.sh cn-runtime-checks.sh cn-diag-checks.sh cn-constructor-checks.sh cn-override-checks.sh cn-interface-checks.sh cn-link-gc-checks.sh cn-link-so-gc-checks.sh cn-apk-checks.sh cn-ast-equiv-checks.sh cn-sema-checks.sh cn-types-checks.sh cn-closure-checks.sh cn-class-checks.sh cn-traditional-surface-checks.sh cn-embed-checks.sh cn-json-checks.sh json-link-checks.sh decl-layout-checks.sh
 string-symbol-checks.sh
 f64-short-circuit-checks.sh
 library-core-checks.sh
@@ -388,8 +388,22 @@ c-abi-32-args-structural.sh c-abi-32-external-structural.sh c-abi-structural.sh
 c-libc-strings-structural.sh c-mixed-ptr-stack-structural.sh
 c-multi-object-rodata-structural.sh c-ptr-arithmetic-structural.sh c-ptr-structural.sh
 c-ptr-u8-structural.sh c-string-literals-structural.sh
-../stdlib/asterui/tests/ui-checks.sh
+ui-checks.sh
 "
+# ui-checks expects a prebuilt compiler at ../Aster-env/aster; in a
+# worktree that sibling may not exist, so link the CI-built binary there.
+if [ ! -e asterui ] && [ -d "$HOME/workspace/projects/Aster/asterui" ]; then
+    ln -s "$HOME/workspace/projects/Aster/asterui" asterui 2>/dev/null || true
+fi
+if [ ! -x ../Aster-env/aster ]; then
+    # Prefer the real prebuilt old compiler (ui-checks' old tree uses the
+    # pre-clean-break -> syntax only it parses); fall back to the CI binary.
+    if [ -x "$HOME/workspace/projects/Aster-env/aster" ]; then
+        mkdir -p ../Aster-env 2>/dev/null && ln -sf "$HOME/workspace/projects/Aster-env/aster" ../Aster-env/aster 2>/dev/null || true
+    elif [ -n "${ASTER_BIN:-}" ] && [ -x "$ASTER_BIN" ]; then
+        mkdir -p ../Aster-env 2>/dev/null && ln -sf "$ASTER_BIN" ../Aster-env/aster 2>/dev/null || true
+    fi
+fi
 SUITES=${CI_SUITES:-$DEFAULT_SUITES}
 set -- $SUITES
 SUITE_TOTAL=$#
@@ -401,7 +415,7 @@ printf '\n=== Running %s test suites ===\n' "$SUITE_TOTAL"
 classify_suite() {
     s=$1
     path="$SUITE_DIR/$s"
-    log="$OUT/$s.log"
+    log="$OUT/$(printf %s "$s" | tr / _).log"
     printf '%-44s ' "$s"
 
     if [ ! -f "$path" ]; then
@@ -410,7 +424,7 @@ classify_suite() {
         return 0
     fi
 
-    rc=$(cat "$OUT/$s.rc" 2>/dev/null || printf '1')
+    rc=$(cat "$OUT/$(printf %s "$s" | tr / _).rc" 2>/dev/null || printf '1')
     case "$rc" in
         ''|*[!0-9]*) rc=1 ;;
     esac
@@ -485,25 +499,25 @@ classify_suite() {
 run_suite_serial() {
     s=$1
     path="$SUITE_DIR/$s"
-    log="$OUT/$s.log"
+    log="$OUT/$(printf %s "$s" | tr / _).log"
     if [ ! -f "$path" ]; then
         : >"$log"
-        printf '127\n' >"$OUT/$s.rc"
+        printf '127\n' >"$OUT/$(printf %s "$s" | tr / _).rc"
         return 0
     fi
     # v0.23.77-dev (audit): TMPD comes from TMPDIR (tests/lib/tmpdir.sh), so a
     # shared TMPDIR such as Termux's $HOME/tmp would let two suites collide on
     # fixed scratch names. Each suite gets its own subdirectory.
-    scratch="${TMPDIR:-/tmp}/suite-$s"
+    scratch="${TMPDIR:-/tmp}/suite-$(printf %s "$s" | tr / _)"
     mkdir -p "$scratch" 2>/dev/null || scratch="${TMPDIR:-/tmp}"
     HOSTCC="$HOSTCC" RUNNER="$RUNNER" CXX="$CXX" ASTER_BIN="$ASTER_BIN" \
         ASTER_SOURCE_HASH="$ASTER_SOURCE_HASH" TMPDIR="$scratch" sh "$path" >"$log" 2>&1
-    printf '%s\n' "$?" >"$OUT/$s.rc"
+    printf '%s\n' "$?" >"$OUT/$(printf %s "$s" | tr / _).rc"
     # Scratch is per-suite and disposable (the log is the record); removing it
     # here is what keeps a full run's scratch at one suite, not the sum.
     if [ "$KEEP_ARTIFACTS" != "1" ]; then
         case "$scratch" in
-            "$TMPDIR"/suite-*) rm -rf "$scratch" ;;
+            "$TMPDIR"/suite-*) chmod -R u+w "$scratch" 2>/dev/null || true; rm -rf "$scratch" ;;
         esac
     fi
     return 0
@@ -517,15 +531,15 @@ run_suite_serial() {
 run_suite_isolated() {
     s=$1
     path="$SUITE_DIR/$s"
-    log="$OUT/$s.log"
+    log="$OUT/$(printf %s "$s" | tr / _).log"
     if [ ! -f "$path" ]; then
         : >"$log"
-        printf '127\n' >"$OUT/$s.rc"
+        printf '127\n' >"$OUT/$(printf %s "$s" | tr / _).rc"
         return 0
     fi
 
-    work="$OUT/work/$s"
-    tarfile="$OUT/$s.tar"
+    work="$OUT/work/$(printf %s "$s" | tr / _)"
+    tarfile="$OUT/$(printf %s "$s" | tr / _).tar"
     rm -rf "$work"
     mkdir -p "$work/tmp"
     # v0.23.80-dev: extract with --no-same-owner. On a capability-restricted
@@ -543,25 +557,25 @@ run_suite_isolated() {
     tar -C "$PWD" -cf "$tarfile" \
             --exclude=./.git --exclude=./.aster --exclude=./build \
             --exclude=./ci-artifacts --exclude='./tmp-*' \
-            --exclude='./*.core' --exclude='__pycache__' . 2>"$OUT/$s.copy.log" || pack_rc=$?
-    if [ "$pack_rc" -ge 2 ] || ! tar -tf "$tarfile" >/dev/null 2>>"$OUT/$s.copy.log"; then
+            --exclude='./*.core' --exclude='__pycache__' . 2>"$OUT/$(printf %s "$s" | tr / _).copy.log" || pack_rc=$?
+    if [ "$pack_rc" -ge 2 ] || ! tar -tf "$tarfile" >/dev/null 2>>"$OUT/$(printf %s "$s" | tr / _).copy.log"; then
         printf 'FAIL: could not isolate the tree\n' >"$log"
-        printf '125\n' >"$OUT/$s.rc"
+        printf '125\n' >"$OUT/$(printf %s "$s" | tr / _).rc"
         rm -rf "$work" "$tarfile"
         return 0
     fi
-    if ! tar -C "$work" -xf "$tarfile" --no-same-owner 2>>"$OUT/$s.copy.log"; then
+    if ! tar -C "$work" -xf "$tarfile" --no-same-owner 2>>"$OUT/$(printf %s "$s" | tr / _).copy.log"; then
         printf 'FAIL: could not isolate the tree\n' >"$log"
-        printf '125\n' >"$OUT/$s.rc"
+        printf '125\n' >"$OUT/$(printf %s "$s" | tr / _).rc"
         rm -rf "$work" "$tarfile"
         return 0
     fi
-    rm -f "$tarfile" "$OUT/$s.copy.log"
+    rm -f "$tarfile" "$OUT/$(printf %s "$s" | tr / _).copy.log"
 
     ( cd "$work" && HOSTCC="$HOSTCC" RUNNER="$RUNNER" CXX="$CXX" \
         ASTER_BIN="$ASTER_BIN" ASTER_SOURCE_HASH="$ASTER_SOURCE_HASH" \
         TMPDIR="$work/tmp" sh "$work/tests/$s" ) >"$log" 2>&1
-    printf '%s\n' "$?" >"$OUT/$s.rc"
+    printf '%s\n' "$?" >"$OUT/$(printf %s "$s" | tr / _).rc"
     rm -rf "$work"
     return 0
 }

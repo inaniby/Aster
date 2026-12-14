@@ -139,10 +139,10 @@ does not optimize. The full rules are in
 
 The gate enforces an exit-code protocol: **0 = PASS**, **77 = the whole
 suite could not run** (a `SKIP: <reason>` line is mandatory), and anything
-else = FAIL. The gate now runs **196** suites — the count in
+else = FAIL. The gate now runs **198** suites — the count in
 `DEFAULT_SUITES` in `tests/ci.sh` — and `tests/coverage-checks.sh` floors
 `src/aster.cpp` line coverage at **80%**. `tests/mutation-score-checks.sh`
-censuses the standardized mutation corpus — 43 suites declaring 266 mutant builds — and a green gate reports **266/266 caught**.
+censuses the standardized mutation corpus — 44 suites declaring 268 mutant builds — and a green gate reports **268/268 caught**.
 The e2e suites
 execute generated AArch64 binaries natively on an ARM64 host and under
 `qemu-aarch64` elsewhere (`HOSTCC=aarch64-linux-gnu-gcc` for the

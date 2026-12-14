@@ -226,6 +226,9 @@ import socket, json, sys, glob, os
 proj, pkg, f, stdin_file, aster_bin = sys.argv[1:6]
 text = open(stdin_file).read()
 socks = glob.glob(proj + "/build/.cache/asterd-*.sock")
+if not socks:
+    # Deep project path: daemon falls back to $TMPDIR (sun_path 108 limit).
+    socks = glob.glob(os.environ.get("TMPDIR", "/tmp") + "/asterd-*.sock")
 assert len(socks) == 1, socks
 st = os.stat(aster_bin)
 binid = "%d:%d:%d:%d.%d" % (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns // 10**9, st.st_mtime_ns % 10**9)

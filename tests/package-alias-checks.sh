@@ -57,7 +57,7 @@ ASTER_BIN="${ASTER_BIN:-$TMPD/aster-pa}"
 COLD_BIN="${PA_COLD_BIN:-$TMPD/aster-pa-base}"
 RUNNER=${RUNNER:-$ROOT/tests/run-aarch64.sh}
 W="$TMPD/pa-checks"
-rm -rf "$W"; mkdir -p "$W/cases" "$W/complete"
+chmod -R u+w "$W" 2>/dev/null || true; rm -rf "$W"; mkdir -p "$W/cases" "$W/complete"
 PASS_N=0
 
 fail() { echo "FAIL: $*" >&2; exit 1; }

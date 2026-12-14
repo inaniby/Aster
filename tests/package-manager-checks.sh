@@ -9,7 +9,7 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 ASTER_BIN=${ASTER_BIN:-$ROOT/aster}
 RUNNER=${RUNNER:-$ROOT/tests/run-aarch64.sh}
 TMP=$(mktemp -d)
-trap 'rm -rf "$TMP"' EXIT HUP INT TERM
+trap 'chmod -R u+w "$TMP" 2>/dev/null; rm -rf "$TMP"' EXIT HUP INT TERM
 
 fail() { echo "FAIL: $1" >&2; exit 1; }
 
@@ -294,4 +294,4 @@ sed -i -E 's/^  "version": .*,/  "version": 1,/' "$LV_LOCK"
 grep -q '^demo (演示包) 0.2.0$' "$TMP/lv-list2.log" \
     || fail 'list after restoring lock version 1 does not show the package'
 
-echo 'package manager checks passed'
+echo 'PASS: package manager checks passed'

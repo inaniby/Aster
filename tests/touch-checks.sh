@@ -156,12 +156,13 @@ python3 tests/validate_apk.py "$OUT/native_touch.apk" \
 "$ASTER" verify-apk "$OUT/native_touch.apk" > "$OUT/ver.log" 2>&1 \
     || { echo 'FAIL: aster verify-apk rejected native_touch'; sed -n 's/^/    /p' "$OUT/ver.log" >&2; exit 1; }
 # The .so inside must link: libandroid for the input queue, liblog for the
-# diagnostics, libm for the lrintf bridge, libc for the rest.
-for lib in libandroid.so liblog.so libm.so libc.so; do
+# diagnostics, libm for the lrintf bridge. No libc: DT_NEEDED is derived
+# from imported symbols and native_touch imports no libc symbol.
+for lib in libandroid.so liblog.so libm.so; do
     readelf -d "$OUT/native_touch.so" 2>/dev/null | grep -qF "$lib" \
         || { echo "FAIL: native_touch .so is missing the $lib DT_NEEDED" >&2; exit 1; }
 done
-printf '%s\n' 'PASS: native_touch APK builds, v1+v2+v3 signs, validates, links libandroid/liblog/libm/libc'
+printf '%s\n' 'PASS: native_touch APK builds, v1+v2+v3 signs, validates, links libandroid/liblog/libm'
 
 printf '%s\n' '[4/4] Mutation: a broken bridge must fail the qemu test'
 # The anchor must still exist exactly once, so the mutation is meaningful

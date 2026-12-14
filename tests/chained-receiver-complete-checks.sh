@@ -107,7 +107,7 @@ export ASTER_KEY_DIR="$HOME/workspace/projects/Aster"
 ASTER_BIN="${ASTER_BIN:-$TMPD/aster-cr}"
 COLD_BIN="${CR_COLD_BIN:-$TMPD/aster-cr-base}"
 W="$TMPD/cr-checks"
-rm -rf "$W"; mkdir -p "$W/cases" "$W/out" "$W/complete"
+chmod -R u+w "$W" 2>/dev/null || true; rm -rf "$W"; mkdir -p "$W/cases" "$W/out" "$W/complete"
 PASS_N=0
 
 fail() { echo "FAIL: $*" >&2; exit 1; }

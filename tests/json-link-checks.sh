@@ -312,8 +312,8 @@ grep -q '0 failed' "$W/jl-testproj.log" \
 printf 'PASS: %-24s aster test PASS, 0 failed\n' 'jl-testproj'
 build_mutant(){ # build_mutant <tag> <sed-expr>
     m="$1"
-    sed "$2" src/aster.cpp > "$OUT/$m.cpp"
-    if ! ${CXX:-c++} -std=c++17 -O0 -w -I src "$OUT/$m.cpp" -o "$OUT/$m.aster" 2>"$OUT/$m.err"; then
+    . tests/lib/srcs.sh
+    if ! aster_mutant_sed "$2" "$OUT/$m.aster" "$OUT/$m-tree" 2>"$OUT/$m.err"; then
         echo "FAIL: mutant $m does not build" >&2; sed -n '1,3p' "$OUT/$m.err" >&2; exit 1
     fi
 }
@@ -321,7 +321,7 @@ build_mutant(){ # build_mutant <tag> <sed-expr>
 # time with the original error.
 build_mutant m1 's/if (!jsonLinkFindStdlib(candidates, jsonPath)) return false;/if (true) return false;/'
 if (cd "$W/jl-zh-import" && rm -rf build && "$OUT/m1.aster" build --no-daemon >"$W/m1.log" 2>&1); then
-    echo "FAIL: under mutation m1, jl-zh-import still builds — the append did not go away" >&2; exit 1
+    echo "FAIL: under mutation m1, jl-zh-import still builds — the append went unnoticed" >&2; exit 1
 fi
 grep -q "undefined function symbol 'json_parse'" "$W/m1.log" \
     || { echo "FAIL: under mutation m1, the link did not fail on json_parse:" >&2; cat "$W/m1.log" >&2; exit 1; }
@@ -329,7 +329,7 @@ printf '  %-42s %s\n' "m1" "jl-zh-import fails on json_parse again (the append i
 # m2: only the test-loop call is gone — the test run must fail.
 build_mutant m2 's|appendJsonObjectIfStdlibLinked(testLinkCandidates, "build/.cache",|if (false) appendJsonObjectIfStdlibLinked(testLinkCandidates, "build/.cache",|'
 if (cd "$W/jl-testproj" && rm -rf build && "$OUT/m2.aster" test >"$W/m2.log" 2>&1); then
-    echo "FAIL: under mutation m2, jl-testproj still passes — the test-loop call did not go away" >&2; exit 1
+    echo "FAIL: under mutation m2, jl-testproj still passes — the test-loop call went unnoticed" >&2; exit 1
 fi
 printf '  %-42s %s\n' "m2" "jl-testproj fails (the test-loop call is gone)"
 

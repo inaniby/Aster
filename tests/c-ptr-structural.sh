@@ -13,7 +13,7 @@ readelf -Ws "$WORK/libaster_ptr.so" | grep -E 'GLOBAL.*aster_ptr_echo$' >/dev/nu
 readelf -x .text "$WORK/libaster_ptr.so" >"$WORK/text.hex"
 grep -F 'e00300f9' "$WORK/text.hex" >/dev/null
 grep -F 'e00340f9' "$WORK/text.hex" >/dev/null
-$CXX -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror -c src/aster.cpp -o "$WORK/aster.o"
+$CXX -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror -I src -c src/aster.cpp -o "$WORK/aster.o"
 ${HOSTCC:-cc} -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror tests/c-ptr-host.c -ldl -o "$WORK/c-ptr-host"
 cat > "$WORK/bad-return.ast" <<'AST'
 fn bad(p: ptr) : i32 { return p; }

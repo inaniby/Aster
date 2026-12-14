@@ -12,7 +12,7 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 ASTER_BIN=${ASTER_BIN:-$ROOT/aster}
 RUNNER=${RUNNER:-$ROOT/tests/run-aarch64.sh}
 TMP=$(mktemp -d)
-trap 'rm -rf "$TMP"' EXIT HUP INT TERM
+trap 'chmod -R u+w "$TMP" 2>/dev/null; rm -rf "$TMP"' EXIT HUP INT TERM
 
 fail() { echo "FAIL: $1" >&2; exit 1; }
 
@@ -751,4 +751,4 @@ fi
 grep -q "no aster.proj in project directory" "$TMP/doc-complete-noprojfile.log" \
     || { cat "$TMP/doc-complete-noprojfile.log" >&2; fail 'complete --project no-aster.proj diagnostic is wrong'; }
 
-echo 'package checks passed'
+echo 'PASS: package checks passed'

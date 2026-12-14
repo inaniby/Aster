@@ -3148,7 +3148,8 @@ if command -v readelf >/dev/null 2>&1; then
 fi
 if [ "$CAN_RUN" -eq 1 ]; then
     "$ASTER_BIN" build-obj "$ROOT/stdlib/aster_std.ast" -o "$TMP/aster_std.o"
-    "$ASTER_BIN" link-obj "$TMP/closure-valid-capture.o" "$TMP/aster_std.o" -o "$TMP/closure-valid-capture"
+    "$ASTER_BIN" build-cn-obj --language en "$ROOT/stdlib/json.ast" -o "$TMP/json.o"
+    "$ASTER_BIN" link-obj "$TMP/closure-valid-capture.o" "$TMP/aster_std.o" "$TMP/json.o" -o "$TMP/closure-valid-capture"
     if "$RUNNER" "$TMP/closure-valid-capture"; then status=0; else status=$?; fi
     [ "$status" -eq 42 ] || { echo "FAIL: expected exit 42, got $status" >&2; exit 1; }
     cat > "$TMP/closure-valid-capture-zh.ast" <<'SRC'
@@ -3164,7 +3165,7 @@ if [ "$CAN_RUN" -eq 1 ]; then
 SRC
     "$ASTER_BIN" build-cn-obj "$TMP/closure-valid-capture-zh.ast" \
         -o "$TMP/closure-valid-capture-zh.o"
-    "$ASTER_BIN" link-obj "$TMP/closure-valid-capture-zh.o" "$TMP/aster_std.o" \
+    "$ASTER_BIN" link-obj "$TMP/closure-valid-capture-zh.o" "$TMP/aster_std.o" "$TMP/json.o" \
         -o "$TMP/closure-valid-capture-zh"
     if "$RUNNER" "$TMP/closure-valid-capture-zh"; then status=0; else status=$?; fi
     [ "$status" -eq 42 ] || { echo "FAIL: expected exit 42, got $status" >&2; exit 1; }
@@ -3176,63 +3177,63 @@ SRC
     [ "$status" -eq 42 ] || { echo "FAIL: expected exit 42, got $status" >&2; exit 1; }
     for adapter_target in en zh; do
         "$ASTER_BIN" link-obj "$TMP/closure-callback-adapter-$adapter_target.o" \
-            "$TMP/aster_std.o" -o "$TMP/closure-callback-adapter-$adapter_target"
+            "$TMP/aster_std.o" "$TMP/json.o" -o "$TMP/closure-callback-adapter-$adapter_target"
         if "$RUNNER" "$TMP/closure-callback-adapter-$adapter_target"; then status=0; else status=$?; fi
         [ "$status" -eq 42 ] || { echo "FAIL: expected exit 42, got $status" >&2; exit 1; }
     done
     for member_target in en zh; do
         "$ASTER_BIN" link-obj "$TMP/closure-callback-member-$member_target.o" \
-            "$TMP/aster_std.o" -o "$TMP/closure-callback-member-$member_target"
+            "$TMP/aster_std.o" "$TMP/json.o" -o "$TMP/closure-callback-member-$member_target"
         if "$RUNNER" "$TMP/closure-callback-member-$member_target"; then status=0; else status=$?; fi
         [ "$status" -eq 42 ] || { echo "FAIL: expected exit 42, got $status" >&2; exit 1; }
     done
     "$ASTER_BIN" link-obj "$TMP/closure-callback-field-en.o" \
-        "$TMP/aster_std.o" -o "$TMP/closure-callback-field-en"
+        "$TMP/aster_std.o" "$TMP/json.o" -o "$TMP/closure-callback-field-en"
     if "$RUNNER" "$TMP/closure-callback-field-en"; then status=0; else status=$?; fi
     [ "$status" -eq 42 ] || { echo "FAIL: expected exit 42, got $status" >&2; exit 1; }
     "$ASTER_BIN" link-obj "$TMP/closure-callback-array-zh.o" \
-        "$TMP/aster_std.o" -o "$TMP/closure-callback-array-zh"
+        "$TMP/aster_std.o" "$TMP/json.o" -o "$TMP/closure-callback-array-zh"
     if "$RUNNER" "$TMP/closure-callback-array-zh"; then status=0; else status=$?; fi
     [ "$status" -eq 43 ] || { echo "FAIL: expected exit 43, got $status" >&2; exit 1; }
     for delayed_target in en zh; do
         "$ASTER_BIN" link-obj "$TMP/closure-callback-delayed-$delayed_target.o" \
-            "$TMP/aster_std.o" -o "$TMP/closure-callback-delayed-$delayed_target"
+            "$TMP/aster_std.o" "$TMP/json.o" -o "$TMP/closure-callback-delayed-$delayed_target"
         if "$RUNNER" "$TMP/closure-callback-delayed-$delayed_target"; then status=0; else status=$?; fi
         [ "$status" -eq 85 ] || { echo "FAIL: expected exit 85, got $status" >&2; exit 1; }
     done
     for nested_target in en zh; do
         "$ASTER_BIN" link-obj "$TMP/closure-callback-nested-$nested_target.o" \
-            "$TMP/aster_std.o" -o "$TMP/closure-callback-nested-$nested_target"
+            "$TMP/aster_std.o" "$TMP/json.o" -o "$TMP/closure-callback-nested-$nested_target"
         if "$RUNNER" "$TMP/closure-callback-nested-$nested_target"; then status=0; else status=$?; fi
         [ "$status" -eq 42 ] || { echo "FAIL: expected exit 42, got $status" >&2; exit 1; }
     done
     for condition_target in en zh; do
         "$ASTER_BIN" link-obj "$TMP/closure-callback-condition-$condition_target.o" \
-            "$TMP/aster_std.o" -o "$TMP/closure-callback-condition-$condition_target"
+            "$TMP/aster_std.o" "$TMP/json.o" -o "$TMP/closure-callback-condition-$condition_target"
         if "$RUNNER" "$TMP/closure-callback-condition-$condition_target"; then status=0; else status=$?; fi
         [ "$status" -eq 42 ] || { echo "FAIL: expected exit 42, got $status" >&2; exit 1; }
     done
     for while_target in en zh; do
         "$ASTER_BIN" link-obj "$TMP/closure-callback-while-$while_target.o" \
-            "$TMP/aster_std.o" -o "$TMP/closure-callback-while-$while_target"
+            "$TMP/aster_std.o" "$TMP/json.o" -o "$TMP/closure-callback-while-$while_target"
         if "$RUNNER" "$TMP/closure-callback-while-$while_target"; then status=0; else status=$?; fi
         [ "$status" -eq 5 ] || { echo "FAIL: expected exit 5, got $status" >&2; exit 1; }
     done
     for count_target in en zh; do
         "$ASTER_BIN" link-obj "$TMP/closure-callback-count-$count_target.o" \
-            "$TMP/aster_std.o" -o "$TMP/closure-callback-count-$count_target"
+            "$TMP/aster_std.o" "$TMP/json.o" -o "$TMP/closure-callback-count-$count_target"
         if "$RUNNER" "$TMP/closure-callback-count-$count_target"; then status=0; else status=$?; fi
         [ "$status" -eq 4 ] || { echo "FAIL: expected exit 4, got $status" >&2; exit 1; }
     done
     for match_target in en zh; do
         "$ASTER_BIN" link-obj "$TMP/closure-callback-match-$match_target.o" \
-            "$TMP/aster_std.o" -o "$TMP/closure-callback-match-$match_target"
+            "$TMP/aster_std.o" "$TMP/json.o" -o "$TMP/closure-callback-match-$match_target"
         if "$RUNNER" "$TMP/closure-callback-match-$match_target"; then status=0; else status=$?; fi
         [ "$status" -eq 42 ] || { echo "FAIL: expected exit 42, got $status" >&2; exit 1; }
     done
     for plain_target in en zh; do
         "$ASTER_BIN" link-obj "$TMP/closure-callback-plain-function-$plain_target.o" \
-            "$TMP/aster_std.o" -o "$TMP/closure-callback-plain-function-$plain_target"
+            "$TMP/aster_std.o" "$TMP/json.o" -o "$TMP/closure-callback-plain-function-$plain_target"
         if "$RUNNER" "$TMP/closure-callback-plain-function-$plain_target"; then status=0; else status=$?; fi
         [ "$status" -eq 42 ] || { echo "FAIL: expected exit 42, got $status" >&2; exit 1; }
     done
@@ -3244,7 +3245,7 @@ SRC
     done
     for capture_target in en zh; do
         "$ASTER_BIN" link-obj "$TMP/closure-array-capture-$capture_target.o" \
-            "$TMP/aster_std.o" -o "$TMP/closure-array-capture-$capture_target"
+            "$TMP/aster_std.o" "$TMP/json.o" -o "$TMP/closure-array-capture-$capture_target"
         if "$RUNNER" "$TMP/closure-array-capture-$capture_target"; then status=0; else status=$?; fi
         [ "$status" -eq 22 ] || { echo "FAIL: expected exit 22, got $status" >&2; exit 1; }
     done
@@ -3293,7 +3294,7 @@ SRC
         -o "$TMP/class-enum-public-zh.o"
     for class_enum_target in en zh; do
         "$ASTER_BIN" link-obj "$TMP/class-enum-public-$class_enum_target.o" \
-            "$TMP/aster_std.o" \
+            "$TMP/aster_std.o" "$TMP/json.o" \
             -o "$TMP/class-enum-public-$class_enum_target"
         if "$RUNNER" "$TMP/class-enum-public-$class_enum_target"; then status=0; else status=$?; fi
         [ "$status" -eq 1 ] || { echo "FAIL: expected exit 1, got $status" >&2; exit 1; }
@@ -3734,7 +3735,8 @@ SRC
     fi
     "$ASTER_BIN" build-obj "$TMP/c3-main.ast" -o "$TMP/c3-main.o"
     "$ASTER_BIN" build-obj "$ROOT/stdlib/aster_std.ast" -o "$TMP/c3-std.o"
-    "$ASTER_BIN" link-obj "$TMP/c3-lib.o" "$TMP/c3-main.o" "$TMP/c3-std.o" \
+    "$ASTER_BIN" build-cn-obj --language en "$ROOT/stdlib/json.ast" -o "$TMP/json.o"
+    "$ASTER_BIN" link-obj "$TMP/c3-lib.o" "$TMP/c3-main.o" "$TMP/c3-std.o" "$TMP/json.o" \
         -o "$TMP/c3-probe"
     if "$RUNNER" "$TMP/c3-probe"; then status=0; else status=$?; fi
     [ "$status" -eq 0 ] || {
@@ -3875,7 +3877,7 @@ SRC
     }
     "$ASTER_BIN" build-obj "$ROOT/stdlib/aster_std.ast" -o "$TMP/c2-std.o"
     for c2_target in zh en; do
-        "$ASTER_BIN" link-obj "$TMP/c2-$c2_target.o" "$TMP/c2-std.o" \
+        "$ASTER_BIN" link-obj "$TMP/c2-$c2_target.o" "$TMP/c2-std.o" "$TMP/json.o" \
             -o "$TMP/c2-probe-$c2_target"
         if "$RUNNER" "$TMP/c2-probe-$c2_target"; then status=0; else status=$?; fi
         [ "$status" -eq 0 ] || {

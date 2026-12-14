@@ -99,7 +99,7 @@ cd "$ROOT"
 ASTER_BIN="${ASTER_BIN:-$TMPD/aster-pc}"
 COLD_BIN="${PC_COLD_BIN:-$TMPD/aster-pc-base}"
 W="$TMPD/pc-checks"
-rm -rf "$W"; mkdir -p "$W/cases" "$W/out" "$W/complete"
+chmod -R u+w "$W" 2>/dev/null || true; rm -rf "$W"; mkdir -p "$W/cases" "$W/out" "$W/complete"
 PASS_N=0
 
 fail() { echo "FAIL: $*" >&2; exit 1; }

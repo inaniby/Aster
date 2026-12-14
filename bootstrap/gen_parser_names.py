@@ -16,12 +16,12 @@ Deterministic and idempotent: running it twice changes nothing. The region
 inside bootstrap/aster.ast is replaced in place between the BEGIN/END markers;
 hand-written code is never touched.
 
-Before emitting, the lists are cross-checked against src/aster.cpp itself —
+Before emitting, the lists are cross-checked against src/common/ast.h itself —
 the `enum Kind` inside `struct Expr` and inside `struct Stmt` — and the subset
 must be a subsequence of the host's, in the host's order. A node set that
 drifts between this file and the host compiler fails here rather than in the
 differential suite. Any change to the node set lands in this file first, then
-in src/aster.cpp — never the other way round.
+in src/common/ast.h — never the other way round.
 
 Usage:
     python3 bootstrap/gen_parser_names.py            regenerate both artifacts
@@ -36,7 +36,7 @@ import sys
 
 # ---------------------------------------------------------------------------
 # The host's expression kinds, in the exact order of `enum Kind` inside
-# `struct Expr` in src/aster.cpp. The number is part of the contract
+# `struct Expr` in src/common/ast.h. The number is part of the contract
 # (PARSER-SPEC.md §2.1): the dump prints names, but both implementations and
 # this generator key off the number.
 # ---------------------------------------------------------------------------
@@ -152,7 +152,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 ASTER_PATH = os.path.join(HERE, "aster.ast")
 HEADER_PATH = os.path.join(ROOT, "tests", "parser_names.h")
-CPP_PATH = os.path.join(ROOT, "src", "aster.cpp")
+CPP_PATH = os.path.join(ROOT, "src", "common", "ast.h")
 
 BEGIN = ("// ---- BEGIN GENERATED: parser names "
          "(bootstrap/gen_parser_names.py) ----")
@@ -228,7 +228,7 @@ def check_list():
 
 
 # ---------------------------------------------------------------------------
-# Cross-checks against src/aster.cpp. The Python is the source of truth, so
+# Cross-checks against src/common/ast.h. The Python is the source of truth, so
 # these run Python -> C++ : if the host compiler's enums have moved, this
 # file has to be updated first, and it says so.
 # ---------------------------------------------------------------------------
@@ -245,7 +245,7 @@ def cpp_enum_kinds(struct):
     src = cpp_text()
     m = re.search(r"struct %s \{.*?enum Kind \{(.*?)\} k;" % struct, src, re.S)
     if not m:
-        die("cannot find `enum Kind` inside `struct %s` in src/aster.cpp"
+        die("cannot find `enum Kind` inside `struct %s` in src/common/ast.h"
             % struct)
     body = re.sub(r"/\*.*?\*/", " ", m.group(1), flags=re.S)
     body = re.sub(r"//[^\n]*", " ", body)
@@ -258,12 +258,12 @@ def check_against_cpp():
         if theirs != ours:
             only_cpp = [n for n in theirs if n not in ours]
             only_py = [n for n in ours if n not in theirs]
-            die("`enum Kind` inside `struct %s` in src/aster.cpp disagrees "
+            die("`enum Kind` inside `struct %s` in src/common/ast.h disagrees "
                 "with this file\n"
-                "    in src/aster.cpp only: %s\n"
+                "    in src/common/ast.h only: %s\n"
                 "    in this file only:     %s\n"
                 "The Python list is the source of truth (PARSER-SPEC.md "
-                "§13): update it here first, then src/aster.cpp."
+                "§13): update it here first, then src/common/ast.h."
                 % (struct, only_cpp or "nothing", only_py or "nothing"))
 
 
