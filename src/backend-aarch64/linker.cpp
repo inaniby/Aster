@@ -3995,20 +3995,43 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
         // which no contract here promises. Only compiler string
         // globals dedup; embed/other rodata keeps its own bytes
         // and an alignment its merged offset already proves.
-        // Rebuild .rodata from the defined globals in offset
-        // order; padding between them is dropped.
+        // Rebuild .rodata from the defined globals; padding
+        // between them is dropped. R5: peer register-table blob
+        // strings (__aster_reg_string_*) dedup too, and a string
+        // whose bytes are the suffix of an already-packed longer
+        // string aliases into it (strings pack longest-first so
+        // the longer copy is present; suffix aliasing is the
+        // same unobservable-pointer-equality class as exact
+        // dedup, and string globals are byte arrays).
+        auto isStringName=[](const std::string& name){
+            return name.rfind("__aster_string_",0)==0||
+                   name.rfind("__aster_p4_string_",0)==0||
+                   name.rfind("__aster_reg_string_",0)==0||
+                   name.rfind("__aster_empty_string",0)==0;
+        };
         std::vector<std::pair<uint64_t,std::string>> roOrder;
         for(const auto& d:definitions)
             if(d.second.kind==3)roOrder.push_back({d.second.off,d.first});
         std::sort(roOrder.begin(),roOrder.end());
+        std::stable_partition(roOrder.begin(),roOrder.end(),
+            [&](const std::pair<uint64_t,std::string>& e){
+                return isStringName(e.second);
+            });
+        std::stable_sort(roOrder.begin(),
+            std::partition_point(roOrder.begin(),roOrder.end(),
+                [&](const std::pair<uint64_t,std::string>& e){
+                    return isStringName(e.second);
+                }),
+            [&](const std::pair<uint64_t,std::string>& a,
+                const std::pair<uint64_t,std::string>& b){
+                return definitions.at(a.second).size>
+                       definitions.at(b.second).size;
+            });
         std::map<std::string,uint64_t> seen; // content -> new offset
         std::vector<uint8_t> packed;
         for(const auto& entry:roOrder){
             Def& def=definitions.at(entry.second);
-            const bool isString=
-                entry.second.rfind("__aster_string_",0)==0||
-                entry.second.rfind("__aster_p4_string_",0)==0||
-                entry.second.rfind("__aster_empty_string",0)==0;
+            const bool isString=isStringName(entry.second);
             std::string content;
             if(isString&&def.off+def.size<=mergedRodata.size())
                 content.assign((const char*)mergedRodata.data()+def.off,
@@ -4017,6 +4040,21 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
             if(it!=seen.end()){
                 def.off=it->second;
                 continue;
+            }
+            if(isString&&!content.empty()){
+                bool aliased=false;
+                for(const auto& kv:seen){
+                    const std::string& longer=kv.first;
+                    if(longer.size()>content.size()&&
+                       longer.compare(longer.size()-content.size(),
+                                      content.size(),content)==0){
+                        def.off=kv.second+
+                            (longer.size()-content.size());
+                        aliased=true;
+                        break;
+                    }
+                }
+                if(aliased)continue;
             }
             uint64_t align=maxRodataAlign;
             if(def.off>0){
