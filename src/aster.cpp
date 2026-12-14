@@ -16697,6 +16697,81 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
     return out;
 }
 
+// Release log strip (R10 slim, 2026-12-14): by default a
+// build-t-apk package ships no diagnostic log code or strings
+// and no test-log.txt file mirror; --debug-log keeps the
+// historical behaviour for device diagnosis. The strip is AST
+// level and shape-checked: a statement is removed only when it
+// is a call to a known log sink/formatter whose arguments are
+// side-effect free (no nested call), so a log line that computed
+// something the program needs is kept whole (fail-closed
+// retention). Removing the call sites unroots td_log, the
+// td_log_buf_* formatters, the file mirror and every log-only
+// string; gc-sections then prunes them. td_print （文本.输出）
+// is user output, not diagnostics, and is never stripped.
+static bool p7LogArgClean(const Expr* e){
+    if(!e)return true;
+    if(e->k==Expr::Call||e->k==Expr::FieldCall)return false;
+    if(!p7LogArgClean(e->a.get())||!p7LogArgClean(e->b.get()))
+        return false;
+    for(const auto& arg:e->args)
+        if(!p7LogArgClean(arg.get()))return false;
+    return true;
+}
+static size_t p7StripLogStmts(std::vector<Stmt>& body){
+    static const std::set<std::string> sinks={
+        "td_log","p4_show_log","p4_log","td_log_buf_flush",
+        "td_log_file_init_from_context","td_log_code_call_fail",
+        "td_log_code_call_exception","p7_threw_log"};
+    static const std::set<std::string> formatters={
+        "td_log_buf_str","td_log_buf_int","td_log_buf_ptr"};
+    size_t stripped=0;
+    std::vector<Stmt> kept;
+    kept.reserve(body.size());
+    for(auto& stmt:body){
+        stripped+=p7StripLogStmts(stmt.thenBody);
+        stripped+=p7StripLogStmts(stmt.elseBody);
+        stripped+=p7StripLogStmts(stmt.forInit);
+        stripped+=p7StripLogStmts(stmt.forStep);
+        for(auto& cb:stmt.caseBodies)
+            stripped+=p7StripLogStmts(cb);
+        bool drop=false;
+        if(stmt.expr&&stmt.expr->k==Expr::Call){
+            const std::string& callee=stmt.expr->name;
+            bool clean=true;
+            for(const auto& arg:stmt.expr->args)
+                if(!p7LogArgClean(arg.get()))clean=false;
+            if(clean&&stmt.k==Stmt::Expr&&sinks.count(callee))
+                drop=true;
+            else if(clean&&stmt.k==Stmt::Assign&&
+                    formatters.count(callee))
+                drop=true;
+            else if(clean&&stmt.k==Stmt::Assign&&
+                    (callee=="p7_copy_str"||
+                     callee=="p7_append_i32")&&
+                    !stmt.expr->args.empty()&&
+                    stmt.expr->args[0]->k==Expr::Var&&
+                    stmt.expr->args[0]->name=="g_p7_fail_buf")
+                drop=true;
+            else if(clean&&stmt.k==Stmt::Let&&
+                    formatters.count(callee)){
+                stmt.expr=E(new Expr(Expr::Num,0));
+                stripped++;
+            }
+        }
+        if(drop)stripped++;
+        else kept.push_back(std::move(stmt));
+    }
+    body=std::move(kept);
+    return stripped;
+}
+static size_t p7StripLogFunctions(std::vector<Function>& fns){
+    size_t stripped=0;
+    for(auto& fn:fns)
+        if(!fn.external)stripped+=p7StripLogStmts(fn.body);
+    return stripped;
+}
+
 static int runBuildTApk(int argc,char**argv){
     std::string carrier="activity",packageName,label,soName="greeting",output;
     std::string androidJar;int minSdk=26,targetSdk=35,versionCode=1;
@@ -16711,10 +16786,11 @@ static int runBuildTApk(int argc,char**argv){
     // member pruning are default-on like gc-sections/dex-gc,
     // each with an opt-out for inspection builds.
     bool exportAll=false,keepDexDebug=false,noMemberGc=false;
+    bool debugLog=false;
     std::string sizeReportPath;
     std::vector<std::string> files,cliDeps,cliDepsCompileOnly,peerClassNames;
     bool peerAuto=true;
-    auto usage=[&](){std::cerr<<"aster build-t-apk: usage: aster build-t-apk [--carrier activity|native] --package <dotted.package> [--label <label>] [--so-name <name>] [--min-sdk N] [--target-sdk N] [--android-jar <path>] [--dependency <jar|aar|dir>]... [--dependency-compile-only <path>]... [--d8|--no-d8] [--debuggable] [--runtime-dir <dir>] [--no-runtime] [--placeholder-externals] [--peer-class <类名>]... [--no-peer-auto] [--no-gc-sections] [--no-strip] [--no-dex-gc] [--export-all] [--keep-dex-debug] [--no-member-gc] [--size-report <path>] <file.t>... -o <output.apk>\n";return 2;};
+    auto usage=[&](){std::cerr<<"aster build-t-apk: usage: aster build-t-apk [--carrier activity|native] --package <dotted.package> [--label <label>] [--so-name <name>] [--min-sdk N] [--target-sdk N] [--android-jar <path>] [--dependency <jar|aar|dir>]... [--dependency-compile-only <path>]... [--d8|--no-d8] [--debuggable] [--runtime-dir <dir>] [--no-runtime] [--placeholder-externals] [--peer-class <类名>]... [--no-peer-auto] [--no-gc-sections] [--no-strip] [--no-dex-gc] [--export-all] [--keep-dex-debug] [--no-member-gc] [--debug-log] [--size-report <path>] <file.t>... -o <output.apk>\n";return 2;};
     for(int i=2;i<argc;++i){std::string a=argv[i];
         auto need=[&](std::string& dst)->bool{if(i+1>=argc)return false;dst=argv[++i];return true;};
         if(a=="-h"||a=="--help"){std::cout<<"aster build-t-apk: build a .t (Tiecode) program into a signed APK on the 安卓窗口 (activity) or 安卓原生窗口 (native) carrier.\n";return usage()==2?0:0;}
@@ -16745,6 +16821,7 @@ static int runBuildTApk(int argc,char**argv){
         else if(a=="--export-all")exportAll=true;
         else if(a=="--keep-dex-debug")keepDexDebug=true;
         else if(a=="--no-member-gc")noMemberGc=true;
+        else if(a=="--debug-log")debugLog=true;
         else if(a=="--size-report"){if(!need(sizeReportPath))return usage();}
         else if(a=="--debuggable")debuggable=true;
         else if(a=="-o"){if(!need(output))return usage();}
@@ -18572,6 +18649,12 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     }
     for(auto& g:parser.globals)result.globals.push_back(std::move(g));
 
+    if(!debugLog){
+        size_t stripped=p7StripLogFunctions(result.functions);
+        std::cerr<<"aster build-t-apk: release log strip removed "
+                 <<stripped<<" log statement(s) from the program "
+                   "TU (--debug-log keeps them)\n";
+    }
     auto funcs=compileProgram(result.functions,result.globals,true,false,false,false,false);
     if(funcs.empty())throw Error("build-t-apk produced no functions");
     std::string tempObj=output+".aster-tmp.o";
@@ -18586,6 +18669,13 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             Parser runtimeParser(runtimeSource,false,"",nullptr,
                                  "<td-runtime>");
             runtimeParser.parse();
+            if(!debugLog){
+                size_t stripped=
+                    p7StripLogFunctions(runtimeParser.functions);
+                std::cerr<<"aster build-t-apk: release log strip "
+                            "removed "<<stripped<<" log "
+                            "statement(s) from the runtime TU\n";
+            }
             auto runtimeFuncs=compileProgram(
                 runtimeParser.functions,runtimeParser.globals,
                 true,false,false,false,false);
@@ -18643,6 +18733,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 fixExpr(g.initExpr.get());
                 fixStmts(g.runtimeInitStatements);
             }
+            if(!debugLog)p7StripLogFunctions(regParser.functions);
             auto regFuncs=compileProgram(
                 regParser.functions,regParser.globals,
                 true,false,false,false,false);

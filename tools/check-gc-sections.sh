@@ -1448,4 +1448,41 @@ PYEOF
     pass "old binary: .hash + version sections shipped, .text page-aligned"
 fi
 
+# --- 13. slim round: release log strip (R10) ------------------------
+# Default packages ship no diagnostic log code/strings and no
+# test-log.txt mirror; --debug-log restores them. Old-fail: a
+# pre-slim binary has no --debug-log and ships the log strings.
+"$ASTER" build-t-apk --carrier activity --debug-log \
+    --package com.example.gc_probe --label probe --so-name probe \
+    "$WORK/probe.t" -o "$WORK/probe-debuglog.apk" \
+    > "$WORK/probe-debuglog.out" 2>&1 \
+    || { cat "$WORK/probe-debuglog.out"; fail "probe debug-log build"; }
+python3 - "$WORK/probe-activity.apk" "$WORK/probe-debuglog.apk" <<'PYEOF'
+import sys, zipfile
+def so(path):
+    z = zipfile.ZipFile(path)
+    return z.read([n for n in z.namelist() if n.endswith(".so")][0])
+release, debug = so(sys.argv[1]), so(sys.argv[2])
+for marker in (b"p4 nativeOnStart", b"TieDirect warn: ",
+               b"test-log.txt"):
+    assert marker not in release, marker
+    assert marker in debug, marker
+assert len(release) < len(debug), (len(release), len(debug))
+print("log strip ok", len(release), len(debug))
+PYEOF
+pass "release log strip: log strings + file mirror gone by default, --debug-log restores"
+if [ -n "${ASTER_OLD:-}" ]; then
+    if "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--debug-log"; then
+        fail "old binary has --debug-log (old-fail shape gone)"
+    fi
+    python3 - "$WORK/probe-old-compact.apk" <<'PYEOF'
+import sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+b = z.read([n for n in z.namelist() if n.endswith(".so")][0])
+assert b"p4 nativeOnStart" in b
+print("old log strings ok")
+PYEOF
+    pass "old binary: no --debug-log, log strings shipped"
+fi
+
 echo "ALL PASS: check-gc-sections"
