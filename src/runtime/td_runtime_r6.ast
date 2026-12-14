@@ -339,6 +339,7 @@ fn td_task_record_ui_thread() : void {
 }
 
 fn td_rt6_task_new_impl(frame: ptr, entry: ptr, dedicated: i32) : ptr {
+    td_rt6_rearm_completion();
     let t: ptr = td_alloc(104);
     if (t == ptr(0)) { td_panic_alloc(0, 0); }
     memset(t, 0, 104);
@@ -755,6 +756,7 @@ fn td_rt6_registry_lookup_locked(handle: i64) : ptr {
 }
 fn td_task_registry_register(handle: i64, task: ptr) : i32 {
     if (task == ptr(0)) { return 0; }
+    td_rt6_rearm_completion();
     pthread_mutex_lock(td_rt6_task_lock());
     if (td_rt6_registry_lookup_locked(handle) != ptr(0)) {
         let buf: u8[512] = 0;
@@ -917,6 +919,7 @@ fn td_bridge_register(handle: ptr, event_no: i32, filter: ptr, task: ptr,
                       result_kind: i32, fail_event_no: i32,
                       filter_int: i32, alt_success_event: i32) : i32 {
     if (task == ptr(0)) { return 0; }
+    td_rt6_rearm_completion();
     pthread_mutex_lock(td_rt6_task_lock());
     let i: i32 = 0;
     while (i < TD_BRIDGE_MAX) {
@@ -956,7 +959,7 @@ fn td_bridge_remove_task(task: ptr) : void {
     pthread_mutex_unlock(td_rt6_task_lock());
 }
 // Destroy-path contract for R5 (C static td_bridge_fail_handle).
-fn td_bridge_fail_handle(handle: ptr) : void {
+fn td_bridge_fail_handle_impl(handle: ptr) : void {
     if (handle == ptr(0)) { return; }
     let tasks: ptr[32] = 0;
     let n: i32 = 0;
@@ -1052,7 +1055,7 @@ fn td_rt6_bridge_remove_index_locked(idx: i32, task: ptr) : void {
     td_rt6_store_i32(td_rt6_at(task, 92), 0);
 }
 
-fn td_bridge_complete(handle: ptr, event_no: i32, args: ptr) : i32 {
+fn td_bridge_complete_impl(handle: ptr, event_no: i32, args: ptr) : i32 {
     if (handle == ptr(0)) { return 0; }
     let slots: i64[7] = 0;
     let n: i64 = 0;
@@ -2019,7 +2022,7 @@ fn td_rt6_alooper_probe() : void {
     g_td_rt_alooper_add_fd = dlsym(lib, "ALooper_addFd");
     g_td_rt_alooper_remove_fd = dlsym(lib, "ALooper_removeFd");
 }
-fn td_task_drain_ui_resumes() : i32 {
+fn td_task_drain_ui_resumes_impl() : i32 {
     let drained: i32 = 0;
     let running: i32 = 1;
     while (running != 0) {
@@ -2079,6 +2082,7 @@ fn td_rt6_ui_resume_cb(fd: i32, events: i32, data: ptr) : i32 {
 // Attach contract for R5 carriers (C static td_task_ui_attach_looper).
 fn td_task_ui_attach_looper(looper: ptr) : void {
     if (looper == ptr(0)) { return; }
+    td_rt6_rearm_completion();
     td_rt6_alooper_probe();
     if (g_td_rt_alooper_add_fd == ptr(0)) { return; }
     pthread_mutex_lock(td_rt6_sched_lock());
@@ -2304,4 +2308,75 @@ fn td_rt_task_error_text(task: ptr) : ptr {
     let data: ptr = load_ptr(td_rt6_at(msg, 16));
     if (data == ptr(0)) { return ""; }
     return data;
+}
+
+// ------------------------------------------------------------------
+// Slim (2026-12-14): bridge/task completion entry points behind
+// weak table slots, same shape as the event dispatch table (r4).
+// The carrier callbacks (event fire, activity/permission result,
+// task event, UI resume, destroy) reach the completion machinery
+// only through these wrappers; the impls are weak symbols in the
+// table, so a package with no task/bridge creation surface
+// (td_rt6_task_new_impl / td_bridge_register /
+// td_task_registry_register / td_task_ui_attach_looper -- the
+// re-arm points, each a strong edge to every impl) prunes the
+// whole completion/executor subgraph and the slots patch to
+// null. A null slot is the only outcome an empty registry could
+// produce anyway: no waiter/task can exist without a creation
+// call, and every creation call re-arms. build-t-apk asserts
+// creation-kept implies impl-kept (fail-closed).
+struct TdCompletion {
+    bridge_complete: ptr, bridge_fail: ptr, drain: ptr,
+    resume: ptr, permission: ptr
+}
+let g_td_completion_table: TdCompletion = TdCompletion {
+    td_bridge_complete_impl,
+    td_bridge_fail_handle_impl,
+    td_task_drain_ui_resumes_impl,
+    td_task_resume,
+    td_task_dispatch_permission_result_impl
+};
+fn td_rt6_rearm_completion() : void {
+    store_i64(ptr(&g_td_completion_table),
+              i64(td_bridge_complete_impl));
+    store_i64(td_rt6_at(ptr(&g_td_completion_table), 8),
+              i64(td_bridge_fail_handle_impl));
+    store_i64(td_rt6_at(ptr(&g_td_completion_table), 16),
+              i64(td_task_drain_ui_resumes_impl));
+    store_i64(td_rt6_at(ptr(&g_td_completion_table), 24),
+              i64(td_task_resume));
+    store_i64(td_rt6_at(ptr(&g_td_completion_table), 32),
+              i64(td_task_dispatch_permission_result_impl));
+}
+fn td_bridge_complete(handle: ptr, event_no: i32, args: ptr) : i32 {
+    let slot: ptr = load_ptr(ptr(&g_td_completion_table));
+    if (slot == ptr(0)) { return 0; }
+    let f: fn(ptr, i32, ptr) : i32 = slot;
+    return f(handle, event_no, args);
+}
+fn td_bridge_fail_handle(handle: ptr) : void {
+    let slot: ptr = load_ptr(td_rt6_at(ptr(&g_td_completion_table), 8));
+    if (slot == ptr(0)) { return; }
+    let f: fn(ptr) : void = slot;
+    f(handle);
+}
+fn td_task_drain_ui_resumes() : i32 {
+    let slot: ptr = load_ptr(td_rt6_at(ptr(&g_td_completion_table), 16));
+    if (slot == ptr(0)) { return 0; }
+    let f: fn() : i32 = slot;
+    return f();
+}
+fn td_task_resume_maybe(task: ptr) : void {
+    let slot: ptr = load_ptr(td_rt6_at(ptr(&g_td_completion_table), 24));
+    if (slot == ptr(0)) { return; }
+    let f: fn(ptr) : void = slot;
+    f(task);
+}
+fn td_task_dispatch_permission_result(request_code: i32,
+                                      granted: i32,
+                                      permanent: i32) : void {
+    let slot: ptr = load_ptr(td_rt6_at(ptr(&g_td_completion_table), 32));
+    if (slot == ptr(0)) { return; }
+    let f: fn(i32, i32, i32) : void = slot;
+    f(request_code, granted, permanent);
 }

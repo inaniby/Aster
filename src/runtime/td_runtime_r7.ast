@@ -1248,7 +1248,7 @@ fn td_request_permission_task(handle: ptr, permission: ptr, event_no: i32, reque
     }
     return task;
 }
-fn td_task_dispatch_permission_result(request_code: i32, granted: i32, permanent: i32) : void {
+fn td_task_dispatch_permission_result_impl(request_code: i32, granted: i32, permanent: i32) : void {
     let task: ptr = td_task_registry_lookup(i64(request_code));
     if (task == ptr(0)) {
         td_rt_log_i(1, "permission result: no pending task for code ", request_code, " (dropped)");

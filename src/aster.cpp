@@ -18010,6 +18010,20 @@ static int runBuildTApk(int argc,char**argv){
         // and the log-pointer builder only it used.
         gcWeak.push_back("td_event_dispatch_registered");
         gcWeak.push_back("td_event_has_registered");
+        // Slim (2026-12-14): bridge/task completion impls behind
+        // weak table slots (r6 g_td_completion_table). The only
+        // strong edges are the creation surfaces re-arming the
+        // table (td_rt6_task_new_impl / td_bridge_register /
+        // td_task_registry_register / td_task_ui_attach_looper);
+        // a package with no creation surface prunes the whole
+        // completion/executor subgraph. The kept-creation =>
+        // kept-impl assertion after the final link is the
+        // fail-closed guard.
+        gcWeak.push_back("td_bridge_complete_impl");
+        gcWeak.push_back("td_bridge_fail_handle_impl");
+        gcWeak.push_back("td_task_drain_ui_resumes_impl");
+        gcWeak.push_back("td_task_dispatch_permission_result_impl");
+        gcWeak.push_back("td_task_resume");
         // Slim (2026-12-14): HAL ops impls (alloc/copy/submit/
         // wait_fence/fill_launch/query_info) are only reachable
         // through their wrappers, whose only caller is the M2
@@ -19619,6 +19633,32 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                                 " was pruned; refusing to "
                                 "package");
             }
+        }
+        // Fail closed: bridge/task completion impls sit behind
+        // weak table slots (slim 2026-12-14); any kept creation
+        // surface must have re-armed (kept) every impl, else a
+        // waiter could exist whose completion slot is null.
+        if(!noGcSections){
+            const std::vector<std::string> kCreation={
+                "td_rt6_task_new_impl","td_bridge_register",
+                "td_task_registry_register",
+                "td_task_ui_attach_looper"};
+            const std::vector<std::string> kImpl={
+                "td_bridge_complete_impl",
+                "td_bridge_fail_handle_impl",
+                "td_task_drain_ui_resumes_impl",
+                "td_task_dispatch_permission_result_impl",
+                "td_task_resume"};
+            std::string creator;
+            for(const auto& n:kCreation)
+                if(gcReport.keptNames.count(n)) creator=n;
+            if(!creator.empty())
+                for(const auto& n:kImpl)
+                    if(!gcReport.keptNames.count(n))
+                        throw Error("build-t-apk: task creation "
+                                    "surface "+creator+" kept but "
+                                    "completion impl "+n+" was "
+                                    "pruned; refusing to package");
         }
         if(!noGcSections){
             std::cerr<<"aster build-t-apk: gc-sections kept "

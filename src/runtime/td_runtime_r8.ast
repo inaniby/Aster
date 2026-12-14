@@ -69,7 +69,7 @@ extern fn td_task_fail(task: ptr, code: i32, msg: ptr) : void;
 extern fn td_task_state(task: ptr) : i32;
 extern fn td_task_complete_with_result(task: ptr, result_bits: i64) : void;
 extern fn td_task_registry_lookup(handle: i64) : ptr;
-extern fn td_task_resume(task: ptr) : void;
+extern fn td_task_resume_maybe(task: ptr) : void;
 extern fn td_bridge_register(handle: ptr, event_no: i32, filter: ptr, task: ptr, result_kind: i32, fail_event_no: i32, filter_int: i32, alt_success_event: i32) : i32;
 extern fn td_bridge_remove_task(task: ptr) : void;
 extern fn td_timer_register(task: ptr, deadline_ms: i32) : void;
@@ -323,7 +323,7 @@ fn td_on_task_event(env: ptr, clazz: ptr, handle: i64, event_no: i32,
     if (arg == 0) { return; }
     let task: ptr = td_task_registry_lookup(arg);
     if (task == ptr(0)) { return; }
-    td_task_resume(task);
+    td_task_resume_maybe(task);
 }
 
 // ------------------------------------------------------------------
