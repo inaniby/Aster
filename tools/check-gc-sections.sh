@@ -116,6 +116,7 @@ OLD_NO_JOINT=0
 OLD_NO_SLIM=0
 OLD_NO_SLIM4=0
 OLD_NO_SLIM5=0
+OLD_NO_COMPRESS=0
 if [ -n "${ASTER_OLD:-}" ]; then
     if ! "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--no-gc-sections"; then
         OLD_NO_NATIVE_GC=1
@@ -157,6 +158,11 @@ if [ -n "${ASTER_OLD:-}" ]; then
     # fail-closed assertion string is the capability probe.
     if ! grep -aq "carrier creation surface" "$ASTER_OLD"; then
         OLD_NO_SLIM5=1
+    fi
+    # Default compression (2026-12-14): the --no-compress flag
+    # in build-t-apk help is the capability probe.
+    if ! "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--no-compress"; then
+        OLD_NO_COMPRESS=1
     fi
 fi
 
@@ -568,7 +574,15 @@ pass "--no-dex-gc ships the whole DEX class set, verify PASS"
 # Mutants: rename one string-pool entry in place (same length,
 # sort order preserved), repair DEX SHA-1 + Adler32, splice back
 # into the APK at the same offset. Everything else stays valid,
-# so only the dex-gc root check can catch them.
+# so only the dex-gc root check can catch them. The splice needs
+# a STORED dex entry, so the mutant source is built
+# --no-compress (default packaging deflates entries).
+"$ASTER" build-t-apk --carrier activity --no-compress \
+    --package com.example.gc_probe --label probe --so-name probe \
+    --dependency 依赖库/androidx/annotation-1.3.0.jar \
+    examples/t-greeting/main.t -o "$WORK/dexgc-mutant-src.apk" \
+    > "$WORK/dexgc-mutant-src.out" 2>&1 \
+    || { cat "$WORK/dexgc-mutant-src.out"; fail "dexgc mutant source build"; }
 cat > "$WORK/dexmutant.py" <<'PYEOF'
 import hashlib, struct, sys, zipfile, zlib
 apk_path, needle, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -638,7 +652,7 @@ while True:
 open(out_path, "wb").write(apk)
 print("mutated", needle, "->", mutated)
 PYEOF
-python3 "$WORK/dexmutant.py" "$WORK/dexgc-activity.apk" \
+python3 "$WORK/dexmutant.py" "$WORK/dexgc-mutant-src.apk" \
     "Lcom/example/gc_probe/TieDirectActivity;" \
     "$WORK/dexgc-mutant-root.apk"
 if "$ASTER" verify-t-apk "$WORK/dexgc-mutant-root.apk" \
@@ -648,7 +662,7 @@ fi
 grep -q "FAIL dex gc roots: missing root(s): <activity> com/example/gc_probe/TieDirectActivity" \
     "$WORK/dexgc-mutant-root.verify" \
     || { grep -E "FAIL" "$WORK/dexgc-mutant-root.verify"; fail "mutant root not named by dex gc roots check"; }
-python3 "$WORK/dexmutant.py" "$WORK/dexgc-activity.apk" \
+python3 "$WORK/dexmutant.py" "$WORK/dexgc-mutant-src.apk" \
     "nativeOnFrame" "$WORK/dexgc-mutant-native.apk"
 if "$ASTER" verify-t-apk "$WORK/dexgc-mutant-native.apk" \
         > "$WORK/dexgc-mutant-native.verify" 2>&1; then
@@ -1526,8 +1540,14 @@ PYEOF
 pass "compact ELF: minimal section headers (e_shentsize=0x40), GNU-hash only, 2 PT_LOAD; export-all keeps historical layout"
 # Mutant: zero e_shentsize in the shipped .so (the exact
 # sectionless shape bionic rejected on device) must fail
-# verify by name; the pre-fix verifier passed it.
-python3 - "$WORK/probe-activity.apk" "$WORK/probe-shentsize0.apk" <<'PYEOF'
+# verify by name; the pre-fix verifier passed it. The splice
+# needs a STORED .so, so the mutant source is --no-compress.
+"$ASTER" build-t-apk --carrier activity --no-compress \
+    --package com.example.gc_probe --label probe --so-name probe \
+    "$WORK/probe.t" -o "$WORK/probe-shentsize-src.apk" \
+    > "$WORK/probe-shentsize-src.out" 2>&1 \
+    || { cat "$WORK/probe-shentsize-src.out"; fail "shentsize mutant source build"; }
+python3 - "$WORK/probe-shentsize-src.apk" "$WORK/probe-shentsize0.apk" <<'PYEOF'
 import struct, sys, zipfile, zlib
 src, out = sys.argv[1], sys.argv[2]
 apk = bytearray(open(src, "rb").read())
@@ -1776,6 +1796,110 @@ assert b.count(b"string-marker") == 2, b.count(b"string-marker")
 print("old rodata suffix separate ok")
 PYEOF
     pass "old binary: R5 handler strings shipped, rodata suffix separate"
+fi
+
+# --- 16. default compression: deflate + extractNativeLibs ---------
+# Entries deflate by default (self-written RFC 1951 encoder);
+# resources.arsc stays STORED (platform mmaps it); the manifest
+# declares extractNativeLibs=true so the installer extracts the
+# deflated .so. --no-compress restores all-STORED with no
+# extractNativeLibs attribute. Independent check: python zipfile
+# (zlib inflate + CRC) reads the package, and verify-t-apk's
+# compression-consistency checks pass on the real package and
+# FAIL by name on mutants (deflated .so without
+# extractNativeLibs, deflated resources.arsc). Old-fail: a
+# pre-compression binary has no --no-compress and ships every
+# entry STORED.
+"$ASTER" build-t-apk --carrier activity --no-compress \
+    --package com.example.gc_probe --label probe --so-name probe \
+    "$WORK/probe.t" -o "$WORK/probe-nocompress.apk" \
+    > "$WORK/probe-nocompress.out" 2>&1 \
+    || { cat "$WORK/probe-nocompress.out"; fail "probe no-compress build"; }
+python3 - "$WORK/probe-activity.apk" "$WORK/probe-nocompress.apk" <<'PYEOF'
+import sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+assert z.testzip() is None, "python zlib inflate/CRC failed"
+methods = {i.filename: i.compress_type for i in z.infolist()}
+assert methods["resources.arsc"] == 0, methods
+for name, m in methods.items():
+    # An entry deflate would not shrink (the PNG icon) stays
+    # STORED by design; everything else deflates.
+    if name != "resources.arsc" and not name.endswith(".png"):
+        assert m == 8, (name, m)
+so = [i for i in z.infolist() if i.filename.endswith(".so")][0]
+assert so.compress_size < so.file_size, (so.compress_size, so.file_size)
+def has_extract(manifest):
+    return (b"extractNativeLibs" in manifest or
+            "extractNativeLibs".encode("utf-16-le") in manifest)
+assert has_extract(z.read("AndroidManifest.xml"))
+zn = zipfile.ZipFile(sys.argv[2])
+assert zn.testzip() is None
+assert all(i.compress_type == 0 for i in zn.infolist()), \
+    [(i.filename, i.compress_type) for i in zn.infolist()]
+assert not has_extract(zn.read("AndroidManifest.xml"))
+print("compression ok", so.compress_size, so.file_size)
+PYEOF
+"$ASTER" verify-t-apk "$WORK/probe-activity.apk" \
+    > "$WORK/probe-compress-verify.out" 2>&1 \
+    || { cat "$WORK/probe-compress-verify.out"; \
+         fail "verify compressed probe"; }
+grep -q "PASS zip resources.arsc stored" \
+    "$WORK/probe-compress-verify.out" \
+    || fail "verifier arsc-stored check missing"
+grep -q "PASS zip deflated .so vs extractNativeLibs" \
+    "$WORK/probe-compress-verify.out" \
+    || fail "verifier extractNativeLibs check missing"
+python3 - "$WORK/probe-activity.apk" "$WORK/probe-nocompress.apk" \
+    "$WORK/probe-mutant-extract.apk" "$WORK/probe-mutant-arsc.apk" <<'PYEOF'
+import sys, zipfile
+src = zipfile.ZipFile(sys.argv[1])
+plain = zipfile.ZipFile(sys.argv[2])
+# Mutant 1: deflated .so, manifest without extractNativeLibs.
+with zipfile.ZipFile(sys.argv[3], "w") as out:
+    for i in src.infolist():
+        data = src.read(i.filename)
+        if i.filename == "AndroidManifest.xml":
+            data = plain.read(i.filename)
+        out.writestr(i.filename, data,
+                     compress_type=zipfile.ZIP_STORED
+                     if i.filename == "resources.arsc"
+                     else zipfile.ZIP_DEFLATED)
+# Mutant 2: deflated resources.arsc.
+with zipfile.ZipFile(sys.argv[4], "w") as out:
+    for i in src.infolist():
+        out.writestr(i.filename, src.read(i.filename),
+                     compress_type=zipfile.ZIP_DEFLATED)
+print("compression mutants written")
+PYEOF
+if "$ASTER" verify-t-apk "$WORK/probe-mutant-extract.apk" \
+        > "$WORK/probe-mutant-extract.out" 2>&1; then
+    fail "verifier accepted deflated .so without extractNativeLibs"
+fi
+grep -q "FAIL zip deflated .so vs extractNativeLibs" \
+    "$WORK/probe-mutant-extract.out" \
+    || { cat "$WORK/probe-mutant-extract.out"; \
+         fail "extractNativeLibs mutant not named"; }
+if "$ASTER" verify-t-apk "$WORK/probe-mutant-arsc.apk" \
+        > "$WORK/probe-mutant-arsc.out" 2>&1; then
+    fail "verifier accepted deflated resources.arsc"
+fi
+grep -q "FAIL zip resources.arsc stored" \
+    "$WORK/probe-mutant-arsc.out" \
+    || { cat "$WORK/probe-mutant-arsc.out"; \
+         fail "arsc mutant not named"; }
+pass "default compression: deflate entries, arsc stored, extractNativeLibs, --no-compress stored, mutants named"
+if [ "$OLD_NO_COMPRESS" -eq 1 ]; then
+    python3 - "$WORK/probe-old-slim5.apk" <<'PYEOF'
+import sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+assert all(i.compress_type == 0 for i in z.infolist()), \
+    [(i.filename, i.compress_type) for i in z.infolist()]
+manifest = z.read("AndroidManifest.xml")
+assert b"extractNativeLibs" not in manifest
+assert "extractNativeLibs".encode("utf-16-le") not in manifest
+print("old all-stored ok")
+PYEOF
+    pass "old binary: no --no-compress, all entries STORED, no extractNativeLibs"
 fi
 
 echo "ALL PASS: check-gc-sections"

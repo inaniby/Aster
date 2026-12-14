@@ -2448,6 +2448,11 @@ struct ManifestInfo {
     std::vector<std::string> permissions;
     bool hasCode = true;
     bool hasCodeSeen = false;
+    // android:extractNativeLibs on <application> (0x010104ea):
+    // a deflated .so entry is only loadable when the installer
+    // extracts it, i.e. this is true.
+    bool extractNativeLibs = false;
+    bool extractNativeLibsSeen = false;
     std::string libName;
     bool nativeActivity = false;
     // TYPE_REFERENCE (0x01) attribute values, for the
@@ -2677,6 +2682,7 @@ ManifestInfo verifyAxml(Checker& ck, const std::vector<uint8_t>& bytes) {
                             {0x0101021c, "versionName"},
                             {0x0101020c, "minSdkVersion"},
                             {0x01010270, "targetSdkVersion"},
+                            {0x010104ea, "extractNativeLibs"},
                         };
                         auto it = kAttrIds.find(resourceMap[nameIdx]);
                         if (it != kAttrIds.end()) attrName = it->second;
@@ -2757,6 +2763,11 @@ ManifestInfo verifyAxml(Checker& ck, const std::vector<uint8_t>& bytes) {
                     if (it != boolAttrs.end()) {
                         mi.hasCode = it->second;
                         mi.hasCodeSeen = true;
+                    }
+                    auto ex = boolAttrs.find("extractNativeLibs");
+                    if (ex != boolAttrs.end()) {
+                        mi.extractNativeLibs = ex->second;
+                        mi.extractNativeLibsSeen = true;
                     }
                     if (!attrs["name"].empty())
                         mi.components.push_back({tag, attrs["name"]});
@@ -5452,6 +5463,53 @@ Report verifyApk(const std::string& path,
         ck.rep.packageName = mi.packageName;
         ck.rep.mainActivity = mi.mainActivity;
         ck.rep.permissions = mi.permissions;
+    }
+    // Compression consistency (platform rules, derived from the
+    // ZIP entry methods and the manifest attribute only):
+    // resources.arsc is mmap'd by the resource loader, so a
+    // deflated arsc is refused; a deflated .so can only be
+    // loaded when the installer extracts it, which requires
+    // android:extractNativeLibs="true" on <application> --
+    // otherwise loading fails with UnsatisfiedLinkError. A
+    // STORED .so is page-aligned (checked above) and loads
+    // either way.
+    {
+        const ZipEntry* arsc = findEntry("resources.arsc");
+        ck.check("zip resources.arsc stored",
+                 !arsc || arsc->method == 0,
+                 !arsc ? "no resources.arsc entry"
+                       : arsc->method == 0
+                             ? "STORED, " + num(arsc->size) + " bytes"
+                             : "resources.arsc is deflated; the "
+                               "platform mmaps it and refuses a "
+                               "compressed arsc");
+        std::string deflatedSo, storedSo;
+        for (auto& e : entries) {
+            if (!endsWith(e.name, ".so")) continue;
+            if (e.method == 8)
+                deflatedSo += (deflatedSo.empty() ? "" : ", ") + e.name +
+                              " " + num(e.compSize) + "/" +
+                              num(e.size);
+            else if (e.method == 0)
+                storedSo += (storedSo.empty() ? "" : ", ") + e.name;
+        }
+        bool extractOk = deflatedSo.empty() || mi.extractNativeLibs;
+        ck.check("zip deflated .so vs extractNativeLibs", extractOk,
+                 !deflatedSo.empty()
+                     ? "deflated " + deflatedSo +
+                           ", extractNativeLibs=" +
+                           (mi.extractNativeLibsSeen
+                                ? (mi.extractNativeLibs ? "true" : "false")
+                                : "absent") +
+                           (extractOk
+                                ? " (installer extracts the .so)"
+                                : " (deflated .so without "
+                                  "extractNativeLibs=true cannot be "
+                                  "loaded)")
+                     : storedSo.empty()
+                           ? "no .so entries"
+                           : "stored " + storedSo +
+                                 " (page-aligned, mapped directly)");
     }
     // App-package (0x7f) references in the manifest must resolve
     // through resources.arsc, and file-valued entries must name a
