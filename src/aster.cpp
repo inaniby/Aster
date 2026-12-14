@@ -18042,6 +18042,13 @@ static int runBuildTApk(int argc,char**argv){
         gcWeak.push_back("td_on_touch_event_impl");
         gcWeak.push_back("td_on_activity_result_impl");
         gcWeak.push_back("td_on_task_event_impl");
+        // Destroy-time cleanup behind the same weak-slot shape:
+        // receiver unregister (creation td_register_receiver)
+        // and held-JS-interface release (creation
+        // td_js_interface_hold) are no-ops when their creation
+        // surface never ran.
+        gcWeak.push_back("td_unregister_receiver_impl");
+        gcWeak.push_back("td_js_interface_release_all_impl");
         // Slim (2026-12-14): HAL ops impls (alloc/copy/submit/
         // wait_fence/fill_launch/query_info) are only reachable
         // through their wrappers, whose only caller is the M2
@@ -19701,7 +19708,11 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 {{"td_register_group_tts_init",
                   "td_register_group_tts_progress",
                   "td_task_registry_register"},
-                 "td_on_task_event_impl"}};
+                 "td_on_task_event_impl"},
+                {{"td_register_receiver"},
+                 "td_unregister_receiver_impl"},
+                {{"td_js_interface_hold"},
+                 "td_js_interface_release_all_impl"}};
             for(const auto& entry:kCarrier){
                 std::string creator;
                 for(const auto& n:entry.first)

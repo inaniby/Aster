@@ -1800,6 +1800,7 @@ fn td_js_hold_append(global: ptr) : i32 {
     return 1;
 }
 fn td_js_interface_hold(instance: ptr) : i32 {
+    td_rt7_rearm_js_release();
     if (instance == ptr(0)) { return 0; }
     if (g_td_js_interface_count >= TD_JS_INTERFACE_MAX) {
         td_rt_log_i(1, "js interface hold table full (", TD_JS_INTERFACE_MAX, ")");
@@ -1819,7 +1820,28 @@ fn td_js_interface_hold(instance: ptr) : i32 {
     }
     return 1;
 }
+// Slim R5 (2026-12-14): destroy-time cleanup behind weak
+// slots, same shape as the carrier handlers. Releasing held JS
+// interfaces is a no-op when nothing was ever held
+// (td_js_interface_hold re-arms); unregistering the broadcast
+// receiver returns at once when no action was registered
+// (td_register_receiver re-arms). build-t-apk asserts
+// creation-kept implies impl-kept (fail-closed).
+let g_td_js_release_slot: ptr = td_js_interface_release_all_impl;
+let g_td_js_release_never: i32 = 0;
+fn td_rt7_rearm_js_release() : void {
+    if (g_td_js_release_never != 0) {
+        td_js_interface_release_all_impl();
+    }
+    g_td_js_release_slot = td_js_interface_release_all_impl;
+}
 fn td_js_interface_release_all() : void {
+    let slot: ptr = g_td_js_release_slot;
+    if (slot == ptr(0)) { return; }
+    let f: fn() : void = slot;
+    f();
+}
+fn td_js_interface_release_all_impl() : void {
     let env: ptr = td_jni_env();
     if (env == ptr(0)) { g_td_js_interface_count = 0; return; }
     let i: i32 = 0;
@@ -2041,6 +2063,7 @@ fn td_rt_collect_actions(actions: ptr, skip: ptr) : i32 {
     return count;
 }
 fn td_register_receiver(handle: ptr, action: ptr, event_no: i32) : i32 {
+    td_rt7_rearm_unregister_receiver();
     if (handle == ptr(0)) { return 0; }
     if (action == ptr(0)) { return 0; }
     if (td_rt_td_data(action) == ptr(0)) { return 0; }
@@ -2273,7 +2296,22 @@ fn td_broadcast_send(handle: ptr, action: ptr) : i32 {
     free(action_bytes);
     return 1;
 }
+let g_td_unregister_receiver_slot: ptr =
+    td_unregister_receiver_impl;
+let g_td_unregister_receiver_never: i32 = 0;
+fn td_rt7_rearm_unregister_receiver() : void {
+    if (g_td_unregister_receiver_never != 0) {
+        td_unregister_receiver_impl(ptr(0));
+    }
+    g_td_unregister_receiver_slot = td_unregister_receiver_impl;
+}
 fn td_unregister_receiver(activity_obj_in: ptr) : void {
+    let slot: ptr = g_td_unregister_receiver_slot;
+    if (slot == ptr(0)) { return; }
+    let f: fn(ptr) : void = slot;
+    f(activity_obj_in);
+}
+fn td_unregister_receiver_impl(activity_obj_in: ptr) : void {
     if (td_receiver_action_count() == 0) { return; }
     let env: ptr = td_jni_env();
     if (env == ptr(0)) { td_log(1, "broadcast unregister: no JNIEnv"); return; }

@@ -304,6 +304,20 @@ fn td_ui_handler() : ptr {
     pthread_mutex_lock(td_rt_sched_lock());
     let handler: ptr = g_td_ui_handler;
     pthread_mutex_unlock(td_rt_sched_lock());
+    if (handler != ptr(0)) { return handler; }
+    // Slim R5 (2026-12-14): lazy creation on first use instead
+    // of eager creation in td_activity_init, so a package whose
+    // task UI-wake path prunes also prunes the Handler
+    // construction. Handler(Looper.getMainLooper()) is safe to
+    // construct on any thread; a racing second creation is
+    // dropped by the non-null check in td_ui_handler_create
+    // (the same race the eager path already had).
+    let env: ptr = td_jni_env();
+    if (env == ptr(0)) { return ptr(0); }
+    td_ui_handler_create(env);
+    pthread_mutex_lock(td_rt_sched_lock());
+    handler = g_td_ui_handler;
+    pthread_mutex_unlock(td_rt_sched_lock());
     return handler;
 }
 
@@ -595,7 +609,7 @@ fn td_activity_init(env: ptr, activity: ptr) : i32 {
     td_register_carrier_natives();
     td_register_js_methods_maybe();
     td_task_record_ui_thread();
-    td_ui_handler_create(env);
+    // UI handler is created lazily by td_ui_handler() (R5).
     td_log(0, "activity init ok");
     return 1;
 }
