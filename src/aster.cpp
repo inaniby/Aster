@@ -16897,6 +16897,9 @@ static int runBuildTApk(int argc,char**argv){
     // member pruning are default-on like gc-sections/dex-gc,
     // each with an opt-out for inspection builds.
     bool exportAll=false,keepDexDebug=false,noMemberGc=false;
+    // Default compression (2026-12-14): deflate ZIP entries +
+    // extractNativeLibs=true; --no-compress restores all-STORED.
+    bool compress=true;
     // --debug-log, or ASTER_DEBUG_LOG=1 for suites that assert
     // on log-string evidence in the shipped .so.
     bool debugLog=std::getenv("ASTER_DEBUG_LOG")&&
@@ -16904,7 +16907,7 @@ static int runBuildTApk(int argc,char**argv){
     std::string sizeReportPath;
     std::vector<std::string> files,cliDeps,cliDepsCompileOnly,peerClassNames;
     bool peerAuto=true;
-    auto usage=[&](){std::cerr<<"aster build-t-apk: usage: aster build-t-apk [--carrier activity|native] --package <dotted.package> [--label <label>] [--so-name <name>] [--min-sdk N] [--target-sdk N] [--android-jar <path>] [--dependency <jar|aar|dir>]... [--dependency-compile-only <path>]... [--d8|--no-d8] [--debuggable] [--runtime-dir <dir>] [--no-runtime] [--placeholder-externals] [--peer-class <类名>]... [--no-peer-auto] [--no-gc-sections] [--no-strip] [--no-dex-gc] [--export-all] [--keep-dex-debug] [--no-member-gc] [--debug-log] [--size-report <path>] <file.t>... -o <output.apk>\n";return 2;};
+    auto usage=[&](){std::cerr<<"aster build-t-apk: usage: aster build-t-apk [--carrier activity|native] --package <dotted.package> [--label <label>] [--so-name <name>] [--min-sdk N] [--target-sdk N] [--android-jar <path>] [--dependency <jar|aar|dir>]... [--dependency-compile-only <path>]... [--d8|--no-d8] [--debuggable] [--runtime-dir <dir>] [--no-runtime] [--placeholder-externals] [--peer-class <类名>]... [--no-peer-auto] [--no-gc-sections] [--no-strip] [--no-dex-gc] [--export-all] [--keep-dex-debug] [--no-member-gc] [--compress|--no-compress] [--debug-log] [--size-report <path>] <file.t>... -o <output.apk>\n";return 2;};
     for(int i=2;i<argc;++i){std::string a=argv[i];
         auto need=[&](std::string& dst)->bool{if(i+1>=argc)return false;dst=argv[++i];return true;};
         if(a=="-h"||a=="--help"){std::cout<<"aster build-t-apk: build a .t (Tiecode) program into a signed APK on the 安卓窗口 (activity) or 安卓原生窗口 (native) carrier.\n";return usage()==2?0:0;}
@@ -16935,6 +16938,8 @@ static int runBuildTApk(int argc,char**argv){
         else if(a=="--export-all")exportAll=true;
         else if(a=="--keep-dex-debug")keepDexDebug=true;
         else if(a=="--no-member-gc")noMemberGc=true;
+        else if(a=="--compress")compress=true;
+        else if(a=="--no-compress")compress=false;
         else if(a=="--debug-log")debugLog=true;
         else if(a=="--size-report"){if(!need(sizeReportPath))return usage();}
         else if(a=="--debuggable")debuggable=true;
@@ -17134,6 +17139,7 @@ static int runBuildTApk(int argc,char**argv){
     decl.versionCode=versionCode;decl.versionName=versionName;
     decl.minSdk=minSdk;decl.targetSdk=targetSdk;
     decl.carrierKind=carrierKind;decl.hasCode=true;decl.debuggable=debuggable;
+    decl.extractNativeLibs=compress;
     aster::manifest::consumeRecords(decl,manifestRecords);
     // Declared app resources (@安卓资源.XML etc.): compile and
     // package them for real -- assign ids (packaging table rule:
@@ -20222,6 +20228,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     extras.dexFiles=dexBytes;
     extras.manifestOverride=manifestBytes;
     extras.resources=apkResources;
+    extras.compress=compress;
     // R6 resource closure for the built-in icon: the template
     // manifests declare no android:icon, so the 9,512 B PNG was
     // packaged unreferenced. Omit it only when nothing can
@@ -22446,6 +22453,7 @@ int main(int argc,char**argv){
             std::string signMode="debug", keystore, cert, keystoreDir;
             int minSdk=21, targetSdk=30, verCode=1, keyBits=2048; bool havePkg=false, selfVerify=true;
             bool labelAsReference=false, debuggable=false, strip=true, verboseApk=false;
+            bool compress=true;  // deflate entries; --no-compress = STORED
             auto parseNum=[&](const char* opt, const char* text, uint64_t max, uint64_t& out)->bool {
                 if (!parseCliUInt(text, max, out)) {
                     std::cerr << "aster: build-apk: " << opt << " must be a decimal integer between 0 and "
@@ -22514,6 +22522,8 @@ int main(int argc,char**argv){
                 // --verbose prints one line per build-apk phase with its time.
                 else if(a=="--strip")strip=true;
                 else if(a=="--no-strip")strip=false;
+                else if(a=="--compress")compress=true;
+                else if(a=="--no-compress")compress=false;
                 else if(a=="--verbose")verboseApk=true;
                 else if(a=="--bounds-check")boundsCheck=true;
                 else if(a=="--max-nesting-depth"){const char* v=next(); if(!v){std::cerr<<"aster: build-apk: --max-nesting-depth requires an argument\n";return 2;} if(!parseDepthValue(v,16,2048,maxParseDepthOpt)){std::cerr<<"aster: build-apk: --max-nesting-depth must be a decimal integer between 16 and 2048\n";return 2;}}
@@ -22599,6 +22609,7 @@ int main(int argc,char**argv){
                 fp.targetSdk=targetSdk;
                 fp.debuggable=debuggable;
                 fp.labelAsReference=labelAsReference;
+                fp.compress=compress;
                 fp.extraStrings=extraStrings;
                 ManifestCaps::resolve(capabilities, fp.manifestPermissions, fp.manifestQueryIntents);
                 fp.hasIcon=!iconPath.empty();
@@ -22616,7 +22627,8 @@ int main(int argc,char**argv){
                     return 0;
                 }
             }
-            int r=buildApk(output,package,libname,abi,so,minSdk,targetSdk,label,verCode,verName,extraStrings,key,selfVerify,labelAsReference,debuggable,pageSize,iconBytes,strip,verboseApk,capabilities);
+            ApkExtras apkExtras; apkExtras.compress=compress;
+            int r=buildApk(output,package,libname,abi,so,minSdk,targetSdk,label,verCode,verName,extraStrings,key,selfVerify,labelAsReference,debuggable,pageSize,iconBytes,strip,verboseApk,capabilities,apkExtras);
             if(r==0){
                 if(!apkFingerprint.empty()) apkFastPathRecord(apkSidecarPath,output,apkFingerprint);
                 std::cout<<"Aster v"<<kVersion<<": built APK (NativeActivity, v1+v2+v3 triple-signed, "

@@ -51,6 +51,11 @@ struct Decl {
     CarrierKind carrierKind = CarrierKind::Activity;
     bool hasCode = true;       // a classes.dex is packaged
     bool debuggable = false;
+    // Compressed packaging (default): the .so entry is deflated,
+    // so <application> declares extractNativeLibs=true and the
+    // installer extracts it. False (--no-compress) omits the
+    // attribute, reproducing the historical manifest.
+    bool extractNativeLibs = false;
     std::vector<std::string> permissions;
     std::vector<std::string> usesFeatures;
     std::vector<Fragment> fragments;
