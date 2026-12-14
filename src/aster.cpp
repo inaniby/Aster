@@ -18399,13 +18399,10 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         std::cerr<<"aster build-t-apk: splicing .ast runtime from "
                  <<dir<<" (single-source amalgamation, own TU)\n";
         runtimeSource=p5AmalgamateRuntime(dir,carrier);
+        // JNI cache slot storage lives in the runtime TU itself
+        // (g_td_jni_class_slots / g_td_jni_method_slots arrays,
+        // slim 2026-12-14); the program TU defines no slot globals.
         std::string prelude;
-        for(int i=0;i<13;++i){
-            prelude+="let __td_jni_class_"+std::to_string(i)+
-                     ": ptr = 0;\n";
-            prelude+="let __td_jni_method_"+std::to_string(i)+
-                     ": ptr = 0;\n";
-        }
         prelude+=
             "extern fn td_log(is_warn: i32, msg: ptr) : void;\n"
             "extern fn td_hal_select_target(target: ptr) : i32;\n"

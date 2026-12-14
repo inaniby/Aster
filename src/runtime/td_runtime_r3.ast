@@ -28,8 +28,11 @@
 //     file pre-formats the C printf-style messages into a stack
 //     buffer (td_log_buf_* below, shared with R4 via extern).
 //   td_activity_jobject                    R5 carrier state.
-// Backend-emitted cache slots __td_jni_class_<n>/__td_jni_method_<n>
-// (td_jni_cache.h) are extern lets, filled by td_jni_init_cache.
+// Cache slot storage is two 13-entry pointer arrays owned here
+// (slim 2026-12-14: the backend-emitted __td_jni_class_<n> /
+// __td_jni_method_<n> extern pairs plus their if-chain accessors
+// cost ~2.5 KB of .text for 13 slots; the array form is the same
+// storage with indexed access). Filled by td_jni_init_cache.
 
 extern fn td_alloc(size: i64) : ptr;
 extern fn td_panic(kind: ptr, file_id: i32, line: i32) : void;
@@ -42,32 +45,6 @@ extern fn free(p: ptr) : void;
 extern fn memcpy(dst: ptr, src: ptr, n: i64) : ptr;
 extern fn memcmp(a: ptr, b: ptr, n: i64) : i32;
 
-extern let __td_jni_class_0: ptr;
-extern let __td_jni_method_0: ptr;
-extern let __td_jni_class_1: ptr;
-extern let __td_jni_method_1: ptr;
-extern let __td_jni_class_2: ptr;
-extern let __td_jni_method_2: ptr;
-extern let __td_jni_class_3: ptr;
-extern let __td_jni_method_3: ptr;
-extern let __td_jni_class_4: ptr;
-extern let __td_jni_method_4: ptr;
-extern let __td_jni_class_5: ptr;
-extern let __td_jni_method_5: ptr;
-extern let __td_jni_class_6: ptr;
-extern let __td_jni_method_6: ptr;
-extern let __td_jni_class_7: ptr;
-extern let __td_jni_method_7: ptr;
-extern let __td_jni_class_8: ptr;
-extern let __td_jni_method_8: ptr;
-extern let __td_jni_class_9: ptr;
-extern let __td_jni_method_9: ptr;
-extern let __td_jni_class_10: ptr;
-extern let __td_jni_method_10: ptr;
-extern let __td_jni_class_11: ptr;
-extern let __td_jni_method_11: ptr;
-extern let __td_jni_class_12: ptr;
-extern let __td_jni_method_12: ptr;
 
 // JNINativeInterface indices (jni.h order; see header note).
 const TD_JNI_IDX_FIND_CLASS: i32 = 6;
@@ -223,126 +200,88 @@ fn td_set_last_jni_error(code: i32) : void { g_last_jni_error = code; }
 
 // td_log_code_call_fail lives in td_runtime_common.ast (R8 dedupe).
 
-// Cache slot storage accessors (C: kTdJniClassSlots/kTdJniMethodSlots
-// pointer tables over the backend-emitted .bss pairs).
+// Cache slot storage: 13 pointer slots each (see header note).
+let g_td_jni_class_slots: u8[104] @align(8) = 0;
+let g_td_jni_method_slots: u8[104] @align(8) = 0;
+
 fn td_jni_slot_class_get(slot: i32) : ptr {
-    if (slot == 0) { return __td_jni_class_0; }
-    if (slot == 1) { return __td_jni_class_1; }
-    if (slot == 2) { return __td_jni_class_2; }
-    if (slot == 3) { return __td_jni_class_3; }
-    if (slot == 4) { return __td_jni_class_4; }
-    if (slot == 5) { return __td_jni_class_5; }
-    if (slot == 6) { return __td_jni_class_6; }
-    if (slot == 7) { return __td_jni_class_7; }
-    if (slot == 8) { return __td_jni_class_8; }
-    if (slot == 9) { return __td_jni_class_9; }
-    if (slot == 10) { return __td_jni_class_10; }
-    if (slot == 11) { return __td_jni_class_11; }
-    if (slot == 12) { return __td_jni_class_12; }
-    return ptr(0);
+    if (slot < 0) { return ptr(0); }
+    if (slot >= TD_JNI_CACHE_COUNT) { return ptr(0); }
+    return load_ptr(ptr(i64(g_td_jni_class_slots) + i64(slot) * 8));
 }
 
 fn td_jni_slot_class_set(slot: i32, v: ptr) : void {
-    if (slot == 0) { __td_jni_class_0 = v; }
-    if (slot == 1) { __td_jni_class_1 = v; }
-    if (slot == 2) { __td_jni_class_2 = v; }
-    if (slot == 3) { __td_jni_class_3 = v; }
-    if (slot == 4) { __td_jni_class_4 = v; }
-    if (slot == 5) { __td_jni_class_5 = v; }
-    if (slot == 6) { __td_jni_class_6 = v; }
-    if (slot == 7) { __td_jni_class_7 = v; }
-    if (slot == 8) { __td_jni_class_8 = v; }
-    if (slot == 9) { __td_jni_class_9 = v; }
-    if (slot == 10) { __td_jni_class_10 = v; }
-    if (slot == 11) { __td_jni_class_11 = v; }
-    if (slot == 12) { __td_jni_class_12 = v; }
+    if (slot < 0) { return; }
+    if (slot >= TD_JNI_CACHE_COUNT) { return; }
+    store_i64(ptr(i64(g_td_jni_class_slots) + i64(slot) * 8), i64(v));
 }
 
 fn td_jni_slot_method_get(slot: i32) : ptr {
-    if (slot == 0) { return __td_jni_method_0; }
-    if (slot == 1) { return __td_jni_method_1; }
-    if (slot == 2) { return __td_jni_method_2; }
-    if (slot == 3) { return __td_jni_method_3; }
-    if (slot == 4) { return __td_jni_method_4; }
-    if (slot == 5) { return __td_jni_method_5; }
-    if (slot == 6) { return __td_jni_method_6; }
-    if (slot == 7) { return __td_jni_method_7; }
-    if (slot == 8) { return __td_jni_method_8; }
-    if (slot == 9) { return __td_jni_method_9; }
-    if (slot == 10) { return __td_jni_method_10; }
-    if (slot == 11) { return __td_jni_method_11; }
-    if (slot == 12) { return __td_jni_method_12; }
-    return ptr(0);
+    if (slot < 0) { return ptr(0); }
+    if (slot >= TD_JNI_CACHE_COUNT) { return ptr(0); }
+    return load_ptr(ptr(i64(g_td_jni_method_slots) + i64(slot) * 8));
 }
 
 fn td_jni_slot_method_set(slot: i32, v: ptr) : void {
-    if (slot == 0) { __td_jni_method_0 = v; }
-    if (slot == 1) { __td_jni_method_1 = v; }
-    if (slot == 2) { __td_jni_method_2 = v; }
-    if (slot == 3) { __td_jni_method_3 = v; }
-    if (slot == 4) { __td_jni_method_4 = v; }
-    if (slot == 5) { __td_jni_method_5 = v; }
-    if (slot == 6) { __td_jni_method_6 = v; }
-    if (slot == 7) { __td_jni_method_7 = v; }
-    if (slot == 8) { __td_jni_method_8 = v; }
-    if (slot == 9) { __td_jni_method_9 = v; }
-    if (slot == 10) { __td_jni_method_10 = v; }
-    if (slot == 11) { __td_jni_method_11 = v; }
-    if (slot == 12) { __td_jni_method_12 = v; }
+    if (slot < 0) { return; }
+    if (slot >= TD_JNI_CACHE_COUNT) { return; }
+    store_i64(ptr(i64(g_td_jni_method_slots) + i64(slot) * 8), i64(v));
 }
 
 // Fixed framework cache table (C: kTdJniCacheItems, td_jni_cache.h
 // slot order). All instance methods except slot 12 (static,
-// GetStaticMethodID -- D-INT-46).
+// GetStaticMethodID -- D-INT-46). Slim form (2026-12-14): the 39
+// strings ride in one '|'-separated blob (class|method|desc per
+// slot, no descriptor contains '|') instead of three 13-way
+// if-chains; each accessor copies its segment into its own static
+// buffer, so a class/method/desc triple can be live at once (the
+// GetMethodID call site passes method and desc in one expression).
+// Out-of-range slot returns NULL, as the if-chains did. The blob
+// is the single source: check-p5-r3 differential-verifies every
+// slot's class/method/desc through the fake JNIEnv table.
+let g_td_jni_item_class_buf: u8[128] = 0;
+let g_td_jni_item_method_buf: u8[128] = 0;
+let g_td_jni_item_desc_buf: u8[128] = 0;
+
+fn td_jni_cache_item_copy(slot: i32, field: i32, buf: ptr) : ptr {
+    if (slot < 0) { return ptr(0); }
+    if (slot >= TD_JNI_CACHE_COUNT) { return ptr(0); }
+    let want: i32 = slot * 3 + field;
+    let blob: ptr = "android/app/Activity|requestPermissions|([Ljava/lang/String;I)V|android/content/Context|checkSelfPermission|(Ljava/lang/String;)I|android/app/Activity|shouldShowRequestPermissionRationale|(Ljava/lang/String;)Z|android/content/Context|registerReceiver|(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;)Landroid/content/Intent;|android/content/Intent|getAction|()Ljava/lang/String;|android/content/Intent|getData|()Landroid/net/Uri;|android/net/Uri|toString|()Ljava/lang/String;|android/content/IntentFilter|<init>|(Ljava/lang/String;)V|android/view/MotionEvent|getAction|()I|android/app/Activity|startActivityForResult|(Landroid/content/Intent;I)V|android/os/Handler|<init>|(Landroid/os/Looper;)V|android/os/Handler|post|(Ljava/lang/Runnable;)Z|android/os/Looper|getMainLooper|()Landroid/os/Looper;";
+    let i: i64 = 0;
+    let seg: i32 = 0;
+    while (seg < want) {
+        while (load_u8(ptr(i64(blob) + i)) != 124) { i = i + 1; }
+        i = i + 1;
+        seg = seg + 1;
+    }
+    let n: i64 = 0;
+    let c: i32 = load_u8(ptr(i64(blob) + i));
+    while (c != 0) {
+        if (c == 124) { c = 0; }
+        if (c != 0) {
+            if (n < 127) {
+                store_u8(ptr(i64(buf) + n), c);
+                n = n + 1;
+            }
+            i = i + 1;
+            c = load_u8(ptr(i64(blob) + i));
+        }
+    }
+    store_u8(ptr(i64(buf) + n), 0);
+    return buf;
+}
+
 fn td_jni_cache_item_class(slot: i32) : ptr {
-    if (slot == 0) { return "android/app/Activity"; }
-    if (slot == 1) { return "android/content/Context"; }
-    if (slot == 2) { return "android/app/Activity"; }
-    if (slot == 3) { return "android/content/Context"; }
-    if (slot == 4) { return "android/content/Intent"; }
-    if (slot == 5) { return "android/content/Intent"; }
-    if (slot == 6) { return "android/net/Uri"; }
-    if (slot == 7) { return "android/content/IntentFilter"; }
-    if (slot == 8) { return "android/view/MotionEvent"; }
-    if (slot == 9) { return "android/app/Activity"; }
-    if (slot == 10) { return "android/os/Handler"; }
-    if (slot == 11) { return "android/os/Handler"; }
-    if (slot == 12) { return "android/os/Looper"; }
-    return ptr(0);
+    return td_jni_cache_item_copy(slot, 0, g_td_jni_item_class_buf);
 }
 
 fn td_jni_cache_item_method(slot: i32) : ptr {
-    if (slot == 0) { return "requestPermissions"; }
-    if (slot == 1) { return "checkSelfPermission"; }
-    if (slot == 2) { return "shouldShowRequestPermissionRationale"; }
-    if (slot == 3) { return "registerReceiver"; }
-    if (slot == 4) { return "getAction"; }
-    if (slot == 5) { return "getData"; }
-    if (slot == 6) { return "toString"; }
-    if (slot == 7) { return "<init>"; }
-    if (slot == 8) { return "getAction"; }
-    if (slot == 9) { return "startActivityForResult"; }
-    if (slot == 10) { return "<init>"; }
-    if (slot == 11) { return "post"; }
-    if (slot == 12) { return "getMainLooper"; }
-    return ptr(0);
+    return td_jni_cache_item_copy(slot, 1, g_td_jni_item_method_buf);
 }
 
 fn td_jni_cache_item_desc(slot: i32) : ptr {
-    if (slot == 0) { return "([Ljava/lang/String;I)V"; }
-    if (slot == 1) { return "(Ljava/lang/String;)I"; }
-    if (slot == 2) { return "(Ljava/lang/String;)Z"; }
-    if (slot == 3) { return "(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;)Landroid/content/Intent;"; }
-    if (slot == 4) { return "()Ljava/lang/String;"; }
-    if (slot == 5) { return "()Landroid/net/Uri;"; }
-    if (slot == 6) { return "()Ljava/lang/String;"; }
-    if (slot == 7) { return "(Ljava/lang/String;)V"; }
-    if (slot == 8) { return "()I"; }
-    if (slot == 9) { return "(Landroid/content/Intent;I)V"; }
-    if (slot == 10) { return "(Landroid/os/Looper;)V"; }
-    if (slot == 11) { return "(Ljava/lang/Runnable;)Z"; }
-    if (slot == 12) { return "()Landroid/os/Looper;"; }
-    return ptr(0);
+    return td_jni_cache_item_copy(slot, 2, g_td_jni_item_desc_buf);
 }
 
 fn td_jni_cache_item_is_static(slot: i32) : i32 {
