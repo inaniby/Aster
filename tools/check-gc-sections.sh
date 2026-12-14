@@ -118,6 +118,7 @@ OLD_NO_SLIM4=0
 OLD_NO_SLIM5=0
 OLD_NO_COMPRESS=0
 OLD_NO_SEEDCLEAR=0
+OLD_NO_EXCRELEASE=0
 if [ -n "${ASTER_OLD:-}" ]; then
     if ! "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--no-gc-sections"; then
         OLD_NO_NATIVE_GC=1
@@ -169,6 +170,11 @@ if [ -n "${ASTER_OLD:-}" ]; then
     # abort): the verifier diagnostic string is the probe.
     if ! grep -aq "context-seed exception clear" "$ASTER_OLD"; then
         OLD_NO_SEEDCLEAR=1
+    fi
+    # Exception-slot global-ref release (2026-12-15 bench
+    # global reference table overflow): verifier string probe.
+    if ! grep -aq "exception slot global-ref release" "$ASTER_OLD"; then
+        OLD_NO_EXCRELEASE=1
     fi
 fi
 
@@ -1961,6 +1967,42 @@ if [ "$OLD_NO_SEEDCLEAR" -eq 1 ]; then
         >/dev/null 2>&1 \
         || fail "old verifier rejected old seedprobe (old-fail shape gone)"
     pass "old binary: context-seed pending-exception shape, new verifier FAILs by name, old verifier PASSes"
+fi
+
+# --- 18. exception-slot global-ref release (bench overflow) -------
+# p7_note_exc stored each throwable in the pending-exception
+# slot as a NewGlobalRef and overwrote the slot on the next
+# throw without DeleteGlobalRef: one leaked global ref per
+# throw. Bench looped a throwing leaf 100k times and ART
+# aborted at 50,792 leaked NPE refs (table max 51200). New
+# shape releases the previous slot ref before overwriting;
+# the verifier audits the capture site in the .so bytes
+# ("unknown" xref anchor, DeleteGlobalRef offset load nearby).
+grep -q "PASS .* exception slot global-ref release" \
+    "$WORK/seedprobe.verify" \
+    || { cat "$WORK/seedprobe.verify"; \
+         fail "seedprobe verify lacks exception-slot release check"; }
+pass "exception-slot: previous global ref released, verify PASS"
+if [ "$OLD_NO_EXCRELEASE" -eq 1 ]; then
+    "$ASTER_OLD" build-t-apk --carrier activity \
+        --package com.example.seedprobe --label seedprobe \
+        --so-name seedprobe \
+        "$WORK/seedprobe.t" -o "$WORK/seedprobe-exc-old.apk" \
+        > "$WORK/seedprobe-exc-old.out" 2>&1 \
+        || { cat "$WORK/seedprobe-exc-old.out"; \
+             fail "old seedprobe build (exc release)"; }
+    if "$ASTER" verify-t-apk "$WORK/seedprobe-exc-old.apk" \
+            > "$WORK/seedprobe-exc-old.verify" 2>&1; then
+        fail "new verifier accepted old seedprobe (global-ref leak shape)"
+    fi
+    grep -q "FAIL .* exception slot global-ref release" \
+        "$WORK/seedprobe-exc-old.verify" \
+        || { cat "$WORK/seedprobe-exc-old.verify"; \
+             fail "old seedprobe not named by exception-slot check"; }
+    "$ASTER_OLD" verify-t-apk "$WORK/seedprobe-exc-old.apk" \
+        >/dev/null 2>&1 \
+        || fail "old verifier rejected old seedprobe (exc old-fail shape gone)"
+    pass "old binary: exception-slot global-ref leak shape, new verifier FAILs by name, old verifier PASSes"
 fi
 
 echo "ALL PASS: check-gc-sections"

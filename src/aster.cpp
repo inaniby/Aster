@@ -15287,6 +15287,7 @@ static std::string p7PeerBootstrap(
     // P7e lowering-defined primitives the bootstrap references:
     // pending-exception slot + by-name event registry.
     out += "extern fn __aster_cn_t_exc_set(obj: ptr) : void;\n"
+           "extern fn __aster_cn_t_exc_object_peek() : ptr;\n"
            "extern fn __aster_cn_t_exc_set_message(msg: ptr) : void;\n"
            "extern fn __aster_cn_t_exc_clear() : void;\n"
            "extern fn __aster_cn_t_event_lookup_fn(name: ptr, "
@@ -15427,11 +15428,25 @@ fn p7_note_exc(env: ptr) : void {
     // P7e: keep the throwable in the pending-exception slot
     // (global ref) so a paired try/catch segment and
     // 取俘获异常 observe it after the JNI exception clears.
+    // The slot owns its global ref: overwriting it without
+    // DeleteGlobalRef leaked one ref per throw (bench
+    // 2026-12-15: 50,792 NPE global refs, table overflow
+    // abort). Release the previous slot ref first, then
+    // clear the slot so a failed NewGlobalRef cannot leave
+    // a dangling ref behind. Clear the JNI exception before
+    // NewGlobalRef (not in the pending-exception safe list);
+    // the local throwable ref stays valid after the clear.
+    let clear: fn(ptr) : void = p4_fn(env, 136);
+    clear(env);
+    let old_ref: ptr = __aster_cn_t_exc_object_peek();
+    if (old_ref != z) {
+        let del_global: fn(ptr, ptr) : void = p4_fn(env, 176);
+        del_global(env, old_ref);
+        __aster_cn_t_exc_clear();
+    }
     let new_global: fn(ptr, ptr) : ptr = p4_fn(env, 168);
     let exc_ref: ptr = new_global(env, exc);
     if (exc_ref != z) { __aster_cn_t_exc_set(p7_note_known_ref(exc_ref)); }
-    let clear: fn(ptr) : void = p4_fn(env, 136);
-    clear(env);
     pos = p7_copy_str(g_p7_exc, 0, "unknown");
     let get_class: fn(ptr, ptr) : ptr = p4_fn(env, 248);
     let exc_cls: ptr = get_class(env, exc);

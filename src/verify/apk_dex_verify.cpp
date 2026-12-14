@@ -4810,6 +4810,21 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
         // helper) must appear before any conditional branch
         // that could skip it.
         uint64_t seedSites = 0, badSeedSites = 0, firstBadSeed = 0;
+        // Exception-slot global-ref release audit (bench device
+        // crash 2026-12-15): p7_note_exc stores each throwable
+        // in the pending-exception slot as a JNI global ref
+        // (NewGlobalRef, jni.h index 21, table offset 168).
+        // Overwriting the slot without DeleteGlobalRef (index
+        // 22, offset 176) leaked one global ref per throw;
+        // 50,792 leaked NPE refs overflowed ART's global
+        // reference table (max 51200) and aborted. Audit from
+        // the bytes alone: an ADRP/ADD xref to the exact
+        // string "unknown" (the exception-class fallback only
+        // p7_note_exc copies) anchors the function; a MOVZ
+        // loading offset 176 (the p4_fn DeleteGlobalRef
+        // argument shape) must appear in the window before
+        // that xref, where the previous slot ref is released.
+        uint64_t excSites = 0, badExcSites = 0, firstBadExc = 0;
         // Scan ranges: SHF_EXECINSTR sections when a section
         // header table exists (the exec PT_LOAD also covers
         // .dynsym/.dynstr, whose bytes decode as bogus
@@ -4965,6 +4980,34 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
                         }
                     }
                 }
+                // Exception-capture site? (see excSites note)
+                {
+                    uint64_t strOff = 0;
+                    if (vaddrToOff(target, strOff) &&
+                        b.ok(size_t(strOff), 8) &&
+                        b.u32(size_t(strOff)) == 0x6e6b6e75u &&
+                        b.u32(size_t(strOff) + 4) == 0x006e776fu) {
+                        // "unknown\0" little-endian.
+                        excSites++;
+                        bool released = false;
+                        for (int64_t k = -192; k <= 32; k++) {
+                            uint64_t iva = va + uint64_t(k * 4);
+                            uint64_t ioff = 0;
+                            if (!inExec(iva) ||
+                                !vaddrToOff(iva, ioff) ||
+                                !b.ok(size_t(ioff), 4))
+                                continue;
+                            // MOVZ w0, #176 (DeleteGlobalRef
+                            // table offset argument to p4_fn).
+                            if (b.u32(size_t(ioff)) == 0x52801600u)
+                                released = true;
+                        }
+                        if (!released) {
+                            if (!badExcSites) firstBadExc = va;
+                            badExcSites++;
+                        }
+                    }
+                }
             }
         }
         bool addrOk = relaOk && badSites == 0 && badBranches == 0;
@@ -5009,6 +5052,21 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
                      : num(seedSites) +
                            " context-field probe site(s) clear "
                            "the JNI exception before branching");
+        ck.check(name + " exception slot global-ref release",
+                 badExcSites == 0,
+                 badExcSites
+                     ? num(badExcSites) +
+                           " exception-capture site(s) store a "
+                           "NewGlobalRef throwable in the pending-"
+                           "exception slot with no DeleteGlobalRef "
+                           "release of the previous slot ref "
+                           "(global reference table overflow shape), "
+                           "first at vaddr " +
+                           num(firstBadExc)
+                     : num(excSites) +
+                           " exception-capture site(s) release the "
+                           "previous slot global ref before "
+                           "overwriting it");
     }
     // P5c HAL structure (ops tables / descriptors / manifest /
     // wrapper call sites), from the same parsed dynsym+relocations.
