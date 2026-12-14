@@ -79,7 +79,7 @@ expect_fail() { # $1 = label, $2 = needle, $3... = command
 
 # ---------------------------------------------------------------------------
 printf '%s\n' '[1/8] parser: @embed / @embed_len share one AST in both languages'
-c++ -std=c++17 -Wall -Wextra -Wpedantic -Werror \
+c++ -std=c++17 -Wall -Wextra -Wpedantic -Werror -I"$ROOT/src" \
     "$ROOT/src/cn_parse_main.cpp" "$ROOT/src/parser/cn_parser.cpp" "$ROOT/src/lexer/cn_lexer.cpp" \
     -o "$TMP/aster-cn-parse"
 cat > "$TMP/parse-zh.ast" <<'SRC'

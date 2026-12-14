@@ -42,13 +42,17 @@ case "$RUNNER" in
     *) if [ -f "$RUNNER" ]; then RUNNER="$(cd "$(dirname "$RUNNER")" && pwd)/$(basename "$RUNNER")"; fi ;;
 esac
 . tests/lib/tmpdir.sh
+. tests/lib/tools.sh
 CXX=${CXX:-c++}
 ASTER="$TMPD/frame-aster"
 OUT="$TMPD/frame-work"
 rm -rf "$OUT"; mkdir -p "$OUT"
 fail(){ echo "FAIL: $*" >&2; exit 1; }
+[ -n "$AST_LLVM_OBJDUMP" ] || fail "no llvm-objdump on this host (versioned spellings checked too)"
+[ -n "$AST_LLVM_DWARFDUMP" ] || fail "no llvm-dwarfdump on this host (versioned spellings checked too)"
+[ -n "$AST_LLVM_READELF" ] || fail "no llvm-readelf on this host (versioned spellings checked too)"
 prologue(){ # <elf> <symbol> -> the leading SUB SP instructions (one, or a pair)
-    llvm-objdump -d --no-show-raw-insn "$1" 2>/dev/null \
+    "$AST_LLVM_OBJDUMP" -d --no-show-raw-insn "$1" 2>/dev/null \
         | awk -v sym="<$2>:" '
             $2==sym {f=1; next}
             f {
@@ -65,7 +69,7 @@ frame_of(){ # <elf> <symbol> -> SUM of the SUB immediates in bytes
         END { print s }'
 }
 ra_off(){ # <elf> <symbol> -> the offset X30 is saved at, or empty
-    llvm-objdump -d --no-show-raw-insn "$1" 2>/dev/null \
+    "$AST_LLVM_OBJDUMP" -d --no-show-raw-insn "$1" 2>/dev/null \
         | awk -v sym="<$2>:" 'function hexval(h,   i,c,d,n){ n=0; for(i=1;i<=length(h);i++){ c=substr(h,i,1); d=index("0123456789abcdef",c)-1; if(d<0)break; n=n*16+d } return n } $2==sym{f=1;next} f&&/str[ \t]+x30/{ v=$0; sub(/.*#0x/,"",v); sub(/[^0-9a-f].*/,"",v); print hexval(v); exit }'
 }
 
@@ -151,10 +155,10 @@ printf '%s\n' '[7/15] compact: -g reports the function frame'
 # Every function's FDE must report that function's own frame: compare the
 # sorted list of CFA offsets with the sorted list of prologue frame sizes.
 want=""
-for sym in $(llvm-readelf -sW "$OUT/dbg.elf" | awk '$4=="FUNC" && $7!="UND" && $8!="main" {print $8}'; echo main); do
+for sym in $("$AST_LLVM_READELF" -sW "$OUT/dbg.elf" | awk '$4=="FUNC" && $7!="UND" && $8!="main" {print $8}'; echo main); do
     want="$want $(frame_of "$OUT/dbg.elf" "$sym")"
 done
-got=$(llvm-dwarfdump --eh-frame "$OUT/dbg.elf" 2>/dev/null | grep -o 'def_cfa_offset: +[0-9]*' | tr -dc '0-9\n' | sort -n | tr '\n' ' ')
+got=$("$AST_LLVM_DWARFDUMP" --eh-frame "$OUT/dbg.elf" 2>/dev/null | grep -o 'def_cfa_offset: +[0-9]*' | tr -dc '0-9\n' | sort -n | tr '\n' ' ')
 want=$(printf '%s\n' $want | sort -n | tr '\n' ' ')
 [ "$got" = "$want" ] || fail "the FDEs report [$got] but the prologues allocate [$want]"
 printf '  %-40s %s\n' "FDE CFA list == prologue frame list ([$got])" 'ok'
@@ -261,11 +265,11 @@ set +e; "$RUNNER" "$OUT/i64.elf" >/dev/null 2>&1; i64_rc=$?; "$RUNNER" "$OUT/i64
 [ "$i64_rc" = 0 ] || fail "the i64 park run returned $i64_rc, expected 0 (the high half was lost)"
 [ "$i64c_rc" = 0 ] || fail "the i64 park compact run returned $i64c_rc, expected 0 (the high half was lost)"
 # The park at the spill base must be a full-width STR X, never a STR W.
-llvm-objdump -d --no-show-raw-insn "$OUT/i64.elf" \
+"$AST_LLVM_OBJDUMP" -d --no-show-raw-insn "$OUT/i64.elf" \
     | awk -v sym='<main>:' '$2==sym{f=1;next} f&&/^$/{exit} f{print}' \
     | grep -qE 'str[[:space:]]+x[0-9]+, \[sp, #0xfc0\]' \
     || fail 'no full-width STR X park at [SP, #4032] in the i64 probe'
-llvm-objdump -d --no-show-raw-insn "$OUT/i64.elf" \
+"$AST_LLVM_OBJDUMP" -d --no-show-raw-insn "$OUT/i64.elf" \
     | awk -v sym='<main>:' '$2==sym{f=1;next} f&&/^$/{exit} f{print}' \
     | grep -qE 'str[[:space:]]+w[0-9]+, \[sp, #0xfc0\]' \
     && fail 'a 32-bit STR W park at [SP, #4032] truncates the live i64 temporary'
@@ -285,11 +289,11 @@ mf=$(frame_of "$OUT/mid.elf" big)
 [ $(( mf % 16 )) = 0 ] || fail "the midrange frame ($mf) is not 16-byte aligned"
 [ "$(ra_off "$OUT/mid.elf" big)" = $(( mf - 8 )) ] || fail 'X30 is not at frame-8 in the midrange frame'
 rest=$(( mf - 4096 )); resthex=$(printf '%x' "$rest")
-llvm-objdump -d --no-show-raw-insn "$OUT/mid.elf" \
+"$AST_LLVM_OBJDUMP" -d --no-show-raw-insn "$OUT/mid.elf" \
     | awk -v sym='<big>:' '$2==sym{f=1;next} f&&/^$/{exit} f{print}' \
     | grep -q 'add[[:space:]]*x16, sp, #0x1, lsl #12' \
     || fail 'the incoming-base pair has no ADD X16, SP, #4096 first half'
-llvm-objdump -d --no-show-raw-insn "$OUT/mid.elf" \
+"$AST_LLVM_OBJDUMP" -d --no-show-raw-insn "$OUT/mid.elf" \
     | awk -v sym='<big>:' '$2==sym{f=1;next} f&&/^$/{exit} f{print}' \
     | grep -q "add[[:space:]]*x16, x16, #0x${resthex}" \
     || fail "the incoming-base pair is not ADD X16, SP, #4096 + ADD X16, X16, #${rest}"
@@ -312,11 +316,11 @@ fn main() : i32 {
 AST
 "$ASTER" build-elf --compact-frames "$OUT/edge.ast" -o "$OUT/edge.elf" >/dev/null 2>&1 || fail 'the 8192-frame edge build failed'
 [ "$(frame_of "$OUT/edge.elf" f)" = 8192 ] || fail "the aggregate function's frame is $(frame_of "$OUT/edge.elf" f), expected the 8 KiB tail layout"
-llvm-objdump -d --no-show-raw-insn "$OUT/edge.elf" \
+"$AST_LLVM_OBJDUMP" -d --no-show-raw-insn "$OUT/edge.elf" \
     | awk -v sym='<f>:' '$2==sym{f=1;next} f&&/^$/{exit} f{print}' \
     | grep -q 'add[[:space:]]*x16, sp, #0x2, lsl #12' \
     || fail 'the 8192-frame incoming base is not the single shifted ADD X16, SP, #2, LSL #12'
-llvm-objdump -d --no-show-raw-insn "$OUT/edge.elf" \
+"$AST_LLVM_OBJDUMP" -d --no-show-raw-insn "$OUT/edge.elf" \
     | awk -v sym='<f>:' '$2==sym{f=1;next} f&&/^$/{exit} f{print}' \
     | grep -q 'add[[:space:]]*x16, x16, #0x1, lsl #12' \
     && fail 'the 8192-frame incoming base still uses the old ADD #4096 + ADD #4096 pair'
@@ -325,7 +329,7 @@ set +e; "$RUNNER" "$OUT/edge.elf" >/dev/null 2>&1; edge_rc=$?; set -e
 [ "$edge_rc" = 0 ] || fail "the 8192-frame edge run returned $edge_rc, expected 0 (a stack argument was lost)"
 # -g: the FDE must report the midrange frame too.
 "$ASTER" build-elf -g --compact-frames "$OUT/mid.ast" -o "$OUT/mid-dbg.elf" >/dev/null 2>&1 || fail 'the -g midrange build failed'
-llvm-dwarfdump --eh-frame "$OUT/mid-dbg.elf" 2>/dev/null | grep -q "def_cfa_offset: +${mf}" \
+"$AST_LLVM_DWARFDUMP" --eh-frame "$OUT/mid-dbg.elf" 2>/dev/null | grep -q "def_cfa_offset: +${mf}" \
     || fail "no FDE reports the midrange frame (+${mf})"
 printf '  %-40s %s\n' "midrange frame ${mf} bytes, base pair + edge 8192, FDE +${mf}" 'ok'
 
@@ -396,7 +400,7 @@ set +e; "$RUNNER" "$OUT/bigmain.elf" x y >/dev/null 2>&1; bm=$?; set -e
 [ "$bm" = 0 ] || fail "the big-frame main run returned $bm, expected 0 (argc or the array was wrong)"
 # -g: the FDE must report the grown frame too.
 "$ASTER" build-elf -g "$OUT/big.ast" -o "$OUT/big-dbg.elf" >/dev/null 2>&1 || fail 'the -g big-frame build failed'
-llvm-dwarfdump --eh-frame "$OUT/big-dbg.elf" 2>/dev/null | grep -q "def_cfa_offset: +16384" \
+"$AST_LLVM_DWARFDUMP" --eh-frame "$OUT/big-dbg.elf" 2>/dev/null | grep -q "def_cfa_offset: +16384" \
     || fail 'no FDE reports the grown frame (+16384)'
 printf '  %-40s %s\n' 'big frame 16384 both modes, RA 16376, stack args + argc + FDE' 'ok'
 

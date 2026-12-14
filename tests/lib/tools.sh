@@ -16,6 +16,24 @@ AST_READELF=${AST_READELF:-$(command -v aarch64-linux-gnu-readelf 2>/dev/null ||
 AST_OBJDUMP=${AST_OBJDUMP:-$(command -v aarch64-linux-gnu-objdump 2>/dev/null || command -v objdump 2>/dev/null || command -v llvm-objdump 2>/dev/null || true)}
 AST_OBJCOPY=${AST_OBJCOPY:-$(command -v aarch64-linux-gnu-objcopy 2>/dev/null || command -v objcopy 2>/dev/null || command -v llvm-objcopy 2>/dev/null || true)}
 
+# LLVM tools by their real name on this host. Some hosts ship only the
+# versioned spelling (llvm-objdump-23, no unversioned symlink); suites that
+# named llvm-objdump then got empty output with stderr swallowed and failed
+# with a misleading assertion ("no ADRP", "leaf frame is ,") instead of
+# running (2026-12-14 full CI: static, frame-size). Resolve unversioned
+# first, then the newest versioned spelling present.
+aster_llvm_tool() {
+    _t=$1
+    command -v "$_t" 2>/dev/null && return 0
+    for _v in 23 22 21 20 19 18 17; do
+        command -v "$_t-$_v" 2>/dev/null && return 0
+    done
+    return 0
+}
+AST_LLVM_OBJDUMP=${AST_LLVM_OBJDUMP:-$(aster_llvm_tool llvm-objdump)}
+AST_LLVM_DWARFDUMP=${AST_LLVM_DWARFDUMP:-$(aster_llvm_tool llvm-dwarfdump)}
+AST_LLVM_READELF=${AST_LLVM_READELF:-$(aster_llvm_tool llvm-readelf)}
+
 # aster_hostcc_link OUT [ARGS...] — link a C twin, preferring -static.
 #
 # The suites link their C twins with -static because that is what makes a

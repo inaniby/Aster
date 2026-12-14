@@ -54,11 +54,18 @@ if "$RUNNER" "$TMP/project/build/bilingual"; then status=0; else status=$?; fi
 grep -q '0 compiled, 2 reused' "$TMP/project/build-cache.log" || {
     echo 'FAIL: bilingual project build did not reuse its cached object' >&2; cat "$TMP/project/build-cache.log" >&2; exit 1;
 }
-printf '\n' >> "$TMP/project/src/helper.ast"
+# A body edit (not a comment/newline: declaration-level invalidation is
+# default-on and recompiles 0 for those by design — see
+# decl-invalidation-checks.sh [5]) must invalidate the helper TU and its
+# user, and the rebuilt program must run the new body.
+sed -i 's/return value + 1;/return value + 2;/' "$TMP/project/src/helper.ast"
 (cd "$TMP/project" && "$ASTER_BIN" build > build-source-change.log)
 grep -q '2 compiled, 0 reused' "$TMP/project/build-source-change.log" || {
     echo 'FAIL: bilingual source edit did not invalidate the project cache' >&2; cat "$TMP/project/build-source-change.log" >&2; exit 1;
 }
+if "$RUNNER" "$TMP/project/build/bilingual"; then status=0; else status=$?; fi
+[ "$status" -eq 1 ] || { echo "FAIL: rebuilt bilingual project returned $status, expected 1 (new helper body)" >&2; exit 1; }
+sed -i 's/return value + 2;/return value + 1;/' "$TMP/project/src/helper.ast"
 (cd "$TMP/project" && "$ASTER_BIN" build --no-cache > build-no-cache.log)
 grep -q '2 compiled, 0 reused' "$TMP/project/build-no-cache.log" || {
     echo 'FAIL: bilingual --no-cache did not rebuild the project' >&2; cat "$TMP/project/build-no-cache.log" >&2; exit 1;
@@ -552,7 +559,10 @@ SRC
 echo '[oop] imported classes, inheritance, static function-pointer arrays, and enum members compose'
 "$ASTER_BIN" build-cn-obj --module-dir "$TMP/packages" "$TMP/app/oop-import.ast" -o "$TMP/oop-import.o"
 "$ASTER_BIN" build-obj "$ROOT/stdlib/aster_std.ast" -o "$TMP/aster_std.o"
-"$ASTER_BIN" link-obj "$TMP/oop-import.o" "$TMP/aster_std.o" -o "$TMP/oop-import"
+# aster_std references json_parse (JSON/KV segment); manual link-obj sets
+# must carry json.o alongside aster_std.o, as the other cn suites do.
+"$ASTER_BIN" build-cn-obj --language en "$ROOT/stdlib/json.ast" -o "$TMP/json.o"
+"$ASTER_BIN" link-obj "$TMP/oop-import.o" "$TMP/aster_std.o" "$TMP/json.o" -o "$TMP/oop-import"
 if "$RUNNER" "$TMP/oop-import"; then status=0; else status=$?; fi
 [ "$status" -eq 188 ] || { echo "FAIL: imported OOP result was $status, expected 188" >&2; exit 1; }
 
@@ -579,7 +589,7 @@ echo '[fn arrays] imported structure and instance fields preserve signatures and
 for language in zh en; do
     "$ASTER_BIN" build-cn-obj --language "$language" --module-dir "$TMP/packages" \
         "$TMP/app/callback-array-import-$language.ast" -o "$TMP/callback-array-import-$language.o"
-    "$ASTER_BIN" link-obj "$TMP/callback-array-import-$language.o" "$TMP/aster_std.o" \
+    "$ASTER_BIN" link-obj "$TMP/callback-array-import-$language.o" "$TMP/aster_std.o" "$TMP/json.o" \
         -o "$TMP/callback-array-import-$language"
     if "$RUNNER" "$TMP/callback-array-import-$language"; then status=0; else status=$?; fi
     [ "$status" -eq 0 ] || {
@@ -645,7 +655,7 @@ for language in en zh; do
     "$ASTER_BIN" build-cn-obj --language "$language" --module-dir "$TMP/packages" \
         "$TMP/app/inherited-callback-import-$language.ast" \
         -o "$TMP/inherited-callback-import-$language.o"
-    "$ASTER_BIN" link-obj "$TMP/inherited-callback-import-$language.o" "$TMP/aster_std.o" \
+    "$ASTER_BIN" link-obj "$TMP/inherited-callback-import-$language.o" "$TMP/aster_std.o" "$TMP/json.o" \
         -o "$TMP/inherited-callback-import-$language"
     if "$RUNNER" "$TMP/inherited-callback-import-$language"; then status=0; else status=$?; fi
     [ "$status" -eq 0 ] || {
@@ -658,7 +668,7 @@ for language in en zh; do
     "$ASTER_BIN" build-cn-obj --language "$language" --module-dir "$TMP/packages" \
         "$TMP/app/interface-callback-import-$language.ast" \
         -o "$TMP/interface-callback-import-$language.o"
-    "$ASTER_BIN" link-obj "$TMP/interface-callback-import-$language.o" "$TMP/aster_std.o" \
+    "$ASTER_BIN" link-obj "$TMP/interface-callback-import-$language.o" "$TMP/aster_std.o" "$TMP/json.o" \
         -o "$TMP/interface-callback-import-$language"
     if "$RUNNER" "$TMP/interface-callback-import-$language"; then status=0; else status=$?; fi
     [ "$status" -eq 0 ] || {
@@ -713,7 +723,7 @@ for language in en zh; do
     "$ASTER_BIN" build-cn-obj --language "$language" --module-dir "$TMP/packages" \
         "$TMP/app/interface-inheritance-import-$language.ast" \
         -o "$TMP/interface-inheritance-import-$language.o"
-    "$ASTER_BIN" link-obj "$TMP/interface-inheritance-import-$language.o" "$TMP/aster_std.o" \
+    "$ASTER_BIN" link-obj "$TMP/interface-inheritance-import-$language.o" "$TMP/aster_std.o" "$TMP/json.o" \
         -o "$TMP/interface-inheritance-import-$language"
     if "$RUNNER" "$TMP/interface-inheritance-import-$language"; then status=0; else status=$?; fi
     [ "$status" -eq 0 ] || {
@@ -766,7 +776,7 @@ for language in en zh; do
     "$ASTER_BIN" build-cn-obj --language "$language" --module-dir "$TMP/packages" \
         "$TMP/app/cross-package-interface-inheritance-$language.ast" \
         -o "$TMP/cross-package-interface-inheritance-$language.o"
-    "$ASTER_BIN" link-obj "$TMP/cross-package-interface-inheritance-$language.o" "$TMP/aster_std.o" \
+    "$ASTER_BIN" link-obj "$TMP/cross-package-interface-inheritance-$language.o" "$TMP/aster_std.o" "$TMP/json.o" \
         -o "$TMP/cross-package-interface-inheritance-$language"
     if "$RUNNER" "$TMP/cross-package-interface-inheritance-$language"; then status=0; else status=$?; fi
     [ "$status" -eq 0 ] || {
@@ -814,7 +824,7 @@ SRC
 echo '[array parameters] imported top-level and class methods preserve fixed array ABI'
 "$ASTER_BIN" build-cn-obj --module-dir "$TMP/packages" \
     "$TMP/app/array-import.ast" -o "$TMP/array-import.o"
-"$ASTER_BIN" link-obj "$TMP/array-import.o" "$TMP/aster_std.o" \
+"$ASTER_BIN" link-obj "$TMP/array-import.o" "$TMP/aster_std.o" "$TMP/json.o" \
     -o "$TMP/array-import"
 if "$RUNNER" "$TMP/array-import"; then status=0; else status=$?; fi
 [ "$status" -eq 0 ] || { echo "FAIL: imported array parameter result was $status, expected 0" >&2; exit 1; }

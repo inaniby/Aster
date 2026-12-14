@@ -30,11 +30,13 @@ case "$RUNNER" in
     *) if [ -f "$RUNNER" ]; then RUNNER="$(cd "$(dirname "$RUNNER")" && pwd)/$(basename "$RUNNER")"; fi ;;
 esac
 . tests/lib/tmpdir.sh
+. tests/lib/tools.sh
 CXX=${CXX:-c++}
 ASTER="$TMPD/static-aster"
 OUT="$TMPD/static-work"
 rm -rf "$OUT"; mkdir -p "$OUT"
 fail(){ echo "FAIL: $*" >&2; exit 1; }
+[ -n "$AST_LLVM_OBJDUMP" ] || fail "no llvm-objdump on this host (versioned spellings checked too)"
 ok(){ printf '  %-46s %s\n' "$1" 'ok'; }
 build_run(){
     name=$1; src=$2; want=$3
@@ -107,7 +109,7 @@ sect=$(readelf -sW "$OUT/probe.o" | awk '$4=="OBJECT" && $8 ~ /^__aster_static_/
 # a static array must not consume frame slots: the code computes its address
 # from the global base (ADRP/ADD) rather than from SP.
 "$ASTER" build-elf "$OUT/sarr.ast" -o "$OUT/probe.elf" >/dev/null 2>&1 || fail 'the image did not build'
-llvm-objdump -d --no-show-raw-insn "$OUT/probe.elf" 2>/dev/null | grep -q 'adrp' \
+"$AST_LLVM_OBJDUMP" -d --no-show-raw-insn "$OUT/probe.elf" 2>/dev/null | grep -q 'adrp' \
     || fail 'no ADRP in the image — the array is not addressed as a global'
 ok "$syms in .data/.bss, addressed through the global base"
 

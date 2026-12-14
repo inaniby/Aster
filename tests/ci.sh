@@ -52,25 +52,55 @@
 set -u
 cd "$(dirname "$0")/.."
 
-# v0.23.77-dev (audit): Termux on Android has no writable /tmp — SELinux denies
-# it — so every suite that wanted scratch space failed before it started. Point
-# TMPDIR at $HOME/tmp there (tests/lib/tmpdir.sh turns it into $TMPD) and leave
-# a Linux host alone: its /tmp is what the suites have always used.
-case "${TMPDIR:-}" in
-    "") ;;
-    *) : ;;
+# Scratch space. Termux on Android has no writable /tmp (SELinux denies it),
+# and a Linux host's /tmp may be a small tmpfs: the 2026-12-14 full run filled
+# a 512M /tmp with per-suite scratch and compiler temporaries, and 27 suites
+# died with "No space left on device" inside mutant builds. So when TMPDIR is
+# not set by the caller, point it at a directory under the artifact dir (the
+# workspace disk, cleaned below and per suite) instead of /tmp. An explicit
+# TMPDIR is respected as before.
+OUT=${CI_OUT:-ci-artifacts}
+case "$OUT" in
+    /*) : ;;
+    *) OUT="$PWD/$OUT" ;;
 esac
+mkdir -p "$OUT"
 if [ -z "${TMPDIR:-}" ]; then
     if [ -n "${PREFIX:-}" ] && [ -d "${PREFIX:-}/bin" ] && [ -d /data/data/com.termux ]; then
         mkdir -p "$HOME/tmp" 2>/dev/null && TMPDIR="$HOME/tmp"
     elif [ -d /data/data/com.termux ] && [ -n "${HOME:-}" ]; then
         mkdir -p "$HOME/tmp" 2>/dev/null && TMPDIR="$HOME/tmp"
+    else
+        TMPDIR="$OUT/tmp"
     fi
 fi
-if [ -n "${TMPDIR:-}" ]; then
-    mkdir -p "$TMPDIR" 2>/dev/null || true
-    export TMPDIR
-fi
+mkdir -p "$TMPDIR" 2>/dev/null || true
+export TMPDIR
+# Drop scratch left by a previous (possibly killed) run of this gate; the
+# per-suite subdirectories are removed after each suite below, so a full run
+# holds one suite's scratch at a time, not 196 suites' worth.
+case "$TMPDIR" in
+    "$OUT"/tmp) rm -rf "$OUT/tmp" && mkdir -p "$OUT/tmp" ;;
+esac
+
+# Version-suffixed LLVM tools: some hosts ship only llvm-objdump-18 (no
+# unversioned symlink), and suites naming llvm-objdump then fail with a
+# misleading assertion ("no ADRP", empty frame) instead of running. Shim the
+# versioned binaries into the artifact dir and put it first on PATH.
+SHIM_DIR="$OUT/bin"
+mkdir -p "$SHIM_DIR"
+for tool in llvm-objdump llvm-dwarfdump llvm-readelf llvm-objcopy; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        for cand in "$tool"-18 "$tool"-17 "$tool"-19 "$tool"-20 "$tool"-21 "$tool"-22 "$tool"-23; do
+            if command -v "$cand" >/dev/null 2>&1; then
+                ln -sf "$(command -v "$cand")" "$SHIM_DIR/$tool"
+                break
+            fi
+        done
+    fi
+done
+PATH="$SHIM_DIR:$PATH"
+export PATH
 
 REAL_CXX=${REAL_CXX:-${CXX:-g++}}
 case "$REAL_CXX" in */cxx-cache.sh) REAL_CXX=g++ ;; esac
@@ -82,13 +112,6 @@ else
     HOSTCC=cc
 fi
 RUNNER=${RUNNER:-tests/run-aarch64.sh}
-
-OUT=${CI_OUT:-ci-artifacts}
-case "$OUT" in
-    /*) : ;;
-    *) OUT="$PWD/$OUT" ;;
-esac
-mkdir -p "$OUT"
 
 SUITE_DIR=${CI_SUITE_DIR:-tests}
 case "$SUITE_DIR" in
@@ -154,6 +177,7 @@ printf 'CXX       : %s\n' "$REAL_CXX"
 printf 'HOSTCC    : %s\n' "$HOSTCC"
 printf 'RUNNER    : %s\n' "$RUNNER"
 printf 'OUT       : %s\n' "$OUT"
+printf 'TMPDIR    : %s\n' "$TMPDIR"
 printf 'JOBS      : %s\n' "$JOBS"
 
 missing_required=""
@@ -475,6 +499,13 @@ run_suite_serial() {
     HOSTCC="$HOSTCC" RUNNER="$RUNNER" CXX="$CXX" ASTER_BIN="$ASTER_BIN" \
         ASTER_SOURCE_HASH="$ASTER_SOURCE_HASH" TMPDIR="$scratch" sh "$path" >"$log" 2>&1
     printf '%s\n' "$?" >"$OUT/$s.rc"
+    # Scratch is per-suite and disposable (the log is the record); removing it
+    # here is what keeps a full run's scratch at one suite, not the sum.
+    if [ "$KEEP_ARTIFACTS" != "1" ]; then
+        case "$scratch" in
+            "$TMPDIR"/suite-*) rm -rf "$scratch" ;;
+        esac
+    fi
     return 0
 }
 

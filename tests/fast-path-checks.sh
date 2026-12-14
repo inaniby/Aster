@@ -6,7 +6,7 @@
 #   [1] compile aster with the same strict flags used for release (-Werror)
 #   [2] source guards for the fingerprint + sidecar plumbing
 #   [3] `aster build` on a small bilingual APK project: a cold build writes
-#       build/.cache/last-apk.json (version 1) and the warm rebuild takes
+#       build/.cache/last-apk.json (version 2) and the warm rebuild takes
 #       the fast path — same APK bytes, same summary line, no link/sign
 #       work — in both the parallel and the --jobs 1 (serial) TU loops
 #   [4] every fingerprint input change defeats the fast path, and the
@@ -115,7 +115,7 @@ expect_miss "$TMPD/cold.log"
 grep -q '(2 compiled, 0 reused)' "$TMPD/cold.log" || fail "cold build did not compile both sources"
 [ -f "$APK" ] || fail "cold build wrote no APK"
 [ -f "$SIDECAR" ] || fail "cold build wrote no last-apk.json sidecar"
-grep -q '"version": 1' "$SIDECAR" || fail "sidecar is not version 1"
+grep -q '"version": 2' "$SIDECAR" || fail "sidecar is not version 2"
 grep -q "\"apk_sha256\": \"$(apk_sha "$APK")\"" "$SIDECAR" ||
     fail "sidecar apk_sha256 does not match the cold APK"
 SHA_COLD=$(apk_sha "$APK")
@@ -239,12 +239,12 @@ json.dump(d, open(sys.argv[1], "w"))
 PY
 build_proj "$TMPD/ver99.log"
 expect_miss "$TMPD/ver99.log"
-grep -q '"version": 1' "$SIDECAR" || fail "unknown-version sidecar was not rewritten as version 1"
+grep -q '"version": 2' "$SIDECAR" || fail "unknown-version sidecar was not rewritten as version 2"
 [ "$(apk_sha "$APK")" = "$SHA_SRC" ] || fail "unknown-version fallback changed the APK"
 printf 'this is not json {{{' > "$SIDECAR"
 build_proj "$TMPD/garbage.log"
 expect_miss "$TMPD/garbage.log"
-grep -q '"version": 1' "$SIDECAR" || fail "garbage sidecar was not rewritten as version 1"
+grep -q '"version": 2' "$SIDECAR" || fail "garbage sidecar was not rewritten as version 2"
 [ "$(apk_sha "$APK")" = "$SHA_SRC" ] || fail "garbage-sidecar fallback changed the APK"
 rm -f "$APK"
 build_proj "$TMPD/noapk.log"

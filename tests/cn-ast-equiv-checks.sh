@@ -9,7 +9,7 @@ TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT HUP INT TERM
 
 cxx=${CXX:-c++}
-"$cxx" -std=c++17 -Wall -Wextra -Wpedantic -Werror \
+"$cxx" -std=c++17 -Wall -Wextra -Wpedantic -Werror -I"$ROOT/src" \
     "$ROOT/src/cn_parse_main.cpp" "$ROOT/src/parser/cn_parser.cpp" "$ROOT/src/lexer/cn_lexer.cpp" \
     -o "$TMP/aster-cn-parse"
 
