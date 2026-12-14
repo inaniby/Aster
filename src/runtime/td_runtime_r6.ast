@@ -2336,7 +2336,22 @@ let g_td_completion_table: TdCompletion = TdCompletion {
     td_task_resume,
     td_task_dispatch_permission_result_impl
 };
+// Weak gc edges: address-taking does not root a weak symbol,
+// only a direct call does. The keepalive's never-taken direct
+// calls are the strong edges that keep every impl whenever a
+// creation surface (which calls rearm) is itself kept.
+let g_td_completion_never: i32 = 0;
+fn td_rt6_completion_keepalive() : void {
+    if (g_td_completion_never != 0) {
+        td_bridge_complete_impl(ptr(0), 0, ptr(0));
+        td_bridge_fail_handle_impl(ptr(0));
+        td_task_drain_ui_resumes_impl();
+        td_task_resume(ptr(0));
+        td_task_dispatch_permission_result_impl(0, 0, 0);
+    }
+}
 fn td_rt6_rearm_completion() : void {
+    td_rt6_completion_keepalive();
     store_i64(ptr(&g_td_completion_table),
               i64(td_bridge_complete_impl));
     store_i64(td_rt6_at(ptr(&g_td_completion_table), 8),

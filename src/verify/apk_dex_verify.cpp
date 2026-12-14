@@ -3906,7 +3906,13 @@ void verifyHal(Checker& ck, const Bytes& b, const std::string& name,
                 }
                 if (r.target == impl->value) match = true;
             }
-            if (match)
+            if (r.target == 0 && slot >= 2)
+                // Pruned work slot (slim 2026-12-14): null is
+                // the shipped shape when no wrapper caller is
+                // in the package; probe/init (slots 0/1) must
+                // still resolve.
+                ck.pass(line, "null (pruned work slot)");
+            else if (match)
                 ck.pass(line, "-> " + describeVa(r.target) + " via " +
                                   r.via);
             else

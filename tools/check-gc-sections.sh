@@ -114,6 +114,7 @@ OLD_NO_ROUND5=0
 OLD_NO_SHENTSIZE=0
 OLD_NO_JOINT=0
 OLD_NO_SLIM=0
+OLD_NO_SLIM4=0
 if [ -n "${ASTER_OLD:-}" ]; then
     if ! "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--no-gc-sections"; then
         OLD_NO_NATIVE_GC=1
@@ -144,6 +145,12 @@ if [ -n "${ASTER_OLD:-}" ]; then
     fi
     if ! "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--debug-log"; then
         OLD_NO_SLIM=1
+    fi
+    # Slim round 4 (2026-12-14): register groups / JS / HAL ops /
+    # peer fill blob / bridge-task completion slots. The
+    # fail-closed assertion string is the capability probe.
+    if ! grep -aq "task creation surface" "$ASTER_OLD"; then
+        OLD_NO_SLIM4=1
     fi
 fi
 
@@ -969,7 +976,9 @@ pass "weak gc: address-taken pruned+null-patched, control rooted, call keeps"
     examples/t-greeting/main.t -o "$WORK/greeting-rtgc.apk" \
     > "$WORK/greeting-rtgc.out" 2>&1 \
     || { cat "$WORK/greeting-rtgc.out"; fail "greeting rtgc build"; }
-grep -q "weak-pruned 17 optional carrier handler" \
+# 17 handlers + slim4 slots (6 register groups, JS, 6 HAL ops,
+# 5 completion impls) = 35.
+grep -q "weak-pruned 35 optional carrier handler" \
     "$WORK/greeting-rtgc.out" \
     || { grep weak "$WORK/greeting-rtgc.out"; fail "carrier weak line missing"; }
 for h in td_on_debug_log td_on_page_finished td_on_tts_init \
@@ -1613,6 +1622,43 @@ assert b"p4 nativeOnStart" in b
 print("old log strings ok")
 PYEOF
     pass "old binary: no --debug-log, log strings shipped"
+fi
+
+# --- 14. slim round 4: weak-slot surfaces ---------------------------
+# Register groups (WebView/TTS/...), JS registration, HAL ops and
+# bridge/task completion sit behind weak table slots; a probe
+# package with none of those surfaces ships none of their
+# registration strings, and peer fill tables are packed
+# "name|sig" blobs. Old-fail: a pre-slim4 binary ships the
+# strings and no blob. Retention differential (creation surface
+# keeps completion impls) is covered by the p7 await fixtures
+# plus the build-time kept-creation => kept-impl assertion.
+python3 - "$WORK/probe-activity.apk" <<'PYEOF'
+import sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+b = z.read([n for n in z.namelist() if n.endswith(".so")][0])
+for marker in (b"nativeOnPageFinished", b"nativeOnTtsInit",
+               b"ALooper_addFd"):
+    assert marker not in b, marker
+print("slim4 slots ok")
+PYEOF
+pass "slim4: register-group/HAL/task strings pruned (peer fill blob: template verify dex-gc-roots)"
+if [ "$OLD_NO_SLIM4" -eq 1 ]; then
+    "$ASTER_OLD" build-t-apk --carrier activity \
+        --package com.example.gc_probe --label probe --so-name probe \
+        "$WORK/probe.t" -o "$WORK/probe-old-slim4.apk" \
+        > "$WORK/probe-old-slim4.out" 2>&1 \
+        || { cat "$WORK/probe-old-slim4.out"; fail "old probe slim4 build"; }
+    python3 - "$WORK/probe-old-slim4.apk" <<'PYEOF'
+import sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+b = z.read([n for n in z.namelist() if n.endswith(".so")][0])
+for marker in (b"nativeOnPageFinished", b"nativeOnTtsInit",
+               b"ALooper_addFd"):
+    assert marker in b, marker
+print("old slim4 strings ok")
+PYEOF
+    pass "old binary: register-group/HAL/task strings shipped"
 fi
 
 echo "ALL PASS: check-gc-sections"
