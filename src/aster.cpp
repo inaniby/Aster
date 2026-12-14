@@ -10940,6 +10940,10 @@ struct P7LeafGlue {
     // self-test, returned -15, and polluted the score even though
     // every actual value was correct.
     bool throwsUnconditionally = false;
+    // R4 intrinsic: body is exactly the main-looper thread
+    // identity test; glue answers from the recorded UI thread
+    // id natively and the DEX leaf is not rooted.
+    bool intrinsicUiThread = false;
 };
 struct P7Peer {
     std::string tName, binaryName, superBinary, newSymbol;
@@ -10952,6 +10956,12 @@ struct P7Peer {
     bool isHolder = false;  // proxy owner: static holder peer
     bool isAbstract = false;  // abstract peer: no instantiation
 };
+// R3 static holder: proxy holder with no forwarding methods has
+// no native method to bind, so it ships without the peer
+// lifecycle surface (handle/release/nativeRegister/table/export).
+static bool p7StaticHolder(const P7Peer& peer) {
+    return peer.isHolder && peer.methods.empty();
+}
 
 static std::string p7AnnText(const aster::TAnnotation& ann) {
     if (ann.args.empty() || !ann.args[0].value) return "";
@@ -13346,6 +13356,26 @@ static std::vector<P7Peer> p7DerivePeers(
             glue.throwsUnconditionally =
                 leaf.stmts.size() == 1 && leaf.stmts[0] &&
                 leaf.stmts[0]->kind == aster::TJStmtKind::Throw;
+            {
+                // R4: exact-match intrinsic. Owner/member/
+                // signature plus the whitespace-normalized body
+                // must all match; anything else keeps the
+                // generic JNI leaf path (fail-closed).
+                std::string norm;
+                for (char c : leaf.raw)
+                    if (c != ' ' && c != '\t' && c != '\n' &&
+                        c != '\r')
+                        norm.push_back(c);
+                glue.intrinsicUiThread =
+                    leaf.owner == "流程处理" &&
+                    leaf.member == "是否处于主线程" &&
+                    leaf.kind == "method" && leaf.isStatic &&
+                    leaf.params.empty() &&
+                    leaf.returnDesc == "Z" &&
+                    norm == "returnThread.currentThread()=="
+                            "android.os.Looper.getMainLooper()"
+                            ".getThread();";
+            }
             peer.leafGlues.push_back(glue);
         }
         // P7d injected @code member methods/constructors/clinit:
@@ -15147,6 +15177,7 @@ static std::string p7PeerBootstrap(
     // td_alloc is always referenced by p7_note_exc's message
     // capture (P7g), not only by string duplication.
     out += "extern fn td_alloc(size: i64) : ptr;\n";
+    out += "extern fn td_task_is_ui_thread() : i32;\n";
     // P7e lowering-defined primitives the bootstrap references:
     // pending-exception slot + by-name event registry.
     out += "extern fn __aster_cn_t_exc_set(obj: ptr) : void;\n"
@@ -15750,10 +15781,12 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
     for (size_t pi = 0; pi < peers.size(); ++pi) {
         const P7Peer& peer = peers[pi];
         std::string idx = std::to_string(pi);
+        const bool staticHolder = p7StaticHolder(peer);
         size_t tableEntries = peer.methods.size() + 1;  // +nativeRelease
         out += "let g_p7_class_" + idx + ": ptr = 0;\n";
-        out += "let g_p7_table_" + idx + ": u8[" +
-               std::to_string(tableEntries * 24) + "] = 0;\n";
+        if (!staticHolder)
+            out += "let g_p7_table_" + idx + ": u8[" +
+                   std::to_string(tableEntries * 24) + "] = 0;\n";
         // Registration and creation log every failure step with
         // the pending exception's class name (p7_note_exc before
         // any p4_check clears it).
@@ -15777,23 +15810,27 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                "    if (gcls == z || p7_exc_pending(env) != 0) {\n"
                "        p7_note_exc(env);\n"
                "        return 0;\n"
-               "    }\n"
-               "    let t: ptr = g_p7_table_" + idx + ";\n";
-        out += "    let tn: i32 = 0;\n"
-               "    tn = p7_native_set(t, tn, \"nativeRelease\", "
-               "\"(J)V\", ptr(p7_native_release));\n";
+               "    }\n" +
+               (staticHolder ? std::string("")
+                             : "    let t: ptr = g_p7_table_" + idx +
+                                   ";\n");
+        if (!staticHolder)
+            out += "    let tn: i32 = 0;\n"
+                   "    tn = p7_native_set(t, tn, \"nativeRelease\", "
+                   "\"(J)V\", ptr(p7_native_release));\n";
         for (size_t mi = 0; mi < peer.methods.size(); ++mi) {
             const P7PeerMethod& pm = peer.methods[mi];
             out += "    tn = p7_native_set(t, tn, \"" +
                    p4EscapeAstString(pm.dexName) + "\", \"" +
                    pm.descriptor + "\", ptr(" + pm.glueFn + "));\n";
         }
-        out += "    if (p7_register(env, gcls, t, tn) == 0) {\n"
-               "        p4_show_log(\"p7 peer " + peer.tName +
-               " RegisterNatives FAILED\");\n"
-               "        return 0;\n"
-               "    }\n"
-               "    g_p7_class_" + idx + " = gcls;\n"
+        if (!staticHolder)
+            out += "    if (p7_register(env, gcls, t, tn) == 0) {\n"
+                   "        p4_show_log(\"p7 peer " + peer.tName +
+                   " RegisterNatives FAILED\");\n"
+                   "        return 0;\n"
+                   "    }\n";
+        out += "    g_p7_class_" + idx + " = gcls;\n"
                "    p4_show_log(\"p7 peer " + peer.tName +
                " registered " + peer.binaryName + "\");\n"
                "    return 1;\n"
@@ -15849,12 +15886,14 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                "        p7_note_exc(env);\n"
                "        return p7_create_fail(" + failName +
                ", \"slot\");\n"
-               "    }\n"
-               "    if (p7_set_handle(env, peer, handle) == 0) {\n"
-               "        p7_release_handle(env, handle);\n"
-               "        return p7_create_fail(" + failName +
-               ", \"set-handle\");\n"
-               "    }\n"
+               "    }\n" +
+               (staticHolder
+                    ? std::string("")
+                    : "    if (p7_set_handle(env, peer, handle) == 0) {\n"
+                      "        p7_release_handle(env, handle);\n"
+                      "        return p7_create_fail(" + failName +
+                      ", \"set-handle\");\n"
+                      "    }\n") +
                "    p7_seed_context_field(env, peer, cls);\n"
                "    return peer;\n"
                "}\n";
@@ -15864,12 +15903,14 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
         // its own table. Kept/exported only for peers the DEX
         // closure keeps (driver gcKeep + export list); pruned
         // peers take this glue, register and create with them.
-        out += "fn " +
-               aster::dex::jniExportNameForBinary(peer.binaryName,
-                                                  "nativeRegister") +
-               "(env: ptr, clazz: ptr) : void {\n"
-               "    let ok: i32 = p7_register_" + idx + "(env);\n"
-               "}\n";
+        if (!staticHolder)
+            out += "fn " +
+                   aster::dex::jniExportNameForBinary(
+                       peer.binaryName, "nativeRegister") +
+                   "(env: ptr, clazz: ptr) : void {\n"
+                   "    let ok: i32 = p7_register_" + idx +
+                   "(env);\n"
+                   "}\n";
     }
 
     // P7b leaf glue: native .t method -> JNI call into the degraded
@@ -15919,6 +15960,11 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                        p7AstTypeOfDesc(glue.paramDescs[i]);
             }
             out += ") : " + astRet + " {\n";
+            if (glue.intrinsicUiThread) {
+                out += "    return td_task_is_ui_thread() != 0;\n"
+                       "}\n";
+                continue;
+            }
             out += "    let env: ptr = p7_env_current();\n"
                    "    let z: ptr = 0;\n"
                    "    if (env == z) { p4_show_log(\"p7 leaf " +
@@ -16996,6 +17042,7 @@ static int runBuildTApk(int argc,char**argv){
     for(const auto& peer:peers){
         aster::dex::PeerSpec peerSpec=peer.spec;
         peerSpec.nativeLibName=soName;  // lazy registration hook
+        peerSpec.staticHolder=p7StaticHolder(peer);
         dexClasses.push_back(aster::dex::buildPeerClass(peerSpec));
         for(const auto& extra:peer.extraClasses)
             dexClasses.push_back(extra);
@@ -17289,7 +17336,8 @@ static int runBuildTApk(int argc,char**argv){
             std::set<std::pair<std::string, std::string>> members;
             for (const auto& m : it->second->methods)
                 members.insert({m.name, m.descriptor});
-            if (!members.count({"nativeRelease", "(J)V"}))
+            if (!p7StaticHolder(peer) &&
+                !members.count({"nativeRelease", "(J)V"}))
                 throw Error("build-t-apk: peer class " +
                             peer.binaryName +
                             " lacks nativeRelease(J)V "
@@ -18590,7 +18638,8 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                             "to package");
             std::vector<std::string> gcKeep=gcKeepBase;
             for(size_t i:keptPeers)
-                gcKeep.push_back(peerRegisterSymbol(i));
+                if(!p7StaticHolder(peers[i]))
+                    gcKeep.push_back(peerRegisterSymbol(i));
             for(const std::string& glue:keptGlue)
                 gcKeep.push_back(glue);
             exportNames={"ANativeActivity_onCreate"};
@@ -18598,7 +18647,8 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             for(const char* m:kJniMethods)
                 exportNames.push_back(jniPrefix+m);
             for(size_t i:keptPeers)
-                exportNames.push_back(peerRegisterSymbol(i));
+                if(!p7StaticHolder(peers[i]))
+                    exportNames.push_back(peerRegisterSymbol(i));
             linkSharedObjects(linkObjs,tempSo,"lib"+soName+".so",
                               useRuntime
                                   ? std::vector<std::string>{
@@ -18774,6 +18824,34 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 joint.rootReasons=rootReasons;
                 joint.entryClasses=dexStaticRoots;
                 joint.generatedClasses=generatedClasses;
+                // Reflection names from resource XML and manifest
+                // fragments (android:onClick resolves a method by
+                // name at runtime): token-scan both, UTF-8 bytes
+                // are token characters so Chinese names survive.
+                {
+                    auto scanTokens=[&](const std::string& text){
+                        std::string token;
+                        auto flush=[&]{
+                            if(token.size()>=2)
+                                joint.reflectionNames.insert(token);
+                            token.clear();
+                        };
+                        for(unsigned char c:text){
+                            bool part=(c>='a'&&c<='z')||
+                                (c>='A'&&c<='Z')||
+                                (c>='0'&&c<='9')||c=='_'||c=='$'||
+                                c>=0x80;
+                            if(part)token.push_back(char(c));
+                            else flush();
+                        }
+                        flush();
+                    };
+                    for(const auto& res:apkResources)
+                        scanTokens(std::string(res.bytes.begin(),
+                                               res.bytes.end()));
+                    for(const auto& fragment:decl.fragments)
+                        scanTokens(fragment.content);
+                }
                 // Native name roots: strings the shipped .so
                 // holds (JNI lookup by name), minus peer method
                 // names -- those are rooted explicitly below by
@@ -18800,7 +18878,8 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 for(size_t i=0;i<peers.size();++i){
                     const std::string idx=std::to_string(i);
                     for(const auto& glue:peers[i].leafGlues)
-                        if(gcReport.keptNames.count(glue.glueFn))
+                        if(!glue.intrinsicUiThread&&
+                           gcReport.keptNames.count(glue.glueFn))
                             joint.methodRoots.insert(
                                 {peers[i].binaryName,glue.dexName,
                                  glue.descriptor});
@@ -19142,7 +19221,8 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             // would ship a package that fails only when called.
             for(size_t i=0;i<peers.size();++i){
                 for(const auto& glue:peers[i].leafGlues)
-                    if(gcReport.keptNames.count(glue.glueFn)&&
+                    if(!glue.intrinsicUiThread&&
+                       gcReport.keptNames.count(glue.glueFn)&&
                        !jointResult.keptMethods.count(
                            {peers[i].binaryName,glue.dexName,
                             glue.descriptor}))
@@ -19408,6 +19488,30 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     extras.dexFiles=dexBytes;
     extras.manifestOverride=manifestBytes;
     extras.resources=apkResources;
+    // R6 resource closure for the built-in icon: the template
+    // manifests declare no android:icon, so the 9,512 B PNG was
+    // packaged unreferenced. Omit it only when nothing can
+    // reference it -- no declared icon, no @drawable or
+    // android:icon text in any manifest fragment, no drawable
+    // resource of our own. Anything else keeps the icon
+    // (fail-closed; launcher falls back to the system default
+    // exactly as a manifest without an icon already does).
+    {
+        bool iconReferenced=!decl.icon.empty();
+        for(const auto& fragment:decl.fragments)
+            if(fragment.content.find("@drawable")!=
+                   std::string::npos||
+               fragment.content.find("android:icon")!=
+                   std::string::npos)
+                iconReferenced=true;
+        for(const auto& res:apkResources)
+            if(res.type=="drawable")iconReferenced=true;
+        extras.omitIcon=!iconReferenced;
+        if(extras.omitIcon)
+            std::cerr<<"aster build-t-apk: built-in launcher icon "
+                     <<"pruned (nothing references drawable/"
+                     <<"ic_launcher)\n";
+    }
     SigningKey key=debugKeyFor(projectKeyDir(""),2048);
     int rc=buildApk(output,packageName,soName,"arm64-v8a",soBytes,minSdk,targetSdk,
                     label,versionCode,versionName,{},key,true,false,debuggable,

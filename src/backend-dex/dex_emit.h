@@ -147,6 +147,11 @@ struct DexJointOptions {
     std::map<std::string, std::string> rootReasons;
     std::vector<std::string> entryClasses;
     std::set<std::string> nameRoots;
+    // Member names resource XML / manifest fragments name
+    // (android:onClick and kin resolve by reflection with no DEX
+    // or native edge): these root generated members by name,
+    // unlike the broad .so string pool in nameRoots.
+    std::set<std::string> reflectionNames;
     std::set<std::string> generatedClasses;
     // (binary, name, descriptor) members native code reaches by
     // name with no DEX edge (leaf glue, forwarding glue, create,

@@ -159,7 +159,7 @@ DexClass buildPeerClass(const PeerSpec& spec) {
     }
 
     std::set<std::string> fieldNames;
-    {
+    if (!spec.staticHolder) {
         DexField handle;
         handle.name = "mNativeHandle";
         handle.type = "J";
@@ -208,6 +208,7 @@ DexClass buildPeerClass(const PeerSpec& spec) {
         addMethod(method("<init>", "()V", kPublic | kConstructor, 1,
                          1, 1, std::move(b)));
     }
+    if (!spec.staticHolder) {
     // Shared release path for release()/finalize(): idempotent,
     // a zero handle skips nativeRelease; the field is zeroed
     // either way so a stale peer reads handle 0. Register map
@@ -245,8 +246,9 @@ DexClass buildPeerClass(const PeerSpec& spec) {
         m.accessFlags = kPrivate | kStatic | kNative;
         addMethod(std::move(m));
     }
+    }
     const bool lazyRegister = !spec.nativeLibName.empty();
-    if (lazyRegister) {
+    if (lazyRegister && !spec.staticHolder) {
         // private static native nativeRegister()V, bound by the
         // Java_<binary>_nativeRegister export (JNI name lookup),
         // not by the RegisterNatives table it installs.
@@ -268,8 +270,9 @@ DexClass buildPeerClass(const PeerSpec& spec) {
         b.constStringJumbo(0, spec.nativeLibName);
         b.invoke(kInvokeStatic, "Ljava/lang/System;", "loadLibrary",
                  "(Ljava/lang/String;)V", {0});
-        b.invoke(kInvokeStatic, selfDesc, "nativeRegister", "()V",
-                 {});
+        if (!spec.staticHolder)
+            b.invoke(kInvokeStatic, selfDesc, "nativeRegister", "()V",
+                     {});
         return b;
     };
     bool hasCodedClinit = false;

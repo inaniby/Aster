@@ -1499,6 +1499,11 @@ DexJointResult pruneDexJoint(std::vector<DexClass> classes,
                          "a missing native-reached field");
         keepField(it->second.first, it->second.second);
     }
+    auto asciiName = [](const std::string& name) {
+        for (unsigned char c : name)
+            if (c >= 0x80) return false;
+        return true;
+    };
     auto classLocalMethodKeep = [&](size_t i, const DexMethod& m) {
         const bool gen = isGenerated(i);
         const bool isEntry = entry.count(classes[i].binaryName) != 0;
@@ -1520,8 +1525,19 @@ DexJointResult pruneDexJoint(std::vector<DexClass> classes,
         }
         if (!gen && (m.accessFlags & (kNative | kAbstract))) return true;
         if (classes[i].accessFlags & kAnnotation) return true;
+        // Framework dispatch surface of a generated peer is its
+        // ASCII-named overrides (onCreate/onDraw/onReceive...):
+        // the framework cannot dispatch to a Chinese .t API name
+        // it does not know, and every real caller of those --
+        // kept DEX code, kept native glue, resource reflection
+        // names -- is an explicit edge in this pass. Keeping all
+        // public methods of a framework-subtype peer kept the
+        // whole 窗口 API surface (41 methods) for a demo that
+        // registers two peers. Non-generated classes keep the
+        // conservative all-public rule.
         if ((m.accessFlags & (kPublic | kProtected)) &&
-            !(m.accessFlags & kPrivate) && (isEntry || externalSuper[i]))
+            !(m.accessFlags & kPrivate) && (isEntry || externalSuper[i]) &&
+            (!gen || asciiName(m.name)))
             return true;
         if (serializable[i] &&
             (m.name == "readObject" || m.name == "writeObject" ||
@@ -1536,6 +1552,7 @@ DexJointResult pruneDexJoint(std::vector<DexClass> classes,
             (m.name == "values" || m.name == "valueOf"))
             return true;
         if (keptStrings.count(m.name)) return true;
+        if (options.reflectionNames.count(m.name)) return true;
         if (!gen && options.nameRoots.count(m.name)) return true;
         return false;
     };
@@ -1555,6 +1572,7 @@ DexJointResult pruneDexJoint(std::vector<DexClass> classes,
         if ((classes[i].accessFlags & kEnum) && (f.accessFlags & kEnum))
             return true;
         if (keptStrings.count(f.name)) return true;
+        if (options.reflectionNames.count(f.name)) return true;
         if (!isGenerated(i) && options.nameRoots.count(f.name))
             return true;
         return false;
@@ -1706,7 +1724,9 @@ DexJointResult pruneDexJoint(std::vector<DexClass> classes,
             // framework/reflection; a private field's value only
             // flows through kept code, which is a strong edge of
             // its own.
-            if (f.accessFlags & (kPublic | kProtected))
+            if ((f.accessFlags & (kPublic | kProtected)) &&
+                (!isGenerated(w.cls) ||
+                 entry.count(cls.binaryName) || asciiName(f.name)))
                 keepTypeStrong(f.type, why);
             else
                 keepTypeWeak(f.type, why);

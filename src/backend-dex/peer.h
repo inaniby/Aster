@@ -64,6 +64,15 @@ struct PeerSpec {
     // side exports Java_<binary>_nativeRegister for kept peers.
     // Empty = no hook (historical shape; eager registration only).
     std::string nativeLibName;
+    // Static holder (R3, 2026-12-14): a proxy-owner holder class
+    // whose only members are static leaf bodies and fields, with
+    // no native method to bind. It carries no mNativeHandle, no
+    // release/finalize/nativeRelease/nativeRegister, and its
+    // <clinit> only loadLibrarys: the leaf glue resolves the
+    // class by FindClass and calls the static bodies by name.
+    // The driver sets this only when the peer has no forwarding
+    // methods at all; anything else keeps the full lifecycle.
+    bool staticHolder = false;
 };
 
 // Build one peer DexClass: <init> (super chain), release(),

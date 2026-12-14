@@ -3202,7 +3202,8 @@ int buildApk(const std::string& out, const std::string& pkg, const std::string& 
     // A project-supplied icon replaces the built-in one byte for byte: the
     // resource name, the table entry, the manifest reference and the ZIP
     // path are all unchanged, so only the pixels differ.
-    std::vector<uint8_t> icon = iconBytes.empty() ? PNG::build(192, 192) : iconBytes;
+    std::vector<uint8_t> icon = extras.omitIcon ? std::vector<uint8_t>{}
+        : iconBytes.empty() ? PNG::build(192, 192) : iconBytes;
     std::vector<uint8_t> arsc = ARSC::build(pkg, table);
     // v0.23.82-dev: expand the capability ticks into the manifest
     // declarations, then self-check them (SYSTEM-CAPABILITIES-DESIGN.md §4
@@ -3290,7 +3291,7 @@ int buildApk(const std::string& out, const std::string& pkg, const std::string& 
         ZIP::Entry e; e.name=name; e.data=data; e.crc=crc; e.offset=off; e.extra=extra; entries.push_back(e);
     };
     append("AndroidManifest.xml", manifest, 4);
-    append(iconPath, icon, 0);
+    if (!extras.omitIcon) append(iconPath, icon, 0);
     append("resources.arsc", arsc, 4);
     for (const auto& r : extras.resources)
         if (!r.path.empty()) append(r.path, r.bytes, 4);
@@ -3308,7 +3309,8 @@ int buildApk(const std::string& out, const std::string& pkg, const std::string& 
     phaseLog("assembled "+std::to_string(entries.size())+" ZIP entries");
     std::string mf = "Manifest-Version: 1.0\r\nCreated-By: Aster " + std::string(kVersion) + "\r\n\r\n";
     auto addMF=[&](const std::string& n, const std::vector<uint8_t>& d){ SHA256 s; s.upd(d.data(), d.size()); std::vector<uint8_t> h=s.fin(); mf += "Name: "+n+"\r\nSHA-256-Digest: "+b64(h)+"\r\n\r\n"; };
-    addMF("AndroidManifest.xml", manifest); addMF(iconPath, icon);
+    addMF("AndroidManifest.xml", manifest);
+    if (!extras.omitIcon) addMF(iconPath, icon);
     addMF("resources.arsc", arsc); addMF(soname, soPacked);
     for (const auto& r : extras.resources)
         if (!r.path.empty()) addMF(r.path, r.bytes);

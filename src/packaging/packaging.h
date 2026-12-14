@@ -170,6 +170,14 @@ struct ApkExtras {
         std::vector<std::pair<uint32_t, uint32_t>> styleItems;
     };
     std::vector<Resource> resources;
+    // R6 resource closure (2026-12-14): the caller proved nothing
+    // references the built-in launcher icon (no android:icon, no
+    // @drawable reference): omit the PNG ZIP entry and its v1
+    // manifest line. The arsc drawable entry stays as the type-1
+    // placeholder so string/extras resource ids do not renumber;
+    // an unreferenced table entry naming a missing file is never
+    // opened. Default false keeps every historical package.
+    bool omitIcon = false;
 };
 
 // Assemble + sign a whole APK from one shared object (bytes in, APK out).

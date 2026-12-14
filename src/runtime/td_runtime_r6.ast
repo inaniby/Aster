@@ -317,6 +317,18 @@ fn td_rt6_current_home_locked() : i32 {
 
 // Record-UI-thread contract for R5 carriers (C static
 // td_task_record_ui_thread, called from input/activity init).
+// R4 intrinsic backing: 1 iff the calling thread is the
+// recorded UI thread (recorded by carrier init on the main
+// thread before user code runs). Unrecorded answers 0; the
+// carrier always records first, so this never guesses.
+fn td_task_is_ui_thread() : i32 {
+    if (g_td_rt_ui_thread_set == 0) { return 0; }
+    if (pthread_equal(pthread_self(), g_td_rt_ui_thread) != 0) {
+        return 1;
+    }
+    return 0;
+}
+
 fn td_task_record_ui_thread() : void {
     pthread_mutex_lock(td_rt6_sched_lock());
     if (g_td_rt_ui_thread_set == 0) {
