@@ -304,7 +304,30 @@ fn td_rt_fn_td_on_task_event() : ptr { return td_on_task_event; }
 
 // ------------------------------------------------------------------
 // Task-event forwarder (C 3563-3582).
+// Slim R5 (2026-12-14): the task-event forwarder behind a weak
+// slot, same shape as the touch slot (r5). Its callers are the
+// TTS listener classes (their register groups re-arm) and it
+// resumes a registry task (td_task_registry_register re-arms);
+// with neither surface the slot patches to null and the wrapper
+// is a no-op. Permission/uiResume entry semantics are untouched
+// (separate handlers). build-t-apk asserts creation-kept
+// implies impl-kept (fail-closed).
+let g_td_task_event_slot: ptr = td_on_task_event_impl;
+let g_td_task_event_never: i32 = 0;
+fn td_rt8_rearm_task_event() : void {
+    if (g_td_task_event_never != 0) {
+        td_on_task_event_impl(ptr(0), ptr(0), 0, 0, 0);
+    }
+    g_td_task_event_slot = td_on_task_event_impl;
+}
 fn td_on_task_event(env: ptr, clazz: ptr, handle: i64, event_no: i32,
+                    arg: i64) : void {
+    let slot: ptr = g_td_task_event_slot;
+    if (slot == ptr(0)) { return; }
+    let f: fn(ptr, ptr, i64, i32, i64) : void = slot;
+    f(env, clazz, handle, event_no, arg);
+}
+fn td_on_task_event_impl(env: ptr, clazz: ptr, handle: i64, event_no: i32,
                     arg: i64) : void {
     if (env == ptr(0)) { return; }
     if (event_no != TD_EVENT_PERMISSION_RESULT &&

@@ -757,6 +757,7 @@ fn td_rt6_registry_lookup_locked(handle: i64) : ptr {
 fn td_task_registry_register(handle: i64, task: ptr) : i32 {
     if (task == ptr(0)) { return 0; }
     td_rt6_rearm_completion();
+    td_rt8_rearm_task_event();
     pthread_mutex_lock(td_rt6_task_lock());
     if (td_rt6_registry_lookup_locked(handle) != ptr(0)) {
         let buf: u8[512] = 0;
@@ -920,6 +921,8 @@ fn td_bridge_register(handle: ptr, event_no: i32, filter: ptr, task: ptr,
                       filter_int: i32, alt_success_event: i32) : i32 {
     if (task == ptr(0)) { return 0; }
     td_rt6_rearm_completion();
+    td_rt5_rearm_touch();
+    td_rt7_rearm_activity_result();
     pthread_mutex_lock(td_rt6_task_lock());
     let i: i32 = 0;
     while (i < TD_BRIDGE_MAX) {
@@ -2330,6 +2333,11 @@ fn td_rt_task_error_text(task: ptr) : ptr {
 // builds standalone in check-p7f). Rearm reaches it through
 // the r7 rearm entry below.
 extern fn td_rt7_permission_rearm() : void;
+// Slim R5 carrier-handler rearm entries (r5 touch, r7
+// activity-result, r8 task-event weak slots).
+extern fn td_rt5_rearm_touch() : void;
+extern fn td_rt7_rearm_activity_result() : void;
+extern fn td_rt8_rearm_task_event() : void;
 struct TdCompletion {
     bridge_complete: ptr, bridge_fail: ptr, drain: ptr,
     resume: ptr

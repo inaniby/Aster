@@ -39,6 +39,9 @@ extern fn memcmp(a: ptr, b: ptr, n: i64) : i32;
 extern fn td_bridge_complete(handle: ptr, event_no: i32, args: ptr) : i32;
 extern fn td_task_on_ui_thread() : i32;
 extern fn td_task_drain_ui_resumes() : i32;
+// Slim R5: registering an event handler is a creation surface
+// for the touch carrier handler (r5 weak slot).
+extern fn td_rt5_rearm_touch() : void;
 
 // 活动 event numbers (ABI; append-only, td_runtime.h order).
 const TD_EVENT_CREATED: i32 = 1;
@@ -103,6 +106,7 @@ fn td_event_name_eq(e: ptr, name: ptr, nbytes: i64) : i32 {
 // event_no). NULL handle/handler is logged and ignored. The class
 // name bytes are copied (owned); NULL/empty name is the empty key.
 fn td_event_register(handle: ptr, class_name: ptr, event_no: i32, fn_ptr: ptr) : void {
+    td_rt5_rearm_touch();
     store_i64(ptr(&g_td_event_dispatch_table),
               i64(td_event_dispatch_registered));
     store_i64(ptr(i64(ptr(&g_td_event_dispatch_table)) + 8),

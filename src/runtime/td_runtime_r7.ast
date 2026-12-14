@@ -119,6 +119,7 @@ extern fn td_task_complete_with_result(task: ptr, result_bits: i64) : void;
 extern fn td_task_on_ui_thread() : i32;
 extern fn td_task_drain_ui_resumes() : i32;
 extern fn td_on_task_event(env: ptr, clazz: ptr, handle: i64, event_no: i32, arg: i64) : void;
+extern fn td_rt8_rearm_task_event() : void;
 extern fn td_on_ui_resume() : void;
 // Address getters for table fn-ptrs owned by R5/R6 (.ast cannot take
 // an extern fn's address; the owning batch returns ptr(its_fn) so the
@@ -394,12 +395,14 @@ fn td_register_group_web_chrome_client(env: ptr, activity_class: ptr) : void {
     td_register_template_natives(env, activity_class, ".TieDirectWebChromeClient", t, 3);
 }
 fn td_register_group_tts_init(env: ptr, activity_class: ptr) : void {
+    td_rt8_rearm_task_event();
     let t: ptr = ptr(&g_td_k_tts_init_natives[0]);
     td_rt_native_set(t, 0, "nativeOnTtsInit", "(JI)V", ptr(td_on_tts_init));
     td_rt_native_set(t, 1, "nativeOnTaskEvent", "(JIJ)V", td_rt_fn_td_on_task_event());
     td_register_template_natives(env, activity_class, ".TieDirectTtsInitListener", t, 2);
 }
 fn td_register_group_tts_progress(env: ptr, activity_class: ptr) : void {
+    td_rt8_rearm_task_event();
     let t: ptr = ptr(&g_td_k_tts_progress_natives[0]);
     td_rt_native_set(t, 0, "nativeOnTtsStart", "(JLjava/lang/String;)V", ptr(td_on_tts_start));
     td_rt_native_set(t, 1, "nativeOnTtsDone", "(JLjava/lang/String;)V", ptr(td_on_tts_done));
@@ -843,7 +846,29 @@ fn td_on_permission_result(env: ptr, clazz: ptr, handle: i64, request_code: i32,
     if (perm != ptr(0)) { free(perm); }
     if (perm_jstr != ptr(0)) { td_jni_delete_local_ref(env, perm_jstr); }
 }
+// Slim R5 (2026-12-14): the activity-result handler behind a
+// weak slot, same shape as the touch slot (r5). It only fires
+// for a request td_start_activity_for_result registered (the
+// bridge-next path goes through it too); that creation surface
+// and td_bridge_register re-arm the slot. With no request the
+// impl only logged an unknown code and returned, which is the
+// null-slot wrapper's outcome. build-t-apk asserts
+// creation-kept implies impl-kept (fail-closed).
+let g_td_activity_result_slot: ptr = td_on_activity_result_impl;
+let g_td_activity_result_never: i32 = 0;
+fn td_rt7_rearm_activity_result() : void {
+    if (g_td_activity_result_never != 0) {
+        td_on_activity_result_impl(ptr(0), ptr(0), 0, 0, 0, ptr(0));
+    }
+    g_td_activity_result_slot = td_on_activity_result_impl;
+}
 fn td_on_activity_result(env: ptr, clazz: ptr, handle: i64, request_code: i32, result_code: i32, data: ptr) : void {
+    let slot: ptr = g_td_activity_result_slot;
+    if (slot == ptr(0)) { return; }
+    let f: fn(ptr, ptr, i64, i32, i32, ptr) : void = slot;
+    f(env, clazz, handle, request_code, result_code, data);
+}
+fn td_on_activity_result_impl(env: ptr, clazz: ptr, handle: i64, request_code: i32, result_code: i32, data: ptr) : void {
     if (env == ptr(0)) { return; }
     let fire_handle: ptr = ptr(0);
     let event_no: i32 = 0;
@@ -1735,6 +1760,7 @@ fn td_should_show_rationale(permission: ptr) : i32 {
     return 0;
 }
 fn td_start_activity_for_result(handle: ptr, intent: ptr, event_no: i32, request_code: i32) : i32 {
+    td_rt7_rearm_activity_result();
     if (handle == ptr(0)) { return 0; }
     if (intent == ptr(0)) { return 0; }
     td_rt_log_i(0, "start activity for result code=", request_code, "");

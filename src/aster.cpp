@@ -17937,6 +17937,7 @@ static int runBuildTApk(int argc,char**argv){
     // keeps its handlers (conservative).
     std::vector<std::string> gcWeak;
     bool receiverDefined=false;
+    bool halSurfaceLive=false;
     if(useRuntime){
         std::string packageBinary=packageName;
         for(auto& c:packageBinary)if(c=='.')c='/';
@@ -18024,6 +18025,23 @@ static int runBuildTApk(int argc,char**argv){
         gcWeak.push_back("td_task_drain_ui_resumes_impl");
         gcWeak.push_back("td_task_dispatch_permission_result_impl");
         gcWeak.push_back("td_task_resume");
+        // Slim R5 conservative carrier surface (2026-12-14):
+        // touch / activity-result / task-event handlers behind
+        // weak slots in the runtime. The DEX overrides, native
+        // declarations, Java_ exports and RegisterNatives names
+        // all stay; only the handler bodies prune when no
+        // creation surface can produce their event (bridge or
+        // event registration for touch, a registered activity
+        // request for activity-result, TTS listener groups or
+        // the task registry for task-event). Each creation
+        // surface re-arms its slot with a keepalive direct call;
+        // the post-link assertion below fails closed if a kept
+        // creation surface lost its impl. Permission, uiResume
+        // and key (BACK) handlers are not weakened: their entry
+        // semantics stay exactly as before.
+        gcWeak.push_back("td_on_touch_event_impl");
+        gcWeak.push_back("td_on_activity_result_impl");
+        gcWeak.push_back("td_on_task_event_impl");
         // Slim (2026-12-14): HAL ops impls (alloc/copy/submit/
         // wait_fence/fill_launch/query_info) are only reachable
         // through their wrappers, whose only caller is the M2
@@ -18032,7 +18050,6 @@ static int runBuildTApk(int argc,char**argv){
         // the impls: the ops slots patch to null and the
         // wrappers (themselves pruned, no caller) would return
         // E_NOTIMPL. probe/init stay strong (carrier init path).
-        bool halSurfaceLive=false;
         for(const auto& prim:primitives)
             if(prim.sourceName=="运行平台自检")
                 halSurfaceLive=true;
@@ -18677,8 +18694,17 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                   : "    p4_log(\"p4 broadcast (no receiver class)\");\n");
         jniFn("nativeOnUiResume","env: ptr, clazz: ptr","void",
               "    td_on_ui_resume();\n");
+        // Slim R5: with no HAL surface live (same proof that
+        // weakens the HAL ops impls above) no frame submit can
+        // be pending, so doFrame has nothing to present; the
+        // fallback is a log stub and td_hal_on_frame_presented
+        // prunes with the submit path. The native carrier's
+        // driver calls presented directly on its submit path,
+        // which is likewise pruned in that shape.
         jniFn("nativeOnFrame","env: ptr, clazz: ptr, frame_time: i64","void",
-              "    td_hal_on_frame_presented(frame_time);\n");
+              halSurfaceLive
+                  ? "    td_hal_on_frame_presented(frame_time);\n"
+                  : "    p4_log(\"p4 frame (no HAL surface)\");\n");
     }else{
         jniFn("nativeOnActivityCreate","env: ptr, clazz: ptr, activity: ptr","void",
               "    p4_capture_activity(env, activity);\n"
@@ -19659,6 +19685,35 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                                     "surface "+creator+" kept but "
                                     "completion impl "+n+" was "
                                     "pruned; refusing to package");
+        }
+        // Fail closed, same shape for the R5 carrier handlers:
+        // a kept creation surface re-arms its handler slot, so
+        // the impl must be kept; a pruned impl beside a kept
+        // creator would silently drop the event.
+        if(!noGcSections&&useRuntime){
+            const std::vector<std::pair<std::vector<std::string>,
+                                        std::string>> kCarrier={
+                {{"td_bridge_register","td_event_register"},
+                 "td_on_touch_event_impl"},
+                {{"td_bridge_register",
+                  "td_start_activity_for_result"},
+                 "td_on_activity_result_impl"},
+                {{"td_register_group_tts_init",
+                  "td_register_group_tts_progress",
+                  "td_task_registry_register"},
+                 "td_on_task_event_impl"}};
+            for(const auto& entry:kCarrier){
+                std::string creator;
+                for(const auto& n:entry.first)
+                    if(gcReport.keptNames.count(n))creator=n;
+                if(!creator.empty()&&
+                   !gcReport.keptNames.count(entry.second))
+                    throw Error("build-t-apk: carrier creation "
+                                "surface "+creator+" kept but "
+                                "handler impl "+entry.second+
+                                " was pruned; refusing to "
+                                "package");
+            }
         }
         if(!noGcSections){
             std::cerr<<"aster build-t-apk: gc-sections kept "

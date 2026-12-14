@@ -773,7 +773,31 @@ fn td_activity_finish() : void {
     td_jni_delete_local_ref(env, cls);
 }
 
+// Slim R5 (2026-12-14): the touch handler behind a weak slot.
+// Its only consumers are a bridge waiter (td_bridge_register)
+// or a registered event handler (td_event_register); both
+// creation surfaces re-arm the slot, and the keepalive's
+// never-taken direct call is the strong edge that keeps the
+// impl whenever a creation surface is kept. With neither, the
+// slot patches to null and the wrapper returns 0 -- the DEX
+// dispatchTouchEvent then falls through to super, exactly the
+// no-subscriber outcome the impl produced. build-t-apk asserts
+// creation-kept implies impl-kept (fail-closed).
+let g_td_touch_slot: ptr = td_on_touch_event_impl;
+let g_td_touch_never: i32 = 0;
+fn td_rt5_rearm_touch() : void {
+    if (g_td_touch_never != 0) {
+        td_on_touch_event_impl(ptr(0), ptr(0), 0, ptr(0));
+    }
+    g_td_touch_slot = td_on_touch_event_impl;
+}
 fn td_on_touch_event(env: ptr, clazz: ptr, handle: i64, event: ptr) : u8 {
+    let slot: ptr = g_td_touch_slot;
+    if (slot == ptr(0)) { return 0; }
+    let f: fn(ptr, ptr, i64, ptr) : u8 = slot;
+    return f(env, clazz, handle, event);
+}
+fn td_on_touch_event_impl(env: ptr, clazz: ptr, handle: i64, event: ptr) : u8 {
     if (env == ptr(0) || event == ptr(0)) { return 0; }
     let action: i32 = 0;
     let fx: f32 = f32(0.0);
