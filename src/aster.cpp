@@ -18520,9 +18520,30 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         aster::GcReport gcReport;
         aster::dex::DexGcResult dexGc;
         bool haveDexGc=false;
+        // Vtable slot reachability (R2, 2026-12-14): a .t class
+        // vtable is one data aggregate whose slots root every
+        // method thunk of the class hierarchy （启动窗口： 77 slots
+        // root the whole 窗口 leaf surface for a two-call demo).
+        // A thunk is only ever entered through a virtual dispatch
+        // site naming its slot (__aster_cn_slot_<method> field
+        // call), a direct call to the method (which roots the
+        // method, not the thunk), or an escaped vtable address.
+        // So: scan the gc-kept functions for dispatched slots,
+        // weaken every thunk no kept dispatch names (its vtable
+        // slot patches to null), and iterate with the peer
+        // fixpoint -- the kept set only shrinks, the weak set
+        // only grows. Fail-closed guards: a kept non-slot
+        // function-pointer field call (a thunk pointer could have
+        // been copied into it) disables slot pruning entirely; a
+        // kept reference to a class's vtable value outside its
+        // init_class (class-as-value escape) exempts that class.
+        std::set<std::string> slotWeak;
+        bool slotPruneDisabled=false;
+        std::string slotPruneNote;
+        size_t dispatchedSlots=0;
         std::vector<std::string> exportNames;
         for(size_t iter=0;;++iter){
-            if(iter>peers.size()+2)
+            if(iter>peers.size()+32)
                 throw Error("build-t-apk: peer reachability "
                             "fixpoint did not converge; refusing "
                             "to package");
@@ -18544,7 +18565,13 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                                         "libc.so","libm.so","libdl.so"},
                               4096,!noGcSections,!noStrip,false,gcKeep,
                               &gcReport,
-                              exportAll?nullptr:&exportNames,gcWeak);
+                              exportAll?nullptr:&exportNames,
+                              [&]{
+                                  std::vector<std::string> all=gcWeak;
+                                  all.insert(all.end(),slotWeak.begin(),
+                                             slotWeak.end());
+                                  return all;
+                              }());
             if(!noGcSections&&gcReport.skipped)
                 throw Error("build-t-apk: gc-sections skipped ("+
                             gcReport.skipReason+
@@ -18635,8 +18662,86 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             for(size_t i=0;i<peers.size();++i)
                 if(keptClassNames.count(peers[i].binaryName))
                     grown.insert(i);
-            if(grown==keptPeers)break;
+            std::set<std::string> newSlotWeak=slotWeak;
+            if(!noGcSections&&!slotPruneDisabled){
+                std::set<std::string> dispatched,escapedOwners;
+                bool indirectFieldCall=false;
+                std::function<void(const Expr*,const std::string&)>
+                    scanExpr=[&](const Expr* e,
+                                 const std::string& fnName){
+                    if(!e)return;
+                    if(e->k==Expr::FieldCall){
+                        const Expr* field=e->a.get();
+                        if(field&&field->k==Expr::Field&&
+                           field->name.rfind("__aster_cn_slot_",0)==0)
+                            dispatched.insert(
+                                field->name.substr(16));
+                        else indirectFieldCall=true;
+                    }
+                    if(e->k==Expr::Field&&
+                       e->name.rfind("__aster_cn_slot_",0)==0)
+                        dispatched.insert(e->name.substr(16));
+                    if(e->k==Expr::Var&&
+                       e->name.rfind(
+                           "__aster_cn_class_vtable_value_",0)==0&&
+                       fnName.rfind("__aster_cn_init_class_",0)!=0)
+                        escapedOwners.insert(e->name.substr(30));
+                    scanExpr(e->a.get(),fnName);
+                    scanExpr(e->b.get(),fnName);
+                    for(const auto& arg:e->args)
+                        scanExpr(arg.get(),fnName);
+                };
+                std::function<void(const Stmt&,const std::string&)>
+                    scanStmt=[&](const Stmt& st,
+                                 const std::string& fnName){
+                    scanExpr(st.expr.get(),fnName);
+                    scanExpr(st.idx.get(),fnName);
+                    for(const auto& x:st.thenBody)scanStmt(x,fnName);
+                    for(const auto& x:st.elseBody)scanStmt(x,fnName);
+                    for(const auto& x:st.forInit)scanStmt(x,fnName);
+                    for(const auto& x:st.forStep)scanStmt(x,fnName);
+                    for(const auto& x:st.caseExprs)
+                        scanExpr(x.get(),fnName);
+                    for(const auto& body:st.caseBodies)
+                        for(const auto& x:body)scanStmt(x,fnName);
+                };
+                for(const auto& fn:result.functions){
+                    if(fn.external||
+                       !gcReport.keptNames.count(fn.name))continue;
+                    for(const auto& st:fn.body)scanStmt(st,fn.name);
+                }
+                for(const auto& global:result.globals){
+                    if(!gcReport.keptNames.count(global.name))
+                        continue;
+                    scanExpr(global.initExpr.get(),global.name);
+                    for(const auto& st:global.runtimeInitStatements)
+                        scanStmt(st,global.name);
+                }
+                dispatchedSlots=dispatched.size();
+                if(indirectFieldCall){
+                    slotPruneDisabled=true;
+                    slotPruneNote="kept indirect field call";
+                    newSlotWeak.clear();
+                }else{
+                    newSlotWeak.clear();
+                    static const std::string kThunk=
+                        "__aster_cn_class_thunk_";
+                    for(const auto& fn:result.functions){
+                        if(fn.name.rfind(kThunk,0)!=0)continue;
+                        std::string rest=fn.name.substr(kThunk.size());
+                        size_t cut=rest.find('_');
+                        if(cut==std::string::npos)continue;
+                        std::string owner=rest.substr(0,cut);
+                        std::string method=rest.substr(cut+1);
+                        if(!dispatched.count(method)&&
+                           !escapedOwners.count(owner))
+                            newSlotWeak.insert(fn.name);
+                    }
+                }
+            }
+            if(grown==keptPeers&&newSlotWeak==slotWeak)break;
             keptPeers=std::move(grown);
+            slotWeak=std::move(newSlotWeak);
         }
         if(!noGcSections){
             std::cerr<<"aster build-t-apk: gc-sections kept "
@@ -18661,13 +18766,25 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                             "root(s) from .dynsym: "+missing+
                             "; refusing to package");
             if(!gcReport.weakPrunedNames.empty()){
+                size_t thunks=0;
+                for(const auto& n:gcReport.weakPrunedNames)
+                    if(slotWeak.count(n))thunks++;
                 std::cerr<<"aster build-t-apk: weak-pruned "
-                         <<gcReport.weakPrunedNames.size()
+                         <<(gcReport.weakPrunedNames.size()-thunks)
                          <<" optional carrier handler(s) with no DEX surface:";
                 for(const auto& n:gcReport.weakPrunedNames)
-                    std::cerr<<" "<<n;
+                    if(!slotWeak.count(n))std::cerr<<" "<<n;
                 std::cerr<<"\n";
             }
+            if(slotPruneDisabled)
+                std::cerr<<"aster build-t-apk: vtable slot pruning "
+                            "disabled ("<<slotPruneNote<<")\n";
+            else if(!slotWeak.empty())
+                std::cerr<<"aster build-t-apk: vtable slot pruning "
+                            "weakened "<<slotWeak.size()
+                         <<" undispatched thunk(s), "
+                         <<dispatchedSlots
+                         <<" dispatched slot name(s) kept\n";
             if(!exportAll)
                 std::cerr<<"aster build-t-apk: exports restricted "
                          <<"to "<<exportNames.size()
