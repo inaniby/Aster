@@ -1248,6 +1248,24 @@ fn td_request_permission_task(handle: ptr, permission: ptr, event_no: i32, reque
     }
     return task;
 }
+// Slim (2026-12-14): permission-result completion behind a
+// weak slot (see r6 g_td_completion_table). The wrapper is
+// what td_on_permission_result calls; the impl prunes when no
+// task creation surface re-arms it.
+let g_td_permission_slot: ptr = td_task_dispatch_permission_result_impl;
+let g_td_permission_never: i32 = 0;
+fn td_rt7_permission_rearm() : void {
+    if (g_td_permission_never != 0) {
+        td_task_dispatch_permission_result_impl(0, 0, 0);
+    }
+    g_td_permission_slot = td_task_dispatch_permission_result_impl;
+}
+fn td_task_dispatch_permission_result(request_code: i32, granted: i32, permanent: i32) : void {
+    let slot: ptr = g_td_permission_slot;
+    if (slot == ptr(0)) { return; }
+    let f: fn(i32, i32, i32) : void = slot;
+    f(request_code, granted, permanent);
+}
 fn td_task_dispatch_permission_result_impl(request_code: i32, granted: i32, permanent: i32) : void {
     let task: ptr = td_task_registry_lookup(i64(request_code));
     if (task == ptr(0)) {

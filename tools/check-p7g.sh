@@ -409,9 +409,11 @@ print("shapes.dex classes", order)
 # demo + all-deps APKs (demo counts are post-dex-gc: 877 shipped
 # whole before pruning, 295 reachable from the demo roots, 182
 # after joint peer method-level reachability dropped
-# descriptor-only peer mentions;
+# descriptor-only peer mentions; native 183 -> 182 in slim
+# round 4: AccessibilityWindowInfoCompat's only root was in
+# pruned register-group code, no reference remains;
 # all-deps above builds --no-dex-gc for conversion completeness)
-for path, want_count in ((sys.argv[3], 182), (sys.argv[4], 183),
+for path, want_count in ((sys.argv[3], 182), (sys.argv[4], 182),
                          (sys.argv[5], 1933)):
     z = zipfile.ZipFile(path)
     dex_names = [n for n in z.namelist() if n.endswith(".dex")]

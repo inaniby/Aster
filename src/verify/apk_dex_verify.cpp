@@ -5913,7 +5913,28 @@ Report verifyApk(const std::string& path,
             return false;
         };
         if (!soHasString(want)) missing += " class-name";
+        // Packed fill blob evidence (slim 2026-12-14): the
+        // register table is built at runtime from a
+        // "name|sig|name|sig" blob, so the adjacent pair in
+        // the .so bytes is the RegisterNatives evidence.
+        auto soHasPair = [&](const std::string& name,
+                             const std::string& descriptor) {
+            for (auto& e : entries) {
+                if (!endsWith(e.name, ".so") || !e.dataOk)
+                    continue;
+                const std::string hay(
+                    reinterpret_cast<const char*>(e.data.data()),
+                    e.data.size());
+                if (hay.find(name + "|" + descriptor + "|") !=
+                        std::string::npos ||
+                    hay.find(name + "|" + descriptor + '\0') !=
+                        std::string::npos)
+                    return true;
+            }
+            return false;
+        };
         for (const DefinedMember* m : nativeMethods) {
+            if (soHasPair(m->name, m->descriptor)) continue;
             if (!soHasString(m->name)) missing += " " + m->name;
             if (!soHasString(m->descriptor))
                 missing += " " + m->descriptor;

@@ -2325,16 +2325,20 @@ fn td_rt_task_error_text(task: ptr) : ptr {
 // produce anyway: no waiter/task can exist without a creation
 // call, and every creation call re-arms. build-t-apk asserts
 // creation-kept implies impl-kept (fail-closed).
+// The permission-result impl lives in r7; its slot + wrapper
+// live there too (address-of-extern is not allowed, and r6
+// builds standalone in check-p7f). Rearm reaches it through
+// the r7 rearm entry below.
+extern fn td_rt7_permission_rearm() : void;
 struct TdCompletion {
     bridge_complete: ptr, bridge_fail: ptr, drain: ptr,
-    resume: ptr, permission: ptr
+    resume: ptr
 }
 let g_td_completion_table: TdCompletion = TdCompletion {
     td_bridge_complete_impl,
     td_bridge_fail_handle_impl,
     td_task_drain_ui_resumes_impl,
-    td_task_resume,
-    td_task_dispatch_permission_result_impl
+    td_task_resume
 };
 // Weak gc edges: address-taking does not root a weak symbol,
 // only a direct call does. The keepalive's never-taken direct
@@ -2347,7 +2351,6 @@ fn td_rt6_completion_keepalive() : void {
         td_bridge_fail_handle_impl(ptr(0));
         td_task_drain_ui_resumes_impl();
         td_task_resume(ptr(0));
-        td_task_dispatch_permission_result_impl(0, 0, 0);
     }
 }
 fn td_rt6_rearm_completion() : void {
@@ -2360,8 +2363,7 @@ fn td_rt6_rearm_completion() : void {
               i64(td_task_drain_ui_resumes_impl));
     store_i64(td_rt6_at(ptr(&g_td_completion_table), 24),
               i64(td_task_resume));
-    store_i64(td_rt6_at(ptr(&g_td_completion_table), 32),
-              i64(td_task_dispatch_permission_result_impl));
+    td_rt7_permission_rearm();
 }
 fn td_bridge_complete(handle: ptr, event_no: i32, args: ptr) : i32 {
     let slot: ptr = load_ptr(ptr(&g_td_completion_table));
@@ -2386,12 +2388,4 @@ fn td_task_resume_maybe(task: ptr) : void {
     if (slot == ptr(0)) { return; }
     let f: fn(ptr) : void = slot;
     f(task);
-}
-fn td_task_dispatch_permission_result(request_code: i32,
-                                      granted: i32,
-                                      permanent: i32) : void {
-    let slot: ptr = load_ptr(td_rt6_at(ptr(&g_td_completion_table), 32));
-    if (slot == ptr(0)) { return; }
-    let f: fn(i32, i32, i32) : void = slot;
-    f(request_code, granted, permanent);
 }

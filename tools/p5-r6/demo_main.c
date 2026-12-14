@@ -30,6 +30,9 @@ void td_log_buf_flush(int warn, char* b) { td_log(warn, b); }
 int32_t td_string_eq(const void* a, const void* b) { return a == b; }
 void* td_rt_log_print_fn(void) { return NULL; }
 void* td_jni_env(void) { return NULL; }
+/* r7 permission completion slot rearm (slim 2026-12-14):
+   Android-only, no-op in the host fixture. */
+void td_rt7_permission_rearm(void) {}
 void* td_jni_cached_method(int32_t s) { (void)s; return NULL; }
 unsigned char td_jni_call_boolean_method(void* a, void* b, void* c, void* d) {
   (void)a; (void)b; (void)c; (void)d; return 0;
