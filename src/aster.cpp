@@ -17908,21 +17908,43 @@ static int runBuildTApk(int argc,char**argv){
         weaken(!methodDefined("TieDirectActivity",
                               "nativeOnDebugDispatchProbe"),
                {"td_on_debug_dispatch_probe"});
+        // Slim (2026-12-14): the template-class register groups
+        // sit behind weak table slots in the runtime, weakened
+        // on the same defined-class proof as their handlers, so
+        // an absent class also prunes its fill entries, strings
+        // and the carrier-class-by-suffix probe.
         weaken(!classDefined("TieDirectWebViewClient"),
                {"td_on_page_finished","td_on_received_error",
-                "td_on_should_override_url_loading"});
+                "td_on_should_override_url_loading",
+                "td_register_group_webview_client"});
         weaken(!classDefined("TieDirectWebChromeClient"),
                {"td_on_progress_changed","td_on_js_alert",
-                "td_on_js_confirm"});
+                "td_on_js_confirm",
+                "td_register_group_web_chrome_client"});
         weaken(!classDefined("TieDirectTtsInitListener"),
-               {"td_on_tts_init"});
+               {"td_on_tts_init","td_register_group_tts_init"});
         weaken(!classDefined("TieDirectTtsProgressListener"),
                {"td_on_tts_start","td_on_tts_done","td_on_tts_error",
-                "td_on_tts_stop"});
+                "td_on_tts_stop","td_register_group_tts_progress"});
         weaken(!classDefined("TieDirectOverlayListener"),
-               {"td_on_overlay_touch"});
+               {"td_on_overlay_touch","td_register_group_overlay"});
         receiverDefined=classDefined("TieDirectReceiver");
-        weaken(!receiverDefined,{"td_on_broadcast"});
+        weaken(!receiverDefined,
+               {"td_on_broadcast","td_register_group_receiver"});
+        // Slim (2026-12-14): JS method registration probes for a
+        // __td_js_methods table no compiler path emits. Weaken it
+        // unless the program itself defines the table symbol
+        // (fail-closed: a defined table keeps registration).
+        bool jsTableDefined=false;
+        for(const auto& fn:result.functions)
+            if(fn.name=="__td_js_methods"||
+               fn.name=="__td_js_method_count")
+                jsTableDefined=true;
+        for(const auto& global:result.globals)
+            if(global.name=="__td_js_methods"||
+               global.name=="__td_js_method_count")
+                jsTableDefined=true;
+        weaken(!jsTableDefined,{"td_register_js_methods"});
         // Event registry dispatch (2026-12-14): td_event_register
         // has no caller in the shipped runtime/bootstrap, so the
         // registry scan behind td_event_fire/has_handler can

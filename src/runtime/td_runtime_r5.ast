@@ -120,7 +120,7 @@ extern fn td_bridge_fail_handle(handle: ptr) : void;
 extern fn td_on_destroy(activity_obj: ptr) : void; // td_runtime_common.ast (R8 dedupe)
 extern fn td_test_set_ui_post_fn(f: ptr) : void;
 extern fn td_register_carrier_natives() : void;
-extern fn td_register_js_methods() : void;
+extern fn td_register_js_methods_maybe() : void;
 extern fn td_unregister_receiver(activity_obj: ptr) : void;
 extern fn td_js_interface_release_all() : void;
 extern fn dlopen(name: ptr, flags: i32) : ptr;
@@ -534,7 +534,7 @@ fn td_input_init(activity: ptr) : void {
         td_log(0, "jni vm captured");
         td_jni_init_cache();
         td_register_carrier_natives();
-        td_register_js_methods();
+        td_register_js_methods_maybe();
     } else {
         td_log(1, "jni vm missing: ANativeActivity->vm is NULL");
     }
@@ -593,7 +593,7 @@ fn td_activity_init(env: ptr, activity: ptr) : i32 {
     }
     td_jni_init_cache();
     td_register_carrier_natives();
-    td_register_js_methods();
+    td_register_js_methods_maybe();
     td_task_record_ui_thread();
     td_ui_handler_create(env);
     td_log(0, "activity init ok");
