@@ -349,11 +349,12 @@ for path in sys.argv[1:]:
         classes[desc] = (access, super_desc, ifaces, methods)
     assert order == sorted(order), (path, "class_defs not sorted", order)
     def peer(tname):
-        # R9 slim name: P<depth3><40-bit FNV-1a of the .t name>.
+        # R5 short name: P<base36 depth><24-bit FNV-1a of the
+        # .t name> (was P<depth3><40-bit> before slim R5).
         h = 1469598103934665603
         for c in tname.encode():
             h = ((h ^ c) * 1099511628211) & 0xffffffffffffffff
-        suffix = "%010x" % (h & 0xffffffffff)
+        suffix = "%06x" % (h & 0xffffff)
         hits = [c for c in classes
                 if "/peer/P" in c and c.endswith(suffix + ";")]
         assert len(hits) == 1, (path, tname, hits, list(classes))

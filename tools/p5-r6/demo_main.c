@@ -33,6 +33,12 @@ void* td_jni_env(void) { return NULL; }
 /* r7 permission completion slot rearm (slim 2026-12-14):
    Android-only, no-op in the host fixture. */
 void td_rt7_permission_rearm(void) {}
+/* R5 carrier-handler slot rearms (slim 2026-12-14): touch /
+   activity-result / task-event impls live in r5/r7/r8, which
+   this host fixture does not link; no-op here. */
+void td_rt5_rearm_touch(void) {}
+void td_rt7_rearm_activity_result(void) {}
+void td_rt8_rearm_task_event(void) {}
 void* td_jni_cached_method(int32_t s) { (void)s; return NULL; }
 unsigned char td_jni_call_boolean_method(void* a, void* b, void* c, void* d) {
   (void)a; (void)b; (void)c; (void)d; return 0;

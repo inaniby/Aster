@@ -844,7 +844,13 @@ def write_mutant(dst, want_name, want_access, new_access):
     for item in zin.infolist():
         data = bytes(dex) if item.filename == "classes.dex" \
             else zin.read(item.filename)
-        zout.writestr(item, data)
+        # writestr by name, not by ZipInfo: reusing the source
+        # ZipInfo mutates its header_offset to the mutant's
+        # layout, and the second write_mutant then reads the
+        # source through stale offsets (python zipfile reports
+        # "Overlapped entries" -- visible once entries deflate
+        # and offsets actually move).
+        zout.writestr(item.filename, data)
     zout.close()
     print("mutant written", dst)
 # <clinit> public? no: static|constructor = 0x10008 -> 0x10000.
