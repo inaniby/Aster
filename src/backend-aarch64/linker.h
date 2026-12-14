@@ -319,6 +319,18 @@ struct GcReport {
     // build-t-apk derives its DEX peer roots from the kept
     // p7_register_<i> names, so the report must name them.
     std::set<std::string> keptNames;
+    // R0 keep-alive reasons (2026-12-14): for every kept symbol,
+    // why it survived -- "root:..." for entry/init/gc-keep roots,
+    // else "<parent> via <edge>" naming the first live symbol
+    // whose relocation marked it, so a reader can walk the chain
+    // back to a root. keepSizes/keepSections give the symbol's
+    // byte size and section kind (0 .text, 1 .data, 2 .bss,
+    // 3 .rodata, 4 .tdata, 5 .tbss). Duplicate names across
+    // objects (private strings) aggregate: sizes sum, first
+    // reason wins. Report-only; no codegen reads these.
+    std::map<std::string,std::string> keepReasons;
+    std::map<std::string,uint64_t> keepSizes;
+    std::map<std::string,int> keepSections;
     // Weak symbols (see linkSharedObjects gcWeak) that no strong
     // edge reached and were pruned; their address-taken sites
     // were patched to null.

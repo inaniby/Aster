@@ -16575,9 +16575,10 @@ static int runBuildTApk(int argc,char**argv){
     // member pruning are default-on like gc-sections/dex-gc,
     // each with an opt-out for inspection builds.
     bool exportAll=false,keepDexDebug=false,noMemberGc=false;
+    std::string sizeReportPath;
     std::vector<std::string> files,cliDeps,cliDepsCompileOnly,peerClassNames;
     bool peerAuto=true;
-    auto usage=[&](){std::cerr<<"aster build-t-apk: usage: aster build-t-apk [--carrier activity|native] --package <dotted.package> [--label <label>] [--so-name <name>] [--min-sdk N] [--target-sdk N] [--android-jar <path>] [--dependency <jar|aar|dir>]... [--dependency-compile-only <path>]... [--d8|--no-d8] [--debuggable] [--runtime-dir <dir>] [--no-runtime] [--placeholder-externals] [--peer-class <类名>]... [--no-peer-auto] [--no-gc-sections] [--no-strip] [--no-dex-gc] [--export-all] [--keep-dex-debug] [--no-member-gc] <file.t>... -o <output.apk>\n";return 2;};
+    auto usage=[&](){std::cerr<<"aster build-t-apk: usage: aster build-t-apk [--carrier activity|native] --package <dotted.package> [--label <label>] [--so-name <name>] [--min-sdk N] [--target-sdk N] [--android-jar <path>] [--dependency <jar|aar|dir>]... [--dependency-compile-only <path>]... [--d8|--no-d8] [--debuggable] [--runtime-dir <dir>] [--no-runtime] [--placeholder-externals] [--peer-class <类名>]... [--no-peer-auto] [--no-gc-sections] [--no-strip] [--no-dex-gc] [--export-all] [--keep-dex-debug] [--no-member-gc] [--size-report <path>] <file.t>... -o <output.apk>\n";return 2;};
     for(int i=2;i<argc;++i){std::string a=argv[i];
         auto need=[&](std::string& dst)->bool{if(i+1>=argc)return false;dst=argv[++i];return true;};
         if(a=="-h"||a=="--help"){std::cout<<"aster build-t-apk: build a .t (Tiecode) program into a signed APK on the 安卓窗口 (activity) or 安卓原生窗口 (native) carrier.\n";return usage()==2?0:0;}
@@ -16608,6 +16609,7 @@ static int runBuildTApk(int argc,char**argv){
         else if(a=="--export-all")exportAll=true;
         else if(a=="--keep-dex-debug")keepDexDebug=true;
         else if(a=="--no-member-gc")noMemberGc=true;
+        else if(a=="--size-report"){if(!need(sizeReportPath))return usage();}
         else if(a=="--debuggable")debuggable=true;
         else if(a=="-o"){if(!need(output))return usage();}
         else if(a.rfind("--",0)==0)return usage();
@@ -17204,6 +17206,7 @@ static int runBuildTApk(int argc,char**argv){
     // the log (it may legitimately come from another package).
     std::vector<std::string> dexStaticRoots;
     std::map<std::string, size_t> dexRootKinds;
+    std::map<std::string, std::string> dexRootReasonByBinary;
     std::set<std::string> dexDefinedNames;
     {
         std::set<std::string>& defined=dexDefinedNames;
@@ -17243,6 +17246,8 @@ static int runBuildTApk(int argc,char**argv){
                 if (rootSet.insert(binary).second) {
                     dexStaticRoots.push_back(binary);
                     dexRootKinds[kind]++;
+                    dexRootReasonByBinary[binary] =
+                        std::string("root:") + kind;
                 }
             };
             for (const auto& cls : dexClasses)
@@ -18377,6 +18382,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     if(funcs.empty())throw Error("build-t-apk produced no functions");
     std::string tempObj=output+".aster-tmp.o";
     std::string tempRuntimeObj=output+".aster-tmp-runtime.o";
+    std::string sizeReportBody;
     std::string tempSo=output+".aster-tmp.so";
     std::vector<std::string> linkObjs={tempObj};
     try{
@@ -18534,12 +18540,29 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                        soText.find(dotted+'\0')!=std::string::npos){
                         rootSet.insert(binary);
                         roots.push_back(binary);
+                        dexRootReasonByBinary[binary]=
+                            "root:named-string-in-so";
                         named++;
                     }
                 }
                 if(named)dexRootKinds["named-string"]=named;
             }
-            dexGc=aster::dex::pruneDexClasses(dexClasses,roots);
+            std::map<std::string,std::string> rootReasons=
+                dexRootReasonByBinary;
+            for(size_t i:keptPeers)
+                rootReasons.emplace(peers[i].binaryName,
+                    "root:peer-fixpoint");
+            for(size_t i:nativePeers)
+                rootReasons[peers[i].binaryName]=
+                    "root:peer-native-register-reachable";
+            if(runnableRoot){
+                std::string packageBinary=packageName;
+                for(auto& c:packageBinary)if(c=='.')c='/';
+                rootReasons[packageBinary+"/peer/P7Runnable"]=
+                    "root:runnable-submit-reachable";
+            }
+            dexGc=aster::dex::pruneDexClasses(dexClasses,roots,
+                                              rootReasons);
             haveDexGc=true;
             std::set<std::string> keptClassNames;
             for(const auto& cls:dexGc.classes)
@@ -18676,6 +18699,164 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                      <<" bytes, "<<f.classNames.size()
                      <<" class(es)\n";
         }
+
+        // R0 keep-alive / size report (2026-12-14, --size-report):
+        // why every retained DEX class and native symbol survived
+        // (parent chain to a root), subsystem byte totals, and
+        // leaf classification counts. APK entry reconciliation is
+        // appended after packaging below; the two halves must sum
+        // to the APK byte count exactly or the build fails named.
+        if(!sizeReportPath.empty()){
+            std::ostringstream rep;
+            rep<<"# Aster .t size / keep-alive report (R0)\n";
+            rep<<"package "<<packageName<<" carrier "<<carrier
+               <<" permissions "<<decl.permissions.size()
+               <<" (manifest permissions are never pruned)\n";
+            rep<<"\n## Leaf / peer classification\n";
+            rep<<"single-line code leaves degraded "<<degrade.degraded
+               <<"/"<<degrade.singleLineTotal
+               <<", @code block leaves "<<degrade.degradedBlock
+               <<"/"<<degrade.blockTotal
+               <<", synthetic mixed/event "<<degrade.syntheticDegraded
+               <<"/"<<degrade.syntheticTotal
+               <<", @code members injected "<<degrade.memberInjected
+               <<"/"<<degrade.memberTotal
+               <<" anon="<<degrade.anonClasses
+               <<" lambda="<<degrade.lambdaClasses<<"\n";
+            size_t holderPeers=0,keptHolder=0;
+            for(size_t i=0;i<peers.size();++i)if(peers[i].isHolder){
+                holderPeers++; if(keptPeers.count(i))keptHolder++;}
+            rep<<"leaf categories:";
+            for(const auto& kv:degrade.categories)
+                rep<<" "<<kv.first<<"="<<kv.second;
+            rep<<"\n@code block categories:";
+            for(const auto& kv:degrade.blockCategories)
+                rep<<" "<<kv.first<<"="<<kv.second;
+            rep<<"\npeers total "<<peers.size()<<" (holder "
+               <<holderPeers<<", non-holder "
+               <<(peers.size()-holderPeers)<<"), kept "
+               <<keptPeers.size()<<" (holder "<<keptHolder
+               <<", non-holder "<<(keptPeers.size()-keptHolder)
+               <<")\n";
+            rep<<"\n## DEX classes kept ("<<dexClasses.size()
+               <<") with keep-alive reason\n";
+            std::map<std::string,std::string> peerName;
+            for(const auto& peer:peers)
+                peerName[peer.binaryName]=peer.tName+
+                    (peer.isHolder?" (holder)":"");
+            for(const auto& cls:dexClasses){
+                size_t codeBytes=0;
+                for(const auto& m:cls.methods)
+                    codeBytes+=m.code.size()*2;
+                std::string why="not-pruned (--no-dex-gc)";
+                auto rit=dexGc.report.keepReasons.find(cls.binaryName);
+                if(haveDexGc&&rit!=dexGc.report.keepReasons.end())
+                    why=rit->second;
+                rep<<cls.binaryName;
+                auto pit=peerName.find(cls.binaryName);
+                if(pit!=peerName.end())rep<<" ["<<pit->second<<"]";
+                rep<<" methods="<<cls.methods.size()
+                   <<" fields="<<cls.fields.size()
+                   <<" code="<<codeBytes<<"B reason: "<<why<<"\n";
+            }
+            if(haveDexGc){
+                rep<<"dex-gc roots:";
+                for(const auto& kv:dexRootKinds)
+                    rep<<" "<<kv.first<<"="<<kv.second;
+                rep<<" peer="<<keptPeers.size()<<"\n";
+            }
+            auto subsystem=[](const std::string& n)->std::string{
+                auto pre=[&](const char* p){
+                    return n.rfind(p,0)==0;};
+                if(pre("p7_leaf_"))return "leaf-glue";
+                if(pre("p7_register_")||n.find("_nativeRegister")!=
+                        std::string::npos)return "peer-register";
+                if(pre("p7_create_")||pre("p7_peer_")||
+                   pre("p7_proxy")||pre("p7_runnable")||
+                   pre("p7_"))return "peer-glue";
+                if(pre("td_task")||pre("td_rt6")||pre("td_timer")||
+                   pre("td_pool")||pre("td_await"))
+                    return "task/coroutine";
+                if(pre("td_bridge")||pre("td_on_"))
+                    return "bridge/carrier-callback";
+                if(pre("td_log")||pre("td_rt_log"))return "log";
+                if(pre("td_hal")||pre("td_draw")||pre("td_input")||
+                   pre("td_window")||pre("td_surface"))
+                    return "HAL/window/input";
+                if(pre("td_jni")||pre("td_rt_jni")||
+                   n.find("jni_cache")!=std::string::npos)
+                    return "JNI-cache";
+                if(pre("td_event"))return "event";
+                if(pre("td_"))return "runtime-other";
+                if(pre("__aster_init"))return "init";
+                if(pre("__aster_cn_"))return ".t-program/stdlib";
+                if(pre("Java_")||pre("ANativeActivity")||
+                   n=="JNI_OnLoad")return "carrier-entry";
+                if(pre("__aster_string")||pre("__aster_"))
+                    return "compiler-data";
+                return "other";
+            };
+            static const char* kSections[]={".text",".data",".bss",
+                ".rodata",".tdata",".tbss"};
+            std::map<std::string,std::pair<size_t,uint64_t>> subFunc;
+            std::map<std::string,std::pair<size_t,uint64_t>> subData;
+            for(const auto& kv:gcReport.keepSizes){
+                int sec=gcReport.keepSections.count(kv.first)
+                    ?gcReport.keepSections.at(kv.first):0;
+                auto& dst=(sec==0?subFunc:subData)[subsystem(kv.first)];
+                dst.first++; dst.second+=kv.second;
+            }
+            rep<<"\n## Native subsystem increments (kept symbols)\n";
+            rep<<"subsystem funcs func-bytes data-objs data-bytes\n";
+            uint64_t totFunc=0,totData=0;
+            std::set<std::string> subs;
+            for(const auto& kv:subFunc)subs.insert(kv.first);
+            for(const auto& kv:subData)subs.insert(kv.first);
+            for(const auto& sub:subs){
+                auto f=subFunc[sub],d=subData[sub];
+                totFunc+=f.second; totData+=d.second;
+                rep<<sub<<" "<<f.first<<" "<<f.second<<" "
+                   <<d.first<<" "<<d.second<<"\n";
+            }
+            rep<<"TOTAL kept-symbol bytes func="<<totFunc
+               <<" data="<<totData
+               <<" (symbol sizes; .so section totals below are "
+                 "the file truth)\n";
+            rep<<"\n## Native symbols kept ("<<gcReport.keptNames.size()
+               <<") with keep-alive chain\n";
+            std::vector<std::pair<uint64_t,std::string>> bySize;
+            for(const auto& kv:gcReport.keepSizes)
+                bySize.push_back({kv.second,kv.first});
+            std::sort(bySize.rbegin(),bySize.rend());
+            for(const auto& item:bySize){
+                const std::string& name=item.second;
+                int sec=gcReport.keepSections.count(name)
+                    ?gcReport.keepSections.at(name):0;
+                rep<<name<<" "<<item.first<<"B "
+                   <<(sec>=0&&sec<6?kSections[sec]:"?")
+                   <<" ["<<subsystem(name)<<"] reason: ";
+                std::string cur=name;
+                for(int depth=0;depth<16;++depth){
+                    auto rit=gcReport.keepReasons.find(cur);
+                    if(rit==gcReport.keepReasons.end()){
+                        rep<<"(no recorded reason)";break;}
+                    rep<<rit->second;
+                    if(rit->second.rfind("root:",0)==0)break;
+                    size_t via=rit->second.rfind(" via ");
+                    if(via==std::string::npos)break;
+                    cur=rit->second.substr(0,via);
+                    if(depth<15)rep<<" <- ";
+                }
+                rep<<"\n";
+            }
+            if(!gcReport.weakPrunedNames.empty()){
+                rep<<"\nweak-pruned:";
+                for(const auto& n:gcReport.weakPrunedNames)
+                    rep<<" "<<n;
+                rep<<"\n";
+            }
+            sizeReportBody=rep.str();
+        }
     }catch(...){
         std::remove(tempObj.c_str());
         std::remove(tempRuntimeObj.c_str());
@@ -18697,6 +18878,95 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     4096,{},true,false,{},extras);
     if(rc!=0)return rc;
     std::vector<uint8_t> apkBytes=p4ReadBytes(output);
+
+    if(!sizeReportPath.empty()){
+        // APK byte reconciliation: local entries + alignment
+        // gaps + APK Signing Block + central directory + EOCD
+        // must sum to the file size exactly. Signature overhead
+        // (v1 META-INF entries + v2/v3 signing block) is listed
+        // separately and never enters the size budget.
+        auto rd16=[&](size_t at)->uint32_t{
+            return apkBytes[at]|(apkBytes[at+1]<<8);};
+        auto rd32=[&](size_t at)->uint32_t{
+            return (uint32_t)apkBytes[at]|(apkBytes[at+1]<<8)|
+                   ((uint32_t)apkBytes[at+2]<<16)|
+                   ((uint32_t)apkBytes[at+3]<<24);};
+        auto rd64=[&](size_t at)->uint64_t{
+            uint64_t v=0;for(int i=7;i>=0;--i)v=(v<<8)|apkBytes[at+i];
+            return v;};
+        if(apkBytes.size()<22)throw Error(
+            "build-t-apk: size report: APK too small to reconcile");
+        size_t eocd=SIZE_MAX;
+        for(size_t at=apkBytes.size()-22;;--at){
+            if(rd32(at)==0x06054b50u){eocd=at;break;}
+            if(at==0)break;
+        }
+        if(eocd==SIZE_MAX)throw Error(
+            "build-t-apk: size report: no ZIP end-of-central-"
+            "directory; refusing an unreconciled report");
+        uint64_t centralSize=rd32(eocd+12);
+        uint64_t centralAt=rd32(eocd+16);
+        uint64_t sigBlock=0;
+        if(centralAt>=24&&
+           std::string((const char*)&apkBytes[centralAt-16],16)==
+               "APK Sig Block 42")
+            sigBlock=rd64(centralAt-24)+8;
+        std::ostringstream rep;
+        rep<<"\n## APK entries (stored bytes + ZIP overhead)\n";
+        uint64_t accounted=0,signature=0;
+        size_t at=0;
+        while(at+30<=apkBytes.size()&&rd32(at)==0x04034b50u){
+            uint32_t comp=rd32(at+18),raw=rd32(at+22);
+            uint32_t nameLen=rd16(at+26),extraLen=rd16(at+28);
+            std::string name((const char*)&apkBytes[at+30],nameLen);
+            uint64_t total=30ull+nameLen+extraLen+comp;
+            rep<<name<<" raw="<<raw<<" stored="<<comp
+               <<" header="<<(30+nameLen+extraLen)
+               <<" total="<<total<<"\n";
+            accounted+=total;
+            if(name.rfind("META-INF/",0)==0)signature+=total;
+            at+=(size_t)total;
+            // Alignment padding before the next local header /
+            // signing block is its own named line, never hidden.
+            size_t next=at;
+            while(next+4<=apkBytes.size()&&
+                  rd32(next)!=0x04034b50u&&
+                  next<centralAt-sigBlock)next++;
+            if(next>at){
+                rep<<"alignment-padding "<<(next-at)<<"B before "
+                   <<(next<centralAt-sigBlock?"next entry"
+                                             :"signing block")
+                   <<"\n";
+                accounted+=next-at;
+                at=next;
+            }
+        }
+        rep<<"APK Signing Block (v2/v3) "<<sigBlock<<"B\n";
+        rep<<"central directory "<<centralSize<<"B\n";
+        rep<<"end-of-central-directory "<<(apkBytes.size()-eocd)
+           <<"B\n";
+        accounted+=sigBlock+centralSize+(apkBytes.size()-eocd);
+        signature+=sigBlock;
+        rep<<"signature overhead total "<<signature
+           <<"B (v1 entries + signing block; not in size budget)\n";
+        rep<<"APK total "<<apkBytes.size()<<"B accounted "
+           <<accounted<<"B diff "
+           <<((int64_t)apkBytes.size()-(int64_t)accounted)<<"\n";
+        rep<<"non-signature total "<<(apkBytes.size()-signature)
+           <<"B\n";
+        if(accounted!=apkBytes.size())throw Error(
+            "build-t-apk: size report reconciliation diff "+
+            std::to_string((int64_t)apkBytes.size()-
+                           (int64_t)accounted)+
+            "B; refusing an unreconciled report");
+        std::ofstream out(sizeReportPath);
+        if(!out)throw Error("build-t-apk: cannot write size "
+                            "report "+sizeReportPath);
+        out<<sizeReportBody<<rep.str();
+        std::cerr<<"aster build-t-apk: size report "
+                 <<sizeReportPath<<" (reconciled diff 0, signature "
+                 <<signature<<"B)\n";
+    }
     std::cout<<"Aster v"<<kVersion<<": built .t APK ("<<carrier
              <<" carrier, "<<dexFiles.size()<<" dex, "<<apkBytes.size()
              <<" bytes, sha256 "<<sha256Hex(apkBytes)<<"): "<<output<<"\n";

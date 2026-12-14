@@ -876,7 +876,8 @@ std::vector<std::vector<DexClass>> partitionDexClasses(
 
 DexGcResult pruneDexClasses(
     std::vector<DexClass> classes,
-    const std::vector<std::string>& rootBinaryNames) {
+    const std::vector<std::string>& rootBinaryNames,
+    const std::map<std::string, std::string>& rootReasons) {
     detail::validateClassSet(classes);
     std::map<std::string, size_t> byBinary;
     for (size_t i = 0; i < classes.size(); ++i)
@@ -896,11 +897,14 @@ DexGcResult pruneDexClasses(
     }
     std::vector<char> kept(classes.size(), 0);
     std::vector<char> typeReached(classes.size(), 0);
+    std::vector<std::string> reasons(classes.size());
     std::vector<size_t> work;
-    auto keep = [&](size_t i, bool viaType) {
+    auto keep = [&](size_t i, bool viaType,
+                    const std::string& why = "root") {
         if (viaType) typeReached[i] = 1;
         if (!kept[i]) {
             kept[i] = 1;
+            reasons[i] = why;
             work.push_back(i);
         }
     };
@@ -911,11 +915,16 @@ DexGcResult pruneDexClasses(
             detail::fail("dex-gc root class '" + root +
                          "' is not defined in the class set; "
                          "refusing to prune around a missing root");
-        if (roots.insert(root).second) keep(it->second, true);
+        if (roots.insert(root).second) {
+            auto rit = rootReasons.find(root);
+            keep(it->second, true,
+                 rit == rootReasons.end() ? "root" : rit->second);
+        }
     }
-    auto keepBinary = [&](const std::string& binary, bool viaType) {
+    auto keepBinary = [&](const std::string& binary, bool viaType,
+                          const std::string& why = "root") {
         auto it = byBinary.find(binary);
-        if (it != byBinary.end()) keep(it->second, viaType);
+        if (it != byBinary.end()) keep(it->second, viaType, why);
     };
     while (!work.empty()) {
         size_t i = work.back();
@@ -925,7 +934,8 @@ DexGcResult pruneDexClasses(
         // EnclosingClass semantics assume the outer identity).
         size_t dollar = cls.binaryName.rfind('$');
         if (dollar != std::string::npos && dollar > 0)
-            keepBinary(cls.binaryName.substr(0, dollar), true);
+            keepBinary(cls.binaryName.substr(0, dollar), true,
+                       cls.binaryName + " via outer-class");
         detail::ClassRefs refs = detail::collectClassRefs(cls);
         for (const std::string& desc : refs.types) {
             size_t pos = 0;
@@ -933,12 +943,13 @@ DexGcResult pruneDexClasses(
             if (desc.size() >= pos + 3 && desc[pos] == 'L' &&
                 desc.back() == ';')
                 keepBinary(desc.substr(pos + 1, desc.size() - pos - 2),
-                           true);
+                           true, cls.binaryName + " via type-ref");
         }
         for (const std::string& s : refs.strings) {
             auto it = byNameForm.find(s);
             if (it != byNameForm.end() && it->second != i)
-                keep(it->second, false);
+                keep(it->second, false,
+                     cls.binaryName + " via reflection-string");
             // Embedded descriptors (generic Signature strings and
             // any other text carrying L<binary>;): conservative
             // reflection edge, never a guess at a partial name.
@@ -956,7 +967,10 @@ DexGcResult pruneDexClasses(
                               c == '$' || c == '/';
                     if (!ok) { shape = false; break; }
                 }
-                if (shape) keepBinary(cand, false);
+                if (shape)
+                    keepBinary(cand, false,
+                               cls.binaryName +
+                                   " via reflection-string");
             }
         }
     }
@@ -965,6 +979,8 @@ DexGcResult pruneDexClasses(
     result.report.rootClasses = roots.size();
     for (size_t i = 0; i < classes.size(); ++i) {
         if (kept[i]) {
+            result.report.keepReasons[classes[i].binaryName] =
+                reasons[i];
             if (!typeReached[i]) ++result.report.reflectionKept;
             result.classes.push_back(std::move(classes[i]));
         } else {

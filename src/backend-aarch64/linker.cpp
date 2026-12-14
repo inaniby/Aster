@@ -1690,6 +1690,9 @@ struct GcStats {
     // "kept 0/N functions" for a .so that still holds all N.
     bool skipped=false; std::string skipReason;
     std::set<std::string> keptNames;
+    std::map<std::string,std::string> keepReasons;
+    std::map<std::string,uint64_t> keepSizes;
+    std::map<std::string,int> keepSections;
     std::set<std::string> weakPrunedNames;
     // Weak-patch NOP sites as (object index, offset in that
     // object's final .text), for NOP compaction in the writer.
@@ -1699,7 +1702,7 @@ static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
                                          const std::vector<std::string>& entryRoots,
                                          const std::set<std::string>& weakNames={}){
     GcStats stats;
-    struct Node { size_t object=0; size_t symIndex=0; std::string name; uint64_t start=0,size=0; int section=0; bool isFunc=false; bool live=false; };
+    struct Node { size_t object=0; size_t symIndex=0; std::string name; uint64_t start=0,size=0; int section=0; bool isFunc=false; bool live=false; std::string reason; };
     std::vector<Node> nodes;
     std::vector<std::vector<size_t>> byObject(objects.size());
     std::map<std::pair<size_t,std::string>,size_t> byObjName;
@@ -1727,7 +1730,7 @@ static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
             if(s.size==0||s.value>extent||s.size>extent-s.value){valid=false;continue;}
             if(isFunc&&s.value%4){valid=false;continue;}
             const size_t index=nodes.size();
-            nodes.push_back({oi,si,s.name,s.value,s.size,section,isFunc,false});
+            nodes.push_back({oi,si,s.name,s.value,s.size,section,isFunc,false,""});
             byObject[oi].push_back(index);
             if(!byObjName.emplace(std::make_pair(oi,s.name),index).second)valid=false;
             globalCount[s.name]++;
@@ -1795,12 +1798,13 @@ static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
         return SIZE_MAX;
     };
     std::vector<size_t> work;
-    auto markLive=[&](size_t ni){ if(!nodes[ni].live){nodes[ni].live=true;work.push_back(ni);} };
-    for(size_t i=0;i<nodes.size();++i)if(nodes[i].name=="__aster_init")markLive(i);
+    auto markLive=[&](size_t ni,const std::string& why){
+        if(!nodes[ni].live){nodes[ni].live=true;nodes[ni].reason=why;work.push_back(ni);} };
+    for(size_t i=0;i<nodes.size();++i)if(nodes[i].name=="__aster_init")markLive(i,"root:__aster_init");
     for(const auto& root:entryRoots)
         for(size_t oi=0;oi<objects.size();++oi){
             auto it=byObjName.find(std::make_pair(oi,root));
-            if(it!=byObjName.end())markLive(it->second);
+            if(it!=byObjName.end())markLive(it->second,"root:"+root);
         }
     while(!work.empty()){
         const size_t ni=work.back();work.pop_back();
@@ -1816,7 +1820,7 @@ static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
                 // not root it; only a direct call (or a root /
                 // init) does. See gcWeak in linker.h.
                 if(r.type!=283&&weakNames.count(nodes[target].name))continue;
-                markLive(target);
+                markLive(target,n.name+(r.type==283?" via call":" via address"));
             }
         }else if(n.section==1){
             // Data-to-symbol edges: a live table keeps its targets
@@ -1829,13 +1833,16 @@ static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
                 if(target==SIZE_MAX)continue;
                 if(r.addend<0||(uint64_t)r.addend>nodes[target].size)valid=false;
                 if(weakNames.count(nodes[target].name))continue;
-                markLive(target);
+                markLive(target,n.name+" via data-table");
             }
         }
     }
     if(!valid){stats.skipped=true;stats.skipReason="unexpected object shape, nothing pruned";return stats;}
     for(const auto& n:nodes)if(n.live){
         stats.keptNames.insert(n.name);
+        if(!stats.keepReasons.count(n.name))stats.keepReasons[n.name]=n.reason;
+        stats.keepSizes[n.name]+=n.size;
+        stats.keepSections[n.name]=n.section;
         if(n.isFunc){stats.functionsKept++;stats.textBytesKept+=n.size;}
         else {stats.dataKept++;if(n.section==2||n.section==5)stats.bssBytesKept+=n.size;else stats.dataBytesKept+=n.size;}
     }
@@ -3750,6 +3757,9 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
             gcReport->textBytesTotal=gcStats.textBytesTotal;
             gcReport->textBytesKept=gcStats.textBytesKept;
             gcReport->keptNames=gcStats.keptNames;
+            gcReport->keepReasons=gcStats.keepReasons;
+            gcReport->keepSizes=gcStats.keepSizes;
+            gcReport->keepSections=gcStats.keepSections;
             gcReport->weakPrunedNames=gcStats.weakPrunedNames;
         }
         if(verbose){

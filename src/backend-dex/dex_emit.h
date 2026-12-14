@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -55,13 +56,19 @@ struct DexGcReport {
     // Kept only through a string-constant (reflection) edge.
     size_t reflectionKept = 0;
     std::vector<std::string> prunedNames;  // binary names, input order
+    // R0 keep-alive reasons: kept binary name -> "root" or
+    // "<parent binary> via type-ref|reflection-string|outer-class",
+    // the first edge that reached it; walk parents to a root.
+    std::map<std::string, std::string> keepReasons;
 };
 struct DexGcResult {
     std::vector<DexClass> classes;  // kept, input order preserved
     DexGcReport report;
 };
-DexGcResult pruneDexClasses(std::vector<DexClass> classes,
-                            const std::vector<std::string>& rootBinaryNames);
+DexGcResult pruneDexClasses(
+    std::vector<DexClass> classes,
+    const std::vector<std::string>& rootBinaryNames,
+    const std::map<std::string, std::string>& rootReasons = {});
 
 // Member-level pruning inside kept classes (deep-gc 2026-12-13,
 // peer entry refinement 2026-12-14): unreferenced methods/
