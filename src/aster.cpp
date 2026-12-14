@@ -17204,6 +17204,60 @@ static int runBuildTApk(int argc,char**argv){
     // named build error, never a silently broken package; a
     // ServiceLoader provider with no converted class is named in
     // the log (it may legitimately come from another package).
+
+    // R6 declared-class component reachability (2026-12-14, user
+    // confirmed this matches 结绳 semantics): a manifest component
+    // fragment (@附加清单) whose android:name is the peer class of
+    // the very .t class that declared it (e.g. 简易无障碍 ->
+    // .SimpleAccessibilityService) does not root that class by
+    // itself. If nothing else reaches the declaring class --
+    // native code, DEX closure, class-of -- the component
+    // declaration and its exclusively-referenced resources are
+    // pruned with the class; if the class is reached, both stay.
+    // Manifest permissions are never pruned. AAR components and
+    // fragments naming another class stay unconditional roots.
+    struct ConditionalFragment {
+        size_t fragmentIndex;
+        size_t peerIndex;
+        std::string binary, owner, tag;
+    };
+    std::vector<ConditionalFragment> conditionalFragments;
+    std::set<size_t> conditionalFragmentIdx;
+    std::vector<std::string> conditionalLog;
+    {
+        static const std::set<std::string> kComp = {
+            "activity", "activity-alias", "service", "receiver",
+            "provider"};
+        for (size_t fi = 0; fi < decl.fragments.size(); ++fi) {
+            const auto& fragment = decl.fragments[fi];
+            if (fragment.owner.empty()) continue;
+            aster::manifest::Node node;
+            try {
+                node = aster::manifest::parseFragment(
+                    fragment.content, fragment.mount);
+            } catch (...) {
+                continue;  // generateAxml reports it by name later
+            }
+            if (!kComp.count(node.name)) continue;
+            std::string value = node.attribute("android:name");
+            if (value.empty()) continue;
+            std::string dotted = value;
+            if (dotted[0] == '.') dotted = packageName + dotted;
+            else if (dotted.find('.') == std::string::npos)
+                dotted = packageName + "." + dotted;
+            std::string binary = dotted;
+            for (char& c : binary) if (c == '.') c = '/';
+            for (size_t pi = 0; pi < peers.size(); ++pi) {
+                if (peers[pi].tName == fragment.owner &&
+                    peers[pi].binaryName == binary) {
+                    conditionalFragments.push_back(
+                        {fi, pi, binary, fragment.owner, node.name});
+                    conditionalFragmentIdx.insert(fi);
+                    break;
+                }
+            }
+        }
+    }
     std::vector<std::string> dexStaticRoots;
     std::map<std::string, size_t> dexRootKinds;
     std::map<std::string, std::string> dexRootReasonByBinary;
@@ -17269,8 +17323,10 @@ static int runBuildTApk(int argc,char**argv){
                        binary.rfind("java/", 0) == 0 ||
                        binary.rfind("javax/", 0) == 0;
             };
-            std::function<void(const aster::manifest::Node&)> walkNode =
-                [&](const aster::manifest::Node& node) {
+            std::function<void(const aster::manifest::Node&, bool)>
+                walkNode =
+                [&](const aster::manifest::Node& node,
+                    bool conditional) {
                     static const std::set<std::string> kComponents = {
                         "activity", "activity-alias", "service",
                         "receiver", "provider"};
@@ -17280,8 +17336,14 @@ static int runBuildTApk(int argc,char**argv){
                             std::string value = node.attribute(attr);
                             if (value.empty()) continue;
                             std::string binary = expandDotted(value);
-                            if (defined.count(binary))
-                                addRoot(binary, "manifest");
+                            if (defined.count(binary)) {
+                                // R6: a declared-class component
+                                // does not root its own class.
+                                if (!(conditional &&
+                                      std::string(attr) ==
+                                          "android:name"))
+                                    addRoot(binary, "manifest");
+                            }
                             else if (!isFramework(binary))
                                 throw Error(
                                     "build-t-apk: manifest <" +
@@ -17321,7 +17383,7 @@ static int runBuildTApk(int argc,char**argv){
                         }
                     }
                     for (const auto& child : node.children)
-                        walkNode(child);
+                        walkNode(child, false);
                 };
             if (!decl.applicationName.empty()) {
                 std::string binary = expandDotted(decl.applicationName);
@@ -17333,12 +17395,13 @@ static int runBuildTApk(int argc,char**argv){
                         decl.applicationName + " (" + binary +
                         ") is not defined in the DEX class set");
             }
-            for (const auto& node : decl.components) walkNode(node);
-            for (const auto& fragment : decl.fragments) {
+            for (const auto& node : decl.components) walkNode(node, false);
+            for (size_t fi = 0; fi < decl.fragments.size(); ++fi) {
+                const auto& fragment = decl.fragments[fi];
                 aster::manifest::Node node =
                     aster::manifest::parseFragment(fragment.content,
                                                    fragment.mount);
-                walkNode(node);
+                walkNode(node, conditionalFragmentIdx.count(fi) != 0);
             }
             // Peer, extra_java and P7Runnable roots are NOT
             // static (deep-gc): peers root from native
@@ -18619,6 +18682,114 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         // hierarchy overrides, external supertypes, native
         // registration, or a name the shipped .so holds as a
         // string (JNI/leaf lookup by name), collected below.
+
+        // R6 drop phase: conditional declared-class components
+        // whose declaring peer nothing reached leave the manifest
+        // with the class, together with resources only they
+        // reference. Permissions are untouched. A resource whose
+        // removal would renumber a remaining resource id (native
+        // style-id globals bake those in) is kept, named in the
+        // log -- fail-closed, never a silent id shift.
+        if(!conditionalFragments.empty()){
+            std::set<std::string> keptClassNames;
+            if(haveDexGc)
+                for(const auto& cls:dexGc.classes)
+                    keptClassNames.insert(cls.binaryName);
+            std::set<size_t> dropFragments;
+            std::set<std::string> dropOwners;
+            for(const auto& cf:conditionalFragments){
+                bool reached=keptPeers.count(cf.peerIndex)!=0||
+                    keptClassNames.count(cf.binary)!=0;
+                if(reached){
+                    conditionalLog.push_back(
+                        "declared-class component <"+cf.tag+" "+
+                        cf.binary+"> from "+cf.owner+
+                        " kept (declaring class reachable)");
+                }else{
+                    dropFragments.insert(cf.fragmentIndex);
+                    dropOwners.insert(cf.owner);
+                    conditionalLog.push_back(
+                        "declared-class component <"+cf.tag+" "+
+                        cf.binary+"> from "+cf.owner+
+                        " pruned (declaring class unreachable; "+
+                        "permissions unchanged)");
+                }
+            }
+            if(!dropFragments.empty()){
+                std::string droppedText;
+                std::vector<aster::manifest::Fragment> keptFrags;
+                for(size_t fi=0;fi<decl.fragments.size();++fi){
+                    if(dropFragments.count(fi))
+                        droppedText+=decl.fragments[fi].content;
+                    else keptFrags.push_back(decl.fragments[fi]);
+                }
+                std::string keptText=decl.icon+decl.theme+
+                    decl.windowTheme;
+                for(const auto& f:keptFrags)keptText+=f.content;
+                // Resource owner by key, from the records.
+                std::map<std::string,std::string> resOwner;
+                for(const auto& rec:resourceRecords){
+                    std::string base=rec.value.substr(
+                        rec.value.find_last_of('/')+1);
+                    size_t dot=base.find_last_of('.');
+                    if(dot!=std::string::npos)base=base.substr(0,dot);
+                    resOwner["xml/"+base]=rec.owner;
+                }
+                std::vector<ApkExtras::Resource> keptRes;
+                std::vector<std::string> dropResKeys;
+                for(const auto& res:apkResources){
+                    std::string key=res.type+"/"+res.name;
+                    auto oit=resOwner.find(key);
+                    bool conditionalRes=
+                        oit!=resOwner.end()&&
+                        dropOwners.count(oit->second)&&
+                        droppedText.find("@"+key)!=
+                            std::string::npos&&
+                        keptText.find("@"+key)==std::string::npos;
+                    if(conditionalRes)dropResKeys.push_back(key);
+                    else keptRes.push_back(res);
+                }
+                if(!dropResKeys.empty()){
+                    // Renumber check under the assignment rule
+                    // (types by first appearance from 3, index
+                    // per type): any remaining id that would move
+                    // keeps every conditional resource instead.
+                    std::vector<std::string> types;
+                    std::map<std::string,uint32_t> counts;
+                    bool renumbers=false;
+                    for(const auto& res:keptRes){
+                        if(std::find(types.begin(),types.end(),
+                                     res.type)==types.end())
+                            types.push_back(res.type);
+                        uint32_t typeId=3;
+                        for(size_t i=0;i<types.size();++i)
+                            if(types[i]==res.type)typeId=3+(uint32_t)i;
+                        uint32_t id=(0x7fu<<24)|(typeId<<16)|
+                                    counts[res.type]++;
+                        if(id!=res.expectedId)renumbers=true;
+                    }
+                    if(renumbers){
+                        conditionalLog.push_back(
+                            "conditional resources kept "
+                            "(removal would renumber remaining "
+                            "resource ids)");
+                    }else{
+                        for(const auto& key:dropResKeys){
+                            decl.resourceIds.erase(key);
+                            conditionalLog.push_back(
+                                "resource "+key+
+                                " pruned with its declared-class "
+                                "component");
+                        }
+                        apkResources=std::move(keptRes);
+                    }
+                }
+                decl.fragments=std::move(keptFrags);
+                manifestBytes=aster::manifest::generateAxml(decl);
+            }
+            for(const auto& line:conditionalLog)
+                std::cerr<<"aster build-t-apk: "<<line<<"\n";
+        }
         std::vector<std::string> entryClasses=dexStaticRoots;
         if(haveDexGc){
             std::set<std::string> extraBinaries;
@@ -18738,6 +18909,8 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                <<keptPeers.size()<<" (holder "<<keptHolder
                <<", non-holder "<<(keptPeers.size()-keptHolder)
                <<")\n";
+            for(const auto& line:conditionalLog)
+                rep<<line<<"\n";
             rep<<"\n## DEX classes kept ("<<dexClasses.size()
                <<") with keep-alive reason\n";
             std::map<std::string,std::string> peerName;
