@@ -18886,11 +18886,19 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     if(gcReport.keptNames.count("p7_create_"+idx))
                         joint.methodRoots.insert(
                             {peers[i].binaryName,"<init>","()V"});
-                    if(gcReport.keptNames.count("p7_selftest_"+idx))
+                    if(gcReport.keptNames.count("p7_selftest_"+idx)){
+                        // The self-test calls forwarding and leaf
+                        // DEX methods by name through JNI.
                         for(const auto& pm:peers[i].methods)
                             joint.methodRoots.insert(
                                 {peers[i].binaryName,pm.dexName,
                                  pm.descriptor});
+                        for(const auto& glue:peers[i].leafGlues)
+                            if(!glue.intrinsicUiThread)
+                                joint.methodRoots.insert(
+                                    {peers[i].binaryName,
+                                     glue.dexName,glue.descriptor});
+                    }
                 }
                 for(const std::string& glue:keptGlue)
                     joint.methodRoots.insert(glueMethod[glue]);

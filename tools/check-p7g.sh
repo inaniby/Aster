@@ -403,9 +403,11 @@ assert any("$$Lambda" in c or "$lambda" in c or c.count("$") >= 1
            for c in order), order
 print("shapes.dex classes", order)
 # demo + all-deps APKs (demo counts are post-dex-gc: 877 shipped
-# whole before pruning, 295 reachable from the demo roots;
+# whole before pruning, 295 reachable from the demo roots, 182
+# after joint peer method-level reachability dropped
+# descriptor-only peer mentions;
 # all-deps above builds --no-dex-gc for conversion completeness)
-for path, want_count in ((sys.argv[3], 295), (sys.argv[4], 295),
+for path, want_count in ((sys.argv[3], 182), (sys.argv[4], 183),
                          (sys.argv[5], 1933)):
     z = zipfile.ZipFile(path)
     dex_names = [n for n in z.namelist() if n.endswith(".dex")]
