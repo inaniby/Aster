@@ -14451,8 +14451,8 @@ fn p7_runnable_register(env: ptr) : i32 {
         p7_note_exc(env);
         return 0;
     }
-    p7_native_set(g_p7_runnable_table, 0, "run", "()V",
-                  ptr(p7_runnable_run));
+    let rn: i32 = p7_native_set(g_p7_runnable_table, 0, "run",
+                                "()V", ptr(p7_runnable_run));
     if (p7_register(env, gcls, g_p7_runnable_table, 1) == 0) {
         p4_show_log("p7 submit: Runnable RegisterNatives FAILED");
         return 0;
@@ -15448,11 +15448,19 @@ fn p7_register(env: ptr, cls: ptr, table: ptr, count: i32) : i32 {
     }
     return 1;
 }
-fn p7_native_set(table: ptr, i: i32, name: ptr, sig: ptr, fn_ptr: ptr) : void {
+// Compact table fill (joint peer reachability 2026-12-14): a
+// forwarding glue the joint DEX/native reachability pruned has
+// its address-taken slot weak-patched to null; skip it without
+// consuming a slot so RegisterNatives never sees a null fn_ptr
+// or a name whose DEX method was pruned. Returns the next slot.
+fn p7_native_set(table: ptr, i: i32, name: ptr, sig: ptr, fn_ptr: ptr) : i32 {
+    let z: ptr = 0;
+    if (fn_ptr == z) { return i; }
     let e: ptr = table + i * 24;
     *(e + 0) = name;
     *(e + 8) = sig;
     *(e + 16) = fn_ptr;
+    return i + 1;
 }
 // Bit casts via a stack buffer + typed pointer (a union declared
 // in the bootstrap TU would register into the lowering struct
@@ -15771,16 +15779,16 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                "        return 0;\n"
                "    }\n"
                "    let t: ptr = g_p7_table_" + idx + ";\n";
-        out += "    p7_native_set(t, 0, \"nativeRelease\", \"(J)V\", "
-               "ptr(p7_native_release));\n";
+        out += "    let tn: i32 = 0;\n"
+               "    tn = p7_native_set(t, tn, \"nativeRelease\", "
+               "\"(J)V\", ptr(p7_native_release));\n";
         for (size_t mi = 0; mi < peer.methods.size(); ++mi) {
             const P7PeerMethod& pm = peer.methods[mi];
-            out += "    p7_native_set(t, " + std::to_string(mi + 1) +
-                   ", \"" + p4EscapeAstString(pm.dexName) + "\", \"" +
+            out += "    tn = p7_native_set(t, tn, \"" +
+                   p4EscapeAstString(pm.dexName) + "\", \"" +
                    pm.descriptor + "\", ptr(" + pm.glueFn + "));\n";
         }
-        out += "    if (p7_register(env, gcls, t, " +
-               std::to_string(tableEntries) + ") == 0) {\n"
+        out += "    if (p7_register(env, gcls, t, tn) == 0) {\n"
                "        p4_show_log(\"p7 peer " + peer.tName +
                " RegisterNatives FAILED\");\n"
                "        return 0;\n"
@@ -18514,6 +18522,45 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         aster::GcReport gcReport;
         aster::dex::DexGcResult dexGc;
         bool haveDexGc=false;
+        // Joint peer method-level reachability (2026-12-14): the
+        // class-only DEX closure rooted peers from descriptor
+        // mentions in dead methods, and each kept peer rooted its
+        // whole forwarding table, whose .t methods rooted more
+        // peers (19 peers for a demo that registers 2). Now DEX
+        // classes+members are decided in one worklist
+        // (pruneDexJoint, generated peer classes strict), and
+        // forwarding glue is weak unless the joint pass kept its
+        // DEX native method: the register table fill compacts
+        // null glue out, so a pruned method is neither registered
+        // nor shipped. Kept glue / kept peers only grow from the
+        // native-entry seed, iterated with the slot-weak set to
+        // the same convergence bound. Opt-outs keep the old
+        // passes whole: --no-member-gc, --no-dex-gc and
+        // --no-gc-sections never weaken forwarding glue.
+        const bool jointGc=!noDexGc&&!noGcSections&&!noMemberGc;
+        std::set<std::string> generatedClasses,peerDexNames;
+        std::map<std::string,std::tuple<std::string,std::string,
+                                        std::string>> glueMethod;
+        if(jointGc){
+            for(const auto& peer:peers){
+                generatedClasses.insert(peer.binaryName);
+                for(const auto& extra:peer.extraClasses)
+                    generatedClasses.insert(extra.binaryName);
+                for(const auto& pm:peer.methods){
+                    peerDexNames.insert(pm.dexName);
+                    glueMethod[pm.glueFn]={peer.binaryName,pm.dexName,
+                                           pm.descriptor};
+                }
+                for(const auto& glue:peer.leafGlues)
+                    peerDexNames.insert(glue.dexName);
+            }
+            std::string packageBinary=packageName;
+            for(auto& c:packageBinary)if(c=='.')c='/';
+            generatedClasses.insert(packageBinary+"/peer/P7Runnable");
+        }
+        std::set<std::string> keptGlue;
+        aster::dex::DexJointResult jointResult;
+        bool haveJoint=false;
         // Vtable slot reachability (R2, 2026-12-14): a .t class
         // vtable is one data aggregate whose slots root every
         // method thunk of the class hierarchy （启动窗口： 77 slots
@@ -18544,6 +18591,8 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             std::vector<std::string> gcKeep=gcKeepBase;
             for(size_t i:keptPeers)
                 gcKeep.push_back(peerRegisterSymbol(i));
+            for(const std::string& glue:keptGlue)
+                gcKeep.push_back(glue);
             exportNames={"ANativeActivity_onCreate"};
             if(useRuntime)exportNames.push_back("JNI_OnLoad");
             for(const char* m:kJniMethods)
@@ -18564,6 +18613,10 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                                   std::vector<std::string> all=gcWeak;
                                   all.insert(all.end(),slotWeak.begin(),
                                              slotWeak.end());
+                                  if(jointGc)
+                                      for(const auto& kv:glueMethod)
+                                          if(!keptGlue.count(kv.first))
+                                              all.push_back(kv.first);
                                   return all;
                               }());
             if(!noGcSections&&gcReport.skipped)
@@ -18714,8 +18767,73 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 rootReasons[packageBinary+"/peer/P7Runnable"]=
                     "root:runnable-submit-reachable";
             }
-            dexGc=aster::dex::pruneDexClasses(dexClasses,roots,
-                                              rootReasons);
+            std::set<std::string> newKeptGlue=keptGlue;
+            if(jointGc){
+                aster::dex::DexJointOptions joint;
+                joint.roots=roots;
+                joint.rootReasons=rootReasons;
+                joint.entryClasses=dexStaticRoots;
+                joint.generatedClasses=generatedClasses;
+                // Native name roots: strings the shipped .so
+                // holds (JNI lookup by name), minus peer method
+                // names -- those are rooted explicitly below by
+                // the kept glue that looks them up, never by the
+                // register table strings that merely list them
+                // (the self-rooting half of the amplifier ring).
+                {
+                    std::vector<uint8_t> soRaw=p4ReadBytes(tempSo);
+                    std::string cur;
+                    for(uint8_t c:soRaw){
+                        if(c==0){
+                            if(cur.size()>=2&&
+                               !peerDexNames.count(cur))
+                                joint.nameRoots.insert(cur);
+                            cur.clear();
+                        }else if(c>=0x20&&c<0x7f){
+                            cur.push_back(char(c));
+                        }else if(c>=0x80){
+                            cur.push_back(char(c));
+                        }else cur.clear();
+                        if(cur.size()>256)cur.clear();
+                    }
+                }
+                for(size_t i=0;i<peers.size();++i){
+                    const std::string idx=std::to_string(i);
+                    for(const auto& glue:peers[i].leafGlues)
+                        if(gcReport.keptNames.count(glue.glueFn))
+                            joint.methodRoots.insert(
+                                {peers[i].binaryName,glue.dexName,
+                                 glue.descriptor});
+                    if(gcReport.keptNames.count("p7_create_"+idx))
+                        joint.methodRoots.insert(
+                            {peers[i].binaryName,"<init>","()V"});
+                    if(gcReport.keptNames.count("p7_selftest_"+idx))
+                        for(const auto& pm:peers[i].methods)
+                            joint.methodRoots.insert(
+                                {peers[i].binaryName,pm.dexName,
+                                 pm.descriptor});
+                }
+                for(const std::string& glue:keptGlue)
+                    joint.methodRoots.insert(glueMethod[glue]);
+                jointResult=aster::dex::pruneDexJoint(dexClasses,
+                                                      joint);
+                if(std::getenv("ASTER_JOINT_DEBUG"))
+                    for(const auto& cls:jointResult.classes)
+                        std::cerr<<"joint-debug iter "<<iter<<" "
+                                 <<cls.binaryName<<" methods="
+                                 <<cls.methods.size()<<" reason: "
+                                 <<jointResult.report.keepReasons
+                                       [cls.binaryName]<<"\n";
+                haveJoint=true;
+                dexGc.classes=jointResult.classes;
+                dexGc.report=jointResult.report;
+                for(const auto& kv:glueMethod)
+                    if(jointResult.keptMethods.count(kv.second))
+                        newKeptGlue.insert(kv.first);
+            }else{
+                dexGc=aster::dex::pruneDexClasses(dexClasses,roots,
+                                                  rootReasons);
+            }
             haveDexGc=true;
             std::set<std::string> keptClassNames;
             for(const auto& cls:dexGc.classes)
@@ -18802,9 +18920,11 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     }
                 }
             }
-            if(grown==keptPeers&&newSlotWeak==slotWeak)break;
+            if(grown==keptPeers&&newSlotWeak==slotWeak&&
+               newKeptGlue==keptGlue)break;
             keptPeers=std::move(grown);
             slotWeak=std::move(newSlotWeak);
+            keptGlue=std::move(newKeptGlue);
         }
         if(!noGcSections){
             std::cerr<<"aster build-t-apk: gc-sections kept "
@@ -19014,7 +19134,52 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                      <<"(--no-dex-gc): "<<dexClasses.size()
                      <<" classes shipped whole\n";
         }
-        if(!noMemberGc){
+        if(jointGc&&haveJoint){
+            // Fail closed on a severed joint edge: every kept
+            // leaf glue must find its DEX method, and every kept
+            // peer native method must have live forwarding glue
+            // for the register table to bind. Either missing
+            // would ship a package that fails only when called.
+            for(size_t i=0;i<peers.size();++i){
+                for(const auto& glue:peers[i].leafGlues)
+                    if(gcReport.keptNames.count(glue.glueFn)&&
+                       !jointResult.keptMethods.count(
+                           {peers[i].binaryName,glue.dexName,
+                            glue.descriptor}))
+                        throw Error("build-t-apk: joint-gc pruned "
+                                    "DEX leaf method "+
+                                    peers[i].binaryName+"."+
+                                    glue.dexName+glue.descriptor+
+                                    " whose native glue is kept; "
+                                    "refusing to package");
+                for(const auto& pm:peers[i].methods)
+                    if(jointResult.keptMethods.count(
+                           {peers[i].binaryName,pm.dexName,
+                            pm.descriptor})&&
+                       !gcReport.keptNames.count(pm.glueFn))
+                        throw Error("build-t-apk: joint-gc kept DEX "
+                                    "native method "+
+                                    peers[i].binaryName+"."+
+                                    pm.dexName+pm.descriptor+
+                                    " whose forwarding glue "+
+                                    pm.glueFn+" was pruned; "
+                                    "refusing to package");
+            }
+            const aster::dex::DexMemberGcReport& member=
+                jointResult.member;
+            std::cerr<<"aster build-t-apk: dex member-gc kept "
+                     <<member.methodsKept<<"/"<<member.methodsTotal
+                     <<" methods, "<<member.fieldsKept<<"/"
+                     <<member.fieldsTotal<<" fields (empty methods "
+                     <<member.emptyMethodsPruned<<" pruned/"
+                     <<member.emptyMethodsKept<<" kept, empty "
+                     <<"classes kept "<<member.emptyClassesKept
+                     <<", code pruned "<<member.codeBytesPruned
+                     <<" bytes, joint peer method-level)\n";
+            std::cerr<<"aster build-t-apk: joint-gc forwarding "
+                     <<"glue kept "<<keptGlue.size()<<"/"
+                     <<glueMethod.size()<<"\n";
+        }else if(!noMemberGc){
             std::set<std::string> memberNameRoots;
             {
                 std::vector<uint8_t> soRaw=p4ReadBytes(tempSo);

@@ -7,6 +7,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "backend-dex/dex_model.h"
@@ -103,6 +104,69 @@ DexMemberGcReport pruneDexMembers(
     std::vector<DexClass>& classes,
     const std::vector<std::string>& entryBinaryNames,
     const std::set<std::string>& nameRoots = {});
+
+// Joint class+member reachability (peer method-level, 2026-12-14).
+// The class-only closure above roots a peer class from any type
+// reference in a kept class -- including descriptors of methods
+// nothing calls -- and the kept peer then roots its whole
+// RegisterNatives forwarding table on the native side, whose .t
+// methods root further peers: a self-amplifying ring that kept 19
+// peers / 32 DEX classes for a two-call template demo whose device
+// log registers 2 peers. This pass decides classes and members in
+// one worklist so dead members contribute no edges:
+//
+//   generated classes (compiler peer/holder classes and their
+//   inner classes, named by the caller) are strict: a member is
+//   kept only by an explicit member root (native leaf/forwarding
+//   glue the native link kept), a name root, a code fixup from a
+//   kept method, hierarchy dispatch from a kept method, the
+//   framework surface (public/protected on an external
+//   supertype/interface or an entry class, Object-dispatch,
+//   Serializable/Parcelable/enum names), or peer lifecycle
+//   (<clinit>/nativeRegister/nativeRelease/release/finalize/
+//   mNativeHandle). Abstract/native alone do not keep a generated
+//   member. A generated class is kept only by a strong edge: a
+//   root, a kept class's supertype/interface/outer class, a code
+//   fixup (type/method/field owner) from a kept method, an
+//   annotation or constant value on a kept class/member, a
+//   reflection string in kept code, or a member root. A mere
+//   descriptor mention (parameter/return/field type of a kept
+//   member) does NOT keep a generated class: DEX type_ids may
+//   name undefined classes, ART resolves them lazily, and an
+//   instance of the type can only arrive through a creation or
+//   framework path that is itself a strong edge above.
+//   Non-generated classes keep the conservative rules of the two
+//   passes above (native/abstract kept, descriptor mentions root
+//   non-generated classes), because dependency/extra_java classes
+//   are a Java surface reflection and the framework reach by
+//   rules this pass cannot enumerate. Fail-closed throughout: a
+//   root or member root naming an undefined class/member is an
+//   error, never a silent prune around it.
+struct DexJointOptions {
+    std::vector<std::string> roots;
+    std::map<std::string, std::string> rootReasons;
+    std::vector<std::string> entryClasses;
+    std::set<std::string> nameRoots;
+    std::set<std::string> generatedClasses;
+    // (binary, name, descriptor) members native code reaches by
+    // name with no DEX edge (leaf glue, forwarding glue, create,
+    // self-test). Keeping one keeps its owner class.
+    std::set<std::tuple<std::string, std::string, std::string>>
+        methodRoots;
+    std::set<std::tuple<std::string, std::string, std::string>>
+        fieldRoots;
+};
+struct DexJointResult {
+    std::vector<DexClass> classes;  // kept, members pruned
+    DexGcReport report;
+    DexMemberGcReport member;  // totals over kept classes
+    std::set<std::tuple<std::string, std::string, std::string>>
+        keptMethods;
+    std::set<std::tuple<std::string, std::string, std::string>>
+        keptFields;
+};
+DexJointResult pruneDexJoint(std::vector<DexClass> classes,
+                             const DexJointOptions& options);
 
 // Partition + emit. classes[0] of the result is classes.dex.
 std::vector<DexFile> emitDexFiles(
