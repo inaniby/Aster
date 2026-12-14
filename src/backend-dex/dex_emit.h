@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -62,19 +63,28 @@ struct DexGcResult {
 DexGcResult pruneDexClasses(std::vector<DexClass> classes,
                             const std::vector<std::string>& rootBinaryNames);
 
-// Member-level pruning inside kept classes (deep-gc 2026-12-13):
-// unreferenced methods/fields of a kept class are dropped only
-// when no keep rule can reach them. A member is kept when it is
-// referenced by a kept class's code fixup, is a constructor /
-// <clinit> / native / abstract, overrides or is overridden
-// within the kept hierarchy, is public/protected on a class
-// with an external (framework) supertype or on an entry (root)
-// class, belongs to an annotation type, or is a serialization /
-// Parcelable surface name. Everything else (private and
-// package-private members nothing references, empty or not) is
-// pruned; empty bodies and empty classes are counted in the
-// report whether kept or pruned, so the size accounting names
-// them instead of hiding them in the class total.
+// Member-level pruning inside kept classes (deep-gc 2026-12-13,
+// peer entry refinement 2026-12-14): unreferenced methods/
+// fields of a kept class are dropped only when no keep rule can
+// reach them. A member is kept when it is referenced by a kept
+// class's code fixup, is a constructor / <clinit> / native /
+// abstract, overrides or is overridden within the kept
+// hierarchy, is public/protected on a class with an external
+// (framework) supertype or on an entry (root) class, belongs to
+// an annotation type, is a serialization / Parcelable / enum /
+// Object-dispatch surface name (finalize/clone/toString/equals/
+// hashCode reach any Object subclass through the framework), or
+// its name appears in nameRoots (names the shipped native code
+// holds as strings -- JNI GetMethodID/GetFieldID and leaf
+// lookups resolve members by name with no DEX edge) or as a
+// string constant in a kept class (reflection by name).
+// Everything else nothing references is pruned; empty bodies
+// and empty classes are counted in the report whether kept or
+// pruned, so the size accounting names them instead of hiding
+// them in the class total. Peer classes are NOT entry classes
+// for this pass: an Object-super peer's public Java methods are
+// reachable only through the edges above, and treating every
+// peer as an entry kept all 608 template methods.
 struct DexMemberGcReport {
     size_t methodsTotal = 0, methodsKept = 0;
     size_t fieldsTotal = 0, fieldsKept = 0;
@@ -84,7 +94,8 @@ struct DexMemberGcReport {
 };
 DexMemberGcReport pruneDexMembers(
     std::vector<DexClass>& classes,
-    const std::vector<std::string>& entryBinaryNames);
+    const std::vector<std::string>& entryBinaryNames,
+    const std::set<std::string>& nameRoots = {});
 
 // Partition + emit. classes[0] of the result is classes.dex.
 std::vector<DexFile> emitDexFiles(

@@ -3543,51 +3543,87 @@ void verifyHal(Checker& ck, const Bytes& b, const std::string& name,
         // Export restriction (deep-gc 2026-12-13) hides internal
         // symbols from .dynsym, td_hal_targets included. The HAL
         // contract is still checkable from the shipped bytes:
-        // locate the descriptor table structurally (4x48 bytes,
-        // target_id strings in contract order, flags, arch,
-        // ops pointers to 8-slot tables whose entries resolve
-        // into executable segments, common slots shared across
-        // tables, terminator NULL). This derives from the HAL
-        // descriptor layout, not from emitter symbol tables.
+        // locate the descriptor table structurally (48-byte
+        // descriptors, contract target_id subset in contract
+        // order, flags, arch, ops pointers to 8-slot tables
+        // whose entries resolve into executable segments,
+        // common slots shared across present tables, terminator
+        // NULL). This derives from the HAL descriptor layout,
+        // not from emitter symbol tables.
         uint64_t foundBase = 0;
         int foundCount = 0;
+        std::vector<int> present;  // kTargets indices, in order
         auto strAtPtr = [&](uint64_t slotVa, std::string& out) {
             PtrRes r = resolvePtr(slotVa);
             return r.ok && r.target != 0 &&
                    readCString(r.target, out);
         };
+        // One descriptor at base matching a contract target
+        // (id + arch + flags from the HAL contract table above),
+        // or -1. A shipped package carries a non-empty subset of
+        // the contract targets in contract order, terminated by
+        // a NULL target_id (per-carrier HAL, 2026-12-14: one
+        // descriptor; the standalone HAL image carries all
+        // three). The subset/order/terminator rules come from
+        // the descriptor layout contract, not the emitter.
+        auto descriptorAt = [&](uint64_t base) -> int {
+            std::string id, arch;
+            if (!strAtPtr(base, id)) return -1;
+            for (int i = 0; i < 3; i++) {
+                if (id != kTargets[i].id) continue;
+                if (!strAtPtr(base + 24, arch) ||
+                    arch != "aarch64")
+                    return -1;
+                uint64_t foff = 0;
+                if (!vaddrToOff(base + 8, foff) ||
+                    !b.ok(size_t(foff), 4) ||
+                    b.u32(size_t(foff)) != kTargets[i].flags)
+                    return -1;
+                return i;
+            }
+            return -1;
+        };
         for (auto& l : loads) {
             if (!(l.flags & 2)) continue;  // PF_W: .data table
             for (uint64_t va = l.vaddr;
-                 va + 192 <= l.vaddr + l.filesz; va += 8) {
-                bool match = true;
-                for (int i = 0; i < 3 && match; i++) {
-                    std::string id, arch;
-                    uint64_t base = va + uint64_t(i) * 48;
-                    if (!strAtPtr(base, id) || id != kTargets[i].id)
-                        match = false;
-                    else if (!strAtPtr(base + 24, arch) ||
-                             arch != "aarch64")
-                        match = false;
-                    else {
-                        uint64_t foff = 0;
-                        uint32_t flags = 0;
-                        if (vaddrToOff(base + 8, foff) &&
-                            b.ok(size_t(foff), 4))
-                            flags = b.u32(size_t(foff));
-                        if (flags != kTargets[i].flags) match = false;
-                    }
-                }
-                if (!match) continue;
-                // Terminator: NULL target_id, no relocation.
-                uint64_t term = va + 3 * 48, toff = 0;
-                bool hasRel = false;
-                for (auto& e : rels)
-                    if (e.offset == term) hasRel = true;
-                if (hasRel || !vaddrToOff(term, toff) ||
-                    !b.ok(size_t(toff), 8) || b.u64(size_t(toff)) != 0)
+                 va + 96 <= l.vaddr + l.filesz; va += 8) {
+                int first = descriptorAt(va);
+                if (first < 0) continue;
+                // Maximal table only: a contract descriptor
+                // immediately before means this is a suffix.
+                if (va >= 48 && descriptorAt(va - 48) >= 0)
                     continue;
+                std::vector<int> ids;
+                int prev = -1;
+                bool ok = true;
+                for (int i = 0; i < 4; i++) {
+                    uint64_t base = va + uint64_t(i) * 48;
+                    if (base + 48 > l.vaddr + l.filesz) {
+                        ok = false;
+                        break;
+                    }
+                    int id = descriptorAt(base);
+                    if (id < 0) {
+                        // Terminator: NULL target_id, no reloc.
+                        bool hasRel = false;
+                        for (auto& e : rels)
+                            if (e.offset == base) hasRel = true;
+                        uint64_t toff = 0;
+                        if (hasRel || ids.empty() ||
+                            !vaddrToOff(base, toff) ||
+                            !b.ok(size_t(toff), 8) ||
+                            b.u64(size_t(toff)) != 0)
+                            ok = false;
+                        break;
+                    }
+                    if (id <= prev) { ok = false; break; }
+                    prev = id;
+                    ids.push_back(id);
+                    if (i == 3) ok = false;  // no terminator room
+                }
+                if (!ok) continue;
                 foundBase = va;
+                present = ids;
                 foundCount++;
             }
         }
@@ -3610,15 +3646,18 @@ void verifyHal(Checker& ck, const Bytes& b, const std::string& name,
         ck.pass(P + " targets",
                 "descriptor table at " + hex64(foundBase) +
                     " found structurally (symbol hidden by export "
-                    "restriction), 4 descriptors x 48");
+                    "restriction), " +
+                    num(uint64_t(present.size()) + 1) +
+                    " descriptors x 48 (incl. terminator)");
         // Ops tables: 8 slots each resolving into an executable
         // segment; common slots (alloc/copy/wait_fence/
         // query_info) are the same function in all three
         // tables, driver slots (init/submit/fill_launch, and
         // probe for the Android tables) differ per table.
         uint64_t slotTarget[3][8] = {};
-        for (int i = 0; i < 3; i++) {
-            uint64_t base = foundBase + uint64_t(i) * 48;
+        for (size_t pi = 0; pi < present.size(); pi++) {
+            const int i = present[pi];
+            uint64_t base = foundBase + uint64_t(pi) * 48;
             std::string dispName;
             bool nameOk = strAtPtr(base + 16, dispName) &&
                           !dispName.empty();
@@ -3637,7 +3676,7 @@ void verifyHal(Checker& ck, const Bytes& b, const std::string& name,
                                       "] unverifiable");
                         continue;
                     }
-                    slotTarget[i][slot] = r.target;
+                    slotTarget[pi][slot] = r.target;
                     bool inText = false;
                     for (auto& l : loads)
                         if ((l.flags & 1) && r.target >= l.vaddr &&
@@ -3653,7 +3692,7 @@ void verifyHal(Checker& ck, const Bytes& b, const std::string& name,
             std::string detail;
             for (auto& x : bad)
                 detail += (detail.empty() ? "" : "; ") + x;
-            ck.check(P + " descriptor[" + num(uint64_t(i)) + "] " +
+            ck.check(P + " descriptor[" + num(uint64_t(pi)) + "] " +
                          kTargets[i].id,
                      bad.empty(),
                      bad.empty()
@@ -3669,24 +3708,34 @@ void verifyHal(Checker& ck, const Bytes& b, const std::string& name,
         {
             std::vector<std::string> bad;
             // Slot order probe/init/alloc/copy/submit/
-            // wait_fence/fill_launch/query_info.
+            // wait_fence/fill_launch/query_info. Common slots
+            // are one shared implementation across every
+            // present table; driver slots are per-table.
             for (int slot : {2, 3, 5, 7})
-                if (!(slotTarget[0][slot] == slotTarget[1][slot] &&
-                      slotTarget[1][slot] == slotTarget[2][slot] &&
-                      slotTarget[0][slot] != 0))
-                    bad.push_back(std::string("common slot ") +
-                                  kSlots[slot] +
-                                  " differs across tables");
+                for (size_t pi = 1; pi < present.size(); pi++)
+                    if (slotTarget[pi][slot] !=
+                            slotTarget[0][slot] ||
+                        slotTarget[0][slot] == 0)
+                        bad.push_back(std::string("common slot ") +
+                                      kSlots[slot] +
+                                      " differs across tables");
             for (int slot : {1, 4, 6})
-                if (slotTarget[0][slot] == slotTarget[1][slot] ||
-                    slotTarget[0][slot] == slotTarget[2][slot] ||
-                    slotTarget[1][slot] == slotTarget[2][slot])
-                    bad.push_back(std::string("driver slot ") +
-                                  kSlots[slot] +
-                                  " shared across tables");
-            if (slotTarget[0][0] == slotTarget[1][0])
-                bad.push_back(
-                    "probe slot shared between Android tables");
+                for (size_t a = 0; a < present.size(); a++)
+                    for (size_t c = a + 1; c < present.size(); c++)
+                        if (slotTarget[a][slot] ==
+                            slotTarget[c][slot])
+                            bad.push_back(std::string("driver slot ") +
+                                          kSlots[slot] +
+                                          " shared across tables");
+            for (size_t a = 0; a < present.size(); a++)
+                for (size_t c = a + 1; c < present.size(); c++)
+                    if (std::string(kTargets[present[a]].carrier) !=
+                            "elf" &&
+                        std::string(kTargets[present[c]].carrier) !=
+                            "elf" &&
+                        slotTarget[a][0] == slotTarget[c][0])
+                        bad.push_back(
+                            "probe slot shared between Android tables");
             std::string detail;
             for (auto& x : bad)
                 detail += (detail.empty() ? "" : "; ") + x;
@@ -3696,17 +3745,19 @@ void verifyHal(Checker& ck, const Bytes& b, const std::string& name,
                            "per-table (structural)"
                          : detail);
         }
-        ck.pass(P + " descriptor[3] terminator",
+        ck.pass(P + " descriptor[" +
+                    num(uint64_t(present.size())) + "] terminator",
                 "target_id NULL (structural scan)");
         if (expect.targetId.empty()) {
             ck.pass(P + " expected target",
                     "none forced (descriptors checked as shipped)");
         } else {
-            bool present = false;
-            for (auto& t : kTargets)
-                if (expect.targetId == t.id) present = true;
-            ck.check(P + " expected target", present,
-                     present ? expect.targetId +
+            bool isPresent = false;
+            for (int pi : present)
+                if (expect.targetId == kTargets[pi].id)
+                    isPresent = true;
+            ck.check(P + " expected target", isPresent,
+                     isPresent ? expect.targetId +
                                    " descriptor present "
                                    "(structural)"
                              : "unknown targetId '" +
@@ -3757,10 +3808,41 @@ void verifyHal(Checker& ck, const Bytes& b, const std::string& name,
                 "not name-checkable (structural HAL checks above)");
         return;
     }
-    ck.check(P + " targets", targets->size == 192,
+    // Descriptor count from the symbol size: a non-empty subset
+    // of the contract targets plus the NULL terminator, 48 each
+    // (per-carrier HAL ships 96, the standalone image 192).
+    const uint64_t descCount =
+        targets->size % 48 == 0 && targets->size >= 96 &&
+                targets->size <= 192
+            ? targets->size / 48 - 1
+            : 0;
+    ck.check(P + " targets", descCount >= 1,
              "td_hal_targets at " + hex64(targets->value) + " size " +
-                 num(targets->size) +
-                 " (expected 192 = 4 descriptors x 48)");
+                 num(targets->size) + " (" +
+                 num(descCount) +
+                 " descriptor(s) + terminator x 48)");
+    // Present targets, read from the descriptor ids themselves
+    // and matched against the contract table; an id outside the
+    // contract, or out of contract order, is a failure below
+    // via the per-descriptor checks (t stays the contract row
+    // for the slot, actualIds records what shipped).
+    std::vector<const TargetExp*> presentTargets;
+    {
+        int prev = -1;
+        for (uint64_t i = 0; i < descCount; i++) {
+            PtrRes r = resolvePtr(targets->value + i * 48);
+            std::string id;
+            const TargetExp* row = nullptr;
+            if (r.ok && r.target != 0 &&
+                readCString(r.target, id))
+                for (int k = 0; k < 3; k++)
+                    if (id == kTargets[k].id && k > prev) {
+                        row = &kTargets[k];
+                        prev = k;
+                    }
+            presentTargets.push_back(row);
+        }
+    }
 
     // Expected impl symbol names for one slot of one table. The
     // linux_elf probe slot accepts common or driver prefix.
@@ -3782,7 +3864,9 @@ void verifyHal(Checker& ck, const Bytes& b, const std::string& name,
     };
 
     // ---- ops tables and slots ------------------------------------
-    for (auto& t : kTargets) {
+    for (const TargetExp* tp : presentTargets) {
+        if (!tp) continue;
+        const TargetExp& t = *tp;
         const ElfSym* table = findSym(t.tableSym);
         bool tableOk = table && table->shndx != 0 &&
                        table->size == 64;
@@ -3833,9 +3917,13 @@ void verifyHal(Checker& ck, const Bytes& b, const std::string& name,
 
     // ---- target descriptors --------------------------------------
     std::vector<std::string> actualIds;
-    for (int i = 0; i < 3; i++) {
-        const TargetExp& t = kTargets[i];
-        uint64_t base = targets->value + uint64_t(i) * 48;
+    for (uint64_t i = 0; i < descCount; i++) {
+        static const TargetExp kUnknown = {"<unknown>", "?",
+                                           "<none>", "<none>", 0};
+        const TargetExp& t =
+            presentTargets[size_t(i)] ? *presentTargets[size_t(i)]
+                                      : kUnknown;
+        uint64_t base = targets->value + i * 48;
         std::vector<std::string> bad;
         auto ptrField = [&](uint64_t fieldOff, const char* field,
                             std::string& strOut) -> bool {
@@ -3891,7 +3979,7 @@ void verifyHal(Checker& ck, const Bytes& b, const std::string& name,
         std::string detail;
         for (auto& s : bad)
             detail += (detail.empty() ? "" : "; ") + s;
-        ck.check(P + " descriptor[" + num(uint64_t(i)) + "] " + t.id,
+        ck.check(P + " descriptor[" + num(i) + "] " + t.id,
                  bad.empty(),
                  bad.empty()
                      ? "target_id=" + id + " name='" + dispName +
@@ -3901,7 +3989,7 @@ void verifyHal(Checker& ck, const Bytes& b, const std::string& name,
                      : detail);
     }
     {
-        uint64_t base = targets->value + 3 * 48;
+        uint64_t base = targets->value + descCount * 48;
         bool hasRel = false;
         for (auto& e : rels)
             if (e.offset == base) hasRel = true;
@@ -3912,7 +4000,9 @@ void verifyHal(Checker& ck, const Bytes& b, const std::string& name,
         if (readable) initial = b.u64(size_t(off));
         bool ok = readable && !hasRel && initial == 0;
         PtrRes r = resolvePtr(base);
-        ck.check(P + " descriptor[3] terminator", ok,
+        ck.check(P + " descriptor[" + num(descCount) +
+                     "] terminator",
+                 ok,
                  ok ? "target_id NULL (initial 0, no relocation)"
                     : "target_id not NULL: actual " +
                           (r.ok ? describeVa(r.target)
@@ -4643,19 +4733,26 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
                                             : "") +
                                        "; dlopen-safe TLS model");
     }
-    // GOT-relaxation / weak-site audit (runtime-gc 2026-12-13),
-    // from the AArch64 encoding and the ELF relocation tables
-    // alone: an ADRP X16 / ADD X16,X16,#lo12 pair in executable
-    // PT_LOAD is a global-address sequence. Followed by
-    // LDR X16,[X16] it loads through a GOT slot, and that slot
-    // must carry a dynamic relocation (RELATIVE/GLOB_DAT/
-    // TLSDESC/JUMP_SLOT) or the loader never fills it. Followed
-    // by a NOP it is a relaxed direct address (or, as
-    // MOVZ X16,#0 / NOP, a weak-pruned null), and the direct
-    // target must land inside the loadable image (PT_LOAD file
-    // range, or the .bss tail past it -- bounded by the next
+    // GOT-relaxation / weak-site audit (runtime-gc 2026-12-13,
+    // NOP compaction 2026-12-14), from the AArch64 encoding and
+    // the ELF relocation tables alone: an ADRP X16 /
+    // ADD X16,X16,#lo12 pair in executable PT_LOAD is a
+    // global-address sequence. Followed by LDR X16,[X16] it
+    // loads through a GOT slot, and that slot must carry a
+    // dynamic relocation (RELATIVE/GLOB_DAT/TLSDESC/JUMP_SLOT)
+    // or the loader never fills it. Followed by anything else
+    // the pair itself is the address (relaxed direct, the LDR
+    // compacted away or left as a NOP), and the direct target
+    // must land inside the loadable image (PT_LOAD file range,
+    // or the .bss tail past it -- bounded by the next
     // page-rounded load end plus 16 MiB, far past any .bss this
     // verifier has seen, tight enough to catch a wrong page).
+    // MOVZ X16,#0 counts a weak-pruned null site. The same scan
+    // audits every PC-relative branch (B/BL/B.cond/CBZ/CBNZ/
+    // TBZ/TBNZ): its target must land inside an executable
+    // PT_LOAD -- the independent check that NOP compaction's
+    // branch fixups (or any other .text rewrite) did not leave
+    // a branch pointing outside the code.
     {
         std::set<uint64_t> relocSlots;
         for (auto& rel : elfRels) relocSlots.insert(rel.offset);
@@ -4666,10 +4763,37 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
             if (end > imageHi) imageHi = end;
         }
         uint64_t gotSites = 0, directSites = 0, weakSites = 0;
+        uint64_t branchSites = 0, badBranches = 0, firstBadBranch = 0;
         uint64_t badSites = 0, firstBad = 0;
-        for (auto& l : loads) {
-            if (!(l.flags & 1)) continue;  // PF_X
-            for (uint64_t va = l.vaddr; va + 12 <= l.vaddr + l.filesz;
+        // Scan ranges: SHF_EXECINSTR sections when a section
+        // header table exists (the exec PT_LOAD also covers
+        // .dynsym/.dynstr, whose bytes decode as bogus
+        // branches); exec PT_LOADs otherwise.
+        std::vector<std::pair<uint64_t, uint64_t>> scanRanges;
+        if (shOff != 0 && shEntSize == 64 &&
+            b.ok(size_t(shOff), size_t(shNum) * shEntSize)) {
+            for (uint16_t i = 0; i < shNum; i++) {
+                size_t p = size_t(shOff) + size_t(i) * shEntSize;
+                uint32_t shType = b.u32(p + 4);
+                uint64_t shFlags = b.u64(p + 8);
+                uint64_t shAddr = b.u64(p + 16);
+                uint64_t shSize = b.u64(p + 32);
+                if (shType == 1 && (shFlags & 0x4) && shSize >= 4)
+                    scanRanges.emplace_back(shAddr, shAddr + shSize);
+            }
+        }
+        if (scanRanges.empty())
+            for (auto& l : loads)
+                if (l.flags & 1)
+                    scanRanges.emplace_back(l.vaddr,
+                                            l.vaddr + l.filesz);
+        auto inExec = [&](uint64_t va) {
+            for (auto& r : scanRanges)
+                if (va >= r.first && va < r.second) return true;
+            return false;
+        };
+        for (auto& range : scanRanges) {
+            for (uint64_t va = range.first; va + 12 <= range.second;
                  va += 4) {
                 uint64_t off = 0;
                 if (!vaddrToOff(va, off) || !b.ok(size_t(off), 12))
@@ -4677,8 +4801,39 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
                 uint32_t w0 = b.u32(size_t(off));
                 uint32_t w1 = b.u32(size_t(off) + 4);
                 uint32_t w2 = b.u32(size_t(off) + 8);
-                if (w0 == 0xd2800010u && w1 == 0xd503201fu) {
-                    weakSites++;  // MOVZ X16,#0 / NOP: weak null
+                // PC-relative branch target audit (encoding from
+                // ARM ARM C4, independent of the emitter).
+                {
+                    int64_t imm = 0;
+                    bool isBranch = true;
+                    auto sext = [](uint32_t v, int bits) {
+                        uint32_t sign = 1u << (bits - 1);
+                        return int64_t(int32_t((v ^ sign) - sign));
+                    };
+                    if ((w0 >> 26) == 0x05 || (w0 >> 26) == 0x25)
+                        imm = sext(w0 & 0x3ffffffu, 26) * 4;
+                    else if ((w0 >> 24) == 0x54 && !(w0 & 0x10u))
+                        imm = sext((w0 >> 5) & 0x7ffffu, 19) * 4;
+                    else if (((w0 >> 24) & 0x7eu) == 0x34)
+                        imm = sext((w0 >> 5) & 0x7ffffu, 19) * 4;
+                    else if (((w0 >> 24) & 0x7eu) == 0x36)
+                        imm = sext((w0 >> 5) & 0x3fffu, 14) * 4;
+                    else
+                        isBranch = false;
+                    if (isBranch) {
+                        branchSites++;
+                        uint64_t tgt = uint64_t(int64_t(va) + imm);
+                        if (!inExec(tgt)) {
+                            if (!badBranches) firstBadBranch = va;
+                            badBranches++;
+                        }
+                    }
+                }
+                if (w0 == 0xd2800010u &&
+                    (w1 & 0xffe0001fu) != 0xf2a00010u) {
+                    // MOVZ X16,#0 not building a wide constant:
+                    // weak null site (NOPs compacted away).
+                    weakSites++;
                     continue;
                 }
                 if ((w0 & 0x9f00001fu) != 0x90000010u) continue;
@@ -4696,7 +4851,7 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
                         if (!badSites) firstBad = va;
                         badSites++;
                     }
-                } else if (w2 == 0xd503201fu) {  // NOP: relaxed
+                } else {  // relaxed direct (LDR compacted/NOP)
                     directSites++;
                     if (target < imageLo ||
                         target >= imageHi + (16ull << 20)) {
@@ -4706,7 +4861,7 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
                 }
             }
         }
-        bool addrOk = relaOk && badSites == 0;
+        bool addrOk = relaOk && badSites == 0 && badBranches == 0;
         ck.check(name + " global address sites", addrOk,
                  !relaOk
                      ? "relocation tables unresolvable; GOT sites "
@@ -4718,13 +4873,23 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
                                  "relocation or address outside the "
                                  "image, first at vaddr " +
                                  num(firstBad)
-                           : num(gotSites) + " GOT slot load(s) all "
-                             "relocated, " +
-                                 num(directSites) +
-                                 " relaxed direct address(es) in "
-                                 "image, " +
-                                 num(weakSites) +
-                                 " weak null site(s)");
+                           : badBranches
+                                 ? num(badBranches) +
+                                       " PC-relative branch(es) "
+                                       "target outside executable "
+                                       "PT_LOAD, first at vaddr " +
+                                       num(firstBadBranch)
+                                 : num(gotSites) +
+                                       " GOT slot load(s) all "
+                                       "relocated, " +
+                                       num(directSites) +
+                                       " relaxed direct "
+                                       "address(es) in image, " +
+                                       num(weakSites) +
+                                       " weak null site(s), " +
+                                       num(branchSites) +
+                                       " PC-relative branch(es) "
+                                       "in executable image");
     }
     // P5c HAL structure (ops tables / descriptors / manifest /
     // wrapper call sites), from the same parsed dynsym+relocations.
@@ -5474,17 +5639,25 @@ Report verifyApk(const std::string& path,
                     if (soHasString(m->name) &&
                         soHasString(m->descriptor))
                         continue;
-                    // Lazy registration (deep-gc): nativeRegister
-                    // binds by JNI name lookup, not by the
-                    // RegisterNatives table it installs, so its
-                    // evidence is the Java_<escaped class>_
-                    // <escaped method> export name in the .so
-                    // (JNI spec escaping, as in soHasClassName).
-                    // Any other native method still needs its
-                    // RegisterNatives name/descriptor strings.
+                    // JNI name lookup (JNI spec "Resolving
+                    // Native Method Names"): a native method
+                    // also binds when the .so exports
+                    // Java_<escaped class>_<escaped method>
+                    // (short name; only unambiguous when the
+                    // class declares no other native overload
+                    // of that name). Lazy peer registration
+                    // (nativeRegister) and the carrier
+                    // fallbacks (nativeOnStart/nativeOnFrame
+                    // on the native carrier, whose HAL driver
+                    // carries no dispatch table) bind this
+                    // way; the string evidence above covers
+                    // RegisterNatives tables.
                     bool jniBound = false;
-                    if (m->name == "nativeRegister" &&
-                        m->descriptor == "()V") {
+                    bool overloaded = false;
+                    for (const DefinedMember* o : natives)
+                        if (o != m && o->name == m->name)
+                            overloaded = true;
+                    if (!overloaded) {
                         std::string escaped = "Java_";
                         auto escapeInto = [&](const std::string& in) {
                             for (unsigned char c : in) {

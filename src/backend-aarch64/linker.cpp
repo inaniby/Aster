@@ -1691,6 +1691,9 @@ struct GcStats {
     bool skipped=false; std::string skipReason;
     std::set<std::string> keptNames;
     std::set<std::string> weakPrunedNames;
+    // Weak-patch NOP sites as (object index, offset in that
+    // object's final .text), for NOP compaction in the writer.
+    std::vector<std::pair<size_t,uint64_t>> weakNopSites;
 };
 static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
                                          const std::vector<std::string>& entryRoots,
@@ -1842,9 +1845,9 @@ static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
     // pass does not model skips the whole pass naming the symbol
     // (objects untouched), never a guessed patch.
     std::map<size_t,std::set<uint64_t>> weakDropRelocs; // object -> old text offsets
+    struct WeakPatch { size_t object; uint64_t offset; bool hasLdr; };
+    std::vector<WeakPatch> patches;
     if(!weakNames.empty()){
-        struct WeakPatch { size_t object; uint64_t offset; bool hasLdr; };
-        std::vector<WeakPatch> patches;
         std::vector<std::pair<size_t,uint64_t>> dataZero; // object, .data slot offset
         for(const auto& n:nodes)if(!n.live&&weakNames.count(n.name))
             stats.weakPrunedNames.insert(n.name);
@@ -1946,6 +1949,13 @@ static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
                         ParsedReloc copy=r;copy.offset=mapped;relocs.push_back(std::move(copy));
                     }
                     obj.text.swap(text);obj.relocs.swap(relocs);
+                    for(const auto& p:patches){
+                        if(p.object!=oi)continue;
+                        const uint64_t at=remap(p.offset);
+                        if(at==UINT64_MAX)continue;
+                        stats.weakNopSites.push_back({oi,at+4});
+                        if(p.hasLdr)stats.weakNopSites.push_back({oi,at+8});
+                    }
                 }
             }
         }
@@ -2753,8 +2763,8 @@ std::string ndkLibraryFor(const std::string& s) {
 }
 
 
-void writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
-                          const std::vector<LinkPending>& pendingIn,const SoDynSpec& spec,
+size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
+                          const std::vector<LinkPending>& pendingIn,SoDynSpec spec,
                           // v0.23.54-dev: page size for the loadable segments (see writeElfBytes
                           // for the Android 16 KB reasoning). Default 4096 keeps bytes identical.
                           uint64_t pageSize){
@@ -2871,6 +2881,179 @@ void writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     std::vector<LinkPending> pending=pendingIn;
     std::set<std::string> importFuncSet(spec.importFuncs.begin(),spec.importFuncs.end());
     for(auto& r:pending)if(r.type==283&&importFuncSet.count(r.symbol))r.symbol=pltSymbol(r.symbol);
+
+    // ---- NOP compaction (2026-12-14) ----------------------------------
+    // GOT relaxation turns each hidden definition's ADRP/ADD/LDR
+    // triple into ADRP/ADD/NOP (template: 2,670 NOPs, 10.7 KB of
+    // .text), and the weak patcher leaves MOVZ/NOP[/NOP]. Under
+    // relaxGot those dead instructions are removed outright and
+    // every PC-relative instruction in .text is fixed up by full
+    // decode (B/BL, B.cond, CBZ/CBNZ, TBZ/TBNZ, ADR, LDR literal;
+    // ADRP only at a relocation site, where resolution below
+    // recomputes it). Relocation patch sites are not decoded --
+    // resolveRelocations recomputes them from the (remapped)
+    // symbol offsets -- only their patch offsets move. Anything
+    // the fixer does not model (a PC-relative target outside
+    // .text, a bare ADRP, an addend reaching past a removed
+    // instruction, a removable site that is not a NOP) fails the
+    // link closed naming the offset: a guessed fixup ships a
+    // branch into the wrong instruction. Debug/eh_frame images
+    // keep their NOPs (their address maps are not rewritten).
+    size_t compactedCount=0;
+    std::set<uint64_t> compactedRelaxPatches; // new ADRP patch offsets
+    if(spec.relaxGot&&spec.debugLine.empty()&&spec.debugInfo.empty()&&
+       spec.ehFrame.empty()){
+        if(text.size()%4)throw Error("NOP compaction: .text size "+
+            std::to_string(text.size())+" is not instruction aligned");
+        auto wordAt=[&](uint64_t off)->uint32_t{
+            uint32_t w=0;for(int k=0;k<4;++k)w|=uint32_t(text[(size_t)off+k])<<(k*8);return w;
+        };
+        std::set<uint64_t> patchSites;
+        for(const auto& r:pending)patchSites.insert(r.patch);
+        std::set<uint64_t> removed;
+        std::set<uint64_t> relaxAdrps; // old ADRP offsets whose LDR goes
+        for(const auto& r:pending){
+            if(r.type!=275)continue;
+            if(r.symbol.compare(0,12,"__aster_gat_")!=0)continue;
+            if(!relaxNames.count(r.symbol.substr(12)))continue;
+            if(r.patch+12>text.size()||wordAt(r.patch+8)!=0xf9400210u)
+                throw Error("NOP compaction: relaxed site for '"+
+                    r.symbol.substr(12)+"' does not end in LDR X16,[X16]; refusing to compact");
+            if(!removed.insert(r.patch+8).second)
+                throw Error("NOP compaction: duplicate removable site at .text offset "+
+                    std::to_string(r.patch+8));
+            relaxAdrps.insert(r.patch);
+        }
+        for(uint64_t off:spec.removableNops){
+            if(off%4||off+4>text.size()||wordAt(off)!=0xd503201fu)
+                throw Error("NOP compaction: removable site at .text offset "+
+                    std::to_string(off)+" is not a NOP; refusing to compact");
+            if(!removed.insert(off).second)
+                throw Error("NOP compaction: duplicate removable site at .text offset "+
+                    std::to_string(off));
+        }
+        for(uint64_t off:removed)
+            if(patchSites.count(off))
+                throw Error("NOP compaction: removable site at .text offset "+
+                    std::to_string(off)+" carries a relocation; refusing to compact");
+        if(!removed.empty()){
+            // f(old) = new offset of the instruction at old (a
+            // branch to a removed NOP lands on the next kept
+            // instruction, which is where execution would have
+            // fallen through to anyway).
+            std::vector<uint64_t> removedSorted(removed.begin(),removed.end());
+            auto remap=[&](uint64_t old)->uint64_t{
+                const size_t before=(size_t)(std::lower_bound(
+                    removedSorted.begin(),removedSorted.end(),old)-
+                    removedSorted.begin());
+                return old-4*before;
+            };
+            // An addend into a defined text symbol must not reach
+            // past a removed instruction: resolution computes
+            // newSymbol+addend, which would land 4 bytes late per
+            // removal inside the span.
+            std::map<std::string,std::pair<uint64_t,uint64_t>> textDefs;
+            for(const auto& e:spec.exports)textDefs[e.name]={e.offset,e.size};
+            for(const auto& e:spec.hiddenFuncs)textDefs[e.name]={e.offset,e.size};
+            auto checkAddend=[&](const std::string& sym,int64_t addend){
+                if(addend==0)return;
+                auto it=textDefs.find(sym);
+                if(it==textDefs.end())return;
+                const uint64_t lo=it->second.first;
+                const int64_t target=(int64_t)lo+addend;
+                if(target<0)return;
+                auto r=removed.lower_bound(lo);
+                if(r!=removed.end()&&*r<(uint64_t)target)
+                    throw Error("NOP compaction: relocation addend into '"+
+                        sym+"' reaches past a removed instruction; refusing to compact");
+            };
+            for(const auto& r:pending)checkAddend(r.symbol,r.addend);
+            for(const auto& r:spec.dataRelocs)checkAddend(r.symbol,r.addend);
+            auto signExtend=[&](uint32_t v,int bits)->int64_t{
+                const uint32_t sign=1u<<(bits-1);
+                return int64_t(int32_t((v^sign)-sign));
+            };
+            std::vector<uint8_t> compacted;
+            compacted.reserve(text.size()-4*removed.size());
+            for(uint64_t off=0;off<text.size();off+=4){
+                if(removed.count(off))continue;
+                uint32_t w=wordAt(off);
+                if(!patchSites.count(off)){
+                    // Decode every PC-relative form (AArch64
+                    // encoding, ARM ARM C4): the immediate is
+                    // recomputed from the remapped target.
+                    int64_t target=-1; int immBits=0; int immShift=0;
+                    bool isAdr=false;
+                    if((w>>26)==0x05||(w>>26)==0x25){          // B / BL
+                        target=(int64_t)off+signExtend(w&0x3ffffffu,26)*4;
+                        immBits=26; immShift=0;
+                    }else if((w>>24)==0x54&&!(w&0x10u)){       // B.cond
+                        target=(int64_t)off+signExtend((w>>5)&0x7ffffu,19)*4;
+                        immBits=19; immShift=5;
+                    }else if(((w>>24)&0x7eu)==0x34){           // CBZ/CBNZ
+                        target=(int64_t)off+signExtend((w>>5)&0x7ffffu,19)*4;
+                        immBits=19; immShift=5;
+                    }else if(((w>>24)&0x7eu)==0x36){           // TBZ/TBNZ
+                        target=(int64_t)off+signExtend((w>>5)&0x3fffu,14)*4;
+                        immBits=14; immShift=5;
+                    }else if((w&0x1f000000u)==0x10000000u){    // ADR/ADRP
+                        if(w&0x80000000u)
+                            throw Error("NOP compaction: bare ADRP at .text offset "+
+                                std::to_string(off)+" carries no relocation; refusing to compact");
+                        const uint32_t imm21=((w>>5)&0x7ffffu)<<2|((w>>29)&0x3u);
+                        target=(int64_t)off+signExtend(imm21,21);
+                        isAdr=true;
+                    }else if(((w>>24)&0x3fu)==0x18||((w>>24)&0x3fu)==0x1c){
+                        // LDR literal (GP/SIMD/PRFM)
+                        target=(int64_t)off+signExtend((w>>5)&0x7ffffu,19)*4;
+                        immBits=19; immShift=5;
+                    }
+                    if(target>=0){
+                        if(target>(int64_t)text.size()||(!isAdr&&target%4))
+                            throw Error("NOP compaction: PC-relative target at .text offset "+
+                                std::to_string(off)+" (word "+
+                                std::to_string(w)+", target "+
+                                std::to_string(target)+
+                                ") leaves .text; refusing to compact");
+                        const int64_t delta=(int64_t)remap((uint64_t)target)-
+                                            (int64_t)remap(off);
+                        if(isAdr){
+                            if(delta<-(1ll<<20)||delta>=(1ll<<20))
+                                throw Error("NOP compaction: ADR at .text offset "+
+                                    std::to_string(off)+" out of range after compaction");
+                            const uint32_t imm21=(uint32_t)delta;
+                            w=(w&0x9f00001fu)|((imm21&0x3u)<<29)|
+                              (((imm21>>2)&0x7ffffu)<<5);
+                        }else{
+                            if(delta%4)
+                                throw Error("NOP compaction: branch at .text offset "+
+                                    std::to_string(off)+" misaligned after compaction");
+                            const int64_t imm=delta/4;
+                            const int64_t lim=1ll<<(immBits-1);
+                            if(imm<-lim||imm>=lim)
+                                throw Error("NOP compaction: branch at .text offset "+
+                                    std::to_string(off)+" out of range after compaction");
+                            const uint32_t mask=((1u<<immBits)-1u)<<immShift;
+                            w=(w&~mask)|((uint32_t)imm<<immShift&mask);
+                        }
+                    }
+                }
+                for(int k=0;k<4;++k)compacted.push_back(uint8_t(w>>(k*8)));
+            }
+            text.swap(compacted);
+            for(auto& r:pending)r.patch=remap(r.patch);
+            for(uint64_t off:relaxAdrps)compactedRelaxPatches.insert(remap(off));
+            auto remapExport=[&](SoExport& e){
+                const uint64_t end=e.offset+e.size;
+                e.offset=remap(e.offset);
+                e.size=remap(end)-e.offset;
+            };
+            for(auto& e:spec.exports)remapExport(e);
+            for(auto& e:spec.hiddenFuncs)remapExport(e);
+            if(spec.initOffset>=0)spec.initOffset=(int64_t)remap((uint64_t)spec.initOffset);
+            compactedCount=removed.size();
+        }
+    }
 
     // ---- .dynstr / .dynsym naming ------------------------------------------------------------
     std::string dynstr(1,'\0');
@@ -3294,9 +3477,13 @@ void writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
                 auto it=byPatch.find(r.patch+4);
                 if(it==byPatch.end()||pending[it->second].type!=277||(pending[it->second].symbol!=r.symbol&&pending[it->second].symbol!=base))
                     throw Error("GOT relaxation: ADRP for '"+base+"' is not followed by its ADD lo12; refusing to relax");
-                if(wordAt(r.patch+8)!=0xf9400210u)
+                if(compactedRelaxPatches.count(r.patch)){
+                    // NOP compaction already removed the LDR.
+                }else if(wordAt(r.patch+8)!=0xf9400210u){
                     throw Error("GOT relaxation: address sequence for '"+base+"' does not end in LDR X16,[X16]; refusing to relax");
-                for(int k=0;k<4;++k)text[(size_t)r.patch+8+k]=uint8_t(0xd503201fu>>(k*8)); // NOP
+                }else{
+                    for(int k=0;k<4;++k)text[(size_t)r.patch+8+k]=uint8_t(0xd503201fu>>(k*8)); // NOP
+                }
             }else if(r.type==277){
                 auto it=byPatch.find(r.patch-4);
                 if(r.patch<4||it==byPatch.end()||pending[it->second].type!=275||(pending[it->second].symbol!=r.symbol&&pending[it->second].symbol!=base))
@@ -3496,6 +3683,7 @@ void writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     // Same pattern as writeElfBytes.
     o.close();
     if(!o)throw Error("failed closing shared object: "+path);
+    return compactedCount;
 }
 
 // Link one or more ET_REL *PIC* objects (produced by `build-obj --pic`) into one shared object.
@@ -3543,11 +3731,12 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
     std::vector<ParsedObject> parsedObjects;
     parsedObjects.reserve(inputs.size());
     for(const auto& input:inputs)parsedObjects.push_back(parseObject(input));
+    GcStats gcStats;
     if(gcSections){
         std::vector<std::string> roots={"ANativeActivity_onCreate","main","JNI_OnLoad"};
         roots.insert(roots.end(),gcKeep.begin(),gcKeep.end());
         const std::set<std::string> weakSet(gcWeak.begin(),gcWeak.end());
-        const GcStats gcStats=pruneUnreachableFunctions(parsedObjects,roots,weakSet);
+        gcStats=pruneUnreachableFunctions(parsedObjects,roots,weakSet);
         if(gcReport){
             gcReport->ran=true;
             gcReport->skipped=gcStats.skipped;
@@ -3582,6 +3771,7 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
         }
     }
     std::vector<uint8_t> mergedText,mergedData,mergedRodata,mergedTls;uint64_t mergedBss=0,mergedTbss=0,maxTlsAlign=kTlsBlockAlign,maxRodataAlign=1;
+    std::vector<uint64_t> textBases;
     struct Def{uint64_t off;uint32_t kind;uint64_t size;}; // 0 = .text, 1 = .data, 2 = .bss, 3 = .rodata, 4 = .tdata (TLS), 5 = .tbss (TLS)
     std::map<std::string,Def> definitions;
     std::vector<LinkPending> pending;
@@ -3647,6 +3837,7 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
         while(obj.tbssAlign>1&&mergedTbss%obj.tbssAlign)++mergedTbss;
         const uint64_t tlsBase=mergedTls.size();
         const uint64_t textBase=mergedText.size(),dataBase=mergedData.size(),bssBase=mergedBss,rodataBase=mergedRodata.size();
+        textBases.push_back(textBase);
         // v0.23.52-dev: `__aster_tls_block` is the marker a static image reads
         // PT_TLS's size from. A shared object's PT_TLS is sized by the writer
         // from the merged block, so the marker is dropped rather than becoming
@@ -3921,7 +4112,14 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
         if(ehFdes.empty())mergedEhFrame.clear();
     }
     spec.ehFrame=mergedEhFrame;spec.ehFramePatches=ehPatches;spec.ehFrameFdes=ehFdes;
-    writeSharedObjectDyn(output,mergedText,pending,spec,pageSize);
+    for(const auto& site:gcStats.weakNopSites)
+        if(site.first<textBases.size())
+            spec.removableNops.push_back(textBases[site.first]+site.second);
+    const size_t compacted=writeSharedObjectDyn(output,mergedText,pending,spec,pageSize);
+    if(gcReport)gcReport->compactedNops=compacted;
+    if(verbose&&compacted)
+        std::cout<<"aster: verbose: link-so: NOP compaction removed "<<compacted
+                 <<" dead instruction(s) from .text\n"<<std::flush;
     std::cout<<"Aster v"<<kVersion<<": linked "<<inputs.size()<<" AArch64 ET_REL PIC object(s) into shared object ("<<spec.exports.size()<<" exports, "
         <<spec.importFuncs.size()<<" PLT function imports, "<<spec.importObjects.size()<<" GOT data imports, "<<spec.needed.size()<<" DT_NEEDED, SONAME "<<spec.soname<<"): "<<output<<"\n"<<std::flush;
 }

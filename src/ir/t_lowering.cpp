@@ -1919,23 +1919,6 @@ void finishPrimitive(TLoweringContext& ctx, Function fn) {
     ctx.functionNames.insert(fn.name);
     ctx.result.functions.push_back(std::move(fn));
 }
-E globalIndexRead(const std::string& name, E index,
-                  const TNodePos& pos) {
-    E read = mkExpr(Expr::Index, pos);
-    read->name = name;
-    read->a = std::move(index);
-    return read;
-}
-Stmt globalIndexStore(const std::string& name, E index, E value,
-                      const TNodePos& pos) {
-    Stmt store = mkStmt(Stmt::IndexAssign, pos);
-    store.name = name;
-    store.subs = 1;
-    store.idx = std::move(index);
-    store.expr = std::move(value);
-    return store;
-}
-
 void ensureExcPrimitives(TLoweringContext& ctx, const TNodePos& pos) {
     if (ctx.excPrimitivesDeclared) return;
     ctx.excPrimitivesDeclared = true;
@@ -2060,16 +2043,39 @@ void ensureExcPrimitives(TLoweringContext& ctx, const TNodePos& pos) {
 void ensureEventRegistry(TLoweringContext& ctx, const TNodePos& pos) {
     if (ctx.eventRegistryDeclared) return;
     ctx.eventRegistryDeclared = true;
+    // Capacity semantics unchanged (512 entries, overflow drops
+    // the registration), but the four arrays are arena-allocated
+    // on first registration instead of sitting in .bss: the
+    // template carried 16 KiB of .bss for a registry a Toast
+    // demo barely touches (2026-12-14). The globals are the
+    // array base pointers (null until first register); lookups
+    // bound by count, which stays 0 before allocation, so they
+    // never dereference the null base. Arena memory is
+    // zero-filled and never freed, same lifetime as .bss.
+    ensureArena(ctx, pos);
     constexpr uint32_t kCapacity = 512;
-    addPrimitiveGlobal(ctx, "__aster_cn_t_event_names", Ty::Ptr,
-                       kCapacity);
-    addPrimitiveGlobal(ctx, "__aster_cn_t_event_targets", Ty::Ptr,
-                       kCapacity);
-    addPrimitiveGlobal(ctx, "__aster_cn_t_event_selfs", Ty::Ptr,
-                       kCapacity);
-    addPrimitiveGlobal(ctx, "__aster_cn_t_event_fns", Ty::Ptr,
-                       kCapacity);
+    addPrimitiveGlobal(ctx, "__aster_cn_t_event_names", Ty::Ptr);
+    addPrimitiveGlobal(ctx, "__aster_cn_t_event_targets", Ty::Ptr);
+    addPrimitiveGlobal(ctx, "__aster_cn_t_event_selfs", Ty::Ptr);
+    addPrimitiveGlobal(ctx, "__aster_cn_t_event_fns", Ty::Ptr);
     addPrimitiveGlobal(ctx, "__aster_cn_t_event_count", Ty::I32);
+    // Index read/store through a base-pointer global.
+    auto ptrIndexRead = [&](const std::string& name, E index) {
+        E read = mkExpr(Expr::Index, pos);
+        read->a = mkCast(mkVar(name, pos), tyPtrToElem(Ty::Ptr), pos);
+        read->b = std::move(index);
+        return read;
+    };
+    auto ptrIndexStore = [&](const std::string& name, E index,
+                             E value) {
+        Stmt store = mkStmt(Stmt::FieldAssign, pos);
+        E access = mkExpr(Expr::Index, pos);
+        access->a = mkCast(mkVar(name, pos), tyPtrToElem(Ty::Ptr), pos);
+        access->b = std::move(index);
+        store.idx = std::move(access);
+        store.expr = std::move(value);
+        return store;
+    };
     Ty bytePtr = tyPtrToElem(Ty::U8);
     {
         Function fn = makePrimitive(
@@ -2119,8 +2125,8 @@ void ensureEventRegistry(TLoweringContext& ctx, const TNodePos& pos) {
     auto nameEq = [&](const std::string& indexVar) {
         E call = mkCall("__aster_cn_t_str_eq", pos);
         call->args.push_back(mkCast(
-            globalIndexRead("__aster_cn_t_event_names",
-                            mkVar(indexVar, pos), pos),
+            ptrIndexRead("__aster_cn_t_event_names",
+                         mkVar(indexVar, pos)),
             bytePtr, pos));
         call->args.push_back(
             mkCast(mkVar("__aster_cn_t_name", pos), bytePtr, pos));
@@ -2149,6 +2155,32 @@ void ensureEventRegistry(TLoweringContext& ctx, const TNodePos& pos) {
                               mkNum(0, pos), pos),
                      pos),
             {mkStmt(Stmt::Return, pos)}, {}, pos));
+        // First registration allocates the four arrays from the
+        // arena; allocation failure drops the registration, the
+        // same failure shape as a full registry.
+        {
+            StmtList alloc;
+            for (const char* name :
+                 {"__aster_cn_t_event_names",
+                  "__aster_cn_t_event_targets",
+                  "__aster_cn_t_event_selfs",
+                  "__aster_cn_t_event_fns"})
+                alloc.v.push_back(mkAssignStmt(
+                    name,
+                    mkCallArgs("__aster_cn_t_alloc",
+                               {mkNum(kCapacity * 8, pos)}, pos),
+                    pos));
+            alloc.v.push_back(mkIfStmt(
+                mkBinary(Expr::Eq,
+                         mkVar("__aster_cn_t_event_names", pos),
+                         mkNum(0, pos), pos),
+                {mkStmt(Stmt::Return, pos)}, {}, pos));
+            fn.body.push_back(mkIfStmt(
+                mkBinary(Expr::Eq,
+                         mkVar("__aster_cn_t_event_names", pos),
+                         mkNum(0, pos), pos),
+                std::move(alloc), {}, pos));
+        }
         fn.body.push_back(
             mkLetStmt("__aster_cn_t_i", Ty::I32, mkNum(0, pos), pos));
         Stmt loop = mkStmt(Stmt::While, pos);
@@ -2156,20 +2188,20 @@ void ensureEventRegistry(TLoweringContext& ctx, const TNodePos& pos) {
                              mkVar("__aster_cn_t_event_count", pos),
                              pos);
         std::vector<Stmt> hit;
-        hit.push_back(globalIndexStore(
+        hit.push_back(ptrIndexStore(
             "__aster_cn_t_event_selfs", mkVar("__aster_cn_t_i", pos),
-            mkVar("__aster_cn_t_self", pos), pos));
-        hit.push_back(globalIndexStore(
+            mkVar("__aster_cn_t_self", pos)));
+        hit.push_back(ptrIndexStore(
             "__aster_cn_t_event_fns", mkVar("__aster_cn_t_i", pos),
-            mkVar("__aster_cn_t_fn", pos), pos));
+            mkVar("__aster_cn_t_fn", pos)));
         hit.push_back(mkStmt(Stmt::Return, pos));
         loop.thenBody.push_back(mkIfStmt(
             mkBinary(
                 Expr::And, nameEq("__aster_cn_t_i"),
                 mkBinary(Expr::Eq,
-                         globalIndexRead(
+                         ptrIndexRead(
                              "__aster_cn_t_event_targets",
-                             mkVar("__aster_cn_t_i", pos), pos),
+                             mkVar("__aster_cn_t_i", pos)),
                          mkVar("__aster_cn_t_target", pos), pos),
                 pos),
             std::move(hit), {}, pos));
@@ -2184,23 +2216,22 @@ void ensureEventRegistry(TLoweringContext& ctx, const TNodePos& pos) {
                      mkVar("__aster_cn_t_event_count", pos),
                      mkNum(kCapacity, pos), pos),
             {mkStmt(Stmt::Return, pos)}, {}, pos));
-        fn.body.push_back(globalIndexStore(
+        fn.body.push_back(ptrIndexStore(
             "__aster_cn_t_event_names",
             mkVar("__aster_cn_t_event_count", pos),
-            mkCast(mkVar("__aster_cn_t_name", pos), Ty::Ptr, pos),
-            pos));
-        fn.body.push_back(globalIndexStore(
+            mkCast(mkVar("__aster_cn_t_name", pos), Ty::Ptr, pos)));
+        fn.body.push_back(ptrIndexStore(
             "__aster_cn_t_event_targets",
             mkVar("__aster_cn_t_event_count", pos),
-            mkVar("__aster_cn_t_target", pos), pos));
-        fn.body.push_back(globalIndexStore(
+            mkVar("__aster_cn_t_target", pos)));
+        fn.body.push_back(ptrIndexStore(
             "__aster_cn_t_event_selfs",
             mkVar("__aster_cn_t_event_count", pos),
-            mkVar("__aster_cn_t_self", pos), pos));
-        fn.body.push_back(globalIndexStore(
+            mkVar("__aster_cn_t_self", pos)));
+        fn.body.push_back(ptrIndexStore(
             "__aster_cn_t_event_fns",
             mkVar("__aster_cn_t_event_count", pos),
-            mkVar("__aster_cn_t_fn", pos), pos));
+            mkVar("__aster_cn_t_fn", pos)));
         fn.body.push_back(mkAssignStmt(
             "__aster_cn_t_event_count",
             mkBinary(Expr::Add,
@@ -2232,18 +2263,18 @@ void ensureEventRegistry(TLoweringContext& ctx, const TNodePos& pos) {
                 mkVar("__aster_cn_t_event_count", pos), pos);
             E targetEq = pass == 0
                 ? mkBinary(Expr::Eq,
-                           globalIndexRead(
+                           ptrIndexRead(
                                "__aster_cn_t_event_targets",
-                               mkVar(indexVar, pos), pos),
+                               mkVar(indexVar, pos)),
                            mkVar("__aster_cn_t_target", pos), pos)
                 : mkBinary(Expr::Eq,
-                           globalIndexRead(
+                           ptrIndexRead(
                                "__aster_cn_t_event_targets",
-                               mkVar(indexVar, pos), pos),
+                               mkVar(indexVar, pos)),
                            mkNum(0, pos), pos);
             std::vector<Stmt> hit;
             hit.push_back(mkReturnStmt(
-                globalIndexRead(array, mkVar(indexVar, pos), pos),
+                ptrIndexRead(array, mkVar(indexVar, pos)),
                 pos));
             loop.thenBody.push_back(mkIfStmt(
                 mkBinary(Expr::And, nameEq(indexVar),

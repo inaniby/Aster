@@ -978,7 +978,8 @@ DexGcResult pruneDexClasses(
 
 DexMemberGcReport pruneDexMembers(
     std::vector<DexClass>& classes,
-    const std::vector<std::string>& entryBinaryNames) {
+    const std::vector<std::string>& entryBinaryNames,
+    const std::set<std::string>& nameRoots) {
     constexpr uint32_t kPublic = 0x0001, kPrivate = 0x0002,
                        kProtected = 0x0004, kStatic = 0x0008,
                        kFinal = 0x0010, kNative = 0x0100,
@@ -1011,6 +1012,16 @@ DexMemberGcReport pruneDexMembers(
         byBinary[classes[i].binaryName] = i;
     std::set<std::string> entry(entryBinaryNames.begin(),
                                 entryBinaryNames.end());
+    // Member names held as string constants in kept classes
+    // (reflection / JNI-by-name from Java) plus the caller's
+    // native-string roots. Recomputed each round so a name
+    // string inside a pruned method stops rooting.
+    std::set<std::string> nameKeep = nameRoots;
+    for (const DexClass& cls : classes) {
+        detail::ClassRefs refs = detail::collectClassRefs(cls);
+        for (const std::string& str : refs.strings)
+            nameKeep.insert(str);
+    }
     // Referenced members from code fixups of kept classes. The
     // fixup set is the reference set: the emitter patches every
     // reference operand from a fixup, so a reference without one
@@ -1146,6 +1157,17 @@ DexMemberGcReport pruneDexMembers(
                  m.name == "writeReplace" ||
                  m.name == "readObjectNoData"))
                 keep = true;
+            // Object-dispatch surface: the framework reaches
+            // these through an Object reference on any subclass,
+            // no static edge names the override.
+            if (m.name == "finalize" || m.name == "clone" ||
+                m.name == "toString" || m.name == "equals" ||
+                m.name == "hashCode")
+                keep = true;
+            if ((cls.accessFlags & kEnum) &&
+                (m.name == "values" || m.name == "valueOf"))
+                keep = true;
+            if (nameKeep.count(m.name)) keep = true;
             if (keep) {
                 ++report.methodsKept;
                 if (empty) ++report.emptyMethodsKept;
@@ -1175,6 +1197,7 @@ DexMemberGcReport pruneDexMembers(
             if ((cls.accessFlags & kEnum) &&
                 (f.accessFlags & kEnum))
                 keep = true;
+            if (nameKeep.count(f.name)) keep = true;
             if (keep) {
                 ++report.fieldsKept;
                 keptFields.push_back(f);

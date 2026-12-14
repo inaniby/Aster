@@ -196,6 +196,16 @@ struct SoDynSpec {
     std::vector<std::pair<std::string,uint64_t>> ehFrameFdes;
     uint64_t bssSize=0;
     int64_t initOffset=-1;                         // offset of __aster_init inside .text, or -1
+    // NOP compaction (2026-12-14): .text offsets of NOPs the gc
+    // weak patcher left behind (MOVZ X16,#0 / NOP [/ NOP]), in
+    // merged-text coordinates. Under relaxGot the writer also
+    // removes the LDR of every relaxed ADRP/ADD/LDR triple and
+    // these NOPs, fixing every PC-relative branch by full decode;
+    // a site that is not a NOP, or any PC-relative shape the
+    // fixer does not model, fails the link closed. Empty on
+    // every non-gc path, and compaction only runs under
+    // relaxGot, so historical output is byte-identical.
+    std::vector<uint64_t> removableNops;
 };
 
 bool exprYieldsPtr(const Expr& e,const std::set<std::string>& ptrReturnFns,const std::set<std::string>& arrayNames);
@@ -279,8 +289,10 @@ void writeSharedObject(const std::string& path,std::vector<uint8_t>& text,
                        // only on this path; it has no imports).
                        const std::vector<DataReloc>& dataRelocs={});
 
-void writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
-                          const std::vector<LinkPending>& pendingIn,const SoDynSpec& spec,
+// Returns the number of instructions NOP compaction removed
+// (0 unless relaxGot); callers may ignore it.
+size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
+                          const std::vector<LinkPending>& pendingIn,SoDynSpec spec,
                           // v0.23.54-dev: page size for the loadable segments (see writeElfBytes
                           // for the Android 16 KB reasoning). Default 4096 keeps bytes identical.
                           uint64_t pageSize=4096);
@@ -311,6 +323,9 @@ struct GcReport {
     // edge reached and were pruned; their address-taken sites
     // were patched to null.
     std::set<std::string> weakPrunedNames;
+    // Instructions NOP compaction removed from .text (relaxed
+    // LDRs + weak-patch NOPs); 0 when compaction did not run.
+    size_t compactedNops=0;
 };
 
 void linkSharedObjects(const std::vector<std::string>& inputs,const std::string& output,

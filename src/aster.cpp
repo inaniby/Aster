@@ -10718,29 +10718,122 @@ static std::string p5RuntimeDir(const std::string& cliDir,
     if(hasRuntime("src/runtime"))return "src/runtime";
     return "";
 }
-static std::string p5AmalgamateRuntime(const std::string& dir){
+// Per-carrier HAL (2026-12-14): a package ships exactly one
+// carrier, so the amalgamation carries only that carrier's HAL
+// driver and ops table; the other Android driver and the Linux
+// ELF reservation stay out (their impl functions, helper chains
+// and descriptor strings were ~4-11 KB of .text per package).
+// td_hal_common.ast stays the three-target source of truth for
+// the standalone HAL checks; here its table section is cut down
+// to the one descriptor + terminator by exact-anchor surgery,
+// and any anchor that does not match fails the build closed
+// naming it -- a silently half-cut table would probe/select a
+// driver that is not in the package. td_hal_probe of a target
+// the package does not carry returns null / E_UNSUPPORTED,
+// which is the documented miss semantics.
+static std::string p5HalForCarrier(std::string src,
+                                   const std::string& carrier,
+                                   const std::string& file){
+    const std::string keep=carrier=="native"?"android_native"
+                                            :"android_activity";
+    auto cut=[&](const std::string& begin,const std::string& end){
+        size_t b=src.find(begin);
+        if(b==std::string::npos)
+            throw Error("build-t-apk: HAL per-carrier cut: anchor '"+
+                        begin+"' not found in "+file+
+                        "; refusing to guess the table shape");
+        size_t e=src.find(end,b);
+        if(e==std::string::npos)
+            throw Error("build-t-apk: HAL per-carrier cut: anchor '"+
+                        end+"' not found after '"+begin+"' in "+
+                        file+"; refusing to guess the table shape");
+        src.erase(b,e+end.size()-b);
+    };
+    if(file=="td_hal_common.ast"){
+        // Descriptor struct: carrier + terminator only.
+        size_t b=src.find("struct TdHalTargets {");
+        size_t e=b==std::string::npos?b:src.find("}\n",b);
+        if(b==std::string::npos||e==std::string::npos)
+            throw Error("build-t-apk: HAL per-carrier cut: "
+                        "TdHalTargets struct not found in "+file);
+        src.replace(b,e+2-b,
+            "struct TdHalTargets {\n    carrier: TdHalTarget, "
+            "terminator: TdHalTarget\n}\n");
+        // Ops tables of the drivers this package does not carry.
+        for(const char* other:{"android_native","android_activity",
+                               "linux_elf"}){
+            if(keep==other)continue;
+            cut("let td_hal_ops_table_"+std::string(other)+
+                    ": TdHalOps = TdHalOps {",
+                "};\n");
+        }
+        // Descriptor entries likewise (terminator stays).
+        for(const char* id:{"android-native-aarch64",
+                            "android-activity-aarch64",
+                            "linux-elf-aarch64"}){
+            const std::string want=carrier=="native"
+                ?"android-native-aarch64":"android-activity-aarch64";
+            if(want==id)continue;
+            size_t at=src.find("\""+std::string(id)+"\"");
+            size_t blk=at==std::string::npos
+                ?at:src.rfind("    TdHalTarget {",at);
+            size_t end=at==std::string::npos
+                ?at:src.find("    },\n",at);
+            if(at==std::string::npos||blk==std::string::npos||
+               end==std::string::npos)
+                throw Error("build-t-apk: HAL per-carrier cut: "
+                            "descriptor for "+std::string(id)+
+                            " not found in "+file);
+            src.erase(blk,end+7-blk);
+        }
+        // Scan bound follows the descriptor count.
+        size_t scan=src.find("while (i < 4)");
+        if(scan==std::string::npos)
+            throw Error("build-t-apk: HAL per-carrier cut: "
+                        "descriptor scan bound not found in "+file);
+        src.replace(scan,13,"while (i < 2)");
+    }else if(file=="td_hal_m2.ast"){
+        // M2 host probe-all-three becomes probe-the-carried-one:
+        // the other targets are not in this package, and probing
+        // them is a documented miss, not a self-test failure.
+        cut("    if (td_hal_probe(\"android-native-aarch64\") == ptr(0) ||",
+            "    }\n");
+        size_t at=src.find("    if (td_hal_probe(\"no-such-target\")");
+        if(at==std::string::npos)
+            throw Error("build-t-apk: HAL per-carrier cut: M2 "
+                        "probe anchor not found in "+file);
+        src.insert(at,
+            "    if (td_hal_probe(target_id) == ptr(0)) {\n"
+            "        td_hal_m2_log_fail(1, 0);\n"
+            "        return 0;\n"
+            "    }\n");
+    }
+    return src;
+}
+static std::string p5AmalgamateRuntime(const std::string& dir,
+                                       const std::string& carrier){
     // Runtime common+r1..r8, then the P5c HAL module (src/hal,
     // sibling of src/runtime) in the same single-source merge:
-    // common, the three drivers, M2. The HAL tables are address-
-    // valued aggregate globals, so they land in the .so as .data
-    // bytes + RELATIVE relocations (see src/hal/README.md).
+    // common (cut to this carrier, see p5HalForCarrier), the one
+    // carrier driver, M2. The HAL tables are address-valued
+    // aggregate globals, so they land in the .so as .data bytes
+    // + RELATIVE relocations (see src/hal/README.md).
     std::vector<std::pair<std::string,std::string>> files;
     files.push_back({dir,"td_runtime_common.ast"});
     for(int i=1;i<=8;++i)
         files.push_back({dir,"td_runtime_r"+std::to_string(i)+".ast"});
-    for(const char* name:{"td_hal_common.ast",
-                          "td_hal_android_native.ast",
-                          "td_hal_android_activity.ast",
-                          "td_hal_linux_elf.ast","td_hal_m2.ast"})
-        files.push_back({dir+"/../hal",name});
+    files.push_back({dir+"/../hal","td_hal_common.ast"});
+    files.push_back({dir+"/../hal",carrier=="native"
+        ?"td_hal_android_native.ast":"td_hal_android_activity.ast"});
+    files.push_back({dir+"/../hal","td_hal_m2.ast"});
     std::vector<std::string> sources;
     for(const auto& file:files){
         std::ifstream in(file.first+"/"+file.second);
         if(!in)throw Error("build-t-apk: cannot read runtime/HAL source "+
                            file.first+"/"+file.second);
-        sources.push_back(std::string(
+        sources.push_back(p5HalForCarrier(std::string(
             std::istreambuf_iterator<char>(in),
-            std::istreambuf_iterator<char>()));
+            std::istreambuf_iterator<char>()),carrier,file.second));
     }
     auto declName=[&](const std::string& line,const std::string& kw,
                       std::string& name)->bool{
@@ -17504,6 +17597,17 @@ static int runBuildTApk(int argc,char**argv){
                {"td_on_overlay_touch"});
         receiverDefined=classDefined("TieDirectReceiver");
         weaken(!receiverDefined,{"td_on_broadcast"});
+        // Event registry dispatch (2026-12-14): td_event_register
+        // has no caller in the shipped runtime/bootstrap, so the
+        // registry scan behind td_event_fire/has_handler can
+        // never find a handler in a package. The dispatch entry
+        // points sit in a data table (weak edges); the only
+        // strong edge is td_event_register itself re-arming the
+        // table, so a future registration path keeps them and
+        // today's packages prune the scan, the registry arrays
+        // and the log-pointer builder only it used.
+        gcWeak.push_back("td_event_dispatch_registered");
+        gcWeak.push_back("td_event_has_registered");
     }
     std::string bootstrap;
     bootstrap+="extern fn __android_log_print(prio: i32, tag: ptr, fmt: ptr) : i32;\n";
@@ -17611,15 +17715,18 @@ let g_p4_itoa_idx: i32 = 0;
 // noted here (carrier Activity, peer slot refs, leaf ptr
 // returns, conversion global refs, Java->native forwarding
 // arguments, submit/runnable/class-of/exception refs).
-// Direct-mapped 4096 slots: a collision evicts, which only
-// downgrades resolution to the carrier fallback or a
-// fail-closed log -- never to probing an untrusted pointer.
-// An unnoted value is treated as a native half, full stop.
-let g_p7_known_refs: u8[32768] = 0;
+// Direct-mapped 1024 slots (4096 until 2026-12-14; the live
+// set is the carrier, retained peer slot refs and in-flight
+// leaf/conversion refs -- dozens, not thousands): a collision
+// evicts, which only downgrades resolution to the carrier
+// fallback or a fail-closed log -- never to probing an
+// untrusted pointer. An unnoted value is treated as a native
+// half, full stop.
+let g_p7_known_refs: u8[8192] = 0;
 fn p7_known_slot(ref: ptr) : i32 {
     let h: i64 = i64(ref) / 16;
-    h = h % 4096;
-    if (h < 0) { h = h + 4096; }
+    h = h % 1024;
+    if (h < 0) { h = h + 1024; }
     return i32(h) * 8;
 }
 fn p7_note_known_ref(ref: ptr) : ptr {
@@ -18173,7 +18280,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                         "or --no-runtime for the P4 bootstrap only)");
         std::cerr<<"aster build-t-apk: splicing .ast runtime from "
                  <<dir<<" (single-source amalgamation, own TU)\n";
-        runtimeSource=p5AmalgamateRuntime(dir);
+        runtimeSource=p5AmalgamateRuntime(dir,carrier);
         std::string prelude;
         for(int i=0;i<13;++i){
             prelude+="let __td_jni_class_"+std::to_string(i)+
@@ -18482,10 +18589,14 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         }
         // Final DEX class set: prune result, or the whole set
         // under --no-dex-gc. Member pruning and debug strip are
-        // independent defaults with their own opt-outs.
+        // independent defaults with their own opt-outs. Entry
+        // classes for member pruning are the static roots only
+        // (carrier/manifest): kept peers are not entries, their
+        // public members survive through DEX references,
+        // hierarchy overrides, external supertypes, native
+        // registration, or a name the shipped .so holds as a
+        // string (JNI/leaf lookup by name), collected below.
         std::vector<std::string> entryClasses=dexStaticRoots;
-        for(size_t i:keptPeers)
-            entryClasses.push_back(peers[i].binaryName);
         if(haveDexGc){
             std::set<std::string> extraBinaries;
             for(const auto& cls:extraJava.classes)
@@ -18512,8 +18623,27 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                      <<" classes shipped whole\n";
         }
         if(!noMemberGc){
+            std::set<std::string> memberNameRoots;
+            {
+                std::vector<uint8_t> soRaw=p4ReadBytes(tempSo);
+                std::string cur;
+                for(uint8_t c:soRaw){
+                    if(c==0){
+                        if(cur.size()>=2)memberNameRoots.insert(cur);
+                        cur.clear();
+                    }else if(c>=0x20&&c<0x7f){
+                        cur.push_back(char(c));
+                    }else if(c>=0x80){
+                        cur.push_back(char(c)); // UTF-8 name bytes
+                    }else{
+                        cur.clear();
+                    }
+                    if(cur.size()>256)cur.clear();
+                }
+            }
             aster::dex::DexMemberGcReport member=
-                aster::dex::pruneDexMembers(dexClasses,entryClasses);
+                aster::dex::pruneDexMembers(dexClasses,entryClasses,
+                                            memberNameRoots);
             std::cerr<<"aster build-t-apk: dex member-gc kept "
                      <<member.methodsKept<<"/"<<member.methodsTotal
                      <<" methods, "<<member.fieldsKept<<"/"

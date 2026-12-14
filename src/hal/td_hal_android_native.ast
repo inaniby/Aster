@@ -482,26 +482,6 @@ fn td_hal_impl_android_native_probe(target_id: ptr) : ptr {
     return desc;
 }
 
-// Best-effort SDK_INT capture for query_info; failure leaves 0 and
-// is not an init failure (the platform is already up by then).
-fn td_hal_capture_sdk(env: ptr) : void {
-    if (env == ptr(0)) { return; }
-    let cls: ptr = td_jni_find_class(env, "android/os/Build$VERSION");
-    if (cls == ptr(0)) { td_jni_clear_exception(env); return; }
-    let field: ptr = td_jni_get_static_field_id(env, cls, "SDK_INT", "I");
-    if (field == ptr(0)) {
-        td_jni_clear_exception(env);
-        td_jni_delete_local_ref(env, cls);
-        return;
-    }
-    g_td_hal_sdk_api = i64(td_jni_get_static_int_field(env, cls, field));
-    if (td_jni_check_exception(env) != 0) {
-        td_jni_clear_exception(env);
-        g_td_hal_sdk_api = 0;
-    }
-    td_jni_delete_local_ref(env, cls);
-}
-
 fn td_hal_impl_android_native_init(ctx: ptr) : i32 {
     if (ctx == ptr(0)) { return td_hal_fail(TD_HAL_E_BADARG); }
     let native_activity: ptr = load_ptr(td_hal_at(ctx, 32));

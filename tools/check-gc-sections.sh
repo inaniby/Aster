@@ -54,6 +54,16 @@
 # dedup across TUs. verify-t-apk audits global-address sites
 # independently (GOT loads must carry a relocation, relaxed
 # targets must land in the image).
+# Round 5 (section 9, 2026-12-14): NOP compaction removes the
+# relaxed LDRs and weak-patch NOPs outright (full PC-relative
+# decode fixup in the linker, branch-target audit in the
+# verifier); HAL ships only the package carrier's driver/table;
+# peer classes stop being member-gc entries (public members
+# survive via DEX refs/overrides/external supertypes/native
+# registration/name strings); the event-registry dispatch
+# weak-prunes when registration is unreachable; known_refs and
+# the .t event registry shrink out of .bss (1024 slots, arena
+# lazy allocation at unchanged capacity).
 set -eu
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 cd "$REPO"
@@ -94,6 +104,7 @@ OLD_NO_NATIVE_GC=0
 OLD_NO_DEX_GC=0
 OLD_NO_DEEP_GC=0
 OLD_NO_RUNTIME_GC=0
+OLD_NO_ROUND5=0
 if [ -n "${ASTER_OLD:-}" ]; then
     if ! "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--no-gc-sections"; then
         OLD_NO_NATIVE_GC=1
@@ -107,6 +118,9 @@ if [ -n "${ASTER_OLD:-}" ]; then
     if ! "$ASTER_OLD" --help 2>&1 | grep -q -- "--gc-weak"; then
         OLD_NO_RUNTIME_GC=1
     fi
+    # Round 5 has no new flag; the greeting build log line is
+    # the capability probe, checked in section 9 itself.
+    OLD_NO_ROUND5=1
 fi
 
 # Independent ELF64 reader (section headers + .dynsym + .rela.dyn
@@ -750,8 +764,8 @@ fi
 # exported entry. Independent decode (AArch64 encodings + ELF
 # section headers): shared output must not contain a long
 # STRB WZR run, and under --export-only the .got/.rela.dyn must
-# shrink to the exported/imported residue with ADRP+ADD+NOP
-# direct sites present.
+# shrink to the exported/imported residue with ADRP+ADD direct
+# sites present (the LDR is compacted away, section 9).
 cat > "$WORK/rtgc.ast" <<'EOF'
 let counter: i32 = 0;
 let table: i32[4] = 10;
@@ -815,7 +829,7 @@ assert facts["strb_wzr_run"] < 16, facts          # was 512
 assert facts["str_xzr_sp"] >= 60, facts           # 512/8 wide stores
 assert facts[".got"] <= 64, facts                 # hidden globals: no slots
 assert facts[".rela.dyn"] <= 24 * 4, facts        # no RELATIVE per global
-assert facts["nop"] >= 2, facts                   # relaxed LDR -> NOP
+assert facts["nop"] == 0, facts                   # relaxed LDR compacted away
 print("rtgc fixture facts ok")
 PYEOF
 pass "wide fills + GOT relaxation: no STRB run, .got/.rela.dyn residue only"
@@ -876,7 +890,7 @@ pass "weak gc: address-taken pruned+null-patched, control rooted, call keeps"
     examples/t-greeting/main.t -o "$WORK/greeting-rtgc.apk" \
     > "$WORK/greeting-rtgc.out" 2>&1 \
     || { cat "$WORK/greeting-rtgc.out"; fail "greeting rtgc build"; }
-grep -q "weak-pruned 15 optional carrier handler" \
+grep -q "weak-pruned 17 optional carrier handler" \
     "$WORK/greeting-rtgc.out" \
     || { grep weak "$WORK/greeting-rtgc.out"; fail "carrier weak line missing"; }
 for h in td_on_debug_log td_on_page_finished td_on_tts_init \
@@ -972,5 +986,232 @@ PYEOF
     fi
     pass "old binary: STRB fill run, GOT slot per global, no --gc-weak, 1 MiB arena cap"
 fi
+
+# --- 9. round 5: NOP compaction, per-carrier HAL, member roots --
+# Compaction fixture: loops and branches crossing relaxed
+# global-address sites (forward b.cond, backward loop branch,
+# unconditional B), plus a weak address site. Independent
+# decode: no ADRP/ADD/NOP triple and no MOVZ/NOP pair may
+# remain, every PC-relative branch target must land inside
+# .text, and the verbose line must name the removed count.
+cat > "$WORK/compact.ast" <<'EOF'
+let counter: i32 = 0;
+let table: i32[8] = 3;
+fn opt_fn() : i32 { return 5; }
+struct Ops { run: fn() : i32 }
+let ops: Ops = Ops { opt_fn };
+fn work(n: i32) : i32 {
+    let acc: i32 = 0;
+    let i: i32 = 0;
+    while (i < n) {
+        counter = counter + table[i & 7];
+        if ((i & 1) == 0) {
+            acc = acc + counter;
+        } else {
+            acc = acc - table[3];
+        }
+        i = i + 1;
+    }
+    if (acc > 1000000) { return acc; }
+    counter = acc;
+    return acc + counter;
+}
+fn ANativeActivity_onCreate(a: ptr, b: ptr, c: i64) : void {
+    let p: i64 = i64(ops.run);
+    let r: i32 = work(40);
+    counter = r + i32(p);
+}
+EOF
+"$ASTER" build-obj --pic "$WORK/compact.ast" -o "$WORK/compact.o" >/dev/null
+"$ASTER" link-so --gc-sections --verbose --gc-weak opt_fn \
+    --export-only ANativeActivity_onCreate "$WORK/compact.o" \
+    -o "$WORK/compact.so" > "$WORK/compact.out" 2>&1 \
+    || { cat "$WORK/compact.out"; fail "compact link-so"; }
+grep -q "NOP compaction removed" "$WORK/compact.out" \
+    || { cat "$WORK/compact.out"; fail "compaction line missing"; }
+cat > "$WORK/compactprobe.py" <<'PYEOF'
+import struct, sys
+d = open(sys.argv[1], "rb").read()
+shoff = struct.unpack_from("<Q", d, 0x28)[0]
+shentsize, shnum, shstrndx = struct.unpack_from("<HHH", d, 0x3a)
+secs = []
+for i in range(shnum):
+    name, typ = struct.unpack_from("<II", d, shoff + i * shentsize)
+    addr, off, size = struct.unpack_from("<QQQ", d, shoff + i * shentsize + 16)
+    secs.append((name, addr, off, size))
+stroff = struct.unpack_from("<Q", d, shoff + shstrndx * shentsize + 24)[0]
+def secname(n):
+    return d[stroff + n:d.index(b"\0", stroff + n)].decode()
+byname = {secname(n): (a, o, s) for n, a, o, s in secs}
+addr, off, size = byname[".text"]
+words = struct.unpack_from("<%dI" % (size // 4), d, off)
+print("text_size", size)
+print("nop", sum(1 for w in words if w == 0xd503201f))
+triples = sum(1 for i in range(len(words) - 2)
+              if (words[i] & 0x9f00001f) == 0x90000010
+              and (words[i + 1] & 0xff8003ff) == 0x91000210
+              and words[i + 2] == 0xd503201f)
+print("adrp_add_nop", triples)
+print("movz_nop", sum(1 for i in range(len(words) - 1)
+                      if words[i] == 0xd2800010
+                      and words[i + 1] == 0xd503201f))
+def sext(v, bits):
+    sign = 1 << (bits - 1)
+    return (v ^ sign) - sign
+bad = branches = 0
+for i, w in enumerate(words):
+    imm = None
+    if (w >> 26) in (0x05, 0x25):
+        imm = sext(w & 0x3ffffff, 26) * 4
+    elif (w >> 24) == 0x54 and not (w & 0x10):
+        imm = sext((w >> 5) & 0x7ffff, 19) * 4
+    elif ((w >> 24) & 0x7e) == 0x34:
+        imm = sext((w >> 5) & 0x7ffff, 19) * 4
+    elif ((w >> 24) & 0x7e) == 0x36:
+        imm = sext((w >> 5) & 0x3fff, 14) * 4
+    if imm is not None:
+        branches += 1
+        tgt = i * 4 + imm
+        if tgt < 0 or tgt >= size or tgt % 4:
+            bad += 1
+print("branches", branches)
+print("bad_branches", bad)
+PYEOF
+python3 "$WORK/compactprobe.py" "$WORK/compact.so" > "$WORK/compact.probe"
+cat "$WORK/compact.probe"
+python3 - "$WORK/compact.probe" <<'PYEOF'
+import sys
+facts = dict((p[0], int(p[1])) for p in
+             (line.split() for line in open(sys.argv[1])))
+assert facts["nop"] == 0, facts
+assert facts["adrp_add_nop"] == 0, facts
+assert facts["movz_nop"] == 0, facts
+assert facts["branches"] >= 4, facts
+assert facts["bad_branches"] == 0, facts
+print("compaction fixture facts ok")
+PYEOF
+pass "NOP compaction: relaxed/weak NOPs removed, branches land in .text"
+
+# Per-carrier HAL + event dispatch + .bss: greeting inspection
+# builds (--export-all --no-strip) name the driver impls in
+# .dynsym. The activity package must carry no native/linux
+# driver impl and no event-registry dispatch; the native
+# package no activity/linux impl. Verify must PASS with the
+# one-descriptor structural table on both carriers.
+for carrier in activity native; do
+    "$ASTER" build-t-apk --carrier $carrier --export-all --no-strip \
+        --package com.example.greeting --label 问候 \
+        --so-name greeting examples/t-greeting/main.t \
+        -o "$WORK/greeting-$carrier-inspect.apk" \
+        > "$WORK/greeting-$carrier-inspect.out" 2>&1 \
+        || { cat "$WORK/greeting-$carrier-inspect.out"; \
+             fail "greeting $carrier inspect build"; }
+    "$ASTER" verify-t-apk "$WORK/greeting-$carrier-inspect.apk" \
+        > "$WORK/greeting-$carrier-inspect.verify" 2>&1 \
+        || { cat "$WORK/greeting-$carrier-inspect.verify"; \
+             fail "greeting $carrier inspect verify"; }
+    grep -q "hal descriptor\[0\]" \
+        "$WORK/greeting-$carrier-inspect.verify" \
+        || fail "greeting $carrier verify lacks HAL descriptor"
+    grep -q "hal descriptor\[1\] terminator" \
+        "$WORK/greeting-$carrier-inspect.verify" \
+        || fail "greeting $carrier HAL table is not one descriptor"
+done
+python3 "$WORK/elfprobe.py" "$WORK/greeting-activity-inspect.apk" \
+    td_hal_impl_android_native_init td_hal_impl_linux_elf_init \
+    td_event_dispatch_registered g_td_events td_log_buf_ptr \
+    g_p7_known_refs > "$WORK/hal-activity.probe"
+cat "$WORK/hal-activity.probe"
+for sym in td_hal_impl_android_native_init td_hal_impl_linux_elf_init \
+           td_event_dispatch_registered g_td_events td_log_buf_ptr; do
+    grep -q "^count $sym 0$" "$WORK/hal-activity.probe" \
+        || fail "activity package still carries $sym"
+done
+python3 "$WORK/elfprobe.py" "$WORK/greeting-native-inspect.apk" \
+    td_hal_impl_android_activity_init td_hal_impl_linux_elf_init \
+    > "$WORK/hal-native.probe"
+cat "$WORK/hal-native.probe"
+for sym in td_hal_impl_android_activity_init td_hal_impl_linux_elf_init; do
+    grep -q "^count $sym 0$" "$WORK/hal-native.probe" \
+        || fail "native package still carries $sym"
+done
+pass "per-carrier HAL: one driver/table per package, event dispatch pruned"
+
+# DEX member roots: the named peer keeps nativeRegister and its
+# native methods; unreferenced public Java members of an
+# Object-super peer prune (member-gc line reports pruned > 0 on
+# the peer fixture), while the carrier entry keeps its surface.
+grep -q "dex member-gc kept" "$WORK/peer-named.out" \
+    || fail "peer member-gc line missing"
+grep "dex member-gc" "$WORK/peer-named.out"
+python3 - "$WORK/greeting-activity-inspect.apk" <<'PYEOF'
+import struct, sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+so = z.read([n for n in z.namelist() if n.endswith(".so")][0])
+shoff = struct.unpack_from("<Q", so, 0x28)[0]
+shentsize, shnum, shstrndx = struct.unpack_from("<HHH", so, 0x3a)
+secs = []
+for i in range(shnum):
+    name, typ = struct.unpack_from("<II", so, shoff + i * shentsize)
+    addr, off, size = struct.unpack_from("<QQQ", so, shoff + i * shentsize + 16)
+    secs.append((name, size))
+stroff = struct.unpack_from("<Q", so, shoff + shstrndx * shentsize + 24)[0]
+def secname(n):
+    return so[stroff + n:so.index(b"\0", stroff + n)].decode()
+byname = {secname(n): s for n, s in secs}
+print("bss", byname.get(".bss", 0))
+# known_refs 8 KiB + no event registry arrays: greeting .bss
+# was ~73 KB before round 5 (32 KiB known_refs + 12 KiB
+# g_td_events + 16 KiB .t event registry on top of the rest).
+assert byname.get(".bss", 0) < 40000, byname
+print("bss shrink ok")
+PYEOF
+pass "DEX member roots + .bss shrink (known_refs/event registry)"
+
+if [ "$OLD_NO_ROUND5" -eq 1 ] && [ -n "${ASTER_OLD:-}" ]; then
+    # Old binary (runtime-gc): compaction absent (NOPs remain),
+    # both HAL drivers in the activity package, event dispatch
+    # present. Only run when the old binary has --gc-weak, so
+    # the fixture shapes line up.
+    if [ "$OLD_NO_RUNTIME_GC" -eq 0 ]; then
+        "$ASTER_OLD" link-so --gc-sections --verbose --gc-weak opt_fn \
+            --export-only ANativeActivity_onCreate "$WORK/compact.o" \
+            -o "$WORK/compact-old.so" > "$WORK/compact-old.out" 2>&1 \
+            || { cat "$WORK/compact-old.out"; fail "old compact link-so"; }
+        if grep -q "NOP compaction" "$WORK/compact-old.out"; then
+            fail "old binary compacts NOPs (old-fail shape gone)"
+        fi
+        python3 "$WORK/compactprobe.py" "$WORK/compact-old.so" \
+            > "$WORK/compact-old.probe"
+        cat "$WORK/compact-old.probe"
+        python3 - "$WORK/compact-old.probe" "$WORK/compact.probe" <<'PYEOF'
+import sys
+def facts(path):
+    return dict((p[0], int(p[1])) for p in
+                (line.split() for line in open(path)))
+old, new = facts(sys.argv[1]), facts(sys.argv[2])
+assert old["nop"] >= 3, old
+assert old["text_size"] > new["text_size"], (old, new)
+print("old compaction shape ok")
+PYEOF
+        "$ASTER_OLD" build-t-apk --carrier activity \
+            --export-all --no-strip \
+            --package com.example.greeting --label 问候 \
+            --so-name greeting examples/t-greeting/main.t \
+            -o "$WORK/greeting-old-inspect.apk" \
+            > "$WORK/greeting-old-inspect.out" 2>&1 \
+            || { cat "$WORK/greeting-old-inspect.out"; \
+                 fail "old greeting inspect build"; }
+        python3 "$WORK/elfprobe.py" "$WORK/greeting-old-inspect.apk" \
+            td_hal_impl_android_native_init td_event_dispatch_registered \
+            > "$WORK/hal-old.probe"
+        cat "$WORK/hal-old.probe"
+        grep -q "^count td_hal_impl_android_native_init 1$" \
+            "$WORK/hal-old.probe" \
+            || fail "old activity package lacks native HAL driver (old-fail shape gone)"
+        pass "old binary: NOPs remain, both HAL drivers shipped"
+    fi
+fi
+
 
 echo "ALL PASS: check-gc-sections"

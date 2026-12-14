@@ -69,6 +69,25 @@ let g_td_events: i64[1536] = 0;
 let g_td_event_count: i32 = 0;
 let g_td_event_seq: u32 = 0;
 
+// Dispatch entry points behind a data table (2026-12-14):
+// build-t-apk weakens td_event_dispatch_registered /
+// td_event_has_registered, so when nothing strong reaches the
+// registry (td_event_register has no caller in the shipped
+// runtime) the scan, the arrays above and td_log_buf_ptr prune
+// out of the package and these slots patch to null -- fire /
+// has_handler then take the no-handler path directly, which is
+// the only outcome an empty registry could produce anyway
+// (minus the no-handler warning log, which only ever fired
+// because the registry was empty). td_event_register re-arms
+// both slots, which is also the strong edge that keeps the
+// dispatch functions in any image where registration is live
+// (the standalone differential image included).
+struct TdEventDispatch { dispatch: ptr, has: ptr }
+let g_td_event_dispatch_table: TdEventDispatch = TdEventDispatch {
+    td_event_dispatch_registered,
+    td_event_has_registered
+};
+
 fn td_event_entry(i: i32) : ptr {
     return ptr(i64(ptr(&g_td_events[0])) + i64(i) * 48);
 }
@@ -84,6 +103,10 @@ fn td_event_name_eq(e: ptr, name: ptr, nbytes: i64) : i32 {
 // event_no). NULL handle/handler is logged and ignored. The class
 // name bytes are copied (owned); NULL/empty name is the empty key.
 fn td_event_register(handle: ptr, class_name: ptr, event_no: i32, fn_ptr: ptr) : void {
+    store_i64(ptr(&g_td_event_dispatch_table),
+              i64(td_event_dispatch_registered));
+    store_i64(ptr(i64(ptr(&g_td_event_dispatch_table)) + 8),
+              i64(td_event_has_registered));
     if (handle == ptr(0)) {
         td_log(1, "td_event_register: null handle or handler, ignored");
         return;
@@ -144,8 +167,8 @@ fn td_event_register(handle: ptr, class_name: ptr, event_no: i32, fn_ptr: ptr) :
 // after the handler, and UI resumes drain when it completed work on
 // the UI thread (E4 order, R-E1/R-E2). NULL handle returns 0
 // immediately, without the bridge hook (as in C).
-fn td_event_fire(handle: ptr, event_no: i32, args: ptr) : i64 {
-    if (handle == ptr(0)) { return 0; }
+fn td_event_dispatch_registered(handle: ptr, event_no: i32,
+                                args: ptr) : i64 {
     let best: ptr = ptr(0);
     let best_seq: i64 = 0;
     let i: i32 = 0;
@@ -207,6 +230,17 @@ fn td_event_fire(handle: ptr, event_no: i32, args: ptr) : i64 {
         ret = handler(handle, slots[0], slots[1], slots[2], slots[3],
                       slots[4], slots[5], slots[6]);
     }
+    return ret;
+}
+
+fn td_event_fire(handle: ptr, event_no: i32, args: ptr) : i64 {
+    if (handle == ptr(0)) { return 0; }
+    let ret: i64 = 0;
+    let dispatch: ptr = load_ptr(ptr(&g_td_event_dispatch_table));
+    if (dispatch != ptr(0)) {
+        let f: fn(ptr, i32, ptr) : i64 = dispatch;
+        ret = f(handle, event_no, args);
+    }
     let completed: i32 = td_bridge_complete(handle, event_no, args);
     if (completed > 0) {
         if (td_task_on_ui_thread() != 0) {
@@ -219,8 +253,7 @@ fn td_event_fire(handle: ptr, event_no: i32, args: ptr) : i64 {
 // D-INT-118: dispatch decisions look at subscription, not at fire's
 // return value. Same (handle, event_no) lookup; no handler call, no
 // bridge hook.
-fn td_event_has_handler(handle: ptr, event_no: i32) : i32 {
-    if (handle == ptr(0)) { return 0; }
+fn td_event_has_registered(handle: ptr, event_no: i32) : i32 {
     let i: i32 = 0;
     while (i < g_td_event_count) {
         let e: ptr = td_event_entry(i);
@@ -230,4 +263,13 @@ fn td_event_has_handler(handle: ptr, event_no: i32) : i32 {
         i = i + 1;
     }
     return 0;
+}
+
+fn td_event_has_handler(handle: ptr, event_no: i32) : i32 {
+    if (handle == ptr(0)) { return 0; }
+    let has: ptr = load_ptr(
+        ptr(i64(ptr(&g_td_event_dispatch_table)) + 8));
+    if (has == ptr(0)) { return 0; }
+    let f: fn(ptr, i32) : i32 = has;
+    return f(handle, event_no);
 }
