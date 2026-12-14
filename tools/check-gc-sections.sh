@@ -115,6 +115,7 @@ OLD_NO_SHENTSIZE=0
 OLD_NO_JOINT=0
 OLD_NO_SLIM=0
 OLD_NO_SLIM4=0
+OLD_NO_SLIM5=0
 if [ -n "${ASTER_OLD:-}" ]; then
     if ! "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--no-gc-sections"; then
         OLD_NO_NATIVE_GC=1
@@ -151,6 +152,11 @@ if [ -n "${ASTER_OLD:-}" ]; then
     # fail-closed assertion string is the capability probe.
     if ! grep -aq "task creation surface" "$ASTER_OLD"; then
         OLD_NO_SLIM4=1
+    fi
+    # Slim R5 (2026-12-14): carrier-handler weak slots. The
+    # fail-closed assertion string is the capability probe.
+    if ! grep -aq "carrier creation surface" "$ASTER_OLD"; then
+        OLD_NO_SLIM5=1
     fi
 fi
 
@@ -977,8 +983,9 @@ pass "weak gc: address-taken pruned+null-patched, control rooted, call keeps"
     > "$WORK/greeting-rtgc.out" 2>&1 \
     || { cat "$WORK/greeting-rtgc.out"; fail "greeting rtgc build"; }
 # 17 handlers + slim4 slots (6 register groups, JS, 6 HAL ops,
-# 5 completion impls) = 35.
-grep -q "weak-pruned 35 optional carrier handler" \
+# 5 completion impls) + R5 slots (touch/activity-result/
+# task-event impls, receiver-unregister, JS-release) = 40.
+grep -q "weak-pruned 40 optional carrier handler" \
     "$WORK/greeting-rtgc.out" \
     || { grep weak "$WORK/greeting-rtgc.out"; fail "carrier weak line missing"; }
 for h in td_on_debug_log td_on_page_finished td_on_tts_init \
@@ -1659,6 +1666,116 @@ for marker in (b"nativeOnPageFinished", b"nativeOnTtsInit",
 print("old slim4 strings ok")
 PYEOF
     pass "old binary: register-group/HAL/task strings shipped"
+fi
+
+# --- 15. slim R5: conservative carrier surface ----------------------
+# Touch / activity-result / task-event handlers and destroy-time
+# cleanup (receiver unregister, JS release) sit behind weak
+# slots re-armed by their creation surfaces; the probe package
+# has none of those surfaces, so the impls prune while the DEX
+# overrides, native declarations, all eleven Java_ exports and
+# the permission/uiResume/key entries stay. The UI handler is
+# created lazily on first use, so its construction prunes with
+# the task UI-wake path. Peer binary names are the short
+# P<base36 depth><6 hex> form. Rodata string dedup also covers
+# register-blob strings and suffix aliasing. Old-fail: a
+# pre-R5 binary ships the handler strings and the long peer
+# name. Retention differential (creation surface keeps impls)
+# is covered by the p7 await/TTS fixtures plus the build-time
+# kept-creation => kept-impl assertion.
+for h in td_on_touch_event_impl td_on_activity_result_impl \
+         td_on_task_event_impl td_unregister_receiver_impl \
+         td_js_interface_release_all_impl; do
+    grep -q "$h" "$WORK/probe-activity.out" \
+        || fail "R5 weak-pruned list missing $h"
+done
+for m in nativeOnPermissionResult nativeOnUiResume \
+         nativeOnKeyEvent nativeOnTouchEvent \
+         nativeOnActivityResult nativeOnTaskEvent; do
+    grep -q "TieDirectActivity_$m" "$WORK/probe-activity.probe" \
+        || fail "R5 carrier entry $m missing from dynsym"
+done
+python3 - "$WORK/probe-activity.apk" "$WORK/probe-debuglog.apk" <<'PYEOF'
+import sys, zipfile
+def so(path):
+    z = zipfile.ZipFile(path)
+    return z.read([n for n in z.namelist() if n.endswith(".so")][0])
+release, debug = so(sys.argv[1]), so(sys.argv[2])
+for marker in (b"activity result: unknown request code",
+               b"broadcast receiver unregistered"):
+    assert marker not in release, marker
+    assert marker not in debug, marker
+# Lazy UI handler: construction pruned even in the debug shape.
+assert b"ui handler created" not in debug
+print("R5 carrier slots ok")
+PYEOF
+grep -Eq "peer/P[0-9a-z][0-9a-f]{6}([^0-9a-f]|$)" \
+    "$WORK/peer-pruned.out" \
+    || { grep -i "peer" "$WORK/peer-pruned.out" | head; \
+         fail "peer short binary name missing"; }
+if grep -Eq "peer/P[0-9]{3}[0-9a-f]{10}" "$WORK/peer-pruned.out"; then
+    fail "peer long binary name still emitted"
+fi
+cat > "$WORK/rodata-dedup.ast" <<'EOF'
+fn use_strings() : i32 {
+    let a: ptr = "R5DEDUP-longer-string-marker";
+    let b: ptr = "string-marker";
+    let c: ptr = "R5DEDUP-longer-string-marker";
+    return load_u8(a) + load_u8(b) + load_u8(c);
+}
+fn ANativeActivity_onCreate(a: ptr, b: ptr, c: i64) : void {
+    let r: i32 = use_strings();
+    if (r == 0) { return; }
+}
+EOF
+"$ASTER" build-obj --pic "$WORK/rodata-dedup.ast" \
+    -o "$WORK/rodata-dedup.o" >/dev/null
+"$ASTER" link-so --gc-sections \
+    --export-only ANativeActivity_onCreate \
+    "$WORK/rodata-dedup.o" -o "$WORK/rodata-dedup.so" \
+    > "$WORK/rodata-dedup.out" 2>&1 \
+    || { cat "$WORK/rodata-dedup.out"; fail "rodata dedup link-so"; }
+python3 - "$WORK/rodata-dedup.so" <<'PYEOF'
+import sys
+b = open(sys.argv[1], "rb").read()
+# Exact duplicate deduped and the suffix literal aliased into
+# the longer string: the marker bytes occur exactly once.
+assert b.count(b"string-marker") == 1, b.count(b"string-marker")
+print("rodata suffix dedup ok")
+PYEOF
+pass "R5: carrier impls weak-pruned, entries kept, peer short name, rodata suffix dedup"
+if [ "$OLD_NO_SLIM5" -eq 1 ]; then
+    "$ASTER_OLD" build-t-apk --carrier activity \
+        --package com.example.gc_probe --label probe --so-name probe \
+        "$WORK/probe.t" -o "$WORK/probe-old-slim5.apk" \
+        > "$WORK/probe-old-slim5.out" 2>&1 \
+        || { cat "$WORK/probe-old-slim5.out"; fail "old probe slim5 build"; }
+    if grep -q "td_on_touch_event_impl" "$WORK/probe-old-slim5.out"; then
+        fail "old binary weak-pruned R5 impls (old-fail shape gone)"
+    fi
+    python3 - "$WORK/probe-old-slim5.apk" <<'PYEOF'
+import sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+b = z.read([n for n in z.namelist() if n.endswith(".so")][0])
+for marker in (b"activity result: unknown request code",
+               b"broadcast receiver unregistered"):
+    assert marker in b, marker
+print("old R5 strings ok")
+PYEOF
+    "$ASTER_OLD" build-obj --pic "$WORK/rodata-dedup.ast" \
+        -o "$WORK/rodata-dedup-old.o" >/dev/null
+    "$ASTER_OLD" link-so --gc-sections \
+        --export-only ANativeActivity_onCreate \
+        "$WORK/rodata-dedup-old.o" -o "$WORK/rodata-dedup-old.so" \
+        > "$WORK/rodata-dedup-old.out" 2>&1 \
+        || { cat "$WORK/rodata-dedup-old.out"; fail "old rodata dedup link-so"; }
+    python3 - "$WORK/rodata-dedup-old.so" <<'PYEOF'
+import sys
+b = open(sys.argv[1], "rb").read()
+assert b.count(b"string-marker") == 2, b.count(b"string-marker")
+print("old rodata suffix separate ok")
+PYEOF
+    pass "old binary: R5 handler strings shipped, rodata suffix separate"
 fi
 
 echo "ALL PASS: check-gc-sections"
