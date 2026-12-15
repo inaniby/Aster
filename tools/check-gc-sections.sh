@@ -125,6 +125,7 @@ OLD_NO_SIGSCHEMES=0
 OLD_NO_PERFREST=0
 OLD_NO_COROFIX=0
 OLD_NO_REGLOADER=0
+OLD_NO_STATICPROXY=0
 if [ -n "${ASTER_OLD:-}" ]; then
     if ! "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--no-gc-sections"; then
         OLD_NO_NATIVE_GC=1
@@ -224,6 +225,15 @@ if [ -n "${ASTER_OLD:-}" ]; then
     if ! grep -aq "p7_register_common app-loader FindClass" \
             "$ASTER_OLD"; then
         OLD_NO_REGLOADER=1
+    fi
+    # Static proxy receiver slot (section 29, 2026-12-15):
+    # static proxy leaves packed parameters from slot 0 while
+    # their DEX descriptor carries the receiver first, so
+    # every parameter shifted and the last read leftover
+    # jvalue garbage. Bootstrap comment is the probe.
+    if ! grep -aq "static proxy receiver slot packed null" \
+            "$ASTER_OLD"; then
+        OLD_NO_STATICPROXY=1
     fi
 fi
 
@@ -2919,6 +2929,89 @@ if [ -n "${ASTER_OLD:-}" ] && [ "$OLD_NO_REGLOADER" -eq 1 ]; then
         fail "old binary unexpectedly has the register loader fix"
     fi
     pass "old binary: raw FindClass peer registration (old-fail shape)"
+fi
+
+# --- 29. static proxy receiver slot (2026-12-15) -----------
+# Bench on device (virtual display, segmented probe): the
+# coroutine resumed but each 线程.延时(10) slept 13415 ms
+# after a Toast, 0 ms without one, and 延时(1000) slept
+# far past 12 s, while direct code Thread.sleep(1000) was
+# exact. Root cause: a static proxy leaf's DEX descriptor
+# carries the receiver first （安卓线程.延时:
+# (Ljava/lang/Thread;J)V) but its native glue has no self
+# and packed parameters from jvalue slot 0, so the DEX
+# body read the duration from slot 1 -- leftover garbage
+# from the previous leaf call (Toast leaf: 13415, probe:
+# 0). Every static proxy leaf shifted the same way.
+# Fix: pack a null receiver slot when the descriptor has
+# one more parameter than the glue. This section audits
+# the generated bootstrap independently: descriptor
+# parameter count (JNI spec) vs packed jvalue slots.
+cat > "$WORK/slotaudit.py" <<'PYEOF'
+import re, sys
+s = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+bad = 0
+total = 0
+for m in re.finditer(r'fn (p7_leaf_\d+)\([^)]*\)[^{]*\{(.*?)\n\}', s, re.S):
+    body = m.group(2)
+    dm = re.search(r'p7_leaf_method\(env, [^,]+, [^,]+, "[^"]*", '
+                   r'"([^"]*)", \d, "([^"]*)"\)', body)
+    if not dm:
+        continue
+    total += 1
+    desc = dm.group(1)
+    params = desc[1:desc.index(')')]
+    i = c = 0
+    while i < len(params):
+        while i < len(params) and params[i] == '[':
+            i += 1
+        if i < len(params) and params[i] == 'L':
+            i = params.index(';', i) + 1
+        else:
+            i += 1
+        c += 1
+    slots = sorted(set(int(x) for x in
+                       re.findall(r'g_p7_args \+ (\d+)', body)))
+    if slots != [8 * k for k in range(c)]:
+        bad += 1
+        if bad <= 5:
+            print("slot mismatch", m.group(1), dm.group(2),
+                  desc, "slots", slots)
+print("leaf glue audited", total, "slot mismatches", bad)
+PYEOF
+ASTER_P7_DUMP_BOOTSTRAP="$WORK/bootstrap29.ast" \
+    "$ASTER" build-t-apk --carrier activity \
+    --placeholder-externals --runtime-dir "$REPO/src/runtime" \
+    --package com.example.perfrestprobe --label perfrestprobe \
+    --so-name perfrestprobe $STDLIB79 \
+    "$WORK/perfrestprobe.t" -o "$WORK/perfrestprobe29.apk" \
+    > "$WORK/perfrestprobe29.out" 2>&1 \
+    || { cat "$WORK/perfrestprobe29.out"; fail "section29 build"; }
+python3 "$WORK/slotaudit.py" "$WORK/bootstrap29.ast" \
+    > "$WORK/slotaudit29.txt" || fail "section29 slot audit run"
+cat "$WORK/slotaudit29.txt"
+grep -q "slot mismatches 0$" "$WORK/slotaudit29.txt" \
+    || fail "leaf glue jvalue slots do not match descriptors"
+pass "static proxy leaves pack receiver slot (descriptor audit)"
+if [ -n "${ASTER_OLD:-}" ] && [ "$OLD_NO_STATICPROXY" -eq 1 ]; then
+    ASTER_P7_DUMP_BOOTSTRAP="$WORK/bootstrap29-old.ast" \
+        "$ASTER_OLD" build-t-apk --carrier activity \
+        --placeholder-externals --runtime-dir "$REPO/src/runtime" \
+        --package com.example.perfrestprobe --label perfrestprobe \
+        --so-name perfrestprobe $STDLIB79 \
+        "$WORK/perfrestprobe.t" \
+        -o "$WORK/perfrestprobe29-old.apk" \
+        > "$WORK/perfrestprobe29-old.out" 2>&1 \
+        || { cat "$WORK/perfrestprobe29-old.out"; \
+             fail "old section29 build"; }
+    python3 "$WORK/slotaudit.py" "$WORK/bootstrap29-old.ast" \
+        > "$WORK/slotaudit29-old.txt" \
+        || fail "old section29 slot audit run"
+    cat "$WORK/slotaudit29-old.txt"
+    if grep -q "slot mismatches 0$" "$WORK/slotaudit29-old.txt"; then
+        fail "old binary unexpectedly packs receiver slots"
+    fi
+    pass "old binary: static proxy slot shift (old-fail shape)"
 fi
 
 echo "ALL PASS: check-gc-sections"

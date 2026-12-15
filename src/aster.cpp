@@ -20054,6 +20054,8 @@ static std::string p7PeerBootstrap(
     out += R"AST(
 let g_p7_native: u8[512] = 0;
 let g_p7_ref: u8[512] = 0;
+// Leaf jvalue slots: static proxy receiver slot packed null
+// (section 29) so descriptor parameters do not shift.
 let g_p7_args: u8[256] = 0;
 tls let g_p7_exc: u8[256] = 0;
 tls let g_p7_exc_msg: u8[512] = 0;
@@ -21216,11 +21218,24 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                 return "    *(" + at + ") = p7_java_of_native(" +
                        expr + ");\n";
             };
-            if (glue.ownerIsProxy && glue.hasSelf) {
+            if (glue.ownerIsProxy) {
+                // Proxy leaf descriptors carry the receiver as
+                // the first DEX parameter even for @静态 leaves
+                // (安卓线程.延时: (Ljava/lang/Thread;J)V), but a
+                // static leaf's native glue has no self. Pack a
+                // null receiver slot so the real parameters land
+                // in their descriptor slots; without it every
+                // parameter shifted one slot and the last read
+                // leftover jvalue garbage (bench 2026-12-15:
+                // 线程.延时(10) slept 0 ms in the probe and
+                // 13415 ms after a Toast leaf filled slot 1).
                 std::vector<std::string> dp = descParams(glue.descriptor);
-                std::string recvDesc = dp.empty() ? "Ljava/lang/Object;"
-                                                  : dp[0];
-                out += pack(recvDesc, "self", true);
+                if (dp.size() == glue.paramDescs.size() + 1) {
+                    if (glue.hasSelf)
+                        out += pack(dp[0], "self", true);
+                    else
+                        out += pack(dp[0], "z", false);
+                }
             }
             for (size_t i = 0; i < glue.paramDescs.size(); ++i)
                 out += pack(glue.paramDescs[i],
