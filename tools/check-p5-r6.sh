@@ -18,7 +18,7 @@ P5_R6_WORK="$WORK" ASTER="$ASTER" TD_RUNTIME_DIR="$TD_DIR" \
   sh "$REPO/tools/p5-r6/run-differential.sh" core bridge timer group pool dedicated ui
 
 echo "== .ast-only delay + mutex canary =="
-for mode in delay canary; do
+for mode in delay awaitpool canary; do
   LD_LIBRARY_PATH="$WORK" timeout 30 "$QEMU" -L "$QEMU_SYSROOT" \
     "$WORK/harness_ast" "$mode" >"$WORK/ast-$mode.out" 2>"$WORK/ast-$mode.err"
   cat "$WORK/ast-$mode.out"
@@ -26,6 +26,11 @@ done
 grep -q "delay after state=1 elapsed_ge_120=1" "$WORK/ast-delay.out"
 grep -q "await_suspend pending=1" "$WORK/ast-delay.out"
 grep -q "await_suspend done=0" "$WORK/ast-delay.out"
+# Await-pool home (2026-12-15): dedicated==2 was dead behind
+# dedicated!=0, awaited calls spawned dedicated threads.
+grep -q "awaitpool home in await range=1" "$WORK/ast-awaitpool.out"
+grep -q "awaitpool state=1 result=77 live_workers=1 dedicated_live=0" \
+  "$WORK/ast-awaitpool.out"
 grep -q "mutex storage untouched=1" "$WORK/ast-canary.out"
 grep -q "cond storage untouched=1" "$WORK/ast-canary.out"
 

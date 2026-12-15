@@ -23877,7 +23877,13 @@ fn p4_find_class_via_loader(env: ptr, name: ptr, n: i32) : ptr {
     let call_obj: fn(ptr, ptr, ptr, ptr) : ptr =
         p4_fn(env, 288);
     let args: i64[1] = 0;
-    let loader: ptr = call_obj(env, act_cls, loader_mid,
+    // Receiver is the Activity itself (Context.getClassLoader),
+    // not act_cls: passing the Class object made ART reject the
+    // virtual call, the fallback answered null, and the awaited
+    // leaf failed silently (bench 协程 line absent on device,
+    // 2026-12-15; the 521d67c fallback was never device-verified
+    // and section 26 only guarded the shipped strings).
+    let loader: ptr = call_obj(env, g_p4_activity, loader_mid,
                                ptr(&args[0]));
     del_local(env, act_cls);
     if (p4_check(env) != 0 || loader == z) { return z; }

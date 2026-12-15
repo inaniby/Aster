@@ -346,7 +346,23 @@ fn td_rt6_task_new_impl(frame: ptr, entry: ptr, dedicated: i32) : ptr {
     td_rt6_t_set_state(t, TD_PENDING);
     store_i64(td_rt6_at(t, 32), i64(entry));
     store_i64(td_rt6_at(t, 24), i64(frame));
-    if (dedicated != 0) {
+    // dedicated==2 (await pool) must be tested before the
+    // dedicated-channel branch: `dedicated != 0` swallowed it,
+    // so every 等待 synchronous call spawned a dedicated
+    // thread instead of using the fixed 4-worker await pool
+    // (dead branch since P7g; bench coroutine diagnosis
+    // 2026-12-15).
+    if (dedicated == 2) {
+        // P7g await pool: 等待 synchronous calls run on a fixed
+        // 4-worker pool (not one dedicated thread per wait, not
+        // the coroutine pool a blocking call could starve).
+        // Home encodes the await worker as -(idx+1).
+        pthread_mutex_lock(td_rt6_sched_lock());
+        let idx: i32 = g_td_rt_await_rr % 4;
+        g_td_rt_await_rr = g_td_rt_await_rr + 1;
+        td_rt6_store_i32(td_rt6_at(t, 40), 0 - (idx + 1));
+        pthread_mutex_unlock(td_rt6_sched_lock());
+    } else if (dedicated != 0) {
         pthread_mutex_lock(td_rt6_sched_lock());
         let pool_n: i32 = td_rt6_pool_size_locked();
         if (g_td_rt_dedicated_next_home <= pool_n) {
@@ -362,16 +378,6 @@ fn td_rt6_task_new_impl(frame: ptr, entry: ptr, dedicated: i32) : ptr {
         pthread_mutex_init(td_rt6_at(chan, 16), ptr(0));
         pthread_cond_init(td_rt6_at(chan, 56), ptr(0));
         store_i64(td_rt6_at(t, 64), i64(chan));
-    } else if (dedicated == 2) {
-        // P7g await pool: 等待 synchronous calls run on a fixed
-        // 4-worker pool (not one dedicated thread per wait, not
-        // the coroutine pool a blocking call could starve).
-        // Home encodes the await worker as -(idx+1).
-        pthread_mutex_lock(td_rt6_sched_lock());
-        let idx: i32 = g_td_rt_await_rr % 4;
-        g_td_rt_await_rr = g_td_rt_await_rr + 1;
-        td_rt6_store_i32(td_rt6_at(t, 40), 0 - (idx + 1));
-        pthread_mutex_unlock(td_rt6_sched_lock());
     } else {
         pthread_mutex_lock(td_rt6_sched_lock());
         td_rt6_store_i32(td_rt6_at(t, 40), td_rt6_current_home_locked());

@@ -272,6 +272,14 @@ char g_td_sched_lock[64] __attribute__((aligned(8)));
 char g_td_tts_lock[64] __attribute__((aligned(8)));
 void* td_task_delay_ms(int32_t deadline_ms);
 int32_t td_rt_await_suspend(void* awaited, void* waiter, int32_t next);
+void* td_task_new_await(void* frame, void* entry);
+int32_t td_task_await_pool_live_workers(void);
+/* Slim-round rearm slots (R5/R7/R8 owners absent in the
+   R6-only subset build; same stubs as demo_main.c). */
+void td_rt7_permission_rearm(void) {}
+void td_rt5_rearm_touch(void) {}
+void td_rt7_rearm_activity_result(void) {}
+void td_rt8_rearm_task_event(void) {}
 #endif
 
 // ---- shared test helpers
@@ -813,6 +821,28 @@ static int mode_delay(void) {
   CASE("await_suspend done=%d", done_rc);
   return 0;
 }
+/* Await-pool scheduling (2026-12-15 bench coroutine): the
+   dedicated==2 branch in td_rt6_task_new_impl was dead
+   (`dedicated != 0` matched first), so every awaited
+   synchronous call spawned a dedicated thread (home above
+   pool) instead of using the fixed 4-worker await pool
+   (home -(idx+1)). Old runtime fails the home case. */
+static int mode_awaitpool(void) {
+  void* frame = mk_frame();
+  int64_t v = 77;
+  memcpy((char*)frame + 56, &v, 8);
+  void* task = td_task_new_await(frame, (void*)entry_complete);
+  int32_t home = td_task_home_sched(task);
+  CASE("awaitpool home in await range=%d", home >= -4 && home <= -1);
+  td_task_resume(task);
+  wait_done(task);
+  int64_t result = result_of(task);
+  CASE("awaitpool state=%d result=%lld live_workers=%d dedicated_live=%d",
+       td_task_state(task), (long long)result,
+       td_task_await_pool_live_workers() > 0,
+       td_task_dedicated_live_count());
+  return 0;
+}
 static int mode_canary(void) {
   char storage[64];
   memset(storage, 0x5A, sizeof(storage));
@@ -852,6 +882,7 @@ int main(int argc, char** argv) {
   else if (!strcmp(mode, "ui")) rc = mode_ui();
 #ifdef AST_BUILD
   else if (!strcmp(mode, "delay")) rc = mode_delay();
+  else if (!strcmp(mode, "awaitpool")) rc = mode_awaitpool();
   else if (!strcmp(mode, "canary")) rc = mode_canary();
 #endif
   printf("DONE %s cases=%d\n", mode, g_case);

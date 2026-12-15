@@ -123,6 +123,7 @@ OLD_NO_TEXTLIST=0
 OLD_NO_SLIM6=0
 OLD_NO_SIGSCHEMES=0
 OLD_NO_PERFREST=0
+OLD_NO_COROFIX=0
 if [ -n "${ASTER_OLD:-}" ]; then
     if ! "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--no-gc-sections"; then
         OLD_NO_NATIVE_GC=1
@@ -203,6 +204,17 @@ if [ -n "${ASTER_OLD:-}" ]; then
     # loadClass string in the bootstrap is the probe.
     if ! grep -aq "loadClass" "$ASTER_OLD"; then
         OLD_NO_PERFREST=1
+    fi
+    # Coroutine receiver fix (section 27, 2026-12-15): the
+    # classloader fallback called getClassLoader on the Class
+    # object instead of the Activity, so it always answered
+    # null on device and the bench 协程 line never appeared
+    # (section 26 only guarded the shipped strings). The
+    # bootstrap template text is embedded in the compiler
+    # binary, so it is the capability probe.
+    if ! grep -aq "call_obj(env, g_p4_activity, loader_mid" \
+            "$ASTER_OLD"; then
+        OLD_NO_COROFIX=1
     fi
 fi
 
@@ -2834,6 +2846,36 @@ if [ -n "${ASTER_OLD:-}" ] && [ "$OLD_NO_PERFREST" -eq 1 ]; then
         fail "old perfrestprobe .so unexpectedly has classloader fallback"
     fi
     pass "old binary: onInit pruned + no classloader fallback (old-fail shape)"
+fi
+
+# --- 27. coroutine classloader receiver (2026-12-15) --------
+# Full-sign bench on device (NX789J, virtual display, two
+# runs): 设文本 fixed, but no 协程等待20x10ms BENCH line and
+# no Toast. Root cause: p4_find_class_via_loader (521d67c)
+# called getClassLoader with the Class object (act_cls) as
+# receiver instead of the Activity (g_p4_activity); ART
+# rejects the virtual call, p4_check clears it, the fallback
+# answers null, the awaited 线程.延时 leaf fails, and the
+# failure propagates silently -- the coroutine never
+# resumes. Section 26 guarded only the shipped strings,
+# which is how this shipped. Device is the real gate
+# (coroutine BENCH line + Toast); this section guards the
+# receiver in the embedded bootstrap template and that the
+# probe package still builds/verifies with the fallback.
+# The await-pool home half (dedicated==2 dead branch) is
+# guarded functionally by check-p5-r6 awaitpool mode.
+grep -aq "call_obj(env, g_p4_activity, loader_mid" "$ASTER" \
+    || fail "bootstrap getClassLoader receiver is not the Activity"
+if grep -aq "call_obj(env, act_cls, loader_mid" "$ASTER"; then
+    fail "bootstrap still calls getClassLoader on the Class object"
+fi
+pass "coroutine fix: getClassLoader receiver is the Activity"
+if [ -n "${ASTER_OLD:-}" ] && [ "$OLD_NO_COROFIX" -eq 1 ]; then
+    if grep -aq "call_obj(env, g_p4_activity, loader_mid" \
+            "$ASTER_OLD"; then
+        fail "old binary unexpectedly has the receiver fix"
+    fi
+    pass "old binary: getClassLoader on Class object (old-fail shape)"
 fi
 
 echo "ALL PASS: check-gc-sections"
