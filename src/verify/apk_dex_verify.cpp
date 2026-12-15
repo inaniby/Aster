@@ -4402,7 +4402,7 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
     uint16_t phEntSize = b.u16(54);
     uint16_t phNum = b.u16(56);
     std::vector<ElfLoad> loads;
-    uint64_t dynOff = 0, dynFilesz = 0;
+    uint64_t dynOff = 0, dynFilesz = 0, tlsMemsz = 0;
     bool phOk = phEntSize >= 56 && b.ok(size_t(phOff), size_t(phNum) * phEntSize);
     if (phOk) {
         for (uint16_t i = 0; i < phNum; i++) {
@@ -4414,6 +4414,7 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
             if (ptype == 1)  // PT_LOAD
                 loads.push_back({off, vaddr, filesz, pflags});
             if (ptype == 2) { dynOff = off; dynFilesz = filesz; }   // PT_DYNAMIC
+            if (ptype == 7) tlsMemsz = b.u64(p + 40);   // PT_TLS p_memsz
         }
     }
     ck.check(name + " program headers", phOk && !loads.empty() && dynOff != 0,
@@ -4670,7 +4671,13 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
     //    descriptor, it is not the glibc behaviour, so the model is
     //    banned here rather than re-trusted.
     //  - Every R_AARCH64_TLSDESC (1031) descriptor relocation must
-    //    reference a defined STT_TLS dynsym entry.
+    //    either reference a defined STT_TLS dynsym entry (exported
+    //    variable, addend 0, st_value = block offset) or carry
+    //    symbol index 0 with an addend inside the PT_TLS block
+    //    (hidden variable -- the form aarch64-linux-gnu-gcc
+    //    -mtls-dialect=desc and clang --target=aarch64-linux-
+    //    android30 emit for visibility("hidden") TLS, checked
+    //    2026-12-15; no dynsym entry exists to reference).
     // Scan both relocation tables straight from the dynamic tags and
     // resolve symbol indices against DT_SYMTAB, per the ELF spec.
     // Parse both relocation tables once; the TLS check below and
@@ -4729,10 +4736,13 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
                     }
                     badGdCount++;
                 } else if (type == 1031) {
-                    // TLSDESC: symbol must be a defined STT_TLS
-                    // (type 6, shndx != SHN_UNDEF) dynsym entry.
+                    // TLSDESC: defined STT_TLS dynsym entry
+                    // (type 6, shndx != SHN_UNDEF), or the hidden
+                    // form -- symbol 0, addend a block offset
+                    // inside PT_TLS p_memsz.
                     gdCount++;
-                    bool symOk = false;
+                    bool symOk = symIdx == 0 && rel.addend >= 0 &&
+                                 uint64_t(rel.addend) < tlsMemsz;
                     if (symIdx != 0 && symIdx < symCount &&
                         syment >= 24) {
                         size_t sp = size_t(symOff + symIdx * syment);
@@ -4769,9 +4779,11 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
                                        num(gdCount) +
                                        " TLS descriptor relocation(s) "
                                        "are trad global-dynamic "
-                                       "(DTPMOD64/DTPREL64) or do not "
-                                       "reference a defined STT_TLS "
-                                       "symbol, first at offset " +
+                                       "(DTPMOD64/DTPREL64) or are "
+                                       "neither a defined STT_TLS "
+                                       "reference nor the hidden "
+                                       "symbol-0/addend-in-PT_TLS "
+                                       "form, first at offset " +
                                        num(firstBadOff) +
                                        " symbol index " +
                                        num(firstBadSym) +
@@ -4784,8 +4796,8 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
                                        (gdCount
                                             ? "; " + num(gdCount) +
                                                   " TLSDESC relocation(s) "
-                                                  "reference defined "
-                                                  "STT_TLS symbols"
+                                                  "in defined-STT_TLS or "
+                                                  "hidden symbol-0 form"
                                             : "") +
                                        "; dlopen-safe TLS model");
     }

@@ -35,9 +35,10 @@
 // optional, as in C. The probe result is cached for the process
 // (a library does not appear mid-process; the C weak resolution is
 // likewise fixed at load). td_test_reset_jni does not clear the
-// probe, matching C (reset never touches symbol resolution). Both
-// carrier entries warm the probe on the main thread, so the lazy
-// first-use path is only a fallback for direct callback entry.
+// probe, matching C (reset never touches symbol resolution). The
+// 安卓原生窗口 entry warms the probe on the main thread; the
+// 安卓窗口 entry does not (runtime-slim 2026-12-15), so on that
+// carrier the lazy first-use path is the normal one.
 // One deliberate widening: td_activity_finish on the native path
 // skips the call when ANativeActivity_finish did not resolve,
 // where the C host weak form would call through NULL. The probe
@@ -614,7 +615,13 @@ fn td_activity_init(env: ptr, activity: ptr) : i32 {
         td_log(1, "activity init: NULL env or activity");
         return 0;
     }
-    td_rt_android_probe();
+    // No eager libandroid probe on the 安卓窗口 carrier
+    // (runtime-slim 2026-12-15): dlopen + 22 dlsym ran at every
+    // activity init although the Activity path may never touch
+    // a libandroid function. td_rt_android_fn and the
+    // availability checks probe lazily on first use; the
+    // 安卓原生窗口 entry (td_input_init) still warms it on the
+    // main thread, where window/input functions follow at once.
     td_log_file_init_from_context(env, activity);
     if (g_td_java_vm == ptr(0)) {
         td_log(1, "activity init: no JavaVM (JNI_OnLoad never ran)");

@@ -127,6 +127,7 @@ OLD_NO_COROFIX=0
 OLD_NO_REGLOADER=0
 OLD_NO_STATICPROXY=0
 OLD_NO_DEFAULTEVENTS=0
+OLD_NO_RUNTIMESLIM=0
 if [ -n "${ASTER_OLD:-}" ]; then
     if ! "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--no-gc-sections"; then
         OLD_NO_NATIVE_GC=1
@@ -240,6 +241,12 @@ if [ -n "${ASTER_OLD:-}" ]; then
     # verifier diagnostic string is the probe.
     if ! grep -aq "carrier default events" "$ASTER_OLD"; then
         OLD_NO_DEFAULTEVENTS=1
+    fi
+    # Runtime-slim (section 31, 2026-12-15): peephole + T0 ICF +
+    # hidden TLS + log-wrapper strip + leaf DeleteLocalRef; the
+    # generated p7_delete_local helper name is the probe.
+    if ! grep -aq "p7_delete_local" "$ASTER_OLD"; then
+        OLD_NO_RUNTIMESLIM=1
     fi
 fi
 
@@ -3097,6 +3104,266 @@ if [ -n "${ASTER_OLD:-}" ] && [ "$OLD_NO_DEFAULTEVENTS" -eq 1 ]; then
         "$WORK/defaultevents-old-verify.out" \
         || fail "old-package verify failure does not name default events"
     pass "old binary: onBackPressed pruned, new verifier rejects (old-fail shape)"
+fi
+
+# --- 31. runtime-slim: peephole/ICF/TLS/log/leaf refs ----------
+# Template .text (64,756 B) carried 401 B .+4 and 327 identity
+# MOVs (183 X form + 144 W form; the W form is the UXTW
+# zero-extension and must stay), 11 TLS names leaked into
+# .dynsym under export restriction, log-wrapper call sites kept
+# their format strings in release packages, and leaf glue leaked
+# the String argument/result local refs it created per call.
+# Independent decode from ELF section headers + symtab/dynsym +
+# relocation tables (AArch64 encodings, ELF spec), on a link-so
+# fixture (identical hidden functions + two thread-locals) and
+# on the section-26 stdlib probe package. Old-fail: a
+# pre-runtime-slim binary keeps the dead instructions, the TLS
+# dynsym entries, distinct duplicate bodies and the log strings.
+cat > "$WORK/slim.ast" <<'EOF'
+tls let tls_a: i64 = 7;
+tls let tls_b: i32 = 0;
+fn dup_a(x: i32) : i32 { return x * 3 + 1; }
+fn dup_b(x: i32) : i32 { return x * 3 + 1; }
+fn ANativeActivity_onCreate(a: ptr, b: ptr, c: i64) : void {
+    tls_b = dup_a(2) + dup_b(3);
+    tls_a = tls_a + i64(tls_b);
+}
+EOF
+"$ASTER" build-obj --pic "$WORK/slim.ast" -o "$WORK/slim.o" >/dev/null
+"$ASTER" link-so --gc-sections \
+    --export-only ANativeActivity_onCreate "$WORK/slim.o" \
+    -o "$WORK/slim.so" > "$WORK/slim.out" 2>&1 \
+    || { cat "$WORK/slim.out"; fail "slim link-so"; }
+cat > "$WORK/slimprobe.py" <<'PYEOF'
+import re, struct, sys, zipfile
+path = sys.argv[1]
+if path.endswith(".apk"):
+    z = zipfile.ZipFile(path)
+    d = z.read([n for n in z.namelist() if n.endswith(".so")][0])
+else:
+    d = open(path, "rb").read()
+shoff = struct.unpack_from("<Q", d, 0x28)[0]
+shentsize, shnum, shstrndx = struct.unpack_from("<HHH", d, 0x3a)
+secs = []
+for i in range(shnum):
+    name, typ = struct.unpack_from("<II", d, shoff + i * shentsize)
+    addr, off, size = struct.unpack_from(
+        "<QQQ", d, shoff + i * shentsize + 16)
+    link, entsize = struct.unpack_from(
+        "<IQ", d, shoff + i * shentsize + 40)[0], \
+        struct.unpack_from("<Q", d, shoff + i * shentsize + 56)[0]
+    secs.append((name, addr, off, size, link, entsize))
+stroff = struct.unpack_from(
+    "<Q", d, shoff + shstrndx * shentsize + 24)[0]
+def secname(n):
+    return d[stroff + n:d.index(b"\0", stroff + n)].decode()
+byname = {secname(n): (a, o, s, l, e) for n, a, o, s, l, e in secs}
+def syms(sec):
+    if sec not in byname:
+        return []
+    _a, off, size, link, entsize = byname[sec]
+    strtab = secs[link]
+    out = []
+    for i in range(size // entsize):
+        nm, info, _o, shndx, val, sz = struct.unpack_from(
+            "<IBBHQQ", d, off + i * entsize)
+        e = d.index(b"\0", strtab[2] + nm)
+        out.append((d[strtab[2] + nm:e].decode(), info, shndx, val, sz))
+    return out
+dyn = syms(".dynsym")
+tab = syms(".symtab")
+print("dynsym_tls", sum(1 for _n, i, _s, _v, _z in dyn
+                        if (i & 0xf) == 6))
+def relas(sec):
+    if sec not in byname:
+        return []
+    _a, off, size, _l, _e = byname[sec]
+    return [struct.unpack_from("<QQq", d, off + i * 24)
+            for i in range(size // 24)]
+desc = [(info >> 32, add) for _o, info, add in
+        relas(".rela.dyn") + relas(".rela.plt")
+        if (info & 0xffffffff) == 1031]
+print("tlsdesc", len(desc))
+print("tlsdesc_sym0", sum(1 for s, _a in desc if s == 0))
+print("tlsdesc_addends", ",".join(str(a) for _s, a in sorted(desc)))
+addr, off, size = byname[".text"][:3]
+words = struct.unpack_from("<%dI" % (size // 4), d, off)
+print("text_size", size)
+print("b_next", sum(1 for w in words if w == 0x14000001))
+print("orr_x_id", sum(1 for w in words
+                      if (w & 0xffe0ffe0) == 0xaa0003e0
+                      and ((w >> 16) & 31) == (w & 31)))
+named = {n: (v, sz) for n, _i, _s, v, sz in tab if n}
+for fn in ("dup_a", "dup_b"):
+    print(fn, named.get(fn, (-1, -1))[0], named.get(fn, (-1, -1))[1])
+def bl_targets(lo, hi):
+    out = []
+    for i, w in enumerate(words):
+        va = addr + i * 4
+        if lo <= va < hi and (w >> 26) == 0x25:
+            imm = w & 0x3ffffff
+            if imm & (1 << 25):
+                imm -= 1 << 26
+            out.append(va + imm * 4)
+    return out
+def calls_to(fn, target_addr):
+    if fn not in named:
+        return -1
+    if target_addr is None:
+        return 0
+    lo, sz = named[fn]
+    return sum(1 for t in bl_targets(lo, lo + sz) if t == target_addr)
+delete_addr = named.get("p7_delete_local", (None, 0))[0]
+print("delete_local_present", 1 if delete_addr else 0)
+leaf_calls = 0
+for n, (v, sz) in named.items():
+    if re.fullmatch(r"p7_leaf_\d+", n):
+        leaf_calls += sum(1 for t in bl_targets(v, v + sz)
+                          if t == delete_addr)
+print("leaf_delete_calls", leaf_calls)
+# memcpy PLT stub: rela.plt order is the stub order.
+stub = None
+if ".plt" in byname:
+    for pos, (_o, info, _a) in enumerate(relas(".rela.plt")):
+        si = info >> 32
+        if si < len(dyn) and dyn[si][0] == "memcpy":
+            stub = byname[".plt"][0] + 16 * pos
+print("string_dup_memcpy", calls_to("p7_string_dup", stub))
+probe_addr = named.get("td_rt_android_probe", (None, 0))[0]
+print("activity_init_probe_calls",
+      calls_to("td_activity_init", probe_addr))
+for marker in (b"registered native ", b"register natives failed: "):
+    print("marker", marker.decode().strip().replace(" ", "_"),
+          1 if marker in d else 0)
+PYEOF
+python3 "$WORK/slimprobe.py" "$WORK/slim.so" > "$WORK/slim.probe"
+cat "$WORK/slim.probe"
+python3 - "$WORK/slim.probe" <<'PYEOF'
+import sys
+facts = {}
+for line in open(sys.argv[1]):
+    p = line.split()
+    facts[p[0]] = p[1:]
+assert int(facts["dynsym_tls"][0]) == 0, facts
+assert int(facts["tlsdesc"][0]) == 2, facts
+assert int(facts["tlsdesc_sym0"][0]) == 2, facts
+addends = [int(x) for x in facts["tlsdesc_addends"][0].split(",")]
+assert len(set(addends)) == 2 and all(0 <= a < 64 for a in addends), facts
+assert int(facts["b_next"][0]) == 0, facts
+assert int(facts["orr_x_id"][0]) == 0, facts
+assert facts["dup_a"][0] == facts["dup_b"][0], facts
+assert int(facts["dup_a"][1]) > 0, facts
+print("slim fixture facts ok")
+PYEOF
+pass "runtime-slim fixture: dup bodies folded, TLS hidden (sym0+addend), no dead instructions"
+python3 "$WORK/slimprobe.py" "$WORK/perfrestprobe.apk" \
+    > "$WORK/slim-perfrest.probe"
+cat "$WORK/slim-perfrest.probe"
+python3 - "$WORK/slim-perfrest.probe" <<'PYEOF'
+import sys
+facts = {}
+for line in open(sys.argv[1]):
+    p = line.split()
+    facts[p[0]] = p[1:]
+assert int(facts["b_next"][0]) == 0, facts
+assert int(facts["orr_x_id"][0]) == 0, facts
+assert int(facts["dynsym_tls"][0]) == 0, facts
+assert int(facts["tlsdesc"][0]) == int(facts["tlsdesc_sym0"][0]), facts
+assert int(facts["tlsdesc"][0]) > 0, facts
+markers = [l.split() for l in open(sys.argv[1])
+           if l.startswith("marker ")]
+assert markers and all(int(v) == 0 for _m, _n, v in markers), markers
+print("slim perfrest facts ok")
+PYEOF
+pass "runtime-slim probe package: peephole clean, TLS hidden, log-wrapper strings stripped"
+# Inspect probe: a String-returning @code method pulls
+# p7_string_dup; the 内容 assignment pulls a String-parameter
+# leaf glue. (The perfrest probe alone prunes p7_string_dup.)
+cat > "$WORK/slimprobe.t" <<'PROBE_EOF'
+类 启动窗口 : 窗口
+	@组件配置({内容="探针", 宽度=-1, 高度=-2}, 父布局=根布局)
+	变量 结果框 : 文本框
+	方法 数到文本(值 : 长整数) : 文本
+		code return String.valueOf(#值);
+	结束 方法
+	事件 启动窗口:创建完毕()
+		结果框.内容 = 数到文本(42)
+	结束 事件
+结束 类
+PROBE_EOF
+"$ASTER" build-t-apk --carrier activity --placeholder-externals \
+    --no-strip --runtime-dir "$REPO/src/runtime" \
+    --package com.example.slimprobe --label slimprobe \
+    --so-name slimprobe $STDLIB79 \
+    "$WORK/slimprobe.t" -o "$WORK/perfrestprobe-slim.apk" \
+    > "$WORK/perfrestprobe-slim.out" 2>&1 \
+    || { cat "$WORK/perfrestprobe-slim.out"; \
+         fail "slimprobe slim inspect build"; }
+python3 "$WORK/slimprobe.py" "$WORK/perfrestprobe-slim.apk" \
+    > "$WORK/slim-inspect.probe"
+cat "$WORK/slim-inspect.probe"
+python3 - "$WORK/slim-inspect.probe" <<'PYEOF'
+import sys
+facts = {}
+for line in open(sys.argv[1]):
+    p = line.split()
+    facts[p[0]] = p[1:]
+assert int(facts["delete_local_present"][0]) == 1, facts
+assert int(facts["leaf_delete_calls"][0]) >= 1, facts
+assert int(facts["string_dup_memcpy"][0]) >= 1, facts
+assert int(facts["activity_init_probe_calls"][0]) == 0, facts
+print("slim inspect facts ok")
+PYEOF
+pass "runtime-slim inspect: leaf glue DeleteLocalRefs, string_dup memcpy, no eager libandroid probe"
+if [ -n "${ASTER_OLD:-}" ] && [ "$OLD_NO_RUNTIMESLIM" -eq 1 ]; then
+    "$ASTER_OLD" build-obj --pic "$WORK/slim.ast" \
+        -o "$WORK/slim-old.o" >/dev/null
+    "$ASTER_OLD" link-so --gc-sections \
+        --export-only ANativeActivity_onCreate "$WORK/slim-old.o" \
+        -o "$WORK/slim-old.so" > "$WORK/slim-old.out" 2>&1 \
+        || { cat "$WORK/slim-old.out"; fail "old slim link-so"; }
+    python3 "$WORK/slimprobe.py" "$WORK/slim-old.so" \
+        > "$WORK/slim-old.probe"
+    cat "$WORK/slim-old.probe"
+    python3 - "$WORK/slim-old.probe" <<'PYEOF'
+import sys
+facts = {}
+for line in open(sys.argv[1]):
+    p = line.split()
+    facts[p[0]] = p[1:]
+assert int(facts["dynsym_tls"][0]) == 2, facts
+assert int(facts["tlsdesc_sym0"][0]) == 0, facts
+assert facts["dup_a"][0] != facts["dup_b"][0], facts
+print("old slim fixture facts ok")
+PYEOF
+    "$ASTER_OLD" build-t-apk --carrier activity \
+        --placeholder-externals --runtime-dir "$REPO/src/runtime" \
+        --package com.example.perfrestprobe --label perfrestprobe \
+        --so-name perfrestprobe $STDLIB79 \
+        "$WORK/perfrestprobe.t" \
+        -o "$WORK/perfrestprobe-slim-old.apk" \
+        > "$WORK/perfrestprobe-slim-old.out" 2>&1 \
+        || { cat "$WORK/perfrestprobe-slim-old.out"; \
+             fail "old perfrestprobe slim build"; }
+    python3 "$WORK/slimprobe.py" \
+        "$WORK/perfrestprobe-slim-old.apk" \
+        > "$WORK/slim-perfrest-old.probe"
+    cat "$WORK/slim-perfrest-old.probe"
+    python3 - "$WORK/slim-perfrest-old.probe" <<'PYEOF'
+import sys
+facts = {}
+for line in open(sys.argv[1]):
+    p = line.split()
+    facts[p[0]] = p[1:]
+assert int(facts["b_next"][0]) > 0, facts
+assert int(facts["orr_x_id"][0]) > 0, facts
+assert int(facts["dynsym_tls"][0]) > 0, facts
+markers = [l.split() for l in open(sys.argv[1])
+           if l.startswith("marker ")]
+assert markers and all(int(v) == 1 for _m, _n, v in markers), markers
+print("old slim perfrest facts ok")
+PYEOF
+    pass "old binary: dead instructions + TLS dynsym + distinct dups + log strings shipped (old-fail shape)"
 fi
 
 echo "ALL PASS: check-gc-sections"
