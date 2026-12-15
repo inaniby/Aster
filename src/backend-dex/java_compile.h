@@ -62,6 +62,10 @@ struct JavaCompileResult {
     // Per-file outcome for the build log: "path classes=N
     // members=a/b" or the failure reason.
     std::vector<std::string> fileReports;
+    // Final signature shells registered in the binding table, in
+    // registration order: replaying replaceClass over these on a
+    // cache hit reproduces the table mutation exactly.
+    std::vector<binding::ClassFile> tableShells;
 };
 
 // Compile Java source files against `table` (android.jar +

@@ -27,6 +27,7 @@
 #pragma once
 
 #include <map>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -65,13 +66,62 @@ struct TjClassModel {
     bool isEnum = false;
 };
 
+// Merged class view (binding table + peer model) for resolution.
+// Cached across bodies through TjLeafContext::sharedViewCache:
+// rebuilding ancestor views per leaf was a large share of the
+// degrade stage. A view depends only on the table entry and the
+// peer model of the same binary, so the cache is exact as long as
+// table + base peer models are fixed for its lifetime (one
+// degrade / extra-java compilation); per-body generated models
+// (overlay) bypass it.
+struct TjMemberInfo {
+    std::string owner;
+    std::string name;
+    std::string descriptor;
+    uint32_t access = 0x0001;
+    bool isStatic = false;
+    bool isField = false;
+    bool isVarargs = false;
+    std::string genericElem;
+};
+struct TjClassView {
+    bool found = false;
+    std::string superBinary;
+    std::vector<std::string> interfaces;
+    bool isInterface = false;
+    bool isEnum = false;
+    uint32_t access = 0;
+    std::vector<TjMemberInfo> members;
+};
+
 struct TjLeafContext {
     const binding::BindingTable* table = nullptr;
     // Generated peer classes by binary name (resolution targets that
-    // are not in the binding table).
-    std::map<std::string, TjClassModel> peers;
+    // are not in the binding table). Shared, never copied per leaf:
+    // copying the whole peer-model map into every leaf context was
+    // most of the 38 s degrade stage of a template build. Models
+    // generated while lowering one body ride in peersOverlay (small,
+    // per-body), which shadows peers entry by entry.
+    std::shared_ptr<const std::map<std::string, TjClassModel>> peers;
+    std::shared_ptr<const std::map<std::string, TjClassModel>>
+        peersOverlay;
+    std::shared_ptr<std::map<std::string, TjClassView>>
+        sharedViewCache;
     // .t class name -> Java binary name (peer or @指代类 target).
-    std::map<std::string, std::string> tClassBinary;
+    // Shared for the same reason.
+    std::shared_ptr<const std::map<std::string, std::string>>
+        tClassBinary;
+    // Copy-on-write merge into the shared tClassBinary map.
+    void mergeTClassBinary(
+            const std::map<std::string, std::string>& extra) {
+        if (extra.empty()) return;
+        auto merged = std::make_shared<
+            std::map<std::string, std::string>>(
+            tClassBinary ? *tClassBinary
+                         : std::map<std::string, std::string>{});
+        for (const auto& kv : extra) (*merged)[kv.first] = kv.second;
+        tClassBinary = merged;
+    }
     // Owner .t class of the leaf.
     std::string ownerTName;
     std::string ownerBinary;  // peer binary, or proxy target binary

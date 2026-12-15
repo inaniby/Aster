@@ -348,35 +348,57 @@ std::string javaTypeDescriptor(
 namespace {
 
 // ---- class model view (binding table + peer models) -----------------
-struct MemberInfo {
-    std::string owner;  // declaring class binary
-    std::string name;
-    std::string descriptor;
-    uint32_t access = 0x0001;
-    bool isStatic = false;
-    bool isField = false;
-    bool isVarargs = false;  // ACC_VARARGS (0x0080)
-    std::string genericElem;  // container field element desc
-};
-struct ClassView {
-    bool found = false;
-    std::string superBinary;
-    std::vector<std::string> interfaces;
-    bool isInterface = false;
-    bool isEnum = false;
-    uint32_t access = 0;
-    std::vector<MemberInfo> members;
-};
+using MemberInfo = TjMemberInfo;
+using ClassView = TjClassView;
 
 TjResult runBody(const std::vector<TJStmtPtr>& stmts,
                  const TjLeafContext& ctx);
 
 struct Compiler {
     const TjLeafContext& ctx;
-    // Peer models visible to resolution; starts as ctx.peers and
-    // grows with generated anonymous/lambda/nested classes so
-    // later code in the same body can reference them.
+    // Peer models visible to resolution: ctx.peers (shared base)
+    // shadowed by this body's overlay, which starts as ctx's
+    // overlay and grows with generated anonymous/lambda/nested
+    // classes so later code in the same body can reference them.
+    std::shared_ptr<const std::map<std::string, TjClassModel>>
+        basePeers;
     std::map<std::string, TjClassModel> peers;
+    const TjClassModel* findPeer(const std::string& binary) const {
+        auto it = peers.find(binary);
+        if (it != peers.end()) return &it->second;
+        if (basePeers) {
+            auto bit = basePeers->find(binary);
+            if (bit != basePeers->end()) return &bit->second;
+        }
+        return nullptr;
+    }
+    // Materialise a mutable overlay entry (copying the base model
+    // first when one exists); nullptr when the class is unknown.
+    TjClassModel* mutablePeer(const std::string& binary) {
+        auto it = peers.find(binary);
+        if (it != peers.end()) return &it->second;
+        const TjClassModel* base = findPeer(binary);
+        if (!base) return nullptr;
+        viewCache.erase(binary);
+        return &peers.emplace(binary, *base).first->second;
+    }
+    void putPeer(const std::string& binary, TjClassModel model) {
+        peers[binary] = std::move(model);
+        viewCache.erase(binary);
+    }
+    // Hand the current overlay to a sub-context (shared copy; the
+    // overlay only holds this body's generated classes).
+    void sharePeersWith(TjLeafContext& sub) const {
+        sub.peers = basePeers;
+        sub.peersOverlay =
+            std::make_shared<const std::map<std::string, TjClassModel>>(
+                peers);
+    }
+    // viewOf memo: a class view depends only on the binding table
+    // entry and the peer model of the same binary, so caching per
+    // binary (invalidated when the overlay entry changes) returns
+    // exactly what rebuilding would.
+    mutable std::map<std::string, ClassView> viewCache;
     std::vector<DexClass> generatedClasses;
     // Local classes declared in this body: simple name -> binary,
     // and capture shape for instantiation sites.
@@ -488,7 +510,10 @@ struct Compiler {
     std::vector<HandlerConstruct> handlerConstructs;
     bool sawReturn = false;
 
-    explicit Compiler(const TjLeafContext& c) : ctx(c), peers(c.peers) {}
+    explicit Compiler(const TjLeafContext& c)
+        : ctx(c), basePeers(c.peers),
+          peers(c.peersOverlay ? *c.peersOverlay
+                               : std::map<std::string, TjClassModel>{}) {}
 
     // -- register allocation (temps from 0; ins appended on top) --
     int alloc(int words = 1) {
@@ -719,7 +744,17 @@ struct Compiler {
     }
 
     // -- class model ------------------------------------------------
-    ClassView viewOf(const std::string& binary) const {
+    const ClassView& viewOf(const std::string& binary) const {
+        auto cached = viewCache.find(binary);
+        if (cached != viewCache.end()) return cached->second;
+        // Shared cache only for binaries the per-body overlay does
+        // not shadow (generated classes differ per body).
+        const bool overlayShadow = peers.count(binary) > 0;
+        if (!overlayShadow && ctx.sharedViewCache) {
+            auto shared = ctx.sharedViewCache->find(binary);
+            if (shared != ctx.sharedViewCache->end())
+                return shared->second;
+        }
         ClassView v;
         const binding::ClassFile* cf = ctx.table->findClass(binary);
         if (cf) {
@@ -744,24 +779,25 @@ struct Compiler {
                                      (m.accessFlags & 0x0008) != 0, false,
                                      (m.accessFlags & 0x0080) != 0, ""});
         }
-        auto pit = peers.find(binary);
-        if (pit != peers.end()) {
+        const TjClassModel* peerModel = findPeer(binary);
+        if (peerModel) {
+            const auto& pitSecond = *peerModel;
             // Peer model merges over the table class: a proxy owner
             // shares its Java target's binary name, and both member
             // sets are visible (Java members + .t members).
             v.found = true;
             if (v.superBinary.empty())
-                v.superBinary = pit->second.superBinary.empty()
+                v.superBinary = pitSecond.superBinary.empty()
                                     ? "java/lang/Object"
-                                    : pit->second.superBinary;
+                                    : pitSecond.superBinary;
             if (binary == "java/lang/Object") v.superBinary = "";
-            for (const std::string& i : pit->second.interfaces)
+            for (const std::string& i : pitSecond.interfaces)
                 if (std::find(v.interfaces.begin(), v.interfaces.end(),
                               i) == v.interfaces.end())
                     v.interfaces.push_back(i);
-            if (pit->second.isInterface) v.isInterface = true;
-            if (pit->second.isEnum) v.isEnum = true;
-            for (const TjPeerMember& m : pit->second.members) {
+            if (pitSecond.isInterface) v.isInterface = true;
+            if (pitSecond.isEnum) v.isEnum = true;
+            for (const TjPeerMember& m : pitSecond.members) {
                 MemberInfo member{binary, m.name, m.descriptor,
                                   m.accessFlags, m.isStatic, m.isField,
                                   (m.accessFlags & 0x0080) != 0, ""};
@@ -784,7 +820,11 @@ struct Compiler {
                 if (!replaced) v.members.push_back(member);
             }
         }
-        return v;
+        if (!overlayShadow && ctx.sharedViewCache)
+            return ctx.sharedViewCache
+                ->emplace(binary, std::move(v))
+                .first->second;
+        return viewCache.emplace(binary, std::move(v)).first->second;
     }
     // All ancestors (superclass chain + interfaces, transitively),
     // starting with binary itself. Cycle-safe.
@@ -1322,8 +1362,8 @@ struct Compiler {
         if (lit != localTypes.end()) return lit->second;
         auto nit = ctx.nestedTypes.find(name);
         if (nit != ctx.nestedTypes.end()) return nit->second;
-        auto tit = ctx.tClassBinary.find(name);
-        if (tit != ctx.tClassBinary.end()) return tit->second;
+        auto tit = ctx.tClassBinary->find(name);
+        if (tit != ctx.tClassBinary->end()) return tit->second;
         std::string err;
         std::string binary =
             resolveJavaBinary(name, ctx.imports, *ctx.table, err);
@@ -1341,7 +1381,7 @@ struct Compiler {
         std::string err;
         std::string desc = javaTypeDescriptor(type, ctx.imports,
                                               *ctx.table,
-                                              ctx.tClassBinary, err,
+                                              *ctx.tClassBinary, err,
                                               ctx.nestedTypes);
         if (!desc.empty()) return desc;
         std::string inherited = inheritedNestedType(type.name);
@@ -1368,10 +1408,10 @@ struct Compiler {
             std::string head = name.substr(0, dot);
             std::string rest = name.substr(dot + 1);
             for (auto& c : rest) if (c == '.') c = '$';
-            auto hit = ctx.tClassBinary.find(head);
+            auto hit = ctx.tClassBinary->find(head);
             auto nhit = ctx.nestedTypes.find(head);
             std::string cand;
-            if (hit != ctx.tClassBinary.end())
+            if (hit != ctx.tClassBinary->end())
                 cand = hit->second + "$" + rest;
             else if (nhit != ctx.nestedTypes.end())
                 cand = nhit->second + "$" + rest;
@@ -1380,8 +1420,8 @@ struct Compiler {
                 return true;
             }
         }
-        auto tit = ctx.tClassBinary.find(name);
-        if (tit != ctx.tClassBinary.end()) {
+        auto tit = ctx.tClassBinary->find(name);
+        if (tit != ctx.tClassBinary->end()) {
             binary = tit->second;
             return true;
         }
@@ -2178,7 +2218,7 @@ struct Compiler {
                            const TJTypeRef& type) {
         std::string err;
         std::string desc = javaTypeDescriptor(
-            type, c.imports, *ctx.table, c.tClassBinary, err,
+            type, c.imports, *ctx.table, *c.tClassBinary, err,
             c.nestedTypes);
         if (!desc.empty()) return desc;
         // Inherited member type of the class being built, or of
@@ -2652,7 +2692,7 @@ struct Compiler {
             m.isField = false;
             model.members.push_back(m);
         }
-        peers[cls.binaryName] = model;
+        putPeer(cls.binaryName, model);
     }
     // Lower a sub-body (generated class member) and merge its
     // generated classes into this compiler's collection.
@@ -3109,8 +3149,8 @@ struct Compiler {
                 std::string inner = e.refText;
                 size_t lt = inner.find('<');
                 if (lt != std::string::npos) inner = inner.substr(0, lt);
-                auto it = ctx.tClassBinary.find(inner);
-                if (it == ctx.tClassBinary.end())
+                auto it = ctx.tClassBinary->find(inner);
+                if (it == ctx.tClassBinary->end())
                     fail("unresolved-type", "#cls<" + inner + ">");
                 Value v;
                 v.classRef = it->second;
@@ -3123,8 +3163,8 @@ struct Compiler {
                 std::vector<std::string> segments;
                 if (flattenChain(e.refInner, segments) &&
                     segments.size() == 2) {
-                    auto cit = ctx.tClassBinary.find(segments[0]);
-                    if (cit != ctx.tClassBinary.end()) {
+                    auto cit = ctx.tClassBinary->find(segments[0]);
+                    if (cit != ctx.tClassBinary->end()) {
                         for (const MemberInfo& f : lookupMembers(
                                  cit->second, segments[1], true))
                             if (f.isStatic)
@@ -3282,8 +3322,8 @@ struct Compiler {
                     gt != std::string::npos && gt > lt)
                     clsName = clsName.substr(lt + 1, gt - lt - 1);
             }
-            auto it = ctx.tClassBinary.find(clsName);
-            if (it != ctx.tClassBinary.end()) {
+            auto it = ctx.tClassBinary->find(clsName);
+            if (it != ctx.tClassBinary->end()) {
                 if (it->second == ctx.ownerBinary)
                     return thisValue();
                 for (const auto& outer : outerChainRegs())
@@ -3666,8 +3706,8 @@ struct Compiler {
             if (!flattenChain(e.object->refInner, segments) ||
                 segments.size() != 2)
                 fail("hash-ref", "#mem call form " + e.object->refText);
-            auto cit = ctx.tClassBinary.find(segments[0]);
-            if (cit == ctx.tClassBinary.end()) {
+            auto cit = ctx.tClassBinary->find(segments[0]);
+            if (cit == ctx.tClassBinary->end()) {
                 // #mem<参数.方法>(args) / #mem<字段.方法>(args):
                 // the owner segment names a value (parameter or
                 // .t field), and the method is its .t method.
@@ -5056,7 +5096,7 @@ struct Compiler {
                 TjLeafContext enclosing = ctx;
                 for (const auto& kv : localTypes)
                     enclosing.nestedTypes[kv.first] = kv.second;
-                enclosing.peers = peers;
+                sharePeersWith(enclosing);
                 TjClassResult nested = generateNested(
                     decl, binary, capture.outer, enclosing,
                     capture.captures);
@@ -5811,8 +5851,7 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
         if (enc.ownerBinary != spec.binary)
             sub.staticFallbackBinary = enc.ownerBinary;
     }
-    for (const auto& kv : spec.genericTypes)
-        sub.tClassBinary[kv.first] = kv.second;
+    sub.mergeTClassBinary(spec.genericTypes);
     sub.anonSeed = spec.binary;
     sub.isConstructor = false;
     sub.isClinit = false;
@@ -5932,8 +5971,8 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
         provisional.interfaces = spec.interfaces;
         provisional.isInterface = spec.isInterface;
         provisional.isEnum = spec.isEnum;
-        if (!peers.count(spec.binary))
-            peers[spec.binary] = provisional;
+        if (!findPeer(spec.binary))
+            putPeer(spec.binary, provisional);
     }
     // Nested type members first: generate them (recursively) so
     // their models are registered before other member bodies
@@ -6044,8 +6083,7 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
                     plan.memberIndex = index;
                     plan.genericTypes = erasureTypes(m, sub);
                     TjLeafContext methodCtx = sub;
-                    for (const auto& kv : plan.genericTypes)
-                        methodCtx.tClassBinary[kv.first] = kv.second;
+                    methodCtx.mergeTClassBinary(plan.genericTypes);
                     plan.descriptor = memberDescriptorIn(
                         methodCtx, m, {}, plan.paramDescs,
                         plan.returnDesc);
@@ -6071,8 +6109,7 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
                     plan.memberIndex = index;
                     plan.genericTypes = erasureTypes(m, sub);
                     TjLeafContext methodCtx = sub;
-                    for (const auto& kv : plan.genericTypes)
-                        methodCtx.tClassBinary[kv.first] = kv.second;
+                    methodCtx.mergeTClassBinary(plan.genericTypes);
                     plan.descriptor = memberDescriptorIn(
                         methodCtx, m, prefixDescs, plan.paramDescs,
                         plan.returnDesc);
@@ -6193,10 +6230,9 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
         // carries .t methods/fields/accessors; merge them in
         // instead of replacing the model with @code members only
         // (member bodies call #事件/.t methods on the owner).
-        auto existing = peers.find(spec.binary);
-        if (existing != peers.end()) {
-            for (const TjPeerMember& member :
-                 existing->second.members) {
+        const TjClassModel* existing = findPeer(spec.binary);
+        if (existing) {
+            for (const TjPeerMember& member : existing->members) {
                 bool duplicate = false;
                 for (const TjPeerMember& have : model.members)
                     if (have.name == member.name &&
@@ -6206,8 +6242,8 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
                 if (!duplicate) model.members.push_back(member);
             }
         }
-        peers[spec.binary] = model;
-        sub.peers = peers;
+        putPeer(spec.binary, model);
+        sharePeersWith(sub);
     }
 
     for (const FieldPlan& f : fields) cls.fields.push_back(f.field);
@@ -6233,8 +6269,7 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
                             : '_';
             bodyCtx.anonSeed = seed;
         }
-        for (const auto& kv : plan.genericTypes)
-            bodyCtx.tClassBinary[kv.first] = kv.second;
+        bodyCtx.mergeTClassBinary(plan.genericTypes);
         bodyCtx.methodName = isCtor ? "<init>" : plan.decl.name;
         bodyCtx.isStatic = !isCtor && (plan.access & 0x0008) != 0;
         bodyCtx.returnDesc = plan.returnDesc;
@@ -6691,9 +6726,8 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
             member.name = bridge.name;
             member.descriptor = bridge.descriptor;
             member.accessFlags = bridge.accessFlags;
-            auto pit = peers.find(spec.binary);
-            if (pit != peers.end())
-                pit->second.members.push_back(member);
+            if (TjClassModel* pit = mutablePeer(spec.binary))
+                pit->members.push_back(member);
         }
     }
 
@@ -7124,7 +7158,7 @@ int Compiler::generateLambda(const Value& v, const std::string& to,
         samMember.descriptor = sam.descriptor;
         samMember.accessFlags = 0x0001;
         model.members.push_back(samMember);
-        peers[spec.binary] = model;
+        putPeer(spec.binary, model);
     }
     TjLeafContext sub = ctx;
     sub.nestRoot = nestRootBinary();
@@ -7132,7 +7166,7 @@ int Compiler::generateLambda(const Value& v, const std::string& to,
     sub.ownerIsProxy = false;
     sub.receiverDesc = "";
     sub.captures = capture.captures;
-    sub.peers = peers;
+    sharePeersWith(sub);
     sub.anonSeed = spec.binary;
     if (capture.outer) {
         sub.outerBinary = ctx.ownerBinary;
@@ -7189,7 +7223,7 @@ int Compiler::generateLambda(const Value& v, const std::string& to,
                 type.name = e.lambdaParams[k].first;
                 std::string err;
                 std::string explicitDesc = javaTypeDescriptor(
-                    type, ctx.imports, *ctx.table, ctx.tClassBinary,
+                    type, ctx.imports, *ctx.table, *ctx.tClassBinary,
                     err, ctx.nestedTypes);
                 if (!explicitDesc.empty() &&
                     isSubtypeDesc(explicitDesc, pd))

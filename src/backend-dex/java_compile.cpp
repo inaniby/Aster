@@ -497,6 +497,7 @@ JavaCompileResult compileJavaSources(
             info.classFile.innerClasses.push_back(inner);
         }
         table.replaceClass(info.classFile);
+        result.tableShells.push_back(info.classFile);
 
         // Peer model mirror for tj_lower resolution.
         info.model.binaryName = info.binary;
@@ -546,6 +547,10 @@ JavaCompileResult compileJavaSources(
     std::map<std::string, TjClassModel> peers = extraPeers;
     for (const TypeInfo& info : types)
         peers[info.binary] = info.model;
+    auto sharedPeers = std::make_shared<
+        const std::map<std::string, TjClassModel>>(peers);
+    auto sharedViewCache = std::make_shared<
+        std::map<std::string, TjClassView>>();
 
     // Lower bodies, one top-level type at a time (nested types
     // generate recursively inside lowerNestedClass).
@@ -556,11 +561,14 @@ JavaCompileResult compileJavaSources(
         const javafrontend::JavaUnit& unit = *info.unit;
         TjLeafContext ctx;
         ctx.table = &table;
-        ctx.peers = peers;
+        ctx.peers = sharedPeers;
+        ctx.sharedViewCache = sharedViewCache;
         ctx.ownerBinary = info.binary;
         ctx.imports = augmentedImports(unit);
         ctx.nestedTypes = info.scope;
-        ctx.tClassBinary = info.genericTypes;
+        ctx.tClassBinary = std::make_shared<
+            const std::map<std::string, std::string>>(
+            info.genericTypes);
         ctx.nestRoot = info.binary;
         ctx.sysSourceFile = unit.sourceFile;
         // Resolve static imports to (binary, member) pairs. An

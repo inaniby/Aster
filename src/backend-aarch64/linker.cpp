@@ -1748,15 +1748,30 @@ static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
             const auto& p=nodes[idxs[k-1]]; const auto& c=nodes[idxs[k]];
             if(p.section==c.section&&c.start<p.start+p.size)valid=false;
         }
-        for(const auto& r:objects[oi].relocs){
-            bool covered=false;
-            for(size_t fi:idxs){
-                const auto& f=nodes[fi];
-                if(!f.isFunc)continue;
-                const uint64_t need=r.type==kRelTlsOff?8u:4u;
-                if(r.offset>=f.start&&r.offset<=f.start+f.size&&need<=f.start+f.size-r.offset){covered=true;break;}
+        // Owner lookup by binary search over the sorted node list
+        // (section, then start): the linear scans this replaces were
+        // O(relocs x functions) -- 11 s of a 70 s template build.
+        // Nodes in a section do not overlap in a valid object (the
+        // overlap check above sets valid=false otherwise, and the
+        // pass then skips), so the last node starting at or before
+        // the offset is the only possible owner.
+        auto ownerOf=[&](int section,uint64_t offset,uint64_t need)->size_t{
+            size_t lo=0,hi=idxs.size();
+            while(lo<hi){
+                const size_t mid=lo+(hi-lo)/2;
+                const Node& n=nodes[idxs[mid]];
+                if(n.section<section||(n.section==section&&n.start<=offset))lo=mid+1;
+                else hi=mid;
             }
-            if(!covered)valid=false;
+            if(lo==0)return SIZE_MAX;
+            const Node& n=nodes[idxs[lo-1]];
+            if(n.section!=section)return SIZE_MAX;
+            if(offset>n.start+n.size||need>n.start+n.size-offset)return SIZE_MAX;
+            return idxs[lo-1];
+        };
+        for(const auto& r:objects[oi].relocs){
+            const uint64_t need=r.type==kRelTlsOff?8u:4u;
+            if(ownerOf(0,r.offset,need)==SIZE_MAX)valid=false;
         }
         // Every .rela.data slot must sit wholly inside exactly one
         // .data symbol (its owner): the owner decides whether the
@@ -1770,12 +1785,7 @@ static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
                 stats.skipReason="duplicate .data relocation at offset "+std::to_string(r.offset)+" (target '"+r.symbol+"'), nothing pruned";
                 return stats;
             }
-            bool owned=false;
-            for(size_t fi:idxs){
-                const auto& f=nodes[fi];
-                if(f.section!=1)continue;
-                if(r.offset>=f.start&&r.offset<=f.start+f.size&&8<=f.start+f.size-r.offset){owned=true;break;}
-            }
+            const bool owned=ownerOf(1,r.offset,8)!=SIZE_MAX;
             if(!owned){
                 stats.skipped=true;
                 stats.skipReason=".data relocation at offset "+std::to_string(r.offset)+" (target '"+r.symbol+"') lies outside every .data symbol, nothing pruned";
@@ -1784,6 +1794,41 @@ static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
         }
     }
     if(!valid){stats.skipped=true;stats.skipReason="unexpected object shape, nothing pruned";return stats;}
+    // Relocs bucketed by owner node, in object order: the worklist
+    // and weak-site scans below then touch exactly the relocs the
+    // old whole-object scans filtered to, in the same order (keep
+    // reasons and patch order are byte-visible in size reports).
+    std::vector<std::vector<const ParsedReloc*>> relocsByNode(nodes.size());
+    std::vector<std::vector<const DataReloc*>> dataRelocsByNode(nodes.size());
+    std::vector<std::vector<size_t>> dataRelocOwner(objects.size());
+    for(size_t oi=0;oi<objects.size();++oi){
+        const auto& idxs=byObject[oi];
+        auto ownerOf=[&](int section,uint64_t offset,uint64_t need)->size_t{
+            size_t lo=0,hi=idxs.size();
+            while(lo<hi){
+                const size_t mid=lo+(hi-lo)/2;
+                const Node& n=nodes[idxs[mid]];
+                if(n.section<section||(n.section==section&&n.start<=offset))lo=mid+1;
+                else hi=mid;
+            }
+            if(lo==0)return SIZE_MAX;
+            const Node& n=nodes[idxs[lo-1]];
+            if(n.section!=section)return SIZE_MAX;
+            if(offset>n.start+n.size||need>n.start+n.size-offset)return SIZE_MAX;
+            return idxs[lo-1];
+        };
+        for(const auto& r:objects[oi].relocs){
+            const uint64_t need=r.type==kRelTlsOff?8u:4u;
+            const size_t owner=ownerOf(0,r.offset,need);
+            if(owner!=SIZE_MAX)relocsByNode[owner].push_back(&r);
+        }
+        dataRelocOwner[oi].reserve(objects[oi].dataRelocs.size());
+        for(const auto& r:objects[oi].dataRelocs){
+            const size_t owner=ownerOf(1,r.offset,8);
+            dataRelocOwner[oi].push_back(owner);
+            if(owner!=SIZE_MAX)dataRelocsByNode[owner].push_back(&r);
+        }
+    }
     std::map<std::string,size_t> globalOwner;
     for(size_t i=0;i<nodes.size();++i)if(globalCount[nodes[i].name]==1)globalOwner[nodes[i].name]=i;
     auto resolve=[&](size_t oi,const std::string& raw)->size_t{
@@ -1810,9 +1855,8 @@ static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
         const size_t ni=work.back();work.pop_back();
         const Node& n=nodes[ni];
         if(n.isFunc){
-            for(const auto& r:objects[n.object].relocs){
-                const uint64_t need=r.type==kRelTlsOff?8u:4u;
-                if(r.offset<n.start||r.offset>n.start+n.size||need>n.start+n.size-r.offset)continue;
+            for(const ParsedReloc* rp:relocsByNode[ni]){
+                const ParsedReloc& r=*rp;
                 const size_t target=resolve(n.object,r.symbol);
                 if(target==SIZE_MAX)continue;
                 if(r.addend<0||(uint64_t)r.addend>nodes[target].size)valid=false;
@@ -1827,8 +1871,8 @@ static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
             // (vtable thunks, HAL ops functions, descriptor strings).
             // An unresolved target is an import (extern function or
             // data): no node to mark, the reloc itself is kept below.
-            for(const auto& r:objects[n.object].dataRelocs){
-                if(r.offset<n.start||r.offset>n.start+n.size||8>n.start+n.size-r.offset)continue;
+            for(const DataReloc* rp:dataRelocsByNode[ni]){
+                const DataReloc& r=*rp;
                 const size_t target=resolve(n.object,r.symbol);
                 if(target==SIZE_MAX)continue;
                 if(r.addend<0||(uint64_t)r.addend>nodes[target].size)valid=false;
@@ -1863,12 +1907,14 @@ static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
             // Map each text reloc offset to its reloc for pair checks.
             std::map<uint64_t,const ParsedReloc*> byOffset;
             for(const auto& r:obj.relocs)byOffset[r.offset]=&r;
-            for(const auto& n:nodes){
+            for(size_t ni=0;ni<nodes.size();++ni){
+                const Node& n=nodes[ni];
                 if(n.object!=oi||!n.live)continue;
                 if(n.isFunc){
-                    for(const auto& r:obj.relocs){
+                    for(const ParsedReloc* rp:relocsByNode[ni]){
+                        const ParsedReloc& r=*rp;
                         if(r.type==283)continue;
-                        if(r.offset<n.start||r.offset>n.start+n.size||4>n.start+n.size-r.offset)continue;
+                        if(4>n.start+n.size-r.offset)continue;
                         const size_t target=resolve(oi,r.symbol);
                         if(target==SIZE_MAX||nodes[target].live)continue;
                         if(!weakNames.count(nodes[target].name))continue;
@@ -1894,8 +1940,8 @@ static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
                         weakDropRelocs[oi].insert(r.offset+4);
                     }
                 }else if(n.section==1){
-                    for(const auto& r:obj.dataRelocs){
-                        if(r.offset<n.start||r.offset>n.start+n.size||8>n.start+n.size-r.offset)continue;
+                    for(const DataReloc* rp:dataRelocsByNode[ni]){
+                        const DataReloc& r=*rp;
                         const size_t target=resolve(oi,r.symbol);
                         if(target==SIZE_MAX||nodes[target].live)continue;
                         if(!weakNames.count(nodes[target].name))continue;
@@ -1940,7 +1986,15 @@ static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
                         text.insert(text.end(),obj.text.begin()+f.start,obj.text.begin()+f.start+f.size);
                     }
                     auto remap=[&](uint64_t old)->uint64_t{
-                        for(const auto& s:segments)if(old>=s.oldStart&&old<s.oldEnd)return s.newStart+(old-s.oldStart);
+                        size_t lo=0,hi=segments.size();
+                        while(lo<hi){
+                            const size_t mid=lo+(hi-lo)/2;
+                            if(segments[mid].oldStart<=old)lo=mid+1;
+                            else hi=mid;
+                        }
+                        if(lo==0)return UINT64_MAX;
+                        const Segment& s=segments[lo-1];
+                        if(old<s.oldEnd)return s.newStart+(old-s.oldStart);
                         return UINT64_MAX;
                     };
                     for(size_t ni:funcs){
@@ -2010,21 +2064,19 @@ static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
         // slot has exactly one owner, so no slot is silently lost.
         if(!obj.dataRelocs.empty()){
             std::vector<DataReloc> kept;
-            for(const auto& r:obj.dataRelocs){
-                for(size_t ni:idxs){
-                    const auto& n=nodes[ni];
-                    if(n.section!=1)continue;
-                    if(r.offset<n.start||r.offset>n.start+n.size||8>n.start+n.size-r.offset)continue;
-                    if(n.live){
-                        const size_t target=resolve(oi,r.symbol);
-                        const bool weakDead=target!=SIZE_MAX&&!nodes[target].live&&weakNames.count(nodes[target].name);
-                        if(!weakDead){
-                            DataReloc copy=r;
-                            copy.offset=obj.symbols[n.symIndex].value+(r.offset-n.start);
-                            kept.push_back(std::move(copy));
-                        }
+            for(size_t ri=0;ri<obj.dataRelocs.size();++ri){
+                const DataReloc& r=obj.dataRelocs[ri];
+                const size_t ni=dataRelocOwner[oi][ri];
+                if(ni==SIZE_MAX)continue;
+                const Node& n=nodes[ni];
+                if(n.live){
+                    const size_t target=resolve(oi,r.symbol);
+                    const bool weakDead=target!=SIZE_MAX&&!nodes[target].live&&weakNames.count(nodes[target].name);
+                    if(!weakDead){
+                        DataReloc copy=r;
+                        copy.offset=obj.symbols[n.symIndex].value+(r.offset-n.start);
+                        kept.push_back(std::move(copy));
                     }
-                    break;
                 }
             }
             stats.dataRelocsKept+=kept.size();

@@ -1,0 +1,182 @@
+#!/bin/sh
+# build-t-apk incremental cache (2026-12-15): the 79-file stdlib
+# template build took 70.5 s cold with no reuse between builds
+# (结绳 incremental is ~1 s). Cache units, each keyed by input
+# content hashes + relevant flags + the compiler binary hash:
+#   archive     per dependency archive / android.jar parse
+#   extra-java  the extra_java compile (table shells replayed)
+#   degrade     per-.t-class leaf-degrade fragment (member result,
+#               whole/synthetic leaves, inventory deltas); the key
+#               covers the class file, its base chain, embedded
+#               @code entries, synthetic records, the peer/model
+#               maps fingerprint and the binding-table fingerprint
+#   d8          dependency-archive DEX conversion
+#   runtime-tu  the runtime TU object
+# Entries live in --cache-dir (default .aster-t-cache next to the
+# output APK; ASTER_CACHE_DIR overrides, --no-cache disables).
+# Every entry carries a payload sha256; a corrupt or mismatched
+# entry is a miss and the unit recomputes -- never a wrong package.
+# ASTER_TIMING=1 prints per-stage timings for profiling.
+# Old-fail: ASTER_OLD (pre-cache binary) has no --no-cache in its
+# usage and writes no cache directory on a build.
+set -eu
+REPO=$(cd "$(dirname "$0")/.." && pwd)
+cd "$REPO"
+ASTER=${ASTER:-$REPO/build/aster}
+WORK=$(mktemp -d "$REPO/build/check-t-apk-cache.XXXXXX")
+trap 'rm -rf "$WORK"' EXIT
+mkdir -p "$REPO/build"
+if [ ! -x "$ASTER" ]; then
+    echo "== building compiler (flock, serial) =="
+    flock /tmp/aster-build.lock g++ -std=c++17 -O1 -Wall -Wextra \
+        -Wpedantic -Werror -Isrc src/aster.cpp src/common/common.cpp \
+        src/common/ast.cpp src/lexer/cn_lexer.cpp \
+        src/parser/cn_parser.cpp src/parser/cn_formatter.cpp \
+        src/sema/sema.cpp src/backend-aarch64/linker.cpp \
+        src/packaging/packaging.cpp src/cli/cli.cpp src/ir/ir.cpp \
+        src/ir/t_lowering.cpp src/parser/t_frontend/t_lexer.cpp \
+        src/parser/t_frontend/t_code_a.cpp \
+        src/parser/t_frontend/t_parser.cpp \
+        src/parser/t_frontend/t_frontend.cpp \
+        src/backend-dex/dex_emit.cpp src/backend-dex/multidex.cpp \
+        src/backend-dex/carrier.cpp src/backend-dex/peer.cpp \
+        src/backend-dex/tj_lower.cpp \
+        src/parser/java_frontend/java_frontend.cpp \
+        src/backend-dex/java_compile.cpp src/binding/zip_reader.cpp \
+        src/binding/class_file.cpp src/binding/archive.cpp \
+        src/binding/binding_table.cpp src/binding/d8_convert.cpp \
+        src/binding/sha256.cpp src/manifest/xml.cpp \
+        src/manifest/axml.cpp src/manifest/manifest.cpp \
+        src/manifest/aar_manifest.cpp src/verify/apk_dex_verify.cpp \
+        -o "$ASTER"
+fi
+pass() { echo "PASS: $1"; }
+fail() { echo "FAIL: $1" >&2; exit 1; }
+
+# Fixture: one @code leaf class (degrade fragment) + the window.
+cat > "$WORK/leaf.t" <<'EOF'
+包名 示例.缓存探针
+类 颜色工具
+    @静态
+    方法 取红(颜色 : 整数) : 整数
+        code return android.graphics.Color.red(#颜色);
+    结束 方法
+结束 类
+EOF
+cat > "$WORK/probe.t" <<'EOF'
+包名 示例.缓存探针
+类 主窗口
+    事件 主窗口:创建完毕()
+        显示问候("hi")
+        变量 红 : 整数 = 颜色工具.取红(16711680)
+    结束 事件
+结束 类
+EOF
+build() { # build <extra-flags> <out.apk> <log>
+    "$ASTER" build-t-apk --carrier activity $1 \
+        --package com.example.cache_probe --label probe \
+        --so-name probe "$WORK/leaf.t" "$WORK/probe.t" -o "$2" > "$3" 2>&1 \
+        || { cat "$3"; fail "build $2"; }
+}
+sha() { sha256sum "$1" | cut -d' ' -f1; }
+
+# Capability probe: the new binary advertises the cache flags.
+"$ASTER" build-t-apk --help 2>&1 | grep -q -- "--no-cache" \
+    || fail "usage lacks --no-cache"
+"$ASTER" build-t-apk --help 2>&1 | grep -q -- "--cache-dir" \
+    || fail "usage lacks --cache-dir"
+pass "usage advertises --no-cache/--cache-dir"
+
+# Cold build populates the cache; hot build hits and is
+# byte-identical; both verify.
+build "--cache-dir $WORK/cache" "$WORK/cold.apk" "$WORK/cold.out"
+grep -q "degrade cache hits=0 misses=" "$WORK/cold.out" \
+    || { cat "$WORK/cold.out"; fail "cold build not all-miss"; }
+[ -d "$WORK/cache" ] || fail "cold build wrote no cache dir"
+build "--cache-dir $WORK/cache" "$WORK/hot.apk" "$WORK/hot.out"
+grep -Eq "degrade cache hits=[1-9][0-9]* misses=0" "$WORK/hot.out" \
+    || { cat "$WORK/hot.out"; fail "hot build did not hit degrade cache"; }
+grep -q "cache runtime-tu hit" "$WORK/hot.out" \
+    || { cat "$WORK/hot.out"; fail "hot build did not hit runtime-tu cache"; }
+[ "$(sha "$WORK/cold.apk")" = "$(sha "$WORK/hot.apk")" ] \
+    || fail "hot APK differs from cold APK"
+"$ASTER" verify-t-apk "$WORK/hot.apk" > "$WORK/hot.verify" 2>&1 \
+    || { cat "$WORK/hot.verify"; fail "hot APK verify"; }
+pass "cold/hot byte-identical, degrade+runtime-tu hit, verify PASS"
+
+# --no-cache: no cache reads/writes, same bytes.
+build "--no-cache" "$WORK/nocache.apk" "$WORK/nocache.out"
+if grep -q "cache .* hit\|degrade cache" "$WORK/nocache.out"; then
+    fail "--no-cache still reported cache activity"
+fi
+[ "$(sha "$WORK/cold.apk")" = "$(sha "$WORK/nocache.apk")" ] \
+    || fail "--no-cache APK differs from cached APK"
+pass "--no-cache byte-identical, no cache activity"
+
+# Editing one line invalidates only the edited class's fragment
+# and the output reflects the edit; a --no-cache build of the
+# edited input is byte-identical to the cached one.
+sed 's/Color.red/Color.green/' "$WORK/leaf.t" > "$WORK/leaf2.t"
+cp "$WORK/leaf.t" "$WORK/leaf.bak"
+cp "$WORK/leaf2.t" "$WORK/leaf.t"
+build "--cache-dir $WORK/cache" "$WORK/edit.apk" "$WORK/edit.out"
+grep -Eq "degrade cache hits=[1-9][0-9]* misses=1" "$WORK/edit.out" \
+    || { cat "$WORK/edit.out"; fail "edit did not invalidate exactly one fragment"; }
+[ "$(sha "$WORK/edit.apk")" != "$(sha "$WORK/cold.apk")" ] \
+    || fail "edited APK identical to pre-edit APK"
+build "--no-cache" "$WORK/edit-nocache.apk" "$WORK/edit-nocache.out"
+[ "$(sha "$WORK/edit.apk")" = "$(sha "$WORK/edit-nocache.apk")" ] \
+    || fail "edited cached APK differs from edited --no-cache APK"
+"$ASTER" verify-t-apk "$WORK/edit.apk" > "$WORK/edit.verify" 2>&1 \
+    || { cat "$WORK/edit.verify"; fail "edited APK verify"; }
+cp "$WORK/leaf.bak" "$WORK/leaf.t"
+pass "one-line edit: one fragment miss, bytes match --no-cache, verify PASS"
+
+# Corrupt cache entries fall back to recompute, never a wrong
+# package: flip a payload byte in every entry.
+python3 - "$WORK/cache" <<'PY'
+import glob, sys
+for path in glob.glob(sys.argv[1] + "/*.bin"):
+    data = bytearray(open(path, "rb").read())
+    if len(data) > 100:
+        data[100] ^= 0xFF
+    open(path, "wb").write(data)
+PY
+build "--cache-dir $WORK/cache" "$WORK/corrupt.apk" "$WORK/corrupt.out"
+[ "$(sha "$WORK/corrupt.apk")" = "$(sha "$WORK/cold.apk")" ] \
+    || fail "corrupt-cache APK differs from cold APK"
+pass "corrupt cache entries recompute to identical bytes"
+
+# ASTER_TIMING=1 stage timings are available as a diagnostic.
+ASTER_TIMING=1 "$ASTER" build-t-apk --carrier activity \
+    --cache-dir "$WORK/cache" \
+    --package com.example.cache_probe --label probe \
+    --so-name probe "$WORK/leaf.t" "$WORK/probe.t" -o "$WORK/timing.apk" \
+    > "$WORK/timing.out" 2>&1 \
+    || { cat "$WORK/timing.out"; fail "timing build"; }
+grep -q "aster timing: degrade-leaves" "$WORK/timing.out" \
+    || fail "ASTER_TIMING=1 printed no degrade-leaves stage"
+grep -q "aster timing: dex-emit+package+sign" "$WORK/timing.out" \
+    || fail "ASTER_TIMING=1 printed no package stage"
+pass "ASTER_TIMING=1 stage timings"
+
+# Old-fail: a pre-cache binary has no --no-cache and writes no
+# cache directory (second build is a full rebuild).
+if [ -n "${ASTER_OLD:-}" ]; then
+    if "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--no-cache"; then
+        echo "SKIP: ASTER_OLD already has the cache; old-fail N/A"
+    else
+        "$ASTER_OLD" build-t-apk --carrier activity \
+            --package com.example.cache_probe --label probe \
+            --so-name probe "$WORK/leaf.t" "$WORK/probe.t" \
+            -o "$WORK/old.apk" > "$WORK/old.out" 2>&1 \
+            || { cat "$WORK/old.out"; fail "old binary build"; }
+        if grep -q "degrade cache" "$WORK/old.out"; then
+            fail "old binary unexpectedly reported a degrade cache"
+        fi
+        [ ! -d "$WORK/.aster-t-cache" ] \
+            || fail "old binary unexpectedly wrote a cache dir"
+        pass "old-fail: pre-cache binary has no cache (full rebuild)"
+    fi
+fi
+echo "ALL PASS check-t-apk-cache"

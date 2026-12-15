@@ -11342,6 +11342,10 @@ struct P7Leaf {
     bool eventBody = false;
     std::string dexName;  // synthetic DEX method name override
     std::string sourceFile;
+    // Body is exactly one unconditional throw (derived from
+    // stmts at inventory time; carried explicitly so a cached
+    // leaf fragment needs no TJ statements).
+    bool throwsUnconditionally = false;
 };
 // P7d class-level @code member injection result for one .t class:
 // real DEX methods (member method/constructor/<clinit> bodies,
@@ -11366,6 +11370,25 @@ struct P7MemberResult {
     std::vector<DegradedMethod> degradedMethods;
     std::vector<aster::dex::TjAccessor> accessors;
     std::map<std::string, int> nestAccess;
+};
+// ASTER_TIMING=1 stage timing for build-t-apk (diagnostic, off by
+// default; prints one line per stage to stderr).
+struct TApkTimer {
+    bool on=false;
+    std::chrono::steady_clock::time_point last,start;
+    TApkTimer(){
+        const char* e=std::getenv("ASTER_TIMING");
+        on=e&&std::string(e)=="1";
+        start=last=std::chrono::steady_clock::now();
+    }
+    void mark(const char* stage){
+        if(!on)return;
+        auto now=std::chrono::steady_clock::now();
+        double ms=std::chrono::duration<double,std::milli>(now-last).count();
+        double tot=std::chrono::duration<double,std::milli>(now-start).count();
+        std::fprintf(stderr,"aster timing: %-24s %9.1f ms (total %9.1f ms)\n",stage,ms,tot);
+        last=now;
+    }
 };
 struct P7DegradeResult {
     std::map<std::string, aster::dex::TjClassModel> peers;
@@ -11402,6 +11425,903 @@ struct P7DegradeResult {
     std::set<std::string> embeddedInline;  // owner.member
     int syntheticTotal = 0;
 };
+
+// ------------------------------------------------------------------
+// Incremental build cache for build-t-apk (2026-12-15, phase 1).
+//
+// A template build re-does the whole stdlib every time: archive
+// parsing, extra_java compilation, per-class @code degrade
+// (member injection + leaf lowering, the dominant stage), D8
+// dependency conversion and the runtime TU. Each is cached as a
+// content-keyed blob:
+//
+//   key = sha256(compiler binary hash | version | kind | inputs)
+//   file = <cache-dir>/<kind>-<key>.bin
+//          "ASTER-T-CACHE-1\n" + sha256hex(payload) + "\n" + payload
+//
+// Inputs are content hashes of every file the unit reads plus the
+// flags that shape its output, so an edit invalidates exactly the
+// units that consumed it: editing the user template re-runs only
+// its own degrade fragment (plus the always-run whole-program
+// stages), never the stdlib fragments. A missing, corrupt or
+// mismatched entry is a miss and the unit recomputes from source
+// (fail-closed: a bad cache can only cost time, never produce a
+// wrong package). --no-cache disables reads and writes;
+// --cache-dir / ASTER_CACHE_DIR relocate the cache (default:
+// .aster-t-cache beside the output APK).
+struct TApkCache {
+    bool enabled = false;
+    std::string dir;
+    std::string compilerHash;
+    int hits = 0;
+    int misses = 0;
+    std::map<std::string, std::string> fileHashes;
+
+    // sha256 of the running compiler binary: any compiler change
+    // invalidates every entry, so cached stage results can never
+    // outlive the code that produced them.
+    static std::string selfHash() {
+        std::ifstream in("/proc/self/exe", std::ios::binary);
+        if (in) {
+            std::string bytes((std::istreambuf_iterator<char>(in)),
+                              std::istreambuf_iterator<char>());
+            if (!bytes.empty())
+                return aster::sha256Hex(bytes);
+        }
+        return std::string("version:") + kVersion;
+    }
+    // Content hash of a file (memoised); "" when unreadable, which
+    // callers treat as "do not cache this unit".
+    std::string fileHash(const std::string& path) {
+        auto it = fileHashes.find(path);
+        if (it != fileHashes.end()) return it->second;
+        std::string hash;
+        std::ifstream in(path, std::ios::binary);
+        if (in) {
+            std::string bytes((std::istreambuf_iterator<char>(in)),
+                              std::istreambuf_iterator<char>());
+            if (in.good() || in.eof())
+                hash = aster::sha256Hex(bytes);
+        }
+        fileHashes[path] = hash;
+        return hash;
+    }
+    std::string keyFor(const std::string& kind,
+                       const std::string& material) const {
+        return aster::sha256Hex(compilerHash + "|" + kVersion +
+                                "|" + kind + "|" + material);
+    }
+    std::string pathFor(const std::string& kind,
+                        const std::string& key) const {
+        return dir + "/" + kind + "-" + key + ".bin";
+    }
+    bool load(const std::string& kind, const std::string& key,
+              std::string& payload) {
+        if (!enabled) return false;
+        std::ifstream in(pathFor(kind, key), std::ios::binary);
+        if (!in) { misses++; return false; }
+        std::string bytes((std::istreambuf_iterator<char>(in)),
+                          std::istreambuf_iterator<char>());
+        const std::string magic = "ASTER-T-CACHE-1\n";
+        if (bytes.size() < magic.size() + 65 ||
+            bytes.compare(0, magic.size(), magic) != 0 ||
+            bytes[magic.size() + 64] != '\n') {
+            misses++;
+            return false;
+        }
+        std::string storedHash =
+            bytes.substr(magic.size(), 64);
+        payload = bytes.substr(magic.size() + 65);
+        if (aster::sha256Hex(payload) != storedHash) {
+            misses++;
+            payload.clear();
+            return false;
+        }
+        hits++;
+        return true;
+    }
+    void store(const std::string& kind, const std::string& key,
+               const std::string& payload) {
+        if (!enabled) return;
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        if (ec) return;
+        const std::string path = pathFor(kind, key);
+        const std::string tmp =
+            path + ".tmp" + std::to_string((long)::getpid());
+        {
+            std::ofstream out(tmp, std::ios::binary);
+            if (!out) return;
+            out << "ASTER-T-CACHE-1\n"
+                << aster::sha256Hex(payload) << "\n" << payload;
+            out.flush();
+            if (!out) {
+                std::remove(tmp.c_str());
+                return;
+            }
+        }
+        if (std::rename(tmp.c_str(), path.c_str()) != 0)
+            std::remove(tmp.c_str());
+    }
+};
+
+// Binary serialisation for cache payloads. The reader is bounds
+// checked throughout: any truncation or implausible count fails
+// the load and the unit recomputes (never a partial result).
+struct CacheWriter {
+    std::string buf;
+    void u32(uint32_t v) {
+        for (int i = 0; i < 4; i++) buf.push_back(char(v >> (8 * i)));
+    }
+    void u64(uint64_t v) {
+        for (int i = 0; i < 8; i++) buf.push_back(char(v >> (8 * i)));
+    }
+    void i64(int64_t v) { u64(static_cast<uint64_t>(v)); }
+    void boolean(bool v) { buf.push_back(v ? 1 : 0); }
+    void str(const std::string& s) {
+        u32(static_cast<uint32_t>(s.size()));
+        buf += s;
+    }
+    void bytes(const std::vector<uint8_t>& b) {
+        u32(static_cast<uint32_t>(b.size()));
+        buf.append(reinterpret_cast<const char*>(b.data()), b.size());
+    }
+};
+struct CacheReader {
+    const uint8_t* p = nullptr;
+    size_t n = 0;
+    size_t at = 0;
+    bool ok = true;
+    explicit CacheReader(const std::string& s)
+        : p(reinterpret_cast<const uint8_t*>(s.data())),
+          n(s.size()) {}
+    uint32_t u32() {
+        if (at + 4 > n) { ok = false; return 0; }
+        uint32_t v = 0;
+        for (int i = 0; i < 4; i++) v |= uint32_t(p[at + i]) << (8 * i);
+        at += 4;
+        return v;
+    }
+    uint64_t u64() {
+        if (at + 8 > n) { ok = false; return 0; }
+        uint64_t v = 0;
+        for (int i = 0; i < 8; i++) v |= uint64_t(p[at + i]) << (8 * i);
+        at += 8;
+        return v;
+    }
+    int64_t i64() { return static_cast<int64_t>(u64()); }
+    bool boolean() {
+        if (at + 1 > n) { ok = false; return false; }
+        return p[at++] != 0;
+    }
+    std::string str() {
+        uint32_t len = u32();
+        if (!ok || at + len > n) { ok = false; return {}; }
+        std::string s(reinterpret_cast<const char*>(p + at), len);
+        at += len;
+        return s;
+    }
+    std::vector<uint8_t> bytes() {
+        uint32_t len = u32();
+        if (!ok || at + len > n) { ok = false; return {}; }
+        std::vector<uint8_t> b(p + at, p + at + len);
+        at += len;
+        return b;
+    }
+    // Element count with a sanity bound (each element costs at
+    // least one byte in any of our encodings).
+    uint32_t count() {
+        uint32_t c = u32();
+        if (c > n - at + 1) ok = false;
+        return c;
+    }
+    bool done() const { return ok && at == n; }
+};
+
+static void cacheSer(CacheWriter& w, const std::string& v) { w.str(v); }
+static void cacheDeser(CacheReader& r, std::string& v) { v = r.str(); }
+static void cacheSer(CacheWriter& w, int v) { w.i64(v); }
+static void cacheDeser(CacheReader& r, int& v) {
+    v = static_cast<int>(r.i64());
+}
+static void cacheSer(CacheWriter& w, uint16_t v) { w.u32(v); }
+static void cacheDeser(CacheReader& r, uint16_t& v) {
+    v = static_cast<uint16_t>(r.u32());
+}
+static void cacheSer(CacheWriter& w, uint32_t v) { w.u32(v); }
+static void cacheDeser(CacheReader& r, uint32_t& v) { v = r.u32(); }
+template <typename T>
+static void cacheSer(CacheWriter& w, const std::vector<T>& v) {
+    w.u32(static_cast<uint32_t>(v.size()));
+    for (const T& e : v) cacheSer(w, e);
+}
+template <typename T>
+static void cacheDeser(CacheReader& r, std::vector<T>& v) {
+    uint32_t c = r.count();
+    v.clear();
+    if (!r.ok) return;
+    v.reserve(c);
+    for (uint32_t i = 0; i < c && r.ok; i++) {
+        T e{};
+        cacheDeser(r, e);
+        v.push_back(std::move(e));
+    }
+}
+template <typename T>
+static void cacheSer(CacheWriter& w,
+                     const std::map<std::string, T>& m) {
+    w.u32(static_cast<uint32_t>(m.size()));
+    for (const auto& kv : m) {
+        w.str(kv.first);
+        cacheSer(w, kv.second);
+    }
+}
+template <typename T>
+static void cacheDeser(CacheReader& r, std::map<std::string, T>& m) {
+    uint32_t c = r.count();
+    m.clear();
+    for (uint32_t i = 0; i < c && r.ok; i++) {
+        std::string key = r.str();
+        T v{};
+        cacheDeser(r, v);
+        m[std::move(key)] = std::move(v);
+    }
+}
+static void cacheSer(CacheWriter& w,
+                     const std::pair<std::string, std::string>& p) {
+    w.str(p.first);
+    w.str(p.second);
+}
+static void cacheDeser(CacheReader& r,
+                       std::pair<std::string, std::string>& p) {
+    p.first = r.str();
+    p.second = r.str();
+}
+static void cacheSer(CacheWriter& w,
+                     const std::pair<uint16_t, uint16_t>& p) {
+    w.u32(p.first);
+    w.u32(p.second);
+}
+static void cacheDeser(CacheReader& r,
+                       std::pair<uint16_t, uint16_t>& p) {
+    p.first = static_cast<uint16_t>(r.u32());
+    p.second = static_cast<uint16_t>(r.u32());
+}
+static void cacheSer(CacheWriter& w,
+                     const std::pair<uint32_t, uint32_t>& p) {
+    w.u32(p.first);
+    w.u32(p.second);
+}
+static void cacheDeser(CacheReader& r,
+                       std::pair<uint32_t, uint32_t>& p) {
+    p.first = r.u32();
+    p.second = r.u32();
+}
+static void cacheSer(CacheWriter& w,
+                     const std::pair<std::string, uint32_t>& p) {
+    w.str(p.first);
+    w.u32(p.second);
+}
+static void cacheDeser(CacheReader& r,
+                       std::pair<std::string, uint32_t>& p) {
+    p.first = r.str();
+    p.second = r.u32();
+}
+template <typename T>
+static void cacheSer(CacheWriter& w, const std::optional<T>& v) {
+    w.boolean(v.has_value());
+    if (v) cacheSer(w, *v);
+}
+template <typename T>
+static void cacheDeser(CacheReader& r, std::optional<T>& v) {
+    if (r.boolean()) {
+        T e{};
+        cacheDeser(r, e);
+        v = std::move(e);
+    } else {
+        v.reset();
+    }
+}
+
+static void cacheSer(CacheWriter& w, const aster::dex::DexValue& v);
+static void cacheDeser(CacheReader& r, aster::dex::DexValue& v);
+static void cacheSer(CacheWriter& w,
+                     const aster::dex::DexAnnotation& a) {
+    w.str(a.type);
+    w.u32(static_cast<uint32_t>(a.elements.size()));
+    for (const auto& e : a.elements) {
+        w.str(e.first);
+        cacheSer(w, e.second);
+    }
+    w.u32(a.visibility);
+}
+static void cacheDeser(CacheReader& r, aster::dex::DexAnnotation& a) {
+    a.type = r.str();
+    uint32_t c = r.count();
+    a.elements.clear();
+    for (uint32_t i = 0; i < c && r.ok; i++) {
+        std::string name = r.str();
+        aster::dex::DexValue v;
+        cacheDeser(r, v);
+        a.elements.push_back({std::move(name), std::move(v)});
+    }
+    a.visibility = static_cast<uint8_t>(r.u32());
+}
+static void cacheSer(CacheWriter& w, const aster::dex::DexValue& v) {
+    w.u32(static_cast<uint32_t>(v.kind));
+    w.i64(v.integer);
+    w.u64(v.bits);
+    w.str(v.text);
+    w.str(v.owner);
+    w.str(v.name);
+    w.str(v.descriptor);
+    cacheSer(w, v.array);
+    w.boolean(v.annotation != nullptr);
+    if (v.annotation) cacheSer(w, *v.annotation);
+}
+static void cacheDeser(CacheReader& r, aster::dex::DexValue& v) {
+    v.kind = static_cast<aster::dex::DexValue::Kind>(r.u32());
+    v.integer = r.i64();
+    v.bits = r.u64();
+    v.text = r.str();
+    v.owner = r.str();
+    v.name = r.str();
+    v.descriptor = r.str();
+    cacheDeser(r, v.array);
+    if (r.boolean()) {
+        v.annotation =
+            std::make_shared<aster::dex::DexAnnotation>();
+        cacheDeser(r, *v.annotation);
+    } else {
+        v.annotation.reset();
+    }
+}
+static void cacheSer(CacheWriter& w, const aster::dex::DexField& f) {
+    w.str(f.name);
+    w.str(f.type);
+    w.u32(f.accessFlags);
+    cacheSer(w, f.constantValue);
+    cacheSer(w, f.annotations);
+}
+static void cacheDeser(CacheReader& r, aster::dex::DexField& f) {
+    f.name = r.str();
+    f.type = r.str();
+    f.accessFlags = r.u32();
+    cacheDeser(r, f.constantValue);
+    cacheDeser(r, f.annotations);
+}
+static void cacheSer(CacheWriter& w,
+                     const aster::dex::DexRefFixup& f) {
+    w.u32(static_cast<uint32_t>(f.kind));
+    w.u32(f.codeUnitOffset);
+    w.str(f.owner);
+    w.str(f.name);
+    w.str(f.descriptor);
+}
+static void cacheDeser(CacheReader& r, aster::dex::DexRefFixup& f) {
+    f.kind = static_cast<aster::dex::DexRefFixup::Kind>(r.u32());
+    f.codeUnitOffset = r.u32();
+    f.owner = r.str();
+    f.name = r.str();
+    f.descriptor = r.str();
+}
+static void cacheSer(CacheWriter& w, const aster::dex::DexTry& t) {
+    w.u32(t.startAddress);
+    w.u32(t.endAddress);
+    cacheSer(w, t.handlers);
+    cacheSer(w, t.catchAllAddress);
+}
+static void cacheDeser(CacheReader& r, aster::dex::DexTry& t) {
+    t.startAddress = r.u32();
+    t.endAddress = r.u32();
+    cacheDeser(r, t.handlers);
+    cacheDeser(r, t.catchAllAddress);
+}
+static void cacheSer(CacheWriter& w, const aster::dex::DexMethod& m) {
+    w.str(m.name);
+    w.str(m.descriptor);
+    w.u32(m.accessFlags);
+    w.u32(m.registersSize);
+    w.u32(m.insSize);
+    w.u32(m.outsSize);
+    cacheSer(w, m.code);
+    cacheSer(w, m.fixups);
+    cacheSer(w, m.tries);
+    cacheSer(w, m.annotations);
+    cacheSer(w, m.parameterAnnotations);
+    cacheSer(w, m.annotationDefault);
+    cacheSer(w, m.debugPositions);
+}
+static void cacheDeser(CacheReader& r, aster::dex::DexMethod& m) {
+    m.name = r.str();
+    m.descriptor = r.str();
+    m.accessFlags = r.u32();
+    m.registersSize = static_cast<uint16_t>(r.u32());
+    m.insSize = static_cast<uint16_t>(r.u32());
+    m.outsSize = static_cast<uint16_t>(r.u32());
+    cacheDeser(r, m.code);
+    cacheDeser(r, m.fixups);
+    cacheDeser(r, m.tries);
+    cacheDeser(r, m.annotations);
+    cacheDeser(r, m.parameterAnnotations);
+    cacheDeser(r, m.annotationDefault);
+    cacheDeser(r, m.debugPositions);
+}
+static void cacheSer(CacheWriter& w, const aster::dex::DexClass& c) {
+    w.str(c.binaryName);
+    w.str(c.superName);
+    cacheSer(w, c.interfaces);
+    w.u32(c.accessFlags);
+    w.str(c.sourceFile);
+    cacheSer(w, c.fields);
+    cacheSer(w, c.methods);
+    cacheSer(w, c.annotations);
+    w.boolean(c.carrier);
+}
+static void cacheDeser(CacheReader& r, aster::dex::DexClass& c) {
+    c.binaryName = r.str();
+    c.superName = r.str();
+    cacheDeser(r, c.interfaces);
+    c.accessFlags = r.u32();
+    c.sourceFile = r.str();
+    cacheDeser(r, c.fields);
+    cacheDeser(r, c.methods);
+    cacheDeser(r, c.annotations);
+    c.carrier = r.boolean();
+}
+static void cacheSer(CacheWriter& w,
+                     const aster::dex::TjPeerMember& m) {
+    w.str(m.name);
+    w.str(m.descriptor);
+    w.u32(m.accessFlags);
+    w.boolean(m.isStatic);
+    w.boolean(m.isField);
+    w.str(m.genericElem);
+}
+static void cacheSer(CacheWriter& w,
+                     const aster::dex::TjClassModel& m) {
+    w.str(m.binaryName);
+    w.str(m.superBinary);
+    cacheSer(w, m.interfaces);
+    cacheSer(w, m.members);
+    w.boolean(m.isInterface);
+    w.boolean(m.isEnum);
+}
+static void cacheSer(CacheWriter& w,
+                     const aster::dex::TjAccessor& a) {
+    w.str(a.owner);
+    cacheSer(w, a.method);
+    w.str(a.kind);
+}
+static void cacheDeser(CacheReader& r, aster::dex::TjAccessor& a) {
+    a.owner = r.str();
+    cacheDeser(r, a.method);
+    a.kind = r.str();
+}
+static void cacheSer(CacheWriter& w, const aster::dex::TjResult& t) {
+    w.boolean(t.ok);
+    cacheSer(w, t.method);
+    w.str(t.category);
+    w.str(t.detail);
+    cacheSer(w, t.generatedClasses);
+    w.i64(t.anonClasses);
+    w.i64(t.lambdaClasses);
+    cacheSer(w, t.accessors);
+    cacheSer(w, t.nestAccess);
+}
+static void cacheDeser(CacheReader& r, aster::dex::TjResult& t) {
+    t.ok = r.boolean();
+    cacheDeser(r, t.method);
+    t.category = r.str();
+    t.detail = r.str();
+    cacheDeser(r, t.generatedClasses);
+    t.anonClasses = static_cast<int>(r.i64());
+    t.lambdaClasses = static_cast<int>(r.i64());
+    cacheDeser(r, t.accessors);
+    cacheDeser(r, t.nestAccess);
+}
+static void cacheSer(CacheWriter& w, const P7MemberResult& m) {
+    cacheSer(w, m.methods);
+    cacheSer(w, m.fieldConstants);
+    cacheSer(w, m.generatedClasses);
+    w.i64(m.total);
+    w.i64(m.injected);
+    cacheSer(w, m.categories);
+    cacheSer(w, m.failures);
+    w.u32(static_cast<uint32_t>(m.degradedMethods.size()));
+    for (const auto& d : m.degradedMethods) {
+        w.str(d.name);
+        w.u64(d.line);
+        w.str(d.descriptor);
+    }
+    cacheSer(w, m.accessors);
+    cacheSer(w, m.nestAccess);
+}
+static void cacheDeser(CacheReader& r, P7MemberResult& m) {
+    cacheDeser(r, m.methods);
+    cacheDeser(r, m.fieldConstants);
+    cacheDeser(r, m.generatedClasses);
+    m.total = static_cast<int>(r.i64());
+    m.injected = static_cast<int>(r.i64());
+    cacheDeser(r, m.categories);
+    cacheDeser(r, m.failures);
+    uint32_t c = r.count();
+    m.degradedMethods.clear();
+    for (uint32_t i = 0; i < c && r.ok; i++) {
+        P7MemberResult::DegradedMethod d;
+        d.name = r.str();
+        d.line = static_cast<unsigned>(r.u64());
+        d.descriptor = r.str();
+        m.degradedMethods.push_back(std::move(d));
+    }
+    cacheDeser(r, m.accessors);
+    cacheDeser(r, m.nestAccess);
+}
+// P7Leaf metadata (stmts/singleExpr are lowering inputs, not
+// needed once the TjResult exists; throwsUnconditionally is the
+// one downstream fact derived from stmts, carried explicitly).
+static void cacheSer(CacheWriter& w, const P7Leaf& l) {
+    w.str(l.owner);
+    w.str(l.member);
+    w.str(l.kind);
+    w.u64(l.line);
+    w.boolean(l.isStatic);
+    w.boolean(l.singleCode);
+    w.boolean(l.isBlock);
+    cacheSer(w, l.params);
+    w.str(l.returnDesc);
+    cacheSer(w, l.imports);
+    w.str(l.raw);
+    w.boolean(l.synthetic);
+    w.str(l.placeholderSymbol);
+    cacheSer(w, l.captureNames);
+    cacheSer(w, l.captureDescs);
+    w.i64(l.writeBackIndex);
+    w.boolean(l.eventBody);
+    w.str(l.dexName);
+    w.str(l.sourceFile);
+    w.boolean(l.throwsUnconditionally);
+}
+static void cacheDeser(CacheReader& r, P7Leaf& l) {
+    l.owner = r.str();
+    l.member = r.str();
+    l.kind = r.str();
+    l.line = static_cast<unsigned>(r.u64());
+    l.isStatic = r.boolean();
+    l.singleCode = r.boolean();
+    l.isBlock = r.boolean();
+    cacheDeser(r, l.params);
+    l.returnDesc = r.str();
+    cacheDeser(r, l.imports);
+    l.raw = r.str();
+    l.synthetic = r.boolean();
+    l.placeholderSymbol = r.str();
+    cacheDeser(r, l.captureNames);
+    cacheDeser(r, l.captureDescs);
+    l.writeBackIndex = static_cast<int>(r.i64());
+    l.eventBody = r.boolean();
+    l.dexName = r.str();
+    l.sourceFile = r.str();
+    l.throwsUnconditionally = r.boolean();
+}
+static void cacheSer(CacheWriter& w,
+                     const aster::binding::Constant& c) {
+    w.u32(c.tag);
+    w.str(c.utf8);
+    w.u32(c.a);
+    w.u32(c.b);
+    w.u64(c.bits);
+}
+static void cacheDeser(CacheReader& r, aster::binding::Constant& c) {
+    c.tag = static_cast<uint8_t>(r.u32());
+    c.utf8 = r.str();
+    c.a = static_cast<uint16_t>(r.u32());
+    c.b = static_cast<uint16_t>(r.u32());
+    c.bits = r.u64();
+}
+static void cacheSer(CacheWriter& w,
+                     const aster::binding::CodeException& e) {
+    w.u32(e.startPc);
+    w.u32(e.endPc);
+    w.u32(e.handlerPc);
+    w.u32(e.catchType);
+}
+static void cacheDeser(CacheReader& r,
+                       aster::binding::CodeException& e) {
+    e.startPc = static_cast<uint16_t>(r.u32());
+    e.endPc = static_cast<uint16_t>(r.u32());
+    e.handlerPc = static_cast<uint16_t>(r.u32());
+    e.catchType = static_cast<uint16_t>(r.u32());
+}
+static void cacheSer(CacheWriter& w,
+                     const aster::binding::MethodCode& c) {
+    w.u32(c.maxStack);
+    w.u32(c.maxLocals);
+    w.bytes(c.bytes);
+    cacheSer(w, c.exceptions);
+    cacheSer(w, c.lineNumbers);
+}
+static void cacheDeser(CacheReader& r, aster::binding::MethodCode& c) {
+    c.maxStack = static_cast<uint16_t>(r.u32());
+    c.maxLocals = static_cast<uint16_t>(r.u32());
+    c.bytes = r.bytes();
+    cacheDeser(r, c.exceptions);
+    cacheDeser(r, c.lineNumbers);
+}
+static void cacheSer(CacheWriter& w,
+                     const aster::binding::ClassField& f) {
+    w.str(f.name);
+    w.str(f.descriptor);
+    w.str(f.signature);
+    w.u32(f.accessFlags);
+    cacheSer(w, f.constantValue);
+    cacheSer(w, f.annotations);
+}
+static void cacheDeser(CacheReader& r, aster::binding::ClassField& f) {
+    f.name = r.str();
+    f.descriptor = r.str();
+    f.signature = r.str();
+    f.accessFlags = static_cast<uint16_t>(r.u32());
+    cacheDeser(r, f.constantValue);
+    cacheDeser(r, f.annotations);
+}
+static void cacheSer(CacheWriter& w,
+                     const aster::binding::ClassMethod& m) {
+    w.str(m.name);
+    w.str(m.descriptor);
+    w.str(m.signature);
+    w.u32(m.accessFlags);
+    cacheSer(w, m.exceptions);
+    cacheSer(w, m.annotations);
+    cacheSer(w, m.parameterAnnotations);
+    cacheSer(w, m.annotationDefault);
+    cacheSer(w, m.code);
+}
+static void cacheDeser(CacheReader& r,
+                       aster::binding::ClassMethod& m) {
+    m.name = r.str();
+    m.descriptor = r.str();
+    m.signature = r.str();
+    m.accessFlags = static_cast<uint16_t>(r.u32());
+    cacheDeser(r, m.exceptions);
+    cacheDeser(r, m.annotations);
+    cacheDeser(r, m.parameterAnnotations);
+    cacheDeser(r, m.annotationDefault);
+    cacheDeser(r, m.code);
+}
+static void cacheSer(CacheWriter& w,
+                     const aster::binding::InnerClass& c) {
+    w.str(c.innerName);
+    w.str(c.outerName);
+    w.str(c.simpleName);
+    w.u32(c.accessFlags);
+}
+static void cacheDeser(CacheReader& r, aster::binding::InnerClass& c) {
+    c.innerName = r.str();
+    c.outerName = r.str();
+    c.simpleName = r.str();
+    c.accessFlags = static_cast<uint16_t>(r.u32());
+}
+static void cacheSer(CacheWriter& w,
+                     const aster::binding::ClassFile& c) {
+    w.str(c.binaryName);
+    w.str(c.superName);
+    w.str(c.sourceFile);
+    w.str(c.signature);
+    cacheSer(w, c.interfaces);
+    w.u32(c.accessFlags);
+    w.u32(c.major);
+    w.u32(c.minor);
+    cacheSer(w, c.constants);
+    cacheSer(w, c.fields);
+    cacheSer(w, c.methods);
+    cacheSer(w, c.annotations);
+    cacheSer(w, c.innerClasses);
+    w.str(c.enclosingClass);
+    w.str(c.enclosingMethodName);
+    w.str(c.enclosingMethodDescriptor);
+    w.str(c.sha256);
+    w.str(c.origin);
+    w.boolean(c.packaged);
+    w.str(c.archivePath);
+}
+static void cacheDeser(CacheReader& r, aster::binding::ClassFile& c) {
+    c.binaryName = r.str();
+    c.superName = r.str();
+    c.sourceFile = r.str();
+    c.signature = r.str();
+    cacheDeser(r, c.interfaces);
+    c.accessFlags = static_cast<uint16_t>(r.u32());
+    c.major = static_cast<uint16_t>(r.u32());
+    c.minor = static_cast<uint16_t>(r.u32());
+    cacheDeser(r, c.constants);
+    cacheDeser(r, c.fields);
+    cacheDeser(r, c.methods);
+    cacheDeser(r, c.annotations);
+    cacheDeser(r, c.innerClasses);
+    c.enclosingClass = r.str();
+    c.enclosingMethodName = r.str();
+    c.enclosingMethodDescriptor = r.str();
+    c.sha256 = r.str();
+    c.origin = r.str();
+    c.packaged = r.boolean();
+    c.archivePath = r.str();
+}
+static void cacheSer(CacheWriter& w, const aster::binding::REntry& e) {
+    w.str(e.kind);
+    w.str(e.type);
+    w.str(e.name);
+    cacheSer(w, e.values);
+    w.str(e.sourceAar);
+}
+static void cacheDeser(CacheReader& r, aster::binding::REntry& e) {
+    e.kind = r.str();
+    e.type = r.str();
+    e.name = r.str();
+    cacheDeser(r, e.values);
+    e.sourceAar = r.str();
+}
+static void cacheSer(CacheWriter& w,
+                     const aster::binding::Archive& a) {
+    w.str(a.path);
+    w.boolean(a.packaged);
+    cacheSer(w, a.classes);
+    cacheSer(w, a.rEntries);
+    w.bytes(a.manifestBytes);
+    cacheSer(w, a.entryNames);
+    cacheSer(w, a.serviceProviders);
+}
+static void cacheDeser(CacheReader& r, aster::binding::Archive& a) {
+    a.path = r.str();
+    a.packaged = r.boolean();
+    cacheDeser(r, a.classes);
+    cacheDeser(r, a.rEntries);
+    a.manifestBytes = r.bytes();
+    cacheDeser(r, a.entryNames);
+    cacheDeser(r, a.serviceProviders);
+}
+static void cacheSer(CacheWriter& w,
+                     const aster::dex::JavaCompileResult& j) {
+    cacheSer(w, j.classes);
+    cacheSer(w, j.definedBinaries);
+    cacheSer(w, j.accessors);
+    cacheSer(w, j.nestAccess);
+    w.i64(j.filesTotal);
+    w.i64(j.filesOk);
+    cacheSer(w, j.fileFailures);
+    w.i64(j.membersTotal);
+    w.i64(j.membersInjected);
+    cacheSer(w, j.memberFailures);
+    w.i64(j.anonClasses);
+    w.i64(j.lambdaClasses);
+    cacheSer(w, j.conflicts);
+    cacheSer(w, j.fileReports);
+    cacheSer(w, j.tableShells);
+}
+static void cacheDeser(CacheReader& r,
+                       aster::dex::JavaCompileResult& j) {
+    cacheDeser(r, j.classes);
+    cacheDeser(r, j.definedBinaries);
+    cacheDeser(r, j.accessors);
+    cacheDeser(r, j.nestAccess);
+    j.filesTotal = static_cast<int>(r.i64());
+    j.filesOk = static_cast<int>(r.i64());
+    cacheDeser(r, j.fileFailures);
+    j.membersTotal = static_cast<int>(r.i64());
+    j.membersInjected = static_cast<int>(r.i64());
+    cacheDeser(r, j.memberFailures);
+    j.anonClasses = static_cast<int>(r.i64());
+    j.lambdaClasses = static_cast<int>(r.i64());
+    cacheDeser(r, j.conflicts);
+    cacheDeser(r, j.fileReports);
+    cacheDeser(r, j.tableShells);
+}
+static void cacheSer(CacheWriter& w,
+                     const aster::binding::D8Result& d) {
+    cacheSer(w, d.classes);
+    w.u32(d.stats.inputArchives);
+    w.u32(d.stats.inputClasses);
+    w.u32(d.stats.inputMethods);
+    w.u32(d.stats.convertedClasses);
+    w.u32(d.stats.convertedMethods);
+    w.u32(d.stats.excludedClasses);
+    w.u32(d.stats.excludedMethods);
+    cacheSer(w, d.excludedClassNames);
+}
+static void cacheDeser(CacheReader& r, aster::binding::D8Result& d) {
+    cacheDeser(r, d.classes);
+    d.stats.inputArchives = r.u32();
+    d.stats.inputClasses = r.u32();
+    d.stats.inputMethods = r.u32();
+    d.stats.convertedClasses = r.u32();
+    d.stats.convertedMethods = r.u32();
+    d.stats.excludedClasses = r.u32();
+    d.stats.excludedMethods = r.u32();
+    cacheDeser(r, d.excludedClassNames);
+}
+
+// One class's degrade fragment: pass-2.5 member injection,
+// pass-3 whole-body leaf inventory + lowering, synthetic leaves
+// of this owner, and the inventory accounting deltas. Pass-4
+// aggregates (degraded counts, accessors, generated classes)
+// are recomputed at merge from the leaf entries, exactly as the
+// uncached pass computes them.
+struct P7DegradeFragment {
+    bool hasMember = false;
+    P7MemberResult member;
+    // Member-stage aggregates (out.* deltas from pass 2.5).
+    int memberAnon = 0;
+    int memberLambda = 0;
+    std::map<std::string, int> memberKindTotal;
+    std::map<std::string, int> memberKindInjected;
+    std::map<std::string, int> memberNestAccess;
+    // Inventory accounting deltas (pass 3 + synthetic).
+    std::map<std::string, int> categories;
+    std::map<std::string, int> blockCategories;
+    int singleLineTotal = 0;
+    int blockTotal = 0;
+    int syntheticTotal = 0;
+    struct LeafEntry {
+        P7Leaf leaf;
+        aster::dex::TjResult result;
+        int recordIndex = -1;  // synthetic: global codeLeaves index
+    };
+    std::vector<LeafEntry> wholeLeaves;
+    std::vector<LeafEntry> syntheticLeaves;
+};
+static void cacheSer(CacheWriter& w, const P7DegradeFragment& f) {
+    w.boolean(f.hasMember);
+    cacheSer(w, f.member);
+    w.i64(f.memberAnon);
+    w.i64(f.memberLambda);
+    cacheSer(w, f.memberKindTotal);
+    cacheSer(w, f.memberKindInjected);
+    cacheSer(w, f.memberNestAccess);
+    cacheSer(w, f.categories);
+    cacheSer(w, f.blockCategories);
+    w.i64(f.singleLineTotal);
+    w.i64(f.blockTotal);
+    w.i64(f.syntheticTotal);
+    auto serEntries =
+        [&](const std::vector<P7DegradeFragment::LeafEntry>& v) {
+            w.u32(static_cast<uint32_t>(v.size()));
+            for (const auto& e : v) {
+                cacheSer(w, e.leaf);
+                cacheSer(w, e.result);
+                w.i64(e.recordIndex);
+            }
+        };
+    serEntries(f.wholeLeaves);
+    serEntries(f.syntheticLeaves);
+}
+static void cacheDeser(CacheReader& r, P7DegradeFragment& f) {
+    f.hasMember = r.boolean();
+    cacheDeser(r, f.member);
+    f.memberAnon = static_cast<int>(r.i64());
+    f.memberLambda = static_cast<int>(r.i64());
+    cacheDeser(r, f.memberKindTotal);
+    cacheDeser(r, f.memberKindInjected);
+    cacheDeser(r, f.memberNestAccess);
+    cacheDeser(r, f.categories);
+    cacheDeser(r, f.blockCategories);
+    f.singleLineTotal = static_cast<int>(r.i64());
+    f.blockTotal = static_cast<int>(r.i64());
+    f.syntheticTotal = static_cast<int>(r.i64());
+    auto deserEntries =
+        [&](std::vector<P7DegradeFragment::LeafEntry>& v) {
+            uint32_t c = r.count();
+            v.clear();
+            for (uint32_t i = 0; i < c && r.ok; i++) {
+                P7DegradeFragment::LeafEntry e;
+                cacheDeser(r, e.leaf);
+                cacheDeser(r, e.result);
+                e.recordIndex = static_cast<int>(r.i64());
+                v.push_back(std::move(e));
+            }
+        };
+    deserEntries(f.wholeLeaves);
+    deserEntries(f.syntheticLeaves);
+}
 
 static std::string p7TypeNameOf(const aster::TTypeRef& type) {
     std::string out = type.name;
@@ -11776,7 +12696,10 @@ static P7DegradeResult p7DegradeLeaves(
         const aster::TProgram& program,
         const aster::binding::BindingTable& table,
         const std::string& packageName,
-        const aster::TLoweringResult* lowering = nullptr) {
+        const aster::TLoweringResult* lowering = nullptr,
+        TApkCache* cache = nullptr,
+        const std::string& tableFingerprint = "") {
+    TApkTimer degradeTimer;
     P7DegradeResult out;
     if (lowering)
         for (const std::string& key : lowering->embeddedInline) {
@@ -11904,6 +12827,7 @@ static P7DegradeResult p7DegradeLeaves(
             if (mod == word) return true;
         return false;
     };
+    degradeTimer.mark("degrade-pass1-names");
     // Pass 2: peer models (members for resolution).
     for (const auto& cls : program.classes) {
         std::string binary = out.tClassBinary[cls.name];
@@ -12399,6 +13323,85 @@ static P7DegradeResult p7DegradeLeaves(
         }
         return std::pair(fields, statics);
     };
+    degradeTimer.mark("degrade-pass2-models");
+    // Shared peer-model / type maps for every leaf context below
+    // (copying them per leaf was most of the degrade stage cost).
+    auto sharedPeers = std::make_shared<
+        const std::map<std::string, aster::dex::TjClassModel>>(
+        out.peers);
+    auto sharedTClassBinary = std::make_shared<
+        const std::map<std::string, std::string>>(out.tClassBinary);
+    auto sharedViewCache = std::make_shared<
+        std::map<std::string, aster::dex::TjClassView>>();
+    // Passes 2.5-4 run per class as a cacheable fragment
+    // (member injection, leaf inventory + lowering, synthetic
+    // leaves of the owner). Fragments merge in program order
+    // (whole-body leaves), then synthetic leaves in global
+    // codeLeaves order -- exactly the uncached pass order, so a
+    // cache hit produces byte-identical results. The fragment
+    // key covers the class's source file, its base chain, the
+    // shared name/model maps, the binding table fingerprint and
+    // the lowering records of this owner; editing one class
+    // invalidates only its fragment (a signature/model change
+    // changes the maps fingerprint and invalidates all, which is
+    // correct: resolution everywhere may see it).
+    std::map<std::string, std::string> holderByTarget;
+    for (const auto& kv : out.holderBinary)
+        holderByTarget[out.tClassBinary[kv.first]] = kv.second;
+    std::map<std::string, std::string> symbolReturnDesc;
+    if (lowering)
+        for (const auto& fn : lowering->functions)
+            symbolReturnDesc.emplace(fn.name, p7DescOfTy(fn.retType));
+    // Synthetic records grouped by stripped owner, with global
+    // index; owners with no class are accounted inline at merge.
+    std::map<std::string,
+             std::vector<std::pair<int, const aster::TCodeLeafRecord*>>>
+        syntheticByOwner;
+    std::vector<std::pair<int, const aster::TCodeLeafRecord*>>
+        orphanSynthetic;
+    if (lowering) {
+        for (size_t i = 0; i < lowering->codeLeaves.size(); i++) {
+            const aster::TCodeLeafRecord& record =
+                lowering->codeLeaves[i];
+            if (record.kind == "code-member") continue;
+            std::string owner = record.owner;
+            size_t lt = owner.find('<');
+            if (lt != std::string::npos)
+                owner = owner.substr(0, lt);
+            if (byName.count(owner))
+                syntheticByOwner[owner].push_back(
+                    {static_cast<int>(i), &record});
+            else
+                orphanSynthetic.push_back(
+                    {static_cast<int>(i), &record});
+        }
+    }
+    std::string mapsFingerprint;
+    if (cache && cache->enabled) {
+        CacheWriter mw;
+        cacheSer(mw, out.tClassBinary);
+        cacheSer(mw, out.proxyTarget);
+        cacheSer(mw, out.holderBinary);
+        cacheSer(mw, out.receiverDesc);
+        cacheSer(mw, out.valueTypes);
+        cacheSer(mw, out.nestedTypesByOwner);
+        cacheSer(mw, out.peers);
+        mapsFingerprint = aster::sha256Hex(mw.buf);
+    }
+    auto computeFragment =
+        [&](const aster::TClassDecl& cls,
+            const std::vector<std::pair<
+                int, const aster::TCodeLeafRecord*>>&
+                syntheticRecords) {
+            P7DegradeFragment frag;
+            auto pushWholeLeaf = [&](P7Leaf& leaf) {
+                leaf.throwsUnconditionally =
+                    leaf.stmts.size() == 1 && leaf.stmts[0] &&
+                    leaf.stmts[0]->kind ==
+                        aster::TJStmtKind::Throw;
+                frag.wholeLeaves.push_back(
+                    {std::move(leaf), {}, -1});
+            };
     // Pass 2.5: class-level @code member injection (P7d). Each
     // class's member fragments lower into real DEX fields/methods
     // for its peer (or, for @指代类 proxy owners, the static
@@ -12407,7 +13410,7 @@ static P7DegradeResult p7DegradeLeaves(
     // dropped). Nested types generate Outer$Inner classes;
     // anonymous/lambda classes inside member bodies generate
     // deterministic inner classes collected per owner.
-    for (const auto& cls : program.classes) {
+    {
         std::vector<aster::TJMemberDecl> decls;
         int nonMemberStmts = 0;
         for (const auto& member : cls.members) {
@@ -12420,8 +13423,9 @@ static P7DegradeResult p7DegradeLeaves(
                     nonMemberStmts++;
             }
         }
-        if (decls.empty() && nonMemberStmts == 0) continue;
-        P7MemberResult& result = out.memberResults[cls.name];
+        if (!decls.empty() || nonMemberStmts > 0) {
+        frag.hasMember = true;
+        P7MemberResult& result = frag.member;
         bool isProxy = out.proxyTarget.count(cls.name) > 0;
         std::string ownerBinary = isProxy
                                       ? out.holderBinary[cls.name]
@@ -12462,8 +13466,9 @@ static P7DegradeResult p7DegradeLeaves(
         if (!injectDecls.empty()) {
             aster::dex::TjLeafContext ctx;
             ctx.table = &table;
-            ctx.peers = out.peers;
-            ctx.tClassBinary = out.tClassBinary;
+            ctx.peers = sharedPeers;
+            ctx.sharedViewCache = sharedViewCache;
+            ctx.tClassBinary = sharedTClassBinary;
             ctx.ownerTName = cls.name;
             ctx.ownerBinary = ownerBinary;
             ctx.imports = p7ImportsOf(cls.annotations);
@@ -12475,9 +13480,7 @@ static P7DegradeResult p7DegradeLeaves(
             ctx.nestRoot = ownerBinary;
             ctx.sysSourceFile = cls.sourceFile;
             ctx.sysPackage = packageName;
-            for (const auto& kv : out.holderBinary)
-                ctx.holderByTarget[out.tClassBinary[kv.first]] =
-                    kv.second;
+            ctx.holderByTarget = holderByTarget;
             if (isProxy)
                 ctx.staticFallbackBinary = out.tClassBinary[cls.name];
             std::string superBinary = "java/lang/Object";
@@ -12508,10 +13511,8 @@ static P7DegradeResult p7DegradeLeaves(
             result.generatedClasses = lowered.generatedClasses;
             result.accessors = lowered.accessors;
             result.nestAccess = lowered.nestAccess;
-            for (const auto& accessor : lowered.accessors)
-                out.accessors.push_back(accessor);
             for (const auto& kv : lowered.nestAccess)
-                out.nestAccess[kv.first] += kv.second;
+                frag.memberNestAccess[kv.first] += kv.second;
             result.total += lowered.membersTotal;
             result.injected += lowered.membersInjected;
             for (const auto& kv : lowered.memberCategories)
@@ -12519,12 +13520,12 @@ static P7DegradeResult p7DegradeLeaves(
             for (const std::string& failure :
                  lowered.memberFailures)
                 result.failures.push_back(cls.name + ": " + failure);
-            out.anonClasses += lowered.anonClasses;
-            out.lambdaClasses += lowered.lambdaClasses;
+            frag.memberAnon += lowered.anonClasses;
+            frag.memberLambda += lowered.lambdaClasses;
             for (const auto& kv : lowered.kindTotal)
-                out.memberKindTotal[kv.first] += kv.second;
+                frag.memberKindTotal[kv.first] += kv.second;
             for (const auto& kv : lowered.kindInjected)
-                out.memberKindInjected[kv.first] += kv.second;
+                frag.memberKindInjected[kv.first] += kv.second;
             // Map degraded member methods back to placeholder
             // symbols (code-member records) by name+descriptor.
             for (const auto& decl : injectDecls) {
@@ -12575,13 +13576,7 @@ static P7DegradeResult p7DegradeLeaves(
                     }
             }
         }
-        out.memberTotal += result.total;
-        out.memberInjected += result.injected;
-        if (std::getenv("ASTER_P7_DEBUG"))
-            for (const std::string& failure : result.failures)
-                std::cerr << "p7 member fail " << failure << "\n";
-        for (const auto& kv : result.categories)
-            out.memberCategories[kv.first] += kv.second;
+        }
     }
     // Pass 3: leaf inventory.
     auto countCodeStmts =
@@ -12600,7 +13595,7 @@ static P7DegradeResult p7DegradeLeaves(
                     n++;
             return n;
         };
-    for (const auto& cls : program.classes) {
+    {
         std::vector<std::string> classImports =
             p7ImportsOf(cls.annotations);
         for (const auto& member : cls.members) {
@@ -12609,8 +13604,8 @@ static P7DegradeResult p7DegradeLeaves(
                     member.field.init->kind ==
                         aster::TExprKind::Code &&
                     !lowering) {
-                    out.categories["class-level"]++;
-                    out.singleLineTotal++;
+                    frag.categories["class-level"]++;
+                    frag.singleLineTotal++;
                 }
                 continue;
             }
@@ -12618,13 +13613,13 @@ static P7DegradeResult p7DegradeLeaves(
                 if (lowering) continue;  // synthetic records count
                 int n = countCodeStmts(member.eventBlock.body);
                 if (n > 0) {
-                    out.categories["event-body"] += n;
-                    out.singleLineTotal += n;
+                    frag.categories["event-body"] += n;
+                    frag.singleLineTotal += n;
                 }
                 int nb = countCodeBlocks(member.eventBlock.body);
                 if (nb > 0) {
-                    out.blockCategories["event-body"] += nb;
-                    out.blockTotal += nb;
+                    frag.blockCategories["event-body"] += nb;
+                    frag.blockTotal += nb;
                 }
                 continue;
             }
@@ -12669,12 +13664,12 @@ static P7DegradeResult p7DegradeLeaves(
                                       out.tClassBinary, out.valueTypes)
                         : "V";
                     if (!ok || leaf.returnDesc.empty()) {
-                        out.categories["signature"]++;
-                        out.singleLineTotal++;
+                        frag.categories["signature"]++;
+                        frag.singleLineTotal++;
                         continue;
                     }
-                    out.leaves.push_back(leaf);
-                    out.singleLineTotal++;
+                    pushWholeLeaf(leaf);
+                    frag.singleLineTotal++;
                     continue;
                 }
                 int n = countCodeStmts(method.body);
@@ -12683,12 +13678,12 @@ static P7DegradeResult p7DegradeLeaves(
                 if (method.body.size() != 1 || n + nb != 1) {
                     if (!lowering) {
                         if (n > 0) {
-                            out.categories["mixed-body"] += n;
-                            out.singleLineTotal += n;
+                            frag.categories["mixed-body"] += n;
+                            frag.singleLineTotal += n;
                         }
                         if (nb > 0) {
-                            out.blockCategories["mixed-body"] += nb;
-                            out.blockTotal += nb;
+                            frag.blockCategories["mixed-body"] += nb;
+                            frag.blockTotal += nb;
                         }
                     }
                     continue;
@@ -12719,17 +13714,17 @@ static P7DegradeResult p7DegradeLeaves(
                     : "V";
                 if (!ok || leaf.returnDesc.empty()) {
                     if (leaf.isBlock) {
-                        out.blockCategories["signature"]++;
-                        out.blockTotal++;
+                        frag.blockCategories["signature"]++;
+                        frag.blockTotal++;
                     } else {
-                        out.categories["signature"]++;
-                        out.singleLineTotal++;
+                        frag.categories["signature"]++;
+                        frag.singleLineTotal++;
                     }
                     continue;
                 }
-                out.leaves.push_back(leaf);
-                if (leaf.isBlock) out.blockTotal++;
-                else out.singleLineTotal++;
+                pushWholeLeaf(leaf);
+                if (leaf.isBlock) frag.blockTotal++;
+                else frag.singleLineTotal++;
             } else if (member.kind == aster::TMemberKind::Property) {
                 const auto& prop = member.property;
                 int n = countCodeStmts(prop.body);
@@ -12738,12 +13733,12 @@ static P7DegradeResult p7DegradeLeaves(
                 if (prop.body.size() != 1 || n + nb != 1) {
                     if (!lowering) {
                         if (n > 0) {
-                            out.categories["mixed-body"] += n;
-                            out.singleLineTotal += n;
+                            frag.categories["mixed-body"] += n;
+                            frag.singleLineTotal += n;
                         }
                         if (nb > 0) {
-                            out.blockCategories["mixed-body"] += nb;
-                            out.blockTotal += nb;
+                            frag.blockCategories["mixed-body"] += nb;
+                            frag.blockTotal += nb;
                         }
                     }
                     continue;
@@ -12787,17 +13782,17 @@ static P7DegradeResult p7DegradeLeaves(
                 }
                 if (!ok) {
                     if (leaf.isBlock) {
-                        out.blockCategories["signature"]++;
-                        out.blockTotal++;
+                        frag.blockCategories["signature"]++;
+                        frag.blockTotal++;
                     } else {
-                        out.categories["signature"]++;
-                        out.singleLineTotal++;
+                        frag.categories["signature"]++;
+                        frag.singleLineTotal++;
                     }
                     continue;
                 }
-                out.leaves.push_back(leaf);
-                if (leaf.isBlock) out.blockTotal++;
-                else out.singleLineTotal++;
+                pushWholeLeaf(leaf);
+                if (leaf.isBlock) frag.blockTotal++;
+                else frag.singleLineTotal++;
             }
         }
     }
@@ -12810,18 +13805,21 @@ static P7DegradeResult p7DegradeLeaves(
         std::set<std::tuple<std::string, std::string, unsigned,
                             std::string>>
             wholeBody;
-        for (const auto& leaf : out.leaves)
+        for (const auto& entry : frag.wholeLeaves)
             wholeBody.insert(
-                {leaf.owner, leaf.member, leaf.line,
-                 leaf.singleCode
+                {entry.leaf.owner, entry.leaf.member,
+                 entry.leaf.line,
+                 entry.leaf.singleCode
                      ? "single-code"
-                     : (leaf.isBlock ? "code-block"
-                                     : "single-line")});
+                     : (entry.leaf.isBlock ? "code-block"
+                                           : "single-line")});
         std::set<std::string> inlineKeys(
             lowering->embeddedInline.begin(),
             lowering->embeddedInline.end());
         (void)inlineKeys;
-        for (const auto& record : lowering->codeLeaves) {
+        for (const auto& indexed : syntheticRecords) {
+            const aster::TCodeLeafRecord& record = *indexed.second;
+            const int recordIndex = indexed.first;
             if (record.kind == "code-member") continue;
             std::string owner = record.owner;
             size_t lt = owner.find('<');
@@ -12833,14 +13831,14 @@ static P7DegradeResult p7DegradeLeaves(
                 continue;
             bool isBlock = record.kind == "code-block";
             auto countTotal = [&] {
-                if (isBlock) out.blockTotal++;
-                else out.singleLineTotal++;
-                out.syntheticTotal++;
+                if (isBlock) frag.blockTotal++;
+                else frag.singleLineTotal++;
+                frag.syntheticTotal++;
             };
             auto failCategory = [&](const std::string& category) {
                 countTotal();
-                if (isBlock) out.blockCategories[category]++;
-                else out.categories[category]++;
+                if (isBlock) frag.blockCategories[category]++;
+                else frag.categories[category]++;
                 if (std::getenv("ASTER_P7_DEBUG"))
                     std::cerr << "p7 synthetic fail " << owner
                               << "." << record.member << ":"
@@ -13039,11 +14037,9 @@ static P7DegradeResult p7DegradeLeaves(
                 // Placeholder external return type is the
                 // authoritative native-side expectation.
                 std::string desc;
-                for (const auto& fn : lowering->functions)
-                    if (fn.name == record.symbol) {
-                        desc = p7DescOfTy(fn.retType);
-                        break;
-                    }
+                if (auto dit = symbolReturnDesc.find(record.symbol);
+                    dit != symbolReturnDesc.end())
+                    desc = dit->second;
                 if (desc.empty() && !returnTypeName.empty())
                     desc = p7TTypeDesc(returnTypeName,
                                        out.tClassBinary,
@@ -13054,15 +14050,22 @@ static P7DegradeResult p7DegradeLeaves(
                 leaf.returnDesc = "V";
             }
             countTotal();
-            out.leaves.push_back(leaf);
+            leaf.throwsUnconditionally =
+                leaf.stmts.size() == 1 && leaf.stmts[0] &&
+                leaf.stmts[0]->kind == aster::TJStmtKind::Throw;
+            frag.syntheticLeaves.push_back(
+                {std::move(leaf), {}, recordIndex});
         }
     }
-    // Pass 4: attempt degradation.
-    for (const P7Leaf& leaf : out.leaves) {
+    // Pass 4 (per fragment): attempt degradation of this
+    // class's leaves; aggregates merge afterwards in leaf order.
+    auto lowerLeaf = [&](P7DegradeFragment::LeafEntry& entry) {
+        const P7Leaf& leaf = entry.leaf;
         aster::dex::TjLeafContext ctx;
         ctx.table = &table;
-        ctx.peers = out.peers;
-        ctx.tClassBinary = out.tClassBinary;
+        ctx.peers = sharedPeers;
+        ctx.sharedViewCache = sharedViewCache;
+        ctx.tClassBinary = sharedTClassBinary;
         ctx.ownerTName = leaf.owner;
         ctx.ownerBinary = out.tClassBinary[leaf.owner];
         ctx.ownerIsProxy = out.proxyTarget.count(leaf.owner) > 0;
@@ -13098,9 +14101,7 @@ static P7DegradeResult p7DegradeLeaves(
                        std::to_string(leaf.line);
         if (ctx.ownerIsProxy)
             ctx.staticFallbackBinary = out.holderBinary[leaf.owner];
-        for (const auto& kv : out.holderBinary)
-            ctx.holderByTarget[out.tClassBinary[kv.first]] =
-                kv.second;
+        ctx.holderByTarget = holderByTarget;
         std::vector<aster::TJStmtPtr> leafStmts = leaf.stmts;
         if (leaf.synthetic && leaf.writeBackIndex >= 0) {
             auto ret = std::make_shared<aster::TJStmt>();
@@ -13113,10 +14114,118 @@ static P7DegradeResult p7DegradeLeaves(
             ret->expr = ref;
             leafStmts.push_back(ret);
         }
-        aster::dex::TjResult result =
+        entry.result =
             leaf.singleCode
                 ? aster::dex::lowerSingleCodeExpr(leaf.singleExpr, ctx)
                 : aster::dex::lowerSingleLineLeaf(leafStmts, ctx);
+    };
+    for (auto& entry : frag.wholeLeaves) lowerLeaf(entry);
+    for (auto& entry : frag.syntheticLeaves) lowerLeaf(entry);
+            return frag;
+        };
+    std::vector<P7DegradeFragment> fragments;
+    fragments.reserve(program.classes.size());
+    {
+        std::map<std::string, int> occurrence;
+        std::map<std::string, size_t> lastIndex;
+        for (size_t i = 0; i < program.classes.size(); i++)
+            lastIndex[program.classes[i].name] = i;
+        int fragHits = 0, fragMisses = 0;
+        for (size_t ci = 0; ci < program.classes.size(); ci++) {
+            const aster::TClassDecl& cls = program.classes[ci];
+            const int occ = occurrence[cls.name]++;
+            const auto& syntheticRecords =
+                (lastIndex[cls.name] == ci)
+                    ? syntheticByOwner[cls.name]
+                    : syntheticByOwner["\0none"];
+            std::string key;
+            bool cacheable = cache && cache->enabled;
+            if (cacheable) {
+                std::string material = packageName + "|" +
+                    cls.name + "|" + std::to_string(occ) + "|" +
+                    mapsFingerprint + "|" + tableFingerprint +
+                    (lowering ? "|lowering" : "|nolowering");
+                std::string ownHash =
+                    cache->fileHash(cls.sourceFile);
+                if (ownHash.empty()) cacheable = false;
+                material += "|" + cls.sourceFile + "=" + ownHash;
+                std::set<std::string> seen;
+                const aster::TClassDecl* cur = &cls;
+                while (cur && cur->hasBase &&
+                       byName.count(cur->base.name) &&
+                       seen.insert(cur->name).second) {
+                    cur = byName[cur->base.name];
+                    std::string baseHash =
+                        cache->fileHash(cur->sourceFile);
+                    if (baseHash.empty()) cacheable = false;
+                    material += "|base:" + cur->name + "=" +
+                                baseHash;
+                }
+                if (lowering) {
+                    const std::string prefix = cls.name + ".";
+                    for (const std::string& k :
+                         lowering->embeddedInline)
+                        if (k.rfind(prefix, 0) == 0)
+                            material += "|inline:" + k;
+                    for (const auto& indexed : syntheticRecords) {
+                        const aster::TCodeLeafRecord& record =
+                            *indexed.second;
+                        material += "|syn:" + record.symbol + "," +
+                            record.owner + "," + record.member +
+                            "," + record.kind + "," +
+                            std::to_string(record.line) + "," +
+                            (record.eventBody ? "1" : "0") + "," +
+                            record.javaText;
+                        for (const auto& capture :
+                             record.captures)
+                            material += ",cap:" + capture.name +
+                                ":" + capture.typeName + ":" +
+                                (capture.writeBack ? "1" : "0");
+                        auto dit =
+                            symbolReturnDesc.find(record.symbol);
+                        material += ",ret:" +
+                            (dit == symbolReturnDesc.end()
+                                 ? std::string()
+                                 : dit->second);
+                    }
+                }
+                if (cacheable)
+                    key = cache->keyFor("degrade", material);
+            }
+            P7DegradeFragment frag;
+            bool loaded = false;
+            if (cacheable) {
+                std::string payload;
+                if (cache->load("degrade", key, payload)) {
+                    CacheReader reader(payload);
+                    cacheDeser(reader, frag);
+                    loaded = reader.done();
+                    if (!loaded) frag = P7DegradeFragment{};
+                }
+            }
+            if (loaded) {
+                fragHits++;
+            } else {
+                fragMisses++;
+                frag = computeFragment(cls, syntheticRecords);
+                if (cacheable) {
+                    CacheWriter writer;
+                    cacheSer(writer, frag);
+                    cache->store("degrade", key, writer.buf);
+                }
+            }
+            fragments.push_back(std::move(frag));
+        }
+        if (cache && cache->enabled)
+            std::cerr << "aster build-t-apk: degrade cache hits="
+                      << fragHits << " misses=" << fragMisses
+                      << "\n";
+    }
+    degradeTimer.mark("degrade-fragments");
+    // Merge fragments in uncached pass order.
+    auto applyLeaf = [&](const P7DegradeFragment::LeafEntry& entry) {
+        const P7Leaf& leaf = entry.leaf;
+        const aster::dex::TjResult& result = entry.result;
         if (result.ok) {
             if (leaf.isBlock) out.degradedBlock++;
             else out.degraded++;
@@ -13144,8 +14253,100 @@ static P7DegradeResult p7DegradeLeaves(
         } else {
             out.categories[result.category]++;
         }
-        out.results.push_back(std::move(result));
+        out.leaves.push_back(leaf);
+        out.results.push_back(result);
+    };
+    for (size_t ci = 0; ci < program.classes.size(); ci++) {
+        const aster::TClassDecl& cls = program.classes[ci];
+        P7DegradeFragment& frag = fragments[ci];
+        if (frag.hasMember) {
+            auto existing = out.memberResults.find(cls.name);
+            if (existing == out.memberResults.end()) {
+                out.memberResults[cls.name] = frag.member;
+            } else {
+                // Duplicate class name: mirror the uncached
+                // accumulation into the existing entry.
+                P7MemberResult& dst = existing->second;
+                dst.methods = frag.member.methods;
+                dst.fieldConstants = frag.member.fieldConstants;
+                dst.generatedClasses =
+                    frag.member.generatedClasses;
+                dst.total += frag.member.total;
+                dst.injected += frag.member.injected;
+                for (const auto& kv : frag.member.categories)
+                    dst.categories[kv.first] += kv.second;
+                for (const auto& failure : frag.member.failures)
+                    dst.failures.push_back(failure);
+                dst.degradedMethods = frag.member.degradedMethods;
+                dst.accessors = frag.member.accessors;
+                dst.nestAccess = frag.member.nestAccess;
+            }
+            out.memberTotal += frag.member.total;
+            out.memberInjected += frag.member.injected;
+            if (std::getenv("ASTER_P7_DEBUG"))
+                for (const std::string& failure :
+                     frag.member.failures)
+                    std::cerr << "p7 member fail " << failure
+                              << "\n";
+            for (const auto& kv : frag.member.categories)
+                out.memberCategories[kv.first] += kv.second;
+            for (const auto& accessor : frag.member.accessors)
+                out.accessors.push_back(accessor);
+            for (const auto& kv : frag.memberNestAccess)
+                out.nestAccess[kv.first] += kv.second;
+            out.anonClasses += frag.memberAnon;
+            out.lambdaClasses += frag.memberLambda;
+            for (const auto& kv : frag.memberKindTotal)
+                out.memberKindTotal[kv.first] += kv.second;
+            for (const auto& kv : frag.memberKindInjected)
+                out.memberKindInjected[kv.first] += kv.second;
+        }
+        for (const auto& kv : frag.categories)
+            out.categories[kv.first] += kv.second;
+        for (const auto& kv : frag.blockCategories)
+            out.blockCategories[kv.first] += kv.second;
+        out.singleLineTotal += frag.singleLineTotal;
+        out.blockTotal += frag.blockTotal;
+        out.syntheticTotal += frag.syntheticTotal;
     }
+    for (auto& frag : fragments)
+        for (const auto& entry : frag.wholeLeaves)
+            applyLeaf(entry);
+    {
+        std::vector<const P7DegradeFragment::LeafEntry*> synthetic;
+        for (auto& frag : fragments)
+            for (const auto& entry : frag.syntheticLeaves)
+                synthetic.push_back(&entry);
+        std::sort(synthetic.begin(), synthetic.end(),
+                  [](const P7DegradeFragment::LeafEntry* a,
+                     const P7DegradeFragment::LeafEntry* b) {
+                      return a->recordIndex < b->recordIndex;
+                  });
+        for (const auto* entry : synthetic) applyLeaf(*entry);
+    }
+    for (const auto& indexed : orphanSynthetic) {
+        const aster::TCodeLeafRecord& record = *indexed.second;
+        const bool isBlock = record.kind == "code-block";
+        if (isBlock) {
+            out.blockTotal++;
+            out.blockCategories["synthetic-owner"]++;
+        } else {
+            out.singleLineTotal++;
+            out.categories["synthetic-owner"]++;
+        }
+        out.syntheticTotal++;
+        if (std::getenv("ASTER_P7_DEBUG")) {
+            std::string owner = record.owner;
+            size_t lt = owner.find('<');
+            if (lt != std::string::npos)
+                owner = owner.substr(0, lt);
+            std::cerr << "p7 synthetic fail " << owner << "."
+                      << record.member << ":" << record.line
+                      << " [synthetic-owner] " << record.symbol
+                      << "\n";
+        }
+    }
+    degradeTimer.mark("degrade-merge");
     return out;
 }
 
@@ -13522,6 +14723,34 @@ static std::vector<P7Peer> p7DerivePeers(
     for (auto& c : packageBinary) if (c == '.') c = '/';
     std::map<std::string, const aster::TClassDecl*> byName;
     for (const auto& cls : program.classes) byName[cls.name] = &cls;
+    // Function/global/struct indexes: the per-peer and per-glue
+    // whole-program scans these replace were O(peers x functions)
+    // (~2.8 s of a template build). Candidates are always visited
+    // in original function order, so results are unchanged.
+    // result.functions only grows by external glue declarations
+    // during derivation, which none of the indexed scans match.
+    std::map<std::string, std::vector<size_t>> fnByName;
+    std::map<std::string, std::vector<size_t>> fnBySource;
+    for (size_t i = 0; i < result.functions.size(); i++) {
+        fnByName[result.functions[i].name].push_back(i);
+        fnBySource[result.functions[i].sourceName].push_back(i);
+    }
+    std::set<std::string> globalNames;
+    for (const auto& g : result.globals) globalNames.insert(g.name);
+    std::map<std::string, const StructDef*> structByName;
+    for (const auto& st : result.structs)
+        structByName.emplace(st.name, &st);
+    auto fnCandidatesWithPrefix =
+        [&](const std::string& prefix) {
+            std::vector<size_t> out;
+            for (auto it = fnByName.lower_bound(prefix);
+                 it != fnByName.end() &&
+                 it->first.rfind(prefix, 0) == 0; ++it)
+                out.insert(out.end(), it->second.begin(),
+                           it->second.end());
+            std::sort(out.begin(), out.end());
+            return out;
+        };
     std::set<std::string> explicitNames(peerClassNames.begin(),
                                         peerClassNames.end());
     std::vector<std::string> selected;
@@ -13615,13 +14844,16 @@ static std::vector<P7Peer> p7DerivePeers(
             }
         }
         peer.spec.superBinary = peer.superBinary;
-        for (const auto& fn : result.functions)
-            if (!fn.external && fn.sourceName == tName &&
+        for (size_t fi : fnBySource[tName]) {
+            const auto& fn = result.functions[fi];
+            if (!fn.external &&
                 fn.name.rfind("__aster_cn_new_class_", 0) == 0)
                 peer.newSymbol = fn.name;
+        }
         const StructDef* layout = nullptr;
-        for (const auto& s : result.structs)
-            if (s.name == tName) { layout = &s; break; }
+        if (auto sit = structByName.find(tName);
+            sit != structByName.end())
+            layout = sit->second;
         int methodIndex = 0;
         std::set<std::pair<std::string, std::string>> dexMethodKeys;
         auto noteSkip = [&](const std::string& what) {
@@ -13657,8 +14889,9 @@ static std::vector<P7Peer> p7DerivePeers(
             glue.writeBackIndex = leaf.writeBackIndex;
             glue.eventBody = leaf.eventBody;
             glue.throwsUnconditionally =
-                leaf.stmts.size() == 1 && leaf.stmts[0] &&
-                leaf.stmts[0]->kind == aster::TJStmtKind::Throw;
+                leaf.throwsUnconditionally ||
+                (leaf.stmts.size() == 1 && leaf.stmts[0] &&
+                 leaf.stmts[0]->kind == aster::TJStmtKind::Throw);
             {
                 // R4: exact-match intrinsic. Owner/member/
                 // signature plus the whitespace-normalized body
@@ -13879,9 +15112,8 @@ static std::vector<P7Peer> p7DerivePeers(
                             "__aster_cn_static_field_" +
                             aster::cnMangleSymbolPart(tName) + "_" +
                             aster::cnMangleSymbolPart(field.name);
-                        bool globalFound = false;
-                        for (const auto& g : result.globals)
-                            if (g.name == globalName) globalFound = true;
+                        bool globalFound =
+                            globalNames.count(globalName) > 0;
                         if (!globalFound) {
                             noteSkip("static field " + field.name +
                                      " (no native global)");
@@ -14077,14 +15309,29 @@ static std::vector<P7Peer> p7DerivePeers(
                         continue;
                     }
                     bool symbolFound = false;
-                    for (const auto& fn : result.functions)
-                        if ((fn.name == symbol ||
-                             fn.name.rfind(symbol + "_", 0) == 0) &&
-                            !fn.external) {
-                            symbol = fn.name;
-                            symbolFound = true;
-                            break;
+                    {
+                        std::vector<size_t> candidates;
+                        if (auto it = fnByName.find(symbol);
+                            it != fnByName.end())
+                            candidates.insert(candidates.end(),
+                                              it->second.begin(),
+                                              it->second.end());
+                        std::vector<size_t> prefixed =
+                            fnCandidatesWithPrefix(symbol + "_");
+                        candidates.insert(candidates.end(),
+                                          prefixed.begin(),
+                                          prefixed.end());
+                        std::sort(candidates.begin(),
+                                  candidates.end());
+                        for (size_t fi : candidates) {
+                            const auto& fn = result.functions[fi];
+                            if (!fn.external) {
+                                symbol = fn.name;
+                                symbolFound = true;
+                                break;
+                            }
                         }
+                    }
                     if (!symbolFound) {
                         noteSkip("method " + name +
                                  " (no lowering symbol)");
@@ -14404,6 +15651,45 @@ static std::vector<P7Peer> p7DerivePeers(
     // match convertValue: int family 0=Integer 1=Long 2=Boolean
     // 3=Character 4=Byte 5=Short; float family 0=Float 1=Double.
     std::set<std::string> conversionExternals;
+    // Placeholder call sites by symbol, scanned once with the same
+    // traversal p7RewriteStmt uses; a synthetic glue then rewrites
+    // only the functions that call its placeholder, in order.
+    std::map<std::string, std::vector<size_t>> placeholderSites;
+    {
+        std::function<void(const E&, size_t)> scanExpr =
+            [&](const E& e, size_t fi) {
+                if (!e) return;
+                if (e->k == Expr::Call && !e->name.empty()) {
+                    auto& sites = placeholderSites[e->name];
+                    if (sites.empty() || sites.back() != fi)
+                        sites.push_back(fi);
+                }
+                scanExpr(e->a, fi);
+                scanExpr(e->b, fi);
+                for (const auto& arg : e->args) scanExpr(arg, fi);
+            };
+        std::function<void(const Stmt&, size_t)> scanStmt =
+            [&](const Stmt& stmt, size_t fi) {
+                scanExpr(stmt.expr, fi);
+                scanExpr(stmt.idx, fi);
+                for (const auto& inner : stmt.thenBody)
+                    scanStmt(inner, fi);
+                for (const auto& inner : stmt.elseBody)
+                    scanStmt(inner, fi);
+                for (const auto& inner : stmt.forInit)
+                    scanStmt(inner, fi);
+                for (const auto& inner : stmt.forStep)
+                    scanStmt(inner, fi);
+                for (const auto& body : stmt.caseBodies)
+                    for (const auto& inner : body)
+                        scanStmt(inner, fi);
+            };
+        for (size_t fi = 0; fi < result.functions.size(); fi++) {
+            if (result.functions[fi].external) continue;
+            for (const auto& stmt : result.functions[fi].body)
+                scanStmt(stmt, fi);
+        }
+    }
     auto boxKindOf = [](Ty ty) -> int {
         switch (ty.k) {
         case Ty::I32: return 0;
@@ -14425,7 +15711,9 @@ static std::vector<P7Peer> p7DerivePeers(
         for (const P7LeafGlue& glue : peer.leafGlues) {
             if (glue.synthetic) {
                 int rewritten = 0;
-                for (auto& fn : result.functions) {
+                for (size_t fi :
+                     placeholderSites[glue.placeholderSymbol]) {
+                    auto& fn = result.functions[fi];
                     if (fn.external) continue;
                     for (auto& stmt : fn.body)
                         rewritten += p7RewriteStmt(stmt, glue, fn);
@@ -14540,7 +15828,37 @@ static std::vector<P7Peer> p7DerivePeers(
             }
             int rewritten = 0;
             int rewrittenGeneric = 0;
-            for (auto& fn : result.functions) {
+            std::vector<size_t> glueCandidates;
+            if (glue.kind == "code-member") {
+                for (const std::string& name : memberSymbols)
+                    if (auto it = fnByName.find(name);
+                        it != fnByName.end())
+                        glueCandidates.insert(glueCandidates.end(),
+                                              it->second.begin(),
+                                              it->second.end());
+            } else {
+                if (auto it = fnByName.find(symbol);
+                    it != fnByName.end())
+                    glueCandidates.insert(glueCandidates.end(),
+                                          it->second.begin(),
+                                          it->second.end());
+                std::vector<size_t> prefixed =
+                    fnCandidatesWithPrefix(symbol + "_");
+                glueCandidates.insert(glueCandidates.end(),
+                                      prefixed.begin(),
+                                      prefixed.end());
+                std::vector<size_t> generic =
+                    fnCandidatesWithPrefix(genericPrefix);
+                glueCandidates.insert(glueCandidates.end(),
+                                      generic.begin(), generic.end());
+            }
+            std::sort(glueCandidates.begin(), glueCandidates.end());
+            glueCandidates.erase(
+                std::unique(glueCandidates.begin(),
+                            glueCandidates.end()),
+                glueCandidates.end());
+            for (size_t fi : glueCandidates) {
+                auto& fn = result.functions[fi];
                 bool genericInstantiation = false;
                 if (glue.kind == "code-member") {
                     if (!memberSymbols.count(fn.name)) continue;
@@ -14775,9 +16093,7 @@ static std::vector<P7Peer> p7DerivePeers(
     // referenced (bootstrap-supplied, p7IsEmbeddedExternal), unless
     // lowering already declared them for an 对象-slot crossing.
     for (const std::string& name : conversionExternals) {
-        bool declared = false;
-        for (const auto& fn : result.functions)
-            if (fn.name == name) declared = true;
+        bool declared = fnByName.count(name) > 0;
         if (declared) continue;
         Function ext;
         ext.name = name;
@@ -17618,6 +18934,7 @@ static size_t p7StripLogFunctions(std::vector<Function>& fns){
     return stripped;
 }
 
+
 static int runBuildTApk(int argc,char**argv){
     std::string carrier="activity",packageName,label,soName="greeting",output;
     std::string androidJar;int minSdk=26,targetSdk=35,versionCode=1;
@@ -17640,9 +18957,11 @@ static int runBuildTApk(int argc,char**argv){
     bool debugLog=std::getenv("ASTER_DEBUG_LOG")&&
                   std::string(std::getenv("ASTER_DEBUG_LOG"))=="1";
     std::string sizeReportPath;
+    bool noCache=false;
+    std::string cacheDir;
     std::vector<std::string> files,cliDeps,cliDepsCompileOnly,peerClassNames;
     bool peerAuto=true;
-    auto usage=[&](){std::cerr<<"aster build-t-apk: usage: aster build-t-apk [--carrier activity|native] --package <dotted.package> [--label <label>] [--so-name <name>] [--min-sdk N] [--target-sdk N] [--android-jar <path>] [--dependency <jar|aar|dir>]... [--dependency-compile-only <path>]... [--d8|--no-d8] [--debuggable] [--runtime-dir <dir>] [--no-runtime] [--placeholder-externals] [--peer-class <类名>]... [--no-peer-auto] [--no-gc-sections] [--no-strip] [--no-dex-gc] [--export-all] [--keep-dex-debug] [--no-member-gc] [--compress|--no-compress] [--debug-log] [--size-report <path>] <file.t>... -o <output.apk>\n";return 2;};
+    auto usage=[&](){std::cerr<<"aster build-t-apk: usage: aster build-t-apk [--carrier activity|native] --package <dotted.package> [--label <label>] [--so-name <name>] [--min-sdk N] [--target-sdk N] [--android-jar <path>] [--dependency <jar|aar|dir>]... [--dependency-compile-only <path>]... [--d8|--no-d8] [--debuggable] [--runtime-dir <dir>] [--no-runtime] [--placeholder-externals] [--peer-class <类名>]... [--no-peer-auto] [--no-gc-sections] [--no-strip] [--no-dex-gc] [--export-all] [--keep-dex-debug] [--no-member-gc] [--compress|--no-compress] [--debug-log] [--size-report <path>] [--no-cache] [--cache-dir <dir>] <file.t>... -o <output.apk>\n";return 2;};
     for(int i=2;i<argc;++i){std::string a=argv[i];
         auto need=[&](std::string& dst)->bool{if(i+1>=argc)return false;dst=argv[++i];return true;};
         if(a=="-h"||a=="--help"){std::cout<<"aster build-t-apk: build a .t (Tiecode) program into a signed APK on the 安卓窗口 (activity) or 安卓原生窗口 (native) carrier.\n";return usage()==2?0:0;}
@@ -17678,6 +18997,8 @@ static int runBuildTApk(int argc,char**argv){
         else if(a=="--debug-log")debugLog=true;
         else if(a=="--size-report"){if(!need(sizeReportPath))return usage();}
         else if(a=="--debuggable")debuggable=true;
+        else if(a=="--no-cache")noCache=true;
+        else if(a=="--cache-dir"){if(!need(cacheDir))return usage();}
         else if(a=="-o"){if(!need(output))return usage();}
         else if(a.rfind("--",0)==0)return usage();
         else files.push_back(a);}
@@ -17687,8 +19008,60 @@ static int runBuildTApk(int argc,char**argv){
     if(label.empty())label=packageName;
     const CarrierKind carrierKind=carrier=="native"?CarrierKind::NativeActivity:CarrierKind::Activity;
 
+    // Incremental cache (phase 1): content-keyed stage results
+    // beside the output APK unless relocated/disabled.
+    TApkCache tapkCache;
+    tapkCache.enabled=!noCache;
+    if(cacheDir.empty()){
+        if(const char* env=std::getenv("ASTER_CACHE_DIR"))
+            cacheDir=env;
+    }
+    if(cacheDir.empty()){
+        std::string outDir=dirNameOf(output);
+        cacheDir=(outDir.empty()?std::string("."):outDir)+
+                 "/.aster-t-cache";
+    }
+    tapkCache.dir=cacheDir;
+    if(tapkCache.enabled)
+        tapkCache.compilerHash=TApkCache::selfHash();
+    auto readArchiveCached=[&](const std::string& path,bool packaged,
+                               std::string& keyOut)
+            -> aster::binding::Archive {
+        keyOut.clear();
+        if(tapkCache.enabled){
+            std::string hash=tapkCache.fileHash(path);
+            if(!hash.empty()){
+                keyOut=tapkCache.keyFor("archive",
+                    path+"|"+(packaged?"packaged":"compile-only")+
+                    "|"+hash);
+                std::string payload;
+                if(tapkCache.load("archive",keyOut,payload)){
+                    aster::binding::Archive archive;
+                    CacheReader reader(payload);
+                    cacheDeser(reader,archive);
+                    if(reader.done()&&archive.path==path&&
+                       archive.packaged==packaged){
+                        std::cerr<<"aster build-t-apk: cache "
+                            "archive hit "<<path<<"\n";
+                        return archive;
+                    }
+                }
+            }
+        }
+        aster::binding::Archive archive=
+            aster::binding::readArchive(path,packaged);
+        if(!keyOut.empty()){
+            CacheWriter writer;
+            cacheSer(writer,archive);
+            tapkCache.store("archive",keyOut,writer.buf);
+        }
+        return archive;
+    };
+    TApkTimer tapkTimer;
     aster::TProgram merged=mergeTProgramFiles(files,"build-t-apk");
+    tapkTimer.mark("parse-t");
     aster::TLoweringResult result=aster::tLowerProgram(merged);
+    tapkTimer.mark("lower-t");
     for(const auto& note:result.notes)std::cerr<<"aster build-t-apk: note: "<<note<<"\n";
     if(placeholder){
         for(const auto& t:trapTPlaceholderExternals(result.functions,true))
@@ -17730,25 +19103,74 @@ static int runBuildTApk(int argc,char**argv){
     for(const auto& d:cliDeps)dependencies.push_back({d,"",true,{}});
     for(const auto& d:cliDepsCompileOnly)dependencies.push_back({d,"",false,{}});
     dependencies=aster::binding::expandDependencies(dependencies);
+    tapkTimer.mark("binding-consume");
 
     aster::binding::BindingTable table;
     std::vector<aster::binding::Archive> archives;
+    std::vector<std::string> archiveKeys;
     for(const auto& dep:dependencies){
-        aster::binding::Archive archive=
-            aster::binding::readArchive(dep.resolvedPath,dep.packaged);
+        std::string archiveKey;
+        aster::binding::Archive archive=readArchiveCached(
+            dep.resolvedPath,dep.packaged,archiveKey);
+        archiveKeys.push_back(archiveKey);
         table.addArchive(archive);
         archives.push_back(std::move(archive));
     }
     const std::string jarPath=aster::binding::findAndroidJar(androidJar,minSdk);
+    std::string platformKey;
     {
-        aster::binding::Archive platform=aster::binding::readArchive(jarPath,false);
+        aster::binding::Archive platform=
+            readArchiveCached(jarPath,false,platformKey);
         std::cerr<<"aster build-t-apk: android.jar "<<jarPath<<" ("
                  <<platform.classes.size()<<" platform classes, compile-only)\n";
         table.addArchive(std::move(platform));
     }
+    tapkTimer.mark("archive-read");
     aster::dex::JavaCompileResult extraJava;
+    std::string extraJavaKey;
     if(!extraJavaFiles.empty()){
-        extraJava=aster::dex::compileJavaSources(extraJavaFiles,table);
+        bool extraJavaLoaded=false;
+        if(tapkCache.enabled){
+            std::string material;
+            bool cacheable=true;
+            for(const std::string& key:archiveKeys){
+                if(key.empty())cacheable=false;
+                material+="|archive:"+key;
+            }
+            if(platformKey.empty())cacheable=false;
+            material+="|platform:"+platformKey;
+            for(const std::string& file:extraJavaFiles){
+                std::string hash=tapkCache.fileHash(file);
+                if(hash.empty())cacheable=false;
+                material+="|java:"+file+"="+hash;
+            }
+            if(cacheable){
+                extraJavaKey=tapkCache.keyFor("extra-java",material);
+                std::string payload;
+                if(tapkCache.load("extra-java",extraJavaKey,payload)){
+                    CacheReader reader(payload);
+                    cacheDeser(reader,extraJava);
+                    extraJavaLoaded=reader.done();
+                    if(extraJavaLoaded){
+                        for(const auto& shell:extraJava.tableShells)
+                            table.replaceClass(shell);
+                        std::cerr<<"aster build-t-apk: cache "
+                            "extra-java hit\n";
+                    }else{
+                        extraJava=aster::dex::JavaCompileResult{};
+                    }
+                }
+            }
+        }
+        if(!extraJavaLoaded){
+            extraJava=aster::dex::compileJavaSources(
+                extraJavaFiles,table);
+            if(!extraJavaKey.empty()){
+                CacheWriter writer;
+                cacheSer(writer,extraJava);
+                tapkCache.store("extra-java",extraJavaKey,writer.buf);
+            }
+        }
         for(const auto& line:extraJava.fileReports)
             std::cerr<<"aster build-t-apk: extra-java "<<line<<"\n";
         for(const auto& conflict:extraJava.conflicts)
@@ -17869,6 +19291,7 @@ static int runBuildTApk(int argc,char**argv){
         std::cerr<<"aster build-t-apk: note: "<<consumption.codeBlocks.size()
                  <<" @code block(s) recorded; Java lowering is P7\n";
 
+    tapkTimer.mark("extra-java+validate");
     aster::manifest::Decl decl;
     decl.packageName=packageName;decl.label=label;decl.soName=soName;
     decl.versionCode=versionCode;decl.versionName=versionName;
@@ -18041,7 +19464,19 @@ static int runBuildTApk(int argc,char**argv){
     carrierOptions.carrierKind=carrierKind;carrierOptions.includeReceiver=includeReceiver;
     std::vector<aster::dex::DexClass> dexClasses=
         aster::dex::buildCarrierClasses(carrierOptions);
-    P7DegradeResult degrade=p7DegradeLeaves(merged,table,packageName,&result);
+    tapkTimer.mark("manifest-resources");
+    std::string tableFingerprint;
+    if(tapkCache.enabled){
+        std::string material;
+        for(const std::string& key:archiveKeys)
+            material+="|archive:"+key;
+        material+="|platform:"+platformKey;
+        material+="|extra-java:"+extraJavaKey;
+        tableFingerprint=aster::sha256Hex(material);
+    }
+    P7DegradeResult degrade=p7DegradeLeaves(
+        merged,table,packageName,&result,
+        tapkCache.enabled?&tapkCache:nullptr,tableFingerprint);
     std::cerr<<"aster build-t-apk: synthetic mixed/event leaves degraded "
              <<degrade.syntheticDegraded<<"/"<<degrade.syntheticTotal<<"\n";
     std::cerr<<"aster build-t-apk: single-line code leaves degraded "
@@ -18052,6 +19487,7 @@ static int runBuildTApk(int argc,char**argv){
              <<degrade.memberInjected<<"/"<<degrade.memberTotal
              <<" anon-classes="<<degrade.anonClasses
              <<" lambda-classes="<<degrade.lambdaClasses<<"\n";
+    tapkTimer.mark("degrade-leaves");
     std::vector<P7Peer> peers=p7DerivePeers(peerClassNames,merged,result,table,packageName,degrade,peerAuto);
     for(const auto& peer:peers){
         aster::dex::PeerSpec peerSpec=peer.spec;
@@ -18112,6 +19548,7 @@ static int runBuildTApk(int argc,char**argv){
                      <<"); declaration lowers to null\n";
         proxyNews.push_back(std::move(pn));
     }
+    tapkTimer.mark("derive-peers+peer-dex");
     std::string carrierBinary=packageName;
     for(auto& c:carrierBinary)if(c=='.')c='/';
     carrierBinary+="/TieDirectActivity";
@@ -18127,8 +19564,47 @@ static int runBuildTApk(int argc,char**argv){
         d8Options.excludedClasses=extraJava.definedBinaries;
         for(const auto& cls:dexClasses)
             d8Options.excludedClasses.push_back(cls.binaryName);
-        aster::binding::D8Result converted=
-            aster::binding::convertArchivesToDex(archives,d8Options);
+        aster::binding::D8Result converted;
+        {
+            std::string d8Key;
+            bool d8Loaded=false;
+            if(tapkCache.enabled){
+                std::string material;
+                bool cacheable=true;
+                for(const std::string& key:archiveKeys){
+                    if(key.empty())cacheable=false;
+                    material+="|archive:"+key;
+                }
+                for(const std::string& name:
+                        d8Options.excludedClasses)
+                    material+="|exclude:"+name;
+                material+=d8Options.excludeInvokedynamic
+                    ?"|exclude-invokedynamic":"|keep-invokedynamic";
+                if(cacheable){
+                    d8Key=tapkCache.keyFor("d8",material);
+                    std::string payload;
+                    if(tapkCache.load("d8",d8Key,payload)){
+                        CacheReader reader(payload);
+                        cacheDeser(reader,converted);
+                        d8Loaded=reader.done();
+                        if(d8Loaded)
+                            std::cerr<<"aster build-t-apk: cache "
+                                "d8 hit\n";
+                        else
+                            converted=aster::binding::D8Result{};
+                    }
+                }
+            }
+            if(!d8Loaded){
+                converted=aster::binding::convertArchivesToDex(
+                    archives,d8Options);
+                if(!d8Key.empty()){
+                    CacheWriter writer;
+                    cacheSer(writer,converted);
+                    tapkCache.store("d8",d8Key,writer.buf);
+                }
+            }
+        }
         std::cerr<<"aster build-t-apk: D8 subset converted "
                  <<converted.stats.convertedClasses<<" classes / "
                  <<converted.stats.convertedMethods<<" methods, excluded "
@@ -18141,6 +19617,7 @@ static int runBuildTApk(int argc,char**argv){
         std::cerr<<"aster build-t-apk: --no-d8: packaged "
                     "dependencies NOT converted into dex\n";
     }
+    tapkTimer.mark("d8-convert");
     // P7e Runnable carrier for paired submit blocks: fields carry
     // the native function/self/capture-pack/target pointers as
     // longs; run() is native (bootstrap p7_runnable_run).
@@ -19638,8 +21115,10 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     if(const char* dumpPath=std::getenv("ASTER_P7_DUMP_BOOTSTRAP")){
         std::ofstream dump(dumpPath); dump<<bootstrap;
     }
+    tapkTimer.mark("bootstrap-synth");
     Parser parser(bootstrap,false,"",nullptr,"<p4-bootstrap>");
     parser.parse();
+    tapkTimer.mark("bootstrap-parse");
     g_structs=savedStructs;g_structIndex=savedStructIndex;
     g_enums=savedEnums;g_enumIndex=savedEnumIndex;
     g_enumConsts=savedEnumConsts;g_typeAlias=savedTypeAlias;
@@ -19684,8 +21163,16 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             fixExpr(g.initExpr.get());fixStmts(g.runtimeInitStatements);
         }
     }
-    for(auto& fn:parser.functions){
-        for(const auto& rn:renames)if(fn.name==rn.first){
+    {
+        std::set<std::string> definedNames;
+        for(const auto& existing:result.functions)
+            if(!existing.external)definedNames.insert(existing.name);
+        std::map<std::string,std::string> renameByName(
+            renames.begin(),renames.end());
+        for(auto& fn:parser.functions){
+        if(auto rnIt=renameByName.find(fn.name);
+           rnIt!=renameByName.end()){
+            const auto& rn=*rnIt;
             fn.name=rn.second;
             // Match the lowering stub signature exactly (e.g. a 文本
             // parameter is Ty::string, not a bare ptr).
@@ -19696,13 +21183,15 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     fn.paramPtr[i]=prim.params[i].k==Ty::Ptr;
             }
         }
-        bool duplicate=false;
-        for(const auto& existing:result.functions)
-            if(existing.name==fn.name&&!existing.external)duplicate=true;
-        if(!duplicate)result.functions.push_back(std::move(fn));
+        if(!definedNames.count(fn.name)){
+            definedNames.insert(fn.name);
+            result.functions.push_back(std::move(fn));
+        }
+        }
     }
     for(auto& g:parser.globals)result.globals.push_back(std::move(g));
 
+    tapkTimer.mark("bootstrap-parse+merge");
     // Static-init by owner reachability (slim 2026-12-14):
     // __aster_init used to run every .t class's static-field
     // initializer at load, rooting dead classes' fields and
@@ -19802,6 +21291,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                  <<stripped<<" log statement(s) from the program "
                    "TU (--debug-log keeps them)\n";
     }
+    tapkTimer.mark("bootstrap-synth+parse");
     auto funcs=compileProgram(result.functions,result.globals,true,false,false,false,false);
     if(funcs.empty())throw Error("build-t-apk produced no functions");
     std::string tempObj=output+".aster-tmp.o";
@@ -19812,28 +21302,78 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     std::vector<std::string> linkObjs={tempObj};
     try{
         writeObject(tempObj,funcs,result.globals,true);
+        tapkTimer.mark("program-codegen");
         if(useRuntime){
-            Parser runtimeParser(runtimeSource,false,"",nullptr,
-                                 "<td-runtime>");
-            runtimeParser.parse();
-            if(!debugLog){
-                size_t stripped=
-                    p7StripLogFunctions(runtimeParser.functions);
-                std::cerr<<"aster build-t-apk: release log strip "
-                            "removed "<<stripped<<" log "
-                            "statement(s) from the runtime TU\n";
+            std::string runtimeKey;
+            bool runtimeLoaded=false;
+            if(tapkCache.enabled){
+                runtimeKey=tapkCache.keyFor("runtime-tu",
+                    carrier+"|"+(debugLog?"debug-log":"release")+
+                    "|"+aster::sha256Hex(runtimeSource));
+                std::string payload;
+                if(tapkCache.load("runtime-tu",runtimeKey,payload)){
+                    CacheReader reader(payload);
+                    uint64_t stripped=reader.u64();
+                    std::vector<uint8_t> objectBytes=reader.bytes();
+                    if(reader.done()&&!objectBytes.empty()){
+                        std::ofstream out(tempRuntimeObj,
+                                          std::ios::binary);
+                        out.write(reinterpret_cast<const char*>(
+                                      objectBytes.data()),
+                                  (std::streamsize)objectBytes.size());
+                        out.flush();
+                        if(out){
+                            runtimeLoaded=true;
+                            if(!debugLog)
+                                std::cerr<<"aster build-t-apk: "
+                                    "release log strip removed "
+                                    <<stripped<<" log statement(s) "
+                                    "from the runtime TU\n";
+                            std::cerr<<"aster build-t-apk: cache "
+                                "runtime-tu hit\n";
+                        }
+                    }
+                }
             }
-            auto runtimeFuncs=compileProgram(
-                runtimeParser.functions,runtimeParser.globals,
-                true,false,false,false,false);
-            if(runtimeFuncs.empty())
-                throw Error("build-t-apk: runtime produced no functions");
-            writeObject(tempRuntimeObj,runtimeFuncs,
-                        runtimeParser.globals,true);
-            g_structs=savedStructs;g_structIndex=savedStructIndex;
-            g_enums=savedEnums;g_enumIndex=savedEnumIndex;
-            g_enumConsts=savedEnumConsts;g_typeAlias=savedTypeAlias;
+            if(!runtimeLoaded){
+                Parser runtimeParser(runtimeSource,false,"",nullptr,
+                                     "<td-runtime>");
+                runtimeParser.parse();
+                size_t stripped=0;
+                if(!debugLog){
+                    stripped=
+                        p7StripLogFunctions(runtimeParser.functions);
+                    std::cerr<<"aster build-t-apk: release log strip "
+                                "removed "<<stripped<<" log "
+                                "statement(s) from the runtime TU\n";
+                }
+                auto runtimeFuncs=compileProgram(
+                    runtimeParser.functions,runtimeParser.globals,
+                    true,false,false,false,false);
+                if(runtimeFuncs.empty())
+                    throw Error("build-t-apk: runtime produced no functions");
+                writeObject(tempRuntimeObj,runtimeFuncs,
+                            runtimeParser.globals,true);
+                g_structs=savedStructs;g_structIndex=savedStructIndex;
+                g_enums=savedEnums;g_enumIndex=savedEnumIndex;
+                g_enumConsts=savedEnumConsts;g_typeAlias=savedTypeAlias;
+                if(!runtimeKey.empty()){
+                    std::ifstream in(tempRuntimeObj,
+                                     std::ios::binary);
+                    std::vector<uint8_t> objectBytes(
+                        (std::istreambuf_iterator<char>(in)),
+                        std::istreambuf_iterator<char>());
+                    if(!objectBytes.empty()){
+                        CacheWriter writer;
+                        writer.u64(stripped);
+                        writer.bytes(objectBytes);
+                        tapkCache.store("runtime-tu",runtimeKey,
+                                        writer.buf);
+                    }
+                }
+            }
             linkObjs.push_back(tempRuntimeObj);
+            tapkTimer.mark("runtime-tu");
         }
         // Register TU (slim 2026-12-14): p7_register_<i> in its
         // own object so the post-fixpoint pass below can
@@ -19897,6 +21437,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             compileRegisterTu(registerSource);
             linkObjs.push_back(tempRegisterObj);
         }
+        tapkTimer.mark("register-tu");
         // GC roots beyond the linker's defaults (ANativeActivity_
         // onCreate/main/JNI_OnLoad + every __aster_init): the eleven
         // Java_<pkg>_TieDirectActivity_nativeOn* JNI fallbacks, which
@@ -20076,6 +21617,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                                               all.push_back(kv.first);
                                   return all;
                               }());
+            tapkTimer.mark("joint-link");
             if(!noGcSections&&gcReport.skipped)
                 throw Error("build-t-apk: gc-sections skipped ("+
                             gcReport.skipReason+
@@ -20324,6 +21866,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                                  <<cls.methods.size()<<" reason: "
                                  <<jointResult.report.keepReasons
                                        [cls.binaryName]<<"\n";
+                tapkTimer.mark("joint-prune-dex");
                 haveJoint=true;
                 dexGc.classes=jointResult.classes;
                 dexGc.report=jointResult.report;
@@ -20886,6 +22429,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                      <<debugMethods<<" methods; --keep-dex-debug "
                      <<"to keep)\n";
         }
+        tapkTimer.mark("joint-gc+link+dex-prune");
         dexFiles=aster::dex::emitDexFiles(dexClasses,{carrierBinary});
         for(const auto& f:dexFiles){
             dexBytes.push_back(f.bytes);
@@ -21190,6 +22734,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                  <<sizeReportPath<<" (reconciled diff 0, signature "
                  <<signature<<"B)\n";
     }
+    tapkTimer.mark("dex-emit+package+sign");
     std::cout<<"Aster v"<<kVersion<<": built .t APK ("<<carrier
              <<" carrier, "<<dexFiles.size()<<" dex, "<<apkBytes.size()
              <<" bytes, sha256 "<<sha256Hex(apkBytes)<<"): "<<output<<"\n";
