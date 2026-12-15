@@ -86,7 +86,7 @@ struct ApkFastPathInputs {
     int versionCode = 1, minSdk = 21, targetSdk = 30;
     bool debuggable = false, labelAsReference = false;
     bool compress = true;  // deflate entries (extractNativeLibs=true)
-    std::string signSchemes;  // "" = auto by minSdk; else "1,2,3" subset
+    std::string signSchemes;  // "" = v1+v2+v3 default; else explicit subset
     std::vector<std::pair<std::string, std::string>> extraStrings;  // build-apk --string k=v
     std::string iconSha256;  // "" when no icon
     bool hasIcon = false;
@@ -203,21 +203,13 @@ struct ApkExtras {
     // (v1+v2+v3) happens after compression, unchanged.
     // --no-compress restores the historical all-STORED layout.
     bool compress = true;
-    // Signing schemes (slim 2026-12-15): "" selects the minimal
-    // set that installs across the declared minSdk range --
-    // v1 (JAR) only below API 24 (the first release that
-    // verifies v2; older releases know v1 only), v2 always
-    // (API 24+), v3 from API 28 (the first release that
-    // verifies it; below that it is dead bytes, and v2 alone
-    // installs on every API 24+ release). Each scheme carries
-    // its own certificate + RSA-2048 signature copy
-    // (~1.5 KB), so triple-signing a minSdk-26 package spent
-    // ~3.5 KB on schemes no installable device reads. An
-    // explicit subset ("1,2,3", "2,3", "2", ...) overrides;
+    // Signing schemes: "" defaults to the full v1+v2+v3 triple
+    // sign (user decision 2026-12-15, matching Tiecode output;
+    // the minSdk-minimal set was reverted). An explicit subset
+    // ("2", "2,3", ...) via --sign-schemes still overrides;
     // buildApk refuses a subset missing a scheme some device
     // in [minSdk, ...) requires (v1 below 24, v2 on 24..27,
-    // v2 or v3 from 28). Keeping v3 below minSdk 28 is the
-    // key-rotation opt-in: --sign-schemes 2,3.
+    // v2 or v3 from 28, v2/v3 when targetSdk >= 30).
     std::string signSchemes;
 };
 

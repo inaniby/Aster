@@ -2494,7 +2494,7 @@ if [ -n "${ASTER_OLD:-}" ] && [ "$OLD_NO_SLIM6" -eq 1 ]; then
 fi
 
 
-# --- 25. signing schemes by minSdk (2026-12-15) ----------------
+# --- 25. signing schemes: v1+v2+v3 default (2026-12-15) ------
 # Template signature was 4,794 B of 28,356: v1 entries ~1,820 +
 # v2 pair 1,465 + v3 pair 1,477 + block frame, each scheme
 # carrying its own certificate + RSA-2048 signature. Platform
@@ -2502,9 +2502,10 @@ fi
 # and ignore v3; API 28+ verify v3 if present, else v2. The
 # template declares minSdk 26, so v1 (no installable device
 # reads it) and v3 (same, and no rotation lineage) were dead
-# bytes. Default is now the minimal covering set (v1 iff
-# minSdk<24, v2 always, v3 iff minSdk>=28); --sign-schemes
-# overrides (2,3 = rotation opt-in) and a subset missing a
+# bytes. The minimal covering set shipped briefly, then the
+# user restored the full v1+v2+v3 triple sign as default
+# (2026-12-15, matching Tiecode); --sign-schemes still
+# overrides with a subset and a subset missing a
 # required scheme is refused by name. The independent
 # verifier derives the requirement from the manifest minSdk
 # + signing-block pair IDs; mutants below (v1 stripped from
@@ -2613,12 +2614,12 @@ sigbuild() {
 sigbuild "$WORK/sig-default.apk" \
     || { cat "$WORK/sig-default.apk.log"; fail "sig default build"; }
 python3 "$WORK/sigprobe.py" "$WORK/sig-default.apk" > "$WORK/sig-default.probe"
-grep -q "^v1 0$" "$WORK/sig-default.probe" \
-    || fail "minSdk 26 default still carries v1"
+grep -q "^v1 1$" "$WORK/sig-default.probe" \
+    || fail "minSdk 26 default lacks v1 (full triple sign)"
 grep -q "^v2 1$" "$WORK/sig-default.probe" \
     || fail "minSdk 26 default lacks v2"
-grep -q "^v3 0$" "$WORK/sig-default.probe" \
-    || fail "minSdk 26 default still carries v3"
+grep -q "^v3 1$" "$WORK/sig-default.probe" \
+    || fail "minSdk 26 default lacks v3 (full triple sign)"
 "$ASTER" verify-t-apk "$WORK/sig-default.apk" \
     > "$WORK/sig-default.verify" 2>&1 \
     || { cat "$WORK/sig-default.verify"; fail "sig default verify-t-apk"; }
@@ -2637,9 +2638,16 @@ grep -q "^v1 1$" "$WORK/sig-triple.probe" \
     || fail "sig triple verify-t-apk"
 "$ASTER" verify-apk "$WORK/sig-triple.apk" >/dev/null 2>&1 \
     || fail "sig triple verify-apk"
-[ "$(stat -c%s "$WORK/sig-default.apk")" -lt \
-  "$(stat -c%s "$WORK/sig-triple.apk")" ] \
-    || fail "v2-only package is not smaller than triple-signed"
+sigbuild "$WORK/sig-v2only.apk" --sign-schemes 2 \
+    || { cat "$WORK/sig-v2only.apk.log"; fail "sig v2-only build"; }
+python3 "$WORK/sigprobe.py" "$WORK/sig-v2only.apk" > "$WORK/sig-v2only.probe"
+grep -q "^v1 0$" "$WORK/sig-v2only.probe" \
+    && grep -q "^v2 1$" "$WORK/sig-v2only.probe" \
+    && grep -q "^v3 0$" "$WORK/sig-v2only.probe" \
+    || fail "--sign-schemes 2 is not v2-only"
+[ "$(stat -c%s "$WORK/sig-v2only.apk")" -lt \
+  "$(stat -c%s "$WORK/sig-default.apk")" ] \
+    || fail "explicit v2-only package is not smaller than default triple"
 if sigbuild "$WORK/sig-bad.apk" --sign-schemes 3; then
     fail "--sign-schemes 3 at minSdk 26 was accepted"
 fi
@@ -2660,8 +2668,8 @@ sigbuild "$WORK/sig-21.apk" --min-sdk 21 \
 python3 "$WORK/sigprobe.py" "$WORK/sig-21.apk" > "$WORK/sig-21.probe"
 grep -q "^v1 1$" "$WORK/sig-21.probe" \
     && grep -q "^v2 1$" "$WORK/sig-21.probe" \
-    && grep -q "^v3 0$" "$WORK/sig-21.probe" \
-    || fail "minSdk 21 default is not v1+v2"
+    && grep -q "^v3 1$" "$WORK/sig-21.probe" \
+    || fail "minSdk 21 default is not v1+v2+v3"
 "$ASTER" verify-t-apk "$WORK/sig-21.apk" >/dev/null 2>&1 \
     || fail "sig minSdk21 verify-t-apk"
 "$ASTER" verify-apk "$WORK/sig-21.apk" >/dev/null 2>&1 \
@@ -2669,10 +2677,10 @@ grep -q "^v1 1$" "$WORK/sig-21.probe" \
 sigbuild "$WORK/sig-28.apk" --min-sdk 28 \
     || { cat "$WORK/sig-28.apk.log"; fail "sig minSdk28 build"; }
 python3 "$WORK/sigprobe.py" "$WORK/sig-28.apk" > "$WORK/sig-28.probe"
-grep -q "^v1 0$" "$WORK/sig-28.probe" \
+grep -q "^v1 1$" "$WORK/sig-28.probe" \
     && grep -q "^v2 1$" "$WORK/sig-28.probe" \
     && grep -q "^v3 1$" "$WORK/sig-28.probe" \
-    || fail "minSdk 28 default is not v2+v3"
+    || fail "minSdk 28 default is not v1+v2+v3"
 "$ASTER" verify-t-apk "$WORK/sig-28.apk" >/dev/null 2>&1 \
     || fail "sig minSdk28 verify-t-apk"
 "$ASTER" verify-apk "$WORK/sig-28.apk" >/dev/null 2>&1 \
@@ -2704,7 +2712,7 @@ if "$ASTER" verify-t-apk "$WORK/sig-21-v1only.apk" \
 fi
 grep -q "Android 11" "$WORK/sig-21-v1only.verify" \
     || fail "v1-only mutant failure does not name Android 11"
-pass "signing schemes by minSdk: v2-only default at 26, triple opt-in, refusals + mutants named"
+pass "signing schemes: v1+v2+v3 default, explicit subsets, refusals + mutants named"
 if [ -n "${ASTER_OLD:-}" ] && [ "$OLD_NO_SIGSCHEMES" -eq 1 ]; then
     # Old binary triple-signs the same probe and its verifier
     # accepts both mutants (presence-only signing checks) and
@@ -2728,7 +2736,7 @@ if [ -n "${ASTER_OLD:-}" ] && [ "$OLD_NO_SIGSCHEMES" -eq 1 ]; then
     "$ASTER_OLD" verify-t-apk "$WORK/sig-21-v1only.apk" \
         >/dev/null 2>&1 \
         || fail "old verifier rejects v1-only mutant (old-fail shape gone)"
-    if "$ASTER_OLD" verify-apk "$WORK/sig-default.apk" \
+    if "$ASTER_OLD" verify-apk "$WORK/sig-v2only.apk" \
             > "$WORK/sig-old-verify.out" 2>&1; then
         fail "old verify-apk accepts v2-only package (old-fail shape gone)"
     fi

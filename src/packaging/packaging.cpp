@@ -134,9 +134,9 @@ const char* kUsage="Aster bootstrap compiler v" ASTER_VERSION_STRING "\n"
 "  Keys are read as PEM or DER: PKCS#8 or PKCS#1 private keys (unencrypted) and X.509\n"
     "  certificates, so anything openssl/keytool wrote can be used directly.\n"
     "  build-apk re-verifies the APK in memory before writing it (--no-verify skips that).\n"
-    "  Signing schemes follow minSdk by default: v1 only below API 24, v2 from API 24,\n"
-    "  v3 from API 28 (each scheme carries its own certificate + signature copy);\n"
-    "  --sign-schemes 1,2,3 overrides, and a subset missing a scheme some device in\n"
+    "  Signing schemes default to v1+v2+v3 (full triple sign, user decision\n"
+    "  2026-12-15; each scheme carries its own certificate + signature copy);\n"
+    "  --sign-schemes overrides with a subset, and a subset missing a scheme some device in\n"
     "  the minSdk range requires is refused. android:debuggable is false in the\n"
     "  manifest unless --debuggable is given, so a release build is never debuggable."
     "  --soname NAME   DT_SONAME for the shared object (default: the output file name);\n"
@@ -3801,10 +3801,11 @@ static uint64_t stripElfSymtab(std::vector<uint8_t>& elf){
 // v3 is verified from API 28 and is the only scheme carrying key
 // rotation. A device verifies the newest scheme it knows and
 // ignores the rest, so the minimal installable set for a declared
-// [minSdk, ...) range is: v1 iff minSdk < 24, v2 always (it covers
-// every release from 24 up), v3 iff minSdk >= 28 (below that no
-// installable device reads it -- keeping it is the rotation
-// opt-in, --sign-schemes 2,3). An explicit subset must still cover
+// [minSdk, ...) range could be minimal, but the user decision
+// 2026-12-15 restored the full v1+v2+v3 triple sign as the
+// default (matching Tiecode output); the minimal set is only
+// reachable via an explicit --sign-schemes subset. An explicit
+// subset must still cover
 // every release in range: v1 below 24, v2 on 24..27 (v3-only does
 // not install there), v2 or v3 from 28. One more platform rule:
 // a package targeting API 30+ (Android 11) must carry v2 or v3 --
@@ -3814,9 +3815,7 @@ static SignSchemes resolveSignSchemes(int minSdk, int targetSdk,
                                       const std::string& requested) {
     SignSchemes sc;
     if (requested.empty()) {
-        sc.v1 = minSdk < 24;
-        sc.v2 = true;
-        sc.v3 = minSdk >= 28;
+        sc.v1 = sc.v2 = sc.v3 = true;
         return sc;
     }
     size_t p = 0;
@@ -4692,7 +4691,7 @@ std::string apkFastPathCanonicalText(const ApkFastPathInputs& in) {
         " debuggable=" + std::string(in.debuggable ? "1" : "0") +
         " label-ref=" + std::string(in.labelAsReference ? "1" : "0") +
         " compress=" + std::string(in.compress ? "1" : "0") +
-        " sign-schemes=" + (in.signSchemes.empty() ? std::string("auto") : in.signSchemes) + "\n";
+        " sign-schemes=" + (in.signSchemes.empty() ? std::string("default-1,2,3") : in.signSchemes) + "\n";
     for (const auto& p : in.manifestPermissions)
         t += "manifest uses-permission=" + apkFpEscape(p) + "\n";
     for (const auto& q : in.manifestQueryIntents)

@@ -21757,7 +21757,7 @@ static int runBuildTApk(int argc,char**argv){
     // Default compression (2026-12-14): deflate ZIP entries +
     // extractNativeLibs=true; --no-compress restores all-STORED.
     bool compress=true;
-    std::string signSchemes;  // "" = auto by minSdk (packaging)
+    std::string signSchemes;  // "" = v1+v2+v3 default (packaging)
     // --debug-log, or ASTER_DEBUG_LOG=1 for suites that assert
     // on log-string evidence in the shipped .so.
     bool debugLog=std::getenv("ASTER_DEBUG_LOG")&&
@@ -29035,7 +29035,7 @@ int main(int argc,char**argv){
             int minSdk=21, targetSdk=30, verCode=1, keyBits=2048; bool havePkg=false, selfVerify=true;
             bool labelAsReference=false, debuggable=false, strip=true, verboseApk=false;
             bool compress=true;  // deflate entries; --no-compress = STORED
-            std::string signSchemes;  // "" = auto by minSdk
+            std::string signSchemes;  // "" = v1+v2+v3 default
             auto parseNum=[&](const char* opt, const char* text, uint64_t max, uint64_t& out)->bool {
                 if (!parseCliUInt(text, max, out)) {
                     std::cerr << "aster: build-apk: " << opt << " must be a decimal integer between 0 and "
