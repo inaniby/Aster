@@ -2964,6 +2964,7 @@ cat > "$WORK/slotaudit.py" <<'PYEOF'
 import re, sys
 s = open(sys.argv[1], encoding="utf-8", errors="replace").read()
 bad = 0
+abad = 0
 total = 0
 for m in re.finditer(r'fn (p7_leaf_\d+)\([^)]*\)[^{]*\{(.*?)\n\}', s, re.S):
     body = m.group(2)
@@ -2990,7 +2991,21 @@ for m in re.finditer(r'fn (p7_leaf_\d+)\([^)]*\)[^{]*\{(.*?)\n\}', s, re.S):
         if bad <= 5:
             print("slot mismatch", m.group(1), dm.group(2),
                   desc, "slots", slots)
-print("leaf glue audited", total, "slot mismatches", bad)
+    # Merge interaction (runtime-slim x static-proxy receiver):
+    # every a_str_<slot> the pack site assigns must be declared
+    # by the predeclare site, and vice versa. The pre-fix merge
+    # assigned a_str_2 with no declaration on static
+    # String-receiver leaves and the bootstrap did not compile.
+    declared = set(re.findall(r'let (a_str_\d+):', body))
+    assigned = set(re.findall(r'(a_str_\d+) = p7_jstring', body))
+    if declared != assigned:
+        abad += 1
+        if abad <= 5:
+            print("a_str mismatch", m.group(1), dm.group(2),
+                  desc, "declared", sorted(declared),
+                  "assigned", sorted(assigned))
+print("leaf glue audited", total, "slot mismatches", bad,
+      "a_str mismatches", abad)
 PYEOF
 ASTER_P7_DUMP_BOOTSTRAP="$WORK/bootstrap29.ast" \
     "$ASTER" build-t-apk --carrier activity \
@@ -3003,7 +3018,7 @@ ASTER_P7_DUMP_BOOTSTRAP="$WORK/bootstrap29.ast" \
 python3 "$WORK/slotaudit.py" "$WORK/bootstrap29.ast" \
     > "$WORK/slotaudit29.txt" || fail "section29 slot audit run"
 cat "$WORK/slotaudit29.txt"
-grep -q "slot mismatches 0$" "$WORK/slotaudit29.txt" \
+grep -q "slot mismatches 0 a_str mismatches 0$" "$WORK/slotaudit29.txt" \
     || fail "leaf glue jvalue slots do not match descriptors"
 pass "static proxy leaves pack receiver slot (descriptor audit)"
 if [ -n "${ASTER_OLD:-}" ] && [ "$OLD_NO_STATICPROXY" -eq 1 ]; then
@@ -3021,7 +3036,7 @@ if [ -n "${ASTER_OLD:-}" ] && [ "$OLD_NO_STATICPROXY" -eq 1 ]; then
         > "$WORK/slotaudit29-old.txt" \
         || fail "old section29 slot audit run"
     cat "$WORK/slotaudit29-old.txt"
-    if grep -q "slot mismatches 0$" "$WORK/slotaudit29-old.txt"; then
+    if grep -q "slot mismatches 0 " "$WORK/slotaudit29-old.txt"; then
         fail "old binary unexpectedly packs receiver slots"
     fi
     pass "old binary: static proxy slot shift (old-fail shape)"

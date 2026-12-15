@@ -21080,11 +21080,22 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
             std::vector<int> stringSlots;
             {
                 int slotIdx = 0;
-                if (glue.ownerIsProxy && glue.hasSelf) {
-                    std::vector<std::string> dp =
-                        descParams(glue.descriptor);
-                    if (!dp.empty() &&
-                        dp[0] == "Ljava/lang/String;")
+                // Mirror the pack site below exactly: a proxy
+                // leaf whose descriptor carries one extra
+                // (receiver) parameter packs that slot whether
+                // or not the glue has a self -- a static proxy
+                // leaf packs a null receiver (71504b4). Counting
+                // the receiver only for hasSelf leaves (the
+                // pre-merge runtime-slim shape) left a_str_<slot>
+                // undeclared / shifted for static String-receiver
+                // leaves and the bootstrap failed to compile
+                // (merge interaction, check-gc-sections section
+                // 29 audit now covers a_str_ declarations too).
+                std::vector<std::string> dp =
+                    descParams(glue.descriptor);
+                if (glue.ownerIsProxy &&
+                    dp.size() == glue.paramDescs.size() + 1) {
+                    if (dp[0] == "Ljava/lang/String;")
                         stringSlots.push_back(slotIdx);
                     slotIdx++;
                 }
