@@ -18100,10 +18100,43 @@ fn p7_seed_context_field(env: ptr, peer: ptr, cls: ptr) : void {
     if (p4_check(env) != 0 || fid == z) { return; }
     let get_obj: fn(ptr, ptr, ptr) : ptr = p4_fn(env, 760);
     let cur: ptr = get_obj(env, peer, fid);
-    if (p4_check(env) != 0 || cur != z) { return; }
-    let set_obj: fn(ptr, ptr, ptr, ptr) : void = p4_fn(env, 832);
-    set_obj(env, peer, fid, g_p4_activity);
-    let bad: i32 = p4_check(env);
+    if (p4_check(env) != 0) { return; }
+    if (cur == z) {
+        let set_obj: fn(ptr, ptr, ptr, ptr) : void =
+            p4_fn(env, 832);
+        set_obj(env, peer, fid, g_p4_activity);
+        if (p4_check(env) != 0) { return; }
+    }
+    // 可视化组件 family: `protected View view` is assigned by
+    // onInit() (view = onCreateView(context)), which the host
+    // model runs from the (Context) constructor chain. The
+    // no-arg peer creation above bypassed it, so every view
+    // leaf （文本框.内容 getView().setText, 宽度/高度
+    // view.getLayoutParams) threw NPE on a null view -- the
+    // bench 设文本10k number was the exception path, and the
+    // layout text never actually updated (perf-rest probe
+    // 2026-12-15, read-back empty, --debug-log NPE per call).
+    // Run onInit once here, after context seeding, when the
+    // view field exists and is still null; peers without the
+    // field/method probe-fail with a cleared exception and
+    // are untouched. The driver roots onInit in joint
+    // member-gc for kept view-family peers (the broad .so
+    // name pool does not root generated peer members).
+    let vfid: ptr = get_field(env, cls, "view",
+                              "Landroid/view/View;");
+    if (p4_check(env) != 0 || vfid == z) { return; }
+    let view: ptr = get_obj(env, peer, vfid);
+    if (p4_check(env) != 0 || view != z) { return; }
+    let get_method: fn(ptr, ptr, ptr, ptr) : ptr =
+        p4_fn(env, 264);
+    let on_init: ptr = get_method(env, cls, "onInit", "()V");
+    if (p4_check(env) != 0 || on_init == z) { return; }
+    let call_void: fn(ptr, ptr, ptr, ptr) : void =
+        p4_fn(env, 504);
+    call_void(env, peer, on_init, g_p7_args);
+    if (p4_check(env) != 0) {
+        p4_show_log("p7 seed: onInit threw, view left null");
+    }
 }
 fn p7_runnable_field(env: ptr, self: ptr, name: ptr) : i64 {
     let z: ptr = 0;
@@ -23420,6 +23453,73 @@ fn p4_check(env: ptr) : i32 {
     if (r != 0) { let c: fn(ptr) : void = p4_fn(env, 136); c(env); return 1; }
     return 0;
 }
+// ClassLoader.loadClass fallback for p4_find_class (see the
+// call site): dotted name, Activity -> Class -> ClassLoader
+// -> loadClass. JNI offsets (NDK jni.h): GetObjectClass 248,
+// GetMethodID 264, CallObjectMethod 288, NewStringUTF 1336,
+// DeleteLocalRef 184. Every step clears its exception via
+// p4_check and answers null; intermediate local refs are
+// deleted (pool worker threads are long-lived, so leaked
+// locals would accumulate in their local-ref tables).
+fn p4_find_class_via_loader(env: ptr, name: ptr, n: i32) : ptr {
+    let z: ptr = 0;
+    if (g_p4_activity == z || n <= 0 || n > 255) { return z; }
+    let dotted: u8[256] = 0;
+    let i: i32 = 0;
+    while (i < n) {
+        let c: i32 = load_u8(name + i);
+        if (c == 47) { c = 46; }
+        store_u8(ptr(&dotted[0]) + i, u8(c));
+        i = i + 1;
+    }
+    store_u8(ptr(&dotted[0]) + n, 0);
+    let get_class: fn(ptr, ptr) : ptr = p4_fn(env, 248);
+    let act_cls: ptr = get_class(env, g_p4_activity);
+    if (p4_check(env) != 0 || act_cls == z) { return z; }
+    let get_method: fn(ptr, ptr, ptr, ptr) : ptr =
+        p4_fn(env, 264);
+    let loader_mid: ptr = get_method(
+        env, act_cls, "getClassLoader",
+        "()Ljava/lang/ClassLoader;");
+    let del_local: fn(ptr, ptr) : void = p4_fn(env, 184);
+    if (p4_check(env) != 0 || loader_mid == z) {
+        del_local(env, act_cls);
+        return z;
+    }
+    let call_obj: fn(ptr, ptr, ptr, ptr) : ptr =
+        p4_fn(env, 288);
+    let args: i64[1] = 0;
+    let loader: ptr = call_obj(env, act_cls, loader_mid,
+                               ptr(&args[0]));
+    del_local(env, act_cls);
+    if (p4_check(env) != 0 || loader == z) { return z; }
+    let loader_cls: ptr = get_class(env, loader);
+    if (p4_check(env) != 0 || loader_cls == z) {
+        del_local(env, loader);
+        return z;
+    }
+    let load_mid: ptr = get_method(
+        env, loader_cls, "loadClass",
+        "(Ljava/lang/String;)Ljava/lang/Class;");
+    del_local(env, loader_cls);
+    if (p4_check(env) != 0 || load_mid == z) {
+        del_local(env, loader);
+        return z;
+    }
+    let new_str: fn(ptr, ptr) : ptr = p4_fn(env, 1336);
+    let dotted_str: ptr = new_str(env, ptr(&dotted[0]));
+    if (p4_check(env) != 0 || dotted_str == z) {
+        del_local(env, loader);
+        return z;
+    }
+    args[0] = i64(dotted_str);
+    let cls: ptr = call_obj(env, loader, load_mid,
+                            ptr(&args[0]));
+    del_local(env, dotted_str);
+    del_local(env, loader);
+    if (p4_check(env) != 0 || cls == z) { return z; }
+    return cls;
+}
 fn p4_find_class(env: ptr, name: ptr) : ptr {
     let z: ptr = 0;
     if (name == z) { return z; }
@@ -23451,7 +23551,21 @@ fn p4_find_class(env: ptr, name: ptr) : ptr {
     if (hit != 0 && cached_ref != z) { return cached_ref; }
     let f: fn(ptr, ptr) : ptr = p4_fn(env, 48);
     let r: ptr = f(env, name);
-    if (p4_check(env) != 0 || r == z) { return z; }
+    if (p4_check(env) != 0 || r == z) {
+        // Worker-thread class loading (perf-rest 2026-12-15):
+        // FindClass on a native thread attached through the VM
+        // uses the system class loader, which cannot see app
+        // peer classes -- 等待 线程.延时(...) ran its leaf on
+        // the await pool worker, the 安卓线程 holder peer
+        // lookup failed, the awaited task failed silently and
+        // the coroutine never resumed (bench 协程 line absent;
+        // a pure-native awaited call resumed fine). Retry
+        // through the carrier Activity's class loader, which
+        // is the app loader on every thread. The result rides
+        // the same global-ref cache as a FindClass hit.
+        r = p4_find_class_via_loader(env, name, n);
+        if (r == z) { return z; }
+    }
     let new_global: fn(ptr, ptr) : ptr = p4_fn(env, 168);
     let g: ptr = new_global(env, r);
     if (p4_check(env) != 0 || g == z) { return r; }
@@ -25064,6 +25178,58 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 }
                 for(const std::string& glue:keptGlue)
                     joint.methodRoots.insert(glueMethod[glue]);
+                // View-family peer init (perf-rest 2026-12-15):
+                // p7_seed_context_field runs onInit() by JNI name
+                // lookup after seeding context, so the view
+                // field is created (the no-arg p7_create bypassed
+                // the (Context) ctor chain that ran it in the
+                // host model; 文本框.内容 NPE'd on a null view).
+                // The broad .so name pool does not root generated
+                // peer members, so root onInit explicitly on the
+                // defining class when it is a rooted class or an
+                // ancestor of one (ViewComponent via 文本框).
+                // onCreateView overrides ride the kept onInit
+                // code fixup + hierarchy dispatch keep.
+                {
+                    std::map<std::string,std::string> superOf;
+                    for(const auto& cls:dexClasses)
+                        superOf[cls.binaryName]=cls.superName;
+                    // Creation surface only: a peer whose
+                    // p7_create the native link kept (the seed
+                    // runs there), plus its ancestors. Rooting
+                    // on mere DEX rootedness pulled the whole
+                    // view-init subtree into the Toast-only
+                    // template (+28 methods, +1 class).
+                    std::set<std::string> rootedOrAncestor;
+                    for(size_t i=0;i<peers.size();++i){
+                        if(!gcReport.keptNames.count(
+                               "p7_create_"+std::to_string(i)))
+                            continue;
+                        std::string cur=peers[i].binaryName;
+                        while(!cur.empty()&&
+                              rootedOrAncestor.insert(cur).second){
+                            auto it=superOf.find(cur);
+                            if(it==superOf.end())break;
+                            cur=it->second;
+                        }
+                    }
+                    for(const auto& cls:dexClasses){
+                        if(!rootedOrAncestor.count(cls.binaryName))
+                            continue;
+                        bool hasView=false,hasOnInit=false;
+                        for(const auto& f:cls.fields)
+                            if(f.name=="view"&&
+                               f.type=="Landroid/view/View;")
+                                hasView=true;
+                        for(const auto& m:cls.methods)
+                            if(m.name=="onInit"&&
+                               m.descriptor=="()V")
+                                hasOnInit=true;
+                        if(hasView&&hasOnInit)
+                            joint.methodRoots.insert(
+                                {cls.binaryName,"onInit","()V"});
+                    }
+                }
                 // Dex-prune result cache (phase 3): pruneDexJoint
                 // over 2436 classes ran every fixpoint iteration
                 // (~160 ms each on the template). The result is

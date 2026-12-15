@@ -121,6 +121,7 @@ OLD_NO_SEEDCLEAR=0
 OLD_NO_EXCRELEASE=0
 OLD_NO_TEXTLIST=0
 OLD_NO_SLIM6=0
+OLD_NO_PERFREST=0
 if [ -n "${ASTER_OLD:-}" ]; then
     if ! "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--no-gc-sections"; then
         OLD_NO_NATIVE_GC=1
@@ -186,6 +187,12 @@ if [ -n "${ASTER_OLD:-}" ]; then
     fi
     if ! grep -aq "resources.arsc pruned" "$ASTER_OLD"; then
         OLD_NO_SLIM6=1
+    fi
+    # Perf-rest (2026-12-15): view-family onInit seeding +
+    # worker-thread classloader fallback; the loadClass
+    # string in the bootstrap is the capability probe.
+    if ! grep -aq "loadClass" "$ASTER_OLD"; then
+        OLD_NO_PERFREST=1
     fi
 fi
 
@@ -2474,6 +2481,97 @@ if [ -n "${ASTER_OLD:-}" ] && [ "$OLD_NO_SLIM6" -eq 1 ]; then
         "$WORK/slim6probe-old-unzip/lib/arm64-v8a/libslim6probe.so" \
         || fail "old slim6probe .so unexpectedly lacks submit kinds"
     pass "old binary: arsc + shadow + all submit kinds (old-fail shape)"
+fi
+
+# --- 25. perf-rest: view init + worker class loading ---------
+# Bench rest items (2026-12-15): 设文本10k measured the
+# exception path -- 文本框.内容 threw NPE per call because
+# p7_create's no-arg peer construction bypassed the
+# (Context) ctor chain that ran onInit() (view =
+# onCreateView(context)), and joint member-gc had pruned
+# onInit/onCreateView from the shipped DEX (the broad .so
+# name pool does not root generated peer members). And the
+# 协程等待 line never appeared: 等待 线程.延时(...) runs
+# its leaf on the await pool worker, where FindClass uses
+# the system class loader and cannot see the 安卓线程
+# holder peer, so the awaited task failed silently (a
+# pure-native awaited call resumed fine on device).
+# Fixes: p7_seed_context_field runs onInit() after context
+# seeding when the view field is still null, the driver
+# roots onInit for kept view-family peers, and
+# p4_find_class retries through the carrier Activity's
+# class loader. Device is the real gate (read-back text +
+# coroutine resume); this section guards the shipped
+# surface: DEX keeps onInit/onCreateView, .so carries the
+# classloader fallback strings, old package has neither.
+cat > "$WORK/perfrestprobe.t" <<'PROBE_EOF'
+类 启动窗口 : 窗口
+	@组件配置({内容="探针", 宽度=-1, 高度=-2}, 父布局=根布局)
+	变量 结果框 : 文本框
+	方法 休眠十毫秒() : 整数
+		线程.延时(10)
+		返回 1
+	结束 方法
+	@异步方法
+	方法 协程流程() : 整数
+		变量 值 : 整数 = 等待 休眠十毫秒()
+		返回 值
+	结束 方法
+	事件 启动窗口:创建完毕()
+		结果框.内容 = [[新文本]]
+		变量 任务对象 : 任务<整数> = 协程流程()
+	结束 事件
+结束 类
+PROBE_EOF
+"$ASTER" build-t-apk --carrier activity --placeholder-externals \
+    --runtime-dir "$REPO/src/runtime" \
+    --package com.example.perfrestprobe --label perfrestprobe \
+    --so-name perfrestprobe $STDLIB79 \
+    "$WORK/perfrestprobe.t" -o "$WORK/perfrestprobe.apk" \
+    > "$WORK/perfrestprobe.out" 2>&1 \
+    || { cat "$WORK/perfrestprobe.out"; fail "perfrestprobe build"; }
+"$ASTER" verify-t-apk "$WORK/perfrestprobe.apk" >/dev/null 2>&1 \
+    || fail "perfrestprobe verify"
+mkdir -p "$WORK/perfrestprobe-unzip"
+unzip -o -q "$WORK/perfrestprobe.apk" \
+    -d "$WORK/perfrestprobe-unzip" || fail "perfrestprobe unzip"
+grep -aq "onInit" "$WORK/perfrestprobe-unzip/classes.dex" \
+    || fail "perfrestprobe DEX lacks onInit (view init pruned)"
+grep -aq "onCreateView" "$WORK/perfrestprobe-unzip/classes.dex" \
+    || fail "perfrestprobe DEX lacks onCreateView"
+grep -aq "loadClass" \
+    "$WORK/perfrestprobe-unzip/lib/arm64-v8a/libperfrestprobe.so" \
+    || fail "perfrestprobe .so lacks classloader fallback"
+grep -aq "getClassLoader" \
+    "$WORK/perfrestprobe-unzip/lib/arm64-v8a/libperfrestprobe.so" \
+    || fail "perfrestprobe .so lacks getClassLoader"
+pass "perf-rest: onInit/onCreateView kept, classloader fallback shipped, verify PASS"
+if [ -n "${ASTER_OLD:-}" ] && [ "$OLD_NO_PERFREST" -eq 1 ]; then
+    "$ASTER_OLD" build-t-apk --carrier activity \
+        --placeholder-externals --runtime-dir "$REPO/src/runtime" \
+        --package com.example.perfrestprobe --label perfrestprobe \
+        --so-name perfrestprobe $STDLIB79 \
+        "$WORK/perfrestprobe.t" \
+        -o "$WORK/perfrestprobe-old.apk" \
+        > "$WORK/perfrestprobe-old.out" 2>&1 \
+        || { cat "$WORK/perfrestprobe-old.out"; \
+             fail "old perfrestprobe build"; }
+    mkdir -p "$WORK/perfrestprobe-old-unzip"
+    unzip -o -q "$WORK/perfrestprobe-old.apk" \
+        -d "$WORK/perfrestprobe-old-unzip" \
+        || fail "old perfrestprobe unzip"
+    # onInit stays as a call-site string in the old DEX
+    # （窗口.onCreate calls it); the pruned definition shows
+    # as the missing onCreateView it alone referenced.
+    if grep -aq "onCreateView" \
+            "$WORK/perfrestprobe-old-unzip/classes.dex"; then
+        fail "old perfrestprobe DEX unexpectedly keeps onCreateView"
+    fi
+    if grep -aq "loadClass" \
+            "$WORK/perfrestprobe-old-unzip/lib/arm64-v8a/libperfrestprobe.so"; then
+        fail "old perfrestprobe .so unexpectedly has classloader fallback"
+    fi
+    pass "old binary: onInit pruned + no classloader fallback (old-fail shape)"
 fi
 
 echo "ALL PASS: check-gc-sections"
