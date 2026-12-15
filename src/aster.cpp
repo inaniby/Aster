@@ -20517,25 +20517,38 @@ fn p7_jstring(env: ptr, text: ptr) : ptr {
     let bad: i32 = p4_check(env);
     return r;
 }
+// DeleteLocalRef (index 23, offset 184; NDK jni.h, asserted by
+// check-p4-jni-offsets.py), null-safe on both arguments so glue
+// fail paths can call it unconditionally. Leaf glue owns the
+// jstrings it creates for String parameters and the String
+// result it copies out; without this each leaf call leaked those
+// local refs into the caller's frame (设文本 10k accumulated
+// ~20k refs in one native frame, bench 2026-12-15).
+fn p7_delete_local(env: ptr, ref: ptr) : void {
+    let z: ptr = 0;
+    if (env == z || ref == z) { return; }
+    let del: fn(ptr, ptr) : void = p4_fn(env, 184);
+    del(env, ref);
+}
 )AST";
     if (needStringDup) {
         out += R"AST(
+extern fn memcpy(dst: ptr, src: ptr, n: i64) : ptr;
 // jstring -> owned NUL-terminated copy (arena allocation, matching
-// the .t string model: no GC, no free).
+// the .t string model: no GC, no free). Length from
+// GetStringUTFLength (index 168, offset 1344) + memcpy, not a
+// byte-at-a-time scan/copy (runtime-slim 2026-12-15).
 fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
     let z: ptr = 0;
     if (str_obj == z) { return z; }
+    let get_len: fn(ptr, ptr) : i32 = p4_fn(env, 1344);
+    let nbytes: i64 = i64(get_len(env, str_obj));
+    if (p4_check(env) != 0 || nbytes < 0) { return z; }
     let get_chars: fn(ptr, ptr, ptr) : ptr = p4_fn(env, 1352);
     let chars: ptr = get_chars(env, str_obj, z);
     if (p4_check(env) != 0 || chars == z) { return z; }
-    let nbytes: i64 = 0;
-    while (load_u8(chars + i32(nbytes)) != 0) { nbytes = nbytes + 1; }
     let copy: ptr = td_alloc(nbytes + 1);
-    let i: i64 = 0;
-    while (i < nbytes) {
-        store_u8(copy + i32(i), load_u8(chars + i32(i)));
-        i = i + 1;
-    }
+    if (nbytes > 0) { let moved: ptr = memcpy(copy, chars, nbytes); }
     store_u8(copy + i32(nbytes), 0);
     let release: fn(ptr, ptr, ptr) : void = p4_fn(env, 1360);
     release(env, str_obj, chars);
@@ -21003,10 +21016,39 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                                : astRet == "f32" ? "f32(0.0)"
                                : astRet == "f64" ? "0.0"
                                                  : "0";
+            // String arguments cross as jstrings this glue creates
+            // and therefore owns: each is kept in a predeclared
+            // local (a_str_<slot>) and DeleteLocalRef'd on every
+            // exit -- fail paths included -- once the leaf call
+            // has consumed it. Before this they leaked into the
+            // caller's local-ref frame per call. Object arguments
+            // are existing refs and are never deleted here.
+            std::vector<int> stringSlots;
+            {
+                int slotIdx = 0;
+                if (glue.ownerIsProxy && glue.hasSelf) {
+                    std::vector<std::string> dp =
+                        descParams(glue.descriptor);
+                    if (!dp.empty() &&
+                        dp[0] == "Ljava/lang/String;")
+                        stringSlots.push_back(slotIdx);
+                    slotIdx++;
+                }
+                for (const auto& pd : glue.paramDescs) {
+                    if (pd == "Ljava/lang/String;")
+                        stringSlots.push_back(slotIdx);
+                    slotIdx++;
+                }
+            }
+            std::string deleteArgs;
+            for (int s : stringSlots)
+                deleteArgs += "p7_delete_local(env, a_str_" +
+                              std::to_string(s) + "); ";
             auto failRet = [&]() {
-                return astRet == "void"
-                           ? std::string("return;")
-                           : "return " + zero + ";";
+                return deleteArgs +
+                       (astRet == "void"
+                            ? std::string("return;")
+                            : "return " + zero + ";");
             };
             out += "let " + midSlot + ": ptr = 0;\n";
             out += "fn " + glue.glueFn + "(";
@@ -21034,8 +21076,11 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                     p4EscapeAstString(glue.owner + "." +
                                       glue.member) + "\"";
                 out += "    let env: ptr = p7_env_current();\n"
-                       "    let z: ptr = 0;\n"
-                       "    if (env == z) { p4_show_log(\"p7 leaf " +
+                       "    let z: ptr = 0;\n";
+                for (int s : stringSlots)
+                    out += "    let a_str_" + std::to_string(s) +
+                           ": ptr = z;\n";
+                out += "    if (env == z) { p4_show_log(\"p7 leaf " +
                        p4EscapeAstString(glue.owner + "." +
                                          glue.member) +
                        ": no JNIEnv\"); " + failRet() + " }\n"
@@ -21096,9 +21141,13 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                                      ", i64(self));\n"
                                : "    store_i64(" + at +
                                      ", p7_f64_bits(" + expr + "));\n";
-                if (desc == "Ljava/lang/String;")
-                    return "    *(" + at + ") = p7_jstring(env, " +
-                           expr + ");\n";
+                if (desc == "Ljava/lang/String;") {
+                    std::string local = "a_str_" +
+                                        std::to_string(slot - 1);
+                    return "    " + local + " = p7_jstring(env, " +
+                           expr + ");\n"
+                           "    *(" + at + ") = " + local + ";\n";
+                }
                 if (desc == "I" || desc == "B" || desc == "S" ||
                     desc == "C")
                     return "    store_i64(" + at + ", i64(" +
@@ -21227,7 +21276,7 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                        p4EscapeAstString(glue.owner + "." +
                                          glue.member) +
                        "\");\n"
-                       "    return;\n";
+                       "    " + deleteArgs + "return;\n";
             } else {
                 out += "    let got: " + std::string(ci.astType) +
                        " = call_leaf(env, " + target +
@@ -21235,21 +21284,40 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                        "    if (p7_leaf_exc(env, \"" +
                        p4EscapeAstString(glue.owner + "." +
                                          glue.member) +
-                       "\") != 0) { " + failRet() + " }\n";
+                       "\") != 0) { " +
+                       // A reference result is not transferred
+                       // on the exception path; release it with
+                       // the argument refs (null-safe).
+                       (std::string(ci.astType) == "ptr"
+                            ? "p7_delete_local(env, got); "
+                            : "") +
+                       failRet() + " }\n";
                 if (rd == "Z")
-                    out += "    if (got != 0) { return true; }\n"
-                           "    return false;\n";
+                    out += "    let result: bool = got != 0;\n"
+                           "    " + deleteArgs +
+                           "return result;\n";
                 else if (rd == "Ljava/lang/String;")
-                    out += "    return p7_string_dup(env, got);\n";
+                    // Copy out, then release the result local ref
+                    // (owned by this glue) and the argument refs.
+                    out += "    let result: ptr = "
+                           "p7_string_dup(env, got);\n"
+                           "    p7_delete_local(env, got);\n"
+                           "    " + deleteArgs +
+                           "return result;\n";
                 else if (std::string(ci.astType) == "ptr")
                     // Note the jobject before it enters native
                     // slots: a later Context-family pack or
                     // conversion may only probe noted values
-                    // (round-3 known-ref registry). Scalar
-                    // returns (i32/i64/f32/f64) are not refs.
-                    out += "    return p7_note_known_ref(got);\n";
+                    // (round-3 known-ref registry). The object
+                    // ref itself transfers to the native slot and
+                    // is not deleted. Scalar returns
+                    // (i32/i64/f32/f64) are not refs.
+                    out += "    let result: ptr = "
+                           "p7_note_known_ref(got);\n"
+                           "    " + deleteArgs +
+                           "return result;\n";
                 else
-                    out += "    return got;\n";
+                    out += "    " + deleteArgs + "return got;\n";
             }
             out += "}\n";
         }
@@ -21673,7 +21741,20 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
 // is user output, not diagnostics, and is never stripped.
 static bool p7LogArgClean(const Expr* e){
     if(!e)return true;
-    if(e->k==Expr::Call||e->k==Expr::FieldCall)return false;
+    if(e->k==Expr::FieldCall)return false;
+    if(e->k==Expr::Call){
+        // Pure address/data projections the log wrappers take
+        // as arguments (td_runtime_r7.ast): td_rt_at7 is pointer
+        // arithmetic, td_rt_text_data_or_empty and td_rt_td_data
+        // are null-checked field loads. None writes, allocates
+        // or calls out, so dropping the log call drops nothing
+        // the program needs. Every other nested call keeps the
+        // statement whole.
+        if(e->name!="td_rt_at7"&&
+           e->name!="td_rt_text_data_or_empty"&&
+           e->name!="td_rt_td_data")
+            return false;
+    }
     if(!p7LogArgClean(e->a.get())||!p7LogArgClean(e->b.get()))
         return false;
     for(const auto& arg:e->args)
@@ -21681,12 +21762,22 @@ static bool p7LogArgClean(const Expr* e){
     return true;
 }
 static size_t p7StripLogStmts(std::vector<Stmt>& body){
+    // Runtime-slim (2026-12-15): the td_rt6_log_int/int2 and
+    // td_rt_log_s/ss/si/i/is/perm_strn wrappers were missing,
+    // so their call sites kept the wrappers, td_log_buf_* and
+    // every wrapper format string in release packages. The
+    // strn/i64 buffer formatters were missing the same way.
     static const std::set<std::string> sinks={
         "td_log","p4_show_log","p4_log","td_log_buf_flush",
         "td_log_file_init_from_context","td_log_code_call_fail",
-        "td_log_code_call_exception","p7_threw_log"};
+        "td_log_code_call_exception","p7_threw_log",
+        "td_rt6_log_int","td_rt6_log_int2","td_rt_log_s",
+        "td_rt_log_ss","td_rt_log_si","td_rt_log_i",
+        "td_rt_log_is","td_rt_log_perm_strn"};
     static const std::set<std::string> formatters={
-        "td_log_buf_str","td_log_buf_int","td_log_buf_ptr"};
+        "td_log_buf_str","td_log_buf_int","td_log_buf_ptr",
+        "td_rt_log_buf_strn","td_rt_log_buf_i64",
+        "td_rt6_log_buf_i64"};
     size_t stripped=0;
     std::vector<Stmt> kept;
     kept.reserve(body.size());
@@ -23667,6 +23758,8 @@ static int runBuildTApk(int argc,char**argv){
     //   ExceptionClear  index 17   offset 136
     //   NewGlobalRef    index 21   offset 168
     //   DeleteGlobalRef index 22   offset 176
+    //   DeleteLocalRef  index 23   offset 184
+    //   IsSameObject    index 24   offset 192
     //   NewObjectA      index 30   offset 240
     //   GetObjectClass  index 31   offset 248
     //   IsInstanceOf    index 32   offset 256
@@ -23702,6 +23795,7 @@ static int runBuildTApk(int argc,char**argv){
     //   SetIntField     index 109  offset 872
     //   SetLongField    index 110  offset 880
     //   NewStringUTF    index 167  offset 1336
+    //   GetStringUTFLength index 168 offset 1344
     //   GetStringUTFChars index 169 offset 1352
     //   ReleaseStringUTFChars index 170 offset 1360
     //   RegisterNatives index 215  offset 1720
