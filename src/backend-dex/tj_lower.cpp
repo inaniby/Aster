@@ -244,16 +244,15 @@ std::string resolveJavaBinary(const std::string& name,
         std::string pkgBinary = pkg;
         for (auto& c : pkgBinary) if (c == '.') c = '/';
         std::string outer = lookupDotted(pkg);
-        for (const auto& cls : table.classes()) {
-            const std::string& bn = cls.binaryName;
-            if (!outer.empty() &&
-                bn.rfind(outer + "$" + name, 0) == 0 &&
-                bn.size() == outer.size() + 1 + name.size())
-                candidates.insert(bn);
-            if (bn.rfind(pkgBinary + "/" + name, 0) == 0 &&
-                bn.size() == pkgBinary.size() + 1 + name.size())
-                candidates.insert(bn);
-        }
+        // Phase 2: the only names that can match are the two exact
+        // candidates below (the old scan required exact size
+        // equality), so probe them directly instead of scanning
+        // every class in the table per unresolved simple name --
+        // that scan was most of degrade pass 2 on the template.
+        if (!outer.empty() && table.findClass(outer + "$" + name))
+            candidates.insert(outer + "$" + name);
+        if (table.findClass(pkgBinary + "/" + name))
+            candidates.insert(pkgBinary + "/" + name);
     }
     if (candidates.size() == 1) return *candidates.begin();
     if (candidates.size() > 1) {

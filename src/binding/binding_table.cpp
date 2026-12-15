@@ -258,8 +258,11 @@ std::string BindingTable::replaceClass(ClassFile cls) {
     return replacedOrigin;
 }
 
-void BindingTable::addArchive(Archive archive) {
-    for (const ClassFile& cls : archive.classes) addClass(cls);
+void BindingTable::addArchive(Archive&& archive) {
+    classes_.reserve(classes_.size() + archive.classes.size());
+    for (ClassFile& cls : archive.classes) addClass(std::move(cls));
+    archive.classes.clear();
+    archive.classes.shrink_to_fit();
     archives_.push_back(std::move(archive));
 }
 

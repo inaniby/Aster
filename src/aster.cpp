@@ -661,7 +661,778 @@ namespace {
 // + linker.cpp.
 // P1 sema: Sema -> src/sema/sema.h
 
-std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functions,std::vector<Global>& globals,bool sharedObject=false,bool chainTail=true,bool boundsCheck=false,bool debugLine=false,bool compactFrames=false){
+// Binary serialisation for cache payloads. The reader is bounds
+// checked throughout: any truncation or implausible count fails
+// the load and the unit recomputes (never a partial result).
+} // namespace
+struct CacheWriter {
+    std::string buf;
+    // LEB128 varints (phase 2): the fixed-width form made the
+    // bootstrap AST payload 92 MB (every Expr node carried
+    // ~120 bytes of mostly-zero fields), and deserialising it
+    // cost more than re-parsing. Small values -- kinds, counts,
+    // line numbers, type tags -- now cost one byte.
+    void u64(uint64_t v) {
+        while (v >= 0x80) {
+            buf.push_back(char((v & 0x7f) | 0x80));
+            v >>= 7;
+        }
+        buf.push_back(char(v));
+    }
+    void u32(uint32_t v) { u64(v); }
+    void i64(int64_t v) {
+        u64((static_cast<uint64_t>(v) << 1) ^
+            static_cast<uint64_t>(v >> 63));
+    }
+    void boolean(bool v) { buf.push_back(v ? 1 : 0); }
+    void str(const std::string& s) {
+        u32(static_cast<uint32_t>(s.size()));
+        buf += s;
+    }
+    void bytes(const std::vector<uint8_t>& b) {
+        u32(static_cast<uint32_t>(b.size()));
+        buf.append(reinterpret_cast<const char*>(b.data()), b.size());
+    }
+};
+struct CacheReader {
+    const uint8_t* p = nullptr;
+    size_t n = 0;
+    size_t at = 0;
+    bool ok = true;
+    explicit CacheReader(const std::string& s)
+        : p(reinterpret_cast<const uint8_t*>(s.data())),
+          n(s.size()) {}
+    uint64_t u64() {
+        uint64_t v = 0;
+        int shift = 0;
+        while (true) {
+            if (at >= n || shift >= 64) { ok = false; return 0; }
+            uint8_t byte = p[at++];
+            if (shift == 63 && byte > 1) { ok = false; return 0; }
+            v |= uint64_t(byte & 0x7f) << shift;
+            if (!(byte & 0x80)) return v;
+            shift += 7;
+        }
+    }
+    uint32_t u32() {
+        uint64_t v = u64();
+        if (v > 0xffffffffull) { ok = false; return 0; }
+        return static_cast<uint32_t>(v);
+    }
+    int64_t i64() {
+        uint64_t v = u64();
+        return static_cast<int64_t>((v >> 1) ^
+                                    (~(v & 1) + 1));
+    }
+    bool boolean() {
+        if (at + 1 > n) { ok = false; return false; }
+        return p[at++] != 0;
+    }
+    std::string str() {
+        uint32_t len = u32();
+        if (!ok || at + len > n) { ok = false; return {}; }
+        std::string s(reinterpret_cast<const char*>(p + at), len);
+        at += len;
+        return s;
+    }
+    std::vector<uint8_t> bytes() {
+        uint32_t len = u32();
+        if (!ok || at + len > n) { ok = false; return {}; }
+        std::vector<uint8_t> b(p + at, p + at + len);
+        at += len;
+        return b;
+    }
+    // Element count with a sanity bound (each element costs at
+    // least one byte in any of our encodings).
+    uint32_t count() {
+        uint32_t c = u32();
+        if (c > n - at + 1) ok = false;
+        return c;
+    }
+    bool done() const { return ok && at == n; }
+};
+
+
+// Raw code blobs: instruction vectors are stored as one memcpy
+// block, not per-element varints (1M+ instructions in the
+// program-codegen payload, DEX code in d8/derive payloads).
+template <typename T>
+static void cacheSerBlob(CacheWriter& w, const std::vector<T>& v) {
+    w.u32(static_cast<uint32_t>(v.size()));
+    w.buf.append(reinterpret_cast<const char*>(v.data()),
+                 v.size() * sizeof(T));
+}
+template <typename T>
+static void cacheDeserBlob(CacheReader& r, std::vector<T>& v) {
+    uint32_t c = r.count();
+    v.clear();
+    if (!r.ok) return;
+    if (r.at + static_cast<size_t>(c) * sizeof(T) > r.n) {
+        r.ok = false;
+        return;
+    }
+    v.resize(c);
+    if (c)
+        std::memcpy(v.data(), r.p + r.at, c * sizeof(T));
+    r.at += static_cast<size_t>(c) * sizeof(T);
+}
+
+// Forward declarations for every cacheSer/cacheDeser overload
+// defined later in this file: the generic vector/map templates
+// below resolve their element overload by ordinary lookup at
+// template definition time (the element types live in aster::
+// sub-namespaces, so ADL does not reach these), hence every
+// overload must be declared before the templates.
+struct P7MemberResult;
+struct P7Leaf;
+struct P7DegradeFragment;
+struct P7PeerMethod;
+struct P7PeerField;
+struct P7LeafGlue;
+struct P7Peer;
+static void cacheSer(CacheWriter& w, const aster::dex::DexValue& v);
+static void cacheDeser(CacheReader& r, aster::dex::DexValue& v);
+static void cacheSer(CacheWriter& w, const aster::dex::DexAnnotation& v);
+static void cacheDeser(CacheReader& r, aster::dex::DexAnnotation& v);
+static void cacheSer(CacheWriter& w, const aster::dex::DexField& v);
+static void cacheDeser(CacheReader& r, aster::dex::DexField& v);
+static void cacheSer(CacheWriter& w, const aster::dex::DexRefFixup& v);
+static void cacheDeser(CacheReader& r, aster::dex::DexRefFixup& v);
+static void cacheSer(CacheWriter& w, const aster::dex::DexTry& v);
+static void cacheDeser(CacheReader& r, aster::dex::DexTry& v);
+static void cacheSer(CacheWriter& w, const aster::dex::DexMethod& v);
+static void cacheDeser(CacheReader& r, aster::dex::DexMethod& v);
+static void cacheSer(CacheWriter& w, const aster::dex::DexClass& v);
+static void cacheDeser(CacheReader& r, aster::dex::DexClass& v);
+static void cacheSer(CacheWriter& w, const aster::dex::TjPeerMember& v);
+static void cacheDeser(CacheReader& r, aster::dex::TjPeerMember& v);
+static void cacheSer(CacheWriter& w, const aster::dex::TjClassModel& v);
+static void cacheDeser(CacheReader& r, aster::dex::TjClassModel& v);
+static void cacheSer(CacheWriter& w, const aster::dex::TjAccessor& v);
+static void cacheDeser(CacheReader& r, aster::dex::TjAccessor& v);
+static void cacheSer(CacheWriter& w, const aster::dex::TjResult& v);
+static void cacheDeser(CacheReader& r, aster::dex::TjResult& v);
+static void cacheSer(CacheWriter& w, const aster::binding::Constant& v);
+static void cacheDeser(CacheReader& r, aster::binding::Constant& v);
+static void cacheSer(CacheWriter& w, const aster::binding::CodeException& v);
+static void cacheDeser(CacheReader& r, aster::binding::CodeException& v);
+static void cacheSer(CacheWriter& w, const aster::binding::MethodCode& v);
+static void cacheDeser(CacheReader& r, aster::binding::MethodCode& v);
+static void cacheSer(CacheWriter& w, const aster::binding::ClassField& v);
+static void cacheDeser(CacheReader& r, aster::binding::ClassField& v);
+static void cacheSer(CacheWriter& w, const aster::binding::ClassMethod& v);
+static void cacheDeser(CacheReader& r, aster::binding::ClassMethod& v);
+static void cacheSer(CacheWriter& w, const aster::binding::InnerClass& v);
+static void cacheDeser(CacheReader& r, aster::binding::InnerClass& v);
+static void cacheSer(CacheWriter& w, const aster::binding::ClassFile& v);
+static void cacheDeser(CacheReader& r, aster::binding::ClassFile& v);
+static void cacheSer(CacheWriter& w, const aster::binding::REntry& v);
+static void cacheDeser(CacheReader& r, aster::binding::REntry& v);
+static void cacheSer(CacheWriter& w, const aster::binding::Archive& v);
+static void cacheDeser(CacheReader& r, aster::binding::Archive& v);
+static void cacheSer(CacheWriter& w, const aster::dex::JavaCompileResult& v);
+static void cacheDeser(CacheReader& r, aster::dex::JavaCompileResult& v);
+static void cacheSer(CacheWriter& w, const aster::binding::D8Result& v);
+static void cacheDeser(CacheReader& r, aster::binding::D8Result& v);
+static void cacheSer(CacheWriter& w, const aster::GcReport& v);
+static void cacheDeser(CacheReader& r, aster::GcReport& v);
+static void cacheSer(CacheWriter& w, const aster::dex::PeerFieldSpec& v);
+static void cacheDeser(CacheReader& r, aster::dex::PeerFieldSpec& v);
+static void cacheSer(CacheWriter& w, const aster::dex::PeerNativeMethodSpec& v);
+static void cacheDeser(CacheReader& r, aster::dex::PeerNativeMethodSpec& v);
+static void cacheSer(CacheWriter& w, const aster::dex::PeerSpec& v);
+static void cacheDeser(CacheReader& r, aster::dex::PeerSpec& v);
+static void cacheSer(CacheWriter& w, const P7MemberResult& v);
+static void cacheDeser(CacheReader& r, P7MemberResult& v);
+static void cacheSer(CacheWriter& w, const P7Leaf& v);
+static void cacheDeser(CacheReader& r, P7Leaf& v);
+static void cacheSer(CacheWriter& w, const P7DegradeFragment& v);
+static void cacheDeser(CacheReader& r, P7DegradeFragment& v);
+static void cacheSer(CacheWriter& w, const P7PeerMethod& v);
+static void cacheDeser(CacheReader& r, P7PeerMethod& v);
+static void cacheSer(CacheWriter& w, const P7PeerField& v);
+static void cacheDeser(CacheReader& r, P7PeerField& v);
+static void cacheSer(CacheWriter& w, const P7LeafGlue& v);
+static void cacheDeser(CacheReader& r, P7LeafGlue& v);
+static void cacheSer(CacheWriter& w, const P7Peer& v);
+static void cacheDeser(CacheReader& r, P7Peer& v);
+static void cacheSer(CacheWriter& w, Ty v);
+static void cacheDeser(CacheReader& r, Ty& v);
+static void cacheSer(CacheWriter& w, const FuncSig& v);
+static void cacheDeser(CacheReader& r, FuncSig& v);
+static void cacheSer(CacheWriter& w, const Expr& v);
+static void cacheSer(CacheWriter& w, const Stmt& v);
+static void cacheDeser(CacheReader& r, Stmt& v);
+static void cacheSer(CacheWriter& w, const DataReloc& v);
+static void cacheDeser(CacheReader& r, DataReloc& v);
+static void cacheSer(CacheWriter& w, const Global& v);
+static void cacheDeser(CacheReader& r, Global& v);
+static void cacheSer(CacheWriter& w, const Function& v);
+static void cacheDeser(CacheReader& r, Function& v);
+static void cacheSer(CacheWriter& w, const StructField& v);
+static void cacheSer(CacheWriter& w, const StructDef& v);
+static void cacheSer(CacheWriter& w, const EnumDef& v);
+static void cacheSer(CacheWriter& w, const TypeAlias& v);
+static void cacheSer(CacheWriter& w, const CompiledFunction& v);
+static void cacheDeser(CacheReader& r, CompiledFunction& v);
+static void cacheSer(CacheWriter& w, const std::string& v) { w.str(v); }
+static void cacheDeser(CacheReader& r, std::string& v) { v = r.str(); }
+static void cacheSer(CacheWriter& w, int v) { w.i64(v); }
+static void cacheDeser(CacheReader& r, int& v) {
+    v = static_cast<int>(r.i64());
+}
+static void cacheSer(CacheWriter& w, uint32_t v) { w.u32(v); }
+static void cacheDeser(CacheReader& r, uint32_t& v) { v = r.u32(); }
+template <typename T>
+static void cacheSer(CacheWriter& w, const std::vector<T>& v) {
+    w.u32(static_cast<uint32_t>(v.size()));
+    for (const T& e : v) cacheSer(w, e);
+}
+template <typename T>
+static void cacheDeser(CacheReader& r, std::vector<T>& v) {
+    uint32_t c = r.count();
+    v.clear();
+    if (!r.ok) return;
+    v.reserve(c);
+    for (uint32_t i = 0; i < c && r.ok; i++) {
+        T e{};
+        cacheDeser(r, e);
+        v.push_back(std::move(e));
+    }
+}
+template <typename T>
+static void cacheSer(CacheWriter& w,
+                     const std::map<std::string, T>& m) {
+    w.u32(static_cast<uint32_t>(m.size()));
+    for (const auto& kv : m) {
+        w.str(kv.first);
+        cacheSer(w, kv.second);
+    }
+}
+template <typename T>
+static void cacheDeser(CacheReader& r, std::map<std::string, T>& m) {
+    uint32_t c = r.count();
+    m.clear();
+    for (uint32_t i = 0; i < c && r.ok; i++) {
+        std::string key = r.str();
+        T v{};
+        cacheDeser(r, v);
+        m[std::move(key)] = std::move(v);
+    }
+}
+static void cacheSer(CacheWriter& w,
+                     const std::pair<std::string, std::string>& p) {
+    w.str(p.first);
+    w.str(p.second);
+}
+static void cacheDeser(CacheReader& r,
+                       std::pair<std::string, std::string>& p) {
+    p.first = r.str();
+    p.second = r.str();
+}
+static void cacheSer(CacheWriter& w,
+                     const std::pair<uint16_t, uint16_t>& p) {
+    w.u32(p.first);
+    w.u32(p.second);
+}
+static void cacheDeser(CacheReader& r,
+                       std::pair<uint16_t, uint16_t>& p) {
+    p.first = static_cast<uint16_t>(r.u32());
+    p.second = static_cast<uint16_t>(r.u32());
+}
+static void cacheSer(CacheWriter& w,
+                     const std::pair<uint32_t, uint32_t>& p) {
+    w.u32(p.first);
+    w.u32(p.second);
+}
+static void cacheDeser(CacheReader& r,
+                       std::pair<uint32_t, uint32_t>& p) {
+    p.first = r.u32();
+    p.second = r.u32();
+}
+static void cacheSer(CacheWriter& w,
+                     const std::pair<std::string, uint32_t>& p) {
+    w.str(p.first);
+    w.u32(p.second);
+}
+static void cacheDeser(CacheReader& r,
+                       std::pair<std::string, uint32_t>& p) {
+    p.first = r.str();
+    p.second = r.u32();
+}
+template <typename T>
+static void cacheSer(CacheWriter& w, const std::optional<T>& v) {
+    w.boolean(v.has_value());
+    if (v) cacheSer(w, *v);
+}
+template <typename T>
+static void cacheDeser(CacheReader& r, std::optional<T>& v) {
+    if (r.boolean()) {
+        T e{};
+        cacheDeser(r, e);
+        v = std::move(e);
+    } else {
+        v.reset();
+    }
+}
+
+// Phase-2 cache serialisation for the native AST (bootstrap TU
+// parse cache, per-function codegen cache keys, derive-peers
+// mutation delta). Every field is written: a missed field would
+// make a cache hit silently differ from a recompute, so these
+// mirror ast.h field by field.
+static void cacheSer(CacheWriter& w, const std::vector<bool>& v) {
+    w.u32(static_cast<uint32_t>(v.size()));
+    for (bool b : v) w.boolean(b);
+}
+static void cacheDeser(CacheReader& r, std::vector<bool>& v) {
+    uint32_t c = r.count();
+    v.clear();
+    for (uint32_t i = 0; i < c && r.ok; i++) v.push_back(r.boolean());
+}
+// Compact Ty: one flags byte (kind in low 5 bits, isString,
+// hasSid, hasElem) plus only the fields that differ from the
+// defaults. Most AST nodes carry default Ty/FuncSig values;
+// writing them in full was most of the bootstrap payload.
+static void cacheSer(CacheWriter& w, Ty t) {
+    bool hasSid = t.sid != -1;
+    bool hasElem = t.ew != -1 || t.ekind != Ty::I32 || t.esid != -1;
+    uint32_t flags = static_cast<uint32_t>(t.k) |
+                     (t.isString ? 0x20u : 0) |
+                     (hasSid ? 0x40u : 0) | (hasElem ? 0x80u : 0);
+    w.u32(flags);
+    if (hasSid) w.i64(t.sid);
+    if (hasElem) {
+        w.i64(t.ew);
+        w.u32(static_cast<uint32_t>(t.ekind));
+        w.i64(t.esid);
+    }
+}
+static void cacheDeser(CacheReader& r, Ty& t) {
+    uint32_t flags = r.u32();
+    t = Ty(static_cast<Ty::Kind>(flags & 0x1f));
+    t.isString = (flags & 0x20) != 0;
+    if (flags & 0x40) t.sid = static_cast<int>(r.i64());
+    if (flags & 0x80) {
+        t.ew = static_cast<int>(r.i64());
+        t.ekind = static_cast<Ty::Kind>(r.u32());
+        t.esid = static_cast<int>(r.i64());
+    }
+}
+static bool tyIsDefault(Ty t) {
+    return t.k == Ty::I32 && t.sid == -1 && !t.isString &&
+           t.ew == -1 && t.ekind == Ty::I32 && t.esid == -1;
+}
+static void cacheSer(CacheWriter& w, const FuncSig& s) {
+    bool empty = s.params.empty() && tyIsDefault(s.ret);
+    w.boolean(!empty);
+    if (!empty) {
+        cacheSer(w, s.params);
+        cacheSer(w, s.ret);
+    }
+}
+static void cacheDeser(CacheReader& r, FuncSig& s) {
+    if (r.boolean()) {
+        cacheDeser(r, s.params);
+        cacheDeser(r, s.ret);
+    } else {
+        s.params.clear();
+        s.ret = Ty::I32;
+    }
+}
+static void cacheSer(CacheWriter& w, const Expr& e);
+static void cacheDeser(CacheReader& r, E& e);
+static void cacheSer(CacheWriter& w, const E& e) {
+    w.boolean(e != nullptr);
+    if (e) cacheSer(w, *e);
+}
+static void cacheDeser(CacheReader& r, E& e) {
+    if (r.boolean()) {
+        e.reset(new Expr(Expr::Num));
+        Expr& ref = *e;
+        ref.k = static_cast<Expr::Kind>(r.u32());
+        ref.n = r.u64();
+        ref.name = r.str();
+        ref.sourceName = r.str();
+        cacheDeser(r, ref.ty);
+        cacheDeser(r, ref.idims);
+        cacheDeser(r, ref.type);
+        cacheDeser(r, ref.callSig);
+        uint32_t eflags = r.u32();
+        ref.hasCallSig = (eflags & 1) != 0;
+        ref.boolLit = (eflags & 2) != 0;
+        ref.isStringValue = (eflags & 4) != 0;
+        ref.enumConst = (eflags & 8) != 0;
+        ref.isFloat = (eflags & 16) != 0;
+        ref.suffix = static_cast<Expr::LitSuffix>(eflags >> 5);
+        uint64_t bits = r.u64();
+        std::memcpy(&ref.fv, &bits, sizeof(bits));
+        ref.line = static_cast<unsigned>(r.u64());
+        ref.col = static_cast<unsigned>(r.u64());
+        cacheDeser(r, ref.a);
+        cacheDeser(r, ref.b);
+        uint32_t c = r.count();
+        ref.args.clear();
+        for (uint32_t i = 0; i < c && r.ok; i++) {
+            E arg;
+            cacheDeser(r, arg);
+            ref.args.push_back(std::move(arg));
+        }
+    } else {
+        e.reset();
+    }
+}
+static void cacheSer(CacheWriter& w, const Expr& e) {
+    w.u32(static_cast<uint32_t>(e.k));
+    w.u64(e.n);
+    w.str(e.name);
+    w.str(e.sourceName);
+    cacheSer(w, e.ty);
+    cacheSer(w, e.idims);
+    cacheSer(w, e.type);
+    cacheSer(w, e.callSig);
+    w.u32((e.hasCallSig ? 1u : 0) | (e.boolLit ? 2u : 0) |
+          (e.isStringValue ? 4u : 0) | (e.enumConst ? 8u : 0) |
+          (e.isFloat ? 16u : 0) |
+          (static_cast<uint32_t>(e.suffix) << 5));
+    uint64_t bits = 0;
+    std::memcpy(&bits, &e.fv, sizeof(bits));
+    w.u64(bits);
+    w.u64(e.line);
+    w.u64(e.col);
+    cacheSer(w, e.a);
+    cacheSer(w, e.b);
+    w.u32(static_cast<uint32_t>(e.args.size()));
+    for (const E& arg : e.args) cacheSer(w, arg);
+}
+static void cacheSer(CacheWriter& w, const Stmt& s);
+static void cacheDeser(CacheReader& r, Stmt& s);
+static void cacheSer(CacheWriter& w, const std::vector<Stmt>& v) {
+    w.u32(static_cast<uint32_t>(v.size()));
+    for (const Stmt& s : v) cacheSer(w, s);
+}
+static void cacheDeser(CacheReader& r, std::vector<Stmt>& v) {
+    uint32_t c = r.count();
+    v.clear();
+    for (uint32_t i = 0; i < c && r.ok; i++) {
+        Stmt s(Stmt::Nop);
+        cacheDeser(r, s);
+        v.push_back(std::move(s));
+    }
+}
+static void cacheSer(CacheWriter& w, const Stmt& s) {
+    w.u32(static_cast<uint32_t>(s.k));
+    w.str(s.name);
+    w.u64(s.line);
+    w.u64(s.col);
+    cacheSer(w, s.expr);
+    cacheSer(w, s.idx);
+    cacheSer(w, s.ty);
+    w.u32((s.isPtr ? 1u : 0) | (s.isBool ? 2u : 0) |
+          (s.isFunc ? 4u : 0) | (s.returnIsFunc ? 8u : 0) |
+          (s.isArray ? 16u : 0) | (s.isConst ? 32u : 0) |
+          (s.isArrayInit ? 64u : 0) | (s.hasDefault ? 128u : 0));
+    cacheSer(w, s.funcSig);
+    cacheSer(w, s.returnFuncSig);
+    w.u32(s.count);
+    cacheSer(w, s.dims);
+    w.u64(s.subs);
+    cacheSer(w, s.thenBody);
+    cacheSer(w, s.elseBody);
+    cacheSer(w, s.forInit);
+    cacheSer(w, s.forStep);
+    w.u32(static_cast<uint32_t>(s.caseExprs.size()));
+    for (const E& e : s.caseExprs) cacheSer(w, e);
+    w.u32(static_cast<uint32_t>(s.caseBodies.size()));
+    for (const auto& body : s.caseBodies) cacheSer(w, body);
+    w.str(s.label);
+}
+static void cacheDeser(CacheReader& r, Stmt& s) {
+    s.k = static_cast<Stmt::Kind>(r.u32());
+    s.name = r.str();
+    s.line = static_cast<unsigned>(r.u64());
+    s.col = static_cast<unsigned>(r.u64());
+    cacheDeser(r, s.expr);
+    cacheDeser(r, s.idx);
+    cacheDeser(r, s.ty);
+    uint32_t sflags = r.u32();
+    s.isPtr = (sflags & 1) != 0;
+    s.isBool = (sflags & 2) != 0;
+    s.isFunc = (sflags & 4) != 0;
+    s.returnIsFunc = (sflags & 8) != 0;
+    s.isArray = (sflags & 16) != 0;
+    s.isConst = (sflags & 32) != 0;
+    s.isArrayInit = (sflags & 64) != 0;
+    s.hasDefault = (sflags & 128) != 0;
+    cacheDeser(r, s.funcSig);
+    cacheDeser(r, s.returnFuncSig);
+    s.count = r.u32();
+    cacheDeser(r, s.dims);
+    s.subs = static_cast<unsigned>(r.u64());
+    cacheDeser(r, s.thenBody);
+    cacheDeser(r, s.elseBody);
+    cacheDeser(r, s.forInit);
+    cacheDeser(r, s.forStep);
+    uint32_t c = r.count();
+    s.caseExprs.clear();
+    for (uint32_t i = 0; i < c && r.ok; i++) {
+        E e;
+        cacheDeser(r, e);
+        s.caseExprs.push_back(std::move(e));
+    }
+    c = r.count();
+    s.caseBodies.clear();
+    for (uint32_t i = 0; i < c && r.ok; i++) {
+        std::vector<Stmt> body;
+        cacheDeser(r, body);
+        s.caseBodies.push_back(std::move(body));
+    }
+    s.label = r.str();
+}
+static void cacheSer(CacheWriter& w, const DataReloc& d) {
+    w.u64(d.offset);
+    w.str(d.symbol);
+    w.i64(d.addend);
+}
+static void cacheDeser(CacheReader& r, DataReloc& d) {
+    d.offset = r.u64();
+    d.symbol = r.str();
+    d.addend = r.i64();
+}
+static void cacheSer(CacheWriter& w, const Global& g) {
+    w.str(g.name);
+    w.str(g.sourceName);
+    w.boolean(g.external);
+    w.i64(g.init);
+    w.u64(g.wideInit);
+    cacheSer(w, g.ty);
+    w.boolean(g.isArray);
+    w.u32(g.count);
+    w.u64(g.align);
+    w.boolean(g.runtimeInit);
+    cacheSer(w, g.initExpr);
+    w.boolean(g.isString);
+    w.boolean(g.isBool);
+    cacheSer(w, g.funcSig);
+    w.boolean(g.isFunc);
+    cacheSer(w, g.returnFuncSig);
+    w.boolean(g.returnIsFunc);
+    cacheSer(w, g.runtimeInitStatements);
+    w.boolean(g.tls);
+    w.boolean(g.isConst);
+    w.boolean(g.readOnlyData);
+    w.bytes(g.rawData);
+    cacheSer(w, g.dataRelocs);
+    cacheSer(w, g.dims);
+    w.boolean(g.fromEmbed);
+    w.boolean(g.fromInclude);
+}
+static void cacheDeser(CacheReader& r, Global& g) {
+    g.name = r.str();
+    g.sourceName = r.str();
+    g.external = r.boolean();
+    g.init = static_cast<int32_t>(r.i64());
+    g.wideInit = r.u64();
+    cacheDeser(r, g.ty);
+    g.isArray = r.boolean();
+    g.count = r.u32();
+    g.align = r.u64();
+    g.runtimeInit = r.boolean();
+    cacheDeser(r, g.initExpr);
+    g.isString = r.boolean();
+    g.isBool = r.boolean();
+    cacheDeser(r, g.funcSig);
+    g.isFunc = r.boolean();
+    cacheDeser(r, g.returnFuncSig);
+    g.returnIsFunc = r.boolean();
+    cacheDeser(r, g.runtimeInitStatements);
+    g.tls = r.boolean();
+    g.isConst = r.boolean();
+    g.readOnlyData = r.boolean();
+    g.rawData = r.bytes();
+    cacheDeser(r, g.dataRelocs);
+    cacheDeser(r, g.dims);
+    g.fromEmbed = r.boolean();
+    g.fromInclude = r.boolean();
+}
+static void cacheSer(CacheWriter& w, const Function& f) {
+    w.str(f.name);
+    w.str(f.sourceName);
+    cacheSer(w, f.params);
+    cacheSer(w, f.statics);
+    cacheSer(w, f.paramPtr);
+    cacheSer(w, f.paramBool);
+    cacheSer(w, f.paramTypes);
+    cacheSer(w, f.paramDims);
+    cacheSer(w, f.paramFuncSig);
+    cacheSer(w, f.paramIsFunc);
+    cacheSer(w, f.paramReturnFuncSig);
+    cacheSer(w, f.paramReturnIsFunc);
+    cacheSer(w, f.retType);
+    cacheSer(w, f.body);
+    w.boolean(f.external);
+    w.boolean(f.returnPtr);
+    w.boolean(f.returnBool);
+    cacheSer(w, f.returnFuncSig);
+    w.boolean(f.returnIsFunc);
+    cacheSer(w, f.returnReturnFuncSig);
+    w.boolean(f.returnReturnIsFunc);
+    w.u64(f.line);
+    w.u64(f.col);
+    w.str(f.sourceFile);
+    w.boolean(f.fromInclude);
+}
+static void cacheDeser(CacheReader& r, Function& f) {
+    f.name = r.str();
+    f.sourceName = r.str();
+    cacheDeser(r, f.params);
+    cacheDeser(r, f.statics);
+    cacheDeser(r, f.paramPtr);
+    cacheDeser(r, f.paramBool);
+    cacheDeser(r, f.paramTypes);
+    cacheDeser(r, f.paramDims);
+    cacheDeser(r, f.paramFuncSig);
+    cacheDeser(r, f.paramIsFunc);
+    cacheDeser(r, f.paramReturnFuncSig);
+    cacheDeser(r, f.paramReturnIsFunc);
+    cacheDeser(r, f.retType);
+    cacheDeser(r, f.body);
+    f.external = r.boolean();
+    f.returnPtr = r.boolean();
+    f.returnBool = r.boolean();
+    cacheDeser(r, f.returnFuncSig);
+    f.returnIsFunc = r.boolean();
+    cacheDeser(r, f.returnReturnFuncSig);
+    f.returnReturnIsFunc = r.boolean();
+    f.line = static_cast<unsigned>(r.u64());
+    f.col = static_cast<unsigned>(r.u64());
+    f.sourceFile = r.str();
+    f.fromInclude = r.boolean();
+}
+// Struct/enum/alias tables, serialised for fingerprints only
+// (codegen reads them through Ty::sid, so a codegen cache key
+// must cover them).
+static void cacheSer(CacheWriter& w, const StructField& f) {
+    w.str(f.name);
+    cacheSer(w, f.ty);
+    w.u32(f.offset);
+    w.u32(f.len);
+    cacheSer(w, f.dims);
+    cacheSer(w, f.funcSig);
+    w.boolean(f.isFunc);
+    w.boolean(f.isString);
+    w.i64(f.cnVisibility);
+    w.i64(f.cnOwnerClassId);
+    w.str(f.cnSourceFile);
+    w.boolean(f.returnIsFunc);
+    cacheSer(w, f.returnFuncSig);
+    w.boolean(f.returnReturnIsFunc);
+    cacheSer(w, f.returnReturnFuncSig);
+}
+static void cacheSer(CacheWriter& w, const StructDef& s) {
+    w.str(s.name);
+    cacheSer(w, s.fields);
+    w.u32(s.size);
+    w.u32(s.align);
+    w.boolean(s.isUnion);
+}
+static void cacheSer(CacheWriter& w, const EnumDef& e) {
+    w.str(e.name);
+    w.u32(static_cast<uint32_t>(e.consts.size()));
+    for (const EnumConst& c : e.consts) {
+        w.str(c.name);
+        w.i64(c.value);
+    }
+}
+static void cacheSer(CacheWriter& w, const TypeAlias& a) {
+    cacheSer(w, a.ty);
+    w.boolean(a.isFunc);
+    cacheSer(w, a.sig);
+    w.boolean(a.returnIsFunc);
+    cacheSer(w, a.returnFuncSig);
+}
+static void cacheSer(CacheWriter& w, const CompiledFunction& cf) {
+    w.str(cf.name);
+    cacheSerBlob(w, cf.code);
+    w.u32(static_cast<uint32_t>(cf.relocs.size()));
+    for (const auto& rel : cf.relocs) {
+        w.u64(rel.offset);
+        w.str(rel.symbol);
+        w.u32(rel.type);
+    }
+    w.u32(static_cast<uint32_t>(cf.lineRows.size()));
+    for (const auto& row : cf.lineRows) {
+        w.u32(row.ins);
+        w.u32(row.line);
+    }
+    w.u32(static_cast<uint32_t>(cf.debugVars.size()));
+    for (const DebugVar& v : cf.debugVars) {
+        w.str(v.name);
+        cacheSer(w, v.ty);
+        w.i64(v.slot);
+        w.boolean(v.isParam);
+        w.boolean(v.isArray);
+        cacheSer(w, v.dims);
+        w.u64(v.line);
+        w.i64(v.byteOff);
+    }
+    w.u32(cf.frameBytes);
+    w.u32(cf.frameWords);
+    w.boolean(cf.preservesRa);
+}
+static void cacheDeser(CacheReader& r, CompiledFunction& cf) {
+    cf.name = r.str();
+    cacheDeserBlob(r, cf.code);
+    uint32_t c = r.count();
+    cf.relocs.clear();
+    for (uint32_t i = 0; i < c && r.ok; i++) {
+        Codegen::Reloc rel{};
+        rel.offset = r.u64();
+        rel.symbol = r.str();
+        rel.type = r.u32();
+        cf.relocs.push_back(std::move(rel));
+    }
+    c = r.count();
+    cf.lineRows.clear();
+    for (uint32_t i = 0; i < c && r.ok; i++) {
+        Codegen::LineRow row{};
+        row.ins = r.u32();
+        row.line = r.u32();
+        cf.lineRows.push_back(row);
+    }
+    c = r.count();
+    cf.debugVars.clear();
+    for (uint32_t i = 0; i < c && r.ok; i++) {
+        DebugVar v;
+        v.name = r.str();
+        cacheDeser(r, v.ty);
+        v.slot = static_cast<int>(r.i64());
+        v.isParam = r.boolean();
+        v.isArray = r.boolean();
+        cacheDeser(r, v.dims);
+        v.line = static_cast<unsigned>(r.u64());
+        v.byteOff = static_cast<int>(r.i64());
+        cf.debugVars.push_back(std::move(v));
+    }
+    cf.frameBytes = r.u32();
+    cf.frameWords = static_cast<uint8_t>(r.u32());
+    cf.preservesRa = r.boolean();
+}
+// Per-function codegen cache (build-t-apk phase 2): entries map
+// sha256(tables fingerprint + flags + serialised Function AST)
+// to the CompiledFunction sema+codegen produced for it. The
+// tables fingerprint covers every signature table compileProgram
+// derives (all function/global signatures) plus the struct/enum/
+// alias tables codegen reads through Ty::sid, so a hit is exactly
+// the function a recompute would emit; editing one function body
+// invalidates only its entry. The caller owns persistence.
+struct FnCodegenCache {
+    std::map<std::string, CompiledFunction>* entries = nullptr;
+    int hits = 0;
+    int misses = 0;
+};
+namespace {
+std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functions,std::vector<Global>& globals,bool sharedObject=false,bool chainTail=true,bool boundsCheck=false,bool debugLine=false,bool compactFrames=false,FnCodegenCache* fnCache=nullptr){
     std::map<std::string,size_t> arities;for(const auto& f:functions)arities[f.name]=f.params.size();
     std::set<std::string> globalNames,externGlobals,externFunctions,arrayGlobals,pointerFunctions,pointerReturnFunctions;
     std::set<std::string> boolGlobals,boolReturnFunctions;
@@ -733,7 +1504,81 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
               globalReturnFuncSigMap,
               returnFuncSigMap,returnReturnFuncSigMap,paramFuncSigMap};
     std::vector<CompiledFunction> out;out.reserve(order.size()+1);
+    std::string fnCacheTables;
+    if(fnCache&&fnCache->entries){
+        CacheWriter tw;
+        tw.boolean(sharedObject);tw.boolean(chainTail);
+        tw.boolean(boundsCheck);tw.boolean(debugLine);
+        tw.boolean(compactFrames);tw.boolean(needInit);
+        for(const auto& f:functions){
+            tw.str(f.name);cacheSer(tw,f.params);
+            cacheSer(tw,f.paramPtr);cacheSer(tw,f.paramBool);
+            cacheSer(tw,f.paramTypes);cacheSer(tw,f.paramDims);
+            cacheSer(tw,f.paramFuncSig);cacheSer(tw,f.paramIsFunc);
+            cacheSer(tw,f.paramReturnFuncSig);
+            cacheSer(tw,f.paramReturnIsFunc);
+            cacheSer(tw,f.retType);tw.boolean(f.external);
+            tw.boolean(f.returnPtr);tw.boolean(f.returnBool);
+            cacheSer(tw,f.returnFuncSig);tw.boolean(f.returnIsFunc);
+            cacheSer(tw,f.returnReturnFuncSig);
+            tw.boolean(f.returnReturnIsFunc);
+        }
+        for(const auto& g:globals){
+            tw.str(g.name);cacheSer(tw,g.ty);
+            tw.boolean(g.external);tw.boolean(g.isArray);
+            tw.u32(g.count);cacheSer(tw,g.dims);
+            tw.boolean(g.isBool);tw.boolean(g.isConst);
+            tw.boolean(g.isString);tw.boolean(g.tls);
+            cacheSer(tw,g.funcSig);tw.boolean(g.isFunc);
+            cacheSer(tw,g.returnFuncSig);tw.boolean(g.returnIsFunc);
+        }
+        cacheSer(tw,g_structs);
+        cacheSer(tw,g_structIndex);
+        cacheSer(tw,g_enums);
+        cacheSer(tw,g_enumIndex);
+        tw.u32(static_cast<uint32_t>(g_enumConsts.size()));
+        for(const auto& kv:g_enumConsts){tw.str(kv.first);tw.i64(kv.second);}
+        cacheSer(tw,g_typeAlias);
+        fnCacheTables=aster::sha256Hex(tw.buf);
+    }
+    auto fnCacheKey=[&](const Function& f){
+        CacheWriter fw;
+        cacheSer(fw,f);
+        return aster::sha256Hex(fnCacheTables+"|"+fw.buf);
+    };
     for(const Function* f:order){
+        if(fnCache&&fnCache->entries){
+            std::string key=fnCacheKey(*f);
+            auto it=fnCache->entries->find(key);
+            if(it!=fnCache->entries->end()){
+                fnCache->hits++;
+                out.push_back(it->second);
+                continue;
+            }
+            fnCache->misses++;
+            // Compile below, then store under this key (the
+            // store happens after the try block via pendingKey).
+            // Sema annotates the AST in place, so the key must be
+            // taken before sema runs -- it is, here.
+            // Fall through with the key stashed in a thread-local
+            // style slot: simplest is to compile inline here.
+            const std::string prevDiagFile2 = g_diagFile;
+            const std::vector<std::string>* prevDiagLines2 = g_diagLinesPtr;
+            if (!f->sourceFile.empty()) cnSetDiagnosticFile(f->sourceFile);
+            try {
+            sema.check(*f);
+            Codegen cg(f->name,arities,globalNames,externGlobals,externFunctions,arrayGlobals,pointerFunctions,pointerReturnFunctions,functionParamPointers,boolGlobals,boolReturnFunctions,functionParamBools,arrayLengths,arrayDims,globalTypeMap,argTypeMap,returnTypeMap,globalFuncSigMap,tlsGlobalNames,sharedObject,needInit&&f->name=="main",kInitSymbol,boundsCheck,debugLine,compactFrames);
+            CompiledFunction cf;cf.name=f->name;cf.code=cg.run(*f);cf.relocs=std::move(cg.relocations);cf.lineRows=std::move(cg.lineRows);cf.debugVars=std::move(cg.debugVars);cf.frameBytes=cg.frameBytesUsed;cf.frameWords=cg.frameWordsUsed;
+            cf.preservesRa=!cg.isMain;
+            (*fnCache->entries)[key]=cf;
+            out.push_back(std::move(cf));
+            } catch (...) {
+                throw;
+            }
+            g_diagFile = prevDiagFile2;
+            g_diagLinesPtr = prevDiagLines2;
+            continue;
+        }
         // Sema 报错归属（§3 清单 8）：逐函数把诊断文件置为该函数的源文件；
         // 正常返回后恢复旧值，抛错时不恢复（sticky-on-throw：渲染发生在
         // 完全 unwind 之后，读的就是这里留下的文件）。空 sourceFile 时
@@ -797,6 +1642,23 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
         if(chainTail){E c(new Expr(Expr::Call));c->name=kInitNextSymbol;r.expr=std::move(c);}
         else r.expr=E(new Expr(Expr::Num,0));
         init.body.push_back(std::move(r));
+        if(fnCache&&fnCache->entries){
+            std::string key=fnCacheKey(init);
+            auto it=fnCache->entries->find(key);
+            if(it!=fnCache->entries->end()){
+                fnCache->hits++;
+                out.push_back(it->second);
+                return out;
+            }
+            fnCache->misses++;
+            sema.check(init);
+            Codegen cg(init.name,arities,globalNames,externGlobals,externFunctions,arrayGlobals,pointerFunctions,pointerReturnFunctions,functionParamPointers,boolGlobals,boolReturnFunctions,functionParamBools,arrayLengths,arrayDims,globalTypeMap,argTypeMap,returnTypeMap,globalFuncSigMap,tlsGlobalNames,sharedObject,false,kInitSymbol,boundsCheck,debugLine,compactFrames);
+            CompiledFunction cf;cf.name=init.name;cf.code=cg.run(init);cf.relocs=std::move(cg.relocations);cf.lineRows=std::move(cg.lineRows);cf.debugVars=std::move(cg.debugVars);cf.frameBytes=cg.frameBytesUsed;cf.frameWords=cg.frameWordsUsed;
+            cf.preservesRa=!cg.isMain;
+            (*fnCache->entries)[key]=cf;
+            out.push_back(std::move(cf));
+            return out;
+        }
         sema.check(init);   // the synthetic initializer is type-checked too
         Codegen cg(init.name,arities,globalNames,externGlobals,externFunctions,arrayGlobals,pointerFunctions,pointerReturnFunctions,functionParamPointers,boolGlobals,boolReturnFunctions,functionParamBools,arrayLengths,arrayDims,globalTypeMap,argTypeMap,returnTypeMap,globalFuncSigMap,tlsGlobalNames,sharedObject,false,kInitSymbol,boundsCheck,debugLine,compactFrames);
         CompiledFunction cf;cf.name=init.name;cf.code=cg.run(init);cf.relocs=std::move(cg.relocations);cf.lineRows=std::move(cg.lineRows);cf.debugVars=std::move(cg.debugVars);cf.frameBytes=cg.frameBytesUsed;cf.frameWords=cg.frameWordsUsed;
@@ -11457,17 +12319,30 @@ struct TApkCache {
     int misses = 0;
     std::map<std::string, std::string> fileHashes;
 
+    // Whole-file read at fread speed (phase 2): the phase-1
+    // istreambuf_iterator reads were byte-at-a-time over tens of
+    // MB of cache payloads and dependency archives per build.
+    static bool readWholeFile(const std::string& path,
+                              std::string& bytes) {
+        std::FILE* in = std::fopen(path.c_str(), "rb");
+        if (!in) return false;
+        bytes.clear();
+        char chunk[65536];
+        size_t got;
+        while ((got = std::fread(chunk, 1, sizeof(chunk), in)) > 0)
+            bytes.append(chunk, got);
+        bool ok = std::feof(in) != 0;
+        std::fclose(in);
+        if (!ok) bytes.clear();
+        return ok;
+    }
     // sha256 of the running compiler binary: any compiler change
     // invalidates every entry, so cached stage results can never
     // outlive the code that produced them.
     static std::string selfHash() {
-        std::ifstream in("/proc/self/exe", std::ios::binary);
-        if (in) {
-            std::string bytes((std::istreambuf_iterator<char>(in)),
-                              std::istreambuf_iterator<char>());
-            if (!bytes.empty())
-                return aster::sha256Hex(bytes);
-        }
+        std::string bytes;
+        if (readWholeFile("/proc/self/exe", bytes) && !bytes.empty())
+            return aster::sha256Hex(bytes);
         return std::string("version:") + kVersion;
     }
     // Content hash of a file (memoised); "" when unreadable, which
@@ -11476,13 +12351,9 @@ struct TApkCache {
         auto it = fileHashes.find(path);
         if (it != fileHashes.end()) return it->second;
         std::string hash;
-        std::ifstream in(path, std::ios::binary);
-        if (in) {
-            std::string bytes((std::istreambuf_iterator<char>(in)),
-                              std::istreambuf_iterator<char>());
-            if (in.good() || in.eof())
-                hash = aster::sha256Hex(bytes);
-        }
+        std::string bytes;
+        if (readWholeFile(path, bytes))
+            hash = aster::sha256Hex(bytes);
         fileHashes[path] = hash;
         return hash;
     }
@@ -11498,10 +12369,11 @@ struct TApkCache {
     bool load(const std::string& kind, const std::string& key,
               std::string& payload) {
         if (!enabled) return false;
-        std::ifstream in(pathFor(kind, key), std::ios::binary);
-        if (!in) { misses++; return false; }
-        std::string bytes((std::istreambuf_iterator<char>(in)),
-                          std::istreambuf_iterator<char>());
+        std::string bytes;
+        if (!readWholeFile(pathFor(kind, key), bytes)) {
+            misses++;
+            return false;
+        }
         const std::string magic = "ASTER-T-CACHE-1\n";
         if (bytes.size() < magic.size() + 65 ||
             bytes.compare(0, magic.size(), magic) != 0 ||
@@ -11544,184 +12416,6 @@ struct TApkCache {
             std::remove(tmp.c_str());
     }
 };
-
-// Binary serialisation for cache payloads. The reader is bounds
-// checked throughout: any truncation or implausible count fails
-// the load and the unit recomputes (never a partial result).
-struct CacheWriter {
-    std::string buf;
-    void u32(uint32_t v) {
-        for (int i = 0; i < 4; i++) buf.push_back(char(v >> (8 * i)));
-    }
-    void u64(uint64_t v) {
-        for (int i = 0; i < 8; i++) buf.push_back(char(v >> (8 * i)));
-    }
-    void i64(int64_t v) { u64(static_cast<uint64_t>(v)); }
-    void boolean(bool v) { buf.push_back(v ? 1 : 0); }
-    void str(const std::string& s) {
-        u32(static_cast<uint32_t>(s.size()));
-        buf += s;
-    }
-    void bytes(const std::vector<uint8_t>& b) {
-        u32(static_cast<uint32_t>(b.size()));
-        buf.append(reinterpret_cast<const char*>(b.data()), b.size());
-    }
-};
-struct CacheReader {
-    const uint8_t* p = nullptr;
-    size_t n = 0;
-    size_t at = 0;
-    bool ok = true;
-    explicit CacheReader(const std::string& s)
-        : p(reinterpret_cast<const uint8_t*>(s.data())),
-          n(s.size()) {}
-    uint32_t u32() {
-        if (at + 4 > n) { ok = false; return 0; }
-        uint32_t v = 0;
-        for (int i = 0; i < 4; i++) v |= uint32_t(p[at + i]) << (8 * i);
-        at += 4;
-        return v;
-    }
-    uint64_t u64() {
-        if (at + 8 > n) { ok = false; return 0; }
-        uint64_t v = 0;
-        for (int i = 0; i < 8; i++) v |= uint64_t(p[at + i]) << (8 * i);
-        at += 8;
-        return v;
-    }
-    int64_t i64() { return static_cast<int64_t>(u64()); }
-    bool boolean() {
-        if (at + 1 > n) { ok = false; return false; }
-        return p[at++] != 0;
-    }
-    std::string str() {
-        uint32_t len = u32();
-        if (!ok || at + len > n) { ok = false; return {}; }
-        std::string s(reinterpret_cast<const char*>(p + at), len);
-        at += len;
-        return s;
-    }
-    std::vector<uint8_t> bytes() {
-        uint32_t len = u32();
-        if (!ok || at + len > n) { ok = false; return {}; }
-        std::vector<uint8_t> b(p + at, p + at + len);
-        at += len;
-        return b;
-    }
-    // Element count with a sanity bound (each element costs at
-    // least one byte in any of our encodings).
-    uint32_t count() {
-        uint32_t c = u32();
-        if (c > n - at + 1) ok = false;
-        return c;
-    }
-    bool done() const { return ok && at == n; }
-};
-
-static void cacheSer(CacheWriter& w, const std::string& v) { w.str(v); }
-static void cacheDeser(CacheReader& r, std::string& v) { v = r.str(); }
-static void cacheSer(CacheWriter& w, int v) { w.i64(v); }
-static void cacheDeser(CacheReader& r, int& v) {
-    v = static_cast<int>(r.i64());
-}
-static void cacheSer(CacheWriter& w, uint16_t v) { w.u32(v); }
-static void cacheDeser(CacheReader& r, uint16_t& v) {
-    v = static_cast<uint16_t>(r.u32());
-}
-static void cacheSer(CacheWriter& w, uint32_t v) { w.u32(v); }
-static void cacheDeser(CacheReader& r, uint32_t& v) { v = r.u32(); }
-template <typename T>
-static void cacheSer(CacheWriter& w, const std::vector<T>& v) {
-    w.u32(static_cast<uint32_t>(v.size()));
-    for (const T& e : v) cacheSer(w, e);
-}
-template <typename T>
-static void cacheDeser(CacheReader& r, std::vector<T>& v) {
-    uint32_t c = r.count();
-    v.clear();
-    if (!r.ok) return;
-    v.reserve(c);
-    for (uint32_t i = 0; i < c && r.ok; i++) {
-        T e{};
-        cacheDeser(r, e);
-        v.push_back(std::move(e));
-    }
-}
-template <typename T>
-static void cacheSer(CacheWriter& w,
-                     const std::map<std::string, T>& m) {
-    w.u32(static_cast<uint32_t>(m.size()));
-    for (const auto& kv : m) {
-        w.str(kv.first);
-        cacheSer(w, kv.second);
-    }
-}
-template <typename T>
-static void cacheDeser(CacheReader& r, std::map<std::string, T>& m) {
-    uint32_t c = r.count();
-    m.clear();
-    for (uint32_t i = 0; i < c && r.ok; i++) {
-        std::string key = r.str();
-        T v{};
-        cacheDeser(r, v);
-        m[std::move(key)] = std::move(v);
-    }
-}
-static void cacheSer(CacheWriter& w,
-                     const std::pair<std::string, std::string>& p) {
-    w.str(p.first);
-    w.str(p.second);
-}
-static void cacheDeser(CacheReader& r,
-                       std::pair<std::string, std::string>& p) {
-    p.first = r.str();
-    p.second = r.str();
-}
-static void cacheSer(CacheWriter& w,
-                     const std::pair<uint16_t, uint16_t>& p) {
-    w.u32(p.first);
-    w.u32(p.second);
-}
-static void cacheDeser(CacheReader& r,
-                       std::pair<uint16_t, uint16_t>& p) {
-    p.first = static_cast<uint16_t>(r.u32());
-    p.second = static_cast<uint16_t>(r.u32());
-}
-static void cacheSer(CacheWriter& w,
-                     const std::pair<uint32_t, uint32_t>& p) {
-    w.u32(p.first);
-    w.u32(p.second);
-}
-static void cacheDeser(CacheReader& r,
-                       std::pair<uint32_t, uint32_t>& p) {
-    p.first = r.u32();
-    p.second = r.u32();
-}
-static void cacheSer(CacheWriter& w,
-                     const std::pair<std::string, uint32_t>& p) {
-    w.str(p.first);
-    w.u32(p.second);
-}
-static void cacheDeser(CacheReader& r,
-                       std::pair<std::string, uint32_t>& p) {
-    p.first = r.str();
-    p.second = r.u32();
-}
-template <typename T>
-static void cacheSer(CacheWriter& w, const std::optional<T>& v) {
-    w.boolean(v.has_value());
-    if (v) cacheSer(w, *v);
-}
-template <typename T>
-static void cacheDeser(CacheReader& r, std::optional<T>& v) {
-    if (r.boolean()) {
-        T e{};
-        cacheDeser(r, e);
-        v = std::move(e);
-    } else {
-        v.reset();
-    }
-}
 
 static void cacheSer(CacheWriter& w, const aster::dex::DexValue& v);
 static void cacheDeser(CacheReader& r, aster::dex::DexValue& v);
@@ -11824,7 +12518,7 @@ static void cacheSer(CacheWriter& w, const aster::dex::DexMethod& m) {
     w.u32(m.registersSize);
     w.u32(m.insSize);
     w.u32(m.outsSize);
-    cacheSer(w, m.code);
+    cacheSerBlob(w, m.code);
     cacheSer(w, m.fixups);
     cacheSer(w, m.tries);
     cacheSer(w, m.annotations);
@@ -11839,7 +12533,7 @@ static void cacheDeser(CacheReader& r, aster::dex::DexMethod& m) {
     m.registersSize = static_cast<uint16_t>(r.u32());
     m.insSize = static_cast<uint16_t>(r.u32());
     m.outsSize = static_cast<uint16_t>(r.u32());
-    cacheDeser(r, m.code);
+    cacheDeserBlob(r, m.code);
     cacheDeser(r, m.fixups);
     cacheDeser(r, m.tries);
     cacheDeser(r, m.annotations);
@@ -11886,6 +12580,24 @@ static void cacheSer(CacheWriter& w,
     cacheSer(w, m.members);
     w.boolean(m.isInterface);
     w.boolean(m.isEnum);
+}
+static void cacheDeser(CacheReader& r,
+                       aster::dex::TjPeerMember& m) {
+    m.name = r.str();
+    m.descriptor = r.str();
+    m.accessFlags = r.u32();
+    m.isStatic = r.boolean();
+    m.isField = r.boolean();
+    m.genericElem = r.str();
+}
+static void cacheDeser(CacheReader& r,
+                       aster::dex::TjClassModel& m) {
+    m.binaryName = r.str();
+    m.superBinary = r.str();
+    cacheDeser(r, m.interfaces);
+    cacheDeser(r, m.members);
+    m.isInterface = r.boolean();
+    m.isEnum = r.boolean();
 }
 static void cacheSer(CacheWriter& w,
                      const aster::dex::TjAccessor& a) {
@@ -12323,6 +13035,233 @@ static void cacheDeser(CacheReader& r, P7DegradeFragment& f) {
     deserEntries(f.syntheticLeaves);
 }
 
+static void cacheSer(CacheWriter& w, const aster::GcReport& g) {
+    w.boolean(g.ran);
+    w.boolean(g.skipped);
+    w.str(g.skipReason);
+    w.u64(g.functionsTotal);
+    w.u64(g.functionsKept);
+    w.u64(g.dataTotal);
+    w.u64(g.dataKept);
+    w.u64(g.dataRelocsTotal);
+    w.u64(g.dataRelocsKept);
+    w.u64(g.textBytesTotal);
+    w.u64(g.textBytesKept);
+    w.u32(static_cast<uint32_t>(g.keptNames.size()));
+    for (const std::string& n : g.keptNames) w.str(n);
+    cacheSer(w, g.keepReasons);
+    w.u32(static_cast<uint32_t>(g.keepSizes.size()));
+    for (const auto& kv : g.keepSizes) {
+        w.str(kv.first);
+        w.u64(kv.second);
+    }
+    cacheSer(w, g.keepSections);
+    w.u32(static_cast<uint32_t>(g.weakPrunedNames.size()));
+    for (const std::string& n : g.weakPrunedNames) w.str(n);
+    w.u64(g.compactedNops);
+}
+static void cacheDeser(CacheReader& r, aster::GcReport& g) {
+    g.ran = r.boolean();
+    g.skipped = r.boolean();
+    g.skipReason = r.str();
+    g.functionsTotal = static_cast<size_t>(r.u64());
+    g.functionsKept = static_cast<size_t>(r.u64());
+    g.dataTotal = static_cast<size_t>(r.u64());
+    g.dataKept = static_cast<size_t>(r.u64());
+    g.dataRelocsTotal = static_cast<size_t>(r.u64());
+    g.dataRelocsKept = static_cast<size_t>(r.u64());
+    g.textBytesTotal = r.u64();
+    g.textBytesKept = r.u64();
+    uint32_t c = r.count();
+    g.keptNames.clear();
+    for (uint32_t i = 0; i < c && r.ok; i++) g.keptNames.insert(r.str());
+    cacheDeser(r, g.keepReasons);
+    c = r.count();
+    g.keepSizes.clear();
+    for (uint32_t i = 0; i < c && r.ok; i++) {
+        std::string key = r.str();
+        g.keepSizes[key] = r.u64();
+    }
+    cacheDeser(r, g.keepSections);
+    c = r.count();
+    g.weakPrunedNames.clear();
+    for (uint32_t i = 0; i < c && r.ok; i++)
+        g.weakPrunedNames.insert(r.str());
+    g.compactedNops = static_cast<size_t>(r.u64());
+}
+static void cacheSer(CacheWriter& w,
+                     const aster::dex::PeerFieldSpec& f) {
+    w.str(f.name);
+    w.str(f.descriptor);
+    w.u32(f.accessFlags);
+    cacheSer(w, f.constantValue);
+}
+static void cacheDeser(CacheReader& r,
+                       aster::dex::PeerFieldSpec& f) {
+    f.name = r.str();
+    f.descriptor = r.str();
+    f.accessFlags = r.u32();
+    cacheDeser(r, f.constantValue);
+}
+static void cacheSer(CacheWriter& w,
+                     const aster::dex::PeerNativeMethodSpec& m) {
+    w.str(m.name);
+    w.str(m.descriptor);
+    w.u32(m.accessFlags);
+    w.boolean(m.isStatic);
+}
+static void cacheDeser(CacheReader& r,
+                       aster::dex::PeerNativeMethodSpec& m) {
+    m.name = r.str();
+    m.descriptor = r.str();
+    m.accessFlags = r.u32();
+    m.isStatic = r.boolean();
+}
+static void cacheSer(CacheWriter& w, const aster::dex::PeerSpec& s) {
+    w.str(s.binaryName);
+    w.str(s.superBinary);
+    cacheSer(w, s.interfaces);
+    w.u32(s.accessFlags);
+    cacheSer(w, s.fields);
+    cacheSer(w, s.nativeMethods);
+    cacheSer(w, s.extraMethods);
+    w.str(s.nativeLibName);
+    w.boolean(s.staticHolder);
+}
+static void cacheDeser(CacheReader& r, aster::dex::PeerSpec& s) {
+    s.binaryName = r.str();
+    s.superBinary = r.str();
+    cacheDeser(r, s.interfaces);
+    s.accessFlags = r.u32();
+    cacheDeser(r, s.fields);
+    cacheDeser(r, s.nativeMethods);
+    cacheDeser(r, s.extraMethods);
+    s.nativeLibName = r.str();
+    s.staticHolder = r.boolean();
+}
+static void cacheSer(CacheWriter& w, const P7PeerMethod& m) {
+    w.str(m.dexName);
+    w.str(m.descriptor);
+    w.str(m.glueFn);
+    w.str(m.symbol);
+    w.boolean(m.isStatic);
+    w.boolean(m.isAccessor);
+    w.boolean(m.isDeclaredTrap);
+    w.boolean(m.isEventNoHandler);
+    w.boolean(m.isEvent);
+    w.str(m.eventName);
+    cacheSer(w, m.astParams);
+    w.str(m.astRet);
+    cacheSer(w, m.paramDescs);
+    w.str(m.retDesc);
+}
+static void cacheDeser(CacheReader& r, P7PeerMethod& m) {
+    m.dexName = r.str();
+    m.descriptor = r.str();
+    m.glueFn = r.str();
+    m.symbol = r.str();
+    m.isStatic = r.boolean();
+    m.isAccessor = r.boolean();
+    m.isDeclaredTrap = r.boolean();
+    m.isEventNoHandler = r.boolean();
+    m.isEvent = r.boolean();
+    m.eventName = r.str();
+    cacheDeser(r, m.astParams);
+    m.astRet = r.str();
+    cacheDeser(r, m.paramDescs);
+    m.retDesc = r.str();
+}
+static void cacheSer(CacheWriter& w, const P7PeerField& f) {
+    w.str(f.name);
+    w.str(f.descriptor);
+    w.boolean(f.isJavaField);
+    w.boolean(f.isStatic);
+    w.u32(f.accessFlags);
+    w.i64(f.offset);
+    w.str(f.globalName);
+    w.str(f.astType);
+}
+static void cacheDeser(CacheReader& r, P7PeerField& f) {
+    f.name = r.str();
+    f.descriptor = r.str();
+    f.isJavaField = r.boolean();
+    f.isStatic = r.boolean();
+    f.accessFlags = r.u32();
+    f.offset = static_cast<int>(r.i64());
+    f.globalName = r.str();
+    f.astType = r.str();
+}
+static void cacheSer(CacheWriter& w, const P7LeafGlue& g) {
+    w.str(g.glueFn);
+    w.str(g.dexName);
+    w.str(g.descriptor);
+    w.boolean(g.isStatic);
+    w.boolean(g.ownerIsProxy);
+    w.boolean(g.hasSelf);
+    cacheSer(w, g.paramDescs);
+    w.str(g.retDesc);
+    w.str(g.owner);
+    w.str(g.member);
+    w.str(g.kind);
+    w.u64(g.line);
+    w.boolean(g.synthetic);
+    w.str(g.placeholderSymbol);
+    cacheSer(w, g.captureNames);
+    cacheSer(w, g.captureDescs);
+    w.i64(g.writeBackIndex);
+    w.boolean(g.eventBody);
+    w.boolean(g.throwsUnconditionally);
+    w.boolean(g.intrinsicUiThread);
+}
+static void cacheDeser(CacheReader& r, P7LeafGlue& g) {
+    g.glueFn = r.str();
+    g.dexName = r.str();
+    g.descriptor = r.str();
+    g.isStatic = r.boolean();
+    g.ownerIsProxy = r.boolean();
+    g.hasSelf = r.boolean();
+    cacheDeser(r, g.paramDescs);
+    g.retDesc = r.str();
+    g.owner = r.str();
+    g.member = r.str();
+    g.kind = r.str();
+    g.line = static_cast<unsigned>(r.u64());
+    g.synthetic = r.boolean();
+    g.placeholderSymbol = r.str();
+    cacheDeser(r, g.captureNames);
+    cacheDeser(r, g.captureDescs);
+    g.writeBackIndex = static_cast<int>(r.i64());
+    g.eventBody = r.boolean();
+    g.throwsUnconditionally = r.boolean();
+    g.intrinsicUiThread = r.boolean();
+}
+static void cacheSer(CacheWriter& w, const P7Peer& p) {
+    w.str(p.tName);
+    w.str(p.binaryName);
+    w.str(p.superBinary);
+    w.str(p.newSymbol);
+    cacheSer(w, p.spec);
+    cacheSer(w, p.methods);
+    cacheSer(w, p.fields);
+    cacheSer(w, p.leafGlues);
+    cacheSer(w, p.extraClasses);
+    w.boolean(p.isHolder);
+    w.boolean(p.isAbstract);
+}
+static void cacheDeser(CacheReader& r, P7Peer& p) {
+    p.tName = r.str();
+    p.binaryName = r.str();
+    p.superBinary = r.str();
+    p.newSymbol = r.str();
+    cacheDeser(r, p.spec);
+    cacheDeser(r, p.methods);
+    cacheDeser(r, p.fields);
+    cacheDeser(r, p.leafGlues);
+    cacheDeser(r, p.extraClasses);
+    p.isHolder = r.boolean();
+    p.isAbstract = r.boolean();
+}
+
 static std::string p7TypeNameOf(const aster::TTypeRef& type) {
     std::string out = type.name;
     if (!type.genericArgs.empty()) {
@@ -12692,6 +13631,201 @@ static bool p7JavaReturns(
     return false;
 }
 
+
+// Phase 2: program signature fingerprint. Covers exactly what
+// degrade pass 1/2 (peer models) and peer derivation read from
+// the .t program: class annotations, generic params, base,
+// member signatures, @code member-declaration signatures and
+// const-field literal initialisers -- never method bodies, so
+// editing a string literal inside a body keeps the fingerprint
+// (and therefore the models/derive cache entries) valid.
+static void p7SerTypeRef(CacheWriter& w, const aster::TTypeRef& t) {
+    w.str(t.name);
+    w.u32(static_cast<uint32_t>(t.genericArgs.size()));
+    for (const auto& arg : t.genericArgs) p7SerTypeRef(w, arg);
+    w.u32(static_cast<uint32_t>(t.arrayDims.size()));
+    for (const auto& dim : t.arrayDims) w.boolean(dim.hasSize);
+    w.boolean(t.nullable);
+}
+static void p7SerAnnArg(CacheWriter& w,
+                        const aster::TAnnotationArg& arg) {
+    w.str(arg.name);
+    w.boolean(arg.isParentLayoutProp);
+    w.boolean(arg.value != nullptr);
+    if (arg.value) {
+        w.u32(static_cast<uint32_t>(arg.value->kind));
+        w.u32(static_cast<uint32_t>(arg.value->literalKind));
+        w.str(arg.value->literalValue);
+        w.str(arg.value->name);
+        p7SerTypeRef(w, arg.value->type);
+    }
+}
+static void p7SerAnnotations(
+        CacheWriter& w,
+        const std::vector<aster::TAnnotation>& anns) {
+    w.u32(static_cast<uint32_t>(anns.size()));
+    for (const auto& ann : anns) {
+        w.str(ann.name);
+        w.u32(static_cast<uint32_t>(ann.args.size()));
+        for (const auto& arg : ann.args) p7SerAnnArg(w, arg);
+        w.u32(static_cast<uint32_t>(ann.chain.size()));
+        for (const auto& chain : ann.chain) {
+            w.str(chain.name);
+            w.u32(static_cast<uint32_t>(chain.args.size()));
+            for (const auto& arg : chain.args) p7SerAnnArg(w, arg);
+        }
+    }
+}
+static void p7SerParams(CacheWriter& w,
+                        const std::vector<aster::TParam>& params) {
+    w.u32(static_cast<uint32_t>(params.size()));
+    for (const auto& param : params) {
+        w.str(param.name);
+        w.boolean(param.hasType);
+        if (param.hasType) p7SerTypeRef(w, param.type);
+        w.boolean(param.hasDefault);
+    }
+}
+static void p7SerTJTypeRef(CacheWriter& w,
+                           const aster::TJTypeRef& t) {
+    w.str(t.name);
+    w.u32(static_cast<uint32_t>(t.genericArgs.size()));
+    for (const auto& arg : t.genericArgs) p7SerTJTypeRef(w, arg);
+    w.i64(t.arrayDims);
+    w.str(t.wildcardBound);
+}
+static void p7SerTJMember(CacheWriter& w,
+                          const aster::TJMemberDecl& m) {
+    w.u32(static_cast<uint32_t>(m.kind));
+    cacheSer(w, m.annotations);
+    cacheSer(w, m.modifiers);
+    cacheSer(w, m.genericParams);
+    cacheSer(w, m.genericBounds);
+    w.boolean(m.hasType);
+    if (m.hasType) p7SerTJTypeRef(w, m.type);
+    w.str(m.name);
+    w.u32(static_cast<uint32_t>(m.declarators.size()));
+    for (const auto& d : m.declarators) {
+        w.str(d.name);
+        w.i64(d.arrayDims);
+    }
+    w.u32(static_cast<uint32_t>(m.params.size()));
+    for (const auto& param : m.params) {
+        w.boolean(param.isFinal);
+        p7SerTJTypeRef(w, param.type);
+        w.boolean(param.isVarArgs);
+        w.str(param.name);
+    }
+    cacheSer(w, m.throwsTypes);
+    w.str(m.nestedKind);
+    w.str(m.extendsType);
+    cacheSer(w, m.implementsTypes);
+    cacheSer(w, m.enumConstants);
+    w.u32(static_cast<uint32_t>(m.nestedMembers.size()));
+    for (const auto& nested : m.nestedMembers)
+        p7SerTJMember(w, nested);
+}
+static std::string p7ProgramSignatureFingerprint(
+        const aster::TProgram& program) {
+    CacheWriter w;
+    w.str(program.packageName);
+    p7SerAnnotations(w, program.packageAnnotations);
+    w.u32(static_cast<uint32_t>(program.classes.size()));
+    for (const auto& cls : program.classes) {
+        p7SerAnnotations(w, cls.annotations);
+        w.str(cls.name);
+        w.u32(static_cast<uint32_t>(cls.genericParams.size()));
+        for (const auto& param : cls.genericParams) {
+            w.str(param.name);
+            w.boolean(param.hasDefault);
+            if (param.hasDefault) p7SerTypeRef(w, param.defaultType);
+        }
+        w.boolean(cls.hasBase);
+        if (cls.hasBase) p7SerTypeRef(w, cls.base);
+        w.u32(static_cast<uint32_t>(cls.members.size()));
+        for (const auto& member : cls.members) {
+            w.u32(static_cast<uint32_t>(member.kind));
+            switch (member.kind) {
+            case aster::TMemberKind::Field: {
+                const auto& field = member.field;
+                p7SerAnnotations(w, field.annotations);
+                w.boolean(field.isConst);
+                w.str(field.name);
+                w.boolean(field.hasType);
+                if (field.hasType) p7SerTypeRef(w, field.type);
+                w.boolean(field.hasInit);
+                if (field.hasInit && field.init) {
+                    w.u32(static_cast<uint32_t>(field.init->kind));
+                    w.u32(static_cast<uint32_t>(
+                        field.init->literalKind));
+                    w.str(field.init->literalValue);
+                    w.str(field.init->literalText);
+                    w.str(field.init->name);
+                }
+                break;
+            }
+            case aster::TMemberKind::Method: {
+                const auto& method = member.method;
+                p7SerAnnotations(w, method.annotations);
+                w.str(method.name);
+                w.boolean(method.isOperator);
+                p7SerParams(w, method.params);
+                w.boolean(method.hasReturnType);
+                if (method.hasReturnType)
+                    p7SerTypeRef(w, method.returnType);
+                w.u32(static_cast<uint32_t>(method.bodyKind));
+                w.u64(method.body.size());
+                if (method.body.size() == 1 && method.body[0])
+                    w.u32(static_cast<uint32_t>(
+                        method.body[0]->kind));
+                break;
+            }
+            case aster::TMemberKind::Property: {
+                const auto& prop = member.property;
+                p7SerAnnotations(w, prop.annotations);
+                w.u32(static_cast<uint32_t>(prop.kind));
+                w.str(prop.name);
+                p7SerParams(w, prop.params);
+                w.boolean(prop.hasReturnType);
+                if (prop.hasReturnType)
+                    p7SerTypeRef(w, prop.returnType);
+                w.u64(prop.body.size());
+                if (prop.body.size() == 1 && prop.body[0])
+                    w.u32(static_cast<uint32_t>(prop.body[0]->kind));
+                break;
+            }
+            case aster::TMemberKind::EventDecl: {
+                const auto& event = member.eventDecl;
+                p7SerAnnotations(w, event.annotations);
+                w.str(event.name);
+                p7SerParams(w, event.params);
+                w.boolean(event.hasReturnType);
+                if (event.hasReturnType)
+                    p7SerTypeRef(w, event.returnType);
+                break;
+            }
+            case aster::TMemberKind::EventBlock:
+                break;
+            case aster::TMemberKind::CodeBlock: {
+                p7SerAnnotations(w, member.annotations);
+                uint32_t decls = 0;
+                for (const auto& stmt : member.javaStmts)
+                    if (stmt &&
+                        stmt->kind == aster::TJStmtKind::Member)
+                        decls++;
+                w.u32(decls);
+                for (const auto& stmt : member.javaStmts)
+                    if (stmt &&
+                        stmt->kind == aster::TJStmtKind::Member)
+                        p7SerTJMember(w, stmt->member);
+                break;
+            }
+            }
+        }
+    }
+    return aster::sha256Hex(w.buf);
+}
+
 static P7DegradeResult p7DegradeLeaves(
         const aster::TProgram& program,
         const aster::binding::BindingTable& table,
@@ -12721,6 +13855,44 @@ static P7DegradeResult p7DegradeLeaves(
         {"C", "java/lang/Character"}, {"S", "java/lang/Short"},
         {"I", "java/lang/Integer"}, {"J", "java/lang/Long"},
         {"F", "java/lang/Float"}, {"D", "java/lang/Double"}};
+    // Phase 2: pass-1 names + pass-2 peer models cache. Key =
+    // package + binding-table fingerprint + program signature
+    // fingerprint (member signatures only, no bodies); payload
+    // is every map pass 1/2 fills. A body-only edit hits.
+    std::string modelsKey;
+    bool modelsLoaded = false;
+    if (cache && cache->enabled) {
+        modelsKey = cache->keyFor(
+            "degrade-models",
+            packageName + "|" + tableFingerprint + "|" +
+                p7ProgramSignatureFingerprint(program));
+        std::string payload;
+        if (cache->load("degrade-models", modelsKey, payload)) {
+            CacheReader reader(payload);
+            cacheDeser(reader, out.peers);
+            cacheDeser(reader, out.tClassBinary);
+            cacheDeser(reader, out.proxyTarget);
+            cacheDeser(reader, out.receiverDesc);
+            cacheDeser(reader, out.valueTypes);
+            cacheDeser(reader, out.nestedTypesByOwner);
+            cacheDeser(reader, out.holderBinary);
+            modelsLoaded = reader.done();
+            if (modelsLoaded)
+                std::cerr << "aster build-t-apk: cache "
+                             "degrade-models hit\n";
+            else {
+                out.peers.clear();
+                out.tClassBinary.clear();
+                out.proxyTarget.clear();
+                out.receiverDesc.clear();
+                out.valueTypes.clear();
+                out.nestedTypesByOwner.clear();
+                out.holderBinary.clear();
+            }
+        }
+    }
+    if (modelsLoaded) degradeTimer.mark("degrade-pass1-names");
+    if (!modelsLoaded) {
     // Pass 1: binary names.
     for (const auto& cls : program.classes) {
         std::string valueType = p7AnnValue(cls.annotations, "常量类型");
@@ -13297,6 +14469,18 @@ static P7DegradeResult p7DegradeLeaves(
         }
         out.peers[binary] = model;
         if (isProxy) out.peers[holderBinary] = holderModel;
+    }
+    if (!modelsKey.empty()) {
+        CacheWriter writer;
+        cacheSer(writer, out.peers);
+        cacheSer(writer, out.tClassBinary);
+        cacheSer(writer, out.proxyTarget);
+        cacheSer(writer, out.receiverDesc);
+        cacheSer(writer, out.valueTypes);
+        cacheSer(writer, out.nestedTypesByOwner);
+        cacheSer(writer, out.holderBinary);
+        cache->store("degrade-models", modelsKey, writer.buf);
+    }
     }
     // .t fields on the owner chain (for #字段).
     auto tFieldsOf = [&](const aster::TClassDecl& cls) {
@@ -14711,13 +15895,28 @@ static int p7RewriteStmt(Stmt& stmt, const P7LeafGlue& glue,
     return n;
 }
 
+// One rewritten function body from peer derivation, captured
+// before the placeholder-erase pass shifts function indices
+// (reading bodies back by index after the erase would silently
+// take a neighbouring function's body).
+struct P7DeriveDelta {
+    size_t index = 0;
+    std::string name;
+    bool external = false;
+    std::string bodyBytes;  // serialised std::vector<Stmt>
+};
 static std::vector<P7Peer> p7DerivePeers(
         const std::vector<std::string>& peerClassNames,
         const aster::TProgram& program,
         aster::TLoweringResult& result,
         const aster::binding::BindingTable& table,
         const std::string& packageName,
-        const P7DegradeResult& degrade, bool autoPeers) {
+        const P7DegradeResult& degrade, bool autoPeers,
+        std::vector<P7DeriveDelta>* deltaOut = nullptr,
+        size_t* appendedOut = nullptr,
+        std::vector<std::string>* erasedOut = nullptr) {
+    const size_t fnCountAtEntry = result.functions.size();
+    std::set<size_t> rewrittenIndices;
     std::vector<P7Peer> peers;
     std::string packageBinary = packageName;
     for (auto& c : packageBinary) if (c == '.') c = '/';
@@ -15715,8 +16914,11 @@ static std::vector<P7Peer> p7DerivePeers(
                      placeholderSites[glue.placeholderSymbol]) {
                     auto& fn = result.functions[fi];
                     if (fn.external) continue;
+                    int before = rewritten;
                     for (auto& stmt : fn.body)
                         rewritten += p7RewriteStmt(stmt, glue, fn);
+                    if (deltaOut && rewritten > before)
+                        rewrittenIndices.insert(fi);
                 }
                 if (rewritten == 0)
                     std::cerr
@@ -16053,6 +17255,7 @@ static std::vector<P7Peer> p7DerivePeers(
                 body.push_back(std::move(ret));
                 fn.body = std::move(body);
                 fn.external = false;
+                if (deltaOut) rewrittenIndices.insert(fi);
                 rewritten++;
                 if (genericInstantiation) rewrittenGeneric++;
             }
@@ -16156,6 +17359,24 @@ static std::vector<P7Peer> p7DerivePeers(
             if (keys.count({owner, record.member, record.line}))
                 degradedSymbols.insert(record.symbol);
         }
+        if (deltaOut) {
+            for (size_t fi : rewrittenIndices) {
+                P7DeriveDelta delta;
+                delta.index = fi;
+                delta.name = result.functions[fi].name;
+                delta.external = result.functions[fi].external;
+                CacheWriter bodyWriter;
+                cacheSer(bodyWriter, result.functions[fi].body);
+                delta.bodyBytes = bodyWriter.buf;
+                deltaOut->push_back(std::move(delta));
+            }
+        }
+        if (appendedOut)
+            *appendedOut =
+                result.functions.size() - fnCountAtEntry;
+        if (erasedOut)
+            erasedOut->assign(degradedSymbols.begin(),
+                              degradedSymbols.end());
         result.functions.erase(
             std::remove_if(result.functions.begin(),
                            result.functions.end(),
@@ -19113,8 +20334,18 @@ static int runBuildTApk(int argc,char**argv){
         aster::binding::Archive archive=readArchiveCached(
             dep.resolvedPath,dep.packaged,archiveKey);
         archiveKeys.push_back(archiveKey);
-        table.addArchive(archive);
-        archives.push_back(std::move(archive));
+        // Metadata shell for the manifest/service-provider
+        // passes; the classes themselves move into the table
+        // (phase 2: no deep copy per archive).
+        aster::binding::Archive shell;
+        shell.path=archive.path;
+        shell.packaged=archive.packaged;
+        shell.rEntries=archive.rEntries;
+        shell.manifestBytes=archive.manifestBytes;
+        shell.entryNames=archive.entryNames;
+        shell.serviceProviders=archive.serviceProviders;
+        table.addArchive(std::move(archive));
+        archives.push_back(std::move(shell));
     }
     const std::string jarPath=aster::binding::findAndroidJar(androidJar,minSdk);
     std::string platformKey;
@@ -19488,7 +20719,209 @@ static int runBuildTApk(int argc,char**argv){
              <<" anon-classes="<<degrade.anonClasses
              <<" lambda-classes="<<degrade.lambdaClasses<<"\n";
     tapkTimer.mark("degrade-leaves");
-    std::vector<P7Peer> peers=p7DerivePeers(peerClassNames,merged,result,table,packageName,degrade,peerAuto);
+    // Phase 2: derive-peers cache. Derivation mutates
+    // result.functions (synthetic placeholder rewrites,
+    // whole-body leaf rewrites, appended glue/conversion
+    // externals, erased degraded placeholder externals), so
+    // the payload carries peers + that exact mutation delta +
+    // the captured log; replay applies the delta and reprints
+    // the log, byte- and log-identical to a recompute. The key
+    // covers peer selection, package, table fingerprint,
+    // program signatures, the full degrade result and the
+    // lowering result's signatures/codeLeaves -- a body-only
+    // edit (string literal) changes none of them. Rewritten
+    // bodies are keyed by function index, valid because the
+    // result fingerprint covers the ordered function names.
+    std::vector<P7Peer> peers;
+    {
+        std::string deriveKey;
+        bool deriveLoaded=false;
+        if(tapkCache.enabled){
+            CacheWriter kw;
+            cacheSer(kw,peerClassNames);
+            kw.str(packageName);
+            kw.boolean(peerAuto);
+            kw.str(tableFingerprint);
+            kw.str(p7ProgramSignatureFingerprint(merged));
+            cacheSer(kw,degrade.leaves);
+            cacheSer(kw,degrade.results);
+            cacheSer(kw,degrade.memberResults);
+            cacheSer(kw,degrade.tClassBinary);
+            cacheSer(kw,degrade.proxyTarget);
+            cacheSer(kw,degrade.receiverDesc);
+            cacheSer(kw,degrade.valueTypes);
+            cacheSer(kw,degrade.nestedTypesByOwner);
+            cacheSer(kw,degrade.holderBinary);
+            cacheSer(kw,degrade.peers);
+            kw.u32(static_cast<uint32_t>(result.functions.size()));
+            for(const auto& fn:result.functions){
+                kw.str(fn.name);kw.str(fn.sourceName);
+                kw.boolean(fn.external);
+                cacheSer(kw,fn.params);
+                cacheSer(kw,fn.paramTypes);
+                cacheSer(kw,fn.retType);
+            }
+            kw.u32(static_cast<uint32_t>(result.globals.size()));
+            for(const auto& g:result.globals)kw.str(g.name);
+            cacheSer(kw,result.structs);
+            kw.u32(static_cast<uint32_t>(result.codeLeaves.size()));
+            for(const auto& record:result.codeLeaves){
+                kw.str(record.symbol);kw.str(record.owner);
+                kw.str(record.member);kw.str(record.kind);
+                kw.u64(record.line);
+                kw.u32(static_cast<uint32_t>(
+                    record.captures.size()));
+                for(const auto& capture:record.captures){
+                    kw.str(capture.name);
+                    kw.str(capture.typeName);
+                    kw.boolean(capture.writeBack);
+                }
+                kw.boolean(record.eventBody);
+            }
+            deriveKey=tapkCache.keyFor("derive-peers",kw.buf);
+            std::string payload;
+            if(tapkCache.load("derive-peers",deriveKey,payload)){
+                CacheReader reader(payload);
+                std::vector<P7Peer> cachedPeers;
+                cacheDeser(reader,cachedPeers);
+                std::string log=reader.str();
+                uint32_t rewrittenCount=reader.count();
+                struct BodyDelta{
+                    uint64_t index=0;
+                    std::string name;
+                    bool external=false;
+                    std::vector<Stmt> body;
+                };
+                std::vector<BodyDelta> deltas;
+                for(uint32_t i=0;i<rewrittenCount&&reader.ok;i++){
+                    BodyDelta delta;
+                    delta.index=reader.u64();
+                    delta.name=reader.str();
+                    delta.external=reader.boolean();
+                    {
+                        std::vector<uint8_t> bodyBytes=
+                            reader.bytes();
+                        std::string bodyText(bodyBytes.begin(),
+                                             bodyBytes.end());
+                        CacheReader bodyReader(bodyText);
+                        cacheDeser(bodyReader,delta.body);
+                        if(!bodyReader.done())reader.ok=false;
+                    }
+                    deltas.push_back(std::move(delta));
+                }
+                std::vector<Function> appended;
+                cacheDeser(reader,appended);
+                std::vector<std::string> erased;
+                cacheDeser(reader,erased);
+                bool valid=reader.done();
+                if(!valid)
+                    std::cerr<<"aster build-t-apk: note: "
+                        "derive-peers payload invalid (done="
+                        <<reader.done()<<" ok="<<reader.ok
+                        <<" at="<<reader.at<<"/"<<reader.n
+                        <<" peers="<<cachedPeers.size()
+                        <<" deltas="<<deltas.size()
+                        <<" appended="<<appended.size()
+                        <<" erased="<<erased.size()<<")\n";
+                if(valid)
+                    for(const auto& delta:deltas)
+                        if(delta.index>=result.functions.size()||
+                           result.functions[delta.index].name!=
+                               delta.name){
+                            valid=false;
+                            std::cerr<<"aster build-t-apk: note: "
+                                "derive-peers delta index "
+                                <<delta.index<<" name "
+                                <<delta.name<<" vs "
+                                <<(delta.index<
+                                       result.functions.size()
+                                       ?result.functions[delta.index]
+                                            .name
+                                       :std::string("<oob>"))
+                                <<"\n";
+                        }
+                if(valid){
+                    for(auto& delta:deltas){
+                        result.functions[delta.index].body=
+                            std::move(delta.body);
+                        result.functions[delta.index].external=
+                            delta.external;
+                    }
+                    for(auto& fn:appended)
+                        result.functions.push_back(std::move(fn));
+                    std::set<std::string> erasedSet(
+                        erased.begin(),erased.end());
+                    result.functions.erase(
+                        std::remove_if(
+                            result.functions.begin(),
+                            result.functions.end(),
+                            [&](const Function& fn){
+                                return fn.external&&
+                                    erasedSet.count(fn.name)>0;
+                            }),
+                        result.functions.end());
+                    peers=std::move(cachedPeers);
+                    std::cerr<<log;
+                    std::cerr<<"aster build-t-apk: cache "
+                        "derive-peers hit "<<deriveKey.substr(0,8)
+                        <<"\n";
+                    deriveLoaded=true;
+                }
+            }
+        }
+        if(!deriveLoaded){
+            std::vector<P7DeriveDelta> deriveDeltas;
+            size_t appendedCount=0;
+            std::vector<std::string> erased;
+            std::ostringstream captured;
+            std::streambuf* oldCerr=std::cerr.rdbuf(captured.rdbuf());
+            try{
+                peers=p7DerivePeers(peerClassNames,merged,result,
+                                    table,packageName,degrade,
+                                    peerAuto,
+                                    deriveKey.empty()
+                                        ?nullptr:&deriveDeltas,
+                                    deriveKey.empty()
+                                        ?nullptr:&appendedCount,
+                                    deriveKey.empty()
+                                        ?nullptr:&erased);
+            }catch(...){
+                std::cerr.rdbuf(oldCerr);
+                std::cerr<<captured.str();
+                throw;
+            }
+            std::cerr.rdbuf(oldCerr);
+            std::cerr<<captured.str();
+            if(!deriveKey.empty())
+                std::cerr<<"aster build-t-apk: cache "
+                    "derive-peers miss "<<deriveKey.substr(0,8)
+                    <<"\n";
+            if(!deriveKey.empty()){
+                // Appended externals sit at the tail in
+                // append order (erase only removed original
+                // placeholder externals before them).
+                CacheWriter writer;
+                cacheSer(writer,peers);
+                writer.str(captured.str());
+                writer.u32(static_cast<uint32_t>(
+                    deriveDeltas.size()));
+                for(const auto& delta:deriveDeltas){
+                    writer.u64(delta.index);
+                    writer.str(delta.name);
+                    writer.boolean(delta.external);
+                    writer.bytes(std::vector<uint8_t>(
+                        delta.bodyBytes.begin(),
+                        delta.bodyBytes.end()));
+                }
+                writer.u32(static_cast<uint32_t>(appendedCount));
+                for(size_t i=result.functions.size()-appendedCount;
+                    i<result.functions.size();i++)
+                    cacheSer(writer,result.functions[i]);
+                cacheSer(writer,erased);
+                tapkCache.store("derive-peers",deriveKey,writer.buf);
+            }
+        }
+    }
     for(const auto& peer:peers){
         aster::dex::PeerSpec peerSpec=peer.spec;
         peerSpec.nativeLibName=soName;  // lazy registration hook
@@ -19596,8 +21029,15 @@ static int runBuildTApk(int argc,char**argv){
                 }
             }
             if(!d8Loaded){
-                converted=aster::binding::convertArchivesToDex(
-                    archives,d8Options);
+                // Classes live in the binding table (phase 2 move
+                // semantics); platform/compile-only classes carry
+                // packaged=false and extra_java shells are in the
+                // exclusion set, so converting the table converts
+                // exactly the packaged dependency classes.
+                converted=aster::binding::convertClassesToDex(
+                    table.classes(),d8Options);
+                converted.stats.inputArchives=
+                    static_cast<uint32_t>(archives.size());
                 if(!d8Key.empty()){
                     CacheWriter writer;
                     cacheSer(writer,converted);
@@ -21116,6 +22556,59 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         std::ofstream dump(dumpPath); dump<<bootstrap;
     }
     tapkTimer.mark("bootstrap-synth");
+    // Phase 2: bootstrap parse+merge cache. The payload is the
+    // post-merge appended functions/globals (string renames,
+    // primitive signature fixes and defined-name dedup already
+    // applied); the key covers the synthesised source, renames,
+    // primitives, the pre-existing defined-name set and the
+    // saved type tables the parser resolves against. Editing a
+    // user string literal changes none of these, so it hits.
+    std::string bootstrapKey;
+    bool bootstrapLoaded=false;
+    size_t bootstrapFnBefore=result.functions.size();
+    size_t bootstrapGlBefore=result.globals.size();
+    if(tapkCache.enabled){
+        CacheWriter kw;
+        kw.str(aster::sha256Hex(bootstrap));
+        cacheSer(kw,renames);
+        kw.u32(static_cast<uint32_t>(primitives.size()));
+        for(const auto& prim:primitives){
+            kw.str(prim.symbol);kw.str(prim.sourceName);
+            cacheSer(kw,prim.params);cacheSer(kw,prim.ret);
+        }
+        std::set<std::string> definedNames;
+        for(const auto& existing:result.functions)
+            if(!existing.external)definedNames.insert(existing.name);
+        kw.u32(static_cast<uint32_t>(definedNames.size()));
+        for(const auto& name:definedNames)kw.str(name);
+        cacheSer(kw,savedStructs);cacheSer(kw,savedStructIndex);
+        cacheSer(kw,savedEnums);cacheSer(kw,savedEnumIndex);
+        kw.u32(static_cast<uint32_t>(savedEnumConsts.size()));
+        for(const auto& kv:savedEnumConsts){
+            kw.str(kv.first);kw.i64(kv.second);
+        }
+        cacheSer(kw,savedTypeAlias);
+        bootstrapKey=tapkCache.keyFor("bootstrap",kw.buf);
+        std::string payload;
+        if(tapkCache.load("bootstrap",bootstrapKey,payload)){
+            CacheReader reader(payload);
+            std::vector<Function> fns;
+            std::vector<Global> gls;
+            cacheDeser(reader,fns);
+            cacheDeser(reader,gls);
+            if(reader.done()){
+                for(auto& fn:fns)
+                    result.functions.push_back(std::move(fn));
+                for(auto& g:gls)
+                    result.globals.push_back(std::move(g));
+                bootstrapLoaded=true;
+                std::cerr<<"aster build-t-apk: cache bootstrap hit\n";
+            }
+        }
+    }
+    if(bootstrapLoaded){
+        tapkTimer.mark("bootstrap-parse");
+    }else{
     Parser parser(bootstrap,false,"",nullptr,"<p4-bootstrap>");
     parser.parse();
     tapkTimer.mark("bootstrap-parse");
@@ -21190,7 +22683,19 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         }
     }
     for(auto& g:parser.globals)result.globals.push_back(std::move(g));
-
+    if(!bootstrapKey.empty()){
+        CacheWriter writer;
+        writer.u32(static_cast<uint32_t>(
+            result.functions.size()-bootstrapFnBefore));
+        for(size_t i=bootstrapFnBefore;i<result.functions.size();++i)
+            cacheSer(writer,result.functions[i]);
+        writer.u32(static_cast<uint32_t>(
+            result.globals.size()-bootstrapGlBefore));
+        for(size_t i=bootstrapGlBefore;i<result.globals.size();++i)
+            cacheSer(writer,result.globals[i]);
+        tapkCache.store("bootstrap",bootstrapKey,writer.buf);
+    }
+    }
     tapkTimer.mark("bootstrap-parse+merge");
     // Static-init by owner reachability (slim 2026-12-14):
     // __aster_init used to run every .t class's static-field
@@ -21292,7 +22797,35 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                    "TU (--debug-log keeps them)\n";
     }
     tapkTimer.mark("bootstrap-synth+parse");
-    auto funcs=compileProgram(result.functions,result.globals,true,false,false,false,false);
+    // Phase 2: per-function codegen cache, one file holding the
+    // whole key->CompiledFunction map (14k small files would cost
+    // more in opens than the compile). Stored back only when a
+    // function missed, so a fully hot build does not rewrite it.
+    std::map<std::string,CompiledFunction> fnCodegenEntries;
+    FnCodegenCache fnCodegenCache;
+    std::string fnCodegenKey;
+    if(tapkCache.enabled){
+        fnCodegenKey=tapkCache.keyFor("program-codegen","v1");
+        std::string payload;
+        if(tapkCache.load("program-codegen",fnCodegenKey,payload)){
+            CacheReader reader(payload);
+            cacheDeser(reader,fnCodegenEntries);
+            if(!reader.done())fnCodegenEntries.clear();
+        }
+        fnCodegenCache.entries=&fnCodegenEntries;
+    }
+    auto funcs=compileProgram(result.functions,result.globals,true,false,false,false,false,
+                              tapkCache.enabled?&fnCodegenCache:nullptr);
+    if(tapkCache.enabled){
+        std::cerr<<"aster build-t-apk: cache program-codegen "
+                 <<fnCodegenCache.hits<<" hit / "
+                 <<fnCodegenCache.misses<<" miss\n";
+        if(fnCodegenCache.misses>0){
+            CacheWriter writer;
+            cacheSer(writer,fnCodegenEntries);
+            tapkCache.store("program-codegen",fnCodegenKey,writer.buf);
+        }
+    }
     if(funcs.empty())throw Error("build-t-apk produced no functions");
     std::string tempObj=output+".aster-tmp.o";
     std::string tempRuntimeObj=output+".aster-tmp-runtime.o";
@@ -21381,6 +22914,34 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         // String literals rename apart from both other TUs, the
         // same way the bootstrap rename above does.
         auto compileRegisterTu=[&](const std::string& source){
+            // Phase 2: register TU object cache (same shape as
+            // runtime-tu: source hash -> object bytes). The
+            // filtered regeneration is a different source, hence
+            // a different entry; both hit on a hot build.
+            std::string registerKey;
+            if(tapkCache.enabled){
+                registerKey=tapkCache.keyFor("register-tu",
+                    (debugLog?"debug-log|":"release|")+
+                    aster::sha256Hex(source));
+                std::string payload;
+                if(tapkCache.load("register-tu",registerKey,payload)){
+                    CacheReader reader(payload);
+                    std::vector<uint8_t> objectBytes=reader.bytes();
+                    if(reader.done()&&!objectBytes.empty()){
+                        std::ofstream out(tempRegisterObj,
+                                          std::ios::binary);
+                        out.write(reinterpret_cast<const char*>(
+                                      objectBytes.data()),
+                                  (std::streamsize)objectBytes.size());
+                        out.flush();
+                        if(out){
+                            std::cerr<<"aster build-t-apk: cache "
+                                "register-tu hit\n";
+                            return;
+                        }
+                    }
+                }
+            }
             Parser regParser(source,false,"",nullptr,
                              "<p7-register>");
             regParser.parse();
@@ -21429,6 +22990,18 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                             "no functions");
             writeObject(tempRegisterObj,regFuncs,
                         regParser.globals,true);
+            if(!registerKey.empty()){
+                std::string objectBytes;
+                if(TApkCache::readWholeFile(tempRegisterObj,
+                                            objectBytes)&&
+                   !objectBytes.empty()){
+                    CacheWriter writer;
+                    writer.bytes(std::vector<uint8_t>(
+                        objectBytes.begin(),objectBytes.end()));
+                    tapkCache.store("register-tu",registerKey,
+                                    writer.buf);
+                }
+            }
             g_structs=savedStructs;g_structIndex=savedStructIndex;
             g_enums=savedEnums;g_enumIndex=savedEnumIndex;
             g_enumConsts=savedEnumConsts;g_typeAlias=savedTypeAlias;
@@ -21572,11 +23145,85 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         // been copied into it) disables slot pruning entirely; a
         // kept reference to a class's vtable value outside its
         // init_class (class-as-value escape) exempts that class.
+        std::vector<std::string> exportNames;
+        // Phase 2: joint link cache. Key covers every object
+        // file's fresh content hash (objects are rewritten in
+        // place, so the memoised fileHash must not be used),
+        // soname, needed libraries, gc/strip/export flags and
+        // the keep/export/weak name lists; payload is the .so
+        // bytes plus the GcReport the fixpoint reads. A hot
+        // build hits all iterations; editing one function
+        // changes the program object and misses, as it must.
+        auto linkCached=[&](
+                const std::vector<std::string>& objs,
+                const std::vector<std::string>& needed,
+                const std::vector<std::string>& gcKeep,
+                const std::vector<std::string>& weakAll){
+            std::string linkKey;
+            if(tapkCache.enabled){
+                CacheWriter kw;
+                bool cacheable=true;
+                for(const auto& obj:objs){
+                    std::string bytes;
+                    if(!TApkCache::readWholeFile(obj,bytes)){
+                        cacheable=false;
+                        break;
+                    }
+                    kw.str(aster::sha256Hex(bytes));
+                }
+                if(cacheable){
+                    kw.str("lib"+soName+".so");
+                    cacheSer(kw,needed);
+                    kw.boolean(noGcSections);kw.boolean(noStrip);
+                    kw.boolean(exportAll);
+                    cacheSer(kw,gcKeep);
+                    if(!exportAll)cacheSer(kw,exportNames);
+                    cacheSer(kw,weakAll);
+                    linkKey=tapkCache.keyFor("joint-link",kw.buf);
+                }
+                std::string payload;
+                if(!linkKey.empty()&&
+                   tapkCache.load("joint-link",linkKey,payload)){
+                    CacheReader reader(payload);
+                    std::vector<uint8_t> soBytes=reader.bytes();
+                    aster::GcReport report;
+                    cacheDeser(reader,report);
+                    if(reader.done()&&!soBytes.empty()){
+                        std::ofstream out(tempSo,std::ios::binary);
+                        out.write(reinterpret_cast<const char*>(
+                                      soBytes.data()),
+                                  (std::streamsize)soBytes.size());
+                        out.flush();
+                        if(out){
+                            gcReport=std::move(report);
+                            std::cerr<<"aster build-t-apk: cache "
+                                "joint-link hit\n";
+                            return;
+                        }
+                    }
+                }
+            }
+            linkSharedObjects(objs,tempSo,"lib"+soName+".so",
+                              needed,4096,!noGcSections,!noStrip,
+                              false,gcKeep,&gcReport,
+                              exportAll?nullptr:&exportNames,
+                              weakAll);
+            if(!linkKey.empty()){
+                std::string soBytes;
+                if(TApkCache::readWholeFile(tempSo,soBytes)&&
+                   !soBytes.empty()){
+                    CacheWriter writer;
+                    writer.bytes(std::vector<uint8_t>(
+                        soBytes.begin(),soBytes.end()));
+                    cacheSer(writer,gcReport);
+                    tapkCache.store("joint-link",linkKey,writer.buf);
+                }
+            }
+        };
         std::set<std::string> slotWeak;
         bool slotPruneDisabled=false;
         std::string slotPruneNote;
         size_t dispatchedSlots=0;
-        std::vector<std::string> exportNames;
         for(size_t iter=0;;++iter){
             if(iter>peers.size()+32)
                 throw Error("build-t-apk: peer reachability "
@@ -21597,26 +23244,24 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             for(size_t i:keptPeers)
                 if(!p7StaticHolder(peers[i]))
                     exportNames.push_back(peerRegisterSymbol(i));
-            linkSharedObjects(linkObjs,tempSo,"lib"+soName+".so",
-                              useRuntime
-                                  ? std::vector<std::string>{
-                                        "liblog.so","libc.so","libdl.so"}
-                                  : std::vector<std::string>{
-                                        "liblog.so","libandroid.so",
-                                        "libc.so","libm.so","libdl.so"},
-                              4096,!noGcSections,!noStrip,false,gcKeep,
-                              &gcReport,
-                              exportAll?nullptr:&exportNames,
-                              [&]{
-                                  std::vector<std::string> all=gcWeak;
-                                  all.insert(all.end(),slotWeak.begin(),
-                                             slotWeak.end());
-                                  if(jointGc)
-                                      for(const auto& kv:glueMethod)
-                                          if(!keptGlue.count(kv.first))
-                                              all.push_back(kv.first);
-                                  return all;
-                              }());
+            linkCached(linkObjs,
+                       useRuntime
+                           ? std::vector<std::string>{
+                                 "liblog.so","libc.so","libdl.so"}
+                           : std::vector<std::string>{
+                                 "liblog.so","libandroid.so",
+                                 "libc.so","libm.so","libdl.so"},
+                       gcKeep,
+                       [&]{
+                           std::vector<std::string> all=gcWeak;
+                           all.insert(all.end(),slotWeak.begin(),
+                                      slotWeak.end());
+                           if(jointGc)
+                               for(const auto& kv:glueMethod)
+                                   if(!keptGlue.count(kv.first))
+                                       all.push_back(kv.first);
+                           return all;
+                       }());
             tapkTimer.mark("joint-link");
             if(!noGcSections&&gcReport.skipped)
                 throw Error("build-t-apk: gc-sections skipped ("+
@@ -22014,21 +23659,17 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 for(const auto& kv:glueMethod)
                     if(!keptGlue.count(kv.first))
                         weakAll.push_back(kv.first);
-                linkSharedObjects(linkObjs,tempSo,
-                                  "lib"+soName+".so",
-                                  useRuntime
-                                      ? std::vector<std::string>{
-                                            "liblog.so","libc.so",
-                                            "libdl.so"}
-                                      : std::vector<std::string>{
-                                            "liblog.so",
-                                            "libandroid.so",
-                                            "libc.so","libm.so",
-                                            "libdl.so"},
-                                  4096,!noGcSections,!noStrip,
-                                  false,gcKeep,&gcReport,
-                                  exportAll?nullptr:&exportNames,
-                                  weakAll);
+                linkCached(linkObjs,
+                           useRuntime
+                               ? std::vector<std::string>{
+                                     "liblog.so","libc.so",
+                                     "libdl.so"}
+                               : std::vector<std::string>{
+                                     "liblog.so",
+                                     "libandroid.so",
+                                     "libc.so","libm.so",
+                                     "libdl.so"},
+                           gcKeep,weakAll);
                 if(gcReport.skipped)
                     throw Error("build-t-apk: gc-sections "
                                 "skipped after register filter ("+
@@ -22766,7 +24407,7 @@ static int runBuildJavaDex(int argc,char**argv){
     for(const auto& dep:deps){
         aster::binding::Archive archive=
             aster::binding::readArchive(dep,true);
-        table.addArchive(archive);
+        table.addArchive(std::move(archive));
     }
     const std::string jarPath=
         aster::binding::findAndroidJar(androidJar,minSdk);

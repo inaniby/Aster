@@ -27,18 +27,28 @@ const uint32_t kK[64] = {
 std::string sha256Hex(const uint8_t* data, size_t size) {
     uint32_t h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
                      0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
-    std::vector<uint8_t> msg(data, data + size);
+    // No whole-message copy (2026-12-15 cache phase 2): full
+    // blocks read in place; only the padded tail is materialised.
     uint64_t bitLen = uint64_t(size) * 8;
-    msg.push_back(0x80);
-    while (msg.size() % 64 != 56) msg.push_back(0);
-    for (int i = 7; i >= 0; --i) msg.push_back(uint8_t(bitLen >> (8 * i)));
-    for (size_t block = 0; block < msg.size(); block += 64) {
+    uint8_t tail[128];
+    size_t tailLen = size % 64;
+    if (tailLen) std::memcpy(tail, data + size - tailLen, tailLen);
+    tail[tailLen++] = 0x80;
+    size_t tailTotal = tailLen <= 56 ? 64 : 128;
+    while (tailLen < tailTotal - 8) tail[tailLen++] = 0;
+    for (int i = 7; i >= 0; --i)
+        tail[tailLen++] = uint8_t(bitLen >> (8 * i));
+    size_t total = size - (size % 64) + tailTotal;
+    for (size_t block = 0; block < total; block += 64) {
+        const uint8_t* src = block < size - (size % 64)
+                                 ? data + block
+                                 : tail + (block - (size - (size % 64)));
         uint32_t w[64];
         for (int i = 0; i < 16; ++i)
-            w[i] = (uint32_t(msg[block + 4 * i]) << 24) |
-                   (uint32_t(msg[block + 4 * i + 1]) << 16) |
-                   (uint32_t(msg[block + 4 * i + 2]) << 8) |
-                   uint32_t(msg[block + 4 * i + 3]);
+            w[i] = (uint32_t(src[4 * i]) << 24) |
+                   (uint32_t(src[4 * i + 1]) << 16) |
+                   (uint32_t(src[4 * i + 2]) << 8) |
+                   uint32_t(src[4 * i + 3]);
         for (int i = 16; i < 64; ++i) {
             uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^
                           (w[i - 15] >> 3);

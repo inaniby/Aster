@@ -241,7 +241,7 @@ static uint32_t crc32(const uint8_t* p, size_t n) {
 struct SHA256 {
     uint32_t h[8] = {0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u};
     uint64_t len = 0; uint8_t buf[64]; int blen = 0;
-    void block() {
+    void block(const uint8_t* src) {
         static const uint32_t K[64] = {
             0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
             0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
@@ -252,7 +252,7 @@ struct SHA256 {
             0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
             0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2};
         uint32_t w[64];
-        auto rd = [&](int i) -> uint32_t { return ((uint32_t)buf[i*4]<<24)|((uint32_t)buf[i*4+1]<<16)|((uint32_t)buf[i*4+2]<<8)|buf[i*4+3]; };
+        auto rd = [&](int i) -> uint32_t { return ((uint32_t)src[i*4]<<24)|((uint32_t)src[i*4+1]<<16)|((uint32_t)src[i*4+2]<<8)|src[i*4+3]; };
         for (int i = 0; i < 16; ++i) w[i] = rd(i);
         for (int i = 16; i < 64; ++i) { uint32_t s0=rotr(w[i-15],7)^rotr(w[i-15],18)^(w[i-15]>>3); uint32_t s1=rotr(w[i-2],17)^rotr(w[i-2],19)^(w[i-2]>>10); w[i]=w[i-16]+s0+w[i-7]+s1; }
         uint32_t a=h[0],b=h[1],c=h[2],d=h[3],e=h[4],f=h[5],g=h[6],hh=h[7];
@@ -264,8 +264,19 @@ struct SHA256 {
         h[0]+=a;h[1]+=b;h[2]+=c;h[3]+=d;h[4]+=e;h[5]+=f;h[6]+=g;h[7]+=hh;
     }
     void upd(const uint8_t* p, size_t n) {
+        // Block-at-a-time (2026-12-15 cache phase 2): the cache
+        // hashes tens of MB of payloads per hot build; the old
+        // byte-at-a-time loop dominated several stage timings.
         len += n;
-        while (n--) { buf[blen++] = *p++; if (blen == 64) { block(); blen = 0; } }
+        if (blen) {
+            size_t take = 64 - (size_t)blen;
+            if (take > n) take = n;
+            std::memcpy(buf + blen, p, take);
+            blen += (int)take; p += take; n -= take;
+            if (blen == 64) { block(buf); blen = 0; }
+        }
+        while (n >= 64) { block(p); p += 64; n -= 64; }
+        if (n) { std::memcpy(buf, p, n); blen = (int)n; }
     }
     std::vector<uint8_t> fin() {
         uint64_t bits = len * 8; uint8_t pad = (len % 64 < 56) ? 56 - (uint8_t)(len % 64) : 120 - (uint8_t)(len % 64);
@@ -442,7 +453,29 @@ static std::vector<uint8_t> rsaSign(const std::vector<uint8_t>& hash, const Sign
     memcpy(&em[p], kSha256DigestInfo, sizeof(kSha256DigestInfo));
     memcpy(&em[p + sizeof(kSha256DigestInfo)], hash.data(), hash.size());
     Big mm = Big::fromBE(em.data(), em.size());
-    Big s = modExp(mm, D, N);
+    // RSA CRT (phase 2): with p/q/dp/dq/qinv present (the debug
+    // key and any full PKCS#1 private key), two half-size
+    // exponentiations replace the full-size one (~4x less work;
+    // signing was most of the packaging stage). The result is
+    // the same integer modExp(mm, D, N) returns; buildApk's
+    // self-verification checks every signature regardless.
+    Big s;
+    bool crt = !key.p.empty() && !key.q.empty() && !key.dp.empty() &&
+               !key.dq.empty() && !key.qinv.empty();
+    if (crt) {
+        Big P = bigFromBE(key.p), Q = bigFromBE(key.q);
+        Big m1 = modExp(mod(mm, P), bigFromBE(key.dp), P);
+        Big m2 = modExp(mod(mm, Q), bigFromBE(key.dq), Q);
+        // h = qinv * (m1 - m2) mod p, with m2 reduced mod p first
+        // so the subtraction stays nonnegative.
+        Big m2p = mod(m2, P);
+        Big diff = cmp(m1, m2p) >= 0 ? sub(m1, m2p)
+                                      : sub(add(m1, P), m2p);
+        Big h = mod(mul(bigFromBE(key.qinv), diff), P);
+        s = add(m2, mul(h, Q));
+    } else {
+        s = modExp(mm, D, N);
+    }
     std::vector<uint8_t> sig = s.toBE();
     // PKCS#1 v1.5 signatures are fixed-width: exactly k (the modulus size in
     // bytes), left zero-padded. A bare BigInt rendering strips leading zero

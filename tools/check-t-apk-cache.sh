@@ -12,6 +12,22 @@
 #               maps fingerprint and the binding-table fingerprint
 #   d8          dependency-archive DEX conversion
 #   runtime-tu  the runtime TU object
+# Phase 2 units (same keying discipline):
+#   degrade-models  pass-1 names + pass-2 peer models; key is the
+#               program signature fingerprint (member signatures,
+#               no bodies) + table fingerprint + package
+#   derive-peers    peers + the exact result.functions mutation
+#               delta (rewritten bodies, appended externals,
+#               erased placeholders) + captured log
+#   bootstrap       post-merge bootstrap functions/globals AST
+#   program-codegen per-function CompiledFunction map; key is
+#               tables fingerprint + serialised function AST, so
+#               a one-line body edit misses one function
+#   register-tu     register TU object (both register sources)
+#   joint-link      .so bytes + GcReport per fixpoint iteration
+# A body-only edit (string literal) hits degrade-models,
+# derive-peers and bootstrap, misses one codegen function and
+# the joint link (program object changed).
 # Entries live in --cache-dir (default .aster-t-cache next to the
 # output APK; ASTER_CACHE_DIR overrides, --no-cache disables).
 # Every entry carries a payload sha256; a corrupt or mismatched
@@ -98,11 +114,17 @@ grep -Eq "degrade cache hits=[1-9][0-9]* misses=0" "$WORK/hot.out" \
     || { cat "$WORK/hot.out"; fail "hot build did not hit degrade cache"; }
 grep -q "cache runtime-tu hit" "$WORK/hot.out" \
     || { cat "$WORK/hot.out"; fail "hot build did not hit runtime-tu cache"; }
+for unit in degrade-models derive-peers bootstrap register-tu joint-link; do
+    grep -q "cache $unit hit" "$WORK/hot.out" \
+        || { cat "$WORK/hot.out"; fail "hot build did not hit $unit cache"; }
+done
+grep -Eq "cache program-codegen [1-9][0-9]* hit / 0 miss" "$WORK/hot.out" \
+    || { cat "$WORK/hot.out"; fail "hot build did not fully hit program-codegen cache"; }
 [ "$(sha "$WORK/cold.apk")" = "$(sha "$WORK/hot.apk")" ] \
     || fail "hot APK differs from cold APK"
 "$ASTER" verify-t-apk "$WORK/hot.apk" > "$WORK/hot.verify" 2>&1 \
     || { cat "$WORK/hot.verify"; fail "hot APK verify"; }
-pass "cold/hot byte-identical, degrade+runtime-tu hit, verify PASS"
+pass "cold/hot byte-identical, all cache units hit, verify PASS"
 
 # --no-cache: no cache reads/writes, same bytes.
 build "--no-cache" "$WORK/nocache.apk" "$WORK/nocache.out"
@@ -131,6 +153,29 @@ build "--no-cache" "$WORK/edit-nocache.apk" "$WORK/edit-nocache.out"
     || { cat "$WORK/edit.verify"; fail "edited APK verify"; }
 cp "$WORK/leaf.bak" "$WORK/leaf.t"
 pass "one-line edit: one fragment miss, bytes match --no-cache, verify PASS"
+
+# Editing a string literal in a method body: signature-keyed
+# units (degrade-models, derive-peers, bootstrap) still hit,
+# program-codegen misses at most the edited function (a
+# string literal lives in a global, so it may miss none), and the
+# cached bytes match a --no-cache build of the edited input.
+sed 's/"hi"/"yo"/' "$WORK/probe.t" > "$WORK/probe2.t"
+cp "$WORK/probe.t" "$WORK/probe.bak"
+cp "$WORK/probe2.t" "$WORK/probe.t"
+build "--cache-dir $WORK/cache" "$WORK/str.apk" "$WORK/str.out"
+for unit in degrade-models derive-peers bootstrap; do
+    grep -q "cache $unit hit" "$WORK/str.out" \
+        || { cat "$WORK/str.out"; fail "string edit did not hit $unit cache"; }
+done
+grep -Eq "cache program-codegen [1-9][0-9]* hit / [0-9] miss" "$WORK/str.out" \
+    || { cat "$WORK/str.out"; fail "string edit codegen misses not small"; }
+[ "$(sha "$WORK/str.apk")" != "$(sha "$WORK/cold.apk")" ] \
+    || fail "string-edited APK identical to pre-edit APK"
+build "--no-cache" "$WORK/str-nocache.apk" "$WORK/str-nocache.out"
+[ "$(sha "$WORK/str.apk")" = "$(sha "$WORK/str-nocache.apk")" ] \
+    || fail "string-edited cached APK differs from --no-cache APK"
+cp "$WORK/probe.bak" "$WORK/probe.t"
+pass "string-literal edit: models/derive/bootstrap hit, bytes match --no-cache"
 
 # Corrupt cache entries fall back to recompute, never a wrong
 # package: flip a payload byte in every entry.

@@ -486,12 +486,12 @@ walkedDone:
         BindingTable table;
         size_t before = 0;
         for (const Archive& a : archives) {
-            table.addArchive(a);
+            table.addArchive(Archive(a));
             before = table.classes().size();
         }
         CHECK(before == 3591, "table classes %zu", before);
         // Re-adding an identical archive merges.
-        table.addArchive(archives[0]);
+        table.addArchive(Archive(archives[0]));
         CHECK(table.classes().size() == 3591, "identical duplicate merges");
         const ClassFile* activity =
             table.findClass("androidx/appcompat/app/AppCompatActivity");
@@ -536,7 +536,7 @@ walkedDone:
             std::printf("android.jar=%s\n", jar.c_str());
             Archive platform = readArchive(jar, false);
             BindingTable table;
-            table.addArchive(platform);
+            table.addArchive(std::move(platform));
             CHECK(table.findClass("android/app/Activity") != nullptr,
                   "android/app/Activity present");
             CHECK(table.findMethod("android/app/Activity", "onCreate",

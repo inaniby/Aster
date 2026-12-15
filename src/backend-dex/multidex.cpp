@@ -876,7 +876,7 @@ std::vector<std::vector<DexClass>> partitionDexClasses(
 }
 
 DexGcResult pruneDexClasses(
-    std::vector<DexClass> classes,
+    const std::vector<DexClass>& classes,
     const std::vector<std::string>& rootBinaryNames,
     const std::map<std::string, std::string>& rootReasons) {
     detail::validateClassSet(classes);
@@ -1242,7 +1242,7 @@ DexMemberGcReport pruneDexMembers(
     return report;
 }
 
-DexJointResult pruneDexJoint(std::vector<DexClass> classes,
+DexJointResult pruneDexJoint(const std::vector<DexClass>& classes,
                              const DexJointOptions& options) {
     constexpr uint32_t kPublic = 0x0001, kPrivate = 0x0002,
                        kProtected = 0x0004, kStatic = 0x0008,

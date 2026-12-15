@@ -144,7 +144,12 @@ class BindingTable {
   public:
     // Load archives into the table. Duplicate classes with identical
     // bytes merge; different bytes are an error naming both origins.
-    void addArchive(Archive archive);
+    // Phase 2: the archive is consumed -- its classes move into the
+    // table (no deep copy of every ClassFile) and archives() keeps
+    // only the metadata shell (path/packaged/R entries/manifest/
+    // entry names/service providers, classes empty). Callers that
+    // need the classes afterwards read classes().
+    void addArchive(Archive&& archive);
     void addClass(ClassFile cls);
     // App-priority insert (P7g extra_java): when the binary name
     // is already defined, the new definition replaces it in

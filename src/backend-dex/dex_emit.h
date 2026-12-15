@@ -67,7 +67,7 @@ struct DexGcResult {
     DexGcReport report;
 };
 DexGcResult pruneDexClasses(
-    std::vector<DexClass> classes,
+    const std::vector<DexClass>& classes,
     const std::vector<std::string>& rootBinaryNames,
     const std::map<std::string, std::string>& rootReasons = {});
 
@@ -170,7 +170,7 @@ struct DexJointResult {
     std::set<std::tuple<std::string, std::string, std::string>>
         keptFields;
 };
-DexJointResult pruneDexJoint(std::vector<DexClass> classes,
+DexJointResult pruneDexJoint(const std::vector<DexClass>& classes,
                              const DexJointOptions& options);
 
 // Partition + emit. classes[0] of the result is classes.dex.
