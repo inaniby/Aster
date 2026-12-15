@@ -121,6 +121,7 @@ OLD_NO_SEEDCLEAR=0
 OLD_NO_EXCRELEASE=0
 OLD_NO_TEXTLIST=0
 OLD_NO_SLIM6=0
+OLD_NO_SIGSCHEMES=0
 if [ -n "${ASTER_OLD:-}" ]; then
     if ! "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--no-gc-sections"; then
         OLD_NO_NATIVE_GC=1
@@ -184,8 +185,17 @@ if [ -n "${ASTER_OLD:-}" ]; then
     if ! grep -aq "__aster_cn_t_textlist_add" "$ASTER_OLD"; then
         OLD_NO_TEXTLIST=1
     fi
-    if ! grep -aq "resources.arsc pruned" "$ASTER_OLD"; then
+    # (The log line is built as "resources.arsc " << "pruned
+    # (no app resource referenced)", so probe the contiguous
+    # second half -- "resources.arsc pruned" never appears in
+    # the binary and the old leg ran against slim6 binaries.)
+    if ! grep -aq "pruned (no app resource referenced)" "$ASTER_OLD"; then
         OLD_NO_SLIM6=1
+    fi
+    # Signing schemes by minSdk (section 25): the
+    # --sign-schemes flag in build-t-apk help is the probe.
+    if ! "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--sign-schemes"; then
+        OLD_NO_SIGSCHEMES=1
     fi
 fi
 
@@ -2474,6 +2484,250 @@ if [ -n "${ASTER_OLD:-}" ] && [ "$OLD_NO_SLIM6" -eq 1 ]; then
         "$WORK/slim6probe-old-unzip/lib/arm64-v8a/libslim6probe.so" \
         || fail "old slim6probe .so unexpectedly lacks submit kinds"
     pass "old binary: arsc + shadow + all submit kinds (old-fail shape)"
+fi
+
+
+# --- 25. signing schemes by minSdk (2026-12-15) ----------------
+# Template signature was 4,794 B of 28,356: v1 entries ~1,820 +
+# v2 pair 1,465 + v3 pair 1,477 + block frame, each scheme
+# carrying its own certificate + RSA-2048 signature. Platform
+# rules: below API 24 only v1 verifies; API 24..27 verify v2
+# and ignore v3; API 28+ verify v3 if present, else v2. The
+# template declares minSdk 26, so v1 (no installable device
+# reads it) and v3 (same, and no rotation lineage) were dead
+# bytes. Default is now the minimal covering set (v1 iff
+# minSdk<24, v2 always, v3 iff minSdk>=28); --sign-schemes
+# overrides (2,3 = rotation opt-in) and a subset missing a
+# required scheme is refused by name. The independent
+# verifier derives the requirement from the manifest minSdk
+# + signing-block pair IDs; mutants below (v1 stripped from
+# a minSdk-21 package, v2 pair stripped from a minSdk-26
+# v2+v3 package) passed the old verifier and must fail the
+# new one by name.
+cat > "$WORK/sigprobe.py" <<'SIGPYEOF'
+import struct, sys, zipfile
+path = sys.argv[1]
+data = open(path, 'rb').read()
+z = zipfile.ZipFile(path)
+names = z.namelist()
+eocd = data.rfind(b'PK\x05\x06')
+cd = struct.unpack('<I', data[eocd+16:eocd+20])[0]
+pairs = []
+if data[cd-16:cd] == b'APK Sig Block 42':
+    size = struct.unpack('<Q', data[cd-24:cd-16])[0]
+    start = cd - (size + 8)
+    off = start + 8
+    while off < cd - 24:
+        pairlen = struct.unpack('<Q', data[off:off+8])[0]
+        pairs.append(struct.unpack('<I', data[off+8:off+12])[0])
+        off += pairlen + 8
+print("v1", 1 if any(n.startswith("META-INF/") for n in names) else 0)
+print("v2", 1 if 0x7109871a in pairs else 0)
+print("v3", 1 if 0xf05368c0 in pairs else 0)
+SIGPYEOF
+cat > "$WORK/sigmutant.py" <<'SIGPYEOF'
+import struct, sys
+mode, src, dst = sys.argv[1], sys.argv[2], sys.argv[3]
+data = bytearray(open(src, 'rb').read())
+eocd = data.rfind(b'PK\x05\x06')
+cd = struct.unpack('<I', data[eocd+16:eocd+20])[0]
+cdsize = struct.unpack('<I', data[eocd+12:eocd+16])[0]
+size = struct.unpack('<Q', data[cd-24:cd-16])[0]
+sbstart = cd - (size + 8)
+if mode == "strip-v2-pair":
+    off = sbstart + 8
+    keep = bytearray()
+    while off < cd - 24:
+        pairlen = struct.unpack('<Q', data[off:off+8])[0]
+        pid = struct.unpack('<I', data[off+8:off+12])[0]
+        if pid != 0x7109871a:
+            keep += data[off:off+pairlen+8]
+        off += pairlen + 8
+    block = bytearray()
+    newsize = len(keep) + 24
+    block += struct.pack('<Q', newsize) + keep
+    block += struct.pack('<Q', newsize) + b'APK Sig Block 42'
+    out = data[:sbstart] + block + data[cd:]
+    neweocd = len(out) - 22
+    struct.pack_into('<I', out, neweocd+16, sbstart + len(block))
+    open(dst, 'wb').write(out)
+elif mode == "strip-signing-block":
+    # Drop the whole Signing Block: a v1-only package whose
+    # manifest still targets API 35 (Android 11+ refuses it).
+    out = bytearray(data[:sbstart] + data[cd:])
+    struct.pack_into('<I', out, len(out)-22+16, sbstart)
+    open(dst, 'wb').write(out)
+elif mode == "strip-v1-entries":
+    # Rebuild local entries + CD without META-INF, keeping the
+    # signing block bytes verbatim (digests go stale; the
+    # independent verifier checks presence/shape, which is
+    # exactly the surface under test).
+    entries = []
+    p = 0
+    while p < sbstart:
+        assert data[p:p+4] == b'PK\x03\x04'
+        nl, el = struct.unpack('<HH', data[p+26:p+30])
+        csize = struct.unpack('<I', data[p+18:p+22])[0]
+        name = bytes(data[p+30:p+30+nl]).decode()
+        entries.append((name, bytes(data[p:p+30+nl+el+csize])))
+        p += 30 + nl + el + csize
+    cdentries = {}
+    p = cd
+    while p < cd + cdsize:
+        assert data[p:p+4] == b'PK\x01\x02'
+        nl, el, cl = struct.unpack('<HHH', data[p+28:p+34])
+        name = bytes(data[p+46:p+46+nl]).decode()
+        cdentries[name] = bytearray(data[p:p+46+nl+el+cl])
+        p += 46 + nl + el + cl
+    out = bytearray()
+    newcd = bytearray()
+    count = 0
+    for name, blob in entries:
+        if name.startswith("META-INF/"):
+            continue
+        rec = cdentries[name]
+        struct.pack_into('<I', rec, 42, len(out))
+        out += blob
+        newcd += rec
+        count += 1
+    out += data[sbstart:cd]
+    cdoff = len(out)
+    out += newcd
+    out += struct.pack('<IHHHHIIH', 0x06054b50, 0, 0, count, count,
+                       len(newcd), cdoff, 0)
+    open(dst, 'wb').write(out)
+SIGPYEOF
+sigbuild() {
+    out=$1; shift
+    "$ASTER" build-t-apk --carrier activity \
+        --package com.example.sig_probe --label sig --so-name sig \
+        "$@" "$WORK/probe.t" -o "$out" > "$out.log" 2>&1
+}
+sigbuild "$WORK/sig-default.apk" \
+    || { cat "$WORK/sig-default.apk.log"; fail "sig default build"; }
+python3 "$WORK/sigprobe.py" "$WORK/sig-default.apk" > "$WORK/sig-default.probe"
+grep -q "^v1 0$" "$WORK/sig-default.probe" \
+    || fail "minSdk 26 default still carries v1"
+grep -q "^v2 1$" "$WORK/sig-default.probe" \
+    || fail "minSdk 26 default lacks v2"
+grep -q "^v3 0$" "$WORK/sig-default.probe" \
+    || fail "minSdk 26 default still carries v3"
+"$ASTER" verify-t-apk "$WORK/sig-default.apk" \
+    > "$WORK/sig-default.verify" 2>&1 \
+    || { cat "$WORK/sig-default.verify"; fail "sig default verify-t-apk"; }
+grep -q "signing schemes cover minSdk range" "$WORK/sig-default.verify" \
+    || fail "verify-t-apk lacks scheme coverage check"
+"$ASTER" verify-apk "$WORK/sig-default.apk" >/dev/null 2>&1 \
+    || fail "sig default verify-apk"
+sigbuild "$WORK/sig-triple.apk" --sign-schemes 1,2,3 \
+    || { cat "$WORK/sig-triple.apk.log"; fail "sig triple build"; }
+python3 "$WORK/sigprobe.py" "$WORK/sig-triple.apk" > "$WORK/sig-triple.probe"
+grep -q "^v1 1$" "$WORK/sig-triple.probe" \
+    && grep -q "^v2 1$" "$WORK/sig-triple.probe" \
+    && grep -q "^v3 1$" "$WORK/sig-triple.probe" \
+    || fail "--sign-schemes 1,2,3 did not triple-sign"
+"$ASTER" verify-t-apk "$WORK/sig-triple.apk" >/dev/null 2>&1 \
+    || fail "sig triple verify-t-apk"
+"$ASTER" verify-apk "$WORK/sig-triple.apk" >/dev/null 2>&1 \
+    || fail "sig triple verify-apk"
+[ "$(stat -c%s "$WORK/sig-default.apk")" -lt \
+  "$(stat -c%s "$WORK/sig-triple.apk")" ] \
+    || fail "v2-only package is not smaller than triple-signed"
+if sigbuild "$WORK/sig-bad.apk" --sign-schemes 3; then
+    fail "--sign-schemes 3 at minSdk 26 was accepted"
+fi
+grep -q "scheme 2 is required" "$WORK/sig-bad.apk.log" \
+    || { cat "$WORK/sig-bad.apk.log"; \
+         fail "refusal does not name scheme 2"; }
+# v1-only targeting API 30+ is refused (Android 11 rule),
+# however old minSdk is.
+if sigbuild "$WORK/sig-bad2.apk" --min-sdk 21 --target-sdk 35 \
+        --sign-schemes 1; then
+    fail "--sign-schemes 1 at targetSdk 35 was accepted"
+fi
+grep -q "Android 11" "$WORK/sig-bad2.apk.log" \
+    || { cat "$WORK/sig-bad2.apk.log"; \
+         fail "v1-only refusal does not name Android 11"; }
+sigbuild "$WORK/sig-21.apk" --min-sdk 21 \
+    || { cat "$WORK/sig-21.apk.log"; fail "sig minSdk21 build"; }
+python3 "$WORK/sigprobe.py" "$WORK/sig-21.apk" > "$WORK/sig-21.probe"
+grep -q "^v1 1$" "$WORK/sig-21.probe" \
+    && grep -q "^v2 1$" "$WORK/sig-21.probe" \
+    && grep -q "^v3 0$" "$WORK/sig-21.probe" \
+    || fail "minSdk 21 default is not v1+v2"
+"$ASTER" verify-t-apk "$WORK/sig-21.apk" >/dev/null 2>&1 \
+    || fail "sig minSdk21 verify-t-apk"
+"$ASTER" verify-apk "$WORK/sig-21.apk" >/dev/null 2>&1 \
+    || fail "sig minSdk21 verify-apk"
+sigbuild "$WORK/sig-28.apk" --min-sdk 28 \
+    || { cat "$WORK/sig-28.apk.log"; fail "sig minSdk28 build"; }
+python3 "$WORK/sigprobe.py" "$WORK/sig-28.apk" > "$WORK/sig-28.probe"
+grep -q "^v1 0$" "$WORK/sig-28.probe" \
+    && grep -q "^v2 1$" "$WORK/sig-28.probe" \
+    && grep -q "^v3 1$" "$WORK/sig-28.probe" \
+    || fail "minSdk 28 default is not v2+v3"
+"$ASTER" verify-t-apk "$WORK/sig-28.apk" >/dev/null 2>&1 \
+    || fail "sig minSdk28 verify-t-apk"
+"$ASTER" verify-apk "$WORK/sig-28.apk" >/dev/null 2>&1 \
+    || fail "sig minSdk28 verify-apk"
+# Mutants: required scheme stripped after signing.
+python3 "$WORK/sigmutant.py" strip-v1-entries \
+    "$WORK/sig-21.apk" "$WORK/sig-21-mutant.apk"
+if "$ASTER" verify-t-apk "$WORK/sig-21-mutant.apk" \
+        > "$WORK/sig-21-mutant.verify" 2>&1; then
+    fail "minSdk 21 package without v1 passed verify-t-apk"
+fi
+grep -q "verifies v1 only" "$WORK/sig-21-mutant.verify" \
+    || fail "minSdk 21 mutant failure does not name v1"
+sigbuild "$WORK/sig-23.apk" --sign-schemes 2,3 \
+    || { cat "$WORK/sig-23.apk.log"; fail "sig 2,3 build"; }
+python3 "$WORK/sigmutant.py" strip-v2-pair \
+    "$WORK/sig-23.apk" "$WORK/sig-23-mutant.apk"
+if "$ASTER" verify-t-apk "$WORK/sig-23-mutant.apk" \
+        > "$WORK/sig-23-mutant.verify" 2>&1; then
+    fail "minSdk 26 v3-only package passed verify-t-apk"
+fi
+grep -q "ignores v3" "$WORK/sig-23-mutant.verify" \
+    || fail "v3-only mutant failure does not name the rule"
+python3 "$WORK/sigmutant.py" strip-signing-block \
+    "$WORK/sig-21.apk" "$WORK/sig-21-v1only.apk"
+if "$ASTER" verify-t-apk "$WORK/sig-21-v1only.apk" \
+        > "$WORK/sig-21-v1only.verify" 2>&1; then
+    fail "v1-only targetSdk-35 package passed verify-t-apk"
+fi
+grep -q "Android 11" "$WORK/sig-21-v1only.verify" \
+    || fail "v1-only mutant failure does not name Android 11"
+pass "signing schemes by minSdk: v2-only default at 26, triple opt-in, refusals + mutants named"
+if [ -n "${ASTER_OLD:-}" ] && [ "$OLD_NO_SIGSCHEMES" -eq 1 ]; then
+    # Old binary triple-signs the same probe and its verifier
+    # accepts both mutants (presence-only signing checks) and
+    # rejects the new v2-only package for missing META-INF.
+    "$ASTER_OLD" build-t-apk --carrier activity \
+        --package com.example.sig_probe --label sig --so-name sig \
+        "$WORK/probe.t" -o "$WORK/sig-old.apk" \
+        > "$WORK/sig-old.out" 2>&1 \
+        || { cat "$WORK/sig-old.out"; fail "old sig build"; }
+    python3 "$WORK/sigprobe.py" "$WORK/sig-old.apk" \
+        > "$WORK/sig-old.probe"
+    grep -q "^v1 1$" "$WORK/sig-old.probe" \
+        && grep -q "^v3 1$" "$WORK/sig-old.probe" \
+        || fail "old binary did not triple-sign (old-fail shape gone)"
+    "$ASTER_OLD" verify-t-apk "$WORK/sig-21-mutant.apk" \
+        >/dev/null 2>&1 \
+        || fail "old verifier rejects minSdk21-no-v1 mutant (old-fail shape gone)"
+    "$ASTER_OLD" verify-t-apk "$WORK/sig-23-mutant.apk" \
+        >/dev/null 2>&1 \
+        || fail "old verifier rejects v3-only mutant (old-fail shape gone)"
+    "$ASTER_OLD" verify-t-apk "$WORK/sig-21-v1only.apk" \
+        >/dev/null 2>&1 \
+        || fail "old verifier rejects v1-only mutant (old-fail shape gone)"
+    if "$ASTER_OLD" verify-apk "$WORK/sig-default.apk" \
+            > "$WORK/sig-old-verify.out" 2>&1; then
+        fail "old verify-apk accepts v2-only package (old-fail shape gone)"
+    fi
+    grep -q "META-INF" "$WORK/sig-old-verify.out" \
+        || fail "old verify-apk failure does not name META-INF"
+    pass "old binary: triple-signs, mutants pass, v2-only rejected (old-fail shape)"
 fi
 
 echo "ALL PASS: check-gc-sections"

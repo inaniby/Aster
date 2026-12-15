@@ -117,7 +117,10 @@ echo "[6/10] --sign-mode release signs with an openssl-made key"
 openssl req -x509 -newkey rsa:2048 -keyout "$WORK/release/rel.key.pem" \
     -out "$WORK/release/rel.crt.pem" -days 3650 -nodes \
     -subj "/O=Aster Signing Test/CN=Someone Elses Release Key" -sha256 > /dev/null 2>&1
+# Triple-signed explicitly: the tamper tests below need v1, v2 and
+# v3 all present (the minSdk-21 default is now v1+v2 only).
 "$ASTER_BIN" build-apk "$SO" -o "$WORK/rel.apk" --package com.aster.r --libname r \
+    --sign-schemes 1,2,3 \
     --sign-mode release --keystore "$WORK/release/rel.key.pem" --cert "$WORK/release/rel.crt.pem" > /dev/null
 "$ASTER_BIN" verify-apk "$WORK/rel.apk" > /dev/null
 # the APK must carry the developer's certificate, not Aster's own

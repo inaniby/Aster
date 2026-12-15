@@ -130,7 +130,8 @@ def parse_axml(b):
              "package": None, "versionCode": None, "versionName": None,
              "minSdk": None, "targetSdk": None, "bad_str_attrs": [],
              "icon": None, "icon_type": None,
-             "label": None, "label_type": None, "configChanges": None}
+             "label": None, "label_type": None, "configChanges": None,
+             "extractNativeLibs": None}
     while pos + 8 <= end:
         ctype = _u16(b, pos)
         hsize = _u16(b, pos + 2)
@@ -216,6 +217,7 @@ def parse_axml(b):
                     # resolves to lives in the table, so it is written once.
                     facts["label"] = ad.get("label")
                     facts["label_type"] = adt.get("label")
+                    facts["extractNativeLibs"] = ad.get("extractNativeLibs")
                 elif el["name"] == "meta-data" and ad.get("name") == "android.app.lib_name":
                     facts["lib_name"] = ad.get("value")
                 elif el["name"] == "category" and ad.get("name") == "android.intent.category.LAUNCHER":
@@ -414,9 +416,18 @@ def validate(path, want_pkg=None, want_lib=None, want_abi="arm64-v8a", want_labe
     sos = [n for n in names if n.startswith("lib/") and n.endswith(".so")]
     if not sos: allok = fail("no lib/*.so found"); 
     else: ok("shared object(s): %s" % sos)
-    for m in ("META-INF/MANIFEST.MF", "META-INF/CERT.SF", "META-INF/CERT.RSA"):
-        if m not in names: allok = fail("missing %s" % m)
-        else: ok("%s present" % m)
+    # Signing schemes follow minSdk (2026-12-15): v1 only below
+    # API 24, v2 from 24, v3 from 28. The META-INF trio appears
+    # together or not at all; [5]/[6] verify what is present and
+    # [6] judges the set against the manifest minSdk.
+    v1_files = [m for m in ("META-INF/MANIFEST.MF", "META-INF/CERT.SF",
+                            "META-INF/CERT.RSA") if m in names]
+    if len(v1_files) == 3:
+        ok("META-INF v1 signature files present")
+    elif v1_files:
+        allok = fail("partial v1 signature: only %r present" % v1_files)
+    else:
+        ok("no v1 signature files (v2/v3 signing block only)")
 
     print("[3] .so %d-byte alignment" % want_page_size)
     # need raw zip to read local-header offsets
@@ -436,12 +447,29 @@ def validate(path, want_pkg=None, want_lib=None, want_abi="arm64-v8a", want_labe
             idx = raw.find(b"PK\x03\x04", idx + 4)
         if off is None:
             allok = fail("cannot locate local header for %s" % n); so_align_ok = False; break
-        # Android's loader mmaps the .so straight out of the APK, so the entry's
-        # data offset must be congruent to the device page size. 4096 is the
-        # historical floor; 16384 is required on 16 KB-page devices.
-        if off % want_page_size != 0:
-            allok = fail("%s data starts at %d (not %d-aligned)" % (n, off, want_page_size)); so_align_ok = False
-    if so_align_ok: ok("all .so entries %d-byte aligned" % want_page_size)
+        method = struct.unpack_from('<H', raw, idx + 8)[0]
+        if method == 0:
+            # STORED: Android's loader mmaps the .so straight out of
+            # the APK, so the data offset must be congruent to the
+            # device page size (4096 floor; 16384 on 16 KB devices).
+            if off % want_page_size != 0:
+                allok = fail("%s data starts at %d (not %d-aligned)" % (n, off, want_page_size)); so_align_ok = False
+        elif method == 8:
+            # DEFLATED (default compression, 2026-12-14): the .so
+            # is extracted at install instead of mmap'd, which the
+            # platform only does with extractNativeLibs=true.
+            try:
+                mfacts = parse_axml(data["AndroidManifest.xml"])
+            except Exception:
+                mfacts = {}
+            if mfacts.get("extractNativeLibs") is not True:
+                allok = fail("%s is deflated but the manifest does not "
+                             "declare extractNativeLibs=true" % n)
+                so_align_ok = False
+        else:
+            allok = fail("%s uses unknown ZIP method %d" % (n, method))
+            so_align_ok = False
+    if so_align_ok: ok("all .so entries stored+%d-aligned or deflated+extractNativeLibs" % want_page_size)
 
     print("[3a] resources.arsc / AndroidManifest.xml 4-byte alignment")
     # Since API 30 the installer refuses an APK whose resources.arsc is stored
@@ -450,7 +478,10 @@ def validate(path, want_pkg=None, want_lib=None, want_abi="arm64-v8a", want_labe
     # uncompressed and aligned on a 4-byte boundary"). Some devices do not
     # enforce it, so an APK can install on one phone and fail on another.
     # The manifest is held to the same bar: it is binary XML read in 4-byte
-    # words. Both must be STORED (method 0) and start on a 4-byte boundary.
+    # words. resources.arsc must be STORED (method 0) and start on
+    # a 4-byte boundary (it is mmap'd by the resource loader). The
+    # manifest may be deflated -- the installer inflates it before
+    # parsing -- or STORED on a 4-byte boundary.
     # The data offset comes from the LOCAL header (header + 30 + name + extra),
     # not the central directory, because the two extra fields may differ.
     align_ok = True
@@ -469,11 +500,13 @@ def validate(path, want_pkg=None, want_lib=None, want_abi="arm64-v8a", want_labe
             idx = raw.find(b"PK\x03\x04", idx + 4)
         if off is None:
             allok = fail("cannot locate local header for %s" % n); align_ok = False; break
-        if method != 0:
+        if n == "resources.arsc" and method != 0:
             allok = fail("%s is compressed (method %d), must be STORED" % (n, method)); align_ok = False
-        elif off % 4 != 0:
+        elif method == 0 and off % 4 != 0:
             allok = fail("%s data starts at %d (not 4-byte aligned)" % (n, off)); align_ok = False
-    if align_ok: ok("resources.arsc and AndroidManifest.xml STORED and 4-byte aligned")
+        elif method not in (0, 8):
+            allok = fail("%s uses unknown ZIP method %d" % (n, method)); align_ok = False
+    if align_ok: ok("resources.arsc STORED+4-aligned; manifest deflated or STORED+4-aligned")
 
     print("[3b] NativeActivity .so DT_NEEDED / external imports")
     # Guard against the classic launch crash: a NativeActivity .so that calls
@@ -844,161 +877,169 @@ def validate(path, want_pkg=None, want_lib=None, want_abi="arm64-v8a", want_labe
                 ok("%d distinct colours, %d opaque (plate + glyph), %d transparent"
                    % (len(colours), len(opaque), len(colours) - len(opaque)))
 
-    print("[5] APK v1 (JAR) signature")
-    # [5a] MANIFEST.MF per-entry digests
-    mf = data["META-INF/MANIFEST.MF"].decode('utf-8', 'replace')
-    mf_ok = True
-    for line in mf.splitlines():
-        if line.startswith("Name: "):
-            ename = line[6:].strip()
-            # find its SHA-256-Digest line
-            pass
-    # robust: parse Name:/SHA-256-Digest: pairs
-    import re
-    entries = re.findall(r"Name: ([^\r\n]+)\r?\nSHA-256-Digest: ([^\r\n]+)", mf)
-    for ename, digb64 in entries:
-        ename = ename.strip()
-        if ename not in data:
-            allok = fail("MANIFEST lists %r but it is not in the APK" % ename); mf_ok = False; continue
-        want = hashlib.sha256(data[ename]).digest()
-        got = base64_b64d(digb64.strip())
-        if want != got:
-            allok = fail("MANIFEST digest mismatch for %r" % ename); mf_ok = False
-    if mf_ok: ok("MANIFEST.MF per-entry SHA-256-Digest OK (%d entries)" % len(entries))
+    v1_present = all(m in names for m in
+                     ("META-INF/MANIFEST.MF", "META-INF/CERT.SF",
+                      "META-INF/CERT.RSA"))
+    if v1_present:
+        print("[5] APK v1 (JAR) signature")
+        # [5a] MANIFEST.MF per-entry digests
+        mf = data["META-INF/MANIFEST.MF"].decode('utf-8', 'replace')
+        mf_ok = True
+        for line in mf.splitlines():
+            if line.startswith("Name: "):
+                ename = line[6:].strip()
+                # find its SHA-256-Digest line
+                pass
+        # robust: parse Name:/SHA-256-Digest: pairs
+        import re
+        entries = re.findall(r"Name: ([^\r\n]+)\r?\nSHA-256-Digest: ([^\r\n]+)", mf)
+        for ename, digb64 in entries:
+            ename = ename.strip()
+            if ename not in data:
+                allok = fail("MANIFEST lists %r but it is not in the APK" % ename); mf_ok = False; continue
+            want = hashlib.sha256(data[ename]).digest()
+            got = base64_b64d(digb64.strip())
+            if want != got:
+                allok = fail("MANIFEST digest mismatch for %r" % ename); mf_ok = False
+        if mf_ok: ok("MANIFEST.MF per-entry SHA-256-Digest OK (%d entries)" % len(entries))
 
-    # [5b] CERT.SF
-    sf = data["META-INF/CERT.SF"].decode('utf-8', 'replace')
-    sf_ok = True
-    m = re.search(r"SHA-256-Digest-Manifest: ([^\r\n]+)", sf)
-    if not m:
-        allok = fail("CERT.SF missing SHA-256-Digest-Manifest"); sf_ok = False
-    else:
-        want = hashlib.sha256(data["META-INF/MANIFEST.MF"]).digest()
-        got = base64_b64d(m.group(1).strip())
-        if want != got:
-            allok = fail("CERT.SF manifest digest mismatch"); sf_ok = False
-    # per-entry digests in CERT.SF over the matching MANIFEST section
-    sf_entries = re.findall(r"Name: ([^\r\n]+)\r?\nSHA-256-Digest: ([^\r\n]+)", sf)
-    for ename, digb64 in sf_entries:
-        ename = ename.strip()
-        sect = _manifest_section(mf, ename)
-        if sect is None:
-            allok = fail("CERT.SF lists %r not present in MANIFEST" % ename); sf_ok = False; continue
-        want = hashlib.sha256(sect.encode('utf-8')).digest()
-        got = base64_b64d(digb64.strip())
-        if want != got:
-            allok = fail("CERT.SF per-entry digest mismatch for %r" % ename); sf_ok = False
-    if sf_ok: ok("CERT.SF manifest + per-entry digests OK")
-
-    # [5c] CERT.RSA PKCS#7 signature over CERT.SF.
-    #
-    # This is verified in-process first: the certificate's RSA public key is
-    # lifted out of the PKCS#7 blob and the RSASSA-PKCS1-v1_5 signature is
-    # checked with pow(), which needs nothing but the stdlib. openssl is then a
-    # *second* opinion, not the only one -- when it is absent (a bare Termux
-    # install, say) the signature is still verified and the missing tool is
-    # reported as a skip instead of as a failure of the APK.
-    try:
-        vres = _pkcs7_verify(data["META-INF/CERT.RSA"], data["META-INF/CERT.SF"])
-        if not vres[0]:
-            allok = fail("CERT.RSA PKCS#7 signature did not verify: %s" % vres[1])
+        # [5b] CERT.SF
+        sf = data["META-INF/CERT.SF"].decode('utf-8', 'replace')
+        sf_ok = True
+        m = re.search(r"SHA-256-Digest-Manifest: ([^\r\n]+)", sf)
+        if not m:
+            allok = fail("CERT.SF missing SHA-256-Digest-Manifest"); sf_ok = False
         else:
-            ok("CERT.RSA PKCS#7 signature over CERT.SF verified in-process "
-               "(RSASSA-PKCS1-v1_5, SHA-256, stdlib only)%s" % vres[2])
-    except Exception as e:
-        allok = fail("CERT.RSA could not be verified in-process: %r" % e)
+            want = hashlib.sha256(data["META-INF/MANIFEST.MF"]).digest()
+            got = base64_b64d(m.group(1).strip())
+            if want != got:
+                allok = fail("CERT.SF manifest digest mismatch"); sf_ok = False
+        # per-entry digests in CERT.SF over the matching MANIFEST section
+        sf_entries = re.findall(r"Name: ([^\r\n]+)\r?\nSHA-256-Digest: ([^\r\n]+)", sf)
+        for ename, digb64 in sf_entries:
+            ename = ename.strip()
+            sect = _manifest_section(mf, ename)
+            if sect is None:
+                allok = fail("CERT.SF lists %r not present in MANIFEST" % ename); sf_ok = False; continue
+            want = hashlib.sha256(sect.encode('utf-8')).digest()
+            got = base64_b64d(digb64.strip())
+            if want != got:
+                allok = fail("CERT.SF per-entry digest mismatch for %r" % ename); sf_ok = False
+        if sf_ok: ok("CERT.SF manifest + per-entry digests OK")
 
-    # [5d] cert subject -- read out of the certificate itself, then confirmed
-    # by openssl when openssl is there.
-    try:
-        cn = _pkcs7_cert_cn(data["META-INF/CERT.RSA"])
-        if cn == "Aster Dev Signing Key":
-            ok("embedded cert subject CN=%s" % cn)
-        else:
-            allok = fail("unexpected cert subject CN: %r" % cn)
-    except Exception as e:
-        allok = fail("could not read the embedded certificate subject: %r" % e)
-
-    have_openssl = sh("command -v openssl >/dev/null 2>&1").returncode == 0
-    if not have_openssl:
-        skip("openssl is not on PATH -- the v1 signature above was verified "
-             "in-process; install openssl (`pkg install openssl`) for a second opinion")
-    else:
-        with tempfile.TemporaryDirectory() as td:
-            rsa_p = os.path.join(td, "CERT.RSA")
-            sf_p = os.path.join(td, "CERT.SF")
-            open(rsa_p, "wb").write(data["META-INF/CERT.RSA"])
-            open(sf_p, "wb").write(data["META-INF/CERT.SF"])
-            r = sh("openssl smime -verify -noverify -inform DER -in '%s' -content '%s'" % (rsa_p, sf_p))
-            if r.returncode != 0:
-                allok = fail("openssl smime -verify failed:\n" + r.stderr)
-            else:
-                ok("CERT.RSA PKCS#7 signature over CERT.SF verified (openssl smime -verify)")
-            subj = sh("openssl pkcs7 -inform DER -in '%s' -print_certs 2>/dev/null | openssl x509 -noout -subject 2>/dev/null" % rsa_p)
-            if "Aster Dev Signing Key" in subj.stdout:
-                ok("openssl agrees on the cert subject: %s" % subj.stdout.strip())
-            else:
-                allok = fail("openssl reports an unexpected cert subject: %r" % subj.stdout.strip())
-
-        # [5e] the embedded RSA signature must be exactly the modulus width.
-        # v0.22.48-dev bug: rsaSign() returned a bare big-endian integer, which
-        # strips leading zero bytes; for ~1/256 of all signatures the result is
-        # shorter than the modulus and every PKCS#7 verifier (openssl here,
-        # Android's package verifier on device) rejects the APK with
-        # "wrong signature length". openssl -verify only catches this when the
-        # digest happens to produce such a signature, so assert the width
-        # structurally on every run.
-        def der_node(b, off):
-            # -> (tag, node_start, content_start, content_len)
-            tag = b[off]; p = off + 1
-            l = b[p]; p += 1
-            if l & 0x80:
-                n = l & 0x7f
-                l = int.from_bytes(b[p:p + n], 'big'); p += n
-            return tag, off, p, l
-        def kids(b, node):
-            out = []; p = node[2]; end = p + node[3]
-            while p < end:
-                n = der_node(b, p)
-                out.append(n); p = n[2] + n[3]
-            return out
-        rsa = data["META-INF/CERT.RSA"]
+        # [5c] CERT.RSA PKCS#7 signature over CERT.SF.
+        #
+        # This is verified in-process first: the certificate's RSA public key is
+        # lifted out of the PKCS#7 blob and the RSASSA-PKCS1-v1_5 signature is
+        # checked with pow(), which needs nothing but the stdlib. openssl is then a
+        # *second* opinion, not the only one -- when it is absent (a bare Termux
+        # install, say) the signature is still verified and the missing tool is
+        # reported as a skip instead of as a failure of the APK.
         try:
-            ci = der_node(rsa, 0)                                   # ContentInfo SEQ
-            ctx = [n for n in kids(rsa, ci) if n[0] == 0xA0][0]     # [0] { SignedData }
-            sd = der_node(rsa, ctx[2])                              # SignedData SEQ
-            sd_kids = kids(rsa, sd)                                 # INT, SET, SEQ, [0], SET
-            z = [n for n in sd_kids if n[0] == 0xA0][0]             # [0] { certificate }
-            cert_node = kids(rsa, z)[0]                             # the X.509 certificate
-            si_set = [n for n in sd_kids if n[0] == 0x31][-1]       # SignerInfos SET (last child)
-            si = der_node(rsa, si_set[2])                           # SignerInfo SEQ (single signer)
-            sig_oct = [n for n in kids(rsa, si) if n[0] == 0x04][-1]  # encryptedDigest OCTET STRING
-            # modulus width from the certificate's subjectPublicKey BIT STRING
-            def find_bitstring(node):
-                if node[0] == 0x03: return node
-                if node[0] in (0x30, 0x31):
-                    for c in kids(rsa, node):
-                        r = find_bitstring(c)
-                        if r: return r
-                return None
-            tbs = kids(rsa, cert_node)[0]                           # tbsCertificate SEQ
-            bs = find_bitstring(tbs)                                # subjectPublicKey BIT STRING
-            rsa_pk = der_node(rsa, bs[2] + 1)                       # skip unused-bits byte -> RSAPublicKey SEQ
-            mod_int = kids(rsa, rsa_pk)[0]                          # modulus INTEGER
-            mod = rsa[mod_int[2]:mod_int[2] + mod_int[3]]
-            if mod and mod[0] == 0x00: mod = mod[1:]                # DER positive-integer pad byte
-            if sig_oct[3] == len(mod):
-                ok("embedded RSA signature is fixed-width: %d bytes == modulus size" % sig_oct[3])
+            vres = _pkcs7_verify(data["META-INF/CERT.RSA"], data["META-INF/CERT.SF"])
+            if not vres[0]:
+                allok = fail("CERT.RSA PKCS#7 signature did not verify: %s" % vres[1])
             else:
-                allok = fail("embedded RSA signature is %d bytes but the modulus is %d bytes "
-                             "(leading zero bytes were stripped)" % (sig_oct[3], len(mod)))
+                ok("CERT.RSA PKCS#7 signature over CERT.SF verified in-process "
+                   "(RSASSA-PKCS1-v1_5, SHA-256, stdlib only)%s" % vres[2])
         except Exception as e:
-            allok = fail("could not structurally verify signature width: %r" % e)
+            allok = fail("CERT.RSA could not be verified in-process: %r" % e)
 
+        # [5d] cert subject -- read out of the certificate itself, then confirmed
+        # by openssl when openssl is there.
+        try:
+            cn = _pkcs7_cert_cn(data["META-INF/CERT.RSA"])
+            if cn == "Aster Dev Signing Key":
+                ok("embedded cert subject CN=%s" % cn)
+            else:
+                allok = fail("unexpected cert subject CN: %r" % cn)
+        except Exception as e:
+            allok = fail("could not read the embedded certificate subject: %r" % e)
+
+        have_openssl = sh("command -v openssl >/dev/null 2>&1").returncode == 0
+        if not have_openssl:
+            skip("openssl is not on PATH -- the v1 signature above was verified "
+                 "in-process; install openssl (`pkg install openssl`) for a second opinion")
+        else:
+            with tempfile.TemporaryDirectory() as td:
+                rsa_p = os.path.join(td, "CERT.RSA")
+                sf_p = os.path.join(td, "CERT.SF")
+                open(rsa_p, "wb").write(data["META-INF/CERT.RSA"])
+                open(sf_p, "wb").write(data["META-INF/CERT.SF"])
+                r = sh("openssl smime -verify -noverify -inform DER -in '%s' -content '%s'" % (rsa_p, sf_p))
+                if r.returncode != 0:
+                    allok = fail("openssl smime -verify failed:\n" + r.stderr)
+                else:
+                    ok("CERT.RSA PKCS#7 signature over CERT.SF verified (openssl smime -verify)")
+                subj = sh("openssl pkcs7 -inform DER -in '%s' -print_certs 2>/dev/null | openssl x509 -noout -subject 2>/dev/null" % rsa_p)
+                if "Aster Dev Signing Key" in subj.stdout:
+                    ok("openssl agrees on the cert subject: %s" % subj.stdout.strip())
+                else:
+                    allok = fail("openssl reports an unexpected cert subject: %r" % subj.stdout.strip())
+
+            # [5e] the embedded RSA signature must be exactly the modulus width.
+            # v0.22.48-dev bug: rsaSign() returned a bare big-endian integer, which
+            # strips leading zero bytes; for ~1/256 of all signatures the result is
+            # shorter than the modulus and every PKCS#7 verifier (openssl here,
+            # Android's package verifier on device) rejects the APK with
+            # "wrong signature length". openssl -verify only catches this when the
+            # digest happens to produce such a signature, so assert the width
+            # structurally on every run.
+            def der_node(b, off):
+                # -> (tag, node_start, content_start, content_len)
+                tag = b[off]; p = off + 1
+                l = b[p]; p += 1
+                if l & 0x80:
+                    n = l & 0x7f
+                    l = int.from_bytes(b[p:p + n], 'big'); p += n
+                return tag, off, p, l
+            def kids(b, node):
+                out = []; p = node[2]; end = p + node[3]
+                while p < end:
+                    n = der_node(b, p)
+                    out.append(n); p = n[2] + n[3]
+                return out
+            rsa = data["META-INF/CERT.RSA"]
+            try:
+                ci = der_node(rsa, 0)                                   # ContentInfo SEQ
+                ctx = [n for n in kids(rsa, ci) if n[0] == 0xA0][0]     # [0] { SignedData }
+                sd = der_node(rsa, ctx[2])                              # SignedData SEQ
+                sd_kids = kids(rsa, sd)                                 # INT, SET, SEQ, [0], SET
+                z = [n for n in sd_kids if n[0] == 0xA0][0]             # [0] { certificate }
+                cert_node = kids(rsa, z)[0]                             # the X.509 certificate
+                si_set = [n for n in sd_kids if n[0] == 0x31][-1]       # SignerInfos SET (last child)
+                si = der_node(rsa, si_set[2])                           # SignerInfo SEQ (single signer)
+                sig_oct = [n for n in kids(rsa, si) if n[0] == 0x04][-1]  # encryptedDigest OCTET STRING
+                # modulus width from the certificate's subjectPublicKey BIT STRING
+                def find_bitstring(node):
+                    if node[0] == 0x03: return node
+                    if node[0] in (0x30, 0x31):
+                        for c in kids(rsa, node):
+                            r = find_bitstring(c)
+                            if r: return r
+                    return None
+                tbs = kids(rsa, cert_node)[0]                           # tbsCertificate SEQ
+                bs = find_bitstring(tbs)                                # subjectPublicKey BIT STRING
+                rsa_pk = der_node(rsa, bs[2] + 1)                       # skip unused-bits byte -> RSAPublicKey SEQ
+                mod_int = kids(rsa, rsa_pk)[0]                          # modulus INTEGER
+                mod = rsa[mod_int[2]:mod_int[2] + mod_int[3]]
+                if mod and mod[0] == 0x00: mod = mod[1:]                # DER positive-integer pad byte
+                if sig_oct[3] == len(mod):
+                    ok("embedded RSA signature is fixed-width: %d bytes == modulus size" % sig_oct[3])
+                else:
+                    allok = fail("embedded RSA signature is %d bytes but the modulus is %d bytes "
+                                 "(leading zero bytes were stripped)" % (sig_oct[3], len(mod)))
+            except Exception as e:
+                allok = fail("could not structurally verify signature width: %r" % e)
+
+    else:
+        print("[5] APK v1 (JAR) signature")
+        ok("v1 absent (signing schemes follow minSdk; checked in [6])")
     # ------------------------------------------------------------ [6] APK v2 + v3
     print("[6] APK v2 + v3 (APK Signing Block) signatures")
     try:
-        allok = validate_v2(raw, data, allok)
+        allok = validate_v2(raw, data, allok, facts.get("minSdk"),
+                            facts.get("targetSdk"))
     except Exception as e:
         allok = fail("v2 signature block could not be parsed: %r" % e)
 
@@ -1307,14 +1348,28 @@ def validate_v3(v3, want, allok):
     return allok, cert_list[0]
 
 
-def validate_v2(raw, data, allok):
+def validate_v2(raw, data, allok, min_sdk=None, target_sdk=None):
     """Verify the APK Signature Scheme v2 block sitting in `raw` (the whole APK).
     `data` maps entry name -> bytes for entries already read out of the ZIP."""
     # [6a] locate the block: it must end (magic included) exactly where the
     # Central Directory begins, and both uint64 size fields must agree.
     mi = raw.rfind(V2_MAGIC)
     if mi < 0:
-        return fail("no APK Signing Block (magic 'APK Sig Block 42' not found)")
+        if "META-INF/CERT.RSA" in data:
+            if min_sdk is not None and min_sdk >= 24:
+                return fail("minSdk %d needs a v2%s pair, but there is no "
+                            "APK Signing Block (v1-only package)"
+                            % (min_sdk, "" if min_sdk < 28 else " or v3"))
+            eff_t = target_sdk if target_sdk is not None else min_sdk
+            if eff_t is not None and eff_t >= 30:
+                return fail("targetSdk %d targets API 30+ (Android 11), "
+                            "which refuses v1-only packages, but there "
+                            "is no APK Signing Block" % eff_t)
+            ok("no APK Signing Block (v1-only package, minSdk %r)"
+               % (min_sdk,))
+            return allok
+        return fail("no APK Signing Block (magic 'APK Sig Block 42' not found) "
+                    "and no v1 signature")
     sb_end = mi + len(V2_MAGIC)
     if raw[sb_end:sb_end + 4] != b"PK\x01\x02":
         return fail("APK Signing Block is not immediately followed by the Central Directory")
@@ -1350,14 +1405,51 @@ def validate_v2(raw, data, allok):
     if p != pairs_end:
         return fail("ID-value pairs do not fill the Signing Block exactly")
     if V31_BLOCK_ID in seen:
-        return fail("unexpected v3.1 block present (Aster signs v1+v2+v3 only)")
-    if v2 is None:
-        return fail("no APK Signature Scheme v2 block (ID 0x7109871a) in the Signing Block")
-    if v3 is None:
-        return fail("no APK Signature Scheme v3 block (ID 0xf05368c0) in the Signing Block")
-    ok("ID-value pairs: %s -- v2 + v3 present, no v3.1 (Aster signs v1+v2+v3)"
-       % ", ".join("0x%08x" % i for i in seen))
+        return fail("unexpected v3.1 block present (Aster never emits v3.1)")
+    v1 = "META-INF/CERT.RSA" in data
+    if v2 is None and v3 is None:
+        return fail("Signing Block carries neither a v2 (0x7109871a) nor a v3 "
+                    "(0xf05368c0) pair")
+    # Required schemes for the declared minSdk range (platform
+    # rules): below API 24 only v1 verifies; 24..27 verify v2
+    # and ignore v3; 28+ verify v3 if present, else v2.
+    if min_sdk is not None:
+        if min_sdk < 24 and not v1:
+            return fail("minSdk %d installs below API 24, which verifies v1 "
+                        "only, but no v1 signature is present" % min_sdk)
+        if 24 <= min_sdk < 28 and v2 is None:
+            return fail("minSdk %d installs on API 24..27, which verifies v2 "
+                        "and ignores v3, but no v2 pair is present" % min_sdk)
+        if min_sdk >= 28 and v2 is None and v3 is None:
+            return fail("minSdk %d needs a v2 or v3 pair, neither present"
+                        % min_sdk)
+    # Targeting API 30+ (Android 11) refuses v1-only packages
+    # however old minSdk is; absent targetSdk defaults to minSdk.
+    eff_target = target_sdk if target_sdk is not None else min_sdk
+    if eff_target is not None and eff_target >= 30 and v2 is None \
+            and v3 is None:
+        return fail("targetSdk %d targets API 30+ (Android 11), which "
+                    "refuses v1-only packages, but no v2/v3 pair is "
+                    "present" % eff_target)
+    ok("ID-value pairs: %s --%s%s present, no v3.1; schemes cover minSdk %r"
+       % (", ".join("0x%08x" % i for i in seen),
+          " v2" if v2 is not None else "", " v3" if v3 is not None else "",
+          min_sdk))
 
+    if v2 is None:
+        # v3-only (installable from API 28): recompute the digest
+        # the same way and verify v3 + cross-scheme checks below
+        # through the shared tail by way of a flag.
+        eocd_off = raw.rfind(b"PK\x05\x06")
+        cd = raw[sb_end:eocd_off]
+        eocd_for_digest = bytearray(raw[eocd_off:])
+        eocd_for_digest[16:20] = struct.pack("<I", sb_start)
+        want = _chunked_sha256([raw[:sb_start], cd, bytes(eocd_for_digest)])
+        allok, v3_cert = validate_v3(v3, want, allok)
+        if v3_cert is None:
+            return allok
+        return _validate_cross_scheme(data, v1, False, True, None,
+                                      v3_cert, allok)
     signers, q = _v2_slice(v2, 0)
     if q != len(v2):
         return fail("trailing bytes after the v2 signers sequence")
@@ -1439,25 +1531,42 @@ def validate_v2(raw, data, allok):
     ok("v2 content digest recomputed over entries[0:%d] + CD[%d:%d] + EOCD (CD offset "
        "rewritten to the Signing Block start %d) -- matches" % (sb_start, sb_end, eocd_off, sb_start))
 
-    # [6f] the v3 block must be present and must verify the same way, over the
-    # same recomputed content digest
-    allok, v3_cert = validate_v3(v3, want, allok)
-    if v3_cert is None:
-        return allok
+    # [6f] the v3 block, when present, verifies the same way over
+    # the same recomputed content digest
+    v3_cert = None
+    if v3 is not None:
+        allok, v3_cert = validate_v3(v3, want, allok)
+        if v3_cert is None:
+            return allok
+    else:
+        ok("v3 absent (no 0xf05368c0 pair)")
 
-    # [6g] anti-stripping: the v1 signature file must declare the v2 and v3 schemes
+    return _validate_cross_scheme(data, v1, True, v3 is not None,
+                                  cert_list[0], v3_cert, allok)
+
+
+def _validate_cross_scheme(data, v1, has_v2, has_v3, v2_cert, v3_cert,
+                           allok):
+    """[6g] anti-stripping declaration + [6h] one certificate
+    across the schemes present."""
+    if not v1:
+        ok("no v1 fallback: stripping the Signing Block leaves an "
+           "unsigned APK")
+        return allok
     sf_txt = data["META-INF/CERT.SF"].decode("utf-8", "replace")
     main_section = sf_txt.split("\r\n\r\n", 1)[0]
-    m = re.search(r"^X-Android-APK-Signed:[ \t]*([^\r\n]+)", main_section, re.M)
-    if not m:
-        return fail("CERT.SF main section lacks 'X-Android-APK-Signed': the v2/v3 block could be "
-                    "stripped and the APK downgraded to v1 without detection")
-    schemes = [t.strip() for t in m.group(1).split(",") if t.strip()]
-    if schemes != ["2", "3"]:
-        return fail("CERT.SF declares X-Android-APK-Signed: %r, expected ['2', '3']" % schemes)
-    ok("CERT.SF declares X-Android-APK-Signed: 2,3 -- stripping the v2 or v3 block is detectable")
-
-    # [6h] v1, v2 and v3 must have been made with the same certificate
+    m = re.search(r"^X-Android-APK-Signed:[ \t]*([^\r\n]+)",
+                  main_section, re.M)
+    declared = ([t.strip() for t in m.group(1).split(",") if t.strip()]
+                if m else [])
+    want_declared = (["2"] if has_v2 else []) + (["3"] if has_v3 else [])
+    if declared != want_declared:
+        return fail("CERT.SF X-Android-APK-Signed declaration %r does not "
+                    "match the Signing Block pairs present %r: a scheme "
+                    "could be stripped and the APK downgraded to v1 "
+                    "without detection" % (declared, want_declared))
+    ok("CERT.SF declares X-Android-APK-Signed: %s -- stripping a "
+       "declared block is detectable" % ",".join(want_declared))
     rsa = data["META-INF/CERT.RSA"]
     ci = _der_at(rsa, 0)
     ctx = [k for k in _der_kids(rsa, ci) if k[0] == 0xA0][0]
@@ -1465,9 +1574,11 @@ def validate_v2(raw, data, allok):
     sd_kids = _der_kids(rsa, sd)
     z = [k for k in sd_kids if k[0] == 0xA0][0]
     v1_cert = rsa[_der_kids(rsa, z)[0][1]:_der_kids(rsa, z)[0][2] + _der_kids(rsa, z)[0][3]]
-    if v1_cert != cert_list[0] or v1_cert != v3_cert:
-        return fail("the v1 (CERT.RSA), v2 and v3 certificates differ: v1, v2 and v3 were signed with different keys")
-    ok("v1 (CERT.RSA), v2 and v3 certificates are byte-identical (%d bytes) -- one key, triple-signed"
+    for name, cert in (("v2", v2_cert), ("v3", v3_cert)):
+        if cert is not None and cert != v1_cert:
+            return fail("the v1 (CERT.RSA) and %s certificates differ: "
+                        "signed with different keys" % name)
+    ok("present schemes share one certificate (%d bytes)"
        % len(v1_cert))
     return allok
 

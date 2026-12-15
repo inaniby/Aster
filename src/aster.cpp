@@ -21724,6 +21724,7 @@ static int runBuildTApk(int argc,char**argv){
     // Default compression (2026-12-14): deflate ZIP entries +
     // extractNativeLibs=true; --no-compress restores all-STORED.
     bool compress=true;
+    std::string signSchemes;  // "" = auto by minSdk (packaging)
     // --debug-log, or ASTER_DEBUG_LOG=1 for suites that assert
     // on log-string evidence in the shipped .so.
     bool debugLog=std::getenv("ASTER_DEBUG_LOG")&&
@@ -21733,7 +21734,7 @@ static int runBuildTApk(int argc,char**argv){
     std::string cacheDir;
     std::vector<std::string> files,cliDeps,cliDepsCompileOnly,peerClassNames;
     bool peerAuto=true;
-    auto usage=[&](){std::cerr<<"aster build-t-apk: usage: aster build-t-apk [--carrier activity|native] --package <dotted.package> [--label <label>] [--so-name <name>] [--min-sdk N] [--target-sdk N] [--android-jar <path>] [--dependency <jar|aar|dir>]... [--dependency-compile-only <path>]... [--d8|--no-d8] [--debuggable] [--runtime-dir <dir>] [--no-runtime] [--placeholder-externals] [--peer-class <类名>]... [--no-peer-auto] [--no-gc-sections] [--no-strip] [--no-dex-gc] [--export-all] [--keep-dex-debug] [--no-member-gc] [--compress|--no-compress] [--debug-log] [--size-report <path>] [--no-cache] [--cache-dir <dir>] <file.t>... -o <output.apk>\n";return 2;};
+    auto usage=[&](){std::cerr<<"aster build-t-apk: usage: aster build-t-apk [--carrier activity|native] --package <dotted.package> [--label <label>] [--so-name <name>] [--min-sdk N] [--target-sdk N] [--android-jar <path>] [--dependency <jar|aar|dir>]... [--dependency-compile-only <path>]... [--d8|--no-d8] [--debuggable] [--runtime-dir <dir>] [--no-runtime] [--placeholder-externals] [--peer-class <类名>]... [--no-peer-auto] [--no-gc-sections] [--no-strip] [--no-dex-gc] [--export-all] [--keep-dex-debug] [--no-member-gc] [--compress|--no-compress] [--sign-schemes 1,2,3] [--debug-log] [--size-report <path>] [--no-cache] [--cache-dir <dir>] <file.t>... -o <output.apk>\n";return 2;};
     for(int i=2;i<argc;++i){std::string a=argv[i];
         auto need=[&](std::string& dst)->bool{if(i+1>=argc)return false;dst=argv[++i];return true;};
         if(a=="-h"||a=="--help"){std::cout<<"aster build-t-apk: build a .t (Tiecode) program into a signed APK on the 安卓窗口 (activity) or 安卓原生窗口 (native) carrier.\n";return usage()==2?0:0;}
@@ -21766,6 +21767,8 @@ static int runBuildTApk(int argc,char**argv){
         else if(a=="--no-member-gc")noMemberGc=true;
         else if(a=="--compress")compress=true;
         else if(a=="--no-compress")compress=false;
+        else if(a=="--sign-schemes"){if(!need(signSchemes))return usage();}
+        else if(a.rfind("--sign-schemes=",0)==0)signSchemes=a.substr(15);
         else if(a=="--debug-log")debugLog=true;
         else if(a=="--size-report"){if(!need(sizeReportPath))return usage();}
         else if(a=="--debuggable")debuggable=true;
@@ -26515,6 +26518,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     extras.manifestOverride=manifestBytes;
     extras.resources=apkResources;
     extras.compress=compress;
+    extras.signSchemes=signSchemes;
     // R6 resource closure for the built-in icon: the template
     // manifests declare no android:icon, so the 9,512 B PNG was
     // packaged unreferenced. Omit it only when nothing can
@@ -26702,14 +26706,14 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 at=next;
             }
         }
-        rep<<"APK Signing Block (v2/v3) "<<sigBlock<<"B\n";
+        rep<<"APK Signing Block "<<sigBlock<<"B\n";
         rep<<"central directory "<<centralSize<<"B\n";
         rep<<"end-of-central-directory "<<(apkBytes.size()-eocd)
            <<"B\n";
         accounted+=sigBlock+centralSize+(apkBytes.size()-eocd);
         signature+=sigBlock;
         rep<<"signature overhead total "<<signature
-           <<"B (v1 entries + signing block; not in size budget)\n";
+           <<"B (v1 entries if any + signing block; not in size budget)\n";
         rep<<"APK total "<<apkBytes.size()<<"B accounted "
            <<accounted<<"B diff "
            <<((int64_t)apkBytes.size()-(int64_t)accounted)<<"\n";
@@ -28864,6 +28868,7 @@ int main(int argc,char**argv){
             int minSdk=21, targetSdk=30, verCode=1, keyBits=2048; bool havePkg=false, selfVerify=true;
             bool labelAsReference=false, debuggable=false, strip=true, verboseApk=false;
             bool compress=true;  // deflate entries; --no-compress = STORED
+            std::string signSchemes;  // "" = auto by minSdk
             auto parseNum=[&](const char* opt, const char* text, uint64_t max, uint64_t& out)->bool {
                 if (!parseCliUInt(text, max, out)) {
                     std::cerr << "aster: build-apk: " << opt << " must be a decimal integer between 0 and "
@@ -28934,6 +28939,8 @@ int main(int argc,char**argv){
                 else if(a=="--no-strip")strip=false;
                 else if(a=="--compress")compress=true;
                 else if(a=="--no-compress")compress=false;
+                else if(a=="--sign-schemes"){const char* v=next(); if(!v){std::cerr<<"aster: build-apk: --sign-schemes requires an argument\n";return 2;} signSchemes=v;}
+                else if(a.rfind("--sign-schemes=",0)==0)signSchemes=a.substr(15);
                 else if(a=="--verbose")verboseApk=true;
                 else if(a=="--bounds-check")boundsCheck=true;
                 else if(a=="--max-nesting-depth"){const char* v=next(); if(!v){std::cerr<<"aster: build-apk: --max-nesting-depth requires an argument\n";return 2;} if(!parseDepthValue(v,16,2048,maxParseDepthOpt)){std::cerr<<"aster: build-apk: --max-nesting-depth must be a decimal integer between 16 and 2048\n";return 2;}}
@@ -29020,6 +29027,7 @@ int main(int argc,char**argv){
                 fp.debuggable=debuggable;
                 fp.labelAsReference=labelAsReference;
                 fp.compress=compress;
+                fp.signSchemes=signSchemes;
                 fp.extraStrings=extraStrings;
                 ManifestCaps::resolve(capabilities, fp.manifestPermissions, fp.manifestQueryIntents);
                 fp.hasIcon=!iconPath.empty();
@@ -29032,16 +29040,16 @@ int main(int argc,char**argv){
                     if(verboseApk)
                         std::cout<<"aster: verbose: fast-path: reused "<<output
                                  <<" (fingerprint match) in "<<msSince(fpT0)<<" ms\n"<<std::flush;
-                    std::cout<<"Aster v"<<kVersion<<": built APK (NativeActivity, v1+v2+v3 triple-signed, "
+                    std::cout<<"Aster v"<<kVersion<<": built APK (NativeActivity, signed, "
                         <<(signMode=="release"?"release":"debug")<<" key from "<<key.source<<"): "<<output<<"\n"<<std::flush;
                     return 0;
                 }
             }
-            ApkExtras apkExtras; apkExtras.compress=compress;
+            ApkExtras apkExtras; apkExtras.compress=compress; apkExtras.signSchemes=signSchemes;
             int r=buildApk(output,package,libname,abi,so,minSdk,targetSdk,label,verCode,verName,extraStrings,key,selfVerify,labelAsReference,debuggable,pageSize,iconBytes,strip,verboseApk,capabilities,apkExtras);
             if(r==0){
                 if(!apkFingerprint.empty()) apkFastPathRecord(apkSidecarPath,output,apkFingerprint);
-                std::cout<<"Aster v"<<kVersion<<": built APK (NativeActivity, v1+v2+v3 triple-signed, "
+                std::cout<<"Aster v"<<kVersion<<": built APK (NativeActivity, signed, "
                     <<(signMode=="release"?"release":"debug")<<" key from "<<key.source<<"): "<<output<<"\n"<<std::flush;
             }
             return r;
@@ -29104,10 +29112,10 @@ int main(int argc,char**argv){
                     std::cerr<<"aster: verify-apk: "<<apkPath<<": signature OK but sha256 mismatch: expected "<<expectSha<<", got "<<got<<"\n";
                     return 1;
                 }
-                std::cout<<"aster: verify-apk: "<<apkPath<<": OK (v1 + v2 + v3 signatures verified, sha256 matches --expect-sha256)\n";
+                std::cout<<"aster: verify-apk: "<<apkPath<<": OK (signatures verified, sha256 matches --expect-sha256)\n";
                 return 0;
             }
-            std::cout<<"aster: verify-apk: "<<apkPath<<": OK (v1 + v2 + v3 signatures verified)\n";
+            std::cout<<"aster: verify-apk: "<<apkPath<<": OK (signatures verified)\n";
             return 0;
         }
 #if ASTER_CN_FRONTEND_AVAILABLE
