@@ -28,9 +28,20 @@
 # A body-only edit (string literal) hits degrade-models,
 # derive-peers and bootstrap, misses one codegen function and
 # the joint link (program object changed).
+# Phase 3 units/mechanisms (same keying discipline):
+#   dex-prune   joint prune result per fixpoint iteration; key
+#               is the dexClasses component fingerprint (carrier
+#               options + derive/extra-java/d8 keys + runnable)
+#               plus every joint option
+#   archive payloads are shell + lazy body sections (constant
+#               pools / method code materialise only on a d8
+#               miss), strings intern per payload, and cache
+#               keying/integrity uses a fast 128-bit hash instead
+#               of SHA-256 (payload verification was ~1.3 s of
+#               the phase-2 hot build)
 # Entries live in --cache-dir (default .aster-t-cache next to the
 # output APK; ASTER_CACHE_DIR overrides, --no-cache disables).
-# Every entry carries a payload sha256; a corrupt or mismatched
+# Every entry carries a payload integrity tag; a corrupt or mismatched
 # entry is a miss and the unit recomputes -- never a wrong package.
 # ASTER_TIMING=1 prints per-stage timings for profiling.
 # Old-fail: ASTER_OLD (pre-cache binary) has no --no-cache in its
@@ -114,7 +125,7 @@ grep -Eq "degrade cache hits=[1-9][0-9]* misses=0" "$WORK/hot.out" \
     || { cat "$WORK/hot.out"; fail "hot build did not hit degrade cache"; }
 grep -q "cache runtime-tu hit" "$WORK/hot.out" \
     || { cat "$WORK/hot.out"; fail "hot build did not hit runtime-tu cache"; }
-for unit in degrade-models derive-peers bootstrap register-tu joint-link; do
+for unit in degrade-models derive-peers bootstrap register-tu joint-link dex-prune; do
     grep -q "cache $unit hit" "$WORK/hot.out" \
         || { cat "$WORK/hot.out"; fail "hot build did not hit $unit cache"; }
 done
@@ -176,6 +187,23 @@ build "--no-cache" "$WORK/str-nocache.apk" "$WORK/str-nocache.out"
     || fail "string-edited cached APK differs from --no-cache APK"
 cp "$WORK/probe.bak" "$WORK/probe.t"
 pass "string-literal edit: models/derive/bootstrap hit, bytes match --no-cache"
+
+# Archive lazy bodies: with only the d8 and dex-prune entries
+# removed, archives hit as shells and the D8 converter must
+# materialise constant pools / method code from the payload
+# body sections; bytes stay identical to the cold build.
+rm -f "$WORK/cache"/d8-*.bin "$WORK/cache"/dex-prune-*.bin
+build "--cache-dir $WORK/cache" "$WORK/lazy.apk" "$WORK/lazy.out"
+grep -q "cache archive hit" "$WORK/lazy.out" \
+    || { cat "$WORK/lazy.out"; fail "lazy build did not hit archive cache"; }
+if grep -q "cache d8 hit" "$WORK/lazy.out"; then
+    fail "lazy build unexpectedly hit d8 cache"
+fi
+[ "$(sha "$WORK/lazy.apk")" = "$(sha "$WORK/cold.apk")" ] \
+    || fail "lazy-body APK differs from cold APK"
+"$ASTER" verify-t-apk "$WORK/lazy.apk" > "$WORK/lazy.verify" 2>&1 \
+    || { cat "$WORK/lazy.verify"; fail "lazy APK verify"; }
+pass "archive lazy bodies: d8 miss materialises, bytes identical, verify PASS"
 
 # Corrupt cache entries fall back to recompute, never a wrong
 # package: flip a payload byte in every entry.

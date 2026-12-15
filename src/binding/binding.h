@@ -160,6 +160,10 @@ class BindingTable {
     std::string replaceClass(ClassFile cls);
 
     const ClassFile* findClass(const std::string& binaryName) const;
+    // Mutable lookup for lazy archive-body materialisation
+    // (build-t-apk phase 3): fills constant pool / method code
+    // into a shell class loaded from cache.
+    ClassFile* findClassMutable(const std::string& binaryName);
     const ClassMethod* findMethod(const std::string& binaryName,
                                   const std::string& name,
                                   const std::string& descriptor) const;

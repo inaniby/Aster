@@ -22,6 +22,8 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <unordered_map>
+#include <unordered_set>
 #include <stdexcept>
 #include <set>
 #include <sstream>
@@ -665,8 +667,163 @@ namespace {
 // checked throughout: any truncation or implausible count fails
 // the load and the unit recomputes (never a partial result).
 } // namespace
+// Fast 128-bit hash for cache-internal keying and payload
+// integrity (phase 3). A hot template build hashes ~115 MB
+// through the scalar SHA-256 (~57 MB/s on this host): payload
+// verification alone was ~1.3 s of the 7.0 s hot build, spread
+// invisibly across every stage's "deserialisation" time. Cache
+// keys and integrity tags are not a security boundary (the
+// cache directory is the user's own; a forged entry with a
+// valid tag is no worse than a forged entry with a valid
+// SHA-256, and both are accepted by design), so a 128-bit
+// non-cryptographic hash (xxhash-style rounds) is the right
+// tool: birthday collisions need ~2^64 entries, corruption is
+// detected with probability 1-2^-128, and it runs at GB/s.
+// SHA-256 stays where it is a real digest (APK signing,
+// duplicate-class identity, printed APK hashes).
+static uint64_t cacheHashLoad64(const uint8_t* p) {
+    uint64_t v;
+    std::memcpy(&v, p, 8);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    v = __builtin_bswap64(v);
+#endif
+    return v;
+}
+// xxhash64-style rounds: h -> rotl(h + w*P2, 31) * P1 is a
+// permutation of h for any fixed input lane w, so a difference
+// in any input lane can never be erased by later identical
+// lanes. (A mum-fold round is not a permutation: repeated
+// zero lanes -- most of a serialised AST -- drove it to an
+// attractor and 1516 of 13414 function keys collided. The
+// name check on codegen cache hits caught it; this round
+// construction is the fix, and the check stays as a guard.)
+struct CacheHasher {
+    static uint64_t rotl(uint64_t x, int r) {
+        return (x << r) | (x >> (64 - r));
+    }
+    static uint64_t round1(uint64_t h, uint64_t w) {
+        h += w * 0xC2B2AE3D27D4EB4Full;
+        h = rotl(h, 31);
+        h *= 0x9E3779B185EBCA87ull;
+        return h;
+    }
+    static uint64_t round2(uint64_t h, uint64_t w) {
+        h += w * 0x165667B19E3779F9ull;
+        h = rotl(h, 27);
+        h *= 0x85EBCA77C2B2AE63ull;
+        return h;
+    }
+    static uint64_t avalanche(uint64_t h) {
+        h ^= h >> 33;
+        h *= 0xC2B2AE3D27D4EB4Full;
+        h ^= h >> 29;
+        h *= 0x165667B19E3779F9ull;
+        h ^= h >> 32;
+        return h;
+    }
+    uint64_t h1 = 0x9E3779B185EBCA87ull;
+    uint64_t h2 = 0xC2B2AE3D27D4EB4Full;
+    uint64_t total = 0;
+    uint8_t tail[32];
+    size_t tailLen = 0;
+    void block(const uint8_t* p) {
+        h1 = round1(h1, cacheHashLoad64(p));
+        h2 = round2(h2, cacheHashLoad64(p + 8));
+        h1 = round1(h1, cacheHashLoad64(p + 16));
+        h2 = round2(h2, cacheHashLoad64(p + 24));
+    }
+    void update(const uint8_t* p, size_t n) {
+        total += n;
+        if (tailLen) {
+            size_t take = 32 - tailLen;
+            if (take > n) take = n;
+            std::memcpy(tail + tailLen, p, take);
+            tailLen += take;
+            p += take;
+            n -= take;
+            if (tailLen == 32) {
+                block(tail);
+                tailLen = 0;
+            }
+        }
+        while (n >= 32) {
+            block(p);
+            p += 32;
+            n -= 32;
+        }
+        if (n) {
+            std::memcpy(tail, p, n);
+            tailLen = n;
+        }
+    }
+    // 32 hex chars; the length is mixed into both halves, so
+    // truncation and extension both change the tag.
+    std::string finishHex() const {
+        uint64_t a = h1;
+        uint64_t b = h2;
+        size_t i = 0;
+        bool laneA = true;
+        for (; i + 8 <= tailLen; i += 8) {
+            if (laneA)
+                a = round1(a, cacheHashLoad64(tail + i));
+            else
+                b = round2(b, cacheHashLoad64(tail + i));
+            laneA = !laneA;
+        }
+        if (i < tailLen) {
+            // Final partial lane: bytes plus a marker bit above
+            // them, so "ab" and "ab\0" differ.
+            uint64_t last = 1ull << (8 * (tailLen - i));
+            for (size_t j = i; j < tailLen; j++)
+                last |= uint64_t(tail[j]) << (8 * (j - i));
+            a = round1(a, last);
+            b = round2(b, last ^ 0x9E3779B185EBCA87ull);
+        }
+        a = avalanche(a + total);
+        b = avalanche((b ^ rotl(a, 32)) +
+                      total * 0x9E3779B185EBCA87ull);
+        static const char* hex = "0123456789abcdef";
+        std::string out;
+        out.resize(32);
+        for (int j = 0; j < 16; j++) {
+            out[j] = hex[(a >> (60 - 4 * j)) & 0xf];
+            out[16 + j] = hex[(b >> (60 - 4 * j)) & 0xf];
+        }
+        return out;
+    }
+};
+static std::string cacheHashHex(const uint8_t* p, size_t n) {
+    CacheHasher h;
+    h.update(p, n);
+    return h.finishHex();
+}
+static std::string cacheHashHex(const std::string& s) {
+    return cacheHashHex(
+        reinterpret_cast<const uint8_t*>(s.data()), s.size());
+}
 struct CacheWriter {
     std::string buf;
+    // String interning (phase 3, opt-in per payload): class and
+    // member names, descriptors and AST identifiers repeat
+    // massively across a payload (the android.jar archive
+    // payload was 17 MB for a 9.9 MB jar, mostly repeated
+    // descriptor/name strings). With intern on, str() writes a
+    // tag varint: (len<<2)|0 raw, (len<<2)|1 raw and assign the
+    // next intern id, (id<<2)|2 reference to an earlier string.
+    // Only strings of 4+ bytes intern (shorter ones are cheaper
+    // raw than a table entry). The reader mirrors the table.
+    // Key-material writers leave this off: their bytes are only
+    // hashed, never read back.
+    bool intern = false;
+    std::unordered_map<std::string, uint32_t> internIds;
+    // Archive shell mode (phase 3): ClassFile serialisation
+    // omits the constant pool and method code (the lazy body
+    // section carries them separately); see readArchiveCached.
+    bool shellClassBodies = false;
+    void enableIntern() {
+        intern = true;
+        internIds.reserve(32768);
+    }
     // LEB128 varints (phase 2): the fixed-width form made the
     // bootstrap AST payload 92 MB (every Expr node carried
     // ~120 bytes of mostly-zero fields), and deserialising it
@@ -686,7 +843,25 @@ struct CacheWriter {
     }
     void boolean(bool v) { buf.push_back(v ? 1 : 0); }
     void str(const std::string& s) {
-        u32(static_cast<uint32_t>(s.size()));
+        if (!intern) {
+            u32(static_cast<uint32_t>(s.size()));
+            buf += s;
+            return;
+        }
+        if (s.size() >= 4) {
+            auto it = internIds.find(s);
+            if (it != internIds.end()) {
+                u64((static_cast<uint64_t>(it->second) << 2) | 2);
+                return;
+            }
+            uint32_t id =
+                static_cast<uint32_t>(internIds.size());
+            internIds.emplace(s, id);
+            u64((static_cast<uint64_t>(s.size()) << 2) | 1);
+            buf += s;
+            return;
+        }
+        u64(static_cast<uint64_t>(s.size()) << 2);
         buf += s;
     }
     void bytes(const std::vector<uint8_t>& b) {
@@ -699,9 +874,19 @@ struct CacheReader {
     size_t n = 0;
     size_t at = 0;
     bool ok = true;
+    // Mirror of CacheWriter::intern (phase 3).
+    bool intern = false;
+    std::vector<std::string> interned;
     explicit CacheReader(const std::string& s)
         : p(reinterpret_cast<const uint8_t*>(s.data())),
           n(s.size()) {}
+    void enableIntern() {
+        intern = true;
+        if (n > (1u << 20))
+            interned.reserve(32768);
+        else if (n > 65536)
+            interned.reserve(4096);
+    }
     uint64_t u64() {
         uint64_t v = 0;
         int shift = 0;
@@ -729,10 +914,31 @@ struct CacheReader {
         return p[at++] != 0;
     }
     std::string str() {
-        uint32_t len = u32();
-        if (!ok || at + len > n) { ok = false; return {}; }
-        std::string s(reinterpret_cast<const char*>(p + at), len);
-        at += len;
+        if (!intern) {
+            uint32_t len = u32();
+            if (!ok || at + len > n) { ok = false; return {}; }
+            std::string s(
+                reinterpret_cast<const char*>(p + at), len);
+            at += len;
+            return s;
+        }
+        uint64_t tag = u64();
+        if (!ok) return {};
+        if ((tag & 3) == 2) {
+            uint64_t id = tag >> 2;
+            if (id >= interned.size()) {
+                ok = false;
+                return {};
+            }
+            return interned[static_cast<size_t>(id)];
+        }
+        if ((tag & 3) == 3) { ok = false; return {}; }
+        uint64_t len = tag >> 2;
+        if (len > n - at) { ok = false; return {}; }
+        std::string s(reinterpret_cast<const char*>(p + at),
+                      static_cast<size_t>(len));
+        at += static_cast<size_t>(len);
+        if (tag & 1) interned.push_back(s);
         return s;
     }
     std::vector<uint8_t> bytes() {
@@ -918,6 +1124,34 @@ static void cacheDeser(CacheReader& r, std::map<std::string, T>& m) {
         T v{};
         cacheDeser(r, v);
         m[std::move(key)] = std::move(v);
+    }
+}
+// Phase 3: the program-codegen entry map (13k entries) is a
+// hash map; deserialising into a red-black tree with a string
+// allocation per node was a visible slice of program-codegen.
+// Store order is hash order, which is fine: payload bytes are
+// cache-internal, never package bytes.
+template <typename T>
+static void cacheSer(
+    CacheWriter& w,
+    const std::unordered_map<std::string, T>& m) {
+    w.u32(static_cast<uint32_t>(m.size()));
+    for (const auto& kv : m) {
+        w.str(kv.first);
+        cacheSer(w, kv.second);
+    }
+}
+template <typename T>
+static void cacheDeser(CacheReader& r,
+                       std::unordered_map<std::string, T>& m) {
+    uint32_t c = r.count();
+    m.clear();
+    if (r.ok) m.reserve(c);
+    for (uint32_t i = 0; i < c && r.ok; i++) {
+        std::string key = r.str();
+        T v{};
+        cacheDeser(r, v);
+        m.emplace(std::move(key), std::move(v));
     }
 }
 static void cacheSer(CacheWriter& w,
@@ -1419,7 +1653,7 @@ static void cacheDeser(CacheReader& r, CompiledFunction& cf) {
     cf.preservesRa = r.boolean();
 }
 // Per-function codegen cache (build-t-apk phase 2): entries map
-// sha256(tables fingerprint + flags + serialised Function AST)
+// fast128(tables fingerprint + flags + serialised Function AST)
 // to the CompiledFunction sema+codegen produced for it. The
 // tables fingerprint covers every signature table compileProgram
 // derives (all function/global signatures) plus the struct/enum/
@@ -1427,7 +1661,8 @@ static void cacheDeser(CacheReader& r, CompiledFunction& cf) {
 // the function a recompute would emit; editing one function body
 // invalidates only its entry. The caller owns persistence.
 struct FnCodegenCache {
-    std::map<std::string, CompiledFunction>* entries = nullptr;
+    std::unordered_map<std::string, CompiledFunction>* entries =
+        nullptr;
     int hits = 0;
     int misses = 0;
 };
@@ -1539,22 +1774,37 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
         tw.u32(static_cast<uint32_t>(g_enumConsts.size()));
         for(const auto& kv:g_enumConsts){tw.str(kv.first);tw.i64(kv.second);}
         cacheSer(tw,g_typeAlias);
-        fnCacheTables=aster::sha256Hex(tw.buf);
+        fnCacheTables=cacheHashHex(tw.buf);
     }
     auto fnCacheKey=[&](const Function& f){
         CacheWriter fw;
         cacheSer(fw,f);
-        return aster::sha256Hex(fnCacheTables+"|"+fw.buf);
+        CacheHasher hasher;
+        hasher.update(reinterpret_cast<const uint8_t*>(
+                          fnCacheTables.data()),
+                      fnCacheTables.size());
+        const uint8_t sep='|';
+        hasher.update(&sep,1);
+        hasher.update(reinterpret_cast<const uint8_t*>(
+                          fw.buf.data()),
+                      fw.buf.size());
+        return hasher.finishHex();
     };
     for(const Function* f:order){
         if(fnCache&&fnCache->entries){
             std::string key=fnCacheKey(*f);
             auto it=fnCache->entries->find(key);
-            if(it!=fnCache->entries->end()){
+            if(it!=fnCache->entries->end()&&
+               it->second.name==f->name){
                 fnCache->hits++;
                 out.push_back(it->second);
                 continue;
             }
+            if(it!=fnCache->entries->end())
+                std::cerr<<"aster build-t-apk: note: program-"
+                    "codegen cache key collision: "<<f->name
+                    <<" vs cached "<<it->second.name
+                    <<"; recomputing\n";
             fnCache->misses++;
             // Compile below, then store under this key (the
             // store happens after the try block via pendingKey).
@@ -1645,7 +1895,8 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
         if(fnCache&&fnCache->entries){
             std::string key=fnCacheKey(init);
             auto it=fnCache->entries->find(key);
-            if(it!=fnCache->entries->end()){
+            if(it!=fnCache->entries->end()&&
+               it->second.name==init.name){
                 fnCache->hits++;
                 out.push_back(it->second);
                 return out;
@@ -12297,9 +12548,13 @@ struct P7DegradeResult {
 // dependency conversion and the runtime TU. Each is cached as a
 // content-keyed blob:
 //
-//   key = sha256(compiler binary hash | version | kind | inputs)
+//   key = fast128(compiler binary hash | version | kind | inputs)
 //   file = <cache-dir>/<kind>-<key>.bin
-//          "ASTER-T-CACHE-1\n" + sha256hex(payload) + "\n" + payload
+//          "ASTER-T-CACHE-2\n" + fast128hex(payload) + "\n" + payload
+// Phase 3 replaced the SHA-256 key/integrity hashes with the
+// 128-bit CacheHasher (see its comment): hashing ~115 MB of
+// payloads and inputs per hot build through scalar SHA-256 was
+// the single largest hot-build cost.
 //
 // Inputs are content hashes of every file the unit reads plus the
 // flags that shape its output, so an edit invalidates exactly the
@@ -12319,14 +12574,18 @@ struct TApkCache {
     int misses = 0;
     std::map<std::string, std::string> fileHashes;
 
-    // Whole-file read at fread speed (phase 2): the phase-1
-    // istreambuf_iterator reads were byte-at-a-time over tens of
-    // MB of cache payloads and dependency archives per build.
+    // Whole-file read at fread speed (phase 2), sized up front
+    // (phase 3: append-growth recopied multi-MB payloads).
     static bool readWholeFile(const std::string& path,
                               std::string& bytes) {
         std::FILE* in = std::fopen(path.c_str(), "rb");
         if (!in) return false;
         bytes.clear();
+        if (std::fseek(in, 0, SEEK_END) == 0) {
+            long size = std::ftell(in);
+            if (size > 0) bytes.reserve(static_cast<size_t>(size));
+            std::fseek(in, 0, SEEK_SET);
+        }
         char chunk[65536];
         size_t got;
         while ((got = std::fread(chunk, 1, sizeof(chunk), in)) > 0)
@@ -12336,13 +12595,31 @@ struct TApkCache {
         if (!ok) bytes.clear();
         return ok;
     }
-    // sha256 of the running compiler binary: any compiler change
+    // Streaming content hash (phase 3): no whole-file copy, and
+    // the fast 128-bit hash instead of SHA-256 (see CacheHasher).
+    // "" when unreadable or empty.
+    static std::string hashFile(const std::string& path) {
+        std::FILE* in = std::fopen(path.c_str(), "rb");
+        if (!in) return {};
+        CacheHasher hasher;
+        uint8_t chunk[65536];
+        size_t got;
+        uint64_t total = 0;
+        while ((got = std::fread(chunk, 1, sizeof(chunk), in)) > 0) {
+            hasher.update(chunk, got);
+            total += got;
+        }
+        bool ok = std::feof(in) != 0;
+        std::fclose(in);
+        if (!ok || total == 0) return {};
+        return hasher.finishHex();
+    }
+    // Hash of the running compiler binary: any compiler change
     // invalidates every entry, so cached stage results can never
     // outlive the code that produced them.
     static std::string selfHash() {
-        std::string bytes;
-        if (readWholeFile("/proc/self/exe", bytes) && !bytes.empty())
-            return aster::sha256Hex(bytes);
+        std::string hash = hashFile("/proc/self/exe");
+        if (!hash.empty()) return hash;
         return std::string("version:") + kVersion;
     }
     // Content hash of a file (memoised); "" when unreadable, which
@@ -12350,41 +12627,72 @@ struct TApkCache {
     std::string fileHash(const std::string& path) {
         auto it = fileHashes.find(path);
         if (it != fileHashes.end()) return it->second;
-        std::string hash;
-        std::string bytes;
-        if (readWholeFile(path, bytes))
-            hash = aster::sha256Hex(bytes);
+        std::string hash = hashFile(path);
         fileHashes[path] = hash;
         return hash;
     }
     std::string keyFor(const std::string& kind,
                        const std::string& material) const {
-        return aster::sha256Hex(compilerHash + "|" + kVersion +
-                                "|" + kind + "|" + material);
+        CacheHasher hasher;
+        auto feed = [&hasher](const std::string& s) {
+            hasher.update(
+                reinterpret_cast<const uint8_t*>(s.data()),
+                s.size());
+            const uint8_t sep = '|';
+            hasher.update(&sep, 1);
+        };
+        feed(compilerHash);
+        feed(kVersion);
+        feed(kind);
+        hasher.update(
+            reinterpret_cast<const uint8_t*>(material.data()),
+            material.size());
+        return hasher.finishHex();
     }
     std::string pathFor(const std::string& kind,
                         const std::string& key) const {
         return dir + "/" + kind + "-" + key + ".bin";
     }
+    // Entry format (phase 3): "ASTER-T-CACHE-2\n" + 32-hex
+    // payload tag + "\n" + payload. Phase-2 entries are never
+    // read: the compiler hash in every key changed with the
+    // hash function, so they are orphaned files, not stale hits.
     bool load(const std::string& kind, const std::string& key,
               std::string& payload) {
         if (!enabled) return false;
-        std::string bytes;
-        if (!readWholeFile(pathFor(kind, key), bytes)) {
+        std::FILE* in =
+            std::fopen(pathFor(kind, key).c_str(), "rb");
+        if (!in) {
             misses++;
             return false;
         }
-        const std::string magic = "ASTER-T-CACHE-1\n";
-        if (bytes.size() < magic.size() + 65 ||
-            bytes.compare(0, magic.size(), magic) != 0 ||
-            bytes[magic.size() + 64] != '\n') {
+        const std::string magic = "ASTER-T-CACHE-2\n";
+        char header[64];
+        size_t headerLen = magic.size() + 33;
+        size_t got = std::fread(header, 1, headerLen, in);
+        if (got != headerLen ||
+            std::memcmp(header, magic.data(), magic.size()) != 0 ||
+            header[magic.size() + 32] != '\n') {
+            std::fclose(in);
             misses++;
             return false;
         }
-        std::string storedHash =
-            bytes.substr(magic.size(), 64);
-        payload = bytes.substr(magic.size() + 65);
-        if (aster::sha256Hex(payload) != storedHash) {
+        std::string storedTag(header + magic.size(), 32);
+        payload.clear();
+        if (std::fseek(in, 0, SEEK_END) == 0) {
+            long size = std::ftell(in);
+            if (size > static_cast<long>(headerLen))
+                payload.reserve(
+                    static_cast<size_t>(size) - headerLen);
+            std::fseek(in, static_cast<long>(headerLen),
+                       SEEK_SET);
+        }
+        char chunk[65536];
+        while ((got = std::fread(chunk, 1, sizeof(chunk), in)) > 0)
+            payload.append(chunk, got);
+        bool ok = std::feof(in) != 0;
+        std::fclose(in);
+        if (!ok || cacheHashHex(payload) != storedTag) {
             misses++;
             payload.clear();
             return false;
@@ -12402,12 +12710,18 @@ struct TApkCache {
         const std::string tmp =
             path + ".tmp" + std::to_string((long)::getpid());
         {
-            std::ofstream out(tmp, std::ios::binary);
+            std::FILE* out = std::fopen(tmp.c_str(), "wb");
             if (!out) return;
-            out << "ASTER-T-CACHE-1\n"
-                << aster::sha256Hex(payload) << "\n" << payload;
-            out.flush();
-            if (!out) {
+            std::string header = "ASTER-T-CACHE-2\n" +
+                                 cacheHashHex(payload) + "\n";
+            bool ok =
+                std::fwrite(header.data(), 1, header.size(),
+                            out) == header.size() &&
+                (payload.empty() ||
+                 std::fwrite(payload.data(), 1, payload.size(),
+                             out) == payload.size());
+            if (std::fclose(out) != 0) ok = false;
+            if (!ok) {
                 std::remove(tmp.c_str());
                 return;
             }
@@ -12787,7 +13101,12 @@ static void cacheSer(CacheWriter& w,
     cacheSer(w, m.annotations);
     cacheSer(w, m.parameterAnnotations);
     cacheSer(w, m.annotationDefault);
-    cacheSer(w, m.code);
+    // Shell mode (archive lazy bodies): code lives in the
+    // payload's body section, not the shell.
+    if (w.shellClassBodies)
+        w.boolean(false);
+    else
+        cacheSer(w, m.code);
 }
 static void cacheDeser(CacheReader& r,
                        aster::binding::ClassMethod& m) {
@@ -12824,7 +13143,10 @@ static void cacheSer(CacheWriter& w,
     w.u32(c.accessFlags);
     w.u32(c.major);
     w.u32(c.minor);
-    cacheSer(w, c.constants);
+    if (w.shellClassBodies)
+        w.u32(0);
+    else
+        cacheSer(w, c.constants);
     cacheSer(w, c.fields);
     cacheSer(w, c.methods);
     cacheSer(w, c.annotations);
@@ -13823,7 +14145,7 @@ static std::string p7ProgramSignatureFingerprint(
             }
         }
     }
-    return aster::sha256Hex(w.buf);
+    return cacheHashHex(w.buf);
 }
 
 static P7DegradeResult p7DegradeLeaves(
@@ -13869,6 +14191,7 @@ static P7DegradeResult p7DegradeLeaves(
         std::string payload;
         if (cache->load("degrade-models", modelsKey, payload)) {
             CacheReader reader(payload);
+            reader.enableIntern();
             cacheDeser(reader, out.peers);
             cacheDeser(reader, out.tClassBinary);
             cacheDeser(reader, out.proxyTarget);
@@ -14472,6 +14795,7 @@ static P7DegradeResult p7DegradeLeaves(
     }
     if (!modelsKey.empty()) {
         CacheWriter writer;
+        writer.enableIntern();
         cacheSer(writer, out.peers);
         cacheSer(writer, out.tClassBinary);
         cacheSer(writer, out.proxyTarget);
@@ -14570,7 +14894,7 @@ static P7DegradeResult p7DegradeLeaves(
         cacheSer(mw, out.valueTypes);
         cacheSer(mw, out.nestedTypesByOwner);
         cacheSer(mw, out.peers);
-        mapsFingerprint = aster::sha256Hex(mw.buf);
+        mapsFingerprint = cacheHashHex(mw.buf);
     }
     auto computeFragment =
         [&](const aster::TClassDecl& cls,
@@ -15382,6 +15706,7 @@ static P7DegradeResult p7DegradeLeaves(
                 std::string payload;
                 if (cache->load("degrade", key, payload)) {
                     CacheReader reader(payload);
+                    reader.enableIntern();
                     cacheDeser(reader, frag);
                     loaded = reader.done();
                     if (!loaded) frag = P7DegradeFragment{};
@@ -15394,6 +15719,7 @@ static P7DegradeResult p7DegradeLeaves(
                 frag = computeFragment(cls, syntheticRecords);
                 if (cacheable) {
                     CacheWriter writer;
+                    writer.enableIntern();
                     cacheSer(writer, frag);
                     cache->store("degrade", key, writer.buf);
                 }
@@ -20245,6 +20571,24 @@ static int runBuildTApk(int argc,char**argv){
     tapkCache.dir=cacheDir;
     if(tapkCache.enabled)
         tapkCache.compilerHash=TApkCache::selfHash();
+    // Archive lazy bodies (phase 3): an archive payload is a
+    // shell section (class signatures, hierarchy, annotations,
+    // constant values -- everything degrade/validate/extra-java
+    // read) followed by a body section (constant pools and
+    // method code, which only the D8 converter reads). A cache
+    // hit deserialises the shell only and keeps the payload
+    // bytes; bodies materialise into the binding table only if
+    // the D8 unit misses. On a hot build that skips most of the
+    // 28 MB of archive payloads (android.jar alone was 17 MB,
+    // mostly constant-pool strings no hot stage reads).
+    struct LazyArchiveBodies {
+        std::string path;
+        bool packaged = false;
+        std::string payload;
+        size_t bodyOffset = 0;
+        std::vector<std::string> interned;
+    };
+    std::vector<LazyArchiveBodies> lazyArchiveBodies;
     auto readArchiveCached=[&](const std::string& path,bool packaged,
                                std::string& keyOut)
             -> aster::binding::Archive {
@@ -20259,9 +20603,18 @@ static int runBuildTApk(int argc,char**argv){
                 if(tapkCache.load("archive",keyOut,payload)){
                     aster::binding::Archive archive;
                     CacheReader reader(payload);
+                    reader.enableIntern();
                     cacheDeser(reader,archive);
-                    if(reader.done()&&archive.path==path&&
+                    if(reader.ok&&archive.path==path&&
                        archive.packaged==packaged){
+                        LazyArchiveBodies lazy;
+                        lazy.path=path;
+                        lazy.packaged=packaged;
+                        lazy.bodyOffset=reader.at;
+                        lazy.interned=std::move(reader.interned);
+                        lazy.payload=std::move(payload);
+                        lazyArchiveBodies.push_back(
+                            std::move(lazy));
                         std::cerr<<"aster build-t-apk: cache "
                             "archive hit "<<path<<"\n";
                         return archive;
@@ -20273,10 +20626,98 @@ static int runBuildTApk(int argc,char**argv){
             aster::binding::readArchive(path,packaged);
         if(!keyOut.empty()){
             CacheWriter writer;
+            writer.enableIntern();
+            writer.shellClassBodies=true;
             cacheSer(writer,archive);
+            writer.shellClassBodies=false;
+            writer.u32(static_cast<uint32_t>(
+                archive.classes.size()));
+            for(const auto& cls:archive.classes){
+                writer.str(cls.binaryName);
+                writer.str(cls.sha256);
+                cacheSer(writer,cls.constants);
+                writer.u32(static_cast<uint32_t>(
+                    cls.methods.size()));
+                for(const auto& method:cls.methods)
+                    cacheSer(writer,method.code);
+            }
             tapkCache.store("archive",keyOut,writer.buf);
         }
         return archive;
+    };
+    // Materialise lazy archive bodies into the binding table
+    // (D8 miss only). A body section that fails to parse falls
+    // back to re-reading that archive from source: a bad cache
+    // entry costs time, never a wrong package.
+    auto materialiseArchiveBodies=[&](
+            aster::binding::BindingTable& table){
+        for(auto& lazy:lazyArchiveBodies){
+            struct Body {
+                std::string name;
+                std::string sha256;
+                std::vector<aster::binding::Constant> constants;
+                std::vector<std::optional<
+                    aster::binding::MethodCode>> codes;
+            };
+            std::vector<Body> bodies;
+            bool parsed=false;
+            {
+                CacheReader reader(lazy.payload);
+                reader.at=lazy.bodyOffset;
+                reader.intern=true;
+                reader.interned=std::move(lazy.interned);
+                uint32_t count=reader.count();
+                for(uint32_t i=0;i<count&&reader.ok;i++){
+                    Body body;
+                    body.name=reader.str();
+                    body.sha256=reader.str();
+                    cacheDeser(reader,body.constants);
+                    uint32_t methods=reader.count();
+                    for(uint32_t j=0;j<methods&&reader.ok;j++){
+                        std::optional<
+                            aster::binding::MethodCode> code;
+                        cacheDeser(reader,code);
+                        body.codes.push_back(std::move(code));
+                    }
+                    bodies.push_back(std::move(body));
+                }
+                parsed=reader.done();
+            }
+            if(!parsed){
+                std::cerr<<"aster build-t-apk: note: archive "
+                    "body section invalid for "<<lazy.path
+                    <<"; re-reading from source\n";
+                aster::binding::Archive fresh=
+                    aster::binding::readArchive(lazy.path,
+                                                lazy.packaged);
+                bodies.clear();
+                for(auto& cls:fresh.classes){
+                    Body body;
+                    body.name=cls.binaryName;
+                    body.sha256=cls.sha256;
+                    body.constants=std::move(cls.constants);
+                    for(auto& method:cls.methods)
+                        body.codes.push_back(
+                            std::move(method.code));
+                    bodies.push_back(std::move(body));
+                }
+            }
+            for(auto& body:bodies){
+                aster::binding::ClassFile* cls=
+                    table.findClassMutable(body.name);
+                if(!cls||cls->sha256!=body.sha256||
+                   !cls->constants.empty())
+                    continue;
+                if(cls->methods.size()!=body.codes.size())
+                    continue;
+                cls->constants=std::move(body.constants);
+                for(size_t i=0;i<body.codes.size();i++)
+                    cls->methods[i].code=
+                        std::move(body.codes[i]);
+            }
+        }
+        lazyArchiveBodies.clear();
+        lazyArchiveBodies.shrink_to_fit();
     };
     TApkTimer tapkTimer;
     aster::TProgram merged=mergeTProgramFiles(files,"build-t-apk");
@@ -20380,6 +20821,7 @@ static int runBuildTApk(int argc,char**argv){
                 std::string payload;
                 if(tapkCache.load("extra-java",extraJavaKey,payload)){
                     CacheReader reader(payload);
+                    reader.enableIntern();
                     cacheDeser(reader,extraJava);
                     extraJavaLoaded=reader.done();
                     if(extraJavaLoaded){
@@ -20398,6 +20840,7 @@ static int runBuildTApk(int argc,char**argv){
                 extraJavaFiles,table);
             if(!extraJavaKey.empty()){
                 CacheWriter writer;
+                writer.enableIntern();
                 cacheSer(writer,extraJava);
                 tapkCache.store("extra-java",extraJavaKey,writer.buf);
             }
@@ -20703,7 +21146,7 @@ static int runBuildTApk(int argc,char**argv){
             material+="|archive:"+key;
         material+="|platform:"+platformKey;
         material+="|extra-java:"+extraJavaKey;
-        tableFingerprint=aster::sha256Hex(material);
+        tableFingerprint=cacheHashHex(material);
     }
     P7DegradeResult degrade=p7DegradeLeaves(
         merged,table,packageName,&result,
@@ -20733,6 +21176,7 @@ static int runBuildTApk(int argc,char**argv){
     // bodies are keyed by function index, valid because the
     // result fingerprint covers the ordered function names.
     std::vector<P7Peer> peers;
+    std::string deriveCacheKey;
     {
         std::string deriveKey;
         bool deriveLoaded=false;
@@ -20779,9 +21223,11 @@ static int runBuildTApk(int argc,char**argv){
                 kw.boolean(record.eventBody);
             }
             deriveKey=tapkCache.keyFor("derive-peers",kw.buf);
+            deriveCacheKey=deriveKey;
             std::string payload;
             if(tapkCache.load("derive-peers",deriveKey,payload)){
                 CacheReader reader(payload);
+                reader.enableIntern();
                 std::vector<P7Peer> cachedPeers;
                 cacheDeser(reader,cachedPeers);
                 std::string log=reader.str();
@@ -20901,6 +21347,7 @@ static int runBuildTApk(int argc,char**argv){
                 // append order (erase only removed original
                 // placeholder externals before them).
                 CacheWriter writer;
+                writer.enableIntern();
                 cacheSer(writer,peers);
                 writer.str(captured.str());
                 writer.u32(static_cast<uint32_t>(
@@ -20985,6 +21432,7 @@ static int runBuildTApk(int argc,char**argv){
     std::string carrierBinary=packageName;
     for(auto& c:carrierBinary)if(c=='.')c='/';
     carrierBinary+="/TieDirectActivity";
+    std::string d8CacheKey;
     if(useD8){
         // P7g: packaged dependencies convert into the dex by
         // default (--no-d8 opts out; .仅编译 archives stay out
@@ -21015,9 +21463,11 @@ static int runBuildTApk(int argc,char**argv){
                     ?"|exclude-invokedynamic":"|keep-invokedynamic";
                 if(cacheable){
                     d8Key=tapkCache.keyFor("d8",material);
+                    d8CacheKey=d8Key;
                     std::string payload;
                     if(tapkCache.load("d8",d8Key,payload)){
                         CacheReader reader(payload);
+                        reader.enableIntern();
                         cacheDeser(reader,converted);
                         d8Loaded=reader.done();
                         if(d8Loaded)
@@ -21029,6 +21479,10 @@ static int runBuildTApk(int argc,char**argv){
                 }
             }
             if(!d8Loaded){
+                // The converter is the only reader of constant
+                // pools / method code: materialise lazy archive
+                // bodies now (phase 3), never on a d8 hit.
+                materialiseArchiveBodies(table);
                 // Classes live in the binding table (phase 2 move
                 // semantics); platform/compile-only classes carry
                 // packaged=false and extra_java shells are in the
@@ -21040,6 +21494,7 @@ static int runBuildTApk(int argc,char**argv){
                     static_cast<uint32_t>(archives.size());
                 if(!d8Key.empty()){
                     CacheWriter writer;
+                    writer.enableIntern();
                     cacheSer(writer,converted);
                     tapkCache.store("d8",d8Key,writer.buf);
                 }
@@ -21057,6 +21512,10 @@ static int runBuildTApk(int argc,char**argv){
         std::cerr<<"aster build-t-apk: --no-d8: packaged "
                     "dependencies NOT converted into dex\n";
     }
+    // Lazy archive payloads are dead weight once the d8 unit
+    // has decided (hit: never materialised; miss: consumed).
+    lazyArchiveBodies.clear();
+    lazyArchiveBodies.shrink_to_fit();
     tapkTimer.mark("d8-convert");
     // P7e Runnable carrier for paired submit blocks: fields carry
     // the native function/self/capture-pack/target pointers as
@@ -21201,6 +21660,32 @@ static int runBuildTApk(int argc,char**argv){
                       << nestSites
                       << " private nestmate access site(s)\n";
         }
+    }
+    // Dex-prune result cache fingerprint (phase 3): dexClasses
+    // is assembled from exactly these cached/deterministic
+    // components -- carrier classes (options), peer classes
+    // (derive-peers payload + soName), extra_java classes
+    // (extra-java key), D8 classes (d8 key), the runnable
+    // carrier (needRunnable + package) and nest-accessor
+    // injection (degrade member results, inside the derive key
+    // material, plus extra_java accessors, inside the
+    // extra-java key). If any component is uncacheable the
+    // fingerprint stays empty and prune always recomputes.
+    std::string dexClassesFingerprint;
+    if(tapkCache.enabled&&!deriveCacheKey.empty()&&
+       (!useD8||!d8CacheKey.empty())&&
+       (extraJavaFiles.empty()||!extraJavaKey.empty())){
+        CacheWriter fw;
+        fw.str(packageName);
+        fw.str(soName);
+        fw.u32(static_cast<uint32_t>(carrierKind));
+        fw.boolean(includeReceiver);
+        fw.str(deriveCacheKey);
+        fw.str(extraJavaKey);
+        fw.str(d8CacheKey);
+        fw.boolean(useD8);
+        fw.boolean(needRunnable);
+        dexClassesFingerprint=cacheHashHex(fw.buf);
     }
     // DEX pruning (dex-gc, default on; --no-dex-gc ships the whole
     // class set). The dependency conversion links whole archives
@@ -22569,7 +23054,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     size_t bootstrapGlBefore=result.globals.size();
     if(tapkCache.enabled){
         CacheWriter kw;
-        kw.str(aster::sha256Hex(bootstrap));
+        kw.str(cacheHashHex(bootstrap));
         cacheSer(kw,renames);
         kw.u32(static_cast<uint32_t>(primitives.size()));
         for(const auto& prim:primitives){
@@ -22592,6 +23077,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         std::string payload;
         if(tapkCache.load("bootstrap",bootstrapKey,payload)){
             CacheReader reader(payload);
+            reader.enableIntern();
             std::vector<Function> fns;
             std::vector<Global> gls;
             cacheDeser(reader,fns);
@@ -22685,6 +23171,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     for(auto& g:parser.globals)result.globals.push_back(std::move(g));
     if(!bootstrapKey.empty()){
         CacheWriter writer;
+        writer.enableIntern();
         writer.u32(static_cast<uint32_t>(
             result.functions.size()-bootstrapFnBefore));
         for(size_t i=bootstrapFnBefore;i<result.functions.size();++i)
@@ -22801,7 +23288,8 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     // whole key->CompiledFunction map (14k small files would cost
     // more in opens than the compile). Stored back only when a
     // function missed, so a fully hot build does not rewrite it.
-    std::map<std::string,CompiledFunction> fnCodegenEntries;
+    std::unordered_map<std::string,CompiledFunction>
+        fnCodegenEntries;
     FnCodegenCache fnCodegenCache;
     std::string fnCodegenKey;
     if(tapkCache.enabled){
@@ -22842,7 +23330,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             if(tapkCache.enabled){
                 runtimeKey=tapkCache.keyFor("runtime-tu",
                     carrier+"|"+(debugLog?"debug-log":"release")+
-                    "|"+aster::sha256Hex(runtimeSource));
+                    "|"+cacheHashHex(runtimeSource));
                 std::string payload;
                 if(tapkCache.load("runtime-tu",runtimeKey,payload)){
                     CacheReader reader(payload);
@@ -22922,7 +23410,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             if(tapkCache.enabled){
                 registerKey=tapkCache.keyFor("register-tu",
                     (debugLog?"debug-log|":"release|")+
-                    aster::sha256Hex(source));
+                    cacheHashHex(source));
                 std::string payload;
                 if(tapkCache.load("register-tu",registerKey,payload)){
                     CacheReader reader(payload);
@@ -23169,7 +23657,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                         cacheable=false;
                         break;
                     }
-                    kw.str(aster::sha256Hex(bytes));
+                    kw.str(cacheHashHex(bytes));
                 }
                 if(cacheable){
                     kw.str("lib"+soName+".so");
@@ -23220,6 +23708,78 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 }
             }
         };
+        // Fixpoint scan precomputation (phase 3): reflection
+        // tokens, the named-string index and per-function AST
+        // scans do not change across iterations; only the kept
+        // set and the linked .so do. The named-string scan was
+        // a substring search of the whole .so per defined class
+        // (2436 searches per iteration); a name matches iff it
+        // is the suffix of a NUL-terminated string in the .so,
+        // so index defined names (binary + dotted) by view and
+        // probe only suffixes whose length is a defined-name
+        // length.
+        std::set<std::string> reflectionNamesCache;
+        {
+            auto scanTokens=[&](const std::string& text){
+                std::string token;
+                auto flush=[&]{
+                    if(token.size()>=2)
+                        reflectionNamesCache.insert(token);
+                    token.clear();
+                };
+                for(unsigned char c:text){
+                    bool part=(c>='a'&&c<='z')||
+                        (c>='A'&&c<='Z')||
+                        (c>='0'&&c<='9')||c=='_'||c=='$'||
+                        c>=0x80;
+                    if(part)token.push_back(char(c));
+                    else flush();
+                }
+                flush();
+            };
+            for(const auto& res:apkResources)
+                scanTokens(std::string(res.bytes.begin(),
+                                       res.bytes.end()));
+            for(const auto& fragment:decl.fragments)
+                scanTokens(fragment.content);
+        }
+        std::vector<std::string> dottedDefinedNames;
+        std::unordered_map<std::string_view,std::string>
+            namedStringIndex;
+        std::set<size_t> definedNameLengths;
+        {
+            std::set<std::string> peerBinaries;
+            for(const auto& peer:peers)
+                peerBinaries.insert(peer.binaryName);
+            for(const std::string& binary:dexDefinedNames){
+                if(peerBinaries.count(binary))continue;
+                std::string dotted=binary;
+                for(auto& c:dotted)if(c=='/')c='.';
+                dottedDefinedNames.push_back(dotted);
+                definedNameLengths.insert(binary.size());
+            }
+            size_t di=0;
+            for(const std::string& binary:dexDefinedNames){
+                if(peerBinaries.count(binary))continue;
+                namedStringIndex[binary]=binary;
+                namedStringIndex[dottedDefinedNames[di]]=binary;
+                di++;
+            }
+        }
+        std::map<std::string,std::string> stringTextCache;
+        for(const auto& global:result.globals)
+            if(global.isString&&!global.rawData.empty())
+                stringTextCache[global.name]=std::string(
+                    (const char*)global.rawData.data(),
+                    global.rawData.size()-1);
+        std::map<std::string,std::set<std::string>>
+            literalScanCache;
+        struct SlotScan {
+            std::set<std::string> dispatched;
+            std::set<std::string> escapedOwners;
+            bool indirect=false;
+        };
+        std::map<std::string,SlotScan> slotScanCache;
         std::set<std::string> slotWeak;
         bool slotPruneDisabled=false;
         std::string slotPruneNote;
@@ -23332,63 +23892,85 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 // the closure, and the class_of map would
                 // otherwise root every peer it names.
                 std::vector<uint8_t> soRaw=p4ReadBytes(tempSo);
-                std::string soText(soRaw.begin(),soRaw.end());
-                std::set<std::string> peerBinaries;
-                for(const auto& peer:peers)
-                    peerBinaries.insert(peer.binaryName);
+                std::set<std::string> namedSet;
+                size_t runStart=0;
+                for(size_t i=0;i<=soRaw.size();i++){
+                    if(i<soRaw.size()&&soRaw[i]!=0)continue;
+                    size_t runLen=i-runStart;
+                    if(runLen>0)
+                        for(size_t len:definedNameLengths){
+                            if(len>runLen)continue;
+                            std::string_view suffix(
+                                reinterpret_cast<const char*>(
+                                    soRaw.data()+i-len),len);
+                            auto it=namedStringIndex.find(suffix);
+                            if(it!=namedStringIndex.end())
+                                namedSet.insert(it->second);
+                        }
+                    runStart=i+1;
+                }
                 size_t named=0;
                 for(const std::string& binary:dexDefinedNames){
                     if(rootSet.count(binary)||
-                       peerBinaries.count(binary))continue;
-                    std::string dotted=binary;
-                    for(auto& c:dotted)if(c=='/')c='.';
-                    if(soText.find(binary+'\0')!=std::string::npos||
-                       soText.find(dotted+'\0')!=std::string::npos){
-                        rootSet.insert(binary);
-                        roots.push_back(binary);
-                        dexRootReasonByBinary[binary]=
-                            "root:named-string-in-so";
-                        named++;
-                    }
+                       !namedSet.count(binary))continue;
+                    rootSet.insert(binary);
+                    roots.push_back(binary);
+                    dexRootReasonByBinary[binary]=
+                        "root:named-string-in-so";
+                    named++;
                 }
                 if(named)dexRootKinds["named-string"]=named;
             }
             if(gcReport.keptNames.count("__aster_cn_t_class_of")){
                 // Precise class-of roots (see above): string
                 // literals in gc-kept functions naming a .t class.
-                std::map<std::string,std::string> stringText;
-                for(const auto& global:result.globals)
-                    if(global.isString&&!global.rawData.empty())
-                        stringText[global.name]=std::string(
-                            (const char*)global.rawData.data(),
-                            global.rawData.size()-1);
+                // Per-function literal sets are memoised across
+                // fixpoint iterations (phase 3).
                 std::set<std::string> literals;
-                std::function<void(const Expr*)> scanExpr=
-                    [&](const Expr* e){
-                    if(!e)return;
-                    if(e->k==Expr::String){
-                        auto it=stringText.find(e->name);
-                        if(it!=stringText.end())
-                            literals.insert(it->second);
-                    }
-                    scanExpr(e->a.get());scanExpr(e->b.get());
-                    for(const auto& arg:e->args)scanExpr(arg.get());
-                };
-                std::function<void(const Stmt&)> scanStmt=
-                    [&](const Stmt& st){
-                    scanExpr(st.expr.get());scanExpr(st.idx.get());
-                    for(const auto& x:st.thenBody)scanStmt(x);
-                    for(const auto& x:st.elseBody)scanStmt(x);
-                    for(const auto& x:st.forInit)scanStmt(x);
-                    for(const auto& x:st.forStep)scanStmt(x);
-                    for(const auto& x:st.caseExprs)scanExpr(x.get());
-                    for(const auto& body:st.caseBodies)
-                        for(const auto& x:body)scanStmt(x);
-                };
                 for(const auto& fn:result.functions){
                     if(fn.external||
                        !gcReport.keptNames.count(fn.name))continue;
-                    for(const auto& st:fn.body)scanStmt(st);
+                    auto cached=literalScanCache.find(fn.name);
+                    if(cached==literalScanCache.end()){
+                        std::set<std::string> found;
+                        std::function<void(const Expr*)> scanExpr=
+                            [&](const Expr* e){
+                            if(!e)return;
+                            if(e->k==Expr::String){
+                                auto it=stringTextCache.find(
+                                    e->name);
+                                if(it!=stringTextCache.end())
+                                    found.insert(it->second);
+                            }
+                            scanExpr(e->a.get());
+                            scanExpr(e->b.get());
+                            for(const auto& arg:e->args)
+                                scanExpr(arg.get());
+                        };
+                        std::function<void(const Stmt&)> scanStmt=
+                            [&](const Stmt& st){
+                            scanExpr(st.expr.get());
+                            scanExpr(st.idx.get());
+                            for(const auto& x:st.thenBody)
+                                scanStmt(x);
+                            for(const auto& x:st.elseBody)
+                                scanStmt(x);
+                            for(const auto& x:st.forInit)
+                                scanStmt(x);
+                            for(const auto& x:st.forStep)
+                                scanStmt(x);
+                            for(const auto& x:st.caseExprs)
+                                scanExpr(x.get());
+                            for(const auto& body:st.caseBodies)
+                                for(const auto& x:body)
+                                    scanStmt(x);
+                        };
+                        for(const auto& st:fn.body)scanStmt(st);
+                        cached=literalScanCache.emplace(
+                            fn.name,std::move(found)).first;
+                    }
+                    literals.insert(cached->second.begin(),
+                                    cached->second.end());
                 }
                 size_t classOf=0;
                 for(const auto& kv:degrade.tClassBinary){
@@ -23426,32 +24008,9 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 joint.generatedClasses=generatedClasses;
                 // Reflection names from resource XML and manifest
                 // fragments (android:onClick resolves a method by
-                // name at runtime): token-scan both, UTF-8 bytes
-                // are token characters so Chinese names survive.
-                {
-                    auto scanTokens=[&](const std::string& text){
-                        std::string token;
-                        auto flush=[&]{
-                            if(token.size()>=2)
-                                joint.reflectionNames.insert(token);
-                            token.clear();
-                        };
-                        for(unsigned char c:text){
-                            bool part=(c>='a'&&c<='z')||
-                                (c>='A'&&c<='Z')||
-                                (c>='0'&&c<='9')||c=='_'||c=='$'||
-                                c>=0x80;
-                            if(part)token.push_back(char(c));
-                            else flush();
-                        }
-                        flush();
-                    };
-                    for(const auto& res:apkResources)
-                        scanTokens(std::string(res.bytes.begin(),
-                                               res.bytes.end()));
-                    for(const auto& fragment:decl.fragments)
-                        scanTokens(fragment.content);
-                }
+                // name at runtime): token-scanned once before the
+                // fixpoint (phase 3).
+                joint.reflectionNames=reflectionNamesCache;
                 // Native name roots: strings the shipped .so
                 // holds (JNI lookup by name), minus peer method
                 // names -- those are rooted explicitly below by
@@ -23502,8 +24061,132 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 }
                 for(const std::string& glue:keptGlue)
                     joint.methodRoots.insert(glueMethod[glue]);
-                jointResult=aster::dex::pruneDexJoint(dexClasses,
-                                                      joint);
+                // Dex-prune result cache (phase 3): pruneDexJoint
+                // over 2436 classes ran every fixpoint iteration
+                // (~160 ms each on the template). The result is
+                // small (kept classes only); the key is the
+                // dexClasses component fingerprint plus every
+                // joint option, so a hit is exactly the prune a
+                // recompute would produce.
+                std::string pruneKey;
+                bool pruneLoaded=false;
+                if(!dexClassesFingerprint.empty()){
+                    CacheWriter kw;
+                    kw.str(dexClassesFingerprint);
+                    cacheSer(kw,joint.roots);
+                    cacheSer(kw,joint.rootReasons);
+                    cacheSer(kw,joint.entryClasses);
+                    auto serStringSet=[&kw](
+                            const std::set<std::string>& set){
+                        kw.u32(static_cast<uint32_t>(set.size()));
+                        for(const std::string& s:set)kw.str(s);
+                    };
+                    serStringSet(joint.generatedClasses);
+                    serStringSet(joint.reflectionNames);
+                    serStringSet(joint.nameRoots);
+                    auto serTupleSet=[&kw](const std::set<
+                            std::tuple<std::string,std::string,
+                                       std::string>>& set){
+                        kw.u32(static_cast<uint32_t>(set.size()));
+                        for(const auto& t:set){
+                            kw.str(std::get<0>(t));
+                            kw.str(std::get<1>(t));
+                            kw.str(std::get<2>(t));
+                        }
+                    };
+                    serTupleSet(joint.methodRoots);
+                    serTupleSet(joint.fieldRoots);
+                    pruneKey=tapkCache.keyFor("dex-prune",kw.buf);
+                    std::string payload;
+                    if(tapkCache.load("dex-prune",pruneKey,
+                                      payload)){
+                        CacheReader reader(payload);
+                        reader.enableIntern();
+                        aster::dex::DexJointResult cached;
+                        cacheDeser(reader,cached.classes);
+                        cached.report.totalClasses=reader.u64();
+                        cached.report.keptClasses=reader.u64();
+                        cached.report.rootClasses=reader.u64();
+                        cached.report.reflectionKept=reader.u64();
+                        cacheDeser(reader,cached.report.prunedNames);
+                        cacheDeser(reader,cached.report.keepReasons);
+                        cached.member.methodsTotal=reader.u64();
+                        cached.member.methodsKept=reader.u64();
+                        cached.member.fieldsTotal=reader.u64();
+                        cached.member.fieldsKept=reader.u64();
+                        cached.member.emptyMethodsKept=reader.u64();
+                        cached.member.emptyMethodsPruned=
+                            reader.u64();
+                        cached.member.emptyClassesKept=reader.u64();
+                        cached.member.codeBytesPruned=reader.u64();
+                        auto deserTupleSet=[&reader](){
+                            std::set<std::tuple<std::string,
+                                std::string,std::string>> set;
+                            uint32_t count=reader.count();
+                            for(uint32_t i=0;i<count&&reader.ok;
+                                i++){
+                                std::string a=reader.str();
+                                std::string b=reader.str();
+                                std::string c=reader.str();
+                                set.insert({a,b,c});
+                            }
+                            return set;
+                        };
+                        cached.keptMethods=deserTupleSet();
+                        cached.keptFields=deserTupleSet();
+                        if(reader.done()){
+                            jointResult=std::move(cached);
+                            pruneLoaded=true;
+                            std::cerr<<"aster build-t-apk: "
+                                "cache dex-prune hit\n";
+                        }
+                    }
+                }
+                if(!pruneLoaded){
+                    jointResult=aster::dex::pruneDexJoint(
+                        dexClasses,joint);
+                    if(!pruneKey.empty()){
+                        CacheWriter writer;
+                        writer.enableIntern();
+                        cacheSer(writer,jointResult.classes);
+                        writer.u64(jointResult.report.totalClasses);
+                        writer.u64(jointResult.report.keptClasses);
+                        writer.u64(jointResult.report.rootClasses);
+                        writer.u64(
+                            jointResult.report.reflectionKept);
+                        cacheSer(writer,
+                                 jointResult.report.prunedNames);
+                        cacheSer(writer,
+                                 jointResult.report.keepReasons);
+                        writer.u64(jointResult.member.methodsTotal);
+                        writer.u64(jointResult.member.methodsKept);
+                        writer.u64(jointResult.member.fieldsTotal);
+                        writer.u64(jointResult.member.fieldsKept);
+                        writer.u64(
+                            jointResult.member.emptyMethodsKept);
+                        writer.u64(
+                            jointResult.member.emptyMethodsPruned);
+                        writer.u64(
+                            jointResult.member.emptyClassesKept);
+                        writer.u64(
+                            jointResult.member.codeBytesPruned);
+                        auto serTupleSet=[&writer](const std::set<
+                                std::tuple<std::string,std::string,
+                                           std::string>>& set){
+                            writer.u32(
+                                static_cast<uint32_t>(set.size()));
+                            for(const auto& t:set){
+                                writer.str(std::get<0>(t));
+                                writer.str(std::get<1>(t));
+                                writer.str(std::get<2>(t));
+                            }
+                        };
+                        serTupleSet(jointResult.keptMethods);
+                        serTupleSet(jointResult.keptFields);
+                        tapkCache.store("dex-prune",pruneKey,
+                                        writer.buf);
+                    }
+                }
                 if(std::getenv("ASTER_JOINT_DEBUG"))
                     for(const auto& cls:jointResult.classes)
                         std::cerr<<"joint-debug iter "<<iter<<" "
@@ -23535,56 +24218,85 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             if(!noGcSections&&!slotPruneDisabled){
                 std::set<std::string> dispatched,escapedOwners;
                 bool indirectFieldCall=false;
-                std::function<void(const Expr*,const std::string&)>
-                    scanExpr=[&](const Expr* e,
-                                 const std::string& fnName){
-                    if(!e)return;
-                    if(e->k==Expr::FieldCall){
-                        const Expr* field=e->a.get();
-                        if(field&&field->k==Expr::Field&&
-                           field->name.rfind("__aster_cn_slot_",0)==0)
-                            dispatched.insert(
-                                field->name.substr(16));
-                        else indirectFieldCall=true;
-                    }
-                    if(e->k==Expr::Field&&
-                       e->name.rfind("__aster_cn_slot_",0)==0)
-                        dispatched.insert(e->name.substr(16));
-                    if(e->k==Expr::Var&&
-                       e->name.rfind(
-                           "__aster_cn_class_vtable_value_",0)==0&&
-                       fnName.rfind("__aster_cn_init_class_",0)!=0)
-                        escapedOwners.insert(e->name.substr(30));
-                    scanExpr(e->a.get(),fnName);
-                    scanExpr(e->b.get(),fnName);
-                    for(const auto& arg:e->args)
-                        scanExpr(arg.get(),fnName);
+                // Per-function/global slot scans memoised across
+                // iterations (phase 3): bodies do not change in
+                // the fixpoint, only the kept set does.
+                auto slotScanFor=[&](const std::string& cacheKey,
+                        const std::string& name,
+                        const std::vector<Stmt>& body,
+                        const Expr* initExpr)->const SlotScan&{
+                    auto cached=slotScanCache.find(cacheKey);
+                    if(cached!=slotScanCache.end())
+                        return cached->second;
+                    SlotScan scan;
+                    std::function<void(const Expr*)> scanExpr=
+                        [&](const Expr* e){
+                        if(!e)return;
+                        if(e->k==Expr::FieldCall){
+                            const Expr* field=e->a.get();
+                            if(field&&field->k==Expr::Field&&
+                               field->name.rfind(
+                                   "__aster_cn_slot_",0)==0)
+                                scan.dispatched.insert(
+                                    field->name.substr(16));
+                            else scan.indirect=true;
+                        }
+                        if(e->k==Expr::Field&&
+                           e->name.rfind("__aster_cn_slot_",0)==0)
+                            scan.dispatched.insert(
+                                e->name.substr(16));
+                        if(e->k==Expr::Var&&
+                           e->name.rfind(
+                               "__aster_cn_class_vtable_value_",
+                               0)==0&&
+                           name.rfind("__aster_cn_init_class_",
+                                      0)!=0)
+                            scan.escapedOwners.insert(
+                                e->name.substr(30));
+                        scanExpr(e->a.get());
+                        scanExpr(e->b.get());
+                        for(const auto& arg:e->args)
+                            scanExpr(arg.get());
+                    };
+                    std::function<void(const Stmt&)> scanStmt=
+                        [&](const Stmt& st){
+                        scanExpr(st.expr.get());
+                        scanExpr(st.idx.get());
+                        for(const auto& x:st.thenBody)scanStmt(x);
+                        for(const auto& x:st.elseBody)scanStmt(x);
+                        for(const auto& x:st.forInit)scanStmt(x);
+                        for(const auto& x:st.forStep)scanStmt(x);
+                        for(const auto& x:st.caseExprs)
+                            scanExpr(x.get());
+                        for(const auto& body:st.caseBodies)
+                            for(const auto& x:body)scanStmt(x);
+                    };
+                    scanExpr(initExpr);
+                    for(const auto& st:body)scanStmt(st);
+                    return slotScanCache.emplace(
+                        cacheKey,std::move(scan)).first->second;
                 };
-                std::function<void(const Stmt&,const std::string&)>
-                    scanStmt=[&](const Stmt& st,
-                                 const std::string& fnName){
-                    scanExpr(st.expr.get(),fnName);
-                    scanExpr(st.idx.get(),fnName);
-                    for(const auto& x:st.thenBody)scanStmt(x,fnName);
-                    for(const auto& x:st.elseBody)scanStmt(x,fnName);
-                    for(const auto& x:st.forInit)scanStmt(x,fnName);
-                    for(const auto& x:st.forStep)scanStmt(x,fnName);
-                    for(const auto& x:st.caseExprs)
-                        scanExpr(x.get(),fnName);
-                    for(const auto& body:st.caseBodies)
-                        for(const auto& x:body)scanStmt(x,fnName);
+                auto absorbSlotScan=[&](const SlotScan& scan){
+                    dispatched.insert(scan.dispatched.begin(),
+                                      scan.dispatched.end());
+                    escapedOwners.insert(
+                        scan.escapedOwners.begin(),
+                        scan.escapedOwners.end());
+                    if(scan.indirect)indirectFieldCall=true;
                 };
                 for(const auto& fn:result.functions){
                     if(fn.external||
                        !gcReport.keptNames.count(fn.name))continue;
-                    for(const auto& st:fn.body)scanStmt(st,fn.name);
+                    absorbSlotScan(slotScanFor(
+                        "fn:"+fn.name,fn.name,fn.body,nullptr));
                 }
                 for(const auto& global:result.globals){
                     if(!gcReport.keptNames.count(global.name))
                         continue;
-                    scanExpr(global.initExpr.get(),global.name);
-                    for(const auto& st:global.runtimeInitStatements)
-                        scanStmt(st,global.name);
+                    absorbSlotScan(slotScanFor(
+                        "gl:"+global.name,global.name,
+                        global.runtimeInitStatements,
+                        global.initExpr.get()));
                 }
                 dispatchedSlots=dispatched.size();
                 if(indirectFieldCall){

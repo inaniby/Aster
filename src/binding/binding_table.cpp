@@ -239,6 +239,16 @@ void BindingTable::addClass(ClassFile cls) {
                         " with different bytes: " + existing.origin +
                         " vs " + cls.origin);
         // Identical bytes merge; a packaged copy wins over compile-only.
+        // A shell copy (constant pool / code not materialised,
+        // build-t-apk archive cache) yields to a full copy, so a
+        // compile-only shell upgraded by a packaged duplicate
+        // still converts with its real body.
+        if (existing.constants.empty() && !cls.constants.empty()) {
+            bool packaged = existing.packaged || cls.packaged;
+            existing = std::move(cls);
+            existing.packaged = packaged;
+            return;
+        }
         if (cls.packaged) existing.packaged = true;
         return;
     }
@@ -268,6 +278,12 @@ void BindingTable::addArchive(Archive&& archive) {
 
 const ClassFile* BindingTable::findClass(
     const std::string& binaryName) const {
+    auto it = byName_.find(binaryName);
+    return it == byName_.end() ? nullptr : &classes_[it->second];
+}
+
+ClassFile* BindingTable::findClassMutable(
+    const std::string& binaryName) {
     auto it = byName_.find(binaryName);
     return it == byName_.end() ? nullptr : &classes_[it->second];
 }
