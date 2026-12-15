@@ -2055,4 +2055,81 @@ if [ -n "${ASTER_OLD:-}" ]; then
     fi
 fi
 
+
+# --- 20. 集合 generic proxy leaf + auto-create (bench 2026-12-15) --
+# Bench item 4 (变量 表 : 集合<文本>, 100k 添加成员/取成员) read
+# 0 ms / checksum 0 on device. Two root causes: (1) leaf glue
+# matched only the template-owner symbol, so every generic proxy
+# leaf （集合/哈希表/双端队列/栈/并发集合/遍历器...) found "no
+# native method body to rewrite" and the placeholder trap stayed;
+# (2) declaration auto-create excluded @指代类, so 表 was null.
+# Erased 模板类型1 arguments also cross as transient local-ref
+# conversions (global-ref forms would overflow the global table
+# at 100k elements). The probe exercises 集合<文本> add/get and
+# 哈希表<文本,文本> put/get; the build log must show the generic
+# instantiation rewrites and both proxy auto-create constructors,
+# with no leaf-glue failure note for the exercised members.
+cat > "$WORK/collectionprobe.t" <<'EOF'
+类 启动窗口 : 窗口
+	事件 启动窗口:创建完毕()
+		申请所有权限()
+		变量 表 : 集合<文本>
+		表.添加成员([[x]])
+		表.添加成员([[yy]])
+		变量 哈希 : 哈希表<文本, 文本>
+		哈希.添加项目([[k]], [[vvv]])
+		如果(表.取成员(0).长度 + 表.取成员(1).长度 + 哈希.取项目([[k]]).长度 == 6)
+			弹出提示([[集合正确]])
+		结束 如果
+	结束 事件
+结束 类
+EOF
+"$ASTER" build-t-apk --carrier activity --placeholder-externals \
+    --runtime-dir "$REPO/src/runtime" \
+    --package com.example.collectionprobe --label collectionprobe \
+    --so-name collectionprobe $STDLIB79 \
+    "$WORK/collectionprobe.t" -o "$WORK/collectionprobe.apk" \
+    > "$WORK/collectionprobe.out" 2>&1 \
+    || { cat "$WORK/collectionprobe.out"; fail "collectionprobe build"; }
+for member in 集合.添加成员 集合.取成员 哈希表.添加项目 哈希表.取项目; do
+    if grep -q "leaf glue for $member found no native method body" \
+            "$WORK/collectionprobe.out"; then
+        cat "$WORK/collectionprobe.out"
+        fail "collectionprobe leaf glue still unrewritten: $member"
+    fi
+    grep -q "leaf glue for $member rewrote .* generic instantiation" \
+        "$WORK/collectionprobe.out" \
+        || { cat "$WORK/collectionprobe.out"; \
+             fail "collectionprobe no generic rewrite log: $member"; }
+done
+grep -q "proxy auto-create 集合 -> java/util/ArrayList" \
+    "$WORK/collectionprobe.out" \
+    || { cat "$WORK/collectionprobe.out"; \
+         fail "collectionprobe no 集合 auto-create constructor"; }
+grep -q "proxy auto-create 哈希表 -> java/util/HashMap" \
+    "$WORK/collectionprobe.out" \
+    || { cat "$WORK/collectionprobe.out"; \
+         fail "collectionprobe no 哈希表 auto-create constructor"; }
+"$ASTER" verify-t-apk "$WORK/collectionprobe.apk" >/dev/null 2>&1 \
+    || fail "collectionprobe verify"
+pass "集合/哈希表: generic leaf glue rewritten, proxy auto-create, verify PASS"
+if [ -n "${ASTER_OLD:-}" ]; then
+    "$ASTER_OLD" build-t-apk --carrier activity \
+        --placeholder-externals --runtime-dir "$REPO/src/runtime" \
+        --package com.example.collectionprobe \
+        --label collectionprobe \
+        --so-name collectionprobe $STDLIB79 \
+        "$WORK/collectionprobe.t" \
+        -o "$WORK/collectionprobe-old.apk" \
+        > "$WORK/collectionprobe-old.out" 2>&1 \
+        || { cat "$WORK/collectionprobe-old.out"; \
+             fail "old collectionprobe build"; }
+    if grep -q "leaf glue for 集合.添加成员 found no native method body" \
+            "$WORK/collectionprobe-old.out" && \
+       ! grep -q "proxy auto-create 集合" \
+            "$WORK/collectionprobe-old.out"; then
+        pass "old binary: 集合 leaf glue unrewritten + no auto-create (old-fail shape)"
+    fi
+fi
+
 echo "ALL PASS: check-gc-sections"

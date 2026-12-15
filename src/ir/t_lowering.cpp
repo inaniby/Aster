@@ -1778,6 +1778,64 @@ E defaultValue(TLoweringContext& ctx, const std::string& typeName,
     return e;
 }
 
+// Proxy auto-create (bench 集合 2026-12-15): 结绳 declaration
+// semantics construct a non-nullable class-typed variable at its
+// declaration point (`变量 表 : 集合<文本>` is `new
+// ArrayList<String>()`, `变量 结果 : 哈希表` in 对象操作 and
+// `变量 集合 : 集合` in 安卓_悬浮窗 rely on it). The native
+// auto-create below excluded @指代类 classes, so 表 was null and
+// every 添加成员/取成员 call landed on a null receiver (the leaf
+// glue mismatch in aster.cpp hid it as a placeholder no-op: 0 ms,
+// checksum 0). A proxy-typed declaration now calls the bootstrap
+// constructor for the proxy target
+// (__aster_cn_t_new_proxy_<hex owner>, supplied by build-t-apk
+// after a compile-time instantiability check against the binding
+// table; placeholder-trapped under --placeholder-externals in ELF
+// builds, like the embedded externals). Returns the proxy owner
+// name to construct, or "" when auto-create does not apply:
+// builtin scalar/string/对象 types keep their native defaults,
+// @禁止创建对象 and @常量类型 classes are never constructed, and
+// a class in the chain carrying instance fields keeps the old
+// representation (a bare Java target object has nowhere to store
+// .t field state). A fieldless subclass of a proxy （文本集合 :
+// 集合<文本>) constructs the proxy target itself, which is what
+// its inherited leaf methods expect as receiver.
+std::string proxyAutoCreateOwner(TLoweringContext& ctx,
+                                 const std::string& typeName) {
+    if (isArrayTypeName(typeName)) return "";
+    std::string cur = baseTypeName(typeName);
+    Ty builtin;
+    if (isBuiltinScalar(cur, builtin)) return "";
+    std::set<std::string> seen;
+    while (!cur.empty() && seen.insert(cur).second) {
+        auto cls = ctx.classes.find(cur);
+        if (cls == ctx.classes.end()) return "";
+        if (cls->second.noCreate ||
+            !cls->second.valueTypeName.empty())
+            return "";
+        for (const auto& entry : cls->second.fields)
+            if (!entry.second.isStatic) return "";
+        if (cls->second.isProxy) {
+            static const std::set<std::string> kPrimitiveTargets = {
+                "boolean", "byte", "char", "short", "int", "long",
+                "float", "double", "void"};
+            if (kPrimitiveTargets.count(cls->second.proxyTarget))
+                return "";
+            return cur;
+        }
+        cur = baseTypeName(cls->second.baseName);
+    }
+    return "";
+}
+E proxyAutoCreateCall(TLoweringContext& ctx, const std::string& owner,
+                      const TNodePos& pos) {
+    std::string symbol =
+        "__aster_cn_t_new_proxy_" + hexPart(owner);
+    ensureExternal(ctx, symbol, {}, Ty::Ptr, owner);
+    E call = mkCall(symbol, pos);
+    call->sourceName = owner;
+    return call;
+}
 
 // ---------------------------------------------------------------------------
 // P7e primitives with true classic-AST definitions: the pending-
@@ -4258,12 +4316,21 @@ std::vector<Stmt> lowerVarDecl(TLoweringContext& ctx, const TFieldDecl& field,
         // Auto-create (T-02 / U-02-2, P3 choice): a non-nullable
         // class-typed local with no initializer is constructed at
         // its declaration point, unless the class forbids creation
-        // or is a proxy/value type. Nullable (`?`) suppresses it.
+        // or is a value type. A proxy (@指代类) type constructs
+        // its Java target through the bootstrap (see
+        // proxyAutoCreateOwner). Nullable (`?`) suppresses it.
         const bool nullable = field.hasType && field.type.nullable;
         auto cls = ctx.classes.find(baseTypeName(typeName));
-        if (!nullable && cls != ctx.classes.end() && !cls->second.isProxy &&
-            cls->second.valueTypeName.empty() && !cls->second.noCreate &&
-            !isArrayTypeName(typeName)) {
+        std::string proxyOwner =
+            nullable ? std::string()
+                     : proxyAutoCreateOwner(ctx, typeName);
+        if (!proxyOwner.empty()) {
+            let.expr = proxyAutoCreateCall(ctx, proxyOwner, pos);
+        } else if (!nullable && cls != ctx.classes.end() &&
+                   !cls->second.isProxy &&
+                   cls->second.valueTypeName.empty() &&
+                   !cls->second.noCreate &&
+                   !isArrayTypeName(typeName)) {
             cls->second.ctorNeeded = true;
             let.expr = mkCall(
                 "__aster_cn_new_class_" + hexPart(cls->second.name), pos);
@@ -9897,11 +9964,19 @@ void lowerConstructorInternal(TLoweringContext& ctx,
                                   (field.decl && field.decl->hasType &&
                                    field.decl->type.nullable);
             auto fieldCls = ctx.classes.find(baseTypeName(field.typeName));
-            if (!nullable && fieldCls != ctx.classes.end() &&
-                !fieldCls->second.isProxy &&
-                fieldCls->second.valueTypeName.empty() &&
-                !fieldCls->second.noCreate &&
-                !isArrayTypeName(field.typeName)) {
+            std::string proxyOwner =
+                nullable ? std::string()
+                         : proxyAutoCreateOwner(ctx, field.typeName);
+            if (!proxyOwner.empty()) {
+                // Proxy-typed field: construct the Java target
+                // (proxyAutoCreateOwner), like a local declaration.
+                store.expr =
+                    proxyAutoCreateCall(ctx, proxyOwner, fieldPos);
+            } else if (!nullable && fieldCls != ctx.classes.end() &&
+                       !fieldCls->second.isProxy &&
+                       fieldCls->second.valueTypeName.empty() &&
+                       !fieldCls->second.noCreate &&
+                       !isArrayTypeName(field.typeName)) {
                 fieldCls->second.ctorNeeded = true;
                 store.expr = mkCall("__aster_cn_new_class_" +
                                         hexPart(fieldCls->second.name),

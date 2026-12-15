@@ -10315,7 +10315,15 @@ static bool p7IsEmbeddedExternal(const std::string& name){
            name=="__aster_cn_t_box_int"||
            name=="__aster_cn_t_box_float"||
            name=="__aster_cn_t_unbox_int"||
-           name=="__aster_cn_t_unbox_float";
+           name=="__aster_cn_t_unbox_float"||
+           // Transient (local-ref) variants for erased generic
+           // leaf arguments (集合<文本>.添加成员): the global-ref
+           // forms above would leak one global ref per element
+           // and overflow the table at bench scale.
+           name=="__aster_cn_t_text_to_object_local"||
+           name=="__aster_cn_t_box_int_local"||
+           name=="__aster_cn_t_box_float_local"||
+           name=="__aster_cn_t_delete_local_ref";
 }
 static std::vector<std::string> trapTPlaceholderExternals(
         std::vector<Function>& functions,
@@ -10336,6 +10344,12 @@ static std::vector<std::string> trapTPlaceholderExternals(
         // APK bootstrap; trapping them there would silently eat
         // submit/monitor/class-of semantics.
         if(keepEmbedded&&p7IsEmbeddedExternal(fn.name))continue;
+        // Proxy auto-create constructors (__aster_cn_t_new_proxy_*)
+        // are defined by the APK bootstrap after the binding-table
+        // instantiability check; trapping one would silently
+        // re-null every 变量 表 : 集合<文本> declaration.
+        if(keepEmbedded&&
+           fn.name.rfind("__aster_cn_t_new_proxy_",0)==0)continue;
         if(fn.retType.k==Ty::Struct)continue; // no zero literal; stays external
         fn.external=false; // params/paramTypes already set by lowering
         Stmt ret(Stmt::Return);
@@ -10986,6 +11000,22 @@ struct P7Peer {
     std::vector<aster::dex::DexClass> extraClasses;
     bool isHolder = false;  // proxy owner: static holder peer
     bool isAbstract = false;  // abstract peer: no instantiation
+};
+// Proxy auto-create constructor definition (bench 集合
+// 2026-12-15): lowering emits __aster_cn_t_new_proxy_<hex owner>
+// for a non-nullable proxy-typed declaration; the driver checks
+// the @指代类 target against the binding table and generates the
+// definition in the peer bootstrap. A target that is not a
+// concrete public class with a public no-arg constructor
+// （遍历器/Iterator, 组件名称/ComponentName, ...) gets a null
+// definition plus a build note naming the reason -- recorded
+// deviation, never a silent fake object.
+struct P7ProxyNew {
+    std::string symbol;
+    std::string tName;
+    std::string binary;
+    bool instantiable = false;
+    std::string reason;
 };
 // R3 static holder: proxy holder with no forwarding methods has
 // no native method to bind, so it ships without the peer
@@ -14151,6 +14181,38 @@ static std::vector<P7Peer> p7DerivePeers(
     }
     // Rewrite native leaf method bodies to call the JNI glue, and
     // declare the glue functions external for the bootstrap TU.
+    // Erased generic leaf arguments (bench 集合 2026-12-15): a
+    // 模板类型1 parameter degrades to a Ljava/lang/Object; leaf
+    // descriptor, but the instantiation's native method
+    // （集合<文本>.添加成员） still receives a native 文本 char* /
+    // scalar. Packing that raw as a jobject crashes ART, and the
+    // erased return （取成员） handed a jstring back as a native
+    // 文本. The rewrite therefore converts at the instantiation
+    // boundary, mirroring t_lowering convertValue's 对象-slot
+    // crossings, except transiently: local-ref variants deleted
+    // after the glue call, because the global-ref forms leak one
+    // global ref per element (100k bench adds would overflow the
+    // global table, the exception-slot failure shape). Kind codes
+    // match convertValue: int family 0=Integer 1=Long 2=Boolean
+    // 3=Character 4=Byte 5=Short; float family 0=Float 1=Double.
+    std::set<std::string> conversionExternals;
+    auto boxKindOf = [](Ty ty) -> int {
+        switch (ty.k) {
+        case Ty::I32: return 0;
+        case Ty::I64: return 1;
+        case Ty::Bool: return 2;
+        case Ty::U16: case Ty::Char: return 3;
+        case Ty::I8: return 4;
+        case Ty::I16: return 5;
+        default: return -1;
+        }
+    };
+    auto mkCastTo = [](E value, Ty ty) {
+        E cast(new Expr(Expr::Cast));
+        cast->ty = ty;
+        cast->a = std::move(value);
+        return cast;
+    };
     for (const P7Peer& peer : peers) {
         for (const P7LeafGlue& glue : peer.leafGlues) {
             if (glue.synthetic) {
@@ -14191,12 +14253,65 @@ static std::vector<P7Peer> p7DerivePeers(
                 result.functions.push_back(std::move(ext));
                 continue;
             }
+            // Native symbol of the leaf method (t_lowering
+            // methodSymbol): __aster_cn_method_<hex owner>_<part>,
+            // where part is _get_/_set_<hex member> for properties,
+            // the readable operator suffix for operators (opSuffix
+            // in t_lowering, mirrored here), else <hex member>.
+            // A generic owner's native bodies live on its
+            // instantiations （集合<文本>, 集合<对象>, ...), whose
+            // hex owner extends hex(owner + "<"); matching only the
+            // template symbol found no body for every generic proxy
+            // leaf （集合/哈希表/双端队列/栈/并发集合/遍历器...: 62
+            // "found no native method body" notes in the bench log)
+            // and left the placeholder trap in place, so collection
+            // calls were native no-ops (0 ms, checksum 0).
+            std::string memberPart;
+            if (glue.kind == "property-read")
+                memberPart = "_get_" +
+                    aster::cnMangleSymbolPart(glue.member);
+            else if (glue.kind == "property-write")
+                memberPart = "_set_" +
+                    aster::cnMangleSymbolPart(glue.member);
+            else {
+                static const std::map<std::string, std::string>
+                    kOpSuffix = {
+                        {"=", "op_assign_convert"},
+                        {"==", "op_equals"}, {"!=", "op_not_equals"},
+                        {"?", "op_contains"}, {"[]", "op_index"},
+                        {"[]=", "op_index_assign"}, {"+", "op_add"},
+                        {"-", "op_sub"}, {"*", "op_mul"},
+                        {"/", "op_div"}, {"%", "op_mod"},
+                        {"^", "op_xor"}, {"<", "op_less"},
+                        {">", "op_greater"}, {"<=", "op_less_equal"},
+                        {">=", "op_greater_equal"}};
+                auto op = kOpSuffix.find(glue.member);
+                memberPart = "_" + (op != kOpSuffix.end()
+                    ? op->second
+                    : aster::cnMangleSymbolPart(glue.member));
+            }
             std::string symbol = "__aster_cn_method_" +
-                                 aster::cnMangleSymbolPart(glue.owner);
-            if (glue.kind == "property-read") symbol += "_get_";
-            else if (glue.kind == "property-write") symbol += "_set_";
-            else symbol += "_";
-            symbol += aster::cnMangleSymbolPart(glue.member);
+                                 aster::cnMangleSymbolPart(glue.owner) +
+                                 memberPart;
+            std::string genericPrefix = "__aster_cn_method_" +
+                aster::cnMangleSymbolPart(glue.owner + "<");
+            auto suffixMatches = [&](const std::string& name) {
+                // memberPart at the end, optionally followed by
+                // the overload arity suffix _<digits> t_lowering
+                // appends to later same-name methods.
+                if (name.size() < memberPart.size()) return false;
+                size_t at = name.rfind(memberPart);
+                if (at == std::string::npos) return false;
+                std::string tail =
+                    name.substr(at + memberPart.size());
+                if (tail.empty()) return true;
+                if (tail.size() < 2 || tail[0] != '_') return false;
+                for (size_t i = 1; i < tail.size(); i++)
+                    if (!std::isdigit(
+                            static_cast<unsigned char>(tail[i])))
+                        return false;
+                return true;
+            };
             // Code-member glue rewrites the placeholder external
             // itself into a defined function calling the JNI glue
             // (native call sites already call that symbol).
@@ -14216,14 +14331,23 @@ static std::vector<P7Peer> p7DerivePeers(
                 }
             }
             int rewritten = 0;
+            int rewrittenGeneric = 0;
             for (auto& fn : result.functions) {
+                bool genericInstantiation = false;
                 if (glue.kind == "code-member") {
                     if (!memberSymbols.count(fn.name)) continue;
                 } else {
                     if (fn.external) continue;
-                    if (fn.name != symbol &&
-                        fn.name.rfind(symbol + "_", 0) != 0)
+                    if (fn.name == symbol ||
+                        (fn.name.rfind(symbol + "_", 0) == 0 &&
+                         suffixMatches(fn.name))) {
+                        // Template-owner body itself.
+                    } else if (fn.name.rfind(genericPrefix, 0) == 0 &&
+                               suffixMatches(fn.name)) {
+                        genericInstantiation = true;
+                    } else {
                         continue;
+                    }
                 }
                 if (fn.params.size() !=
                     glue.paramDescs.size() + (glue.hasSelf ? 1 : 0))
@@ -14234,45 +14358,183 @@ static std::vector<P7Peer> p7DerivePeers(
                 // Native .t types (文本 = Ty::string, class refs =
                 // ptr<sid>) cross to the glue's descriptor types
                 // (ptr) through explicit casts; representation is
-                // one machine word either way.
+                // one machine word either way. The exception is an
+                // erased Ljava/lang/Object; slot (generic leaf):
+                // a native 文本/scalar there is not a jobject, so
+                // convert transiently (see conversionExternals
+                // above) and delete the local ref after the call.
                 std::vector<Ty> glueTys;
                 if (glue.hasSelf) glueTys.push_back(Ty::Ptr);
                 for (const std::string& pd : glue.paramDescs)
                     glueTys.push_back(p7TyOfDesc(pd));
+                std::vector<Stmt> body;
+                std::vector<std::string> convTemps;
                 for (size_t pi2 = 0; pi2 < fn.params.size(); pi2++) {
                     E arg(new Expr(Expr::Var));
                     arg->name = fn.params[pi2];
+                    size_t paramIndex =
+                        pi2 - (glue.hasSelf ? 1 : 0);
+                    bool erasedObject =
+                        pi2 >= (glue.hasSelf ? 1u : 0u) &&
+                        paramIndex < glue.paramDescs.size() &&
+                        glue.paramDescs[paramIndex] ==
+                            "Ljava/lang/Object;" &&
+                        pi2 < fn.paramTypes.size();
+                    Ty paramTy = pi2 < fn.paramTypes.size()
+                                     ? fn.paramTypes[pi2]
+                                     : Ty::Ptr;
+                    if (erasedObject && paramTy.isString) {
+                        std::string temp = "__aster_cn_leaf_conv_" +
+                                           std::to_string(pi2);
+                        E conv(new Expr(Expr::Call));
+                        conv->name =
+                            "__aster_cn_t_text_to_object_local";
+                        conv->sourceName = glue.member;
+                        conv->args.push_back(
+                            mkCastTo(std::move(arg), Ty::Ptr));
+                        conversionExternals.insert(conv->name);
+                        Stmt let(Stmt::Let);
+                        let.name = temp;
+                        let.ty = Ty::Ptr;
+                        let.isPtr = true;
+                        let.expr = std::move(conv);
+                        body.push_back(std::move(let));
+                        convTemps.push_back(temp);
+                        E var(new Expr(Expr::Var));
+                        var->name = temp;
+                        call->args.push_back(std::move(var));
+                        continue;
+                    }
+                    int boxKind = erasedObject
+                                      ? boxKindOf(paramTy)
+                                      : -1;
+                    bool boxFloat = erasedObject &&
+                                    (paramTy.k == Ty::F32 ||
+                                     paramTy.k == Ty::F64);
+                    if (boxKind >= 0 || boxFloat) {
+                        std::string temp = "__aster_cn_leaf_conv_" +
+                                           std::to_string(pi2);
+                        E conv(new Expr(Expr::Call));
+                        conv->name = boxFloat
+                            ? "__aster_cn_t_box_float_local"
+                            : "__aster_cn_t_box_int_local";
+                        conv->sourceName = glue.member;
+                        if (paramTy.k == Ty::Bool)
+                            arg = mkCastTo(std::move(arg), Ty::I32);
+                        conv->args.push_back(mkCastTo(
+                            std::move(arg),
+                            boxFloat ? Ty::F64 : Ty::I64));
+                        E kind(new Expr(Expr::Num,
+                            static_cast<uint64_t>(
+                                boxFloat
+                                    ? (paramTy.k == Ty::F32 ? 0 : 1)
+                                    : boxKind)));
+                        conv->args.push_back(std::move(kind));
+                        conversionExternals.insert(conv->name);
+                        Stmt let(Stmt::Let);
+                        let.name = temp;
+                        let.ty = Ty::Ptr;
+                        let.isPtr = true;
+                        let.expr = std::move(conv);
+                        body.push_back(std::move(let));
+                        convTemps.push_back(temp);
+                        E var(new Expr(Expr::Var));
+                        var->name = temp;
+                        call->args.push_back(std::move(var));
+                        continue;
+                    }
                     if (pi2 < fn.paramTypes.size() &&
                         pi2 < glueTys.size() &&
                         (!(fn.paramTypes[pi2] == glueTys[pi2]) ||
                          fn.paramTypes[pi2].ew != glueTys[pi2].ew)) {
-                        E cast(new Expr(Expr::Cast));
-                        cast->ty = glueTys[pi2];
-                        cast->a = std::move(arg);
-                        arg = std::move(cast);
+                        arg = mkCastTo(std::move(arg),
+                                       glueTys[pi2]);
                     }
                     call->args.push_back(std::move(arg));
                 }
-                Stmt stmt(glue.retDesc == "V" ? Stmt::Expr
-                                              : Stmt::Return);
-                stmt.expr = std::move(call);
-                if (glue.retDesc != "V" &&
-                    (!(fn.retType == p7TyOfDesc(glue.retDesc)) ||
-                     fn.retType.ew != p7TyOfDesc(glue.retDesc).ew)) {
-                    E cast(new Expr(Expr::Cast));
-                    cast->ty = fn.retType;
-                    cast->a = std::move(stmt.expr);
-                    stmt.expr = std::move(cast);
+                E result = std::move(call);
+                if (glue.retDesc == "Ljava/lang/Object;" &&
+                    fn.retType.isString) {
+                    E conv(new Expr(Expr::Call));
+                    conv->name = "__aster_cn_t_object_to_text";
+                    conv->sourceName = glue.member;
+                    conv->args.push_back(
+                        mkCastTo(std::move(result), Ty::Ptr));
+                    conversionExternals.insert(conv->name);
+                    result = mkCastTo(std::move(conv),
+                                      Ty::string());
+                } else if (glue.retDesc == "Ljava/lang/Object;" &&
+                           (boxKindOf(fn.retType) >= 0 ||
+                            fn.retType.k == Ty::F32 ||
+                            fn.retType.k == Ty::F64)) {
+                    bool unboxFloat = fn.retType.k == Ty::F32 ||
+                                      fn.retType.k == Ty::F64;
+                    E conv(new Expr(Expr::Call));
+                    conv->name = unboxFloat
+                        ? "__aster_cn_t_unbox_float"
+                        : "__aster_cn_t_unbox_int";
+                    conv->sourceName = glue.member;
+                    conv->args.push_back(
+                        mkCastTo(std::move(result), Ty::Ptr));
+                    E kind(new Expr(Expr::Num,
+                        static_cast<uint64_t>(
+                            unboxFloat
+                                ? (fn.retType.k == Ty::F32 ? 0 : 1)
+                                : boxKindOf(fn.retType))));
+                    conv->args.push_back(std::move(kind));
+                    conversionExternals.insert(conv->name);
+                    result = mkCastTo(std::move(conv),
+                                      fn.retType);
+                } else if (glue.retDesc != "V" &&
+                           (!(fn.retType ==
+                              p7TyOfDesc(glue.retDesc)) ||
+                            fn.retType.ew !=
+                                p7TyOfDesc(glue.retDesc).ew)) {
+                    result = mkCastTo(std::move(result),
+                                      fn.retType);
                 }
-                fn.body.clear();
-                fn.body.push_back(std::move(stmt));
-                fn.external = false;
                 if (glue.retDesc == "V") {
-                    Stmt ret(Stmt::Return);
-                    fn.body.push_back(std::move(ret));
+                    Stmt stmt(Stmt::Expr);
+                    stmt.expr = std::move(result);
+                    body.push_back(std::move(stmt));
+                } else {
+                    Stmt let(Stmt::Let);
+                    let.name = "__aster_cn_leaf_result";
+                    let.ty = fn.retType;
+                    let.isPtr = fn.retType.k == Ty::Ptr;
+                    let.isBool = fn.retType == Ty::Bool;
+                    let.expr = std::move(result);
+                    body.push_back(std::move(let));
                 }
+                for (const std::string& temp : convTemps) {
+                    E del(new Expr(Expr::Call));
+                    del->name = "__aster_cn_t_delete_local_ref";
+                    del->sourceName = glue.member;
+                    E var(new Expr(Expr::Var));
+                    var->name = temp;
+                    del->args.push_back(std::move(var));
+                    conversionExternals.insert(del->name);
+                    Stmt stmt(Stmt::Expr);
+                    stmt.expr = std::move(del);
+                    body.push_back(std::move(stmt));
+                }
+                Stmt ret(Stmt::Return);
+                if (glue.retDesc != "V") {
+                    E var(new Expr(Expr::Var));
+                    var->name = "__aster_cn_leaf_result";
+                    ret.expr = std::move(var);
+                }
+                body.push_back(std::move(ret));
+                fn.body = std::move(body);
+                fn.external = false;
                 rewritten++;
+                if (genericInstantiation) rewrittenGeneric++;
             }
+            if (rewrittenGeneric > 0)
+                std::cerr << "aster build-t-apk: leaf glue for "
+                          << glue.owner << "." << glue.member
+                          << " rewrote " << rewrittenGeneric
+                          << " generic instantiation(s)\n";
             if (rewritten == 0)
                 std::cerr << "aster build-t-apk: note: leaf glue for "
                           << glue.owner << "." << glue.member
@@ -14300,6 +14562,53 @@ static std::vector<P7Peer> p7DerivePeers(
                             p7TyOfDesc(glue.paramDescs[i]));
             result.functions.push_back(std::move(ext));
         }
+    }
+    // Declare the erased-generic conversion externals the rewrite
+    // referenced (bootstrap-supplied, p7IsEmbeddedExternal), unless
+    // lowering already declared them for an 对象-slot crossing.
+    for (const std::string& name : conversionExternals) {
+        bool declared = false;
+        for (const auto& fn : result.functions)
+            if (fn.name == name) declared = true;
+        if (declared) continue;
+        Function ext;
+        ext.name = name;
+        ext.external = true;
+        ext.sourceName = name;
+        std::vector<Ty> params;
+        if (name == "__aster_cn_t_box_int_local" ||
+            name == "__aster_cn_t_unbox_int")
+            params = {name == "__aster_cn_t_box_int_local"
+                          ? Ty::I64
+                          : Ty::Ptr,
+                      Ty::I32};
+        else if (name == "__aster_cn_t_box_float_local" ||
+                 name == "__aster_cn_t_unbox_float")
+            params = {name == "__aster_cn_t_box_float_local"
+                          ? Ty::F64
+                          : Ty::Ptr,
+                      Ty::I32};
+        else
+            params = {Ty::Ptr};
+        ext.retType = name == "__aster_cn_t_delete_local_ref"
+                          ? Ty::Void
+                      : name == "__aster_cn_t_unbox_int" ? Ty::I64
+                      : name == "__aster_cn_t_unbox_float"
+                          ? Ty::F64
+                          : Ty::Ptr;
+        ext.returnPtr = ext.retType.k == Ty::Ptr;
+        for (size_t i = 0; i < params.size(); i++) {
+            ext.params.push_back("a" + std::to_string(i));
+            ext.paramTypes.push_back(params[i]);
+            ext.paramPtr.push_back(params[i].k == Ty::Ptr);
+            ext.paramBool.push_back(params[i] == Ty::Bool);
+            ext.paramDims.emplace_back();
+            ext.paramFuncSig.emplace_back();
+            ext.paramIsFunc.push_back(false);
+            ext.paramReturnFuncSig.emplace_back();
+            ext.paramReturnIsFunc.push_back(false);
+        }
+        result.functions.push_back(std::move(ext));
     }
     {
         std::set<std::tuple<std::string, std::string, unsigned>> keys;
@@ -14339,7 +14648,8 @@ static std::vector<P7Peer> p7DerivePeers(
 // (JNINativeInterface index * 8, NDK jni.h; asserted by
 // tools/check-p4-jni-offsets.py): FindClass 48, IsAssignableFrom
 // 88, ExceptionOccurred 120, ExceptionClear 136, NewGlobalRef
-// 168, DeleteGlobalRef 176, NewObjectA 240, GetObjectClass 248,
+// 168, DeleteGlobalRef 176, DeleteLocalRef 184,
+// NewObjectA 240, GetObjectClass 248,
 // GetMethodID 264, CallObjectMethodA 288, CallBooleanMethodA
 // 312, CallIntMethodA 408, CallLongMethodA 432, CallVoidMethodA
 // 504, GetFieldID 752, GetBooleanField 768, GetIntField 800,
@@ -14366,7 +14676,8 @@ static std::string p7EmbeddedBootstrap(
 // join, monitor enter/exit, class-of. JNI offsets (index*8,
 // NDK jni.h, asserted by check-p4-jni-offsets.py): FindClass 48,
 // ExceptionOccurred 120, ExceptionClear 136, NewGlobalRef 168,
-// DeleteGlobalRef 176, NewObjectA 240, GetObjectClass 248,
+// DeleteGlobalRef 176, DeleteLocalRef 184,
+// NewObjectA 240, GetObjectClass 248,
 // GetMethodID 264, CallObjectMethodA 288, CallBooleanMethodA
 // 312, CallVoidMethodA 504, GetFieldID 752, GetLongField 776,
 // GetStaticMethodID 904, CallStaticObjectMethodA 928,
@@ -14959,6 +15270,73 @@ fn __aster_cn_t_text_to_object(text: ptr) : ptr {
     }
     return p7_global_ref(env, p7_jstring(env, text));
 }
+// Transient form for an erased generic leaf argument
+// (集合<文本>.添加成员): a local ref the caller deletes after
+// the leaf call. The global form above leaks one global ref per
+// element and overflows the global table at bench scale.
+fn __aster_cn_t_text_to_object_local(text: ptr) : ptr {
+    let z: ptr = 0;
+    if (text == z) { return z; }
+    let env: ptr = p7_env_current();
+    if (env == z) {
+        p4_show_log("p7 text-to-object-local: no JNIEnv, null");
+        return z;
+    }
+    return p7_note_known_ref(p7_jstring(env, text));
+}
+fn __aster_cn_t_delete_local_ref(obj: ptr) : void {
+    let z: ptr = 0;
+    if (obj == z) { return; }
+    let env: ptr = p7_env_current();
+    if (env == z) { return; }
+    // DeleteLocalRef index 23 offset 184 (NDK jni.h, asserted by
+    // check-p4-jni-offsets.py).
+    let del: fn(ptr, ptr) : void = p4_fn(env, 184);
+    del(env, obj);
+}
+// Proxy auto-create constructor (变量 表 : 集合<文本>): new the
+// @指代类 target through its public no-arg constructor (checked
+// at compile time against the binding table; the per-class
+// __aster_cn_t_new_proxy_* wrappers are generated beside the
+// peer glue). The result is a global ref: the variable may live
+// across event invocations. Failure logs the binary name and
+// answers null, never a bogus reference.
+fn p7_new_proxy_object(binary: ptr) : ptr {
+    let z: ptr = 0;
+    let env: ptr = p7_env_current();
+    if (env == z) {
+        p4_show_log("p7 new proxy object: no JNIEnv, null");
+        return z;
+    }
+    let cls: ptr = p4_find_class(env, binary);
+    if (cls == z) {
+        let pos: i32 = 0;
+        pos = p7_copy_str(g_p7_fail_buf, pos,
+            "p7 new proxy object: class not found for ");
+        pos = p7_copy_str(g_p7_fail_buf, pos, binary);
+        p4_show_log(g_p7_fail_buf);
+        return z;
+    }
+    let ctor: ptr = p4_method(env, cls, "<init>", "()V");
+    if (ctor == z) {
+        let pos: i32 = 0;
+        pos = p7_copy_str(g_p7_fail_buf, pos,
+            "p7 new proxy object: no no-arg constructor for ");
+        pos = p7_copy_str(g_p7_fail_buf, pos, binary);
+        p4_show_log(g_p7_fail_buf);
+        return z;
+    }
+    let obj: ptr = p4_new_object(env, cls, ctor, g_p7_args);
+    if (obj == z) {
+        let pos: i32 = 0;
+        pos = p7_copy_str(g_p7_fail_buf, pos,
+            "p7 new proxy object: constructor failed for ");
+        pos = p7_copy_str(g_p7_fail_buf, pos, binary);
+        p4_show_log(g_p7_fail_buf);
+        return z;
+    }
+    return p7_global_ref(env, obj);
+}
 fn p7_dup_jstring(env: ptr, str_obj: ptr) : ptr {
     let z: ptr = 0;
     if (str_obj == z) { return ""; }
@@ -15012,13 +15390,8 @@ fn __aster_cn_t_object_to_text(obj: ptr) : ptr {
     }
     return p7_dup_jstring(env, str_obj);
 }
-fn __aster_cn_t_box_int(v: i64, kind: i32) : ptr {
+fn p7_box_int_obj(env: ptr, v: i64, kind: i32) : ptr {
     let z: ptr = 0;
-    let env: ptr = p7_env_current();
-    if (env == z) {
-        p4_show_log("p7 box-int: no JNIEnv, null");
-        return z;
-    }
     let class_name: ptr = "java/lang/Integer";
     let desc: ptr = "(I)Ljava/lang/Integer;";
     if (kind == 1) {
@@ -15058,15 +15431,30 @@ fn __aster_cn_t_box_int(v: i64, kind: i32) : ptr {
         p7_note_exc(env);
         return z;
     }
-    return p7_global_ref(env, boxed);
+    return boxed;
 }
-fn __aster_cn_t_box_float(v: f64, kind: i32) : ptr {
+fn __aster_cn_t_box_int(v: i64, kind: i32) : ptr {
     let z: ptr = 0;
     let env: ptr = p7_env_current();
     if (env == z) {
-        p4_show_log("p7 box-float: no JNIEnv, null");
+        p4_show_log("p7 box-int: no JNIEnv, null");
         return z;
     }
+    return p7_global_ref(env, p7_box_int_obj(env, v, kind));
+}
+// Transient form for an erased generic leaf argument, like
+// __aster_cn_t_text_to_object_local: local ref, caller deletes.
+fn __aster_cn_t_box_int_local(v: i64, kind: i32) : ptr {
+    let z: ptr = 0;
+    let env: ptr = p7_env_current();
+    if (env == z) {
+        p4_show_log("p7 box-int-local: no JNIEnv, null");
+        return z;
+    }
+    return p7_note_known_ref(p7_box_int_obj(env, v, kind));
+}
+fn p7_box_float_obj(env: ptr, v: f64, kind: i32) : ptr {
+    let z: ptr = 0;
     let class_name: ptr = "java/lang/Double";
     let desc: ptr = "(D)Ljava/lang/Double;";
     if (kind == 0) {
@@ -15095,7 +15483,25 @@ fn __aster_cn_t_box_float(v: f64, kind: i32) : ptr {
         p7_note_exc(env);
         return z;
     }
-    return p7_global_ref(env, boxed);
+    return boxed;
+}
+fn __aster_cn_t_box_float(v: f64, kind: i32) : ptr {
+    let z: ptr = 0;
+    let env: ptr = p7_env_current();
+    if (env == z) {
+        p4_show_log("p7 box-float: no JNIEnv, null");
+        return z;
+    }
+    return p7_global_ref(env, p7_box_float_obj(env, v, kind));
+}
+fn __aster_cn_t_box_float_local(v: f64, kind: i32) : ptr {
+    let z: ptr = 0;
+    let env: ptr = p7_env_current();
+    if (env == z) {
+        p4_show_log("p7 box-float-local: no JNIEnv, null");
+        return z;
+    }
+    return p7_note_known_ref(p7_box_float_obj(env, v, kind));
 }
 fn __aster_cn_t_unbox_int(obj: ptr, kind: i32) : i64 {
     let z: ptr = 0;
@@ -15239,7 +15645,8 @@ static std::string p7PeerBootstrap(
         const P7DegradeResult& degrade,
         const std::string& packageBinary,
         std::string* registerOut = nullptr,
-        const std::set<std::string>* keptGlueFilter = nullptr) {
+        const std::set<std::string>* keptGlueFilter = nullptr,
+        const std::vector<P7ProxyNew>* proxyNews = nullptr) {
     std::string out;
     std::string reg;
     if (registerOut) {
@@ -15747,6 +16154,23 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
 )AST";
     }
     out += p7EmbeddedBootstrap(degrade, packageBinary);
+    // Proxy auto-create constructors (see P7ProxyNew): one
+    // wrapper per referenced proxy owner, newing the target
+    // through p7_new_proxy_object, or answering null when the
+    // binding-table check found the target not instantiable
+    // (the build log names the reason).
+    if (proxyNews) {
+        for (const P7ProxyNew& pn : *proxyNews) {
+            out += "fn " + pn.symbol + "() : ptr {\n";
+            if (pn.instantiable) {
+                out += "    return p7_new_proxy_object(\"" +
+                       pn.binary + "\");\n";
+            } else {
+                out += "    let z: ptr = 0;\n    return z;\n";
+            }
+            out += "}\n";
+        }
+    }
     // Forwarding functions.
     for (size_t pi = 0; pi < peers.size(); ++pi) {
         const P7Peer& peer = peers[pi];
@@ -17347,6 +17771,56 @@ static int runBuildTApk(int argc,char**argv){
             dexClasses.push_back(extra);
     }
     for(const auto& cls:extraJava.classes)dexClasses.push_back(cls);
+    // Proxy auto-create constructors referenced by lowering
+    // (__aster_cn_t_new_proxy_<hex owner>, 变量 表 : 集合<文本>):
+    // decide instantiability from the binding table (concrete
+    // public class + public no-arg constructor, JVMS access
+    // flags ACC_PUBLIC 0x0001 / ACC_INTERFACE 0x0200 /
+    // ACC_ABSTRACT 0x0400), generate the definitions in the peer
+    // bootstrap below, and keep the externals for the link. A
+    // non-instantiable target answers null with the reason named
+    // here, never a silent fake object.
+    std::vector<P7ProxyNew> proxyNews;
+    std::set<std::string> proxyNewSymbols;
+    for(const auto& fn:result.functions){
+        if(!fn.external||
+           fn.name.rfind("__aster_cn_t_new_proxy_",0)!=0)continue;
+        if(!proxyNewSymbols.insert(fn.name).second)continue;
+        P7ProxyNew pn;
+        pn.symbol=fn.name;
+        pn.tName=fn.sourceName;
+        auto target=degrade.proxyTarget.find(pn.tName);
+        pn.binary=target==degrade.proxyTarget.end()?"":target->second;
+        const aster::binding::ClassFile* cls=
+            pn.binary.empty()?nullptr:table.findClass(pn.binary);
+        if(!cls){
+            pn.reason="target class not in binding table";
+        }else if(cls->accessFlags&0x0200){
+            pn.reason="target is an interface";
+        }else if(cls->accessFlags&0x0400){
+            pn.reason="target is abstract";
+        }else if(!(cls->accessFlags&0x0001)){
+            pn.reason="target class is not public";
+        }else{
+            const aster::binding::ClassMethod* ctor=
+                table.findMethod(pn.binary,"<init>","()V");
+            if(!ctor)pn.reason="no no-arg constructor";
+            else if(!(ctor->accessFlags&0x0001))
+                pn.reason="no-arg constructor is not public";
+            else pn.instantiable=true;
+        }
+        if(pn.instantiable)
+            std::cerr<<"aster build-t-apk: proxy auto-create "
+                     <<pn.tName<<" -> "<<pn.binary
+                     <<" (public no-arg constructor)\n";
+        else
+            std::cerr<<"aster build-t-apk: note: proxy auto-create "
+                     <<pn.tName<<" -> "
+                     <<(pn.binary.empty()?"?":pn.binary)
+                     <<" not instantiable ("<<pn.reason
+                     <<"); declaration lowers to null\n";
+        proxyNews.push_back(std::move(pn));
+    }
     std::string carrierBinary=packageName;
     for(auto& c:carrierBinary)if(c=='.')c='/';
     carrierBinary+="/TieDirectActivity";
@@ -17923,6 +18397,12 @@ static int runBuildTApk(int argc,char**argv){
         if(fn.external&&p7IsEmbeddedExternal(fn.name)){
             // Defined by the generated bootstrap (JNI submit /
             // monitor / class-of); kept external for the link.
+            keptFunctions.push_back(std::move(fn));
+            continue;
+        }
+        if(fn.external&&proxyNewSymbols.count(fn.name)){
+            // Proxy auto-create constructor, defined by the
+            // generated peer bootstrap (see P7ProxyNew).
             keptFunctions.push_back(std::move(fn));
             continue;
         }
@@ -18551,11 +19031,12 @@ fn p4_show_text(text: ptr) : void {
         bool needEmbedded=false;
         for(const auto& fn:result.functions)
             if(p7IsEmbeddedExternal(fn.name))needEmbedded=true;
-        if(!peers.empty()||needEmbedded){
+        if(!peers.empty()||needEmbedded||!proxyNews.empty()){
             std::string packageBinary=packageName;
             for(auto& c:packageBinary)if(c=='.')c='/';
             bootstrap+=p7PeerBootstrap(peers,degrade,packageBinary,
-                                       &registerSource);
+                                       &registerSource,nullptr,
+                                       &proxyNews);
         }
     }
     // Primitive definitions, renamed to the lowering stub symbols below.
