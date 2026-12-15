@@ -288,4 +288,4 @@ printf '  %-40s %s\n' 'daemon served 3+ requests' 'ok'
 stop_daemon
 trap - EXIT
 
-echo "decl-invalidation-checks: PASS"
+echo "PASS: decl-invalidation checks"

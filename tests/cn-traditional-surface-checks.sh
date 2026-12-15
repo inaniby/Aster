@@ -49,11 +49,19 @@ printf '%s\n' '[1/8] aui.ast: the declaration-only framework header reports an e
 # checked. When the submodule pointer moves to a ':'-migrated AsterUI,
 # this section asserts the empty-object behaviour again with no edit here.
 FW_SKEW=0
-if "$ASTER_BIN" build-cn-obj --language en "$ROOT/stdlib/asterui/src/aui.ast" \
+if [ ! -f "$ROOT/stdlib/asterui/src/aui.ast" ]; then
+    # Submodule not initialised (e.g. a fresh CI worktree): the framework
+    # files are absent, which is the same not-asserted situation as the
+    # version skew below — name it as a partial SKIP, not a failure.
+    FW_SKEW=1
+    echo "SKIP: AsterUI submodule not initialised (stdlib/asterui/src/aui.ast missing); framework-file sections [1]/[3] not asserted"
+elif "$ASTER_BIN" build-cn-obj --language en "$ROOT/stdlib/asterui/src/aui.ast" \
     -o "$TMP/aui.o" 2> "$TMP/aui.err"; then
     echo 'FAIL: aui.ast produced an object' >&2; exit 1
 fi
-if grep -q 'cannot write an empty object' "$TMP/aui.err"; then
+if [ "$FW_SKEW" -eq 1 ] && [ ! -f "$ROOT/stdlib/asterui/src/aui.ast" ]; then
+    :
+elif grep -q 'cannot write an empty object' "$TMP/aui.err"; then
     if "$ASTER_BIN" build-obj --pic "$ROOT/stdlib/asterui/src/aui.ast" \
         -o "$TMP/aui-trad.o" 2> "$TMP/aui-trad.err"; then
         echo 'FAIL: traditional build of aui.ast produced an object' >&2; exit 1
