@@ -39,6 +39,15 @@
 #               keying/integrity uses a fast 128-bit hash instead
 #               of SHA-256 (payload verification was ~1.3 s of
 #               the phase-2 hot build)
+# Phase 4 (parallelism + key-material hashing): independent
+# cache work runs on worker threads -- .t file parses, archive
+# loads, degrade fragment loads, per-function codegen keys/hit
+# copies, chunked bootstrap/program-codegen/d8 payload
+# deserialisation -- with serial index-ordered merges, so the
+# package is byte-identical for any ASTER_T_JOBS (1 = serial
+# control). Key material streams into the hasher instead of
+# building multi-MB strings; maps/derive fingerprints compose
+# from upstream cache keys (models + fragment keys).
 # Entries live in --cache-dir (default .aster-t-cache next to the
 # output APK; ASTER_CACHE_DIR overrides, --no-cache disables).
 # Every entry carries a payload integrity tag; a corrupt or mismatched
@@ -125,6 +134,10 @@ grep -Eq "degrade cache hits=[1-9][0-9]* misses=0" "$WORK/hot.out" \
     || { cat "$WORK/hot.out"; fail "hot build did not hit degrade cache"; }
 grep -q "cache runtime-tu hit" "$WORK/hot.out" \
     || { cat "$WORK/hot.out"; fail "hot build did not hit runtime-tu cache"; }
+grep -q "cache program-object hit" "$WORK/hot.out" \
+    || { cat "$WORK/hot.out"; fail "hot build did not hit program-object cache"; }
+grep -q "cache package hit" "$WORK/hot.out" \
+    || { cat "$WORK/hot.out"; fail "hot build did not hit package cache"; }
 for unit in degrade-models derive-peers bootstrap register-tu joint-link dex-prune; do
     grep -q "cache $unit hit" "$WORK/hot.out" \
         || { cat "$WORK/hot.out"; fail "hot build did not hit $unit cache"; }
@@ -229,9 +242,60 @@ ASTER_TIMING=1 "$ASTER" build-t-apk --carrier activity \
     || { cat "$WORK/timing.out"; fail "timing build"; }
 grep -q "aster timing: degrade-leaves" "$WORK/timing.out" \
     || fail "ASTER_TIMING=1 printed no degrade-leaves stage"
-grep -q "aster timing: dex-emit+package+sign" "$WORK/timing.out" \
+grep -q "aster timing: package+sign" "$WORK/timing.out" \
     || fail "ASTER_TIMING=1 printed no package stage"
 pass "ASTER_TIMING=1 stage timings"
+
+# Phase 4 parallelism determinism: a many-file fixture (32 leaf
+# classes, so parse/fragment/archive/codegen paths actually
+# split across workers) built cold+hot with default jobs and
+# cold with ASTER_T_JOBS=1 must be byte-identical, and a
+# jobs=1 hot build must hit the parallel-written cache.
+mkdir -p "$WORK/many"
+MANY=""
+i=0
+while [ $i -lt 32 ]; do
+    cat > "$WORK/many/leaf$i.t" <<EOF
+包名 示例.并行探针
+类 工具$i
+    @静态
+    方法 取值$i(颜色 : 整数) : 整数
+        code return android.graphics.Color.red(#颜色) + $i;
+    结束 方法
+结束 类
+EOF
+    MANY="$MANY $WORK/many/leaf$i.t"
+    i=$((i + 1))
+done
+cat > "$WORK/many/main.t" <<'EOF'
+包名 示例.并行探针
+类 主窗口
+    事件 主窗口:创建完毕()
+        显示问候("hi")
+        变量 红 : 整数 = 工具0.取值0(16711680) + 工具31.取值31(255)
+    结束 事件
+结束 类
+EOF
+many_build() { # many_build <jobs> <cache-dir> <out.apk> <log>
+    ASTER_T_JOBS=$1 "$ASTER" build-t-apk --carrier activity \
+        --cache-dir "$2" \
+        --package com.example.parallel_probe --label probe \
+        --so-name probe $MANY "$WORK/many/main.t" -o "$3" > "$4" 2>&1 \
+        || { cat "$4"; fail "many build $3"; }
+}
+many_build 4 "$WORK/cache-many" "$WORK/many-cold.apk" "$WORK/many-cold.out"
+many_build 4 "$WORK/cache-many" "$WORK/many-hot.apk" "$WORK/many-hot.out"
+many_build 1 "$WORK/cache-many-serial" "$WORK/many-serial.apk" "$WORK/many-serial.out"
+many_build 1 "$WORK/cache-many" "$WORK/many-hot-serial.apk" "$WORK/many-hot-serial.out"
+[ "$(sha "$WORK/many-cold.apk")" = "$(sha "$WORK/many-hot.apk")" ] \
+    || fail "parallel hot APK differs from parallel cold APK"
+[ "$(sha "$WORK/many-cold.apk")" = "$(sha "$WORK/many-serial.apk")" ] \
+    || fail "ASTER_T_JOBS=1 cold APK differs from parallel cold APK"
+[ "$(sha "$WORK/many-cold.apk")" = "$(sha "$WORK/many-hot-serial.apk")" ] \
+    || fail "ASTER_T_JOBS=1 hot APK differs from parallel cold APK"
+"$ASTER" verify-t-apk "$WORK/many-hot.apk" > "$WORK/many.verify" 2>&1 \
+    || { cat "$WORK/many.verify"; fail "many hot APK verify"; }
+pass "phase4 parallel/serial byte-identical (32 leaf classes), verify PASS"
 
 # Old-fail: a pre-cache binary has no --no-cache and writes no
 # cache directory (second build is a full rebuild).

@@ -35,6 +35,9 @@
 #include <cassert>              // Typed IR guard (P3.1 follow-up)
 #include <chrono>               // steady_clock for build --verbose timings
 #include <filesystem>
+#include <thread>               // build-t-apk phase 4: parallel cache loads
+#include <atomic>
+#include <mutex>
 #if __has_include("cn_parser.hpp") && __has_include("lexer/cn_lexer.hpp") && \
     __has_include("lexer/cn_lexer.cpp") && __has_include("parser/cn_parser.cpp") && \
     __has_include("parser/cn_formatter.hpp") && __has_include("parser/cn_formatter.cpp") && \
@@ -801,6 +804,75 @@ static std::string cacheHashHex(const std::string& s) {
     return cacheHashHex(
         reinterpret_cast<const uint8_t*>(s.data()), s.size());
 }
+// Parallelism for build-t-apk (phase 4, 2026-12-15): the hot /
+// one-line-edit build is dominated by independent cache work --
+// per-function codegen keys + hit copies, per-class degrade
+// fragment loads, archive shell loads, chunked payload
+// deserialisation, .t file parses. Those run on worker threads;
+// every merge back into program order is serial and index-based,
+// so the package bytes are identical for any job count
+// (ASTER_T_JOBS=1 is the serial control; the cache suite checks
+// byte equality between the two). Workers must only write their
+// own slot and read shared inputs; anything with mutable shared
+// state (sema/codegen, degrade fragment computation, binding
+// table insertion) stays serial.
+static int tapkJobs() {
+    static int jobs = [] {
+        if (const char* e = std::getenv("ASTER_T_JOBS")) {
+            int v = std::atoi(e);
+            if (v >= 1) return v > 16 ? 16 : v;
+        }
+        unsigned hc = std::thread::hardware_concurrency();
+        if (hc == 0) return 1;
+        return hc > 8 ? 8 : static_cast<int>(hc);
+    }();
+    return jobs;
+}
+// Run fn(i) for i in [0,n) on up to tapkJobs() threads over
+// static contiguous chunks (chunk boundaries depend only on n
+// and the job count). The first exception by chunk order is
+// rethrown after all workers join. Small n runs inline.
+template <typename Fn>
+static void tapkParallelFor(size_t n, size_t minPerThread,
+                            Fn&& fn) {
+    int jobs = tapkJobs();
+    if (jobs <= 1 || n < minPerThread * 2) {
+        for (size_t i = 0; i < n; i++) fn(i);
+        return;
+    }
+    size_t chunks = std::min<size_t>(
+        static_cast<size_t>(jobs),
+        (n + minPerThread - 1) / minPerThread);
+    if (chunks <= 1) {
+        for (size_t i = 0; i < n; i++) fn(i);
+        return;
+    }
+    std::vector<std::exception_ptr> errors(chunks);
+    auto runChunk = [&](size_t chunk) {
+        size_t begin = n * chunk / chunks;
+        size_t end = n * (chunk + 1) / chunks;
+        try {
+            for (size_t i = begin; i < end; i++) fn(i);
+        } catch (...) {
+            errors[chunk] = std::current_exception();
+        }
+    };
+    std::vector<std::thread> workers;
+    workers.reserve(chunks - 1);
+    for (size_t c = 1; c < chunks; c++) {
+        try {
+            workers.emplace_back(runChunk, c);
+        } catch (...) {
+            // Thread creation refused: run this chunk inline
+            // rather than failing the build.
+            runChunk(c);
+        }
+    }
+    runChunk(0);
+    for (auto& w : workers) w.join();
+    for (auto& e : errors)
+        if (e) std::rethrow_exception(e);
+}
 struct CacheWriter {
     std::string buf;
     // String interning (phase 3, opt-in per payload): class and
@@ -820,6 +892,43 @@ struct CacheWriter {
     // omits the constant pool and method code (the lazy body
     // section carries them separately); see readArchiveCached.
     bool shellClassBodies = false;
+    // Hashing mode (phase 4): key-material writers only ever
+    // hash their bytes, but they built multi-MB strings first
+    // (per-function AST serialisation for 13k codegen keys,
+    // degrade/derive/bootstrap key material, signature
+    // fingerprints) with a push_back per varint byte and
+    // repeated reallocation. In hashing mode buf is a small
+    // staging buffer flushed into the CacheHasher; the byte
+    // stream is identical, so fingerprints and keys derived
+    // from the stream do not change. Interning stays off in
+    // this mode (key material never interns).
+    bool hashing = false;
+    CacheHasher hasher;
+    void startHash() {
+        hashing = true;
+        buf.reserve(16384);
+    }
+    void startHashFrom(const CacheHasher& seed) {
+        hashing = true;
+        hasher = seed;
+        buf.reserve(16384);
+    }
+    void flushHash() {
+        if (!buf.empty()) {
+            hasher.update(
+                reinterpret_cast<const uint8_t*>(buf.data()),
+                buf.size());
+            buf.clear();
+        }
+    }
+    std::string finishHash() {
+        flushHash();
+        return hasher.finishHex();
+    }
+    void appendRaw(const char* p, size_t n) {
+        buf.append(p, n);
+        if (hashing && buf.size() >= 16384) flushHash();
+    }
     void enableIntern() {
         intern = true;
         internIds.reserve(32768);
@@ -830,22 +939,28 @@ struct CacheWriter {
     // cost more than re-parsing. Small values -- kinds, counts,
     // line numbers, type tags -- now cost one byte.
     void u64(uint64_t v) {
+        char tmp[10];
+        size_t n = 0;
         while (v >= 0x80) {
-            buf.push_back(char((v & 0x7f) | 0x80));
+            tmp[n++] = char((v & 0x7f) | 0x80);
             v >>= 7;
         }
-        buf.push_back(char(v));
+        tmp[n++] = char(v);
+        appendRaw(tmp, n);
     }
     void u32(uint32_t v) { u64(v); }
     void i64(int64_t v) {
         u64((static_cast<uint64_t>(v) << 1) ^
             static_cast<uint64_t>(v >> 63));
     }
-    void boolean(bool v) { buf.push_back(v ? 1 : 0); }
+    void boolean(bool v) {
+        char c = v ? 1 : 0;
+        appendRaw(&c, 1);
+    }
     void str(const std::string& s) {
         if (!intern) {
             u32(static_cast<uint32_t>(s.size()));
-            buf += s;
+            appendRaw(s.data(), s.size());
             return;
         }
         if (s.size() >= 4) {
@@ -858,15 +973,16 @@ struct CacheWriter {
                 static_cast<uint32_t>(internIds.size());
             internIds.emplace(s, id);
             u64((static_cast<uint64_t>(s.size()) << 2) | 1);
-            buf += s;
+            appendRaw(s.data(), s.size());
             return;
         }
         u64(static_cast<uint64_t>(s.size()) << 2);
-        buf += s;
+        appendRaw(s.data(), s.size());
     }
     void bytes(const std::vector<uint8_t>& b) {
         u32(static_cast<uint32_t>(b.size()));
-        buf.append(reinterpret_cast<const char*>(b.data()), b.size());
+        appendRaw(reinterpret_cast<const char*>(b.data()),
+                  b.size());
     }
 };
 struct CacheReader {
@@ -965,8 +1081,8 @@ struct CacheReader {
 template <typename T>
 static void cacheSerBlob(CacheWriter& w, const std::vector<T>& v) {
     w.u32(static_cast<uint32_t>(v.size()));
-    w.buf.append(reinterpret_cast<const char*>(v.data()),
-                 v.size() * sizeof(T));
+    w.appendRaw(reinterpret_cast<const char*>(v.data()),
+                v.size() * sizeof(T));
 }
 template <typename T>
 static void cacheDeserBlob(CacheReader& r, std::vector<T>& v) {
@@ -1038,8 +1154,6 @@ static void cacheSer(CacheWriter& w, const aster::binding::Archive& v);
 static void cacheDeser(CacheReader& r, aster::binding::Archive& v);
 static void cacheSer(CacheWriter& w, const aster::dex::JavaCompileResult& v);
 static void cacheDeser(CacheReader& r, aster::dex::JavaCompileResult& v);
-static void cacheSer(CacheWriter& w, const aster::binding::D8Result& v);
-static void cacheDeser(CacheReader& r, aster::binding::D8Result& v);
 static void cacheSer(CacheWriter& w, const aster::GcReport& v);
 static void cacheDeser(CacheReader& r, aster::GcReport& v);
 static void cacheSer(CacheWriter& w, const aster::dex::PeerFieldSpec& v);
@@ -1153,6 +1267,91 @@ static void cacheDeser(CacheReader& r,
         cacheDeser(r, v);
         m.emplace(std::move(key), std::move(v));
     }
+}
+// Chunked payloads (phase 4): a large item vector (bootstrap
+// functions, program-codegen entries, D8 classes) serialised as
+// independently-interned chunks so a cache hit deserialises in
+// parallel and a store serialises in parallel. Format: u32
+// chunk count, then per chunk u32 byte length + chunk bytes
+// (u32 item count + items). Chunk boundaries are by item index
+// and the merge concatenates in chunk order, so the result is
+// identical for any job count; payload bytes are cache-internal.
+// A malformed chunk fails the whole load (recompute), exactly
+// like a malformed flat payload.
+template <typename T, typename Ser>
+static std::string cacheSerChunkedItems(
+        const T* items, size_t count, bool intern, Ser ser) {
+    size_t chunks = count / 256;
+    size_t maxChunks = static_cast<size_t>(tapkJobs()) * 2;
+    if (chunks > maxChunks) chunks = maxChunks;
+    if (chunks == 0) chunks = 1;
+    std::vector<std::string> parts(chunks);
+    tapkParallelFor(chunks, 1, [&](size_t c) {
+        size_t begin = count * c / chunks;
+        size_t end = count * (c + 1) / chunks;
+        CacheWriter w;
+        if (intern) w.enableIntern();
+        w.u32(static_cast<uint32_t>(end - begin));
+        for (size_t i = begin; i < end; i++) ser(w, items[i]);
+        parts[c] = std::move(w.buf);
+    });
+    CacheWriter out;
+    out.u32(static_cast<uint32_t>(chunks));
+    for (const auto& part : parts) {
+        out.u32(static_cast<uint32_t>(part.size()));
+        out.appendRaw(part.data(), part.size());
+    }
+    return out.buf;
+}
+template <typename T, typename Deser>
+static bool cacheDeserChunkedItems(const std::string& payload,
+                                   size_t& at, bool intern,
+                                   std::vector<T>& items,
+                                   Deser deser) {
+    CacheReader header(payload);
+    header.at = at;
+    uint32_t chunks = header.u32();
+    if (!header.ok || chunks == 0 || chunks > 64) return false;
+    std::vector<std::pair<size_t, size_t>> spans;
+    spans.reserve(chunks);
+    size_t cursor = header.at;
+    for (uint32_t c = 0; c < chunks; c++) {
+        CacheReader lenReader(payload);
+        lenReader.at = cursor;
+        uint32_t len = lenReader.u32();
+        if (!lenReader.ok) return false;
+        cursor = lenReader.at;
+        if (len > payload.size() - cursor) return false;
+        spans.push_back({cursor, cursor + len});
+        cursor += len;
+    }
+    std::vector<std::vector<T>> parts(chunks);
+    std::vector<char> partOk(chunks, 0);
+    tapkParallelFor(chunks, 1, [&](size_t c) {
+        CacheReader reader(payload);
+        reader.at = spans[c].first;
+        reader.n = spans[c].second;
+        if (intern) reader.enableIntern();
+        uint32_t count = reader.count();
+        if (!reader.ok) return;
+        parts[c].reserve(count);
+        for (uint32_t i = 0; i < count && reader.ok; i++) {
+            T item{};
+            deser(reader, item);
+            parts[c].push_back(std::move(item));
+        }
+        partOk[c] = reader.done() ? 1 : 0;
+    });
+    for (char ok : partOk)
+        if (!ok) return false;
+    size_t total = 0;
+    for (const auto& part : parts) total += part.size();
+    items.clear();
+    items.reserve(total);
+    for (auto& part : parts)
+        for (auto& item : part) items.push_back(std::move(item));
+    at = cursor;
+    return true;
 }
 static void cacheSer(CacheWriter& w,
                      const std::pair<std::string, std::string>& p) {
@@ -1665,83 +1864,83 @@ struct FnCodegenCache {
         nullptr;
     int hits = 0;
     int misses = 0;
+    // Phase 4: filled by compileProgram so the caller can key
+    // the program-object marker cache on exactly the compiled
+    // function set (tables fingerprint + per-function keys in
+    // emission order, synthetic initializer last when present).
+    std::string tablesFingerprint;
+    std::vector<std::string> orderedKeys;
 };
 namespace {
 std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functions,std::vector<Global>& globals,bool sharedObject=false,bool chainTail=true,bool boundsCheck=false,bool debugLine=false,bool compactFrames=false,FnCodegenCache* fnCache=nullptr){
-    std::map<std::string,size_t> arities;for(const auto& f:functions)arities[f.name]=f.params.size();
+    // Phase 4: signature tables + Sema are built lazily on the
+    // first codegen miss. A hot / string-edit build hits every
+    // function (and the synthetic initializer) in the codegen
+    // cache, and building ~15 name-keyed maps over 13k
+    // functions + 34k globals was pure waste there. The tables
+    // fingerprint below serialises signatures directly and
+    // does not read these maps.
+    std::map<std::string,size_t> arities;
     std::set<std::string> globalNames,externGlobals,externFunctions,arrayGlobals,pointerFunctions,pointerReturnFunctions;
     std::set<std::string> boolGlobals,boolReturnFunctions;
-    // v0.23.67-dev: the file-scope `const` bindings, for Sema to refuse a store to.
     std::set<std::string> constGlobals;
-    for(const auto& g:globals)if(g.isConst)constGlobals.insert(g.name);
     std::map<std::string,std::vector<bool>> functionParamPointers,functionParamBools;
     std::map<std::string,uint32_t> arrayLengths;
     std::map<std::string,std::vector<uint32_t>> arrayDims;
-    for(const auto& f:functions){functionParamPointers[f.name]=f.paramPtr;functionParamBools[f.name]=f.paramBool;if(f.returnPtr||std::find(f.paramPtr.begin(),f.paramPtr.end(),true)!=f.paramPtr.end())pointerFunctions.insert(f.name);if(f.returnPtr)pointerReturnFunctions.insert(f.name);if(f.returnBool)boolReturnFunctions.insert(f.name);}
-    // v0.23.21-dev: `load_ptr` yields a ptr, and the intrinsic check lives in
-    // exprYieldsPtr's Call case — a free function that cannot see the function
-    // table. Registering the name here instead makes the shadow work for free:
-    // a program that defines its own `load_ptr` (which shadows the intrinsic
-    // everywhere else — see the Call cases in checkCall and gen) simply does
-    // not get the name inserted, and the special case disappears with it.
-    if(!arities.count("load_ptr"))pointerReturnFunctions.insert("load_ptr");
-    for(const auto& g:globals){globalNames.insert(g.name);if(g.external)externGlobals.insert(g.name);if(g.isBool)boolGlobals.insert(g.name);if(g.isArray){arrayGlobals.insert(g.name);arrayLengths[g.name]=g.dims[0];arrayDims[g.name]=g.dims;}}
-    // v0.23.2-dev (P3.2): the type facts the code generator needs to pick load/store
-    // widths and comparison condition codes. They come straight from the parsed
-    // declarations, so every consumer (slot, global, parameter, return) agrees.
     std::map<std::string,Ty> globalTypeMap,returnTypeMap;
     std::map<std::string,std::vector<Ty>> argTypeMap;
-    for(const auto& g:globals)globalTypeMap[g.name]=g.ty;
-    for(const auto& f:functions){returnTypeMap[f.name]=f.retType;argTypeMap[f.name]=f.paramTypes;}
-    // v0.23.37-dev: the signature of every fn-pointer global, collected once
-    // and shared by Sema and every Codegen instance.
     std::map<std::string,FuncSig> globalFuncSigMap;
-    for(const auto& g:globals)if(g.isFunc)globalFuncSigMap[g.name]=g.funcSig;
-    // v0.23.82-dev [fv]: the signature each fn-pointer global's fn type
-    // returns, collected beside globalFuncSigMap and shared by Sema the same
-    // way (locals/parameters carry theirs on the Binding instead).
     std::map<std::string,FuncSig> globalReturnFuncSigMap;
-    for(const auto& g:globals)if(g.returnIsFunc)globalReturnFuncSigMap[g.name]=g.returnFuncSig;
-    // v0.23.51-dev: the thread-local globals, threaded into every Codegen so a
-    // global address can be emitted as a TPIDR_EL0-relative access.
-    std::set<std::string> tlsGlobalNames;for(const auto& g:globals)if(g.tls)tlsGlobalNames.insert(g.name);
-    // v0.23.38-dev: the function type each function returns (by name), and the
-    // one each of its parameters asks for (by name and position). Collected
-    // once here, beside the maps they parallel, and shared by every check.
+    std::set<std::string> tlsGlobalNames;
     std::map<std::string,FuncSig> returnFuncSigMap;
-    // v0.23.82-dev [c10]: one level further — the signature of the fn value
-    // the returned fn itself returns, by function name. Collected beside
-    // the first-order map and handed to sema the same way.
     std::map<std::string,FuncSig> returnReturnFuncSigMap;
     std::map<std::string,std::vector<ParamSig>> paramFuncSigMap;
-    for(const auto& f:functions){
-        if(f.returnIsFunc)returnFuncSigMap[f.name]=f.returnFuncSig;
-        if(f.returnReturnIsFunc)returnReturnFuncSigMap[f.name]=f.returnReturnFuncSig;
-        std::vector<ParamSig> ps(f.params.size());
-        for(size_t i=0;i<f.params.size();++i)
-            if(i<f.paramIsFunc.size()&&f.paramIsFunc[i]){
-                ps[i].isFunc=true;
-                ps[i].sig=i<f.paramFuncSig.size()?f.paramFuncSig[i]:FuncSig();
-            }
-        paramFuncSigMap[f.name]=std::move(ps);
-    }
-    for(const auto& f:functions)if(f.external)externFunctions.insert(f.name);
     bool needInit=false;for(const auto& g:globals)if(!g.external&&g.runtimeInit)needInit=true;
-    if(needInit&&chainTail)arities[kInitNextSymbol]=0;
     std::vector<const Function*> order;
     if(sharedObject){for(const auto& f:functions)if(!f.external)order.push_back(&f);}
     else{for(const auto& f:functions)if(!f.external&&f.name=="main")order.push_back(&f);for(const auto& f:functions)if(!f.external&&f.name!="main")order.push_back(&f);}
-    // P3.1: type-check every emitted function first, in its own pass. Codegen
-    // still carries its own checks, so this pass can only report a type error
-    // earlier — never accept something codegen would have rejected.
-    Sema sema{arities,globalNames,externFunctions,arrayGlobals,boolGlobals,constGlobals,pointerReturnFunctions,boolReturnFunctions,
+    std::optional<Sema> sema;
+    auto ensureTables=[&](){
+        if(sema)return;
+        for(const auto& f:functions)arities[f.name]=f.params.size();
+        for(const auto& g:globals)if(g.isConst)constGlobals.insert(g.name);
+        for(const auto& f:functions){functionParamPointers[f.name]=f.paramPtr;functionParamBools[f.name]=f.paramBool;if(f.returnPtr||std::find(f.paramPtr.begin(),f.paramPtr.end(),true)!=f.paramPtr.end())pointerFunctions.insert(f.name);if(f.returnPtr)pointerReturnFunctions.insert(f.name);if(f.returnBool)boolReturnFunctions.insert(f.name);}
+        // v0.23.21-dev: `load_ptr` yields a ptr (see exprYieldsPtr);
+        // a program defining its own load_ptr shadows the intrinsic
+        // and does not get the name inserted.
+        if(!arities.count("load_ptr"))pointerReturnFunctions.insert("load_ptr");
+        for(const auto& g:globals){globalNames.insert(g.name);if(g.external)externGlobals.insert(g.name);if(g.isBool)boolGlobals.insert(g.name);if(g.isArray){arrayGlobals.insert(g.name);arrayLengths[g.name]=g.dims[0];arrayDims[g.name]=g.dims;}}
+        for(const auto& g:globals)globalTypeMap[g.name]=g.ty;
+        for(const auto& f:functions){returnTypeMap[f.name]=f.retType;argTypeMap[f.name]=f.paramTypes;}
+        for(const auto& g:globals)if(g.isFunc)globalFuncSigMap[g.name]=g.funcSig;
+        for(const auto& g:globals)if(g.returnIsFunc)globalReturnFuncSigMap[g.name]=g.returnFuncSig;
+        for(const auto& g:globals)if(g.tls)tlsGlobalNames.insert(g.name);
+        for(const auto& f:functions){
+            if(f.returnIsFunc)returnFuncSigMap[f.name]=f.returnFuncSig;
+            if(f.returnReturnIsFunc)returnReturnFuncSigMap[f.name]=f.returnReturnFuncSig;
+            std::vector<ParamSig> ps(f.params.size());
+            for(size_t i=0;i<f.params.size();++i)
+                if(i<f.paramIsFunc.size()&&f.paramIsFunc[i]){
+                    ps[i].isFunc=true;
+                    ps[i].sig=i<f.paramFuncSig.size()?f.paramFuncSig[i]:FuncSig();
+                }
+            paramFuncSigMap[f.name]=std::move(ps);
+        }
+        for(const auto& f:functions)if(f.external)externFunctions.insert(f.name);
+        if(needInit&&chainTail)arities[kInitNextSymbol]=0;
+        // P3.1: type-check every emitted function first, in its
+        // own pass (see Sema). Codegen keeps its own checks.
+        sema.emplace(arities,globalNames,externFunctions,arrayGlobals,boolGlobals,constGlobals,pointerReturnFunctions,boolReturnFunctions,
               functionParamPointers,functionParamBools,arrayLengths,arrayDims,globalTypeMap,argTypeMap,returnTypeMap,globalFuncSigMap,
               globalReturnFuncSigMap,
-              returnFuncSigMap,returnReturnFuncSigMap,paramFuncSigMap};
+              returnFuncSigMap,returnReturnFuncSigMap,paramFuncSigMap);
+    };
     std::vector<CompiledFunction> out;out.reserve(order.size()+1);
     std::string fnCacheTables;
+    CacheHasher fnCacheSeed;
     if(fnCache&&fnCache->entries){
         CacheWriter tw;
+        tw.startHash();
         tw.boolean(sharedObject);tw.boolean(chainTail);
         tw.boolean(boundsCheck);tw.boolean(debugLine);
         tw.boolean(compactFrames);tw.boolean(needInit);
@@ -1774,61 +1973,77 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
         tw.u32(static_cast<uint32_t>(g_enumConsts.size()));
         for(const auto& kv:g_enumConsts){tw.str(kv.first);tw.i64(kv.second);}
         cacheSer(tw,g_typeAlias);
-        fnCacheTables=cacheHashHex(tw.buf);
+        fnCacheTables=tw.finishHash();
+        if(fnCache)fnCache->tablesFingerprint=fnCacheTables;
+        fnCacheSeed.update(
+            reinterpret_cast<const uint8_t*>(fnCacheTables.data()),
+            fnCacheTables.size());
+        const uint8_t sep='|';
+        fnCacheSeed.update(&sep,1);
     }
     auto fnCacheKey=[&](const Function& f){
         CacheWriter fw;
+        fw.startHashFrom(fnCacheSeed);
         cacheSer(fw,f);
-        CacheHasher hasher;
-        hasher.update(reinterpret_cast<const uint8_t*>(
-                          fnCacheTables.data()),
-                      fnCacheTables.size());
-        const uint8_t sep='|';
-        hasher.update(&sep,1);
-        hasher.update(reinterpret_cast<const uint8_t*>(
-                          fw.buf.data()),
-                      fw.buf.size());
-        return hasher.finishHex();
+        return fw.finishHash();
     };
-    for(const Function* f:order){
-        if(fnCache&&fnCache->entries){
-            std::string key=fnCacheKey(*f);
-            auto it=fnCache->entries->find(key);
-            if(it!=fnCache->entries->end()&&
-               it->second.name==f->name){
-                fnCache->hits++;
-                out.push_back(it->second);
-                continue;
+    if(fnCache&&fnCache->entries){
+        // Phase 4: keys, lookups and hit copies run in parallel
+        // (entries are read-only here; each worker writes only
+        // its own out slot). Misses compile serially below in
+        // program order -- sema/codegen share global diagnostic
+        // and type-table state, and a one-line edit misses one
+        // function anyway. All keys are taken before any sema
+        // run (sema annotates the AST in place), which is the
+        // same key the serial loop took per function. Duplicate
+        // keys both miss and compile to the same entry instead
+        // of the second hitting the first's insert; duplicate
+        // non-external names are a link error downstream either
+        // way, and the emitted functions are identical.
+        out.resize(order.size());
+        std::vector<std::string> keys(order.size());
+        std::vector<char> hit(order.size(),0);
+        std::vector<std::string> collisions(order.size());
+        const auto& entries=*fnCache->entries;
+        tapkParallelFor(order.size(),256,[&](size_t i){
+            const Function* f=order[i];
+            keys[i]=fnCacheKey(*f);
+            auto it=entries.find(keys[i]);
+            if(it!=entries.end()&&it->second.name==f->name){
+                hit[i]=1;
+                out[i]=it->second;
+            }else if(it!=entries.end()){
+                collisions[i]=it->second.name;
             }
-            if(it!=fnCache->entries->end())
+        });
+        fnCache->orderedKeys=keys;
+        for(size_t i=0;i<order.size();i++){
+            const Function* f=order[i];
+            if(hit[i]){fnCache->hits++;continue;}
+            if(!collisions[i].empty())
                 std::cerr<<"aster build-t-apk: note: program-"
                     "codegen cache key collision: "<<f->name
-                    <<" vs cached "<<it->second.name
+                    <<" vs cached "<<collisions[i]
                     <<"; recomputing\n";
             fnCache->misses++;
-            // Compile below, then store under this key (the
-            // store happens after the try block via pendingKey).
-            // Sema annotates the AST in place, so the key must be
-            // taken before sema runs -- it is, here.
-            // Fall through with the key stashed in a thread-local
-            // style slot: simplest is to compile inline here.
+            ensureTables();
             const std::string prevDiagFile2 = g_diagFile;
             const std::vector<std::string>* prevDiagLines2 = g_diagLinesPtr;
             if (!f->sourceFile.empty()) cnSetDiagnosticFile(f->sourceFile);
             try {
-            sema.check(*f);
+            sema->check(*f);
             Codegen cg(f->name,arities,globalNames,externGlobals,externFunctions,arrayGlobals,pointerFunctions,pointerReturnFunctions,functionParamPointers,boolGlobals,boolReturnFunctions,functionParamBools,arrayLengths,arrayDims,globalTypeMap,argTypeMap,returnTypeMap,globalFuncSigMap,tlsGlobalNames,sharedObject,needInit&&f->name=="main",kInitSymbol,boundsCheck,debugLine,compactFrames);
             CompiledFunction cf;cf.name=f->name;cf.code=cg.run(*f);cf.relocs=std::move(cg.relocations);cf.lineRows=std::move(cg.lineRows);cf.debugVars=std::move(cg.debugVars);cf.frameBytes=cg.frameBytesUsed;cf.frameWords=cg.frameWordsUsed;
             cf.preservesRa=!cg.isMain;
-            (*fnCache->entries)[key]=cf;
-            out.push_back(std::move(cf));
+            (*fnCache->entries)[keys[i]]=cf;
+            out[i]=std::move(cf);
             } catch (...) {
                 throw;
             }
             g_diagFile = prevDiagFile2;
             g_diagLinesPtr = prevDiagLines2;
-            continue;
         }
+    }else{ ensureTables(); for(const Function* f:order){
         // Sema 报错归属（§3 清单 8）：逐函数把诊断文件置为该函数的源文件；
         // 正常返回后恢复旧值，抛错时不恢复（sticky-on-throw：渲染发生在
         // 完全 unwind 之后，读的就是这里留下的文件）。空 sourceFile 时
@@ -1837,7 +2052,7 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
         const std::vector<std::string>* prevDiagLines = g_diagLinesPtr;
         if (!f->sourceFile.empty()) cnSetDiagnosticFile(f->sourceFile);
         try {
-        sema.check(*f);
+        sema->check(*f);
         Codegen cg(f->name,arities,globalNames,externGlobals,externFunctions,arrayGlobals,pointerFunctions,pointerReturnFunctions,functionParamPointers,boolGlobals,boolReturnFunctions,functionParamBools,arrayLengths,arrayDims,globalTypeMap,argTypeMap,returnTypeMap,globalFuncSigMap,tlsGlobalNames,sharedObject,needInit&&f->name=="main",kInitSymbol,boundsCheck,debugLine,compactFrames);
         CompiledFunction cf;cf.name=f->name;cf.code=cg.run(*f);cf.relocs=std::move(cg.relocations);cf.lineRows=std::move(cg.lineRows);cf.debugVars=std::move(cg.debugVars);cf.frameBytes=cg.frameBytesUsed;cf.frameWords=cg.frameWordsUsed;
         cf.preservesRa=!cg.isMain;out.push_back(std::move(cf));
@@ -1845,40 +2060,15 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
             throw;  // 不恢复：见上
         }
         g_diagFile = prevDiagFile;
-        g_diagLinesPtr = prevDiagLines;}
+        g_diagLinesPtr = prevDiagLines;} }
     if(needInit){
         // Synthetic initializer: assignments in source declaration order, followed by a chained
         // call to the next object's initializer (link order) or a plain return for shared objects.
         Function init;init.name=kInitSymbol;init.external=false;
+        struct InitCheck{const Global* g;const Expr* expr;};
+        std::vector<InitCheck> initChecks;
         for(auto& g:globals)if(!g.external&&g.runtimeInit){
-            // A ptr global may be initialized with a pointer: the synthetic
-            // initializer stores one exactly as any other function would. The
-            // check is here for the other widths, where an address would be
-            // silently truncated to its low 32 bits — and for a ptr global it
-            // used to also fire, which is why `let g: ptr = "text";` was
-            // rejected while the same statement inside a function worked.
-            if(g.ty!=Ty::Ptr&&g.initExpr&&exprYieldsPtr(*g.initExpr,pointerReturnFunctions,arrayGlobals))
-                throw Error("type mismatch initializing global '"+g.name+"': expected "+tyNameFull(g.ty)+", got ptr");
-            // v0.23.82-dev [x1]: a fn-pointer global is initialized by
-            // signature, not merely by "both sides are eight bytes of
-            // address" — the same check a `let` initializer gets in Sema
-            // (v0.23.38-dev). The synthetic initializer's Assign would
-            // otherwise sail through Sema's Assign case, which has no
-            // checkPtrSig call: `let g: fn(i32): i32 = inc2;` built and
-            // ran. Reuse Sema's helper here, at the one place that only
-            // ever sees global initializers, so a hand-written assignment
-            // to the same global keeps today's behaviour. A value with no
-            // known signature (the null constant, a closure literal) is
-            // unchecked, as at `let`.
-            if (g.isFunc && g.initExpr)
-                sema.checkPtrSig(&g.funcSig, *g.initExpr,
-                                 "type mismatch initializing global '"+g.name+"'");
-            // v0.23.82-dev [fv-init] (A): and one order deeper — when the
-            // global's fn type itself returns a fn, the initializer's R
-            // has to match the global's return signature too.
-            if (g.isFunc && g.returnIsFunc && g.initExpr)
-                sema.checkReturnPtrSig(&g.returnFuncSig, *g.initExpr,
-                                 "type mismatch initializing global '"+g.name+"'");
+            if(g.initExpr)initChecks.push_back({&g,g.initExpr.get()});
             if (!g.runtimeInitStatements.empty()) {
                 for (auto& statement : g.runtimeInitStatements)
                     init.body.push_back(std::move(statement));
@@ -1892,8 +2082,27 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
         if(chainTail){E c(new Expr(Expr::Call));c->name=kInitNextSymbol;r.expr=std::move(c);}
         else r.expr=E(new Expr(Expr::Num,0));
         init.body.push_back(std::move(r));
+        auto validateInit=[&](){
+            ensureTables();
+            for(const auto& chk:initChecks){
+                const Global& g=*chk.g;
+                // A ptr global may be initialized with a pointer;
+                // other widths would silently truncate it.
+                if(g.ty!=Ty::Ptr&&exprYieldsPtr(*chk.expr,pointerReturnFunctions,arrayGlobals))
+                    throw Error("type mismatch initializing global '"+g.name+"': expected "+tyNameFull(g.ty)+", got ptr");
+                // v0.23.82-dev [x1]/[fv-init]: fn-pointer global
+                // initializers are signature-checked (see Sema).
+                if(g.isFunc)
+                    sema->checkPtrSig(&g.funcSig,*chk.expr,
+                        "type mismatch initializing global '"+g.name+"'");
+                if(g.isFunc&&g.returnIsFunc)
+                    sema->checkReturnPtrSig(&g.returnFuncSig,*chk.expr,
+                        "type mismatch initializing global '"+g.name+"'");
+            }
+        };
         if(fnCache&&fnCache->entries){
             std::string key=fnCacheKey(init);
+            fnCache->orderedKeys.push_back(key);
             auto it=fnCache->entries->find(key);
             if(it!=fnCache->entries->end()&&
                it->second.name==init.name){
@@ -1902,7 +2111,8 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
                 return out;
             }
             fnCache->misses++;
-            sema.check(init);
+            validateInit();
+            sema->check(init);
             Codegen cg(init.name,arities,globalNames,externGlobals,externFunctions,arrayGlobals,pointerFunctions,pointerReturnFunctions,functionParamPointers,boolGlobals,boolReturnFunctions,functionParamBools,arrayLengths,arrayDims,globalTypeMap,argTypeMap,returnTypeMap,globalFuncSigMap,tlsGlobalNames,sharedObject,false,kInitSymbol,boundsCheck,debugLine,compactFrames);
             CompiledFunction cf;cf.name=init.name;cf.code=cg.run(init);cf.relocs=std::move(cg.relocations);cf.lineRows=std::move(cg.lineRows);cf.debugVars=std::move(cg.debugVars);cf.frameBytes=cg.frameBytesUsed;cf.frameWords=cg.frameWordsUsed;
             cf.preservesRa=!cg.isMain;
@@ -1910,7 +2120,8 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
             out.push_back(std::move(cf));
             return out;
         }
-        sema.check(init);   // the synthetic initializer is type-checked too
+        validateInit();
+        sema->check(init);   // the synthetic initializer is type-checked too
         Codegen cg(init.name,arities,globalNames,externGlobals,externFunctions,arrayGlobals,pointerFunctions,pointerReturnFunctions,functionParamPointers,boolGlobals,boolReturnFunctions,functionParamBools,arrayLengths,arrayDims,globalTypeMap,argTypeMap,returnTypeMap,globalFuncSigMap,tlsGlobalNames,sharedObject,false,kInitSymbol,boundsCheck,debugLine,compactFrames);
         CompiledFunction cf;cf.name=init.name;cf.code=cg.run(init);cf.relocs=std::move(cg.relocations);cf.lineRows=std::move(cg.lineRows);cf.debugVars=std::move(cg.debugVars);cf.frameBytes=cg.frameBytesUsed;cf.frameWords=cg.frameWordsUsed;
         cf.preservesRa=!cg.isMain;
@@ -11587,11 +11798,19 @@ static int daemonStatusCommand(const std::string& projectDir, const std::string&
 // TD-F-301 notes; @code blocks remain scheme-A placeholders (P7).
 static aster::TProgram mergeTProgramFiles(const std::vector<std::string>& files,
                                           const char* cmd){
-    aster::TProgram merged;
-    for(const auto& file:files){
+    for(const auto& file:files)
         if(!aster::tfrontend::isTSourcePath(file))
             throw Error(std::string(cmd)+" input is not a .t file: "+file);
-        aster::TProgram program=aster::tfrontend::parseTFile(file);
+    // Phase 4: parse files in parallel (the .t frontend keeps no
+    // mutable global state), merge serially in file order. A
+    // parse error rethrows for the lowest file index, exactly
+    // the error the serial loop reported first.
+    std::vector<aster::TProgram> programs(files.size());
+    tapkParallelFor(files.size(),4,[&](size_t i){
+        programs[i]=aster::tfrontend::parseTFile(files[i]);
+    });
+    aster::TProgram merged;
+    for(auto& program:programs){
         if(merged.sourceFile.empty()){
             merged.sourceFile=program.sourceFile;
             merged.packageName=program.packageName;
@@ -12551,6 +12770,16 @@ struct P7DegradeResult {
     int syntheticDegraded = 0;
     std::set<std::string> embeddedInline;  // owner.member
     int syntheticTotal = 0;
+    // Phase 4: cache-key composition. cacheFingerprint covers
+    // the models key + every fragment result hash in program
+    // order
+    // (empty when any fragment was uncacheable); the derive
+    // key uses it instead of re-serialising leaves/results/
+    // memberResults/peers/maps every build.
+    // programSignatureFingerprint is computed once here and
+    // reused by the derive key.
+    std::string cacheFingerprint;
+    std::string programSignatureFingerprint;
 };
 
 // ------------------------------------------------------------------
@@ -12584,9 +12813,12 @@ struct TApkCache {
     bool enabled = false;
     std::string dir;
     std::string compilerHash;
-    int hits = 0;
-    int misses = 0;
+    // Phase 4: load/store/fileHash are called from worker
+    // threads (parallel archive + degrade-fragment loads).
+    std::atomic<int> hits{0};
+    std::atomic<int> misses{0};
     std::map<std::string, std::string> fileHashes;
+    std::mutex fileHashesMutex;
 
     // Whole-file read at fread speed (phase 2), sized up front
     // (phase 3: append-growth recopied multi-MB payloads).
@@ -12639,11 +12871,14 @@ struct TApkCache {
     // Content hash of a file (memoised); "" when unreadable, which
     // callers treat as "do not cache this unit".
     std::string fileHash(const std::string& path) {
-        auto it = fileHashes.find(path);
-        if (it != fileHashes.end()) return it->second;
+        {
+            std::lock_guard<std::mutex> lock(fileHashesMutex);
+            auto it = fileHashes.find(path);
+            if (it != fileHashes.end()) return it->second;
+        }
         std::string hash = hashFile(path);
-        fileHashes[path] = hash;
-        return hash;
+        std::lock_guard<std::mutex> lock(fileHashesMutex);
+        return fileHashes.emplace(path, hash).first->second;
     }
     std::string keyFor(const std::string& kind,
                        const std::string& material) const {
@@ -12671,6 +12906,16 @@ struct TApkCache {
     // payload tag + "\n" + payload. Phase-2 entries are never
     // read: the compiler hash in every key changed with the
     // hash function, so they are orphaned files, not stale hits.
+    // Marker probe: entry present and non-trivial, without
+    // reading or verifying the payload. Only for caches whose
+    // payload is recomputed on demand when actually needed
+    // (program-object), never as a substitute for load().
+    bool exists(const std::string& kind, const std::string& key) {
+        if (!enabled) return false;
+        struct stat st;
+        std::string path = dir + "/" + kind + "-" + key + ".bin";
+        return ::stat(path.c_str(), &st) == 0 && st.st_size > 32;
+    }
     bool load(const std::string& kind, const std::string& key,
               std::string& payload) {
         if (!enabled) return false;
@@ -12722,7 +12967,10 @@ struct TApkCache {
         if (ec) return;
         const std::string path = pathFor(kind, key);
         const std::string tmp =
-            path + ".tmp" + std::to_string((long)::getpid());
+            path + ".tmp" + std::to_string((long)::getpid()) +
+            "." + std::to_string(static_cast<unsigned long long>(
+                      std::hash<std::thread::id>{}(
+                          std::this_thread::get_id())));
         {
             std::FILE* out = std::fopen(tmp.c_str(), "wb");
             if (!out) return;
@@ -13263,29 +13511,6 @@ static void cacheDeser(CacheReader& r,
     cacheDeser(r, j.conflicts);
     cacheDeser(r, j.fileReports);
     cacheDeser(r, j.tableShells);
-}
-static void cacheSer(CacheWriter& w,
-                     const aster::binding::D8Result& d) {
-    cacheSer(w, d.classes);
-    w.u32(d.stats.inputArchives);
-    w.u32(d.stats.inputClasses);
-    w.u32(d.stats.inputMethods);
-    w.u32(d.stats.convertedClasses);
-    w.u32(d.stats.convertedMethods);
-    w.u32(d.stats.excludedClasses);
-    w.u32(d.stats.excludedMethods);
-    cacheSer(w, d.excludedClassNames);
-}
-static void cacheDeser(CacheReader& r, aster::binding::D8Result& d) {
-    cacheDeser(r, d.classes);
-    d.stats.inputArchives = r.u32();
-    d.stats.inputClasses = r.u32();
-    d.stats.inputMethods = r.u32();
-    d.stats.convertedClasses = r.u32();
-    d.stats.convertedMethods = r.u32();
-    d.stats.excludedClasses = r.u32();
-    d.stats.excludedMethods = r.u32();
-    cacheDeser(r, d.excludedClassNames);
 }
 
 // One class's degrade fragment: pass-2.5 member injection,
@@ -14066,6 +14291,7 @@ static void p7SerTJMember(CacheWriter& w,
 static std::string p7ProgramSignatureFingerprint(
         const aster::TProgram& program) {
     CacheWriter w;
+    w.startHash();
     w.str(program.packageName);
     p7SerAnnotations(w, program.packageAnnotations);
     w.u32(static_cast<uint32_t>(program.classes.size()));
@@ -14161,7 +14387,7 @@ static std::string p7ProgramSignatureFingerprint(
             }
         }
     }
-    return cacheHashHex(w.buf);
+    return w.finishHash();
 }
 
 static P7DegradeResult p7DegradeLeaves(
@@ -14200,10 +14426,12 @@ static P7DegradeResult p7DegradeLeaves(
     std::string modelsKey;
     bool modelsLoaded = false;
     if (cache && cache->enabled) {
+        out.programSignatureFingerprint =
+            p7ProgramSignatureFingerprint(program);
         modelsKey = cache->keyFor(
             "degrade-models",
             packageName + "|" + tableFingerprint + "|" +
-                p7ProgramSignatureFingerprint(program));
+                out.programSignatureFingerprint);
         std::string payload;
         if (cache->load("degrade-models", modelsKey, payload)) {
             CacheReader reader(payload);
@@ -14850,13 +15078,27 @@ static P7DegradeResult p7DegradeLeaves(
     degradeTimer.mark("degrade-pass2-models");
     // Shared peer-model / type maps for every leaf context below
     // (copying them per leaf was most of the degrade stage cost).
-    auto sharedPeers = std::make_shared<
-        const std::map<std::string, aster::dex::TjClassModel>>(
-        out.peers);
-    auto sharedTClassBinary = std::make_shared<
-        const std::map<std::string, std::string>>(out.tClassBinary);
+    // Phase 4: created lazily on the first fragment miss -- on a
+    // fully hot build computeFragment never runs and the copies
+    // were pure waste in the degrade-fragments segment.
+    std::shared_ptr<
+        const std::map<std::string, aster::dex::TjClassModel>>
+        sharedPeers;
+    std::shared_ptr<const std::map<std::string, std::string>>
+        sharedTClassBinary;
     auto sharedViewCache = std::make_shared<
         std::map<std::string, aster::dex::TjClassView>>();
+    auto ensureSharedMaps = [&]() {
+        if (!sharedPeers)
+            sharedPeers = std::make_shared<
+                const std::map<std::string,
+                               aster::dex::TjClassModel>>(
+                out.peers);
+        if (!sharedTClassBinary)
+            sharedTClassBinary = std::make_shared<
+                const std::map<std::string, std::string>>(
+                out.tClassBinary);
+    };
     // Passes 2.5-4 run per class as a cacheable fragment
     // (member injection, leaf inventory + lowering, synthetic
     // leaves of the owner). Fragments merge in program order
@@ -14900,23 +15142,20 @@ static P7DegradeResult p7DegradeLeaves(
                     {static_cast<int>(i), &record});
         }
     }
+    // Phase 4: the maps/peers are exactly the degrade-models
+    // payload, keyed by modelsKey (package + table fingerprint
+    // + program signatures); serialising them again here to
+    // fingerprint them was a full peers-map walk per build.
+    // Same modelsKey => same maps, whether the payload loaded
+    // or recomputed deterministically.
     std::string mapsFingerprint;
-    if (cache && cache->enabled) {
-        CacheWriter mw;
-        cacheSer(mw, out.tClassBinary);
-        cacheSer(mw, out.proxyTarget);
-        cacheSer(mw, out.holderBinary);
-        cacheSer(mw, out.receiverDesc);
-        cacheSer(mw, out.valueTypes);
-        cacheSer(mw, out.nestedTypesByOwner);
-        cacheSer(mw, out.peers);
-        mapsFingerprint = cacheHashHex(mw.buf);
-    }
+    if (cache && cache->enabled) mapsFingerprint = modelsKey;
     auto computeFragment =
         [&](const aster::TClassDecl& cls,
             const std::vector<std::pair<
                 int, const aster::TCodeLeafRecord*>>&
                 syntheticRecords) {
+            ensureSharedMaps();
             P7DegradeFragment frag;
             auto pushWholeLeaf = [&](P7Leaf& leaf) {
                 leaf.throwsUnconditionally =
@@ -15647,14 +15886,23 @@ static P7DegradeResult p7DegradeLeaves(
     for (auto& entry : frag.syntheticLeaves) lowerLeaf(entry);
             return frag;
         };
-    std::vector<P7DegradeFragment> fragments;
-    fragments.reserve(program.classes.size());
+    std::vector<P7DegradeFragment> fragments(
+        program.classes.size());
     {
         std::map<std::string, int> occurrence;
         std::map<std::string, size_t> lastIndex;
         for (size_t i = 0; i < program.classes.size(); i++)
             lastIndex[program.classes[i].name] = i;
         int fragHits = 0, fragMisses = 0;
+        // Phase 4: fragment keys are computed serially (file
+        // hash memo + occurrence order), cache loads +
+        // deserialisation run in parallel into per-class slots,
+        // and misses compute serially in program order
+        // (computeFragment shares the view cache). Merge order
+        // below is unchanged.
+        std::vector<std::string> fragKeys(program.classes.size());
+        std::vector<char> fragCacheable(program.classes.size(), 0);
+        std::vector<char> fragLoaded(program.classes.size(), 0);
         for (size_t ci = 0; ci < program.classes.size(); ci++) {
             const aster::TClassDecl& cls = program.classes[ci];
             const int occ = occurrence[cls.name]++;
@@ -15716,31 +15964,72 @@ static P7DegradeResult p7DegradeLeaves(
                 if (cacheable)
                     key = cache->keyFor("degrade", material);
             }
-            P7DegradeFragment frag;
-            bool loaded = false;
-            if (cacheable) {
+            fragKeys[ci] = key;
+            fragCacheable[ci] = cacheable ? 1 : 0;
+        }
+        if (cache && cache->enabled)
+            tapkParallelFor(program.classes.size(), 4,
+                            [&](size_t ci) {
+                if (!fragCacheable[ci]) return;
                 std::string payload;
-                if (cache->load("degrade", key, payload)) {
+                if (cache->load("degrade", fragKeys[ci],
+                                payload)) {
                     CacheReader reader(payload);
                     reader.enableIntern();
-                    cacheDeser(reader, frag);
-                    loaded = reader.done();
-                    if (!loaded) frag = P7DegradeFragment{};
+                    cacheDeser(reader, fragments[ci]);
+                    fragLoaded[ci] = reader.done() ? 1 : 0;
+                    if (!fragLoaded[ci])
+                        fragments[ci] = P7DegradeFragment{};
                 }
-            }
-            if (loaded) {
+            });
+        for (size_t ci = 0; ci < program.classes.size(); ci++) {
+            if (fragLoaded[ci]) {
                 fragHits++;
-            } else {
-                fragMisses++;
-                frag = computeFragment(cls, syntheticRecords);
-                if (cacheable) {
-                    CacheWriter writer;
-                    writer.enableIntern();
-                    cacheSer(writer, frag);
-                    cache->store("degrade", key, writer.buf);
-                }
+                continue;
             }
-            fragments.push_back(std::move(frag));
+            fragMisses++;
+            const aster::TClassDecl& cls = program.classes[ci];
+            const auto& syntheticRecords =
+                (lastIndex[cls.name] == ci)
+                    ? syntheticByOwner[cls.name]
+                    : syntheticByOwner["\0none"];
+            fragments[ci] = computeFragment(cls, syntheticRecords);
+            if (fragCacheable[ci]) {
+                CacheWriter writer;
+                writer.enableIntern();
+                cacheSer(writer, fragments[ci]);
+                cache->store("degrade", fragKeys[ci], writer.buf);
+            }
+        }
+        if (cache && cache->enabled) {
+            bool allCacheable = true;
+            for (char c : fragCacheable)
+                if (!c) allCacheable = false;
+            if (allCacheable) {
+                // Hash fragment *results*, not fragment keys:
+                // a key covers the whole source file, so a
+                // string-literal edit in a method body would
+                // change it and needlessly miss derive-peers
+                // (the phase-2 key serialised the results and
+                // hit). Result hashes keep that granularity;
+                // hashing them in parallel is a fraction of the
+                // old derive-key serialisation (which also
+                // walked peers/maps, now covered by modelsKey).
+                std::vector<std::string> fragHashes(
+                    fragments.size());
+                tapkParallelFor(fragments.size(), 4,
+                                [&](size_t ci) {
+                    CacheWriter fw;
+                    fw.startHash();
+                    cacheSer(fw, fragments[ci]);
+                    fragHashes[ci] = fw.finishHash();
+                });
+                CacheWriter cw;
+                cw.startHash();
+                cw.str(modelsKey);
+                for (const auto& h : fragHashes) cw.str(h);
+                out.cacheFingerprint = cw.finishHash();
+            }
         }
         if (cache && cache->enabled)
             std::cerr << "aster build-t-apk: degrade cache hits="
@@ -21406,10 +21695,15 @@ static size_t p7StripLogStmts(std::vector<Stmt>& body){
     return stripped;
 }
 static size_t p7StripLogFunctions(std::vector<Function>& fns){
-    size_t stripped=0;
-    for(auto& fn:fns)
-        if(!fn.external)stripped+=p7StripLogStmts(fn.body);
-    return stripped;
+    // Phase 4: per-function strip is independent; parallel
+    // over the whole program TU (13k bodies on the template).
+    std::atomic<size_t> stripped{0};
+    tapkParallelFor(fns.size(),256,[&](size_t i){
+        if(!fns[i].external)
+            stripped.fetch_add(p7StripLogStmts(fns[i].body),
+                               std::memory_order_relaxed);
+    });
+    return stripped.load();
 }
 
 
@@ -21520,9 +21814,15 @@ static int runBuildTApk(int argc,char**argv){
         std::vector<std::string> interned;
     };
     std::vector<LazyArchiveBodies> lazyArchiveBodies;
+    // Phase 4: called from worker threads; the lazy-body slot
+    // and hit flag are per-archive outputs the caller merges in
+    // dependency order (table insertion + log stay serial).
     auto readArchiveCached=[&](const std::string& path,bool packaged,
-                               std::string& keyOut)
+                               std::string& keyOut,
+                               LazyArchiveBodies* lazyOut,
+                               bool* hitOut)
             -> aster::binding::Archive {
+        *hitOut=false;
         keyOut.clear();
         if(tapkCache.enabled){
             std::string hash=tapkCache.fileHash(path);
@@ -21544,10 +21844,8 @@ static int runBuildTApk(int argc,char**argv){
                         lazy.bodyOffset=reader.at;
                         lazy.interned=std::move(reader.interned);
                         lazy.payload=std::move(payload);
-                        lazyArchiveBodies.push_back(
-                            std::move(lazy));
-                        std::cerr<<"aster build-t-apk: cache "
-                            "archive hit "<<path<<"\n";
+                        *lazyOut=std::move(lazy);
+                        *hitOut=true;
                         return archive;
                     }
                 }
@@ -21701,32 +21999,68 @@ static int runBuildTApk(int argc,char**argv){
     aster::binding::BindingTable table;
     std::vector<aster::binding::Archive> archives;
     std::vector<std::string> archiveKeys;
-    for(const auto& dep:dependencies){
-        std::string archiveKey;
-        aster::binding::Archive archive=readArchiveCached(
-            dep.resolvedPath,dep.packaged,archiveKey);
-        archiveKeys.push_back(archiveKey);
-        // Metadata shell for the manifest/service-provider
-        // passes; the classes themselves move into the table
-        // (phase 2: no deep copy per archive).
-        aster::binding::Archive shell;
-        shell.path=archive.path;
-        shell.packaged=archive.packaged;
-        shell.rEntries=archive.rEntries;
-        shell.manifestBytes=archive.manifestBytes;
-        shell.entryNames=archive.entryNames;
-        shell.serviceProviders=archive.serviceProviders;
-        table.addArchive(std::move(archive));
-        archives.push_back(std::move(shell));
-    }
     const std::string jarPath=aster::binding::findAndroidJar(androidJar,minSdk);
     std::string platformKey;
     {
-        aster::binding::Archive platform=
-            readArchiveCached(jarPath,false,platformKey);
+        // Phase 4: dependency archives + android.jar load in
+        // parallel (hash + cache load + shell deserialisation,
+        // or parse + store on a miss); insertion into the
+        // binding table and the log lines stay in the original
+        // serial order, so duplicate-class resolution and
+        // diagnostics are unchanged.
+        struct ArchiveSlot {
+            aster::binding::Archive archive;
+            std::string key;
+            LazyArchiveBodies lazy;
+            bool hit=false;
+        };
+        std::vector<ArchiveSlot> slots(dependencies.size()+1);
+        tapkParallelFor(slots.size(),1,[&](size_t i){
+            if(i<dependencies.size()){
+                const auto& dep=dependencies[i];
+                slots[i].archive=readArchiveCached(
+                    dep.resolvedPath,dep.packaged,slots[i].key,
+                    &slots[i].lazy,&slots[i].hit);
+            }else{
+                slots[i].archive=readArchiveCached(
+                    jarPath,false,slots[i].key,
+                    &slots[i].lazy,&slots[i].hit);
+            }
+        });
+        tapkTimer.mark("archive-load");
+        for(size_t i=0;i<dependencies.size();i++){
+            ArchiveSlot& slot=slots[i];
+            if(slot.hit){
+                std::cerr<<"aster build-t-apk: cache archive hit "
+                         <<dependencies[i].resolvedPath<<"\n";
+                lazyArchiveBodies.push_back(std::move(slot.lazy));
+            }
+            archiveKeys.push_back(slot.key);
+            // Metadata shell for the manifest/service-provider
+            // passes; the classes themselves move into the table
+            // (phase 2: no deep copy per archive).
+            aster::binding::Archive shell;
+            shell.path=slot.archive.path;
+            shell.packaged=slot.archive.packaged;
+            shell.rEntries=slot.archive.rEntries;
+            shell.manifestBytes=slot.archive.manifestBytes;
+            shell.entryNames=slot.archive.entryNames;
+            shell.serviceProviders=slot.archive.serviceProviders;
+            table.addArchive(std::move(slot.archive));
+            archives.push_back(std::move(shell));
+        }
+        ArchiveSlot& platformSlot=slots.back();
+        if(platformSlot.hit){
+            std::cerr<<"aster build-t-apk: cache archive hit "
+                     <<jarPath<<"\n";
+            lazyArchiveBodies.push_back(
+                std::move(platformSlot.lazy));
+        }
+        platformKey=platformSlot.key;
         std::cerr<<"aster build-t-apk: android.jar "<<jarPath<<" ("
-                 <<platform.classes.size()<<" platform classes, compile-only)\n";
-        table.addArchive(std::move(platform));
+                 <<platformSlot.archive.classes.size()
+                 <<" platform classes, compile-only)\n";
+        table.addArchive(std::move(platformSlot.archive));
     }
     tapkTimer.mark("archive-read");
     aster::dex::JavaCompileResult extraJava;
@@ -22113,11 +22447,24 @@ static int runBuildTApk(int argc,char**argv){
         bool deriveLoaded=false;
         if(tapkCache.enabled){
             CacheWriter kw;
+            kw.startHash();
             cacheSer(kw,peerClassNames);
             kw.str(packageName);
             kw.boolean(peerAuto);
             kw.str(tableFingerprint);
-            kw.str(p7ProgramSignatureFingerprint(merged));
+            kw.str(degrade.programSignatureFingerprint.empty()
+                       ? p7ProgramSignatureFingerprint(merged)
+                       : degrade.programSignatureFingerprint);
+            if(!degrade.cacheFingerprint.empty()){
+                // Phase 4: models key + ordered fragment result
+                // hashes cover leaves/results/memberResults/
+                // peers/maps
+                // exactly (they are the merge of those payloads);
+                // serialising them here was a multi-MB walk per
+                // build. Uncacheable fragments fall back below.
+                kw.str("degrade-fp");
+                kw.str(degrade.cacheFingerprint);
+            }else{
             cacheSer(kw,degrade.leaves);
             cacheSer(kw,degrade.results);
             cacheSer(kw,degrade.memberResults);
@@ -22128,6 +22475,7 @@ static int runBuildTApk(int argc,char**argv){
             cacheSer(kw,degrade.nestedTypesByOwner);
             cacheSer(kw,degrade.holderBinary);
             cacheSer(kw,degrade.peers);
+            }
             kw.u32(static_cast<uint32_t>(result.functions.size()));
             for(const auto& fn:result.functions){
                 kw.str(fn.name);kw.str(fn.sourceName);
@@ -22153,7 +22501,7 @@ static int runBuildTApk(int argc,char**argv){
                 }
                 kw.boolean(record.eventBody);
             }
-            deriveKey=tapkCache.keyFor("derive-peers",kw.buf);
+            deriveKey=tapkCache.keyFor("derive-peers",kw.finishHash());
             deriveCacheKey=deriveKey;
             std::string payload;
             if(tapkCache.load("derive-peers",deriveKey,payload)){
@@ -22397,10 +22745,30 @@ static int runBuildTApk(int argc,char**argv){
                     d8CacheKey=d8Key;
                     std::string payload;
                     if(tapkCache.load("d8",d8Key,payload)){
-                        CacheReader reader(payload);
-                        reader.enableIntern();
-                        cacheDeser(reader,converted);
-                        d8Loaded=reader.done();
+                        // Phase 4: chunked classes + stats tail.
+                        size_t at=0;
+                        bool ok=cacheDeserChunkedItems(
+                            payload,at,true,converted.classes,
+                            [](CacheReader& r,
+                               aster::dex::DexClass& cls){
+                                cacheDeser(r,cls);
+                            });
+                        if(ok){
+                            CacheReader reader(payload);
+                            reader.at=at;
+                            reader.enableIntern();
+                            converted.stats.inputArchives=reader.u32();
+                            converted.stats.inputClasses=reader.u32();
+                            converted.stats.inputMethods=reader.u32();
+                            converted.stats.convertedClasses=reader.u32();
+                            converted.stats.convertedMethods=reader.u32();
+                            converted.stats.excludedClasses=reader.u32();
+                            converted.stats.excludedMethods=reader.u32();
+                            cacheDeser(reader,
+                                       converted.excludedClassNames);
+                            ok=reader.done();
+                        }
+                        d8Loaded=ok;
                         if(d8Loaded)
                             std::cerr<<"aster build-t-apk: cache "
                                 "d8 hit\n";
@@ -22424,10 +22792,25 @@ static int runBuildTApk(int argc,char**argv){
                 converted.stats.inputArchives=
                     static_cast<uint32_t>(archives.size());
                 if(!d8Key.empty()){
+                    std::string payload=cacheSerChunkedItems(
+                        converted.classes.data(),
+                        converted.classes.size(),true,
+                        [](CacheWriter& w,
+                           const aster::dex::DexClass& cls){
+                            cacheSer(w,cls);
+                        });
                     CacheWriter writer;
                     writer.enableIntern();
-                    cacheSer(writer,converted);
-                    tapkCache.store("d8",d8Key,writer.buf);
+                    writer.u32(converted.stats.inputArchives);
+                    writer.u32(converted.stats.inputClasses);
+                    writer.u32(converted.stats.inputMethods);
+                    writer.u32(converted.stats.convertedClasses);
+                    writer.u32(converted.stats.convertedMethods);
+                    writer.u32(converted.stats.excludedClasses);
+                    writer.u32(converted.stats.excludedMethods);
+                    cacheSer(writer,converted.excludedClassNames);
+                    payload+=writer.buf;
+                    tapkCache.store("d8",d8Key,payload);
                 }
             }
         }
@@ -22609,6 +22992,7 @@ static int runBuildTApk(int argc,char**argv){
        (!useD8||!d8CacheKey.empty())&&
        (extraJavaFiles.empty()||!extraJavaKey.empty())){
         CacheWriter fw;
+        fw.startHash();
         fw.str(packageName);
         fw.str(soName);
         fw.u32(static_cast<uint32_t>(carrierKind));
@@ -22618,7 +23002,7 @@ static int runBuildTApk(int argc,char**argv){
         fw.str(d8CacheKey);
         fw.boolean(useD8);
         fw.boolean(needRunnable);
-        dexClassesFingerprint=cacheHashHex(fw.buf);
+        dexClassesFingerprint=fw.finishHash();
     }
     // DEX pruning (dex-gc, default on; --no-dex-gc ships the whole
     // class set). The dependency conversion links whole archives
@@ -23215,6 +23599,7 @@ static int runBuildTApk(int argc,char**argv){
                 "td_hal_impl_android_native_submit",
                 "td_hal_impl_android_native_fill_launch"});
     }
+    tapkTimer.mark("pre-bootstrap");
     std::string bootstrap;
     std::string registerSource;
     bootstrap+="extern fn __android_log_print(prio: i32, tag: ptr, fmt: ptr) : i32;\n";
@@ -23781,6 +24166,7 @@ fn p4_show_text(text: ptr) : void {
                                        &proxyNews,textListUsed);
         }
     }
+    tapkTimer.mark("peer-bootstrap");
     // Primitive definitions, renamed to the lowering stub symbols below.
     std::vector<std::pair<std::string,std::string>> renames;
     int primIndex=0;
@@ -24053,6 +24439,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     size_t bootstrapGlBefore=result.globals.size();
     if(tapkCache.enabled){
         CacheWriter kw;
+        kw.startHash();
         kw.str(cacheHashHex(bootstrap));
         cacheSer(kw,renames);
         kw.u32(static_cast<uint32_t>(primitives.size()));
@@ -24072,16 +24459,24 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             kw.str(kv.first);kw.i64(kv.second);
         }
         cacheSer(kw,savedTypeAlias);
-        bootstrapKey=tapkCache.keyFor("bootstrap",kw.buf);
+        bootstrapKey=tapkCache.keyFor("bootstrap",kw.finishHash());
+        tapkTimer.mark("bootstrap-key");
         std::string payload;
         if(tapkCache.load("bootstrap",bootstrapKey,payload)){
-            CacheReader reader(payload);
-            reader.enableIntern();
+            // Phase 4: chunked payload, parallel deserialisation.
             std::vector<Function> fns;
             std::vector<Global> gls;
-            cacheDeser(reader,fns);
-            cacheDeser(reader,gls);
-            if(reader.done()){
+            size_t at=0;
+            bool ok=cacheDeserChunkedItems(
+                payload,at,true,fns,
+                [](CacheReader& r,Function& fn){
+                    cacheDeser(r,fn);
+                })&&cacheDeserChunkedItems(
+                payload,at,true,gls,
+                [](CacheReader& r,Global& g){
+                    cacheDeser(r,g);
+                })&&at==payload.size();
+            if(ok){
                 for(auto& fn:fns)
                     result.functions.push_back(std::move(fn));
                 for(auto& g:gls)
@@ -24169,17 +24564,21 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     }
     for(auto& g:parser.globals)result.globals.push_back(std::move(g));
     if(!bootstrapKey.empty()){
-        CacheWriter writer;
-        writer.enableIntern();
-        writer.u32(static_cast<uint32_t>(
-            result.functions.size()-bootstrapFnBefore));
-        for(size_t i=bootstrapFnBefore;i<result.functions.size();++i)
-            cacheSer(writer,result.functions[i]);
-        writer.u32(static_cast<uint32_t>(
-            result.globals.size()-bootstrapGlBefore));
-        for(size_t i=bootstrapGlBefore;i<result.globals.size();++i)
-            cacheSer(writer,result.globals[i]);
-        tapkCache.store("bootstrap",bootstrapKey,writer.buf);
+        size_t fnCount=result.functions.size()-bootstrapFnBefore;
+        size_t glCount=result.globals.size()-bootstrapGlBefore;
+        std::string payload=cacheSerChunkedItems(
+            fnCount?&result.functions[bootstrapFnBefore]:nullptr,
+            fnCount,true,
+            [](CacheWriter& w,const Function& fn){
+                cacheSer(w,fn);
+            });
+        payload+=cacheSerChunkedItems(
+            glCount?&result.globals[bootstrapGlBefore]:nullptr,
+            glCount,true,
+            [](CacheWriter& w,const Global& g){
+                cacheSer(w,g);
+            });
+        tapkCache.store("bootstrap",bootstrapKey,payload);
     }
     }
     tapkTimer.mark("bootstrap-parse+merge");
@@ -24199,9 +24598,17 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     // static initializer side effects no longer run at load.
     std::map<std::string,std::string> staticInitByOwner;
     if(!noGcSections){
+        // Phase 4: single pass. The original rescanned all
+        // globals per owner (owners x 34k prefix checks with a
+        // fresh prefix string per global) and inserted each
+        // dispatcher into the globals vector (O(n) memmove per
+        // owner). Collect per-owner field indices first, build
+        // the init functions, then rebuild the globals vector
+        // once with dispatchers at the same positions.
         const std::string kField="__aster_cn_static_field_";
         std::map<std::string,size_t> ownerFirst;
         std::vector<std::string> ownerOrder;
+        std::map<std::string,std::vector<size_t>> ownerFields;
         for(size_t gi=0;gi<result.globals.size();++gi){
             const auto& g=result.globals[gi];
             if(g.external||!g.runtimeInit)continue;
@@ -24214,15 +24621,16 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 ownerFirst[owner]=gi;
                 ownerOrder.push_back(owner);
             }
+            ownerFields[owner].push_back(gi);
         }
+        std::map<size_t,Global> dispatchAt;
         for(const std::string& owner:ownerOrder){
             std::string initFn="__aster_cn_init_static_"+owner;
             staticInitByOwner[owner]=initFn;
             Function fn;fn.name=initFn;fn.external=false;
             fn.retType=Ty::Void;
-            for(auto& g:result.globals){
-                if(g.external||!g.runtimeInit)continue;
-                if(g.name.rfind(kField+owner+"_",0)!=0)continue;
+            for(size_t gi:ownerFields[owner]){
+                auto& g=result.globals[gi];
                 if(!g.runtimeInitStatements.empty()){
                     for(auto& statement:g.runtimeInitStatements)
                         fn.body.push_back(std::move(statement));
@@ -24265,17 +24673,27 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             ifs.thenBody.push_back(std::move(call));
             dispatch.runtimeInitStatements.push_back(
                 std::move(ifs));
-            size_t at=ownerFirst[owner];
-            result.globals.insert(result.globals.begin()+
-                                  (long)at,std::move(dispatch));
-            for(auto& kv:ownerFirst)
-                if(kv.second>=at)kv.second++;
+            dispatchAt.emplace(ownerFirst[owner],
+                               std::move(dispatch));
+        }
+        if(!dispatchAt.empty()){
+            std::vector<Global> rebuilt;
+            rebuilt.reserve(result.globals.size()+
+                            dispatchAt.size());
+            for(size_t gi=0;gi<result.globals.size();++gi){
+                auto it=dispatchAt.find(gi);
+                if(it!=dispatchAt.end())
+                    rebuilt.push_back(std::move(it->second));
+                rebuilt.push_back(std::move(result.globals[gi]));
+            }
+            result.globals=std::move(rebuilt);
         }
         if(!ownerOrder.empty())
             std::cerr<<"aster build-t-apk: static-init grouped "
                         "by owner ("<<ownerOrder.size()
                      <<" owner(s), weak-called)\n";
     }
+    tapkTimer.mark("static-init-group");
     if(!debugLog){
         size_t stripped=p7StripLogFunctions(result.functions);
         std::cerr<<"aster build-t-apk: release log strip removed "
@@ -24295,22 +24713,50 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         fnCodegenKey=tapkCache.keyFor("program-codegen","v1");
         std::string payload;
         if(tapkCache.load("program-codegen",fnCodegenKey,payload)){
-            CacheReader reader(payload);
-            cacheDeser(reader,fnCodegenEntries);
-            if(!reader.done())fnCodegenEntries.clear();
+            // Phase 4: chunked payload, parallel deserialisation
+            // into entry pairs, serial merge into the hash map.
+            std::vector<std::pair<std::string,CompiledFunction>>
+                loaded;
+            size_t at=0;
+            if(cacheDeserChunkedItems(
+                   payload,at,false,loaded,
+                   [](CacheReader& r,
+                      std::pair<std::string,CompiledFunction>& e){
+                       e.first=r.str();
+                       cacheDeser(r,e.second);
+                   })&&at==payload.size()){
+                fnCodegenEntries.reserve(loaded.size());
+                for(auto& e:loaded)
+                    fnCodegenEntries.emplace(std::move(e.first),
+                                            std::move(e.second));
+            }
         }
         fnCodegenCache.entries=&fnCodegenEntries;
     }
+    tapkTimer.mark("codegen-entries-load");
     auto funcs=compileProgram(result.functions,result.globals,true,false,false,false,false,
                               tapkCache.enabled?&fnCodegenCache:nullptr);
+    tapkTimer.mark("codegen-compile");
     if(tapkCache.enabled){
         std::cerr<<"aster build-t-apk: cache program-codegen "
                  <<fnCodegenCache.hits<<" hit / "
                  <<fnCodegenCache.misses<<" miss\n";
         if(fnCodegenCache.misses>0){
-            CacheWriter writer;
-            cacheSer(writer,fnCodegenEntries);
-            tapkCache.store("program-codegen",fnCodegenKey,writer.buf);
+            std::vector<const std::pair<const std::string,
+                                        CompiledFunction>*>
+                entryPtrs;
+            entryPtrs.reserve(fnCodegenEntries.size());
+            for(const auto& kv:fnCodegenEntries)
+                entryPtrs.push_back(&kv);
+            std::string payload=cacheSerChunkedItems(
+                entryPtrs.data(),entryPtrs.size(),false,
+                [](CacheWriter& w,
+                   const std::pair<const std::string,
+                                   CompiledFunction>* e){
+                    w.str(e->first);
+                    cacheSer(w,e->second);
+                });
+            tapkCache.store("program-codegen",fnCodegenKey,payload);
         }
     }
     if(funcs.empty())throw Error("build-t-apk produced no functions");
@@ -24320,9 +24766,58 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     std::string sizeReportBody;
     std::string tempSo=output+".aster-tmp.so";
     std::vector<std::string> linkObjs={tempObj};
-    try{
+    // Phase 4: program-object marker cache. writeObject over
+    // 13k functions + 34k globals was the largest hot segment
+    // (~450 ms) yet a hot build's joint-link hits never read
+    // the object file. The marker key covers the compiled
+    // function set (tables fingerprint + ordered codegen keys)
+    // and every global writeObject/layoutObject reads
+    // (serialised whole, post-initializer-mutation state).
+    // On a marker hit the object is not written; the
+    // joint-link key uses the marker key in place of the
+    // object byte hash, and linkCached materialises the
+    // object by recomputing writeObject if a link actually
+    // runs (joint options changed). A corrupt/absent marker
+    // simply rewrites the object: fail-closed.
+    std::map<std::string,std::string> linkObjHashes;
+    std::string programObjKey;
+    bool programObjMaterialised=false;
+    auto materialiseProgramObj=[&](){
+        if(programObjMaterialised)return;
         writeObject(tempObj,funcs,result.globals,true);
-        tapkTimer.mark("program-codegen");
+        programObjMaterialised=true;
+    };
+    try{
+        tapkTimer.mark("codegen-store");
+        if(tapkCache.enabled&&
+           !fnCodegenCache.orderedKeys.empty()){
+            CacheWriter kw;
+            kw.startHash();
+            kw.str("v1|pic");
+            kw.str(fnCodegenCache.tablesFingerprint);
+            kw.u32(static_cast<uint32_t>(
+                fnCodegenCache.orderedKeys.size()));
+            for(const auto& k:fnCodegenCache.orderedKeys)
+                kw.str(k);
+            kw.u32(static_cast<uint32_t>(result.globals.size()));
+            for(const auto& g:result.globals)cacheSer(kw,g);
+            programObjKey=tapkCache.keyFor("program-object",
+                                           kw.finishHash());
+        }
+        if(!programObjKey.empty()&&
+           tapkCache.exists("program-object",programObjKey)){
+            linkObjHashes[tempObj]="obj:"+programObjKey;
+            std::cerr<<"aster build-t-apk: cache program-object "
+                        "hit (object write skipped)\n";
+        }else{
+            materialiseProgramObj();
+            if(!programObjKey.empty()){
+                tapkCache.store("program-object",programObjKey,
+                                programObjKey);
+                linkObjHashes[tempObj]="obj:"+programObjKey;
+            }
+        }
+        tapkTimer.mark("write-object");
         if(useRuntime){
             std::string runtimeKey;
             bool runtimeLoaded=false;
@@ -24400,7 +24895,14 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         // regenerate it with only kept-glue entries and relink.
         // String literals rename apart from both other TUs, the
         // same way the bootstrap rename above does.
+        // Phase 4: joint-link object content hashes memoised
+        // across fixpoint iterations (the program object is
+        // multi-MB and was re-read + re-hashed every iteration).
+        // Program/runtime objects are written once before the
+        // loop; the register object is the only one rewritten,
+        // and compileRegisterTu invalidates its entry.
         auto compileRegisterTu=[&](const std::string& source){
+            linkObjHashes.erase(tempRegisterObj);
             // Phase 2: register TU object cache (same shape as
             // runtime-tu: source hash -> object bytes). The
             // filtered regeneration is a different source, hence
@@ -24649,14 +25151,21 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             std::string linkKey;
             if(tapkCache.enabled){
                 CacheWriter kw;
+                kw.startHash();
                 bool cacheable=true;
                 for(const auto& obj:objs){
-                    std::string bytes;
-                    if(!TApkCache::readWholeFile(obj,bytes)){
+                    auto memo=linkObjHashes.find(obj);
+                    if(memo!=linkObjHashes.end()){
+                        kw.str(memo->second);
+                        continue;
+                    }
+                    std::string hash=TApkCache::hashFile(obj);
+                    if(hash.empty()){
                         cacheable=false;
                         break;
                     }
-                    kw.str(cacheHashHex(bytes));
+                    linkObjHashes[obj]=hash;
+                    kw.str(hash);
                 }
                 if(cacheable){
                     kw.str("lib"+soName+".so");
@@ -24666,7 +25175,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     cacheSer(kw,gcKeep);
                     if(!exportAll)cacheSer(kw,exportNames);
                     cacheSer(kw,weakAll);
-                    linkKey=tapkCache.keyFor("joint-link",kw.buf);
+                    linkKey=tapkCache.keyFor("joint-link",kw.finishHash());
                 }
                 std::string payload;
                 if(!linkKey.empty()&&
@@ -24690,6 +25199,8 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     }
                 }
             }
+            for(const auto& obj:objs)
+                if(obj==tempObj)materialiseProgramObj();
             linkSharedObjects(objs,tempSo,"lib"+soName+".so",
                               needed,4096,!noGcSections,!noStrip,
                               false,gcKeep,&gcReport,
@@ -24773,6 +25284,35 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     global.rawData.size()-1);
         std::map<std::string,std::set<std::string>>
             literalScanCache;
+        // Phase 4: nameRoots/reflectionNames are only ever
+        // tested against dex member names in pruneDexJoint, so
+        // filter both to names that exist. The unfiltered
+        // nameRoots set held every string in the .so, so a
+        // string-literal edit changed the dex-prune cache key
+        // and re-ran the prune over 2436 classes for nothing.
+        std::unordered_set<std::string> dexMemberNames;
+        for(const auto& cls:dexClasses){
+            for(const auto& m:cls.methods)
+                dexMemberNames.insert(m.name);
+            for(const auto& f:cls.fields)
+                dexMemberNames.insert(f.name);
+        }
+        for(auto it=reflectionNamesCache.begin();
+            it!=reflectionNamesCache.end();)
+            if(!dexMemberNames.count(*it))
+                it=reflectionNamesCache.erase(it);
+            else ++it;
+        // .so bytes cached per fixpoint iteration (the named-
+        // string scan and the nameRoots scan both read it).
+        std::vector<uint8_t> soRawCache;
+        bool soRawValid=false;
+        auto readSoRaw=[&]() -> const std::vector<uint8_t>& {
+            if(!soRawValid){
+                soRawCache=p4ReadBytes(tempSo);
+                soRawValid=true;
+            }
+            return soRawCache;
+        };
         struct SlotScan {
             std::set<std::string> dispatched;
             std::set<std::string> escapedOwners;
@@ -24822,6 +25362,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                            return all;
                        }());
             tapkTimer.mark("joint-link");
+            soRawValid=false;
             if(!noGcSections&&gcReport.skipped)
                 throw Error("build-t-apk: gc-sections skipped ("+
                             gcReport.skipReason+
@@ -24894,7 +25435,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 // their roots come from register reachability and
                 // the closure, and the class_of map would
                 // otherwise root every peer it names.
-                std::vector<uint8_t> soRaw=p4ReadBytes(tempSo);
+                const std::vector<uint8_t>& soRaw=readSoRaw();
                 std::set<std::string> namedSet;
                 size_t runStart=0;
                 for(size_t i=0;i<=soRaw.size();i++){
@@ -25021,12 +25562,13 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 // register table strings that merely list them
                 // (the self-rooting half of the amplifier ring).
                 {
-                    std::vector<uint8_t> soRaw=p4ReadBytes(tempSo);
+                    const std::vector<uint8_t>& soRaw=readSoRaw();
                     std::string cur;
                     for(uint8_t c:soRaw){
                         if(c==0){
                             if(cur.size()>=2&&
-                               !peerDexNames.count(cur))
+                               !peerDexNames.count(cur)&&
+                               dexMemberNames.count(cur))
                                 joint.nameRoots.insert(cur);
                             cur.clear();
                         }else if(c>=0x20&&c<0x7f){
@@ -25075,6 +25617,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 bool pruneLoaded=false;
                 if(!dexClassesFingerprint.empty()){
                     CacheWriter kw;
+                    kw.startHash();
                     kw.str(dexClassesFingerprint);
                     cacheSer(kw,joint.roots);
                     cacheSer(kw,joint.rootReasons);
@@ -25099,7 +25642,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     };
                     serTupleSet(joint.methodRoots);
                     serTupleSet(joint.fieldRoots);
-                    pruneKey=tapkCache.keyFor("dex-prune",kw.buf);
+                    pruneKey=tapkCache.keyFor("dex-prune",kw.finishHash());
                     std::string payload;
                     if(tapkCache.load("dex-prune",pruneKey,
                                       payload)){
@@ -25793,6 +26336,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                      <<" bytes, "<<f.classNames.size()
                      <<" class(es)\n";
         }
+        tapkTimer.mark("dex-emit");
 
         // R0 keep-alive / size report (2026-12-14, --size-report):
         // why every retained DEX class and native symbol survived
@@ -26029,11 +26573,72 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                      <<"pruned (no app resource referenced)\n";
     }
     SigningKey key=debugKeyFor(projectKeyDir(""),2048);
-    int rc=buildApk(output,packageName,soName,"arm64-v8a",soBytes,minSdk,targetSdk,
-                    label,versionCode,versionName,{},key,true,false,debuggable,
-                    4096,{},true,false,{},extras);
-    if(rc!=0)return rc;
-    std::vector<uint8_t> apkBytes=p4ReadBytes(output);
+    // Phase 4: package cache. Deflate + RSA signing + the
+    // self-verify round trip were ~300 ms of every hot build
+    // for a byte-identical result. The key covers every
+    // buildApk input at this call site (fixed arguments are
+    // versioned in the material); a hit writes the stored APK
+    // bytes, which were self-verified when first packaged.
+    // The signing key contributes a hash of its fields, never
+    // the fields themselves.
+    std::string packageKey;
+    std::vector<uint8_t> apkBytes;
+    bool packageLoaded=false;
+    if(tapkCache.enabled){
+        CacheWriter kw;
+        kw.startHash();
+        kw.str("v1|arm64-v8a|4096|selfVerify|stripSymtab");
+        kw.str(packageName);kw.str(soName);
+        kw.i64(minSdk);kw.i64(targetSdk);
+        kw.str(label);kw.i64(versionCode);kw.str(versionName);
+        kw.boolean(debuggable);
+        kw.boolean(extras.compress);
+        kw.boolean(extras.omitIcon);
+        kw.boolean(extras.omitArsc);
+        kw.bytes(soBytes);
+        kw.u32(static_cast<uint32_t>(extras.dexFiles.size()));
+        for(const auto& dex:extras.dexFiles)kw.bytes(dex);
+        kw.bytes(extras.manifestOverride);
+        kw.u32(static_cast<uint32_t>(extras.resources.size()));
+        for(const auto& res:extras.resources){
+            kw.str(res.type);kw.str(res.name);kw.str(res.path);
+            kw.bytes(res.bytes);
+            kw.u32(res.expectedId);
+            kw.boolean(res.isStyle);
+            kw.u32(res.styleParentId);
+            kw.u32(static_cast<uint32_t>(res.styleItems.size()));
+            for(const auto& item:res.styleItems){
+                kw.u32(item.first);kw.u32(item.second);
+            }
+        }
+        kw.bytes(key.n);kw.bytes(key.e);kw.bytes(key.d);
+        kw.bytes(key.certDER);kw.bytes(key.spki);
+        kw.bytes(key.serial);kw.bytes(key.issuerDER);
+        packageKey=tapkCache.keyFor("package",kw.finishHash());
+        std::string payload;
+        if(tapkCache.load("package",packageKey,payload)&&
+           !payload.empty()){
+            std::ofstream out(output,std::ios::binary);
+            out.write(payload.data(),
+                      static_cast<std::streamsize>(payload.size()));
+            out.flush();
+            if(out){
+                apkBytes.assign(payload.begin(),payload.end());
+                packageLoaded=true;
+                std::cerr<<"aster build-t-apk: cache package hit\n";
+            }
+        }
+    }
+    if(!packageLoaded){
+        int rc=buildApk(output,packageName,soName,"arm64-v8a",soBytes,minSdk,targetSdk,
+                        label,versionCode,versionName,{},key,true,false,debuggable,
+                        4096,{},true,false,{},extras);
+        if(rc!=0)return rc;
+        apkBytes=p4ReadBytes(output);
+        if(!packageKey.empty()&&!apkBytes.empty())
+            tapkCache.store("package",packageKey,
+                std::string(apkBytes.begin(),apkBytes.end()));
+    }
 
     if(!sizeReportPath.empty()){
         // APK byte reconciliation: local entries + alignment
@@ -26123,7 +26728,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                  <<sizeReportPath<<" (reconciled diff 0, signature "
                  <<signature<<"B)\n";
     }
-    tapkTimer.mark("dex-emit+package+sign");
+    tapkTimer.mark("package+sign");
     std::cout<<"Aster v"<<kVersion<<": built .t APK ("<<carrier
              <<" carrier, "<<dexFiles.size()<<" dex, "<<apkBytes.size()
              <<" bytes, sha256 "<<sha256Hex(apkBytes)<<"): "<<output<<"\n";
