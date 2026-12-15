@@ -26757,12 +26757,13 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     if(tapkCache.enabled){
         CacheWriter kw;
         kw.startHash();
-        kw.str("v1|arm64-v8a|4096|selfVerify|stripSymtab");
+        kw.str("v2|arm64-v8a|4096|selfVerify|stripSymtab");
         kw.str(packageName);kw.str(soName);
         kw.i64(minSdk);kw.i64(targetSdk);
         kw.str(label);kw.i64(versionCode);kw.str(versionName);
         kw.boolean(debuggable);
         kw.boolean(extras.compress);
+        kw.str(extras.signSchemes);
         kw.boolean(extras.omitIcon);
         kw.boolean(extras.omitArsc);
         kw.bytes(soBytes);
