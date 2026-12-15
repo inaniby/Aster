@@ -4531,7 +4531,7 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
     // GC entry roots (gc-sections): a .t carrier .so must export the
     // names the platform resolves by lookup — ANativeActivity_
     // onCreate, JNI_OnLoad when the runtime/HAL is linked
-    // (td_hal_targets present), and the eleven Java_<pkg>_
+    // (td_hal_targets present), and the Java_<pkg>_
     // TieDirectActivity_nativeOn* fallbacks ART binds by name when
     // RegisterNatives does not. Names are derived here from the
     // manifest package with the JNI escaping rules (JNI spec,
@@ -4571,7 +4571,12 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
             "nativeOnKeyEvent", "nativeOnPermissionResult",
             "nativeOnActivityResult", "nativeOnTaskEvent",
             "nativeOnBroadcast", "nativeOnUiResume",
-            "nativeOnFrame"};
+            "nativeOnFrame", "nativeOnResume", "nativeOnPause",
+            "nativeOnStop", "nativeOnRestart",
+            "nativeOnBackPressed",
+            "nativeOnConfigurationChanged",
+            "nativeOnCreateOptionsMenu",
+            "nativeOnOptionsItemSelected"};
         std::vector<std::string> roots = {"ANativeActivity_onCreate"};
         if (definedSet.count("td_hal_targets"))
             roots.push_back("JNI_OnLoad");
@@ -6010,6 +6015,60 @@ Report verifyApk(const std::string& path,
                 detail += "; +" + num(missing.size() - 6) + " more";
         }
         ck.check("dex gc roots", missing.empty(), detail);
+        // Default window-event surface (2026-12-15 audit): the
+        // carrier Activity must override the full default-event
+        // set the 结绳 窗口 class declares (Android Activity
+        // API: lifecycle, back, configuration, menu, dispatch),
+        // or framework callbacks silently never reach the user
+        // window. Derived from the Activity API, not the
+        // emitter table; a trimmed carrier fails by name.
+        if (carrierExpected && defined.count(carrier)) {
+            static const char* const kDefaultEvents[][2] = {
+                {"onCreate", "(Landroid/os/Bundle;)V"},
+                {"onStart", "()V"},
+                {"onRestart", "()V"},
+                {"onResume", "()V"},
+                {"onPause", "()V"},
+                {"onStop", "()V"},
+                {"onDestroy", "()V"},
+                {"onBackPressed", "()V"},
+                {"onConfigurationChanged",
+                 "(Landroid/content/res/Configuration;)V"},
+                {"onCreateOptionsMenu", "(Landroid/view/Menu;)Z"},
+                {"onOptionsItemSelected",
+                 "(Landroid/view/MenuItem;)Z"},
+                {"onActivityResult",
+                 "(IILandroid/content/Intent;)V"},
+                {"onRequestPermissionsResult",
+                 "(I[Ljava/lang/String;[I)V"},
+                {"dispatchKeyEvent", "(Landroid/view/KeyEvent;)Z"},
+                {"dispatchTouchEvent",
+                 "(Landroid/view/MotionEvent;)Z"},
+            };
+            const DefinedClass* carrierClass = nullptr;
+            for (const auto& dc : ck.definedClasses)
+                if (dc.binary == carrier) carrierClass = &dc;
+            std::string absent;
+            size_t present = 0;
+            for (const auto& want : kDefaultEvents) {
+                bool found = false;
+                if (carrierClass)
+                    for (const auto& m : carrierClass->methods)
+                        if (m.name == want[0] &&
+                            m.descriptor == want[1] && m.hasCode)
+                            found = true;
+                if (found) ++present;
+                else absent += (absent.empty() ? "" : ", ") +
+                               std::string(want[0]);
+            }
+            ck.check("carrier default events", absent.empty(),
+                     absent.empty()
+                         ? num(present) +
+                               " default-event override(s) defined "
+                               "with code"
+                         : "missing default-event override(s): " +
+                               absent);
+        }
     }
 
     // Native libraries.

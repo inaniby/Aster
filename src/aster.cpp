@@ -16690,11 +16690,36 @@ static std::vector<P7Peer> p7DerivePeers(
             std::cerr << "aster build-t-apk: note: peer " << tName
                       << " " << what << " not forwarded\n";
         };
+        // Method-level @输出名("onBackPressed") is the DEX/Java
+        // output name （结绳 semantics): 窗口.返回键被按下 must
+        // ship as Activity.onBackPressed or the framework
+        // dispatch never reaches it. It was honoured only as
+        // the lowering sourceName, so the peer leaf shipped
+        // under the Chinese name and joint member-gc pruned it
+        // as an unreferenced generated member -- the default
+        // back event was trimmed away (2026-12-15 audit).
+        auto outputNameFor = [&](const std::string& memberName) {
+            for (const auto& member : decl.members) {
+                if (member.kind != aster::TMemberKind::Method)
+                    continue;
+                if (member.method.name != memberName) continue;
+                std::string out = p7AnnValue(
+                    member.method.annotations, "输出名");
+                if (!out.empty()) return out;
+            }
+            return memberName;
+        };
         // Degraded leaves first: real DEX bodies + glue records.
         for (size_t leafIdx : leavesByOwner[tName]) {
             const P7Leaf& leaf = degrade.leaves[leafIdx];
             aster::dex::DexMethod method =
                 degrade.results[leafIdx].method;
+            std::string outName = outputNameFor(leaf.member);
+            if (outName != method.name) {
+                method.name = outName;
+                method.accessFlags =
+                    (method.accessFlags & ~0x0007u) | 0x0001u;
+            }
             auto key = std::make_pair(method.name, method.descriptor);
             if (!dexMethodKeys.insert(key).second) continue;
             peer.spec.extraMethods.push_back(method);
@@ -17182,7 +17207,11 @@ static std::vector<P7Peer> p7DerivePeers(
                         descriptor += pd;
                     descriptor += ")" + retDesc;
                     if (isProxy && !isStatic) continue;
-                    if (dexMethodKeys.count({name, descriptor})) {
+                    std::string dexName =
+                        member.kind == aster::TMemberKind::Method
+                            ? outputNameFor(name)
+                            : name;
+                    if (dexMethodKeys.count({dexName, descriptor})) {
                         if (!isLeafBody)
                             noteSkip("method " + name +
                                      " (duplicate peer descriptor)");
@@ -17228,9 +17257,9 @@ static std::vector<P7Peer> p7DerivePeers(
                                  " (no lowering symbol)");
                         continue;
                     }
-                    dexMethodKeys.insert({name, descriptor});
+                    dexMethodKeys.insert({dexName, descriptor});
                     P7PeerMethod pm;
-                    pm.dexName = name;
+                    pm.dexName = dexName;
                     pm.descriptor = descriptor;
                     pm.isStatic = isStatic;
                     pm.symbol = symbol;
@@ -23400,6 +23429,27 @@ static int runBuildTApk(int argc,char**argv){
             eventSymbol=handler.symbol;
             break;
         }
+    // Default window events (2026-12-15 audit): every handler
+    // the entry window defines for a 窗口 default event, keyed
+    // by event name. The carrier forwards the framework
+    // callbacks to the generated dispatch hook below; a missing
+    // handler keeps the platform default. Handlers whose
+    // parameters are Java objects （菜单/菜单项/启动信息/文本[]
+    // arrays) have no native conversion yet and are named in a
+    // build note instead of silently dropped.
+    std::map<std::string,std::string> windowHandlers;
+    if(!eventOwner.empty()){
+        for(const auto& handler:result.eventHandlers)
+            if(handler.ownerClass==eventOwner)
+                windowHandlers.emplace(handler.name,handler.symbol);
+        for(const char* unwired:{"菜单被创建","菜单项被选中",
+                                 "获得返回数据","申请权限完毕"})
+            if(windowHandlers.count(unwired))
+                std::cerr<<"aster build-t-apk: note: window event "
+                         <<unwired<<" handler defined but its "
+                           "Java-object parameters have no carrier "
+                           "conversion yet; default behaviour kept\n";
+    }
     if(!eventOwner.empty()){
         for(const auto& fn:result.functions){
             if(!fn.external&&fn.sourceName==eventOwner&&
@@ -23656,6 +23706,61 @@ static int runBuildTApk(int argc,char**argv){
             bootstrap+="extern fn "+newSymbol+"() : ptr;\n";
         if(!eventDeclared)
             bootstrap+="extern fn "+eventSymbol+"(self: ptr) : void;\n";
+    }
+    // Default-event dispatch hook (see windowHandlers above).
+    // Kinds: 1 返回键被按下 2 按下某键（arg=key code, returns
+    // handled) 3 被销毁 4 被启动 5 被恢复 6 被暂停 7 被停止
+    // 8 被重新启动 9 屏幕方向被改变（arg=orientation)
+    // 10 标题栏返回键被单击 11 即将创建. Generated always so
+    // the carrier JNI fallbacks are uniform; with no handler
+    // every kind answers 0 and the platform default runs.
+    {
+        struct Kind{int id;const char* name;const char* sig;};
+        static const Kind kKinds[]={
+            {1,"返回键被按下","(self: ptr) : void"},
+            {2,"按下某键","(self: ptr, code: i32) : bool"},
+            {3,"被销毁","(self: ptr) : void"},
+            {4,"被启动","(self: ptr) : void"},
+            {5,"被恢复","(self: ptr) : void"},
+            {6,"被暂停","(self: ptr) : void"},
+            {7,"被停止","(self: ptr) : void"},
+            {8,"被重新启动","(self: ptr) : void"},
+            {9,"屏幕方向被改变","(self: ptr, dir: i32) : void"},
+            {10,"标题栏返回键被单击","(self: ptr) : void"},
+            {11,"即将创建","(self: ptr) : void"},
+        };
+        std::set<std::string> declared;
+        for(const auto& peer:peers)
+            for(const auto& pm:peer.methods)
+                declared.insert(pm.symbol);
+        if(!eventSymbol.empty())declared.insert(eventSymbol);
+        for(const Kind& k:kKinds){
+            auto it=windowHandlers.find(k.name);
+            if(it==windowHandlers.end())continue;
+            if(declared.insert(it->second).second)
+                bootstrap+="extern fn "+it->second+k.sig+";\n";
+        }
+        bootstrap+="let g_p4_window_self: ptr = 0;\n";
+        bootstrap+="fn p4_window_event_hook(kind: i32, arg: i64, "
+                   "self: ptr) : i32 {\n";
+        bootstrap+="    let z: ptr = 0;\n";
+        bootstrap+="    if (self == z) { self = g_p4_window_self; }\n";
+        bootstrap+="    if (self == z) { return 0; }\n";
+        for(const Kind& k:kKinds){
+            auto it=windowHandlers.find(k.name);
+            if(it==windowHandlers.end())continue;
+            bootstrap+="    if (kind == "+std::to_string(k.id)+") { ";
+            if(k.id==2)
+                bootstrap+="if ("+it->second+
+                           "(self, i32(arg))) { return 1; } "
+                           "return 0; }\n";
+            else if(k.id==9)
+                bootstrap+=it->second+"(self, i32(arg)); "
+                           "return 1; }\n";
+            else
+                bootstrap+=it->second+"(self); return 1; }\n";
+        }
+        bootstrap+="    return 0;\n}\n";
     }
     // Bootstrap JNI table offsets (byte offset = index * 8 in
     // JNINativeInterface, NDK jni.h). tools/check-p4-jni-offsets.py
@@ -24328,6 +24433,12 @@ fn p4_show_text(text: ptr) : void {
     bootstrap+="    g_p4_height = "+std::to_string(layoutHeight)+";\n";
     if(!eventSymbol.empty()&&!newSymbol.empty()){
         bootstrap+="    let self: ptr = "+newSymbol+"();\n";
+        bootstrap+="    g_p4_window_self = self;\n";
+        if(useRuntime)
+            bootstrap+="    td_set_window_event_hook("
+                       "p4_window_event_hook, self);\n";
+        bootstrap+="    let soon: i32 = "
+                   "p4_window_event_hook(11, 0, self);\n";
         bootstrap+="    "+eventSymbol+"(self);\n";
     }else if(haveLayout){
         bootstrap+="    p4_show_text(\""+p4EscapeAstString(layoutText)+"\");\n";
@@ -24439,7 +24550,8 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                   "    if (ok != 0) { p4_on_create(); }\n");
         }
         jniFn("nativeOnStart","env: ptr, clazz: ptr, handle: i64","void",
-              "    p4_log(\"p4 nativeOnStart\");\n");
+              "    p4_log(\"p4 nativeOnStart\");\n"
+              "    let handled: i32 = p4_window_event_hook(4, 0, g_p4_window_self);\n");
         jniFn("nativeOnDestroy","env: ptr, clazz: ptr, activity: ptr","void",
               "    p4_log(\"p4 nativeOnDestroy\");\n    g_p4_shown = 0;\n"
               "    td_activity_destroy(env, clazz, activity);\n");
@@ -24480,13 +24592,17 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
               "    p4_capture_activity(env, activity);\n"
               "    p4_log(\"p4 nativeOnActivityCreate\");\n    p4_on_create();\n");
         jniFn("nativeOnStart","env: ptr, clazz: ptr, handle: i64","void",
-              "    p4_log(\"p4 nativeOnStart\");\n");
+              "    p4_log(\"p4 nativeOnStart\");\n"
+              "    let handled: i32 = p4_window_event_hook(4, 0, g_p4_window_self);\n");
         jniFn("nativeOnDestroy","env: ptr, clazz: ptr, activity: ptr","void",
+              "    let handled: i32 = p4_window_event_hook(3, 0, g_p4_window_self);\n"
               "    p4_log(\"p4 nativeOnDestroy\");\n    g_p4_shown = 0;\n");
+        // No runtime: unhandled, so the carrier falls through
+        // to super (platform default touch/key/back behaviour).
         jniFn("nativeOnTouchEvent","env: ptr, clazz: ptr, handle: i64, event: ptr","bool",
-              "    p4_log(\"p4 touch\");\n    return true;\n");
+              "    return false;\n");
         jniFn("nativeOnKeyEvent","env: ptr, clazz: ptr, handle: i64, event: ptr","bool",
-              "    p4_log(\"p4 key\");\n    return true;\n");
+              "    return false;\n");
         jniFn("nativeOnPermissionResult","env: ptr, clazz: ptr, handle: i64, request: i32, perms: ptr, results: ptr","void",
               "    p4_log(\"p4 permission result\");\n");
         jniFn("nativeOnActivityResult","env: ptr, clazz: ptr, handle: i64, request: i32, result: i32, data: ptr","void",
@@ -24499,6 +24615,93 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
               "    p4_log(\"p4 ui resume (no runtime)\");\n");
         jniFn("nativeOnFrame","env: ptr, clazz: ptr, frame_time: i64","void",
               "    p4_log(\"p4 frame (no runtime)\");\n");
+    }
+    // Default window events (2026-12-15 audit): carrier
+    // lifecycle/back/config/menu callbacks dispatch to the
+    // entry window handler when defined; unhandled keeps the
+    // platform default in the carrier DEX body (super). These
+    // natives are deliberately not in the runtime
+    // RegisterNatives table, so ART binds these fallbacks.
+    {
+        auto life=[&](const char* nativeName,int kind){
+            jniFn(nativeName,"env: ptr, clazz: ptr, handle: i64",
+                  "void",
+                  "    let handled: i32 = p4_window_event_hook("+
+                  std::to_string(kind)+", 0, g_p4_window_self);\n");
+        };
+        life("nativeOnResume",5);
+        life("nativeOnPause",6);
+        life("nativeOnStop",7);
+        life("nativeOnRestart",8);
+        jniFn("nativeOnBackPressed",
+              "env: ptr, clazz: ptr, handle: i64","bool",
+              "    if (p4_window_event_hook(1, 0, "
+              "g_p4_window_self) != 0) { return true; }\n"
+              "    return false;\n");
+        // Configuration.orientation (public int field): JNI
+        // GetObjectClass 248 / GetFieldID 752 / GetIntField 800
+        // (jni.h indices 31/94/100, check-p4-jni-offsets.py).
+        jniFn("nativeOnConfigurationChanged",
+              "env: ptr, clazz: ptr, handle: i64, config: ptr",
+              "void",
+              "    let z: ptr = 0;\n"
+              "    let dir: i32 = 0;\n"
+              "    if (config != z) {\n"
+              "        let get_class: fn(ptr, ptr) : ptr = "
+              "p4_fn(env, 248);\n"
+              "        let cls: ptr = get_class(env, config);\n"
+              "        if (p4_check(env) == 0 && cls != z) {\n"
+              "            let get_field: fn(ptr, ptr, ptr, ptr) : "
+              "ptr = p4_fn(env, 752);\n"
+              "            let fid: ptr = get_field(env, cls, "
+              "\"orientation\", \"I\");\n"
+              "            if (p4_check(env) == 0 && fid != z) {\n"
+              "                let get_int: fn(ptr, ptr, ptr) : "
+              "i32 = p4_fn(env, 800);\n"
+              "                dir = get_int(env, config, fid);\n"
+              "                let bad: i32 = p4_check(env);\n"
+              "            }\n"
+              "        }\n"
+              "    }\n"
+              "    let handled: i32 = p4_window_event_hook(9, "
+              "i64(dir), g_p4_window_self);\n");
+        // 菜单被创建（菜单） has no Java-object conversion yet:
+        // answer unhandled so the carrier returns super's
+        // result, exactly the platform default.
+        jniFn("nativeOnCreateOptionsMenu",
+              "env: ptr, clazz: ptr, handle: i64, menu: ptr",
+              "bool","    return false;\n");
+        // MenuItem.getItemId()I; android.R.id.home = 16908332
+        // dispatches 标题栏返回键被单击, then super decides.
+        jniFn("nativeOnOptionsItemSelected",
+              "env: ptr, clazz: ptr, handle: i64, item: ptr",
+              "bool",
+              "    let z: ptr = 0;\n"
+              "    if (item != z) {\n"
+              "        let get_class: fn(ptr, ptr) : ptr = "
+              "p4_fn(env, 248);\n"
+              "        let cls: ptr = get_class(env, item);\n"
+              "        if (p4_check(env) == 0 && cls != z) {\n"
+              "            let get_method: fn(ptr, ptr, ptr, ptr) "
+              ": ptr = p4_fn(env, 264);\n"
+              "            let mid: ptr = get_method(env, cls, "
+              "\"getItemId\", \"()I\");\n"
+              "            if (p4_check(env) == 0 && mid != z) {\n"
+              "                let args: u8[8] = 0;\n"
+              "                let call_int: fn(ptr, ptr, ptr, ptr) "
+              ": i32 = p4_fn(env, 408);\n"
+              "                let id: i32 = call_int(env, item, "
+              "mid, args);\n"
+              "                if (p4_check(env) == 0 && "
+              "id == 16908332) {\n"
+              "                    let handled: i32 = "
+              "p4_window_event_hook(10, 0, "
+              "g_p4_window_self);\n"
+              "                }\n"
+              "            }\n"
+              "        }\n"
+              "    }\n"
+              "    return false;\n");
     }
 
     // The classic Parser resets the process-global type tables; the
@@ -24536,7 +24739,8 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             "extern fn td_on_permission_result(env: ptr, clazz: ptr, handle: i64, request: i32, perms: ptr, results: ptr) : void;\n"
             "extern fn td_on_activity_result(env: ptr, clazz: ptr, handle: i64, request: i32, result: i32, data: ptr) : void;\n"
             "extern fn td_on_task_event(env: ptr, clazz: ptr, handle: i64, kind: i32, task: i64) : void;\n"
-            "extern fn td_on_broadcast(env: ptr, clazz: ptr, handle: i64, action: ptr, intent: ptr) : void;\n";
+            "extern fn td_on_broadcast(env: ptr, clazz: ptr, handle: i64, action: ptr, intent: ptr) : void;\n"
+            "extern fn td_set_window_event_hook(hook: ptr, self: ptr) : void;\n";
         bootstrap=prelude+bootstrap;
     }
     if(const char* dumpPath=std::getenv("ASTER_P7_DUMP_BOOTSTRAP")){
@@ -25118,7 +25322,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         }
         tapkTimer.mark("register-tu");
         // GC roots beyond the linker's defaults (ANativeActivity_
-        // onCreate/main/JNI_OnLoad + every __aster_init): the eleven
+        // onCreate/main/JNI_OnLoad + every __aster_init): the
         // Java_<pkg>_TieDirectActivity_nativeOn* JNI fallbacks, which
         // ART resolves by name when RegisterNatives does not bind.
         // jniPrefix already carries the JNI escaping (_ -> _1 etc).
@@ -25127,7 +25331,11 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             "nativeOnTouchEvent","nativeOnKeyEvent",
             "nativeOnPermissionResult","nativeOnActivityResult",
             "nativeOnTaskEvent","nativeOnBroadcast","nativeOnUiResume",
-            "nativeOnFrame"};
+            "nativeOnFrame","nativeOnResume","nativeOnPause","nativeOnStop",
+            "nativeOnRestart","nativeOnBackPressed",
+            "nativeOnConfigurationChanged",
+            "nativeOnCreateOptionsMenu",
+            "nativeOnOptionsItemSelected"};
         std::vector<std::string> gcKeepBase;
         for(const char* m:kJniMethods)gcKeepBase.push_back(jniPrefix+m);
         // Driver-filled symbolic style-id globals: packaging assigns
