@@ -47,7 +47,7 @@ Scaffold a project instead of a single file:
 | `link-obj / link-pie / link-so` | Link `ET_REL` objects into an executable, a static PIE, or a `.so` |
 | `build-apk INPUT -o APP.apk` | Installable Android APK from a `.so` or directly from `.ast` |
 | `keygen` | Generate the project's RSA debug key + self-signed certificate |
-| `verify-apk APP.apk` | Check an APK's own v1 + v2 + v3 signatures |
+| `verify-apk APP.apk` | Check an APK's own v1/v2/v3 signatures |
 | `new / add / build / run / test` | Scaffold, register sources, build, run, and test a project |
 | `doctor` | Check the host and the current project |
 | `build-cn-obj` | Compile bilingual (Chinese/English) source to an object |
@@ -59,7 +59,11 @@ Scaffold a project instead of a single file:
 compiler: `--sign-mode debug` (default) uses the project's own key in
 `.aster/` (generated on first use), `--sign-mode release` requires your
 `--keystore` + `--cert` and fails without them. Every APK is verified in
-memory before it is written, and is v1 + v2 + v3 triple-signed by default.
+memory before it is written. Signing schemes follow minSdk by default
+(v1 only below API 24, v2 from API 24, v3 from API 28; each scheme
+carries its own certificate + signature copy, so dead schemes are
+dead bytes) and `--sign-schemes 1,2,3` overrides — a subset missing
+a scheme some device in the minSdk range requires is refused.
 Run `./aster` with no arguments for the full usage text, including the
 Chinese command aliases.
 
@@ -89,7 +93,7 @@ devices).
   and a lock file (`packages/.aster-pkg-sources`).
 - **Android, first class.** `build-apk` emits a NativeActivity APK with a
   generated `resources.arsc`, a self-encoded launcher icon and
-  triple-signed v1+v2+v3 signatures — no Java/Kotlin, NDK, aapt, d8 or
+  v1/v2/v3 signatures selected by minSdk — no Java/Kotlin, NDK, aapt, d8 or
   Gradle. See [docs/TERMUX.md](docs/TERMUX.md) for building and verifying
   on a phone.
 - **Self-hosting.** The bootstrap compiler in `bootstrap/` is written in

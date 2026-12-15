@@ -68,7 +68,8 @@ needles = [
     ('eocdForDigest = makeEocd((uint32_t)sbStart)', 'EOCD digested with CD offset = Signing Block start'),
     ('makeEocd((uint32_t)(sbStart + sb.size()))', 'EOCD written with the real CD offset'),
     # anti-stripping: v1 has to declare that v2 and v3 signatures exist
-    ('X-Android-APK-Signed: 2,3', 'anti-stripping attribute covers v2+v3'),
+    ('X-Android-APK-Signed: ', 'anti-stripping attribute declaration'),
+    ('resolveSignSchemes', 'signing schemes selected by minSdk'),
     # the v2 public key is lifted out of the certificate, never duplicated
     ('certSubjectPublicKeyInfo', 'public key taken from the certificate'),
     # --- v0.23.4: the key is a parameter, not a constant baked into the binary
@@ -236,13 +237,13 @@ PY
 # never actually consulted.
 # ---------------------------------------------------------------------------
 echo "[4/7] v2 mutation: flip a byte no v1 digest covers"
-# The alignment padding inside AndroidManifest.xml's local-header extra field
-# lies inside the region v2 protects (everything before the Signing Block) but
-# outside every entry payload, so every CRC-32 and every MANIFEST/SF digest
-# still passes. Only the v2 chunked content digest can see this edit. The pad
-# used to sit in a raw gap ahead of the local header; it moved into the extra
-# field when that layout turned out to break the system installer (which scans
-# local headers sequentially from offset 0), so the test flips a byte there now.
+# The DOS time field inside AndroidManifest.xml's local header lies
+# inside the region v2 protects (everything before the Signing Block)
+# but outside every entry payload, so every CRC-32 and every
+# MANIFEST/SF digest still passes. Only the v2 chunked content
+# digest can see this edit. (This used to flip alignment padding in
+# the manifest extra field; default compression deflates the
+# manifest, so there is no alignment padding any more.)
 python3 - <<'PY'
 import os
 import struct
@@ -258,22 +259,21 @@ while p != -1 and p < sb_start:
     fname = raw[p + 30:p + 30 + nl].decode('utf-8', 'replace')
     end = p + 30 + nl + el + struct.unpack_from('<I', raw, p + 18)[0]
     if fname == "AndroidManifest.xml":
-        assert el > 0, 'expected alignment padding in the manifest extra field'
-        off = p + 30 + nl
+        off = p + 10  # DOS modification time, low byte
         break
     p = raw.find(b"PK\x03\x04", end)
 assert off is not None, 'could not locate AndroidManifest.xml'
 m = bytearray(raw)
 m[off] ^= 0xFF
 open(os.environ["TMPD"]+"/aster-v2-padding.apk", 'wb').write(bytes(m))
-print('   flipped alignment-padding byte at offset %d' % off)
+print('   flipped local-header time byte at offset %d' % off)
 PY
 if python3 tests/validate_apk.py $TMPD/aster-v2-padding.apk > $TMPD/aster-v2-padding.log 2>&1; then
-    echo "FAIL: padding-byte tampering was accepted (v2 digest is not being checked)"; exit 1
+    echo "FAIL: header-byte tampering was accepted (v2 digest is not being checked)"; exit 1
 fi
 grep -q "v2 CHUNKED_SHA256 content digest mismatch" $TMPD/aster-v2-padding.log || {
-    echo "FAIL: padding-byte tampering was rejected, but not by the v2 digest:"; cat $TMPD/aster-v2-padding.log; exit 1; }
-echo "PASS: padding-byte tampering rejected by the v2 content digest (v1 cannot see it)"
+    echo "FAIL: header-byte tampering was rejected, but not by the v2 digest:"; cat $TMPD/aster-v2-padding.log; exit 1; }
+echo "PASS: header-byte tampering rejected by the v2 content digest (v1 cannot see it)"
 
 echo "[4/7] v2 mutation: strip the Signing Block (downgrade to v1)"
 python3 - <<'PY'
@@ -333,14 +333,14 @@ echo "PASS: corrupted v2 signature rejected by the RSASSA-PKCS1-v1_5 verify"
 # ---------------------------------------------------------------------------
 echo "[5/7] compiler mutation: build aster without X-Android-APK-Signed"
 _rc=0; aster_mutant_replace_triples $TMPD/aster-apk-mut-bin $TMPD/aster-apk-mut \
-    '    sf += "X-Android-APK-Signed: 2,3\r\n";' '' 1 >/dev/null 2>&1 || _rc=$?
+    '        sf += "X-Android-APK-Signed: " +' '        sf += "X-Android-APK-Signed-Dropped: " +' 1 >/dev/null 2>&1 || _rc=$?
 [ "$_rc" = 0 ] || { echo "FAIL: anti-stripping attribute mutant does not build (anchor moved?)"; exit 1; }
 $TMPD/aster-apk-mut-bin build-so examples/so_math.ast -o $TMPD/aster-apk-mut.so > /dev/null
 rm -f $TMPD/aster-apk-mut.apk
 # Since v0.23.4 build-apk verifies the APK in memory before writing it, so the
 # mutated compiler has to reject its own output without producing a file at all.
 if $TMPD/aster-apk-mut-bin build-apk $TMPD/aster-apk-mut.so -o $TMPD/aster-apk-mut.apk \
-    --package "$PKG" --libname "$LIB" --abi "$ABI" \
+    --package "$PKG" --libname "$LIB" --abi "$ABI" --sign-schemes 1,2,3 \
     --label "Aster APK Test" --min-sdk 24 --target-sdk 34 \
     --version-code 1 --version-name "1.0" --keystore-dir "$KEY_DIR" > /dev/null 2>$TMPD/aster-apk-mut.err; then
     echo "FAIL: the mutated compiler accepted its own APK (self-verification has no teeth)"; exit 1
@@ -353,7 +353,7 @@ fi
 echo "PASS: build-apk refuses to write an APK that fails its own signature check"
 # ...and the independent validator agrees, once the self-check is bypassed.
 $TMPD/aster-apk-mut-bin build-apk $TMPD/aster-apk-mut.so -o $TMPD/aster-apk-mut.apk \
-    --package "$PKG" --libname "$LIB" --abi "$ABI" \
+    --package "$PKG" --libname "$LIB" --abi "$ABI" --sign-schemes 1,2,3 \
     --label "Aster APK Test" --min-sdk 24 --target-sdk 34 \
     --version-code 1 --version-name "1.0" --keystore-dir "$KEY_DIR" --no-verify > /dev/null
 if python3 tests/validate_apk.py $TMPD/aster-apk-mut.apk > $TMPD/aster-apk-mut.log 2>&1; then

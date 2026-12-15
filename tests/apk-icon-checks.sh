@@ -90,7 +90,7 @@ assert got == want, 'icon in APK differs from the configured PNG'
 print('PASS: icon in APK is byte-identical to the configured PNG')
 PY
 "$ASTER_BIN" verify-apk "$TMPD/icon.apk" > "$TMPD/icon-verify.log" 2>&1
-grep -q "OK (v1 + v2 + v3 signatures verified)" "$TMPD/icon-verify.log" || {
+grep -q "OK (signatures verified)" "$TMPD/icon-verify.log" || {
     echo 'FAIL: custom-icon APK did not verify:'; cat "$TMPD/icon-verify.log"; exit 1; }
 echo "PASS: build-apk --icon packages the configured PNG, verify-apk passes"
 
@@ -112,7 +112,7 @@ assert got == want, 'icon in APK differs from the configured PNG'
 print('PASS: project build packaged the configured PNG byte-identical')
 PY
 ASTER_KEY_DIR="$KEY_DIR" "$ASTER_BIN" verify-apk "build/IconApp.apk" > "$TMPD/proj-verify.log" 2>&1
-grep -q "OK (v1 + v2 + v3 signatures verified)" "$TMPD/proj-verify.log" || {
+grep -q "OK (signatures verified)" "$TMPD/proj-verify.log" || {
     echo 'FAIL: project-built custom-icon APK did not verify:'; cat "$TMPD/proj-verify.log"; exit 1; }
 echo "PASS: aster build with icon in aster.proj packages the configured PNG, verify-apk passes"
 cd "$ROOT"
@@ -134,7 +134,7 @@ assert got[:8] == b'\x89PNG\r\n\x1a\n', 'built-in icon is not a PNG'
 print('PASS: built-in icon present (%d bytes), not the test PNG' % len(got))
 PY
 ASTER_KEY_DIR="$KEY_DIR" "$ASTER_BIN" verify-apk "build/PlainApp.apk" > "$TMPD/plain-verify.log" 2>&1
-grep -q "OK (v1 + v2 + v3 signatures verified)" "$TMPD/plain-verify.log" || {
+grep -q "OK (signatures verified)" "$TMPD/plain-verify.log" || {
     echo 'FAIL: default-icon APK did not verify:'; cat "$TMPD/plain-verify.log"; exit 1; }
 echo "PASS: no icon configured keeps the built-in icon, verify-apk passes"
 cd "$ROOT"
@@ -213,7 +213,7 @@ echo "PASS: truncated icon fails with a clear error, no APK written"
 cd "$ROOT"
 
 echo "[6/6] the packaged icon is the one buildApk was given"
-grep -qF 'std::vector<uint8_t> icon = iconBytes.empty() ? PNG::build(192, 192) : iconBytes;' src/packaging/packaging.cpp || {
+grep -qF ': iconBytes.empty() ? PNG::build(192, 192) : iconBytes;' src/packaging/packaging.cpp || {
     echo 'FAIL: buildApk does not use the supplied icon bytes'; exit 1; }
 echo "PASS: buildApk uses the supplied icon bytes, built-in otherwise"
 

@@ -105,13 +105,13 @@ const char* kUsage="Aster bootstrap compiler v" ASTER_VERSION_STRING "\n"
     "            [--icon PNG] (a PNG file to use as the launcher icon instead of the built-in one)\n"
     "            [--emit-so PATH] (keep the .so compiled from .ast input)\n"
     "            [--sign-mode debug|release] [--keystore KEY] [--cert CRT]\n"
-    "            [--keystore-dir DIR] [--key-bits N] [--no-verify] [--debuggable]\n"
+    "            [--keystore-dir DIR] [--key-bits N] [--no-verify] [--debuggable] [--sign-schemes 1,2,3]\n"
     "            [--strip|--no-strip] [--verbose] (strip is the default: the packaged\n"
     "            .so ships without its source-level .symtab/.strtab)\n"
     "            [--capability NAME] (repeatable: notify | wifi-scan | tts | webview —\n"
     "            declares the manifest <uses-permission>/<queries> entries the feature needs)\n"
     "  keygen     generate the project's RSA debug key + self-signed certificate\n"
-    "  verify-apk check an APK's own v1 + v2 + v3 signatures (structure, digests, certificate)\n"
+    "  verify-apk check an APK's own v1/v2/v3 signatures (structure, digests, certificate)\n"
     "  build-apk signs with one of two keys, never with a key baked into aster:\n"
     "    --sign-mode debug   (default) the project's own key in <keystore-dir>/.aster/\n"
     "                        debug.key.pem + debug.crt.pem, generated on first use\n"
@@ -133,8 +133,11 @@ const char* kUsage="Aster bootstrap compiler v" ASTER_VERSION_STRING "\n"
 "    itself, so the manifest cannot name one the table does not hold.\n"
 "  Keys are read as PEM or DER: PKCS#8 or PKCS#1 private keys (unencrypted) and X.509\n"
     "  certificates, so anything openssl/keytool wrote can be used directly.\n"
-    "  build-apk re-verifies the APK in memory before writing it (--no-verify skips that);\n"
-    "  by default every APK is v1 + v2 + v3 triple-signed. android:debuggable is false in the\n"
+    "  build-apk re-verifies the APK in memory before writing it (--no-verify skips that).\n"
+    "  Signing schemes follow minSdk by default: v1 only below API 24, v2 from API 24,\n"
+    "  v3 from API 28 (each scheme carries its own certificate + signature copy);\n"
+    "  --sign-schemes 1,2,3 overrides, and a subset missing a scheme some device in\n"
+    "  the minSdk range requires is refused. android:debuggable is false in the\n"
     "  manifest unless --debuggable is given, so a release build is never debuggable."
     "  --soname NAME   DT_SONAME for the shared object (default: the output file name);\n"
     "                 for build-apk with .ast input, the library's DT_SONAME\n"
@@ -187,7 +190,7 @@ const char* kUsage="Aster bootstrap compiler v" ASTER_VERSION_STRING "\n"
 "                 Declarations only: a body and an initializer stay in the file\n"
 "                 that owns them, so the declaration cannot drift from it.\n"
     "  --needed LIB    add DT_NEEDED LIB (repeatable) so the loader loads that .so first\n"
-    "  build-apk emits a self-contained, v1 + v2 + v3 triple-signed NativeActivity APK with NO external\n"
+    "  build-apk emits a self-contained, signed NativeActivity APK with NO external\n"
     "  toolchain (aapt/d8/jarsigner/keytool/apksigner are not invoked); --libname defaults to the\n"
     "  output file base name; the v2 signature lives in an APK Signing Block (P2.1)\n"
     "  build-apk accepts .ast directly (compiled with the build-so pipeline first) — the\n"
@@ -2609,7 +2612,8 @@ static std::vector<uint8_t> contentDigest(const std::vector<Seg>& segs) {
 // certificate is the shared one at file scope, so the v2 public key can never
 // drift from the certificate.
 static std::vector<uint8_t> signingBlock(const std::vector<uint8_t>& contentDigest,
-                                         const SigningKey& key, uint32_t minSdk) {
+                                         const SigningKey& key, uint32_t minSdk,
+                                         bool includeV2, bool includeV3) {
     const std::vector<uint8_t> digests = lppairs({{kAlgRsaPkcs1Sha256, contentDigest}});
     const std::vector<uint8_t> certificates = lpseq({key.certDER});
     // v3 is now emitted alongside v2, so this is not "no v3" any more. The
@@ -2626,13 +2630,17 @@ static std::vector<uint8_t> signingBlock(const std::vector<uint8_t>& contentDige
     const std::vector<uint8_t> v2 = lp(lpseq({signer}));
 
     std::vector<uint8_t> pair;
-    putU64(pair, (uint64_t)(4 + v2.size()));
-    put32(pair, kBlockId);
-    pair.insert(pair.end(), v2.begin(), v2.end());
+    if (includeV2) {
+        putU64(pair, (uint64_t)(4 + v2.size()));
+        put32(pair, kBlockId);
+        pair.insert(pair.end(), v2.begin(), v2.end());
+    }
     // v3 follows v2 in the same block (apksigner's order), carrying the same
     // content digest and certificate.
-    const std::vector<uint8_t> v3pair = APKv3::signingPair(contentDigest, key, minSdk);
-    pair.insert(pair.end(), v3pair.begin(), v3pair.end());
+    if (includeV3) {
+        const std::vector<uint8_t> v3pair = APKv3::signingPair(contentDigest, key, minSdk);
+        pair.insert(pair.end(), v3pair.begin(), v3pair.end());
+    }
 
     std::vector<uint8_t> out;
     const uint64_t blockSize = (uint64_t)(pair.size() + 24);  // 8 size + pairs + 8 size + 16 magic
@@ -3129,14 +3137,28 @@ bool verify(const std::vector<uint8_t>& b, std::ostream& log) {
     const ZipEntry *mfE = findEntry(z, "META-INF/MANIFEST.MF"),
                    *sfE = findEntry(z, "META-INF/CERT.SF"),
                    *rsaE = findEntry(z, "META-INF/CERT.RSA");
-    if (!mfE || !sfE || !rsaE) { r.fail("META-INF/MANIFEST.MF, CERT.SF or CERT.RSA is missing"); return false; }
+    // Schemes present are verified; schemes absent are judged
+    // against the manifest minSdk by the independent verifier
+    // (verify-t-apk), which parses the AXML this section does not.
+    // A partial v1 (some META-INF files, not all) is malformed in
+    // every scheme combination.
+    const bool v1Present = mfE && sfE && rsaE;
+    std::vector<JarSection> sfSecs;
+    std::vector<uint8_t> v1Cert;
+    if (!v1Present && (mfE || sfE || rsaE)) {
+        r.fail("partial v1 signature: META-INF/MANIFEST.MF, CERT.SF and CERT.RSA must appear together");
+        return false;
+    }
+    if (!v1Present) r.pass("v1 absent (no META-INF signature files)");
+    if (v1Present) {
     const std::vector<uint8_t> mf = entryData(b, *mfE), sf = entryData(b, *sfE), p7 = entryData(b, *rsaE);
     if (mf.size() != mfE->rawSize || sf.size() != sfE->rawSize || p7.size() != rsaE->rawSize) {
         r.fail("a META-INF signature file does not inflate to its recorded size");
         return false;
     }
     const std::string mfText(mf.begin(), mf.end()), sfText(sf.begin(), sf.end());
-    const std::vector<JarSection> mfSecs = parseJarFile(mfText), sfSecs = parseJarFile(sfText);
+    const std::vector<JarSection> mfSecs = parseJarFile(mfText);
+    sfSecs = parseJarFile(sfText);
     // A signature file with tens of thousands of tiny sections used to make the
     // SF x MANIFEST scan quadratic. Real APKs are far below this, and the scan
     // below now goes through a map anyway.
@@ -3206,14 +3228,18 @@ bool verify(const std::vector<uint8_t>& b, std::ostream& log) {
     }
     if (sfChecked) r.pass("CERT.SF: " + std::to_string(sfChecked) + " per-entry digests match MANIFEST.MF");
 
-    std::vector<uint8_t> v1Cert;
     if (pkcs7Verify(sf, p7, v1Cert, err)) r.pass("CERT.RSA PKCS#7 signature over CERT.SF verified (RSASSA-PKCS1-v1_5 / SHA-256)");
     else r.fail(err);
+    } // v1Present
 
     *r.log << "[3] v2 (APK Signing Block) signature\n";
     size_t sbStart = 0, sbEnd = 0;
-    bool v2Present = findSigningBlock(b, z, sbStart, sbEnd, err);
-    if (!v2Present) { r.fail(err); return false; }
+    bool blockPresent = findSigningBlock(b, z, sbStart, sbEnd, err);
+    if (!blockPresent) {
+        if (!v1Present) { r.fail("no signature at all: " + err + ", and no v1 signature"); return false; }
+        r.pass("no APK Signing Block (v1-only package)");
+        return r.ok;
+    }
     r.pass("Signing Block at [" + std::to_string(sbStart) + ", " + std::to_string(sbEnd) + "): " +
            std::to_string(sbEnd - sbStart) + " bytes, size fields agree, central directory follows immediately");
     std::vector<std::pair<uint32_t, std::vector<uint8_t>>> pairs;
@@ -3244,8 +3270,31 @@ bool verify(const std::vector<uint8_t>& b, std::ostream& log) {
     r.pass("ID-value pairs: " + ids);
     const std::vector<uint8_t>* v2Blob = nullptr;
     for (const auto& pr : pairs) if (pr.first == APKv2::kBlockId) v2Blob = &pr.second;
-    if (!v2Blob) { r.fail("no v2 block (0x7109871a) in the Signing Block"); return false; }
-
+    const std::vector<uint8_t>* v3BlobPre = nullptr;
+    for (const auto& pr : pairs) if (pr.first == APKv3::kBlockId) v3BlobPre = &pr.second;
+    if (!v2Blob && !v3BlobPre) {
+        r.fail("the Signing Block carries neither a v2 (0x7109871a) nor a v3 (0xf05368c0) pair");
+        return false;
+    }
+    if (!v2Blob) r.pass("v2 absent (no 0x7109871a pair)");
+    // The content digest both schemes sign, recomputed once.
+    std::vector<uint8_t> eocdForDigest(b.begin() + (long)z.eocdOff, b.end());
+    for (int k = 0; k < 4; ++k) eocdForDigest[16 + k] = (uint8_t)((uint32_t)sbStart >> (k * 8));
+    const std::vector<uint8_t> want = APKv2::contentDigest({
+        {b.data(), sbStart},
+        {b.data() + z.cdStart, z.cdSize},
+        {eocdForDigest.data(), eocdForDigest.size()}});
+    std::vector<uint8_t> v2Cert, v3Cert;
+    auto unwrap = [](const std::vector<std::pair<uint32_t, std::vector<uint8_t>>>& in,
+                     std::vector<std::pair<uint32_t, std::vector<uint8_t>>>& out) {
+        for (const auto& pr : in) {
+            std::vector<uint8_t> v; size_t nx = 0;
+            if (!lpRead(pr.second, 0, pr.second.size(), v, nx) || nx != pr.second.size()) return false;
+            out.push_back({pr.first, v});
+        }
+        return true;
+    };
+    if (v2Blob) {
     std::vector<uint8_t> signersBlob, signer, signedData, signatures, publicKey, digests, certificates;
     size_t q = 0, signerFieldsEnd = 0, v2Used = 0;
     if (!lpRead(*v2Blob, 0, v2Blob->size(), signersBlob, v2Used) ||
@@ -3298,22 +3347,12 @@ bool verify(const std::vector<uint8_t>& b, std::ostream& log) {
         }
     }
     std::vector<std::pair<uint32_t, std::vector<uint8_t>>> digestPairs, sigPairs, digestRaw, sigRaw;
-    std::vector<uint8_t> v2Cert;
     if (!readPairs32(digests, digestRaw) || !readPairs32(signatures, sigRaw) ||
         digestRaw.empty() || sigRaw.empty()) {
         r.fail("the v2 digests or signatures do not parse"); return false;
     }
     // Each pair's value is itself length-prefixed, so unwrap one layer before
     // comparing it with a digest or feeding it to the RSA verifier.
-    auto unwrap = [](const std::vector<std::pair<uint32_t, std::vector<uint8_t>>>& in,
-                     std::vector<std::pair<uint32_t, std::vector<uint8_t>>>& out) {
-        for (const auto& pr : in) {
-            std::vector<uint8_t> v; size_t nx = 0;
-            if (!lpRead(pr.second, 0, pr.second.size(), v, nx) || nx != pr.second.size()) return false;
-            out.push_back({pr.first, v});
-        }
-        return true;
-    };
     if (!unwrap(digestRaw, digestPairs) || !unwrap(sigRaw, sigPairs)) {
         r.fail("the v2 digests or signatures are not length-prefixed properly"); return false;
     }
@@ -3339,15 +3378,6 @@ bool verify(const std::vector<uint8_t>& b, std::ostream& log) {
         r.pass("the v2 public key is the certificate's SubjectPublicKeyInfo");
     else r.fail("the v2 public key does not match the certificate it carries");
 
-    // Recompute the content digest exactly as apksig does: entries, central
-    // directory, and an EOCD whose central-directory offset points at the
-    // Signing Block instead of at the real central directory.
-    std::vector<uint8_t> eocdForDigest(b.begin() + (long)z.eocdOff, b.end());
-    for (int k = 0; k < 4; ++k) eocdForDigest[16 + k] = (uint8_t)((uint32_t)sbStart >> (k * 8));
-    const std::vector<uint8_t> want = APKv2::contentDigest({
-        {b.data(), sbStart},
-        {b.data() + z.cdStart, z.cdSize},
-        {eocdForDigest.data(), eocdForDigest.size()}});
     bool digestOk = false;
     for (const auto& pr : digestPairs) if (pr.first == APKv2::kAlgRsaPkcs1Sha256) digestOk = (pr.second == want);
     if (digestOk) r.pass("the v2 content digest recomputed over entries + central directory + EOCD matches");
@@ -3361,15 +3391,16 @@ bool verify(const std::vector<uint8_t>& b, std::ostream& log) {
         if (pr.first == APKv2::kAlgRsaPkcs1Sha256) sigOk = rsaVerify(sdHash.fin(), pr.second, n, e);
     if (sigOk) r.pass("the v2 signature over signed-data verified (RSASSA-PKCS1-v1_5 / SHA-256)");
     else r.fail("the v2 signature over signed-data did not verify");
+    } // v2Blob
 
     // [3b] v3 (v0.23.82-dev). Same shape as v2, except the signer and the
     // signed-data each carry minSDK/maxSDK as raw little-endian uint32s
     // (not length-prefixed), and the signed-data has no trailing empty
     // field. The content digest is the v2 one, recomputed above as `want`.
     *r.log << "[3b] v3 (APK Signing Block) signature\n";
-    const std::vector<uint8_t>* v3Blob = nullptr;
-    for (const auto& pr : pairs) if (pr.first == APKv3::kBlockId) v3Blob = &pr.second;
-    if (!v3Blob) { r.fail("no v3 block (0xf05368c0) in the Signing Block"); return false; }
+    const std::vector<uint8_t>* v3Blob = v3BlobPre;
+    if (!v3Blob) r.pass("v3 absent (no 0xf05368c0 pair)");
+    if (v3Blob) {
     std::vector<uint8_t> v3SignersBlob, v3Signer, v3SignedData, v3Signatures, v3PublicKey,
                          v3Digests, v3Certificates, v3Attributes;
     size_t v3Used = 0, v3SignerEnd = 0;
@@ -3454,7 +3485,7 @@ bool verify(const std::vector<uint8_t>& b, std::ostream& log) {
         }
     }
     if (v3Certs.empty()) { r.fail("the v3 signer carries no certificate"); return false; }
-    std::vector<uint8_t> v3Cert = v3Certs.front();
+    v3Cert = v3Certs.front();
     r.pass("v3 block parses: signed-data " + std::to_string(v3SignedData.size()) + " B, minSDK " +
            std::to_string(v3MinSdk) + ", maxSDK " + std::to_string(v3MaxSdk) + ", public key " +
            std::to_string(v3PublicKey.size()) + " B, " + std::to_string(v3Certs.size()) + " certificate(s)");
@@ -3476,10 +3507,34 @@ bool verify(const std::vector<uint8_t>& b, std::ostream& log) {
         if (pr.first == APKv2::kAlgRsaPkcs1Sha256) v3SigOk = rsaVerify(v3sdHash.fin(), pr.second, v3n, v3e);
     if (v3SigOk) r.pass("the v3 signature over signed-data verified (RSASSA-PKCS1-v1_5 / SHA-256)");
     else r.fail("the v3 signature over signed-data did not verify");
+    } // v3Blob
 
     *r.log << "[4] cross-scheme checks\n";
-    if (v1Cert == v2Cert && v2Cert == v3Cert) r.pass("v1, v2 and v3 were made with the same certificate");
-    else r.fail("v1, v2 and v3 carry different certificates");
+    {
+        const std::vector<uint8_t>* certs[3] = {
+            v1Present ? &v1Cert : nullptr, v2Blob ? &v2Cert : nullptr,
+            v3Blob ? &v3Cert : nullptr};
+        const char* names[3] = {"v1", "v2", "v3"};
+        std::string present;
+        bool same = true;
+        const std::vector<uint8_t>* first = nullptr;
+        for (int i = 0; i < 3; ++i) {
+            if (!certs[i]) continue;
+            present += (present.empty() ? "" : ", ") + std::string(names[i]);
+            if (!first) first = certs[i];
+            else if (*certs[i] != *first) same = false;
+        }
+        if (same) r.pass("present schemes (" + present + ") were made with the same certificate");
+        else r.fail("present schemes (" + present + ") carry different certificates");
+    }
+    if (!v1Present) {
+        // No v1 fallback exists to downgrade to: deleting the
+        // Signing Block leaves an unsigned APK, which the
+        // installer refuses, so no X-Android-APK-Signed
+        // declaration is needed (or possible).
+        r.pass("no v1 fallback: stripping the Signing Block leaves an unsigned APK");
+        return r.ok;
+    }
     std::string declared;
     for (const JarSection& s : sfSecs)
         if (s.name.empty()) { auto it = s.attrs.find("X-Android-APK-Signed"); if (it != s.attrs.end()) declared = it->second; }
@@ -3496,9 +3551,13 @@ bool verify(const std::vector<uint8_t>& b, std::ostream& log) {
             if (t == "3") has3 = true;
             d = e + 1;
         }
-        if (has2 && has3)
-            r.pass("CERT.SF declares X-Android-APK-Signed: " + declared + " -- deleting the v2 or v3 block is detectable");
-        else r.fail("CERT.SF does not declare X-Android-APK-Signed: 2,3, so a signing block could be stripped unnoticed");
+        if (has2 == (v2Blob != nullptr) && has3 == (v3Blob != nullptr))
+            r.pass("CERT.SF X-Android-APK-Signed declaration (" +
+                   (declared.empty() ? std::string("absent") : declared) +
+                   ") matches the Signing Block pairs present");
+        else r.fail("CERT.SF X-Android-APK-Signed declaration (" +
+                    (declared.empty() ? std::string("absent") : declared) +
+                    ") does not match the Signing Block pairs present, so a scheme could be stripped unnoticed");
     }
     return r.ok;
 }
@@ -3736,6 +3795,70 @@ static uint64_t stripElfSymtab(std::vector<uint8_t>& elf){
 }
 
 // ---------------------------------------------------------------- buildApk : assemble + sign the whole APK
+// Which signature schemes a package carries (slim 2026-12-15).
+// Platform facts the selection derives from: v1 (JAR) is the only
+// scheme releases below API 24 verify; v2 is verified from API 24;
+// v3 is verified from API 28 and is the only scheme carrying key
+// rotation. A device verifies the newest scheme it knows and
+// ignores the rest, so the minimal installable set for a declared
+// [minSdk, ...) range is: v1 iff minSdk < 24, v2 always (it covers
+// every release from 24 up), v3 iff minSdk >= 28 (below that no
+// installable device reads it -- keeping it is the rotation
+// opt-in, --sign-schemes 2,3). An explicit subset must still cover
+// every release in range: v1 below 24, v2 on 24..27 (v3-only does
+// not install there), v2 or v3 from 28. One more platform rule:
+// a package targeting API 30+ (Android 11) must carry v2 or v3 --
+// v1-only packages are refused there however old minSdk is.
+struct SignSchemes { bool v1 = false, v2 = false, v3 = false; };
+static SignSchemes resolveSignSchemes(int minSdk, int targetSdk,
+                                      const std::string& requested) {
+    SignSchemes sc;
+    if (requested.empty()) {
+        sc.v1 = minSdk < 24;
+        sc.v2 = true;
+        sc.v3 = minSdk >= 28;
+        return sc;
+    }
+    size_t p = 0;
+    while (p <= requested.size()) {
+        size_t e = requested.find(',', p);
+        if (e == std::string::npos) e = requested.size();
+        const std::string tok = requested.substr(p, e - p);
+        bool* slot = tok == "1" ? &sc.v1 : tok == "2" ? &sc.v2 : tok == "3" ? &sc.v3 : nullptr;
+        if (!slot)
+            throw Error("build-apk: --sign-schemes expects a comma list of 1, 2, 3 (got \"" +
+                        requested + "\")");
+        if (*slot)
+            throw Error("build-apk: --sign-schemes lists scheme " + tok + " twice");
+        *slot = true;
+        if (e == requested.size()) break;
+        p = e + 1;
+    }
+    if (minSdk < 24 && !sc.v1)
+        throw Error("build-apk: --sign-schemes " + requested + " cannot install below API 24 "
+                    "(minSdk " + std::to_string(minSdk) + "): releases below 24 verify v1 only, "
+                    "so scheme 1 is required");
+    if (minSdk >= 24 && minSdk < 28 && !sc.v2)
+        throw Error("build-apk: --sign-schemes " + requested + " cannot install on API 24..27 "
+                    "(minSdk " + std::to_string(minSdk) + "): those releases verify v2 and "
+                    "ignore v3, so scheme 2 is required");
+    if (minSdk >= 28 && !sc.v2 && !sc.v3)
+        throw Error("build-apk: --sign-schemes " + requested + " cannot install on API 28+ "
+                    "(minSdk " + std::to_string(minSdk) + "): scheme 2 or 3 is required");
+    if (targetSdk >= 30 && !sc.v2 && !sc.v3)
+        throw Error("build-apk: --sign-schemes " + requested + " is v1-only but targetSdk " +
+                    std::to_string(targetSdk) + " targets API 30+ (Android 11), which "
+                    "refuses v1-only packages: scheme 2 or 3 is required");
+    return sc;
+}
+static std::string signSchemeList(const SignSchemes& sc) {
+    std::string o;
+    if (sc.v1) o += "v1";
+    if (sc.v2) o += (o.empty() ? "v2" : "+v2");
+    if (sc.v3) o += (o.empty() ? "v3" : "+v3");
+    return o;
+}
+
 int buildApk(const std::string& out, const std::string& pkg, const std::string& libname,
                     const std::string& abi, const std::vector<uint8_t>& so, int minSdk, int targetSdk,
                     const std::string& label, int verCode, const std::string& verName,
@@ -4033,6 +4156,8 @@ int buildApk(const std::string& out, const std::string& pkg, const std::string& 
         dexNames.push_back(name);
     }
     phaseLog("assembled "+std::to_string(entries.size())+" ZIP entries");
+    const SignSchemes schemes = resolveSignSchemes(minSdk, targetSdk, extras.signSchemes);
+    if (schemes.v1) {
     std::string mf = "Manifest-Version: 1.0\r\nCreated-By: Aster " + std::string(kVersion) + "\r\n\r\n";
     auto addMF=[&](const std::string& n, const std::vector<uint8_t>& d){ SHA256 s; s.upd(d.data(), d.size()); std::vector<uint8_t> h=s.fin(); mf += "Name: "+n+"\r\nSHA-256-Digest: "+b64(h)+"\r\n\r\n"; };
     addMF("AndroidManifest.xml", manifest);
@@ -4048,7 +4173,9 @@ int buildApk(const std::string& out, const std::string& pkg, const std::string& 
     // Anti-stripping: Android rejects an APK whose v1 signature does not
     // declare the newer schemes it was also signed with, because otherwise a
     // v2/v3 block could simply be deleted and the APK downgraded to v1.
-    sf += "X-Android-APK-Signed: 2,3\r\n";
+    if (schemes.v2 || schemes.v3)
+        sf += "X-Android-APK-Signed: " +
+              std::string(schemes.v2 && schemes.v3 ? "2,3" : schemes.v2 ? "2" : "3") + "\r\n";
     SHA256 dm; dm.upd(mfBytes.data(), mfBytes.size()); std::vector<uint8_t> dmh=dm.fin();
     sf += "SHA-256-Digest-Manifest: " + b64(dmh) + "\r\n\r\n";
     std::string mfStr=mf;
@@ -4114,6 +4241,7 @@ int buildApk(const std::string& out, const std::string& pkg, const std::string& 
     };
     appendSig("META-INF/MANIFEST.MF", mfBytes); appendSig("META-INF/CERT.SF", sfBytes); appendSig("META-INF/CERT.RSA", certRsa);
     phaseLog("signed v1 (MANIFEST.MF/CERT.SF/CERT.RSA)");
+    }
     std::vector<uint8_t> cd;
     for (auto& e : entries) { auto ch=ZIP::centralHeader(e.name, e.crc, e.data.size(), e.rawSize, e.method, e.offset, e.extra); cd.insert(cd.end(), ch.begin(), ch.end()); }
     size_t cdSize=cd.size();
@@ -4133,15 +4261,19 @@ int buildApk(const std::string& out, const std::string& pkg, const std::string& 
         return e;
     };
     size_t sbStart = apk.size();
-    std::vector<uint8_t> eocdForDigest = makeEocd((uint32_t)sbStart);
-    std::vector<uint8_t> contentDigest = APKv2::contentDigest({
-        {apk.data(), apk.size()}, {cd.data(), cd.size()}, {eocdForDigest.data(), eocdForDigest.size()}});
-    std::vector<uint8_t> sb = APKv2::signingBlock(contentDigest, key, (uint32_t)minSdk);
-    apk.insert(apk.end(), sb.begin(), sb.end());
+    std::vector<uint8_t> sb;
+    if (schemes.v2 || schemes.v3) {
+        std::vector<uint8_t> eocdForDigest = makeEocd((uint32_t)sbStart);
+        std::vector<uint8_t> contentDigest = APKv2::contentDigest({
+            {apk.data(), apk.size()}, {cd.data(), cd.size()}, {eocdForDigest.data(), eocdForDigest.size()}});
+        sb = APKv2::signingBlock(contentDigest, key, (uint32_t)minSdk, schemes.v2, schemes.v3);
+        apk.insert(apk.end(), sb.begin(), sb.end());
+        phaseLog("signed " + signSchemeList({false, schemes.v2, schemes.v3}) +
+                 " (APK Signing Block)");
+    }
     std::vector<uint8_t> eocd = makeEocd((uint32_t)(sbStart + sb.size()));
     apk.insert(apk.end(), cd.begin(), cd.end());
     apk.insert(apk.end(), eocd.begin(), eocd.end());
-    phaseLog("signed v2+v3 (APK Signing Block)");
     // Signing bugs are invisible until a device refuses to install, which is
     // the worst possible time to find out. Verify what is about to be written
     // and refuse to write it if the check fails: an APK we cannot verify is
@@ -4154,7 +4286,7 @@ int buildApk(const std::string& out, const std::string& pkg, const std::string& 
                       << log.str();
             return 1;
         }
-        phaseLog("self-verified v1+v2+v3 signatures");
+        phaseLog("self-verified " + signSchemeList(schemes) + " signatures");
     } else {
         phaseLog("skipped self-verification (--no-verify)");
     }
@@ -4559,7 +4691,8 @@ std::string apkFastPathCanonicalText(const ApkFastPathInputs& in) {
         " target-sdk=" + std::to_string(in.targetSdk) +
         " debuggable=" + std::string(in.debuggable ? "1" : "0") +
         " label-ref=" + std::string(in.labelAsReference ? "1" : "0") +
-        " compress=" + std::string(in.compress ? "1" : "0") + "\n";
+        " compress=" + std::string(in.compress ? "1" : "0") +
+        " sign-schemes=" + (in.signSchemes.empty() ? std::string("auto") : in.signSchemes) + "\n";
     for (const auto& p : in.manifestPermissions)
         t += "manifest uses-permission=" + apkFpEscape(p) + "\n";
     for (const auto& q : in.manifestQueryIntents)

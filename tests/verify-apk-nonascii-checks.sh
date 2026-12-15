@@ -50,14 +50,16 @@ rm -rf "$KEY_DIR" && mkdir -p "$KEY_DIR"
 
 echo "[2/4] build-so examples/so_math.ast -> $SO; build-apk -> $APK"
 "$ASTER_BIN" build-so examples/so_math.ast -o "$SO"
+# Triple-signed explicitly: the assertions below check the v1
+# MANIFEST.MF failure surface (minSdk 24 default is v2-only now).
 "$ASTER_BIN" build-apk "$SO" -o "$APK" \
-    --package "$PKG" --libname "$LIB" --abi "$ABI" \
+    --package "$PKG" --libname "$LIB" --abi "$ABI" --sign-schemes 1,2,3 \
     --label "Aster Non-ASCII Test" --min-sdk 24 --target-sdk 34 \
     --version-code 1 --version-name "1.0" --keystore-dir "$KEY_DIR"
 
 echo "[2/4] pure-ASCII regression: the untouched APK must verify clean"
 "$ASTER_BIN" verify-apk "$APK" > "$TMPD/verify-nonascii-base.log" 2>&1
-grep -q "OK (v1 + v2 + v3 signatures verified)" "$TMPD/verify-nonascii-base.log" || {
+grep -q "OK (signatures verified)" "$TMPD/verify-nonascii-base.log" || {
     echo "FAIL: the untouched ASCII-only APK did not verify:"; cat "$TMPD/verify-nonascii-base.log"; exit 1; }
 echo "PASS: ASCII-only APK verifies (v1 + v2 + v3)"
 

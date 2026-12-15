@@ -2465,6 +2465,16 @@ struct ManifestInfo {
     // name, so each must be defined in a DEX (framework classes
     // excepted).
     std::vector<std::pair<std::string, std::string>> components;
+    // <uses-sdk android:minSdkVersion>; absent means the
+    // platform default 1. Drives the required-signing-scheme
+    // check (v1 below API 24, v2 on 24..27, v2/v3 from 28).
+    int minSdk = 1;
+    bool minSdkSeen = false;
+    // <uses-sdk android:targetSdkVersion>; absent means the
+    // platform default (= minSdk). Targeting API 30+ requires
+    // a v2/v3 pair (Android 11 refuses v1-only packages).
+    int targetSdk = 0;
+    bool targetSdkSeen = false;
 };
 
 std::string axmlStringPoolDecode(const Bytes& b, size_t poolOff,
@@ -2754,6 +2764,18 @@ ManifestInfo verifyAxml(Checker& ck, const std::vector<uint8_t>& bytes) {
                 Elem elem;
                 elem.tag = tag;
                 if (tag == "manifest") mi.packageName = attrs["package"];
+                else if (tag == "uses-sdk") {
+                    auto it = attrs.find("minSdkVersion");
+                    if (it != attrs.end() && !it->second.empty()) {
+                        mi.minSdk = std::atoi(it->second.c_str());
+                        mi.minSdkSeen = true;
+                    }
+                    auto tt = attrs.find("targetSdkVersion");
+                    if (tt != attrs.end() && !tt->second.empty()) {
+                        mi.targetSdk = std::atoi(tt->second.c_str());
+                        mi.targetSdkSeen = true;
+                    }
+                }
                 else if (tag == "uses-permission" ||
                          tag == "uses-permission-sdk-23") {
                     if (!attrs["name"].empty())
@@ -5588,6 +5610,45 @@ Report verifyApk(const std::string& path,
         ck.rep.packageName = mi.packageName;
         ck.rep.mainActivity = mi.mainActivity;
         ck.rep.permissions = mi.permissions;
+    }
+    // Required signing schemes for the declared minSdk range
+    // (platform rules, from the manifest bytes + signing block
+    // pair IDs only): releases below API 24 verify v1 (JAR)
+    // only; API 24..27 verify v2 and ignore v3; API 28+ verify
+    // v3 when present and v2 otherwise. A package missing the
+    // scheme some installable release requires is refused by
+    // that release's installer however valid the other schemes
+    // are, so name it here instead of on a device.
+    {
+        bool ok = true;
+        std::string why;
+        if (mi.minSdk < 24 && !v1) {
+            ok = false;
+            why = "minSdk " + num(mi.minSdk) +
+                  " installs below API 24, which verifies v1 only, "
+                  "but no v1 signature is present";
+        } else if (mi.minSdk >= 24 && mi.minSdk < 28 && !v2) {
+            ok = false;
+            why = "minSdk " + num(mi.minSdk) +
+                  " installs on API 24..27, which verifies v2 and "
+                  "ignores v3, but no v2 pair is present";
+        } else if (mi.minSdk >= 28 && !v2 && !v3) {
+            ok = false;
+            why = "minSdk " + num(mi.minSdk) +
+                  " needs a v2 or v3 pair, neither is present";
+        } else if ((mi.targetSdkSeen ? mi.targetSdk : mi.minSdk) >= 30 &&
+                   !v2 && !v3) {
+            ok = false;
+            why = "targetSdk " +
+                  num(mi.targetSdkSeen ? mi.targetSdk : mi.minSdk) +
+                  " targets API 30+ (Android 11), which refuses "
+                  "v1-only packages, but no v2/v3 pair is present";
+        }
+        ck.check("signing schemes cover minSdk range", ok,
+                 ok ? "minSdk " + num(mi.minSdk) + " covered by" +
+                          std::string(v1 ? " v1" : "") +
+                          (v2 ? " v2" : "") + (v3 ? " v3" : "")
+                    : why);
     }
     // Compression consistency (platform rules, derived from the
     // ZIP entry methods and the manifest attribute only):
