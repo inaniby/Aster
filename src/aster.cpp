@@ -14688,7 +14688,15 @@ static std::string p7EmbeddedBootstrap(
 // offset 32.
 let g_p7_runnable_class: ptr = 0;
 let g_p7_runnable_table: u8[24] = 0;
-let g_p7_env_out: u8[8] = 0;
+// Bench 2026-12-15 (collection vs Tiecode 7 ms): every leaf
+// glue / conversion called p7_env_current, which ran
+// AttachCurrentThread through a shared global out slot --
+// hundreds of thousands of attaches per bench item, and a
+// cross-thread race on the slot. The env is cached per
+// thread (TLS dies with the thread, so it cannot go stale
+// across detach), and the attach out slot is TLS too.
+tls let g_p7_env_tls: ptr = ptr(0);
+tls let g_p7_env_out: u8[8] = 0;
 let g_p7_name_buf: u8[512] = 0;
 fn p7_str_eq(a: ptr, b: ptr) : i32 {
     let z: ptr = 0;
@@ -14703,6 +14711,7 @@ fn p7_str_eq(a: ptr, b: ptr) : i32 {
 }
 fn p7_env_current() : ptr {
     let z: ptr = 0;
+    if (g_p7_env_tls != z) { return g_p7_env_tls; }
     if (g_p4_vm == z) { return g_p4_env; }
     let table: ptr = load_ptr(g_p4_vm);
     let attach: fn(ptr, ptr, ptr) : i32 = load_ptr(table + 32);
@@ -14710,6 +14719,7 @@ fn p7_env_current() : ptr {
     let r: i32 = attach(g_p4_vm, g_p7_env_out, z);
     let env: ptr = load_ptr(g_p7_env_out);
     if (r != 0 || env == z) { return g_p4_env; }
+    g_p7_env_tls = env;
     return env;
 }
 fn p7_java_of_native(native: ptr) : ptr {
@@ -16575,7 +16585,17 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
     for (size_t pi = 0; pi < peers.size(); ++pi) {
         const P7Peer& peer = peers[pi];
         std::string idx = std::to_string(pi);
-        for (const P7LeafGlue& glue : peer.leafGlues) {
+        for (size_t gi = 0; gi < peer.leafGlues.size(); ++gi) {
+            const P7LeafGlue& glue = peer.leafGlues[gi];
+            // Method-ID cache slot for this leaf (bench
+            // 2026-12-15): the glue ran GetMethodID /
+            // GetStaticMethodID on every call, so each
+            // collection add/get paid a reflective lookup.
+            // jmethodIDs are stable for the life of the class,
+            // and the peer class is a retained global ref, so
+            // caching the ID in a global is sound.
+            std::string midSlot = "g_p7_leaf_m_" + idx + "_" +
+                                  std::to_string(gi);
             std::string astRet = p7AstTypeOfDesc(glue.retDesc);
             std::string zero = astRet == "bool" ? "false"
                                : astRet == "f32" ? "f32(0.0)"
@@ -16586,6 +16606,7 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                            ? std::string("return;")
                            : "return " + zero + ";";
             };
+            out += "let " + midSlot + ": ptr = 0;\n";
             out += "fn " + glue.glueFn + "(";
             bool first = true;
             if (glue.hasSelf) { out += "self: ptr"; first = false; }
@@ -16609,29 +16630,40 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                    "    if (p7_register_" + idx + "(env) == 0) { " +
                    failRet() + " }\n"
                    "    let cls: ptr = g_p7_class_" + idx + ";\n";
-            // Method lookup.
+            // Method lookup, cached in midSlot after the
+            // first successful resolve (see slot comment).
             if (glue.isStatic) {
-                out += "    let get_static: fn(ptr, ptr, ptr, ptr) : "
-                       "ptr = p4_fn(env, 904);\n"
-                       "    let m: ptr = get_static(env, cls, \"" +
+                out += "    let m: ptr = " + midSlot + ";\n"
+                       "    if (m == z) {\n"
+                       "        let get_static: fn(ptr, ptr, ptr, "
+                       "ptr) : ptr = p4_fn(env, 904);\n"
+                       "        m = get_static(env, cls, \"" +
                        p4EscapeAstString(glue.dexName) + "\", \"" +
                        glue.descriptor + "\");\n"
-                       "    if (m == z || p7_exc_pending(env) != 0) {\n"
-                       "        p7_note_exc(env);\n"
-                       "        p4_show_log(\"p7 leaf " +
+                       "        if (m == z || "
+                       "p7_exc_pending(env) != 0) {\n"
+                       "            p7_note_exc(env);\n"
+                       "            p4_show_log(\"p7 leaf " +
                        p4EscapeAstString(glue.owner + "." +
                                          glue.member) +
                        ": method not found\");\n"
-                       "        " + failRet() + "\n"
+                       "            " + failRet() + "\n"
+                       "        }\n"
+                       "        " + midSlot + " = m;\n"
                        "    }\n";
             } else {
-                out += "    let m: ptr = p4_method(env, cls, \"" +
+                out += "    let m: ptr = " + midSlot + ";\n"
+                       "    if (m == z) {\n"
+                       "        m = p4_method(env, cls, \"" +
                        p4EscapeAstString(glue.dexName) + "\", \"" +
                        glue.descriptor + "\");\n"
-                       "    if (m == z) { p4_show_log(\"p7 leaf " +
+                       "        if (m == z) { p4_show_log(\"p7 leaf " +
                        p4EscapeAstString(glue.owner + "." +
                                          glue.member) +
-                       ": method not found\"); " + failRet() + " }\n";
+                       ": method not found\"); " + failRet() +
+                       " }\n"
+                       "        " + midSlot + " = m;\n"
+                       "    }\n";
             }
             // Receiver for instance (non-proxy) leaves. A
             // native-created object (no peer half yet) gets one
@@ -18680,6 +18712,19 @@ let g_p4_hal_ok: i32 = 0;
 let g_p4_hal_ctx: u8[64] = 0;
 let g_p4_itoa_buf: u8[256] = 0;
 let g_p4_itoa_idx: i32 = 0;
+// FindClass cache (bench 2026-12-15): p7_is_instance_of /
+// p7_is_instance resolved the class by name on every call,
+// so each collection add/get paid a FindClass (receiver
+// type probe) plus one per object-to-text (String probe).
+// 8 direct-mapped slots keyed by the name bytes; the cached
+// value is a global ref (callers never delete the result --
+// audited 2026-12-15) noted in the known-ref registry. A
+// collision evicts by overwrite; the evicted global ref is
+// deliberately not deleted (another thread may be using it;
+// at most one leaked ref per eviction, bounded by distinct
+// class names probed). Names over 255 bytes bypass.
+let g_p4_class_cache_names: u8[2048] = 0;
+let g_p4_class_cache_refs: u8[64] = 0;
 // Known-jobject registry (template device crash round 3,
 // 2026-12-13): IsInstanceOf on a native heap pointer is NOT
 // safe -- round 2 assumed ART decodes an invalid indirect
@@ -18782,10 +18827,47 @@ fn p4_check(env: ptr) : i32 {
     return 0;
 }
 fn p4_find_class(env: ptr, name: ptr) : ptr {
+    let z: ptr = 0;
+    if (name == z) { return z; }
+    let h: i64 = -3750763034362895579;
+    let n: i32 = 0;
+    while (load_u8(name + n) != 0) {
+        h = (h ^ i64(load_u8(name + n))) * 1099511628211;
+        n = n + 1;
+        if (n > 255) {
+            let f0: fn(ptr, ptr) : ptr = p4_fn(env, 48);
+            let r0: ptr = f0(env, name);
+            if (p4_check(env) != 0) { return z; }
+            return r0;
+        }
+    }
+    let slot: i32 = i32(h % 8);
+    if (slot < 0) { slot = slot + 8; }
+    let cached_name: ptr = g_p4_class_cache_names + slot * 256;
+    let hit: i32 = 1;
+    let i: i32 = 0;
+    while (i <= n) {
+        if (load_u8(cached_name + i) != load_u8(name + i)) {
+            hit = 0;
+        }
+        i = i + 1;
+    }
+    let cached_ref: ptr =
+        load_ptr(g_p4_class_cache_refs + slot * 8);
+    if (hit != 0 && cached_ref != z) { return cached_ref; }
     let f: fn(ptr, ptr) : ptr = p4_fn(env, 48);
     let r: ptr = f(env, name);
-    if (p4_check(env) != 0) { let z: ptr = 0; return z; }
-    return r;
+    if (p4_check(env) != 0 || r == z) { return z; }
+    let new_global: fn(ptr, ptr) : ptr = p4_fn(env, 168);
+    let g: ptr = new_global(env, r);
+    if (p4_check(env) != 0 || g == z) { return r; }
+    i = 0;
+    while (i <= n) {
+        store_u8(cached_name + i, load_u8(name + i));
+        i = i + 1;
+    }
+    *(g_p4_class_cache_refs + slot * 8) = g;
+    return p7_note_known_ref(g);
 }
 fn p4_method(env: ptr, cls: ptr, name: ptr, sig: ptr) : ptr {
     let f: fn(ptr, ptr, ptr, ptr) : ptr = p4_fn(env, 264);

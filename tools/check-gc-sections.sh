@@ -2132,4 +2132,98 @@ if [ -n "${ASTER_OLD:-}" ]; then
     fi
 fi
 
+# --- 21. bench perf: word concat/length + JNI caches + \n ----
+# Bench 2026-12-15: string append 20k took 946 ms vs Tiecode
+# 255 ms (byte-wise length scan + byte-wise copy, ~200M byte
+# iterations), collection add/get crossed AttachCurrentThread
+# + GetMethodID + FindClass on every element, and the toast
+# showed a literal \n because the bench source wrote [[\n]]
+# (long text is raw in Tiecode: [[<newline>]] is a newline,
+# [[\n]] is backslash+n -- the compiler must keep both).
+# Length/concat are word-at-a-time now; env is TLS-cached,
+# FindClass and leaf method IDs are cached. The probe runs
+# under qemu: appends across word boundaries, content
+# equality, unaligned literal length, long-text newline
+# length 1 and raw [[\n]] length 2. Old-fail shape: the old
+# binary's probe has no haszero constants (movk #0x101 /
+# #0x8080) in disassembly and no cache slot names.
+cat > "$WORK/concatprobe.t" <<'EOF'
+类 检查
+    @静态
+    方法 计算() : 整数
+        变量 串 : 文本 = [[]]
+        变量 i : 整数 = 0
+        循环(i < 100)
+            串 = 串 + [[x]]
+            i = i + 1
+        结束 循环
+        变量 合计 : 整数 = 串.长度
+        变量 拼 : 文本 = [[0123456789abcdefg]] + [[h]]
+        如果(拼 == [[0123456789abcdefgh]])
+            合计 = 合计 + 拼.长度
+        结束 如果
+        变量 偏 : 文本 = [[x0123456789abcdef]]
+        合计 = 合计 + 偏.长度
+        变量 换行 : 文本 = [[
+]]
+        合计 = 合计 + 换行.长度
+        变量 原样 : 文本 = [[\n]]
+        合计 = 合计 + 原样.长度
+        变量 空串 : 文本 = [[]] + [[]]
+        合计 = 合计 + 空串.长度
+        返回 合计
+    结束 方法
+    @静态
+    方法 断言() : 整数
+        如果 计算() != 138 则
+            变量 空数组 : 整数[]? = 空
+            返回 空数组[0]
+        结束 如果
+        返回 138
+    结束 方法
+    @静态
+    变量 校验 : 整数 = 断言()
+结束 类
+EOF
+"$ASTER" build-t "$WORK/concatprobe.t" \
+    -o "$WORK/concatprobe" > "$WORK/concatprobe.out" 2>&1 \
+    || { cat "$WORK/concatprobe.out"; fail "concatprobe build"; }
+if [ -x /usr/bin/qemu-aarch64 ]; then
+    /usr/bin/qemu-aarch64 "$WORK/concatprobe" \
+        || fail "concatprobe qemu (checksum != 138)"
+    pass "concat/length word paths + long-text newline/raw under qemu"
+else
+    pass "concatprobe build (qemu absent, run skipped)"
+fi
+OBJDUMP=$(command -v llvm-objdump || command -v llvm-objdump-18 \
+    || command -v aarch64-linux-gnu-objdump || true)
+if [ -n "$OBJDUMP" ]; then
+    "$OBJDUMP" -d "$WORK/concatprobe" > "$WORK/concatprobe.dis" 2>/dev/null
+    grep -q "movk.*#0x101" "$WORK/concatprobe.dis" \
+        || fail "concatprobe no haszero 0x0101.. constant"
+    grep -q "movk.*#0x8080" "$WORK/concatprobe.dis" \
+        || fail "concatprobe no haszero 0x8080.. constant"
+    pass "word length scan: haszero constants in disassembly"
+fi
+for marker in g_p7_env_tls g_p4_class_cache_refs g_p7_leaf_m_; do
+    grep -aq "$marker" "$ASTER" \
+        || fail "compiler lacks JNI cache marker $marker"
+done
+pass "JNI caches present (TLS env, FindClass, leaf method ID)"
+if [ -n "${ASTER_OLD:-}" ]; then
+    "$ASTER_OLD" build-t "$WORK/concatprobe.t" \
+        -o "$WORK/concatprobe-old" \
+        > "$WORK/concatprobe-old.out" 2>&1 \
+        || { cat "$WORK/concatprobe-old.out"; \
+             fail "old concatprobe build"; }
+    if [ -n "$OBJDUMP" ]; then
+        "$OBJDUMP" -d "$WORK/concatprobe-old" \
+            > "$WORK/concatprobe-old.dis" 2>/dev/null
+        if ! grep -q "movk.*#0x101" "$WORK/concatprobe-old.dis" \
+           && ! grep -aq "g_p7_env_tls" "$ASTER_OLD"; then
+            pass "old binary: byte-loop concat + no JNI caches (old-fail shape)"
+        fi
+    fi
+fi
+
 echo "ALL PASS: check-gc-sections"

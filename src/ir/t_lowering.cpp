@@ -9632,24 +9632,83 @@ void ensureStrLength(TLoweringContext& ctx, const TNodePos& pos) {
         cmpExpr(Expr::Eq, mkVar("__aster_cn_t_str", pos),
                 mkNum(0, pos), pos),
         mkNum(0, pos), pos));
-    Stmt let = mkStmt(Stmt::Let, pos);
-    let.name = "__aster_cn_t_i";
-    let.ty = Ty::I32;
-    let.expr = mkNum(0, pos);
-    fn.body.push_back(std::move(let));
-    Stmt loop = mkStmt(Stmt::While, pos);
-    E read = mkExpr(Expr::Index, pos);
-    read->a = mkVar("__aster_cn_t_str", pos);
-    read->b = mkVar("__aster_cn_t_i", pos);
-    loop.expr = cmpExpr(Expr::Ne, std::move(read), mkNum(0, pos), pos);
-    Stmt step = mkStmt(Stmt::Assign, pos);
-    step.name = "__aster_cn_t_i";
-    E add = mkExpr(Expr::Add, pos);
-    add->a = mkVar("__aster_cn_t_i", pos);
-    add->b = mkNum(1, pos);
-    step.expr = std::move(add);
-    loop.thenBody.push_back(std::move(step));
-    fn.body.push_back(std::move(loop));
+    // Word-at-a-time scan (bench 2026-12-15: byte loop made
+    // 20k appends pay ~200M byte iterations in length alone,
+    // 946 ms vs Tiecode 255 ms). Align up byte-wise, then test
+    // aligned 8-byte words for a zero byte with the classic
+    // (w - 0x0101..) & ~w & 0x8080.. trick; an aligned word
+    // never crosses a page, so reading the word that holds the
+    // NUL is safe. A byte tail finishes inside that word.
+    auto byteAt = [&]() {
+        E read = mkExpr(Expr::Index, pos);
+        read->a = mkVar("__aster_cn_t_str", pos);
+        read->b = mkVar("__aster_cn_t_i", pos);
+        return read;
+    };
+    auto stepI = [&](uint64_t by) {
+        return mkAssignStmt(
+            "__aster_cn_t_i",
+            mkBinary(Expr::Add, mkVar("__aster_cn_t_i", pos),
+                     mkNum(by, pos), pos),
+            pos);
+    };
+    fn.body.push_back(mkLetStmt("__aster_cn_t_i", Ty::I32,
+                                mkNum(0, pos), pos));
+    {
+        // while (((i64)str + i) & 7) != 0 && str[i] != 0) i++;
+        Stmt loop = mkStmt(Stmt::While, pos);
+        E unaligned = cmpExpr(
+            Expr::Ne,
+            mkBinary(Expr::BitAnd,
+                     mkBinary(Expr::Add,
+                              mkCast(mkVar("__aster_cn_t_str", pos),
+                                     Ty::I64, pos),
+                              mkVar("__aster_cn_t_i", pos), pos),
+                     mkNum(7, pos), pos),
+            mkNum(0, pos), pos);
+        loop.expr = mkBinary(
+            Expr::And, std::move(unaligned),
+            cmpExpr(Expr::Ne, byteAt(), mkNum(0, pos), pos), pos);
+        loop.thenBody.push_back(stepI(1));
+        fn.body.push_back(std::move(loop));
+    }
+    fn.body.push_back(ifReturn(
+        cmpExpr(Expr::Eq, byteAt(), mkNum(0, pos), pos),
+        mkVar("__aster_cn_t_i", pos), pos));
+    {
+        // while (haszero(((ptr<i64>)(str + i))[0]) == 0) i += 8;
+        auto wordAt = [&]() {
+            E read = mkExpr(Expr::Index, pos);
+            read->a = mkCast(
+                mkBinary(Expr::Add,
+                         mkVar("__aster_cn_t_str", pos),
+                         mkVar("__aster_cn_t_i", pos), pos),
+                tyPtrToElem(Ty::I64), pos);
+            read->b = mkNum(0, pos);
+            return read;
+        };
+        E notWord = mkExpr(Expr::BitNot, pos);
+        notWord->a = wordAt();
+        E hasZero = mkBinary(
+            Expr::BitAnd,
+            mkBinary(Expr::BitAnd,
+                     mkBinary(Expr::Sub, wordAt(),
+                              mkNumL(0x0101010101010101ULL, pos),
+                              pos),
+                     std::move(notWord), pos),
+            mkNumL(0x8080808080808080ULL, pos), pos);
+        Stmt loop = mkStmt(Stmt::While, pos);
+        loop.expr = cmpExpr(Expr::Eq, std::move(hasZero),
+                            mkNum(0, pos), pos);
+        loop.thenBody.push_back(stepI(8));
+        fn.body.push_back(std::move(loop));
+    }
+    {
+        Stmt loop = mkStmt(Stmt::While, pos);
+        loop.expr = cmpExpr(Expr::Ne, byteAt(), mkNum(0, pos), pos);
+        loop.thenBody.push_back(stepI(1));
+        fn.body.push_back(std::move(loop));
+    }
     fn.body.push_back(
         returnStmt(mkVar("__aster_cn_t_i", pos), pos));
     ctx.functionNames.insert(fn.name);
@@ -9701,7 +9760,12 @@ void ensureStrConcat(TLoweringContext& ctx, const TNodePos& pos) {
         cmpExpr(Expr::Eq, mkVar("__aster_cn_t_out", pos),
                 mkNum(0, pos), pos),
         mkNum(0, pos), pos));
-    // Copy loops: out[i] = left[i]; out[left_len + i] = right[i].
+    // Copy loops, word-at-a-time with a byte tail (bench
+    // 2026-12-15, same round as the word length scan above):
+    // out[off + i] = src[i] in 8-byte chunks while i + 8 <= len.
+    // Every chunk lies wholly inside both strings, so the
+    // possibly-unaligned word load/store touches only valid
+    // bytes (aarch64 normal memory permits unaligned access).
     {
         Stmt letI = mkStmt(Stmt::Let, pos);
         letI.name = "__aster_cn_t_i";
@@ -9712,38 +9776,69 @@ void ensureStrConcat(TLoweringContext& ctx, const TNodePos& pos) {
     for (const char* side : {"left", "right"}) {
         std::string src = std::string("__aster_cn_t_") + side;
         std::string len = src + "_len";
-        Stmt resetI = mkStmt(Stmt::Assign, pos);
-        resetI.name = "__aster_cn_t_i";
-        resetI.expr = mkNum(0, pos);
-        fn.body.push_back(std::move(resetI));
-        Stmt loop = mkStmt(Stmt::While, pos);
-        loop.expr = cmpExpr(Expr::Lt, mkVar("__aster_cn_t_i", pos),
-                            mkVar(len, pos), pos);
-        Stmt store = mkStmt(Stmt::FieldAssign, pos);
-        E access = mkExpr(Expr::Index, pos);
-        access->a = mkVar("__aster_cn_t_out", pos);
-        if (std::string(side) == "left") {
-            access->b = mkVar("__aster_cn_t_i", pos);
-        } else {
-            E at = mkExpr(Expr::Add, pos);
-            at->a = mkVar("__aster_cn_t_left_len", pos);
-            at->b = mkVar("__aster_cn_t_i", pos);
-            access->b = std::move(at);
+        auto offset = [&]() {
+            if (std::string(side) == "left")
+                return mkVar("__aster_cn_t_i", pos);
+            return mkBinary(Expr::Add,
+                            mkVar("__aster_cn_t_left_len", pos),
+                            mkVar("__aster_cn_t_i", pos), pos);
+        };
+        auto stepI = [&](uint64_t by) {
+            return mkAssignStmt(
+                "__aster_cn_t_i",
+                mkBinary(Expr::Add, mkVar("__aster_cn_t_i", pos),
+                         mkNum(by, pos), pos),
+                pos);
+        };
+        fn.body.push_back(
+            mkAssignStmt("__aster_cn_t_i", mkNum(0, pos), pos));
+        {
+            // while (i + 8 <= len) { word copy; i += 8; }
+            Stmt loop = mkStmt(Stmt::While, pos);
+            loop.expr = cmpExpr(
+                Expr::Le,
+                mkBinary(Expr::Add, mkVar("__aster_cn_t_i", pos),
+                         mkNum(8, pos), pos),
+                mkVar(len, pos), pos);
+            Stmt store = mkStmt(Stmt::FieldAssign, pos);
+            E access = mkExpr(Expr::Index, pos);
+            access->a = mkCast(
+                mkBinary(Expr::Add,
+                         mkVar("__aster_cn_t_out", pos), offset(),
+                         pos),
+                tyPtrToElem(Ty::I64), pos);
+            access->b = mkNum(0, pos);
+            store.idx = std::move(access);
+            E read = mkExpr(Expr::Index, pos);
+            read->a = mkCast(
+                mkBinary(Expr::Add, mkVar(src, pos),
+                         mkVar("__aster_cn_t_i", pos), pos),
+                tyPtrToElem(Ty::I64), pos);
+            read->b = mkNum(0, pos);
+            store.expr = std::move(read);
+            loop.thenBody.push_back(std::move(store));
+            loop.thenBody.push_back(stepI(8));
+            fn.body.push_back(std::move(loop));
         }
-        store.idx = std::move(access);
-        E read = mkExpr(Expr::Index, pos);
-        read->a = mkVar(src, pos);
-        read->b = mkVar("__aster_cn_t_i", pos);
-        store.expr = std::move(read);
-        loop.thenBody.push_back(std::move(store));
-        Stmt step = mkStmt(Stmt::Assign, pos);
-        step.name = "__aster_cn_t_i";
-        E add = mkExpr(Expr::Add, pos);
-        add->a = mkVar("__aster_cn_t_i", pos);
-        add->b = mkNum(1, pos);
-        step.expr = std::move(add);
-        loop.thenBody.push_back(std::move(step));
-        fn.body.push_back(std::move(loop));
+        {
+            // while (i < len) { out[off] = src[i]; i++; }
+            Stmt loop = mkStmt(Stmt::While, pos);
+            loop.expr = cmpExpr(Expr::Lt,
+                                mkVar("__aster_cn_t_i", pos),
+                                mkVar(len, pos), pos);
+            Stmt store = mkStmt(Stmt::FieldAssign, pos);
+            E access = mkExpr(Expr::Index, pos);
+            access->a = mkVar("__aster_cn_t_out", pos);
+            access->b = offset();
+            store.idx = std::move(access);
+            E read = mkExpr(Expr::Index, pos);
+            read->a = mkVar(src, pos);
+            read->b = mkVar("__aster_cn_t_i", pos);
+            store.expr = std::move(read);
+            loop.thenBody.push_back(std::move(store));
+            loop.thenBody.push_back(stepI(1));
+            fn.body.push_back(std::move(loop));
+        }
     }
     // out[left_len + right_len] = 0; return out;
     Stmt term = mkStmt(Stmt::FieldAssign, pos);
