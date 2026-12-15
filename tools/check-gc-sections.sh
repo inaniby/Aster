@@ -124,6 +124,7 @@ OLD_NO_SLIM6=0
 OLD_NO_SIGSCHEMES=0
 OLD_NO_PERFREST=0
 OLD_NO_COROFIX=0
+OLD_NO_REGLOADER=0
 if [ -n "${ASTER_OLD:-}" ]; then
     if ! "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--no-gc-sections"; then
         OLD_NO_NATIVE_GC=1
@@ -215,6 +216,14 @@ if [ -n "${ASTER_OLD:-}" ]; then
     if ! grep -aq "call_obj(env, g_p4_activity, loader_mid" \
             "$ASTER_OLD"; then
         OLD_NO_COROFIX=1
+    fi
+    # Register-common app loader (section 28, 2026-12-15):
+    # p7_register_common used raw FindClass, so a peer first
+    # used on an await worker never registered. The
+    # bootstrap template comment is the capability probe.
+    if ! grep -aq "p7_register_common app-loader FindClass" \
+            "$ASTER_OLD"; then
+        OLD_NO_REGLOADER=1
     fi
 fi
 
@@ -2876,6 +2885,40 @@ if [ -n "${ASTER_OLD:-}" ] && [ "$OLD_NO_COROFIX" -eq 1 ]; then
         fail "old binary unexpectedly has the receiver fix"
     fi
     pass "old binary: getClassLoader on Class object (old-fail shape)"
+fi
+
+# --- 28. register-common app class loader (2026-12-15) -----
+# Probe package on device (NX789J, virtual display, two
+# runs, sha256 07516231...): BENCH probe sync start /
+# async start / before await / sync end / leaf enter /
+# leaf exit (1 ms, Thread.sleep(10) never ran), then no
+# after-await, no async done, no Toast. Root cause:
+# p7_register_common looked the peer class up with raw
+# FindClass, which on an await-pool worker uses the system
+# class loader and cannot see app peer classes. The
+# 安卓线程 holder's first native use is that worker leaf,
+# so registration failed, p7_note_exc set the pending
+# slot, the glue returned without calling, the await
+# wrapper failed the task and the waiter propagated to
+# FAILED silently. Section 27's receiver fix was in
+# p4_find_class_via_loader, which this path never called.
+# Fix: p7_register_common routes through p4_find_class
+# (Activity classloader fallback, worker-safe), keeping
+# the exc-slot failure signal for a truly missing class.
+# Device is the real gate (probe after-await x3 + bench
+# 协程等待 line); this section guards the bootstrap
+# template shape, old binary lacks it.
+grep -aq "p7_register_common app-loader FindClass" "$ASTER" \
+    || fail "p7_register_common does not use the app class loader"
+grep -aq "let cls: ptr = p4_find_class(env, binary);" "$ASTER" \
+    || fail "bootstrap lacks p4_find_class(env, binary) register lookup"
+pass "coroutine fix: peer registration uses app class loader"
+if [ -n "${ASTER_OLD:-}" ] && [ "$OLD_NO_REGLOADER" -eq 1 ]; then
+    if grep -aq "p7_register_common app-loader FindClass" \
+            "$ASTER_OLD"; then
+        fail "old binary unexpectedly has the register loader fix"
+    fi
+    pass "old binary: raw FindClass peer registration (old-fail shape)"
 fi
 
 echo "ALL PASS: check-gc-sections"

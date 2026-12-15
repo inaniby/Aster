@@ -20396,12 +20396,35 @@ fn p7_register_common(env: ptr, class_slot: ptr, binary: ptr,
                       count: i32) : i32 {
     let z: ptr = 0;
     if (load_ptr(class_slot) != z) { return 1; }
-    let find_class: fn(ptr, ptr) : ptr = p4_fn(env, 48);
-    let cls: ptr = find_class(env, binary);
-    if (cls == z || p7_exc_pending(env) != 0) {
-        p7_note_exc(env);
-        p4_show_log(binary);
-        return 0;
+    // p7_register_common app-loader FindClass (worker-safe):
+    // a peer whose first native use is on an await-pool
+    // worker （等待 线程.延时 -> 安卓线程 holder) cannot be
+    // found by raw FindClass there -- a native thread
+    // attached through the VM uses the system class loader,
+    // which cannot see app peer classes. The raw lookup
+    // failed, p7_note_exc set the pending-exception slot,
+    // the leaf glue returned without calling, and the
+    // await wrapper failed the task, so the coroutine
+    // never resumed (probe on device 2026-12-15: leaf
+    // enter/exit in 1 ms, no after-await; section 27's
+    // receiver fix never ran because this path does not
+    // go through p4_find_class). Route through
+    // p4_find_class, whose Activity-classloader fallback
+    // works on every thread; it returns a global ref.
+    let cls: ptr = p4_find_class(env, binary);
+    if (cls == z) {
+        // Preserve the failure signal the raw lookup gave:
+        // p4_find_class cleared its exceptions without
+        // noting the slot, so reproduce the lookup error
+        // for p7_note_exc (a truly missing class throws
+        // again; a race where it now resolves is used).
+        let find_class: fn(ptr, ptr) : ptr = p4_fn(env, 48);
+        cls = find_class(env, binary);
+        if (cls == z || p7_exc_pending(env) != 0) {
+            p7_note_exc(env);
+            p4_show_log(binary);
+            return 0;
+        }
     }
     let new_global: fn(ptr, ptr) : ptr = p4_fn(env, 168);
     let gcls: ptr = new_global(env, cls);
