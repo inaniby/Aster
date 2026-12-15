@@ -70,6 +70,15 @@
 # weak-prunes when registration is unreachable; known_refs and
 # the .t event registry shrink out of .bss (1024 slots, arena
 # lazy allocation at unchanged capacity).
+# Runtime-slim (section 31, 2026-12-15): peephole dead
+# instructions (B .+4, identity MOV Xd,Xd -- the W form is UXTW
+# and stays) and T0 identical-code folding ride the NOP
+# compaction remap; hidden TLS variables leave .dynsym
+# (TLSDESC symbol 0 + addend, the reference-linker hidden form);
+# log-wrapper sinks complete the release log strip; leaf glue
+# DeleteLocalRefs its String argument/result refs;
+# p7_string_dup uses GetStringUTFLength + memcpy; the
+# 安卓窗口 carrier no longer probes libandroid eagerly.
 set -eu
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 cd "$REPO"
@@ -2505,7 +2514,11 @@ if grep -aq "submitGlobal" \
         "$WORK/slim6probe-unzip/lib/arm64-v8a/libslim6probe.so"; then
     fail "slim6probe .so still carries unused submit kinds"
 fi
-grep -aq "g_p7_submit_env" \
+# Kind-2 submit evidence: the Handler post path strings. (This
+# used to grep the TLS name g_p7_submit_env, which only appeared
+# because TLS symbols leaked into .dynsym/.dynstr; section 31
+# hides them, so the name must NOT be the probe any more.)
+grep -aq "android/os/Handler" \
     "$WORK/slim6probe-unzip/lib/arm64-v8a/libslim6probe.so" \
     || fail "slim6probe .so lacks per-kind submit"
 pass "slim6: arsc pruned, shadow gated, submit per-kind, verify PASS"
