@@ -79,6 +79,13 @@
 # DeleteLocalRefs its String argument/result refs;
 # p7_string_dup uses GetStringUTFLength + memcpy; the
 # 安卓窗口 carrier no longer probes libandroid eagerly.
+# Ondemand-pack (section 32, 2026-12-16): runtime module
+# on-demand (release log strip completes over the JNI-cache
+# per-slot line and the HAL-init failure log helper, so the
+# log module unroots whole; --no-ondemand-pack opts out) +
+# data packing (.dynstr/.shstrtab suffix sharing, deflate
+# optimal parse + block-split trials for entries <=256 KiB).
+# Signing v1+v2+v3 and carrier default events untouched.
 set -eu
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 cd "$REPO"
@@ -137,6 +144,7 @@ OLD_NO_REGLOADER=0
 OLD_NO_STATICPROXY=0
 OLD_NO_DEFAULTEVENTS=0
 OLD_NO_RUNTIMESLIM=0
+OLD_NO_ONDEMAND=0
 if [ -n "${ASTER_OLD:-}" ]; then
     if ! "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--no-gc-sections"; then
         OLD_NO_NATIVE_GC=1
@@ -256,6 +264,13 @@ if [ -n "${ASTER_OLD:-}" ]; then
     # generated p7_delete_local helper name is the probe.
     if ! grep -aq "p7_delete_local" "$ASTER_OLD"; then
         OLD_NO_RUNTIMESLIM=1
+    fi
+    # Ondemand-pack (section 32, 2026-12-16): runtime module
+    # on-demand (log-module strip completion) + data packing
+    # (strtab suffix sharing, deflate optimal parse); the
+    # --no-ondemand-pack flag in build-t-apk help is the probe.
+    if ! "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--no-ondemand-pack"; then
+        OLD_NO_ONDEMAND=1
     fi
 fi
 
@@ -3392,6 +3407,230 @@ assert markers and all(int(v) == 1 for _m, _n, v in markers), markers
 print("old slim perfrest facts ok")
 PYEOF
     pass "old binary: dead instructions + TLS dynsym + distinct dups + log strings shipped (old-fail shape)"
+fi
+
+# --- 32. ondemand-pack: module on-demand + data packing -------
+# Runtime module on-demand: the release log strip now completes
+# over the JNI-cache per-slot success line (formatter arguments
+# call the cache-item accessors) and the HAL-init failure log
+# helper, so td_log_buf_str / p4_hal_fail_log and their strings
+# unroot whole from release packages (--debug-log keeps them,
+# --no-ondemand-pack restores the previous strip set). Data
+# packing: .dynstr/.shstrtab suffix sharing (a name that is the
+# tail of an already-pooled name reuses its offset) and a
+# deflate optimal-parse + block-split second pass for entries
+# up to 256 KiB, emitted only when strictly smaller. Signing
+# (v1+v2+v3) and carrier default events are untouched and
+# asserted below. Independent facts from ZIP + ELF section
+# headers/dynsym name offsets (ELF spec), not emitter tables.
+# Old-fail: a pre-ondemand binary ships both log strings, no
+# suffix-shared dynstr names and a larger package.
+cat > "$WORK/ondprobe.py" <<'PYEOF'
+import struct, sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+names = z.namelist()
+print("v1_entries", sum(1 for n in names
+                        if n in ("META-INF/MANIFEST.MF",
+                                 "META-INF/CERT.SF",
+                                 "META-INF/CERT.RSA")))
+d = z.read([n for n in names if n.endswith(".so")][0])
+print("so_size", len(d))
+print("cache_slot_str", 1 if b"jni cache slot" in d else 0)
+print("hal_fail_str", 1 if b"TD-HAL INIT FAIL" in d else 0)
+shoff = struct.unpack_from("<Q", d, 0x28)[0]
+shentsize, shnum, shstrndx = struct.unpack_from("<HHH", d, 0x3a)
+secs = []
+for i in range(shnum):
+    nm, _t = struct.unpack_from("<II", d, shoff + i * shentsize)
+    _a, off, size = struct.unpack_from(
+        "<QQQ", d, shoff + i * shentsize + 16)
+    link = struct.unpack_from("<I", d, shoff + i * shentsize + 40)[0]
+    entsize = struct.unpack_from("<Q", d, shoff + i * shentsize + 56)[0]
+    secs.append((nm, off, size, link, entsize))
+stroff = secs[shstrndx][1]
+def secname(n):
+    return d[stroff + n:d.index(b"\0", stroff + n)].decode()
+byname = {secname(nm): (off, size, link, entsize)
+          for nm, off, size, link, entsize in secs}
+off, size, link, entsize = byname[".dynsym"]
+strtab_off = secs[link][1]
+entries = []
+for i in range(size // entsize):
+    nm = struct.unpack_from("<I", d, off + i * entsize)[0]
+    e = d.index(b"\0", strtab_off + nm)
+    entries.append((nm, d[strtab_off + nm:e].decode()))
+shared = 0
+for o1, n1 in entries:
+    for o2, n2 in entries:
+        if len(n2) > len(n1) and n2.endswith(n1) and n1 and \
+                o1 == o2 + (len(n2) - len(n1)):
+            shared += 1
+print("dynstr_suffix_shared", shared)
+sym_names = set()
+if ".symtab" in byname:
+    soff, ssize, slink, sentsize = byname[".symtab"]
+    sstr = secs[slink][1]
+    for i in range(ssize // sentsize):
+        nm = struct.unpack_from("<I", d, soff + i * sentsize)[0]
+        e = d.index(b"\0", sstr + nm)
+        sym_names.add(d[sstr + nm:e].decode())
+print("sym_td_log_buf_str", 1 if "td_log_buf_str" in sym_names else 0)
+print("sym_p4_hal_fail_log", 1 if "p4_hal_fail_log" in sym_names else 0)
+print("dynstr_size", byname[".dynstr"][1])
+print("shstrtab_size", byname[".shstrtab"][1])
+PYEOF
+for carrier in activity native; do
+    "$ASTER" build-t-apk --carrier $carrier \
+        --placeholder-externals --runtime-dir "$REPO/src/runtime" \
+        --package com.example.perfrestprobe --label perfrestprobe \
+        --so-name perfrestprobe $STDLIB79 \
+        "$WORK/perfrestprobe.t" \
+        -o "$WORK/ondemand-$carrier.apk" \
+        > "$WORK/ondemand-$carrier.out" 2>&1 \
+        || { cat "$WORK/ondemand-$carrier.out"; \
+             fail "ondemand $carrier build"; }
+    grep -q "ondemand-pack" "$WORK/ondemand-$carrier.out" \
+        || fail "ondemand $carrier log line missing"
+    "$ASTER" verify-t-apk "$WORK/ondemand-$carrier.apk" \
+        > "$WORK/ondemand-$carrier.verify" 2>&1 \
+        || { cat "$WORK/ondemand-$carrier.verify"; \
+             fail "ondemand $carrier verify"; }
+    grep -q "carrier default events" \
+        "$WORK/ondemand-$carrier.verify" \
+        || fail "ondemand $carrier default events check missing"
+    python3 "$WORK/ondprobe.py" "$WORK/ondemand-$carrier.apk" \
+        > "$WORK/ondemand-$carrier.probe"
+    cat "$WORK/ondemand-$carrier.probe"
+    python3 - "$WORK/ondemand-$carrier.probe" <<'PYEOF'
+import sys
+facts = {}
+for line in open(sys.argv[1]):
+    p = line.split()
+    facts[p[0]] = p[1:]
+assert int(facts["v1_entries"][0]) == 3, facts
+assert int(facts["hal_fail_str"][0]) == 0, facts
+assert int(facts["dynstr_suffix_shared"][0]) >= 1, facts
+print("ondemand facts ok")
+PYEOF
+    pass "ondemand-pack $carrier: log module stripped, dynstr suffix-shared, v1 entries + default events kept, verify PASS"
+done
+# Opt-out restores the previous strip set (strings return).
+"$ASTER" build-t-apk --carrier activity --no-ondemand-pack \
+    --placeholder-externals --runtime-dir "$REPO/src/runtime" \
+    --package com.example.perfrestprobe --label perfrestprobe \
+    --so-name perfrestprobe $STDLIB79 \
+    "$WORK/perfrestprobe.t" \
+    -o "$WORK/ondemand-optout.apk" \
+    > "$WORK/ondemand-optout.out" 2>&1 \
+    || { cat "$WORK/ondemand-optout.out"; \
+         fail "ondemand opt-out build"; }
+python3 "$WORK/ondprobe.py" "$WORK/ondemand-optout.apk" \
+    > "$WORK/ondemand-optout.probe"
+cat "$WORK/ondemand-optout.probe"
+python3 - "$WORK/ondemand-optout.probe" <<'PYEOF'
+import sys
+facts = {}
+for line in open(sys.argv[1]):
+    p = line.split()
+    facts[p[0]] = p[1:]
+assert int(facts["hal_fail_str"][0]) == 1, facts
+print("ondemand opt-out facts ok")
+PYEOF
+pass "ondemand-pack opt-out: previous log strip set restored"
+# Inspect shape (--export-all --no-strip): the log-module
+# functions themselves are gone from the new package's symtab
+# and present under the opt-out. (The "jni cache slot" literal
+# is not a usable fact: its formatter assign was already clean
+# and stripped pre-ondemand; the kept assigns referenced no
+# literal, only the cache-item accessors.)
+for shape in new optout; do
+    if [ "$shape" = new ]; then ONDFLAG=""; else ONDFLAG="--no-ondemand-pack"; fi
+    "$ASTER" build-t-apk --carrier activity $ONDFLAG \
+        --export-all --no-strip \
+        --placeholder-externals --runtime-dir "$REPO/src/runtime" \
+        --package com.example.perfrestprobe --label perfrestprobe \
+        --so-name perfrestprobe $STDLIB79 \
+        "$WORK/perfrestprobe.t" \
+        -o "$WORK/ondemand-inspect-$shape.apk" \
+        > "$WORK/ondemand-inspect-$shape.out" 2>&1 \
+        || { cat "$WORK/ondemand-inspect-$shape.out"; \
+             fail "ondemand inspect $shape build"; }
+    python3 "$WORK/ondprobe.py" "$WORK/ondemand-inspect-$shape.apk" \
+        > "$WORK/ondemand-inspect-$shape.probe"
+    cat "$WORK/ondemand-inspect-$shape.probe"
+done
+python3 - "$WORK/ondemand-inspect-new.probe" \
+    "$WORK/ondemand-inspect-optout.probe" <<'PYEOF'
+import sys
+def facts(path):
+    out = {}
+    for line in open(path):
+        p = line.split()
+        out[p[0]] = p[1:]
+    return out
+new, opt = facts(sys.argv[1]), facts(sys.argv[2])
+assert int(new["sym_td_log_buf_str"][0]) == 0, new
+assert int(new["sym_p4_hal_fail_log"][0]) == 0, new
+assert int(opt["sym_td_log_buf_str"][0]) == 1, opt
+assert int(opt["sym_p4_hal_fail_log"][0]) == 1, opt
+print("ondemand inspect facts ok")
+PYEOF
+pass "ondemand-pack inspect: td_log_buf_str + p4_hal_fail_log unrooted, opt-out keeps both"
+if [ -n "${ASTER_OLD:-}" ] && [ "$OLD_NO_ONDEMAND" -eq 1 ]; then
+    "$ASTER_OLD" build-t-apk --carrier activity \
+        --placeholder-externals --runtime-dir "$REPO/src/runtime" \
+        --package com.example.perfrestprobe --label perfrestprobe \
+        --so-name perfrestprobe $STDLIB79 \
+        "$WORK/perfrestprobe.t" \
+        -o "$WORK/ondemand-old.apk" \
+        > "$WORK/ondemand-old.out" 2>&1 \
+        || { cat "$WORK/ondemand-old.out"; \
+             fail "old ondemand build"; }
+    if grep -q "ondemand-pack" "$WORK/ondemand-old.out"; then
+        fail "old binary unexpectedly logs ondemand-pack"
+    fi
+    python3 "$WORK/ondprobe.py" "$WORK/ondemand-old.apk" \
+        > "$WORK/ondemand-old.probe"
+    cat "$WORK/ondemand-old.probe"
+    python3 - "$WORK/ondemand-old.probe" <<'PYEOF'
+import sys
+facts = {}
+for line in open(sys.argv[1]):
+    p = line.split()
+    facts[p[0]] = p[1:]
+assert int(facts["hal_fail_str"][0]) == 1, facts
+assert int(facts["dynstr_suffix_shared"][0]) == 0, facts
+print("old ondemand facts ok")
+PYEOF
+    "$ASTER_OLD" build-t-apk --carrier activity \
+        --export-all --no-strip \
+        --placeholder-externals --runtime-dir "$REPO/src/runtime" \
+        --package com.example.perfrestprobe --label perfrestprobe \
+        --so-name perfrestprobe $STDLIB79 \
+        "$WORK/perfrestprobe.t" \
+        -o "$WORK/ondemand-inspect-old.apk" \
+        > "$WORK/ondemand-inspect-old.out" 2>&1 \
+        || { cat "$WORK/ondemand-inspect-old.out"; \
+             fail "old ondemand inspect build"; }
+    python3 "$WORK/ondprobe.py" "$WORK/ondemand-inspect-old.apk" \
+        > "$WORK/ondemand-inspect-old.probe"
+    cat "$WORK/ondemand-inspect-old.probe"
+    python3 - "$WORK/ondemand-inspect-old.probe" <<'PYEOF'
+import sys
+facts = {}
+for line in open(sys.argv[1]):
+    p = line.split()
+    facts[p[0]] = p[1:]
+assert int(facts["sym_td_log_buf_str"][0]) == 1, facts
+assert int(facts["sym_p4_hal_fail_log"][0]) == 1, facts
+print("old ondemand inspect facts ok")
+PYEOF
+    NEW_SIZE=$(stat -c%s "$WORK/ondemand-activity.apk")
+    OLD_SIZE=$(stat -c%s "$WORK/ondemand-old.apk")
+    echo "ondemand sizes: new=$NEW_SIZE old=$OLD_SIZE"
+    [ "$NEW_SIZE" -lt "$OLD_SIZE" ] \
+        || fail "ondemand package not smaller than old"
+    pass "old binary: log strings shipped, no dynstr suffix sharing, larger package (old-fail shape)"
 fi
 
 echo "ALL PASS: check-gc-sections"

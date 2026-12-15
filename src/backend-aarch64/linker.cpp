@@ -3332,8 +3332,27 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     }
 
     // ---- .dynstr / .dynsym naming ------------------------------------------------------------
+    // Data packing (2026-12-16): suffix sharing -- a name that
+    // already occurs in the pool ending at a NUL (exact repeat,
+    // or the tail of a longer name, e.g. "_nativeRegister"
+    // peer entries, ".so" needed names) reuses that offset
+    // instead of appending a second copy, the same merge GNU
+    // ld applies to string tables. The scan is bounded to
+    // pools under 64 KiB (release packages are ~2 KiB); a
+    // whole-library export-all pool past that appends as
+    // before, so link time stays linear where it matters.
     std::string dynstr(1,'\0');
-    auto addDynStr=[&](const std::string& s)->uint32_t{uint32_t o=(uint32_t)dynstr.size();dynstr+=s;dynstr.push_back('\0');return o;};
+    auto addDynStr=[&](const std::string& s)->uint32_t{
+        if(s.size()>=2&&dynstr.size()<65536){
+            size_t at=0;
+            while((at=dynstr.find(s,at))!=std::string::npos){
+                if(at+s.size()<dynstr.size()&&dynstr[at+s.size()]=='\0')
+                    return (uint32_t)at;
+                at++;
+            }
+        }
+        uint32_t o=(uint32_t)dynstr.size();dynstr+=s;dynstr.push_back('\0');return o;
+    };
     std::vector<uint32_t> expName(nExp),glName(nDef),tlsName(nTls),ifName(nIF),ioName(nIO);
     for(size_t i=0;i<nExp;++i)expName[i]=addDynStr(spec.exports[i].name);
     for(size_t i=0;i<nDef;++i)if(globalExported[i])glName[i]=addDynStr(globals[i].name);
@@ -3385,7 +3404,20 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     const uint16_t S_TDATA=hasTdata?addSec(".tdata"):0,S_TBSS=hasTbss?addSec(".tbss"):0;
     const uint16_t shnum=(uint16_t)shnames.size();
     std::string shstr(1,'\0');std::vector<uint32_t> shNameOff(shnum,0);
-    for(uint16_t i=1;i<shnum;++i){shNameOff[i]=(uint32_t)shstr.size();shstr+=shnames[i];shstr.push_back('\0');}
+    for(uint16_t i=1;i<shnum;++i){
+        // Suffix sharing as in .dynstr above (".dynsym" tail
+        // ".symtab" is not present, but ".rela.dyn"/".dyn"
+        // style tails and exact repeats fold).
+        const std::string& s=shnames[i];uint32_t off=0;bool shared=false;
+        if(s.size()>=2){size_t at=0;
+            while((at=shstr.find(s,at))!=std::string::npos){
+                if(at+s.size()<shstr.size()&&shstr[at+s.size()]=='\0'){
+                    off=(uint32_t)at;shared=true;break;}
+                at++;
+            }}
+        if(!shared){off=(uint32_t)shstr.size();shstr+=s;shstr.push_back('\0');}
+        shNameOff[i]=off;
+    }
 
     // ---- fixed layout (link-time vaddr == file offset, load base 0) ---------------------------
     // Compact: .text starts right after ehdr+phdrs (the first

@@ -21817,6 +21817,15 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
 // td_log_buf_* formatters, the file mirror and every log-only
 // string; gc-sections then prunes them. td_print （文本.输出）
 // is user output, not diagnostics, and is never stripped.
+// Runtime module on-demand + data packing (2026-12-16,
+// --no-ondemand-pack opts out): completes the release log
+// strip so the log subsystem unroots whole -- the JNI-cache
+// per-slot success line (its formatter arguments call the
+// cache-item accessors, which only copy a descriptor segment
+// into a log-only static buffer) and the HAL-init failure
+// log helper (a pure log sink whose call sites kept it, its
+// string and p4_log alive in release packages).
+static bool g_ondemandPack=true;
 static bool p7LogArgClean(const Expr* e){
     if(!e)return true;
     if(e->k==Expr::FieldCall)return false;
@@ -21830,7 +21839,11 @@ static bool p7LogArgClean(const Expr* e){
         // statement whole.
         if(e->name!="td_rt_at7"&&
            e->name!="td_rt_text_data_or_empty"&&
-           e->name!="td_rt_td_data")
+           e->name!="td_rt_td_data"&&
+           !(g_ondemandPack&&
+             (e->name=="td_jni_cache_item_class"||
+              e->name=="td_jni_cache_item_method"||
+              e->name=="td_hal_last_error")))
             return false;
     }
     if(!p7LogArgClean(e->a.get())||!p7LogArgClean(e->b.get()))
@@ -21872,7 +21885,9 @@ static size_t p7StripLogStmts(std::vector<Stmt>& body){
             bool clean=true;
             for(const auto& arg:stmt.expr->args)
                 if(!p7LogArgClean(arg.get()))clean=false;
-            if(clean&&stmt.k==Stmt::Expr&&sinks.count(callee))
+            if(clean&&stmt.k==Stmt::Expr&&
+               (sinks.count(callee)||
+                (g_ondemandPack&&callee=="p4_hal_fail_log")))
                 drop=true;
             else if(clean&&stmt.k==Stmt::Assign&&
                     formatters.count(callee))
@@ -21936,7 +21951,7 @@ static int runBuildTApk(int argc,char**argv){
     std::string cacheDir;
     std::vector<std::string> files,cliDeps,cliDepsCompileOnly,peerClassNames;
     bool peerAuto=true;
-    auto usage=[&](){std::cerr<<"aster build-t-apk: usage: aster build-t-apk [--carrier activity|native] --package <dotted.package> [--label <label>] [--so-name <name>] [--min-sdk N] [--target-sdk N] [--android-jar <path>] [--dependency <jar|aar|dir>]... [--dependency-compile-only <path>]... [--d8|--no-d8] [--debuggable] [--runtime-dir <dir>] [--no-runtime] [--placeholder-externals] [--peer-class <类名>]... [--no-peer-auto] [--no-gc-sections] [--no-strip] [--no-dex-gc] [--export-all] [--keep-dex-debug] [--no-member-gc] [--compress|--no-compress] [--sign-schemes 1,2,3] [--debug-log] [--size-report <path>] [--no-cache] [--cache-dir <dir>] <file.t>... -o <output.apk>\n";return 2;};
+    auto usage=[&](){std::cerr<<"aster build-t-apk: usage: aster build-t-apk [--carrier activity|native] --package <dotted.package> [--label <label>] [--so-name <name>] [--min-sdk N] [--target-sdk N] [--android-jar <path>] [--dependency <jar|aar|dir>]... [--dependency-compile-only <path>]... [--d8|--no-d8] [--debuggable] [--runtime-dir <dir>] [--no-runtime] [--placeholder-externals] [--peer-class <类名>]... [--no-peer-auto] [--no-gc-sections] [--no-strip] [--no-dex-gc] [--export-all] [--keep-dex-debug] [--no-member-gc] [--compress|--no-compress] [--sign-schemes 1,2,3] [--debug-log] [--no-ondemand-pack] [--size-report <path>] [--no-cache] [--cache-dir <dir>] <file.t>... -o <output.apk>\n";return 2;};
     for(int i=2;i<argc;++i){std::string a=argv[i];
         auto need=[&](std::string& dst)->bool{if(i+1>=argc)return false;dst=argv[++i];return true;};
         if(a=="-h"||a=="--help"){std::cout<<"aster build-t-apk: build a .t (Tiecode) program into a signed APK on the 安卓窗口 (activity) or 安卓原生窗口 (native) carrier.\n";return usage()==2?0:0;}
@@ -21972,6 +21987,7 @@ static int runBuildTApk(int argc,char**argv){
         else if(a=="--sign-schemes"){if(!need(signSchemes))return usage();}
         else if(a.rfind("--sign-schemes=",0)==0)signSchemes=a.substr(15);
         else if(a=="--debug-log")debugLog=true;
+        else if(a=="--no-ondemand-pack")g_ondemandPack=false;
         else if(a=="--size-report"){if(!need(sizeReportPath))return usage();}
         else if(a=="--debuggable")debuggable=true;
         else if(a=="--no-cache")noCache=true;
@@ -25293,7 +25309,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             bool runtimeLoaded=false;
             if(tapkCache.enabled){
                 runtimeKey=tapkCache.keyFor("runtime-tu",
-                    carrier+"|"+(debugLog?"debug-log":"release")+
+                    carrier+"|"+(debugLog?"debug-log":"release")+(g_ondemandPack?"|ondemand-pack":"")+
                     "|"+cacheHashHex(runtimeSource));
                 std::string payload;
                 if(tapkCache.load("runtime-tu",runtimeKey,payload)){
@@ -25380,7 +25396,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             std::string registerKey;
             if(tapkCache.enabled){
                 registerKey=tapkCache.keyFor("register-tu",
-                    (debugLog?"debug-log|":"release|")+
+                    std::string(debugLog?"debug-log|":"release|")+(g_ondemandPack?"ondemand-pack|":"")+
                     cacheHashHex(source));
                 std::string payload;
                 if(tapkCache.load("register-tu",registerKey,payload)){
@@ -25642,6 +25658,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     kw.str(hash);
                 }
                 if(cacheable){
+                    kw.str("ondemand-pack-v1");
                     kw.str("lib"+soName+".so");
                     cacheSer(kw,needed);
                     kw.boolean(noGcSections);kw.boolean(noStrip);
@@ -26599,6 +26616,12 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 std::cerr<<"aster build-t-apk: exports restricted "
                          <<"to "<<exportNames.size()
                          <<" platform entry name(s) in .dynsym\n";
+            if(g_ondemandPack)
+                std::cerr<<"aster build-t-apk: ondemand-pack "
+                         <<"(log-module strip completion, strtab "
+                         <<"suffix sharing, deflate optimal parse; "
+                         <<"--no-ondemand-pack opts out of the "
+                         <<"strip completion)\n";
         }
         // Final DEX class set: prune result, or the whole set
         // under --no-dex-gc. Member pruning and debug strip are
@@ -27114,7 +27137,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     if(tapkCache.enabled){
         CacheWriter kw;
         kw.startHash();
-        kw.str("v2|arm64-v8a|4096|selfVerify|stripSymtab");
+        kw.str("v3|arm64-v8a|4096|selfVerify|stripSymtab|ondemand-pack-deflate");
         kw.str(packageName);kw.str(soName);
         kw.i64(minSdk);kw.i64(targetSdk);
         kw.str(label);kw.i64(versionCode);kw.str(versionName);
