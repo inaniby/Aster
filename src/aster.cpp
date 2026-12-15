@@ -15492,6 +15492,18 @@ fn __aster_cn_t_text_to_object(text: ptr) : ptr {
 // (集合<文本>.添加成员): a local ref the caller deletes after
 // the leaf call. The global form above leaks one global ref per
 // element and overflows the global table at bench scale.
+// Intern cache (2026-12-15, 集合 156ms vs 结绳 7ms): the last
+// converted text is kept as one global jstring + native copy.
+// A repeat conversion of equal text (the common loop-over-
+// literal shape) returns the cached global ref instead of
+// NewStringUTF + DeleteLocalRef per element; delete-local on
+// the cached ref is a no-op. The reverse conversion
+// (object-to-text) IsSameObject-probes the cache and returns
+// the native copy, skipping IsInstanceOf + GetStringUTFChars
+// + copy + release. One entry only: a different text replaces
+// it (old global ref released), so no unbounded growth.
+let g_p7_intern_text: ptr = ptr(0);
+let g_p7_intern_ref: ptr = ptr(0);
 fn __aster_cn_t_text_to_object_local(text: ptr) : ptr {
     let z: ptr = 0;
     if (text == z) { return z; }
@@ -15500,11 +15512,39 @@ fn __aster_cn_t_text_to_object_local(text: ptr) : ptr {
         p4_show_log("p7 text-to-object-local: no JNIEnv, null");
         return z;
     }
-    return p7_note_known_ref(p7_jstring(env, text));
+    if (g_p7_intern_ref != z &&
+        p7_str_eq(g_p7_intern_text, text) != 0) {
+        return g_p7_intern_ref;
+    }
+    let local: ptr = p7_jstring(env, text);
+    if (local == z) { return z; }
+    let ref: ptr = p7_global_ref(env, local);
+    let del: fn(ptr, ptr) : void = p4_fn(env, 184);
+    del(env, local);
+    if (ref == z) { return z; }
+    if (g_p7_intern_ref != z) {
+        let delg: fn(ptr, ptr) : void = p4_fn(env, 176);
+        delg(env, g_p7_intern_ref);
+    }
+    let nbytes: i64 = 0;
+    while (load_u8(text + i32(nbytes)) != 0) {
+        nbytes = nbytes + 1;
+    }
+    let copy: ptr = td_alloc(nbytes + 1);
+    let i: i64 = 0;
+    while (i < nbytes) {
+        store_u8(copy + i32(i), load_u8(text + i32(i)));
+        i = i + 1;
+    }
+    store_u8(copy + i32(nbytes), 0);
+    g_p7_intern_text = copy;
+    g_p7_intern_ref = ref;
+    return ref;
 }
 fn __aster_cn_t_delete_local_ref(obj: ptr) : void {
     let z: ptr = 0;
     if (obj == z) { return; }
+    if (obj == g_p7_intern_ref) { return; }
     let env: ptr = p7_env_current();
     if (env == z) { return; }
     // DeleteLocalRef index 23 offset 184 (NDK jni.h, asserted by
@@ -15586,6 +15626,17 @@ fn __aster_cn_t_object_to_text(obj: ptr) : ptr {
         return "";
     }
     let target: ptr = p7_java_of_native(obj);
+    // Intern-cache hit (see text-to-object-local): the element
+    // is the very String the add path interned, so the native
+    // copy is already known. IsSameObject index 24 offset 192
+    // (NDK jni.h, between DeleteLocalRef 184 and AllocObject
+    // 200). Only noted refs are probed (round-3 rule).
+    if (g_p7_intern_ref != z && p7_is_known_ref(target) != 0) {
+        let same: fn(ptr, ptr, ptr) : i32 = p4_fn(env, 192);
+        if (same(env, target, g_p7_intern_ref) != 0) {
+            return g_p7_intern_text;
+        }
+    }
     if (p7_is_known_ref(target) == 0) {
         p4_show_log("p7 object-to-text: unnoted value (native half with no Java half), empty");
         return "";

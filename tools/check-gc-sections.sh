@@ -2226,4 +2226,27 @@ if [ -n "${ASTER_OLD:-}" ]; then
     fi
 fi
 
+# --- 22. 集合 text intern cache (2026-12-15) ------------------
+# Bench item 4 after section 20/21: 156 ms vs Tiecode 7 ms.
+# Every add paid NewStringUTF + DeleteLocalRef and every get
+# paid IsInstanceOf + GetStringUTFChars + copy + release for
+# the same literal element. The last converted text is now
+# interned as one global jstring + native copy: repeat adds
+# return the cached ref (delete-local is a no-op on it) and
+# gets IsSameObject-probe (offset 192) and return the copy.
+# One entry, replaced (old global released) on a different
+# text. Device timing is the real gate; this section guards
+# the mechanism's presence in the compiler and its absence
+# in the old binary, plus collectionprobe verify above.
+for marker in g_p7_intern_text g_p7_intern_ref; do
+    grep -aq "$marker" "$ASTER" \
+        || fail "compiler lacks intern cache marker $marker"
+done
+pass "集合 text intern cache present (add reuse + get IsSameObject)"
+if [ -n "${ASTER_OLD:-}" ]; then
+    if ! grep -aq "g_p7_intern_ref" "$ASTER_OLD"; then
+        pass "old binary: no intern cache (old-fail shape)"
+    fi
+fi
+
 echo "ALL PASS: check-gc-sections"
