@@ -136,7 +136,7 @@ void td_register_carrier_natives(void) {
 #ifdef C_REF
 static void td_register_js_methods(void) {
 #else
-void td_register_js_methods(void) {
+void td_register_js_methods_maybe(void) {
 #endif
   printf("R7 register_js_methods\n");
   fflush(stdout);

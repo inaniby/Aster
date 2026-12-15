@@ -2253,6 +2253,11 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
             cand = prev[size_t(cand)];
         }
     };
+    // Data packing (2026-12-16): entries up to 256 KiB (every
+    // template .so/dex/manifest) get an optimal-parse second
+    // pass and block-split trials below; larger entries keep
+    // the streaming greedy shape (bounded memory/time).
+    const bool optimal = n <= 262144;
     BitWriter bw;
     std::vector<Symbol> syms;
     syms.reserve(65536);
@@ -2260,6 +2265,7 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
     int pendingLen = 0, pendingDist = 0;
     bool havePending = false;
     auto flushBlock = [&](bool finalBlock) {
+        if (optimal && !finalBlock) return;  // keep whole parse
         emitBlock(bw, syms, finalBlock);
         syms.clear();
     };
@@ -2309,11 +2315,139 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
         }
         if (syms.size() >= 65536) flushBlock(false);
     }
-    flushBlock(true);
-    bw.finish();
-    if (bw.out.empty())
-        throw Error("build-apk: deflate of " + what + " produced no output");
-    return bw.out;
+    if (!optimal) {
+        flushBlock(true);
+        bw.finish();
+        if (bw.out.empty())
+            throw Error("build-apk: deflate of " + what +
+                        " produced no output");
+        return bw.out;
+    }
+    // Emit with block-split trials: a split pays a second
+    // dynamic header but lets each half's Huffman lengths fit
+    // its own symbol mix (.text vs .rodata/.data in a .so).
+    // Trial both shapes on copies of the bit writer and keep
+    // the smaller byte count; depth-capped, whole wins ties.
+    std::function<void(BitWriter&, const Symbol*, size_t, bool, int)>
+        emitBest = [&](BitWriter& w, const Symbol* s, size_t cnt,
+                       bool finalBlock, int depth) {
+            if (cnt < 4096 || depth >= 3) {
+                std::vector<Symbol> v(s, s + cnt);
+                emitBlock(w, v, finalBlock);
+                return;
+            }
+            BitWriter whole = w;
+            {
+                std::vector<Symbol> v(s, s + cnt);
+                emitBlock(whole, v, finalBlock);
+            }
+            BitWriter split = w;
+            emitBest(split, s, cnt / 2, false, depth + 1);
+            emitBest(split, s + cnt / 2, cnt - cnt / 2, finalBlock,
+                     depth + 1);
+            w = split.out.size() < whole.out.size() ? split : whole;
+        };
+    auto emitAll = [&](const std::vector<Symbol>& v) {
+        BitWriter w;
+        emitBest(w, v.data(), v.size(), true, 0);
+        w.finish();
+        return w.out;
+    };
+    std::vector<uint8_t> best = emitAll(syms);
+    // Optimal parse: longest match per position (fresh hash
+    // chains), then DP over literal vs match-of-any-length
+    // priced with the greedy parse's Huffman lengths; one
+    // reprice iteration with the DP parse's own lengths. A
+    // match truncated to a shorter length at the same distance
+    // is always a legal candidate, so the DP explores every
+    // length the longest match admits. Only a strictly smaller
+    // emitted stream replaces the greedy one (fail-closed: the
+    // caller also round-trips through inflate before signing).
+    {
+        std::fill(head.begin(), head.end(), -1);
+        std::fill(prev.begin(), prev.end(), -1);
+        std::vector<int> mLen(n, 0), mDist(n, 0);
+        for (size_t pos = 0; pos < n; pos++) {
+            findMatch(pos, mLen[pos], mDist[pos]);
+            insert(pos);
+        }
+        auto lengthsOf = [&](const std::vector<Symbol>& v,
+                             uint8_t* litLen, uint8_t* distLen) {
+            uint32_t litFreq[288] = {}, distFreq[30] = {};
+            for (const Symbol& s : v) {
+                litFreq[s.lit]++;
+                if (s.lit >= 257) distFreq[s.dist]++;
+            }
+            litFreq[256]++;
+            bool anyDist = false;
+            for (int k = 0; k < 30; k++)
+                if (distFreq[k]) anyDist = true;
+            if (!anyDist) distFreq[0] = 1;
+            codeLengths(litFreq, 288, 15, litLen);
+            codeLengths(distFreq, 30, 15, distLen);
+            // A symbol the greedy parse never used can still be
+            // the DP's cheapest literal/match; price unused
+            // symbols at the fixed-Huffman length so the DP
+            // never sees a zero (free) cost.
+            for (int k = 0; k < 288; k++)
+                if (!litLen[k])
+                    litLen[k] = uint8_t(k < 144 ? 8 : k < 256 ? 9
+                                                : k < 280 ? 7 : 8);
+            for (int k = 0; k < 30; k++)
+                if (!distLen[k]) distLen[k] = 5;
+        };
+        std::vector<Symbol> cur = syms;
+        for (int iter = 0; iter < 2; iter++) {
+            uint8_t litLen[288], distLen[30];
+            lengthsOf(cur, litLen, distLen);
+            std::vector<int> cost(n + 1, 0), choiceLen(n, 0);
+            for (size_t pos = n; pos-- > 0;) {
+                int bestCost = litLen[p[pos]] + cost[pos + 1];
+                int bestLen = 0;
+                int maxL = mLen[pos];
+                if (maxL >= 3) {
+                    int dev;
+                    int dc = distCode(mDist[pos], dev);
+                    int distCost = distLen[dc] + kDistExtra[dc];
+                    for (int len = 3; len <= maxL; len++) {
+                        int lev;
+                        int lc = lengthCode(len, lev);
+                        int c = litLen[lc] + kLenExtra[lc - 257] +
+                                distCost + cost[pos + size_t(len)];
+                        if (c < bestCost) {
+                            bestCost = c;
+                            bestLen = len;
+                        }
+                    }
+                }
+                cost[pos] = bestCost;
+                choiceLen[pos] = bestLen;
+            }
+            std::vector<Symbol> dp;
+            dp.reserve(cur.size());
+            for (size_t pos = 0; pos < n;) {
+                int len = choiceLen[pos];
+                if (len >= 3) {
+                    int lev, dev;
+                    int lc = lengthCode(len, lev);
+                    int dc = distCode(mDist[pos], dev);
+                    dp.push_back({uint16_t(lc), uint16_t(dc),
+                                  uint16_t(lev), uint16_t(dev)});
+                    pos += size_t(len);
+                } else {
+                    dp.push_back({uint16_t(p[pos]), 0, 0, 0});
+                    pos++;
+                }
+            }
+            std::vector<uint8_t> out = emitAll(dp);
+            if (out.size() < best.size()) best = out;
+            cur = dp;
+        }
+    }
+    if (best.empty())
+        throw Error("build-apk: deflate of " + what +
+                    " produced no output");
+    return best;
 }
 
 // Inflate (RFC 1951). Returns false on any malformed stream.

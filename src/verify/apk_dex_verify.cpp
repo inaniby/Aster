@@ -4402,7 +4402,7 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
     uint16_t phEntSize = b.u16(54);
     uint16_t phNum = b.u16(56);
     std::vector<ElfLoad> loads;
-    uint64_t dynOff = 0, dynFilesz = 0;
+    uint64_t dynOff = 0, dynFilesz = 0, tlsMemsz = 0;
     bool phOk = phEntSize >= 56 && b.ok(size_t(phOff), size_t(phNum) * phEntSize);
     if (phOk) {
         for (uint16_t i = 0; i < phNum; i++) {
@@ -4414,6 +4414,7 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
             if (ptype == 1)  // PT_LOAD
                 loads.push_back({off, vaddr, filesz, pflags});
             if (ptype == 2) { dynOff = off; dynFilesz = filesz; }   // PT_DYNAMIC
+            if (ptype == 7) tlsMemsz = b.u64(p + 40);   // PT_TLS p_memsz
         }
     }
     ck.check(name + " program headers", phOk && !loads.empty() && dynOff != 0,
@@ -4531,7 +4532,7 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
     // GC entry roots (gc-sections): a .t carrier .so must export the
     // names the platform resolves by lookup — ANativeActivity_
     // onCreate, JNI_OnLoad when the runtime/HAL is linked
-    // (td_hal_targets present), and the eleven Java_<pkg>_
+    // (td_hal_targets present), and the Java_<pkg>_
     // TieDirectActivity_nativeOn* fallbacks ART binds by name when
     // RegisterNatives does not. Names are derived here from the
     // manifest package with the JNI escaping rules (JNI spec,
@@ -4571,7 +4572,12 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
             "nativeOnKeyEvent", "nativeOnPermissionResult",
             "nativeOnActivityResult", "nativeOnTaskEvent",
             "nativeOnBroadcast", "nativeOnUiResume",
-            "nativeOnFrame"};
+            "nativeOnFrame", "nativeOnResume", "nativeOnPause",
+            "nativeOnStop", "nativeOnRestart",
+            "nativeOnBackPressed",
+            "nativeOnConfigurationChanged",
+            "nativeOnCreateOptionsMenu",
+            "nativeOnOptionsItemSelected"};
         std::vector<std::string> roots = {"ANativeActivity_onCreate"};
         if (definedSet.count("td_hal_targets"))
             roots.push_back("JNI_OnLoad");
@@ -4665,7 +4671,13 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
     //    descriptor, it is not the glibc behaviour, so the model is
     //    banned here rather than re-trusted.
     //  - Every R_AARCH64_TLSDESC (1031) descriptor relocation must
-    //    reference a defined STT_TLS dynsym entry.
+    //    either reference a defined STT_TLS dynsym entry (exported
+    //    variable, addend 0, st_value = block offset) or carry
+    //    symbol index 0 with an addend inside the PT_TLS block
+    //    (hidden variable -- the form aarch64-linux-gnu-gcc
+    //    -mtls-dialect=desc and clang --target=aarch64-linux-
+    //    android30 emit for visibility("hidden") TLS, checked
+    //    2026-12-15; no dynsym entry exists to reference).
     // Scan both relocation tables straight from the dynamic tags and
     // resolve symbol indices against DT_SYMTAB, per the ELF spec.
     // Parse both relocation tables once; the TLS check below and
@@ -4724,10 +4736,13 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
                     }
                     badGdCount++;
                 } else if (type == 1031) {
-                    // TLSDESC: symbol must be a defined STT_TLS
-                    // (type 6, shndx != SHN_UNDEF) dynsym entry.
+                    // TLSDESC: defined STT_TLS dynsym entry
+                    // (type 6, shndx != SHN_UNDEF), or the hidden
+                    // form -- symbol 0, addend a block offset
+                    // inside PT_TLS p_memsz.
                     gdCount++;
-                    bool symOk = false;
+                    bool symOk = symIdx == 0 && rel.addend >= 0 &&
+                                 uint64_t(rel.addend) < tlsMemsz;
                     if (symIdx != 0 && symIdx < symCount &&
                         syment >= 24) {
                         size_t sp = size_t(symOff + symIdx * syment);
@@ -4764,9 +4779,11 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
                                        num(gdCount) +
                                        " TLS descriptor relocation(s) "
                                        "are trad global-dynamic "
-                                       "(DTPMOD64/DTPREL64) or do not "
-                                       "reference a defined STT_TLS "
-                                       "symbol, first at offset " +
+                                       "(DTPMOD64/DTPREL64) or are "
+                                       "neither a defined STT_TLS "
+                                       "reference nor the hidden "
+                                       "symbol-0/addend-in-PT_TLS "
+                                       "form, first at offset " +
                                        num(firstBadOff) +
                                        " symbol index " +
                                        num(firstBadSym) +
@@ -4779,8 +4796,8 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
                                        (gdCount
                                             ? "; " + num(gdCount) +
                                                   " TLSDESC relocation(s) "
-                                                  "reference defined "
-                                                  "STT_TLS symbols"
+                                                  "in defined-STT_TLS or "
+                                                  "hidden symbol-0 form"
                                             : "") +
                                        "; dlopen-safe TLS model");
     }
@@ -6010,6 +6027,60 @@ Report verifyApk(const std::string& path,
                 detail += "; +" + num(missing.size() - 6) + " more";
         }
         ck.check("dex gc roots", missing.empty(), detail);
+        // Default window-event surface (2026-12-15 audit): the
+        // carrier Activity must override the full default-event
+        // set the 结绳 窗口 class declares (Android Activity
+        // API: lifecycle, back, configuration, menu, dispatch),
+        // or framework callbacks silently never reach the user
+        // window. Derived from the Activity API, not the
+        // emitter table; a trimmed carrier fails by name.
+        if (carrierExpected && defined.count(carrier)) {
+            static const char* const kDefaultEvents[][2] = {
+                {"onCreate", "(Landroid/os/Bundle;)V"},
+                {"onStart", "()V"},
+                {"onRestart", "()V"},
+                {"onResume", "()V"},
+                {"onPause", "()V"},
+                {"onStop", "()V"},
+                {"onDestroy", "()V"},
+                {"onBackPressed", "()V"},
+                {"onConfigurationChanged",
+                 "(Landroid/content/res/Configuration;)V"},
+                {"onCreateOptionsMenu", "(Landroid/view/Menu;)Z"},
+                {"onOptionsItemSelected",
+                 "(Landroid/view/MenuItem;)Z"},
+                {"onActivityResult",
+                 "(IILandroid/content/Intent;)V"},
+                {"onRequestPermissionsResult",
+                 "(I[Ljava/lang/String;[I)V"},
+                {"dispatchKeyEvent", "(Landroid/view/KeyEvent;)Z"},
+                {"dispatchTouchEvent",
+                 "(Landroid/view/MotionEvent;)Z"},
+            };
+            const DefinedClass* carrierClass = nullptr;
+            for (const auto& dc : ck.definedClasses)
+                if (dc.binary == carrier) carrierClass = &dc;
+            std::string absent;
+            size_t present = 0;
+            for (const auto& want : kDefaultEvents) {
+                bool found = false;
+                if (carrierClass)
+                    for (const auto& m : carrierClass->methods)
+                        if (m.name == want[0] &&
+                            m.descriptor == want[1] && m.hasCode)
+                            found = true;
+                if (found) ++present;
+                else absent += (absent.empty() ? "" : ", ") +
+                               std::string(want[0]);
+            }
+            ck.check("carrier default events", absent.empty(),
+                     absent.empty()
+                         ? num(present) +
+                               " default-event override(s) defined "
+                               "with code"
+                         : "missing default-event override(s): " +
+                               absent);
+        }
     }
 
     // Native libraries.

@@ -244,6 +244,34 @@ std::vector<DexClass> buildCarrierClasses(const CarrierOptions& options) {
         activity.methods.push_back(
             method("onStart", "()V", kProtected, 3, 1, 2, std::move(b)));
     }
+    // Default window events (2026-12-15 audit): the 结绳 窗口
+    // class overrides the full Activity lifecycle surface and
+    // the framework dispatches to it because the user window IS
+    // the Activity. Here the carrier is the Activity and the
+    // window peer is a separate object, so every default event
+    // the carrier does not override is silently lost (onResume/
+    // onPause/onStop/onRestart/onConfigurationChanged/menu/
+    // onBackPressed were missing; only onCreate/onStart/
+    // onDestroy/dispatch*/permission/activity-result existed).
+    // Restore the whole surface: super first (the 结绳 @code
+    // order), then native, which dispatches to the entry
+    // window's event handler when one is defined and is a no-op
+    // otherwise -- trimming must never remove a default event.
+    auto lifecycle = [&](const std::string& name,
+                         const std::string& nativeName) {
+        Body b;
+        b.invoke(kInvokeSuper, superDesc, name, "()V", {2});
+        b.igetWide(0, 2, activityDesc);
+        b.invoke(kInvokeStatic, activityDesc, nativeName, "(J)V",
+                 {0, 1});
+        b.returnVoid();
+        activity.methods.push_back(
+            method(name, "()V", kProtected, 3, 1, 2, std::move(b)));
+    };
+    lifecycle("onResume", "nativeOnResume");
+    lifecycle("onPause", "nativeOnPause");
+    lifecycle("onStop", "nativeOnStop");
+    lifecycle("onRestart", "nativeOnRestart");
     {  // onDestroy()V: super -> nativeOnDestroy(this)
         Body b;
         b.invoke(kInvokeSuper, superDesc, "onDestroy", "()V", {0});
@@ -253,9 +281,14 @@ std::vector<DexClass> buildCarrierClasses(const CarrierOptions& options) {
         activity.methods.push_back(
             method("onDestroy", "()V", kProtected, 1, 1, 1, std::move(b)));
     }
-    // dispatchTouchEvent / dispatchKeyEvent: native first; a zero
-    // result is returned as-is, a non-zero result falls through to
-    // super and returns super's result.
+    // dispatchTouchEvent / dispatchKeyEvent: native first; a
+    // non-zero result means handled and is returned as-is, a
+    // zero result falls through to super (the platform default:
+    // BACK reaches onKeyDown/onBackPressed, touch reaches the
+    // view tree). The pre-2026-12-15 shape was inverted (zero
+    // returned, non-zero fell to super), so an unhandled BACK
+    // never reached the default and a handled event was
+    // dispatched twice.
     // v0/v1 handle pair, v2 result, v3 this, v4 event.
     auto dispatch = [&](const std::string& name,
                         const std::string& eventDesc,
@@ -266,14 +299,13 @@ std::vector<DexClass> buildCarrierClasses(const CarrierOptions& options) {
                  "(J" + eventDesc + ")Z", {0, 1, 4});
         b.moveResult(2);
         uint32_t branchAt = b.here();
-        b.ifNez(2, 0);  // patched below
-        b.returnReg(2);
-        uint32_t superAt = b.here();
-        b.code[branchAt + 1] =
-            static_cast<uint16_t>(superAt - branchAt);
+        b.ifNez(2, 0);  // patched below: handled -> return
         b.invoke(kInvokeSuper, superDesc, name, "(" + eventDesc + ")Z",
                  {3, 4});
         b.moveResult(2);
+        uint32_t returnAt = b.here();
+        b.code[branchAt + 1] =
+            static_cast<uint16_t>(returnAt - branchAt);
         b.returnReg(2);
         activity.methods.push_back(method(name, "(" + eventDesc + ")Z",
                                           kPublic, 5, 2, 3, std::move(b)));
@@ -308,6 +340,70 @@ std::vector<DexClass> buildCarrierClasses(const CarrierOptions& options) {
             "onActivityResult", "(IILandroid/content/Intent;)V", kProtected,
             6, 4, 5, std::move(b)));
     }
+    {  // onBackPressed()V: native first (the entry window's
+        // 返回键被按下 handler when defined); unhandled falls to
+        // super, the platform default finish. v0/v1 handle pair,
+        // v2 result, v3 this.
+        Body b;
+        b.igetWide(0, 3, activityDesc);
+        b.invoke(kInvokeStatic, activityDesc, "nativeOnBackPressed",
+                 "(J)Z", {0, 1});
+        b.moveResult(2);
+        uint32_t branchAt = b.here();
+        b.ifNez(2, 0);  // handled -> return
+        b.invoke(kInvokeSuper, superDesc, "onBackPressed", "()V", {3});
+        uint32_t returnAt = b.here();
+        b.code[branchAt + 1] =
+            static_cast<uint16_t>(returnAt - branchAt);
+        b.returnVoid();
+        activity.methods.push_back(method("onBackPressed", "()V",
+                                          kPublic, 4, 1, 2,
+                                          std::move(b)));
+    }
+    {  // onConfigurationChanged: super -> native(handle, config).
+        // v0/v1 handle pair, v2 this, v3 config.
+        Body b;
+        b.invoke(kInvokeSuper, superDesc, "onConfigurationChanged",
+                 "(Landroid/content/res/Configuration;)V", {2, 3});
+        b.igetWide(0, 2, activityDesc);
+        b.invoke(kInvokeStatic, activityDesc,
+                 "nativeOnConfigurationChanged",
+                 "(JLandroid/content/res/Configuration;)V",
+                 {0, 1, 3});
+        b.returnVoid();
+        activity.methods.push_back(method(
+            "onConfigurationChanged",
+            "(Landroid/content/res/Configuration;)V", kPublic, 4, 2, 3,
+            std::move(b)));
+    }
+    // Menu defaults: native dispatch first （标题栏返回键被单击
+    // for the home item), then super's result -- the 结绳 @code
+    // order. v0/v1 handle pair, v2 result, v3 this, v4 arg.
+    auto menuDispatch = [&](const std::string& name,
+                            const std::string& argDesc,
+                            const std::string& nativeName) {
+        Body b;
+        b.igetWide(0, 3, activityDesc);
+        b.invoke(kInvokeStatic, activityDesc, nativeName,
+                 "(J" + argDesc + ")Z", {0, 1, 4});
+        b.moveResult(2);
+        uint32_t branchAt = b.here();
+        b.ifNez(2, 0);  // handled -> return native result
+        b.invoke(kInvokeSuper, superDesc, name, "(" + argDesc + ")Z",
+                 {3, 4});
+        b.moveResult(2);
+        uint32_t returnAt = b.here();
+        b.code[branchAt + 1] =
+            static_cast<uint16_t>(returnAt - branchAt);
+        b.returnReg(2);
+        activity.methods.push_back(method(name, "(" + argDesc + ")Z",
+                                          kPublic, 5, 2, 3,
+                                          std::move(b)));
+    };
+    menuDispatch("onCreateOptionsMenu", "Landroid/view/Menu;",
+                 "nativeOnCreateOptionsMenu");
+    menuDispatch("onOptionsItemSelected", "Landroid/view/MenuItem;",
+                 "nativeOnOptionsItemSelected");
     activity.methods.push_back(
         nativeMethod("nativeOnActivityCreate", "(Landroid/app/Activity;)V"));
     activity.methods.push_back(nativeMethod("nativeOnStart", "(J)V"));
@@ -342,6 +438,19 @@ std::vector<DexClass> buildCarrierClasses(const CarrierOptions& options) {
         nativeMethod("nativeOnTaskEvent", "(JIJ)V"));
     activity.methods.push_back(nativeMethod("nativeOnUiResume", "()V"));
     activity.methods.push_back(nativeMethod("nativeOnFrame", "(J)V"));
+    activity.methods.push_back(nativeMethod("nativeOnResume", "(J)V"));
+    activity.methods.push_back(nativeMethod("nativeOnPause", "(J)V"));
+    activity.methods.push_back(nativeMethod("nativeOnStop", "(J)V"));
+    activity.methods.push_back(nativeMethod("nativeOnRestart", "(J)V"));
+    activity.methods.push_back(
+        nativeMethod("nativeOnBackPressed", "(J)Z"));
+    activity.methods.push_back(nativeMethod(
+        "nativeOnConfigurationChanged",
+        "(JLandroid/content/res/Configuration;)V"));
+    activity.methods.push_back(nativeMethod(
+        "nativeOnCreateOptionsMenu", "(JLandroid/view/Menu;)Z"));
+    activity.methods.push_back(nativeMethod(
+        "nativeOnOptionsItemSelected", "(JLandroid/view/MenuItem;)Z"));
 
     std::vector<DexClass> classes;
     classes.push_back(std::move(activity));

@@ -70,6 +70,22 @@
 # weak-prunes when registration is unreachable; known_refs and
 # the .t event registry shrink out of .bss (1024 slots, arena
 # lazy allocation at unchanged capacity).
+# Runtime-slim (section 31, 2026-12-15): peephole dead
+# instructions (B .+4, identity MOV Xd,Xd -- the W form is UXTW
+# and stays) and T0 identical-code folding ride the NOP
+# compaction remap; hidden TLS variables leave .dynsym
+# (TLSDESC symbol 0 + addend, the reference-linker hidden form);
+# log-wrapper sinks complete the release log strip; leaf glue
+# DeleteLocalRefs its String argument/result refs;
+# p7_string_dup uses GetStringUTFLength + memcpy; the
+# 安卓窗口 carrier no longer probes libandroid eagerly.
+# Ondemand-pack (section 32, 2026-12-16): runtime module
+# on-demand (release log strip completes over the JNI-cache
+# per-slot line and the HAL-init failure log helper, so the
+# log module unroots whole; --no-ondemand-pack opts out) +
+# data packing (.dynstr/.shstrtab suffix sharing, deflate
+# optimal parse + block-split trials for entries <=256 KiB).
+# Signing v1+v2+v3 and carrier default events untouched.
 set -eu
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 cd "$REPO"
@@ -126,6 +142,9 @@ OLD_NO_PERFREST=0
 OLD_NO_COROFIX=0
 OLD_NO_REGLOADER=0
 OLD_NO_STATICPROXY=0
+OLD_NO_DEFAULTEVENTS=0
+OLD_NO_RUNTIMESLIM=0
+OLD_NO_ONDEMAND=0
 if [ -n "${ASTER_OLD:-}" ]; then
     if ! "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--no-gc-sections"; then
         OLD_NO_NATIVE_GC=1
@@ -234,6 +253,24 @@ if [ -n "${ASTER_OLD:-}" ]; then
     if ! grep -aq "static proxy receiver slot packed null" \
             "$ASTER_OLD"; then
         OLD_NO_STATICPROXY=1
+    fi
+    # Default window events (section 30, 2026-12-15): the
+    # verifier diagnostic string is the probe.
+    if ! grep -aq "carrier default events" "$ASTER_OLD"; then
+        OLD_NO_DEFAULTEVENTS=1
+    fi
+    # Runtime-slim (section 31, 2026-12-15): peephole + T0 ICF +
+    # hidden TLS + log-wrapper strip + leaf DeleteLocalRef; the
+    # generated p7_delete_local helper name is the probe.
+    if ! grep -aq "p7_delete_local" "$ASTER_OLD"; then
+        OLD_NO_RUNTIMESLIM=1
+    fi
+    # Ondemand-pack (section 32, 2026-12-16): runtime module
+    # on-demand (log-module strip completion) + data packing
+    # (strtab suffix sharing, deflate optimal parse); the
+    # --no-ondemand-pack flag in build-t-apk help is the probe.
+    if ! "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--no-ondemand-pack"; then
+        OLD_NO_ONDEMAND=1
     fi
 fi
 
@@ -478,7 +515,7 @@ for carrier in activity native; do
         || { cat "$WORK/probe-$carrier.probe"; fail "probe $carrier internal thunks exported"; }
     grep -q "^count vtable_value 0$" "$WORK/probe-$carrier.probe" \
         || fail "probe $carrier internal vtable exported"
-    grep -q "exports restricted to 13 platform entry" \
+    grep -q "exports restricted to 21 platform entry" \
         "$WORK/probe-$carrier.out" \
         || fail "probe $carrier export restriction line missing"
     # Dead class gone, inspected through --export-all: only the
@@ -496,7 +533,7 @@ for carrier in activity native; do
         || { cat "$WORK/probe-$carrier-exportall.probe"; fail "probe $carrier dead thunks kept"; }
     grep -q "^count vtable_value 1$" "$WORK/probe-$carrier-exportall.probe" \
         || fail "probe $carrier dead vtable kept"
-    grep -q "^count Java_ 11$" "$WORK/probe-$carrier.probe" \
+    grep -q "^count Java_ 19$" "$WORK/probe-$carrier.probe" \
         || fail "probe $carrier Java_ roots incomplete"
     grep -q "Java_com_example_gc_1probe_TieDirectActivity_nativeOnFrame" \
         "$WORK/probe-$carrier.probe" \
@@ -508,7 +545,7 @@ for carrier in activity native; do
     if grep -q "^section .symtab" "$WORK/probe-$carrier.probe"; then
         fail "probe $carrier not stripped by default"
     fi
-    pass "probe $carrier: dead class pruned, exports restricted to 13 roots, stripped, verify PASS"
+    pass "probe $carrier: dead class pruned, exports restricted to 21 roots (13 + 8 default-event natives), stripped, verify PASS"
 done
 
 # --- 3. opt-outs keep the whole library ------------------------------
@@ -2492,7 +2529,11 @@ if grep -aq "submitGlobal" \
         "$WORK/slim6probe-unzip/lib/arm64-v8a/libslim6probe.so"; then
     fail "slim6probe .so still carries unused submit kinds"
 fi
-grep -aq "g_p7_submit_env" \
+# Kind-2 submit evidence: the Handler post path strings. (This
+# used to grep the TLS name g_p7_submit_env, which only appeared
+# because TLS symbols leaked into .dynsym/.dynstr; section 31
+# hides them, so the name must NOT be the probe any more.)
+grep -aq "android/os/Handler" \
     "$WORK/slim6probe-unzip/lib/arm64-v8a/libslim6probe.so" \
     || fail "slim6probe .so lacks per-kind submit"
 pass "slim6: arsc pruned, shadow gated, submit per-kind, verify PASS"
@@ -2951,6 +2992,7 @@ cat > "$WORK/slotaudit.py" <<'PYEOF'
 import re, sys
 s = open(sys.argv[1], encoding="utf-8", errors="replace").read()
 bad = 0
+abad = 0
 total = 0
 for m in re.finditer(r'fn (p7_leaf_\d+)\([^)]*\)[^{]*\{(.*?)\n\}', s, re.S):
     body = m.group(2)
@@ -2977,7 +3019,21 @@ for m in re.finditer(r'fn (p7_leaf_\d+)\([^)]*\)[^{]*\{(.*?)\n\}', s, re.S):
         if bad <= 5:
             print("slot mismatch", m.group(1), dm.group(2),
                   desc, "slots", slots)
-print("leaf glue audited", total, "slot mismatches", bad)
+    # Merge interaction (runtime-slim x static-proxy receiver):
+    # every a_str_<slot> the pack site assigns must be declared
+    # by the predeclare site, and vice versa. The pre-fix merge
+    # assigned a_str_2 with no declaration on static
+    # String-receiver leaves and the bootstrap did not compile.
+    declared = set(re.findall(r'let (a_str_\d+):', body))
+    assigned = set(re.findall(r'(a_str_\d+) = p7_jstring', body))
+    if declared != assigned:
+        abad += 1
+        if abad <= 5:
+            print("a_str mismatch", m.group(1), dm.group(2),
+                  desc, "declared", sorted(declared),
+                  "assigned", sorted(assigned))
+print("leaf glue audited", total, "slot mismatches", bad,
+      "a_str mismatches", abad)
 PYEOF
 ASTER_P7_DUMP_BOOTSTRAP="$WORK/bootstrap29.ast" \
     "$ASTER" build-t-apk --carrier activity \
@@ -2990,7 +3046,7 @@ ASTER_P7_DUMP_BOOTSTRAP="$WORK/bootstrap29.ast" \
 python3 "$WORK/slotaudit.py" "$WORK/bootstrap29.ast" \
     > "$WORK/slotaudit29.txt" || fail "section29 slot audit run"
 cat "$WORK/slotaudit29.txt"
-grep -q "slot mismatches 0$" "$WORK/slotaudit29.txt" \
+grep -q "slot mismatches 0 a_str mismatches 0$" "$WORK/slotaudit29.txt" \
     || fail "leaf glue jvalue slots do not match descriptors"
 pass "static proxy leaves pack receiver slot (descriptor audit)"
 if [ -n "${ASTER_OLD:-}" ] && [ "$OLD_NO_STATICPROXY" -eq 1 ]; then
@@ -3008,10 +3064,573 @@ if [ -n "${ASTER_OLD:-}" ] && [ "$OLD_NO_STATICPROXY" -eq 1 ]; then
         > "$WORK/slotaudit29-old.txt" \
         || fail "old section29 slot audit run"
     cat "$WORK/slotaudit29-old.txt"
-    if grep -q "slot mismatches 0$" "$WORK/slotaudit29-old.txt"; then
+    if grep -q "slot mismatches 0 " "$WORK/slotaudit29-old.txt"; then
         fail "old binary unexpectedly packs receiver slots"
     fi
     pass "old binary: static proxy slot shift (old-fail shape)"
+fi
+
+# --- 30. default window events ------------------------------
+# Audit (2026-12-15, user: 返回键默认事件被砍了，结绳没砍）:
+# 窗口.返回键被按下 carries @输出名("onBackPressed") but the
+# peer leaf shipped under the Chinese name and joint
+# member-gc pruned it; the carrier Activity overrode only
+# onCreate/onStart/onDestroy/dispatch*/permission/result, so
+# onResume/onPause/onStop/onRestart/onConfigurationChanged/
+# menu/onBackPressed never reached the window, and the
+# dispatch* DEX bodies were inverted (handled fell to super,
+# unhandled returned). Fixes: @输出名 honoured as the DEX
+# name, full carrier default-event surface, dispatch
+# semantics corrected, runtime window-event hook dispatching
+# 返回键被按下/按下某键/被销毁 (RegisterNatives binds the
+# runtime directly) and bootstrap dispatch for the rest.
+# Device is the real gate (back key behaviour); this section
+# guards the shipped surface + verifier old-fail.
+cat > "$WORK/defaultevents.t" <<'PROBE_EOF'
+类 启动窗口 : 窗口
+	事件 启动窗口:创建完毕()
+		弹出提示([[你好]])
+	结束 事件
+	事件 启动窗口:返回键被按下()
+		弹出提示([[返回]])
+	结束 事件
+	事件 启动窗口:被恢复()
+	结束 事件
+结束 类
+PROBE_EOF
+"$ASTER" build-t-apk --carrier activity --placeholder-externals \
+    --runtime-dir "$REPO/src/runtime" \
+    --package com.example.defaultevents --label defaultevents \
+    --so-name defaultevents $STDLIB79 \
+    "$WORK/defaultevents.t" -o "$WORK/defaultevents.apk" \
+    > "$WORK/defaultevents.out" 2>&1 \
+    || { cat "$WORK/defaultevents.out"; fail "defaultevents build"; }
+"$ASTER" verify-t-apk "$WORK/defaultevents.apk" \
+    > "$WORK/defaultevents-verify.out" 2>&1 \
+    || { cat "$WORK/defaultevents-verify.out"; \
+         fail "defaultevents verify"; }
+grep -q "carrier default events" "$WORK/defaultevents-verify.out" \
+    || fail "verify lacks carrier default events check"
+mkdir -p "$WORK/defaultevents-unzip"
+unzip -o -q "$WORK/defaultevents.apk" \
+    -d "$WORK/defaultevents-unzip" || fail "defaultevents unzip"
+for name in onBackPressed onResume onPause onStop onRestart \
+            onConfigurationChanged onCreateOptionsMenu \
+            onOptionsItemSelected nativeOnBackPressed; do
+    grep -aq "$name" "$WORK/defaultevents-unzip/classes.dex" \
+        || fail "defaultevents DEX lacks $name"
+done
+pass "default events: carrier surface + onBackPressed shipped, verify PASS"
+if [ -n "${ASTER_OLD:-}" ] && [ "$OLD_NO_DEFAULTEVENTS" -eq 1 ]; then
+    "$ASTER_OLD" build-t-apk --carrier activity \
+        --placeholder-externals --runtime-dir "$REPO/src/runtime" \
+        --package com.example.defaultevents --label defaultevents \
+        --so-name defaultevents $STDLIB79 \
+        "$WORK/defaultevents.t" \
+        -o "$WORK/defaultevents-old.apk" \
+        > "$WORK/defaultevents-old.out" 2>&1 \
+        || { cat "$WORK/defaultevents-old.out"; \
+             fail "old defaultevents build"; }
+    mkdir -p "$WORK/defaultevents-old-unzip"
+    unzip -o -q "$WORK/defaultevents-old.apk" \
+        -d "$WORK/defaultevents-old-unzip" \
+        || fail "old defaultevents unzip"
+    if grep -aq "onBackPressed" \
+            "$WORK/defaultevents-old-unzip/classes.dex"; then
+        fail "old defaultevents DEX unexpectedly has onBackPressed"
+    fi
+    if "$ASTER" verify-t-apk "$WORK/defaultevents-old.apk" \
+            > "$WORK/defaultevents-old-verify.out" 2>&1; then
+        fail "new verify accepts old package without default events"
+    fi
+    grep -q "carrier default events" \
+        "$WORK/defaultevents-old-verify.out" \
+        || fail "old-package verify failure does not name default events"
+    pass "old binary: onBackPressed pruned, new verifier rejects (old-fail shape)"
+fi
+
+# --- 31. runtime-slim: peephole/ICF/TLS/log/leaf refs ----------
+# Template .text (64,756 B) carried 401 B .+4 and 327 identity
+# MOVs (183 X form + 144 W form; the W form is the UXTW
+# zero-extension and must stay), 11 TLS names leaked into
+# .dynsym under export restriction, log-wrapper call sites kept
+# their format strings in release packages, and leaf glue leaked
+# the String argument/result local refs it created per call.
+# Independent decode from ELF section headers + symtab/dynsym +
+# relocation tables (AArch64 encodings, ELF spec), on a link-so
+# fixture (identical hidden functions + two thread-locals) and
+# on the section-26 stdlib probe package. Old-fail: a
+# pre-runtime-slim binary keeps the dead instructions, the TLS
+# dynsym entries, distinct duplicate bodies and the log strings.
+cat > "$WORK/slim.ast" <<'EOF'
+tls let tls_a: i64 = 7;
+tls let tls_b: i32 = 0;
+fn dup_a(x: i32) : i32 { return x * 3 + 1; }
+fn dup_b(x: i32) : i32 { return x * 3 + 1; }
+fn ANativeActivity_onCreate(a: ptr, b: ptr, c: i64) : void {
+    tls_b = dup_a(2) + dup_b(3);
+    tls_a = tls_a + i64(tls_b);
+}
+EOF
+"$ASTER" build-obj --pic "$WORK/slim.ast" -o "$WORK/slim.o" >/dev/null
+"$ASTER" link-so --gc-sections \
+    --export-only ANativeActivity_onCreate "$WORK/slim.o" \
+    -o "$WORK/slim.so" > "$WORK/slim.out" 2>&1 \
+    || { cat "$WORK/slim.out"; fail "slim link-so"; }
+cat > "$WORK/slimprobe.py" <<'PYEOF'
+import re, struct, sys, zipfile
+path = sys.argv[1]
+if path.endswith(".apk"):
+    z = zipfile.ZipFile(path)
+    d = z.read([n for n in z.namelist() if n.endswith(".so")][0])
+else:
+    d = open(path, "rb").read()
+shoff = struct.unpack_from("<Q", d, 0x28)[0]
+shentsize, shnum, shstrndx = struct.unpack_from("<HHH", d, 0x3a)
+secs = []
+for i in range(shnum):
+    name, typ = struct.unpack_from("<II", d, shoff + i * shentsize)
+    addr, off, size = struct.unpack_from(
+        "<QQQ", d, shoff + i * shentsize + 16)
+    link, entsize = struct.unpack_from(
+        "<IQ", d, shoff + i * shentsize + 40)[0], \
+        struct.unpack_from("<Q", d, shoff + i * shentsize + 56)[0]
+    secs.append((name, addr, off, size, link, entsize))
+stroff = struct.unpack_from(
+    "<Q", d, shoff + shstrndx * shentsize + 24)[0]
+def secname(n):
+    return d[stroff + n:d.index(b"\0", stroff + n)].decode()
+byname = {secname(n): (a, o, s, l, e) for n, a, o, s, l, e in secs}
+def syms(sec):
+    if sec not in byname:
+        return []
+    _a, off, size, link, entsize = byname[sec]
+    strtab = secs[link]
+    out = []
+    for i in range(size // entsize):
+        nm, info, _o, shndx, val, sz = struct.unpack_from(
+            "<IBBHQQ", d, off + i * entsize)
+        e = d.index(b"\0", strtab[2] + nm)
+        out.append((d[strtab[2] + nm:e].decode(), info, shndx, val, sz))
+    return out
+dyn = syms(".dynsym")
+tab = syms(".symtab")
+print("dynsym_tls", sum(1 for _n, i, _s, _v, _z in dyn
+                        if (i & 0xf) == 6))
+def relas(sec):
+    if sec not in byname:
+        return []
+    _a, off, size, _l, _e = byname[sec]
+    return [struct.unpack_from("<QQq", d, off + i * 24)
+            for i in range(size // 24)]
+desc = [(info >> 32, add) for _o, info, add in
+        relas(".rela.dyn") + relas(".rela.plt")
+        if (info & 0xffffffff) == 1031]
+print("tlsdesc", len(desc))
+print("tlsdesc_sym0", sum(1 for s, _a in desc if s == 0))
+print("tlsdesc_addends", ",".join(str(a) for _s, a in sorted(desc)))
+addr, off, size = byname[".text"][:3]
+words = struct.unpack_from("<%dI" % (size // 4), d, off)
+print("text_size", size)
+print("b_next", sum(1 for w in words if w == 0x14000001))
+print("orr_x_id", sum(1 for w in words
+                      if (w & 0xffe0ffe0) == 0xaa0003e0
+                      and ((w >> 16) & 31) == (w & 31)))
+named = {n: (v, sz) for n, _i, _s, v, sz in tab if n}
+for fn in ("dup_a", "dup_b"):
+    print(fn, named.get(fn, (-1, -1))[0], named.get(fn, (-1, -1))[1])
+def bl_targets(lo, hi):
+    out = []
+    for i, w in enumerate(words):
+        va = addr + i * 4
+        if lo <= va < hi and (w >> 26) == 0x25:
+            imm = w & 0x3ffffff
+            if imm & (1 << 25):
+                imm -= 1 << 26
+            out.append(va + imm * 4)
+    return out
+def calls_to(fn, target_addr):
+    if fn not in named:
+        return -1
+    if target_addr is None:
+        return 0
+    lo, sz = named[fn]
+    return sum(1 for t in bl_targets(lo, lo + sz) if t == target_addr)
+delete_addr = named.get("p7_delete_local", (None, 0))[0]
+print("delete_local_present", 1 if delete_addr else 0)
+leaf_calls = 0
+for n, (v, sz) in named.items():
+    if re.fullmatch(r"p7_leaf_\d+", n):
+        leaf_calls += sum(1 for t in bl_targets(v, v + sz)
+                          if t == delete_addr)
+print("leaf_delete_calls", leaf_calls)
+# memcpy PLT stub: rela.plt order is the stub order.
+stub = None
+if ".plt" in byname:
+    for pos, (_o, info, _a) in enumerate(relas(".rela.plt")):
+        si = info >> 32
+        if si < len(dyn) and dyn[si][0] == "memcpy":
+            stub = byname[".plt"][0] + 16 * pos
+print("string_dup_memcpy", calls_to("p7_string_dup", stub))
+probe_addr = named.get("td_rt_android_probe", (None, 0))[0]
+print("activity_init_probe_calls",
+      calls_to("td_activity_init", probe_addr))
+for marker in (b"registered native ", b"register natives failed: "):
+    print("marker", marker.decode().strip().replace(" ", "_"),
+          1 if marker in d else 0)
+PYEOF
+python3 "$WORK/slimprobe.py" "$WORK/slim.so" > "$WORK/slim.probe"
+cat "$WORK/slim.probe"
+python3 - "$WORK/slim.probe" <<'PYEOF'
+import sys
+facts = {}
+for line in open(sys.argv[1]):
+    p = line.split()
+    facts[p[0]] = p[1:]
+assert int(facts["dynsym_tls"][0]) == 0, facts
+assert int(facts["tlsdesc"][0]) == 2, facts
+assert int(facts["tlsdesc_sym0"][0]) == 2, facts
+addends = [int(x) for x in facts["tlsdesc_addends"][0].split(",")]
+assert len(set(addends)) == 2 and all(0 <= a < 64 for a in addends), facts
+assert int(facts["b_next"][0]) == 0, facts
+assert int(facts["orr_x_id"][0]) == 0, facts
+assert facts["dup_a"][0] == facts["dup_b"][0], facts
+assert int(facts["dup_a"][1]) > 0, facts
+print("slim fixture facts ok")
+PYEOF
+pass "runtime-slim fixture: dup bodies folded, TLS hidden (sym0+addend), no dead instructions"
+python3 "$WORK/slimprobe.py" "$WORK/perfrestprobe.apk" \
+    > "$WORK/slim-perfrest.probe"
+cat "$WORK/slim-perfrest.probe"
+python3 - "$WORK/slim-perfrest.probe" <<'PYEOF'
+import sys
+facts = {}
+for line in open(sys.argv[1]):
+    p = line.split()
+    facts[p[0]] = p[1:]
+assert int(facts["b_next"][0]) == 0, facts
+assert int(facts["orr_x_id"][0]) == 0, facts
+assert int(facts["dynsym_tls"][0]) == 0, facts
+assert int(facts["tlsdesc"][0]) == int(facts["tlsdesc_sym0"][0]), facts
+assert int(facts["tlsdesc"][0]) > 0, facts
+markers = [l.split() for l in open(sys.argv[1])
+           if l.startswith("marker ")]
+assert markers and all(int(v) == 0 for _m, _n, v in markers), markers
+print("slim perfrest facts ok")
+PYEOF
+pass "runtime-slim probe package: peephole clean, TLS hidden, log-wrapper strings stripped"
+# Inspect probe: a String-returning @code method pulls
+# p7_string_dup; the 内容 assignment pulls a String-parameter
+# leaf glue. (The perfrest probe alone prunes p7_string_dup.)
+cat > "$WORK/slimprobe.t" <<'PROBE_EOF'
+类 启动窗口 : 窗口
+	@组件配置({内容="探针", 宽度=-1, 高度=-2}, 父布局=根布局)
+	变量 结果框 : 文本框
+	方法 数到文本(值 : 长整数) : 文本
+		code return String.valueOf(#值);
+	结束 方法
+	事件 启动窗口:创建完毕()
+		结果框.内容 = 数到文本(42)
+	结束 事件
+结束 类
+PROBE_EOF
+"$ASTER" build-t-apk --carrier activity --placeholder-externals \
+    --no-strip --runtime-dir "$REPO/src/runtime" \
+    --package com.example.slimprobe --label slimprobe \
+    --so-name slimprobe $STDLIB79 \
+    "$WORK/slimprobe.t" -o "$WORK/perfrestprobe-slim.apk" \
+    > "$WORK/perfrestprobe-slim.out" 2>&1 \
+    || { cat "$WORK/perfrestprobe-slim.out"; \
+         fail "slimprobe slim inspect build"; }
+python3 "$WORK/slimprobe.py" "$WORK/perfrestprobe-slim.apk" \
+    > "$WORK/slim-inspect.probe"
+cat "$WORK/slim-inspect.probe"
+python3 - "$WORK/slim-inspect.probe" <<'PYEOF'
+import sys
+facts = {}
+for line in open(sys.argv[1]):
+    p = line.split()
+    facts[p[0]] = p[1:]
+assert int(facts["delete_local_present"][0]) == 1, facts
+assert int(facts["leaf_delete_calls"][0]) >= 1, facts
+assert int(facts["string_dup_memcpy"][0]) >= 1, facts
+assert int(facts["activity_init_probe_calls"][0]) == 0, facts
+print("slim inspect facts ok")
+PYEOF
+pass "runtime-slim inspect: leaf glue DeleteLocalRefs, string_dup memcpy, no eager libandroid probe"
+if [ -n "${ASTER_OLD:-}" ] && [ "$OLD_NO_RUNTIMESLIM" -eq 1 ]; then
+    "$ASTER_OLD" build-obj --pic "$WORK/slim.ast" \
+        -o "$WORK/slim-old.o" >/dev/null
+    "$ASTER_OLD" link-so --gc-sections \
+        --export-only ANativeActivity_onCreate "$WORK/slim-old.o" \
+        -o "$WORK/slim-old.so" > "$WORK/slim-old.out" 2>&1 \
+        || { cat "$WORK/slim-old.out"; fail "old slim link-so"; }
+    python3 "$WORK/slimprobe.py" "$WORK/slim-old.so" \
+        > "$WORK/slim-old.probe"
+    cat "$WORK/slim-old.probe"
+    python3 - "$WORK/slim-old.probe" <<'PYEOF'
+import sys
+facts = {}
+for line in open(sys.argv[1]):
+    p = line.split()
+    facts[p[0]] = p[1:]
+assert int(facts["dynsym_tls"][0]) == 2, facts
+assert int(facts["tlsdesc_sym0"][0]) == 0, facts
+assert facts["dup_a"][0] != facts["dup_b"][0], facts
+print("old slim fixture facts ok")
+PYEOF
+    "$ASTER_OLD" build-t-apk --carrier activity \
+        --placeholder-externals --runtime-dir "$REPO/src/runtime" \
+        --package com.example.perfrestprobe --label perfrestprobe \
+        --so-name perfrestprobe $STDLIB79 \
+        "$WORK/perfrestprobe.t" \
+        -o "$WORK/perfrestprobe-slim-old.apk" \
+        > "$WORK/perfrestprobe-slim-old.out" 2>&1 \
+        || { cat "$WORK/perfrestprobe-slim-old.out"; \
+             fail "old perfrestprobe slim build"; }
+    python3 "$WORK/slimprobe.py" \
+        "$WORK/perfrestprobe-slim-old.apk" \
+        > "$WORK/slim-perfrest-old.probe"
+    cat "$WORK/slim-perfrest-old.probe"
+    python3 - "$WORK/slim-perfrest-old.probe" <<'PYEOF'
+import sys
+facts = {}
+for line in open(sys.argv[1]):
+    p = line.split()
+    facts[p[0]] = p[1:]
+assert int(facts["b_next"][0]) > 0, facts
+assert int(facts["orr_x_id"][0]) > 0, facts
+assert int(facts["dynsym_tls"][0]) > 0, facts
+markers = [l.split() for l in open(sys.argv[1])
+           if l.startswith("marker ")]
+assert markers and all(int(v) == 1 for _m, _n, v in markers), markers
+print("old slim perfrest facts ok")
+PYEOF
+    pass "old binary: dead instructions + TLS dynsym + distinct dups + log strings shipped (old-fail shape)"
+fi
+
+# --- 32. ondemand-pack: module on-demand + data packing -------
+# Runtime module on-demand: the release log strip now completes
+# over the JNI-cache per-slot success line (formatter arguments
+# call the cache-item accessors) and the HAL-init failure log
+# helper, so td_log_buf_str / p4_hal_fail_log and their strings
+# unroot whole from release packages (--debug-log keeps them,
+# --no-ondemand-pack restores the previous strip set). Data
+# packing: .dynstr/.shstrtab suffix sharing (a name that is the
+# tail of an already-pooled name reuses its offset) and a
+# deflate optimal-parse + block-split second pass for entries
+# up to 256 KiB, emitted only when strictly smaller. Signing
+# (v1+v2+v3) and carrier default events are untouched and
+# asserted below. Independent facts from ZIP + ELF section
+# headers/dynsym name offsets (ELF spec), not emitter tables.
+# Old-fail: a pre-ondemand binary ships both log strings, no
+# suffix-shared dynstr names and a larger package.
+cat > "$WORK/ondprobe.py" <<'PYEOF'
+import struct, sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+names = z.namelist()
+print("v1_entries", sum(1 for n in names
+                        if n in ("META-INF/MANIFEST.MF",
+                                 "META-INF/CERT.SF",
+                                 "META-INF/CERT.RSA")))
+d = z.read([n for n in names if n.endswith(".so")][0])
+print("so_size", len(d))
+print("cache_slot_str", 1 if b"jni cache slot" in d else 0)
+print("hal_fail_str", 1 if b"TD-HAL INIT FAIL" in d else 0)
+shoff = struct.unpack_from("<Q", d, 0x28)[0]
+shentsize, shnum, shstrndx = struct.unpack_from("<HHH", d, 0x3a)
+secs = []
+for i in range(shnum):
+    nm, _t = struct.unpack_from("<II", d, shoff + i * shentsize)
+    _a, off, size = struct.unpack_from(
+        "<QQQ", d, shoff + i * shentsize + 16)
+    link = struct.unpack_from("<I", d, shoff + i * shentsize + 40)[0]
+    entsize = struct.unpack_from("<Q", d, shoff + i * shentsize + 56)[0]
+    secs.append((nm, off, size, link, entsize))
+stroff = secs[shstrndx][1]
+def secname(n):
+    return d[stroff + n:d.index(b"\0", stroff + n)].decode()
+byname = {secname(nm): (off, size, link, entsize)
+          for nm, off, size, link, entsize in secs}
+off, size, link, entsize = byname[".dynsym"]
+strtab_off = secs[link][1]
+entries = []
+for i in range(size // entsize):
+    nm = struct.unpack_from("<I", d, off + i * entsize)[0]
+    e = d.index(b"\0", strtab_off + nm)
+    entries.append((nm, d[strtab_off + nm:e].decode()))
+shared = 0
+for o1, n1 in entries:
+    for o2, n2 in entries:
+        if len(n2) > len(n1) and n2.endswith(n1) and n1 and \
+                o1 == o2 + (len(n2) - len(n1)):
+            shared += 1
+print("dynstr_suffix_shared", shared)
+sym_names = set()
+if ".symtab" in byname:
+    soff, ssize, slink, sentsize = byname[".symtab"]
+    sstr = secs[slink][1]
+    for i in range(ssize // sentsize):
+        nm = struct.unpack_from("<I", d, soff + i * sentsize)[0]
+        e = d.index(b"\0", sstr + nm)
+        sym_names.add(d[sstr + nm:e].decode())
+print("sym_td_log_buf_str", 1 if "td_log_buf_str" in sym_names else 0)
+print("sym_p4_hal_fail_log", 1 if "p4_hal_fail_log" in sym_names else 0)
+print("dynstr_size", byname[".dynstr"][1])
+print("shstrtab_size", byname[".shstrtab"][1])
+PYEOF
+for carrier in activity native; do
+    "$ASTER" build-t-apk --carrier $carrier \
+        --placeholder-externals --runtime-dir "$REPO/src/runtime" \
+        --package com.example.perfrestprobe --label perfrestprobe \
+        --so-name perfrestprobe $STDLIB79 \
+        "$WORK/perfrestprobe.t" \
+        -o "$WORK/ondemand-$carrier.apk" \
+        > "$WORK/ondemand-$carrier.out" 2>&1 \
+        || { cat "$WORK/ondemand-$carrier.out"; \
+             fail "ondemand $carrier build"; }
+    grep -q "ondemand-pack" "$WORK/ondemand-$carrier.out" \
+        || fail "ondemand $carrier log line missing"
+    "$ASTER" verify-t-apk "$WORK/ondemand-$carrier.apk" \
+        > "$WORK/ondemand-$carrier.verify" 2>&1 \
+        || { cat "$WORK/ondemand-$carrier.verify"; \
+             fail "ondemand $carrier verify"; }
+    grep -q "carrier default events" \
+        "$WORK/ondemand-$carrier.verify" \
+        || fail "ondemand $carrier default events check missing"
+    python3 "$WORK/ondprobe.py" "$WORK/ondemand-$carrier.apk" \
+        > "$WORK/ondemand-$carrier.probe"
+    cat "$WORK/ondemand-$carrier.probe"
+    python3 - "$WORK/ondemand-$carrier.probe" <<'PYEOF'
+import sys
+facts = {}
+for line in open(sys.argv[1]):
+    p = line.split()
+    facts[p[0]] = p[1:]
+assert int(facts["v1_entries"][0]) == 3, facts
+assert int(facts["hal_fail_str"][0]) == 0, facts
+assert int(facts["dynstr_suffix_shared"][0]) >= 1, facts
+print("ondemand facts ok")
+PYEOF
+    pass "ondemand-pack $carrier: log module stripped, dynstr suffix-shared, v1 entries + default events kept, verify PASS"
+done
+# Opt-out restores the previous strip set (strings return).
+"$ASTER" build-t-apk --carrier activity --no-ondemand-pack \
+    --placeholder-externals --runtime-dir "$REPO/src/runtime" \
+    --package com.example.perfrestprobe --label perfrestprobe \
+    --so-name perfrestprobe $STDLIB79 \
+    "$WORK/perfrestprobe.t" \
+    -o "$WORK/ondemand-optout.apk" \
+    > "$WORK/ondemand-optout.out" 2>&1 \
+    || { cat "$WORK/ondemand-optout.out"; \
+         fail "ondemand opt-out build"; }
+python3 "$WORK/ondprobe.py" "$WORK/ondemand-optout.apk" \
+    > "$WORK/ondemand-optout.probe"
+cat "$WORK/ondemand-optout.probe"
+python3 - "$WORK/ondemand-optout.probe" <<'PYEOF'
+import sys
+facts = {}
+for line in open(sys.argv[1]):
+    p = line.split()
+    facts[p[0]] = p[1:]
+assert int(facts["hal_fail_str"][0]) == 1, facts
+print("ondemand opt-out facts ok")
+PYEOF
+pass "ondemand-pack opt-out: previous log strip set restored"
+# Inspect shape (--export-all --no-strip): the log-module
+# functions themselves are gone from the new package's symtab
+# and present under the opt-out. (The "jni cache slot" literal
+# is not a usable fact: its formatter assign was already clean
+# and stripped pre-ondemand; the kept assigns referenced no
+# literal, only the cache-item accessors.)
+for shape in new optout; do
+    if [ "$shape" = new ]; then ONDFLAG=""; else ONDFLAG="--no-ondemand-pack"; fi
+    "$ASTER" build-t-apk --carrier activity $ONDFLAG \
+        --export-all --no-strip \
+        --placeholder-externals --runtime-dir "$REPO/src/runtime" \
+        --package com.example.perfrestprobe --label perfrestprobe \
+        --so-name perfrestprobe $STDLIB79 \
+        "$WORK/perfrestprobe.t" \
+        -o "$WORK/ondemand-inspect-$shape.apk" \
+        > "$WORK/ondemand-inspect-$shape.out" 2>&1 \
+        || { cat "$WORK/ondemand-inspect-$shape.out"; \
+             fail "ondemand inspect $shape build"; }
+    python3 "$WORK/ondprobe.py" "$WORK/ondemand-inspect-$shape.apk" \
+        > "$WORK/ondemand-inspect-$shape.probe"
+    cat "$WORK/ondemand-inspect-$shape.probe"
+done
+python3 - "$WORK/ondemand-inspect-new.probe" \
+    "$WORK/ondemand-inspect-optout.probe" <<'PYEOF'
+import sys
+def facts(path):
+    out = {}
+    for line in open(path):
+        p = line.split()
+        out[p[0]] = p[1:]
+    return out
+new, opt = facts(sys.argv[1]), facts(sys.argv[2])
+assert int(new["sym_td_log_buf_str"][0]) == 0, new
+assert int(new["sym_p4_hal_fail_log"][0]) == 0, new
+assert int(opt["sym_td_log_buf_str"][0]) == 1, opt
+assert int(opt["sym_p4_hal_fail_log"][0]) == 1, opt
+print("ondemand inspect facts ok")
+PYEOF
+pass "ondemand-pack inspect: td_log_buf_str + p4_hal_fail_log unrooted, opt-out keeps both"
+if [ -n "${ASTER_OLD:-}" ] && [ "$OLD_NO_ONDEMAND" -eq 1 ]; then
+    "$ASTER_OLD" build-t-apk --carrier activity \
+        --placeholder-externals --runtime-dir "$REPO/src/runtime" \
+        --package com.example.perfrestprobe --label perfrestprobe \
+        --so-name perfrestprobe $STDLIB79 \
+        "$WORK/perfrestprobe.t" \
+        -o "$WORK/ondemand-old.apk" \
+        > "$WORK/ondemand-old.out" 2>&1 \
+        || { cat "$WORK/ondemand-old.out"; \
+             fail "old ondemand build"; }
+    if grep -q "ondemand-pack" "$WORK/ondemand-old.out"; then
+        fail "old binary unexpectedly logs ondemand-pack"
+    fi
+    python3 "$WORK/ondprobe.py" "$WORK/ondemand-old.apk" \
+        > "$WORK/ondemand-old.probe"
+    cat "$WORK/ondemand-old.probe"
+    python3 - "$WORK/ondemand-old.probe" <<'PYEOF'
+import sys
+facts = {}
+for line in open(sys.argv[1]):
+    p = line.split()
+    facts[p[0]] = p[1:]
+assert int(facts["hal_fail_str"][0]) == 1, facts
+assert int(facts["dynstr_suffix_shared"][0]) == 0, facts
+print("old ondemand facts ok")
+PYEOF
+    "$ASTER_OLD" build-t-apk --carrier activity \
+        --export-all --no-strip \
+        --placeholder-externals --runtime-dir "$REPO/src/runtime" \
+        --package com.example.perfrestprobe --label perfrestprobe \
+        --so-name perfrestprobe $STDLIB79 \
+        "$WORK/perfrestprobe.t" \
+        -o "$WORK/ondemand-inspect-old.apk" \
+        > "$WORK/ondemand-inspect-old.out" 2>&1 \
+        || { cat "$WORK/ondemand-inspect-old.out"; \
+             fail "old ondemand inspect build"; }
+    python3 "$WORK/ondprobe.py" "$WORK/ondemand-inspect-old.apk" \
+        > "$WORK/ondemand-inspect-old.probe"
+    cat "$WORK/ondemand-inspect-old.probe"
+    python3 - "$WORK/ondemand-inspect-old.probe" <<'PYEOF'
+import sys
+facts = {}
+for line in open(sys.argv[1]):
+    p = line.split()
+    facts[p[0]] = p[1:]
+assert int(facts["sym_td_log_buf_str"][0]) == 1, facts
+assert int(facts["sym_p4_hal_fail_log"][0]) == 1, facts
+print("old ondemand inspect facts ok")
+PYEOF
+    NEW_SIZE=$(stat -c%s "$WORK/ondemand-activity.apk")
+    OLD_SIZE=$(stat -c%s "$WORK/ondemand-old.apk")
+    echo "ondemand sizes: new=$NEW_SIZE old=$OLD_SIZE"
+    [ "$NEW_SIZE" -lt "$OLD_SIZE" ] \
+        || fail "ondemand package not smaller than old"
+    pass "old binary: log strings shipped, no dynstr suffix sharing, larger package (old-fail shape)"
 fi
 
 echo "ALL PASS: check-gc-sections"

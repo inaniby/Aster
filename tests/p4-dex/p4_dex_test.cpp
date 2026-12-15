@@ -200,8 +200,27 @@ static void checkCarrier(bool nativeWindow) {
         {"nativeOnTaskEvent", "(JIJ)V"},
         {"nativeOnUiResume", "()V"},
         {"nativeOnFrame", "(J)V"},
+        {"onResume", "()V"},
+        {"onPause", "()V"},
+        {"onStop", "()V"},
+        {"onRestart", "()V"},
+        {"onBackPressed", "()V"},
+        {"onConfigurationChanged",
+         "(Landroid/content/res/Configuration;)V"},
+        {"onCreateOptionsMenu", "(Landroid/view/Menu;)Z"},
+        {"onOptionsItemSelected", "(Landroid/view/MenuItem;)Z"},
+        {"nativeOnResume", "(J)V"},
+        {"nativeOnPause", "(J)V"},
+        {"nativeOnStop", "(J)V"},
+        {"nativeOnRestart", "(J)V"},
+        {"nativeOnBackPressed", "(J)Z"},
+        {"nativeOnConfigurationChanged",
+         "(JLandroid/content/res/Configuration;)V"},
+        {"nativeOnCreateOptionsMenu", "(JLandroid/view/Menu;)Z"},
+        {"nativeOnOptionsItemSelected",
+         "(JLandroid/view/MenuItem;)Z"},
     };
-    CHECK(activity.methods.size() == 20, "activity method count");
+    CHECK(activity.methods.size() == 36, "activity method count");
     // P5c HAL: Runnable (Handler.post wake-up) + Choreographer
     // frame callback (安卓窗口 presentation), in that order.
     CHECK(activity.interfaces.size() == 2 &&
@@ -266,7 +285,10 @@ static void checkCarrier(bool nativeWindow) {
               "安卓原生窗口 onCreate registers");
     }
 
-    // dispatch: iget-wide, native, move-result, if-nez to super.
+    // dispatch: iget-wide, native, move-result, if-nez to return
+    // (handled); unhandled falls through to super (2026-12-15:
+    // the old layout returned unhandled and super-dispatched
+    // handled, inverting the default-event chain).
     const DexMethod* dispatch = findMethod(
         activity, "dispatchTouchEvent", "(Landroid/view/MotionEvent;)Z");
     CHECK(dispatch->registersSize == 5 && dispatch->insSize == 2 &&
@@ -276,11 +298,10 @@ static void checkCarrier(bool nativeWindow) {
     CHECK((dispatch->code[2] & 0xFF) == 0x71, "dispatch invoke-static");
     CHECK((dispatch->code[5] & 0xFF) == 0x0A, "dispatch move-result");
     CHECK((dispatch->code[6] & 0xFF) == 0x39, "dispatch if-nez");
-    CHECK(dispatch->code[7] == 3, "dispatch branch to super");
-    CHECK((dispatch->code[8] & 0xFF) == 0x0F, "dispatch return native");
-    CHECK((dispatch->code[9] & 0xFF) == 0x6F, "dispatch invoke-super");
-    CHECK((dispatch->code[12] & 0xFF) == 0x0A, "dispatch super result");
-    CHECK((dispatch->code[13] & 0xFF) == 0x0F, "dispatch return super");
+    CHECK(dispatch->code[7] == 6, "dispatch handled branches to return");
+    CHECK((dispatch->code[8] & 0xFF) == 0x6F, "dispatch invoke-super");
+    CHECK((dispatch->code[11] & 0xFF) == 0x0A, "dispatch super result");
+    CHECK((dispatch->code[12] & 0xFF) == 0x0F, "dispatch return");
 
     // Emission: deterministic, header sound, only carrier classes.
     DexFile first = emitDexFile(classes);
@@ -377,7 +398,10 @@ int main() {
         options.includeReceiver = true;
         std::vector<DexClass> classes = buildCarrierClasses(options);
         for (int i = 0; i < 30; ++i) classes.push_back(syntheticClass(i, 5));
-        const uint32_t kLimit = 40;
+        // Carrier alone (36 methods with the default-event
+        // surface) needs >40 method refs; 64 still forces the
+        // 30 synthetic classes to split.
+        const uint32_t kLimit = 64;
         std::vector<std::vector<DexClass>> groups = partitionDexClasses(
             classes, {"com/example/greeting/TieDirectActivity"}, kLimit);
         CHECK(groups.size() > 1, "multidex splits");

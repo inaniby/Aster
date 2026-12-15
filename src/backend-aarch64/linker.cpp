@@ -2889,15 +2889,35 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     const uint32_t gnuSymOffset=1, gnuBloomShift=6;
     auto gnuHashName=[](const char* q)->uint32_t{uint32_t h=5381;for(;*q;++q)h=h*33u+(uint8_t)*q;return h;};
     // kind: 0 = export, 1 = ordinary global, 2 = thread-local (STT_TLS).
-    // A thread-local DOES get a defined STT_TLS .dynsym entry: the
-    // TLSDESC descriptor relocation must reference it (P5 greeting
-    // rounds 1-3: initial-exec refused by bionic dlopen, trad
-    // global-dynamic returned a small integer on device in both its
-    // STN_UNDEF and defined-symbol forms, while glibc/qemu stayed
-    // green). TLSDESC is bionic's native arm64 model, the form NDK
-    // clang emits; st_value = block offset, addend 0.
+    // A thread-local gets a defined STT_TLS .dynsym entry only when
+    // it is exported (no export restriction, or named in
+    // exportedGlobals): the TLSDESC descriptor relocation then
+    // references it with st_value = block offset, addend 0 (P5
+    // greeting rounds 1-3: initial-exec refused by bionic dlopen,
+    // trad global-dynamic returned a small integer on device in
+    // both its STN_UNDEF and defined-symbol forms, while
+    // glibc/qemu stayed green). Under export restriction the
+    // thread-locals are internal like every other hidden
+    // definition, and the descriptor takes the hidden/local form
+    // reference linkers emit for a hidden TLS variable (checked
+    // against aarch64-linux-gnu-gcc -mtls-dialect=desc and clang
+    // --target=aarch64-linux-android30, 2026-12-15): no .dynsym
+    // entry, R_AARCH64_TLSDESC with symbol index 0 and addend =
+    // block offset. That leaked 11-12 names (~450 B of
+    // dynsym/dynstr/gnu.hash) into every release package whose
+    // exports were otherwise restricted to the platform entries.
+    std::vector<char> tlsExported(nTls,1);
+    size_t nTlsExp=nTls;
+    if(spec.restrictGlobals){
+        nTlsExp=0;
+        for(size_t i=0;i<nTls;++i){
+            tlsExported[i]=
+                spec.exportedGlobals.count(tlsGlobals[i].name)?1:0;
+            if(tlsExported[i])nTlsExp++;
+        }
+    }
     struct GnuDef { int kind; size_t sourceIndex; uint32_t hash; uint32_t bucket; std::string name; };
-    const size_t nGnuDef=nExp+nDefExp+nTls;
+    const size_t nGnuDef=nExp+nDefExp+nTlsExp;
     const uint32_t gnuBucketCount=(uint32_t)std::max<size_t>(1,nGnuDef/2);
     const uint32_t gnuBloomCount=[&](){uint32_t n=1;while(n<std::max<size_t>(1,(nGnuDef+7)/8))n<<=1;return n;}();
     // The TLS dynsym name is the variable's own name, as GNU ld emits,
@@ -2922,7 +2942,7 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     std::vector<GnuDef> gnuDefs; gnuDefs.reserve(nGnuDef);
     for(size_t i=0;i<nExp;++i){uint32_t h=gnuHashName(spec.exports[i].name.c_str());gnuDefs.push_back({0,i,h,h%gnuBucketCount,spec.exports[i].name});}
     for(size_t i=0;i<nDef;++i)if(globalExported[i]){uint32_t h=gnuHashName(globals[i].name.c_str());gnuDefs.push_back({1,i,h,h%gnuBucketCount,globals[i].name});}
-    for(size_t i=0;i<nTls;++i){uint32_t h=gnuHashName(tlsDynName[i].c_str());gnuDefs.push_back({2,i,h,h%gnuBucketCount,tlsDynName[i]});}
+    for(size_t i=0;i<nTls;++i)if(tlsExported[i]){uint32_t h=gnuHashName(tlsDynName[i].c_str());gnuDefs.push_back({2,i,h,h%gnuBucketCount,tlsDynName[i]});}
     std::stable_sort(gnuDefs.begin(),gnuDefs.end(),[](const GnuDef& a,const GnuDef& b){return a.bucket<b.bucket;});
     std::map<std::string,uint32_t> dynIndex;
     std::vector<uint32_t> tlsDynIndex(nTls,0);
@@ -2967,6 +2987,14 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     // link closed naming the offset: a guessed fixup ships a
     // branch into the wrong instruction. Debug/eh_frame images
     // keep their NOPs (their address maps are not rewritten).
+    // Runtime-slim (2026-12-15) rides the same removal/remap
+    // framework for two more dead-code shapes, measured on the
+    // template .text (64,756 B): peephole dead instructions
+    // (B .+4 x401, identity MOV Xd,Xd x184; the W form is NOT
+    // dead -- MOV Wd,Wd is the UXTW zero-extension codegen emits
+    // for u32->u64, codegen.h, so it stays) and T0 identical-code
+    // folding of byte-identical hidden functions under the
+    // conservative rules at the fold site below.
     size_t compactedCount=0;
     std::set<uint64_t> compactedRelaxPatches; // new ADRP patch offsets
     if(spec.relaxGot&&spec.debugLine.empty()&&spec.debugInfo.empty()&&
@@ -2992,10 +3020,171 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
                     std::to_string(r.patch+8));
             relaxAdrps.insert(r.patch);
         }
+        // ---- T0 identical-code folding (runtime-slim) ---------------
+        // Fold a hidden function into a byte-identical earlier one
+        // only when nothing can tell them apart: no relocation
+        // patch inside either body (identical bytes with different
+        // patch targets are not identical code), no address taken
+        // (funcAddrRefs, data relocations, non-call pending
+        // references -- address identity is observable), not the
+        // init entry, no overlap with any other defined function,
+        // every PC-relative instruction inside targets inside the
+        // body (a relative branch out of the body lands elsewhere
+        // from the canonical copy), and no PC-relative instruction
+        // outside targets inside the duplicate (the remap would
+        // land it past the removed body, not on the canonical).
+        // Call sites (type 283, addend 0) retarget to the
+        // canonical name; the duplicate's whole range joins the
+        // removed set and its hidden entry is repointed at the
+        // canonical after remapping. Anything outside this shape
+        // simply does not fold.
+        std::map<std::string,std::string> foldedTo;
+        {
+            auto signExt=[&](uint32_t v,int bits)->int64_t{
+                const uint32_t sign=1u<<(bits-1);
+                return int64_t(int32_t((v^sign)-sign));
+            };
+            // PC-relative target of a non-patch instruction, or
+            // -1 when the word is not PC-relative. A bare ADRP
+            // reports -2 (unmodelled here; compaction refuses it
+            // later if it survives).
+            auto pcRelTarget=[&](uint32_t w,uint64_t off)->int64_t{
+                if((w>>26)==0x05||(w>>26)==0x25)
+                    return (int64_t)off+signExt(w&0x3ffffffu,26)*4;
+                if((w>>24)==0x54&&!(w&0x10u))
+                    return (int64_t)off+signExt((w>>5)&0x7ffffu,19)*4;
+                if(((w>>24)&0x7eu)==0x34)
+                    return (int64_t)off+signExt((w>>5)&0x7ffffu,19)*4;
+                if(((w>>24)&0x7eu)==0x36)
+                    return (int64_t)off+signExt((w>>5)&0x3fffu,14)*4;
+                if((w&0x1f000000u)==0x10000000u){
+                    if(w&0x80000000u)return -2;
+                    const uint32_t imm21=((w>>5)&0x7ffffu)<<2|((w>>29)&0x3u);
+                    return (int64_t)off+signExt(imm21,21);
+                }
+                if(((w>>24)&0x3fu)==0x18||((w>>24)&0x3fu)==0x1c)
+                    return (int64_t)off+signExt((w>>5)&0x7ffffu,19)*4;
+                return -1;
+            };
+            // Precompute once (candidate count x .text would be
+            // quadratic on a whole-library link): every non-patch
+            // PC-relative (source,target) pair, and the names any
+            // address-taking reference mentions.
+            std::vector<std::pair<uint64_t,int64_t>> pcRels;
+            for(uint64_t off=0;off+4<=text.size();off+=4){
+                if(patchSites.count(off))continue;
+                const int64_t tgt=pcRelTarget(wordAt(off),off);
+                if(tgt!=-1)pcRels.push_back({off,tgt});
+            }
+            std::set<std::string> addrTaken(spec.funcAddrRefs.begin(),
+                                            spec.funcAddrRefs.end());
+            for(const auto& r:pending){
+                if(r.type!=283||r.addend!=0)addrTaken.insert(r.symbol);
+                if(r.symbol.compare(0,12,"__aster_gat_")==0)
+                    addrTaken.insert(r.symbol.substr(12));
+            }
+            for(const auto& r:spec.dataRelocs)addrTaken.insert(r.symbol);
+            std::vector<const SoExport*> cand;
+            for(const auto& e:spec.hiddenFuncs)cand.push_back(&e);
+            std::stable_sort(cand.begin(),cand.end(),
+                [](const SoExport* a,const SoExport* b){
+                    return a->offset<b->offset;});
+            std::map<std::string,std::string> canonicalOf; // bytes -> name
+            for(size_t ci=0;ci<cand.size();++ci){
+                const SoExport* e=cand[ci];
+                const uint64_t lo=e->offset,hi=e->offset+e->size;
+                if(e->size<8||e->size%4||lo%4||hi>text.size())continue;
+                if(addrTaken.count(e->name))continue;
+                if(spec.initOffset>=(int64_t)lo&&
+                   spec.initOffset<(int64_t)hi)continue;
+                // No fallthrough in or out: the body must end in
+                // RET/BR (a tail B out is already excluded by the
+                // PC-relative scan), and the instruction before
+                // it must not fall through into it.
+                {
+                    const uint32_t last=wordAt(hi-4);
+                    const bool endsOut=
+                        (last&0xfffffc1fu)==0xd65f0000u||  // RET
+                        (last&0xfffffc1fu)==0xd61f0000u;   // BR
+                    if(!endsOut)continue;
+                    if(lo>0){
+                        const uint32_t prev=wordAt(lo-4);
+                        const bool prevOut=
+                            (prev&0xfffffc1fu)==0xd65f0000u||
+                            (prev&0xfffffc1fu)==0xd61f0000u||
+                            ((prev>>26)==0x05&&
+                             !patchSites.count(lo-4));
+                        if(!prevOut)continue;
+                    }
+                }
+                bool bad=false;
+                for(const auto& o:spec.exports)
+                    if(lo<o.offset+o.size&&o.offset<hi)bad=true;
+                // Sorted by offset: any hidden overlap shows up
+                // against a neighbour.
+                if(ci>0&&cand[ci-1]->offset+cand[ci-1]->size>lo)
+                    bad=true;
+                if(ci+1<cand.size()&&cand[ci+1]->offset<hi)bad=true;
+                auto pit=patchSites.lower_bound(lo);
+                if(pit!=patchSites.end()&&*pit<hi)bad=true;
+                if(bad)continue;
+                for(const auto& pr:pcRels){
+                    const uint64_t off=pr.first;
+                    const int64_t tgt=pr.second;
+                    if(off>=lo&&off<hi){
+                        if(tgt==-2||(tgt>=0&&
+                           (tgt<(int64_t)lo||tgt>=(int64_t)hi))){
+                            bad=true;break;
+                        }
+                    }else if(tgt>=(int64_t)lo&&tgt<(int64_t)hi){
+                        bad=true;break;
+                    }
+                }
+                if(bad)continue;
+                std::string key((const char*)text.data()+(size_t)lo,
+                                (size_t)e->size);
+                auto it=canonicalOf.find(key);
+                if(it==canonicalOf.end()){
+                    canonicalOf[key]=e->name;
+                    continue;
+                }
+                foldedTo[e->name]=it->second;
+                for(uint64_t off=lo;off<hi;off+=4)removed.insert(off);
+            }
+            if(!foldedTo.empty())
+                for(auto& r:pending){
+                    auto it=foldedTo.find(r.symbol);
+                    if(it!=foldedTo.end())r.symbol=it->second;
+                }
+        }
+        // ---- Peephole dead instructions (runtime-slim) --------------
+        // B .+4 branches to the fallthrough instruction; MOV
+        // Xd,Xd (ORR Xd,XZR,Xd or ADD Xd,Xd,#0, neither sets
+        // flags) writes the register it reads. Removing either
+        // keeps execution identical, and a branch landing on one
+        // remaps to the next kept instruction, where execution
+        // would have arrived anyway. Patch sites are never
+        // touched (their word is a relocation placeholder), and
+        // the W identity form stays: it zero-extends (UXTW).
+        for(uint64_t off=0;off+4<=text.size();off+=4){
+            if(patchSites.count(off)||removed.count(off))continue;
+            const uint32_t w=wordAt(off);
+            const bool deadBranch=w==0x14000001u;
+            const bool deadMov=
+                ((w&0xffe0ffe0u)==0xaa0003e0u&&
+                 ((w>>16)&31u)==(w&31u))||
+                ((w&0xfffffc00u)==0x91000000u&&
+                 ((w>>5)&31u)==(w&31u));
+            if(deadBranch||deadMov)removed.insert(off);
+        }
         for(uint64_t off:spec.removableNops){
             if(off%4||off+4>text.size()||wordAt(off)!=0xd503201fu)
                 throw Error("NOP compaction: removable site at .text offset "+
                     std::to_string(off)+" is not a NOP; refusing to compact");
+            // A weak NOP inside a folded duplicate is already gone
+            // with the whole body; that is the one legitimate
+            // duplicate, every other still fails closed.
+            if(removed.count(off))continue;
             if(!removed.insert(off).second)
                 throw Error("NOP compaction: duplicate removable site at .text offset "+
                     std::to_string(off));
@@ -3118,18 +3307,56 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
             };
             for(auto& e:spec.exports)remapExport(e);
             for(auto& e:spec.hiddenFuncs)remapExport(e);
+            // Folded duplicates remap to a zero-size entry past
+            // their removed body; repoint them at the canonical
+            // body so every later name lookup (symbol vaddr,
+            // symtab) resolves to the code that actually ships.
+            if(!foldedTo.empty()){
+                std::map<std::string,const SoExport*> byName;
+                for(const auto& e:spec.hiddenFuncs)byName[e.name]=&e;
+                for(auto& e:spec.hiddenFuncs){
+                    auto it=foldedTo.find(e.name);
+                    if(it==foldedTo.end())continue;
+                    auto cit=byName.find(it->second);
+                    if(cit==byName.end())
+                        throw Error("identical-code folding: canonical '"+
+                            it->second+"' for '"+e.name+
+                            "' vanished during compaction");
+                    e.offset=cit->second->offset;
+                    e.size=cit->second->size;
+                }
+            }
             if(spec.initOffset>=0)spec.initOffset=(int64_t)remap((uint64_t)spec.initOffset);
             compactedCount=removed.size();
         }
     }
 
     // ---- .dynstr / .dynsym naming ------------------------------------------------------------
+    // Data packing (2026-12-16): suffix sharing -- a name that
+    // already occurs in the pool ending at a NUL (exact repeat,
+    // or the tail of a longer name, e.g. "_nativeRegister"
+    // peer entries, ".so" needed names) reuses that offset
+    // instead of appending a second copy, the same merge GNU
+    // ld applies to string tables. The scan is bounded to
+    // pools under 64 KiB (release packages are ~2 KiB); a
+    // whole-library export-all pool past that appends as
+    // before, so link time stays linear where it matters.
     std::string dynstr(1,'\0');
-    auto addDynStr=[&](const std::string& s)->uint32_t{uint32_t o=(uint32_t)dynstr.size();dynstr+=s;dynstr.push_back('\0');return o;};
+    auto addDynStr=[&](const std::string& s)->uint32_t{
+        if(s.size()>=2&&dynstr.size()<65536){
+            size_t at=0;
+            while((at=dynstr.find(s,at))!=std::string::npos){
+                if(at+s.size()<dynstr.size()&&dynstr[at+s.size()]=='\0')
+                    return (uint32_t)at;
+                at++;
+            }
+        }
+        uint32_t o=(uint32_t)dynstr.size();dynstr+=s;dynstr.push_back('\0');return o;
+    };
     std::vector<uint32_t> expName(nExp),glName(nDef),tlsName(nTls),ifName(nIF),ioName(nIO);
     for(size_t i=0;i<nExp;++i)expName[i]=addDynStr(spec.exports[i].name);
     for(size_t i=0;i<nDef;++i)if(globalExported[i])glName[i]=addDynStr(globals[i].name);
-    for(size_t i=0;i<nTls;++i)tlsName[i]=addDynStr(tlsDynName[i]);
+    for(size_t i=0;i<nTls;++i)if(tlsExported[i])tlsName[i]=addDynStr(tlsDynName[i]);
     for(size_t i=0;i<nIF;++i)ifName[i]=addDynStr(spec.importFuncs[i]);
     for(size_t i=0;i<nIO;++i)ioName[i]=addDynStr(spec.importObjects[i]);
     const uint32_t sonameOff=spec.soname.empty()?0:addDynStr(spec.soname);
@@ -3177,7 +3404,20 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     const uint16_t S_TDATA=hasTdata?addSec(".tdata"):0,S_TBSS=hasTbss?addSec(".tbss"):0;
     const uint16_t shnum=(uint16_t)shnames.size();
     std::string shstr(1,'\0');std::vector<uint32_t> shNameOff(shnum,0);
-    for(uint16_t i=1;i<shnum;++i){shNameOff[i]=(uint32_t)shstr.size();shstr+=shnames[i];shstr.push_back('\0');}
+    for(uint16_t i=1;i<shnum;++i){
+        // Suffix sharing as in .dynstr above (".dynsym" tail
+        // ".symtab" is not present, but ".rela.dyn"/".dyn"
+        // style tails and exact repeats fold).
+        const std::string& s=shnames[i];uint32_t off=0;bool shared=false;
+        if(s.size()>=2){size_t at=0;
+            while((at=shstr.find(s,at))!=std::string::npos){
+                if(at+s.size()<shstr.size()&&shstr[at+s.size()]=='\0'){
+                    off=(uint32_t)at;shared=true;break;}
+                at++;
+            }}
+        if(!shared){off=(uint32_t)shstr.size();shstr+=s;shstr.push_back('\0');}
+        shNameOff[i]=off;
+    }
 
     // ---- fixed layout (link-time vaddr == file offset, load base 0) ---------------------------
     // Compact: .text starts right after ehdr+phdrs (the first
@@ -3189,7 +3429,7 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     const uint64_t textOff=compact?alignUp(sizeof(Ehdr)+uint64_t(phnum)*sizeof(Phdr),16):pageSize;
     const uint64_t textVaddr=textOff,textEnd=textOff+text.size();
     const uint64_t pltOff=alignUp(textEnd,16),pltSize=16*nIF;
-    const uint64_t nsym=1+nExp+nDefExp+nTls+nDynImp;
+    const uint64_t nsym=1+nExp+nDefExp+nTlsExp+nDynImp;
     const uint64_t dynsymOff=alignUp(pltOff+pltSize,8),dynsymSize=nsym*sizeof(Sym);
     const uint64_t dynstrOff=dynsymOff+dynsymSize,dynstrSize=dynstr.size();
     const uint32_t nchain=(uint32_t)nsym,nbucket=nchain<3?3u:nchain;
@@ -3385,17 +3625,23 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     }
     // P5 device rounds 1-3: the thread-local TLSDESC descriptor pairs,
     // appended past every GLOB_DAT so the RELATIVE run the loader
-    // fast-paths stays unbroken. One R_AARCH64_TLSDESC relocation each
-    // referencing the variable's defined STT_TLS dynsym entry with
-    // addend 0 (st_value is the block offset); the pair is left zeroed
-    // in the file, as ld leaves it. This replaced first the
-    // initial-exec TPREL64 slot bionic dlopen refuses ("TLS symbol
-    // \"(null)\" ... using IE access model", SDK 36), then the trad
-    // global-dynamic descriptor pair whose __tls_get_addr returned a
-    // small integer on device (td_jni_env / td_set_last_jni_error).
+    // fast-paths stays unbroken. One R_AARCH64_TLSDESC relocation each:
+    // an exported variable references its defined STT_TLS dynsym
+    // entry with addend 0 (st_value is the block offset); a hidden
+    // one (export restriction) carries symbol index 0 and addend =
+    // block offset, the reference-linker hidden-TLS form. The pair
+    // is left zeroed in the file, as ld leaves it. This replaced
+    // first the initial-exec TPREL64 slot bionic dlopen refuses
+    // ("TLS symbol \"(null)\" ... using IE access model", SDK 36),
+    // then the trad global-dynamic descriptor pair whose
+    // __tls_get_addr returned a small integer on device
+    // (td_jni_env / td_set_last_jni_error).
     for(size_t i=0;i<nTls;++i){
         const uint64_t slot=gotVaddr+8*(nGotGlobals+nIO+nGotFunc+2*i);
-        Rela rm{};rm.offset=slot;rm.info=(uint64_t(tlsDynIndex[i])<<32)|kRelTlsDesc;rm.addend=0;relas.push_back(rm);
+        Rela rm{};rm.offset=slot;
+        rm.info=(uint64_t(tlsExported[i]?tlsDynIndex[i]:0)<<32)|kRelTlsDesc;
+        rm.addend=tlsExported[i]?0:(int64_t)tlsGlobals[i].offset;
+        relas.push_back(rm);
         gatAddr[gatTlsSymbol(tlsGlobals[i].name)]=slot;
     }
     std::vector<uint8_t> plt((size_t)pltSize,0);
