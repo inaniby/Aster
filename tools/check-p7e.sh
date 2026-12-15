@@ -271,9 +271,13 @@ for path in sys.argv[1:]:
                    # submit machinery linked: log strings,
                    # deep-gc hides internal symbol names
                    b"p7 submit: no JNIEnv",
-                   b"p7 submit: unknown kind",
+                   # slim6: per-kind submit, no dispatcher
+                   b"g_p7_submit_env",
                    b"p4 show: activity captured as global ref",
-                   "p7 leaf 计数盒.抛错".encode()):
+                   # slim6: leaf log prefix composed by the
+                   # shared descriptor helper
+                   b"p7 leaf ",
+                   "计数盒.抛错".encode()):
         assert needle in data, (path, needle)
     # Device-fix: self-test must not call the throw probe.
     assert "p7 selftest leaf 计数盒.抛错".encode() not in data, path

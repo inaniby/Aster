@@ -204,10 +204,10 @@ m = re.search(
     r"code-placeholder-external=(\d+) unresolved-external=18 "
     # 11 = 5 embedded + 6 对象 slot conversion helpers
     # (bootstrap-supplied, 2026-12-13 template crash fix).
-    r"runtime-primitive-external=11 other-external=(\d+) "
+    r"runtime-primitive-external=16 other-external=(\d+) "
     r"globals=(\d+) strings=527 code-blocks=3068 events=172 "
     r"layouts=0 bindings=4796 resolved-annotation-constants=50 "
-    r"notes=108 code-degraded=(\d+)/1962 "
+    r"notes=107 code-degraded=(\d+)/1962 "
     r"code-degraded-external=(\d+) code-block-degraded=(\d+)/849 "
     r"code-member-injected=(\d+)/739 anon-classes=(\d+) "
     r"lambda-classes=4 code-synthetic-degraded=(\d+)/250 "
@@ -318,7 +318,7 @@ done
     examples/p7-extra-demo/main.t \
     -o "$WORK/p7-alldeps.apk" >"$WORK/alldeps.log" 2>&1 \
     || { cat "$WORK/alldeps.log" >&2; fail "all-deps build"; }
-grep -q "D8 subset converted 1930 classes / 17258 methods, excluded 8 classes" \
+grep -q "D8 subset converted 1930 classes / 17258 methods, excluded 9 classes" \
     "$WORK/alldeps.log" || { grep D8 "$WORK/alldeps.log" >&2; fail "all-deps D8 counts"; }
 # shellcheck disable=SC2016 # $ in class names is literal
 for name in \

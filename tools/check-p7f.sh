@@ -96,16 +96,16 @@ python3 - "$WORK/program79.out" <<'PYEOF' || fail "79 count assertions"
 import re, sys
 text = open(sys.argv[1]).read()
 m = re.search(
-    r"files=79 classes=388 structs=369 functions=8869 "
-    r"methods=3177 external=3319 "
+    r"files=79 classes=388 structs=369 functions=8874 "
+    r"methods=3177 external=3324 "
     r"code-placeholder-external=(\d+) unresolved-external=18 "
     # 11 = 5 embedded + 6 对象 slot conversion helpers
     # (bootstrap-supplied, 2026-12-13 template crash fix);
     # functions/external likewise +6.
-    r"runtime-primitive-external=11 other-external=20 "
+    r"runtime-primitive-external=16 other-external=20 "
     r"globals=1348 strings=527 code-blocks=3068 events=172 "
     r"layouts=0 bindings=4796 resolved-annotation-constants=50 "
-    r"notes=108 code-degraded=(\d+)/1962 "
+    r"notes=107 code-degraded=(\d+)/1962 "
     r"code-degraded-external=(\d+) code-block-degraded=(\d+)/849 "
     r"code-member-injected=(\d+)/739 anon-classes=(\d+) "
     r"lambda-classes=4 code-synthetic-degraded=(\d+)/250 "

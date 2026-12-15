@@ -3058,7 +3058,11 @@ bool verify(const std::vector<uint8_t>& b, std::ostream& log) {
         // resources.arsc is mmap'd by the platform: it must stay
         // STORED and 4-byte aligned even in a compressed package.
         const ZipEntry* e = findEntry(z, "resources.arsc");
-        if (!e) { r.fail("missing resources.arsc"); alignOk = false; }
+        // Absent is valid (slim 2026-12-15): a package with no
+        // app resources needs no table; a dangling app
+        // reference is caught by the verify-t-apk axml
+        // resource-reference check (and the installer).
+        if (!e) { /* no resource table */ }
         else if (e->method != 0) { r.fail("resources.arsc is compressed; it must be STORED (the platform mmaps it)"); alignOk = false; }
         else if (e->dataOff % 4 != 0) { r.fail("resources.arsc data starts at " + std::to_string(e->dataOff) + " (not 4-byte aligned)"); alignOk = false; }
         // The manifest may be deflated (inflated before parsing);
@@ -3067,7 +3071,7 @@ bool verify(const std::vector<uint8_t>& b, std::ostream& log) {
         if (!m) { r.fail("missing AndroidManifest.xml"); alignOk = false; }
         else if (m->method == 0 && m->dataOff % 4 != 0) { r.fail("AndroidManifest.xml data starts at " + std::to_string(m->dataOff) + " (not 4-byte aligned)"); alignOk = false; }
     }
-    if (alignOk) r.pass("resources.arsc is STORED and 4-byte aligned; AndroidManifest.xml is deflated or STORED 4-byte aligned");
+    if (alignOk) r.pass("resources.arsc absent or STORED and 4-byte aligned; AndroidManifest.xml is deflated or STORED 4-byte aligned");
     // v0.23.82-dev: the system installer scans local headers sequentially
     // from offset 0 (libziparchive/PackageParser) — it does not start from
     // the central directory the way zipfile, apksigner and this verifier do.
@@ -4004,9 +4008,17 @@ int buildApk(const std::string& out, const std::string& pkg, const std::string& 
         apk.insert(apk.end(), lh.begin(), lh.end()); apk.insert(apk.end(), stored.begin(), stored.end());
         ZIP::Entry e; e.name=name; e.data=stored; e.crc=crc; e.offset=off; e.extra=extra; e.method=method; e.rawSize=data.size(); entries.push_back(e);
     };
+    if (extras.omitArsc &&
+        (!extras.omitIcon || labelAsReference ||
+         !extraStrings.empty() || !extras.resources.empty() ||
+         extras.manifestOverride.empty()))
+        throw Error("build-apk: omitArsc with a referencing input "
+                    "(icon/label-as-reference/--string/declared "
+                    "resources/built-in manifest); refusing to "
+                    "omit a referenced resources.arsc");
     append("AndroidManifest.xml", manifest, 4);
     if (!extras.omitIcon) append(iconPath, icon, 0);
-    append("resources.arsc", arsc, 4);
+    if (!extras.omitArsc) append("resources.arsc", arsc, 4);
     for (const auto& r : extras.resources)
         if (!r.path.empty()) append(r.path, r.bytes, 4);
     std::string soname = "lib/" + abi + "/lib" + libname + ".so";
@@ -4025,7 +4037,8 @@ int buildApk(const std::string& out, const std::string& pkg, const std::string& 
     auto addMF=[&](const std::string& n, const std::vector<uint8_t>& d){ SHA256 s; s.upd(d.data(), d.size()); std::vector<uint8_t> h=s.fin(); mf += "Name: "+n+"\r\nSHA-256-Digest: "+b64(h)+"\r\n\r\n"; };
     addMF("AndroidManifest.xml", manifest);
     if (!extras.omitIcon) addMF(iconPath, icon);
-    addMF("resources.arsc", arsc); addMF(soname, soPacked);
+    if (!extras.omitArsc) addMF("resources.arsc", arsc);
+    addMF(soname, soPacked);
     for (const auto& r : extras.resources)
         if (!r.path.empty()) addMF(r.path, r.bytes);
     for (size_t i = 0; i < dexNames.size(); ++i)

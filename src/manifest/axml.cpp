@@ -651,7 +651,17 @@ struct Encoder {
             if (uri == kToolsNs) continue;
             if (!uri.empty()) pool.intern(uri);
             pool.intern(local);
-            pool.intern(kv.second);
+            // Slim (2026-12-15): a non-string typed value
+            // (boolean/int/enum/flags/reference/...) needs no
+            // rawValue string: ResXMLTree_attribute.rawValue
+            // may be NO_INDEX and the installer reads the
+            // typed value. Interning "true"/"26"/
+            // "orientation|screenSize|..." only to point
+            // rawValue at them shipped dead pool strings in
+            // every manifest. String-typed values keep both.
+            TypedValue tv = typeValue(kv.first, local, kv.second,
+                                      0, resourceIds);
+            if (tv.type == 0x03) pool.intern(kv.second);
         }
         if (!node.text.empty()) pool.intern(node.text);
         for (const Node& child : node.children) internNode(child);
@@ -673,12 +683,17 @@ struct Encoder {
             Attr a;
             a.ns = uri.empty() ? 0xFFFFFFFFu : pool.index.at(uri);
             a.name = pool.index.at(local);
-            a.raw = pool.index.at(kv.second);
             // collectAndroidAttrs already refused android: names
             // outside the id table, so this lookup cannot miss.
             a.resId = uri == kAndroidNs ? androidAttrIds().at(local) : 0;
-            a.typed = typeValue(kv.first, local, kv.second, a.raw,
+            a.typed = typeValue(kv.first, local, kv.second, 0,
                                 resourceIds);
+            if (a.typed.type == 0x03) {
+                a.raw = pool.index.at(kv.second);
+                a.typed.data = a.raw;
+            } else {
+                a.raw = 0xFFFFFFFFu;  // NO_INDEX, see internNode
+            }
             attrs.push_back(a);
         }
         // Attributes must be emitted in ascending resource-id

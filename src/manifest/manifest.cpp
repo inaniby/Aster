@@ -663,10 +663,13 @@ std::vector<uint8_t> generateAxml(const Decl& decl) {
         setAttribute(application, "android:name",
                      expandClassName(decl.packageName,
                                      decl.applicationName));
-    setAttribute(application, "android:hasCode",
-                 decl.hasCode ? "true" : "false");
-    setAttribute(application, "android:debuggable",
-                 decl.debuggable ? "true" : "false");
+    // Slim (2026-12-15): omit attributes carrying their
+    // platform default (hasCode defaults true, debuggable
+    // defaults false); only the non-default form is emitted.
+    if (!decl.hasCode)
+        setAttribute(application, "android:hasCode", "false");
+    if (decl.debuggable)
+        setAttribute(application, "android:debuggable", "true");
     if (decl.extractNativeLibs)
         setAttribute(application, "android:extractNativeLibs", "true");
 
@@ -674,7 +677,9 @@ std::vector<uint8_t> generateAxml(const Decl& decl) {
     setAttribute(mainActivity, "android:name", mainActivityName);
     setAttribute(mainActivity, "android:exported", "true");
     setAttribute(mainActivity, "android:configChanges", "0x1F90");
-    setAttribute(mainActivity, "android:label", label);
+    // No activity android:label: it duplicated the
+    // application label, which is the platform fallback for
+    // the launcher entry (slim 2026-12-15).
     if (!decl.windowTheme.empty())
         setAttribute(mainActivity, "android:theme", decl.windowTheme);
     {

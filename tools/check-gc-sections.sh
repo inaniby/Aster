@@ -119,6 +119,8 @@ OLD_NO_SLIM5=0
 OLD_NO_COMPRESS=0
 OLD_NO_SEEDCLEAR=0
 OLD_NO_EXCRELEASE=0
+OLD_NO_TEXTLIST=0
+OLD_NO_SLIM6=0
 if [ -n "${ASTER_OLD:-}" ]; then
     if ! "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--no-gc-sections"; then
         OLD_NO_NATIVE_GC=1
@@ -175,6 +177,15 @@ if [ -n "${ASTER_OLD:-}" ]; then
     # global reference table overflow): verifier string probe.
     if ! grep -aq "exception slot global-ref release" "$ASTER_OLD"; then
         OLD_NO_EXCRELEASE=1
+    fi
+    # Shadow list (section 23) / slim round 6 (section 24):
+    # capability probes so each old-fail leg runs only against
+    # a binary that lacks its mechanism.
+    if ! grep -aq "__aster_cn_t_textlist_add" "$ASTER_OLD"; then
+        OLD_NO_TEXTLIST=1
+    fi
+    if ! grep -aq "resources.arsc pruned" "$ASTER_OLD"; then
+        OLD_NO_SLIM6=1
     fi
 fi
 
@@ -1832,7 +1843,9 @@ import sys, zipfile
 z = zipfile.ZipFile(sys.argv[1])
 assert z.testzip() is None, "python zlib inflate/CRC failed"
 methods = {i.filename: i.compress_type for i in z.infolist()}
-assert methods["resources.arsc"] == 0, methods
+# Slim6: arsc is omitted when unreferenced; when present it
+# must stay STORED (platform mmaps it).
+assert methods.get("resources.arsc", 0) == 0, methods
 for name, m in methods.items():
     # An entry deflate would not shrink (the PNG icon) stays
     # STORED by design; everything else deflates.
@@ -1876,10 +1889,15 @@ with zipfile.ZipFile(sys.argv[3], "w") as out:
                      compress_type=zipfile.ZIP_STORED
                      if i.filename == "resources.arsc"
                      else zipfile.ZIP_DEFLATED)
-# Mutant 2: deflated resources.arsc.
+# Mutant 2: deflated resources.arsc (synthesized when slim6
+# pruned the real entry; the stored check is about the ZIP
+# method of any arsc entry present).
 with zipfile.ZipFile(sys.argv[4], "w") as out:
     for i in src.infolist():
         out.writestr(i.filename, src.read(i.filename),
+                     compress_type=zipfile.ZIP_DEFLATED)
+    if "resources.arsc" not in src.namelist():
+        out.writestr("resources.arsc", b"\0" * 64,
                      compress_type=zipfile.ZIP_DEFLATED)
 print("compression mutants written")
 PYEOF
@@ -2343,10 +2361,7 @@ grep -aq "p7 textlist" \
     "$WORK/textlistprobe-unzip/lib/arm64-v8a/libtextlistprobe.so" \
     || fail "textlistprobe .so lacks shadow runtime"
 pass "集合<文本>: native shadow fast path, escape flush, verify PASS"
-if [ -n "${ASTER_OLD:-}" ]; then
-    if grep -aq "__aster_cn_t_textlist_add" "$ASTER_OLD"; then
-        fail "old binary unexpectedly has textlist runtime"
-    fi
+if [ -n "${ASTER_OLD:-}" ] && [ "$OLD_NO_TEXTLIST" -eq 1 ]; then
     "$ASTER_OLD" build-t-apk --carrier activity \
         --placeholder-externals --runtime-dir "$REPO/src/runtime" \
         --package com.example.textlistprobe --label textlistprobe \
@@ -2369,6 +2384,96 @@ if [ -n "${ASTER_OLD:-}" ]; then
         fail "old textlistprobe .so unexpectedly has shadow runtime"
     fi
     pass "old binary: no native shadow list (old-fail shape)"
+fi
+
+# --- 24. slim round 6: glue/JNI data-ization, shadow gate, -----
+# --- manifest/arsc slimming (2026-12-15) -----------------------
+# Template (安卓窗口) 30,993 B at 9afb3c8 vs Tiecode 11,125 B.
+# Mechanisms: (a) shadow escape/register emitted only when a
+# shadow operation is reachable from entry roots -- the
+# template defines the operations (stdlib) but never calls
+# them, yet shipped escape/entry/method plus the intern
+# conversion (~3.3 KB .text); (b) submit split per kind, so
+# unused submission paths (thread/runOnUiThread/async
+# holder/pools) prune instead of one 4,272 B dispatcher;
+# (c) leaf glue descriptor helpers + peer register passing
+# the packed fill blob directly (no per-peer fill wrapper);
+# (d) class-name map as one packed blob, not an if-chain;
+# (e) manifest: typed attributes carry no raw string
+# (rawValue=NO_INDEX), default-valued hasCode/debuggable
+# omitted, duplicate activity label omitted; (f)
+# resources.arsc omitted when no app resource is referenced
+# (icon already pruned, literal label, no declared
+# resources/components/app references -- fail-closed in
+# packaging when combined with a referencing input).
+# The probe is template-shaped: 弹出提示 only, no 集合<文本>.
+cat > "$WORK/slim6probe.t" <<'PROBE_EOF'
+类 启动窗口 : 窗口
+	事件 启动窗口:创建完毕()
+		弹出提示([[你好，结绳！]], 真)
+	结束 事件
+结束 类
+PROBE_EOF
+"$ASTER" build-t-apk --carrier activity --placeholder-externals \
+    --runtime-dir "$REPO/src/runtime" \
+    --package com.example.slim6probe --label slim6probe \
+    --so-name slim6probe $STDLIB79 \
+    "$WORK/slim6probe.t" -o "$WORK/slim6probe.apk" \
+    > "$WORK/slim6probe.out" 2>&1 \
+    || { cat "$WORK/slim6probe.out"; fail "slim6probe build"; }
+grep -q "resources.arsc pruned" "$WORK/slim6probe.out" \
+    || { cat "$WORK/slim6probe.out"; \
+         fail "slim6probe arsc not pruned"; }
+"$ASTER" verify-t-apk "$WORK/slim6probe.apk" >/dev/null 2>&1 \
+    || fail "slim6probe verify"
+mkdir -p "$WORK/slim6probe-unzip"
+unzip -o -q "$WORK/slim6probe.apk" -d "$WORK/slim6probe-unzip" \
+    || fail "slim6probe unzip"
+if [ -e "$WORK/slim6probe-unzip/resources.arsc" ]; then
+    fail "slim6probe still carries resources.arsc"
+fi
+# No reachable shadow operation: the ArrayList registration
+# check must not ship. Only submit kind 2 (Handler post, via
+# 弹出提示) is used: the async-holder submit strings of the
+# other kinds must not ship either.
+if grep -aq "java/util/ArrayList" \
+        "$WORK/slim6probe-unzip/lib/arm64-v8a/libslim6probe.so"; then
+    fail "slim6probe .so still carries shadow registration"
+fi
+if grep -aq "submitGlobal" \
+        "$WORK/slim6probe-unzip/lib/arm64-v8a/libslim6probe.so"; then
+    fail "slim6probe .so still carries unused submit kinds"
+fi
+grep -aq "g_p7_submit_env" \
+    "$WORK/slim6probe-unzip/lib/arm64-v8a/libslim6probe.so" \
+    || fail "slim6probe .so lacks per-kind submit"
+pass "slim6: arsc pruned, shadow gated, submit per-kind, verify PASS"
+if [ -n "${ASTER_OLD:-}" ] && [ "$OLD_NO_SLIM6" -eq 1 ]; then
+    "$ASTER_OLD" build-t-apk --carrier activity \
+        --placeholder-externals --runtime-dir "$REPO/src/runtime" \
+        --package com.example.slim6probe --label slim6probe \
+        --so-name slim6probe $STDLIB79 \
+        "$WORK/slim6probe.t" \
+        -o "$WORK/slim6probe-old.apk" \
+        > "$WORK/slim6probe-old.out" 2>&1 \
+        || { cat "$WORK/slim6probe-old.out"; \
+             fail "old slim6probe build"; }
+    if grep -q "resources.arsc pruned" "$WORK/slim6probe-old.out"; then
+        fail "old slim6probe unexpectedly pruned arsc"
+    fi
+    mkdir -p "$WORK/slim6probe-old-unzip"
+    unzip -o -q "$WORK/slim6probe-old.apk" \
+        -d "$WORK/slim6probe-old-unzip" \
+        || fail "old slim6probe unzip"
+    [ -e "$WORK/slim6probe-old-unzip/resources.arsc" ] \
+        || fail "old slim6probe unexpectedly lacks arsc"
+    grep -aq "java/util/ArrayList" \
+        "$WORK/slim6probe-old-unzip/lib/arm64-v8a/libslim6probe.so" \
+        || fail "old slim6probe .so unexpectedly lacks shadow"
+    grep -aq "submitGlobal" \
+        "$WORK/slim6probe-old-unzip/lib/arm64-v8a/libslim6probe.so" \
+        || fail "old slim6probe .so unexpectedly lacks submit kinds"
+    pass "old binary: arsc + shadow + all submit kinds (old-fail shape)"
 fi
 
 echo "ALL PASS: check-gc-sections"

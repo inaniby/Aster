@@ -485,6 +485,7 @@ void ensureExcPrimitives(TLoweringContext& ctx, const TNodePos& pos);
 void ensureEventRegistry(TLoweringContext& ctx, const TNodePos& pos);
 void ensureCapturePack(TLoweringContext& ctx, const TNodePos& pos);
 void ensureEmbeddedExternals(TLoweringContext& ctx, const TNodePos& pos);
+void ensureSubmitExternal(TLoweringContext& ctx, int kind);
 struct EmbeddedCall {
     const TEmbeddedMethod* method = nullptr;
     TExprPtr receiver;
@@ -2444,9 +2445,12 @@ void ensureEmbeddedExternals(TLoweringContext& ctx,
     // Bootstrap-supplied in APK builds (JNI); placeholder-trapped
     // only under the explicit --placeholder-externals switch in
     // ELF builds, fail-closed without it.
-    ensureExternal(ctx, "__aster_cn_t_submit",
-                   {Ty::I32, Ty::Ptr, Ty::Ptr, Ty::Ptr, Ty::Ptr},
-                   Ty::Ptr, "嵌入式提交");
+    // Submit externals are per-kind
+    // (__aster_cn_t_submit_<kind>, declared on demand at the
+    // call site by ensureSubmitExternal): the kind is a
+    // compile-time constant everywhere, and per-kind symbols
+    // let gc-sections prune submission paths a program never
+    // uses instead of shipping all eight in one dispatcher.
     ensureExternal(ctx, "__aster_cn_t_join_thread", {Ty::Ptr},
                    Ty::Void, "等待新线程执行完毕");
     ensureExternal(ctx, "__aster_cn_t_monitor_enter", {Ty::Ptr},
@@ -2456,6 +2460,14 @@ void ensureEmbeddedExternals(TLoweringContext& ctx,
     ensureExternal(ctx, "__aster_cn_t_class_of", {Ty::string()},
                    Ty::Ptr, "取指定Java类");
     (void)pos;
+}
+
+// Per-kind submit external (see ensureEmbeddedExternals).
+void ensureSubmitExternal(TLoweringContext& ctx, int kind) {
+    ensureExternal(ctx,
+                   "__aster_cn_t_submit_" + std::to_string(kind),
+                   {Ty::Ptr, Ty::Ptr, Ty::Ptr, Ty::Ptr},
+                   Ty::Ptr, "嵌入式提交");
 }
 
 // 对象/变体型 slot representation (template device crash,
@@ -6046,10 +6058,10 @@ std::vector<Stmt> lowerSubmitSequence(TLoweringContext& ctx,
         targetValue = mkCast(lowerExpr(ctx, openCall.receiver),
                              Ty::Ptr, pos);
     }
+    ensureSubmitExternal(ctx, kind);
     E submit = mkCallArgs(
-        "__aster_cn_t_submit",
-        {mkNum(static_cast<uint64_t>(kind), pos),
-         mkCast(mkVar(symbol, pos), Ty::Ptr, pos),
+        "__aster_cn_t_submit_" + std::to_string(kind),
+        {mkCast(mkVar(symbol, pos), Ty::Ptr, pos),
          std::move(selfValue), mkVar(pack, pos),
          std::move(targetValue)},
         pos);
@@ -6300,10 +6312,10 @@ std::vector<Stmt> lowerNetworkSequence(
         }
         fn.body.push_back(
             mkExprStmt(mkCall(leafSymbol, pos), pos));
+        ensureSubmitExternal(ctx, 2);
         E submit = mkCallArgs(
-            "__aster_cn_t_submit",
-            {mkNum(2, pos),
-             mkCast(mkVar(callbackSymbol, pos), Ty::Ptr, pos),
+            "__aster_cn_t_submit_2",
+            {mkCast(mkVar(callbackSymbol, pos), Ty::Ptr, pos),
              mkCast(mkVar("__aster_cn_this", pos), Ty::Ptr, pos),
              mkVar("__aster_cn_pack", pos),
              mkCast(mkNum(0, pos), Ty::Ptr, pos)},
@@ -6375,10 +6387,10 @@ std::vector<Stmt> lowerNetworkSequence(
                       ? mkCast(mkNum(0, pos), Ty::Ptr, pos)
                       : mkCast(mkVar(selfVarName(ctx), pos),
                                Ty::Ptr, pos);
+    ensureSubmitExternal(ctx, 0);
     E submit = mkCallArgs(
-        "__aster_cn_t_submit",
-        {mkNum(0, pos),
-         mkCast(mkVar(workerSymbol, pos), Ty::Ptr, pos),
+        "__aster_cn_t_submit_0",
+        {mkCast(mkVar(workerSymbol, pos), Ty::Ptr, pos),
          std::move(selfValue), mkVar(pack, pos),
          mkCast(mkNum(0, pos), Ty::Ptr, pos)},
         pos);

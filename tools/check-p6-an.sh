@@ -208,7 +208,7 @@ echo "== 62-file program: P7e lowering counts =="
 # shellcheck disable=SC2086
 "$ASTER" lower-t --program --dump $PROGRAM62 > "$WORK/program62.dump" 2>&1 \
     || { cat "$WORK/program62.dump" >&2; fail "lower-t --program 62"; }
-grep -q "files=62 classes=260 structs=281 functions=6154 methods=2205 external=2430" \
+grep -q "files=62 classes=260 structs=281 functions=6155 methods=2205 external=2431" \
     "$WORK/program62.dump" || fail "62 program counts changed"
 if [ -n "${ASTER_OLD:-}" ]; then
     # shellcheck disable=SC2086
@@ -229,7 +229,7 @@ echo "== program-level lowering (77 files, one program) =="
 "$ASTER" lower-t --program --dump $PROGRAM77 > "$WORK/program77.dump" 2>&1 \
     || { cat "$WORK/program77.dump" >&2; fail "lower-t --program 77"; }
 head -1 "$WORK/program77.dump"
-grep -q "files=77 classes=375 structs=347 functions=8358 methods=3021 external=3148 code-placeholder-external=13 unresolved-external=4 runtime-primitive-external=5 other-external=0 globals=1294 strings=499 code-blocks=2941 events=142 layouts=0 bindings=4561 resolved-annotation-constants=39 notes=75" "$WORK/program77.dump" \
+grep -q "files=77 classes=375 structs=347 functions=8363 methods=3021 external=3153 code-placeholder-external=13 unresolved-external=4 runtime-primitive-external=10 other-external=0 globals=1294 strings=499 code-blocks=2941 events=142 layouts=0 bindings=4561 resolved-annotation-constants=39 notes=74" "$WORK/program77.dump" \
     || fail "77 program counts changed"
 embedded=$(grep -c "binding binding:embedded-code" "$WORK/program77.dump" || true)
 echo "binding:embedded-code records: $embedded"
@@ -264,7 +264,7 @@ fi
 traps=$(grep -c "placeholder trap" "$WORK/elf.log" || true)
 echo "placeholder traps registered: $traps"
 # P7f: 3149 -> 3148 (__aster_cn_str_order now defined, not trapped)
-[ "$traps" -eq 3148 ] || fail "trap count $traps != 3148"
+[ "$traps" -eq 3153 ] || fail "trap count $traps != 3153"
 "$QEMU" "$WORK/program-elf" || fail "program ELF qemu"
 # shellcheck disable=SC2086
 "$ASTER" build-t --so --placeholder-externals $PROGRAM77 \

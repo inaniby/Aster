@@ -11624,7 +11624,7 @@ static std::string tExternalClass(const Function& fn){
 // symbol names stay greppable in the output, and without the opt-in
 // flag builds stay fail-closed. Other externals are never trapped.
 static bool p7IsEmbeddedExternal(const std::string& name){
-    return name=="__aster_cn_t_submit"||
+    return name.rfind("__aster_cn_t_submit_",0)==0||
            name=="__aster_cn_t_join_thread"||
            name=="__aster_cn_t_monitor_enter"||
            name=="__aster_cn_t_monitor_exit"||
@@ -17929,7 +17929,8 @@ static std::vector<P7Peer> p7DerivePeers(
 // holder binaries and .t-class -> binary map of this program.
 static std::string p7EmbeddedBootstrap(
         const P7DegradeResult& degrade,
-        const std::string& packageBinary) {
+        const std::string& packageBinary,
+        bool textListUsed = true) {
     std::string out = R"AST(
 // P7e embedded bootstrap primitives: Runnable submit, thread
 // join, monitor enter/exit, class-of. JNI offsets (index*8,
@@ -17984,8 +17985,13 @@ fn p7_env_current() : ptr {
 fn p7_java_of_native(native: ptr) : ptr {
     // Native 集合<文本> shadow escape: handing the receiver
     // to Java flushes its elements into the ArrayList first
-    // (no-op unless native is a registered shadow list).
-    p7_textlist_escape(native);
+    // (no-op unless native is a registered shadow list). The
+    // call is emitted only when the program actually uses a
+    // shadow operation (slim 2026-12-15): otherwise the whole
+    // escape chain (escape/entry/method/exc-check plus the
+    // intern conversion it alone referenced) shipped in every
+    // package, template included (~3.3 KB of .text).
+__TEXTLIST_ESCAPE__
     let ref: ptr = p7_ref_of_native(native);
     let z: ptr = 0;
     if (ref != z) { return ref; }
@@ -18233,180 +18239,242 @@ fn p7_static_field_obj(env: ptr, binary: ptr, name: ptr,
     }
     return p7_note_known_ref(v);
 }
-fn __aster_cn_t_submit(kind: i32, fn_ptr: ptr, self: ptr,
-                       pack: ptr, target: ptr) : ptr {
+// Submit split by kind (slim 2026-12-15): the lowering emits
+// __aster_cn_t_submit_<kind> directly (kind is a compile-time
+// constant at every call site), so gc-sections prunes the
+// kinds a program never submits through. The single
+// kind-dispatch function shipped all eight submission paths
+// (thread / runOnUiThread / Handler.post / async holder x2 /
+// scheduler / cached pool / fixed pool, 4,272 B in the
+// template, which uses one kind). The shared prologue
+// (env + Runnable creation) is p7_submit_prepare; the env
+// rides a TLS slot to the kind body (TLS: submit is called
+// from arbitrary threads).
+tls let g_p7_submit_env: ptr = ptr(0);
+fn p7_submit_prepare(fn_ptr: ptr, self: ptr, pack: ptr,
+                     target: ptr) : ptr {
     let z: ptr = 0;
     let env: ptr = p7_env_current();
+    g_p7_submit_env = env;
     if (env == z) {
         p4_show_log("p7 submit: no JNIEnv");
         return z;
     }
-    let runnable: ptr = p7_make_runnable(env, fn_ptr, self, pack,
-                                         target);
+    return p7_make_runnable(env, fn_ptr, self, pack, target);
+}
+fn __aster_cn_t_submit_0(fn_ptr: ptr, self: ptr, pack: ptr,
+                         target: ptr) : ptr {
+    let z: ptr = 0;
+    let runnable: ptr = p7_submit_prepare(fn_ptr, self, pack,
+                                          target);
     if (runnable == z) { return z; }
-    if (kind == 0) {
-        let thread_cls: ptr = p4_find_class(env, "java/lang/Thread");
-        if (thread_cls == z) { return z; }
-        let ctor: ptr = p4_method(env, thread_cls, "<init>",
-                                  "(Ljava/lang/Runnable;)V");
-        if (ctor == z) { return z; }
-        *(g_p7_args + 0) = runnable;
-        let thread: ptr = p4_new_object(env, thread_cls, ctor,
-                                        g_p7_args);
-        if (thread == z) { return z; }
-        let new_global: fn(ptr, ptr) : ptr = p4_fn(env, 168);
-        let handle: ptr = new_global(env, thread);
-        if (handle == z || p7_exc_pending(env) != 0) {
-            p7_note_exc(env);
-            return z;
-        }
-        handle = p7_note_known_ref(handle);
-        let start: ptr = p4_method(env, thread_cls, "start", "()V");
-        if (start == z) { return handle; }
-        let call_void: fn(ptr, ptr, ptr, ptr) : void =
-            p4_fn(env, 504);
-        call_void(env, thread, start, g_p7_args);
-        if (p7_exc_pending(env) != 0) {
-            p7_note_exc(env);
-            p7_threw_log("p7 submit thread start");
-        }
-        return handle;
-    }
-    if (kind == 1) {
-        // runOnUiThread target: the entry window native half
-        // has no Java half; resolve like a Context-family
-        // leaf receiver (slot half / noted jobject / carrier
-        // Activity) instead of probing the native pointer.
-        let obj: ptr = p7_proxy_receiver(
-            env, target, "android/app/Activity", 2);
-        if (obj == z) {
-            p4_show_log("p7 submit: runOnUiThread target unresolved, segment not submitted");
-            return z;
-        }
-        let ok: i32 = p7_call_runnable(
-            env, obj, "runOnUiThread", "(Ljava/lang/Runnable;)V",
-            runnable);
+    let env: ptr = g_p7_submit_env;
+    let thread_cls: ptr = p4_find_class(env, "java/lang/Thread");
+    if (thread_cls == z) { return z; }
+    let ctor: ptr = p4_method(env, thread_cls, "<init>",
+                              "(Ljava/lang/Runnable;)V");
+    if (ctor == z) { return z; }
+    *(g_p7_args + 0) = runnable;
+    let thread: ptr = p4_new_object(env, thread_cls, ctor,
+                                    g_p7_args);
+    if (thread == z) { return z; }
+    let new_global: fn(ptr, ptr) : ptr = p4_fn(env, 168);
+    let handle: ptr = new_global(env, thread);
+    if (handle == z || p7_exc_pending(env) != 0) {
+        p7_note_exc(env);
         return z;
     }
-    if (kind == 2) {
-        let looper_cls: ptr =
-            p4_find_class(env, "android/os/Looper");
-        if (looper_cls == z) { return z; }
+    handle = p7_note_known_ref(handle);
+    let start: ptr = p4_method(env, thread_cls, "start", "()V");
+    if (start == z) { return handle; }
+    let call_void: fn(ptr, ptr, ptr, ptr) : void =
+        p4_fn(env, 504);
+    call_void(env, thread, start, g_p7_args);
+    if (p7_exc_pending(env) != 0) {
+        p7_note_exc(env);
+        p7_threw_log("p7 submit thread start");
+    }
+    return handle;
+}
+fn __aster_cn_t_submit_1(fn_ptr: ptr, self: ptr, pack: ptr,
+                         target: ptr) : ptr {
+    let z: ptr = 0;
+    let runnable: ptr = p7_submit_prepare(fn_ptr, self, pack,
+                                          target);
+    if (runnable == z) { return z; }
+    let env: ptr = g_p7_submit_env;
+    // runOnUiThread target: the entry window native half
+    // has no Java half; resolve like a Context-family
+    // leaf receiver (slot half / noted jobject / carrier
+    // Activity) instead of probing the native pointer.
+    let obj: ptr = p7_proxy_receiver(
+        env, target, "android/app/Activity", 2);
+    if (obj == z) {
+        p4_show_log("p7 submit: runOnUiThread target unresolved, segment not submitted");
+        return z;
+    }
+    let ok: i32 = p7_call_runnable(
+        env, obj, "runOnUiThread", "(Ljava/lang/Runnable;)V",
+        runnable);
+    return z;
+}
+fn __aster_cn_t_submit_2(fn_ptr: ptr, self: ptr, pack: ptr,
+                         target: ptr) : ptr {
+    let z: ptr = 0;
+    let runnable: ptr = p7_submit_prepare(fn_ptr, self, pack,
+                                          target);
+    if (runnable == z) { return z; }
+    let env: ptr = g_p7_submit_env;
+    let looper_cls: ptr =
+        p4_find_class(env, "android/os/Looper");
+    if (looper_cls == z) { return z; }
+    let get_static: fn(ptr, ptr, ptr, ptr) : ptr =
+        p4_fn(env, 904);
+    let get_main: ptr = get_static(env, looper_cls,
+                                   "getMainLooper",
+                                   "()Landroid/os/Looper;");
+    if (get_main == z || p7_exc_pending(env) != 0) {
+        p7_note_exc(env);
+        return z;
+    }
+    let call_obj: fn(ptr, ptr, ptr, ptr) : ptr =
+        p4_fn(env, 928);
+    let looper: ptr = call_obj(env, looper_cls, get_main,
+                               g_p7_args);
+    if (p7_exc_pending(env) != 0 || looper == z) {
+        p7_note_exc(env);
+        return z;
+    }
+    let handler_cls: ptr =
+        p4_find_class(env, "android/os/Handler");
+    if (handler_cls == z) { return z; }
+    let ctor: ptr = p4_method(env, handler_cls, "<init>",
+                              "(Landroid/os/Looper;)V");
+    if (ctor == z) { return z; }
+    *(g_p7_args + 0) = looper;
+    let handler: ptr = p4_new_object(env, handler_cls, ctor,
+                                     g_p7_args);
+    if (handler == z) { return z; }
+    handler = p7_note_known_ref(handler);
+    let ok: i32 = p7_call_runnable(
+        env, handler, "post", "(Ljava/lang/Runnable;)Z",
+        runnable);
+    return z;
+}
+fn __aster_cn_t_submit_3(fn_ptr: ptr, self: ptr, pack: ptr,
+                         target: ptr) : ptr {
+    let z: ptr = 0;
+    let runnable: ptr = p7_submit_prepare(fn_ptr, self, pack,
+                                          target);
+    if (runnable == z) { return z; }
+    let ok: i32 = p7_static_runnable(
+        g_p7_submit_env, "__ASYNC_HOLDER__", "submitGlobal",
+        runnable);
+    return z;
+}
+fn __aster_cn_t_submit_4(fn_ptr: ptr, self: ptr, pack: ptr,
+                         target: ptr) : ptr {
+    let z: ptr = 0;
+    let runnable: ptr = p7_submit_prepare(fn_ptr, self, pack,
+                                          target);
+    if (runnable == z) { return z; }
+    let ok: i32 = p7_static_runnable(
+        g_p7_submit_env, "__ASYNC_HOLDER__", "submitMain",
+        runnable);
+    return z;
+}
+fn __aster_cn_t_submit_5(fn_ptr: ptr, self: ptr, pack: ptr,
+                         target: ptr) : ptr {
+    let z: ptr = 0;
+    let runnable: ptr = p7_submit_prepare(fn_ptr, self, pack,
+                                          target);
+    if (runnable == z) { return z; }
+    let env: ptr = g_p7_submit_env;
+    let obj: ptr = p7_java_of_native(target);
+    let ok: i32 = p7_call_runnable(
+        env, obj, "submit", "(Ljava/lang/Runnable;)V",
+        runnable);
+    return z;
+}
+fn p7_submit_pool(env: ptr, runnable: ptr, kind: i32) : ptr {
+    let z: ptr = 0;
+    let field_name: ptr = "cachedThreadPool";
+    if (kind == 7) { field_name = "fixedThreadPool"; }
+    let pool: ptr = p7_static_field_obj(
+        env, "__POOL_HOLDER__", field_name,
+        "Ljava/util/concurrent/ExecutorService;");
+    if (pool == z && kind == 7) {
+        let cls: ptr = p4_find_class(env, "__POOL_HOLDER__");
+        if (cls != z) {
+            let get_static: fn(ptr, ptr, ptr, ptr) : ptr =
+                p4_fn(env, 904);
+            let setter: ptr = get_static(
+                env, cls, "__POOL_SETTER_NAME__", "(I)V");
+            if (setter != z &&
+                p7_exc_pending(env) == 0) {
+                store_i64(g_p7_args + 0,
+                          i64(__POOL_SIZE_EXPR__));
+                let call_static: fn(ptr, ptr, ptr, ptr) : void =
+                    p4_fn(env, 1144);
+                call_static(env, cls, setter, g_p7_args);
+                if (p7_exc_pending(env) != 0) {
+                    p7_note_exc(env);
+                }
+            } else {
+                p7_note_exc(env);
+            }
+            pool = p7_static_field_obj(
+                env, "__POOL_HOLDER__", field_name,
+                "Ljava/util/concurrent/ExecutorService;");
+        }
+    }
+    if (pool == z) {
+        // Pool not initialised by the library fragment yet:
+        // a fresh cached pool still runs the segment (the
+        // open fragment normally initialises the field;
+        // this path is logged, never silent).
+        p4_show_log("p7 submit: thread pool field null, using a fresh cached pool");
+        let exec_cls: ptr = p4_find_class(
+            env, "java/util/concurrent/Executors");
+        if (exec_cls == z) { return z; }
         let get_static: fn(ptr, ptr, ptr, ptr) : ptr =
             p4_fn(env, 904);
-        let get_main: ptr = get_static(env, looper_cls,
-                                       "getMainLooper",
-                                       "()Landroid/os/Looper;");
-        if (get_main == z || p7_exc_pending(env) != 0) {
+        let make: ptr = get_static(
+            env, exec_cls, "newCachedThreadPool",
+            "()Ljava/util/concurrent/ExecutorService;");
+        if (make == z || p7_exc_pending(env) != 0) {
             p7_note_exc(env);
             return z;
         }
         let call_obj: fn(ptr, ptr, ptr, ptr) : ptr =
             p4_fn(env, 928);
-        let looper: ptr = call_obj(env, looper_cls, get_main,
-                                   g_p7_args);
-        if (p7_exc_pending(env) != 0 || looper == z) {
+        pool = call_obj(env, exec_cls, make, g_p7_args);
+        if (p7_exc_pending(env) != 0 || pool == z) {
             p7_note_exc(env);
             return z;
         }
-        let handler_cls: ptr =
-            p4_find_class(env, "android/os/Handler");
-        if (handler_cls == z) { return z; }
-        let ctor: ptr = p4_method(env, handler_cls, "<init>",
-                                  "(Landroid/os/Looper;)V");
-        if (ctor == z) { return z; }
-        *(g_p7_args + 0) = looper;
-        let handler: ptr = p4_new_object(env, handler_cls, ctor,
-                                         g_p7_args);
-        if (handler == z) { return z; }
-        handler = p7_note_known_ref(handler);
-        let ok: i32 = p7_call_runnable(
-            env, handler, "post", "(Ljava/lang/Runnable;)Z",
-            runnable);
-        return z;
+        pool = p7_note_known_ref(pool);
     }
-    if (kind == 3) {
-        let ok: i32 = p7_static_runnable(
-            env, "__ASYNC_HOLDER__", "submitGlobal", runnable);
-        return z;
-    }
-    if (kind == 4) {
-        let ok: i32 = p7_static_runnable(
-            env, "__ASYNC_HOLDER__", "submitMain", runnable);
-        return z;
-    }
-    if (kind == 5) {
-        let obj: ptr = p7_java_of_native(target);
-        let ok: i32 = p7_call_runnable(
-            env, obj, "submit", "(Ljava/lang/Runnable;)V",
-            runnable);
-        return z;
-    }
-    if (kind == 6 || kind == 7) {
-        let field_name: ptr = "cachedThreadPool";
-        if (kind == 7) { field_name = "fixedThreadPool"; }
-        let pool: ptr = p7_static_field_obj(
-            env, "__POOL_HOLDER__", field_name,
-            "Ljava/util/concurrent/ExecutorService;");
-        if (pool == z && kind == 7) {
-            let cls: ptr = p4_find_class(env, "__POOL_HOLDER__");
-            if (cls != z) {
-                let get_static: fn(ptr, ptr, ptr, ptr) : ptr =
-                    p4_fn(env, 904);
-                let setter: ptr = get_static(
-                    env, cls, "__POOL_SETTER_NAME__", "(I)V");
-                if (setter != z &&
-                    p7_exc_pending(env) == 0) {
-                    store_i64(g_p7_args + 0,
-                              i64(__POOL_SIZE_EXPR__));
-                    let call_static: fn(ptr, ptr, ptr, ptr) : void =
-                        p4_fn(env, 1144);
-                    call_static(env, cls, setter, g_p7_args);
-                    if (p7_exc_pending(env) != 0) {
-                        p7_note_exc(env);
-                    }
-                } else {
-                    p7_note_exc(env);
-                }
-                pool = p7_static_field_obj(
-                    env, "__POOL_HOLDER__", field_name,
-                    "Ljava/util/concurrent/ExecutorService;");
-            }
-        }
-        if (pool == z) {
-            // Pool not initialised by the library fragment yet:
-            // a fresh cached pool still runs the segment (the
-            // open fragment normally initialises the field;
-            // this path is logged, never silent).
-            p4_show_log("p7 submit: thread pool field null, using a fresh cached pool");
-            let exec_cls: ptr = p4_find_class(
-                env, "java/util/concurrent/Executors");
-            if (exec_cls == z) { return z; }
-            let get_static: fn(ptr, ptr, ptr, ptr) : ptr =
-                p4_fn(env, 904);
-            let make: ptr = get_static(
-                env, exec_cls, "newCachedThreadPool",
-                "()Ljava/util/concurrent/ExecutorService;");
-            if (make == z || p7_exc_pending(env) != 0) {
-                p7_note_exc(env);
-                return z;
-            }
-            let call_obj: fn(ptr, ptr, ptr, ptr) : ptr =
-                p4_fn(env, 928);
-            pool = call_obj(env, exec_cls, make, g_p7_args);
-            if (p7_exc_pending(env) != 0 || pool == z) {
-                p7_note_exc(env);
-                return z;
-            }
-            pool = p7_note_known_ref(pool);
-        }
-        let ok: i32 = p7_call_runnable(
-            env, pool, "execute", "(Ljava/lang/Runnable;)V",
-            runnable);
-        return z;
-    }
-    p4_show_log("p7 submit: unknown kind");
+    let ok: i32 = p7_call_runnable(
+        env, pool, "execute", "(Ljava/lang/Runnable;)V",
+        runnable);
     return z;
+}
+fn __aster_cn_t_submit_6(fn_ptr: ptr, self: ptr, pack: ptr,
+                         target: ptr) : ptr {
+    let z: ptr = 0;
+    let runnable: ptr = p7_submit_prepare(fn_ptr, self, pack,
+                                          target);
+    if (runnable == z) { return z; }
+    return p7_submit_pool(g_p7_submit_env, runnable, 6);
+}
+fn __aster_cn_t_submit_7(fn_ptr: ptr, self: ptr, pack: ptr,
+                         target: ptr) : ptr {
+    let z: ptr = 0;
+    let runnable: ptr = p7_submit_prepare(fn_ptr, self, pack,
+                                          target);
+    if (runnable == z) { return z; }
+    return p7_submit_pool(g_p7_submit_env, runnable, 7);
 }
 fn __aster_cn_t_join_thread(handle: ptr) : void {
     let z: ptr = 0;
@@ -18466,6 +18534,49 @@ fn __aster_cn_t_monitor_exit(obj: ptr) : void {
         p7_note_exc(env);
         p7_threw_log("p7 monitor exit");
     }
+}
+// Packed class-name map lookup (blob generated by the driver):
+// blob is "tName|binary|tName|binary..."; on a hit the binary
+// segment is copied into g_p7_name_buf and returned, else null.
+fn p7_class_map_lookup(name: ptr, blob: ptr) : ptr {
+    let z: ptr = 0;
+    let pos: i64 = 0;
+    while (load_u8(blob + i32(pos)) != 0) {
+        let seg_start: i64 = pos;
+        while (load_u8(blob + i32(pos)) != 0 &&
+               load_u8(blob + i32(pos)) != 124) {
+            pos = pos + 1;
+        }
+        let seg_len: i64 = pos - seg_start;
+        let match: i32 = 1;
+        let i: i64 = 0;
+        while (i < seg_len) {
+            if (load_u8(name + i32(i)) !=
+                load_u8(blob + i32(seg_start + i))) {
+                match = 0;
+            }
+            i = i + 1;
+        }
+        if (load_u8(name + i32(seg_len)) != 0) { match = 0; }
+        if (load_u8(blob + i32(pos)) == 124) { pos = pos + 1; }
+        let bin_start: i64 = pos;
+        while (load_u8(blob + i32(pos)) != 0 &&
+               load_u8(blob + i32(pos)) != 124) {
+            pos = pos + 1;
+        }
+        if (match != 0) {
+            let n: i64 = 0;
+            while (bin_start + n < pos && n < 500) {
+                store_u8(g_p7_name_buf + i32(n),
+                         load_u8(blob + i32(bin_start + n)));
+                n = n + 1;
+            }
+            store_u8(g_p7_name_buf + i32(n), 0);
+            return g_p7_name_buf;
+        }
+        if (load_u8(blob + i32(pos)) == 124) { pos = pos + 1; }
+    }
+    return z;
 }
 fn __aster_cn_t_class_of(name: ptr) : ptr {
     let z: ptr = 0;
@@ -19171,10 +19282,7 @@ fn p7_new_proxy_object(binary: ptr) : ptr {
     // Native 集合<文本> shadow: an auto-created ArrayList is
     // owned by .t until it escapes to Java, so its text
     // elements can live natively (see p7_textlist_escape).
-    if (ref != z &&
-        p7_str_eq(binary, "java/util/ArrayList") != 0) {
-        p7_textlist_register(ref);
-    }
+__TEXTLIST_REGISTER__
     return ref;
 }
 fn p7_dup_jstring(env: ptr, str_obj: ptr) : ptr {
@@ -19453,6 +19561,22 @@ fn __aster_cn_t_unbox_float(obj: ptr, kind: i32) : f64 {
             at += to.size();
         }
     };
+    // Shadow-list gate (see p7_java_of_native): no shadow
+    // operation in the program -> no registration, no escape;
+    // an auto-created ArrayList then stays a plain ArrayList
+    // and every operation takes the JNI fallback, which is
+    // exactly the pre-shadow semantics.
+    replaceAll("__TEXTLIST_ESCAPE__",
+               textListUsed ? "    p7_textlist_escape(native);\n"
+                            : "");
+    replaceAll("__TEXTLIST_REGISTER__",
+               textListUsed
+                   ? "    if (ref != z &&\n"
+                     "        p7_str_eq(binary, "
+                     "\"java/util/ArrayList\") != 0) {\n"
+                     "        p7_textlist_register(ref);\n"
+                     "    }"
+                   : "");
     replaceAll("__RUNNABLE_BINARY__",
                packageBinary + "/peer/P7Runnable");
     replaceAll("__ASYNC_HOLDER__", holder("异步调度器"));
@@ -19468,14 +19592,40 @@ fn __aster_cn_t_unbox_float(obj: ptr, kind: i32) : f64 {
     } else {
         replaceAll("__POOL_SIZE_EXPR__", "0");
     }
-    std::string classMap;
-    for (const auto& kv : degrade.tClassBinary) {
-        classMap += "    if (binary == z && p7_str_eq(name, \"" +
+    // Class-name map as data (slim 2026-12-15): the if-chain
+    // form cost ~120 B of .text per .t class (307 classes in
+    // the stdlib) inside __aster_cn_t_class_of; one packed
+    // "name|binary|..." blob plus the shared lookup loop in
+    // the bootstrap is the same map at string cost only. A
+    // name/binary containing '|' or a quote/backslash cannot
+    // ride the blob: fall back to the if-chain form for the
+    // whole map (fail-closed, never a corrupt table).
+    {
+        bool blobOk = true;
+        std::string blob;
+        for (const auto& kv : degrade.tClassBinary) {
+            for (const std::string& part : {kv.first, kv.second})
+                if (part.find_first_of("|\"\\") !=
+                    std::string::npos)
+                    blobOk = false;
+            if (!blob.empty()) blob += "|";
+            blob += kv.first + "|" + kv.second;
+        }
+        std::string classMap;
+        if (blobOk) {
+            classMap = "    binary = p7_class_map_lookup(name, \"" +
+                       p4EscapeAstString(blob) + "\");\n";
+        } else {
+            for (const auto& kv : degrade.tClassBinary) {
+                classMap +=
+                    "    if (binary == z && p7_str_eq(name, \"" +
                     p4EscapeAstString(kv.first) +
                     "\") != 0) { binary = \"" + kv.second +
                     "\"; }\n";
+            }
+        }
+        replaceAll("__CLASS_MAP__", classMap);
     }
-    replaceAll("__CLASS_MAP__", classMap);
     return out;
 }
 
@@ -19497,17 +19647,16 @@ static std::string p7PeerBootstrap(
         const std::string& packageBinary,
         std::string* registerOut = nullptr,
         const std::set<std::string>* keptGlueFilter = nullptr,
-        const std::vector<P7ProxyNew>* proxyNews = nullptr) {
+        const std::vector<P7ProxyNew>* proxyNews = nullptr,
+        bool textListUsed = true) {
     std::string out;
     std::string reg;
     if (registerOut) {
         reg += "// P7 peer registration (generated; own TU, see "
                "p7PeerBootstrap)\n"
-               "extern fn p7_fill_common(table: ptr, blob: ptr, "
-               "addrs: ptr, count: i32) : i32;\n"
                "extern fn p7_register_common(env: ptr, "
                "class_slot: ptr, binary: ptr, table: ptr, "
-               "fill: ptr) : i32;\n"
+               "blob: ptr, addrs: ptr, count: i32) : i32;\n"
                "extern fn p7_native_release(env: ptr, clazz: ptr, "
                "handle: i64) : void;\n";
         std::set<std::string> addrDeclared;
@@ -19913,13 +20062,16 @@ fn p7_fill_common(table: ptr, blob: ptr, addrs: ptr, count: i32) : i32 {
 // p7_register_<i> used to carry this FindClass/global-ref/
 // RegisterNatives sequence inline (~516 B base each, 12 kept
 // in the template). The per-peer register TU now emits only a
-// table-fill function plus a one-line wrapper naming its class
-// slot, binary name and table. fill is a fn(ptr) : i32 table
-// fill, or null for a static holder (no natives to bind).
-// Failure logs name the binary class; the per-peer tName
-// messages the inline form printed are gone (debug-log only).
+// one-line wrapper naming its class slot, binary name, table
+// and the packed fill descriptor (blob + address table +
+// count, slim 2026-12-15: the per-peer p7_fill_<i> wrapper
+// function is gone, p7_fill_common runs directly here; blob
+// null for a static holder, no natives to bind). Failure
+// logs name the binary class; the per-peer tName messages
+// the inline form printed are gone (debug-log only).
 fn p7_register_common(env: ptr, class_slot: ptr, binary: ptr,
-                      table: ptr, fill: ptr) : i32 {
+                      table: ptr, blob: ptr, addrs: ptr,
+                      count: i32) : i32 {
     let z: ptr = 0;
     if (load_ptr(class_slot) != z) { return 1; }
     let find_class: fn(ptr, ptr) : ptr = p4_fn(env, 48);
@@ -19935,15 +20087,81 @@ fn p7_register_common(env: ptr, class_slot: ptr, binary: ptr,
         p7_note_exc(env);
         return 0;
     }
-    if (fill != z) {
-        let fill_fn: fn(ptr) : i32 = fill;
-        let tn: i32 = fill_fn(table);
+    if (blob != z) {
+        let tn: i32 = p7_fill_common(table, blob, addrs, count);
         if (p7_register(env, gcls, table, tn) == 0) {
             p4_show_log(binary);
             return 0;
         }
     }
     *(class_slot) = gcls;
+    return 1;
+}
+// Leaf-glue descriptor helpers (slim 2026-12-15): every
+// p7_leaf_<n> used to inline register + method-ID cache
+// lookup + receiver resolution + exception check (~250 B of
+// repeated sequence per leaf). The glue now passes its
+// descriptor (register fn, class slot, method-ID slot, DEX
+// name/descriptor, static flag, fail name) to these shared
+// helpers; semantics and log lines are the inline form's.
+fn p7_leaf_fail_log(fail_name: ptr, what: ptr) : void {
+    let pos: i32 = 0;
+    pos = p7_copy_str(g_p7_fail_buf, pos, "p7 leaf ");
+    pos = p7_copy_str(g_p7_fail_buf, pos, fail_name);
+    pos = p7_copy_str(g_p7_fail_buf, pos, what);
+    p4_show_log(g_p7_fail_buf);
+}
+fn p7_leaf_method(env: ptr, class_slot: ptr,
+                  mid_slot: ptr, dex_name: ptr, descriptor: ptr,
+                  is_static: i32, fail_name: ptr) : ptr {
+    // The caller runs p7_register_<i> first: its address
+    // cannot cross the TU boundary (ptr(extern fn) is
+    // refused), so registration stays a one-line call in
+    // the glue and only the lookup sequence is shared.
+    let z: ptr = 0;
+    let m: ptr = load_ptr(mid_slot);
+    if (m != z) { return m; }
+    let cls: ptr = load_ptr(class_slot);
+    if (is_static != 0) {
+        let get_static: fn(ptr, ptr, ptr, ptr) : ptr =
+            p4_fn(env, 904);
+        m = get_static(env, cls, dex_name, descriptor);
+        if (m == z || p7_exc_pending(env) != 0) {
+            p7_note_exc(env);
+            p7_leaf_fail_log(fail_name, ": method not found");
+            return z;
+        }
+    } else {
+        m = p4_method(env, cls, dex_name, descriptor);
+        if (m == z) {
+            p7_leaf_fail_log(fail_name, ": method not found");
+            return z;
+        }
+    }
+    *(mid_slot) = m;
+    return m;
+}
+fn p7_leaf_receiver(env: ptr, self: ptr, create_fn: ptr,
+                    fail_name: ptr) : ptr {
+    let z: ptr = 0;
+    let receiver: ptr = p7_ref_of_native(self);
+    if (receiver == z && self != z) {
+        let create: fn(ptr, ptr) : ptr = create_fn;
+        receiver = create(env, self);
+    }
+    if (receiver == z) {
+        p7_leaf_fail_log(fail_name,
+                         ": no peer-backed receiver");
+    }
+    return receiver;
+}
+fn p7_leaf_exc(env: ptr, fail_name: ptr) : i32 {
+    if (p7_exc_pending(env) == 0) { return 0; }
+    p7_note_exc(env);
+    let pos: i32 = 0;
+    pos = p7_copy_str(g_p7_fail_buf, pos, "p7 leaf ");
+    pos = p7_copy_str(g_p7_fail_buf, pos, fail_name);
+    p7_threw_log(g_p7_fail_buf);
     return 1;
 }
 // Bit casts via a stack buffer + typed pointer (a union declared
@@ -20004,7 +20222,8 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
 }
 )AST";
     }
-    out += p7EmbeddedBootstrap(degrade, packageBinary);
+    out += p7EmbeddedBootstrap(degrade, packageBinary,
+                               textListUsed);
     // Proxy auto-create constructors (see P7ProxyNew): one
     // wrapper per referenced proxy owner, newing the target
     // through p7_new_proxy_object, or answering null when the
@@ -20292,12 +20511,15 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
         // any p4_check clears it).
         std::string failName = "\"" + p4EscapeAstString(peer.tName) +
                                "\"";
+        std::string fillBlob;
+        size_t fillCount = 0;
         if (!staticHolder) {
             // Packed blob + address table (see p7_fill_common).
             // A name/descriptor containing '|' or longer than
             // the 255-byte parse buffers cannot ride the blob;
             // fail closed rather than emit a corrupt table.
             std::string blob = "nativeRelease|(J)V";
+            fillBlob = blob;
             std::string addrFields = "a0: ptr";
             std::string addrInit = "p7_native_release";
             size_t entryCount = 1;
@@ -20324,11 +20546,8 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
             regOut += "let g_p7_addrs_" + idx + ": P7Addrs" + idx +
                       " = P7Addrs" + idx + " { " + addrInit +
                       " };\n";
-            regOut += "fn p7_fill_" + idx + "(t: ptr) : i32 {\n"
-                      "    return p7_fill_common(t, \"" +
-                      p4EscapeAstString(blob) +
-                      "\", ptr(&g_p7_addrs_" + idx + "), " +
-                      std::to_string(entryCount) + ");\n}\n";
+            fillBlob = blob;
+            fillCount = entryCount;
         }
         regOut += "fn p7_register_" + idx + "(env: ptr) : i32 {\n"
                   "    let z: ptr = 0;\n"
@@ -20336,9 +20555,11 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                   "ptr(&g_p7_class_" + idx + "), \"" +
                   peer.binaryName + "\", " +
                   (staticHolder
-                       ? std::string("z, z")
-                       : "g_p7_table_" + idx + ", ptr(p7_fill_" +
-                             idx + ")") +
+                       ? std::string("z, z, z, 0")
+                       : "g_p7_table_" + idx + ", \"" +
+                             p4EscapeAstString(fillBlob) +
+                             "\", ptr(&g_p7_addrs_" + idx +
+                             "), " + std::to_string(fillCount)) +
                   ");\n}\n";
         out += "fn p7_create_" + idx +
                "(env: ptr, native_in: ptr) : ptr {\n"
@@ -20481,66 +20702,46 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                        "}\n";
                 continue;
             }
-            out += "    let env: ptr = p7_env_current();\n"
-                   "    let z: ptr = 0;\n"
-                   "    if (env == z) { p4_show_log(\"p7 leaf " +
-                   p4EscapeAstString(glue.owner + "." + glue.member) +
-                   ": no JNIEnv\"); " + failRet() + " }\n"
-                   "    if (p7_register_" + idx + "(env) == 0) { " +
-                   failRet() + " }\n"
-                   "    let cls: ptr = g_p7_class_" + idx + ";\n";
-            // Method lookup, cached in midSlot after the
-            // first successful resolve (see slot comment).
-            if (glue.isStatic) {
-                out += "    let m: ptr = " + midSlot + ";\n"
-                       "    if (m == z) {\n"
-                       "        let get_static: fn(ptr, ptr, ptr, "
-                       "ptr) : ptr = p4_fn(env, 904);\n"
-                       "        m = get_static(env, cls, \"" +
-                       p4EscapeAstString(glue.dexName) + "\", \"" +
-                       glue.descriptor + "\");\n"
-                       "        if (m == z || "
-                       "p7_exc_pending(env) != 0) {\n"
-                       "            p7_note_exc(env);\n"
-                       "            p4_show_log(\"p7 leaf " +
+            // Descriptor helpers (slim 2026-12-15): register +
+            // cached method-ID lookup + receiver resolution
+            // live in p7_leaf_method / p7_leaf_receiver; the
+            // glue passes its descriptor instead of inlining
+            // the sequence per leaf.
+            {
+                std::string failName = "\"" +
+                    p4EscapeAstString(glue.owner + "." +
+                                      glue.member) + "\"";
+                out += "    let env: ptr = p7_env_current();\n"
+                       "    let z: ptr = 0;\n"
+                       "    if (env == z) { p4_show_log(\"p7 leaf " +
                        p4EscapeAstString(glue.owner + "." +
                                          glue.member) +
-                       ": method not found\");\n"
-                       "            " + failRet() + "\n"
-                       "        }\n"
-                       "        " + midSlot + " = m;\n"
-                       "    }\n";
-            } else {
-                out += "    let m: ptr = " + midSlot + ";\n"
-                       "    if (m == z) {\n"
-                       "        m = p4_method(env, cls, \"" +
-                       p4EscapeAstString(glue.dexName) + "\", \"" +
-                       glue.descriptor + "\");\n"
-                       "        if (m == z) { p4_show_log(\"p7 leaf " +
-                       p4EscapeAstString(glue.owner + "." +
-                                         glue.member) +
-                       ": method not found\"); " + failRet() +
-                       " }\n"
-                       "        " + midSlot + " = m;\n"
-                       "    }\n";
-            }
-            // Receiver for instance (non-proxy) leaves. A
-            // native-created object (no peer half yet) gets one
-            // attached lazily around the existing native half, so
-            // @code field state lives on the peer from then on.
-            if (!glue.isStatic) {
-                out += "    let receiver: ptr = p7_ref_of_native(self);\n"
-                       "    if (receiver == z && self != z) {\n"
-                       "        receiver = p7_create_" + idx +
-                       "(env, self);\n"
-                       "    }\n"
-                       "    if (receiver == z) {\n"
-                       "        p4_show_log(\"p7 leaf " +
-                       p4EscapeAstString(glue.owner + "." +
-                                         glue.member) +
-                       ": no peer-backed receiver\");\n"
-                       "        " + failRet() + "\n"
-                       "    }\n";
+                       ": no JNIEnv\"); " + failRet() + " }\n"
+                       "    if (p7_register_" + idx +
+                       "(env) == 0) { " + failRet() + " }\n"
+                       "    let m: ptr = p7_leaf_method(env, "
+                       "ptr(&g_p7_class_" + idx + "), "
+                       "ptr(&" + midSlot + "), \"" +
+                       p4EscapeAstString(glue.dexName) +
+                       "\", \"" + glue.descriptor + "\", " +
+                       (glue.isStatic ? "1" : "0") + ", " +
+                       failName + ");\n"
+                       "    if (m == z) { " + failRet() + " }\n"
+                       "    let cls: ptr = g_p7_class_" + idx +
+                       ";\n";
+                // Receiver for instance (non-proxy) leaves. A
+                // native-created object (no peer half yet)
+                // gets one attached lazily around the
+                // existing native half, so @code field state
+                // lives on the peer from then on.
+                if (!glue.isStatic) {
+                    out += "    let receiver: ptr = "
+                           "p7_leaf_receiver(env, self, "
+                           "ptr(p7_create_" + idx + "), " +
+                           failName + ");\n"
+                           "    if (receiver == z) { " +
+                           failRet() + " }\n";
+                }
             }
             // Pack jvalue arguments (8-byte slots).
             int slot = 0;
@@ -20700,26 +20901,19 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
             if (rd == "V") {
                 out += "    call_leaf(env, " + target +
                        ", m, g_p7_args);\n"
-                       "    if (p7_exc_pending(env) != 0) {\n"
-                       "        p7_note_exc(env);\n"
-                       "        p7_threw_log(\"p7 leaf " +
+                       "    let threw: i32 = p7_leaf_exc(env, \"" +
                        p4EscapeAstString(glue.owner + "." +
                                          glue.member) +
                        "\");\n"
-                       "    }\n"
                        "    return;\n";
             } else {
                 out += "    let got: " + std::string(ci.astType) +
                        " = call_leaf(env, " + target +
                        ", m, g_p7_args);\n"
-                       "    if (p7_exc_pending(env) != 0) {\n"
-                       "        p7_note_exc(env);\n"
-                       "        p7_threw_log(\"p7 leaf " +
+                       "    if (p7_leaf_exc(env, \"" +
                        p4EscapeAstString(glue.owner + "." +
                                          glue.member) +
-                       "\");\n"
-                       "        " + failRet() + "\n"
-                       "    }\n";
+                       "\") != 0) { " + failRet() + " }\n";
                 if (rd == "Z")
                     out += "    if (got != 0) { return true; }\n"
                            "    return false;\n";
@@ -22259,7 +22453,9 @@ static int runBuildTApk(int argc,char**argv){
     // longs; run() is native (bootstrap p7_runnable_run).
     bool needRunnable = false;
     for (const auto& fn : result.functions)
-        if (fn.name == "__aster_cn_t_submit") needRunnable = true;
+        if (fn.name.rfind("__aster_cn_t_submit_", 0) == 0 &&
+            fn.name.rfind("__aster_cn_t_submit_fn_", 0) != 0)
+            needRunnable = true;
     if (needRunnable) {
         std::string packageBinary = packageName;
         for (auto& c : packageBinary)
@@ -23511,12 +23707,78 @@ fn p4_show_text(text: ptr) : void {
         bool needEmbedded=false;
         for(const auto& fn:result.functions)
             if(p7IsEmbeddedExternal(fn.name))needEmbedded=true;
+        // Shadow-list gate by reachability (slim 2026-12-15):
+        // the stdlib always *defines* the textlist operations
+        // and the 集合 wrappers that call them, so mere
+        // presence proves nothing -- the template shipped the
+        // whole escape chain that way. Walk the call/address
+        // graph from the entry roots (carrier event handlers,
+        // anything the already-built carrier bootstrap names,
+        // static initializers); a shadow operation counts only
+        // when reachable. A missed root (vtable dispatch, a
+        // non-event peer override) only loses the fast path:
+        // gate-off is exactly the pre-shadow JNI fallback.
+        bool textListUsed=false;
+        {
+            std::map<std::string,std::vector<std::string>> edges;
+            std::function<void(const Expr&,
+                               std::vector<std::string>&)> walkE =
+                [&](const Expr& e,
+                    std::vector<std::string>& out){
+                    if((e.k==Expr::Call||e.k==Expr::Var)&&
+                       !e.name.empty())
+                        out.push_back(e.name);
+                    if(e.a)walkE(*e.a,out);
+                    if(e.b)walkE(*e.b,out);
+                    for(const auto& a:e.args)if(a)walkE(*a,out);
+                };
+            std::function<void(const std::vector<Stmt>&,
+                               std::vector<std::string>&)> walkS =
+                [&](const std::vector<Stmt>& body,
+                    std::vector<std::string>& out){
+                    for(const auto& st:body){
+                        if(st.expr)walkE(*st.expr,out);
+                        if(st.idx)walkE(*st.idx,out);
+                        for(const auto& ce:st.caseExprs)
+                            if(ce)walkE(*ce,out);
+                        walkS(st.thenBody,out);
+                        walkS(st.elseBody,out);
+                        walkS(st.forInit,out);
+                        walkS(st.forStep,out);
+                        for(const auto& cb:st.caseBodies)
+                            walkS(cb,out);
+                    }
+                };
+            for(const auto& fn:result.functions){
+                if(fn.external)continue;
+                walkS(fn.body,edges[fn.name]);
+            }
+            std::set<std::string> seen;
+            std::vector<std::string> work;
+            for(const auto& fn:result.functions){
+                if(fn.external)continue;
+                if(fn.name.find("_event_")!=std::string::npos||
+                   fn.name.rfind("__aster_cn_init_static_",0)==0||
+                   bootstrap.find(fn.name)!=std::string::npos)
+                    work.push_back(fn.name);
+            }
+            while(!work.empty()){
+                std::string cur=work.back();work.pop_back();
+                if(!seen.insert(cur).second)continue;
+                if(cur.rfind("__aster_cn_t_textlist_",0)==0)
+                    textListUsed=true;
+                auto it=edges.find(cur);
+                if(it==edges.end())continue;
+                for(const auto& nxt:it->second)
+                    if(!seen.count(nxt))work.push_back(nxt);
+            }
+        }
         if(!peers.empty()||needEmbedded||!proxyNews.empty()){
             std::string packageBinary=packageName;
             for(auto& c:packageBinary)if(c=='.')c='/';
             bootstrap+=p7PeerBootstrap(peers,degrade,packageBinary,
                                        &registerSource,nullptr,
-                                       &proxyNews);
+                                       &proxyNews,textListUsed);
         }
     }
     // Primitive definitions, renamed to the lowering stub symbols below.
@@ -24605,9 +24867,13 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             };
             for(size_t i:keptPeers)addPeerRoot(i);
             for(size_t i:nativePeers)addPeerRoot(i);
+            bool submitKept=false;
+            for(const auto& n:gcReport.keptNames)
+                if(n.rfind("__aster_cn_t_submit_",0)==0&&
+                   n.rfind("__aster_cn_t_submit_fn_",0)!=0)
+                    submitKept=true;
             const bool runnableRoot=needRunnable&&
-                (noGcSections||
-                 gcReport.keptNames.count("__aster_cn_t_submit")||
+                (noGcSections||submitKept||
                  gcReport.keptNames.count("p7_runnable_register"));
             if(runnableRoot){
                 std::string packageBinary=packageName;
@@ -25728,6 +25994,39 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             std::cerr<<"aster build-t-apk: built-in launcher icon "
                      <<"pruned (nothing references drawable/"
                      <<"ic_launcher)\n";
+        // R6+ resource closure (slim 2026-12-15): with the
+        // icon pruned and no declared resource, the arsc
+        // table's only entries are the unreferenced built-ins
+        // (drawable/ic_launcher, string/app_name; the label
+        // is a literal manifest string). Omit the table
+        // entirely when nothing can reference an app
+        // resource: no declared resources/ids, no merged AAR
+        // components, and no app-resource reference (@type/
+        // name, @0x7f..., ?0x7f...) in the label, icon,
+        // themes or any manifest fragment. Framework
+        // references (@android:...) do not need the table.
+        // Anything else keeps it (fail-closed).
+        auto appRef=[&](const std::string& text){
+            for(size_t at=0;at<text.size();++at){
+                if(text[at]=='@'){
+                    if(text.compare(at,9,"@android:")==0)continue;
+                    return true;
+                }
+                if(text.compare(at,5,"?0x7f")==0)return true;
+            }
+            return false;
+        };
+        bool arscReferenced=!extras.omitIcon||
+            !apkResources.empty()||!decl.resourceIds.empty()||
+            !decl.components.empty()||appRef(label)||
+            appRef(decl.label)||appRef(decl.icon)||
+            appRef(decl.theme)||appRef(decl.windowTheme);
+        for(const auto& fragment:decl.fragments)
+            if(appRef(fragment.content))arscReferenced=true;
+        extras.omitArsc=!arscReferenced;
+        if(extras.omitArsc)
+            std::cerr<<"aster build-t-apk: resources.arsc "
+                     <<"pruned (no app resource referenced)\n";
     }
     SigningKey key=debugKeyFor(projectKeyDir(""),2048);
     int rc=buildApk(output,packageName,soName,"arm64-v8a",soBytes,minSdk,targetSdk,

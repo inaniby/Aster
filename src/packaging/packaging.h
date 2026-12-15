@@ -179,6 +179,18 @@ struct ApkExtras {
     // an unreferenced table entry naming a missing file is never
     // opened. Default false keeps every historical package.
     bool omitIcon = false;
+    // Slim (2026-12-15): the caller proved nothing references
+    // any app resource (icon omitted, no declared resources,
+    // no @string/@drawable/... reference in the manifest
+    // declaration): omit resources.arsc entirely instead of
+    // shipping a table whose only entries (drawable/
+    // ic_launcher, string/app_name) are unreferenced. The
+    // label is a literal string in the manifest, so app_name
+    // has no reader. buildApk refuses the combination when
+    // any of its own inputs would reference the table
+    // (label-as-reference, --string, declared resources, a
+    // packaged icon, or the built-in manifest).
+    bool omitArsc = false;
     // Default compression (2026-12-14, user decision; a 33,234 B
     // compressed sample installed and ran on device): ZIP entries
     // are deflated (self-written RFC 1951 encoder, no zlib

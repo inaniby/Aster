@@ -162,12 +162,12 @@ int main() {
             CHECK(app != nullptr, "application present");
             CHECK(app->attribute("android:label") == "示例 & 应用",
                   "label utf8 + entity round trip");
-            CHECK(app->attribute("android:icon") == "@mipmap/ic_launcher",
-                  "icon read back");
-            CHECK(app->attribute("android:theme") ==
-                      "@android:style/Theme.Material",
-                  "theme read back");
-            CHECK(app->attribute("android:hasCode") == "true", "hasCode");
+            CHECK(app->attribute("android:icon") == "@0x7f030000",
+                  "icon reference id read back");
+            CHECK(app->attribute("android:theme") == "@0x01030224",
+                  "theme reference id read back");
+            CHECK(app->attribute("android:hasCode").empty(),
+                  "hasCode default true omitted");
             const Node* meta = nullptr;
             for (const Node* m : findChildren(*app, "meta-data"))
                 if (m->attribute("android:name") == "a") meta = m;
@@ -178,10 +178,11 @@ int main() {
             CHECK(main != nullptr, "main activity TieDirectActivity");
             CHECK(main->attribute("android:exported") == "true",
                   "main exported");
-            CHECK(main->attribute("android:configChanges") == "0x1F90",
-                  "main configChanges");
-            CHECK(main->attribute("android:theme") == "@style/WindowTheme",
-                  "window theme on main activity");
+            CHECK(main->attribute("android:configChanges") ==
+                      "0x00001f90",
+                  "main configChanges flag bits");
+            CHECK(main->attribute("android:theme") == "@0x7f040000",
+                  "window theme reference id on main activity");
             const Node* filter = findChild(*main, "intent-filter");
             CHECK(filter && findChild(*filter, "action") &&
                       findChild(*filter, "action")
@@ -314,8 +315,8 @@ int main() {
               "application.property attribute applied");
         const Node* act = findChild(*app, "activity");
         CHECK(act != nullptr, "activity present (mounts)");
-        CHECK(act->attribute("android:configChanges") ==
-                  "orientation|screenSize|keyboardHidden|uiMode",
+        // 1696 = orientation|screenSize|keyboardHidden|uiMode bits.
+        CHECK(act->attribute("android:configChanges") == "1696",
               "component.property attribute applied to activity");
         bool sawChild = false;
         for (const Node& child : act->children)
@@ -600,8 +601,8 @@ int main() {
         const Node* second =
             findComponent(*app, "activity", "com.example.app.Second");
         CHECK(second &&
-                  second->attribute("android:launchMode") == "singleTop",
-              "enum raw value round trip");
+                  second->attribute("android:launchMode") == "1",
+              "enum typed value round trip (singleTop=1)");
     }
 
     {
@@ -624,8 +625,8 @@ int main() {
                                         "com.example.app.Svc");
         const Node* meta = svc ? findChild(*svc, "meta-data") : nullptr;
         CHECK(meta && meta->attribute("android:resource") ==
-                          "@xml/accessibility_config",
-              "declared @xml resource round trip (raw preserved)");
+                          "@0x7f030000",
+              "declared @xml resource round trip (reference id)");
     }
     {
         // meta-data with neither value nor resource: installer
