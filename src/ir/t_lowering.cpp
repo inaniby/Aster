@@ -1778,6 +1778,64 @@ E defaultValue(TLoweringContext& ctx, const std::string& typeName,
     return e;
 }
 
+// Proxy auto-create (bench 集合 2026-12-15): 结绳 declaration
+// semantics construct a non-nullable class-typed variable at its
+// declaration point (`变量 表 : 集合<文本>` is `new
+// ArrayList<String>()`, `变量 结果 : 哈希表` in 对象操作 and
+// `变量 集合 : 集合` in 安卓_悬浮窗 rely on it). The native
+// auto-create below excluded @指代类 classes, so 表 was null and
+// every 添加成员/取成员 call landed on a null receiver (the leaf
+// glue mismatch in aster.cpp hid it as a placeholder no-op: 0 ms,
+// checksum 0). A proxy-typed declaration now calls the bootstrap
+// constructor for the proxy target
+// (__aster_cn_t_new_proxy_<hex owner>, supplied by build-t-apk
+// after a compile-time instantiability check against the binding
+// table; placeholder-trapped under --placeholder-externals in ELF
+// builds, like the embedded externals). Returns the proxy owner
+// name to construct, or "" when auto-create does not apply:
+// builtin scalar/string/对象 types keep their native defaults,
+// @禁止创建对象 and @常量类型 classes are never constructed, and
+// a class in the chain carrying instance fields keeps the old
+// representation (a bare Java target object has nowhere to store
+// .t field state). A fieldless subclass of a proxy （文本集合 :
+// 集合<文本>) constructs the proxy target itself, which is what
+// its inherited leaf methods expect as receiver.
+std::string proxyAutoCreateOwner(TLoweringContext& ctx,
+                                 const std::string& typeName) {
+    if (isArrayTypeName(typeName)) return "";
+    std::string cur = baseTypeName(typeName);
+    Ty builtin;
+    if (isBuiltinScalar(cur, builtin)) return "";
+    std::set<std::string> seen;
+    while (!cur.empty() && seen.insert(cur).second) {
+        auto cls = ctx.classes.find(cur);
+        if (cls == ctx.classes.end()) return "";
+        if (cls->second.noCreate ||
+            !cls->second.valueTypeName.empty())
+            return "";
+        for (const auto& entry : cls->second.fields)
+            if (!entry.second.isStatic) return "";
+        if (cls->second.isProxy) {
+            static const std::set<std::string> kPrimitiveTargets = {
+                "boolean", "byte", "char", "short", "int", "long",
+                "float", "double", "void"};
+            if (kPrimitiveTargets.count(cls->second.proxyTarget))
+                return "";
+            return cur;
+        }
+        cur = baseTypeName(cls->second.baseName);
+    }
+    return "";
+}
+E proxyAutoCreateCall(TLoweringContext& ctx, const std::string& owner,
+                      const TNodePos& pos) {
+    std::string symbol =
+        "__aster_cn_t_new_proxy_" + hexPart(owner);
+    ensureExternal(ctx, symbol, {}, Ty::Ptr, owner);
+    E call = mkCall(symbol, pos);
+    call->sourceName = owner;
+    return call;
+}
 
 // ---------------------------------------------------------------------------
 // P7e primitives with true classic-AST definitions: the pending-
@@ -1919,23 +1977,6 @@ void finishPrimitive(TLoweringContext& ctx, Function fn) {
     ctx.functionNames.insert(fn.name);
     ctx.result.functions.push_back(std::move(fn));
 }
-E globalIndexRead(const std::string& name, E index,
-                  const TNodePos& pos) {
-    E read = mkExpr(Expr::Index, pos);
-    read->name = name;
-    read->a = std::move(index);
-    return read;
-}
-Stmt globalIndexStore(const std::string& name, E index, E value,
-                      const TNodePos& pos) {
-    Stmt store = mkStmt(Stmt::IndexAssign, pos);
-    store.name = name;
-    store.subs = 1;
-    store.idx = std::move(index);
-    store.expr = std::move(value);
-    return store;
-}
-
 void ensureExcPrimitives(TLoweringContext& ctx, const TNodePos& pos) {
     if (ctx.excPrimitivesDeclared) return;
     ctx.excPrimitivesDeclared = true;
@@ -2060,16 +2101,39 @@ void ensureExcPrimitives(TLoweringContext& ctx, const TNodePos& pos) {
 void ensureEventRegistry(TLoweringContext& ctx, const TNodePos& pos) {
     if (ctx.eventRegistryDeclared) return;
     ctx.eventRegistryDeclared = true;
+    // Capacity semantics unchanged (512 entries, overflow drops
+    // the registration), but the four arrays are arena-allocated
+    // on first registration instead of sitting in .bss: the
+    // template carried 16 KiB of .bss for a registry a Toast
+    // demo barely touches (2026-12-14). The globals are the
+    // array base pointers (null until first register); lookups
+    // bound by count, which stays 0 before allocation, so they
+    // never dereference the null base. Arena memory is
+    // zero-filled and never freed, same lifetime as .bss.
+    ensureArena(ctx, pos);
     constexpr uint32_t kCapacity = 512;
-    addPrimitiveGlobal(ctx, "__aster_cn_t_event_names", Ty::Ptr,
-                       kCapacity);
-    addPrimitiveGlobal(ctx, "__aster_cn_t_event_targets", Ty::Ptr,
-                       kCapacity);
-    addPrimitiveGlobal(ctx, "__aster_cn_t_event_selfs", Ty::Ptr,
-                       kCapacity);
-    addPrimitiveGlobal(ctx, "__aster_cn_t_event_fns", Ty::Ptr,
-                       kCapacity);
+    addPrimitiveGlobal(ctx, "__aster_cn_t_event_names", Ty::Ptr);
+    addPrimitiveGlobal(ctx, "__aster_cn_t_event_targets", Ty::Ptr);
+    addPrimitiveGlobal(ctx, "__aster_cn_t_event_selfs", Ty::Ptr);
+    addPrimitiveGlobal(ctx, "__aster_cn_t_event_fns", Ty::Ptr);
     addPrimitiveGlobal(ctx, "__aster_cn_t_event_count", Ty::I32);
+    // Index read/store through a base-pointer global.
+    auto ptrIndexRead = [&](const std::string& name, E index) {
+        E read = mkExpr(Expr::Index, pos);
+        read->a = mkCast(mkVar(name, pos), tyPtrToElem(Ty::Ptr), pos);
+        read->b = std::move(index);
+        return read;
+    };
+    auto ptrIndexStore = [&](const std::string& name, E index,
+                             E value) {
+        Stmt store = mkStmt(Stmt::FieldAssign, pos);
+        E access = mkExpr(Expr::Index, pos);
+        access->a = mkCast(mkVar(name, pos), tyPtrToElem(Ty::Ptr), pos);
+        access->b = std::move(index);
+        store.idx = std::move(access);
+        store.expr = std::move(value);
+        return store;
+    };
     Ty bytePtr = tyPtrToElem(Ty::U8);
     {
         Function fn = makePrimitive(
@@ -2119,8 +2183,8 @@ void ensureEventRegistry(TLoweringContext& ctx, const TNodePos& pos) {
     auto nameEq = [&](const std::string& indexVar) {
         E call = mkCall("__aster_cn_t_str_eq", pos);
         call->args.push_back(mkCast(
-            globalIndexRead("__aster_cn_t_event_names",
-                            mkVar(indexVar, pos), pos),
+            ptrIndexRead("__aster_cn_t_event_names",
+                         mkVar(indexVar, pos)),
             bytePtr, pos));
         call->args.push_back(
             mkCast(mkVar("__aster_cn_t_name", pos), bytePtr, pos));
@@ -2149,6 +2213,32 @@ void ensureEventRegistry(TLoweringContext& ctx, const TNodePos& pos) {
                               mkNum(0, pos), pos),
                      pos),
             {mkStmt(Stmt::Return, pos)}, {}, pos));
+        // First registration allocates the four arrays from the
+        // arena; allocation failure drops the registration, the
+        // same failure shape as a full registry.
+        {
+            StmtList alloc;
+            for (const char* name :
+                 {"__aster_cn_t_event_names",
+                  "__aster_cn_t_event_targets",
+                  "__aster_cn_t_event_selfs",
+                  "__aster_cn_t_event_fns"})
+                alloc.v.push_back(mkAssignStmt(
+                    name,
+                    mkCallArgs("__aster_cn_t_alloc",
+                               {mkNum(kCapacity * 8, pos)}, pos),
+                    pos));
+            alloc.v.push_back(mkIfStmt(
+                mkBinary(Expr::Eq,
+                         mkVar("__aster_cn_t_event_names", pos),
+                         mkNum(0, pos), pos),
+                {mkStmt(Stmt::Return, pos)}, {}, pos));
+            fn.body.push_back(mkIfStmt(
+                mkBinary(Expr::Eq,
+                         mkVar("__aster_cn_t_event_names", pos),
+                         mkNum(0, pos), pos),
+                std::move(alloc), {}, pos));
+        }
         fn.body.push_back(
             mkLetStmt("__aster_cn_t_i", Ty::I32, mkNum(0, pos), pos));
         Stmt loop = mkStmt(Stmt::While, pos);
@@ -2156,20 +2246,20 @@ void ensureEventRegistry(TLoweringContext& ctx, const TNodePos& pos) {
                              mkVar("__aster_cn_t_event_count", pos),
                              pos);
         std::vector<Stmt> hit;
-        hit.push_back(globalIndexStore(
+        hit.push_back(ptrIndexStore(
             "__aster_cn_t_event_selfs", mkVar("__aster_cn_t_i", pos),
-            mkVar("__aster_cn_t_self", pos), pos));
-        hit.push_back(globalIndexStore(
+            mkVar("__aster_cn_t_self", pos)));
+        hit.push_back(ptrIndexStore(
             "__aster_cn_t_event_fns", mkVar("__aster_cn_t_i", pos),
-            mkVar("__aster_cn_t_fn", pos), pos));
+            mkVar("__aster_cn_t_fn", pos)));
         hit.push_back(mkStmt(Stmt::Return, pos));
         loop.thenBody.push_back(mkIfStmt(
             mkBinary(
                 Expr::And, nameEq("__aster_cn_t_i"),
                 mkBinary(Expr::Eq,
-                         globalIndexRead(
+                         ptrIndexRead(
                              "__aster_cn_t_event_targets",
-                             mkVar("__aster_cn_t_i", pos), pos),
+                             mkVar("__aster_cn_t_i", pos)),
                          mkVar("__aster_cn_t_target", pos), pos),
                 pos),
             std::move(hit), {}, pos));
@@ -2184,23 +2274,22 @@ void ensureEventRegistry(TLoweringContext& ctx, const TNodePos& pos) {
                      mkVar("__aster_cn_t_event_count", pos),
                      mkNum(kCapacity, pos), pos),
             {mkStmt(Stmt::Return, pos)}, {}, pos));
-        fn.body.push_back(globalIndexStore(
+        fn.body.push_back(ptrIndexStore(
             "__aster_cn_t_event_names",
             mkVar("__aster_cn_t_event_count", pos),
-            mkCast(mkVar("__aster_cn_t_name", pos), Ty::Ptr, pos),
-            pos));
-        fn.body.push_back(globalIndexStore(
+            mkCast(mkVar("__aster_cn_t_name", pos), Ty::Ptr, pos)));
+        fn.body.push_back(ptrIndexStore(
             "__aster_cn_t_event_targets",
             mkVar("__aster_cn_t_event_count", pos),
-            mkVar("__aster_cn_t_target", pos), pos));
-        fn.body.push_back(globalIndexStore(
+            mkVar("__aster_cn_t_target", pos)));
+        fn.body.push_back(ptrIndexStore(
             "__aster_cn_t_event_selfs",
             mkVar("__aster_cn_t_event_count", pos),
-            mkVar("__aster_cn_t_self", pos), pos));
-        fn.body.push_back(globalIndexStore(
+            mkVar("__aster_cn_t_self", pos)));
+        fn.body.push_back(ptrIndexStore(
             "__aster_cn_t_event_fns",
             mkVar("__aster_cn_t_event_count", pos),
-            mkVar("__aster_cn_t_fn", pos), pos));
+            mkVar("__aster_cn_t_fn", pos)));
         fn.body.push_back(mkAssignStmt(
             "__aster_cn_t_event_count",
             mkBinary(Expr::Add,
@@ -2232,18 +2321,18 @@ void ensureEventRegistry(TLoweringContext& ctx, const TNodePos& pos) {
                 mkVar("__aster_cn_t_event_count", pos), pos);
             E targetEq = pass == 0
                 ? mkBinary(Expr::Eq,
-                           globalIndexRead(
+                           ptrIndexRead(
                                "__aster_cn_t_event_targets",
-                               mkVar(indexVar, pos), pos),
+                               mkVar(indexVar, pos)),
                            mkVar("__aster_cn_t_target", pos), pos)
                 : mkBinary(Expr::Eq,
-                           globalIndexRead(
+                           ptrIndexRead(
                                "__aster_cn_t_event_targets",
-                               mkVar(indexVar, pos), pos),
+                               mkVar(indexVar, pos)),
                            mkNum(0, pos), pos);
             std::vector<Stmt> hit;
             hit.push_back(mkReturnStmt(
-                globalIndexRead(array, mkVar(indexVar, pos), pos),
+                ptrIndexRead(array, mkVar(indexVar, pos)),
                 pos));
             loop.thenBody.push_back(mkIfStmt(
                 mkBinary(Expr::And, nameEq(indexVar),
@@ -3195,6 +3284,21 @@ E lowerFieldExpr(TLoweringContext& ctx, const TExprPtr& e,
         access->a = lowerExpr(ctx, e->object);
         access->name = e->name;
         return access;
+    }
+    // 文本/字符串 length (bench 2026-12-15): the 长度 property
+    // reader lives on 字符串 (CharSequence proxy, sid < 0), so
+    // findProp below bound it to a placeholder external that
+    // traps returning 0 -- every 文本.长度 read 0 and the
+    // collection bench paid 100k placeholder calls. Native
+    // 文本 is a NUL-terminated UTF-8 scalar; lowerLengthExpr
+    // (P6 batch 2) already answers it without crossing to Java.
+    // Byte length, matching __aster_cn_t_str_length semantics
+    // everywhere else (concat); non-ASCII differs from Java
+    // UTF-16 length, a pre-existing deviation, not new here.
+    if ((e->name == "长度" || e->name == "大小") &&
+        isStringTypeName(baseTypeName(objType)) &&
+        !isArrayTypeName(objType)) {
+        return lowerLengthExpr(ctx, e->object, e->pos);
     }
     if (const TPropInfo* prop = findProp(ctx, objType, e->name, true)) {
         E call = mkCall(prop->symbol, e->pos);
@@ -4212,12 +4316,21 @@ std::vector<Stmt> lowerVarDecl(TLoweringContext& ctx, const TFieldDecl& field,
         // Auto-create (T-02 / U-02-2, P3 choice): a non-nullable
         // class-typed local with no initializer is constructed at
         // its declaration point, unless the class forbids creation
-        // or is a proxy/value type. Nullable (`?`) suppresses it.
+        // or is a value type. A proxy (@指代类) type constructs
+        // its Java target through the bootstrap (see
+        // proxyAutoCreateOwner). Nullable (`?`) suppresses it.
         const bool nullable = field.hasType && field.type.nullable;
         auto cls = ctx.classes.find(baseTypeName(typeName));
-        if (!nullable && cls != ctx.classes.end() && !cls->second.isProxy &&
-            cls->second.valueTypeName.empty() && !cls->second.noCreate &&
-            !isArrayTypeName(typeName)) {
+        std::string proxyOwner =
+            nullable ? std::string()
+                     : proxyAutoCreateOwner(ctx, typeName);
+        if (!proxyOwner.empty()) {
+            let.expr = proxyAutoCreateCall(ctx, proxyOwner, pos);
+        } else if (!nullable && cls != ctx.classes.end() &&
+                   !cls->second.isProxy &&
+                   cls->second.valueTypeName.empty() &&
+                   !cls->second.noCreate &&
+                   !isArrayTypeName(typeName)) {
             cls->second.ctorNeeded = true;
             let.expr = mkCall(
                 "__aster_cn_new_class_" + hexPart(cls->second.name), pos);
@@ -9141,9 +9254,19 @@ void lowerClassInternal(TLoweringContext& ctx, const std::string& owner) {
         value.name = valueName;
         value.ty = Ty::ofStruct(tableSid);
         value.align = tyAlign(value.ty);
-        value.runtimeInit = true;
-        value.initExpr = mkExpr(Expr::StructLit, cls.decl->pos);
-        value.initExpr->name = table.name;
+        // Constant aggregate, not a runtime initializer: each slot is
+        // an address-valued .data field (.rela.data -> thunk), the
+        // same shape the HAL ops tables use. As a runtimeInit struct
+        // literal every vtable was stored by __aster_init, so rooting
+        // init (which gc-sections must) rooted every class's thunks
+        // and methods and pruning a .t program kept the whole
+        // library (template .so: init 58,392 B, 185 vtables, 2,071
+        // thunks). As data edges, a vtable keeps its thunks exactly
+        // when the class itself is reachable. init=1 forces .data
+        // placement so the relocation slots exist in the file.
+        value.rawData.assign(table.size, 0);
+        value.init = slots.empty() ? 0 : 1;
+        size_t slotIndex = 0;
         for (const auto& slot : slots) {
             std::string thunkName = "__aster_cn_class_thunk_" +
                                     hexPart(owner) + "_" +
@@ -9200,7 +9323,9 @@ void lowerClassInternal(TLoweringContext& ctx, const std::string& owner) {
                 }
                 ctx.result.functions.push_back(std::move(thunk));
             }
-            value.initExpr->args.push_back(mkVar(thunkName, cls.decl->pos));
+            value.dataRelocs.push_back(
+                {table.fields[slotIndex].offset, thunkName, 0});
+            ++slotIndex;
         }
         ctx.globalNames.insert(valueName);
         ctx.result.globals.push_back(std::move(value));
@@ -9235,71 +9360,111 @@ void lowerClassInternal(TLoweringContext& ctx, const std::string& owner) {
 void ensureArena(TLoweringContext& ctx, const TNodePos& pos) {
     if (ctx.arenaDeclared) return;
     ctx.arenaDeclared = true;
-    // U-02-1 (P3 choice): bump arena, never freed (no GC, T-10);
-    // P5 runtime memory replaces this. 1 MiB of .bss.
-    Global arena;
-    arena.name = "__aster_cn_t_arena";
-    arena.ty = Ty::U8;
-    arena.isArray = true;
-    arena.count = 1048576;
-    arena.dims = {arena.count};
-    arena.align = 16;
-    ctx.globalNames.insert(arena.name);
-    ctx.result.globals.push_back(std::move(arena));
-    Global offset;
-    offset.name = "__aster_cn_t_arena_offset";
-    offset.ty = Ty::I64;
-    offset.align = 8;
-    ctx.globalNames.insert(offset.name);
-    ctx.result.globals.push_back(std::move(offset));
+    // U-02-1 (P3 choice): bump arena, never freed (no GC, T-10).
+    // Runtime-gc (2026-12-13): the backing store is no longer a
+    // fixed 1 MiB .bss array (the template .so carried 1,048,576 B
+    // of .bss for a Toast demo, and a program that allocated past
+    // 1 MiB got null). Chunks are mmap'd on demand (64 KiB, or
+    // the request rounded up to a page when larger) through the
+    // codegen mmap intrinsic -- zero libc, so build-t ELF and
+    // build-t-apk share the path, and the kernel zero-fills each
+    // chunk, preserving the arena zero-fill contract. Overflow
+    // now means mmap itself failed, which still answers null,
+    // the same failure shape callers already check. The bump
+    // pointers are the only .bss left (16 B). Not atomic, exactly
+    // as the .bss bump was not.
+    addPrimitiveGlobal(ctx, "__aster_cn_t_arena_cur", Ty::Ptr);
+    addPrimitiveGlobal(ctx, "__aster_cn_t_arena_end", Ty::Ptr);
     Function alloc;
     alloc.name = "__aster_cn_t_alloc";
     alloc.sourceName = "alloc";
     alloc.retType = Ty::Ptr;
     alloc.returnPtr = true;
     addParam(alloc, "n", Ty::I64);
-    // if (offset + n > 1048576) return 0;
-    Stmt check = mkStmt(Stmt::If, pos);
-    E over = mkExpr(Expr::Gt, pos);
-    E sum = mkExpr(Expr::Add, pos);
-    sum->a = mkVar("__aster_cn_t_arena_offset", pos);
-    sum->b = mkVar("n", pos);
-    over->a = std::move(sum);
-    over->b = mkNum(1048576, pos);
-    check.expr = std::move(over);
-    Stmt failReturn = mkStmt(Stmt::Return, pos);
-    failReturn.expr = mkNum(0, pos);
-    check.thenBody.push_back(std::move(failReturn));
-    alloc.body.push_back(std::move(check));
-    // let result: ptr = &arena[offset];
-    Stmt let = mkStmt(Stmt::Let, pos);
-    let.name = "__aster_cn_t_result";
-    let.ty = tyPtrToElem(Ty::U8);
-    let.isPtr = true;
-    E addr = mkExpr(Expr::AddrOf, pos);
-    E index = mkExpr(Expr::Index, pos);
-    index->name = "__aster_cn_t_arena";
-    index->a = mkVar("__aster_cn_t_arena_offset", pos);
-    addr->a = std::move(index);
-    let.expr = std::move(addr);
-    alloc.body.push_back(std::move(let));
-    // offset = offset + ((n + 15) & ~15);
-    Stmt advance = mkStmt(Stmt::Assign, pos);
-    advance.name = "__aster_cn_t_arena_offset";
-    E add = mkExpr(Expr::Add, pos);
-    add->a = mkVar("__aster_cn_t_arena_offset", pos);
-    E aligned = mkExpr(Expr::BitAnd, pos);
-    E plus = mkExpr(Expr::Add, pos);
-    plus->a = mkVar("n", pos);
-    plus->b = mkNum(15, pos);
-    aligned->a = std::move(plus);
-    aligned->b = mkNum(static_cast<uint64_t>(~15LL), pos);
-    add->b = std::move(aligned);
-    advance.expr = std::move(add);
-    alloc.body.push_back(std::move(advance));
-    Stmt ret = mkStmt(Stmt::Return, pos);
-    ret.expr = mkCast(mkVar("__aster_cn_t_result", pos), Ty::Ptr, pos);
-    alloc.body.push_back(std::move(ret));
+    auto i64Of = [&](E v) { return mkCast(std::move(v), Ty::I64, pos); };
+    auto ptrOf = [&](E v) { return mkCast(std::move(v), Ty::Ptr, pos); };
+    // let aligned: i64 = (n + 15) & ~15; if (aligned < 16) aligned = 16;
+    alloc.body.push_back(mkLetStmt(
+        "__aster_cn_t_aligned", Ty::I64,
+        mkBinary(Expr::BitAnd,
+                 mkBinary(Expr::Add, mkVar("n", pos), mkNum(15, pos), pos),
+                 mkNum(static_cast<uint64_t>(~15LL), pos), pos),
+        pos));
+    alloc.body.push_back(mkIfStmt(
+        mkBinary(Expr::Lt, mkVar("__aster_cn_t_aligned", pos),
+                 mkNum(16, pos), pos),
+        {mkAssignStmt("__aster_cn_t_aligned", mkNum(16, pos), pos)},
+        {}, pos));
+    // if (end - cur < aligned) { chunk + mmap }
+    // (cur/end start null, so the first allocation always maps.)
+    StmtList refill;
+    // let chunk: i64 = 65536;
+    // if (aligned > 65536) chunk = (aligned + 4095) & ~4095;
+    refill.v.push_back(mkLetStmt("__aster_cn_t_chunk", Ty::I64,
+                                 mkNum(65536, pos), pos));
+    refill.v.push_back(mkIfStmt(
+        mkBinary(Expr::Gt, mkVar("__aster_cn_t_aligned", pos),
+                 mkNum(65536, pos), pos),
+        {mkAssignStmt(
+            "__aster_cn_t_chunk",
+            mkBinary(Expr::BitAnd,
+                     mkBinary(Expr::Add,
+                              mkVar("__aster_cn_t_aligned", pos),
+                              mkNum(4095, pos), pos),
+                     mkNum(static_cast<uint64_t>(~4095LL), pos), pos),
+            pos)},
+        {}, pos));
+    // let p: ptr = __aster_cn_t_mmap(0, chunk, 3, 34, -1, 0);
+    // PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS.
+    {
+        E call = mkCall("__aster_cn_t_mmap", pos);
+        call->args.push_back(ptrOf(mkNum(0, pos)));
+        call->args.push_back(mkVar("__aster_cn_t_chunk", pos));
+        call->args.push_back(mkNum(3, pos));
+        call->args.push_back(mkNum(34, pos));
+        E neg = mkExpr(Expr::Neg, pos);
+        neg->a = mkNum(1, pos);
+        call->args.push_back(std::move(neg));
+        call->args.push_back(i64Of(mkNum(0, pos)));
+        refill.v.push_back(
+            mkLetStmt("__aster_cn_t_chunk_ptr", Ty::Ptr,
+                      std::move(call), pos));
+    }
+    // if (i64(p) < 0) return 0;  // mmap answers -errno on failure
+    refill.v.push_back(mkIfStmt(
+        mkBinary(Expr::Lt,
+                 i64Of(mkVar("__aster_cn_t_chunk_ptr", pos)),
+                 mkNum(0, pos), pos),
+        {mkReturnStmt(ptrOf(mkNum(0, pos)), pos)}, {}, pos));
+    refill.v.push_back(mkAssignStmt(
+        "__aster_cn_t_arena_cur",
+        mkVar("__aster_cn_t_chunk_ptr", pos), pos));
+    refill.v.push_back(mkAssignStmt(
+        "__aster_cn_t_arena_end",
+        ptrOf(mkBinary(Expr::Add,
+                       i64Of(mkVar("__aster_cn_t_chunk_ptr", pos)),
+                       mkVar("__aster_cn_t_chunk", pos), pos)),
+        pos));
+    alloc.body.push_back(mkIfStmt(
+        mkBinary(Expr::Lt,
+                 mkBinary(Expr::Sub,
+                          i64Of(mkVar("__aster_cn_t_arena_end", pos)),
+                          i64Of(mkVar("__aster_cn_t_arena_cur", pos)),
+                          pos),
+                 mkVar("__aster_cn_t_aligned", pos), pos),
+        std::move(refill), {}, pos));
+    // let result: ptr = cur; cur = cur + aligned; return result;
+    alloc.body.push_back(mkLetStmt(
+        "__aster_cn_t_result", Ty::Ptr,
+        mkVar("__aster_cn_t_arena_cur", pos), pos));
+    alloc.body.push_back(mkAssignStmt(
+        "__aster_cn_t_arena_cur",
+        ptrOf(mkBinary(Expr::Add,
+                       i64Of(mkVar("__aster_cn_t_arena_cur", pos)),
+                       mkVar("__aster_cn_t_aligned", pos), pos)),
+        pos));
+    alloc.body.push_back(
+        mkReturnStmt(mkVar("__aster_cn_t_result", pos), pos));
     ctx.functionNames.insert(alloc.name);
     ctx.result.functions.push_back(std::move(alloc));
 }
@@ -9467,24 +9632,83 @@ void ensureStrLength(TLoweringContext& ctx, const TNodePos& pos) {
         cmpExpr(Expr::Eq, mkVar("__aster_cn_t_str", pos),
                 mkNum(0, pos), pos),
         mkNum(0, pos), pos));
-    Stmt let = mkStmt(Stmt::Let, pos);
-    let.name = "__aster_cn_t_i";
-    let.ty = Ty::I32;
-    let.expr = mkNum(0, pos);
-    fn.body.push_back(std::move(let));
-    Stmt loop = mkStmt(Stmt::While, pos);
-    E read = mkExpr(Expr::Index, pos);
-    read->a = mkVar("__aster_cn_t_str", pos);
-    read->b = mkVar("__aster_cn_t_i", pos);
-    loop.expr = cmpExpr(Expr::Ne, std::move(read), mkNum(0, pos), pos);
-    Stmt step = mkStmt(Stmt::Assign, pos);
-    step.name = "__aster_cn_t_i";
-    E add = mkExpr(Expr::Add, pos);
-    add->a = mkVar("__aster_cn_t_i", pos);
-    add->b = mkNum(1, pos);
-    step.expr = std::move(add);
-    loop.thenBody.push_back(std::move(step));
-    fn.body.push_back(std::move(loop));
+    // Word-at-a-time scan (bench 2026-12-15: byte loop made
+    // 20k appends pay ~200M byte iterations in length alone,
+    // 946 ms vs Tiecode 255 ms). Align up byte-wise, then test
+    // aligned 8-byte words for a zero byte with the classic
+    // (w - 0x0101..) & ~w & 0x8080.. trick; an aligned word
+    // never crosses a page, so reading the word that holds the
+    // NUL is safe. A byte tail finishes inside that word.
+    auto byteAt = [&]() {
+        E read = mkExpr(Expr::Index, pos);
+        read->a = mkVar("__aster_cn_t_str", pos);
+        read->b = mkVar("__aster_cn_t_i", pos);
+        return read;
+    };
+    auto stepI = [&](uint64_t by) {
+        return mkAssignStmt(
+            "__aster_cn_t_i",
+            mkBinary(Expr::Add, mkVar("__aster_cn_t_i", pos),
+                     mkNum(by, pos), pos),
+            pos);
+    };
+    fn.body.push_back(mkLetStmt("__aster_cn_t_i", Ty::I32,
+                                mkNum(0, pos), pos));
+    {
+        // while (((i64)str + i) & 7) != 0 && str[i] != 0) i++;
+        Stmt loop = mkStmt(Stmt::While, pos);
+        E unaligned = cmpExpr(
+            Expr::Ne,
+            mkBinary(Expr::BitAnd,
+                     mkBinary(Expr::Add,
+                              mkCast(mkVar("__aster_cn_t_str", pos),
+                                     Ty::I64, pos),
+                              mkVar("__aster_cn_t_i", pos), pos),
+                     mkNum(7, pos), pos),
+            mkNum(0, pos), pos);
+        loop.expr = mkBinary(
+            Expr::And, std::move(unaligned),
+            cmpExpr(Expr::Ne, byteAt(), mkNum(0, pos), pos), pos);
+        loop.thenBody.push_back(stepI(1));
+        fn.body.push_back(std::move(loop));
+    }
+    fn.body.push_back(ifReturn(
+        cmpExpr(Expr::Eq, byteAt(), mkNum(0, pos), pos),
+        mkVar("__aster_cn_t_i", pos), pos));
+    {
+        // while (haszero(((ptr<i64>)(str + i))[0]) == 0) i += 8;
+        auto wordAt = [&]() {
+            E read = mkExpr(Expr::Index, pos);
+            read->a = mkCast(
+                mkBinary(Expr::Add,
+                         mkVar("__aster_cn_t_str", pos),
+                         mkVar("__aster_cn_t_i", pos), pos),
+                tyPtrToElem(Ty::I64), pos);
+            read->b = mkNum(0, pos);
+            return read;
+        };
+        E notWord = mkExpr(Expr::BitNot, pos);
+        notWord->a = wordAt();
+        E hasZero = mkBinary(
+            Expr::BitAnd,
+            mkBinary(Expr::BitAnd,
+                     mkBinary(Expr::Sub, wordAt(),
+                              mkNumL(0x0101010101010101ULL, pos),
+                              pos),
+                     std::move(notWord), pos),
+            mkNumL(0x8080808080808080ULL, pos), pos);
+        Stmt loop = mkStmt(Stmt::While, pos);
+        loop.expr = cmpExpr(Expr::Eq, std::move(hasZero),
+                            mkNum(0, pos), pos);
+        loop.thenBody.push_back(stepI(8));
+        fn.body.push_back(std::move(loop));
+    }
+    {
+        Stmt loop = mkStmt(Stmt::While, pos);
+        loop.expr = cmpExpr(Expr::Ne, byteAt(), mkNum(0, pos), pos);
+        loop.thenBody.push_back(stepI(1));
+        fn.body.push_back(std::move(loop));
+    }
     fn.body.push_back(
         returnStmt(mkVar("__aster_cn_t_i", pos), pos));
     ctx.functionNames.insert(fn.name);
@@ -9536,7 +9760,12 @@ void ensureStrConcat(TLoweringContext& ctx, const TNodePos& pos) {
         cmpExpr(Expr::Eq, mkVar("__aster_cn_t_out", pos),
                 mkNum(0, pos), pos),
         mkNum(0, pos), pos));
-    // Copy loops: out[i] = left[i]; out[left_len + i] = right[i].
+    // Copy loops, word-at-a-time with a byte tail (bench
+    // 2026-12-15, same round as the word length scan above):
+    // out[off + i] = src[i] in 8-byte chunks while i + 8 <= len.
+    // Every chunk lies wholly inside both strings, so the
+    // possibly-unaligned word load/store touches only valid
+    // bytes (aarch64 normal memory permits unaligned access).
     {
         Stmt letI = mkStmt(Stmt::Let, pos);
         letI.name = "__aster_cn_t_i";
@@ -9547,38 +9776,69 @@ void ensureStrConcat(TLoweringContext& ctx, const TNodePos& pos) {
     for (const char* side : {"left", "right"}) {
         std::string src = std::string("__aster_cn_t_") + side;
         std::string len = src + "_len";
-        Stmt resetI = mkStmt(Stmt::Assign, pos);
-        resetI.name = "__aster_cn_t_i";
-        resetI.expr = mkNum(0, pos);
-        fn.body.push_back(std::move(resetI));
-        Stmt loop = mkStmt(Stmt::While, pos);
-        loop.expr = cmpExpr(Expr::Lt, mkVar("__aster_cn_t_i", pos),
-                            mkVar(len, pos), pos);
-        Stmt store = mkStmt(Stmt::FieldAssign, pos);
-        E access = mkExpr(Expr::Index, pos);
-        access->a = mkVar("__aster_cn_t_out", pos);
-        if (std::string(side) == "left") {
-            access->b = mkVar("__aster_cn_t_i", pos);
-        } else {
-            E at = mkExpr(Expr::Add, pos);
-            at->a = mkVar("__aster_cn_t_left_len", pos);
-            at->b = mkVar("__aster_cn_t_i", pos);
-            access->b = std::move(at);
+        auto offset = [&]() {
+            if (std::string(side) == "left")
+                return mkVar("__aster_cn_t_i", pos);
+            return mkBinary(Expr::Add,
+                            mkVar("__aster_cn_t_left_len", pos),
+                            mkVar("__aster_cn_t_i", pos), pos);
+        };
+        auto stepI = [&](uint64_t by) {
+            return mkAssignStmt(
+                "__aster_cn_t_i",
+                mkBinary(Expr::Add, mkVar("__aster_cn_t_i", pos),
+                         mkNum(by, pos), pos),
+                pos);
+        };
+        fn.body.push_back(
+            mkAssignStmt("__aster_cn_t_i", mkNum(0, pos), pos));
+        {
+            // while (i + 8 <= len) { word copy; i += 8; }
+            Stmt loop = mkStmt(Stmt::While, pos);
+            loop.expr = cmpExpr(
+                Expr::Le,
+                mkBinary(Expr::Add, mkVar("__aster_cn_t_i", pos),
+                         mkNum(8, pos), pos),
+                mkVar(len, pos), pos);
+            Stmt store = mkStmt(Stmt::FieldAssign, pos);
+            E access = mkExpr(Expr::Index, pos);
+            access->a = mkCast(
+                mkBinary(Expr::Add,
+                         mkVar("__aster_cn_t_out", pos), offset(),
+                         pos),
+                tyPtrToElem(Ty::I64), pos);
+            access->b = mkNum(0, pos);
+            store.idx = std::move(access);
+            E read = mkExpr(Expr::Index, pos);
+            read->a = mkCast(
+                mkBinary(Expr::Add, mkVar(src, pos),
+                         mkVar("__aster_cn_t_i", pos), pos),
+                tyPtrToElem(Ty::I64), pos);
+            read->b = mkNum(0, pos);
+            store.expr = std::move(read);
+            loop.thenBody.push_back(std::move(store));
+            loop.thenBody.push_back(stepI(8));
+            fn.body.push_back(std::move(loop));
         }
-        store.idx = std::move(access);
-        E read = mkExpr(Expr::Index, pos);
-        read->a = mkVar(src, pos);
-        read->b = mkVar("__aster_cn_t_i", pos);
-        store.expr = std::move(read);
-        loop.thenBody.push_back(std::move(store));
-        Stmt step = mkStmt(Stmt::Assign, pos);
-        step.name = "__aster_cn_t_i";
-        E add = mkExpr(Expr::Add, pos);
-        add->a = mkVar("__aster_cn_t_i", pos);
-        add->b = mkNum(1, pos);
-        step.expr = std::move(add);
-        loop.thenBody.push_back(std::move(step));
-        fn.body.push_back(std::move(loop));
+        {
+            // while (i < len) { out[off] = src[i]; i++; }
+            Stmt loop = mkStmt(Stmt::While, pos);
+            loop.expr = cmpExpr(Expr::Lt,
+                                mkVar("__aster_cn_t_i", pos),
+                                mkVar(len, pos), pos);
+            Stmt store = mkStmt(Stmt::FieldAssign, pos);
+            E access = mkExpr(Expr::Index, pos);
+            access->a = mkVar("__aster_cn_t_out", pos);
+            access->b = offset();
+            store.idx = std::move(access);
+            E read = mkExpr(Expr::Index, pos);
+            read->a = mkVar(src, pos);
+            read->b = mkVar("__aster_cn_t_i", pos);
+            store.expr = std::move(read);
+            loop.thenBody.push_back(std::move(store));
+            loop.thenBody.push_back(stepI(1));
+            fn.body.push_back(std::move(loop));
+        }
     }
     // out[left_len + right_len] = 0; return out;
     Stmt term = mkStmt(Stmt::FieldAssign, pos);
@@ -9799,11 +10059,19 @@ void lowerConstructorInternal(TLoweringContext& ctx,
                                   (field.decl && field.decl->hasType &&
                                    field.decl->type.nullable);
             auto fieldCls = ctx.classes.find(baseTypeName(field.typeName));
-            if (!nullable && fieldCls != ctx.classes.end() &&
-                !fieldCls->second.isProxy &&
-                fieldCls->second.valueTypeName.empty() &&
-                !fieldCls->second.noCreate &&
-                !isArrayTypeName(field.typeName)) {
+            std::string proxyOwner =
+                nullable ? std::string()
+                         : proxyAutoCreateOwner(ctx, field.typeName);
+            if (!proxyOwner.empty()) {
+                // Proxy-typed field: construct the Java target
+                // (proxyAutoCreateOwner), like a local declaration.
+                store.expr =
+                    proxyAutoCreateCall(ctx, proxyOwner, fieldPos);
+            } else if (!nullable && fieldCls != ctx.classes.end() &&
+                       !fieldCls->second.isProxy &&
+                       fieldCls->second.valueTypeName.empty() &&
+                       !fieldCls->second.noCreate &&
+                       !isArrayTypeName(field.typeName)) {
                 fieldCls->second.ctorNeeded = true;
                 store.expr = mkCall("__aster_cn_new_class_" +
                                         hexPart(fieldCls->second.name),
@@ -10114,21 +10382,30 @@ TLoweringResult tLowerProgram(const TProgram& program,
         registry.count = static_cast<uint32_t>(handlers.size());
         registry.dims = {registry.count};
         registry.align = tyAlign(registry.ty);
-        registry.runtimeInit = true;
+        // Constant aggregate like the vtable values above: name is a
+        // string fat pointer {ptr, len} and the handler an address
+        // field, both .rela.data edges. As runtime-init stores the
+        // registry rooted every event handler through __aster_init
+        // whether or not anything subscribed; as data it keeps its
+        // handlers only while the registry itself is reachable
+        // (subscription points take handler addresses directly).
+        registry.rawData.assign(
+            static_cast<size_t>(entry.size) * handlers.size(), 0);
+        registry.init = 1;
         for (size_t i = 0; i < handlers.size(); ++i) {
-            Stmt store(Stmt::IndexAssign);
-            store.name = registry.name;
-            store.subs = 1;
-            store.idx = mkNum(i, TNodePos{});
-            E literal = mkExpr(Expr::StructLit, TNodePos{});
-            literal->name = entry.name;
-            E name = mkExpr(Expr::String, TNodePos{});
-            name->name = internString(ctx, handlers[i].first);
-            name->isStringValue = true;
-            literal->args.push_back(std::move(name));
-            literal->args.push_back(mkVar(handlers[i].second, TNodePos{}));
-            store.expr = std::move(literal);
-            registry.runtimeInitStatements.push_back(std::move(store));
+            const uint64_t base =
+                static_cast<uint64_t>(entry.size) * i;
+            registry.dataRelocs.push_back(
+                {base + entry.fields[0].offset,
+                 internString(ctx, handlers[i].first), 0});
+            const uint64_t len = handlers[i].first.size();
+            const size_t lenAt = static_cast<size_t>(
+                base + entry.fields[0].offset + 8);
+            for (int b = 0; b < 8; ++b)
+                registry.rawData[lenAt + b] =
+                    static_cast<uint8_t>(len >> (8 * b));
+            registry.dataRelocs.push_back(
+                {base + entry.fields[1].offset, handlers[i].second, 0});
         }
         ctx.globalNames.insert(registry.name);
         ctx.result.globals.push_back(std::move(registry));

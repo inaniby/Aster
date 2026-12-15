@@ -34,6 +34,10 @@
 # OLD_P7_BLOCK_ACTIVITY_APK / OLD_P7_BLOCK_NATIVE_APK (optional
 # first-device block demo packages).
 set -eu
+# Release log strip (R10) removes diagnostic log strings by
+# default; this suite asserts on them as host-visible evidence
+# the helpers were emitted and kept, so build with them.
+export ASTER_DEBUG_LOG=1
 # P7e: placeholder ceiling 13 (P7g; 145 at P7f) (148 at P7e, 574 at P7d; P7f member tFields fix); leaf/block totals
 # grew (1845->1997, 756->819) because synthetic mixed/event/
 # nested/operator code records now enter the inventory instead

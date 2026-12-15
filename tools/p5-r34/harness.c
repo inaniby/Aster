@@ -134,7 +134,9 @@ __attribute__((weak)) void td_js_interface_release_all(void) {}
 __attribute__((weak)) void td_bridge_fail_handle(void* h) { (void)h; }
 __attribute__((weak)) void* g_td_receiver_owner = NULL;
 
-// backend-emitted cache slots
+// backend-emitted cache slots (C reference leg only; the .ast
+// runtime owns g_td_jni_class_slots/g_td_jni_method_slots arrays)
+#ifdef C_REF
 void* __td_jni_class_0; void* __td_jni_method_0;
 void* __td_jni_class_1; void* __td_jni_method_1;
 void* __td_jni_class_2; void* __td_jni_method_2;
@@ -158,6 +160,7 @@ static void** slot_method[13] = {
   &__td_jni_method_4,&__td_jni_method_5,&__td_jni_method_6,&__td_jni_method_7,
   &__td_jni_method_8,&__td_jni_method_9,&__td_jni_method_10,
   &__td_jni_method_11,&__td_jni_method_12};
+#endif
 
 #ifdef C_REF
 #include "td_ref_fragment.c"
@@ -893,9 +896,21 @@ static int run_r3(void) {
   reset_state();
   P_INT("onload/rc", JNI_OnLoad(&g_vm_cell, NULL));
   for (int i = 0; i < 13; i++) {
+#ifdef C_REF
+    void* raw_class = *slot_class[i];
+    void* raw_method = *slot_method[i];
+#else
+    // .ast leg: slot storage is the runtime-owned pointer arrays
+    // (slim 2026-12-14), read raw to keep the accessor-vs-storage
+    // agreement check the __td_jni_class_<n> form had.
+    extern void* g_td_jni_class_slots[13];
+    extern void* g_td_jni_method_slots[13];
+    void* raw_class = g_td_jni_class_slots[i];
+    void* raw_method = g_td_jni_method_slots[i];
+#endif
     printf("CASE cache/slot%d class=%s method=%s rawclass=%s rawmethod=%s\n",
            i, sym(td_jni_cached_class(i)), sym(td_jni_cached_method(i)),
-           sym(*slot_class[i]), sym(*slot_method[i]));
+           sym(raw_class), sym(raw_method));
   }
   P_VOID("init_cache/idempotent", td_jni_init_cache());
   P_PTR("env/cached", td_jni_env() == &g_env_cell ? token_for("env") : NULL);

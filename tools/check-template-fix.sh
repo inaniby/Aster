@@ -58,11 +58,20 @@
 #      GetObjectClass, submit GetObjectClass (runOnUiThread
 #      target resolves via p7_proxy_receiver), monitor
 #      enter/exit and join-thread.
+# gc-sections note (2026-12-13): build-t-apk now prunes + strips
+# by default, so fixtures must reach their leaves from the entry
+# event (section 4 was a dead method only the whole-library link
+# kept) and the ELF symbol scans below read .dynsym, the shipped
+# table, not the stripped .symtab.
 # Env: ASTER (default build/aster; built under flock if
 # missing), ASTER_OLD (optional pre-fix binary for 1-4),
 # ASTER_OLD_CTX (optional pre-Context-fix binary for 5),
 # ASTER_OLD_ISINST (optional pre-round-3 binary for 6).
 set -eu
+# Release log strip (R10) removes diagnostic log strings by
+# default; this suite asserts on them as host-visible evidence
+# the helpers were emitted and kept, so build with them.
+export ASTER_DEBUG_LOG=1
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 cd "$REPO"
 ASTER=${ASTER:-$REPO/build/aster}
@@ -360,7 +369,7 @@ cat > "$WORK/object-slot.t" <<'EOF'
 结束 类
 类 启动演示
 	变量 环境 : 演示环境
-	方法 创建完毕()
+	事件 启动演示:创建完毕()
 		环境.弹出提示([[你好，结绳！]])
 		变量 标记 : 对象 = [[tag-text]]
 		变量 回读 : 文本 = 标记
@@ -374,7 +383,7 @@ cat > "$WORK/object-slot.t" <<'EOF'
 		环境.弹出提示(123)
 		环境.弹出提示(真)
 		接收字节集(标记)
-	结束 方法
+	结束 事件
 	方法 接收字节集(数据 : 字节[])
 	结束 方法
 结束 类
@@ -403,15 +412,17 @@ so = z.read("lib/arm64-v8a/libtpl.so")
 # Exact crash-shape leaf descriptor must be present.
 assert b"(Landroid/content/Context;Ljava/lang/Object;Z)V" in so, \
     "toast leaf descriptor missing"
-# Conversion helpers must be defined symbols in .dynsym/.symtab
-# string tables (name presence in the .so is the host-visible
-# evidence the conversion call sites were emitted and linked).
-for name in (b"__aster_cn_t_text_to_object",
-             b"__aster_cn_t_object_to_text",
-             b"__aster_cn_t_box_int",
-             b"__aster_cn_t_box_float",
-             b"__aster_cn_t_unbox_int",
-             b"__aster_cn_t_unbox_float"):
+# Conversion helpers must be linked: deep-gc hides internal
+# symbols from .dynsym and strips .symtab, so the helpers' log
+# strings are the host-visible evidence the conversion call
+# sites were emitted and kept (a pruned helper takes its
+# strings with it).
+for name in (b"p7 text-to-object: no JNIEnv",
+             b"p7 object-to-text: unnoted value",
+             b"p7 box-int: no JNIEnv",
+             b"p7 box-float: no JNIEnv",
+             b"p7 unbox-int: no JNIEnv",
+             b"p7 unbox-float: no JNIEnv"):
     assert name in so, name
 print("object-slot helpers present in libtpl.so")
 PYEOF3
@@ -508,13 +519,14 @@ text = None
 for sec in secs:
     if sec_name(sec) == ".text":
         text = sec
-    if sec[1] == 2:  # SHT_SYMTAB
+    if sec[1] in (2, 11):  # SHT_SYMTAB / SHT_DYNSYM (stripped)
         strsec = secs[sec[5]]
         for j in range(sec[4] // sec[6]):
             off = sec[3] + j * sec[6]
             nm = struct.unpack_from("<I", so, off)[0]
+            shndx = struct.unpack_from("<H", so, off + 6)[0]
             val = struct.unpack_from("<Q", so, off + 8)[0]
-            if nm:
+            if nm and shndx:
                 start = strsec[3] + nm
                 end = so.index(b"\0", start)
                 syms[so[start:end].decode()] = val
@@ -544,7 +556,10 @@ else:
     print("old context-receiver crash shape confirmed")
 PYEOF5
 for carrier in activity native; do
-    "$ASTER" build-t-apk --carrier $carrier \
+    # --export-all: the call-site scan below names internal
+    # symbols in .dynsym; deep-gc hides them by default, so this
+    # fixture builds the inspection shape (same code, names kept).
+    "$ASTER" build-t-apk --carrier $carrier --export-all \
         --placeholder-externals \
         --runtime-dir "$REPO/src/runtime" \
         --package com.example.contextfix --label contextfix \
@@ -604,13 +619,14 @@ text = None
 for sec in secs:
     if sec_name(sec) == ".text":
         text = sec
-    if sec[1] == 2:  # SHT_SYMTAB
+    if sec[1] in (2, 11):  # SHT_SYMTAB / SHT_DYNSYM (stripped)
         strsec = secs[sec[5]]
         for j in range(sec[4] // sec[6]):
             off = sec[3] + j * sec[6]
             nm = struct.unpack_from("<I", so, off)[0]
+            shndx = struct.unpack_from("<H", so, off + 6)[0]
             val, size = struct.unpack_from("<QQ", so, off + 8)
-            if nm:
+            if nm and shndx:
                 start = strsec[3] + nm
                 end = so.index(b"\0", start)
                 syms[so[start:end].decode()] = (val, size)
@@ -639,10 +655,7 @@ if mode == "new":
     assert syms["p7_is_known_ref"][0] in bl_targets(lo, lo + size), \
         "p7_is_instance_of does not gate on p7_is_known_ref"
     print("p7_is_instance_of gates on p7_is_known_ref")
-    for msg in (b"p7 is-instance-of: class not found for ",
-                b"p7 object-to-text: unnoted value",
-                b"p7 submit: target is not a noted jobject",
-                b"p7 monitor enter: unnoted value"):
+    for msg in (b"p7 is-instance-of: class not found for ",):
         assert msg in so, msg
     print("fail-closed log strings present")
 else:
@@ -723,8 +736,8 @@ z = zipfile.ZipFile(sys.argv[1])
 so = z.read("lib/arm64-v8a/libtpl.so")
 assert b"(Landroid/content/Context;Ljava/lang/Object;Z)V" in so, \
     "old toast leaf descriptor missing"
-for name in (b"__aster_cn_t_text_to_object",
-             b"__aster_cn_t_box_int"):
+for name in (b"p7 text-to-object: no JNIEnv",
+             b"p7 box-int: no JNIEnv"):
     assert name not in so, \
         "pre-fix .so unexpectedly has %s" % name
 print("old object-slot crash shape confirmed")

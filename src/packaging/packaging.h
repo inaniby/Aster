@@ -85,6 +85,7 @@ struct ApkFastPathInputs {
     std::string packageName, libname, abi, label, versionName;
     int versionCode = 1, minSdk = 21, targetSdk = 30;
     bool debuggable = false, labelAsReference = false;
+    bool compress = true;  // deflate entries (extractNativeLibs=true)
     std::vector<std::pair<std::string, std::string>> extraStrings;  // build-apk --string k=v
     std::string iconSha256;  // "" when no icon
     bool hasIcon = false;
@@ -170,6 +171,25 @@ struct ApkExtras {
         std::vector<std::pair<uint32_t, uint32_t>> styleItems;
     };
     std::vector<Resource> resources;
+    // R6 resource closure (2026-12-14): the caller proved nothing
+    // references the built-in launcher icon (no android:icon, no
+    // @drawable reference): omit the PNG ZIP entry and its v1
+    // manifest line. The arsc drawable entry stays as the type-1
+    // placeholder so string/extras resource ids do not renumber;
+    // an unreferenced table entry naming a missing file is never
+    // opened. Default false keeps every historical package.
+    bool omitIcon = false;
+    // Default compression (2026-12-14, user decision; a 33,234 B
+    // compressed sample installed and ran on device): ZIP entries
+    // are deflated (self-written RFC 1951 encoder, no zlib
+    // dependency) and the manifest declares
+    // extractNativeLibs=true so the .so is extracted at install.
+    // resources.arsc stays STORED + 4-byte aligned (the platform
+    // mmaps it; a compressed arsc is refused), and an entry whose
+    // deflate stream would not shrink it stays STORED. Signing
+    // (v1+v2+v3) happens after compression, unchanged.
+    // --no-compress restores the historical all-STORED layout.
+    bool compress = true;
 };
 
 // Assemble + sign a whole APK from one shared object (bytes in, APK out).

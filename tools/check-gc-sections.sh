@@ -1,0 +1,2229 @@
+#!/bin/sh
+# gc-sections for build-t-apk (2026-12-13): the .t stdlib links
+# whole, so without pruning every package carried the full library
+# (template .so 12.5 MB, dynsym 48,382 entries). Two blockers had
+# to fall first:
+#   1. pruneUnreachableFunctions skipped the whole pass when any
+#      object carried .rela.data (HAL ops tables), so passing
+#      gcSections=true alone pruned nothing. Data relocations are
+#      now data-to-symbol edges: live owners keep targets, slots
+#      remap on compaction, dead owners drop their relocs, and a
+#      slot outside every .data symbol skips naming the slot.
+#   2. .t vtable values (and the event registry) were runtimeInit
+#      aggregates stored by __aster_init, so rooting init rooted
+#      every class (template init 58,392 B / 185 vtables / 2,071
+#      thunks). They are constant aggregates now (.rela.data slot
+#      per thunk/handler), prunable with their class.
+# build-t-apk prunes + strips by default (--no-gc-sections /
+# --no-strip opt out), roots the eleven Java_<pkg>_
+# TieDirectActivity_nativeOn* JNI fallbacks, fails closed when
+# pruning skips or a root leaves .dynsym, and verify-t-apk checks
+# the root set independently from ELF + manifest package.
+# Old-fail: ASTER_OLD (pre-gc binary) skips pruning on the table
+# fixture (dead function exported) and ships all four thunks of
+# the .t probe with no gc-sections line.
+# DEX pruning (dex-gc, section 6): dependency classes convert
+# whole the same way (template DEX 2,436 classes / 5.04 MB);
+# build-t-apk now prunes unreachable DEX classes from named roots
+# (carrier, manifest components, peers + RegisterNatives targets,
+# extra_java, P7Runnable, ServiceLoader providers, classes named
+# in resource/.t strings) with --no-dex-gc as opt-out, and
+# verify-t-apk checks the root surface from manifest + DEX + .so
+# bytes. Mutant packages (root class renamed away, native target
+# renamed) must fail that check by name; the pre-dex-gc verifier
+# passed both.
+# Deep-gc (section 7, 2026-12-13): peer registration is lazy
+# (<clinit> loadLibrary + nativeRegister JNI hook, create/leaf
+# register on native use), peer/extra_java roots come from
+# native reachability + DEX closure instead of all-root, only
+# platform entry names are exported in .dynsym, DEX members
+# prune under keep rules and DEX debug info strips by default.
+# Each has an opt-out (--export-all / --no-member-gc /
+# --keep-dex-debug) the suite uses as the inspection shape.
+# Old-fail: a pre-deep-gc binary (dex-gc present, --export-all
+# absent) exports every symbol, roots every peer and carries
+# no nativeRegister hook.
+# Runtime-gc (section 8, 2026-12-13): wide local-array fills in
+# shared output (u8[512] log buffers were 512 STRB WZR each),
+# GOT relaxation for hidden definitions under --export-only
+# (no slot/RELATIVE, ADRP+ADD direct, LDR -> NOP), weak gc
+# symbols (--gc-weak: address-taken refs do not root, sites
+# patch to null; build-t-apk weakens carrier handlers whose
+# DEX class/method is absent), mmap-chunked .t arena (was a
+# fixed 1 MiB .bss array, null past 1 MiB), .rodata string
+# dedup across TUs. verify-t-apk audits global-address sites
+# independently (GOT loads must carry a relocation, relaxed
+# targets must land in the image).
+# R0/R6/R2 (section 10, 2026-12-14): --size-report keep-alive
+# reasons + APK byte reconciliation (diff 0, signature listed
+# separately); declared-class manifest components pruned by
+# declaring-class reachability (permissions untouched);
+# vtable slot reachability weakens undispatched thunks while
+# a dispatched slot stays.
+# Round 5 (section 9, 2026-12-14): NOP compaction removes the
+# relaxed LDRs and weak-patch NOPs outright (full PC-relative
+# decode fixup in the linker, branch-target audit in the
+# verifier); HAL ships only the package carrier's driver/table;
+# peer classes stop being member-gc entries (public members
+# survive via DEX refs/overrides/external supertypes/native
+# registration/name strings); the event-registry dispatch
+# weak-prunes when registration is unreachable; known_refs and
+# the .t event registry shrink out of .bss (1024 slots, arena
+# lazy allocation at unchanged capacity).
+set -eu
+REPO=$(cd "$(dirname "$0")/.." && pwd)
+cd "$REPO"
+ASTER=${ASTER:-$REPO/build/aster}
+WORK=$(mktemp -d "$REPO/build/check-gc-sections.XXXXXX")
+trap 'rm -rf "$WORK"' EXIT
+mkdir -p "$REPO/build"
+if [ ! -x "$ASTER" ]; then
+    echo "== building compiler (flock, serial) =="
+    flock /tmp/aster-build.lock g++ -std=c++17 -O1 -Wall -Wextra \
+        -Wpedantic -Werror -Isrc src/aster.cpp src/common/common.cpp \
+        src/common/ast.cpp src/lexer/cn_lexer.cpp \
+        src/parser/cn_parser.cpp src/parser/cn_formatter.cpp \
+        src/sema/sema.cpp src/backend-aarch64/linker.cpp \
+        src/packaging/packaging.cpp src/cli/cli.cpp src/ir/ir.cpp \
+        src/ir/t_lowering.cpp src/parser/t_frontend/t_lexer.cpp \
+        src/parser/t_frontend/t_code_a.cpp \
+        src/parser/t_frontend/t_parser.cpp \
+        src/parser/t_frontend/t_frontend.cpp \
+        src/backend-dex/dex_emit.cpp src/backend-dex/multidex.cpp \
+        src/backend-dex/carrier.cpp src/backend-dex/peer.cpp \
+        src/backend-dex/tj_lower.cpp \
+        src/parser/java_frontend/java_frontend.cpp \
+        src/backend-dex/java_compile.cpp src/binding/zip_reader.cpp \
+        src/binding/class_file.cpp src/binding/archive.cpp \
+        src/binding/binding_table.cpp src/binding/d8_convert.cpp \
+        src/binding/sha256.cpp src/manifest/xml.cpp \
+        src/manifest/axml.cpp src/manifest/manifest.cpp \
+        src/manifest/aar_manifest.cpp src/verify/apk_dex_verify.cpp \
+        -o "$ASTER"
+fi
+pass() { echo "PASS: $1"; }
+fail() { echo "FAIL: $1" >&2; exit 1; }
+# ASTER_OLD may be pre-native-gc or only pre-dex-gc; each old-fail
+# section runs only against a binary that lacks its feature
+# (usage line is the capability probe).
+OLD_NO_NATIVE_GC=0
+OLD_NO_DEX_GC=0
+OLD_NO_DEEP_GC=0
+OLD_NO_RUNTIME_GC=0
+OLD_NO_ROUND5=0
+OLD_NO_SHENTSIZE=0
+OLD_NO_JOINT=0
+OLD_NO_SLIM=0
+OLD_NO_SLIM4=0
+OLD_NO_SLIM5=0
+OLD_NO_COMPRESS=0
+OLD_NO_SEEDCLEAR=0
+OLD_NO_EXCRELEASE=0
+if [ -n "${ASTER_OLD:-}" ]; then
+    if ! "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--no-gc-sections"; then
+        OLD_NO_NATIVE_GC=1
+    fi
+    if ! "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--no-dex-gc"; then
+        OLD_NO_DEX_GC=1
+    fi
+    if ! "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--export-all"; then
+        OLD_NO_DEEP_GC=1
+    fi
+    if ! "$ASTER_OLD" --help 2>&1 | grep -q -- "--gc-weak"; then
+        OLD_NO_RUNTIME_GC=1
+    fi
+    # Round 5 has no new flag; its link log line in the binary
+    # is the capability probe (a static-leaf old binary already
+    # compacts, so its old-fail section must not run).
+    if ! grep -aq "NOP compaction" "$ASTER_OLD"; then
+        OLD_NO_ROUND5=1
+    fi
+    # e_shentsize verifier check (2026-12-14 device dlopen
+    # rejection of sectionless compact ELF): the diagnostic
+    # string is the capability probe.
+    if ! grep -aq "unsupported e_shentsize" "$ASTER_OLD"; then
+        OLD_NO_SHENTSIZE=1
+    fi
+    if ! grep -aq "joint peer method-level" "$ASTER_OLD"; then
+        OLD_NO_JOINT=1
+    fi
+    if ! "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--debug-log"; then
+        OLD_NO_SLIM=1
+    fi
+    # Slim round 4 (2026-12-14): register groups / JS / HAL ops /
+    # peer fill blob / bridge-task completion slots. The
+    # fail-closed assertion string is the capability probe.
+    if ! grep -aq "task creation surface" "$ASTER_OLD"; then
+        OLD_NO_SLIM4=1
+    fi
+    # Slim R5 (2026-12-14): carrier-handler weak slots. The
+    # fail-closed assertion string is the capability probe.
+    if ! grep -aq "carrier creation surface" "$ASTER_OLD"; then
+        OLD_NO_SLIM5=1
+    fi
+    # Default compression (2026-12-14): the --no-compress flag
+    # in build-t-apk help is the capability probe.
+    if ! "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--no-compress"; then
+        OLD_NO_COMPRESS=1
+    fi
+    # Context-seed exception clear (2026-12-14 bench device
+    # abort): the verifier diagnostic string is the probe.
+    if ! grep -aq "context-seed exception clear" "$ASTER_OLD"; then
+        OLD_NO_SEEDCLEAR=1
+    fi
+    # Exception-slot global-ref release (2026-12-15 bench
+    # global reference table overflow): verifier string probe.
+    if ! grep -aq "exception slot global-ref release" "$ASTER_OLD"; then
+        OLD_NO_EXCRELEASE=1
+    fi
+fi
+
+# Independent ELF64 reader (section headers + .dynsym + .rela.dyn
+# from the ELF spec, not emitter tables). Prints one fact per line.
+cat > "$WORK/elfprobe.py" <<'PYEOF'
+import struct, sys, zipfile
+path = sys.argv[1]
+if path.endswith(".apk"):
+    z = zipfile.ZipFile(path)
+    so_name = [n for n in z.namelist() if n.endswith(".so")][0]
+    so = z.read(so_name)
+else:
+    so = open(path, "rb").read()
+print("so_size", len(so))
+shoff, = struct.unpack_from("<Q", so, 0x28)
+shnum, shstrndx = struct.unpack_from("<HH", so, 0x3c)
+secs = []
+if shoff and shnum:
+    secs = [list(struct.unpack_from("<IIQQQQIIQQ", so, shoff + i * 64))
+            for i in range(shnum)]
+    shstr = secs[shstrndx]
+    for s in secs:
+        e = so.index(b"\0", shstr[4] + s[0])
+        s.append(so[shstr[4] + s[0]:e].decode())
+        print("section", s[-1], s[5])
+else:
+    # Compact release shape: no section headers. Read .dynsym
+    # through PT_DYNAMIC + DT_GNU_HASH (ELF spec), the same
+    # surface the loader binds through.
+    print("section_headers none")
+    phoff, = struct.unpack_from("<Q", so, 0x20)
+    phentsize, phnum = struct.unpack_from("<HH", so, 0x36)
+    dyn_off = dyn_size = 0
+    for i in range(phnum):
+        p_type, _f, p_off, _v, _p, p_filesz, _m, _a = \
+            struct.unpack_from("<IIQQQQQQ", so, phoff + i * phentsize)
+        if p_type == 2:
+            dyn_off, dyn_size = p_off, p_filesz
+    tags = {}
+    for off in range(dyn_off, dyn_off + dyn_size, 16):
+        tag, val = struct.unpack_from("<qQ", so, off)
+        if tag == 0:
+            break
+        tags[tag] = val
+    # vaddr == file offset in these images (load base 0).
+    symtab, strtab = tags[6], tags[5]
+    gnu = tags[0x6ffffef5]
+    nbuckets, symoffset, bloom_size, _shift = \
+        struct.unpack_from("<IIII", so, gnu)
+    buckets = gnu + 16 + 8 * bloom_size
+    chain = buckets + 4 * nbuckets
+    nsym = symoffset
+    for i in range(nbuckets):
+        start, = struct.unpack_from("<I", so, buckets + 4 * i)
+        if not start:
+            continue
+        j = start
+        while True:
+            h, = struct.unpack_from("<I", so, chain + 4 * (j - symoffset))
+            j += 1
+            if h & 1:
+                break
+        nsym = max(nsym, j)
+    # Undefined imports follow the defined run; walk until the
+    # string table (dynsym ends where dynstr begins here, but
+    # bound by DT_STRTAB only when it follows).
+    if strtab > symtab:
+        nsym = max(nsym, (strtab - symtab) // 24)
+    dyn = []
+    for i in range(nsym):
+        nm, info, _o, shndx, val, size = struct.unpack_from(
+            "<IBBHQQ", so, symtab + i * 24)
+        e = so.index(b"\0", strtab + nm)
+        dyn.append((so[strtab + nm:e].decode(), shndx, val, size))
+    defined = {n: (v, sz) for n, sh, v, sz in dyn if sh != 0 and n}
+    for pat in sys.argv[2:]:
+        hits = [n for n in defined if pat in n]
+        print("count", pat, len(hits))
+        for n in sorted(hits):
+            print("sym", n, defined[n][0], defined[n][1])
+    sys.exit(0)
+def syms(name):
+    m = [x for x in secs if x[-1] == name]
+    if not m:
+        return []
+    s = m[0]
+    t = secs[s[6]]
+    out = []
+    for i in range(s[5] // 24):
+        nm, info, _o, shndx, val, size = struct.unpack_from(
+            "<IBBHQQ", so, s[4] + i * 24)
+        e = so.index(b"\0", t[4] + nm)
+        out.append((so[t[4] + nm:e].decode(), shndx, val, size))
+    return out
+dyn = syms(".dynsym")
+defined = {n: (v, sz) for n, sh, v, sz in dyn if sh != 0 and n}
+for pat in sys.argv[2:]:
+    hits = [n for n in defined if pat in n]
+    print("count", pat, len(hits))
+    for n in sorted(hits):
+        print("sym", n, defined[n][0], defined[n][1])
+# RELATIVE relocations landing in .data: slot -> addend target value.
+data = [x for x in secs if x[-1] == ".data"]
+rela = [x for x in secs if x[-1] == ".rela.dyn"]
+if data and rela:
+    d, r = data[0], rela[0]
+    by_val = {}
+    for n, (v, _sz) in defined.items():
+        by_val.setdefault(v, n)
+    for i in range(r[5] // 24):
+        off, info, add = struct.unpack_from("<QQq", so, r[4] + i * 24)
+        if d[3] <= off < d[3] + d[5]:
+            print("data_reloc", off - d[3], info & 0xffffffff,
+                  by_val.get(add, add))
+PYEOF
+
+# --- 1. data-relocation edges (link-so) -----------------------------
+cat > "$WORK/table.ast" <<'EOF'
+struct Ops { run: ptr }
+fn used_fn() : i32 { return 1; }
+fn table_fn() : i32 { return 3; }
+fn dead_fn() : i32 { return 2; }
+fn dead_table_fn() : i32 { return 4; }
+let ops : Ops = Ops { table_fn };
+let dead_ops : Ops = Ops { dead_table_fn };
+fn ANativeActivity_onCreate(a: ptr, b: ptr, c: i64) : void {
+    let p: ptr = ops.run;
+    let x: i32 = used_fn();
+}
+EOF
+"$ASTER" build-obj --pic "$WORK/table.ast" -o "$WORK/table.o" >/dev/null
+"$ASTER" link-so --gc-sections --verbose "$WORK/table.o" \
+    -o "$WORK/table.so" > "$WORK/table.out" 2>&1 \
+    || { cat "$WORK/table.out"; fail "table link-so"; }
+grep -q "gc-sections kept" "$WORK/table.out" \
+    || { cat "$WORK/table.out"; fail "gc skipped on data relocations"; }
+python3 "$WORK/elfprobe.py" "$WORK/table.so" \
+    used_fn table_fn dead_fn dead_table_fn ops dead_ops \
+    > "$WORK/table.probe"
+grep -q "^count used_fn 1$" "$WORK/table.probe" || fail "used_fn pruned"
+grep -q "^count table_fn 1$" "$WORK/table.probe" \
+    || fail "data-reloc target table_fn pruned"
+grep -q "^count dead_fn 0$" "$WORK/table.probe" || fail "dead_fn kept"
+grep -q "^count dead_table_fn 0$" "$WORK/table.probe" \
+    || fail "dead table target kept"
+grep -q "^count dead_ops 0$" "$WORK/table.probe" || fail "dead_ops kept"
+# The kept slot must still relocate to table_fn after compaction:
+# exactly one .data RELATIVE (1027) naming table_fn, none naming
+# dead_table_fn.
+grep -q "^data_reloc .* 1027 table_fn$" "$WORK/table.probe" \
+    || { cat "$WORK/table.probe"; fail "data reloc slot not remapped to table_fn"; }
+if grep -q "dead_table_fn$" "$WORK/table.probe"; then
+    fail "dead data reloc survived"
+fi
+pass "data-relocation edges: live table target kept+remapped, dead table dropped"
+
+# Same edges through the static linker (link-obj gc): the table
+# slot must land on table_fn in the final image, dead code gone.
+cat > "$WORK/table-main.ast" <<'EOF'
+struct Ops { run: fn() : i32 }
+fn table_fn() : i32 { return 3; }
+fn dead_fn() : i32 { return 2; }
+let ops : Ops = Ops { table_fn };
+fn main() : i32 {
+    return ops.run();
+}
+EOF
+"$ASTER" build-obj "$WORK/table-main.ast" -o "$WORK/table-main.o" >/dev/null
+"$ASTER" link-obj --gc-sections --verbose "$WORK/table-main.o" \
+    -o "$WORK/table-main" > "$WORK/table-main.out" 2>&1 \
+    || { cat "$WORK/table-main.out"; fail "table-main link-obj"; }
+grep -q "gc-sections kept" "$WORK/table-main.out" \
+    || { cat "$WORK/table-main.out"; fail "link-obj gc skipped"; }
+if command -v qemu-aarch64 >/dev/null 2>&1; then
+    set +e
+    qemu-aarch64 "$WORK/table-main"
+    rc=$?
+    set -e
+    [ "$rc" -eq 3 ] || fail "table-main exit $rc != 3 (slot target wrong)"
+fi
+pass "link-obj gc: data slot resolves to table_fn (exit 3 under qemu)"
+
+if [ "$OLD_NO_NATIVE_GC" -eq 1 ]; then
+    "$ASTER_OLD" build-obj --pic "$WORK/table.ast" \
+        -o "$WORK/table-old.o" >/dev/null
+    "$ASTER_OLD" link-so --gc-sections --verbose "$WORK/table-old.o" \
+        -o "$WORK/table-old.so" > "$WORK/table-old.out" 2>&1 \
+        || { cat "$WORK/table-old.out"; fail "old table link-so"; }
+    grep -q "gc-sections skipped (data relocations present" \
+        "$WORK/table-old.out" \
+        || { cat "$WORK/table-old.out"; fail "old binary did not skip (old-fail shape gone)"; }
+    python3 "$WORK/elfprobe.py" "$WORK/table-old.so" dead_fn \
+        > "$WORK/table-old.probe"
+    grep -q "^count dead_fn 1$" "$WORK/table-old.probe" \
+        || fail "old binary pruned dead_fn (old-fail shape gone)"
+    pass "old binary: gc skipped whole on data relocations, dead_fn exported"
+fi
+
+# --- 2. .t probe: dead class pruned, roots kept, stripped -----------
+cat > "$WORK/probe.t" <<'EOF'
+包名 示例.裁包探针
+类 主窗口
+    方法 用到的方法() : 整数
+        返回 1
+    结束 方法
+    方法 没用到的方法() : 整数
+        返回 2
+    结束 方法
+    事件 主窗口:创建完毕()
+        显示问候("hi")
+    结束 事件
+结束 类
+类 死类
+    方法 死方法甲() : 整数
+        返回 3
+    结束 方法
+    方法 死方法乙() : 整数
+        返回 4
+    结束 方法
+结束 类
+EOF
+for carrier in activity native; do
+    "$ASTER" build-t-apk --carrier $carrier \
+        --package com.example.gc_probe --label probe --so-name probe \
+        "$WORK/probe.t" -o "$WORK/probe-$carrier.apk" \
+        > "$WORK/probe-$carrier.out" 2>&1 \
+        || { cat "$WORK/probe-$carrier.out"; fail "probe $carrier build"; }
+    grep -q "gc-sections kept" "$WORK/probe-$carrier.out" \
+        || { cat "$WORK/probe-$carrier.out"; fail "probe $carrier no gc line"; }
+    "$ASTER" verify-t-apk "$WORK/probe-$carrier.apk" \
+        > "$WORK/probe-$carrier.verify" 2>&1 \
+        || { cat "$WORK/probe-$carrier.verify"; fail "probe $carrier verify"; }
+    grep -q "gc entry roots" "$WORK/probe-$carrier.verify" \
+        || fail "probe $carrier verify lacks gc entry roots check"
+    python3 "$WORK/elfprobe.py" "$WORK/probe-$carrier.apk" \
+        class_thunk vtable_value Java_ ANativeActivity_onCreate \
+        JNI_OnLoad > "$WORK/probe-$carrier.probe"
+    # Export restriction: internal symbols are hidden by default;
+    # only the platform entry names are in .dynsym.
+    grep -q "^count class_thunk 0$" "$WORK/probe-$carrier.probe" \
+        || { cat "$WORK/probe-$carrier.probe"; fail "probe $carrier internal thunks exported"; }
+    grep -q "^count vtable_value 0$" "$WORK/probe-$carrier.probe" \
+        || fail "probe $carrier internal vtable exported"
+    grep -q "exports restricted to 13 platform entry" \
+        "$WORK/probe-$carrier.out" \
+        || fail "probe $carrier export restriction line missing"
+    # Dead class gone, inspected through --export-all: only the
+    # entry class's vtable survives pruning; its two thunks are
+    # undispatched, so R2 slot reachability weakens them too
+    # (section 10 covers the dispatched-kept leg).
+    "$ASTER" build-t-apk --carrier $carrier --export-all \
+        --package com.example.gc_probe --label probe --so-name probe \
+        "$WORK/probe.t" -o "$WORK/probe-$carrier-exportall.apk" \
+        > "$WORK/probe-$carrier-exportall.out" 2>&1 \
+        || { cat "$WORK/probe-$carrier-exportall.out"; fail "probe $carrier export-all build"; }
+    python3 "$WORK/elfprobe.py" "$WORK/probe-$carrier-exportall.apk" \
+        class_thunk vtable_value > "$WORK/probe-$carrier-exportall.probe"
+    grep -q "^count class_thunk 0$" "$WORK/probe-$carrier-exportall.probe" \
+        || { cat "$WORK/probe-$carrier-exportall.probe"; fail "probe $carrier dead thunks kept"; }
+    grep -q "^count vtable_value 1$" "$WORK/probe-$carrier-exportall.probe" \
+        || fail "probe $carrier dead vtable kept"
+    grep -q "^count Java_ 11$" "$WORK/probe-$carrier.probe" \
+        || fail "probe $carrier Java_ roots incomplete"
+    grep -q "Java_com_example_gc_1probe_TieDirectActivity_nativeOnFrame" \
+        "$WORK/probe-$carrier.probe" \
+        || fail "probe $carrier JNI underscore escaping wrong"
+    grep -q "^count ANativeActivity_onCreate 1$" \
+        "$WORK/probe-$carrier.probe" || fail "probe $carrier native root missing"
+    grep -q "^count JNI_OnLoad 1$" "$WORK/probe-$carrier.probe" \
+        || fail "probe $carrier JNI_OnLoad missing"
+    if grep -q "^section .symtab" "$WORK/probe-$carrier.probe"; then
+        fail "probe $carrier not stripped by default"
+    fi
+    pass "probe $carrier: dead class pruned, exports restricted to 13 roots, stripped, verify PASS"
+done
+
+# --- 3. opt-outs keep the whole library ------------------------------
+"$ASTER" build-t-apk --carrier activity --no-gc-sections --no-strip --export-all \
+    --package com.example.gc_probe --label probe --so-name probe \
+    "$WORK/probe.t" -o "$WORK/probe-whole.apk" \
+    > "$WORK/probe-whole.out" 2>&1 \
+    || { cat "$WORK/probe-whole.out"; fail "probe whole build"; }
+if grep -q "gc-sections kept" "$WORK/probe-whole.out"; then
+    fail "--no-gc-sections still pruned"
+fi
+python3 "$WORK/elfprobe.py" "$WORK/probe-whole.apk" class_thunk \
+    > "$WORK/probe-whole.probe"
+grep -q "^count class_thunk 4$" "$WORK/probe-whole.probe" \
+    || fail "--no-gc-sections dropped dead thunks"
+grep -q "^section .symtab" "$WORK/probe-whole.probe" \
+    || fail "--no-strip dropped .symtab"
+"$ASTER" verify-t-apk "$WORK/probe-whole.apk" >/dev/null 2>&1 \
+    || fail "probe whole verify"
+pass "--no-gc-sections/--no-strip ship the whole library, verify PASS"
+
+if [ "$OLD_NO_NATIVE_GC" -eq 1 ]; then
+    "$ASTER_OLD" build-t-apk --carrier activity \
+        --package com.example.gc_probe --label probe --so-name probe \
+        "$WORK/probe.t" -o "$WORK/probe-old.apk" \
+        > "$WORK/probe-old.out" 2>&1 \
+        || { cat "$WORK/probe-old.out"; fail "old probe build"; }
+    if grep -q "gc-sections kept" "$WORK/probe-old.out"; then
+        fail "old binary pruned (old-fail shape gone)"
+    fi
+    python3 "$WORK/elfprobe.py" "$WORK/probe-old.apk" class_thunk \
+        > "$WORK/probe-old.probe"
+    grep -q "^count class_thunk 4$" "$WORK/probe-old.probe" \
+        || fail "old binary dropped dead thunks (old-fail shape gone)"
+    grep -q "^section .symtab" "$WORK/probe-old.probe" \
+        || fail "old binary stripped (old-fail shape gone)"
+    pass "old binary: no pruning, no strip, dead class shipped whole"
+fi
+
+# --- 4. greeting still builds + verifies both carriers ---------------
+for carrier in activity native; do
+    "$ASTER" build-t-apk --carrier $carrier \
+        --package com.example.greeting --label 问候 --so-name greeting \
+        examples/t-greeting/main.t -o "$WORK/greeting-$carrier.apk" \
+        > "$WORK/greeting-$carrier.out" 2>&1 \
+        || { cat "$WORK/greeting-$carrier.out"; fail "greeting $carrier build"; }
+    "$ASTER" verify-t-apk "$WORK/greeting-$carrier.apk" >/dev/null 2>&1 \
+        || fail "greeting $carrier verify"
+done
+pass "greeting dual-carrier builds pruned + verify PASS"
+
+# --- 5. P7 embedded demo: submit/monitor gates reachable -------------
+# The known-jobject fail-closed strings for submit/monitor live in
+# bootstrap helpers only a program using those paths keeps; the
+# embedded demo does, so pruning must retain them (and the
+# Runnable carrier registration) while dropping the rest.
+for carrier in activity native; do
+    "$ASTER" build-t-apk --carrier $carrier --debug-log \
+        --package com.example.p7embedded --label P7e嵌入演示 \
+        --so-name p7embedded \
+        examples/p7-embedded-demo/main.t \
+        -o "$WORK/p7-embedded-$carrier.apk" \
+        > "$WORK/p7-embedded-$carrier.out" 2>&1 \
+        || { cat "$WORK/p7-embedded-$carrier.out"; fail "embedded $carrier build"; }
+    "$ASTER" verify-t-apk "$WORK/p7-embedded-$carrier.apk" \
+        >/dev/null 2>&1 || fail "embedded $carrier verify"
+    python3 - "$WORK/p7-embedded-$carrier.apk" <<'PYEOF'
+import sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+so = [z.read(n) for n in z.namelist() if n.endswith(".so")][0]
+for msg in (b"p7 submit: target is not a noted jobject",
+            b"p7 monitor enter: unnoted value"):
+    assert msg in so, msg
+print("submit/monitor gate strings present")
+PYEOF
+done
+pass "P7 embedded demo dual-carrier pruned + verify PASS, submit/monitor gates kept"
+
+# --- 6. dex-gc: unreachable dependency classes pruned ---------------
+# The annotation jar converts whole (66 classes); the greeting
+# probe reaches none of them, so dex-gc must keep only the carrier
+# class. --no-dex-gc ships all 67. Mutants rename a root class /
+# a RegisterNatives target method inside the DEX string pool
+# (sort order preserved, SHA-1/Adler32 repaired, in-place in the
+# APK): the verifier must fail naming the missing root, where the
+# pre-dex-gc verifier passed both mutants.
+cat > "$WORK/dexprobe.py" <<'PYEOF'
+import struct, sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+dex = z.read("classes.dex")
+def u32(o):
+    return struct.unpack_from("<I", dex, o)[0]
+print("dex_size", len(dex))
+print("class_defs", u32(96))
+PYEOF
+for carrier in activity native; do
+    "$ASTER" build-t-apk --carrier $carrier \
+        --package com.example.gc_probe --label probe --so-name probe \
+        --dependency 依赖库/androidx/annotation-1.3.0.jar \
+        examples/t-greeting/main.t -o "$WORK/dexgc-$carrier.apk" \
+        > "$WORK/dexgc-$carrier.out" 2>&1 \
+        || { cat "$WORK/dexgc-$carrier.out"; fail "dexgc $carrier build"; }
+    grep -q "dex-gc kept 1/67 classes" "$WORK/dexgc-$carrier.out" \
+        || { cat "$WORK/dexgc-$carrier.out"; fail "dexgc $carrier did not prune dependency classes"; }
+    python3 "$WORK/dexprobe.py" "$WORK/dexgc-$carrier.apk" \
+        > "$WORK/dexgc-$carrier.probe"
+    grep -q "^class_defs 1$" "$WORK/dexgc-$carrier.probe" \
+        || { cat "$WORK/dexgc-$carrier.probe"; fail "dexgc $carrier class_defs != 1"; }
+    "$ASTER" verify-t-apk "$WORK/dexgc-$carrier.apk" \
+        > "$WORK/dexgc-$carrier.verify" 2>&1 \
+        || { cat "$WORK/dexgc-$carrier.verify"; fail "dexgc $carrier verify"; }
+    grep -q "PASS dex gc roots" "$WORK/dexgc-$carrier.verify" \
+        || fail "dexgc $carrier verify lacks dex gc roots check"
+done
+pass "dex-gc dual-carrier: 66 unreachable dependency classes pruned, carrier root kept, verify PASS"
+
+"$ASTER" build-t-apk --carrier activity --no-dex-gc \
+    --package com.example.gc_probe --label probe --so-name probe \
+    --dependency 依赖库/androidx/annotation-1.3.0.jar \
+    examples/t-greeting/main.t -o "$WORK/dexgc-whole.apk" \
+    > "$WORK/dexgc-whole.out" 2>&1 \
+    || { cat "$WORK/dexgc-whole.out"; fail "dexgc whole build"; }
+grep -q "dex-gc disabled (--no-dex-gc): 67 classes" \
+    "$WORK/dexgc-whole.out" \
+    || { cat "$WORK/dexgc-whole.out"; fail "--no-dex-gc line missing"; }
+python3 "$WORK/dexprobe.py" "$WORK/dexgc-whole.apk" \
+    > "$WORK/dexgc-whole.probe"
+grep -q "^class_defs 67$" "$WORK/dexgc-whole.probe" \
+    || fail "--no-dex-gc dropped dependency classes"
+"$ASTER" verify-t-apk "$WORK/dexgc-whole.apk" >/dev/null 2>&1 \
+    || fail "dexgc whole verify"
+pass "--no-dex-gc ships the whole DEX class set, verify PASS"
+
+# Mutants: rename one string-pool entry in place (same length,
+# sort order preserved), repair DEX SHA-1 + Adler32, splice back
+# into the APK at the same offset. Everything else stays valid,
+# so only the dex-gc root check can catch them. The splice needs
+# a STORED dex entry, so the mutant source is built
+# --no-compress (default packaging deflates entries).
+"$ASTER" build-t-apk --carrier activity --no-compress \
+    --package com.example.gc_probe --label probe --so-name probe \
+    --dependency 依赖库/androidx/annotation-1.3.0.jar \
+    examples/t-greeting/main.t -o "$WORK/dexgc-mutant-src.apk" \
+    > "$WORK/dexgc-mutant-src.out" 2>&1 \
+    || { cat "$WORK/dexgc-mutant-src.out"; fail "dexgc mutant source build"; }
+cat > "$WORK/dexmutant.py" <<'PYEOF'
+import hashlib, struct, sys, zipfile, zlib
+apk_path, needle, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
+apk = bytearray(open(apk_path, "rb").read())
+z = zipfile.ZipFile(apk_path)
+info = z.getinfo("classes.dex")
+dex = bytearray(z.read("classes.dex"))
+def u32(o):
+    return struct.unpack_from("<I", dex, o)[0]
+count, soff = u32(56), u32(60)
+def pool_string(idx):
+    o = u32(soff + 4 * idx)
+    p = o
+    while dex[p] & 0x80:
+        p += 1
+    p += 1
+    e = dex.index(b"\0", p)
+    return o, p, dex[p:e].decode()
+strings = [pool_string(i) for i in range(count)]
+target = [i for i, (_o, _p, s) in enumerate(strings) if s == needle]
+assert len(target) == 1, (needle, target)
+i = target[0]
+_o, p, s = strings[i]
+prev_s = strings[i - 1][2] if i > 0 else ""
+next_s = strings[i + 1][2] if i + 1 < count else "\U0010ffff"
+mutated = None
+for pos in range(len(s) - 1, -1, -1):
+    if not s[pos].isalnum():
+        continue  # keep descriptor shape (L...;, slashes, dots)
+    for ch in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789":
+        if ch == s[pos]:
+            continue
+        cand = s[:pos] + ch + s[pos + 1:]
+        if prev_s < cand < next_s and cand != s:
+            mutated = cand
+            break
+    if mutated:
+        break
+assert mutated, needle
+dex[p:p + len(s)] = mutated.encode()
+# DEX header: magic[0:8], Adler32 checksum[8:12], SHA-1
+# signature[12:32] over bytes[32:], file_size at 32.
+dex[12:32] = hashlib.sha1(bytes(dex[32:])).digest()
+struct.pack_into("<I", dex, 8, zlib.adler32(bytes(dex[12:])))
+# Splice into the APK: local header at header_offset, data after
+# the name/extra fields; the entry is stored uncompressed.
+lh = info.header_offset
+assert apk[lh:lh + 4] == b"PK\x03\x04"
+nlen, elen = struct.unpack_from("<HH", apk, lh + 26)
+data_off = lh + 30 + nlen + elen
+assert bytes(apk[data_off:data_off + len(dex)]) == z.read("classes.dex")
+apk[data_off:data_off + len(dex)] = dex
+# Repair the entry CRC32 in the local header and the central
+# directory so only the root check can catch the mutant.
+crc = zlib.crc32(bytes(dex))
+struct.pack_into("<I", apk, lh + 14, crc)
+pos = 0
+while True:
+    pos = apk.find(b"PK\x01\x02", pos)
+    assert pos >= 0
+    cnlen, celen, cclen = struct.unpack_from("<HHH", apk, pos + 28)
+    cname = bytes(apk[pos + 46:pos + 46 + cnlen]).decode()
+    if cname == "classes.dex":
+        struct.pack_into("<I", apk, pos + 16, crc)
+        break
+    pos += 46 + cnlen + celen + cclen
+open(out_path, "wb").write(apk)
+print("mutated", needle, "->", mutated)
+PYEOF
+python3 "$WORK/dexmutant.py" "$WORK/dexgc-mutant-src.apk" \
+    "Lcom/example/gc_probe/TieDirectActivity;" \
+    "$WORK/dexgc-mutant-root.apk"
+if "$ASTER" verify-t-apk "$WORK/dexgc-mutant-root.apk" \
+        > "$WORK/dexgc-mutant-root.verify" 2>&1; then
+    fail "mutant root class removal passed verify"
+fi
+grep -q "FAIL dex gc roots: missing root(s): <activity> com/example/gc_probe/TieDirectActivity" \
+    "$WORK/dexgc-mutant-root.verify" \
+    || { grep -E "FAIL" "$WORK/dexgc-mutant-root.verify"; fail "mutant root not named by dex gc roots check"; }
+python3 "$WORK/dexmutant.py" "$WORK/dexgc-mutant-src.apk" \
+    "nativeOnFrame" "$WORK/dexgc-mutant-native.apk"
+if "$ASTER" verify-t-apk "$WORK/dexgc-mutant-native.apk" \
+        > "$WORK/dexgc-mutant-native.verify" 2>&1; then
+    fail "mutant RegisterNatives target rename passed verify"
+fi
+grep -q "FAIL dex gc roots: missing root(s): RegisterNatives target com/example/gc_probe/TieDirectActivity.nativeOnFram" \
+    "$WORK/dexgc-mutant-native.verify" \
+    || { grep -E "FAIL" "$WORK/dexgc-mutant-native.verify"; fail "mutant native target not named by dex gc roots check"; }
+pass "mutants: removed root class and renamed RegisterNatives target fail verify by name"
+
+if [ "$OLD_NO_DEX_GC" -eq 1 ]; then
+    # Old binary: no dex pruning (67 classes shipped, no dex-gc
+    # line) and its verifier passes both mutants (no root check).
+    "$ASTER_OLD" build-t-apk --carrier activity \
+        --package com.example.gc_probe --label probe --so-name probe \
+        --dependency 依赖库/androidx/annotation-1.3.0.jar \
+        examples/t-greeting/main.t -o "$WORK/dexgc-old.apk" \
+        > "$WORK/dexgc-old.out" 2>&1 \
+        || { cat "$WORK/dexgc-old.out"; fail "old dexgc build"; }
+    if grep -q "dex-gc kept" "$WORK/dexgc-old.out"; then
+        fail "old binary pruned DEX (old-fail shape gone)"
+    fi
+    python3 "$WORK/dexprobe.py" "$WORK/dexgc-old.apk" \
+        > "$WORK/dexgc-old.probe"
+    grep -q "^class_defs 67$" "$WORK/dexgc-old.probe" \
+        || fail "old binary dropped dependency classes (old-fail shape gone)"
+    "$ASTER_OLD" verify-t-apk "$WORK/dexgc-mutant-root.apk" \
+        >/dev/null 2>&1 \
+        || fail "old verifier caught root mutant (old-fail shape gone)"
+    "$ASTER_OLD" verify-t-apk "$WORK/dexgc-mutant-native.apk" \
+        >/dev/null 2>&1 \
+        || fail "old verifier caught native mutant (old-fail shape gone)"
+    pass "old binary: DEX shipped whole, verifier passes both mutants"
+fi
+
+
+# --- 7. deep-gc: lazy peer registration, peer roots, exports -----
+# link-so --export-only: only the named entry is in .dynsym, the
+# internal call/table targets stay hidden but linked (the data
+# slot still relocates into .text), and naming an undefined
+# export fails closed.
+"$ASTER" link-so --gc-sections --verbose \
+    --export-only ANativeActivity_onCreate "$WORK/table.o" \
+    -o "$WORK/table-export.so" > "$WORK/table-export.out" 2>&1 \
+    || { cat "$WORK/table-export.out"; fail "table export-only link-so"; }
+python3 "$WORK/elfprobe.py" "$WORK/table-export.so" \
+    ANativeActivity_onCreate used_fn table_fn ops \
+    > "$WORK/table-export.probe"
+grep -q "^count ANativeActivity_onCreate 1$" "$WORK/table-export.probe" \
+    || fail "export-only dropped the named entry"
+grep -q "^count used_fn 0$" "$WORK/table-export.probe" \
+    || fail "export-only exported internal used_fn"
+grep -q "^count table_fn 0$" "$WORK/table-export.probe" \
+    || fail "export-only exported internal table_fn"
+grep -q "^count ops 0$" "$WORK/table-export.probe" \
+    || fail "export-only exported internal ops global"
+grep -q "^data_reloc .* 1027 " "$WORK/table-export.probe" \
+    || { cat "$WORK/table-export.probe"; fail "export-only lost the data slot relocation"; }
+if "$ASTER" link-so --gc-sections --export-only no_such_symbol \
+        "$WORK/table.o" -o "$WORK/table-badexport.so" \
+        > "$WORK/table-badexport.out" 2>&1; then
+    fail "export-only accepted an undefined export name"
+fi
+grep -q "no_such_symbol" "$WORK/table-badexport.out" \
+    || fail "undefined export not named"
+pass "link-so --export-only: entry exported, internals hidden, undefined name fails closed"
+
+# Peer fixture: two peer classes, entry reaches neither (no
+# selftest). Both peers must prune from DEX and native (no
+# nativeRegister export, carrier-only DEX). Naming one peer in
+# a class_of-style string literal roots exactly that peer, with
+# its <clinit> lazy-registration hook in DEX and its
+# Java_..._nativeRegister export in .dynsym.
+cat > "$WORK/peerprobe.t" <<'EOF'
+包名 示例.裁包Peer探针
+类 计数器
+    变量 值 : 整数
+    方法 增加(步长 : 整数) : 整数
+        值 = 值 + 步长
+        返回 值
+    结束 方法
+结束 类
+类 未用类
+    变量 值 : 整数
+    方法 增加(步长 : 整数) : 整数
+        值 = 值 + 步长
+        返回 值
+    结束 方法
+结束 类
+类 主窗口
+    事件 主窗口:创建完毕()
+        显示问候("hi")
+    结束 事件
+结束 类
+EOF
+"$ASTER" build-t-apk --carrier activity \
+    --package com.example.gc_peer --label peer --so-name peer \
+    --peer-class 计数器 --peer-class 未用类 \
+    "$WORK/peerprobe.t" -o "$WORK/peer-pruned.apk" \
+    > "$WORK/peer-pruned.out" 2>&1 \
+    || { cat "$WORK/peer-pruned.out"; fail "peer pruned build"; }
+grep -q "dex-gc kept 1/3 classes" "$WORK/peer-pruned.out" \
+    || { grep "dex-gc" "$WORK/peer-pruned.out"; fail "unreached peers not pruned from DEX"; }
+python3 "$WORK/elfprobe.py" "$WORK/peer-pruned.apk" nativeRegister \
+    > "$WORK/peer-pruned.probe"
+grep -q "^count nativeRegister 0$" "$WORK/peer-pruned.probe" \
+    || fail "pruned peer nativeRegister exported"
+"$ASTER" verify-t-apk "$WORK/peer-pruned.apk" >/dev/null 2>&1 \
+    || fail "peer pruned verify"
+pass "unreached peers pruned from DEX and native, verify PASS"
+
+sed 's/显示问候("hi")/显示问候("计数器")/' "$WORK/peerprobe.t" \
+    > "$WORK/peerprobe-named.t"
+"$ASTER" build-t-apk --carrier activity \
+    --package com.example.gc_peer --label peer --so-name peer \
+    --peer-class 计数器 --peer-class 未用类 \
+    "$WORK/peerprobe-named.t" -o "$WORK/peer-named.apk" \
+    > "$WORK/peer-named.out" 2>&1 \
+    || { cat "$WORK/peer-named.out"; fail "peer named build"; }
+# Precise class-of (2026-12-14): a class-name string literal
+# alone does not root the peer -- only a kept
+# __aster_cn_t_class_of call site naming it does. The old
+# source scan rooted 自定义组件 in the template from a dead
+# library assignment and amplified to 20 peers via closure.
+grep -q "dex-gc kept 1/3 classes" "$WORK/peer-named.out" \
+    || { grep "dex-gc" "$WORK/peer-named.out"; fail "bare class-name literal still roots peer"; }
+python3 "$WORK/elfprobe.py" "$WORK/peer-named.apk" nativeRegister \
+    > "$WORK/peer-named.probe"
+grep -q "^count nativeRegister 0$" "$WORK/peer-named.probe" \
+    || { cat "$WORK/peer-named.probe"; fail "bare literal kept a nativeRegister export"; }
+"$ASTER" verify-t-apk "$WORK/peer-named.apk" \
+    > "$WORK/peer-named.verify" 2>&1 \
+    || { cat "$WORK/peer-named.verify"; fail "peer named verify"; }
+grep -q "PASS dex gc roots" "$WORK/peer-named.verify" \
+    || fail "peer named verify lacks dex gc roots"
+pass "bare class-name literal does not root peer (precise class-of)"
+
+# DEX debug strip: dependency DEX carries debug_info by default
+# in the old shape; deep-gc strips it, --keep-dex-debug keeps it.
+cat > "$WORK/dexdebug.py" <<'PYEOF'
+import struct, sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+dex = z.read("classes.dex")
+def u32(o):
+    return struct.unpack_from("<I", dex, o)[0]
+mo = u32(52)
+types = set()
+for i in range(u32(mo)):
+    t, _u, _sz, _off = struct.unpack_from("<HHII", dex, mo + 4 + i * 12)
+    types.add(t)
+print("debug_info", 1 if 0x2003 in types else 0)
+PYEOF
+"$ASTER" build-t-apk --carrier activity --no-dex-gc \
+    --package com.example.gc_probe --label probe --so-name probe \
+    --dependency 依赖库/androidx/annotation-1.3.0.jar \
+    examples/t-greeting/main.t -o "$WORK/dexdebug-strip.apk" \
+    > "$WORK/dexdebug-strip.out" 2>&1 \
+    || { cat "$WORK/dexdebug-strip.out"; fail "dex debug strip build"; }
+grep -q "dex debug stripped" "$WORK/dexdebug-strip.out" \
+    || fail "dex debug strip line missing"
+python3 "$WORK/dexdebug.py" "$WORK/dexdebug-strip.apk" \
+    > "$WORK/dexdebug-strip.probe"
+grep -q "^debug_info 0$" "$WORK/dexdebug-strip.probe" \
+    || fail "debug_info section survived strip"
+"$ASTER" build-t-apk --carrier activity --no-dex-gc --keep-dex-debug \
+    --package com.example.gc_probe --label probe --so-name probe \
+    --dependency 依赖库/androidx/annotation-1.3.0.jar \
+    examples/t-greeting/main.t -o "$WORK/dexdebug-keep.apk" \
+    > "$WORK/dexdebug-keep.out" 2>&1 \
+    || { cat "$WORK/dexdebug-keep.out"; fail "dex debug keep build"; }
+python3 "$WORK/dexdebug.py" "$WORK/dexdebug-keep.apk" \
+    > "$WORK/dexdebug-keep.probe"
+grep -q "^debug_info 1$" "$WORK/dexdebug-keep.probe" \
+    || fail "--keep-dex-debug dropped debug_info"
+pass "DEX debug info stripped by default, --keep-dex-debug keeps it"
+
+if [ "$OLD_NO_DEEP_GC" -eq 1 ]; then
+    # Old binary: every peer rooted (3/3 classes), no
+    # nativeRegister hook anywhere, internal symbols exported.
+    "$ASTER_OLD" build-t-apk --carrier activity \
+        --package com.example.gc_peer --label peer --so-name peer \
+        --peer-class 计数器 --peer-class 未用类 \
+        "$WORK/peerprobe.t" -o "$WORK/peer-old.apk" \
+        > "$WORK/peer-old.out" 2>&1 \
+        || { cat "$WORK/peer-old.out"; fail "old peer build"; }
+    grep -q "dex-gc kept 3/3 classes" "$WORK/peer-old.out" \
+        || { grep "dex-gc" "$WORK/peer-old.out"; fail "old binary pruned peers (old-fail shape gone)"; }
+    python3 - "$WORK/peer-old.apk" <<'PYEOF'
+import sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+assert b"nativeRegister" not in z.read("classes.dex")
+print("old DEX has no lazy registration hook")
+PYEOF
+    python3 "$WORK/elfprobe.py" "$WORK/peer-old.apk" p7_register_ \
+        > "$WORK/peer-old.probe"
+    if grep -q "^count p7_register_ 0$" "$WORK/peer-old.probe"; then
+        fail "old binary hid internal symbols (old-fail shape gone)"
+    fi
+    pass "old binary: peers all rooted, no lazy hook, internals exported"
+fi
+
+# --- 8. runtime-gc: wide fills, GOT relaxation, weak, arena ------
+# Wide fill + GOT relaxation fixture: a u8[512] zero buffer, a
+# u8[300] nonzero fill, and hidden globals read/written from the
+# exported entry. Independent decode (AArch64 encodings + ELF
+# section headers): shared output must not contain a long
+# STRB WZR run, and under --export-only the .got/.rela.dyn must
+# shrink to the exported/imported residue with ADRP+ADD direct
+# sites present (the LDR is compacted away, section 9).
+cat > "$WORK/rtgc.ast" <<'EOF'
+let counter: i32 = 0;
+let table: i32[4] = 10;
+fn fill_sum() : i32 {
+    let buf: u8[512] = 0;
+    buf[0] = 7;
+    buf[511] = 9;
+    let five: u8[300] = 5;
+    counter = counter + table[2];
+    return buf[0] + buf[511] + five[299] + counter;
+}
+fn ANativeActivity_onCreate(a: ptr, b: ptr, c: i64) : void {
+    let r: i32 = fill_sum();
+    counter = r;
+}
+EOF
+"$ASTER" build-obj --pic "$WORK/rtgc.ast" -o "$WORK/rtgc.o" >/dev/null
+"$ASTER" link-so --gc-sections --export-only ANativeActivity_onCreate \
+    "$WORK/rtgc.o" -o "$WORK/rtgc.so" > "$WORK/rtgc.out" 2>&1 \
+    || { cat "$WORK/rtgc.out"; fail "rtgc link-so"; }
+cat > "$WORK/rtgcprobe.py" <<'PYEOF'
+import struct, sys
+d = open(sys.argv[1], "rb").read()
+shoff = struct.unpack_from("<Q", d, 0x28)[0]
+shentsize, shnum, shstrndx = struct.unpack_from("<HHH", d, 0x3a)
+secs = {}
+for i in range(shnum):
+    name, typ = struct.unpack_from("<II", d, shoff + i * shentsize)
+    addr, off, size = struct.unpack_from("<QQQ", d, shoff + i * shentsize + 16)
+    secs.setdefault(name, (addr, off, size))
+strtab = shoff + shstrndx * shentsize
+stroff = struct.unpack_from("<Q", d, strtab + 24)[0]
+def secname(n):
+    end = d.index(b"\0", stroff + n)
+    return d[stroff + n:end].decode()
+byname = {secname(n): v for n, v in secs.items()}
+for want in (".text", ".got", ".rela.dyn", ".bss"):
+    print("section", want, byname.get(want, (0, 0, 0))[2])
+addr, off, size = byname[".text"]
+words = struct.unpack_from("<%dI" % (size // 4), d, off)
+run = best = 0
+for w in words:
+    run = run + 1 if (w & 0xffc003ff) == 0x390003ff else 0
+    best = max(best, run)
+print("strb_wzr_run", best)
+print("str_xzr_sp", sum(1 for w in words if (w & 0xffc003ff) == 0xf90003ff))
+print("nop", sum(1 for w in words if w == 0xd503201f))
+PYEOF
+python3 "$WORK/rtgcprobe.py" "$WORK/rtgc.so" > "$WORK/rtgc.probe"
+cat "$WORK/rtgc.probe"
+python3 - "$WORK/rtgc.probe" <<'PYEOF'
+import sys
+facts = {}
+for line in open(sys.argv[1]):
+    parts = line.split()
+    if parts[0] == "section":
+        facts[parts[1]] = int(parts[2])
+    else:
+        facts[parts[0]] = int(parts[1])
+assert facts["strb_wzr_run"] < 16, facts          # was 512
+assert facts["str_xzr_sp"] >= 60, facts           # 512/8 wide stores
+assert facts[".got"] <= 64, facts                 # hidden globals: no slots
+assert facts[".rela.dyn"] <= 24 * 4, facts        # no RELATIVE per global
+assert facts["nop"] == 0, facts                   # relaxed LDR compacted away
+print("rtgc fixture facts ok")
+PYEOF
+pass "wide fills + GOT relaxation: no STRB run, .got/.rela.dyn residue only"
+
+# Weak gc: opt_fn is only address-taken into a table the entry
+# reads; --gc-weak prunes it and patches the table slot + the
+# address site to null. A direct call is a strong edge and keeps
+# it. Without --gc-weak the table roots it (control).
+cat > "$WORK/weak.ast" <<'EOF'
+struct Ops { run: fn() : i32 }
+fn opt_fn() : i32 { return 5; }
+let ops: Ops = Ops { opt_fn };
+fn ANativeActivity_onCreate(a: ptr, b: ptr, c: i64) : void {
+    let p: i64 = i64(ops.run);
+    if (p == 0) { return; }
+}
+EOF
+"$ASTER" build-obj --pic "$WORK/weak.ast" -o "$WORK/weak.o" >/dev/null
+"$ASTER" link-so --gc-sections --verbose --gc-weak opt_fn \
+    --export-only ANativeActivity_onCreate "$WORK/weak.o" \
+    -o "$WORK/weak.so" > "$WORK/weak.out" 2>&1 \
+    || { cat "$WORK/weak.out"; fail "weak link-so"; }
+grep -q "weak-pruned 1 symbol(s): opt_fn" "$WORK/weak.out" \
+    || { cat "$WORK/weak.out"; fail "weak-pruned line missing"; }
+python3 "$WORK/elfprobe.py" "$WORK/weak.so" opt_fn > "$WORK/weak.probe"
+grep -q "^count opt_fn 0$" "$WORK/weak.probe" \
+    || fail "weak opt_fn still exported/present"
+if grep -q "^data_reloc" "$WORK/weak.probe"; then
+    cat "$WORK/weak.probe"; fail "weak table slot still relocates"
+fi
+"$ASTER" link-so --gc-sections \
+    "$WORK/weak.o" -o "$WORK/weak-ctl.so" > "$WORK/weak-ctl.out" 2>&1 \
+    || { cat "$WORK/weak-ctl.out"; fail "weak control link-so"; }
+python3 "$WORK/elfprobe.py" "$WORK/weak-ctl.so" opt_fn \
+    > "$WORK/weak-ctl.probe"
+grep -q "opt_fn$" "$WORK/weak-ctl.probe" \
+    || fail "control (no --gc-weak) lost the table relocation"
+sed 's/let p: i64 = i64(ops.run);/let p: i64 = i64(opt_fn());/' \
+    "$WORK/weak.ast" > "$WORK/weak-strong.ast"
+"$ASTER" build-obj --pic "$WORK/weak-strong.ast" \
+    -o "$WORK/weak-strong.o" >/dev/null
+"$ASTER" link-so --gc-sections --verbose --gc-weak opt_fn \
+    --export-only ANativeActivity_onCreate "$WORK/weak-strong.o" \
+    -o "$WORK/weak-strong.so" > "$WORK/weak-strong.out" 2>&1 \
+    || { cat "$WORK/weak-strong.out"; fail "weak strong link-so"; }
+if grep -q "weak-pruned" "$WORK/weak-strong.out"; then
+    fail "directly called weak symbol was pruned"
+fi
+pass "weak gc: address-taken pruned+null-patched, control rooted, call keeps"
+
+# Carrier weak integration: the greeting package has no
+# WebView/TTS/overlay/receiver/debug DEX surface, so those
+# handlers prune and the build log names them; verify audits
+# the global-address sites (GOT loads relocated, relaxed
+# targets in image, weak nulls counted).
+"$ASTER" build-t-apk --carrier activity \
+    --package com.example.greeting --label 问候 --so-name greeting \
+    examples/t-greeting/main.t -o "$WORK/greeting-rtgc.apk" \
+    > "$WORK/greeting-rtgc.out" 2>&1 \
+    || { cat "$WORK/greeting-rtgc.out"; fail "greeting rtgc build"; }
+# 17 handlers + slim4 slots (6 register groups, JS, 6 HAL ops,
+# 5 completion impls) + R5 slots (touch/activity-result/
+# task-event impls, receiver-unregister, JS-release) = 40.
+grep -q "weak-pruned 40 optional carrier handler" \
+    "$WORK/greeting-rtgc.out" \
+    || { grep weak "$WORK/greeting-rtgc.out"; fail "carrier weak line missing"; }
+for h in td_on_debug_log td_on_page_finished td_on_tts_init \
+         td_on_overlay_touch td_on_broadcast; do
+    grep -q "$h" "$WORK/greeting-rtgc.out" \
+        || fail "weak-pruned list missing $h"
+done
+"$ASTER" verify-t-apk "$WORK/greeting-rtgc.apk" \
+    > "$WORK/greeting-rtgc.verify" 2>&1 \
+    || { cat "$WORK/greeting-rtgc.verify"; fail "greeting rtgc verify"; }
+grep -q "PASS .* global address sites" "$WORK/greeting-rtgc.verify" \
+    || fail "verify lacks global address sites audit"
+grep "global address sites" "$WORK/greeting-rtgc.verify"
+pass "carrier handlers weak-pruned by absent DEX surface, verify audits sites"
+
+# Arena: two 400k-element i32 arrays (1.6 MB each) plus string
+# growth cross the old fixed 1 MiB arena; the mmap-chunked
+# arena serves them. Old binary: allocation returns null past
+# 1 MiB and the program traps/segfaults under qemu.
+cat > "$WORK/arena.t" <<'EOF'
+包名 示例.竞技场探针
+类 数组检查
+    @静态
+    方法 计算() : 整数
+        变量 甲 : 整数[400000]
+        甲[399999] = 21
+        变量 乙 : 整数[400000]
+        乙[0] = 21
+        变量 文本一 : 文本 = ""
+        变量 i : 整数 = 0
+        循环(i < 5000)
+            文本一 = 文本一 + "0123456789"
+            i = i + 1
+        结束 循环
+        如果 甲[399999] + 乙[0] != 42 则
+            变量 空数组 : 整数[]? = 空
+            返回 空数组[0]
+        结束 如果
+        如果 文本一.长度 != 50000 则
+            变量 空数组 : 整数[]? = 空
+            返回 空数组[0]
+        结束 如果
+        返回 42
+    结束 方法
+    @静态
+    变量 校验 : 整数 = 计算()
+结束 类
+EOF
+"$ASTER" build-t "$WORK/arena.t" -o "$WORK/arena" \
+    > "$WORK/arena.log" 2>&1 \
+    || { cat "$WORK/arena.log"; fail "arena build-t"; }
+if command -v qemu-aarch64 >/dev/null 2>&1; then
+    qemu-aarch64 "$WORK/arena" || fail "arena qemu (past-1MiB alloc failed)"
+fi
+pass "arena mmap chunks: >3 MiB of .t allocation under qemu"
+
+if [ "$OLD_NO_RUNTIME_GC" -eq 1 ]; then
+    "$ASTER_OLD" build-obj --pic "$WORK/rtgc.ast" \
+        -o "$WORK/rtgc-old.o" >/dev/null
+    "$ASTER_OLD" link-so --gc-sections --export-only ANativeActivity_onCreate \
+        "$WORK/rtgc-old.o" -o "$WORK/rtgc-old.so" \
+        > "$WORK/rtgc-old.out" 2>&1 \
+        || { cat "$WORK/rtgc-old.out"; fail "old rtgc link-so"; }
+    python3 "$WORK/rtgcprobe.py" "$WORK/rtgc-old.so" \
+        > "$WORK/rtgc-old.probe"
+    cat "$WORK/rtgc-old.probe"
+    python3 - "$WORK/rtgc-old.probe" <<'PYEOF'
+import sys
+facts = {}
+for line in open(sys.argv[1]):
+    parts = line.split()
+    if parts[0] == "section":
+        facts[parts[1]] = int(parts[2])
+    else:
+        facts[parts[0]] = int(parts[1])
+assert facts["strb_wzr_run"] >= 512, facts        # byte-wise fill
+assert facts[".got"] > 0, facts                   # slot per global
+assert facts[".rela.dyn"] > 24, facts
+print("old rtgc shape ok")
+PYEOF
+    if "$ASTER_OLD" link-so --gc-sections --gc-weak opt_fn \
+            --export-only ANativeActivity_onCreate "$WORK/weak.o" \
+            -o "$WORK/weak-old.so" > "$WORK/weak-old.out" 2>&1; then
+        fail "old binary accepted --gc-weak (old-fail shape gone)"
+    fi
+    "$ASTER_OLD" build-t "$WORK/arena.t" -o "$WORK/arena-old" \
+        > "$WORK/arena-old.log" 2>&1 \
+        || { cat "$WORK/arena-old.log"; fail "old arena build-t"; }
+    if command -v qemu-aarch64 >/dev/null 2>&1; then
+        if qemu-aarch64 "$WORK/arena-old" >/dev/null 2>&1; then
+            fail "old arena served >1 MiB (old-fail shape gone)"
+        fi
+    fi
+    pass "old binary: STRB fill run, GOT slot per global, no --gc-weak, 1 MiB arena cap"
+fi
+
+# --- 9. round 5: NOP compaction, per-carrier HAL, member roots --
+# Compaction fixture: loops and branches crossing relaxed
+# global-address sites (forward b.cond, backward loop branch,
+# unconditional B), plus a weak address site. Independent
+# decode: no ADRP/ADD/NOP triple and no MOVZ/NOP pair may
+# remain, every PC-relative branch target must land inside
+# .text, and the verbose line must name the removed count.
+cat > "$WORK/compact.ast" <<'EOF'
+let counter: i32 = 0;
+let table: i32[8] = 3;
+fn opt_fn() : i32 { return 5; }
+struct Ops { run: fn() : i32 }
+let ops: Ops = Ops { opt_fn };
+fn work(n: i32) : i32 {
+    let acc: i32 = 0;
+    let i: i32 = 0;
+    while (i < n) {
+        counter = counter + table[i & 7];
+        if ((i & 1) == 0) {
+            acc = acc + counter;
+        } else {
+            acc = acc - table[3];
+        }
+        i = i + 1;
+    }
+    if (acc > 1000000) { return acc; }
+    counter = acc;
+    return acc + counter;
+}
+fn ANativeActivity_onCreate(a: ptr, b: ptr, c: i64) : void {
+    let p: i64 = i64(ops.run);
+    let r: i32 = work(40);
+    counter = r + i32(p);
+}
+EOF
+"$ASTER" build-obj --pic "$WORK/compact.ast" -o "$WORK/compact.o" >/dev/null
+"$ASTER" link-so --gc-sections --verbose --gc-weak opt_fn \
+    --export-only ANativeActivity_onCreate "$WORK/compact.o" \
+    -o "$WORK/compact.so" > "$WORK/compact.out" 2>&1 \
+    || { cat "$WORK/compact.out"; fail "compact link-so"; }
+grep -q "NOP compaction removed" "$WORK/compact.out" \
+    || { cat "$WORK/compact.out"; fail "compaction line missing"; }
+cat > "$WORK/compactprobe.py" <<'PYEOF'
+import struct, sys
+d = open(sys.argv[1], "rb").read()
+shoff = struct.unpack_from("<Q", d, 0x28)[0]
+shentsize, shnum, shstrndx = struct.unpack_from("<HHH", d, 0x3a)
+secs = []
+for i in range(shnum):
+    name, typ = struct.unpack_from("<II", d, shoff + i * shentsize)
+    addr, off, size = struct.unpack_from("<QQQ", d, shoff + i * shentsize + 16)
+    secs.append((name, addr, off, size))
+stroff = struct.unpack_from("<Q", d, shoff + shstrndx * shentsize + 24)[0]
+def secname(n):
+    return d[stroff + n:d.index(b"\0", stroff + n)].decode()
+byname = {secname(n): (a, o, s) for n, a, o, s in secs}
+addr, off, size = byname[".text"]
+words = struct.unpack_from("<%dI" % (size // 4), d, off)
+print("text_size", size)
+print("nop", sum(1 for w in words if w == 0xd503201f))
+triples = sum(1 for i in range(len(words) - 2)
+              if (words[i] & 0x9f00001f) == 0x90000010
+              and (words[i + 1] & 0xff8003ff) == 0x91000210
+              and words[i + 2] == 0xd503201f)
+print("adrp_add_nop", triples)
+print("movz_nop", sum(1 for i in range(len(words) - 1)
+                      if words[i] == 0xd2800010
+                      and words[i + 1] == 0xd503201f))
+def sext(v, bits):
+    sign = 1 << (bits - 1)
+    return (v ^ sign) - sign
+bad = branches = 0
+for i, w in enumerate(words):
+    imm = None
+    if (w >> 26) in (0x05, 0x25):
+        imm = sext(w & 0x3ffffff, 26) * 4
+    elif (w >> 24) == 0x54 and not (w & 0x10):
+        imm = sext((w >> 5) & 0x7ffff, 19) * 4
+    elif ((w >> 24) & 0x7e) == 0x34:
+        imm = sext((w >> 5) & 0x7ffff, 19) * 4
+    elif ((w >> 24) & 0x7e) == 0x36:
+        imm = sext((w >> 5) & 0x3fff, 14) * 4
+    if imm is not None:
+        branches += 1
+        tgt = i * 4 + imm
+        if tgt < 0 or tgt >= size or tgt % 4:
+            bad += 1
+print("branches", branches)
+print("bad_branches", bad)
+PYEOF
+python3 "$WORK/compactprobe.py" "$WORK/compact.so" > "$WORK/compact.probe"
+cat "$WORK/compact.probe"
+python3 - "$WORK/compact.probe" <<'PYEOF'
+import sys
+facts = dict((p[0], int(p[1])) for p in
+             (line.split() for line in open(sys.argv[1])))
+assert facts["nop"] == 0, facts
+assert facts["adrp_add_nop"] == 0, facts
+assert facts["movz_nop"] == 0, facts
+assert facts["branches"] >= 4, facts
+assert facts["bad_branches"] == 0, facts
+print("compaction fixture facts ok")
+PYEOF
+pass "NOP compaction: relaxed/weak NOPs removed, branches land in .text"
+
+# Per-carrier HAL + event dispatch + .bss: greeting inspection
+# builds (--export-all --no-strip) name the driver impls in
+# .dynsym. The activity package must carry no native/linux
+# driver impl and no event-registry dispatch; the native
+# package no activity/linux impl. Verify must PASS with the
+# one-descriptor structural table on both carriers.
+for carrier in activity native; do
+    "$ASTER" build-t-apk --carrier $carrier --export-all --no-strip \
+        --package com.example.greeting --label 问候 \
+        --so-name greeting examples/t-greeting/main.t \
+        -o "$WORK/greeting-$carrier-inspect.apk" \
+        > "$WORK/greeting-$carrier-inspect.out" 2>&1 \
+        || { cat "$WORK/greeting-$carrier-inspect.out"; \
+             fail "greeting $carrier inspect build"; }
+    "$ASTER" verify-t-apk "$WORK/greeting-$carrier-inspect.apk" \
+        > "$WORK/greeting-$carrier-inspect.verify" 2>&1 \
+        || { cat "$WORK/greeting-$carrier-inspect.verify"; \
+             fail "greeting $carrier inspect verify"; }
+    grep -q "hal descriptor\[0\]" \
+        "$WORK/greeting-$carrier-inspect.verify" \
+        || fail "greeting $carrier verify lacks HAL descriptor"
+    grep -q "hal descriptor\[1\] terminator" \
+        "$WORK/greeting-$carrier-inspect.verify" \
+        || fail "greeting $carrier HAL table is not one descriptor"
+done
+python3 "$WORK/elfprobe.py" "$WORK/greeting-activity-inspect.apk" \
+    td_hal_impl_android_native_init td_hal_impl_linux_elf_init \
+    td_event_dispatch_registered g_td_events td_log_buf_ptr \
+    g_p7_known_refs > "$WORK/hal-activity.probe"
+cat "$WORK/hal-activity.probe"
+for sym in td_hal_impl_android_native_init td_hal_impl_linux_elf_init \
+           td_event_dispatch_registered g_td_events td_log_buf_ptr; do
+    grep -q "^count $sym 0$" "$WORK/hal-activity.probe" \
+        || fail "activity package still carries $sym"
+done
+python3 "$WORK/elfprobe.py" "$WORK/greeting-native-inspect.apk" \
+    td_hal_impl_android_activity_init td_hal_impl_linux_elf_init \
+    > "$WORK/hal-native.probe"
+cat "$WORK/hal-native.probe"
+for sym in td_hal_impl_android_activity_init td_hal_impl_linux_elf_init; do
+    grep -q "^count $sym 0$" "$WORK/hal-native.probe" \
+        || fail "native package still carries $sym"
+done
+pass "per-carrier HAL: one driver/table per package, event dispatch pruned"
+
+# DEX member roots: the named peer keeps nativeRegister and its
+# native methods; unreferenced public Java members of an
+# Object-super peer prune (member-gc line reports pruned > 0 on
+# the peer fixture), while the carrier entry keeps its surface.
+grep -q "dex member-gc kept" "$WORK/peer-named.out" \
+    || fail "peer member-gc line missing"
+grep "dex member-gc" "$WORK/peer-named.out"
+python3 - "$WORK/greeting-activity-inspect.apk" <<'PYEOF'
+import struct, sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+so = z.read([n for n in z.namelist() if n.endswith(".so")][0])
+shoff = struct.unpack_from("<Q", so, 0x28)[0]
+shentsize, shnum, shstrndx = struct.unpack_from("<HHH", so, 0x3a)
+secs = []
+for i in range(shnum):
+    name, typ = struct.unpack_from("<II", so, shoff + i * shentsize)
+    addr, off, size = struct.unpack_from("<QQQ", so, shoff + i * shentsize + 16)
+    secs.append((name, size))
+stroff = struct.unpack_from("<Q", so, shoff + shstrndx * shentsize + 24)[0]
+def secname(n):
+    return so[stroff + n:so.index(b"\0", stroff + n)].decode()
+byname = {secname(n): s for n, s in secs}
+print("bss", byname.get(".bss", 0))
+# known_refs 8 KiB + no event registry arrays: greeting .bss
+# was ~73 KB before round 5 (32 KiB known_refs + 12 KiB
+# g_td_events + 16 KiB .t event registry on top of the rest).
+assert byname.get(".bss", 0) < 40000, byname
+print("bss shrink ok")
+PYEOF
+pass "DEX member roots + .bss shrink (known_refs/event registry)"
+
+if [ "$OLD_NO_ROUND5" -eq 1 ] && [ -n "${ASTER_OLD:-}" ]; then
+    # Old binary (runtime-gc): compaction absent (NOPs remain),
+    # both HAL drivers in the activity package, event dispatch
+    # present. Only run when the old binary has --gc-weak, so
+    # the fixture shapes line up.
+    if [ "$OLD_NO_RUNTIME_GC" -eq 0 ]; then
+        "$ASTER_OLD" link-so --gc-sections --verbose --gc-weak opt_fn \
+            --export-only ANativeActivity_onCreate "$WORK/compact.o" \
+            -o "$WORK/compact-old.so" > "$WORK/compact-old.out" 2>&1 \
+            || { cat "$WORK/compact-old.out"; fail "old compact link-so"; }
+        if grep -q "NOP compaction" "$WORK/compact-old.out"; then
+            fail "old binary compacts NOPs (old-fail shape gone)"
+        fi
+        python3 "$WORK/compactprobe.py" "$WORK/compact-old.so" \
+            > "$WORK/compact-old.probe"
+        cat "$WORK/compact-old.probe"
+        python3 - "$WORK/compact-old.probe" "$WORK/compact.probe" <<'PYEOF'
+import sys
+def facts(path):
+    return dict((p[0], int(p[1])) for p in
+                (line.split() for line in open(path)))
+old, new = facts(sys.argv[1]), facts(sys.argv[2])
+assert old["nop"] >= 3, old
+assert old["text_size"] > new["text_size"], (old, new)
+print("old compaction shape ok")
+PYEOF
+        "$ASTER_OLD" build-t-apk --carrier activity \
+            --export-all --no-strip \
+            --package com.example.greeting --label 问候 \
+            --so-name greeting examples/t-greeting/main.t \
+            -o "$WORK/greeting-old-inspect.apk" \
+            > "$WORK/greeting-old-inspect.out" 2>&1 \
+            || { cat "$WORK/greeting-old-inspect.out"; \
+                 fail "old greeting inspect build"; }
+        python3 "$WORK/elfprobe.py" "$WORK/greeting-old-inspect.apk" \
+            td_hal_impl_android_native_init td_event_dispatch_registered \
+            > "$WORK/hal-old.probe"
+        cat "$WORK/hal-old.probe"
+        grep -q "^count td_hal_impl_android_native_init 1$" \
+            "$WORK/hal-old.probe" \
+            || fail "old activity package lacks native HAL driver (old-fail shape gone)"
+        pass "old binary: NOPs remain, both HAL drivers shipped"
+    fi
+fi
+
+# --- 10. R0 report / R6 declared-class / R2 vtable slots -------
+"$ASTER" build-t-apk --carrier activity \
+    --package com.example.greeting --label 问候 \
+    --so-name greeting --size-report "$WORK/greeting-report.md" \
+    examples/t-greeting/main.t -o "$WORK/greeting-report.apk" \
+    > "$WORK/greeting-report.out" 2>&1 \
+    || { cat "$WORK/greeting-report.out"; fail "size-report build"; }
+grep -q "size report .*reconciled diff 0" "$WORK/greeting-report.out" \
+    || fail "size report did not reconcile"
+grep -q "APK total .* diff 0" "$WORK/greeting-report.md" \
+    || fail "report APK reconciliation diff not 0"
+grep -q "signature overhead total" "$WORK/greeting-report.md" \
+    || fail "report lacks signature overhead line"
+grep -q "TieDirectActivity .*reason: root:carrier" \
+    "$WORK/greeting-report.md" \
+    || fail "report lacks carrier keep-alive reason"
+grep -q "Native subsystem increments" "$WORK/greeting-report.md" \
+    || fail "report lacks subsystem increments"
+grep -q "permissions .*never pruned" "$WORK/greeting-report.md" \
+    || fail "report lacks permissions note"
+"$ASTER" verify-t-apk "$WORK/greeting-report.apk" >/dev/null 2>&1 \
+    || fail "size-report package verify"
+pass "R0 size report: reconciliation diff 0, keep-alive reasons, signature separate"
+
+cat > "$WORK/svcprobe.t" <<'EOF'
+包名 示例.服务探针
+@输出名("ProbeService")
+@附加清单([[<service android:name=".ProbeService" android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"><intent-filter><action android:name="android.accessibilityservice.AccessibilityService" /></intent-filter></service>]])
+@导入Java("android.accessibilityservice.AccessibilityService")
+@后缀代码("extends AccessibilityService")
+类 探针服务
+    @静态
+    方法 标记() : 整数
+        返回 7
+    结束 方法
+结束 类
+类 主窗口
+    事件 主窗口:创建完毕()
+        显示问候("hi")
+    结束 事件
+结束 类
+EOF
+"$ASTER" build-t-apk --carrier activity \
+    --package com.example.svc --label svc --so-name svc \
+    --peer-class 探针服务 \
+    "$WORK/svcprobe.t" -o "$WORK/svc-pruned.apk" \
+    > "$WORK/svc-pruned.out" 2>&1 \
+    || { cat "$WORK/svc-pruned.out"; fail "svc pruned build"; }
+grep -q "declared-class component <service com/example/svc/ProbeService> from 探针服务 pruned" \
+    "$WORK/svc-pruned.out" \
+    || { grep declared "$WORK/svc-pruned.out"; fail "unused declared-class service not pruned"; }
+grep -q "dex-gc kept 1/2 classes" "$WORK/svc-pruned.out" \
+    || fail "pruned service peer still in DEX"
+"$ASTER" verify-t-apk "$WORK/svc-pruned.apk" >/dev/null 2>&1 \
+    || fail "svc pruned verify"
+sed 's/显示问候("hi")/如果 探针服务.标记() == 7 则\n            显示问候("svc")\n        结束 如果/' \
+    "$WORK/svcprobe.t" > "$WORK/svcprobe-used.t"
+"$ASTER" build-t-apk --carrier activity \
+    --package com.example.svc --label svc --so-name svc \
+    --peer-class 探针服务 \
+    "$WORK/svcprobe-used.t" -o "$WORK/svc-used.apk" \
+    > "$WORK/svc-used.out" 2>&1 \
+    || { cat "$WORK/svc-used.out"; fail "svc used build"; }
+grep -q "declared-class component <service com/example/svc/ProbeService> from 探针服务 kept" \
+    "$WORK/svc-used.out" \
+    || { grep declared "$WORK/svc-used.out"; fail "used declared-class service not kept"; }
+grep -q "dex-gc kept 2/2 classes" "$WORK/svc-used.out" \
+    || fail "used service peer not in DEX"
+"$ASTER" verify-t-apk "$WORK/svc-used.apk" >/dev/null 2>&1 \
+    || fail "svc used verify"
+pass "R6 declared-class component: unused pruned, used kept, verify PASS"
+
+cat > "$WORK/slotprobe.t" <<'EOF'
+包名 示例.槽探针
+类 基类
+    方法 打招呼() : 整数
+        返回 1
+    结束 方法
+    方法 未用方法() : 整数
+        返回 2
+    结束 方法
+结束 类
+类 子类 : 基类
+    方法 打招呼() : 整数
+        返回 3
+    结束 方法
+结束 类
+类 主窗口
+    事件 主窗口:创建完毕()
+        变量 对象 : 基类 = 创建 子类()
+        如果 对象.打招呼() == 3 则
+            显示问候("slot-ok")
+        结束 如果
+    结束 事件
+结束 类
+EOF
+"$ASTER" build-t-apk --carrier activity --export-all --no-strip \
+    --package com.example.slot --label slot --so-name slot \
+    "$WORK/slotprobe.t" -o "$WORK/slot.apk" \
+    > "$WORK/slot.out" 2>&1 \
+    || { cat "$WORK/slot.out"; fail "slot probe build"; }
+grep -q "vtable slot pruning weakened 2 undispatched thunk(s), 1 dispatched slot name(s) kept" \
+    "$WORK/slot.out" \
+    || { grep "vtable slot" "$WORK/slot.out"; fail "vtable slot pruning counts wrong"; }
+python3 "$WORK/elfprobe.py" "$WORK/slot.apk" __aster_cn_class_thunk_ \
+    > "$WORK/slot.probe"
+grep -q "^count __aster_cn_class_thunk_ 2$" "$WORK/slot.probe" \
+    || { cat "$WORK/slot.probe"; fail "dispatched thunks not kept exactly"; }
+"$ASTER" verify-t-apk "$WORK/slot.apk" >/dev/null 2>&1 \
+    || fail "slot probe verify"
+pass "R2 vtable slots: dispatched kept, undispatched weakened, verify PASS"
+
+
+# --- 11. joint peer method-level + icon closure ---------------
+grep -q "joint peer method-level" "$WORK/greeting-report.out" \
+    || fail "joint peer method-level pass not in build log"
+grep -q "joint-gc forwarding glue kept" "$WORK/greeting-report.out" \
+    || fail "joint forwarding glue line missing"
+grep -q "built-in launcher icon pruned" "$WORK/greeting-report.out" \
+    || fail "unreferenced built-in icon not pruned"
+python3 - "$WORK/greeting-report.apk" <<'PYEOF'
+import sys, zipfile
+names = zipfile.ZipFile(sys.argv[1]).namelist()
+assert not any("ic_launcher" in n for n in names), names
+print("icon entry absent ok")
+PYEOF
+pass "joint pass + icon closure: no ic_launcher entry, verify PASS above"
+if [ "$OLD_NO_JOINT" -eq 1 ]; then
+    "$ASTER_OLD" build-t-apk --carrier activity \
+        --package com.example.greeting --label 问候 \
+        --so-name greeting examples/t-greeting/main.t \
+        -o "$WORK/greeting-old-icon.apk" \
+        > "$WORK/greeting-old-icon.out" 2>&1 \
+        || { cat "$WORK/greeting-old-icon.out"; \
+             fail "old greeting icon build"; }
+    if grep -q "joint peer method-level" "$WORK/greeting-old-icon.out"; then
+        fail "old binary runs joint pass (old-fail shape gone)"
+    fi
+    python3 - "$WORK/greeting-old-icon.apk" <<'PYEOF'
+import sys, zipfile
+names = zipfile.ZipFile(sys.argv[1]).namelist()
+assert any("ic_launcher" in n for n in names), names
+print("old icon entry present ok")
+PYEOF
+    pass "old binary: no joint pass, icon shipped unreferenced"
+fi
+
+# --- 12. slim round: compact ELF layout (R8) ------------------------
+# Release shape (export restriction + strip): .text right after
+# the program headers, .rodata in the executable PT_LOAD, no
+# SysV .hash (DT_GNU_HASH alone; bionic >= API 23, minSdk 26),
+# no GNU version sections (exports unversioned), writable
+# PT_LOAD/RELRO file size stops at .dynamic. The inspection
+# shape (--export-all) keeps the historical layout byte for
+# byte. Old-fail: a pre-slim binary ships .hash + version
+# sections with .text page-aligned at 4096.
+python3 - "$WORK/probe-activity.apk" "$WORK/probe-activity-exportall.apk" <<'PYEOF'
+import struct, sys, zipfile
+def load(path):
+    z = zipfile.ZipFile(path)
+    name = [n for n in z.namelist() if n.endswith(".so")][0]
+    return z.read(name)
+def sections(b):
+    shoff, = struct.unpack_from("<Q", b, 0x28)
+    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", b, 0x3a)
+    raw = [struct.unpack_from("<IIQQQQIIQQ", b, shoff + i * shentsize)
+           for i in range(shnum)]
+    strtab = raw[shstrndx]
+    out = {}
+    for sh in raw:
+        end = b.index(b"\0", strtab[4] + sh[0])
+        out[b[strtab[4] + sh[0]:end].decode()] = sh
+    return out
+def phdrs(b):
+    phoff, = struct.unpack_from("<Q", b, 0x20)
+    phentsize, phnum = struct.unpack_from("<HH", b, 0x36)
+    return [struct.unpack_from("<IIQQQQQQ", b, phoff + i * phentsize)
+            for i in range(phnum)]
+def dyntags(b, secs):
+    dyn = secs[".dynamic"]
+    tags = []
+    for off in range(dyn[4], dyn[4] + dyn[5], 16):
+        tag, val = struct.unpack_from("<qQ", b, off)
+        tags.append(tag)
+        if tag == 0:
+            break
+    return tags
+b = load(sys.argv[1])
+shoff, = struct.unpack_from("<Q", b, 0x28)
+shentsize, shnum = struct.unpack_from("<HH", b, 0x3a)
+# Section headers stay (minimal table): bionic dlopen rejects
+# e_shentsize=0 ("unsupported e_shentsize: 0x0 (expected
+# 0x40)", device 2026-12-14) despite ELF spec allowing it.
+assert shentsize == 0x40 and shoff != 0 and shnum != 0, \
+    (shoff, shentsize, shnum)
+assert shoff % 8 == 0 and shoff + shnum * shentsize <= len(b)
+dyn_ph = [p for p in phdrs(b) if p[0] == 2][0]
+tags = []
+for off in range(dyn_ph[2], dyn_ph[2] + dyn_ph[5], 16):
+    tag, val = struct.unpack_from("<qQ", b, off)
+    tags.append(tag)
+    if tag == 0:
+        break
+assert 0x6ffffef5 in tags and 4 not in tags, tags          # GNU_HASH, no HASH
+assert 0x6ffffff0 not in tags and 0x6ffffffc not in tags, tags
+loads = [p for p in phdrs(b) if p[0] == 1]
+assert len(loads) == 2, loads                              # RX + RW, no R-only
+assert loads[0][2] == 0 and loads[0][5] < len(b), loads[0]
+relro = [p for p in phdrs(b) if p[0] == 0x6474e552][0]
+assert relro[5] < relro[6], relro                          # filesz < memsz
+b2 = load(sys.argv[2]); secs2 = sections(b2)
+assert ".hash" in secs2 and ".gnu.version" in secs2, sorted(secs2)
+assert secs2[".text"][4] == 4096, secs2[".text"][4]
+print("compact ELF ok")
+PYEOF
+pass "compact ELF: minimal section headers (e_shentsize=0x40), GNU-hash only, 2 PT_LOAD; export-all keeps historical layout"
+# Mutant: zero e_shentsize in the shipped .so (the exact
+# sectionless shape bionic rejected on device) must fail
+# verify by name; the pre-fix verifier passed it. The splice
+# needs a STORED .so, so the mutant source is --no-compress.
+"$ASTER" build-t-apk --carrier activity --no-compress \
+    --package com.example.gc_probe --label probe --so-name probe \
+    "$WORK/probe.t" -o "$WORK/probe-shentsize-src.apk" \
+    > "$WORK/probe-shentsize-src.out" 2>&1 \
+    || { cat "$WORK/probe-shentsize-src.out"; fail "shentsize mutant source build"; }
+python3 - "$WORK/probe-shentsize-src.apk" "$WORK/probe-shentsize0.apk" <<'PYEOF'
+import struct, sys, zipfile, zlib
+src, out = sys.argv[1], sys.argv[2]
+apk = bytearray(open(src, "rb").read())
+z = zipfile.ZipFile(src)
+info = [i for i in z.infolist() if i.filename.endswith(".so")][0]
+assert info.compress_type == zipfile.ZIP_STORED
+nlen, elen = struct.unpack_from("<HH", apk, info.header_offset + 26)
+data_off = info.header_offset + 30 + nlen + elen
+assert bytes(apk[data_off:data_off + 4]) == b"\x7fELF"
+struct.pack_into("<Q", apk, data_off + 0x28, 0)   # e_shoff = 0
+struct.pack_into("<H", apk, data_off + 0x3a, 0)   # e_shentsize = 0
+struct.pack_into("<H", apk, data_off + 0x3c, 0)   # e_shnum = 0
+struct.pack_into("<H", apk, data_off + 0x3e, 0)   # e_shstrndx = 0
+crc = zlib.crc32(bytes(apk[data_off:data_off + info.file_size]))
+struct.pack_into("<I", apk, info.header_offset + 14, crc)
+pos = 0
+while True:
+    pos = apk.find(b"PK\x01\x02", pos)
+    assert pos >= 0
+    cnlen, celen, cclen = struct.unpack_from("<HHH", apk, pos + 28)
+    cname = bytes(apk[pos + 46:pos + 46 + cnlen]).decode()
+    if cname == info.filename:
+        struct.pack_into("<I", apk, pos + 16, crc)
+        break
+    pos += 46 + cnlen + celen + cclen
+open(out, "wb").write(apk)
+print("mutated e_shentsize -> 0")
+PYEOF
+if "$ASTER" verify-t-apk "$WORK/probe-shentsize0.apk" \
+        > "$WORK/probe-shentsize0.verify" 2>&1; then
+    fail "e_shentsize=0 mutant passed verify"
+fi
+grep -q "FAIL elf\[.*\] section headers: .*unsupported e_shentsize" \
+    "$WORK/probe-shentsize0.verify" \
+    || { grep -E "FAIL" "$WORK/probe-shentsize0.verify"; \
+         fail "e_shentsize mutant not named by section headers check"; }
+pass "mutant: e_shentsize=0 fails verify by name (bionic dlopen shape)"
+if [ "$OLD_NO_SHENTSIZE" -eq 1 ]; then
+    "$ASTER_OLD" verify-t-apk "$WORK/probe-shentsize0.apk" \
+        >/dev/null 2>&1 \
+        || fail "old verifier caught e_shentsize mutant (old-fail shape gone)"
+    pass "old binary: verifier passes e_shentsize=0 mutant"
+fi
+if [ "$OLD_NO_SLIM" -eq 1 ]; then
+    "$ASTER_OLD" build-t-apk --carrier activity \
+        --package com.example.gc_probe --label probe --so-name probe \
+        "$WORK/probe.t" -o "$WORK/probe-old-compact.apk" \
+        > "$WORK/probe-old-compact.out" 2>&1 \
+        || { cat "$WORK/probe-old-compact.out"; fail "old probe compact build"; }
+    python3 - "$WORK/probe-old-compact.apk" <<'PYEOF'
+import struct, sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+b = z.read([n for n in z.namelist() if n.endswith(".so")][0])
+shoff, = struct.unpack_from("<Q", b, 0x28)
+shentsize, shnum, shstrndx = struct.unpack_from("<HHH", b, 0x3a)
+raw = [struct.unpack_from("<IIQQQQIIQQ", b, shoff + i * shentsize)
+       for i in range(shnum)]
+strtab = raw[shstrndx]
+names = {}
+for sh in raw:
+    end = b.index(b"\0", strtab[4] + sh[0])
+    names[b[strtab[4] + sh[0]:end].decode()] = sh
+assert ".hash" in names and ".gnu.version" in names, sorted(names)
+assert names[".text"][4] == 4096, names[".text"][4]
+print("old ELF layout ok")
+PYEOF
+    pass "old binary: .hash + version sections shipped, .text page-aligned"
+fi
+
+# --- 13. slim round: release log strip (R10) ------------------------
+# Default packages ship no diagnostic log code/strings and no
+# test-log.txt mirror; --debug-log restores them. Old-fail: a
+# pre-slim binary has no --debug-log and ships the log strings.
+"$ASTER" build-t-apk --carrier activity --debug-log \
+    --package com.example.gc_probe --label probe --so-name probe \
+    "$WORK/probe.t" -o "$WORK/probe-debuglog.apk" \
+    > "$WORK/probe-debuglog.out" 2>&1 \
+    || { cat "$WORK/probe-debuglog.out"; fail "probe debug-log build"; }
+python3 - "$WORK/probe-activity.apk" "$WORK/probe-debuglog.apk" <<'PYEOF'
+import sys, zipfile
+def so(path):
+    z = zipfile.ZipFile(path)
+    return z.read([n for n in z.namelist() if n.endswith(".so")][0])
+release, debug = so(sys.argv[1]), so(sys.argv[2])
+for marker in (b"p4 nativeOnStart", b"TieDirect warn: ",
+               b"test-log.txt"):
+    assert marker not in release, marker
+    assert marker in debug, marker
+assert len(release) < len(debug), (len(release), len(debug))
+print("log strip ok", len(release), len(debug))
+PYEOF
+pass "release log strip: log strings + file mirror gone by default, --debug-log restores"
+if [ "$OLD_NO_SLIM" -eq 1 ]; then
+    python3 - "$WORK/probe-old-compact.apk" <<'PYEOF'
+import sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+b = z.read([n for n in z.namelist() if n.endswith(".so")][0])
+assert b"p4 nativeOnStart" in b
+print("old log strings ok")
+PYEOF
+    pass "old binary: no --debug-log, log strings shipped"
+fi
+
+# --- 14. slim round 4: weak-slot surfaces ---------------------------
+# Register groups (WebView/TTS/...), JS registration, HAL ops and
+# bridge/task completion sit behind weak table slots; a probe
+# package with none of those surfaces ships none of their
+# registration strings, and peer fill tables are packed
+# "name|sig" blobs. Old-fail: a pre-slim4 binary ships the
+# strings and no blob. Retention differential (creation surface
+# keeps completion impls) is covered by the p7 await fixtures
+# plus the build-time kept-creation => kept-impl assertion.
+python3 - "$WORK/probe-activity.apk" <<'PYEOF'
+import sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+b = z.read([n for n in z.namelist() if n.endswith(".so")][0])
+for marker in (b"nativeOnPageFinished", b"nativeOnTtsInit",
+               b"ALooper_addFd"):
+    assert marker not in b, marker
+print("slim4 slots ok")
+PYEOF
+pass "slim4: register-group/HAL/task strings pruned (peer fill blob: template verify dex-gc-roots)"
+if [ "$OLD_NO_SLIM4" -eq 1 ]; then
+    "$ASTER_OLD" build-t-apk --carrier activity \
+        --package com.example.gc_probe --label probe --so-name probe \
+        "$WORK/probe.t" -o "$WORK/probe-old-slim4.apk" \
+        > "$WORK/probe-old-slim4.out" 2>&1 \
+        || { cat "$WORK/probe-old-slim4.out"; fail "old probe slim4 build"; }
+    python3 - "$WORK/probe-old-slim4.apk" <<'PYEOF'
+import sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+b = z.read([n for n in z.namelist() if n.endswith(".so")][0])
+for marker in (b"nativeOnPageFinished", b"nativeOnTtsInit",
+               b"ALooper_addFd"):
+    assert marker in b, marker
+print("old slim4 strings ok")
+PYEOF
+    pass "old binary: register-group/HAL/task strings shipped"
+fi
+
+# --- 15. slim R5: conservative carrier surface ----------------------
+# Touch / activity-result / task-event handlers and destroy-time
+# cleanup (receiver unregister, JS release) sit behind weak
+# slots re-armed by their creation surfaces; the probe package
+# has none of those surfaces, so the impls prune while the DEX
+# overrides, native declarations, all eleven Java_ exports and
+# the permission/uiResume/key entries stay. The UI handler is
+# created lazily on first use, so its construction prunes with
+# the task UI-wake path. Peer binary names are the short
+# P<base36 depth><6 hex> form. Rodata string dedup also covers
+# register-blob strings and suffix aliasing. Old-fail: a
+# pre-R5 binary ships the handler strings and the long peer
+# name. Retention differential (creation surface keeps impls)
+# is covered by the p7 await/TTS fixtures plus the build-time
+# kept-creation => kept-impl assertion.
+for h in td_on_touch_event_impl td_on_activity_result_impl \
+         td_on_task_event_impl td_unregister_receiver_impl \
+         td_js_interface_release_all_impl; do
+    grep -q "$h" "$WORK/probe-activity.out" \
+        || fail "R5 weak-pruned list missing $h"
+done
+for m in nativeOnPermissionResult nativeOnUiResume \
+         nativeOnKeyEvent nativeOnTouchEvent \
+         nativeOnActivityResult nativeOnTaskEvent; do
+    grep -q "TieDirectActivity_$m" "$WORK/probe-activity.probe" \
+        || fail "R5 carrier entry $m missing from dynsym"
+done
+python3 - "$WORK/probe-activity.apk" "$WORK/probe-debuglog.apk" <<'PYEOF'
+import sys, zipfile
+def so(path):
+    z = zipfile.ZipFile(path)
+    return z.read([n for n in z.namelist() if n.endswith(".so")][0])
+release, debug = so(sys.argv[1]), so(sys.argv[2])
+for marker in (b"activity result: unknown request code",
+               b"broadcast receiver unregistered"):
+    assert marker not in release, marker
+    assert marker not in debug, marker
+# Lazy UI handler: construction pruned even in the debug shape.
+assert b"ui handler created" not in debug
+print("R5 carrier slots ok")
+PYEOF
+grep -Eq "peer/P[0-9a-z][0-9a-f]{6}([^0-9a-f]|$)" \
+    "$WORK/peer-pruned.out" \
+    || { grep -i "peer" "$WORK/peer-pruned.out" | head; \
+         fail "peer short binary name missing"; }
+if grep -Eq "peer/P[0-9]{3}[0-9a-f]{10}" "$WORK/peer-pruned.out"; then
+    fail "peer long binary name still emitted"
+fi
+cat > "$WORK/rodata-dedup.ast" <<'EOF'
+fn use_strings() : i32 {
+    let a: ptr = "R5DEDUP-longer-string-marker";
+    let b: ptr = "string-marker";
+    let c: ptr = "R5DEDUP-longer-string-marker";
+    return load_u8(a) + load_u8(b) + load_u8(c);
+}
+fn ANativeActivity_onCreate(a: ptr, b: ptr, c: i64) : void {
+    let r: i32 = use_strings();
+    if (r == 0) { return; }
+}
+EOF
+"$ASTER" build-obj --pic "$WORK/rodata-dedup.ast" \
+    -o "$WORK/rodata-dedup.o" >/dev/null
+"$ASTER" link-so --gc-sections \
+    --export-only ANativeActivity_onCreate \
+    "$WORK/rodata-dedup.o" -o "$WORK/rodata-dedup.so" \
+    > "$WORK/rodata-dedup.out" 2>&1 \
+    || { cat "$WORK/rodata-dedup.out"; fail "rodata dedup link-so"; }
+python3 - "$WORK/rodata-dedup.so" <<'PYEOF'
+import sys
+b = open(sys.argv[1], "rb").read()
+# Exact duplicate deduped and the suffix literal aliased into
+# the longer string: the marker bytes occur exactly once.
+assert b.count(b"string-marker") == 1, b.count(b"string-marker")
+print("rodata suffix dedup ok")
+PYEOF
+pass "R5: carrier impls weak-pruned, entries kept, peer short name, rodata suffix dedup"
+if [ "$OLD_NO_SLIM5" -eq 1 ]; then
+    "$ASTER_OLD" build-t-apk --carrier activity \
+        --package com.example.gc_probe --label probe --so-name probe \
+        "$WORK/probe.t" -o "$WORK/probe-old-slim5.apk" \
+        > "$WORK/probe-old-slim5.out" 2>&1 \
+        || { cat "$WORK/probe-old-slim5.out"; fail "old probe slim5 build"; }
+    if grep -q "td_on_touch_event_impl" "$WORK/probe-old-slim5.out"; then
+        fail "old binary weak-pruned R5 impls (old-fail shape gone)"
+    fi
+    python3 - "$WORK/probe-old-slim5.apk" <<'PYEOF'
+import sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+b = z.read([n for n in z.namelist() if n.endswith(".so")][0])
+for marker in (b"activity result: unknown request code",
+               b"broadcast receiver unregistered"):
+    assert marker in b, marker
+print("old R5 strings ok")
+PYEOF
+    "$ASTER_OLD" build-obj --pic "$WORK/rodata-dedup.ast" \
+        -o "$WORK/rodata-dedup-old.o" >/dev/null
+    "$ASTER_OLD" link-so --gc-sections \
+        --export-only ANativeActivity_onCreate \
+        "$WORK/rodata-dedup-old.o" -o "$WORK/rodata-dedup-old.so" \
+        > "$WORK/rodata-dedup-old.out" 2>&1 \
+        || { cat "$WORK/rodata-dedup-old.out"; fail "old rodata dedup link-so"; }
+    python3 - "$WORK/rodata-dedup-old.so" <<'PYEOF'
+import sys
+b = open(sys.argv[1], "rb").read()
+assert b.count(b"string-marker") == 2, b.count(b"string-marker")
+print("old rodata suffix separate ok")
+PYEOF
+    pass "old binary: R5 handler strings shipped, rodata suffix separate"
+fi
+
+# --- 16. default compression: deflate + extractNativeLibs ---------
+# Entries deflate by default (self-written RFC 1951 encoder);
+# resources.arsc stays STORED (platform mmaps it); the manifest
+# declares extractNativeLibs=true so the installer extracts the
+# deflated .so. --no-compress restores all-STORED with no
+# extractNativeLibs attribute. Independent check: python zipfile
+# (zlib inflate + CRC) reads the package, and verify-t-apk's
+# compression-consistency checks pass on the real package and
+# FAIL by name on mutants (deflated .so without
+# extractNativeLibs, deflated resources.arsc). Old-fail: a
+# pre-compression binary has no --no-compress and ships every
+# entry STORED.
+"$ASTER" build-t-apk --carrier activity --no-compress \
+    --package com.example.gc_probe --label probe --so-name probe \
+    "$WORK/probe.t" -o "$WORK/probe-nocompress.apk" \
+    > "$WORK/probe-nocompress.out" 2>&1 \
+    || { cat "$WORK/probe-nocompress.out"; fail "probe no-compress build"; }
+python3 - "$WORK/probe-activity.apk" "$WORK/probe-nocompress.apk" <<'PYEOF'
+import sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+assert z.testzip() is None, "python zlib inflate/CRC failed"
+methods = {i.filename: i.compress_type for i in z.infolist()}
+assert methods["resources.arsc"] == 0, methods
+for name, m in methods.items():
+    # An entry deflate would not shrink (the PNG icon) stays
+    # STORED by design; everything else deflates.
+    if name != "resources.arsc" and not name.endswith(".png"):
+        assert m == 8, (name, m)
+so = [i for i in z.infolist() if i.filename.endswith(".so")][0]
+assert so.compress_size < so.file_size, (so.compress_size, so.file_size)
+def has_extract(manifest):
+    return (b"extractNativeLibs" in manifest or
+            "extractNativeLibs".encode("utf-16-le") in manifest)
+assert has_extract(z.read("AndroidManifest.xml"))
+zn = zipfile.ZipFile(sys.argv[2])
+assert zn.testzip() is None
+assert all(i.compress_type == 0 for i in zn.infolist()), \
+    [(i.filename, i.compress_type) for i in zn.infolist()]
+assert not has_extract(zn.read("AndroidManifest.xml"))
+print("compression ok", so.compress_size, so.file_size)
+PYEOF
+"$ASTER" verify-t-apk "$WORK/probe-activity.apk" \
+    > "$WORK/probe-compress-verify.out" 2>&1 \
+    || { cat "$WORK/probe-compress-verify.out"; \
+         fail "verify compressed probe"; }
+grep -q "PASS zip resources.arsc stored" \
+    "$WORK/probe-compress-verify.out" \
+    || fail "verifier arsc-stored check missing"
+grep -q "PASS zip deflated .so vs extractNativeLibs" \
+    "$WORK/probe-compress-verify.out" \
+    || fail "verifier extractNativeLibs check missing"
+python3 - "$WORK/probe-activity.apk" "$WORK/probe-nocompress.apk" \
+    "$WORK/probe-mutant-extract.apk" "$WORK/probe-mutant-arsc.apk" <<'PYEOF'
+import sys, zipfile
+src = zipfile.ZipFile(sys.argv[1])
+plain = zipfile.ZipFile(sys.argv[2])
+# Mutant 1: deflated .so, manifest without extractNativeLibs.
+with zipfile.ZipFile(sys.argv[3], "w") as out:
+    for i in src.infolist():
+        data = src.read(i.filename)
+        if i.filename == "AndroidManifest.xml":
+            data = plain.read(i.filename)
+        out.writestr(i.filename, data,
+                     compress_type=zipfile.ZIP_STORED
+                     if i.filename == "resources.arsc"
+                     else zipfile.ZIP_DEFLATED)
+# Mutant 2: deflated resources.arsc.
+with zipfile.ZipFile(sys.argv[4], "w") as out:
+    for i in src.infolist():
+        out.writestr(i.filename, src.read(i.filename),
+                     compress_type=zipfile.ZIP_DEFLATED)
+print("compression mutants written")
+PYEOF
+if "$ASTER" verify-t-apk "$WORK/probe-mutant-extract.apk" \
+        > "$WORK/probe-mutant-extract.out" 2>&1; then
+    fail "verifier accepted deflated .so without extractNativeLibs"
+fi
+grep -q "FAIL zip deflated .so vs extractNativeLibs" \
+    "$WORK/probe-mutant-extract.out" \
+    || { cat "$WORK/probe-mutant-extract.out"; \
+         fail "extractNativeLibs mutant not named"; }
+if "$ASTER" verify-t-apk "$WORK/probe-mutant-arsc.apk" \
+        > "$WORK/probe-mutant-arsc.out" 2>&1; then
+    fail "verifier accepted deflated resources.arsc"
+fi
+grep -q "FAIL zip resources.arsc stored" \
+    "$WORK/probe-mutant-arsc.out" \
+    || { cat "$WORK/probe-mutant-arsc.out"; \
+         fail "arsc mutant not named"; }
+pass "default compression: deflate entries, arsc stored, extractNativeLibs, --no-compress stored, mutants named"
+if [ "$OLD_NO_COMPRESS" -eq 1 ]; then
+    python3 - "$WORK/probe-old-slim5.apk" <<'PYEOF'
+import sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+assert all(i.compress_type == 0 for i in z.infolist()), \
+    [(i.filename, i.compress_type) for i in z.infolist()]
+manifest = z.read("AndroidManifest.xml")
+assert b"extractNativeLibs" not in manifest
+assert "extractNativeLibs".encode("utf-16-le") not in manifest
+print("old all-stored ok")
+PYEOF
+    pass "old binary: no --no-compress, all entries STORED, no extractNativeLibs"
+fi
+
+# --- 17. context-seed exception clear (bench abort 2026-12-14) ------
+# A window subclass with a code leaf: its peer has no "context"
+# field, so the creation-time GetFieldID probe throws
+# NoSuchFieldError. The buggy bootstrap tested the null fid
+# before p4_check with short-circuit ||, leaving the exception
+# pending; ART aborted at the next JNI call. New shape checks
+# (and clears) first; the verifier audits the probe site in
+# the .so bytes.
+cat > "$WORK/seedprobe.t" <<'EOF'
+包名 示例.种子探针
+类 主窗口
+    方法 数到文本(值 : 长整数) : 文本
+        code return String.valueOf(#值);
+    结束 方法
+    事件 主窗口:创建完毕()
+        显示问候(数到文本(42))
+    结束 事件
+结束 类
+EOF
+"$ASTER" build-t-apk --carrier activity \
+    --package com.example.seedprobe --label seedprobe \
+    --so-name seedprobe \
+    "$WORK/seedprobe.t" -o "$WORK/seedprobe.apk" \
+    > "$WORK/seedprobe.out" 2>&1 \
+    || { cat "$WORK/seedprobe.out"; fail "seedprobe build"; }
+"$ASTER" verify-t-apk "$WORK/seedprobe.apk" \
+    > "$WORK/seedprobe.verify" 2>&1 \
+    || { cat "$WORK/seedprobe.verify"; fail "seedprobe verify"; }
+grep -q "PASS .* context-seed exception clear" \
+    "$WORK/seedprobe.verify" \
+    || { cat "$WORK/seedprobe.verify"; \
+         fail "seedprobe verify lacks context-seed check"; }
+pass "context-seed: exception cleared before branch, verify PASS"
+if [ "$OLD_NO_SEEDCLEAR" -eq 1 ]; then
+    "$ASTER_OLD" build-t-apk --carrier activity \
+        --package com.example.seedprobe --label seedprobe \
+        --so-name seedprobe \
+        "$WORK/seedprobe.t" -o "$WORK/seedprobe-old.apk" \
+        > "$WORK/seedprobe-old.out" 2>&1 \
+        || { cat "$WORK/seedprobe-old.out"; \
+             fail "old seedprobe build"; }
+    if "$ASTER" verify-t-apk "$WORK/seedprobe-old.apk" \
+            > "$WORK/seedprobe-old.verify" 2>&1; then
+        fail "new verifier accepted old seedprobe (pending-exception shape)"
+    fi
+    grep -q "FAIL .* context-seed exception clear" \
+        "$WORK/seedprobe-old.verify" \
+        || { cat "$WORK/seedprobe-old.verify"; \
+             fail "old seedprobe not named by context-seed check"; }
+    "$ASTER_OLD" verify-t-apk "$WORK/seedprobe-old.apk" \
+        >/dev/null 2>&1 \
+        || fail "old verifier rejected old seedprobe (old-fail shape gone)"
+    pass "old binary: context-seed pending-exception shape, new verifier FAILs by name, old verifier PASSes"
+fi
+
+# --- 18. exception-slot global-ref release (bench overflow) -------
+# p7_note_exc stored each throwable in the pending-exception
+# slot as a NewGlobalRef and overwrote the slot on the next
+# throw without DeleteGlobalRef: one leaked global ref per
+# throw. Bench looped a throwing leaf 100k times and ART
+# aborted at 50,792 leaked NPE refs (table max 51200). New
+# shape releases the previous slot ref before overwriting;
+# the verifier audits the capture site in the .so bytes
+# ("unknown" xref anchor, DeleteGlobalRef offset load nearby).
+grep -q "PASS .* exception slot global-ref release" \
+    "$WORK/seedprobe.verify" \
+    || { cat "$WORK/seedprobe.verify"; \
+         fail "seedprobe verify lacks exception-slot release check"; }
+pass "exception-slot: previous global ref released, verify PASS"
+if [ "$OLD_NO_EXCRELEASE" -eq 1 ]; then
+    "$ASTER_OLD" build-t-apk --carrier activity \
+        --package com.example.seedprobe --label seedprobe \
+        --so-name seedprobe \
+        "$WORK/seedprobe.t" -o "$WORK/seedprobe-exc-old.apk" \
+        > "$WORK/seedprobe-exc-old.out" 2>&1 \
+        || { cat "$WORK/seedprobe-exc-old.out"; \
+             fail "old seedprobe build (exc release)"; }
+    if "$ASTER" verify-t-apk "$WORK/seedprobe-exc-old.apk" \
+            > "$WORK/seedprobe-exc-old.verify" 2>&1; then
+        fail "new verifier accepted old seedprobe (global-ref leak shape)"
+    fi
+    grep -q "FAIL .* exception slot global-ref release" \
+        "$WORK/seedprobe-exc-old.verify" \
+        || { cat "$WORK/seedprobe-exc-old.verify"; \
+             fail "old seedprobe not named by exception-slot check"; }
+    "$ASTER_OLD" verify-t-apk "$WORK/seedprobe-exc-old.apk" \
+        >/dev/null 2>&1 \
+        || fail "old verifier rejected old seedprobe (exc old-fail shape gone)"
+    pass "old binary: exception-slot global-ref leak shape, new verifier FAILs by name, old verifier PASSes"
+fi
+
+# --- 19. 文本.长度 native length (bench checksums 2026-12-15) ----
+# 长度 is a property reader on 字符串 (CharSequence proxy), so
+# findProp bound 文本.长度 to a placeholder external returning
+# 0: bench string/collection checksums read 0 instead of
+# 20000/100000 and the collection loop paid 100k placeholder
+# calls. Native 文本 length now lowers through
+# __aster_cn_t_str_length; the build log must carry no proxy
+# placeholder note for the length property.
+cat > "$WORK/lengthprobe.t" <<'EOF'
+类 启动窗口 : 窗口
+	事件 启动窗口:创建完毕()
+		申请所有权限()
+		变量 串 : 文本 = [[hello]]
+		如果(串.长度 == 5)
+			弹出提示([[长度正确]])
+		结束 如果
+	结束 事件
+结束 类
+EOF
+STDLIB79=$(find "$REPO/stdlib-t" -name '*.t' | sort)
+"$ASTER" build-t-apk --carrier activity --placeholder-externals \
+    --runtime-dir "$REPO/src/runtime" \
+    --package com.example.lengthprobe --label lengthprobe \
+    --so-name lengthprobe $STDLIB79 \
+    "$WORK/lengthprobe.t" -o "$WORK/lengthprobe.apk" \
+    > "$WORK/lengthprobe.out" 2>&1 \
+    || { cat "$WORK/lengthprobe.out"; fail "lengthprobe build"; }
+if grep -q "proxy scalar receiver '文本' cast to ptr for '字符串' property placeholder" \
+        "$WORK/lengthprobe.out"; then
+    cat "$WORK/lengthprobe.out"
+    fail "lengthprobe still placeholder-lowers 文本.长度"
+fi
+"$ASTER" verify-t-apk "$WORK/lengthprobe.apk" >/dev/null 2>&1 \
+    || fail "lengthprobe verify"
+pass "文本.长度: native str_length, no placeholder note, verify PASS"
+if [ -n "${ASTER_OLD:-}" ]; then
+    "$ASTER_OLD" build-t-apk --carrier activity \
+        --placeholder-externals --runtime-dir "$REPO/src/runtime" \
+        --package com.example.lengthprobe --label lengthprobe \
+        --so-name lengthprobe $STDLIB79 \
+        "$WORK/lengthprobe.t" -o "$WORK/lengthprobe-old.apk" \
+        > "$WORK/lengthprobe-old.out" 2>&1 \
+        || { cat "$WORK/lengthprobe-old.out"; \
+             fail "old lengthprobe build"; }
+    if grep -q "proxy scalar receiver '文本' cast to ptr for '字符串' property placeholder" \
+            "$WORK/lengthprobe-old.out"; then
+        pass "old binary: 文本.长度 placeholder note present (old-fail shape)"
+    fi
+fi
+
+
+# --- 20. 集合 generic proxy leaf + auto-create (bench 2026-12-15) --
+# Bench item 4 (变量 表 : 集合<文本>, 100k 添加成员/取成员) read
+# 0 ms / checksum 0 on device. Two root causes: (1) leaf glue
+# matched only the template-owner symbol, so every generic proxy
+# leaf （集合/哈希表/双端队列/栈/并发集合/遍历器...) found "no
+# native method body to rewrite" and the placeholder trap stayed;
+# (2) declaration auto-create excluded @指代类, so 表 was null.
+# Erased 模板类型1 arguments also cross as transient local-ref
+# conversions (global-ref forms would overflow the global table
+# at 100k elements). The probe exercises 集合<文本> add/get and
+# 哈希表<文本,文本> put/get; the build log must show the generic
+# instantiation rewrites and both proxy auto-create constructors,
+# with no leaf-glue failure note for the exercised members.
+cat > "$WORK/collectionprobe.t" <<'EOF'
+类 启动窗口 : 窗口
+	事件 启动窗口:创建完毕()
+		申请所有权限()
+		变量 表 : 集合<文本>
+		表.添加成员([[x]])
+		表.添加成员([[yy]])
+		变量 哈希 : 哈希表<文本, 文本>
+		哈希.添加项目([[k]], [[vvv]])
+		如果(表.取成员(0).长度 + 表.取成员(1).长度 + 哈希.取项目([[k]]).长度 == 6)
+			弹出提示([[集合正确]])
+		结束 如果
+	结束 事件
+结束 类
+EOF
+"$ASTER" build-t-apk --carrier activity --placeholder-externals \
+    --runtime-dir "$REPO/src/runtime" \
+    --package com.example.collectionprobe --label collectionprobe \
+    --so-name collectionprobe $STDLIB79 \
+    "$WORK/collectionprobe.t" -o "$WORK/collectionprobe.apk" \
+    > "$WORK/collectionprobe.out" 2>&1 \
+    || { cat "$WORK/collectionprobe.out"; fail "collectionprobe build"; }
+for member in 集合.添加成员 集合.取成员 哈希表.添加项目 哈希表.取项目; do
+    if grep -q "leaf glue for $member found no native method body" \
+            "$WORK/collectionprobe.out"; then
+        cat "$WORK/collectionprobe.out"
+        fail "collectionprobe leaf glue still unrewritten: $member"
+    fi
+    grep -q "leaf glue for $member rewrote .* generic instantiation" \
+        "$WORK/collectionprobe.out" \
+        || { cat "$WORK/collectionprobe.out"; \
+             fail "collectionprobe no generic rewrite log: $member"; }
+done
+grep -q "proxy auto-create 集合 -> java/util/ArrayList" \
+    "$WORK/collectionprobe.out" \
+    || { cat "$WORK/collectionprobe.out"; \
+         fail "collectionprobe no 集合 auto-create constructor"; }
+grep -q "proxy auto-create 哈希表 -> java/util/HashMap" \
+    "$WORK/collectionprobe.out" \
+    || { cat "$WORK/collectionprobe.out"; \
+         fail "collectionprobe no 哈希表 auto-create constructor"; }
+"$ASTER" verify-t-apk "$WORK/collectionprobe.apk" >/dev/null 2>&1 \
+    || fail "collectionprobe verify"
+pass "集合/哈希表: generic leaf glue rewritten, proxy auto-create, verify PASS"
+if [ -n "${ASTER_OLD:-}" ]; then
+    "$ASTER_OLD" build-t-apk --carrier activity \
+        --placeholder-externals --runtime-dir "$REPO/src/runtime" \
+        --package com.example.collectionprobe \
+        --label collectionprobe \
+        --so-name collectionprobe $STDLIB79 \
+        "$WORK/collectionprobe.t" \
+        -o "$WORK/collectionprobe-old.apk" \
+        > "$WORK/collectionprobe-old.out" 2>&1 \
+        || { cat "$WORK/collectionprobe-old.out"; \
+             fail "old collectionprobe build"; }
+    if grep -q "leaf glue for 集合.添加成员 found no native method body" \
+            "$WORK/collectionprobe-old.out" && \
+       ! grep -q "proxy auto-create 集合" \
+            "$WORK/collectionprobe-old.out"; then
+        pass "old binary: 集合 leaf glue unrewritten + no auto-create (old-fail shape)"
+    fi
+fi
+
+# --- 21. bench perf: word concat/length + JNI caches + \n ----
+# Bench 2026-12-15: string append 20k took 946 ms vs Tiecode
+# 255 ms (byte-wise length scan + byte-wise copy, ~200M byte
+# iterations), collection add/get crossed AttachCurrentThread
+# + GetMethodID + FindClass on every element, and the toast
+# showed a literal \n because the bench source wrote [[\n]]
+# (long text is raw in Tiecode: [[<newline>]] is a newline,
+# [[\n]] is backslash+n -- the compiler must keep both).
+# Length/concat are word-at-a-time now; env is TLS-cached,
+# FindClass and leaf method IDs are cached. The probe runs
+# under qemu: appends across word boundaries, content
+# equality, unaligned literal length, long-text newline
+# length 1 and raw [[\n]] length 2. Old-fail shape: the old
+# binary's probe has no haszero constants (movk #0x101 /
+# #0x8080) in disassembly and no cache slot names.
+cat > "$WORK/concatprobe.t" <<'EOF'
+类 检查
+    @静态
+    方法 计算() : 整数
+        变量 串 : 文本 = [[]]
+        变量 i : 整数 = 0
+        循环(i < 100)
+            串 = 串 + [[x]]
+            i = i + 1
+        结束 循环
+        变量 合计 : 整数 = 串.长度
+        变量 拼 : 文本 = [[0123456789abcdefg]] + [[h]]
+        如果(拼 == [[0123456789abcdefgh]])
+            合计 = 合计 + 拼.长度
+        结束 如果
+        变量 偏 : 文本 = [[x0123456789abcdef]]
+        合计 = 合计 + 偏.长度
+        变量 换行 : 文本 = [[
+]]
+        合计 = 合计 + 换行.长度
+        变量 原样 : 文本 = [[\n]]
+        合计 = 合计 + 原样.长度
+        变量 空串 : 文本 = [[]] + [[]]
+        合计 = 合计 + 空串.长度
+        返回 合计
+    结束 方法
+    @静态
+    方法 断言() : 整数
+        如果 计算() != 138 则
+            变量 空数组 : 整数[]? = 空
+            返回 空数组[0]
+        结束 如果
+        返回 138
+    结束 方法
+    @静态
+    变量 校验 : 整数 = 断言()
+结束 类
+EOF
+"$ASTER" build-t "$WORK/concatprobe.t" \
+    -o "$WORK/concatprobe" > "$WORK/concatprobe.out" 2>&1 \
+    || { cat "$WORK/concatprobe.out"; fail "concatprobe build"; }
+if [ -x /usr/bin/qemu-aarch64 ]; then
+    /usr/bin/qemu-aarch64 "$WORK/concatprobe" \
+        || fail "concatprobe qemu (checksum != 138)"
+    pass "concat/length word paths + long-text newline/raw under qemu"
+else
+    pass "concatprobe build (qemu absent, run skipped)"
+fi
+OBJDUMP=$(command -v llvm-objdump || command -v llvm-objdump-18 \
+    || command -v aarch64-linux-gnu-objdump || true)
+if [ -n "$OBJDUMP" ]; then
+    "$OBJDUMP" -d "$WORK/concatprobe" > "$WORK/concatprobe.dis" 2>/dev/null
+    grep -q "movk.*#0x101" "$WORK/concatprobe.dis" \
+        || fail "concatprobe no haszero 0x0101.. constant"
+    grep -q "movk.*#0x8080" "$WORK/concatprobe.dis" \
+        || fail "concatprobe no haszero 0x8080.. constant"
+    pass "word length scan: haszero constants in disassembly"
+fi
+for marker in g_p7_env_tls g_p4_class_cache_refs g_p7_leaf_m_; do
+    grep -aq "$marker" "$ASTER" \
+        || fail "compiler lacks JNI cache marker $marker"
+done
+pass "JNI caches present (TLS env, FindClass, leaf method ID)"
+if [ -n "${ASTER_OLD:-}" ]; then
+    "$ASTER_OLD" build-t "$WORK/concatprobe.t" \
+        -o "$WORK/concatprobe-old" \
+        > "$WORK/concatprobe-old.out" 2>&1 \
+        || { cat "$WORK/concatprobe-old.out"; \
+             fail "old concatprobe build"; }
+    if [ -n "$OBJDUMP" ]; then
+        "$OBJDUMP" -d "$WORK/concatprobe-old" \
+            > "$WORK/concatprobe-old.dis" 2>/dev/null
+        if ! grep -q "movk.*#0x101" "$WORK/concatprobe-old.dis" \
+           && ! grep -aq "g_p7_env_tls" "$ASTER_OLD"; then
+            pass "old binary: byte-loop concat + no JNI caches (old-fail shape)"
+        fi
+    fi
+fi
+
+echo "ALL PASS: check-gc-sections"

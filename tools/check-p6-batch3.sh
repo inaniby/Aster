@@ -287,10 +287,15 @@ for carrier in activity native; do
     # @xml/accessibility_config resolves to a TYPE_REFERENCE id
     # and res/xml/accessibility_config.xml is in the APK (the
     # string-typed form was rejected by the device installer).
-    grep -q "resource xml/accessibility_config" "$WORK/apk-$carrier.log" \
-        || fail "demo4 $carrier accessibility resource not packaged"
-    unzip -l "$WORK/p6-demo4-$carrier.apk" | grep -q "res/xml/accessibility_config.xml" \
-        || fail "demo4 $carrier res/xml entry missing"
+    # R6 (2026-12-14): demo4 never uses 简易无障碍， so the
+    # declared-class accessibility service + its config
+    # resource prune together (permissions untouched);
+    # check-gc-sections section 10 covers the used-kept leg.
+    grep -q "declared-class component .*SimpleAccessibilityService.* pruned" "$WORK/apk-$carrier.log" \
+        || fail "demo4 $carrier unused accessibility service not pruned"
+    if unzip -l "$WORK/p6-demo4-$carrier.apk" | grep -q "res/xml/accessibility_config.xml"; then
+        fail "demo4 $carrier pruned res/xml entry still packaged"
+    fi
     "$ASTER" verify-t-apk --hal-target "$hal_target" \
         --hal-manifest "targets/$hal_target.mk" \
         "$WORK/p6-demo4-$carrier.apk" >"$WORK/verify-$carrier.out" \

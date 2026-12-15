@@ -56,7 +56,7 @@ const char* kUsage="Aster bootstrap compiler v" ASTER_VERSION_STRING "\n"
 "           [--cursor LINE:COL] [--stdin] [--socket-dir DIR] <package-dir|manifest.json> [file.ast]\n"
 "       aster pkg install <source> [--project DIR] | upgrade <package> [--project DIR] | list [--project DIR] | remove <package> [--project DIR]\n"
     "       aster link-obj|link-pie [--gc-sections] <input.o> [input2.o ...] -o <output>\n"
-    "       aster link-so   [--soname NAME] [--needed LIB] [--gc-sections] [--gc-keep NAME[,NAME...]] [--strip] [--verbose] <input.o> [input2.o ...] -o <output.so>\n"
+    "       aster link-so   [--soname NAME] [--needed LIB] [--gc-sections] [--gc-keep NAME[,NAME...]] [--gc-weak NAME[,NAME...]] [--export-only NAME[,NAME...]] [--strip] [--verbose] <input.o> [input2.o ...] -o <output.so>\n"
     "       aster keygen [--dir DIR] [--bits 2048] [--force]\n"
     "       aster verify-apk [--expect-sha256 <hex>] <app.apk>\n"
 "  中文别名（选项仍使用英文）：帮助=help、新建=new、添加源码=add、依赖=deps、\n"
@@ -84,6 +84,10 @@ const char* kUsage="Aster bootstrap compiler v" ASTER_VERSION_STRING "\n"
     "                 points such as a headless test harness (headless_init,\n"
     "                 aui_headless_render, aui_debug_rect), which GC would otherwise\n"
     "                 drop from a .so. Unknown names are ignored.\n"
+    "  --gc-weak NAME[,NAME...]  weak GC symbols (repeatable): address-taken\n"
+    "                 references do not root them; if nothing strong reaches\n"
+    "                 one it is pruned and its address sites patch to null.\n"
+    "                 The caller must prove the null is never dereferenced.\n"
     "  --strip      omit the source-level .symtab/.strtab from a shared object\n"
     "                 (link-so; build-apk strips by default, --no-strip keeps it).\n"
     "  --verbose    one line per build step with its time: per-file compile times,\n"
@@ -1604,6 +1608,7 @@ static uint32_t ATTRID(const std::string& n) {
     if (n=="value") return 0x01010024u;
     if (n=="theme") return 0x01010000u;
     if (n=="icon") return 0x01010002u;
+    if (n=="extractNativeLibs") return 0x010104EAu;
     return 0;
 }
 struct Builder {
@@ -1723,7 +1728,8 @@ static std::vector<uint8_t> nativeActivity(const std::string& pkg, int verCode,
                                            const std::string& labelLiteral,
                                            bool debuggable = false,
                                            const std::vector<std::string>& permissions = {},
-                                           const std::vector<std::string>& queryIntents = {}) {
+                                           const std::vector<std::string>& queryIntents = {},
+                                           bool extractNativeLibs = false) {
     char labelId[32]; std::snprintf(labelId, sizeof labelId, "0x%08X", labelResId);
     Builder b; Builder::Node activity; activity.name="activity";
     // v0.23.81-dev (H-1): 0x1F90 = KEYBOARD|ORIENTATION|SCREEN_LAYOUT|UI_MODE|
@@ -1742,6 +1748,12 @@ static std::vector<uint8_t> nativeActivity(const std::string& pkg, int verCode,
     // v0.23.61-dev: a shipped APK must not be debuggable; the flag is opt-in.
     application.attrs={{"label","ref",labelId},{"hasCode","bool","false"},
                        {"debuggable","bool",debuggable ? "true" : "false"}};
+    // Compressed packaging: the .so is deflated in the archive, so
+    // the installer must extract it (extractNativeLibs=true).
+    // Attribute order in the emitted table is by resource ID
+    // (Builder sorts), so appending here is safe.
+    if (extractNativeLibs)
+        application.attrs.push_back({"extractNativeLibs","bool","true"});
     if(!labelLiteral.empty()) application.attrs[0]={"label","str",labelLiteral};
     if (iconResId) {
         char id[32]; std::snprintf(id, sizeof id, "0x%08X", iconResId);
@@ -1830,24 +1842,640 @@ void resolve(const std::vector<std::string>& caps,
 }
 } // namespace ManifestCaps
 
-// ---------------------------------------------------------------- ZIP (store) writer
+// ---------------------------------------------------------------- DEFLATE
+// Self-written RFC 1951 deflate encoder + inflate decoder for ZIP
+// entry compression (default packaging, 2026-12-14). No zlib: the
+// compiler stays self-contained (no external toolchain or library
+// dependency on the user's machine, static or dynamic). The
+// encoder is LZ77 with hash chains and lazy matching, dynamic or
+// fixed Huffman per block whichever is smaller; the decoder is
+// the spec-shaped inflate the packaging self-verifier uses to
+// recompute CRC/digests of compressed entries, and buildApk
+// round-trips every compressed entry through it before signing,
+// so an encoder defect is a named build error, never a silently
+// corrupt package (fail-closed; no fallback to STORED on error --
+// STORED is chosen only when deflate would not shrink the entry,
+// or for resources.arsc, which the platform mmaps).
+namespace Deflate {
+
+struct BitWriter {
+    std::vector<uint8_t> out;
+    uint32_t bitbuf = 0;
+    int bitcnt = 0;
+    void bits(uint32_t value, int count) {
+        bitbuf |= value << bitcnt;
+        bitcnt += count;
+        while (bitcnt >= 8) {
+            out.push_back(uint8_t(bitbuf & 0xff));
+            bitbuf >>= 8;
+            bitcnt -= 8;
+        }
+    }
+    void finish() {
+        if (bitcnt > 0) {
+            out.push_back(uint8_t(bitbuf & 0xff));
+            bitbuf = 0;
+            bitcnt = 0;
+        }
+    }
+};
+
+inline uint32_t reverseBits(uint32_t code, int len) {
+    uint32_t r = 0;
+    for (int i = 0; i < len; i++) {
+        r = (r << 1) | (code & 1u);
+        code >>= 1;
+    }
+    return r;
+}
+
+// Length-limited Huffman code lengths from frequencies (zlib
+// gen_bitlen shape: build the tree, then redistribute the
+// overflow when a depth exceeds the limit, reassigning lengths
+// to symbols in descending frequency order).
+inline void codeLengths(const uint32_t* freq, int n, int maxLen,
+                        uint8_t* lengths) {
+    std::memset(lengths, 0, size_t(n));
+    int used = 0, lastUsed = -1;
+    for (int i = 0; i < n; i++)
+        if (freq[i]) { used++; lastUsed = i; }
+    if (used == 0) return;
+    if (used == 1) { lengths[lastUsed] = 1; return; }
+    // Huffman tree via a simple heap of node indices; leaves are
+    // 0..n-1, internal nodes follow. Frequencies can be large;
+    // weights are 64-bit.
+    struct Node { uint64_t weight; int parent; int depth; };
+    std::vector<Node> nodes;
+    nodes.reserve(size_t(2 * n));
+    for (int i = 0; i < n; i++)
+        nodes.push_back({freq[i] ? freq[i] : 0, -1, 0});
+    auto less = [&](int a, int b) {
+        if (nodes[size_t(a)].weight != nodes[size_t(b)].weight)
+            return nodes[size_t(a)].weight < nodes[size_t(b)].weight;
+        return a < b;
+    };
+    std::vector<int> heap;
+    for (int i = 0; i < n; i++)
+        if (freq[i]) heap.push_back(i);
+    std::make_heap(heap.begin(), heap.end(),
+                   [&](int a, int b) { return less(b, a); });
+    auto popMin = [&]() {
+        std::pop_heap(heap.begin(), heap.end(),
+                      [&](int a, int b) { return less(b, a); });
+        int v = heap.back();
+        heap.pop_back();
+        return v;
+    };
+    while (heap.size() > 1) {
+        int a = popMin(), b = popMin();
+        int id = int(nodes.size());
+        nodes.push_back({nodes[size_t(a)].weight +
+                             nodes[size_t(b)].weight,
+                         -1, 0});
+        nodes[size_t(a)].parent = id;
+        nodes[size_t(b)].parent = id;
+        heap.push_back(id);
+        std::push_heap(heap.begin(), heap.end(),
+                       [&](int x, int y) { return less(y, x); });
+    }
+    int blCount[32] = {};
+    int overflow = 0;
+    for (int i = 0; i < n; i++) {
+        if (!freq[i]) continue;
+        int depth = 0, p = i;
+        while (nodes[size_t(p)].parent >= 0) {
+            depth++;
+            p = nodes[size_t(p)].parent;
+        }
+        if (depth > maxLen) {
+            depth = maxLen;
+            overflow++;
+        }
+        lengths[i] = uint8_t(depth);
+        blCount[depth]++;
+    }
+    if (overflow == 0) return;
+    do {
+        int bits = maxLen - 1;
+        while (blCount[bits] == 0) bits--;
+        blCount[bits]--;
+        blCount[bits + 1] += 2;
+        blCount[maxLen]--;
+        overflow -= 2;
+    } while (overflow > 0);
+    // Reassign: longest lengths to the least frequent symbols.
+    std::vector<int> order;
+    for (int i = 0; i < n; i++)
+        if (freq[i]) order.push_back(i);
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+        if (freq[a] != freq[b]) return freq[a] > freq[b];
+        return a < b;
+    });
+    size_t at = 0;
+    for (int len = 1; len <= maxLen; len++)
+        for (int k = 0; k < blCount[len]; k++)
+            lengths[order[at++]] = uint8_t(len);
+}
+
+// Canonical codes (bit-reversed for the LSB-first writer).
+inline void canonicalCodes(const uint8_t* lengths, int n,
+                           uint32_t* codes) {
+    uint32_t blCount[16] = {}, nextCode[16] = {};
+    for (int i = 0; i < n; i++)
+        if (lengths[i]) blCount[lengths[i]]++;
+    uint32_t code = 0;
+    for (int bits = 1; bits < 16; bits++) {
+        code = (code + blCount[bits - 1]) << 1;
+        nextCode[bits] = code;
+    }
+    for (int i = 0; i < n; i++) {
+        if (lengths[i])
+            codes[i] = reverseBits(nextCode[lengths[i]]++, lengths[i]);
+        else
+            codes[i] = 0;
+    }
+}
+
+struct Symbol {
+    uint16_t lit;   // literal byte, or 257..285 length code
+    uint16_t dist;  // distance code 0..29 (matches only)
+    uint16_t lenExtraVal;
+    uint16_t distExtraVal;
+};
+
+inline const uint16_t kLenBase[29] = {
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+    35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
+inline const uint8_t kLenExtra[29] = {
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+    3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
+inline const uint16_t kDistBase[30] = {
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+    257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145,
+    8193, 12289, 16385, 24577};
+inline const uint8_t kDistExtra[30] = {
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+    7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
+
+inline int lengthCode(int len, int& extraVal) {
+    int code = 28;
+    while (code > 0 && kLenBase[code] > len) code--;
+    extraVal = len - kLenBase[code];
+    return 257 + code;
+}
+inline int distCode(int dist, int& extraVal) {
+    int code = 29;
+    while (code > 0 && kDistBase[code] > dist) code--;
+    extraVal = dist - kDistBase[code];
+    return code;
+}
+
+inline void emitBlock(BitWriter& bw, const std::vector<Symbol>& syms,
+                      bool finalBlock) {
+    uint32_t litFreq[288] = {}, distFreq[30] = {};
+    for (const Symbol& s : syms) {
+        litFreq[s.lit]++;
+        if (s.lit >= 257) distFreq[s.dist]++;
+    }
+    litFreq[256]++;
+    bool anyDist = false;
+    for (int i = 0; i < 30; i++)
+        if (distFreq[i]) anyDist = true;
+    if (!anyDist) distFreq[0] = 1;  // one distance code, unused
+    uint8_t litLen[288], distLen[30];
+    codeLengths(litFreq, 288, 15, litLen);
+    codeLengths(distFreq, 30, 15, distLen);
+    // Fixed Huffman lengths for the comparison.
+    uint8_t fixedLit[288], fixedDist[30];
+    for (int i = 0; i < 288; i++)
+        fixedLit[i] = uint8_t(i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8);
+    for (int i = 0; i < 30; i++) fixedDist[i] = 5;
+    auto dataBits = [&](const uint8_t* ll, const uint8_t* dl) {
+        uint64_t total = ll[256];
+        for (const Symbol& s : syms) {
+            total += ll[s.lit];
+            if (s.lit >= 257)
+                total += kLenExtra[s.lit - 257] + dl[s.dist] +
+                         kDistExtra[s.dist];
+        }
+        return total;
+    };
+    // Dynamic header: trim trailing zero lengths.
+    int hlit = 288;
+    while (hlit > 257 && litLen[hlit - 1] == 0) hlit--;
+    int hdist = 30;
+    while (hdist > 1 && distLen[hdist - 1] == 0) hdist--;
+    // RLE of the length sequence.
+    struct Rle { uint8_t sym; uint8_t extraBits; uint16_t extraVal; };
+    std::vector<Rle> rle;
+    {
+        std::vector<uint8_t> seq;
+        seq.insert(seq.end(), litLen, litLen + hlit);
+        seq.insert(seq.end(), distLen, distLen + hdist);
+        for (size_t i = 0; i < seq.size();) {
+            uint8_t v = seq[i];
+            size_t run = 1;
+            while (i + run < seq.size() && seq[i + run] == v) run++;
+            if (v == 0) {
+                size_t left = run;
+                while (left >= 11) {
+                    size_t take = std::min<size_t>(left, 138);
+                    if (left - take > 0 && left - take < 11)
+                        take = left - 11;
+                    rle.push_back({18, 7, uint16_t(take - 11)});
+                    left -= take;
+                }
+                if (left >= 3) {
+                    rle.push_back({17, 3, uint16_t(left - 3)});
+                    left = 0;
+                }
+                while (left--) rle.push_back({0, 0, 0});
+            } else {
+                rle.push_back({v, 0, 0});
+                size_t left = run - 1;
+                while (left >= 3) {
+                    size_t take = std::min<size_t>(left, 6);
+                    rle.push_back({16, 2, uint16_t(take - 3)});
+                    left -= take;
+                }
+                while (left--) rle.push_back({v, 0, 0});
+            }
+            i += run;
+        }
+    }
+    uint32_t clFreq[19] = {};
+    for (const Rle& r : rle) clFreq[r.sym]++;
+    uint8_t clLen[19];
+    codeLengths(clFreq, 19, 7, clLen);
+    static const uint8_t kOrder[19] = {16, 17, 18, 0, 8, 7, 9, 6,
+                                       10, 5, 11, 4, 12, 3, 13,
+                                       2, 14, 1, 15};
+    int hclen = 19;
+    while (hclen > 4 && clLen[kOrder[hclen - 1]] == 0) hclen--;
+    uint64_t dynBits = 3 + 5 + 5 + 4 + uint64_t(hclen) * 3;
+    for (const Rle& r : rle) dynBits += clLen[r.sym] + r.extraBits;
+    dynBits += dataBits(litLen, distLen);
+    uint64_t fixedBits = 3 + dataBits(fixedLit, fixedDist);
+    bw.bits(finalBlock ? 1 : 0, 1);
+    if (fixedBits <= dynBits) {
+        bw.bits(1, 2);
+        uint32_t litCode[288], distCodeArr[30];
+        canonicalCodes(fixedLit, 288, litCode);
+        canonicalCodes(fixedDist, 30, distCodeArr);
+        for (const Symbol& s : syms) {
+            bw.bits(litCode[s.lit], fixedLit[s.lit]);
+            if (s.lit >= 257) {
+                if (kLenExtra[s.lit - 257])
+                    bw.bits(s.lenExtraVal, kLenExtra[s.lit - 257]);
+                bw.bits(distCodeArr[s.dist], fixedDist[s.dist]);
+                if (kDistExtra[s.dist])
+                    bw.bits(s.distExtraVal, kDistExtra[s.dist]);
+            }
+        }
+        bw.bits(litCode[256], fixedLit[256]);
+        return;
+    }
+    bw.bits(2, 2);
+    bw.bits(uint32_t(hlit - 257), 5);
+    bw.bits(uint32_t(hdist - 1), 5);
+    bw.bits(uint32_t(hclen - 4), 4);
+    for (int i = 0; i < hclen; i++) bw.bits(clLen[kOrder[i]], 3);
+    uint32_t clCode[19];
+    canonicalCodes(clLen, 19, clCode);
+    for (const Rle& r : rle) {
+        bw.bits(clCode[r.sym], clLen[r.sym]);
+        if (r.extraBits) bw.bits(r.extraVal, r.extraBits);
+    }
+    uint32_t litCode[288], distCodeArr[30];
+    canonicalCodes(litLen, 288, litCode);
+    canonicalCodes(distLen, 30, distCodeArr);
+    for (const Symbol& s : syms) {
+        bw.bits(litCode[s.lit], litLen[s.lit]);
+        if (s.lit >= 257) {
+            if (kLenExtra[s.lit - 257])
+                bw.bits(s.lenExtraVal, kLenExtra[s.lit - 257]);
+            bw.bits(distCodeArr[s.dist], distLen[s.dist]);
+            if (kDistExtra[s.dist])
+                bw.bits(s.distExtraVal, kDistExtra[s.dist]);
+        }
+    }
+    bw.bits(litCode[256], litLen[256]);
+}
+
+// Compress one entry's bytes. Throws Error on any internal
+// inconsistency; the caller round-trips the result as well.
+inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
+                                     const std::string& what) {
+    if (n == 0) {
+        // One final fixed block: end-of-block only.
+        BitWriter bw;
+        emitBlock(bw, {}, true);
+        bw.finish();
+        return bw.out;
+    }
+    const int kHashBits = 15;
+    const int kHashSize = 1 << kHashBits;
+    std::vector<int32_t> head(size_t(kHashSize), -1);
+    std::vector<int32_t> prev(n, -1);
+    auto hash3 = [&](size_t i) {
+        uint32_t v = uint32_t(p[i]) | (uint32_t(p[i + 1]) << 8) |
+                     (uint32_t(p[i + 2]) << 16);
+        return int((v * 2654435761u) >> (32 - kHashBits));
+    };
+    auto insert = [&](size_t i) {
+        if (i + 2 >= n) return;
+        int h = hash3(i);
+        prev[i] = head[size_t(h)];
+        head[size_t(h)] = int32_t(i);
+    };
+    auto findMatch = [&](size_t i, int& bestLen, int& bestDist) {
+        bestLen = 0;
+        bestDist = 0;
+        if (i + 2 >= n) return;
+        int maxLen = int(std::min<size_t>(258, n - i));
+        if (maxLen < 3) return;
+        int chain = 128;
+        int32_t cand = head[size_t(hash3(i))];
+        size_t limit = i > 32768 ? i - 32768 : 0;
+        while (cand >= 0 && size_t(cand) >= limit && chain-- > 0) {
+            // Quick reject on the byte past the current best.
+            if (bestLen == 0 ||
+                p[size_t(cand) + size_t(bestLen)] ==
+                    p[i + size_t(bestLen)]) {
+                int len = 0;
+                while (len < maxLen &&
+                       p[size_t(cand) + size_t(len)] == p[i + size_t(len)])
+                    len++;
+                if (len >= 3 && len > bestLen) {
+                    bestLen = len;
+                    bestDist = int(i - size_t(cand));
+                    if (len >= maxLen) break;
+                    if (len >= 32) chain = std::min(chain, 16);
+                }
+            }
+            cand = prev[size_t(cand)];
+        }
+    };
+    BitWriter bw;
+    std::vector<Symbol> syms;
+    syms.reserve(65536);
+    size_t i = 0;
+    int pendingLen = 0, pendingDist = 0;
+    bool havePending = false;
+    auto flushBlock = [&](bool finalBlock) {
+        emitBlock(bw, syms, finalBlock);
+        syms.clear();
+    };
+    while (i < n) {
+        int len = 0, dist = 0;
+        if (havePending) {
+            len = pendingLen;
+            dist = pendingDist;
+            havePending = false;
+        } else {
+            findMatch(i, len, dist);
+        }
+        if (len >= 3 && len < 258 && i + 1 < n) {
+            // Lazy: a longer match one byte later wins.
+            insert(i);
+            int len2 = 0, dist2 = 0;
+            findMatch(i + 1, len2, dist2);
+            if (len2 > len) {
+                syms.push_back({uint16_t(p[i]), 0, 0, 0});
+                i++;
+                pendingLen = len2;
+                pendingDist = dist2;
+                havePending = true;
+                if (syms.size() >= 65536) flushBlock(false);
+                continue;
+            }
+            // Match at i stands; i already inserted.
+            int lev, dev;
+            int lc = lengthCode(len, lev);
+            int dc = distCode(dist, dev);
+            syms.push_back({uint16_t(lc), uint16_t(dc),
+                            uint16_t(lev), uint16_t(dev)});
+            for (int k = 1; k < len; k++) insert(i + size_t(k));
+            i += size_t(len);
+        } else if (len >= 3) {
+            int lev, dev;
+            int lc = lengthCode(len, lev);
+            int dc = distCode(dist, dev);
+            syms.push_back({uint16_t(lc), uint16_t(dc),
+                            uint16_t(lev), uint16_t(dev)});
+            for (int k = 0; k < len; k++) insert(i + size_t(k));
+            i += size_t(len);
+        } else {
+            syms.push_back({uint16_t(p[i]), 0, 0, 0});
+            insert(i);
+            i++;
+        }
+        if (syms.size() >= 65536) flushBlock(false);
+    }
+    flushBlock(true);
+    bw.finish();
+    if (bw.out.empty())
+        throw Error("build-apk: deflate of " + what + " produced no output");
+    return bw.out;
+}
+
+// Inflate (RFC 1951). Returns false on any malformed stream.
+struct InflateBitReader {
+    const uint8_t* p;
+    size_t n, pos = 0;
+    uint32_t bitbuf = 0;
+    int bitcnt = 0;
+    bool bits(int count, uint32_t& out) {
+        while (bitcnt < count) {
+            if (pos >= n) return false;
+            bitbuf |= uint32_t(p[pos++]) << bitcnt;
+            bitcnt += 8;
+        }
+        out = bitbuf & ((1u << count) - 1);
+        bitbuf >>= count;
+        bitcnt -= count;
+        return true;
+    }
+};
+struct InflateHuffman {
+    uint16_t count[16] = {};
+    std::vector<uint16_t> symbols;
+    bool build(const uint8_t* lengths, size_t n) {
+        std::memset(count, 0, sizeof(count));
+        for (size_t i = 0; i < n; i++) {
+            if (lengths[i] > 15) return false;
+            count[lengths[i]]++;
+        }
+        if (count[0] == n) return false;
+        int left = 1;
+        for (int len = 1; len <= 15; len++) {
+            left <<= 1;
+            left -= count[len];
+            if (left < 0) return false;
+        }
+        uint16_t offs[16] = {};
+        for (int len = 1; len < 15; len++)
+            offs[len + 1] = uint16_t(offs[len] + count[len]);
+        symbols.assign(n - count[0], 0);
+        for (size_t i = 0; i < n; i++)
+            if (lengths[i]) symbols[offs[lengths[i]]++] = uint16_t(i);
+        return true;
+    }
+    bool decode(InflateBitReader& br, int& sym) const {
+        int code = 0, first = 0, index = 0;
+        for (int len = 1; len <= 15; len++) {
+            uint32_t bit;
+            if (!br.bits(1, bit)) return false;
+            code |= int(bit);
+            int cnt = count[len];
+            if (code - first < cnt) {
+                sym = symbols[size_t(index + (code - first))];
+                return true;
+            }
+            index += cnt;
+            first = (first + cnt) << 1;
+            code <<= 1;
+        }
+        return false;
+    }
+};
+inline bool inflate(const uint8_t* p, size_t n,
+                    std::vector<uint8_t>& out) {
+    InflateBitReader br{p, n};
+    for (;;) {
+        uint32_t bfinal, btype;
+        if (!br.bits(1, bfinal) || !br.bits(2, btype)) return false;
+        if (btype == 0) {
+            br.bitbuf = 0;
+            br.bitcnt = 0;
+            if (br.pos + 4 > n) return false;
+            uint32_t len = p[br.pos] | (uint32_t(p[br.pos + 1]) << 8);
+            uint32_t nlen =
+                p[br.pos + 2] | (uint32_t(p[br.pos + 3]) << 8);
+            br.pos += 4;
+            if ((len ^ 0xffff) != nlen || br.pos + len > n) return false;
+            out.insert(out.end(), p + br.pos, p + br.pos + len);
+            br.pos += len;
+        } else {
+            InflateHuffman lit, dist;
+            if (btype == 1) {
+                uint8_t ll[288], dl[32];
+                for (int i = 0; i < 288; i++)
+                    ll[i] = uint8_t(i < 144 ? 8 : i < 256 ? 9
+                                            : i < 280 ? 7 : 8);
+                for (int i = 0; i < 32; i++) dl[i] = 5;
+                if (!lit.build(ll, 288) || !dist.build(dl, 32))
+                    return false;
+            } else if (btype == 2) {
+                uint32_t hlit, hdist, hclen;
+                if (!br.bits(5, hlit) || !br.bits(5, hdist) ||
+                    !br.bits(4, hclen))
+                    return false;
+                hlit += 257;
+                hdist += 1;
+                hclen += 4;
+                if (hlit > 288 || hdist > 32) return false;
+                static const uint8_t order[19] = {
+                    16, 17, 18, 0, 8, 7, 9, 6, 10, 5,
+                    11, 4, 12, 3, 13, 2, 14, 1, 15};
+                uint8_t cl[19] = {};
+                for (uint32_t i = 0; i < hclen; i++) {
+                    uint32_t v;
+                    if (!br.bits(3, v)) return false;
+                    cl[order[i]] = uint8_t(v);
+                }
+                InflateHuffman ch;
+                if (!ch.build(cl, 19)) return false;
+                uint8_t lengths[288 + 32] = {};
+                size_t total = hlit + hdist, i = 0;
+                while (i < total) {
+                    int sym;
+                    if (!ch.decode(br, sym)) return false;
+                    if (sym < 16) {
+                        lengths[i++] = uint8_t(sym);
+                    } else if (sym == 16) {
+                        if (i == 0) return false;
+                        uint32_t rep;
+                        if (!br.bits(2, rep)) return false;
+                        rep += 3;
+                        if (i + rep > total) return false;
+                        while (rep--) {
+                            lengths[i] = lengths[i - 1];
+                            i++;
+                        }
+                    } else {
+                        uint32_t rep;
+                        if (!br.bits(sym == 17 ? 3 : 7, rep))
+                            return false;
+                        rep += (sym == 17 ? 3 : 11);
+                        if (i + rep > total) return false;
+                        i += rep;
+                    }
+                }
+                if (!lit.build(lengths, hlit) ||
+                    !dist.build(lengths + hlit, hdist))
+                    return false;
+            } else {
+                return false;
+            }
+            for (;;) {
+                int sym;
+                if (!lit.decode(br, sym)) return false;
+                if (sym < 256) {
+                    out.push_back(uint8_t(sym));
+                } else if (sym == 256) {
+                    break;
+                } else {
+                    if (sym > 285) return false;
+                    uint32_t extra, length = kLenBase[sym - 257];
+                    if (kLenExtra[sym - 257]) {
+                        if (!br.bits(kLenExtra[sym - 257], extra))
+                            return false;
+                        length += extra;
+                    }
+                    int dsym;
+                    if (!dist.decode(br, dsym) || dsym > 29)
+                        return false;
+                    uint32_t distance = kDistBase[dsym];
+                    if (kDistExtra[dsym]) {
+                        if (!br.bits(kDistExtra[dsym], extra))
+                            return false;
+                        distance += extra;
+                    }
+                    if (distance > out.size()) return false;
+                    size_t from = out.size() - distance;
+                    for (uint32_t k = 0; k < length; k++)
+                        out.push_back(out[from + k]);
+                }
+            }
+        }
+        if (bfinal) return true;
+    }
+}
+
+} // namespace Deflate
+
+// ---------------------------------------------------------------- ZIP writer
 namespace ZIP {
 // v0.23.82-dev: an entry may carry an alignment pad in its local header's
 // extra field (and the same bytes mirrored in its central directory record),
 // the zipalign/apksigner layout. The pad is zero bytes: the extra field is
 // opaque to every reader, and a zero-filled extra parses as a header id 0
 // record of length 0, so no parser trips over it.
-struct Entry { std::string name; std::vector<uint8_t> data; uint32_t crc; size_t offset; std::vector<uint8_t> extra; };
-static std::vector<uint8_t> localHeader(const std::string& name, uint32_t crc, size_t size, const std::vector<uint8_t>& extra = {}) {
+// Entry.data holds the bytes as stored in the archive (deflate
+// stream when method==8); rawSize is the uncompressed size and crc
+// covers the uncompressed bytes, per the ZIP specification.
+struct Entry { std::string name; std::vector<uint8_t> data; uint32_t crc; size_t offset; std::vector<uint8_t> extra; uint16_t method = 0; size_t rawSize = 0; };
+static std::vector<uint8_t> localHeader(const std::string& name, uint32_t crc, size_t compSize, size_t rawSize, uint16_t method, const std::vector<uint8_t>& extra = {}) {
     std::vector<uint8_t> h; auto u16=[&](uint16_t v){ h.push_back(v&0xFF); h.push_back((v>>8)&0xFF); };
     auto u32=[&](uint32_t v){ h.push_back(v&0xFF); h.push_back((v>>8)&0xFF); h.push_back((v>>16)&0xFF); h.push_back((v>>24)&0xFF); };
-    u32(0x04034b50); u16(20); u16(0); u16(0); u16(0); u16(0); u32(crc); u32((uint32_t)size); u32((uint32_t)size); u16((uint16_t)name.size()); u16((uint16_t)extra.size());
+    u32(0x04034b50); u16(20); u16(0); u16(method); u16(0); u16(0); u32(crc); u32((uint32_t)compSize); u32((uint32_t)rawSize); u16((uint16_t)name.size()); u16((uint16_t)extra.size());
     h.insert(h.end(), name.begin(), name.end()); h.insert(h.end(), extra.begin(), extra.end()); return h;
 }
-static std::vector<uint8_t> centralHeader(const std::string& name, uint32_t crc, size_t size, size_t offset, const std::vector<uint8_t>& extra = {}) {
+static std::vector<uint8_t> centralHeader(const std::string& name, uint32_t crc, size_t compSize, size_t rawSize, uint16_t method, size_t offset, const std::vector<uint8_t>& extra = {}) {
     std::vector<uint8_t> h; auto u16=[&](uint16_t v){ h.push_back(v&0xFF); h.push_back((v>>8)&0xFF); };
     auto u32=[&](uint32_t v){ h.push_back(v&0xFF); h.push_back((v>>8)&0xFF); h.push_back((v>>16)&0xFF); h.push_back((v>>24)&0xFF); };
-    u32(0x02014b50); u16(20); u16(20); u16(0); u16(0); u16(0); u16(0); u32(crc); u32((uint32_t)size); u32((uint32_t)size);
+    u32(0x02014b50); u16(20); u16(20); u16(0); u16(method); u16(0); u16(0); u32(crc); u32((uint32_t)compSize); u32((uint32_t)rawSize);
     u16((uint16_t)name.size()); u16((uint16_t)extra.size()); u16(0); u16(0); u16(0); u32(0); u32((uint32_t)offset);
     h.insert(h.end(), name.begin(), name.end()); h.insert(h.end(), extra.begin(), extra.end()); return h;
 }
@@ -2083,7 +2711,7 @@ namespace Verify {
 
 struct ZipEntry {
     std::string name;
-    uint32_t crc = 0, compSize = 0;
+    uint32_t crc = 0, compSize = 0, rawSize = 0;
     uint16_t method = 0;
     size_t dataOff = 0;
 };
@@ -2126,6 +2754,7 @@ static bool readZip(const std::vector<uint8_t>& b, Zip& z, std::string& err) {
         ze.method = rd16(b, p + 10);
         ze.crc = rd32(b, p + 16);
         ze.compSize = rd32(b, p + 20);
+        ze.rawSize = rd32(b, p + 24);
         const uint16_t nameLen = rd16(b, p + 28), extraLen = rd16(b, p + 30), commentLen = rd16(b, p + 32);
         const size_t localOff = rd32(b, p + 42);
         // The fixed header is inside the directory, but its variable-length
@@ -2159,6 +2788,11 @@ static bool readZip(const std::vector<uint8_t>& b, Zip& z, std::string& err) {
             err = "entry " + ze.name + ": local header and central directory disagree on the name"; return false;
         }
         if (rd32(b, localOff + 14) != ze.crc) { err = "entry " + ze.name + ": local header and central directory disagree on CRC-32"; return false; }
+        if (rd16(b, localOff + 8) != ze.method) { err = "entry " + ze.name + ": local header and central directory disagree on compression method"; return false; }
+        if (rd32(b, localOff + 18) != ze.compSize) { err = "entry " + ze.name + ": local header and central directory disagree on compressed size"; return false; }
+        if (rd32(b, localOff + 22) != ze.rawSize) { err = "entry " + ze.name + ": local header and central directory disagree on uncompressed size"; return false; }
+        if (ze.method != 0 && ze.method != 8) { err = "entry " + ze.name + ": unsupported compression method " + std::to_string(ze.method); return false; }
+        if (ze.method == 0 && ze.compSize != ze.rawSize) { err = "entry " + ze.name + ": STORED entry compressed size differs from uncompressed size"; return false; }
         ze.dataOff = localOff + 30 + rd16(b, localOff + 26) + rd16(b, localOff + 28);
         if (ze.dataOff > b.size() || ze.compSize > b.size() - ze.dataOff) { err = "entry " + ze.name + " runs past the end of the file"; return false; }
         z.entries.push_back(ze);
@@ -2172,8 +2806,17 @@ static const ZipEntry* findEntry(const Zip& z, const std::string& name) {
     for (const ZipEntry& e : z.entries) if (e.name == name) return &e;
     return nullptr;
 }
+// Uncompressed entry bytes (inflating method 8). Empty result on
+// a malformed deflate stream or a size mismatch -- callers check
+// the size/CRC, so a bad stream fails the digest comparisons.
 static std::vector<uint8_t> entryData(const std::vector<uint8_t>& b, const ZipEntry& e) {
-    return std::vector<uint8_t>(b.begin() + (long)e.dataOff, b.begin() + (long)(e.dataOff + e.compSize));
+    if (e.method == 0)
+        return std::vector<uint8_t>(b.begin() + (long)e.dataOff, b.begin() + (long)(e.dataOff + e.compSize));
+    std::vector<uint8_t> out;
+    if (!Deflate::inflate(b.data() + e.dataOff, e.compSize, out) ||
+        out.size() != e.rawSize)
+        return {};
+    return out;
 }
 
 // --- JAR (v1) signature files
@@ -2359,10 +3002,18 @@ bool verify(const std::vector<uint8_t>& b, std::ostream& log) {
            " entries, central directory at " + std::to_string(z.cdStart));
     bool crcOk = true;
     for (const ZipEntry& e : z.entries) {
-        if (e.method != 0) continue;   // CRC-32 covers the uncompressed bytes
-        if (crc32(b.data() + e.dataOff, e.compSize) != e.crc) { crcOk = false; r.fail("entry " + e.name + ": CRC-32 mismatch"); }
+        // CRC-32 covers the uncompressed bytes; a deflated entry
+        // must inflate to exactly rawSize bytes with that CRC.
+        std::vector<uint8_t> raw = entryData(b, e);
+        if (raw.size() != e.rawSize) {
+            crcOk = false;
+            r.fail("entry " + e.name + ": deflate stream does not inflate to the recorded uncompressed size " +
+                   std::to_string(e.rawSize));
+            continue;
+        }
+        if (crc32(raw.data(), raw.size()) != e.crc) { crcOk = false; r.fail("entry " + e.name + ": CRC-32 mismatch"); }
     }
-    if (crcOk) r.pass("every stored entry's CRC-32 matches its central directory record");
+    if (crcOk) r.pass("every entry inflates to its recorded size and its CRC-32 matches its central directory record");
     // v0.23.82-dev: since API 30 the installer refuses an APK whose
     // resources.arsc is stored uncompressed but not 4-byte aligned
     // (INSTALL_FAILED_INVALID_APK, -124), and the manifest is binary XML
@@ -2370,13 +3021,20 @@ bool verify(const std::vector<uint8_t>& b, std::ostream& log) {
     // install on one phone and fail on another — which is how this shipped
     // unnoticed. The data offsets are already computed by readZip above.
     bool alignOk = true;
-    for (const char* name : {"resources.arsc", "AndroidManifest.xml"}) {
-        const ZipEntry* e = findEntry(z, name);
-        if (!e) { r.fail(std::string("missing ") + name); alignOk = false; continue; }
-        if (e->method != 0) { r.fail(std::string(name) + " is compressed; it must be STORED"); alignOk = false; }
-        else if (e->dataOff % 4 != 0) { r.fail(std::string(name) + " data starts at " + std::to_string(e->dataOff) + " (not 4-byte aligned)"); alignOk = false; }
+    {
+        // resources.arsc is mmap'd by the platform: it must stay
+        // STORED and 4-byte aligned even in a compressed package.
+        const ZipEntry* e = findEntry(z, "resources.arsc");
+        if (!e) { r.fail("missing resources.arsc"); alignOk = false; }
+        else if (e->method != 0) { r.fail("resources.arsc is compressed; it must be STORED (the platform mmaps it)"); alignOk = false; }
+        else if (e->dataOff % 4 != 0) { r.fail("resources.arsc data starts at " + std::to_string(e->dataOff) + " (not 4-byte aligned)"); alignOk = false; }
+        // The manifest may be deflated (inflated before parsing);
+        // stored, it is binary XML read in 4-byte words.
+        const ZipEntry* m = findEntry(z, "AndroidManifest.xml");
+        if (!m) { r.fail("missing AndroidManifest.xml"); alignOk = false; }
+        else if (m->method == 0 && m->dataOff % 4 != 0) { r.fail("AndroidManifest.xml data starts at " + std::to_string(m->dataOff) + " (not 4-byte aligned)"); alignOk = false; }
     }
-    if (alignOk) r.pass("resources.arsc and AndroidManifest.xml are STORED and 4-byte aligned");
+    if (alignOk) r.pass("resources.arsc is STORED and 4-byte aligned; AndroidManifest.xml is deflated or STORED 4-byte aligned");
     // v0.23.82-dev: the system installer scans local headers sequentially
     // from offset 0 (libziparchive/PackageParser) — it does not start from
     // the central directory the way zipfile, apksigner and this verifier do.
@@ -2435,11 +3093,11 @@ bool verify(const std::vector<uint8_t>& b, std::ostream& log) {
                    *sfE = findEntry(z, "META-INF/CERT.SF"),
                    *rsaE = findEntry(z, "META-INF/CERT.RSA");
     if (!mfE || !sfE || !rsaE) { r.fail("META-INF/MANIFEST.MF, CERT.SF or CERT.RSA is missing"); return false; }
-    if (mfE->method != 0 || sfE->method != 0 || rsaE->method != 0) {
-        r.fail("the META-INF signature files are compressed; this verifier reads stored entries only");
+    const std::vector<uint8_t> mf = entryData(b, *mfE), sf = entryData(b, *sfE), p7 = entryData(b, *rsaE);
+    if (mf.size() != mfE->rawSize || sf.size() != sfE->rawSize || p7.size() != rsaE->rawSize) {
+        r.fail("a META-INF signature file does not inflate to its recorded size");
         return false;
     }
-    const std::vector<uint8_t> mf = entryData(b, *mfE), sf = entryData(b, *sfE), p7 = entryData(b, *rsaE);
     const std::string mfText(mf.begin(), mf.end()), sfText(sf.begin(), sf.end());
     const std::vector<JarSection> mfSecs = parseJarFile(mfText), sfSecs = parseJarFile(sfText);
     // A signature file with tens of thousands of tiny sections used to make the
@@ -2455,16 +3113,17 @@ bool verify(const std::vector<uint8_t>& b, std::ostream& log) {
         if (s.name.empty()) continue;
         const ZipEntry* target = findEntry(z, s.name);
         if (!target) { r.fail("MANIFEST.MF covers " + s.name + ", which is not in the archive"); continue; }
-        // No inflater here: a compressed entry's digest cannot be checked,
-        // and silently skipping it would make a v1 signature that covers
-        // nothing look like one that covers everything.
-        if (target->method != 0) {
-            r.fail("MANIFEST.MF digest for " + s.name + " cannot be verified: the entry is compressed and this verifier supports stored entries only");
-            continue;
-        }
         auto it = s.attrs.find("SHA-256-Digest");
         if (it == s.attrs.end()) { r.fail("MANIFEST.MF section for " + s.name + " has no SHA-256-Digest"); continue; }
-        SHA256 md; md.upd(b.data() + target->dataOff, target->compSize);
+        // The v1 digest covers the uncompressed bytes, inflated
+        // here; silently skipping a compressed entry would make a
+        // v1 signature that covers nothing look complete.
+        std::vector<uint8_t> raw = entryData(b, *target);
+        if (raw.size() != target->rawSize) {
+            r.fail("MANIFEST.MF digest for " + s.name + " cannot be verified: the entry does not inflate to its recorded size");
+            continue;
+        }
+        SHA256 md; md.upd(raw.data(), raw.size());
         if (b64decode(it->second) != md.fin()) { r.fail("MANIFEST.MF digest for " + s.name + " does not match the entry"); continue; }
         ++checked;
     }
@@ -3198,7 +3857,8 @@ int buildApk(const std::string& out, const std::string& pkg, const std::string& 
     // A project-supplied icon replaces the built-in one byte for byte: the
     // resource name, the table entry, the manifest reference and the ZIP
     // path are all unchanged, so only the pixels differ.
-    std::vector<uint8_t> icon = iconBytes.empty() ? PNG::build(192, 192) : iconBytes;
+    std::vector<uint8_t> icon = extras.omitIcon ? std::vector<uint8_t>{}
+        : iconBytes.empty() ? PNG::build(192, 192) : iconBytes;
     std::vector<uint8_t> arsc = ARSC::build(pkg, table);
     // v0.23.82-dev: expand the capability ticks into the manifest
     // declarations, then self-check them (SYSTEM-CAPABILITIES-DESIGN.md §4
@@ -3216,7 +3876,8 @@ int buildApk(const std::string& out, const std::string& pkg, const std::string& 
     std::vector<uint8_t> manifest = AXML::nativeActivity(pkg, verCode, verName, minSdk, targetSdk,
                                                        libname, iconResId, labelResId,
                                                        labelAsReference ? std::string() : label,
-                                                       debuggable, manifestPermissions, manifestQueryIntents);
+                                                       debuggable, manifestPermissions, manifestQueryIntents,
+                                                       extras.compress);
     // P4: a caller-generated manifest (src/manifest, carrier-aware)
     // replaces the built-in native-only one.
     if (!extras.manifestOverride.empty()) manifest = extras.manifestOverride;
@@ -3251,6 +3912,29 @@ int buildApk(const std::string& out, const std::string& pkg, const std::string& 
         if (!entryNames.insert(name).second)
             throw Error("build-apk: refusing to write a duplicate ZIP entry: " + name);
         uint32_t crc=crc32(data.data(), data.size()); size_t off=apk.size();
+        // Default compression: deflate every entry except
+        // resources.arsc, which the platform mmaps from the APK
+        // (a compressed arsc is refused at install). An entry
+        // whose deflate stream would not shrink it (already
+        // compressed data such as a PNG icon) stays STORED --
+        // the standard per-entry choice, not an error fallback:
+        // a compression failure or a round-trip mismatch is a
+        // named build error and never silently stores.
+        std::vector<uint8_t> stored = data;
+        uint16_t method = 0;
+        if (extras.compress && name != "resources.arsc" && !data.empty()) {
+            std::vector<uint8_t> packed =
+                Deflate::compress(data.data(), data.size(), name);
+            std::vector<uint8_t> round;
+            if (!Deflate::inflate(packed.data(), packed.size(), round) ||
+                round != data)
+                throw Error("build-apk: deflate round-trip mismatch for entry " + name +
+                            "; refusing to package");
+            if (packed.size() < data.size()) {
+                stored = std::move(packed);
+                method = 8;
+            }
+        }
         // v0.23.55-dev: the shared-object entry must be aligned to the page size
         // so Android's 16 KB-page loader can mmap it straight out of the APK. The
         // default 4096 keeps the historical byte-for-byte APK layout unchanged.
@@ -3275,18 +3959,20 @@ int buildApk(const std::string& out, const std::string& pkg, const std::string& 
         // contiguous; the pad lives in the extra field, mirrored in the
         // central directory record.
         size_t pad = 0;
-        if (alignment > 1) {
+        // Alignment matters only for STORED entries (mmap); a
+        // deflated entry is extracted/inflated, never mapped.
+        if (alignment > 1 && method == 0) {
             size_t lh = 30 + name.size();
             pad = (size_t)((alignment - ((off + lh) % alignment)) % alignment);
             if (pad > 65535) throw Error("build-apk: alignment padding for " + name + " exceeds the ZIP extra-field limit");
         }
         std::vector<uint8_t> extra(pad, 0);
-        auto lh=ZIP::localHeader(name, crc, data.size(), extra);
-        apk.insert(apk.end(), lh.begin(), lh.end()); apk.insert(apk.end(), data.begin(), data.end());
-        ZIP::Entry e; e.name=name; e.data=data; e.crc=crc; e.offset=off; e.extra=extra; entries.push_back(e);
+        auto lh=ZIP::localHeader(name, crc, stored.size(), data.size(), method, extra);
+        apk.insert(apk.end(), lh.begin(), lh.end()); apk.insert(apk.end(), stored.begin(), stored.end());
+        ZIP::Entry e; e.name=name; e.data=stored; e.crc=crc; e.offset=off; e.extra=extra; e.method=method; e.rawSize=data.size(); entries.push_back(e);
     };
     append("AndroidManifest.xml", manifest, 4);
-    append(iconPath, icon, 0);
+    if (!extras.omitIcon) append(iconPath, icon, 0);
     append("resources.arsc", arsc, 4);
     for (const auto& r : extras.resources)
         if (!r.path.empty()) append(r.path, r.bytes, 4);
@@ -3304,7 +3990,8 @@ int buildApk(const std::string& out, const std::string& pkg, const std::string& 
     phaseLog("assembled "+std::to_string(entries.size())+" ZIP entries");
     std::string mf = "Manifest-Version: 1.0\r\nCreated-By: Aster " + std::string(kVersion) + "\r\n\r\n";
     auto addMF=[&](const std::string& n, const std::vector<uint8_t>& d){ SHA256 s; s.upd(d.data(), d.size()); std::vector<uint8_t> h=s.fin(); mf += "Name: "+n+"\r\nSHA-256-Digest: "+b64(h)+"\r\n\r\n"; };
-    addMF("AndroidManifest.xml", manifest); addMF(iconPath, icon);
+    addMF("AndroidManifest.xml", manifest);
+    if (!extras.omitIcon) addMF(iconPath, icon);
     addMF("resources.arsc", arsc); addMF(soname, soPacked);
     for (const auto& r : extras.resources)
         if (!r.path.empty()) addMF(r.path, r.bytes);
@@ -3359,13 +4046,30 @@ int buildApk(const std::string& out, const std::string& pkg, const std::string& 
     std::vector<uint8_t> certRsa=contentInfo;
     auto appendSig=[&](const std::string& name, const std::vector<uint8_t>& data){
         uint32_t crc=crc32(data.data(), data.size()); size_t off=apk.size();
-        auto lh=ZIP::localHeader(name, crc, data.size()); apk.insert(apk.end(), lh.begin(), lh.end()); apk.insert(apk.end(), data.begin(), data.end());
-        ZIP::Entry e; e.name=name; e.data=data; e.crc=crc; e.offset=off; entries.push_back(e);
+        // The v1 signature files compress like any other entry;
+        // their digests cover the uncompressed bytes (addMF above).
+        std::vector<uint8_t> stored = data;
+        uint16_t method = 0;
+        if (extras.compress && !data.empty()) {
+            std::vector<uint8_t> packed =
+                Deflate::compress(data.data(), data.size(), name);
+            std::vector<uint8_t> round;
+            if (!Deflate::inflate(packed.data(), packed.size(), round) ||
+                round != data)
+                throw Error("build-apk: deflate round-trip mismatch for entry " + name +
+                            "; refusing to package");
+            if (packed.size() < data.size()) {
+                stored = std::move(packed);
+                method = 8;
+            }
+        }
+        auto lh=ZIP::localHeader(name, crc, stored.size(), data.size(), method); apk.insert(apk.end(), lh.begin(), lh.end()); apk.insert(apk.end(), stored.begin(), stored.end());
+        ZIP::Entry e; e.name=name; e.data=stored; e.crc=crc; e.offset=off; e.method=method; e.rawSize=data.size(); entries.push_back(e);
     };
     appendSig("META-INF/MANIFEST.MF", mfBytes); appendSig("META-INF/CERT.SF", sfBytes); appendSig("META-INF/CERT.RSA", certRsa);
     phaseLog("signed v1 (MANIFEST.MF/CERT.SF/CERT.RSA)");
     std::vector<uint8_t> cd;
-    for (auto& e : entries) { auto ch=ZIP::centralHeader(e.name, e.crc, e.data.size(), e.offset, e.extra); cd.insert(cd.end(), ch.begin(), ch.end()); }
+    for (auto& e : entries) { auto ch=ZIP::centralHeader(e.name, e.crc, e.data.size(), e.rawSize, e.method, e.offset, e.extra); cd.insert(cd.end(), ch.begin(), ch.end()); }
     size_t cdSize=cd.size();
 
     // The APK Signing Block sits between the last local entry and the Central
@@ -3808,7 +4512,8 @@ std::string apkFastPathCanonicalText(const ApkFastPathInputs& in) {
         " min-sdk=" + std::to_string(in.minSdk) +
         " target-sdk=" + std::to_string(in.targetSdk) +
         " debuggable=" + std::string(in.debuggable ? "1" : "0") +
-        " label-ref=" + std::string(in.labelAsReference ? "1" : "0") + "\n";
+        " label-ref=" + std::string(in.labelAsReference ? "1" : "0") +
+        " compress=" + std::string(in.compress ? "1" : "0") + "\n";
     for (const auto& p : in.manifestPermissions)
         t += "manifest uses-permission=" + apkFpEscape(p) + "\n";
     for (const auto& q : in.manifestQueryIntents)

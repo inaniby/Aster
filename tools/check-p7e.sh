@@ -42,6 +42,10 @@
 # Env: ASTER, ASTER_OLD, ASTER_OLD_P7E, P7_DEMO_OUT,
 #      OLD_P7_EMBEDDED_ACTIVITY_APK, OLD_P7_EMBEDDED_NATIVE_APK.
 set -eu
+# Release log strip (R10) removes diagnostic log strings by
+# default; this suite asserts on them as host-visible evidence
+# the helpers were emitted and kept, so build with them.
+export ASTER_DEBUG_LOG=1
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 cd "$REPO"
 ASTER=${ASTER:-$REPO/build/aster}
@@ -264,8 +268,10 @@ for path in sys.argv[1:]:
     so = [n for n in z.namelist() if n.endswith(".so")][0]
     data = z.read(so)
     for needle in (b"TD-P7E PASS score=", b"TD-P7E FAIL score=",
-                   b"__aster_cn_t_event_register",
-                   b"__aster_cn_t_submit",
+                   # submit machinery linked: log strings,
+                   # deep-gc hides internal symbol names
+                   b"p7 submit: no JNIEnv",
+                   b"p7 submit: unknown kind",
                    b"p4 show: activity captured as global ref",
                    "p7 leaf 计数盒.抛错".encode()):
         assert needle in data, (path, needle)

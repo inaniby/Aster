@@ -91,6 +91,10 @@ struct Archive {
     std::vector<REntry> rEntries;
     std::vector<uint8_t> manifestBytes;  // AAR AndroidManifest.xml, if any
     std::vector<std::string> entryNames;
+    // META-INF/services provider class names (dotted, as written):
+    // ServiceLoader instantiates these by name, so dex-gc roots
+    // them even though no static reference names them.
+    std::vector<std::string> serviceProviders;
 };
 
 // Read one .jar/.aar (ZIP stored/deflate; AAR classes.jar + libs/*.jar,

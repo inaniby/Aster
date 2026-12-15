@@ -131,7 +131,32 @@ struct SoDynSpec {
     std::string soname;                            // DT_SONAME string (empty = no DT_SONAME)
     std::vector<std::string> needed;               // DT_NEEDED library names, in order
     std::vector<SoExport> exports;                 // defined functions, with .text offsets
+    // Defined functions kept out of .dynsym (export restriction,
+    // deep-gc 2026-12-13): internal calls, callback-table GOT
+    // slots and data relocations still resolve against them, but
+    // the loader cannot look them up by name. Empty = every
+    // defined function is exported (historical shape).
+    std::vector<SoExport> hiddenFuncs;
     std::vector<ObjectLayout::GlobalDef> globals;   // defined objects (kind 1 = .data, 2 = .bss)
+    // When restrictGlobals is set, only globals named here enter
+    // .dynsym; the rest keep their GOT slot (addressing is
+    // unchanged) but no dynamic name. TLS globals always enter
+    // (the TLSDESC relocation binds by dynsym index).
+    bool restrictGlobals=false;
+    std::set<std::string> exportedGlobals;
+    // GOT relaxation (runtime-gc 2026-12-13): when set, a defined
+    // global / address-taken function that is NOT exported (hidden
+    // by the export restriction, so no other object can interpose
+    // it) gets no GOT slot and no RELATIVE relocation; its
+    // ADRP+ADD+LDR address sequence is retargeted at the symbol
+    // itself and the LDR becomes a NOP (the writer validates the
+    // exact triple shape and fails closed on any other shape).
+    // Exported definitions and imports keep their slots, so
+    // interposition semantics for the dynamic surface are
+    // unchanged. linkSharedObjects sets this exactly when an
+    // export restriction is in force; every other path keeps the
+    // historical slot-per-global layout byte for byte.
+    bool relaxGot=false;
     std::vector<std::string> importFuncs;          // undefined functions, called through .plt
     std::vector<std::string> importObjects;        // undefined objects, addressed through .got
     std::vector<std::string> funcAddrRefs;         // defined functions referenced by address (callback tables)
@@ -171,6 +196,31 @@ struct SoDynSpec {
     std::vector<std::pair<std::string,uint64_t>> ehFrameFdes;
     uint64_t bssSize=0;
     int64_t initOffset=-1;                         // offset of __aster_init inside .text, or -1
+    // NOP compaction (2026-12-14): .text offsets of NOPs the gc
+    // weak patcher left behind (MOVZ X16,#0 / NOP [/ NOP]), in
+    // merged-text coordinates. Under relaxGot the writer also
+    // removes the LDR of every relaxed ADRP/ADD/LDR triple and
+    // these NOPs, fixing every PC-relative branch by full decode;
+    // a site that is not a NOP, or any PC-relative shape the
+    // fixer does not model, fails the link closed. Empty on
+    // every non-gc path, and compaction only runs under
+    // relaxGot, so historical output is byte-identical.
+    std::vector<uint64_t> removableNops;
+    // Compact ELF layout (R8 slim, 2026-12-14): the release
+    // shape (export restriction + strip, no debug/eh_frame)
+    // packs .text right after the program headers instead of
+    // on its own page, rides .rodata in the executable PT_LOAD
+    // instead of a page-aligned read-only one, drops the SysV
+    // .hash (DT_GNU_HASH alone; bionic has supported it since
+    // API 23 and minSdk is 26) and the GNU version sections
+    // (imports were already unversioned; exports become
+    // unversioned too), and stops the writable PT_LOAD's file
+    // size at .dynamic instead of padding the RELRO page out
+    // to its end in the file (memsz unchanged; the loader
+    // zero-fills the tail). Section headers stay (dropping
+    // them is a separate, device-gated step). Every other
+    // path keeps the historical layout byte for byte.
+    bool compactLayout=false;
 };
 
 bool exprYieldsPtr(const Expr& e,const std::set<std::string>& ptrReturnFns,const std::set<std::string>& arrayNames);
@@ -254,8 +304,10 @@ void writeSharedObject(const std::string& path,std::vector<uint8_t>& text,
                        // only on this path; it has no imports).
                        const std::vector<DataReloc>& dataRelocs={});
 
-void writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
-                          const std::vector<LinkPending>& pendingIn,const SoDynSpec& spec,
+// Returns the number of instructions NOP compaction removed
+// (0 unless relaxGot); callers may ignore it.
+size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
+                          const std::vector<LinkPending>& pendingIn,SoDynSpec spec,
                           // v0.23.54-dev: page size for the loadable segments (see writeElfBytes
                           // for the Android 16 KB reasoning). Default 4096 keeps bytes identical.
                           uint64_t pageSize=4096);
@@ -264,7 +316,44 @@ void linkObjects(const std::vector<std::string>& inputs,const std::string& outpu
                   // v0.23.54-dev: page size for the loadable segments (see writeElfBytes
                   // for the Android 16 KB reasoning). Default 4096 keeps bytes identical.
                   uint64_t pageSize=4096,bool gcSections=false,bool verbose=false,
-                  const std::vector<std::string>& gcKeep={});
+                  const std::vector<std::string>& gcKeep={},
+                  const std::vector<std::string>& gcWeak={});
+
+// Outcome of one gc-sections pass, for callers that must fail closed
+// when pruning was requested but skipped (build-t-apk): a skipped pass
+// pruned nothing, so shipping the result as "gc-sections on" would be
+// a silent size lie. skipReason names the shape that bailed out.
+struct GcReport {
+    bool ran=false;
+    bool skipped=false;
+    std::string skipReason;
+    size_t functionsTotal=0, functionsKept=0, dataTotal=0, dataKept=0;
+    size_t dataRelocsTotal=0, dataRelocsKept=0;
+    uint64_t textBytesTotal=0, textBytesKept=0;
+    // Names of every symbol the pass kept (functions and data).
+    // build-t-apk derives its DEX peer roots from the kept
+    // p7_register_<i> names, so the report must name them.
+    std::set<std::string> keptNames;
+    // R0 keep-alive reasons (2026-12-14): for every kept symbol,
+    // why it survived -- "root:..." for entry/init/gc-keep roots,
+    // else "<parent> via <edge>" naming the first live symbol
+    // whose relocation marked it, so a reader can walk the chain
+    // back to a root. keepSizes/keepSections give the symbol's
+    // byte size and section kind (0 .text, 1 .data, 2 .bss,
+    // 3 .rodata, 4 .tdata, 5 .tbss). Duplicate names across
+    // objects (private strings) aggregate: sizes sum, first
+    // reason wins. Report-only; no codegen reads these.
+    std::map<std::string,std::string> keepReasons;
+    std::map<std::string,uint64_t> keepSizes;
+    std::map<std::string,int> keepSections;
+    // Weak symbols (see linkSharedObjects gcWeak) that no strong
+    // edge reached and were pruned; their address-taken sites
+    // were patched to null.
+    std::set<std::string> weakPrunedNames;
+    // Instructions NOP compaction removed from .text (relaxed
+    // LDRs + weak-patch NOPs); 0 when compaction did not run.
+    size_t compactedNops=0;
+};
 
 void linkSharedObjects(const std::vector<std::string>& inputs,const std::string& output,
                        const std::string& sonameIn,const std::vector<std::string>& needed,
@@ -275,7 +364,30 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
                        // JNI_OnLoad (plus every __aster_init); --strip drops
                        // the source-level .symtab/.strtab from the output.
                        uint64_t pageSize=4096,bool gcSections=false,bool stripSymtab=false,bool verbose=false,
-                       const std::vector<std::string>& gcKeep={});
+                       const std::vector<std::string>& gcKeep={},GcReport* gcReport=nullptr,
+                       // Export restriction: when non-null, only these
+                       // defined names enter .dynsym (everything else
+                       // is hidden, GOT/addressing unchanged). A name
+                       // the link does not define is an error, never
+                       // a silently missing export.
+                       const std::vector<std::string>* exportOnly=nullptr,
+                       // Weak gc symbols (runtime-gc 2026-12-13):
+                       // address-taken references (ADRP/ADD GAT
+                       // pairs, .rela.data slots) to these names do
+                       // not root them. If nothing strong (a
+                       // CALL26, a root, __aster_init) reaches one,
+                       // it is pruned and each address site is
+                       // patched to null (MOVZ X16,0 + NOPs; data
+                       // slots zeroed, reloc dropped). The caller
+                       // must prove the null is never dereferenced
+                       // or registered -- build-t-apk only weakens
+                       // carrier handlers whose DEX class/method
+                       // is absent from the package, so the
+                       // RegisterNatives probe skips them, and the
+                       // runtime refuses a null fn_ptr outright.
+                       // A site of any other shape skips the whole
+                       // pass naming the symbol (fail-closed).
+                       const std::vector<std::string>& gcWeak={});
 
 std::string baseNameOf(const std::string& p);
 

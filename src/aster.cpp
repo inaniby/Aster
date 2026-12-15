@@ -29,6 +29,7 @@
 #include <string>
 #include <vector>
 #include <functional>            // AXML builder uses std::function
+#include <initializer_list>
 #include <cassert>              // Typed IR guard (P3.1 follow-up)
 #include <chrono>               // steady_clock for build --verbose timings
 #include <filesystem>
@@ -10522,7 +10523,15 @@ static bool p7IsEmbeddedExternal(const std::string& name){
            name=="__aster_cn_t_box_int"||
            name=="__aster_cn_t_box_float"||
            name=="__aster_cn_t_unbox_int"||
-           name=="__aster_cn_t_unbox_float";
+           name=="__aster_cn_t_unbox_float"||
+           // Transient (local-ref) variants for erased generic
+           // leaf arguments (集合<文本>.添加成员): the global-ref
+           // forms above would leak one global ref per element
+           // and overflow the table at bench scale.
+           name=="__aster_cn_t_text_to_object_local"||
+           name=="__aster_cn_t_box_int_local"||
+           name=="__aster_cn_t_box_float_local"||
+           name=="__aster_cn_t_delete_local_ref";
 }
 static std::vector<std::string> trapTPlaceholderExternals(
         std::vector<Function>& functions,
@@ -10543,6 +10552,12 @@ static std::vector<std::string> trapTPlaceholderExternals(
         // APK bootstrap; trapping them there would silently eat
         // submit/monitor/class-of semantics.
         if(keepEmbedded&&p7IsEmbeddedExternal(fn.name))continue;
+        // Proxy auto-create constructors (__aster_cn_t_new_proxy_*)
+        // are defined by the APK bootstrap after the binding-table
+        // instantiability check; trapping one would silently
+        // re-null every 变量 表 : 集合<文本> declaration.
+        if(keepEmbedded&&
+           fn.name.rfind("__aster_cn_t_new_proxy_",0)==0)continue;
         if(fn.retType.k==Ty::Struct)continue; // no zero literal; stays external
         fn.external=false; // params/paramTypes already set by lowering
         Stmt ret(Stmt::Return);
@@ -10834,6 +10849,93 @@ static std::vector<uint8_t> p4ReadBytes(const std::string& path){
                                  std::istreambuf_iterator<char>());
 }
 
+// Defined .dynsym names of a linked .so, parsed from the ELF
+// program headers + .dynamic (ELF64 spec: e_phoff at 0x20,
+// Elf64_Phdr 56 bytes, Elf64_Dyn 16 bytes, Elf64_Sym 24 bytes
+// with st_name/st_shndx at 0/6) -- the surface the loader binds
+// through, since the compact release shape ships no section
+// headers. Symbol count comes from the DT_GNU_HASH bucket
+// chains, bounded by DT_STRTAB when it follows the symbol
+// table. Used after the gc-sections link to assert the
+// platform entry roots survived pruning; a missing root fails
+// the build before packaging instead of shipping an APK whose
+// JNI fallback path is severed.
+static std::set<std::string> p4DynsymDefinedNames(
+        const std::vector<uint8_t>& elf){
+    auto u16=[&](size_t at)->uint16_t{
+        return at+2<=elf.size()
+            ? uint16_t(elf[at]|(elf[at+1]<<8)) : uint16_t(0);};
+    auto u32=[&](size_t at)->uint32_t{
+        uint32_t v=0;
+        for(int i=0;i<4;++i)if(at+i<elf.size())v|=uint32_t(elf[at+i])<<(8*i);
+        return v;};
+    auto u64=[&](size_t at)->uint64_t{
+        uint64_t v=0;
+        for(int i=0;i<8;++i)if(at+i<elf.size())v|=uint64_t(elf[at+i])<<(8*i);
+        return v;};
+    std::set<std::string> names;
+    if(elf.size()<64||elf[0]!=0x7f||elf[1]!='E'||elf[2]!='L'||elf[3]!='F')
+        return names;
+    const uint64_t phoff=u64(0x20);
+    const uint16_t phentsize=u16(0x36), phnum=u16(0x38);
+    uint64_t dynOff=0,dynSize=0;
+    for(uint16_t i=0;i<phnum;++i){
+        const size_t at=size_t(phoff)+size_t(i)*phentsize;
+        if(u32(at)==2){dynOff=u64(at+8);dynSize=u64(at+32);}
+    }
+    if(!dynOff)return names;
+    std::map<int64_t,uint64_t> tags;
+    for(uint64_t p=dynOff;p+16<=dynOff+dynSize&&p+16<=elf.size();p+=16){
+        const int64_t tag=int64_t(u64(size_t(p)));
+        if(tag==0)break;
+        tags[tag]=u64(size_t(p)+8);
+    }
+    // Link-time vaddr == file offset in these images (base 0).
+    const uint64_t symtab=tags.count(6)?tags[6]:0;
+    const uint64_t strtab=tags.count(5)?tags[5]:0;
+    const uint64_t strsz=tags.count(10)?tags[10]:0;
+    if(!symtab||!strtab||!strsz)return names;
+    uint64_t nsym=0;
+    if(tags.count(0x6ffffef5)){
+        const uint64_t gnu=tags[0x6ffffef5];
+        const uint32_t nbuckets=u32(size_t(gnu));
+        const uint32_t symoffset=u32(size_t(gnu)+4);
+        const uint32_t bloom=u32(size_t(gnu)+8);
+        const uint64_t buckets=gnu+16+8ull*bloom;
+        const uint64_t chain=buckets+4ull*nbuckets;
+        nsym=symoffset;
+        for(uint32_t i=0;i<nbuckets;++i){
+            const uint32_t start=u32(size_t(buckets)+4ull*i);
+            if(!start)continue;
+            uint64_t j=start;
+            while(j<symoffset+1000000){
+                const uint32_t h=
+                    u32(size_t(chain)+4*(j-symoffset));
+                ++j;
+                if(h&1)break;
+            }
+            if(j>nsym)nsym=j;
+        }
+    }
+    if(strtab>symtab){
+        const uint64_t bound=(strtab-symtab)/24;
+        if(bound>nsym)nsym=bound;
+    }
+    for(uint64_t i=0;i<nsym;++i){
+        const uint64_t p=symtab+i*24;
+        if(p+24>elf.size())break;
+        const uint32_t nameOff=u32(size_t(p));
+        const uint16_t shndx=u16(size_t(p)+6);
+        if(!nameOff||!shndx||nameOff>=strsz)continue;
+        std::string s;
+        for(size_t q=size_t(strtab)+nameOff;
+            q<elf.size()&&q<strtab+strsz&&elf[q];++q)
+            s.push_back(char(elf[q]));
+        if(!s.empty())names.insert(s);
+    }
+    return names;
+}
+
 // P5 R8: the .ast runtime (src/runtime/td_runtime_common.ast +
 // td_runtime_r1..r8.ast) is spliced into the app .so by single-source
 // amalgamation: .ast has no private symbols and two separately
@@ -10869,29 +10971,122 @@ static std::string p5RuntimeDir(const std::string& cliDir,
     if(hasRuntime("src/runtime"))return "src/runtime";
     return "";
 }
-static std::string p5AmalgamateRuntime(const std::string& dir){
+// Per-carrier HAL (2026-12-14): a package ships exactly one
+// carrier, so the amalgamation carries only that carrier's HAL
+// driver and ops table; the other Android driver and the Linux
+// ELF reservation stay out (their impl functions, helper chains
+// and descriptor strings were ~4-11 KB of .text per package).
+// td_hal_common.ast stays the three-target source of truth for
+// the standalone HAL checks; here its table section is cut down
+// to the one descriptor + terminator by exact-anchor surgery,
+// and any anchor that does not match fails the build closed
+// naming it -- a silently half-cut table would probe/select a
+// driver that is not in the package. td_hal_probe of a target
+// the package does not carry returns null / E_UNSUPPORTED,
+// which is the documented miss semantics.
+static std::string p5HalForCarrier(std::string src,
+                                   const std::string& carrier,
+                                   const std::string& file){
+    const std::string keep=carrier=="native"?"android_native"
+                                            :"android_activity";
+    auto cut=[&](const std::string& begin,const std::string& end){
+        size_t b=src.find(begin);
+        if(b==std::string::npos)
+            throw Error("build-t-apk: HAL per-carrier cut: anchor '"+
+                        begin+"' not found in "+file+
+                        "; refusing to guess the table shape");
+        size_t e=src.find(end,b);
+        if(e==std::string::npos)
+            throw Error("build-t-apk: HAL per-carrier cut: anchor '"+
+                        end+"' not found after '"+begin+"' in "+
+                        file+"; refusing to guess the table shape");
+        src.erase(b,e+end.size()-b);
+    };
+    if(file=="td_hal_common.ast"){
+        // Descriptor struct: carrier + terminator only.
+        size_t b=src.find("struct TdHalTargets {");
+        size_t e=b==std::string::npos?b:src.find("}\n",b);
+        if(b==std::string::npos||e==std::string::npos)
+            throw Error("build-t-apk: HAL per-carrier cut: "
+                        "TdHalTargets struct not found in "+file);
+        src.replace(b,e+2-b,
+            "struct TdHalTargets {\n    carrier: TdHalTarget, "
+            "terminator: TdHalTarget\n}\n");
+        // Ops tables of the drivers this package does not carry.
+        for(const char* other:{"android_native","android_activity",
+                               "linux_elf"}){
+            if(keep==other)continue;
+            cut("let td_hal_ops_table_"+std::string(other)+
+                    ": TdHalOps = TdHalOps {",
+                "};\n");
+        }
+        // Descriptor entries likewise (terminator stays).
+        for(const char* id:{"android-native-aarch64",
+                            "android-activity-aarch64",
+                            "linux-elf-aarch64"}){
+            const std::string want=carrier=="native"
+                ?"android-native-aarch64":"android-activity-aarch64";
+            if(want==id)continue;
+            size_t at=src.find("\""+std::string(id)+"\"");
+            size_t blk=at==std::string::npos
+                ?at:src.rfind("    TdHalTarget {",at);
+            size_t end=at==std::string::npos
+                ?at:src.find("    },\n",at);
+            if(at==std::string::npos||blk==std::string::npos||
+               end==std::string::npos)
+                throw Error("build-t-apk: HAL per-carrier cut: "
+                            "descriptor for "+std::string(id)+
+                            " not found in "+file);
+            src.erase(blk,end+7-blk);
+        }
+        // Scan bound follows the descriptor count.
+        size_t scan=src.find("while (i < 4)");
+        if(scan==std::string::npos)
+            throw Error("build-t-apk: HAL per-carrier cut: "
+                        "descriptor scan bound not found in "+file);
+        src.replace(scan,13,"while (i < 2)");
+    }else if(file=="td_hal_m2.ast"){
+        // M2 host probe-all-three becomes probe-the-carried-one:
+        // the other targets are not in this package, and probing
+        // them is a documented miss, not a self-test failure.
+        cut("    if (td_hal_probe(\"android-native-aarch64\") == ptr(0) ||",
+            "    }\n");
+        size_t at=src.find("    if (td_hal_probe(\"no-such-target\")");
+        if(at==std::string::npos)
+            throw Error("build-t-apk: HAL per-carrier cut: M2 "
+                        "probe anchor not found in "+file);
+        src.insert(at,
+            "    if (td_hal_probe(target_id) == ptr(0)) {\n"
+            "        td_hal_m2_log_fail(1, 0);\n"
+            "        return 0;\n"
+            "    }\n");
+    }
+    return src;
+}
+static std::string p5AmalgamateRuntime(const std::string& dir,
+                                       const std::string& carrier){
     // Runtime common+r1..r8, then the P5c HAL module (src/hal,
     // sibling of src/runtime) in the same single-source merge:
-    // common, the three drivers, M2. The HAL tables are address-
-    // valued aggregate globals, so they land in the .so as .data
-    // bytes + RELATIVE relocations (see src/hal/README.md).
+    // common (cut to this carrier, see p5HalForCarrier), the one
+    // carrier driver, M2. The HAL tables are address-valued
+    // aggregate globals, so they land in the .so as .data bytes
+    // + RELATIVE relocations (see src/hal/README.md).
     std::vector<std::pair<std::string,std::string>> files;
     files.push_back({dir,"td_runtime_common.ast"});
     for(int i=1;i<=8;++i)
         files.push_back({dir,"td_runtime_r"+std::to_string(i)+".ast"});
-    for(const char* name:{"td_hal_common.ast",
-                          "td_hal_android_native.ast",
-                          "td_hal_android_activity.ast",
-                          "td_hal_linux_elf.ast","td_hal_m2.ast"})
-        files.push_back({dir+"/../hal",name});
+    files.push_back({dir+"/../hal","td_hal_common.ast"});
+    files.push_back({dir+"/../hal",carrier=="native"
+        ?"td_hal_android_native.ast":"td_hal_android_activity.ast"});
+    files.push_back({dir+"/../hal","td_hal_m2.ast"});
     std::vector<std::string> sources;
     for(const auto& file:files){
         std::ifstream in(file.first+"/"+file.second);
         if(!in)throw Error("build-t-apk: cannot read runtime/HAL source "+
                            file.first+"/"+file.second);
-        sources.push_back(std::string(
+        sources.push_back(p5HalForCarrier(std::string(
             std::istreambuf_iterator<char>(in),
-            std::istreambuf_iterator<char>()));
+            std::istreambuf_iterator<char>()),carrier,file.second));
     }
     auto declName=[&](const std::string& line,const std::string& kw,
                       std::string& name)->bool{
@@ -10998,6 +11193,10 @@ struct P7LeafGlue {
     // self-test, returned -15, and polluted the score even though
     // every actual value was correct.
     bool throwsUnconditionally = false;
+    // R4 intrinsic: body is exactly the main-looper thread
+    // identity test; glue answers from the recorded UI thread
+    // id natively and the DEX leaf is not rooted.
+    bool intrinsicUiThread = false;
 };
 struct P7Peer {
     std::string tName, binaryName, superBinary, newSymbol;
@@ -11010,6 +11209,28 @@ struct P7Peer {
     bool isHolder = false;  // proxy owner: static holder peer
     bool isAbstract = false;  // abstract peer: no instantiation
 };
+// Proxy auto-create constructor definition (bench 集合
+// 2026-12-15): lowering emits __aster_cn_t_new_proxy_<hex owner>
+// for a non-nullable proxy-typed declaration; the driver checks
+// the @指代类 target against the binding table and generates the
+// definition in the peer bootstrap. A target that is not a
+// concrete public class with a public no-arg constructor
+// （遍历器/Iterator, 组件名称/ComponentName, ...) gets a null
+// definition plus a build note naming the reason -- recorded
+// deviation, never a silent fake object.
+struct P7ProxyNew {
+    std::string symbol;
+    std::string tName;
+    std::string binary;
+    bool instantiable = false;
+    std::string reason;
+};
+// R3 static holder: proxy holder with no forwarding methods has
+// no native method to bind, so it ships without the peer
+// lifecycle surface (handle/release/nativeRegister/table/export).
+static bool p7StaticHolder(const P7Peer& peer) {
+    return peer.isHolder && peer.methods.empty();
+}
 
 static std::string p7AnnText(const aster::TAnnotation& ann) {
     if (ann.args.empty() || !ann.args[0].value) return "";
@@ -11331,13 +11552,79 @@ static int p7PeerDepth(
 }
 static std::string p7PeerBinary(
         const std::string& packageBinary, const std::string& name,
-        const std::map<std::string, const aster::TClassDecl*>& byName) {
+        const std::map<std::string, const aster::TClassDecl*>& byName,
+        bool holder = false) {
+    // A class-level @输出名("SimpleName") is the Java output class
+    // name in the app package （结绳 semantics): the manifest
+    // fragment in 安卓_无障碍.t declares
+    // android:name=".SimpleAccessibilityService" for 简易无障碍，
+    // and the framework instantiates that exact name. Naming the
+    // peer P<hex> instead left the manifest component class
+    // missing from the DEX (dex-gc root inventory, 2026-12-13).
+    // Holder peers (proxy static-leaf carriers) keep the generated
+    // name: their identity is the proxied Java class, and an
+    // @输出名 there would collide with it. A dotted @输出名 is an
+    // output-package declaration, not a class name, and is not
+    // consumed here.
+    if (!holder) {
+        auto dit = byName.find(name);
+        if (dit != byName.end()) {
+            std::string output =
+                p7AnnValue(dit->second->annotations, "输出名");
+            bool simple = !output.empty() &&
+                ((output[0] >= 'A' && output[0] <= 'Z') ||
+                 (output[0] >= 'a' && output[0] <= 'z') ||
+                 output[0] == '_' || output[0] == '$');
+            for (char c : output) {
+                bool ok = (c >= 'A' && c <= 'Z') ||
+                          (c >= 'a' && c <= 'z') ||
+                          (c >= '0' && c <= '9') || c == '_' ||
+                          c == '$';
+                if (!ok) simple = false;
+            }
+            if (simple) return packageBinary + "/" + output;
+        }
+    }
     std::set<std::string> visiting;
     int depth = p7PeerDepth(name, byName, visiting);
-    std::string prefix = std::to_string(depth);
-    prefix = std::string(3 - prefix.size(), '0') + prefix;
-    return packageBinary + "/peer/P" + prefix +
-           aster::cnMangleSymbolPart(name);
+    // R5 slim: the depth prefix is one base-36 digit (depths
+    // past 35 keep the old zero-padded three-digit form, a
+    // different length so the forms cannot collide).
+    std::string prefix;
+    if (depth >= 0 && depth < 36) {
+        const char* digits = "0123456789abcdefghijklmnopqrstuvwxyz";
+        prefix = std::string(1, digits[depth]);
+    } else {
+        prefix = std::to_string(depth);
+        if (prefix.size() < 3)
+            prefix = std::string(3 - prefix.size(), '0') + prefix;
+    }
+    // R9 slim: the name tail is an FNV-1a hash instead of the
+    // full UTF-8 hex of the .t class name (6 hex per Chinese
+    // character); R5 shortens it to 24 bits (6 hex). The binary
+    // name is repeated in the DEX string pool, FindClass
+    // strings, log strings and the nativeRegister export names,
+    // so the tail length is paid dozens of times per kept peer.
+    // The depth prefix stays (DEX superclass ordering). A hash
+    // collision between two class names is a build error, never
+    // a silent alias: the registry below is process-wide, and
+    // one aster invocation builds one package, so a second name
+    // claiming a binary name is a real collision. The size
+    // report keeps the binary -> .t mapping.
+    uint64_t h = 1469598103934665603ull;
+    for (unsigned char c : name) { h ^= c; h *= 1099511628211ull; }
+    char tail[7];
+    std::snprintf(tail, sizeof tail, "%06llx",
+                  (unsigned long long)(h & 0xffffffull));
+    std::string binary = packageBinary + "/peer/P" + prefix + tail;
+    static std::map<std::string, std::string> claimed;
+    auto it = claimed.find(binary);
+    if (it == claimed.end()) claimed[binary] = name;
+    else if (it->second != name)
+        throw aster::Error("build-t-apk: peer binary name collision: '" +
+                           it->second + "' and '" + name + "' both map to " +
+                           binary + "; rename one class");
+    return binary;
 }
 
 // P7e synthetic-leaf helpers: locate the code statement/expression
@@ -11526,7 +11813,7 @@ static P7DegradeResult p7DegradeLeaves(
                 out.proxyTarget[cls.name] = kBoxed.at(pit->second);
                 out.tClassBinary[cls.name] = kBoxed.at(pit->second);
                 out.holderBinary[cls.name] =
-                    p7PeerBinary(packageBinary, cls.name, byName);
+                    p7PeerBinary(packageBinary, cls.name, byName, true);
                 continue;
             }
             std::vector<std::string> imports =
@@ -11539,12 +11826,12 @@ static P7DegradeResult p7DegradeLeaves(
                 // unresolved-type; the class still gets a peer binary
                 // so type references elsewhere do not cascade.
                 binary = p7PeerBinary(packageBinary, cls.name,
-                                      byName);
+                                      byName, true);
             }
             out.proxyTarget[cls.name] = binary;
             out.tClassBinary[cls.name] = binary;
             out.holderBinary[cls.name] =
-                p7PeerBinary(packageBinary, cls.name, byName);
+                p7PeerBinary(packageBinary, cls.name, byName, true);
         } else {
             out.tClassBinary[cls.name] =
                 p7PeerBinary(packageBinary, cls.name, byName);
@@ -13284,7 +13571,7 @@ static std::vector<P7Peer> p7DerivePeers(
         peer.tName = tName;
         peer.isHolder = isProxy;
         peer.binaryName =
-            p7PeerBinary(packageBinary, tName, byName);
+            p7PeerBinary(packageBinary, tName, byName, isProxy);
         peer.spec.binaryName = peer.binaryName;
         peer.superBinary = "java/lang/Object";
         if (!isProxy) {
@@ -13372,6 +13659,26 @@ static std::vector<P7Peer> p7DerivePeers(
             glue.throwsUnconditionally =
                 leaf.stmts.size() == 1 && leaf.stmts[0] &&
                 leaf.stmts[0]->kind == aster::TJStmtKind::Throw;
+            {
+                // R4: exact-match intrinsic. Owner/member/
+                // signature plus the whitespace-normalized body
+                // must all match; anything else keeps the
+                // generic JNI leaf path (fail-closed).
+                std::string norm;
+                for (char c : leaf.raw)
+                    if (c != ' ' && c != '\t' && c != '\n' &&
+                        c != '\r')
+                        norm.push_back(c);
+                glue.intrinsicUiThread =
+                    leaf.owner == "流程处理" &&
+                    leaf.member == "是否处于主线程" &&
+                    leaf.kind == "method" && leaf.isStatic &&
+                    leaf.params.empty() &&
+                    leaf.returnDesc == "Z" &&
+                    norm == "returnThread.currentThread()=="
+                            "android.os.Looper.getMainLooper()"
+                            ".getThread();";
+            }
             peer.leafGlues.push_back(glue);
         }
         // P7d injected @code member methods/constructors/clinit:
@@ -14082,6 +14389,38 @@ static std::vector<P7Peer> p7DerivePeers(
     }
     // Rewrite native leaf method bodies to call the JNI glue, and
     // declare the glue functions external for the bootstrap TU.
+    // Erased generic leaf arguments (bench 集合 2026-12-15): a
+    // 模板类型1 parameter degrades to a Ljava/lang/Object; leaf
+    // descriptor, but the instantiation's native method
+    // （集合<文本>.添加成员） still receives a native 文本 char* /
+    // scalar. Packing that raw as a jobject crashes ART, and the
+    // erased return （取成员） handed a jstring back as a native
+    // 文本. The rewrite therefore converts at the instantiation
+    // boundary, mirroring t_lowering convertValue's 对象-slot
+    // crossings, except transiently: local-ref variants deleted
+    // after the glue call, because the global-ref forms leak one
+    // global ref per element (100k bench adds would overflow the
+    // global table, the exception-slot failure shape). Kind codes
+    // match convertValue: int family 0=Integer 1=Long 2=Boolean
+    // 3=Character 4=Byte 5=Short; float family 0=Float 1=Double.
+    std::set<std::string> conversionExternals;
+    auto boxKindOf = [](Ty ty) -> int {
+        switch (ty.k) {
+        case Ty::I32: return 0;
+        case Ty::I64: return 1;
+        case Ty::Bool: return 2;
+        case Ty::U16: case Ty::Char: return 3;
+        case Ty::I8: return 4;
+        case Ty::I16: return 5;
+        default: return -1;
+        }
+    };
+    auto mkCastTo = [](E value, Ty ty) {
+        E cast(new Expr(Expr::Cast));
+        cast->ty = ty;
+        cast->a = std::move(value);
+        return cast;
+    };
     for (const P7Peer& peer : peers) {
         for (const P7LeafGlue& glue : peer.leafGlues) {
             if (glue.synthetic) {
@@ -14122,12 +14461,65 @@ static std::vector<P7Peer> p7DerivePeers(
                 result.functions.push_back(std::move(ext));
                 continue;
             }
+            // Native symbol of the leaf method (t_lowering
+            // methodSymbol): __aster_cn_method_<hex owner>_<part>,
+            // where part is _get_/_set_<hex member> for properties,
+            // the readable operator suffix for operators (opSuffix
+            // in t_lowering, mirrored here), else <hex member>.
+            // A generic owner's native bodies live on its
+            // instantiations （集合<文本>, 集合<对象>, ...), whose
+            // hex owner extends hex(owner + "<"); matching only the
+            // template symbol found no body for every generic proxy
+            // leaf （集合/哈希表/双端队列/栈/并发集合/遍历器...: 62
+            // "found no native method body" notes in the bench log)
+            // and left the placeholder trap in place, so collection
+            // calls were native no-ops (0 ms, checksum 0).
+            std::string memberPart;
+            if (glue.kind == "property-read")
+                memberPart = "_get_" +
+                    aster::cnMangleSymbolPart(glue.member);
+            else if (glue.kind == "property-write")
+                memberPart = "_set_" +
+                    aster::cnMangleSymbolPart(glue.member);
+            else {
+                static const std::map<std::string, std::string>
+                    kOpSuffix = {
+                        {"=", "op_assign_convert"},
+                        {"==", "op_equals"}, {"!=", "op_not_equals"},
+                        {"?", "op_contains"}, {"[]", "op_index"},
+                        {"[]=", "op_index_assign"}, {"+", "op_add"},
+                        {"-", "op_sub"}, {"*", "op_mul"},
+                        {"/", "op_div"}, {"%", "op_mod"},
+                        {"^", "op_xor"}, {"<", "op_less"},
+                        {">", "op_greater"}, {"<=", "op_less_equal"},
+                        {">=", "op_greater_equal"}};
+                auto op = kOpSuffix.find(glue.member);
+                memberPart = "_" + (op != kOpSuffix.end()
+                    ? op->second
+                    : aster::cnMangleSymbolPart(glue.member));
+            }
             std::string symbol = "__aster_cn_method_" +
-                                 aster::cnMangleSymbolPart(glue.owner);
-            if (glue.kind == "property-read") symbol += "_get_";
-            else if (glue.kind == "property-write") symbol += "_set_";
-            else symbol += "_";
-            symbol += aster::cnMangleSymbolPart(glue.member);
+                                 aster::cnMangleSymbolPart(glue.owner) +
+                                 memberPart;
+            std::string genericPrefix = "__aster_cn_method_" +
+                aster::cnMangleSymbolPart(glue.owner + "<");
+            auto suffixMatches = [&](const std::string& name) {
+                // memberPart at the end, optionally followed by
+                // the overload arity suffix _<digits> t_lowering
+                // appends to later same-name methods.
+                if (name.size() < memberPart.size()) return false;
+                size_t at = name.rfind(memberPart);
+                if (at == std::string::npos) return false;
+                std::string tail =
+                    name.substr(at + memberPart.size());
+                if (tail.empty()) return true;
+                if (tail.size() < 2 || tail[0] != '_') return false;
+                for (size_t i = 1; i < tail.size(); i++)
+                    if (!std::isdigit(
+                            static_cast<unsigned char>(tail[i])))
+                        return false;
+                return true;
+            };
             // Code-member glue rewrites the placeholder external
             // itself into a defined function calling the JNI glue
             // (native call sites already call that symbol).
@@ -14147,14 +14539,23 @@ static std::vector<P7Peer> p7DerivePeers(
                 }
             }
             int rewritten = 0;
+            int rewrittenGeneric = 0;
             for (auto& fn : result.functions) {
+                bool genericInstantiation = false;
                 if (glue.kind == "code-member") {
                     if (!memberSymbols.count(fn.name)) continue;
                 } else {
                     if (fn.external) continue;
-                    if (fn.name != symbol &&
-                        fn.name.rfind(symbol + "_", 0) != 0)
+                    if (fn.name == symbol ||
+                        (fn.name.rfind(symbol + "_", 0) == 0 &&
+                         suffixMatches(fn.name))) {
+                        // Template-owner body itself.
+                    } else if (fn.name.rfind(genericPrefix, 0) == 0 &&
+                               suffixMatches(fn.name)) {
+                        genericInstantiation = true;
+                    } else {
                         continue;
+                    }
                 }
                 if (fn.params.size() !=
                     glue.paramDescs.size() + (glue.hasSelf ? 1 : 0))
@@ -14165,45 +14566,183 @@ static std::vector<P7Peer> p7DerivePeers(
                 // Native .t types (文本 = Ty::string, class refs =
                 // ptr<sid>) cross to the glue's descriptor types
                 // (ptr) through explicit casts; representation is
-                // one machine word either way.
+                // one machine word either way. The exception is an
+                // erased Ljava/lang/Object; slot (generic leaf):
+                // a native 文本/scalar there is not a jobject, so
+                // convert transiently (see conversionExternals
+                // above) and delete the local ref after the call.
                 std::vector<Ty> glueTys;
                 if (glue.hasSelf) glueTys.push_back(Ty::Ptr);
                 for (const std::string& pd : glue.paramDescs)
                     glueTys.push_back(p7TyOfDesc(pd));
+                std::vector<Stmt> body;
+                std::vector<std::string> convTemps;
                 for (size_t pi2 = 0; pi2 < fn.params.size(); pi2++) {
                     E arg(new Expr(Expr::Var));
                     arg->name = fn.params[pi2];
+                    size_t paramIndex =
+                        pi2 - (glue.hasSelf ? 1 : 0);
+                    bool erasedObject =
+                        pi2 >= (glue.hasSelf ? 1u : 0u) &&
+                        paramIndex < glue.paramDescs.size() &&
+                        glue.paramDescs[paramIndex] ==
+                            "Ljava/lang/Object;" &&
+                        pi2 < fn.paramTypes.size();
+                    Ty paramTy = pi2 < fn.paramTypes.size()
+                                     ? fn.paramTypes[pi2]
+                                     : Ty::Ptr;
+                    if (erasedObject && paramTy.isString) {
+                        std::string temp = "__aster_cn_leaf_conv_" +
+                                           std::to_string(pi2);
+                        E conv(new Expr(Expr::Call));
+                        conv->name =
+                            "__aster_cn_t_text_to_object_local";
+                        conv->sourceName = glue.member;
+                        conv->args.push_back(
+                            mkCastTo(std::move(arg), Ty::Ptr));
+                        conversionExternals.insert(conv->name);
+                        Stmt let(Stmt::Let);
+                        let.name = temp;
+                        let.ty = Ty::Ptr;
+                        let.isPtr = true;
+                        let.expr = std::move(conv);
+                        body.push_back(std::move(let));
+                        convTemps.push_back(temp);
+                        E var(new Expr(Expr::Var));
+                        var->name = temp;
+                        call->args.push_back(std::move(var));
+                        continue;
+                    }
+                    int boxKind = erasedObject
+                                      ? boxKindOf(paramTy)
+                                      : -1;
+                    bool boxFloat = erasedObject &&
+                                    (paramTy.k == Ty::F32 ||
+                                     paramTy.k == Ty::F64);
+                    if (boxKind >= 0 || boxFloat) {
+                        std::string temp = "__aster_cn_leaf_conv_" +
+                                           std::to_string(pi2);
+                        E conv(new Expr(Expr::Call));
+                        conv->name = boxFloat
+                            ? "__aster_cn_t_box_float_local"
+                            : "__aster_cn_t_box_int_local";
+                        conv->sourceName = glue.member;
+                        if (paramTy.k == Ty::Bool)
+                            arg = mkCastTo(std::move(arg), Ty::I32);
+                        conv->args.push_back(mkCastTo(
+                            std::move(arg),
+                            boxFloat ? Ty::F64 : Ty::I64));
+                        E kind(new Expr(Expr::Num,
+                            static_cast<uint64_t>(
+                                boxFloat
+                                    ? (paramTy.k == Ty::F32 ? 0 : 1)
+                                    : boxKind)));
+                        conv->args.push_back(std::move(kind));
+                        conversionExternals.insert(conv->name);
+                        Stmt let(Stmt::Let);
+                        let.name = temp;
+                        let.ty = Ty::Ptr;
+                        let.isPtr = true;
+                        let.expr = std::move(conv);
+                        body.push_back(std::move(let));
+                        convTemps.push_back(temp);
+                        E var(new Expr(Expr::Var));
+                        var->name = temp;
+                        call->args.push_back(std::move(var));
+                        continue;
+                    }
                     if (pi2 < fn.paramTypes.size() &&
                         pi2 < glueTys.size() &&
                         (!(fn.paramTypes[pi2] == glueTys[pi2]) ||
                          fn.paramTypes[pi2].ew != glueTys[pi2].ew)) {
-                        E cast(new Expr(Expr::Cast));
-                        cast->ty = glueTys[pi2];
-                        cast->a = std::move(arg);
-                        arg = std::move(cast);
+                        arg = mkCastTo(std::move(arg),
+                                       glueTys[pi2]);
                     }
                     call->args.push_back(std::move(arg));
                 }
-                Stmt stmt(glue.retDesc == "V" ? Stmt::Expr
-                                              : Stmt::Return);
-                stmt.expr = std::move(call);
-                if (glue.retDesc != "V" &&
-                    (!(fn.retType == p7TyOfDesc(glue.retDesc)) ||
-                     fn.retType.ew != p7TyOfDesc(glue.retDesc).ew)) {
-                    E cast(new Expr(Expr::Cast));
-                    cast->ty = fn.retType;
-                    cast->a = std::move(stmt.expr);
-                    stmt.expr = std::move(cast);
+                E result = std::move(call);
+                if (glue.retDesc == "Ljava/lang/Object;" &&
+                    fn.retType.isString) {
+                    E conv(new Expr(Expr::Call));
+                    conv->name = "__aster_cn_t_object_to_text";
+                    conv->sourceName = glue.member;
+                    conv->args.push_back(
+                        mkCastTo(std::move(result), Ty::Ptr));
+                    conversionExternals.insert(conv->name);
+                    result = mkCastTo(std::move(conv),
+                                      Ty::string());
+                } else if (glue.retDesc == "Ljava/lang/Object;" &&
+                           (boxKindOf(fn.retType) >= 0 ||
+                            fn.retType.k == Ty::F32 ||
+                            fn.retType.k == Ty::F64)) {
+                    bool unboxFloat = fn.retType.k == Ty::F32 ||
+                                      fn.retType.k == Ty::F64;
+                    E conv(new Expr(Expr::Call));
+                    conv->name = unboxFloat
+                        ? "__aster_cn_t_unbox_float"
+                        : "__aster_cn_t_unbox_int";
+                    conv->sourceName = glue.member;
+                    conv->args.push_back(
+                        mkCastTo(std::move(result), Ty::Ptr));
+                    E kind(new Expr(Expr::Num,
+                        static_cast<uint64_t>(
+                            unboxFloat
+                                ? (fn.retType.k == Ty::F32 ? 0 : 1)
+                                : boxKindOf(fn.retType))));
+                    conv->args.push_back(std::move(kind));
+                    conversionExternals.insert(conv->name);
+                    result = mkCastTo(std::move(conv),
+                                      fn.retType);
+                } else if (glue.retDesc != "V" &&
+                           (!(fn.retType ==
+                              p7TyOfDesc(glue.retDesc)) ||
+                            fn.retType.ew !=
+                                p7TyOfDesc(glue.retDesc).ew)) {
+                    result = mkCastTo(std::move(result),
+                                      fn.retType);
                 }
-                fn.body.clear();
-                fn.body.push_back(std::move(stmt));
-                fn.external = false;
                 if (glue.retDesc == "V") {
-                    Stmt ret(Stmt::Return);
-                    fn.body.push_back(std::move(ret));
+                    Stmt stmt(Stmt::Expr);
+                    stmt.expr = std::move(result);
+                    body.push_back(std::move(stmt));
+                } else {
+                    Stmt let(Stmt::Let);
+                    let.name = "__aster_cn_leaf_result";
+                    let.ty = fn.retType;
+                    let.isPtr = fn.retType.k == Ty::Ptr;
+                    let.isBool = fn.retType == Ty::Bool;
+                    let.expr = std::move(result);
+                    body.push_back(std::move(let));
                 }
+                for (const std::string& temp : convTemps) {
+                    E del(new Expr(Expr::Call));
+                    del->name = "__aster_cn_t_delete_local_ref";
+                    del->sourceName = glue.member;
+                    E var(new Expr(Expr::Var));
+                    var->name = temp;
+                    del->args.push_back(std::move(var));
+                    conversionExternals.insert(del->name);
+                    Stmt stmt(Stmt::Expr);
+                    stmt.expr = std::move(del);
+                    body.push_back(std::move(stmt));
+                }
+                Stmt ret(Stmt::Return);
+                if (glue.retDesc != "V") {
+                    E var(new Expr(Expr::Var));
+                    var->name = "__aster_cn_leaf_result";
+                    ret.expr = std::move(var);
+                }
+                body.push_back(std::move(ret));
+                fn.body = std::move(body);
+                fn.external = false;
                 rewritten++;
+                if (genericInstantiation) rewrittenGeneric++;
             }
+            if (rewrittenGeneric > 0)
+                std::cerr << "aster build-t-apk: leaf glue for "
+                          << glue.owner << "." << glue.member
+                          << " rewrote " << rewrittenGeneric
+                          << " generic instantiation(s)\n";
             if (rewritten == 0)
                 std::cerr << "aster build-t-apk: note: leaf glue for "
                           << glue.owner << "." << glue.member
@@ -14231,6 +14770,53 @@ static std::vector<P7Peer> p7DerivePeers(
                             p7TyOfDesc(glue.paramDescs[i]));
             result.functions.push_back(std::move(ext));
         }
+    }
+    // Declare the erased-generic conversion externals the rewrite
+    // referenced (bootstrap-supplied, p7IsEmbeddedExternal), unless
+    // lowering already declared them for an 对象-slot crossing.
+    for (const std::string& name : conversionExternals) {
+        bool declared = false;
+        for (const auto& fn : result.functions)
+            if (fn.name == name) declared = true;
+        if (declared) continue;
+        Function ext;
+        ext.name = name;
+        ext.external = true;
+        ext.sourceName = name;
+        std::vector<Ty> params;
+        if (name == "__aster_cn_t_box_int_local" ||
+            name == "__aster_cn_t_unbox_int")
+            params = {name == "__aster_cn_t_box_int_local"
+                          ? Ty::I64
+                          : Ty::Ptr,
+                      Ty::I32};
+        else if (name == "__aster_cn_t_box_float_local" ||
+                 name == "__aster_cn_t_unbox_float")
+            params = {name == "__aster_cn_t_box_float_local"
+                          ? Ty::F64
+                          : Ty::Ptr,
+                      Ty::I32};
+        else
+            params = {Ty::Ptr};
+        ext.retType = name == "__aster_cn_t_delete_local_ref"
+                          ? Ty::Void
+                      : name == "__aster_cn_t_unbox_int" ? Ty::I64
+                      : name == "__aster_cn_t_unbox_float"
+                          ? Ty::F64
+                          : Ty::Ptr;
+        ext.returnPtr = ext.retType.k == Ty::Ptr;
+        for (size_t i = 0; i < params.size(); i++) {
+            ext.params.push_back("a" + std::to_string(i));
+            ext.paramTypes.push_back(params[i]);
+            ext.paramPtr.push_back(params[i].k == Ty::Ptr);
+            ext.paramBool.push_back(params[i] == Ty::Bool);
+            ext.paramDims.emplace_back();
+            ext.paramFuncSig.emplace_back();
+            ext.paramIsFunc.push_back(false);
+            ext.paramReturnFuncSig.emplace_back();
+            ext.paramReturnIsFunc.push_back(false);
+        }
+        result.functions.push_back(std::move(ext));
     }
     {
         std::set<std::tuple<std::string, std::string, unsigned>> keys;
@@ -14270,7 +14856,8 @@ static std::vector<P7Peer> p7DerivePeers(
 // (JNINativeInterface index * 8, NDK jni.h; asserted by
 // tools/check-p4-jni-offsets.py): FindClass 48, IsAssignableFrom
 // 88, ExceptionOccurred 120, ExceptionClear 136, NewGlobalRef
-// 168, DeleteGlobalRef 176, NewObjectA 240, GetObjectClass 248,
+// 168, DeleteGlobalRef 176, DeleteLocalRef 184,
+// NewObjectA 240, GetObjectClass 248,
 // GetMethodID 264, CallObjectMethodA 288, CallBooleanMethodA
 // 312, CallIntMethodA 408, CallLongMethodA 432, CallVoidMethodA
 // 504, GetFieldID 752, GetBooleanField 768, GetIntField 800,
@@ -14297,7 +14884,8 @@ static std::string p7EmbeddedBootstrap(
 // join, monitor enter/exit, class-of. JNI offsets (index*8,
 // NDK jni.h, asserted by check-p4-jni-offsets.py): FindClass 48,
 // ExceptionOccurred 120, ExceptionClear 136, NewGlobalRef 168,
-// DeleteGlobalRef 176, NewObjectA 240, GetObjectClass 248,
+// DeleteGlobalRef 176, DeleteLocalRef 184,
+// NewObjectA 240, GetObjectClass 248,
 // GetMethodID 264, CallObjectMethodA 288, CallBooleanMethodA
 // 312, CallVoidMethodA 504, GetFieldID 752, GetLongField 776,
 // GetStaticMethodID 904, CallStaticObjectMethodA 928,
@@ -14308,7 +14896,15 @@ static std::string p7EmbeddedBootstrap(
 // offset 32.
 let g_p7_runnable_class: ptr = 0;
 let g_p7_runnable_table: u8[24] = 0;
-let g_p7_env_out: u8[8] = 0;
+// Bench 2026-12-15 (collection vs Tiecode 7 ms): every leaf
+// glue / conversion called p7_env_current, which ran
+// AttachCurrentThread through a shared global out slot --
+// hundreds of thousands of attaches per bench item, and a
+// cross-thread race on the slot. The env is cached per
+// thread (TLS dies with the thread, so it cannot go stale
+// across detach), and the attach out slot is TLS too.
+tls let g_p7_env_tls: ptr = ptr(0);
+tls let g_p7_env_out: u8[8] = 0;
 let g_p7_name_buf: u8[512] = 0;
 fn p7_str_eq(a: ptr, b: ptr) : i32 {
     let z: ptr = 0;
@@ -14323,6 +14919,7 @@ fn p7_str_eq(a: ptr, b: ptr) : i32 {
 }
 fn p7_env_current() : ptr {
     let z: ptr = 0;
+    if (g_p7_env_tls != z) { return g_p7_env_tls; }
     if (g_p4_vm == z) { return g_p4_env; }
     let table: ptr = load_ptr(g_p4_vm);
     let attach: fn(ptr, ptr, ptr) : i32 = load_ptr(table + 32);
@@ -14330,6 +14927,7 @@ fn p7_env_current() : ptr {
     let r: i32 = attach(g_p4_vm, g_p7_env_out, z);
     let env: ptr = load_ptr(g_p7_env_out);
     if (r != 0 || env == z) { return g_p4_env; }
+    g_p7_env_tls = env;
     return env;
 }
 fn p7_java_of_native(native: ptr) : ptr {
@@ -14424,6 +15022,11 @@ fn p7_proxy_receiver(env: ptr, native: ptr, binary: ptr,
 // Activity at peer creation; peers without the field probe
 // fail with a cleared exception and are untouched, and a
 // context set by a @code constructor is never overwritten.
+// p4_check MUST come first in the fid test below: ||
+// short-circuits, so `fid == z || p4_check(...)` returned
+// with the NoSuchFieldError still pending on peers without
+// a context field (bench 2026-12-14: ART abort "No pending
+// exception expected" at the next JNI call).
 // GetObjectField index 95 offset 760, SetObjectField index
 // 104 offset 832 (NDK jni.h, asserted by
 // check-p4-jni-offsets.py).
@@ -14433,7 +15036,7 @@ fn p7_seed_context_field(env: ptr, peer: ptr, cls: ptr) : void {
     let get_field: fn(ptr, ptr, ptr, ptr) : ptr = p4_fn(env, 752);
     let fid: ptr = get_field(env, cls, "context",
                              "Landroid/content/Context;");
-    if (fid == z || p4_check(env) != 0) { return; }
+    if (p4_check(env) != 0 || fid == z) { return; }
     let get_obj: fn(ptr, ptr, ptr) : ptr = p4_fn(env, 760);
     let cur: ptr = get_obj(env, peer, fid);
     if (p4_check(env) != 0 || cur != z) { return; }
@@ -14477,8 +15080,8 @@ fn p7_runnable_register(env: ptr) : i32 {
         p7_note_exc(env);
         return 0;
     }
-    p7_native_set(g_p7_runnable_table, 0, "run", "()V",
-                  ptr(p7_runnable_run));
+    let rn: i32 = p7_native_set(g_p7_runnable_table, 0, "run",
+                                "()V", ptr(p7_runnable_run));
     if (p7_register(env, gcls, g_p7_runnable_table, 1) == 0) {
         p4_show_log("p7 submit: Runnable RegisterNatives FAILED");
         return 0;
@@ -14885,6 +15488,73 @@ fn __aster_cn_t_text_to_object(text: ptr) : ptr {
     }
     return p7_global_ref(env, p7_jstring(env, text));
 }
+// Transient form for an erased generic leaf argument
+// (集合<文本>.添加成员): a local ref the caller deletes after
+// the leaf call. The global form above leaks one global ref per
+// element and overflows the global table at bench scale.
+fn __aster_cn_t_text_to_object_local(text: ptr) : ptr {
+    let z: ptr = 0;
+    if (text == z) { return z; }
+    let env: ptr = p7_env_current();
+    if (env == z) {
+        p4_show_log("p7 text-to-object-local: no JNIEnv, null");
+        return z;
+    }
+    return p7_note_known_ref(p7_jstring(env, text));
+}
+fn __aster_cn_t_delete_local_ref(obj: ptr) : void {
+    let z: ptr = 0;
+    if (obj == z) { return; }
+    let env: ptr = p7_env_current();
+    if (env == z) { return; }
+    // DeleteLocalRef index 23 offset 184 (NDK jni.h, asserted by
+    // check-p4-jni-offsets.py).
+    let del: fn(ptr, ptr) : void = p4_fn(env, 184);
+    del(env, obj);
+}
+// Proxy auto-create constructor (变量 表 : 集合<文本>): new the
+// @指代类 target through its public no-arg constructor (checked
+// at compile time against the binding table; the per-class
+// __aster_cn_t_new_proxy_* wrappers are generated beside the
+// peer glue). The result is a global ref: the variable may live
+// across event invocations. Failure logs the binary name and
+// answers null, never a bogus reference.
+fn p7_new_proxy_object(binary: ptr) : ptr {
+    let z: ptr = 0;
+    let env: ptr = p7_env_current();
+    if (env == z) {
+        p4_show_log("p7 new proxy object: no JNIEnv, null");
+        return z;
+    }
+    let cls: ptr = p4_find_class(env, binary);
+    if (cls == z) {
+        let pos: i32 = 0;
+        pos = p7_copy_str(g_p7_fail_buf, pos,
+            "p7 new proxy object: class not found for ");
+        pos = p7_copy_str(g_p7_fail_buf, pos, binary);
+        p4_show_log(g_p7_fail_buf);
+        return z;
+    }
+    let ctor: ptr = p4_method(env, cls, "<init>", "()V");
+    if (ctor == z) {
+        let pos: i32 = 0;
+        pos = p7_copy_str(g_p7_fail_buf, pos,
+            "p7 new proxy object: no no-arg constructor for ");
+        pos = p7_copy_str(g_p7_fail_buf, pos, binary);
+        p4_show_log(g_p7_fail_buf);
+        return z;
+    }
+    let obj: ptr = p4_new_object(env, cls, ctor, g_p7_args);
+    if (obj == z) {
+        let pos: i32 = 0;
+        pos = p7_copy_str(g_p7_fail_buf, pos,
+            "p7 new proxy object: constructor failed for ");
+        pos = p7_copy_str(g_p7_fail_buf, pos, binary);
+        p4_show_log(g_p7_fail_buf);
+        return z;
+    }
+    return p7_global_ref(env, obj);
+}
 fn p7_dup_jstring(env: ptr, str_obj: ptr) : ptr {
     let z: ptr = 0;
     if (str_obj == z) { return ""; }
@@ -14938,13 +15608,8 @@ fn __aster_cn_t_object_to_text(obj: ptr) : ptr {
     }
     return p7_dup_jstring(env, str_obj);
 }
-fn __aster_cn_t_box_int(v: i64, kind: i32) : ptr {
+fn p7_box_int_obj(env: ptr, v: i64, kind: i32) : ptr {
     let z: ptr = 0;
-    let env: ptr = p7_env_current();
-    if (env == z) {
-        p4_show_log("p7 box-int: no JNIEnv, null");
-        return z;
-    }
     let class_name: ptr = "java/lang/Integer";
     let desc: ptr = "(I)Ljava/lang/Integer;";
     if (kind == 1) {
@@ -14984,15 +15649,30 @@ fn __aster_cn_t_box_int(v: i64, kind: i32) : ptr {
         p7_note_exc(env);
         return z;
     }
-    return p7_global_ref(env, boxed);
+    return boxed;
 }
-fn __aster_cn_t_box_float(v: f64, kind: i32) : ptr {
+fn __aster_cn_t_box_int(v: i64, kind: i32) : ptr {
     let z: ptr = 0;
     let env: ptr = p7_env_current();
     if (env == z) {
-        p4_show_log("p7 box-float: no JNIEnv, null");
+        p4_show_log("p7 box-int: no JNIEnv, null");
         return z;
     }
+    return p7_global_ref(env, p7_box_int_obj(env, v, kind));
+}
+// Transient form for an erased generic leaf argument, like
+// __aster_cn_t_text_to_object_local: local ref, caller deletes.
+fn __aster_cn_t_box_int_local(v: i64, kind: i32) : ptr {
+    let z: ptr = 0;
+    let env: ptr = p7_env_current();
+    if (env == z) {
+        p4_show_log("p7 box-int-local: no JNIEnv, null");
+        return z;
+    }
+    return p7_note_known_ref(p7_box_int_obj(env, v, kind));
+}
+fn p7_box_float_obj(env: ptr, v: f64, kind: i32) : ptr {
+    let z: ptr = 0;
     let class_name: ptr = "java/lang/Double";
     let desc: ptr = "(D)Ljava/lang/Double;";
     if (kind == 0) {
@@ -15021,7 +15701,25 @@ fn __aster_cn_t_box_float(v: f64, kind: i32) : ptr {
         p7_note_exc(env);
         return z;
     }
-    return p7_global_ref(env, boxed);
+    return boxed;
+}
+fn __aster_cn_t_box_float(v: f64, kind: i32) : ptr {
+    let z: ptr = 0;
+    let env: ptr = p7_env_current();
+    if (env == z) {
+        p4_show_log("p7 box-float: no JNIEnv, null");
+        return z;
+    }
+    return p7_global_ref(env, p7_box_float_obj(env, v, kind));
+}
+fn __aster_cn_t_box_float_local(v: f64, kind: i32) : ptr {
+    let z: ptr = 0;
+    let env: ptr = p7_env_current();
+    if (env == z) {
+        p4_show_log("p7 box-float-local: no JNIEnv, null");
+        return z;
+    }
+    return p7_note_known_ref(p7_box_float_obj(env, v, kind));
 }
 fn __aster_cn_t_unbox_int(obj: ptr, kind: i32) : i64 {
     let z: ptr = 0;
@@ -15148,11 +15846,48 @@ fn __aster_cn_t_unbox_float(obj: ptr, kind: i32) : f64 {
     return out;
 }
 
+// Register-table slim (2026-12-14): p7_register_<i> and its
+// class/table globals live in their own TU (registerOut) so the
+// driver can regenerate them after the joint peer fixpoint
+// converges, with only the kept forwarding-glue entries. Dead
+// entries otherwise ship their fill code plus name/descriptor
+// strings even though the weak-patched null glue makes
+// p7_native_set skip them at runtime. keptGlueFilter=nullptr
+// emits every entry (first pass / opt-outs). Glue addresses
+// cross the TU boundary through <glue>_addr() accessors in the
+// main bootstrap: ptr(extern fn) is refused by the language,
+// and the accessor's address-taken reference is exactly the
+// weak-patch site the joint pass nulls for pruned glue.
 static std::string p7PeerBootstrap(
         const std::vector<P7Peer>& peers,
         const P7DegradeResult& degrade,
-        const std::string& packageBinary) {
+        const std::string& packageBinary,
+        std::string* registerOut = nullptr,
+        const std::set<std::string>* keptGlueFilter = nullptr,
+        const std::vector<P7ProxyNew>* proxyNews = nullptr) {
     std::string out;
+    std::string reg;
+    if (registerOut) {
+        reg += "// P7 peer registration (generated; own TU, see "
+               "p7PeerBootstrap)\n"
+               "extern fn p7_fill_common(table: ptr, blob: ptr, "
+               "addrs: ptr, count: i32) : i32;\n"
+               "extern fn p7_register_common(env: ptr, "
+               "class_slot: ptr, binary: ptr, table: ptr, "
+               "fill: ptr) : i32;\n"
+               "extern fn p7_native_release(env: ptr, clazz: ptr, "
+               "handle: i64) : void;\n";
+        std::set<std::string> addrDeclared;
+        for (const auto& peer : peers)
+            for (const auto& pm : peer.methods) {
+                if (keptGlueFilter &&
+                    !keptGlueFilter->count(pm.glueFn))
+                    continue;
+                if (addrDeclared.insert(pm.glueFn).second)
+                    reg += "extern fn " + pm.glueFn +
+                           "(env: ptr) : void;\n";
+            }
+    }
     out += "// P7a peer glue (generated; see p7DerivePeers)\n";
     bool needStringDup = false;
     for (const auto& peer : peers) {
@@ -15173,9 +15908,11 @@ static std::string p7PeerBootstrap(
     // td_alloc is always referenced by p7_note_exc's message
     // capture (P7g), not only by string duplication.
     out += "extern fn td_alloc(size: i64) : ptr;\n";
+    out += "extern fn td_task_is_ui_thread() : i32;\n";
     // P7e lowering-defined primitives the bootstrap references:
     // pending-exception slot + by-name event registry.
     out += "extern fn __aster_cn_t_exc_set(obj: ptr) : void;\n"
+           "extern fn __aster_cn_t_exc_object_peek() : ptr;\n"
            "extern fn __aster_cn_t_exc_set_message(msg: ptr) : void;\n"
            "extern fn __aster_cn_t_exc_clear() : void;\n"
            "extern fn __aster_cn_t_event_lookup_fn(name: ptr, "
@@ -15316,11 +16053,25 @@ fn p7_note_exc(env: ptr) : void {
     // P7e: keep the throwable in the pending-exception slot
     // (global ref) so a paired try/catch segment and
     // 取俘获异常 observe it after the JNI exception clears.
+    // The slot owns its global ref: overwriting it without
+    // DeleteGlobalRef leaked one ref per throw (bench
+    // 2026-12-15: 50,792 NPE global refs, table overflow
+    // abort). Release the previous slot ref first, then
+    // clear the slot so a failed NewGlobalRef cannot leave
+    // a dangling ref behind. Clear the JNI exception before
+    // NewGlobalRef (not in the pending-exception safe list);
+    // the local throwable ref stays valid after the clear.
+    let clear: fn(ptr) : void = p4_fn(env, 136);
+    clear(env);
+    let old_ref: ptr = __aster_cn_t_exc_object_peek();
+    if (old_ref != z) {
+        let del_global: fn(ptr, ptr) : void = p4_fn(env, 176);
+        del_global(env, old_ref);
+        __aster_cn_t_exc_clear();
+    }
     let new_global: fn(ptr, ptr) : ptr = p4_fn(env, 168);
     let exc_ref: ptr = new_global(env, exc);
     if (exc_ref != z) { __aster_cn_t_exc_set(p7_note_known_ref(exc_ref)); }
-    let clear: fn(ptr) : void = p4_fn(env, 136);
-    clear(env);
     pos = p7_copy_str(g_p7_exc, 0, "unknown");
     let get_class: fn(ptr, ptr) : ptr = p4_fn(env, 248);
     let exc_cls: ptr = get_class(env, exc);
@@ -15474,11 +16225,93 @@ fn p7_register(env: ptr, cls: ptr, table: ptr, count: i32) : i32 {
     }
     return 1;
 }
-fn p7_native_set(table: ptr, i: i32, name: ptr, sig: ptr, fn_ptr: ptr) : void {
+// Compact table fill (joint peer reachability 2026-12-14): a
+// forwarding glue the joint DEX/native reachability pruned has
+// its address-taken slot weak-patched to null; skip it without
+// consuming a slot so RegisterNatives never sees a null fn_ptr
+// or a name whose DEX method was pruned. Returns the next slot.
+fn p7_native_set(table: ptr, i: i32, name: ptr, sig: ptr, fn_ptr: ptr) : i32 {
+    let z: ptr = 0;
+    if (fn_ptr == z) { return i; }
     let e: ptr = table + i * 24;
     *(e + 0) = name;
     *(e + 8) = sig;
     *(e + 16) = fn_ptr;
+    return i + 1;
+}
+// Slim (2026-12-14): data-driven table fill. Each peer's entries
+// are one packed blob ("name|sig|name|sig...") plus an address
+// table whose slots are the weak-patch sites for pruned glue
+// (null slots skip, same semantics as p7_native_set above).
+// Replaces per-entry fill code (~104 B/entry) and the per-glue
+// _addr() accessors (40 B each).
+fn p7_fill_common(table: ptr, blob: ptr, addrs: ptr, count: i32) : i32 {
+    let tn: i32 = 0;
+    let pos: i64 = 0;
+    let name_buf: u8[256] = 0;
+    let sig_buf: u8[256] = 0;
+    let i: i32 = 0;
+    while (i < count) {
+        let n: i64 = 0;
+        while (load_u8(blob + i32(pos)) != 124) {
+            store_u8(ptr(&name_buf[0]) + i32(n), load_u8(blob + i32(pos)));
+            n = n + 1;
+            pos = pos + 1;
+        }
+        store_u8(ptr(&name_buf[0]) + i32(n), 0);
+        pos = pos + 1;
+        n = 0;
+        while (load_u8(blob + i32(pos)) != 0 &&
+               load_u8(blob + i32(pos)) != 124) {
+            store_u8(ptr(&sig_buf[0]) + i32(n), load_u8(blob + i32(pos)));
+            n = n + 1;
+            pos = pos + 1;
+        }
+        store_u8(ptr(&sig_buf[0]) + i32(n), 0);
+        if (load_u8(blob + i32(pos)) == 124) { pos = pos + 1; }
+        tn = p7_native_set(table, tn, ptr(&name_buf[0]),
+                           ptr(&sig_buf[0]),
+                           load_ptr(addrs + i * 8));
+        i = i + 1;
+    }
+    return tn;
+}
+// Shared peer registration (slim 2026-12-14): every
+// p7_register_<i> used to carry this FindClass/global-ref/
+// RegisterNatives sequence inline (~516 B base each, 12 kept
+// in the template). The per-peer register TU now emits only a
+// table-fill function plus a one-line wrapper naming its class
+// slot, binary name and table. fill is a fn(ptr) : i32 table
+// fill, or null for a static holder (no natives to bind).
+// Failure logs name the binary class; the per-peer tName
+// messages the inline form printed are gone (debug-log only).
+fn p7_register_common(env: ptr, class_slot: ptr, binary: ptr,
+                      table: ptr, fill: ptr) : i32 {
+    let z: ptr = 0;
+    if (load_ptr(class_slot) != z) { return 1; }
+    let find_class: fn(ptr, ptr) : ptr = p4_fn(env, 48);
+    let cls: ptr = find_class(env, binary);
+    if (cls == z || p7_exc_pending(env) != 0) {
+        p7_note_exc(env);
+        p4_show_log(binary);
+        return 0;
+    }
+    let new_global: fn(ptr, ptr) : ptr = p4_fn(env, 168);
+    let gcls: ptr = new_global(env, cls);
+    if (gcls == z || p7_exc_pending(env) != 0) {
+        p7_note_exc(env);
+        return 0;
+    }
+    if (fill != z) {
+        let fill_fn: fn(ptr) : i32 = fill;
+        let tn: i32 = fill_fn(table);
+        if (p7_register(env, gcls, table, tn) == 0) {
+            p4_show_log(binary);
+            return 0;
+        }
+    }
+    *(class_slot) = gcls;
+    return 1;
 }
 // Bit casts via a stack buffer + typed pointer (a union declared
 // in the bootstrap TU would register into the lowering struct
@@ -15539,6 +16372,23 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
 )AST";
     }
     out += p7EmbeddedBootstrap(degrade, packageBinary);
+    // Proxy auto-create constructors (see P7ProxyNew): one
+    // wrapper per referenced proxy owner, newing the target
+    // through p7_new_proxy_object, or answering null when the
+    // binding-table check found the target not instantiable
+    // (the build log names the reason).
+    if (proxyNews) {
+        for (const P7ProxyNew& pn : *proxyNews) {
+            out += "fn " + pn.symbol + "() : ptr {\n";
+            if (pn.instantiable) {
+                out += "    return p7_new_proxy_object(\"" +
+                       pn.binary + "\");\n";
+            } else {
+                out += "    let z: ptr = 0;\n    return z;\n";
+            }
+            out += "}\n";
+        }
+    }
     // Forwarding functions.
     for (size_t pi = 0; pi < peers.size(); ++pi) {
         const P7Peer& peer = peers[pi];
@@ -15768,54 +16618,77 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
     for (size_t pi = 0; pi < peers.size(); ++pi) {
         const P7Peer& peer = peers[pi];
         std::string idx = std::to_string(pi);
-        size_t tableEntries = peer.methods.size() + 1;  // +nativeRelease
-        out += "let g_p7_class_" + idx + ": ptr = 0;\n";
-        out += "let g_p7_table_" + idx + ": u8[" +
-               std::to_string(tableEntries * 24) + "] = 0;\n";
+        const bool staticHolder = p7StaticHolder(peer);
+        size_t keptEntries = 0;
+        for (const auto& pm : peer.methods)
+            if (!keptGlueFilter || keptGlueFilter->count(pm.glueFn))
+                keptEntries++;
+        size_t tableEntries = keptEntries + 1;  // +nativeRelease
+        // Class/table globals + register fn go to the register
+        // TU; the main bootstrap keeps extern declarations (the
+        // create/leaf glue below reads g_p7_class_<i>).
+        std::string& regOut = registerOut ? reg : out;
+        if (registerOut)
+            out += "extern let g_p7_class_" + idx + ": ptr;\n"
+                   "extern fn p7_register_" + idx +
+                   "(env: ptr) : i32;\n";
+        regOut += "let g_p7_class_" + idx + ": ptr = 0;\n";
+        if (!staticHolder)
+            regOut += "let g_p7_table_" + idx + ": u8[" +
+                      std::to_string(tableEntries * 24) + "] = 0;\n";
         // Registration and creation log every failure step with
         // the pending exception's class name (p7_note_exc before
         // any p4_check clears it).
         std::string failName = "\"" + p4EscapeAstString(peer.tName) +
                                "\"";
-        out += "fn p7_register_" + idx + "(env: ptr) : i32 {\n"
-               "    let z: ptr = 0;\n"
-               "    if (g_p7_class_" + idx + " != z) { return 1; }\n"
-               "    let find_class: fn(ptr, ptr) : ptr = "
-               "p4_fn(env, 48);\n"
-               "    let cls: ptr = find_class(env, \"" +
-               peer.binaryName + "\");\n"
-               "    if (cls == z || p7_exc_pending(env) != 0) {\n"
-               "        p7_note_exc(env);\n"
-               "        p4_show_log(\"p7 peer " + peer.tName +
-               " class not found\");\n"
-               "        return 0;\n"
-               "    }\n"
-               "    let new_global: fn(ptr, ptr) : ptr = p4_fn(env, 168);\n"
-               "    let gcls: ptr = new_global(env, cls);\n"
-               "    if (gcls == z || p7_exc_pending(env) != 0) {\n"
-               "        p7_note_exc(env);\n"
-               "        return 0;\n"
-               "    }\n"
-               "    let t: ptr = g_p7_table_" + idx + ";\n";
-        out += "    p7_native_set(t, 0, \"nativeRelease\", \"(J)V\", "
-               "ptr(p7_native_release));\n";
-        for (size_t mi = 0; mi < peer.methods.size(); ++mi) {
-            const P7PeerMethod& pm = peer.methods[mi];
-            out += "    p7_native_set(t, " + std::to_string(mi + 1) +
-                   ", \"" + p4EscapeAstString(pm.dexName) + "\", \"" +
-                   pm.descriptor + "\", ptr(" + pm.glueFn + "));\n";
+        if (!staticHolder) {
+            // Packed blob + address table (see p7_fill_common).
+            // A name/descriptor containing '|' or longer than
+            // the 255-byte parse buffers cannot ride the blob;
+            // fail closed rather than emit a corrupt table.
+            std::string blob = "nativeRelease|(J)V";
+            std::string addrFields = "a0: ptr";
+            std::string addrInit = "p7_native_release";
+            size_t entryCount = 1;
+            for (size_t mi = 0; mi < peer.methods.size(); ++mi) {
+                const P7PeerMethod& pm = peer.methods[mi];
+                if (keptGlueFilter &&
+                    !keptGlueFilter->count(pm.glueFn))
+                    continue;
+                if (pm.dexName.find('|') != std::string::npos ||
+                    pm.descriptor.find('|') != std::string::npos ||
+                    pm.dexName.size() > 255 ||
+                    pm.descriptor.size() > 255)
+                    throw Error("build-t-apk: peer method name/"
+                                "descriptor cannot ride the "
+                                "packed fill blob: " + pm.dexName);
+                blob += "|" + pm.dexName + "|" + pm.descriptor;
+                addrFields += ", a" + std::to_string(entryCount) +
+                              ": ptr";
+                addrInit += ", " + pm.glueFn;
+                entryCount++;
+            }
+            regOut += "struct P7Addrs" + idx + " { " + addrFields +
+                      " }\n";
+            regOut += "let g_p7_addrs_" + idx + ": P7Addrs" + idx +
+                      " = P7Addrs" + idx + " { " + addrInit +
+                      " };\n";
+            regOut += "fn p7_fill_" + idx + "(t: ptr) : i32 {\n"
+                      "    return p7_fill_common(t, \"" +
+                      p4EscapeAstString(blob) +
+                      "\", ptr(&g_p7_addrs_" + idx + "), " +
+                      std::to_string(entryCount) + ");\n}\n";
         }
-        out += "    if (p7_register(env, gcls, t, " +
-               std::to_string(tableEntries) + ") == 0) {\n"
-               "        p4_show_log(\"p7 peer " + peer.tName +
-               " RegisterNatives FAILED\");\n"
-               "        return 0;\n"
-               "    }\n"
-               "    g_p7_class_" + idx + " = gcls;\n"
-               "    p4_show_log(\"p7 peer " + peer.tName +
-               " registered " + peer.binaryName + "\");\n"
-               "    return 1;\n"
-               "}\n";
+        regOut += "fn p7_register_" + idx + "(env: ptr) : i32 {\n"
+                  "    let z: ptr = 0;\n"
+                  "    return p7_register_common(env, "
+                  "ptr(&g_p7_class_" + idx + "), \"" +
+                  peer.binaryName + "\", " +
+                  (staticHolder
+                       ? std::string("z, z")
+                       : "g_p7_table_" + idx + ", ptr(p7_fill_" +
+                             idx + ")") +
+                  ");\n}\n";
         out += "fn p7_create_" + idx +
                "(env: ptr, native_in: ptr) : ptr {\n"
                "    let z: ptr = 0;\n"
@@ -15867,15 +16740,31 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                "        p7_note_exc(env);\n"
                "        return p7_create_fail(" + failName +
                ", \"slot\");\n"
-               "    }\n"
-               "    if (p7_set_handle(env, peer, handle) == 0) {\n"
-               "        p7_release_handle(env, handle);\n"
-               "        return p7_create_fail(" + failName +
-               ", \"set-handle\");\n"
-               "    }\n"
+               "    }\n" +
+               (staticHolder
+                    ? std::string("")
+                    : "    if (p7_set_handle(env, peer, handle) == 0) {\n"
+                      "        p7_release_handle(env, handle);\n"
+                      "        return p7_create_fail(" + failName +
+                      ", \"set-handle\");\n"
+                      "    }\n") +
                "    p7_seed_context_field(env, peer, cls);\n"
                "    return peer;\n"
                "}\n";
+        // Lazy-registration entry (deep-gc): the peer class
+        // <clinit> loadLibrary + nativeRegister()V binds here by
+        // JNI name lookup, so a Java-first instantiation registers
+        // its own table. Kept/exported only for peers the DEX
+        // closure keeps (driver gcKeep + export list); pruned
+        // peers take this glue, register and create with them.
+        if (!staticHolder)
+            out += "fn " +
+                   aster::dex::jniExportNameForBinary(
+                       peer.binaryName, "nativeRegister") +
+                   "(env: ptr, clazz: ptr) : void {\n"
+                   "    let ok: i32 = p7_register_" + idx +
+                   "(env);\n"
+                   "}\n";
     }
 
     // P7b leaf glue: native .t method -> JNI call into the degraded
@@ -15904,7 +16793,17 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
     for (size_t pi = 0; pi < peers.size(); ++pi) {
         const P7Peer& peer = peers[pi];
         std::string idx = std::to_string(pi);
-        for (const P7LeafGlue& glue : peer.leafGlues) {
+        for (size_t gi = 0; gi < peer.leafGlues.size(); ++gi) {
+            const P7LeafGlue& glue = peer.leafGlues[gi];
+            // Method-ID cache slot for this leaf (bench
+            // 2026-12-15): the glue ran GetMethodID /
+            // GetStaticMethodID on every call, so each
+            // collection add/get paid a reflective lookup.
+            // jmethodIDs are stable for the life of the class,
+            // and the peer class is a retained global ref, so
+            // caching the ID in a global is sound.
+            std::string midSlot = "g_p7_leaf_m_" + idx + "_" +
+                                  std::to_string(gi);
             std::string astRet = p7AstTypeOfDesc(glue.retDesc);
             std::string zero = astRet == "bool" ? "false"
                                : astRet == "f32" ? "f32(0.0)"
@@ -15915,6 +16814,7 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                            ? std::string("return;")
                            : "return " + zero + ";";
             };
+            out += "let " + midSlot + ": ptr = 0;\n";
             out += "fn " + glue.glueFn + "(";
             bool first = true;
             if (glue.hasSelf) { out += "self: ptr"; first = false; }
@@ -15925,6 +16825,11 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                        p7AstTypeOfDesc(glue.paramDescs[i]);
             }
             out += ") : " + astRet + " {\n";
+            if (glue.intrinsicUiThread) {
+                out += "    return td_task_is_ui_thread() != 0;\n"
+                       "}\n";
+                continue;
+            }
             out += "    let env: ptr = p7_env_current();\n"
                    "    let z: ptr = 0;\n"
                    "    if (env == z) { p4_show_log(\"p7 leaf " +
@@ -15933,29 +16838,40 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                    "    if (p7_register_" + idx + "(env) == 0) { " +
                    failRet() + " }\n"
                    "    let cls: ptr = g_p7_class_" + idx + ";\n";
-            // Method lookup.
+            // Method lookup, cached in midSlot after the
+            // first successful resolve (see slot comment).
             if (glue.isStatic) {
-                out += "    let get_static: fn(ptr, ptr, ptr, ptr) : "
-                       "ptr = p4_fn(env, 904);\n"
-                       "    let m: ptr = get_static(env, cls, \"" +
+                out += "    let m: ptr = " + midSlot + ";\n"
+                       "    if (m == z) {\n"
+                       "        let get_static: fn(ptr, ptr, ptr, "
+                       "ptr) : ptr = p4_fn(env, 904);\n"
+                       "        m = get_static(env, cls, \"" +
                        p4EscapeAstString(glue.dexName) + "\", \"" +
                        glue.descriptor + "\");\n"
-                       "    if (m == z || p7_exc_pending(env) != 0) {\n"
-                       "        p7_note_exc(env);\n"
-                       "        p4_show_log(\"p7 leaf " +
+                       "        if (m == z || "
+                       "p7_exc_pending(env) != 0) {\n"
+                       "            p7_note_exc(env);\n"
+                       "            p4_show_log(\"p7 leaf " +
                        p4EscapeAstString(glue.owner + "." +
                                          glue.member) +
                        ": method not found\");\n"
-                       "        " + failRet() + "\n"
+                       "            " + failRet() + "\n"
+                       "        }\n"
+                       "        " + midSlot + " = m;\n"
                        "    }\n";
             } else {
-                out += "    let m: ptr = p4_method(env, cls, \"" +
+                out += "    let m: ptr = " + midSlot + ";\n"
+                       "    if (m == z) {\n"
+                       "        m = p4_method(env, cls, \"" +
                        p4EscapeAstString(glue.dexName) + "\", \"" +
                        glue.descriptor + "\");\n"
-                       "    if (m == z) { p4_show_log(\"p7 leaf " +
+                       "        if (m == z) { p4_show_log(\"p7 leaf " +
                        p4EscapeAstString(glue.owner + "." +
                                          glue.member) +
-                       ": method not found\"); " + failRet() + " }\n";
+                       ": method not found\"); " + failRet() +
+                       " }\n"
+                       "        " + midSlot + " = m;\n"
+                       "    }\n";
             }
             // Receiver for instance (non-proxy) leaves. A
             // native-created object (no peer half yet) gets one
@@ -16171,16 +17087,13 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
             out += "}\n";
         }
     }
-    // One reused local: a let per peer would hit the .ast
-    // local-declaration limit (500) at stdlib scale (253 peers).
-    out += "fn p7_peer_register_all(env: ptr) : void {\n"
-           "    let z: ptr = 0;\n"
-           "    let ok: i32 = 0;\n"
-           "    if (env == z) { return; }\n";
-    for (size_t pi = 0; pi < peers.size(); ++pi)
-        out += "    ok = p7_register_" + std::to_string(pi) +
-               "(env);\n";
-    out += "}\n";
+    // No p7_peer_register_all (deep-gc 2026-12-13): registration
+    // is lazy -- p7_create_<i> and leaf glue register on first
+    // native use, and the peer <clinit> nativeRegister hook
+    // registers on first Java-side class initialization. The
+    // eager all-peer registration rooted every peer (307
+    // register functions, 295 KB of template .text) and forced
+    // every peer class into the DEX.
     // Generic self-test: register each peer; holder peers (proxy
     // owners) and static-only peers get registration + static leaf
     // calls, instance peers are created, round-trip field accessors
@@ -16575,7 +17488,83 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
            "    return g_p7_selftest_sum * 100 + "
            "g_p7_selftest_checks;\n"
            "}\n";
+    if (registerOut) *registerOut = reg;
     return out;
+}
+
+// Release log strip (R10 slim, 2026-12-14): by default a
+// build-t-apk package ships no diagnostic log code or strings
+// and no test-log.txt file mirror; --debug-log keeps the
+// historical behaviour for device diagnosis. The strip is AST
+// level and shape-checked: a statement is removed only when it
+// is a call to a known log sink/formatter whose arguments are
+// side-effect free (no nested call), so a log line that computed
+// something the program needs is kept whole (fail-closed
+// retention). Removing the call sites unroots td_log, the
+// td_log_buf_* formatters, the file mirror and every log-only
+// string; gc-sections then prunes them. td_print （文本.输出）
+// is user output, not diagnostics, and is never stripped.
+static bool p7LogArgClean(const Expr* e){
+    if(!e)return true;
+    if(e->k==Expr::Call||e->k==Expr::FieldCall)return false;
+    if(!p7LogArgClean(e->a.get())||!p7LogArgClean(e->b.get()))
+        return false;
+    for(const auto& arg:e->args)
+        if(!p7LogArgClean(arg.get()))return false;
+    return true;
+}
+static size_t p7StripLogStmts(std::vector<Stmt>& body){
+    static const std::set<std::string> sinks={
+        "td_log","p4_show_log","p4_log","td_log_buf_flush",
+        "td_log_file_init_from_context","td_log_code_call_fail",
+        "td_log_code_call_exception","p7_threw_log"};
+    static const std::set<std::string> formatters={
+        "td_log_buf_str","td_log_buf_int","td_log_buf_ptr"};
+    size_t stripped=0;
+    std::vector<Stmt> kept;
+    kept.reserve(body.size());
+    for(auto& stmt:body){
+        stripped+=p7StripLogStmts(stmt.thenBody);
+        stripped+=p7StripLogStmts(stmt.elseBody);
+        stripped+=p7StripLogStmts(stmt.forInit);
+        stripped+=p7StripLogStmts(stmt.forStep);
+        for(auto& cb:stmt.caseBodies)
+            stripped+=p7StripLogStmts(cb);
+        bool drop=false;
+        if(stmt.expr&&stmt.expr->k==Expr::Call){
+            const std::string& callee=stmt.expr->name;
+            bool clean=true;
+            for(const auto& arg:stmt.expr->args)
+                if(!p7LogArgClean(arg.get()))clean=false;
+            if(clean&&stmt.k==Stmt::Expr&&sinks.count(callee))
+                drop=true;
+            else if(clean&&stmt.k==Stmt::Assign&&
+                    formatters.count(callee))
+                drop=true;
+            else if(clean&&stmt.k==Stmt::Assign&&
+                    (callee=="p7_copy_str"||
+                     callee=="p7_append_i32")&&
+                    !stmt.expr->args.empty()&&
+                    stmt.expr->args[0]->k==Expr::Var&&
+                    stmt.expr->args[0]->name=="g_p7_fail_buf")
+                drop=true;
+            else if(clean&&stmt.k==Stmt::Let&&
+                    formatters.count(callee)){
+                stmt.expr=E(new Expr(Expr::Num,0));
+                stripped++;
+            }
+        }
+        if(drop)stripped++;
+        else kept.push_back(std::move(stmt));
+    }
+    body=std::move(kept);
+    return stripped;
+}
+static size_t p7StripLogFunctions(std::vector<Function>& fns){
+    size_t stripped=0;
+    for(auto& fn:fns)
+        if(!fn.external)stripped+=p7StripLogStmts(fn.body);
+    return stripped;
 }
 
 static int runBuildTApk(int argc,char**argv){
@@ -16583,9 +17572,26 @@ static int runBuildTApk(int argc,char**argv){
     std::string androidJar;int minSdk=26,targetSdk=35,versionCode=1;
     std::string versionName="1.0";bool debuggable=false,useD8=true;
     std::string runtimeDir;bool useRuntime=true;bool placeholder=false;
+    // gc-sections + strip default on, matching the ordinary APK path;
+    // the .t stdlib is linked whole, so without pruning every package
+    // carries the full library (template .so 12.5 MB before this).
+    bool noGcSections=false,noStrip=false,noDexGc=false;
+    // Deep-gc (2026-12-13): export restriction (only platform
+    // entry names in .dynsym), DEX debug-info strip and DEX
+    // member pruning are default-on like gc-sections/dex-gc,
+    // each with an opt-out for inspection builds.
+    bool exportAll=false,keepDexDebug=false,noMemberGc=false;
+    // Default compression (2026-12-14): deflate ZIP entries +
+    // extractNativeLibs=true; --no-compress restores all-STORED.
+    bool compress=true;
+    // --debug-log, or ASTER_DEBUG_LOG=1 for suites that assert
+    // on log-string evidence in the shipped .so.
+    bool debugLog=std::getenv("ASTER_DEBUG_LOG")&&
+                  std::string(std::getenv("ASTER_DEBUG_LOG"))=="1";
+    std::string sizeReportPath;
     std::vector<std::string> files,cliDeps,cliDepsCompileOnly,peerClassNames;
     bool peerAuto=true;
-    auto usage=[&](){std::cerr<<"aster build-t-apk: usage: aster build-t-apk [--carrier activity|native] --package <dotted.package> [--label <label>] [--so-name <name>] [--min-sdk N] [--target-sdk N] [--android-jar <path>] [--dependency <jar|aar|dir>]... [--dependency-compile-only <path>]... [--d8|--no-d8] [--debuggable] [--runtime-dir <dir>] [--no-runtime] [--placeholder-externals] [--peer-class <类名>]... [--no-peer-auto] <file.t>... -o <output.apk>\n";return 2;};
+    auto usage=[&](){std::cerr<<"aster build-t-apk: usage: aster build-t-apk [--carrier activity|native] --package <dotted.package> [--label <label>] [--so-name <name>] [--min-sdk N] [--target-sdk N] [--android-jar <path>] [--dependency <jar|aar|dir>]... [--dependency-compile-only <path>]... [--d8|--no-d8] [--debuggable] [--runtime-dir <dir>] [--no-runtime] [--placeholder-externals] [--peer-class <类名>]... [--no-peer-auto] [--no-gc-sections] [--no-strip] [--no-dex-gc] [--export-all] [--keep-dex-debug] [--no-member-gc] [--compress|--no-compress] [--debug-log] [--size-report <path>] <file.t>... -o <output.apk>\n";return 2;};
     for(int i=2;i<argc;++i){std::string a=argv[i];
         auto need=[&](std::string& dst)->bool{if(i+1>=argc)return false;dst=argv[++i];return true;};
         if(a=="-h"||a=="--help"){std::cout<<"aster build-t-apk: build a .t (Tiecode) program into a signed APK on the 安卓窗口 (activity) or 安卓原生窗口 (native) carrier.\n";return usage()==2?0:0;}
@@ -16607,6 +17613,19 @@ static int runBuildTApk(int argc,char**argv){
         else if(a=="--no-peer-auto"){peerAuto=false;}
         else if(a=="--d8")useD8=true;
         else if(a=="--no-d8")useD8=false;
+        else if(a=="--gc-sections")noGcSections=false;
+        else if(a=="--no-gc-sections")noGcSections=true;
+        else if(a=="--strip")noStrip=false;
+        else if(a=="--no-strip")noStrip=true;
+        else if(a=="--dex-gc")noDexGc=false;
+        else if(a=="--no-dex-gc")noDexGc=true;
+        else if(a=="--export-all")exportAll=true;
+        else if(a=="--keep-dex-debug")keepDexDebug=true;
+        else if(a=="--no-member-gc")noMemberGc=true;
+        else if(a=="--compress")compress=true;
+        else if(a=="--no-compress")compress=false;
+        else if(a=="--debug-log")debugLog=true;
+        else if(a=="--size-report"){if(!need(sizeReportPath))return usage();}
         else if(a=="--debuggable")debuggable=true;
         else if(a=="-o"){if(!need(output))return usage();}
         else if(a.rfind("--",0)==0)return usage();
@@ -16804,6 +17823,7 @@ static int runBuildTApk(int argc,char**argv){
     decl.versionCode=versionCode;decl.versionName=versionName;
     decl.minSdk=minSdk;decl.targetSdk=targetSdk;
     decl.carrierKind=carrierKind;decl.hasCode=true;decl.debuggable=debuggable;
+    decl.extractNativeLibs=compress;
     aster::manifest::consumeRecords(decl,manifestRecords);
     // Declared app resources (@安卓资源.XML etc.): compile and
     // package them for real -- assign ids (packaging table rule:
@@ -16983,11 +18003,64 @@ static int runBuildTApk(int argc,char**argv){
              <<" lambda-classes="<<degrade.lambdaClasses<<"\n";
     std::vector<P7Peer> peers=p7DerivePeers(peerClassNames,merged,result,table,packageName,degrade,peerAuto);
     for(const auto& peer:peers){
-        dexClasses.push_back(aster::dex::buildPeerClass(peer.spec));
+        aster::dex::PeerSpec peerSpec=peer.spec;
+        peerSpec.nativeLibName=soName;  // lazy registration hook
+        peerSpec.staticHolder=p7StaticHolder(peer);
+        dexClasses.push_back(aster::dex::buildPeerClass(peerSpec));
         for(const auto& extra:peer.extraClasses)
             dexClasses.push_back(extra);
     }
     for(const auto& cls:extraJava.classes)dexClasses.push_back(cls);
+    // Proxy auto-create constructors referenced by lowering
+    // (__aster_cn_t_new_proxy_<hex owner>, 变量 表 : 集合<文本>):
+    // decide instantiability from the binding table (concrete
+    // public class + public no-arg constructor, JVMS access
+    // flags ACC_PUBLIC 0x0001 / ACC_INTERFACE 0x0200 /
+    // ACC_ABSTRACT 0x0400), generate the definitions in the peer
+    // bootstrap below, and keep the externals for the link. A
+    // non-instantiable target answers null with the reason named
+    // here, never a silent fake object.
+    std::vector<P7ProxyNew> proxyNews;
+    std::set<std::string> proxyNewSymbols;
+    for(const auto& fn:result.functions){
+        if(!fn.external||
+           fn.name.rfind("__aster_cn_t_new_proxy_",0)!=0)continue;
+        if(!proxyNewSymbols.insert(fn.name).second)continue;
+        P7ProxyNew pn;
+        pn.symbol=fn.name;
+        pn.tName=fn.sourceName;
+        auto target=degrade.proxyTarget.find(pn.tName);
+        pn.binary=target==degrade.proxyTarget.end()?"":target->second;
+        const aster::binding::ClassFile* cls=
+            pn.binary.empty()?nullptr:table.findClass(pn.binary);
+        if(!cls){
+            pn.reason="target class not in binding table";
+        }else if(cls->accessFlags&0x0200){
+            pn.reason="target is an interface";
+        }else if(cls->accessFlags&0x0400){
+            pn.reason="target is abstract";
+        }else if(!(cls->accessFlags&0x0001)){
+            pn.reason="target class is not public";
+        }else{
+            const aster::binding::ClassMethod* ctor=
+                table.findMethod(pn.binary,"<init>","()V");
+            if(!ctor)pn.reason="no no-arg constructor";
+            else if(!(ctor->accessFlags&0x0001))
+                pn.reason="no-arg constructor is not public";
+            else pn.instantiable=true;
+        }
+        if(pn.instantiable)
+            std::cerr<<"aster build-t-apk: proxy auto-create "
+                     <<pn.tName<<" -> "<<pn.binary
+                     <<" (public no-arg constructor)\n";
+        else
+            std::cerr<<"aster build-t-apk: note: proxy auto-create "
+                     <<pn.tName<<" -> "
+                     <<(pn.binary.empty()?"?":pn.binary)
+                     <<" not instantiable ("<<pn.reason
+                     <<"); declaration lowers to null\n";
+        proxyNews.push_back(std::move(pn));
+    }
     std::string carrierBinary=packageName;
     for(auto& c:carrierBinary)if(c=='.')c='/';
     carrierBinary+="/TieDirectActivity";
@@ -17161,16 +18234,340 @@ static int runBuildTApk(int argc,char**argv){
                       << " private nestmate access site(s)\n";
         }
     }
-    std::vector<aster::dex::DexFile> dexFiles=
-        aster::dex::emitDexFiles(dexClasses,{carrierBinary});
-    std::vector<std::vector<uint8_t>> dexBytes;
-    for(const auto& f:dexFiles){
-        dexBytes.push_back(f.bytes);
-        std::cerr<<"aster build-t-apk: dex "<<f.bytes.size()<<" bytes, "
-                 <<f.classNames.size()<<" class(es):";
-        for(const auto& n:f.classNames)std::cerr<<" "<<n;
-        std::cerr<<"\n";
+    // DEX pruning (dex-gc, default on; --no-dex-gc ships the whole
+    // class set). The dependency conversion links whole archives
+    // the way the native side linked the whole .t library: the
+    // template DEX carried 2,436 classes / 5.04 MB, most of them
+    // androidx classes no root reaches. Roots, inventoried
+    // 2026-12-13 (GC-SECTIONS-LOG.md):
+    //   carrier classes (TieDirectActivity both carriers,
+    //     TieDirectReceiver when a static receiver is declared);
+    //   manifest components (activity/activity-alias/service/
+    //     receiver/provider android:name + targetActivity,
+    //     application android:name, meta-data values naming a
+    //     defined class) from fragments and merged AAR manifests;
+    //   peer classes the native side reaches (p7_register_<i>
+    //     kept by gc-sections) plus peers the DEX closure of the
+    //     static roots reaches -- registration is lazy now
+    //     (create/leaf on native use, <clinit> nativeRegister on
+    //     Java-first instantiation), so an unreached peer prunes
+    //     with its register/create/glue instead of rooting the
+    //     whole library (deep-gc 2026-12-13). Peer roots are
+    //     therefore decided after the native link, in a fixpoint
+    //     with the DEX closure (see the link loop below);
+    //   extra_java classes only through the closure (peer @code
+    //     bodies and kept classes reference them; a layout /
+    //     reflection name still roots via manifest/named-string);
+    //   the P7Runnable carrier when the submit path survives
+    //     native pruning;
+    //   META-INF/services providers of packaged archives
+    //     (ServiceLoader instantiates by name);
+    //   defined classes named exactly (dotted/slash) in packaged
+    //     resource XML or in the .t sources (class_of /
+    //     is-instance / reflection string literals).
+    // Static roots are computed here; peer/runnable roots and
+    // the prune itself wait for the native link fixpoint below.
+    // Closure edges live in pruneDexClasses. A manifest component
+    // or application class that resolves to no defined class is a
+    // named build error, never a silently broken package; a
+    // ServiceLoader provider with no converted class is named in
+    // the log (it may legitimately come from another package).
+
+    // R6 declared-class component reachability (2026-12-14, user
+    // confirmed this matches 结绳 semantics): a manifest component
+    // fragment (@附加清单) whose android:name is the peer class of
+    // the very .t class that declared it (e.g. 简易无障碍 ->
+    // .SimpleAccessibilityService) does not root that class by
+    // itself. If nothing else reaches the declaring class --
+    // native code, DEX closure, class-of -- the component
+    // declaration and its exclusively-referenced resources are
+    // pruned with the class; if the class is reached, both stay.
+    // Manifest permissions are never pruned. AAR components and
+    // fragments naming another class stay unconditional roots.
+    struct ConditionalFragment {
+        size_t fragmentIndex;
+        size_t peerIndex;
+        std::string binary, owner, tag;
+    };
+    std::vector<ConditionalFragment> conditionalFragments;
+    std::set<size_t> conditionalFragmentIdx;
+    std::vector<std::string> conditionalLog;
+    {
+        static const std::set<std::string> kComp = {
+            "activity", "activity-alias", "service", "receiver",
+            "provider"};
+        for (size_t fi = 0; fi < decl.fragments.size(); ++fi) {
+            const auto& fragment = decl.fragments[fi];
+            if (fragment.owner.empty()) continue;
+            aster::manifest::Node node;
+            try {
+                node = aster::manifest::parseFragment(
+                    fragment.content, fragment.mount);
+            } catch (...) {
+                continue;  // generateAxml reports it by name later
+            }
+            if (!kComp.count(node.name)) continue;
+            std::string value = node.attribute("android:name");
+            if (value.empty()) continue;
+            std::string dotted = value;
+            if (dotted[0] == '.') dotted = packageName + dotted;
+            else if (dotted.find('.') == std::string::npos)
+                dotted = packageName + "." + dotted;
+            std::string binary = dotted;
+            for (char& c : binary) if (c == '.') c = '/';
+            for (size_t pi = 0; pi < peers.size(); ++pi) {
+                if (peers[pi].tName == fragment.owner &&
+                    peers[pi].binaryName == binary) {
+                    conditionalFragments.push_back(
+                        {fi, pi, binary, fragment.owner, node.name});
+                    conditionalFragmentIdx.insert(fi);
+                    break;
+                }
+            }
+        }
     }
+    std::vector<std::string> dexStaticRoots;
+    std::map<std::string, size_t> dexRootKinds;
+    std::map<std::string, std::string> dexRootReasonByBinary;
+    std::set<std::string> dexDefinedNames;
+    {
+        std::set<std::string>& defined=dexDefinedNames;
+        std::map<std::string, const aster::dex::DexClass*> byBinary;
+        for (const auto& cls : dexClasses) {
+            defined.insert(cls.binaryName);
+            byBinary[cls.binaryName] = &cls;
+        }
+        // RegisterNatives targets must exist on the peer class:
+        // the native table binds these name/descriptor pairs, and
+        // a missing one is UnsatisfiedLinkError at registration.
+        for (const auto& peer : peers) {
+            auto it = byBinary.find(peer.binaryName);
+            if (it == byBinary.end())
+                throw Error("build-t-apk: peer class " +
+                            peer.binaryName + " (" + peer.tName +
+                            ") missing from the DEX class set");
+            std::set<std::pair<std::string, std::string>> members;
+            for (const auto& m : it->second->methods)
+                members.insert({m.name, m.descriptor});
+            if (!p7StaticHolder(peer) &&
+                !members.count({"nativeRelease", "(J)V"}))
+                throw Error("build-t-apk: peer class " +
+                            peer.binaryName +
+                            " lacks nativeRelease(J)V "
+                            "(RegisterNatives target)");
+            for (const auto& pm : peer.methods)
+                if (!members.count({pm.dexName, pm.descriptor}))
+                    throw Error(
+                        "build-t-apk: peer class " + peer.binaryName +
+                        " lacks RegisterNatives target " + pm.dexName +
+                        pm.descriptor);
+        }
+        {
+            std::set<std::string> rootSet;
+            auto addRoot = [&](const std::string& binary,
+                               const char* kind) {
+                if (rootSet.insert(binary).second) {
+                    dexStaticRoots.push_back(binary);
+                    dexRootKinds[kind]++;
+                    dexRootReasonByBinary[binary] =
+                        std::string("root:") + kind;
+                }
+            };
+            for (const auto& cls : dexClasses)
+                if (cls.carrier) addRoot(cls.binaryName, "carrier");
+            auto expandDotted = [&](const std::string& name) {
+                std::string dotted = name;
+                if (!dotted.empty() && dotted[0] == '.')
+                    dotted = packageName + dotted;
+                else if (dotted.find('.') == std::string::npos)
+                    dotted = packageName + "." + dotted;
+                std::string binary = dotted;
+                for (char& c : binary)
+                    if (c == '.') c = '/';
+                return binary;
+            };
+            auto isFramework = [](const std::string& binary) {
+                return binary.rfind("android/", 0) == 0 ||
+                       binary.rfind("com/android/", 0) == 0 ||
+                       binary.rfind("java/", 0) == 0 ||
+                       binary.rfind("javax/", 0) == 0;
+            };
+            std::function<void(const aster::manifest::Node&, bool)>
+                walkNode =
+                [&](const aster::manifest::Node& node,
+                    bool conditional) {
+                    static const std::set<std::string> kComponents = {
+                        "activity", "activity-alias", "service",
+                        "receiver", "provider"};
+                    if (kComponents.count(node.name)) {
+                        for (const char* attr :
+                             {"android:name", "android:targetActivity"}) {
+                            std::string value = node.attribute(attr);
+                            if (value.empty()) continue;
+                            std::string binary = expandDotted(value);
+                            if (defined.count(binary)) {
+                                // R6: a declared-class component
+                                // does not root its own class.
+                                if (!(conditional &&
+                                      std::string(attr) ==
+                                          "android:name"))
+                                    addRoot(binary, "manifest");
+                            }
+                            else if (!isFramework(binary))
+                                throw Error(
+                                    "build-t-apk: manifest <" +
+                                    node.name + " " + attr + "=\"" +
+                                    value +
+                                    "\"> names class " + binary +
+                                    " which is not defined in the "
+                                    "DEX class set; refusing to ship "
+                                    "a component the framework "
+                                    "cannot instantiate");
+                        }
+                    } else if (node.name == "application") {
+                        std::string value =
+                            node.attribute("android:name");
+                        if (!value.empty()) {
+                            std::string binary = expandDotted(value);
+                            if (defined.count(binary))
+                                addRoot(binary, "manifest");
+                            else if (!isFramework(binary))
+                                throw Error(
+                                    "build-t-apk: manifest "
+                                    "<application android:name=\"" +
+                                    value + "\"> names class " +
+                                    binary +
+                                    " which is not defined in the "
+                                    "DEX class set");
+                        }
+                    } else if (node.name == "meta-data") {
+                        std::string value =
+                            node.attribute("android:value");
+                        if (!value.empty()) {
+                            std::string binary = value;
+                            for (char& c : binary)
+                                if (c == '.') c = '/';
+                            if (defined.count(binary))
+                                addRoot(binary, "manifest");
+                        }
+                    }
+                    for (const auto& child : node.children)
+                        walkNode(child, false);
+                };
+            if (!decl.applicationName.empty()) {
+                std::string binary = expandDotted(decl.applicationName);
+                if (defined.count(binary))
+                    addRoot(binary, "manifest");
+                else if (!isFramework(binary))
+                    throw Error(
+                        "build-t-apk: application class " +
+                        decl.applicationName + " (" + binary +
+                        ") is not defined in the DEX class set");
+            }
+            for (const auto& node : decl.components) walkNode(node, false);
+            for (size_t fi = 0; fi < decl.fragments.size(); ++fi) {
+                const auto& fragment = decl.fragments[fi];
+                aster::manifest::Node node =
+                    aster::manifest::parseFragment(fragment.content,
+                                                   fragment.mount);
+                walkNode(node, conditionalFragmentIdx.count(fi) != 0);
+            }
+            // Peer, extra_java and P7Runnable roots are NOT
+            // static (deep-gc): peers root from native
+            // reachability + DEX closure in the link fixpoint,
+            // extra_java only through the closure, P7Runnable
+            // only when the submit path survives native pruning.
+            for (const auto& archive : archives) {
+                if (!archive.packaged) continue;
+                for (const std::string& provider :
+                     archive.serviceProviders) {
+                    std::string binary = provider;
+                    for (char& c : binary)
+                        if (c == '.') c = '/';
+                    if (defined.count(binary))
+                        addRoot(binary, "services");
+                    else
+                        std::cerr << "aster build-t-apk: note: "
+                                     "ServiceLoader provider "
+                                  << provider << " from "
+                                  << archive.path
+                                  << " has no converted class in "
+                                     "the DEX set (not rooted)\n";
+                }
+            }
+            // Defined classes named exactly in resource XML or .t
+            // sources: reflection / class_of / layout inflation
+            // resolve these strings with no static edge.
+            {
+                std::map<std::string, std::string> nameForms;
+                for (const auto& binary : defined) {
+                    nameForms[binary] = binary;
+                    std::string dotted = binary;
+                    for (char& c : dotted)
+                        if (c == '/') c = '.';
+                    nameForms[dotted] = binary;
+                }
+                auto scanText = [&](const std::string& text) {
+                    std::string token;
+                    auto flush = [&]() {
+                        if (!token.empty()) {
+                            auto it = nameForms.find(token);
+                            if (it != nameForms.end())
+                                addRoot(it->second, "named-string");
+                            token.clear();
+                        }
+                    };
+                    for (char c : text) {
+                        bool part = (c >= 'a' && c <= 'z') ||
+                                    (c >= 'A' && c <= 'Z') ||
+                                    (c >= '0' && c <= '9') ||
+                                    c == '_' || c == '$' || c == '.' ||
+                                    c == '/';
+                        if (part) token.push_back(c);
+                        else flush();
+                    }
+                    flush();
+                };
+                for (const auto& res : apkResources) {
+                    std::string text(res.bytes.begin(),
+                                     res.bytes.end());
+                    scanText(text);
+                }
+                // .t sources are NOT token-scanned (deep-gc):
+                // @指代类/@导入Java declarations and @code bodies
+                // in dead basic-library classes name dependency
+                // classes (AppCompatActivity, RecyclerView, ...)
+                // that only a kept peer actually reaches, through
+                // its superclass/descriptor closure edges.
+                // Scanning the whole library rooted 17 such
+                // classes and their androidx closure in the
+                // template. A class-name string literal in live
+                // .t code roots through the .so string scan in
+                // the link fixpoint instead (the literal is in
+                // .rodata exactly when its function is kept).
+                // class_of with a .t class-name literal roots its
+                // peer class -- but only from a kept call site.
+                // Scanning every input source rooted 自定义组件 in
+                // the template from a dead library class's
+                // text = "自定义组件" assignment, and its DEX
+                // closure (LayoutComponent/ViewComponent/...) plus
+                // the peer fixpoint then kept 20 peers for a
+                // two-call demo. The precise root is computed in
+                // the link fixpoint below: __aster_cn_t_class_of
+                // kept AND a string literal naming the class in a
+                // gc-kept function. A computed (non-literal) name
+                // cannot be rooted statically; that shape is a
+                // registered deviation, same as 拼接式
+                // Class.forName.
+            }
+        }
+    }
+    // DEX prune + emit are deferred to after the native link:
+    // peer roots come from gc-sections reachability, and the
+    // kept-peer set feeds back as nativeRegister roots, so the
+    // two pruners iterate to a fixpoint (link loop below).
+    std::vector<aster::dex::DexFile> dexFiles;
+    std::vector<std::vector<uint8_t>> dexBytes;
     std::vector<uint8_t> manifestBytes=aster::manifest::generateAxml(decl);
 
     // Layout records: 内容 text + 宽度/高度 in the .t encoding (-1 fill,
@@ -17243,6 +18640,12 @@ static int runBuildTApk(int argc,char**argv){
             keptFunctions.push_back(std::move(fn));
             continue;
         }
+        if(fn.external&&proxyNewSymbols.count(fn.name)){
+            // Proxy auto-create constructor, defined by the
+            // generated peer bootstrap (see P7ProxyNew).
+            keptFunctions.push_back(std::move(fn));
+            continue;
+        }
         if(fn.external&&useRuntime&&(fn.name.rfind("td_",0)==0||
            fn.name=="memset"||fn.name=="memcpy"||
            fn.name=="memmove"||fn.name=="memcmp"||
@@ -17276,7 +18679,158 @@ static int runBuildTApk(int argc,char**argv){
 
     std::string jniPrefix=aster::dex::jniExportName(packageName,"TieDirectActivity","x");
     jniPrefix.pop_back();  // strip the placeholder method name, keep Java_<pkg>_TieDirectActivity_
+    // Runtime-gc weak carrier handlers (2026-12-13): the runtime
+    // registers optional native tables (WebView/TTS/overlay
+    // listeners, debug natives, broadcast receiver) by probing
+    // for their DEX class/method and skipping when absent. When
+    // the class/method is not even defined in this package, the
+    // handler can never be registered or called, so its
+    // address-taken table slot must not root it: name it weak
+    // and gc-sections prunes it, patching the slot to null (the
+    // runtime refuses a null fn_ptr). A defined class -- carrier,
+    // peer, extra_java or dependency -- keeps its handlers
+    // strong, exactly as before. Decided on the defined set,
+    // before DEX pruning, so a defined-but-pruned class still
+    // keeps its handlers (conservative).
+    std::vector<std::string> gcWeak;
+    bool receiverDefined=false;
+    bool halSurfaceLive=false;
+    if(useRuntime){
+        std::string packageBinary=packageName;
+        for(auto& c:packageBinary)if(c=='.')c='/';
+        auto classDefined=[&](const std::string& simple){
+            return dexDefinedNames.count(packageBinary+"/"+simple)!=0;
+        };
+        auto methodDefined=[&](const std::string& simple,
+                               const std::string& method){
+            for(const auto& cls:dexClasses){
+                if(cls.binaryName!=packageBinary+"/"+simple)continue;
+                for(const auto& m:cls.methods)
+                    if(m.name==method)return true;
+            }
+            return false;
+        };
+        auto weaken=[&](bool surfaceAbsent,
+                        std::initializer_list<const char*> names){
+            if(!surfaceAbsent)return;
+            for(const char* n:names)gcWeak.push_back(n);
+        };
+        weaken(!methodDefined("TieDirectActivity","nativeOnDebugLog"),
+               {"td_on_debug_log"});
+        weaken(!methodDefined("TieDirectActivity",
+                              "nativeOnDebugDispatchProbe"),
+               {"td_on_debug_dispatch_probe"});
+        // Slim (2026-12-14): the template-class register groups
+        // sit behind weak table slots in the runtime, weakened
+        // on the same defined-class proof as their handlers, so
+        // an absent class also prunes its fill entries, strings
+        // and the carrier-class-by-suffix probe.
+        weaken(!classDefined("TieDirectWebViewClient"),
+               {"td_on_page_finished","td_on_received_error",
+                "td_on_should_override_url_loading",
+                "td_register_group_webview_client"});
+        weaken(!classDefined("TieDirectWebChromeClient"),
+               {"td_on_progress_changed","td_on_js_alert",
+                "td_on_js_confirm",
+                "td_register_group_web_chrome_client"});
+        weaken(!classDefined("TieDirectTtsInitListener"),
+               {"td_on_tts_init","td_register_group_tts_init"});
+        weaken(!classDefined("TieDirectTtsProgressListener"),
+               {"td_on_tts_start","td_on_tts_done","td_on_tts_error",
+                "td_on_tts_stop","td_register_group_tts_progress"});
+        weaken(!classDefined("TieDirectOverlayListener"),
+               {"td_on_overlay_touch","td_register_group_overlay"});
+        receiverDefined=classDefined("TieDirectReceiver");
+        weaken(!receiverDefined,
+               {"td_on_broadcast","td_register_group_receiver"});
+        // Slim (2026-12-14): JS method registration probes for a
+        // __td_js_methods table no compiler path emits. Weaken it
+        // unless the program itself defines the table symbol
+        // (fail-closed: a defined table keeps registration).
+        bool jsTableDefined=false;
+        for(const auto& fn:result.functions)
+            if(fn.name=="__td_js_methods"||
+               fn.name=="__td_js_method_count")
+                jsTableDefined=true;
+        for(const auto& global:result.globals)
+            if(global.name=="__td_js_methods"||
+               global.name=="__td_js_method_count")
+                jsTableDefined=true;
+        weaken(!jsTableDefined,{"td_register_js_methods"});
+        // Event registry dispatch (2026-12-14): td_event_register
+        // has no caller in the shipped runtime/bootstrap, so the
+        // registry scan behind td_event_fire/has_handler can
+        // never find a handler in a package. The dispatch entry
+        // points sit in a data table (weak edges); the only
+        // strong edge is td_event_register itself re-arming the
+        // table, so a future registration path keeps them and
+        // today's packages prune the scan, the registry arrays
+        // and the log-pointer builder only it used.
+        gcWeak.push_back("td_event_dispatch_registered");
+        gcWeak.push_back("td_event_has_registered");
+        // Slim (2026-12-14): bridge/task completion impls behind
+        // weak table slots (r6 g_td_completion_table). The only
+        // strong edges are the creation surfaces re-arming the
+        // table (td_rt6_task_new_impl / td_bridge_register /
+        // td_task_registry_register / td_task_ui_attach_looper);
+        // a package with no creation surface prunes the whole
+        // completion/executor subgraph. The kept-creation =>
+        // kept-impl assertion after the final link is the
+        // fail-closed guard.
+        gcWeak.push_back("td_bridge_complete_impl");
+        gcWeak.push_back("td_bridge_fail_handle_impl");
+        gcWeak.push_back("td_task_drain_ui_resumes_impl");
+        gcWeak.push_back("td_task_dispatch_permission_result_impl");
+        gcWeak.push_back("td_task_resume");
+        // Slim R5 conservative carrier surface (2026-12-14):
+        // touch / activity-result / task-event handlers behind
+        // weak slots in the runtime. The DEX overrides, native
+        // declarations, Java_ exports and RegisterNatives names
+        // all stay; only the handler bodies prune when no
+        // creation surface can produce their event (bridge or
+        // event registration for touch, a registered activity
+        // request for activity-result, TTS listener groups or
+        // the task registry for task-event). Each creation
+        // surface re-arms its slot with a keepalive direct call;
+        // the post-link assertion below fails closed if a kept
+        // creation surface lost its impl. Permission, uiResume
+        // and key (BACK) handlers are not weakened: their entry
+        // semantics stay exactly as before.
+        gcWeak.push_back("td_on_touch_event_impl");
+        gcWeak.push_back("td_on_activity_result_impl");
+        gcWeak.push_back("td_on_task_event_impl");
+        // Destroy-time cleanup behind the same weak-slot shape:
+        // receiver unregister (creation td_register_receiver)
+        // and held-JS-interface release (creation
+        // td_js_interface_hold) are no-ops when their creation
+        // surface never ran.
+        gcWeak.push_back("td_unregister_receiver_impl");
+        gcWeak.push_back("td_js_interface_release_all_impl");
+        // Slim (2026-12-14): HAL ops impls (alloc/copy/submit/
+        // wait_fence/fill_launch/query_info) are only reachable
+        // through their wrappers, whose only caller is the M2
+        // self-test. When the program neither asks for 运行平台
+        // 自检 nor references a td_hal_* wrapper/m2 symbol, weaken
+        // the impls: the ops slots patch to null and the
+        // wrappers (themselves pruned, no caller) would return
+        // E_NOTIMPL. probe/init stay strong (carrier init path).
+        for(const auto& prim:primitives)
+            if(prim.sourceName=="运行平台自检")
+                halSurfaceLive=true;
+        for(const auto& fn:result.functions)
+            if(fn.name.rfind("td_hal_",0)==0)
+                halSurfaceLive=true;
+        weaken(!halSurfaceLive,
+               {"td_hal_impl_common_alloc","td_hal_impl_common_copy",
+                "td_hal_impl_common_wait_fence",
+                "td_hal_impl_common_query_info",
+                "td_hal_impl_android_activity_submit",
+                "td_hal_impl_android_activity_fill_launch",
+                "td_hal_impl_android_native_submit",
+                "td_hal_impl_android_native_fill_launch"});
+    }
     std::string bootstrap;
+    std::string registerSource;
     bootstrap+="extern fn __android_log_print(prio: i32, tag: ptr, fmt: ptr) : i32;\n";
     if(!eventSymbol.empty()&&!newSymbol.empty()){
         // The peer bootstrap (appended below) already declares
@@ -17366,6 +18920,19 @@ let g_p4_hal_ok: i32 = 0;
 let g_p4_hal_ctx: u8[64] = 0;
 let g_p4_itoa_buf: u8[256] = 0;
 let g_p4_itoa_idx: i32 = 0;
+// FindClass cache (bench 2026-12-15): p7_is_instance_of /
+// p7_is_instance resolved the class by name on every call,
+// so each collection add/get paid a FindClass (receiver
+// type probe) plus one per object-to-text (String probe).
+// 8 direct-mapped slots keyed by the name bytes; the cached
+// value is a global ref (callers never delete the result --
+// audited 2026-12-15) noted in the known-ref registry. A
+// collision evicts by overwrite; the evicted global ref is
+// deliberately not deleted (another thread may be using it;
+// at most one leaked ref per eviction, bounded by distinct
+// class names probed). Names over 255 bytes bypass.
+let g_p4_class_cache_names: u8[2048] = 0;
+let g_p4_class_cache_refs: u8[64] = 0;
 // Known-jobject registry (template device crash round 3,
 // 2026-12-13): IsInstanceOf on a native heap pointer is NOT
 // safe -- round 2 assumed ART decodes an invalid indirect
@@ -17382,15 +18949,18 @@ let g_p4_itoa_idx: i32 = 0;
 // noted here (carrier Activity, peer slot refs, leaf ptr
 // returns, conversion global refs, Java->native forwarding
 // arguments, submit/runnable/class-of/exception refs).
-// Direct-mapped 4096 slots: a collision evicts, which only
-// downgrades resolution to the carrier fallback or a
-// fail-closed log -- never to probing an untrusted pointer.
-// An unnoted value is treated as a native half, full stop.
-let g_p7_known_refs: u8[32768] = 0;
+// Direct-mapped 1024 slots (4096 until 2026-12-14; the live
+// set is the carrier, retained peer slot refs and in-flight
+// leaf/conversion refs -- dozens, not thousands): a collision
+// evicts, which only downgrades resolution to the carrier
+// fallback or a fail-closed log -- never to probing an
+// untrusted pointer. An unnoted value is treated as a native
+// half, full stop.
+let g_p7_known_refs: u8[8192] = 0;
 fn p7_known_slot(ref: ptr) : i32 {
     let h: i64 = i64(ref) / 16;
-    h = h % 4096;
-    if (h < 0) { h = h + 4096; }
+    h = h % 1024;
+    if (h < 0) { h = h + 1024; }
     return i32(h) * 8;
 }
 fn p7_note_known_ref(ref: ptr) : ptr {
@@ -17465,10 +19035,47 @@ fn p4_check(env: ptr) : i32 {
     return 0;
 }
 fn p4_find_class(env: ptr, name: ptr) : ptr {
+    let z: ptr = 0;
+    if (name == z) { return z; }
+    let h: i64 = -3750763034362895579;
+    let n: i32 = 0;
+    while (load_u8(name + n) != 0) {
+        h = (h ^ i64(load_u8(name + n))) * 1099511628211;
+        n = n + 1;
+        if (n > 255) {
+            let f0: fn(ptr, ptr) : ptr = p4_fn(env, 48);
+            let r0: ptr = f0(env, name);
+            if (p4_check(env) != 0) { return z; }
+            return r0;
+        }
+    }
+    let slot: i32 = i32(h % 8);
+    if (slot < 0) { slot = slot + 8; }
+    let cached_name: ptr = g_p4_class_cache_names + slot * 256;
+    let hit: i32 = 1;
+    let i: i32 = 0;
+    while (i <= n) {
+        if (load_u8(cached_name + i) != load_u8(name + i)) {
+            hit = 0;
+        }
+        i = i + 1;
+    }
+    let cached_ref: ptr =
+        load_ptr(g_p4_class_cache_refs + slot * 8);
+    if (hit != 0 && cached_ref != z) { return cached_ref; }
     let f: fn(ptr, ptr) : ptr = p4_fn(env, 48);
     let r: ptr = f(env, name);
-    if (p4_check(env) != 0) { let z: ptr = 0; return z; }
-    return r;
+    if (p4_check(env) != 0 || r == z) { return z; }
+    let new_global: fn(ptr, ptr) : ptr = p4_fn(env, 168);
+    let g: ptr = new_global(env, r);
+    if (p4_check(env) != 0 || g == z) { return r; }
+    i = 0;
+    while (i <= n) {
+        store_u8(cached_name + i, load_u8(name + i));
+        i = i + 1;
+    }
+    *(g_p4_class_cache_refs + slot * 8) = g;
+    return p7_note_known_ref(g);
 }
 fn p4_method(env: ptr, cls: ptr, name: ptr, sig: ptr) : ptr {
     let f: fn(ptr, ptr, ptr, ptr) : ptr = p4_fn(env, 264);
@@ -17518,7 +19125,7 @@ fn p4_capture_activity(env: ptr, activity: ptr) : void {
     }
     let new_global: fn(ptr, ptr) : ptr = p4_fn(env, 168);
     let global: ptr = new_global(env, activity);
-    if (global == z || p4_check(env) != 0) {
+    if (p4_check(env) != 0 || global == z) {
         p4_show_log("p4 show: activity global ref FAILED, keeping local ref");
         g_p4_activity = p7_note_known_ref(activity);
         return;
@@ -17714,10 +19321,12 @@ fn p4_show_text(text: ptr) : void {
         bool needEmbedded=false;
         for(const auto& fn:result.functions)
             if(p7IsEmbeddedExternal(fn.name))needEmbedded=true;
-        if(!peers.empty()||needEmbedded){
+        if(!peers.empty()||needEmbedded||!proxyNews.empty()){
             std::string packageBinary=packageName;
             for(auto& c:packageBinary)if(c=='.')c='/';
-            bootstrap+=p7PeerBootstrap(peers,degrade,packageBinary);
+            bootstrap+=p7PeerBootstrap(peers,degrade,packageBinary,
+                                       &registerSource,nullptr,
+                                       &proxyNews);
         }
     }
     // Primitive definitions, renamed to the lowering stub symbols below.
@@ -17758,13 +19367,8 @@ fn p4_show_text(text: ptr) : void {
         renames.push_back({name,prim.symbol});
     }
     bootstrap+="fn p4_on_create() : void {\n";
-    {
-        bool needEmbedded=false;
-        for(const auto& fn:result.functions)
-            if(p7IsEmbeddedExternal(fn.name))needEmbedded=true;
-        if(!peers.empty()||needEmbedded)
-            bootstrap+="    p7_peer_register_all(g_p4_env);\n";
-    }
+    // Peer registration is lazy (deep-gc): no eager register-all
+    // here; see p7PeerBootstrap.
     bootstrap+="    g_p4_width = "+std::to_string(layoutWidth)+";\n";
     bootstrap+="    g_p4_height = "+std::to_string(layoutHeight)+";\n";
     if(!eventSymbol.empty()&&!newSymbol.empty()){
@@ -17896,12 +19500,26 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
               "    td_on_activity_result(env, clazz, handle, request, result, data);\n");
         jniFn("nativeOnTaskEvent","env: ptr, clazz: ptr, handle: i64, kind: i32, task: i64","void",
               "    td_on_task_event(env, clazz, handle, kind, task);\n");
+        // No TieDirectReceiver class in the package: nothing can
+        // instantiate a receiver or call this fallback, so it is
+        // a log stub and td_on_broadcast is weak-pruned (above).
         jniFn("nativeOnBroadcast","env: ptr, clazz: ptr, handle: i64, action: ptr, intent: ptr","void",
-              "    td_on_broadcast(env, clazz, handle, action, intent);\n");
+              receiverDefined
+                  ? "    td_on_broadcast(env, clazz, handle, action, intent);\n"
+                  : "    p4_log(\"p4 broadcast (no receiver class)\");\n");
         jniFn("nativeOnUiResume","env: ptr, clazz: ptr","void",
               "    td_on_ui_resume();\n");
+        // Slim R5: with no HAL surface live (same proof that
+        // weakens the HAL ops impls above) no frame submit can
+        // be pending, so doFrame has nothing to present; the
+        // fallback is a log stub and td_hal_on_frame_presented
+        // prunes with the submit path. The native carrier's
+        // driver calls presented directly on its submit path,
+        // which is likewise pruned in that shape.
         jniFn("nativeOnFrame","env: ptr, clazz: ptr, frame_time: i64","void",
-              "    td_hal_on_frame_presented(frame_time);\n");
+              halSurfaceLive
+                  ? "    td_hal_on_frame_presented(frame_time);\n"
+                  : "    p4_log(\"p4 frame (no HAL surface)\");\n");
     }else{
         jniFn("nativeOnActivityCreate","env: ptr, clazz: ptr, activity: ptr","void",
               "    p4_capture_activity(env, activity);\n"
@@ -17944,14 +19562,11 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                         "or --no-runtime for the P4 bootstrap only)");
         std::cerr<<"aster build-t-apk: splicing .ast runtime from "
                  <<dir<<" (single-source amalgamation, own TU)\n";
-        runtimeSource=p5AmalgamateRuntime(dir);
+        runtimeSource=p5AmalgamateRuntime(dir,carrier);
+        // JNI cache slot storage lives in the runtime TU itself
+        // (g_td_jni_class_slots / g_td_jni_method_slots arrays,
+        // slim 2026-12-14); the program TU defines no slot globals.
         std::string prelude;
-        for(int i=0;i<13;++i){
-            prelude+="let __td_jni_class_"+std::to_string(i)+
-                     ": ptr = 0;\n";
-            prelude+="let __td_jni_method_"+std::to_string(i)+
-                     ": ptr = 0;\n";
-        }
         prelude+=
             "extern fn td_log(is_warn: i32, msg: ptr) : void;\n"
             "extern fn td_hal_select_target(target: ptr) : i32;\n"
@@ -18037,10 +19652,111 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     }
     for(auto& g:parser.globals)result.globals.push_back(std::move(g));
 
+    // Static-init by owner reachability (slim 2026-12-14):
+    // __aster_init used to run every .t class's static-field
+    // initializer at load, rooting dead classes' fields and
+    // their strings (template init 4,532 B + ~3.4 KB strings).
+    // Group each owner's field initializers into
+    // __aster_cn_init_static_<ownerhex>, weak-called from a
+    // dispatcher global placed at the owner's first field (so
+    // declaration order against other globals is preserved as
+    // closely as grouping allows; fields of one owner keep
+    // their relative order). The fixpoint below roots the
+    // init fn of every owner native reachability kept; a dead
+    // owner's init, fields and strings prune together. The
+    // semantic deviation is the R1(b) one: a dead class's
+    // static initializer side effects no longer run at load.
+    std::map<std::string,std::string> staticInitByOwner;
+    if(!noGcSections){
+        const std::string kField="__aster_cn_static_field_";
+        std::map<std::string,size_t> ownerFirst;
+        std::vector<std::string> ownerOrder;
+        for(size_t gi=0;gi<result.globals.size();++gi){
+            const auto& g=result.globals[gi];
+            if(g.external||!g.runtimeInit)continue;
+            if(g.name.rfind(kField,0)!=0)continue;
+            std::string rest=g.name.substr(kField.size());
+            size_t cut=rest.find('_');
+            if(cut==std::string::npos)continue;
+            std::string owner=rest.substr(0,cut);
+            if(!ownerFirst.count(owner)){
+                ownerFirst[owner]=gi;
+                ownerOrder.push_back(owner);
+            }
+        }
+        for(const std::string& owner:ownerOrder){
+            std::string initFn="__aster_cn_init_static_"+owner;
+            staticInitByOwner[owner]=initFn;
+            Function fn;fn.name=initFn;fn.external=false;
+            fn.retType=Ty::Void;
+            for(auto& g:result.globals){
+                if(g.external||!g.runtimeInit)continue;
+                if(g.name.rfind(kField+owner+"_",0)!=0)continue;
+                if(!g.runtimeInitStatements.empty()){
+                    for(auto& statement:g.runtimeInitStatements)
+                        fn.body.push_back(std::move(statement));
+                    g.runtimeInitStatements.clear();
+                }else{
+                    Stmt st(Stmt::Assign);st.name=g.name;
+                    st.expr=std::move(g.initExpr);
+                    fn.body.push_back(std::move(st));
+                }
+                g.runtimeInit=false;
+            }
+            Stmt r(Stmt::Return);
+            fn.body.push_back(std::move(r));
+            result.functions.push_back(std::move(fn));
+            gcWeak.push_back(initFn);
+            // Dispatcher global at the owner's first field.
+            Global dispatch;
+            dispatch.name="__aster_cn_static_dispatch_"+owner;
+            dispatch.ty=Ty::I32;dispatch.runtimeInit=true;
+            Stmt let(Stmt::Let);let.name="f_"+owner;let.ty=Ty::Ptr;
+            let.isPtr=true;let.isFunc=true;
+            let.funcSig.ret=Ty::Void;
+            E addr(new Expr(Expr::Var));addr->name=initFn;
+            let.expr=std::move(addr);
+            dispatch.runtimeInitStatements.push_back(std::move(let));
+            Stmt zlet(Stmt::Let);zlet.name="z_"+owner;zlet.ty=Ty::Ptr;
+            zlet.isPtr=true;
+            zlet.expr=E(new Expr(Expr::Num,0));
+            dispatch.runtimeInitStatements.push_back(
+                std::move(zlet));
+            Stmt ifs(Stmt::If);
+            E cond(new Expr(Expr::Ne));
+            E fv(new Expr(Expr::Var));fv->name="f_"+owner;
+            E zv(new Expr(Expr::Var));zv->name="z_"+owner;
+            cond->a=std::move(fv);cond->b=std::move(zv);
+            ifs.expr=std::move(cond);
+            Stmt call(Stmt::Expr);
+            E ce(new Expr(Expr::Call));ce->name="f_"+owner;
+            call.expr=std::move(ce);
+            ifs.thenBody.push_back(std::move(call));
+            dispatch.runtimeInitStatements.push_back(
+                std::move(ifs));
+            size_t at=ownerFirst[owner];
+            result.globals.insert(result.globals.begin()+
+                                  (long)at,std::move(dispatch));
+            for(auto& kv:ownerFirst)
+                if(kv.second>=at)kv.second++;
+        }
+        if(!ownerOrder.empty())
+            std::cerr<<"aster build-t-apk: static-init grouped "
+                        "by owner ("<<ownerOrder.size()
+                     <<" owner(s), weak-called)\n";
+    }
+    if(!debugLog){
+        size_t stripped=p7StripLogFunctions(result.functions);
+        std::cerr<<"aster build-t-apk: release log strip removed "
+                 <<stripped<<" log statement(s) from the program "
+                   "TU (--debug-log keeps them)\n";
+    }
     auto funcs=compileProgram(result.functions,result.globals,true,false,false,false,false);
     if(funcs.empty())throw Error("build-t-apk produced no functions");
     std::string tempObj=output+".aster-tmp.o";
     std::string tempRuntimeObj=output+".aster-tmp-runtime.o";
+    std::string tempRegisterObj=output+".aster-tmp-register.o";
+    std::string sizeReportBody;
     std::string tempSo=output+".aster-tmp.so";
     std::vector<std::string> linkObjs={tempObj};
     try{
@@ -18049,6 +19765,13 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             Parser runtimeParser(runtimeSource,false,"",nullptr,
                                  "<td-runtime>");
             runtimeParser.parse();
+            if(!debugLog){
+                size_t stripped=
+                    p7StripLogFunctions(runtimeParser.functions);
+                std::cerr<<"aster build-t-apk: release log strip "
+                            "removed "<<stripped<<" log "
+                            "statement(s) from the runtime TU\n";
+            }
             auto runtimeFuncs=compileProgram(
                 runtimeParser.functions,runtimeParser.globals,
                 true,false,false,false,false);
@@ -18061,20 +19784,1234 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             g_enumConsts=savedEnumConsts;g_typeAlias=savedTypeAlias;
             linkObjs.push_back(tempRuntimeObj);
         }
-        linkSharedObjects(linkObjs,tempSo,"lib"+soName+".so",
-                          useRuntime
-                              ? std::vector<std::string>{
-                                    "liblog.so","libc.so","libdl.so"}
-                              : std::vector<std::string>{
-                                    "liblog.so","libandroid.so",
-                                    "libc.so","libm.so","libdl.so"});
+        // Register TU (slim 2026-12-14): p7_register_<i> in its
+        // own object so the post-fixpoint pass below can
+        // regenerate it with only kept-glue entries and relink.
+        // String literals rename apart from both other TUs, the
+        // same way the bootstrap rename above does.
+        auto compileRegisterTu=[&](const std::string& source){
+            Parser regParser(source,false,"",nullptr,
+                             "<p7-register>");
+            regParser.parse();
+            std::map<std::string,std::string> renames;
+            for(auto& g:regParser.globals)
+                if(g.name.rfind("__aster_string_",0)==0){
+                    std::string renamed="__aster_reg_string_"+
+                        g.name.substr(15);
+                    renames[g.name]=renamed;g.name=renamed;
+                }
+            std::function<void(Expr*)> fixExpr=[&](Expr* e){
+                if(!e)return;
+                if(e->k==Expr::String){
+                    auto it=renames.find(e->name);
+                    if(it!=renames.end())e->name=it->second;
+                }
+                fixExpr(e->a.get());fixExpr(e->b.get());
+                for(auto& arg:e->args)fixExpr(arg.get());
+            };
+            std::function<void(std::vector<Stmt>&)> fixStmts=
+                [&](std::vector<Stmt>& body){
+                    for(auto& stmt:body){
+                        fixExpr(stmt.expr.get());
+                        fixExpr(stmt.idx.get());
+                        for(auto& ce:stmt.caseExprs)
+                            fixExpr(ce.get());
+                        fixStmts(stmt.thenBody);
+                        fixStmts(stmt.elseBody);
+                        fixStmts(stmt.forInit);
+                        fixStmts(stmt.forStep);
+                        for(auto& cb:stmt.caseBodies)
+                            fixStmts(cb);
+                    }
+                };
+            for(auto& fn:regParser.functions)fixStmts(fn.body);
+            for(auto& g:regParser.globals){
+                fixExpr(g.initExpr.get());
+                fixStmts(g.runtimeInitStatements);
+            }
+            if(!debugLog)p7StripLogFunctions(regParser.functions);
+            auto regFuncs=compileProgram(
+                regParser.functions,regParser.globals,
+                true,false,false,false,false);
+            if(regFuncs.empty())
+                throw Error("build-t-apk: register TU produced "
+                            "no functions");
+            writeObject(tempRegisterObj,regFuncs,
+                        regParser.globals,true);
+            g_structs=savedStructs;g_structIndex=savedStructIndex;
+            g_enums=savedEnums;g_enumIndex=savedEnumIndex;
+            g_enumConsts=savedEnumConsts;g_typeAlias=savedTypeAlias;
+        };
+        if(!registerSource.empty()){
+            compileRegisterTu(registerSource);
+            linkObjs.push_back(tempRegisterObj);
+        }
+        // GC roots beyond the linker's defaults (ANativeActivity_
+        // onCreate/main/JNI_OnLoad + every __aster_init): the eleven
+        // Java_<pkg>_TieDirectActivity_nativeOn* JNI fallbacks, which
+        // ART resolves by name when RegisterNatives does not bind.
+        // jniPrefix already carries the JNI escaping (_ -> _1 etc).
+        static const char* const kJniMethods[]={
+            "nativeOnActivityCreate","nativeOnStart","nativeOnDestroy",
+            "nativeOnTouchEvent","nativeOnKeyEvent",
+            "nativeOnPermissionResult","nativeOnActivityResult",
+            "nativeOnTaskEvent","nativeOnBroadcast","nativeOnUiResume",
+            "nativeOnFrame"};
+        std::vector<std::string> gcKeepBase;
+        for(const char* m:kJniMethods)gcKeepBase.push_back(jniPrefix+m);
+        // Driver-filled symbolic style-id globals: packaging assigns
+        // the id after lowering, so the global is a resource
+        // constant of the package (like an R.style field), kept
+        // even when the referencing class is itself unreachable.
+        // A GC root, not an export: nothing looks it up by name.
+        for(const auto& global:result.globals)
+            if(global.name.rfind("__aster_cn_style_id_",0)==0)
+                gcKeepBase.push_back(global.name);
+        // Deep-gc fixpoint (2026-12-13): peer registration is
+        // lazy, so which peers exist is decided by reachability
+        // from both sides at once. Native gc-sections keeps
+        // p7_register_<i> for peers native code reaches (create /
+        // leaf / selftest); those peers root the DEX prune. The
+        // DEX closure in turn keeps peers Java code references;
+        // those peers need their <clinit> nativeRegister glue
+        // kept and exported, which can keep more native code
+        // (glue -> .t methods -> leaf glue of further peers).
+        // Iterate link + DEX prune until the kept-peer set stops
+        // growing; it only grows, so this terminates, and the
+        // bound is a fail-closed guard, not an expected path.
+        // --no-dex-gc keeps every peer class, so every
+        // nativeRegister must bind: all peers are kept up front.
+        // --no-gc-sections keeps all native code, so native
+        // reachability says nothing: all peers root the DEX.
+        std::set<size_t> keptPeers;
+        if(noDexGc||noGcSections){
+            for(size_t i=0;i<peers.size();++i)keptPeers.insert(i);
+        }else{
+            std::set<std::string> staticRootSet(
+                dexStaticRoots.begin(),dexStaticRoots.end());
+            for(size_t i=0;i<peers.size();++i)
+                if(staticRootSet.count(peers[i].binaryName))
+                    keptPeers.insert(i);
+        }
+        auto peerRegisterSymbol=[&](size_t i){
+            return aster::dex::jniExportNameForBinary(
+                peers[i].binaryName,"nativeRegister");
+        };
+        aster::GcReport gcReport;
+        aster::dex::DexGcResult dexGc;
+        bool haveDexGc=false;
+        // Joint peer method-level reachability (2026-12-14): the
+        // class-only DEX closure rooted peers from descriptor
+        // mentions in dead methods, and each kept peer rooted its
+        // whole forwarding table, whose .t methods rooted more
+        // peers (19 peers for a demo that registers 2). Now DEX
+        // classes+members are decided in one worklist
+        // (pruneDexJoint, generated peer classes strict), and
+        // forwarding glue is weak unless the joint pass kept its
+        // DEX native method: the register table fill compacts
+        // null glue out, so a pruned method is neither registered
+        // nor shipped. Kept glue / kept peers only grow from the
+        // native-entry seed, iterated with the slot-weak set to
+        // the same convergence bound. Opt-outs keep the old
+        // passes whole: --no-member-gc, --no-dex-gc and
+        // --no-gc-sections never weaken forwarding glue.
+        const bool jointGc=!noDexGc&&!noGcSections&&!noMemberGc;
+        std::set<std::string> generatedClasses,peerDexNames;
+        std::map<std::string,std::tuple<std::string,std::string,
+                                        std::string>> glueMethod;
+        if(jointGc){
+            for(const auto& peer:peers){
+                generatedClasses.insert(peer.binaryName);
+                for(const auto& extra:peer.extraClasses)
+                    generatedClasses.insert(extra.binaryName);
+                for(const auto& pm:peer.methods){
+                    peerDexNames.insert(pm.dexName);
+                    glueMethod[pm.glueFn]={peer.binaryName,pm.dexName,
+                                           pm.descriptor};
+                }
+                for(const auto& glue:peer.leafGlues)
+                    peerDexNames.insert(glue.dexName);
+            }
+            std::string packageBinary=packageName;
+            for(auto& c:packageBinary)if(c=='.')c='/';
+            generatedClasses.insert(packageBinary+"/peer/P7Runnable");
+        }
+        std::set<std::string> keptGlue;
+        std::set<std::string> keptStaticInits;
+        auto scanStaticInits=[&](const std::set<std::string>& cur){
+            std::set<std::string> grown=cur;
+            if(staticInitByOwner.empty()||noGcSections)
+                return grown;
+            static const char* const kOwnerPrefixes[]={
+                "__aster_cn_method_","__aster_cn_new_class_",
+                "__aster_cn_init_class_",
+                "__aster_cn_class_thunk_",
+                "__aster_cn_static_field_"};
+            for(const auto& kv:staticInitByOwner){
+                if(grown.count(kv.second))continue;
+                for(const char* pre:kOwnerPrefixes){
+                    std::string pfx=std::string(pre)+kv.first;
+                    bool hit=false;
+                    for(const std::string& name:gcReport.keptNames)
+                        if(name==pfx||name.rfind(pfx+"_",0)==0){
+                            hit=true;break;
+                        }
+                    if(hit){grown.insert(kv.second);break;}
+                }
+            }
+            return grown;
+        };
+        aster::dex::DexJointResult jointResult;
+        bool haveJoint=false;
+        // Vtable slot reachability (R2, 2026-12-14): a .t class
+        // vtable is one data aggregate whose slots root every
+        // method thunk of the class hierarchy （启动窗口： 77 slots
+        // root the whole 窗口 leaf surface for a two-call demo).
+        // A thunk is only ever entered through a virtual dispatch
+        // site naming its slot (__aster_cn_slot_<method> field
+        // call), a direct call to the method (which roots the
+        // method, not the thunk), or an escaped vtable address.
+        // So: scan the gc-kept functions for dispatched slots,
+        // weaken every thunk no kept dispatch names (its vtable
+        // slot patches to null), and iterate with the peer
+        // fixpoint -- the kept set only shrinks, the weak set
+        // only grows. Fail-closed guards: a kept non-slot
+        // function-pointer field call (a thunk pointer could have
+        // been copied into it) disables slot pruning entirely; a
+        // kept reference to a class's vtable value outside its
+        // init_class (class-as-value escape) exempts that class.
+        std::set<std::string> slotWeak;
+        bool slotPruneDisabled=false;
+        std::string slotPruneNote;
+        size_t dispatchedSlots=0;
+        std::vector<std::string> exportNames;
+        for(size_t iter=0;;++iter){
+            if(iter>peers.size()+32)
+                throw Error("build-t-apk: peer reachability "
+                            "fixpoint did not converge; refusing "
+                            "to package");
+            std::vector<std::string> gcKeep=gcKeepBase;
+            for(size_t i:keptPeers)
+                if(!p7StaticHolder(peers[i]))
+                    gcKeep.push_back(peerRegisterSymbol(i));
+            for(const std::string& glue:keptGlue)
+                gcKeep.push_back(glue);
+            for(const std::string& init:keptStaticInits)
+                gcKeep.push_back(init);
+            exportNames={"ANativeActivity_onCreate"};
+            if(useRuntime)exportNames.push_back("JNI_OnLoad");
+            for(const char* m:kJniMethods)
+                exportNames.push_back(jniPrefix+m);
+            for(size_t i:keptPeers)
+                if(!p7StaticHolder(peers[i]))
+                    exportNames.push_back(peerRegisterSymbol(i));
+            linkSharedObjects(linkObjs,tempSo,"lib"+soName+".so",
+                              useRuntime
+                                  ? std::vector<std::string>{
+                                        "liblog.so","libc.so","libdl.so"}
+                                  : std::vector<std::string>{
+                                        "liblog.so","libandroid.so",
+                                        "libc.so","libm.so","libdl.so"},
+                              4096,!noGcSections,!noStrip,false,gcKeep,
+                              &gcReport,
+                              exportAll?nullptr:&exportNames,
+                              [&]{
+                                  std::vector<std::string> all=gcWeak;
+                                  all.insert(all.end(),slotWeak.begin(),
+                                             slotWeak.end());
+                                  if(jointGc)
+                                      for(const auto& kv:glueMethod)
+                                          if(!keptGlue.count(kv.first))
+                                              all.push_back(kv.first);
+                                  return all;
+                              }());
+            if(!noGcSections&&gcReport.skipped)
+                throw Error("build-t-apk: gc-sections skipped ("+
+                            gcReport.skipReason+
+                            "); refusing to package an unpruned .so "
+                            "(pass --no-gc-sections to ship it whole)");
+            if(noDexGc){
+                std::set<std::string> grownStaticInits=
+                    scanStaticInits(keptStaticInits);
+                if(grownStaticInits==keptStaticInits)break;
+                keptStaticInits=std::move(grownStaticInits);
+                continue;
+            }
+            std::set<size_t> nativePeers;
+            if(!noGcSections)
+                for(size_t i=0;i<peers.size();++i)
+                    if(gcReport.keptNames.count(
+                           "p7_register_"+std::to_string(i)))
+                        nativePeers.insert(i);
+            // R6: .t-side use of a declared-class component's
+            // owner (kept method/constructor/init symbol) keeps
+            // both the manifest fragment and its peer class --
+            // the declaration is part of that class API's
+            // contract even when no leaf reaches the peer.
+            if(!noGcSections)
+                for(const auto& cf:conditionalFragments){
+                    std::string hex=
+                        aster::cnMangleSymbolPart(cf.owner);
+                    for(const char* pre:
+                        {"__aster_cn_method_",
+                         "__aster_cn_new_class_",
+                         "__aster_cn_init_class_",
+                         "__aster_cn_class_thunk_"})
+                        for(const auto& name:gcReport.keptNames)
+                            if(name.rfind(
+                                   std::string(pre)+hex,0)==0)
+                                nativePeers.insert(cf.peerIndex);
+                }
+            std::vector<std::string> roots=dexStaticRoots;
+            std::set<std::string> rootSet(roots.begin(),roots.end());
+            auto addPeerRoot=[&](size_t i){
+                if(rootSet.insert(peers[i].binaryName).second)
+                    roots.push_back(peers[i].binaryName);
+            };
+            for(size_t i:keptPeers)addPeerRoot(i);
+            for(size_t i:nativePeers)addPeerRoot(i);
+            const bool runnableRoot=needRunnable&&
+                (noGcSections||
+                 gcReport.keptNames.count("__aster_cn_t_submit")||
+                 gcReport.keptNames.count("p7_runnable_register"));
+            if(runnableRoot){
+                std::string packageBinary=packageName;
+                for(auto& c:packageBinary)if(c=='.')c='/';
+                std::string runnable=packageBinary+"/peer/P7Runnable";
+                if(rootSet.insert(runnable).second){
+                    roots.push_back(runnable);
+                    dexRootKinds["runnable"]=1;
+                }
+            }
+            {
+                // Class-name literals in kept native code
+                // (class_of / Class.forName arguments, FindClass
+                // names): a defined class whose binary or dotted
+                // name is a NUL-terminated string in the linked
+                // .so is resolved by name at runtime with no
+                // static DEX edge. Peer classes are excluded --
+                // their roots come from register reachability and
+                // the closure, and the class_of map would
+                // otherwise root every peer it names.
+                std::vector<uint8_t> soRaw=p4ReadBytes(tempSo);
+                std::string soText(soRaw.begin(),soRaw.end());
+                std::set<std::string> peerBinaries;
+                for(const auto& peer:peers)
+                    peerBinaries.insert(peer.binaryName);
+                size_t named=0;
+                for(const std::string& binary:dexDefinedNames){
+                    if(rootSet.count(binary)||
+                       peerBinaries.count(binary))continue;
+                    std::string dotted=binary;
+                    for(auto& c:dotted)if(c=='/')c='.';
+                    if(soText.find(binary+'\0')!=std::string::npos||
+                       soText.find(dotted+'\0')!=std::string::npos){
+                        rootSet.insert(binary);
+                        roots.push_back(binary);
+                        dexRootReasonByBinary[binary]=
+                            "root:named-string-in-so";
+                        named++;
+                    }
+                }
+                if(named)dexRootKinds["named-string"]=named;
+            }
+            if(gcReport.keptNames.count("__aster_cn_t_class_of")){
+                // Precise class-of roots (see above): string
+                // literals in gc-kept functions naming a .t class.
+                std::map<std::string,std::string> stringText;
+                for(const auto& global:result.globals)
+                    if(global.isString&&!global.rawData.empty())
+                        stringText[global.name]=std::string(
+                            (const char*)global.rawData.data(),
+                            global.rawData.size()-1);
+                std::set<std::string> literals;
+                std::function<void(const Expr*)> scanExpr=
+                    [&](const Expr* e){
+                    if(!e)return;
+                    if(e->k==Expr::String){
+                        auto it=stringText.find(e->name);
+                        if(it!=stringText.end())
+                            literals.insert(it->second);
+                    }
+                    scanExpr(e->a.get());scanExpr(e->b.get());
+                    for(const auto& arg:e->args)scanExpr(arg.get());
+                };
+                std::function<void(const Stmt&)> scanStmt=
+                    [&](const Stmt& st){
+                    scanExpr(st.expr.get());scanExpr(st.idx.get());
+                    for(const auto& x:st.thenBody)scanStmt(x);
+                    for(const auto& x:st.elseBody)scanStmt(x);
+                    for(const auto& x:st.forInit)scanStmt(x);
+                    for(const auto& x:st.forStep)scanStmt(x);
+                    for(const auto& x:st.caseExprs)scanExpr(x.get());
+                    for(const auto& body:st.caseBodies)
+                        for(const auto& x:body)scanStmt(x);
+                };
+                for(const auto& fn:result.functions){
+                    if(fn.external||
+                       !gcReport.keptNames.count(fn.name))continue;
+                    for(const auto& st:fn.body)scanStmt(st);
+                }
+                size_t classOf=0;
+                for(const auto& kv:degrade.tClassBinary){
+                    if(!literals.count(kv.first))continue;
+                    if(!dexDefinedNames.count(kv.second))continue;
+                    if(rootSet.insert(kv.second).second){
+                        roots.push_back(kv.second);
+                        dexRootReasonByBinary[kv.second]=
+                            "root:class-of-literal-in-kept-code";
+                        classOf++;
+                    }
+                }
+                if(classOf)dexRootKinds["class-of"]=classOf;
+            }
+            std::map<std::string,std::string> rootReasons=
+                dexRootReasonByBinary;
+            for(size_t i:keptPeers)
+                rootReasons.emplace(peers[i].binaryName,
+                    "root:peer-fixpoint");
+            for(size_t i:nativePeers)
+                rootReasons[peers[i].binaryName]=
+                    "root:peer-native-register-reachable";
+            if(runnableRoot){
+                std::string packageBinary=packageName;
+                for(auto& c:packageBinary)if(c=='.')c='/';
+                rootReasons[packageBinary+"/peer/P7Runnable"]=
+                    "root:runnable-submit-reachable";
+            }
+            std::set<std::string> newKeptGlue=keptGlue;
+            if(jointGc){
+                aster::dex::DexJointOptions joint;
+                joint.roots=roots;
+                joint.rootReasons=rootReasons;
+                joint.entryClasses=dexStaticRoots;
+                joint.generatedClasses=generatedClasses;
+                // Reflection names from resource XML and manifest
+                // fragments (android:onClick resolves a method by
+                // name at runtime): token-scan both, UTF-8 bytes
+                // are token characters so Chinese names survive.
+                {
+                    auto scanTokens=[&](const std::string& text){
+                        std::string token;
+                        auto flush=[&]{
+                            if(token.size()>=2)
+                                joint.reflectionNames.insert(token);
+                            token.clear();
+                        };
+                        for(unsigned char c:text){
+                            bool part=(c>='a'&&c<='z')||
+                                (c>='A'&&c<='Z')||
+                                (c>='0'&&c<='9')||c=='_'||c=='$'||
+                                c>=0x80;
+                            if(part)token.push_back(char(c));
+                            else flush();
+                        }
+                        flush();
+                    };
+                    for(const auto& res:apkResources)
+                        scanTokens(std::string(res.bytes.begin(),
+                                               res.bytes.end()));
+                    for(const auto& fragment:decl.fragments)
+                        scanTokens(fragment.content);
+                }
+                // Native name roots: strings the shipped .so
+                // holds (JNI lookup by name), minus peer method
+                // names -- those are rooted explicitly below by
+                // the kept glue that looks them up, never by the
+                // register table strings that merely list them
+                // (the self-rooting half of the amplifier ring).
+                {
+                    std::vector<uint8_t> soRaw=p4ReadBytes(tempSo);
+                    std::string cur;
+                    for(uint8_t c:soRaw){
+                        if(c==0){
+                            if(cur.size()>=2&&
+                               !peerDexNames.count(cur))
+                                joint.nameRoots.insert(cur);
+                            cur.clear();
+                        }else if(c>=0x20&&c<0x7f){
+                            cur.push_back(char(c));
+                        }else if(c>=0x80){
+                            cur.push_back(char(c));
+                        }else cur.clear();
+                        if(cur.size()>256)cur.clear();
+                    }
+                }
+                for(size_t i=0;i<peers.size();++i){
+                    const std::string idx=std::to_string(i);
+                    for(const auto& glue:peers[i].leafGlues)
+                        if(!glue.intrinsicUiThread&&
+                           gcReport.keptNames.count(glue.glueFn))
+                            joint.methodRoots.insert(
+                                {peers[i].binaryName,glue.dexName,
+                                 glue.descriptor});
+                    if(gcReport.keptNames.count("p7_create_"+idx))
+                        joint.methodRoots.insert(
+                            {peers[i].binaryName,"<init>","()V"});
+                    if(gcReport.keptNames.count("p7_selftest_"+idx)){
+                        // The self-test calls forwarding and leaf
+                        // DEX methods by name through JNI.
+                        for(const auto& pm:peers[i].methods)
+                            joint.methodRoots.insert(
+                                {peers[i].binaryName,pm.dexName,
+                                 pm.descriptor});
+                        for(const auto& glue:peers[i].leafGlues)
+                            if(!glue.intrinsicUiThread)
+                                joint.methodRoots.insert(
+                                    {peers[i].binaryName,
+                                     glue.dexName,glue.descriptor});
+                    }
+                }
+                for(const std::string& glue:keptGlue)
+                    joint.methodRoots.insert(glueMethod[glue]);
+                jointResult=aster::dex::pruneDexJoint(dexClasses,
+                                                      joint);
+                if(std::getenv("ASTER_JOINT_DEBUG"))
+                    for(const auto& cls:jointResult.classes)
+                        std::cerr<<"joint-debug iter "<<iter<<" "
+                                 <<cls.binaryName<<" methods="
+                                 <<cls.methods.size()<<" reason: "
+                                 <<jointResult.report.keepReasons
+                                       [cls.binaryName]<<"\n";
+                haveJoint=true;
+                dexGc.classes=jointResult.classes;
+                dexGc.report=jointResult.report;
+                for(const auto& kv:glueMethod)
+                    if(jointResult.keptMethods.count(kv.second))
+                        newKeptGlue.insert(kv.first);
+            }else{
+                dexGc=aster::dex::pruneDexClasses(dexClasses,roots,
+                                                  rootReasons);
+            }
+            haveDexGc=true;
+            std::set<std::string> keptClassNames;
+            for(const auto& cls:dexGc.classes)
+                keptClassNames.insert(cls.binaryName);
+            std::set<size_t> grown=keptPeers;
+            grown.insert(nativePeers.begin(),nativePeers.end());
+            for(size_t i=0;i<peers.size();++i)
+                if(keptClassNames.count(peers[i].binaryName))
+                    grown.insert(i);
+            std::set<std::string> newSlotWeak=slotWeak;
+            if(!noGcSections&&!slotPruneDisabled){
+                std::set<std::string> dispatched,escapedOwners;
+                bool indirectFieldCall=false;
+                std::function<void(const Expr*,const std::string&)>
+                    scanExpr=[&](const Expr* e,
+                                 const std::string& fnName){
+                    if(!e)return;
+                    if(e->k==Expr::FieldCall){
+                        const Expr* field=e->a.get();
+                        if(field&&field->k==Expr::Field&&
+                           field->name.rfind("__aster_cn_slot_",0)==0)
+                            dispatched.insert(
+                                field->name.substr(16));
+                        else indirectFieldCall=true;
+                    }
+                    if(e->k==Expr::Field&&
+                       e->name.rfind("__aster_cn_slot_",0)==0)
+                        dispatched.insert(e->name.substr(16));
+                    if(e->k==Expr::Var&&
+                       e->name.rfind(
+                           "__aster_cn_class_vtable_value_",0)==0&&
+                       fnName.rfind("__aster_cn_init_class_",0)!=0)
+                        escapedOwners.insert(e->name.substr(30));
+                    scanExpr(e->a.get(),fnName);
+                    scanExpr(e->b.get(),fnName);
+                    for(const auto& arg:e->args)
+                        scanExpr(arg.get(),fnName);
+                };
+                std::function<void(const Stmt&,const std::string&)>
+                    scanStmt=[&](const Stmt& st,
+                                 const std::string& fnName){
+                    scanExpr(st.expr.get(),fnName);
+                    scanExpr(st.idx.get(),fnName);
+                    for(const auto& x:st.thenBody)scanStmt(x,fnName);
+                    for(const auto& x:st.elseBody)scanStmt(x,fnName);
+                    for(const auto& x:st.forInit)scanStmt(x,fnName);
+                    for(const auto& x:st.forStep)scanStmt(x,fnName);
+                    for(const auto& x:st.caseExprs)
+                        scanExpr(x.get(),fnName);
+                    for(const auto& body:st.caseBodies)
+                        for(const auto& x:body)scanStmt(x,fnName);
+                };
+                for(const auto& fn:result.functions){
+                    if(fn.external||
+                       !gcReport.keptNames.count(fn.name))continue;
+                    for(const auto& st:fn.body)scanStmt(st,fn.name);
+                }
+                for(const auto& global:result.globals){
+                    if(!gcReport.keptNames.count(global.name))
+                        continue;
+                    scanExpr(global.initExpr.get(),global.name);
+                    for(const auto& st:global.runtimeInitStatements)
+                        scanStmt(st,global.name);
+                }
+                dispatchedSlots=dispatched.size();
+                if(indirectFieldCall){
+                    slotPruneDisabled=true;
+                    slotPruneNote="kept indirect field call";
+                    newSlotWeak.clear();
+                }else{
+                    newSlotWeak.clear();
+                    static const std::string kThunk=
+                        "__aster_cn_class_thunk_";
+                    for(const auto& fn:result.functions){
+                        if(fn.name.rfind(kThunk,0)!=0)continue;
+                        std::string rest=fn.name.substr(kThunk.size());
+                        size_t cut=rest.find('_');
+                        if(cut==std::string::npos)continue;
+                        std::string owner=rest.substr(0,cut);
+                        std::string method=rest.substr(cut+1);
+                        if(!dispatched.count(method)&&
+                           !escapedOwners.count(owner))
+                            newSlotWeak.insert(fn.name);
+                    }
+                }
+            }
+            std::set<std::string> grownStaticInits=
+                scanStaticInits(keptStaticInits);
+            if(grown==keptPeers&&newSlotWeak==slotWeak&&
+               newKeptGlue==keptGlue&&
+               grownStaticInits==keptStaticInits)break;
+            keptPeers=std::move(grown);
+            slotWeak=std::move(newSlotWeak);
+            keptGlue=std::move(newKeptGlue);
+            keptStaticInits=std::move(grownStaticInits);
+        }
+        // Register-table filter (slim 2026-12-14): the fixpoint
+        // above ran with every register entry present (dead glue
+        // weak-patched to null, skipped at runtime). Now that
+        // keptGlue is final, regenerate the register TU with
+        // only kept entries and relink once. The kept peer set
+        // must not move: a register function that was kept
+        // stays kept, none appears; anything else means the
+        // filter changed reachability and the package would
+        // not match the DEX side the joint pass decided, so
+        // refuse rather than ship it.
+        if(jointGc&&!registerSource.empty()){
+            std::string packageBinary=packageName;
+            for(auto& c:packageBinary)if(c=='.')c='/';
+            std::string filtered;
+            p7PeerBootstrap(peers,degrade,packageBinary,
+                            &filtered,&keptGlue);
+            if(filtered!=registerSource){
+                std::set<std::string> regBefore;
+                for(size_t i=0;i<peers.size();++i){
+                    std::string n="p7_register_"+std::to_string(i);
+                    if(gcReport.keptNames.count(n))
+                        regBefore.insert(n);
+                }
+                size_t entriesTotal=0;
+                for(const auto& peer:peers)
+                    entriesTotal+=peer.methods.size();
+                compileRegisterTu(filtered);
+                std::vector<std::string> gcKeep=gcKeepBase;
+                for(size_t i:keptPeers)
+                    if(!p7StaticHolder(peers[i]))
+                        gcKeep.push_back(peerRegisterSymbol(i));
+                for(const std::string& glue:keptGlue)
+                    gcKeep.push_back(glue);
+                for(const std::string& init:keptStaticInits)
+                    gcKeep.push_back(init);
+                std::vector<std::string> weakAll=gcWeak;
+                weakAll.insert(weakAll.end(),slotWeak.begin(),
+                               slotWeak.end());
+                for(const auto& kv:glueMethod)
+                    if(!keptGlue.count(kv.first))
+                        weakAll.push_back(kv.first);
+                linkSharedObjects(linkObjs,tempSo,
+                                  "lib"+soName+".so",
+                                  useRuntime
+                                      ? std::vector<std::string>{
+                                            "liblog.so","libc.so",
+                                            "libdl.so"}
+                                      : std::vector<std::string>{
+                                            "liblog.so",
+                                            "libandroid.so",
+                                            "libc.so","libm.so",
+                                            "libdl.so"},
+                                  4096,!noGcSections,!noStrip,
+                                  false,gcKeep,&gcReport,
+                                  exportAll?nullptr:&exportNames,
+                                  weakAll);
+                if(gcReport.skipped)
+                    throw Error("build-t-apk: gc-sections "
+                                "skipped after register filter ("+
+                                gcReport.skipReason+
+                                "); refusing to package");
+                std::set<std::string> regAfter;
+                for(size_t i=0;i<peers.size();++i){
+                    std::string n="p7_register_"+std::to_string(i);
+                    if(gcReport.keptNames.count(n))
+                        regAfter.insert(n);
+                }
+                if(regAfter!=regBefore)
+                    throw Error("build-t-apk: register filter "
+                                "changed the kept peer set; "
+                                "refusing to package");
+                std::cerr<<"aster build-t-apk: register table "
+                            "filtered to "<<keptGlue.size()<<"/"
+                         <<entriesTotal<<" kept-glue entries\n";
+            }
+        }
+        // Fail closed: a kept static field whose owner's
+        // grouped initializer was pruned would read as zero.
+        if(!staticInitByOwner.empty()&&!noGcSections){
+            const std::string kField="__aster_cn_static_field_";
+            for(const std::string& name:gcReport.keptNames){
+                if(name.rfind(kField,0)!=0)continue;
+                std::string rest=name.substr(kField.size());
+                size_t cut=rest.find('_');
+                if(cut==std::string::npos)continue;
+                auto it=staticInitByOwner.find(
+                    rest.substr(0,cut));
+                if(it!=staticInitByOwner.end()&&
+                   !gcReport.keptNames.count(it->second))
+                    throw Error("build-t-apk: static field "+
+                                name+" kept but its owner "
+                                "initializer "+it->second+
+                                " was pruned; refusing to "
+                                "package");
+            }
+        }
+        // Fail closed: bridge/task completion impls sit behind
+        // weak table slots (slim 2026-12-14); any kept creation
+        // surface must have re-armed (kept) every impl, else a
+        // waiter could exist whose completion slot is null.
+        if(!noGcSections){
+            const std::vector<std::string> kCreation={
+                "td_rt6_task_new_impl","td_bridge_register",
+                "td_task_registry_register",
+                "td_task_ui_attach_looper"};
+            const std::vector<std::string> kImpl={
+                "td_bridge_complete_impl",
+                "td_bridge_fail_handle_impl",
+                "td_task_drain_ui_resumes_impl",
+                "td_task_dispatch_permission_result_impl",
+                "td_task_resume"};
+            std::string creator;
+            for(const auto& n:kCreation)
+                if(gcReport.keptNames.count(n)) creator=n;
+            if(!creator.empty())
+                for(const auto& n:kImpl)
+                    if(!gcReport.keptNames.count(n))
+                        throw Error("build-t-apk: task creation "
+                                    "surface "+creator+" kept but "
+                                    "completion impl "+n+" was "
+                                    "pruned; refusing to package");
+        }
+        // Fail closed, same shape for the R5 carrier handlers:
+        // a kept creation surface re-arms its handler slot, so
+        // the impl must be kept; a pruned impl beside a kept
+        // creator would silently drop the event.
+        if(!noGcSections&&useRuntime){
+            const std::vector<std::pair<std::vector<std::string>,
+                                        std::string>> kCarrier={
+                {{"td_bridge_register","td_event_register"},
+                 "td_on_touch_event_impl"},
+                {{"td_bridge_register",
+                  "td_start_activity_for_result"},
+                 "td_on_activity_result_impl"},
+                {{"td_register_group_tts_init",
+                  "td_register_group_tts_progress",
+                  "td_task_registry_register"},
+                 "td_on_task_event_impl"},
+                {{"td_register_receiver"},
+                 "td_unregister_receiver_impl"},
+                {{"td_js_interface_hold"},
+                 "td_js_interface_release_all_impl"}};
+            for(const auto& entry:kCarrier){
+                std::string creator;
+                for(const auto& n:entry.first)
+                    if(gcReport.keptNames.count(n))creator=n;
+                if(!creator.empty()&&
+                   !gcReport.keptNames.count(entry.second))
+                    throw Error("build-t-apk: carrier creation "
+                                "surface "+creator+" kept but "
+                                "handler impl "+entry.second+
+                                " was pruned; refusing to "
+                                "package");
+            }
+        }
+        if(!noGcSections){
+            std::cerr<<"aster build-t-apk: gc-sections kept "
+                     <<gcReport.functionsKept<<"/"
+                     <<gcReport.functionsTotal<<" functions ("
+                     <<gcReport.textBytesKept<<"/"
+                     <<gcReport.textBytesTotal<<" .text bytes), "
+                     <<gcReport.dataKept<<"/"<<gcReport.dataTotal
+                     <<" data objects, "<<gcReport.dataRelocsKept
+                     <<"/"<<gcReport.dataRelocsTotal
+                     <<" data relocations\n";
+            // Fail closed on a severed entry root: every name the
+            // platform looks up must be a defined .dynsym entry.
+            const std::set<std::string> defined=
+                p4DynsymDefinedNames(p4ReadBytes(tempSo));
+            std::string missing;
+            for(const auto& root:exportNames)
+                if(!defined.count(root))
+                    missing+=(missing.empty()?"":", ")+root;
+            if(!missing.empty())
+                throw Error("build-t-apk: gc-sections dropped entry "
+                            "root(s) from .dynsym: "+missing+
+                            "; refusing to package");
+            if(!gcReport.weakPrunedNames.empty()){
+                size_t thunks=0;
+                for(const auto& n:gcReport.weakPrunedNames)
+                    if(slotWeak.count(n))thunks++;
+                std::cerr<<"aster build-t-apk: weak-pruned "
+                         <<(gcReport.weakPrunedNames.size()-thunks)
+                         <<" optional carrier handler(s) with no DEX surface:";
+                for(const auto& n:gcReport.weakPrunedNames)
+                    if(!slotWeak.count(n))std::cerr<<" "<<n;
+                std::cerr<<"\n";
+            }
+            if(slotPruneDisabled)
+                std::cerr<<"aster build-t-apk: vtable slot pruning "
+                            "disabled ("<<slotPruneNote<<")\n";
+            else if(!slotWeak.empty())
+                std::cerr<<"aster build-t-apk: vtable slot pruning "
+                            "weakened "<<slotWeak.size()
+                         <<" undispatched thunk(s), "
+                         <<dispatchedSlots
+                         <<" dispatched slot name(s) kept\n";
+            if(!exportAll)
+                std::cerr<<"aster build-t-apk: exports restricted "
+                         <<"to "<<exportNames.size()
+                         <<" platform entry name(s) in .dynsym\n";
+        }
+        // Final DEX class set: prune result, or the whole set
+        // under --no-dex-gc. Member pruning and debug strip are
+        // independent defaults with their own opt-outs. Entry
+        // classes for member pruning are the static roots only
+        // (carrier/manifest): kept peers are not entries, their
+        // public members survive through DEX references,
+        // hierarchy overrides, external supertypes, native
+        // registration, or a name the shipped .so holds as a
+        // string (JNI/leaf lookup by name), collected below.
+
+        // R6 drop phase: conditional declared-class components
+        // whose declaring peer nothing reached leave the manifest
+        // with the class, together with resources only they
+        // reference. Permissions are untouched. A resource whose
+        // removal would renumber a remaining resource id (native
+        // style-id globals bake those in) is kept, named in the
+        // log -- fail-closed, never a silent id shift.
+        if(!conditionalFragments.empty()){
+            std::set<std::string> keptClassNames;
+            if(haveDexGc)
+                for(const auto& cls:dexGc.classes)
+                    keptClassNames.insert(cls.binaryName);
+            std::set<size_t> dropFragments;
+            std::set<std::string> dropOwners;
+            for(const auto& cf:conditionalFragments){
+                bool reached=keptPeers.count(cf.peerIndex)!=0||
+                    keptClassNames.count(cf.binary)!=0;
+                // .t-side use of the declaring class counts too:
+                // a kept method/constructor/init symbol of the
+                // class means program code uses its API (e.g.
+                // 简易无障碍.申请权限) even when no leaf reaches
+                // the peer, and the service declaration is part
+                // of that API's contract.
+                if(!reached){
+                    std::string hex=
+                        aster::cnMangleSymbolPart(cf.owner);
+                    for(const char* pre:
+                        {"__aster_cn_method_",
+                         "__aster_cn_new_class_",
+                         "__aster_cn_init_class_",
+                         "__aster_cn_class_thunk_"})
+                        for(const auto& name:gcReport.keptNames)
+                            if(name.rfind(std::string(pre)+hex,0)==0)
+                                reached=true;
+                }
+                if(reached){
+                    conditionalLog.push_back(
+                        "declared-class component <"+cf.tag+" "+
+                        cf.binary+"> from "+cf.owner+
+                        " kept (declaring class reachable)");
+                }else{
+                    dropFragments.insert(cf.fragmentIndex);
+                    dropOwners.insert(cf.owner);
+                    conditionalLog.push_back(
+                        "declared-class component <"+cf.tag+" "+
+                        cf.binary+"> from "+cf.owner+
+                        " pruned (declaring class unreachable; "+
+                        "permissions unchanged)");
+                }
+            }
+            if(!dropFragments.empty()){
+                std::string droppedText;
+                std::vector<aster::manifest::Fragment> keptFrags;
+                for(size_t fi=0;fi<decl.fragments.size();++fi){
+                    if(dropFragments.count(fi))
+                        droppedText+=decl.fragments[fi].content;
+                    else keptFrags.push_back(decl.fragments[fi]);
+                }
+                std::string keptText=decl.icon+decl.theme+
+                    decl.windowTheme;
+                for(const auto& f:keptFrags)keptText+=f.content;
+                // Resource owner by key, from the records.
+                std::map<std::string,std::string> resOwner;
+                for(const auto& rec:resourceRecords){
+                    std::string base=rec.value.substr(
+                        rec.value.find_last_of('/')+1);
+                    size_t dot=base.find_last_of('.');
+                    if(dot!=std::string::npos)base=base.substr(0,dot);
+                    resOwner["xml/"+base]=rec.owner;
+                }
+                std::vector<ApkExtras::Resource> keptRes;
+                std::vector<std::string> dropResKeys;
+                for(const auto& res:apkResources){
+                    std::string key=res.type+"/"+res.name;
+                    auto oit=resOwner.find(key);
+                    bool conditionalRes=
+                        oit!=resOwner.end()&&
+                        dropOwners.count(oit->second)&&
+                        droppedText.find("@"+key)!=
+                            std::string::npos&&
+                        keptText.find("@"+key)==std::string::npos;
+                    if(conditionalRes)dropResKeys.push_back(key);
+                    else keptRes.push_back(res);
+                }
+                if(!dropResKeys.empty()){
+                    // Renumber check under the assignment rule
+                    // (types by first appearance from 3, index
+                    // per type): any remaining id that would move
+                    // keeps every conditional resource instead.
+                    std::vector<std::string> types;
+                    std::map<std::string,uint32_t> counts;
+                    bool renumbers=false;
+                    for(const auto& res:keptRes){
+                        if(std::find(types.begin(),types.end(),
+                                     res.type)==types.end())
+                            types.push_back(res.type);
+                        uint32_t typeId=3;
+                        for(size_t i=0;i<types.size();++i)
+                            if(types[i]==res.type)typeId=3+(uint32_t)i;
+                        uint32_t id=(0x7fu<<24)|(typeId<<16)|
+                                    counts[res.type]++;
+                        if(id!=res.expectedId)renumbers=true;
+                    }
+                    if(renumbers){
+                        conditionalLog.push_back(
+                            "conditional resources kept "
+                            "(removal would renumber remaining "
+                            "resource ids)");
+                    }else{
+                        for(const auto& key:dropResKeys){
+                            decl.resourceIds.erase(key);
+                            conditionalLog.push_back(
+                                "resource "+key+
+                                " pruned with its declared-class "
+                                "component");
+                        }
+                        apkResources=std::move(keptRes);
+                    }
+                }
+                decl.fragments=std::move(keptFrags);
+                manifestBytes=aster::manifest::generateAxml(decl);
+            }
+            for(const auto& line:conditionalLog)
+                std::cerr<<"aster build-t-apk: "<<line<<"\n";
+        }
+        std::vector<std::string> entryClasses=dexStaticRoots;
+        if(haveDexGc){
+            std::set<std::string> extraBinaries;
+            for(const auto& cls:extraJava.classes)
+                extraBinaries.insert(cls.binaryName);
+            size_t extraKept=0;
+            for(const auto& cls:dexGc.classes)
+                if(extraBinaries.count(cls.binaryName))extraKept++;
+            std::cerr<<"aster build-t-apk: dex-gc kept "
+                     <<dexGc.report.keptClasses<<"/"
+                     <<dexGc.report.totalClasses<<" classes (roots "
+                     <<dexGc.report.rootClasses<<":";
+            for(const auto& kv:dexRootKinds)
+                std::cerr<<" "<<kv.first<<"="<<kv.second;
+            std::cerr<<" peer="<<keptPeers.size()
+                     <<" extra-java-kept="<<extraKept<<"/"
+                     <<extraJava.classes.size()
+                     <<"; reflection-kept "
+                     <<dexGc.report.reflectionKept<<", pruned "
+                     <<dexGc.report.prunedNames.size()<<")\n";
+            dexClasses=std::move(dexGc.classes);
+        }else{
+            std::cerr<<"aster build-t-apk: dex-gc disabled "
+                     <<"(--no-dex-gc): "<<dexClasses.size()
+                     <<" classes shipped whole\n";
+        }
+        if(jointGc&&haveJoint){
+            // Fail closed on a severed joint edge: every kept
+            // leaf glue must find its DEX method, and every kept
+            // peer native method must have live forwarding glue
+            // for the register table to bind. Either missing
+            // would ship a package that fails only when called.
+            for(size_t i=0;i<peers.size();++i){
+                for(const auto& glue:peers[i].leafGlues)
+                    if(!glue.intrinsicUiThread&&
+                       gcReport.keptNames.count(glue.glueFn)&&
+                       !jointResult.keptMethods.count(
+                           {peers[i].binaryName,glue.dexName,
+                            glue.descriptor}))
+                        throw Error("build-t-apk: joint-gc pruned "
+                                    "DEX leaf method "+
+                                    peers[i].binaryName+"."+
+                                    glue.dexName+glue.descriptor+
+                                    " whose native glue is kept; "
+                                    "refusing to package");
+                for(const auto& pm:peers[i].methods)
+                    if(jointResult.keptMethods.count(
+                           {peers[i].binaryName,pm.dexName,
+                            pm.descriptor})&&
+                       !gcReport.keptNames.count(pm.glueFn))
+                        throw Error("build-t-apk: joint-gc kept DEX "
+                                    "native method "+
+                                    peers[i].binaryName+"."+
+                                    pm.dexName+pm.descriptor+
+                                    " whose forwarding glue "+
+                                    pm.glueFn+" was pruned; "
+                                    "refusing to package");
+            }
+            const aster::dex::DexMemberGcReport& member=
+                jointResult.member;
+            std::cerr<<"aster build-t-apk: dex member-gc kept "
+                     <<member.methodsKept<<"/"<<member.methodsTotal
+                     <<" methods, "<<member.fieldsKept<<"/"
+                     <<member.fieldsTotal<<" fields (empty methods "
+                     <<member.emptyMethodsPruned<<" pruned/"
+                     <<member.emptyMethodsKept<<" kept, empty "
+                     <<"classes kept "<<member.emptyClassesKept
+                     <<", code pruned "<<member.codeBytesPruned
+                     <<" bytes, joint peer method-level)\n";
+            std::cerr<<"aster build-t-apk: joint-gc forwarding "
+                     <<"glue kept "<<keptGlue.size()<<"/"
+                     <<glueMethod.size()<<"\n";
+        }else if(!noMemberGc){
+            std::set<std::string> memberNameRoots;
+            {
+                std::vector<uint8_t> soRaw=p4ReadBytes(tempSo);
+                std::string cur;
+                for(uint8_t c:soRaw){
+                    if(c==0){
+                        if(cur.size()>=2)memberNameRoots.insert(cur);
+                        cur.clear();
+                    }else if(c>=0x20&&c<0x7f){
+                        cur.push_back(char(c));
+                    }else if(c>=0x80){
+                        cur.push_back(char(c)); // UTF-8 name bytes
+                    }else{
+                        cur.clear();
+                    }
+                    if(cur.size()>256)cur.clear();
+                }
+            }
+            aster::dex::DexMemberGcReport member=
+                aster::dex::pruneDexMembers(dexClasses,entryClasses,
+                                            memberNameRoots);
+            std::cerr<<"aster build-t-apk: dex member-gc kept "
+                     <<member.methodsKept<<"/"<<member.methodsTotal
+                     <<" methods, "<<member.fieldsKept<<"/"
+                     <<member.fieldsTotal<<" fields (empty methods "
+                     <<member.emptyMethodsPruned<<" pruned/"
+                     <<member.emptyMethodsKept<<" kept, empty "
+                     <<"classes kept "<<member.emptyClassesKept
+                     <<", code pruned "<<member.codeBytesPruned
+                     <<" bytes)\n";
+        }
+        if(!keepDexDebug){
+            size_t debugMethods=0;
+            for(auto& cls:dexClasses){
+                cls.sourceFile.clear();
+                for(auto& m:cls.methods)
+                    if(!m.debugPositions.empty()){
+                        m.debugPositions.clear();
+                        debugMethods++;
+                    }
+            }
+            std::cerr<<"aster build-t-apk: dex debug stripped "
+                     <<"(source files + line positions of "
+                     <<debugMethods<<" methods; --keep-dex-debug "
+                     <<"to keep)\n";
+        }
+        dexFiles=aster::dex::emitDexFiles(dexClasses,{carrierBinary});
+        for(const auto& f:dexFiles){
+            dexBytes.push_back(f.bytes);
+            std::cerr<<"aster build-t-apk: dex "<<f.bytes.size()
+                     <<" bytes, "<<f.classNames.size()
+                     <<" class(es)\n";
+        }
+
+        // R0 keep-alive / size report (2026-12-14, --size-report):
+        // why every retained DEX class and native symbol survived
+        // (parent chain to a root), subsystem byte totals, and
+        // leaf classification counts. APK entry reconciliation is
+        // appended after packaging below; the two halves must sum
+        // to the APK byte count exactly or the build fails named.
+        if(!sizeReportPath.empty()){
+            std::ostringstream rep;
+            rep<<"# Aster .t size / keep-alive report (R0)\n";
+            rep<<"package "<<packageName<<" carrier "<<carrier
+               <<" permissions "<<decl.permissions.size()
+               <<" (manifest permissions are never pruned)\n";
+            rep<<"\n## Leaf / peer classification\n";
+            rep<<"single-line code leaves degraded "<<degrade.degraded
+               <<"/"<<degrade.singleLineTotal
+               <<", @code block leaves "<<degrade.degradedBlock
+               <<"/"<<degrade.blockTotal
+               <<", synthetic mixed/event "<<degrade.syntheticDegraded
+               <<"/"<<degrade.syntheticTotal
+               <<", @code members injected "<<degrade.memberInjected
+               <<"/"<<degrade.memberTotal
+               <<" anon="<<degrade.anonClasses
+               <<" lambda="<<degrade.lambdaClasses<<"\n";
+            size_t holderPeers=0,keptHolder=0;
+            for(size_t i=0;i<peers.size();++i)if(peers[i].isHolder){
+                holderPeers++; if(keptPeers.count(i))keptHolder++;}
+            rep<<"leaf categories:";
+            for(const auto& kv:degrade.categories)
+                rep<<" "<<kv.first<<"="<<kv.second;
+            rep<<"\n@code block categories:";
+            for(const auto& kv:degrade.blockCategories)
+                rep<<" "<<kv.first<<"="<<kv.second;
+            rep<<"\npeers total "<<peers.size()<<" (holder "
+               <<holderPeers<<", non-holder "
+               <<(peers.size()-holderPeers)<<"), kept "
+               <<keptPeers.size()<<" (holder "<<keptHolder
+               <<", non-holder "<<(keptPeers.size()-keptHolder)
+               <<")\n";
+            for(const auto& line:conditionalLog)
+                rep<<line<<"\n";
+            rep<<"\n## DEX classes kept ("<<dexClasses.size()
+               <<") with keep-alive reason\n";
+            std::map<std::string,std::string> peerName;
+            for(const auto& peer:peers)
+                peerName[peer.binaryName]=peer.tName+
+                    (peer.isHolder?" (holder)":"");
+            for(const auto& cls:dexClasses){
+                size_t codeBytes=0;
+                for(const auto& m:cls.methods)
+                    codeBytes+=m.code.size()*2;
+                std::string why="not-pruned (--no-dex-gc)";
+                auto rit=dexGc.report.keepReasons.find(cls.binaryName);
+                if(haveDexGc&&rit!=dexGc.report.keepReasons.end())
+                    why=rit->second;
+                rep<<cls.binaryName;
+                auto pit=peerName.find(cls.binaryName);
+                if(pit!=peerName.end())rep<<" ["<<pit->second<<"]";
+                rep<<" methods="<<cls.methods.size()
+                   <<" fields="<<cls.fields.size()
+                   <<" code="<<codeBytes<<"B reason: "<<why<<"\n";
+            }
+            if(haveDexGc){
+                rep<<"dex-gc roots:";
+                for(const auto& kv:dexRootKinds)
+                    rep<<" "<<kv.first<<"="<<kv.second;
+                rep<<" peer="<<keptPeers.size()<<"\n";
+            }
+            auto subsystem=[](const std::string& n)->std::string{
+                auto pre=[&](const char* p){
+                    return n.rfind(p,0)==0;};
+                if(pre("p7_leaf_"))return "leaf-glue";
+                if(pre("p7_register_")||n.find("_nativeRegister")!=
+                        std::string::npos)return "peer-register";
+                if(pre("p7_create_")||pre("p7_peer_")||
+                   pre("p7_proxy")||pre("p7_runnable")||
+                   pre("p7_"))return "peer-glue";
+                if(pre("td_task")||pre("td_rt6")||pre("td_timer")||
+                   pre("td_pool")||pre("td_await"))
+                    return "task/coroutine";
+                if(pre("td_bridge")||pre("td_on_"))
+                    return "bridge/carrier-callback";
+                if(pre("td_log")||pre("td_rt_log"))return "log";
+                if(pre("td_hal")||pre("td_draw")||pre("td_input")||
+                   pre("td_window")||pre("td_surface"))
+                    return "HAL/window/input";
+                if(pre("td_jni")||pre("td_rt_jni")||
+                   n.find("jni_cache")!=std::string::npos)
+                    return "JNI-cache";
+                if(pre("td_event"))return "event";
+                if(pre("td_"))return "runtime-other";
+                if(pre("__aster_init"))return "init";
+                if(pre("__aster_cn_"))return ".t-program/stdlib";
+                if(pre("Java_")||pre("ANativeActivity")||
+                   n=="JNI_OnLoad")return "carrier-entry";
+                if(pre("__aster_string")||pre("__aster_"))
+                    return "compiler-data";
+                return "other";
+            };
+            static const char* kSections[]={".text",".data",".bss",
+                ".rodata",".tdata",".tbss"};
+            std::map<std::string,std::pair<size_t,uint64_t>> subFunc;
+            std::map<std::string,std::pair<size_t,uint64_t>> subData;
+            for(const auto& kv:gcReport.keepSizes){
+                int sec=gcReport.keepSections.count(kv.first)
+                    ?gcReport.keepSections.at(kv.first):0;
+                auto& dst=(sec==0?subFunc:subData)[subsystem(kv.first)];
+                dst.first++; dst.second+=kv.second;
+            }
+            rep<<"\n## Native subsystem increments (kept symbols)\n";
+            rep<<"subsystem funcs func-bytes data-objs data-bytes\n";
+            uint64_t totFunc=0,totData=0;
+            std::set<std::string> subs;
+            for(const auto& kv:subFunc)subs.insert(kv.first);
+            for(const auto& kv:subData)subs.insert(kv.first);
+            for(const auto& sub:subs){
+                auto f=subFunc[sub],d=subData[sub];
+                totFunc+=f.second; totData+=d.second;
+                rep<<sub<<" "<<f.first<<" "<<f.second<<" "
+                   <<d.first<<" "<<d.second<<"\n";
+            }
+            rep<<"TOTAL kept-symbol bytes func="<<totFunc
+               <<" data="<<totData
+               <<" (symbol sizes; .so section totals below are "
+                 "the file truth)\n";
+            rep<<"\n## Native symbols kept ("<<gcReport.keptNames.size()
+               <<") with keep-alive chain\n";
+            std::vector<std::pair<uint64_t,std::string>> bySize;
+            for(const auto& kv:gcReport.keepSizes)
+                bySize.push_back({kv.second,kv.first});
+            std::sort(bySize.rbegin(),bySize.rend());
+            for(const auto& item:bySize){
+                const std::string& name=item.second;
+                int sec=gcReport.keepSections.count(name)
+                    ?gcReport.keepSections.at(name):0;
+                rep<<name<<" "<<item.first<<"B "
+                   <<(sec>=0&&sec<6?kSections[sec]:"?")
+                   <<" ["<<subsystem(name)<<"] reason: ";
+                std::string cur=name;
+                for(int depth=0;depth<16;++depth){
+                    auto rit=gcReport.keepReasons.find(cur);
+                    if(rit==gcReport.keepReasons.end()){
+                        rep<<"(no recorded reason)";break;}
+                    rep<<rit->second;
+                    if(rit->second.rfind("root:",0)==0)break;
+                    size_t via=rit->second.rfind(" via ");
+                    if(via==std::string::npos)break;
+                    cur=rit->second.substr(0,via);
+                    if(depth<15)rep<<" <- ";
+                }
+                rep<<"\n";
+            }
+            if(!gcReport.weakPrunedNames.empty()){
+                rep<<"\nweak-pruned:";
+                for(const auto& n:gcReport.weakPrunedNames)
+                    rep<<" "<<n;
+                rep<<"\n";
+            }
+            sizeReportBody=rep.str();
+        }
     }catch(...){
         std::remove(tempObj.c_str());
         std::remove(tempRuntimeObj.c_str());
+        std::remove(tempRegisterObj.c_str());
+        std::remove(tempSo.c_str());
         throw;
     }
     std::remove(tempObj.c_str());
     std::remove(tempRuntimeObj.c_str());
+    std::remove(tempRegisterObj.c_str());
     std::vector<uint8_t> soBytes=p4ReadBytes(tempSo);
     std::remove(tempSo.c_str());
 
@@ -18082,12 +21019,126 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     extras.dexFiles=dexBytes;
     extras.manifestOverride=manifestBytes;
     extras.resources=apkResources;
+    extras.compress=compress;
+    // R6 resource closure for the built-in icon: the template
+    // manifests declare no android:icon, so the 9,512 B PNG was
+    // packaged unreferenced. Omit it only when nothing can
+    // reference it -- no declared icon, no @drawable or
+    // android:icon text in any manifest fragment, no drawable
+    // resource of our own. Anything else keeps the icon
+    // (fail-closed; launcher falls back to the system default
+    // exactly as a manifest without an icon already does).
+    {
+        bool iconReferenced=!decl.icon.empty();
+        for(const auto& fragment:decl.fragments)
+            if(fragment.content.find("@drawable")!=
+                   std::string::npos||
+               fragment.content.find("android:icon")!=
+                   std::string::npos)
+                iconReferenced=true;
+        for(const auto& res:apkResources)
+            if(res.type=="drawable")iconReferenced=true;
+        extras.omitIcon=!iconReferenced;
+        if(extras.omitIcon)
+            std::cerr<<"aster build-t-apk: built-in launcher icon "
+                     <<"pruned (nothing references drawable/"
+                     <<"ic_launcher)\n";
+    }
     SigningKey key=debugKeyFor(projectKeyDir(""),2048);
     int rc=buildApk(output,packageName,soName,"arm64-v8a",soBytes,minSdk,targetSdk,
                     label,versionCode,versionName,{},key,true,false,debuggable,
                     4096,{},true,false,{},extras);
     if(rc!=0)return rc;
     std::vector<uint8_t> apkBytes=p4ReadBytes(output);
+
+    if(!sizeReportPath.empty()){
+        // APK byte reconciliation: local entries + alignment
+        // gaps + APK Signing Block + central directory + EOCD
+        // must sum to the file size exactly. Signature overhead
+        // (v1 META-INF entries + v2/v3 signing block) is listed
+        // separately and never enters the size budget.
+        auto rd16=[&](size_t at)->uint32_t{
+            return apkBytes[at]|(apkBytes[at+1]<<8);};
+        auto rd32=[&](size_t at)->uint32_t{
+            return (uint32_t)apkBytes[at]|(apkBytes[at+1]<<8)|
+                   ((uint32_t)apkBytes[at+2]<<16)|
+                   ((uint32_t)apkBytes[at+3]<<24);};
+        auto rd64=[&](size_t at)->uint64_t{
+            uint64_t v=0;for(int i=7;i>=0;--i)v=(v<<8)|apkBytes[at+i];
+            return v;};
+        if(apkBytes.size()<22)throw Error(
+            "build-t-apk: size report: APK too small to reconcile");
+        size_t eocd=SIZE_MAX;
+        for(size_t at=apkBytes.size()-22;;--at){
+            if(rd32(at)==0x06054b50u){eocd=at;break;}
+            if(at==0)break;
+        }
+        if(eocd==SIZE_MAX)throw Error(
+            "build-t-apk: size report: no ZIP end-of-central-"
+            "directory; refusing an unreconciled report");
+        uint64_t centralSize=rd32(eocd+12);
+        uint64_t centralAt=rd32(eocd+16);
+        uint64_t sigBlock=0;
+        if(centralAt>=24&&
+           std::string((const char*)&apkBytes[centralAt-16],16)==
+               "APK Sig Block 42")
+            sigBlock=rd64(centralAt-24)+8;
+        std::ostringstream rep;
+        rep<<"\n## APK entries (stored bytes + ZIP overhead)\n";
+        uint64_t accounted=0,signature=0;
+        size_t at=0;
+        while(at+30<=apkBytes.size()&&rd32(at)==0x04034b50u){
+            uint32_t comp=rd32(at+18),raw=rd32(at+22);
+            uint32_t nameLen=rd16(at+26),extraLen=rd16(at+28);
+            std::string name((const char*)&apkBytes[at+30],nameLen);
+            uint64_t total=30ull+nameLen+extraLen+comp;
+            rep<<name<<" raw="<<raw<<" stored="<<comp
+               <<" header="<<(30+nameLen+extraLen)
+               <<" total="<<total<<"\n";
+            accounted+=total;
+            if(name.rfind("META-INF/",0)==0)signature+=total;
+            at+=(size_t)total;
+            // Alignment padding before the next local header /
+            // signing block is its own named line, never hidden.
+            size_t next=at;
+            while(next+4<=apkBytes.size()&&
+                  rd32(next)!=0x04034b50u&&
+                  next<centralAt-sigBlock)next++;
+            if(next>at){
+                rep<<"alignment-padding "<<(next-at)<<"B before "
+                   <<(next<centralAt-sigBlock?"next entry"
+                                             :"signing block")
+                   <<"\n";
+                accounted+=next-at;
+                at=next;
+            }
+        }
+        rep<<"APK Signing Block (v2/v3) "<<sigBlock<<"B\n";
+        rep<<"central directory "<<centralSize<<"B\n";
+        rep<<"end-of-central-directory "<<(apkBytes.size()-eocd)
+           <<"B\n";
+        accounted+=sigBlock+centralSize+(apkBytes.size()-eocd);
+        signature+=sigBlock;
+        rep<<"signature overhead total "<<signature
+           <<"B (v1 entries + signing block; not in size budget)\n";
+        rep<<"APK total "<<apkBytes.size()<<"B accounted "
+           <<accounted<<"B diff "
+           <<((int64_t)apkBytes.size()-(int64_t)accounted)<<"\n";
+        rep<<"non-signature total "<<(apkBytes.size()-signature)
+           <<"B\n";
+        if(accounted!=apkBytes.size())throw Error(
+            "build-t-apk: size report reconciliation diff "+
+            std::to_string((int64_t)apkBytes.size()-
+                           (int64_t)accounted)+
+            "B; refusing an unreconciled report");
+        std::ofstream out(sizeReportPath);
+        if(!out)throw Error("build-t-apk: cannot write size "
+                            "report "+sizeReportPath);
+        out<<sizeReportBody<<rep.str();
+        std::cerr<<"aster build-t-apk: size report "
+                 <<sizeReportPath<<" (reconciled diff 0, signature "
+                 <<signature<<"B)\n";
+    }
     std::cout<<"Aster v"<<kVersion<<": built .t APK ("<<carrier
              <<" carrier, "<<dexFiles.size()<<" dex, "<<apkBytes.size()
              <<" bytes, sha256 "<<sha256Hex(apkBytes)<<"): "<<output<<"\n";
@@ -18224,6 +21275,9 @@ int main(int argc,char**argv){
     const std::string cmd=canonicalCliCommand(argc>1?argv[1]:"");
     std::string output,soname;std::vector<std::string> needed,sources;bool pic=false,haveOutput=false,haveSoname=false,boundsCheck=false,debugLine=false,compactFrames=false,gcSections=false,stripSymtab=false,verbose=false;
     std::vector<std::string> gcKeep; // v0.23.82-dev: extra GC roots, see --gc-keep.
+    std::vector<std::string> gcWeak; // runtime-gc: weak gc symbols, see --gc-weak.
+    std::vector<std::string> exportOnly; // deep-gc: --export-only names (link-so)
+    bool haveExportOnly=false;
     // v0.23.54-dev: load-segment page size. 4096 is the default (and the historical
     // value); 16384 is required so an app with targetSdk >= 35 loads on Android 15+
     // 16 KB-page devices. Only these two are accepted.
@@ -18292,6 +21346,34 @@ int main(int argc,char**argv){
             else if(a=="--gc-sections")gcSections=true;
             else if(a=="--gc-keep"){if(i+1>=argc)return false;addGcKeep(argv[++i]);}
             else if(a.rfind("--gc-keep=",0)==0)addGcKeep(a.substr(10));
+            else if(a=="--gc-weak"){if(i+1>=argc)return false;
+                const std::string v=argv[++i];size_t at=0;
+                while(at<=v.size()){const size_t comma=v.find(',',at);
+                    const std::string name=v.substr(at,comma==std::string::npos?std::string::npos:comma-at);
+                    if(!name.empty())gcWeak.push_back(name);
+                    if(comma==std::string::npos)break;
+                    at=comma+1;}}
+            else if(a.rfind("--gc-weak=",0)==0){
+                const std::string v=a.substr(10);size_t at=0;
+                while(at<=v.size()){const size_t comma=v.find(',',at);
+                    const std::string name=v.substr(at,comma==std::string::npos?std::string::npos:comma-at);
+                    if(!name.empty())gcWeak.push_back(name);
+                    if(comma==std::string::npos)break;
+                    at=comma+1;}}
+            else if(a=="--export-only"){if(i+1>=argc)return false;haveExportOnly=true;
+                const std::string v=argv[++i];size_t at=0;
+                while(at<=v.size()){const size_t comma=v.find(',',at);
+                    const std::string name=v.substr(at,comma==std::string::npos?std::string::npos:comma-at);
+                    if(!name.empty())exportOnly.push_back(name);
+                    if(comma==std::string::npos)break;
+                    at=comma+1;}}
+            else if(a.rfind("--export-only=",0)==0){haveExportOnly=true;
+                const std::string v=a.substr(14);size_t at=0;
+                while(at<=v.size()){const size_t comma=v.find(',',at);
+                    const std::string name=v.substr(at,comma==std::string::npos?std::string::npos:comma-at);
+                    if(!name.empty())exportOnly.push_back(name);
+                    if(comma==std::string::npos)break;
+                    at=comma+1;}}
             else if(a=="--strip")stripSymtab=true;
             else if(a=="--verbose")verbose=true;
             else if(a=="-g"||a=="--debug-line")debugLine=true;
@@ -20191,6 +23273,7 @@ int main(int argc,char**argv){
             std::string signMode="debug", keystore, cert, keystoreDir;
             int minSdk=21, targetSdk=30, verCode=1, keyBits=2048; bool havePkg=false, selfVerify=true;
             bool labelAsReference=false, debuggable=false, strip=true, verboseApk=false;
+            bool compress=true;  // deflate entries; --no-compress = STORED
             auto parseNum=[&](const char* opt, const char* text, uint64_t max, uint64_t& out)->bool {
                 if (!parseCliUInt(text, max, out)) {
                     std::cerr << "aster: build-apk: " << opt << " must be a decimal integer between 0 and "
@@ -20259,6 +23342,8 @@ int main(int argc,char**argv){
                 // --verbose prints one line per build-apk phase with its time.
                 else if(a=="--strip")strip=true;
                 else if(a=="--no-strip")strip=false;
+                else if(a=="--compress")compress=true;
+                else if(a=="--no-compress")compress=false;
                 else if(a=="--verbose")verboseApk=true;
                 else if(a=="--bounds-check")boundsCheck=true;
                 else if(a=="--max-nesting-depth"){const char* v=next(); if(!v){std::cerr<<"aster: build-apk: --max-nesting-depth requires an argument\n";return 2;} if(!parseDepthValue(v,16,2048,maxParseDepthOpt)){std::cerr<<"aster: build-apk: --max-nesting-depth must be a decimal integer between 16 and 2048\n";return 2;}}
@@ -20344,6 +23429,7 @@ int main(int argc,char**argv){
                 fp.targetSdk=targetSdk;
                 fp.debuggable=debuggable;
                 fp.labelAsReference=labelAsReference;
+                fp.compress=compress;
                 fp.extraStrings=extraStrings;
                 ManifestCaps::resolve(capabilities, fp.manifestPermissions, fp.manifestQueryIntents);
                 fp.hasIcon=!iconPath.empty();
@@ -20361,7 +23447,8 @@ int main(int argc,char**argv){
                     return 0;
                 }
             }
-            int r=buildApk(output,package,libname,abi,so,minSdk,targetSdk,label,verCode,verName,extraStrings,key,selfVerify,labelAsReference,debuggable,pageSize,iconBytes,strip,verboseApk,capabilities);
+            ApkExtras apkExtras; apkExtras.compress=compress;
+            int r=buildApk(output,package,libname,abi,so,minSdk,targetSdk,label,verCode,verName,extraStrings,key,selfVerify,labelAsReference,debuggable,pageSize,iconBytes,strip,verboseApk,capabilities,apkExtras);
             if(r==0){
                 if(!apkFingerprint.empty()) apkFastPathRecord(apkSidecarPath,output,apkFingerprint);
                 std::cout<<"Aster v"<<kVersion<<": built APK (NativeActivity, v1+v2+v3 triple-signed, "
@@ -20809,7 +23896,7 @@ int main(int argc,char**argv){
 #endif
         if(cmd=="link-obj"||cmd=="link-pie"){
             if(!parseArgs(2)||sources.empty()||pic||boundsCheck||stripSymtab||!soname.empty()||!needed.empty()||maxParseDepthOpt!=256||maxLoweringDepthOpt!=2048){std::cerr<<kUsage;return 2;}
-            if(cmd=="link-obj")linkObjects(sources,output,0x400000,2,pageSize,gcSections,verbose,gcKeep);else linkObjects(sources,output,0,3,pageSize,gcSections,verbose,gcKeep);
+            if(cmd=="link-obj")linkObjects(sources,output,0x400000,2,pageSize,gcSections,verbose,gcKeep,gcWeak);else linkObjects(sources,output,0,3,pageSize,gcSections,verbose,gcKeep,gcWeak);
             return 0;
         }
         if(cmd=="link-so"){
@@ -20819,7 +23906,8 @@ int main(int argc,char**argv){
             // many entry points must NOT pass --gc-sections, or its public
             // functions go away.
             if(!parseArgs(2)||sources.empty()||pic||boundsCheck||maxParseDepthOpt!=256||maxLoweringDepthOpt!=2048){std::cerr<<kUsage;return 2;}
-            linkSharedObjects(sources,output,soname,needed,pageSize,gcSections,stripSymtab,verbose,gcKeep);
+            linkSharedObjects(sources,output,soname,needed,pageSize,gcSections,stripSymtab,verbose,gcKeep,nullptr,
+                              haveExportOnly?&exportOnly:nullptr,gcWeak);
             return 0;
         }
         if(cmd!="build-elf"&&cmd!="build-pie"&&cmd!="build-obj"&&cmd!="build-so"){std::cerr<<kUsage;return 2;}

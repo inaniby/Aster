@@ -179,8 +179,16 @@ for carrier in activity native; do
     fi
     hal_pass=$(grep -c "^PASS .* hal " "$WORK/verify-$carrier.out" || true)
     echo "hal-m2-$carrier verifier HAL PASS lines: $hal_pass"
-    [ "$hal_pass" -ge 30 ] \
+    # Per-carrier HAL (2026-12-14): a package ships only its own
+    # carrier's descriptor, so the verifier emits one
+    # descriptor's worth of HAL lines (8), not three targets'
+    # (30+). The standalone three-target table above still
+    # covers all drivers; the package check must still name
+    # this carrier's descriptor and terminator.
+    [ "$hal_pass" -ge 8 ] \
         || fail "hal-m2 $carrier verifier HAL lines too few: $hal_pass"
+    grep -q "hal descriptor\[1\] terminator" "$WORK/verify-$carrier.out" \
+        || fail "hal-m2 $carrier HAL table is not one descriptor"
     echo "hal-m2-$carrier.apk $(sha256sum "$WORK/hal-m2-$carrier.apk" | cut -d' ' -f1) $(wc -c < "$WORK/hal-m2-$carrier.apk") bytes"
     "$ASTER" build-t-apk --carrier "$carrier" \
         --package com.example.greeting --label 问候 --so-name greeting \
@@ -261,10 +269,21 @@ if need_m2:
     assert reached, "handler does not reach td_hal_m2_start: " + str(hops)
     print(handler + " -> " + reached[0] + " -> td_hal_m2_start")
 PY
+# Export restriction (deep-gc) hides p4_on_create from the
+# shipped dynsym, so the byte proof runs on inspection builds
+# (--export-all --no-strip, same code, symbols visible).
 for carrier in activity native; do
-    python3 "$WORK/check_wiring.py" "$WORK/hal-m2-$carrier.apk" halm2 1 \
+    "$ASTER" build-t-apk --carrier "$carrier" --export-all --no-strip \
+        --package com.example.halm2 --label 平台自检 --so-name halm2 \
+        examples/hal-m2/main.t -o "$WORK/hal-m2-$carrier-inspect.apk" \
+        >/dev/null || fail "hal-m2 $carrier inspect build"
+    "$ASTER" build-t-apk --carrier "$carrier" --export-all --no-strip \
+        --package com.example.greeting --label 问候 --so-name greeting \
+        examples/t-greeting/main.t -o "$WORK/greeting-$carrier-inspect.apk" \
+        >/dev/null || fail "greeting $carrier inspect build"
+    python3 "$WORK/check_wiring.py" "$WORK/hal-m2-$carrier-inspect.apk" halm2 1 \
         || fail "hal-m2 $carrier 创建完毕 wiring"
-    python3 "$WORK/check_wiring.py" "$WORK/greeting-$carrier.apk" greeting 0 \
+    python3 "$WORK/check_wiring.py" "$WORK/greeting-$carrier-inspect.apk" greeting 0 \
         || fail "greeting $carrier 创建完毕 wiring"
 done
 pass "创建完毕 handler wired in all four APKs (BL byte proof)"

@@ -7,6 +7,7 @@
 #include "backend-dex/dex_emit.h"
 
 #include <algorithm>
+#include <functional>
 #include <map>
 #include <set>
 #include <utility>
@@ -871,6 +872,926 @@ std::vector<std::vector<DexClass>> partitionDexClasses(
 
     std::vector<std::vector<DexClass>> result;
     for (Group& group : groups) result.push_back(std::move(group.classes));
+    return result;
+}
+
+DexGcResult pruneDexClasses(
+    std::vector<DexClass> classes,
+    const std::vector<std::string>& rootBinaryNames,
+    const std::map<std::string, std::string>& rootReasons) {
+    detail::validateClassSet(classes);
+    std::map<std::string, size_t> byBinary;
+    for (size_t i = 0; i < classes.size(); ++i)
+        byBinary[classes[i].binaryName] = i;
+    // Reflection name forms -> class index: dotted (Class.forName,
+    // layout XML, manifest), slash (FindClass, saved state) and
+    // descriptor (Signature text, class literals in strings).
+    std::map<std::string, size_t> byNameForm;
+    for (size_t i = 0; i < classes.size(); ++i) {
+        const std::string& binary = classes[i].binaryName;
+        byNameForm[binary] = i;
+        byNameForm["L" + binary + ";"] = i;
+        std::string dotted = binary;
+        for (char& c : dotted)
+            if (c == '/') c = '.';
+        byNameForm[dotted] = i;
+    }
+    std::vector<char> kept(classes.size(), 0);
+    std::vector<char> typeReached(classes.size(), 0);
+    std::vector<std::string> reasons(classes.size());
+    std::vector<size_t> work;
+    auto keep = [&](size_t i, bool viaType,
+                    const std::string& why = "root") {
+        if (viaType) typeReached[i] = 1;
+        if (!kept[i]) {
+            kept[i] = 1;
+            reasons[i] = why;
+            work.push_back(i);
+        }
+    };
+    std::set<std::string> roots;
+    for (const std::string& root : rootBinaryNames) {
+        auto it = byBinary.find(root);
+        if (it == byBinary.end())
+            detail::fail("dex-gc root class '" + root +
+                         "' is not defined in the class set; "
+                         "refusing to prune around a missing root");
+        if (roots.insert(root).second) {
+            auto rit = rootReasons.find(root);
+            keep(it->second, true,
+                 rit == rootReasons.end() ? "root" : rit->second);
+        }
+    }
+    auto keepBinary = [&](const std::string& binary, bool viaType,
+                          const std::string& why = "root") {
+        auto it = byBinary.find(binary);
+        if (it != byBinary.end()) keep(it->second, viaType, why);
+    };
+    while (!work.empty()) {
+        size_t i = work.back();
+        work.pop_back();
+        const DexClass& cls = classes[i];
+        // Inner class keeps its outer class (nest accessors and
+        // EnclosingClass semantics assume the outer identity).
+        size_t dollar = cls.binaryName.rfind('$');
+        if (dollar != std::string::npos && dollar > 0)
+            keepBinary(cls.binaryName.substr(0, dollar), true,
+                       cls.binaryName + " via outer-class");
+        detail::ClassRefs refs = detail::collectClassRefs(cls);
+        for (const std::string& desc : refs.types) {
+            size_t pos = 0;
+            while (pos < desc.size() && desc[pos] == '[') ++pos;
+            if (desc.size() >= pos + 3 && desc[pos] == 'L' &&
+                desc.back() == ';')
+                keepBinary(desc.substr(pos + 1, desc.size() - pos - 2),
+                           true, cls.binaryName + " via type-ref");
+        }
+        for (const std::string& s : refs.strings) {
+            auto it = byNameForm.find(s);
+            if (it != byNameForm.end() && it->second != i)
+                keep(it->second, false,
+                     cls.binaryName + " via reflection-string");
+            // Embedded descriptors (generic Signature strings and
+            // any other text carrying L<binary>;): conservative
+            // reflection edge, never a guess at a partial name.
+            for (size_t at = s.find('L'); at != std::string::npos;
+                 at = s.find('L', at + 1)) {
+                size_t semi = s.find(';', at + 1);
+                if (semi == std::string::npos) break;
+                std::string cand = s.substr(at + 1, semi - at - 1);
+                if (cand.find('/') == std::string::npos) continue;
+                bool shape = true;
+                for (char c : cand) {
+                    bool ok = (c >= 'a' && c <= 'z') ||
+                              (c >= 'A' && c <= 'Z') ||
+                              (c >= '0' && c <= '9') || c == '_' ||
+                              c == '$' || c == '/';
+                    if (!ok) { shape = false; break; }
+                }
+                if (shape)
+                    keepBinary(cand, false,
+                               cls.binaryName +
+                                   " via reflection-string");
+            }
+        }
+    }
+    DexGcResult result;
+    result.report.totalClasses = classes.size();
+    result.report.rootClasses = roots.size();
+    for (size_t i = 0; i < classes.size(); ++i) {
+        if (kept[i]) {
+            result.report.keepReasons[classes[i].binaryName] =
+                reasons[i];
+            if (!typeReached[i]) ++result.report.reflectionKept;
+            result.classes.push_back(std::move(classes[i]));
+        } else {
+            result.report.prunedNames.push_back(classes[i].binaryName);
+        }
+    }
+    result.report.keptClasses = result.classes.size();
+    return result;
+}
+
+
+DexMemberGcReport pruneDexMembers(
+    std::vector<DexClass>& classes,
+    const std::vector<std::string>& entryBinaryNames,
+    const std::set<std::string>& nameRoots) {
+    constexpr uint32_t kPublic = 0x0001, kPrivate = 0x0002,
+                       kProtected = 0x0004, kStatic = 0x0008,
+                       kFinal = 0x0010, kNative = 0x0100,
+                       kAbstract = 0x0400, kAnnotation = 0x2000,
+                       kEnum = 0x4000;
+    DexMemberGcReport report;
+    // Iterate to a fixpoint: a member referenced only by a pruned
+    // member is itself unreferenced in the next round.
+    for (int round = 0;; ++round) {
+    const size_t methodsBefore = [&] {
+        size_t n = 0;
+        for (const DexClass& c : classes) n += c.methods.size();
+        return n;
+    }();
+    const size_t fieldsBefore = [&] {
+        size_t n = 0;
+        for (const DexClass& c : classes) n += c.fields.size();
+        return n;
+    }();
+    if (round == 0) {
+        report.methodsTotal = methodsBefore;
+        report.fieldsTotal = fieldsBefore;
+    }
+    report.methodsKept = 0;
+    report.fieldsKept = 0;
+    report.emptyMethodsKept = 0;
+    report.emptyClassesKept = 0;
+    std::map<std::string, size_t> byBinary;
+    for (size_t i = 0; i < classes.size(); ++i)
+        byBinary[classes[i].binaryName] = i;
+    std::set<std::string> entry(entryBinaryNames.begin(),
+                                entryBinaryNames.end());
+    // Member names held as string constants in kept classes
+    // (reflection / JNI-by-name from Java) plus the caller's
+    // native-string roots. Recomputed each round so a name
+    // string inside a pruned method stops rooting.
+    std::set<std::string> nameKeep = nameRoots;
+    for (const DexClass& cls : classes) {
+        detail::ClassRefs refs = detail::collectClassRefs(cls);
+        for (const std::string& str : refs.strings)
+            nameKeep.insert(str);
+    }
+    // Referenced members from code fixups of kept classes. The
+    // fixup set is the reference set: the emitter patches every
+    // reference operand from a fixup, so a reference without one
+    // would already ship a stale index.
+    using MemberKey = std::tuple<std::string, std::string, std::string>;
+    std::set<MemberKey> refMethods, refFields;
+    auto ownerBinary = [](const std::string& desc) {
+        if (desc.size() >= 3 && desc.front() == 'L' &&
+            desc.back() == ';')
+            return desc.substr(1, desc.size() - 2);
+        return std::string();
+    };
+    for (const DexClass& cls : classes)
+        for (const DexMethod& m : cls.methods)
+            for (const DexRefFixup& f : m.fixups) {
+                if (f.kind == DexRefFixup::Kind::Method)
+                    refMethods.insert(
+                        {ownerBinary(f.owner), f.name, f.descriptor});
+                else if (f.kind == DexRefFixup::Kind::Field)
+                    refFields.insert(
+                        {ownerBinary(f.owner), f.name, f.descriptor});
+            }
+    // A reference to a member through a subclass names the
+    // subclass as owner while the definition sits on a superclass
+    // (invoke-virtual on an inherited method, iget of an
+    // inherited field). Resolve each reference up the kept
+    // hierarchy so the defining member is marked, not just the
+    // named owner.
+    auto markInherited = [&](std::set<MemberKey>& refs) {
+        std::vector<MemberKey> extra;
+        for (const MemberKey& key : refs) {
+            std::string cur = std::get<0>(key);
+            std::set<std::string> seen;
+            while (!cur.empty() && seen.insert(cur).second) {
+                auto it = byBinary.find(cur);
+                if (it == byBinary.end()) break;
+                const DexClass& cls = classes[it->second];
+                extra.push_back(
+                    {cur, std::get<1>(key), std::get<2>(key)});
+                // Interfaces can hold the definition too (default
+                // methods, constants).
+                for (const std::string& iface : cls.interfaces)
+                    extra.push_back(
+                        {iface, std::get<1>(key), std::get<2>(key)});
+                cur = cls.superName;
+            }
+        }
+        for (const MemberKey& key : extra) refs.insert(key);
+    };
+    markInherited(refMethods);
+    markInherited(refFields);
+    // Override relation inside the kept set: a method whose
+    // name+descriptor is declared by both a class and a kept
+    // subclass (or implemented interface) is a dispatch target
+    // from either side.
+    std::set<MemberKey> overrideMethods;
+    for (const DexClass& cls : classes) {
+        std::set<std::pair<std::string, std::string>> mine;
+        for (const DexMethod& m : cls.methods)
+            mine.insert({m.name, m.descriptor});
+        std::string cur = cls.superName;
+        std::set<std::string> seen;
+        std::vector<std::string> supers;
+        while (!cur.empty() && seen.insert(cur).second) {
+            supers.push_back(cur);
+            auto it = byBinary.find(cur);
+            if (it == byBinary.end()) break;
+            for (const std::string& iface :
+                 classes[it->second].interfaces)
+                supers.push_back(iface);
+            cur = classes[it->second].superName;
+        }
+        for (const std::string& iface : cls.interfaces)
+            supers.push_back(iface);
+        for (const std::string& sup : supers) {
+            auto it = byBinary.find(sup);
+            if (it == byBinary.end()) continue;
+            for (const DexMethod& m : classes[it->second].methods)
+                if (mine.count({m.name, m.descriptor})) {
+                    overrideMethods.insert(
+                        {sup, m.name, m.descriptor});
+                    overrideMethods.insert(
+                        {cls.binaryName, m.name, m.descriptor});
+                }
+        }
+    }
+    auto isEmptyBody = [](const DexMethod& m) {
+        // return-void alone, or const/4 + return: no observable
+        // effect beyond the dispatch itself.
+        if (m.code.size() == 1 && m.code[0] == 0x000E) return true;
+        if (m.code.size() == 2 && (m.code[0] & 0x00FF) == 0x12 &&
+            (m.code[1] & 0x00FF) >= 0x0F &&
+            (m.code[1] & 0x00FF) <= 0x11)
+            return true;  // const/4 + return
+        return false;
+    };
+    for (DexClass& cls : classes) {
+        const bool isEntry = entry.count(cls.binaryName) != 0;
+        bool externalSuper = false;
+        if (!cls.superName.empty() &&
+            cls.superName != "java/lang/Object" &&
+            !byBinary.count(cls.superName))
+            externalSuper = true;
+        for (const std::string& iface : cls.interfaces)
+            if (!byBinary.count(iface)) externalSuper = true;
+        const bool isAnnotation =
+            (cls.accessFlags & kAnnotation) != 0;
+        bool serializable = false, parcelable = false;
+        for (const std::string& iface : cls.interfaces) {
+            if (iface == "java/io/Serializable") serializable = true;
+            if (iface == "android/os/Parcelable") parcelable = true;
+        }
+        std::vector<DexMethod> keptMethods;
+        for (const DexMethod& m : cls.methods) {
+            const bool empty = isEmptyBody(m);
+            bool keep = false;
+            if (m.name == "<init>" || m.name == "<clinit>") keep = true;
+            if (m.accessFlags & (kNative | kAbstract)) keep = true;
+            if (refMethods.count(
+                    {cls.binaryName, m.name, m.descriptor}))
+                keep = true;
+            if (overrideMethods.count(
+                    {cls.binaryName, m.name, m.descriptor}))
+                keep = true;
+            if (isAnnotation) keep = true;
+            if ((m.accessFlags & (kPublic | kProtected)) &&
+                !(m.accessFlags & kPrivate) &&
+                (isEntry || externalSuper))
+                keep = true;
+            if (serializable &&
+                (m.name == "readObject" || m.name == "writeObject" ||
+                 m.name == "readResolve" ||
+                 m.name == "writeReplace" ||
+                 m.name == "readObjectNoData"))
+                keep = true;
+            // Object-dispatch surface: the framework reaches
+            // these through an Object reference on any subclass,
+            // no static edge names the override.
+            if (m.name == "finalize" || m.name == "clone" ||
+                m.name == "toString" || m.name == "equals" ||
+                m.name == "hashCode")
+                keep = true;
+            if ((cls.accessFlags & kEnum) &&
+                (m.name == "values" || m.name == "valueOf"))
+                keep = true;
+            if (nameKeep.count(m.name)) keep = true;
+            if (keep) {
+                ++report.methodsKept;
+                if (empty) ++report.emptyMethodsKept;
+                keptMethods.push_back(m);
+            } else {
+                if (empty) ++report.emptyMethodsPruned;
+                report.codeBytesPruned += 16 + m.code.size() * 2;
+            }
+        }
+        cls.methods = std::move(keptMethods);
+        std::vector<DexField> keptFields;
+        for (const DexField& f : cls.fields) {
+            bool keep = false;
+            if (refFields.count({cls.binaryName, f.name, f.type}))
+                keep = true;
+            if ((f.accessFlags & (kPublic | kProtected)) &&
+                (isEntry || externalSuper))
+                keep = true;
+            if ((f.accessFlags & (kStatic | kFinal)) ==
+                    (kStatic | kFinal) &&
+                f.constantValue)
+                keep = true;
+            if (f.name == "serialVersionUID" ||
+                f.name == "serialPersistentFields")
+                keep = true;
+            if (parcelable && f.name == "CREATOR") keep = true;
+            if ((cls.accessFlags & kEnum) &&
+                (f.accessFlags & kEnum))
+                keep = true;
+            if (nameKeep.count(f.name)) keep = true;
+            if (keep) {
+                ++report.fieldsKept;
+                keptFields.push_back(f);
+            }
+        }
+        cls.fields = std::move(keptFields);
+        // Empty class: nothing but constructors (and maybe the
+        // lazy-registration hook). Kept as a type identity; the
+        // count is reported, the class is not dropped here --
+        // class-level reachability already decided it is named.
+        bool emptyClass = cls.fields.empty();
+        if (emptyClass)
+            for (const DexMethod& m : cls.methods)
+                if (m.name != "<init>" && m.name != "<clinit>" &&
+                    m.name != "nativeRegister" &&
+                    m.name != "nativeRelease" &&
+                    m.name != "release" && m.name != "finalize")
+                    emptyClass = false;
+        if (emptyClass) ++report.emptyClassesKept;
+    }
+    if (report.methodsKept == methodsBefore &&
+        report.fieldsKept == fieldsBefore)
+        break;
+    }
+    return report;
+}
+
+DexJointResult pruneDexJoint(std::vector<DexClass> classes,
+                             const DexJointOptions& options) {
+    constexpr uint32_t kPublic = 0x0001, kPrivate = 0x0002,
+                       kProtected = 0x0004, kStatic = 0x0008,
+                       kFinal = 0x0010, kNative = 0x0100,
+                       kAbstract = 0x0400, kAnnotation = 0x2000,
+                       kEnum = 0x4000;
+    detail::validateClassSet(classes);
+    const size_t n = classes.size();
+    std::map<std::string, size_t> byBinary;
+    for (size_t i = 0; i < n; ++i) byBinary[classes[i].binaryName] = i;
+    std::map<std::string, size_t> byNameForm;
+    for (size_t i = 0; i < n; ++i) {
+        const std::string& binary = classes[i].binaryName;
+        byNameForm[binary] = i;
+        byNameForm["L" + binary + ";"] = i;
+        std::string dotted = binary;
+        for (char& c : dotted)
+            if (c == '/') c = '.';
+        byNameForm[dotted] = i;
+    }
+    auto isGenerated = [&](size_t i) {
+        return options.generatedClasses.count(classes[i].binaryName) != 0;
+    };
+    std::set<std::string> entry(options.entryClasses.begin(),
+                                options.entryClasses.end());
+    // Defined ancestors (superclass chain + interfaces, transitive)
+    // and direct subclasses, for dispatch expansion.
+    std::vector<std::vector<size_t>> ancestors(n), subclasses(n);
+    for (size_t i = 0; i < n; ++i) {
+        std::set<size_t> seen;
+        std::vector<size_t> stack;
+        auto push = [&](const std::string& binary) {
+            auto it = byBinary.find(binary);
+            if (it != byBinary.end() && seen.insert(it->second).second)
+                stack.push_back(it->second);
+        };
+        push(classes[i].superName);
+        for (const std::string& iface : classes[i].interfaces) push(iface);
+        while (!stack.empty()) {
+            size_t cur = stack.back();
+            stack.pop_back();
+            ancestors[i].push_back(cur);
+            push(classes[cur].superName);
+            for (const std::string& iface : classes[cur].interfaces)
+                push(iface);
+        }
+        auto sit = byBinary.find(classes[i].superName);
+        if (sit != byBinary.end()) subclasses[sit->second].push_back(i);
+        for (const std::string& iface : classes[i].interfaces) {
+            auto iit = byBinary.find(iface);
+            if (iit != byBinary.end()) subclasses[iit->second].push_back(i);
+        }
+    }
+    std::vector<char> externalSuper(n, 0), serializable(n, 0),
+        parcelable(n, 0);
+    for (size_t i = 0; i < n; ++i) {
+        if (!classes[i].superName.empty() &&
+            classes[i].superName != "java/lang/Object" &&
+            !byBinary.count(classes[i].superName))
+            externalSuper[i] = 1;
+        for (const std::string& iface : classes[i].interfaces) {
+            if (!byBinary.count(iface)) externalSuper[i] = 1;
+            if (iface == "java/io/Serializable") serializable[i] = 1;
+            if (iface == "android/os/Parcelable") parcelable[i] = 1;
+        }
+    }
+    using MemberKey = std::tuple<std::string, std::string, std::string>;
+    std::map<MemberKey, std::pair<size_t, size_t>> methodAt, fieldAt;
+    std::map<std::string, std::vector<std::pair<size_t, size_t>>>
+        methodsByName, fieldsByName;
+    for (size_t i = 0; i < n; ++i) {
+        for (size_t mi = 0; mi < classes[i].methods.size(); ++mi) {
+            const DexMethod& m = classes[i].methods[mi];
+            methodAt[{classes[i].binaryName, m.name, m.descriptor}] = {i, mi};
+            methodsByName[m.name].push_back({i, mi});
+        }
+        for (size_t fi = 0; fi < classes[i].fields.size(); ++fi) {
+            const DexField& f = classes[i].fields[fi];
+            fieldAt[{classes[i].binaryName, f.name, f.type}] = {i, fi};
+            fieldsByName[f.name].push_back({i, fi});
+        }
+    }
+    std::vector<char> keptClass(n, 0), typeReached(n, 0);
+    std::vector<std::vector<char>> keptMethod(n), keptField(n);
+    for (size_t i = 0; i < n; ++i) {
+        keptMethod[i].assign(classes[i].methods.size(), 0);
+        keptField[i].assign(classes[i].fields.size(), 0);
+    }
+    std::vector<std::string> reasons(n);
+    // Native name roots (.so strings) apply to non-generated
+    // classes only: a generated peer member is reached by name
+    // only through explicit member roots (kept native glue) or a
+    // reflection string in kept DEX code. The .so string pool
+    // contains every ASCII identifier in log text and tables;
+    // rooting peer members by it kept holder @code methods like
+    // getLayout whose bodies dragged the component peer chain
+    // back in (measured 2026-12-14).
+    std::set<std::string> keptStrings;  // strings in kept DEX code
+    struct Work { int kind; size_t cls; size_t member; };  // 0 class 1 method 2 field
+    std::vector<Work> work;
+    std::function<void(size_t, bool, const std::string&)> keepClass =
+        [&](size_t i, bool viaType, const std::string& why) {
+            if (viaType) typeReached[i] = 1;
+            if (!keptClass[i]) {
+                keptClass[i] = 1;
+                reasons[i] = why;
+                work.push_back({0, i, 0});
+            }
+        };
+    std::function<void(size_t, size_t)> keepMethod = [&](size_t i, size_t mi) {
+        keepClass(i, true, "root:member-root");
+        if (!keptMethod[i][mi]) {
+            keptMethod[i][mi] = 1;
+            work.push_back({1, i, mi});
+        }
+    };
+    std::function<void(size_t, size_t)> keepField = [&](size_t i, size_t fi) {
+        keepClass(i, true, "root:member-root");
+        if (!keptField[i][fi]) {
+            keptField[i][fi] = 1;
+            work.push_back({2, i, fi});
+        }
+    };
+    auto binaryOfDesc = [](const std::string& desc) {
+        size_t pos = 0;
+        while (pos < desc.size() && desc[pos] == '[') ++pos;
+        if (desc.size() >= pos + 3 && desc[pos] == 'L' &&
+            desc.back() == ';')
+            return desc.substr(pos + 1, desc.size() - pos - 2);
+        return std::string();
+    };
+    // Strong edge: keeps even a generated class.
+    std::function<void(const std::string&, const std::string&)> keepTypeStrong =
+        [&](const std::string& desc, const std::string& why) {
+            std::string binary = binaryOfDesc(desc);
+            auto it = byBinary.find(binary);
+            if (it != byBinary.end()) keepClass(it->second, true, why);
+        };
+    // Descriptor mention: keeps non-generated classes only.
+    std::function<void(const std::string&, const std::string&)> keepTypeWeak =
+        [&](const std::string& desc, const std::string& why) {
+            std::string binary = binaryOfDesc(desc);
+            auto it = byBinary.find(binary);
+            if (it != byBinary.end() && !isGenerated(it->second))
+                keepClass(it->second, true, why);
+        };
+    std::function<void(const DexValue&, const std::string&)> keepValue =
+        [&](const DexValue& v, const std::string& why) {
+            using Kind = DexValue::Kind;
+            if (v.kind == Kind::Type) keepTypeStrong(v.text, why);
+            if (v.kind == Kind::Field || v.kind == Kind::Method ||
+                v.kind == Kind::Enum) {
+                keepTypeStrong(v.owner, why);
+                std::string binary = binaryOfDesc(v.owner);
+                if (v.kind == Kind::Method) {
+                    auto it = methodAt.find({binary, v.name, v.descriptor});
+                    if (it != methodAt.end())
+                        keepMethod(it->second.first, it->second.second);
+                } else {
+                    auto it = fieldAt.find({binary, v.name, v.descriptor});
+                    if (it != fieldAt.end())
+                        keepField(it->second.first, it->second.second);
+                }
+            }
+            for (const DexValue& e : v.array) keepValue(e, why);
+            if (v.annotation) {
+                keepTypeStrong(v.annotation->type, why);
+                for (const auto& el : v.annotation->elements)
+                    keepValue(el.second, why);
+            }
+        };
+    std::function<void(const std::vector<DexAnnotation>&,
+                       const std::string&)>
+        keepAnnotations = [&](const std::vector<DexAnnotation>& anns,
+                              const std::string& why) {
+            for (const DexAnnotation& ann : anns) {
+                keepTypeStrong(ann.type, why);
+                for (const auto& el : ann.elements)
+                    keepValue(el.second, why);
+            }
+        };
+    auto keepReflectionString = [&](const std::string& s, size_t from) {
+        auto it = byNameForm.find(s);
+        if (it != byNameForm.end() && it->second != from)
+            keepClass(it->second, false,
+                      classes[from].binaryName + " via reflection-string");
+        for (size_t at = s.find('L'); at != std::string::npos;
+             at = s.find('L', at + 1)) {
+            size_t semi = s.find(';', at + 1);
+            if (semi == std::string::npos) break;
+            std::string cand = s.substr(at + 1, semi - at - 1);
+            if (cand.find('/') == std::string::npos) continue;
+            bool shape = true;
+            for (char c : cand) {
+                bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                          (c >= '0' && c <= '9') || c == '_' || c == '$' ||
+                          c == '/';
+                if (!ok) { shape = false; break; }
+            }
+            if (shape) {
+                auto cit = byBinary.find(cand);
+                if (cit != byBinary.end() && cit->second != from)
+                    keepClass(cit->second, false,
+                              classes[from].binaryName +
+                                  " via reflection-string");
+            }
+        }
+    };
+    // Member name reached as a string (reflection / JNI by name):
+    // keep same-named members of already-kept classes. Class-local
+    // rules below re-check keptStrings when a class is kept later.
+    auto keepNamedMembers = [&](const std::string& name) {
+        auto mit = methodsByName.find(name);
+        if (mit != methodsByName.end())
+            for (const auto& at : mit->second)
+                if (keptClass[at.first]) keepMethod(at.first, at.second);
+        auto fit = fieldsByName.find(name);
+        if (fit != fieldsByName.end())
+            for (const auto& at : fit->second)
+                if (keptClass[at.first]) keepField(at.first, at.second);
+    };
+    // Roots, fail-closed on undefined names.
+    std::set<std::string> rootSet;
+    for (const std::string& root : options.roots) {
+        auto it = byBinary.find(root);
+        if (it == byBinary.end())
+            detail::fail("dex joint-gc root class '" + root +
+                         "' is not defined in the class set; refusing "
+                         "to prune around a missing root");
+        if (rootSet.insert(root).second) {
+            auto rit = options.rootReasons.find(root);
+            keepClass(it->second, true,
+                      rit == options.rootReasons.end() ? "root"
+                                                       : rit->second);
+        }
+    }
+    for (const MemberKey& key : options.methodRoots) {
+        auto it = methodAt.find(key);
+        if (it == methodAt.end())
+            detail::fail("dex joint-gc method root '" +
+                         std::get<0>(key) + "." + std::get<1>(key) +
+                         std::get<2>(key) +
+                         "' is not defined; refusing to prune around "
+                         "a missing native-reached method");
+        keepMethod(it->second.first, it->second.second);
+    }
+    for (const MemberKey& key : options.fieldRoots) {
+        auto it = fieldAt.find(key);
+        if (it == fieldAt.end())
+            detail::fail("dex joint-gc field root '" + std::get<0>(key) +
+                         "." + std::get<1>(key) + ":" +
+                         std::get<2>(key) +
+                         "' is not defined; refusing to prune around "
+                         "a missing native-reached field");
+        keepField(it->second.first, it->second.second);
+    }
+    auto asciiName = [](const std::string& name) {
+        for (unsigned char c : name)
+            if (c >= 0x80) return false;
+        return true;
+    };
+    auto classLocalMethodKeep = [&](size_t i, const DexMethod& m) {
+        const bool gen = isGenerated(i);
+        const bool isEntry = entry.count(classes[i].binaryName) != 0;
+        if (m.name == "<clinit>") return true;
+        if (gen && (m.name == "nativeRegister" ||
+                    m.name == "nativeRelease" || m.name == "release" ||
+                    m.name == "finalize"))
+            return true;
+        if (m.name == "<init>") {
+            if (!gen) return true;
+            // Framework instantiation (manifest/layout/fragment)
+            // reaches public/protected constructors of entry or
+            // framework-subtype peers; a holder/Object peer is
+            // created only through kept code or p7_create, both
+            // explicit edges.
+            return (isEntry || externalSuper[i]) &&
+                   (m.accessFlags & (kPublic | kProtected)) &&
+                   !(m.accessFlags & kPrivate);
+        }
+        if (!gen && (m.accessFlags & (kNative | kAbstract))) return true;
+        if (classes[i].accessFlags & kAnnotation) return true;
+        // Framework dispatch surface of a generated peer is its
+        // ASCII-named overrides (onCreate/onDraw/onReceive...):
+        // the framework cannot dispatch to a Chinese .t API name
+        // it does not know, and every real caller of those --
+        // kept DEX code, kept native glue, resource reflection
+        // names -- is an explicit edge in this pass. Keeping all
+        // public methods of a framework-subtype peer kept the
+        // whole 窗口 API surface (41 methods) for a demo that
+        // registers two peers. Non-generated classes keep the
+        // conservative all-public rule.
+        if ((m.accessFlags & (kPublic | kProtected)) &&
+            !(m.accessFlags & kPrivate) && (isEntry || externalSuper[i]) &&
+            (!gen || asciiName(m.name)))
+            return true;
+        if (serializable[i] &&
+            (m.name == "readObject" || m.name == "writeObject" ||
+             m.name == "readResolve" || m.name == "writeReplace" ||
+             m.name == "readObjectNoData"))
+            return true;
+        if (m.name == "finalize" || m.name == "clone" ||
+            m.name == "toString" || m.name == "equals" ||
+            m.name == "hashCode")
+            return true;
+        if ((classes[i].accessFlags & kEnum) &&
+            (m.name == "values" || m.name == "valueOf"))
+            return true;
+        if (keptStrings.count(m.name)) return true;
+        if (options.reflectionNames.count(m.name)) return true;
+        if (!gen && options.nameRoots.count(m.name)) return true;
+        return false;
+    };
+    auto classLocalFieldKeep = [&](size_t i, const DexField& f) {
+        const bool isEntry = entry.count(classes[i].binaryName) != 0;
+        if (isGenerated(i) && f.name == "mNativeHandle") return true;
+        if ((f.accessFlags & (kPublic | kProtected)) &&
+            (isEntry || externalSuper[i]))
+            return true;
+        if ((f.accessFlags & (kStatic | kFinal)) == (kStatic | kFinal) &&
+            f.constantValue)
+            return true;
+        if (f.name == "serialVersionUID" ||
+            f.name == "serialPersistentFields")
+            return true;
+        if (parcelable[i] && f.name == "CREATOR") return true;
+        if ((classes[i].accessFlags & kEnum) && (f.accessFlags & kEnum))
+            return true;
+        if (keptStrings.count(f.name)) return true;
+        if (options.reflectionNames.count(f.name)) return true;
+        if (!isGenerated(i) && options.nameRoots.count(f.name))
+            return true;
+        return false;
+    };
+    while (!work.empty()) {
+        Work w = work.back();
+        work.pop_back();
+        const DexClass& cls = classes[w.cls];
+        const std::string why = cls.binaryName + " via type-ref";
+        if (w.kind == 0) {
+            size_t dollar = cls.binaryName.rfind('$');
+            if (dollar != std::string::npos && dollar > 0) {
+                auto it = byBinary.find(cls.binaryName.substr(0, dollar));
+                if (it != byBinary.end())
+                    keepClass(it->second, true,
+                              cls.binaryName + " via outer-class");
+            }
+            if (!cls.superName.empty()) {
+                auto it = byBinary.find(cls.superName);
+                if (it != byBinary.end()) keepClass(it->second, true, why);
+            }
+            for (const std::string& iface : cls.interfaces) {
+                auto it = byBinary.find(iface);
+                if (it != byBinary.end()) keepClass(it->second, true, why);
+            }
+            keepAnnotations(cls.annotations, why);
+            for (size_t mi = 0; mi < cls.methods.size(); ++mi)
+                if (classLocalMethodKeep(w.cls, cls.methods[mi]))
+                    keepMethod(w.cls, mi);
+            for (size_t fi = 0; fi < cls.fields.size(); ++fi)
+                if (classLocalFieldKeep(w.cls, cls.fields[fi]))
+                    keepField(w.cls, fi);
+            // Dispatch: an override of a kept ancestor method in a
+            // newly kept class is a dispatch target.
+            for (size_t anc : ancestors[w.cls])
+                for (size_t mi = 0; mi < classes[anc].methods.size(); ++mi) {
+                    if (!keptMethod[anc][mi]) continue;
+                    const DexMethod& am = classes[anc].methods[mi];
+                    auto it = methodAt.find(
+                        {cls.binaryName, am.name, am.descriptor});
+                    if (it != methodAt.end())
+                        keepMethod(it->second.first, it->second.second);
+                }
+        } else if (w.kind == 1) {
+            const DexMethod& m = cls.methods[w.member];
+            detail::MethodDescriptor md =
+                detail::parseMethodDescriptor(m.descriptor, "joint-gc");
+            keepTypeWeak(md.returnType, why);
+            for (const std::string& p : md.params) keepTypeWeak(p, why);
+            keepAnnotations(m.annotations, why);
+            for (const auto& pa : m.parameterAnnotations)
+                keepAnnotations(pa, why);
+            if (m.annotationDefault) keepValue(*m.annotationDefault, why);
+            for (const DexTry& t : m.tries)
+                for (const auto& h : t.handlers) keepTypeStrong(h.first, why);
+            for (const DexRefFixup& f : m.fixups) {
+                switch (f.kind) {
+                    case DexRefFixup::Kind::String:
+                        if (keptStrings.insert(f.name).second)
+                            keepNamedMembers(f.name);
+                        keepReflectionString(f.name, w.cls);
+                        break;
+                    case DexRefFixup::Kind::Type:
+                        keepTypeStrong(f.descriptor, why);
+                        break;
+                    case DexRefFixup::Kind::Field: {
+                        keepTypeStrong(f.owner, why);
+                        std::string binary = binaryOfDesc(f.owner);
+                        auto it = fieldAt.find({binary, f.name, f.descriptor});
+                        if (it != fieldAt.end())
+                            keepField(it->second.first, it->second.second);
+                        auto oit = byBinary.find(binary);
+                        if (oit != byBinary.end())
+                            for (size_t anc : ancestors[oit->second]) {
+                                auto ait = fieldAt.find(
+                                    {classes[anc].binaryName, f.name,
+                                     f.descriptor});
+                                if (ait != fieldAt.end())
+                                    keepField(ait->second.first,
+                                              ait->second.second);
+                            }
+                        break;
+                    }
+                    case DexRefFixup::Kind::Method: {
+                        keepTypeStrong(f.owner, why);
+                        std::string binary = binaryOfDesc(f.owner);
+                        auto it =
+                            methodAt.find({binary, f.name, f.descriptor});
+                        if (it != methodAt.end())
+                            keepMethod(it->second.first, it->second.second);
+                        auto oit = byBinary.find(binary);
+                        if (oit != byBinary.end()) {
+                            for (size_t anc : ancestors[oit->second]) {
+                                auto ait = methodAt.find(
+                                    {classes[anc].binaryName, f.name,
+                                     f.descriptor});
+                                if (ait != methodAt.end())
+                                    keepMethod(ait->second.first,
+                                               ait->second.second);
+                            }
+                            // Overrides in already-kept subclasses
+                            // are dispatch targets of this call.
+                            std::vector<size_t> stack =
+                                subclasses[oit->second];
+                            std::set<size_t> seen;
+                            while (!stack.empty()) {
+                                size_t sub = stack.back();
+                                stack.pop_back();
+                                if (!seen.insert(sub).second) continue;
+                                for (size_t s2 : subclasses[sub])
+                                    stack.push_back(s2);
+                                if (!keptClass[sub]) continue;
+                                auto sit = methodAt.find(
+                                    {classes[sub].binaryName, f.name,
+                                     f.descriptor});
+                                if (sit != methodAt.end())
+                                    keepMethod(sit->second.first,
+                                               sit->second.second);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            // Override expansion: ancestors' same-signature method
+            // and kept subclasses' override dispatch together.
+            for (size_t anc : ancestors[w.cls]) {
+                auto it = methodAt.find(
+                    {classes[anc].binaryName, m.name, m.descriptor});
+                if (it != methodAt.end())
+                    keepMethod(it->second.first, it->second.second);
+            }
+            std::vector<size_t> stack = subclasses[w.cls];
+            std::set<size_t> seen;
+            while (!stack.empty()) {
+                size_t sub = stack.back();
+                stack.pop_back();
+                if (!seen.insert(sub).second) continue;
+                for (size_t s2 : subclasses[sub]) stack.push_back(s2);
+                if (!keptClass[sub]) continue;
+                auto it = methodAt.find(
+                    {classes[sub].binaryName, m.name, m.descriptor});
+                if (it != methodAt.end())
+                    keepMethod(it->second.first, it->second.second);
+            }
+        } else {
+            const DexField& f = cls.fields[w.member];
+            // A public/protected field's type may be set by the
+            // framework/reflection; a private field's value only
+            // flows through kept code, which is a strong edge of
+            // its own.
+            if ((f.accessFlags & (kPublic | kProtected)) &&
+                (!isGenerated(w.cls) ||
+                 entry.count(cls.binaryName) || asciiName(f.name)))
+                keepTypeStrong(f.type, why);
+            else
+                keepTypeWeak(f.type, why);
+            if (f.constantValue) keepValue(*f.constantValue, why);
+            keepAnnotations(f.annotations, why);
+        }
+    }
+    DexJointResult result;
+    result.report.totalClasses = n;
+    result.report.rootClasses = rootSet.size();
+    auto isEmptyBody = [](const DexMethod& m) {
+        if (m.code.size() == 1 && m.code[0] == 0x000E) return true;
+        if (m.code.size() == 2 && (m.code[0] & 0x00FF) == 0x12 &&
+            (m.code[1] & 0x00FF) >= 0x0F && (m.code[1] & 0x00FF) <= 0x11)
+            return true;
+        return false;
+    };
+    for (size_t i = 0; i < n; ++i) {
+        if (!keptClass[i]) {
+            result.report.prunedNames.push_back(classes[i].binaryName);
+            continue;
+        }
+        result.report.keepReasons[classes[i].binaryName] = reasons[i];
+        if (!typeReached[i]) ++result.report.reflectionKept;
+        DexClass out = classes[i];
+        result.member.methodsTotal += classes[i].methods.size();
+        result.member.fieldsTotal += classes[i].fields.size();
+        std::vector<DexMethod> methods;
+        for (size_t mi = 0; mi < classes[i].methods.size(); ++mi) {
+            const DexMethod& m = classes[i].methods[mi];
+            if (keptMethod[i][mi]) {
+                ++result.member.methodsKept;
+                if (isEmptyBody(m)) ++result.member.emptyMethodsKept;
+                result.keptMethods.insert(
+                    {classes[i].binaryName, m.name, m.descriptor});
+                methods.push_back(m);
+            } else {
+                if (isEmptyBody(m)) ++result.member.emptyMethodsPruned;
+                result.member.codeBytesPruned += 16 + m.code.size() * 2;
+            }
+        }
+        out.methods = std::move(methods);
+        std::vector<DexField> fields;
+        for (size_t fi = 0; fi < classes[i].fields.size(); ++fi) {
+            const DexField& f = classes[i].fields[fi];
+            if (keptField[i][fi]) {
+                ++result.member.fieldsKept;
+                result.keptFields.insert(
+                    {classes[i].binaryName, f.name, f.type});
+                fields.push_back(f);
+            }
+        }
+        out.fields = std::move(fields);
+        bool emptyClass = out.fields.empty();
+        if (emptyClass)
+            for (const DexMethod& m : out.methods)
+                if (m.name != "<init>" && m.name != "<clinit>" &&
+                    m.name != "nativeRegister" &&
+                    m.name != "nativeRelease" && m.name != "release" &&
+                    m.name != "finalize")
+                    emptyClass = false;
+        if (emptyClass) ++result.member.emptyClassesKept;
+        result.classes.push_back(std::move(out));
+    }
+    result.report.keptClasses = result.classes.size();
     return result;
 }
 

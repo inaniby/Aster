@@ -667,6 +667,8 @@ std::vector<uint8_t> generateAxml(const Decl& decl) {
                  decl.hasCode ? "true" : "false");
     setAttribute(application, "android:debuggable",
                  decl.debuggable ? "true" : "false");
+    if (decl.extractNativeLibs)
+        setAttribute(application, "android:extractNativeLibs", "true");
 
     Node mainActivity = makeNode("activity");
     setAttribute(mainActivity, "android:name", mainActivityName);
@@ -721,6 +723,22 @@ std::vector<uint8_t> generateAxml(const Decl& decl) {
                                         "attribute " +
                                 kv.first + "='" + kv.second +
                                 "' (already '" + seen->second + "')");
+                // extractNativeLibs is decided by the packaging
+                // compression switch, not by source fragments: a
+                // deflated .so with extractNativeLibs=false fails
+                // to load, and a stored .so declaring extraction
+                // misstates the package. A fragment restating the
+                // decided value is fine; contradicting it is a
+                // named build error.
+                if (kv.first == "android:extractNativeLibs" &&
+                    kv.second !=
+                        (decl.extractNativeLibs ? "true" : "false"))
+                    throw Error(where + ": <application> attribute " +
+                                kv.first + "='" + kv.second +
+                                "' conflicts with the packaging "
+                                "compression decision (extractNativeLibs=" +
+                                (decl.extractNativeLibs ? "true" : "false") +
+                                "); use --compress/--no-compress");
                 seenApplicationProps[kv.first] = kv.second;
                 setAttribute(application, kv.first, kv.second);
             }
@@ -774,6 +792,17 @@ std::vector<uint8_t> generateAxml(const Decl& decl) {
                     if (kv.first == "xmlns" ||
                         startsWith(kv.first, "xmlns:"))
                         continue;
+                    if (kv.first == "android:extractNativeLibs" &&
+                        kv.second !=
+                            (decl.extractNativeLibs ? "true" : "false"))
+                        throw Error(where + ": <application> attribute " +
+                                    kv.first + "='" + kv.second +
+                                    "' conflicts with the packaging "
+                                    "compression decision "
+                                    "(extractNativeLibs=" +
+                                    (decl.extractNativeLibs ? "true"
+                                                             : "false") +
+                                    "); use --compress/--no-compress");
                     std::string existing = application.attribute(kv.first);
                     if (!existing.empty() && existing != kv.second)
                         throw Error(where + ": <application> attribute " +

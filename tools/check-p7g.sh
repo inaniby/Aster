@@ -49,6 +49,10 @@
 # Env: ASTER, ASTER_OLD, P7_DEMO_OUT,
 #      OLD_P7_EXTRA_ACTIVITY_APK, OLD_P7_EXTRA_NATIVE_APK.
 set -eu
+# Release log strip (R10) removes diagnostic log strings by
+# default; this suite asserts on them as host-visible evidence
+# the helpers were emitted and kept, so build with them.
+export ASTER_DEBUG_LOG=1
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 cd "$REPO"
 ASTER=${ASTER:-$REPO/build/aster}
@@ -304,8 +308,11 @@ for f in $(find 依赖库 -name '*.aar' -o -name '*.jar' | sort); do
 done
 [ "$(find 依赖库 -name '*.aar' -o -name '*.jar' | wc -l)" -eq 21 ] \
     || fail "dependency archive count != 21"
+# --no-dex-gc: this fixture measures D8 conversion completeness
+# (1930 converted classes all present); dex-gc pruning of the
+# unreachable ones is check-gc-sections section 6.
 # shellcheck disable=SC2086
-"$ASTER" build-t-apk --carrier activity \
+"$ASTER" build-t-apk --carrier activity --no-dex-gc \
     --package com.example.p7extra --label P7g扩展演示 \
     --so-name p7extra $DEPS \
     examples/p7-extra-demo/main.t \
@@ -399,8 +406,14 @@ assert any("$$Lambda" in c or "$lambda" in c or c.count("$") >= 1
             "Lfix/Shapes$Mark;", "Lfix/Shapes$Inner;")
            for c in order), order
 print("shapes.dex classes", order)
-# demo + all-deps APKs
-for path, want_count in ((sys.argv[3], 877), (sys.argv[4], 877),
+# demo + all-deps APKs (demo counts are post-dex-gc: 877 shipped
+# whole before pruning, 295 reachable from the demo roots, 182
+# after joint peer method-level reachability dropped
+# descriptor-only peer mentions; native 183 -> 182 in slim
+# round 4: AccessibilityWindowInfoCompat's only root was in
+# pruned register-group code, no reference remains;
+# all-deps above builds --no-dex-gc for conversion completeness)
+for path, want_count in ((sys.argv[3], 182), (sys.argv[4], 182),
                          (sys.argv[5], 1933)):
     z = zipfile.ZipFile(path)
     dex_names = [n for n in z.namelist() if n.endswith(".dex")]
@@ -420,8 +433,11 @@ for path, want_count in ((sys.argv[3], 877), (sys.argv[4], 877),
     for needle in (b"TD-P7G PASS score=", b"TD-P7G FAIL score=",
                    b"extra=17 dep=42 order=1234 result=42 "
                    b"worker=0 resume=1 fail=-15 msg=",
-                   b"td_task_new_await",
-                   b"__aster_cn_t_await_fn",
+                   # await machinery linked: log strings, since
+                   # deep-gc hides internal symbol names
+                   # (td_task_new_await/__aster_cn_t_await_fn)
+                   b"await pool: worker ",
+                   b"task await self: ignored",
                    b"p4 show: activity captured as global ref"):
         assert needle in data, (path, needle)
     print(path, want_count, "classes definition-ordered, no duplicates")

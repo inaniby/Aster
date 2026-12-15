@@ -119,6 +119,7 @@ extern fn td_task_complete_with_result(task: ptr, result_bits: i64) : void;
 extern fn td_task_on_ui_thread() : i32;
 extern fn td_task_drain_ui_resumes() : i32;
 extern fn td_on_task_event(env: ptr, clazz: ptr, handle: i64, event_no: i32, arg: i64) : void;
+extern fn td_rt8_rearm_task_event() : void;
 extern fn td_on_ui_resume() : void;
 // Address getters for table fn-ptrs owned by R5/R6 (.ast cannot take
 // an extern fn's address; the owning batch returns ptr(its_fn) so the
@@ -302,7 +303,7 @@ fn td_rt_native_set(table: ptr, i: i32, name: ptr, sig: ptr, fn_ptr: ptr) : void
     store_i64(td_rt_at7(e, 8), i64(sig));
     store_i64(td_rt_at7(e, 16), i64(fn_ptr));
 }
-fn td_rt_fill_native_tables() : void {
+fn td_rt_fill_activity_natives() : void {
     let t: ptr = ptr(&g_td_k_activity_natives[0]);
     td_rt_native_set(t, 0, "nativeOnPermissionResult", "(JI[Ljava/lang/String;[I)V", ptr(td_on_permission_result));
     td_rt_native_set(t, 1, "nativeOnActivityResult", "(JIILandroid/content/Intent;)V", ptr(td_on_activity_result));
@@ -313,31 +314,23 @@ fn td_rt_fill_native_tables() : void {
     td_rt_native_set(t, 6, "nativeOnUiResume", "()V", td_rt_fn_td_on_ui_resume());
     td_rt_native_set(t, 7, "nativeOnDebugLog", "(Ljava/lang/String;)V", td_rt_fn_td_on_debug_log());
     td_rt_native_set(t, 8, "nativeOnDebugDispatchProbe", "(Landroid/app/Activity;Landroid/view/MotionEvent;I)V", td_rt_fn_td_on_debug_dispatch_probe());
-    td_rt_native_set(ptr(&g_td_k_broadcast_native[0]), 0, "nativeOnBroadcast", "(JLjava/lang/String;Landroid/content/Intent;)V", ptr(td_on_broadcast));
-    t = ptr(&g_td_k_webview_client_natives[0]);
-    td_rt_native_set(t, 0, "nativeOnPageFinished", "(JLandroid/webkit/WebView;Ljava/lang/String;)V", ptr(td_on_page_finished));
-    td_rt_native_set(t, 1, "nativeOnReceivedError", "(JLandroid/webkit/WebView;ILjava/lang/String;Ljava/lang/String;)V", ptr(td_on_received_error));
-    td_rt_native_set(t, 2, "nativeShouldOverrideUrlLoading", "(JLandroid/webkit/WebView;Ljava/lang/String;)Z", ptr(td_on_should_override_url_loading));
-    t = ptr(&g_td_k_web_chrome_client_natives[0]);
-    td_rt_native_set(t, 0, "nativeOnProgressChanged", "(JLandroid/webkit/WebView;I)V", ptr(td_on_progress_changed));
-    td_rt_native_set(t, 1, "nativeOnJsAlert", "(JLandroid/webkit/WebView;Ljava/lang/String;Ljava/lang/String;Landroid/webkit/JsResult;)Z", ptr(td_on_js_alert));
-    td_rt_native_set(t, 2, "nativeOnJsConfirm", "(JLandroid/webkit/WebView;Ljava/lang/String;Ljava/lang/String;Landroid/webkit/JsResult;)Z", ptr(td_on_js_confirm));
-    t = ptr(&g_td_k_tts_init_natives[0]);
-    td_rt_native_set(t, 0, "nativeOnTtsInit", "(JI)V", ptr(td_on_tts_init));
-    td_rt_native_set(t, 1, "nativeOnTaskEvent", "(JIJ)V", td_rt_fn_td_on_task_event());
-    t = ptr(&g_td_k_tts_progress_natives[0]);
-    td_rt_native_set(t, 0, "nativeOnTtsStart", "(JLjava/lang/String;)V", ptr(td_on_tts_start));
-    td_rt_native_set(t, 1, "nativeOnTtsDone", "(JLjava/lang/String;)V", ptr(td_on_tts_done));
-    td_rt_native_set(t, 2, "nativeOnTtsError", "(JLjava/lang/String;)V", ptr(td_on_tts_error));
-    td_rt_native_set(t, 3, "nativeOnTtsStop", "(JLjava/lang/String;Z)V", ptr(td_on_tts_stop));
-    td_rt_native_set(t, 4, "nativeOnTaskEvent", "(JIJ)V", td_rt_fn_td_on_task_event());
-    td_rt_native_set(ptr(&g_td_k_overlay_natives[0]), 0, "nativeOnOverlayTouch", "(JLandroid/view/View;Landroid/view/MotionEvent;)Z", ptr(td_on_overlay_touch));
 }
 
 // Probe-then-register one entry (D-INT-45/46 shared shape).
 fn td_rt_register_one(env: ptr, cls: ptr, m: ptr) : i32 {
     let name: ptr = load_ptr(m);
     let sig: ptr = load_ptr(td_rt_at7(m, 8));
+    // Runtime-gc weak pruning: an optional handler whose DEX
+    // class/method is not in the package is pruned and its table
+    // slot filled with null. Never register a null fn_ptr (ART
+    // would bind the native method to address 0); the probe
+    // below would skip it anyway because the method is not
+    // declared, this guard keeps that fail-closed if the class
+    // surface ever changes independently.
+    if (load_ptr(td_rt_at7(m, 16)) == ptr(0)) {
+        td_rt_log_s(0, "register natives: ", name, " pruned (no DEX surface), skipped");
+        return 0;
+    }
     let mid: ptr = td_jni_get_static_method_id(env, cls, name, sig);
     if (mid == ptr(0)) {
         td_jni_describe_exception(env);
@@ -366,6 +359,72 @@ fn td_register_template_natives(env: ptr, activity_class: ptr, suffix: ptr, meth
     }
     td_jni_delete_local_ref(env, cls);
 }
+// Slim (2026-12-14): template-class register groups behind weak
+// table slots. build-t-apk weakens a group whose DEX class is not
+// defined in the package (the same proof that already weak-prunes
+// its handlers), so the group's fill entries, name/signature
+// strings and the carrier-class-by-suffix probe prune with it and
+// the slot patches to null. A defined class keeps its group
+// strong; the standalone differential image links without the
+// weak set and registers every group exactly as before. A class
+// loaded dynamically at runtime (plugin dex) with one of these
+// names no longer gets natives registered -- the same surface
+// the handler weak-prune already removed.
+fn td_register_group_receiver(env: ptr, activity_class: ptr) : void {
+    td_rt_native_set(ptr(&g_td_k_broadcast_native[0]), 0, "nativeOnBroadcast", "(JLjava/lang/String;Landroid/content/Intent;)V", ptr(td_on_broadcast));
+    let recv_class: ptr = td_carrier_receiver_class(env, activity_class, 1);
+    if (recv_class == ptr(0)) {
+        td_log(0, "register natives: no receiver class, skipped");
+    } else {
+        td_rt_register_one(env, recv_class, ptr(&g_td_k_broadcast_native[0]));
+        td_jni_delete_local_ref(env, recv_class);
+    }
+}
+fn td_register_group_webview_client(env: ptr, activity_class: ptr) : void {
+    let t: ptr = ptr(&g_td_k_webview_client_natives[0]);
+    td_rt_native_set(t, 0, "nativeOnPageFinished", "(JLandroid/webkit/WebView;Ljava/lang/String;)V", ptr(td_on_page_finished));
+    td_rt_native_set(t, 1, "nativeOnReceivedError", "(JLandroid/webkit/WebView;ILjava/lang/String;Ljava/lang/String;)V", ptr(td_on_received_error));
+    td_rt_native_set(t, 2, "nativeShouldOverrideUrlLoading", "(JLandroid/webkit/WebView;Ljava/lang/String;)Z", ptr(td_on_should_override_url_loading));
+    td_register_template_natives(env, activity_class, ".TieDirectWebViewClient", t, 3);
+}
+fn td_register_group_web_chrome_client(env: ptr, activity_class: ptr) : void {
+    let t: ptr = ptr(&g_td_k_web_chrome_client_natives[0]);
+    td_rt_native_set(t, 0, "nativeOnProgressChanged", "(JLandroid/webkit/WebView;I)V", ptr(td_on_progress_changed));
+    td_rt_native_set(t, 1, "nativeOnJsAlert", "(JLandroid/webkit/WebView;Ljava/lang/String;Ljava/lang/String;Landroid/webkit/JsResult;)Z", ptr(td_on_js_alert));
+    td_rt_native_set(t, 2, "nativeOnJsConfirm", "(JLandroid/webkit/WebView;Ljava/lang/String;Ljava/lang/String;Landroid/webkit/JsResult;)Z", ptr(td_on_js_confirm));
+    td_register_template_natives(env, activity_class, ".TieDirectWebChromeClient", t, 3);
+}
+fn td_register_group_tts_init(env: ptr, activity_class: ptr) : void {
+    td_rt8_rearm_task_event();
+    let t: ptr = ptr(&g_td_k_tts_init_natives[0]);
+    td_rt_native_set(t, 0, "nativeOnTtsInit", "(JI)V", ptr(td_on_tts_init));
+    td_rt_native_set(t, 1, "nativeOnTaskEvent", "(JIJ)V", td_rt_fn_td_on_task_event());
+    td_register_template_natives(env, activity_class, ".TieDirectTtsInitListener", t, 2);
+}
+fn td_register_group_tts_progress(env: ptr, activity_class: ptr) : void {
+    td_rt8_rearm_task_event();
+    let t: ptr = ptr(&g_td_k_tts_progress_natives[0]);
+    td_rt_native_set(t, 0, "nativeOnTtsStart", "(JLjava/lang/String;)V", ptr(td_on_tts_start));
+    td_rt_native_set(t, 1, "nativeOnTtsDone", "(JLjava/lang/String;)V", ptr(td_on_tts_done));
+    td_rt_native_set(t, 2, "nativeOnTtsError", "(JLjava/lang/String;)V", ptr(td_on_tts_error));
+    td_rt_native_set(t, 3, "nativeOnTtsStop", "(JLjava/lang/String;Z)V", ptr(td_on_tts_stop));
+    td_rt_native_set(t, 4, "nativeOnTaskEvent", "(JIJ)V", td_rt_fn_td_on_task_event());
+    td_register_template_natives(env, activity_class, ".TieDirectTtsProgressListener", t, 5);
+}
+fn td_register_group_overlay(env: ptr, activity_class: ptr) : void {
+    td_rt_native_set(ptr(&g_td_k_overlay_natives[0]), 0, "nativeOnOverlayTouch", "(JLandroid/view/View;Landroid/view/MotionEvent;)Z", ptr(td_on_overlay_touch));
+    td_register_template_natives(env, activity_class, ".TieDirectOverlayListener", ptr(&g_td_k_overlay_natives[0]), 1);
+}
+struct TdRegisterGroups { receiver: ptr, webview: ptr, chrome: ptr, tts_init: ptr, tts_progress: ptr, overlay: ptr }
+let g_td_register_groups: TdRegisterGroups = TdRegisterGroups {
+    td_register_group_receiver,
+    td_register_group_webview_client,
+    td_register_group_web_chrome_client,
+    td_register_group_tts_init,
+    td_register_group_tts_progress,
+    td_register_group_overlay
+};
+
 fn td_register_carrier_natives() : void {
     if (g_td_carrier_natives_registered != 0) { return; }
     let env: ptr = td_jni_env();
@@ -374,24 +433,21 @@ fn td_register_carrier_natives() : void {
     if (activity == ptr(0)) { td_log(1, "register natives: no activity"); return; }
     let activity_class: ptr = td_jni_get_object_class(env, activity);
     if (td_jni_failed(env, activity_class, "GetObjectClass (activity)") != 0) { return; }
-    td_rt_fill_native_tables();
+    td_rt_fill_activity_natives();
     let i: i32 = 0;
     while (i < 9) {
         td_rt_register_one(env, activity_class, td_rt_at7(ptr(&g_td_k_activity_natives[0]), i64(i) * 24));
         i = i + 1;
     }
-    let recv_class: ptr = td_carrier_receiver_class(env, activity_class, 1);
-    if (recv_class == ptr(0)) {
-        td_log(0, "register natives: no receiver class, skipped");
-    } else {
-        td_rt_register_one(env, recv_class, ptr(&g_td_k_broadcast_native[0]));
-        td_jni_delete_local_ref(env, recv_class);
+    let g: i32 = 0;
+    while (g < 6) {
+        let slot: ptr = load_ptr(td_rt_at7(ptr(&g_td_register_groups), i64(g) * 8));
+        if (slot != ptr(0)) {
+            let f: fn(ptr, ptr) : void = slot;
+            f(env, activity_class);
+        }
+        g = g + 1;
     }
-    td_register_template_natives(env, activity_class, ".TieDirectWebViewClient", ptr(&g_td_k_webview_client_natives[0]), 3);
-    td_register_template_natives(env, activity_class, ".TieDirectWebChromeClient", ptr(&g_td_k_web_chrome_client_natives[0]), 3);
-    td_register_template_natives(env, activity_class, ".TieDirectTtsInitListener", ptr(&g_td_k_tts_init_natives[0]), 2);
-    td_register_template_natives(env, activity_class, ".TieDirectTtsProgressListener", ptr(&g_td_k_tts_progress_natives[0]), 5);
-    td_register_template_natives(env, activity_class, ".TieDirectOverlayListener", ptr(&g_td_k_overlay_natives[0]), 1);
     td_jni_delete_local_ref(env, activity_class);
     g_td_carrier_natives_registered = 1;
 }
@@ -790,7 +846,29 @@ fn td_on_permission_result(env: ptr, clazz: ptr, handle: i64, request_code: i32,
     if (perm != ptr(0)) { free(perm); }
     if (perm_jstr != ptr(0)) { td_jni_delete_local_ref(env, perm_jstr); }
 }
+// Slim R5 (2026-12-14): the activity-result handler behind a
+// weak slot, same shape as the touch slot (r5). It only fires
+// for a request td_start_activity_for_result registered (the
+// bridge-next path goes through it too); that creation surface
+// and td_bridge_register re-arm the slot. With no request the
+// impl only logged an unknown code and returned, which is the
+// null-slot wrapper's outcome. build-t-apk asserts
+// creation-kept implies impl-kept (fail-closed).
+let g_td_activity_result_slot: ptr = td_on_activity_result_impl;
+let g_td_activity_result_never: i32 = 0;
+fn td_rt7_rearm_activity_result() : void {
+    if (g_td_activity_result_never != 0) {
+        td_on_activity_result_impl(ptr(0), ptr(0), 0, 0, 0, ptr(0));
+    }
+    g_td_activity_result_slot = td_on_activity_result_impl;
+}
 fn td_on_activity_result(env: ptr, clazz: ptr, handle: i64, request_code: i32, result_code: i32, data: ptr) : void {
+    let slot: ptr = g_td_activity_result_slot;
+    if (slot == ptr(0)) { return; }
+    let f: fn(ptr, ptr, i64, i32, i32, ptr) : void = slot;
+    f(env, clazz, handle, request_code, result_code, data);
+}
+fn td_on_activity_result_impl(env: ptr, clazz: ptr, handle: i64, request_code: i32, result_code: i32, data: ptr) : void {
     if (env == ptr(0)) { return; }
     let fire_handle: ptr = ptr(0);
     let event_no: i32 = 0;
@@ -1195,7 +1273,25 @@ fn td_request_permission_task(handle: ptr, permission: ptr, event_no: i32, reque
     }
     return task;
 }
+// Slim (2026-12-14): permission-result completion behind a
+// weak slot (see r6 g_td_completion_table). The wrapper is
+// what td_on_permission_result calls; the impl prunes when no
+// task creation surface re-arms it.
+let g_td_permission_slot: ptr = td_task_dispatch_permission_result_impl;
+let g_td_permission_never: i32 = 0;
+fn td_rt7_permission_rearm() : void {
+    if (g_td_permission_never != 0) {
+        td_task_dispatch_permission_result_impl(0, 0, 0);
+    }
+    g_td_permission_slot = td_task_dispatch_permission_result_impl;
+}
 fn td_task_dispatch_permission_result(request_code: i32, granted: i32, permanent: i32) : void {
+    let slot: ptr = g_td_permission_slot;
+    if (slot == ptr(0)) { return; }
+    let f: fn(i32, i32, i32) : void = slot;
+    f(request_code, granted, permanent);
+}
+fn td_task_dispatch_permission_result_impl(request_code: i32, granted: i32, permanent: i32) : void {
     let task: ptr = td_task_registry_lookup(i64(request_code));
     if (task == ptr(0)) {
         td_rt_log_i(1, "permission result: no pending task for code ", request_code, " (dropped)");
@@ -1664,6 +1760,7 @@ fn td_should_show_rationale(permission: ptr) : i32 {
     return 0;
 }
 fn td_start_activity_for_result(handle: ptr, intent: ptr, event_no: i32, request_code: i32) : i32 {
+    td_rt7_rearm_activity_result();
     if (handle == ptr(0)) { return 0; }
     if (intent == ptr(0)) { return 0; }
     td_rt_log_i(0, "start activity for result code=", request_code, "");
@@ -1703,6 +1800,7 @@ fn td_js_hold_append(global: ptr) : i32 {
     return 1;
 }
 fn td_js_interface_hold(instance: ptr) : i32 {
+    td_rt7_rearm_js_release();
     if (instance == ptr(0)) { return 0; }
     if (g_td_js_interface_count >= TD_JS_INTERFACE_MAX) {
         td_rt_log_i(1, "js interface hold table full (", TD_JS_INTERFACE_MAX, ")");
@@ -1722,7 +1820,28 @@ fn td_js_interface_hold(instance: ptr) : i32 {
     }
     return 1;
 }
+// Slim R5 (2026-12-14): destroy-time cleanup behind weak
+// slots, same shape as the carrier handlers. Releasing held JS
+// interfaces is a no-op when nothing was ever held
+// (td_js_interface_hold re-arms); unregistering the broadcast
+// receiver returns at once when no action was registered
+// (td_register_receiver re-arms). build-t-apk asserts
+// creation-kept implies impl-kept (fail-closed).
+let g_td_js_release_slot: ptr = td_js_interface_release_all_impl;
+let g_td_js_release_never: i32 = 0;
+fn td_rt7_rearm_js_release() : void {
+    if (g_td_js_release_never != 0) {
+        td_js_interface_release_all_impl();
+    }
+    g_td_js_release_slot = td_js_interface_release_all_impl;
+}
 fn td_js_interface_release_all() : void {
+    let slot: ptr = g_td_js_release_slot;
+    if (slot == ptr(0)) { return; }
+    let f: fn() : void = slot;
+    f();
+}
+fn td_js_interface_release_all_impl() : void {
     let env: ptr = td_jni_env();
     if (env == ptr(0)) { g_td_js_interface_count = 0; return; }
     let i: i32 = 0;
@@ -1837,6 +1956,24 @@ fn td_register_js_methods() : void {
     g_td_js_methods_registered = 1;
 }
 
+// Slim (2026-12-14): JS method registration behind a weak slot.
+// The __td_js_methods table is emitted by no compiler path today,
+// so build-t-apk weakens td_register_js_methods (unless the
+// program defines the table symbol, checked there) and the whole
+// register-for-class chain prunes; the slot patches to null and
+// this entry no-ops. The standalone image links without the weak
+// set and keeps the dlsym probe semantics.
+struct TdJsRegister { js: ptr }
+let g_td_js_register_table: TdJsRegister = TdJsRegister {
+    td_register_js_methods
+};
+fn td_register_js_methods_maybe() : void {
+    let slot: ptr = load_ptr(ptr(&g_td_js_register_table));
+    if (slot == ptr(0)) { return; }
+    let f: fn() : void = slot;
+    f();
+}
+
 // Broadcast receiver system registration + user API + destroy hook.
 fn td_build_intent_filter(env: ptr, actions: ptr, count: i32) : ptr {
     if (count <= 0) { return ptr(0); }
@@ -1926,6 +2063,7 @@ fn td_rt_collect_actions(actions: ptr, skip: ptr) : i32 {
     return count;
 }
 fn td_register_receiver(handle: ptr, action: ptr, event_no: i32) : i32 {
+    td_rt7_rearm_unregister_receiver();
     if (handle == ptr(0)) { return 0; }
     if (action == ptr(0)) { return 0; }
     if (td_rt_td_data(action) == ptr(0)) { return 0; }
@@ -2158,7 +2296,22 @@ fn td_broadcast_send(handle: ptr, action: ptr) : i32 {
     free(action_bytes);
     return 1;
 }
+let g_td_unregister_receiver_slot: ptr =
+    td_unregister_receiver_impl;
+let g_td_unregister_receiver_never: i32 = 0;
+fn td_rt7_rearm_unregister_receiver() : void {
+    if (g_td_unregister_receiver_never != 0) {
+        td_unregister_receiver_impl(ptr(0));
+    }
+    g_td_unregister_receiver_slot = td_unregister_receiver_impl;
+}
 fn td_unregister_receiver(activity_obj_in: ptr) : void {
+    let slot: ptr = g_td_unregister_receiver_slot;
+    if (slot == ptr(0)) { return; }
+    let f: fn(ptr) : void = slot;
+    f(activity_obj_in);
+}
+fn td_unregister_receiver_impl(activity_obj_in: ptr) : void {
     if (td_receiver_action_count() == 0) { return; }
     let env: ptr = td_jni_env();
     if (env == ptr(0)) { td_log(1, "broadcast unregister: no JNIEnv"); return; }

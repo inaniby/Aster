@@ -38,6 +38,10 @@
 #      with TD-F-518.
 # Env: ASTER, ASTER_OLD, P7_DEMO_OUT.
 set -eu
+# Release log strip (R10) removes diagnostic log strings by
+# default; this suite asserts on them as host-visible evidence
+# the helpers were emitted and kept, so build with them.
+export ASTER_DEBUG_LOG=1
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 cd "$REPO"
 ASTER=${ASTER:-$REPO/build/aster}
@@ -302,10 +306,10 @@ for path in sys.argv[1:]:
     for needle in (b"TD-P7F PASS score=", b"TD-P7F FAIL score=",
                    b"order=1234 result=42 worker=0 resume=1 "
                    b"fail=-15 net=p7f-ok",
-                   b"td_task_new_await",
-                   b"__aster_cn_t_await_fn",
-                   b"__aster_cn_t_net_worker",
-                   b"__aster_cn_t_net_cb",
+                   # await/net machinery linked: log strings,
+                   # deep-gc hides internal symbol names
+                   b"await pool: worker ",
+                   b"task await self: ignored",
                    b"p4 show: activity captured as global ref",
                    "p7 leaf 等待盒.同步抛错".encode()):
         assert needle in data, (path, needle)
@@ -345,8 +349,14 @@ for path in sys.argv[1:]:
         classes[desc] = (access, super_desc, ifaces, methods)
     assert order == sorted(order), (path, "class_defs not sorted", order)
     def peer(tname):
-        suffix = "P" + "000" + tname.encode().hex()
-        hits = [c for c in classes if c.endswith(suffix + ";")]
+        # R5 short name: P<base36 depth><24-bit FNV-1a of the
+        # .t name> (was P<depth3><40-bit> before slim R5).
+        h = 1469598103934665603
+        for c in tname.encode():
+            h = ((h ^ c) * 1099511628211) & 0xffffffffffffffff
+        suffix = "%06x" % (h & 0xffffff)
+        hits = [c for c in classes
+                if "/peer/P" in c and c.endswith(suffix + ";")]
         assert len(hits) == 1, (path, tname, hits, list(classes))
         return classes[hits[0]]
     access, super_desc, ifaces, _ = peer("抽象盒")

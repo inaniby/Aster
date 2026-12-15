@@ -2152,7 +2152,7 @@ static bool semaTypeIsPlaceholder(const Expr& e){
         // literal length like 1048576 is an i32 that widens, exactly as
         // store_i64's value argument does; a ptr or a bool in either i64
         // position is refused.
-        if(e.name=="mmap"&&!arities.count(e.name)){
+        if((e.name=="mmap"||e.name=="__aster_cn_t_mmap")&&!arities.count(e.name)){ // __aster_cn_t_mmap: .t arena private spelling (runtime-gc)
             if(e.args.size()!=6)throw Error(loc(e.line,e.col,"mmap expects (addr: ptr, length: i64, prot: i32, flags: i32, fd: i32, offset: i64)"));
             if(typeOf(*e.args[0])!=Ty::Ptr)throw Error(loc(e.line,e.col,"mmap first argument must be ptr"));
             if(typeOf(*e.args[1])==Ty::Ptr||typeOf(*e.args[1])==Ty::Bool)throw Error(loc(e.line,e.col,"mmap second argument must be i64"));

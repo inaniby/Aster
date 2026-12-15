@@ -120,7 +120,7 @@ extern fn td_bridge_fail_handle(handle: ptr) : void;
 extern fn td_on_destroy(activity_obj: ptr) : void; // td_runtime_common.ast (R8 dedupe)
 extern fn td_test_set_ui_post_fn(f: ptr) : void;
 extern fn td_register_carrier_natives() : void;
-extern fn td_register_js_methods() : void;
+extern fn td_register_js_methods_maybe() : void;
 extern fn td_unregister_receiver(activity_obj: ptr) : void;
 extern fn td_js_interface_release_all() : void;
 extern fn dlopen(name: ptr, flags: i32) : ptr;
@@ -185,28 +185,28 @@ fn td_rt_android_probe() : void {
     let h: ptr = dlopen("libandroid.so", 2);
     g_td_rt_android_handle = h;
     if (h == ptr(0)) { return; }
-    g_td_rt_android_fns[0] = i64(dlsym(h, "ALooper_forThread"));
-    g_td_rt_android_fns[1] = i64(dlsym(h, "ALooper_prepare"));
-    g_td_rt_android_fns[2] = i64(dlsym(h, "AInputQueue_attachLooper"));
-    g_td_rt_android_fns[3] = i64(dlsym(h, "AInputQueue_detachLooper"));
-    g_td_rt_android_fns[4] = i64(dlsym(h, "AInputQueue_getEvent"));
-    g_td_rt_android_fns[5] = i64(dlsym(h, "AInputQueue_preDispatchEvent"));
-    g_td_rt_android_fns[6] = i64(dlsym(h, "AInputQueue_finishEvent"));
-    g_td_rt_android_fns[7] = i64(dlsym(h, "AInputEvent_getType"));
-    g_td_rt_android_fns[8] = i64(dlsym(h, "AKeyEvent_getAction"));
-    g_td_rt_android_fns[9] = i64(dlsym(h, "AKeyEvent_getKeyCode"));
-    g_td_rt_android_fns[10] = i64(dlsym(h, "AMotionEvent_getAction"));
-    g_td_rt_android_fns[11] = i64(dlsym(h, "AMotionEvent_getX"));
-    g_td_rt_android_fns[12] = i64(dlsym(h, "AMotionEvent_getY"));
-    g_td_rt_android_fns[13] = i64(dlsym(h, "ANativeActivity_finish"));
-    g_td_rt_android_fns[14] = i64(dlsym(h, "ANativeWindow_getWidth"));
-    g_td_rt_android_fns[15] = i64(dlsym(h, "ANativeWindow_getHeight"));
-    g_td_rt_android_fns[16] = i64(dlsym(h, "ANativeWindow_getFormat"));
-    g_td_rt_android_fns[17] = i64(dlsym(h, "ANativeWindow_setBuffersGeometry"));
-    g_td_rt_android_fns[18] = i64(dlsym(h, "ANativeWindow_lock"));
-    g_td_rt_android_fns[19] = i64(dlsym(h, "ANativeWindow_unlockAndPost"));
-    g_td_rt_android_fns[20] = i64(dlsym(h, "ANativeWindow_fromSurface"));
-    g_td_rt_android_fns[21] = i64(dlsym(h, "ANativeWindow_release"));
+    // Slim (2026-12-14): packed name table + loop instead of 22
+    // straight-line dlsym stores (~84 B of .text per slot). Order
+    // is the slot order documented above; a missing name leaves
+    // its slot null exactly as the straight-line form did.
+    let names: ptr = "ALooper_forThread|ALooper_prepare|AInputQueue_attachLooper|AInputQueue_detachLooper|AInputQueue_getEvent|AInputQueue_preDispatchEvent|AInputQueue_finishEvent|AInputEvent_getType|AKeyEvent_getAction|AKeyEvent_getKeyCode|AMotionEvent_getAction|AMotionEvent_getX|AMotionEvent_getY|ANativeActivity_finish|ANativeWindow_getWidth|ANativeWindow_getHeight|ANativeWindow_getFormat|ANativeWindow_setBuffersGeometry|ANativeWindow_lock|ANativeWindow_unlockAndPost|ANativeWindow_fromSurface|ANativeWindow_release";
+    let buf: u8[40] = 0;
+    let pos: i64 = 0;
+    let i: i32 = 0;
+    while (i < 22) {
+        let n: i64 = 0;
+        while (load_u8(ptr(i64(names) + pos)) != 0 &&
+               load_u8(ptr(i64(names) + pos)) != 124) {
+            store_u8(ptr(i64(ptr(&buf[0])) + n),
+                     load_u8(ptr(i64(names) + pos)));
+            n = n + 1;
+            pos = pos + 1;
+        }
+        store_u8(ptr(i64(ptr(&buf[0])) + n), 0);
+        if (load_u8(ptr(i64(names) + pos)) == 124) { pos = pos + 1; }
+        g_td_rt_android_fns[i] = i64(dlsym(h, ptr(&buf[0])));
+        i = i + 1;
+    }
 }
 
 fn td_rt_android_fn(idx: i32) : ptr {
@@ -303,6 +303,20 @@ fn td_log_file_init_from_context(env: ptr, activity: ptr) : void {
 fn td_ui_handler() : ptr {
     pthread_mutex_lock(td_rt_sched_lock());
     let handler: ptr = g_td_ui_handler;
+    pthread_mutex_unlock(td_rt_sched_lock());
+    if (handler != ptr(0)) { return handler; }
+    // Slim R5 (2026-12-14): lazy creation on first use instead
+    // of eager creation in td_activity_init, so a package whose
+    // task UI-wake path prunes also prunes the Handler
+    // construction. Handler(Looper.getMainLooper()) is safe to
+    // construct on any thread; a racing second creation is
+    // dropped by the non-null check in td_ui_handler_create
+    // (the same race the eager path already had).
+    let env: ptr = td_jni_env();
+    if (env == ptr(0)) { return ptr(0); }
+    td_ui_handler_create(env);
+    pthread_mutex_lock(td_rt_sched_lock());
+    handler = g_td_ui_handler;
     pthread_mutex_unlock(td_rt_sched_lock());
     return handler;
 }
@@ -534,7 +548,7 @@ fn td_input_init(activity: ptr) : void {
         td_log(0, "jni vm captured");
         td_jni_init_cache();
         td_register_carrier_natives();
-        td_register_js_methods();
+        td_register_js_methods_maybe();
     } else {
         td_log(1, "jni vm missing: ANativeActivity->vm is NULL");
     }
@@ -593,9 +607,9 @@ fn td_activity_init(env: ptr, activity: ptr) : i32 {
     }
     td_jni_init_cache();
     td_register_carrier_natives();
-    td_register_js_methods();
+    td_register_js_methods_maybe();
     td_task_record_ui_thread();
-    td_ui_handler_create(env);
+    // UI handler is created lazily by td_ui_handler() (R5).
     td_log(0, "activity init ok");
     return 1;
 }
@@ -773,7 +787,31 @@ fn td_activity_finish() : void {
     td_jni_delete_local_ref(env, cls);
 }
 
+// Slim R5 (2026-12-14): the touch handler behind a weak slot.
+// Its only consumers are a bridge waiter (td_bridge_register)
+// or a registered event handler (td_event_register); both
+// creation surfaces re-arm the slot, and the keepalive's
+// never-taken direct call is the strong edge that keeps the
+// impl whenever a creation surface is kept. With neither, the
+// slot patches to null and the wrapper returns 0 -- the DEX
+// dispatchTouchEvent then falls through to super, exactly the
+// no-subscriber outcome the impl produced. build-t-apk asserts
+// creation-kept implies impl-kept (fail-closed).
+let g_td_touch_slot: ptr = td_on_touch_event_impl;
+let g_td_touch_never: i32 = 0;
+fn td_rt5_rearm_touch() : void {
+    if (g_td_touch_never != 0) {
+        td_on_touch_event_impl(ptr(0), ptr(0), 0, ptr(0));
+    }
+    g_td_touch_slot = td_on_touch_event_impl;
+}
 fn td_on_touch_event(env: ptr, clazz: ptr, handle: i64, event: ptr) : u8 {
+    let slot: ptr = g_td_touch_slot;
+    if (slot == ptr(0)) { return 0; }
+    let f: fn(ptr, ptr, i64, ptr) : u8 = slot;
+    return f(env, clazz, handle, event);
+}
+fn td_on_touch_event_impl(env: ptr, clazz: ptr, handle: i64, event: ptr) : u8 {
     if (env == ptr(0) || event == ptr(0)) { return 0; }
     let action: i32 = 0;
     let fx: f32 = f32(0.0);
