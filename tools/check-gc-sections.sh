@@ -126,6 +126,7 @@ OLD_NO_PERFREST=0
 OLD_NO_COROFIX=0
 OLD_NO_REGLOADER=0
 OLD_NO_STATICPROXY=0
+OLD_NO_DEFAULTEVENTS=0
 if [ -n "${ASTER_OLD:-}" ]; then
     if ! "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--no-gc-sections"; then
         OLD_NO_NATIVE_GC=1
@@ -234,6 +235,11 @@ if [ -n "${ASTER_OLD:-}" ]; then
     if ! grep -aq "static proxy receiver slot packed null" \
             "$ASTER_OLD"; then
         OLD_NO_STATICPROXY=1
+    fi
+    # Default window events (section 30, 2026-12-15): the
+    # verifier diagnostic string is the probe.
+    if ! grep -aq "carrier default events" "$ASTER_OLD"; then
+        OLD_NO_DEFAULTEVENTS=1
     fi
 fi
 
@@ -478,7 +484,7 @@ for carrier in activity native; do
         || { cat "$WORK/probe-$carrier.probe"; fail "probe $carrier internal thunks exported"; }
     grep -q "^count vtable_value 0$" "$WORK/probe-$carrier.probe" \
         || fail "probe $carrier internal vtable exported"
-    grep -q "exports restricted to 13 platform entry" \
+    grep -q "exports restricted to 21 platform entry" \
         "$WORK/probe-$carrier.out" \
         || fail "probe $carrier export restriction line missing"
     # Dead class gone, inspected through --export-all: only the
@@ -496,7 +502,7 @@ for carrier in activity native; do
         || { cat "$WORK/probe-$carrier-exportall.probe"; fail "probe $carrier dead thunks kept"; }
     grep -q "^count vtable_value 1$" "$WORK/probe-$carrier-exportall.probe" \
         || fail "probe $carrier dead vtable kept"
-    grep -q "^count Java_ 11$" "$WORK/probe-$carrier.probe" \
+    grep -q "^count Java_ 19$" "$WORK/probe-$carrier.probe" \
         || fail "probe $carrier Java_ roots incomplete"
     grep -q "Java_com_example_gc_1probe_TieDirectActivity_nativeOnFrame" \
         "$WORK/probe-$carrier.probe" \
@@ -508,7 +514,7 @@ for carrier in activity native; do
     if grep -q "^section .symtab" "$WORK/probe-$carrier.probe"; then
         fail "probe $carrier not stripped by default"
     fi
-    pass "probe $carrier: dead class pruned, exports restricted to 13 roots, stripped, verify PASS"
+    pass "probe $carrier: dead class pruned, exports restricted to 21 roots (13 + 8 default-event natives), stripped, verify PASS"
 done
 
 # --- 3. opt-outs keep the whole library ------------------------------
@@ -3012,6 +3018,85 @@ if [ -n "${ASTER_OLD:-}" ] && [ "$OLD_NO_STATICPROXY" -eq 1 ]; then
         fail "old binary unexpectedly packs receiver slots"
     fi
     pass "old binary: static proxy slot shift (old-fail shape)"
+fi
+
+# --- 30. default window events ------------------------------
+# Audit (2026-12-15, user: 返回键默认事件被砍了，结绳没砍）:
+# 窗口.返回键被按下 carries @输出名("onBackPressed") but the
+# peer leaf shipped under the Chinese name and joint
+# member-gc pruned it; the carrier Activity overrode only
+# onCreate/onStart/onDestroy/dispatch*/permission/result, so
+# onResume/onPause/onStop/onRestart/onConfigurationChanged/
+# menu/onBackPressed never reached the window, and the
+# dispatch* DEX bodies were inverted (handled fell to super,
+# unhandled returned). Fixes: @输出名 honoured as the DEX
+# name, full carrier default-event surface, dispatch
+# semantics corrected, runtime window-event hook dispatching
+# 返回键被按下/按下某键/被销毁 (RegisterNatives binds the
+# runtime directly) and bootstrap dispatch for the rest.
+# Device is the real gate (back key behaviour); this section
+# guards the shipped surface + verifier old-fail.
+cat > "$WORK/defaultevents.t" <<'PROBE_EOF'
+类 启动窗口 : 窗口
+	事件 启动窗口:创建完毕()
+		弹出提示([[你好]])
+	结束 事件
+	事件 启动窗口:返回键被按下()
+		弹出提示([[返回]])
+	结束 事件
+	事件 启动窗口:被恢复()
+	结束 事件
+结束 类
+PROBE_EOF
+"$ASTER" build-t-apk --carrier activity --placeholder-externals \
+    --runtime-dir "$REPO/src/runtime" \
+    --package com.example.defaultevents --label defaultevents \
+    --so-name defaultevents $STDLIB79 \
+    "$WORK/defaultevents.t" -o "$WORK/defaultevents.apk" \
+    > "$WORK/defaultevents.out" 2>&1 \
+    || { cat "$WORK/defaultevents.out"; fail "defaultevents build"; }
+"$ASTER" verify-t-apk "$WORK/defaultevents.apk" \
+    > "$WORK/defaultevents-verify.out" 2>&1 \
+    || { cat "$WORK/defaultevents-verify.out"; \
+         fail "defaultevents verify"; }
+grep -q "carrier default events" "$WORK/defaultevents-verify.out" \
+    || fail "verify lacks carrier default events check"
+mkdir -p "$WORK/defaultevents-unzip"
+unzip -o -q "$WORK/defaultevents.apk" \
+    -d "$WORK/defaultevents-unzip" || fail "defaultevents unzip"
+for name in onBackPressed onResume onPause onStop onRestart \
+            onConfigurationChanged onCreateOptionsMenu \
+            onOptionsItemSelected nativeOnBackPressed; do
+    grep -aq "$name" "$WORK/defaultevents-unzip/classes.dex" \
+        || fail "defaultevents DEX lacks $name"
+done
+pass "default events: carrier surface + onBackPressed shipped, verify PASS"
+if [ -n "${ASTER_OLD:-}" ] && [ "$OLD_NO_DEFAULTEVENTS" -eq 1 ]; then
+    "$ASTER_OLD" build-t-apk --carrier activity \
+        --placeholder-externals --runtime-dir "$REPO/src/runtime" \
+        --package com.example.defaultevents --label defaultevents \
+        --so-name defaultevents $STDLIB79 \
+        "$WORK/defaultevents.t" \
+        -o "$WORK/defaultevents-old.apk" \
+        > "$WORK/defaultevents-old.out" 2>&1 \
+        || { cat "$WORK/defaultevents-old.out"; \
+             fail "old defaultevents build"; }
+    mkdir -p "$WORK/defaultevents-old-unzip"
+    unzip -o -q "$WORK/defaultevents-old.apk" \
+        -d "$WORK/defaultevents-old-unzip" \
+        || fail "old defaultevents unzip"
+    if grep -aq "onBackPressed" \
+            "$WORK/defaultevents-old-unzip/classes.dex"; then
+        fail "old defaultevents DEX unexpectedly has onBackPressed"
+    fi
+    if "$ASTER" verify-t-apk "$WORK/defaultevents-old.apk" \
+            > "$WORK/defaultevents-old-verify.out" 2>&1; then
+        fail "new verify accepts old package without default events"
+    fi
+    grep -q "carrier default events" \
+        "$WORK/defaultevents-old-verify.out" \
+        || fail "old-package verify failure does not name default events"
+    pass "old binary: onBackPressed pruned, new verifier rejects (old-fail shape)"
 fi
 
 echo "ALL PASS: check-gc-sections"
