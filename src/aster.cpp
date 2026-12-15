@@ -11644,7 +11644,11 @@ static bool p7IsEmbeddedExternal(const std::string& name){
            name=="__aster_cn_t_text_to_object_local"||
            name=="__aster_cn_t_box_int_local"||
            name=="__aster_cn_t_box_float_local"||
-           name=="__aster_cn_t_delete_local_ref";
+           name=="__aster_cn_t_delete_local_ref"||
+           // Native 集合<文本> shadow-list runtime
+           // (bootstrap-supplied; trapping it would silently
+           // eat every collection operation).
+           name.rfind("__aster_cn_t_textlist_",0)==0;
 }
 static std::vector<std::string> trapTPlaceholderExternals(
         std::vector<Function>& functions,
@@ -12310,6 +12314,16 @@ struct P7LeafGlue {
     // identity test; glue answers from the recorded UI thread
     // id natively and the DEX leaf is not rooted.
     bool intrinsicUiThread = false;
+    // Native 集合<文本> fast path (bench 2026-12-15, 集合
+    // 70 ms vs Tiecode 7 ms): the 集合 leaf body is exactly
+    // one ArrayList call (#this.add(#成员) etc.). The
+    // 集合<文本> instantiation body is rewritten to a native
+    // shadow-list runtime call instead of the JNI leaf glue;
+    // other instantiations keep the glue. 0 = none, else the
+    // op code (1 add, 2 get, 3 set, 4 insert, 5 remove-at,
+    // 6 remove-text, 7 clear, 8 size, 9 is-empty,
+    // 10 contains, 11 index-of).
+    int intrinsicTextList = 0;
 };
 struct P7Peer {
     std::string tName, binaryName, superBinary, newSymbol;
@@ -13534,6 +13548,7 @@ static void cacheSer(CacheWriter& w, const P7LeafGlue& g) {
     w.boolean(g.eventBody);
     w.boolean(g.throwsUnconditionally);
     w.boolean(g.intrinsicUiThread);
+    w.i64(g.intrinsicTextList);
 }
 static void cacheDeser(CacheReader& r, P7LeafGlue& g) {
     g.glueFn = r.str();
@@ -13556,6 +13571,7 @@ static void cacheDeser(CacheReader& r, P7LeafGlue& g) {
     g.eventBody = r.boolean();
     g.throwsUnconditionally = r.boolean();
     g.intrinsicUiThread = r.boolean();
+    g.intrinsicTextList = static_cast<int>(r.i64());
 }
 static void cacheSer(CacheWriter& w, const P7Peer& p) {
     w.str(p.tName);
@@ -16436,6 +16452,67 @@ static std::vector<P7Peer> p7DerivePeers(
                     norm == "returnThread.currentThread()=="
                             "android.os.Looper.getMainLooper()"
                             ".getThread();";
+                // Native 集合<文本> fast path: exact-match like
+                // R4 above. Owner/member/kind/signature plus the
+                // whitespace-normalized body (optional leading
+                // `code` keyword) must all match the stdlib
+                // 集合 leaf; anything else keeps the JNI leaf
+                // path for every instantiation (fail-closed).
+                // Only the 集合<文本> instantiation body is
+                // rewritten (see the rewrite loop); the glue
+                // still serves other element types.
+                if (leaf.owner == "集合" && !leaf.isStatic) {
+                    std::string body = norm;
+                    if (body.rfind("code", 0) == 0)
+                        body = body.substr(4);
+                    struct TextListOp {
+                        const char* member;
+                        const char* kind;
+                        const char* body;
+                        const char* descriptor;
+                        int op;
+                    };
+                    static const TextListOp kTextListOps[] = {
+                        {"添加成员", "method",
+                         "#this.add(#成员);",
+                         "(Ljava/util/ArrayList;Ljava/lang/Object;)V", 1},
+                        {"取成员", "method",
+                         "return#this.get(#索引);",
+                         "(Ljava/util/ArrayList;I)Ljava/lang/Object;", 2},
+                        {"置成员", "method",
+                         "#this.set(#索引,#成员);",
+                         "(Ljava/util/ArrayList;ILjava/lang/Object;)V", 3},
+                        {"插入成员", "method",
+                         "#this.add(#索引,#成员);",
+                         "(Ljava/util/ArrayList;ILjava/lang/Object;)V", 4},
+                        {"删除成员", "method",
+                         "#this.remove(#索引);", "(Ljava/util/ArrayList;I)V", 5},
+                        {"删除成员2", "method",
+                         "#this.remove(#成员);",
+                         "(Ljava/util/ArrayList;Ljava/lang/Object;)V", 6},
+                        {"清空", "method", "#this.clear();",
+                         "(Ljava/util/ArrayList;)V", 7},
+                        {"长度", "property-read",
+                         "return#this.size();", "(Ljava/util/ArrayList;)I", 8},
+                        {"是否为空", "method",
+                         "return#this.isEmpty();", "(Ljava/util/ArrayList;)Z", 9},
+                        {"是否存在", "method",
+                         "return#this.contains(#成员);",
+                         "(Ljava/util/ArrayList;Ljava/lang/Object;)Z", 10},
+                        {"寻找成员", "method",
+                         "return#this.indexOf(#成员);",
+                         "(Ljava/util/ArrayList;Ljava/lang/Object;)I", 11},
+                    };
+                    for (const auto& cand : kTextListOps) {
+                        if (leaf.member == cand.member &&
+                            leaf.kind == cand.kind &&
+                            body == cand.body &&
+                            glue.descriptor == cand.descriptor) {
+                            glue.intrinsicTextList = cand.op;
+                            break;
+                        }
+                    }
+                }
             }
             peer.leafGlues.push_back(glue);
         }
@@ -17176,6 +17253,12 @@ static std::vector<P7Peer> p7DerivePeers(
     // match convertValue: int family 0=Integer 1=Long 2=Boolean
     // 3=Character 4=Byte 5=Short; float family 0=Float 1=Double.
     std::set<std::string> conversionExternals;
+    // Native 集合<文本> runtime externals referenced by the
+    // fast-path rewrite below: name -> (params, return).
+    std::map<std::string,
+             std::pair<std::vector<Ty>, Ty>>
+        textListExternals;
+    int textListRewritten = 0;
     // Placeholder call sites by symbol, scanned once with the same
     // traversal p7RewriteStmt uses; a synthetic glue then rewrites
     // only the functions that call its placeholder, in order.
@@ -17406,6 +17489,85 @@ static std::vector<P7Peer> p7DerivePeers(
                 if (fn.params.size() !=
                     glue.paramDescs.size() + (glue.hasSelf ? 1 : 0))
                     continue;
+                // Native 集合<文本> fast path: this instantiation
+                // body calls the shadow-list runtime directly
+                // (native 文本 in/out, no conversion, no JNI
+                // unless the receiver escaped or was not
+                // auto-created; the runtime falls back to direct
+                // ArrayList JNI then). Other instantiations and
+                // the template body keep the leaf glue below.
+                if (glue.intrinsicTextList != 0 &&
+                    genericInstantiation &&
+                    fn.name.rfind(
+                        "__aster_cn_method_" +
+                            aster::cnMangleSymbolPart(
+                                "集合<文本>") +
+                            "_",
+                        0) == 0) {
+                    static const char* kTextListFn[] = {
+                        "", "add", "get", "set", "insert",
+                        "remove_at", "remove_text", "clear",
+                        "size", "is_empty", "contains",
+                        "index_of"};
+                    std::string rtName =
+                        "__aster_cn_t_textlist_" +
+                        std::string(
+                            kTextListFn[glue.intrinsicTextList]);
+                    std::vector<Ty> rtParams;
+                    rtParams.push_back(Ty::Ptr);  // self
+                    for (const std::string& pd :
+                         glue.paramDescs)
+                        rtParams.push_back(
+                            pd == "I" ? Ty::I32 : Ty::Ptr);
+                    Ty rtRet = glue.retDesc == "V" ? Ty::Void
+                               : glue.retDesc == "I" ? Ty::I32
+                               : glue.retDesc == "Z" ? Ty::Bool
+                                                     : Ty::Ptr;
+                    textListExternals[rtName] = {rtParams, rtRet};
+                    E rtCall(new Expr(Expr::Call));
+                    rtCall->name = rtName;
+                    rtCall->sourceName = glue.member;
+                    for (size_t pi2 = 0; pi2 < fn.params.size();
+                         pi2++) {
+                        E arg(new Expr(Expr::Var));
+                        arg->name = fn.params[pi2];
+                        if (pi2 < fn.paramTypes.size() &&
+                            pi2 < rtParams.size() &&
+                            !(fn.paramTypes[pi2] ==
+                              rtParams[pi2]))
+                            arg = mkCastTo(std::move(arg),
+                                           rtParams[pi2]);
+                        rtCall->args.push_back(std::move(arg));
+                    }
+                    std::vector<Stmt> rtBody;
+                    if (rtRet == Ty::Void) {
+                        Stmt stmt(Stmt::Expr);
+                        stmt.expr = std::move(rtCall);
+                        rtBody.push_back(std::move(stmt));
+                        Stmt ret(Stmt::Return);
+                        rtBody.push_back(std::move(ret));
+                    } else {
+                        E result = std::move(rtCall);
+                        if (!(fn.retType == rtRet))
+                            result = mkCastTo(std::move(result),
+                                              fn.retType);
+                        Stmt ret(Stmt::Return);
+                        ret.expr = std::move(result);
+                        rtBody.push_back(std::move(ret));
+                    }
+                    fn.body = std::move(rtBody);
+                    fn.external = false;
+                    if (deltaOut) rewrittenIndices.insert(fi);
+                    rewritten++;
+                    rewrittenGeneric++;
+                    textListRewritten++;
+                    std::cerr
+                        << "aster build-t-apk: leaf glue for "
+                        << glue.owner << "." << glue.member
+                        << " native text-list fast path "
+                           "(集合<文本>)\n";
+                    continue;
+                }
                 E call(new Expr(Expr::Call));
                 call->name = glue.glueFn;
                 call->sourceName = glue.member;
@@ -17663,6 +17825,32 @@ static std::vector<P7Peer> p7DerivePeers(
         }
         result.functions.push_back(std::move(ext));
     }
+    // Declare the native 集合<文本> runtime externals the
+    // fast-path rewrite referenced (bootstrap-supplied, like
+    // the conversion externals above).
+    for (const auto& kv : textListExternals) {
+        if (fnByName.count(kv.first)) continue;
+        Function ext;
+        ext.name = kv.first;
+        ext.external = true;
+        ext.sourceName = kv.first;
+        ext.retType = kv.second.second;
+        ext.returnPtr = ext.retType.k == Ty::Ptr;
+        ext.returnBool = ext.retType == Ty::Bool;
+        for (size_t i = 0; i < kv.second.first.size(); i++) {
+            Ty ty = kv.second.first[i];
+            ext.params.push_back("a" + std::to_string(i));
+            ext.paramTypes.push_back(ty);
+            ext.paramPtr.push_back(ty.k == Ty::Ptr);
+            ext.paramBool.push_back(ty == Ty::Bool);
+            ext.paramDims.emplace_back();
+            ext.paramFuncSig.emplace_back();
+            ext.paramIsFunc.push_back(false);
+            ext.paramReturnFuncSig.emplace_back();
+            ext.paramReturnIsFunc.push_back(false);
+        }
+        result.functions.push_back(std::move(ext));
+    }
     {
         std::set<std::tuple<std::string, std::string, unsigned>> keys;
         for (const P7Peer& peer : peers)
@@ -17794,6 +17982,10 @@ fn p7_env_current() : ptr {
     return env;
 }
 fn p7_java_of_native(native: ptr) : ptr {
+    // Native 集合<文本> shadow escape: handing the receiver
+    // to Java flushes its elements into the ArrayList first
+    // (no-op unless native is a registered shadow list).
+    p7_textlist_escape(native);
     let ref: ptr = p7_ref_of_native(native);
     let z: ptr = 0;
     if (ref != z) { return ref; }
@@ -18415,6 +18607,525 @@ fn __aster_cn_t_delete_local_ref(obj: ptr) : void {
     let del: fn(ptr, ptr) : void = p4_fn(env, 184);
     del(env, obj);
 }
+// Native 集合<文本> shadow list (bench 2026-12-15: 集合
+// add/get 100k took 70 ms vs Tiecode 7 ms; every element
+// crossed JNI into a holder leaf that invokevirtual'd
+// ArrayList, plus text<->jstring conversion). A 集合 whose
+// ArrayList was auto-created by a declaration
+// (p7_new_proxy_object) is registered here and its elements
+// live in a native array of owned text copies: add/get/set/
+// insert/remove/clear/size/is-empty/contains/index-of are
+// pure native, no JNI, no conversion. The ArrayList itself
+// stays empty until the list escapes to Java: every route
+// that hands the receiver to Java (leaf pack, object-to-text,
+// forwarding return) goes through p7_java_of_native, which
+// flushes the shadow into the ArrayList and unregisters it;
+// later operations fall back to direct ArrayList JNI calls
+// (still one virtual call, no holder leaf). A list that was
+// never registered (created by Java, by the `=` array
+// conversion, or a table collision) always takes the
+// fallback, so Java-side mutation/aliasing stays correct.
+// Text is copied on store: a 文本 value may alias a rotating
+// buffer (数到文本) that the next call overwrites; the last
+// copied text is cached so a repeat add of equal text (the
+// bench loop over one literal) reuses the copy. Bounds and
+// null-receiver failures mirror the leaf path: log plus a
+// pending-exception slot entry (IndexOutOfBoundsException /
+// NullPointerException) for paired try/catch. Not
+// thread-safe, like ArrayList itself.
+let g_p7_textlist_table: ptr = 0;
+let g_p7_textlist_last_copy: ptr = 0;
+let g_p7_textlist_m_add: ptr = 0;
+let g_p7_textlist_m_get: ptr = 0;
+let g_p7_textlist_m_set: ptr = 0;
+let g_p7_textlist_m_add_at: ptr = 0;
+let g_p7_textlist_m_remove_at: ptr = 0;
+let g_p7_textlist_m_remove_obj: ptr = 0;
+let g_p7_textlist_m_clear: ptr = 0;
+let g_p7_textlist_m_size: ptr = 0;
+let g_p7_textlist_m_is_empty: ptr = 0;
+let g_p7_textlist_m_contains: ptr = 0;
+let g_p7_textlist_m_index_of: ptr = 0;
+fn p7_textlist_slot(recv: ptr) : i64 {
+    let h: i64 = i64(recv) / 16;
+    h = h % 256;
+    if (h < 0) { h = h + 256; }
+    return h;
+}
+// Entry layout (40 bytes): recv, elems, n_items, capacity, state
+// (1 = native shadow live). Returns the entry or null.
+fn p7_textlist_entry(recv: ptr) : ptr {
+    let z: ptr = 0;
+    if (recv == z || g_p7_textlist_table == z) { return z; }
+    let e: ptr = g_p7_textlist_table +
+        i32(p7_textlist_slot(recv) * 40);
+    if (load_ptr(e) != recv) { return z; }
+    if (load_i64(e + 32) != 1) { return z; }
+    return e;
+}
+fn p7_textlist_register(recv: ptr) : void {
+    let z: ptr = 0;
+    if (recv == z) { return; }
+    if (g_p7_textlist_table == z) {
+        let table: ptr = td_alloc(256 * 40);
+        if (table == z) { return; }
+        let i: i64 = 0;
+        while (i < 256 * 40) {
+            store_i64(table + i32(i), 0);
+            i = i + 8;
+        }
+        g_p7_textlist_table = table;
+    }
+    let e: ptr = g_p7_textlist_table +
+        i32(p7_textlist_slot(recv) * 40);
+    // Collision with another live list: stay unregistered
+    // (fallback JNI), never evict a live shadow.
+    if (load_ptr(e) != z && load_ptr(e) != recv) { return; }
+    *(e) = recv;
+    store_i64(e + 8, 0);
+    store_i64(e + 16, 0);
+    store_i64(e + 24, 0);
+    store_i64(e + 32, 1);
+}
+fn p7_textlist_copy(text: ptr) : ptr {
+    let z: ptr = 0;
+    if (text == z) { return z; }
+    if (g_p7_textlist_last_copy != z &&
+        p7_str_eq(g_p7_textlist_last_copy, text) != 0) {
+        return g_p7_textlist_last_copy;
+    }
+    let n: i64 = 0;
+    while (load_u8(text + i32(n)) != 0) { n = n + 1; }
+    let copy: ptr = td_alloc(n + 1);
+    if (copy == z) { return text; }
+    let i: i64 = 0;
+    while (i < n) {
+        store_u8(copy + i32(i), load_u8(text + i32(i)));
+        i = i + 1;
+    }
+    store_u8(copy + i32(n), 0);
+    g_p7_textlist_last_copy = copy;
+    return copy;
+}
+fn p7_textlist_grow(e: ptr, need: i64) : i32 {
+    let capacity: i64 = load_i64(e + 24);
+    if (capacity >= need) { return 1; }
+    let new_cap: i64 = capacity;
+    if (new_cap < 16) { new_cap = 16; }
+    while (new_cap < need) { new_cap = new_cap * 2; }
+    let elems: ptr = td_alloc(new_cap * 8);
+    let z: ptr = 0;
+    if (elems == z) { return 0; }
+    let old: ptr = load_ptr(e + 8);
+    let n_items: i64 = load_i64(e + 16);
+    let i: i64 = 0;
+    while (i < n_items) {
+        *(elems + i32(i * 8)) = load_ptr(old + i32(i * 8));
+        i = i + 1;
+    }
+    *(e + 8) = elems;
+    store_i64(e + 24, new_cap);
+    return 1;
+}
+// Pending-exception slot entry mirroring p7_note_exc's
+// ownership (release the old slot ref first), for native
+// bounds/null failures the leaf path would have thrown.
+fn p7_textlist_throw(binary: ptr, msg: ptr) : void {
+    p4_show_log(msg);
+    let z: ptr = 0;
+    let env: ptr = p7_env_current();
+    if (env == z) { return; }
+    let cls: ptr = p4_find_class(env, binary);
+    if (cls == z) { return; }
+    let ctor: ptr = p4_method(env, cls, "<init>", "()V");
+    if (ctor == z) { return; }
+    let obj: ptr = p4_new_object(env, cls, ctor, g_p7_args);
+    if (obj == z) { return; }
+    let old_ref: ptr = __aster_cn_t_exc_object_peek();
+    if (old_ref != z) {
+        let del_global: fn(ptr, ptr) : void = p4_fn(env, 176);
+        del_global(env, old_ref);
+        __aster_cn_t_exc_clear();
+    }
+    let ref: ptr = p7_global_ref(env, obj);
+    if (ref != z) { __aster_cn_t_exc_set(ref); }
+    __aster_cn_t_exc_set_message(msg);
+}
+fn p7_textlist_oob() : void {
+    p7_textlist_throw(
+        "java/lang/IndexOutOfBoundsException",
+"p7 textlist: index out of bounds threw exc=java.lang.IndexOutOfBoundsException");
+}
+fn p7_textlist_null() : void {
+    p7_textlist_throw(
+        "java/lang/NullPointerException",
+"p7 textlist: null receiver threw exc=java.lang.NullPointerException");
+}
+// Direct ArrayList JNI fallback (escaped / unregistered
+// receiver). Method IDs cached; the class is retained by
+// p4_find_class's cache. Returns null on failure (logged,
+// exception noted), mirroring the leaf glue.
+fn p7_textlist_method(env: ptr, slot: ptr, name: ptr,
+                      sig: ptr) : ptr {
+    let z: ptr = 0;
+    let m: ptr = load_ptr(slot);
+    if (m != z) { return m; }
+    let cls: ptr = p4_find_class(env, "java/util/ArrayList");
+    if (cls == z) { return z; }
+    m = p4_method(env, cls, name, sig);
+    if (m == z) {
+        p4_show_log("p7 textlist: ArrayList method not found");
+        return z;
+    }
+    *(slot) = m;
+    return m;
+}
+fn p7_textlist_exc_check(env: ptr) : i32 {
+    if (p7_exc_pending(env) != 0) {
+        p7_note_exc(env);
+        p7_threw_log("p7 textlist fallback");
+        return 1;
+    }
+    return 0;
+}
+// Escape: flush the shadow into the (still empty) ArrayList
+// and unregister. Called from p7_java_of_native, the one
+// route by which the receiver reaches Java.
+fn p7_textlist_escape(recv: ptr) : void {
+    let e: ptr = p7_textlist_entry(recv);
+    let z: ptr = 0;
+    if (e == z) { return; }
+    // Unregister first: flush conversions must not re-enter.
+    store_i64(e + 32, 0);
+    *(e) = z;
+    let elems: ptr = load_ptr(e + 8);
+    let n_items: i64 = load_i64(e + 16);
+    store_i64(e + 16, 0);
+    if (n_items == 0) { return; }
+    let env: ptr = p7_env_current();
+    if (env == z) {
+        p4_show_log("p7 textlist escape: no JNIEnv, elements lost");
+        return;
+    }
+    let m: ptr = p7_textlist_method(
+        env, ptr(&g_p7_textlist_m_add), "add",
+        "(Ljava/lang/Object;)Z");
+    if (m == z) { return; }
+    let call_bool: fn(ptr, ptr, ptr, ptr) : i32 =
+        p4_fn(env, 312);
+    let i: i64 = 0;
+    while (i < n_items) {
+        let text: ptr = load_ptr(elems + i32(i * 8));
+        let j: ptr = __aster_cn_t_text_to_object_local(text);
+        *(g_p7_args) = j;
+        let ok: i32 = call_bool(env, recv, m, g_p7_args);
+        __aster_cn_t_delete_local_ref(j);
+        if (p7_textlist_exc_check(env) != 0) { return; }
+        i = i + 1;
+    }
+}
+fn __aster_cn_t_textlist_add(self: ptr, text: ptr) : void {
+    let z: ptr = 0;
+    if (self == z) { p7_textlist_null(); return; }
+    let e: ptr = p7_textlist_entry(self);
+    if (e != z) {
+        let n_items: i64 = load_i64(e + 16);
+        if (p7_textlist_grow(e, n_items + 1) == 0) {
+            p4_show_log("p7 textlist add: out of memory");
+            return;
+        }
+        let elems: ptr = load_ptr(e + 8);
+        *(elems + i32(n_items * 8)) = p7_textlist_copy(text);
+        store_i64(e + 16, n_items + 1);
+        return;
+    }
+    let env: ptr = p7_env_current();
+    if (env == z) { return; }
+    let m: ptr = p7_textlist_method(
+        env, ptr(&g_p7_textlist_m_add), "add",
+        "(Ljava/lang/Object;)Z");
+    if (m == z) { return; }
+    let j: ptr = __aster_cn_t_text_to_object_local(text);
+    *(g_p7_args) = j;
+    let call_bool: fn(ptr, ptr, ptr, ptr) : i32 =
+        p4_fn(env, 312);
+    let ok: i32 = call_bool(env, self, m, g_p7_args);
+    __aster_cn_t_delete_local_ref(j);
+    let bad: i32 = p7_textlist_exc_check(env);
+}
+fn __aster_cn_t_textlist_get(self: ptr, index: i32) : ptr {
+    let z: ptr = 0;
+    if (self == z) { p7_textlist_null(); return ""; }
+    let e: ptr = p7_textlist_entry(self);
+    if (e != z) {
+        let n_items: i64 = load_i64(e + 16);
+        if (i64(index) < 0 || i64(index) >= n_items) {
+            p7_textlist_oob();
+            return "";
+        }
+        let elems: ptr = load_ptr(e + 8);
+        let text: ptr = load_ptr(elems + index * 8);
+        if (text == z) { return ""; }
+        return text;
+    }
+    let env: ptr = p7_env_current();
+    if (env == z) { return ""; }
+    let m: ptr = p7_textlist_method(
+        env, ptr(&g_p7_textlist_m_get), "get",
+        "(I)Ljava/lang/Object;");
+    if (m == z) { return ""; }
+    store_i64(g_p7_args, i64(index));
+    let call_obj: fn(ptr, ptr, ptr, ptr) : ptr =
+        p4_fn(env, 288);
+    let obj: ptr = call_obj(env, self, m, g_p7_args);
+    if (p7_textlist_exc_check(env) != 0) { return ""; }
+    if (obj == z) { return ""; }
+    return __aster_cn_t_object_to_text(
+        p7_note_known_ref(obj));
+}
+fn __aster_cn_t_textlist_set(self: ptr, index: i32,
+                             text: ptr) : void {
+    let z: ptr = 0;
+    if (self == z) { p7_textlist_null(); return; }
+    let e: ptr = p7_textlist_entry(self);
+    if (e != z) {
+        let n_items: i64 = load_i64(e + 16);
+        if (i64(index) < 0 || i64(index) >= n_items) {
+            p7_textlist_oob();
+            return;
+        }
+        let elems: ptr = load_ptr(e + 8);
+        *(elems + index * 8) = p7_textlist_copy(text);
+        return;
+    }
+    let env: ptr = p7_env_current();
+    if (env == z) { return; }
+    let m: ptr = p7_textlist_method(
+        env, ptr(&g_p7_textlist_m_set), "set",
+        "(ILjava/lang/Object;)Ljava/lang/Object;");
+    if (m == z) { return; }
+    let j: ptr = __aster_cn_t_text_to_object_local(text);
+    store_i64(g_p7_args, i64(index));
+    *(g_p7_args + 8) = j;
+    let call_obj: fn(ptr, ptr, ptr, ptr) : ptr =
+        p4_fn(env, 288);
+    let old: ptr = call_obj(env, self, m, g_p7_args);
+    __aster_cn_t_delete_local_ref(j);
+    __aster_cn_t_delete_local_ref(old);
+    let bad: i32 = p7_textlist_exc_check(env);
+}
+fn __aster_cn_t_textlist_insert(self: ptr, index: i32,
+                                text: ptr) : void {
+    let z: ptr = 0;
+    if (self == z) { p7_textlist_null(); return; }
+    let e: ptr = p7_textlist_entry(self);
+    if (e != z) {
+        let n_items: i64 = load_i64(e + 16);
+        if (i64(index) < 0 || i64(index) > n_items) {
+            p7_textlist_oob();
+            return;
+        }
+        if (p7_textlist_grow(e, n_items + 1) == 0) {
+            p4_show_log("p7 textlist insert: out of memory");
+            return;
+        }
+        let elems: ptr = load_ptr(e + 8);
+        let i: i64 = n_items;
+        while (i > i64(index)) {
+            *(elems + i32(i * 8)) =
+                load_ptr(elems + i32((i - 1) * 8));
+            i = i - 1;
+        }
+        *(elems + index * 8) = p7_textlist_copy(text);
+        store_i64(e + 16, n_items + 1);
+        return;
+    }
+    let env: ptr = p7_env_current();
+    if (env == z) { return; }
+    let m: ptr = p7_textlist_method(
+        env, ptr(&g_p7_textlist_m_add_at), "add",
+        "(ILjava/lang/Object;)V");
+    if (m == z) { return; }
+    let j: ptr = __aster_cn_t_text_to_object_local(text);
+    store_i64(g_p7_args, i64(index));
+    *(g_p7_args + 8) = j;
+    let call_void: fn(ptr, ptr, ptr, ptr) : void =
+        p4_fn(env, 504);
+    call_void(env, self, m, g_p7_args);
+    __aster_cn_t_delete_local_ref(j);
+    let bad: i32 = p7_textlist_exc_check(env);
+}
+fn __aster_cn_t_textlist_remove_at(self: ptr,
+                                   index: i32) : void {
+    let z: ptr = 0;
+    if (self == z) { p7_textlist_null(); return; }
+    let e: ptr = p7_textlist_entry(self);
+    if (e != z) {
+        let n_items: i64 = load_i64(e + 16);
+        if (i64(index) < 0 || i64(index) >= n_items) {
+            p7_textlist_oob();
+            return;
+        }
+        let elems: ptr = load_ptr(e + 8);
+        let i: i64 = i64(index);
+        while (i < n_items - 1) {
+            *(elems + i32(i * 8)) =
+                load_ptr(elems + i32((i + 1) * 8));
+            i = i + 1;
+        }
+        store_i64(e + 16, n_items - 1);
+        return;
+    }
+    let env: ptr = p7_env_current();
+    if (env == z) { return; }
+    let m: ptr = p7_textlist_method(
+        env, ptr(&g_p7_textlist_m_remove_at), "remove",
+        "(I)Ljava/lang/Object;");
+    if (m == z) { return; }
+    store_i64(g_p7_args, i64(index));
+    let call_obj: fn(ptr, ptr, ptr, ptr) : ptr =
+        p4_fn(env, 288);
+    let old: ptr = call_obj(env, self, m, g_p7_args);
+    __aster_cn_t_delete_local_ref(old);
+    let bad: i32 = p7_textlist_exc_check(env);
+}
+fn p7_textlist_index_native(e: ptr, text: ptr) : i64 {
+    let z: ptr = 0;
+    let elems: ptr = load_ptr(e + 8);
+    let n_items: i64 = load_i64(e + 16);
+    let i: i64 = 0;
+    while (i < n_items) {
+        let cur: ptr = load_ptr(elems + i32(i * 8));
+        if (cur == z && text == z) { return i; }
+        if (cur != z && text != z &&
+            p7_str_eq(cur, text) != 0) { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+fn __aster_cn_t_textlist_remove_text(self: ptr,
+                                     text: ptr) : void {
+    let z: ptr = 0;
+    if (self == z) { p7_textlist_null(); return; }
+    let e: ptr = p7_textlist_entry(self);
+    if (e != z) {
+        let at: i64 = p7_textlist_index_native(e, text);
+        if (at >= 0) {
+            __aster_cn_t_textlist_remove_at(self, i32(at));
+        }
+        return;
+    }
+    let env: ptr = p7_env_current();
+    if (env == z) { return; }
+    let m: ptr = p7_textlist_method(
+        env, ptr(&g_p7_textlist_m_remove_obj), "remove",
+        "(Ljava/lang/Object;)Z");
+    if (m == z) { return; }
+    let j: ptr = __aster_cn_t_text_to_object_local(text);
+    *(g_p7_args) = j;
+    let call_bool: fn(ptr, ptr, ptr, ptr) : i32 =
+        p4_fn(env, 312);
+    let ok: i32 = call_bool(env, self, m, g_p7_args);
+    __aster_cn_t_delete_local_ref(j);
+    let bad: i32 = p7_textlist_exc_check(env);
+}
+fn __aster_cn_t_textlist_clear(self: ptr) : void {
+    let z: ptr = 0;
+    if (self == z) { p7_textlist_null(); return; }
+    let e: ptr = p7_textlist_entry(self);
+    if (e != z) {
+        store_i64(e + 16, 0);
+        return;
+    }
+    let env: ptr = p7_env_current();
+    if (env == z) { return; }
+    let m: ptr = p7_textlist_method(
+        env, ptr(&g_p7_textlist_m_clear), "clear", "()V");
+    if (m == z) { return; }
+    let call_void: fn(ptr, ptr, ptr, ptr) : void =
+        p4_fn(env, 504);
+    call_void(env, self, m, g_p7_args);
+    let bad: i32 = p7_textlist_exc_check(env);
+}
+fn __aster_cn_t_textlist_size(self: ptr) : i32 {
+    let z: ptr = 0;
+    if (self == z) { p7_textlist_null(); return 0; }
+    let e: ptr = p7_textlist_entry(self);
+    if (e != z) { return i32(load_i64(e + 16)); }
+    let env: ptr = p7_env_current();
+    if (env == z) { return 0; }
+    let m: ptr = p7_textlist_method(
+        env, ptr(&g_p7_textlist_m_size), "size", "()I");
+    if (m == z) { return 0; }
+    let call_int: fn(ptr, ptr, ptr, ptr) : i32 =
+        p4_fn(env, 408);
+    let n: i32 = call_int(env, self, m, g_p7_args);
+    if (p7_textlist_exc_check(env) != 0) { return 0; }
+    return n;
+}
+fn __aster_cn_t_textlist_is_empty(self: ptr) : bool {
+    let z: ptr = 0;
+    if (self == z) { p7_textlist_null(); return true; }
+    let e: ptr = p7_textlist_entry(self);
+    if (e != z) { return load_i64(e + 16) == 0; }
+    let env: ptr = p7_env_current();
+    if (env == z) { return true; }
+    let m: ptr = p7_textlist_method(
+        env, ptr(&g_p7_textlist_m_is_empty), "isEmpty",
+        "()Z");
+    if (m == z) { return true; }
+    let call_bool: fn(ptr, ptr, ptr, ptr) : i32 =
+        p4_fn(env, 312);
+    let r: i32 = call_bool(env, self, m, g_p7_args);
+    if (p7_textlist_exc_check(env) != 0) { return true; }
+    return r != 0;
+}
+fn __aster_cn_t_textlist_contains(self: ptr,
+                                  text: ptr) : bool {
+    let z: ptr = 0;
+    if (self == z) { p7_textlist_null(); return false; }
+    let e: ptr = p7_textlist_entry(self);
+    if (e != z) {
+        return p7_textlist_index_native(e, text) >= 0;
+    }
+    let env: ptr = p7_env_current();
+    if (env == z) { return false; }
+    let m: ptr = p7_textlist_method(
+        env, ptr(&g_p7_textlist_m_contains), "contains",
+        "(Ljava/lang/Object;)Z");
+    if (m == z) { return false; }
+    let j: ptr = __aster_cn_t_text_to_object_local(text);
+    *(g_p7_args) = j;
+    let call_bool: fn(ptr, ptr, ptr, ptr) : i32 =
+        p4_fn(env, 312);
+    let r: i32 = call_bool(env, self, m, g_p7_args);
+    __aster_cn_t_delete_local_ref(j);
+    if (p7_textlist_exc_check(env) != 0) { return false; }
+    return r != 0;
+}
+fn __aster_cn_t_textlist_index_of(self: ptr,
+                                  text: ptr) : i32 {
+    let z: ptr = 0;
+    if (self == z) { p7_textlist_null(); return -1; }
+    let e: ptr = p7_textlist_entry(self);
+    if (e != z) {
+        return i32(p7_textlist_index_native(e, text));
+    }
+    let env: ptr = p7_env_current();
+    if (env == z) { return -1; }
+    let m: ptr = p7_textlist_method(
+        env, ptr(&g_p7_textlist_m_index_of), "indexOf",
+        "(Ljava/lang/Object;)I");
+    if (m == z) { return -1; }
+    let j: ptr = __aster_cn_t_text_to_object_local(text);
+    *(g_p7_args) = j;
+    let call_int: fn(ptr, ptr, ptr, ptr) : i32 =
+        p4_fn(env, 408);
+    let r: i32 = call_int(env, self, m, g_p7_args);
+    __aster_cn_t_delete_local_ref(j);
+    if (p7_textlist_exc_check(env) != 0) { return -1; }
+    return r;
+}
 // Proxy auto-create constructor (变量 表 : 集合<文本>): new the
 // @指代类 target through its public no-arg constructor (checked
 // at compile time against the binding table; the per-class
@@ -18456,7 +19167,15 @@ fn p7_new_proxy_object(binary: ptr) : ptr {
         p4_show_log(g_p7_fail_buf);
         return z;
     }
-    return p7_global_ref(env, obj);
+    let ref: ptr = p7_global_ref(env, obj);
+    // Native 集合<文本> shadow: an auto-created ArrayList is
+    // owned by .t until it escapes to Java, so its text
+    // elements can live natively (see p7_textlist_escape).
+    if (ref != z &&
+        p7_str_eq(binary, "java/util/ArrayList") != 0) {
+        p7_textlist_register(ref);
+    }
+    return ref;
 }
 fn p7_dup_jstring(env: ptr, str_obj: ptr) : ptr {
     let z: ptr = 0;
@@ -19381,6 +20100,9 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                     out += "    let text: ptr = call_handler(" +
                            callArgs + ");\n"
                            "    return p7_jstring(env, text);\n";
+                } else if (pm.astRet == "ptr") {
+                    out += "    return p7_java_of_native("
+                           "call_handler(" + callArgs + "));\n";
                 } else if (pm.astRet != "void") {
                     out += "    return call_handler(" + callArgs +
                            ");\n";
@@ -19406,6 +20128,12 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                     if (pm.astRet != "void") {
                         if (d == "Ljava/lang/String;")
                             out += "    return p7_jstring(env, " +
+                                   field->globalName + ");\n";
+                        else if (!d.empty() &&
+                                 (d[0] == 'L' || d[0] == '['))
+                            // Object field read by Java: flush
+                            // a native 集合<文本> shadow first.
+                            out += "    return p7_java_of_native(" +
                                    field->globalName + ");\n";
                         else
                             out += "    return " + field->globalName +
@@ -19447,8 +20175,11 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                                ") != 0) { return true; }\n"
                                "    return false;\n";
                     else
-                        out += "    return load_ptr(native + " + off +
-                               ");\n";
+                        // Object field read by Java: flush a
+                        // native 集合<文本> shadow first.
+                        out += "    return p7_java_of_native("
+                               "load_ptr(native + " + off +
+                               "));\n";
                 } else {
                     out += "    if (native == z) { return; }\n";
                     const std::string& d = field->descriptor;
@@ -19519,6 +20250,12 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                     out += "    let text: ptr = call_fwd(" + callArgs +
                            ");\n"
                            "    return p7_jstring(env, text);\n";
+                } else if (pm.astRet == "ptr") {
+                    // Object return to Java: resolve a peer
+                    // native half and flush a native
+                    // 集合<文本> shadow before Java sees it.
+                    out += "    return p7_java_of_native("
+                           "call_fwd(" + callArgs + "));\n";
                 } else if (pm.astRet != "void") {
                     out += "    return call_fwd(" + callArgs + ");\n";
                 } else {

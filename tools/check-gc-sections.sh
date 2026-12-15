@@ -2249,4 +2249,126 @@ if [ -n "${ASTER_OLD:-}" ]; then
     fi
 fi
 
+# --- 23. native 集合<文本> shadow list (2026-12-15) ----------
+# Bench item 4 after section 22: 70 ms vs Tiecode 7 ms. Every
+# add/get still crossed JNI into a holder leaf that
+# invokevirtual'd ArrayList, plus text<->jstring conversion.
+# An auto-created 集合<文本> now keeps its elements in a
+# native shadow array (owned text copies): the eleven common
+# operations (add/get/set/insert/remove-at/remove-text/
+# clear/size/is-empty/contains/index-of) are pure native.
+# Escape to Java (leaf pack / object-to-text / forwarding
+# return, all through p7_java_of_native) flushes the shadow
+# into the ArrayList and unregisters; escaped or
+# never-registered receivers fall back to direct ArrayList
+# JNI. The probe exercises every operation, alias escape via
+# 集合<对象>, object-to-text escape, post-escape fallback,
+# 100 distinct texts (rotating-buffer alias guard) and an
+# out-of-bounds get; checksum 3940 is the device gate. This
+# section guards the mechanism in the build log + package
+# bytes and its absence in the old binary.
+cat > "$WORK/textlistprobe.t" <<'PROBE_EOF'
+类 启动窗口 : 窗口
+	方法 数到文本(值 : 长整数) : 文本
+		code return String.valueOf(#值);
+	结束 方法
+	方法 记(行 : 文本)
+		code android.util.Log.i([[TEXTLIST]], #行);
+	结束 方法
+	事件 启动窗口:创建完毕()
+		变量 表 : 集合<文本>
+		表.添加成员([[aa]])
+		表.添加成员([[b]])
+		表.插入成员(1, [[ccc]])
+		表.置成员(0, [[dddd]])
+		变量 和 : 长整数 = 表.长度 * 1000 + 表.取成员(0).长度 * 100 + 表.取成员(1).长度 * 10 + 表.取成员(2).长度
+		如果(表.是否存在([[ccc]]))
+			和 = 和 + 1
+		结束 如果
+		和 = 和 + 表.寻找成员([[b]])
+		表.删除成员(1)
+		表.删除成员2([[dddd]])
+		和 = 和 + 表.长度 * 10 + 表.取成员(0).长度
+		变量 别名 : 集合<对象> = 表
+		和 = 和 + 别名.长度 * 100
+		表.添加成员([[ee]])
+		和 = 和 + 表.长度 + 表.取成员(1).长度
+		变量 对象表 : 对象 = 表
+		变量 文本表 : 文本 = 对象表
+		和 = 和 + 文本表.长度
+		表.清空()
+		如果(表.是否为空())
+			和 = 和 + 1
+		结束 如果
+		变量 表2 : 集合<文本>
+		变量 i : 整数 = 0
+		循环(i < 100)
+			表2.添加成员(数到文本(i * 7))
+			i = i + 1
+		结束 循环
+		i = 0
+		循环(i < 100)
+			和 = 和 + 表2.取成员(i).长度
+			i = i + 1
+		结束 循环
+		如果(表2.是否存在([[693]]))
+			和 = 和 + 1
+		结束 如果
+		和 = 和 + 表2.寻找成员([[693]])
+		和 = 和 + 表2.取成员(1000).长度
+		记([[集合快路径校验=]] + 数到文本(和))
+		弹出提示([[集合快路径校验=]] + 数到文本(和), 真)
+	结束 事件
+结束 类
+PROBE_EOF
+"$ASTER" build-t-apk --carrier activity --placeholder-externals \
+    --runtime-dir "$REPO/src/runtime" \
+    --package com.example.textlistprobe --label textlistprobe \
+    --so-name textlistprobe $STDLIB79 \
+    "$WORK/textlistprobe.t" -o "$WORK/textlistprobe.apk" \
+    > "$WORK/textlistprobe.out" 2>&1 \
+    || { cat "$WORK/textlistprobe.out"; fail "textlistprobe build"; }
+for member in 添加成员 取成员 长度 是否存在 清空; do
+    grep -q "leaf glue for 集合.$member native text-list fast path" \
+        "$WORK/textlistprobe.out" \
+        || { cat "$WORK/textlistprobe.out"; \
+             fail "textlistprobe no native fast path: $member"; }
+done
+"$ASTER" verify-t-apk "$WORK/textlistprobe.apk" >/dev/null 2>&1 \
+    || fail "textlistprobe verify"
+mkdir -p "$WORK/textlistprobe-unzip"
+unzip -o -q "$WORK/textlistprobe.apk" -d "$WORK/textlistprobe-unzip" \
+    || fail "textlistprobe unzip"
+grep -aq "p7 textlist" \
+    "$WORK/textlistprobe-unzip/lib/arm64-v8a/libtextlistprobe.so" \
+    || fail "textlistprobe .so lacks shadow runtime"
+pass "集合<文本>: native shadow fast path, escape flush, verify PASS"
+if [ -n "${ASTER_OLD:-}" ]; then
+    if grep -aq "__aster_cn_t_textlist_add" "$ASTER_OLD"; then
+        fail "old binary unexpectedly has textlist runtime"
+    fi
+    "$ASTER_OLD" build-t-apk --carrier activity \
+        --placeholder-externals --runtime-dir "$REPO/src/runtime" \
+        --package com.example.textlistprobe --label textlistprobe \
+        --so-name textlistprobe $STDLIB79 \
+        "$WORK/textlistprobe.t" \
+        -o "$WORK/textlistprobe-old.apk" \
+        > "$WORK/textlistprobe-old.out" 2>&1 \
+        || { cat "$WORK/textlistprobe-old.out"; \
+             fail "old textlistprobe build"; }
+    if grep -q "native text-list fast path" \
+            "$WORK/textlistprobe-old.out"; then
+        fail "old textlistprobe unexpectedly took fast path"
+    fi
+    mkdir -p "$WORK/textlistprobe-old-unzip"
+    unzip -o -q "$WORK/textlistprobe-old.apk" \
+        -d "$WORK/textlistprobe-old-unzip" \
+        || fail "old textlistprobe unzip"
+    if grep -aq "p7 textlist" \
+        "$WORK/textlistprobe-old-unzip/lib/arm64-v8a/libtextlistprobe.so"; then
+        fail "old textlistprobe .so unexpectedly has shadow runtime"
+    fi
+    pass "old binary: no native shadow list (old-fail shape)"
+fi
+
 echo "ALL PASS: check-gc-sections"
