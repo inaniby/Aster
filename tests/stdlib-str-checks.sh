@@ -11,7 +11,7 @@
 #       a missing digit, a trailing CR, an empty string
 #   [6] trim and line iteration do not run past their buffers
 #   [7] the case and search helpers
-#   [8] no compiler change: the baseline reproduces 393 rows
+#   [8] no compiler change: the baseline reproduces 396 rows
 #   [9] mutation: the u64 magnitude path of fmt_i64 is load-bearing
 set -eu
 cd "$(dirname "$0")/.."
@@ -253,8 +253,8 @@ printf '%s\n' '[8/9] no compiler change: the baseline reproduces'
 . tests/lib/baseline.sh
 base=$(aster_baseline_file)
 rows=$(wc -l < "$base")
-[ "$rows" = 393 ] || fail "the baseline has $rows rows, expected 393"
-ok '393 baseline rows unchanged'
+[ "$rows" = 396 ] || fail "the baseline has $rows rows, expected 396"
+ok '396 baseline rows unchanged'
 
 printf '%s\n' '[9/9] mutation: the positive path takes the magnitude from the value'
 sed 's|        mag = u64(v);|        mag = u64(0 - v);|' \

@@ -12,7 +12,7 @@
 #   [4] the C twin agrees byte for byte (printf "%.*f" is the oracle)
 #   [5] the edge fixture: clamps, zero digits, negatives, inf/nan, whole values
 #   [6] the rounding rule is half-up, and the tie case is pinned
-#   [7] no compiler change: the baseline reproduces 393 rows
+#   [7] no compiler change: the baseline reproduces 396 rows
 #   [8] mutation: dropping the fraction padding must break the output
 set -eu
 cd "$(dirname "$0")/.."
@@ -147,8 +147,8 @@ printf '%s\n' '[7/8] no compiler change: the baseline reproduces'
 . tests/lib/baseline.sh
 base=$(aster_baseline_file)
 rows=$(wc -l < "$base")
-[ "$rows" = 393 ] || fail "the baseline has $rows rows, expected 393"
-ok '393 baseline rows unchanged'
+[ "$rows" = 396 ] || fail "the baseline has $rows rows, expected 396"
+ok '396 baseline rows unchanged'
 
 printf '%s\n' '[8/8] mutation: the fraction must be zero-padded'
 cp stdlib/aster_std.ast "$OUT/mutant.ast"

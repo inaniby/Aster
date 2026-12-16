@@ -514,6 +514,6 @@ fi
 rows=$(wc -l < "$OUT/hashes.filtered.txt")
 # v0.23.66-dev moved exactly the build-so rows, and every .so kept its length;
 # assert the row count so a later round cannot silently drop one.
-[ "$rows" = 393 ] || { echo "FAIL: $rows baseline rows, expected 393" >&2; exit 1; }
+[ "$rows" = 396 ] || { echo "FAIL: $rows baseline rows, expected 396" >&2; exit 1; }
 printf '  %-30s %s\n' "baseline rows reproduced" "$rows"
 printf '%s\n' 'PASS: all v0.23.66-dev ELF metadata checks'

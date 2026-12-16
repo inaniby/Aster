@@ -81,8 +81,8 @@ printf '%s\n' '[7/9] no compiler change: the baseline reproduces'
 . tests/lib/baseline.sh
 base=$(aster_baseline_file)
 rows=$(wc -l < "$base")
-[ "$rows" = 393 ] || fail "the baseline has $rows rows, expected 393"
-printf '  %-40s %s\n' "393 baseline rows unchanged" 'ok'
+[ "$rows" = 396 ] || fail "the baseline has $rows rows, expected 396"
+printf '  %-40s %s\n' "396 baseline rows unchanged" 'ok'
 
 printf '%s\n' '[8/9] the demo is deterministic'
 "$RUNNER" "$W/demo" > "$W/demo2.out" 2>&1 || true

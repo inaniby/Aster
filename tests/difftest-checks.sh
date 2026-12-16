@@ -14,7 +14,7 @@
 #   [4] family 1 — i64 expressions
 #   [5] family 2 — call shapes: nine scalars, a 12-byte and a 24-byte aggregate
 #   [6] the harness has teeth: a mutated compiler must be caught
-#   [7] no compiler change: the baseline reproduces 393 rows
+#   [7] no compiler change: the baseline reproduces 396 rows
 set -eu
 cd "$(dirname "$0")/.."
 . tests/lib/srcs.sh
@@ -112,7 +112,7 @@ printf '%s\n' '[7/7] no compiler change: the baseline reproduces'
 . tests/lib/baseline.sh
 base=$(aster_baseline_file)
 rows=$(wc -l < "$base")
-[ "$rows" = 393 ] || fail "the baseline has $rows rows, expected 393"
-ok '393 baseline rows unchanged'
+[ "$rows" = 396 ] || fail "the baseline has $rows rows, expected 396"
+ok '396 baseline rows unchanged'
 
 echo 'PASS: differential harness (u32, i64, call shapes; the oracle is C)'

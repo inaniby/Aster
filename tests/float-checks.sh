@@ -13,7 +13,7 @@
 #   [4] conversions: f64 <-> i32/i64, truncation toward zero, narrowing
 #   [5] storage and reassignment: a local, a struct field, an array element
 #   [6] what the slice refuses, and the message it refuses with
-#   [7] no compiler change: the baseline reproduces 393 rows
+#   [7] no compiler change: the baseline reproduces 396 rows
 set -eu
 cd "$(dirname "$0")/.."
 # v0.23.77-dev (host adaptation): run AArch64 products through the shared
@@ -137,7 +137,7 @@ printf '%s\n' '[9/9] no compiler change: the baseline reproduces'
 . tests/lib/baseline.sh
 base=$(aster_baseline_file)
 rows=$(wc -l < "$base")
-[ "$rows" = 393 ] || fail "the baseline has $rows rows, expected 393"
-ok '393 baseline rows unchanged'
+[ "$rows" = 396 ] || fail "the baseline has $rows rows, expected 396"
+ok '396 baseline rows unchanged'
 
 echo 'PASS: f64 and f32 (arithmetic, relations, conversions, storage, the FP calling convention, refusals)'

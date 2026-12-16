@@ -14,7 +14,7 @@
 #   [4] a hex / binary / underscored integer is still an integer
 #   [5] three refusals, each naming what is wrong
 #   [6] a global folds an exponent literal into .data
-#   [7] no compiler change: the baseline reproduces 393 rows
+#   [7] no compiler change: the baseline reproduces 396 rows
 #   [8] mutation: dropping the sign must be caught
 set -eu
 cd "$(dirname "$0")/.."
@@ -107,8 +107,8 @@ printf '%s\n' '[7/8] no compiler change: the baseline reproduces'
 . tests/lib/baseline.sh
 base=$(aster_baseline_file)
 rows=$(wc -l < "$base")
-[ "$rows" = 393 ] || fail "the baseline has $rows rows, expected 393"
-ok '393 baseline rows unchanged'
+[ "$rows" = 396 ] || fail "the baseline has $rows rows, expected 396"
+ok '396 baseline rows unchanged'
 
 printf '%s\n' '[8/8] mutation: the exponent sign is load-bearing'
 _rc=0; aster_mutant_sed "s~if(at(q)=='+'||at(q)=='-')++q;~if(false)++q;~" "$OUT/mutant" "$OUT/mut-shadow" 2>/dev/null || _rc=$?
