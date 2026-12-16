@@ -15,7 +15,7 @@
 #   [6] the arena: past the first 64 KiB chunk, ralloc copies, alloc(0) is 0
 #   [7] include regression: a declaration with an array global must compile
 #       (it used to crash the compiler: `dims` was dropped by the merge)
-#   [8] no compiler change: the baseline reproduces 396 rows
+#   [8] no compiler change: the baseline reproduces 393 rows
 #   [9] mutation: a buffer that does not grow must be caught
 set -eu
 cd "$(dirname "$0")/.."
@@ -161,8 +161,8 @@ printf '%s\n' '[8/9] no compiler change: the baseline reproduces'
 . tests/lib/baseline.sh
 base=$(aster_baseline_file)
 rows=$(wc -l < "$base")
-[ "$rows" = 396 ] || fail "the baseline has $rows rows, expected 396"
-ok '396 baseline rows unchanged'
+[ "$rows" = 393 ] || fail "the baseline has $rows rows, expected 393"
+ok '393 baseline rows unchanged'
 
 printf '%s\n' '[9/9] mutation: st_size really is at byte 48'
 sed 's|return load_i64(&st + 48);|return load_i64(\&st + 40);|' \

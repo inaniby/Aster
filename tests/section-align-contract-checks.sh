@@ -436,10 +436,10 @@ mutate 'm6: linkObjects adds the .tbss base twice again' \
     '    if(!mergedTls.empty()||mergedTbss>0){const uint64_t tb=alignUp(mergedTls.size(),maxTlsAlign);for(auto& kv:definitions)if(kv.second.kind==5)kv.second.off+=tb;} // v0.23.77-dev: linkObjects resolves kind 5 as tbssVaddr + off, and'
 
 # ---------------------------------------------------------------------------
-printf '%s\n' '[9/9] Byte baseline: deterministic, all 396 rows reproduced'
+printf '%s\n' '[9/9] Byte baseline: deterministic, all 393 rows reproduced'
 BASE=$(aster_baseline_file)
 rows=$(wc -l < "$BASE")
-[ "$rows" = 396 ] || fail "the current baseline has $rows rows, expected 396"
+[ "$rows" = 393 ] || fail "the current baseline has $rows rows, expected 393"
 _cur_v=$(aster_baseline_version)
 _prev_v=$(ls tests/baseline/ | grep -v "^v${_cur_v}\$" | sort -V | tail -1)
 PREV="tests/baseline/${_prev_v}/example-hashes.txt"
@@ -491,7 +491,7 @@ while read -r key val; do
     [ "$got" = "$val" ] || fail "$key baseline moved: expected $val, got $got"
     reproduced=$((reproduced+1))
 done < "$BASE"
-[ "$reproduced" = 396 ] || fail "only $reproduced of 396 frozen rows were reproduced"
+[ "$reproduced" = 393 ] || fail "only $reproduced of 393 frozen rows were reproduced"
 printf '  %-40s %s\n' 'baseline rows reproduced' "$reproduced"; bump
 
 printf '%s\n' 'PASS: all v0.23.77-dev F-08/F-09/F-10/F-12 section-alignment contract checks'

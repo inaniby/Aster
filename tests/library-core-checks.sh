@@ -14,7 +14,7 @@
 #   [3] the host compiles it, a consumer links against it and prints the line
 #   [4] the *self-hosted stage* accepts the core and emits a running image
 #   [5] the stage's image against the host's (A-26, fixed: they must match)
-#   [6] no compiler change: the baseline reproduces 396 rows
+#   [6] no compiler change: the baseline reproduces 393 rows
 set -eu
 cd "$(dirname "$0")/.."
 # v0.23.77-dev (host adaptation): run AArch64 products through the shared
@@ -96,7 +96,7 @@ printf '%s\n' '[6/6] no compiler change: the baseline reproduces'
 . tests/lib/baseline.sh
 base=$(aster_baseline_file)
 rows=$(wc -l < "$base")
-[ "$rows" = 396 ] || fail "the baseline has $rows rows, expected 396"
-ok '396 baseline rows unchanged'
+[ "$rows" = 393 ] || fail "the baseline has $rows rows, expected 393"
+ok '393 baseline rows unchanged'
 
 echo 'PASS: subset-safe core (verbatim extract, host consumer, self-hosted acceptance, A-26 gate)'

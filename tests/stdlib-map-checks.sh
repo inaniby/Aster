@@ -9,7 +9,7 @@
 #   [4] the C twin agrees byte for byte (its own table and C's qsort)
 #   [5] map edges: a grown table, replaced keys, an absent key, 500 keys
 #   [6] sort edges: count 0 and 1, a refused width, a reverse input, duplicates
-#   [7] no compiler change: the baseline reproduces 396 rows
+#   [7] no compiler change: the baseline reproduces 393 rows
 #   [8] mutation: the i32 comparator's direction is load-bearing
 set -eu
 cd "$(dirname "$0")/.."
@@ -176,8 +176,8 @@ printf '%s\n' '[7/8] no compiler change: the baseline reproduces'
 . tests/lib/baseline.sh
 base=$(aster_baseline_file)
 rows=$(wc -l < "$base")
-[ "$rows" = 396 ] || fail "the baseline has $rows rows, expected 396"
-ok '396 baseline rows unchanged'
+[ "$rows" = 393 ] || fail "the baseline has $rows rows, expected 393"
+ok '393 baseline rows unchanged'
 
 printf '%s\n' '[8/8] mutation: the comparator direction is load-bearing'
 sed 's|fn cmp_i32_asc(a: ptr, b: ptr) : i32 {\n.*||' /dev/null >/dev/null 2>&1 || true

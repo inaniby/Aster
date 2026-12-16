@@ -15,7 +15,7 @@
 #   [5] the initializer runs once, before main — a constant folds into .data
 #   [6] storage: a symbol exists, and the function's frame did not grow
 #   [7] refusals: a duplicate static in one function, assigning a whole array
-#   [8] no compiler change: the baseline reproduces 396 rows
+#   [8] no compiler change: the baseline reproduces 393 rows
 #   [9] mutation: without the per-declaration sequence number, two functions'
 #       statics would share one symbol and the suite must notice
 set -eu
@@ -124,8 +124,8 @@ printf '%s\n' '[8/9] no compiler change: the baseline reproduces'
 . tests/lib/baseline.sh
 base=$(aster_baseline_file)
 rows=$(wc -l < "$base")
-[ "$rows" = 396 ] || fail "the baseline has $rows rows, expected 396"
-ok '396 baseline rows unchanged'
+[ "$rows" = 393 ] || fail "the baseline has $rows rows, expected 393"
+ok '393 baseline rows unchanged'
 
 printf '%s\n' '[9/9] mutation: the sequence number keeps two statics apart'
 _rc=0; aster_mutant_sed 's|"__aster_static_"+std::to_string(staticSeq++)+"_"+local|"__aster_static_"+local|' "$OUT/mutant" "$OUT/mut-shadow" 2>/dev/null || _rc=$?

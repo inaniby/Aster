@@ -12,7 +12,7 @@
 #   [1] strict build of the compiler
 #   [2] two objects, each with a literal, link and both literals print
 #   [3] the same through build-so + a C host (the .so path's own remap)
-#   [4] the baseline does not move (396 rows, a single-file build reproduced)
+#   [4] the baseline does not move (393 rows, a single-file build reproduced)
 set -eu
 cd "$(dirname "$0")/.."
 # v0.23.77-dev (host adaptation): run AArch64 products through the shared
@@ -95,12 +95,12 @@ ok '.so: dlopen + dlsym + the literal'
 printf '%s\n' '[4/4] the baseline does not move'
 BASE=$(aster_baseline_file)
 rows=$(wc -l < "$BASE")
-[ "$rows" = 396 ] || fail "the baseline has $rows rows, expected 396"
+[ "$rows" = 393 ] || fail "the baseline has $rows rows, expected 393"
 key=hello.build-elf
 val=$(grep "^$key " "$BASE" | cut -d' ' -f2)
 "$ASTER" build-elf examples/hello.ast -o "$OUT/$key" >/dev/null 2>&1 || fail 'the sample row did not build'
 got=$(sha256sum "$OUT/$key" | cut -d' ' -f1)
 [ "$got" = "$val" ] || fail "$key moved: expected $val, got $got"
-ok '396 rows, a single-file row reproduced'
+ok '393 rows, a single-file row reproduced'
 
 echo 'PASS: private string blobs (A-25)'

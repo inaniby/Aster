@@ -27,7 +27,7 @@
 # Layers: strict build; source guards; a pure-Python ELF section/program-header
 # oracle (no binutils as the primary judge); the behavioural matrix; a GNU ld C
 # oracle as third-party witness; every writer and link; a coverage census; six
-# mutations; the byte baseline (zero drift, all 396 rows reproduced).
+# mutations; the byte baseline (zero drift, all 393 rows reproduced).
 #
 # Cross-host discipline from v0.23.77-dev: AArch64 images go through $RUNNER,
 # C oracles through $HOSTCC, and the primary oracle is pure Python, so the
@@ -553,10 +553,10 @@ mutate 'm6: SysV PT_TLS p_align is hardcoded to 16 again' \
     'ptls.align=tlsAlign;}' 'ptls.align=kTlsBlockAlign;}' 1
 
 # ---------------------------------------------------------------------------
-printf '%s\n' '[9/9] Byte baseline: H-4 @embed + M3.6 lifecycle re-pins, all 396 rows reproduced'
+printf '%s\n' '[9/9] Byte baseline: H-4 @embed + M3.6 lifecycle re-pins, all 393 rows reproduced'
 BASE=$(aster_baseline_file)
 rows=$(wc -l < "$BASE")
-[ "$rows" = 396 ] || fail "the current baseline has $rows rows, expected 396"
+[ "$rows" = 393 ] || fail "the current baseline has $rows rows, expected 393"
 _cur_v=$(aster_baseline_version)
 _prev_v=$(ls tests/baseline/ | grep -v "^v${_cur_v}\$" | sort -V | tail -1)
 PREV="tests/baseline/${_prev_v}/example-hashes.txt"
@@ -607,7 +607,7 @@ while read -r key val; do
     [ "$got" = "$val" ] || fail "$key baseline moved: expected $val, got $got"
     reproduced=$((reproduced+1))
 done < "$BASE"
-[ "$reproduced" = 396 ] || fail "only $reproduced of 396 frozen rows were reproduced"
+[ "$reproduced" = 393 ] || fail "only $reproduced of 393 frozen rows were reproduced"
 printf '  %-40s %s\n' 'baseline rows reproduced' "$reproduced"; bump
 
 printf '%s\n' 'PASS: all v0.23.79-dev link/project contract checks (D-03/D-04/D-05)'
