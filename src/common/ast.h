@@ -7,6 +7,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "common/common.h"
@@ -38,7 +39,16 @@ enum class TK { End, Ident, Number, String,
     Union,               // v0.23.70-dev: Union names a `union U { ... }` declaration
     Do };                // v0.23.77-dev: `do { ... } while (cond);` — the loop body first
 
-struct Token { TK k; std::string s; unsigned line, col; };
+struct Token {
+    TK k; std::string s; unsigned line, col;
+    Token():k(TK::End),line(0),col(0){}
+    Token(TK kk,std::string ss,unsigned l,unsigned c)
+        :k(kk),s(std::move(ss)),line(l),col(c){}
+    Token(TK kk,const char* ss,unsigned l,unsigned c)
+        :k(kk),s(ss),line(l),col(c){}
+    Token(TK kk,const char* ss,size_t n,unsigned l,unsigned c)
+        :k(kk),s(ss,n),line(l),col(c){}
+};
 
 // ---------------------------------------------------------------------------
 // Value types (v0.23.2-dev, P3.2)
