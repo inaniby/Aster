@@ -11,6 +11,8 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 #include <string_view>
@@ -1725,436 +1727,854 @@ struct GcStats {
     // Weak-patch NOP sites as (object index, offset in that
     // object's final .text), for NOP compaction in the writer.
     std::vector<std::pair<size_t,uint64_t>> weakNopSites;
+    int linkUnitHits=0, linkUnitMisses=0;
 };
-static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
-                                         const std::vector<std::string>& entryRoots,
-                                         const std::set<std::string>& weakNames={}){
-    GcStats stats;
-    // Node names are views into the objects' symbol tables
-    // (stable for the whole pass: symbols are never appended
-    // here), and the name indexes are hash maps: the ordered
-    // maps + per-node name copies were the bulk of gc-prune on
-    // the 47k-symbol template program object. Iteration order
-    // of these maps is never observed; every result below is
-    // built by walking nodes/relocs in their original order.
-    struct Node { size_t object=0; size_t symIndex=0; std::string_view name; uint64_t start=0,size=0; int section=0; bool isFunc=false; bool live=false; std::string reason; };
-    std::vector<Node> nodes;
-    {
-        size_t totalSyms=0;
-        for(const auto& obj:objects)totalSyms+=obj.symbols.size();
-        nodes.reserve(totalSyms);
-    }
-    std::vector<std::vector<size_t>> byObject(objects.size());
-    struct ObjNameKey {
-        size_t object;
+// Incremental link units (2026-12-16): a parsed object plus the
+// gc graph built over it (nodes, name index, relocs bucketed by
+// owner), keyed by the object's content hash and held in a
+// process-resident cache. build-t-apk links the same program +
+// runtime objects three times per edit build (two joint
+// fixpoint iterations + the register-filtered final link) and
+// only the small register object changes between them; before
+// this, every link re-parsed the multi-MB program object and
+// rebuilt the 47k-node graph. A unit is pristine and shared:
+// prune reads it and produces compacted copies holding only
+// live symbols/bytes/relocs, so a cached unit is never mutated
+// by a link and the next link (or the next daemon build in the
+// same process) reuses it as-is. The cache key is supplied by
+// the caller (content hash of the object bytes / program-object
+// marker key); a miss parses and builds exactly as the old
+// whole-object path did, so bytes cannot change -- only who
+// pays the parse+graph cost. Bounded: the cache clears when it
+// would grow past a handful of units (units in flight stay
+// alive through the caller's shared_ptrs).
+struct LinkUnit {
+    ParsedObject obj;
+    struct Node {
+        size_t symIndex = 0;
         std::string_view name;
-        bool operator==(const ObjNameKey& o) const {
-            return object==o.object&&name==o.name;
-        }
+        uint64_t start = 0, size = 0;
+        int section = 0;
+        bool isFunc = false;
     };
-    struct ObjNameHash {
-        size_t operator()(const ObjNameKey& k) const {
-            return std::hash<std::string_view>{}(k.name)*1315423911u+k.object;
+    std::vector<Node> nodes;
+    std::vector<size_t> sorted;  // node indices by (section, start)
+    std::unordered_map<std::string_view, size_t> byName;
+    std::vector<int64_t> nodeOfSym;  // symbol index -> node or -1
+    std::vector<std::vector<size_t>> relocsByNode;
+    std::vector<std::vector<size_t>> dataRelocsByNode;
+    // Text reloc offset -> reloc index (last wins, as the
+    // per-link map this replaces): the weak-site ADRP/ADD pair
+    // check probes it per candidate site.
+    std::unordered_map<uint64_t, size_t> relocByOffset;
+    std::vector<size_t> dataRelocOwner;  // per dataReloc, node or SIZE_MAX
+    bool valid = true;
+    bool debugSkip = false;
+    std::string dataSlotSkip;  // duplicate/unowned .data slot reason
+    size_t functionsTotal = 0, dataTotal = 0, dataRelocsTotal = 0;
+    uint64_t textBytesTotal = 0, dataBytesTotal = 0,
+             bssBytesTotal = 0;
+};
+static std::shared_ptr<LinkUnit> buildLinkUnit(ParsedObject&& parsed) {
+    auto unit = std::make_shared<LinkUnit>();
+    unit->obj = std::move(parsed);
+    ParsedObject& obj = unit->obj;
+    if (!obj.debugLine.empty() || !obj.debugInfo.empty() ||
+        !obj.ehFrameFdes.empty()) {
+        unit->debugSkip = true;
+        return unit;
+    }
+    unit->dataRelocsTotal = obj.dataRelocs.size();
+    unit->nodeOfSym.assign(obj.symbols.size(), -1);
+    for (size_t si = 0; si < obj.symbols.size(); ++si) {
+        const auto& s = obj.symbols[si];
+        if (s.shndx != 0 && (s.info >> 4) == 0 && !s.name.empty() &&
+            ((s.info & 0xfu) == 1 || (s.info & 0xfu) == 2))
+            unit->valid = false;
+        if ((s.info >> 4) != 1 || s.name.empty() || s.shndx == 0)
+            continue;
+        if (s.name == "__aster_tls_block") continue;
+        int section = -1;
+        bool isFunc = false;
+        if (s.shndx == (uint16_t)obj.textIndex) {
+            if ((s.info & 0xfu) != 2) { unit->valid = false; continue; }
+            section = 0; isFunc = true;
+        } else if (obj.dataIndex >= 0 &&
+                   s.shndx == (uint16_t)obj.dataIndex) {
+            if ((s.info & 0xfu) != 1) { unit->valid = false; continue; }
+            section = 1;
+        } else if (obj.bssIndex >= 0 &&
+                   s.shndx == (uint16_t)obj.bssIndex) {
+            if ((s.info & 0xfu) != 1) { unit->valid = false; continue; }
+            section = 2;
+        } else if (obj.rodataIndex >= 0 &&
+                   s.shndx == (uint16_t)obj.rodataIndex) {
+            if ((s.info & 0xfu) != 1) { unit->valid = false; continue; }
+            section = 3;
+        } else if (obj.tlsIndex >= 0 &&
+                   s.shndx == (uint16_t)obj.tlsIndex) {
+            if ((s.info & 0xfu) != 1) { unit->valid = false; continue; }
+            section = 4;
+        } else if (obj.tbssIndex >= 0 &&
+                   s.shndx == (uint16_t)obj.tbssIndex) {
+            if ((s.info & 0xfu) != 1) { unit->valid = false; continue; }
+            section = 5;
+        } else { unit->valid = false; continue; }
+        const uint64_t extent =
+            section == 0 ? obj.text.size()
+            : section == 1 ? obj.data.size()
+            : section == 2 ? obj.bssSize
+            : section == 3 ? obj.rodata.size()
+            : section == 4 ? obj.tdata.size() : obj.tbssSize;
+        if (s.size == 0 || s.value > extent ||
+            s.size > extent - s.value) {
+            unit->valid = false;
+            continue;
         }
-    };
-    std::unordered_map<ObjNameKey,size_t,ObjNameHash> byObjName;
-    std::unordered_map<std::string_view,size_t> globalCount;
-    std::unordered_set<std::string_view> weakView;
-    weakView.reserve(weakNames.size()*2+1);
-    for(const auto& w:weakNames)weakView.insert(w);
-    bool valid=true;
-    for(size_t oi=0;oi<objects.size();++oi){
-        ParsedObject& obj=objects[oi];
-        if(!obj.debugLine.empty()||!obj.debugInfo.empty()||!obj.ehFrameFdes.empty()){stats.skipped=true;stats.skipReason="debug info present, DWARF mapping preserved";return stats;}
-        stats.dataRelocsTotal+=obj.dataRelocs.size();
-        for(size_t si=0;si<obj.symbols.size();++si){
-            const auto& s=obj.symbols[si];
-            if(s.shndx!=0&&(s.info>>4)==0&&!s.name.empty()&&((s.info&0xfu)==1||(s.info&0xfu)==2))valid=false;
-            if((s.info>>4)!=1||s.name.empty()||s.shndx==0)continue;
-            if(s.name=="__aster_tls_block")continue;
-            int section=-1; bool isFunc=false;
-            if(s.shndx==(uint16_t)obj.textIndex){ if((s.info&0xfu)!=2){valid=false;continue;} section=0; isFunc=true; }
-            else if(obj.dataIndex>=0&&s.shndx==(uint16_t)obj.dataIndex){ if((s.info&0xfu)!=1){valid=false;continue;} section=1; }
-            else if(obj.bssIndex>=0&&s.shndx==(uint16_t)obj.bssIndex){ if((s.info&0xfu)!=1){valid=false;continue;} section=2; }
-            else if(obj.rodataIndex>=0&&s.shndx==(uint16_t)obj.rodataIndex){ if((s.info&0xfu)!=1){valid=false;continue;} section=3; }
-            else if(obj.tlsIndex>=0&&s.shndx==(uint16_t)obj.tlsIndex){ if((s.info&0xfu)!=1){valid=false;continue;} section=4; }
-            else if(obj.tbssIndex>=0&&s.shndx==(uint16_t)obj.tbssIndex){ if((s.info&0xfu)!=1){valid=false;continue;} section=5; }
-            else {valid=false;continue;}
-            const uint64_t extent=section==0?obj.text.size():section==1?obj.data.size():section==2?obj.bssSize:
-                section==3?obj.rodata.size():section==4?obj.tdata.size():obj.tbssSize;
-            if(s.size==0||s.value>extent||s.size>extent-s.value){valid=false;continue;}
-            if(isFunc&&s.value%4){valid=false;continue;}
-            const size_t index=nodes.size();
-            nodes.push_back({oi,si,s.name,s.value,s.size,section,isFunc,false,""});
-            byObject[oi].push_back(index);
-            if(!byObjName.emplace(ObjNameKey{oi,s.name},index).second)valid=false;
-            globalCount[std::string_view(s.name)]++;
-            if(isFunc){stats.functionsTotal++;stats.textBytesTotal+=s.size;}
-            else {stats.dataTotal++;if(section==2||section==5)stats.bssBytesTotal+=s.size;else stats.dataBytesTotal+=s.size;}
+        if (isFunc && s.value % 4) { unit->valid = false; continue; }
+        const size_t index = unit->nodes.size();
+        unit->nodes.push_back(
+            {si, s.name, s.value, s.size, section, isFunc});
+        unit->nodeOfSym[si] = static_cast<int64_t>(index);
+        if (!unit->byName.emplace(std::string_view(s.name), index)
+                 .second)
+            unit->valid = false;
+        if (isFunc) {
+            unit->functionsTotal++;
+            unit->textBytesTotal += s.size;
+        } else {
+            unit->dataTotal++;
+            if (section == 2 || section == 5)
+                unit->bssBytesTotal += s.size;
+            else
+                unit->dataBytesTotal += s.size;
         }
     }
-    for(size_t oi=0;oi<objects.size();++oi){
-        auto& idxs=byObject[oi];
-        std::sort(idxs.begin(),idxs.end(),[&](size_t a,size_t b){
-            if(nodes[a].section!=nodes[b].section)return nodes[a].section<nodes[b].section;
-            return nodes[a].start<nodes[b].start;
-        });
-        for(size_t k=1;k<idxs.size();++k){
-            const auto& p=nodes[idxs[k-1]]; const auto& c=nodes[idxs[k]];
-            if(p.section==c.section&&c.start<p.start+p.size)valid=false;
+    unit->sorted.resize(unit->nodes.size());
+    for (size_t i = 0; i < unit->sorted.size(); ++i)
+        unit->sorted[i] = i;
+    std::sort(unit->sorted.begin(), unit->sorted.end(),
+              [&](size_t a, size_t b) {
+                  if (unit->nodes[a].section !=
+                      unit->nodes[b].section)
+                      return unit->nodes[a].section <
+                             unit->nodes[b].section;
+                  return unit->nodes[a].start <
+                         unit->nodes[b].start;
+              });
+    for (size_t k = 1; k < unit->sorted.size(); ++k) {
+        const auto& p = unit->nodes[unit->sorted[k - 1]];
+        const auto& c = unit->nodes[unit->sorted[k]];
+        if (p.section == c.section && c.start < p.start + p.size)
+            unit->valid = false;
+    }
+    // Owner lookup by binary search over the sorted node list
+    // (section, then start): the linear scans this replaces were
+    // O(relocs x functions) -- 11 s of a 70 s template build.
+    auto ownerOf = [&](int section, uint64_t offset,
+                       uint64_t need) -> size_t {
+        size_t lo = 0, hi = unit->sorted.size();
+        while (lo < hi) {
+            const size_t mid = lo + (hi - lo) / 2;
+            const auto& n = unit->nodes[unit->sorted[mid]];
+            if (n.section < section ||
+                (n.section == section && n.start <= offset))
+                lo = mid + 1;
+            else
+                hi = mid;
         }
-        // Owner lookup by binary search over the sorted node list
-        // (section, then start): the linear scans this replaces were
-        // O(relocs x functions) -- 11 s of a 70 s template build.
-        // Nodes in a section do not overlap in a valid object (the
-        // overlap check above sets valid=false otherwise, and the
-        // pass then skips), so the last node starting at or before
-        // the offset is the only possible owner.
-        auto ownerOf=[&](int section,uint64_t offset,uint64_t need)->size_t{
-            size_t lo=0,hi=idxs.size();
-            while(lo<hi){
-                const size_t mid=lo+(hi-lo)/2;
-                const Node& n=nodes[idxs[mid]];
-                if(n.section<section||(n.section==section&&n.start<=offset))lo=mid+1;
-                else hi=mid;
-            }
-            if(lo==0)return SIZE_MAX;
-            const Node& n=nodes[idxs[lo-1]];
-            if(n.section!=section)return SIZE_MAX;
-            if(offset>n.start+n.size||need>n.start+n.size-offset)return SIZE_MAX;
-            return idxs[lo-1];
-        };
-        for(const auto& r:objects[oi].relocs){
-            const uint64_t need=r.type==kRelTlsOff?8u:4u;
-            if(ownerOf(0,r.offset,need)==SIZE_MAX)valid=false;
-        }
-        // Every .rela.data slot must sit wholly inside exactly one
-        // .data symbol (its owner): the owner decides whether the
-        // edge is followed and where the slot lands after compaction.
-        // A slot in padding between symbols, or two relocs on one
-        // slot, bails the pass out naming the slot and target.
+        if (lo == 0) return SIZE_MAX;
+        const auto& n = unit->nodes[unit->sorted[lo - 1]];
+        if (n.section != section) return SIZE_MAX;
+        if (offset > n.start + n.size ||
+            need > n.start + n.size - offset)
+            return SIZE_MAX;
+        return unit->sorted[lo - 1];
+    };
+    for (const auto& r : obj.relocs) {
+        const uint64_t need = r.type == kRelTlsOff ? 8u : 4u;
+        if (ownerOf(0, r.offset, need) == SIZE_MAX)
+            unit->valid = false;
+    }
+    // Every .rela.data slot must sit wholly inside exactly one
+    // .data symbol (its owner): a slot in padding between
+    // symbols, or two relocs on one slot, bails the pass out
+    // naming the slot and target.
+    {
         std::set<uint64_t> dataSlots;
-        for(const auto& r:objects[oi].dataRelocs){
-            if(!dataSlots.insert(r.offset).second){
-                stats.skipped=true;
-                stats.skipReason="duplicate .data relocation at offset "+std::to_string(r.offset)+" (target '"+r.symbol+"'), nothing pruned";
-                return stats;
+        for (const auto& r : obj.dataRelocs) {
+            if (!dataSlots.insert(r.offset).second) {
+                if (unit->dataSlotSkip.empty())
+                    unit->dataSlotSkip =
+                        "duplicate .data relocation at offset " +
+                        std::to_string(r.offset) + " (target '" +
+                        r.symbol + "'), nothing pruned";
+                break;
             }
-            const bool owned=ownerOf(1,r.offset,8)!=SIZE_MAX;
-            if(!owned){
-                stats.skipped=true;
-                stats.skipReason=".data relocation at offset "+std::to_string(r.offset)+" (target '"+r.symbol+"') lies outside every .data symbol, nothing pruned";
-                return stats;
+            if (ownerOf(1, r.offset, 8) == SIZE_MAX) {
+                if (unit->dataSlotSkip.empty())
+                    unit->dataSlotSkip =
+                        ".data relocation at offset " +
+                        std::to_string(r.offset) + " (target '" +
+                        r.symbol +
+                        "') lies outside every .data symbol, "
+                        "nothing pruned";
+                break;
             }
         }
     }
-    if(!valid){stats.skipped=true;stats.skipReason="unexpected object shape, nothing pruned";return stats;}
-    // Relocs bucketed by owner node, in object order: the worklist
-    // and weak-site scans below then touch exactly the relocs the
-    // old whole-object scans filtered to, in the same order (keep
-    // reasons and patch order are byte-visible in size reports).
-    std::vector<std::vector<const ParsedReloc*>> relocsByNode(nodes.size());
-    std::vector<std::vector<const DataReloc*>> dataRelocsByNode(nodes.size());
-    std::vector<std::vector<size_t>> dataRelocOwner(objects.size());
-    for(size_t oi=0;oi<objects.size();++oi){
-        const auto& idxs=byObject[oi];
-        auto ownerOf=[&](int section,uint64_t offset,uint64_t need)->size_t{
-            size_t lo=0,hi=idxs.size();
-            while(lo<hi){
-                const size_t mid=lo+(hi-lo)/2;
-                const Node& n=nodes[idxs[mid]];
-                if(n.section<section||(n.section==section&&n.start<=offset))lo=mid+1;
-                else hi=mid;
-            }
-            if(lo==0)return SIZE_MAX;
-            const Node& n=nodes[idxs[lo-1]];
-            if(n.section!=section)return SIZE_MAX;
-            if(offset>n.start+n.size||need>n.start+n.size-offset)return SIZE_MAX;
-            return idxs[lo-1];
-        };
-        for(const auto& r:objects[oi].relocs){
-            const uint64_t need=r.type==kRelTlsOff?8u:4u;
-            const size_t owner=ownerOf(0,r.offset,need);
-            if(owner!=SIZE_MAX)relocsByNode[owner].push_back(&r);
-        }
-        dataRelocOwner[oi].reserve(objects[oi].dataRelocs.size());
-        for(const auto& r:objects[oi].dataRelocs){
-            const size_t owner=ownerOf(1,r.offset,8);
-            dataRelocOwner[oi].push_back(owner);
-            if(owner!=SIZE_MAX)dataRelocsByNode[owner].push_back(&r);
+    // Relocs bucketed by owner node, in object order: the
+    // worklist and weak-site scans then touch exactly the
+    // relocs the old whole-object scans filtered to, in the
+    // same order (keep reasons and patch order are byte-visible
+    // in size reports).
+    unit->relocsByNode.assign(unit->nodes.size(), {});
+    unit->dataRelocsByNode.assign(unit->nodes.size(), {});
+    unit->relocByOffset.reserve(obj.relocs.size() * 2 + 1);
+    for (size_t ri = 0; ri < obj.relocs.size(); ++ri) {
+        const auto& r = obj.relocs[ri];
+        unit->relocByOffset[r.offset] = ri;
+        const uint64_t need = r.type == kRelTlsOff ? 8u : 4u;
+        const size_t owner = ownerOf(0, r.offset, need);
+        if (owner != SIZE_MAX)
+            unit->relocsByNode[owner].push_back(ri);
+    }
+    unit->dataRelocOwner.reserve(obj.dataRelocs.size());
+    for (size_t ri = 0; ri < obj.dataRelocs.size(); ++ri) {
+        const size_t owner = ownerOf(1, obj.dataRelocs[ri].offset, 8);
+        unit->dataRelocOwner.push_back(owner);
+        if (owner != SIZE_MAX)
+            unit->dataRelocsByNode[owner].push_back(ri);
+    }
+    return unit;
+}
+static std::map<std::string, std::shared_ptr<LinkUnit>>&
+linkUnitCache() {
+    static std::map<std::string, std::shared_ptr<LinkUnit>> cache;
+    return cache;
+}
+static std::mutex& linkUnitCacheMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+// Resolve one input object to its link unit: cache hit by the
+// caller-supplied content key, else parse + build (and store
+// under the key when one was supplied). hit/miss counters feed
+// the build log so an edit build can show which objects were
+// actually re-parsed.
+static std::shared_ptr<LinkUnit> linkUnitFor(
+        const std::string& input, const std::string& key,
+        int& hits, int& misses) {
+    if (!key.empty()) {
+        std::lock_guard<std::mutex> lock(linkUnitCacheMutex());
+        auto it = linkUnitCache().find(key);
+        if (it != linkUnitCache().end()) {
+            hits++;
+            return it->second;
         }
     }
-    std::unordered_map<std::string_view,size_t> globalOwner;
-    globalOwner.reserve(nodes.size()*2+1);
-    for(size_t i=0;i<nodes.size();++i)if(globalCount[nodes[i].name]==1)globalOwner[nodes[i].name]=i;
-    auto resolve=[&](size_t oi,const std::string& raw)->size_t{
-        std::string_view s=raw;
-        if(s.compare(0,12,"__aster_gat_")==0)s=s.substr(12);
-        if(s=="__aster_init_next")return SIZE_MAX;
-        auto it=byObjName.find(ObjNameKey{oi,s});
-        if(it!=byObjName.end())return it->second;
-        auto go=globalOwner.find(s);
-        if(go!=globalOwner.end())return go->second;
-        if(globalCount.count(s))valid=false;
-        return SIZE_MAX;
+    misses++;
+    auto unit = buildLinkUnit(parseObject(input));
+    if (!key.empty()) {
+        std::lock_guard<std::mutex> lock(linkUnitCacheMutex());
+        if (linkUnitCache().size() >= 12 &&
+            !linkUnitCache().count(key))
+            linkUnitCache().clear();
+        linkUnitCache()[key] = unit;
+    }
+    return unit;
+}
+static GcStats pruneLinkUnits(
+        const std::vector<std::shared_ptr<LinkUnit>>& units,
+        const std::vector<std::string>& entryRoots,
+        const std::set<std::string>& weakNames,
+        std::vector<ParsedObject>& compacted) {
+    LinkTimer pruneTimer;
+    GcStats stats;
+    compacted.clear();
+    auto pristineCopies = [&]() {
+        compacted.clear();
+        for (const auto& unit : units)
+            compacted.push_back(unit->obj);
     };
+    // Totals accumulate in object order; a debug object bails
+    // with only the earlier objects counted, exactly as the
+    // whole-object pass reported it.
+    for (const auto& unit : units) {
+        if (unit->debugSkip) {
+            stats.skipped = true;
+            stats.skipReason =
+                "debug info present, DWARF mapping preserved";
+            pristineCopies();
+            return stats;
+        }
+        stats.functionsTotal += unit->functionsTotal;
+        stats.dataTotal += unit->dataTotal;
+        stats.dataRelocsTotal += unit->dataRelocsTotal;
+        stats.textBytesTotal += unit->textBytesTotal;
+        stats.dataBytesTotal += unit->dataBytesTotal;
+        stats.bssBytesTotal += unit->bssBytesTotal;
+    }
+    for (const auto& unit : units) {
+        if (!unit->dataSlotSkip.empty()) {
+            stats.skipped = true;
+            stats.skipReason = unit->dataSlotSkip;
+            pristineCopies();
+            return stats;
+        }
+    }
+    bool valid = true;
+    for (const auto& unit : units)
+        if (!unit->valid) valid = false;
+    std::vector<size_t> base(units.size());
+    size_t totalNodes = 0;
+    for (size_t i = 0; i < units.size(); ++i) {
+        base[i] = totalNodes;
+        totalNodes += units[i]->nodes.size();
+    }
+    // Global name resolution: a name defined exactly once across
+    // all units resolves to that node; defined more than once
+    // (and not local to the referencing unit) is ambiguous and
+    // bails the pass, as before. Probing the other units'
+    // byName indexes directly replaces a merged 47k-entry map
+    // rebuilt on every link: a link has a handful of units, so
+    // the extra probes cost less than the merge.
+    std::unordered_set<std::string_view> weakView;
+    weakView.reserve(weakNames.size() * 2 + 1);
+    for (const auto& w : weakNames) weakView.insert(w);
+    auto resolve = [&](size_t oi,
+                       const std::string& raw) -> size_t {
+        std::string_view s = raw;
+        if (s.compare(0, 12, "__aster_gat_") == 0) s = s.substr(12);
+        if (s == "__aster_init_next") return SIZE_MAX;
+        auto it = units[oi]->byName.find(s);
+        if (it != units[oi]->byName.end())
+            return base[oi] + it->second;
+        size_t found = SIZE_MAX;
+        for (size_t oj = 0; oj < units.size(); ++oj) {
+            if (oj == oi) continue;
+            auto jt = units[oj]->byName.find(s);
+            if (jt == units[oj]->byName.end()) continue;
+            if (found != SIZE_MAX) {
+                valid = false;
+                return SIZE_MAX;
+            }
+            found = base[oj] + jt->second;
+        }
+        return found;
+    };
+    auto nodeAt = [&](size_t global) -> const LinkUnit::Node& {
+        size_t oi = units.size() - 1;
+        while (oi > 0 && base[oi] > global) --oi;
+        return units[oi]->nodes[global - base[oi]];
+    };
+    std::vector<char> live(totalNodes, 0);
+    std::vector<std::string> reasons(totalNodes);
     std::vector<size_t> work;
-    auto markLive=[&](size_t ni,const std::string& why){
-        if(!nodes[ni].live){nodes[ni].live=true;nodes[ni].reason=why;work.push_back(ni);} };
-    for(size_t i=0;i<nodes.size();++i)if(nodes[i].name=="__aster_init")markLive(i,"root:__aster_init");
-    for(const auto& root:entryRoots)
-        for(size_t oi=0;oi<objects.size();++oi){
-            auto it=byObjName.find(ObjNameKey{oi,root});
-            if(it!=byObjName.end())markLive(it->second,"root:"+root);
+    auto markLive = [&](size_t ni, const std::string& why) {
+        if (!live[ni]) {
+            live[ni] = 1;
+            reasons[ni] = why;
+            work.push_back(ni);
         }
-    while(!work.empty()){
-        const size_t ni=work.back();work.pop_back();
-        const Node& n=nodes[ni];
-        if(n.isFunc){
-            for(const ParsedReloc* rp:relocsByNode[ni]){
-                const ParsedReloc& r=*rp;
-                const size_t target=resolve(n.object,r.symbol);
-                if(target==SIZE_MAX)continue;
-                if(r.addend<0||(uint64_t)r.addend>nodes[target].size)valid=false;
-                // Weak edge: taking a weak symbol's address does
-                // not root it; only a direct call (or a root /
-                // init) does. See gcWeak in linker.h.
-                if(r.type!=283&&weakView.count(nodes[target].name))continue;
-                markLive(target,std::string(n.name)+(r.type==283?" via call":" via address"));
+    };
+    for (size_t oi = 0; oi < units.size(); ++oi) {
+        auto it = units[oi]->byName.find("__aster_init");
+        if (it != units[oi]->byName.end())
+            markLive(base[oi] + it->second, "root:__aster_init");
+    }
+    for (const auto& root : entryRoots)
+        for (size_t oi = 0; oi < units.size(); ++oi) {
+            auto it = units[oi]->byName.find(root);
+            if (it != units[oi]->byName.end())
+                markLive(base[oi] + it->second, "root:" + root);
+        }
+    while (!work.empty()) {
+        const size_t ni = work.back();
+        work.pop_back();
+        size_t oi = units.size() - 1;
+        while (oi > 0 && base[oi] > ni) --oi;
+        const size_t local = ni - base[oi];
+        const auto& unit = units[oi];
+        const auto& n = unit->nodes[local];
+        if (n.isFunc) {
+            for (size_t ri : unit->relocsByNode[local]) {
+                const ParsedReloc& r = unit->obj.relocs[ri];
+                const size_t target = resolve(oi, r.symbol);
+                if (target == SIZE_MAX) continue;
+                if (r.addend < 0 ||
+                    (uint64_t)r.addend > nodeAt(target).size)
+                    valid = false;
+                // Weak edge: taking a weak symbol's address
+                // does not root it; only a direct call (or a
+                // root / init) does. See gcWeak in linker.h.
+                if (r.type != 283 &&
+                    weakView.count(nodeAt(target).name))
+                    continue;
+                markLive(target,
+                         std::string(n.name) +
+                             (r.type == 283 ? " via call"
+                                            : " via address"));
             }
-        }else if(n.section==1){
-            // Data-to-symbol edges: a live table keeps its targets
-            // (vtable thunks, HAL ops functions, descriptor strings).
-            // An unresolved target is an import (extern function or
-            // data): no node to mark, the reloc itself is kept below.
-            for(const DataReloc* rp:dataRelocsByNode[ni]){
-                const DataReloc& r=*rp;
-                const size_t target=resolve(n.object,r.symbol);
-                if(target==SIZE_MAX)continue;
-                if(r.addend<0||(uint64_t)r.addend>nodes[target].size)valid=false;
-                if(weakView.count(nodes[target].name))continue;
-                markLive(target,std::string(n.name)+" via data-table");
+        } else if (n.section == 1) {
+            // Data-to-symbol edges: a live table keeps its
+            // targets (vtable thunks, HAL ops functions,
+            // descriptor strings). An unresolved target is an
+            // import: no node to mark, the reloc itself is
+            // kept below.
+            for (size_t ri : unit->dataRelocsByNode[local]) {
+                const DataReloc& r = unit->obj.dataRelocs[ri];
+                const size_t target = resolve(oi, r.symbol);
+                if (target == SIZE_MAX) continue;
+                if (r.addend < 0 ||
+                    (uint64_t)r.addend > nodeAt(target).size)
+                    valid = false;
+                if (weakView.count(nodeAt(target).name)) continue;
+                markLive(target,
+                         std::string(n.name) + " via data-table");
             }
         }
     }
-    if(!valid){stats.skipped=true;stats.skipReason="unexpected object shape, nothing pruned";return stats;}
-    for(const auto& n:nodes)if(n.live){
-        const std::string key(n.name);
-        stats.keptNames.insert(key);
-        if(!stats.keepReasons.count(key))stats.keepReasons[key]=n.reason;
-        stats.keepSizes[key]+=n.size;
-        stats.keepSections[key]=n.section;
-        if(n.isFunc){stats.functionsKept++;stats.textBytesKept+=n.size;}
-        else {stats.dataKept++;if(n.section==2||n.section==5)stats.bssBytesKept+=n.size;else stats.dataBytesKept+=n.size;}
+    pruneTimer.mark("gc-worklist");
+    if (!valid) {
+        stats.skipped = true;
+        stats.skipReason = "unexpected object shape, nothing pruned";
+        pristineCopies();
+        return stats;
     }
-    // Weak sites: every address-taken reference from live code/data
-    // to a weak symbol that stayed dead is patched to null. All
-    // sites are validated before any byte changes; a shape this
-    // pass does not model skips the whole pass naming the symbol
-    // (objects untouched), never a guessed patch.
-    std::map<size_t,std::set<uint64_t>> weakDropRelocs; // object -> old text offsets
-    struct WeakPatch { size_t object; uint64_t offset; bool hasLdr; uint32_t rd; };
+    for (size_t oi = 0; oi < units.size(); ++oi)
+        for (size_t local = 0; local < units[oi]->nodes.size();
+             ++local) {
+            const size_t ni = base[oi] + local;
+            if (!live[ni]) continue;
+            const auto& n = units[oi]->nodes[local];
+            const std::string key(n.name);
+            stats.keptNames.insert(key);
+            if (!stats.keepReasons.count(key))
+                stats.keepReasons[key] = reasons[ni];
+            stats.keepSizes[key] += n.size;
+            stats.keepSections[key] = n.section;
+            if (n.isFunc) {
+                stats.functionsKept++;
+                stats.textBytesKept += n.size;
+            } else {
+                stats.dataKept++;
+                if (n.section == 2 || n.section == 5)
+                    stats.bssBytesKept += n.size;
+                else
+                    stats.dataBytesKept += n.size;
+            }
+        }
+    // Weak sites: every address-taken reference from live
+    // code/data to a weak symbol that stayed dead is patched to
+    // null. All sites are validated before any byte changes; a
+    // shape this pass does not model skips the whole pass
+    // naming the symbol (objects untouched), never a guessed
+    // patch.
+    std::vector<std::set<uint64_t>> weakDropRelocs(units.size());
+    struct WeakPatch {
+        size_t object;
+        uint64_t offset;
+        bool hasLdr;
+        uint32_t rd;
+    };
     std::vector<WeakPatch> patches;
-    if(!weakNames.empty()){
-        std::vector<std::pair<size_t,uint64_t>> dataZero; // object, .data slot offset
-        for(const auto& n:nodes)if(!n.live&&weakView.count(n.name))
-            stats.weakPrunedNames.insert(std::string(n.name));
-        for(size_t oi=0;oi<objects.size();++oi){
-            const ParsedObject& obj=objects[oi];
-            // Map each text reloc offset to its reloc for pair checks.
-            std::unordered_map<uint64_t,const ParsedReloc*> byOffset;
-            byOffset.reserve(obj.relocs.size()*2+1);
-            for(const auto& r:obj.relocs)byOffset[r.offset]=&r;
-            for(size_t ni=0;ni<nodes.size();++ni){
-                const Node& n=nodes[ni];
-                if(n.object!=oi||!n.live)continue;
-                if(n.isFunc){
-                    for(const ParsedReloc* rp:relocsByNode[ni]){
-                        const ParsedReloc& r=*rp;
-                        if(r.type==283)continue;
-                        if(4>n.start+n.size-r.offset)continue;
-                        const size_t target=resolve(oi,r.symbol);
-                        if(target==SIZE_MAX||nodes[target].live)continue;
-                        if(!weakView.count(nodes[target].name))continue;
-                        if(r.type!=275)continue; // the ADD half is handled with its ADRP
-                        auto addIt=byOffset.find(r.offset+4);
-                        if(addIt==byOffset.end()||addIt->second->type!=277||addIt->second->symbol!=r.symbol){
-                            stats.skipped=true;
-                            stats.skipReason="weak symbol '"+std::string(nodes[target].name)+"' address site is not an ADRP/ADD pair, nothing pruned";
+    struct DataZero { size_t object; size_t owner; uint64_t offset; };
+    std::vector<DataZero> dataZero;
+    if (!weakNames.empty()) {
+        for (size_t oi = 0; oi < units.size(); ++oi)
+            for (size_t local = 0;
+                 local < units[oi]->nodes.size(); ++local) {
+                const auto& n = units[oi]->nodes[local];
+                if (!live[base[oi] + local] &&
+                    weakView.count(n.name))
+                    stats.weakPrunedNames.insert(
+                        std::string(n.name));
+            }
+        for (size_t oi = 0; oi < units.size(); ++oi) {
+            const auto& unit = units[oi];
+            const ParsedObject& obj = unit->obj;
+            for (size_t local = 0; local < unit->nodes.size();
+                 ++local) {
+                const auto& n = unit->nodes[local];
+                if (!live[base[oi] + local]) continue;
+                if (n.isFunc) {
+                    for (size_t ri : unit->relocsByNode[local]) {
+                        const ParsedReloc& r = obj.relocs[ri];
+                        if (r.type == 283) continue;
+                        if (4 > n.start + n.size - r.offset)
+                            continue;
+                        // The resolved node's name is the
+                        // symbol name (minus the GOT prefix),
+                        // so a non-weak name can skip resolve.
+                        std::string_view sym = r.symbol;
+                        if (sym.compare(0, 12, "__aster_gat_") == 0)
+                            sym = sym.substr(12);
+                        if (!weakView.count(sym)) continue;
+                        const size_t target =
+                            resolve(oi, r.symbol);
+                        if (target == SIZE_MAX || live[target])
+                            continue;
+                        if (!weakView.count(nodeAt(target).name))
+                            continue;
+                        if (r.type != 275) continue;
+                        auto addIt =
+                            unit->relocByOffset.find(r.offset + 4);
+                        if (addIt == unit->relocByOffset.end() ||
+                            obj.relocs[addIt->second].type != 277 ||
+                            obj.relocs[addIt->second].symbol !=
+                                r.symbol) {
+                            stats.skipped = true;
+                            stats.skipReason =
+                                "weak symbol '" +
+                                std::string(nodeAt(target).name) +
+                                "' address site is not an "
+                                "ADRP/ADD pair, nothing pruned";
+                            pristineCopies();
                             return stats;
                         }
-                        auto wordAt=[&](uint64_t off)->uint32_t{
-                            if(off+4>obj.text.size())return 0;
-                            uint32_t w=0;for(int k=0;k<4;++k)w|=uint32_t(obj.text[(size_t)off+k])<<(k*8);return w;
+                        auto wordAt = [&](uint64_t off) -> uint32_t {
+                            if (off + 4 > obj.text.size()) return 0;
+                            uint32_t w = 0;
+                            for (int k = 0; k < 4; ++k)
+                                w |= uint32_t(
+                                         obj.text[(size_t)off + k])
+                                     << (k * 8);
+                            return w;
                         };
-                        const uint32_t adrp=wordAt(r.offset),add=wordAt(r.offset+4);
+                        const uint32_t adrp = wordAt(r.offset),
+                                       add = wordAt(r.offset + 4);
                         // Size2: any destination register, not
-                        // only x16 (codegen materializes into the
-                        // temporary that consumes the address).
-                        const uint32_t rd=adrp&31u;
-                        if((adrp&0x9f000000u)!=0x90000000u||rd==31u||
-                           (add&0xff8003ffu)!=(0x91000000u|(rd<<5)|rd)){
-                            stats.skipped=true;
-                            stats.skipReason="weak symbol '"+nodes[target].name+"' address site is not ADRP Rd / ADD Rd,Rd, nothing pruned";
+                        // only x16 (codegen materializes into
+                        // the temporary that consumes the
+                        // address).
+                        const uint32_t rd = adrp & 31u;
+                        if ((adrp & 0x9f000000u) != 0x90000000u ||
+                            rd == 31u ||
+                            (add & 0xff8003ffu) !=
+                                (0x91000000u | (rd << 5) | rd)) {
+                            stats.skipped = true;
+                            stats.skipReason =
+                                "weak symbol '" +
+                                std::string(nodeAt(target).name) +
+                                "' address site is not ADRP Rd / "
+                                "ADD Rd,Rd, nothing pruned";
+                            pristineCopies();
                             return stats;
                         }
-                        patches.push_back({oi,r.offset,
-                            wordAt(r.offset+8)==(0xf9400000u|(rd<<5)|rd),rd});
+                        patches.push_back(
+                            {oi, r.offset,
+                             wordAt(r.offset + 8) ==
+                                 (0xf9400000u | (rd << 5) | rd),
+                             rd});
                         weakDropRelocs[oi].insert(r.offset);
-                        weakDropRelocs[oi].insert(r.offset+4);
+                        weakDropRelocs[oi].insert(r.offset + 4);
                     }
-                }else if(n.section==1){
-                    for(const DataReloc* rp:dataRelocsByNode[ni]){
-                        const DataReloc& r=*rp;
-                        const size_t target=resolve(oi,r.symbol);
-                        if(target==SIZE_MAX||nodes[target].live)continue;
-                        if(!weakView.count(nodes[target].name))continue;
-                        dataZero.push_back({oi,r.offset});
+                } else if (n.section == 1) {
+                    for (size_t ri :
+                         unit->dataRelocsByNode[local]) {
+                        const DataReloc& r = obj.dataRelocs[ri];
+                        std::string_view sym = r.symbol;
+                        if (sym.compare(0, 12, "__aster_gat_") == 0)
+                            sym = sym.substr(12);
+                        if (!weakView.count(sym)) continue;
+                        const size_t target =
+                            resolve(oi, r.symbol);
+                        if (target == SIZE_MAX || live[target])
+                            continue;
+                        if (!weakView.count(nodeAt(target).name))
+                            continue;
+                        dataZero.push_back({oi, local, r.offset});
                     }
                 }
             }
         }
-        if(!valid){stats.skipped=true;stats.skipReason="unexpected object shape, nothing pruned";return stats;}
-        for(const auto& p:patches){
-            auto& text=objects[p.object].text;
-            auto putWord=[&](uint64_t off,uint32_t w){
-                for(int k=0;k<4;++k)text[(size_t)off+k]=uint8_t(w>>(k*8));
-            };
-            putWord(p.offset,0xd2800000u|p.rd); // MOVZ Xd, #0
-            putWord(p.offset+4,0xd503201fu);    // NOP (was ADD lo12)
-            if(p.hasLdr)putWord(p.offset+8,0xd503201fu); // NOP (was LDR Xd,[Xd])
-        }
-        for(const auto& z:dataZero){
-            auto& data=objects[z.first].data;
-            for(int k=0;k<8;++k)data[(size_t)z.second+k]=0;
+        if (!valid) {
+            stats.skipped = true;
+            stats.skipReason =
+                "unexpected object shape, nothing pruned";
+            pristineCopies();
+            return stats;
         }
     }
-    for(size_t oi=0;oi<objects.size();++oi){
-        ParsedObject& obj=objects[oi];
-        const auto& idxs=byObject[oi];
-        // --- .text: keep live functions, remap, drop dead relocations.
+    pruneTimer.mark("gc-weak-scan");
+    // Compaction: build each unit's output object from live
+    // nodes only, in the same order the in-place pass produced
+    // (text segments in start order, data symbols packed in
+    // sorted order, relocs in original object order).
+    compacted.resize(units.size());
+    for (size_t oi = 0; oi < units.size(); ++oi) {
+        const auto& unit = units[oi];
+        const ParsedObject& obj = unit->obj;
+        ParsedObject& out = compacted[oi];
+        out.dataAlign = obj.dataAlign;
+        out.bssAlign = obj.bssAlign;
+        out.rodataAlign = obj.rodataAlign;
+        out.tdataAlign = obj.tdataAlign;
+        out.tbssAlign = obj.tbssAlign;
+        out.hasStart = obj.hasStart;
+        out.entryOffset = obj.entryOffset;
+        out.textIndex = obj.textIndex;
+        out.dataIndex = obj.dataIndex;
+        out.bssIndex = obj.bssIndex;
+        out.rodataIndex = obj.rodataIndex;
+        out.debugLineIndex = obj.debugLineIndex;
+        out.relaDebugLineIndex = obj.relaDebugLineIndex;
+        out.debugAbbrevIndex = obj.debugAbbrevIndex;
+        out.debugInfoIndex = obj.debugInfoIndex;
+        out.relaDebugInfoIndex = obj.relaDebugInfoIndex;
+        out.ehFrameIndex = obj.ehFrameIndex;
+        out.relaEhFrameIndex = obj.relaEhFrameIndex;
+        out.tlsIndex = obj.tlsIndex;
+        out.tbssIndex = obj.tbssIndex;
+        out.relaDataIndex = obj.relaDataIndex;
+        out.bssSize = obj.bssSize;
+        out.tbssSize = obj.tbssSize;
+        auto isLive = [&](size_t local) {
+            return live[base[oi] + local] != 0;
+        };
+        // --- .text: keep live functions, remap, drop dead
+        // relocations.
+        std::vector<uint64_t> newValue(unit->nodes.size(), 0);
         {
             std::vector<size_t> funcs;
-            for(size_t ni:idxs)if(nodes[ni].isFunc)funcs.push_back(ni);
-            if(!funcs.empty()){
-                bool changed=!weakDropRelocs[oi].empty();
-                for(size_t ni:funcs)if(!nodes[ni].live){changed=true;break;}
-                if(changed){
-                    struct Segment { uint64_t oldStart=0,oldEnd=0,newStart=0; };
+            for (size_t ni : unit->sorted)
+                if (unit->nodes[ni].isFunc) funcs.push_back(ni);
+            if (!funcs.empty()) {
+                bool changed = !weakDropRelocs[oi].empty();
+                for (size_t ni : funcs)
+                    if (!isLive(ni)) { changed = true; break; }
+                if (changed) {
+                    struct Segment {
+                        uint64_t oldStart = 0, oldEnd = 0,
+                                 newStart = 0;
+                    };
                     std::vector<Segment> segments;
                     std::vector<uint8_t> text;
-                    for(size_t ni:funcs){
-                        const auto& f=nodes[ni];
-                        if(!f.live)continue;
-                        segments.push_back({f.start,f.start+f.size,text.size()});
-                        text.insert(text.end(),obj.text.begin()+f.start,obj.text.begin()+f.start+f.size);
+                    for (size_t ni : funcs) {
+                        const auto& f = unit->nodes[ni];
+                        if (!isLive(ni)) continue;
+                        segments.push_back(
+                            {f.start, f.start + f.size,
+                             text.size()});
+                        text.insert(text.end(),
+                                    obj.text.begin() + f.start,
+                                    obj.text.begin() + f.start +
+                                        f.size);
+                        newValue[ni] =
+                            segments.back().newStart;
                     }
-                    auto remap=[&](uint64_t old)->uint64_t{
-                        size_t lo=0,hi=segments.size();
-                        while(lo<hi){
-                            const size_t mid=lo+(hi-lo)/2;
-                            if(segments[mid].oldStart<=old)lo=mid+1;
-                            else hi=mid;
+                    auto remap = [&](uint64_t old) -> uint64_t {
+                        size_t lo = 0, hi = segments.size();
+                        while (lo < hi) {
+                            const size_t mid = lo + (hi - lo) / 2;
+                            if (segments[mid].oldStart <= old)
+                                lo = mid + 1;
+                            else
+                                hi = mid;
                         }
-                        if(lo==0)return UINT64_MAX;
-                        const Segment& s=segments[lo-1];
-                        if(old<s.oldEnd)return s.newStart+(old-s.oldStart);
+                        if (lo == 0) return UINT64_MAX;
+                        const Segment& s = segments[lo - 1];
+                        if (old < s.oldEnd)
+                            return s.newStart + (old - s.oldStart);
                         return UINT64_MAX;
                     };
-                    for(size_t ni:funcs){
-                        auto& s=obj.symbols[nodes[ni].symIndex];
-                        if(!nodes[ni].live){s.shndx=0;s.value=0;s.size=0;}
-                        else s.value=remap(s.value);
+                    std::vector<size_t> keptRelocs;
+                    for (size_t ni : funcs) {
+                        if (!isLive(ni)) continue;
+                        for (size_t ri : unit->relocsByNode[ni])
+                            keptRelocs.push_back(ri);
                     }
-                    std::vector<ParsedReloc> relocs;
-                    for(const auto& r:obj.relocs){
-                        if(weakDropRelocs[oi].count(r.offset))continue;
-                        const uint64_t mapped=remap(r.offset);
-                        if(mapped==UINT64_MAX)continue;
-                        ParsedReloc copy=r;copy.offset=mapped;relocs.push_back(std::move(copy));
+                    std::sort(keptRelocs.begin(),
+                              keptRelocs.end());
+                    for (size_t ri : keptRelocs) {
+                        const ParsedReloc& r = obj.relocs[ri];
+                        if (weakDropRelocs[oi].count(r.offset))
+                            continue;
+                        const uint64_t mapped = remap(r.offset);
+                        if (mapped == UINT64_MAX) continue;
+                        ParsedReloc copy = r;
+                        copy.offset = mapped;
+                        out.relocs.push_back(std::move(copy));
                     }
-                    obj.text.swap(text);obj.relocs.swap(relocs);
-                    for(const auto& p:patches){
-                        if(p.object!=oi)continue;
-                        const uint64_t at=remap(p.offset);
-                        if(at==UINT64_MAX)continue;
-                        stats.weakNopSites.push_back({oi,at+4});
-                        if(p.hasLdr)stats.weakNopSites.push_back({oi,at+8});
+                    for (const auto& p : patches) {
+                        if (p.object != oi) continue;
+                        const uint64_t at = remap(p.offset);
+                        if (at == UINT64_MAX) continue;
+                        auto putWord = [&](uint64_t off,
+                                           uint32_t w) {
+                            for (int k = 0; k < 4; ++k)
+                                text[(size_t)off + k] =
+                                    uint8_t(w >> (k * 8));
+                        };
+                        putWord(at, 0xd2800000u | p.rd);
+                        putWord(at + 4, 0xd503201fu);
+                        if (p.hasLdr) putWord(at + 8, 0xd503201fu);
+                        stats.weakNopSites.push_back({oi, at + 4});
+                        if (p.hasLdr)
+                            stats.weakNopSites.push_back(
+                                {oi, at + 8});
                     }
+                    out.text = std::move(text);
+                } else {
+                    out.text = obj.text;
+                    out.relocs = obj.relocs;
+                    for (size_t ni : funcs)
+                        newValue[ni] = unit->nodes[ni].start;
                 }
+            } else {
+                out.text = obj.text;
+                out.relocs = obj.relocs;
             }
         }
-        // --- data sections: pack live symbols in order, keeping each at an
-        // alignment its original offset already proves.
-        auto compactData=[&](int section,std::vector<uint8_t>* bytes,uint64_t* totalSize,uint64_t sectionAlign){
-            std::vector<size_t> live;
-            for(size_t ni:idxs)if(nodes[ni].section==section&&nodes[ni].live)live.push_back(ni);
-            if(live.empty()){
-                bool any=false;
-                for(size_t ni:idxs)if(nodes[ni].section==section){any=true;break;}
-                if(!any)return;
-                for(size_t ni:idxs)if(nodes[ni].section==section){
-                    auto& s=obj.symbols[nodes[ni].symIndex];
-                    s.shndx=0;s.value=0;s.size=0;
-                }
-                if(bytes)bytes->clear();
-                if(totalSize)*totalSize=0;
+        // --- data sections: pack live symbols in order,
+        // keeping each at an alignment its original offset
+        // already proves.
+        auto compactData = [&](int section,
+                               const std::vector<uint8_t>* bytes,
+                               std::vector<uint8_t>* outBytes,
+                               uint64_t* totalSize,
+                               uint64_t sectionAlign) {
+            std::vector<size_t> liveNodes;
+            bool any = false;
+            for (size_t ni : unit->sorted) {
+                if (unit->nodes[ni].section != section) continue;
+                any = true;
+                if (isLive(ni)) liveNodes.push_back(ni);
+            }
+            if (!any) {
+                if (bytes && outBytes) *outBytes = *bytes;
+                return;
+            }
+            if (liveNodes.empty()) {
+                if (outBytes) outBytes->clear();
+                if (totalSize) *totalSize = 0;
                 return;
             }
             std::vector<uint8_t> kept;
-            uint64_t cur=0;
-            for(size_t ni:live){
-                const auto& n=nodes[ni];
-                uint64_t align=sectionAlign;
-                if(n.start>0){const uint64_t low=n.start&(~n.start+1);if(low<align)align=low;}
-                const uint64_t off=alignUp(cur,align);
-                if(bytes){
-                    if(kept.size()<off)kept.resize((size_t)off,0);
-                    kept.insert(kept.end(),bytes->begin()+n.start,bytes->begin()+n.start+n.size);
+            uint64_t cur = 0;
+            for (size_t ni : liveNodes) {
+                const auto& n = unit->nodes[ni];
+                uint64_t align = sectionAlign;
+                if (n.start > 0) {
+                    const uint64_t low = n.start & (~n.start + 1);
+                    if (low < align) align = low;
                 }
-                obj.symbols[n.symIndex].value=off;
-                cur=off+n.size;
+                const uint64_t off = alignUp(cur, align);
+                if (bytes) {
+                    if (kept.size() < off)
+                        kept.resize((size_t)off, 0);
+                    kept.insert(kept.end(),
+                                bytes->begin() + n.start,
+                                bytes->begin() + n.start + n.size);
+                }
+                newValue[ni] = off;
+                cur = off + n.size;
             }
-            for(size_t ni:idxs)if(nodes[ni].section==section&&!nodes[ni].live){
-                auto& s=obj.symbols[nodes[ni].symIndex];
-                s.shndx=0;s.value=0;s.size=0;
-            }
-            if(bytes)bytes->swap(kept);
-            if(totalSize)*totalSize=cur;
+            if (outBytes) *outBytes = std::move(kept);
+            if (totalSize) *totalSize = cur;
         };
-        compactData(1,obj.dataIndex>=0?&obj.data:nullptr,nullptr,obj.dataAlign);
-        // Remap .rela.data slots by their owner symbol's move; a dead
-        // owner's relocs die with it. Validation above proved every
-        // slot has exactly one owner, so no slot is silently lost.
-        if(!obj.dataRelocs.empty()){
-            std::vector<DataReloc> kept;
-            for(size_t ri=0;ri<obj.dataRelocs.size();++ri){
-                const DataReloc& r=obj.dataRelocs[ri];
-                const size_t ni=dataRelocOwner[oi][ri];
-                if(ni==SIZE_MAX)continue;
-                const Node& n=nodes[ni];
-                if(n.live){
-                    const size_t target=resolve(oi,r.symbol);
-                    const bool weakDead=target!=SIZE_MAX&&!nodes[target].live&&weakView.count(nodes[target].name);
-                    if(!weakDead){
-                        DataReloc copy=r;
-                        copy.offset=obj.symbols[n.symIndex].value+(r.offset-n.start);
-                        kept.push_back(std::move(copy));
-                    }
-                }
+        compactData(1, obj.dataIndex >= 0 ? &obj.data : nullptr,
+                    &out.data, nullptr, obj.dataAlign);
+        // Remap .rela.data slots by their owner symbol's move;
+        // a dead owner's relocs die with it.
+        if (!obj.dataRelocs.empty()) {
+            std::vector<size_t> keptIdx;
+            for (size_t local = 0; local < unit->nodes.size();
+                 ++local) {
+                if (!isLive(local)) continue;
+                for (size_t ri : unit->dataRelocsByNode[local])
+                    keptIdx.push_back(ri);
             }
-            stats.dataRelocsKept+=kept.size();
-            obj.dataRelocs.swap(kept);
+            std::sort(keptIdx.begin(), keptIdx.end());
+            for (size_t ri : keptIdx) {
+                const DataReloc& r = obj.dataRelocs[ri];
+                const size_t owner = unit->dataRelocOwner[ri];
+                if (owner == SIZE_MAX) continue;
+                const size_t target = resolve(oi, r.symbol);
+                const bool weakDead =
+                    target != SIZE_MAX && !live[target] &&
+                    weakView.count(nodeAt(target).name);
+                if (weakDead) continue;
+                DataReloc copy = r;
+                copy.offset = newValue[owner] +
+                              (r.offset -
+                               unit->nodes[owner].start);
+                out.dataRelocs.push_back(std::move(copy));
+            }
+            stats.dataRelocsKept += out.dataRelocs.size();
+            // Weak data slots zeroed at their compacted offset.
+            for (const auto& z : dataZero) {
+                if (z.object != oi) continue;
+                const uint64_t at =
+                    newValue[z.owner] +
+                    (z.offset - unit->nodes[z.owner].start);
+                for (int k = 0; k < 8; ++k)
+                    if (at + k < out.data.size())
+                        out.data[(size_t)at + k] = 0;
+            }
         }
-        compactData(3,obj.rodataIndex>=0?&obj.rodata:nullptr,nullptr,obj.rodataAlign);
-        compactData(4,obj.tlsIndex>=0?&obj.tdata:nullptr,nullptr,obj.tdataAlign);
-        compactData(2,nullptr,obj.bssIndex>=0?&obj.bssSize:nullptr,obj.bssAlign);
-        compactData(5,nullptr,obj.tbssIndex>=0?&obj.tbssSize:nullptr,obj.tbssAlign);
-        for(auto& s:obj.symbols)if(s.name=="__aster_tls_block"){
-            if(obj.tlsIndex>=0&&s.shndx==(uint16_t)obj.tlsIndex)s.size=obj.tdata.size();
-            else if(obj.tbssIndex>=0&&s.shndx==(uint16_t)obj.tbssIndex)s.size=obj.tbssSize;
+        compactData(3, obj.rodataIndex >= 0 ? &obj.rodata : nullptr,
+                    &out.rodata, nullptr, obj.rodataAlign);
+        compactData(4, obj.tlsIndex >= 0 ? &obj.tdata : nullptr,
+                    &out.tdata, nullptr, obj.tdataAlign);
+        compactData(2, nullptr, nullptr,
+                    obj.bssIndex >= 0 ? &out.bssSize : nullptr,
+                    obj.bssAlign);
+        compactData(5, nullptr, nullptr,
+                    obj.tbssIndex >= 0 ? &out.tbssSize : nullptr,
+                    obj.tbssAlign);
+        // Symbols: live node symbols in original order with
+        // remapped values, plus the TLS block marker (merge
+        // validates and drops it). Dead symbols were shndx=0
+        // in the in-place pass and merge skips those, so
+        // omitting them here is byte-identical.
+        for (size_t si = 0; si < obj.symbols.size(); ++si) {
+            const auto& s = obj.symbols[si];
+            if (s.name == "__aster_tls_block") {
+                ParsedSymbol copy = s;
+                if (obj.tlsIndex >= 0 &&
+                    s.shndx == (uint16_t)obj.tlsIndex)
+                    copy.size = out.tdata.size();
+                else if (obj.tbssIndex >= 0 &&
+                         s.shndx == (uint16_t)obj.tbssIndex)
+                    copy.size = out.tbssSize;
+                out.symbols.push_back(std::move(copy));
+                continue;
+            }
+            const int64_t node = unit->nodeOfSym[si];
+            if (node >= 0) {
+                if (!isLive((size_t)node)) continue;
+                ParsedSymbol copy = s;
+                copy.value = newValue[(size_t)node];
+                out.symbols.push_back(std::move(copy));
+                continue;
+            }
+            // Non-node defined symbols the merge/init-order
+            // scans could observe (section symbols and the
+            // like) ride along unchanged, exactly as the
+            // in-place pass left them; undefined symbols are
+            // skipped by every consumer and stay out.
+            if (s.shndx != 0 && !s.name.empty() &&
+                ((s.info & 0xfu) != 2 || (s.info >> 4) == 1))
+                out.symbols.push_back(s);
         }
     }
+    pruneTimer.mark("gc-compact");
+    return stats;
+}
+static GcStats pruneUnreachableFunctions(
+        std::vector<ParsedObject>& objects,
+        const std::vector<std::string>& entryRoots,
+        const std::set<std::string>& weakNames = {}) {
+    std::vector<std::shared_ptr<LinkUnit>> units;
+    units.reserve(objects.size());
+    for (auto& obj : objects)
+        units.push_back(buildLinkUnit(std::move(obj)));
+    std::vector<ParsedObject> compacted;
+    GcStats stats =
+        pruneLinkUnits(units, entryRoots, weakNames, compacted);
+    objects = std::move(compacted);
     return stats;
 }
 
@@ -4256,19 +4676,35 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
                        uint64_t pageSize,bool gcSections,bool stripSymtab,bool verbose,
                        const std::vector<std::string>& gcKeep,GcReport* gcReport,
                        const std::vector<std::string>* exportOnly,
-                       const std::vector<std::string>& gcWeak){
+                       const std::vector<std::string>& gcWeak,
+                       const std::vector<std::string>* objectKeys){
     if(inputs.empty())throw Error("link-so requires at least one input object");
     LinkTimer linkTimer;
-    std::vector<ParsedObject> parsedObjects;
-    parsedObjects.reserve(inputs.size());
-    for(const auto& input:inputs)parsedObjects.push_back(parseObject(input));
+    // Incremental link units: resolve each input to its parsed
+    // object + gc graph, reusing the resident cache by content
+    // key when the caller supplied one. Only changed objects
+    // are re-parsed/re-graphed; prune compacts from the
+    // pristine units, so reuse cannot change output bytes.
+    std::vector<std::shared_ptr<LinkUnit>> units;
+    units.reserve(inputs.size());
+    int unitHits=0,unitMisses=0;
+    for(size_t i=0;i<inputs.size();++i){
+        std::string key;
+        if(objectKeys&&i<objectKeys->size())key=(*objectKeys)[i];
+        units.push_back(linkUnitFor(inputs[i],key,unitHits,unitMisses));
+    }
     linkTimer.mark("parse-objects");
+    std::vector<ParsedObject> parsedObjects;
     GcStats gcStats;
+    gcStats.linkUnitHits=unitHits;
+    gcStats.linkUnitMisses=unitMisses;
     if(gcSections){
         std::vector<std::string> roots={"ANativeActivity_onCreate","main","JNI_OnLoad"};
         roots.insert(roots.end(),gcKeep.begin(),gcKeep.end());
         const std::set<std::string> weakSet(gcWeak.begin(),gcWeak.end());
-        gcStats=pruneUnreachableFunctions(parsedObjects,roots,weakSet);
+        gcStats=pruneLinkUnits(units,roots,weakSet,parsedObjects);
+        gcStats.linkUnitHits=unitHits;
+        gcStats.linkUnitMisses=unitMisses;
         linkTimer.mark("gc-prune");
         if(gcReport){
             gcReport->ran=true;
@@ -4287,6 +4723,8 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
             gcReport->keepSizes=gcStats.keepSizes;
             gcReport->keepSections=gcStats.keepSections;
             gcReport->weakPrunedNames=gcStats.weakPrunedNames;
+            gcReport->linkUnitHits=gcStats.linkUnitHits;
+            gcReport->linkUnitMisses=gcStats.linkUnitMisses;
         }
         if(verbose){
             if(gcStats.skipped)
@@ -4304,6 +4742,14 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
                 for(const auto& n:gcStats.weakPrunedNames)std::cout<<" "<<n;
                 std::cout<<"\n"<<std::flush;
             }
+        }
+    }
+    if(!gcSections){
+        parsedObjects.reserve(units.size());
+        for(const auto& unit:units)parsedObjects.push_back(unit->obj);
+        if(gcReport){
+            gcReport->linkUnitHits=unitHits;
+            gcReport->linkUnitMisses=unitMisses;
         }
     }
     std::vector<uint8_t> mergedText,mergedData,mergedRodata,mergedTls;uint64_t mergedBss=0,mergedTbss=0,maxTlsAlign=kTlsBlockAlign,maxRodataAlign=1;

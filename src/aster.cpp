@@ -26586,11 +26586,33 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             }
             for(const auto& obj:objs)
                 if(obj==tempObj)materialiseProgramObj();
+            // Incremental link units (2026-12-16): hand the
+            // linker each object's content identity so unchanged
+            // objects (program + runtime across the fixpoint
+            // iterations of this build) reuse their parsed
+            // form + gc graph
+            // instead of re-parsing the multi-MB program object
+            // on every one of the three links. Hashes memoise
+            // in linkObjHashes; compileRegisterTu invalidates
+            // the register entry when it rewrites that object.
+            std::vector<std::string> objectKeys;
+            for(const auto& obj:objs){
+                auto memo=linkObjHashes.find(obj);
+                if(memo==linkObjHashes.end()){
+                    std::string hash=TApkCache::hashFile(obj);
+                    if(!hash.empty())
+                        linkObjHashes[obj]=hash;
+                    objectKeys.push_back(hash);
+                }else objectKeys.push_back(memo->second);
+            }
             linkSharedObjects(objs,tempSo,"lib"+soName+".so",
                               needed,4096,!noGcSections,!noStrip,
                               false,gcKeep,&gcReport,
                               exportAll?nullptr:&exportNames,
-                              weakAll);
+                              weakAll,&objectKeys);
+            std::cerr<<"aster build-t-apk: incremental link units "
+                     <<gcReport.linkUnitHits<<" hit / "
+                     <<gcReport.linkUnitMisses<<" miss\n";
             if(!linkKey.empty()){
                 std::string soBytes;
                 if(TApkCache::readWholeFile(tempSo,soBytes)&&
@@ -26708,6 +26730,415 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         bool slotPruneDisabled=false;
         std::string slotPruneNote;
         size_t dispatchedSlots=0;
+        // Joint convergence seed (incremental link, 2026-12-16):
+        // the fixpoint below re-derives the same kept-peer /
+        // kept-glue / slot-weak / static-init sets on every edit
+        // build, paying a full link + DEX prune per iteration
+        // (three links total with the register-filtered final).
+        // The converged sets are a pure function of the
+        // reachability structure -- function/global reference
+        // edges, peer/DEX/register/runtime inputs, and the
+        // name-matching projections of string contents and
+        // code bytes -- not of literal values. So: fingerprint that
+        // structure, store the converged sets under it, and on
+        // a later build with the same fingerprint seed the
+        // fixpoint with them. The seeded iteration still runs
+        // one real link + prune to confirm (grown == seed); if
+        // it grows instead, the seed is rejected and the
+        // fixpoint restarts from scratch, so a fingerprint gap
+        // in the growth direction can only cost time. The
+        // fingerprint therefore has to cover every input the
+        // loop reads that could shrink the sets: reloc edges +
+        // function sizes, global shapes + data-reloc edges +
+        // string/code name-run projections (the .so nameRoots
+        // and named-string scans replicated over the bytes),
+        // peers, DEX fingerprint,
+        // register source, runtime object, gc keep/weak lists,
+        // static roots/reasons, conditional fragments,
+        // static-init owners, reflection names, generated
+        // classes and the slot-dispatch / class-of literal
+        // projections over the previously kept functions
+        // (verified fresh against the seed's kept names before
+        // seeding). A body edit that changes any edge (call
+        // added/removed, slot dispatch changed, class-name
+        // literal changed) misses or fails verification and
+        // runs the full fixpoint exactly as before.
+        std::string jointSeedKey;
+        bool jointSeeded=false;
+        std::set<size_t> jointSeedInitialPeers=keptPeers;
+        struct KeptScan {
+            std::set<std::string> dispatched,escapedOwners;
+            std::set<std::string> literalProjection;
+            bool indirect=false;
+        };
+        auto scanKeptNames=[&](const std::set<std::string>& kept){
+            KeptScan scan;
+            std::function<void(const Expr*,const std::string&)>
+                scanExpr=[&](const Expr* e,
+                             const std::string& name){
+                if(!e)return;
+                if(e->k==Expr::FieldCall){
+                    const Expr* field=e->a.get();
+                    if(field&&field->k==Expr::Field&&
+                       field->name.rfind(
+                           "__aster_cn_slot_",0)==0)
+                        scan.dispatched.insert(
+                            field->name.substr(16));
+                    else scan.indirect=true;
+                }
+                if(e->k==Expr::Field&&
+                   e->name.rfind("__aster_cn_slot_",0)==0)
+                    scan.dispatched.insert(e->name.substr(16));
+                if(e->k==Expr::Var&&
+                   e->name.rfind(
+                       "__aster_cn_class_vtable_value_",0)==0&&
+                   name.rfind("__aster_cn_init_class_",0)!=0)
+                    scan.escapedOwners.insert(
+                        e->name.substr(30));
+                if(e->k==Expr::String){
+                    auto it=stringTextCache.find(e->name);
+                    if(it!=stringTextCache.end()&&
+                       degrade.tClassBinary.count(it->second))
+                        scan.literalProjection.insert(it->second);
+                }
+                scanExpr(e->a.get(),name);
+                scanExpr(e->b.get(),name);
+                for(const auto& arg:e->args)
+                    scanExpr(arg.get(),name);
+            };
+            std::function<void(const Stmt&,const std::string&)>
+                scanStmt=[&](const Stmt& st,
+                             const std::string& name){
+                scanExpr(st.expr.get(),name);
+                scanExpr(st.idx.get(),name);
+                for(const auto& x:st.thenBody)scanStmt(x,name);
+                for(const auto& x:st.elseBody)scanStmt(x,name);
+                for(const auto& x:st.forInit)scanStmt(x,name);
+                for(const auto& x:st.forStep)scanStmt(x,name);
+                for(const auto& x:st.caseExprs)
+                    scanExpr(x.get(),name);
+                for(const auto& body:st.caseBodies)
+                    for(const auto& x:body)scanStmt(x,name);
+            };
+            for(const auto& fn:result.functions){
+                if(fn.external||!kept.count(fn.name))continue;
+                for(const auto& st:fn.body)scanStmt(st,fn.name);
+            }
+            for(const auto& global:result.globals){
+                if(!kept.count(global.name))continue;
+                scanExpr(global.initExpr.get(),global.name);
+                for(const auto& st:global.runtimeInitStatements)
+                    scanStmt(st,global.name);
+            }
+            return scan;
+        };
+        if(jointGc&&tapkCache.enabled&&
+           !dexClassesFingerprint.empty()){
+            CacheWriter kw;
+            kw.startHash();
+            kw.str("joint-seed-v2");
+            kw.str(carrier);kw.str(packageName);kw.str(soName);
+            kw.boolean(useRuntime);kw.boolean(exportAll);
+            kw.boolean(noStrip);kw.boolean(debugLog);
+            kw.boolean(needRunnable);
+            kw.boolean(g_ondemandPack);
+            kw.str(dexClassesFingerprint);
+            // Peers, generated classes and defined DEX names
+            // are deterministic functions of the derive key
+            // inside dexClassesFingerprint; serialising them
+            // again here cost more than the rest of the
+            // fingerprint combined.
+            kw.u32(static_cast<uint32_t>(peers.size()));
+            kw.str(cacheHashHex(registerSource));
+            {
+                std::string runtimeHash;
+                auto memo=linkObjHashes.find(tempRuntimeObj);
+                if(memo!=linkObjHashes.end())
+                    runtimeHash=memo->second;
+                else if(useRuntime){
+                    runtimeHash=TApkCache::hashFile(
+                        tempRuntimeObj);
+                    // Memoise for linkCached: this fingerprint
+                    // runs before the first link, so without
+                    // this the runtime object was hashed twice
+                    // per edit build.
+                    if(!runtimeHash.empty())
+                        linkObjHashes[tempRuntimeObj]=runtimeHash;
+                }
+                kw.str(runtimeHash);
+            }
+            cacheSer(kw,gcKeepBase);
+            cacheSer(kw,gcWeak);
+            cacheSer(kw,dexStaticRoots);
+            cacheSer(kw,dexRootReasonByBinary);
+            cacheSer(kw,staticInitByOwner);
+            cacheSer(kw,degrade.tClassBinary);
+            kw.u32(static_cast<uint32_t>(
+                conditionalFragments.size()));
+            for(const auto& cf:conditionalFragments){
+                kw.u64(cf.fragmentIndex);
+                kw.u64(cf.peerIndex);
+                kw.str(cf.binary);kw.str(cf.owner);
+                kw.str(cf.tag);
+            }
+            kw.u32(static_cast<uint32_t>(
+                reflectionNamesCache.size()));
+            for(const auto& n:reflectionNamesCache)kw.str(n);
+            kw.u32(static_cast<uint32_t>(
+                generatedClasses.size()));
+            kw.u32(static_cast<uint32_t>(dexDefinedNames.size()));
+            tapkTimer.mark("joint-seed-fp-head");
+            // Name-matching projection shared by code bytes and
+            // string contents: the fixpoint reads the linked
+            // .so as (a) NUL-terminated printable runs matched
+            // exactly against DEX member names (nameRoots) and
+            // (b) NUL-delimited runs whose suffix is a defined
+            // class name (named-string roots). Replicating both
+            // scans over the bytes that can reach the .so --
+            // every function's code and every string global --
+            // covers the shrink direction a seeded confirm
+            // cannot see: removing the last run that names a
+            // member/class changes the projection and misses
+            // the seed. Over-approximation (dead functions and
+            // globals included, peer member names not excluded)
+            // only costs a miss.
+            std::unordered_set<std::string_view> exactNames;
+            exactNames.reserve(dexMemberNames.size()+
+                               degrade.tClassBinary.size()+1);
+            for(const auto& n:dexMemberNames)
+                exactNames.insert(n);
+            for(const auto& kv:degrade.tClassBinary)
+                exactNames.insert(kv.first);
+            size_t minDefinedLen=SIZE_MAX,maxNameLen=0;
+            for(size_t len:definedNameLengths){
+                if(len<minDefinedLen)minDefinedLen=len;
+                if(len>maxNameLen)maxNameLen=len;
+            }
+            for(const auto& n:exactNames)
+                if(n.size()>maxNameLen)maxNameLen=n.size();
+            auto projectNameRuns=[&](const uint8_t* p,size_t n,
+                    std::vector<std::string>& matched){
+                size_t runStart=0,curStart=0,curLen=0;
+                for(size_t i=0;i<=n;i++){
+                    const uint8_t c=i<n?p[i]:0;
+                    if(c==0){
+                        if(curLen>=2){
+                            std::string_view run(
+                                reinterpret_cast<const char*>(
+                                    p+curStart),curLen);
+                            if(exactNames.count(run))
+                                matched.emplace_back(run);
+                        }
+                        // Defined names are printable, so a
+                        // suffix match lies inside the printable
+                        // tail ending here (curLen before reset);
+                        // gating on it keeps code bytes (short
+                        // printable runs between NULs) from
+                        // probing every defined length per run.
+                        const size_t tailLen=curLen;
+                        curLen=0;
+                        const size_t runLen=i-runStart;
+                        if(tailLen>=minDefinedLen)
+                            for(size_t len:definedNameLengths){
+                                if(len>runLen||len>tailLen)continue;
+                                std::string_view suffix(
+                                    reinterpret_cast<const char*>(
+                                        p+i-len),len);
+                                auto it=namedStringIndex.find(
+                                    suffix);
+                                if(it!=namedStringIndex.end())
+                                    matched.push_back(it->second);
+                            }
+                        runStart=i+1;
+                    }else if((c>=0x20&&c<0x7f)||c>=0x80){
+                        if(curLen==0)curStart=i;
+                        if(++curLen>256)curLen=0;
+                    }else curLen=0;
+                }
+            };
+            auto writeMatched=[&](
+                    std::vector<std::string>& matched){
+                std::sort(matched.begin(),matched.end());
+                matched.erase(std::unique(matched.begin(),
+                                          matched.end()),
+                              matched.end());
+                kw.u32(static_cast<uint32_t>(matched.size()));
+                for(const auto& name:matched)kw.str(name);
+            };
+            // Boundary fragments: a name run can span two
+            // adjacent symbols in the compacted .so, but only
+            // its printable head/tail can take part in a
+            // member/defined-name match (both are printable),
+            // and a fragment longer than every name can
+            // neither complete an exact match nor hide a
+            // suffix the internal projection missed.
+            auto writeBoundary=[&](const uint8_t* p,size_t n){
+                auto printable=[](uint8_t c){
+                    return (c>=0x20&&c<0x7f)||c>=0x80;
+                };
+                size_t head=0;
+                while(head<n&&printable(p[head]))head++;
+                size_t tail=n;
+                while(tail>0&&printable(p[tail-1]))tail--;
+                if(head>maxNameLen)kw.str(">");
+                else kw.str(std::string(
+                    reinterpret_cast<const char*>(p),head));
+                if(n-tail>maxNameLen)kw.str(">");
+                else kw.str(std::string(
+                    reinterpret_cast<const char*>(p+tail),
+                    n-tail));
+            };
+            // Program reference structure: every compiled
+            // function's name, size and reloc edges; external
+            // and thunk names from the AST side. Code bytes
+            // enter only through the name-run projection plus
+            // the printable boundary fragments a run could
+            // span, so a constant or literal edit that names
+            // nothing new keeps the fingerprint while an
+            // immediate forming a member name cannot slip
+            // past it.
+            kw.u32(static_cast<uint32_t>(funcs.size()));
+            for(const auto& fn:funcs){
+                kw.str(fn.name);
+                kw.u64(fn.code.size());
+                kw.u32(fn.frameBytes);
+                kw.u32(static_cast<uint32_t>(fn.relocs.size()));
+                for(const auto& r:fn.relocs){
+                    kw.u64(r.offset);
+                    kw.str(r.symbol);
+                    kw.u32(r.type);
+                }
+                std::vector<std::string> matched;
+                const uint8_t* codeBytes=
+                    reinterpret_cast<const uint8_t*>(
+                        fn.code.data());
+                const size_t codeLen=fn.code.size()*4;
+                if(codeLen)
+                    projectNameRuns(codeBytes,codeLen,matched);
+                writeMatched(matched);
+                writeBoundary(codeBytes,codeLen);
+            }
+            for(const auto& fn:result.functions)
+                if(fn.external||
+                   fn.name.rfind("__aster_cn_class_thunk_",0)==0)
+                    kw.str(fn.name);
+            tapkTimer.mark("joint-seed-fp-funcs");
+            // Globals: shape + data edges; contents (string or
+            // not) and init values only through the
+            // name-matching projection the loop actually reads
+            // (exact member/class names and defined-name
+            // suffixes over the .so bytes), so a literal or
+            // constant edit that names nothing new keeps the
+            // fingerprint. Init values reach the loop only as
+            // .data bytes and init-function code, both
+            // projected.
+            kw.u32(static_cast<uint32_t>(result.globals.size()));
+            for(const auto& g:result.globals){
+                kw.str(g.name);
+                kw.boolean(g.external);
+                kw.boolean(g.isString);
+                kw.boolean(g.tls);
+                kw.boolean(g.isArray);
+                kw.u32(g.count);
+                kw.u64(g.align);
+                kw.u64(g.rawData.size());
+                kw.u32(static_cast<uint32_t>(
+                    g.dataRelocs.size()));
+                for(const auto& r:g.dataRelocs){
+                    kw.u64(r.offset);
+                    kw.str(r.symbol);
+                    kw.i64(r.addend);
+                }
+                // Run-level projection (see projectNameRuns
+                // above): an embedded NUL or non-printable
+                // byte splits the contents into the runs the
+                // .so scans actually see.
+                std::vector<std::string> matched;
+                if(!g.rawData.empty())
+                    projectNameRuns(g.rawData.data(),
+                                    g.rawData.size(),matched);
+                writeMatched(matched);
+                if(!g.isString)
+                    writeBoundary(g.rawData.data(),
+                                  g.rawData.size());
+            }
+            jointSeedKey=tapkCache.keyFor("joint-seed",
+                                          kw.finishHash());
+            tapkTimer.mark("joint-seed-fingerprint");
+            std::string payload;
+            if(tapkCache.load("joint-seed",jointSeedKey,payload)){
+                CacheReader reader(payload);
+                reader.enableIntern();
+                auto readSet=[&reader](){
+                    std::set<std::string> set;
+                    uint32_t c=reader.count();
+                    for(uint32_t i=0;i<c&&reader.ok;i++)
+                        set.insert(reader.str());
+                    return set;
+                };
+                std::set<size_t> seedPeers;
+                uint32_t peerCount=reader.count();
+                for(uint32_t i=0;i<peerCount&&reader.ok;i++)
+                    seedPeers.insert(
+                        static_cast<size_t>(reader.u64()));
+                std::set<std::string> seedGlue=readSet();
+                std::set<std::string> seedSlotWeak=readSet();
+                std::set<std::string> seedStaticInits=readSet();
+                bool seedSlotDisabled=reader.boolean();
+                std::set<std::string> seedKeptNames=readSet();
+                std::set<std::string> seedDispatched=readSet();
+                std::set<std::string> seedEscaped=readSet();
+                bool seedIndirect=reader.boolean();
+                std::set<std::string> seedLiterals=readSet();
+                std::string seedSlotNote=reader.str();
+                uint64_t seedDispatchedSlots=reader.u64();
+                bool seedOk=reader.done();
+                if(seedOk){
+                    for(size_t i:seedPeers)
+                        if(i>=peers.size())seedOk=false;
+                    for(const auto& glue:seedGlue)
+                        if(!glueMethod.count(glue))
+                            seedOk=false;
+                    for(const auto& thunk:seedSlotWeak)
+                        if(thunk.rfind(
+                               "__aster_cn_class_thunk_",0)!=0)
+                            seedOk=false;
+                    std::set<std::string> initValues;
+                    for(const auto& kv:staticInitByOwner)
+                        initValues.insert(kv.second);
+                    for(const auto& init:seedStaticInits)
+                        if(!initValues.count(init))
+                            seedOk=false;
+                }
+                if(seedOk){
+                    KeptScan scan=scanKeptNames(seedKeptNames);
+                    if(scan.dispatched!=seedDispatched||
+                       scan.escapedOwners!=seedEscaped||
+                       scan.indirect!=seedIndirect||
+                       scan.literalProjection!=seedLiterals)
+                        seedOk=false;
+                }
+                if(seedOk){
+                    keptPeers=std::move(seedPeers);
+                    keptGlue=std::move(seedGlue);
+                    slotWeak=std::move(seedSlotWeak);
+                    keptStaticInits=
+                        std::move(seedStaticInits);
+                    slotPruneDisabled=seedSlotDisabled;
+                    slotPruneNote=seedSlotNote;
+                    dispatchedSlots=
+                        static_cast<size_t>(seedDispatchedSlots);
+                    jointSeeded=true;
+                    std::cerr<<"aster build-t-apk: joint seed "
+                                "hit (kept peers "
+                             <<keptPeers.size()<<", glue "
+                             <<keptGlue.size()<<", slot-weak "
+                             <<slotWeak.size()
+                             <<"); confirming with one "
+                                "iteration\n";
+                }
+            }
+        }
         for(size_t iter=0;;++iter){
             if(iter>peers.size()+32)
                 throw Error("build-t-apk: peer reachability "
@@ -27313,10 +27744,54 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             if(grown==keptPeers&&newSlotWeak==slotWeak&&
                newKeptGlue==keptGlue&&
                grownStaticInits==keptStaticInits)break;
+            if(jointSeeded){
+                // Seed did not confirm: the structure
+                // fingerprint missed a growth input. Restart
+                // from the scratch seed rather than converge
+                // above a possibly over-kept set.
+                std::cerr<<"aster build-t-apk: joint seed "
+                            "rejected (fixpoint grew); "
+                            "restarting from scratch\n";
+                jointSeeded=false;
+                keptPeers=jointSeedInitialPeers;
+                keptGlue.clear();
+                slotWeak.clear();
+                keptStaticInits.clear();
+                slotPruneDisabled=false;
+                slotPruneNote.clear();
+                continue;
+            }
             keptPeers=std::move(grown);
             slotWeak=std::move(newSlotWeak);
             keptGlue=std::move(newKeptGlue);
             keptStaticInits=std::move(grownStaticInits);
+        }
+        if(jointGc&&!jointSeedKey.empty()&&!jointSeeded){
+            // Record the converged sets under the structure
+            // fingerprint for the next edit build (see the
+            // seed comment above the fixpoint).
+            KeptScan scan=scanKeptNames(gcReport.keptNames);
+            CacheWriter writer;
+            writer.enableIntern();
+            auto writeSet=[&writer](
+                    const std::set<std::string>& set){
+                writer.u32(static_cast<uint32_t>(set.size()));
+                for(const auto& n:set)writer.str(n);
+            };
+            writer.u32(static_cast<uint32_t>(keptPeers.size()));
+            for(size_t i:keptPeers)writer.u64(i);
+            writeSet(keptGlue);
+            writeSet(slotWeak);
+            writeSet(keptStaticInits);
+            writer.boolean(slotPruneDisabled);
+            writeSet(gcReport.keptNames);
+            writeSet(scan.dispatched);
+            writeSet(scan.escapedOwners);
+            writer.boolean(scan.indirect);
+            writeSet(scan.literalProjection);
+            writer.str(slotPruneNote);
+            writer.u64(dispatchedSlots);
+            tapkCache.store("joint-seed",jointSeedKey,writer.buf);
         }
         // Register-table filter (slim 2026-12-14): the fixpoint
         // above ran with every register entry present (dead glue

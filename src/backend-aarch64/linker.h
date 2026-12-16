@@ -353,6 +353,10 @@ struct GcReport {
     // Instructions NOP compaction removed from .text (relaxed
     // LDRs + weak-patch NOPs); 0 when compaction did not run.
     size_t compactedNops=0;
+    // Incremental link units (2026-12-16): input objects whose
+    // parsed form + gc graph were reused from the resident
+    // cache vs parsed/rebuilt for this link.
+    int linkUnitHits=0, linkUnitMisses=0;
 };
 
 void linkSharedObjects(const std::vector<std::string>& inputs,const std::string& output,
@@ -387,7 +391,14 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
                        // runtime refuses a null fn_ptr outright.
                        // A site of any other shape skips the whole
                        // pass naming the symbol (fail-closed).
-                       const std::vector<std::string>& gcWeak={});
+                       const std::vector<std::string>& gcWeak={},
+                       // Incremental link (2026-12-16): per-input
+                       // content keys for the resident link-unit
+                       // cache (parsed object + gc graph). Null
+                       // or empty entries parse fresh, exactly
+                       // as before; a hit reuses the pristine
+                       // unit and cannot change output bytes.
+                       const std::vector<std::string>* objectKeys=nullptr);
 
 std::string baseNameOf(const std::string& p);
 
