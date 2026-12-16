@@ -111,7 +111,7 @@ rows=$(wc -l < "$base")
 ok '393 baseline rows unchanged'
 
 printf '%s\n' '[8/8] mutation: the exponent sign is load-bearing'
-_rc=0; aster_mutant_sed "s~if(peek()=='+'||peek()=='-')x+=take();~if(false)x+=take();~" "$OUT/mutant" "$OUT/mut-shadow" 2>/dev/null || _rc=$?
+_rc=0; aster_mutant_sed "s~if(at(q)=='+'||at(q)=='-')++q;~if(false)++q;~" "$OUT/mutant" "$OUT/mut-shadow" 2>/dev/null || _rc=$?
 [ "$_rc" != 3 ] || fail 'the sign mutation stopped applying'
 [ "$_rc" = 0 ] || fail 'the mutant compiler did not build'
 set +e

@@ -114,7 +114,7 @@ import re
 import pathlib
 src = '\n'.join(p.read_text(encoding='utf-8') for p in sorted(pathlib.Path('src').rglob('*')) if p.is_file() and p.suffix in ('.cpp', '.h', '.hpp'))  # post-split: the whole tree
 assert 'Do };' in src, 'TK::Do missing from the token enum'
-assert 'else if(x=="do")k=TK::Do;' in src, 'the lexer does not map `do`'
+assert 'else if(kw("do"))k=TK::Do;' in src, 'the lexer does not map `do`'
 gen = open('bootstrap/gen_lexer_names.py').read()
 m = re.search(r'KEYWORDS = \[(.*?)\]', gen, re.S)
 entries = re.findall(r'\("([^"]+)",', m.group(1))
