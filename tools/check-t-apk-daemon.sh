@@ -211,6 +211,82 @@ wait "$DAEMON_PID" || fail "preload daemon exited non-zero"
 DAEMON_PID=""
 pass "daemon preload from disk cache byte-identical"
 
+# Merge regression (EC signing x resident replay): a fresh key
+# directory generates an EC P-256 debug key through the daemon
+# (not RSA), and swapping the key afterwards (keygen --force
+# EC -> RSA -> EC) must invalidate the no-change replay: the
+# key/cert files are replay deps, and the package cache key
+# separates the algorithms via the certificate. A merge
+# resolution that kept only the EC default (dropping the
+# residentRecordDep lines) would replay the old-signed APK;
+# one that kept only the daemon lines would generate RSA.
+# Old-fail: a pre-EC daemon generates CERT.RSA here.
+mkdir -p "$WORK/keys-fresh"
+export ASTER_KEY_DIR="$WORK/keys-fresh"
+"$ASTER" serve-t-apk --socket "$SOCK" > "$WORK/daemon3.out" 2>&1 &
+DAEMON_PID=$!
+i=0
+while [ ! -S "$SOCK" ]; do
+    i=$((i + 1))
+    [ "$i" -lt 100 ] || { cat "$WORK/daemon3.out"; fail "key-swap daemon socket never appeared"; }
+    sleep 0.1
+done
+cert_is() { # cert_is <apk> <CERT.EC|CERT.RSA>
+    python3 -c 'import sys, zipfile
+names = zipfile.ZipFile(sys.argv[1]).namelist()
+want = sys.argv[2]
+other = "CERT.RSA" if want == "CERT.EC" else "CERT.EC"
+assert "META-INF/" + want in names, names
+assert "META-INF/" + other not in names, names' "$1" "$2"
+}
+build_daemon "$WORK/ec-gen.apk" "$WORK/ec-gen.out"
+cert_is "$WORK/ec-gen.apk" CERT.EC \
+    || fail "daemon fresh key dir did not generate an EC key"
+build_daemon "$WORK/ec-gen2.apk" "$WORK/ec-gen2.out"
+grep -q "daemon replay" "$WORK/ec-gen2.out" \
+    || fail "daemon unchanged EC build was not a replay"
+[ "$(sha "$WORK/ec-gen2.apk")" = "$(sha "$WORK/ec-gen.apk")" ] \
+    || fail "daemon EC replay APK differs from EC cold APK"
+pass "daemon fresh key dir generates EC P-256, replay hits"
+"$ASTER" keygen --dir "$WORK/keys-fresh" --bits 2048 --force \
+    > "$WORK/keygen-rsa.out" 2>&1 \
+    || { cat "$WORK/keygen-rsa.out"; fail "keygen RSA swap"; }
+build_daemon "$WORK/rsa-swap.apk" "$WORK/rsa-swap.out"
+if grep -q "daemon replay" "$WORK/rsa-swap.out"; then
+    fail "daemon replayed across EC->RSA key swap"
+fi
+cert_is "$WORK/rsa-swap.apk" CERT.RSA \
+    || fail "daemon EC->RSA swap did not sign with RSA"
+build_oneshot "$WORK/rsa-swap-oneshot.apk" "$WORK/rsa-swap-oneshot.out"
+[ "$(sha "$WORK/rsa-swap.apk")" = "$(sha "$WORK/rsa-swap-oneshot.apk")" ] \
+    || fail "daemon RSA-swap APK differs from one-shot"
+"$ASTER" keygen --dir "$WORK/keys-fresh" --force \
+    > "$WORK/keygen-ec.out" 2>&1 \
+    || { cat "$WORK/keygen-ec.out"; fail "keygen EC swap"; }
+build_daemon "$WORK/ec-swap.apk" "$WORK/ec-swap.out"
+if grep -q "daemon replay" "$WORK/ec-swap.out"; then
+    fail "daemon replayed across RSA->EC key swap"
+fi
+cert_is "$WORK/ec-swap.apk" CERT.EC \
+    || fail "daemon RSA->EC swap did not sign with EC"
+build_oneshot "$WORK/ec-swap-oneshot.apk" "$WORK/ec-swap-oneshot.out"
+[ "$(sha "$WORK/ec-swap.apk")" = "$(sha "$WORK/ec-swap-oneshot.apk")" ] \
+    || fail "daemon EC-swap APK differs from one-shot"
+"$ASTER" verify-t-apk "$WORK/ec-swap.apk" > "$WORK/ec-swap.verify" 2>&1 \
+    || { cat "$WORK/ec-swap.verify"; fail "daemon EC-swap APK verify"; }
+pass "daemon key swap EC->RSA->EC invalidates replay, byte-identical to one-shot"
+python3 - "$SOCK" <<'PYEOF'
+import socket, json, sys
+s = socket.socket(socket.AF_UNIX)
+s.connect(sys.argv[1])
+f = s.makefile('rwb')
+f.write(b'{"id":1,"cmd":"shutdown"}\n'); f.flush()
+assert json.loads(f.readline()).get("shutdown") is True
+PYEOF
+wait "$DAEMON_PID" || fail "key-swap daemon exited non-zero"
+DAEMON_PID=""
+unset ASTER_KEY_DIR
+
 # Old-fail: a pre-daemon binary has no serve-t-apk.
 if [ -n "${ASTER_OLD:-}" ]; then
     if "$ASTER_OLD" --help 2>&1 | grep -q "serve-t-apk"; then
