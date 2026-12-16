@@ -270,12 +270,12 @@ std::string nearestFrom(const std::string& want,const std::vector<std::string>& 
     return best;
 }
 
-std::string nearestDeclared(const std::string& want,const std::unordered_map<std::string,size_t>& names){
+std::string nearestDeclared(const std::string& want,const FlatStrMap<size_t>& names){
     // Error path only: sort the hash table's keys so the
     // suggestion tie-break matches the old sorted-map order.
     std::vector<std::string> cands;
     cands.reserve(names.size());
-    for(const auto& kv:names)cands.push_back(kv.first);
+    for(const auto& sl:names.slots)if(sl.used)cands.emplace_back(sl.key);
     std::sort(cands.begin(),cands.end());
     return nearestFrom(want,cands);
 }

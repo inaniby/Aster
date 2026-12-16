@@ -146,47 +146,47 @@ struct Sema {
         // warning-free under -Werror=missing-field-initializers.
         std::map<uint32_t,PointeeTrack> elemPointee{}; };
     unsigned typeDepth=0;
-    const std::unordered_map<std::string,size_t>& arities;
-    const std::unordered_set<std::string>& globalNames;
-    const std::unordered_set<std::string>& externFunctions;
-    const std::unordered_set<std::string>& arrayGlobals;
+    const FlatStrMap<size_t>& arities;
+    const FlatStrMap<char>& globalNames;
+    const FlatStrMap<char>& externFunctions;
+    const FlatStrMap<char>& arrayGlobals;
     // v0.23.67-dev: the file-scope names declared `const`. find() walks only
     // the local scopes, so a global's read-only bit has to travel the same way
     // every other global fact in this pass does.
-    const std::unordered_set<std::string>& constGlobals;
-    const std::unordered_map<std::string,uint32_t>& arrayLengths;
+    const FlatStrMap<char>& constGlobals;
+    const FlatStrMap<uint32_t>& arrayLengths;
     // v0.23.31-dev: every file-scope array's full dimension list, outermost
     // first. `arrayLengths` answers only the outer length, which is all a
     // one-dimensional array ever needed; a subscript on a subscript needs the
     // inner ones too.
-    const std::unordered_map<std::string,std::vector<uint32_t>>& arrayDims;
+    const FlatStrMap<const std::vector<uint32_t>*>& arrayDims;
     // v0.23.5-dev (P3.3): the declared type of every global, parameter and
     // return value. The bool flags above answer "is it a pointer?" and "is it a
     // bool?", which a struct type answers too — but they cannot say *which*
     // struct, so the checks that need that read it from here.
-    const std::unordered_map<std::string,Ty>& globalTypes;
-    const std::unordered_map<std::string,std::vector<Ty>>& paramTypes;
-    const std::unordered_map<std::string,Ty>& returnTypes;
+    const FlatStrMap<Ty>& globalTypes;
+    const FlatStrMap<const std::vector<Ty>*>& paramTypes;
+    const FlatStrMap<Ty>& returnTypes;
     // v0.23.37-dev: the signature of every fn-pointer global. A local or
     // parameter carries its own (in Binding.funcSig); a global's is looked up
     // here, because find() only walks the local/parameter scopes.
-    const std::unordered_map<std::string,FuncSig>& globalFuncSig;
+    const FlatStrMap<const FuncSig*>& globalFuncSig;
     // v0.23.82-dev [fv]: the signature a fn-pointer global's fn type returns,
     // when it returns a fn-pointer at all — the parallel of globalFuncSig for
     // the return slot (Binding.returnFuncSig for locals/parameters).
-    const std::unordered_map<std::string,FuncSig>& globalReturnFuncSig;
+    const FlatStrMap<const FuncSig*>& globalReturnFuncSig;
     // v0.23.38-dev: the signature a *function* hands back when its return type
     // is `fn(...)` (by name), and the signature each of its parameters asks
     // for (by name and position). Both parallel returnTypes / paramTypes: only
     // entries that spell a function type are present, so a missing entry means
     // "a bare ptr, nothing to check".
-    const std::unordered_map<std::string,FuncSig>& returnFuncSig;
+    const FlatStrMap<const FuncSig*>& returnFuncSig;
     // v0.23.82-dev [c10]: one level further — the signature of the fn value
     // the returned fn itself returns, by function name. Only entries whose
     // return type is a fn type returning a fn type are present; a missing
     // entry means "one order only, nothing deeper to check".
-    const std::unordered_map<std::string,FuncSig>& returnReturnFuncSig;
-    const std::unordered_map<std::string,std::vector<ParamSig>>& paramFuncSig;
+    const FlatStrMap<const FuncSig*>& returnReturnFuncSig;
+    const FlatStrMap<std::vector<ParamSig>>& paramFuncSig;
     std::string fn; bool retPtr=false,retBool=false; Ty retType=Ty::I32;
     bool retIsFunc=false; FuncSig retFuncSig;
     // v0.23.82-dev [fv-init] (A): one order further — the signature of
@@ -218,26 +218,28 @@ struct Sema {
     // nesting levels; the innermost one wins, exactly as a variable does.
     std::vector<std::string> loopNames;
 
-    // Signature tables are hash tables (2026-12-16 cold
-    // codegen): ~13k functions + ~34k globals in red-black
-    // trees made every sema/codegen name lookup a pointer-
-    // chasing walk, and building ~15 trees was a serial slice
-    // of codegen-compile. Nothing iterates these tables except
-    // the unknown-variable suggestion below, which sorts its
-    // arity candidates to keep the old (sorted) tie-break.
-    // Tables with no reader in this pass (bool/pointer/bool-
-    // return sets, per-parameter flag maps) are not passed.
-    Sema(const std::unordered_map<std::string,size_t>& ar,const std::unordered_set<std::string>& gn,const std::unordered_set<std::string>& ef,
-         const std::unordered_set<std::string>& ag,
-         const std::unordered_set<std::string>& cg,
-         const std::unordered_map<std::string,uint32_t>& al,
-         const std::unordered_map<std::string,std::vector<uint32_t>>& ad,
-         const std::unordered_map<std::string,Ty>& gt,const std::unordered_map<std::string,std::vector<Ty>>& pt,
-         const std::unordered_map<std::string,Ty>& rt,const std::unordered_map<std::string,FuncSig>& gfs,
-         const std::unordered_map<std::string,FuncSig>& grfs,
-         const std::unordered_map<std::string,FuncSig>& rfs,
-         const std::unordered_map<std::string,FuncSig>& rrfs,
-         const std::unordered_map<std::string,std::vector<ParamSig>>& pfs)
+    // Signature tables are flat string-view maps (2026-12-16
+    // cold codegen round 3; see FlatStrMap in common.h):
+    // keys view the Function/Global names and several values
+    // point into those records, so building the tables
+    // allocates one slot array per table and copies no names
+    // or signature vectors. Nothing iterates these tables
+    // except the unknown-variable suggestion below, which
+    // sorts its arity candidates to keep the old (sorted)
+    // tie-break. Tables with no reader in this pass
+    // (bool/pointer/bool-return sets, per-parameter flag
+    // maps) are not passed.
+    Sema(const FlatStrMap<size_t>& ar,const FlatStrMap<char>& gn,const FlatStrMap<char>& ef,
+         const FlatStrMap<char>& ag,
+         const FlatStrMap<char>& cg,
+         const FlatStrMap<uint32_t>& al,
+         const FlatStrMap<const std::vector<uint32_t>*>& ad,
+         const FlatStrMap<Ty>& gt,const FlatStrMap<const std::vector<Ty>*>& pt,
+         const FlatStrMap<Ty>& rt,const FlatStrMap<const FuncSig*>& gfs,
+         const FlatStrMap<const FuncSig*>& grfs,
+         const FlatStrMap<const FuncSig*>& rfs,
+         const FlatStrMap<const FuncSig*>& rrfs,
+         const FlatStrMap<std::vector<ParamSig>>& pfs)
       : arities(ar),globalNames(gn),externFunctions(ef),arrayGlobals(ag),constGlobals(cg),
         arrayLengths(al),
         arrayDims(ad),
@@ -271,12 +273,10 @@ struct Sema {
             // staticGlobal, so follow it into globalFuncSig. A non-fn static
             // has no entry there and answers null, as before.
             if(!b->staticGlobal.empty()){
-                auto it=globalFuncSig.find(b->staticGlobal);
-                if(it!=globalFuncSig.end())return &it->second;
+                if(const FuncSig* const* it=globalFuncSig.find(b->staticGlobal))return *it;
             }
         }
-        auto it=globalFuncSig.find(n);
-        if(it!=globalFuncSig.end())return &it->second;
+        if(const FuncSig* const* it=globalFuncSig.find(n))return *it;
         return nullptr;
     }
     // v0.23.82-dev [fv]: the signature a fn-pointer variable's fn type
@@ -290,12 +290,10 @@ struct Sema {
         if(const Binding* b=find(n)){
             if(b->returnIsFunc) return &b->returnFuncSig;
             if(!b->staticGlobal.empty()){
-                auto it=globalReturnFuncSig.find(b->staticGlobal);
-                if(it!=globalReturnFuncSig.end())return &it->second;
+                if(const FuncSig* const* it=globalReturnFuncSig.find(b->staticGlobal))return *it;
             }
         }
-        auto it=globalReturnFuncSig.find(n);
-        if(it!=globalReturnFuncSig.end())return &it->second;
+        if(const FuncSig* const* it=globalReturnFuncSig.find(n))return *it;
         return nullptr;
     }
     // v0.23.38-dev: the signature a *value* carries, wherever it came from.
@@ -318,11 +316,11 @@ struct Sema {
                 // signature. An extern one has no address Aster may hand out
                 // (typeOf refuses it), so it has no signature here either.
                 if(!arities.count(e.name)||externFunctions.count(e.name))return false;
-                auto pt=paramTypes.find(e.name);
-                if(pt==paramTypes.end())return false;
-                auto rt=returnTypes.find(e.name);
-                out.params=pt->second;
-                out.ret=rt==returnTypes.end()?Ty::I32:rt->second;
+                const std::vector<Ty>* const* pt=paramTypes.find(e.name);
+                if(!pt)return false;
+                const Ty* rt=returnTypes.find(e.name);
+                out.params=**pt;
+                out.ret=rt?*rt:Ty::I32;
                 return true;
             }
             case Expr::Field: {
@@ -361,7 +359,7 @@ struct Sema {
                     if(!e.a)return false;
                     if(e.a->k==Expr::Call&&!e.a->name.empty()){
                         auto jt=returnReturnFuncSig.find(e.a->name);
-                        if(jt!=returnReturnFuncSig.end()){out=jt->second;return true;}
+                        if(jt){out=**jt;return true;}
                         return false;
                     }
                     if(e.a->k==Expr::Var){
@@ -406,7 +404,7 @@ struct Sema {
                     return false;
                 }
                 auto it=returnFuncSig.find(e.name);
-                if(it!=returnFuncSig.end()){out=it->second;return true;}
+                if(it){out=**it;return true;}
                 // v0.23.82-dev [fv]: a call through a fn-pointer *variable*
                 // returns what the variable's fn type returns — its return
                 // signature rides on the Binding (locals/parameters) or in
@@ -496,7 +494,7 @@ struct Sema {
                 // which `getCb` does not even have. The Call arm below
                 // is the one that reads the second-order map.
                 auto it=returnFuncSig.find(e.name);
-                if(it!=returnFuncSig.end()){out=it->second;return true;}
+                if(it){out=**it;return true;}
                 return false;
             }
             case Expr::Field: {
@@ -520,7 +518,7 @@ struct Sema {
             case Expr::Call: {
                 if(e.name.empty())return false;
                 auto it=returnReturnFuncSig.find(e.name);
-                if(it!=returnReturnFuncSig.end()){out=it->second;return true;}
+                if(it){out=**it;return true;}
                 return false;
             }
             case Expr::Deref: {
@@ -570,12 +568,44 @@ struct Sema {
     // for? A slot with no signature takes anything (a bare ptr keeps the
     // v0.23.37-dev behaviour), and a value with no known signature is
     // unchecked — which is what keeps an ordinary ptr assignment working.
-    void checkPtrSig(const FuncSig* toSig,const Expr& e,const std::string& what){
+    // A diagnostic context as string-view segments, joined
+    // only on the throw path (2026-12-16 cold codegen round
+    // 3): checkValue/checkPtrSig call sites used to build
+    // "type mismatch assigning variable: "+name eagerly for
+    // every let/assign/return -- an allocation per statement
+    // for a string only an error reads. Segments view
+    // literals and AST names, both live for the call.
+    struct What {
+        std::string_view seg[8];
+        size_t n=0;
+        What(const char* a){seg[n++]=a;}
+        What(const std::string& a){seg[n++]=a;}
+        What(std::string_view a,std::string_view b,
+             std::string_view c=""){
+            seg[n++]=a;seg[n++]=b;seg[n++]=c;
+        }
+        What(std::string_view a,std::string_view b,
+             std::string_view c,std::string_view d,
+             std::string_view e,std::string_view f="",
+             std::string_view g=""){
+            seg[n++]=a;seg[n++]=b;seg[n++]=c;seg[n++]=d;
+            seg[n++]=e;seg[n++]=f;seg[n++]=g;
+        }
+        std::string str() const {
+            size_t total=0;
+            for(size_t i=0;i<n;++i)total+=seg[i].size();
+            std::string out;
+            out.reserve(total);
+            for(size_t i=0;i<n;++i)out.append(seg[i]);
+            return out;
+        }
+    };
+    void checkPtrSig(const FuncSig* toSig,const Expr& e,What what){
         if(!toSig)return;
         FuncSig from;
         if(!funcSigOfExpr(e,from))return;
         if(!sigEqual(*toSig,from))
-            throw Error(loc(e.line,e.col,what+": expected "+sigName(*toSig)+", got "+sigName(from)));
+            throw Error(loc(e.line,e.col,what.str()+": expected "+sigName(*toSig)+", got "+sigName(from)));
     }
     // v0.23.82-dev [fv-init] (A): the R twin of checkPtrSig — may a value
     // carrying R(e) be stored where `toSig` (the slot's own return
@@ -586,12 +616,12 @@ struct Sema {
     // can add one line beside its checkPtrSig. It sits beside
     // checkPtrSig in the class, so the global-initializer site outside
     // Sema reaches it the same way (`sema.checkReturnPtrSig`).
-    void checkReturnPtrSig(const FuncSig* toSig,const Expr& e,const std::string& what){
+    void checkReturnPtrSig(const FuncSig* toSig,const Expr& e,What what){
         if(!toSig)return;
         FuncSig from;
         if(!returnFuncSigOfExpr(e,from))return;
         if(!sigEqual(*toSig,from))
-            throw Error(loc(e.line,e.col,what+": expected "+sigName(*toSig)+", got "+sigName(from)));
+            throw Error(loc(e.line,e.col,what.str()+": expected "+sigName(*toSig)+", got "+sigName(from)));
     }
     // v0.23.82-dev [d1lit]: the innermost Binding for a name, as find()
     // does, plus the static-local fallback — annotateExpr rewrites a static
@@ -660,7 +690,7 @@ struct Sema {
                 if(!kv.second.staticGlobal.empty()&&kv.second.staticGlobal==n)
                     return kv.second.ty==Ty::Ptr&&!kv.second.isFunc;
         auto gt=globalTypes.find(n);
-        return gt!=globalTypes.end()&&gt->second==Ty::Ptr&&!globalFuncSig.count(n);
+        return gt&&*gt==Ty::Ptr&&!globalFuncSig.count(n);
     }
     // v0.23.82-dev [d1pp]: the current track of the variable a chain
     // names, looked up on demand by (pointsAt, pointsAtDepth). Null when
@@ -729,43 +759,58 @@ struct Sema {
     // map per scope, parallel to `scopes`, plus the global map — for
     // control-flow joins. Only tracks are snapshotted, never Bindings, so
     // a snapshot/restore cannot disturb a type, a signature or a scope.
+    // Flat entries (2026-12-16 cold codegen round 3): a
+    // snapshot used to be two std::maps per scope (name ->
+    // track, name -> elem table), so every if/while/for/
+    // switch paid two red-black node allocations plus two
+    // key copies per in-scope binding per snapshot -- three
+    // snapshots and a join copy per branch, almost always
+    // for tracks that are all unknown. Entries now sit in
+    // one vector keyed by the Binding's address: scope maps
+    // are node-stable, a binding outlives every snapshot
+    // taken over it (restores run before its scope pops),
+    // and a same-scope redeclaration overwrites the same
+    // node the old name lookup found. The global maps stay
+    // maps: they are empty unless a global track was set.
     struct PointeeSnapshot {
-        std::vector<std::map<std::string,PointeeTrack>> scopes;
+        struct Entry {
+            Binding* binding;
+            PointeeTrack track;
+            // v0.23.82-dev [d1idx] (A) A1b: the per-element
+            // tracks ride beside the scalar track, as they
+            // did in the parallel elemScopes maps.
+            std::map<uint32_t,PointeeTrack> elem;
+        };
+        std::vector<Entry> entries;
         std::map<std::string,PointeeTrack> globals;
-        // v0.23.82-dev [d1idx] (A) A1b: the per-element tracks, parallel
-        // to the above — one map per scope (array name -> index -> track)
-        // plus the global map. A Binding's table is copied by value with
-        // the Binding, so only the snapshot needs the extra fields.
-        std::vector<std::map<std::string,std::map<uint32_t,PointeeTrack>>> elemScopes;
         std::map<std::string,std::map<uint32_t,PointeeTrack>> elemGlobals;
     };
-    PointeeSnapshot snapshotPointee() const {
+    PointeeSnapshot snapshotPointee() {
         PointeeSnapshot s;
-        for(const auto& sc:scopes){
-            std::map<std::string,PointeeTrack> m;
-            std::map<std::string,std::map<uint32_t,PointeeTrack>> em;
-            for(const auto& kv:sc){m[kv.first]=kv.second.pointee;em[kv.first]=kv.second.elemPointee;}
-            s.scopes.push_back(m);
-            s.elemScopes.push_back(em);
-        }
+        size_t total=0;
+        for(const auto& sc:scopes)total+=sc.size();
+        s.entries.reserve(total);
+        for(auto& sc:scopes)
+            for(auto& kv:sc){
+                PointeeSnapshot::Entry e;
+                e.binding=&kv.second;
+                e.track=kv.second.pointee;
+                if(!kv.second.elemPointee.empty())
+                    e.elem=kv.second.elemPointee;
+                s.entries.push_back(std::move(e));
+            }
         s.globals=globalPointee;
         s.elemGlobals=globalElemPointee;
         return s;
     }
     void restorePointee(const PointeeSnapshot& s){
-        for(size_t i=0;i<s.scopes.size()&&i<scopes.size();++i)
-            for(const auto& kv:s.scopes[i]){
-                auto it=scopes[i].find(kv.first);
-                if(it!=scopes[i].end())it->second.pointee=kv.second;
-            }
+        for(const auto& e:s.entries){
+            e.binding->pointee=e.track;
+            // v0.23.82-dev [d1idx] (A) A1b: the per-element
+            // table restores beside the track above.
+            e.binding->elemPointee=e.elem;
+        }
         globalPointee=s.globals;
-        // v0.23.82-dev [d1idx] (A) A1b: the per-element tables restore
-        // beside the tracks above.
-        for(size_t i=0;i<s.elemScopes.size()&&i<scopes.size();++i)
-            for(const auto& kv:s.elemScopes[i]){
-                auto it=scopes[i].find(kv.first);
-                if(it!=scopes[i].end())it->second.elemPointee=kv.second;
-            }
         globalElemPointee=s.elemGlobals;
     }
     // v0.23.82-dev [d1pp] (A): the optimistic join of two tracks. A track
@@ -831,12 +876,76 @@ struct Sema {
     }
     static PointeeSnapshot joinSnapshots(const PointeeSnapshot& a,const PointeeSnapshot& b){
         PointeeSnapshot r=a;
-        for(size_t i=0;i<r.scopes.size()&&i<b.scopes.size();++i)
-            for(auto& kv:r.scopes[i]){
-                auto bit=b.scopes[i].find(kv.first);
-                kv.second=bit!=b.scopes[i].end()?joinPointeeTrack(kv.second,bit->second)
-                                               :joinPointeeTrack(kv.second,PointeeTrack{});
+        // Entries match by Binding address. Both snapshots
+        // normally cover the same bindings in the same order
+        // (scope order, then name order inside a scope), so
+        // the aligned slot is tried first; a binding added
+        // between the two snapshots (a for-step let) falls
+        // back to a scan. A binding only in `a` joins
+        // against unknown, exactly as a name missing from
+        // the old per-scope maps did; a binding only in `b`
+        // is appended with its elem table joined against
+        // unknown (the old elemScopes join added it; its
+        // scalar track stands, as the old scopes join left
+        // it unrestored).
+        auto findInB=[&](size_t i,Binding* binding)
+            ->const PointeeSnapshot::Entry*{
+            if(i<b.entries.size()&&b.entries[i].binding==binding)
+                return &b.entries[i];
+            for(const auto& e:b.entries)
+                if(e.binding==binding)return &e;
+            return nullptr;
+        };
+        for(size_t i=0;i<r.entries.size();++i){
+            auto& e=r.entries[i];
+            const PointeeSnapshot::Entry* be=findInB(i,e.binding);
+            e.track=be?joinPointeeTrack(e.track,be->track)
+                      :joinPointeeTrack(e.track,PointeeTrack{});
+            // v0.23.82-dev [d1idx] (A) A1b: the per-element
+            // tables join per (array, index) by the same
+            // optimistic rule as the tracks — a missing side
+            // is unknown, so a known track survives a
+            // one-armed write and two known-but-different
+            // tracks cancel to unknown. Without this, a
+            // write inside one arm would leak past the join
+            // and refuse a program that is correct on the
+            // other path.
+            if(be){
+                for(auto& ek:e.elem){
+                    auto eit=be->elem.find(ek.first);
+                    ek.second=eit!=be->elem.end()
+                        ?joinPointeeTrack(ek.second,eit->second)
+                        :joinPointeeTrack(ek.second,PointeeTrack{});
+                }
+                for(const auto& ek:be->elem)
+                    if(e.elem.find(ek.first)==e.elem.end())
+                        e.elem[ek.first]=
+                            joinPointeeTrack(PointeeTrack{},ek.second);
+            }else{
+                for(auto& ek:e.elem)
+                    ek.second=joinPointeeTrack(ek.second,PointeeTrack{});
             }
+        }
+        bool aligned=a.entries.size()==b.entries.size();
+        if(aligned)
+            for(size_t i=0;i<a.entries.size();++i)
+                if(a.entries[i].binding!=b.entries[i].binding){
+                    aligned=false;break;
+                }
+        for(const auto& be:b.entries){
+            if(aligned)break;
+            bool inA=false;
+            for(const auto& e:a.entries)
+                if(e.binding==be.binding){inA=true;break;}
+            if(inA)continue;
+            PointeeSnapshot::Entry e;
+            e.binding=be.binding;
+            e.track=be.track;
+            for(const auto& ek:be.elem)
+                e.elem[ek.first]=
+                    joinPointeeTrack(PointeeTrack{},ek.second);
+            r.entries.push_back(std::move(e));
+        }
         for(const auto& kv:b.globals){
             auto it=r.globals.find(kv.first);
             if(it!=r.globals.end())it->second=joinPointeeTrack(it->second,kv.second);
@@ -845,35 +954,6 @@ struct Sema {
         for(auto& kv:r.globals)
             if(b.globals.find(kv.first)==b.globals.end())
                 kv.second=joinPointeeTrack(kv.second,PointeeTrack{});
-        // v0.23.82-dev [d1idx] (A) A1b: the per-element tables join per
-        // (array, index) by the same optimistic rule as the tracks — a
-        // missing side is unknown, so a known track survives a one-armed
-        // write and two known-but-different tracks cancel to unknown.
-        // Without this, a write inside one arm would leak past the join
-        // and refuse a program that is correct on the other path.
-        for(size_t i=0;i<r.elemScopes.size()&&i<b.elemScopes.size();++i){
-            for(auto& kv:r.elemScopes[i]){
-                auto bit=b.elemScopes[i].find(kv.first);
-                if(bit!=b.elemScopes[i].end()){
-                    for(auto& ek:kv.second){
-                        auto eit=bit->second.find(ek.first);
-                        ek.second=eit!=bit->second.end()?joinPointeeTrack(ek.second,eit->second)
-                                                        :joinPointeeTrack(ek.second,PointeeTrack{});
-                    }
-                    for(const auto& ek:bit->second)
-                        if(kv.second.find(ek.first)==kv.second.end())
-                            kv.second[ek.first]=joinPointeeTrack(PointeeTrack{},ek.second);
-                } else {
-                    for(auto& ek:kv.second)ek.second=joinPointeeTrack(ek.second,PointeeTrack{});
-                }
-            }
-            for(const auto& kv:b.elemScopes[i])
-                if(r.elemScopes[i].find(kv.first)==r.elemScopes[i].end()){
-                    std::map<uint32_t,PointeeTrack> m;
-                    for(const auto& ek:kv.second)m[ek.first]=joinPointeeTrack(PointeeTrack{},ek.second);
-                    r.elemScopes[i][kv.first]=m;
-                }
-        }
         for(const auto& kv:b.elemGlobals){
             auto it=r.elemGlobals.find(kv.first);
             if(it!=r.elemGlobals.end()){
@@ -1159,7 +1239,7 @@ struct Sema {
         }
         if(globalNames.count(n)){
             auto gt=globalTypes.find(n);
-            if(gt!=globalTypes.end()&&gt->second==Ty::Ptr&&!globalFuncSig.count(n)){
+            if(gt&&*gt==Ty::Ptr&&!globalFuncSig.count(n)){
                 PointeeTrack t; t.poisoned=true; globalPointee[n]=t;
             }
         }
@@ -1202,7 +1282,7 @@ struct Sema {
                 targetIsPlainPtr=(b->ty==Ty::Ptr&&!b->isFunc);
             else if(globalNames.count(s.name)){
                 auto gt=globalTypes.find(s.name);
-                targetIsPlainPtr=(gt!=globalTypes.end()&&gt->second==Ty::Ptr&&!globalFuncSig.count(s.name));
+                targetIsPlainPtr=(gt&&*gt==Ty::Ptr&&!globalFuncSig.count(s.name));
             }
             if(targetIsPlainPtr)exempt=s.expr.get();
         }
@@ -1291,30 +1371,30 @@ struct Sema {
         for(size_t i=0;i<want;++i){
             const StructField& f=sd.fields[i];
             const Ty actual=typeOf(*e.args[i]);
-            const std::string what="type mismatch in "+std::string(structKindName(sd))+" literal for '"+sd.name+"' field '"+f.name+"': expected ";
+            const What what{"type mismatch in ",structKindName(sd)," literal for '",sd.name,"' field '",f.name,"': expected "};
             if(tyIsStruct(f.ty)){
                 if(!tyIsStruct(actual)||actual.sid!=f.ty.sid)
-                    throw Error(loc(e.args[i]->line,e.args[i]->col,what+tyNameFull(f.ty)+", got "+tyNameFull(actual)));
+                    throw Error(loc(e.args[i]->line,e.args[i]->col,what.str()+tyNameFull(f.ty)+", got "+tyNameFull(actual)));
             } else if(f.ty==Ty::Bool){
                 if(actual!=Ty::Bool&&!isBoolConstant(*e.args[i]))
-                    throw Error(loc(e.args[i]->line,e.args[i]->col,what+"bool, got "+tyNameFull(actual)));
+                    throw Error(loc(e.args[i]->line,e.args[i]->col,what.str()+"bool, got "+tyNameFull(actual)));
             } else if(f.ty==Ty::Ptr){
-                if(!ptrToAssignable(f.ty,actual,*e.args[i]))throw Error(loc(e.args[i]->line,e.args[i]->col,what+tyNameFull(f.ty)+", got "+tyNameFull(actual)));
+                if(!ptrToAssignable(f.ty,actual,*e.args[i]))throw Error(loc(e.args[i]->line,e.args[i]->col,what.str()+tyNameFull(f.ty)+", got "+tyNameFull(actual)));
                 // v0.23.38-dev: a fn-pointer field is checked by signature,
                 // not merely by "both sides are eight bytes of address" —
                 // `Handlers { double_fn, 0 }` where the field wants
                 // `fn(i32) -> i32` is the mistake the field's type exists to
                 // catch, and it is caught where the literal is written.
                 if(f.isFunc)checkPtrSig(&f.funcSig,*e.args[i],
-                    "type mismatch in struct literal for '"+sd.name+"' field '"+f.name+"'");
+                    What{"type mismatch in struct literal for '",sd.name,"' field '",f.name,"'"});
                 // v0.23.82-dev [fv-init] (A): and one order deeper — when
                 // the field's fn type itself returns a fn, the value's R
                 // has to match the field's return signature too.
                 if(f.returnIsFunc)checkReturnPtrSig(&f.returnFuncSig,*e.args[i],
-                    "type mismatch in struct literal for '"+sd.name+"' field '"+f.name+"'");
+                    What{"type mismatch in struct literal for '",sd.name,"' field '",f.name,"'"});
             } else {
                 if(tyIsStruct(actual)||actual==Ty::Bool||!tyAssignable(f.ty,actual,*e.args[i]))
-                    throw Error(loc(e.args[i]->line,e.args[i]->col,what+tyNameFull(f.ty)+", got "+tyNameFull(actual)));
+                    throw Error(loc(e.args[i]->line,e.args[i]->col,what.str()+tyNameFull(f.ty)+", got "+tyNameFull(actual)));
             }
         }
         return Ty::ofStruct(it->second);
@@ -1322,28 +1402,41 @@ struct Sema {
     // One argument against one declared parameter type. `wantSig` (v0.23.38-dev)
     // is the parameter's function type, when it declares one.
     void checkArgument(const std::string& callee,size_t pos,Ty want,const Expr& e,Ty actual,const FuncSig* wantSig=nullptr){
-        const std::string at="argument type mismatch calling "+callee+" at argument "+std::to_string(pos)+": expected ";
-        // v0.23.38-dev: an argument handed to a fn-pointer parameter is
-        // checked by signature, so `apply(double_fn)` — where apply asked for
-        // `fn(i32) -> i32` — is refused at the call and not at the later
-        // indirect call through the wrong pointer. `ap` is `at` without its
-        // trailing "expected", because checkPtrSig supplies its own.
-        const std::string ap="argument type mismatch calling "+callee+" at argument "+std::to_string(pos);
+        // The context strings are built only on the throw
+        // path (see What): this runs per call argument, and
+        // the eager form allocated two strings per argument.
+        auto at=[&]{
+            return "argument type mismatch calling "+callee+
+                   " at argument "+std::to_string(pos)+
+                   ": expected ";
+        };
         if(want==Ty::Bool){
-            if(actual!=Ty::Bool&&!isBoolConstant(e))throw Error(loc(e.line,e.col,at+"bool"));
+            if(actual!=Ty::Bool&&!isBoolConstant(e))throw Error(loc(e.line,e.col,at()+"bool"));
             return;
         }
         if(want==Ty::Ptr){
-            if(!ptrToAssignable(want,actual,e))throw Error(loc(e.line,e.col,at+tyNameFull(want)));
-            checkPtrSig(wantSig,e,ap);
+            if(!ptrToAssignable(want,actual,e))throw Error(loc(e.line,e.col,at()+tyNameFull(want)));
+            // v0.23.38-dev: an argument handed to a fn-pointer
+            // parameter is checked by signature, so
+            // `apply(double_fn)` — where apply asked for
+            // `fn(i32) -> i32` — is refused at the call and
+            // not at the later indirect call through the
+            // wrong pointer. The context is `at` without its
+            // trailing "expected", because checkPtrSig
+            // supplies its own; a null wantSig is a no-op
+            // there, so it is only built when one is asked.
+            if(wantSig)
+                checkPtrSig(wantSig,e,
+                    "argument type mismatch calling "+callee+
+                    " at argument "+std::to_string(pos));
             return;
         }
         if(tyIsStruct(want)||tyIsStruct(actual)){
                 if(!tyIsStruct(want)||!tyIsStruct(actual)||actual.sid!=want.sid)
-                    throw Error(loc(e.line,e.col,at+tyNameFull(want)+", got "+tyNameFull(actual)));
+                    throw Error(loc(e.line,e.col,at()+tyNameFull(want)+", got "+tyNameFull(actual)));
             return;
         }
-        if(actual==Ty::Ptr||actual==Ty::Bool)throw Error(loc(e.line,e.col,at+"i32"));
+        if(actual==Ty::Ptr||actual==Ty::Bool)throw Error(loc(e.line,e.col,at()+"i32"));
     }
 // v0.23.63-dev: is Sema's type for `e` a real width, or the i32 placeholder
 // the arithmetic family gets? Sema answers Ty::I32 for every arithmetic node
@@ -1383,18 +1476,18 @@ static bool semaTypeIsPlaceholder(const Expr& e){
 // and a store through a subscript or a field keeps the width the container has.
 // The honest fix is to give the bootstrap subset a cast; until then this flag
 // is the seam where that decision lives, and it is named rather than silent.
-    void checkValue(Ty want,const Expr& e,Ty actual,const std::string& what,bool refuseNarrow=true){
+    void checkValue(Ty want,const Expr& e,Ty actual,What what,bool refuseNarrow=true){
         if(tyIsStruct(want)||tyIsStruct(actual)){
             if(!tyIsStruct(want)||!tyIsStruct(actual)||actual.sid!=want.sid)
-                throw Error(loc(e.line,e.col,what+": expected "+tyNameFull(want)+", got "+tyNameFull(actual)));
+                throw Error(loc(e.line,e.col,what.str()+": expected "+tyNameFull(want)+", got "+tyNameFull(actual)));
             return;
         }
         if(want==Ty::Bool){
-            if(actual!=Ty::Bool&&!isBoolConstant(e))throw Error(loc(e.line,e.col,what+" (expected bool)"));
+            if(actual!=Ty::Bool&&!isBoolConstant(e))throw Error(loc(e.line,e.col,what.str()+" (expected bool)"));
             return;
         }
         if(want==Ty::Ptr){
-            if(!ptrToAssignable(want,actual,e))throw Error(loc(e.line,e.col,what+": expected "+tyNameFull(want)+", got "+tyNameFull(actual)));
+            if(!ptrToAssignable(want,actual,e))throw Error(loc(e.line,e.col,what.str()+": expected "+tyNameFull(want)+", got "+tyNameFull(actual)));
             return;
         }
         // v0.23.63-dev: the scalar case now routes through tyAssignable, the
@@ -1409,11 +1502,11 @@ static bool semaTypeIsPlaceholder(const Expr& e){
         // the two the narrowing rule leaves alone included — that refusal is
         // not about width, so `refuseNarrow` does not reach it.
         if(actual==Ty::Ptr||actual==Ty::Bool)
-            throw Error(loc(e.line,e.col,what+": expected "+tyNameFull(want)+", got "+tyNameFull(actual)));
+            throw Error(loc(e.line,e.col,what.str()+": expected "+tyNameFull(want)+", got "+tyNameFull(actual)));
         // result is exempt — see semaTypeIsPlaceholder.
         if(!refuseNarrow||semaTypeIsPlaceholder(e))return;
         if(!tyAssignable(want,actual,e))
-            throw Error(loc(e.line,e.col,what+": expected "+tyNameFull(want)+", got "+tyNameFull(actual)+
+            throw Error(loc(e.line,e.col,what.str()+": expected "+tyNameFull(want)+", got "+tyNameFull(actual)+
                             " (write an explicit cast to truncate)"));
     }
     // The element type of an indexable name: a local T[N], or a fixed-size
@@ -1423,12 +1516,12 @@ static bool semaTypeIsPlaceholder(const Expr& e){
     Ty arrayElemTypeOf(const std::string& n) const {
         if(const Binding* b=find(n))return b->elem;
         auto it=globalTypes.find(n);
-        return it==globalTypes.end()?Ty::I32:it->second;
+        return it?*it:Ty::I32;
     }
     uint32_t arrayLengthOf(const std::string& n) const {
         if(const Binding* b=find(n))return b->len;
         auto it=arrayLengths.find(n);
-        return it==arrayLengths.end()?0:it->second;
+        return it?*it:0;
     }
     // v0.23.30-dev: is `e` the name of a fixed-length array — a local `T[N]`, a
     // global `T[N]`, or a struct's array field? If it is, hand back the element
@@ -1468,7 +1561,7 @@ static bool semaTypeIsPlaceholder(const Expr& e){
             if(arrayGlobals.count(operand.name)){            // a file-scope T[N]
                 elem=arrayElemTypeOf(operand.name);
                 auto it=arrayDims.find(operand.name);
-                if(it!=arrayDims.end()&&!it->second.empty())count=dimsProduct(it->second);
+                if(it&&!(*it)->empty())count=dimsProduct(**it);
                 else count=arrayLengthOf(operand.name);
                 return true;
             }
@@ -1529,9 +1622,9 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                 out.dims=&b->dims;out.elem=b->elem;out.level=level;out.what="'"+n->name+"'";return true;
             }
             if(!arrayGlobals.count(n->name))return false;
-            auto it=arrayDims.find(n->name);
-            if(it==arrayDims.end())return false;
-            out.dims=&it->second;out.elem=arrayElemTypeOf(n->name);out.level=level;out.what="'"+n->name+"'";return true;
+            const std::vector<uint32_t>* const* it=arrayDims.find(n->name);
+            if(!it)return false;
+            out.dims=*it;out.elem=arrayElemTypeOf(n->name);out.level=level;out.what="'"+n->name+"'";return true;
         }
         if(n->a->k!=Expr::Field)return false;              // s.xs[i][j]: the base's left side is a field
         const StructField* f=arrayFieldOf(typeOf(*n->a->a),*n->a);
@@ -1560,9 +1653,8 @@ static bool semaTypeIsPlaceholder(const Expr& e){
             if(b->dims.empty())return nullptr;
             return &b->dims;
         }
-        auto it=arrayDims.find(name);
-        if(it==arrayDims.end())return nullptr;
-        return &it->second;
+        const std::vector<uint32_t>* const* it=arrayDims.find(name);
+        return it?*it:nullptr;
     }
     void checkArrayBounds(const std::string& name,const Expr& index){
         const uint32_t length=arrayLengthOf(name);
@@ -1663,8 +1755,7 @@ static bool semaTypeIsPlaceholder(const Expr& e){
             case Expr::Var: {
                 if(const Binding* b=find(e.name))return b->ty;
                 if(arrayGlobals.count(e.name))return Ty::Ptr;      // array name decays to its address
-                auto gt=globalTypes.find(e.name);                  // declared type: bool, struct, any width
-                if(gt!=globalTypes.end())return gt->second;
+                if(const Ty* gt=globalTypes.find(e.name))return *gt;  // declared type: bool, struct, any width
                 if(globalNames.count(e.name))return Ty::I32;
                 // A non-extern function name in a value position is its address.
                 if(arities.count(e.name)&&!externFunctions.count(e.name))return Ty::Ptr;
@@ -1680,7 +1771,7 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                     std::vector<std::string> cands;
                     for(const auto& sc:scopes)for(const auto& kv:sc)cands.push_back(kv.first);
                     const size_t arityBase=cands.size();
-                    for(const auto& kv:arities)cands.push_back(kv.first);
+                    for(const auto& sl:arities.slots)if(sl.used)cands.emplace_back(sl.key);
                     std::sort(cands.begin()+arityBase,cands.end());
                     const std::string near=nearestFrom(e.name,cands);
                     if(!near.empty())msg+=" (did you mean '"+near+"'?)";
@@ -2185,8 +2276,8 @@ static bool semaTypeIsPlaceholder(const Expr& e){
             if(typeOf(*e.args[1])!=Ty::Ptr)throw Error(loc(e.line,e.col,"clock_gettime second argument must be ptr"));
             return Ty::I32;
         }
-        auto sig=arities.find(e.name);
-        if(sig==arities.end()){
+        const size_t* sig=arities.find(e.name);
+        if(!sig){
             // v0.23.24-dev: an indirect call. The callee is a ptr variable —
             // taking a function's address has produced a ptr since the
             // callback-table work, and this is the call through one. There is
@@ -2210,7 +2301,7 @@ static bool semaTypeIsPlaceholder(const Expr& e){
             } else if(globalNames.count(e.name)){
                 if(arrayGlobals.count(e.name))
                     throw Error(loc(e.line,e.col,"cannot call through '"+e.displayName()+"': it is an array"));
-                const Ty gt=globalTypes.count(e.name)?globalTypes.at(e.name):Ty::I32;
+                const Ty* gtp=globalTypes.find(e.name);const Ty gt=gtp?*gtp:Ty::I32;
                 if(gt!=Ty::Ptr)
                     throw Error(loc(e.line,e.col,"cannot call through '"+e.displayName()+"': expected a function pointer (ptr), got "+tyNameFull(gt)));
                 // v0.23.82-dev [d1]: same as above, for a global ptr<fn>.
@@ -2249,23 +2340,23 @@ static bool semaTypeIsPlaceholder(const Expr& e){
             }
             return Ty::I32;
         }
-        if(sig->second!=e.args.size())throw Error(loc(e.line,e.col,"wrong argument count calling "+e.displayName()+": expected "+std::to_string(sig->second)+", got "+std::to_string(e.args.size())));
+        if(*sig!=e.args.size())throw Error(loc(e.line,e.col,"wrong argument count calling "+e.displayName()+": expected "+std::to_string(*sig)+", got "+std::to_string(e.args.size())));
         static const std::vector<Ty> noTypes;
-        const auto tp=paramTypes.find(e.name);
-        const std::vector<Ty>& at=tp==paramTypes.end()?noTypes:tp->second;
+        const std::vector<Ty>* const* tp=paramTypes.find(e.name);
+        const std::vector<Ty>& at=tp?**tp:noTypes;
         // v0.23.38-dev: the declared function type of each parameter, so an
         // argument that is itself a fn-pointer is checked against the
         // signature the callee asked for and not merely for being a ptr.
         static const std::vector<ParamSig> noSigs;
-        const auto sp=paramFuncSig.find(e.name);
-        const std::vector<ParamSig>& ps=sp==paramFuncSig.end()?noSigs:sp->second;
+        const std::vector<ParamSig>* sp=paramFuncSig.find(e.name);
+        const std::vector<ParamSig>& ps=sp?*sp:noSigs;
         for(size_t i=0;i<e.args.size();++i){
             const Ty actual=typeOf(*e.args[i]);
             const FuncSig* wantSig=(i<ps.size()&&ps[i].isFunc)?&ps[i].sig:nullptr;
             checkArgument(e.displayName(),i+1,i<at.size()?at[i]:Ty::I32,*e.args[i],actual,wantSig);
         }
-        auto rt=returnTypes.find(e.name);
-        return rt==returnTypes.end()?Ty::I32:rt->second;
+        const Ty* rt=returnTypes.find(e.name);
+        return rt?*rt:Ty::I32;
     }
     // v0.23.38-dev: `h.onClick(x)`. The field's declared function type is the
     // whole signature — the argument count, each argument's type, and the type
@@ -2333,10 +2424,10 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                         // fallback); a bare ptr array has none and keeps the legacy untyped
                         // behaviour. A value with no known signature (the null constant, a
                         // closure literal) is unchecked, as at `let`.
-                        if(s.isFunc)checkPtrSig(&s.funcSig,*s.expr,"array initializer type mismatch: "+s.name);
+                        if(s.isFunc)checkPtrSig(&s.funcSig,*s.expr,What{"array initializer type mismatch: ",s.name});
                         // v0.23.82-dev [fv-init] (A): the broadcast value's
                         // R against the element type's return signature.
-                        if(s.returnIsFunc)checkReturnPtrSig(&s.returnFuncSig,*s.expr,"array initializer type mismatch: "+s.name);
+                        if(s.returnIsFunc)checkReturnPtrSig(&s.returnFuncSig,*s.expr,What{"array initializer type mismatch: ",s.name});
                     } else if(s.ty==Ty::Bool){
                         // `true`/`false`, or the 0/1 integer constant a bool
                         // slot has always accepted. constantInteger folds the
@@ -2398,7 +2489,7 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                     if(!s.expr){scopes.back()[s.name]=Binding{s.ty,0,Ty::I32,{},FuncSig(),false,s.isConst,{},PointeeTrack{},s.returnIsFunc,s.returnFuncSig};return;}
                     const Ty actual=annotateExpr(*s.expr);
                     if(tyIsStruct(s.ty)||tyIsStruct(actual))
-                        checkValue(s.ty,*s.expr,actual,"type mismatch initializing '"+s.name+"'");
+                        checkValue(s.ty,*s.expr,actual,What{"type mismatch initializing '",s.name,"'"});
                     else if(s.isBool){
                         if(actual!=Ty::Bool&&!isBoolConstant(*s.expr))
                             throw Error(loc(s.line,s.col,"type mismatch initializing '"+s.name+"': expected bool"));
@@ -2430,13 +2521,13 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                         // it. This is what a function type is *for*: without
                         // it, the wrong callback is a pointer that fits.
                         if(s.isFunc)checkPtrSig(&s.funcSig,*s.expr,
-                            "type mismatch initializing '"+s.name+"'");
+                            What{"type mismatch initializing '",s.name,"'"});
                         // v0.23.82-dev [fv-init] (A): and one order deeper
                         // — when the slot's fn type itself returns a fn,
                         // the initializer's R has to match the slot's
                         // return signature too.
                         if(s.returnIsFunc)checkReturnPtrSig(&s.returnFuncSig,*s.expr,
-                            "type mismatch initializing '"+s.name+"'");
+                            What{"type mismatch initializing '",s.name,"'"});
                     } else {
                         if(actual==Ty::Ptr)throw Error(loc(s.line,s.col,"type mismatch initializing '"+s.name+"': expected i32, got ptr"));
                         if(actual==Ty::Bool)throw Error(loc(s.line,s.col,"type mismatch initializing '"+s.name+"': expected i32, got bool"));
@@ -2513,7 +2604,7 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                     // value with no known signature (the null constant, a
                     // closure literal) is unchecked, as at `let`.
                     if(const FuncSig* sig=funcSigOf(s.name))
-                        checkPtrSig(sig,*s.expr,"type mismatch assigning variable: "+s.name);
+                        checkPtrSig(sig,*s.expr,What{"type mismatch assigning variable: ",s.name});
                     // v0.23.82-dev [fv-init] (A): and one order deeper —
                     // when the slot's fn type itself returns a fn, the
                     // assigned value's R has to match the slot's return
@@ -2521,9 +2612,9 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                     // three routes as funcSigOf (local Binding, static
                     // fallback, global map).
                     if(const FuncSig* rsig=returnFuncSigOfVar(s.name))
-                        checkReturnPtrSig(rsig,*s.expr,"type mismatch assigning variable: "+s.name);
+                        checkReturnPtrSig(rsig,*s.expr,What{"type mismatch assigning variable: ",s.name});
                     if(tyIsStruct(b->ty)||tyIsStruct(actual))
-                        checkValue(b->ty,*s.expr,actual,"type mismatch assigning variable: "+s.name);
+                        checkValue(b->ty,*s.expr,actual,What{"type mismatch assigning variable: ",s.name});
                     else if(b->ty==Ty::Bool){
                         if(actual!=Ty::Bool&&!isBoolConstant(*s.expr))
                             throw Error(loc(s.line,s.col,"type mismatch assigning variable: "+s.name+" (expected bool)"));
@@ -2582,16 +2673,16 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                     // through this branch too, but a mismatched one already
                     // throws in the construction loop before sema.check(init).)
                     if(const FuncSig* sig=funcSigOf(s.name))
-                        checkPtrSig(sig,*s.expr,"type mismatch assigning variable: "+s.name);
+                        checkPtrSig(sig,*s.expr,What{"type mismatch assigning variable: ",s.name});
                     // v0.23.82-dev [fv-init] (A): and one order deeper —
                     // the global map route of returnFuncSigOfVar answers
                     // here, the same way funcSigOf falls through to
                     // globalFuncSig above.
                     if(const FuncSig* rsig=returnFuncSigOfVar(s.name))
-                        checkReturnPtrSig(rsig,*s.expr,"type mismatch assigning variable: "+s.name);
-                    const Ty want=globalTypes.count(s.name)?globalTypes.at(s.name):Ty::I32;
+                        checkReturnPtrSig(rsig,*s.expr,What{"type mismatch assigning variable: ",s.name});
+                    const Ty* wantp=globalTypes.find(s.name);const Ty want=wantp?*wantp:Ty::I32;
                     if(tyIsStruct(want)||tyIsStruct(actual))
-                        checkValue(want,*s.expr,actual,"type mismatch assigning variable: "+s.name);
+                        checkValue(want,*s.expr,actual,What{"type mismatch assigning variable: ",s.name});
                     else if(want==Ty::Bool){
                         if(actual!=Ty::Bool&&!isBoolConstant(*s.expr))
                             throw Error(loc(s.line,s.col,"type mismatch assigning variable: "+s.name+" (expected bool)"));
@@ -2684,7 +2775,7 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                 // v0.23.63-dev: `refuseNarrow=false` — see checkValue. A store
                 // through a subscript keeps the element's width; the narrowing
                 // rule covers a `let`, an assignment and a `return`.
-                checkValue(elem,*s.expr,actual,"type mismatch assigning array element of '"+s.name+"'",false);
+                checkValue(elem,*s.expr,actual,What{"type mismatch assigning array element of '",s.name,"'"},false);
                 if (elem==Ty::Ptr) {
                     // v0.23.82-dev [a1]: the element signature of a local fn
                     // array lives on its Binding (stored by the Let array
@@ -2699,13 +2790,12 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                     if(!sig){
                         if(const Binding* b=find(s.name)){
                             if(!b->staticGlobal.empty()){
-                                auto it=globalFuncSig.find(b->staticGlobal);
-                                if(it!=globalFuncSig.end())sig=&it->second;
+                                if(const FuncSig* const* it=globalFuncSig.find(b->staticGlobal))sig=*it;
                             }
                         }
                     }
                     if(sig)checkPtrSig(sig,*s.expr,
-                                    "type mismatch assigning function pointer array element '" + s.name + "'");
+                                    What{"type mismatch assigning function pointer array element '",s.name,"'"});
                     // v0.23.82-dev [fv-init] (A): and one order deeper —
                     // the element type's return signature against the
                     // value's R. returnFuncSigOfVar covers the local and
@@ -2715,13 +2805,12 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                     if(!rsig){
                         if(const Binding* b=find(s.name)){
                             if(!b->staticGlobal.empty()){
-                                auto it=globalReturnFuncSig.find(b->staticGlobal);
-                                if(it!=globalReturnFuncSig.end())rsig=&it->second;
+                                if(const FuncSig* const* it=globalReturnFuncSig.find(b->staticGlobal))rsig=*it;
                             }
                         }
                     }
                     if(rsig)checkReturnPtrSig(rsig,*s.expr,
-                                    "type mismatch assigning function pointer array element '" + s.name + "'");
+                                    What{"type mismatch assigning function pointer array element '",s.name,"'"});
                 }
                 // v0.23.82-dev [d1idx] (A) A1b: the store leaves its
                 // pointee track behind on the element it wrote, so a
@@ -2774,7 +2863,7 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                 const Ty actual=annotateExpr(*s.expr);
                 // v0.23.63-dev: `refuseNarrow=false`, the same two-site
                 // exemption as an element store — see checkValue.
-                checkValue(field,*s.expr,actual,"type mismatch assigning field '"+s.idx->name+"'",false);
+                checkValue(field,*s.expr,actual,What{"type mismatch assigning field '",s.idx->name,"'"},false);
                 // v0.23.38-dev: `h.onClick = inc;` — a fn-pointer field is
                 // stored by signature, which is the difference between a
                 // callback table and eight bytes that happen to be an address.
@@ -2783,13 +2872,13 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                     const int sid=structBaseId(base,s.idx->name);
                     if(const StructField* f=structOf(sid).find(s.idx->name)){
                         if(f->isFunc)
-                            checkPtrSig(&f->funcSig,*s.expr,"type mismatch assigning field '"+s.idx->name+"'");
+                            checkPtrSig(&f->funcSig,*s.expr,What{"type mismatch assigning field '",s.idx->name,"'"});
                         // v0.23.82-dev [fv-init] (A): and one order deeper
                         // — when the field's fn type itself returns a fn,
                         // the assigned value's R has to match the field's
                         // return signature too.
                         if(f->returnIsFunc)
-                            checkReturnPtrSig(&f->returnFuncSig,*s.expr,"type mismatch assigning field '"+s.idx->name+"'");
+                            checkReturnPtrSig(&f->returnFuncSig,*s.expr,What{"type mismatch assigning field '",s.idx->name,"'"});
                     }
                 }
                 // v0.23.82-dev [d1idx] (A) A2: the same check for an
@@ -2806,9 +2895,9 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                     const Ty base=typeOf(*s.idx->a->a);
                     const StructField* f=structFieldOf(base,s.idx->a->name);
                     if(f&&f->isFunc){
-                        checkPtrSig(&f->funcSig,*s.expr,"type mismatch assigning field '"+s.idx->a->name+"'");
+                        checkPtrSig(&f->funcSig,*s.expr,What{"type mismatch assigning field '",s.idx->a->name,"'"});
                         if(f->returnIsFunc)
-                            checkReturnPtrSig(&f->returnFuncSig,*s.expr,"type mismatch assigning field '"+s.idx->a->name+"'");
+                            checkReturnPtrSig(&f->returnFuncSig,*s.expr,What{"type mismatch assigning field '",s.idx->a->name,"'"});
                     }
                 }
                 return;
@@ -2953,7 +3042,7 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                 }
                 const Ty actual=annotateExpr(*s.expr);
                 if(tyIsStruct(retType)||tyIsStruct(actual))
-                    checkValue(retType,*s.expr,actual,"return type mismatch in function "+fn);
+                    checkValue(retType,*s.expr,actual,What{"return type mismatch in function ",fn});
                 else if(retBool){
                     if(actual!=Ty::Bool&&!isBoolConstant(*s.expr))
                         throw Error(loc(s.line,s.col,"return type mismatch in function "+fn+": expected bool"));
@@ -2971,20 +3060,20 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                     // = 300; return x; }` compiled and handed back `300 & 0xFF`.
                     // An argument has always been checked by this rule; a
                     // return now is too.
-                    checkValue(retType,*s.expr,actual,"return type mismatch in function "+fn);
+                    checkValue(retType,*s.expr,actual,What{"return type mismatch in function ",fn});
                 }
                 // v0.23.38-dev: `fn get() -> fn(i32) -> i32 { return inc; }` —
                 // the function promised a signature, so what it returns has to
                 // carry that one. This is the return-slot side of the same
                 // check a fn-pointer variable gets at its initializer.
                 if(retIsFunc&&actual==Ty::Ptr)
-                    checkPtrSig(&retFuncSig,*s.expr,"return type mismatch in function "+fn);
+                    checkPtrSig(&retFuncSig,*s.expr,What{"return type mismatch in function ",fn});
                 // v0.23.82-dev [fv-init] (A): and one order deeper — when
                 // the function's return type itself returns a fn, the
                 // returned value's R has to match the second-order slot
                 // (seeded in check() from Function.returnReturnFuncSig).
                 if(retIsFunc&&retReturnIsFunc&&actual==Ty::Ptr)
-                    checkReturnPtrSig(&retReturnFuncSig,*s.expr,"return type mismatch in function "+fn);
+                    checkReturnPtrSig(&retReturnFuncSig,*s.expr,What{"return type mismatch in function ",fn});
                 return;
             }
             case Stmt::Expr: {
@@ -3169,12 +3258,10 @@ static bool semaTypeIsPlaceholder(const Expr& e){
             if(scopes.back().count(st.first))
                 throw Error("duplicate static local in function "+f.name+": "+st.first);
             Binding b;
-            auto gt=globalTypes.find(st.second);
-            b.ty=(gt!=globalTypes.end())?gt->second:Ty::I32;
-            auto al=arrayLengths.find(st.second);
-            if(al!=arrayLengths.end()){b.len=al->second;b.elem=b.ty;}
-            auto ad=arrayDims.find(st.second);
-            if(ad!=arrayDims.end())b.dims=ad->second;
+            const Ty* gt=globalTypes.find(st.second);
+            b.ty=gt?*gt:Ty::I32;
+            if(const uint32_t* al=arrayLengths.find(st.second)){b.len=*al;b.elem=b.ty;}
+            if(const std::vector<uint32_t>* const* ad=arrayDims.find(st.second))b.dims=**ad;
             b.staticGlobal=st.second;
             scopes.back()[st.first]=b;
         }

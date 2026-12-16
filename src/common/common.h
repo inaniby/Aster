@@ -4,11 +4,14 @@
 
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <map>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "cn_diagnostics.hpp"
@@ -121,7 +124,133 @@ inline uint64_t alignUp(uint64_t n,uint64_t a){return (n+a-1u)&~(a-1u);}
 
 std::string nearestFrom(const std::string& want, const std::vector<std::string>& cands);
 
-std::string nearestDeclared(const std::string& want, const std::unordered_map<std::string, size_t>& names);
+// Flat open-addressing string-view map (2026-12-16 cold
+// codegen round 3): compileProgram's signature tables were
+// unordered_map<string, ...> over ~13k functions + ~34k
+// globals -- a node allocation plus a key copy per entry to
+// build (in parallel slices, then a serial node-splice merge
+// that rehashed every entry), and a murmur hash + node chase
+// per sema/codegen lookup. This table stores slots inline in
+// one vector, probes linearly and hashes a word at a time;
+// keys are views into the Function/Global names, which
+// outlive the tables (compileProgram locals). Iteration
+// order is slot order, so callers that need a deterministic
+// order sort (the unknown-name suggestion does). Load
+// factor is capped at 1/2; reserve(want) sizes for `want`
+// entries. Values may be pointers into the same
+// Function/Global records (arg types, fn signatures), so
+// building a table copies no vectors either.
+inline uint64_t flatStrHash(std::string_view s) {
+    uint64_t h = 0x9E3779B97F4A7C15ull ^
+                 (s.size() * 0xC2B2AE3D27D4EB4Full);
+    const uint8_t* p =
+        reinterpret_cast<const uint8_t*>(s.data());
+    size_t n = s.size(), i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w;
+        std::memcpy(&w, p + i, 8);
+        h ^= w;
+        h *= 0xBF58476D1CE4E5B9ull;
+        h ^= h >> 27;
+    }
+    if (i < n) {
+        uint64_t w = 0;
+        std::memcpy(&w, p + i, n - i);
+        h ^= w + 0x9E3779B97F4A7C15ull;
+        h *= 0xBF58476D1CE4E5B9ull;
+        h ^= h >> 27;
+    }
+    h ^= h >> 33;
+    h *= 0xC2B2AE3D27D4EB4Full;
+    h ^= h >> 29;
+    return h;
+}
+template <typename Value>
+struct FlatStrMap {
+    struct Slot {
+        std::string_view key;
+        Value value{};
+        bool used = false;
+    };
+    std::vector<Slot> slots;
+    size_t count_ = 0;
+    size_t size() const { return count_; }
+    bool empty() const { return count_ == 0; }
+    void reserve(size_t want) {
+        size_t cap = 16;
+        while (cap < want * 2) cap *= 2;
+        if (cap <= slots.size()) return;
+        rehash(cap);
+    }
+    void rehash(size_t cap) {
+        std::vector<Slot> old = std::move(slots);
+        slots.assign(cap, Slot());
+        count_ = 0;
+        for (auto& sl : old)
+            if (sl.used)
+                insertRaw(sl.key, std::move(sl.value));
+    }
+    void insertRaw(std::string_view key, Value value) {
+        size_t mask = slots.size() - 1;
+        size_t at = flatStrHash(key) & mask;
+        while (slots[at].used) at = (at + 1) & mask;
+        slots[at].key = key;
+        slots[at].value = std::move(value);
+        slots[at].used = true;
+        count_++;
+    }
+    // Insert or overwrite: the unordered_map operator[]
+    // result, so a duplicate name keeps the last definition.
+    void insertOrAssign(std::string_view key, Value value) {
+        if ((count_ + 1) * 2 > slots.size())
+            rehash(slots.empty() ? 16 : slots.size() * 2);
+        size_t mask = slots.size() - 1;
+        size_t at = flatStrHash(key) & mask;
+        while (slots[at].used) {
+            if (slots[at].key == key) {
+                slots[at].value = std::move(value);
+                return;
+            }
+            at = (at + 1) & mask;
+        }
+        slots[at].key = key;
+        slots[at].value = std::move(value);
+        slots[at].used = true;
+        count_++;
+    }
+    // Insert if absent (set semantics: a duplicate name
+    // never clears an earlier entry).
+    void insert(std::string_view key) {
+        if ((count_ + 1) * 2 > slots.size())
+            rehash(slots.empty() ? 16 : slots.size() * 2);
+        size_t mask = slots.size() - 1;
+        size_t at = flatStrHash(key) & mask;
+        while (slots[at].used) {
+            if (slots[at].key == key) return;
+            at = (at + 1) & mask;
+        }
+        slots[at].key = key;
+        slots[at].value = Value{};
+        slots[at].used = true;
+        count_++;
+    }
+    const Value* find(std::string_view key) const {
+        if (slots.empty()) return nullptr;
+        size_t mask = slots.size() - 1;
+        size_t at = flatStrHash(key) & mask;
+        while (slots[at].used) {
+            if (slots[at].key == key)
+                return &slots[at].value;
+            at = (at + 1) & mask;
+        }
+        return nullptr;
+    }
+    size_t count(std::string_view key) const {
+        return find(key) ? 1 : 0;
+    }
+};
+
+std::string nearestDeclared(const std::string& want, const FlatStrMap<size_t>& names);
 
 extern std::map<std::string,std::string> g_buildDeps;
 

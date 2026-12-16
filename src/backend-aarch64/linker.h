@@ -230,7 +230,7 @@ struct SoDynSpec {
     bool compactLayout=false;
 };
 
-bool exprYieldsPtr(const Expr& e,const std::unordered_set<std::string>& ptrReturnFns,const std::unordered_set<std::string>& arrayNames);
+bool exprYieldsPtr(const Expr& e,const FlatStrMap<char>& ptrReturnFns,const FlatStrMap<char>& arrayNames);
 
 // frameInfo=false skips the frameBytes/frameWords tables (only
 // encodeEhFrame reads them; the object writers and the in-memory

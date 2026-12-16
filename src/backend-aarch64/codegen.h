@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <optional>
 #include <memory>
 #include <set>
 #include <string>
@@ -120,20 +121,20 @@ struct Codegen {
     std::vector<uint32_t> code;
     std::vector<Reloc> relocations;
     std::string functionName; bool isMain=false; bool currentReturnPtr=false; bool currentReturnBool=false; Ty currentReturnType=Ty::I32;
-    const std::unordered_map<std::string,size_t>& functionArities;
-    const std::unordered_set<std::string>& globals;
-    const std::unordered_set<std::string>& externFunctions;
-    const std::unordered_set<std::string>& arrayGlobals;
-    const std::unordered_set<std::string>& boolGlobals;              // globals declared `let g: bool`
-    const std::unordered_map<std::string,uint32_t>& arrayLengths;   // declared lengths of fixed-size global arrays (incl. extern declarations)
+    const FlatStrMap<size_t>& functionArities;
+    const FlatStrMap<char>& globals;
+    const FlatStrMap<char>& externFunctions;
+    const FlatStrMap<char>& arrayGlobals;
+    const FlatStrMap<char>& boolGlobals;              // globals declared `let g: bool`
+    const FlatStrMap<uint32_t>& arrayLengths;   // declared lengths of fixed-size global arrays (incl. extern declarations)
     // v0.23.31-dev: the full dimension list of every file-scope array,
     // outermost first. `arrayLengths` answers only the outer length — all a
     // one-dimensional array ever needed — while a subscript on a subscript
     // needs the inner ones too, for both the stride and the bound.
-    const std::unordered_map<std::string,std::vector<uint32_t>>& globalArrayDims;
+    const FlatStrMap<const std::vector<uint32_t>*>& globalArrayDims;
     // v0.23.51-dev: the names of thread-local globals, so a global address can
     // be emitted as a TPIDR_EL0-relative access instead of a .data/.bss one.
-    const std::unordered_set<std::string>& tlsGlobals;
+    const FlatStrMap<char>& tlsGlobals;
     bool hasTls=false;
     // v0.23.2-dev (P3.2): declared types. These used to be a pile of booleans
     // (boolGlobals, functionParamPointers, functionParamBools, pointerReturn-
@@ -145,19 +146,59 @@ struct Codegen {
     // holds by reference. The tables outlive every Codegen instance
     // (compileProgram locals), and nothing in Codegen writes to them — every
     // use is a find/count/at read.
-    const std::unordered_map<std::string,Ty>& globalTypes;          // global name -> type (element type for an array)
-    const std::unordered_map<std::string,std::vector<Ty>>& argTypes; // function name -> parameter types
-    const std::unordered_map<std::string,Ty>& returnTypes;          // function name -> return type
+    const FlatStrMap<Ty>& globalTypes;          // global name -> type (element type for an array)
+    const FlatStrMap<const std::vector<Ty>*>& argTypes; // function name -> parameter types
+    const FlatStrMap<Ty>& returnTypes;          // function name -> return type
     // v0.23.37-dev: the signature of every fn-pointer global, so a call
     // through a global callee can be checked and staged like a typed one.
-    const std::unordered_map<std::string,FuncSig>& globalFuncSig;
-    std::map<int,Ty> slotTypes;                           // frame slot -> declared type
+    const FlatStrMap<const FuncSig*>& globalFuncSig;
+    // Frame-slot tables (2026-12-16 cold codegen round 3):
+    // slots are dense small ints (params then locals, never
+    // reused), so a direct-indexed optional array replaces
+    // ten std::map<int,...> whose every entry was a red-
+    // black node allocation per parameter/local. Sixteen
+    // entries ride inline (most functions); larger frames
+    // spill to a vector grown to the highest slot. The one
+    // non-dense user is highArrayBase, whose token slots
+    // start at kHighArraySlotBase -- its vector grows to
+    // that index, which only high-array functions pay.
+    template<typename T>
+    struct SlotTable {
+        static constexpr size_t kInline=16;
+        std::optional<T> inl[kInline];
+        std::vector<std::optional<T>> over;
+        size_t n=0;
+        std::optional<T>& cell(int slot){
+            if((size_t)slot<kInline)return inl[slot];
+            if(over.size()<=(size_t)slot)over.resize((size_t)slot+1);
+            return over[slot];
+        }
+        const std::optional<T>* cellIf(int slot) const {
+            if(slot<0)return nullptr;
+            if((size_t)slot<kInline)return &inl[slot];
+            if((size_t)slot>=over.size())return nullptr;
+            return &over[slot];
+        }
+        T& operator[](int slot){
+            std::optional<T>& c=cell(slot);
+            if(!c){c.emplace();++n;}
+            return *c;
+        }
+        const T* find(int slot) const {
+            const std::optional<T>* c=cellIf(slot);
+            return (c&&*c)?&**c:nullptr;
+        }
+        size_t count(int slot) const {return find(slot)?1:0;}
+        const T& at(int slot) const {return *find(slot);}
+        size_t size() const {return n;}
+    };
+    SlotTable<Ty> slotTypes;                              // frame slot -> declared type
     // v0.23.37-dev: a fn-pointer local/parameter carries its signature beside
     // the storage type Ty::Ptr, keyed by its frame slot; slotIsFunc marks which
     // slots those are (a plain ptr slot is absent from both).
-    std::map<int,FuncSig> slotFuncSig;
-    std::map<int,bool> slotIsFunc;
-    std::map<int,Ty> slotElemTypes;                       // frame slot -> element type of a local array
+    SlotTable<FuncSig> slotFuncSig;
+    SlotTable<bool> slotIsFunc;
+    SlotTable<Ty> slotElemTypes;                       // frame slot -> element type of a local array
     bool shared=false;
     bool injectInit=false;
     std::string initSymbol;
@@ -200,7 +241,13 @@ struct Codegen {
     // stack exhaustion under ASAN. The answer depends only on the node, and AST
     // nodes are stable for the whole codegen pass, so the second visit reads it
     // from here. Pure memoisation: no decision changes.
-    mutable std::unordered_map<const Expr*,Ty> exprTypeCache;
+    // Direct-mapped inline memo (round 3): the unordered_map
+    // allocated a node per expression node visited. Sixty-
+    // four slots, pointer-hash indexed, collisions simply
+    // recompute -- exprTypeUncached is pure, so eviction
+    // changes no answer.
+    struct ExprTypeCell { const Expr* key=nullptr; Ty ty=Ty::I32; };
+    mutable ExprTypeCell exprTypeCache[64];
     unsigned genDepth=0;
     // --bounds-check: emit a run-time range test before every dynamic index
     // into a fixed-size array. Off by default, so an ordinary build emits the
@@ -220,17 +267,17 @@ struct Codegen {
     // Hash signature tables, like Sema's (see sema.h); tables
     // with no reader here (extern globals, pointer/bool-return
     // sets, per-parameter flag maps) are not passed.
-    Codegen(std::string name,const std::unordered_map<std::string,size_t>& arities,const std::unordered_set<std::string>& globalNames,
-            const std::unordered_set<std::string>& externalFunctions,
-            const std::unordered_set<std::string>& arrayNames,
-            const std::unordered_set<std::string>& boolGlobalNames,
-            const std::unordered_map<std::string,uint32_t>& arrayLengthMap,
-            const std::unordered_map<std::string,std::vector<uint32_t>>& arrayDimsMap,
-            const std::unordered_map<std::string,Ty>& globalTypeMap,
-            const std::unordered_map<std::string,std::vector<Ty>>& argTypeMap,
-            const std::unordered_map<std::string,Ty>& returnTypeMap,
-            const std::unordered_map<std::string,FuncSig>& globalFuncSigMap,
-            const std::unordered_set<std::string>& tlsGlobalNames,
+    Codegen(std::string name,const FlatStrMap<size_t>& arities,const FlatStrMap<char>& globalNames,
+            const FlatStrMap<char>& externalFunctions,
+            const FlatStrMap<char>& arrayNames,
+            const FlatStrMap<char>& boolGlobalNames,
+            const FlatStrMap<uint32_t>& arrayLengthMap,
+            const FlatStrMap<const std::vector<uint32_t>*>& arrayDimsMap,
+            const FlatStrMap<Ty>& globalTypeMap,
+            const FlatStrMap<const std::vector<Ty>*>& argTypeMap,
+            const FlatStrMap<Ty>& returnTypeMap,
+            const FlatStrMap<const FuncSig*>& globalFuncSigMap,
+            const FlatStrMap<char>& tlsGlobalNames,
             bool sharedObject,bool injectInitCall,std::string initSym,bool runtimeBoundsCheck=false,bool debugLine=false,bool compactFrames=false)
         :functionName(std::move(name)),isMain(functionName=="main"&&!sharedObject),functionArities(arities),globals(globalNames),
          externFunctions(externalFunctions),arrayGlobals(arrayNames),boolGlobals(boolGlobalNames),
@@ -239,10 +286,43 @@ struct Codegen {
          globalTypes(globalTypeMap),argTypes(argTypeMap),returnTypes(returnTypeMap),globalFuncSig(globalFuncSigMap),
          shared(sharedObject),
          injectInit(injectInitCall),initSymbol(std::move(initSym)),boundsCheck(runtimeBoundsCheck),emitLineInfo(debugLine),compact(compactFrames) {}
-    std::vector<std::map<std::string,int>> scopes;
-    std::map<int,bool> pointerSlots;
-    std::map<int,bool> boolSlots;              // frame slots holding a bool (stored as a 4-byte i32 0/1)
-    std::map<int,uint32_t> localArrayLength;   // frame slot -> element count for local i32[N] arrays
+    struct Scope {
+        // Bindings in declaration order, names viewed into
+        // the AST (params/locals outlive the pass). Lookup
+        // scans newest-first, so a repeated parameter name
+        // resolves to its last binding -- the overwrite
+        // the old std::map gave. A scope past 64 bindings
+        // grows a hash index so a huge generated function
+        // stays near-linear; bind keeps it current.
+        std::vector<std::pair<std::string_view,int>> entries;
+        std::unordered_map<std::string_view,int> index;
+        bool indexed=false;
+        void bind(std::string_view name,int slot){
+            entries.emplace_back(name,slot);
+            if(indexed)index[name]=slot;
+            else if(entries.size()>64){
+                indexed=true;
+                index.reserve(entries.size()*2);
+                for(const auto& e:entries)index[e.first]=e.second;
+            }
+        }
+        int findSlot(std::string_view name) const {
+            if(indexed){
+                auto it=index.find(name);
+                return it==index.end()?-1:it->second;
+            }
+            for(auto it=entries.rbegin();it!=entries.rend();++it)
+                if(it->first==name)return it->second;
+            return -1;
+        }
+        size_t count(std::string_view name) const {
+            return findSlot(name)>=0?1:0;
+        }
+    };
+    std::vector<Scope> scopes;
+    SlotTable<bool> pointerSlots;
+    SlotTable<bool> boolSlots;              // frame slots holding a bool (stored as a 4-byte i32 0/1)
+    SlotTable<uint32_t> localArrayLength;   // frame slot -> element count for local i32[N] arrays
     // v0.23.84-dev (limits batch 2): the high-array area. A local array
     // that does not fit the low slots (0..3999) is laid out above the
     // historical 8192-byte frame instead — its bytes start at 8192 +
@@ -257,11 +337,11 @@ struct Codegen {
     // accidentally treated it as a storage slot would fail loudly on the
     // loadVar range check instead of addressing the wrong bytes.
     uint32_t highArrayBytes=0;
-    std::map<int,uint32_t> highArrayBase;
+    SlotTable<uint32_t> highArrayBase;
     static constexpr int kHighArraySlotBase=10000;
     uint32_t arrayBaseOff(int slot) const {
-        auto it=highArrayBase.find(slot);
-        return it==highArrayBase.end()?(uint32_t)slot*8:it->second;
+        const uint32_t* it=highArrayBase.find(slot);
+        return it?*it:(uint32_t)slot*8;
     }
     // v0.23.31-dev: frame slot -> the local array's dimension list. A
     // one-dimensional array's list has one entry, equal to the length above;
@@ -269,14 +349,14 @@ struct Codegen {
     // the length above carries) and the rest are what a second subscript
     // needs. Only multi-dimensional arrays are ever looked up here — the
     // one-dimensional paths read the length and stop.
-    std::map<int,std::vector<uint32_t>> slotDims;
+    SlotTable<std::vector<uint32_t>> slotDims;
     // v0.23.36-dev: frame slot -> total element count of an ARRAY PARAMETER.
     // Deliberately NOT localArrayLength: gen(Var) keys off localArrayLength.count(slot)
     // to decide whether a bare `a` is the array's own address (local) or the caller's
     // pointer value (parameter, which decays). Putting a parameter here would make `a`
     // resolve to the frame slot instead of the array the caller passed — a silent
     // semantic break. This map is consulted only by the bounds-check sites.
-    std::map<int,uint32_t> paramArrayLength;
+    SlotTable<uint32_t> paramArrayLength;
     int nextSlot=0, nextTemp=0;
     // continue sites are patched after the body: a while loop sends them back
     // to the condition, a for loop to its step (see Stmt::For).
@@ -303,10 +383,10 @@ struct Codegen {
         if(r!=nextTemp-1)throw Error("internal compiler error: temporary registers released out of order");
         --nextTemp;
     }
-    int lookup(const std::string& name) const {
+    int lookup(std::string_view name) const {
         for(auto it=scopes.rbegin();it!=scopes.rend();++it){
-            auto found=it->find(name);
-            if(found!=it->end())return found->second;
+            const int found=it->findSlot(name);
+            if(found>=0)return found;
         }
         return -1;
     }
@@ -388,17 +468,17 @@ struct Codegen {
     // The declared type of a frame slot (a parameter, a local, or — for a local
     // array — the ptr that is its frame address).
     Ty slotType(int slot) const {
-        auto it=slotTypes.find(slot);
-        return it==slotTypes.end()?Ty::I32:it->second;
+        const Ty* it=slotTypes.find(slot);
+        return it?*it:Ty::I32;
     }
     // The element type of an indexable name: a local T[N], a fixed-size global,
     // a pointer slot's element, or i32 for `p[i]` on an untyped ptr (the
     // existing one-i32-stride behaviour).
-    Ty elementTypeOf(const std::string& name) const {
+    Ty elementTypeOf(std::string_view name) const {
         const int slot=lookup(name);
         if(slot>=0){
-            auto it=slotElemTypes.find(slot);
-            if(it!=slotElemTypes.end())return it->second;
+            const Ty* it=slotElemTypes.find(slot);
+            if(it)return *it;
             // v0.23.34-dev: a ptr<S> indexes at sizeof(S), the same stride
             // emitElemAddr gives it, so `p[1].a` on a ptr<V3> reads the field
             // of the second V3 and not of the i32 four bytes in.
@@ -406,29 +486,29 @@ struct Codegen {
             if(tyIsPtrToStruct(st))return Ty::ofStruct(st.sid);
             return Ty::I32;
         }
-        auto it=globalTypes.find(name);
-        return it==globalTypes.end()?Ty::I32:it->second;
+        const Ty* it=globalTypes.find(name);
+        return it?*it:Ty::I32;
     }
     // v0.23.29-dev: `arrayFieldOf` (a free function just above structFieldOf)
     // tells a struct array field element access `s.xs[i]` apart from a plain
     // scalar/struct field access and from a named-array Index (whose base is
     // the index expression, never a Field). It is defined outside this class
     // because both Sema and Codegen need it.
-    Ty globalTypeOf(const std::string& name) const {
-        auto it=globalTypes.find(name);
-        return it==globalTypes.end()?Ty::I32:it->second;
+    Ty globalTypeOf(std::string_view name) const {
+        const Ty* it=globalTypes.find(name);
+        return it?*it:Ty::I32;
     }
-    Ty returnTypeOf(const std::string& name) const {
-        auto it=returnTypes.find(name);
-        return it==returnTypes.end()?Ty::I32:it->second;
+    Ty returnTypeOf(std::string_view name) const {
+        const Ty* it=returnTypes.find(name);
+        return it?*it:Ty::I32;
     }
     // up through the scope stack, so shadowing picks the innermost declaration)
     // or a fixed-size global. Returns 0 when the name is not a known array.
-    uint32_t arrayLengthOf(const std::string& name) const {
+    uint32_t arrayLengthOf(std::string_view name) const {
         const int slot=lookup(name);
-        if(slot>=0){auto it=localArrayLength.find(slot);return it==localArrayLength.end()?0:it->second;}
-        auto length=arrayLengths.find(name);
-        return length==arrayLengths.end()?0:length->second;
+        if(slot>=0){const uint32_t* it=localArrayLength.find(slot);return it?*it:0;}
+        const uint32_t* length=arrayLengths.find(name);
+        return length?*length:0;
     }
     // Reject constant out-of-bounds indexes before code generation. The
     // length-taking overload is the one the field-array sites call; the
@@ -443,14 +523,13 @@ struct Codegen {
     // slots or a global's declaration — or null when the name is not a
     // fixed-length array (a scalar, a ptr), which is every shape its callers
     // have already refused with a message of their own.
-    const std::vector<uint32_t>* arrayDimsOf(const std::string& name) const {
+    const std::vector<uint32_t>* arrayDimsOf(std::string_view name) const {
         const int slot=lookup(name);
         if(slot>=0){
-            auto it=slotDims.find(slot);
-            return it==slotDims.end()?nullptr:&it->second;
+            return slotDims.find(slot);
         }
-        auto it=globalArrayDims.find(name);
-        return it==globalArrayDims.end()?nullptr:&it->second;
+        const std::vector<uint32_t>* const* it=globalArrayDims.find(name);
+        return it?*it:nullptr;
     }
     // v0.23.31-dev: what a subscript chain says about the array it starts
     // from — the twin of Sema's indexChainOf, so codegen's answers cannot
@@ -488,7 +567,7 @@ struct Codegen {
         if(n->k!=Expr::Index)return "";
         return n->name.empty()?n->a->name:n->name;
     }
-    void checkArrayBounds(const std::string& name,const Expr& index){
+    void checkArrayBounds(std::string_view name,const Expr& index){
         checkArrayBounds(arrayLengthOf(name),index);
     }
     // Run-time range test for an index whose value is not a compile-time
@@ -525,7 +604,7 @@ struct Codegen {
         emit(brk(1));
         patchCond(at,3,(int)code.size());        // 3 = LO/CC: unsigned < length, skip the trap
     }
-    void emitBoundsCheck(const std::string& name,const Expr& index,int idxReg){
+    void emitBoundsCheck(std::string_view name,const Expr& index,int idxReg){
         emitBoundsCheck(arrayLengthOf(name),index,idxReg);
     }
     // The type of an expression, from the declared types of the slots, globals
@@ -553,10 +632,12 @@ struct Codegen {
         }
     }
     Ty exprType(const Expr& e) const {
-        const auto it=exprTypeCache.find(&e);
-        if(it!=exprTypeCache.end())return it->second;
+        ExprTypeCell& cell=exprTypeCache[
+            (reinterpret_cast<uintptr_t>(&e)>>4)&63];
+        if(cell.key==&e)return cell.ty;
         const Ty t=exprTypeUncached(e);
-        exprTypeCache[&e]=t;
+        cell.key=&e;
+        cell.ty=t;
         return t;
     }
     Ty exprTypeUncached(const Expr& e) const {
@@ -597,7 +678,7 @@ struct Codegen {
                     return slotType(slot);
                 }
                 if(arrayGlobals.count(e.name))return Ty::Ptr;         // likewise for a global array
-                if(globalTypes.count(e.name))return globalTypes.at(e.name);
+                if(const Ty* gt=globalTypes.find(e.name))return *gt;
                 // A non-extern function name in a non-call position is its address (ptr).
                 if(functionArities.count(e.name)&&!externFunctions.count(e.name))return Ty::Ptr;
                 return Ty::I32;
@@ -786,8 +867,8 @@ struct Codegen {
         const Expr& target=*e.a;
         if (target.k==Expr::Index) {
             if (!target.name.empty()) {
-                auto global=globalFuncSig.find(target.name);
-                if (global!=globalFuncSig.end()) return &global->second;
+                const FuncSig* const* global=globalFuncSig.find(target.name);
+                if (global) return *global;
             }
             if (target.a && target.a->k==Expr::Field) {
                 const Ty base=exprType(*target.a->a);
@@ -807,11 +888,11 @@ struct Codegen {
     // never a narrower or composite type. The same three-question resolution
     // Sema's checkCall performs; gen repeats it because codegen emits what it
     // verified itself, never what another pass promised.
-    bool indirectCallee(const std::string& name) const {
+    bool indirectCallee(std::string_view name) const {
         // v0.23.82-dev: a static local lives in a mangled global, so the
         // source name must be resolved before the slot/global lookup — the
         // same rename Assign/IndexAssign already go through (resolveName).
-        const std::string rn=resolveName(name);
+        const std::string_view rn=resolveName(name);
         const int slot=lookup(rn);
         if(slot>=0)return !localArrayLength.count(slot)&&slotType(slot)==Ty::Ptr;
         return globals.count(rn)&&!arrayGlobals.count(rn)&&globalTypeOf(rn)==Ty::Ptr;
@@ -820,23 +901,19 @@ struct Codegen {
     // (which keeps the legacy untyped indirect-call behaviour). Mirrors Sema's
     // resolver: a local/parameter reads slotFuncSig by its frame slot; a global
     // reads globalFuncSig by name.
-    const FuncSig* funcSigOf(const std::string& name) const {
+    const FuncSig* funcSigOf(std::string_view name) const {
         // v0.23.82-dev: same static-local rename as indirectCallee — without
         // it callType answers i32 for a static fn scalar and the TypedIR
         // guard aborts any non-i32 use of the call (see [dc64]).
-        const std::string rn=resolveName(name);
+        const std::string_view rn=resolveName(name);
         const int slot=lookup(rn);
         if(slot>=0){
-            auto it=slotIsFunc.find(slot);
-            if(it!=slotIsFunc.end()&&it->second){
-                auto s=slotFuncSig.find(slot);
-                if(s!=slotFuncSig.end())return &s->second;
-            }
+            const bool* it=slotIsFunc.find(slot);
+            if(it&&*it)return slotFuncSig.find(slot);
             return nullptr;
         }
-        auto it=globalFuncSig.find(rn);
-        if(it!=globalFuncSig.end())return &it->second;
-        return nullptr;
+        const FuncSig* const* it=globalFuncSig.find(rn);
+        return it?*it:nullptr;
     }
     bool exprIsPtr(const Expr& e) const { return exprType(e)==Ty::Ptr; }
     bool exprIsBool(const Expr& e) const { return exprType(e)==Ty::Bool; }
@@ -1137,7 +1214,7 @@ struct Codegen {
     // In shared-object mode the symbol is the global's GOT-style address slot: the ADRP/ADD pair
     // targets the slot and one extra LDR X16, [X16] loads the load-time address the dynamic loader
     // stored there through the slot's R_AARCH64_RELATIVE relocation.
-    void emitGlobalAddress(const std::string& name){
+    void emitGlobalAddress(std::string_view name){
         // v0.23.51-dev: thread-local storage, local-exec model. The variable
         // lives at TPIDR_EL0 + offset, where the offset is a link-time constant
         // the linker fills into the MOVZ/MOVK pair below (kRelTlsOff). TPIDR_EL0
@@ -1169,9 +1246,9 @@ struct Codegen {
                 const uint32_t fpBase=claimScratch(128u);
                 for(int r=0;r<live;++r)storeStackOff(r,fpBase+uint32_t(r)*8u,Ty::F64);
                 size_t adrp=code.size();emit(0x90000000u);   // ADRP X0, descriptor
-                relocations.push_back({uint64_t(adrp)*4,gatTlsSymbol(name),kRelAdrp});
+                relocations.push_back({uint64_t(adrp)*4,gatTlsSymbol(std::string(name)),kRelAdrp});
                 size_t add=code.size();emit(0x91000000u);    // ADD  X0, X0, #:lo12:descriptor
-                relocations.push_back({uint64_t(add)*4,gatTlsSymbol(name),kRelAddLo});
+                relocations.push_back({uint64_t(add)*4,gatTlsSymbol(std::string(name)),kRelAddLo});
                 emit(0xf9400001u);                            // LDR  X1, [X0]  (resolver)
                 emit(0xd63f0020u);                            // BLR  X1
                 emit(0xd53bd050u);                            // MRS  X16, TPIDR_EL0
@@ -1186,10 +1263,10 @@ struct Codegen {
             const size_t mz=code.size(); emit(0xd2800011u);    // MOVZ X17, #0
             emit(0xf2a00011u);                                // MOVK X17, #0, LSL #16
             emit(0x8b110210u);                                // ADD X16, X16, X17
-            relocations.push_back({uint64_t(mz)*4,"__aster_tls_"+name,kRelTlsOff});
+            relocations.push_back({uint64_t(mz)*4,"__aster_tls_"+std::string(name),kRelTlsOff});
             return;
         }
-        const std::string target=shared?gatSymbol(name):name;
+        const std::string target=shared?gatSymbol(std::string(name)):std::string(name);
         size_t adrp=code.size();emit(0x90000000u|(uint32_t(kGlobalBase)));relocations.push_back({uint64_t(adrp)*4,target,kRelAdrp});
         size_t add=code.size();emit(0x91000000u|(uint32_t(kGlobalBase)<<5)|uint32_t(kGlobalBase));relocations.push_back({uint64_t(add)*4,target,kRelAddLo});
         if(shared)emit(0xf9400210u); // LDR X16, [X16]
@@ -1200,13 +1277,13 @@ struct Codegen {
     // its shape with Rd=Rn=dest; the linker's GOT relaxation
     // accepts any register in that shape. TLS keeps the x16
     // route (its resolver sequence ends in x16) plus the MOV.
-    int emitGlobalAddressTo(const std::string& name){
+    int emitGlobalAddressTo(std::string_view name){
         if(tlsGlobals.count(name)){
             emitGlobalAddress(name);
             int d=temp();emit(0xaa1003e0u|uint32_t(d));return d;
         }
         int d=temp();
-        const std::string target=shared?gatSymbol(name):name;
+        const std::string target=shared?gatSymbol(std::string(name)):std::string(name);
         size_t adrp=code.size();emit(0x90000000u|uint32_t(d));relocations.push_back({uint64_t(adrp)*4,target,kRelAdrp});
         size_t add=code.size();emit(0x91000000u|(uint32_t(d)<<5)|uint32_t(d));relocations.push_back({uint64_t(add)*4,target,kRelAddLo});
         if(shared)emit(0xf9400000u|(uint32_t(d)<<5)|uint32_t(d)); // LDR Xd, [Xd]
@@ -1403,10 +1480,12 @@ struct Codegen {
                 {
                     std::string msg="unknown variable: "+e.name;
                     std::vector<std::string> cands;
-                    for(const auto& g:globals)cands.push_back(g);
+                    for(const auto& g:globals.slots)
+                        if(g.used)cands.emplace_back(g.key);
                     std::sort(cands.begin(),cands.end());
                     const size_t arityBase=cands.size();
-                    for(const auto& kv:functionArities)cands.push_back(kv.first);
+                    for(const auto& kv:functionArities.slots)
+                        if(kv.used)cands.emplace_back(kv.key);
                     std::sort(cands.begin()+arityBase,cands.end());
                     const std::string near=nearestFrom(e.name,cands);
                     if(!near.empty())msg+=" (did you mean '"+near+"'?)";
@@ -1708,8 +1787,8 @@ struct Codegen {
                     if(tyIs64(want)&&tyNeedsSignExtend64(rt))emit(0x93407c00u|(uint32_t(d)<<5)|uint32_t(d));
                     return d;
                 }
-                auto sig=functionArities.find(e.name);
-                if(sig==functionArities.end()){
+                const size_t* sig=functionArities.find(e.name);
+                if(!sig){
                     // v0.23.24-dev: the callee is not a function name. It may
                     // still be a ptr variable holding a function's address —
                     // taking one has yielded a ptr since the callback-table
@@ -1742,10 +1821,10 @@ struct Codegen {
                     if(tyIs64(want)&&tyNeedsSignExtend64(rt))emit(0x93407c00u|(uint32_t(d)<<5)|uint32_t(d));
                     return d;
                 }
-                if(sig->second!=e.args.size())throw Error(loc(e.line,e.col,"wrong argument count calling "+e.displayName()+": expected "+std::to_string(sig->second)+", got "+std::to_string(e.args.size())));
+                if(*sig!=e.args.size())throw Error(loc(e.line,e.col,"wrong argument count calling "+e.displayName()+": expected "+std::to_string(*sig)+", got "+std::to_string(e.args.size())));
                 static const std::vector<Ty> noArgTypes;
-                const auto tm=argTypes.find(e.name);
-                const std::vector<Ty>& argT=tm==argTypes.end()?noArgTypes:tm->second;
+                const std::vector<Ty>* const* tm=argTypes.find(e.name);
+                const std::vector<Ty>& argT=tm?**tm:noArgTypes;
                 for(size_t i=0;i<e.args.size();++i){
                     const Ty actual=exprType(*e.args[i]);
                     const Ty expected=i<argT.size()?argT[i]:Ty::I32;
@@ -2485,10 +2564,10 @@ struct Codegen {
                 releaseTemp(r);
                 return;
             }
-            throw Error("cannot index non-array variable: "+name);
+            throw Error("cannot index non-array variable: "+std::string(name));
         }
-        if(!globals.count(name))throw Error("unknown array: "+name);
-        if(!arrayGlobals.count(name))throw Error("cannot index non-array global: "+name);
+        if(!globals.count(name))throw Error("unknown array: "+std::string(name));
+        if(!arrayGlobals.count(name))throw Error("cannot index non-array global: "+std::string(name));
         checkArrayBounds(name,index);
         const int r=gen(index);
         emitBoundsCheck(name,index,r);
@@ -2761,16 +2840,16 @@ struct Codegen {
     // into `reg`. Sema resolved the name to a ptr local or a ptr global;
     // this repeats the resolution, because codegen emits what it verified
     // itself — a check another pass made is a promise, not a fact.
-    void emitCalleeAddr(int reg,const std::string& name){
+    void emitCalleeAddr(int reg,std::string_view name){
         // v0.23.82-dev: same static-local rename as indirectCallee — the
         // value is loaded from the mangled global slot, not the source name.
-        const std::string rn=resolveName(name);
+        const std::string_view rn=resolveName(name);
         const int slot=lookup(rn);
         if(slot>=0){
             if(localArrayLength.count(slot))
-                throw Error("internal error: an indirect callee cannot be an array: "+name);
+                throw Error("internal error: an indirect callee cannot be an array: "+std::string(name));
             if(slotType(slot)!=Ty::Ptr)
-                throw Error("internal error: an indirect callee must be a ptr variable: "+name);
+                throw Error("internal error: an indirect callee must be a ptr variable: "+std::string(name));
             emit(loadVarT(reg,slot,Ty::Ptr));       // LDR Xreg, [SP, #slot*8]
             return;
         }
@@ -2782,7 +2861,7 @@ struct Codegen {
                                                     // must answer the same value.
             return;
         }
-        throw Error("internal error: an indirect callee is not a ptr variable: "+name);
+        throw Error("internal error: an indirect callee is not a ptr variable: "+std::string(name));
     }
     // One call: marshal the arguments, branch, and pick the result up.
     //
@@ -2807,8 +2886,8 @@ struct Codegen {
     // linker to fix.
     int emitCallSeq(const Expr& e,const FuncSig* sig=nullptr,uint32_t sretBytes=0,uint32_t dstSlot=0,bool indirect=false){
         static const std::vector<Ty> noArgTypes;
-        const auto tm=argTypes.find(e.name);
-        const std::vector<Ty>& argT=tm==argTypes.end()?noArgTypes:tm->second;
+        const std::vector<Ty>* const* tm=argTypes.find(e.name);
+        const std::vector<Ty>& argT=tm?**tm:noArgTypes;
         const size_t nargs=e.args.size();
         // v0.23.83-dev (limits batch 1): no argument-count cap — layoutArgs
         // and the offset tables below are sized to the call, and the scratch
@@ -3459,9 +3538,10 @@ struct Codegen {
     // branches that take a name (assignment and indexed assignment) resolve
     // through it before any lookup.
     std::map<std::string,std::string> staticAlias;
-    std::string resolveName(const std::string& n) const {
-        auto it=staticAlias.find(n);
-        return it==staticAlias.end()?n:it->second;
+    std::string_view resolveName(std::string_view n) const {
+        if(staticAlias.empty())return n;
+        auto it=staticAlias.find(std::string(n));
+        return it==staticAlias.end()?n:std::string_view(it->second);
     }
 
     // v0.23.77-dev: a double that must survive a call on the *other* side of
@@ -3628,7 +3708,7 @@ struct Codegen {
                     if(s.expr)emitStructStore(*s.expr);
                     else for(int i=0;i<slots;++i)emit(0xf90003e0u|31u|((uint32_t(slot+i))<<10)); // STR XZR, [SP, #(slot+i)*8] — Rt must be XZR (31), not x0: a struct local is zeroed from the zero register, never from whatever x0 happens to hold
                     slotTypes[slot]=s.ty;pointerSlots[slot]=false;boolSlots[slot]=false;
-                    scopes.back()[s.name]=slot;
+                    scopes.back().bind(s.name,slot);
                     // v0.23.32-dev: a struct local is one variable at its base slot.
                     if(emitLineInfo)debugVars.push_back({s.name,s.ty,slot,false,false,{},s.line});
                 } else if(s.isArray){
@@ -3703,7 +3783,7 @@ struct Codegen {
                                     emit(0xf90003e0u|31u|((uint32_t(slot+i))<<10));
                             }
                         }
-                        pointerSlots[slot]=true;localArrayLength[slot]=s.dims[0];slotDims[slot]=s.dims;slotElemTypes[slot]=elem;scopes.back()[s.name]=slot;
+                        pointerSlots[slot]=true;localArrayLength[slot]=s.dims[0];slotDims[slot]=s.dims;slotElemTypes[slot]=elem;scopes.back().bind(s.name,slot);
                     // v0.23.32-dev: a local array is one variable whose type is an
                     // array of `elem`; its base slot is the address the name decays to.
                     if(emitLineInfo)debugVars.push_back({s.name,elem,slot,false,true,s.dims,s.line,(int)baseOff});
@@ -3745,7 +3825,7 @@ struct Codegen {
                             emit(storeGlobalT(v,Ty::Ptr));      // STR Xv, [X16]
                             releaseTemp(v);
                         }
-                        pointerSlots[slot]=true;localArrayLength[slot]=s.dims[0];slotDims[slot]=s.dims;slotElemTypes[slot]=elem;scopes.back()[s.name]=slot;
+                        pointerSlots[slot]=true;localArrayLength[slot]=s.dims[0];slotDims[slot]=s.dims;slotElemTypes[slot]=elem;scopes.back().bind(s.name,slot);
                     // v0.23.32-dev: a local array is one variable whose type is an
                     // array of `elem`; its base slot is the address the name decays to.
                     if(emitLineInfo)debugVars.push_back({s.name,elem,slot,false,true,s.dims,s.line,(int)baseOff});
@@ -3834,7 +3914,7 @@ struct Codegen {
                     }
                     // The base slot carries the array length; the name decays to a ptr
                     // (its frame address) wherever a value is expected.
-                    pointerSlots[slot]=true;localArrayLength[slot]=s.dims[0];slotDims[slot]=s.dims;slotElemTypes[slot]=elem;scopes.back()[s.name]=slot;
+                    pointerSlots[slot]=true;localArrayLength[slot]=s.dims[0];slotDims[slot]=s.dims;slotElemTypes[slot]=elem;scopes.back().bind(s.name,slot);
                     // v0.23.32-dev: a local array is one variable whose type is an
                     // array of `elem`; its base slot is the address the name decays to.
                     if(emitLineInfo)debugVars.push_back({s.name,elem,slot,false,true,s.dims,s.line,(int)baseOff});
@@ -3867,7 +3947,7 @@ struct Codegen {
                         int v=(s.isBool&&actualBool)?genBool(*s.expr):gen(*s.expr,s.ty);
                         emit(storeVarT(v,slot,s.ty));releaseTemp(v);
                     }
-                    pointerSlots[slot]=s.isPtr;boolSlots[slot]=s.isBool;slotTypes[slot]=s.ty;scopes.back()[s.name]=slot;
+                    pointerSlots[slot]=s.isPtr;boolSlots[slot]=s.isBool;slotTypes[slot]=s.ty;scopes.back().bind(s.name,slot);
                     // v0.23.37-dev: a fn-pointer local keeps its signature,
                     // keyed by frame slot, for an indirect call to consult.
                     if(s.isFunc){slotFuncSig[slot]=s.funcSig;slotIsFunc[slot]=true;}
@@ -3879,10 +3959,10 @@ struct Codegen {
                     if(emitLineInfo)debugVars.push_back({s.name,s.ty,slot,false,false,{},s.line});
                 }
             } else if(s.k==Stmt::Assign){
-                const std::string an=resolveName(s.name);   // v0.23.77-dev: static locals
+                const std::string_view an=resolveName(s.name);   // v0.23.77-dev: static locals
                 int slot=lookup(an);
                 if(slot>=0){
-                    if(localArrayLength.count(slot))throw Error("cannot assign to an array as a whole: "+an);
+                    if(localArrayLength.count(slot))throw Error("cannot assign to an array as a whole: "+std::string(an));
                     if(tyIsStruct(slotType(slot))){
                         emit(addImm(kGlobalBase,31,(uint32_t)slot*8));
                         emitStructStore(*s.expr);
@@ -3891,12 +3971,12 @@ struct Codegen {
                         const bool isBool=boolSlots.count(slot)&&boolSlots.at(slot);
                         const bool actualPtr=exprIsPtr(*s.expr),actualBool=exprIsBool(*s.expr);
                         if(isBool){
-                            if(!actualBool&&!isBoolConstant(*s.expr))throw Error("type mismatch assigning variable: "+an+" (expected bool)");
+                            if(!actualBool&&!isBoolConstant(*s.expr))throw Error("type mismatch assigning variable: "+std::string(an)+" (expected bool)");
                         } else if(isPtr){
                             // v0.23.26-dev: `p = 0;` clears a pointer.
-                            if(!actualPtr&&!isNullConstant(*s.expr))throw Error("type mismatch assigning variable: "+an);
+                            if(!actualPtr&&!isNullConstant(*s.expr))throw Error("type mismatch assigning variable: "+std::string(an));
                         } else {
-                            if(actualPtr||actualBool)throw Error("type mismatch assigning variable: "+an);
+                            if(actualPtr||actualBool)throw Error("type mismatch assigning variable: "+std::string(an));
                         }
                         if(isZeroLiteral(*s.expr)&&!tyIsFloat(slotType(slot))){
                             emit(storeVarT(31,slot,slotType(slot)));
@@ -3907,15 +3987,15 @@ struct Codegen {
                     }
                 }
                 else if(globals.count(an)){
-                    if(arrayGlobals.count(an))throw Error(loc(s.line,s.col,"cannot assign to an array as a whole: "+an));
+                    if(arrayGlobals.count(an))throw Error(loc(s.line,s.col,"cannot assign to an array as a whole: "+std::string(an)));
                     if(tyIsStruct(globalTypeOf(an))){
                         emitGlobalAddress(an);
                         emitStructStore(*s.expr);
                     } else {
                         const bool isBool=boolGlobals.count(an)!=0;
                         const bool actualBool=exprIsBool(*s.expr);
-                        if(isBool&&!actualBool&&!isBoolConstant(*s.expr))throw Error("type mismatch assigning variable: "+an+" (expected bool)");
-                        if(!isBool&&actualBool)throw Error("type mismatch assigning variable: "+an+" (expected i32)");
+                        if(isBool&&!actualBool&&!isBoolConstant(*s.expr))throw Error("type mismatch assigning variable: "+std::string(an)+" (expected bool)");
+                        if(!isBool&&actualBool)throw Error("type mismatch assigning variable: "+std::string(an)+" (expected i32)");
                         if(isZeroLiteral(*s.expr)&&!tyIsFloat(globalTypeOf(an))){
                             emitGlobalAddress(an);emit(storeGlobalT(31,globalTypeOf(an)));
                         }else{
@@ -3924,7 +4004,7 @@ struct Codegen {
                         }
                     }
                 }
-                else throw Error(loc(s.line,s.col,"assignment to unknown variable: "+an));
+                else throw Error(loc(s.line,s.col,"assignment to unknown variable: "+std::string(an)));
             } else if(s.k==Stmt::FieldAssign){
                 // p.f = v : compute the value first (it may clobber x16), then
                 // the field's address, then store through it. A struct-typed
@@ -3940,7 +4020,7 @@ struct Codegen {
                     releaseTemp(v);
                 }
             } else if(s.k==Stmt::IndexAssign){
-                const std::string an=resolveName(s.name);   // v0.23.77-dev: static locals
+                const std::string_view an=resolveName(s.name);   // v0.23.77-dev: static locals
                 // v0.23.34-dev: `p[i] = v` where p is a typed pointer (an array
                 // parameter, or a variable bound to `&arr`) is the localPtr
                 // path below: the base slot holds the address, elementTypeOf
@@ -3952,10 +4032,10 @@ struct Codegen {
                 const int slot=lookup(an);
                 const bool localArray=slot>=0&&localArrayLength.count(slot)!=0;
                 const bool localPtr=slot>=0&&!localArray&&pointerSlots.count(slot)&&pointerSlots.at(slot);
-                if(slot>=0&&!localArray&&!localPtr)throw Error("cannot index non-array variable: "+an);
+                if(slot>=0&&!localArray&&!localPtr)throw Error("cannot index non-array variable: "+std::string(an));
                 if(!localArray&&!localPtr){
-                    if(!globals.count(an))throw Error("assignment to unknown array: "+an);
-                    if(!arrayGlobals.count(an))throw Error("cannot index non-array global: "+an);
+                    if(!globals.count(an))throw Error("assignment to unknown array: "+std::string(an));
+                    if(!arrayGlobals.count(an))throw Error("cannot index non-array global: "+std::string(an));
                 }
                 checkArrayBounds(an,*s.idx);
                 if(exprIsPtr(*s.idx))throw Error("pointer indexing is not supported yet");
@@ -3965,7 +4045,7 @@ struct Codegen {
                 // stores into a `ptr[N]` (which is the point of one), and a
                 // bool no longer lands in an i32 element as the integer 1.
                 if(exprIsPtr(*s.expr)&&elem.k!=Ty::Ptr)
-                    throw Error("type mismatch assigning array element of '"+an+"': expected "+tyNameFull(elem)+", got ptr");
+                    throw Error("type mismatch assigning array element of '"+std::string(an)+"': expected "+tyNameFull(elem)+", got ptr");
                 // v0.23.31-dev: two or more subscripts — the target is the
                 // chain's own address, computed level by level, and the store
                 // goes through it exactly as a one-dimensional element's does.
@@ -4166,7 +4246,7 @@ struct Codegen {
             const Ty pt=f.paramTypes[i];
             const int width=tyIsStruct(pt)?(int)((tySize(pt)+7u)/8u):1;
             if(slot+width>kMaxLocals)throw Error("too many parameters (limit 500, counted in eight-byte slots)");
-            scopes.back()[f.params[i]]=slot;
+            scopes.back().bind(f.params[i],slot);
             // v0.23.32-dev: a parameter is a variable at its own slot; a struct
             // one is named at its first slot, which is its address.
             if(emitLineInfo)debugVars.push_back({f.params[i],pt,slot,true,false,{},f.line});
@@ -4260,7 +4340,7 @@ struct Codegen {
         if(!isMain&&structInMemory(f.retType)){usesStructScratch=true;storeStackOff(8,kSretSlot,Ty::I64);}
         for(size_t i=0;i<f.params.size();++i){
             const Ty pt=f.paramTypes[i];
-            const int pslot=scopes.back()[f.params[i]];
+            const int pslot=scopes.back().findSlot(f.params[i]);
             const uint32_t pbase=uint32_t(pslot)*8u;
             if(tyIsFloat(pt)){
                 if(lay.fp[i]>=0){
