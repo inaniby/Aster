@@ -968,9 +968,12 @@ struct CacheWriter {
         buf.append(p, n);
         if (hashing && buf.size() >= 16384) flushHash();
     }
-    void enableIntern() {
+    void enableIntern(size_t reserveHint = 32768) {
         intern = true;
-        internIds.reserve(32768);
+        // Fragment payloads average ~3 KB; reserving 32k buckets
+        // per fragment store was pure allocation churn (369x per
+        // cold build). Big payloads keep the large reserve.
+        internIds.reserve(reserveHint);
     }
     // LEB128 varints (phase 2): the fixed-width form made the
     // bootstrap AST payload 92 MB (every Expr node carried
@@ -14085,6 +14088,10 @@ struct TApkCache {
     std::shared_ptr<std::map<std::string, ResidentFileStat>>
         hashMemo;
     bool resident = false;
+    // store() creates the cache dir once per cache object, not
+    // once per entry (369 degrade fragments per cold build).
+    std::mutex dirMutex;
+    bool dirReady = false;
 
     // Whole-file read at fread speed (phase 2), sized up front
     // (phase 3: append-growth recopied multi-MB payloads).
@@ -14220,7 +14227,8 @@ struct TApkCache {
         return ::stat(path.c_str(), &st) == 0 && st.st_size > 32;
     }
     bool load(const std::string& kind, const std::string& key,
-              std::string& payload) {
+              std::string& payload,
+              std::string* tagOut = nullptr) {
         if (!enabled) return false;
         // Resident payload layer: bytes already verified when
         // the parent ingested them; no file read, no integrity
@@ -14231,6 +14239,7 @@ struct TApkCache {
             auto it = memPayloads->find(kind + "|" + key);
             if (it != memPayloads->end()) {
                 payload = it->second;
+                if (tagOut) *tagOut = cacheHashHex(payload);
                 hits++;
                 return true;
             }
@@ -14272,15 +14281,23 @@ struct TApkCache {
             payload.clear();
             return false;
         }
+        if (tagOut) *tagOut = storedTag;
         hits++;
         return true;
     }
     void store(const std::string& kind, const std::string& key,
-               const std::string& payload) {
+               const std::string& payload,
+               const std::string& precomputedTag = "") {
         if (!enabled) return;
-        std::error_code ec;
-        std::filesystem::create_directories(dir, ec);
-        if (ec) return;
+        {
+            std::lock_guard<std::mutex> lock(dirMutex);
+            if (!dirReady) {
+                std::error_code ec;
+                std::filesystem::create_directories(dir, ec);
+                if (ec) return;
+                dirReady = true;
+            }
+        }
         const std::string path = pathFor(kind, key);
         const std::string tmp =
             path + ".tmp" + std::to_string((long)::getpid()) +
@@ -14291,7 +14308,10 @@ struct TApkCache {
             std::FILE* out = std::fopen(tmp.c_str(), "wb");
             if (!out) return;
             std::string header = "ASTER-T-CACHE-2\n" +
-                                 cacheHashHex(payload) + "\n";
+                                 (precomputedTag.empty()
+                                      ? cacheHashHex(payload)
+                                      : precomputedTag) +
+                                 "\n";
             bool ok =
                 std::fwrite(header.data(), 1, header.size(),
                             out) == header.size() &&
@@ -16048,11 +16068,11 @@ static bool residentIngestPayload(TResidentStore& store,
         P7DegradeFragment fragment;
         cacheDeser(reader, fragment);
         if (!reader.done()) return false;
-        CacheWriter fw;
-        fw.startHash();
-        cacheSer(fw, fragment);
+        // Fragment result hash = hash of the stored (interned)
+        // payload bytes; the compute/load paths produce the same
+        // value without re-serialising the fragment.
         store.fragments[key] = {std::move(fragment),
-                                fw.finishHash()};
+                                cacheHashHex(payload)};
         return true;
     }
     if (kind == "derive-peers") {
@@ -18020,9 +18040,26 @@ static P7DegradeResult p7DegradeLeaves(
     // invalidates only its fragment (a signature/model change
     // changes the maps fingerprint and invalidates all, which is
     // correct: resolution everywhere may see it).
-    std::map<std::string, std::string> holderByTarget;
+    auto holderByTarget =
+        std::make_shared<std::map<std::string, std::string>>();
     for (const auto& kv : out.holderBinary)
-        holderByTarget[out.tClassBinary[kv.first]] = kv.second;
+        (*holderByTarget)[out.tClassBinary[kv.first]] = kv.second;
+    // embeddedInline indexes, built once (cold-degrade2): the
+    // per-method linear scan, the per-fragment std::set rebuild
+    // (369 copies of the whole set) and the per-class prefix scan
+    // in fragment-key material all walked the full list per class.
+    // Sorted copy gives each owner's entries as one prefix range;
+    // key material therefore lists them sorted instead of in
+    // lowering order -- fragment keys change once, results do not.
+    std::unordered_set<std::string> embeddedInlineSet;
+    std::vector<std::string> embeddedInlineSorted;
+    if (lowering) {
+        embeddedInlineSet.insert(lowering->embeddedInline.begin(),
+                                 lowering->embeddedInline.end());
+        embeddedInlineSorted = lowering->embeddedInline;
+        std::sort(embeddedInlineSorted.begin(),
+                  embeddedInlineSorted.end());
+    }
     std::map<std::string, std::string> symbolReturnDesc;
     if (lowering)
         for (const auto& fn : lowering->functions)
@@ -18067,6 +18104,49 @@ static P7DegradeResult p7DegradeLeaves(
             const std::shared_ptr<
                 aster::dex::TjSharedViewCache>& viewCache) {
             P7DegradeFragment frag;
+            // Per-fragment shared context pieces (cold-degrade2):
+            // class imports, nested types and the owner's .t
+            // fields were recomputed / deep-copied for every leaf
+            // (tFieldsOf walks the whole base chain each time).
+            const std::vector<std::string> classImports =
+                p7ImportsOf(cls.annotations);
+            std::shared_ptr<const std::map<std::string, std::string>>
+                sharedNestedTypes;
+            {
+                auto nit = out.nestedTypesByOwner.find(cls.name);
+                if (nit != out.nestedTypesByOwner.end() &&
+                    !nit->second.empty())
+                    sharedNestedTypes = std::make_shared<
+                        const std::map<std::string, std::string>>(
+                        nit->second);
+            }
+            using SharedFields = std::pair<
+                std::shared_ptr<const std::map<std::string, std::string>>,
+                std::shared_ptr<const std::map<std::string, bool>>>;
+            auto shareFields = [&](const aster::TClassDecl& ownerCls)
+                -> SharedFields {
+                auto fields = tFieldsOf(ownerCls);
+                return {std::make_shared<
+                            const std::map<std::string, std::string>>(
+                            std::move(fields.first)),
+                        std::make_shared<
+                            const std::map<std::string, bool>>(
+                            std::move(fields.second))};
+            };
+            // Leaf owners resolve through byName (last duplicate
+            // wins), member injection through cls itself; cache
+            // both shapes separately to keep that exact.
+            std::map<std::string, SharedFields> leafFieldsByOwner;
+            auto leafFields = [&](const std::string& owner)
+                -> const SharedFields& {
+                auto it = leafFieldsByOwner.find(owner);
+                if (it == leafFieldsByOwner.end())
+                    it = leafFieldsByOwner
+                             .emplace(owner,
+                                      shareFields(*byName.at(owner)))
+                             .first;
+                return it->second;
+            };
             auto pushWholeLeaf = [&](P7Leaf& leaf) {
                 leaf.throwsUnconditionally =
                     leaf.stmts.size() == 1 && leaf.stmts[0] &&
@@ -18144,9 +18224,9 @@ static P7DegradeResult p7DegradeLeaves(
             ctx.tClassBinary = sharedTClassBinary;
             ctx.ownerTName = cls.name;
             ctx.ownerBinary = ownerBinary;
-            ctx.imports = p7ImportsOf(cls.annotations);
-            ctx.nestedTypes = p7MapGet(out.nestedTypesByOwner, cls.name);
-            auto fields = tFieldsOf(cls);
+            ctx.imports = classImports;
+            ctx.nestedTypes = sharedNestedTypes;
+            auto fields = shareFields(cls);
             ctx.tFields = fields.first;
             ctx.tFieldStatic = fields.second;
             ctx.anonSeed = ownerBinary + "$members";
@@ -18220,7 +18300,8 @@ static P7DegradeResult p7DegradeLeaves(
                 std::string rd = decl.hasType
                     ? aster::dex::javaTypeDescriptor(
                           decl.type, ctx.imports, table,
-                          out.tClassBinary, err, ctx.nestedTypes)
+                          out.tClassBinary, err,
+                          ctx.nestedTypesOrEmpty())
                     : "V";
                 if (rd.empty()) continue;
                 std::string desc = "(";
@@ -18229,7 +18310,8 @@ static P7DegradeResult p7DegradeLeaves(
                     std::string pd =
                         aster::dex::javaTypeDescriptor(
                             param.type, ctx.imports, table,
-                            out.tClassBinary, err, ctx.nestedTypes);
+                            out.tClassBinary, err,
+                            ctx.nestedTypesOrEmpty());
                     if (pd.empty() || pd == "V") { ok = false; break; }
                     if (param.isVarArgs) pd = "[" + pd;
                     desc += pd;
@@ -18269,8 +18351,6 @@ static P7DegradeResult p7DegradeLeaves(
             return n;
         };
     {
-        std::vector<std::string> classImports =
-            p7ImportsOf(cls.annotations);
         for (const auto& member : cls.members) {
             if (member.kind == aster::TMemberKind::Field) {
                 if (member.field.hasInit && member.field.init &&
@@ -18302,10 +18382,7 @@ static P7DegradeResult p7DegradeLeaves(
                 if (lowering) {
                     std::string key = cls.name + "." + method.name +
                         "@" + std::to_string(method.pos.line);
-                    bool inlineOnly = false;
-                    for (const auto& k : lowering->embeddedInline)
-                        if (k == key) inlineOnly = true;
-                    if (inlineOnly) continue;
+                    if (embeddedInlineSet.count(key)) continue;
                 }
                 bool isStatic = p7HasAnn(method.annotations, "静态");
                 std::vector<std::string> imports = classImports;
@@ -18486,10 +18563,26 @@ static P7DegradeResult p7DegradeLeaves(
                      ? "single-code"
                      : (entry.leaf.isBlock ? "code-block"
                                            : "single-line")});
-        std::set<std::string> inlineKeys(
-            lowering->embeddedInline.begin(),
-            lowering->embeddedInline.end());
-        (void)inlineKeys;
+        // Member lookup index (cold-degrade2): each synthetic
+        // record linearly scanned cls.members for its enclosing
+        // member. First-in-declaration-order wins, exactly as
+        // the scan's break did (event blocks indexed apart).
+        std::unordered_map<std::string, const aster::TMember*>
+            memberByName;
+        std::unordered_map<std::string, const aster::TMember*>
+            eventByName;
+        if (!syntheticRecords.empty())
+        for (const auto& member : cls.members) {
+            if (member.kind == aster::TMemberKind::Method)
+                memberByName.emplace(member.method.name, &member);
+            else if (member.kind == aster::TMemberKind::Property)
+                memberByName.emplace(member.property.name, &member);
+            else if (member.kind == aster::TMemberKind::Field)
+                memberByName.emplace(member.field.name, &member);
+            else if (member.kind == aster::TMemberKind::EventBlock)
+                eventByName.emplace(member.eventBlock.eventName,
+                                    &member);
+        }
         for (const auto& indexed : syntheticRecords) {
             const aster::TCodeLeafRecord& record = *indexed.second;
             const int recordIndex = indexed.first;
@@ -18528,26 +18621,22 @@ static P7DegradeResult p7DegradeLeaves(
             const std::vector<aster::TStmtPtr>* body = nullptr;
             bool isStatic = false;
             std::string returnTypeName;
-            std::vector<std::string> imports =
-                p7ImportsOf(cls.annotations);
+            std::vector<std::string> imports = classImports;
             if (record.member.rfind("事件 ", 0) == 0) {
                 std::string eventName = record.member.substr(7);
-                for (const auto& member : cls.members) {
-                    if (member.kind !=
-                            aster::TMemberKind::EventBlock ||
-                        member.eventBlock.eventName != eventName)
-                        continue;
+                auto eit = eventByName.find(eventName);
+                if (eit != eventByName.end()) {
+                    const aster::TMember& member = *eit->second;
                     body = &member.eventBlock.body;
                     if (member.eventBlock.hasReturnType)
                         returnTypeName = p7TypeNameOf(
                             member.eventBlock.returnType);
-                    break;
                 }
             } else {
-                for (const auto& member : cls.members) {
-                    if (member.kind ==
-                            aster::TMemberKind::Method &&
-                        member.method.name == record.member) {
+                auto mit = memberByName.find(record.member);
+                if (mit != memberByName.end()) {
+                    const aster::TMember& member = *mit->second;
+                    if (member.kind == aster::TMemberKind::Method) {
                         body = &member.method.body;
                         isStatic = p7HasAnn(
                             member.method.annotations, "静态");
@@ -18557,11 +18646,8 @@ static P7DegradeResult p7DegradeLeaves(
                         if (member.method.hasReturnType)
                             returnTypeName = p7TypeNameOf(
                                 member.method.returnType);
-                        break;
-                    }
-                    if (member.kind ==
-                            aster::TMemberKind::Property &&
-                        member.property.name == record.member) {
+                    } else if (member.kind ==
+                               aster::TMemberKind::Property) {
                         body = &member.property.body;
                         for (const auto& imp : p7ImportsOf(
                                  member.property.annotations))
@@ -18571,13 +18657,10 @@ static P7DegradeResult p7DegradeLeaves(
                             member.property.hasReturnType)
                             returnTypeName = p7TypeNameOf(
                                 member.property.returnType);
-                        break;
-                    }
-                    if (member.kind == aster::TMemberKind::Field &&
-                        member.field.name == record.member) {
+                    } else if (member.kind ==
+                               aster::TMemberKind::Field) {
                         isStatic = p7HasAnn(
                             member.field.annotations, "静态");
-                        break;
                     }
                 }
             }
@@ -18754,10 +18837,23 @@ static P7DegradeResult p7DegradeLeaves(
         ctx.isStatic = leaf.isStatic;
         ctx.params = leaf.params;
         ctx.returnDesc = leaf.returnDesc;
-        auto fields = tFieldsOf(*byName.at(leaf.owner));
+        const SharedFields& fields = leafFields(leaf.owner);
         ctx.tFields = fields.first;
         ctx.tFieldStatic = fields.second;
-        ctx.nestedTypes = p7MapGet(out.nestedTypesByOwner, leaf.owner);
+        ctx.nestedTypes =
+            leaf.owner == cls.name
+                ? sharedNestedTypes
+                : [&]() -> std::shared_ptr<
+                      const std::map<std::string, std::string>> {
+                      auto nit =
+                          out.nestedTypesByOwner.find(leaf.owner);
+                      if (nit == out.nestedTypesByOwner.end() ||
+                          nit->second.empty())
+                          return nullptr;
+                      return std::make_shared<
+                          const std::map<std::string, std::string>>(
+                          nit->second);
+                  }();
         // Nest host is the peer (or proxy holder), and generated
         // anonymous/lambda/local classes are seeded from it so
         // they live in the peer package, not the proxy target's
@@ -18813,6 +18909,10 @@ static P7DegradeResult p7DegradeLeaves(
         std::vector<std::string> fragKeys(program.classes.size());
         std::vector<char> fragCacheable(program.classes.size(), 0);
         std::vector<char> fragLoaded(program.classes.size(), 0);
+        // Fragment result hashes (payload-byte hash), filled by
+        // whichever path produced the fragment; see fingerprint
+        // assembly below.
+        std::vector<std::string> fragHashes(program.classes.size());
         for (size_t ci = 0; ci < program.classes.size(); ci++) {
             const aster::TClassDecl& cls = program.classes[ci];
             const int occ = occurrence[cls.name]++;
@@ -18845,10 +18945,14 @@ static P7DegradeResult p7DegradeLeaves(
                 }
                 if (lowering) {
                     const std::string prefix = cls.name + ".";
-                    for (const std::string& k :
-                         lowering->embeddedInline)
-                        if (k.rfind(prefix, 0) == 0)
-                            material += "|inline:" + k;
+                    auto rangeBegin = std::lower_bound(
+                        embeddedInlineSorted.begin(),
+                        embeddedInlineSorted.end(), prefix);
+                    for (auto kit = rangeBegin;
+                         kit != embeddedInlineSorted.end() &&
+                         kit->rfind(prefix, 0) == 0;
+                         ++kit)
+                        material += "|inline:" + *kit;
                     for (const auto& indexed : syntheticRecords) {
                         const aster::TCodeLeafRecord& record =
                             *indexed.second;
@@ -18880,8 +18984,6 @@ static P7DegradeResult p7DegradeLeaves(
         // Resident daemon: move live fragments (and their
         // result hashes) out of the parent store serially;
         // only the misses go through the disk load below.
-        std::vector<std::string> residentFragHashes(
-            program.classes.size());
         if (g_resident && cache && cache->enabled) {
             for (size_t ci = 0; ci < program.classes.size();
                  ci++) {
@@ -18891,7 +18993,7 @@ static P7DegradeResult p7DegradeLeaves(
                 if (rit == g_resident->fragments.end())
                     continue;
                 fragments[ci] = std::move(rit->second.first);
-                residentFragHashes[ci] = rit->second.second;
+                fragHashes[ci] = rit->second.second;
                 fragLoaded[ci] = 1;
             }
         }
@@ -18901,13 +19003,16 @@ static P7DegradeResult p7DegradeLeaves(
                 if (!fragCacheable[ci] || fragLoaded[ci])
                     return;
                 std::string payload;
-                if (cache->load("degrade", fragKeys[ci],
-                                payload)) {
+                std::string payloadTag;
+                if (cache->load("degrade", fragKeys[ci], payload,
+                                &payloadTag)) {
                     CacheReader reader(payload);
                     reader.enableIntern();
                     cacheDeser(reader, fragments[ci]);
                     fragLoaded[ci] = reader.done() ? 1 : 0;
-                    if (!fragLoaded[ci])
+                    if (fragLoaded[ci])
+                        fragHashes[ci] = payloadTag;
+                    else
                         fragments[ci] = P7DegradeFragment{};
                 }
             });
@@ -18952,10 +19057,11 @@ static P7DegradeResult p7DegradeLeaves(
                     cls, syntheticRecords, sharedViewCache);
                 if (fragCacheable[ci]) {
                     CacheWriter writer;
-                    writer.enableIntern();
+                    writer.enableIntern(256);
                     cacheSer(writer, fragments[ci]);
+                    fragHashes[ci] = cacheHashHex(writer.buf);
                     cache->store("degrade", fragKeys[ci],
-                                 writer.buf);
+                                 writer.buf, fragHashes[ci]);
                 }
                 } catch (...) {
                     std::lock_guard<std::mutex> lock(
@@ -18991,26 +19097,11 @@ static P7DegradeResult p7DegradeLeaves(
                 // string-literal edit in a method body would
                 // change it and needlessly miss derive-peers
                 // (the phase-2 key serialised the results and
-                // hit). Result hashes keep that granularity;
-                // hashing them in parallel is a fraction of the
-                // old derive-key serialisation (which also
-                // walked peers/maps, now covered by modelsKey).
-                std::vector<std::string> fragHashes(
-                    fragments.size());
-                tapkParallelFor(fragments.size(), 4,
-                                [&](size_t ci) {
-                    // Resident hit: the parent stored the
-                    // result hash at ingest time.
-                    if (!residentFragHashes[ci].empty()) {
-                        fragHashes[ci] =
-                            residentFragHashes[ci];
-                        return;
-                    }
-                    CacheWriter fw;
-                    fw.startHash();
-                    cacheSer(fw, fragments[ci]);
-                    fragHashes[ci] = fw.finishHash();
-                });
+                // hit). Result hashes keep that granularity.
+                // Each hash is the stored payload's tag, already
+                // computed by the load/compute path above (the
+                // old code re-serialised every fragment here just
+                // to hash it a second time).
                 CacheWriter cw;
                 cw.startHash();
                 cw.str(modelsKey);
@@ -19025,9 +19116,9 @@ static P7DegradeResult p7DegradeLeaves(
     }
     degradeTimer.mark("degrade-fragments");
     // Merge fragments in uncached pass order.
-    auto applyLeaf = [&](const P7DegradeFragment::LeafEntry& entry) {
-        const P7Leaf& leaf = entry.leaf;
-        const aster::dex::TjResult& result = entry.result;
+    auto applyLeaf = [&](P7DegradeFragment::LeafEntry& entry) {
+        P7Leaf& leaf = entry.leaf;
+        aster::dex::TjResult& result = entry.result;
         if (result.ok) {
             if (leaf.isBlock) out.degradedBlock++;
             else out.degraded++;
@@ -19038,11 +19129,13 @@ static P7DegradeResult p7DegradeLeaves(
             }
             P7MemberResult& ownerResult =
                 out.memberResults[leaf.owner];
-            for (const auto& generated : result.generatedClasses)
-                ownerResult.generatedClasses.push_back(generated);
-            for (const auto& accessor : result.accessors) {
-                ownerResult.accessors.push_back(accessor);
+            for (auto& generated : result.generatedClasses)
+                ownerResult.generatedClasses.push_back(
+                    std::move(generated));
+            for (auto& accessor : result.accessors) {
                 out.accessors.push_back(accessor);
+                ownerResult.accessors.push_back(
+                    std::move(accessor));
             }
             for (const auto& kv : result.nestAccess) {
                 ownerResult.nestAccess[kv.first] += kv.second;
@@ -19055,8 +19148,8 @@ static P7DegradeResult p7DegradeLeaves(
         } else {
             out.categories[result.category]++;
         }
-        out.leaves.push_back(leaf);
-        out.results.push_back(result);
+        out.leaves.push_back(std::move(leaf));
+        out.results.push_back(std::move(result));
     };
     for (size_t ci = 0; ci < program.classes.size(); ci++) {
         const aster::TClassDecl& cls = program.classes[ci];
@@ -19111,20 +19204,28 @@ static P7DegradeResult p7DegradeLeaves(
         out.blockTotal += frag.blockTotal;
         out.syntheticTotal += frag.syntheticTotal;
     }
+    {
+        size_t leafTotal = 0;
+        for (auto& frag : fragments)
+            leafTotal += frag.wholeLeaves.size() +
+                         frag.syntheticLeaves.size();
+        out.leaves.reserve(leafTotal);
+        out.results.reserve(leafTotal);
+    }
     for (auto& frag : fragments)
-        for (const auto& entry : frag.wholeLeaves)
+        for (auto& entry : frag.wholeLeaves)
             applyLeaf(entry);
     {
-        std::vector<const P7DegradeFragment::LeafEntry*> synthetic;
+        std::vector<P7DegradeFragment::LeafEntry*> synthetic;
         for (auto& frag : fragments)
-            for (const auto& entry : frag.syntheticLeaves)
+            for (auto& entry : frag.syntheticLeaves)
                 synthetic.push_back(&entry);
         std::sort(synthetic.begin(), synthetic.end(),
                   [](const P7DegradeFragment::LeafEntry* a,
                      const P7DegradeFragment::LeafEntry* b) {
                       return a->recordIndex < b->recordIndex;
                   });
-        for (const auto* entry : synthetic) applyLeaf(*entry);
+        for (auto* entry : synthetic) applyLeaf(*entry);
     }
     for (const auto& indexed : orphanSynthetic) {
         const aster::TCodeLeafRecord& record = *indexed.second;

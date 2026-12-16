@@ -655,7 +655,8 @@ JavaCompileResult compileJavaSources(
             ctx.sharedViewCache = sharedViewCache;
             ctx.ownerBinary = info.binary;
             ctx.imports = augmentedImports(unit);
-            ctx.nestedTypes = info.scope;
+            ctx.nestedTypes = std::make_shared<
+                const std::map<std::string, std::string>>(info.scope);
             ctx.tClassBinary = std::make_shared<
                 const std::map<std::string, std::string>>(
                 info.genericTypes);

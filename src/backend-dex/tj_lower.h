@@ -167,12 +167,41 @@ struct TjLeafContext {
     // .t fields visible on the owner chain: name -> descriptor.
     // #字段 reads go through the peer nativeGet accessor when the
     // peer model carries one; a same-named Java (@code) field wins.
-    std::map<std::string, std::string> tFields;
-    std::map<std::string, bool> tFieldStatic;
+    // Shared immutable maps (cold-degrade2): every leaf of an owner
+    // and every sub-context copy used to deep-copy these maps (and
+    // holderByTarget below) -- thousands of map-node allocations per
+    // cold build for data that is only ever read. Null = empty.
+    // nestedTypes is the one map sub-contexts extend, so it goes
+    // through nestedTypesMut() copy-on-write.
+    std::shared_ptr<const std::map<std::string, std::string>>
+        tFields;
+    std::shared_ptr<const std::map<std::string, bool>>
+        tFieldStatic;
     // P7d class-level member injection + inner classes.
     // Nested type simple names visible in this owner (Outer.Inner
     // declared in @code): simple name -> generated binary name.
-    std::map<std::string, std::string> nestedTypes;
+    std::shared_ptr<const std::map<std::string, std::string>>
+        nestedTypes;
+    const std::map<std::string, std::string>&
+    tFieldsOrEmpty() const {
+        static const std::map<std::string, std::string> empty;
+        return tFields ? *tFields : empty;
+    }
+    const std::map<std::string, std::string>&
+    nestedTypesOrEmpty() const {
+        static const std::map<std::string, std::string> empty;
+        return nestedTypes ? *nestedTypes : empty;
+    }
+    std::map<std::string, std::string>& nestedTypesMut() {
+        if (!nestedTypes || nestedTypes.use_count() > 1)
+            nestedTypes =
+                std::make_shared<std::map<std::string, std::string>>(
+                    nestedTypes
+                        ? *nestedTypes
+                        : std::map<std::string, std::string>{});
+        return const_cast<std::map<std::string, std::string>&>(
+            *nestedTypes);
+    }
     // Captured enclosing locals (anonymous class / lambda / inner
     // class method): name -> descriptor; reads/writes go through
     // the synthetic val$<name> field on `this`.
@@ -188,8 +217,15 @@ struct TjLeafContext {
     // fields). Empty = just outerBinary when set.
     std::vector<std::string> outerChain;
     // .t fields of the outer class (for #字段 in inner bodies).
-    std::map<std::string, std::string> outerTFields;
-    std::map<std::string, bool> outerTFieldStatic;
+    std::shared_ptr<const std::map<std::string, std::string>>
+        outerTFields;
+    std::shared_ptr<const std::map<std::string, bool>>
+        outerTFieldStatic;
+    const std::map<std::string, std::string>&
+    outerTFieldsOrEmpty() const {
+        static const std::map<std::string, std::string> empty;
+        return outerTFields ? *outerTFields : empty;
+    }
     // Deterministic naming seed for generated anonymous/lambda
     // classes: binary = anonSeed + "$" + counter. The caller sets
     // a seed unique per leaf/member so generated classes from
@@ -226,7 +262,13 @@ struct TjLeafContext {
     // @指代类 proxy live on its holder peer, so member lookup on
     // the Java target also searches the holder (holder members
     // shadow same-signature Java statics, as .t definitions do).
-    std::map<std::string, std::string> holderByTarget;
+    std::shared_ptr<const std::map<std::string, std::string>>
+        holderByTarget;
+    const std::map<std::string, std::string>&
+    holderByTargetOrEmpty() const {
+        static const std::map<std::string, std::string> empty;
+        return holderByTarget ? *holderByTarget : empty;
+    }
     // Nest host binary for private-access control: the top-level
     // peer/holder class whose @code nest (nested/anonymous/
     // lambda/local classes generated from its fragments) this

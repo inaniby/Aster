@@ -939,8 +939,8 @@ struct Compiler {
                 ifaces.push_back(i);
         }
         std::vector<std::string> order;
-        auto holderIt = ctx.holderByTarget.find(binary);
-        if (holderIt != ctx.holderByTarget.end() &&
+        auto holderIt = ctx.holderByTargetOrEmpty().find(binary);
+        if (holderIt != ctx.holderByTargetOrEmpty().end() &&
             holderIt->second != binary)
             order.push_back(holderIt->second);
         for (const std::string& c : chain) order.push_back(c);
@@ -952,7 +952,7 @@ struct Compiler {
                     order.push_back(anc);
         }
         std::string holderBinary =
-            holderIt != ctx.holderByTarget.end() ? holderIt->second
+            holderIt != ctx.holderByTargetOrEmpty().end() ? holderIt->second
                                                  : "";
         for (const std::string& c : order) {
             auto v = viewOf(c);
@@ -1417,8 +1417,8 @@ struct Compiler {
     std::string resolveTypeName(const std::string& name) {
         auto lit = localTypes.find(name);
         if (lit != localTypes.end()) return lit->second;
-        auto nit = ctx.nestedTypes.find(name);
-        if (nit != ctx.nestedTypes.end()) return nit->second;
+        auto nit = ctx.nestedTypesOrEmpty().find(name);
+        if (nit != ctx.nestedTypesOrEmpty().end()) return nit->second;
         auto tit = ctx.tClassBinary->find(name);
         if (tit != ctx.tClassBinary->end()) return tit->second;
         std::string err;
@@ -1439,7 +1439,7 @@ struct Compiler {
         std::string desc = javaTypeDescriptor(type, ctx.imports,
                                               *ctx.table,
                                               *ctx.tClassBinary, err,
-                                              ctx.nestedTypes);
+                                              ctx.nestedTypesOrEmpty());
         if (!desc.empty()) return desc;
         std::string inherited = inheritedNestedType(type.name);
         if (!inherited.empty())
@@ -1454,8 +1454,8 @@ struct Compiler {
             binary = lit->second;
             return true;
         }
-        auto nit = ctx.nestedTypes.find(name);
-        if (nit != ctx.nestedTypes.end()) {
+        auto nit = ctx.nestedTypesOrEmpty().find(name);
+        if (nit != ctx.nestedTypesOrEmpty().end()) {
             binary = nit->second;
             return true;
         }
@@ -1466,11 +1466,11 @@ struct Compiler {
             std::string rest = name.substr(dot + 1);
             for (auto& c : rest) if (c == '.') c = '$';
             auto hit = ctx.tClassBinary->find(head);
-            auto nhit = ctx.nestedTypes.find(head);
+            auto nhit = ctx.nestedTypesOrEmpty().find(head);
             std::string cand;
             if (hit != ctx.tClassBinary->end())
                 cand = hit->second + "$" + rest;
-            else if (nhit != ctx.nestedTypes.end())
+            else if (nhit != ctx.nestedTypesOrEmpty().end())
                 cand = nhit->second + "$" + rest;
             if (!cand.empty() && viewOf(cand)->found) {
                 binary = cand;
@@ -1648,8 +1648,8 @@ struct Compiler {
     // instead of emitting an instruction ART will reject.
     std::string currentBinary() const {
         if (ctx.ownerIsProxy) {
-            auto it = ctx.holderByTarget.find(ctx.ownerBinary);
-            if (it != ctx.holderByTarget.end()) return it->second;
+            auto it = ctx.holderByTargetOrEmpty().find(ctx.ownerBinary);
+            if (it != ctx.holderByTargetOrEmpty().end()) return it->second;
         }
         return ctx.ownerBinary;
     }
@@ -2277,7 +2277,7 @@ struct Compiler {
         std::string err;
         std::string desc = javaTypeDescriptor(
             type, c.imports, *ctx.table, *c.tClassBinary, err,
-            c.nestedTypes);
+            c.nestedTypesOrEmpty());
         if (!desc.empty()) return desc;
         // Inherited member type of the class being built, or of
         // an enclosing class (MarginLayoutParams inside a nested
@@ -2673,11 +2673,11 @@ struct Compiler {
             for (const MemberInfo& f :
                  lookupMembers(ctx.ownerBinary, name, true))
                 if (!f.isStatic) info.outer = true;
-            if (ctx.tFields.count(name)) info.outer = true;
+            if (ctx.tFieldsOrEmpty().count(name)) info.outer = true;
             // Enclosing-instance members two levels up (an
             // anonymous Runnable inside an inner class reading
             // the outer peer's field: longEvent).
-            if (ctx.outerTFields.count(name)) info.outer = true;
+            if (ctx.outerTFieldsOrEmpty().count(name)) info.outer = true;
             for (const std::string& outer : ctx.outerChain)
                 for (const MemberInfo& f :
                      lookupMembers(outer, name, true))
@@ -3100,10 +3100,10 @@ struct Compiler {
                 if (f.isStatic) return emitFieldRead(f, -1);
         }
         // .t field through accessor.
-        auto tf = ctx.tFields.find(name);
-        if (tf != ctx.tFields.end()) return tFieldRead(name, tf->second);
-        auto otf = ctx.outerTFields.find(name);
-        if (otf != ctx.outerTFields.end())
+        auto tf = ctx.tFieldsOrEmpty().find(name);
+        if (tf != ctx.tFieldsOrEmpty().end()) return tFieldRead(name, tf->second);
+        auto otf = ctx.outerTFieldsOrEmpty().find(name);
+        if (otf != ctx.outerTFieldsOrEmpty().end())
             return tFieldRead(name, otf->second);
         // A type name used as a value (static access head).
         std::string binary;
@@ -3184,11 +3184,11 @@ struct Compiler {
                     v.desc = lit->second.desc;
                     return v;
                 }
-                auto tf = ctx.tFields.find(e.refText);
-                if (tf != ctx.tFields.end())
+                auto tf = ctx.tFieldsOrEmpty().find(e.refText);
+                if (tf != ctx.tFieldsOrEmpty().end())
                     return tFieldRead(e.refText, tf->second);
-                auto otf = ctx.outerTFields.find(e.refText);
-                if (otf != ctx.outerTFields.end())
+                auto otf = ctx.outerTFieldsOrEmpty().find(e.refText);
+                if (otf != ctx.outerTFieldsOrEmpty().end())
                     return tFieldRead(e.refText, otf->second);
                 auto cap = ctx.captures.find(e.refText);
                 if (cap != ctx.captures.end()) {
@@ -3350,11 +3350,11 @@ struct Compiler {
                     }
                 }
             }
-            auto tf = ctx.tFields.find(name);
-            if (tf != ctx.tFields.end())
+            auto tf = ctx.tFieldsOrEmpty().find(name);
+            if (tf != ctx.tFieldsOrEmpty().end())
                 return tFieldRead(name, tf->second);
-            auto otf = ctx.outerTFields.find(name);
-            if (otf != ctx.outerTFields.end())
+            auto otf = ctx.outerTFieldsOrEmpty().find(name);
+            if (otf != ctx.outerTFieldsOrEmpty().end())
                 return tFieldRead(name, otf->second);
             fail("unresolved-field", "no field #" + name + " on " +
                                          ctx.ownerBinary);
@@ -3782,8 +3782,8 @@ struct Compiler {
                     receiver.genericElem = lit->second.genericElem;
                     haveReceiver = true;
                 } else {
-                    auto tf = ctx.tFields.find(segments[0]);
-                    if (tf != ctx.tFields.end()) {
+                    auto tf = ctx.tFieldsOrEmpty().find(segments[0]);
+                    if (tf != ctx.tFieldsOrEmpty().end()) {
                         receiver = tFieldRead(segments[0], tf->second);
                         haveReceiver = true;
                     }
@@ -4224,16 +4224,16 @@ struct Compiler {
                     return lv;
                 }
             }
-            auto tf = ctx.tFields.find(e->name);
-            if (tf != ctx.tFields.end()) {
+            auto tf = ctx.tFieldsOrEmpty().find(e->name);
+            if (tf != ctx.tFieldsOrEmpty().end()) {
                 Lvalue lv;
                 lv.kind = Lvalue::TField;
                 lv.tFieldName = e->name;
                 lv.desc = tf->second;
                 return lv;
             }
-            auto otf = ctx.outerTFields.find(e->name);
-            if (otf != ctx.outerTFields.end()) {
+            auto otf = ctx.outerTFieldsOrEmpty().find(e->name);
+            if (otf != ctx.outerTFieldsOrEmpty().end()) {
                 Lvalue lv;
                 lv.kind = Lvalue::TField;
                 lv.tFieldName = e->name;
@@ -4244,16 +4244,16 @@ struct Compiler {
         }
         if (e->kind == TJExprKind::Ref &&
             e->refKind == TJRefKind::Name) {
-            auto tf = ctx.tFields.find(e->refText);
-            if (tf != ctx.tFields.end()) {
+            auto tf = ctx.tFieldsOrEmpty().find(e->refText);
+            if (tf != ctx.tFieldsOrEmpty().end()) {
                 Lvalue lv;
                 lv.kind = Lvalue::TField;
                 lv.tFieldName = e->refText;
                 lv.desc = tf->second;
                 return lv;
             }
-            auto otf = ctx.outerTFields.find(e->refText);
-            if (otf != ctx.outerTFields.end()) {
+            auto otf = ctx.outerTFieldsOrEmpty().find(e->refText);
+            if (otf != ctx.outerTFieldsOrEmpty().end()) {
                 Lvalue lv;
                 lv.kind = Lvalue::TField;
                 lv.tFieldName = e->refText;
@@ -4304,16 +4304,16 @@ struct Compiler {
                         }
                     }
                 }
-                auto tf = ctx.tFields.find(name);
-                if (tf != ctx.tFields.end()) {
+                auto tf = ctx.tFieldsOrEmpty().find(name);
+                if (tf != ctx.tFieldsOrEmpty().end()) {
                     Lvalue lv;
                     lv.kind = Lvalue::TField;
                     lv.tFieldName = name;
                     lv.desc = tf->second;
                     return lv;
                 }
-                auto otf = ctx.outerTFields.find(name);
-                if (otf != ctx.outerTFields.end()) {
+                auto otf = ctx.outerTFieldsOrEmpty().find(name);
+                if (otf != ctx.outerTFieldsOrEmpty().end()) {
                     Lvalue lv;
                     lv.kind = Lvalue::TField;
                     lv.tFieldName = name;
@@ -5157,7 +5157,7 @@ struct Compiler {
                     nextAnonBinary() + decl.name;
                 TjLeafContext enclosing = ctx;
                 for (const auto& kv : localTypes)
-                    enclosing.nestedTypes[kv.first] = kv.second;
+                    enclosing.nestedTypesMut()[kv.first] = kv.second;
                 sharePeersWith(enclosing);
                 TjClassResult nested = generateNested(
                     decl, binary, capture.outer, enclosing,
@@ -5884,8 +5884,8 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
     // only nested/anonymous classes (different binary) lose
     // them, reaching outer fields via outerTFields instead.
     if (spec.binary != enc.ownerBinary) {
-        sub.tFields.clear();
-        sub.tFieldStatic.clear();
+        sub.tFields = nullptr;
+        sub.tFieldStatic = nullptr;
     }
     if (!spec.outerBinary.empty()) {
         sub.outerBinary = spec.outerBinary;
@@ -5895,9 +5895,9 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
         if (sub.outerChain.size() == 1 && !enc.outerBinary.empty() &&
             enc.outerBinary != spec.outerBinary)
             sub.outerChain.push_back(enc.outerBinary);
-        sub.outerTFields = !enc.tFields.empty() ? enc.tFields
+        sub.outerTFields = (enc.tFields && !enc.tFields->empty()) ? enc.tFields
                                                  : enc.outerTFields;
-        sub.outerTFieldStatic = !enc.tFields.empty()
+        sub.outerTFieldStatic = (enc.tFields && !enc.tFields->empty())
                                     ? enc.tFieldStatic
                                     : enc.outerTFieldStatic;
     } else {
@@ -5906,9 +5906,9 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
         // Static nested/anonymous class: outer statics remain
         // visible unqualified, and #name still reaches the
         // outer peer's .t const/static fields.
-        sub.outerTFields = !enc.tFields.empty() ? enc.tFields
+        sub.outerTFields = (enc.tFields && !enc.tFields->empty()) ? enc.tFields
                                                  : enc.outerTFields;
-        sub.outerTFieldStatic = !enc.tFields.empty()
+        sub.outerTFieldStatic = (enc.tFields && !enc.tFields->empty())
                                     ? enc.tFieldStatic
                                     : enc.outerTFieldStatic;
         if (enc.ownerBinary != spec.binary)
@@ -5926,9 +5926,9 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
     // + self by simple name.
     for (const TJMemberDecl& m : spec.members)
         if (m.kind == TJMemberKind::NestedClass)
-            sub.nestedTypes[m.name] = spec.binary + "$" + m.name;
+            sub.nestedTypesMut()[m.name] = spec.binary + "$" + m.name;
     if (!spec.simpleName.empty())
-        sub.nestedTypes[spec.simpleName] = spec.binary;
+        sub.nestedTypesMut()[spec.simpleName] = spec.binary;
 
     // Constructor prefix: outer instance, captures, enum
     // name/ordinal. Synthetic parameter names ride in the
@@ -7238,9 +7238,9 @@ int Compiler::generateLambda(const Value& v, const std::string& to,
         sub.outerChain = {ctx.ownerBinary};
         for (const std::string& b : ctx.outerChain)
             sub.outerChain.push_back(b);
-        sub.outerTFields = !ctx.tFields.empty() ? ctx.tFields
+        sub.outerTFields = (ctx.tFields && !ctx.tFields->empty()) ? ctx.tFields
                                                  : ctx.outerTFields;
-        sub.outerTFieldStatic = !ctx.tFields.empty()
+        sub.outerTFieldStatic = (ctx.tFields && !ctx.tFields->empty())
                                     ? ctx.tFieldStatic
                                     : ctx.outerTFieldStatic;
     } else {
@@ -7251,8 +7251,8 @@ int Compiler::generateLambda(const Value& v, const std::string& to,
         if (sub.staticFallbackBinary.empty())
             sub.staticFallbackBinary = ctx.ownerBinary;
     }
-    sub.tFields.clear();
-    sub.tFieldStatic.clear();
+    sub.tFields = nullptr;
+    sub.tFieldStatic = nullptr;
     // Constructor.
     {
         TjLeafContext ctorCtx = sub;
@@ -7289,7 +7289,7 @@ int Compiler::generateLambda(const Value& v, const std::string& to,
                 std::string err;
                 std::string explicitDesc = javaTypeDescriptor(
                     type, ctx.imports, *ctx.table, *ctx.tClassBinary,
-                    err, ctx.nestedTypes);
+                    err, ctx.nestedTypesOrEmpty());
                 if (!explicitDesc.empty() &&
                     isSubtypeDesc(explicitDesc, pd))
                     pd = explicitDesc;
