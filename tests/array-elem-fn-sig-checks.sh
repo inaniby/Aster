@@ -840,7 +840,7 @@ must_accept_zh m5 mut-cninstarr
 # (Cb): the mutant must REFUSE mut_join_inc2 (the join is what made the
 # correct compiler accept it), and still ACCEPT mut_join_inc (inc matches
 # the kept then-arm track — the control).
-build_mutant m6 's/ek.second=eit!=bit->second.end()?joinPointeeTrack(ek.second,eit->second)/ek.second=eit!=bit->second.end()?ek.second/'
+build_mutant m6 '0,/?joinPointeeTrack(ek.second,eit->second)/s//?ek.second/'
 if "$OUT/m6.aster" build-elf "$W/mut_join_inc2.ast" -o "$OUT/m6.a64" >/dev/null 2>&1; then
     echo "FAIL: under mutation m6, mut_join_inc2 is still accepted — the mutation did not change the join" >&2; exit 1
 fi
