@@ -19,6 +19,22 @@ struct CarrierOptions {
     std::string soName;       // System.loadLibrary argument, e.g. greeting
     CarrierKind carrierKind = CarrierKind::Activity;
     bool includeReceiver = false;
+    // Dev hot-patch (2026-12-16, --dev-hotpatch): the carrier
+    // gains a public static synchronized hpLoad() that loads
+    // /data/data/<package>/files/hotpatch/lib<soName>.so when
+    // that file exists (a patch .so pushed into the debuggable
+    // app's private files dir, skipping packaging/signing/
+    // install) and falls back to System.loadLibrary(soName)
+    // otherwise or on any load failure. onCreate and the
+    // receiver call hpLoad instead of loadLibrary; peer
+    // <clinit> prologues call it too (PeerSpec.
+    // devHotpatchCarrier). Activity carrier only: the native
+    // carrier's library is loaded by the framework from the
+    // manifest lib_name meta-data before any of our code runs,
+    // so a second load would double-copy the runtime --
+    // buildCarrierClasses refuses the combination. Default
+    // false keeps every formal package byte-identical.
+    bool devHotpatch = false;
 };
 
 // Build the carrier class set for one APK. Always contains

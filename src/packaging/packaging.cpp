@@ -4196,7 +4196,7 @@ std::vector<uint8_t> loadIconBytes(const std::string& path, const std::string& w
 // naturally aligned, so the packed backend structs and these
 // read the same bytes). stripElfSymtab only reads them to drop
 // .symtab/.strtab.
-static uint64_t stripElfSymtab(std::vector<uint8_t>& elf){
+uint64_t stripElfSymtab(std::vector<uint8_t>& elf){
     if(elf.size()<sizeof(Ehdr))return 0;
     Ehdr h{};std::memcpy(&h,elf.data(),sizeof h);
     if(std::memcmp(h.ident,"\x7f""ELF",4)!=0||h.ident[4]!=2||h.ident[5]!=1||h.ident[6]!=1)return 0;
