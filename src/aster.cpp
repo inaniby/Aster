@@ -14288,6 +14288,11 @@ static std::mutex g_residentRecordMutex;
 static bool g_residentDebugLog = false;
 static std::string g_residentDeriveKey;
 static std::string g_residentSoName;
+// Dev hot-patch: carrier binary name when the build's peer
+// <clinit> prologues call hpLoad, "" otherwise. Part of the
+// resident peer-DEX key so dev and formal peer classes never
+// cross-serve each other.
+static std::string g_residentPeerDexCarrier;
 // No-change replay deps: every external file the build read
 // (inputs, archives/android.jar/extra-java via fileHash,
 // resources, runtime .ast files, signing key/cert) plus the
@@ -16352,7 +16357,8 @@ struct TResidentStore {
     std::map<std::string,
              std::pair<std::string, aster::GcReport>>
         jointLink;
-    // Peer DEX classes by deriveKey + "|" + soName.
+    // Peer DEX classes by deriveKey + "|" + soName + "|" +
+    // dev-hotpatch carrier binary ("" for formal builds).
     std::map<std::string, std::vector<aster::dex::DexClass>>
         peerDex;
     // Incremental lower segments by segment key, and the latest
@@ -25541,11 +25547,20 @@ static int runBuildTApk(int argc,char**argv){
     bool debugLog=std::getenv("ASTER_DEBUG_LOG")&&
                   std::string(std::getenv("ASTER_DEBUG_LOG"))=="1";
     std::string sizeReportPath;
+    // Dev hot-patch (2026-12-16): --dev-hotpatch builds a
+    // debuggable APK whose carrier/peer/receiver load a pushed
+    // patch .so from the app-private files dir when present
+    // (formal packages never carry the loader);
+    // --patch-so-only stops after the final link and writes
+    // the .so itself, skipping DEX emit, packaging and
+    // signing -- the artifact pushed to a --dev-hotpatch
+    // install. Neither changes the formal package path.
+    bool devHotpatch=false,patchSoOnly=false;
     bool noCache=false;
     std::string cacheDir;
     std::vector<std::string> files,cliDeps,cliDepsCompileOnly,peerClassNames;
     bool peerAuto=true;
-    auto usage=[&](){std::cerr<<"aster build-t-apk: usage: aster build-t-apk [--carrier activity|native] --package <dotted.package> [--label <label>] [--so-name <name>] [--min-sdk N] [--target-sdk N] [--android-jar <path>] [--dependency <jar|aar|dir>]... [--dependency-compile-only <path>]... [--d8|--no-d8] [--debuggable] [--runtime-dir <dir>] [--no-runtime] [--placeholder-externals] [--peer-class <类名>]... [--no-peer-auto] [--no-gc-sections] [--no-strip] [--no-dex-gc] [--export-all] [--keep-dex-debug] [--no-member-gc] [--compress|--no-compress] [--sign-schemes 1,2,3] [--debug-log] [--no-ondemand-pack] [--size-report <path>] [--no-cache] [--cache-dir <dir>] <file.t>... -o <output.apk>\n";return 2;};
+    auto usage=[&](){std::cerr<<"aster build-t-apk: usage: aster build-t-apk [--carrier activity|native] --package <dotted.package> [--label <label>] [--so-name <name>] [--min-sdk N] [--target-sdk N] [--android-jar <path>] [--dependency <jar|aar|dir>]... [--dependency-compile-only <path>]... [--d8|--no-d8] [--debuggable] [--runtime-dir <dir>] [--no-runtime] [--placeholder-externals] [--peer-class <类名>]... [--no-peer-auto] [--no-gc-sections] [--no-strip] [--no-dex-gc] [--export-all] [--keep-dex-debug] [--no-member-gc] [--compress|--no-compress] [--sign-schemes 1,2,3] [--debug-log] [--no-ondemand-pack] [--size-report <path>] [--dev-hotpatch] [--patch-so-only] [--no-cache] [--cache-dir <dir>] <file.t>... -o <output.apk>\n";return 2;};
     for(int i=2;i<argc;++i){std::string a=argv[i];
         auto need=[&](std::string& dst)->bool{if(i+1>=argc)return false;dst=argv[++i];return true;};
         if(a=="-h"||a=="--help"){std::cout<<"aster build-t-apk: build a .t (Tiecode) program into a signed APK on the 安卓窗口 (activity) or 安卓原生窗口 (native) carrier.\n";return usage()==2?0:0;}
@@ -25584,6 +25599,8 @@ static int runBuildTApk(int argc,char**argv){
         else if(a=="--no-ondemand-pack")g_ondemandPack=false;
         else if(a=="--size-report"){if(!need(sizeReportPath))return usage();}
         else if(a=="--debuggable")debuggable=true;
+        else if(a=="--dev-hotpatch")devHotpatch=true;
+        else if(a=="--patch-so-only")patchSoOnly=true;
         else if(a=="--no-cache")noCache=true;
         else if(a=="--cache-dir"){if(!need(cacheDir))return usage();}
         else if(a=="-o"){if(!need(output))return usage();}
@@ -25592,6 +25609,17 @@ static int runBuildTApk(int argc,char**argv){
     if(files.empty()||output.empty()||packageName.empty())return usage();
     if(carrier!="activity"&&carrier!="native"){
         std::cerr<<"aster build-t-apk: --carrier must be activity （安卓窗口） or native （安卓原生窗口）\n";return 2;}
+    if(devHotpatch&&carrier!="activity"){
+        std::cerr<<"aster build-t-apk: --dev-hotpatch needs --carrier activity （安卓窗口）: the native carrier's library is loaded by the framework from the manifest lib_name meta-data before our code runs, so a patch load would double-copy the runtime\n";return 2;}
+    if(patchSoOnly&&!sizeReportPath.empty()){
+        std::cerr<<"aster build-t-apk: --patch-so-only writes no APK, so --size-report (which reconciles APK bytes) does not apply\n";return 2;}
+    if(devHotpatch&&!debuggable){
+        // The patch push writes through run-as, which needs a
+        // debuggable install; a dev hot-patch package is a
+        // development artifact by definition.
+        debuggable=true;
+        std::cerr<<"aster build-t-apk: --dev-hotpatch implies --debuggable (patch push uses run-as)\n";
+    }
     if(label.empty())label=packageName;
     const CarrierKind carrierKind=carrier=="native"?CarrierKind::NativeActivity:CarrierKind::Activity;
 
@@ -25623,6 +25651,13 @@ static int runBuildTApk(int argc,char**argv){
         g_residentCacheDir=cacheDir;
         g_residentDebugLog=debugLog;
         g_residentSoName=soName;
+        g_residentPeerDexCarrier.clear();
+        if(devHotpatch){
+            g_residentPeerDexCarrier=packageName;
+            for(auto& c:g_residentPeerDexCarrier)
+                if(c=='.')c='/';
+            g_residentPeerDexCarrier+="/TieDirectActivity";
+        }
         // No-change replay: record every external input's stat
         // identity for the parent (see g_residentDeps). Only
         // with the cache on: --no-cache reads archives without
@@ -26973,6 +27008,7 @@ static int runBuildTApk(int argc,char**argv){
     aster::dex::CarrierOptions carrierOptions;
     carrierOptions.packageName=packageName;carrierOptions.soName=soName;
     carrierOptions.carrierKind=carrierKind;carrierOptions.includeReceiver=includeReceiver;
+    carrierOptions.devHotpatch=devHotpatch;
     std::vector<aster::dex::DexClass> dexClasses=
         aster::dex::buildCarrierClasses(carrierOptions);
     tapkTimer.mark("manifest-resources");
@@ -27266,10 +27302,19 @@ static int runBuildTApk(int argc,char**argv){
         if(fnHashes.size()!=result.functions.size())
             fnHashes.clear();
     }
+    // Dev hot-patch peer classes call hpLoad from <clinit>
+    // instead of loadLibrary; the carrier binary name joins
+    // the resident key so the two shapes never cross-serve.
+    std::string hpCarrierBinary;
+    if(devHotpatch){
+        hpCarrierBinary=packageName;
+        for(auto& c:hpCarrierBinary)if(c=='.')c='/';
+        hpCarrierBinary+="/TieDirectActivity";
+    }
     bool residentPeerDex=false;
     if(g_resident&&!deriveCacheKey.empty()){
         auto rit=g_resident->peerDex.find(
-            deriveCacheKey+"|"+soName);
+            deriveCacheKey+"|"+soName+"|"+hpCarrierBinary);
         if(rit!=g_resident->peerDex.end()){
             dexClasses.reserve(dexClasses.size()+
                                rit->second.size());
@@ -27283,6 +27328,7 @@ static int runBuildTApk(int argc,char**argv){
         aster::dex::PeerSpec peerSpec=peer.spec;
         peerSpec.nativeLibName=soName;  // lazy registration hook
         peerSpec.staticHolder=p7StaticHolder(peer);
+        peerSpec.devHotpatchCarrier=hpCarrierBinary;
         dexClasses.push_back(aster::dex::buildPeerClass(peerSpec));
         for(const auto& extra:peer.extraClasses)
             dexClasses.push_back(extra);
@@ -27625,6 +27671,11 @@ static int runBuildTApk(int argc,char**argv){
         fw.str(soName);
         fw.u32(static_cast<uint32_t>(carrierKind));
         fw.boolean(includeReceiver);
+        // Dev hot-patch changes carrier bodies (hpLoad) and
+        // peer <clinit> prologues; without this a dev build's
+        // pruned DEX would cross-serve a formal build sharing
+        // the cache (caught by check-t-hotpatch daemon leg).
+        fw.boolean(devHotpatch);
         fw.str(deriveCacheKey);
         fw.str(extraJavaKey);
         fw.str(d8CacheKey);
@@ -33050,12 +33101,19 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                      <<"to keep)\n";
         }
         tapkTimer.mark("joint-gc+link+dex-prune");
-        dexFiles=aster::dex::emitDexFiles(dexClasses,{carrierBinary});
-        for(const auto& f:dexFiles){
-            dexBytes.push_back(f.bytes);
-            std::cerr<<"aster build-t-apk: dex "<<f.bytes.size()
-                     <<" bytes, "<<f.classNames.size()
-                     <<" class(es)\n";
+        // Dev hot-patch patch .so: the joint fixpoint above
+        // already decided the kept native/DEX sets exactly as
+        // a packaged build would (so the patch .so is the
+        // packaged library byte for byte); only the DEX
+        // serialisation, packaging and signing are skipped.
+        if(!patchSoOnly){
+            dexFiles=aster::dex::emitDexFiles(dexClasses,{carrierBinary});
+            for(const auto& f:dexFiles){
+                dexBytes.push_back(f.bytes);
+                std::cerr<<"aster build-t-apk: dex "<<f.bytes.size()
+                         <<" bytes, "<<f.classNames.size()
+                         <<" class(es)\n";
+            }
         }
         tapkTimer.mark("dex-emit");
 
@@ -33230,6 +33288,31 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     std::remove(tempRegisterObj.c_str());
     std::vector<uint8_t> soBytes=p4ReadBytes(tempSo);
     std::remove(tempSo.c_str());
+
+    if(patchSoOnly){
+        // Same .symtab strip buildApk applies to the packaged
+        // library, so the patch artifact is byte-identical to
+        // lib/arm64-v8a/lib<soName>.so in the APK the same
+        // inputs would produce -- the check suite asserts it.
+        stripElfSymtab(soBytes);
+        std::ofstream out(output,std::ios::binary);
+        out.write(reinterpret_cast<const char*>(soBytes.data()),
+                  static_cast<std::streamsize>(soBytes.size()));
+        out.flush();
+        if(!out)throw Error("build-t-apk: cannot write patch .so "+output);
+        tapkTimer.mark("package+sign");
+        std::cerr<<"aster build-t-apk: hotpatch patch so "
+                 <<soBytes.size()<<" bytes (dex emit, packaging "
+                 "and signing skipped; push to files/hotpatch/lib"
+                 <<soName<<".so of a --dev-hotpatch install)\n";
+        std::cout<<"Aster v"<<kVersion<<": built .t hotpatch patch .so ("
+                 <<carrier<<" carrier, "<<soBytes.size()
+                 <<" bytes, sha256 "<<sha256Hex(soBytes)<<"): "
+                 <<output<<"\n";
+        if(g_residentDepsActive)g_residentReplayable=true;
+        if(g_residentRecordFd>=0)residentChildFinish(0);
+        return 0;
+    }
 
     ApkExtras extras;
     extras.dexFiles=dexBytes;
@@ -33518,7 +33601,11 @@ static void residentWriteBookkeeping(int fd) {
               (g_residentDebugLog ? "1" : "0") + "\n";
     if (!g_residentDeriveKey.empty())
         record += "peerdex\t" + g_residentDeriveKey + "\t" +
-                  g_residentSoName + "\n";
+                  g_residentSoName + "\t" +
+                  (g_residentPeerDexCarrier.empty()
+                       ? std::string("-")
+                       : g_residentPeerDexCarrier) +
+                  "\n";
     if (g_residentReplayable) {
         record += "replayable\t1\n";
         for (const auto& dep : g_residentDeps) {
@@ -33555,7 +33642,8 @@ static void residentRefreshStore(
         const std::vector<std::string>& inputFiles,
         const std::string& cacheDir,
         const std::string& peerDexKey = "",
-        const std::string& peerDexSoName = "") {
+        const std::string& peerDexSoName = "",
+        const std::string& peerDexCarrier = "") {
     for (const auto& update : hashUpdates)
         (*store.hashMemo)[update.first] = update.second;
     if (!cacheDir.empty() && !recordedStores.empty()) {
@@ -33611,7 +33699,8 @@ static void residentRefreshStore(
     }
     // Build peer DEX classes once in the parent.
     if (!peerDexKey.empty() && !peerDexSoName.empty()) {
-        std::string key = peerDexKey + "|" + peerDexSoName;
+        std::string key = peerDexKey + "|" + peerDexSoName +
+                          "|" + peerDexCarrier;
         auto dit = store.derive.find(peerDexKey);
         if (dit != store.derive.end() &&
             !store.peerDex.count(key)) {
@@ -33620,6 +33709,7 @@ static void residentRefreshStore(
                 aster::dex::PeerSpec spec = peer.spec;
                 spec.nativeLibName = peerDexSoName;
                 spec.staticHolder = p7StaticHolder(peer);
+                spec.devHotpatchCarrier = peerDexCarrier;
                 classes.push_back(
                     aster::dex::buildPeerClass(spec));
                 for (const auto& extra : peer.extraClasses)
@@ -33697,6 +33787,7 @@ static int residentRunBuild(
         std::vector<std::string>& inputFiles,
         std::string& cacheDir, bool& debugLog,
         std::string& peerDexKey, std::string& peerDexSoName,
+        std::string& peerDexCarrier,
         bool& replayable,
         std::vector<std::pair<std::string, ResidentFileStat>>&
             deps,
@@ -33822,9 +33913,11 @@ static int residentRunBuild(
             cacheDir = fields[1];
         else if (fields.size() == 2 && fields[0] == "debuglog")
             debugLog = fields[1] == "1";
-        else if (fields.size() == 3 && fields[0] == "peerdex") {
+        else if (fields.size() == 4 && fields[0] == "peerdex") {
             peerDexKey = fields[1];
             peerDexSoName = fields[2];
+            peerDexCarrier =
+                fields[3] == "-" ? "" : fields[3];
         } else if (fields.size() == 2 &&
                    fields[0] == "replayable")
             replayable = fields[1] == "1";
@@ -34110,7 +34203,8 @@ static int runServeTApk(int argc, char** argv) {
             std::vector<std::string> inputFiles;
             std::string buildCacheDir;
             bool buildDebugLog = false;
-            std::string peerDexKey, peerDexSoName;
+            std::string peerDexKey, peerDexSoName,
+                peerDexCarrier;
             bool replayable = false;
             std::vector<std::pair<std::string,
                                   ResidentFileStat>>
@@ -34121,8 +34215,8 @@ static int runServeTApk(int argc, char** argv) {
             int rc = residentRunBuild(
                 buildArgs, cwd, log, recordedStores, hashUpdates,
                 inputFiles, buildCacheDir, buildDebugLog,
-                peerDexKey, peerDexSoName, replayable, deps,
-                dirDeps);
+                peerDexKey, peerDexSoName, peerDexCarrier,
+                replayable, deps, dirDeps);
             if (rc == 0 && replayable && !deps.empty() &&
                 !outputAbs.empty()) {
                 std::string apk;
@@ -34163,7 +34257,8 @@ static int runServeTApk(int argc, char** argv) {
             residentRefreshStore(store, recordedStores,
                                  hashUpdates, inputFiles,
                                  buildCacheDir,
-                                 peerDexKey, peerDexSoName);
+                                 peerDexKey, peerDexSoName,
+                                 peerDexCarrier);
             double refreshMs =
                 std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() -

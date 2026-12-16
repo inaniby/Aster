@@ -267,9 +267,20 @@ DexClass buildPeerClass(const PeerSpec& spec) {
     // shifts fixup/try/debug addresses by the prologue size.
     auto lazyPrologue = [&]() {
         Body b;
-        b.constStringJumbo(0, spec.nativeLibName);
-        b.invoke(kInvokeStatic, "Ljava/lang/System;", "loadLibrary",
-                 "(Ljava/lang/String;)V", {0});
+        if (!spec.devHotpatchCarrier.empty()) {
+            // Dev hot-patch: the carrier's hpLoad picks the
+            // pushed patch .so or the packaged library, once,
+            // whichever entry point (carrier, receiver, peer)
+            // touches native first.
+            b.invoke(kInvokeStatic,
+                     detail::classDescriptorOf(
+                         spec.devHotpatchCarrier),
+                     "hpLoad", "()V", {});
+        } else {
+            b.constStringJumbo(0, spec.nativeLibName);
+            b.invoke(kInvokeStatic, "Ljava/lang/System;",
+                     "loadLibrary", "(Ljava/lang/String;)V", {0});
+        }
         if (!spec.staticHolder)
             b.invoke(kInvokeStatic, selfDesc, "nativeRegister", "()V",
                      {});

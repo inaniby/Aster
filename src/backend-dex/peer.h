@@ -73,6 +73,13 @@ struct PeerSpec {
     // The driver sets this only when the peer has no forwarding
     // methods at all; anything else keeps the full lifecycle.
     bool staticHolder = false;
+    // Dev hot-patch (2026-12-16): when non-empty (the carrier
+    // activity's binary name), the <clinit> lazy prologue calls
+    // <carrier>.hpLoad() instead of System.loadLibrary, so a
+    // framework-first peer instantiation loads the same patch
+    // .so the carrier would (never a second copy of the
+    // packaged library beside it). Empty = loadLibrary.
+    std::string devHotpatchCarrier;
 };
 
 // Build one peer DexClass: <init> (super chain), release(),

@@ -230,6 +230,14 @@ struct ApkExtras {
     std::string entryCacheSalt;
 };
 
+// Drop .symtab/.strtab from a shared object's bytes in place
+// (the exact transform buildApk applies to the packaged
+// library; returns bytes removed, 0 = left untouched). The
+// dev hot-patch patch-.so path applies it too so a patch .so
+// is byte-identical to the library the same inputs would
+// package into an APK.
+uint64_t stripElfSymtab(std::vector<uint8_t>& elf);
+
 // Assemble + sign a whole APK from one shared object (bytes in, APK out).
 int buildApk(const std::string& out, const std::string& pkg, const std::string& libname,
              const std::string& abi, const std::vector<uint8_t>& so, int minSdk, int targetSdk,

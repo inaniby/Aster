@@ -24,18 +24,25 @@ constexpr uint32_t kPublic = 0x0001;
 constexpr uint32_t kPrivate = 0x0002;
 constexpr uint32_t kProtected = 0x0004;
 constexpr uint32_t kStatic = 0x0008;
+constexpr uint32_t kSynchronized = 0x0020;
 constexpr uint32_t kNative = 0x0100;
 constexpr uint32_t kConstructor = 0x10000;
 
 // Dalvik opcodes used by the carrier bodies.
 constexpr uint16_t kMoveResult = 0x0A;
 constexpr uint16_t kMoveResultObject = 0x0C;
+constexpr uint16_t kMoveException = 0x0D;
 constexpr uint16_t kReturnVoid = 0x0E;
 constexpr uint16_t kReturn = 0x0F;
 constexpr uint16_t kConst4 = 0x12;
 constexpr uint16_t kConstStringJumbo = 0x1B;
+constexpr uint16_t kNewInstance = 0x22;
+constexpr uint16_t kGoto = 0x28;
+constexpr uint16_t kIfEqz = 0x38;
 constexpr uint16_t kIfNez = 0x39;
 constexpr uint16_t kIgetWide = 0x53;
+constexpr uint16_t kSgetBoolean = 0x63;
+constexpr uint16_t kSputBoolean = 0x6A;
 constexpr uint16_t kInvokeVirtual = 0x6E;
 constexpr uint16_t kInvokeSuper = 0x6F;
 constexpr uint16_t kInvokeDirect = 0x70;
@@ -115,6 +122,62 @@ struct Body {
         unit(static_cast<uint16_t>(kIfNez | (reg << 8)));
         unit(static_cast<uint16_t>(offset));
     }
+    // Branch placeholders for the dev hot-patch loader body:
+    // emit the branch, patch its offset once the target is known.
+    uint32_t ifEqzBranch(uint16_t reg) {
+        uint32_t at = here();
+        unit(static_cast<uint16_t>(kIfEqz | (reg << 8)));
+        unit(0);
+        return at;
+    }
+    uint32_t ifNezBranch(uint16_t reg) {
+        uint32_t at = here();
+        unit(static_cast<uint16_t>(kIfNez | (reg << 8)));
+        unit(0);
+        return at;
+    }
+    void patchBranch(uint32_t at) {
+        int32_t offset = static_cast<int32_t>(here()) -
+                         static_cast<int32_t>(at);
+        if (offset < -32768 || offset > 32767)
+            detail::fail("carrier branch offset out of range");
+        code[at + 1] = static_cast<uint16_t>(offset);
+    }
+    void gotoTo(uint32_t target) {
+        int32_t offset = static_cast<int32_t>(target) -
+                         static_cast<int32_t>(here());
+        if (offset < -128 || offset > 127)
+            detail::fail("carrier goto offset out of range");
+        unit(static_cast<uint16_t>(
+            kGoto | ((static_cast<uint16_t>(offset) & 0xFF) << 8)));
+    }
+    // sget-boolean / sput-boolean (21c) on a named static field.
+    void staticBoolean(uint16_t opcode, uint16_t reg,
+                       const std::string& owner,
+                       const std::string& name) {
+        unit(static_cast<uint16_t>(opcode | (reg << 8)));
+        DexRefFixup fixup;
+        fixup.kind = DexRefFixup::Kind::Field;
+        fixup.codeUnitOffset = here();
+        fixup.owner = owner;
+        fixup.name = name;
+        fixup.descriptor = "Z";
+        fixups.push_back(fixup);
+        unit(0);  // field index operand
+    }
+    // new-instance reg, type (21c).
+    void newInstance(uint16_t reg, const std::string& typeDesc) {
+        unit(static_cast<uint16_t>(kNewInstance | (reg << 8)));
+        DexRefFixup fixup;
+        fixup.kind = DexRefFixup::Kind::Type;
+        fixup.codeUnitOffset = here();
+        fixup.descriptor = typeDesc;
+        fixups.push_back(fixup);
+        unit(0);  // type index operand
+    }
+    void moveException(uint16_t reg) {
+        unit(static_cast<uint16_t>(kMoveException | (reg << 8)));
+    }
 };
 
 DexMethod method(std::string name, std::string descriptor, uint32_t access,
@@ -184,6 +247,91 @@ std::vector<DexClass> buildCarrierClasses(const CarrierOptions& options) {
         "android/view/Choreographer$FrameCallback");
     activity.fields.push_back(nativeHandleField());
 
+    if (options.devHotpatch && nativeWindow)
+        detail::fail(
+            "dev hot-patch needs the activity carrier "
+            "(安卓窗口): the native carrier's library is loaded "
+            "by the framework from the manifest lib_name "
+            "meta-data before our code runs, so a patch load "
+            "would double-copy the runtime");
+    if (options.devHotpatch) {
+        // Dev hot-patch loader. The patch path is baked from
+        // the package name so peer <clinit> prologues (which
+        // have no Context) reach the same file the carrier
+        // would: /data/data/<pkg> is the primary user's view
+        // of the app-private files dir a debuggable build's
+        // run-as push writes to. hpLoaded is set before the
+        // load attempt and the method is synchronized, so
+        // concurrent first touches (carrier onCreate, a
+        // framework-first peer, the receiver) load exactly
+        // one copy; any failure logs and falls back to the
+        // packaged library -- a bad patch can never brick the
+        // dev install, deleting the file restores it fully.
+        DexField loaded;
+        loaded.name = "hpLoaded";
+        loaded.type = "Z";
+        loaded.accessFlags = kPrivate | kStatic;
+        activity.fields.push_back(loaded);
+        const std::string patchPath =
+            "/data/data/" + options.packageName +
+            "/files/hotpatch/lib" + options.soName + ".so";
+        // v0/v1 scratch, v2 caught throwable. No ins.
+        Body b;
+        b.staticBoolean(kSgetBoolean, 0, activityDesc, "hpLoaded");
+        uint32_t doneBranch = b.ifNezBranch(0);
+        b.constZero(0);
+        // const/4 v0, 1 (constZero emitted the 0 form; patch
+        // the literal nibble in place).
+        b.code[b.here() - 1] =
+            static_cast<uint16_t>(kConst4 | (0 << 8) | (1 << 12));
+        b.staticBoolean(kSputBoolean, 0, activityDesc, "hpLoaded");
+        uint32_t tryStart = b.here();
+        b.newInstance(0, "Ljava/io/File;");
+        b.constStringJumbo(1, patchPath);
+        b.invoke(kInvokeDirect, "Ljava/io/File;", "<init>",
+                 "(Ljava/lang/String;)V", {0, 1});
+        b.invoke(kInvokeVirtual, "Ljava/io/File;", "exists",
+                 "()Z", {0});
+        b.moveResult(1);
+        uint32_t fallbackBranch = b.ifEqzBranch(1);
+        b.invoke(kInvokeVirtual, "Ljava/io/File;",
+                 "getAbsolutePath", "()Ljava/lang/String;", {0});
+        b.moveResultObject(1);
+        b.invoke(kInvokeStatic, "Ljava/lang/System;", "load",
+                 "(Ljava/lang/String;)V", {1});
+        b.returnVoid();
+        uint32_t tryEnd = b.here();
+        b.patchBranch(fallbackBranch);
+        uint32_t fallbackAt = b.here();
+        b.constStringJumbo(0, options.soName);
+        b.invoke(kInvokeStatic, "Ljava/lang/System;",
+                 "loadLibrary", "(Ljava/lang/String;)V", {0});
+        b.returnVoid();
+        uint32_t handlerAt = b.here();
+        b.moveException(2);
+        b.constStringJumbo(0, "AsterHotPatch");
+        b.constStringJumbo(
+            1, "patch load failed, using packaged library");
+        b.invoke(kInvokeStatic, "Landroid/util/Log;", "w",
+                 "(Ljava/lang/String;Ljava/lang/String;"
+                 "Ljava/lang/Throwable;)I",
+                 {0, 1, 2});
+        b.gotoTo(fallbackAt);
+        b.patchBranch(doneBranch);
+        b.returnVoid();
+        DexMethod hpLoad = method(
+            "hpLoad", "()V",
+            kPublic | kStatic | kSynchronized, 3, 0, 3,
+            std::move(b));
+        DexTry range;
+        range.startAddress = tryStart;
+        range.endAddress = tryEnd;
+        range.handlers.push_back(
+            {"Ljava/lang/Throwable;", handlerAt});
+        hpLoad.tries.push_back(range);
+        activity.methods.push_back(std::move(hpLoad));
+    }
+
     {  // <init>()V
         Body b;
         b.invoke(kInvokeDirect, superDesc, "<init>", "()V", {0});
@@ -194,11 +342,18 @@ std::vector<DexClass> buildCarrierClasses(const CarrierOptions& options) {
     }
     if (!nativeWindow) {
         // 安卓窗口 onCreate: loadLibrary -> super -> native.
-        // v0 scratch, v1 this, v2 savedInstanceState.
+        // v0 scratch, v1 this, v2 savedInstanceState. Dev
+        // hot-patch builds call hpLoad (patch .so if pushed,
+        // packaged library otherwise) at the same point.
         Body b;
-        b.constStringJumbo(0, options.soName);
-        b.invoke(kInvokeStatic, "Ljava/lang/System;", "loadLibrary",
-                 "(Ljava/lang/String;)V", {0});
+        if (options.devHotpatch) {
+            b.invoke(kInvokeStatic, activityDesc, "hpLoad",
+                     "()V", {});
+        } else {
+            b.constStringJumbo(0, options.soName);
+            b.invoke(kInvokeStatic, "Ljava/lang/System;",
+                     "loadLibrary", "(Ljava/lang/String;)V", {0});
+        }
         b.invoke(kInvokeSuper, superDesc, "onCreate",
                  "(Landroid/os/Bundle;)V", {1, 2});
         b.invoke(kInvokeStatic, activityDesc, "n0",
@@ -494,6 +649,12 @@ std::vector<DexClass> buildCarrierClasses(const CarrierOptions& options) {
             // table. v0/v1 handle pair, v2 action, v3 this,
             // v4 context, v5 intent.
             Body b;
+            if (options.devHotpatch)
+                // A broadcast can be the process entry point:
+                // load (patch or packaged) before the native
+                // forward, exactly as the carrier onCreate does.
+                b.invoke(kInvokeStatic, activityDesc, "hpLoad",
+                         "()V", {});
             b.igetWide(0, 3, receiverDesc);
             b.invoke(kInvokeVirtual, "Landroid/content/Intent;",
                      "getAction", "()Ljava/lang/String;", {5});
