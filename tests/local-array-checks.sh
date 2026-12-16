@@ -17,7 +17,7 @@ ${CXX:-c++} -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror src/aster.cpp -o "$O
 printf '%s\n' '[2/9] Source guard: local arrays are allocated, initialized and indexed in the frame'
 # A regression that drops the frame allocation, the per-element initialization,
 # or either index path must fail here before any behavioral test runs.
-grep -qF 'std::map<int,uint32_t> localArrayLength' src/backend-aarch64/codegen.h \
+grep -qF 'SlotTable<uint32_t> localArrayLength' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: localArrayLength (slot -> element count) missing from src/backend-aarch64/codegen.h' >&2; exit 1; }
 grep -qF 'is too large: length ' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: local-array frame limit diagnostic missing' >&2; exit 1; }

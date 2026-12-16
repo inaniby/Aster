@@ -557,19 +557,19 @@ MUTATE="tests/bounds-mutate.py"
 ./aster link-obj "$TMPD/bounds-tls.o" -o "$TMPD/bounds-tls.ok" >/dev/null
 ./aster link-obj "$TMPD/bounds-g.o" -o "$TMPD/bounds-g.ok" >/dev/null
 # --- .rela.text offsets -------------------------------------------------------
-# tls.o .text is 168 bytes; its .rela.text has 8 entries, entries 2..7 being
+# tls.o .text is 164 bytes; its .rela.text has 8 entries, entries 2..7 being
 # TLS (type 4096) relocations.
-python3 "$MUTATE" "$TMPD/bounds-tls.o" "$TMPD/bounds-t1a.o" rela-text-off 0 168
+python3 "$MUTATE" "$TMPD/bounds-tls.o" "$TMPD/bounds-t1a.o" rela-text-off 0 164
 if ./aster link-obj "$TMPD/bounds-t1a.o" -o "$TMPD/bounds-t1a.elf" 2>"$TMPD/bounds-t1a.log"; then
     echo 'FAIL: a CALL26 relocation at the end of .text was accepted' >&2; exit 1
 fi
-grep -qF 'relocation at offset 168 needs 4 bytes of .text and only 0 remain' "$TMPD/bounds-t1a.log" \
+grep -qF 'relocation at offset 164 needs 4 bytes of .text and only 0 remain' "$TMPD/bounds-t1a.log" \
     || { echo 'FAIL: the end-of-text refusal does not say what it needed:' >&2; cat "$TMPD/bounds-t1a.log" >&2; exit 1; }
-python3 "$MUTATE" "$TMPD/bounds-tls.o" "$TMPD/bounds-t1b.o" rela-text-off 2 164
+python3 "$MUTATE" "$TMPD/bounds-tls.o" "$TMPD/bounds-t1b.o" rela-text-off 2 160
 if ./aster link-obj "$TMPD/bounds-t1b.o" -o "$TMPD/bounds-t1b.elf" 2>"$TMPD/bounds-t1b.log"; then
     echo 'FAIL: a TLS relocation in the last 4 bytes of .text was accepted' >&2; exit 1
 fi
-grep -qF 'relocation at offset 164 needs 8 bytes of .text and only 4 remain' "$TMPD/bounds-t1b.log" \
+grep -qF 'relocation at offset 160 needs 8 bytes of .text and only 4 remain' "$TMPD/bounds-t1b.log" \
     || { echo 'FAIL: the TLS refusal does not say what it needed:' >&2; cat "$TMPD/bounds-t1b.log" >&2; exit 1; }
 python3 "$MUTATE" "$TMPD/bounds-tls.o" "$TMPD/bounds-t1c.o" rela-text-off 0 18446744073709551600
 if ./aster link-obj "$TMPD/bounds-t1c.o" -o "$TMPD/bounds-t1c.elf" 2>"$TMPD/bounds-t1c.log"; then

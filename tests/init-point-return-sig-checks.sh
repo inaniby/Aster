@@ -57,7 +57,7 @@ printf '%s\n' '[2/8] Source guards: the initializer return-signature machinery i
 # The R helper itself, and its wrapper beside checkPtrSig.
 grep -qF 'bool returnFuncSigOfExpr(const Expr& e,FuncSig& out){' src/sema/sema.h \
     || { echo 'FAIL: the R helper returnFuncSigOfExpr is missing' >&2; exit 1; }
-grep -qF 'void checkReturnPtrSig(const FuncSig* toSig,const Expr& e,const std::string& what){' src/sema/sema.h \
+grep -qF 'void checkReturnPtrSig(const FuncSig* toSig,const Expr& e,What what){' src/sema/sema.h \
     || { echo 'FAIL: the R wrapper checkReturnPtrSig is missing' >&2; exit 1; }
 # R of a bare function name is S of calling it — the first-order map, not
 # the second. (The second-order map is what the Call arm reads.)
@@ -84,7 +84,7 @@ grep -qF 'if (version != 4) return false;' src/ir/ir.cpp \
 # dereference assign, return, global initializer).
 grep -qF 'if(s.returnIsFunc)checkReturnPtrSig(&s.returnFuncSig,*s.expr,' src/sema/sema.h \
     || { echo 'FAIL: a let initializer is no longer R-checked' >&2; exit 1; }
-grep -qF 'if(s.returnIsFunc)checkReturnPtrSig(&s.returnFuncSig,*s.expr,"array initializer type mismatch: "+s.name);' src/sema/sema.h \
+grep -qF 'if(s.returnIsFunc)checkReturnPtrSig(&s.returnFuncSig,*s.expr,What{"array initializer type mismatch: ",s.name});' src/sema/sema.h \
     || { echo 'FAIL: an array broadcast initializer is no longer R-checked' >&2; exit 1; }
 grep -qF 'if(f.returnIsFunc)checkReturnPtrSig(&f.returnFuncSig,*e.args[i],' src/sema/sema.h \
     || { echo 'FAIL: a struct literal field is no longer R-checked' >&2; exit 1; }
@@ -92,7 +92,7 @@ grep -qF 'if(const FuncSig* rsig=returnFuncSigOfVar(s.name))' src/sema/sema.h \
     || { echo 'FAIL: an assignment is no longer R-checked' >&2; exit 1; }
 grep -qF 'if(retIsFunc&&retReturnIsFunc&&actual==Ty::Ptr)' src/sema/sema.h \
     || { echo 'FAIL: a return is no longer R-checked' >&2; exit 1; }
-grep -qF 'if (g.isFunc && g.returnIsFunc && g.initExpr)' src/aster.cpp \
+grep -qF 'if(g.isFunc&&g.returnIsFunc)' src/aster.cpp \
     || { echo 'FAIL: a global initializer is no longer R-checked' >&2; exit 1; }
 # Sema's second-order return slot, seeded per function beside the first.
 grep -qF 'bool retReturnIsFunc=false; FuncSig retReturnFuncSig;' src/sema/sema.h \

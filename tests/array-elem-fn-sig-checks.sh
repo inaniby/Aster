@@ -77,7 +77,7 @@ guard 'AddrOf broadcast fills every element track'      'scopes.back()[s.name].e
 guard 'FieldAssign has the Index arm'      'if(field==Ty::Ptr&&s.idx->k==Expr::Index&&s.idx->a&&s.idx->a->k==Expr::Field){' src/sema/sema.h
 guard 'DerefAssign S falls back to the declared element signature'      '// v0.23.82-dev [d1idx] (A) A1: when the element track' src/sema/sema.h
 guard 'DerefAssign R falls back to the declared element signature'      '// v0.23.82-dev [d1idx] (A) A1: the R twin of the' src/sema/sema.h
-guard 'the snapshot carries the element tables'      'std::vector<std::map<std::string,std::map<uint32_t,PointeeTrack>>> elemScopes;' src/sema/sema.h
+guard 'the snapshot carries the element tables'      's.elemGlobals=globalElemPointee;' src/sema/sema.h
 guard 'check() resets the global element table'      'globalElemPointee.clear();' src/sema/sema.h
 if [ "$(aster_count_c 'nativeField.returnIsFunc = true;' src/ir/ir.cpp)" != 2 ]; then
     echo "FAIL: guard lost — both cn class passes must fill the return slot" >&2; exit 1
