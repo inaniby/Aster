@@ -227,9 +227,11 @@ struct TEmbeddedMethod {
 // derivable from the slices --, struct-table writes, class-info
 // flags, layout statements, embedded-code registrations).
 //
-// Replay re-runs only the cheap program-wide prelude (prescan +
-// class registration, which must point at the current program's
-// declarations) and then, per step, either moves the recorded
+// Replay applies the captured register snapshot for the
+// program-wide prelude (prescan + class registration, decl
+// pointers rebound to the current program's declarations; on a
+// register-fingerprint mismatch the prelude runs for real) and
+// then, per step, either moves the recorded
 // segment's slices into the result and re-applies its delta, or
 // re-lowers the step for real when its owning class changed.
 // A re-lowered step must reproduce the recorded delta *shape*
@@ -332,7 +334,10 @@ struct TLowerSegment {
         std::string vtableGlobal;
     };
     std::vector<ClassDelta> classDeltas;
-    // Embedded-pair state after the step (small maps, snapshot).
+    // Embedded-pair state delta of the step: final values for
+    // the owners registration touched during the step (the full
+    // maps ride in the register snapshot; replay merges these
+    // entries instead of replacing whole maps per segment).
     std::map<std::string, std::vector<std::string>> embeddedOpenPairs;
     std::map<std::string, std::string> embeddedLastPair;
     // Interleaving of newClasses ('n'), structWrites ('w') and
@@ -343,12 +348,172 @@ struct TLowerSegment {
     std::string currentFileAfter;
 };
 
+// ------------------------------------------------------------------
+// Register snapshots (2026-12-16).
+//
+// Segment replay used to re-run the whole registration prelude
+// (prescan + package annotations + registerClass for every
+// class) and, inside segApply, registerClass again for every
+// generic instantiation a replayed step had registered. That
+// was the largest remaining slice of a body-edit lower. A
+// register snapshot is the complete delta one registration
+// scope produced -- class registry entries (decl/member
+// pointers as program class/member indices, rebound and
+// name-checked on apply), placeholder struct appends, global
+// members, pending event blocks, embedded-code registrations,
+// name/note pools, counters and (for the prelude) the result
+// prefix slices -- captured during a recording lower and
+// applied instead of re-registering.
+//
+// The caller gates snapshots on a register fingerprint that
+// covers everything registration reads beyond the signature
+// fingerprint: declaration/annotation positions (binding and
+// note provenance), @嵌入式代码 body text and class-level
+// @code raw text. A fingerprint mismatch, a missing snapshot
+// or any shape doubt on apply falls back to running
+// registration for real (and capturing a fresh snapshot), so a
+// snapshot can only ever save time, never change the result.
+struct TRegisterMethod {
+    bool codeMember = false;
+    std::string name;
+    unsigned line = 0, column = 0;
+    std::string owner;
+    std::string symbol;
+    bool isStatic = false, isOperator = false, isVirtual = false;
+    bool hidden = false, async = false;
+    std::string op;
+    std::string returnTypeName;
+    std::vector<std::string> paramTypeNames;
+    int declClass = -1, declMember = -1;  // -1: codeMember
+};
+struct TRegisterField {
+    bool codeMember = false;
+    unsigned line = 0, column = 0;
+    std::string owner;
+    bool isStatic = false, isConst = false, hidden = false;
+    std::string typeName;
+    std::string globalName;
+    int declClass = -1, declMember = -1;  // -1: codeMember
+};
+struct TRegisterProp {
+    std::string owner;
+    std::string name;
+    bool isRead = true;
+    std::string symbol;
+    std::string typeName;
+    int declClass = -1, declMember = -1;        // property form
+    int methodDeclClass = -1, methodDeclMember = -1;  // annotation
+};
+struct TRegisterClass {
+    std::string name;       // registry name
+    std::string declName;   // program class the decl points at
+    int declClass = -1;
+    std::string baseName;
+    int sid = -1;
+    int vtableSid = -1;
+    std::string vtableGlobal;
+    bool isProxy = false;
+    std::string proxyTarget;
+    std::string valueTypeName;
+    bool globalClass = false, noCreate = false, noInherit = false;
+    bool isGenericTemplate = false;
+    std::map<std::string, std::string> genericSubst;
+    // Member tables in registry (sorted-key) order, so apply can
+    // hint-insert in order.
+    std::vector<std::pair<std::string, std::vector<TRegisterMethod>>>
+        methods;
+    std::vector<std::pair<std::string, TRegisterField>> fields;
+    std::vector<std::pair<std::string, TRegisterProp>> props;
+    std::vector<std::pair<std::string, TEventSignature>> events;
+    struct EventHandler {
+        std::string target, event, symbol;
+    };
+    std::vector<EventHandler> eventHandlers;
+    bool structLaidOut = false, bodiesLowered = false;
+    bool ctorLowered = false, ctorNeeded = false;
+};
+struct TRegisterSnapshot {
+    bool valid = false;
+    bool strictUnresolved = false;
+    // Registry entries added, sorted by registry name for
+    // hint insertion; classOrderAdds keeps registration order.
+    std::vector<TRegisterClass> classes;
+    std::vector<std::string> classOrderAdds;
+    std::vector<std::string> instantiationQueueAdds;
+    // Placeholder struct appends in allocation order (sid is
+    // checked against the table size on apply).
+    std::vector<std::pair<int, StructDef>> structAppends;
+    std::vector<std::pair<std::string, int>> structIndexAdds;
+    std::vector<std::pair<std::string, std::vector<std::string>>>
+        globalMemberAdds;
+    // Pending event blocks appended per owner: (class, member)
+    // indices of the event-block declaration.
+    std::vector<std::pair<std::string,
+                          std::vector<std::pair<int, int>>>>
+        pendingEventBlockAdds;
+    // Event-block symbols registered: ((class, member), symbol).
+    std::vector<std::pair<std::pair<int, int>, std::string>>
+        eventBlockSymbols;
+    std::vector<std::string> functionNameAdds;
+    std::vector<std::string> globalNameAdds;
+    std::vector<std::string> noteAdds;  // notesSeen additions
+    std::vector<TEmbeddedMethod> embeddedAdds;
+    std::map<std::string, std::vector<std::string>>
+        embeddedOpenPairs;
+    std::map<std::string, std::string> embeddedLastPair;
+    // Counter deltas (result counters + context counters). For
+    // the prelude snapshot the counters start at zero, so the
+    // deltas are the absolute prefix values; for an
+    // instantiation snapshot they reproduce exactly what
+    // re-registering inside segApply would have advanced.
+    int methodDelta = 0, externalDelta = 0, codeBlockDelta = 0;
+    int stringLiteralDelta = 0, resolvedAnnotationDelta = 0;
+    int awaitSyncDelta = 0, embeddedNetworkDelta = 0;
+    int nextStringDelta = 0, nextCodeDelta = 0, nextTempDelta = 0;
+    int nextArrayLitDelta = 0, nextEmbeddedPairDelta = 0;
+    int nextSyntheticDelta = 0;
+    std::string globalBaseClassAfter;
+    std::string currentFileAfter;
+    // Result prefix slices (prelude snapshot only; an
+    // instantiation snapshot's slices are the ones segApply
+    // truncates away, so they are not carried).
+    std::vector<Function> functions;
+    std::vector<Global> globals;
+    std::vector<TBindingRecord> bindings;
+    std::vector<TEventSignature> events;
+    std::vector<TEventHandlerRecord> eventHandlers;
+    std::vector<TLayoutRecord> layouts;
+    std::vector<TCodeLeafRecord> codeLeaves;
+    std::vector<std::string> notes;
+    std::vector<std::string> embeddedInline;
+    std::vector<std::pair<std::string, int>> embeddedForms;
+    // Prelude-only program state.
+    std::vector<std::string> programClassNames;
+    std::map<std::string, std::string> constValues;
+};
+
 struct TLowerSegmentSet {
     // Caller-supplied program signature fingerprint the segments
     // were recorded under; replay requires the same value.
     std::string signatureFingerprint;
+    // Caller-supplied register fingerprint (see above); the
+    // register snapshots below are only applied under the same
+    // value, otherwise registration runs for real and fresh
+    // snapshots are captured into the output set.
+    std::string registerFingerprint;
     std::vector<TLowerSegment> steps;
     int classCount = 0;
+    // Prelude register snapshot (valid when captured/applied
+    // under registerFingerprint; on a replay hit the input
+    // snapshot is consumed and this stays invalid -- the caller
+    // keeps its resident copy).
+    TRegisterSnapshot registerSnapshot;
+    // Per-instantiation register snapshots by registry name,
+    // captured during recording for segApply to apply instead
+    // of re-registering. Consumed entries are erased on apply;
+    // freshly captured ones (snapshot-miss replay) are returned
+    // here for the caller to store.
+    std::map<std::string, TRegisterSnapshot> instantiationSnapshots;
 };
 
 struct TLowerIncrementalStats {
@@ -356,6 +521,10 @@ struct TLowerIncrementalStats {
     int stepsReplayed = 0;
     int stepsRelowered = 0;
     std::string fallbackReason;  // when replayed == false
+    bool registerSnapshotHit = false;      // prelude applied
+    bool registerSnapshotCaptured = false; // fresh capture stored
+    int instantiationSnapshotsApplied = 0;
+    int instantiationSnapshotsCaptured = 0;
 };
 
 // Opaque lowering state (class registry, scopes, string pool, ...).
@@ -374,6 +543,7 @@ TLoweringResult tLowerProgram(const TProgram& program,
 TLoweringResult tLowerProgramRecording(
     const TProgram& program, const TLoweringOptions& options,
     const std::string& signatureFingerprint,
+    const std::string& registerFingerprint,
     TLowerSegmentSet& segmentsOut);
 
 // Incremental lower: replay `previous` (moved from; its slices
@@ -388,6 +558,7 @@ TLoweringResult tLowerProgramRecording(
 bool tLowerProgramIncremental(
     const TProgram& program, const TLoweringOptions& options,
     const std::string& signatureFingerprint,
+    const std::string& registerFingerprint,
     const std::set<std::string>& changedClasses,
     TLowerSegmentSet previous, TLoweringResult& resultOut,
     TLowerSegmentSet& segmentsOut, TLowerIncrementalStats& stats);

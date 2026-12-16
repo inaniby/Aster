@@ -14354,6 +14354,323 @@ static bool cacheDeserLowerSegment(CacheReader& r,
     seg.relowered = false;
     return r.ok;
 }
+// Register snapshot serialisation (2026-12-16): the prelude
+// snapshot and the per-instantiation snapshots travel from the
+// recording child to the daemon parent as cache payloads
+// ("lower-register" / "lower-instantiations", keyed by the
+// register fingerprint) and live in the resident store.
+static void cacheSer(CacheWriter& w,
+                     const aster::TRegisterMethod& v) {
+    w.boolean(v.codeMember); w.str(v.name);
+    w.u64(v.line); w.u64(v.column);
+    w.str(v.owner); w.str(v.symbol);
+    w.boolean(v.isStatic); w.boolean(v.isOperator);
+    w.boolean(v.isVirtual); w.boolean(v.hidden);
+    w.boolean(v.async);
+    w.str(v.op); w.str(v.returnTypeName);
+    cacheSer(w, v.paramTypeNames);
+    w.i64(v.declClass); w.i64(v.declMember);
+}
+static void cacheDeser(CacheReader& r,
+                       aster::TRegisterMethod& v) {
+    v.codeMember = r.boolean(); v.name = r.str();
+    v.line = static_cast<unsigned>(r.u64());
+    v.column = static_cast<unsigned>(r.u64());
+    v.owner = r.str(); v.symbol = r.str();
+    v.isStatic = r.boolean(); v.isOperator = r.boolean();
+    v.isVirtual = r.boolean(); v.hidden = r.boolean();
+    v.async = r.boolean();
+    v.op = r.str(); v.returnTypeName = r.str();
+    cacheDeser(r, v.paramTypeNames);
+    v.declClass = static_cast<int>(r.i64());
+    v.declMember = static_cast<int>(r.i64());
+}
+static void cacheSer(CacheWriter& w,
+                     const aster::TRegisterField& v) {
+    w.boolean(v.codeMember);
+    w.u64(v.line); w.u64(v.column);
+    w.str(v.owner);
+    w.boolean(v.isStatic); w.boolean(v.isConst);
+    w.boolean(v.hidden);
+    w.str(v.typeName); w.str(v.globalName);
+    w.i64(v.declClass); w.i64(v.declMember);
+}
+static void cacheDeser(CacheReader& r, aster::TRegisterField& v) {
+    v.codeMember = r.boolean();
+    v.line = static_cast<unsigned>(r.u64());
+    v.column = static_cast<unsigned>(r.u64());
+    v.owner = r.str();
+    v.isStatic = r.boolean(); v.isConst = r.boolean();
+    v.hidden = r.boolean();
+    v.typeName = r.str(); v.globalName = r.str();
+    v.declClass = static_cast<int>(r.i64());
+    v.declMember = static_cast<int>(r.i64());
+}
+static void cacheSer(CacheWriter& w,
+                     const aster::TRegisterProp& v) {
+    w.str(v.owner); w.str(v.name); w.boolean(v.isRead);
+    w.str(v.symbol); w.str(v.typeName);
+    w.i64(v.declClass); w.i64(v.declMember);
+    w.i64(v.methodDeclClass); w.i64(v.methodDeclMember);
+}
+static void cacheDeser(CacheReader& r, aster::TRegisterProp& v) {
+    v.owner = r.str(); v.name = r.str(); v.isRead = r.boolean();
+    v.symbol = r.str(); v.typeName = r.str();
+    v.declClass = static_cast<int>(r.i64());
+    v.declMember = static_cast<int>(r.i64());
+    v.methodDeclClass = static_cast<int>(r.i64());
+    v.methodDeclMember = static_cast<int>(r.i64());
+}
+static void cacheSer(CacheWriter& w,
+                     const aster::TRegisterClass& v) {
+    w.str(v.name); w.str(v.declName); w.i64(v.declClass);
+    w.str(v.baseName); w.i64(v.sid); w.i64(v.vtableSid);
+    w.str(v.vtableGlobal);
+    w.boolean(v.isProxy); w.str(v.proxyTarget);
+    w.str(v.valueTypeName);
+    w.boolean(v.globalClass); w.boolean(v.noCreate);
+    w.boolean(v.noInherit); w.boolean(v.isGenericTemplate);
+    cacheSer(w, v.genericSubst);
+    w.u32(static_cast<uint32_t>(v.methods.size()));
+    for (const auto& kv : v.methods) {
+        w.str(kv.first);
+        cacheSer(w, kv.second);
+    }
+    w.u32(static_cast<uint32_t>(v.fields.size()));
+    for (const auto& kv : v.fields) {
+        w.str(kv.first);
+        cacheSer(w, kv.second);
+    }
+    w.u32(static_cast<uint32_t>(v.props.size()));
+    for (const auto& kv : v.props) {
+        w.str(kv.first);
+        cacheSer(w, kv.second);
+    }
+    w.u32(static_cast<uint32_t>(v.events.size()));
+    for (const auto& kv : v.events) {
+        w.str(kv.first);
+        cacheSer(w, kv.second);
+    }
+    w.u32(static_cast<uint32_t>(v.eventHandlers.size()));
+    for (const auto& handler : v.eventHandlers) {
+        w.str(handler.target); w.str(handler.event);
+        w.str(handler.symbol);
+    }
+    w.boolean(v.structLaidOut); w.boolean(v.bodiesLowered);
+    w.boolean(v.ctorLowered); w.boolean(v.ctorNeeded);
+}
+static void cacheDeser(CacheReader& r, aster::TRegisterClass& v) {
+    v.name = r.str(); v.declName = r.str();
+    v.declClass = static_cast<int>(r.i64());
+    v.baseName = r.str();
+    v.sid = static_cast<int>(r.i64());
+    v.vtableSid = static_cast<int>(r.i64());
+    v.vtableGlobal = r.str();
+    v.isProxy = r.boolean(); v.proxyTarget = r.str();
+    v.valueTypeName = r.str();
+    v.globalClass = r.boolean(); v.noCreate = r.boolean();
+    v.noInherit = r.boolean(); v.isGenericTemplate = r.boolean();
+    cacheDeser(r, v.genericSubst);
+    uint32_t c = r.count();
+    v.methods.clear();
+    for (uint32_t i = 0; i < c && r.ok; i++) {
+        std::string key = r.str();
+        std::vector<aster::TRegisterMethod> methods;
+        cacheDeser(r, methods);
+        v.methods.push_back({std::move(key), std::move(methods)});
+    }
+    c = r.count();
+    v.fields.clear();
+    for (uint32_t i = 0; i < c && r.ok; i++) {
+        std::string key = r.str();
+        aster::TRegisterField field;
+        cacheDeser(r, field);
+        v.fields.push_back({std::move(key), std::move(field)});
+    }
+    c = r.count();
+    v.props.clear();
+    for (uint32_t i = 0; i < c && r.ok; i++) {
+        std::string key = r.str();
+        aster::TRegisterProp prop;
+        cacheDeser(r, prop);
+        v.props.push_back({std::move(key), std::move(prop)});
+    }
+    c = r.count();
+    v.events.clear();
+    for (uint32_t i = 0; i < c && r.ok; i++) {
+        std::string key = r.str();
+        aster::TEventSignature sig;
+        cacheDeser(r, sig);
+        v.events.push_back({std::move(key), std::move(sig)});
+    }
+    c = r.count();
+    v.eventHandlers.clear();
+    for (uint32_t i = 0; i < c && r.ok; i++) {
+        aster::TRegisterClass::EventHandler handler;
+        handler.target = r.str(); handler.event = r.str();
+        handler.symbol = r.str();
+        v.eventHandlers.push_back(std::move(handler));
+    }
+    v.structLaidOut = r.boolean(); v.bodiesLowered = r.boolean();
+    v.ctorLowered = r.boolean(); v.ctorNeeded = r.boolean();
+}
+static void cacheSer(CacheWriter& w,
+                     const aster::TRegisterSnapshot& v) {
+    w.boolean(v.valid);
+    w.boolean(v.strictUnresolved);
+    cacheSer(w, v.classes);
+    cacheSer(w, v.classOrderAdds);
+    cacheSer(w, v.instantiationQueueAdds);
+    w.u32(static_cast<uint32_t>(v.structAppends.size()));
+    for (const auto& append : v.structAppends) {
+        w.i64(append.first);
+        cacheSer(w, append.second);
+    }
+    w.u32(static_cast<uint32_t>(v.structIndexAdds.size()));
+    for (const auto& add : v.structIndexAdds) {
+        w.str(add.first); w.i64(add.second);
+    }
+    w.u32(static_cast<uint32_t>(v.globalMemberAdds.size()));
+    for (const auto& add : v.globalMemberAdds) {
+        w.str(add.first);
+        cacheSer(w, add.second);
+    }
+    w.u32(static_cast<uint32_t>(v.pendingEventBlockAdds.size()));
+    for (const auto& add : v.pendingEventBlockAdds) {
+        w.str(add.first);
+        w.u32(static_cast<uint32_t>(add.second.size()));
+        for (const auto& at : add.second) {
+            w.i64(at.first); w.i64(at.second);
+        }
+    }
+    w.u32(static_cast<uint32_t>(v.eventBlockSymbols.size()));
+    for (const auto& add : v.eventBlockSymbols) {
+        w.i64(add.first.first); w.i64(add.first.second);
+        w.str(add.second);
+    }
+    cacheSer(w, v.functionNameAdds);
+    cacheSer(w, v.globalNameAdds);
+    cacheSer(w, v.noteAdds);
+    cacheSer(w, v.embeddedAdds);
+    cacheSer(w, v.embeddedOpenPairs);
+    cacheSer(w, v.embeddedLastPair);
+    w.i64(v.methodDelta); w.i64(v.externalDelta);
+    w.i64(v.codeBlockDelta); w.i64(v.stringLiteralDelta);
+    w.i64(v.resolvedAnnotationDelta); w.i64(v.awaitSyncDelta);
+    w.i64(v.embeddedNetworkDelta);
+    w.i64(v.nextStringDelta); w.i64(v.nextCodeDelta);
+    w.i64(v.nextTempDelta); w.i64(v.nextArrayLitDelta);
+    w.i64(v.nextEmbeddedPairDelta); w.i64(v.nextSyntheticDelta);
+    w.str(v.globalBaseClassAfter);
+    w.str(v.currentFileAfter);
+    cacheSer(w, v.functions);
+    cacheSer(w, v.globals);
+    cacheSer(w, v.bindings);
+    cacheSer(w, v.events);
+    cacheSer(w, v.eventHandlers);
+    cacheSer(w, v.layouts);
+    cacheSer(w, v.codeLeaves);
+    cacheSer(w, v.notes);
+    cacheSer(w, v.embeddedInline);
+    w.u32(static_cast<uint32_t>(v.embeddedForms.size()));
+    for (const auto& fc : v.embeddedForms) {
+        w.str(fc.first); w.i64(fc.second);
+    }
+    cacheSer(w, v.programClassNames);
+    cacheSer(w, v.constValues);
+}
+static void cacheDeser(CacheReader& r,
+                       aster::TRegisterSnapshot& v) {
+    v.valid = r.boolean();
+    v.strictUnresolved = r.boolean();
+    cacheDeser(r, v.classes);
+    cacheDeser(r, v.classOrderAdds);
+    cacheDeser(r, v.instantiationQueueAdds);
+    uint32_t c = r.count();
+    v.structAppends.clear();
+    for (uint32_t i = 0; i < c && r.ok; i++) {
+        int sid = static_cast<int>(r.i64());
+        StructDef def;
+        cacheDeser(r, def);
+        v.structAppends.push_back({sid, std::move(def)});
+    }
+    c = r.count();
+    v.structIndexAdds.clear();
+    for (uint32_t i = 0; i < c && r.ok; i++) {
+        std::string name = r.str();
+        v.structIndexAdds.push_back(
+            {name, static_cast<int>(r.i64())});
+    }
+    c = r.count();
+    v.globalMemberAdds.clear();
+    for (uint32_t i = 0; i < c && r.ok; i++) {
+        std::string name = r.str();
+        std::vector<std::string> owners;
+        cacheDeser(r, owners);
+        v.globalMemberAdds.push_back(
+            {name, std::move(owners)});
+    }
+    c = r.count();
+    v.pendingEventBlockAdds.clear();
+    for (uint32_t i = 0; i < c && r.ok; i++) {
+        std::string owner = r.str();
+        uint32_t n = r.count();
+        std::vector<std::pair<int, int>> adds;
+        for (uint32_t j = 0; j < n && r.ok; j++) {
+            int cls = static_cast<int>(r.i64());
+            int member = static_cast<int>(r.i64());
+            adds.push_back({cls, member});
+        }
+        v.pendingEventBlockAdds.push_back(
+            {owner, std::move(adds)});
+    }
+    c = r.count();
+    v.eventBlockSymbols.clear();
+    for (uint32_t i = 0; i < c && r.ok; i++) {
+        int cls = static_cast<int>(r.i64());
+        int member = static_cast<int>(r.i64());
+        v.eventBlockSymbols.push_back({{cls, member}, r.str()});
+    }
+    cacheDeser(r, v.functionNameAdds);
+    cacheDeser(r, v.globalNameAdds);
+    cacheDeser(r, v.noteAdds);
+    cacheDeser(r, v.embeddedAdds);
+    cacheDeser(r, v.embeddedOpenPairs);
+    cacheDeser(r, v.embeddedLastPair);
+    v.methodDelta = static_cast<int>(r.i64());
+    v.externalDelta = static_cast<int>(r.i64());
+    v.codeBlockDelta = static_cast<int>(r.i64());
+    v.stringLiteralDelta = static_cast<int>(r.i64());
+    v.resolvedAnnotationDelta = static_cast<int>(r.i64());
+    v.awaitSyncDelta = static_cast<int>(r.i64());
+    v.embeddedNetworkDelta = static_cast<int>(r.i64());
+    v.nextStringDelta = static_cast<int>(r.i64());
+    v.nextCodeDelta = static_cast<int>(r.i64());
+    v.nextTempDelta = static_cast<int>(r.i64());
+    v.nextArrayLitDelta = static_cast<int>(r.i64());
+    v.nextEmbeddedPairDelta = static_cast<int>(r.i64());
+    v.nextSyntheticDelta = static_cast<int>(r.i64());
+    v.globalBaseClassAfter = r.str();
+    v.currentFileAfter = r.str();
+    cacheDeser(r, v.functions);
+    cacheDeser(r, v.globals);
+    cacheDeser(r, v.bindings);
+    cacheDeser(r, v.events);
+    cacheDeser(r, v.eventHandlers);
+    cacheDeser(r, v.layouts);
+    cacheDeser(r, v.codeLeaves);
+    cacheDeser(r, v.notes);
+    cacheDeser(r, v.embeddedInline);
+    c = r.count();
+    v.embeddedForms.clear();
+    for (uint32_t i = 0; i < c && r.ok; i++) {
+        std::string form = r.str();
+        v.embeddedForms.push_back(
+            {form, static_cast<int>(r.i64())});
+    }
+    cacheDeser(r, v.programClassNames);
+    cacheDeser(r, v.constValues);
+}
 // Parent-side preparation of a resident segment: strip log
 // statements, hash function contents, fingerprint defined names.
 static void residentPrepareLowerSegment(ResidentLowerSegment& entry) {
@@ -14413,6 +14730,12 @@ struct TResidentStore {
     std::map<std::string, ResidentLowerSegment> lowerSegments;
     std::map<std::string, ResidentLowerManifest>
         lowerManifestBySig;
+    // Register snapshots by cache key (register fingerprint):
+    // the prelude snapshot and the per-instantiation snapshots.
+    std::map<std::string, aster::TRegisterSnapshot> lowerRegister;
+    std::map<std::string,
+             std::map<std::string, aster::TRegisterSnapshot>>
+        lowerInstantiations;
     // Bootstrap function content hashes by bootstrap key
     // (aligned with bootstrap[key].first), computed by the
     // parent after log-stripping.
@@ -14641,6 +14964,24 @@ static bool residentIngestPayload(TResidentStore& store,
             store.lowerSegments[item.first] =
                 std::move(item.second);
         }
+        return true;
+    }
+    if (kind == "lower-register") {
+        CacheReader reader(payload);
+        reader.enableIntern();
+        aster::TRegisterSnapshot snapshot;
+        cacheDeser(reader, snapshot);
+        if (!reader.done() || !snapshot.valid) return false;
+        store.lowerRegister[key] = std::move(snapshot);
+        return true;
+    }
+    if (kind == "lower-instantiations") {
+        CacheReader reader(payload);
+        reader.enableIntern();
+        std::map<std::string, aster::TRegisterSnapshot> snapshots;
+        cacheDeser(reader, snapshots);
+        if (!reader.done()) return false;
+        store.lowerInstantiations[key] = std::move(snapshots);
         return true;
     }
     if (kind == "lower-manifest") {
@@ -15572,6 +15913,142 @@ static std::string lowerSignatureFingerprint(
             }
             case aster::TMemberKind::CodeBlock:
                 p7SerAnnFull(w, member.annotations);
+                break;
+            }
+        }
+    }
+    return w.finishHash();
+}
+
+// Register fingerprint: everything registration reads beyond
+// the lower signature fingerprint -- declaration/annotation
+// positions (binding/note provenance in the captured prefix),
+// @嵌入式代码 body code text (AN-2 classification reads it at
+// registration), and class-level @code marker/raw text plus
+// @code member positions (binding:code / binding:code-member).
+// A same-line body edit keeps it and the register snapshots
+// apply; a line-adding edit, an embedded-body edit or a @code
+// edit changes it and registration runs for real inside the
+// segment replay (fresh snapshots captured), never stale.
+static void lowerSerPos(CacheWriter& w, const aster::TNodePos& pos) {
+    w.u64(pos.line);
+    w.u64(pos.column);
+}
+static void lowerSerAnnPos(
+        CacheWriter& w,
+        const std::vector<aster::TAnnotation>& anns) {
+    w.u32(static_cast<uint32_t>(anns.size()));
+    for (const auto& ann : anns) {
+        lowerSerPos(w, ann.pos);
+        w.u32(static_cast<uint32_t>(ann.args.size()));
+        for (const auto& arg : ann.args) lowerSerPos(w, arg.pos);
+        w.u32(static_cast<uint32_t>(ann.chain.size()));
+        for (const auto& chain : ann.chain) {
+            lowerSerPos(w, chain.pos);
+            w.u32(static_cast<uint32_t>(chain.args.size()));
+            for (const auto& arg : chain.args)
+                lowerSerPos(w, arg.pos);
+        }
+    }
+}
+static bool lowerHasAnn(const std::vector<aster::TAnnotation>& anns,
+                        const char* name) {
+    for (const auto& ann : anns)
+        if (ann.name == name) return true;
+    return false;
+}
+// Mirror collectBodyCodeText in t_lowering.cpp: raw text of
+// every code/@code statement in a block body, in walk order.
+static void lowerSerBodyCodeText(
+        CacheWriter& w,
+        const std::vector<aster::TStmtPtr>& stmts) {
+    for (const auto& stmt : stmts) {
+        if (!stmt) continue;
+        if (stmt->kind == aster::TStmtKind::CodeBlock ||
+            stmt->kind == aster::TStmtKind::CodeStmt)
+            w.str(stmt->javaRawText);
+        lowerSerBodyCodeText(w, stmt->thenStmts);
+        for (const auto& branch : stmt->elseIfs)
+            lowerSerBodyCodeText(w, branch.stmts);
+        lowerSerBodyCodeText(w, stmt->elseStmts);
+        lowerSerBodyCodeText(w, stmt->body);
+        for (const auto& matchCase : stmt->cases)
+            lowerSerBodyCodeText(w, matchCase.stmts);
+    }
+}
+static void lowerSerTJMemberPos(CacheWriter& w,
+                                const aster::TJMemberDecl& member) {
+    lowerSerPos(w, member.pos);
+    for (const auto& declarator : member.declarators)
+        lowerSerPos(w, declarator.pos);
+    for (const auto& param : member.params)
+        lowerSerPos(w, param.pos);
+    for (const auto& nested : member.nestedMembers)
+        lowerSerTJMemberPos(w, nested);
+}
+static std::string lowerRegisterFingerprint(
+        const aster::TProgram& program,
+        const std::string& signatureFp) {
+    CacheWriter w;
+    w.startHash();
+    w.str(signatureFp);
+    lowerSerAnnPos(w, program.packageAnnotations);
+    for (const auto& cls : program.classes) {
+        lowerSerPos(w, cls.pos);
+        lowerSerAnnPos(w, cls.annotations);
+        for (const auto& member : cls.members) {
+            lowerSerPos(w, member.pos);
+            switch (member.kind) {
+            case aster::TMemberKind::Field:
+                lowerSerPos(w, member.field.pos);
+                lowerSerAnnPos(w, member.field.annotations);
+                break;
+            case aster::TMemberKind::Method: {
+                const auto& method = member.method;
+                lowerSerPos(w, method.pos);
+                lowerSerAnnPos(w, method.annotations);
+                for (const auto& param : method.params)
+                    lowerSerPos(w, param.pos);
+                if (lowerHasAnn(method.annotations, "嵌入式代码")) {
+                    if (method.bodyKind ==
+                        aster::TMethodBodyKind::SingleCode)
+                        w.str(method.singleCodeRaw);
+                    else
+                        lowerSerBodyCodeText(w, method.body);
+                }
+                break;
+            }
+            case aster::TMemberKind::Property: {
+                const auto& prop = member.property;
+                lowerSerPos(w, prop.pos);
+                lowerSerAnnPos(w, prop.annotations);
+                for (const auto& param : prop.params)
+                    lowerSerPos(w, param.pos);
+                if (lowerHasAnn(prop.annotations, "嵌入式代码"))
+                    lowerSerBodyCodeText(w, prop.body);
+                break;
+            }
+            case aster::TMemberKind::EventDecl:
+                lowerSerPos(w, member.eventDecl.pos);
+                lowerSerAnnPos(w, member.eventDecl.annotations);
+                for (const auto& param : member.eventDecl.params)
+                    lowerSerPos(w, param.pos);
+                break;
+            case aster::TMemberKind::EventBlock:
+                lowerSerPos(w, member.eventBlock.pos);
+                lowerSerAnnPos(w, member.eventBlock.annotations);
+                for (const auto& param : member.eventBlock.params)
+                    lowerSerPos(w, param.pos);
+                break;
+            case aster::TMemberKind::CodeBlock:
+                lowerSerAnnPos(w, member.annotations);
+                w.str(member.javaMarker);
+                w.str(member.javaRawText);
+                for (const auto& stmt : member.javaStmts)
+                    if (stmt &&
+                        stmt->kind ==
+                            aster::TJStmtKind::Member)
+                        lowerSerTJMemberPos(w, stmt->member);
                 break;
             }
         }
@@ -23608,6 +24085,8 @@ static int runBuildTApk(int argc,char**argv){
         if(segGate){
             std::string signatureFp=
                 lowerSignatureFingerprint(merged);
+            std::string registerFp=
+                lowerRegisterFingerprint(merged,signatureFp);
             std::map<std::string,std::string> classFileHashes;
             bool hashesOk=true;
             for(const auto& cls:merged.classes){
@@ -23653,6 +24132,37 @@ static int runBuildTApk(int argc,char**argv){
                                      kw.finishHash()),
                     writer.buf);
             };
+            // Register snapshots captured by a recording lower
+            // (or a snapshot-miss replay) go to the resident
+            // store keyed by the register fingerprint.
+            // Instantiation snapshots are only stored when the
+            // capture is complete (recording, or a prelude-miss
+            // replay that re-registered every instantiation);
+            // a partial capture must not overwrite the resident
+            // full set under the same fingerprint.
+            auto storeRegisterSnapshots=[&](
+                    const aster::TLowerSegmentSet& set,
+                    bool completeInstantiations){
+                if(set.registerSnapshot.valid){
+                    CacheWriter writer;
+                    writer.enableIntern();
+                    cacheSer(writer,set.registerSnapshot);
+                    tapkCache.store("lower-register",
+                        tapkCache.keyFor("lower-register",
+                                         registerFp),
+                        writer.buf);
+                }
+                if(completeInstantiations&&
+                   !set.instantiationSnapshots.empty()){
+                    CacheWriter writer;
+                    writer.enableIntern();
+                    cacheSer(writer,set.instantiationSnapshots);
+                    tapkCache.store("lower-instantiations",
+                        tapkCache.keyFor(
+                            "lower-instantiations",registerFp),
+                        writer.buf);
+                }
+            };
             auto segmentDefinedFp=[&](size_t begin,size_t count){
                 CacheWriter dw;
                 dw.startHash();
@@ -23683,7 +24193,28 @@ static int runBuildTApk(int argc,char**argv){
                         }
                         aster::TLowerSegmentSet previous;
                         previous.signatureFingerprint=signatureFp;
+                        previous.registerFingerprint=registerFp;
                         previous.classCount=manifest.classCount;
+                        {
+                            auto rit=g_resident->lowerRegister
+                                .find(tapkCache.keyFor(
+                                    "lower-register",registerFp));
+                            if(rit!=g_resident->lowerRegister
+                                         .end())
+                                previous.registerSnapshot=
+                                    std::move(rit->second);
+                            auto iit=g_resident
+                                ->lowerInstantiations.find(
+                                    tapkCache.keyFor(
+                                        "lower-instantiations",
+                                        registerFp));
+                            if(iit!=g_resident
+                                         ->lowerInstantiations
+                                         .end())
+                                previous
+                                    .instantiationSnapshots=
+                                    std::move(iit->second);
+                        }
                         std::vector<std::vector<std::string>>
                             prevFnHashes;
                         std::vector<size_t> prevStripped;
@@ -23702,8 +24233,8 @@ static int runBuildTApk(int argc,char**argv){
                         aster::TLowerSegmentSet segmentsOut;
                         aster::TLowerIncrementalStats stats;
                         if(aster::tLowerProgramIncremental(
-                               merged,{},signatureFp,changed,
-                               std::move(previous),result,
+                               merged,{},signatureFp,registerFp,
+                               changed,std::move(previous),result,
                                segmentsOut,stats)){
                             lowered=true;
                             lowerSegActive=true;
@@ -23750,12 +24281,25 @@ static int runBuildTApk(int argc,char**argv){
                             lowerDefinedFp=dw.finishHash();
                             storeManifest(newKeys,
                                           segmentsOut.classCount);
+                            if(stats.registerSnapshotCaptured)
+                                storeRegisterSnapshots(
+                                    segmentsOut,
+                                    stats
+                                        .instantiationSnapshotsApplied==0);
                             std::cerr<<"aster build-t-apk: lower "
                                 "segment replay "
                                 <<stats.stepsReplayed<<"/"
                                 <<segmentsOut.steps.size()
                                 <<" relowered "
                                 <<stats.stepsRelowered<<"\n";
+                            std::cerr<<"aster build-t-apk: lower "
+                                "register snapshot "
+                                <<(stats.registerSnapshotHit
+                                       ?"hit":"miss")
+                                <<" instantiations "
+                                <<stats
+                                      .instantiationSnapshotsApplied
+                                <<"\n";
                         }else{
                             std::cerr<<"aster build-t-apk: lower "
                                 "segment replay fallback: "
@@ -23767,7 +24311,7 @@ static int runBuildTApk(int argc,char**argv){
             if(!lowered&&hashesOk){
                 aster::TLowerSegmentSet segmentsOut;
                 result=aster::tLowerProgramRecording(
-                    merged,{},signatureFp,segmentsOut);
+                    merged,{},signatureFp,registerFp,segmentsOut);
                 lowered=true;
                 lowerSegActive=true;
                 CacheWriter writer;
@@ -23795,9 +24339,14 @@ static int runBuildTApk(int argc,char**argv){
                                      kw.finishHash()),
                     writer.buf);
                 storeManifest(keys,segmentsOut.classCount);
+                storeRegisterSnapshots(segmentsOut,true);
                 std::cerr<<"aster build-t-apk: lower segment "
                     "record "<<segmentsOut.steps.size()
                     <<" step(s)\n";
+                std::cerr<<"aster build-t-apk: lower register "
+                    "snapshot record instantiations "
+                    <<segmentsOut.instantiationSnapshots.size()
+                    <<"\n";
             }
         }
         if(!lowered)result=aster::tLowerProgram(merged);
@@ -30004,6 +30553,10 @@ static std::string residentStatusJson(TResidentStore& store) {
         << ",\"codegen\":" << store.codegen.size()
         << ",\"jointLink\":" << store.jointLink.size()
         << ",\"lowerSegments\":" << store.lowerSegments.size()
+        << ",\"lowerRegisterSnapshots\":"
+        << store.lowerRegister.size()
+        << ",\"lowerInstantiationSnapshots\":"
+        << store.lowerInstantiations.size()
         << ",\"payloads\":" << store.payloads->size()
         << ",\"replay\":" << store.replay.size()
         << ",\"replayHits\":" << store.replayHits
