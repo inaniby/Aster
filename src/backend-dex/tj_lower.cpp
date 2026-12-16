@@ -353,6 +353,130 @@ using ClassView = TjClassView;
 TjResult runBody(const std::vector<TJStmtPtr>& stmts,
                  const TjLeafContext& ctx);
 
+// Per-body resolution memo (cold-degrade3). runBody compiles
+// every body twice (probe at insBase 180 to learn maxTemp,
+// then the real pass at insBase=maxTemp); the two passes ask
+// the same resolution questions in the same order, so sharing
+// the memo between them makes the second pass's lookups hits.
+// Sharing is exact by induction on that identical ask
+// sequence: a key first asked after some overlay change in
+// the probe is first asked after the same change in the real
+// pass, and every overlay change (putPeer/mutablePeer, local
+// class registration) clears the dependent memos in both
+// passes. Sub-bodies (anonymous/lambda/nested) get their own
+// memo: their overlay and imports differ.
+// Flat open-addressing string map for the per-body memos:
+// std::unordered_map allocated a node per entry, and a cold
+// build creates ~5k body memos whose entries are mostly
+// short-lived. Linear probing over one slot array; clear()
+// keeps the capacity for reuse after overlay invalidation.
+template <typename V>
+struct TjFlatMap {
+    struct Slot {
+        std::string key;
+        V value{};
+        bool used = false;
+        bool tombstone = false;
+    };
+    std::vector<Slot> slots;
+    size_t count = 0;
+    size_t filled = 0;  // used + tombstones
+    static size_t hashOf(const std::string& key) {
+        return std::hash<std::string>{}(key);
+    }
+    V* find(const std::string& key) {
+        if (slots.empty()) return nullptr;
+        size_t mask = slots.size() - 1;
+        size_t at = hashOf(key) & mask;
+        while (true) {
+            Slot& slot = slots[at];
+            if (!slot.used && !slot.tombstone) return nullptr;
+            if (slot.used && slot.key == key) return &slot.value;
+            at = (at + 1) & mask;
+        }
+    }
+    const V* find(const std::string& key) const {
+        return const_cast<TjFlatMap*>(this)->find(key);
+    }
+    V& emplace(const std::string& key, V value) {
+        if (slots.empty() || (filled + 1) * 10 > slots.size() * 7)
+            grow();
+        size_t mask = slots.size() - 1;
+        size_t at = hashOf(key) & mask;
+        size_t firstTombstone = slots.size();
+        while (true) {
+            Slot& slot = slots[at];
+            if (slot.used && slot.key == key) return slot.value;
+            if (!slot.used) {
+                size_t target = firstTombstone != slots.size()
+                                    ? firstTombstone
+                                    : at;
+                Slot& dst = slots[target];
+                if (!dst.tombstone) filled++;
+                dst.key = key;
+                dst.value = std::move(value);
+                dst.used = true;
+                dst.tombstone = false;
+                count++;
+                return dst.value;
+            }
+            if (slot.tombstone && firstTombstone == slots.size())
+                firstTombstone = at;
+            at = (at + 1) & mask;
+        }
+    }
+    void erase(const std::string& key) {
+        if (slots.empty()) return;
+        size_t mask = slots.size() - 1;
+        size_t at = hashOf(key) & mask;
+        while (true) {
+            Slot& slot = slots[at];
+            if (!slot.used && !slot.tombstone) return;
+            if (slot.used && slot.key == key) {
+                slot.used = false;
+                slot.tombstone = true;
+                slot.key.clear();
+                slot.value = V{};
+                count--;
+                return;
+            }
+            at = (at + 1) & mask;
+        }
+    }
+    void clear() {
+        for (Slot& slot : slots) {
+            slot.used = false;
+            slot.tombstone = false;
+            slot.key.clear();
+            slot.value = V{};
+        }
+        count = 0;
+        filled = 0;
+    }
+    void grow() {
+        std::vector<Slot> old = std::move(slots);
+        slots.assign(old.empty() ? 16 : old.size() * 2, Slot{});
+        count = 0;
+        filled = 0;
+        for (Slot& slot : old)
+            if (slot.used)
+                emplace(slot.key, std::move(slot.value));
+    }
+};
+
+struct TjBodyMemo {
+    TjFlatMap<std::shared_ptr<const ClassView>> viewCache;
+    TjFlatMap<std::shared_ptr<const std::vector<std::string>>>
+        hierarchyCache;
+    // shared_ptr so a caller iterating the result stays valid
+    // if a nested compile clears the memo (overlay change).
+    TjFlatMap<std::shared_ptr<const std::vector<MemberInfo>>>
+        lookupCache;
+    TjFlatMap<std::string> resolveCache;
+    TjFlatMap<std::string> typeDescCache;
+    TjFlatMap<std::pair<bool, std::string>> tryResolveCache;
+};
+
 struct Compiler {
     const TjLeafContext& ctx;
     // Peer models visible to resolution: ctx.peers (shared base)
@@ -373,17 +497,33 @@ struct Compiler {
     }
     // Materialise a mutable overlay entry (copying the base model
     // first when one exists); nullptr when the class is unknown.
+    void clearResolutionMemos() {
+        hierarchyCache.clear();
+        lookupCache.clear();
+        memo->resolveCache.clear();
+        memo->typeDescCache.clear();
+        memo->tryResolveCache.clear();
+    }
     TjClassModel* mutablePeer(const std::string& binary) {
         auto it = peers.find(binary);
-        if (it != peers.end()) return &it->second;
+        if (it != peers.end()) {
+            // Caller appends members through the returned
+            // pointer; drop the new memos so the next lookup
+            // recomputes exactly as the uncached path would.
+            // (viewCache invalidation is left as it was.)
+            clearResolutionMemos();
+            return &it->second;
+        }
         const TjClassModel* base = findPeer(binary);
         if (!base) return nullptr;
         viewCache.erase(binary);
+        clearResolutionMemos();
         return &peers.emplace(binary, *base).first->second;
     }
     void putPeer(const std::string& binary, TjClassModel model) {
         peers[binary] = std::move(model);
         viewCache.erase(binary);
+        clearResolutionMemos();
     }
     // Hand the current overlay to a sub-context (shared copy; the
     // overlay only holds this body's generated classes).
@@ -397,9 +537,24 @@ struct Compiler {
     // entry and the peer model of the same binary, so caching per
     // binary (invalidated when the overlay entry changes) returns
     // exactly what rebuilding would.
-    mutable std::unordered_map<std::string,
-                               std::shared_ptr<const ClassView>>
-        viewCache;
+    std::shared_ptr<TjBodyMemo> memo;
+    TjFlatMap<std::shared_ptr<const ClassView>>& viewCache;
+    // hierarchy() / lookupMembers() memos (cold-degrade3): a
+    // cold template build called viewOf 430k times, 384k of
+    // them shared-cache hits that each took the shared_mutex
+    // and re-hashed the binary name, because shared hits were
+    // never stored in the per-body cache; hierarchy() (66k)
+    // and lookupMembers() (37k) rebuilt the same chains per
+    // member access (and runBody compiles every body twice:
+    // probe + real). All three memos depend only on the fixed
+    // table + base peers + this body's overlay, so they are
+    // cleared whenever the overlay gains an entry
+    // (putPeer/mutablePeer above), exactly the invalidation
+    // viewCache already relied on.
+    TjFlatMap<std::shared_ptr<const std::vector<std::string>>>&
+        hierarchyCache;
+    TjFlatMap<std::shared_ptr<const std::vector<MemberInfo>>>&
+        lookupCache;
     std::vector<DexClass> generatedClasses;
     // Local classes declared in this body: simple name -> binary,
     // and capture shape for instantiation sites.
@@ -511,10 +666,17 @@ struct Compiler {
     std::vector<HandlerConstruct> handlerConstructs;
     bool sawReturn = false;
 
-    explicit Compiler(const TjLeafContext& c)
+    explicit Compiler(const TjLeafContext& c,
+                      std::shared_ptr<TjBodyMemo> sharedMemo =
+                          nullptr)
         : ctx(c), basePeers(c.peers),
           peers(c.peersOverlay ? *c.peersOverlay
-                               : std::map<std::string, TjClassModel>{}) {}
+                               : std::map<std::string, TjClassModel>{}),
+          memo(sharedMemo ? std::move(sharedMemo)
+                          : std::make_shared<TjBodyMemo>()),
+          viewCache(memo->viewCache),
+          hierarchyCache(memo->hierarchyCache),
+          lookupCache(memo->lookupCache) {}
 
     // -- register allocation (temps from 0; ins appended on top) --
     int alloc(int words = 1) {
@@ -747,18 +909,31 @@ struct Compiler {
     // -- class model ------------------------------------------------
     std::shared_ptr<const ClassView> viewOf(
             const std::string& binary) const {
-        auto cached = viewCache.find(binary);
-        if (cached != viewCache.end()) return cached->second;
+        if (auto* cached = viewCache.find(binary)) {
+            return *cached;
+        }
         // Shared cache only for binaries the per-body overlay does
         // not shadow (generated classes differ per body).
-        const bool overlayShadow = peers.count(binary) > 0;
+        const bool overlayShadow =
+            !peers.empty() && peers.count(binary) > 0;
         if (!overlayShadow && ctx.sharedViewCache) {
-            std::shared_lock<std::shared_mutex> lock(
-                ctx.sharedViewCache->mutex);
-            auto shared =
-                ctx.sharedViewCache->views.find(binary);
-            if (shared != ctx.sharedViewCache->views.end())
-                return shared->second;
+            std::shared_ptr<const ClassView> sharedHit;
+            {
+                std::shared_lock<std::shared_mutex> lock(
+                    ctx.sharedViewCache->mutex);
+                auto shared =
+                    ctx.sharedViewCache->views.find(binary);
+                if (shared != ctx.sharedViewCache->views.end())
+                    sharedHit = shared->second;
+            }
+            if (sharedHit) {
+                // Cache locally: the shared entry is the exact
+                // view this body would build (no overlay entry
+                // shadows it), and putPeer/mutablePeer erase
+                // the local entry if the overlay later gains
+                // this binary.
+                return viewCache.emplace(binary, sharedHit);
+            }
         }
         ClassView v;
         const binding::ClassFile* cf = ctx.table->findClass(binary);
@@ -838,13 +1013,16 @@ struct Compiler {
                 .emplace(binary, built)
                 .first->second;
         }
-        return viewCache.emplace(binary, built).first->second;
+        return viewCache.emplace(binary, built);
     }
     // All ancestors (superclass chain + interfaces, transitively),
     // starting with binary itself. Cycle-safe.
     std::shared_ptr<const std::vector<std::string>> hierarchy(
             const std::string& binary) const {
-        if (ctx.sharedViewCache && !peers.count(binary)) {
+        if (auto* localHit = hierarchyCache.find(binary))
+            return *localHit;
+        if (ctx.sharedViewCache &&
+            (peers.empty() || !peers.count(binary))) {
             std::shared_ptr<const std::vector<std::string>> hit;
             {
                 std::shared_lock<std::shared_mutex> lock(
@@ -860,9 +1038,12 @@ struct Compiler {
                 // nodes is shadowed by this body's overlay
                 // (an overlay model can add supertypes).
                 bool shadowed = false;
-                for (const std::string& node : *hit)
-                    if (peers.count(node)) shadowed = true;
-                if (!shadowed) return hit;
+                if (!peers.empty())
+                    for (const std::string& node : *hit)
+                        if (peers.count(node)) shadowed = true;
+                if (!shadowed) {
+                    return hierarchyCache.emplace(binary, hit);
+                }
             }
         }
         std::vector<std::string> out;
@@ -884,6 +1065,8 @@ struct Compiler {
         }
         auto built = std::make_shared<const std::vector<std::string>>(
             std::move(out));
+        if (!anyOverlay)
+            hierarchyCache.emplace(binary, built);
         if (ctx.sharedViewCache && !anyOverlay) {
             std::unique_lock<std::shared_mutex> lock(
                 ctx.sharedViewCache->mutex);
@@ -917,9 +1100,25 @@ struct Compiler {
     }
     // Members named `name` visible on binary (own + inherited),
     // nearest declaration first; overrides shadow by descriptor.
-    std::vector<MemberInfo> lookupMembers(const std::string& binary,
-                                          const std::string& name,
-                                          bool wantField) const {
+    // Returns the memoised vector by shared_ptr: callers
+    // iterate it while nested compiles may clear the memo.
+    std::shared_ptr<const std::vector<MemberInfo>> lookupMembers(
+            const std::string& binary, const std::string& name,
+            bool wantField) const {
+        std::string memoKey = binary;
+        memoKey += '\x1f';
+        memoKey += name;
+        memoKey += wantField ? 'F' : 'M';
+        if (auto* memoHit = lookupCache.find(memoKey))
+            return *memoHit;
+        auto result = std::make_shared<const std::vector<MemberInfo>>(
+            lookupMembersUncached(binary, name, wantField));
+        lookupCache.emplace(memoKey, result);
+        return result;
+    }
+    std::vector<MemberInfo> lookupMembersUncached(
+            const std::string& binary, const std::string& name,
+            bool wantField) const {
         std::vector<MemberInfo> out;
         std::set<std::string> seenDesc;
         // Superclass chain first (nearest wins), then interfaces.
@@ -1415,6 +1614,13 @@ struct Compiler {
         return "";
     }
     std::string resolveTypeName(const std::string& name) {
+        if (auto* memoHit = memo->resolveCache.find(name))
+            return *memoHit;
+        std::string resolved = resolveTypeNameUncached(name);
+        memo->resolveCache.emplace(name, resolved);
+        return resolved;
+    }
+    std::string resolveTypeNameUncached(const std::string& name) {
         auto lit = localTypes.find(name);
         if (lit != localTypes.end()) return lit->second;
         auto nit = ctx.nestedTypesOrEmpty().find(name);
@@ -1429,7 +1635,33 @@ struct Compiler {
         if (!binary.empty()) return binary;
         fail("unresolved-type", err);
     }
+    static void typeDescKey(const TJTypeRef& type,
+                            std::string& key) {
+        key += type.name;
+        if (!type.genericArgs.empty() ||
+            !type.wildcardBound.empty()) {
+            key += '<';
+            key += type.wildcardBound;
+            for (const TJTypeRef& arg : type.genericArgs) {
+                key += ',';
+                typeDescKey(arg, key);
+            }
+            key += '>';
+        }
+        key += '[';
+        key += static_cast<char>('0' + type.arrayDims);
+        key += ']';
+    }
     std::string typeDescOf(const TJTypeRef& type) {
+        std::string key;
+        typeDescKey(type, key);
+        if (auto* memoHit = memo->typeDescCache.find(key))
+            return *memoHit;
+        std::string desc = typeDescOfUncached(type);
+        memo->typeDescCache.emplace(key, desc);
+        return desc;
+    }
+    std::string typeDescOfUncached(const TJTypeRef& type) {
         auto lit = localTypes.find(type.name);
         if (lit != localTypes.end())
             return std::string(
@@ -1448,7 +1680,18 @@ struct Compiler {
                    classDesc(inherited);
         fail("unresolved-type", err);
     }
-    bool tryResolveTypeName(const std::string& name, std::string& binary) {
+    bool tryResolveTypeName(const std::string& name,
+                            std::string& binary) {
+        if (auto* memoHit = memo->tryResolveCache.find(name)) {
+            binary = memoHit->second;
+            return memoHit->first;
+        }
+        bool ok = tryResolveTypeNameUncached(name, binary);
+        memo->tryResolveCache.emplace(
+            name, std::make_pair(ok, binary));
+        return ok;
+    }
+    bool tryResolveTypeNameUncached(const std::string& name, std::string& binary) {
         auto lit = localTypes.find(name);
         if (lit != localTypes.end()) {
             binary = lit->second;
@@ -2671,7 +2914,7 @@ struct Compiler {
             }
             if (!inInstanceContext()) continue;
             for (const MemberInfo& f :
-                 lookupMembers(ctx.ownerBinary, name, true))
+                 (*lookupMembers(ctx.ownerBinary, name, true)))
                 if (!f.isStatic) info.outer = true;
             if (ctx.tFieldsOrEmpty().count(name)) info.outer = true;
             // Enclosing-instance members two levels up (an
@@ -2680,26 +2923,26 @@ struct Compiler {
             if (ctx.outerTFieldsOrEmpty().count(name)) info.outer = true;
             for (const std::string& outer : ctx.outerChain)
                 for (const MemberInfo& f :
-                     lookupMembers(outer, name, true))
+                     (*lookupMembers(outer, name, true)))
                     if (!f.isStatic) info.outer = true;
             if (!ctx.outerBinary.empty())
                 for (const MemberInfo& f :
-                     lookupMembers(ctx.outerBinary, name, true))
+                     (*lookupMembers(ctx.outerBinary, name, true)))
                     if (!f.isStatic) info.outer = true;
         }
         for (const std::string& name : scan.callNames) {
             if (ownMethods.count(name) || !inInstanceContext())
                 continue;
             for (const MemberInfo& m :
-                 lookupMembers(ctx.ownerBinary, name, false))
+                 (*lookupMembers(ctx.ownerBinary, name, false)))
                 if (!m.isStatic) info.outer = true;
             for (const std::string& outer : ctx.outerChain)
                 for (const MemberInfo& m :
-                     lookupMembers(outer, name, false))
+                     (*lookupMembers(outer, name, false)))
                     if (!m.isStatic) info.outer = true;
             if (!ctx.outerBinary.empty())
                 for (const MemberInfo& m :
-                     lookupMembers(ctx.outerBinary, name, false))
+                     (*lookupMembers(ctx.outerBinary, name, false)))
                     if (!m.isStatic) info.outer = true;
         }
         // #事件 dispatch to an enclosing peer also needs the
@@ -2708,7 +2951,7 @@ struct Compiler {
             for (const std::string& name : scan.hashNames) {
                 for (const std::string& outer : ctx.outerChain)
                     for (const MemberInfo& m :
-                         lookupMembers(outer, name, false))
+                         (*lookupMembers(outer, name, false)))
                         if (!m.isStatic) info.outer = true;
             }
         if (inInstanceContext() &&
@@ -2845,7 +3088,10 @@ struct Compiler {
         uint32_t accessFlags = 0x0001;
         bool isInterface = false;
         bool isEnum = false;
-        std::vector<TJMemberDecl> members;
+        // Borrowed: copying the member decls (params, bodies)
+        // into every spec was pure allocation churn; all uses
+        // are read-only and the source outlives the build.
+        const std::vector<TJMemberDecl>* members = nullptr;
         // Enclosing instance type ("" = none): this$0 field +
         // constructor prefix parameter.
         std::string outerBinary;
@@ -3062,7 +3308,7 @@ struct Compiler {
         // shadows the superclass field of the same name (each
         // keeps its own DEX slot; super.name reaches the other).
         std::vector<MemberInfo> fields =
-            lookupMembers(ctx.ownerBinary, name, true);
+            (*lookupMembers(ctx.ownerBinary, name, true));
         for (const MemberInfo& f : fields) {
             if (f.isStatic) return emitFieldRead(f, -1);
             if (!ctx.isStatic || ctx.ownerIsProxy)
@@ -3081,7 +3327,7 @@ struct Compiler {
         if (!ctx.outerBinary.empty() || !ctx.outerChain.empty()) {
             for (const auto& outer : outerChainRegs()) {
                 for (const MemberInfo& f :
-                     lookupMembers(outer.first, name, true)) {
+                     (*lookupMembers(outer.first, name, true))) {
                     if (f.isStatic) return emitFieldRead(f, -1);
                     return emitFieldRead(f, outer.second);
                 }
@@ -3089,14 +3335,14 @@ struct Compiler {
         }
         // Static fallback class field (holder/target/outer).
         if (!ctx.staticFallbackBinary.empty())
-            for (const MemberInfo& f : lookupMembers(
-                     ctx.staticFallbackBinary, name, true))
+            for (const MemberInfo& f : (*lookupMembers(
+                     ctx.staticFallbackBinary, name, true)))
                 if (f.isStatic) return emitFieldRead(f, -1);
         // Static-imported field (Java frontend).
         for (const auto& imp : ctx.staticImports) {
             if (imp.second != "*" && imp.second != name) continue;
             for (const MemberInfo& f :
-                 lookupMembers(imp.first, name, true))
+                 (*lookupMembers(imp.first, name, true)))
                 if (f.isStatic) return emitFieldRead(f, -1);
         }
         // .t field through accessor.
@@ -3118,14 +3364,14 @@ struct Compiler {
     Value tFieldRead(const std::string& name, const std::string& desc) {
         // Prefer a same-named Java field on the peer.
         for (const MemberInfo& f :
-             lookupMembers(ctx.ownerBinary, name, true)) {
+             (*lookupMembers(ctx.ownerBinary, name, true))) {
             if (f.isStatic) return emitFieldRead(f, -1);
             if (!ctx.isStatic || ctx.ownerIsProxy)
                 return emitFieldRead(f, thisReg);
         }
         std::string getter = "nativeGet" + name;
         for (const MemberInfo& m :
-             lookupMembers(ctx.ownerBinary, getter, false)) {
+             (*lookupMembers(ctx.ownerBinary, getter, false))) {
             if (m.isStatic) {
                 // Proxy holder accessor: receiver-prefixed.
                 MethodSig sig = parseMethodDesc(m.descriptor);
@@ -3145,12 +3391,12 @@ struct Compiler {
         if (!ctx.outerBinary.empty() || !ctx.outerChain.empty()) {
             for (const auto& outer : outerChainRegs()) {
                 for (const MemberInfo& f :
-                     lookupMembers(outer.first, name, true)) {
+                     (*lookupMembers(outer.first, name, true))) {
                     if (f.isStatic) return emitFieldRead(f, -1);
                     return emitFieldRead(f, outer.second);
                 }
                 for (const MemberInfo& m :
-                     lookupMembers(outer.first, getter, false)) {
+                     (*lookupMembers(outer.first, getter, false))) {
                     if (m.isStatic)
                         return emitInvoke(m, -1, "", {}, false);
                     return emitInvoke(m, outer.second,
@@ -3160,11 +3406,11 @@ struct Compiler {
             }
         }
         if (!ctx.staticFallbackBinary.empty()) {
-            for (const MemberInfo& f : lookupMembers(
-                     ctx.staticFallbackBinary, name, true))
+            for (const MemberInfo& f : (*lookupMembers(
+                     ctx.staticFallbackBinary, name, true)))
                 if (f.isStatic) return emitFieldRead(f, -1);
-            for (const MemberInfo& m : lookupMembers(
-                     ctx.staticFallbackBinary, getter, false))
+            for (const MemberInfo& m : (*lookupMembers(
+                     ctx.staticFallbackBinary, getter, false)))
                 if (m.isStatic)
                     return emitInvoke(m, -1, "", {}, false);
         }
@@ -3227,8 +3473,8 @@ struct Compiler {
                     segments.size() == 2) {
                     auto cit = ctx.tClassBinary->find(segments[0]);
                     if (cit != ctx.tClassBinary->end()) {
-                        for (const MemberInfo& f : lookupMembers(
-                                 cit->second, segments[1], true))
+                        for (const MemberInfo& f : (*lookupMembers(
+                                 cit->second, segments[1], true)))
                             if (f.isStatic)
                                 return emitFieldRead(f, -1);
                         fail("unresolved-field",
@@ -3247,7 +3493,7 @@ struct Compiler {
                 if (dot != std::string::npos)
                     name = name.substr(dot + 1);
                 for (const MemberInfo& m :
-                     lookupMembers(ctx.ownerBinary, name, false)) {
+                     (*lookupMembers(ctx.ownerBinary, name, false))) {
                     MethodSig sig = parseMethodDesc(m.descriptor);
                     if (e.refKind == TJRefKind::Get &&
                         sig.params.empty() && sig.ret != "V")
@@ -3327,15 +3573,15 @@ struct Compiler {
                 std::string receiverBinary =
                     binaryOfDesc(receiver.desc);
                 if (!receiverBinary.empty()) {
-                    for (const MemberInfo& f : lookupMembers(
-                             receiverBinary, name, true)) {
+                    for (const MemberInfo& f : (*lookupMembers(
+                             receiverBinary, name, true))) {
                         if (f.isStatic)
                             return emitFieldRead(f, -1);
                         return emitFieldRead(f, receiver.reg);
                     }
                     std::string getter = "nativeGet" + name;
-                    for (const MemberInfo& m : lookupMembers(
-                             receiverBinary, getter, false)) {
+                    for (const MemberInfo& m : (*lookupMembers(
+                             receiverBinary, getter, false))) {
                         if (m.isStatic) {
                             MethodSig sig =
                                 parseMethodDesc(m.descriptor);
@@ -3364,7 +3610,7 @@ struct Compiler {
         if (e.object && e.object->kind == TJExprKind::Super) {
             std::string super = superBinary();
             for (const MemberInfo& f :
-                 lookupMembers(super, e.name, true)) {
+                 (*lookupMembers(super, e.name, true))) {
                 if (f.isStatic) return emitFieldRead(f, -1);
                 return emitFieldRead(f, thisReg);
             }
@@ -3447,7 +3693,7 @@ struct Compiler {
                 }
                 std::string fieldName = segments.back();
                 std::vector<MemberInfo> fields =
-                    lookupMembers(cur, fieldName, true);
+                    (*lookupMembers(cur, fieldName, true));
                 for (const MemberInfo& f : fields)
                     if (f.isStatic) return emitFieldRead(f, -1);
                 fail("unresolved-field",
@@ -3504,7 +3750,7 @@ struct Compiler {
                 return v;
             }
             std::vector<MemberInfo> fields =
-                lookupMembers(object.classRef, e.name, true);
+                (*lookupMembers(object.classRef, e.name, true));
             for (const MemberInfo& f : fields)
                 if (f.isStatic) return emitFieldRead(f, -1);
             std::string nested = object.classRef + "$" + e.name;
@@ -3528,7 +3774,7 @@ struct Compiler {
             fail("receiver-unknown",
                  "field " + e.name + " on non-object " + object.desc);
         std::vector<MemberInfo> fields =
-            lookupMembers(objectBinary, e.name, true);
+            (*lookupMembers(objectBinary, e.name, true));
         if (fields.empty())
             fail("unresolved-field",
                  "no field " + e.name + " on " + objectBinary);
@@ -3560,7 +3806,7 @@ struct Compiler {
             std::string name = e.object->name;
             std::vector<Value> args = compileArgs(e.args);
             std::vector<MemberInfo> candidates =
-                lookupMembers(ctx.ownerBinary, name, false);
+                (*lookupMembers(ctx.ownerBinary, name, false));
             bool varargs = false;
             MemberInfo member;
             bool picked = false;
@@ -3593,7 +3839,7 @@ struct Compiler {
             if (!ctx.outerBinary.empty() || !ctx.outerChain.empty()) {
                 for (const auto& outer : outerChainRegs()) {
                     std::vector<MemberInfo> outerCandidates =
-                        lookupMembers(outer.first, name, false);
+                        (*lookupMembers(outer.first, name, false));
                     if (outerCandidates.empty()) continue;
                     try {
                         MemberInfo outerMember = pickOverload(
@@ -3613,8 +3859,8 @@ struct Compiler {
             }
             if (!ctx.staticFallbackBinary.empty()) {
                 std::vector<MemberInfo> fallbackCandidates;
-                for (const MemberInfo& m : lookupMembers(
-                         ctx.staticFallbackBinary, name, false))
+                for (const MemberInfo& m : (*lookupMembers(
+                         ctx.staticFallbackBinary, name, false)))
                     if (m.isStatic) fallbackCandidates.push_back(m);
                 if (!fallbackCandidates.empty()) {
                     MemberInfo fallbackMember = pickOverload(
@@ -3631,7 +3877,7 @@ struct Compiler {
                     continue;
                 std::vector<MemberInfo> imported;
                 for (const MemberInfo& m :
-                     lookupMembers(imp.first, name, false))
+                     (*lookupMembers(imp.first, name, false)))
                     if (m.isStatic) imported.push_back(m);
                 if (imported.empty()) continue;
                 bool importedVarargs = false;
@@ -3651,7 +3897,7 @@ struct Compiler {
             std::string name = e.object->refText;
             std::vector<Value> args = compileArgs(e.args);
             std::vector<MemberInfo> candidates =
-                lookupMembers(ctx.ownerBinary, name, false);
+                (*lookupMembers(ctx.ownerBinary, name, false));
             if (!candidates.empty()) {
                 bool varargs = false;
                 try {
@@ -3701,7 +3947,7 @@ struct Compiler {
             // semantics): dispatch on the outer instance.
             for (const auto& outer : outerChainRegs()) {
                 std::vector<MemberInfo> outerCandidates =
-                    lookupMembers(outer.first, name, false);
+                    (*lookupMembers(outer.first, name, false));
                 if (outerCandidates.empty()) continue;
                 bool varargs = false;
                 try {
@@ -3735,7 +3981,7 @@ struct Compiler {
             std::vector<Value> args = compileArgs(e.args);
             std::vector<MemberInfo> candidates;
             for (const MemberInfo& m :
-                 lookupMembers(ctx.ownerBinary, name, false)) {
+                 (*lookupMembers(ctx.ownerBinary, name, false))) {
                 MethodSig sig = parseMethodDesc(m.descriptor);
                 bool wantSet =
                     e.object->refKind == TJRefKind::Set;
@@ -3798,8 +4044,8 @@ struct Compiler {
                          "#mem<" + e.object->refText + "> on " +
                              receiver.desc);
                 std::vector<Value> args = compileArgs(e.args);
-                std::vector<MemberInfo> candidates = lookupMembers(
-                    receiverBinary, segments[1], false);
+                std::vector<MemberInfo> candidates = (*lookupMembers(
+                    receiverBinary, segments[1], false));
                 if (candidates.empty())
                     fail("unresolved-method",
                          "#mem<" + e.object->refText + ">");
@@ -3817,7 +4063,7 @@ struct Compiler {
             }
             std::vector<Value> args = compileArgs(e.args);
             std::vector<MemberInfo> candidates =
-                lookupMembers(cit->second, segments[1], false);
+                (*lookupMembers(cit->second, segments[1], false));
             if (candidates.empty())
                 fail("unresolved-method",
                      "#mem<" + e.object->refText + ">");
@@ -3837,7 +4083,7 @@ struct Compiler {
             std::vector<Value> args = compileArgs(e.args);
             std::string super = superBinary();
             std::vector<MemberInfo> candidates =
-                lookupMembers(super, name, false);
+                (*lookupMembers(super, name, false));
             if (candidates.empty())
                 fail("unresolved-method",
                      "no super method " + name + " on " + super);
@@ -3871,7 +4117,7 @@ struct Compiler {
                 std::vector<Value> args = compileArgs(e.args);
                 std::vector<MemberInfo> candidates;
                 for (const MemberInfo& m :
-                     lookupMembers(cur, name, false))
+                     (*lookupMembers(cur, name, false)))
                     if (m.isStatic) candidates.push_back(m);
                 if (candidates.empty())
                     fail("unresolved-method",
@@ -3888,7 +4134,7 @@ struct Compiler {
         if (!object.classRef.empty()) {
             std::vector<MemberInfo> candidates;
             for (const MemberInfo& m :
-                 lookupMembers(object.classRef, name, false))
+                 (*lookupMembers(object.classRef, name, false)))
                 if (m.isStatic) candidates.push_back(m);
             if (candidates.empty())
                 fail("unresolved-method",
@@ -3911,7 +4157,7 @@ struct Compiler {
                          object.desc);
         }
         std::vector<MemberInfo> candidates =
-            lookupMembers(objectBinary, name, false);
+            (*lookupMembers(objectBinary, name, false));
         if (candidates.empty())
             fail("unresolved-method",
                  "no method " + name + " on " + objectBinary);
@@ -3958,7 +4204,7 @@ struct Compiler {
                      "class initializer");
         Value object = makeValue(desc);
         std::vector<MemberInfo> candidates;
-        for (const MemberInfo& m : lookupMembers(binary, "<init>", false))
+        for (const MemberInfo& m : (*lookupMembers(binary, "<init>", false)))
             if (m.owner == binary) candidates.push_back(m);
         if (candidates.empty())
             fail("unresolved-method", "no constructor on " + binary);
@@ -4162,7 +4408,7 @@ struct Compiler {
                 return lv;
             }
             for (const MemberInfo& f :
-                 lookupMembers(ctx.ownerBinary, e->name, true)) {
+                 (*lookupMembers(ctx.ownerBinary, e->name, true))) {
                 Lvalue lv;
                 lv.kind = Lvalue::Field;
                 lv.field = f;
@@ -4185,7 +4431,7 @@ struct Compiler {
             if (!ctx.outerBinary.empty() || !ctx.outerChain.empty()) {
                 for (const auto& outer : outerChainRegs())
                     for (const MemberInfo& f :
-                         lookupMembers(outer.first, e->name, true)) {
+                         (*lookupMembers(outer.first, e->name, true))) {
                         Lvalue lv;
                         lv.kind = Lvalue::Field;
                         lv.field = f;
@@ -4199,8 +4445,8 @@ struct Compiler {
             // assigning an outer static, holder/target statics),
             // mirroring identValue's read path.
             if (!ctx.staticFallbackBinary.empty())
-                for (const MemberInfo& f : lookupMembers(
-                         ctx.staticFallbackBinary, e->name, true)) {
+                for (const MemberInfo& f : (*lookupMembers(
+                         ctx.staticFallbackBinary, e->name, true))) {
                     if (!f.isStatic) continue;
                     Lvalue lv;
                     lv.kind = Lvalue::Field;
@@ -4214,7 +4460,7 @@ struct Compiler {
                 if (imp.second != "*" && imp.second != e->name)
                     continue;
                 for (const MemberInfo& f :
-                     lookupMembers(imp.first, e->name, true)) {
+                     (*lookupMembers(imp.first, e->name, true))) {
                     if (!f.isStatic) continue;
                     Lvalue lv;
                     lv.kind = Lvalue::Field;
@@ -4279,8 +4525,8 @@ struct Compiler {
                     std::string receiverBinary =
                         binaryOfDesc(receiver.desc);
                     if (!receiverBinary.empty()) {
-                        for (const MemberInfo& f : lookupMembers(
-                                 receiverBinary, name, true)) {
+                        for (const MemberInfo& f : (*lookupMembers(
+                                 receiverBinary, name, true))) {
                             Lvalue lv;
                             lv.kind = Lvalue::Field;
                             lv.field = f;
@@ -4290,8 +4536,8 @@ struct Compiler {
                             return lv;
                         }
                         std::string setter = "nativeSet" + name;
-                        for (const MemberInfo& m : lookupMembers(
-                                 receiverBinary, setter, false)) {
+                        for (const MemberInfo& m : (*lookupMembers(
+                                 receiverBinary, setter, false))) {
                             Lvalue lv;
                             lv.kind = Lvalue::TField;
                             lv.tFieldName = name;
@@ -4327,7 +4573,7 @@ struct Compiler {
                 e->object->kind == TJExprKind::Super) {
                 std::string super = superBinary();
                 for (const MemberInfo& f :
-                     lookupMembers(super, e->name, true)) {
+                     (*lookupMembers(super, e->name, true))) {
                     Lvalue lv;
                     lv.kind = Lvalue::Field;
                     lv.field = f;
@@ -4341,7 +4587,7 @@ struct Compiler {
             Value object = expr(e->object);
             if (!object.classRef.empty()) {
                 for (const MemberInfo& f :
-                     lookupMembers(object.classRef, e->name, true)) {
+                     (*lookupMembers(object.classRef, e->name, true))) {
                     if (!f.isStatic) continue;
                     Lvalue lv;
                     lv.kind = Lvalue::Field;
@@ -4359,7 +4605,7 @@ struct Compiler {
                 fail("receiver-unknown",
                      "field assignment on " + object.desc);
             std::vector<MemberInfo> fields =
-                lookupMembers(objectBinary, e->name, true);
+                (*lookupMembers(objectBinary, e->name, true));
             if (fields.empty())
                 fail("unresolved-field",
                      "no field " + e->name + " on " + objectBinary);
@@ -4440,8 +4686,8 @@ struct Compiler {
                 // initialized in <clinit>, e.g. 语言环境.中文)
                 // is written directly; only accessor-backed
                 // fields go through nativeSet.
-                for (const MemberInfo& f : lookupMembers(
-                         ctx.ownerBinary, lv.tFieldName, true)) {
+                for (const MemberInfo& f : (*lookupMembers(
+                         ctx.ownerBinary, lv.tFieldName, true))) {
                     if (f.isStatic) {
                         emitFieldWrite(f, -1, value);
                         return;
@@ -4453,7 +4699,7 @@ struct Compiler {
                 }
                 std::string setter = "nativeSet" + lv.tFieldName;
                 for (const MemberInfo& m :
-                     lookupMembers(ctx.ownerBinary, setter, false)) {
+                     (*lookupMembers(ctx.ownerBinary, setter, false))) {
                     if (m.isStatic) {
                         MethodSig sig =
                             parseMethodDesc(m.descriptor);
@@ -4478,15 +4724,15 @@ struct Compiler {
                 if (!ctx.outerBinary.empty() ||
                     !ctx.outerChain.empty()) {
                     for (const auto& outer : outerChainRegs()) {
-                        for (const MemberInfo& f : lookupMembers(
-                                 outer.first, lv.tFieldName, true)) {
+                        for (const MemberInfo& f : (*lookupMembers(
+                                 outer.first, lv.tFieldName, true))) {
                             emitFieldWrite(
                                 f, f.isStatic ? -1 : outer.second,
                                 value);
                             return;
                         }
-                        for (const MemberInfo& m : lookupMembers(
-                                 outer.first, setter, false)) {
+                        for (const MemberInfo& m : (*lookupMembers(
+                                 outer.first, setter, false))) {
                             if (m.isStatic)
                                 emitInvoke(m, -1, "", {value},
                                            false);
@@ -4630,8 +4876,8 @@ struct Compiler {
              rhs.desc == "Ljava/lang/String;")) {
             Value a = stringValue(lhs);
             Value b = stringValue(rhs);
-            std::vector<MemberInfo> candidates = lookupMembers(
-                "java/lang/String", "concat", false);
+            std::vector<MemberInfo> candidates = (*lookupMembers(
+                "java/lang/String", "concat", false));
             bool varargs = false;
             MemberInfo member = pickOverload(candidates, {b},
                                              "String.concat", false,
@@ -4708,7 +4954,7 @@ struct Compiler {
         // String.valueOf overloads cover primitives/Object/char[].
         std::vector<MemberInfo> candidates;
         for (const MemberInfo& m :
-             lookupMembers("java/lang/String", "valueOf", false))
+             (*lookupMembers("java/lang/String", "valueOf", false)))
             if (m.isStatic) candidates.push_back(m);
         bool varargs = false;
         MemberInfo member = pickOverload(candidates, {v},
@@ -5174,6 +5420,9 @@ struct Compiler {
                 anonClasses += 1 + nested.anonClasses;
                 lambdaClasses += nested.lambdaClasses;
                 localTypes[decl.name] = binary;
+                memo->resolveCache.clear();
+                memo->typeDescCache.clear();
+                memo->tryResolveCache.clear();
                 localClasses[binary] = {capture.captures,
                                         capture.outer};
                 return true;
@@ -5241,7 +5490,7 @@ struct Compiler {
                     fail("for-loop",
                          "enhanced for over " + iterable.desc);
                 std::vector<MemberInfo> iterators =
-                    lookupMembers(binary, "iterator", false);
+                    (*lookupMembers(binary, "iterator", false));
                 if (iterators.empty())
                     fail("for-loop",
                          "no iterator() on " + binary +
@@ -5258,7 +5507,7 @@ struct Compiler {
                 std::string iterBinary = binaryOfDesc(iterator.desc);
                 markLabel(top);
                 std::vector<MemberInfo> hasNexts =
-                    lookupMembers(iterBinary, "hasNext", false);
+                    (*lookupMembers(iterBinary, "hasNext", false));
                 if (hasNexts.empty())
                     fail("for-loop", "no hasNext on " + iterBinary);
                 bool va2 = false;
@@ -5268,7 +5517,7 @@ struct Compiler {
                                        {}, false);
                 ifTestz(0x38, has.reg, done);  // if-eqz
                 std::vector<MemberInfo> nexts =
-                    lookupMembers(iterBinary, "next", false);
+                    (*lookupMembers(iterBinary, "next", false));
                 if (nexts.empty())
                     fail("for-loop", "no next on " + iterBinary);
                 bool va3 = false;
@@ -5509,9 +5758,9 @@ struct Compiler {
             Value sel;
             sel.reg = selectorReg;
             sel.desc = selector.desc;
-            std::vector<MemberInfo> probes = lookupMembers(
+            std::vector<MemberInfo> probes = (*lookupMembers(
                 selectorBinary, isString ? "hashCode" : "ordinal",
-                false);
+                false));
             bool va = false;
             MemberInfo probe = pickOverload(
                 probes, {}, "switch null check", true, va);
@@ -5536,8 +5785,8 @@ struct Compiler {
             Value caseValue;
             if (isEnum &&
                 group.label->kind == TJExprKind::Ident) {
-                std::vector<MemberInfo> fields = lookupMembers(
-                    selectorBinary, group.label->name, true);
+                std::vector<MemberInfo> fields = (*lookupMembers(
+                    selectorBinary, group.label->name, true));
                 bool found = false;
                 for (const MemberInfo& f : fields) {
                     if (!f.isStatic) continue;
@@ -5561,7 +5810,7 @@ struct Compiler {
                 Value caseString = converted(
                     caseValue, "Ljava/lang/String;", "switch case");
                 std::vector<MemberInfo> equalsMethods =
-                    lookupMembers("java/lang/String", "equals", false);
+                    (*lookupMembers("java/lang/String", "equals", false));
                 bool va = false;
                 MemberInfo equals = pickOverload(
                     equalsMethods, {caseString}, "String.equals", true,
@@ -5665,7 +5914,7 @@ struct Compiler {
             }
             std::vector<MemberInfo> candidates;
             for (const MemberInfo& m :
-                 lookupMembers(target, "<init>", false))
+                 (*lookupMembers(target, "<init>", false)))
                 if (m.owner == target) candidates.push_back(m);
             if (candidates.empty())
                 fail("unresolved-method",
@@ -5716,7 +5965,7 @@ struct Compiler {
             MemberInfo ctor;
             bool found = false;
             for (const MemberInfo& m :
-                 lookupMembers(super, "<init>", false))
+                 (*lookupMembers(super, "<init>", false)))
                 if (m.owner == super && m.descriptor == "()V") {
                     ctor = m;
                     found = true;
@@ -5924,7 +6173,7 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
     sub.lambdaThisOuter = false;
     // Nested types in scope: enclosing scope + own nested members
     // + self by simple name.
-    for (const TJMemberDecl& m : spec.members)
+    for (const TJMemberDecl& m : *spec.members)
         if (m.kind == TJMemberKind::NestedClass)
             sub.nestedTypesMut()[m.name] = spec.binary + "$" + m.name;
     if (!spec.simpleName.empty())
@@ -5983,8 +6232,8 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
     };
     std::vector<InitSegment> staticInits;
     std::vector<InitSegment> instanceInits;
-    std::vector<bool> memberInjected(spec.members.size(), true);
-    if (acc) acc->membersTotal += static_cast<int>(spec.members.size());
+    std::vector<bool> memberInjected(spec.members->size(), true);
+    if (acc) acc->membersTotal += static_cast<int>(spec.members->size());
     auto kindName = [](TJMemberKind kind) {
         switch (kind) {
             case TJMemberKind::Field: return "field";
@@ -5997,7 +6246,7 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
         return "other";
     };
     if (acc)
-        for (const TJMemberDecl& m : spec.members)
+        for (const TJMemberDecl& m : *spec.members)
             acc->kindTotal[kindName(m.kind)]++;
 
     auto addField = [&](const std::string& name,
@@ -6041,8 +6290,8 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
     // their models are registered before other member bodies
     // lower. Their own accounting merges into ours.
     std::vector<DexClass> nestedGenerated;
-    for (size_t i = 0; i < spec.members.size(); i++) {
-        const TJMemberDecl& m = spec.members[i];
+    for (size_t i = 0; i < spec.members->size(); i++) {
+        const TJMemberDecl& m = (*spec.members)[i];
         if (m.kind != TJMemberKind::NestedClass) continue;
         bool outerInstance = !hasModifier(m, "static") &&
                              !spec.isInterface && !spec.isEnum &&
@@ -6079,8 +6328,8 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
     }
 
     // Member plans: fields, methods, constructors, initializers.
-    for (size_t i = 0; i < spec.members.size(); i++) {
-        const TJMemberDecl& m = spec.members[i];
+    for (size_t i = 0; i < spec.members->size(); i++) {
+        const TJMemberDecl& m = (*spec.members)[i];
         int index = static_cast<int>(i);
         try {
             switch (m.kind) {
@@ -6943,7 +7192,7 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
         for (size_t i = 0; i < memberInjected.size(); i++)
             if (memberInjected[i]) {
                 acc->membersInjected++;
-                acc->kindInjected[kindName(spec.members[i].kind)]++;
+                acc->kindInjected[kindName((*spec.members)[i].kind)]++;
             }
     for (const DexClass& g : nestedGenerated)
         generatedClasses.push_back(g);
@@ -6998,7 +7247,7 @@ Compiler::Value Compiler::generateAnonClass(const TJExpr& e) {
     ClassBuildSpec spec;
     spec.binary = nextAnonBinary();
     spec.accessFlags = 0x0001 | 0x0010 | 0x1000;  // public final synthetic
-    spec.members = members;
+    spec.members = &members;
     spec.captures = capture.captures;
     spec.strict = true;
     if (view->isInterface) {
@@ -7353,7 +7602,7 @@ TjClassResult Compiler::generateNested(
     ClassBuildSpec spec;
     spec.binary = binary;
     spec.simpleName = decl.name;
-    spec.members = decl.nestedMembers;
+    spec.members = &decl.nestedMembers;
     spec.strict = false;
     spec.accounting = &result;
     spec.enclosing = &enclosing;
@@ -7453,11 +7702,12 @@ TjResult runBody(const std::vector<TJStmtPtr>& stmts,
     TjResult result;
     try {
         if (!ctx.table) fail("internal", "no binding table");
-        Compiler probe(ctx);
+        auto memo = std::make_shared<TjBodyMemo>();
+        Compiler probe(ctx, memo);
         probe.setup(180);
         bool completes = probe.compileBody(stmts);
         (void)probe.finish(completes);
-        Compiler compiler(ctx);
+        Compiler compiler(ctx, memo);
         compiler.setup(probe.maxTemp);
         completes = compiler.compileBody(stmts);
         result.method = compiler.finish(completes);
@@ -7531,7 +7781,7 @@ TjClassResult lowerClassMembers(
     spec.superBinary = superBinary;
     spec.interfaces = interfaces;
     spec.accessFlags = accessFlags;
-    spec.members = members;
+    spec.members = &members;
     spec.strict = false;
     spec.peerDefaultCtor = peerDefaultCtor;
     TjClassResult result;
