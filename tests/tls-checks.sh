@@ -131,8 +131,9 @@ grep -qF 'emit(0x8b000210u);' src/backend-aarch64/codegen.h \
 grep -qF 'inline constexpr uint32_t kRelTlsDesc=1031;' src/backend-aarch64/codegen.h \
     || fail "R_AARCH64_TLSDESC (1031) is no longer a named relocation type"
 # Both shared writers (build-so and link-so) emit the descriptor relocation
-# against the defined STT_TLS dynsym entry with addend 0.
-[ "$(grep -c 'kRelTlsDesc;rm.addend=0;' src/backend-aarch64/linker.cpp)" = 2 ] \
+# against the defined STT_TLS dynsym entry with addend 0 (link-so: local
+# TLS uses symbol 0 with addend = the variable offset).
+[ "$(grep -c 'kRelTlsDesc;rm.addend=0;' src/backend-aarch64/linker.cpp)" = 1 ] && grep -qF 'rm.addend=tlsExported[i]?0:(int64_t)tlsGlobals[i].offset;' src/backend-aarch64/linker.cpp \
     || fail "a shared writer no longer emits R_AARCH64_TLSDESC with addend 0"
 # The dead forms stay dead in the access sequence: no initial-exec
 # ADRP/ADD/LDR into X17 may come back (bionic dlopen refuses IE outright).

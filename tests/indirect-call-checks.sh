@@ -105,7 +105,7 @@ grep -qF "cannot take the address of extern function '" src/sema/sema.h \
     || { echo "FAIL: sema no longer explains why an extern function has no address to take" >&2; exit 1; }
 grep -qF 'uint64_t textVaddr,bool funcAddrDirect=false' src/backend-aarch64/linker.cpp \
     || { echo 'FAIL: resolveRelocations lost its funcAddrDirect parameter' >&2; exit 1; }
-if [ "$(aster_count_cF 'if(kind==0&&!funcAddrDirect)' src/backend-aarch64/linker.cpp)" -ne 2 ]; then
+if [ "$(aster_count_cF 'if(kind==0&&!funcAddrDirect&&!(directAddrOk&&directAddrOk->count(r.symbol)))' src/backend-aarch64/linker.cpp)" -ne 2 ]; then
     echo 'FAIL: the two ADRP/ADD sites no longer guard on funcAddrDirect' >&2; exit 1
 fi
 # v0.23.51-dev: the TLS round added resolveRelocations' trailing tlsVaddr
