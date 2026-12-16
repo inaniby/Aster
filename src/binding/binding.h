@@ -77,6 +77,11 @@ struct ClassFile {
 // Parse one .class file. Throws aster::Error with the origin named.
 ClassFile parseClassFile(const std::vector<uint8_t>& bytes,
                          const std::string& origin);
+// Span form for the fused zip reader: parses in place from
+// the inflate scratch buffer, copying only what the model
+// keeps.
+ClassFile parseClassFile(const uint8_t* data, size_t size,
+                         const std::string& origin);
 
 struct REntry {
     std::string kind;  // int / int[]

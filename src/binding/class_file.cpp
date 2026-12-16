@@ -14,7 +14,8 @@ namespace aster::binding {
 namespace {
 
 struct Reader {
-    const std::vector<uint8_t>& bytes;
+    const uint8_t* bytes;
+    size_t size;
     const std::string& origin;
     size_t pos = 0;
 
@@ -22,7 +23,7 @@ struct Reader {
         throw Error("binding: " + origin + ": " + msg);
     }
     void need(size_t n) const {
-        if (pos + n > bytes.size()) fail("unexpected end of class file");
+        if (pos + n > size) fail("unexpected end of class file");
     }
     uint8_t u1() { need(1); return bytes[pos++]; }
     uint16_t u2() {
@@ -292,8 +293,8 @@ struct Parser {
         mc.maxLocals = r.u2();
         uint32_t codeLength = r.u4();
         r.need(codeLength);
-        mc.bytes.assign(r.bytes.begin() + r.pos,
-                        r.bytes.begin() + r.pos + codeLength);
+        mc.bytes.assign(r.bytes + r.pos,
+                        r.bytes + r.pos + codeLength);
         r.skip(codeLength);
         uint16_t exCount = r.u2();
         for (uint16_t i = 0; i < exCount; ++i) {
@@ -513,13 +514,18 @@ struct Parser {
 
 }  // namespace
 
-ClassFile parseClassFile(const std::vector<uint8_t>& bytes,
+ClassFile parseClassFile(const uint8_t* data, size_t size,
                          const std::string& origin) {
-    Parser parser{Reader{bytes, origin}, ClassFile{}};
+    Parser parser{Reader{data, size, origin}, ClassFile{}};
     parser.cls.origin = origin;
-    parser.cls.sha256 = detail::sha256Hex(bytes);
+    parser.cls.sha256 = detail::sha256Hex(data, size);
     parser.parse();
     return std::move(parser.cls);
+}
+
+ClassFile parseClassFile(const std::vector<uint8_t>& bytes,
+                         const std::string& origin) {
+    return parseClassFile(bytes.data(), bytes.size(), origin);
 }
 
 }  // namespace aster::binding

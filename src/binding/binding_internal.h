@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -91,6 +92,37 @@ struct ZipEntry {
 // the first reported error are unchanged). Throws aster::Error.
 std::vector<ZipEntry> readZip(const std::vector<uint8_t>& bytes,
                               const std::string& origin, int jobs = 1);
+
+// Fused form (2026-12-16 cold-archive2): each entry inflates
+// into a per-thread scratch buffer and the handler consumes
+// the plain bytes in place (index, name, data, size,
+// directory) -- the archive reader parses .class entries
+// while they are cache-hot instead of materialising every
+// entry's bytes first (a ~5 KB allocation per class in
+// android.jar, plus a phase barrier between inflate and
+// parse). The handler must copy anything it keeps; it runs
+// on worker threads and writes only its own index slot.
+// Handler exceptions are the caller's to capture (it tags
+// them separately); zip errors are collected per entry here
+// and returned, never thrown, so the caller can report them
+// in the old priority order (lowest-index zip error, then
+// the central-directory error, then handler errors) even
+// though the phases now interleave. Every entry is still
+// inflated and CRC-checked, handler or not.
+struct ZipEachResult {
+    std::vector<std::string> names;
+    std::vector<std::exception_ptr> zipErrors;  // per entry
+    std::exception_ptr directoryError;
+};
+ZipEachResult readZipEach(
+    const std::vector<uint8_t>& bytes, const std::string& origin,
+    int jobs,
+    const std::function<void(size_t, const std::string&,
+                             const uint8_t*, size_t, bool)>&
+        handler,
+    // Called once with the entry count before workers start,
+    // so the handler can pre-size its index slots.
+    const std::function<void(size_t)>& onCount = nullptr);
 
 // Read a whole file; throws aster::Error naming the path.
 std::vector<uint8_t> readFileBytes(const std::string& path);
