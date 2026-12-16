@@ -197,16 +197,25 @@ echo "[6/7] fallback: daemon killed mid-build -> cold build + relaunch"
 # socket file would be unlinked under it). Then a clean build through a
 # fresh daemon takes a couple of seconds; kill the daemon while it is in
 # flight and the client must fall back to cold.
-stop_daemon
-rm -rf "$PROJ/build"
-start_daemon
-(cd "$PROJ" && ASTER_KEY_DIR="$KEY_DIR" ASTER_DAEMON=1 "$ASTER_BIN" build --verbose \
-    > "$TMPD/crash.log" 2>&1) &
-CRASH_BUILD=$!
-sleep 0.5
-kill -9 "$(daemon_pid)" 2>/dev/null || fail "could not kill the daemon mid-build"
-wait $CRASH_BUILD || fail "mid-flight build failed instead of falling back to cold"
-grep -q 'daemon unavailable (daemon went away mid-build)' "$TMPD/crash.log" ||
+# The clean daemon build is now fast enough (<0.5s) that a fixed sleep
+# races its completion; retry with an early kill until the warning is
+# observed (each attempt is a fresh daemon + clean build).
+crash_ok=0
+for attempt in 1 2 3 4 5; do
+    stop_daemon
+    rm -rf "$PROJ/build"
+    start_daemon
+    (cd "$PROJ" && ASTER_KEY_DIR="$KEY_DIR" ASTER_DAEMON=1 "$ASTER_BIN" build --verbose \
+        > "$TMPD/crash.log" 2>&1) &
+    CRASH_BUILD=$!
+    sleep 0.05
+    kill -9 "$(daemon_pid)" 2>/dev/null || fail "could not kill the daemon mid-build"
+    wait $CRASH_BUILD || fail "mid-flight build failed instead of falling back to cold"
+    if grep -q 'daemon unavailable (daemon went away mid-build)' "$TMPD/crash.log"; then
+        crash_ok=1; break
+    fi
+done
+[ "$crash_ok" = 1 ] ||
     fail "mid-flight build printed no daemon-unavailable warning"
 grep -q 'built bilingual project' "$TMPD/crash.log" ||
     fail "mid-flight build produced no APK"
