@@ -981,6 +981,29 @@ struct FlatHashMap {
         return {&slots[at].value, true};
     }
     void insert(Key key) { emplace(std::move(key), Value()); }
+    // Insert-if-absent by view (2026-12-16 cold-archive2):
+    // one hash + probe instead of find-then-emplace (two),
+    // and the key string is only constructed on insert.
+    // The cache writer's intern table does this per string
+    // of every archive shell/body chunk on a cold build.
+    // Ids/order are exactly emplace's.
+    std::pair<Value*, bool> emplaceView(std::string_view key,
+                                        Value value) {
+        if ((count_ + 1) * 2 > slots.size())
+            rehash(slots.empty() ? 16 : slots.size() * 2);
+        size_t mask = slots.size() - 1;
+        size_t at = flatStrHash(key) & mask;
+        while (slots[at].used) {
+            if (std::string_view(slots[at].key) == key)
+                return {&slots[at].value, false};
+            at = (at + 1) & mask;
+        }
+        slots[at].key = Key(key);
+        slots[at].value = std::move(value);
+        slots[at].used = true;
+        count_++;
+        return {&slots[at].value, true};
+    }
     const Value* find(std::string_view key) const {
         if (slots.empty()) return nullptr;
         size_t mask = slots.size() - 1;
@@ -1128,13 +1151,12 @@ struct CacheWriter {
             // Ids are assigned in first-seen order exactly
             // as the unordered_map form did, so payload
             // bytes are unchanged.
-            if (const uint32_t* id = internIds.find(s)) {
+            auto [id, inserted] = internIds.emplaceView(
+                s, static_cast<uint32_t>(internIds.size()));
+            if (!inserted) {
                 u64((static_cast<uint64_t>(*id) << 2) | 2);
                 return;
             }
-            internIds.emplace(
-                std::string(s),
-                static_cast<uint32_t>(internIds.size()));
             u64((static_cast<uint64_t>(s.size()) << 2) | 1);
             appendRaw(s.data(), s.size());
             return;
@@ -1481,13 +1503,39 @@ static void cacheDeser(CacheReader& r,
 // identical for any job count; payload bytes are cache-internal.
 // A malformed chunk fails the whole load (recompute), exactly
 // like a malformed flat payload.
-template <typename T, typename Ser>
-static std::vector<std::string> cacheSerChunkedParts(
-        const T* items, size_t count, bool intern, Ser ser) {
+static size_t cacheChunkCount(size_t count) {
     size_t chunks = count / 256;
     size_t maxChunks = static_cast<size_t>(tapkJobs()) * 2;
     if (chunks > maxChunks) chunks = maxChunks;
     if (chunks == 0) chunks = 1;
+    return chunks;
+}
+// Interleave the length prefixes as their own parts,
+// preserving the on-disk chunked format byte for byte
+// (count, then len+bytes per chunk). The parts are stored
+// as-is (TApkCache::storeParts hashes and writes them in
+// order); joining them first was a serial memcpy of the
+// whole multi-MB payload on the cold archive-load /
+// codegen-store critical path.
+static std::vector<std::string> frameChunkedParts(
+        std::vector<std::string>&& parts) {
+    std::vector<std::string> framed;
+    framed.reserve(parts.size() * 2 + 1);
+    CacheWriter head;
+    head.u32(static_cast<uint32_t>(parts.size()));
+    framed.push_back(std::move(head.buf));
+    for (auto& part : parts) {
+        CacheWriter len;
+        len.u32(static_cast<uint32_t>(part.size()));
+        framed.push_back(std::move(len.buf));
+        framed.push_back(std::move(part));
+    }
+    return framed;
+}
+template <typename T, typename Ser>
+static std::vector<std::string> cacheSerChunkedParts(
+        const T* items, size_t count, bool intern, Ser ser) {
+    size_t chunks = cacheChunkCount(count);
     std::vector<std::string> parts(chunks);
     tapkParallelFor(chunks, 1, [&](size_t c) {
         size_t begin = count * c / chunks;
@@ -1506,25 +1554,7 @@ static std::vector<std::string> cacheSerChunkedParts(
         for (size_t i = begin; i < end; i++) ser(w, items[i]);
         parts[c] = std::move(w.buf);
     });
-    // Interleave the length prefixes as their own parts,
-    // preserving the on-disk chunked format byte for byte
-    // (count, then len+bytes per chunk). The parts are
-    // stored as-is (TApkCache::storeParts hashes and writes
-    // them in order); joining them first was a serial
-    // memcpy of the whole multi-MB payload on the cold
-    // archive-load / codegen-store critical path.
-    std::vector<std::string> framed;
-    framed.reserve(parts.size() * 2);
-    CacheWriter head;
-    head.u32(static_cast<uint32_t>(chunks));
-    framed.push_back(std::move(head.buf));
-    for (auto& part : parts) {
-        CacheWriter len;
-        len.u32(static_cast<uint32_t>(part.size()));
-        framed.push_back(std::move(len.buf));
-        framed.push_back(std::move(part));
-    }
-    return framed;
+    return frameChunkedParts(std::move(parts));
 }
 template <typename T, typename Ser>
 static std::string cacheSerChunkedItems(
@@ -15164,7 +15194,29 @@ static void cacheDeser(CacheReader& r, aster::binding::REntry& e) {
 // never touches those bytes. Chunk boundaries are by class
 // index and the merge concatenates in chunk order, so the
 // materialised archive is identical for any job count.
-static std::vector<std::string> cacheSerArchiveShell(
+static void cacheSerArchiveBodyClass(
+        CacheWriter& writer,
+        const aster::binding::ClassFile& cls) {
+    writer.str(cls.binaryName);
+    writer.strRaw(cls.sha256);
+    cacheSer(writer, cls.constants);
+    writer.u32(static_cast<uint32_t>(cls.methods.size()));
+    for (const auto& method : cls.methods)
+        cacheSer(writer, method.code);
+}
+// Shell + body parts in one chunked pass (2026-12-16
+// cold-archive2): the two payloads used to serialise in
+// two sequential parallel passes over the same classes
+// (android.jar shell ~5.4 MB + body ~6.5 MB), each with
+// its own barrier tail. One pass walks each class once
+// with both writers (separate intern tables, same chunk
+// boundaries), so both payloads are byte-identical to
+// the two-pass form. Chunk buffers reserve ~1 KB/class
+// (the android.jar average) instead of growing by
+// doubling through several reallocating copies.
+static std::pair<std::vector<std::string>,
+                 std::vector<std::string>>
+cacheSerArchiveShellAndBodies(
         const aster::binding::Archive& a) {
     CacheWriter header;
     header.enableIntern();
@@ -15174,14 +15226,36 @@ static std::vector<std::string> cacheSerArchiveShell(
     header.bytes(a.manifestBytes);
     cacheSer(header, a.entryNames);
     cacheSer(header, a.serviceProviders);
-    auto parts = cacheSerChunkedParts(
-        a.classes.data(), a.classes.size(), true,
-        [](CacheWriter& w, const aster::binding::ClassFile& cls) {
-            w.shellClassBodies = true;
-            cacheSer(w, cls);
-        });
-    parts.insert(parts.begin(), std::move(header.buf));
-    return parts;
+    size_t count = a.classes.size();
+    size_t chunks = cacheChunkCount(count);
+    std::vector<std::string> shellParts(chunks);
+    std::vector<std::string> bodyParts(chunks);
+    tapkParallelFor(chunks, 1, [&](size_t c) {
+        size_t begin = count * c / chunks;
+        size_t end = count * (c + 1) / chunks;
+        size_t hint = (end - begin) * 16;
+        if (hint < 1024) hint = 1024;
+        if (hint > 32768) hint = 32768;
+        CacheWriter shell;
+        shell.enableIntern(hint);
+        shell.shellClassBodies = true;
+        shell.buf.reserve((end - begin) * 1024);
+        CacheWriter body;
+        body.enableIntern(hint);
+        body.buf.reserve((end - begin) * 1024);
+        shell.u32(static_cast<uint32_t>(end - begin));
+        body.u32(static_cast<uint32_t>(end - begin));
+        for (size_t i = begin; i < end; i++) {
+            cacheSer(shell, a.classes[i]);
+            cacheSerArchiveBodyClass(body, a.classes[i]);
+        }
+        shellParts[c] = std::move(shell.buf);
+        bodyParts[c] = std::move(body.buf);
+    });
+    auto shell = frameChunkedParts(std::move(shellParts));
+    shell.insert(shell.begin(), std::move(header.buf));
+    return {std::move(shell),
+            frameChunkedParts(std::move(bodyParts))};
 }
 static bool cacheDeserArchiveShell(const std::string& payload,
                                    aster::binding::Archive& a) {
@@ -15213,26 +15287,6 @@ struct ArchiveBodyEntry {
     std::vector<aster::binding::Constant> constants;
     std::vector<std::optional<aster::binding::MethodCode>> codes;
 };
-static std::vector<std::string> cacheSerArchiveBodies(
-        const aster::binding::Archive& a) {
-    // Chunked like the shell (2026-12-16 cold-archive-d8): the
-    // body payload is the larger half for android.jar (~6.4 MB)
-    // and its serial interned serialisation sat on the cold
-    // archive-load critical path after the parallel shell.
-    // Payload bytes are cache-internal and the entry key carries
-    // the compiler hash, so the format change is a plain miss
-    // for older entries.
-    return cacheSerChunkedParts(
-        a.classes.data(), a.classes.size(), true,
-        [](CacheWriter& writer, const aster::binding::ClassFile& cls) {
-            writer.str(cls.binaryName);
-            writer.strRaw(cls.sha256);
-            cacheSer(writer, cls.constants);
-            writer.u32(static_cast<uint32_t>(cls.methods.size()));
-            for (const auto& method : cls.methods)
-                cacheSer(writer, method.code);
-        });
-}
 static bool cacheDeserArchiveBodies(
         const std::string& payload,
         std::vector<ArchiveBodyEntry>& bodies) {
@@ -25593,17 +25647,37 @@ static int runBuildTApk(int argc,char**argv){
                 }
             }
         }
+        // Cold miss split (2026-12-16 cold-archive2): the
+        // "deser" column above is read+serialise+store on a
+        // miss; break it out for large archives so the next
+        // round can see which leg is the critical path.
+        double readMs=0,serMs=0,storeShellMs=0,storeBodyMs=0;
         aster::binding::Archive archive=
             aster::binding::readArchive(path,packaged);
+        readMs=partMs();
         if(!keyOut.empty()){
-            tapkCache.storeParts("archive",keyOut,
-                            cacheSerArchiveShell(archive));
+            auto parts=cacheSerArchiveShellAndBodies(archive);
+            serMs=partMs();
+            tapkCache.storeParts("archive",keyOut,parts.first);
+            storeShellMs=partMs();
             tapkCache.storeParts("archive-body",
                             tapkCache.keyFor("archive-body",
                                              keyOut),
-                            cacheSerArchiveBodies(archive));
+                            parts.second);
+            storeBodyMs=partMs();
         }
-        reportParts(archive.classes.size(),partMs());
+        if(timingOn&&archive.classes.size()>=500){
+            size_t slash=path.rfind('/');
+            std::fprintf(stderr,
+                "aster timing-lap: archive-miss %-27s "
+                "read %7.1f ser %7.1f storeShell %7.1f "
+                "storeBody %7.1f ms\n",
+                (slash==std::string::npos
+                     ?path:path.substr(slash+1)).c_str(),
+                readMs,serMs,storeShellMs,storeBodyMs);
+        }
+        reportParts(archive.classes.size(),
+                    readMs+serMs+storeShellMs+storeBodyMs);
         return archive;
     };
     // Materialise lazy archive bodies into the binding table
@@ -26317,21 +26391,20 @@ static int runBuildTApk(int argc,char**argv){
             double ms=0;
         };
         std::vector<ArchiveSlot> slots(dependencies.size()+1);
-        if(platformPrefetch.started){
-            platformPrefetch.join();
-            if(platformPrefetch.error)
-                std::rethrow_exception(platformPrefetch.error);
-            jarPath=platformJarPath;
-            ArchiveSlot& slot=slots.back();
-            slot.archive=std::move(platformArchive);
-            slot.key=std::move(platformArchiveKey);
-            slot.lazy=std::move(platformLazy);
-            slot.hit=platformHit;
-            slot.ms=platformPrefetch.ms;
-        }else{
+        // Overlap (2026-12-16 cold-archive2): with a platform
+        // prefetch running, the dependency slots used to wait
+        // for its join and only then fan out -- on a cold
+        // build the stage was platform-tail + dependency
+        // makespan in series, with cores idle during the
+        // join. Dependencies now load while the platform
+        // shell finishes (both sides capped at 2 workers),
+        // then the platform joins. Error precedence is the
+        // old one: platform error first, then the
+        // lowest-index dependency error.
+        bool overlap=platformPrefetch.started;
+        if(!overlap)
             jarPath=aster::binding::findAndroidJar(
                 androidJar,minSdk);
-        }
         // Execution order only (insertion/log order below is
         // unchanged): without a prefetch android.jar is by
         // far the largest shell (~6k classes vs hundreds),
@@ -26339,11 +26412,19 @@ static int runBuildTApk(int argc,char**argv){
         // shells remain.
         std::vector<size_t> slotOrder;
         slotOrder.reserve(slots.size());
-        if(!platformPrefetch.started)
+        if(!overlap)
             slotOrder.push_back(slots.size()-1);
         for(size_t i=0;i+1<slots.size();i++)
             slotOrder.push_back(i);
+        std::exception_ptr slotError;
+        int savedJobsCap=tapkJobsCap;
+        if(overlap)tapkJobsCap=2;
+        try{
         tapkParallelFor(slotOrder.size(),1,[&](size_t at){
+            if(overlap){
+                tapkJobsCap=2;
+                aster::binding::detail::setArchiveJobsCap(2);
+            }
             size_t i=slotOrder[at];
             auto slotStart=std::chrono::steady_clock::now();
             if(i<dependencies.size()){
@@ -26360,6 +26441,27 @@ static int runBuildTApk(int argc,char**argv){
                 std::milli>(std::chrono::steady_clock::now()-
                             slotStart).count();
         });
+        }catch(...){
+            slotError=std::current_exception();
+        }
+        tapkJobsCap=savedJobsCap;
+        if(overlap){
+            aster::binding::detail::setArchiveJobsCap(0);
+            platformPrefetch.join();
+            if(platformPrefetch.error)
+                std::rethrow_exception(platformPrefetch.error);
+            if(slotError)
+                std::rethrow_exception(slotError);
+            jarPath=platformJarPath;
+            ArchiveSlot& slot=slots.back();
+            slot.archive=std::move(platformArchive);
+            slot.key=std::move(platformArchiveKey);
+            slot.lazy=std::move(platformLazy);
+            slot.hit=platformHit;
+            slot.ms=platformPrefetch.ms;
+        }else if(slotError){
+            std::rethrow_exception(slotError);
+        }
         tapkTimer.mark("archive-load");
         startCodegenPrefetch();
         if(tapkTimer.on){
