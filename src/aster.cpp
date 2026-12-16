@@ -912,6 +912,115 @@ static void tapkParallelFor(size_t n, size_t minPerThread,
     for (auto& e : errors)
         if (e) std::rethrow_exception(e);
 }
+// Flat open-addressing string map (2026-12-16 cold
+// bootstrap-merge): the merge segment built several
+// unordered_map/unordered_set tables over the 35k-item
+// bootstrap segment (string-rename map, defined names,
+// snapshot byName with a vector per name, per-chunk intern
+// tables, bootstrapFnNames) -- a node allocation plus a
+// key copy per entry, serially, on every cold build. This
+// table stores slots inline in one vector, probes linearly
+// and hashes with a word-at-a-time mixer; keys may be
+// string_view when the viewed strings outlive the table.
+// Iteration order is slot order, so callers that need a
+// deterministic order sort (as the slot-name union already
+// did) or key by the stored id (intern table). Load factor
+// is capped at 1/2; reserve(want) sizes for `want` entries.
+static uint64_t flatStrHash(std::string_view s) {
+    uint64_t h = 0x9E3779B97F4A7C15ull ^
+                 (s.size() * 0xC2B2AE3D27D4EB4Full);
+    const uint8_t* p =
+        reinterpret_cast<const uint8_t*>(s.data());
+    size_t n = s.size(), i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w;
+        std::memcpy(&w, p + i, 8);
+        h ^= w;
+        h *= 0xBF58476D1CE4E5B9ull;
+        h ^= h >> 27;
+    }
+    if (i < n) {
+        uint64_t w = 0;
+        std::memcpy(&w, p + i, n - i);
+        h ^= w + 0x9E3779B97F4A7C15ull;
+        h *= 0xBF58476D1CE4E5B9ull;
+        h ^= h >> 27;
+    }
+    h ^= h >> 33;
+    h *= 0xC2B2AE3D27D4EB4Full;
+    h ^= h >> 29;
+    return h;
+}
+template <typename Key, typename Value>
+struct FlatHashMap {
+    struct Slot {
+        Key key;
+        Value value;
+        bool used = false;
+    };
+    std::vector<Slot> slots;
+    size_t count_ = 0;
+    size_t size() const { return count_; }
+    bool empty() const { return count_ == 0; }
+    void reserve(size_t want) {
+        size_t cap = 16;
+        while (cap < want * 2) cap *= 2;
+        if (cap <= slots.size()) return;
+        rehash(cap);
+    }
+    void rehash(size_t cap) {
+        std::vector<Slot> old = std::move(slots);
+        slots.assign(cap, Slot());
+        count_ = 0;
+        for (auto& sl : old)
+            if (sl.used)
+                insertRaw(std::move(sl.key),
+                          std::move(sl.value));
+    }
+    void insertRaw(Key key, Value value) {
+        size_t mask = slots.size() - 1;
+        size_t at = flatStrHash(std::string_view(key)) & mask;
+        while (slots[at].used) at = (at + 1) & mask;
+        slots[at].key = std::move(key);
+        slots[at].value = std::move(value);
+        slots[at].used = true;
+        count_++;
+    }
+    // Insert if absent; returns {value slot, inserted}.
+    std::pair<Value*, bool> emplace(Key key, Value value) {
+        if ((count_ + 1) * 2 > slots.size())
+            rehash(slots.empty() ? 16 : slots.size() * 2);
+        size_t mask = slots.size() - 1;
+        size_t at =
+            flatStrHash(std::string_view(key)) & mask;
+        while (slots[at].used) {
+            if (std::string_view(slots[at].key) ==
+                std::string_view(key))
+                return {&slots[at].value, false};
+            at = (at + 1) & mask;
+        }
+        slots[at].key = std::move(key);
+        slots[at].value = std::move(value);
+        slots[at].used = true;
+        count_++;
+        return {&slots[at].value, true};
+    }
+    void insert(Key key) { emplace(std::move(key), Value()); }
+    const Value* find(std::string_view key) const {
+        if (slots.empty()) return nullptr;
+        size_t mask = slots.size() - 1;
+        size_t at = flatStrHash(key) & mask;
+        while (slots[at].used) {
+            if (std::string_view(slots[at].key) == key)
+                return &slots[at].value;
+            at = (at + 1) & mask;
+        }
+        return nullptr;
+    }
+    size_t count(std::string_view key) const {
+        return find(key) ? 1 : 0;
+    }
+};
 struct CacheWriter {
     std::string buf;
     // String interning (phase 3, opt-in per payload): class and
@@ -926,11 +1035,21 @@ struct CacheWriter {
     // Key-material writers leave this off: their bytes are only
     // hashed, never read back.
     bool intern = false;
-    std::unordered_map<std::string, uint32_t> internIds;
+    FlatHashMap<std::string, uint32_t> internIds;
     // Archive shell mode (phase 3): ClassFile serialisation
     // omits the constant pool and method code (the lazy body
     // section carries them separately); see readArchiveCached.
     bool shellClassBodies = false;
+    // Reference-name sink (2026-12-16 cold bootstrap-merge):
+    // when set, cacheSer(Expr/Stmt/Function/Global) records
+    // the item-reference names it serialises -- exactly the
+    // set bootstrapCollectFnRefs/GlRefs walked the AST for
+    // in a separate pass before chunk serialisation. The
+    // bootstrap snapshot sets it per item during the chunk
+    // serialise and resolves the names to item ids, so the
+    // refs walk over the whole segment disappears. Null
+    // (every other writer) costs one predictable branch.
+    std::vector<std::string_view>* refNames = nullptr;
     // Hashing mode (phase 4): key-material writers only ever
     // hash their bytes, but they built multi-MB strings first
     // (per-function AST serialisation for 13k codegen keys,
@@ -970,7 +1089,21 @@ struct CacheWriter {
     }
     void enableIntern() {
         intern = true;
-        internIds.reserve(32768);
+        // Small default: most intern writers carry a few
+        // hundred strings; the bootstrap chunk writers
+        // reserve explicitly for their ~15k-entry tables.
+        // (The old unconditional 32768-entry reserve zeroed
+        // a bucket array on every intern writer.)
+        internIds.reserve(1024);
+    }
+    // Intern table by id, moving the keys out (the writer
+    // is discarded by the bootstrap chunk serialiser).
+    std::vector<std::string> takeInternById() {
+        std::vector<std::string> out(internIds.size());
+        for (auto& sl : internIds.slots)
+            if (sl.used)
+                out[sl.value] = std::move(sl.key);
+        return out;
     }
     // LEB128 varints (phase 2): the fixed-width form made the
     // bootstrap AST payload 92 MB (every Expr node carried
@@ -978,6 +1111,12 @@ struct CacheWriter {
     // cost more than re-parsing. Small values -- kinds, counts,
     // line numbers, type tags -- now cost one byte.
     void u64(uint64_t v) {
+        if (v < 0x80) {
+            buf.push_back(static_cast<char>(v));
+            if (hashing && buf.size() >= 16384)
+                flushHash();
+            return;
+        }
         char tmp[10];
         size_t n = 0;
         while (v >= 0x80) {
@@ -993,24 +1132,27 @@ struct CacheWriter {
             static_cast<uint64_t>(v >> 63));
     }
     void boolean(bool v) {
-        char c = v ? 1 : 0;
-        appendRaw(&c, 1);
+        buf.push_back(v ? 1 : 0);
+        if (hashing && buf.size() >= 16384) flushHash();
     }
-    void str(const std::string& s) {
+    void str(const std::string& s) { strView(s); }
+    void strView(std::string_view s) {
         if (!intern) {
             u32(static_cast<uint32_t>(s.size()));
             appendRaw(s.data(), s.size());
             return;
         }
         if (s.size() >= 4) {
-            auto it = internIds.find(s);
-            if (it != internIds.end()) {
-                u64((static_cast<uint64_t>(it->second) << 2) | 2);
+            // Ids are assigned in first-seen order exactly
+            // as the unordered_map form did, so payload
+            // bytes are unchanged.
+            if (const uint32_t* id = internIds.find(s)) {
+                u64((static_cast<uint64_t>(*id) << 2) | 2);
                 return;
             }
-            uint32_t id =
-                static_cast<uint32_t>(internIds.size());
-            internIds.emplace(s, id);
+            internIds.emplace(
+                std::string(s),
+                static_cast<uint32_t>(internIds.size()));
             u64((static_cast<uint64_t>(s.size()) << 2) | 1);
             appendRaw(s.data(), s.size());
             return;
@@ -1582,6 +1724,11 @@ static void cacheDeser(CacheReader& r, E& e) {
     }
 }
 static void cacheSer(CacheWriter& w, const Expr& e) {
+    if (w.refNames && !e.name.empty() &&
+        (e.k == Expr::Var || e.k == Expr::Call ||
+         e.k == Expr::String ||
+         e.name.rfind("__aster_cn_slot_", 0) == 0))
+        w.refNames->push_back(e.name);
     w.u32(static_cast<uint32_t>(e.k));
     w.u64(e.n);
     w.str(e.name);
@@ -1623,6 +1770,9 @@ static void cacheDeser(CacheReader& r, std::vector<Stmt>& v) {
     }
 }
 static void cacheSer(CacheWriter& w, const Stmt& s) {
+    if (w.refNames && !s.name.empty() &&
+        (s.k == Stmt::Assign || s.k == Stmt::IndexAssign))
+        w.refNames->push_back(s.name);
     w.u32(static_cast<uint32_t>(s.k));
     w.str(s.name);
     w.u64(s.line);
@@ -1725,6 +1875,18 @@ static void cacheSer(CacheWriter& w, const Global& g) {
     w.boolean(g.readOnlyData);
     w.bytes(g.rawData);
     cacheSer(w, g.dataRelocs);
+    if (w.refNames)
+        for (const auto& r : g.dataRelocs) {
+            // Same filters as bootstrapCollectGlRefs:
+            // vtable slot thunks are weak edges and peer
+            // glue is rooted explicitly at the call site.
+            if (r.symbol.rfind("__aster_cn_class_thunk_",
+                               0) == 0)
+                continue;
+            if (r.symbol.rfind("p7_peer_", 0) == 0)
+                continue;
+            w.refNames->push_back(r.symbol);
+        }
     cacheSer(w, g.dims);
     w.boolean(g.fromEmbed);
     w.boolean(g.fromInclude);
@@ -1762,6 +1924,9 @@ static void cacheSer(CacheWriter& w, const Function& f) {
     w.str(f.sourceName);
     cacheSer(w, f.params);
     cacheSer(w, f.statics);
+    if (w.refNames)
+        for (const auto& st : f.statics)
+            w.refNames->push_back(st.second);
     cacheSer(w, f.paramPtr);
     cacheSer(w, f.paramBool);
     cacheSer(w, f.paramTypes);
@@ -1976,42 +2141,55 @@ static void bootstrapCollectGlRefs(
         out.push_back(r.symbol);
     }
 }
-static std::string bootstrapSnapshotPayload(
+// Returns the payload as ordered parts (header, per-chunk
+// intern tables, slot union, per-range item index, chunk
+// blobs) whose concatenation is byte-identical to the v9
+// payload the serial assembly produced. The caller stores
+// the parts directly (hash + fwrite per part), so the
+// ~14.5 MB payload is never assembled into one string on
+// the one-shot cold path -- the serial appendRaw assembly
+// with its doubling reallocations was ~1/4 of the merge
+// segment. Chunk boundaries, intern id order and every
+// field encoding are unchanged, so a cache entry written
+// by this form is byte-identical to the old form's.
+static std::vector<std::string> bootstrapSnapshotPayload(
         const Function* fns, size_t fnCount,
         const Global* gls, size_t glCount) {
+    auto snapT0 = std::chrono::steady_clock::now();
+    auto snapLap = [&](const char* n) {
+        const char* e = std::getenv("ASTER_TIMING");
+        if (!e || std::string(e) != "1") return;
+        double ms =
+            std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - snapT0)
+                .count();
+        std::fprintf(stderr,
+                     "aster timing-lap: %-20s %9.1f ms "
+                     "(snap cum)\n",
+                     n, ms);
+    };
     size_t itemCount = fnCount + glCount;
-    std::unordered_map<std::string_view,
-                       std::vector<uint32_t>>
-        byName;
-    byName.reserve(itemCount * 2);
-    for (size_t i = 0; i < fnCount; i++)
-        byName[fns[i].name].push_back(
-            static_cast<uint32_t>(i));
-    for (size_t i = 0; i < glCount; i++)
-        byName[gls[i].name].push_back(
-            static_cast<uint32_t>(fnCount + i));
-    std::vector<std::vector<uint32_t>> refs(itemCount);
-    std::vector<std::vector<std::string>> slotNames(itemCount);
-    tapkParallelFor(itemCount, 256, [&](size_t i) {
-        std::vector<std::string_view> names;
-        if (i < fnCount)
-            bootstrapCollectFnRefs(fns[i], names);
-        else
-            bootstrapCollectGlRefs(gls[i - fnCount], names);
-        for (const auto& name : names)
-            if (name.rfind("__aster_cn_slot_", 0) == 0)
-                slotNames[i].push_back(
-                    std::string(name.substr(16)));
-        std::vector<uint32_t>& ids = refs[i];
-        for (const auto& name : names) {
-            auto it = byName.find(name);
-            if (it == byName.end()) continue;
-            for (uint32_t id : it->second) ids.push_back(id);
+    // Name -> item ids as a flat table plus a next-chain
+    // through the items (ids per name come out reversed;
+    // the refs sort below makes that irrelevant). The old
+    // unordered_map<string_view, vector<uint32_t>> allocated
+    // a node and a vector buffer per distinct name.
+    FlatHashMap<std::string_view, uint32_t> byName;
+    byName.reserve(itemCount);
+    std::vector<uint32_t> nameNext(itemCount, ~0u);
+    for (size_t i = 0; i < itemCount; i++) {
+        std::string_view name =
+            i < fnCount ? std::string_view(fns[i].name)
+                        : std::string_view(
+                              gls[i - fnCount].name);
+        auto slot = byName.emplace(
+            name, static_cast<uint32_t>(i));
+        if (!slot.second) {
+            nameNext[i] = *slot.first;
+            *slot.first = static_cast<uint32_t>(i);
         }
-        std::sort(ids.begin(), ids.end());
-        ids.erase(std::unique(ids.begin(), ids.end()),
-                  ids.end());
-    });
+    }
+    snapLap("snap-byname");
     // Item blob in fixed chunks (v9), each chunk under its
     // own intern table, serialised in parallel: the single
     // shared-table serial blob was ~13 MB of serial work on
@@ -2023,8 +2201,12 @@ static std::string bootstrapSnapshotPayload(
     // 8 chunks: 16 duplicated intern tables grew the
     // payload ~1.3 MB and taxed every hot snapshot load;
     // 8 still saturates the workers on the cold store.
+    // The same ranges partition the refs walk and the item
+    // index serialisation below, so each range's flat ref
+    // buffer is read back by the same range's index writer.
     const size_t kChunks = 8;
     std::vector<size_t> chunkBegin(kChunks + 1, 0);
+    std::vector<uint64_t> chunkWeight(kChunks, 0);
     {
         std::vector<uint64_t> weight(itemCount);
         uint64_t total = 0;
@@ -2043,160 +2225,267 @@ static std::string bootstrapSnapshotPayload(
             chunkBegin[c] = at;
         }
         chunkBegin[kChunks] = itemCount;
+        for (size_t c = 0; c < kChunks; c++)
+            for (size_t i = chunkBegin[c];
+                 i < chunkBegin[c + 1]; i++)
+                chunkWeight[c] += weight[i];
     }
     std::vector<uint32_t> itemChunk(itemCount);
     for (size_t c = 0; c < kChunks; c++)
-        for (size_t i = chunkBegin[c]; i < chunkBegin[c + 1]; i++)
+        for (size_t i = chunkBegin[c];
+             i < chunkBegin[c + 1]; i++)
             itemChunk[i] = static_cast<uint32_t>(c);
+    // Reference edges per range into one flat buffer,
+    // resolved during the chunk serialise below: the
+    // writer's refNames sink records each item's reference
+    // names as it serialises the item (the same set the
+    // old bootstrapCollect*Refs walk gathered in a
+    // separate pass over the whole segment), and the
+    // chunk worker resolves them to item ids through
+    // byName. Slot suffixes collect into a per-range view
+    // set instead of a string copy per occurrence.
+    struct RangeRefs {
+        std::vector<uint32_t> ids;
+        FlatHashMap<std::string_view, char> slots;
+    };
+    std::vector<RangeRefs> rangeRefs(kChunks);
+    std::vector<uint32_t> refOff(itemCount);
+    std::vector<uint32_t> refLen(itemCount);
     struct ChunkBlob {
         std::string buf;
-        std::vector<std::string> internById;
+        std::string internBytes;
     };
     std::vector<ChunkBlob> chunks(kChunks);
-    std::vector<std::pair<uint32_t, uint32_t>> spans(itemCount);
+    std::vector<std::pair<uint32_t, uint32_t>> spans(
+        itemCount);
     tapkParallelFor(kChunks, 1, [&](size_t c) {
         CacheWriter blob;
         blob.enableIntern();
-        for (size_t i = chunkBegin[c]; i < chunkBegin[c + 1]; i++) {
+        blob.internIds.reserve(16384);
+        // ~96 payload bytes per weight unit on the template
+        // segment; reserving avoids the doubling copies of
+        // a multi-MB chunk buffer. Capacity only, never
+        // bytes.
+        blob.buf.reserve(
+            static_cast<size_t>(chunkWeight[c] * 96));
+        RangeRefs& range = rangeRefs[c];
+        range.ids.reserve(
+            (chunkBegin[c + 1] - chunkBegin[c]) * 4);
+        std::vector<std::string_view> names;
+        std::vector<uint32_t> ids;
+        for (size_t i = chunkBegin[c];
+             i < chunkBegin[c + 1]; i++) {
             size_t begin = blob.buf.size();
+            names.clear();
+            blob.refNames = &names;
             if (i < fnCount)
                 cacheSer(blob, fns[i]);
             else
                 cacheSer(blob, gls[i - fnCount]);
+            blob.refNames = nullptr;
             spans[i] = {static_cast<uint32_t>(begin),
-                        static_cast<uint32_t>(blob.buf.size() -
-                                              begin)};
+                        static_cast<uint32_t>(
+                            blob.buf.size() - begin)};
+            ids.clear();
+            for (const auto& name : names) {
+                if (name.rfind("__aster_cn_slot_", 0) == 0)
+                    range.slots.insert(name.substr(16));
+                // Peer glue is rooted explicitly by the
+                // closure criteria; following ordinary
+                // function edges into it would keep the
+                // whole library (bootstrapCollectFnRefs
+                // erased these names). Global items keep
+                // theirs, as bootstrapCollectGlRefs did.
+                if (i < fnCount &&
+                    name.rfind("p7_peer_", 0) == 0)
+                    continue;
+                const uint32_t* head = byName.find(name);
+                if (!head) continue;
+                for (uint32_t id = *head; id != ~0u;
+                     id = nameNext[id])
+                    ids.push_back(id);
+            }
+            std::sort(ids.begin(), ids.end());
+            ids.erase(std::unique(ids.begin(), ids.end()),
+                      ids.end());
+            refOff[i] =
+                static_cast<uint32_t>(range.ids.size());
+            refLen[i] = static_cast<uint32_t>(ids.size());
+            range.ids.insert(range.ids.end(), ids.begin(),
+                             ids.end());
         }
-        chunks[c].internById.assign(blob.internIds.size(),
-                                     std::string());
-        for (const auto& kv : blob.internIds)
-            chunks[c].internById[kv.second] = kv.first;
+        // Intern table bytes (count, strings, blob length)
+        // serialised here in parallel; the old form wrote
+        // all 8 tables serially during assembly.
+        std::vector<std::string> internById =
+            blob.takeInternById();
+        CacheWriter iw;
+        size_t est = 16;
+        for (const auto& s : internById) est += s.size() + 2;
+        iw.buf.reserve(est);
+        iw.u32(static_cast<uint32_t>(internById.size()));
+        for (const auto& s : internById) iw.str(s);
+        iw.u32(static_cast<uint32_t>(blob.buf.size()));
+        chunks[c].internBytes = std::move(iw.buf);
         chunks[c].buf = std::move(blob.buf);
     });
-    // Function header bytes in parallel too: the serial
-    // item-index loop below only appends them.
+    snapLap("snap-chunks");
+    // Function header bytes in parallel, serialised
+    // directly from the source function: the old form
+    // copied ~15 fields into a scratch Function (string
+    // and vector copies per function) and serialised that.
+    // Field order and values match cacheSer(Function) on
+    // the scratch header exactly: empty statics, body is
+    // the synthetic return (or empty for a struct-return
+    // external), fromInclude false.
     std::vector<std::string> headerBytes(fnCount);
     tapkParallelFor(fnCount, 256, [&](size_t i) {
-        Function header;
-        header.name = fns[i].name;
-        header.sourceName = fns[i].sourceName;
-        header.params = fns[i].params;
-        header.paramPtr = fns[i].paramPtr;
-        header.paramBool = fns[i].paramBool;
-        header.paramTypes = fns[i].paramTypes;
-        header.paramDims = fns[i].paramDims;
-        header.paramFuncSig = fns[i].paramFuncSig;
-        header.paramIsFunc = fns[i].paramIsFunc;
-        header.paramReturnFuncSig =
-            fns[i].paramReturnFuncSig;
-        header.paramReturnIsFunc =
-            fns[i].paramReturnIsFunc;
-        header.retType = fns[i].retType;
-        header.external =
-            header.retType.k == Ty::Struct;
-        if (!header.external) {
+        const Function& f = fns[i];
+        bool external = f.retType.k == Ty::Struct;
+        CacheWriter hw;
+        hw.buf.reserve(192);
+        hw.str(f.name);
+        hw.str(f.sourceName);
+        cacheSer(hw, f.params);
+        hw.u32(0);  // statics
+        cacheSer(hw, f.paramPtr);
+        cacheSer(hw, f.paramBool);
+        cacheSer(hw, f.paramTypes);
+        cacheSer(hw, f.paramDims);
+        cacheSer(hw, f.paramFuncSig);
+        cacheSer(hw, f.paramIsFunc);
+        cacheSer(hw, f.paramReturnFuncSig);
+        cacheSer(hw, f.paramReturnIsFunc);
+        cacheSer(hw, f.retType);
+        if (external) {
+            hw.u32(0);  // body
+        } else {
+            hw.u32(1);
             Stmt ret(Stmt::Return);
-            if (header.retType.k != Ty::Void) {
+            if (f.retType.k != Ty::Void) {
                 ret.expr = E(new Expr(Expr::Num, 0));
-                if (header.retType.k == Ty::F32 ||
-                    header.retType.k == Ty::F64) {
+                if (f.retType.k == Ty::F32 ||
+                    f.retType.k == Ty::F64) {
                     ret.expr->isFloat = true;
                     ret.expr->fv = 0;
                     E cast(new Expr(Expr::Cast));
-                    cast->ty = header.retType;
+                    cast->ty = f.retType;
                     cast->a = std::move(ret.expr);
                     ret.expr = std::move(cast);
                 }
             }
-            header.body.push_back(std::move(ret));
+            cacheSer(hw, ret);
         }
-        header.returnPtr = fns[i].returnPtr;
-        header.returnBool = fns[i].returnBool;
-        header.returnFuncSig = fns[i].returnFuncSig;
-        header.returnIsFunc = fns[i].returnIsFunc;
-        header.returnReturnFuncSig =
-            fns[i].returnReturnFuncSig;
-        header.returnReturnIsFunc =
-            fns[i].returnReturnIsFunc;
-        header.line = fns[i].line;
-        header.col = fns[i].col;
-        header.sourceFile = fns[i].sourceFile;
-        CacheWriter hw;
-        cacheSer(hw, header);
+        hw.boolean(external);
+        hw.boolean(f.returnPtr);
+        hw.boolean(f.returnBool);
+        cacheSer(hw, f.returnFuncSig);
+        hw.boolean(f.returnIsFunc);
+        cacheSer(hw, f.returnReturnFuncSig);
+        hw.boolean(f.returnReturnIsFunc);
+        hw.u64(f.line);
+        hw.u64(f.col);
+        hw.str(f.sourceFile);
+        hw.boolean(false);  // fromInclude
         headerBytes[i] = std::move(hw.buf);
     });
-    CacheWriter w;
-    w.buf.reserve(1u << 20);
-    w.str("bootstrap-seg-v9");
-    w.u32(static_cast<uint32_t>(fnCount));
-    w.u32(static_cast<uint32_t>(glCount));
-    w.u32(static_cast<uint32_t>(kChunks));
-    for (const auto& chunk : chunks) {
-        w.u32(static_cast<uint32_t>(chunk.internById.size()));
-        for (const auto& s : chunk.internById) w.str(s);
-        w.u32(static_cast<uint32_t>(chunk.buf.size()));
-    }
+    snapLap("snap-headers");
+    // Header part + slot union (sorted unique, as before).
+    CacheWriter head;
+    head.buf.reserve(64);
+    head.str("bootstrap-seg-v9");
+    head.u32(static_cast<uint32_t>(fnCount));
+    head.u32(static_cast<uint32_t>(glCount));
+    head.u32(static_cast<uint32_t>(kChunks));
+    CacheWriter slotWriter;
     {
-        std::unordered_set<std::string> slotSet;
-        for (const auto& v : slotNames)
-            for (const auto& s : v) slotSet.insert(s);
-        std::vector<std::string> slots(slotSet.begin(),
-                                       slotSet.end());
+        std::vector<std::string_view> slots;
+        for (const auto& range : rangeRefs)
+            for (const auto& sl : range.slots.slots)
+                if (sl.used) slots.push_back(sl.key);
         std::sort(slots.begin(), slots.end());
-        w.u32(static_cast<uint32_t>(slots.size()));
-        for (const auto& s : slots) w.str(s);
+        slots.erase(std::unique(slots.begin(), slots.end()),
+                    slots.end());
+        size_t est = 16;
+        for (auto v : slots) est += v.size() + 2;
+        slotWriter.buf.reserve(est);
+        slotWriter.u32(static_cast<uint32_t>(slots.size()));
+        for (auto v : slots) slotWriter.strView(v);
     }
-    for (size_t i = 0; i < itemCount; i++) {
-        if (i < fnCount) {
-            w.str(fns[i].name);
-            w.u32(fns[i].external ? 1u : 0u);
-        } else {
-            const Global& g = gls[i - fnCount];
-            bool rawNonzero = false;
-            for (uint8_t b : g.rawData)
-                if (b) { rawNonzero = true; break; }
-            w.str(g.name);
-            w.u32((g.external ? 1u : 0u) |
-                  (g.runtimeInit ? 2u : 0u) |
-                  (g.tls ? 4u : 0u) |
-                  (g.isString ? 8u : 0u) |
-                  (g.readOnlyData ? 16u : 0u) |
-                  (g.isArray ? 32u : 0u) |
-                  (g.fromEmbed ? 64u : 0u) |
-                  (g.isBool ? 128u : 0u) |
-                  (g.isConst ? 256u : 0u) |
-                  (g.isFunc ? 512u : 0u) |
-                  (g.returnIsFunc ? 1024u : 0u) |
-                  ((g.init != 0 || g.wideInit != 0)
-                       ? 2048u : 0u) |
-                  (rawNonzero ? 4096u : 0u));
+    // Item index per range in parallel (the old form wrote
+    // all 35k index entries serially during assembly).
+    std::vector<std::string> indexParts(kChunks);
+    tapkParallelFor(kChunks, 1, [&](size_t c) {
+        CacheWriter w;
+        w.buf.reserve((chunkBegin[c + 1] - chunkBegin[c]) *
+                      128);
+        const std::vector<uint32_t>& flatIds =
+            rangeRefs[c].ids;
+        for (size_t i = chunkBegin[c];
+             i < chunkBegin[c + 1]; i++) {
+            if (i < fnCount) {
+                w.str(fns[i].name);
+                w.u32(fns[i].external ? 1u : 0u);
+            } else {
+                const Global& g = gls[i - fnCount];
+                bool rawNonzero = false;
+                for (uint8_t b : g.rawData)
+                    if (b) { rawNonzero = true; break; }
+                w.str(g.name);
+                w.u32((g.external ? 1u : 0u) |
+                      (g.runtimeInit ? 2u : 0u) |
+                      (g.tls ? 4u : 0u) |
+                      (g.isString ? 8u : 0u) |
+                      (g.readOnlyData ? 16u : 0u) |
+                      (g.isArray ? 32u : 0u) |
+                      (g.fromEmbed ? 64u : 0u) |
+                      (g.isBool ? 128u : 0u) |
+                      (g.isConst ? 256u : 0u) |
+                      (g.isFunc ? 512u : 0u) |
+                      (g.returnIsFunc ? 1024u : 0u) |
+                      ((g.init != 0 || g.wideInit != 0)
+                           ? 2048u : 0u) |
+                      (rawNonzero ? 4096u : 0u));
+            }
+            w.u32(itemChunk[i]);
+            w.u32(spans[i].first);
+            w.u32(spans[i].second);
+            w.u32(refLen[i]);
+            for (uint32_t r = 0; r < refLen[i]; r++)
+                w.u32(flatIds[refOff[i] + r]);
+            if (i < fnCount) {
+                // Length-prefixed so the index parse can
+                // skip it without deserialising.
+                w.u32(static_cast<uint32_t>(
+                    headerBytes[i].size()));
+                w.appendRaw(headerBytes[i].data(),
+                            headerBytes[i].size());
+            } else {
+                const Global& g = gls[i - fnCount];
+                cacheSer(w, g.ty);
+                w.u32(g.count);
+                w.u64(g.align);
+                w.u32(static_cast<uint32_t>(
+                    g.rawData.size()));
+                cacheSer(w, g.dims);
+                cacheSer(w, g.funcSig);
+                cacheSer(w, g.returnFuncSig);
+            }
         }
-        w.u32(itemChunk[i]);
-        w.u32(spans[i].first);
-        w.u32(spans[i].second);
-        w.u32(static_cast<uint32_t>(refs[i].size()));
-        for (uint32_t id : refs[i]) w.u32(id);
-        if (i < fnCount) {
-            // Length-prefixed so the index parse can skip
-            // it without deserialising.
-            w.u32(static_cast<uint32_t>(
-                headerBytes[i].size()));
-            w.appendRaw(headerBytes[i].data(),
-                        headerBytes[i].size());
-        } else {
-            const Global& g = gls[i - fnCount];
-            cacheSer(w, g.ty);
-            w.u32(g.count);
-            w.u64(g.align);
-            w.u32(static_cast<uint32_t>(g.rawData.size()));
-            cacheSer(w, g.dims);
-            cacheSer(w, g.funcSig);
-            cacheSer(w, g.returnFuncSig);
-        }
-    }
-    for (const auto& chunk : chunks)
-        w.appendRaw(chunk.buf.data(), chunk.buf.size());
-    return w.buf;
+        indexParts[c] = std::move(w.buf);
+    });
+    snapLap("snap-index");
+    std::vector<std::string> parts;
+    parts.reserve(2 + 3 * kChunks);
+    parts.push_back(std::move(head.buf));
+    for (auto& chunk : chunks)
+        parts.push_back(std::move(chunk.internBytes));
+    parts.push_back(std::move(slotWriter.buf));
+    for (auto& part : indexParts)
+        parts.push_back(std::move(part));
+    for (auto& chunk : chunks)
+        parts.push_back(std::move(chunk.buf));
+    return parts;
 }
 static bool bootstrapSnapshotParse(std::string payload,
                                    BootstrapSnapshot& snap) {
@@ -2691,7 +2980,7 @@ struct FnCodegenCache {
     // fingerprint excludes them by name and mixes the key
     // in instead: cold and hot fingerprints then agree and
     // codegen entries hit across the two forms.
-    const std::unordered_set<std::string>* segmentFnNames =
+    const FlatHashMap<std::string, char>* segmentFnNames =
         nullptr;
     std::string segmentKey;
 };
@@ -14277,6 +14566,19 @@ struct TApkCache {
     }
     void store(const std::string& kind, const std::string& key,
                const std::string& payload) {
+        storeParts(kind, key,
+                   {std::string_view(payload)});
+    }
+    // Store a payload held as ordered parts (bootstrap
+    // snapshot): the integrity tag hashes the parts in
+    // order (identical tag to hashing the concatenation)
+    // and the file is written part by part, so the caller
+    // never assembles a multi-MB payload string just to
+    // store it. The resident memory layer still needs the
+    // assembled bytes and pays that copy only there.
+    void storeParts(
+            const std::string& kind, const std::string& key,
+            const std::vector<std::string_view>& parts) {
         if (!enabled) return;
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
@@ -14290,14 +14592,23 @@ struct TApkCache {
         {
             std::FILE* out = std::fopen(tmp.c_str(), "wb");
             if (!out) return;
+            CacheHasher hasher;
+            for (std::string_view part : parts)
+                hasher.update(
+                    reinterpret_cast<const uint8_t*>(
+                        part.data()),
+                    part.size());
             std::string header = "ASTER-T-CACHE-2\n" +
-                                 cacheHashHex(payload) + "\n";
+                                 hasher.finishHex() + "\n";
             bool ok =
                 std::fwrite(header.data(), 1, header.size(),
-                            out) == header.size() &&
-                (payload.empty() ||
-                 std::fwrite(payload.data(), 1, payload.size(),
-                             out) == payload.size());
+                            out) == header.size();
+            for (std::string_view part : parts) {
+                if (!ok) break;
+                ok = part.empty() ||
+                     std::fwrite(part.data(), 1, part.size(),
+                                 out) == part.size();
+            }
             if (std::fclose(out) != 0) ok = false;
             if (!ok) {
                 std::remove(tmp.c_str());
@@ -14317,9 +14628,18 @@ struct TApkCache {
                 g_residentRecordedStores.push_back({kind, key});
             }
             if (memPayloads) {
+                std::string assembled;
+                size_t total = 0;
+                for (std::string_view part : parts)
+                    total += part.size();
+                assembled.reserve(total);
+                for (std::string_view part : parts)
+                    assembled.append(part.data(),
+                                     part.size());
                 std::lock_guard<std::mutex> lock(
                     fileHashesMutex);
-                (*memPayloads)[kind + "|" + key] = payload;
+                (*memPayloads)[kind + "|" + key] =
+                    std::move(assembled);
             }
         }
     }
@@ -28760,7 +29080,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     size_t bootstrapFnEnd=bootstrapFnBefore;
     size_t bootstrapGlBefore=result.globals.size();
     size_t bootstrapGlEnd=bootstrapGlBefore;
-    std::unordered_set<std::string> bootstrapFnNames;
+    FlatHashMap<std::string, char> bootstrapFnNames;
     if(tapkCache.enabled){
         CacheWriter kw;
         kw.startHash();
@@ -28867,7 +29187,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 snap=&diskSnap;
         }
         if(snap){
-            bootstrapFnNames.reserve(snap->fnCount*2);
+            bootstrapFnNames.reserve(snap->fnCount);
             for(size_t i=0;i<snap->fnCount;i++)
                 bootstrapFnNames.insert(
                     std::string(snap->items[i].name));
@@ -29728,20 +30048,34 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         // Iterative walk, parallel per function/global: the
         // old form recursed through two std::functions per
         // AST node of the whole bootstrap segment serially.
-        // stringRenames is read-only during the walk and each
-        // body is disjoint, so the rename result is identical.
-        std::unordered_map<std::string,std::string> stringRenames;
-        stringRenames.reserve(parser.globals.size()/2+16);
+        // The rename is a pure prefix swap, so membership
+        // is tested on the suffix alone: renamedSuffixes
+        // holds views into the renamed globals' names
+        // (stable until the merge moves them, after the
+        // walk), replacing a string->string map that copied
+        // both spellings of every string global. A String
+        // expr renames iff its suffix is in the set, which
+        // is exactly the old full-name map lookup. Each
+        // body is disjoint, so the result is identical.
+        FlatHashMap<std::string_view,char> renamedSuffixes;
+        renamedSuffixes.reserve(parser.globals.size()/2+16);
         for(auto& g:parser.globals)
             if(g.name.rfind("__aster_string_",0)==0){
-                std::string renamed="__aster_p4_string_"+g.name.substr(15);
-                stringRenames[g.name]=renamed;g.name=renamed;
+                g.name="__aster_p4_string_"+g.name.substr(15);
+                renamedSuffixes.insert(
+                    std::string_view(g.name).substr(18));
             }
         auto fixBody=[&](std::vector<Stmt>* body,Expr* init){
-            std::vector<Expr*> exprs;
-            std::vector<std::vector<Stmt>*> bodies;
+            // Range scratch reused across bodies on each
+            // worker (the old form allocated two vectors
+            // per function/global and pushed all five
+            // sub-bodies per statement, empty or not).
+            static thread_local std::vector<Expr*> exprs;
+            static thread_local
+                std::vector<std::vector<Stmt>*> bodies;
+            exprs.clear();bodies.clear();
             if(init)exprs.push_back(init);
-            if(body)bodies.push_back(body);
+            if(body&&!body->empty())bodies.push_back(body);
             while(!bodies.empty()||!exprs.empty()){
                 while(!bodies.empty()){
                     std::vector<Stmt>* cur=bodies.back();
@@ -29751,21 +30085,28 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                         if(stmt.idx)exprs.push_back(stmt.idx.get());
                         for(auto& ce:stmt.caseExprs)
                             if(ce)exprs.push_back(ce.get());
-                        bodies.push_back(&stmt.thenBody);
-                        bodies.push_back(&stmt.elseBody);
-                        bodies.push_back(&stmt.forInit);
-                        bodies.push_back(&stmt.forStep);
+                        if(!stmt.thenBody.empty())
+                            bodies.push_back(&stmt.thenBody);
+                        if(!stmt.elseBody.empty())
+                            bodies.push_back(&stmt.elseBody);
+                        if(!stmt.forInit.empty())
+                            bodies.push_back(&stmt.forInit);
+                        if(!stmt.forStep.empty())
+                            bodies.push_back(&stmt.forStep);
                         for(auto& cb:stmt.caseBodies)
-                            bodies.push_back(&cb);
+                            if(!cb.empty())
+                                bodies.push_back(&cb);
                     }
                 }
                 while(!exprs.empty()){
                     Expr* e=exprs.back();exprs.pop_back();
-                    if(e->k==Expr::String){
-                        auto it=stringRenames.find(e->name);
-                        if(it!=stringRenames.end())
-                            e->name=it->second;
-                    }
+                    if(e->k==Expr::String&&
+                       e->name.rfind("__aster_string_",0)==0&&
+                       renamedSuffixes.count(
+                           std::string_view(e->name)
+                               .substr(15)))
+                        e->name.replace(0,15,
+                                        "__aster_p4_string_");
                     if(e->a)exprs.push_back(e->a.get());
                     if(e->b)exprs.push_back(e->b.get());
                     for(auto& arg:e->args)
@@ -29783,26 +30124,36 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                         g.initExpr.get());
         });
     }
+    tapkTimer.lap("merge-rename");
     {
-        std::unordered_set<std::string> definedNames;
-        definedNames.reserve(result.functions.size()+
-                             parser.functions.size());
-        for(const auto& existing:result.functions)
-            if(!existing.external)definedNames.insert(existing.name);
-        std::unordered_map<std::string,std::string> renameByName(
-            renames.begin(),renames.end());
+        // Defined-name set as views: result.functions is
+        // reserved first so existing name strings (SSO
+        // included) never move during the merge, and a
+        // merged function's view is taken from its slot in
+        // result after the move. The old unordered_set
+        // copied and allocated every name.
         result.functions.reserve(result.functions.size()+
                                  parser.functions.size());
         result.globals.reserve(result.globals.size()+
                                parser.globals.size());
+        FlatHashMap<std::string_view,char> definedNames;
+        definedNames.reserve(result.functions.size()+
+                             parser.functions.size());
+        for(const auto& existing:result.functions)
+            if(!existing.external)
+                definedNames.insert(existing.name);
+        FlatHashMap<std::string_view,std::string_view>
+            renameByName;
+        renameByName.reserve(renames.size());
+        for(const auto& rn:renames)
+            renameByName.emplace(rn.first,rn.second);
         for(auto& fn:parser.functions){
-        if(auto rnIt=renameByName.find(fn.name);
-           rnIt!=renameByName.end()){
-            const auto& rn=*rnIt;
-            fn.name=rn.second;
+        if(const std::string_view* rn=
+               renameByName.find(fn.name)){
+            fn.name=*rn;
             // Match the lowering stub signature exactly (e.g. a 文本
             // parameter is Ty::string, not a bare ptr).
-            for(const auto& prim:primitives)if(prim.symbol==rn.second){
+            for(const auto& prim:primitives)if(prim.symbol==*rn){
                 fn.paramTypes=prim.params;fn.retType=prim.ret;
                 fn.paramPtr.assign(prim.params.size(),false);
                 for(size_t i=0;i<prim.params.size();++i)
@@ -29810,30 +30161,52 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             }
         }
         if(!definedNames.count(fn.name)){
-            definedNames.insert(fn.name);
             result.functions.push_back(std::move(fn));
+            definedNames.insert(
+                result.functions.back().name);
         }
         }
     }
-    for(auto& g:parser.globals)result.globals.push_back(std::move(g));
+    result.globals.insert(
+        result.globals.end(),
+        std::make_move_iterator(parser.globals.begin()),
+        std::make_move_iterator(parser.globals.end()));
+    tapkTimer.lap("merge-fns+gls");
     if(!bootstrapKey.empty()){
         size_t fnCount=result.functions.size()-bootstrapFnBefore;
         size_t glCount=result.globals.size()-bootstrapGlBefore;
-        std::string payload=bootstrapSnapshotPayload(
-            fnCount?&result.functions[bootstrapFnBefore]
-                   :nullptr,
-            fnCount,
-            glCount?&result.globals[bootstrapGlBefore]
-                   :nullptr,
-            glCount);
-        tapkCache.store("bootstrap",bootstrapKey,payload);
+        std::vector<std::string> payloadParts=
+            bootstrapSnapshotPayload(
+                fnCount?&result.functions[bootstrapFnBefore]
+                       :nullptr,
+                fnCount,
+                glCount?&result.globals[bootstrapGlBefore]
+                       :nullptr,
+                glCount);
+        tapkTimer.lap("merge-payload");
+        std::vector<std::string_view> partViews;
+        partViews.reserve(payloadParts.size());
+        for(const auto& part:payloadParts)
+            partViews.push_back(part);
+        tapkCache.storeParts("bootstrap",bootstrapKey,
+                             partViews);
+        tapkTimer.lap("merge-store");
     }
+    // Moved-from parser segment destruction in parallel:
+    // 35k Function/Global shells (each ~15 string/vector
+    // fields) otherwise destruct serially inside this
+    // stage when the parser goes out of scope. The token
+    // vector and name indexes still destruct with it.
+    tapkParallelFor(parser.functions.size(),1024,
+        [&](size_t i){parser.functions[i]=Function();});
+    tapkParallelFor(parser.globals.size(),1024,
+        [&](size_t i){parser.globals[i]=Global();});
     }
     bootstrapFnEnd=result.functions.size();
     bootstrapGlEnd=result.globals.size();
     if(bootstrapFnNames.empty()){
         bootstrapFnNames.reserve(
-            (bootstrapFnEnd-bootstrapFnBefore)*2+1);
+            bootstrapFnEnd-bootstrapFnBefore+1);
         for(size_t i=bootstrapFnBefore;i<bootstrapFnEnd;i++)
             bootstrapFnNames.insert(
                 result.functions[i].name);
