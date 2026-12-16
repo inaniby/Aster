@@ -1769,6 +1769,30 @@ static void cacheSer(CacheWriter& w, const StructDef& s) {
     w.u32(s.align);
     w.boolean(s.isUnion);
 }
+static void cacheDeser(CacheReader& r, StructField& f) {
+    f.name = r.str();
+    cacheDeser(r, f.ty);
+    f.offset = r.u32();
+    f.len = r.u32();
+    cacheDeser(r, f.dims);
+    cacheDeser(r, f.funcSig);
+    f.isFunc = r.boolean();
+    f.isString = r.boolean();
+    f.cnVisibility = static_cast<int>(r.i64());
+    f.cnOwnerClassId = static_cast<int>(r.i64());
+    f.cnSourceFile = r.str();
+    f.returnIsFunc = r.boolean();
+    cacheDeser(r, f.returnFuncSig);
+    f.returnReturnIsFunc = r.boolean();
+    cacheDeser(r, f.returnReturnFuncSig);
+}
+static void cacheDeser(CacheReader& r, StructDef& s) {
+    s.name = r.str();
+    cacheDeser(r, s.fields);
+    s.size = r.u32();
+    s.align = r.u32();
+    s.isUnion = r.boolean();
+}
 static void cacheSer(CacheWriter& w, const EnumDef& e) {
     w.str(e.name);
     w.u32(static_cast<uint32_t>(e.consts.size()));
@@ -1875,7 +1899,26 @@ struct FnCodegenCache {
     // store-back must take them from the compiled output
     // (orderedKeys[i] <-> out[i]) instead of the map.
     std::unordered_set<std::string> movedKeys;
+    // Incremental traversal (2026-12-16): optional per-function
+    // content hashes aligned with compileProgram's `functions`
+    // input (empty string = no hash supplied). A supplied hash
+    // is fnContentHash of exactly that Function (post log-strip),
+    // computed once when the function's segment was recorded /
+    // ingested, so the key derivation below skips serialising
+    // unchanged bodies on every edit build. The key form differs
+    // from the walked form; a function alternating between the
+    // two simply misses once and recomputes.
+    const std::vector<std::string>* contentHashes = nullptr;
+    int contentHashHits = 0;
 };
+// Content hash of one Function: fast128 of its cache
+// serialisation, the exact bytes the codegen key walks.
+static std::string fnContentHash(const Function& fn) {
+    CacheWriter w;
+    w.startHash();
+    cacheSer(w, fn);
+    return w.finishHash();
+}
 namespace {
 std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functions,std::vector<Global>& globals,bool sharedObject=false,bool chainTail=true,bool boundsCheck=false,bool debugLine=false,bool compactFrames=false,FnCodegenCache* fnCache=nullptr){
     // Phase 4: signature tables + Sema are built lazily on the
@@ -1902,8 +1945,9 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
     std::map<std::string,std::vector<ParamSig>> paramFuncSigMap;
     bool needInit=false;for(const auto& g:globals)if(!g.external&&g.runtimeInit)needInit=true;
     std::vector<const Function*> order;
-    if(sharedObject){for(const auto& f:functions)if(!f.external)order.push_back(&f);}
-    else{for(const auto& f:functions)if(!f.external&&f.name=="main")order.push_back(&f);for(const auto& f:functions)if(!f.external&&f.name!="main")order.push_back(&f);}
+    std::vector<size_t> orderIndex;
+    if(sharedObject){for(size_t i=0;i<functions.size();i++)if(!functions[i].external){order.push_back(&functions[i]);orderIndex.push_back(i);}}
+    else{for(size_t i=0;i<functions.size();i++)if(!functions[i].external&&functions[i].name=="main"){order.push_back(&functions[i]);orderIndex.push_back(i);}for(size_t i=0;i<functions.size();i++)if(!functions[i].external&&functions[i].name!="main"){order.push_back(&functions[i]);orderIndex.push_back(i);}}
     std::optional<Sema> sema;
     auto ensureTables=[&](){
         if(sema)return;
@@ -2046,7 +2090,18 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
         const auto& entries=*fnCache->entries;
         tapkParallelFor(order.size(),256,[&](size_t i){
             const Function* f=order[i];
-            keys[i]=fnCacheKey(*f);
+            const std::string* supplied=nullptr;
+            if(fnCache->contentHashes&&
+               orderIndex[i]<fnCache->contentHashes->size()&&
+               !(*fnCache->contentHashes)[orderIndex[i]].empty())
+                supplied=&(*fnCache->contentHashes)[orderIndex[i]];
+            if(supplied){
+                CacheWriter fw;
+                fw.startHashFrom(fnCacheSeed);
+                fw.str("content-hash");
+                fw.str(*supplied);
+                keys[i]=fw.finishHash();
+            }else keys[i]=fnCacheKey(*f);
             auto it=entries.find(keys[i]);
             if(it!=entries.end()&&it->second.name==f->name){
                 hit[i]=1;
@@ -2054,6 +2109,11 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
                 collisions[i]=it->second.name;
             }
         });
+        if(fnCache->contentHashes)
+            for(size_t i=0;i<order.size();i++)
+                if(orderIndex[i]<fnCache->contentHashes->size()&&
+                   !(*fnCache->contentHashes)[orderIndex[i]].empty())
+                    fnCache->contentHashHits++;
         fnCache->orderedKeys=keys;
         // Move hits out of the entries map instead of copying
         // every CompiledFunction (code + relocs + debug rows):
@@ -13947,6 +14007,367 @@ struct ResidentDerive {
     std::vector<Function> appended;
     std::vector<std::string> erased;
 };
+// Incremental lower segments (2026-12-16): resident wrapper +
+// payload serialisation. The parent pre-strips log statements
+// from segment functions (release builds only; segment replay
+// is gated off for --debug-log and --no-ondemand-pack, whose
+// strip rules differ) and records each function's content hash
+// for the codegen cache key, so an edit build neither re-walks
+// unchanged function bodies to hash them nor re-strips them.
+static size_t p7StripLogFunctions(std::vector<Function>& fns);
+static std::string fnContentHash(const Function& fn);
+struct ResidentLowerSegment {
+    aster::TLowerSegment seg;
+    std::vector<std::string> fnHashes;  // aligned with seg.functions
+    size_t stripped = 0;
+    std::string definedFp;  // hash of defined fn names in slice
+};
+struct ResidentLowerManifest {
+    std::string signatureFp;
+    std::vector<std::string> segmentKeys;  // step order
+    std::map<std::string, std::string> classFileHashes;
+    int classCount = 0;
+};
+static void cacheSer(CacheWriter& w,
+                     const aster::TBindingRecord& v) {
+    w.str(v.kind); w.str(v.owner); w.str(v.name); w.str(v.value);
+    w.u64(v.line); w.u64(v.column);
+}
+static void cacheDeser(CacheReader& r, aster::TBindingRecord& v) {
+    v.kind = r.str(); v.owner = r.str(); v.name = r.str();
+    v.value = r.str();
+    v.line = static_cast<unsigned>(r.u64());
+    v.column = static_cast<unsigned>(r.u64());
+}
+static void cacheSer(CacheWriter& w,
+                     const aster::TEventSignature& v) {
+    w.str(v.ownerClass); w.str(v.name);
+    cacheSer(w, v.paramTypeNames);
+    w.str(v.returnTypeName);
+    cacheSer(w, v.paramTypes);
+    cacheSer(w, v.returnType);
+}
+static void cacheDeser(CacheReader& r, aster::TEventSignature& v) {
+    v.ownerClass = r.str(); v.name = r.str();
+    cacheDeser(r, v.paramTypeNames);
+    v.returnTypeName = r.str();
+    cacheDeser(r, v.paramTypes);
+    cacheDeser(r, v.returnType);
+}
+static void cacheSer(CacheWriter& w,
+                     const aster::TEventHandlerRecord& v) {
+    w.str(v.ownerClass); w.str(v.name); w.str(v.symbol);
+}
+static void cacheDeser(CacheReader& r,
+                       aster::TEventHandlerRecord& v) {
+    v.ownerClass = r.str(); v.name = r.str(); v.symbol = r.str();
+}
+static void cacheSer(CacheWriter& w,
+                     const aster::TLayoutRecord& v) {
+    w.str(v.ownerClass); w.str(v.variable); w.str(v.property);
+    w.boolean(v.isParentProp); w.boolean(v.isRoot);
+    w.str(v.parentVariable); w.str(v.valueText);
+    w.boolean(v.hasIntValue); w.i64(v.intValue);
+}
+static void cacheDeser(CacheReader& r, aster::TLayoutRecord& v) {
+    v.ownerClass = r.str(); v.variable = r.str();
+    v.property = r.str();
+    v.isParentProp = r.boolean(); v.isRoot = r.boolean();
+    v.parentVariable = r.str(); v.valueText = r.str();
+    v.hasIntValue = r.boolean(); v.intValue = r.i64();
+}
+static void cacheSer(CacheWriter& w,
+                     const aster::TCodeLeafRecord& v) {
+    w.str(v.symbol); w.str(v.owner); w.str(v.member);
+    w.str(v.kind); w.u64(v.line);
+    w.u32(static_cast<uint32_t>(v.captures.size()));
+    for (const auto& capture : v.captures) {
+        w.str(capture.name); w.str(capture.typeName);
+        w.boolean(capture.writeBack);
+    }
+    w.boolean(v.eventBody);
+    w.str(v.javaText);
+}
+static void cacheDeser(CacheReader& r, aster::TCodeLeafRecord& v) {
+    v.symbol = r.str(); v.owner = r.str(); v.member = r.str();
+    v.kind = r.str();
+    v.line = static_cast<unsigned>(r.u64());
+    uint32_t c = r.count();
+    v.captures.clear();
+    for (uint32_t i = 0; i < c && r.ok; i++) {
+        aster::TCodeLeafRecord::Capture capture;
+        capture.name = r.str(); capture.typeName = r.str();
+        capture.writeBack = r.boolean();
+        v.captures.push_back(std::move(capture));
+    }
+    v.eventBody = r.boolean();
+    v.javaText = r.str();
+}
+static void cacheSer(CacheWriter& w,
+                     const aster::TEmbeddedMethod& v) {
+    w.str(v.owner); w.str(v.name); w.str(v.form); w.str(v.role);
+    w.str(v.context); w.str(v.bodyText);
+    w.u32(static_cast<uint32_t>(v.params.size()));
+    for (const auto& param : v.params) {
+        w.str(param.first); w.str(param.second);
+    }
+    cacheSer(w, v.varRefs);
+    w.str(v.returnTypeName);
+    w.boolean(v.isStatic); w.boolean(v.inlineOnly);
+    w.u64(v.line);
+}
+static void cacheDeser(CacheReader& r, aster::TEmbeddedMethod& v) {
+    v.owner = r.str(); v.name = r.str(); v.form = r.str();
+    v.role = r.str(); v.context = r.str(); v.bodyText = r.str();
+    uint32_t c = r.count();
+    v.params.clear();
+    for (uint32_t i = 0; i < c && r.ok; i++) {
+        std::string first = r.str();
+        std::string second = r.str();
+        v.params.push_back({first, second});
+    }
+    cacheDeser(r, v.varRefs);
+    v.returnTypeName = r.str();
+    v.isStatic = r.boolean(); v.inlineOnly = r.boolean();
+    v.line = static_cast<unsigned>(r.u64());
+}
+// Serialise one segment: metadata + slices. When `result` is
+// given the slices are read from the segment's ranges in it
+// (recording / re-lowered step); otherwise from the segment's
+// own slice vectors (resident form).
+static void cacheSerLowerSegment(
+        CacheWriter& w, const aster::TLowerSegment& seg,
+        const aster::TLoweringResult* result) {
+    w.str(seg.step);
+    w.str(seg.owner);
+    for (size_t i = 0; i < 9; i++) w.u64(seg.sliceCount[i]);
+    if (result) {
+        const aster::TLoweringResult& r = *result;
+        w.u32(static_cast<uint32_t>(seg.sliceCount[0]));
+        for (size_t i = 0; i < seg.sliceCount[0]; i++)
+            cacheSer(w, r.functions[seg.sliceBegin[0] + i]);
+        w.u32(static_cast<uint32_t>(seg.sliceCount[1]));
+        for (size_t i = 0; i < seg.sliceCount[1]; i++)
+            cacheSer(w, r.globals[seg.sliceBegin[1] + i]);
+        w.u32(static_cast<uint32_t>(seg.sliceCount[2]));
+        for (size_t i = 0; i < seg.sliceCount[2]; i++)
+            cacheSer(w, r.bindings[seg.sliceBegin[2] + i]);
+        w.u32(static_cast<uint32_t>(seg.sliceCount[3]));
+        for (size_t i = 0; i < seg.sliceCount[3]; i++)
+            cacheSer(w, r.events[seg.sliceBegin[3] + i]);
+        w.u32(static_cast<uint32_t>(seg.sliceCount[4]));
+        for (size_t i = 0; i < seg.sliceCount[4]; i++)
+            cacheSer(w, r.eventHandlers[seg.sliceBegin[4] + i]);
+        w.u32(static_cast<uint32_t>(seg.sliceCount[5]));
+        for (size_t i = 0; i < seg.sliceCount[5]; i++)
+            cacheSer(w, r.layouts[seg.sliceBegin[5] + i]);
+        w.u32(static_cast<uint32_t>(seg.sliceCount[6]));
+        for (size_t i = 0; i < seg.sliceCount[6]; i++)
+            cacheSer(w, r.codeLeaves[seg.sliceBegin[6] + i]);
+        w.u32(static_cast<uint32_t>(seg.sliceCount[7]));
+        for (size_t i = 0; i < seg.sliceCount[7]; i++)
+            w.str(r.notes[seg.sliceBegin[7] + i]);
+        w.u32(static_cast<uint32_t>(seg.sliceCount[8]));
+        for (size_t i = 0; i < seg.sliceCount[8]; i++)
+            w.str(r.embeddedInline[seg.sliceBegin[8] + i]);
+    } else {
+        cacheSer(w, seg.functions);
+        cacheSer(w, seg.globals);
+        cacheSer(w, seg.bindings);
+        cacheSer(w, seg.events);
+        cacheSer(w, seg.eventHandlers);
+        cacheSer(w, seg.layouts);
+        cacheSer(w, seg.codeLeaves);
+        cacheSer(w, seg.notes);
+        cacheSer(w, seg.embeddedInline);
+    }
+    w.u32(static_cast<uint32_t>(seg.embeddedFormDeltas.size()));
+    for (const auto& fc : seg.embeddedFormDeltas) {
+        w.str(fc.first); w.i64(fc.second);
+    }
+    w.i64(seg.methodDelta); w.i64(seg.externalDelta);
+    w.i64(seg.codeBlockDelta); w.i64(seg.stringLiteralDelta);
+    w.i64(seg.resolvedAnnotationDelta); w.i64(seg.awaitSyncDelta);
+    w.i64(seg.embeddedNetworkDelta);
+    w.i64(seg.nextString); w.i64(seg.nextCode); w.i64(seg.nextTemp);
+    w.i64(seg.nextArrayLit); w.i64(seg.nextEmbeddedPair);
+    w.i64(seg.nextSynthetic);
+    w.u32(static_cast<uint32_t>(seg.flagsAfter.size()));
+    for (char flag : seg.flagsAfter) w.boolean(flag != 0);
+    w.str(seg.globalBaseClassAfter);
+    w.u32(static_cast<uint32_t>(seg.arrayLitAdds.size()));
+    for (const auto& add : seg.arrayLitAdds) {
+        w.str(add.first); w.str(add.second);
+    }
+    cacheSer(w, seg.embeddedAdds);
+    w.u32(static_cast<uint32_t>(seg.layoutAdds.size()));
+    for (const auto& entry : seg.layoutAdds) {
+        w.str(entry.first);
+        cacheSer(w, entry.second);
+    }
+    w.u32(static_cast<uint32_t>(seg.newClasses.size()));
+    for (const auto& nc : seg.newClasses) {
+        w.str(nc.registryName); w.str(nc.templateName);
+        cacheSer(w, nc.subst);
+    }
+    cacheSer(w, seg.instantiationAdds);
+    w.u32(static_cast<uint32_t>(seg.structWrites.size()));
+    for (const auto& write : seg.structWrites) {
+        w.i64(write.first);
+        cacheSer(w, write.second);
+    }
+    w.u32(static_cast<uint32_t>(seg.structIndexAdds.size()));
+    for (const auto& add : seg.structIndexAdds) {
+        w.str(add.first); w.i64(add.second);
+    }
+    w.u32(static_cast<uint32_t>(seg.classDeltas.size()));
+    for (const auto& d : seg.classDeltas) {
+        w.str(d.name);
+        w.boolean(d.bodiesLowered); w.boolean(d.structLaidOut);
+        w.boolean(d.ctorLowered); w.boolean(d.ctorNeeded);
+        w.i64(d.vtableSid); w.str(d.vtableGlobal);
+    }
+    cacheSer(w, seg.embeddedOpenPairs);
+    cacheSer(w, seg.embeddedLastPair);
+    w.u32(static_cast<uint32_t>(seg.applyOrder.size()));
+    for (const auto& op : seg.applyOrder) {
+        w.u32(static_cast<uint32_t>(
+            static_cast<unsigned char>(op.first)));
+        w.u64(op.second);
+    }
+    w.str(seg.currentFileAfter);
+}
+static bool cacheDeserLowerSegment(CacheReader& r,
+                                   aster::TLowerSegment& seg) {
+    seg.step = r.str();
+    seg.owner = r.str();
+    for (size_t i = 0; i < 9; i++)
+        seg.sliceCount[i] = static_cast<size_t>(r.u64());
+    seg.sliceBegin = {};
+    cacheDeser(r, seg.functions);
+    cacheDeser(r, seg.globals);
+    cacheDeser(r, seg.bindings);
+    cacheDeser(r, seg.events);
+    cacheDeser(r, seg.eventHandlers);
+    cacheDeser(r, seg.layouts);
+    cacheDeser(r, seg.codeLeaves);
+    cacheDeser(r, seg.notes);
+    cacheDeser(r, seg.embeddedInline);
+    if (seg.functions.size() != seg.sliceCount[0] ||
+        seg.globals.size() != seg.sliceCount[1] ||
+        seg.bindings.size() != seg.sliceCount[2] ||
+        seg.events.size() != seg.sliceCount[3] ||
+        seg.eventHandlers.size() != seg.sliceCount[4] ||
+        seg.layouts.size() != seg.sliceCount[5] ||
+        seg.codeLeaves.size() != seg.sliceCount[6] ||
+        seg.notes.size() != seg.sliceCount[7] ||
+        seg.embeddedInline.size() != seg.sliceCount[8])
+        return false;
+    uint32_t c = r.count();
+    seg.embeddedFormDeltas.clear();
+    for (uint32_t i = 0; i < c && r.ok; i++) {
+        std::string form = r.str();
+        seg.embeddedFormDeltas.push_back(
+            {form, static_cast<int>(r.i64())});
+    }
+    seg.methodDelta = static_cast<int>(r.i64());
+    seg.externalDelta = static_cast<int>(r.i64());
+    seg.codeBlockDelta = static_cast<int>(r.i64());
+    seg.stringLiteralDelta = static_cast<int>(r.i64());
+    seg.resolvedAnnotationDelta = static_cast<int>(r.i64());
+    seg.awaitSyncDelta = static_cast<int>(r.i64());
+    seg.embeddedNetworkDelta = static_cast<int>(r.i64());
+    seg.nextString = static_cast<int>(r.i64());
+    seg.nextCode = static_cast<int>(r.i64());
+    seg.nextTemp = static_cast<int>(r.i64());
+    seg.nextArrayLit = static_cast<int>(r.i64());
+    seg.nextEmbeddedPair = static_cast<int>(r.i64());
+    seg.nextSynthetic = static_cast<int>(r.i64());
+    c = r.count();
+    seg.flagsAfter.clear();
+    for (uint32_t i = 0; i < c && r.ok; i++)
+        seg.flagsAfter.push_back(r.boolean() ? 1 : 0);
+    seg.globalBaseClassAfter = r.str();
+    c = r.count();
+    seg.arrayLitAdds.clear();
+    for (uint32_t i = 0; i < c && r.ok; i++) {
+        std::string key = r.str();
+        seg.arrayLitAdds.push_back({key, r.str()});
+    }
+    cacheDeser(r, seg.embeddedAdds);
+    c = r.count();
+    seg.layoutAdds.clear();
+    for (uint32_t i = 0; i < c && r.ok; i++) {
+        std::string owner = r.str();
+        std::vector<Stmt> stmts;
+        cacheDeser(r, stmts);
+        seg.layoutAdds.push_back({owner, std::move(stmts)});
+    }
+    c = r.count();
+    seg.newClasses.clear();
+    for (uint32_t i = 0; i < c && r.ok; i++) {
+        aster::TLowerSegment::NewClass nc;
+        nc.registryName = r.str();
+        nc.templateName = r.str();
+        cacheDeser(r, nc.subst);
+        seg.newClasses.push_back(std::move(nc));
+    }
+    cacheDeser(r, seg.instantiationAdds);
+    c = r.count();
+    seg.structWrites.clear();
+    for (uint32_t i = 0; i < c && r.ok; i++) {
+        int sid = static_cast<int>(r.i64());
+        StructDef def;
+        cacheDeser(r, def);
+        seg.structWrites.push_back({sid, std::move(def)});
+    }
+    c = r.count();
+    seg.structIndexAdds.clear();
+    for (uint32_t i = 0; i < c && r.ok; i++) {
+        std::string name = r.str();
+        seg.structIndexAdds.push_back(
+            {name, static_cast<int>(r.i64())});
+    }
+    c = r.count();
+    seg.classDeltas.clear();
+    for (uint32_t i = 0; i < c && r.ok; i++) {
+        aster::TLowerSegment::ClassDelta d;
+        d.name = r.str();
+        d.bodiesLowered = r.boolean();
+        d.structLaidOut = r.boolean();
+        d.ctorLowered = r.boolean();
+        d.ctorNeeded = r.boolean();
+        d.vtableSid = static_cast<int>(r.i64());
+        d.vtableGlobal = r.str();
+        seg.classDeltas.push_back(std::move(d));
+    }
+    cacheDeser(r, seg.embeddedOpenPairs);
+    cacheDeser(r, seg.embeddedLastPair);
+    c = r.count();
+    seg.applyOrder.clear();
+    for (uint32_t i = 0; i < c && r.ok; i++) {
+        char op = static_cast<char>(r.u32());
+        seg.applyOrder.push_back(
+            {op, static_cast<size_t>(r.u64())});
+    }
+    seg.currentFileAfter = r.str();
+    seg.relowered = false;
+    return r.ok;
+}
+// Parent-side preparation of a resident segment: strip log
+// statements, hash function contents, fingerprint defined names.
+static void residentPrepareLowerSegment(ResidentLowerSegment& entry) {
+    entry.stripped = p7StripLogFunctions(entry.seg.functions);
+    entry.fnHashes.clear();
+    entry.fnHashes.reserve(entry.seg.functions.size());
+    CacheWriter dw;
+    dw.startHash();
+    for (const auto& fn : entry.seg.functions) {
+        entry.fnHashes.push_back(fnContentHash(fn));
+        if (!fn.external) dw.str(fn.name);
+    }
+    entry.definedFp = dw.finishHash();
+}
 struct TResidentStore {
     std::shared_ptr<std::map<std::string, std::string>> payloads =
         std::make_shared<std::map<std::string, std::string>>();
@@ -13987,6 +14408,16 @@ struct TResidentStore {
     // Peer DEX classes by deriveKey + "|" + soName.
     std::map<std::string, std::vector<aster::dex::DexClass>>
         peerDex;
+    // Incremental lower segments by segment key, and the latest
+    // manifest per program signature fingerprint.
+    std::map<std::string, ResidentLowerSegment> lowerSegments;
+    std::map<std::string, ResidentLowerManifest>
+        lowerManifestBySig;
+    // Bootstrap function content hashes by bootstrap key
+    // (aligned with bootstrap[key].first), computed by the
+    // parent after log-stripping.
+    std::map<std::string, std::vector<std::string>>
+        bootstrapFnHashes;
     struct ParsedFile {
         ResidentFileStat stat;
         aster::TProgram program;
@@ -14178,6 +14609,51 @@ static bool residentIngestPayload(TResidentStore& store,
         store.jointLink[key] = {
             std::string(soBytes.begin(), soBytes.end()),
             std::move(report)};
+        return true;
+    }
+    if (kind == "lower-segment") {
+        CacheReader reader(payload);
+        reader.enableIntern();
+        ResidentLowerSegment entry;
+        if (!cacheDeserLowerSegment(reader, entry.seg) ||
+            !reader.done())
+            return false;
+        residentPrepareLowerSegment(entry);
+        store.lowerSegments[key] = std::move(entry);
+        return true;
+    }
+    if (kind == "lower-segments") {
+        CacheReader reader(payload);
+        reader.enableIntern();
+        uint32_t count = reader.count();
+        std::vector<std::pair<std::string, ResidentLowerSegment>>
+            loaded;
+        for (uint32_t i = 0; i < count && reader.ok; i++) {
+            std::string segKey = reader.str();
+            ResidentLowerSegment entry;
+            if (!cacheDeserLowerSegment(reader, entry.seg))
+                return false;
+            loaded.push_back({segKey, std::move(entry)});
+        }
+        if (!reader.done()) return false;
+        for (auto& item : loaded) {
+            residentPrepareLowerSegment(item.second);
+            store.lowerSegments[item.first] =
+                std::move(item.second);
+        }
+        return true;
+    }
+    if (kind == "lower-manifest") {
+        CacheReader reader(payload);
+        reader.enableIntern();
+        ResidentLowerManifest manifest;
+        manifest.signatureFp = reader.str();
+        cacheDeser(reader, manifest.segmentKeys);
+        cacheDeser(reader, manifest.classFileHashes);
+        manifest.classCount = static_cast<int>(reader.i64());
+        if (!reader.done()) return false;
+        store.lowerManifestBySig[manifest.signatureFp] =
+            std::move(manifest);
         return true;
     }
     // Payload-only kinds (dex-prune, package,
@@ -14981,6 +15457,122 @@ static std::string p7ProgramSignatureFingerprint(
                         p7SerTJMember(w, stmt->member);
                 break;
             }
+            }
+        }
+    }
+    return w.finishHash();
+}
+// Incremental lower signature fingerprint: the degrade program
+// signature fingerprint (member signatures, annotations, bases,
+// const literals) plus everything else another class's lowering
+// can read from a class whose body changed -- source file (note
+// provenance), event-block target/name/params, parameter
+// defaults (filled at call sites in other classes), and full
+// annotation-argument expressions. A body-only edit keeps it;
+// anything signature-shaped changes it and segment replay is
+// gated off for that build.
+static void p7SerTExprFull(CacheWriter& w,
+                           const aster::TExprPtr& e) {
+    w.boolean(e != nullptr);
+    if (!e) return;
+    w.u32(static_cast<uint32_t>(e->kind));
+    w.u32(static_cast<uint32_t>(e->literalKind));
+    w.str(e->literalText);
+    w.str(e->literalValue);
+    w.str(e->name);
+    w.str(e->op);
+    p7SerTypeRef(w, e->type);
+    w.boolean(e->hasParens);
+    w.str(e->javaRawText);
+    p7SerTExprFull(w, e->object);
+    p7SerTExprFull(w, e->rhs);
+    p7SerTExprFull(w, e->index);
+    w.u32(static_cast<uint32_t>(e->args.size()));
+    for (const auto& arg : e->args) {
+        w.boolean(arg.isHole);
+        p7SerTExprFull(w, arg.expr);
+    }
+    w.u32(static_cast<uint32_t>(e->elements.size()));
+    for (const auto& elem : e->elements) p7SerTExprFull(w, elem);
+    w.u32(static_cast<uint32_t>(e->tableEntries.size()));
+    for (const auto& entry : e->tableEntries) {
+        w.str(entry.name);
+        w.boolean(entry.isParentLayoutProp);
+        p7SerTExprFull(w, entry.value);
+    }
+}
+static void p7SerAnnFull(
+        CacheWriter& w,
+        const std::vector<aster::TAnnotation>& anns) {
+    w.u32(static_cast<uint32_t>(anns.size()));
+    for (const auto& ann : anns) {
+        w.str(ann.name);
+        w.u32(static_cast<uint32_t>(ann.args.size()));
+        for (const auto& arg : ann.args) {
+            w.str(arg.name);
+            w.boolean(arg.isParentLayoutProp);
+            p7SerTExprFull(w, arg.value);
+        }
+        w.u32(static_cast<uint32_t>(ann.chain.size()));
+        for (const auto& chain : ann.chain) {
+            w.str(chain.name);
+            w.u32(static_cast<uint32_t>(chain.args.size()));
+            for (const auto& arg : chain.args) {
+                w.str(arg.name);
+                w.boolean(arg.isParentLayoutProp);
+                p7SerTExprFull(w, arg.value);
+            }
+        }
+    }
+}
+static std::string lowerSignatureFingerprint(
+        const aster::TProgram& program) {
+    CacheWriter w;
+    w.startHash();
+    w.str(p7ProgramSignatureFingerprint(program));
+    for (const auto& cls : program.classes) {
+        w.str(cls.sourceFile);
+        p7SerAnnFull(w, cls.annotations);
+        for (const auto& member : cls.members) {
+            switch (member.kind) {
+            case aster::TMemberKind::Field:
+                p7SerAnnFull(w, member.field.annotations);
+                break;
+            case aster::TMemberKind::Method:
+                p7SerAnnFull(w, member.method.annotations);
+                for (const auto& param : member.method.params)
+                    if (param.hasDefault)
+                        p7SerTExprFull(w, param.defaultExpr);
+                break;
+            case aster::TMemberKind::Property:
+                p7SerAnnFull(w, member.property.annotations);
+                for (const auto& param : member.property.params)
+                    if (param.hasDefault)
+                        p7SerTExprFull(w, param.defaultExpr);
+                break;
+            case aster::TMemberKind::EventDecl:
+                p7SerAnnFull(w, member.eventDecl.annotations);
+                for (const auto& param : member.eventDecl.params)
+                    if (param.hasDefault)
+                        p7SerTExprFull(w, param.defaultExpr);
+                break;
+            case aster::TMemberKind::EventBlock: {
+                const auto& block = member.eventBlock;
+                p7SerAnnFull(w, block.annotations);
+                p7SerTExprFull(w, block.target);
+                w.str(block.eventName);
+                p7SerParams(w, block.params);
+                for (const auto& param : block.params)
+                    if (param.hasDefault)
+                        p7SerTExprFull(w, param.defaultExpr);
+                w.boolean(block.hasReturnType);
+                if (block.hasReturnType)
+                    p7SerTypeRef(w, block.returnType);
+                break;
+            }
+            case aster::TMemberKind::CodeBlock:
+                p7SerAnnFull(w, member.annotations);
+                break;
             }
         }
     }
@@ -22986,12 +23578,253 @@ static int runBuildTApk(int argc,char**argv){
         merged=mergeTProgramFiles(files,"build-t-apk");
     }
     tapkTimer.mark("parse-t");
-    aster::TLoweringResult result=aster::tLowerProgram(merged);
+    // Incremental lower (2026-12-16): in the resident daemon a
+    // body-only edit re-lowers only the changed classes' steps
+    // and replays every other step's recorded segment (result
+    // slices, registry deltas, counters), proven identical to a
+    // full lower by the signature fingerprint + per-step shape
+    // gate in t_lowering.cpp; any doubt falls back to a full
+    // recording lower. Replayed segment functions arrive
+    // log-stripped with content hashes from the parent, so the
+    // strip walk and the codegen key walk skip them too.
+    // Release + ondemand-pack only: segment bodies are stripped
+    // under exactly those rules.
+    bool lowerSegActive=false;
+    bool lowerSegReplayed=false;
+    std::vector<std::string> fnHashes;
+    size_t lowerStrippedPre=0;
+    std::vector<std::pair<size_t,size_t>> lowerStripRanges;
+    std::string lowerDefinedFp;
+    std::vector<std::string> trapNames;
+    std::vector<size_t> deriveDeltaIdx;
+    std::vector<std::pair<std::string,bool>> deriveDeltaExternal;
+    std::vector<std::pair<std::string,bool>> deriveAppendedNames;
+    std::vector<std::string> deriveErasedNames;
+    aster::TLoweringResult result;
+    {
+        const bool segGate=g_resident&&tapkCache.enabled&&
+            !debugLog&&g_ondemandPack;
+        bool lowered=false;
+        if(segGate){
+            std::string signatureFp=
+                lowerSignatureFingerprint(merged);
+            std::map<std::string,std::string> classFileHashes;
+            bool hashesOk=true;
+            for(const auto& cls:merged.classes){
+                std::string hash=
+                    tapkCache.fileHash(cls.sourceFile);
+                if(hash.empty())hashesOk=false;
+                classFileHashes[cls.name]=hash;
+            }
+            auto ownerHash=[&](const std::string& owner){
+                auto it=classFileHashes.find(owner);
+                if(it!=classFileHashes.end())return it->second;
+                size_t lt=owner.find('<');
+                if(lt!=std::string::npos){
+                    it=classFileHashes.find(owner.substr(0,lt));
+                    if(it!=classFileHashes.end())return it->second;
+                }
+                return std::string();
+            };
+            tapkTimer.mark("lower-sig");
+            auto segmentKey=[&](const aster::TLowerSegment& seg){
+                return tapkCache.keyFor("lower-segment",
+                    signatureFp+"|"+seg.step+"|"+
+                    ownerHash(seg.owner));
+            };
+            auto storeManifest=[&](
+                    const std::vector<std::string>& keys,
+                    int classCount){
+                CacheWriter writer;
+                writer.enableIntern();
+                writer.str(signatureFp);
+                cacheSer(writer,keys);
+                cacheSer(writer,classFileHashes);
+                writer.i64(classCount);
+                CacheWriter kw;
+                kw.startHash();
+                kw.str(signatureFp);
+                for(const auto& key:keys)kw.str(key);
+                for(const auto& kv:classFileHashes){
+                    kw.str(kv.first);kw.str(kv.second);
+                }
+                tapkCache.store("lower-manifest",
+                    tapkCache.keyFor("lower-manifest",
+                                     kw.finishHash()),
+                    writer.buf);
+            };
+            auto segmentDefinedFp=[&](size_t begin,size_t count){
+                CacheWriter dw;
+                dw.startHash();
+                for(size_t i=begin;i<begin+count;i++)
+                    if(!result.functions[i].external)
+                        dw.str(result.functions[i].name);
+                return dw.finishHash();
+            };
+            if(hashesOk){
+                auto mit=g_resident->lowerManifestBySig.find(
+                    signatureFp);
+                if(mit!=g_resident->lowerManifestBySig.end()){
+                    const ResidentLowerManifest& manifest=
+                        mit->second;
+                    bool complete=true;
+                    for(const auto& key:manifest.segmentKeys)
+                        if(!g_resident->lowerSegments.count(key))
+                            complete=false;
+                    if(complete){
+                        std::set<std::string> changed;
+                        for(const auto& kv:classFileHashes){
+                            auto pit=manifest.classFileHashes
+                                .find(kv.first);
+                            if(pit==manifest.classFileHashes
+                                         .end()||
+                               pit->second!=kv.second)
+                                changed.insert(kv.first);
+                        }
+                        aster::TLowerSegmentSet previous;
+                        previous.signatureFingerprint=signatureFp;
+                        previous.classCount=manifest.classCount;
+                        std::vector<std::vector<std::string>>
+                            prevFnHashes;
+                        std::vector<size_t> prevStripped;
+                        std::vector<std::string> prevDefinedFp;
+                        for(const auto& key:
+                                manifest.segmentKeys){
+                            ResidentLowerSegment& entry=
+                                g_resident->lowerSegments[key];
+                            prevFnHashes.push_back(std::move(entry.fnHashes));
+                            prevStripped.push_back(entry.stripped);
+                            prevDefinedFp.push_back(
+                                std::move(entry.definedFp));
+                            previous.steps.push_back(
+                                std::move(entry.seg));
+                        }
+                        aster::TLowerSegmentSet segmentsOut;
+                        aster::TLowerIncrementalStats stats;
+                        if(aster::tLowerProgramIncremental(
+                               merged,{},signatureFp,changed,
+                               std::move(previous),result,
+                               segmentsOut,stats)){
+                            lowered=true;
+                            lowerSegActive=true;
+                            lowerSegReplayed=true;
+                            fnHashes.assign(
+                                result.functions.size(),
+                                std::string());
+                            CacheWriter dw;
+                            dw.startHash();
+                            std::vector<std::string> newKeys;
+                            for(size_t i=0;
+                                i<segmentsOut.steps.size();i++){
+                                const auto& seg=
+                                    segmentsOut.steps[i];
+                                size_t begin=seg.sliceBegin[0];
+                                size_t count=seg.sliceCount[0];
+                                if(seg.relowered){
+                                    lowerStripRanges.push_back(
+                                        {begin,begin+count});
+                                    dw.str(segmentDefinedFp(
+                                        begin,count));
+                                    std::string key=segmentKey(seg);
+                                    CacheWriter writer;
+                                    writer.enableIntern();
+                                    cacheSerLowerSegment(
+                                        writer,seg,&result);
+                                    tapkCache.store(
+                                        "lower-segment",key,
+                                        writer.buf);
+                                    newKeys.push_back(key);
+                                }else{
+                                    lowerStrippedPre+=
+                                        prevStripped[i];
+                                    dw.str(prevDefinedFp[i]);
+                                    for(size_t j=0;j<count&&
+                                            j<prevFnHashes[i]
+                                                  .size();j++)
+                                        fnHashes[begin+j]=
+                                            prevFnHashes[i][j];
+                                    newKeys.push_back(
+                                        manifest.segmentKeys[i]);
+                                }
+                            }
+                            lowerDefinedFp=dw.finishHash();
+                            storeManifest(newKeys,
+                                          segmentsOut.classCount);
+                            std::cerr<<"aster build-t-apk: lower "
+                                "segment replay "
+                                <<stats.stepsReplayed<<"/"
+                                <<segmentsOut.steps.size()
+                                <<" relowered "
+                                <<stats.stepsRelowered<<"\n";
+                        }else{
+                            std::cerr<<"aster build-t-apk: lower "
+                                "segment replay fallback: "
+                                <<stats.fallbackReason<<"\n";
+                        }
+                    }
+                }
+            }
+            if(!lowered&&hashesOk){
+                aster::TLowerSegmentSet segmentsOut;
+                result=aster::tLowerProgramRecording(
+                    merged,{},signatureFp,segmentsOut);
+                lowered=true;
+                lowerSegActive=true;
+                CacheWriter writer;
+                writer.enableIntern();
+                writer.u32(static_cast<uint32_t>(
+                    segmentsOut.steps.size()));
+                std::vector<std::string> keys;
+                CacheWriter dw;
+                dw.startHash();
+                for(const auto& seg:segmentsOut.steps){
+                    std::string key=segmentKey(seg);
+                    keys.push_back(key);
+                    writer.str(key);
+                    cacheSerLowerSegment(writer,seg,&result);
+                    dw.str(segmentDefinedFp(seg.sliceBegin[0],
+                                            seg.sliceCount[0]));
+                }
+                lowerDefinedFp=dw.finishHash();
+                CacheWriter kw;
+                kw.startHash();
+                kw.str(signatureFp);
+                for(const auto& key:keys)kw.str(key);
+                tapkCache.store("lower-segments",
+                    tapkCache.keyFor("lower-segments",
+                                     kw.finishHash()),
+                    writer.buf);
+                storeManifest(keys,segmentsOut.classCount);
+                std::cerr<<"aster build-t-apk: lower segment "
+                    "record "<<segmentsOut.steps.size()
+                    <<" step(s)\n";
+            }
+        }
+        if(!lowered)result=aster::tLowerProgram(merged);
+    }
     tapkTimer.mark("lower-t");
     for(const auto& note:result.notes)std::cerr<<"aster build-t-apk: note: "<<note<<"\n";
     if(placeholder){
-        for(const auto& t:trapTPlaceholderExternals(result.functions,true))
+        for(const auto& t:trapTPlaceholderExternals(result.functions,true)){
             std::cerr<<"aster build-t-apk: placeholder trap "<<t<<"\n";
+            // Trapped externals became defined: their segment
+            // content hash no longer describes the body, and the
+            // bootstrap defined-name fingerprint must see them.
+            size_t sp=t.find(' ');
+            std::string name=sp==std::string::npos?t:
+                t.substr(sp+1,t.find(' ',sp+1)==std::string::npos
+                    ?std::string::npos
+                    :t.find(' ',sp+1)-sp-1);
+            trapNames.push_back(name);
+        }
+        if(fnHashes.size()==result.functions.size()&&
+           !trapNames.empty()){
+            std::unordered_set<std::string> trapSet(
+                trapNames.begin(),trapNames.end());
+            for(size_t i=0;i<result.functions.size();i++)
+                if(trapSet.count(result.functions[i].name))
+                    fnHashes[i].clear();
+        }
     }
 
     // Split P3 records by consumer. Resource records are packaged
@@ -23496,6 +24329,13 @@ static int runBuildTApk(int argc,char**argv){
     // result fingerprint covers the ordered function names.
     std::vector<P7Peer> peers;
     std::string deriveCacheKey;
+    // Pre-derive function identity for fnHashes alignment.
+    std::vector<std::pair<std::string,bool>> deriveFnSnapshot;
+    if(lowerSegReplayed){
+        deriveFnSnapshot.reserve(result.functions.size());
+        for(const auto& fn:result.functions)
+            deriveFnSnapshot.push_back({fn.name,fn.external});
+    }
     {
         std::string deriveKey;
         bool deriveLoaded=false;
@@ -23606,6 +24446,14 @@ static int runBuildTApk(int argc,char**argv){
                             <<"\n";
                     }
                 if(valid){
+                    for(const auto& delta:cachedDerive.deltas){
+                        deriveDeltaIdx.push_back(delta.index);
+                        deriveDeltaExternal.push_back(
+                            {delta.name,delta.external});
+                    }
+                    for(const auto& fn:cachedDerive.appended)
+                        deriveAppendedNames.push_back({fn.name,fn.external});
+                    deriveErasedNames=cachedDerive.erased;
                     for(auto& delta:cachedDerive.deltas){
                         result.functions[delta.index].body=
                             std::move(delta.body);
@@ -23658,6 +24506,17 @@ static int runBuildTApk(int argc,char**argv){
             }
             std::cerr.rdbuf(oldCerr);
             std::cerr<<captured.str();
+            for(const auto& delta:deriveDeltas){
+                deriveDeltaIdx.push_back(delta.index);
+                deriveDeltaExternal.push_back(
+                    {delta.name,delta.external});
+            }
+            for(size_t i=result.functions.size()-appendedCount;
+                i<result.functions.size();i++)
+                deriveAppendedNames.push_back(
+                    {result.functions[i].name,
+                     result.functions[i].external});
+            deriveErasedNames=erased;
             if(!deriveKey.empty())
                 std::cerr<<"aster build-t-apk: cache "
                     "derive-peers miss "<<deriveKey.substr(0,8)
@@ -23688,6 +24547,39 @@ static int runBuildTApk(int argc,char**argv){
                 tapkCache.store("derive-peers",deriveKey,writer.buf);
             }
         }
+    }
+    // fnHashes alignment through derive: delta bodies changed
+    // (hash cleared, recomputed after log-strip), appended glue
+    // has no hash yet, erased externals drop out with their
+    // functions.
+    if(lowerSegReplayed&&
+       fnHashes.size()==deriveFnSnapshot.size()){
+        for(size_t idx:deriveDeltaIdx)
+            if(idx<fnHashes.size())fnHashes[idx].clear();
+        for(size_t i=0;i<deriveAppendedNames.size();i++)
+            fnHashes.push_back(std::string());
+        if(!deriveErasedNames.empty()){
+            std::set<std::string> erasedSet(
+                deriveErasedNames.begin(),
+                deriveErasedNames.end());
+            std::vector<std::string> kept;
+            kept.reserve(fnHashes.size());
+            for(size_t i=0;i<fnHashes.size();i++){
+                bool erasedFn=false;
+                if(i<deriveFnSnapshot.size())
+                    erasedFn=deriveFnSnapshot[i].second&&
+                        erasedSet.count(
+                            deriveFnSnapshot[i].first)>0;
+                // Appended glue sits after the erased
+                // placeholder externals and is never erased.
+                else erasedFn=false;
+                if(!erasedFn)kept.push_back(
+                    std::move(fnHashes[i]));
+            }
+            fnHashes=std::move(kept);
+        }
+        if(fnHashes.size()!=result.functions.size())
+            fnHashes.clear();
     }
     bool residentPeerDex=false;
     if(g_resident&&!deriveCacheKey.empty()){
@@ -25700,9 +26592,25 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
 
     // The classic Parser resets the process-global type tables; the
     // lowering result indexes structs through them, so save/restore.
-    auto savedStructs=g_structs;auto savedStructIndex=g_structIndex;
-    auto savedEnums=g_enums;auto savedEnumIndex=g_enumIndex;
-    auto savedEnumConsts=g_enumConsts;auto savedTypeAlias=g_typeAlias;
+    // Lazy capture (2026-12-16): copying the whole type tables
+    // on every build was pure waste when the bootstrap cache
+    // hits and no later TU parse runs; capture only before a
+    // parse that resets them. The bootstrap key below reads
+    // the live tables, which nothing mutates before it.
+    decltype(g_structs) savedStructs;
+    decltype(g_structIndex) savedStructIndex;
+    decltype(g_enums) savedEnums;
+    decltype(g_enumIndex) savedEnumIndex;
+    decltype(g_enumConsts) savedEnumConsts;
+    decltype(g_typeAlias) savedTypeAlias;
+    bool savedTablesCaptured=false;
+    auto captureSavedTables=[&](){
+        if(savedTablesCaptured)return;
+        savedStructs=g_structs;savedStructIndex=g_structIndex;
+        savedEnums=g_enums;savedEnumIndex=g_enumIndex;
+        savedEnumConsts=g_enumConsts;savedTypeAlias=g_typeAlias;
+        savedTablesCaptured=true;
+    };
     // Runtime TU (amalgamated common+r1..r8), parsed separately;
     // its type tables are snapshotted for its own compileProgram.
     std::string runtimeSource;
@@ -25754,6 +26662,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     size_t residentBootstrapFnCount=0;
     bool residentBootstrapPreStripped=false;
     size_t bootstrapFnBefore=result.functions.size();
+    size_t bootstrapFnEnd=bootstrapFnBefore;
     size_t bootstrapGlBefore=result.globals.size();
     if(tapkCache.enabled){
         CacheWriter kw;
@@ -25765,18 +26674,62 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             kw.str(prim.symbol);kw.str(prim.sourceName);
             cacheSer(kw,prim.params);cacheSer(kw,prim.ret);
         }
+        if(lowerSegActive){
+            // Defined-name set as segment fingerprints plus the
+            // trap/derive deltas that changed it after lowering;
+            // type tables hashed in parallel slices. Same
+            // distinguishing power as the walks below (a list
+            // combination may over-distinguish, never merge two
+            // different defined sets: every delta that flips a
+            // function between external and defined is listed).
+            kw.str("lower-seg-defined");
+            kw.str(lowerDefinedFp);
+            cacheSer(kw,trapNames);
+            kw.u32(static_cast<uint32_t>(
+                deriveDeltaExternal.size()));
+            for(const auto& delta:deriveDeltaExternal){
+                kw.str(delta.first);kw.boolean(delta.second);
+            }
+            kw.u32(static_cast<uint32_t>(
+                deriveAppendedNames.size()));
+            for(const auto& appended:deriveAppendedNames){
+                kw.str(appended.first);
+                kw.boolean(appended.second);
+            }
+            cacheSer(kw,deriveErasedNames);
+            size_t slices=8;
+            std::vector<std::string> sliceHashes(slices);
+            tapkParallelFor(slices,1,[&](size_t slice){
+                CacheWriter sw;
+                sw.startHash();
+                size_t begin=g_structs.size()*slice/slices;
+                size_t end=g_structs.size()*(slice+1)/slices;
+                for(size_t i=begin;i<end;i++)
+                    cacheSer(sw,g_structs[i]);
+                sliceHashes[slice]=sw.finishHash();
+            });
+            for(const auto& hash:sliceHashes)kw.str(hash);
+            cacheSer(kw,g_structIndex);
+            cacheSer(kw,g_enums);cacheSer(kw,g_enumIndex);
+            kw.u32(static_cast<uint32_t>(g_enumConsts.size()));
+            for(const auto& kv:g_enumConsts){
+                kw.str(kv.first);kw.i64(kv.second);
+            }
+            cacheSer(kw,g_typeAlias);
+        }else{
         std::set<std::string> definedNames;
         for(const auto& existing:result.functions)
             if(!existing.external)definedNames.insert(existing.name);
         kw.u32(static_cast<uint32_t>(definedNames.size()));
         for(const auto& name:definedNames)kw.str(name);
-        cacheSer(kw,savedStructs);cacheSer(kw,savedStructIndex);
-        cacheSer(kw,savedEnums);cacheSer(kw,savedEnumIndex);
-        kw.u32(static_cast<uint32_t>(savedEnumConsts.size()));
-        for(const auto& kv:savedEnumConsts){
+        cacheSer(kw,g_structs);cacheSer(kw,g_structIndex);
+        cacheSer(kw,g_enums);cacheSer(kw,g_enumIndex);
+        kw.u32(static_cast<uint32_t>(g_enumConsts.size()));
+        for(const auto& kv:g_enumConsts){
             kw.str(kv.first);kw.i64(kv.second);
         }
-        cacheSer(kw,savedTypeAlias);
+        cacheSer(kw,g_typeAlias);
+        }
         bootstrapKey=tapkCache.keyFor("bootstrap",kw.finishHash());
         tapkTimer.mark("bootstrap-key");
         // Resident daemon: the bootstrap AST is the single
@@ -25797,10 +26750,22 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 result.globals.reserve(
                     result.globals.size()+
                     rit->second.second.size());
+                size_t bootFnCount=rit->second.first.size();
                 for(auto& fn:rit->second.first)
                     result.functions.push_back(std::move(fn));
                 for(auto& g:rit->second.second)
                     result.globals.push_back(std::move(g));
+                if(fnHashes.size()==bootstrapFnBefore){
+                    auto hit2=g_resident->bootstrapFnHashes
+                        .find(bootstrapKey);
+                    if(hit2!=g_resident->bootstrapFnHashes.end()&&
+                       hit2->second.size()==bootFnCount)
+                        for(const auto& hash:hit2->second)
+                            fnHashes.push_back(hash);
+                    else
+                        for(size_t i=0;i<bootFnCount;i++)
+                            fnHashes.push_back(std::string());
+                }
                 if(sit!=g_resident->bootstrapStripped.end()){
                     residentBootstrapPreStripped=true;
                     residentBootstrapStripped=sit->second;
@@ -25819,10 +26784,14 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             if(residentIngestPayload(scratch,"bootstrap",
                                      bootstrapKey,payload)){
                 auto& entry=scratch.bootstrap[bootstrapKey];
+                size_t bootFnCount=entry.first.size();
                 for(auto& fn:entry.first)
                     result.functions.push_back(std::move(fn));
                 for(auto& g:entry.second)
                     result.globals.push_back(std::move(g));
+                if(fnHashes.size()==bootstrapFnBefore)
+                    for(size_t i=0;i<bootFnCount;i++)
+                        fnHashes.push_back(std::string());
                 bootstrapLoaded=true;
                 std::cerr<<"aster build-t-apk: cache bootstrap hit\n";
             }
@@ -25831,6 +26800,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     if(bootstrapLoaded){
         tapkTimer.mark("bootstrap-parse");
     }else{
+    captureSavedTables();
     Parser parser(bootstrap,false,"",nullptr,"<p4-bootstrap>");
     parser.parse();
     tapkTimer.mark("bootstrap-parse");
@@ -25923,6 +26893,13 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         tapkCache.store("bootstrap",bootstrapKey,payload);
     }
     }
+    bootstrapFnEnd=result.functions.size();
+    if(fnHashes.size()>bootstrapFnBefore&&
+       fnHashes.size()<bootstrapFnEnd)
+        fnHashes.clear();
+    else if(fnHashes.size()==bootstrapFnBefore)
+        while(fnHashes.size()<bootstrapFnEnd)
+            fnHashes.push_back(std::string());
     tapkTimer.mark("bootstrap-parse+merge");
     // Static-init by owner reachability (slim 2026-12-14):
     // __aster_init used to run every .t class's static-field
@@ -26036,9 +27013,80 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                      <<" owner(s), weak-called)\n";
     }
     tapkTimer.mark("static-init-group");
+    if(fnHashes.size()==bootstrapFnEnd)
+        while(fnHashes.size()<result.functions.size())
+            fnHashes.push_back(std::string());
     if(!debugLog){
         size_t stripped;
-        if(residentBootstrapPreStripped){
+        if(lowerSegReplayed){
+            // Replayed segments arrived pre-stripped; only
+            // re-lowered steps, derive deltas/appends, a
+            // non-resident bootstrap and static-init inits
+            // still need the walk. Count is exactly the full
+            // walk's.
+            stripped=lowerStrippedPre;
+            for(const auto& range:lowerStripRanges)
+                stripped+=p7StripLogRange(
+                    result.functions,range.first,range.second);
+            for(size_t idx:deriveDeltaIdx)
+                if(idx<bootstrapFnBefore)
+                    stripped+=p7StripLogRange(
+                        result.functions,idx,idx+1);
+            if(!deriveAppendedNames.empty()&&
+               bootstrapFnBefore>=deriveAppendedNames.size())
+                stripped+=p7StripLogRange(
+                    result.functions,
+                    bootstrapFnBefore-
+                        deriveAppendedNames.size(),
+                    bootstrapFnBefore);
+            if(residentBootstrapPreStripped)
+                stripped+=residentBootstrapStripped;
+            else
+                stripped+=p7StripLogRange(
+                    result.functions,bootstrapFnBefore,
+                    bootstrapFnEnd);
+            stripped+=p7StripLogRange(
+                result.functions,bootstrapFnEnd,
+                result.functions.size());
+        }else if(lowerSegActive&&!lowerSegReplayed){
+            if(residentBootstrapPreStripped)
+                stripped=residentBootstrapStripped+
+                    p7StripLogRange(result.functions,0,
+                                    bootstrapFnBefore)+
+                    p7StripLogRange(
+                        result.functions,
+                        bootstrapFnBefore+
+                            residentBootstrapFnCount,
+                        result.functions.size());
+            else
+                stripped=p7StripLogFunctions(result.functions);
+            // Recording build: hash every stripped body in
+            // parallel so codegen stores content-hash keys and
+            // the first replay build hits instead of missing
+            // every supplied hash once.
+            fnHashes.assign(result.functions.size(),
+                            std::string());
+            std::unordered_set<std::string> skipNames;
+            for(const auto& name:trapNames)
+                skipNames.insert(name);
+            for(const auto& delta:deriveDeltaExternal)
+                skipNames.insert(delta.first);
+            size_t appendedBegin=bootstrapFnBefore>=
+                    deriveAppendedNames.size()
+                ?bootstrapFnBefore-deriveAppendedNames.size()
+                :bootstrapFnBefore;
+            tapkParallelFor(result.functions.size(),256,
+                [&](size_t i){
+                    if(i>=appendedBegin&&i<bootstrapFnBefore)
+                        return;
+                    if(i>=bootstrapFnEnd)return;
+                    if(skipNames.count(
+                           result.functions[i].name))
+                        return;
+                    fnHashes[i]=
+                        fnContentHash(result.functions[i]);
+                });
+        }else if(residentBootstrapPreStripped){
             size_t bootCount=0;
             // Bootstrap segment is [bootstrapFnBefore,
             // bootstrapFnBefore+bootCount); static-init-group
@@ -26087,6 +27135,8 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     std::move(scratch.codegen[fnCodegenKey]);
         }
         fnCodegenCache.entries=&fnCodegenEntries;
+        if(fnHashes.size()==result.functions.size())
+            fnCodegenCache.contentHashes=&fnHashes;
     }
     tapkTimer.mark("codegen-entries-load");
     auto funcs=compileProgram(result.functions,result.globals,true,false,false,false,false,
@@ -26095,7 +27145,11 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     if(tapkCache.enabled){
         std::cerr<<"aster build-t-apk: cache program-codegen "
                  <<fnCodegenCache.hits<<" hit / "
-                 <<fnCodegenCache.misses<<" miss\n";
+                 <<fnCodegenCache.misses<<" miss";
+        if(fnCodegenCache.contentHashHits>0)
+            std::cerr<<" content-hash "
+                     <<fnCodegenCache.contentHashHits;
+        std::cerr<<"\n";
         if(fnCodegenCache.misses>0){
             // Hits were moved out of fnCodegenEntries into
             // funcs; take those from the output (orderedKeys
@@ -26222,6 +27276,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 }
             }
             if(!runtimeLoaded){
+                captureSavedTables();
                 Parser runtimeParser(runtimeSource,false,"",nullptr,
                                      "<td-runtime>");
                 runtimeParser.parse();
@@ -26302,6 +27357,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     }
                 }
             }
+            captureSavedTables();
             Parser regParser(source,false,"",nullptr,
                              "<p7-register>");
             regParser.parse();
@@ -28847,6 +29903,14 @@ static void residentRefreshStore(
                 continue;
             store.bootstrapStripped[entry.first] =
                 p7StripLogFunctions(entry.second.first);
+            // Content hashes for the codegen key, computed once
+            // here on the stripped bodies the child will compile.
+            std::vector<std::string> hashes;
+            hashes.reserve(entry.second.first.size());
+            for (const auto& fn : entry.second.first)
+                hashes.push_back(fnContentHash(fn));
+            store.bootstrapFnHashes[entry.first] =
+                std::move(hashes);
         }
     }
     // Build peer DEX classes once in the parent.
@@ -28913,6 +29977,7 @@ static std::string residentStatusJson(TResidentStore& store) {
         << ",\"bootstrap\":" << store.bootstrap.size()
         << ",\"codegen\":" << store.codegen.size()
         << ",\"jointLink\":" << store.jointLink.size()
+        << ",\"lowerSegments\":" << store.lowerSegments.size()
         << ",\"payloads\":" << store.payloads->size()
         << ",\"replay\":" << store.replay.size()
         << ",\"replayHits\":" << store.replayHits
