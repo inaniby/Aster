@@ -926,31 +926,6 @@ static void tapkParallelFor(size_t n, size_t minPerThread,
 // deterministic order sort (as the slot-name union already
 // did) or key by the stored id (intern table). Load factor
 // is capped at 1/2; reserve(want) sizes for `want` entries.
-static uint64_t flatStrHash(std::string_view s) {
-    uint64_t h = 0x9E3779B97F4A7C15ull ^
-                 (s.size() * 0xC2B2AE3D27D4EB4Full);
-    const uint8_t* p =
-        reinterpret_cast<const uint8_t*>(s.data());
-    size_t n = s.size(), i = 0;
-    for (; i + 8 <= n; i += 8) {
-        uint64_t w;
-        std::memcpy(&w, p + i, 8);
-        h ^= w;
-        h *= 0xBF58476D1CE4E5B9ull;
-        h ^= h >> 27;
-    }
-    if (i < n) {
-        uint64_t w = 0;
-        std::memcpy(&w, p + i, n - i);
-        h ^= w + 0x9E3779B97F4A7C15ull;
-        h *= 0xBF58476D1CE4E5B9ull;
-        h ^= h >> 27;
-    }
-    h ^= h >> 33;
-    h *= 0xC2B2AE3D27D4EB4Full;
-    h ^= h >> 29;
-    return h;
-}
 template <typename Key, typename Value>
 struct FlatHashMap {
     struct Slot {
@@ -1064,12 +1039,18 @@ struct CacheWriter {
     CacheHasher hasher;
     void startHash() {
         hashing = true;
-        buf.reserve(16384);
+        // 1 KB staging (cold codegen round 3): a per-function
+        // key serialisation is a few hundred bytes, and 13k
+        // writers each reserving 16 KB was allocator churn
+        // for buffer never touched. Larger streams grow by
+        // append and flush at the same 16 KB threshold; the
+        // hashed byte stream is unchanged.
+        buf.reserve(1024);
     }
     void startHashFrom(const CacheHasher& seed) {
         hashing = true;
         hasher = seed;
-        buf.reserve(16384);
+        buf.reserve(1024);
     }
     void flushHash() {
         if (!buf.empty()) {
@@ -3006,7 +2987,11 @@ struct FnCodegenCache {
     // the entries map holds moved-from values for these, so a
     // store-back must take them from the compiled output
     // (orderedKeys[i] <-> out[i]) instead of the map.
-    std::unordered_set<std::string> movedKeys;
+    // Flat view set (round 3): views into orderedKeys'
+    // strings (reserved before filling, so neither the
+    // vector nor the heap buffers move); the unordered_set
+    // copied every 32-char key into a node.
+    FlatStrMap<char> movedKeys;
     // Incremental traversal (2026-12-16): optional per-function
     // content hashes aligned with compileProgram's `functions`
     // input (empty string = no hash supplied). A supplied hash
@@ -3052,77 +3037,83 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
     // (extern globals, pointer/bool-return sets, the two
     // per-parameter flag maps -- 13k entries each) are gone;
     // pointerReturnFunctions stays for validateInit below.
-    std::unordered_map<std::string,size_t> arities;
-    std::unordered_set<std::string> globalNames,externFunctions,arrayGlobals,pointerReturnFunctions;
-    std::unordered_set<std::string> boolGlobals;
-    std::unordered_set<std::string> constGlobals;
-    std::unordered_map<std::string,uint32_t> arrayLengths;
-    std::unordered_map<std::string,std::vector<uint32_t>> arrayDims;
-    std::unordered_map<std::string,Ty> globalTypeMap,returnTypeMap;
-    std::unordered_map<std::string,std::vector<Ty>> argTypeMap;
-    std::unordered_map<std::string,FuncSig> globalFuncSigMap;
-    std::unordered_map<std::string,FuncSig> globalReturnFuncSigMap;
-    std::unordered_set<std::string> tlsGlobalNames;
-    std::unordered_map<std::string,FuncSig> returnFuncSigMap;
-    std::unordered_map<std::string,FuncSig> returnReturnFuncSigMap;
-    std::unordered_map<std::string,std::vector<ParamSig>> paramFuncSigMap;
+    // Flat string-view tables (round 3; see FlatStrMap):
+    // keys view Function/Global names, signature values
+    // point into those records. The records are not
+    // reordered or renamed during compileProgram (the
+    // synthetic-init tail only moves init statements out
+    // of globals), so the views outlive every reader.
+    FlatStrMap<size_t> arities;
+    FlatStrMap<char> globalNames,externFunctions,arrayGlobals,pointerReturnFunctions;
+    FlatStrMap<char> boolGlobals;
+    FlatStrMap<char> constGlobals;
+    FlatStrMap<uint32_t> arrayLengths;
+    FlatStrMap<const std::vector<uint32_t>*> arrayDims;
+    FlatStrMap<Ty> globalTypeMap,returnTypeMap;
+    FlatStrMap<const std::vector<Ty>*> argTypeMap;
+    FlatStrMap<const FuncSig*> globalFuncSigMap;
+    FlatStrMap<const FuncSig*> globalReturnFuncSigMap;
+    FlatStrMap<char> tlsGlobalNames;
+    FlatStrMap<const FuncSig*> returnFuncSigMap;
+    FlatStrMap<const FuncSig*> returnReturnFuncSigMap;
+    FlatStrMap<std::vector<ParamSig>> paramFuncSigMap;
     bool needInit=false;for(const auto& g:globals)if(!g.external&&g.runtimeInit)needInit=true;
     std::vector<const Function*> order;
     std::vector<size_t> orderIndex;
     if(sharedObject){for(size_t i=0;i<functions.size();i++)if(!functions[i].external){order.push_back(&functions[i]);orderIndex.push_back(i);}}
     else{for(size_t i=0;i<functions.size();i++)if(!functions[i].external&&functions[i].name=="main"){order.push_back(&functions[i]);orderIndex.push_back(i);}for(size_t i=0;i<functions.size();i++)if(!functions[i].external&&functions[i].name!="main"){order.push_back(&functions[i]);orderIndex.push_back(i);}}
     std::optional<Sema> sema;
-    // Signature tables in slices (cold codegen): building
-    // ~13 hash tables over 13k functions + 34k globals
-    // serially was a large serial slice of codegen-compile
-    // on the first miss. Slices build partial tables in
-    // parallel (reserved up front, so no rehash churn) and
-    // merge by node splice (unordered_map/set::merge into
-    // reserved destinations); maps merge last-slice-first
-    // so a duplicate name keeps the last definition, the
-    // serial operator[] result. Small programs keep the
-    // serial path (one slice, built in place).
-    struct SigTables {
-        std::unordered_map<std::string,size_t> arities;
-        std::unordered_set<std::string> globalNames,externFunctions,arrayGlobals,pointerReturnFunctions;
-        std::unordered_set<std::string> boolGlobals;
-        std::unordered_set<std::string> constGlobals;
-        std::unordered_map<std::string,uint32_t> arrayLengths;
-        std::unordered_map<std::string,std::vector<uint32_t>> arrayDims;
-        std::unordered_map<std::string,Ty> globalTypeMap,returnTypeMap;
-        std::unordered_map<std::string,std::vector<Ty>> argTypeMap;
-        std::unordered_map<std::string,FuncSig> globalFuncSigMap;
-        std::unordered_map<std::string,FuncSig> globalReturnFuncSigMap;
-        std::unordered_set<std::string> tlsGlobalNames;
-        std::unordered_map<std::string,FuncSig> returnFuncSigMap;
-        std::unordered_map<std::string,FuncSig> returnReturnFuncSigMap;
-        std::unordered_map<std::string,std::vector<ParamSig>> paramFuncSigMap;
-        void reserve(size_t fnCount,size_t glCount){
-            arities.reserve(fnCount);
-            returnTypeMap.reserve(fnCount);
-            argTypeMap.reserve(fnCount);
-            paramFuncSigMap.reserve(fnCount);
-            globalNames.reserve(glCount);
-            globalTypeMap.reserve(glCount);
-        }
-    };
-    auto buildSigSlice=[&](SigTables& t,size_t fnBegin,size_t fnEnd,
-                           size_t glBegin,size_t glEnd){
-        t.reserve(fnEnd-fnBegin,glEnd-glBegin);
-        for(size_t i=fnBegin;i<fnEnd;i++){
-            const auto& f=functions[i];
-            t.arities[f.name]=f.params.size();
-            if(f.returnPtr)t.pointerReturnFunctions.insert(f.name);
-            t.returnTypeMap[f.name]=f.retType;
-            t.argTypeMap[f.name]=f.paramTypes;
-            if(f.returnIsFunc)t.returnFuncSigMap[f.name]=f.returnFuncSig;
-            if(f.returnReturnIsFunc)t.returnReturnFuncSigMap[f.name]=f.returnReturnFuncSig;
+    // Signature tables built serially into flat maps
+    // (round 3): the sliced parallel build merged ~120k
+    // unordered_map nodes one rehash at a time on this
+    // thread, which cost more than the inserts it saved
+    // on a ~1.5-CPU VM. A flat insert is a hash, a probe
+    // and a slot store -- no node, no key copy -- so the
+    // serial build is the fast path now. Duplicate-name
+    // semantics match the old serial operator[] build
+    // exactly, table by table: value tables keep the
+    // last definition; flag-gated signature tables keep
+    // the last flagged definition (an unflagged duplicate
+    // clears nothing); sets are unions. paramFuncSig
+    // keeps an (empty) entry for every function so a
+    // duplicate's last definition wins there too.
+    auto ensureTables=[&](){
+        if(sema)return;
+        const size_t fnCap=functions.size();
+        const size_t glCap=globals.size();
+        const size_t subCap=4096;
+        arities.reserve(fnCap);
+        returnTypeMap.reserve(fnCap);
+        argTypeMap.reserve(fnCap);
+        paramFuncSigMap.reserve(fnCap);
+        externFunctions.reserve(fnCap<subCap?fnCap:subCap);
+        pointerReturnFunctions.reserve(fnCap<subCap?fnCap:subCap);
+        returnFuncSigMap.reserve(fnCap<subCap?fnCap:subCap);
+        returnReturnFuncSigMap.reserve(fnCap<subCap?fnCap:subCap);
+        globalNames.reserve(glCap);
+        globalTypeMap.reserve(glCap);
+        arrayGlobals.reserve(glCap<subCap?glCap:subCap);
+        boolGlobals.reserve(glCap<subCap?glCap:subCap);
+        constGlobals.reserve(glCap<subCap?glCap:subCap);
+        arrayLengths.reserve(glCap<subCap?glCap:subCap);
+        arrayDims.reserve(glCap<subCap?glCap:subCap);
+        globalFuncSigMap.reserve(glCap<subCap?glCap:subCap);
+        globalReturnFuncSigMap.reserve(glCap<subCap?glCap:subCap);
+        tlsGlobalNames.reserve(glCap<subCap?glCap:subCap);
+        for(const auto& f:functions){
+            arities.insertOrAssign(f.name,f.params.size());
+            if(f.returnPtr)pointerReturnFunctions.insert(f.name);
+            returnTypeMap.insertOrAssign(f.name,f.retType);
+            argTypeMap.insertOrAssign(f.name,&f.paramTypes);
+            if(f.returnIsFunc)
+                returnFuncSigMap.insertOrAssign(f.name,&f.returnFuncSig);
+            if(f.returnReturnIsFunc)
+                returnReturnFuncSigMap.insertOrAssign(f.name,&f.returnReturnFuncSig);
             // Only a function with a fn-typed parameter needs
             // the ParamSig vector; the entry itself stays (a
-            // duplicate name's last definition must win the
-            // merge) with an empty vector, which Sema reads
-            // exactly like the all-non-func vector.
-            auto& psSlot=t.paramFuncSigMap[f.name];
+            // duplicate name's last definition must win) with
+            // an empty vector, which Sema reads exactly like
+            // the all-non-func vector.
             bool anyFunc=false;
             for(size_t j=0;j<f.params.size()&&j<f.paramIsFunc.size();++j)
                 if(f.paramIsFunc[j]){anyFunc=true;break;}
@@ -3133,89 +3124,35 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
                         ps[j].isFunc=true;
                         ps[j].sig=j<f.paramFuncSig.size()?f.paramFuncSig[j]:FuncSig();
                     }
-                psSlot=std::move(ps);
-            }else psSlot.clear();
-            if(f.external)t.externFunctions.insert(f.name);
+                paramFuncSigMap.insertOrAssign(f.name,std::move(ps));
+            }else
+                paramFuncSigMap.insertOrAssign(f.name,
+                    std::vector<ParamSig>());
+            if(f.external)externFunctions.insert(f.name);
         }
-        for(size_t i=glBegin;i<glEnd;i++){
-            const auto& g=globals[i];
-            if(g.isConst)t.constGlobals.insert(g.name);
-            t.globalNames.insert(g.name);
-            if(g.isBool)t.boolGlobals.insert(g.name);
-            if(g.isArray){t.arrayGlobals.insert(g.name);t.arrayLengths[g.name]=g.dims[0];t.arrayDims[g.name]=g.dims;}
-            t.globalTypeMap[g.name]=g.ty;
-            if(g.isFunc)t.globalFuncSigMap[g.name]=g.funcSig;
-            if(g.returnIsFunc)t.globalReturnFuncSigMap[g.name]=g.returnFuncSig;
-            if(g.tls)t.tlsGlobalNames.insert(g.name);
-        }
-    };
-    auto ensureTables=[&](){
-        if(sema)return;
-        const size_t totalItems=functions.size()+globals.size();
-        const size_t slices=(totalItems>=4096&&tapkJobsCapped()>1)?8:1;
-        if(slices==1){
-            SigTables t;
-            buildSigSlice(t,0,functions.size(),0,globals.size());
-            arities=std::move(t.arities);
-            globalNames=std::move(t.globalNames);
-            externFunctions=std::move(t.externFunctions);
-            arrayGlobals=std::move(t.arrayGlobals);
-            pointerReturnFunctions=std::move(t.pointerReturnFunctions);
-            boolGlobals=std::move(t.boolGlobals);
-            constGlobals=std::move(t.constGlobals);
-            arrayLengths=std::move(t.arrayLengths);
-            arrayDims=std::move(t.arrayDims);
-            globalTypeMap=std::move(t.globalTypeMap);
-            returnTypeMap=std::move(t.returnTypeMap);
-            argTypeMap=std::move(t.argTypeMap);
-            globalFuncSigMap=std::move(t.globalFuncSigMap);
-            globalReturnFuncSigMap=std::move(t.globalReturnFuncSigMap);
-            tlsGlobalNames=std::move(t.tlsGlobalNames);
-            returnFuncSigMap=std::move(t.returnFuncSigMap);
-            returnReturnFuncSigMap=std::move(t.returnReturnFuncSigMap);
-            paramFuncSigMap=std::move(t.paramFuncSigMap);
-        }else{
-            std::vector<SigTables> parts(slices);
-            tapkParallelFor(slices,1,[&](size_t c){
-                buildSigSlice(parts[c],
-                    functions.size()*c/slices,
-                    functions.size()*(c+1)/slices,
-                    globals.size()*c/slices,
-                    globals.size()*(c+1)/slices);
-            });
-            arities.reserve(functions.size());
-            returnTypeMap.reserve(functions.size());
-            argTypeMap.reserve(functions.size());
-            paramFuncSigMap.reserve(functions.size());
-            globalNames.reserve(globals.size());
-            globalTypeMap.reserve(globals.size());
-            for(size_t ci=slices;ci-- >0;){
-                SigTables& t=parts[ci];
-                arities.merge(t.arities);
-                arrayLengths.merge(t.arrayLengths);
-                arrayDims.merge(t.arrayDims);
-                globalTypeMap.merge(t.globalTypeMap);
-                returnTypeMap.merge(t.returnTypeMap);
-                argTypeMap.merge(t.argTypeMap);
-                globalFuncSigMap.merge(t.globalFuncSigMap);
-                globalReturnFuncSigMap.merge(t.globalReturnFuncSigMap);
-                returnFuncSigMap.merge(t.returnFuncSigMap);
-                returnReturnFuncSigMap.merge(t.returnReturnFuncSigMap);
-                paramFuncSigMap.merge(t.paramFuncSigMap);
-                globalNames.merge(t.globalNames);
-                externFunctions.merge(t.externFunctions);
-                arrayGlobals.merge(t.arrayGlobals);
-                pointerReturnFunctions.merge(t.pointerReturnFunctions);
-                boolGlobals.merge(t.boolGlobals);
-                constGlobals.merge(t.constGlobals);
-                tlsGlobalNames.merge(t.tlsGlobalNames);
+        for(const auto& g:globals){
+            if(g.isConst)constGlobals.insert(g.name);
+            globalNames.insert(g.name);
+            if(g.isBool)boolGlobals.insert(g.name);
+            if(g.isArray){
+                arrayGlobals.insert(g.name);
+                arrayLengths.insertOrAssign(g.name,g.dims[0]);
+                arrayDims.insertOrAssign(g.name,&g.dims);
             }
+            globalTypeMap.insertOrAssign(g.name,g.ty);
+            if(g.isFunc)
+                globalFuncSigMap.insertOrAssign(g.name,&g.funcSig);
+            if(g.returnIsFunc)
+                globalReturnFuncSigMap.insertOrAssign(g.name,&g.returnFuncSig);
+            if(g.tls)tlsGlobalNames.insert(g.name);
         }
         // v0.23.21-dev: `load_ptr` yields a ptr (see exprYieldsPtr);
         // a program defining its own load_ptr shadows the intrinsic
         // and does not get the name inserted.
         if(!arities.count("load_ptr"))pointerReturnFunctions.insert("load_ptr");
-        if(needInit&&chainTail)arities[kInitNextSymbol]=0;
+        if(needInit&&chainTail)
+            arities.insertOrAssign(
+                std::string_view(kInitNextSymbol),0);
         // P3.1: type-check every emitted function first, in its
         // own pass (see Sema). Codegen keeps its own checks.
         sema.emplace(arities,globalNames,externFunctions,arrayGlobals,constGlobals,
@@ -3335,7 +3272,14 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
         // non-external names are a link error downstream either
         // way, and the emitted functions are identical.
         out.resize(order.size());
-        std::vector<std::string> keys(order.size());
+        // Keys land directly in orderedKeys (round 3): the
+        // separate vector was copied whole into it. Reserved
+        // for the synthetic-init key too, so movedKeys'
+        // views into these strings never dangle.
+        fnCache->orderedKeys.clear();
+        fnCache->orderedKeys.reserve(order.size()+1);
+        fnCache->orderedKeys.resize(order.size());
+        std::vector<std::string>& keys=fnCache->orderedKeys;
         std::vector<char> hit(order.size(),0);
         std::vector<std::string> collisions(order.size());
         const auto& entries=*fnCache->entries;
@@ -3353,11 +3297,16 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
                 fw.str(*supplied);
                 keys[i]=fw.finishHash();
             }else keys[i]=fnCacheKey(*f);
-            auto it=entries.find(keys[i]);
-            if(it!=entries.end()&&it->second.name==f->name){
-                hit[i]=1;
-            }else if(it!=entries.end()){
-                collisions[i]=it->second.name;
+            // Cold build: entries is empty, every lookup is a
+            // guaranteed miss -- skip hashing 13k keys into
+            // an empty map (round 3).
+            if(!entries.empty()){
+                auto it=entries.find(keys[i]);
+                if(it!=entries.end()&&it->second.name==f->name){
+                    hit[i]=1;
+                }else if(it!=entries.end()){
+                    collisions[i]=it->second.name;
+                }
             }
         });
         if(fnCache->contentHashes)
@@ -3365,7 +3314,6 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
                 if(orderIndex[i]<fnCache->contentHashes->size()&&
                    !(*fnCache->contentHashes)[orderIndex[i]].empty())
                     fnCache->contentHashHits++;
-        fnCache->orderedKeys=keys;
         // Move hits out of the entries map instead of copying
         // every CompiledFunction (code + relocs + debug rows):
         // the caller owns the map for this build only, and a
@@ -3373,15 +3321,16 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
         // FnCodegenCache::movedKeys). Duplicate keys copy from
         // the first slot that took the entry.
         {
-            std::unordered_map<std::string,size_t> firstSlot;
+            FlatStrMap<size_t> firstSlot;
+            firstSlot.reserve(order.size()<4096?order.size():4096);
             for(size_t i=0;i<order.size();i++){
                 if(!hit[i])continue;
-                auto dup=firstSlot.find(keys[i]);
-                if(dup!=firstSlot.end()){
-                    out[i]=out[dup->second];
+                const size_t* dup=firstSlot.find(keys[i]);
+                if(dup){
+                    out[i]=out[*dup];
                     continue;
                 }
-                firstSlot.emplace(keys[i],i);
+                firstSlot.insertOrAssign(keys[i],i);
                 auto it=fnCache->entries->find(keys[i]);
                 out[i]=std::move(it->second);
                 fnCache->movedKeys.insert(keys[i]);
@@ -3523,21 +3472,23 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
                 // initializers are signature-checked (see Sema).
                 if(g.isFunc)
                     sema->checkPtrSig(&g.funcSig,*chk.expr,
-                        "type mismatch initializing global '"+g.name+"'");
+                        Sema::What{"type mismatch initializing global '",g.name,"'"});
                 if(g.isFunc&&g.returnIsFunc)
                     sema->checkReturnPtrSig(&g.returnFuncSig,*chk.expr,
-                        "type mismatch initializing global '"+g.name+"'");
+                        Sema::What{"type mismatch initializing global '",g.name,"'"});
             }
         };
         if(fnCache&&fnCache->entries){
             std::string key=fnCacheKey(init);
             fnCache->orderedKeys.push_back(key);
+            const std::string& storedKey=
+                fnCache->orderedKeys.back();
             auto it=fnCache->entries->find(key);
             if(it!=fnCache->entries->end()&&
                it->second.name==init.name){
                 fnCache->hits++;
                 out.push_back(std::move(it->second));
-                fnCache->movedKeys.insert(key);
+                fnCache->movedKeys.insert(storedKey);
                 return out;
             }
             fnCache->misses++;
