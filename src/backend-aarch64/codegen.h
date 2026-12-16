@@ -3187,18 +3187,15 @@ struct Codegen {
         int ca=temp(),cb=temp();
         emit(0xeb00001fu|(uint32_t(b)<<16)|(uint32_t(a)<<5)); // CMP Xa, Xb
         const size_t sameAddress=code.size();emit(0);
-        emit(cmpZeroX(a));
-        const size_t nullA=code.size();emit(0);
-        emit(cmpZeroX(b));
-        const size_t nullB=code.size();emit(0);
+        const size_t nullA=code.size();emit(0);   // CBZ Xa (volume3)
+        const size_t nullB=code.size();emit(0);   // CBZ Xb
 
         const size_t loop=code.size();
         emit(0x39400000u|(uint32_t(a)<<5)|uint32_t(ca)); // LDRB Wca, [Xa]
         emit(0x39400000u|(uint32_t(b)<<5)|uint32_t(cb)); // LDRB Wcb, [Xb]
         emit(0x6b00001fu|(uint32_t(cb)<<16)|(uint32_t(ca)<<5)); // CMP Wca, Wcb
         const size_t differentByte=code.size();emit(0);
-        emit(cmpZero(ca));
-        const size_t terminator=code.size();emit(0);
+        const size_t terminator=code.size();emit(0);   // CBZ Wca
         emit(addImm(a,a,1));
         emit(addImm(b,b,1));
         const size_t repeat=code.size();emit(0);
@@ -3211,10 +3208,10 @@ struct Codegen {
         emit(movInt(a,e.k==Expr::Ne?0u:1u));
         const size_t done=code.size();
         patchCond(sameAddress,0,equal);
-        patchCond(nullA,0,different);
-        patchCond(nullB,0,different);
+        patchCond(nullA,cbzCond(a,true,false),different);
+        patchCond(nullB,cbzCond(b,true,false),different);
         patchCond(differentByte,1,different);
-        patchCond(terminator,0,equal);
+        patchCond(terminator,cbzCond(ca,false,false),equal);
         patchBranch(differentDone,done);
         releaseTemp(cb);releaseTemp(ca);releaseTemp(b);
         return a;
@@ -3292,12 +3289,11 @@ struct Codegen {
             int t=temp();
             emit(movInt(t,isAnd?0:1));   // the result when the left operand decides it
             int a=genBool(*e.a);
-            emit(cmpZero(a));            // CMP wa, #0
-            size_t jump=code.size();emit(0);
+            size_t jump=code.size();emit(0);   // CBZ/CBNZ wa (volume3)
             int b=genBool(*e.b);
             emit(0x2a0003e0u|(uint32_t(b)<<16)|uint32_t(t)); // MOV Wt, Wb
             releaseTemp(b);
-            patchCond(jump,isAnd?0:1,code.size());  // && : branch on eq (left is false)
+            patchCond(jump,cbzCond(a,false,!isAnd),code.size());  // && : branch when left is false
             releaseTemp(a);                          // || : branch on ne (left is true)
             return t;
         }
@@ -3363,10 +3359,10 @@ struct Codegen {
             }
             if(ta.isString||tb.isString){
                 int value=genBool(c);
-                emit(cmpZero(value));
-                releaseTemp(value);
                 at=code.size();emit(0);
-                return 0; // string comparison is materialized, then false branches on EQ
+                const int cond=cbzCond(value,false,false);
+                releaseTemp(value);
+                return cond; // materialized 0/1, branch when false
             }
             // Same width rule as genBool above: a constant side that does not
             // fit in 32 bits makes the comparison 64-bit, and the operand is
@@ -3374,6 +3370,15 @@ struct Codegen {
             const bool wide=tyIs64(ta)||tyIs64(tb)||constExceedsI32(*c.a)||constExceedsI32(*c.b);
             const Ty cmpTy=wide?Ty::I64:promoteInt(ta,tb);
             int a=gen(*c.a,cmpTy);
+            // Volume3: == / != against the literal 0 (the null
+            // check shape) branches with CBZ/CBNZ directly; the
+            // false branch is CBNZ for == and CBZ for !=.
+            if((c.k==Expr::Eq||c.k==Expr::Ne)&&isZeroLiteral(*c.b)){
+                at=code.size();emit(0);
+                const int cond=cbzCond(a,wide,c.k==Expr::Eq);
+                releaseTemp(a);
+                return cond;
+            }
             if(!emitCmpLiteral(a,*c.b,wide)){
                 int b=gen(*c.b,cmpTy);
                 emit((wide?0xeb00001fu:0x6b00001fu)|((uint32_t(b)&0x1f)<<16)|((uint32_t(a)&0x1f)<<5));releaseTemp(b);
@@ -3384,24 +3389,50 @@ struct Codegen {
         }
         const Ty t=exprType(c);
         if(t==Ty::Bool){
-            int r=genBool(c);emit(cmpZero(r));releaseTemp(r);
+            int r=genBool(c);
             at=code.size();emit(0);
-            return 0;                            // branch on eq: the bool expression is false
+            const int cond=cbzCond(r,false,false);
+            releaseTemp(r);
+            return cond;                         // CBZ: the bool expression is false
         }
         // v0.23.25-dev: an integer condition. Zero is false, anything else is
         // true — C's rule, and the only coercion the language performs
         // anywhere: it exists at control-flow conditions and nowhere else.
         if(tyIsInteger(t)){
             int r=gen(c,t);
-            emit(tyIs64(t)?cmpZeroX(r):cmpZero(r));releaseTemp(r);
             at=code.size();emit(0);
-            return 0;                            // branch on eq: the integer is zero
+            const int cond=cbzCond(r,tyIs64(t),false);
+            releaseTemp(r);
+            return cond;                         // CBZ: the integer is zero
         }
         throw Error("condition must be a comparison, a bool expression, or an integer");
     }
     static uint32_t branchCond(int cond,int from,int to){int32_t delta=to-from;if(delta<-(1<<18)||delta>=(1<<18))throw Error("conditional branch out of range");return 0x54000000u|((uint32_t(delta)&0x7ffffu)<<5)|uint32_t(cond);}
     static uint32_t branch(int from,int to){int32_t delta=to-from;if(delta<-(1<<25)||delta>=(1<<25))throw Error("branch out of range");return 0x14000000u|(uint32_t(delta)&0x03ffffffu);}
-    void patchCond(size_t at,int cond,size_t target){code[at]=branchCond(cond,(int)at,(int)target);}
+    // Volume3: a test against zero branches in one instruction
+    // (CBZ/CBNZ, ARM ARM C4.2: sf | 011010 | op | imm19 | Rt)
+    // instead of CMP #0 + B.cond. The condition channel packs
+    // it as 32 + reg + (wide ? 64 : 0) + (nonzero ? 128 : 0);
+    // patchCond is the only decoder. Flags are dead at every
+    // site that uses it (the CMP existed only for this branch),
+    // which is why this lives in codegen, not a peephole.
+    static int cbzCond(int reg,bool wide,bool nonzero){
+        return 32+(reg&31)+(wide?64:0)+(nonzero?128:0);
+    }
+    void patchCond(size_t at,int cond,size_t target){
+        if(cond>=32){
+            const int reg=cond&31;
+            const bool wide=(cond&64)!=0,nonzero=(cond&128)!=0;
+            const int32_t delta=(int32_t)target-(int32_t)at;
+            if(delta<-(1<<18)||delta>=(1<<18))
+                throw Error("conditional branch out of range");
+            code[at]=(wide?0xb4000000u:0x34000000u)|
+                     (nonzero?0x01000000u:0u)|
+                     ((uint32_t(delta)&0x7ffffu)<<5)|uint32_t(reg);
+            return;
+        }
+        code[at]=branchCond(cond,(int)at,(int)target);
+    }
     void patchBranch(size_t at,size_t target){code[at]=branch((int)at,(int)target);}
     std::vector<size_t> epilogueAdds;
     // v0.23.77-dev: the frame is sized per function. Two words carry the SUB SP
@@ -4086,19 +4117,23 @@ struct Codegen {
                     // types, X for i64/u64, exactly as emitCondition picks
                     // for a comparison of the same operands. A small
                     // case literal rides the CMP immediate (size2).
-                    if(!emitCmpLiteral(a,*s.caseExprs[i],tyIs64(subjTy))){
+                    // Volume3: case 0 skips with CBNZ, no CMP.
+                    const bool caseZero=isZeroLiteral(*s.caseExprs[i]);
+                    if(!caseZero&&!emitCmpLiteral(a,*s.caseExprs[i],tyIs64(subjTy))){
                         int b=gen(*s.caseExprs[i],subjTy);
                         emit((tyIs64(subjTy)?0xeb00001fu:0x6b00001fu)|((uint32_t(b)&0x1f)<<16)|((uint32_t(a)&0x1f)<<5));
                         releaseTemp(b);
                     }
+                    const int skipCond=caseZero
+                        ?cbzCond(a,tyIs64(subjTy),true):1;
                     releaseTemp(a);
                     // The chain is an if-style "branch on mismatch": B.NE (cond
                     // 1) skips this case's body to the next case, and the body
                     // falls through into the chain when the subject matches.
-                    size_t skip=code.size();emit(0);          // patched to B.NE, once the body's end is known
+                    size_t skip=code.size();emit(0);          // patched to B.NE/CBNZ, once the body's end is known
                     block(s.caseBodies[i],true);
                     toEnds.push_back(code.size());emit(0);    // the body's end jumps to the exit
-                    patchCond(skip,1,code.size());            // cond 1 is NE: subject != this case value, skip the body
+                    patchCond(skip,skipCond,code.size());     // subject != this case value, skip the body
                 }
                 if(s.hasDefault)block(s.elseBody,true);
                 for(size_t at:toEnds)patchBranch(at,code.size());

@@ -575,8 +575,12 @@ std::vector<uint8_t> generateAxml(const Decl& decl) {
             "android.app.lib_name meta-data");
 
     std::string label = decl.label.empty() ? decl.packageName : decl.label;
+    // Volume3: the relative form ".TieDirectActivity" (the
+    // platform expands it against the manifest package, the
+    // aapt2 default spelling) keeps the package prefix out of
+    // the AXML string pool a second time.
     std::string mainActivityName =
-        decl.hasCode ? decl.packageName + ".TieDirectActivity"
+        decl.hasCode ? ".TieDirectActivity"
                      : "android.app.NativeActivity";
 
     Node root = makeNode("manifest");
@@ -873,6 +877,19 @@ std::vector<uint8_t> generateAxml(const Decl& decl) {
         }
     }
 
+    // Volume3: prepareComponentsUnder expanded the generated
+    // main activity to the full class name; restore the
+    // relative spelling for the encoded manifest (duplicate
+    // detection above already ran on the expanded form, so a
+    // user component colliding with the main activity still
+    // errors by its full name).
+    if (decl.hasCode)
+        for (Node& child : application.children)
+            if (child.name == "activity" &&
+                child.attribute("android:name") ==
+                    decl.packageName + ".TieDirectActivity")
+                setAttribute(child, "android:name",
+                             ".TieDirectActivity");
     for (const Node& q : queries.children) {
         if (q.name != "package" && q.name != "intent" &&
             q.name != "provider")

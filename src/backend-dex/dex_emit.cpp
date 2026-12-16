@@ -677,6 +677,11 @@ DexFile emitDexFile(const std::vector<DexClass>& classes,
             }
         }
     }
+    // Volume3: byte-identical code items share one offset
+    // (DEX format: class_data code_off is just an offset; the
+    // map list counts emitted items, not methods). The empty
+    // event stubs a peer class carries are the common case.
+    std::map<std::string, uint32_t> codeItemOffsets;
     for (size_t order = 0; order < classOrder.size(); ++order) {
         const DexClass& cls = classes[classOrder[order]];
         for (const DexMethod& method : cls.methods) {
@@ -725,13 +730,13 @@ DexFile emitDexFile(const std::vector<DexClass>& classes,
                 }
             }
 
-            w.align4();
-            if (map.entries.count(0x2001) == 0) map.note(0x2001, w.pos(), 0);
-            map.entries[0x2001].first += 1;
-            pieces[order].codeOffsets[&method] = w.pos();
-            w.u16(method.registersSize);
-            w.u16(method.insSize);
-            w.u16(method.outsSize);
+            // Serialize into a side buffer first so identical
+            // items dedup by exact bytes (header, insns, tries,
+            // handler list, debug offset all included).
+            Writer item;
+            item.u16(method.registersSize);
+            item.u16(method.insSize);
+            item.u16(method.outsSize);
             // Normalize possibly nested/overlapping try ranges into
             // disjoint segments: at each boundary segment the handler
             // list is every covering entry in model order (first
@@ -781,12 +786,12 @@ DexFile emitDexFile(const std::vector<DexClass>& classes,
             if (tries.size() > 0xFFFF)
                 detail::fail("too many try blocks in " + cls.binaryName +
                              "." + method.name);
-            w.u16(static_cast<uint32_t>(tries.size()));
-            w.u32(debugOff);
-            w.u32(static_cast<uint32_t>(code.size()));
-            for (uint16_t unit : code) w.u16(unit);
+            item.u16(static_cast<uint32_t>(tries.size()));
+            item.u32(debugOff);
+            item.u32(static_cast<uint32_t>(code.size()));
+            for (uint16_t unit : code) item.u16(unit);
             if (!tries.empty()) {
-                if (code.size() % 2) w.u16(0);
+                if (code.size() % 2) item.u16(0);
                 // Handler list bytes first, to compute handler offsets.
                 Writer handlers;
                 std::vector<uint32_t> handlerOffsets;
@@ -810,11 +815,26 @@ DexFile emitDexFile(const std::vector<DexClass>& classes,
                     if (handlerOffsets[i] > 0xFFFF)
                         detail::fail("handler list too large in " +
                                      cls.binaryName + "." + method.name);
-                    w.u32(tries[i]->startAddress);
-                    w.u16(insnCount);
-                    w.u16(handlerOffsets[i]);
+                    item.u32(tries[i]->startAddress);
+                    item.u16(insnCount);
+                    item.u16(handlerOffsets[i]);
                 }
-                w.raw(handlers.bytes.data(), handlers.bytes.size());
+                item.raw(handlers.bytes.data(), handlers.bytes.size());
+            }
+            std::string key(
+                reinterpret_cast<const char*>(item.bytes.data()),
+                item.bytes.size());
+            auto dup = codeItemOffsets.find(key);
+            if (dup != codeItemOffsets.end()) {
+                pieces[order].codeOffsets[&method] = dup->second;
+            } else {
+                w.align4();
+                if (map.entries.count(0x2001) == 0)
+                    map.note(0x2001, w.pos(), 0);
+                map.entries[0x2001].first += 1;
+                pieces[order].codeOffsets[&method] = w.pos();
+                codeItemOffsets[std::move(key)] = w.pos();
+                w.raw(item.bytes.data(), item.bytes.size());
             }
         }
     }

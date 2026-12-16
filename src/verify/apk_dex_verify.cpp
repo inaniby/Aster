@@ -2913,6 +2913,12 @@ ManifestInfo verifyAxml(Checker& ck, const std::vector<uint8_t>& bytes) {
     ck.pass(name + " hasCode",
             std::string(mi.hasCode ? "true" : "false") +
                 (mi.hasCodeSeen ? "" : " (default, attribute absent)"));
+    // android.app.lib_name is the NativeActivity contract
+    // marker: the platform loads that library and looks up
+    // ANativeActivity_onCreate, whether the activity class is
+    // android.app.NativeActivity itself or an app subclass
+    // (the native carrier's TieDirectActivity).
+    if (!mi.libName.empty()) mi.nativeActivity = true;
     if (mi.nativeActivity)
         ck.check(name + " lib_name meta-data", !mi.libName.empty(),
                  mi.libName.empty()
@@ -3360,6 +3366,37 @@ bool isSystemSymbol(const std::string& sym) {
 bool isSystemLibrary(const std::string& lib) {
     return lib == "libc.so" || lib == "libm.so" || lib == "libdl.so" ||
            lib == "liblog.so" || lib == "libandroid.so";
+}
+
+// Which NDK system library provides a symbol (NDK library
+// ownership, volume3): __android_log* is liblog, the A*
+// native APIs are libandroid, dl* is libdl, the libm math
+// entry points are libm, everything else here is libc. A
+// DT_NEEDED entry no strong undefined symbol derives from is
+// dead weight the loader still maps at dlopen; a derived
+// library missing from DT_NEEDED is a cannot-locate-symbol
+// abort. Both directions fail by name below.
+std::string providerLibraryFor(const std::string& sym) {
+    auto starts = [&](const char* prefix) {
+        return sym.rfind(prefix, 0) == 0;
+    };
+    if (starts("__android_log")) return "liblog.so";
+    if (starts("A") && sym.size() > 1 &&
+        sym[1] >= 'A' && sym[1] <= 'Z')
+        return "libandroid.so";
+    if (sym == "dlopen" || sym == "dlsym" || sym == "dlclose" ||
+        sym == "dlerror" || sym == "dladdr" ||
+        sym == "dl_iterate_phdr")
+        return "libdl.so";
+    static const char* const kMath[] = {
+        "sin", "cos", "tan", "sqrt", "pow", "exp", "log",
+        "log10", "fabs", "floor", "ceil", "fmod", "atan",
+        "asin", "acos", "atan2", "sinh", "cosh", "tanh",
+        "hypot", "round", "trunc", "lrintf", "lrint",
+        "llrint", "llrintf", nullptr};
+    for (int i = 0; kMath[i]; i++)
+        if (sym == kMath[i]) return "libm.so";
+    return "libc.so";
 }
 
 // ------------------------------------------------------------------
@@ -4359,7 +4396,8 @@ void verifyHal(Checker& ck, const Bytes& b, const std::string& name,
 void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
                const std::string& entryName,
                const HalExpect& halExpect,
-               const std::string& packageName = "") {
+               const std::string& packageName = "",
+               bool manifestNativeActivity = false) {
     Bytes b{bytes.data(), bytes.size()};
     std::string name = "elf[" + entryName + "]";
     bool identOk = b.n >= 64 && b.tag(0, "\x7f""ELF", 4) && b.u8(4) == 2 &&
@@ -4487,6 +4525,40 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
             symCount = idx + 1;
         }
     }
+    // The GNU hash walk above counts only hashed symbols
+    // (defined globals); undefined imports can sit past them
+    // in .dynsym and were invisible to the undefined-symbol
+    // check (volume3: it reported "0 undefined strong" on a
+    // package importing dlopen/malloc/...). ELF spec routes
+    // to the true count: the SHT_DYNSYM section header
+    // (sh_size/sh_entsize) when sections exist, and the
+    // highest symbol index any relocation references.
+    if (shOk) {
+        for (uint16_t i = 0; i < shNum; i++) {
+            size_t p = size_t(shOff) + size_t(i) * shEntSize;
+            if (b.u32(p + 4) != 11) continue;  // SHT_DYNSYM
+            uint64_t addr = b.u64(p + 16);
+            uint64_t size = b.u64(p + 32);
+            uint64_t entsize = b.u64(p + 56);
+            if (addr == symtabVa && entsize >= 24 &&
+                size / entsize > symCount)
+                symCount = size / entsize;
+        }
+    }
+    {
+        auto scanRela = [&](uint64_t va, uint64_t sz, uint64_t ent) {
+            uint64_t off = 0;
+            if (!va || !sz || ent < 24 || !vaddrToOff(va, off))
+                return;
+            for (uint64_t p = off; p + 24 <= off + sz; p += ent) {
+                if (!b.ok(size_t(p), 24)) break;
+                uint64_t idx = b.u64(size_t(p) + 8) >> 32;
+                if (idx + 1 > symCount) symCount = idx + 1;
+            }
+        };
+        scanRela(relaVa, relaSz, relaEnt);
+        scanRela(jmprelVa, pltrelSz, relaEnt);
+    }
     std::vector<std::string> defined;
     std::vector<ElfSym> elfSyms;  // index-aligned with dynsym
     std::vector<std::string> undefinedStrong;
@@ -4567,18 +4639,26 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
         std::set<std::string> definedSet(defined.begin(),
                                          defined.end());
         static const char* const kMethods[] = {
-            "nativeOnActivityCreate", "nativeOnStart",
-            "nativeOnDestroy", "nativeOnTouchEvent",
-            "nativeOnKeyEvent", "nativeOnPermissionResult",
-            "nativeOnActivityResult", "nativeOnTaskEvent",
-            "nativeOnBroadcast", "nativeOnUiResume",
-            "nativeOnFrame", "nativeOnResume", "nativeOnPause",
-            "nativeOnStop", "nativeOnRestart",
-            "nativeOnBackPressed",
-            "nativeOnConfigurationChanged",
-            "nativeOnCreateOptionsMenu",
-            "nativeOnOptionsItemSelected"};
-        std::vector<std::string> roots = {"ANativeActivity_onCreate"};
+            "n0", "n1",
+            "n2", "n3",
+            "n4", "n5",
+            "n6", "n7",
+            "n8", "n9",
+            "na", "nb", "nc",
+            "nd", "ne",
+            "nf",
+            "ng",
+            "nh",
+            "ni"};
+        // Volume3: ANativeActivity_onCreate is a platform
+        // lookup only when the manifest declares
+        // android.app.NativeActivity (AndroidManifest.xml
+        // activity android:name, parsed above from AXML); on
+        // the activity carrier the export is dead weight and
+        // must be absent, not merely unrequired.
+        std::vector<std::string> roots;
+        if (manifestNativeActivity)
+            roots.push_back("ANativeActivity_onCreate");
         if (definedSet.count("td_hal_targets"))
             roots.push_back("JNI_OnLoad");
         if (!packageName.empty())
@@ -4590,20 +4670,43 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
         for (auto& r : roots)
             if (definedSet.count(r)) present++;
             else missing += (missing.empty() ? "" : ", ") + r;
+        // A whole-library build (--export-all/--no-gc-sections)
+        // legitimately exports every internal symbol including
+        // the stub; the dead-entry rule judges only the
+        // export-restricted shape, where every defined dynsym
+        // is a platform lookup name (Java_*, JNI_OnLoad,
+        // ANativeActivity_onCreate).
+        bool exportRestricted = true;
+        for (const auto& d : defined)
+            if (d.rfind("Java_", 0) != 0 && d != "JNI_OnLoad" &&
+                d != "ANativeActivity_onCreate")
+                exportRestricted = false;
+        const bool deadNativeEntry =
+            !manifestNativeActivity && exportRestricted &&
+            definedSet.count("ANativeActivity_onCreate");
         if (!symOk)
             ck.fail(name + " gc entry roots",
                     "dynsym unreadable; entry roots cannot be checked");
-        else if (present == 0)
+        else if (present == 0 && !manifestNativeActivity &&
+                 !deadNativeEntry)
             ck.pass(name + " gc entry roots",
                     "no carrier entry exports (plain library, "
                     "reported)");
         else
-            ck.check(name + " gc entry roots", missing.empty(),
-                     missing.empty()
-                         ? num(roots.size()) +
-                               " entry root(s) defined in dynsym"
-                         : "missing from dynsym: " + missing +
-                               " (platform name lookup would fail)");
+            ck.check(name + " gc entry roots",
+                     missing.empty() && !deadNativeEntry,
+                     deadNativeEntry
+                         ? "ANativeActivity_onCreate exported but "
+                           "the manifest declares no "
+                           "android.app.NativeActivity (dead "
+                           "entry stub shipped)"
+                         : missing.empty()
+                               ? num(roots.size()) +
+                                     " entry root(s) defined in "
+                                     "dynsym"
+                               : "missing from dynsym: " + missing +
+                                     " (platform name lookup "
+                                     "would fail)");
     }
     // Undefined strong symbols must be resolvable from DT_NEEDED.
     // When every needed library is one of the five system libraries,
@@ -4653,6 +4756,42 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
                       "fail with cannot locate symbol)";
         }
         ck.check(name + " undefined symbols", bad.empty(), detail);
+        // DT_NEEDED exactness (volume3): the needed set must be
+        // exactly the provider libraries of the strong
+        // undefined symbols. Only judged when every needed
+        // library is a system library; a bundled dependency
+        // may legitimately be needed for its constructors.
+        if (allSystem) {
+            std::set<std::string> derived, have(needed.begin(),
+                                                needed.end());
+            for (const auto& sym : undefinedStrong)
+                if (sym.rfind("__aster_", 0) != 0)
+                    derived.insert(providerLibraryFor(sym));
+            std::string extra, missingLib;
+            for (const auto& lib : have)
+                if (!derived.count(lib))
+                    extra += (extra.empty() ? "" : ", ") + lib;
+            for (const auto& lib : derived)
+                if (!have.count(lib))
+                    missingLib +=
+                        (missingLib.empty() ? "" : ", ") + lib;
+            ck.check(name + " DT_NEEDED exact",
+                     extra.empty() && missingLib.empty(),
+                     extra.empty() && missingLib.empty()
+                         ? "DT_NEEDED (" + neededList +
+                               ") is exactly the provider set of "
+                               "the strong undefined symbols"
+                         : std::string("DT_NEEDED (") + neededList +
+                               ")" +
+                               (extra.empty()
+                                    ? ""
+                                    : "; no undefined symbol needs " +
+                                          extra) +
+                               (missingLib.empty()
+                                    ? ""
+                                    : "; undefined symbols need " +
+                                          missingLib));
+        }
     }
     // TLS relocation model must be dlopen-safe on bionic, in the exact
     // form a reference linker emits (NDK clang arm64 TLSDESC, checked
@@ -5968,7 +6107,7 @@ Report verifyApk(const std::string& path,
                     // class declares no other native overload
                     // of that name). Lazy peer registration
                     // (nativeRegister) and the carrier
-                    // fallbacks (nativeOnStart/nativeOnFrame
+                    // fallbacks (n1/na
                     // on the native carrier, whose HAL driver
                     // carries no dispatch table) bind this
                     // way; the string evidence above covers
@@ -6096,7 +6235,7 @@ Report verifyApk(const std::string& path,
         if (!endsWith(e.name, ".so")) continue;
         anySo = true;
         if (e.dataOk) verifyElf(ck, e.data, e.name, halExpect,
-                                mi.packageName);
+                                mi.packageName, mi.nativeActivity);
         else ck.fail("elf[" + e.name + "]", "entry data unreadable");
     }
     if (!anySo) {

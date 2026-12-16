@@ -32,16 +32,16 @@ struct TdHalDispatchTable {
 // create=1 permission=2 activity-result=3 broadcast=4 key=5/6
 // touch=7/8/9; ui-resume/frame are HAL-internal, event 0).
 let g_td_hal_dispatch_table: TdHalDispatchTable = TdHalDispatchTable {
-    TdHalDispatchEntry { "nativeOnActivityCreate", "(Landroid/app/Activity;)V", 1 },
-    TdHalDispatchEntry { "nativeOnPermissionResult", "(JI[Ljava/lang/String;[I)V", 2 },
-    TdHalDispatchEntry { "nativeOnActivityResult", "(JIILandroid/content/Intent;)V", 3 },
-    TdHalDispatchEntry { "nativeOnBroadcast", "(JLjava/lang/String;Landroid/content/Intent;)V", 4 },
-    TdHalDispatchEntry { "nativeOnKeyEvent", "(JLandroid/view/KeyEvent;)Z", 5 },
-    TdHalDispatchEntry { "nativeOnTouchEvent", "(JLandroid/view/MotionEvent;)Z", 7 },
-    TdHalDispatchEntry { "nativeOnDestroy", "(Landroid/app/Activity;)V", 0 },
-    TdHalDispatchEntry { "nativeOnStart", "(J)V", 0 },
-    TdHalDispatchEntry { "nativeOnUiResume", "()V", 0 },
-    TdHalDispatchEntry { "nativeOnFrame", "(J)V", 0 }
+    TdHalDispatchEntry { "n0", "(Landroid/app/Activity;)V", 1 },
+    TdHalDispatchEntry { "n5", "(JI[Ljava/lang/String;[I)V", 2 },
+    TdHalDispatchEntry { "n6", "(JIILandroid/content/Intent;)V", 3 },
+    TdHalDispatchEntry { "n8", "(JLjava/lang/String;Landroid/content/Intent;)V", 4 },
+    TdHalDispatchEntry { "n4", "(JLandroid/view/KeyEvent;)Z", 5 },
+    TdHalDispatchEntry { "n3", "(JLandroid/view/MotionEvent;)Z", 7 },
+    TdHalDispatchEntry { "n2", "(Landroid/app/Activity;)V", 0 },
+    TdHalDispatchEntry { "n1", "(J)V", 0 },
+    TdHalDispatchEntry { "n9", "()V", 0 },
+    TdHalDispatchEntry { "na", "(J)V", 0 }
 };
 
 let g_td_hal_choreographer: ptr = ptr(0);

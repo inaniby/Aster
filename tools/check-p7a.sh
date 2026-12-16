@@ -124,7 +124,7 @@ echo "code-placeholder-external=$placeholder (ceiling 13 (P7g; 145 at P7f); P7e 
 pass "placeholder baseline"
 
 echo "== peer demo dual-carrier APKs =="
-# Peer binary names are package/peer/P<hex of .t class name>;
+# Peer binary names are package/p/P<hex of .t class name>;
 # read them from the build log instead of hardcoding hex.
 for carrier in activity native; do
     if [ "$carrier" = activity ]; then
@@ -139,9 +139,9 @@ for carrier in activity native; do
         examples/p7-peer-demo/main.t \
         -o "$WORK/p7-peer-$carrier.apk" >"$WORK/apk-$carrier.log" 2>&1 \
         || { cat "$WORK/apk-$carrier.log" >&2; fail "peer demo $carrier build"; }
-    grep -q "peer 计数器 -> com/example/p7peer/peer/P" \
+    grep -q "peer 计数器 -> com/example/p7peer/p/P" \
         "$WORK/apk-$carrier.log" || fail "peer 计数器 not generated"
-    grep -q "peer 消息处理器 -> com/example/p7peer/peer/P" \
+    grep -q "peer 消息处理器 -> com/example/p7peer/p/P" \
         "$WORK/apk-$carrier.log" || fail "peer 消息处理器 not generated"
     grep -q "extends android/os/Handler" "$WORK/apk-$carrier.log" \
         || fail "peer 消息处理器 superclass is not Handler"

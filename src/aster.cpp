@@ -14628,7 +14628,14 @@ static std::string p7PeerBinary(
     char tail[7];
     std::snprintf(tail, sizeof tail, "%06llx",
                   (unsigned long long)(h & 0xffffffull));
-    std::string binary = packageBinary + "/peer/P" + prefix + tail;
+    // Volume3: the segment is "/p/" not "/peer/": the binary
+    // name repeats in the DEX string pool, FindClass strings
+    // and nativeRegister exports. The lowercase segment keeps
+    // peers sorting after the capitalized component classes
+    // (Component/LayoutComponent/ViewComponent) in descriptor
+    // order, which DEX superclass-before-subclass ordering
+    // relies on; the depth prefix orders peers among themselves.
+    std::string binary = packageBinary + "/p/P" + prefix + tail;
     static std::map<std::string, std::string> claimed;
     auto it = claimed.find(binary);
     if (it == claimed.end()) claimed[binary] = name;
@@ -19179,9 +19186,9 @@ fn p7_runnable_field(env: ptr, self: ptr, name: ptr) : i64 {
     return v;
 }
 fn p7_runnable_run(env: ptr, self: ptr) : void {
-    let fn_ptr: ptr = ptr(p7_runnable_field(env, self, "nativeFn"));
-    let self_ptr: ptr = ptr(p7_runnable_field(env, self, "selfPtr"));
-    let pack: ptr = ptr(p7_runnable_field(env, self, "packPtr"));
+    let fn_ptr: ptr = ptr(p7_runnable_field(env, self, "a"));
+    let self_ptr: ptr = ptr(p7_runnable_field(env, self, "b"));
+    let pack: ptr = ptr(p7_runnable_field(env, self, "c"));
     let z: ptr = 0;
     if (fn_ptr == z) { return; }
     let call_fn: fn(ptr, ptr) : void = fn_ptr;
@@ -20638,7 +20645,7 @@ fn __aster_cn_t_unbox_float(obj: ptr, kind: i32) : f64 {
                      "    }"
                    : "");
     replaceAll("__RUNNABLE_BINARY__",
-               packageBinary + "/peer/P7Runnable");
+               packageBinary + "/p/R");
     replaceAll("__ASYNC_HOLDER__", holder("异步调度器"));
     replaceAll("__POOL_HOLDER__", holder("线程池"));
     replaceAll("__POOL_SETTER_NAME__", "置固定线程池大小");
@@ -23887,16 +23894,16 @@ static int runBuildTApk(int argc,char**argv){
         std::string packageBinary = packageName;
         for (auto& c : packageBinary)
             if (c == '.') c = '/';
-        std::string binary = packageBinary + "/peer/P7Runnable";
+        std::string binary = packageBinary + "/p/R";
         std::string selfDesc = "L" + binary + ";";
         aster::dex::DexClass runnable;
         runnable.binaryName = binary;
         runnable.superName = "java/lang/Object";
         runnable.interfaces.push_back("java/lang/Runnable");
         runnable.accessFlags = 0x0001 | 0x0010;  // public final
-        runnable.sourceFile = "P7Runnable.java";
+        runnable.sourceFile = "R.java";
         for (const char* fieldName :
-             {"nativeFn", "selfPtr", "packPtr", "targetPtr"}) {
+             {"a", "b", "c", "d"}) {
             aster::dex::DexField field;
             field.name = fieldName;
             field.type = "J";
@@ -23924,8 +23931,7 @@ static int runBuildTApk(int argc,char**argv){
             ctor.fixups.push_back(superFix);
             unit(0);
             unit(0);
-            const char* names[4] = {"nativeFn", "selfPtr",
-                                    "packPtr", "targetPtr"};
+            const char* names[4] = {"a", "b", "c", "d"};
             for (int i = 0; i < 4; ++i) {
                 uint16_t reg = static_cast<uint16_t>(1 + i * 2);
                 // iput-wide vReg, v0, field (22c)
@@ -25083,7 +25089,7 @@ fn p4_call_obj(env: ptr, obj: ptr, method: ptr, args: ptr) : ptr {
 }
 // Capture the Activity as a GLOBAL ref (NewGlobalRef, offset
 // 168) plus the JavaVM (GetJavaVM, offset 1752). The jobject
-// handed to nativeOnActivityCreate is a local ref: it dies when
+// handed to n0 is a local ref: it dies when
 // that native call returns. P7d showed its verdict synchronously
 // inside onCreate and worked; P7e shows from a main-looper
 // posted Runnable after onCreate returned, so the stale local
@@ -25438,9 +25444,9 @@ fn p4_show_text(text: ptr) : void {
         // P5c: carrier entry goes through the HAL wrappers only.
         // 安卓原生窗口 selects android-native-aarch64 here (its init
         // claims td_input_init + td_activity_init(env, clazz)); the
-        // DEX nativeOnActivityCreate then only runs the app event,
+        // DEX n0 then only runs the app event,
         // never a second td_activity_init. 安卓窗口 selects
-        // android-activity-aarch64 in nativeOnActivityCreate below.
+        // android-activity-aarch64 in n0 below.
         bootstrap+=R"AST(
 fn p4_hal_fail_log(code: i32) : void {
     let buf: u8[32] = 0;
@@ -25525,44 +25531,44 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             // HAL native init already claimed td_input_init +
             // td_activity_init in ANativeActivity_onCreate; do not
             // init twice. On HAL failure the app event must not run.
-            jniFn("nativeOnActivityCreate","env: ptr, clazz: ptr, activity: ptr","void",
+            jniFn("n0","env: ptr, clazz: ptr, activity: ptr","void",
                   "    p4_capture_activity(env, activity);\n"
-                  "    p4_log(\"p4 nativeOnActivityCreate\");\n"
+                  "    p4_log(\"p4 n0\");\n"
                   "    if (g_p4_hal_ok != 0) { p4_on_create(); }\n");
         }else{
-            jniFn("nativeOnActivityCreate","env: ptr, clazz: ptr, activity: ptr","void",
+            jniFn("n0","env: ptr, clazz: ptr, activity: ptr","void",
                   "    p4_capture_activity(env, activity);\n"
                   "    let z: ptr = 0;\n"
                   "    let ok: i32 = p4_hal_init(\"android-activity-aarch64\", \"activity\", env, activity, z);\n"
-                  "    p4_log(\"p4 nativeOnActivityCreate\");\n"
+                  "    p4_log(\"p4 n0\");\n"
                   "    if (ok != 0) { p4_on_create(); }\n");
         }
-        jniFn("nativeOnStart","env: ptr, clazz: ptr, handle: i64","void",
-              "    p4_log(\"p4 nativeOnStart\");\n"
+        jniFn("n1","env: ptr, clazz: ptr, handle: i64","void",
+              "    p4_log(\"p4 n1\");\n"
               "    let handled: i32 = p4_window_event_hook(4, 0, g_p4_window_self);\n");
-        jniFn("nativeOnDestroy","env: ptr, clazz: ptr, activity: ptr","void",
-              "    p4_log(\"p4 nativeOnDestroy\");\n    g_p4_shown = 0;\n"
+        jniFn("n2","env: ptr, clazz: ptr, activity: ptr","void",
+              "    p4_log(\"p4 n2\");\n    g_p4_shown = 0;\n"
               "    td_activity_destroy(env, clazz, activity);\n");
-        jniFn("nativeOnTouchEvent","env: ptr, clazz: ptr, handle: i64, event: ptr","bool",
+        jniFn("n3","env: ptr, clazz: ptr, handle: i64, event: ptr","bool",
               "    if (td_on_touch_event(env, clazz, handle, event) != 0) { return true; }\n"
               "    return false;\n");
-        jniFn("nativeOnKeyEvent","env: ptr, clazz: ptr, handle: i64, event: ptr","bool",
+        jniFn("n4","env: ptr, clazz: ptr, handle: i64, event: ptr","bool",
               "    if (td_on_key_event(env, clazz, handle, event) != 0) { return true; }\n"
               "    return false;\n");
-        jniFn("nativeOnPermissionResult","env: ptr, clazz: ptr, handle: i64, request: i32, perms: ptr, results: ptr","void",
+        jniFn("n5","env: ptr, clazz: ptr, handle: i64, request: i32, perms: ptr, results: ptr","void",
               "    td_on_permission_result(env, clazz, handle, request, perms, results);\n");
-        jniFn("nativeOnActivityResult","env: ptr, clazz: ptr, handle: i64, request: i32, result: i32, data: ptr","void",
+        jniFn("n6","env: ptr, clazz: ptr, handle: i64, request: i32, result: i32, data: ptr","void",
               "    td_on_activity_result(env, clazz, handle, request, result, data);\n");
-        jniFn("nativeOnTaskEvent","env: ptr, clazz: ptr, handle: i64, kind: i32, task: i64","void",
+        jniFn("n7","env: ptr, clazz: ptr, handle: i64, kind: i32, task: i64","void",
               "    td_on_task_event(env, clazz, handle, kind, task);\n");
         // No TieDirectReceiver class in the package: nothing can
         // instantiate a receiver or call this fallback, so it is
         // a log stub and td_on_broadcast is weak-pruned (above).
-        jniFn("nativeOnBroadcast","env: ptr, clazz: ptr, handle: i64, action: ptr, intent: ptr","void",
+        jniFn("n8","env: ptr, clazz: ptr, handle: i64, action: ptr, intent: ptr","void",
               receiverDefined
                   ? "    td_on_broadcast(env, clazz, handle, action, intent);\n"
                   : "    p4_log(\"p4 broadcast (no receiver class)\");\n");
-        jniFn("nativeOnUiResume","env: ptr, clazz: ptr","void",
+        jniFn("n9","env: ptr, clazz: ptr","void",
               "    td_on_ui_resume();\n");
         // Slim R5: with no HAL surface live (same proof that
         // weakens the HAL ops impls above) no frame submit can
@@ -25571,37 +25577,37 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         // prunes with the submit path. The native carrier's
         // driver calls presented directly on its submit path,
         // which is likewise pruned in that shape.
-        jniFn("nativeOnFrame","env: ptr, clazz: ptr, frame_time: i64","void",
+        jniFn("na","env: ptr, clazz: ptr, frame_time: i64","void",
               halSurfaceLive
                   ? "    td_hal_on_frame_presented(frame_time);\n"
                   : "    p4_log(\"p4 frame (no HAL surface)\");\n");
     }else{
-        jniFn("nativeOnActivityCreate","env: ptr, clazz: ptr, activity: ptr","void",
+        jniFn("n0","env: ptr, clazz: ptr, activity: ptr","void",
               "    p4_capture_activity(env, activity);\n"
-              "    p4_log(\"p4 nativeOnActivityCreate\");\n    p4_on_create();\n");
-        jniFn("nativeOnStart","env: ptr, clazz: ptr, handle: i64","void",
-              "    p4_log(\"p4 nativeOnStart\");\n"
+              "    p4_log(\"p4 n0\");\n    p4_on_create();\n");
+        jniFn("n1","env: ptr, clazz: ptr, handle: i64","void",
+              "    p4_log(\"p4 n1\");\n"
               "    let handled: i32 = p4_window_event_hook(4, 0, g_p4_window_self);\n");
-        jniFn("nativeOnDestroy","env: ptr, clazz: ptr, activity: ptr","void",
+        jniFn("n2","env: ptr, clazz: ptr, activity: ptr","void",
               "    let handled: i32 = p4_window_event_hook(3, 0, g_p4_window_self);\n"
-              "    p4_log(\"p4 nativeOnDestroy\");\n    g_p4_shown = 0;\n");
+              "    p4_log(\"p4 n2\");\n    g_p4_shown = 0;\n");
         // No runtime: unhandled, so the carrier falls through
         // to super (platform default touch/key/back behaviour).
-        jniFn("nativeOnTouchEvent","env: ptr, clazz: ptr, handle: i64, event: ptr","bool",
+        jniFn("n3","env: ptr, clazz: ptr, handle: i64, event: ptr","bool",
               "    return false;\n");
-        jniFn("nativeOnKeyEvent","env: ptr, clazz: ptr, handle: i64, event: ptr","bool",
+        jniFn("n4","env: ptr, clazz: ptr, handle: i64, event: ptr","bool",
               "    return false;\n");
-        jniFn("nativeOnPermissionResult","env: ptr, clazz: ptr, handle: i64, request: i32, perms: ptr, results: ptr","void",
+        jniFn("n5","env: ptr, clazz: ptr, handle: i64, request: i32, perms: ptr, results: ptr","void",
               "    p4_log(\"p4 permission result\");\n");
-        jniFn("nativeOnActivityResult","env: ptr, clazz: ptr, handle: i64, request: i32, result: i32, data: ptr","void",
+        jniFn("n6","env: ptr, clazz: ptr, handle: i64, request: i32, result: i32, data: ptr","void",
               "    p4_log(\"p4 activity result\");\n");
-        jniFn("nativeOnTaskEvent","env: ptr, clazz: ptr, handle: i64, kind: i32, task: i64","void",
+        jniFn("n7","env: ptr, clazz: ptr, handle: i64, kind: i32, task: i64","void",
               "    p4_log(\"p4 task event\");\n");
-        jniFn("nativeOnBroadcast","env: ptr, clazz: ptr, handle: i64, context: ptr, intent: ptr","void",
+        jniFn("n8","env: ptr, clazz: ptr, handle: i64, context: ptr, intent: ptr","void",
               "    p4_log(\"p4 broadcast\");\n");
-        jniFn("nativeOnUiResume","env: ptr, clazz: ptr","void",
+        jniFn("n9","env: ptr, clazz: ptr","void",
               "    p4_log(\"p4 ui resume (no runtime)\");\n");
-        jniFn("nativeOnFrame","env: ptr, clazz: ptr, frame_time: i64","void",
+        jniFn("na","env: ptr, clazz: ptr, frame_time: i64","void",
               "    p4_log(\"p4 frame (no runtime)\");\n");
     }
     // Default window events (2026-12-15 audit): carrier
@@ -25617,11 +25623,11 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                   "    let handled: i32 = p4_window_event_hook("+
                   std::to_string(kind)+", 0, g_p4_window_self);\n");
         };
-        life("nativeOnResume",5);
-        life("nativeOnPause",6);
-        life("nativeOnStop",7);
-        life("nativeOnRestart",8);
-        jniFn("nativeOnBackPressed",
+        life("nb",5);
+        life("nc",6);
+        life("nd",7);
+        life("ne",8);
+        jniFn("nf",
               "env: ptr, clazz: ptr, handle: i64","bool",
               "    if (p4_window_event_hook(1, 0, "
               "g_p4_window_self) != 0) { return true; }\n"
@@ -25629,7 +25635,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         // Configuration.orientation (public int field): JNI
         // GetObjectClass 248 / GetFieldID 752 / GetIntField 800
         // (jni.h indices 31/94/100, check-p4-jni-offsets.py).
-        jniFn("nativeOnConfigurationChanged",
+        jniFn("ng",
               "env: ptr, clazz: ptr, handle: i64, config: ptr",
               "void",
               "    let z: ptr = 0;\n"
@@ -25656,12 +25662,12 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         // 菜单被创建（菜单） has no Java-object conversion yet:
         // answer unhandled so the carrier returns super's
         // result, exactly the platform default.
-        jniFn("nativeOnCreateOptionsMenu",
+        jniFn("nh",
               "env: ptr, clazz: ptr, handle: i64, menu: ptr",
               "bool","    return false;\n");
         // MenuItem.getItemId()I; android.R.id.home = 16908332
         // dispatches 标题栏返回键被单击, then super decides.
-        jniFn("nativeOnOptionsItemSelected",
+        jniFn("ni",
               "env: ptr, clazz: ptr, handle: i64, item: ptr",
               "bool",
               "    let z: ptr = 0;\n"
@@ -26371,15 +26377,15 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         // ART resolves by name when RegisterNatives does not bind.
         // jniPrefix already carries the JNI escaping (_ -> _1 etc).
         static const char* const kJniMethods[]={
-            "nativeOnActivityCreate","nativeOnStart","nativeOnDestroy",
-            "nativeOnTouchEvent","nativeOnKeyEvent",
-            "nativeOnPermissionResult","nativeOnActivityResult",
-            "nativeOnTaskEvent","nativeOnBroadcast","nativeOnUiResume",
-            "nativeOnFrame","nativeOnResume","nativeOnPause","nativeOnStop",
-            "nativeOnRestart","nativeOnBackPressed",
-            "nativeOnConfigurationChanged",
-            "nativeOnCreateOptionsMenu",
-            "nativeOnOptionsItemSelected"};
+            "n0","n1","n2",
+            "n3","n4",
+            "n5","n6",
+            "n7","n8","n9",
+            "na","nb","nc","nd",
+            "ne","nf",
+            "ng",
+            "nh",
+            "ni"};
         std::vector<std::string> gcKeepBase;
         for(const char* m:kJniMethods)gcKeepBase.push_back(jniPrefix+m);
         // Driver-filled symbolic style-id globals: packaging assigns
@@ -26457,7 +26463,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             }
             std::string packageBinary=packageName;
             for(auto& c:packageBinary)if(c=='.')c='/';
-            generatedClasses.insert(packageBinary+"/peer/P7Runnable");
+            generatedClasses.insert(packageBinary+"/p/R");
         }
         std::set<std::string> keptGlue;
         std::set<std::string> keptStaticInits;
@@ -27152,20 +27158,37 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 gcKeep.push_back(glue);
             for(const std::string& init:keptStaticInits)
                 gcKeep.push_back(init);
-            exportNames={"ANativeActivity_onCreate"};
+            // Volume3: ANativeActivity_onCreate is a platform
+            // lookup only when the manifest declares
+            // android.app.NativeActivity (the native carrier, or
+            // a user @附加清单 fragment naming it). On the
+            // activity carrier the stub, its export and its log
+            // string are dead bytes; not exporting it also drops
+            // it as a GC root (linkSharedObjects roots the
+            // exportOnly set), so the whole stub prunes.
+            bool nativeActivityDeclared=carrier=="native";
+            if(!nativeActivityDeclared)
+                for(const auto& fragment:decl.fragments)
+                    if(fragment.content.find(
+                           "android.app.NativeActivity")!=
+                       std::string::npos)
+                        nativeActivityDeclared=true;
+            exportNames.clear();
+            if(nativeActivityDeclared)
+                exportNames.push_back("ANativeActivity_onCreate");
             if(useRuntime)exportNames.push_back("JNI_OnLoad");
             for(const char* m:kJniMethods)
                 exportNames.push_back(jniPrefix+m);
             for(size_t i:keptPeers)
                 if(!p7StaticHolder(peers[i]))
                     exportNames.push_back(peerRegisterSymbol(i));
+            // Volume3: DT_NEEDED is derived in the linker from
+            // the undefined symbols actually imported
+            // (ndkLibraryFor); a hardcoded list shipped liblog
+            // in every package although the runtime dlopens it
+            // and no __android_log symbol is undefined.
             linkCached(linkObjs,
-                       useRuntime
-                           ? std::vector<std::string>{
-                                 "liblog.so","libc.so","libdl.so"}
-                           : std::vector<std::string>{
-                                 "liblog.so","libandroid.so",
-                                 "libc.so","libm.so","libdl.so"},
+                       std::vector<std::string>{},
                        gcKeep,
                        [&]{
                            std::vector<std::string> all=gcWeak;
@@ -27240,7 +27263,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             if(runnableRoot){
                 std::string packageBinary=packageName;
                 for(auto& c:packageBinary)if(c=='.')c='/';
-                std::string runnable=packageBinary+"/peer/P7Runnable";
+                std::string runnable=packageBinary+"/p/R";
                 if(rootSet.insert(runnable).second){
                     roots.push_back(runnable);
                     dexRootKinds["runnable"]=1;
@@ -27361,7 +27384,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             if(runnableRoot){
                 std::string packageBinary=packageName;
                 for(auto& c:packageBinary)if(c=='.')c='/';
-                rootReasons[packageBinary+"/peer/P7Runnable"]=
+                rootReasons[packageBinary+"/p/R"]=
                     "root:runnable-submit-reachable";
             }
             std::set<std::string> newKeptGlue=keptGlue;
@@ -27835,15 +27858,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     if(!keptGlue.count(kv.first))
                         weakAll.push_back(kv.first);
                 linkCached(linkObjs,
-                           useRuntime
-                               ? std::vector<std::string>{
-                                     "liblog.so","libc.so",
-                                     "libdl.so"}
-                               : std::vector<std::string>{
-                                     "liblog.so",
-                                     "libandroid.so",
-                                     "libc.so","libm.so",
-                                     "libdl.so"},
+                           std::vector<std::string>{},
                            gcKeep,weakAll);
                 if(gcReport.skipped)
                     throw Error("build-t-apk: gc-sections "

@@ -356,7 +356,7 @@ for path in sys.argv[1:]:
             h = ((h ^ c) * 1099511628211) & 0xffffffffffffffff
         suffix = "%06x" % (h & 0xffffff)
         hits = [c for c in classes
-                if "/peer/P" in c and c.endswith(suffix + ";")]
+                if "/p/P" in c and c.endswith(suffix + ";")]
         assert len(hits) == 1, (path, tname, hits, list(classes))
         return classes[hits[0]]
     access, super_desc, ifaces, _ = peer("抽象盒")

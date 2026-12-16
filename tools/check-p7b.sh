@@ -141,9 +141,9 @@ for carrier in activity native; do
         || { cat "$WORK/apk-$carrier.log" >&2; fail "leaf demo $carrier build"; }
     grep -q "single-line code leaves degraded 7/7" \
         "$WORK/apk-$carrier.log" || fail "demo leaves not 7/7 degraded"
-    grep -q "peer 颜色工具 -> com/example/p7leaf/peer/P" \
+    grep -q "peer 颜色工具 -> com/example/p7leaf/p/P" \
         "$WORK/apk-$carrier.log" || fail "peer 颜色工具 not generated on demand"
-    grep -q "peer 计数器 -> com/example/p7leaf/peer/P" \
+    grep -q "peer 计数器 -> com/example/p7leaf/p/P" \
         "$WORK/apk-$carrier.log" || fail "peer 计数器 not generated on demand"
     peer1=$(sed -n 's/.*peer 颜色工具 -> \([^ ]*\).*/\1/p' \
         "$WORK/apk-$carrier.log" | head -1)
@@ -341,7 +341,7 @@ for ci in range(class_size):
             diff, p = uleb(p); idx += diff
             _, p = uleb(p); code, p = uleb(p)
             cls, name, desc = methods[idx]
-            if name == "release" and desc == "()V" and "/peer/" in cls:
+            if name == "release" and desc == "()V" and "/p/" in cls:
                 found = code
 assert found, "peer release()V not found"
 insns = u32(found + 12)

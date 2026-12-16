@@ -201,7 +201,7 @@ std::vector<DexClass> buildCarrierClasses(const CarrierOptions& options) {
                  "(Ljava/lang/String;)V", {0});
         b.invoke(kInvokeSuper, superDesc, "onCreate",
                  "(Landroid/os/Bundle;)V", {1, 2});
-        b.invoke(kInvokeStatic, activityDesc, "nativeOnActivityCreate",
+        b.invoke(kInvokeStatic, activityDesc, "n0",
                  "(Landroid/app/Activity;)V", {1});
         b.returnVoid();
         activity.methods.push_back(
@@ -226,19 +226,19 @@ std::vector<DexClass> buildCarrierClasses(const CarrierOptions& options) {
         b.constStringJumbo(1, options.soName);
         b.invoke(kInvokeStatic, "Ljava/lang/System;", "loadLibrary",
                  "(Ljava/lang/String;)V", {1});
-        b.invoke(kInvokeStatic, activityDesc, "nativeOnActivityCreate",
+        b.invoke(kInvokeStatic, activityDesc, "n0",
                  "(Landroid/app/Activity;)V", {2});
         b.returnVoid();
         activity.methods.push_back(
             method("onCreate", "(Landroid/os/Bundle;)V", kProtected, 4, 2, 2,
                    std::move(b)));
     }
-    {  // onStart()V: super -> nativeOnStart(mNativeHandle)
+    {  // onStart()V: super -> n1(mNativeHandle)
         // v0/v1 handle pair, v2 this.
         Body b;
         b.invoke(kInvokeSuper, superDesc, "onStart", "()V", {2});
         b.igetWide(0, 2, activityDesc);
-        b.invoke(kInvokeStatic, activityDesc, "nativeOnStart", "(J)V",
+        b.invoke(kInvokeStatic, activityDesc, "n1", "(J)V",
                  {0, 1});
         b.returnVoid();
         activity.methods.push_back(
@@ -268,14 +268,14 @@ std::vector<DexClass> buildCarrierClasses(const CarrierOptions& options) {
         activity.methods.push_back(
             method(name, "()V", kProtected, 3, 1, 2, std::move(b)));
     };
-    lifecycle("onResume", "nativeOnResume");
-    lifecycle("onPause", "nativeOnPause");
-    lifecycle("onStop", "nativeOnStop");
-    lifecycle("onRestart", "nativeOnRestart");
-    {  // onDestroy()V: super -> nativeOnDestroy(this)
+    lifecycle("onResume", "nb");
+    lifecycle("onPause", "nc");
+    lifecycle("onStop", "nd");
+    lifecycle("onRestart", "ne");
+    {  // onDestroy()V: super -> n2(this)
         Body b;
         b.invoke(kInvokeSuper, superDesc, "onDestroy", "()V", {0});
-        b.invoke(kInvokeStatic, activityDesc, "nativeOnDestroy",
+        b.invoke(kInvokeStatic, activityDesc, "n2",
                  "(Landroid/app/Activity;)V", {0});
         b.returnVoid();
         activity.methods.push_back(
@@ -311,16 +311,16 @@ std::vector<DexClass> buildCarrierClasses(const CarrierOptions& options) {
                                           kPublic, 5, 2, 3, std::move(b)));
     };
     dispatch("dispatchTouchEvent", "Landroid/view/MotionEvent;",
-             "nativeOnTouchEvent");
+             "n3");
     dispatch("dispatchKeyEvent", "Landroid/view/KeyEvent;",
-             "nativeOnKeyEvent");
+             "n4");
     {  // onRequestPermissionsResult: super -> native(handle, ...)
         // v0/v1 handle pair, v2 this, v3 code, v4 permissions, v5 results.
         Body b;
         b.invoke(kInvokeSuper, superDesc, "onRequestPermissionsResult",
                  "(I[Ljava/lang/String;[I)V", {2, 3, 4, 5});
         b.igetWide(0, 2, activityDesc);
-        b.invoke(kInvokeStatic, activityDesc, "nativeOnPermissionResult",
+        b.invoke(kInvokeStatic, activityDesc, "n5",
                  "(JI[Ljava/lang/String;[I)V", {0, 1, 3, 4, 5});
         b.returnVoid();
         activity.methods.push_back(method(
@@ -333,7 +333,7 @@ std::vector<DexClass> buildCarrierClasses(const CarrierOptions& options) {
         b.invoke(kInvokeSuper, superDesc, "onActivityResult",
                  "(IILandroid/content/Intent;)V", {2, 3, 4, 5});
         b.igetWide(0, 2, activityDesc);
-        b.invoke(kInvokeStatic, activityDesc, "nativeOnActivityResult",
+        b.invoke(kInvokeStatic, activityDesc, "n6",
                  "(JIILandroid/content/Intent;)V", {0, 1, 3, 4, 5});
         b.returnVoid();
         activity.methods.push_back(method(
@@ -346,7 +346,7 @@ std::vector<DexClass> buildCarrierClasses(const CarrierOptions& options) {
         // v2 result, v3 this.
         Body b;
         b.igetWide(0, 3, activityDesc);
-        b.invoke(kInvokeStatic, activityDesc, "nativeOnBackPressed",
+        b.invoke(kInvokeStatic, activityDesc, "nf",
                  "(J)Z", {0, 1});
         b.moveResult(2);
         uint32_t branchAt = b.here();
@@ -367,7 +367,7 @@ std::vector<DexClass> buildCarrierClasses(const CarrierOptions& options) {
                  "(Landroid/content/res/Configuration;)V", {2, 3});
         b.igetWide(0, 2, activityDesc);
         b.invoke(kInvokeStatic, activityDesc,
-                 "nativeOnConfigurationChanged",
+                 "ng",
                  "(JLandroid/content/res/Configuration;)V",
                  {0, 1, 3});
         b.returnVoid();
@@ -401,56 +401,68 @@ std::vector<DexClass> buildCarrierClasses(const CarrierOptions& options) {
                                           std::move(b)));
     };
     menuDispatch("onCreateOptionsMenu", "Landroid/view/Menu;",
-                 "nativeOnCreateOptionsMenu");
+                 "nh");
     menuDispatch("onOptionsItemSelected", "Landroid/view/MenuItem;",
-                 "nativeOnOptionsItemSelected");
+                 "ni");
+    // Volume3: carrier native methods carry short names
+    // (n0..ni); the long nativeOn* spellings repeated in the
+    // DEX string pool, every Java_ export in .dynstr and the
+    // RegisterNatives tables. Mapping: n0 ActivityCreate,
+    // n1 Start, n2 Destroy, n3 TouchEvent, n4 KeyEvent,
+    // n5 PermissionResult, n6 ActivityResult, n7 TaskEvent,
+    // n8 Broadcast (receiver), n9 UiResume, na Frame,
+    // nb Resume, nc Pause, nd Stop, ne Restart,
+    // nf BackPressed, ng ConfigurationChanged,
+    // nh CreateOptionsMenu, ni OptionsItemSelected. The Java
+    // lifecycle overrides (onCreate/onResume/...) keep their
+    // platform names; only the private native half shrank.
     activity.methods.push_back(
-        nativeMethod("nativeOnActivityCreate", "(Landroid/app/Activity;)V"));
-    activity.methods.push_back(nativeMethod("nativeOnStart", "(J)V"));
+        nativeMethod("n0", "(Landroid/app/Activity;)V"));
+    activity.methods.push_back(nativeMethod("n1", "(J)V"));
     activity.methods.push_back(
-        nativeMethod("nativeOnDestroy", "(Landroid/app/Activity;)V"));
+        nativeMethod("n2", "(Landroid/app/Activity;)V"));
     activity.methods.push_back(nativeMethod(
-        "nativeOnTouchEvent", "(JLandroid/view/MotionEvent;)Z"));
+        "n3", "(JLandroid/view/MotionEvent;)Z"));
     activity.methods.push_back(
-        nativeMethod("nativeOnKeyEvent", "(JLandroid/view/KeyEvent;)Z"));
+        nativeMethod("n4", "(JLandroid/view/KeyEvent;)Z"));
     activity.methods.push_back(nativeMethod(
-        "nativeOnPermissionResult", "(JI[Ljava/lang/String;[I)V"));
+        "n5", "(JI[Ljava/lang/String;[I)V"));
     activity.methods.push_back(nativeMethod(
-        "nativeOnActivityResult", "(JIILandroid/content/Intent;)V"));
-    {  // run()V (Runnable): forward to nativeOnUiResume.
+        "n6", "(JIILandroid/content/Intent;)V"));
+    {  // run()V (Runnable): forward to n9.
         Body b;
-        b.invoke(kInvokeStatic, activityDesc, "nativeOnUiResume", "()V",
+        b.invoke(kInvokeStatic, activityDesc, "n9", "()V",
                  {});
         b.returnVoid();
         activity.methods.push_back(
             method("run", "()V", kPublic, 1, 1, 0, std::move(b)));
     }
     {  // doFrame(J)V (Choreographer$FrameCallback): forward the
-        // frame time to nativeOnFrame. v0 this, v1/v2 frame time.
+        // frame time to na. v0 this, v1/v2 frame time.
         Body b;
-        b.invoke(kInvokeStatic, activityDesc, "nativeOnFrame", "(J)V",
+        b.invoke(kInvokeStatic, activityDesc, "na", "(J)V",
                  {1, 2});
         b.returnVoid();
         activity.methods.push_back(
             method("doFrame", "(J)V", kPublic, 3, 3, 2, std::move(b)));
     }
     activity.methods.push_back(
-        nativeMethod("nativeOnTaskEvent", "(JIJ)V"));
-    activity.methods.push_back(nativeMethod("nativeOnUiResume", "()V"));
-    activity.methods.push_back(nativeMethod("nativeOnFrame", "(J)V"));
-    activity.methods.push_back(nativeMethod("nativeOnResume", "(J)V"));
-    activity.methods.push_back(nativeMethod("nativeOnPause", "(J)V"));
-    activity.methods.push_back(nativeMethod("nativeOnStop", "(J)V"));
-    activity.methods.push_back(nativeMethod("nativeOnRestart", "(J)V"));
+        nativeMethod("n7", "(JIJ)V"));
+    activity.methods.push_back(nativeMethod("n9", "()V"));
+    activity.methods.push_back(nativeMethod("na", "(J)V"));
+    activity.methods.push_back(nativeMethod("nb", "(J)V"));
+    activity.methods.push_back(nativeMethod("nc", "(J)V"));
+    activity.methods.push_back(nativeMethod("nd", "(J)V"));
+    activity.methods.push_back(nativeMethod("ne", "(J)V"));
     activity.methods.push_back(
-        nativeMethod("nativeOnBackPressed", "(J)Z"));
+        nativeMethod("nf", "(J)Z"));
     activity.methods.push_back(nativeMethod(
-        "nativeOnConfigurationChanged",
+        "ng",
         "(JLandroid/content/res/Configuration;)V"));
     activity.methods.push_back(nativeMethod(
-        "nativeOnCreateOptionsMenu", "(JLandroid/view/Menu;)Z"));
+        "nh", "(JLandroid/view/Menu;)Z"));
     activity.methods.push_back(nativeMethod(
-        "nativeOnOptionsItemSelected", "(JLandroid/view/MenuItem;)Z"));
+        "ni", "(JLandroid/view/MenuItem;)Z"));
 
     std::vector<DexClass> classes;
     classes.push_back(std::move(activity));
@@ -476,7 +488,7 @@ std::vector<DexClass> buildCarrierClasses(const CarrierOptions& options) {
                                               kPublic | kConstructor, 1, 1, 1,
                                               std::move(b)));
         }
-        {  // onReceive: nativeOnBroadcast(handle, intent.getAction(),
+        {  // onReceive: n8(handle, intent.getAction(),
             // intent) -- runtime contract (JLjava/lang/String;
             // Landroid/content/Intent;)V, same as the C reference
             // table. v0/v1 handle pair, v2 action, v3 this,
@@ -486,7 +498,7 @@ std::vector<DexClass> buildCarrierClasses(const CarrierOptions& options) {
             b.invoke(kInvokeVirtual, "Landroid/content/Intent;",
                      "getAction", "()Ljava/lang/String;", {5});
             b.moveResultObject(2);
-            b.invoke(kInvokeStatic, receiverDesc, "nativeOnBroadcast",
+            b.invoke(kInvokeStatic, receiverDesc, "n8",
                      "(JLjava/lang/String;Landroid/content/Intent;)V",
                      {0, 1, 2, 5});
             b.returnVoid();
@@ -496,7 +508,7 @@ std::vector<DexClass> buildCarrierClasses(const CarrierOptions& options) {
                 kPublic, 6, 3, 4, std::move(b)));
         }
         receiver.methods.push_back(nativeMethod(
-            "nativeOnBroadcast",
+            "n8",
             "(JLjava/lang/String;Landroid/content/Intent;)V"));
         classes.push_back(std::move(receiver));
     }
