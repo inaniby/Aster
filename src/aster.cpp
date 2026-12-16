@@ -27201,15 +27201,32 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     // On a marker hit the object is not written; the
     // joint-link key uses the marker key in place of the
     // object byte hash, and linkCached materialises the
-    // object by recomputing writeObject if a link actually
-    // runs (joint options changed). A corrupt/absent marker
-    // simply rewrites the object: fail-closed.
+    // object if a link actually runs (joint options changed).
+    // A corrupt/absent marker simply rematerialises it:
+    // fail-closed.
+    // In-memory object (2026-12-16): materialising no longer
+    // writes the ET_REL file at all. The program TU is the one
+    // object no consumer reads from disk -- only the joint
+    // link parses it -- so registerInMemoryObject builds the
+    // link unit directly (mirroring writeObject+parseObject,
+    // see linker.h) and registers it under the marker key, or
+    // a unique process-local key when the cache is off. The
+    // edit build thus skips both the object serialisation
+    // (write-object) and the first joint link's re-parse
+    // (link-parse-objects); tempObj stays a name in linkObjs
+    // and the cleanup removes simply find nothing.
     std::map<std::string,std::string> linkObjHashes;
     std::string programObjKey;
     bool programObjMaterialised=false;
     auto materialiseProgramObj=[&](){
         if(programObjMaterialised)return;
-        writeObject(tempObj,funcs,result.globals,true);
+        std::string key=programObjKey.empty()
+            ? std::string()
+            : "obj:"+programObjKey;
+        linkObjHashes[tempObj]=registerInMemoryObject(
+            funcs,result.globals,true,key);
+        std::cerr<<"aster build-t-apk: program-object "
+                    "in-memory link unit (no object file)\n";
         programObjMaterialised=true;
     };
     try{
