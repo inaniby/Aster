@@ -91,7 +91,7 @@ assert 'raOff=frameBytes-8u;' in s, 'the return address no longer sits at frame-
 print('  OK the frame is per-function up to the 32768 cap, RA at frame-8')
 
 assert 'bool seenDot=false, seenExp=false;' in s, 'lexer lost its one-dot/one-exp state'
-assert "!seenDot&&!seenExp&&q=='.'" in s, 'the fractional-part guard is gone'
+assert "!seenDot&&!seenExp&&d=='.'&&isDig(at(q+1))" in s, 'the fractional-part guard is gone'
 assert "!seenExp&&(q=='e'||q=='E')" in s, 'the exponent guard is gone'
 print('  OK lexer accepts at most one fractional part and one exponent')
 PY
