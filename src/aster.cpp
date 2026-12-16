@@ -1835,10 +1835,16 @@ struct BootstrapSnapshot {
     std::string payload;
     uint32_t fnCount = 0;
     uint32_t glCount = 0;
-    size_t blobOff = 0;
-    std::vector<std::string_view> intern;
+    // v9: the item blob is serialised in fixed chunks, each
+    // with its own intern table, so the cold store can
+    // serialise chunks in parallel. chunkBlobOff[c] is the
+    // payload offset of chunk c's blob; Item::chunk selects
+    // the intern table a span's reference tags resolve in.
+    std::vector<size_t> chunkBlobOff;
+    std::vector<std::vector<std::string_view>> chunkIntern;
     struct Item {
         std::string_view name;
+        uint32_t chunk = 0;
         uint32_t spanOff = 0;
         uint32_t spanLen = 0;
         uint32_t refOff = 0;
@@ -2006,41 +2012,137 @@ static std::string bootstrapSnapshotPayload(
         ids.erase(std::unique(ids.begin(), ids.end()),
                   ids.end());
     });
-    // Item blob under one shared intern table, spans recorded
-    // per item. Serial: the store runs on the cold / key-miss
-    // build beside the full bootstrap parse, and one table is
-    // what lets a hit materialise any single item.
-    CacheWriter blob;
-    blob.enableIntern();
+    // Item blob in fixed chunks (v9), each chunk under its
+    // own intern table, serialised in parallel: the single
+    // shared-table serial blob was ~13 MB of serial work on
+    // every cold build. Chunk boundaries are a fixed
+    // function of item weights (never the job count), so
+    // the payload does not depend on parallelism; a hit
+    // materialises any single item through its chunk's
+    // table exactly as it did through the shared one.
+    // 8 chunks: 16 duplicated intern tables grew the
+    // payload ~1.3 MB and taxed every hot snapshot load;
+    // 8 still saturates the workers on the cold store.
+    const size_t kChunks = 8;
+    std::vector<size_t> chunkBegin(kChunks + 1, 0);
+    {
+        std::vector<uint64_t> weight(itemCount);
+        uint64_t total = 0;
+        for (size_t i = 0; i < itemCount; i++) {
+            weight[i] = i < fnCount
+                ? 16 + fns[i].body.size()
+                : 1 + gls[i - fnCount].rawData.size() / 64;
+            total += weight[i];
+        }
+        size_t at = 0;
+        uint64_t acc = 0;
+        for (size_t c = 1; c < kChunks; c++) {
+            uint64_t target = total * c / kChunks;
+            while (at < itemCount && acc < target)
+                acc += weight[at++];
+            chunkBegin[c] = at;
+        }
+        chunkBegin[kChunks] = itemCount;
+    }
+    std::vector<uint32_t> itemChunk(itemCount);
+    for (size_t c = 0; c < kChunks; c++)
+        for (size_t i = chunkBegin[c]; i < chunkBegin[c + 1]; i++)
+            itemChunk[i] = static_cast<uint32_t>(c);
+    struct ChunkBlob {
+        std::string buf;
+        std::vector<std::string> internById;
+    };
+    std::vector<ChunkBlob> chunks(kChunks);
     std::vector<std::pair<uint32_t, uint32_t>> spans(itemCount);
-    for (size_t i = 0; i < fnCount; i++) {
-        size_t begin = blob.buf.size();
-        cacheSer(blob, fns[i]);
-        spans[i] = {static_cast<uint32_t>(begin),
-                    static_cast<uint32_t>(blob.buf.size() -
-                                          begin)};
-    }
-    for (size_t i = 0; i < glCount; i++) {
-        size_t begin = blob.buf.size();
-        cacheSer(blob, gls[i]);
-        spans[fnCount + i] = {
-            static_cast<uint32_t>(begin),
-            static_cast<uint32_t>(blob.buf.size() - begin)};
-    }
-    std::vector<const std::string*> internById(
-        blob.internIds.size(), nullptr);
-    for (const auto& kv : blob.internIds)
-        internById[kv.second] = &kv.first;
+    tapkParallelFor(kChunks, 1, [&](size_t c) {
+        CacheWriter blob;
+        blob.enableIntern();
+        for (size_t i = chunkBegin[c]; i < chunkBegin[c + 1]; i++) {
+            size_t begin = blob.buf.size();
+            if (i < fnCount)
+                cacheSer(blob, fns[i]);
+            else
+                cacheSer(blob, gls[i - fnCount]);
+            spans[i] = {static_cast<uint32_t>(begin),
+                        static_cast<uint32_t>(blob.buf.size() -
+                                              begin)};
+        }
+        chunks[c].internById.assign(blob.internIds.size(),
+                                     std::string());
+        for (const auto& kv : blob.internIds)
+            chunks[c].internById[kv.second] = kv.first;
+        chunks[c].buf = std::move(blob.buf);
+    });
+    // Function header bytes in parallel too: the serial
+    // item-index loop below only appends them.
+    std::vector<std::string> headerBytes(fnCount);
+    tapkParallelFor(fnCount, 256, [&](size_t i) {
+        Function header;
+        header.name = fns[i].name;
+        header.sourceName = fns[i].sourceName;
+        header.params = fns[i].params;
+        header.paramPtr = fns[i].paramPtr;
+        header.paramBool = fns[i].paramBool;
+        header.paramTypes = fns[i].paramTypes;
+        header.paramDims = fns[i].paramDims;
+        header.paramFuncSig = fns[i].paramFuncSig;
+        header.paramIsFunc = fns[i].paramIsFunc;
+        header.paramReturnFuncSig =
+            fns[i].paramReturnFuncSig;
+        header.paramReturnIsFunc =
+            fns[i].paramReturnIsFunc;
+        header.retType = fns[i].retType;
+        header.external =
+            header.retType.k == Ty::Struct;
+        if (!header.external) {
+            Stmt ret(Stmt::Return);
+            if (header.retType.k != Ty::Void) {
+                ret.expr = E(new Expr(Expr::Num, 0));
+                if (header.retType.k == Ty::F32 ||
+                    header.retType.k == Ty::F64) {
+                    ret.expr->isFloat = true;
+                    ret.expr->fv = 0;
+                    E cast(new Expr(Expr::Cast));
+                    cast->ty = header.retType;
+                    cast->a = std::move(ret.expr);
+                    ret.expr = std::move(cast);
+                }
+            }
+            header.body.push_back(std::move(ret));
+        }
+        header.returnPtr = fns[i].returnPtr;
+        header.returnBool = fns[i].returnBool;
+        header.returnFuncSig = fns[i].returnFuncSig;
+        header.returnIsFunc = fns[i].returnIsFunc;
+        header.returnReturnFuncSig =
+            fns[i].returnReturnFuncSig;
+        header.returnReturnIsFunc =
+            fns[i].returnReturnIsFunc;
+        header.line = fns[i].line;
+        header.col = fns[i].col;
+        header.sourceFile = fns[i].sourceFile;
+        CacheWriter hw;
+        cacheSer(hw, header);
+        headerBytes[i] = std::move(hw.buf);
+    });
     CacheWriter w;
-    w.str("bootstrap-seg-v8");
+    w.buf.reserve(1u << 20);
+    w.str("bootstrap-seg-v9");
     w.u32(static_cast<uint32_t>(fnCount));
     w.u32(static_cast<uint32_t>(glCount));
-    w.u32(static_cast<uint32_t>(internById.size()));
-    for (const std::string* s : internById) w.str(*s);
+    w.u32(static_cast<uint32_t>(kChunks));
+    for (const auto& chunk : chunks) {
+        w.u32(static_cast<uint32_t>(chunk.internById.size()));
+        for (const auto& s : chunk.internById) w.str(s);
+        w.u32(static_cast<uint32_t>(chunk.buf.size()));
+    }
     {
-        std::set<std::string> slots;
+        std::unordered_set<std::string> slotSet;
         for (const auto& v : slotNames)
-            for (const auto& s : v) slots.insert(s);
+            for (const auto& s : v) slotSet.insert(s);
+        std::vector<std::string> slots(slotSet.begin(),
+                                       slotSet.end());
+        std::sort(slots.begin(), slots.end());
         w.u32(static_cast<uint32_t>(slots.size()));
         for (const auto& s : slots) w.str(s);
     }
@@ -2069,63 +2171,18 @@ static std::string bootstrapSnapshotPayload(
                        ? 2048u : 0u) |
                   (rawNonzero ? 4096u : 0u));
         }
+        w.u32(itemChunk[i]);
         w.u32(spans[i].first);
         w.u32(spans[i].second);
         w.u32(static_cast<uint32_t>(refs[i].size()));
         for (uint32_t id : refs[i]) w.u32(id);
         if (i < fnCount) {
-            Function header;
-            header.name = fns[i].name;
-            header.sourceName = fns[i].sourceName;
-            header.params = fns[i].params;
-            header.paramPtr = fns[i].paramPtr;
-            header.paramBool = fns[i].paramBool;
-            header.paramTypes = fns[i].paramTypes;
-            header.paramDims = fns[i].paramDims;
-            header.paramFuncSig = fns[i].paramFuncSig;
-            header.paramIsFunc = fns[i].paramIsFunc;
-            header.paramReturnFuncSig =
-                fns[i].paramReturnFuncSig;
-            header.paramReturnIsFunc =
-                fns[i].paramReturnIsFunc;
-            header.retType = fns[i].retType;
-            header.external =
-                header.retType.k == Ty::Struct;
-            if (!header.external) {
-                Stmt ret(Stmt::Return);
-                if (header.retType.k != Ty::Void) {
-                    ret.expr = E(new Expr(Expr::Num, 0));
-                    if (header.retType.k == Ty::F32 ||
-                        header.retType.k == Ty::F64) {
-                        ret.expr->isFloat = true;
-                        ret.expr->fv = 0;
-                        E cast(new Expr(Expr::Cast));
-                        cast->ty = header.retType;
-                        cast->a = std::move(ret.expr);
-                        ret.expr = std::move(cast);
-                    }
-                }
-                header.body.push_back(std::move(ret));
-            }
-            header.returnPtr = fns[i].returnPtr;
-            header.returnBool = fns[i].returnBool;
-            header.returnFuncSig = fns[i].returnFuncSig;
-            header.returnIsFunc = fns[i].returnIsFunc;
-            header.returnReturnFuncSig =
-                fns[i].returnReturnFuncSig;
-            header.returnReturnIsFunc =
-                fns[i].returnReturnIsFunc;
-            header.line = fns[i].line;
-            header.col = fns[i].col;
-            header.sourceFile = fns[i].sourceFile;
-            size_t begin = w.buf.size();
             // Length-prefixed so the index parse can skip
             // it without deserialising.
-            CacheWriter hw;
-            cacheSer(hw, header);
-            w.u32(static_cast<uint32_t>(hw.buf.size()));
-            w.appendRaw(hw.buf.data(), hw.buf.size());
-            (void)begin;
+            w.u32(static_cast<uint32_t>(
+                headerBytes[i].size()));
+            w.appendRaw(headerBytes[i].data(),
+                        headerBytes[i].size());
         } else {
             const Global& g = gls[i - fnCount];
             cacheSer(w, g.ty);
@@ -2137,7 +2194,8 @@ static std::string bootstrapSnapshotPayload(
             cacheSer(w, g.returnFuncSig);
         }
     }
-    w.appendRaw(blob.buf.data(), blob.buf.size());
+    for (const auto& chunk : chunks)
+        w.appendRaw(chunk.buf.data(), chunk.buf.size());
     return w.buf;
 }
 static bool bootstrapSnapshotParse(std::string payload,
@@ -2168,24 +2226,39 @@ static bool bootstrapSnapshotParse(std::string payload,
         at += static_cast<size_t>(len);
         return v;
     };
-    if (strView() != "bootstrap-seg-v8") return false;
+    if (strView() != "bootstrap-seg-v9") return false;
     uint64_t fnCount = varint();
     uint64_t glCount = varint();
-    uint64_t internCount = varint();
+    uint64_t chunkCount = varint();
     if (fnCount == ~0ull || glCount == ~0ull ||
-        internCount == ~0ull ||
-        fnCount + glCount > n || internCount > n)
+        chunkCount == ~0ull || chunkCount == 0 ||
+        chunkCount > 1024 ||
+        fnCount + glCount > n)
         return false;
     BootstrapSnapshot out;
     out.fnCount = static_cast<uint32_t>(fnCount);
     out.glCount = static_cast<uint32_t>(glCount);
-    out.intern.reserve(static_cast<size_t>(internCount));
-    for (uint64_t i = 0; i < internCount; i++) {
-        size_t before = at;
-        std::string_view v = strView();
-        if (at == before && !v.empty()) return false;
-        if (at > n) return false;
-        out.intern.push_back(v);
+    out.chunkIntern.resize(static_cast<size_t>(chunkCount));
+    std::vector<uint64_t> chunkBlobLen(
+        static_cast<size_t>(chunkCount));
+    for (uint64_t c = 0; c < chunkCount; c++) {
+        uint64_t internCount = varint();
+        if (internCount == ~0ull || internCount > n)
+            return false;
+        out.chunkIntern[static_cast<size_t>(c)].reserve(
+            static_cast<size_t>(internCount));
+        for (uint64_t i = 0; i < internCount; i++) {
+            size_t before = at;
+            std::string_view v = strView();
+            if (at == before && !v.empty()) return false;
+            if (at > n) return false;
+            out.chunkIntern[static_cast<size_t>(c)]
+                .push_back(v);
+        }
+        chunkBlobLen[static_cast<size_t>(c)] = varint();
+        if (chunkBlobLen[static_cast<size_t>(c)] == ~0ull ||
+            chunkBlobLen[static_cast<size_t>(c)] > n)
+            return false;
     }
     {
         uint64_t slotCount = varint();
@@ -2208,14 +2281,17 @@ static bool bootstrapSnapshotParse(std::string payload,
         BootstrapSnapshot::Item item;
         item.name = strView();
         uint64_t flags = varint();
+        uint64_t chunk = varint();
         uint64_t spanOff = varint();
         uint64_t spanLen = varint();
         uint64_t refCount = varint();
-        if (flags == ~0ull || spanOff == ~0ull ||
+        if (flags == ~0ull || chunk >= chunkCount ||
+            spanOff == ~0ull ||
             spanLen == ~0ull || refCount == ~0ull ||
             refCount > itemCount)
             return false;
         item.flags = static_cast<uint32_t>(flags);
+        item.chunk = static_cast<uint32_t>(chunk);
         item.spanOff = static_cast<uint32_t>(spanOff);
         item.spanLen = static_cast<uint32_t>(spanLen);
         item.refOff =
@@ -2254,10 +2330,19 @@ static bool bootstrapSnapshotParse(std::string payload,
             static_cast<uint32_t>(i));
         out.items.push_back(item);
     }
-    out.blobOff = at;
+    out.chunkBlobOff.resize(
+        static_cast<size_t>(chunkCount));
+    for (uint64_t c = 0; c < chunkCount; c++) {
+        if (chunkBlobLen[static_cast<size_t>(c)] > n - at)
+            return false;
+        out.chunkBlobOff[static_cast<size_t>(c)] = at;
+        at += static_cast<size_t>(
+            chunkBlobLen[static_cast<size_t>(c)]);
+    }
     for (const auto& item : out.items)
-        if (item.spanOff > n - at ||
-            item.spanLen > n - at - item.spanOff)
+        if (item.spanOff > chunkBlobLen[item.chunk] ||
+            item.spanLen >
+                chunkBlobLen[item.chunk] - item.spanOff)
             return false;
     out.payload = std::move(payload);
     // Views were taken into the local payload; rebase them
@@ -2270,7 +2355,8 @@ static bool bootstrapSnapshotParse(std::string payload,
             v = std::string_view(
                 newBase + (v.data() - oldBase), v.size());
         };
-        for (auto& v : out.intern) rebase(v);
+        for (auto& table : out.chunkIntern)
+            for (auto& v : table) rebase(v);
         {
             std::unordered_set<std::string_view> slots;
             for (auto v : out.dispatchedSlots) {
@@ -2410,10 +2496,11 @@ static bool bootstrapSnapshotMaterialise(
                 ok = reader.done();
                 continue;
             }
-            reader.at = snap.blobOff + item.spanOff;
+            reader.at =
+                snap.chunkBlobOff[item.chunk] + item.spanOff;
             reader.n = reader.at + item.spanLen;
             reader.intern = true;
-            reader.internViews = &snap.intern;
+            reader.internViews = &snap.chunkIntern[item.chunk];
             if (slots[s].item < snap.fnCount)
                 cacheDeser(reader,
                            outFns[slots[s].outIndex]);
@@ -2646,33 +2733,138 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
     if(sharedObject){for(size_t i=0;i<functions.size();i++)if(!functions[i].external){order.push_back(&functions[i]);orderIndex.push_back(i);}}
     else{for(size_t i=0;i<functions.size();i++)if(!functions[i].external&&functions[i].name=="main"){order.push_back(&functions[i]);orderIndex.push_back(i);}for(size_t i=0;i<functions.size();i++)if(!functions[i].external&&functions[i].name!="main"){order.push_back(&functions[i]);orderIndex.push_back(i);}}
     std::optional<Sema> sema;
+    // Signature tables in slices (cold codegen): building
+    // ~15 std::map/set tables over 13k functions + 34k
+    // globals serially was a large serial slice of
+    // codegen-compile on the first miss. Slices build
+    // partial tables in parallel and merge by node splice
+    // (std::map/set::merge); maps merge last-slice-first
+    // so a duplicate name keeps the last definition, the
+    // serial operator[] result. Small programs keep the
+    // serial path (one slice, built in place).
+    struct SigTables {
+        std::map<std::string,size_t> arities;
+        std::set<std::string> globalNames,externGlobals,externFunctions,arrayGlobals,pointerFunctions,pointerReturnFunctions;
+        std::set<std::string> boolGlobals,boolReturnFunctions;
+        std::set<std::string> constGlobals;
+        std::map<std::string,std::vector<bool>> functionParamPointers,functionParamBools;
+        std::map<std::string,uint32_t> arrayLengths;
+        std::map<std::string,std::vector<uint32_t>> arrayDims;
+        std::map<std::string,Ty> globalTypeMap,returnTypeMap;
+        std::map<std::string,std::vector<Ty>> argTypeMap;
+        std::map<std::string,FuncSig> globalFuncSigMap;
+        std::map<std::string,FuncSig> globalReturnFuncSigMap;
+        std::set<std::string> tlsGlobalNames;
+        std::map<std::string,FuncSig> returnFuncSigMap;
+        std::map<std::string,FuncSig> returnReturnFuncSigMap;
+        std::map<std::string,std::vector<ParamSig>> paramFuncSigMap;
+    };
+    auto buildSigSlice=[&](SigTables& t,size_t fnBegin,size_t fnEnd,
+                           size_t glBegin,size_t glEnd){
+        for(size_t i=fnBegin;i<fnEnd;i++){
+            const auto& f=functions[i];
+            t.arities[f.name]=f.params.size();
+            t.functionParamPointers[f.name]=f.paramPtr;
+            t.functionParamBools[f.name]=f.paramBool;
+            if(f.returnPtr||std::find(f.paramPtr.begin(),f.paramPtr.end(),true)!=f.paramPtr.end())t.pointerFunctions.insert(f.name);
+            if(f.returnPtr)t.pointerReturnFunctions.insert(f.name);
+            if(f.returnBool)t.boolReturnFunctions.insert(f.name);
+            t.returnTypeMap[f.name]=f.retType;
+            t.argTypeMap[f.name]=f.paramTypes;
+            if(f.returnIsFunc)t.returnFuncSigMap[f.name]=f.returnFuncSig;
+            if(f.returnReturnIsFunc)t.returnReturnFuncSigMap[f.name]=f.returnReturnFuncSig;
+            std::vector<ParamSig> ps(f.params.size());
+            for(size_t j=0;j<f.params.size();++j)
+                if(j<f.paramIsFunc.size()&&f.paramIsFunc[j]){
+                    ps[j].isFunc=true;
+                    ps[j].sig=j<f.paramFuncSig.size()?f.paramFuncSig[j]:FuncSig();
+                }
+            t.paramFuncSigMap[f.name]=std::move(ps);
+            if(f.external)t.externFunctions.insert(f.name);
+        }
+        for(size_t i=glBegin;i<glEnd;i++){
+            const auto& g=globals[i];
+            if(g.isConst)t.constGlobals.insert(g.name);
+            t.globalNames.insert(g.name);
+            if(g.external)t.externGlobals.insert(g.name);
+            if(g.isBool)t.boolGlobals.insert(g.name);
+            if(g.isArray){t.arrayGlobals.insert(g.name);t.arrayLengths[g.name]=g.dims[0];t.arrayDims[g.name]=g.dims;}
+            t.globalTypeMap[g.name]=g.ty;
+            if(g.isFunc)t.globalFuncSigMap[g.name]=g.funcSig;
+            if(g.returnIsFunc)t.globalReturnFuncSigMap[g.name]=g.returnFuncSig;
+            if(g.tls)t.tlsGlobalNames.insert(g.name);
+        }
+    };
     auto ensureTables=[&](){
         if(sema)return;
-        for(const auto& f:functions)arities[f.name]=f.params.size();
-        for(const auto& g:globals)if(g.isConst)constGlobals.insert(g.name);
-        for(const auto& f:functions){functionParamPointers[f.name]=f.paramPtr;functionParamBools[f.name]=f.paramBool;if(f.returnPtr||std::find(f.paramPtr.begin(),f.paramPtr.end(),true)!=f.paramPtr.end())pointerFunctions.insert(f.name);if(f.returnPtr)pointerReturnFunctions.insert(f.name);if(f.returnBool)boolReturnFunctions.insert(f.name);}
+        const size_t totalItems=functions.size()+globals.size();
+        const size_t slices=(totalItems>=4096&&tapkJobsCapped()>1)?8:1;
+        if(slices==1){
+            SigTables t;
+            buildSigSlice(t,0,functions.size(),0,globals.size());
+            arities=std::move(t.arities);
+            globalNames=std::move(t.globalNames);
+            externGlobals=std::move(t.externGlobals);
+            externFunctions=std::move(t.externFunctions);
+            arrayGlobals=std::move(t.arrayGlobals);
+            pointerFunctions=std::move(t.pointerFunctions);
+            pointerReturnFunctions=std::move(t.pointerReturnFunctions);
+            boolGlobals=std::move(t.boolGlobals);
+            boolReturnFunctions=std::move(t.boolReturnFunctions);
+            constGlobals=std::move(t.constGlobals);
+            functionParamPointers=std::move(t.functionParamPointers);
+            functionParamBools=std::move(t.functionParamBools);
+            arrayLengths=std::move(t.arrayLengths);
+            arrayDims=std::move(t.arrayDims);
+            globalTypeMap=std::move(t.globalTypeMap);
+            returnTypeMap=std::move(t.returnTypeMap);
+            argTypeMap=std::move(t.argTypeMap);
+            globalFuncSigMap=std::move(t.globalFuncSigMap);
+            globalReturnFuncSigMap=std::move(t.globalReturnFuncSigMap);
+            tlsGlobalNames=std::move(t.tlsGlobalNames);
+            returnFuncSigMap=std::move(t.returnFuncSigMap);
+            returnReturnFuncSigMap=std::move(t.returnReturnFuncSigMap);
+            paramFuncSigMap=std::move(t.paramFuncSigMap);
+        }else{
+            std::vector<SigTables> parts(slices);
+            tapkParallelFor(slices,1,[&](size_t c){
+                buildSigSlice(parts[c],
+                    functions.size()*c/slices,
+                    functions.size()*(c+1)/slices,
+                    globals.size()*c/slices,
+                    globals.size()*(c+1)/slices);
+            });
+            for(size_t ci=slices;ci-- >0;){
+                SigTables& t=parts[ci];
+                arities.merge(t.arities);
+                functionParamPointers.merge(t.functionParamPointers);
+                functionParamBools.merge(t.functionParamBools);
+                arrayLengths.merge(t.arrayLengths);
+                arrayDims.merge(t.arrayDims);
+                globalTypeMap.merge(t.globalTypeMap);
+                returnTypeMap.merge(t.returnTypeMap);
+                argTypeMap.merge(t.argTypeMap);
+                globalFuncSigMap.merge(t.globalFuncSigMap);
+                globalReturnFuncSigMap.merge(t.globalReturnFuncSigMap);
+                returnFuncSigMap.merge(t.returnFuncSigMap);
+                returnReturnFuncSigMap.merge(t.returnReturnFuncSigMap);
+                paramFuncSigMap.merge(t.paramFuncSigMap);
+                globalNames.merge(t.globalNames);
+                externGlobals.merge(t.externGlobals);
+                externFunctions.merge(t.externFunctions);
+                arrayGlobals.merge(t.arrayGlobals);
+                pointerFunctions.merge(t.pointerFunctions);
+                pointerReturnFunctions.merge(t.pointerReturnFunctions);
+                boolGlobals.merge(t.boolGlobals);
+                boolReturnFunctions.merge(t.boolReturnFunctions);
+                constGlobals.merge(t.constGlobals);
+                tlsGlobalNames.merge(t.tlsGlobalNames);
+            }
+        }
         // v0.23.21-dev: `load_ptr` yields a ptr (see exprYieldsPtr);
         // a program defining its own load_ptr shadows the intrinsic
         // and does not get the name inserted.
         if(!arities.count("load_ptr"))pointerReturnFunctions.insert("load_ptr");
-        for(const auto& g:globals){globalNames.insert(g.name);if(g.external)externGlobals.insert(g.name);if(g.isBool)boolGlobals.insert(g.name);if(g.isArray){arrayGlobals.insert(g.name);arrayLengths[g.name]=g.dims[0];arrayDims[g.name]=g.dims;}}
-        for(const auto& g:globals)globalTypeMap[g.name]=g.ty;
-        for(const auto& f:functions){returnTypeMap[f.name]=f.retType;argTypeMap[f.name]=f.paramTypes;}
-        for(const auto& g:globals)if(g.isFunc)globalFuncSigMap[g.name]=g.funcSig;
-        for(const auto& g:globals)if(g.returnIsFunc)globalReturnFuncSigMap[g.name]=g.returnFuncSig;
-        for(const auto& g:globals)if(g.tls)tlsGlobalNames.insert(g.name);
-        for(const auto& f:functions){
-            if(f.returnIsFunc)returnFuncSigMap[f.name]=f.returnFuncSig;
-            if(f.returnReturnIsFunc)returnReturnFuncSigMap[f.name]=f.returnReturnFuncSig;
-            std::vector<ParamSig> ps(f.params.size());
-            for(size_t i=0;i<f.params.size();++i)
-                if(i<f.paramIsFunc.size()&&f.paramIsFunc[i]){
-                    ps[i].isFunc=true;
-                    ps[i].sig=i<f.paramFuncSig.size()?f.paramFuncSig[i]:FuncSig();
-                }
-            paramFuncSigMap[f.name]=std::move(ps);
-        }
-        for(const auto& f:functions)if(f.external)externFunctions.insert(f.name);
         if(needInit&&chainTail)arities[kInitNextSymbol]=0;
         // P3.1: type-check every emitted function first, in its
         // own pass (see Sema). Codegen keeps its own checks.
@@ -2780,10 +2972,12 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
     if(fnCache&&fnCache->entries){
         // Phase 4: keys, lookups and hit copies run in parallel
         // (entries are read-only here; each worker writes only
-        // its own out slot). Misses compile serially below in
-        // program order -- sema/codegen share global diagnostic
-        // and type-table state, and a one-line edit misses one
-        // function anyway. All keys are taken before any sema
+        // its own out slot). Misses compile in parallel below
+        // when there are enough of them (cold build: every
+        // function misses and the serial sema+codegen loop was
+        // the whole codegen-compile stage); a one-line edit
+        // misses one function and keeps the serial loop. All
+        // keys are taken before any sema
         // run (sema annotates the AST in place), which is the
         // same key the serial loop took per function. Duplicate
         // keys both miss and compile to the same entry instead
@@ -2843,7 +3037,66 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
                 fnCache->movedKeys.insert(keys[i]);
             }
         }
-        for(size_t i=0;i<order.size();i++){
+        // Cold-path parallel miss compile: each worker builds
+        // its own Sema (the shared instance carries per-function
+        // scope/pointee state) and Codegen over the same
+        // read-only signature tables and type tables
+        // (g_structs/g_structIndex/g_cnClass* are only read
+        // during compileProgram; sema annotates each distinct
+        // function's AST in place). The one piece of shared
+        // mutable state is the diagnostic file globals, so
+        // workers never touch them: on error the lowest-index
+        // failing function's sourceFile is installed on this
+        // thread before rethrowing, which is exactly the
+        // sticky-on-throw state the serial loop leaves.
+        // Compiled misses are not copied into the entries map;
+        // they join movedKeys so the caller's store-back takes
+        // them from the output, like moved hits.
+        std::vector<size_t> missIdx;
+        for(size_t i=0;i<order.size();i++)
+            if(!hit[i])missIdx.push_back(i);
+        if(missIdx.size()>=64&&tapkJobsCapped()>1){
+            for(size_t i=0;i<order.size();i++){
+                if(hit[i]){fnCache->hits++;continue;}
+                if(!collisions[i].empty())
+                    std::cerr<<"aster build-t-apk: note: program-"
+                        "codegen cache key collision: "
+                        <<order[i]->name
+                        <<" vs cached "<<collisions[i]
+                        <<"; recomputing\n";
+                fnCache->misses++;
+                fnCache->movedKeys.insert(keys[i]);
+            }
+            ensureTables();
+            std::vector<std::exception_ptr> missErrors(
+                missIdx.size());
+            try{
+                tapkParallelFor(missIdx.size(),16,[&](size_t mi){
+                    const size_t i=missIdx[mi];
+                    const Function* f=order[i];
+                    try{
+                        Sema localSema(arities,globalNames,externFunctions,arrayGlobals,boolGlobals,constGlobals,pointerReturnFunctions,boolReturnFunctions,functionParamPointers,functionParamBools,arrayLengths,arrayDims,globalTypeMap,argTypeMap,returnTypeMap,globalFuncSigMap,globalReturnFuncSigMap,returnFuncSigMap,returnReturnFuncSigMap,paramFuncSigMap);
+                        localSema.check(*f);
+                        Codegen cg(f->name,arities,globalNames,externGlobals,externFunctions,arrayGlobals,pointerFunctions,pointerReturnFunctions,functionParamPointers,boolGlobals,boolReturnFunctions,functionParamBools,arrayLengths,arrayDims,globalTypeMap,argTypeMap,returnTypeMap,globalFuncSigMap,tlsGlobalNames,sharedObject,needInit&&f->name=="main",kInitSymbol,boundsCheck,debugLine,compactFrames);
+                        CompiledFunction cf;cf.name=f->name;cf.code=cg.run(*f);cf.relocs=std::move(cg.relocations);cf.lineRows=std::move(cg.lineRows);cf.debugVars=std::move(cg.debugVars);cf.frameBytes=cg.frameBytesUsed;cf.frameWords=cg.frameWordsUsed;
+                        cf.preservesRa=!cg.isMain;
+                        out[i]=std::move(cf);
+                    }catch(...){
+                        missErrors[mi]=std::current_exception();
+                        throw;
+                    }
+                });
+            }catch(...){
+                for(size_t mi=0;mi<missIdx.size();mi++)
+                    if(missErrors[mi]){
+                        const Function* f=order[missIdx[mi]];
+                        if(!f->sourceFile.empty())
+                            cnSetDiagnosticFile(f->sourceFile);
+                        std::rethrow_exception(missErrors[mi]);
+                    }
+                throw;
+            }
+        }else for(size_t i=0;i<order.size();i++){
             const Function* f=order[i];
             if(hit[i]){fnCache->hits++;continue;}
             if(!collisions[i].empty())
@@ -29468,42 +29721,76 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     // failure, P4 round 3). The globals were renamed either way, which
     // is why __aster_p4_string_* definitions existed with no references.
     {
-        std::map<std::string,std::string> stringRenames;
+        // Iterative walk, parallel per function/global: the
+        // old form recursed through two std::functions per
+        // AST node of the whole bootstrap segment serially.
+        // stringRenames is read-only during the walk and each
+        // body is disjoint, so the rename result is identical.
+        std::unordered_map<std::string,std::string> stringRenames;
+        stringRenames.reserve(parser.globals.size()/2+16);
         for(auto& g:parser.globals)
             if(g.name.rfind("__aster_string_",0)==0){
                 std::string renamed="__aster_p4_string_"+g.name.substr(15);
                 stringRenames[g.name]=renamed;g.name=renamed;
             }
-        std::function<void(Expr*)> fixExpr=[&](Expr* e){
-            if(!e)return;
-            if(e->k==Expr::String){
-                auto it=stringRenames.find(e->name);
-                if(it!=stringRenames.end())e->name=it->second;
-            }
-            fixExpr(e->a.get());fixExpr(e->b.get());
-            for(auto& arg:e->args)fixExpr(arg.get());
-        };
-        std::function<void(std::vector<Stmt>&)> fixStmts=
-            [&](std::vector<Stmt>& body){
-                for(auto& stmt:body){
-                    fixExpr(stmt.expr.get());fixExpr(stmt.idx.get());
-                    for(auto& ce:stmt.caseExprs)fixExpr(ce.get());
-                    fixStmts(stmt.thenBody);fixStmts(stmt.elseBody);
-                    fixStmts(stmt.forInit);fixStmts(stmt.forStep);
-                    for(auto& cb:stmt.caseBodies)fixStmts(cb);
+        auto fixBody=[&](std::vector<Stmt>* body,Expr* init){
+            std::vector<Expr*> exprs;
+            std::vector<std::vector<Stmt>*> bodies;
+            if(init)exprs.push_back(init);
+            if(body)bodies.push_back(body);
+            while(!bodies.empty()||!exprs.empty()){
+                while(!bodies.empty()){
+                    std::vector<Stmt>* cur=bodies.back();
+                    bodies.pop_back();
+                    for(auto& stmt:*cur){
+                        if(stmt.expr)exprs.push_back(stmt.expr.get());
+                        if(stmt.idx)exprs.push_back(stmt.idx.get());
+                        for(auto& ce:stmt.caseExprs)
+                            if(ce)exprs.push_back(ce.get());
+                        bodies.push_back(&stmt.thenBody);
+                        bodies.push_back(&stmt.elseBody);
+                        bodies.push_back(&stmt.forInit);
+                        bodies.push_back(&stmt.forStep);
+                        for(auto& cb:stmt.caseBodies)
+                            bodies.push_back(&cb);
+                    }
                 }
-            };
-        for(auto& fn:parser.functions)fixStmts(fn.body);
-        for(auto& g:parser.globals){
-            fixExpr(g.initExpr.get());fixStmts(g.runtimeInitStatements);
-        }
+                while(!exprs.empty()){
+                    Expr* e=exprs.back();exprs.pop_back();
+                    if(e->k==Expr::String){
+                        auto it=stringRenames.find(e->name);
+                        if(it!=stringRenames.end())
+                            e->name=it->second;
+                    }
+                    if(e->a)exprs.push_back(e->a.get());
+                    if(e->b)exprs.push_back(e->b.get());
+                    for(auto& arg:e->args)
+                        if(arg)exprs.push_back(arg.get());
+                }
+            }
+        };
+        tapkParallelFor(parser.functions.size(),256,[&](size_t i){
+            fixBody(&parser.functions[i].body,nullptr);
+        });
+        tapkParallelFor(parser.globals.size(),1024,[&](size_t i){
+            auto& g=parser.globals[i];
+            if(g.initExpr||!g.runtimeInitStatements.empty())
+                fixBody(&g.runtimeInitStatements,
+                        g.initExpr.get());
+        });
     }
     {
-        std::set<std::string> definedNames;
+        std::unordered_set<std::string> definedNames;
+        definedNames.reserve(result.functions.size()+
+                             parser.functions.size());
         for(const auto& existing:result.functions)
             if(!existing.external)definedNames.insert(existing.name);
-        std::map<std::string,std::string> renameByName(
+        std::unordered_map<std::string,std::string> renameByName(
             renames.begin(),renames.end());
+        result.functions.reserve(result.functions.size()+
+                                 parser.functions.size());
+        result.globals.reserve(result.globals.size()+
+                               parser.globals.size());
         for(auto& fn:parser.functions){
         if(auto rnIt=renameByName.find(fn.name);
            rnIt!=renameByName.end()){
@@ -29788,16 +30075,17 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         std::cerr<<"\n";
         if(fnCodegenCache.misses>0){
             // Hits were moved out of fnCodegenEntries into
-            // funcs; take those from the output (orderedKeys
-            // aligns with funcs) and the rest from the map, so
-            // the stored union is exactly what it was when hits
-            // were copied.
+            // funcs and parallel-compiled misses were never
+            // copied into the map; take both (movedKeys) from
+            // the output (orderedKeys aligns with funcs) and
+            // the rest from the map, so the stored union is
+            // exactly what it was when hits were copied.
             struct EntryRef{
                 const std::string* key;
                 const CompiledFunction* fn;
             };
             std::vector<EntryRef> entryRefs;
-            entryRefs.reserve(fnCodegenEntries.size());
+            entryRefs.reserve(fnCodegenEntries.size()+funcs.size());
             std::unordered_set<std::string> seenKeys;
             for(size_t i=0;i<funcs.size()&&
                            i<fnCodegenCache.orderedKeys.size();

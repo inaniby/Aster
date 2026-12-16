@@ -14,6 +14,7 @@
 #include <fstream>
 #include <ios>
 #include <iterator>
+#include <unordered_map>
 #include <utility>
 #include <sys/stat.h>
 
@@ -30,6 +31,37 @@ class Parser {
     // Owned by the outermost parser and handed down to every file it includes.
     IncludeState* includes=nullptr;
     IncludeState ownIncludes;
+    // Name -> first index in functions/globals, maintained
+    // lazily: every push site (declarations, string literals,
+    // statics, embeds, include merges) just appends, and the
+    // next lookup indexes the appended tail. The duplicate /
+    // conflict checks used to rescan the whole vector per
+    // declaration -- on the synthesised bootstrap TU (4,808
+    // functions, 30,760 globals, mostly string literals) that
+    // was ~210M string compares (duplicate-global scans plus
+    // the final globals x functions conflict pass) and the
+    // bulk of bootstrap-parse. First-index wins, exactly the
+    // entry the old linear scan found first; dropIncluded's
+    // erase marks the index dirty and the next lookup rebuilds
+    // it (include merges are small and rare). A vector that
+    // shrank behind our back (external mutation) also rebuilds.
+    std::unordered_map<std::string,size_t> fnNameIndex,glNameIndex;
+    size_t fnIndexed=0,glIndexed=0;
+    bool fnIndexDirty=false,glIndexDirty=false;
+    void syncFnIndex(){
+        if(fnIndexDirty||functions.size()<fnIndexed){
+            fnNameIndex.clear();fnIndexed=0;fnIndexDirty=false;
+        }
+        for(;fnIndexed<functions.size();++fnIndexed)
+            fnNameIndex.emplace(functions[fnIndexed].name,fnIndexed);
+    }
+    void syncGlIndex(){
+        if(glIndexDirty||globals.size()<glIndexed){
+            glNameIndex.clear();glIndexed=0;glIndexDirty=false;
+        }
+        for(;glIndexed<globals.size();++glIndexed)
+            glNameIndex.emplace(globals[glIndexed].name,glIndexed);
+    }
     bool eat(TK k){if(cur().k==k){++p;return true;}return false;}
     Token need(TK k,const char* msg){if(cur().k!=k)throw Error(std::string(msg)+" at "+std::to_string(cur().line)+":"+std::to_string(cur().col));return t[p++];}
     unsigned long long unsignedLiteral(const Token& tok,const char* what) {
@@ -1894,7 +1926,7 @@ class Parser {
         // v0.23.77-dev: an f32 global — the same float folder, four bytes.
         if(ty==Ty::F32){
             Global g;g.name=id.s;g.external=external;g.ty=Ty::F32;g.align=4;g.tls=tls;g.isConst=isConst;
-            for(const auto& old:globals)if(old.name==g.name)throw Error(loc(id.line,id.col,"duplicate global variable: "+g.name));
+            syncGlIndex();if(glNameIndex.count(g.name))throw Error(loc(id.line,id.col,"duplicate global variable: "+g.name));
             if(cur().k==TK::LBracket){
                 g.dims=arrayDimList("array length",kMaxNonFrameArrayElements,g.name);
                 if(!g.dims.empty()){g.isArray=true;g.count=dimsTotal(g.dims,kMaxNonFrameArrayElements,"array length",g.name,id.line,id.col);}
@@ -1919,7 +1951,7 @@ class Parser {
         // the pattern is all zero); an array repeats them once per element.
         if(ty==Ty::F64){
             Global g;g.name=id.s;g.external=external;g.ty=Ty::F64;g.align=8;g.tls=tls;g.isConst=isConst;
-            for(const auto& old:globals)if(old.name==g.name)throw Error(loc(id.line,id.col,"duplicate global variable: "+g.name));
+            syncGlIndex();if(glNameIndex.count(g.name))throw Error(loc(id.line,id.col,"duplicate global variable: "+g.name));
             if(cur().k==TK::LBracket){
                 g.dims=arrayDimList("array length",kMaxNonFrameArrayElements,g.name);
                 if(!g.dims.empty()){g.isArray=true;g.count=dimsTotal(g.dims,kMaxNonFrameArrayElements,"array length",g.name,id.line,id.col);}
@@ -1957,7 +1989,7 @@ class Parser {
             // with. The length used to be unreachable here: the Bool branch
             // never looked for a `[`, so a bool array was a syntax error.
             Global g;g.name=id.s;g.external=external;g.isBool=true;g.ty=Ty::Bool;g.tls=tls;g.isConst=isConst;
-            for(const auto& old:globals)if(old.name==g.name)throw Error(loc(id.line,id.col,"duplicate global variable: "+g.name));
+            syncGlIndex();if(glNameIndex.count(g.name))throw Error(loc(id.line,id.col,"duplicate global variable: "+g.name));
             if(cur().k==TK::LBracket){
                 // v0.23.31-dev: one `[N]` per dimension, outermost first; the
                 // total element count is what `.data`/`.bss` sizing uses.
@@ -1981,7 +2013,7 @@ class Parser {
         // composite, so its bytes are laid out here and copied to .data as is.
         if(tyIsStruct(ty)){
             Global g;g.name=id.s;g.external=external;g.ty=ty;g.align=tyAlign(ty);g.tls=tls;g.isConst=isConst;
-            for(const auto& old:globals)if(old.name==g.name)throw Error(loc(id.line,id.col,"duplicate global variable: "+g.name));
+            syncGlIndex();if(glNameIndex.count(g.name))throw Error(loc(id.line,id.col,"duplicate global variable: "+g.name));
             // v0.23.28-dev: `let pts : Point [ 4 ] = Point { 0, 0 };` — N
             // elements laid out end to end, each a copy of the constant
             // aggregate. An array of composites used to be unreachable from
@@ -2046,9 +2078,10 @@ class Parser {
             if(al>4096)throw Error("alignment must not exceed 4096 bytes: "+g.name);
             g.align=al;
         }
-        for(const auto& old:globals)if(old.name==g.name){
-            if(!old.fromInclude)throw Error("duplicate global variable: "+g.name);
-            dropIncluded(g.name);break;   // this file's own definition wins
+        syncGlIndex();
+        if(auto dup=glNameIndex.find(g.name);dup!=glNameIndex.end()){
+            if(!globals[dup->second].fromInclude)throw Error("duplicate global variable: "+g.name);
+            dropIncluded(g.name);   // this file's own definition wins
         }
         if(external){need(TK::Semi,"expected ';' after extern global declaration");}
         else if(isFuncType&&cur().k!=TK::Eq){
@@ -2131,6 +2164,15 @@ public:
             g_structs.clear();g_structIndex.clear();
             g_enums.clear();g_enumIndex.clear();g_enumConsts.clear();
             g_typeAlias.clear();
+        }
+        // Large synthesised TUs (bootstrap: ~1.1M tokens,
+        // 4.8k functions, 30.8k globals) otherwise grow these
+        // vectors/maps through ~15 reallocations/rehashes.
+        if(t.size()>4096){
+            functions.reserve(t.size()/200+16);
+            globals.reserve(t.size()/32+16);
+            fnNameIndex.reserve(t.size()/200+16);
+            glNameIndex.reserve(t.size()/32+16);
         }
     }
     std::vector<Function> functions;
@@ -2278,13 +2320,15 @@ public:
             globals.push_back(std::move(d));
         }
     }
-    const Function* findFunction(const std::string& n)const{
-        for(const auto& f:functions)if(f.name==n)return &f;
-        return nullptr;
+    const Function* findFunction(const std::string& n){
+        syncFnIndex();
+        auto it=fnNameIndex.find(n);
+        return it==fnNameIndex.end()?nullptr:&functions[it->second];
     }
-    const Global* findGlobal(const std::string& n)const{
-        for(const auto& g:globals)if(g.name==n)return &g;
-        return nullptr;
+    const Global* findGlobal(const std::string& n){
+        syncGlIndex();
+        auto it=glNameIndex.find(n);
+        return it==glNameIndex.end()?nullptr:&globals[it->second];
     }
     // A definition in this file supersedes a declaration that arrived through
     // `include` — which is what makes "include the header, then define the
@@ -2293,10 +2337,10 @@ public:
     void dropIncluded(const std::string& name){
         auto fit=std::find_if(functions.begin(),functions.end(),
             [&](const Function& x){return x.name==name&&x.fromInclude;});
-        if(fit!=functions.end())functions.erase(fit);
+        if(fit!=functions.end()){functions.erase(fit);fnIndexDirty=true;}
         auto git=std::find_if(globals.begin(),globals.end(),
             [&](const Global& x){return x.name==name&&x.fromInclude;});
-        if(git!=globals.end())globals.erase(git);
+        if(git!=globals.end()){globals.erase(git);glIndexDirty=true;}
     }
     void parse(){
         while(cur().k!=TK::End){
@@ -2381,9 +2425,10 @@ public:
             if(f.name=="main"&&rty!=Ty::I32)throw Error("main must return i32");
             if(f.external)need(TK::Semi,"expected ';' after extern function declaration");
             else {pendingStatics.clear();f.body=block();f.statics=pendingStatics;if(f.body.empty())throw Error("function body cannot be empty: "+f.name);}
-        for(const auto& old:functions)if(old.name==f.name){
-            if(!old.fromInclude)throw Error("duplicate function declaration: "+f.name);
-            dropIncluded(f.name);break;   // this file's own definition wins
+        syncFnIndex();
+        if(auto dup=fnNameIndex.find(f.name);dup!=fnNameIndex.end()){
+            if(!functions[dup->second].fromInclude)throw Error("duplicate function declaration: "+f.name);
+            dropIncluded(f.name);   // this file's own definition wins
         }
         functions.push_back(std::move(f));
         }
@@ -2398,7 +2443,8 @@ public:
                     (n==2||f.paramTypes[2]==Ty::Ptr);
             if(!ok)throw Error("main must take no parameters, or (argc: i32, argv: ptr[, envp: ptr])");
         }
-        for(const auto& g:globals)for(const auto& f:functions)if(g.name==f.name)throw Error("global variable conflicts with function: "+g.name);
+        syncFnIndex();
+        for(const auto& g:globals)if(fnNameIndex.count(g.name))throw Error("global variable conflicts with function: "+g.name);
     }
 };
 

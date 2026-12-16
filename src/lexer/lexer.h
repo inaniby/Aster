@@ -50,9 +50,17 @@ public:
     explicit Lexer(const std::string& x):s(x){}
     std::vector<Token> run() {
         std::vector<Token> v;
+        // Cold bootstrap TU is ~4.7 MB / ~900k tokens; growing
+        // the token vector from empty copied it ~20 times.
+        v.reserve(s.size()/5+16);
         for (;;) {
             for (;;) { // skip whitespace and comments (// line, /* block */)
-                while (std::isspace((unsigned char)peek())) take();
+                while (p<s.size()) {
+                    char w=s[p];
+                    if(w==' '||w=='\t'||w=='\r'||w=='\v'||w=='\f'){++p;++col;}
+                    else if(w=='\n'){++p;++line;col=1;}
+                    else break;
+                }
                 if (peek()=='/'&&peek(1)=='/') {
                     while(peek()&&peek()!='\n') take();
                     continue;
@@ -68,10 +76,51 @@ public:
             unsigned l=line,c=col; char ch=peek();
             if (!ch) { v.push_back({TK::End,"",l,c}); break; }
             if (std::isalpha((unsigned char)ch)||ch=='_') {
-                std::string x; while(std::isalnum((unsigned char)peek())||peek()=='_') x+=take();
+                // Span-assign instead of char-by-char append, and
+                // dispatch keywords by length: the old chain ran
+                // up to ~35 string compares per identifier, and
+                // identifiers are the most common token in the
+                // synthesised bootstrap TU.
+                size_t begin=p;
+                while(p<s.size()&&(std::isalnum((unsigned char)s[p])||s[p]=='_')) ++p;
+                col+=(unsigned)(p-begin);
+                std::string x(s.data()+begin,p-begin);
                 TK k=TK::Ident;
-                if(x=="fn")k=TK::Fn; else if(x=="extern")k=TK::Extern; else if(x=="main")k=TK::Main; else if(x=="let")k=TK::Let;
-                else if(x=="return")k=TK::Return; else if(x=="if")k=TK::If; else if(x=="else")k=TK::Else; else if(x=="while")k=TK::While; else if(x=="for")k=TK::For; else if(x=="break")k=TK::Break; else if(x=="continue")k=TK::Continue; else if(x=="switch")k=TK::Switch; else if(x=="case")k=TK::Case; else if(x=="default")k=TK::Default; else if(x=="i32")k=TK::I32; else if(x=="ptr")k=TK::Ptr; else if(x=="bool")k=TK::Bool; else if(x=="void")k=TK::Void;
+                switch(x.size()){
+                case 2:
+                    if(x=="fn")k=TK::Fn; else if(x=="if")k=TK::If;
+                    else if(x=="do")k=TK::Do; else if(x=="u8")k=TK::U8;
+                    break;
+                case 3:
+                    if(x=="let")k=TK::Let; else if(x=="for")k=TK::For;
+                    else if(x=="i32")k=TK::I32; else if(x=="ptr")k=TK::Ptr;
+                    else if(x=="i64")k=TK::I64; else if(x=="u32")k=TK::U32;
+                    else if(x=="u64")k=TK::U64; else if(x=="u16")k=TK::U16;
+                    break;
+                case 4:
+                    if(x=="main")k=TK::Main; else if(x=="else")k=TK::Else;
+                    else if(x=="bool")k=TK::Bool; else if(x=="void")k=TK::Void;
+                    else if(x=="enum")k=TK::Enum; else if(x=="type")k=TK::Type;
+                    else if(x=="case")k=TK::Case;
+                    else if(x=="true")k=TK::True; else if(x=="char")k=TK::CharType;
+                    break;
+                case 5:
+                    if(x=="while")k=TK::While; else if(x=="break")k=TK::Break;
+                    else if(x=="false")k=TK::False; else if(x=="union")k=TK::Union;
+                    else if(x=="const")k=TK::Const;
+                    break;
+                case 6:
+                    if(x=="extern")k=TK::Extern; else if(x=="return")k=TK::Return;
+                    else if(x=="switch")k=TK::Switch; else if(x=="struct")k=TK::Struct;
+                    break;
+                case 7:
+                    if(x=="include")k=TK::Include; else if(x=="default")k=TK::Default;
+                    break;
+                case 8:
+                    if(x=="continue")k=TK::Continue;
+                    break;
+                default: break;
+                }
                 // P1-13: `i8`/`i16` are context keywords, not reserved
                 // words — the lexer leaves them as Ident and the parser
                 // reads them as a type only where a type is expected
@@ -79,22 +128,16 @@ public:
                 // use them as identifiers (`let i8: i32 = 3;`), which
                 // bdb7eb7 accepted. The remaining integer types stay
                 // unconditional keywords, as before.
-                else if(x=="i64")k=TK::I64; else if(x=="u8")k=TK::U8; else if(x=="u16")k=TK::U16; else if(x=="u32")k=TK::U32; else if(x=="u64")k=TK::U64; else if(x=="struct")k=TK::Struct; else if(x=="enum")k=TK::Enum;
                 // v0.23.67-dev: `type` and `const`. Neither is an identifier
                 // anywhere in the shipped corpus — the byte baseline's examples,
                 // stdlib and the self-hosting source all spell their own names
                 // without them — so reserving both costs no existing program a
                 // byte. (That is checked, not assumed: the alias-const suite
                 // greps the corpus for both spellings before it uses them.)
-                else if(x=="type")k=TK::Type; else if(x=="const")k=TK::Const;
-                else if(x=="include")k=TK::Include;   // v0.23.13-dev (P3.4)
                 // v0.23.25-dev: true/false are reserved words now. No shipped
                 // example or suite used either as an identifier, so the byte
                 // baseline holds by construction.
-                else if(x=="true")k=TK::True; else if(x=="false")k=TK::False; else if(x=="char")k=TK::CharType;   // v0.23.69-dev
-                else if(x=="union")k=TK::Union;   // v0.23.70-dev: a union declaration shares the struct tag namespace
-                else if(x=="do")k=TK::Do;             // v0.23.77-dev: the do-while loop keyword
-                v.push_back({k,x,l,c}); continue;
+                v.push_back({k,std::move(x),l,c}); continue;
             }
             if(std::isdigit((unsigned char)ch)) {
                 std::string x;
@@ -164,9 +207,19 @@ public:
                     if(!ok) throw Error("invalid numeric suffix '"+suf+"' at "+std::to_string(l)+":"+std::to_string(c));
                 }
                 x += suf;   // carry the suffix in s; unsignedLiteral strips it
-                v.push_back({TK::Number,x,l,c}); continue;
+                v.push_back({TK::Number,std::move(x),l,c}); continue;
             }
             if(ch=='"') {
+                // Fast path: no escape / newline before the
+                // closing quote -- span-assign the raw bytes.
+                // (27k string literals in the bootstrap TU.)
+                size_t q=p+1;
+                while(q<s.size()&&s[q]!='"'&&s[q]!='\\'&&s[q]!='\n'&&s[q]!='\r') ++q;
+                if(q<s.size()&&s[q]=='"'){
+                    std::string value(s.data()+p+1,q-p-1);
+                    col+=(unsigned)(q-p+1); p=q+1;
+                    v.push_back({TK::String,std::move(value),l,c}); continue;
+                }
                 take(); std::string value; bool closed=false;
                 while(peek()) {
                     char q=take();
@@ -178,7 +231,7 @@ public:
                     } else value+=q;
                 }
                 if(!closed)throw Error("unterminated string literal at "+std::to_string(l)+":"+std::to_string(c));
-                v.push_back({TK::String,value,l,c}); continue;
+                v.push_back({TK::String,std::move(value),l,c}); continue;
             }
             // v0.23.50-dev: a character literal 'x' or '\xHH' holds exactly one
             // code unit (an escape counts as the one), closed by a single quote.
