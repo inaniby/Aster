@@ -92,7 +92,7 @@ print('  OK the frame is per-function up to the 32768 cap, RA at frame-8')
 
 assert 'bool seenDot=false, seenExp=false;' in s, 'lexer lost its one-dot/one-exp state'
 assert "!seenDot&&!seenExp&&d=='.'&&isDig(at(q+1))" in s, 'the fractional-part guard is gone'
-assert "!seenExp&&(q=='e'||q=='E')" in s, 'the exponent guard is gone'
+assert "!seenExp&&(d=='e'||d=='E')" in s, 'the exponent guard is gone'
 print('  OK lexer accepts at most one fractional part and one exponent')
 PY
 bump; bump

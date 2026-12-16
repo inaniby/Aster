@@ -532,7 +532,7 @@ mutate(){ # <label> [<old> <new> <expected count>]... (one or more triples)
 # still caught by the other, so the mutant that restores the original defect
 # removes both at once (in both linkers) and must be refused by link-so/link-obj.
 mutate 'm1: both D-03 filters removed (original mis-refusal)' \
-    '(s.info&0xfu)!=2)ownerOf.emplace' 'true)ownerOf.emplace' 2 'r.type!=283' 'true' 2
+    '(s.info&0xfu)!=2)ownerOf.emplace' 'true)ownerOf.emplace' 2 'r.type != 283' 'true' 2
 mutate 'm2: project page-size is discarded again' \
     'const uint64_t filePage = cliPageSet ? ps : (spec.pageSize?spec.pageSize:ps);' \
     'const uint64_t filePage = ps;' 2 \
