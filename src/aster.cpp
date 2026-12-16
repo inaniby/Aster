@@ -17689,8 +17689,8 @@ static P7DegradeResult p7DegradeLeaves(
         sharedPeers;
     std::shared_ptr<const std::map<std::string, std::string>>
         sharedTClassBinary;
-    auto sharedViewCache = std::make_shared<
-        std::map<std::string, aster::dex::TjClassView>>();
+    auto sharedViewCache =
+        std::make_shared<aster::dex::TjSharedViewCache>();
     auto ensureSharedMaps = [&]() {
         if (!sharedPeers)
             sharedPeers = std::make_shared<
@@ -17758,9 +17758,8 @@ static P7DegradeResult p7DegradeLeaves(
             const std::vector<std::pair<
                 int, const aster::TCodeLeafRecord*>>&
                 syntheticRecords,
-            const std::shared_ptr<std::map<
-                std::string, aster::dex::TjClassView>>&
-                viewCache) {
+            const std::shared_ptr<
+                aster::dex::TjSharedViewCache>& viewCache) {
             P7DegradeFragment frag;
             auto pushWholeLeaf = [&](P7Leaf& leaf) {
                 leaf.throwsUnconditionally =
@@ -18612,15 +18611,14 @@ static P7DegradeResult p7DegradeLeaves(
             // Fragment misses compute in parallel: each class
             // writes only its own slot, shared maps are read
             // through p7MapGet (no operator[] mutation), and
-            // each worker thread gets its own view cache (the
-            // shared one is a plain map). Merge order below is
-            // program order, so results are byte-identical to
-            // the serial pass. A signature change invalidates
+            // every worker shares one thread-safe view cache
+            // (per-thread caches each rebuilt the same
+            // android.jar views). Merge order below is program
+            // order, so results are byte-identical to the
+            // serial pass. A signature change invalidates
             // every fragment (maps fingerprint); serial compute
             // was 5.7 s of the stdlib-constant edit build.
             ensureSharedMaps();
-            static std::atomic<uint64_t> viewCacheGen{0};
-            const uint64_t gen = ++viewCacheGen;
             // Dynamic scheduling: fragment cost is skewed (a
             // few huge classes dominate), so static contiguous
             // chunks leave one worker with most of the work.
@@ -18633,15 +18631,6 @@ static P7DegradeResult p7DegradeLeaves(
                 if (ci >= program.classes.size()) return;
                 if (fragLoaded[ci]) continue;
                 try {
-                thread_local uint64_t tlsGen = 0;
-                thread_local std::shared_ptr<std::map<
-                    std::string, aster::dex::TjClassView>>
-                    tlsCache;
-                if (tlsGen != gen || !tlsCache) {
-                    tlsCache = std::make_shared<std::map<
-                        std::string, aster::dex::TjClassView>>();
-                    tlsGen = gen;
-                }
                 const aster::TClassDecl& cls =
                     program.classes[ci];
                 static const std::vector<std::pair<
@@ -18654,7 +18643,7 @@ static P7DegradeResult p7DegradeLeaves(
                         ? synIt->second
                         : kNoSynthetic;
                 fragments[ci] = computeFragment(
-                    cls, syntheticRecords, tlsCache);
+                    cls, syntheticRecords, sharedViewCache);
                 if (fragCacheable[ci]) {
                     CacheWriter writer;
                     writer.enableIntern();

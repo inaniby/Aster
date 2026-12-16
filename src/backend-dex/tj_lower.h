@@ -26,9 +26,13 @@
 // failure, not a guess.
 #pragma once
 
+#include <cstdint>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <shared_mutex>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -92,6 +96,32 @@ struct TjClassView {
     bool isEnum = false;
     uint32_t access = 0;
     std::vector<TjMemberInfo> members;
+    // Member indices by name, declaration order preserved:
+    // lookupMembers scanned every member of every ancestor
+    // (10.9M member visits on a cold template build).
+    std::unordered_map<std::string, std::vector<uint32_t>>
+        membersByName;
+};
+
+// Thread-safe shared view/hierarchy cache (cold-build line,
+// 2026-12-16): degrade fragments and extra-java bodies lower in
+// parallel against one cache instead of per-thread copies that
+// each rebuild the same android.jar views. Entries are
+// immutable shared_ptrs, so a caller holding one is safe
+// against concurrent inserts and overlay invalidation. A view
+// or hierarchy is only stored here when no per-body overlay
+// model contributed to it, so the stored value is exactly what
+// any body sharing the cache would compute from the fixed
+// table + base peer models.
+struct TjSharedViewCache {
+    std::shared_mutex mutex;
+    std::unordered_map<std::string,
+                       std::shared_ptr<const TjClassView>>
+        views;
+    std::unordered_map<
+        std::string,
+        std::shared_ptr<const std::vector<std::string>>>
+        hierarchies;
 };
 
 struct TjLeafContext {
@@ -105,8 +135,7 @@ struct TjLeafContext {
     std::shared_ptr<const std::map<std::string, TjClassModel>> peers;
     std::shared_ptr<const std::map<std::string, TjClassModel>>
         peersOverlay;
-    std::shared_ptr<std::map<std::string, TjClassView>>
-        sharedViewCache;
+    std::shared_ptr<TjSharedViewCache> sharedViewCache;
     // .t class name -> Java binary name (peer or @指代类 target).
     // Shared for the same reason.
     std::shared_ptr<const std::map<std::string, std::string>>

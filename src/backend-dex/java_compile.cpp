@@ -3,8 +3,11 @@
 #include "backend-dex/java_compile.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdlib>
 #include <functional>
 #include <set>
+#include <thread>
 
 #include "common/common.h"
 #include "parser/java_frontend/java_frontend.h"
@@ -56,6 +59,53 @@ bool endsWith(const std::string& text, const std::string& suffix) {
                         suffix) == 0;
 }
 
+// Same job-count contract as the driver's tapkJobs
+// (ASTER_T_JOBS=1 is the serial control; results merge in
+// program order, so output is identical for any job count).
+int javaJobs() {
+    static int jobs = [] {
+        if (const char* e = std::getenv("ASTER_T_JOBS")) {
+            int v = std::atoi(e);
+            if (v >= 1) return v > 16 ? 16 : v;
+        }
+        unsigned hc = std::thread::hardware_concurrency();
+        if (hc == 0) return 1;
+        return hc > 8 ? 8 : static_cast<int>(hc);
+    }();
+    return jobs;
+}
+
+// Dynamic scheduling over [0,n): body sizes are skewed (one
+// huge file vs stubs), so workers pull the next index.
+// fn(i) must write only slot i; exceptions are captured per
+// slot by the caller when order matters.
+template <typename Fn>
+void parallelDynamic(size_t n, Fn&& fn) {
+    int jobs = javaJobs();
+    if (jobs <= 1 || n < 2) {
+        for (size_t i = 0; i < n; i++) fn(i);
+        return;
+    }
+    std::atomic<size_t> next{0};
+    auto worker = [&]() {
+        for (;;) {
+            size_t i = next.fetch_add(1);
+            if (i >= n) return;
+            fn(i);
+        }
+    };
+    std::vector<std::thread> workers;
+    for (int w = 1; w < jobs; w++) {
+        try {
+            workers.emplace_back(worker);
+        } catch (...) {
+            break;  // thread creation refused: fewer workers
+        }
+    }
+    worker();
+    for (auto& w : workers) w.join();
+}
+
 struct TypeInfo {
     const TJMemberDecl* decl = nullptr;
     const javafrontend::JavaUnit* unit = nullptr;
@@ -85,13 +135,33 @@ JavaCompileResult compileJavaSources(
     // source does not hide the state of the rest.
     std::vector<javafrontend::JavaUnit> units;
     std::set<std::string> failedFiles;
-    for (const std::string& file : files) {
-        try {
-            units.push_back(javafrontend::parseJavaFile(file));
-        } catch (const std::exception& e) {
-            result.fileFailures.push_back(file + ": " + e.what());
-            result.fileReports.push_back(file + " FAIL " + e.what());
-            failedFiles.insert(file);
+    {
+        struct ParseSlot {
+            bool ok = false;
+            javafrontend::JavaUnit unit;
+            std::string failure;
+        };
+        std::vector<ParseSlot> slots(files.size());
+        parallelDynamic(files.size(), [&](size_t i) {
+            try {
+                slots[i].unit =
+                    javafrontend::parseJavaFile(files[i]);
+                slots[i].ok = true;
+            } catch (const std::exception& e) {
+                slots[i].failure = e.what();
+            }
+        });
+        units.reserve(files.size());
+        for (size_t i = 0; i < files.size(); i++) {
+            if (slots[i].ok) {
+                units.push_back(std::move(slots[i].unit));
+            } else {
+                result.fileFailures.push_back(
+                    files[i] + ": " + slots[i].failure);
+                result.fileReports.push_back(
+                    files[i] + " FAIL " + slots[i].failure);
+                failedFiles.insert(files[i]);
+            }
         }
     }
 
@@ -109,10 +179,13 @@ JavaCompileResult compileJavaSources(
     auto augmentedImports =
             [&](const javafrontend::JavaUnit& unit) {
         std::vector<std::string> imports = unit.imports;
-        for (const std::string& name : packageTypes[unit.packageName])
-            imports.push_back(unit.packageName.empty()
-                                  ? name
-                                  : unit.packageName + "." + name);
+        auto packageIt = packageTypes.find(unit.packageName);
+        if (packageIt != packageTypes.end())
+            for (const std::string& name : packageIt->second)
+                imports.push_back(unit.packageName.empty()
+                                      ? name
+                                      : unit.packageName + "." +
+                                            name);
         return imports;
     };
 
@@ -549,63 +622,99 @@ JavaCompileResult compileJavaSources(
         peers[info.binary] = info.model;
     auto sharedPeers = std::make_shared<
         const std::map<std::string, TjClassModel>>(peers);
-    auto sharedViewCache = std::make_shared<
-        std::map<std::string, TjClassView>>();
+    auto sharedViewCache =
+        std::make_shared<TjSharedViewCache>();
 
     // Lower bodies, one top-level type at a time (nested types
-    // generate recursively inside lowerNestedClass).
+    // generate recursively inside lowerNestedClass). Bodies
+    // lower in parallel into per-type slots -- the table and
+    // peer models are read-only here and the view cache is
+    // thread-safe -- then merge in type order, so classes,
+    // failures, accessors and accounting are exactly the
+    // serial result for any job count.
     std::map<std::string, int> fileClasses;
     std::map<std::string, std::pair<int, int>> fileMembers;
-    for (const TypeInfo& info : types) {
-        if (!info.outerBinary.empty()) continue;
-        const javafrontend::JavaUnit& unit = *info.unit;
-        TjLeafContext ctx;
-        ctx.table = &table;
-        ctx.peers = sharedPeers;
-        ctx.sharedViewCache = sharedViewCache;
-        ctx.ownerBinary = info.binary;
-        ctx.imports = augmentedImports(unit);
-        ctx.nestedTypes = info.scope;
-        ctx.tClassBinary = std::make_shared<
-            const std::map<std::string, std::string>>(
-            info.genericTypes);
-        ctx.nestRoot = info.binary;
-        ctx.sysSourceFile = unit.sourceFile;
-        // Resolve static imports to (binary, member) pairs. An
-        // unresolvable static import is a compile error in Java;
-        // register it as a file failure and do not lower the
-        // file's types (fail-closed, never a silent drop).
+    struct BodySlot {
+        bool attempted = false;
         bool staticOk = true;
-        for (const std::string& imp : unit.staticImports) {
-            size_t dot = imp.rfind('.');
-            std::string classPart =
-                dot == std::string::npos ? imp : imp.substr(0, dot);
-            std::string member =
-                dot == std::string::npos ? "*" : imp.substr(dot + 1);
-            std::string err;
-            std::string binary = resolveJavaBinary(
-                classPart, ctx.imports, table, err);
-            if (binary.empty()) {
-                result.fileFailures.push_back(
-                    unit.sourceFile + ": static import " + imp +
-                    " unresolved (" + err + ")");
-                staticOk = false;
-                break;
+        std::string staticFailure;
+        TjClassResult lowered;
+        std::exception_ptr error;
+    };
+    std::vector<BodySlot> bodySlots(types.size());
+    parallelDynamic(types.size(), [&](size_t ti) {
+        const TypeInfo& info = types[ti];
+        if (!info.outerBinary.empty()) return;
+        BodySlot& slot = bodySlots[ti];
+        slot.attempted = true;
+        try {
+            const javafrontend::JavaUnit& unit = *info.unit;
+            TjLeafContext ctx;
+            ctx.table = &table;
+            ctx.peers = sharedPeers;
+            ctx.sharedViewCache = sharedViewCache;
+            ctx.ownerBinary = info.binary;
+            ctx.imports = augmentedImports(unit);
+            ctx.nestedTypes = info.scope;
+            ctx.tClassBinary = std::make_shared<
+                const std::map<std::string, std::string>>(
+                info.genericTypes);
+            ctx.nestRoot = info.binary;
+            ctx.sysSourceFile = unit.sourceFile;
+            // Resolve static imports to (binary, member)
+            // pairs. An unresolvable static import is a
+            // compile error in Java; register it as a file
+            // failure and do not lower the file's types
+            // (fail-closed, never a silent drop).
+            for (const std::string& imp : unit.staticImports) {
+                size_t dot = imp.rfind('.');
+                std::string classPart =
+                    dot == std::string::npos
+                        ? imp
+                        : imp.substr(0, dot);
+                std::string member =
+                    dot == std::string::npos
+                        ? "*"
+                        : imp.substr(dot + 1);
+                std::string err;
+                std::string binary = resolveJavaBinary(
+                    classPart, ctx.imports, table, err);
+                if (binary.empty()) {
+                    slot.staticFailure =
+                        unit.sourceFile + ": static import " +
+                        imp + " unresolved (" + err + ")";
+                    slot.staticOk = false;
+                    break;
+                }
+                ctx.staticImports.push_back({binary, member});
             }
-            ctx.staticImports.push_back({binary, member});
+            if (slot.staticOk)
+                slot.lowered = lowerNestedClass(
+                    *info.decl, ctx, info.binary, false);
+        } catch (...) {
+            slot.error = std::current_exception();
         }
-        if (!staticOk) {
+    });
+    for (size_t ti = 0; ti < types.size(); ti++) {
+        BodySlot& slot = bodySlots[ti];
+        if (!slot.attempted) continue;
+        if (slot.error) std::rethrow_exception(slot.error);
+        const TypeInfo& info = types[ti];
+        const javafrontend::JavaUnit& unit = *info.unit;
+        if (!slot.staticOk) {
+            result.fileFailures.push_back(slot.staticFailure);
             failedFiles.insert(unit.sourceFile);
             continue;
         }
-        TjClassResult lowered =
-            lowerNestedClass(*info.decl, ctx, info.binary, false);
+        TjClassResult& lowered = slot.lowered;
         result.membersTotal += lowered.membersTotal;
         result.membersInjected += lowered.membersInjected;
         fileMembers[unit.sourceFile].first +=
             lowered.membersInjected;
-        fileMembers[unit.sourceFile].second += lowered.membersTotal;
-        for (const std::string& failure : lowered.memberFailures)
+        fileMembers[unit.sourceFile].second +=
+            lowered.membersTotal;
+        for (const std::string& failure :
+             lowered.memberFailures)
             result.memberFailures.push_back(failure);
         result.anonClasses += lowered.anonClasses;
         result.lambdaClasses += lowered.lambdaClasses;
@@ -625,7 +734,8 @@ JavaCompileResult compileJavaSources(
         fileClasses[unit.sourceFile]++;
         for (DexClass& generated : lowered.generatedClasses) {
             if (generated.sourceFile.empty())
-                generated.sourceFile = baseNameOf(unit.sourceFile);
+                generated.sourceFile =
+                    baseNameOf(unit.sourceFile);
             result.classes.push_back(generated);
             fileClasses[unit.sourceFile]++;
         }

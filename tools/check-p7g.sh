@@ -118,6 +118,29 @@ for line in \
 done
 pass "extra_java 16/16 files, 55 classes, members 880/880"
 
+# Cold-build line (2026-12-16): extra-java parse + body
+# lowering run in parallel with an ordered merge; the DEX
+# bytes and the per-file report must be identical for
+# ASTER_T_JOBS=1 (serial control) and 4.
+for jobs in 1 4; do
+    # shellcheck disable=SC2046
+    ASTER_T_JOBS=$jobs "$ASTER" build-java-dex \
+        --dependency 依赖库/androidx/recyclerview-1.2.1.aar \
+        --dependency 依赖库/androidx/annotation-1.3.0.jar \
+        --dependency 依赖库/androidx/core-1.6.0.aar \
+        $(find extra_java -name '*.java' | sort) \
+        -o "$WORK/extra-jobs.dex" \
+        > "$WORK/extra-jobs$jobs.out" 2>&1 \
+        || { cat "$WORK/extra-jobs$jobs.out" >&2; \
+             fail "build-java-dex jobs=$jobs"; }
+    cp "$WORK/extra-jobs.dex" "$WORK/extra-jobs$jobs.dex"
+done
+cmp "$WORK/extra-jobs1.dex" "$WORK/extra-jobs4.dex" \
+    || fail "extra-java DEX differs between jobs=1 and jobs=4"
+cmp "$WORK/extra-jobs1.out" "$WORK/extra-jobs4.out" \
+    || fail "extra-java report differs between jobs=1 and jobs=4"
+pass "extra-java parallel/serial byte-identical (jobs 1 vs 4)"
+
 echo "== Java frontend shapes fixture =="
 mkdir -p "$WORK/javafix"
 cat > "$WORK/javafix/Shapes.java" <<'JAVA'
