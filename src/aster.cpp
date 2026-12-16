@@ -38,6 +38,9 @@
 #include <thread>               // build-t-apk phase 4: parallel cache loads
 #include <atomic>
 #include <mutex>
+#include <condition_variable>
+#include <deque>
+#include <tuple>
 #if __has_include("cn_parser.hpp") && __has_include("lexer/cn_lexer.hpp") && \
     __has_include("lexer/cn_lexer.cpp") && __has_include("parser/cn_parser.cpp") && \
     __has_include("parser/cn_formatter.hpp") && __has_include("parser/cn_formatter.cpp") && \
@@ -14420,6 +14423,94 @@ struct TApkCache {
     // once per entry (369 degrade fragments per cold build).
     std::mutex dirMutex;
     bool dirReady = false;
+    // Async store queue (cold-degrade3): degrade-fragment
+    // payloads are only read by *later* builds (this build
+    // keeps the fragments in memory), but storing 369 small
+    // files synchronously inside the fragment workers cost
+    // more wall time than serialising them (fopen/write/
+    // rename latency per file). Two writer threads drain the
+    // queue while the rest of the pipeline runs;
+    // flushAsync() at the end of runBuildTApk (before the
+    // daemon child's bookkeeping write, whose recorded-store
+    // list the parent re-reads from disk) waits for the
+    // queue to empty. A killed process loses queued entries
+    // only: store() writes tmp+rename, so no partial entry
+    // is ever visible, and a lost entry is a future miss.
+    std::mutex asyncMutex;
+    std::condition_variable asyncCv;
+    std::deque<std::tuple<std::string, std::string,
+                          std::string, std::string>>
+        asyncQueue;
+    std::vector<std::thread> asyncWorkers;
+    bool asyncStop = false;
+    int asyncInFlight = 0;
+    ~TApkCache() {
+        flushAsync();
+        {
+            std::lock_guard<std::mutex> lock(asyncMutex);
+            asyncStop = true;
+        }
+        asyncCv.notify_all();
+        for (auto& w : asyncWorkers)
+            if (w.joinable()) w.join();
+    }
+    void storeAsync(const std::string& kind,
+                    const std::string& key,
+                    std::string payload,
+                    const std::string& tag) {
+        if (!enabled) return;
+        {
+            std::lock_guard<std::mutex> lock(asyncMutex);
+            if (asyncWorkers.empty()) {
+                for (int i = 0; i < 2; i++) {
+                    try {
+                        asyncWorkers.emplace_back(
+                            [this] { asyncWorkerLoop(); });
+                    } catch (...) {
+                        break;
+                    }
+                }
+                if (asyncWorkers.empty()) {
+                    // No threads available: store inline.
+                    store(kind, key, payload, tag);
+                    return;
+                }
+            }
+            asyncQueue.emplace_back(kind, key,
+                                    std::move(payload), tag);
+        }
+        asyncCv.notify_one();
+    }
+    void flushAsync() {
+        std::unique_lock<std::mutex> lock(asyncMutex);
+        asyncCv.wait(lock, [this] {
+            return asyncQueue.empty() && asyncInFlight == 0;
+        });
+    }
+    void asyncWorkerLoop() {
+        for (;;) {
+            std::tuple<std::string, std::string, std::string,
+                       std::string>
+                item;
+            {
+                std::unique_lock<std::mutex> lock(asyncMutex);
+                asyncCv.wait(lock, [this] {
+                    return asyncStop || !asyncQueue.empty();
+                });
+                if (asyncQueue.empty()) return;
+                item = std::move(asyncQueue.front());
+                asyncQueue.pop_front();
+                asyncInFlight++;
+            }
+            store(std::get<0>(item), std::get<1>(item),
+                  std::get<2>(item), std::get<3>(item));
+            {
+                std::lock_guard<std::mutex> lock(asyncMutex);
+                asyncInFlight--;
+            }
+            asyncCv.notify_all();
+        }
+    }
 
     // Whole-file read at fread speed (phase 2), sized up front
     // (phase 3: append-growth recopied multi-MB payloads).
@@ -18652,15 +18743,16 @@ static P7DegradeResult p7DegradeLeaves(
                 aster::dex::lowerClassMembers(
                     injectDecls, ctx, ownerBinary, superBinary,
                     interfaces, accessFlags, !isProxy);
-            result.methods = lowered.cls.methods;
+            result.methods = std::move(lowered.cls.methods);
             for (const auto& field : lowered.cls.fields)
                 if (field.constantValue)
                     result.fieldConstants[field.name] =
                         *field.constantValue;
-            result.generatedClasses = lowered.generatedClasses;
-            result.accessors = lowered.accessors;
-            result.nestAccess = lowered.nestAccess;
-            for (const auto& kv : lowered.nestAccess)
+            result.generatedClasses =
+                std::move(lowered.generatedClasses);
+            result.accessors = std::move(lowered.accessors);
+            result.nestAccess = std::move(lowered.nestAccess);
+            for (const auto& kv : result.nestAccess)
                 frag.memberNestAccess[kv.first] += kv.second;
             result.total += lowered.membersTotal;
             result.injected += lowered.membersInjected;
@@ -19456,8 +19548,9 @@ static P7DegradeResult p7DegradeLeaves(
                     writer.enableIntern(256);
                     cacheSer(writer, fragments[ci]);
                     fragHashes[ci] = cacheHashHex(writer.buf);
-                    cache->store("degrade", fragKeys[ci],
-                                 writer.buf, fragHashes[ci]);
+                    cache->storeAsync("degrade", fragKeys[ci],
+                                      std::move(writer.buf),
+                                      fragHashes[ci]);
                 }
                 } catch (...) {
                     std::lock_guard<std::mutex> lock(
@@ -33378,6 +33471,10 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     // removed above; the APK is written and flushed).
     if(g_residentDepsActive&&sizeReportPath.empty())
         g_residentReplayable=true;
+    // Async cache stores (degrade fragments) must be on disk
+    // before the daemon parent ingests the recorded-store
+    // list, and before a one-shot process exits.
+    tapkCache.flushAsync();
     if(g_residentRecordFd>=0)residentChildFinish(0);
     return 0;
 }
