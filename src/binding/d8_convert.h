@@ -17,6 +17,12 @@ struct D8Options {
     // classes by default; see defaultInvokedynamicExclusions()).
     std::vector<std::string> excludedClasses;
     bool excludeInvokedynamic = true;
+    // Conversion workers (2026-12-16 cold-archive-d8): 0 =
+    // ASTER_T_JOBS / hardware concurrency (detail::archiveJobs).
+    // Class conversion is independent per class; the decision
+    // scan (duplicates, exclusions, stats) and the result order
+    // stay serial, so output is identical for any job count.
+    int jobs = 0;
 };
 
 struct D8Stats {

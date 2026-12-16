@@ -73,9 +73,15 @@ std::vector<Kind> paramKinds(const std::string& descriptor,
     if (descriptor.empty() || descriptor[0] != '(')
         fail("malformed method descriptor '" + descriptor + "' (" + context + ")");
     while (pos < descriptor.size() && descriptor[pos] != ')') {
-        size_t start = pos;
+        char head = descriptor[pos];
         detail::descriptorWidth(descriptor, pos, context);
-        kinds.push_back(kindOfDescriptor(descriptor.substr(start, pos - start)));
+        // Kind from the head char only; the old substr allocated
+        // a string per parameter on every invoke simulation.
+        kinds.push_back(head == 'J' ? Kind::Long
+                        : head == 'D' ? Kind::Double
+                        : head == 'F' ? Kind::Float
+                        : head == 'L' || head == '[' ? Kind::Ref
+                                                     : Kind::Int);
     }
     return kinds;
 }
@@ -189,6 +195,7 @@ struct MethodCtx {
 std::vector<Instr> decode(const MethodCtx& ctx,
                           const std::vector<uint8_t>& code) {
     std::vector<Instr> out;
+    out.reserve(code.size() / 2 + 1);
     uint32_t pc = 0;
     auto need = [&](uint32_t n) {
         if (pc + n > code.size())
@@ -359,10 +366,14 @@ void checkSubset(const MethodCtx& ctx, const Instr& in) {
 
 struct StackSim {
     const MethodCtx& ctx;
-    // stack-before per pc (reachable only), normal-entry pcs, max depth.
-    std::map<uint32_t, std::vector<Kind>> before{};
-    std::set<uint32_t> normalEntry{};
-    std::set<uint32_t> handlerEntry{};
+    // Stack-before per pc (reachable only), normal/handler entry
+    // flags, max depth. Indexed by pc (sized to the code array):
+    // the map/set version allocated a red-black node per
+    // instruction per method, twice over with the emitter maps.
+    std::vector<std::vector<Kind>> before{};
+    std::vector<char> reachable{};
+    std::vector<char> normalEntry{};
+    std::vector<char> handlerEntry{};
     int maxDepth = 0;
 };
 
@@ -631,15 +642,21 @@ Effect stackEffect(const MethodCtx& ctx, const Instr& in,
 StackSim simulate(const MethodCtx& ctx, const std::vector<Instr>& instrs,
                   const MethodCode& code) {
     StackSim sim{ctx};
-    std::set<uint32_t> boundaries;
-    std::map<uint32_t, const Instr*> byPc;
-    for (const Instr& in : instrs) {
-        boundaries.insert(in.pc);
-        byPc[in.pc] = &in;
-        checkSubset(ctx, in);
+    const size_t codeSize = code.bytes.size();
+    sim.before.assign(codeSize, {});
+    sim.reachable.assign(codeSize, 0);
+    sim.normalEntry.assign(codeSize, 0);
+    sim.handlerEntry.assign(codeSize, 0);
+    std::vector<int> byPc(codeSize, -1);
+    for (size_t i = 0; i < instrs.size(); ++i) {
+        byPc[instrs[i].pc] = int(i);
+        checkSubset(ctx, instrs[i]);
     }
+    auto isBoundary = [&](uint32_t pc) {
+        return pc < codeSize && byPc[pc] >= 0;
+    };
     auto requireBoundary = [&](uint32_t pc, const char* what) {
-        if (!boundaries.count(pc))
+        if (!isBoundary(pc))
             ctx.failAt(pc, std::string(what) +
                                " target is not an instruction boundary");
     };
@@ -647,30 +664,31 @@ StackSim simulate(const MethodCtx& ctx, const std::vector<Instr>& instrs,
         requireBoundary(ex.handlerPc, "exception handler");
         if (ex.startPc >= ex.endPc || ex.endPc > code.bytes.size())
             ctx.failAt(ex.startPc, "malformed exception table range");
-        if (!boundaries.count(ex.startPc))
+        if (!isBoundary(ex.startPc))
             ctx.failAt(ex.startPc, "exception range start is not a boundary");
-        if (ex.endPc != code.bytes.size() && !boundaries.count(ex.endPc))
+        if (ex.endPc != code.bytes.size() && !isBoundary(ex.endPc))
             ctx.failAt(ex.endPc, "exception range end is not a boundary");
-        sim.handlerEntry.insert(ex.handlerPc);
+        sim.handlerEntry[ex.handlerPc] = 1;
     }
     if (instrs.empty()) return sim;
 
     std::vector<uint32_t> worklist;
     auto seed = [&](uint32_t pc, std::vector<Kind> stack, bool normal) {
-        if (normal) sim.normalEntry.insert(pc);
-        auto it = sim.before.find(pc);
-        if (it == sim.before.end()) {
+        if (normal) sim.normalEntry[pc] = 1;
+        if (!sim.reachable[pc]) {
+            sim.reachable[pc] = 1;
             sim.maxDepth = std::max(sim.maxDepth, int(stack.size()));
             sim.before[pc] = std::move(stack);
             worklist.push_back(pc);
             return;
         }
-        if (it->second.size() != stack.size())
+        std::vector<Kind>& recorded = sim.before[pc];
+        if (recorded.size() != stack.size())
             ctx.failAt(pc, "inconsistent operand stack height at merge (" +
-                               std::to_string(it->second.size()) + " vs " +
+                               std::to_string(recorded.size()) + " vs " +
                                std::to_string(stack.size()) + ")");
         for (size_t i = 0; i < stack.size(); ++i) {
-            Kind a = it->second[i], b = stack[i];
+            Kind a = recorded[i], b = stack[i];
             if (a == b) continue;
             bool aWide = a == Kind::Long || a == Kind::Double || a == Kind::Top;
             bool bWide = b == Kind::Long || b == Kind::Double || b == Kind::Top;
@@ -681,16 +699,18 @@ StackSim simulate(const MethodCtx& ctx, const std::vector<Instr>& instrs,
             if ((a == Kind::Int && b == Kind::Float) ||
                 (a == Kind::Float && b == Kind::Int))
                 ctx.failAt(pc, "inconsistent operand stack type at merge");
-            if (b == Kind::Ref) it->second[i] = Kind::Ref;
+            if (b == Kind::Ref) recorded[i] = Kind::Ref;
         }
     };
     seed(0, {}, true);
-    for (uint32_t handler : sim.handlerEntry)
-        seed(handler, {Kind::Ref}, false);
+    // Handler seeds in ascending pc order (the old std::set
+    // iteration order), so merge/error behaviour is unchanged.
+    for (uint32_t pc = 0; pc < codeSize; ++pc)
+        if (sim.handlerEntry[pc]) seed(pc, {Kind::Ref}, false);
     while (!worklist.empty()) {
         uint32_t pc = worklist.back();
         worklist.pop_back();
-        const Instr& in = *byPc[pc];
+        const Instr& in = instrs[size_t(byPc[pc])];
         Effect eff = stackEffect(ctx, in, sim.before[pc]);
         sim.maxDepth = std::max(sim.maxDepth, int(eff.after.size()));
         if (eff.fallsThrough) {
@@ -745,14 +765,19 @@ struct Emitter {
     const MethodCtx& ctx;
     const Layout& layout;
     const StackSim& sim;
-    // Previous-iteration addresses (branch width decisions).
-    const std::map<uint32_t, uint32_t>& prevAddr;
-    const std::map<uint32_t, uint32_t>& prevPayloadAddr;
+    // Previous-iteration addresses (branch width decisions),
+    // pc-indexed with a set flag (address 0 is a real address).
+    const std::vector<uint32_t>& prevAddr;
+    const std::vector<char>& prevAddrSet;
+    const std::vector<uint32_t>& prevPayloadAddr;
+    const std::vector<char>& prevPayloadAddrSet;
 
     std::vector<uint16_t> code{};
     std::vector<dex::DexRefFixup> fixups{};
-    std::map<uint32_t, uint32_t> addr{};         // pc -> code-unit address
-    std::map<uint32_t, uint32_t> payloadAddr{};  // switch pc -> payload addr
+    std::vector<uint32_t> addr{};         // pc -> code-unit address
+    std::vector<char> addrSet{};
+    std::vector<uint32_t> payloadAddr{};  // switch pc -> payload addr
+    std::vector<char> payloadAddrSet{};
     std::vector<Payload> payloads{};
     uint32_t instrEnd = 0;  // address just past the last instruction
 
@@ -775,11 +800,14 @@ struct Emitter {
     }
     // Address of a pc in the previous iteration (0 when unknown yet).
     uint32_t prevAddrOf(uint32_t pc) const {
-        auto it = prevAddr.find(pc);
-        return it == prevAddr.end() ? 0 : it->second;
+        return pc < prevAddr.size() && prevAddrSet[pc] ? prevAddr[pc] : 0;
     }
-    bool isHandler(uint32_t pc) const { return sim.handlerEntry.count(pc); }
-    bool alsoNormal(uint32_t pc) const { return sim.normalEntry.count(pc); }
+    bool isHandler(uint32_t pc) const {
+        return pc < sim.handlerEntry.size() && sim.handlerEntry[pc];
+    }
+    bool alsoNormal(uint32_t pc) const {
+        return pc < sim.normalEntry.size() && sim.normalEntry[pc];
+    }
     // Offset from the current position to a branch target, using
     // previous-iteration addresses for width decisions.
     int32_t branchOffset(uint32_t targetPc) const {
@@ -1210,9 +1238,11 @@ void emitInstr(Emitter& em, const Instr& in, const std::vector<Kind>& stack) {
         }
         // Default is reached by falling through: DEX switch falls
         // through when no case matches, so emit a goto after it.
-        uint32_t prevPayload = 0;
-        auto it = em.prevPayloadAddr.find(in.pc);
-        if (it != em.prevPayloadAddr.end()) prevPayload = it->second;
+        uint32_t prevPayload =
+            in.pc < em.prevPayloadAddr.size() &&
+                    em.prevPayloadAddrSet[in.pc]
+                ? em.prevPayloadAddr[in.pc]
+                : 0;
         em.emit(uint16_t((payload.packed ? 0x2b : 0x2c) | (reg << 8)));
         em.emit32(uint32_t(int32_t(prevPayload) - int32_t(em.here() - 1)));
         em.payloads.push_back(std::move(payload));
@@ -1543,19 +1573,45 @@ dex::DexMethod convertMethod(const ClassFile& cls, const ClassMethod& method) {
     out.insSize = uint16_t(layout.paramSlots);
     out.outsSize = uint16_t(layout.stagingWords);
 
-    // Fixpoint emission.
-    std::map<uint32_t, uint32_t> prevAddr, prevPayloadAddr;
-    Emitter em{ctx, layout, sim, prevAddr, prevPayloadAddr};
+    // Fixpoint emission. Stack-before pointers and the
+    // falls-through flag are precomputed once per instruction:
+    // the loop used to re-run stackEffect (a full stack-vector
+    // copy plus constant-pool string copies on invokes) for
+    // every instruction on every fixpoint iteration, only to
+    // read fallsThrough.
+    std::vector<const std::vector<Kind>*> stackBefore(instrs.size(),
+                                                      nullptr);
+    std::vector<char> fallsThrough(instrs.size(), 0);
+    for (size_t i = 0; i < instrs.size(); ++i) {
+        if (!sim.reachable[instrs[i].pc]) continue;
+        stackBefore[i] = &sim.before[instrs[i].pc];
+        fallsThrough[i] =
+            stackEffect(ctx, instrs[i], *stackBefore[i]).fallsThrough;
+    }
+    const size_t codeSize = code.bytes.size();
+    std::vector<uint32_t> prevAddr(codeSize, 0), prevPayloadAddr(codeSize, 0);
+    std::vector<char> prevAddrSet(codeSize, 0),
+        prevPayloadAddrSet(codeSize, 0);
+    Emitter em{ctx, layout, sim, prevAddr, prevAddrSet, prevPayloadAddr,
+               prevPayloadAddrSet};
+    em.addr.assign(codeSize, 0);
+    em.addrSet.assign(codeSize, 0);
+    em.payloadAddr.assign(codeSize, 0);
+    em.payloadAddrSet.assign(codeSize, 0);
+    em.code.reserve(code.bytes.size());
     for (int iteration = 0; iteration < 32; ++iteration) {
         em.code.clear();
         em.fixups.clear();
-        em.addr.clear();
-        em.payloadAddr.clear();
+        std::fill(em.addr.begin(), em.addr.end(), 0);
+        std::fill(em.addrSet.begin(), em.addrSet.end(), 0);
+        std::fill(em.payloadAddr.begin(), em.payloadAddr.end(), 0);
+        std::fill(em.payloadAddrSet.begin(), em.payloadAddrSet.end(), 0);
         em.payloads.clear();
-        for (const Instr& in : instrs) {
+        for (size_t i = 0; i < instrs.size(); ++i) {
+            const Instr& in = instrs[i];
             em.addr[in.pc] = em.here();
-            auto stackIt = sim.before.find(in.pc);
-            if (stackIt == sim.before.end()) {
+            em.addrSet[in.pc] = 1;
+            if (!stackBefore[i]) {
                 em.emit(0x0000);  // unreachable: nop
                 continue;
             }
@@ -1569,12 +1625,11 @@ dex::DexMethod convertMethod(const ClassFile& cls, const ClassMethod& method) {
                 em.checkReg8(reg, in.pc, "move-exception");
                 em.emit(uint16_t(0x0d | (reg << 8)));
             }
-            emitInstr(em, in, stackIt->second);
+            emitInstr(em, in, *stackBefore[i]);
             // Fallthrough into a handler pc that is also a normal
             // entry must skip its move-exception.
             uint32_t nextPc = in.pc + in.length;
-            Effect eff = stackEffect(ctx, in, stackIt->second);
-            if (eff.fallsThrough && em.isHandler(nextPc) &&
+            if (fallsThrough[i] && em.isHandler(nextPc) &&
                 em.alsoNormal(nextPc)) {
                 em.emit(0x29);  // goto/16 over move-exception
                 em.emit(2);
@@ -1585,6 +1640,7 @@ dex::DexMethod convertMethod(const ClassFile& cls, const ClassMethod& method) {
         for (const Payload& payload : em.payloads) {
             if (em.here() % 2) em.emit(0x0000);
             em.payloadAddr[payload.switchPc] = em.here();
+            em.payloadAddrSet[payload.switchPc] = 1;
             em.emit(payload.packed ? 0x0100 : 0x0200);
             em.emit(uint16_t(payload.targetPcs.size()));
             if (payload.packed) {
@@ -1600,11 +1656,16 @@ dex::DexMethod convertMethod(const ClassFile& cls, const ClassMethod& method) {
                                    int32_t(payload.switchAddr)));
             }
         }
-        if (em.addr == prevAddr && em.payloadAddr == prevPayloadAddr &&
-            iteration > 0)
+        if (em.addr == prevAddr && em.addrSet == prevAddrSet &&
+            em.payloadAddr == prevPayloadAddr &&
+            em.payloadAddrSet == prevPayloadAddrSet && iteration > 0)
             break;
-        prevAddr = em.addr;
-        prevPayloadAddr = em.payloadAddr;
+        // Swap, not copy: the old map assignment deep-copied
+        // both address maps on every iteration.
+        prevAddr.swap(em.addr);
+        prevAddrSet.swap(em.addrSet);
+        prevPayloadAddr.swap(em.payloadAddr);
+        prevPayloadAddrSet.swap(em.payloadAddrSet);
         if (iteration == 31)
             ctx.failAt(0, "branch width fixpoint did not converge");
     }
@@ -1612,10 +1673,9 @@ dex::DexMethod convertMethod(const ClassFile& cls, const ClassMethod& method) {
     out.fixups = em.fixups;
 
     auto addrOf = [&](uint32_t pc) -> uint32_t {
-        auto it = em.addr.find(pc);
-        if (it == em.addr.end())
+        if (pc >= em.addr.size() || !em.addrSet[pc])
             ctx.failAt(pc, "pc has no emitted address");
-        return it->second;
+        return em.addr[pc];
     };
     auto normalAddrOf = [&](uint32_t pc) -> uint32_t {
         uint32_t addr = addrOf(pc);
@@ -1675,7 +1735,7 @@ dex::DexMethod convertMethod(const ClassFile& cls, const ClassMethod& method) {
     // Debug positions from the line number table.
     std::map<uint32_t, uint32_t> positions;
     for (auto& [pc, line] : code.lineNumbers) {
-        if (!em.addr.count(pc)) continue;
+        if (pc >= em.addr.size() || !em.addrSet[pc]) continue;
         positions.emplace(normalAddrOf(pc), line);
     }
     for (auto& [addr, line] : positions)
@@ -1753,41 +1813,6 @@ dex::DexClass convertClass(const ClassFile& cls) {
     return out;
 }
 
-struct Converter {
-    std::set<std::string> excluded;
-    D8Result result{};
-    // binary name -> (sha256, packaged) for duplicate detection.
-    std::map<std::string, std::pair<std::string, bool>> seen{};
-
-    void addClass(const ClassFile& cls, bool packaged) {
-        result.stats.inputClasses++;
-        result.stats.inputMethods += uint32_t(cls.methods.size());
-        auto it = seen.find(cls.binaryName);
-        if (it != seen.end()) {
-            if (!it->second.first.empty() && !cls.sha256.empty() &&
-                it->second.first != cls.sha256)
-                fail("duplicate class " + cls.binaryName +
-                     " with different bytes (second copy at " + cls.origin +
-                     ")");
-            if (it->second.second || !packaged)
-                return;  // already converted/excluded, or still compile-only
-            it->second.second = true;  // compile-only copy upgraded
-        } else {
-            seen[cls.binaryName] = {cls.sha256, packaged};
-            if (!packaged) return;  // compile-only: input only
-        }
-        if (excluded.count(cls.binaryName)) {
-            result.stats.excludedClasses++;
-            result.stats.excludedMethods += uint32_t(cls.methods.size());
-            result.excludedClassNames.push_back(cls.binaryName);
-            return;
-        }
-        result.classes.push_back(convertClass(cls));
-        result.stats.convertedClasses++;
-        result.stats.convertedMethods += uint32_t(cls.methods.size());
-    }
-};
-
 std::set<std::string> effectiveExclusions(const D8Options& options) {
     std::set<std::string> excluded(options.excludedClasses.begin(),
                                    options.excludedClasses.end());
@@ -1797,6 +1822,70 @@ std::set<std::string> effectiveExclusions(const D8Options& options) {
     return excluded;
 }
 
+// Convert an explicit (class, packaged) input list. The scan
+// that decides convert / exclude / skip (duplicate detection,
+// stats, excluded names in input order) is serial and cheap;
+// the conversion itself -- the cold d8-convert stage, ~1.8k
+// packaged dependency classes -- runs in parallel into index
+// slots and assembles in input order, byte-identical for any
+// job count. Error precedence matches the serial converter: a
+// conversion error on an earlier class beats a duplicate-class
+// scan error on a later one (the scan stops at its first
+// error, conversions before it still run and report first).
+D8Result convertInputs(
+        const std::vector<std::pair<const ClassFile*, bool>>& inputs,
+        const D8Options& options) {
+    std::set<std::string> excluded = effectiveExclusions(options);
+    D8Result result{};
+    // binary name -> (sha256, packaged) for duplicate detection.
+    std::map<std::string, std::pair<std::string, bool>> seen;
+    std::vector<const ClassFile*> toConvert;
+    std::exception_ptr scanError;
+    for (const auto& [clsPtr, packaged] : inputs) {
+        const ClassFile& cls = *clsPtr;
+        try {
+            result.stats.inputClasses++;
+            result.stats.inputMethods += uint32_t(cls.methods.size());
+            auto it = seen.find(cls.binaryName);
+            if (it != seen.end()) {
+                if (!it->second.first.empty() && !cls.sha256.empty() &&
+                    it->second.first != cls.sha256)
+                    fail("duplicate class " + cls.binaryName +
+                         " with different bytes (second copy at " +
+                         cls.origin + ")");
+                if (it->second.second || !packaged)
+                    continue;  // already converted/excluded, or still compile-only
+                it->second.second = true;  // compile-only copy upgraded
+            } else {
+                seen[cls.binaryName] = {cls.sha256, packaged};
+                if (!packaged) continue;  // compile-only: input only
+            }
+            if (excluded.count(cls.binaryName)) {
+                result.stats.excludedClasses++;
+                result.stats.excludedMethods +=
+                    uint32_t(cls.methods.size());
+                result.excludedClassNames.push_back(cls.binaryName);
+                continue;
+            }
+            toConvert.push_back(&cls);
+            result.stats.convertedClasses++;
+            result.stats.convertedMethods += uint32_t(cls.methods.size());
+        } catch (...) {
+            scanError = std::current_exception();
+            break;
+        }
+    }
+    std::vector<dex::DexClass> converted(toConvert.size());
+    int jobs = options.jobs > 0 ? options.jobs : detail::archiveJobs();
+    detail::parallelForItems(toConvert.size(), jobs, [&](size_t i) {
+        converted[i] = convertClass(*toConvert[i]);
+    });
+    if (scanError) std::rethrow_exception(scanError);
+    result.classes = std::move(converted);
+    return result;
+}
+
+
 }  // namespace
 
 std::vector<std::string> defaultInvokedynamicExclusions() {
@@ -1805,20 +1894,22 @@ std::vector<std::string> defaultInvokedynamicExclusions() {
 
 D8Result convertClassesToDex(const std::vector<ClassFile>& classes,
                              const D8Options& options) {
-    Converter converter{effectiveExclusions(options)};
+    std::vector<std::pair<const ClassFile*, bool>> inputs;
+    inputs.reserve(classes.size());
     for (const ClassFile& cls : classes)
-        converter.addClass(cls, cls.packaged);
-    return std::move(converter.result);
+        inputs.emplace_back(&cls, cls.packaged);
+    return convertInputs(inputs, options);
 }
 
 D8Result convertArchivesToDex(const std::vector<Archive>& archives,
                               const D8Options& options) {
-    Converter converter{effectiveExclusions(options)};
-    converter.result.stats.inputArchives = uint32_t(archives.size());
+    std::vector<std::pair<const ClassFile*, bool>> inputs;
     for (const Archive& archive : archives)
         for (const ClassFile& cls : archive.classes)
-            converter.addClass(cls, archive.packaged && cls.packaged);
-    return std::move(converter.result);
+            inputs.emplace_back(&cls, archive.packaged && cls.packaged);
+    D8Result result = convertInputs(inputs, options);
+    result.stats.inputArchives = uint32_t(archives.size());
+    return result;
 }
 
 }  // namespace aster::binding
