@@ -18,6 +18,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -48,6 +49,80 @@ struct LinkTimer {
         last = now;
     }
 };
+
+// Linker-side parallelism (2026-12-16 change-parallel):
+// index-addressed fills over the program object (names,
+// symbols, relocs) run on worker threads with the same
+// contract as build-t-apk's tapkParallelFor -- each item
+// writes only its own slot, merges are serial in index
+// order, the lowest-index exception is rethrown, and
+// ASTER_T_JOBS=1 is the serial control. The linked bytes
+// are identical for any job count.
+static int linkJobs() {
+    static int jobs = [] {
+        if (const char* e = std::getenv("ASTER_T_JOBS")) {
+            int v = std::atoi(e);
+            if (v >= 1) return v > 16 ? 16 : v;
+        }
+        unsigned hc = std::thread::hardware_concurrency();
+        if (hc == 0) return 1;
+        return hc > 8 ? 8 : static_cast<int>(hc);
+    }();
+    return jobs;
+}
+template <typename Fn>
+static void linkParallelFor(size_t n, size_t minPerThread,
+                            Fn&& fn) {
+    int jobs = linkJobs();
+    if (jobs <= 1 || n < minPerThread * 2) {
+        for (size_t i = 0; i < n; i++) fn(i);
+        return;
+    }
+    size_t workers = std::min<size_t>(
+        static_cast<size_t>(jobs),
+        (n + minPerThread - 1) / minPerThread);
+    if (workers <= 1) {
+        for (size_t i = 0; i < n; i++) fn(i);
+        return;
+    }
+    size_t grain = n / (workers * 32);
+    if (grain == 0) grain = 1;
+    if (grain > minPerThread) grain = minPerThread;
+    std::vector<std::exception_ptr> errors(n);
+    std::atomic<size_t> next{0};
+    std::atomic<bool> stop{false};
+    auto runWorker = [&] {
+        for (;;) {
+            if (stop.load(std::memory_order_relaxed)) return;
+            size_t begin = next.fetch_add(
+                grain, std::memory_order_relaxed);
+            if (begin >= n) return;
+            size_t end = std::min(n, begin + grain);
+            for (size_t i = begin; i < end; i++) {
+                try {
+                    fn(i);
+                } catch (...) {
+                    errors[i] = std::current_exception();
+                    stop.store(true,
+                               std::memory_order_relaxed);
+                    return;
+                }
+            }
+        }
+    };
+    std::vector<std::thread> threads;
+    threads.reserve(workers - 1);
+    for (size_t c = 1; c < workers; c++) {
+        try {
+            threads.emplace_back(runWorker);
+        } catch (...) {
+        }
+    }
+    runWorker();
+    for (auto& w : threads) w.join();
+    for (auto& e : errors)
+        if (e) std::rethrow_exception(e);
+}
 
 void initIdent(Ehdr& h,uint16_t type){std::memcpy(h.ident,"\x7f""ELF",4);h.ident[4]=2;h.ident[5]=1;h.ident[6]=1;h.type=type;h.machine=183;h.version=1;h.ehsize=sizeof(Ehdr);}
 std::vector<uint8_t> instructionBytes(const std::vector<uint32_t>& ins){
@@ -2246,22 +2321,62 @@ static ParsedObject buildParsedObjectInMemory(
             tlsNames.push_back("__aster_tls_" + g.name);
     std::unordered_set<std::string_view> defined;
     defined.reserve((funcs.size() + L.globals.size()) * 2 + 1);
-    for (const auto& f : funcs) defined.insert(nameOf(f.name));
-    for (const auto& g : L.globals)
-        if (g.kind != 4 && g.kind != 5) defined.insert(g.name);
+    std::unordered_map<std::string_view, uint32_t> neededType;
+    neededType.reserve((funcs.size() + L.globals.size()) * 2 + 1);
+    {
+        // Sharded name-set build (2026-12-16 change-parallel):
+        // each shard collects its slice of defined names and
+        // needed types; the serial merge in shard order
+        // preserves neededType's last-reloc-wins rule exactly
+        // (a later shard's assignment overwrites an earlier
+        // one's, as the serial walk's later reloc did).
+        const size_t shards = static_cast<size_t>(
+            std::max(1, std::min(linkJobs(), 8)));
+        std::vector<std::unordered_set<std::string_view>>
+            shardDefined(shards);
+        std::vector<std::unordered_map<std::string_view,
+                                       uint32_t>>
+            shardNeeded(shards);
+        linkParallelFor(shards, 1, [&](size_t shard) {
+            auto& localDefined = shardDefined[shard];
+            auto& localNeeded = shardNeeded[shard];
+            const size_t fBegin = funcs.size() * shard / shards;
+            const size_t fEnd =
+                funcs.size() * (shard + 1) / shards;
+            const size_t gBegin =
+                L.globals.size() * shard / shards;
+            const size_t gEnd =
+                L.globals.size() * (shard + 1) / shards;
+            localDefined.reserve((fEnd - fBegin) +
+                                 (gEnd - gBegin) + 1);
+            localNeeded.reserve((fEnd - fBegin) * 2 + 1);
+            for (size_t i = fBegin; i < fEnd; i++)
+                localDefined.insert(nameOf(funcs[i].name));
+            for (size_t i = gBegin; i < gEnd; i++)
+                if (L.globals[i].kind != 4 &&
+                    L.globals[i].kind != 5)
+                    localDefined.insert(L.globals[i].name);
+            for (size_t i = fBegin; i < fEnd; i++)
+                for (const auto& r : funcs[i].relocs) {
+                    const std::string_view n =
+                        r.type == Codegen::kRelCall26
+                            ? nameOf(r.symbol)
+                            : std::string_view(r.symbol);
+                    localNeeded[n] =
+                        r.type == Codegen::kRelCall26 ? 2u : 1u;
+                }
+        });
+        for (size_t shard = 0; shard < shards; shard++) {
+            for (const auto& n : shardDefined[shard])
+                defined.insert(n);
+            for (const auto& kv : shardNeeded[shard])
+                neededType[kv.first] = kv.second;
+        }
+    }
     if (hasTls) {
         defined.insert("__aster_tls_block");
         for (const auto& n : tlsNames) defined.insert(n);
     }
-    std::unordered_map<std::string_view, uint32_t> neededType;
-    neededType.reserve((funcs.size() + L.globals.size()) * 2 + 1);
-    for (const auto& f : funcs)
-        for (const auto& r : f.relocs) {
-            const std::string_view n =
-                r.type == Codegen::kRelCall26 ? nameOf(r.symbol)
-                                              : std::string_view(r.symbol);
-            neededType[n] = r.type == Codegen::kRelCall26 ? 2u : 1u;
-        }
     for (const auto& r : L.dataRelocs)
         if (!neededType.count(r.symbol)) neededType[r.symbol] = 1u;
     std::vector<std::string_view> undefined;
@@ -2300,14 +2415,28 @@ static ParsedObject buildParsedObjectInMemory(
         result.tbssSize = L.tbssSize;
         result.tbssAlign = L.tlsAlign;
     }
-    result.symbols.reserve(1 + funcs.size() + nonTlsCount +
-                           undefined.size() + tlsCount +
-                           (hasTls ? 1 : 0));
-    result.symbols.push_back(ParsedSymbol{});
-    // Function symbols, with parseObject's bounds checks. The
-    // layout entry is L.functions' (last duplicate wins).
+    // Symbol table fill by slot (2026-12-16 change-parallel):
+    // the table order is fixed (null, functions, non-TLS
+    // globals, undefined sorted, TLS globals, tls block), so
+    // each section fills its pre-sized slots in parallel.
+    // Bounds errors rethrow for the lowest slot index; the
+    // duplicate-_start check runs as a serial name scan
+    // first (in a double-error object either named error is
+    // fail-closed; the serial order between the two is not
+    // preserved).
+    const size_t symbolCount = 1 + funcs.size() + nonTlsCount +
+                               undefined.size() + tlsCount +
+                               (hasTls ? 1 : 0);
+    result.symbols.assign(symbolCount, ParsedSymbol{});
     std::vector<uint64_t> funcOff(funcs.size());
-    for (size_t i = 0; i < funcs.size(); ++i) {
+    for (const auto& f : funcs) {
+        if (nameOf(f.name) != "_start") continue;
+        if (result.hasStart)
+            throw Error("in-memory object: duplicate _start symbol");
+        result.hasStart = true;
+        result.entryOffset = L.functions.at(f.name).first;
+    }
+    linkParallelFor(funcs.size(), 256, [&](size_t i) {
         const auto& f = funcs[i];
         const auto entry = L.functions.at(f.name);
         funcOff[i] = entry.first;
@@ -2317,55 +2446,70 @@ static ParsedObject buildParsedObjectInMemory(
             throw Error("in-memory object: global symbol must be "
                         "defined and in bounds in .text: " +
                         std::string(en));
-        if (en == "_start") {
-            if (result.hasStart)
-                throw Error("in-memory object: duplicate _start symbol");
-            result.hasStart = true;
-            result.entryOffset = entry.first;
-        }
-        result.symbols.push_back(
-            {std::string(en), entry.first, entry.second, 0x12,
-             static_cast<uint16_t>(textIndex)});
+        result.symbols[1 + i] = {std::string(en), entry.first,
+                                 entry.second, 0x12,
+                                 static_cast<uint16_t>(textIndex)};
+    });
+    {
+        std::vector<size_t> nonTlsIdx;
+        nonTlsIdx.reserve(nonTlsCount);
+        for (size_t i = 0; i < L.globals.size(); i++)
+            if (L.globals[i].kind != 4 && L.globals[i].kind != 5)
+                nonTlsIdx.push_back(i);
+        const size_t base = 1 + funcs.size();
+        linkParallelFor(nonTlsIdx.size(), 256, [&](size_t k) {
+            const auto& g = L.globals[nonTlsIdx[k]];
+            const int index = g.kind == 1   ? dataIndex
+                              : g.kind == 3 ? rodataIndex
+                                            : bssIndex;
+            const uint64_t extent = g.kind == 1   ? result.data.size()
+                                    : g.kind == 3 ? result.rodata.size()
+                                                  : result.bssSize;
+            if (index < 0) {
+                // No section was emitted for this kind (an empty
+                // rodata global alone): writeObject leaves idxRodata
+                // at 0, so the symbol lands with shndx 0 and
+                // parseObject's bounds checks never see it. Mirror
+                // that instead of inventing a stricter shape.
+                result.symbols[base + k] = {g.name, g.offset,
+                                            g.size, 0x11, 0};
+                return;
+            }
+            // parseObject: rodata symbols may sit at any byte
+            // offset; data/bss symbols are 4-aligned, non-empty,
+            // in bounds.
+            if (g.size == 0 || g.offset > extent ||
+                g.size > extent - g.offset ||
+                (g.kind != 3 && g.offset % 4))
+                throw Error("in-memory object: global object must be "
+                            "defined and in bounds: " +
+                            g.name);
+            result.symbols[base + k] = {
+                g.name, g.offset, g.size, 0x11,
+                static_cast<uint16_t>(index)};
+        });
     }
-    for (const auto& g : L.globals) {
-        if (g.kind == 4 || g.kind == 5) continue;
-        const int index = g.kind == 1   ? dataIndex
-                          : g.kind == 3 ? rodataIndex
-                                        : bssIndex;
-        const uint64_t extent = g.kind == 1   ? result.data.size()
-                                : g.kind == 3 ? result.rodata.size()
-                                              : result.bssSize;
-        if (index < 0) {
-            // No section was emitted for this kind (an empty
-            // rodata global alone): writeObject leaves idxRodata
-            // at 0, so the symbol lands with shndx 0 and
-            // parseObject's bounds checks never see it. Mirror
-            // that instead of inventing a stricter shape.
-            result.symbols.push_back({g.name, g.offset, g.size, 0x11, 0});
-            continue;
-        }
-        // parseObject: rodata symbols may sit at any byte offset;
-        // data/bss symbols are 4-aligned, non-empty, in bounds.
-        if (g.size == 0 || g.offset > extent ||
-            g.size > extent - g.offset ||
-            (g.kind != 3 && g.offset % 4))
-            throw Error("in-memory object: global object must be "
-                        "defined and in bounds: " +
-                        g.name);
-        result.symbols.push_back(
-            {g.name, g.offset, g.size, 0x11,
-             static_cast<uint16_t>(index)});
+    {
+        const size_t base = 1 + funcs.size() + nonTlsCount;
+        linkParallelFor(undefined.size(), 256, [&](size_t k) {
+            const std::string_view n = undefined[k];
+            result.symbols[base + k] = {
+                std::string(n), 0, 0,
+                static_cast<uint8_t>(neededType.at(n) == 2 ? 0x12
+                                                            : 0x11),
+                0};
+        });
     }
-    for (const std::string_view n : undefined)
-        result.symbols.push_back(
-            {std::string(n), 0, 0,
-             static_cast<uint8_t>(neededType.at(n) == 2 ? 0x12
-                                                         : 0x11),
-             0});
     if (hasTls) {
-        size_t ti = 0;
-        for (const auto& g : L.globals) {
-            if (g.kind != 4 && g.kind != 5) continue;
+        std::vector<size_t> tlsIdx;
+        tlsIdx.reserve(tlsCount);
+        for (size_t i = 0; i < L.globals.size(); i++)
+            if (L.globals[i].kind == 4 || L.globals[i].kind == 5)
+                tlsIdx.push_back(i);
+        const size_t base = 1 + funcs.size() + nonTlsCount +
+                            undefined.size();
+        linkParallelFor(tlsIdx.size(), 256, [&](size_t k) {
+            const auto& g = L.globals[tlsIdx[k]];
             const uint64_t value =
                 g.kind == 4 ? g.offset : g.offset - L.tbssBase;
             const uint64_t extent =
@@ -2375,53 +2519,71 @@ static ParsedObject buildParsedObjectInMemory(
                 throw Error("in-memory object: thread-local object "
                             "must be defined and in bounds: " +
                             g.name);
-            result.symbols.push_back(
-                {tlsNames[ti++], value, g.size, 0x11,
-                 static_cast<uint16_t>(g.kind == 4 ? tlsIndex
-                                                    : tbssIndex)});
-        }
-        result.symbols.push_back(
-            {"__aster_tls_block", 0,
-             hasTdata ? L.tlsSize : L.tbssSize, 0x11,
-             static_cast<uint16_t>(hasTdata ? tlsIndex : tbssIndex)});
+            result.symbols[base + k] = {
+                tlsNames[k], value, g.size, 0x11,
+                static_cast<uint16_t>(g.kind == 4 ? tlsIndex
+                                                   : tbssIndex)};
+        });
+        result.symbols[base + tlsCount] = {
+            "__aster_tls_block", 0,
+            hasTdata ? L.tlsSize : L.tbssSize, 0x11,
+            static_cast<uint16_t>(hasTdata ? tlsIndex : tbssIndex)};
     }
     objTimer.mark("obj-symbols");
-    result.relocs.reserve(totalRelocs);
-    for (size_t i = 0; i < funcs.size(); ++i) {
-        for (const auto& r : funcs[i].relocs) {
-            const std::string_view en =
-                r.type == Codegen::kRelCall26 ? nameOf(r.symbol)
-                                              : std::string_view(r.symbol);
-            if (r.type != 283 && r.type != 275 && r.type != 277 &&
-                r.type != kRelTlsOff) {
-                if (r.type == kRelTlsTprel)
-                    throw Error("in-memory object: "
-                                "R_AARCH64_TLS_TPREL64 in an input "
-                                "object is not supported; Aster "
-                                "emits its own local-exec sequence");
-                throw Error("in-memory object: unsupported AArch64 "
-                            "relocation type " +
-                            std::to_string(r.type));
-            }
-            if (en.empty())
-                throw Error("in-memory object: relocation "
-                            "references an invalid symbol");
-            const uint64_t need = r.type == kRelTlsOff ? 8u : 4u;
-            const uint64_t offset = funcOff[i] + r.offset;
-            if (offset % 4 || offset > textSize ||
-                textSize - offset < need)
-                throw Error("in-memory object: relocation at "
-                            "offset " +
-                            std::to_string(offset) + " needs " +
-                            std::to_string(need) +
-                            " bytes of .text and only " +
-                            std::to_string(offset > textSize
-                                               ? 0
-                                               : textSize - offset) +
-                            " remain");
-            result.relocs.push_back(
-                {offset, std::string(en), r.type, 0});
+    // Reloc fill by prefix offset (2026-12-16
+    // change-parallel): function order fixes each reloc's
+    // slot, so fills run in parallel; errors rethrow for
+    // the lowest function index, as the serial walk's
+    // first error.
+    result.relocs.assign(totalRelocs, ParsedReloc{});
+    {
+        std::vector<size_t> relocBase(funcs.size());
+        size_t at = 0;
+        for (size_t i = 0; i < funcs.size(); i++) {
+            relocBase[i] = at;
+            at += funcs[i].relocs.size();
         }
+        linkParallelFor(funcs.size(), 256, [&](size_t i) {
+            size_t slot = relocBase[i];
+            for (const auto& r : funcs[i].relocs) {
+                const std::string_view en =
+                    r.type == Codegen::kRelCall26
+                        ? nameOf(r.symbol)
+                        : std::string_view(r.symbol);
+                if (r.type != 283 && r.type != 275 &&
+                    r.type != 277 && r.type != kRelTlsOff) {
+                    if (r.type == kRelTlsTprel)
+                        throw Error(
+                            "in-memory object: "
+                            "R_AARCH64_TLS_TPREL64 in an input "
+                            "object is not supported; Aster "
+                            "emits its own local-exec sequence");
+                    throw Error(
+                        "in-memory object: unsupported AArch64 "
+                        "relocation type " +
+                        std::to_string(r.type));
+                }
+                if (en.empty())
+                    throw Error("in-memory object: relocation "
+                                "references an invalid symbol");
+                const uint64_t need = r.type == kRelTlsOff ? 8u : 4u;
+                const uint64_t offset = funcOff[i] + r.offset;
+                if (offset % 4 || offset > textSize ||
+                    textSize - offset < need)
+                    throw Error(
+                        "in-memory object: relocation at "
+                        "offset " +
+                        std::to_string(offset) + " needs " +
+                        std::to_string(need) +
+                        " bytes of .text and only " +
+                        std::to_string(offset > textSize
+                                           ? 0
+                                           : textSize - offset) +
+                        " remain");
+                result.relocs[slot++] = {offset, std::string(en),
+                                         r.type, 0};
+            }
+        });
     }
     result.dataRelocs.reserve(L.dataRelocs.size());
     for (const auto& r : L.dataRelocs) {

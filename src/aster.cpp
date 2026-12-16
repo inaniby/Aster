@@ -828,48 +828,87 @@ static int tapkJobs() {
     }();
     return jobs;
 }
-// Run fn(i) for i in [0,n) on up to tapkJobs() threads over
-// static contiguous chunks (chunk boundaries depend only on n
-// and the job count). The first exception by chunk order is
-// rethrown after all workers join. Small n runs inline.
+// Per-thread job cap for background prefetch threads
+// (2026-12-16 change-parallel): a prefetch that itself
+// fans out to tapkJobs() chunk workers oversubscribes the
+// machine next to the main pipeline (measured: lower-t
+// stretched by as much as the archive prefetch saved).
+// Prefetch threads cap their nested parallelism at 2; the
+// main thread's cap stays 0 = uncapped.
+static thread_local int tapkJobsCap = 0;
+static int tapkJobsCapped() {
+    int jobs = tapkJobs();
+    if (tapkJobsCap > 0 && jobs > tapkJobsCap)
+        jobs = tapkJobsCap;
+    return jobs;
+}
+// Run fn(i) for i in [0,n) on up to tapkJobs() threads.
+// Dynamic grain-stealing (2026-12-16 change-parallel): item
+// costs are skewed (a 53 KB .t file vs a 1 KB one, the
+// android.jar shell chunk vs a 9-class jar, big codegen keys),
+// so static contiguous chunks left the stage tail on one
+// worker while the others idled. Workers now grab the next
+// grain from an atomic counter; the grain keeps grab overhead
+// negligible on the 13k-item loops. Results are unchanged:
+// fn(i) still writes only its own slot and every merge back
+// is serial in index order. On an exception no new grains
+// are grabbed, in-flight items finish, and the lowest-index
+// exception is rethrown after all workers join -- exactly
+// the error the serial loop reported first. Small n runs
+// inline.
 template <typename Fn>
 static void tapkParallelFor(size_t n, size_t minPerThread,
                             Fn&& fn) {
-    int jobs = tapkJobs();
+    int jobs = tapkJobsCapped();
     if (jobs <= 1 || n < minPerThread * 2) {
         for (size_t i = 0; i < n; i++) fn(i);
         return;
     }
-    size_t chunks = std::min<size_t>(
+    size_t workers = std::min<size_t>(
         static_cast<size_t>(jobs),
         (n + minPerThread - 1) / minPerThread);
-    if (chunks <= 1) {
+    if (workers <= 1) {
         for (size_t i = 0; i < n; i++) fn(i);
         return;
     }
-    std::vector<std::exception_ptr> errors(chunks);
-    auto runChunk = [&](size_t chunk) {
-        size_t begin = n * chunk / chunks;
-        size_t end = n * (chunk + 1) / chunks;
-        try {
-            for (size_t i = begin; i < end; i++) fn(i);
-        } catch (...) {
-            errors[chunk] = std::current_exception();
+    size_t grain = n / (workers * 32);
+    if (grain == 0) grain = 1;
+    if (grain > minPerThread) grain = minPerThread;
+    std::vector<std::exception_ptr> errors(n);
+    std::atomic<size_t> next{0};
+    std::atomic<bool> stop{false};
+    auto runWorker = [&] {
+        for (;;) {
+            if (stop.load(std::memory_order_relaxed)) return;
+            size_t begin = next.fetch_add(
+                grain, std::memory_order_relaxed);
+            if (begin >= n) return;
+            size_t end = std::min(n, begin + grain);
+            for (size_t i = begin; i < end; i++) {
+                try {
+                    fn(i);
+                } catch (...) {
+                    errors[i] = std::current_exception();
+                    stop.store(true,
+                               std::memory_order_relaxed);
+                    return;
+                }
+            }
         }
     };
-    std::vector<std::thread> workers;
-    workers.reserve(chunks - 1);
-    for (size_t c = 1; c < chunks; c++) {
+    std::vector<std::thread> threads;
+    threads.reserve(workers - 1);
+    for (size_t c = 1; c < workers; c++) {
         try {
-            workers.emplace_back(runChunk, c);
+            threads.emplace_back(runWorker);
         } catch (...) {
-            // Thread creation refused: run this chunk inline
+            // Thread creation refused: this worker's share is
+            // picked up by the remaining workers' grabs
             // rather than failing the build.
-            runChunk(c);
         }
     }
-    runChunk(0);
-    for (auto& w : workers) w.join();
+    runWorker();
+    for (auto& w : threads) w.join();
     for (auto& e : errors)
         if (e) std::rethrow_exception(e);
 }
@@ -22694,6 +22733,10 @@ static std::string p7PeerBootstrap(
         bool textListUsed = true) {
     std::string out;
     std::string reg;
+    // Generated glue for hundreds of peers: reserve once
+    // instead of geometric regrowth copies (same bytes).
+    out.reserve(1 << 20);
+    reg.reserve(1 << 18);
     if (registerOut) {
         reg += "// P7 peer registration (generated; own TU, see "
                "p7PeerBootstrap)\n"
@@ -22702,7 +22745,7 @@ static std::string p7PeerBootstrap(
                "blob: ptr, addrs: ptr, count: i32) : i32;\n"
                "extern fn p7_native_release(env: ptr, clazz: ptr, "
                "handle: i64) : void;\n";
-        std::set<std::string> addrDeclared;
+        std::unordered_set<std::string> addrDeclared;
         for (const auto& peer : peers)
             for (const auto& pm : peer.methods) {
                 if (keptGlueFilter &&
@@ -22744,7 +22787,7 @@ static std::string p7PeerBootstrap(
            "target: ptr) : ptr;\n"
            "extern fn __aster_cn_t_event_lookup_self(name: ptr, "
            "target: ptr) : ptr;\n";
-    std::set<std::string> declaredExterns;
+    std::unordered_set<std::string> declaredExterns;
     for (const auto& peer : peers) {
         if (!peer.newSymbol.empty() &&
             declaredExterns.insert(peer.newSymbol).second)
@@ -24914,6 +24957,110 @@ static int runBuildTApk(int argc,char**argv){
         lazyArchiveBodies.clear();
         lazyArchiveBodies.shrink_to_fit();
     };
+    // Stage overlap (2026-12-16 change-parallel): two loads
+    // whose inputs are known before the first stage runs --
+    // the android.jar platform shell (path from CLI options
+    // only; ~83 ms of the change build, the archive-load
+    // tail) and the program-codegen entry map (constant key;
+    // ~29 ms at codegen-entries-load) -- start on background
+    // threads now and join at exactly the stage that used to
+    // load them. The platform shell starts after parse-t so
+    // it overlaps the serial lower-t instead of contending
+    // with the parallel parse (measured: starting both at
+    // process start stretched parse-t by as much as the
+    // prefetch saved); the codegen map starts after
+    // archive-load, with the whole middle pipeline to hide
+    // in. Results, log order and
+    // error precedence are unchanged: a prefetch failure is
+    // captured and rethrown at the original load site, and
+    // an earlier stage error still wins (the destructor
+    // joins before it propagates). ASTER_T_JOBS=1 keeps the
+    // fully serial shape. The resident daemon keeps its
+    // in-memory codegen move on the main thread; only the
+    // one-shot disk load prefetches.
+    struct Prefetch {
+        std::thread worker;
+        std::exception_ptr error;
+        bool started = false;
+        double ms = 0;
+        void join() {
+            if (worker.joinable()) worker.join();
+        }
+        ~Prefetch() { join(); }
+    };
+    Prefetch platformPrefetch;
+    std::string platformJarPath;
+    aster::binding::Archive platformArchive;
+    std::string platformArchiveKey;
+    LazyArchiveBodies platformLazy;
+    bool platformHit = false;
+    auto startPlatformPrefetch = [&] {
+    if (tapkJobs() > 1) {
+        try {
+            platformPrefetch.worker = std::thread([&] {
+                tapkJobsCap = 2;
+                auto start = std::chrono::steady_clock::now();
+                try {
+                    platformJarPath =
+                        aster::binding::findAndroidJar(
+                            androidJar, minSdk);
+                    platformArchive = readArchiveCached(
+                        platformJarPath, false,
+                        platformArchiveKey, &platformLazy,
+                        &platformHit);
+                } catch (...) {
+                    platformPrefetch.error =
+                        std::current_exception();
+                }
+                platformPrefetch.ms =
+                    std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - start)
+                        .count();
+            });
+            platformPrefetch.started = true;
+        } catch (...) {
+            // Thread creation refused: the archive-load stage
+            // loads the platform shell inline as before.
+        }
+    }
+    };
+    Prefetch codegenPrefetch;
+    std::unordered_map<std::string, CompiledFunction>
+        prefetchedCodegenEntries;
+    auto startCodegenPrefetch = [&] {
+    if (tapkJobs() > 1 && tapkCache.enabled && !g_resident) {
+        try {
+            codegenPrefetch.worker = std::thread([&] {
+                tapkJobsCap = 2;
+                auto start = std::chrono::steady_clock::now();
+                try {
+                    std::string key = tapkCache.keyFor(
+                        "program-codegen", "v1");
+                    std::string payload;
+                    if (tapkCache.load("program-codegen", key,
+                                       payload)) {
+                        TResidentStore scratch;
+                        if (residentIngestPayload(
+                                scratch, "program-codegen", key,
+                                payload))
+                            prefetchedCodegenEntries = std::move(
+                                scratch.codegen[key]);
+                    }
+                } catch (...) {
+                    codegenPrefetch.error =
+                        std::current_exception();
+                }
+                codegenPrefetch.ms =
+                    std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - start)
+                        .count();
+            });
+            codegenPrefetch.started = true;
+        } catch (...) {
+            // As above: inline load at the original site.
+        }
+    }
+    };
     TApkTimer tapkTimer;
     // Resident daemon: unchanged input files move their parsed
     // program out of the parent store (stat-validated); only
@@ -24957,6 +25104,7 @@ static int runBuildTApk(int argc,char**argv){
         merged=mergeTProgramFiles(files,"build-t-apk");
     }
     tapkTimer.mark("parse-t");
+    startPlatformPrefetch();
     // Incremental lower (2026-12-16): in the resident daemon a
     // body-only edit re-lowers only the changed classes' steps
     // and replays every other step's recorded segment (result
@@ -25449,7 +25597,7 @@ static int runBuildTApk(int argc,char**argv){
     aster::binding::BindingTable table;
     std::vector<aster::binding::Archive> archives;
     std::vector<std::string> archiveKeys;
-    const std::string jarPath=aster::binding::findAndroidJar(androidJar,minSdk);
+    std::string jarPath;
     std::string platformKey;
     {
         // Phase 4: dependency archives + android.jar load in
@@ -25457,7 +25605,10 @@ static int runBuildTApk(int argc,char**argv){
         // or parse + store on a miss); insertion into the
         // binding table and the log lines stay in the original
         // serial order, so duplicate-class resolution and
-        // diagnostics are unchanged.
+        // diagnostics are unchanged. The platform shell
+        // normally arrives from the background prefetch above
+        // (joined here, its error rethrown here); the inline
+        // path below is the serial / no-thread fallback.
         struct ArchiveSlot {
             aster::binding::Archive archive;
             std::string key;
@@ -25466,17 +25617,33 @@ static int runBuildTApk(int argc,char**argv){
             double ms=0;
         };
         std::vector<ArchiveSlot> slots(dependencies.size()+1);
+        if(platformPrefetch.started){
+            platformPrefetch.join();
+            if(platformPrefetch.error)
+                std::rethrow_exception(platformPrefetch.error);
+            jarPath=platformJarPath;
+            ArchiveSlot& slot=slots.back();
+            slot.archive=std::move(platformArchive);
+            slot.key=std::move(platformArchiveKey);
+            slot.lazy=std::move(platformLazy);
+            slot.hit=platformHit;
+            slot.ms=platformPrefetch.ms;
+        }else{
+            jarPath=aster::binding::findAndroidJar(
+                androidJar,minSdk);
+        }
         // Execution order only (insertion/log order below is
-        // unchanged): android.jar is by far the largest shell
-        // (~6k classes vs hundreds), so start it first instead
-        // of last in its static parallel chunk -- the stage
-        // ends when the platform shell lands.
+        // unchanged): without a prefetch android.jar is by
+        // far the largest shell (~6k classes vs hundreds),
+        // so start it first; with one, only the dependency
+        // shells remain.
         std::vector<size_t> slotOrder;
         slotOrder.reserve(slots.size());
-        slotOrder.push_back(slots.size()-1);
+        if(!platformPrefetch.started)
+            slotOrder.push_back(slots.size()-1);
         for(size_t i=0;i+1<slots.size();i++)
             slotOrder.push_back(i);
-        tapkParallelFor(slots.size(),1,[&](size_t at){
+        tapkParallelFor(slotOrder.size(),1,[&](size_t at){
             size_t i=slotOrder[at];
             auto slotStart=std::chrono::steady_clock::now();
             if(i<dependencies.size()){
@@ -25494,6 +25661,7 @@ static int runBuildTApk(int argc,char**argv){
                             slotStart).count();
         });
         tapkTimer.mark("archive-load");
+        startCodegenPrefetch();
         if(tapkTimer.on){
             for(size_t i=0;i<slots.size();i++){
                 const std::string& path=
@@ -27186,6 +27354,7 @@ static int runBuildTApk(int argc,char**argv){
     }
     tapkTimer.mark("pre-bootstrap");
     std::string bootstrap;
+    bootstrap.reserve(1 << 20);
     std::string registerSource;
     bootstrap+="extern fn __android_log_print(prio: i32, tag: ptr, fmt: ptr) : i32;\n";
     if(!eventSymbol.empty()&&!newSymbol.empty()){
@@ -29495,14 +29664,25 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             if(rit!=g_resident->codegen.end())
                 fnCodegenEntries=std::move(rit->second);
         }
-        std::string payload;
-        if(fnCodegenEntries.empty()&&
-           tapkCache.load("program-codegen",fnCodegenKey,payload)){
-            TResidentStore scratch;
-            if(residentIngestPayload(scratch,"program-codegen",
-                                     fnCodegenKey,payload))
+        if(codegenPrefetch.started){
+            // Background prefetch (see platformPrefetch):
+            // same payload, same ingest, joined here.
+            codegenPrefetch.join();
+            if(codegenPrefetch.error)
+                std::rethrow_exception(codegenPrefetch.error);
+            if(fnCodegenEntries.empty())
                 fnCodegenEntries=
-                    std::move(scratch.codegen[fnCodegenKey]);
+                    std::move(prefetchedCodegenEntries);
+        }else{
+            std::string payload;
+            if(fnCodegenEntries.empty()&&
+               tapkCache.load("program-codegen",fnCodegenKey,payload)){
+                TResidentStore scratch;
+                if(residentIngestPayload(scratch,"program-codegen",
+                                         fnCodegenKey,payload))
+                    fnCodegenEntries=
+                        std::move(scratch.codegen[fnCodegenKey]);
+            }
         }
         fnCodegenCache.entries=&fnCodegenEntries;
         if(fnHashes.size()==result.functions.size())
@@ -30168,14 +30348,20 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 di++;
             }
         }
-        std::map<std::string,std::string> stringTextCache;
+        // Lookup-only caches (never iterated in key order):
+        // unordered with a reserve over the whole global set
+        // instead of 34k tree inserts on every edit build.
+        std::unordered_map<std::string,std::string>
+            stringTextCache;
+        stringTextCache.reserve(result.globals.size()*2+1);
         for(const auto& global:result.globals)
             if(global.isString&&!global.rawData.empty())
                 stringTextCache[global.name]=std::string(
                     (const char*)global.rawData.data(),
                     global.rawData.size()-1);
-        std::map<std::string,std::set<std::string>>
+        std::unordered_map<std::string,std::set<std::string>>
             literalScanCache;
+        literalScanCache.reserve(result.functions.size()*2+1);
         // Phase 4: nameRoots/reflectionNames are only ever
         // tested against dex member names in pruneDexJoint, so
         // filter both to names that exist. The unfiltered
