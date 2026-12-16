@@ -993,6 +993,13 @@ struct CacheReader {
     // Mirror of CacheWriter::intern (phase 3).
     bool intern = false;
     std::vector<std::string> interned;
+    // Preloaded intern table (bootstrap segmented snapshot):
+    // the whole table is known up front as views into the
+    // payload, so a single item can be deserialised out of
+    // the middle of the blob. Raw-and-assign strings then
+    // need no table append (their bytes are in the stream;
+    // only reference tags consult the table).
+    const std::vector<std::string_view>* internViews = nullptr;
     explicit CacheReader(const std::string& s)
         : p(reinterpret_cast<const uint8_t*>(s.data())),
           n(s.size()) {}
@@ -1042,6 +1049,14 @@ struct CacheReader {
         if (!ok) return {};
         if ((tag & 3) == 2) {
             uint64_t id = tag >> 2;
+            if (internViews) {
+                if (id >= internViews->size()) {
+                    ok = false;
+                    return {};
+                }
+                return std::string(
+                    (*internViews)[static_cast<size_t>(id)]);
+            }
             if (id >= interned.size()) {
                 ok = false;
                 return {};
@@ -1054,7 +1069,7 @@ struct CacheReader {
         std::string s(reinterpret_cast<const char*>(p + at),
                       static_cast<size_t>(len));
         at += static_cast<size_t>(len);
-        if (tag & 1) interned.push_back(s);
+        if ((tag & 1) && !internViews) interned.push_back(s);
         return s;
     }
     std::vector<uint8_t> bytes() {
@@ -1742,6 +1757,616 @@ static void cacheDeser(CacheReader& r, Function& f) {
     f.sourceFile = r.str();
     f.fromInclude = r.boolean();
 }
+// Bootstrap segmented snapshot (2026-12-16): the post-merge
+// bootstrap segment is 4.8k functions + 30.8k globals on the
+// template build, of which the joint GC keeps a few hundred.
+// The old payload deserialised all of it on every one-shot
+// cache hit (~454 ms, the largest edit-build stage), and the
+// daemon parent deserialised it again between requests. The
+// snapshot payload instead carries a zero-copy index (item
+// names as views into the payload, per-item reference edges
+// resolved to item ids, per-item byte spans) plus the item
+// blob serialised under one shared intern table. A hit --
+// one-shot from disk or resident in the daemon parent --
+// parses only the index, computes the reachable closure
+// from the program roots, and materialises just that subset
+// in original order; the rest never leaves the payload.
+// Materialised items are exactly the post-merge AST the
+// full parse produced, and the closure is a superset of
+// what the joint GC keeps (see the root list at the call
+// site), so the package bytes are unchanged. A malformed
+// snapshot fails the parse and the unit recomputes, exactly
+// like a malformed flat payload.
+struct BootstrapSnapshot {
+    std::string payload;
+    uint32_t fnCount = 0;
+    uint32_t glCount = 0;
+    size_t blobOff = 0;
+    std::vector<std::string_view> intern;
+    struct Item {
+        std::string_view name;
+        uint32_t spanOff = 0;
+        uint32_t spanLen = 0;
+        uint32_t refOff = 0;
+        uint32_t refCount = 0;
+        // 1 external, 2 runtimeInit, 4 tls, 8 isString,
+        // 16 readOnlyData, 32 isArray, 64 fromEmbed,
+        // 128 isBool, 256 isConst, 512 isFunc,
+        // 1024 returnIsFunc, 2048 initNonzero,
+        // 4096 rawNonzero (globals; functions use bit 0)
+        uint32_t flags = 0;
+    };
+    std::vector<Item> items;  // functions, then globals
+    // Layout/signature header per global, aligned with
+    // items[fnCount..]. A dead global materialises as a
+    // placeholder carrying exactly these fields (zero
+    // contents): the object layout then assigns every kept
+    // global the same offset the full segment would, which
+    // the linker's data compaction alignment proof (low
+    // bit of the original offset) depends on for
+    // byte-identical output. Dead functions need no
+    // placeholder: .text compaction packs kept functions
+    // in order at 4-byte granularity either way.
+    struct GlobalHeader {
+        Ty ty;
+        uint32_t count = 1;
+        uint64_t align = 4;
+        uint32_t rawDataSize = 0;
+        std::vector<uint32_t> dims;
+        FuncSig funcSig;
+        FuncSig returnFuncSig;
+    };
+    std::vector<GlobalHeader> glHeaders;
+    // Signature header per function, aligned with
+    // items[..fnCount]: a span into the payload holding
+    // the Function serialised with an empty body and
+    // an empty body. A function referenced only from a
+    // leaf-materialised body (candidate glue, vtable
+    // thunk, weak symbol) materialises as this extern
+    // stub: the leaf body compiles (address-of included),
+    // and the linker prunes both from dead code. A stub
+    // is never the kept definition: kept glue/thunks are
+    // rooted full by the call-site criteria.
+    std::vector<std::pair<uint32_t, uint32_t>>
+        fnHeaderSpans;
+    // Hex method names some bootstrap function dispatches
+    // through a vtable slot (__aster_cn_slot_<hex> field
+    // reads), union over the segment. A class thunk for a
+    // dispatched method materialises full; the rest are
+    // stubs the slot pruning patches to null.
+    std::unordered_set<std::string_view> dispatchedSlots;
+    std::vector<uint32_t> refIds;
+    std::unordered_map<std::string_view,
+                       std::vector<uint32_t>>
+        byName;
+};
+// Reference names an AST node mentions: every Expr/Stmt name
+// (callee, variable, string-global, assignment target; field
+// and local names over-root harmlessly), function statics
+// and data relocations. This is the edge superset the
+// closure walks; codegen-synthesised names are rooted
+// explicitly at the call site.
+static void bootstrapCollectExprRefs(
+        const Expr* e, std::vector<std::string>& out) {
+    if (!e) return;
+    // Only Var/Call/String names denote program items;
+    // Field names are struct slots (the vtable slot form
+    // is kept for the dispatched-slot union) and other
+    // kinds carry no item name. Collecting field/local
+    // names over-rooted globals sharing those spellings.
+    if (!e->name.empty() &&
+        (e->k == Expr::Var || e->k == Expr::Call ||
+         e->k == Expr::String ||
+         e->name.rfind("__aster_cn_slot_", 0) == 0))
+        out.push_back(e->name);
+    bootstrapCollectExprRefs(e->a.get(), out);
+    bootstrapCollectExprRefs(e->b.get(), out);
+    for (const auto& arg : e->args)
+        bootstrapCollectExprRefs(arg.get(), out);
+}
+static void bootstrapCollectStmtRefs(
+        const std::vector<Stmt>& body,
+        std::vector<std::string>& out) {
+    for (const auto& st : body) {
+        if (!st.name.empty() &&
+            (st.k == Stmt::Assign ||
+             st.k == Stmt::IndexAssign))
+            out.push_back(st.name);
+        bootstrapCollectExprRefs(st.expr.get(), out);
+        bootstrapCollectExprRefs(st.idx.get(), out);
+        for (const auto& ce : st.caseExprs)
+            bootstrapCollectExprRefs(ce.get(), out);
+        bootstrapCollectStmtRefs(st.thenBody, out);
+        bootstrapCollectStmtRefs(st.elseBody, out);
+        bootstrapCollectStmtRefs(st.forInit, out);
+        bootstrapCollectStmtRefs(st.forStep, out);
+        for (const auto& cb : st.caseBodies)
+            bootstrapCollectStmtRefs(cb, out);
+    }
+}
+static void bootstrapCollectFnRefs(
+        const Function& fn, std::vector<std::string>& out) {
+    for (const auto& s : fn.statics) out.push_back(s.second);
+    bootstrapCollectStmtRefs(fn.body, out);
+    // Peer glue (p7_peer_*) is rooted explicitly by the
+    // candidate criteria at the call site; following
+    // ordinary edges into it (the register addr tables
+    // reference every glue of a peer) would keep the
+    // whole library.
+    out.erase(std::remove_if(out.begin(), out.end(),
+                             [](const std::string& name) {
+                                 return name.rfind(
+                                            "p7_peer_", 0) ==
+                                        0;
+                             }),
+              out.end());
+}
+static void bootstrapCollectGlRefs(
+        const Global& g, std::vector<std::string>& out) {
+    bootstrapCollectExprRefs(g.initExpr.get(), out);
+    bootstrapCollectStmtRefs(g.runtimeInitStatements, out);
+    for (const auto& r : g.dataRelocs) {
+        // Vtable slot thunks are weak edges (slot pruning
+        // patches undispatched slots to null); following
+        // them would keep every method of every class.
+        // Thunks materialise as leaves instead (below).
+        if (r.symbol.rfind("__aster_cn_class_thunk_", 0) == 0)
+            continue;
+        if (r.symbol.rfind("p7_peer_", 0) == 0) continue;
+        out.push_back(r.symbol);
+    }
+}
+static std::string bootstrapSnapshotPayload(
+        const Function* fns, size_t fnCount,
+        const Global* gls, size_t glCount) {
+    size_t itemCount = fnCount + glCount;
+    std::unordered_map<std::string, std::vector<uint32_t>>
+        byName;
+    byName.reserve(itemCount * 2);
+    for (size_t i = 0; i < fnCount; i++)
+        byName[fns[i].name].push_back(
+            static_cast<uint32_t>(i));
+    for (size_t i = 0; i < glCount; i++)
+        byName[gls[i].name].push_back(
+            static_cast<uint32_t>(fnCount + i));
+    std::vector<std::vector<uint32_t>> refs(itemCount);
+    std::vector<std::vector<std::string>> slotNames(itemCount);
+    tapkParallelFor(itemCount, 256, [&](size_t i) {
+        std::vector<std::string> names;
+        if (i < fnCount)
+            bootstrapCollectFnRefs(fns[i], names);
+        else
+            bootstrapCollectGlRefs(gls[i - fnCount], names);
+        for (const auto& name : names)
+            if (name.rfind("__aster_cn_slot_", 0) == 0)
+                slotNames[i].push_back(name.substr(16));
+        std::vector<uint32_t>& ids = refs[i];
+        for (const auto& name : names) {
+            auto it = byName.find(name);
+            if (it == byName.end()) continue;
+            for (uint32_t id : it->second) ids.push_back(id);
+        }
+        std::sort(ids.begin(), ids.end());
+        ids.erase(std::unique(ids.begin(), ids.end()),
+                  ids.end());
+    });
+    // Item blob under one shared intern table, spans recorded
+    // per item. Serial: the store runs on the cold / key-miss
+    // build beside the full bootstrap parse, and one table is
+    // what lets a hit materialise any single item.
+    CacheWriter blob;
+    blob.enableIntern();
+    std::vector<std::pair<uint32_t, uint32_t>> spans(itemCount);
+    for (size_t i = 0; i < fnCount; i++) {
+        size_t begin = blob.buf.size();
+        cacheSer(blob, fns[i]);
+        spans[i] = {static_cast<uint32_t>(begin),
+                    static_cast<uint32_t>(blob.buf.size() -
+                                          begin)};
+    }
+    for (size_t i = 0; i < glCount; i++) {
+        size_t begin = blob.buf.size();
+        cacheSer(blob, gls[i]);
+        spans[fnCount + i] = {
+            static_cast<uint32_t>(begin),
+            static_cast<uint32_t>(blob.buf.size() - begin)};
+    }
+    std::vector<const std::string*> internById(
+        blob.internIds.size(), nullptr);
+    for (const auto& kv : blob.internIds)
+        internById[kv.second] = &kv.first;
+    CacheWriter w;
+    w.str("bootstrap-seg-v8");
+    w.u32(static_cast<uint32_t>(fnCount));
+    w.u32(static_cast<uint32_t>(glCount));
+    w.u32(static_cast<uint32_t>(internById.size()));
+    for (const std::string* s : internById) w.str(*s);
+    {
+        std::set<std::string> slots;
+        for (const auto& v : slotNames)
+            for (const auto& s : v) slots.insert(s);
+        w.u32(static_cast<uint32_t>(slots.size()));
+        for (const auto& s : slots) w.str(s);
+    }
+    for (size_t i = 0; i < itemCount; i++) {
+        if (i < fnCount) {
+            w.str(fns[i].name);
+            w.u32(fns[i].external ? 1u : 0u);
+        } else {
+            const Global& g = gls[i - fnCount];
+            bool rawNonzero = false;
+            for (uint8_t b : g.rawData)
+                if (b) { rawNonzero = true; break; }
+            w.str(g.name);
+            w.u32((g.external ? 1u : 0u) |
+                  (g.runtimeInit ? 2u : 0u) |
+                  (g.tls ? 4u : 0u) |
+                  (g.isString ? 8u : 0u) |
+                  (g.readOnlyData ? 16u : 0u) |
+                  (g.isArray ? 32u : 0u) |
+                  (g.fromEmbed ? 64u : 0u) |
+                  (g.isBool ? 128u : 0u) |
+                  (g.isConst ? 256u : 0u) |
+                  (g.isFunc ? 512u : 0u) |
+                  (g.returnIsFunc ? 1024u : 0u) |
+                  ((g.init != 0 || g.wideInit != 0)
+                       ? 2048u : 0u) |
+                  (rawNonzero ? 4096u : 0u));
+        }
+        w.u32(spans[i].first);
+        w.u32(spans[i].second);
+        w.u32(static_cast<uint32_t>(refs[i].size()));
+        for (uint32_t id : refs[i]) w.u32(id);
+        if (i < fnCount) {
+            Function header;
+            header.name = fns[i].name;
+            header.sourceName = fns[i].sourceName;
+            header.params = fns[i].params;
+            header.paramPtr = fns[i].paramPtr;
+            header.paramBool = fns[i].paramBool;
+            header.paramTypes = fns[i].paramTypes;
+            header.paramDims = fns[i].paramDims;
+            header.paramFuncSig = fns[i].paramFuncSig;
+            header.paramIsFunc = fns[i].paramIsFunc;
+            header.paramReturnFuncSig =
+                fns[i].paramReturnFuncSig;
+            header.paramReturnIsFunc =
+                fns[i].paramReturnIsFunc;
+            header.retType = fns[i].retType;
+            header.external =
+                header.retType.k == Ty::Struct;
+            if (!header.external) {
+                Stmt ret(Stmt::Return);
+                if (header.retType.k != Ty::Void) {
+                    ret.expr = E(new Expr(Expr::Num, 0));
+                    if (header.retType.k == Ty::F32 ||
+                        header.retType.k == Ty::F64) {
+                        ret.expr->isFloat = true;
+                        ret.expr->fv = 0;
+                        E cast(new Expr(Expr::Cast));
+                        cast->ty = header.retType;
+                        cast->a = std::move(ret.expr);
+                        ret.expr = std::move(cast);
+                    }
+                }
+                header.body.push_back(std::move(ret));
+            }
+            header.returnPtr = fns[i].returnPtr;
+            header.returnBool = fns[i].returnBool;
+            header.returnFuncSig = fns[i].returnFuncSig;
+            header.returnIsFunc = fns[i].returnIsFunc;
+            header.returnReturnFuncSig =
+                fns[i].returnReturnFuncSig;
+            header.returnReturnIsFunc =
+                fns[i].returnReturnIsFunc;
+            header.line = fns[i].line;
+            header.col = fns[i].col;
+            header.sourceFile = fns[i].sourceFile;
+            size_t begin = w.buf.size();
+            // Length-prefixed so the index parse can skip
+            // it without deserialising.
+            CacheWriter hw;
+            cacheSer(hw, header);
+            w.u32(static_cast<uint32_t>(hw.buf.size()));
+            w.appendRaw(hw.buf.data(), hw.buf.size());
+            (void)begin;
+        } else {
+            const Global& g = gls[i - fnCount];
+            cacheSer(w, g.ty);
+            w.u32(g.count);
+            w.u64(g.align);
+            w.u32(static_cast<uint32_t>(g.rawData.size()));
+            cacheSer(w, g.dims);
+            cacheSer(w, g.funcSig);
+            cacheSer(w, g.returnFuncSig);
+        }
+    }
+    w.appendRaw(blob.buf.data(), blob.buf.size());
+    return w.buf;
+}
+static bool bootstrapSnapshotParse(std::string payload,
+                                   BootstrapSnapshot& snap) {
+    const uint8_t* p =
+        reinterpret_cast<const uint8_t*>(payload.data());
+    size_t n = payload.size();
+    size_t at = 0;
+    auto varint = [&]() -> uint64_t {
+        uint64_t v = 0;
+        int shift = 0;
+        while (true) {
+            if (at >= n || shift >= 64) return ~0ull;
+            uint8_t byte = p[at++];
+            if (shift == 63 && byte > 1) return ~0ull;
+            v |= uint64_t(byte & 0x7f) << shift;
+            if (!(byte & 0x80)) return v;
+            shift += 7;
+        }
+    };
+    auto strView = [&]() -> std::string_view {
+        uint64_t len = varint();
+        if (len == ~0ull || len > n - at)
+            return std::string_view();
+        std::string_view v(
+            reinterpret_cast<const char*>(p + at),
+            static_cast<size_t>(len));
+        at += static_cast<size_t>(len);
+        return v;
+    };
+    if (strView() != "bootstrap-seg-v8") return false;
+    uint64_t fnCount = varint();
+    uint64_t glCount = varint();
+    uint64_t internCount = varint();
+    if (fnCount == ~0ull || glCount == ~0ull ||
+        internCount == ~0ull ||
+        fnCount + glCount > n || internCount > n)
+        return false;
+    BootstrapSnapshot out;
+    out.fnCount = static_cast<uint32_t>(fnCount);
+    out.glCount = static_cast<uint32_t>(glCount);
+    out.intern.reserve(static_cast<size_t>(internCount));
+    for (uint64_t i = 0; i < internCount; i++) {
+        size_t before = at;
+        std::string_view v = strView();
+        if (at == before && !v.empty()) return false;
+        if (at > n) return false;
+        out.intern.push_back(v);
+    }
+    {
+        uint64_t slotCount = varint();
+        if (slotCount == ~0ull || slotCount > n)
+            return false;
+        for (uint64_t i = 0; i < slotCount; i++)
+            out.dispatchedSlots.insert(strView());
+        if (at > n) return false;
+    }
+    size_t itemCount =
+        static_cast<size_t>(fnCount + glCount);
+    out.items.reserve(itemCount);
+    out.byName.reserve(itemCount * 2);
+    for (size_t i = 0; i < itemCount; i++) {
+        BootstrapSnapshot::Item item;
+        item.name = strView();
+        uint64_t flags = varint();
+        uint64_t spanOff = varint();
+        uint64_t spanLen = varint();
+        uint64_t refCount = varint();
+        if (flags == ~0ull || spanOff == ~0ull ||
+            spanLen == ~0ull || refCount == ~0ull ||
+            refCount > itemCount)
+            return false;
+        item.flags = static_cast<uint32_t>(flags);
+        item.spanOff = static_cast<uint32_t>(spanOff);
+        item.spanLen = static_cast<uint32_t>(spanLen);
+        item.refOff =
+            static_cast<uint32_t>(out.refIds.size());
+        item.refCount = static_cast<uint32_t>(refCount);
+        for (uint64_t r = 0; r < refCount; r++) {
+            uint64_t id = varint();
+            if (id >= itemCount) return false;
+            out.refIds.push_back(static_cast<uint32_t>(id));
+        }
+        if (i < fnCount) {
+            uint64_t headerLen = varint();
+            if (headerLen == ~0ull ||
+                headerLen > n - at)
+                return false;
+            out.fnHeaderSpans.push_back(
+                {static_cast<uint32_t>(at),
+                 static_cast<uint32_t>(headerLen)});
+            at += static_cast<size_t>(headerLen);
+        } else {
+            CacheReader reader(payload);
+            reader.at = at;
+            BootstrapSnapshot::GlobalHeader header;
+            cacheDeser(reader, header.ty);
+            header.count = reader.u32();
+            header.align = reader.u64();
+            header.rawDataSize = reader.u32();
+            cacheDeser(reader, header.dims);
+            cacheDeser(reader, header.funcSig);
+            cacheDeser(reader, header.returnFuncSig);
+            if (!reader.ok) return false;
+            at = reader.at;
+            out.glHeaders.push_back(std::move(header));
+        }
+        out.byName[item.name].push_back(
+            static_cast<uint32_t>(i));
+        out.items.push_back(item);
+    }
+    out.blobOff = at;
+    for (const auto& item : out.items)
+        if (item.spanOff > n - at ||
+            item.spanLen > n - at - item.spanOff)
+            return false;
+    out.payload = std::move(payload);
+    // Views were taken into the local payload; rebase them
+    // onto the moved-to storage (same bytes, new address).
+    const char* oldBase =
+        reinterpret_cast<const char*>(p);
+    const char* newBase = out.payload.data();
+    if (oldBase != newBase) {
+        auto rebase = [&](std::string_view& v) {
+            v = std::string_view(
+                newBase + (v.data() - oldBase), v.size());
+        };
+        for (auto& v : out.intern) rebase(v);
+        {
+            std::unordered_set<std::string_view> slots;
+            for (auto v : out.dispatchedSlots) {
+                rebase(v);
+                slots.insert(v);
+            }
+            out.dispatchedSlots = std::move(slots);
+        }
+        std::unordered_map<std::string_view,
+                           std::vector<uint32_t>>
+            byName;
+        byName.reserve(itemCount * 2);
+        for (size_t i = 0; i < itemCount; i++) {
+            rebase(out.items[i].name);
+            byName[out.items[i].name].push_back(
+                static_cast<uint32_t>(i));
+        }
+        out.byName = std::move(byName);
+    }
+    snap = std::move(out);
+    return true;
+}
+// Materialise the live items (functions then globals, each
+// in original order) out of the snapshot blob, partitioned
+// by span bytes so the workers balance.
+static bool bootstrapSnapshotMaterialise(
+        const BootstrapSnapshot& snap,
+        const std::vector<char>& live,
+        std::vector<Function>& outFns,
+        std::vector<Global>& outGls) {
+    // Live functions + every global (live in full, dead as
+    // a layout placeholder; see GlobalHeader). Work is
+    // partitioned by span bytes so the workers balance;
+    // placeholders weigh their rawData size.
+    struct Slot {
+        uint32_t item;
+        size_t outIndex;
+        uint32_t weight;
+    };
+    std::vector<Slot> slots;
+    slots.reserve(snap.items.size());
+    size_t fnOut = 0;
+    uint64_t totalBytes = 0;
+    for (size_t i = 0; i < snap.items.size(); i++) {
+        if (i < snap.fnCount) {
+            if (!live[i]) continue;
+            // live: 1 full body, 2 extern stub (see
+            // fnHeaderSpans).
+            slots.push_back({static_cast<uint32_t>(i),
+                             fnOut++,
+                             live[i] == 2
+                                 ? snap.fnHeaderSpans[i]
+                                       .second
+                                 : snap.items[i].spanLen});
+        } else {
+            uint32_t weight = live[i]
+                ? snap.items[i].spanLen
+                : snap.glHeaders[i - snap.fnCount]
+                          .rawDataSize +
+                      64;
+            slots.push_back({static_cast<uint32_t>(i),
+                             i - snap.fnCount, weight});
+        }
+        totalBytes += slots.back().weight;
+    }
+    outFns.clear();
+    outFns.resize(fnOut);
+    outGls.clear();
+    outGls.resize(snap.glCount);
+    size_t ranges = 1;
+    if (totalBytes > 65536) {
+        ranges = static_cast<size_t>(tapkJobs());
+        if (ranges > slots.size()) ranges = slots.size();
+        if (ranges == 0) ranges = 1;
+    }
+    std::vector<std::pair<size_t, size_t>> rangeSlots;
+    {
+        uint64_t target = ranges ? totalBytes / ranges : 0;
+        size_t begin = 0;
+        uint64_t acc = 0;
+        for (size_t i = 0; i < slots.size(); i++) {
+            acc += slots[i].weight;
+            if (acc >= target &&
+                rangeSlots.size() + 1 < ranges) {
+                rangeSlots.push_back({begin, i + 1});
+                begin = i + 1;
+                acc = 0;
+            }
+        }
+        rangeSlots.push_back({begin, slots.size()});
+    }
+    std::vector<char> rangeOk(rangeSlots.size(), 0);
+    tapkParallelFor(rangeSlots.size(), 1, [&](size_t r) {
+        bool ok = true;
+        for (size_t s = rangeSlots[r].first;
+             s < rangeSlots[r].second && ok; s++) {
+            const auto& item = snap.items[slots[s].item];
+            if (slots[s].item >= snap.fnCount &&
+                !live[slots[s].item]) {
+                const auto& header =
+                    snap.glHeaders[slots[s].outIndex];
+                Global& g = outGls[slots[s].outIndex];
+                g.name = std::string(item.name);
+                g.external = (item.flags & 1) != 0;
+                g.init = (item.flags & 2048) ? 1 : 0;
+                g.wideInit = (item.flags & 2048) ? 1 : 0;
+                g.ty = header.ty;
+                g.isArray = (item.flags & 32) != 0;
+                g.count = header.count;
+                g.align = header.align;
+                g.isString = (item.flags & 8) != 0;
+                g.isBool = (item.flags & 128) != 0;
+                g.funcSig = header.funcSig;
+                g.isFunc = (item.flags & 512) != 0;
+                g.returnFuncSig = header.returnFuncSig;
+                g.returnIsFunc = (item.flags & 1024) != 0;
+                g.tls = (item.flags & 4) != 0;
+                g.isConst = (item.flags & 256) != 0;
+                g.readOnlyData = (item.flags & 16) != 0;
+                g.rawData.assign(header.rawDataSize, 0);
+                if ((item.flags & 4096) &&
+                    !g.rawData.empty())
+                    g.rawData[0] = 1;
+                g.dims = header.dims;
+                g.fromEmbed = (item.flags & 64) != 0;
+                continue;
+            }
+            CacheReader reader(snap.payload);
+            if (slots[s].item < snap.fnCount &&
+                live[slots[s].item] == 2) {
+                const auto& span =
+                    snap.fnHeaderSpans[slots[s].item];
+                reader.at = span.first;
+                reader.n = span.first + span.second;
+                cacheDeser(reader,
+                           outFns[slots[s].outIndex]);
+                ok = reader.done();
+                continue;
+            }
+            reader.at = snap.blobOff + item.spanOff;
+            reader.n = reader.at + item.spanLen;
+            reader.intern = true;
+            reader.internViews = &snap.intern;
+            if (slots[s].item < snap.fnCount)
+                cacheDeser(reader,
+                           outFns[slots[s].outIndex]);
+            else
+                cacheDeser(reader,
+                           outGls[slots[s].outIndex]);
+            ok = reader.done();
+        }
+        rangeOk[r] = ok ? 1 : 0;
+    });
+    for (char ok : rangeOk)
+        if (!ok) return false;
+    return true;
+}
 // Struct/enum/alias tables, serialised for fingerprints only
 // (codegen reads them through Ty::sid, so a codegen cache key
 // must cover them).
@@ -1910,6 +2535,17 @@ struct FnCodegenCache {
     // two simply misses once and recomputes.
     const std::vector<std::string>* contentHashes = nullptr;
     int contentHashHits = 0;
+    // Segmented bootstrap (2026-12-16): functions of the
+    // bootstrap segment may materialise as a closure subset
+    // (stubs / missing dead bodies) on a cache hit while a
+    // cold build carries them whole. Their signatures are
+    // a deterministic function of segmentKey, so the tables
+    // fingerprint excludes them by name and mixes the key
+    // in instead: cold and hot fingerprints then agree and
+    // codegen entries hit across the two forms.
+    const std::unordered_set<std::string>* segmentFnNames =
+        nullptr;
+    std::string segmentKey;
 };
 // Content hash of one Function: fast128 of its cache
 // serialisation, the exact bytes the codegen key walks.
@@ -2019,16 +2655,25 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
             cacheSer(tw,g.returnFuncSig);tw.boolean(g.returnIsFunc);
         };
         const size_t kSlices=16;
+        std::vector<size_t> includedFns;
+        includedFns.reserve(functions.size());
+        for(size_t i=0;i<functions.size();i++)
+            if(!fnCache->segmentFnNames||
+               !fnCache->segmentFnNames->count(
+                   functions[i].name))
+                includedFns.push_back(i);
         std::vector<std::string> sliceHashes(2*kSlices+1);
         tapkParallelFor(2*kSlices+1,1,[&](size_t s){
             CacheWriter tw;
             tw.startHash();
             if(s<kSlices){
-                size_t begin=functions.size()*s/kSlices;
-                size_t end=functions.size()*(s+1)/kSlices;
+                size_t begin=includedFns.size()*s/kSlices;
+                size_t end=
+                    includedFns.size()*(s+1)/kSlices;
                 tw.u32(static_cast<uint32_t>(end-begin));
                 for(size_t i=begin;i<end;i++)
-                    serFnSig(tw,functions[i]);
+                    serFnSig(tw,
+                             functions[includedFns[i]]);
             }else if(s<2*kSlices){
                 size_t g=s-kSlices;
                 size_t begin=globals.size()*g/kSlices;
@@ -2037,6 +2682,7 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
                 for(size_t i=begin;i<end;i++)
                     serGlSig(tw,globals[i]);
             }else{
+                tw.str(fnCache->segmentKey);
                 tw.boolean(sharedObject);tw.boolean(chainTail);
                 tw.boolean(boundsCheck);tw.boolean(debugLine);
                 tw.boolean(compactFrames);tw.boolean(needInit);
@@ -2054,7 +2700,7 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
         });
         CacheWriter tw;
         tw.startHash();
-        tw.str("tables-v2");
+        tw.str("tables-v3");
         for(const auto& h:sliceHashes)tw.str(h);
         fnCacheTables=tw.finishHash();
         if(fnCache)fnCache->tablesFingerprint=fnCacheTables;
@@ -14703,18 +15349,15 @@ struct TResidentStore {
         fragments;
     std::map<std::string, ResidentDerive> derive;
     std::map<std::string, aster::binding::D8Result> d8;
-    std::map<std::string,
-             std::pair<std::vector<Function>,
-                       std::vector<Global>>>
-        bootstrap;
+    // Bootstrap segmented snapshots: the parent holds the
+    // index + blob; each child materialises only the
+    // reachable closure (see BootstrapSnapshot). Ingest is
+    // an index parse, not a full AST deserialisation, and
+    // no pre-strip / content-hash pass runs in the parent.
+    std::map<std::string, BootstrapSnapshot> bootstrap;
     std::map<std::string,
              std::unordered_map<std::string, CompiledFunction>>
         codegen;
-    // Bootstrap entries the parent has log-stripped in place
-    // (release builds only; a --debug-log build falls back to
-    // the raw disk payload), with the stripped-statement count
-    // for the build log line.
-    std::map<std::string, size_t> bootstrapStripped;
     // Joint-link results by link key: .so bytes + the GcReport
     // the fixpoint reads. Deserialising the report (47k kept
     // names + reason/size/section maps) on every link-cache
@@ -14736,11 +15379,6 @@ struct TResidentStore {
     std::map<std::string,
              std::map<std::string, aster::TRegisterSnapshot>>
         lowerInstantiations;
-    // Bootstrap function content hashes by bootstrap key
-    // (aligned with bootstrap[key].first), computed by the
-    // parent after log-stripping.
-    std::map<std::string, std::vector<std::string>>
-        bootstrapFnHashes;
     struct ParsedFile {
         ResidentFileStat stat;
         aster::TProgram program;
@@ -14884,22 +15522,10 @@ static bool residentIngestPayload(TResidentStore& store,
         return true;
     }
     if (kind == "bootstrap") {
-        std::vector<Function> fns;
-        std::vector<Global> gls;
-        size_t at = 0;
-        bool ok = cacheDeserChunkedItems(
-                      payload, at, true, fns,
-                      [](CacheReader& r, Function& fn) {
-                          cacheDeser(r, fn);
-                      }) &&
-                  cacheDeserChunkedItems(
-                      payload, at, true, gls,
-                      [](CacheReader& r, Global& g) {
-                          cacheDeser(r, g);
-                      }) &&
-                  at == payload.size();
-        if (!ok) return false;
-        store.bootstrap[key] = {std::move(fns), std::move(gls)};
+        BootstrapSnapshot snap;
+        if (!bootstrapSnapshotParse(std::move(payload), snap))
+            return false;
+        store.bootstrap[key] = std::move(snap);
         return true;
     }
     if (kind == "program-codegen") {
@@ -27198,21 +27824,22 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         std::ofstream dump(dumpPath); dump<<bootstrap;
     }
     tapkTimer.mark("bootstrap-synth");
-    // Phase 2: bootstrap parse+merge cache. The payload is the
-    // post-merge appended functions/globals (string renames,
-    // primitive signature fixes and defined-name dedup already
-    // applied); the key covers the synthesised source, renames,
+    // Phase 2: bootstrap parse+merge cache. The payload is a
+    // segmented snapshot of the post-merge appended
+    // functions/globals (string renames, primitive signature
+    // fixes and defined-name dedup already applied; see
+    // BootstrapSnapshot); the key covers the synthesised
+    // source, renames,
     // primitives, the pre-existing defined-name set and the
     // saved type tables the parser resolves against. Editing a
     // user string literal changes none of these, so it hits.
     std::string bootstrapKey;
     bool bootstrapLoaded=false;
-    size_t residentBootstrapStripped=0;
-    size_t residentBootstrapFnCount=0;
-    bool residentBootstrapPreStripped=false;
     size_t bootstrapFnBefore=result.functions.size();
     size_t bootstrapFnEnd=bootstrapFnBefore;
     size_t bootstrapGlBefore=result.globals.size();
+    size_t bootstrapGlEnd=bootstrapGlBefore;
+    std::unordered_set<std::string> bootstrapFnNames;
     if(tapkCache.enabled){
         CacheWriter kw;
         kw.startHash();
@@ -27281,68 +27908,842 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         }
         bootstrapKey=tapkCache.keyFor("bootstrap",kw.finishHash());
         tapkTimer.mark("bootstrap-key");
-        // Resident daemon: the bootstrap AST is the single
-        // largest deserialisation on a hot build; move the
-        // live functions/globals out of the parent store.
+        // Segmented snapshot hit (2026-12-16): resident in
+        // the daemon parent or loaded from disk one-shot,
+        // only the reachable closure of the bootstrap
+        // segment materialises. The closure graph joins the
+        // lowering functions/globals already in `result`
+        // (edges walked here, in parallel) with the snapshot
+        // index edges; roots are a superset of every root
+        // the joint GC / DEX prune / linker later applies:
+        // carrier + JNI entry names, gcWeak, peer
+        // register/glue for candidate peers only (below),
+        // trap/derive/primitive symbols, runtimeInit
+        // globals (the synthetic initializer runs them),
+        // style-id globals, Java_ exports, and every
+        // identifier the runtime TU source mentions (its
+        // references and dlsym-by-name lookups are
+        // invisible in the program AST). Dead globals
+        // materialise as layout placeholders, so kept
+        // data offsets -- and the package bytes -- match
+        // the full segment exactly.
+        // Inspection modes that keep everything
+        // (--no-gc-sections / --no-dex-gc / --no-member-gc /
+        // --export-all / --no-strip) materialise the whole
+        // segment, exactly the old payload behaviour.
+        const BootstrapSnapshot* snap=nullptr;
+        BootstrapSnapshot diskSnap;
         if(g_resident){
             auto rit=g_resident->bootstrap.find(bootstrapKey);
-            auto sit=g_resident->bootstrapStripped.find(
-                bootstrapKey);
-            // A pre-stripped entry cannot serve --debug-log;
-            // the raw disk payload below still can.
-            if(rit!=g_resident->bootstrap.end()&&
-               !(debugLog&&
-                 sit!=g_resident->bootstrapStripped.end())){
-                result.functions.reserve(
-                    result.functions.size()+
-                    rit->second.first.size());
-                result.globals.reserve(
-                    result.globals.size()+
-                    rit->second.second.size());
-                size_t bootFnCount=rit->second.first.size();
-                for(auto& fn:rit->second.first)
-                    result.functions.push_back(std::move(fn));
-                for(auto& g:rit->second.second)
-                    result.globals.push_back(std::move(g));
-                if(fnHashes.size()==bootstrapFnBefore){
-                    auto hit2=g_resident->bootstrapFnHashes
-                        .find(bootstrapKey);
-                    if(hit2!=g_resident->bootstrapFnHashes.end()&&
-                       hit2->second.size()==bootFnCount)
-                        for(const auto& hash:hit2->second)
-                            fnHashes.push_back(hash);
-                    else
-                        for(size_t i=0;i<bootFnCount;i++)
-                            fnHashes.push_back(std::string());
-                }
-                if(sit!=g_resident->bootstrapStripped.end()){
-                    residentBootstrapPreStripped=true;
-                    residentBootstrapStripped=sit->second;
-                    residentBootstrapFnCount=
-                        result.functions.size()-
-                        bootstrapFnBefore;
-                }
-                bootstrapLoaded=true;
-                std::cerr<<"aster build-t-apk: cache bootstrap hit\n";
-            }
+            if(rit!=g_resident->bootstrap.end())
+                snap=&rit->second;
         }
         std::string payload;
-        if(!bootstrapLoaded&&
+        if(!snap&&
            tapkCache.load("bootstrap",bootstrapKey,payload)){
-            TResidentStore scratch;
-            if(residentIngestPayload(scratch,"bootstrap",
-                                     bootstrapKey,payload)){
-                auto& entry=scratch.bootstrap[bootstrapKey];
-                size_t bootFnCount=entry.first.size();
-                for(auto& fn:entry.first)
-                    result.functions.push_back(std::move(fn));
-                for(auto& g:entry.second)
+            if(bootstrapSnapshotParse(std::move(payload),
+                                      diskSnap))
+                snap=&diskSnap;
+        }
+        if(snap){
+            bootstrapFnNames.reserve(snap->fnCount*2);
+            for(size_t i=0;i<snap->fnCount;i++)
+                bootstrapFnNames.insert(
+                    std::string(snap->items[i].name));
+            std::vector<char> live(snap->items.size(),0);
+            const bool materialiseAll=
+                noGcSections||noDexGc||noMemberGc||
+                exportAll||noStrip;
+            if(materialiseAll){
+                std::fill(live.begin(),live.end(),
+                          static_cast<char>(1));
+            }else{
+                const size_t lowerFn=bootstrapFnBefore;
+                const size_t lowerGl=bootstrapGlBefore;
+                const size_t lowerCount=lowerFn+lowerGl;
+                const size_t bootBase=lowerCount;
+                const size_t nodeCount=
+                    bootBase+snap->items.size();
+                std::unordered_map<
+                    std::string_view,
+                    std::vector<uint32_t>> lowerByName;
+                lowerByName.reserve(lowerCount*2);
+                for(size_t i=0;i<lowerFn;i++)
+                    lowerByName[result.functions[i].name]
+                        .push_back(
+                            static_cast<uint32_t>(i));
+                for(size_t i=0;i<lowerGl;i++)
+                    lowerByName[result.globals[i].name]
+                        .push_back(static_cast<uint32_t>(
+                            lowerFn+i));
+                auto resolve=[&](std::string_view name,
+                                 std::vector<uint32_t>& out){
+                    auto it=lowerByName.find(name);
+                    if(it!=lowerByName.end())
+                        for(uint32_t id:it->second)
+                            out.push_back(id);
+                    auto bit=snap->byName.find(name);
+                    if(bit!=snap->byName.end())
+                        for(uint32_t id:bit->second)
+                            out.push_back(
+                                static_cast<uint32_t>(
+                                    bootBase+id));
+                };
+                std::vector<std::vector<uint32_t>>
+                    lowerEdges(lowerCount);
+                tapkParallelFor(lowerCount,256,
+                    [&](size_t i){
+                    std::vector<std::string> names;
+                    if(i<lowerFn)
+                        bootstrapCollectFnRefs(
+                            result.functions[i],names);
+                    else
+                        bootstrapCollectGlRefs(
+                            result.globals[i-lowerFn],names);
+                    std::vector<uint32_t>& ids=
+                        lowerEdges[i];
+                    for(const auto& name:names)
+                        resolve(name,ids);
+                    std::sort(ids.begin(),ids.end());
+                    ids.erase(std::unique(ids.begin(),
+                                          ids.end()),
+                              ids.end());
+                });
+                std::vector<char> nodeLive(nodeCount,0);
+                std::vector<uint32_t> work;
+                auto rootNode=[&](uint32_t id){
+                    if(!nodeLive[id]){
+                        nodeLive[id]=1;
+                        work.push_back(id);
+                    }
+                };
+                auto rootName=[&](std::string_view name){
+                    std::vector<uint32_t> ids;
+                    resolve(name,ids);
+                    for(uint32_t id:ids)rootNode(id);
+                };
+                for(const char* name:
+                    {"ANativeActivity_onCreate","JNI_OnLoad",
+                     "main","_start","__aster_init",
+                     "__aster_empty_string",
+                     "__aster_empty_string_obj",
+                     "__aster_tls_block","p4_on_create",
+                     "p4_window_event_hook"})
+                    rootName(name);
+                // JNI fallback methods (keep in sync with
+                // kJniMethods at the gcKeepBase site below).
+                for(const char* m:
+                    {"n0","n1","n2","n3","n4","n5","n6","n7",
+                     "n8","n9","na","nb","nc","nd","ne","nf",
+                     "ng","nh","ni"})
+                    rootName(jniPrefix+m);
+                // gcWeak / trap / derive names are not
+                // roots: weak symbols materialise as
+                // leaves (below) so weak sites can patch
+                // to null, and trap/derive definitions are
+                // reached through ordinary edges when live
+                // code calls them.
+                for(const auto& rn:renames)
+                    rootName(rn.second);
+                for(const auto& prim:primitives)
+                    rootName(prim.symbol);
+                if(!eventSymbol.empty())
+                    rootName(eventSymbol);
+                if(!newSymbol.empty())rootName(newSymbol);
+                // Runtime TU mentions (link-visible
+                // references plus dlsym-by-name strings).
+                // The register TU is not token-scanned: it
+                // mentions every peer glue by construction,
+                // and peer reachability is decided by the
+                // candidate iteration below instead.
+                {
+                    std::unordered_set<std::string_view>
+                        tokens;
+                    auto scanTokens=
+                        [&](const std::string& text){
+                        size_t i=0;
+                        while(i<text.size()){
+                            unsigned char c=
+                                static_cast<unsigned char>(
+                                    text[i]);
+                            bool part=
+                                (c>='a'&&c<='z')||
+                                (c>='A'&&c<='Z')||
+                                (c>='0'&&c<='9')||c=='_'||
+                                c=='$'||c>=0x80;
+                            if(!part){i++;continue;}
+                            size_t begin=i;
+                            while(i<text.size()){
+                                unsigned char d=
+                                    static_cast<
+                                        unsigned char>(
+                                        text[i]);
+                                if(!((d>='a'&&d<='z')||
+                                     (d>='A'&&d<='Z')||
+                                     (d>='0'&&d<='9')||
+                                     d=='_'||d=='$'||
+                                     d>=0x80))
+                                    break;
+                                i++;
+                            }
+                            if(i-begin>=2)
+                                tokens.insert(
+                                    std::string_view(
+                                        text.data()+begin,
+                                        i-begin));
+                        }
+                    };
+                    scanTokens(runtimeSource);
+                    for(std::string_view token:tokens)
+                        rootName(token);
+                    // Register TU mentions minus the peer
+                    // glue/symbol names it tables by
+                    // construction (candidate iteration
+                    // decides those): what remains is the
+                    // common register/release helpers and
+                    // runtime entry points it calls.
+                    std::unordered_set<std::string>
+                        peerNames;
+                    for(const auto& peer:peers){
+                        for(const auto& pm:peer.methods){
+                            peerNames.insert(pm.glueFn);
+                            if(!pm.symbol.empty())
+                                peerNames.insert(pm.symbol);
+                        }
+                        for(const auto& glue:
+                            peer.leafGlues)
+                            peerNames.insert(glue.glueFn);
+                    }
+                    tokens.clear();
+                    scanTokens(registerSource);
+                    for(std::string_view token:tokens){
+                        if(token.rfind("g_p7_",0)==0)
+                            continue;
+                        if(token.rfind("p7_register_",0)==0&&
+                           token.size()>12&&
+                           token[12]>='0'&&token[12]<='9')
+                            continue;
+                        if(peerNames.count(
+                               std::string(token)))
+                            continue;
+                        rootName(token);
+                    }
+                }
+                // Prefix roots + runtimeInit, both spaces.
+                auto prefixRoot=[&](std::string_view name){
+                    return name.rfind("Java_",0)==0||
+                        name.rfind("__aster_init",0)==0||
+                        name.rfind(
+                            "__aster_cn_style_id_",0)==0||
+                        name.rfind(
+                            "__aster_empty_string",0)==0;
+                };
+                for(size_t i=0;i<lowerFn;i++)
+                    if(prefixRoot(
+                           result.functions[i].name))
+                        rootNode(
+                            static_cast<uint32_t>(i));
+                for(size_t i=0;i<lowerGl;i++){
+                    const auto& g=result.globals[i];
+                    if(prefixRoot(g.name)||
+                       (!g.external&&g.runtimeInit))
+                        rootNode(static_cast<uint32_t>(
+                            lowerFn+i));
+                }
+                for(size_t i=0;i<snap->items.size();i++){
+                    const auto& item=snap->items[i];
+                    if(prefixRoot(item.name)||
+                       (item.flags&2))
+                        rootNode(static_cast<uint32_t>(
+                            bootBase+i));
+                }
+                auto drainWork=[&](){
+                    while(!work.empty()){
+                        uint32_t node=work.back();
+                        work.pop_back();
+                        if(node<lowerCount){
+                            for(uint32_t id:
+                                lowerEdges[node])
+                                rootNode(id);
+                        }else{
+                            const auto& item=
+                                snap->items[node-bootBase];
+                            for(uint32_t r=0;
+                                r<item.refCount;r++)
+                                rootNode(
+                                    static_cast<uint32_t>(
+                                        bootBase+
+                                        snap->refIds[
+                                            item.refOff+r]));
+                        }
+                    }
+                };
+                drainWork();
+                // Peer candidates: rooting every peer's
+                // glue/register would keep the whole
+                // library (glue -> .t method -> peer
+                // create/leaf -> ...), so candidates are
+                // the peers the joint fixpoint can keep:
+                // DEX static roots, conditional manifest
+                // fragments, class-of literals, reflection
+                // names, peers native code already reaches
+                // (register/create/leaf/glue live in the
+                // closure above), and peers a DEX closure
+                // from those roots mentions. Native and
+                // DEX reachability iterate to a fixpoint,
+                // mirroring the joint GC's growth.
+                {
+                    std::unordered_map<std::string_view,
+                                       size_t> peerByBinary;
+                    for(size_t i=0;i<peers.size();i++)
+                        peerByBinary[peers[i].binaryName]=i;
+                    std::set<size_t> peerCandidates;
+                    // Glue/leaf definitions materialise as
+                    // leaves for candidate peers (the
+                    // register table and weak patching need
+                    // them defined); only glue the joint
+                    // fixpoint can keep -- static-root
+                    // peers, DEX fixup targets, overrides,
+                    // reflection names, native-reached --
+                    // is rooted with edges followed.
+                    std::vector<std::string> leafNames;
+                    // Native candidates are peers native
+                    // code or a DEX root can keep: their
+                    // glue is rooted (member-gc may keep
+                    // any of it, and glue bodies reaching
+                    // further peers grow the set, mirroring
+                    // the joint fixpoint). DEX-mentioned
+                    // candidates only get their register
+                    // rooted plus fixup-target glue.
+                    std::set<size_t> peerNative;
+                    auto rootPeerGlue=[&](size_t i){
+                        for(const auto& pm:
+                            peers[i].methods)
+                            rootName(pm.glueFn);
+                    };
+                    auto addPeerCandidate=
+                        [&](size_t i,bool native=false){
+                        bool fresh=
+                            peerCandidates.insert(i).second;
+                        if(fresh){
+                            const auto& peer=peers[i];
+                            rootName("p7_register_"+
+                                     std::to_string(i));
+                            rootName(aster::dex::
+                                jniExportNameForBinary(
+                                    peer.binaryName,
+                                    "nativeRegister"));
+                        }
+                        if(native&&
+                           peerNative.insert(i).second){
+                            rootPeerGlue(i);
+                            for(const auto& pm:
+                                peers[i].methods)
+                                leafNames.push_back(
+                                    pm.glueFn);
+                            for(const auto& glue:
+                                peers[i].leafGlues)
+                                leafNames.push_back(
+                                    glue.glueFn);
+                            return true;
+                        }
+                        return fresh;
+                    };
+                    // Every peer's leaf glue and create
+                    // symbol are rooted: a kept .t method
+                    // can call any leaf, and the leaf ->
+                    // register/create chain is what keeps
+                    // holder peers (0 native methods) in
+                    // the joint fixpoint. Peer method glue
+                    // stays candidate-gated above.
+                    for(size_t i=0;i<peers.size();i++){
+                        for(const auto& glue:
+                            peers[i].leafGlues)
+                            rootName(glue.glueFn);
+                        if(!peers[i].newSymbol.empty())
+                            rootName(peers[i].newSymbol);
+                    }
+                    drainWork();
+                    for(const auto& binary:dexStaticRoots){
+                        auto it=peerByBinary.find(binary);
+                        if(it!=peerByBinary.end()){
+                            addPeerCandidate(it->second,
+                                             true);
+                        }
+                    }
+                    for(const auto& cf:
+                        conditionalFragments)
+                        addPeerCandidate(cf.peerIndex,true);
+                    // Class-of literals: lowering string
+                    // globals naming a .t class.
+                    for(const auto& g:result.globals){
+                        if(!g.isString||g.rawData.empty())
+                            continue;
+                        std::string text(
+                            reinterpret_cast<const char*>(
+                                g.rawData.data()),
+                            g.rawData.size()-1);
+                        auto it=degrade.tClassBinary
+                            .find(text);
+                        if(it==degrade.tClassBinary.end())
+                            continue;
+                        auto pit=peerByBinary.find(
+                            it->second);
+                        if(pit!=peerByBinary.end())
+                            addPeerCandidate(pit->second,
+                                             true);
+                    }
+                    // Reflection names (resource XML /
+                    // manifest fragments, e.g.
+                    // android:onClick): a peer method
+                    // named there keeps its glue.
+                    {
+                        std::unordered_set<std::string>
+                            tokens;
+                        auto scanTokens=
+                            [&](const std::string& text){
+                            std::string token;
+                            auto flush=[&]{
+                                if(token.size()>=2)
+                                    tokens.insert(token);
+                                token.clear();
+                            };
+                            for(unsigned char c:text){
+                                bool part=
+                                    (c>='a'&&c<='z')||
+                                    (c>='A'&&c<='Z')||
+                                    (c>='0'&&c<='9')||
+                                    c=='_'||c=='$'||
+                                    c>=0x80;
+                                if(part)
+                                    token.push_back(
+                                        char(c));
+                                else flush();
+                            }
+                            flush();
+                        };
+                        for(const auto& res:apkResources)
+                            scanTokens(std::string(
+                                res.bytes.begin(),
+                                res.bytes.end()));
+                        for(const auto& fragment:
+                            decl.fragments)
+                            scanTokens(fragment.content);
+                        if(!tokens.empty())
+                            for(size_t i=0;
+                                i<peers.size();i++)
+                                for(const auto& pm:
+                                    peers[i].methods)
+                                    if(tokens.count(
+                                           pm.dexName)){
+                                        addPeerCandidate(i,
+                                                         true);
+                                        rootName(pm.glueFn);
+                                    }
+                    }
+                    // DEX closure over dexClasses from the
+                    // static roots + runnable + candidate
+                    // peers, following every descriptor /
+                    // fixup / annotation mention. This is a
+                    // superset of the joint prune's kept
+                    // classes (which distinguishes strong
+                    // and weak mentions); only peer
+                    // candidates are read out of it.
+                    std::unordered_map<std::string_view,
+                                       size_t> dexByBinary;
+                    dexByBinary.reserve(
+                        dexClasses.size()*2);
+                    for(size_t i=0;i<dexClasses.size();i++)
+                        dexByBinary[
+                            dexClasses[i].binaryName]=i;
+                    std::vector<char> dexVisited(
+                        dexClasses.size(),0);
+                    std::vector<size_t> dexWork;
+                    auto dexVisit=[&](std::string_view
+                                          binary){
+                        auto it=dexByBinary.find(binary);
+                        if(it!=dexByBinary.end()&&
+                           !dexVisited[it->second]){
+                            dexVisited[it->second]=1;
+                            dexWork.push_back(it->second);
+                        }
+                    };
+                    auto dexVisitDesc=
+                        [&](const std::string& desc){
+                        size_t at=0;
+                        while(true){
+                            size_t l=desc.find('L',at);
+                            if(l==std::string::npos)
+                                break;
+                            size_t semi=
+                                desc.find(';',l+1);
+                            if(semi==std::string::npos)
+                                break;
+                            dexVisit(std::string_view(
+                                desc.data()+l+1,
+                                semi-l-1));
+                            at=semi+1;
+                        }
+                    };
+                    std::function<void(
+                        const aster::dex::DexValue&)>
+                        dexVisitValue=
+                        [&](const aster::dex::DexValue& v){
+                        dexVisitDesc(v.text);
+                        dexVisitDesc(v.owner);
+                        for(const auto& e:v.array)
+                            dexVisitValue(e);
+                        if(v.annotation){
+                            dexVisitDesc(
+                                v.annotation->type);
+                            for(const auto& el:
+                                v.annotation->elements)
+                                dexVisitValue(el.second);
+                        }
+                    };
+                    auto dexVisitAnnotations=
+                        [&](const std::vector<
+                                aster::dex::DexAnnotation>&
+                                anns){
+                        for(const auto& ann:anns){
+                            dexVisitDesc(ann.type);
+                            for(const auto& el:
+                                ann.elements)
+                                dexVisitValue(el.second);
+                        }
+                    };
+                    auto drainDex=[&](){
+                        while(!dexWork.empty()){
+                            size_t ci=dexWork.back();
+                            dexWork.pop_back();
+                            const auto& cls=
+                                dexClasses[ci];
+                            dexVisit(cls.superName);
+                            for(const auto& iface:
+                                cls.interfaces)
+                                dexVisit(iface);
+                            dexVisitAnnotations(
+                                cls.annotations);
+                            for(const auto& f:cls.fields){
+                                if(f.constantValue)
+                                    dexVisitValue(
+                                        *f.constantValue);
+                                dexVisitAnnotations(
+                                    f.annotations);
+                            }
+                            for(const auto& m:
+                                cls.methods){
+                                dexVisitAnnotations(
+                                    m.annotations);
+                                for(const auto& pa:
+                                    m.parameterAnnotations)
+                                    dexVisitAnnotations(pa);
+                                if(m.annotationDefault)
+                                    dexVisitValue(
+                                        *m.annotationDefault);
+                                for(const auto& fix:
+                                    m.fixups){
+                                    dexVisitDesc(
+                                        fix.owner);
+                                    dexVisit(fix.name);
+                                    // A kept class calling a
+                                    // peer method keeps its
+                                    // glue (member-gc).
+                                    if(fix.owner.size()>2&&
+                                       fix.owner.front()=='L'&&
+                                       fix.owner.back()==';'){
+                                        auto pit=
+                                            peerByBinary.find(
+                                                std::string_view(
+                                                    fix.owner)
+                                                    .substr(
+                                                        1,
+                                                        fix.owner
+                                                            .size()-
+                                                            2));
+                                        if(pit!=
+                                           peerByBinary
+                                               .end()){
+                                            addPeerCandidate(
+                                                pit->second);
+                                            for(const auto&
+                                                pm:peers[
+                                                    pit->second]
+                                                    .methods)
+                                                if(pm.dexName==
+                                                   fix.name)
+                                                    rootName(
+                                                        pm.glueFn);
+                                        }
+                                    }
+                                }
+                                for(const auto& t:m.tries)
+                                    for(const auto& h:
+                                        t.handlers)
+                                        dexVisit(h.first);
+                            }
+                            auto pit=peerByBinary.find(
+                                cls.binaryName);
+                            if(pit!=peerByBinary.end())
+                                addPeerCandidate(
+                                    pit->second);
+                        }
+                    };
+                    for(const auto& binary:dexStaticRoots)
+                        dexVisit(binary);
+                    if(needRunnable){
+                        std::string packageBinary=
+                            packageName;
+                        for(auto& c:packageBinary)
+                            if(c=='.')c='/';
+                        dexVisit(packageBinary+"/p/R");
+                    }
+                    auto nameLive=
+                        [&](std::string_view name){
+                        std::vector<uint32_t> ids;
+                        resolve(name,ids);
+                        for(uint32_t id:ids)
+                            if(nodeLive[id])return true;
+                        return false;
+                    };
+                    for(size_t iter=0;
+                        iter<=peers.size();iter++){
+                        for(size_t i:peerCandidates)
+                            dexVisit(
+                                peers[i].binaryName);
+                        drainDex();
+                        drainWork();
+                        bool grew=false;
+                        for(size_t i=0;i<peers.size();
+                            i++){
+                            if(peerNative.count(i))
+                                continue;
+                            const auto& peer=peers[i];
+                            // Register name counts only
+                            // before candidacy roots it.
+                            bool reached=
+                                (!peerCandidates.count(i)&&
+                                 nameLive("p7_register_"+
+                                     std::to_string(i)))||
+                                (!peer.newSymbol.empty()&&
+                                 nameLive(
+                                     peer.newSymbol));
+                            if(!reached)
+                                for(const auto& glue:
+                                    peer.leafGlues)
+                                    if(nameLive(
+                                           glue.glueFn)){
+                                        reached=true;
+                                        break;
+                                    }
+                            if(!reached)
+                                for(const auto& pm:
+                                    peer.methods)
+                                    if(nameLive(pm.glueFn)){
+                                        reached=true;
+                                        break;
+                                    }
+                            if(reached&&
+                               addPeerCandidate(i,true))
+                                grew=true;
+                        }
+                        drainWork();
+                        if(!grew)break;
+                    }
+                    // Override glue: a candidate peer
+                    // method overriding a visited ancestor
+                    // method can be dispatched virtually
+                    // from Java, so its glue is kept.
+                    for(size_t i:peerNative){
+                        std::unordered_set<std::string>
+                            ancestorMethods;
+                        std::vector<std::string> stack;
+                        auto cit=dexByBinary.find(
+                            peers[i].binaryName);
+                        if(cit!=dexByBinary.end()){
+                            stack.push_back(
+                                dexClasses[cit->second]
+                                    .superName);
+                            for(const auto& iface:
+                                dexClasses[cit->second]
+                                    .interfaces)
+                                stack.push_back(iface);
+                        }
+                        std::unordered_set<std::string>
+                            seen;
+                        while(!stack.empty()){
+                            std::string binary=
+                                stack.back();
+                            stack.pop_back();
+                            if(binary.empty()||
+                               !seen.insert(binary).second)
+                                continue;
+                            auto ait=
+                                dexByBinary.find(binary);
+                            if(ait==dexByBinary.end())
+                                continue;
+                            const auto& acls=
+                                dexClasses[ait->second];
+                            for(const auto& m:
+                                acls.methods)
+                                ancestorMethods.insert(
+                                    m.name+"\x1f"+
+                                    m.descriptor);
+                            stack.push_back(
+                                acls.superName);
+                            for(const auto& iface:
+                                acls.interfaces)
+                                stack.push_back(iface);
+                        }
+                        for(const auto& pm:
+                            peers[i].methods){
+                            // Peer method descriptor is
+                            // not carried here; match on
+                            // name against ancestors.
+                            bool overrides=false;
+                            for(const auto& key:
+                                ancestorMethods)
+                                if(key.rfind(
+                                       pm.dexName+"\x1f",
+                                       0)==0){
+                                    overrides=true;
+                                    break;
+                                }
+                            if(overrides)
+                                rootName(pm.glueFn);
+                        }
+                    }
+                    drainWork();
+                    // Leaf materialisation: defined but
+                    // edges not followed (weak symbols,
+                    // vtable thunks, candidate glue).
+                    for(const auto& name:gcWeak)
+                        leafNames.push_back(name);
+                    for(const auto& name:leafNames){
+                        auto it=snap->byName.find(name);
+                        if(it!=snap->byName.end())
+                            for(uint32_t id:it->second)
+                                live[id]=1;
+                    }
+                    {
+                        // Dispatched slot methods: union
+                        // from the snapshot plus live
+                        // lowering bodies.
+                        std::unordered_set<std::string>
+                            dispatched;
+                        for(auto v:snap->dispatchedSlots)
+                            dispatched.insert(
+                                std::string(v));
+                        for(size_t i=0;i<lowerFn;i++){
+                            if(!nodeLive[i])continue;
+                            std::vector<std::string>
+                                names;
+                            bootstrapCollectFnRefs(
+                                result.functions[i],
+                                names);
+                            for(const auto& name:names)
+                                if(name.rfind(
+                                       "__aster_cn_slot_",
+                                       0)==0)
+                                    dispatched.insert(
+                                        name.substr(16));
+                        }
+                        for(size_t i=0;
+                            i<snap->fnCount;i++){
+                            std::string_view name=
+                                snap->items[i].name;
+                            bool thunk=
+                                name.rfind(
+                                    "__aster_cn_class_"
+                                    "thunk_",0)==0||
+                                name.rfind(
+                                    "__aster_cn_iface_"
+                                    "thunk_",0)==0;
+                            if(!thunk||live[i])continue;
+                            size_t us=name.rfind('_');
+                            std::string method=
+                                us==std::string_view::npos
+                                    ?std::string()
+                                    :std::string(
+                                         name.substr(
+                                             us+1));
+                            live[i]=dispatched.count(
+                                        method)
+                                        ?1:2;
+                        }
+                    }
+                    // Functions referenced only from
+                    // leaf bodies become extern stubs so
+                    // those bodies compile (mode 2).
+                    for(size_t i=0;i<snap->fnCount;i++){
+                        if(live[i]!=1)continue;
+                        const auto& item=snap->items[i];
+                        for(uint32_t r=0;
+                            r<item.refCount;r++){
+                            uint32_t id=
+                                snap->refIds[item.refOff+r];
+                            if(id<snap->fnCount&&
+                               !live[id])
+                                live[id]=2;
+                        }
+                    }
+                    if(std::getenv(
+                           "ASTER_BOOTSTRAP_DEBUG")){
+                        size_t liveLowerFn=0,liveLowerGl=0,
+                               liveBootFn=0,liveBootGl=0;
+                        for(size_t i=0;i<lowerFn;i++)
+                            liveLowerFn+=nodeLive[i];
+                        for(size_t i=0;i<lowerGl;i++)
+                            liveLowerGl+=
+                                nodeLive[lowerFn+i];
+                        for(size_t i=0;
+                            i<snap->items.size();i++)
+                            if(nodeLive[bootBase+i])
+                                (snap->items[i].flags&512?
+                                     liveBootFn:
+                                     liveBootGl)++;
+                        std::cerr<<"bootstrap closure: "
+                            <<"lower "<<liveLowerFn<<"/"
+                            <<lowerFn<<" fn "<<liveLowerGl
+                            <<"/"<<lowerGl<<" gl; boot "
+                            <<liveBootFn<<" fn "
+                            <<liveBootGl<<" gl; peer "
+                            <<"candidates "
+                            <<peerCandidates.size()<<" native "<<peerNative.size()<<"/"
+                            <<peers.size()<<"\n";
+                    }
+                }
+                for(size_t i=0;i<snap->items.size();i++)
+                    if(nodeLive[bootBase+i])live[i]=1;
+            }
+            tapkTimer.mark("bootstrap-closure");
+            std::vector<Function> bootFns;
+            std::vector<Global> bootGls;
+            if(bootstrapSnapshotMaterialise(
+                   *snap,live,bootFns,bootGls)){
+                size_t matFn=bootFns.size();
+                size_t matGl=0;
+                for(size_t i=snap->fnCount;
+                    i<live.size();i++)
+                    if(live[i])matGl++;
+                result.functions.reserve(
+                    result.functions.size()+matFn);
+                result.globals.reserve(
+                    result.globals.size()+bootGls.size());
+                for(auto& fn:bootFns)
+                    result.functions.push_back(
+                        std::move(fn));
+                for(auto& g:bootGls)
                     result.globals.push_back(std::move(g));
                 if(fnHashes.size()==bootstrapFnBefore)
-                    for(size_t i=0;i<bootFnCount;i++)
+                    for(size_t i=0;i<matFn;i++)
                         fnHashes.push_back(std::string());
                 bootstrapLoaded=true;
-                std::cerr<<"aster build-t-apk: cache bootstrap hit\n";
+                std::cerr<<"aster build-t-apk: cache "
+                    "bootstrap hit (segmented "<<matFn<<"/"
+                    <<snap->fnCount<<" functions, "<<matGl
+                    <<"/"<<snap->glCount
+                    <<" globals materialised)\n";
             }
         }
     }
@@ -27427,22 +28828,25 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     if(!bootstrapKey.empty()){
         size_t fnCount=result.functions.size()-bootstrapFnBefore;
         size_t glCount=result.globals.size()-bootstrapGlBefore;
-        std::string payload=cacheSerChunkedItems(
-            fnCount?&result.functions[bootstrapFnBefore]:nullptr,
-            fnCount,true,
-            [](CacheWriter& w,const Function& fn){
-                cacheSer(w,fn);
-            });
-        payload+=cacheSerChunkedItems(
-            glCount?&result.globals[bootstrapGlBefore]:nullptr,
-            glCount,true,
-            [](CacheWriter& w,const Global& g){
-                cacheSer(w,g);
-            });
+        std::string payload=bootstrapSnapshotPayload(
+            fnCount?&result.functions[bootstrapFnBefore]
+                   :nullptr,
+            fnCount,
+            glCount?&result.globals[bootstrapGlBefore]
+                   :nullptr,
+            glCount);
         tapkCache.store("bootstrap",bootstrapKey,payload);
     }
     }
     bootstrapFnEnd=result.functions.size();
+    bootstrapGlEnd=result.globals.size();
+    if(bootstrapFnNames.empty()){
+        bootstrapFnNames.reserve(
+            (bootstrapFnEnd-bootstrapFnBefore)*2+1);
+        for(size_t i=bootstrapFnBefore;i<bootstrapFnEnd;i++)
+            bootstrapFnNames.insert(
+                result.functions[i].name);
+    }
     if(fnHashes.size()>bootstrapFnBefore&&
        fnHashes.size()<bootstrapFnEnd)
         fnHashes.clear();
@@ -27569,10 +28973,9 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         size_t stripped;
         if(lowerSegReplayed){
             // Replayed segments arrived pre-stripped; only
-            // re-lowered steps, derive deltas/appends, a
-            // non-resident bootstrap and static-init inits
-            // still need the walk. Count is exactly the full
-            // walk's.
+            // re-lowered steps, derive deltas/appends, the
+            // materialised bootstrap closure and static-init
+            // inits still need the walk.
             stripped=lowerStrippedPre;
             for(const auto& range:lowerStripRanges)
                 stripped+=p7StripLogRange(
@@ -27588,27 +28991,14 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     bootstrapFnBefore-
                         deriveAppendedNames.size(),
                     bootstrapFnBefore);
-            if(residentBootstrapPreStripped)
-                stripped+=residentBootstrapStripped;
-            else
-                stripped+=p7StripLogRange(
-                    result.functions,bootstrapFnBefore,
-                    bootstrapFnEnd);
+            stripped+=p7StripLogRange(
+                result.functions,bootstrapFnBefore,
+                bootstrapFnEnd);
             stripped+=p7StripLogRange(
                 result.functions,bootstrapFnEnd,
                 result.functions.size());
         }else if(lowerSegActive&&!lowerSegReplayed){
-            if(residentBootstrapPreStripped)
-                stripped=residentBootstrapStripped+
-                    p7StripLogRange(result.functions,0,
-                                    bootstrapFnBefore)+
-                    p7StripLogRange(
-                        result.functions,
-                        bootstrapFnBefore+
-                            residentBootstrapFnCount,
-                        result.functions.size());
-            else
-                stripped=p7StripLogFunctions(result.functions);
+            stripped=p7StripLogFunctions(result.functions);
             // Recording build: hash every stripped body in
             // parallel so codegen stores content-hash keys and
             // the first replay build hits instead of missing
@@ -27635,22 +29025,6 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     fnHashes[i]=
                         fnContentHash(result.functions[i]);
                 });
-        }else if(residentBootstrapPreStripped){
-            size_t bootCount=0;
-            // Bootstrap segment is [bootstrapFnBefore,
-            // bootstrapFnBefore+bootCount); static-init-group
-            // appended its init functions after it. The count
-            // is recovered from the globals delta is not
-            // reliable, so the segment end was recorded when
-            // the resident entry was taken.
-            bootCount=residentBootstrapFnCount;
-            stripped=residentBootstrapStripped+
-                p7StripLogRange(result.functions,0,
-                                bootstrapFnBefore)+
-                p7StripLogRange(
-                    result.functions,
-                    bootstrapFnBefore+bootCount,
-                    result.functions.size());
         }else{
             stripped=p7StripLogFunctions(result.functions);
         }
@@ -27686,6 +29060,8 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         fnCodegenCache.entries=&fnCodegenEntries;
         if(fnHashes.size()==result.functions.size())
             fnCodegenCache.contentHashes=&fnHashes;
+        fnCodegenCache.segmentFnNames=&bootstrapFnNames;
+        fnCodegenCache.segmentKey=bootstrapKey;
     }
     tapkTimer.mark("codegen-entries-load");
     auto funcs=compileProgram(result.functions,result.globals,true,false,false,false,false,
@@ -27784,14 +29160,48 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
            !fnCodegenCache.orderedKeys.empty()){
             CacheWriter kw;
             kw.startHash();
-            kw.str("v1|pic");
+            kw.str("v2|pic");
             kw.str(fnCodegenCache.tablesFingerprint);
-            kw.u32(static_cast<uint32_t>(
-                fnCodegenCache.orderedKeys.size()));
-            for(const auto& k:fnCodegenCache.orderedKeys)
-                kw.str(k);
-            kw.u32(static_cast<uint32_t>(result.globals.size()));
-            for(const auto& g:result.globals)cacheSer(kw,g);
+            // Bootstrap segment contribution is its key:
+            // cold (whole segment) and hot (closure subset
+            // + placeholder globals) keys then agree.
+            kw.str(bootstrapKey);
+            size_t keyCount=0;
+            for(size_t i=0;
+                i<fnCodegenCache.orderedKeys.size()&&
+                i<funcs.size();i++)
+                if(!bootstrapFnNames.count(funcs[i].name))
+                    keyCount++;
+            kw.u32(static_cast<uint32_t>(keyCount));
+            for(size_t i=0;
+                i<fnCodegenCache.orderedKeys.size()&&
+                i<funcs.size();i++)
+                if(!bootstrapFnNames.count(funcs[i].name))
+                    kw.str(fnCodegenCache.orderedKeys[i]);
+            // Bootstrap string globals appended after the
+            // segment (__aster_p4_string_*) are covered by
+            // bootstrapKey too; their contents are zero in
+            // placeholder form.
+            size_t globalCount=0;
+            for(size_t i=0;i<result.globals.size();i++){
+                if(i>=bootstrapGlBefore&&
+                   i<bootstrapGlEnd)
+                    continue;
+                if(result.globals[i].name.rfind(
+                       "__aster_p4_string_",0)==0)
+                    continue;
+                globalCount++;
+            }
+            kw.u32(static_cast<uint32_t>(globalCount));
+            for(size_t i=0;i<result.globals.size();i++){
+                if(i>=bootstrapGlBefore&&
+                   i<bootstrapGlEnd)
+                    continue;
+                if(result.globals[i].name.rfind(
+                       "__aster_p4_string_",0)==0)
+                    continue;
+                cacheSer(kw,result.globals[i]);
+            }
             programObjKey=tapkCache.keyFor("program-object",
                                            kw.finishHash());
         }
@@ -28464,7 +29874,8 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
            !dexClassesFingerprint.empty()){
             CacheWriter kw;
             kw.startHash();
-            kw.str("joint-seed-v2");
+            kw.str("joint-seed-v3");
+            kw.str(bootstrapKey);
             kw.str(carrier);kw.str(packageName);kw.str(soName);
             kw.boolean(useRuntime);kw.boolean(exportAll);
             kw.boolean(noStrip);kw.boolean(debugLog);
@@ -28625,8 +30036,14 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             // nothing new keeps the fingerprint while an
             // immediate forming a member name cannot slip
             // past it.
-            kw.u32(static_cast<uint32_t>(funcs.size()));
+            size_t jointFnCount=0;
+            for(const auto& fn:funcs)
+                if(!bootstrapFnNames.count(fn.name))
+                    jointFnCount++;
+            kw.u32(static_cast<uint32_t>(jointFnCount));
             for(const auto& fn:funcs){
+                if(bootstrapFnNames.count(fn.name))
+                    continue;
                 kw.str(fn.name);
                 kw.u64(fn.code.size());
                 kw.u32(fn.frameBytes);
@@ -28646,10 +30063,15 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 writeMatched(matched);
                 writeBoundary(codeBytes,codeLen);
             }
-            for(const auto& fn:result.functions)
+            for(size_t i=0;i<result.functions.size();i++){
+                if(i>=bootstrapFnBefore&&
+                   i<bootstrapFnEnd)
+                    continue;
+                const auto& fn=result.functions[i];
                 if(fn.external||
                    fn.name.rfind("__aster_cn_class_thunk_",0)==0)
                     kw.str(fn.name);
+            }
             tapkTimer.mark("joint-seed-fp-funcs");
             // Globals: shape + data edges; contents (string or
             // not) and init values only through the
@@ -28660,8 +30082,14 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             // fingerprint. Init values reach the loop only as
             // .data bytes and init-function code, both
             // projected.
-            kw.u32(static_cast<uint32_t>(result.globals.size()));
-            for(const auto& g:result.globals){
+            kw.u32(static_cast<uint32_t>(
+                result.globals.size()-
+                (bootstrapGlEnd-bootstrapGlBefore)));
+            for(size_t gi=0;gi<result.globals.size();gi++){
+                if(gi>=bootstrapGlBefore&&
+                   gi<bootstrapGlEnd)
+                    continue;
+                const auto& g=result.globals[gi];
                 kw.str(g.name);
                 kw.boolean(g.external);
                 kw.boolean(g.isString);
@@ -30412,7 +31840,6 @@ static void residentRefreshStore(
             hashUpdates,
         const std::vector<std::string>& inputFiles,
         const std::string& cacheDir,
-        bool debugLog = false,
         const std::string& peerDexKey = "",
         const std::string& peerDexSoName = "") {
     for (const auto& update : hashUpdates)
@@ -30467,26 +31894,6 @@ static void residentRefreshStore(
         entry.stat = toParseStat[i];
         entry.program = std::move(programs[i]);
         store.parsed[toParse[i]] = std::move(entry);
-    }
-    // Pre-strip bootstrap entries for release builds: the
-    // strip walk over the bootstrap segment was the largest
-    // remaining hot segment. A later --debug-log build falls
-    // back to the raw disk payload for a stripped entry.
-    if (!debugLog) {
-        for (auto& entry : store.bootstrap) {
-            if (store.bootstrapStripped.count(entry.first))
-                continue;
-            store.bootstrapStripped[entry.first] =
-                p7StripLogFunctions(entry.second.first);
-            // Content hashes for the codegen key, computed once
-            // here on the stripped bodies the child will compile.
-            std::vector<std::string> hashes;
-            hashes.reserve(entry.second.first.size());
-            for (const auto& fn : entry.second.first)
-                hashes.push_back(fnContentHash(fn));
-            store.bootstrapFnHashes[entry.first] =
-                std::move(hashes);
-        }
     }
     // Build peer DEX classes once in the parent.
     if (!peerDexKey.empty() && !peerDexSoName.empty()) {
@@ -31040,7 +32447,7 @@ static int runServeTApk(int argc, char** argv) {
                 std::chrono::steady_clock::now();
             residentRefreshStore(store, recordedStores,
                                  hashUpdates, inputFiles,
-                                 buildCacheDir, buildDebugLog,
+                                 buildCacheDir,
                                  peerDexKey, peerDexSoName);
             double refreshMs =
                 std::chrono::duration<double, std::milli>(
