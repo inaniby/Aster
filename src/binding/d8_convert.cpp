@@ -21,14 +21,26 @@
 #include <cstring>
 #include <functional>
 #include <map>
-#include <set>
+#include <string_view>
 
 #include "binding/binding_internal.h"
 
 namespace aster::binding {
 namespace {
 
-using detail::descriptorOf;
+// Cold d8-convert CPU round (2026-12-16): the converter ran
+// ~1.9k classes / ~17k methods with a heap allocation per
+// instruction several times over (stack-vector copies in the
+// simulator, constant-pool string copies on every field/invoke
+// in simulation + layout + emission, fixup strings rebuilt on
+// every fixpoint iteration, a red-black map/set scan over all
+// input classes). Now: constant-pool references are string
+// views into the class file, parameter kinds sit in a small
+// inline buffer, stack-before states live in one flat arena,
+// the first fixpoint iteration only counts code units (fixup
+// strings materialise on the confirming iteration), and the
+// input scan is hash-based. No semantic change: emitted code,
+// fixups, tries, debug positions and diagnostics are identical.
 
 std::vector<std::string> defaultExclusions() {
     return {
@@ -53,7 +65,7 @@ enum class Kind { Int, Float, Long, Double, Ref, Top };
 
 int kindWidth(Kind k) { return (k == Kind::Long || k == Kind::Double) ? 2 : 1; }
 
-Kind kindOfDescriptor(const std::string& descriptor) {
+Kind kindOfDescriptor(std::string_view descriptor) {
     if (descriptor.empty()) fail("empty descriptor");
     switch (descriptor[0]) {
         case 'J': return Kind::Long;
@@ -65,25 +77,21 @@ Kind kindOfDescriptor(const std::string& descriptor) {
     }
 }
 
-// Parameter kinds of a method descriptor, in order.
-std::vector<Kind> paramKinds(const std::string& descriptor,
-                             const std::string& context) {
-    std::vector<Kind> kinds;
-    size_t pos = 1;
-    if (descriptor.empty() || descriptor[0] != '(')
-        fail("malformed method descriptor '" + descriptor + "' (" + context + ")");
-    while (pos < descriptor.size() && descriptor[pos] != ')') {
-        char head = descriptor[pos];
-        detail::descriptorWidth(descriptor, pos, context);
-        // Kind from the head char only; the old substr allocated
-        // a string per parameter on every invoke simulation.
-        kinds.push_back(head == 'J' ? Kind::Long
-                        : head == 'D' ? Kind::Double
-                        : head == 'F' ? Kind::Float
-                        : head == 'L' || head == '[' ? Kind::Ref
-                                                     : Kind::Int);
-    }
-    return kinds;
+// Descriptor of a binary name (detail::descriptorOf shape, on a
+// view so callers need not copy the name first).
+std::string descriptorOf(std::string_view binaryName) {
+    if (binaryName.empty() || binaryName[0] == '[')
+        return std::string(binaryName);
+    if (binaryName.size() == 1 &&
+        std::string_view("ZBCSIFJD").find(binaryName[0]) !=
+            std::string_view::npos)
+        return std::string(binaryName);
+    std::string out;
+    out.reserve(binaryName.size() + 2);
+    out.push_back('L');
+    out.append(binaryName);
+    out.push_back(';');
+    return out;
 }
 
 // --- access flags ------------------------------------------------------------
@@ -122,6 +130,7 @@ dex::DexAnnotation systemAnnotation(
 dex::DexValue stringArray(const std::vector<std::string>& values) {
     dex::DexValue v;
     v.kind = dex::DexValue::Kind::Array;
+    v.array.reserve(values.size());
     for (const std::string& s : values) v.array.push_back(dex::DexValue::string(s));
     return v;
 }
@@ -153,10 +162,19 @@ struct Instr {
 struct MethodCtx {
     const ClassFile& cls;
     const ClassMethod& method;
-    std::string where;  // class.method descriptor, for diagnostics
+    // class.method descriptor, for diagnostics; built lazily --
+    // most methods never fail, and the string heap-allocated
+    // once per method on the cold path.
+    mutable std::string whereCache{};
+    const std::string& where() const {
+        if (whereCache.empty())
+            whereCache = cls.binaryName + "." + method.name +
+                         method.descriptor;
+        return whereCache;
+    }
 
     [[noreturn]] void failAt(uint32_t pc, const std::string& msg) const {
-        fail(where + " pc " + std::to_string(pc) + ": " + msg);
+        fail(where() + " pc " + std::to_string(pc) + ": " + msg);
     }
     const Constant& constant(uint16_t index, uint32_t pc) const {
         if (index == 0 || index >= cls.constants.size() ||
@@ -164,18 +182,23 @@ struct MethodCtx {
             failAt(pc, "bad constant pool index " + std::to_string(index));
         return cls.constants[index];
     }
-    std::string utf8(uint16_t index, uint32_t pc) const {
+    std::string_view utf8(uint16_t index, uint32_t pc) const {
         const Constant& c = constant(index, pc);
         if (c.tag != 1) failAt(pc, "expected Utf8 constant");
         return c.utf8;
     }
-    std::string className(uint16_t index, uint32_t pc) const {
+    std::string_view className(uint16_t index, uint32_t pc) const {
         const Constant& c = constant(index, pc);
         if (c.tag != 7) failAt(pc, "expected Class constant");
         return utf8(c.a, pc);
     }
-    // Field/method reference: owner binary name, name, descriptor, tag.
-    struct Ref { std::string owner, name, descriptor; uint8_t tag; };
+    // Field/method reference: owner binary name, name, descriptor,
+    // tag -- views into the constant pool (stable for the whole
+    // conversion; the class file outlives it).
+    struct Ref {
+        std::string_view owner, name, descriptor;
+        uint8_t tag;
+    };
     Ref ref(uint16_t index, uint32_t pc) const {
         const Constant& c = constant(index, pc);
         if (c.tag != 9 && c.tag != 10 && c.tag != 11)
@@ -183,7 +206,7 @@ struct MethodCtx {
                            std::to_string(c.tag));
         const Constant& nat = constant(c.b, pc);
         if (nat.tag != 12) failAt(pc, "expected NameAndType constant");
-        std::string owner = className(c.a, pc);
+        std::string_view owner = className(c.a, pc);
         // Array-class members (clone) are referenced through
         // java/lang/Object in DEX; an array descriptor is not a
         // valid field/method reference owner.
@@ -192,9 +215,108 @@ struct MethodCtx {
     }
 };
 
-std::vector<Instr> decode(const MethodCtx& ctx,
-                          const std::vector<uint8_t>& code) {
-    std::vector<Instr> out;
+// Walk the parameter kinds of a method descriptor in order.
+// Validation and diagnostics match the old descriptorWidth walk.
+template <typename Fn>
+void parseParams(std::string_view descriptor, const MethodCtx& ctx,
+                 Fn&& fn) {
+    if (descriptor.empty() || descriptor[0] != '(')
+        fail("malformed method descriptor '" + std::string(descriptor) +
+             "' (" + ctx.where() + ")");
+    auto malformed = [&]() -> void {
+        throw Error("binding: malformed descriptor '" +
+                    std::string(descriptor) + "' (" + ctx.where() + ")");
+    };
+    size_t pos = 1;
+    while (pos < descriptor.size() && descriptor[pos] != ')') {
+        char head = descriptor[pos];
+        Kind kind;
+        switch (head) {
+            case 'J': kind = Kind::Long; pos++; break;
+            case 'D': kind = Kind::Double; pos++; break;
+            case 'F': kind = Kind::Float; pos++; break;
+            case 'Z': case 'B': case 'C': case 'S': case 'I':
+                kind = Kind::Int; pos++; break;
+            case 'L': {
+                size_t semi = descriptor.find(';', pos + 1);
+                if (semi == std::string_view::npos) malformed();
+                pos = semi + 1;
+                kind = Kind::Ref;
+                break;
+            }
+            case '[': {
+                size_t p = pos;
+                while (p < descriptor.size() && descriptor[p] == '[') p++;
+                if (p >= descriptor.size()) malformed();
+                if (descriptor[p] == 'L') {
+                    size_t semi = descriptor.find(';', p + 1);
+                    if (semi == std::string_view::npos) malformed();
+                    pos = semi + 1;
+                } else if (std::string_view("ZBCSIFJD")
+                               .find(descriptor[p]) !=
+                           std::string_view::npos) {
+                    pos = p + 1;
+                } else {
+                    malformed();
+                }
+                kind = Kind::Ref;
+                break;
+            }
+            default: malformed(); kind = Kind::Int; break;
+        }
+        fn(kind);
+    }
+}
+
+// Parameter kinds in a small inline buffer (the vector version
+// heap-allocated on every invoke in simulation and emission).
+struct ParamKinds {
+    Kind small[16];
+    std::vector<Kind> big;
+    size_t count = 0;
+    void push(Kind k) {
+        if (count < 16) {
+            small[count] = k;
+        } else {
+            if (big.empty()) big.assign(small, small + 16);
+            big.push_back(k);
+        }
+        count++;
+    }
+    Kind operator[](size_t i) const {
+        return big.empty() ? small[i] : big[i];
+    }
+    size_t size() const { return count; }
+};
+
+ParamKinds paramKinds(std::string_view descriptor, const MethodCtx& ctx) {
+    ParamKinds kinds;
+    parseParams(descriptor, ctx, [&](Kind k) { kinds.push(k); });
+    return kinds;
+}
+
+int paramWords(std::string_view descriptor, const MethodCtx& ctx) {
+    int words = 0;
+    parseParams(descriptor, ctx,
+                [&](Kind k) { words += kindWidth(k); });
+    return words;
+}
+
+// Return kind of a method descriptor; nullopt for void.
+std::optional<Kind> returnKind(std::string_view descriptor,
+                               const MethodCtx& ctx) {
+    size_t close = descriptor.rfind(')');
+    if (close == std::string_view::npos || close + 1 >= descriptor.size())
+        throw Error("binding: malformed method descriptor '" +
+                    std::string(descriptor) + "' (" + ctx.where() + ")");
+    std::string_view tail = descriptor.substr(close + 1);
+    if (tail == "V") return std::nullopt;
+    return kindOfDescriptor(tail);
+}
+
+void decode(const MethodCtx& ctx, const std::vector<uint8_t>& code,
+            std::vector<Instr>& out) {
+    out.clear();
     out.reserve(code.size() / 2 + 1);
     uint32_t pc = 0;
     auto need = [&](uint32_t n) {
@@ -318,7 +440,6 @@ std::vector<Instr> decode(const MethodCtx& ctx,
         out.push_back(std::move(in));
         pc += out.back().length;
     }
-    return out;
 }
 
 // Subset violations are errors wherever they appear, even in dead code.
@@ -366,15 +487,31 @@ void checkSubset(const MethodCtx& ctx, const Instr& in) {
 
 struct StackSim {
     const MethodCtx& ctx;
-    // Stack-before per pc (reachable only), normal/handler entry
-    // flags, max depth. Indexed by pc (sized to the code array):
-    // the map/set version allocated a red-black node per
-    // instruction per method, twice over with the emitter maps.
-    std::vector<std::vector<Kind>> before{};
-    std::vector<char> reachable{};
-    std::vector<char> normalEntry{};
-    std::vector<char> handlerEntry{};
+    // Stack-before per pc (reachable only) in one flat arena:
+    // pc[i].beforeOffset < 0 = unreachable, else the stack is
+    // arena[offset .. offset+beforeSize). The vector-per-pc
+    // shape heap-allocated once per reachable instruction.
+    // flags: bit0 normal entry, bit1 handler entry. One PcInfo
+    // table replaces the four per-pc vectors.
+    struct PcInfo {
+        int32_t beforeOffset = -1;
+        int32_t instrIndex = -1;
+        uint16_t beforeSize = 0;
+        uint8_t flags = 0;
+        uint8_t pad = 0;
+    };
+    std::vector<Kind> arena{};
+    std::vector<PcInfo> pc{};
     int maxDepth = 0;
+    bool reachable(uint32_t i) const {
+        return i < pc.size() && pc[i].beforeOffset >= 0;
+    }
+    bool isHandler(uint32_t i) const {
+        return i < pc.size() && (pc[i].flags & 2);
+    }
+    bool alsoNormal(uint32_t i) const {
+        return i < pc.size() && (pc[i].flags & 1);
+    }
 };
 
 Kind popKind(const MethodCtx& ctx, const Instr& in,
@@ -427,16 +564,17 @@ Kind storeKind(uint8_t op) {
     }
 }
 
-// Compute stack-after and successor pcs for one instruction.
-struct Effect {
-    std::vector<Kind> after;
+// Compute stack-after and successor pcs for one instruction
+// into caller-owned scratch (reused across the simulation; the
+// by-value version copied the stack vector and allocated a
+// targets vector per instruction). Returns fallsThrough.
+bool stackEffect(const MethodCtx& ctx, const Instr& in,
+                 const Kind* before, size_t beforeSize,
+                 std::vector<Kind>& stack,
+                 std::vector<uint32_t>& targets) {
     bool fallsThrough = true;
-    std::vector<uint32_t> targets;
-};
-
-Effect stackEffect(const MethodCtx& ctx, const Instr& in,
-                   std::vector<Kind> stack) {
-    Effect eff;
+    targets.clear();
+    stack.assign(before, before + beforeSize);
     uint8_t op = in.op;
     auto pop = [&](Kind k) { return popKind(ctx, in, stack, k); };
     auto push = [&](Kind k) { pushKind(stack, k); };
@@ -518,12 +656,20 @@ Effect stackEffect(const MethodCtx& ctx, const Instr& in,
             // under it (x1: 1 word, x2: 2 words), or on top (dup/dup2).
             int belowWords = (op == 0x5a || op == 0x5d) ? 1
                              : (op == 0x5b || op == 0x5e) ? 2 : 0;
-            std::vector<Kind> topUnit(stack.end() - topWords, stack.end());
             size_t insertAt = stack.size() - size_t(topWords + belowWords);
             if (int(stack.size()) < topWords + belowWords)
                 ctx.failAt(in.pc, "operand stack underflow");
-            stack.insert(stack.begin() + insertAt, topUnit.begin(),
-                         topUnit.end());
+            // Insert a copy of the top unit at insertAt in place:
+            // grow, shift [insertAt, oldSize) right, copy the top
+            // unit (now at the end) down. No allocation.
+            size_t oldSize = stack.size();
+            stack.resize(oldSize + size_t(topWords));
+            std::copy_backward(stack.begin() + insertAt,
+                               stack.begin() + oldSize,
+                               stack.begin() + oldSize + topWords);
+            std::copy(stack.begin() + oldSize,
+                      stack.begin() + oldSize + topWords,
+                      stack.begin() + insertAt);
         }
     } else if (op >= 0x60 && op <= 0x83) {  // arithmetic / shifts / logic
         // Groups of 4 (i,l,f,d) for 0x60-0x73; shifts/logic 0x78-0x83.
@@ -568,27 +714,27 @@ Effect stackEffect(const MethodCtx& ctx, const Instr& in,
         pop(k); pop(k); push(Kind::Int);
     } else if (op >= 0x99 && op <= 0x9e) {  // if<cond>
         pop(Kind::Int);
-        eff.targets.push_back(in.branchTarget);
+        targets.push_back(in.branchTarget);
     } else if (op >= 0x9f && op <= 0xa4) {  // if_icmp
         pop(Kind::Int); pop(Kind::Int);
-        eff.targets.push_back(in.branchTarget);
+        targets.push_back(in.branchTarget);
     } else if (op == 0xa5 || op == 0xa6) {  // if_acmp
         pop(Kind::Ref); pop(Kind::Ref);
-        eff.targets.push_back(in.branchTarget);
+        targets.push_back(in.branchTarget);
     } else if (op == 0xa7 || op == 0xc8) {  // goto
-        eff.fallsThrough = false;
-        eff.targets.push_back(in.branchTarget);
+        fallsThrough = false;
+        targets.push_back(in.branchTarget);
     } else if (op == 0xaa || op == 0xab) {  // switch
         pop(Kind::Int);
-        eff.fallsThrough = false;
-        eff.targets.push_back(uint32_t(in.switchDefault));
-        for (auto& c : in.switchCases) eff.targets.push_back(c.second);
+        fallsThrough = false;
+        targets.push_back(uint32_t(in.switchDefault));
+        for (auto& c : in.switchCases) targets.push_back(c.second);
     } else if (op >= 0xac && op <= 0xb1) {  // return
         if (op == 0xac || op == 0xae) pop(Kind::Int);
         else if (op == 0xad) pop(Kind::Long);
         else if (op == 0xaf) pop(Kind::Double);
         else if (op == 0xb0) pop(Kind::Ref);
-        eff.fallsThrough = false;
+        fallsThrough = false;
     } else if (op == 0xb2) {  // getstatic
         push(kindOfDescriptor(ctx.ref(uint16_t(in.operand), in.pc).descriptor));
     } else if (op == 0xb3) {  // putstatic
@@ -601,11 +747,10 @@ Effect stackEffect(const MethodCtx& ctx, const Instr& in,
         pop(Kind::Ref);
     } else if (op >= 0xb6 && op <= 0xb9) {  // invoke*
         auto ref = ctx.ref(uint16_t(in.operand), in.pc);
-        auto kinds = paramKinds(ref.descriptor, ctx.where);
-        for (auto it = kinds.rbegin(); it != kinds.rend(); ++it) pop(*it);
+        ParamKinds kinds = paramKinds(ref.descriptor, ctx);
+        for (size_t i = kinds.size(); i-- > 0;) pop(kinds[i]);
         if (op != 0xb8) pop(Kind::Ref);  // receiver
-        std::string ret = detail::methodReturnType(ref.descriptor, ctx.where);
-        if (ret != "V") push(kindOfDescriptor(ret));
+        if (auto ret = returnKind(ref.descriptor, ctx)) push(*ret);
     } else if (op == 0xbb) {  // new
         push(Kind::Ref);
     } else if (op == 0xbc || op == 0xbd) {  // newarray/anewarray
@@ -616,7 +761,7 @@ Effect stackEffect(const MethodCtx& ctx, const Instr& in,
         push(Kind::Int);
     } else if (op == 0xbf) {  // athrow
         pop(Kind::Ref);
-        eff.fallsThrough = false;
+        fallsThrough = false;
     } else if (op == 0xc0) {  // checkcast
         pop(Kind::Ref);
         push(Kind::Ref);
@@ -630,30 +775,26 @@ Effect stackEffect(const MethodCtx& ctx, const Instr& in,
         push(Kind::Ref);
     } else if (op == 0xc6 || op == 0xc7) {  // ifnull/ifnonnull
         pop(Kind::Ref);
-        eff.targets.push_back(in.branchTarget);
+        targets.push_back(in.branchTarget);
     } else {
         ctx.failAt(in.pc, "opcode 0x" + std::to_string(op) +
                               " is outside the D8 subset");
     }
-    eff.after = std::move(stack);
-    return eff;
+    return fallsThrough;
 }
 
 StackSim simulate(const MethodCtx& ctx, const std::vector<Instr>& instrs,
                   const MethodCode& code) {
     StackSim sim{ctx};
     const size_t codeSize = code.bytes.size();
-    sim.before.assign(codeSize, {});
-    sim.reachable.assign(codeSize, 0);
-    sim.normalEntry.assign(codeSize, 0);
-    sim.handlerEntry.assign(codeSize, 0);
-    std::vector<int> byPc(codeSize, -1);
+    sim.pc.assign(codeSize, {});
+    sim.arena.reserve(instrs.size() * 2);
     for (size_t i = 0; i < instrs.size(); ++i) {
-        byPc[instrs[i].pc] = int(i);
+        sim.pc[instrs[i].pc].instrIndex = int32_t(i);
         checkSubset(ctx, instrs[i]);
     }
     auto isBoundary = [&](uint32_t pc) {
-        return pc < codeSize && byPc[pc] >= 0;
+        return pc < codeSize && sim.pc[pc].instrIndex >= 0;
     };
     auto requireBoundary = [&](uint32_t pc, const char* what) {
         if (!isBoundary(pc))
@@ -668,26 +809,31 @@ StackSim simulate(const MethodCtx& ctx, const std::vector<Instr>& instrs,
             ctx.failAt(ex.startPc, "exception range start is not a boundary");
         if (ex.endPc != code.bytes.size() && !isBoundary(ex.endPc))
             ctx.failAt(ex.endPc, "exception range end is not a boundary");
-        sim.handlerEntry[ex.handlerPc] = 1;
+        sim.pc[ex.handlerPc].flags |= 2;
     }
     if (instrs.empty()) return sim;
 
-    std::vector<uint32_t> worklist;
-    auto seed = [&](uint32_t pc, std::vector<Kind> stack, bool normal) {
-        if (normal) sim.normalEntry[pc] = 1;
-        if (!sim.reachable[pc]) {
-            sim.reachable[pc] = 1;
-            sim.maxDepth = std::max(sim.maxDepth, int(stack.size()));
-            sim.before[pc] = std::move(stack);
+    static thread_local std::vector<uint32_t> worklist;
+    worklist.clear();
+    worklist.reserve(instrs.size());
+    auto seed = [&](uint32_t pc, const Kind* stack, size_t stackSize,
+                    bool normal) {
+        if (normal) sim.pc[pc].flags |= 1;
+        if (sim.pc[pc].beforeOffset < 0) {
+            sim.maxDepth = std::max(sim.maxDepth, int(stackSize));
+            sim.pc[pc].beforeOffset = int32_t(sim.arena.size());
+            sim.pc[pc].beforeSize = uint16_t(stackSize);
+            sim.arena.insert(sim.arena.end(), stack, stack + stackSize);
             worklist.push_back(pc);
             return;
         }
-        std::vector<Kind>& recorded = sim.before[pc];
-        if (recorded.size() != stack.size())
+        size_t recordedSize = sim.pc[pc].beforeSize;
+        if (recordedSize != stackSize)
             ctx.failAt(pc, "inconsistent operand stack height at merge (" +
-                               std::to_string(recorded.size()) + " vs " +
-                               std::to_string(stack.size()) + ")");
-        for (size_t i = 0; i < stack.size(); ++i) {
+                               std::to_string(recordedSize) + " vs " +
+                               std::to_string(stackSize) + ")");
+        Kind* recorded = sim.arena.data() + sim.pc[pc].beforeOffset;
+        for (size_t i = 0; i < stackSize; ++i) {
             Kind a = recorded[i], b = stack[i];
             if (a == b) continue;
             bool aWide = a == Kind::Long || a == Kind::Double || a == Kind::Top;
@@ -702,26 +848,33 @@ StackSim simulate(const MethodCtx& ctx, const std::vector<Instr>& instrs,
             if (b == Kind::Ref) recorded[i] = Kind::Ref;
         }
     };
-    seed(0, {}, true);
+    seed(0, nullptr, 0, true);
     // Handler seeds in ascending pc order (the old std::set
     // iteration order), so merge/error behaviour is unchanged.
+    const Kind handlerStack[] = {Kind::Ref};
     for (uint32_t pc = 0; pc < codeSize; ++pc)
-        if (sim.handlerEntry[pc]) seed(pc, {Kind::Ref}, false);
+        if (sim.pc[pc].flags & 2) seed(pc, handlerStack, 1, false);
+    static thread_local std::vector<Kind> after;
+    static thread_local std::vector<uint32_t> targets;
+    after.clear();
+    targets.clear();
     while (!worklist.empty()) {
         uint32_t pc = worklist.back();
         worklist.pop_back();
-        const Instr& in = instrs[size_t(byPc[pc])];
-        Effect eff = stackEffect(ctx, in, sim.before[pc]);
-        sim.maxDepth = std::max(sim.maxDepth, int(eff.after.size()));
-        if (eff.fallsThrough) {
+        const Instr& in = instrs[size_t(sim.pc[pc].instrIndex)];
+        bool fallsThrough = stackEffect(
+            ctx, in, sim.arena.data() + sim.pc[pc].beforeOffset,
+            sim.pc[pc].beforeSize, after, targets);
+        sim.maxDepth = std::max(sim.maxDepth, int(after.size()));
+        if (fallsThrough) {
             uint32_t next = pc + in.length;
             if (next >= code.bytes.size())
                 ctx.failAt(pc, "control falls off the end of the code");
-            seed(next, eff.after, true);
+            seed(next, after.data(), after.size(), true);
         }
-        for (uint32_t target : eff.targets) {
+        for (uint32_t target : targets) {
             requireBoundary(target, "branch");
-            seed(target, eff.after, true);
+            seed(target, after.data(), after.size(), true);
         }
     }
     if (sim.maxDepth > ctx.method.code->maxStack)
@@ -757,29 +910,37 @@ struct Payload {
     uint32_t switchAddr = 0;
     bool packed = true;
     int32_t firstKey = 0;
+    uint32_t caseCount = 0;
     std::vector<int32_t> keys;         // sparse only
     std::vector<uint32_t> targetPcs;   // in payload order
 };
+
+// Sentinel for "no address yet" in pc-indexed address tables
+// (a real code-unit address never reaches it).
+constexpr uint32_t kNoAddr = 0xFFFFFFFFu;
 
 struct Emitter {
     const MethodCtx& ctx;
     const Layout& layout;
     const StackSim& sim;
     // Previous-iteration addresses (branch width decisions),
-    // pc-indexed with a set flag (address 0 is a real address).
-    const std::vector<uint32_t>& prevAddr;
-    const std::vector<char>& prevAddrSet;
-    const std::vector<uint32_t>& prevPayloadAddr;
-    const std::vector<char>& prevPayloadAddrSet;
+    // pc-indexed, kNoAddr when unset (address 0 is real). All
+    // four tables are segments of one caller-owned buffer;
+    // payload tables are null when the method has no switch.
+    const uint32_t* prevAddr;
+    const uint32_t* prevPayloadAddr;
+    size_t addrSize;
 
     std::vector<uint16_t> code{};
     std::vector<dex::DexRefFixup> fixups{};
-    std::vector<uint32_t> addr{};         // pc -> code-unit address
-    std::vector<char> addrSet{};
-    std::vector<uint32_t> payloadAddr{};  // switch pc -> payload addr
-    std::vector<char> payloadAddrSet{};
+    uint32_t* addr = nullptr;         // pc -> code-unit address
+    uint32_t* payloadAddr = nullptr;  // switch pc -> payload addr
     std::vector<Payload> payloads{};
     uint32_t instrEnd = 0;  // address just past the last instruction
+    // False on the first fixpoint iteration: only code-unit
+    // counts matter there, so fixup strings (and switch payload
+    // keys) are not materialised until the confirming iteration.
+    bool materialise = true;
 
     uint32_t here() const { return uint32_t(code.size()); }
     void emit(uint16_t unit) { code.push_back(unit); }
@@ -787,27 +948,37 @@ struct Emitter {
         emit(uint16_t(v & 0xFFFF));
         emit(uint16_t(v >> 16));
     }
-    void fixup(dex::DexRefFixup::Kind kind, std::string owner,
-               std::string name, std::string descriptor) {
-        dex::DexRefFixup f;
-        f.kind = kind;
-        f.codeUnitOffset = here();
-        f.owner = std::move(owner);
-        f.name = std::move(name);
-        f.descriptor = std::move(descriptor);
-        fixups.push_back(std::move(f));
+    // wrap bits: 1 = owner is a binary name, 2 = descriptor is
+    // a binary name, 4 = descriptor is an array of a binary name.
+    void fixup(dex::DexRefFixup::Kind kind, std::string_view owner,
+               std::string_view name, std::string_view descriptor,
+               int wrap = 0) {
+        if (materialise) {
+            dex::DexRefFixup f;
+            f.kind = kind;
+            f.codeUnitOffset = here();
+            f.owner = wrap & 1 ? descriptorOf(owner)
+                               : std::string(owner);
+            f.name = std::string(name);
+            if (wrap & 4) {
+                f.descriptor.reserve(descriptor.size() + 3);
+                f.descriptor.push_back('[');
+                f.descriptor += descriptorOf(descriptor);
+            } else {
+                f.descriptor = wrap & 2 ? descriptorOf(descriptor)
+                                        : std::string(descriptor);
+            }
+            fixups.push_back(std::move(f));
+        }
         emit(0);
     }
     // Address of a pc in the previous iteration (0 when unknown yet).
     uint32_t prevAddrOf(uint32_t pc) const {
-        return pc < prevAddr.size() && prevAddrSet[pc] ? prevAddr[pc] : 0;
+        return pc < addrSize && prevAddr[pc] != kNoAddr ? prevAddr[pc]
+                                                        : 0;
     }
-    bool isHandler(uint32_t pc) const {
-        return pc < sim.handlerEntry.size() && sim.handlerEntry[pc];
-    }
-    bool alsoNormal(uint32_t pc) const {
-        return pc < sim.normalEntry.size() && sim.normalEntry[pc];
-    }
+    bool isHandler(uint32_t pc) const { return sim.isHandler(pc); }
+    bool alsoNormal(uint32_t pc) const { return sim.alsoNormal(pc); }
     // Offset from the current position to a branch target, using
     // previous-iteration addresses for width decisions.
     int32_t branchOffset(uint32_t targetPc) const {
@@ -942,11 +1113,10 @@ struct Emitter {
 };
 
 // Emit one reachable JVM instruction. `stack` is the stack-before state.
-void emitInstr(Emitter& em, const Instr& in, const std::vector<Kind>& stack) {
+void emitInstr(Emitter& em, const Instr& in, const Kind* stack, int depth) {
     const MethodCtx& ctx = em.ctx;
     const Layout& layout = em.layout;
     uint8_t op = in.op;
-    int depth = int(stack.size());
     auto slotReg = [&](int slot) { return layout.stackReg(slot); };
     auto topReg = [&](int wordsFromTop) {
         return slotReg(depth - wordsFromTop);
@@ -989,7 +1159,7 @@ void emitInstr(Emitter& em, const Instr& in, const std::vector<Kind>& stack) {
         } else if (c.tag == 7) {
             em.emit(uint16_t(0x1c | (dst << 8)));  // const-class
             em.fixup(dex::DexRefFixup::Kind::Type, "", "",
-                     descriptorOf(ctx.utf8(c.a, in.pc)));
+                     ctx.utf8(c.a, in.pc), 2);
         } else {
             ctx.failAt(in.pc, "ldc constant tag outside subset");
         }
@@ -1051,27 +1221,31 @@ void emitInstr(Emitter& em, const Instr& in, const std::vector<Kind>& stack) {
     if (op == 0x57 || op == 0x58) return;  // pop/pop2: no code
     if (op >= 0x59 && op <= 0x5f) {        // dup family + swap
         struct Entry { int slot; Kind kind; };
-        std::vector<Entry> entries;
+        // Thread-local scratch: dup is common (before invokespecial
+        // especially) and the vector/set/map shape allocated five
+        // times per dup per fixpoint iteration. Capacities are
+        // retained across methods on the same worker thread.
+        static thread_local std::vector<Entry> entries, result, top, below;
+        entries.clear();
+        result.clear();
+        top.clear();
+        below.clear();
         for (int i = 0; i < depth;) {
             entries.push_back({i, stack[size_t(i)]});
             i += kindWidth(stack[size_t(i)]);
         }
-        std::vector<Entry> result;
         if (op == 0x5f) {  // swap
             if (entries.size() < 2 ||
                 kindWidth(entries.back().kind) != 1 ||
                 kindWidth(entries[entries.size() - 2].kind) != 1)
                 ctx.failAt(in.pc, "swap on non-category-1 values");
-            result = entries;
-            std::swap(result[result.size() - 1], result[result.size() - 2]);
-            // Only the top two slots change.
-            result.erase(result.begin(), result.end() - 2);
+            result.push_back(entries.back());
+            result.push_back(entries[entries.size() - 2]);
         } else {
             int topWords = (op == 0x59 || op == 0x5a || op == 0x5b) ? 1 : 2;
             int belowWords = (op == 0x5a || op == 0x5d) ? 1
                              : (op == 0x5b || op == 0x5e) ? 2 : 0;
             // Split entries into [rest][below][top] by word counts.
-            std::vector<Entry> top, below;
             int words = 0;
             size_t i = entries.size();
             while (words < topWords) {
@@ -1091,26 +1265,37 @@ void emitInstr(Emitter& em, const Instr& in, const std::vector<Kind>& stack) {
         }
         // Snapshot the affected entries into scratch, then write the
         // result sequence back over the affected slots (plus the new
-        // top slots for dup forms).
+        // top slots for dup forms). Distinct source slots are few
+        // (<= 6), so linear scans replace the set/map.
         int affectedWords = 0;
-        {
-            std::set<int> seenSlots;
-            for (auto& e : result)
-                if (seenSlots.insert(e.slot).second)
-                    affectedWords += kindWidth(e.kind);
+        for (size_t i = 0; i < result.size(); ++i) {
+            bool seen = false;
+            for (size_t j = 0; j < i; ++j)
+                if (result[j].slot == result[i].slot) seen = true;
+            if (!seen) affectedWords += kindWidth(result[i].kind);
         }
         int baseSlot = depth - affectedWords;
-        std::map<int, int> scratchOf;  // source slot -> scratch reg
+        int scratchSlot[8];
+        int scratchReg[8];
+        int scratchCount = 0;
         int scratchPos = 0;
         for (auto& e : result) {
-            if (scratchOf.count(e.slot)) continue;
-            scratchOf[e.slot] = scratchPos;
+            bool seen = false;
+            for (int i = 0; i < scratchCount; ++i)
+                if (scratchSlot[i] == e.slot) seen = true;
+            if (seen) continue;
+            scratchSlot[scratchCount] = e.slot;
+            scratchReg[scratchCount] = scratchPos;
+            scratchCount++;
             em.moveReg(scratchPos, slotReg(e.slot), e.kind);
             scratchPos += kindWidth(e.kind);
         }
         int writeSlot = baseSlot;
         for (auto& e : result) {
-            em.moveReg(slotReg(writeSlot), scratchOf[e.slot], e.kind);
+            int reg = 0;
+            for (int i = 0; i < scratchCount; ++i)
+                if (scratchSlot[i] == e.slot) reg = scratchReg[i];
+            em.moveReg(slotReg(writeSlot), reg, e.kind);
             writeSlot += kindWidth(e.kind);
         }
         return;
@@ -1228,19 +1413,25 @@ void emitInstr(Emitter& em, const Instr& in, const std::vector<Kind>& stack) {
         payload.switchPc = in.pc;
         payload.switchAddr = em.here();
         payload.packed = op == 0xaa;
-        std::vector<std::pair<int32_t, uint32_t>> cases = in.switchCases;
-        if (!payload.packed)
-            std::sort(cases.begin(), cases.end());
-        if (!cases.empty()) payload.firstKey = cases.front().first;
-        for (auto& c : cases) {
-            payload.keys.push_back(c.first);
-            payload.targetPcs.push_back(c.second);
+        payload.caseCount = uint32_t(in.switchCases.size());
+        if (em.materialise) {
+            std::vector<std::pair<int32_t, uint32_t>> cases =
+                in.switchCases;
+            if (!payload.packed)
+                std::sort(cases.begin(), cases.end());
+            if (!cases.empty()) payload.firstKey = cases.front().first;
+            payload.keys.reserve(cases.size());
+            payload.targetPcs.reserve(cases.size());
+            for (auto& c : cases) {
+                payload.keys.push_back(c.first);
+                payload.targetPcs.push_back(c.second);
+            }
         }
         // Default is reached by falling through: DEX switch falls
         // through when no case matches, so emit a goto after it.
         uint32_t prevPayload =
-            in.pc < em.prevPayloadAddr.size() &&
-                    em.prevPayloadAddrSet[in.pc]
+            em.prevPayloadAddr && in.pc < em.addrSize &&
+                    em.prevPayloadAddr[in.pc] != kNoAddr
                 ? em.prevPayloadAddr[in.pc]
                 : 0;
         em.emit(uint16_t((payload.packed ? 0x2b : 0x2c) | (reg << 8)));
@@ -1274,14 +1465,13 @@ void emitInstr(Emitter& em, const Instr& in, const std::vector<Kind>& stack) {
                       : ref.descriptor == "B" ? 4
                       : ref.descriptor == "C" ? 5
                       : ref.descriptor == "S" ? 6 : 0;
-        std::string owner = descriptorOf(ref.owner);
         if (op == 0xb2 || op == 0xb3) {  // sget/sput 21c
             int reg = op == 0xb2 ? slotReg(depth) : topReg(kindWidth(kind));
             em.checkReg8(reg, in.pc, "static field access");
             em.emit(uint16_t(((op == 0xb2 ? 0x60 : 0x67) + variant) |
                              (reg << 8)));
-            em.fixup(dex::DexRefFixup::Kind::Field, owner, ref.name,
-                     ref.descriptor);
+            em.fixup(dex::DexRefFixup::Kind::Field, ref.owner, ref.name,
+                     ref.descriptor, 1);
         } else {  // iget/iput 22c, 4-bit registers
             int valueReg = op == 0xb4
                                ? slotReg(depth - 1)
@@ -1300,8 +1490,8 @@ void emitInstr(Emitter& em, const Instr& in, const std::vector<Kind>& stack) {
             if (valueViaScratch) dexValue = 0;
             em.emit(uint16_t(((op == 0xb4 ? 0x52 : 0x59) + variant) |
                              (dexValue << 8) | (dexObject << 12)));
-            em.fixup(dex::DexRefFixup::Kind::Field, owner, ref.name,
-                     ref.descriptor);
+            em.fixup(dex::DexRefFixup::Kind::Field, ref.owner, ref.name,
+                     ref.descriptor, 1);
             if (valueViaScratch && op == 0xb4)
                 em.moveReg(valueReg, 0, kind);
         }
@@ -1309,10 +1499,11 @@ void emitInstr(Emitter& em, const Instr& in, const std::vector<Kind>& stack) {
     }
     if (op >= 0xb6 && op <= 0xb9) {  // invoke*
         auto ref = ctx.ref(uint16_t(in.operand), in.pc);
-        auto kinds = paramKinds(ref.descriptor, ctx.where);
+        ParamKinds kinds = paramKinds(ref.descriptor, ctx);
         bool hasReceiver = op != 0xb8;
         int argWords = hasReceiver ? 1 : 0;
-        for (Kind k : kinds) argWords += kindWidth(k);
+        for (size_t i = 0; i < kinds.size(); ++i)
+            argWords += kindWidth(kinds[i]);
         if (argWords > 255)
             ctx.failAt(in.pc, "invoke argument words exceed 255");
         int baseSlot = depth - argWords;
@@ -1324,7 +1515,8 @@ void emitInstr(Emitter& em, const Instr& in, const std::vector<Kind>& stack) {
             offset = 1;
         }
         int slot = baseSlot + offset;
-        for (Kind k : kinds) {
+        for (size_t i = 0; i < kinds.size(); ++i) {
+            Kind k = kinds[i];
             em.moveReg(staging + offset, slotReg(slot), k);
             offset += kindWidth(k);
             slot += kindWidth(k);
@@ -1334,19 +1526,18 @@ void emitInstr(Emitter& em, const Instr& in, const std::vector<Kind>& stack) {
             dexOp = ref.tag == 11 ? 0x78 : 0x74;  // interface ref -> interface
         else if (op == 0xb7) {  // invokespecial
             bool direct = ref.name == "<init>" ||
-                          ref.owner == ctx.cls.binaryName;
+                          ref.owner == std::string_view(ctx.cls.binaryName);
             dexOp = direct ? 0x76 : 0x75;  // direct/range, super/range
         } else if (op == 0xb8)
             dexOp = 0x77;  // static/range
         else
             dexOp = 0x78;  // interface/range
         em.emit(uint16_t(dexOp | (argWords << 8)));
-        em.fixup(dex::DexRefFixup::Kind::Method, descriptorOf(ref.owner),
-                 ref.name, ref.descriptor);
+        em.fixup(dex::DexRefFixup::Kind::Method, ref.owner, ref.name,
+                 ref.descriptor, 1);
         em.emit(uint16_t(staging));
-        std::string ret = detail::methodReturnType(ref.descriptor, ctx.where);
-        if (ret != "V") {
-            Kind kind = kindOfDescriptor(ret);
+        if (auto ret = returnKind(ref.descriptor, ctx)) {
+            Kind kind = *ret;
             int dst = slotReg(baseSlot);
             em.checkReg8(dst, in.pc, "move-result");
             uint8_t resultOp = kind == Kind::Long || kind == Kind::Double
@@ -1361,11 +1552,12 @@ void emitInstr(Emitter& em, const Instr& in, const std::vector<Kind>& stack) {
         em.checkReg8(dst, in.pc, "new-instance");
         em.emit(uint16_t(0x22 | (dst << 8)));
         em.fixup(dex::DexRefFixup::Kind::Type, "", "",
-                 descriptorOf(ctx.className(uint16_t(in.operand), in.pc)));
+                 ctx.className(uint16_t(in.operand), in.pc), 2);
         return;
     }
     if (op == 0xbc || op == 0xbd) {  // newarray/anewarray
-        std::string type;
+        std::string_view type;
+        int typeWrap = 0;
         if (op == 0xbc) {
             static const char* kTypes[] = {nullptr, nullptr, nullptr, nullptr,
                                            "[Z", "[C", "[F", "[D",
@@ -1375,8 +1567,8 @@ void emitInstr(Emitter& em, const Instr& in, const std::vector<Kind>& stack) {
                                       std::to_string(in.operand));
             type = kTypes[in.operand];
         } else {
-            type = "[" + descriptorOf(
-                             ctx.className(uint16_t(in.operand), in.pc));
+            type = ctx.className(uint16_t(in.operand), in.pc);
+            typeWrap = 4;  // array of binary name
         }
         int sizeReg = topReg(1);
         int dstReg = slotReg(depth - 1);
@@ -1388,7 +1580,7 @@ void emitInstr(Emitter& em, const Instr& in, const std::vector<Kind>& stack) {
         bool dstViaScratch = dexDst > 15;
         if (dstViaScratch) dexDst = 0;
         em.emit(uint16_t(0x23 | (dexDst << 8) | (dexSize << 12)));
-        em.fixup(dex::DexRefFixup::Kind::Type, "", "", type);
+        em.fixup(dex::DexRefFixup::Kind::Type, "", "", type, typeWrap);
         if (dstViaScratch) em.moveReg(dstReg, 0, Kind::Ref);
         return;
     }
@@ -1408,7 +1600,7 @@ void emitInstr(Emitter& em, const Instr& in, const std::vector<Kind>& stack) {
         em.checkReg8(reg, in.pc, "check-cast");
         em.emit(uint16_t(0x1f | (reg << 8)));
         em.fixup(dex::DexRefFixup::Kind::Type, "", "",
-                 descriptorOf(ctx.className(uint16_t(in.operand), in.pc)));
+                 ctx.className(uint16_t(in.operand), in.pc), 2);
         return;
     }
     if (op == 0xc1) {  // instanceof
@@ -1421,7 +1613,7 @@ void emitInstr(Emitter& em, const Instr& in, const std::vector<Kind>& stack) {
         }
         em.emit(uint16_t(0x20 | (dexReg << 8) | (dexReg << 12)));
         em.fixup(dex::DexRefFixup::Kind::Type, "", "",
-                 descriptorOf(ctx.className(uint16_t(in.operand), in.pc)));
+                 ctx.className(uint16_t(in.operand), in.pc), 2);
         if (viaScratch) em.moveReg(reg, 0, Kind::Int);
         return;
     }
@@ -1436,7 +1628,7 @@ void emitInstr(Emitter& em, const Instr& in, const std::vector<Kind>& stack) {
         if (dims < 1 || dims > 16)
             ctx.failAt(in.pc, "multianewarray dimensions outside subset: " +
                                   std::to_string(dims));
-        std::string arrayType =
+        std::string_view arrayType =
             ctx.className(uint16_t(in.operand), in.pc);  // e.g. [[I
         int levels = 0;
         while (levels < int(arrayType.size()) && arrayType[levels] == '[')
@@ -1459,7 +1651,7 @@ void emitInstr(Emitter& em, const Instr& in, const std::vector<Kind>& stack) {
         int nextLabel = 0;
         std::function<void(int)> emitLevel = [&](int level) {
             // arr[level] = new type_level[dim[level]]
-            std::string type = arrayType.substr(size_t(level));
+            std::string_view type = arrayType.substr(size_t(level));
             int dexDst = arrReg(level), dexSize = dimReg(level);
             if (dexSize > 15) {
                 em.moveReg(1, dimReg(level), Kind::Int);
@@ -1524,14 +1716,15 @@ dex::DexMethod convertMethod(const ClassFile& cls, const ClassMethod& method) {
     if (!method.exceptions.empty()) {
         dex::DexValue v;
         v.kind = dex::DexValue::Kind::Array;
+        v.array.reserve(method.exceptions.size());
         for (const std::string& ex : method.exceptions)
             v.array.push_back(dex::DexValue::type(descriptorOf(ex)));
         out.annotations.push_back(
             systemAnnotation("Ldalvik/annotation/Throws;", {{"value", v}}));
     }
     out.parameterAnnotations = method.parameterAnnotations;
-    auto params = paramKinds(method.descriptor,
-                             cls.binaryName + "." + method.name);
+    MethodCtx ctx{cls, method};
+    ParamKinds params = paramKinds(method.descriptor, ctx);
     if (out.parameterAnnotations.size() < params.size())
         out.parameterAnnotations.resize(params.size());
     out.annotationDefault = method.annotationDefault;
@@ -1544,24 +1737,23 @@ dex::DexMethod convertMethod(const ClassFile& cls, const ClassMethod& method) {
              "nor native (outside D8 subset)");
     }
     const MethodCode& code = *method.code;
-    MethodCtx ctx{cls, method,
-                  cls.binaryName + "." + method.name + method.descriptor};
-    std::vector<Instr> instrs = decode(ctx, code.bytes);
+    static thread_local std::vector<Instr> instrs;
+    decode(ctx, code.bytes, instrs);
     StackSim sim = simulate(ctx, instrs, code);
 
     Layout layout;
     layout.stackWords = sim.maxDepth;
     bool isStatic = method.accessFlags & 0x0008;
     layout.paramSlots = (isStatic ? 0 : 1);
-    for (Kind k : params) layout.paramSlots += kindWidth(k);
+    for (size_t i = 0; i < params.size(); ++i)
+        layout.paramSlots += kindWidth(params[i]);
     layout.nonParamLocals =
         std::max(0, int(code.maxLocals) - layout.paramSlots);
     for (const Instr& in : instrs) {
         if (in.op >= 0xb6 && in.op <= 0xb9) {
             auto ref = ctx.ref(uint16_t(in.operand), in.pc);
-            int words = in.op == 0xb8 ? 0 : 1;
-            for (Kind k : paramKinds(ref.descriptor, ctx.where))
-                words += kindWidth(k);
+            int words = (in.op == 0xb8 ? 0 : 1) +
+                        paramWords(ref.descriptor, ctx);
             layout.stagingWords = std::max(layout.stagingWords, words);
         }
         if (in.op == 0xc5)
@@ -1573,45 +1765,45 @@ dex::DexMethod convertMethod(const ClassFile& cls, const ClassMethod& method) {
     out.insSize = uint16_t(layout.paramSlots);
     out.outsSize = uint16_t(layout.stagingWords);
 
-    // Fixpoint emission. Stack-before pointers and the
-    // falls-through flag are precomputed once per instruction:
-    // the loop used to re-run stackEffect (a full stack-vector
-    // copy plus constant-pool string copies on invokes) for
-    // every instruction on every fixpoint iteration, only to
-    // read fallsThrough.
-    std::vector<const std::vector<Kind>*> stackBefore(instrs.size(),
-                                                      nullptr);
-    std::vector<char> fallsThrough(instrs.size(), 0);
-    for (size_t i = 0; i < instrs.size(); ++i) {
-        if (!sim.reachable[instrs[i].pc]) continue;
-        stackBefore[i] = &sim.before[instrs[i].pc];
-        fallsThrough[i] =
-            stackEffect(ctx, instrs[i], *stackBefore[i]).fallsThrough;
-    }
+    // Fixpoint emission. The first iteration only counts code
+    // units (branch widths start at the minimum); fixup strings
+    // and switch payload keys materialise from the confirming
+    // iteration on. Falls-through is a pure opcode property
+    // (goto/switch/return/athrow do not fall through) -- the old
+    // shape re-ran the whole stack simulation per instruction
+    // just to read that flag.
+    auto fallsThroughOp = [](uint8_t op) {
+        return !(op == 0xa7 || op == 0xc8 || op == 0xaa || op == 0xab ||
+                 (op >= 0xac && op <= 0xb1) || op == 0xbf);
+    };
     const size_t codeSize = code.bytes.size();
-    std::vector<uint32_t> prevAddr(codeSize, 0), prevPayloadAddr(codeSize, 0);
-    std::vector<char> prevAddrSet(codeSize, 0),
-        prevPayloadAddrSet(codeSize, 0);
-    Emitter em{ctx, layout, sim, prevAddr, prevAddrSet, prevPayloadAddr,
-               prevPayloadAddrSet};
-    em.addr.assign(codeSize, 0);
-    em.addrSet.assign(codeSize, 0);
-    em.payloadAddr.assign(codeSize, 0);
-    em.payloadAddrSet.assign(codeSize, 0);
+    bool hasSwitch = false;
+    for (const Instr& in : instrs)
+        if (in.op == 0xaa || in.op == 0xab) hasSwitch = true;
+    // prev/addr (+ prevPayload/payload) segments, one allocation.
+    std::vector<uint32_t> addrBuf(codeSize * (hasSwitch ? 4 : 2),
+                                  kNoAddr);
+    uint32_t* prevAddr = addrBuf.data();
+    uint32_t* prevPayloadAddr =
+        hasSwitch ? addrBuf.data() + 2 * codeSize : nullptr;
+    Emitter em{ctx, layout, sim, prevAddr, prevPayloadAddr, codeSize};
+    em.addr = addrBuf.data() + codeSize;
+    em.payloadAddr =
+        hasSwitch ? addrBuf.data() + 3 * codeSize : nullptr;
     em.code.reserve(code.bytes.size());
+    em.fixups.reserve(instrs.size() / 4 + 4);
     for (int iteration = 0; iteration < 32; ++iteration) {
+        em.materialise = iteration > 0;
         em.code.clear();
         em.fixups.clear();
-        std::fill(em.addr.begin(), em.addr.end(), 0);
-        std::fill(em.addrSet.begin(), em.addrSet.end(), 0);
-        std::fill(em.payloadAddr.begin(), em.payloadAddr.end(), 0);
-        std::fill(em.payloadAddrSet.begin(), em.payloadAddrSet.end(), 0);
+        std::fill(em.addr, em.addr + codeSize, kNoAddr);
+        if (em.payloadAddr)
+            std::fill(em.payloadAddr, em.payloadAddr + codeSize,
+                      kNoAddr);
         em.payloads.clear();
-        for (size_t i = 0; i < instrs.size(); ++i) {
-            const Instr& in = instrs[i];
+        for (const Instr& in : instrs) {
             em.addr[in.pc] = em.here();
-            em.addrSet[in.pc] = 1;
-            if (!stackBefore[i]) {
+            if (!sim.reachable(in.pc)) {
                 em.emit(0x0000);  // unreachable: nop
                 continue;
             }
@@ -1625,11 +1817,13 @@ dex::DexMethod convertMethod(const ClassFile& cls, const ClassMethod& method) {
                 em.checkReg8(reg, in.pc, "move-exception");
                 em.emit(uint16_t(0x0d | (reg << 8)));
             }
-            emitInstr(em, in, *stackBefore[i]);
+            emitInstr(em, in,
+                      sim.arena.data() + sim.pc[in.pc].beforeOffset,
+                      sim.pc[in.pc].beforeSize);
             // Fallthrough into a handler pc that is also a normal
             // entry must skip its move-exception.
             uint32_t nextPc = in.pc + in.length;
-            if (fallsThrough[i] && em.isHandler(nextPc) &&
+            if (fallsThroughOp(in.op) && em.isHandler(nextPc) &&
                 em.alsoNormal(nextPc)) {
                 em.emit(0x29);  // goto/16 over move-exception
                 em.emit(2);
@@ -1640,9 +1834,16 @@ dex::DexMethod convertMethod(const ClassFile& cls, const ClassMethod& method) {
         for (const Payload& payload : em.payloads) {
             if (em.here() % 2) em.emit(0x0000);
             em.payloadAddr[payload.switchPc] = em.here();
-            em.payloadAddrSet[payload.switchPc] = 1;
             em.emit(payload.packed ? 0x0100 : 0x0200);
-            em.emit(uint16_t(payload.targetPcs.size()));
+            em.emit(uint16_t(payload.caseCount));
+            if (!em.materialise) {
+                // Same unit count, contents not yet needed.
+                uint32_t units = payload.packed
+                                     ? 1 + payload.caseCount
+                                     : 2 * payload.caseCount;
+                for (uint32_t i = 0; i < units; ++i) em.emit32(0);
+                continue;
+            }
             if (payload.packed) {
                 em.emit32(uint32_t(payload.firstKey));
             } else {
@@ -1656,24 +1857,27 @@ dex::DexMethod convertMethod(const ClassFile& cls, const ClassMethod& method) {
                                    int32_t(payload.switchAddr)));
             }
         }
-        if (em.addr == prevAddr && em.addrSet == prevAddrSet &&
-            em.payloadAddr == prevPayloadAddr &&
-            em.payloadAddrSet == prevPayloadAddrSet && iteration > 0)
+        if (iteration > 0 &&
+            std::memcmp(em.addr, prevAddr, codeSize * sizeof(uint32_t)) ==
+                0 &&
+            (!hasSwitch ||
+             std::memcmp(em.payloadAddr, prevPayloadAddr,
+                         codeSize * sizeof(uint32_t)) == 0))
             break;
-        // Swap, not copy: the old map assignment deep-copied
-        // both address maps on every iteration.
-        prevAddr.swap(em.addr);
-        prevAddrSet.swap(em.addrSet);
-        prevPayloadAddr.swap(em.payloadAddr);
-        prevPayloadAddrSet.swap(em.payloadAddrSet);
+        std::swap(prevAddr, em.addr);
+        em.prevAddr = prevAddr;
+        if (hasSwitch) {
+            std::swap(prevPayloadAddr, em.payloadAddr);
+            em.prevPayloadAddr = prevPayloadAddr;
+        }
         if (iteration == 31)
             ctx.failAt(0, "branch width fixpoint did not converge");
     }
-    out.code = em.code;
-    out.fixups = em.fixups;
+    out.code = std::move(em.code);
+    out.fixups = std::move(em.fixups);
 
     auto addrOf = [&](uint32_t pc) -> uint32_t {
-        if (pc >= em.addr.size() || !em.addrSet[pc])
+        if (pc >= codeSize || em.addr[pc] == kNoAddr)
             ctx.failAt(pc, "pc has no emitted address");
         return em.addr[pc];
     };
@@ -1697,6 +1901,8 @@ dex::DexMethod convertMethod(const ClassFile& cls, const ClassMethod& method) {
         bool catchAllSeen = false;
     };
     std::vector<Group> groups;
+    groups.reserve(code.exceptions.size());
+    out.tries.reserve(code.exceptions.size());
     for (const CodeException& ex : code.exceptions) {
         uint32_t start = addrOf(ex.startPc);
         uint32_t end = ex.endPc == code.bytes.size()
@@ -1732,14 +1938,26 @@ dex::DexMethod convertMethod(const ClassFile& cls, const ClassMethod& method) {
         out.tries.push_back(std::move(t));
     }
 
-    // Debug positions from the line number table.
-    std::map<uint32_t, uint32_t> positions;
+    // Debug positions from the line number table: ascending
+    // address, first line wins per address (the old std::map
+    // emplace shape, without a node allocation per entry).
+    out.debugPositions.reserve(code.lineNumbers.size());
     for (auto& [pc, line] : code.lineNumbers) {
-        if (pc >= em.addr.size() || !em.addrSet[pc]) continue;
-        positions.emplace(normalAddrOf(pc), line);
+        if (pc >= codeSize || em.addr[pc] == kNoAddr) continue;
+        out.debugPositions.emplace_back(normalAddrOf(pc), line);
     }
-    for (auto& [addr, line] : positions)
-        out.debugPositions.emplace_back(addr, line);
+    std::stable_sort(out.debugPositions.begin(),
+                     out.debugPositions.end(),
+                     [](const auto& a, const auto& b) {
+                         return a.first < b.first;
+                     });
+    out.debugPositions.erase(
+        std::unique(out.debugPositions.begin(),
+                    out.debugPositions.end(),
+                    [](const auto& a, const auto& b) {
+                        return a.first == b.first;
+                    }),
+        out.debugPositions.end());
     return out;
 }
 
@@ -1775,6 +1993,7 @@ dex::DexClass convertClass(const ClassFile& cls) {
     if (!members.empty()) {
         dex::DexValue v;
         v.kind = dex::DexValue::Kind::Array;
+        v.array.reserve(members.size());
         for (const std::string& m : members)
             v.array.push_back(dex::DexValue::type(m));
         out.annotations.push_back(systemAnnotation(
@@ -1796,6 +2015,8 @@ dex::DexClass convertClass(const ClassFile& cls) {
                 "Ldalvik/annotation/EnclosingMethod;", {{"value", v}}));
         }
     }
+    out.fields.reserve(cls.fields.size());
+    out.methods.reserve(cls.methods.size());
     for (const ClassField& field : cls.fields) {
         dex::DexField f;
         f.name = field.name;
@@ -1813,14 +2034,59 @@ dex::DexClass convertClass(const ClassFile& cls) {
     return out;
 }
 
-std::set<std::string> effectiveExclusions(const D8Options& options) {
-    std::set<std::string> excluded(options.excludedClasses.begin(),
-                                   options.excludedClasses.end());
+// Excluded binary names as sorted views (into the options list
+// and the static default table; both outlive the conversion).
+// Binary search over ~hundreds of names beats a node-allocating
+// hash set built per conversion.
+std::vector<std::string_view> effectiveExclusions(
+        const D8Options& options) {
+    static const std::vector<std::string> kDefaults = defaultExclusions();
+    std::vector<std::string_view> excluded;
+    excluded.reserve(options.excludedClasses.size() + kDefaults.size());
+    for (const std::string& name : options.excludedClasses)
+        excluded.push_back(name);
     if (options.excludeInvokedynamic)
-        for (const std::string& name : defaultExclusions())
-            excluded.insert(name);
+        for (const std::string& name : kDefaults) excluded.push_back(name);
+    std::sort(excluded.begin(), excluded.end());
+    excluded.erase(std::unique(excluded.begin(), excluded.end()),
+                   excluded.end());
     return excluded;
 }
+
+// Flat open-addressing map for the duplicate scan: one table
+// allocation instead of a hash node per input class (~7k on
+// the template cold build, serial). Keys/values are views into
+// the input classes, stable for the call.
+struct SeenTable {
+    struct Entry {
+        std::string_view key;
+        std::string_view sha;
+        bool packaged = false;
+        bool occupied = false;
+    };
+    std::vector<Entry> table;
+    explicit SeenTable(size_t expected) {
+        size_t cap = 16;
+        while (cap < expected * 2) cap *= 2;
+        table.assign(cap, {});
+    }
+    Entry* find(std::string_view key) {
+        size_t mask = table.size() - 1;
+        size_t i = std::hash<std::string_view>{}(key) & mask;
+        while (table[i].occupied) {
+            if (table[i].key == key) return &table[i];
+            i = (i + 1) & mask;
+        }
+        return nullptr;
+    }
+    void insert(std::string_view key, std::string_view sha,
+                bool packaged) {
+        size_t mask = table.size() - 1;
+        size_t i = std::hash<std::string_view>{}(key) & mask;
+        while (table[i].occupied) i = (i + 1) & mask;
+        table[i] = {key, sha, packaged, true};
+    }
+};
 
 // Convert an explicit (class, packaged) input list. The scan
 // that decides convert / exclude / skip (duplicate detection,
@@ -1835,32 +2101,34 @@ std::set<std::string> effectiveExclusions(const D8Options& options) {
 D8Result convertInputs(
         const std::vector<std::pair<const ClassFile*, bool>>& inputs,
         const D8Options& options) {
-    std::set<std::string> excluded = effectiveExclusions(options);
+    std::vector<std::string_view> excluded =
+        effectiveExclusions(options);
     D8Result result{};
-    // binary name -> (sha256, packaged) for duplicate detection.
-    std::map<std::string, std::pair<std::string, bool>> seen;
+    SeenTable seen(inputs.size());
     std::vector<const ClassFile*> toConvert;
+    toConvert.reserve(inputs.size());
     std::exception_ptr scanError;
     for (const auto& [clsPtr, packaged] : inputs) {
         const ClassFile& cls = *clsPtr;
         try {
             result.stats.inputClasses++;
             result.stats.inputMethods += uint32_t(cls.methods.size());
-            auto it = seen.find(cls.binaryName);
-            if (it != seen.end()) {
-                if (!it->second.first.empty() && !cls.sha256.empty() &&
-                    it->second.first != cls.sha256)
+            SeenTable::Entry* prior = seen.find(cls.binaryName);
+            if (prior) {
+                if (!prior->sha.empty() && !cls.sha256.empty() &&
+                    prior->sha != std::string_view(cls.sha256))
                     fail("duplicate class " + cls.binaryName +
                          " with different bytes (second copy at " +
                          cls.origin + ")");
-                if (it->second.second || !packaged)
+                if (prior->packaged || !packaged)
                     continue;  // already converted/excluded, or still compile-only
-                it->second.second = true;  // compile-only copy upgraded
+                prior->packaged = true;  // compile-only copy upgraded
             } else {
-                seen[cls.binaryName] = {cls.sha256, packaged};
+                seen.insert(cls.binaryName, cls.sha256, packaged);
                 if (!packaged) continue;  // compile-only: input only
             }
-            if (excluded.count(cls.binaryName)) {
+            if (std::binary_search(excluded.begin(), excluded.end(),
+                                   std::string_view(cls.binaryName))) {
                 result.stats.excludedClasses++;
                 result.stats.excludedMethods +=
                     uint32_t(cls.methods.size());
@@ -1904,6 +2172,9 @@ D8Result convertClassesToDex(const std::vector<ClassFile>& classes,
 D8Result convertArchivesToDex(const std::vector<Archive>& archives,
                               const D8Options& options) {
     std::vector<std::pair<const ClassFile*, bool>> inputs;
+    size_t total = 0;
+    for (const Archive& archive : archives) total += archive.classes.size();
+    inputs.reserve(total);
     for (const Archive& archive : archives)
         for (const ClassFile& cls : archive.classes)
             inputs.emplace_back(&cls, archive.packaged && cls.packaged);
