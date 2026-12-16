@@ -405,6 +405,64 @@ static Big halve(const Big& a) {
     w[a.v.size() - 1] = a.v[a.v.size() - 1] >> 1;
     Big r; r.v = w; r.trim(); return r;
 }
+// Montgomery multiplication (2026-12-16): RSA signing and
+// verification spent most of their time in Knuth division
+// inside mod(mul(...), m) -- one division per multiply.
+// Montgomery REDC replaces the division with a multiply by
+// the modulus, exact same residues, so signatures are
+// byte-identical. a, b must be residues (< m), m odd.
+static uint32_t montMinv(uint32_t m0) {
+    // -m^{-1} mod 2^32 by Newton iteration (m0 odd).
+    uint32_t inv = 1;
+    for (int i = 0; i < 5; ++i) inv = inv * (2 - m0 * inv);
+    return 0 - inv;
+}
+static Big montMul(const Big& a, const Big& b, const Big& m,
+                   uint32_t minv) {
+    const size_t n = m.v.size();
+    std::vector<uint32_t> t(2 * n + 2, 0);
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t ai = i < a.v.size() ? a.v[i] : 0;
+        if (!ai) continue;
+        uint64_t carry = 0;
+        for (size_t j = 0; j < n; ++j) {
+            const uint64_t cur = (uint64_t)t[i + j] +
+                (uint64_t)ai * (j < b.v.size() ? b.v[j] : 0) + carry;
+            t[i + j] = (uint32_t)cur;
+            carry = cur >> 32;
+        }
+        size_t k = i + n;
+        while (carry) {
+            const uint64_t cur = (uint64_t)t[k] + carry;
+            t[k] = (uint32_t)cur;
+            carry = cur >> 32;
+            ++k;
+        }
+    }
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t u = t[i] * minv;
+        if (!u) continue;
+        uint64_t carry = 0;
+        for (size_t j = 0; j < n; ++j) {
+            const uint64_t cur = (uint64_t)t[i + j] +
+                (uint64_t)u * m.v[j] + carry;
+            t[i + j] = (uint32_t)cur;
+            carry = cur >> 32;
+        }
+        size_t k = i + n;
+        while (carry) {
+            const uint64_t cur = (uint64_t)t[k] + carry;
+            t[k] = (uint32_t)cur;
+            carry = cur >> 32;
+            ++k;
+        }
+    }
+    Big r;
+    r.v.assign(t.begin() + (long)n, t.begin() + (long)(2 * n + 1));
+    r.trim();
+    if (cmp(r, m) >= 0) r = sub(r, m);
+    return r;
+}
 static Big modExp(const Big& base, const Big& exp, const Big& m) {
     // v0.23.61-dev: a zero modulus would divide by zero inside divmod, and an
     // attacker-supplied key with a huge modulus/exponent would otherwise turn
@@ -413,13 +471,43 @@ static Big modExp(const Big& base, const Big& exp, const Big& m) {
     if (cmp(m, Big()) == 0) throw Error("modular exponentiation with a zero modulus");
     if (m.v.size() > 512 || exp.v.size() > 512)
         throw Error("modular exponentiation operand is too large");
-    Big result; result.v = {1}; result.trim(); Big b = base, e = exp;
-    while (cmp(e, Big()) > 0) {
-        if (e.v[0] & 1) result = mod(mul(result, b), m);
-        e = halve(e);
-        if (cmp(e, Big()) > 0) b = mod(mul(b, b), m);
+    if (cmp(m, Big(std::vector<uint32_t>{1})) == 0) return Big();
+    if ((m.v[0] & 1u) == 0) {
+        // Even modulus: Montgomery needs an odd modulus;
+        // keep the schoolbook path (no caller signs with an
+        // even modulus, but modExp stays total).
+        Big result; result.v = {1}; Big b = mod(base, m), e = exp;
+        while (cmp(e, Big()) > 0) {
+            if (e.v[0] & 1) result = mod(mul(result, b), m);
+            e = halve(e);
+            if (cmp(e, Big()) > 0) b = mod(mul(b, b), m);
+        }
+        return result;
     }
-    return result;
+    const size_t n = m.v.size();
+    const uint32_t minv = montMinv(m.v[0]);
+    // R = 2^(32n); R^2 mod m converts into Montgomery form.
+    Big r2;
+    r2.v.assign(2 * n + 1, 0);
+    r2.v[2 * n] = 1;
+    r2 = mod(r2, m);
+    const Big one(std::vector<uint32_t>{1});
+    Big result = montMul(one, r2, m, minv);
+    const Big b = montMul(mod(base, m), r2, m, minv);
+    // Square-and-multiply from the top exponent bit.
+    int topBit = -1;
+    for (size_t i = exp.v.size(); i-- > 0 && topBit < 0;)
+        for (int bit = 31; bit >= 0; --bit)
+            if ((exp.v[i] >> bit) & 1u) {
+                topBit = (int)(i * 32) + bit;
+                break;
+            }
+    for (int bit = topBit; bit >= 0; --bit) {
+        result = montMul(result, result, m, minv);
+        if ((exp.v[size_t(bit) / 32] >> (bit % 32)) & 1u)
+            result = montMul(result, b, m, minv);
+    }
+    return montMul(result, one, m, minv);
 }
 // ---------------------------------------------------------------- signing keys
 // Up to v0.23.3 every APK Aster produced was signed with one RSA-2048 key
@@ -658,62 +746,232 @@ static Big subMod(const Big& a, const Big& b, const Big& m) {
     return cmp(a, b) >= 0 ? sub(a, b) : sub(add(a, m), b);
 }
 static Big mulMod(const Big& a, const Big& b, const Big& m) { return mod(mul(a, b), m); }
-struct EcJac { Big x, y, z; bool inf = true; };
+// P-256 field arithmetic in Montgomery form on fixed
+// 8-limb arrays (2026-12-16). The BigInt form allocated a
+// vector per multiply and ran Knuth division per reduction:
+// ~4,800 mulMods per scalar multiplication made EC signing
+// ~8 ms and verification (two scalar multiplications per
+// scheme) the largest remaining package-stage cost. The
+// Jacobian formulas below are unchanged and Montgomery
+// residues are exact, so signatures stay byte-identical;
+// only the representation is cheaper. Values are kept in
+// Montgomery form (x*R mod p, R = 2^256) throughout a
+// scalar multiplication; conversion happens at the edges.
+struct Fe { uint32_t v[8] = {}; };
+static const Fe& feP() {
+    static const Fe p = [] {
+        Fe f;
+        for (size_t i = 0; i < 8 && i < ecP().v.size(); ++i)
+            f.v[i] = ecP().v[i];
+        return f;
+    }();
+    return p;
+}
+static uint32_t feMinv() {
+    static const uint32_t v = montMinv(feP().v[0]);
+    return v;
+}
+static bool feIsZero(const Fe& a) {
+    uint32_t any = 0;
+    for (int i = 0; i < 8; ++i) any |= a.v[i];
+    return any == 0;
+}
+static int feCmp(const Fe& a, const Fe& b) {
+    for (int i = 7; i >= 0; --i)
+        if (a.v[i] != b.v[i]) return a.v[i] < b.v[i] ? -1 : 1;
+    return 0;
+}
+static Fe feAddRaw(const Fe& a, const Fe& b, uint32_t& carryOut) {
+    Fe r;
+    uint64_t carry = 0;
+    for (int i = 0; i < 8; ++i) {
+        const uint64_t cur = (uint64_t)a.v[i] + b.v[i] + carry;
+        r.v[i] = (uint32_t)cur;
+        carry = cur >> 32;
+    }
+    carryOut = (uint32_t)carry;
+    return r;
+}
+static Fe feSubRaw(const Fe& a, const Fe& b) {
+    Fe r;
+    int64_t borrow = 0;
+    for (int i = 0; i < 8; ++i) {
+        const int64_t cur = (int64_t)a.v[i] - b.v[i] - borrow;
+        r.v[i] = (uint32_t)cur;
+        borrow = cur < 0 ? 1 : 0;
+    }
+    return r;
+}
+// a, b in Montgomery form, both < p; result (a*b*R^-1) < p.
+static Fe feMul(const Fe& a, const Fe& b) {
+    const Fe& p = feP();
+    uint32_t t[18] = {};
+    for (int i = 0; i < 8; ++i) {
+        if (!a.v[i]) continue;
+        uint64_t carry = 0;
+        for (int j = 0; j < 8; ++j) {
+            const uint64_t cur = (uint64_t)t[i + j] +
+                (uint64_t)a.v[i] * b.v[j] + carry;
+            t[i + j] = (uint32_t)cur;
+            carry = cur >> 32;
+        }
+        int k = i + 8;
+        while (carry) {
+            const uint64_t cur = (uint64_t)t[k] + carry;
+            t[k] = (uint32_t)cur;
+            carry = cur >> 32;
+            ++k;
+        }
+    }
+    const uint32_t minv = feMinv();
+    for (int i = 0; i < 8; ++i) {
+        const uint32_t u = t[i] * minv;
+        if (!u) continue;
+        uint64_t carry = 0;
+        for (int j = 0; j < 8; ++j) {
+            const uint64_t cur = (uint64_t)t[i + j] +
+                (uint64_t)u * p.v[j] + carry;
+            t[i + j] = (uint32_t)cur;
+            carry = cur >> 32;
+        }
+        int k = i + 8;
+        while (carry) {
+            const uint64_t cur = (uint64_t)t[k] + carry;
+            t[k] = (uint32_t)cur;
+            carry = cur >> 32;
+            ++k;
+        }
+    }
+    Fe r;
+    for (int i = 0; i < 8; ++i) r.v[i] = t[8 + i];
+    if (t[16] || feCmp(r, p) >= 0) r = feSubRaw(r, p);
+    return r;
+}
+static Fe feToMont(const Fe& a) {
+    // Multiply by R^2 mod p (precomputed once via BigInt).
+    static const Fe r2 = [] {
+        Big v;
+        v.v.assign(17, 0);
+        v.v[16] = 1;  // 2^512
+        v = mod(v, ecP());
+        Fe f;
+        for (size_t i = 0; i < 8 && i < v.v.size(); ++i) f.v[i] = v.v[i];
+        return f;
+    }();
+    return feMul(a, r2);
+}
+static Fe feFromMont(const Fe& a) {
+    Fe one;
+    one.v[0] = 1;
+    return feMul(a, one);
+}
+static Fe feFromBig(const Big& a) {
+    Fe f;
+    for (size_t i = 0; i < 8 && i < a.v.size(); ++i) f.v[i] = a.v[i];
+    return feToMont(f);
+}
+static Big feToBig(const Fe& a) {
+    const Fe plain = feFromMont(a);
+    Big r;
+    r.v.assign(plain.v, plain.v + 8);
+    r.trim();
+    return r;
+}
+static Fe feSmall(uint32_t x) {
+    // The Jacobian formulas use 1/2/3/4/8 constantly; cache
+    // their Montgomery forms instead of converting per call.
+    static const Fe c1 = feToMont(Fe{{1}});
+    static const Fe c2 = feToMont(Fe{{2}});
+    static const Fe c3 = feToMont(Fe{{3}});
+    static const Fe c4 = feToMont(Fe{{4}});
+    static const Fe c8 = feToMont(Fe{{8}});
+    switch (x) {
+        case 1: return c1;
+        case 2: return c2;
+        case 3: return c3;
+        case 4: return c4;
+        case 8: return c8;
+        default: {
+            Fe f;
+            f.v[0] = x;
+            return feToMont(f);
+        }
+    }
+}
+static Fe feAdd(const Fe& a, const Fe& b) {
+    uint32_t carry = 0;
+    Fe r = feAddRaw(a, b, carry);
+    if (carry || feCmp(r, feP()) >= 0) r = feSubRaw(r, feP());
+    return r;
+}
+static Fe feSub(const Fe& a, const Fe& b) {
+    if (feCmp(a, b) >= 0) return feSubRaw(a, b);
+    uint32_t carry = 0;
+    return feSubRaw(feAddRaw(a, feP(), carry), b);
+}
+struct EcJac { Fe x, y, z; bool inf = true; };
 static EcJac ecDouble(const EcJac& P) {
-    const Big& p = ecP();
-    if (P.inf || cmp(P.y, Big()) == 0) return EcJac();
-    const Big delta = mulMod(P.z, P.z, p);
-    const Big gamma = mulMod(P.y, P.y, p);
-    const Big beta = mulMod(P.x, gamma, p);
-    const Big alpha = mulMod(bigU32(3),
-        mulMod(subMod(P.x, delta, p), addMod(P.x, delta, p), p), p);
+    if (P.inf || feIsZero(P.y)) return EcJac();
+    const Fe delta = feMul(P.z, P.z);
+    const Fe gamma = feMul(P.y, P.y);
+    const Fe beta = feMul(P.x, gamma);
+    const Fe alpha = feMul(feSmall(3),
+        feMul(feSub(P.x, delta), feAdd(P.x, delta)));
     EcJac R; R.inf = false;
-    R.x = subMod(mulMod(alpha, alpha, p), mulMod(bigU32(8), beta, p), p);
-    R.z = subMod(subMod(mulMod(addMod(P.y, P.z, p), addMod(P.y, P.z, p), p),
-                        gamma, p), delta, p);
-    R.y = subMod(mulMod(alpha, subMod(mulMod(bigU32(4), beta, p), R.x, p), p),
-                 mulMod(bigU32(8), mulMod(gamma, gamma, p), p), p);
+    R.x = feSub(feMul(alpha, alpha), feMul(feSmall(8), beta));
+    const Fe yz = feAdd(P.y, P.z);
+    R.z = feSub(feSub(feMul(yz, yz), gamma), delta);
+    R.y = feSub(feMul(alpha, feSub(feMul(feSmall(4), beta), R.x)),
+                feMul(feSmall(8), feMul(gamma, gamma)));
     return R;
 }
-// Jacobian P + affine Q (mixed addition).
-static EcJac ecAddAffine(const EcJac& P, const Big& qx, const Big& qy) {
-    const Big& p = ecP();
-    if (P.inf) { EcJac R; R.inf = false; R.x = qx; R.y = qy; R.z = bigU32(1); return R; }
-    const Big z1z1 = mulMod(P.z, P.z, p);
-    const Big u2 = mulMod(qx, z1z1, p);
-    const Big s2 = mulMod(qy, mulMod(P.z, z1z1, p), p);
-    const Big h = subMod(u2, P.x, p);
-    if (cmp(h, Big()) == 0) {
-        if (cmp(s2, P.y) == 0) return ecDouble(P);
+// Jacobian P + affine Q (mixed addition); Q in Montgomery form.
+static EcJac ecAddAffineFe(const EcJac& P, const Fe& qx, const Fe& qy) {
+    if (P.inf) {
+        EcJac R; R.inf = false; R.x = qx; R.y = qy; R.z = feSmall(1);
+        return R;
+    }
+    const Fe z1z1 = feMul(P.z, P.z);
+    const Fe u2 = feMul(qx, z1z1);
+    const Fe s2 = feMul(qy, feMul(P.z, z1z1));
+    const Fe h = feSub(u2, P.x);
+    if (feIsZero(h)) {
+        if (feCmp(s2, P.y) == 0) return ecDouble(P);
         return EcJac();                                     // P + (-P)
     }
-    const Big hh = mulMod(h, h, p);
-    const Big i = mulMod(bigU32(4), hh, p);
-    const Big j = mulMod(h, i, p);
-    const Big r = mulMod(bigU32(2), subMod(s2, P.y, p), p);
-    const Big v = mulMod(P.x, i, p);
+    const Fe hh = feMul(h, h);
+    const Fe i = feMul(feSmall(4), hh);
+    const Fe j = feMul(h, i);
+    const Fe r = feMul(feSmall(2), feSub(s2, P.y));
+    const Fe v = feMul(P.x, i);
     EcJac R; R.inf = false;
-    R.x = subMod(subMod(mulMod(r, r, p), j, p), mulMod(bigU32(2), v, p), p);
-    R.y = subMod(mulMod(r, subMod(v, R.x, p), p),
-                 mulMod(bigU32(2), mulMod(P.y, j, p), p), p);
-    R.z = mulMod(mulMod(bigU32(2), P.z, p), h, p);
+    R.x = feSub(feSub(feMul(r, r), j), feMul(feSmall(2), v));
+    R.y = feSub(feMul(r, feSub(v, R.x)),
+                feMul(feSmall(2), feMul(P.y, j)));
+    R.z = feMul(feMul(feSmall(2), P.z), h);
     return R;
+}
+static EcJac ecAddAffine(const EcJac& P, const Big& qx, const Big& qy) {
+    return ecAddAffineFe(P, feFromBig(qx), feFromBig(qy));
 }
 static bool ecToAffine(const EcJac& P, Big& x, Big& y) {
     if (P.inf) return false;
     Big zinv;
-    if (!modInverse(P.z, ecP(), zinv)) return false;
-    const Big zinv2 = mulMod(zinv, zinv, ecP());
-    x = mulMod(P.x, zinv2, ecP());
-    y = mulMod(P.y, mulMod(zinv2, zinv, ecP()), ecP());
+    if (!modInverse(feToBig(P.z), ecP(), zinv)) return false;
+    const Fe zi = feFromBig(zinv);
+    const Fe zinv2 = feMul(zi, zi);
+    x = feToBig(feMul(P.x, zinv2));
+    y = feToBig(feMul(P.y, feMul(zinv2, zi)));
     return true;
 }
 static EcJac ecScalarMult(const Big& k, const Big& qx, const Big& qy) {
     EcJac R;
+    const Fe fx = feFromBig(qx), fy = feFromBig(qy);
     const std::vector<uint8_t> kb = k.toBE();
     for (size_t i = 0; i < kb.size() * 8; ++i) {
         R = ecDouble(R);
-        if ((kb[i / 8] >> (7 - (i % 8))) & 1) R = ecAddAffine(R, qx, qy);
+        if ((kb[i / 8] >> (7 - (i % 8))) & 1)
+            R = ecAddAffineFe(R, fx, fy);
     }
     return R;
 }
@@ -825,6 +1083,148 @@ static bool ecdsaVerify(const std::vector<uint8_t>& hash,
 static std::vector<uint8_t> signHash(const SigningKey& key,
                                      const std::vector<uint8_t>& hash) {
     return key.ec ? ecdsaSign(hash, key.ecPriv) : rsaSign(hash, key);
+}
+
+// ---------------------------------------------------------------------------
+// Incremental packaging cache (2026-12-16).
+//
+// A one-line edit used to repay the whole package+sign stage
+// (~360-520 ms on the template): deflating every entry with
+// the optimal-parse encoder, three deterministic signatures
+// (v1/v2/v3 -- any content change moves all three signed
+// digests, so re-signing changed content is mandatory), and
+// the full self-verify. What can be reused exactly, with
+// byte-identical output, is everything keyed by content that
+// did not change:
+//
+//   * per-entry stored bytes + CRC, keyed by the entry's
+//     SHA-256 (the same digest MANIFEST.MF carries, computed
+//     once and shared). An unchanged manifest/dex/resource
+//     skips deflate and its inflate round-trip; the changed
+//     entry still deflates from scratch, because the optimal
+//     parse is a global function of the entry bytes and a
+//     block-reuse stream would not be the one-shot stream.
+//   * signatures, keyed by certificate + signed digest.
+//     Signing is deterministic (RSA PKCS#1 v1.5, RFC 6979
+//     ECDSA), so a repeated signed digest (revert, rebuild
+//     after the whole-APK package cache was evicted) reuses
+//     the exact signature bytes instead of re-signing.
+//   * the ZIP file itself: the assembled APK is diffed
+//     against the file already at the output path and only
+//     the changed ranges are written (see
+//     writeApkIncremental below).
+//
+// Entries live in the caller's cache directory as
+// pkg-entry-<key>.bin / pkg-sig-<key>.bin next to the other
+// build-t-apk cache units. The key mixes in a caller salt
+// (the compiler binary hash) so a deflate/signing change
+// orphans old entries instead of trusting them. Every file
+// carries a SHA-256 tag of its payload; a missing, corrupt
+// or mismatched entry is a miss and the unit recomputes --
+// the cache is an accelerator, never a correctness input.
+// The full self-verify still runs on the assembled APK, so
+// even a forged-but-tagged entry cannot ship unverified.
+struct PkgCache {
+    std::string dir;   // empty = disabled (one-shot callers)
+    std::string salt;  // compiler identity, mixed into keys
+    int entryHits = 0, entryMisses = 0;
+    int sigHits = 0, sigMisses = 0;
+    bool enabled() const { return !dir.empty(); }
+};
+
+static std::string pkgHex(const std::vector<uint8_t>& d) {
+    static const char* hex = "0123456789abcdef";
+    std::string s;
+    s.reserve(d.size() * 2);
+    for (uint8_t b : d) { s.push_back(hex[b >> 4]); s.push_back(hex[b & 15]); }
+    return s;
+}
+static std::vector<uint8_t> pkgSha256(const uint8_t* p, size_t n) {
+    SHA256 md;
+    md.upd(p, n);
+    return md.fin();
+}
+static std::vector<uint8_t> pkgSha256(const std::string& s) {
+    return pkgSha256(reinterpret_cast<const uint8_t*>(s.data()), s.size());
+}
+
+// Cache file: "ASTER-PKG-CACHE-1\n" + 64-hex payload tag +
+// "\n" + payload. Returns false on any doubt (missing,
+// truncated, bad magic, tag mismatch): the caller recomputes.
+static bool pkgCacheLoad(const std::string& path,
+                         std::vector<uint8_t>& payload) {
+    std::FILE* in = std::fopen(path.c_str(), "rb");
+    if (!in) return false;
+    std::vector<uint8_t> all;
+    uint8_t chunk[65536];
+    size_t got;
+    while ((got = std::fread(chunk, 1, sizeof(chunk), in)) > 0)
+        all.insert(all.end(), chunk, chunk + got);
+    const bool ok = std::feof(in) != 0;
+    std::fclose(in);
+    static const char kMagic[] = "ASTER-PKG-CACHE-1\n";
+    const size_t headerLen = sizeof(kMagic) - 1 + 65;
+    if (!ok || all.size() < headerLen ||
+        std::memcmp(all.data(), kMagic, sizeof(kMagic) - 1) != 0 ||
+        all[headerLen - 1] != '\n')
+        return false;
+    payload.assign(all.begin() + (long)headerLen, all.end());
+    const std::string tag(
+        reinterpret_cast<const char*>(all.data()) + sizeof(kMagic) - 1, 64);
+    if (pkgHex(pkgSha256(payload.data(), payload.size())) != tag) {
+        payload.clear();
+        return false;
+    }
+    return true;
+}
+static void pkgCacheStore(const std::string& dir, const std::string& path,
+                          const std::vector<uint8_t>& payload) {
+    if (!makeDirs(dir)) return;
+    const std::string tmp =
+        path + ".tmp" + std::to_string((long)::getpid());
+    {
+        std::FILE* out = std::fopen(tmp.c_str(), "wb");
+        if (!out) return;
+        const std::string header = "ASTER-PKG-CACHE-1\n" +
+            pkgHex(pkgSha256(payload.data(), payload.size())) + "\n";
+        bool ok = std::fwrite(header.data(), 1, header.size(), out) ==
+                      header.size() &&
+                  (payload.empty() ||
+                   std::fwrite(payload.data(), 1, payload.size(), out) ==
+                       payload.size());
+        if (std::fclose(out) != 0) ok = false;
+        if (!ok) { std::remove(tmp.c_str()); return; }
+    }
+    if (std::rename(tmp.c_str(), path.c_str()) != 0)
+        std::remove(tmp.c_str());
+}
+
+// signHash through the signature cache. The key covers the
+// certificate (which fixes the public key; a private key
+// that does not match it produces signatures the self-verify
+// rejects either way) and the exact digest being signed, so
+// a hit is byte-identical to re-signing deterministically.
+static std::vector<uint8_t> signHashCached(PkgCache& cache,
+                                           const SigningKey& key,
+                                           const std::vector<uint8_t>& hash) {
+    if (!cache.enabled()) return signHash(key, hash);
+    std::string material = "pkg-sig-v1|" + cache.salt + "|" +
+        std::string(kVersion) + "|" + (key.ec ? "ec" : "rsa") + "|";
+    material.append(reinterpret_cast<const char*>(key.certDER.data()),
+                    key.certDER.size());
+    material.push_back('|');
+    material.append(reinterpret_cast<const char*>(hash.data()), hash.size());
+    const std::string path = cache.dir + "/pkg-sig-" +
+        pkgHex(pkgSha256(material)) + ".bin";
+    std::vector<uint8_t> sig;
+    if (pkgCacheLoad(path, sig) && !sig.empty() && sig.size() <= 8192) {
+        ++cache.sigHits;
+        return sig;
+    }
+    ++cache.sigMisses;
+    sig = signHash(key, hash);
+    pkgCacheStore(cache.dir, path, sig);
+    return sig;
 }
 
 // RSA modulus and public exponent out of a SubjectPublicKeyInfo.
@@ -2304,37 +2704,51 @@ inline void codeLengths(const uint32_t* freq, int n, int maxLen,
     if (used == 0) return;
     if (used == 1) { lengths[lastUsed] = 1; return; }
     // Leaves sorted by (frequency, symbol) for determinism.
-    struct Item { uint64_t weight; std::vector<int> syms; };
-    std::vector<Item> leaves;
+    // Items are arena nodes (leaf symbol, or a package of two
+    // earlier nodes): the previous form carried a symbol
+    // vector per item and copied it on every merge round,
+    // which made codeLengths -- called three times per
+    // emitted block, and emit trials emit many blocks --
+    // mostly allocation. The pairing, merge order and
+    // tie-breaking below are unchanged, so the lengths are
+    // identical; only the representation is cheaper.
+    struct Node { uint64_t weight; int sym; int left; int right; };
+    std::vector<Node> arena;
+    arena.reserve(size_t(used) * size_t(maxLen));
+    std::vector<int> leaves;
     for (int i = 0; i < n; i++)
-        if (freq[i]) leaves.push_back({freq[i], {i}});
+        if (freq[i]) {
+            leaves.push_back((int)arena.size());
+            arena.push_back({freq[i], i, -1, -1});
+        }
     std::sort(leaves.begin(), leaves.end(),
-              [](const Item& a, const Item& b) {
-                  if (a.weight != b.weight) return a.weight < b.weight;
-                  return a.syms[0] < b.syms[0];
+              [&](int a, int b) {
+                  if (arena[a].weight != arena[b].weight)
+                      return arena[a].weight < arena[b].weight;
+                  return arena[a].sym < arena[b].sym;
               });
-    std::vector<Item> cur = leaves;
+    std::vector<int> cur = leaves;
     for (int iter = 1; iter < maxLen; iter++) {
-        std::vector<Item> packages;
+        std::vector<int> packages;
+        packages.reserve(cur.size() / 2);
         for (size_t i = 0; i + 1 < cur.size(); i += 2) {
-            Item pkg;
-            pkg.weight = cur[i].weight + cur[i + 1].weight;
-            pkg.syms = cur[i].syms;
-            pkg.syms.insert(pkg.syms.end(), cur[i + 1].syms.begin(),
-                            cur[i + 1].syms.end());
-            packages.push_back(std::move(pkg));
+            packages.push_back((int)arena.size());
+            arena.push_back({arena[cur[i]].weight +
+                                 arena[cur[i + 1]].weight,
+                             -1, cur[i], cur[i + 1]});
         }
         // Merge leaves and packages by weight (leaves first on
         // ties, keeping the result deterministic).
-        std::vector<Item> next;
+        std::vector<int> next;
+        next.reserve(leaves.size() + packages.size());
         size_t a = 0, b = 0;
         while (a < leaves.size() || b < packages.size()) {
             if (b == packages.size() ||
                 (a < leaves.size() &&
-                 leaves[a].weight <= packages[b].weight))
+                 arena[leaves[a]].weight <= arena[packages[b]].weight))
                 next.push_back(leaves[a++]);
             else
-                next.push_back(std::move(packages[b++]));
+                next.push_back(packages[b++]);
         }
         cur = std::move(next);
     }
@@ -2342,8 +2756,20 @@ inline void codeLengths(const uint32_t* freq, int n, int maxLen,
     // code length is its occurrence count across them.
     size_t take = size_t(2 * used - 2);
     if (take > cur.size()) take = cur.size();
-    for (size_t i = 0; i < take; i++)
-        for (int sym : cur[i].syms) lengths[sym]++;
+    std::vector<int> stack;
+    for (size_t i = 0; i < take; i++) {
+        stack.push_back(cur[i]);
+        while (!stack.empty()) {
+            const Node& node = arena[stack.back()];
+            stack.pop_back();
+            if (node.sym >= 0) {
+                lengths[node.sym]++;
+            } else {
+                stack.push_back(node.left);
+                stack.push_back(node.right);
+            }
+        }
+    }
 }
 
 // Canonical codes (bit-reversed for the LSB-first writer).
@@ -2399,10 +2825,11 @@ inline int distCode(int dist, int& extraVal) {
     return code;
 }
 
-inline void emitBlock(BitWriter& bw, const std::vector<Symbol>& syms,
+inline void emitBlock(BitWriter& bw, const Symbol* syms, size_t symCount,
                       bool finalBlock) {
     uint32_t litFreq[288] = {}, distFreq[30] = {};
-    for (const Symbol& s : syms) {
+    for (size_t si = 0; si < symCount; ++si) {
+        const Symbol& s = syms[si];
         litFreq[s.lit]++;
         if (s.lit >= 257) distFreq[s.dist]++;
     }
@@ -2421,7 +2848,8 @@ inline void emitBlock(BitWriter& bw, const std::vector<Symbol>& syms,
     for (int i = 0; i < 30; i++) fixedDist[i] = 5;
     auto dataBits = [&](const uint8_t* ll, const uint8_t* dl) {
         uint64_t total = ll[256];
-        for (const Symbol& s : syms) {
+        for (size_t si = 0; si < symCount; ++si) {
+            const Symbol& s = syms[si];
             total += ll[s.lit];
             if (s.lit >= 257)
                 total += kLenExtra[s.lit - 257] + dl[s.dist] +
@@ -2491,7 +2919,8 @@ inline void emitBlock(BitWriter& bw, const std::vector<Symbol>& syms,
         uint32_t litCode[288], distCodeArr[30];
         canonicalCodes(fixedLit, 288, litCode);
         canonicalCodes(fixedDist, 30, distCodeArr);
-        for (const Symbol& s : syms) {
+        for (size_t si = 0; si < symCount; ++si) {
+            const Symbol& s = syms[si];
             bw.bits(litCode[s.lit], fixedLit[s.lit]);
             if (s.lit >= 257) {
                 if (kLenExtra[s.lit - 257])
@@ -2518,7 +2947,8 @@ inline void emitBlock(BitWriter& bw, const std::vector<Symbol>& syms,
     uint32_t litCode[288], distCodeArr[30];
     canonicalCodes(litLen, 288, litCode);
     canonicalCodes(distLen, 30, distCodeArr);
-    for (const Symbol& s : syms) {
+    for (size_t si = 0; si < symCount; ++si) {
+        const Symbol& s = syms[si];
         bw.bits(litCode[s.lit], litLen[s.lit]);
         if (s.lit >= 257) {
             if (kLenExtra[s.lit - 257])
@@ -2533,12 +2963,37 @@ inline void emitBlock(BitWriter& bw, const std::vector<Symbol>& syms,
 
 // Compress one entry's bytes. Throws Error on any internal
 // inconsistency; the caller round-trips the result as well.
+//
+// Incremental parse reuse (2026-12-16): with a PkgCache, the
+// previous raw bytes for this entry name plus its greedy
+// symbol parse and per-position longest matches are cached
+// (pkg-deflate-<key>.bin). On a one-line edit only the
+// changed entry re-deflates, and its changed bytes sit in
+// one place: every greedy decision and longest match whose
+// lookahead (at most 258 bytes) ends before the first
+// differing byte is provably the same decision a fresh
+// parse of the new bytes makes, because findMatch reads
+// only the window behind the position and 258 bytes ahead
+// of it, and the hash chains at a symbol boundary are
+// exactly the inserts of all earlier positions. So the
+// greedy parse resumes at the last symbol boundary at
+// least 260 bytes before the first difference (chains
+// rebuilt by re-inserting the prefix, which is cheap), and
+// longest matches before that limit are reused; the DP
+// repricing and block-split emission still run over the
+// whole entry, since Huffman lengths are global. The
+// emitted stream is therefore byte-identical to a fresh
+// compress() of the same bytes -- this is reuse of parse
+// work, not a different (block-structured) stream. A
+// missing/corrupt cache file is a fresh parse.
 inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
-                                     const std::string& what) {
+                                     const std::string& what,
+                                     PkgCache* cache = nullptr,
+                                     size_t* reuseOut = nullptr) {
     if (n == 0) {
         // One final fixed block: end-of-block only.
         BitWriter bw;
-        emitBlock(bw, {}, true);
+        emitBlock(bw, nullptr, 0, true);
         bw.finish();
         return bw.out;
     }
@@ -2594,11 +3049,137 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
     std::vector<Symbol> syms;
     syms.reserve(65536);
     size_t i = 0;
+    // Parse-cache state (see header comment). matchReuse
+    // counts leading positions whose cached longest match
+    // is reused in the optimal pass below.
+    const bool parseCache = cache && cache->enabled() && optimal &&
+                            n >= 8192;
+    std::string parseCachePath;
+    std::vector<int> cachedMLen, cachedMDist;
+    size_t matchReuse = 0;
+    if (reuseOut) *reuseOut = 0;
+    if (parseCache) {
+        const std::string material = "pkg-deflate-v1|" + cache->salt +
+            "|" + std::string(kVersion) + "|" + what;
+        parseCachePath = cache->dir + "/pkg-deflate-" +
+            pkgHex(pkgSha256(material)) + ".bin";
+        std::vector<uint8_t> payload;
+        if (pkgCacheLoad(parseCachePath, payload)) {
+            // Payload: u64 rawSize, raw, u64 symCount,
+            // symCount x (lit,dist,lenExtra,distExtra u16,
+            // endOffset u32), u64 matchCount,
+            // matchCount x (mLen,mDist i32). All LE.
+            auto rd64 = [&](size_t at) -> uint64_t {
+                uint64_t v = 0;
+                for (int k = 0; k < 8; ++k)
+                    v |= (uint64_t)payload[at + k] << (8 * k);
+                return v;
+            };
+            bool ok = payload.size() >= 16;
+            uint64_t oldSize = 0, symCount = 0, matchCount = 0;
+            size_t at = 0;
+            if (ok) {
+                oldSize = rd64(at); at += 8;
+                ok = oldSize <= 262144 &&
+                     payload.size() >= at + oldSize + 8;
+            }
+            const uint8_t* oldRaw = ok ? payload.data() + at : nullptr;
+            if (ok) {
+                at += (size_t)oldSize;
+                symCount = rd64(at); at += 8;
+                ok = symCount <= oldSize &&
+                     payload.size() >= at + symCount * 12 + 8;
+            }
+            std::vector<Symbol> oldSyms;
+            std::vector<uint32_t> oldEnds;
+            if (ok) {
+                uint32_t prevEnd = 0;
+                for (uint64_t k = 0; k < symCount && ok; ++k) {
+                    auto rd16 = [&](size_t o) -> uint16_t {
+                        return (uint16_t)(payload[o] |
+                                          (payload[o + 1] << 8));
+                    };
+                    Symbol sym{rd16(at), rd16(at + 2), rd16(at + 4),
+                               rd16(at + 6)};
+                    uint32_t end = 0;
+                    for (int j = 0; j < 4; ++j)
+                        end |= (uint32_t)payload[at + 8 + j] << (8 * j);
+                    at += 12;
+                    uint32_t len = 0;
+                    if (sym.lit < 256) {
+                        len = 1;
+                        ok = prevEnd < oldSize &&
+                             oldRaw[prevEnd] == sym.lit;
+                    } else if (sym.lit >= 257 && sym.lit <= 285 &&
+                               sym.dist <= 29) {
+                        len = (uint32_t)kLenBase[sym.lit - 257] +
+                              sym.lenExtraVal;
+                        ok = len >= 3 && len <= 258;
+                    } else {
+                        ok = false;
+                    }
+                    ok = ok && end == prevEnd + len && end <= oldSize;
+                    prevEnd = end;
+                    oldSyms.push_back(sym);
+                    oldEnds.push_back(end);
+                }
+                ok = ok && prevEnd == oldSize;
+            }
+            if (ok) {
+                matchCount = rd64(at); at += 8;
+                ok = matchCount == oldSize &&
+                     payload.size() == at + matchCount * 8;
+            }
+            if (ok) {
+                cachedMLen.assign((size_t)matchCount, 0);
+                cachedMDist.assign((size_t)matchCount, 0);
+                for (uint64_t k = 0; k < matchCount && ok; ++k) {
+                    int32_t ml = 0, md = 0;
+                    for (int j = 0; j < 4; ++j) {
+                        ml |= (int32_t)payload[at + j] << (8 * j);
+                        md |= (int32_t)payload[at + 4 + j] << (8 * j);
+                    }
+                    at += 8;
+                    ok = (ml == 0 || (ml >= 3 && ml <= 258)) &&
+                         md >= 0 && md <= 32768 &&
+                         (ml < 3 || md >= 1);
+                    cachedMLen[(size_t)k] = ml;
+                    cachedMDist[(size_t)k] = md;
+                }
+            }
+            if (ok) {
+                const size_t common =
+                    std::min<size_t>(n, (size_t)oldSize);
+                size_t diff = 0;
+                while (diff < common && oldRaw[diff] == p[diff])
+                    ++diff;
+                const size_t limit = diff > 260 ? diff - 260 : 0;
+                size_t resume = 0, resumeSyms = 0;
+                while (resumeSyms < oldEnds.size() &&
+                       oldEnds[resumeSyms] <= limit) {
+                    resume = oldEnds[resumeSyms];
+                    ++resumeSyms;
+                }
+                if (resume > 0) {
+                    syms.assign(oldSyms.begin(),
+                                oldSyms.begin() + (long)resumeSyms);
+                    for (size_t pos = 0; pos < resume; ++pos)
+                        insert(pos);
+                    i = resume;
+                    if (reuseOut) *reuseOut = resume;
+                }
+                matchReuse = std::min(limit, common);
+            } else {
+                cachedMLen.clear();
+                cachedMDist.clear();
+            }
+        }
+    }
     int pendingLen = 0, pendingDist = 0;
     bool havePending = false;
     auto flushBlock = [&](bool finalBlock) {
         if (optimal && !finalBlock) return;  // keep whole parse
-        emitBlock(bw, syms, finalBlock);
+        emitBlock(bw, syms.data(), syms.size(), finalBlock);
         syms.clear();
     };
     while (i < n) {
@@ -2664,15 +3245,11 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
         emitBest = [&](BitWriter& w, const Symbol* s, size_t cnt,
                        bool finalBlock, int depth) {
             if (cnt < 4096 || depth >= 3) {
-                std::vector<Symbol> v(s, s + cnt);
-                emitBlock(w, v, finalBlock);
+                emitBlock(w, s, cnt, finalBlock);
                 return;
             }
             BitWriter whole = w;
-            {
-                std::vector<Symbol> v(s, s + cnt);
-                emitBlock(whole, v, finalBlock);
-            }
+            emitBlock(whole, s, cnt, finalBlock);
             BitWriter split = w;
             emitBest(split, s, cnt / 2, false, depth + 1);
             emitBest(split, s + cnt / 2, cnt - cnt / 2, finalBlock,
@@ -2695,12 +3272,19 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
     // length the longest match admits. Only a strictly smaller
     // emitted stream replaces the greedy one (fail-closed: the
     // caller also round-trips through inflate before signing).
+    std::vector<int> mLen, mDist;
     {
         std::fill(head.begin(), head.end(), -1);
         std::fill(prev.begin(), prev.end(), -1);
-        std::vector<int> mLen(n, 0), mDist(n, 0);
+        mLen.assign(n, 0);
+        mDist.assign(n, 0);
         for (size_t pos = 0; pos < n; pos++) {
-            findMatch(pos, mLen[pos], mDist[pos]);
+            if (pos < matchReuse) {
+                mLen[pos] = cachedMLen[pos];
+                mDist[pos] = cachedMDist[pos];
+            } else {
+                findMatch(pos, mLen[pos], mDist[pos]);
+            }
             insert(pos);
         }
         auto lengthsOf = [&](const std::vector<Symbol>& v,
@@ -2732,6 +3316,15 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
         for (int iter = 0; iter < 2; iter++) {
             uint8_t litLen[288], distLen[30];
             lengthsOf(cur, litLen, distLen);
+            // Match cost by length, priced once per iteration
+            // (the inner DP loop used to re-derive the length
+            // code with a linear scan for every candidate).
+            int lenCost[259];
+            for (int len = 3; len <= 258; len++) {
+                int lev;
+                const int lc = lengthCode(len, lev);
+                lenCost[len] = litLen[lc] + kLenExtra[lc - 257];
+            }
             std::vector<int> cost(n + 1, 0), choiceLen(n, 0);
             for (size_t pos = n; pos-- > 0;) {
                 int bestCost = litLen[p[pos]] + cost[pos + 1];
@@ -2742,10 +3335,8 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
                     int dc = distCode(mDist[pos], dev);
                     int distCost = distLen[dc] + kDistExtra[dc];
                     for (int len = 3; len <= maxL; len++) {
-                        int lev;
-                        int lc = lengthCode(len, lev);
-                        int c = litLen[lc] + kLenExtra[lc - 257] +
-                                distCost + cost[pos + size_t(len)];
+                        int c = lenCost[len] + distCost +
+                                cost[pos + size_t(len)];
                         if (c < bestCost) {
                             bestCost = c;
                             bestLen = len;
@@ -2779,6 +3370,43 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
     if (best.empty())
         throw Error("build-apk: deflate of " + what +
                     " produced no output");
+    if (parseCache) {
+        // Record this parse for the next edit of the same
+        // entry (format documented at the load site).
+        std::vector<uint8_t> payload;
+        auto put64 = [&](uint64_t v) {
+            for (int k = 0; k < 8; ++k)
+                payload.push_back((uint8_t)(v >> (8 * k)));
+        };
+        auto put32 = [&](uint32_t v) {
+            for (int k = 0; k < 4; ++k)
+                payload.push_back((uint8_t)(v >> (8 * k)));
+        };
+        auto put16 = [&](uint16_t v) {
+            payload.push_back((uint8_t)v);
+            payload.push_back((uint8_t)(v >> 8));
+        };
+        put64(n);
+        payload.insert(payload.end(), p, p + n);
+        put64(syms.size());
+        uint32_t end = 0;
+        for (const Symbol& sym : syms) {
+            end += sym.lit < 256
+                ? 1
+                : (uint32_t)kLenBase[sym.lit - 257] + sym.lenExtraVal;
+            put16(sym.lit);
+            put16(sym.dist);
+            put16(sym.lenExtraVal);
+            put16(sym.distExtraVal);
+            put32(end);
+        }
+        put64(mLen.size());
+        for (size_t pos = 0; pos < mLen.size(); ++pos) {
+            put32((uint32_t)mLen[pos]);
+            put32((uint32_t)mDist[pos]);
+        }
+        pkgCacheStore(cache->dir, parseCachePath, payload);
+    }
     return best;
 }
 
@@ -3016,7 +3644,8 @@ static std::vector<uint8_t> centralHeader(const std::string& name, uint32_t crc,
 namespace APKv3 {
 // Defined after APKv2: the v3 pair builder reuses APKv2's lp/lpseq/lppairs.
 static std::vector<uint8_t> signingPair(const std::vector<uint8_t>& contentDigest,
-                                        const SigningKey& key, uint32_t minSdk);
+                                        const SigningKey& key, uint32_t minSdk,
+                                        PkgCache& cache);
 } // namespace APKv3
 namespace APKv2 {
 static constexpr uint32_t kBlockId = 0x7109871a;
@@ -3086,7 +3715,8 @@ static std::vector<uint8_t> contentDigest(const std::vector<Seg>& segs) {
 // drift from the certificate.
 static std::vector<uint8_t> signingBlock(const std::vector<uint8_t>& contentDigest,
                                          const SigningKey& key, uint32_t minSdk,
-                                         bool includeV2, bool includeV3) {
+                                         bool includeV2, bool includeV3,
+                                         PkgCache& cache) {
     const std::vector<uint8_t> digests = lppairs({{signAlgId(key), contentDigest}});
     const std::vector<uint8_t> certificates = lpseq({key.certDER});
     // v3 is now emitted alongside v2, so this is not "no v3" any more. The
@@ -3097,7 +3727,7 @@ static std::vector<uint8_t> signingBlock(const std::vector<uint8_t>& contentDige
     const std::vector<uint8_t> attributes;
     const std::vector<uint8_t> signedData = lpseq({digests, certificates, attributes, {}});
     SHA256 sd; sd.upd(signedData.data(), signedData.size());
-    const std::vector<uint8_t> sig = signHash(key, sd.fin());
+    const std::vector<uint8_t> sig = signHashCached(cache, key, sd.fin());
     const std::vector<uint8_t> signatures = lppairs({{signAlgId(key), sig}});
     const std::vector<uint8_t> signer = lpseq({signedData, signatures, key.spki});
     const std::vector<uint8_t> v2 = lp(lpseq({signer}));
@@ -3111,7 +3741,7 @@ static std::vector<uint8_t> signingBlock(const std::vector<uint8_t>& contentDige
     // v3 follows v2 in the same block (apksigner's order), carrying the same
     // content digest and certificate.
     if (includeV3) {
-        const std::vector<uint8_t> v3pair = APKv3::signingPair(contentDigest, key, minSdk);
+        const std::vector<uint8_t> v3pair = APKv3::signingPair(contentDigest, key, minSdk, cache);
         pair.insert(pair.end(), v3pair.begin(), v3pair.end());
     }
 
@@ -3153,7 +3783,8 @@ static constexpr uint32_t kMaxSdk = 0x7fffffff;
 // content digest the v2 pair carries. The signature algorithm is the same
 // deterministic 0x0103 as v2, so builds stay reproducible.
 static std::vector<uint8_t> signingPair(const std::vector<uint8_t>& contentDigest,
-                                        const SigningKey& key, uint32_t minSdk) {
+                                        const SigningKey& key, uint32_t minSdk,
+                                        PkgCache& cache) {
     const std::vector<uint8_t> digests = APKv2::lppairs({{APKv2::signAlgId(key), contentDigest}});
     const std::vector<uint8_t> certificates = APKv2::lpseq({key.certDER});
     const std::vector<uint8_t> attributes;      // single key, no rotation
@@ -3168,7 +3799,7 @@ static std::vector<uint8_t> signingPair(const std::vector<uint8_t>& contentDiges
     put32(signedData, kMaxSdk);
     appendLp(attributes);
     SHA256 sd; sd.upd(signedData.data(), signedData.size());
-    const std::vector<uint8_t> sig = signHash(key, sd.fin());
+    const std::vector<uint8_t> sig = signHashCached(cache, key, sd.fin());
     const std::vector<uint8_t> signatures = APKv2::lppairs({{APKv2::signAlgId(key), sig}});
     std::vector<uint8_t> signer;
     auto appendSignerLp = [&](const std::vector<uint8_t>& d) {
@@ -4356,6 +4987,99 @@ static std::string signSchemeList(const SignSchemes& sc) {
     return o;
 }
 
+// Incremental ZIP update (2026-12-16): write the assembled
+// APK over whatever already sits at the output path, but
+// only the byte ranges that actually changed. A one-line
+// edit rebuilds to the same output path in the edit loop;
+// the unchanged prefix entries, central directory records
+// for unchanged entries and most of the signing block are
+// already on disk byte for byte, so rewriting the whole
+// file is wasted I/O (and, on a large APK, the dominant
+// write cost). The result is byte-identical to a whole-file
+// write: ranges are computed by diffing against the current
+// file contents, gaps of at most 4 KiB are coalesced into
+// the neighbouring range (one pwrite beats two), and a size
+// change ends in ftruncate. A missing output is the
+// degenerate one-range case. Errors fail closed exactly
+// like the old whole-file write (a full disk or /dev/full
+// still returns false, never a truncated success); a crash
+// mid-update can leave a torn file, as the old
+// truncate-and-write could -- the next build diffs against
+// whatever is there and repairs it.
+static bool writeApkIncremental(const std::string& out,
+                                const std::vector<uint8_t>& apk,
+                                size_t& rangesOut, size_t& bytesOut) {
+    rangesOut = 0;
+    bytesOut = 0;
+    const int fd = ::open(out.c_str(), O_RDWR | O_CREAT, 0666);
+    if (fd < 0) return false;
+    struct stat st;
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        // Not a regular file (e.g. /dev/full): fall back to a
+        // plain sequential write so the error surfaces the
+        // same way it did before incremental writes.
+        size_t done = 0;
+        while (done < apk.size()) {
+            const ssize_t w = ::write(fd, apk.data() + done,
+                                      apk.size() - done);
+            if (w <= 0) { ::close(fd); return false; }
+            done += (size_t)w;
+        }
+        rangesOut = apk.empty() ? 0 : 1;
+        bytesOut = apk.size();
+        return ::close(fd) == 0;
+    }
+    const size_t oldSize = (size_t)st.st_size;
+    const size_t overlap = std::min(oldSize, apk.size());
+    std::vector<uint8_t> old(overlap);
+    size_t readDone = 0;
+    while (readDone < overlap) {
+        const ssize_t r = ::pread(fd, old.data() + readDone,
+                                  overlap - readDone, (off_t)readDone);
+        if (r <= 0) { ::close(fd); return false; }
+        readDone += (size_t)r;
+    }
+    // Diff ranges over the overlap, coalescing small gaps;
+    // a grown tail is one final range.
+    std::vector<std::pair<size_t, size_t>> ranges;
+    size_t i = 0;
+    while (i < overlap) {
+        if (old[i] == apk[i]) { ++i; continue; }
+        const size_t begin = i;
+        size_t end = i + 1;
+        size_t gap = 0;
+        for (size_t j = i + 1; j < overlap; ++j) {
+            if (old[j] != apk[j]) { end = j + 1; gap = 0; }
+            else if (++gap > 4096) break;
+        }
+        ranges.emplace_back(begin, end);
+        i = end;
+    }
+    if (apk.size() > overlap) {
+        if (!ranges.empty() && ranges.back().second == overlap)
+            ranges.back().second = apk.size();
+        else
+            ranges.emplace_back(overlap, apk.size());
+    }
+    for (const auto& range : ranges) {
+        size_t done = range.first;
+        while (done < range.second) {
+            const ssize_t w = ::pwrite(fd, apk.data() + done,
+                                       range.second - done, (off_t)done);
+            if (w <= 0) { ::close(fd); return false; }
+            done += (size_t)w;
+        }
+        bytesOut += range.second - range.first;
+    }
+    rangesOut = ranges.size();
+    if (oldSize != apk.size() &&
+        ::ftruncate(fd, (off_t)apk.size()) != 0) {
+        ::close(fd);
+        return false;
+    }
+    return ::close(fd) == 0;
+}
+
 int buildApk(const std::string& out, const std::string& pkg, const std::string& libname,
                     const std::string& abi, const std::vector<uint8_t>& so, int minSdk, int targetSdk,
                     const std::string& label, int verCode, const std::string& verName,
@@ -4458,6 +5182,35 @@ int buildApk(const std::string& out, const std::string& pkg, const std::string& 
         if(verbose)std::cout<<"aster: verbose: build-apk: "<<what<<" in "<<msSince(phaseStart)<<" ms\n"<<std::flush;
         phaseStart=std::chrono::steady_clock::now();
     };
+    // ASTER_TIMING=1 package/sign split (2026-12-16): the
+    // build-t-apk stage timer reports package+sign as one
+    // number; these marks split it into prep / entries
+    // (deflate) / v1 sign / v2+v3 sign / self-verify /
+    // write, in the same format, totalled from buildApk
+    // entry. Diagnostic only, off by default.
+    const bool pkgTiming = [] {
+        const char* e = std::getenv("ASTER_TIMING");
+        return e && std::string(e) == "1";
+    }();
+    auto pkgStart = std::chrono::steady_clock::now();
+    auto pkgLast = pkgStart;
+    auto pkgMark = [&](const char* stage) {
+        if (!pkgTiming) return;
+        const auto now = std::chrono::steady_clock::now();
+        const double ms =
+            std::chrono::duration<double, std::milli>(now - pkgLast).count();
+        const double tot =
+            std::chrono::duration<double, std::milli>(now - pkgStart).count();
+        std::fprintf(stderr, "aster timing: %-24s %9.1f ms (total %9.1f ms)\n",
+                     stage, ms, tot);
+        pkgLast = now;
+    };
+    PkgCache pkgCache;
+    pkgCache.dir = extras.entryCacheDir;
+    pkgCache.salt = extras.entryCacheSalt;
+    // Entry SHA-256 digests, computed once in append() and
+    // reused as the cache key and the MANIFEST.MF digest.
+    std::map<std::string, std::vector<uint8_t>> entryDigests;
     std::vector<uint8_t> soBytes=so;
     uint64_t strippedBytes=0;
     if(stripSymtab)strippedBytes=stripElfSymtab(soBytes);
@@ -4568,7 +5321,15 @@ int buildApk(const std::string& out, const std::string& pkg, const std::string& 
             throw Error("build-apk: refusing to write an unsafe ZIP entry name: " + name);
         if (!entryNames.insert(name).second)
             throw Error("build-apk: refusing to write a duplicate ZIP entry: " + name);
-        uint32_t crc=crc32(data.data(), data.size()); size_t off=apk.size();
+        const auto entryStart = std::chrono::steady_clock::now();
+        size_t off=apk.size();
+        // The entry digest is computed once here and reused
+        // as the incremental-cache key and (for content
+        // entries) the MANIFEST.MF SHA-256-Digest, instead of
+        // hashing every entry twice per build.
+        const std::vector<uint8_t> digest =
+            pkgSha256(data.data(), data.size());
+        entryDigests[name] = digest;
         // Default compression: deflate every entry except
         // resources.arsc, which the platform mmaps from the APK
         // (a compressed arsc is refused at install). An entry
@@ -4577,20 +5338,94 @@ int buildApk(const std::string& out, const std::string& pkg, const std::string& 
         // the standard per-entry choice, not an error fallback:
         // a compression failure or a round-trip mismatch is a
         // named build error and never silently stores.
+        const bool deflateEligible =
+            extras.compress && name != "resources.arsc" && !data.empty();
         std::vector<uint8_t> stored = data;
         uint16_t method = 0;
-        if (extras.compress && name != "resources.arsc" && !data.empty()) {
-            std::vector<uint8_t> packed =
-                Deflate::compress(data.data(), data.size(), name);
-            std::vector<uint8_t> round;
-            if (!Deflate::inflate(packed.data(), packed.size(), round) ||
-                round != data)
-                throw Error("build-apk: deflate round-trip mismatch for entry " + name +
-                            "; refusing to package");
-            if (packed.size() < data.size()) {
-                stored = std::move(packed);
-                method = 8;
+        uint32_t crc = 0;
+        bool cacheHit = false;
+        std::string cachePath;
+        if (pkgCache.enabled()) {
+            // Payload: method(1) crc32(4 LE) rawSize(8 LE)
+            // digest(32) stored bytes. The key covers the
+            // digest, the deflate eligibility (the same bytes
+            // as resources.arsc stay STORED) and the caller
+            // salt, so a hit is the exact stored form a fresh
+            // deflate of these bytes would produce.
+            const std::string material = "pkg-entry-v1|" + pkgCache.salt +
+                "|" + std::string(kVersion) + "|" +
+                (deflateEligible ? "deflate" : "stored") + "|" +
+                pkgHex(digest);
+            cachePath = pkgCache.dir + "/pkg-entry-" +
+                pkgHex(pkgSha256(material)) + ".bin";
+            std::vector<uint8_t> payload;
+            if (pkgCacheLoad(cachePath, payload) && payload.size() >= 45) {
+                const uint16_t m = payload[0];
+                uint32_t c = 0;
+                for (int k = 0; k < 4; ++k)
+                    c |= (uint32_t)payload[1 + k] << (8 * k);
+                uint64_t rawSize = 0;
+                for (int k = 0; k < 8; ++k)
+                    rawSize |= (uint64_t)payload[5 + k] << (8 * k);
+                const bool digestOk =
+                    std::memcmp(payload.data() + 13, digest.data(), 32) == 0;
+                std::vector<uint8_t> bytes(payload.begin() + 45,
+                                           payload.end());
+                if (digestOk && rawSize == data.size() &&
+                    ((m == 8 && deflateEligible &&
+                      bytes.size() < data.size()) ||
+                     (m == 0 && bytes == data))) {
+                    stored = std::move(bytes);
+                    method = m;
+                    crc = c;
+                    cacheHit = true;
+                    ++pkgCache.entryHits;
+                }
             }
+            if (!cacheHit) ++pkgCache.entryMisses;
+        }
+        size_t deflateReuse = 0;
+        if (!cacheHit) {
+            crc = crc32(data.data(), data.size());
+            if (deflateEligible) {
+                std::vector<uint8_t> packed = Deflate::compress(
+                    data.data(), data.size(), name,
+                    pkgCache.enabled() ? &pkgCache : nullptr,
+                    &deflateReuse);
+                std::vector<uint8_t> round;
+                if (!Deflate::inflate(packed.data(), packed.size(), round) ||
+                    round != data)
+                    throw Error("build-apk: deflate round-trip mismatch for entry " + name +
+                                "; refusing to package");
+                if (packed.size() < data.size()) {
+                    stored = std::move(packed);
+                    method = 8;
+                }
+            }
+            if (pkgCache.enabled()) {
+                std::vector<uint8_t> payload;
+                payload.push_back((uint8_t)method);
+                for (int k = 0; k < 4; ++k)
+                    payload.push_back((uint8_t)(crc >> (8 * k)));
+                for (int k = 0; k < 8; ++k)
+                    payload.push_back(
+                        (uint8_t)((uint64_t)data.size() >> (8 * k)));
+                payload.insert(payload.end(), digest.begin(), digest.end());
+                payload.insert(payload.end(), stored.begin(), stored.end());
+                pkgCacheStore(pkgCache.dir, cachePath, payload);
+            }
+        }
+        if (pkgTiming) {
+            const double ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - entryStart).count();
+            std::fprintf(stderr,
+                         "aster timing: pkg-entry %-24s %9.1f ms %s"
+                         " deflate-reuse %zu/%zu\n",
+                         name.c_str(), ms,
+                         pkgCache.enabled()
+                             ? (cacheHit ? "cache-hit" : "cache-miss")
+                             : "no-cache",
+                         deflateReuse, data.size());
         }
         // v0.23.55-dev: the shared-object entry must be aligned to the page size
         // so Android's 16 KB-page loader can mmap it straight out of the APK. The
@@ -4628,6 +5463,7 @@ int buildApk(const std::string& out, const std::string& pkg, const std::string& 
         apk.insert(apk.end(), lh.begin(), lh.end()); apk.insert(apk.end(), stored.begin(), stored.end());
         ZIP::Entry e; e.name=name; e.data=stored; e.crc=crc; e.offset=off; e.extra=extra; e.method=method; e.rawSize=data.size(); entries.push_back(e);
     };
+    pkgMark("pkg-prep");
     if (extras.omitArsc &&
         (!extras.omitIcon || labelAsReference ||
          !extraStrings.empty() || !extras.resources.empty() ||
@@ -4652,6 +5488,7 @@ int buildApk(const std::string& out, const std::string& pkg, const std::string& 
         append(name, extras.dexFiles[i], 4);
         dexNames.push_back(name);
     }
+    pkgMark("pkg-entries");
     phaseLog("assembled "+std::to_string(entries.size())+" ZIP entries");
     const SignSchemes schemes = resolveSignSchemes(minSdk, targetSdk, extras.signSchemes);
     if (key.ec && schemes.v1 && minSdk < 18)
@@ -4663,7 +5500,15 @@ int buildApk(const std::string& out, const std::string& pkg, const std::string& 
     // MANIFEST.MF and CERT.SF and identifies nothing the
     // certificate does not.
     std::string mf = "Manifest-Version: 1.0\r\n\r\n";
-    auto addMF=[&](const std::string& n, const std::vector<uint8_t>& d){ SHA256 s; s.upd(d.data(), d.size()); std::vector<uint8_t> h=s.fin(); mf += "Name: "+n+"\r\nSHA-256-Digest: "+b64(h)+"\r\n\r\n"; };
+    auto addMF=[&](const std::string& n, const std::vector<uint8_t>& d){
+        // Reuse the digest append() computed (it is also the
+        // incremental-cache key); only an entry that never
+        // went through append() is hashed here.
+        const auto it = entryDigests.find(n);
+        const std::vector<uint8_t> h = it != entryDigests.end()
+            ? it->second : pkgSha256(d.data(), d.size());
+        mf += "Name: "+n+"\r\nSHA-256-Digest: "+b64(h)+"\r\n\r\n";
+    };
     addMF("AndroidManifest.xml", manifest);
     if (!extras.omitIcon) addMF(iconPath, icon);
     if (!extras.omitArsc) addMF("resources.arsc", arsc);
@@ -4709,7 +5554,7 @@ int buildApk(const std::string& out, const std::string& pkg, const std::string& 
     std::vector<uint8_t> authContent; authContent.insert(authContent.end(), ctAttr.begin(), ctAttr.end()); authContent.insert(authContent.end(), mdAttr.begin(), mdAttr.end());
     std::vector<uint8_t> authSet=derSet(authContent);
     SHA256 sa; sa.upd(authSet.data(), authSet.size()); std::vector<uint8_t> authHash=sa.fin();
-    std::vector<uint8_t> sig=signHash(key, authHash);
+    std::vector<uint8_t> sig=signHashCached(pkgCache, key, authHash);
     std::vector<uint8_t> issuerSerial=derSeq(concat(issuer, derInt(serial)));
     std::vector<uint8_t> A1 = concat(concat(derInt(1), issuerSerial), algId(sha256oid));
     std::vector<uint8_t> B1 = concat(std::vector<uint8_t>{0xA0}, concat(derLen(authContent.size()), authContent));
@@ -4722,34 +5567,19 @@ int buildApk(const std::string& out, const std::string& pkg, const std::string& 
     std::vector<uint8_t> W1 = concat(concat(derOID(signedoid), std::vector<uint8_t>{0xA0}), concat(derLen(signedData.size()), signedData));
     std::vector<uint8_t> contentInfo=derSeq(W1);
     std::vector<uint8_t> certRsa=contentInfo;
-    auto appendSig=[&](const std::string& name, const std::vector<uint8_t>& data){
-        uint32_t crc=crc32(data.data(), data.size()); size_t off=apk.size();
-        // The v1 signature files compress like any other entry;
-        // their digests cover the uncompressed bytes (addMF above).
-        std::vector<uint8_t> stored = data;
-        uint16_t method = 0;
-        if (extras.compress && !data.empty()) {
-            std::vector<uint8_t> packed =
-                Deflate::compress(data.data(), data.size(), name);
-            std::vector<uint8_t> round;
-            if (!Deflate::inflate(packed.data(), packed.size(), round) ||
-                round != data)
-                throw Error("build-apk: deflate round-trip mismatch for entry " + name +
-                            "; refusing to package");
-            if (packed.size() < data.size()) {
-                stored = std::move(packed);
-                method = 8;
-            }
-        }
-        auto lh=ZIP::localHeader(name, crc, stored.size(), data.size(), method); apk.insert(apk.end(), lh.begin(), lh.end()); apk.insert(apk.end(), stored.begin(), stored.end());
-        ZIP::Entry e; e.name=name; e.data=stored; e.crc=crc; e.offset=off; e.method=method; e.rawSize=data.size(); entries.push_back(e);
-    };
+    // The v1 signature files compress like any other entry
+    // (through append(), so unchanged MF/SF/CERT bytes hit
+    // the incremental entry cache); their digests cover the
+    // uncompressed bytes (addMF above).
     // JAR naming: the PKCS#7 file's extension is the signature algorithm
     // (CERT.RSA / CERT.EC), which is how the v1 verifier finds it.
     const std::string sigName = key.ec ? "META-INF/CERT.EC" : "META-INF/CERT.RSA";
-    appendSig("META-INF/MANIFEST.MF", mfBytes); appendSig("META-INF/CERT.SF", sfBytes); appendSig(sigName, certRsa);
+    append("META-INF/MANIFEST.MF", mfBytes, 0);
+    append("META-INF/CERT.SF", sfBytes, 0);
+    append(sigName, certRsa, 0);
     phaseLog("signed v1 (MANIFEST.MF/CERT.SF/" + sigName.substr(9) + ")");
     }
+    pkgMark("pkg-sign-v1");
     std::vector<uint8_t> cd;
     for (auto& e : entries) { auto ch=ZIP::centralHeader(e.name, e.crc, e.data.size(), e.rawSize, e.method, e.offset, e.extra); cd.insert(cd.end(), ch.begin(), ch.end()); }
     size_t cdSize=cd.size();
@@ -4774,11 +5604,12 @@ int buildApk(const std::string& out, const std::string& pkg, const std::string& 
         std::vector<uint8_t> eocdForDigest = makeEocd((uint32_t)sbStart);
         std::vector<uint8_t> contentDigest = APKv2::contentDigest({
             {apk.data(), apk.size()}, {cd.data(), cd.size()}, {eocdForDigest.data(), eocdForDigest.size()}});
-        sb = APKv2::signingBlock(contentDigest, key, (uint32_t)minSdk, schemes.v2, schemes.v3);
+        sb = APKv2::signingBlock(contentDigest, key, (uint32_t)minSdk, schemes.v2, schemes.v3, pkgCache);
         apk.insert(apk.end(), sb.begin(), sb.end());
         phaseLog("signed " + signSchemeList({false, schemes.v2, schemes.v3}) +
                  " (APK Signing Block)");
     }
+    pkgMark("pkg-sign-v23");
     std::vector<uint8_t> eocd = makeEocd((uint32_t)(sbStart + sb.size()));
     apk.insert(apk.end(), cd.begin(), cd.end());
     apk.insert(apk.end(), eocd.begin(), eocd.end());
@@ -4798,18 +5629,30 @@ int buildApk(const std::string& out, const std::string& pkg, const std::string& 
     } else {
         phaseLog("skipped self-verification (--no-verify)");
     }
-    std::ofstream os(out, std::ios::binary);
-    if (!os) { std::cerr << "aster: build-apk: cannot open " << out << " for writing\n"; return 1; }
-    // v0.23.80-dev (P1-13): the old code never checked the write — a full
-    // disk, or /dev/full as the output, still exited 0 with a truncated or
-    // empty APK. The ELF writers already check after write and after close;
-    // do the same here.
-    os.write((const char*)apk.data(), (std::streamsize)apk.size());
-    os.flush();
-    if (!os) { std::cerr << "aster: build-apk: failed writing " << out << "\n"; return 1; }
-    os.close();
-    if (!os) { std::cerr << "aster: build-apk: failed closing " << out << "\n"; return 1; }
-    phaseLog("wrote "+out+" ("+std::to_string(apk.size())+" bytes)");
+    pkgMark("pkg-verify");
+    // Incremental ZIP update: diff against the file already
+    // at the output path and write only changed ranges
+    // (byte-identical result; see writeApkIncremental).
+    // v0.23.80-dev (P1-13): a full disk, or /dev/full as the
+    // output, must still fail instead of exiting 0 with a
+    // truncated or empty APK -- writeApkIncremental checks
+    // every write and the close.
+    size_t zipRanges = 0, zipBytes = 0;
+    if (!writeApkIncremental(out, apk, zipRanges, zipBytes)) {
+        std::cerr << "aster: build-apk: failed writing " << out << "\n";
+        return 1;
+    }
+    pkgMark("pkg-write");
+    if (pkgCache.enabled())
+        std::cerr << "aster build-apk: incremental package entries "
+                  << pkgCache.entryHits << " hit / "
+                  << pkgCache.entryMisses << " miss, signatures "
+                  << pkgCache.sigHits << " hit / "
+                  << pkgCache.sigMisses << " miss, zip write "
+                  << zipRanges << " ranges " << zipBytes << " bytes\n";
+    phaseLog("wrote "+out+" ("+std::to_string(apk.size())+" bytes, zip write "+
+             std::to_string(zipRanges)+" ranges "+
+             std::to_string(zipBytes)+" bytes)");
     return 0;
 }
 std::string sha256Hex(const uint8_t* p,size_t n){

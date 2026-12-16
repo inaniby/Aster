@@ -29533,6 +29533,15 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     extras.resources=apkResources;
     extras.compress=compress;
     extras.signSchemes=signSchemes;
+    // Incremental packaging (2026-12-16): per-entry stored
+    // bytes + signatures cached content-addressed in the
+    // same cache dir as every other unit, salted with the
+    // compiler hash. --no-cache leaves both empty and
+    // buildApk packages from scratch, byte-identically.
+    if(tapkCache.enabled){
+        extras.entryCacheDir=tapkCache.dir;
+        extras.entryCacheSalt=tapkCache.compilerHash;
+    }
     // R6 resource closure for the built-in icon: the template
     // manifests declare no android:icon, so the 9,512 B PNG was
     // packaged unreferenced. Omit it only when nothing can
