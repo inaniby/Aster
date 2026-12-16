@@ -97,7 +97,7 @@ grep -qF 'FlatStrMap<const FuncSig*> returnReturnFuncSigMap;' src/aster.cpp \
     || { echo 'FAIL: the driver no longer collects second-order return signatures' >&2; exit 1; }
 grep -qF 'returnReturnFuncSigMap.insertOrAssign(f.name,&f.returnReturnFuncSig);' src/aster.cpp \
     || { echo 'FAIL: a second-order return signature no longer reaches sema' >&2; exit 1; }
-grep -qF 'returnFuncSigMap,returnReturnFuncSigMap,paramFuncSigMap};' src/aster.cpp \
+grep -qF 'returnFuncSigMap,returnReturnFuncSigMap,paramFuncSigMap);' src/aster.cpp \
     || { echo 'FAIL: sema is no longer handed the three signature maps' >&2; exit 1; }
 # The refusal that keeps an *untyped* result from being called on the spot.
 grep -qF 'cannot call the result of this expression' src/sema/sema.h \
