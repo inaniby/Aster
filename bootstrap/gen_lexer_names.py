@@ -180,7 +180,7 @@ def cpp_enum_tokens():
 def cpp_keyword_pairs():
     """The (spelling, kind) pairs of the lexer's keyword chain, in order."""
     src = cpp_text()
-    pairs = re.findall(r'x=="([a-z0-9]+)"\)k=TK::(\w+)', src)
+    pairs = re.findall(r'kw\("([a-z0-9]+)"\)\)k=TK::(\w+)', src)
     if not pairs:
         die("cannot find the lexer's keyword chain in src/common/ast.h + src/lexer/lexer.h")
     return pairs
@@ -203,7 +203,9 @@ def check_against_cpp():
     # are not in the chain. KEYWORDS itself still lists all 35 words the
     # bootstrap lexer and the C twin reserve.
     host_keywords = [p for p in KEYWORDS if p not in CONTEXT_KEYWORDS]
-    if pairs != host_keywords:
+    # The host chain groups by word length (span lexer), so order
+    # differs; the spelling->kind mapping must still match exactly.
+    if sorted(pairs) != sorted(host_keywords):
         die("the lexer's keyword chain in src/common/ast.h + src/lexer/lexer.h disagrees with "
             "KEYWORDS minus CONTEXT_KEYWORDS\n    src/common/ast.h + src/lexer/lexer.h: %s\n    this file:     %s"
             % (pairs, host_keywords))
