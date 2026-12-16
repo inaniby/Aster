@@ -4,9 +4,11 @@
 #include "backend-aarch64/linker.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
+#include <deque>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -49,8 +51,11 @@ struct LinkTimer {
 
 void initIdent(Ehdr& h,uint16_t type){std::memcpy(h.ident,"\x7f""ELF",4);h.ident[4]=2;h.ident[5]=1;h.ident[6]=1;h.type=type;h.machine=183;h.version=1;h.ehsize=sizeof(Ehdr);}
 std::vector<uint8_t> instructionBytes(const std::vector<uint32_t>& ins){
-    std::vector<uint8_t> bytes; bytes.reserve(ins.size()*4);
-    for(uint32_t w:ins){bytes.push_back(uint8_t(w));bytes.push_back(uint8_t(w>>8));bytes.push_back(uint8_t(w>>16));bytes.push_back(uint8_t(w>>24));}
+    // The ELF writers already emit packed structs raw, so the host
+    // is little-endian like the target; a memcpy replaces four
+    // push_backs per instruction on multi-MB program text.
+    std::vector<uint8_t> bytes(ins.size()*4);
+    if(!ins.empty())std::memcpy(bytes.data(),ins.data(),bytes.size());
     return bytes;
 }
 std::string elfNameOf(const std::string& n){return n=="main"?std::string("_start"):n;}
@@ -349,7 +354,7 @@ bool exprYieldsPtr(const Expr& e,const std::set<std::string>& ptrReturnFns,const
         default:return false;
     }
 }
-ObjectLayout layoutObject(const std::vector<CompiledFunction>& funcs,const std::vector<Global>& globals){
+ObjectLayout layoutObject(const std::vector<CompiledFunction>& funcs,const std::vector<Global>& globals,bool frameInfo){
     ObjectLayout L;
     // v0.23.52-dev: does this thread-local global carry any non-zero byte?
     // `rawData` is the folded initializer of an array or a struct — it is what
@@ -367,9 +372,36 @@ ObjectLayout layoutObject(const std::vector<CompiledFunction>& funcs,const std::
     // Collected in source order, then placed .tdata-first — see the comment at
     // the `if (g.tls)` branch below for why the placement is not in source order.
     std::vector<const Global*> tlsInit,tlsZero;
+    // Reserves (2026-12-16): the template program TU lays out 14k
+    // functions / 34k globals; growing ins/globals/data/rodata by
+    // doubling copied the multi-MB text several times per build.
+    // Sizes are exact for ins/globals and a rawData sum for the
+    // byte sections (scalar slots add a little more, amortised).
+    {
+        size_t totalIns=0,totalRows=0;
+        for(const auto& f:funcs){totalIns+=f.code.size();totalRows+=f.lineRows.size();}
+        L.ins.reserve(totalIns);
+        if(totalRows)L.lineRows.reserve(totalRows);
+        L.functions.reserve(funcs.size()*2+1);
+        if(frameInfo){
+            L.frameBytes.reserve(funcs.size()*2+1);
+            L.frameWords.reserve(funcs.size()*2+1);
+        }
+        L.globals.reserve(globals.size());
+        size_t dataBytes=0,rodataBytes=0;
+        for(const auto& g:globals){
+            if(g.external)continue;
+            if(g.readOnlyData||g.isString)rodataBytes+=g.rawData.size();
+            else if(!g.tls)dataBytes+=g.rawData.size();
+        }
+        if(dataBytes)L.data.reserve(dataBytes);
+        if(rodataBytes)L.rodata.reserve(rodataBytes);
+    }
     for(const auto& f:funcs){uint64_t off=L.ins.size()*4;L.functions[f.name]={off,uint64_t(f.code.size())*4};
-        L.frameBytes[f.name]=f.frameBytes;   // v0.23.77-dev
-        L.frameWords[f.name]=f.frameWords;   // v0.23.77-dev
+        if(frameInfo){
+            L.frameBytes[f.name]=f.frameBytes;   // v0.23.77-dev
+            L.frameWords[f.name]=f.frameWords;   // v0.23.77-dev
+        }
         // A row whose instruction index is past the end of the function would
         // point into the next one, so it is dropped rather than mis-attributed.
         for(const auto& r:f.lineRows)if(r.ins<f.code.size())L.lineRows.push_back({off+uint64_t(r.ins)*4u,r.line});
@@ -1024,7 +1056,7 @@ void writeObject(const std::string& path,const std::vector<CompiledFunction>& fu
     // global accesses already reference the __aster_gat_<name> slot that the shared-object linker
     // materializes; main is an ordinary function so the object can be linked into a .so.
     auto nameOf=[&](const std::string& n)->std::string{return pic?n:elfNameOf(n);};
-    ObjectLayout L=layoutObject(funcs,globals);
+    ObjectLayout L=layoutObject(funcs,globals,false);
     const bool hasData=!L.data.empty(), hasBss=L.bssSize>0, hasRodata=!L.rodata.empty();
     // v0.23.51-dev: the thread-local block, one copy per thread. When a program
     // has `tls` globals the object carries a .tdata section holding their
@@ -1061,10 +1093,26 @@ void writeObject(const std::string& path,const std::vector<CompiledFunction>& fu
     uint16_t idxRelaData=0;if(hasDataRelocs)idxRelaData=next++;
     const uint16_t idxRela=next++,idxSym=next++,idxStr=next++,idxShstr=next++,shnum=next;
     std::vector<Rela> relas,relasDl,relasDi,relasEh,relasData;
+    {
+        size_t totalRelocs=0;
+        for(const auto& f:funcs)totalRelocs+=f.relocs.size();
+        relas.reserve(totalRelocs);
+        relasData.reserve(L.dataRelocs.size());
+    }
     std::string strtab(1,'\0');
-    std::map<std::string,uint32_t> nameOff;
-    auto addName=[&](const std::string& n)->uint32_t{auto it=nameOff.find(n);if(it!=nameOff.end())return it->second;uint32_t o=(uint32_t)strtab.size();strtab+=n;strtab.push_back('\0');nameOff[n]=o;return o;};
-    std::set<std::string> defined,needed;std::map<std::string,uint32_t> neededType; // 1 = OBJECT, 2 = FUNC
+    // Hash tables, not ordered maps (2026-12-16): every lookup here
+    // is by name and output order comes from the call order /
+    // explicit sort below, never from table iteration. On a 14k-
+    // function TU the ordered maps' long-name compares dominated
+    // writeObject. Undefined symbols are sorted after collection,
+    // which is exactly the order the old std::set produced.
+    std::unordered_map<std::string,uint32_t> nameOff;
+    nameOff.reserve(funcs.size()+L.globals.size()+1);
+    auto addName=[&](const std::string& n)->uint32_t{auto it=nameOff.find(n);if(it!=nameOff.end())return it->second;uint32_t o=(uint32_t)strtab.size();strtab+=n;strtab.push_back('\0');nameOff.emplace(n,o);return o;};
+    std::unordered_set<std::string> defined;
+    defined.reserve(funcs.size()+L.globals.size()+1);
+    std::unordered_map<std::string,uint32_t> neededType; // 1 = OBJECT, 2 = FUNC
+    neededType.reserve(funcs.size()+L.globals.size()+1);
     uint32_t nonTlsGlobals=0;for(const auto& g:L.globals)if(g.kind!=4&&g.kind!=5)++nonTlsGlobals;
     uint32_t tlsSymCount=0;for(const auto& g:L.globals)if(g.kind==4||g.kind==5)++tlsSymCount;if(hasTls)++tlsSymCount;
     for(const auto& f:funcs)defined.insert(nameOf(f.name));
@@ -1073,11 +1121,14 @@ void writeObject(const std::string& path,const std::vector<CompiledFunction>& fu
     // base) is what carries the definition. The bare name is left undefined here.
     for(const auto& g:L.globals)if(g.kind!=4&&g.kind!=5)defined.insert(g.name);
     if(hasTls){defined.insert("__aster_tls_block");for(const auto& g:L.globals)if(g.kind==4||g.kind==5)defined.insert("__aster_tls_"+g.name);}
-    for(const auto& f:funcs)for(const auto& r:f.relocs){std::string n=(r.type==Codegen::kRelCall26)?nameOf(r.symbol):r.symbol;needed.insert(n);neededType[n]=(r.type==Codegen::kRelCall26)?2u:1u;}
-    for(const auto& r:L.dataRelocs){needed.insert(r.symbol);if(!neededType.count(r.symbol))neededType[r.symbol]=1u;}
-    std::vector<std::string> undefined;for(const auto& n:needed)if(!defined.count(n))undefined.push_back(n);
+    for(const auto& f:funcs)for(const auto& r:f.relocs){std::string n=(r.type==Codegen::kRelCall26)?nameOf(r.symbol):r.symbol;neededType[n]=(r.type==Codegen::kRelCall26)?2u:1u;}
+    for(const auto& r:L.dataRelocs){if(!neededType.count(r.symbol))neededType[r.symbol]=1u;}
+    std::vector<std::string> undefined;for(const auto& kv:neededType)if(!defined.count(kv.first))undefined.push_back(kv.first);
+    std::sort(undefined.begin(),undefined.end());
     const uint32_t dbgSym=((hasDebugLine||hasDebugInfo)?1u:0u);
-    std::vector<Sym> syms(1+funcs.size()+nonTlsGlobals+undefined.size()+dbgSym+tlsSymCount);std::map<std::string,uint32_t> symIndex;
+    std::vector<Sym> syms(1+funcs.size()+nonTlsGlobals+undefined.size()+dbgSym+tlsSymCount);
+    std::unordered_map<std::string,uint32_t> symIndex;
+    symIndex.reserve(syms.size()*2+1);
     // v0.23.66-dev: ELF orders a symbol table with every local symbol ahead of
     // every global one, and sh_info names the first global slot. The .text
     // section symbol is local (STB_LOCAL / STT_SECTION) and used to be written
@@ -1097,7 +1148,12 @@ void writeObject(const std::string& path,const std::vector<CompiledFunction>& fu
         symIndex[".text"]=1;textSymIndex=1;
         for(uint64_t site:debugLine.patchSites){Rela rel{};rel.offset=site;rel.info=(uint64_t)textSymIndex<<32|kRelAbs64;rel.addend=0;relasDl.push_back(rel);}
     }
-    for(size_t i=0;i<funcs.size();++i){const auto& f=funcs[i];Sym& s=syms[symBase+i];std::string en=nameOf(f.name);s.name=addName(en);s.info=0x12;s.shndx=idxText;s.value=L.functions.at(f.name).first;s.size=L.functions.at(f.name).second;symIndex[en]=symBase+(uint32_t)i;}
+    // One layout lookup per function (the reloc loop below used to
+    // re-look-up the owner by name for every relocation). The
+    // stored pair is L.functions' entry, so duplicate names keep
+    // the historical last-definition offset/size for both symbols.
+    std::vector<std::pair<uint64_t,uint64_t>> funcLayout(funcs.size());
+    for(size_t i=0;i<funcs.size();++i){const auto& f=funcs[i];Sym& s=syms[symBase+i];std::string en=nameOf(f.name);s.name=addName(en);s.info=0x12;s.shndx=idxText;funcLayout[i]=L.functions.at(f.name);s.value=funcLayout[i].first;s.size=funcLayout[i].second;symIndex[en]=symBase+(uint32_t)i;}
     {uint32_t gi=0;for(size_t i=0;i<L.globals.size();++i){const auto& g=L.globals[i];if(g.kind==4||g.kind==5)continue;Sym& s=syms[symBase+funcs.size()+gi];s.name=addName(g.name);s.info=0x11;s.shndx=g.kind==1?idxData:(g.kind==3?idxRodata:idxBss);s.value=g.offset;s.size=g.size;symIndex[g.name]=(uint32_t)(symBase+funcs.size()+gi);++gi;}}
     for(size_t i=0;i<undefined.size();++i){Sym& s=syms[symBase+funcs.size()+nonTlsGlobals+i];s.name=addName(undefined[i]);s.info=(neededType.at(undefined[i])==2)?0x12:0x11;s.shndx=0;symIndex[undefined[i]]=(uint32_t)(symBase+funcs.size()+nonTlsGlobals+i);}
     // v0.23.51-dev: the thread-local symbols. Each __aster_tls_<name> lives at
@@ -1113,7 +1169,7 @@ void writeObject(const std::string& path,const std::vector<CompiledFunction>& fu
         // travels in .tdata's and .tbss's own sizes instead.
         {const uint32_t slot=symBase+funcs.size()+nonTlsGlobals+undefined.size()+ti;Sym& s=syms[slot];s.name=addName("__aster_tls_block");s.info=0x11;s.shndx=hasTdata?idxTdata:idxTbss;s.value=0;s.size=hasTdata?L.tlsSize:L.tbssSize;symIndex["__aster_tls_block"]=slot;}
     }
-    for(const auto& f:funcs)for(const auto& r:f.relocs){std::string en=(r.type==Codegen::kRelCall26)?nameOf(r.symbol):r.symbol;Rela rel{};rel.offset=L.functions.at(f.name).first+r.offset;rel.info=(uint64_t)symIndex.at(en)<<32|r.type;rel.addend=0;relas.push_back(rel);}
+    for(size_t i=0;i<funcs.size();++i)for(const auto& r:funcs[i].relocs){std::string en=(r.type==Codegen::kRelCall26)?nameOf(r.symbol):r.symbol;Rela rel{};rel.offset=funcLayout[i].first+r.offset;rel.info=(uint64_t)symIndex.at(en)<<32|r.type;rel.addend=0;relas.push_back(rel);}
     // P5c: one R_AARCH64_ABS64 per address-valued .data field.
     for(const auto& r:L.dataRelocs){Rela rel{};rel.offset=r.offset;rel.info=(uint64_t)symIndex.at(r.symbol)<<32|kRelAbs64;rel.addend=r.addend;relasData.push_back(rel);}
     // v0.23.32-dev: .rela.debug_info — one R_AARCH64_ABS64 per address the unit
@@ -1786,6 +1842,8 @@ static std::shared_ptr<LinkUnit> buildLinkUnit(ParsedObject&& parsed) {
     }
     unit->dataRelocsTotal = obj.dataRelocs.size();
     unit->nodeOfSym.assign(obj.symbols.size(), -1);
+    unit->nodes.reserve(obj.symbols.size());
+    unit->byName.reserve(obj.symbols.size() * 2 + 1);
     for (size_t si = 0; si < obj.symbols.size(); ++si) {
         const auto& s = obj.symbols[si];
         if (s.shndx != 0 && (s.info >> 4) == 0 && !s.name.empty() &&
@@ -1850,18 +1908,47 @@ static std::shared_ptr<LinkUnit> buildLinkUnit(ParsedObject&& parsed) {
                 unit->dataBytesTotal += s.size;
         }
     }
+    // Nodes sorted by (section, start). Codegen-shaped objects
+    // already list each section's symbols in ascending start
+    // order, so a stable partition by section plus an ascending
+    // check per section replaces the O(n log n) sort on the
+    // 47k-node program unit; a section that is not ascending
+    // (foreign object) is sorted in place. For a valid unit
+    // starts are unique within a section (equal starts overlap
+    // and mark it invalid below), so the result is exactly the
+    // full sort's result.
     unit->sorted.resize(unit->nodes.size());
-    for (size_t i = 0; i < unit->sorted.size(); ++i)
-        unit->sorted[i] = i;
-    std::sort(unit->sorted.begin(), unit->sorted.end(),
-              [&](size_t a, size_t b) {
-                  if (unit->nodes[a].section !=
-                      unit->nodes[b].section)
-                      return unit->nodes[a].section <
-                             unit->nodes[b].section;
-                  return unit->nodes[a].start <
-                         unit->nodes[b].start;
-              });
+    {
+        size_t counts[6] = {};
+        for (const auto& n : unit->nodes) counts[n.section]++;
+        size_t cursor[6];
+        size_t at = 0;
+        for (int s = 0; s < 6; ++s) {
+            cursor[s] = at;
+            at += counts[s];
+        }
+        for (size_t i = 0; i < unit->nodes.size(); ++i)
+            unit->sorted[cursor[unit->nodes[i].section]++] = i;
+        at = 0;
+        for (int s = 0; s < 6; ++s) {
+            const size_t begin = at, end = at + counts[s];
+            bool ascending = true;
+            for (size_t k = begin + 1; k < end; ++k)
+                if (unit->nodes[unit->sorted[k]].start <
+                    unit->nodes[unit->sorted[k - 1]].start) {
+                    ascending = false;
+                    break;
+                }
+            if (!ascending)
+                std::sort(unit->sorted.begin() + begin,
+                          unit->sorted.begin() + end,
+                          [&](size_t a, size_t b) {
+                              return unit->nodes[a].start <
+                                     unit->nodes[b].start;
+                          });
+            at = end;
+        }
+    }
     for (size_t k = 1; k < unit->sorted.size(); ++k) {
         const auto& p = unit->nodes[unit->sorted[k - 1]];
         const auto& c = unit->nodes[unit->sorted[k]];
@@ -1891,60 +1978,111 @@ static std::shared_ptr<LinkUnit> buildLinkUnit(ParsedObject&& parsed) {
             return SIZE_MAX;
         return unit->sorted[lo - 1];
     };
-    for (const auto& r : obj.relocs) {
-        const uint64_t need = r.type == kRelTlsOff ? 8u : 4u;
-        if (ownerOf(0, r.offset, need) == SIZE_MAX)
-            unit->valid = false;
-    }
-    // Every .rela.data slot must sit wholly inside exactly one
-    // .data symbol (its owner): a slot in padding between
-    // symbols, or two relocs on one slot, bails the pass out
-    // naming the slot and target.
-    {
-        std::set<uint64_t> dataSlots;
-        for (const auto& r : obj.dataRelocs) {
-            if (!dataSlots.insert(r.offset).second) {
-                if (unit->dataSlotSkip.empty())
-                    unit->dataSlotSkip =
-                        "duplicate .data relocation at offset " +
-                        std::to_string(r.offset) + " (target '" +
-                        r.symbol + "'), nothing pruned";
-                break;
-            }
-            if (ownerOf(1, r.offset, 8) == SIZE_MAX) {
-                if (unit->dataSlotSkip.empty())
-                    unit->dataSlotSkip =
-                        ".data relocation at offset " +
-                        std::to_string(r.offset) + " (target '" +
-                        r.symbol +
-                        "') lies outside every .data symbol, "
-                        "nothing pruned";
-                break;
+    // Hinted owner lookup: relocs arrive grouped by owner in
+    // ascending offset order (codegen emits them per function),
+    // so the previous owner usually contains the next reloc too.
+    // The hint is only trusted when it is provably the node the
+    // binary search would return (it contains the slot and no
+    // later same-section node starts at or before the offset),
+    // so overlapping-symbol shapes resolve exactly as before.
+    auto ownerOfHint = [&](int section, uint64_t offset,
+                           uint64_t need, size_t& hintPos) -> size_t {
+        if (hintPos != SIZE_MAX && hintPos < unit->sorted.size()) {
+            const auto& n = unit->nodes[unit->sorted[hintPos]];
+            if (n.section == section && n.start <= offset &&
+                offset <= n.start + n.size &&
+                need <= n.start + n.size - offset) {
+                bool laterStarts = false;
+                if (hintPos + 1 < unit->sorted.size()) {
+                    const auto& next =
+                        unit->nodes[unit->sorted[hintPos + 1]];
+                    laterStarts = next.section == section &&
+                                  next.start <= offset;
+                }
+                if (!laterStarts) return unit->sorted[hintPos];
             }
         }
-    }
+        const size_t owner = ownerOf(section, offset, need);
+        if (owner != SIZE_MAX) {
+            // Recover the sorted position for the next hint by
+            // searching the (section, start) key; starts are
+            // unique among non-overlapping nodes, and on overlap
+            // the hint check above simply misses next time.
+            size_t lo = 0, hi = unit->sorted.size();
+            const auto& on = unit->nodes[owner];
+            while (lo < hi) {
+                const size_t mid = lo + (hi - lo) / 2;
+                const auto& n = unit->nodes[unit->sorted[mid]];
+                if (n.section < on.section ||
+                    (n.section == on.section &&
+                     n.start < on.start))
+                    lo = mid + 1;
+                else
+                    hi = mid;
+            }
+            hintPos = lo < unit->sorted.size() &&
+                              unit->sorted[lo] == owner
+                          ? lo
+                          : SIZE_MAX;
+        } else {
+            hintPos = SIZE_MAX;
+        }
+        return owner;
+    };
     // Relocs bucketed by owner node, in object order: the
     // worklist and weak-site scans then touch exactly the
     // relocs the old whole-object scans filtered to, in the
     // same order (keep reasons and patch order are byte-visible
-    // in size reports).
+    // in size reports). The ownerless-reloc validity check rides
+    // this same pass (it used to be a separate ownerOf sweep).
     unit->relocsByNode.assign(unit->nodes.size(), {});
     unit->dataRelocsByNode.assign(unit->nodes.size(), {});
     unit->relocByOffset.reserve(obj.relocs.size() * 2 + 1);
-    for (size_t ri = 0; ri < obj.relocs.size(); ++ri) {
-        const auto& r = obj.relocs[ri];
-        unit->relocByOffset[r.offset] = ri;
-        const uint64_t need = r.type == kRelTlsOff ? 8u : 4u;
-        const size_t owner = ownerOf(0, r.offset, need);
-        if (owner != SIZE_MAX)
-            unit->relocsByNode[owner].push_back(ri);
+    {
+        size_t hintPos = SIZE_MAX;
+        for (size_t ri = 0; ri < obj.relocs.size(); ++ri) {
+            const auto& r = obj.relocs[ri];
+            unit->relocByOffset[r.offset] = ri;
+            const uint64_t need = r.type == kRelTlsOff ? 8u : 4u;
+            const size_t owner =
+                ownerOfHint(0, r.offset, need, hintPos);
+            if (owner == SIZE_MAX)
+                unit->valid = false;
+            else
+                unit->relocsByNode[owner].push_back(ri);
+        }
     }
+    // Every .rela.data slot must sit wholly inside exactly one
+    // .data symbol (its owner): a slot in padding between
+    // symbols, or two relocs on one slot, bails the pass out
+    // naming the first such slot and target, in object order.
     unit->dataRelocOwner.reserve(obj.dataRelocs.size());
-    for (size_t ri = 0; ri < obj.dataRelocs.size(); ++ri) {
-        const size_t owner = ownerOf(1, obj.dataRelocs[ri].offset, 8);
-        unit->dataRelocOwner.push_back(owner);
-        if (owner != SIZE_MAX)
-            unit->dataRelocsByNode[owner].push_back(ri);
+    {
+        std::unordered_set<uint64_t> dataSlots;
+        dataSlots.reserve(obj.dataRelocs.size() * 2 + 1);
+        size_t hintPos = SIZE_MAX;
+        for (size_t ri = 0; ri < obj.dataRelocs.size(); ++ri) {
+            const auto& r = obj.dataRelocs[ri];
+            const size_t owner =
+                ownerOfHint(1, r.offset, 8, hintPos);
+            unit->dataRelocOwner.push_back(owner);
+            if (owner != SIZE_MAX)
+                unit->dataRelocsByNode[owner].push_back(ri);
+            if (!unit->dataSlotSkip.empty()) continue;
+            if (!dataSlots.insert(r.offset).second) {
+                unit->dataSlotSkip =
+                    "duplicate .data relocation at offset " +
+                    std::to_string(r.offset) + " (target '" +
+                    r.symbol + "'), nothing pruned";
+            } else if (owner == SIZE_MAX) {
+                unit->dataSlotSkip =
+                    ".data relocation at offset " +
+                    std::to_string(r.offset) + " (target '" +
+                    r.symbol +
+                    "') lies outside every .data symbol, "
+                    "nothing pruned";
+            }
+        }
     }
     return unit;
 }
@@ -1957,6 +2095,47 @@ static std::mutex& linkUnitCacheMutex() {
     static std::mutex mutex;
     return mutex;
 }
+// LRU order for the bounded cache (2026-12-16): the old policy
+// cleared the whole cache when a 13th unit arrived. That was
+// safe while every unit could be re-parsed from its object
+// file, but an in-memory program unit has no file to fall back
+// to, and a daemon build inserts program+runtime+register units
+// into a cache previous builds may have filled: clear-all could
+// evict the program unit between the joint-link iterations of
+// the same build. Evicting least-recently-used first keeps the
+// current build's handful of units (touched every iteration)
+// resident; the bound is unchanged.
+static std::deque<std::string>& linkUnitCacheOrder() {
+    static std::deque<std::string> order;
+    return order;
+}
+static void linkUnitCacheTouch(const std::string& key) {
+    // Caller holds linkUnitCacheMutex.
+    auto& order = linkUnitCacheOrder();
+    for (auto it = order.begin(); it != order.end(); ++it)
+        if (*it == key) { order.erase(it); break; }
+    order.push_back(key);
+}
+static void linkUnitCacheStore(
+        const std::string& key,
+        const std::shared_ptr<LinkUnit>& unit) {
+    std::lock_guard<std::mutex> lock(linkUnitCacheMutex());
+    linkUnitCache()[key] = unit;
+    linkUnitCacheTouch(key);
+    while (linkUnitCache().size() > 12) {
+        const std::string oldest = linkUnitCacheOrder().front();
+        linkUnitCacheOrder().pop_front();
+        linkUnitCache().erase(oldest);
+    }
+}
+static std::shared_ptr<LinkUnit> linkUnitCacheFind(
+        const std::string& key) {
+    std::lock_guard<std::mutex> lock(linkUnitCacheMutex());
+    auto it = linkUnitCache().find(key);
+    if (it == linkUnitCache().end()) return nullptr;
+    linkUnitCacheTouch(key);
+    return it->second;
+}
 // Resolve one input object to its link unit: cache hit by the
 // caller-supplied content key, else parse + build (and store
 // under the key when one was supplied). hit/miss counters feed
@@ -1966,23 +2145,318 @@ static std::shared_ptr<LinkUnit> linkUnitFor(
         const std::string& input, const std::string& key,
         int& hits, int& misses) {
     if (!key.empty()) {
-        std::lock_guard<std::mutex> lock(linkUnitCacheMutex());
-        auto it = linkUnitCache().find(key);
-        if (it != linkUnitCache().end()) {
+        if (auto hit = linkUnitCacheFind(key)) {
             hits++;
-            return it->second;
+            return hit;
         }
     }
     misses++;
     auto unit = buildLinkUnit(parseObject(input));
-    if (!key.empty()) {
-        std::lock_guard<std::mutex> lock(linkUnitCacheMutex());
-        if (linkUnitCache().size() >= 12 &&
-            !linkUnitCache().count(key))
-            linkUnitCache().clear();
-        linkUnitCache()[key] = unit;
-    }
+    if (!key.empty()) linkUnitCacheStore(key, unit);
     return unit;
+}
+// In-memory program object (2026-12-16, see linker.h): the
+// ParsedObject parseObject(writeObject(funcs, globals, pic))
+// would produce, built directly. Every field mirrors the file
+// round trip, including the parts that look like quirks:
+//   * section indices in writeObject's numbering (text=1, then
+//     data/bss/rodata/tdata/tbss/rela.data as present);
+//   * symbol order: null, functions, non-TLS globals, undefined
+//     sorted by name, TLS globals, __aster_tls_block marker;
+//   * duplicate function names take the last definition's
+//     offset/size (L.functions), for symbols and reloc bases;
+//   * undefined type is the last reloc's kind (call = FUNC),
+//     with .rela.data only filling a name no text reloc named;
+//   * alignment fields keep parseObject's defaults when the
+//     section is absent (data/bss 4, rodata 1, tdata/tbss 16).
+// Shapes parseObject rejects (empty/zero-size symbols, bad
+// alignments, unsupported or out-of-bounds relocations,
+// duplicate _start) throw here instead, fail-closed: bypassing
+// the file must not widen what the linker accepts.
+static ParsedObject buildParsedObjectInMemory(
+        const std::vector<CompiledFunction>& funcs,
+        const std::vector<Global>& globals, bool pic) {
+    if (funcs.empty()) throw Error("cannot write an empty object");
+    auto nameOf = [&](const std::string& n) -> std::string_view {
+        // writeObject's nameOf, as a view: only main renames, and
+        // only off PIC, so no renamed copy needs storage.
+        if (!pic && n == "main") return "_start";
+        return n;
+    };
+    LinkTimer objTimer;
+    ObjectLayout L = layoutObject(funcs, globals, false);
+    objTimer.mark("obj-layout");
+    const bool hasData = !L.data.empty(), hasBss = L.bssSize > 0,
+               hasRodata = !L.rodata.empty();
+    const bool hasTdata = !L.tls.empty(), hasTbss = L.tbssSize > 0;
+    const bool hasTls = hasTdata || hasTbss;
+    const bool hasDataRelocs = !L.dataRelocs.empty();
+    // writeObject's section numbering without debug/eh sections.
+    uint16_t next = 2;
+    const int textIndex = 1;
+    const int dataIndex = hasData ? next++ : -1;
+    const int bssIndex = hasBss ? next++ : -1;
+    const int rodataIndex = hasRodata ? next++ : -1;
+    const int tlsIndex = hasTdata ? next++ : -1;
+    const int tbssIndex = hasTbss ? next++ : -1;
+    const int relaDataIndex = hasDataRelocs ? next++ : -1;
+    // Section alignments exactly as writeObject derives them.
+    uint64_t dataAlign = 4, bssAlign = 4;
+    for (const auto& g : globals) {
+        if (g.external) continue;
+        const uint64_t a = g.align < 4 ? 4 : g.align;
+        if ((tyIs64(g.ty) ? g.wideInit == 0 : g.init == 0)) {
+            if (a > bssAlign) bssAlign = a;
+        } else {
+            if (a > dataAlign) dataAlign = a;
+        }
+    }
+    const uint64_t textSize = uint64_t(L.ins.size()) * 4;
+    // parseObject's section-attribute checks, on the same values.
+    if (textSize == 0)
+        throw Error("in-memory object: unsupported .text section attributes");
+    if (hasData && (!validSectionAlign(dataAlign) || dataAlign < 4 ||
+                    L.data.size() % 4))
+        throw Error("in-memory object: unsupported .data section attributes");
+    if (hasRodata && !validSectionAlign(L.rodataAlign))
+        throw Error("in-memory object: unsupported .rodata section attributes");
+    if (hasBss && (!validSectionAlign(bssAlign) || bssAlign < 4 ||
+                   L.bssSize % 4))
+        throw Error("in-memory object: unsupported .bss section attributes");
+    if (hasTdata && (!validSectionAlign(L.tlsAlign) ||
+                     L.tlsAlign < 4 || L.tls.size() % 4))
+        throw Error("in-memory object: unsupported .tdata section attributes");
+    if (hasTbss && (!validSectionAlign(L.tlsAlign) ||
+                    L.tlsAlign < 4 || L.tbssSize % 4))
+        throw Error("in-memory object: unsupported .tbss section attributes");
+    if (hasDataRelocs && !hasData)
+        throw Error("in-memory object: .rela.data without a .data section");
+
+    // Defined / needed name sets as views into funcs/globals
+    // (TLS symbol names are constructed first so their views
+    // stay valid; the vector is reserved before any view taken).
+    std::vector<std::string> tlsNames;
+    size_t tlsCount = 0, nonTlsCount = 0, totalRelocs = 0;
+    for (const auto& g : L.globals)
+        (g.kind == 4 || g.kind == 5) ? ++tlsCount : ++nonTlsCount;
+    for (const auto& f : funcs) totalRelocs += f.relocs.size();
+    tlsNames.reserve(tlsCount);
+    for (const auto& g : L.globals)
+        if (g.kind == 4 || g.kind == 5)
+            tlsNames.push_back("__aster_tls_" + g.name);
+    std::unordered_set<std::string_view> defined;
+    defined.reserve((funcs.size() + L.globals.size()) * 2 + 1);
+    for (const auto& f : funcs) defined.insert(nameOf(f.name));
+    for (const auto& g : L.globals)
+        if (g.kind != 4 && g.kind != 5) defined.insert(g.name);
+    if (hasTls) {
+        defined.insert("__aster_tls_block");
+        for (const auto& n : tlsNames) defined.insert(n);
+    }
+    std::unordered_map<std::string_view, uint32_t> neededType;
+    neededType.reserve((funcs.size() + L.globals.size()) * 2 + 1);
+    for (const auto& f : funcs)
+        for (const auto& r : f.relocs) {
+            const std::string_view n =
+                r.type == Codegen::kRelCall26 ? nameOf(r.symbol)
+                                              : std::string_view(r.symbol);
+            neededType[n] = r.type == Codegen::kRelCall26 ? 2u : 1u;
+        }
+    for (const auto& r : L.dataRelocs)
+        if (!neededType.count(r.symbol)) neededType[r.symbol] = 1u;
+    std::vector<std::string_view> undefined;
+    undefined.reserve(neededType.size());
+    for (const auto& kv : neededType)
+        if (!defined.count(kv.first)) undefined.push_back(kv.first);
+    std::sort(undefined.begin(), undefined.end());
+    objTimer.mark("obj-names");
+
+    ParsedObject result;
+    result.textIndex = textIndex;
+    result.dataIndex = dataIndex;
+    result.bssIndex = bssIndex;
+    result.rodataIndex = rodataIndex;
+    result.tlsIndex = tlsIndex;
+    result.tbssIndex = tbssIndex;
+    result.relaDataIndex = relaDataIndex;
+    result.text = instructionBytes(L.ins);
+    if (hasData) {
+        result.data = std::move(L.data);
+        result.dataAlign = dataAlign;
+    }
+    if (hasRodata) {
+        result.rodata = std::move(L.rodata);
+        result.rodataAlign = L.rodataAlign;
+    }
+    if (hasBss) {
+        result.bssSize = L.bssSize;
+        result.bssAlign = bssAlign;
+    }
+    if (hasTdata) {
+        result.tdata = std::move(L.tls);
+        result.tdataAlign = L.tlsAlign;
+    }
+    if (hasTbss) {
+        result.tbssSize = L.tbssSize;
+        result.tbssAlign = L.tlsAlign;
+    }
+    result.symbols.reserve(1 + funcs.size() + nonTlsCount +
+                           undefined.size() + tlsCount +
+                           (hasTls ? 1 : 0));
+    result.symbols.push_back(ParsedSymbol{});
+    // Function symbols, with parseObject's bounds checks. The
+    // layout entry is L.functions' (last duplicate wins).
+    std::vector<uint64_t> funcOff(funcs.size());
+    for (size_t i = 0; i < funcs.size(); ++i) {
+        const auto& f = funcs[i];
+        const auto entry = L.functions.at(f.name);
+        funcOff[i] = entry.first;
+        const std::string_view en = nameOf(f.name);
+        if (entry.first >= textSize || entry.first % 4 ||
+            entry.second > textSize - entry.first)
+            throw Error("in-memory object: global symbol must be "
+                        "defined and in bounds in .text: " +
+                        std::string(en));
+        if (en == "_start") {
+            if (result.hasStart)
+                throw Error("in-memory object: duplicate _start symbol");
+            result.hasStart = true;
+            result.entryOffset = entry.first;
+        }
+        result.symbols.push_back(
+            {std::string(en), entry.first, entry.second, 0x12,
+             static_cast<uint16_t>(textIndex)});
+    }
+    for (const auto& g : L.globals) {
+        if (g.kind == 4 || g.kind == 5) continue;
+        const int index = g.kind == 1   ? dataIndex
+                          : g.kind == 3 ? rodataIndex
+                                        : bssIndex;
+        const uint64_t extent = g.kind == 1   ? result.data.size()
+                                : g.kind == 3 ? result.rodata.size()
+                                              : result.bssSize;
+        if (index < 0) {
+            // No section was emitted for this kind (an empty
+            // rodata global alone): writeObject leaves idxRodata
+            // at 0, so the symbol lands with shndx 0 and
+            // parseObject's bounds checks never see it. Mirror
+            // that instead of inventing a stricter shape.
+            result.symbols.push_back({g.name, g.offset, g.size, 0x11, 0});
+            continue;
+        }
+        // parseObject: rodata symbols may sit at any byte offset;
+        // data/bss symbols are 4-aligned, non-empty, in bounds.
+        if (g.size == 0 || g.offset > extent ||
+            g.size > extent - g.offset ||
+            (g.kind != 3 && g.offset % 4))
+            throw Error("in-memory object: global object must be "
+                        "defined and in bounds: " +
+                        g.name);
+        result.symbols.push_back(
+            {g.name, g.offset, g.size, 0x11,
+             static_cast<uint16_t>(index)});
+    }
+    for (const std::string_view n : undefined)
+        result.symbols.push_back(
+            {std::string(n), 0, 0,
+             static_cast<uint8_t>(neededType.at(n) == 2 ? 0x12
+                                                         : 0x11),
+             0});
+    if (hasTls) {
+        size_t ti = 0;
+        for (const auto& g : L.globals) {
+            if (g.kind != 4 && g.kind != 5) continue;
+            const uint64_t value =
+                g.kind == 4 ? g.offset : g.offset - L.tbssBase;
+            const uint64_t extent =
+                g.kind == 4 ? result.tdata.size() : result.tbssSize;
+            if (value % 4 || g.size == 0 || value > extent ||
+                g.size > extent - value)
+                throw Error("in-memory object: thread-local object "
+                            "must be defined and in bounds: " +
+                            g.name);
+            result.symbols.push_back(
+                {tlsNames[ti++], value, g.size, 0x11,
+                 static_cast<uint16_t>(g.kind == 4 ? tlsIndex
+                                                    : tbssIndex)});
+        }
+        result.symbols.push_back(
+            {"__aster_tls_block", 0,
+             hasTdata ? L.tlsSize : L.tbssSize, 0x11,
+             static_cast<uint16_t>(hasTdata ? tlsIndex : tbssIndex)});
+    }
+    objTimer.mark("obj-symbols");
+    result.relocs.reserve(totalRelocs);
+    for (size_t i = 0; i < funcs.size(); ++i) {
+        for (const auto& r : funcs[i].relocs) {
+            const std::string_view en =
+                r.type == Codegen::kRelCall26 ? nameOf(r.symbol)
+                                              : std::string_view(r.symbol);
+            if (r.type != 283 && r.type != 275 && r.type != 277 &&
+                r.type != kRelTlsOff) {
+                if (r.type == kRelTlsTprel)
+                    throw Error("in-memory object: "
+                                "R_AARCH64_TLS_TPREL64 in an input "
+                                "object is not supported; Aster "
+                                "emits its own local-exec sequence");
+                throw Error("in-memory object: unsupported AArch64 "
+                            "relocation type " +
+                            std::to_string(r.type));
+            }
+            if (en.empty())
+                throw Error("in-memory object: relocation "
+                            "references an invalid symbol");
+            const uint64_t need = r.type == kRelTlsOff ? 8u : 4u;
+            const uint64_t offset = funcOff[i] + r.offset;
+            if (offset % 4 || offset > textSize ||
+                textSize - offset < need)
+                throw Error("in-memory object: relocation at "
+                            "offset " +
+                            std::to_string(offset) + " needs " +
+                            std::to_string(need) +
+                            " bytes of .text and only " +
+                            std::to_string(offset > textSize
+                                               ? 0
+                                               : textSize - offset) +
+                            " remain");
+            result.relocs.push_back(
+                {offset, std::string(en), r.type, 0});
+        }
+    }
+    result.dataRelocs.reserve(L.dataRelocs.size());
+    for (const auto& r : L.dataRelocs) {
+        if (r.symbol.empty())
+            throw Error("in-memory object: relocation references "
+                        "an invalid symbol");
+        if (r.offset % 8 || r.offset > result.data.size() ||
+            result.data.size() - r.offset < 8)
+            throw Error("in-memory object: .data relocation "
+                        "offset is out of bounds or unaligned");
+        result.dataRelocs.push_back(r);
+    }
+    objTimer.mark("obj-relocs");
+    return result;
+}
+std::string registerInMemoryObject(
+        const std::vector<CompiledFunction>& funcs,
+        const std::vector<Global>& globals, bool pic,
+        const std::string& key) {
+    std::string useKey = key;
+    if (useKey.empty()) {
+        static std::atomic<uint64_t> counter{0};
+        useKey = "inmem:" +
+                 std::to_string(counter.fetch_add(1)) + ":" +
+                 std::to_string(static_cast<long long>(::getpid()));
+    } else if (linkUnitCacheFind(useKey)) {
+        return useKey;
+    }
+    LinkTimer objTimer;
+    auto parsed = buildParsedObjectInMemory(funcs, globals, pic);
+    objTimer.mark("obj-build");
+    auto unit = buildLinkUnit(std::move(parsed));
+    objTimer.mark("obj-graph");
+    linkUnitCacheStore(useKey, unit);
+    return useKey;
 }
 static GcStats pruneLinkUnits(
         const std::vector<std::shared_ptr<LinkUnit>>& units,

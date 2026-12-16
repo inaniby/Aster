@@ -8,6 +8,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -47,13 +48,18 @@ struct CompiledFunction { std::string name; std::vector<uint32_t> code; std::vec
     bool preservesRa=false; };
 struct ObjectLayout {
     std::vector<uint32_t> ins;
-    std::map<std::string,std::pair<uint64_t,uint64_t>> functions; // name -> (text offset, size)
+    // Name -> (text offset, size). Lookup-only (never iterated for
+    // output order), so a hash table: layoutObject inserts one entry
+    // per function (14k on the template full-library build) and the
+    // ordered map's string compares were a visible slice of
+    // write-object. Duplicate names keep the last entry, as before.
+    std::unordered_map<std::string,std::pair<uint64_t,uint64_t>> functions;
     // v0.23.77-dev: each function's own frame size, what its FDE's
     // DW_CFA_def_cfa_offset reports. 8192 for the functions that keep the
     // historical scratch tail; more for one whose frame grew past it
     // (large local arrays, v0.23.84-dev), less for a compacted one.
-    std::map<std::string,uint32_t> frameBytes;
-    std::map<std::string,uint8_t> frameWords;   // 1 or 2 instructions for SUB/ADD
+    std::unordered_map<std::string,uint32_t> frameBytes;
+    std::unordered_map<std::string,uint8_t> frameWords;   // 1 or 2 instructions for SUB/ADD
     std::vector<uint8_t> data;
     // P5c: address-valued .data fields (offset is into `data`); the
     // writer emits one RELATIVE (defined) / ABS64 (import) dynamic
@@ -225,7 +231,10 @@ struct SoDynSpec {
 
 bool exprYieldsPtr(const Expr& e,const std::set<std::string>& ptrReturnFns,const std::set<std::string>& arrayNames);
 
-ObjectLayout layoutObject(const std::vector<CompiledFunction>& funcs,const std::vector<Global>& globals);
+// frameInfo=false skips the frameBytes/frameWords tables (only
+// encodeEhFrame reads them; the object writers and the in-memory
+// link unit do not, and 14k hash inserts per build are not free).
+ObjectLayout layoutObject(const std::vector<CompiledFunction>& funcs,const std::vector<Global>& globals,bool frameInfo=true);
 
 DebugLineBlob encodeDebugLine(const std::vector<std::pair<uint64_t,uint32_t>>& rowsIn,
                                      uint64_t textSize,
@@ -275,6 +284,31 @@ void writeElfBytes(const std::string& path,const std::vector<uint8_t>& text,uint
 void writeObject(const std::string& path,const std::vector<CompiledFunction>& funcs,const std::vector<Global>& globals,bool pic=false,
                  const DebugLineBlob& debugLine=DebugLineBlob{},const DebugInfoBlob& debugInfo=DebugInfoBlob{},
                  const EhFrameBlob& ehFrame=EhFrameBlob{});
+
+// In-memory program object (2026-12-16): build the link unit
+// linkSharedObjects would have parsed out of the ET_REL file
+// writeObject(funcs, globals, pic) emits, without serialising the
+// object to disk and parsing it back. On the template full-library
+// edit build that round trip was write-object ~0.5-1.1 s (14k
+// functions / 34k globals through ordered-map symbol tables, a
+// multi-MB file write) plus ~0.3 s of link-parse-objects on the
+// first joint link, for a file no other consumer reads. The
+// constructed unit mirrors writeObject+parseObject field for
+// field (section indices, symbol order incl. the sorted undefined
+// tail, relocation order, alignment defaults) and re-checks the
+// shapes parseObject rejects, so a unit it would have refused
+// still fails closed here and the linked bytes cannot change.
+// No debug/eh_frame blobs: callers that need them keep the file
+// path. The unit is registered in the resident link-unit cache
+// under `key` (a caller content key; empty generates a unique
+// process-local one) and the key is returned for
+// linkSharedObjects' objectKeys. Registering an existing key is
+// a no-op returning it: the key is the caller's content identity,
+// exactly as for a parsed object.
+std::string registerInMemoryObject(const std::vector<CompiledFunction>& funcs,
+                                   const std::vector<Global>& globals,
+                                   bool pic,
+                                   const std::string& key);
 
 void writeSharedObject(const std::string& path,std::vector<uint8_t>& text,
                        const std::vector<LinkPending>& pending,const std::vector<SoExport>& exports,
