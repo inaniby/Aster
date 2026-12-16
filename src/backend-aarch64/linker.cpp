@@ -13,12 +13,37 @@
 #include <map>
 #include <set>
 #include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 #include <sys/stat.h>
 #include <unistd.h>
 
 namespace aster {
+
+// ASTER_TIMING=1 stage timing for the shared-object link
+// (diagnostic, off by default; same switch as build-t-apk).
+struct LinkTimer {
+    bool on = [] {
+        const char* e = std::getenv("ASTER_TIMING");
+        return e && std::string(e) == "1";
+    }();
+    std::chrono::steady_clock::time_point last =
+        std::chrono::steady_clock::now();
+    void mark(const char* stage) {
+        if (!on) return;
+        auto now = std::chrono::steady_clock::now();
+        double ms = std::chrono::duration<double, std::milli>(
+                        now - last)
+                        .count();
+        std::fprintf(stderr,
+                     "aster timing: link-%-18s %9.1f ms\n",
+                     stage, ms);
+        last = now;
+    }
+};
 
 void initIdent(Ehdr& h,uint16_t type){std::memcpy(h.ident,"\x7f""ELF",4);h.ident[4]=2;h.ident[5]=1;h.ident[6]=1;h.type=type;h.machine=183;h.version=1;h.ehsize=sizeof(Ehdr);}
 std::vector<uint8_t> instructionBytes(const std::vector<uint32_t>& ins){
@@ -1432,9 +1457,11 @@ ParsedObject parseObject(const std::string& input){
         // .tbss said it had to start.
         result.tbssAlign=ta;}
     checkedEnd(text.offset,text.size,file.size(),".text data");result.text.assign(file.begin()+text.offset,file.begin()+text.offset+text.size);
-    std::vector<std::string> namesByIndex;
+    std::vector<const std::string*> namesByIndex;
+    namesByIndex.reserve(sym.size/sizeof(Sym));
+    result.symbols.reserve(sym.size/sizeof(Sym));
     bool tlsMarkerSeen = false;
-    for(uint64_t off=0;off<sym.size;off+=sizeof(Sym)){Sym s{};std::memcpy(&s,file.data()+sym.offset+off,sizeof s);std::string name=symbolName(file,str,s.name);namesByIndex.push_back(name);ParsedSymbol ps{name,s.value,s.size,s.info,s.shndx};result.symbols.push_back(ps);
+    for(uint64_t off=0;off<sym.size;off+=sizeof(Sym)){Sym s{};std::memcpy(&s,file.data()+sym.offset+off,sizeof s);std::string movedName=symbolName(file,str,s.name);ParsedSymbol ps{std::move(movedName),s.value,s.size,s.info,s.shndx};result.symbols.push_back(std::move(ps));namesByIndex.push_back(&result.symbols.back().name);const std::string& name=result.symbols.back().name;
         if((s.info>>4)==1&&!name.empty()&&s.shndx!=0){
             uint16_t shndx=s.shndx;
             if(shndx==(uint16_t)result.textIndex){
@@ -1483,8 +1510,8 @@ ParsedObject parseObject(const std::string& input){
             throw Error(input+": weak symbol definitions are not supported: "+name);
         }
     }
-    if(relaIndex>=0){const Shdr& rela=sections[relaIndex];if(rela.type!=4||rela.entsize!=sizeof(Rela)||rela.size%sizeof(Rela)||rela.link!=(uint32_t)symIndex||rela.info!=(uint32_t)result.textIndex)throw Error(input+": malformed .rela.text section");
-        for(uint64_t off=0;off<rela.size;off+=sizeof(Rela)){Rela r{};std::memcpy(&r,file.data()+rela.offset+off,sizeof r);uint32_t si=(uint32_t)(r.info>>32),type=(uint32_t)r.info;if(type!=283&&type!=275&&type!=277&&type!=kRelTlsOff){if(type==kRelTlsTprel)throw Error(input+": R_AARCH64_TLS_TPREL64 in an input object is not supported; Aster emits its own local-exec sequence");throw Error(input+": unsupported AArch64 relocation type "+std::to_string(type));}if(si>=namesByIndex.size()||namesByIndex[si].empty())throw Error(input+": relocation references an invalid symbol");        // v0.23.66-dev: a relocation's footprint is not always one instruction.
+    if(relaIndex>=0){const Shdr& rela=sections[relaIndex];result.relocs.reserve(rela.size/sizeof(Rela));if(rela.type!=4||rela.entsize!=sizeof(Rela)||rela.size%sizeof(Rela)||rela.link!=(uint32_t)symIndex||rela.info!=(uint32_t)result.textIndex)throw Error(input+": malformed .rela.text section");
+        for(uint64_t off=0;off<rela.size;off+=sizeof(Rela)){Rela r{};std::memcpy(&r,file.data()+rela.offset+off,sizeof r);uint32_t si=(uint32_t)(r.info>>32),type=(uint32_t)r.info;if(type!=283&&type!=275&&type!=277&&type!=kRelTlsOff){if(type==kRelTlsTprel)throw Error(input+": R_AARCH64_TLS_TPREL64 in an input object is not supported; Aster emits its own local-exec sequence");throw Error(input+": unsupported AArch64 relocation type "+std::to_string(type));}if(si>=namesByIndex.size()||namesByIndex[si]->empty())throw Error(input+": relocation references an invalid symbol");        // v0.23.66-dev: a relocation's footprint is not always one instruction.
         // kRelTlsOff fills a MOVZ/MOVK pair — 8 bytes — so proving 4 bytes of
         // .text in bounds used to satisfy the check and not the fill: ASAN
         // catches a heap-buffer-overflow at the MOVK read (and the write just
@@ -1503,17 +1530,18 @@ ParsedObject parseObject(const std::string& input){
         // statement after a throw never runs when the check fails, so it was
         // always unconditional, but -Wmisleading-indentation (and the project's
         // own -Werror gate) rejected it. Behaviour is unchanged.
-        result.relocs.push_back({r.offset,namesByIndex[si],type,r.addend});}
+        result.relocs.push_back({r.offset,*namesByIndex[si],type,r.addend});}
     }
     if(result.relaDataIndex>=0){
         if(result.dataIndex<0)throw Error(input+": .rela.data without a .data section");
         const Shdr& rela=sections[result.relaDataIndex];
         if(rela.type!=4||rela.entsize!=sizeof(Rela)||rela.size%sizeof(Rela)||rela.link!=(uint32_t)symIndex||rela.info!=(uint32_t)result.dataIndex)throw Error(input+": malformed .rela.data section");
+        result.dataRelocs.reserve(rela.size/sizeof(Rela));
         for(uint64_t off=0;off<rela.size;off+=sizeof(Rela)){Rela r{};std::memcpy(&r,file.data()+rela.offset+off,sizeof r);uint32_t si=(uint32_t)(r.info>>32),type=(uint32_t)r.info;
             if(type!=kRelAbs64)throw Error(input+": unsupported relocation type "+std::to_string(type)+" in .rela.data");
-            if(si>=namesByIndex.size()||namesByIndex[si].empty())throw Error(input+": relocation references an invalid symbol");
+            if(si>=namesByIndex.size()||namesByIndex[si]->empty())throw Error(input+": relocation references an invalid symbol");
             if(r.offset%8||r.offset>result.data.size()||result.data.size()-r.offset<8)throw Error(input+": .data relocation offset is out of bounds or unaligned");
-            result.dataRelocs.push_back({r.offset,namesByIndex[si],r.addend});}
+            result.dataRelocs.push_back({r.offset,*namesByIndex[si],r.addend});}
     }
     if(result.debugLineIndex>=0){
         const Shdr& dl=sections[result.debugLineIndex];
@@ -1527,7 +1555,7 @@ ParsedObject parseObject(const std::string& input){
         if(rela.type!=4||rela.entsize!=sizeof(Rela)||rela.size%sizeof(Rela)||rela.link!=(uint32_t)symIndex||rela.info!=(uint32_t)result.debugLineIndex)throw Error(input+": malformed .rela.debug_line section");
         for(uint64_t off=0;off<rela.size;off+=sizeof(Rela)){Rela r{};std::memcpy(&r,file.data()+rela.offset+off,sizeof r);uint32_t si=(uint32_t)(r.info>>32),type=(uint32_t)r.info;
             if(type!=kRelAbs64)throw Error(input+": unsupported relocation type "+std::to_string(type)+" in .rela.debug_line");
-            if(si>=namesByIndex.size()||namesByIndex[si].empty())throw Error(input+": relocation references an invalid symbol");
+            if(si>=namesByIndex.size()||namesByIndex[si]->empty())throw Error(input+": relocation references an invalid symbol");
             // An address field sits wherever the variable-length header put it,
             // so there is no alignment to insist on — only bounds.
             if(r.offset>result.debugLine.size()||result.debugLine.size()-r.offset<8)throw Error(input+": .debug_line relocation offset is out of bounds");
@@ -1563,9 +1591,9 @@ ParsedObject parseObject(const std::string& input){
         if(rela.type!=4||rela.entsize!=sizeof(Rela)||rela.size%sizeof(Rela)||rela.link!=(uint32_t)symIndex||rela.info!=(uint32_t)result.debugInfoIndex)throw Error(input+": malformed .rela.debug_info section");
         for(uint64_t off=0;off<rela.size;off+=sizeof(Rela)){Rela r{};std::memcpy(&r,file.data()+rela.offset+off,sizeof r);uint32_t si=(uint32_t)(r.info>>32),type=(uint32_t)r.info;
             if(type!=kRelAbs64)throw Error(input+": unsupported relocation type "+std::to_string(type)+" in .rela.debug_info");
-            if(si>=namesByIndex.size()||namesByIndex[si].empty())throw Error(input+": relocation references an invalid symbol");
+            if(si>=namesByIndex.size()||namesByIndex[si]->empty())throw Error(input+": relocation references an invalid symbol");
             if(r.offset>result.debugInfo.size()||result.debugInfo.size()-r.offset<8)throw Error(input+": .debug_info relocation offset is out of bounds");
-            result.debugInfoPatches.push_back({r.offset,namesByIndex[si],r.addend});}
+            result.debugInfoPatches.push_back({r.offset,*namesByIndex[si],r.addend});}
     }
     // v0.23.33-dev: .eh_frame, read back as a CIE plus one FDE per function.
     // The FDE's own address field is dropped — the link recomputes it — and
@@ -1585,9 +1613,9 @@ ParsedObject parseObject(const std::string& input){
         if(rela.type!=4||rela.entsize!=sizeof(Rela)||rela.size%sizeof(Rela)||rela.link!=(uint32_t)symIndex||rela.info!=(uint32_t)result.ehFrameIndex)throw Error(input+": malformed .rela.eh_frame section");
         for(uint64_t off=0;off<rela.size;off+=sizeof(Rela)){Rela r{};std::memcpy(&r,file.data()+rela.offset+off,sizeof r);uint32_t si=(uint32_t)(r.info>>32),type=(uint32_t)r.info;
             if(type!=kRelPrel32)throw Error(input+": unsupported relocation type "+std::to_string(type)+" in .rela.eh_frame");
-            if(si>=namesByIndex.size()||namesByIndex[si].empty())throw Error(input+": relocation references an invalid symbol");
+            if(si>=namesByIndex.size()||namesByIndex[si]->empty())throw Error(input+": relocation references an invalid symbol");
             if(r.offset>ehFrameBytes.size()||ehFrameBytes.size()-r.offset<4)throw Error(input+": .eh_frame relocation offset is out of bounds");
-            ehRelocs[r.offset]={namesByIndex[si],r.addend};}
+            ehRelocs[r.offset]={*namesByIndex[si],r.addend};}
     }
     if(result.ehFrameIndex>=0){
         uint64_t pos=0;
@@ -1702,11 +1730,38 @@ static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
                                          const std::vector<std::string>& entryRoots,
                                          const std::set<std::string>& weakNames={}){
     GcStats stats;
-    struct Node { size_t object=0; size_t symIndex=0; std::string name; uint64_t start=0,size=0; int section=0; bool isFunc=false; bool live=false; std::string reason; };
+    // Node names are views into the objects' symbol tables
+    // (stable for the whole pass: symbols are never appended
+    // here), and the name indexes are hash maps: the ordered
+    // maps + per-node name copies were the bulk of gc-prune on
+    // the 47k-symbol template program object. Iteration order
+    // of these maps is never observed; every result below is
+    // built by walking nodes/relocs in their original order.
+    struct Node { size_t object=0; size_t symIndex=0; std::string_view name; uint64_t start=0,size=0; int section=0; bool isFunc=false; bool live=false; std::string reason; };
     std::vector<Node> nodes;
+    {
+        size_t totalSyms=0;
+        for(const auto& obj:objects)totalSyms+=obj.symbols.size();
+        nodes.reserve(totalSyms);
+    }
     std::vector<std::vector<size_t>> byObject(objects.size());
-    std::map<std::pair<size_t,std::string>,size_t> byObjName;
-    std::map<std::string,size_t> globalCount;
+    struct ObjNameKey {
+        size_t object;
+        std::string_view name;
+        bool operator==(const ObjNameKey& o) const {
+            return object==o.object&&name==o.name;
+        }
+    };
+    struct ObjNameHash {
+        size_t operator()(const ObjNameKey& k) const {
+            return std::hash<std::string_view>{}(k.name)*1315423911u+k.object;
+        }
+    };
+    std::unordered_map<ObjNameKey,size_t,ObjNameHash> byObjName;
+    std::unordered_map<std::string_view,size_t> globalCount;
+    std::unordered_set<std::string_view> weakView;
+    weakView.reserve(weakNames.size()*2+1);
+    for(const auto& w:weakNames)weakView.insert(w);
     bool valid=true;
     for(size_t oi=0;oi<objects.size();++oi){
         ParsedObject& obj=objects[oi];
@@ -1732,8 +1787,8 @@ static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
             const size_t index=nodes.size();
             nodes.push_back({oi,si,s.name,s.value,s.size,section,isFunc,false,""});
             byObject[oi].push_back(index);
-            if(!byObjName.emplace(std::make_pair(oi,s.name),index).second)valid=false;
-            globalCount[s.name]++;
+            if(!byObjName.emplace(ObjNameKey{oi,s.name},index).second)valid=false;
+            globalCount[std::string_view(s.name)]++;
             if(isFunc){stats.functionsTotal++;stats.textBytesTotal+=s.size;}
             else {stats.dataTotal++;if(section==2||section==5)stats.bssBytesTotal+=s.size;else stats.dataBytesTotal+=s.size;}
         }
@@ -1829,13 +1884,14 @@ static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
             if(owner!=SIZE_MAX)dataRelocsByNode[owner].push_back(&r);
         }
     }
-    std::map<std::string,size_t> globalOwner;
+    std::unordered_map<std::string_view,size_t> globalOwner;
+    globalOwner.reserve(nodes.size()*2+1);
     for(size_t i=0;i<nodes.size();++i)if(globalCount[nodes[i].name]==1)globalOwner[nodes[i].name]=i;
     auto resolve=[&](size_t oi,const std::string& raw)->size_t{
-        std::string s=raw;
+        std::string_view s=raw;
         if(s.compare(0,12,"__aster_gat_")==0)s=s.substr(12);
         if(s=="__aster_init_next")return SIZE_MAX;
-        auto it=byObjName.find(std::make_pair(oi,s));
+        auto it=byObjName.find(ObjNameKey{oi,s});
         if(it!=byObjName.end())return it->second;
         auto go=globalOwner.find(s);
         if(go!=globalOwner.end())return go->second;
@@ -1848,7 +1904,7 @@ static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
     for(size_t i=0;i<nodes.size();++i)if(nodes[i].name=="__aster_init")markLive(i,"root:__aster_init");
     for(const auto& root:entryRoots)
         for(size_t oi=0;oi<objects.size();++oi){
-            auto it=byObjName.find(std::make_pair(oi,root));
+            auto it=byObjName.find(ObjNameKey{oi,root});
             if(it!=byObjName.end())markLive(it->second,"root:"+root);
         }
     while(!work.empty()){
@@ -1863,8 +1919,8 @@ static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
                 // Weak edge: taking a weak symbol's address does
                 // not root it; only a direct call (or a root /
                 // init) does. See gcWeak in linker.h.
-                if(r.type!=283&&weakNames.count(nodes[target].name))continue;
-                markLive(target,n.name+(r.type==283?" via call":" via address"));
+                if(r.type!=283&&weakView.count(nodes[target].name))continue;
+                markLive(target,std::string(n.name)+(r.type==283?" via call":" via address"));
             }
         }else if(n.section==1){
             // Data-to-symbol edges: a live table keeps its targets
@@ -1876,17 +1932,18 @@ static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
                 const size_t target=resolve(n.object,r.symbol);
                 if(target==SIZE_MAX)continue;
                 if(r.addend<0||(uint64_t)r.addend>nodes[target].size)valid=false;
-                if(weakNames.count(nodes[target].name))continue;
-                markLive(target,n.name+" via data-table");
+                if(weakView.count(nodes[target].name))continue;
+                markLive(target,std::string(n.name)+" via data-table");
             }
         }
     }
     if(!valid){stats.skipped=true;stats.skipReason="unexpected object shape, nothing pruned";return stats;}
     for(const auto& n:nodes)if(n.live){
-        stats.keptNames.insert(n.name);
-        if(!stats.keepReasons.count(n.name))stats.keepReasons[n.name]=n.reason;
-        stats.keepSizes[n.name]+=n.size;
-        stats.keepSections[n.name]=n.section;
+        const std::string key(n.name);
+        stats.keptNames.insert(key);
+        if(!stats.keepReasons.count(key))stats.keepReasons[key]=n.reason;
+        stats.keepSizes[key]+=n.size;
+        stats.keepSections[key]=n.section;
         if(n.isFunc){stats.functionsKept++;stats.textBytesKept+=n.size;}
         else {stats.dataKept++;if(n.section==2||n.section==5)stats.bssBytesKept+=n.size;else stats.dataBytesKept+=n.size;}
     }
@@ -1900,12 +1957,13 @@ static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
     std::vector<WeakPatch> patches;
     if(!weakNames.empty()){
         std::vector<std::pair<size_t,uint64_t>> dataZero; // object, .data slot offset
-        for(const auto& n:nodes)if(!n.live&&weakNames.count(n.name))
-            stats.weakPrunedNames.insert(n.name);
+        for(const auto& n:nodes)if(!n.live&&weakView.count(n.name))
+            stats.weakPrunedNames.insert(std::string(n.name));
         for(size_t oi=0;oi<objects.size();++oi){
             const ParsedObject& obj=objects[oi];
             // Map each text reloc offset to its reloc for pair checks.
-            std::map<uint64_t,const ParsedReloc*> byOffset;
+            std::unordered_map<uint64_t,const ParsedReloc*> byOffset;
+            byOffset.reserve(obj.relocs.size()*2+1);
             for(const auto& r:obj.relocs)byOffset[r.offset]=&r;
             for(size_t ni=0;ni<nodes.size();++ni){
                 const Node& n=nodes[ni];
@@ -1917,12 +1975,12 @@ static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
                         if(4>n.start+n.size-r.offset)continue;
                         const size_t target=resolve(oi,r.symbol);
                         if(target==SIZE_MAX||nodes[target].live)continue;
-                        if(!weakNames.count(nodes[target].name))continue;
+                        if(!weakView.count(nodes[target].name))continue;
                         if(r.type!=275)continue; // the ADD half is handled with its ADRP
                         auto addIt=byOffset.find(r.offset+4);
                         if(addIt==byOffset.end()||addIt->second->type!=277||addIt->second->symbol!=r.symbol){
                             stats.skipped=true;
-                            stats.skipReason="weak symbol '"+nodes[target].name+"' address site is not an ADRP/ADD pair, nothing pruned";
+                            stats.skipReason="weak symbol '"+std::string(nodes[target].name)+"' address site is not an ADRP/ADD pair, nothing pruned";
                             return stats;
                         }
                         auto wordAt=[&](uint64_t off)->uint32_t{
@@ -1932,7 +1990,7 @@ static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
                         const uint32_t adrp=wordAt(r.offset),add=wordAt(r.offset+4);
                         if((adrp&0x9f00001fu)!=0x90000010u||(add&0xff8003ffu)!=0x91000210u){
                             stats.skipped=true;
-                            stats.skipReason="weak symbol '"+nodes[target].name+"' address site is not ADRP X16 / ADD X16,X16, nothing pruned";
+                            stats.skipReason="weak symbol '"+std::string(nodes[target].name)+"' address site is not ADRP X16 / ADD X16,X16, nothing pruned";
                             return stats;
                         }
                         patches.push_back({oi,r.offset,wordAt(r.offset+8)==0xf9400210u});
@@ -1944,7 +2002,7 @@ static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
                         const DataReloc& r=*rp;
                         const size_t target=resolve(oi,r.symbol);
                         if(target==SIZE_MAX||nodes[target].live)continue;
-                        if(!weakNames.count(nodes[target].name))continue;
+                        if(!weakView.count(nodes[target].name))continue;
                         dataZero.push_back({oi,r.offset});
                     }
                 }
@@ -2071,7 +2129,7 @@ static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
                 const Node& n=nodes[ni];
                 if(n.live){
                     const size_t target=resolve(oi,r.symbol);
-                    const bool weakDead=target!=SIZE_MAX&&!nodes[target].live&&weakNames.count(nodes[target].name);
+                    const bool weakDead=target!=SIZE_MAX&&!nodes[target].live&&weakView.count(nodes[target].name);
                     if(!weakDead){
                         DataReloc copy=r;
                         copy.offset=obj.symbols[n.symIndex].value+(r.offset-n.start);
@@ -4074,15 +4132,18 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
                        const std::vector<std::string>* exportOnly,
                        const std::vector<std::string>& gcWeak){
     if(inputs.empty())throw Error("link-so requires at least one input object");
+    LinkTimer linkTimer;
     std::vector<ParsedObject> parsedObjects;
     parsedObjects.reserve(inputs.size());
     for(const auto& input:inputs)parsedObjects.push_back(parseObject(input));
+    linkTimer.mark("parse-objects");
     GcStats gcStats;
     if(gcSections){
         std::vector<std::string> roots={"ANativeActivity_onCreate","main","JNI_OnLoad"};
         roots.insert(roots.end(),gcKeep.begin(),gcKeep.end());
         const std::set<std::string> weakSet(gcWeak.begin(),gcWeak.end());
         gcStats=pruneUnreachableFunctions(parsedObjects,roots,weakSet);
+        linkTimer.mark("gc-prune");
         if(gcReport){
             gcReport->ran=true;
             gcReport->skipped=gcStats.skipped;
@@ -4509,7 +4570,9 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
     for(const auto& site:gcStats.weakNopSites)
         if(site.first<textBases.size())
             spec.removableNops.push_back(textBases[site.first]+site.second);
+    linkTimer.mark("merge");
     const size_t compacted=writeSharedObjectDyn(output,mergedText,pending,spec,pageSize);
+    linkTimer.mark("write-so");
     if(gcReport)gcReport->compactedNops=compacted;
     if(verbose&&compacted)
         std::cout<<"aster: verbose: link-so: NOP compaction removed "<<compacted

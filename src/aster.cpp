@@ -1870,6 +1870,11 @@ struct FnCodegenCache {
     // emission order, synthetic initializer last when present).
     std::string tablesFingerprint;
     std::vector<std::string> orderedKeys;
+    // Keys whose entry was moved (not copied) into the output:
+    // the entries map holds moved-from values for these, so a
+    // store-back must take them from the compiled output
+    // (orderedKeys[i] <-> out[i]) instead of the map.
+    std::unordered_set<std::string> movedKeys;
 };
 namespace {
 std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functions,std::vector<Global>& globals,bool sharedObject=false,bool chainTail=true,bool boundsCheck=false,bool debugLine=false,bool compactFrames=false,FnCodegenCache* fnCache=nullptr){
@@ -1939,12 +1944,15 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
     std::string fnCacheTables;
     CacheHasher fnCacheSeed;
     if(fnCache&&fnCache->entries){
-        CacheWriter tw;
-        tw.startHash();
-        tw.boolean(sharedObject);tw.boolean(chainTail);
-        tw.boolean(boundsCheck);tw.boolean(debugLine);
-        tw.boolean(compactFrames);tw.boolean(needInit);
-        for(const auto& f:functions){
+        // Tables fingerprint in fixed slices hashed in parallel
+        // (daemon-incr phase 2): serialising 13k signatures +
+        // 34k globals serially was a whole-program walk on every
+        // build. Slice boundaries are fixed (16+16+1) so the
+        // fingerprint does not depend on the job count; the
+        // value differs from the serial form, which only costs
+        // a one-time cache invalidation (the compiler hash in
+        // every cache key already does that per binary).
+        auto serFnSig=[](CacheWriter& tw,const Function& f){
             tw.str(f.name);cacheSer(tw,f.params);
             cacheSer(tw,f.paramPtr);cacheSer(tw,f.paramBool);
             cacheSer(tw,f.paramTypes);cacheSer(tw,f.paramDims);
@@ -1956,8 +1964,8 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
             cacheSer(tw,f.returnFuncSig);tw.boolean(f.returnIsFunc);
             cacheSer(tw,f.returnReturnFuncSig);
             tw.boolean(f.returnReturnIsFunc);
-        }
-        for(const auto& g:globals){
+        };
+        auto serGlSig=[](CacheWriter& tw,const Global& g){
             tw.str(g.name);cacheSer(tw,g.ty);
             tw.boolean(g.external);tw.boolean(g.isArray);
             tw.u32(g.count);cacheSer(tw,g.dims);
@@ -1965,14 +1973,45 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
             tw.boolean(g.isString);tw.boolean(g.tls);
             cacheSer(tw,g.funcSig);tw.boolean(g.isFunc);
             cacheSer(tw,g.returnFuncSig);tw.boolean(g.returnIsFunc);
-        }
-        cacheSer(tw,g_structs);
-        cacheSer(tw,g_structIndex);
-        cacheSer(tw,g_enums);
-        cacheSer(tw,g_enumIndex);
-        tw.u32(static_cast<uint32_t>(g_enumConsts.size()));
-        for(const auto& kv:g_enumConsts){tw.str(kv.first);tw.i64(kv.second);}
-        cacheSer(tw,g_typeAlias);
+        };
+        const size_t kSlices=16;
+        std::vector<std::string> sliceHashes(2*kSlices+1);
+        tapkParallelFor(2*kSlices+1,1,[&](size_t s){
+            CacheWriter tw;
+            tw.startHash();
+            if(s<kSlices){
+                size_t begin=functions.size()*s/kSlices;
+                size_t end=functions.size()*(s+1)/kSlices;
+                tw.u32(static_cast<uint32_t>(end-begin));
+                for(size_t i=begin;i<end;i++)
+                    serFnSig(tw,functions[i]);
+            }else if(s<2*kSlices){
+                size_t g=s-kSlices;
+                size_t begin=globals.size()*g/kSlices;
+                size_t end=globals.size()*(g+1)/kSlices;
+                tw.u32(static_cast<uint32_t>(end-begin));
+                for(size_t i=begin;i<end;i++)
+                    serGlSig(tw,globals[i]);
+            }else{
+                tw.boolean(sharedObject);tw.boolean(chainTail);
+                tw.boolean(boundsCheck);tw.boolean(debugLine);
+                tw.boolean(compactFrames);tw.boolean(needInit);
+                cacheSer(tw,g_structs);
+                cacheSer(tw,g_structIndex);
+                cacheSer(tw,g_enums);
+                cacheSer(tw,g_enumIndex);
+                tw.u32(static_cast<uint32_t>(g_enumConsts.size()));
+                for(const auto& kv:g_enumConsts){
+                    tw.str(kv.first);tw.i64(kv.second);
+                }
+                cacheSer(tw,g_typeAlias);
+            }
+            sliceHashes[s]=tw.finishHash();
+        });
+        CacheWriter tw;
+        tw.startHash();
+        tw.str("tables-v2");
+        for(const auto& h:sliceHashes)tw.str(h);
         fnCacheTables=tw.finishHash();
         if(fnCache)fnCache->tablesFingerprint=fnCacheTables;
         fnCacheSeed.update(
@@ -2011,12 +2050,32 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
             auto it=entries.find(keys[i]);
             if(it!=entries.end()&&it->second.name==f->name){
                 hit[i]=1;
-                out[i]=it->second;
             }else if(it!=entries.end()){
                 collisions[i]=it->second.name;
             }
         });
         fnCache->orderedKeys=keys;
+        // Move hits out of the entries map instead of copying
+        // every CompiledFunction (code + relocs + debug rows):
+        // the caller owns the map for this build only, and a
+        // store-back takes moved entries from the output (see
+        // FnCodegenCache::movedKeys). Duplicate keys copy from
+        // the first slot that took the entry.
+        {
+            std::unordered_map<std::string,size_t> firstSlot;
+            for(size_t i=0;i<order.size();i++){
+                if(!hit[i])continue;
+                auto dup=firstSlot.find(keys[i]);
+                if(dup!=firstSlot.end()){
+                    out[i]=out[dup->second];
+                    continue;
+                }
+                firstSlot.emplace(keys[i],i);
+                auto it=fnCache->entries->find(keys[i]);
+                out[i]=std::move(it->second);
+                fnCache->movedKeys.insert(keys[i]);
+            }
+        }
         for(size_t i=0;i<order.size();i++){
             const Function* f=order[i];
             if(hit[i]){fnCache->hits++;continue;}
@@ -2107,7 +2166,8 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
             if(it!=fnCache->entries->end()&&
                it->second.name==init.name){
                 fnCache->hits++;
-                out.push_back(it->second);
+                out.push_back(std::move(it->second));
+                fnCache->movedKeys.insert(key);
                 return out;
             }
             fnCache->misses++;
@@ -12288,10 +12348,21 @@ static std::set<std::string> p4DynsymDefinedNames(
 // The bootstrap defines the 26 __td_jni_class/method cache slots
 // the runtime declares extern (the backend-emitted .bss pairs of
 // the C shape).
+// Resident-daemon replay deps (defined with the resident store
+// below): every external file a build reads is recorded with its
+// stat identity so the daemon parent can replay a no-change
+// build without forking. No-ops outside a daemon child.
+static void residentRecordDep(const std::string& path);
+static void residentRecordDepMaybe(const std::string& path);
+static void residentRecordDirList(const std::string& dir,
+                                  const std::string& exts);
 static std::string p5RuntimeDir(const std::string& cliDir,
                                 const char* argv0){
     auto hasRuntime=[&](const std::string& dir){
         if(dir.empty())return false;
+        // Record the probe itself: a higher-priority runtime dir
+        // appearing later must invalidate a replayed build.
+        residentRecordDepMaybe(dir+"/td_runtime_r1.ast");
         std::ifstream in(dir+"/td_runtime_r1.ast");
         return in.good();
     };
@@ -12417,6 +12488,7 @@ static std::string p5AmalgamateRuntime(const std::string& dir,
     files.push_back({dir+"/../hal","td_hal_m2.ast"});
     std::vector<std::string> sources;
     for(const auto& file:files){
+        residentRecordDep(file.first+"/"+file.second);
         std::ifstream in(file.first+"/"+file.second);
         if(!in)throw Error("build-t-apk: cannot read runtime/HAL source "+
                            file.first+"/"+file.second);
@@ -12616,6 +12688,7 @@ static std::vector<std::string> p7ExtraJavaFiles(
             std::error_code ec;
             std::vector<std::filesystem::path> sources;
             if (std::filesystem::is_directory(path, ec)) {
+                residentRecordDirList(path.string(), ".java");
                 for (const auto& entry :
                      std::filesystem::directory_iterator(path, ec))
                     if (entry.path().extension() == ".java")
@@ -12851,6 +12924,110 @@ static std::mutex g_residentRecordMutex;
 static bool g_residentDebugLog = false;
 static std::string g_residentDeriveKey;
 static std::string g_residentSoName;
+// No-change replay deps: every external file the build read
+// (inputs, archives/android.jar/extra-java via fileHash,
+// resources, runtime .ast files, signing key/cert) plus the
+// parent directories whose listing could change resolution
+// (dependency dirs, resource/extra-java search dirs), each with
+// the stat identity seen at read time. A probed-but-absent path
+// is recorded with size==UINT64_MAX (must stay absent). The
+// daemon parent replays the stored APK bytes only when argv+cwd
+// match a previous successful build and every dep stat still
+// matches; anything else forks the full build. Same accepted
+// stat-identity risk as the hash memo above.
+static std::map<std::string, ResidentFileStat> g_residentDeps;
+static std::set<std::string> g_residentDepsRaw;
+static std::mutex g_residentDepsMutex;
+static bool g_residentDepsActive = false;
+static bool g_residentReplayable = false;
+static std::string residentAbsPath(const std::string& path) {
+    std::error_code ec;
+    std::filesystem::path abs =
+        std::filesystem::absolute(std::filesystem::path(path), ec);
+    if (ec) return path;
+    return abs.lexically_normal().string();
+}
+static void residentRecordDepImpl(const std::string& path,
+                                  bool maybe) {
+    if (!g_residentDepsActive || path.empty()) return;
+    {
+        std::lock_guard<std::mutex> lock(g_residentDepsMutex);
+        if (!g_residentDepsRaw.insert(path).second) return;
+    }
+    ResidentFileStat st;
+    bool have = residentStatFile(path, st);
+    if (!have && !maybe) return;
+    if (!have) st.size = UINT64_MAX;
+    std::lock_guard<std::mutex> lock(g_residentDepsMutex);
+    g_residentDeps.emplace(residentAbsPath(path), st);
+}
+static void residentRecordDep(const std::string& path) {
+    residentRecordDepImpl(path, false);
+}
+static void residentRecordDepMaybe(const std::string& path) {
+    residentRecordDepImpl(path, true);
+}
+// Directory-listing deps: a dependency directory contributes
+// its direct .jar/.aar children and an @外部Java文件 directory
+// its .java children, so the replay fingerprint is the sorted
+// child-name list for those extensions -- not the directory
+// stat, whose mtime moves when the build itself writes temp
+// files beside the output.
+static std::map<std::string, std::pair<std::string, std::string>>
+    g_residentDirDeps;  // abs dir -> {exts, hash}
+static std::string residentDirListHash(const std::string& dir,
+                                       const std::string& exts) {
+    std::vector<std::string> wanted;
+    size_t at = 0;
+    while (at <= exts.size()) {
+        size_t comma = exts.find(',', at);
+        wanted.push_back(exts.substr(
+            at, comma == std::string::npos ? std::string::npos
+                                           : comma - at));
+        if (comma == std::string::npos) break;
+        at = comma + 1;
+    }
+    std::vector<std::string> names;
+    std::error_code ec;
+    for (const auto& entry :
+         std::filesystem::directory_iterator(dir, ec)) {
+        std::string name = entry.path().filename().string();
+        for (const auto& ext : wanted)
+            if (name.size() > ext.size() &&
+                name.compare(name.size() - ext.size(),
+                             ext.size(), ext) == 0)
+                names.push_back(name);
+    }
+    std::sort(names.begin(), names.end());
+    CacheHasher hasher;
+    for (const auto& name : names) {
+        hasher.update(
+            reinterpret_cast<const uint8_t*>(name.data()),
+            name.size());
+        const uint8_t sep = '\n';
+        hasher.update(&sep, 1);
+    }
+    return hasher.finishHex();
+}
+static void residentRecordDirList(const std::string& dir,
+                                  const std::string& exts) {
+    if (!g_residentDepsActive || dir.empty()) return;
+    std::string abs = residentAbsPath(dir);
+    {
+        std::lock_guard<std::mutex> lock(g_residentDepsMutex);
+        if (g_residentDirDeps.count(abs)) return;
+    }
+    std::string hash = residentDirListHash(abs, exts);
+    std::lock_guard<std::mutex> lock(g_residentDepsMutex);
+    g_residentDirDeps.emplace(abs,
+                              std::make_pair(exts, hash));
+}
+static void residentRecordDepDirOf(const std::string& path) {
+    size_t slash = path.rfind('/');
+    if (slash == std::string::npos) return;
+    residentRecordDirList(
+        slash == 0 ? "/" : path.substr(0, slash), ".jar,.aar");
+}
 // Daemon child: record pipe fd; runBuildTApk finishes through
 // residentChildFinish on success so the child _exits without
 // destructing the whole program/table/dex object graph
@@ -12930,6 +13107,10 @@ struct TApkCache {
     // Content hash of a file (memoised); "" when unreadable, which
     // callers treat as "do not cache this unit".
     std::string fileHash(const std::string& path) {
+        // Replay dep: archives, android.jar, extra-java and
+        // degrade class sources all pass through here.
+        residentRecordDep(path);
+        residentRecordDepDirOf(path);
         {
             std::lock_guard<std::mutex> lock(fileHashesMutex);
             auto it = fileHashes.find(path);
@@ -13796,6 +13977,13 @@ struct TResidentStore {
     // the raw disk payload), with the stripped-statement count
     // for the build log line.
     std::map<std::string, size_t> bootstrapStripped;
+    // Joint-link results by link key: .so bytes + the GcReport
+    // the fixpoint reads. Deserialising the report (47k kept
+    // names + reason/size/section maps) on every link-cache
+    // hit was most of joint-link on an edit build.
+    std::map<std::string,
+             std::pair<std::string, aster::GcReport>>
+        jointLink;
     // Peer DEX classes by deriveKey + "|" + soName.
     std::map<std::string, std::vector<aster::dex::DexClass>>
         peerDex;
@@ -13804,8 +13992,26 @@ struct TResidentStore {
         aster::TProgram program;
     };
     std::map<std::string, ParsedFile> parsed;
+    // No-change replay entries, keyed by argv+cwd: the APK
+    // bytes and log of the last successful build plus the dep
+    // stat identities it read. A repeat request whose deps all
+    // still stat-match is answered from here without forking.
+    struct ReplayEntry {
+        std::string output;
+        std::string outputArg;
+        std::string apk;
+        std::string log;
+        std::vector<std::pair<std::string, ResidentFileStat>>
+            deps;
+        // abs dir -> {exts, listing hash}
+        std::map<std::string,
+                 std::pair<std::string, std::string>>
+            dirDeps;
+    };
+    std::map<std::string, ReplayEntry> replay;
     long builds = 0;
     long residentHits = 0;
+    long replayHits = 0;
 };
 // Set only in the daemon parent (children inherit it by fork);
 // null in every one-shot build, which then runs unchanged.
@@ -13816,6 +14022,7 @@ static TResidentStore* g_resident = nullptr;
 // live objects; the rest stay as payload bytes. Returns false
 // when the payload does not parse (the unit then simply misses
 // resident next build and recomputes / reloads from disk).
+static void cacheDeser(CacheReader& r, aster::GcReport& g);
 static bool residentIngestPayload(TResidentStore& store,
                                   const std::string& kind,
                                   const std::string& key,
@@ -13962,7 +14169,18 @@ static bool residentIngestPayload(TResidentStore& store,
         store.codegen[key] = std::move(entries);
         return true;
     }
-    // Payload-only kinds (joint-link, dex-prune, package,
+    if (kind == "joint-link") {
+        CacheReader reader(payload);
+        std::vector<uint8_t> soBytes = reader.bytes();
+        aster::GcReport report;
+        cacheDeser(reader, report);
+        if (!reader.done() || soBytes.empty()) return false;
+        store.jointLink[key] = {
+            std::string(soBytes.begin(), soBytes.end()),
+            std::move(report)};
+        return true;
+    }
+    // Payload-only kinds (dex-prune, package,
     // runtime-tu, register-tu, program-object): keep the bytes.
     (*store.payloads)[kind + "|" + key] = std::move(payload);
     return true;
@@ -14762,6 +14980,12 @@ static std::string p7ProgramSignatureFingerprint(
     return w.finishHash();
 }
 
+template <typename V>
+static V p7MapGet(const std::map<std::string, V>& m,
+                  const std::string& key) {
+    auto it = m.find(key);
+    return it == m.end() ? V() : it->second;
+}
 static P7DegradeResult p7DegradeLeaves(
         const aster::TProgram& program,
         const aster::binding::BindingTable& table,
@@ -14912,8 +15136,8 @@ static P7DegradeResult p7DegradeLeaves(
     // declaring class). Proxy owners nest under the holder.
     for (const auto& cls : program.classes) {
         std::string ownerBinary = out.holderBinary.count(cls.name)
-                                      ? out.holderBinary[cls.name]
-                                      : out.tClassBinary[cls.name];
+                                      ? p7MapGet(out.holderBinary, cls.name)
+                                      : p7MapGet(out.tClassBinary, cls.name);
         for (const auto& member : cls.members) {
             if (member.kind != aster::TMemberKind::CodeBlock)
                 continue;
@@ -15550,8 +15774,10 @@ static P7DegradeResult p7DegradeLeaves(
         [&](const aster::TClassDecl& cls,
             const std::vector<std::pair<
                 int, const aster::TCodeLeafRecord*>>&
-                syntheticRecords) {
-            ensureSharedMaps();
+                syntheticRecords,
+            const std::shared_ptr<std::map<
+                std::string, aster::dex::TjClassView>>&
+                viewCache) {
             P7DegradeFragment frag;
             auto pushWholeLeaf = [&](P7Leaf& leaf) {
                 leaf.throwsUnconditionally =
@@ -15587,8 +15813,8 @@ static P7DegradeResult p7DegradeLeaves(
         P7MemberResult& result = frag.member;
         bool isProxy = out.proxyTarget.count(cls.name) > 0;
         std::string ownerBinary = isProxy
-                                      ? out.holderBinary[cls.name]
-                                      : out.tClassBinary[cls.name];
+                                      ? p7MapGet(out.holderBinary, cls.name)
+                                      : p7MapGet(out.tClassBinary, cls.name);
         std::vector<aster::TJMemberDecl> injectDecls;
         for (const auto& decl : decls) {
             bool isStatic = false;
@@ -15626,12 +15852,12 @@ static P7DegradeResult p7DegradeLeaves(
             aster::dex::TjLeafContext ctx;
             ctx.table = &table;
             ctx.peers = sharedPeers;
-            ctx.sharedViewCache = sharedViewCache;
+            ctx.sharedViewCache = viewCache;
             ctx.tClassBinary = sharedTClassBinary;
             ctx.ownerTName = cls.name;
             ctx.ownerBinary = ownerBinary;
             ctx.imports = p7ImportsOf(cls.annotations);
-            ctx.nestedTypes = out.nestedTypesByOwner[cls.name];
+            ctx.nestedTypes = p7MapGet(out.nestedTypesByOwner, cls.name);
             auto fields = tFieldsOf(cls);
             ctx.tFields = fields.first;
             ctx.tFieldStatic = fields.second;
@@ -15641,7 +15867,7 @@ static P7DegradeResult p7DegradeLeaves(
             ctx.sysPackage = packageName;
             ctx.holderByTarget = holderByTarget;
             if (isProxy)
-                ctx.staticFallbackBinary = out.tClassBinary[cls.name];
+                ctx.staticFallbackBinary = p7MapGet(out.tClassBinary, cls.name);
             std::string superBinary = "java/lang/Object";
             std::vector<std::string> interfaces;
             auto modelIt = out.peers.find(ownerBinary);
@@ -16223,27 +16449,27 @@ static P7DegradeResult p7DegradeLeaves(
         aster::dex::TjLeafContext ctx;
         ctx.table = &table;
         ctx.peers = sharedPeers;
-        ctx.sharedViewCache = sharedViewCache;
+        ctx.sharedViewCache = viewCache;
         ctx.tClassBinary = sharedTClassBinary;
         ctx.ownerTName = leaf.owner;
-        ctx.ownerBinary = out.tClassBinary[leaf.owner];
+        ctx.ownerBinary = p7MapGet(out.tClassBinary, leaf.owner);
         ctx.ownerIsProxy = out.proxyTarget.count(leaf.owner) > 0;
         auto rit = out.receiverDesc.find(leaf.owner);
         if (rit != out.receiverDesc.end()) ctx.receiverDesc = rit->second;
         ctx.imports = leaf.imports;
         ctx.methodName = leaf.synthetic ? leaf.dexName : leaf.member;
         ctx.sysSourceFile = leaf.sourceFile.empty()
-                                ? byName[leaf.owner]->sourceFile
+                                ? byName.at(leaf.owner)->sourceFile
                                 : leaf.sourceFile;
         ctx.sysLine = leaf.line;
         ctx.sysPackage = packageName;
         ctx.isStatic = leaf.isStatic;
         ctx.params = leaf.params;
         ctx.returnDesc = leaf.returnDesc;
-        auto fields = tFieldsOf(*byName[leaf.owner]);
+        auto fields = tFieldsOf(*byName.at(leaf.owner));
         ctx.tFields = fields.first;
         ctx.tFieldStatic = fields.second;
-        ctx.nestedTypes = out.nestedTypesByOwner[leaf.owner];
+        ctx.nestedTypes = p7MapGet(out.nestedTypesByOwner, leaf.owner);
         // Nest host is the peer (or proxy holder), and generated
         // anonymous/lambda/local classes are seeded from it so
         // they live in the peer package, not the proxy target's
@@ -16253,13 +16479,13 @@ static P7DegradeResult p7DegradeLeaves(
         // accessor were package-private, and its binary name
         // would not carry the nest host as prefix).
         ctx.nestRoot = ctx.ownerIsProxy
-                           ? out.holderBinary[leaf.owner]
+                           ? p7MapGet(out.holderBinary, leaf.owner)
                            : ctx.ownerBinary;
         ctx.anonSeed = ctx.nestRoot + "$" +
                        aster::cnMangleSymbolPart(leaf.member) +
                        std::to_string(leaf.line);
         if (ctx.ownerIsProxy)
-            ctx.staticFallbackBinary = out.holderBinary[leaf.owner];
+            ctx.staticFallbackBinary = p7MapGet(out.holderBinary, leaf.owner);
         ctx.holderByTarget = holderByTarget;
         std::vector<aster::TJStmtPtr> leafStmts = leaf.stmts;
         if (leaf.synthetic && leaf.writeBackIndex >= 0) {
@@ -16397,24 +16623,85 @@ static P7DegradeResult p7DegradeLeaves(
                         fragments[ci] = P7DegradeFragment{};
                 }
             });
-        for (size_t ci = 0; ci < program.classes.size(); ci++) {
-            if (fragLoaded[ci]) {
-                fragHits++;
-                continue;
+        for (size_t ci = 0; ci < program.classes.size(); ci++)
+            (fragLoaded[ci] ? fragHits : fragMisses)++;
+        if (fragMisses > 0) {
+            // Fragment misses compute in parallel: each class
+            // writes only its own slot, shared maps are read
+            // through p7MapGet (no operator[] mutation), and
+            // each worker thread gets its own view cache (the
+            // shared one is a plain map). Merge order below is
+            // program order, so results are byte-identical to
+            // the serial pass. A signature change invalidates
+            // every fragment (maps fingerprint); serial compute
+            // was 5.7 s of the stdlib-constant edit build.
+            ensureSharedMaps();
+            static std::atomic<uint64_t> viewCacheGen{0};
+            const uint64_t gen = ++viewCacheGen;
+            // Dynamic scheduling: fragment cost is skewed (a
+            // few huge classes dominate), so static contiguous
+            // chunks leave one worker with most of the work.
+            std::atomic<size_t> nextClass{0};
+            std::exception_ptr fragError;
+            std::mutex fragErrorMutex;
+            auto fragWorker = [&]() {
+                for (;;) {
+                const size_t ci = nextClass.fetch_add(1);
+                if (ci >= program.classes.size()) return;
+                if (fragLoaded[ci]) continue;
+                try {
+                thread_local uint64_t tlsGen = 0;
+                thread_local std::shared_ptr<std::map<
+                    std::string, aster::dex::TjClassView>>
+                    tlsCache;
+                if (tlsGen != gen || !tlsCache) {
+                    tlsCache = std::make_shared<std::map<
+                        std::string, aster::dex::TjClassView>>();
+                    tlsGen = gen;
+                }
+                const aster::TClassDecl& cls =
+                    program.classes[ci];
+                static const std::vector<std::pair<
+                    int, const aster::TCodeLeafRecord*>>
+                    kNoSynthetic;
+                auto synIt = syntheticByOwner.find(cls.name);
+                const auto& syntheticRecords =
+                    (lastIndex.at(cls.name) == ci &&
+                     synIt != syntheticByOwner.end())
+                        ? synIt->second
+                        : kNoSynthetic;
+                fragments[ci] = computeFragment(
+                    cls, syntheticRecords, tlsCache);
+                if (fragCacheable[ci]) {
+                    CacheWriter writer;
+                    writer.enableIntern();
+                    cacheSer(writer, fragments[ci]);
+                    cache->store("degrade", fragKeys[ci],
+                                 writer.buf);
+                }
+                } catch (...) {
+                    std::lock_guard<std::mutex> lock(
+                        fragErrorMutex);
+                    if (!fragError)
+                        fragError = std::current_exception();
+                    return;
+                }
+                }
+            };
+            {
+                const int jobs = tapkJobs();
+                std::vector<std::thread> workers;
+                for (int w = 1; w < jobs; w++) {
+                    try {
+                        workers.emplace_back(fragWorker);
+                    } catch (...) {
+                        break;
+                    }
+                }
+                fragWorker();
+                for (auto& w : workers) w.join();
             }
-            fragMisses++;
-            const aster::TClassDecl& cls = program.classes[ci];
-            const auto& syntheticRecords =
-                (lastIndex[cls.name] == ci)
-                    ? syntheticByOwner[cls.name]
-                    : syntheticByOwner["\0none"];
-            fragments[ci] = computeFragment(cls, syntheticRecords);
-            if (fragCacheable[ci]) {
-                CacheWriter writer;
-                writer.enableIntern();
-                cacheSer(writer, fragments[ci]);
-                cache->store("degrade", fragKeys[ci], writer.buf);
-            }
+            if (fragError) std::rethrow_exception(fragError);
         }
         if (cache && cache->enabled) {
             bool allCacheable = true;
@@ -22464,6 +22751,13 @@ static int runBuildTApk(int argc,char**argv){
         g_residentCacheDir=cacheDir;
         g_residentDebugLog=debugLog;
         g_residentSoName=soName;
+        // No-change replay: record every external input's stat
+        // identity for the parent (see g_residentDeps). Only
+        // with the cache on: --no-cache reads archives without
+        // fileHash, so the dep set would be incomplete.
+        g_residentDepsActive=true;
+        for(const auto& file:files)
+            residentRecordDep(file);
     }
     // Archive lazy bodies (phase 3): an archive payload is a
     // shell section (class signatures, hierarchy, annotations,
@@ -23098,8 +23392,12 @@ static int runBuildTApk(int argc,char**argv){
                         dir=parent;
                     }
                 }
-                for(const auto& c:candidates)
+                for(const auto& c:candidates){
+                    // Earlier candidates must stay absent for a
+                    // replay to keep resolving to `found`.
+                    residentRecordDepMaybe(c);
                     if(fileExists(c)){found=c;break;}
+                }
             }
             if(found.empty())
                 throw Error("build-t-apk: "+where+": resource file '"+
@@ -23124,6 +23422,7 @@ static int runBuildTApk(int argc,char**argv){
                 if(resTypes[i]==type)typeId=3+(uint32_t)i;
             uint32_t id=(0x7fu<<24)|(typeId<<16)|resCount[type]++;
             decl.resourceIds[key]=id;
+            residentRecordDep(found);
             std::vector<uint8_t> raw=p4ReadBytes(found);
             std::string text(raw.begin(),raw.end());
             aster::manifest::Node node=
@@ -25792,19 +26091,35 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                  <<fnCodegenCache.hits<<" hit / "
                  <<fnCodegenCache.misses<<" miss\n";
         if(fnCodegenCache.misses>0){
-            std::vector<const std::pair<const std::string,
-                                        CompiledFunction>*>
-                entryPtrs;
-            entryPtrs.reserve(fnCodegenEntries.size());
+            // Hits were moved out of fnCodegenEntries into
+            // funcs; take those from the output (orderedKeys
+            // aligns with funcs) and the rest from the map, so
+            // the stored union is exactly what it was when hits
+            // were copied.
+            struct EntryRef{
+                const std::string* key;
+                const CompiledFunction* fn;
+            };
+            std::vector<EntryRef> entryRefs;
+            entryRefs.reserve(fnCodegenEntries.size());
+            std::unordered_set<std::string> seenKeys;
+            for(size_t i=0;i<funcs.size()&&
+                           i<fnCodegenCache.orderedKeys.size();
+                i++){
+                const std::string& k=
+                    fnCodegenCache.orderedKeys[i];
+                if(fnCodegenCache.movedKeys.count(k)&&
+                   seenKeys.insert(k).second)
+                    entryRefs.push_back({&k,&funcs[i]});
+            }
             for(const auto& kv:fnCodegenEntries)
-                entryPtrs.push_back(&kv);
+                if(!fnCodegenCache.movedKeys.count(kv.first))
+                    entryRefs.push_back({&kv.first,&kv.second});
             std::string payload=cacheSerChunkedItems(
-                entryPtrs.data(),entryPtrs.size(),false,
-                [](CacheWriter& w,
-                   const std::pair<const std::string,
-                                   CompiledFunction>* e){
-                    w.str(e->first);
-                    cacheSer(w,e->second);
+                entryRefs.data(),entryRefs.size(),false,
+                [](CacheWriter& w,const EntryRef& e){
+                    w.str(*e.key);
+                    cacheSer(w,*e.fn);
                 });
             tapkCache.store("program-codegen",fnCodegenKey,payload);
         }
@@ -26159,11 +26474,9 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 if(grown.count(kv.second))continue;
                 for(const char* pre:kOwnerPrefixes){
                     std::string pfx=std::string(pre)+kv.first;
-                    bool hit=false;
-                    for(const std::string& name:gcReport.keptNames)
-                        if(name==pfx||name.rfind(pfx+"_",0)==0){
-                            hit=true;break;
-                        }
+                    auto it=gcReport.keptNames.lower_bound(pfx);
+                    bool hit=it!=gcReport.keptNames.end()&&
+                        (*it==pfx||it->rfind(pfx+"_",0)==0);
                     if(hit){grown.insert(kv.second);break;}
                 }
             }
@@ -26231,6 +26544,23 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     if(!exportAll)cacheSer(kw,exportNames);
                     cacheSer(kw,weakAll);
                     linkKey=tapkCache.keyFor("joint-link",kw.finishHash());
+                }
+                if(!linkKey.empty()&&g_resident){
+                    auto rit=g_resident->jointLink.find(linkKey);
+                    if(rit!=g_resident->jointLink.end()){
+                        std::ofstream out(tempSo,std::ios::binary);
+                        out.write(rit->second.first.data(),
+                                  (std::streamsize)
+                                      rit->second.first.size());
+                        out.flush();
+                        if(out){
+                            gcReport=std::move(rit->second.second);
+                            std::cerr<<
+                                "aster build-t-apk: cache "
+                                "joint-link hit\n";
+                            return;
+                        }
+                    }
                 }
                 std::string payload;
                 if(!linkKey.empty()&&
@@ -26449,11 +26779,13 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                         {"__aster_cn_method_",
                          "__aster_cn_new_class_",
                          "__aster_cn_init_class_",
-                         "__aster_cn_class_thunk_"})
-                        for(const auto& name:gcReport.keptNames)
-                            if(name.rfind(
-                                   std::string(pre)+hex,0)==0)
-                                nativePeers.insert(cf.peerIndex);
+                         "__aster_cn_class_thunk_"}) {
+                        std::string prefix=std::string(pre)+hex;
+                        auto it=gcReport.keptNames.lower_bound(prefix);
+                        if(it!=gcReport.keptNames.end()&&
+                           it->rfind(prefix,0)==0)
+                            nativePeers.insert(cf.peerIndex);
+                    }
                 }
             std::vector<std::string> roots=dexStaticRoots;
             std::set<std::string> rootSet(roots.begin(),roots.end());
@@ -26464,9 +26796,12 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             for(size_t i:keptPeers)addPeerRoot(i);
             for(size_t i:nativePeers)addPeerRoot(i);
             bool submitKept=false;
-            for(const auto& n:gcReport.keptNames)
-                if(n.rfind("__aster_cn_t_submit_",0)==0&&
-                   n.rfind("__aster_cn_t_submit_fn_",0)!=0)
+            for(auto it=gcReport.keptNames.lower_bound(
+                     "__aster_cn_t_submit_");
+                 it!=gcReport.keptNames.end()&&
+                 it->rfind("__aster_cn_t_submit_",0)==0;
+                 ++it)
+                if(it->rfind("__aster_cn_t_submit_fn_",0)!=0)
                     submitKept=true;
             const bool runnableRoot=needRunnable&&
                 (noGcSections||submitKept||
@@ -27059,8 +27394,10 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         // grouped initializer was pruned would read as zero.
         if(!staticInitByOwner.empty()&&!noGcSections){
             const std::string kField="__aster_cn_static_field_";
-            for(const std::string& name:gcReport.keptNames){
-                if(name.rfind(kField,0)!=0)continue;
+            for(auto kit=gcReport.keptNames.lower_bound(kField);
+                kit!=gcReport.keptNames.end()&&
+                kit->rfind(kField,0)==0;++kit){
+                const std::string& name=*kit;
                 std::string rest=name.substr(kField.size());
                 size_t cut=rest.find('_');
                 if(cut==std::string::npos)continue;
@@ -27204,6 +27541,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         // removal would renumber a remaining resource id (native
         // style-id globals bake those in) is kept, named in the
         // log -- fail-closed, never a silent id shift.
+        tapkTimer.mark("joint-final-link-log");
         if(!conditionalFragments.empty()){
             std::set<std::string> keptClassNames;
             if(haveDexGc)
@@ -27221,16 +27559,23 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 // the peer, and the service declaration is part
                 // of that API's contract.
                 if(!reached){
+                    // keptNames is an ordered set: one
+                    // lower_bound per prefix instead of scanning
+                    // every kept name (47k on the template
+                    // program) with a fresh prefix string each.
                     std::string hex=
                         aster::cnMangleSymbolPart(cf.owner);
                     for(const char* pre:
                         {"__aster_cn_method_",
                          "__aster_cn_new_class_",
                          "__aster_cn_init_class_",
-                         "__aster_cn_class_thunk_"})
-                        for(const auto& name:gcReport.keptNames)
-                            if(name.rfind(std::string(pre)+hex,0)==0)
-                                reached=true;
+                         "__aster_cn_class_thunk_"}) {
+                        std::string prefix=std::string(pre)+hex;
+                        auto it=gcReport.keptNames.lower_bound(prefix);
+                        if(it!=gcReport.keptNames.end()&&
+                           it->rfind(prefix,0)==0)
+                            reached=true;
+                    }
                 }
                 if(reached){
                     conditionalLog.push_back(
@@ -27322,6 +27667,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             for(const auto& line:conditionalLog)
                 std::cerr<<"aster build-t-apk: "<<line<<"\n";
         }
+        tapkTimer.mark("joint-conditional");
         std::vector<std::string> entryClasses=dexStaticRoots;
         if(haveDexGc){
             std::set<std::string> extraBinaries;
@@ -27342,12 +27688,23 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                      <<"; reflection-kept "
                      <<dexGc.report.reflectionKept<<", pruned "
                      <<dexGc.report.prunedNames.size()<<")\n";
+            if(g_resident){
+                // Destroying the pre-prune 2436-class vector
+                // here cost more than the move; the resident
+                // child _exits without destructors anyway, so
+                // park the old value in a leaked holder.
+                static auto* leaked=
+                    new std::vector<
+                        std::vector<aster::dex::DexClass>>();
+                leaked->push_back(std::move(dexClasses));
+            }
             dexClasses=std::move(dexGc.classes);
         }else{
             std::cerr<<"aster build-t-apk: dex-gc disabled "
                      <<"(--no-dex-gc): "<<dexClasses.size()
                      <<" classes shipped whole\n";
         }
+        tapkTimer.mark("joint-dex-classes");
         if(jointGc&&haveJoint){
             // Fail closed on a severed joint edge: every kept
             // leaf glue must find its DEX method, and every kept
@@ -27426,6 +27783,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                      <<", code pruned "<<member.codeBytesPruned
                      <<" bytes)\n";
         }
+        tapkTimer.mark("joint-validate");
         if(!keepDexDebug){
             size_t debugMethods=0;
             for(auto& cls:dexClasses){
@@ -27687,6 +28045,8 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                      <<"pruned (no app resource referenced)\n";
     }
     SigningKey key=debugKeyFor(projectKeyDir(""),2048);
+    residentRecordDep(debugKeyPath(projectKeyDir("")));
+    residentRecordDep(debugCertPath(projectKeyDir("")));
     // Phase 4: package cache. Deflate + RSA signing + the
     // self-verify round trip were ~300 ms of every hot build
     // for a byte-identical result. The key covers every
@@ -27850,6 +28210,8 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     // Daemon child: _exit now, skipping destruction of the
     // whole program/table/dex graph (temp files are already
     // removed above; the APK is written and flushed).
+    if(g_residentDepsActive&&sizeReportPath.empty())
+        g_residentReplayable=true;
     if(g_residentRecordFd>=0)residentChildFinish(0);
     return 0;
 }
@@ -27894,6 +28256,21 @@ static void residentWriteBookkeeping(int fd) {
     if (!g_residentDeriveKey.empty())
         record += "peerdex\t" + g_residentDeriveKey + "\t" +
                   g_residentSoName + "\n";
+    if (g_residentReplayable) {
+        record += "replayable\t1\n";
+        for (const auto& dep : g_residentDeps) {
+            const ResidentFileStat& st = dep.second;
+            record += "dep\t" + std::to_string(st.size) + "\t" +
+                      std::to_string(st.mSec) + "\t" +
+                      std::to_string(st.mNsec) + "\t" +
+                      std::to_string(st.ino) + "\t" + dep.first +
+                      "\n";
+        }
+        for (const auto& dep : g_residentDirDeps)
+            record += "dirdep\t" + dep.second.first + "\t" +
+                      dep.second.second + "\t" + dep.first +
+                      "\n";
+    }
     daemonWriteAll(fd, record);
 }
 [[noreturn]] static void residentChildFinish(int rc) {
@@ -28045,7 +28422,10 @@ static std::string residentStatusJson(TResidentStore& store) {
         << ",\"d8\":" << store.d8.size()
         << ",\"bootstrap\":" << store.bootstrap.size()
         << ",\"codegen\":" << store.codegen.size()
+        << ",\"jointLink\":" << store.jointLink.size()
         << ",\"payloads\":" << store.payloads->size()
+        << ",\"replay\":" << store.replay.size()
+        << ",\"replayHits\":" << store.replayHits
         << ",\"hashMemo\":" << store.hashMemo->size() << "}";
     return out.str();
 }
@@ -28060,7 +28440,13 @@ static int residentRunBuild(
             hashUpdates,
         std::vector<std::string>& inputFiles,
         std::string& cacheDir, bool& debugLog,
-        std::string& peerDexKey, std::string& peerDexSoName) {
+        std::string& peerDexKey, std::string& peerDexSoName,
+        bool& replayable,
+        std::vector<std::pair<std::string, ResidentFileStat>>&
+            deps,
+        std::map<std::string,
+                 std::pair<std::string, std::string>>&
+            dirDeps) {
     int logPipe[2], recordPipe[2];
     if (::pipe(logPipe) != 0 || ::pipe(recordPipe) != 0)
         return 1;
@@ -28155,6 +28541,14 @@ static int residentRunBuild(
                 fields.push_back(line.substr(at));
                 break;
             }
+            if (fields[0] == "dep" && fields.size() == 5) {
+                fields.push_back(line.substr(at));
+                break;
+            }
+            if (fields[0] == "dirdep" && fields.size() == 3) {
+                fields.push_back(line.substr(at));
+                break;
+            }
         }
         if (fields.size() == 3 && fields[0] == "store")
             recordedStores.push_back({fields[1], fields[2]});
@@ -28175,7 +28569,18 @@ static int residentRunBuild(
         else if (fields.size() == 3 && fields[0] == "peerdex") {
             peerDexKey = fields[1];
             peerDexSoName = fields[2];
-        }
+        } else if (fields.size() == 2 &&
+                   fields[0] == "replayable")
+            replayable = fields[1] == "1";
+        else if (fields.size() == 6 && fields[0] == "dep") {
+            ResidentFileStat st;
+            st.size = std::stoull(fields[1]);
+            st.mSec = std::stoll(fields[2]);
+            st.mNsec = std::stoll(fields[3]);
+            st.ino = std::stoull(fields[4]);
+            deps.push_back({fields[5], st});
+        } else if (fields.size() == 4 && fields[0] == "dirdep")
+            dirDeps[fields[3]] = {fields[1], fields[2]};
     }
     return rc;
 }
@@ -28309,6 +28714,137 @@ static int runServeTApk(int argc, char** argv) {
             }
             auto buildStart =
                 std::chrono::steady_clock::now();
+            // No-change replay: same argv+cwd as a previous
+            // successful build and every dep it read still
+            // stat-matches -> rewrite the stored APK bytes
+            // without forking. Any mismatch falls through to
+            // the full build below.
+            std::string outputArg;
+            for (size_t i = 0; i + 1 < buildArgs.size(); i++)
+                if (buildArgs[i] == "-o")
+                    outputArg = buildArgs[i + 1];
+            // The output path is not part of the package bytes,
+            // so the replay key normalises it away: alternating
+            // -o paths still replay, writing to the requested
+            // path with the log's output name rewritten.
+            std::string replayKey = cwd;
+            for (size_t i = 0; i < buildArgs.size(); i++) {
+                replayKey.push_back('\0');
+                replayKey += (i > 0 && buildArgs[i - 1] == "-o")
+                                 ? std::string("<output>")
+                                 : buildArgs[i];
+            }
+            std::string outputAbs;
+            if (!outputArg.empty())
+                outputAbs = (!outputArg.empty() &&
+                             outputArg[0] == '/')
+                                ? outputArg
+                                : cwd + "/" + outputArg;
+            bool replayed = false;
+            if (!outputAbs.empty() &&
+                !std::getenv("ASTER_P7_DUMP_BOOTSTRAP")) {
+                auto rit = store.replay.find(replayKey);
+                if (rit != store.replay.end()) {
+                    bool depsMatch = !rit->second.deps.empty();
+                    for (const auto& dep : rit->second.deps) {
+                        if (std::getenv("ASTER_DAEMON_DEBUG")) {
+                            ResidentFileStat now;
+                            bool have =
+                                residentStatFile(dep.first, now);
+                            if ((dep.second.size == UINT64_MAX &&
+                                 have) ||
+                                (dep.second.size != UINT64_MAX &&
+                                 (!have ||
+                                  !dep.second.sameStat(now))))
+                                std::cerr
+                                    << "aster serve-t-apk: replay "
+                                       "dep mismatch "
+                                    << dep.first << "\n";
+                        }
+                        ResidentFileStat now;
+                        bool have =
+                            residentStatFile(dep.first, now);
+                        if (dep.second.size == UINT64_MAX) {
+                            if (have) depsMatch = false;
+                        } else if (!have ||
+                                   !dep.second.sameStat(now))
+                            depsMatch = false;
+                        if (!depsMatch) break;
+                    }
+                    if (depsMatch)
+                        for (const auto& dep :
+                             rit->second.dirDeps)
+                            if (residentDirListHash(
+                                    dep.first,
+                                    dep.second.first) !=
+                                dep.second.second) {
+                                depsMatch = false;
+                                if (std::getenv(
+                                        "ASTER_DAEMON_DEBUG"))
+                                    std::cerr
+                                        << "aster serve-t-apk: "
+                                           "replay dirdep "
+                                           "mismatch "
+                                        << dep.first << "\n";
+                                break;
+                            }
+                    if (depsMatch) {
+                        std::ofstream out(outputAbs,
+                                          std::ios::binary);
+                        out.write(rit->second.apk.data(),
+                                  static_cast<std::streamsize>(
+                                      rit->second.apk.size()));
+                        out.flush();
+                        if (out) {
+                            double buildMs =
+                                std::chrono::duration<double,
+                                                      std::milli>(
+                                    std::chrono::steady_clock::
+                                        now() -
+                                    buildStart)
+                                    .count();
+                            store.builds++;
+                            store.replayHits++;
+                            std::string log = rit->second.log;
+                            for (const std::string& from :
+                                 {rit->second.output,
+                                  rit->second.outputArg}) {
+                                if (from.empty() ||
+                                    from == outputAbs)
+                                    continue;
+                                size_t at = 0;
+                                while ((at = log.find(
+                                            from, at)) !=
+                                       std::string::npos) {
+                                    log.replace(at, from.size(),
+                                                outputAbs);
+                                    at += outputAbs.size();
+                                }
+                            }
+                            log += 
+                                "aster build-t-apk: daemon "
+                                "replay (inputs unchanged, " +
+                                std::to_string(
+                                    rit->second.deps.size()) +
+                                " deps stat-validated)\n";
+                            std::ostringstream reply;
+                            reply << "{\"id\":" << id
+                                  << ",\"rc\":0,\"ms\":"
+                                  << buildMs << ",\"log\":"
+                                  << daemonJsonString(log)
+                                  << "}\n";
+                            daemonWriteAll(replyFd, reply.str());
+                            std::ostringstream ready;
+                            ready << "{\"id\":" << id
+                                  << ",\"ready\":true,"
+                                     "\"refreshMs\":0}\n";
+                            daemonWriteAll(replyFd, ready.str());
+                            replayed = true;
+                        }
+                    }
+                }
+            }
+            if (replayed) continue;
             std::string log;
             std::vector<std::pair<std::string, std::string>>
                 recordedStores;
@@ -28319,10 +28855,41 @@ static int runServeTApk(int argc, char** argv) {
             std::string buildCacheDir;
             bool buildDebugLog = false;
             std::string peerDexKey, peerDexSoName;
+            bool replayable = false;
+            std::vector<std::pair<std::string,
+                                  ResidentFileStat>>
+                deps;
+            std::map<std::string,
+                     std::pair<std::string, std::string>>
+                dirDeps;
             int rc = residentRunBuild(
                 buildArgs, cwd, log, recordedStores, hashUpdates,
                 inputFiles, buildCacheDir, buildDebugLog,
-                peerDexKey, peerDexSoName);
+                peerDexKey, peerDexSoName, replayable, deps,
+                dirDeps);
+            if (rc == 0 && replayable && !deps.empty() &&
+                !outputAbs.empty()) {
+                std::string apk;
+                if (TApkCache::readWholeFile(outputAbs, apk) &&
+                    !apk.empty() && apk.size() < (64u << 20)) {
+                    if (store.replay.size() >= 8 &&
+                        !store.replay.count(replayKey))
+                        store.replay.clear();
+                    TResidentStore::ReplayEntry entry;
+                    entry.output = outputAbs;
+                    entry.outputArg = outputArg;
+                    entry.apk = std::move(apk);
+                    entry.log = log;
+                    entry.deps = std::move(deps);
+                    entry.dirDeps = std::move(dirDeps);
+                    if (std::getenv("ASTER_DAEMON_DEBUG"))
+                        std::cerr << "aster serve-t-apk: replay "
+                                     "stored "
+                                  << entry.deps.size()
+                                  << " deps\n";
+                    store.replay[replayKey] = std::move(entry);
+                }
+            }
             double buildMs =
                 std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() -

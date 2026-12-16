@@ -118,6 +118,16 @@ build_oneshot "$WORK/oneshot.apk" "$WORK/oneshot.out"
 build_daemon "$WORK/hot.apk" "$WORK/hot.out"
 [ "$(sha "$WORK/hot.apk")" = "$(sha "$WORK/cold.apk")" ] \
     || fail "daemon hot APK differs from daemon cold APK"
+grep -q "daemon replay" "$WORK/hot.out" \
+    || { cat "$WORK/hot.out"; fail "daemon hot build was not a no-change replay"; }
+# Deleting the output and rebuilding unchanged still replays
+# (the parent rewrites the stored bytes).
+rm "$WORK/hot.apk"
+build_daemon "$WORK/hot.apk" "$WORK/hot2.out"
+[ "$(sha "$WORK/hot.apk")" = "$(sha "$WORK/cold.apk")" ] \
+    || fail "daemon replay-after-delete APK differs from cold APK"
+grep -q "daemon replay" "$WORK/hot2.out" \
+    || fail "daemon replay-after-delete was not a replay"
 "$ASTER" verify-t-apk "$WORK/hot.apk" > "$WORK/hot.verify" 2>&1 \
     || { cat "$WORK/hot.verify"; fail "daemon hot APK verify"; }
 pass "daemon cold/hot byte-identical to one-shot, verify PASS"
@@ -163,6 +173,7 @@ def rpc(obj):
 assert rpc({"id": 1, "cmd": "ping"}).get("pong") is True
 status = rpc({"id": 2, "cmd": "status"})["status"]
 assert status["builds"] >= 5, status
+assert status["replayHits"] >= 2, status
 assert status["parsed"] >= 2, status
 assert status["fragments"] >= 1, status
 assert rpc({"id": 3, "cmd": "shutdown"}).get("shutdown") is True
