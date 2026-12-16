@@ -84,7 +84,7 @@ grep -qF 'inline uint64_t sizeofTypeValue(Ty t, const std::vector<uint32_t>& dim
     || { echo "FAIL: sizeofTypeValue() is missing" >&2; exit 1; }
 
 # (2) The parser intercept, before the generic name path, and the fold on the spot.
-grep -qF 'if(cur().k==TK::Ident&&(cur().s=="sizeof"||cur().s=="len")){' src/parser/parser.h \
+grep -qF 'if(cur().k==TK::Ident&&(identIs(cur().s,"sizeof")||identIs(cur().s,"len"))){' src/parser/parser.h \
     || { echo "FAIL: primary() no longer intercepts sizeof/len" >&2; exit 1; }
 grep -qF 'E x(new Expr(op=="sizeof"?Expr::SizeOf:Expr::Len));' src/parser/parser.h \
     || { echo "FAIL: primary() no longer builds a SizeOf/Len node" >&2; exit 1; }

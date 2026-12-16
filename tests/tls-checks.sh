@@ -99,7 +99,7 @@ printf '%s\n' '[2/9] Source guard: both access models, .tbss, PT_TLS'
 # A regression that drops the `tls` context keyword, either access shape, the
 # .tdata/.tbss split, or the PT_TLS segment must fail here first, before any
 # behavioral check runs.
-grep -qF 'if(cur().k==TK::Ident&&cur().s=="tls"){' src/parser/parser.h \
+grep -qF 'if(cur().k==TK::Ident&&identIs(cur().s,"tls")){' src/parser/parser.h \
     || fail "the tls context keyword is missing from the top-level declaration parser"
 grep -qF 'need(TK::Let,"expected '"'"'let'"'"' after '"'"'tls'"'"'");' src/parser/parser.h \
     || fail "tls no longer requires a following let"

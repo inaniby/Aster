@@ -71,7 +71,7 @@ grep -qF 'bool isConst=false;' src/common/ast.h src/sema/sema.h \
 # The two resolvers.
 grep -qF 'const FuncSig* funcSigOf(const std::string& n) const {' src/sema/sema.h \
     || { echo "FAIL: sema's funcSigOf resolver is missing" >&2; exit 1; }
-grep -qF 'const FuncSig* funcSigOf(const std::string& name) const {' src/backend-aarch64/codegen.h \
+grep -qF 'const FuncSig* funcSigOf(std::string_view name) const {' src/backend-aarch64/codegen.h \
     || { echo "FAIL: codegen's funcSigOf resolver is missing" >&2; exit 1; }
 # The sema signature check.
 grep -qF 'if(const FuncSig* fs=funcSigOf(e.name)){' src/sema/sema.h \
@@ -88,9 +88,9 @@ grep -qF 'const Ty rt=indirect?(sig?sig->ret:Ty::I32):returnTypeOf(e.name);' src
 grep -qF 'if(const FuncSig* fs=funcSigOf(e.name))return fs->ret;' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: callType no longer answers a typed fn-pointer its return type' >&2; exit 1; }
 # The global wiring, both the codegen member and the driver's build step.
-grep -qF 'const std::map<std::string,FuncSig>& globalFuncSig;' src/backend-aarch64/codegen.h \
+grep -qF 'const FlatStrMap<const FuncSig*>& globalFuncSig;' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: codegen no longer holds a global function-signature map' >&2; exit 1; }
-grep -qF 'if(g.isFunc)globalFuncSigMap[g.name]=g.funcSig;' src/aster.cpp \
+grep -qF 'globalFuncSigMap.insertOrAssign(g.name,&g.funcSig);' src/aster.cpp \
     || { echo 'FAIL: the driver no longer collects global function signatures' >&2; exit 1; }
 # v0.23.38-dev retired both refusals this suite used to pin: a function may now
 # return a fn-pointer (function-return-fn-checks.sh owns it) and a struct field
@@ -105,7 +105,7 @@ if grep -qF 'a struct field cannot have a function type' src/parser/parser.h src
 fi
 grep -qF 'if(pendingFuncType){f.returnFuncSig=pendingFuncSig;f.returnIsFunc=true;' src/parser/parser.h \
     || { echo 'FAIL: a function returning a fn-pointer no longer captures the signature' >&2; exit 1; }
-grep -qF 'if(f.returnIsFunc)returnFuncSigMap[f.name]=f.returnFuncSig;' src/aster.cpp \
+grep -qF 'returnFuncSigMap.insertOrAssign(f.name,&f.returnFuncSig);' src/aster.cpp \
     || { echo 'FAIL: the driver no longer collects return signatures' >&2; exit 1; }
 grep -qF 'else if(isFuncType&&cur().k!=TK::Eq){' src/parser/parser.h \
     || { echo 'FAIL: a fn-pointer global may no longer be declared without an initializer' >&2; exit 1; }
@@ -654,7 +654,7 @@ build_mutant m5 's/out=Ty::Ptr; pendingFuncType=true; pendingFuncSig=std::move(s
 must_not_compile m5 ft_local
 # m6: the driver never collects a global signature → a global typed call loses
 # its checks and its width.
-build_mutant m6 's/if(g.isFunc)globalFuncSigMap\[g.name\]=g.funcSig;/if(false)globalFuncSigMap[g.name]=g.funcSig;/'
+build_mutant m6 's/globalFuncSigMap.insertOrAssign(g.name,&g.funcSig);/globalFuncSigMap.insertOrAssign(g.name,nullptr);/'
 must_diverge m6 ft_global_wide
 # m7: the return slot stops checking by signature — a function that promises
 # `: fn(i32) : i32` may then return any pointer at all, and the mismatch is

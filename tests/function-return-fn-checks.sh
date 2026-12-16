@@ -64,7 +64,7 @@ grep -qF 'FuncSig returnFuncSig; bool returnIsFunc=false;' src/common/ast.h \
 grep -qF 'if(pendingFuncType){f.returnFuncSig=pendingFuncSig;f.returnIsFunc=true;' src/parser/parser.h \
     || { echo 'FAIL: a return type no longer captures its function type' >&2; exit 1; }
 # Sema reads it: the member, the per-function seed, and the return check.
-grep -qF 'const std::map<std::string,FuncSig>& returnFuncSig;' src/sema/sema.h \
+grep -qF 'const FlatStrMap<const FuncSig*>& returnFuncSig;' src/sema/sema.h \
     || { echo "FAIL: sema no longer holds the return-signature map" >&2; exit 1; }
 grep -qF 'bool retIsFunc=false; FuncSig retFuncSig;' src/sema/sema.h \
     || { echo 'FAIL: sema no longer seeds the return signature per function' >&2; exit 1; }
@@ -76,26 +76,26 @@ grep -qF 'if(retIsFunc&&actual==Ty::Ptr)' src/sema/sema.h \
 # contract reaches a parameter slot two functions away.
 grep -qF 'auto it=returnFuncSig.find(e.name);' src/sema/sema.h \
     || { echo "FAIL: the value resolver no longer consults the return slot" >&2; exit 1; }
-grep -qF 'if(it!=returnFuncSig.end()){out=it->second;return true;}' src/sema/sema.h \
+grep -qF 'if(it){out=**it;return true;}' src/sema/sema.h \
     || { echo 'FAIL: a call returning a fn-pointer no longer answers its signature' >&2; exit 1; }
 # The parameter side it flows into, keyed by function name so a callee's
 # declaration is visible at every call site.
 grep -qF 'struct ParamSig { bool isFunc=false; FuncSig sig; };' src/common/ast.h \
     || { echo 'FAIL: the per-parameter signature record is missing' >&2; exit 1; }
-grep -qF 'const std::map<std::string,std::vector<ParamSig>>& paramFuncSig;' src/sema/sema.h \
+grep -qF 'const FlatStrMap<std::vector<ParamSig>>& paramFuncSig;' src/sema/sema.h \
     || { echo "FAIL: sema no longer holds the parameter-signature map" >&2; exit 1; }
 grep -qF 'const FuncSig* wantSig=(i<ps.size()&&ps[i].isFunc)?&ps[i].sig:nullptr;' src/sema/sema.h \
     || { echo 'FAIL: an argument is no longer checked against a parameter signature' >&2; exit 1; }
 # The driver's three collections and the wiring into sema. (v0.23.82-dev
 # [c10]: a call's result may itself return a fn, so the driver also collects
 # the second-order map — what a call returning a fn returns.)
-grep -qF 'std::map<std::string,FuncSig> returnFuncSigMap;' src/aster.cpp \
+grep -qF 'FlatStrMap<const FuncSig*> returnFuncSigMap;' src/aster.cpp \
     || { echo 'FAIL: the driver no longer collects return signatures' >&2; exit 1; }
-grep -qF 'if(f.returnIsFunc)returnFuncSigMap[f.name]=f.returnFuncSig;' src/aster.cpp \
+grep -qF 'returnFuncSigMap.insertOrAssign(f.name,&f.returnFuncSig);' src/aster.cpp \
     || { echo 'FAIL: a return signature no longer reaches sema' >&2; exit 1; }
-grep -qF 'std::map<std::string,FuncSig> returnReturnFuncSigMap;' src/aster.cpp \
+grep -qF 'FlatStrMap<const FuncSig*> returnReturnFuncSigMap;' src/aster.cpp \
     || { echo 'FAIL: the driver no longer collects second-order return signatures' >&2; exit 1; }
-grep -qF 'if(f.returnReturnIsFunc)returnReturnFuncSigMap[f.name]=f.returnReturnFuncSig;' src/aster.cpp \
+grep -qF 'returnReturnFuncSigMap.insertOrAssign(f.name,&f.returnReturnFuncSig);' src/aster.cpp \
     || { echo 'FAIL: a second-order return signature no longer reaches sema' >&2; exit 1; }
 grep -qF 'returnFuncSigMap,returnReturnFuncSigMap,paramFuncSigMap};' src/aster.cpp \
     || { echo 'FAIL: sema is no longer handed the three signature maps' >&2; exit 1; }
@@ -603,7 +603,7 @@ build_mutant m3 's/if(pendingFuncType){f.returnFuncSig=pendingFuncSig;f.returnIs
 must_accept m3 rej_retslot
 # m4: the driver stops collecting return signatures — sema's map stays empty,
 # so a call's result no longer answers one and the hand-off is unchecked.
-build_mutant m4 's/if(f.returnIsFunc)returnFuncSigMap\[f.name\]=f.returnFuncSig;/if(false)returnFuncSigMap[f.name]=f.returnFuncSig;/'
+build_mutant m4 's/if(f.returnIsFunc)/if(false)/'
 must_accept m4 rej_handoff
 # m5: the parameter side stops consulting the signature it was handed — the
 # contract spanning the two functions is gone at the far end.

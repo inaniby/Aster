@@ -74,7 +74,7 @@ ${CXX:-c++} -std=c++17 -O2 -Wall -Wextra -pedantic -Werror src/aster.cpp -o "$OU
 # of this round branched to the data and segfaulted), and the linker flag with
 # its two guarded sites.
 printf '%s\n' '[2/7] Source guards: the indirect-call machinery is pinned'
-grep -qF 'bool indirectCallee(const std::string& name) const {' src/backend-aarch64/codegen.h \
+grep -qF 'bool indirectCallee(std::string_view name) const {' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: the ptr-variable callee resolver is missing' >&2; exit 1; }
 grep -qF 'if(!indirectCallee(e.name))' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: gen no longer dispatches an indirect call (or lost its resolution)' >&2; exit 1; }
@@ -93,7 +93,7 @@ grep -qF 'return indirect?Ty::I64:(i<argT.size()?argT[i]:Ty::I32);' src/backend-
     || { echo 'FAIL: a bare-ptr indirect call no longer stages every scalar argument at 64-bit width' >&2; exit 1; }
 grep -qF 'emit(loadGlobalT(reg,Ty::Ptr));' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: a global callee no longer loads the pointer it holds' >&2; exit 1; }
-grep -qF 'void emitCalleeAddr(int reg,const std::string& name){' src/backend-aarch64/codegen.h \
+grep -qF 'void emitCalleeAddr(int reg,std::string_view name){' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: the callee-address materializer is missing' >&2; exit 1; }
 grep -qF 'if(const Binding* b=find(e.name)){' src/sema/sema.h \
     || { echo 'FAIL: sema no longer resolves a ptr-variable callee' >&2; exit 1; }

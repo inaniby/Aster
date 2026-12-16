@@ -314,8 +314,8 @@ def w(name, pairs):
 
 # 1. no resources.arsc in the APK: the id has no table to resolve against
 w('no-arsc', [
-    ('    append("resources.arsc", arsc, 4);\n', '    arsc.clear();\n'),
-    ('    addMF("resources.arsc", arsc); addMF(soname, soPacked);', '    addMF(soname, soPacked);'),
+    ('    if (!extras.omitArsc) append("resources.arsc", arsc, 4);\n', '    arsc.clear();\n'),
+    ('    if (!extras.omitArsc) addMF("resources.arsc", arsc);\n', ''),
 ])
 # 2. the icon entry is not TYPE_STRING: the file path is never read
 w('bad-datatype', [
@@ -333,9 +333,8 @@ w('bad-png-crc', [
 ])
 # 5. the table points at a file that was never added to the APK
 w('no-icon-file', [
-    ('    append(iconPath, icon, 0);\n', '    icon.clear();\n'),
-    ('addMF("AndroidManifest.xml", manifest); addMF(iconPath, icon);',
-     'addMF("AndroidManifest.xml", manifest);'),
+    ('    if (!extras.omitIcon) append(iconPath, icon, 0);\n', '    icon.clear();\n'),
+    ('    if (!extras.omitIcon) addMF(iconPath, icon);\n', ''),
 ])
 print('\n'.join(sorted(os.listdir(root))))
 PY

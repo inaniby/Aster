@@ -78,7 +78,7 @@ grep -qF 'bool funcSigOfExpr(const Expr& e,FuncSig& out){' src/sema/sema.h \
     || { echo "FAIL: sema's value-signature resolver is missing" >&2; exit 1; }
 grep -qF 'static bool sigEqual(const FuncSig& a,const FuncSig& b){' src/sema/sema.h \
     || { echo 'FAIL: the signature comparison is missing' >&2; exit 1; }
-grep -qF 'void checkPtrSig(const FuncSig* toSig,const Expr& e,const std::string& what){' src/sema/sema.h \
+grep -qF 'void checkPtrSig(const FuncSig* toSig,const Expr& e,What what){' src/sema/sema.h \
     || { echo 'FAIL: the ptr-signature check is missing' >&2; exit 1; }
 grep -qF 'case Expr::FieldCall: return checkFieldCall(e);' src/sema/sema.h \
     || { echo 'FAIL: sema no longer types a call through a field' >&2; exit 1; }
@@ -88,7 +88,7 @@ grep -qF 'if(f.isFunc)checkPtrSig(&f.funcSig,*e.args[i],' src/sema/sema.h \
     || { echo 'FAIL: a struct literal no longer checks a fn field by signature' >&2; exit 1; }
 # The parameter side: a fn-pointer argument is checked against the signature
 # the callee asked for.
-grep -qF 'paramFuncSigMap[f.name]=std::move(ps);' src/aster.cpp \
+grep -qF 'paramFuncSigMap.insertOrAssign(f.name,std::move(ps));' src/aster.cpp \
     || { echo 'FAIL: the driver no longer collects parameter signatures' >&2; exit 1; }
 grep -qF 'const FuncSig* wantSig=(i<ps.size()&&ps[i].isFunc)?&ps[i].sig:nullptr;' src/sema/sema.h \
     || { echo 'FAIL: an argument is no longer checked against a parameter signature' >&2; exit 1; }
