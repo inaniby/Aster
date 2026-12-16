@@ -155,6 +155,7 @@ OLD_NO_RUNTIMESLIM=0
 OLD_NO_ONDEMAND=0
 OLD_NO_SIZE2=0
 OLD_NO_EC=0
+OLD_NO_VOLUME3=0
 if [ -n "${ASTER_OLD:-}" ]; then
     if ! "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--no-gc-sections"; then
         OLD_NO_NATIVE_GC=1
@@ -295,6 +296,12 @@ if [ -n "${ASTER_OLD:-}" ]; then
     # the capability probe.
     if ! grep -aq "only EC P-256 (prime256v1)" "$ASTER_OLD"; then
         OLD_NO_EC=1
+    fi
+    # Volume3 (section 35, 2026-12-16): cert/needed/entry-stub/
+    # short-name/CBZ/code-item-sharing pack; the verifier
+    # diagnostic string is the capability probe.
+    if ! grep -aq "DT_NEEDED exact" "$ASTER_OLD"; then
+        OLD_NO_VOLUME3=1
     fi
 fi
 
@@ -539,7 +546,11 @@ for carrier in activity native; do
         || { cat "$WORK/probe-$carrier.probe"; fail "probe $carrier internal thunks exported"; }
     grep -q "^count vtable_value 0$" "$WORK/probe-$carrier.probe" \
         || fail "probe $carrier internal vtable exported"
-    grep -q "exports restricted to 21 platform entry" \
+    # Volume3: the activity carrier no longer exports the dead
+    # ANativeActivity_onCreate stub (20 roots); the native
+    # carrier keeps it (21).
+    if [ "$carrier" = native ]; then roots=21; else roots=20; fi
+    grep -q "exports restricted to $roots platform entry" \
         "$WORK/probe-$carrier.out" \
         || fail "probe $carrier export restriction line missing"
     # Dead class gone, inspected through --export-all: only the
@@ -559,17 +570,22 @@ for carrier in activity native; do
         || fail "probe $carrier dead vtable kept"
     grep -q "^count Java_ 19$" "$WORK/probe-$carrier.probe" \
         || fail "probe $carrier Java_ roots incomplete"
-    grep -q "Java_com_example_gc_1probe_TieDirectActivity_nativeOnFrame" \
+    grep -q "Java_com_example_gc_1probe_TieDirectActivity_na" \
         "$WORK/probe-$carrier.probe" \
         || fail "probe $carrier JNI underscore escaping wrong"
-    grep -q "^count ANativeActivity_onCreate 1$" \
-        "$WORK/probe-$carrier.probe" || fail "probe $carrier native root missing"
+    if [ "$carrier" = native ]; then
+        grep -q "^count ANativeActivity_onCreate 1$" \
+            "$WORK/probe-$carrier.probe" || fail "probe $carrier native root missing"
+    else
+        grep -q "^count ANativeActivity_onCreate 0$" \
+            "$WORK/probe-$carrier.probe" || fail "probe $carrier dead native stub exported"
+    fi
     grep -q "^count JNI_OnLoad 1$" "$WORK/probe-$carrier.probe" \
         || fail "probe $carrier JNI_OnLoad missing"
     if grep -q "^section .symtab" "$WORK/probe-$carrier.probe"; then
         fail "probe $carrier not stripped by default"
     fi
-    pass "probe $carrier: dead class pruned, exports restricted to 21 roots (13 + 8 default-event natives), stripped, verify PASS"
+    pass "probe $carrier: dead class pruned, exports restricted to $roots roots, stripped, verify PASS"
 done
 
 # --- 3. opt-outs keep the whole library ------------------------------
@@ -795,12 +811,12 @@ grep -q "FAIL dex gc roots: missing root(s): <activity> com/example/gc_probe/Tie
     "$WORK/dexgc-mutant-root.verify" \
     || { grep -E "FAIL" "$WORK/dexgc-mutant-root.verify"; fail "mutant root not named by dex gc roots check"; }
 python3 "$WORK/dexmutant.py" "$WORK/dexgc-mutant-src.apk" \
-    "nativeOnFrame" "$WORK/dexgc-mutant-native.apk"
+    "na" "$WORK/dexgc-mutant-native.apk"
 if "$ASTER" verify-t-apk "$WORK/dexgc-mutant-native.apk" \
         > "$WORK/dexgc-mutant-native.verify" 2>&1; then
     fail "mutant RegisterNatives target rename passed verify"
 fi
-grep -q "FAIL dex gc roots: missing root(s): RegisterNatives target com/example/gc_probe/TieDirectActivity.nativeOnFram" \
+grep -q "FAIL dex gc roots: missing root(s): RegisterNatives target com/example/gc_probe/TieDirectActivity.nA" \
     "$WORK/dexgc-mutant-native.verify" \
     || { grep -E "FAIL" "$WORK/dexgc-mutant-native.verify"; fail "mutant native target not named by dex gc roots check"; }
 pass "mutants: removed root class and renamed RegisterNatives target fail verify by name"
@@ -1764,7 +1780,7 @@ def so(path):
     z = zipfile.ZipFile(path)
     return z.read([n for n in z.namelist() if n.endswith(".so")][0])
 release, debug = so(sys.argv[1]), so(sys.argv[2])
-for marker in (b"p4 nativeOnStart", b"TieDirect warn: ",
+for marker in (b"p4 n1", b"TieDirect warn: ",
                b"test-log.txt"):
     assert marker not in release, marker
     assert marker in debug, marker
@@ -1841,9 +1857,9 @@ for h in td_on_touch_event_impl td_on_activity_result_impl \
     grep -q "$h" "$WORK/probe-activity.out" \
         || fail "R5 weak-pruned list missing $h"
 done
-for m in nativeOnPermissionResult nativeOnUiResume \
-         nativeOnKeyEvent nativeOnTouchEvent \
-         nativeOnActivityResult nativeOnTaskEvent; do
+for m in n5 n9 \
+         n4 n3 \
+         n6 n7; do
     grep -q "TieDirectActivity_$m" "$WORK/probe-activity.probe" \
         || fail "R5 carrier entry $m missing from dynsym"
 done
@@ -1861,11 +1877,11 @@ for marker in (b"activity result: unknown request code",
 assert b"ui handler created" not in debug
 print("R5 carrier slots ok")
 PYEOF
-grep -Eq "peer/P[0-9a-z][0-9a-f]{6}([^0-9a-f]|$)" \
+grep -Eq "/p/P[0-9a-z][0-9a-f]{6}([^0-9a-f]|$)" \
     "$WORK/peer-pruned.out" \
     || { grep -i "peer" "$WORK/peer-pruned.out" | head; \
          fail "peer short binary name missing"; }
-if grep -Eq "peer/P[0-9]{3}[0-9a-f]{10}" "$WORK/peer-pruned.out"; then
+if grep -Eq "peer/P" "$WORK/peer-pruned.out"; then
     fail "peer long binary name still emitted"
 fi
 cat > "$WORK/rodata-dedup.ast" <<'EOF'
@@ -3140,7 +3156,7 @@ unzip -o -q "$WORK/defaultevents.apk" \
     -d "$WORK/defaultevents-unzip" || fail "defaultevents unzip"
 for name in onBackPressed onResume onPause onStop onRestart \
             onConfigurationChanged onCreateOptionsMenu \
-            onOptionsItemSelected nativeOnBackPressed; do
+            onOptionsItemSelected nf; do
     grep -aq "$name" "$WORK/defaultevents-unzip/classes.dex" \
         || fail "defaultevents DEX lacks $name"
 done
@@ -3910,5 +3926,210 @@ print("old ec facts ok")
 PYEOF
     pass "old binary: RSA CERT.RSA + alg 0x0103 + large certificate (old-fail shape)"
 fi
+
+# --- 35. volume3: cert/needed/entry/short-names/CBZ/dex-share ---
+# Structural size pack (2026-12-16), signatures and default
+# events untouched: (a) fresh-key certificate drops the O RDN
+# and halves the serial, MANIFEST.MF/CERT.SF drop Created-By;
+# (b) DT_NEEDED is derived from the undefined symbols (no dead
+# liblog) and the verifier now reads undefined imports past
+# the GNU-hash-covered defined globals and checks the needed
+# set is exactly their provider set; (c) the activity carrier
+# no longer exports the dead ANativeActivity_onCreate stub
+# (native carrier keeps it, lib_name is the contract marker);
+# (d) carrier native methods are n0..ni, peer classes live
+# under /p/ (Runnable /p/R with fields a..d), the manifest
+# main activity is the relative ".TieDirectActivity";
+# (e) zero compares fuse into CBZ/CBNZ; (f) identical DEX
+# code_items share one offset. Independent probe below reads
+# the APK bytes (ZIP/ELF/DEX formats), not emitter tables.
+# Old-fail: a pre-volume3 binary ships every old shape.
+cat > "$WORK/volume3probe.py" <<'PYEOF'
+import struct, sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+names = z.namelist()
+so = z.read([n for n in names if n.endswith(".so")][0])
+dex = z.read("classes.dex")
+man = z.read("AndroidManifest.xml")
+certname = [n for n in names if n.startswith("META-INF/CERT.")
+            and not n.endswith(".SF")][0]
+cert = z.read(certname)
+mf = z.read("META-INF/MANIFEST.MF")
+sf = z.read([n for n in names if n.endswith(".SF")][0])
+print("cert_o_rdn", 1 if b"Aster Bootstrap" in cert else 0)
+print("cert_cn", 1 if b"Aster Dev Signing Key" in cert else 0)
+print("created_by", 1 if b"Created-By" in mf + sf else 0)
+# DT_NEEDED entries via PT_DYNAMIC (ELF spec); the liblog.so
+# string also sits in .rodata for dlopen, so substring search
+# would lie.
+phoff, = struct.unpack_from("<Q", so, 0x20)
+phentsize, phnum = struct.unpack_from("<HH", so, 0x36)
+loads = []
+dyn = None
+for i in range(phnum):
+    pt, _f, po, pv, _pp, pf, _pm, _pa = struct.unpack_from(
+        "<IIQQQQQQ", so, phoff + i * phentsize)
+    if pt == 1:
+        loads.append((pv, po, pf))
+    if pt == 2:
+        dyn = (po, pf)
+def v2o(va):
+    for pv, po, pf in loads:
+        if pv <= va < pv + pf:
+            return po + (va - pv)
+    return None
+needed_offs = []
+strtab = None
+for off in range(dyn[0], dyn[0] + dyn[1], 16):
+    tag, val = struct.unpack_from("<qQ", so, off)
+    if tag == 0:
+        break
+    if tag == 1:
+        needed_offs.append(val)
+    if tag == 5:
+        strtab = v2o(val)
+needed = []
+for o in needed_offs:
+    e = so.index(b"\0", strtab + o)
+    needed.append(so[strtab + o:e].decode())
+print("needed", ",".join(sorted(needed)))
+print("liblog_needed", 1 if "liblog.so" in needed else 0)
+print("dead_entry", 1 if b"ANativeActivity_onCreate" in so else 0)
+print("long_native", 1 if b"nativeOnStart" in so + dex else 0)
+print("short_native", 1 if b"TieDirectActivity_n1" in so else 0)
+print("peer_long", 1 if b"peer/P" in dex else 0)
+print("peer_short", 1 if b"/p/P" in dex else 0)
+print("runnable_long", 1 if b"P7Runnable" in dex else 0)
+print("runnable_short", 1 if b"/p/R" in dex else 0)
+print("activity_relative",
+      1 if b".TieDirectActivity" in man and
+      b"perfrestprobe.TieDirectActivity" not in man else 0)
+# CBZ/CBNZ count in .text (top byte 0x34/0x35/0xB4/0xB5).
+shoff, = struct.unpack_from("<Q", so, 0x28)
+shnum, shstr = struct.unpack_from("<HH", so, 0x3c)
+secs = [struct.unpack_from("<IIQQQQIIQQ", so, shoff + i * 64)
+        for i in range(shnum)]
+st = secs[shstr]
+cbz = 0
+for s in secs:
+    e = so.index(b"\0", st[4] + s[0])
+    if so[st[4] + s[0]:e] == b".text":
+        for off in range(s[4], s[4] + s[5], 4):
+            w, = struct.unpack_from("<I", so, off)
+            if (w >> 24) in (0x34, 0x35, 0xB4, 0xB5):
+                cbz += 1
+print("cbz", cbz)
+# DEX code_item offsets from class_data: duplicates = sharing.
+def uleb(d, p):
+    r = 0; sh = 0
+    while True:
+        b = d[p]; p += 1; r |= (b & 0x7f) << sh; sh += 7
+        if not b & 0x80:
+            return r, p
+cdefs, = struct.unpack_from("<I", dex, 0x60)
+cdefs_off, = struct.unpack_from("<I", dex, 0x64)
+offs = []
+for i in range(cdefs):
+    cdata, = struct.unpack_from("<I", dex, cdefs_off + i * 32 + 24)
+    if not cdata:
+        continue
+    p = cdata
+    sf_, p = uleb(dex, p); inf, p = uleb(dex, p)
+    dm, p = uleb(dex, p); vm, p = uleb(dex, p)
+    for _ in range(sf_ + inf):
+        _, p = uleb(dex, p); _, p = uleb(dex, p)
+    for _ in range(dm + vm):
+        _, p = uleb(dex, p); _, p = uleb(dex, p); co, p = uleb(dex, p)
+        if co:
+            offs.append(co)
+print("code_dup", len(offs) - len(set(offs)))
+print("apk_size", len(open(sys.argv[1], "rb").read()))
+PYEOF
+python3 "$WORK/volume3probe.py" "$WORK/ec-activity.apk" \
+    > "$WORK/volume3.probe"
+cat "$WORK/volume3.probe"
+python3 - "$WORK/volume3.probe" <<'PYEOF'
+import sys
+f = {}
+for line in open(sys.argv[1]):
+    p = line.split()
+    if p[0] != "needed":
+        f[p[0]] = int(p[1])
+assert f["cert_o_rdn"] == 0 and f["cert_cn"] == 1, f
+assert f["created_by"] == 0, f
+assert f["liblog_needed"] == 0, f
+assert f["dead_entry"] == 0, f
+assert f["long_native"] == 0 and f["short_native"] == 1, f
+assert f["peer_long"] == 0 and f["peer_short"] == 1, f
+assert f["runnable_long"] == 0, f
+assert f["activity_relative"] == 1, f
+assert f["cbz"] > 50, f
+assert f["code_dup"] >= 1, f
+print("volume3 facts ok")
+PYEOF
+grep -q "PASS .* DT_NEEDED exact" "$WORK/ec-activity.verify" \
+    || fail "volume3 verify lacks DT_NEEDED exact PASS"
+grep -q "PASS .* gc entry roots" "$WORK/ec-activity.verify" \
+    || fail "volume3 verify lacks gc entry roots PASS"
+# Native carrier keeps the platform entry stub.
+python3 - "$WORK/probe-native.apk" "$WORK/probe-activity.apk" <<'PYEOF'
+import sys, zipfile
+def so(path):
+    z = zipfile.ZipFile(path)
+    return z.read([n for n in z.namelist() if n.endswith(".so")][0])
+assert b"ANativeActivity_onCreate" in so(sys.argv[1])
+assert b"ANativeActivity_onCreate" not in so(sys.argv[2])
+print("entry stub carrier split ok")
+PYEOF
+pass "volume3: slim cert, exact DT_NEEDED, dead entry pruned, short names, CBZ, shared code_items"
+if [ -n "${ASTER_OLD:-}" ] && [ "$OLD_NO_VOLUME3" -eq 1 ]; then
+    mkdir -p "$WORK/volume3keys"
+    ASTER_KEY_DIR="$WORK/volume3keys" "$ASTER_OLD" build-t-apk \
+        --carrier activity \
+        --placeholder-externals --runtime-dir "$REPO/src/runtime" \
+        --package com.example.perfrestprobe --label perfrestprobe \
+        --so-name perfrestprobe $STDLIB79 \
+        "$WORK/perfrestprobe.t" \
+        -o "$WORK/volume3-old.apk" \
+        > "$WORK/volume3-old.out" 2>&1 \
+        || { cat "$WORK/volume3-old.out"; fail "old volume3 build"; }
+    python3 "$WORK/volume3probe.py" "$WORK/volume3-old.apk" \
+        > "$WORK/volume3-old.probe"
+    cat "$WORK/volume3-old.probe"
+    python3 - "$WORK/volume3-old.probe" "$WORK/volume3.probe" <<'PYEOF'
+import sys
+def facts(path):
+    f = {}
+    for line in open(path):
+        p = line.split()
+        if p[0] != "needed":
+            f[p[0]] = int(p[1])
+    return f
+old, new = facts(sys.argv[1]), facts(sys.argv[2])
+assert old["cert_o_rdn"] == 1 and old["created_by"] == 1, old
+assert old["liblog_needed"] == 1, old
+assert old["dead_entry"] == 1, old
+assert old["long_native"] == 1 and old["short_native"] == 0, old
+assert old["peer_long"] == 1, old
+assert old["activity_relative"] == 0, old
+assert old["cbz"] < new["cbz"] // 10, (old, new)
+assert old["code_dup"] == 0, old
+assert new["apk_size"] < old["apk_size"], (new, old)
+print("old volume3 facts ok, size", old["apk_size"],
+      "->", new["apk_size"])
+PYEOF
+    # The new verifier must FAIL the old package by name
+    # (dead liblog + dead entry stub), not just differ.
+    if "$ASTER" verify-t-apk "$WORK/volume3-old.apk" \
+            > "$WORK/volume3-old.verify" 2>&1; then
+        fail "new verifier passed old volume3 package"
+    fi
+    grep -q "FAIL .* DT_NEEDED exact" "$WORK/volume3-old.verify" \
+        || fail "old package not failed by DT_NEEDED exact"
+    grep -q "dead entry stub" "$WORK/volume3-old.verify" \
+        || fail "old package not failed by dead entry stub check"
+    pass "old binary: fat cert, dead liblog/entry, long names, no CBZ/share (old-fail shape)"
+fi
+
 
 echo "ALL PASS: check-gc-sections"

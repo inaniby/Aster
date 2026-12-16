@@ -2,7 +2,7 @@
 // (android-native-aarch64). Claims (see src/hal/README.md):
 //   init        = td_input_init(native_activity) +
 //                 td_activity_init(env, clazz)  [both, in that order;
-//                 the DEX nativeOnActivityCreate must not repeat
+//                 the DEX n0 must not repeat
 //                 td_activity_init -- wrapper init is idempotent]
 //   submit      = write_pattern runs inline; frame =
 //                 td_hal_native_window() + td_draw_first_frame,

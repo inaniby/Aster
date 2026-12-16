@@ -29,7 +29,7 @@ if python3 "$REPO/tools/check-p5-r7-signatures.py" \
     --jar "$JAR" > "$WORK/mutation.out" 2>&1; then
   echo "FAIL: mutated signature was accepted"; exit 1
 fi
-grep -q "nativeOnPermissionResult" "$WORK/mutation.out" || {
+grep -q "n5" "$WORK/mutation.out" || {
   echo "FAIL: mutation not named"; cat "$WORK/mutation.out"; exit 1; }
 echo "  mutation (permission sig [I->[J) rejected and named"
 

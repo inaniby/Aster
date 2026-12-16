@@ -305,13 +305,13 @@ fn td_rt_native_set(table: ptr, i: i32, name: ptr, sig: ptr, fn_ptr: ptr) : void
 }
 fn td_rt_fill_activity_natives() : void {
     let t: ptr = ptr(&g_td_k_activity_natives[0]);
-    td_rt_native_set(t, 0, "nativeOnPermissionResult", "(JI[Ljava/lang/String;[I)V", ptr(td_on_permission_result));
-    td_rt_native_set(t, 1, "nativeOnActivityResult", "(JIILandroid/content/Intent;)V", ptr(td_on_activity_result));
-    td_rt_native_set(t, 2, "nativeOnDestroy", "(Landroid/app/Activity;)V", td_rt_fn_td_activity_destroy());
-    td_rt_native_set(t, 3, "nativeOnTouchEvent", "(JLandroid/view/MotionEvent;)Z", td_rt_fn_td_on_touch_event());
-    td_rt_native_set(t, 4, "nativeOnKeyEvent", "(JLandroid/view/KeyEvent;)Z", td_rt_fn_td_on_key_event());
-    td_rt_native_set(t, 5, "nativeOnTaskEvent", "(JIJ)V", td_rt_fn_td_on_task_event());
-    td_rt_native_set(t, 6, "nativeOnUiResume", "()V", td_rt_fn_td_on_ui_resume());
+    td_rt_native_set(t, 0, "n5", "(JI[Ljava/lang/String;[I)V", ptr(td_on_permission_result));
+    td_rt_native_set(t, 1, "n6", "(JIILandroid/content/Intent;)V", ptr(td_on_activity_result));
+    td_rt_native_set(t, 2, "n2", "(Landroid/app/Activity;)V", td_rt_fn_td_activity_destroy());
+    td_rt_native_set(t, 3, "n3", "(JLandroid/view/MotionEvent;)Z", td_rt_fn_td_on_touch_event());
+    td_rt_native_set(t, 4, "n4", "(JLandroid/view/KeyEvent;)Z", td_rt_fn_td_on_key_event());
+    td_rt_native_set(t, 5, "n7", "(JIJ)V", td_rt_fn_td_on_task_event());
+    td_rt_native_set(t, 6, "n9", "()V", td_rt_fn_td_on_ui_resume());
     td_rt_native_set(t, 7, "nativeOnDebugLog", "(Ljava/lang/String;)V", td_rt_fn_td_on_debug_log());
     td_rt_native_set(t, 8, "nativeOnDebugDispatchProbe", "(Landroid/app/Activity;Landroid/view/MotionEvent;I)V", td_rt_fn_td_on_debug_dispatch_probe());
 }
@@ -371,7 +371,7 @@ fn td_register_template_natives(env: ptr, activity_class: ptr, suffix: ptr, meth
 // names no longer gets natives registered -- the same surface
 // the handler weak-prune already removed.
 fn td_register_group_receiver(env: ptr, activity_class: ptr) : void {
-    td_rt_native_set(ptr(&g_td_k_broadcast_native[0]), 0, "nativeOnBroadcast", "(JLjava/lang/String;Landroid/content/Intent;)V", ptr(td_on_broadcast));
+    td_rt_native_set(ptr(&g_td_k_broadcast_native[0]), 0, "n8", "(JLjava/lang/String;Landroid/content/Intent;)V", ptr(td_on_broadcast));
     let recv_class: ptr = td_carrier_receiver_class(env, activity_class, 1);
     if (recv_class == ptr(0)) {
         td_log(0, "register natives: no receiver class, skipped");
@@ -398,7 +398,7 @@ fn td_register_group_tts_init(env: ptr, activity_class: ptr) : void {
     td_rt8_rearm_task_event();
     let t: ptr = ptr(&g_td_k_tts_init_natives[0]);
     td_rt_native_set(t, 0, "nativeOnTtsInit", "(JI)V", ptr(td_on_tts_init));
-    td_rt_native_set(t, 1, "nativeOnTaskEvent", "(JIJ)V", td_rt_fn_td_on_task_event());
+    td_rt_native_set(t, 1, "n7", "(JIJ)V", td_rt_fn_td_on_task_event());
     td_register_template_natives(env, activity_class, ".TieDirectTtsInitListener", t, 2);
 }
 fn td_register_group_tts_progress(env: ptr, activity_class: ptr) : void {
@@ -408,7 +408,7 @@ fn td_register_group_tts_progress(env: ptr, activity_class: ptr) : void {
     td_rt_native_set(t, 1, "nativeOnTtsDone", "(JLjava/lang/String;)V", ptr(td_on_tts_done));
     td_rt_native_set(t, 2, "nativeOnTtsError", "(JLjava/lang/String;)V", ptr(td_on_tts_error));
     td_rt_native_set(t, 3, "nativeOnTtsStop", "(JLjava/lang/String;Z)V", ptr(td_on_tts_stop));
-    td_rt_native_set(t, 4, "nativeOnTaskEvent", "(JIJ)V", td_rt_fn_td_on_task_event());
+    td_rt_native_set(t, 4, "n7", "(JIJ)V", td_rt_fn_td_on_task_event());
     td_register_template_natives(env, activity_class, ".TieDirectTtsProgressListener", t, 5);
 }
 fn td_register_group_overlay(env: ptr, activity_class: ptr) : void {

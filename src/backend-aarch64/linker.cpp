@@ -2849,7 +2849,14 @@ std::string ndkLibraryFor(const std::string& s) {
     // must not be used here. Order matters: check the more specific
     // "__android_log*" (liblog) before the broader "__android*" (libandroid).
     if (s.rfind("__android_log", 0)==0) return "liblog.so";
-    if (s.rfind("__android", 0)==0) return "libandroid.so";
+    // Volume3: the A* native APIs are libandroid as a family
+    // (AAsset/AFont/AImageReader/... included); the prefix list
+    // below stays as documentation of the families seen so far.
+    // Other __android_* symbols are bionic libc privates
+    // (__android_get_application_target_sdk_version et al), not
+    // libandroid, so they fall through to libc.
+    if (s.size()>1&&s[0]=='A'&&s[1]>='A'&&s[1]<='Z')
+        return "libandroid.so";
     if (s.rfind("ANativeActivity_", 0)==0) return "libandroid.so";
     if (s.rfind("AConfiguration_", 0)==0) return "libandroid.so";
     if (s.rfind("ALooper_", 0)==0) return "libandroid.so";
@@ -4265,7 +4272,14 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
     linkTimer.mark("parse-objects");
     GcStats gcStats;
     if(gcSections){
-        std::vector<std::string> roots={"ANativeActivity_onCreate","main","JNI_OnLoad"};
+        // Volume3: with an exportOnly set the caller has named
+        // every platform-lookup entry, so those are the roots;
+        // rooting ANativeActivity_onCreate unconditionally kept
+        // a dead stub in activity-carrier packages. Without
+        // exportOnly (plain link-so) keep the historical trio.
+        std::vector<std::string> roots;
+        if(exportOnly)roots=*exportOnly;
+        else roots={"ANativeActivity_onCreate","main","JNI_OnLoad"};
         roots.insert(roots.end(),gcKeep.begin(),gcKeep.end());
         const std::set<std::string> weakSet(gcWeak.begin(),gcWeak.end());
         gcStats=pruneUnreachableFunctions(parsedObjects,roots,weakSet);

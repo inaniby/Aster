@@ -161,7 +161,7 @@ for carrier in activity native; do
         || { cat "$WORK/apk-$carrier.log" >&2; fail "embedded demo $carrier build"; }
     grep -q "synthetic mixed/event leaves degraded 1/1" \
         "$WORK/apk-$carrier.log" || fail "demo synthetic leaf not degraded"
-    grep -q "P7e Runnable carrier com/example/p7embedded/peer/P7Runnable" \
+    grep -q "P7e Runnable carrier com/example/p7embedded/p/R" \
         "$WORK/apk-$carrier.log" || fail "Runnable carrier missing"
     "$ASTER" verify-t-apk --hal-target "$hal_target" \
         --hal-manifest "targets/$hal_target.mk" \
@@ -316,11 +316,11 @@ for path in sys.argv[1:]:
         classes[desc] = (ifaces, fields, methods)
     assert order == sorted(order), (path, "class_defs not sorted", order)
     runnable = classes.get(
-        "Lcom/example/p7embedded/peer/P7Runnable;")
+        "Lcom/example/p7embedded/p/R;")
     assert runnable, (path, "P7Runnable class missing", list(classes))
     ifaces, fields, methods = runnable
     assert "Ljava/lang/Runnable;" in ifaces, (path, ifaces)
-    for name in ("nativeFn", "selfPtr", "packPtr", "targetPtr"):
+    for name in ("a", "b", "c", "d"):
         assert fields.get(name, (None,))[0] == "J", (path, name, fields)
     assert "<init>(JJJJ)V" in methods, (path, methods)
     run = methods.get("run()V")
@@ -351,8 +351,8 @@ if [ -x "$DEXDUMP" ]; then
     (cd "$WORK/unzip" && unzip -oq "$WORK/p7-embedded-activity.apk" classes.dex)
     "$DEXDUMP" -d "$WORK/unzip/classes.dex" > "$WORK/dexdump.txt" 2>&1 \
         || { cat "$WORK/dexdump.txt" >&2; fail "dexdump run"; }
-    for needle in 'P7Runnable;' 'Ljava/lang/Runnable;' \
-                  'nativeFn' 'run:()V' 'p7syn'; do
+    for needle in 'p/R;' 'Ljava/lang/Runnable;' \
+                  'a' 'run:()V' 'p7syn'; do
         grep -qF "$needle" "$WORK/dexdump.txt" \
             || fail "dexdump: $needle missing"
     done

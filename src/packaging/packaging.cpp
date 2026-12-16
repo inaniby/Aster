@@ -1262,14 +1262,18 @@ static std::vector<uint8_t> selfSignedCert(const SigningKey& k, const std::vecto
     const std::vector<uint8_t> oidPrime256v1 = {0x2a,0x86,0x48,0xce,0x3d,0x03,0x01,0x07};
     const std::vector<uint8_t> sigAlg = k.ec
         ? derSeq(derOID(oidEcdsaSha256)) : algIdOf(oidSha256Rsa);
-    const std::vector<uint8_t> oidO         = {0x55,0x04,0x0a};
     const std::vector<uint8_t> oidCn        = {0x55,0x04,0x03};
     const std::vector<uint8_t> oidBasicC    = {0x55,0x1d,0x13};
     // CN stays "Aster Dev Signing Key": tests and on-device notes identify the
     // debug certificate by it, and two debug keys are meant to be interchangeable.
-    const std::vector<uint8_t> rdnO  = derSet(derSeq(concat(derOID(oidO),  derUtf8("Aster Bootstrap Compiler"))));
+    // Volume3 (2026-12-16): the O RDN is gone. The certificate is copied
+    // into every signing scheme (v1 PKCS#7, v2 block, v3 block) and the
+    // issuer name repeats again in the PKCS#7 SignerInfo, so each name
+    // byte is paid seven times per package; the CN alone carries the
+    // identity. Existing stored keys keep their old certificate (and
+    // signer identity) until rekeyed.
     const std::vector<uint8_t> rdnCn = derSet(derSeq(concat(derOID(oidCn), derUtf8("Aster Dev Signing Key"))));
-    const std::vector<uint8_t> name  = derSeq(concat(rdnO, rdnCn));
+    const std::vector<uint8_t> name  = derSeq(rdnCn);
     const std::vector<uint8_t> spki  = k.ec
         ? derSeq(concat(derSeq(concat(derOID(oidEcPubKey), derOID(oidPrime256v1))),
                         derWrap(0x03, concat(std::vector<uint8_t>{0x00}, k.ecPub))))
@@ -1294,7 +1298,11 @@ static std::vector<uint8_t> selfSignedCert(const SigningKey& k, const std::vecto
                          derWrap(0x03, concat(std::vector<uint8_t>{0x00}, sig))));
 }
 static std::vector<uint8_t> randomSerial() {
-    std::vector<uint8_t> serial = randomBytes(16);
+    // Volume3: 8 random bytes (63 bits after the sign mask) keep
+    // regenerated debug certificates distinct; 16 bought nothing
+    // for a self-signed key and the serial repeats in the v1
+    // SignerInfo issuerAndSerialNumber as well as every cert copy.
+    std::vector<uint8_t> serial = randomBytes(8);
     serial[0] &= 0x7F;                              // positive INTEGER
     // DER INTEGER is minimal: a leading 0x00 is allowed only to keep a
     // high-bit byte positive.  A random serial that starts 00/00..7F would
@@ -4650,7 +4658,11 @@ int buildApk(const std::string& out, const std::string& pkg, const std::string& 
         throw Error("build-apk: EC P-256 v1 (JAR) signatures need minSdk >= 18 "
                     "(Android 4.3); use an RSA key (--key-bits 2048) for older devices");
     if (schemes.v1) {
-    std::string mf = "Manifest-Version: 1.0\r\nCreated-By: Aster " + std::string(kVersion) + "\r\n\r\n";
+    // Volume3: no Created-By attribute (optional in the JAR
+    // manifest specification); it cost ~29 bytes in each of
+    // MANIFEST.MF and CERT.SF and identifies nothing the
+    // certificate does not.
+    std::string mf = "Manifest-Version: 1.0\r\n\r\n";
     auto addMF=[&](const std::string& n, const std::vector<uint8_t>& d){ SHA256 s; s.upd(d.data(), d.size()); std::vector<uint8_t> h=s.fin(); mf += "Name: "+n+"\r\nSHA-256-Digest: "+b64(h)+"\r\n\r\n"; };
     addMF("AndroidManifest.xml", manifest);
     if (!extras.omitIcon) addMF(iconPath, icon);
@@ -4661,7 +4673,7 @@ int buildApk(const std::string& out, const std::string& pkg, const std::string& 
     for (size_t i = 0; i < dexNames.size(); ++i)
         addMF(dexNames[i], extras.dexFiles[i]);
     std::vector<uint8_t> mfBytes(mf.begin(), mf.end());
-    std::string sf = "Signature-Version: 1.0\r\nCreated-By: Aster " + std::string(kVersion) + "\r\n";
+    std::string sf = "Signature-Version: 1.0\r\n";
     // Anti-stripping: Android rejects an APK whose v1 signature does not
     // declare the newer schemes it was also signed with, because otherwise a
     // v2/v3 block could simply be deleted and the APK downgraded to v1.

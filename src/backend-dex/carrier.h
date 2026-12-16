@@ -34,7 +34,7 @@ std::string jniExportName(const std::string& packageName,
 
 // JNI short-name export for a native method on a class named by
 // its binary (slash) name: Java_<escaped binary>_<escaped
-// method>. Peer classes live under <package>/peer/P<hex> (or an
+// method>. Peer classes live under <package>/p/P<hex> (or an
 // @输出名 simple name), so the package/class split above does
 // not apply; the escaping is the same JNI rule.
 std::string jniExportNameForBinary(const std::string& binaryName,

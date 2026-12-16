@@ -188,18 +188,18 @@ static void checkCarrier(bool nativeWindow) {
         {"dispatchKeyEvent", "(Landroid/view/KeyEvent;)Z"},
         {"onRequestPermissionsResult", "(I[Ljava/lang/String;[I)V"},
         {"onActivityResult", "(IILandroid/content/Intent;)V"},
-        {"nativeOnActivityCreate", "(Landroid/app/Activity;)V"},
-        {"nativeOnStart", "(J)V"},
-        {"nativeOnDestroy", "(Landroid/app/Activity;)V"},
-        {"nativeOnTouchEvent", "(JLandroid/view/MotionEvent;)Z"},
-        {"nativeOnKeyEvent", "(JLandroid/view/KeyEvent;)Z"},
-        {"nativeOnPermissionResult", "(JI[Ljava/lang/String;[I)V"},
-        {"nativeOnActivityResult", "(JIILandroid/content/Intent;)V"},
+        {"n0", "(Landroid/app/Activity;)V"},
+        {"n1", "(J)V"},
+        {"n2", "(Landroid/app/Activity;)V"},
+        {"n3", "(JLandroid/view/MotionEvent;)Z"},
+        {"n4", "(JLandroid/view/KeyEvent;)Z"},
+        {"n5", "(JI[Ljava/lang/String;[I)V"},
+        {"n6", "(JIILandroid/content/Intent;)V"},
         {"run", "()V"},
         {"doFrame", "(J)V"},
-        {"nativeOnTaskEvent", "(JIJ)V"},
-        {"nativeOnUiResume", "()V"},
-        {"nativeOnFrame", "(J)V"},
+        {"n7", "(JIJ)V"},
+        {"n9", "()V"},
+        {"na", "(J)V"},
         {"onResume", "()V"},
         {"onPause", "()V"},
         {"onStop", "()V"},
@@ -209,15 +209,15 @@ static void checkCarrier(bool nativeWindow) {
          "(Landroid/content/res/Configuration;)V"},
         {"onCreateOptionsMenu", "(Landroid/view/Menu;)Z"},
         {"onOptionsItemSelected", "(Landroid/view/MenuItem;)Z"},
-        {"nativeOnResume", "(J)V"},
-        {"nativeOnPause", "(J)V"},
-        {"nativeOnStop", "(J)V"},
-        {"nativeOnRestart", "(J)V"},
-        {"nativeOnBackPressed", "(J)Z"},
-        {"nativeOnConfigurationChanged",
+        {"nb", "(J)V"},
+        {"nc", "(J)V"},
+        {"nd", "(J)V"},
+        {"ne", "(J)V"},
+        {"nf", "(J)Z"},
+        {"ng",
          "(JLandroid/content/res/Configuration;)V"},
-        {"nativeOnCreateOptionsMenu", "(JLandroid/view/Menu;)Z"},
-        {"nativeOnOptionsItemSelected",
+        {"nh", "(JLandroid/view/Menu;)Z"},
+        {"ni",
          "(JLandroid/view/MenuItem;)Z"},
     };
     CHECK(activity.methods.size() == 36, "activity method count");
@@ -230,12 +230,12 @@ static void checkCarrier(bool nativeWindow) {
           "activity interfaces");
     const DexMethod* run = findMethod(activity, "run", "()V");
     CHECK(run && fixupNames(*run) ==
-                     std::vector<std::string>({"nativeOnUiResume"}),
-          "run forwards to nativeOnUiResume");
+                     std::vector<std::string>({"n9"}),
+          "run forwards to n9");
     const DexMethod* doFrame = findMethod(activity, "doFrame", "(J)V");
     CHECK(doFrame && fixupNames(*doFrame) ==
-                         std::vector<std::string>({"nativeOnFrame"}),
-          "doFrame forwards to nativeOnFrame");
+                         std::vector<std::string>({"na"}),
+          "doFrame forwards to na");
     CHECK(doFrame && doFrame->registersSize == 3 &&
               doFrame->insSize == 3 && doFrame->outsSize == 2,
           "doFrame registers");
@@ -250,13 +250,13 @@ static void checkCarrier(bool nativeWindow) {
           "receiver onReceive");
     // Runtime contract: action String extracted via Intent.getAction
     // in onReceive (R7 signature check caught the Context form).
-    CHECK(findMethod(receiver, "nativeOnBroadcast",
+    CHECK(findMethod(receiver, "n8",
                      "(JLjava/lang/String;Landroid/content/Intent;)V") !=
               nullptr,
-          "receiver nativeOnBroadcast");
+          "receiver n8");
 
     // Native declarations are private static native with no code.
-    const DexMethod* native = findMethod(activity, "nativeOnTaskEvent",
+    const DexMethod* native = findMethod(activity, "n7",
                                          "(JIJ)V");
     CHECK(native && native->accessFlags == (0x0002 | 0x0008 | 0x0100) &&
               native->code.empty(),
@@ -269,7 +269,7 @@ static void checkCarrier(bool nativeWindow) {
     if (!nativeWindow) {
         CHECK(names == std::vector<std::string>(
                            {"greeting", "loadLibrary", "onCreate",
-                            "nativeOnActivityCreate"}),
+                            "n0"}),
               "安卓窗口 onCreate order");
         CHECK(onCreate->registersSize == 3 && onCreate->insSize == 2 &&
                   onCreate->outsSize == 2,
@@ -278,7 +278,7 @@ static void checkCarrier(bool nativeWindow) {
         CHECK(names == std::vector<std::string>(
                            {"onCreate", "getWindow", "takeSurface",
                             "takeInputQueue", "greeting", "loadLibrary",
-                            "nativeOnActivityCreate"}),
+                            "n0"}),
               "安卓原生窗口 onCreate order");
         CHECK(onCreate->registersSize == 4 && onCreate->insSize == 2 &&
                   onCreate->outsSize == 2,
@@ -379,8 +379,8 @@ int main() {
 
     // JNI export names and escaping.
     CHECK(jniExportName("com.example.greeting", "TieDirectActivity",
-                        "nativeOnStart") ==
-              "Java_com_example_greeting_TieDirectActivity_nativeOnStart",
+                        "n1") ==
+              "Java_com_example_greeting_TieDirectActivity_n1",
           "jni name plain");
     CHECK(jniExportName("com.example.my_app", "Outer$Inner", "a_b") ==
               "Java_com_example_my_1app_Outer_00024Inner_a_1b",

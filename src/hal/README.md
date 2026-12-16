@@ -76,22 +76,22 @@ ops 表与描述符表是地址值聚合全局（函数名/字符串/`&global`
 | submit kind1 | common write_pattern 同步执行 + 信号量 | 同左 | E_NOTIMPL |
 | submit kind2 | `td_hal_native_window()`（真原生窗口优先，否则 SurfaceView surface 经 `ANativeWindow_fromSurface` 包装，见下）+ `td_draw_first_frame(window)`，unlockAndPost 成功（返回 1）后才计 presented；无窗口/无有效 surface E_NO_WINDOW，画失败 E_IO 且失效缓存窗口供重试重取 | Choreographer `postFrameCallback(activity)` 立即返回，DEX doFrame(J) → `td_hal_on_frame_presented` 计 presented + 信号量；一帧在途再 submit E_IO | E_NOTIMPL |
 | wait_fence | common：短自旋 + 条件变量（CLOCK_MONOTONIC）挂起，必须超时，timeout=0 只查一次 | 同左 | 同左 |
-| fill_launch | ANativeWindow 几何（libandroid dlopen 探针 getWidth/getHeight/getFormat）+ format（缺省 RGBA_8888=1） | DEX dispatch 对应表（10 条 forwarding native ↔ TD_EVENT_*，含 nativeOnUiResume/nativeOnFrame 事件 0） | E_NOTIMPL |
+| fill_launch | ANativeWindow 几何（libandroid dlopen 探针 getWidth/getHeight/getFormat）+ format（缺省 RGBA_8888=1） | DEX dispatch 对应表（10 条 forwarding native ↔ TD_EVENT_*，含 n9/na 事件 0） | E_NOTIMPL |
 | query_info | common：计数/记账/last_error 真实值，窗口几何同 fill_launch，flags bit0 有窗口/bit1 已 init | common；flags bit2\|bit3，win_w/h/format=0（见偏差） | common；flags 0 |
 
 `td_event_fire` 不进 HAL。载体 DEX：TieDirectActivity 实现
-`java/lang/Runnable`（run()V → nativeOnUiResume，补 r6
+`java/lang/Runnable`（run()V → n9，补 r6
 Handler.post(activity) 的既有假设）与
 `android/view/Choreographer$FrameCallback`（doFrame(J)V →
-nativeOnFrame）；bootstrap 供给 Java 符号 fallback
-（nativeOnUiResume → td_on_ui_resume，nativeOnFrame →
+na）；bootstrap 供给 Java 符号 fallback
+（n9 → td_on_ui_resume，na →
 td_hal_on_frame_presented），`--no-runtime` 时为 log/no-op。
 
 接线顺序：安卓原生窗口在 ANativeActivity_onCreate 选
 android-native-aarch64 走 HAL init（已认领 td_input_init +
-td_activity_init），DEX nativeOnActivityCreate 不再直调
+td_activity_init），DEX n0 不再直调
 td_activity_init，只在 HAL ok 时跑创建完毕事件；安卓窗口在
-nativeOnActivityCreate 选 android-activity-aarch64。init 失败
+n0 选 android-activity-aarch64。init 失败
 打印 `TD-HAL INIT FAIL <code>` 且不跑创建完毕事件。
 `.t` 原语 `运行平台自检` 启动 M2 线程（td_hal_m2_start）
 立即返回，未知 external 仍 fail-closed。
