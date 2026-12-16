@@ -86,6 +86,14 @@
 # data packing (.dynstr/.shstrtab suffix sharing, deflate
 # optimal parse + block-split trials for entries <=256 KiB).
 # Signing v1+v2+v3 and carrier default events untouched.
+# Size2 (section 33, 2026-12-16): spill/reload peephole in the
+# compaction pass, global addresses materialized into the
+# destination temporary (GOT relaxation + weak patch + verifier
+# audit accept any register), cmp/add/sub immediate forms,
+# zero-register slot stores, minimal GNU hash in the compact
+# layout. Tail outlining was measured and rejected (raw text
+# -8,192 B, deflated package +893 B: identical epilogue bytes
+# already compress to almost nothing).
 set -eu
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 cd "$REPO"
@@ -145,6 +153,7 @@ OLD_NO_STATICPROXY=0
 OLD_NO_DEFAULTEVENTS=0
 OLD_NO_RUNTIMESLIM=0
 OLD_NO_ONDEMAND=0
+OLD_NO_SIZE2=0
 if [ -n "${ASTER_OLD:-}" ]; then
     if ! "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--no-gc-sections"; then
         OLD_NO_NATIVE_GC=1
@@ -271,6 +280,13 @@ if [ -n "${ASTER_OLD:-}" ]; then
     # --no-ondemand-pack flag in build-t-apk help is the probe.
     if ! "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--no-ondemand-pack"; then
         OLD_NO_ONDEMAND=1
+    fi
+    # Size2 (section 33, 2026-12-16): spill/reload peephole,
+    # dest-reg global address, cmp/add/sub immediate, zero
+    # store, minimal GNU hash; the weak-patch diagnostic string
+    # is the capability probe.
+    if ! grep -aq "ADRP Rd / ADD Rd,Rd" "$ASTER_OLD"; then
+        OLD_NO_SIZE2=1
     fi
 fi
 
@@ -3631,6 +3647,139 @@ PYEOF
     [ "$NEW_SIZE" -lt "$OLD_SIZE" ] \
         || fail "ondemand package not smaller than old"
     pass "old binary: log strings shipped, no dynstr suffix sharing, larger package (old-fail shape)"
+fi
+
+# --- 33. size2: peephole + immediate forms + minimal hash ----
+# Template package 27,701 -> 27,200 B (activity), 36,772 ->
+# 36,117 (native), bench 44,365 -> 43,578, all full-sign with
+# verify PASS and carrier default events kept. Per item on the
+# activity template: spill/reload peephole -199, dest-reg
+# address + cmp immediate -29, minimal GNU hash -57, zero
+# store -115, add/sub immediate -101. Independent facts from
+# ELF section headers + instruction words (AArch64 encodings)
+# and the GNU hash header (ELF spec): adjacent spill/reload
+# pairs and mov-#0/cmp pairs collapse, the compact GNU hash is
+# one bucket / one bloom word. This round also fixed the
+# deflate codeLengths overflow redistribution (overfull code,
+# Kraft > 1, on skewed frequencies; package-merge now): the
+# section-32 inspect opt-out build (234 KB .so) refused to
+# package with a deflate round-trip mismatch before the fix
+# and is the standing regression. Old-fail: a pre-size2 binary
+# ships hundreds of spill/reload pairs, a full-size hash and a
+# larger package.
+cat > "$WORK/size2probe.py" <<'PYEOF'
+import struct, sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+names = z.namelist()
+print("v1_entries", sum(1 for n in names
+                        if n in ("META-INF/MANIFEST.MF",
+                                 "META-INF/CERT.SF",
+                                 "META-INF/CERT.RSA")))
+d = z.read([n for n in names if n.endswith(".so")][0])
+print("so_size", len(d))
+shoff = struct.unpack_from("<Q", d, 0x28)[0]
+shentsize, shnum, shstrndx = struct.unpack_from("<HHH", d, 0x3a)
+secs = []
+for i in range(shnum):
+    nm, _t = struct.unpack_from("<II", d, shoff + i * shentsize)
+    _a, off, size = struct.unpack_from(
+        "<QQQ", d, shoff + i * shentsize + 16)
+    secs.append((nm, off, size))
+stroff = secs[shstrndx][1]
+def secname(n):
+    return d[stroff + n:d.index(b"\0", stroff + n)].decode()
+byname = {secname(nm): (off, size) for nm, off, size in secs}
+off, size = byname[".text"]
+words = struct.unpack_from("<%dI" % (size // 4), d, off)
+print("text_size", size)
+def ldst_sp(w):
+    if ((w >> 27) & 7) != 7 or ((w >> 24) & 3) != 1:
+        return None
+    if ((w >> 5) & 31) != 31:
+        return None
+    opc = (w >> 22) & 3
+    return opc if opc in (0, 1) else None
+pairs = 0
+for a, b in zip(words, words[1:]):
+    oa, ob = ldst_sp(a), ldst_sp(b)
+    if oa is not None and ob is not None and oa != ob and \
+            (a & ~0x00c00000) == (b & ~0x00c00000):
+        pairs += 1
+print("spill_reload_pairs", pairs)
+print("mov_cmp_zero", sum(1 for a, b in zip(words, words[1:])
+                          if a == 0xd2800001 and b == 0xeb01001f))
+print("mov_xd_x16", sum(1 for w in words
+                        if (w & 0xffe0ffe0) == 0xaa0003e0
+                        and ((w >> 16) & 31) == 16))
+goff, gsize = byname[".gnu.hash"]
+nbuckets, _symoff, bloom = struct.unpack_from("<III", d, goff)
+print("gnu_hash_size", gsize)
+print("gnu_buckets", nbuckets)
+print("gnu_bloom", bloom)
+PYEOF
+for carrier in activity native; do
+    "$ASTER" build-t-apk --carrier $carrier \
+        --placeholder-externals --runtime-dir "$REPO/src/runtime" \
+        --package com.example.perfrestprobe --label perfrestprobe \
+        --so-name perfrestprobe $STDLIB79 \
+        "$WORK/perfrestprobe.t" \
+        -o "$WORK/size2-$carrier.apk" \
+        > "$WORK/size2-$carrier.out" 2>&1 \
+        || { cat "$WORK/size2-$carrier.out"; \
+             fail "size2 $carrier build"; }
+    "$ASTER" verify-t-apk "$WORK/size2-$carrier.apk" \
+        > "$WORK/size2-$carrier.verify" 2>&1 \
+        || { cat "$WORK/size2-$carrier.verify"; \
+             fail "size2 $carrier verify"; }
+    grep -q "carrier default events" \
+        "$WORK/size2-$carrier.verify" \
+        || fail "size2 $carrier default events check missing"
+    python3 "$WORK/size2probe.py" "$WORK/size2-$carrier.apk" \
+        > "$WORK/size2-$carrier.probe"
+    cat "$WORK/size2-$carrier.probe"
+    python3 - "$WORK/size2-$carrier.probe" <<'PYEOF'
+import sys
+facts = {}
+for line in open(sys.argv[1]):
+    p = line.split()
+    facts[p[0]] = p[1:]
+assert int(facts["v1_entries"][0]) == 3, facts
+assert int(facts["spill_reload_pairs"][0]) <= 64, facts
+assert int(facts["gnu_buckets"][0]) == 1, facts
+assert int(facts["gnu_bloom"][0]) == 1, facts
+print("size2 facts ok")
+PYEOF
+    pass "size2 $carrier: spill/reload collapsed, minimal GNU hash, v1 + default events kept, verify PASS"
+done
+if [ -n "${ASTER_OLD:-}" ] && [ "$OLD_NO_SIZE2" -eq 1 ]; then
+    "$ASTER_OLD" build-t-apk --carrier activity \
+        --placeholder-externals --runtime-dir "$REPO/src/runtime" \
+        --package com.example.perfrestprobe --label perfrestprobe \
+        --so-name perfrestprobe $STDLIB79 \
+        "$WORK/perfrestprobe.t" \
+        -o "$WORK/size2-old.apk" \
+        > "$WORK/size2-old.out" 2>&1 \
+        || { cat "$WORK/size2-old.out"; fail "old size2 build"; }
+    python3 "$WORK/size2probe.py" "$WORK/size2-old.apk" \
+        > "$WORK/size2-old.probe"
+    cat "$WORK/size2-old.probe"
+    python3 - "$WORK/size2-old.probe" <<'PYEOF'
+import sys
+facts = {}
+for line in open(sys.argv[1]):
+    p = line.split()
+    facts[p[0]] = p[1:]
+assert int(facts["spill_reload_pairs"][0]) > 200, facts
+assert int(facts["gnu_buckets"][0]) > 1, facts
+assert int(facts["gnu_bloom"][0]) > 1, facts
+print("old size2 facts ok")
+PYEOF
+    NEW_SIZE=$(stat -c%s "$WORK/size2-activity.apk")
+    OLD_SIZE=$(stat -c%s "$WORK/size2-old.apk")
+    echo "size2 sizes: new=$NEW_SIZE old=$OLD_SIZE"
+    [ "$NEW_SIZE" -lt "$OLD_SIZE" ] \
+        || fail "size2 package not smaller than old"
+    pass "old binary: spill/reload pairs + full GNU hash + larger package (old-fail shape)"
 fi
 
 echo "ALL PASS: check-gc-sections"

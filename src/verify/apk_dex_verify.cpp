@@ -4958,8 +4958,14 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
                     weakSites++;
                     continue;
                 }
-                if ((w0 & 0x9f00001fu) != 0x90000010u) continue;
-                if ((w1 & 0xff8003ffu) != 0x91000210u) continue;
+                // Global-address triple in any register (size2:
+                // codegen materializes into the destination
+                // temporary, not only x16): ADRP Rd / ADD Rd,Rd.
+                if ((w0 & 0x9f000000u) != 0x90000000u) continue;
+                const uint32_t rd = w0 & 31u;
+                if (rd == 31u) continue;
+                if ((w1 & 0xff8003ffu) !=
+                    (0x91000000u | (rd << 5) | rd)) continue;
                 int64_t imm21 = int64_t(((w0 >> 5) & 0x7ffff) << 2 |
                                         ((w0 >> 29) & 0x3));
                 if (imm21 & 0x100000) imm21 -= 0x200000;
@@ -4967,7 +4973,8 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
                     uint64_t(int64_t(va & ~uint64_t(0xfff)) +
                              (imm21 << 12)) +
                     ((w1 >> 10) & 0xfff);
-                if (w2 == 0xf9400210u) {  // LDR X16,[X16]: GOT load
+                if (w2 == (0xf9400000u | (rd << 5) | rd)) {
+                    // LDR Rd,[Rd]: GOT load
                     gotSites++;
                     if (!relocSlots.count(target)) {
                         if (!badSites) firstBad = va;

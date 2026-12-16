@@ -870,6 +870,64 @@ struct Codegen {
     static uint32_t cmpZeroX(int reg){return 0xf1000000u|(uint32_t(reg)<<5)|31u;}
     // CMP Wn, #imm — same encoding with a 12-bit immediate.
     static uint32_t cmpImm(int reg,uint32_t imm){return 0x71000000u|((imm&0xfffu)<<10)|(uint32_t(reg)<<5)|31u;}
+    // Size2 (2026-12-16): a zero literal stored to a slot rides
+    // the zero register (str wzr/xzr) instead of materializing
+    // mov x0,#0 first (228 sites on the template). Integer and
+    // ptr stores only: Rt=31 in the FP bank is s31/d31, not
+    // zero, so float slots keep the materialized path.
+    static bool isZeroLiteral(const Expr& e){
+        return e.k==Expr::Num&&!e.isFloat&&e.n==0;
+    }
+    // A literal's magnitude and sign, for immediate encodings.
+    static bool literalMagnitude(const Expr& e,uint64_t& mag,bool& neg){
+        const Expr* p=&e;neg=false;
+        if(p->k==Expr::Neg){neg=true;p=p->a.get();}
+        if(!p||p->k!=Expr::Num||p->isFloat||p->boolLit)return false;
+        mag=p->n;
+        if(neg&&mag==0)neg=false;
+        return true;
+    }
+    // imm12 optionally shifted left 12 (ADD/SUB/CMP immediate).
+    static bool imm12Shifted(uint64_t mag,uint32_t& imm,uint32_t& shift){
+        if(mag<=0xfffu){imm=(uint32_t)mag;shift=0;return true;}
+        if(!(mag&0xfffu)&&(mag>>12)<=0xfffu){
+            imm=(uint32_t)(mag>>12);shift=1;return true;
+        }
+        return false;
+    }
+    // Size2 (2026-12-16): a comparison against a small integer
+    // literal encodes the literal in the CMP immediate instead
+    // of materializing it into a temporary (mov x1,#imm ; cmp
+    // x0,x1 was x132 on the template). CMP/CMN immediate forms
+    // (ARM ARM C4.2): SUBS/ADDS with Rd=ZR, imm12 optionally
+    // shifted left 12. A negative literal -k compares as
+    // CMN #k, which sets identical flags (a-(-k) == a+k).
+    // Returns false when the right side is not a literal that
+    // fits, leaving the caller on the register form. The
+    // literal has no side effects, so generating the left side
+    // first keeps evaluation order.
+    bool emitCmpLiteral(int a,const Expr& rhs,bool wide){
+        const Expr* p=&rhs; bool neg=false;
+        if(p->k==Expr::Neg){neg=true;p=p->a.get();}
+        if(!p||p->k!=Expr::Num||p->isFloat||p->boolLit)return false;
+        uint64_t mag=p->n;
+        if(neg&&mag==0)neg=false;
+        // At narrow width the register form would hold the low
+        // 32 bits; only a magnitude that is exact there (and
+        // sign-exact for a negative) may ride the immediate.
+        if(!wide&&mag>0x7fffffffull&&!(neg&&mag==0x80000000ull))
+            return false;
+        uint32_t shift=0;
+        if(mag>0xfffu){
+            if(mag&0xfffu||(mag>>12)>0xfffu)return false;
+            mag>>=12;shift=1;
+        }
+        // SUBS (CMP) sf<<31 | 0x71000000; ADDS (CMN) 0x31000000.
+        uint32_t base=(wide?0x80000000u:0u)|(neg?0x31000000u:0x71000000u);
+        emit(base|(shift<<22)|(uint32_t(mag)<<10)|
+             (uint32_t(a&0x1f)<<5)|31u);
+        return true;
+    }
     // BRK #imm: #1 (not the #0 a debugger plants) marks an Aster bounds trap.
     // Linux turns it into SIGTRAP, which a plain run under qemu reports as a
     // deterministic exit status instead of silent memory corruption.
@@ -1141,6 +1199,24 @@ struct Codegen {
         size_t add=code.size();emit(0x91000000u|(uint32_t(kGlobalBase)<<5)|uint32_t(kGlobalBase));relocations.push_back({uint64_t(add)*4,target,kRelAddLo});
         if(shared)emit(0xf9400210u); // LDR X16, [X16]
     }
+    // Size2 (2026-12-16): materialize a global address directly
+    // into the destination temporary instead of x16 + MOV (339
+    // MOVs on the template .text). The ADRP/ADD/LDR triple keeps
+    // its shape with Rd=Rn=dest; the linker's GOT relaxation
+    // accepts any register in that shape. TLS keeps the x16
+    // route (its resolver sequence ends in x16) plus the MOV.
+    int emitGlobalAddressTo(const std::string& name){
+        if(tlsGlobals.count(name)){
+            emitGlobalAddress(name);
+            int d=temp();emit(0xaa1003e0u|uint32_t(d));return d;
+        }
+        int d=temp();
+        const std::string target=shared?gatSymbol(name):name;
+        size_t adrp=code.size();emit(0x90000000u|uint32_t(d));relocations.push_back({uint64_t(adrp)*4,target,kRelAdrp});
+        size_t add=code.size();emit(0x91000000u|(uint32_t(d)<<5)|uint32_t(d));relocations.push_back({uint64_t(add)*4,target,kRelAddLo});
+        if(shared)emit(0xf9400000u|(uint32_t(d)<<5)|uint32_t(d)); // LDR Xd, [Xd]
+        return d;
+    }
     static uint32_t loadGlobal(int reg){return 0xb9400000u|(uint32_t(kGlobalBase)<<5)|uint32_t(reg);} // LDR Wt, [X16]
     static uint32_t storeGlobal(int reg){return 0xb9000000u|(uint32_t(kGlobalBase)<<5)|uint32_t(reg);} // STR Wt, [X16]
     // Emit `e` and return the temporary register holding it.
@@ -1253,10 +1329,10 @@ struct Codegen {
                 }
         }
         switch(e.k){
-            case Expr::String:{emitGlobalAddress(e.name);int d=temp();emit(0xaa1003e0u|uint32_t(d));return d;}
+            case Expr::String:{return emitGlobalAddressTo(e.name);}
             // @embed: the same thing as a string literal — the address of a
             // rodata object — without the NUL the literal owns.
-            case Expr::Embed:{emitGlobalAddress(e.name);int d=temp();emit(0xaa1003e0u|uint32_t(d));return d;}
+            case Expr::Embed:{return emitGlobalAddressTo(e.name);}
             case Expr::Num:{
                 int d=temp();
                 // v0.23.77-dev: a fractional literal. The double's bit pattern is
@@ -1316,7 +1392,7 @@ struct Codegen {
                     return d;
                 }
                 if(globals.count(e.name)){
-                    if(arrayGlobals.count(e.name)){int d=temp();emitGlobalAddress(e.name);emit(0xaa1003e0u|uint32_t(d));return d;}
+                    if(arrayGlobals.count(e.name)){return emitGlobalAddressTo(e.name);}
                     if(tyIsStruct(globalTypeOf(e.name)))
                         throw Error("cannot use a whole struct as a value: '"+e.name+"' (read its fields, or pass &"+e.name+")");
                     emitGlobalAddress(e.name);int d=temp();emit(loadGlobalT(d,globalTypeOf(e.name)));
@@ -1327,7 +1403,7 @@ struct Codegen {
                 // the shared-object loader fills a GOT-style slot (R_AARCH64_RELATIVE) with the
                 // run-time function address, so a callback table can be populated at runtime.
                 if(functionArities.count(e.name)&&!externFunctions.count(e.name)){
-                    emitGlobalAddress(e.name);int d=temp();emit(0xaa1003e0u|uint32_t(d));return d;
+                    return emitGlobalAddressTo(e.name);
                 }
                 {
                     std::string msg="unknown variable: "+e.name;
@@ -1875,6 +1951,26 @@ struct Codegen {
                 const Ty ta=exprType(*e.a),tb=exprType(*e.b);
                 const bool wide=wideOp(want,ta,tb,*e.a,*e.b);
                 const Ty opWant=wide?Ty::I64:want;
+                // Size2: add/sub a small literal rides the
+                // immediate form instead of a mov temporary. At
+                // narrow width the magnitude must be exact in
+                // 32 bits, as in emitCmpLiteral.
+                if(e.k==Expr::Add||e.k==Expr::Sub){
+                    uint64_t mag=0;bool neg=false;
+                    uint32_t imm=0,shift=0;
+                    if(literalMagnitude(*e.b,mag,neg)&&
+                       (wide||mag<=0x7fffffffull||
+                        (neg&&mag==0x80000000ull))&&
+                       imm12Shifted(mag,imm,shift)){
+                        int a=gen(*e.a,opWant);
+                        const bool sub=(e.k==Expr::Sub)!=neg;
+                        emit((wide?0x80000000u:0u)|
+                             (sub?0x51000000u:0x11000000u)|
+                             (shift<<22)|(imm<<10)|
+                             (uint32_t(a)<<5)|uint32_t(a));
+                        return a;
+                    }
+                }
                 int a=gen(*e.a,opWant),b=gen(*e.b,opWant);
                 uint32_t base;
                 if(e.k==Expr::BitAnd)     base=wide?0x8a000000u:0x0a000000u;   // AND
@@ -2023,6 +2119,23 @@ struct Codegen {
             default:{
                 const bool ap=exprIsPtr(*e.a),bp=exprIsPtr(*e.b);
                 if((e.k==Expr::Add && ap!=bp)||(e.k==Expr::Sub && ap&&!bp)) {
+                    // Size2: ptr +/- small literal rides the ADD/SUB
+                    // immediate (the offset is a byte count, sign
+                    // folded into the opcode), no mov temporary.
+                    {
+                        const Expr& lit=ap?*e.b:*e.a;
+                        uint64_t mag=0;bool neg=false;
+                        uint32_t imm=0,shift=0;
+                        if(literalMagnitude(lit,mag,neg)&&
+                           imm12Shifted(mag,imm,shift)){
+                            int a=gen(ap?*e.a:*e.b);
+                            const bool sub=(e.k==Expr::Sub)!=neg;
+                            emit((sub?0xd1000000u:0x91000000u)|
+                                 (shift<<22)|(imm<<10)|
+                                 (uint32_t(a)<<5)|uint32_t(a));
+                            return a;
+                        }
+                    }
                     int a=gen(*e.a),b=gen(*e.b);
                     // ADD/SUB Xd, Xn, Wm, SXTW: byte offset, sign-extended from i32.
                     // For i32 + ptr, swap operands so the pointer is always Xn.
@@ -2123,6 +2236,26 @@ struct Codegen {
                 }
                 const bool wide=wideOp(want,ta,tb,*e.a,*e.b);
                 const Ty opWant=wide?Ty::I64:want;
+                // Size2: add/sub a small literal rides the
+                // immediate form instead of a mov temporary. At
+                // narrow width the magnitude must be exact in
+                // 32 bits, as in emitCmpLiteral.
+                if(e.k==Expr::Add||e.k==Expr::Sub){
+                    uint64_t mag=0;bool neg=false;
+                    uint32_t imm=0,shift=0;
+                    if(literalMagnitude(*e.b,mag,neg)&&
+                       (wide||mag<=0x7fffffffull||
+                        (neg&&mag==0x80000000ull))&&
+                       imm12Shifted(mag,imm,shift)){
+                        int a=gen(*e.a,opWant);
+                        const bool sub=(e.k==Expr::Sub)!=neg;
+                        emit((wide?0x80000000u:0u)|
+                             (sub?0x51000000u:0x11000000u)|
+                             (shift<<22)|(imm<<10)|
+                             (uint32_t(a)<<5)|uint32_t(a));
+                        return a;
+                    }
+                }
                 int a=gen(*e.a,opWant),b=gen(*e.b,opWant);
                 // sf (bit 31) selects the 64-bit form of each instruction.
                 // Division picks UDIV when the promoted result type is
@@ -3134,9 +3267,13 @@ struct Codegen {
             // fact would truncate the last of those — `-9223372036854775807-1`
             // on the right of `==` used to be cut back to 32 bits and compare
             // unequal to the identical expression on the left.
-            int a=gen(*e.a,cmpTy),b=gen(*e.b,cmpTy);
-            emit((wide?0xeb00001fu:0x6b00001fu)|((uint32_t(b)&0x1f)<<16)|((uint32_t(a)&0x1f)<<5)); // CMP (X or W)
-            releaseTemp(b);releaseTemp(a);
+            int a=gen(*e.a,cmpTy);
+            if(!emitCmpLiteral(a,*e.b,wide)){
+                int b=gen(*e.b,cmpTy);
+                emit((wide?0xeb00001fu:0x6b00001fu)|((uint32_t(b)&0x1f)<<16)|((uint32_t(a)&0x1f)<<5)); // CMP (X or W)
+                releaseTemp(b);
+            }
+            releaseTemp(a);
             int d=temp();
             emit(csetBool(d,comparisonCond(e.k,opIsUnsigned(ta,tb)))); // CSET Wd, <cond>
             return d;
@@ -3236,8 +3373,12 @@ struct Codegen {
             // generated at that width so the exemption below holds.
             const bool wide=tyIs64(ta)||tyIs64(tb)||constExceedsI32(*c.a)||constExceedsI32(*c.b);
             const Ty cmpTy=wide?Ty::I64:promoteInt(ta,tb);
-            int a=gen(*c.a,cmpTy),b=gen(*c.b,cmpTy);
-            emit((wide?0xeb00001fu:0x6b00001fu)|((uint32_t(b)&0x1f)<<16)|((uint32_t(a)&0x1f)<<5));releaseTemp(b);releaseTemp(a);
+            int a=gen(*c.a,cmpTy);
+            if(!emitCmpLiteral(a,*c.b,wide)){
+                int b=gen(*c.b,cmpTy);
+                emit((wide?0xeb00001fu:0x6b00001fu)|((uint32_t(b)&0x1f)<<16)|((uint32_t(a)&0x1f)<<5));releaseTemp(b);
+            }
+            releaseTemp(a);
             at=code.size();emit(0);
             return comparisonCond(c.k,opIsUnsigned(ta,tb))^1;    // branch when the comparison is false
         }
@@ -3691,8 +3832,12 @@ struct Codegen {
                     int slot=nextSlot++;
                     // A bool-initialized slot is materialized as 0/1 (genBool); a
                     // plain 0/1 constant goes through the ordinary i32 path.
-                    int v=(s.isBool&&actualBool)?genBool(*s.expr):gen(*s.expr,s.ty);
-                    emit(storeVarT(v,slot,s.ty));releaseTemp(v);
+                    if(isZeroLiteral(*s.expr)&&!tyIsFloat(s.ty)){
+                        emit(storeVarT(31,slot,s.ty));
+                    }else{
+                        int v=(s.isBool&&actualBool)?genBool(*s.expr):gen(*s.expr,s.ty);
+                        emit(storeVarT(v,slot,s.ty));releaseTemp(v);
+                    }
                     pointerSlots[slot]=s.isPtr;boolSlots[slot]=s.isBool;slotTypes[slot]=s.ty;scopes.back()[s.name]=slot;
                     // v0.23.37-dev: a fn-pointer local keeps its signature,
                     // keyed by frame slot, for an indirect call to consult.
@@ -3724,8 +3869,12 @@ struct Codegen {
                         } else {
                             if(actualPtr||actualBool)throw Error("type mismatch assigning variable: "+an);
                         }
-                        int v=(isBool&&actualBool)?genBool(*s.expr):gen(*s.expr,slotType(slot));
-                        emit(storeVarT(v,slot,slotType(slot)));releaseTemp(v);
+                        if(isZeroLiteral(*s.expr)&&!tyIsFloat(slotType(slot))){
+                            emit(storeVarT(31,slot,slotType(slot)));
+                        }else{
+                            int v=(isBool&&actualBool)?genBool(*s.expr):gen(*s.expr,slotType(slot));
+                            emit(storeVarT(v,slot,slotType(slot)));releaseTemp(v);
+                        }
                     }
                 }
                 else if(globals.count(an)){
@@ -3738,8 +3887,12 @@ struct Codegen {
                         const bool actualBool=exprIsBool(*s.expr);
                         if(isBool&&!actualBool&&!isBoolConstant(*s.expr))throw Error("type mismatch assigning variable: "+an+" (expected bool)");
                         if(!isBool&&actualBool)throw Error("type mismatch assigning variable: "+an+" (expected i32)");
-                        int v=(isBool&&actualBool)?genBool(*s.expr):gen(*s.expr,globalTypeOf(an));
-                        emitGlobalAddress(an);emit(storeGlobalT(v,globalTypeOf(an)));releaseTemp(v);
+                        if(isZeroLiteral(*s.expr)&&!tyIsFloat(globalTypeOf(an))){
+                            emitGlobalAddress(an);emit(storeGlobalT(31,globalTypeOf(an)));
+                        }else{
+                            int v=(isBool&&actualBool)?genBool(*s.expr):gen(*s.expr,globalTypeOf(an));
+                            emitGlobalAddress(an);emit(storeGlobalT(v,globalTypeOf(an)));releaseTemp(v);
+                        }
                     }
                 }
                 else throw Error(loc(s.line,s.col,"assignment to unknown variable: "+an));
@@ -3929,12 +4082,16 @@ struct Codegen {
                 std::vector<size_t> toEnds;
                 for(size_t i=0;i<s.caseExprs.size();++i){
                     int a=temp();emit(loadVarT(a,subjSlot,subjTy));
-                    int b=gen(*s.caseExprs[i],subjTy);
                     // CMP a, b at the subject's width — W for the 32-bit
                     // types, X for i64/u64, exactly as emitCondition picks
-                    // for a comparison of the same operands.
-                    emit((tyIs64(subjTy)?0xeb00001fu:0x6b00001fu)|((uint32_t(b)&0x1f)<<16)|((uint32_t(a)&0x1f)<<5));
-                    releaseTemp(b);releaseTemp(a);
+                    // for a comparison of the same operands. A small
+                    // case literal rides the CMP immediate (size2).
+                    if(!emitCmpLiteral(a,*s.caseExprs[i],tyIs64(subjTy))){
+                        int b=gen(*s.caseExprs[i],subjTy);
+                        emit((tyIs64(subjTy)?0xeb00001fu:0x6b00001fu)|((uint32_t(b)&0x1f)<<16)|((uint32_t(a)&0x1f)<<5));
+                        releaseTemp(b);
+                    }
+                    releaseTemp(a);
                     // The chain is an if-style "branch on mismatch": B.NE (cond
                     // 1) skips this case's body to the next case, and the body
                     // falls through into the chain when the subject matches.

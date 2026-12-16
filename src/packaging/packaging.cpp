@@ -1925,10 +1925,15 @@ inline uint32_t reverseBits(uint32_t code, int len) {
     return r;
 }
 
-// Length-limited Huffman code lengths from frequencies (zlib
-// gen_bitlen shape: build the tree, then redistribute the
-// overflow when a depth exceeds the limit, reassigning lengths
-// to symbols in descending frequency order).
+// Length-limited Huffman code lengths from frequencies, by
+// package-merge (2026-12-16). The previous tree + overflow
+// redistribution (zlib gen_bitlen shape) could emit an
+// overfull code (Kraft sum > 1) for skewed frequencies once a
+// block held many rare symbols -- the block-split trials in
+// compress() exposed it on a 234 KB inspect .so (deflate
+// round-trip mismatch, build refused). Package-merge yields
+// an exact complete code whenever at least two symbols are
+// used and used <= 2^maxLen (288 <= 2^15, 19 <= 2^7 here).
 inline void codeLengths(const uint32_t* freq, int n, int maxLen,
                         uint8_t* lengths) {
     std::memset(lengths, 0, size_t(n));
@@ -1937,80 +1942,47 @@ inline void codeLengths(const uint32_t* freq, int n, int maxLen,
         if (freq[i]) { used++; lastUsed = i; }
     if (used == 0) return;
     if (used == 1) { lengths[lastUsed] = 1; return; }
-    // Huffman tree via a simple heap of node indices; leaves are
-    // 0..n-1, internal nodes follow. Frequencies can be large;
-    // weights are 64-bit.
-    struct Node { uint64_t weight; int parent; int depth; };
-    std::vector<Node> nodes;
-    nodes.reserve(size_t(2 * n));
+    // Leaves sorted by (frequency, symbol) for determinism.
+    struct Item { uint64_t weight; std::vector<int> syms; };
+    std::vector<Item> leaves;
     for (int i = 0; i < n; i++)
-        nodes.push_back({freq[i] ? freq[i] : 0, -1, 0});
-    auto less = [&](int a, int b) {
-        if (nodes[size_t(a)].weight != nodes[size_t(b)].weight)
-            return nodes[size_t(a)].weight < nodes[size_t(b)].weight;
-        return a < b;
-    };
-    std::vector<int> heap;
-    for (int i = 0; i < n; i++)
-        if (freq[i]) heap.push_back(i);
-    std::make_heap(heap.begin(), heap.end(),
-                   [&](int a, int b) { return less(b, a); });
-    auto popMin = [&]() {
-        std::pop_heap(heap.begin(), heap.end(),
-                      [&](int a, int b) { return less(b, a); });
-        int v = heap.back();
-        heap.pop_back();
-        return v;
-    };
-    while (heap.size() > 1) {
-        int a = popMin(), b = popMin();
-        int id = int(nodes.size());
-        nodes.push_back({nodes[size_t(a)].weight +
-                             nodes[size_t(b)].weight,
-                         -1, 0});
-        nodes[size_t(a)].parent = id;
-        nodes[size_t(b)].parent = id;
-        heap.push_back(id);
-        std::push_heap(heap.begin(), heap.end(),
-                       [&](int x, int y) { return less(y, x); });
-    }
-    int blCount[32] = {};
-    int overflow = 0;
-    for (int i = 0; i < n; i++) {
-        if (!freq[i]) continue;
-        int depth = 0, p = i;
-        while (nodes[size_t(p)].parent >= 0) {
-            depth++;
-            p = nodes[size_t(p)].parent;
+        if (freq[i]) leaves.push_back({freq[i], {i}});
+    std::sort(leaves.begin(), leaves.end(),
+              [](const Item& a, const Item& b) {
+                  if (a.weight != b.weight) return a.weight < b.weight;
+                  return a.syms[0] < b.syms[0];
+              });
+    std::vector<Item> cur = leaves;
+    for (int iter = 1; iter < maxLen; iter++) {
+        std::vector<Item> packages;
+        for (size_t i = 0; i + 1 < cur.size(); i += 2) {
+            Item pkg;
+            pkg.weight = cur[i].weight + cur[i + 1].weight;
+            pkg.syms = cur[i].syms;
+            pkg.syms.insert(pkg.syms.end(), cur[i + 1].syms.begin(),
+                            cur[i + 1].syms.end());
+            packages.push_back(std::move(pkg));
         }
-        if (depth > maxLen) {
-            depth = maxLen;
-            overflow++;
+        // Merge leaves and packages by weight (leaves first on
+        // ties, keeping the result deterministic).
+        std::vector<Item> next;
+        size_t a = 0, b = 0;
+        while (a < leaves.size() || b < packages.size()) {
+            if (b == packages.size() ||
+                (a < leaves.size() &&
+                 leaves[a].weight <= packages[b].weight))
+                next.push_back(leaves[a++]);
+            else
+                next.push_back(std::move(packages[b++]));
         }
-        lengths[i] = uint8_t(depth);
-        blCount[depth]++;
+        cur = std::move(next);
     }
-    if (overflow == 0) return;
-    do {
-        int bits = maxLen - 1;
-        while (blCount[bits] == 0) bits--;
-        blCount[bits]--;
-        blCount[bits + 1] += 2;
-        blCount[maxLen]--;
-        overflow -= 2;
-    } while (overflow > 0);
-    // Reassign: longest lengths to the least frequent symbols.
-    std::vector<int> order;
-    for (int i = 0; i < n; i++)
-        if (freq[i]) order.push_back(i);
-    std::sort(order.begin(), order.end(), [&](int a, int b) {
-        if (freq[a] != freq[b]) return freq[a] > freq[b];
-        return a < b;
-    });
-    size_t at = 0;
-    for (int len = 1; len <= maxLen; len++)
-        for (int k = 0; k < blCount[len]; k++)
-            lengths[order[at++]] = uint8_t(len);
+    // The first 2*used-2 items of the final list; each symbol's
+    // code length is its occurrence count across them.
+    size_t take = size_t(2 * used - 2);
+    if (take > cur.size()) take = cur.size();
+    for (size_t i = 0; i < take; i++)
+        for (int sym : cur[i].syms) lengths[sym]++;
 }
 
 // Canonical codes (bit-reversed for the LSB-first writer).

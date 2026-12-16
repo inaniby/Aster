@@ -1896,7 +1896,7 @@ static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
     // pass does not model skips the whole pass naming the symbol
     // (objects untouched), never a guessed patch.
     std::map<size_t,std::set<uint64_t>> weakDropRelocs; // object -> old text offsets
-    struct WeakPatch { size_t object; uint64_t offset; bool hasLdr; };
+    struct WeakPatch { size_t object; uint64_t offset; bool hasLdr; uint32_t rd; };
     std::vector<WeakPatch> patches;
     if(!weakNames.empty()){
         std::vector<std::pair<size_t,uint64_t>> dataZero; // object, .data slot offset
@@ -1930,12 +1930,18 @@ static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
                             uint32_t w=0;for(int k=0;k<4;++k)w|=uint32_t(obj.text[(size_t)off+k])<<(k*8);return w;
                         };
                         const uint32_t adrp=wordAt(r.offset),add=wordAt(r.offset+4);
-                        if((adrp&0x9f00001fu)!=0x90000010u||(add&0xff8003ffu)!=0x91000210u){
+                        // Size2: any destination register, not
+                        // only x16 (codegen materializes into the
+                        // temporary that consumes the address).
+                        const uint32_t rd=adrp&31u;
+                        if((adrp&0x9f000000u)!=0x90000000u||rd==31u||
+                           (add&0xff8003ffu)!=(0x91000000u|(rd<<5)|rd)){
                             stats.skipped=true;
-                            stats.skipReason="weak symbol '"+nodes[target].name+"' address site is not ADRP X16 / ADD X16,X16, nothing pruned";
+                            stats.skipReason="weak symbol '"+nodes[target].name+"' address site is not ADRP Rd / ADD Rd,Rd, nothing pruned";
                             return stats;
                         }
-                        patches.push_back({oi,r.offset,wordAt(r.offset+8)==0xf9400210u});
+                        patches.push_back({oi,r.offset,
+                            wordAt(r.offset+8)==(0xf9400000u|(rd<<5)|rd),rd});
                         weakDropRelocs[oi].insert(r.offset);
                         weakDropRelocs[oi].insert(r.offset+4);
                     }
@@ -1956,9 +1962,9 @@ static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
             auto putWord=[&](uint64_t off,uint32_t w){
                 for(int k=0;k<4;++k)text[(size_t)off+k]=uint8_t(w>>(k*8));
             };
-            putWord(p.offset,0xd2800010u);      // MOVZ X16, #0
+            putWord(p.offset,0xd2800000u|p.rd); // MOVZ Xd, #0
             putWord(p.offset+4,0xd503201fu);    // NOP (was ADD lo12)
-            if(p.hasLdr)putWord(p.offset+8,0xd503201fu); // NOP (was LDR X16,[X16])
+            if(p.hasLdr)putWord(p.offset+8,0xd503201fu); // NOP (was LDR Xd,[Xd])
         }
         for(const auto& z:dataZero){
             auto& data=objects[z.first].data;
@@ -2918,8 +2924,17 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     }
     struct GnuDef { int kind; size_t sourceIndex; uint32_t hash; uint32_t bucket; std::string name; };
     const size_t nGnuDef=nExp+nDefExp+nTlsExp;
-    const uint32_t gnuBucketCount=(uint32_t)std::max<size_t>(1,nGnuDef/2);
-    const uint32_t gnuBloomCount=[&](){uint32_t n=1;while(n<std::max<size_t>(1,(nGnuDef+7)/8))n<<=1;return n;}();
+    // Size2 (2026-12-16): the compact release shape carries a
+    // minimal GNU hash (one bucket, one bloom word). The table
+    // is mostly hash-value entropy that deflate cannot shrink
+    // (232 B raw / ~210 stored on the template for ~30 defined
+    // symbols); a single bucket makes lookup a short chain scan
+    // over those symbols, which is all ART/dlsym ever do here.
+    // Non-compact links keep the historical sizing.
+    const uint32_t gnuBucketCount=compact?1u:
+        (uint32_t)std::max<size_t>(1,nGnuDef/2);
+    const uint32_t gnuBloomCount=compact?1u:
+        [&](){uint32_t n=1;while(n<std::max<size_t>(1,(nGnuDef+7)/8))n<<=1;return n;}();
     // The TLS dynsym name is the variable's own name, as GNU ld emits,
     // unless taken by an export/global/import/another thread-local; then
     // it is mangled, because the descriptor relocations bind by index and
@@ -3012,9 +3027,16 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
             if(r.type!=275)continue;
             if(r.symbol.compare(0,12,"__aster_gat_")!=0)continue;
             if(!relaxNames.count(r.symbol.substr(12)))continue;
-            if(r.patch+12>text.size()||wordAt(r.patch+8)!=0xf9400210u)
+            // Size2: the triple may sit in any register (codegen
+            // materializes into the destination temporary, not
+            // only x16): ADRP Rd / ADD Rd,Rd / LDR Rd,[Rd].
+            const uint32_t rd=r.patch+12<=text.size()?
+                (wordAt(r.patch)&31u):31u;
+            if(r.patch+12>text.size()||
+               wordAt(r.patch+8)!=(0xf9400000u|(rd<<5)|rd)||
+               (wordAt(r.patch+4)&0xff8003ffu)!=(0x91000000u|(rd<<5)|rd))
                 throw Error("NOP compaction: relaxed site for '"+
-                    r.symbol.substr(12)+"' does not end in LDR X16,[X16]; refusing to compact");
+                    r.symbol.substr(12)+"' does not end in LDR Rd,[Rd]; refusing to compact");
             if(!removed.insert(r.patch+8).second)
                 throw Error("NOP compaction: duplicate removable site at .text offset "+
                     std::to_string(r.patch+8));
@@ -3176,6 +3198,108 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
                 ((w&0xfffffc00u)==0x91000000u&&
                  ((w>>5)&31u)==(w&31u));
             if(deadBranch||deadMov)removed.insert(off);
+        }
+        // ---- Spill/reload peephole (size2, 2026-12-16) ---------
+        // The stack-slot codegen spills a value to its frame slot
+        // and reloads it into the same register as the very next
+        // instruction (str Xt,[sp,#k] ; ldr Xt,[sp,#k]), and the
+        // mirror pair after a slot read (ldr ; str same slot).
+        // The second instruction of either pair rewrites a value
+        // that is already there, so it removes cleanly -- but
+        // only when control can reach it solely by falling
+        // through the first: a branch target or function entry
+        // on the second instruction arrives with an unrelated
+        // register value, so those sites stay. Only the
+        // unsigned-immediate load/store forms with Rn=sp, equal
+        // size/V/opc pairing (store opc 00, load opc 01), equal
+        // Rt and equal imm12 qualify; the slot is frame-private,
+        // so no aliasing or volatility question arises. The
+        // transform also stays out of any function an addend
+        // relocation reaches into, where a removal would trip
+        // the addend audit below and fail a link that used to
+        // succeed. (Tail outlining of the repeated frame
+        // epilogue was measured and rejected in this round: raw
+        // .text fell 8,192 B but the deflated package grew
+        // 893 B, because the identical epilogue bytes already
+        // compress to almost nothing while each B to the shared
+        // copy carries a unique offset.)
+        {
+            auto signExt2=[&](uint32_t v,int bits)->int64_t{
+                const uint32_t sign=1u<<(bits-1);
+                return int64_t(int32_t((v^sign)-sign));
+            };
+            auto pcRelTarget2=[&](uint32_t w,uint64_t off)->int64_t{
+                if((w>>26)==0x05||(w>>26)==0x25)
+                    return (int64_t)off+signExt2(w&0x3ffffffu,26)*4;
+                if((w>>24)==0x54&&!(w&0x10u))
+                    return (int64_t)off+signExt2((w>>5)&0x7ffffu,19)*4;
+                if(((w>>24)&0x7eu)==0x34)
+                    return (int64_t)off+signExt2((w>>5)&0x7ffffu,19)*4;
+                if(((w>>24)&0x7eu)==0x36)
+                    return (int64_t)off+signExt2((w>>5)&0x3fffu,14)*4;
+                if((w&0x1f000000u)==0x10000000u){
+                    if(w&0x80000000u)return -2;
+                    const uint32_t imm21=((w>>5)&0x7ffffu)<<2|((w>>29)&0x3u);
+                    return (int64_t)off+signExt2(imm21,21);
+                }
+                if(((w>>24)&0x3fu)==0x18||((w>>24)&0x3fu)==0x1c)
+                    return (int64_t)off+signExt2((w>>5)&0x7ffffu,19)*4;
+                return -1;
+            };
+            std::set<uint64_t> branchTargets;
+            for(uint64_t off=0;off+4<=text.size();off+=4){
+                if(patchSites.count(off)||removed.count(off))continue;
+                const int64_t tgt=pcRelTarget2(wordAt(off),off);
+                if(tgt>=0)branchTargets.insert((uint64_t)tgt);
+            }
+            std::set<uint64_t> fnStarts;
+            std::map<std::string,std::pair<uint64_t,uint64_t>> textRanges;
+            for(const auto& e:spec.exports){
+                fnStarts.insert(e.offset);
+                textRanges[e.name]={e.offset,e.offset+e.size};
+            }
+            for(const auto& e:spec.hiddenFuncs){
+                fnStarts.insert(e.offset);
+                textRanges[e.name]={e.offset,e.offset+e.size};
+            }
+            if(spec.initOffset>=0)fnStarts.insert((uint64_t)spec.initOffset);
+            std::vector<std::pair<uint64_t,uint64_t>> addendRanges;
+            auto noteAddend=[&](const std::string& sym,int64_t addend){
+                if(addend==0)return;
+                auto it=textRanges.find(sym);
+                if(it!=textRanges.end())addendRanges.push_back(it->second);
+            };
+            for(const auto& r:pending)noteAddend(r.symbol,r.addend);
+            for(const auto& r:spec.dataRelocs)noteAddend(r.symbol,r.addend);
+            auto inAddendRange=[&](uint64_t lo,uint64_t hi){
+                for(const auto& rg:addendRanges)
+                    if(lo<rg.second&&rg.first<hi)return true;
+                return false;
+            };
+            auto entryPoint=[&](uint64_t off){
+                return branchTargets.count(off)||fnStarts.count(off);
+            };
+            // Spill/reload pairs.
+            auto ldstSp=[&](uint32_t w,int& opc)->bool{
+                if(((w>>27)&7u)!=7u||((w>>24)&3u)!=1u)return false;
+                if(((w>>5)&31u)!=31u)return false; // Rn = sp
+                opc=(int)((w>>22)&3u);
+                return opc==0||opc==1;
+            };
+            for(uint64_t off=0;off+8<=text.size();off+=4){
+                if(patchSites.count(off)||patchSites.count(off+4))continue;
+                if(removed.count(off)||removed.count(off+4))continue;
+                const uint32_t a=wordAt(off),b=wordAt(off+4);
+                int opcA=0,opcB=0;
+                if(!ldstSp(a,opcA)||!ldstSp(b,opcB))continue;
+                if(opcA==opcB)continue;
+                // Same size, V, imm12 and Rt: a and b differ only
+                // in the opc field.
+                if((a&~0x00c00000u)!=(b&~0x00c00000u))continue;
+                if(entryPoint(off+4))continue;
+                if(inAddendRange(off,off+8))continue;
+                removed.insert(off+4);
+            }
         }
         for(uint64_t off:spec.removableNops){
             if(off%4||off+4>text.size()||wordAt(off)!=0xd503201fu)
@@ -3778,7 +3902,7 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     if(!relaxNames.empty()){
         // Retarget every GAT reference to a relaxed definition at
         // the definition itself. Codegen emits exactly
-        // ADRP X16 / ADD X16,X16,:lo12: / LDR X16,[X16] for a
+        // ADRP Rd / ADD Rd,Rd,:lo12: / LDR Rd,[Rd] for a
         // global address (emitGlobalAddress); the pair resolves
         // PC-relative against the symbol and the LDR becomes a
         // NOP. Any other shape around a relaxed reference fails
@@ -3812,8 +3936,10 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
                     throw Error("GOT relaxation: ADRP for '"+base+"' is not followed by its ADD lo12; refusing to relax");
                 if(compactedRelaxPatches.count(r.patch)){
                     // NOP compaction already removed the LDR.
-                }else if(wordAt(r.patch+8)!=0xf9400210u){
-                    throw Error("GOT relaxation: address sequence for '"+base+"' does not end in LDR X16,[X16]; refusing to relax");
+                }else if(wordAt(r.patch+8)!=
+                        (0xf9400000u|((wordAt(r.patch)&31u)<<5)|
+                         (wordAt(r.patch)&31u))){
+                    throw Error("GOT relaxation: address sequence for '"+base+"' does not end in LDR Rd,[Rd]; refusing to relax");
                 }else{
                     for(int k=0;k<4;++k)text[(size_t)r.patch+8+k]=uint8_t(0xd503201fu>>(k*8)); // NOP
                 }
