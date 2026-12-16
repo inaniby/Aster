@@ -28,6 +28,14 @@ class Parser {
     std::vector<Token> t; size_t p=0;
     bool requireMain=true;
     const Token& cur()const{return t[p];}
+    // Spelling test for context keywords (sizeof/len/f64/i8/
+    // static/tls): length first, then bytes -- the string ==
+    // const char* form it replaces ran per identifier token
+    // (~241k on the bootstrap TU, several spellings each).
+    static bool identIs(const std::string& s,const char* word){
+        size_t n=0;while(word[n])++n;
+        return s.size()==n&&std::memcmp(s.data(),word,n)==0;
+    }
     // Owned by the outermost parser and handed down to every file it includes.
     IncludeState* includes=nullptr;
     IncludeState ownIncludes;
@@ -45,76 +53,187 @@ class Parser {
     // erase marks the index dirty and the next lookup rebuilds
     // it (include merges are small and rare). A vector that
     // shrank behind our back (external mutation) also rebuilds.
-    std::unordered_map<std::string,size_t> fnNameIndex,glNameIndex;
+    // Flat open-addressing name -> first-index table with
+    // string_view keys into the functions/globals vectors
+    // (2026-12-16 cold bootstrap-parse): the unordered_map it
+    // replaces allocated a node plus a copied key string per
+    // entry -- ~35k of each on the bootstrap TU, most keys
+    // "__aster_string_N" past SSO length, so ~27k heap
+    // allocations just to index string-literal globals.
+    // Views stay valid while the vector's storage does; sync
+    // rebuilds from scratch when the storage pointer moves
+    // (reallocation moves SSO name buffers) or the vector
+    // shrank / an erase marked the index dirty. First-index
+    // wins, exactly the entry the old linear scan found first.
+    struct FlatNameIndex {
+        struct Entry { std::string_view name; size_t index=0;
+                       bool used=false; };
+        std::vector<Entry> slots;
+        size_t count=0;
+        static size_t hashOf(std::string_view name){
+            // FNV-1a over the bytes, splitmix-style finaliser
+            // so short similar names spread over the table.
+            size_t h=1469598103934665603ull;
+            for(char ch:name){
+                h^=(size_t)(unsigned char)ch;
+                h*=1099511628211ull;
+            }
+            h^=h>>33;h*=0xff51afd7ed558ccdull;h^=h>>33;
+            return h;
+        }
+        void clear(){ slots.clear(); count=0; }
+        void reserve(size_t want){
+            size_t cap=16;
+            while(cap<want*2)cap*=2;
+            if(cap>slots.size())slots.assign(cap,Entry());
+        }
+        void grow(){
+            std::vector<Entry> old=std::move(slots);
+            slots.assign(old.empty()?16:old.size()*2,Entry());
+            count=0;
+            for(const Entry& e:old)
+                if(e.used)emplace(e.name,e.index);
+        }
+        // Insert only when absent (first index wins).
+        void emplace(std::string_view name,size_t index){
+            if(slots.empty()||(count+1)*2>slots.size())grow();
+            const size_t mask=slots.size()-1;
+            size_t i=hashOf(name)&mask;
+            while(slots[i].used){
+                if(slots[i].name==name)return;
+                i=(i+1)&mask;
+            }
+            slots[i].name=name;slots[i].index=index;
+            slots[i].used=true;++count;
+        }
+        const size_t* find(std::string_view name) const {
+            if(slots.empty())return nullptr;
+            const size_t mask=slots.size()-1;
+            size_t i=hashOf(name)&mask;
+            while(slots[i].used){
+                if(slots[i].name==name)return &slots[i].index;
+                i=(i+1)&mask;
+            }
+            return nullptr;
+        }
+        bool countOf(std::string_view name) const {
+            return find(name)!=nullptr;
+        }
+    };
+    FlatNameIndex fnNameIndex,glNameIndex;
     size_t fnIndexed=0,glIndexed=0;
     bool fnIndexDirty=false,glIndexDirty=false;
+    const void* fnStorage=nullptr;
+    const void* glStorage=nullptr;
     void syncFnIndex(){
-        if(fnIndexDirty||functions.size()<fnIndexed){
+        if(fnIndexDirty||functions.size()<fnIndexed||
+           (const void*)functions.data()!=fnStorage){
             fnNameIndex.clear();fnIndexed=0;fnIndexDirty=false;
+            fnStorage=functions.data();
+            if(functions.capacity()>fnNameIndex.slots.size()/2)
+                fnNameIndex.reserve(functions.capacity());
         }
         for(;fnIndexed<functions.size();++fnIndexed)
-            fnNameIndex.emplace(functions[fnIndexed].name,fnIndexed);
+            fnNameIndex.emplace(functions[fnIndexed].name,
+                                fnIndexed);
     }
     void syncGlIndex(){
-        if(glIndexDirty||globals.size()<glIndexed){
+        if(glIndexDirty||globals.size()<glIndexed||
+           (const void*)globals.data()!=glStorage){
             glNameIndex.clear();glIndexed=0;glIndexDirty=false;
+            glStorage=globals.data();
+            if(globals.capacity()>glNameIndex.slots.size()/2)
+                glNameIndex.reserve(globals.capacity());
         }
         for(;glIndexed<globals.size();++glIndexed)
-            glNameIndex.emplace(globals[glIndexed].name,glIndexed);
+            glNameIndex.emplace(globals[glIndexed].name,
+                                glIndexed);
     }
     bool eat(TK k){if(cur().k==k){++p;return true;}return false;}
-    Token need(TK k,const char* msg){if(cur().k!=k)throw Error(std::string(msg)+" at "+std::to_string(cur().line)+":"+std::to_string(cur().col));return t[p++];}
+    const Token& need(TK k,const char* msg){
+        if(cur().k!=k)throw Error(std::string(msg)+" at "+
+            std::to_string(cur().line)+":"+std::to_string(cur().col));
+        return t[p++];
+    }
     unsigned long long unsignedLiteral(const Token& tok,const char* what) {
-        try {
-            // v0.23.50-dev: digit separators and binary literals. The token
-            // text may carry '_' between digits (and a 0x/0X/0b/0B prefix);
-            // both are handled here so every caller — array lengths, the
-            // integer-literal parser — inherits them for free. A '_' not
-            // flanked by two digits, or a prefix with no digits after it, is a
-            // malformed literal rather than a confusing downstream error.
-            // v0.23.50-dev: the lexer carries an optional numeric suffix
-            // (u/l/ul/lu) at the tail of the text; strip it before parsing the
-            // value. The suffix only pins the literal's type, which the parser
-            // reads on its own.
-            const std::string text=tok.s;
-            size_t end=text.size();
-            while(end>0 && (text[end-1]=='u'||text[end-1]=='U'||text[end-1]=='l'||text[end-1]=='L')) --end;
-            const std::string raw=text.substr(0,end);
-            std::string digits; digits.reserve(raw.size());
-            for(size_t i=0;i<raw.size();++i){
-                const char ch=raw[i];
-                if(ch=='_'){
-                    if(i==0||i+1>=raw.size()||!std::isalnum((unsigned char)raw[i-1])||!std::isalnum((unsigned char)raw[i+1]))
-                        throw Error(std::string("digit separator '_' must be between two digits in ")+what+" at "+std::to_string(tok.line)+":"+std::to_string(tok.col));
-                    continue;   // dropped from the value text
-                }
-                digits+=ch;
-            }
-            if(digits.empty())
+        // v0.23.50-dev: digit separators and binary literals. The token
+        // text may carry '_' between digits (and a 0x/0X/0b/0B prefix);
+        // both are handled here so every caller — array lengths, the
+        // integer-literal parser — inherits them for free. A '_' not
+        // flanked by two digits, or a prefix with no digits after it, is a
+        // malformed literal rather than a confusing downstream error.
+        // v0.23.50-dev: the lexer carries an optional numeric suffix
+        // (u/l/ul/lu) at the tail of the text; strip it before parsing the
+        // value. The suffix only pins the literal's type, which the parser
+        // reads on its own.
+        // In-place scan (2026-12-16 cold bootstrap-parse): the old
+        // form copied the token text three times (text, raw,
+        // digits) and called std::stoull per number token --
+        // ~50k times on the bootstrap TU. Same acceptance and
+        // the same diagnostics, including overflow ("is too
+        // large") and the binary-prefix-with-no-digits wording.
+        const std::string& text=tok.s;
+        size_t end=text.size();
+        while(end>0 && (text[end-1]=='u'||text[end-1]=='U'||
+                        text[end-1]=='l'||text[end-1]=='L')) --end;
+        auto isAlnum=[](char ch){
+            return (ch>='0'&&ch<='9')||(ch>='a'&&ch<='z')||
+                   (ch>='A'&&ch<='Z');
+        };
+        size_t sig=0;
+        for(size_t i=0;i<end;++i){
+            if(text[i]=='_'){
+                if(i==0||i+1>=end||!isAlnum(text[i-1])||
+                   !isAlnum(text[i+1]))
+                    throw Error(std::string("digit separator '_' must be between two digits in ")+what+" at "+std::to_string(tok.line)+":"+std::to_string(tok.col));
+            }else ++sig;
+        }
+        if(sig==0)
+            throw Error(std::string("invalid ")+what+" at "+std::to_string(tok.line)+":"+std::to_string(tok.col));
+        // Significant (non-'_') character stream with one
+        // character of lookahead, for the 0x/0b prefix test.
+        size_t pos=0;
+        auto nextSig=[&]()->char{
+            while(pos<end&&text[pos]=='_')++pos;
+            return pos<end?text[pos++]:'\0';
+        };
+        auto peekSig=[&]()->char{
+            size_t q=pos;
+            while(q<end&&text[q]=='_')++q;
+            return q<end?text[q]:'\0';
+        };
+        unsigned base=10;
+        bool bin=false;
+        if(peekSig()=='0'){
+            // Look past the '0' for an x/b prefix.
+            size_t save=pos;
+            nextSig();
+            char c1=peekSig();
+            if(c1=='x'||c1=='X'){base=16;nextSig();}
+            else if(c1=='b'||c1=='B'){base=2;bin=true;nextSig();}
+            else pos=save;
+        }
+        unsigned long long value=0;
+        size_t digits=0;
+        for(char ch=nextSig();ch;ch=nextSig()){
+            unsigned d;
+            if(ch>='0'&&ch<='9')d=(unsigned)(ch-'0');
+            else if(ch>='a'&&ch<='f')d=(unsigned)(ch-'a')+10;
+            else if(ch>='A'&&ch<='F')d=(unsigned)(ch-'A')+10;
+            else d=base;
+            if(d>=base)
                 throw Error(std::string("invalid ")+what+" at "+std::to_string(tok.line)+":"+std::to_string(tok.col));
-            // v0.23.22-dev: hexadecimal literals carry their `0x`/`0X` prefix;
-            // strtoull consumes it under base 16. v0.23.50-dev adds `0b`/`0B`
-            // binary, which strtoull does not understand, so the prefix is
-            // stripped and the body parsed in base 2.
-            const bool hex=digits.size()>1&&digits[0]=='0'&&(digits[1]=='x'||digits[1]=='X');
-            const bool bin=digits.size()>1&&digits[0]=='0'&&(digits[1]=='b'||digits[1]=='B');
-            size_t used=0; unsigned long long value;
-            if(bin){
-                const std::string body=digits.substr(2);
-                if(body.empty())
-                    throw Error(std::string("binary literal has no digits in ")+what+" at "+std::to_string(tok.line)+":"+std::to_string(tok.col));
-                value=std::stoull(body,&used,2);
-                if(used!=body.size())throw Error(std::string("invalid ")+what+" at "+std::to_string(tok.line)+":"+std::to_string(tok.col));
-            } else {
-                value=std::stoull(digits,&used,hex?16:10);
-                if(used!=digits.size())throw Error(std::string("invalid ")+what+" at "+std::to_string(tok.line)+":"+std::to_string(tok.col));
-            }
-            return value;
-        } catch(const std::out_of_range&) {
-            throw Error(std::string(what)+" is too large at "+std::to_string(tok.line)+":"+std::to_string(tok.col));
-        } catch(const std::invalid_argument&) {
+            if(value>(~0ull-d)/base)
+                throw Error(std::string(what)+" is too large at "+std::to_string(tok.line)+":"+std::to_string(tok.col));
+            value=value*base+d;
+            ++digits;
+        }
+        if(digits==0){
+            if(bin)
+                throw Error(std::string("binary literal has no digits in ")+what+" at "+std::to_string(tok.line)+":"+std::to_string(tok.col));
             throw Error(std::string("invalid ")+what+" at "+std::to_string(tok.line)+":"+std::to_string(tok.col));
         }
+        return value;
     }
     std::string functionName(){
         if(cur().k==TK::Ident||cur().k==TK::Main)return t[p++].s;
@@ -149,27 +268,35 @@ class Parser {
             case TK::Ident: {
                 // v0.23.77-dev: `f64` is a built-in type name, spelled like a
                 // struct name but answering before the struct table.
-                if(cur().s=="f64"){out=Ty::F64;++p;return true;}
-                if(cur().s=="f32"){out=Ty::F32;++p;return true;}   // v0.23.77-dev
+                if(identIs(cur().s,"f64")){out=Ty::F64;++p;return true;}
+                if(identIs(cur().s,"f32")){out=Ty::F32;++p;return true;}   // v0.23.77-dev
                 // P1-13: `i8`/`i16` are context keywords — the lexer
                 // leaves them as Ident, so a type position reads them
                 // here, before the struct/enum/alias tables (the same
                 // shape as the f64/f32 precedent above). A struct, enum
                 // or alias actually named `i8`/`i16` is therefore
                 // shadowed as a type spelling, exactly like `f64`.
-                if(cur().s=="i8"){out=Ty::I8;++p;return true;}
-                if(cur().s=="i16"){out=Ty::I16;++p;return true;}
-                auto it=g_structIndex.find(cur().s);
-                if(it!=g_structIndex.end()){out=Ty::ofStruct(it->second);++p;return true;}
+                if(identIs(cur().s,"i8")){out=Ty::I8;++p;return true;}
+                if(identIs(cur().s,"i16")){out=Ty::I16;++p;return true;}
+                // Empty-table guards: the synthesised bootstrap
+                // TU declares no struct/enum/alias at all, so
+                // these three tree walks per type spelling were
+                // pure overhead there.
+                if(!g_structIndex.empty()){
+                    auto it=g_structIndex.find(cur().s);
+                    if(it!=g_structIndex.end()){out=Ty::ofStruct(it->second);++p;return true;}
+                }
                 // v0.23.61-dev: an enum name is a type spelling too.
-                auto ei=g_enumIndex.find(cur().s);
-                if(ei!=g_enumIndex.end()){out=Ty::ofEnum(ei->second);++p;return true;}
+                if(!g_enumIndex.empty()){
+                    auto ei=g_enumIndex.find(cur().s);
+                    if(ei!=g_enumIndex.end()){out=Ty::ofEnum(ei->second);++p;return true;}
+                }
                 // v0.23.67-dev: a type alias is a type spelling too. The name
                 // is replaced by the type it stands for and nothing downstream
                 // ever sees the alias again; when it stands for a function
                 // type the signature comes with it, exactly as it would have
                 // had the signature been written out at this spot.
-                if(const TypeAlias* ta=typeAliasOf(cur().s)){
+                if(const TypeAlias* ta=g_typeAlias.empty()?nullptr:typeAliasOf(cur().s)){
                     out=ta->ty;
                     if(ta->isFunc){pendingFuncType=true;pendingFuncSig=ta->sig;}
                     // v0.23.82-dev [fc]: the alias's return signature rides
@@ -241,7 +368,7 @@ class Parser {
             out=(elem.k==Ty::Struct)?Ty::ptrTo(elem.sid):tyPtrToElem(elem);
             return true;
         }
-        auto id=need(TK::Ident,"expected a struct name after 'ptr<'");
+        const Token& id=need(TK::Ident,"expected a struct name after 'ptr<'");
         need(TK::Gt,"expected '>' after the struct name in a ptr<...> type");
         auto it=g_structIndex.find(id.s);
         if(it==g_structIndex.end())
@@ -429,13 +556,13 @@ class Parser {
         // (sizeof(i32[4]), len(P[2])); failing that, parse an expression
         // (sizeof(x), len(a)). The type-form folds here with no context; the
         // expression-form folds later in sema (it needs the binding's dims).
-        if(cur().k==TK::Ident&&(cur().s=="sizeof"||cur().s=="len")){
+        if(cur().k==TK::Ident&&(identIs(cur().s,"sizeof")||identIs(cur().s,"len"))){
             const std::string op=cur().s; const unsigned ln=cur().line, cl=cur().col; ++p;
             need(TK::LParen,("expected '(' after "+op).c_str());
             Ty t=Ty::I32; std::vector<uint32_t> dims;
             if(parseType(t)){
                 while(cur().k==TK::LBracket){
-                    ++p; const auto lt=need(TK::Number,"expected array length after '['");
+                    ++p; const Token& lt=need(TK::Number,"expected array length after '['");
                     const uint64_t d=unsignedLiteral(lt,"array length");
                     if(d==0||d>kMaxNonFrameArrayElements)throw Error("array length out of range at "+std::to_string(lt.line)+":"+std::to_string(lt.col));
                     dims.push_back((uint32_t)d);
@@ -481,11 +608,11 @@ class Parser {
         // applied to `f64`/`f32` as well: previously a bare `f64`
         // died here with "expected '(' after f64" instead of reading
         // the variable.)
-        if(cur().k==TK::Ident&&(cur().s=="f64"||cur().s=="f32"||cur().s=="i8"||cur().s=="i16")
+        if(cur().k==TK::Ident&&(identIs(cur().s,"f64")||identIs(cur().s,"f32")||identIs(cur().s,"i8")||identIs(cur().s,"i16"))
            &&p+1<t.size()&&t[p+1].k==TK::LParen){
             // v0.23.77-dev: `f64(x)` — the same function-shaped cast the integer
             // keywords use, recognized from the built-in type name.
-            const Token kw=t[p++];
+            const Token& kw=t[p++];
             const std::string afterParen="expected '(' after "+kw.s;
             const std::string afterOperand="expected ')' after the "+kw.s+" operand";
             need(TK::LParen,afterParen.c_str());
@@ -496,7 +623,7 @@ class Parser {
             return x;
         }
         if(cur().k==TK::I8||cur().k==TK::I16||cur().k==TK::I32||cur().k==TK::I64||cur().k==TK::U8||cur().k==TK::U16||cur().k==TK::U32||cur().k==TK::U64||cur().k==TK::CharType||cur().k==TK::Bool||cur().k==TK::Ptr){
-            const Token kw=t[p++];
+            const Token& kw=t[p++];
             // Parse the target type first — for `ptr` this may consume a
             // `<T>`/`<S>` argument that precedes the operand's '(' — then the
             // '(' operand ')'. (The operand's '(' is parsed AFTER the type so
@@ -528,7 +655,7 @@ class Parser {
                             need(TK::Gt,"expected '>' after the type in a ptr<...> cast");
                             t=(elem.k==Ty::Struct)?Ty::ptrTo(elem.sid):tyPtrToElem(elem);
                         } else {
-                            auto id=need(TK::Ident,"expected a struct name after 'ptr<'");
+                            const Token& id=need(TK::Ident,"expected a struct name after 'ptr<'");
                             need(TK::Gt,"expected '>' after the struct name in a ptr<...> cast");
                             auto it=g_structIndex.find(id.s);
                             if(it==g_structIndex.end())
@@ -549,15 +676,15 @@ class Parser {
         }
         // @embed("path") / @embed_len("path"): a file's bytes, resolved now.
         if (cur().k == TK::At) {
-            const Token at = t[p++];
-            auto kw = need(TK::Ident, "expected 'embed' or 'embed_len' after '@'");
+            const Token& at = t[p++];
+            const Token& kw = need(TK::Ident, "expected 'embed' or 'embed_len' after '@'");
             if (kw.s != "embed" && kw.s != "embed_len")
                 throw Error("unknown attribute '@" + kw.s + "' at " + std::to_string(at.line) + ":"
                             + std::to_string(at.col) + " (expected '@embed' or '@embed_len')");
             const std::string afterAt = "expected '(' after '@" + kw.s + "'";
             const std::string wantPath = "expected a file path after '@" + kw.s + "('";
             need(TK::LParen, afterAt.c_str());
-            auto pathTok = need(TK::String, wantPath.c_str());
+            const Token& pathTok = need(TK::String, wantPath.c_str());
             // v0.23.71-dev: an optional second argument asks for the blob to
             // start at a power-of-two boundary. It is a literal, not an
             // expression: layoutObject has to know the alignment while it is
@@ -568,7 +695,7 @@ class Parser {
             if(eat(TK::Comma)){
                 if(kw.s!="embed")
                     throw Error("@embed_len takes no alignment argument at "+std::to_string(at.line)+":"+std::to_string(at.col));
-                auto av=need(TK::Number,"expected a power-of-two alignment after '@embed(\"path\",'");
+                const Token& av=need(TK::Number,"expected a power-of-two alignment after '@embed(\"path\",'");
                 embedAlign=unsignedLiteral(av,"embedded alignment");
                 if(embedAlign==0||(embedAlign&(embedAlign-1))!=0)
                     throw Error("embedded alignment must be a power of two at "+std::to_string(av.line)+":"+std::to_string(av.col));
@@ -588,7 +715,23 @@ class Parser {
             x->line = pathTok.line; x->col = pathTok.col;
             return x;
         }
-        if(cur().k==TK::String){auto tok=t[p++];Global g;g.name="__aster_string_"+std::to_string(stringCounter++);g.isString=true;g.rawData.assign(tok.s.begin(),tok.s.end());g.rawData.push_back(0);g.align=1;globals.push_back(std::move(g));E x(new Expr(Expr::String));x->name=globals.back().name;x->line=tok.line;x->col=tok.col;return x;}
+        if(cur().k==TK::String){const Token& tok=t[p++];
+            Global g;
+            // "__aster_string_N" built in place: the concat form
+            // allocated a to_string temporary plus the result
+            // (~27k string literals on the bootstrap TU).
+            g.name="__aster_string_";
+            { char num[16]; int nn=0; uint32_t v=stringCounter++;
+              do{num[nn++]=(char)('0'+v%10);v/=10;}while(v);
+              while(nn>0)g.name.push_back(num[--nn]); }
+            g.isString=true;
+            g.rawData.reserve(tok.s.size()+1);
+            g.rawData.assign(tok.s.begin(),tok.s.end());
+            g.rawData.push_back(0);g.align=1;
+            globals.push_back(std::move(g));
+            E x(new Expr(Expr::String));
+            x->name=globals.back().name;
+            x->line=tok.line;x->col=tok.col;return x;}
         if(eat(TK::LParen)){E x=expr();need(TK::RParen,"expected ')' ");return x;}
         // Literals are accepted up to the full unsigned 64-bit range (1.8e19).
         // v0.23.48-dev: the old signed-i64 ceiling is gone — u64 is a type now,
@@ -603,7 +746,7 @@ class Parser {
         // v0.23.50-dev: the character literal — a Char token carries its byte
         // value in s (exactly one code unit); the parser materialises it as an
         // i32 Num, exactly as an unsuffixed integer literal is.
-        if(cur().k==TK::Char){auto tok=t[p++];E nn(new Expr(Expr::Num,(uint64_t)(unsigned char)tok.s[0]));nn->line=tok.line;nn->col=tok.col;return nn;}
+        if(cur().k==TK::Char){const Token& tok=t[p++];E nn(new Expr(Expr::Num,(uint64_t)(unsigned char)tok.s[0]));nn->line=tok.line;nn->col=tok.col;return nn;}
         // v0.23.77-dev: a floating-point literal — a fraction (`1.5`) or an
         // exponent (`1e9`, `1.5e-3`). A hex or binary literal may contain the
         // letters e/E as digits, so those prefixes are excluded by name rather
@@ -612,11 +755,11 @@ class Parser {
         if(cur().k==TK::Number){
             const std::string& txt=cur().s;
             const bool hexOrBin=txt.size()>1&&txt[0]=='0'&&(txt[1]=='x'||txt[1]=='X'||txt[1]=='b'||txt[1]=='B');
-            const bool looksFloat=!hexOrBin&&(txt.find('.')!=std::string::npos||
-                                              txt.find('e')!=std::string::npos||
-                                              txt.find('E')!=std::string::npos);
+            bool looksFloat=false;
+            if(!hexOrBin)for(char ch:txt)
+                if(ch=='.'||ch=='e'||ch=='E'){looksFloat=true;break;}
             if(looksFloat){
-                auto tok=t[p++];
+                const Token& tok=t[p++];
                 const char last=tok.s.empty()?0:tok.s[tok.s.size()-1];
                 if(last=='u'||last=='U'||last=='l'||last=='L')
                     throw Error("a floating-point literal cannot carry an integer suffix ('"+tok.s+"') at "
@@ -627,11 +770,25 @@ class Parser {
                 return nn;
             }
         }
-        if(cur().k==TK::Number){auto tok=t[p++];
+        if(cur().k==TK::Number){const Token& tok=t[p++];
             // v0.23.50-dev: peel the optional suffix (u/l/ul/lu) off the token
             // text so the value parse and the type pin agree. The lexer already
             // validated the combination; here we only read it to choose the type.
-            std::string suf; { size_t e=tok.s.size(); while(e>0&&(tok.s[e-1]=='u'||tok.s[e-1]=='U'||tok.s[e-1]=='l'||tok.s[e-1]=='L')){ suf=tok.s[e-1]+suf; --e; } }
+            // Suffix shape from the tail bytes (the lexer has
+            // already validated u/l/ul/lu): 0=none, 1=u, 2=l,
+            // 3=ul/lu. Building suf/low strings per number
+            // token was pure allocation churn.
+            int sufKind=0;
+            { const std::string& ts=tok.s; size_t e=ts.size();
+              auto lowAt=[&](size_t i){
+                  char ch=ts[i];
+                  return ch=='U'?'u':(ch=='L'?'l':ch);
+              };
+              if(e>0&&(lowAt(e-1)=='u'||lowAt(e-1)=='l')){
+                  if(e>1&&(lowAt(e-2)=='u'||lowAt(e-2)=='l')&&
+                     lowAt(e-2)!=lowAt(e-1))sufKind=3;
+                  else sufKind=lowAt(e-1)=='u'?1:2;
+              } }
             unsigned long long n=unsignedLiteral(tok,"integer literal");
             if(n>0xffffffffffffffffULL)throw Error("integer literal exceeds u64 range at "+std::to_string(tok.line)+":"+std::to_string(tok.col));
             E nn(new Expr(Expr::Num,(uint64_t)n)); nn->line=tok.line; nn->col=tok.col;
@@ -639,10 +796,9 @@ class Parser {
             // value to the width the suffix names, so `0xFFFFFFFFu` is a u32 and
             // not a value folded into i64. Unsuffixed literals keep their
             // context-driven i32 typing.
-            if(!suf.empty()){
-                std::string low; for(char c: suf) low += (c=='U'?'u':(c=='L'?'l':c));
-                if(low=="u"){nn->suffix=Expr::LSU; if(n>0xffffffffULL)throw Error("u32 literal out of range at "+std::to_string(tok.line)+":"+std::to_string(tok.col));}
-                else if(low=="l"){nn->suffix=Expr::LSL; if(n>0x7fffffffffffffffULL)throw Error("i64 literal out of range at "+std::to_string(tok.line)+":"+std::to_string(tok.col));}
+            if(sufKind!=0){
+                if(sufKind==1){nn->suffix=Expr::LSU; if(n>0xffffffffULL)throw Error("u32 literal out of range at "+std::to_string(tok.line)+":"+std::to_string(tok.col));}
+                else if(sufKind==2){nn->suffix=Expr::LSL; if(n>0x7fffffffffffffffULL)throw Error("i64 literal out of range at "+std::to_string(tok.line)+":"+std::to_string(tok.col));}
                 else {nn->suffix=Expr::LSUL;}   // ul / lu — the full u64 range
             }
             // v0.23.75-dev (audit A-01): an *unsuffixed* literal past 2^63-1
@@ -652,29 +808,32 @@ class Parser {
             // the i32 type that every downstream rule reads, so a comparison
             // sign-interprets its top-bit-set pattern (`18446744073709551615 > 0`
             // answered false) and `/`, `%`, `>>` ran signed on it.
-            if(suf.empty()&&n>0x7fffffffffffffffULL)nn->suffix=Expr::LSUL;
+            if(sufKind==0&&n>0x7fffffffffffffffULL)nn->suffix=Expr::LSUL;
             return nn;
         }
         // v0.23.25-dev: true/false — Bool literals. They ride the Num node
         // (there is no other constant kind) but carry boolLit, so no type
         // rule can mistake them for the integers 0 and 1.
         if(cur().k==TK::True||cur().k==TK::False){
-            auto tok=t[p++];
+            const Token& tok=t[p++];
             E z(new Expr(Expr::Num,tok.k==TK::True?1u:0u));
             z->boolLit=true;z->line=tok.line;z->col=tok.col;return z;
         }
-        if(cur().k==TK::Ident||cur().k==TK::Main){auto tok=t[p++];
+        if(cur().k==TK::Ident||cur().k==TK::Main){const Token& tok=t[p++];
             // v0.23.61-dev: an enumerated constant folds to its integer value
             // here, before the call/index/struct-literal branches, because an
             // enumerator is a value (like a literal), never any of those. From
             // this point every type rule and the code generator see a plain i32
             // Num; the nominal enum type only matters where a *type* is written.
-            if(g_enumConsts.count(tok.s)){
-                E z(new Expr(Expr::Num,(uint64_t)g_enumConsts[tok.s]));
+            if(!g_enumConsts.empty()){
+                auto ec=g_enumConsts.find(tok.s);
+                if(ec!=g_enumConsts.end()){
+                E z(new Expr(Expr::Num,(uint64_t)ec->second));
                 z->enumConst=true; z->line=tok.line; z->col=tok.col; return z;
+                }
             }
             if(eat(TK::LParen)){E x(new Expr(Expr::Call));x->name=tok.s;x->line=tok.line;x->col=tok.col;
-                if(cur().k!=TK::RParen){do{x->args.push_back(expr());}while(eat(TK::Comma));}
+                if(cur().k!=TK::RParen){x->args.reserve(4);do{x->args.push_back(expr());}while(eat(TK::Comma));}
                 need(TK::RParen,"expected ')' after function arguments");
                 return x;}
             if(eat(TK::LBracket)){E idx=expr();need(TK::RBracket,"expected ']' after array index");E x(new Expr(Expr::Index));x->name=tok.s;x->line=tok.line;x->col=tok.col;x->a=std::move(idx);return x;}
@@ -726,7 +885,7 @@ class Parser {
         // by sema, which refuses an untyped result with the old wording.
         while(cur().k==TK::Dot||cur().k==TK::LBracket||(cur().k==TK::LParen&&(x->k==Expr::Field||x->k==Expr::Call||x->k==Expr::Index||x->k==Expr::Deref||x->k==Expr::FieldCall))){
             if(cur().k==TK::Dot){
-                ++p;auto f=need(TK::Ident,"expected field name after '.'");
+                ++p;const Token& f=need(TK::Ident,"expected field name after '.'");
                 E z(new Expr(Expr::Field));z->a=std::move(x);z->name=f.s;z->line=f.line;z->col=f.col;x=std::move(z);
             } else if(cur().k==TK::LParen){
                 // `h.onClick(x)`: the call through a fn-pointer field. `a` is
@@ -739,10 +898,10 @@ class Parser {
                 // expression and `name` empty. Only a field takes the
                 // FieldCall kind; the rest are calls through a value, and
                 // sema decides whether that value carries a signature.
-                const Token lp=cur();++p;
+                const Token& lp=cur();++p;
                 E z(new Expr(x->k==Expr::Field?Expr::FieldCall:Expr::Call));
                 z->a=std::move(x);z->name="";z->line=lp.line;z->col=lp.col;
-                if(cur().k!=TK::RParen){do{z->args.push_back(expr());}while(eat(TK::Comma));}
+                if(cur().k!=TK::RParen){z->args.reserve(4);do{z->args.push_back(expr());}while(eat(TK::Comma));}
                 need(TK::RParen,"expected ')' after function arguments");
                 x=std::move(z);
             } else {
@@ -893,7 +1052,7 @@ class Parser {
         DepthGuard depthGuard(exprDepth,g_maxParseDepth,"expression");
         E x=logical();
         if(cur().k==TK::Question){
-            auto q=t[p++];
+            const Token& q=t[p++];
             E a=expr();need(TK::Colon,"expected ':' in conditional expression");E b=expr();
             E z(new Expr(Expr::Cond));z->a=std::move(x);z->b=std::move(a);
             z->args.push_back(std::move(b));
@@ -1008,14 +1167,14 @@ class Parser {
     }
     // prefix: ++name ; --name
     Stmt incDecForm(){
-        auto tok=t[p++];
+        const Token& tok=t[p++];
         if(cur().k!=TK::Ident)throw Error(loc(tok.line,tok.col,"'++' and '--' apply to a variable, and only as a statement"));
-        auto id=t[p++];
+        const Token& id=t[p++];
         return incDecStore(tok,id);
     }
     // postfix: name++ ; name--  — same store as the prefix spelling.
     Stmt postIncDecForm(){
-        auto id=t[p++];auto tok=t[p++];
+        const Token& id=t[p++];const Token& tok=t[p++];
         return incDecStore(tok,id);
     }
     Stmt incDecStatement(){Stmt s=incDecForm();need(TK::Semi,"expected ';' after increment");return s;}
@@ -1054,7 +1213,7 @@ class Parser {
         std::vector<uint32_t> dims;
         while(cur().k==TK::LBracket){
             ++p;                                                    // the '['
-            auto n=need(TK::Number,("expected "+what).c_str());
+            const Token& n=need(TK::Number,("expected "+what).c_str());
             unsigned long long cnt=unsignedLiteral(n,what.c_str());
             if(cnt==0||cnt>limit)
                 throw Error(loc(n.line,n.col,what+" must be between 1 and "+std::to_string(limit)+": "+subject));
@@ -1117,7 +1276,7 @@ class Parser {
     // back off the statement. A const is required to have an initializer,
     // which is the only branch below it closes.
     Stmt letStatement(bool isConst=false){
-        auto id=need(TK::Ident,"expected variable name");need(TK::Colon,"expected ':'");
+        const Token& id=need(TK::Ident,"expected variable name");need(TK::Colon,"expected ':'");
         const Ty ty=needType(kTypeExpected);
         Stmt s(Stmt::Let);s.name=id.s;s.line=id.line;s.col=id.col;s.ty=ty;s.isPtr=(ty==Ty::Ptr);s.isBool=(ty==Ty::Bool);s.isConst=isConst;
         // v0.23.37-dev: a fn-pointer let keeps its signature beside the ptr
@@ -1160,7 +1319,7 @@ class Parser {
         need(TK::Eq,"expected '='");s.expr=expr();need(TK::Semi,"expected ';'");return s;
     }
     Stmt indexAssignStatement(){
-        auto id=t[p++];
+        const Token& id=t[p++];
         Stmt s(Stmt::IndexAssign);s.name=id.s;s.line=id.line;s.col=id.col;
         E idx=indexSubscripts(id.s,id.line,id.col,s.subs);
         Expr::Kind op;
@@ -1180,7 +1339,7 @@ class Parser {
         }
         s.idx=std::move(idx);need(TK::Semi,"expected ';'");return s;}
     Stmt assignStatement(){
-        auto id=t[p++];
+        const Token& id=t[p++];
         Stmt s(Stmt::Assign);s.name=id.s;s.line=id.line;s.col=id.col;
         Expr::Kind op;
         if(assignOp(op,"expected '=' after variable name",id.line,id.col))s.expr=expr();
@@ -1221,7 +1380,7 @@ class Parser {
             if(assignOp(op,"expected '=' after dereference target",ptr->line,ptr->col))s.expr=expr();
             else s.expr=compoundValue(op,*ptr,ptr->line,ptr->col);
             s.idx=std::move(ptr);}
-        else if(s.k==Stmt::IndexAssign){auto id=t[p++];E idx=indexSubscripts(id.s,id.line,id.col,s.subs);
+        else if(s.k==Stmt::IndexAssign){const Token& id=t[p++];E idx=indexSubscripts(id.s,id.line,id.col,s.subs);
             Expr::Kind op;
             if(assignOp(op,"expected '=' in array element assignment",id.line,id.col))s.expr=expr();
             else{
@@ -1234,7 +1393,7 @@ class Parser {
                 s.expr=std::move(z);
             }
             s.name=id.s;s.idx=std::move(idx);}
-        else if(cur().k==TK::Ident&&(after()==TK::Eq||isCompoundAssign(after()))){auto id=t[p++];
+        else if(cur().k==TK::Ident&&(after()==TK::Eq||isCompoundAssign(after()))){const Token& id=t[p++];
             Expr::Kind op;
             if(assignOp(op,"expected '=' after variable name",id.line,id.col))s.expr=expr();
             else{
@@ -1368,7 +1527,7 @@ class Parser {
         // symbol first, so every check a global gets — duplicate name,
         // initializer fitting, array length, the f64 and struct rules — runs
         // against the symbol that will really hold the bytes.
-        if(cur().k==TK::Ident&&cur().s=="static"&&p+1<t.size()&&t[p+1].k==TK::Let){
+        if(cur().k==TK::Ident&&identIs(cur().s,"static")&&p+1<t.size()&&t[p+1].k==TK::Let){
             ++p;                                   // the context keyword
             need(TK::Let,"expected let after static");
             // `need` consumed `let`, so the name is the current token.
@@ -1438,7 +1597,7 @@ class Parser {
         // `h.field = v` (a field store) without consuming tokens, so it runs
         // before the field-assign dispatch catches the `h.` spelling.
         if(isCallStatement()){
-            const Token lead=cur();
+            const Token& lead=cur();
             E e=expr();
             need(TK::Semi,"expected ';' after call statement");
             Stmt s(Stmt::Expr);s.expr=std::move(e);s.line=lead.line;s.col=lead.col;
@@ -1722,6 +1881,10 @@ class Parser {
     // messages are preserved so the existing guards keep pinning the same
     // refusals.
     void rejectTagConflict(const std::string& name,int line,int col,const std::string& kind){
+        // No tag declared yet (the whole bootstrap TU): the
+        // three tree walks below cannot find anything.
+        if(g_structIndex.empty()&&g_enumIndex.empty()&&
+           g_typeAlias.empty())return;
         const bool isAlias=(kind=="type alias");
         if(g_structIndex.count(name)){
             if(isAlias)throw Error(loc(line,col,"type alias conflicts with a struct: "+name));
@@ -1746,7 +1909,7 @@ class Parser {
     // at offset 0. The bool overload is the shared parser; the no-argument
     // overload keeps the struct entry point (and its source guards) unchanged.
     void structDeclaration(bool isUnion){
-        auto id=need(TK::Ident,"expected struct name");
+        const Token& id=need(TK::Ident,"expected struct name");
         const std::string kind=isUnion?"union":"struct";
         rejectTagConflict(id,kind);
         for(const auto& g:globals)if(g.name==id.s)throw Error(loc(id.line,id.col,kind+" name conflicts with a global variable: "+id.s));
@@ -1758,7 +1921,7 @@ class Parser {
         need(TK::LBrace,"expected '{' after struct name");
         if(cur().k!=TK::RBrace){
             do{
-                auto fn=need(TK::Ident,"expected field name");
+                const Token& fn=need(TK::Ident,"expected field name");
                 need(TK::Colon,"expected ':' after field name");
                 const Ty fty=needType(kTypeExpected);
                 // v0.23.38-dev: a struct field may be a fn-pointer, and then
@@ -1832,7 +1995,7 @@ class Parser {
     // from 0 unless an explicit `= constant` is given — a negative literal is
     // allowed, an out-of-i32-range literal is not.
     void enumDeclaration(){
-        auto id=need(TK::Ident,"expected enum name");
+        const Token& id=need(TK::Ident,"expected enum name");
         rejectTagConflict(id,"enum");
         for(const auto& g:globals)if(g.name==id.s)throw Error(loc(id.line,id.col,"enum name conflicts with a global variable: "+id.s));
         for(const auto& f:functions)if(f.name==id.s)throw Error(loc(id.line,id.col,"enum name conflicts with a function: "+id.s));
@@ -1844,7 +2007,7 @@ class Parser {
         int64_t next=0;
         if(cur().k!=TK::RBrace){
             do{
-                auto cn=need(TK::Ident,"expected enumerator name");
+                const Token& cn=need(TK::Ident,"expected enumerator name");
                 // An enumerator lives in the global constant namespace: it must
                 // not shadow or duplicate a global, a function, or another
                 // enumerator (including one from a previously declared enum).
@@ -1885,7 +2048,7 @@ class Parser {
     // a declaration form (`let a : i32 [ 4 ]`), so `type Row = i32 [ 4 ];`
     // stops at the `[` with "expected ';'" rather than pretending.
     void typeAliasDeclaration(){
-        auto id=need(TK::Ident,"expected type alias name");
+        const Token& id=need(TK::Ident,"expected type alias name");
         rejectTagConflict(id,"type alias");
         for(const auto& g:globals)if(g.name==id.s)throw Error(loc(id.line,id.col,"type alias conflicts with a global variable: "+id.s));
         for(const auto& f:functions)if(f.name==id.s)throw Error(loc(id.line,id.col,"type alias conflicts with a function: "+id.s));
@@ -1914,7 +2077,7 @@ class Parser {
     // T is the element type for an array and the value type otherwise; the
     // wider integer types (v0.23.2-dev) carry their own storage width.
     void globalDeclaration(bool external,bool tls=false,bool isConst=false){
-        auto id=need(TK::Ident,"expected global variable name");
+        const Token& id=need(TK::Ident,"expected global variable name");
         // v0.23.80-dev (P1-5): the tag check used to live only on the
         // struct/enum/alias side, so a global declared *after* a struct of
         // the same name was accepted while the reverse order was refused —
@@ -1926,7 +2089,7 @@ class Parser {
         // v0.23.77-dev: an f32 global — the same float folder, four bytes.
         if(ty==Ty::F32){
             Global g;g.name=id.s;g.external=external;g.ty=Ty::F32;g.align=4;g.tls=tls;g.isConst=isConst;
-            syncGlIndex();if(glNameIndex.count(g.name))throw Error(loc(id.line,id.col,"duplicate global variable: "+g.name));
+            syncGlIndex();if(glNameIndex.countOf(g.name))throw Error(loc(id.line,id.col,"duplicate global variable: "+g.name));
             if(cur().k==TK::LBracket){
                 g.dims=arrayDimList("array length",kMaxNonFrameArrayElements,g.name);
                 if(!g.dims.empty()){g.isArray=true;g.count=dimsTotal(g.dims,kMaxNonFrameArrayElements,"array length",g.name,id.line,id.col);}
@@ -1951,7 +2114,7 @@ class Parser {
         // the pattern is all zero); an array repeats them once per element.
         if(ty==Ty::F64){
             Global g;g.name=id.s;g.external=external;g.ty=Ty::F64;g.align=8;g.tls=tls;g.isConst=isConst;
-            syncGlIndex();if(glNameIndex.count(g.name))throw Error(loc(id.line,id.col,"duplicate global variable: "+g.name));
+            syncGlIndex();if(glNameIndex.countOf(g.name))throw Error(loc(id.line,id.col,"duplicate global variable: "+g.name));
             if(cur().k==TK::LBracket){
                 g.dims=arrayDimList("array length",kMaxNonFrameArrayElements,g.name);
                 if(!g.dims.empty()){g.isArray=true;g.count=dimsTotal(g.dims,kMaxNonFrameArrayElements,"array length",g.name,id.line,id.col);}
@@ -1989,7 +2152,7 @@ class Parser {
             // with. The length used to be unreachable here: the Bool branch
             // never looked for a `[`, so a bool array was a syntax error.
             Global g;g.name=id.s;g.external=external;g.isBool=true;g.ty=Ty::Bool;g.tls=tls;g.isConst=isConst;
-            syncGlIndex();if(glNameIndex.count(g.name))throw Error(loc(id.line,id.col,"duplicate global variable: "+g.name));
+            syncGlIndex();if(glNameIndex.countOf(g.name))throw Error(loc(id.line,id.col,"duplicate global variable: "+g.name));
             if(cur().k==TK::LBracket){
                 // v0.23.31-dev: one `[N]` per dimension, outermost first; the
                 // total element count is what `.data`/`.bss` sizing uses.
@@ -2013,7 +2176,7 @@ class Parser {
         // composite, so its bytes are laid out here and copied to .data as is.
         if(tyIsStruct(ty)){
             Global g;g.name=id.s;g.external=external;g.ty=ty;g.align=tyAlign(ty);g.tls=tls;g.isConst=isConst;
-            syncGlIndex();if(glNameIndex.count(g.name))throw Error(loc(id.line,id.col,"duplicate global variable: "+g.name));
+            syncGlIndex();if(glNameIndex.countOf(g.name))throw Error(loc(id.line,id.col,"duplicate global variable: "+g.name));
             // v0.23.28-dev: `let pts : Point [ 4 ] = Point { 0, 0 };` — N
             // elements laid out end to end, each a copy of the constant
             // aggregate. An array of composites used to be unreachable from
@@ -2068,10 +2231,10 @@ class Parser {
             if(!g.dims.empty()){g.isArray=true;g.count=dimsTotal(g.dims,kMaxNonFrameArrayElements,"array length",g.name,id.line,id.col);}
         }
         if(eat(TK::At)){
-            auto a=need(TK::Ident,"expected 'align' after '@'");
+            const Token& a=need(TK::Ident,"expected 'align' after '@'");
             if(a.s!="align")throw Error("expected 'align' after '@' at "+std::to_string(a.line)+":"+std::to_string(a.col));
             need(TK::LParen,"expected '(' after align");
-            auto v=need(TK::Number,"expected alignment value");
+            const Token& v=need(TK::Number,"expected alignment value");
             unsigned long long al=unsignedLiteral(v,"alignment value");
             need(TK::RParen,"expected ')' after alignment");
             if(al==0||(al&(al-1))!=0)throw Error("alignment must be a power of two: "+g.name);
@@ -2079,8 +2242,8 @@ class Parser {
             g.align=al;
         }
         syncGlIndex();
-        if(auto dup=glNameIndex.find(g.name);dup!=glNameIndex.end()){
-            if(!globals[dup->second].fromInclude)throw Error("duplicate global variable: "+g.name);
+        if(const size_t* dup=glNameIndex.find(g.name)){
+            if(!globals[*dup].fromInclude)throw Error("duplicate global variable: "+g.name);
             dropIncluded(g.name);   // this file's own definition wins
         }
         if(external){need(TK::Semi,"expected ';' after extern global declaration");}
@@ -2206,8 +2369,8 @@ public:
     // that itself only holds `extern` declarations works exactly as you'd
     // expect — those come across unchanged.)
     void includeDirective(){
-        const Token at=cur();
-        const Token pathTok=need(TK::String,"expected a file path in quotes after include");
+        const Token& at=cur();
+        const Token& pathTok=need(TK::String,"expected a file path in quotes after include");
         need(TK::Semi,"expected ';' after include");
         const std::string requested=resolveIncludePath(pathTok.s);
         // Canonicalize before the stack/done tests: "a/../x.ast" and "x.ast"
@@ -2322,13 +2485,13 @@ public:
     }
     const Function* findFunction(const std::string& n){
         syncFnIndex();
-        auto it=fnNameIndex.find(n);
-        return it==fnNameIndex.end()?nullptr:&functions[it->second];
+        const size_t* it=fnNameIndex.find(n);
+        return it?&functions[*it]:nullptr;
     }
     const Global* findGlobal(const std::string& n){
         syncGlIndex();
-        auto it=glNameIndex.find(n);
-        return it==glNameIndex.end()?nullptr:&globals[it->second];
+        const size_t* it=glNameIndex.find(n);
+        return it?&globals[*it]:nullptr;
     }
     // A definition in this file supersedes a declaration that arrived through
     // `include` — which is what makes "include the header, then define the
@@ -2366,7 +2529,7 @@ public:
             // defined elsewhere. `tls` is a context keyword (only special at the
             // start of a top-level declaration) so it stays a usable identifier
             // everywhere else and the reserved-word count does not move.
-            if(cur().k==TK::Ident&&cur().s=="tls"){
+            if(cur().k==TK::Ident&&identIs(cur().s,"tls")){
                 ++p;bool external=false;
                 if(cur().k==TK::Extern){external=true;++p;}
                 need(TK::Let,"expected 'let' after 'tls'");
@@ -2381,8 +2544,18 @@ public:
             // name as a struct literal first.
             rejectTagConflict(f.name,f.line,f.col,"function");
             need(TK::LParen,"expected '(' after function name");
-            if(cur().k!=TK::RParen){do{
-                auto id=need(TK::Ident,"expected parameter name");need(TK::Colon,"expected ':' after parameter name");
+            if(cur().k!=TK::RParen){
+                // Ten parallel param vectors grow in lockstep;
+                // reserving once avoids 1->2->4 reallocations
+                // of each for the common few-parameter shape.
+                f.params.reserve(4);f.paramTypes.reserve(4);
+                f.paramPtr.reserve(4);f.paramBool.reserve(4);
+                f.paramDims.reserve(4);f.paramFuncSig.reserve(4);
+                f.paramIsFunc.reserve(4);
+                f.paramReturnFuncSig.reserve(4);
+                f.paramReturnIsFunc.reserve(4);
+                do{
+                const Token& id=need(TK::Ident,"expected parameter name");need(TK::Colon,"expected ':' after parameter name");
                 std::vector<uint32_t> pd;
                 const Ty pty=arrayParamType(&pd);
                 f.paramTypes.push_back(pty);
@@ -2426,8 +2599,8 @@ public:
             if(f.external)need(TK::Semi,"expected ';' after extern function declaration");
             else {pendingStatics.clear();f.body=block();f.statics=pendingStatics;if(f.body.empty())throw Error("function body cannot be empty: "+f.name);}
         syncFnIndex();
-        if(auto dup=fnNameIndex.find(f.name);dup!=fnNameIndex.end()){
-            if(!functions[dup->second].fromInclude)throw Error("duplicate function declaration: "+f.name);
+        if(const size_t* dup=fnNameIndex.find(f.name)){
+            if(!functions[*dup].fromInclude)throw Error("duplicate function declaration: "+f.name);
             dropIncluded(f.name);   // this file's own definition wins
         }
         functions.push_back(std::move(f));
@@ -2444,7 +2617,7 @@ public:
             if(!ok)throw Error("main must take no parameters, or (argc: i32, argv: ptr[, envp: ptr])");
         }
         syncFnIndex();
-        for(const auto& g:globals)if(fnNameIndex.count(g.name))throw Error("global variable conflicts with function: "+g.name);
+        for(const auto& g:globals)if(fnNameIndex.countOf(g.name))throw Error("global variable conflicts with function: "+g.name);
     }
 };
 
