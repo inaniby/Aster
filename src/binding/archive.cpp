@@ -33,9 +33,25 @@ void addServiceProviders(const std::vector<uint8_t>& bytes,
     }
 }
 
-void addJarClasses(const std::vector<uint8_t>& jarBytes,
-                   const std::string& originPrefix, Archive& archive) {
-    for (const auto& entry : detail::readZip(jarBytes, originPrefix)) {
+// Fan out internally only for a large jar: dependency archives
+// already load in parallel across driver slots, but android.jar
+// (~10 MB, ~6k classes) is a single slot on the cold critical
+// path, so its entry inflate + class parse use every worker.
+int jobsForJar(size_t jarBytes) {
+    return jarBytes >= (2u << 20) ? detail::archiveJobs() : 1;
+}
+
+void addJarClasses(const std::vector<detail::ZipEntry>& entries,
+                   const std::string& originPrefix, Archive& archive,
+                   int jobs) {
+    // Classify serially (service-provider and class order are
+    // the entry order), then parse classes in parallel into
+    // index slots; the merge appends in entry order, so the
+    // archive is identical for any job count.
+    std::vector<size_t> classEntries;
+    classEntries.reserve(entries.size());
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const auto& entry = entries[i];
         if (entry.name.rfind("META-INF/services/", 0) == 0 &&
             entry.name.size() > 18 &&
             entry.name.find('/', 18) == std::string::npos) {
@@ -45,12 +61,27 @@ void addJarClasses(const std::vector<uint8_t>& jarBytes,
         if (!detail::endsWith(entry.name, ".class")) continue;
         if (entry.name.rfind("META-INF/versions/", 0) == 0)
             continue;  // multi-release variant; base class already read
-        std::string origin = originPrefix + "!" + entry.name;
-        ClassFile cls = parseClassFile(entry.bytes, origin);
+        classEntries.push_back(i);
+    }
+    std::vector<ClassFile> parsed(classEntries.size());
+    detail::parallelForItems(classEntries.size(), jobs, [&](size_t at) {
+        const auto& entry = entries[classEntries[at]];
+        ClassFile cls = parseClassFile(
+            entry.bytes, originPrefix + "!" + entry.name);
         cls.packaged = archive.packaged;
         cls.archivePath = archive.path;
+        parsed[at] = std::move(cls);
+    });
+    archive.classes.reserve(archive.classes.size() + parsed.size());
+    for (auto& cls : parsed)
         archive.classes.push_back(std::move(cls));
-    }
+}
+
+void addJarClasses(const std::vector<uint8_t>& jarBytes,
+                   const std::string& originPrefix, Archive& archive) {
+    int jobs = jobsForJar(jarBytes.size());
+    addJarClasses(detail::readZip(jarBytes, originPrefix, jobs),
+                  originPrefix, archive, jobs);
 }
 
 }  // namespace
@@ -61,9 +92,16 @@ Archive readArchive(const std::string& path, bool packaged) {
     archive.packaged = packaged;
     std::vector<uint8_t> bytes = detail::readFileBytes(path);
     if (detail::endsWithNoCase(path, ".jar")) {
-        for (const auto& entry : detail::readZip(bytes, path))
+        // One readZip: the entry-name list and the classes come
+        // from the same decompression. This used to inflate the
+        // whole jar twice (once for names, once for classes) --
+        // ~30 MB of android.jar entries on every cold build.
+        int jobs = jobsForJar(bytes.size());
+        auto entries = detail::readZip(bytes, path, jobs);
+        archive.entryNames.reserve(entries.size());
+        for (const auto& entry : entries)
             archive.entryNames.push_back(entry.name);
-        addJarClasses(bytes, path, archive);
+        addJarClasses(entries, path, archive, jobs);
         return archive;
     }
     if (!detail::endsWithNoCase(path, ".aar"))

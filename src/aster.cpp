@@ -14600,42 +14600,44 @@ struct ArchiveBodyEntry {
 };
 static std::string cacheSerArchiveBodies(
         const aster::binding::Archive& a) {
-    CacheWriter writer;
-    writer.enableIntern();
-    writer.u32(static_cast<uint32_t>(a.classes.size()));
-    for (const auto& cls : a.classes) {
-        writer.str(cls.binaryName);
-        writer.str(cls.sha256);
-        cacheSer(writer, cls.constants);
-        writer.u32(static_cast<uint32_t>(cls.methods.size()));
-        for (const auto& method : cls.methods)
-            cacheSer(writer, method.code);
-    }
-    return writer.buf;
+    // Chunked like the shell (2026-12-16 cold-archive-d8): the
+    // body payload is the larger half for android.jar (~6.4 MB)
+    // and its serial interned serialisation sat on the cold
+    // archive-load critical path after the parallel shell.
+    // Payload bytes are cache-internal and the entry key carries
+    // the compiler hash, so the format change is a plain miss
+    // for older entries.
+    return cacheSerChunkedItems(
+        a.classes.data(), a.classes.size(), true,
+        [](CacheWriter& writer, const aster::binding::ClassFile& cls) {
+            writer.str(cls.binaryName);
+            writer.str(cls.sha256);
+            cacheSer(writer, cls.constants);
+            writer.u32(static_cast<uint32_t>(cls.methods.size()));
+            for (const auto& method : cls.methods)
+                cacheSer(writer, method.code);
+        });
 }
 static bool cacheDeserArchiveBodies(
         const std::string& payload,
         std::vector<ArchiveBodyEntry>& bodies) {
-    CacheReader reader(payload);
-    reader.enableIntern();
-    uint32_t count = reader.count();
-    bodies.clear();
-    if (reader.ok) bodies.reserve(count);
-    for (uint32_t i = 0; i < count && reader.ok; i++) {
-        ArchiveBodyEntry body;
-        body.name = reader.str();
-        body.sha256 = reader.str();
-        cacheDeser(reader, body.constants);
-        uint32_t methods = reader.count();
-        if (reader.ok) body.codes.reserve(methods);
-        for (uint32_t j = 0; j < methods && reader.ok; j++) {
-            std::optional<aster::binding::MethodCode> code;
-            cacheDeser(reader, code);
-            body.codes.push_back(std::move(code));
-        }
-        bodies.push_back(std::move(body));
-    }
-    return reader.done();
+    size_t at = 0;
+    if (!cacheDeserChunkedItems(
+            payload, at, true, bodies,
+            [](CacheReader& reader, ArchiveBodyEntry& body) {
+                body.name = reader.str();
+                body.sha256 = reader.str();
+                cacheDeser(reader, body.constants);
+                uint32_t methods = reader.count();
+                if (reader.ok) body.codes.reserve(methods);
+                for (uint32_t j = 0; j < methods && reader.ok; j++) {
+                    std::optional<aster::binding::MethodCode> code;
+                    cacheDeser(reader, code);
+                    body.codes.push_back(std::move(code));
+                }
+            }))
+        return false;
+    return at == payload.size();
 }
 // Binding consumption result (2026-12-16 archive/binding
 // line): the "binding-consume" cache unit / resident object.
@@ -25000,6 +25002,7 @@ static int runBuildTApk(int argc,char**argv){
         try {
             platformPrefetch.worker = std::thread([&] {
                 tapkJobsCap = 2;
+                aster::binding::detail::setArchiveJobsCap(2);
                 auto start = std::chrono::steady_clock::now();
                 try {
                     platformJarPath =
@@ -26465,6 +26468,7 @@ static int runBuildTApk(int argc,char**argv){
         // exclusion logged by name below; the 8 invokedynamic
         // classes are excluded by name inside the converter.
         aster::binding::D8Options d8Options;
+        d8Options.jobs=tapkJobsCapped();
         d8Options.excludedClasses=extraJava.definedBinaries;
         for(const auto& cls:dexClasses)
             d8Options.excludedClasses.push_back(cls.binaryName);

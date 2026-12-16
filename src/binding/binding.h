@@ -98,6 +98,14 @@ struct Archive {
     std::vector<std::string> serviceProviders;
 };
 
+namespace detail {
+// Per-thread cap on the large-archive internal fan-out, for
+// background prefetch threads (the driver's platform-shell
+// prefetch overlaps the serial lower-t; an uncapped fan-out
+// stretched lower-t by ~200 ms in the cold timing). 0 = no cap.
+void setArchiveJobsCap(int cap);
+}  // namespace detail
+
 // Read one .jar/.aar (ZIP stored/deflate; AAR classes.jar + libs/*.jar,
 // R.txt, AndroidManifest.xml). Throws on malformed input.
 Archive readArchive(const std::string& path, bool packaged = true);

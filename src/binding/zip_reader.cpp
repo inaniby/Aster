@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 
@@ -26,38 +27,63 @@ uint64_t u64(const uint8_t* p) {
 }
 
 uint32_t crc32(const uint8_t* data, size_t size) {
-    static const std::array<uint32_t, 256> table = [] {
-        std::array<uint32_t, 256> t{};
+    // Slicing-by-8: eight tables, one 8-byte step per iteration.
+    // The byte-at-a-time loop over ~30 MB of android.jar entries
+    // (twice, before the single-readZip fix) was a visible slice
+    // of the cold archive-load stage.
+    static const std::array<std::array<uint32_t, 256>, 8> tables = [] {
+        std::array<std::array<uint32_t, 256>, 8> t{};
         for (uint32_t i = 0; i < 256; ++i) {
             uint32_t c = i;
             for (int k = 0; k < 8; ++k)
                 c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-            t[i] = c;
+            t[0][i] = c;
         }
+        for (int k = 1; k < 8; ++k)
+            for (uint32_t i = 0; i < 256; ++i)
+                t[size_t(k)][i] =
+                    (t[size_t(k - 1)][i] >> 8) ^
+                    t[0][t[size_t(k - 1)][i] & 0xFF];
         return t;
     }();
     uint32_t crc = 0xFFFFFFFFu;
-    for (size_t i = 0; i < size; ++i)
-        crc = table[(crc ^ data[i]) & 0xFF] ^ (crc >> 8);
+    size_t i = 0;
+    for (; i + 8 <= size; i += 8) {
+        uint32_t lo = crc ^ u32(data + i);
+        uint32_t hi = u32(data + i + 4);
+        crc = tables[7][lo & 0xFF] ^ tables[6][(lo >> 8) & 0xFF] ^
+              tables[5][(lo >> 16) & 0xFF] ^ tables[4][lo >> 24] ^
+              tables[3][hi & 0xFF] ^ tables[2][(hi >> 8) & 0xFF] ^
+              tables[1][(hi >> 16) & 0xFF] ^ tables[0][hi >> 24];
+    }
+    for (; i < size; ++i)
+        crc = tables[0][(crc ^ data[i]) & 0xFF] ^ (crc >> 8);
     return crc ^ 0xFFFFFFFFu;
 }
 
 // --- inflate ---------------------------------------------------------------
 
+// 64-bit LSB-first bit reader. fill() loads every available
+// byte; peeked bits past the end of the stream read as zero,
+// and consuming more bits than the stream holds is the
+// truncation error (a valid stream's last code is whole).
 struct BitReader {
     const uint8_t* data;
     size_t size;
     size_t pos = 0;    // byte position
-    uint32_t bitbuf = 0;
+    uint64_t bitbuf = 0;
     int bitcnt = 0;
     const std::string& origin;
 
-    int bits(int need) {
-        while (bitcnt < need) {
-            if (pos >= size) fail(origin, "deflate stream ends early");
-            bitbuf |= uint32_t(data[pos++]) << bitcnt;
+    void fill() {
+        while (bitcnt <= 56 && pos < size) {
+            bitbuf |= uint64_t(data[pos++]) << bitcnt;
             bitcnt += 8;
         }
+    }
+    int bits(int need) {
+        if (bitcnt < need) fill();
+        if (bitcnt < need) fail(origin, "deflate stream ends early");
         int v = int(bitbuf & ((1u << need) - 1u));
         bitbuf >>= need;
         bitcnt -= need;
@@ -71,19 +97,37 @@ struct BitReader {
 };
 
 struct Huffman {
-    // Canonical Huffman decoding via per-length counts + sorted symbols.
+    // Canonical Huffman decoding. The cold path inflated
+    // ~30 MB of android.jar entries bit by bit (one bits(1)
+    // call per code bit); a 9-bit primary table now resolves
+    // the common codes in one lookup, indexed by the next 9
+    // stream bits (codes are stored bit-reversed, matching
+    // the LSB-first stream). Codes longer than 9 bits and
+    // undefined paths (incomplete codes) fall back to the
+    // per-length counts + sorted symbols walk, which reports
+    // the same errors as before.
+    static constexpr int kTableBits = 9;
+    struct Entry {
+        int16_t symbol = -1;
+        uint8_t length = 0;  // 0 = slow path
+    };
     std::array<int, 16> counts{};
     std::vector<int> symbols;
+    std::array<Entry, 1 << kTableBits> table{};
     bool empty = true;
 
-    void build(const std::vector<int>& lengths, const std::string& origin) {
+    void build(const int* lengths, size_t count,
+               const std::string& origin) {
         counts.fill(0);
-        for (int len : lengths) {
+        for (size_t i = 0; i < count; ++i) {
+            int len = lengths[i];
             if (len < 0 || len > 15) fail(origin, "bad deflate code length");
             counts[size_t(len)]++;
         }
-        if (counts[0] == int(lengths.size())) {
+        table.fill(Entry{});
+        if (counts[0] == int(count)) {
             empty = true;
+            symbols.clear();
             return;
         }
         empty = false;
@@ -100,14 +144,44 @@ struct Huffman {
         offs[1] = 0;
         for (int len = 1; len < 15; ++len)
             offs[size_t(len + 1)] = offs[size_t(len)] + counts[size_t(len)];
-        symbols.assign(lengths.size() - size_t(counts[0]), 0);
-        for (size_t i = 0; i < lengths.size(); ++i)
+        symbols.assign(count - size_t(counts[0]), 0);
+        for (size_t i = 0; i < count; ++i)
             if (lengths[i] != 0)
                 symbols[size_t(offs[size_t(lengths[i])]++)] = int(i);
+        // Canonical codes, then the primary table.
+        std::array<int, 16> nextCode{};
+        int code = 0;
+        for (int len = 1; len <= 15; ++len) {
+            code = (code + (len == 1 ? 0 : counts[size_t(len - 1)])) << 1;
+            nextCode[size_t(len)] = code;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            int len = lengths[i];
+            if (len == 0) continue;
+            int c = nextCode[size_t(len)]++;
+            if (len > kTableBits) continue;
+            int reversed = 0;
+            for (int b = 0; b < len; ++b)
+                reversed = (reversed << 1) | ((c >> b) & 1);
+            Entry entry{int16_t(i), uint8_t(len)};
+            for (int at = reversed; at < (1 << kTableBits);
+                 at += 1 << len)
+                table[size_t(at)] = entry;
+        }
     }
 
     int decode(BitReader& br) const {
         if (empty) fail(br.origin, "deflate code used but not defined");
+        br.fill();
+        Entry entry =
+            table[size_t(br.bitbuf & ((1u << kTableBits) - 1u))];
+        if (entry.length != 0) {
+            if (entry.length > br.bitcnt)
+                fail(br.origin, "deflate stream ends early");
+            br.bitbuf >>= entry.length;
+            br.bitcnt -= entry.length;
+            return entry.symbol;
+        }
         int code = 0, first = 0, index = 0;
         for (int len = 1; len <= 15; ++len) {
             code |= br.bits(1);
@@ -121,6 +195,33 @@ struct Huffman {
         fail(br.origin, "invalid deflate code");
     }
 };
+
+// Fixed Huffman tables (RFC 1951 3.2.6), built once: rebuilding
+// them (plus two length vectors) per fixed block was pure waste
+// on archives with thousands of small entries.
+const Huffman& fixedLit() {
+    static const Huffman h = [] {
+        std::array<int, 288> len{};
+        for (int i = 0; i < 144; ++i) len[size_t(i)] = 8;
+        for (int i = 144; i < 256; ++i) len[size_t(i)] = 9;
+        for (int i = 256; i < 280; ++i) len[size_t(i)] = 7;
+        for (int i = 280; i < 288; ++i) len[size_t(i)] = 8;
+        Huffman out;
+        out.build(len.data(), len.size(), "fixed deflate table");
+        return out;
+    }();
+    return h;
+}
+const Huffman& fixedDist() {
+    static const Huffman h = [] {
+        std::array<int, 32> len{};
+        len.fill(5);
+        Huffman out;
+        out.build(len.data(), len.size(), "fixed deflate table");
+        return out;
+    }();
+    return h;
+}
 
 const int kLengthBase[] = {3,  4,  5,  6,  7,  8,  9,  10, 11, 13, 15,
                            17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83,
@@ -137,8 +238,11 @@ const int kDistExtra[] = {0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6,
 std::vector<uint8_t> inflate(const uint8_t* data, size_t size,
                              size_t expectedSize, const std::string& origin) {
     BitReader br{data, size, 0, 0, 0, origin};
-    std::vector<uint8_t> out;
-    out.reserve(expectedSize);
+    // Pre-sized output with an index cursor: push_back bounds
+    // checks per byte and byte-at-a-time match copies were the
+    // other half of the bit-by-bit decode cost.
+    std::vector<uint8_t> out(expectedSize);
+    size_t outPos = 0;
     for (;;) {
         int finalBlock = br.bits(1);
         int type = br.bits(2);
@@ -161,17 +265,28 @@ std::vector<uint8_t> inflate(const uint8_t* data, size_t size,
             int nlen = nextByte() | (nextByte() << 8);
             if (len != (~nlen & 0xFFFF))
                 fail(origin, "stored deflate block length check failed");
-            for (int i = 0; i < len; ++i) out.push_back(uint8_t(nextByte()));
+            if (size_t(len) > expectedSize - outPos)
+                fail(origin, "inflated entry larger than declared size");
+            int remaining = len;
+            while (remaining > 0 && br.bitcnt >= 8) {
+                out[outPos++] = uint8_t(nextByte());
+                --remaining;
+            }
+            if (remaining > 0) {
+                if (size_t(remaining) > br.size - br.pos)
+                    fail(origin, "stored deflate block ends early");
+                std::memcpy(&out[outPos], &br.data[br.pos],
+                            size_t(remaining));
+                br.pos += size_t(remaining);
+                outPos += size_t(remaining);
+            }
         } else {
-            Huffman lit, dist;
+            Huffman dynamicLit, dynamicDist;
+            const Huffman* lit = nullptr;
+            const Huffman* dist = nullptr;
             if (type == 1) {
-                std::vector<int> litLen(288), distLen(32, 5);
-                for (int i = 0; i < 144; ++i) litLen[size_t(i)] = 8;
-                for (int i = 144; i < 256; ++i) litLen[size_t(i)] = 9;
-                for (int i = 256; i < 280; ++i) litLen[size_t(i)] = 7;
-                for (int i = 280; i < 288; ++i) litLen[size_t(i)] = 8;
-                lit.build(litLen, origin);
-                dist.build(distLen, origin);
+                lit = &fixedLit();
+                dist = &fixedDist();
             } else if (type == 2) {
                 int hlit = br.bits(5) + 257;
                 int hdist = br.bits(5) + 1;
@@ -179,11 +294,12 @@ std::vector<uint8_t> inflate(const uint8_t* data, size_t size,
                 static const int kOrder[] = {16, 17, 18, 0, 8,  7, 9,  6,
                                              10, 5,  11, 4, 12, 3, 13, 2,
                                              14, 1,  15};
-                std::vector<int> codeLen(19, 0);
+                std::array<int, 19> codeLen{};
+                codeLen.fill(0);
                 for (int i = 0; i < hclen; ++i)
                     codeLen[size_t(kOrder[i])] = br.bits(3);
                 Huffman codeHuff;
-                codeHuff.build(codeLen, origin);
+                codeHuff.build(codeLen.data(), codeLen.size(), origin);
                 std::vector<int> lengths(size_t(hlit + hdist), 0);
                 size_t i = 0;
                 while (i < lengths.size()) {
@@ -212,19 +328,21 @@ std::vector<uint8_t> inflate(const uint8_t* data, size_t size,
                 }
                 if (lengths[256] == 0)
                     fail(origin, "deflate block has no end-of-block code");
-                lit.build(std::vector<int>(lengths.begin(),
-                                           lengths.begin() + hlit),
-                          origin);
-                dist.build(std::vector<int>(lengths.begin() + hlit,
-                                            lengths.end()),
-                           origin);
+                dynamicLit.build(lengths.data(), size_t(hlit), origin);
+                dynamicDist.build(lengths.data() + hlit, size_t(hdist),
+                                  origin);
+                lit = &dynamicLit;
+                dist = &dynamicDist;
             } else {
                 fail(origin, "reserved deflate block type");
             }
             for (;;) {
-                int sym = lit.decode(br);
+                int sym = lit->decode(br);
                 if (sym < 256) {
-                    out.push_back(uint8_t(sym));
+                    if (outPos >= expectedSize)
+                        fail(origin,
+                             "inflated entry larger than declared size");
+                    out[outPos++] = uint8_t(sym);
                 } else if (sym == 256) {
                     break;
                 } else {
@@ -232,24 +350,43 @@ std::vector<uint8_t> inflate(const uint8_t* data, size_t size,
                     if (idx >= 29) fail(origin, "bad deflate length symbol");
                     int length = kLengthBase[idx] +
                                  (kLengthExtra[idx] ? br.bits(kLengthExtra[idx]) : 0);
-                    int dsym = dist.decode(br);
+                    int dsym = dist->decode(br);
                     if (dsym >= 30) fail(origin, "bad deflate distance symbol");
                     int distance = kDistBase[dsym] +
                                    (kDistExtra[dsym] ? br.bits(kDistExtra[dsym]) : 0);
-                    if (size_t(distance) > out.size())
+                    if (size_t(distance) > outPos)
                         fail(origin, "deflate distance reaches before output start");
-                    size_t from = out.size() - size_t(distance);
-                    for (int i = 0; i < length; ++i)
-                        out.push_back(out[from + size_t(i)]);
+                    if (size_t(length) > expectedSize - outPos)
+                        fail(origin,
+                             "inflated entry larger than declared size");
+                    // Match copy: memcpy when non-overlapping;
+                    // overlapping matches extend the last
+                    // `distance` bytes periodically, chunk by
+                    // chunk (each chunk is then in place for
+                    // the next).
+                    if (distance >= length) {
+                        std::memcpy(&out[outPos],
+                                    &out[outPos - size_t(distance)],
+                                    size_t(length));
+                        outPos += size_t(length);
+                    } else {
+                        int remaining = length;
+                        while (remaining > 0) {
+                            int chunk = std::min(remaining, distance);
+                            std::memmove(&out[outPos],
+                                         &out[outPos - size_t(distance)],
+                                         size_t(chunk));
+                            outPos += size_t(chunk);
+                            remaining -= chunk;
+                        }
+                    }
                 }
-                if (out.size() > expectedSize)
-                    fail(origin, "inflated entry larger than declared size");
             }
         }
         if (finalBlock) break;
     }
-    if (out.size() != expectedSize)
-        fail(origin, "inflated entry size " + std::to_string(out.size()) +
+    if (outPos != expectedSize)
+        fail(origin, "inflated entry size " + std::to_string(outPos) +
                          " != declared " + std::to_string(expectedSize));
     return out;
 }
@@ -269,8 +406,29 @@ std::vector<uint8_t> readFileBytes(const std::string& path) {
     return bytes;
 }
 
+namespace {
+thread_local int archiveJobsCap = 0;
+}  // namespace
+
+void setArchiveJobsCap(int cap) { archiveJobsCap = cap; }
+
+int archiveJobs() {
+    static int jobs = [] {
+        if (const char* e = std::getenv("ASTER_T_JOBS")) {
+            int v = std::atoi(e);
+            if (v >= 1) return v > 16 ? 16 : v;
+        }
+        unsigned hc = std::thread::hardware_concurrency();
+        if (hc == 0) return 1;
+        return hc > 8 ? 8 : static_cast<int>(hc);
+    }();
+    if (archiveJobsCap > 0 && jobs > archiveJobsCap)
+        return archiveJobsCap;
+    return jobs;
+}
+
 std::vector<ZipEntry> readZip(const std::vector<uint8_t>& bytes,
-                              const std::string& origin) {
+                              const std::string& origin, int jobs) {
     if (bytes.size() < 22) fail(origin, "not a ZIP archive (too small)");
     // Locate the End Of Central Directory record.
     size_t eocd = SIZE_MAX;
@@ -304,79 +462,115 @@ std::vector<ZipEntry> readZip(const std::vector<uint8_t>& bytes,
     if (cdOffset + cdSize > bytes.size())
         fail(origin, "central directory out of bounds");
 
-    std::vector<ZipEntry> entries;
+    // Central directory first (serial): collect one descriptor
+    // per entry. Decompression then runs in parallel into index
+    // slots. A malformed-directory error is recorded with its
+    // entry index and rethrown only after the entries before it
+    // had their chance to fail, so the first reported error is
+    // the one the old interleaved loop reported.
+    struct Descriptor {
+        std::string name;
+        uint16_t method = 0;
+        uint32_t crc = 0;
+        uint64_t compSize = 0;
+        uint64_t plainSize = 0;
+        size_t dataStart = 0;
+        bool directory = false;
+    };
+    std::vector<Descriptor> descriptors;
+    descriptors.reserve(size_t(std::min<uint64_t>(
+        entryCount, bytes.size() / 46 + 1)));
+    std::exception_ptr directoryError;
     size_t pos = size_t(cdOffset);
     for (uint64_t e = 0; e < entryCount; ++e) {
-        if (pos + 46 > bytes.size() || u32(&bytes[pos]) != 0x02014b50u)
-            fail(origin, "central directory entry malformed");
-        uint16_t method = u16(&bytes[pos + 10]);
-        uint32_t crc = u32(&bytes[pos + 16]);
-        uint64_t compSize = u32(&bytes[pos + 20]);
-        uint64_t plainSize = u32(&bytes[pos + 24]);
-        uint16_t nameLen = u16(&bytes[pos + 28]);
-        uint16_t extraLen = u16(&bytes[pos + 30]);
-        uint16_t commentLen = u16(&bytes[pos + 32]);
-        uint64_t localOffset = u32(&bytes[pos + 42]);
-        if (pos + 46 + nameLen + extraLen + commentLen > bytes.size())
-            fail(origin, "central directory entry overflows archive");
-        std::string name(reinterpret_cast<const char*>(&bytes[pos + 46]),
-                         nameLen);
-        // ZIP64 extra field (0x0001): values appear in fixed order
-        // for whichever fixed fields hold the 0xFF.. sentinel.
-        size_t extra = pos + 46 + nameLen;
-        size_t extraEnd = extra + extraLen;
-        while (extra + 4 <= extraEnd) {
-            uint16_t tag = u16(&bytes[extra]);
-            uint16_t len = u16(&bytes[extra + 2]);
-            if (extra + 4 + len > extraEnd)
-                fail(origin, "ZIP extra field overflows entry " + name);
-            if (tag == 0x0001) {
-                size_t p = extra + 4;
-                auto take = [&]() -> uint64_t {
-                    if (p + 8 > extra + 4 + len)
-                        fail(origin, "ZIP64 extra field truncated for " + name);
-                    uint64_t v = u64(&bytes[p]);
-                    p += 8;
-                    return v;
-                };
-                if (plainSize == 0xFFFFFFFFull) plainSize = take();
-                if (compSize == 0xFFFFFFFFull) compSize = take();
-                if (localOffset == 0xFFFFFFFFull) localOffset = take();
+        try {
+            if (pos + 46 > bytes.size() || u32(&bytes[pos]) != 0x02014b50u)
+                fail(origin, "central directory entry malformed");
+            Descriptor d;
+            d.method = u16(&bytes[pos + 10]);
+            d.crc = u32(&bytes[pos + 16]);
+            d.compSize = u32(&bytes[pos + 20]);
+            d.plainSize = u32(&bytes[pos + 24]);
+            uint16_t nameLen = u16(&bytes[pos + 28]);
+            uint16_t extraLen = u16(&bytes[pos + 30]);
+            uint16_t commentLen = u16(&bytes[pos + 32]);
+            uint64_t localOffset = u32(&bytes[pos + 42]);
+            if (pos + 46 + nameLen + extraLen + commentLen > bytes.size())
+                fail(origin, "central directory entry overflows archive");
+            d.name.assign(reinterpret_cast<const char*>(&bytes[pos + 46]),
+                          nameLen);
+            // ZIP64 extra field (0x0001): values appear in fixed order
+            // for whichever fixed fields hold the 0xFF.. sentinel.
+            size_t extra = pos + 46 + nameLen;
+            size_t extraEnd = extra + extraLen;
+            while (extra + 4 <= extraEnd) {
+                uint16_t tag = u16(&bytes[extra]);
+                uint16_t len = u16(&bytes[extra + 2]);
+                if (extra + 4 + len > extraEnd)
+                    fail(origin, "ZIP extra field overflows entry " + d.name);
+                if (tag == 0x0001) {
+                    size_t at = extra + 4;
+                    auto take = [&]() -> uint64_t {
+                        if (at + 8 > extra + 4 + len)
+                            fail(origin,
+                                 "ZIP64 extra field truncated for " + d.name);
+                        uint64_t v = u64(&bytes[at]);
+                        at += 8;
+                        return v;
+                    };
+                    if (d.plainSize == 0xFFFFFFFFull) d.plainSize = take();
+                    if (d.compSize == 0xFFFFFFFFull) d.compSize = take();
+                    if (localOffset == 0xFFFFFFFFull) localOffset = take();
+                }
+                extra += 4 + len;
             }
-            extra += 4 + len;
-        }
-        pos += 46 + nameLen + extraLen + commentLen;
+            pos += 46 + nameLen + extraLen + commentLen;
 
-        if (!name.empty() && name.back() == '/') {
-            entries.push_back({name, {}});
-            continue;
+            if (!d.name.empty() && d.name.back() == '/') {
+                d.directory = true;
+                descriptors.push_back(std::move(d));
+                continue;
+            }
+            // Local header: locate the data start.
+            if (localOffset + 30 > bytes.size() ||
+                u32(&bytes[size_t(localOffset)]) != 0x04034b50u)
+                fail(origin, "local header malformed for entry " + d.name);
+            d.dataStart = size_t(localOffset) + 30 +
+                          u16(&bytes[size_t(localOffset) + 26]) +
+                          u16(&bytes[size_t(localOffset) + 28]);
+            if (d.dataStart + d.compSize > bytes.size())
+                fail(origin, "entry data out of bounds: " + d.name);
+            descriptors.push_back(std::move(d));
+        } catch (...) {
+            directoryError = std::current_exception();
+            break;
         }
-        // Local header: locate the data start.
-        if (localOffset + 30 > bytes.size() ||
-            u32(&bytes[size_t(localOffset)]) != 0x04034b50u)
-            fail(origin, "local header malformed for entry " + name);
-        size_t dataStart = size_t(localOffset) + 30 +
-                           u16(&bytes[size_t(localOffset) + 26]) +
-                           u16(&bytes[size_t(localOffset) + 28]);
-        if (dataStart + compSize > bytes.size())
-            fail(origin, "entry data out of bounds: " + name);
+    }
+
+    std::vector<ZipEntry> entries(descriptors.size());
+    parallelForItems(descriptors.size(), jobs, [&](size_t i) {
+        const Descriptor& d = descriptors[i];
+        entries[i].name = d.name;
+        if (d.directory) return;
         std::vector<uint8_t> plain;
-        if (method == 0) {
-            if (compSize != plainSize)
-                fail(origin, "stored entry size mismatch: " + name);
-            plain.assign(bytes.begin() + dataStart,
-                         bytes.begin() + dataStart + size_t(compSize));
-        } else if (method == 8) {
-            plain = inflate(&bytes[dataStart], size_t(compSize),
-                            size_t(plainSize), origin + "!" + name);
+        if (d.method == 0) {
+            if (d.compSize != d.plainSize)
+                fail(origin, "stored entry size mismatch: " + d.name);
+            plain.assign(bytes.begin() + d.dataStart,
+                         bytes.begin() + d.dataStart + size_t(d.compSize));
+        } else if (d.method == 8) {
+            plain = inflate(&bytes[d.dataStart], size_t(d.compSize),
+                            size_t(d.plainSize), origin + "!" + d.name);
         } else {
             fail(origin, "unsupported ZIP compression method " +
-                             std::to_string(method) + " for entry " + name);
+                             std::to_string(d.method) + " for entry " +
+                             d.name);
         }
-        if (crc32(plain.data(), plain.size()) != crc)
-            fail(origin, "CRC mismatch for entry " + name);
-        entries.push_back({name, std::move(plain)});
-    }
+        if (crc32(plain.data(), plain.size()) != d.crc)
+            fail(origin, "CRC mismatch for entry " + d.name);
+        entries[i].bytes = std::move(plain);
+    });
+    if (directoryError) std::rethrow_exception(directoryError);
     return entries;
 }
 
