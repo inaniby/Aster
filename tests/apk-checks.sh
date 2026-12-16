@@ -317,14 +317,14 @@ out = bytearray(raw)
 for k in range(sig_off, sig_off + 8):
     out[k] ^= 0xAA
 open(os.environ["TMPD"]+"/aster-v2-badsig.apk", 'wb').write(bytes(out))
-print('   corrupted 8 bytes of the 0x0103 signature at offset %d' % sig_off)
+print('   corrupted 8 bytes of the v2 signature at offset %d' % sig_off)
 PY
 if python3 tests/validate_apk.py $TMPD/aster-v2-badsig.apk > $TMPD/aster-v2-badsig.log 2>&1; then
     echo "FAIL: an APK with a corrupted v2 signature was accepted"; exit 1
 fi
 grep -q "v2 signature over signed-data did not verify" $TMPD/aster-v2-badsig.log || {
     echo "FAIL: corrupted signature rejected for the wrong reason:"; cat $TMPD/aster-v2-badsig.log; exit 1; }
-echo "PASS: corrupted v2 signature rejected by the RSASSA-PKCS1-v1_5 verify"
+echo "PASS: corrupted v2 signature rejected by the signature verify"
 
 # ---------------------------------------------------------------------------
 # [5/7] compiler mutation: drop the anti-stripping attribute from CERT.SF and
@@ -378,7 +378,7 @@ echo "[6/7] reproducibility: two builds of the same input must be byte-identical
     --label "Aster APK Test" --min-sdk 24 --target-sdk 34 \
     --version-code 1 --version-name "1.0" --keystore-dir "$KEY_DIR" > /dev/null
 cmp $TMPD/aster-repro1.apk $TMPD/aster-repro2.apk
-echo "PASS: build-apk is deterministic (PKCS#1 v1.5, not PSS)"
+echo "PASS: build-apk is deterministic (PKCS#1 v1.5 / RFC 6979 ECDSA, not PSS)"
 
 # ---------------------------------------------------------------------------
 # [7/7] the .so inside the APK must be the .so build-so produced -- packaging

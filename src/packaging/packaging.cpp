@@ -1,5 +1,5 @@
 // P1: APK packaging, moved verbatim out of src/aster.cpp (no semantic change).
-// SHA-256 + bignum RSA, DER/PEM keys, PNG, resources.arsc, binary AXML,
+// SHA-256 + bignum RSA/ECDSA P-256, DER/PEM keys, PNG, resources.arsc, AXML,
 // ManifestCaps, store-method ZIP, APK v1+v2+v3 signing + self-verification,
 // buildApk, sha256Hex, the project file and the incremental cache.
 #include "packaging/packaging.h"
@@ -57,7 +57,7 @@ const char* kUsage="Aster bootstrap compiler v" ASTER_VERSION_STRING "\n"
 "       aster pkg install <source> [--project DIR] | upgrade <package> [--project DIR] | list [--project DIR] | remove <package> [--project DIR]\n"
     "       aster link-obj|link-pie [--gc-sections] <input.o> [input2.o ...] -o <output>\n"
     "       aster link-so   [--soname NAME] [--needed LIB] [--gc-sections] [--gc-keep NAME[,NAME...]] [--gc-weak NAME[,NAME...]] [--export-only NAME[,NAME...]] [--strip] [--verbose] <input.o> [input2.o ...] -o <output.so>\n"
-    "       aster keygen [--dir DIR] [--bits 2048] [--force]\n"
+    "       aster keygen [--dir DIR] [--bits 256] [--force]\n"
     "       aster verify-apk [--expect-sha256 <hex>] <app.apk>\n"
 "  中文别名（选项仍使用英文）：帮助=help、新建=new、添加源码=add、依赖=deps、\n"
 "    构建项目=build、运行=run、测试=test、环境检查=doctor、编译双语对象=build-cn-obj、\n"
@@ -110,7 +110,7 @@ const char* kUsage="Aster bootstrap compiler v" ASTER_VERSION_STRING "\n"
     "            .so ships without its source-level .symtab/.strtab)\n"
     "            [--capability NAME] (repeatable: notify | wifi-scan | tts | webview —\n"
     "            declares the manifest <uses-permission>/<queries> entries the feature needs)\n"
-    "  keygen     generate the project's RSA debug key + self-signed certificate\n"
+    "  keygen     generate the project's EC P-256 debug key + self-signed certificate\n"
     "  verify-apk check an APK's own v1/v2/v3 signatures (structure, digests, certificate)\n"
     "  build-apk signs with one of two keys, never with a key baked into aster:\n"
     "    --sign-mode debug   (default) the project's own key in <keystore-dir>/.aster/\n"
@@ -119,7 +119,8 @@ const char* kUsage="Aster bootstrap compiler v" ASTER_VERSION_STRING "\n"
     "                        without them the build stops instead of signing with a debug key\n"
     "    --keystore-dir DIR  where debug keys live (default: $ASTER_KEY_DIR, else the nearest\n"
     "                        ancestor of the working directory holding .git/ or .aster/, else cwd)\n"
-    "    --key-bits N        size of a debug key generated on first use: 2048/3072/4096\n"
+    "    --key-bits N        debug key generated on first use: 256 = EC P-256 (default),\n"
+    "                        2048/3072/4096 = RSA\n"
     "  -g / --debug-line  emit DWARF v4 .debug_line and .debug_info sections so a debugger\n"
     "                     can map an instruction back to the .ast line that produced it and\n"
     "                     print variables by name (build-elf/build-pie/build-obj/build-so;\n"
@@ -131,8 +132,9 @@ const char* kUsage="Aster bootstrap compiler v" ASTER_VERSION_STRING "\n"
 "    with the given PNG file (a missing file or a non-PNG is an error), and without\n"
 "    it the built-in icon is used. Every resource id comes from the table\n"
 "    itself, so the manifest cannot name one the table does not hold.\n"
-"  Keys are read as PEM or DER: PKCS#8 or PKCS#1 private keys (unencrypted) and X.509\n"
-    "  certificates, so anything openssl/keytool wrote can be used directly.\n"
+"  Keys are read as PEM or DER: PKCS#8, PKCS#1 (RSA) or SEC1 (EC P-256) private\n"
+    "  keys (unencrypted) and X.509 certificates, so anything openssl/keytool wrote\n"
+    "  can be used directly.\n"
     "  build-apk re-verifies the APK in memory before writing it (--no-verify skips that).\n"
     "  Signing schemes default to v1+v2+v3 (full triple sign, user decision\n"
     "  2026-12-15; each scheme carries its own certificate + signature copy);\n"
@@ -620,6 +622,210 @@ static std::vector<uint8_t> minimalBE(const std::vector<uint8_t>& v) {
     return std::vector<uint8_t>(v.begin() + (long)z, v.end());
 }
 
+static bool modInverse(const Big& aIn, const Big& m, Big& out);
+
+// ---------------------------------------------------------------- EC P-256 (secp256r1)
+// User decision 2026-12-16: EC P-256 replaces RSA-2048 as the generated
+// signing key (still v1+v2+v3 full triple sign). ~128-bit security (vs
+// ~112 for RSA-2048) and each scheme's certificate + signature copy shrinks
+// by roughly 800 B. RSA keys remain readable (release keys, existing debug
+// keys, explicit --key-bits 2048/3072/4096); only generation defaults to EC.
+// Jacobian coordinates throughout: affine addition needs a modular inverse
+// per step, which with this BigInt would make signing slower than RSA CRT.
+// ECDSA nonces are RFC 6979 deterministic, so builds stay reproducible.
+static Big bigFromHex(const char* hex) {
+    std::vector<uint8_t> b;
+    for (size_t i = 0; hex[i] && hex[i + 1]; i += 2) {
+        auto nib = [](char c) -> uint8_t {
+            return (uint8_t)(c <= '9' ? c - '0' : (c | 32) - 'a' + 10);
+        };
+        b.push_back((uint8_t)((nib(hex[i]) << 4) | nib(hex[i + 1])));
+    }
+    return Big::fromBE(b.data(), b.size());
+}
+static const Big& ecP() { static const Big v = bigFromHex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"); return v; }
+static const Big& ecB() { static const Big v = bigFromHex("5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b"); return v; }
+static const Big& ecGx() { static const Big v = bigFromHex("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"); return v; }
+static const Big& ecGy() { static const Big v = bigFromHex("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"); return v; }
+static const Big& ecN() { static const Big v = bigFromHex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"); return v; }
+static Big bigU32(uint32_t x) { return Big(std::vector<uint32_t>{x}); }
+static Big addMod(const Big& a, const Big& b, const Big& m) {
+    Big s = add(a, b);
+    return cmp(s, m) >= 0 ? sub(s, m) : s;
+}
+static Big subMod(const Big& a, const Big& b, const Big& m) {
+    return cmp(a, b) >= 0 ? sub(a, b) : sub(add(a, m), b);
+}
+static Big mulMod(const Big& a, const Big& b, const Big& m) { return mod(mul(a, b), m); }
+struct EcJac { Big x, y, z; bool inf = true; };
+static EcJac ecDouble(const EcJac& P) {
+    const Big& p = ecP();
+    if (P.inf || cmp(P.y, Big()) == 0) return EcJac();
+    const Big delta = mulMod(P.z, P.z, p);
+    const Big gamma = mulMod(P.y, P.y, p);
+    const Big beta = mulMod(P.x, gamma, p);
+    const Big alpha = mulMod(bigU32(3),
+        mulMod(subMod(P.x, delta, p), addMod(P.x, delta, p), p), p);
+    EcJac R; R.inf = false;
+    R.x = subMod(mulMod(alpha, alpha, p), mulMod(bigU32(8), beta, p), p);
+    R.z = subMod(subMod(mulMod(addMod(P.y, P.z, p), addMod(P.y, P.z, p), p),
+                        gamma, p), delta, p);
+    R.y = subMod(mulMod(alpha, subMod(mulMod(bigU32(4), beta, p), R.x, p), p),
+                 mulMod(bigU32(8), mulMod(gamma, gamma, p), p), p);
+    return R;
+}
+// Jacobian P + affine Q (mixed addition).
+static EcJac ecAddAffine(const EcJac& P, const Big& qx, const Big& qy) {
+    const Big& p = ecP();
+    if (P.inf) { EcJac R; R.inf = false; R.x = qx; R.y = qy; R.z = bigU32(1); return R; }
+    const Big z1z1 = mulMod(P.z, P.z, p);
+    const Big u2 = mulMod(qx, z1z1, p);
+    const Big s2 = mulMod(qy, mulMod(P.z, z1z1, p), p);
+    const Big h = subMod(u2, P.x, p);
+    if (cmp(h, Big()) == 0) {
+        if (cmp(s2, P.y) == 0) return ecDouble(P);
+        return EcJac();                                     // P + (-P)
+    }
+    const Big hh = mulMod(h, h, p);
+    const Big i = mulMod(bigU32(4), hh, p);
+    const Big j = mulMod(h, i, p);
+    const Big r = mulMod(bigU32(2), subMod(s2, P.y, p), p);
+    const Big v = mulMod(P.x, i, p);
+    EcJac R; R.inf = false;
+    R.x = subMod(subMod(mulMod(r, r, p), j, p), mulMod(bigU32(2), v, p), p);
+    R.y = subMod(mulMod(r, subMod(v, R.x, p), p),
+                 mulMod(bigU32(2), mulMod(P.y, j, p), p), p);
+    R.z = mulMod(mulMod(bigU32(2), P.z, p), h, p);
+    return R;
+}
+static bool ecToAffine(const EcJac& P, Big& x, Big& y) {
+    if (P.inf) return false;
+    Big zinv;
+    if (!modInverse(P.z, ecP(), zinv)) return false;
+    const Big zinv2 = mulMod(zinv, zinv, ecP());
+    x = mulMod(P.x, zinv2, ecP());
+    y = mulMod(P.y, mulMod(zinv2, zinv, ecP()), ecP());
+    return true;
+}
+static EcJac ecScalarMult(const Big& k, const Big& qx, const Big& qy) {
+    EcJac R;
+    const std::vector<uint8_t> kb = k.toBE();
+    for (size_t i = 0; i < kb.size() * 8; ++i) {
+        R = ecDouble(R);
+        if ((kb[i / 8] >> (7 - (i % 8))) & 1) R = ecAddAffine(R, qx, qy);
+    }
+    return R;
+}
+static bool ecPointValid(const std::vector<uint8_t>& point) {
+    if (point.size() != 65 || point[0] != 0x04) return false;
+    const Big x = Big::fromBE(point.data() + 1, 32);
+    const Big y = Big::fromBE(point.data() + 33, 32);
+    if (cmp(x, ecP()) >= 0 || cmp(y, ecP()) >= 0) return false;
+    const Big lhs = mulMod(y, y, ecP());
+    const Big rhs = addMod(subMod(mulMod(mulMod(x, x, ecP()), x, ecP()),
+                                  mulMod(bigU32(3), x, ecP()), ecP()),
+                           ecB(), ecP());
+    return cmp(lhs, rhs) == 0;
+}
+static std::vector<uint8_t> ecPublicPoint(const std::vector<uint8_t>& priv) {
+    Big x, y;
+    if (!ecToAffine(ecScalarMult(bigFromBE(priv), ecGx(), ecGy()), x, y))
+        throw Error("internal: EC public key derivation hit the point at infinity");
+    std::vector<uint8_t> out{0x04};
+    const std::vector<uint8_t> xb = bigToFixedBE(x, 32), yb = bigToFixedBE(y, 32);
+    out.insert(out.end(), xb.begin(), xb.end());
+    out.insert(out.end(), yb.begin(), yb.end());
+    return out;
+}
+static std::vector<uint8_t> hmacSha256(const std::vector<uint8_t>& key,
+                                       const std::vector<uint8_t>& msg) {
+    std::vector<uint8_t> k = key;
+    if (k.size() > 64) { SHA256 md; md.upd(k.data(), k.size()); k = md.fin(); }
+    k.resize(64, 0);
+    std::vector<uint8_t> inner(64), outer(64);
+    for (int i = 0; i < 64; ++i) {
+        inner[i] = (uint8_t)(k[i] ^ 0x36);
+        outer[i] = (uint8_t)(k[i] ^ 0x5c);
+    }
+    SHA256 md; md.upd(inner.data(), inner.size()); md.upd(msg.data(), msg.size());
+    const std::vector<uint8_t> ih = md.fin();
+    SHA256 md2; md2.upd(outer.data(), outer.size()); md2.upd(ih.data(), ih.size());
+    return md2.fin();
+}
+// ECDSA over a SHA-256 digest, DER SEQUENCE of (r, s) -- the encoding
+// apksig/Android expect in v1 PKCS#7 and in the v2/v3 signature pairs
+// (algorithm 0x0201, verified against apksigner output 2026-12-16).
+static std::vector<uint8_t> ecdsaSign(const std::vector<uint8_t>& hash,
+                                      const std::vector<uint8_t>& priv) {
+    const Big d = bigFromBE(priv);
+    const Big z = mod(bigFromBE(hash), ecN());
+    // RFC 6979 deterministic nonce generation (HMAC-SHA256).
+    const std::vector<uint8_t> bx = concat(bigToFixedBE(d, 32), bigToFixedBE(z, 32));
+    std::vector<uint8_t> v(32, 0x01), k(32, 0x00);
+    k = hmacSha256(k, concat(concat(v, std::vector<uint8_t>{0x00}), bx));
+    v = hmacSha256(k, v);
+    k = hmacSha256(k, concat(concat(v, std::vector<uint8_t>{0x01}), bx));
+    v = hmacSha256(k, v);
+    for (;;) {
+        v = hmacSha256(k, v);
+        const Big nonce = bigFromBE(v);
+        if (cmp(nonce, Big()) > 0 && cmp(nonce, ecN()) < 0) {
+            Big px, py;
+            if (ecToAffine(ecScalarMult(nonce, ecGx(), ecGy()), px, py)) {
+                const Big r = mod(px, ecN());
+                Big nonceInv;
+                if (cmp(r, Big()) != 0 && modInverse(nonce, ecN(), nonceInv)) {
+                    Big s = mulMod(nonceInv, addMod(z, mulMod(r, d, ecN()), ecN()), ecN());
+                    if (cmp(s, Big()) != 0) {
+                        const Big halfN = halve(ecN());
+                        if (cmp(s, halfN) > 0) s = sub(ecN(), s);   // low-s form
+                        return derSeq(concat(derInt(r.toBE()), derInt(s.toBE())));
+                    }
+                }
+            }
+        }
+        k = hmacSha256(k, concat(v, std::vector<uint8_t>{0x00}));
+        v = hmacSha256(k, v);
+    }
+}
+static bool ecdsaVerify(const std::vector<uint8_t>& hash,
+                        const std::vector<uint8_t>& sig,
+                        const std::vector<uint8_t>& point) {
+    if (!ecPointValid(point)) return false;
+    DerNode seq;
+    if (!derAt(sig, 0, seq) || seq.tag != 0x30 || seq.hdr + seq.len != sig.size())
+        return false;
+    const std::vector<DerNode> kids = derChildren(sig, seq);
+    if (kids.size() != 2 || kids[0].tag != 0x02 || kids[1].tag != 0x02) return false;
+    auto intVal = [&](const DerNode& nd) {
+        return bigFromBE(minimalBE(std::vector<uint8_t>(
+            sig.begin() + (long)nd.hdr, sig.begin() + (long)(nd.hdr + nd.len))));
+    };
+    const Big r = intVal(kids[0]), s = intVal(kids[1]);
+    if (cmp(r, Big()) <= 0 || cmp(r, ecN()) >= 0 ||
+        cmp(s, Big()) <= 0 || cmp(s, ecN()) >= 0) return false;
+    Big w;
+    if (!modInverse(s, ecN(), w)) return false;
+    const Big z = mod(bigFromBE(hash), ecN());
+    const Big u1 = mulMod(z, w, ecN()), u2 = mulMod(r, w, ecN());
+    const Big qx = Big::fromBE(point.data() + 1, 32);
+    const Big qy = Big::fromBE(point.data() + 33, 32);
+    Big px, py;
+    if (cmp(u1, Big()) == 0) {
+        if (!ecToAffine(ecScalarMult(u2, qx, qy), px, py)) return false;
+    } else {
+        Big ax, ay;
+        if (!ecToAffine(ecScalarMult(u1, ecGx(), ecGy()), ax, ay)) return false;
+        if (!ecToAffine(ecAddAffine(ecScalarMult(u2, qx, qy), ax, ay), px, py))
+            return false;
+    }
+    return cmp(mod(px, ecN()), r) == 0;
+}
+static std::vector<uint8_t> signHash(const SigningKey& key,
+                                     const std::vector<uint8_t>& hash) {
+    return key.ec ? ecdsaSign(hash, key.ecPriv) : rsaSign(hash, key);
+}
+
 // RSA modulus and public exponent out of a SubjectPublicKeyInfo.
 static void rsaPublicKey(const std::vector<uint8_t>& spki, std::vector<uint8_t>& n,
                          std::vector<uint8_t>& e, const std::string& what) {
@@ -634,7 +840,7 @@ static void rsaPublicKey(const std::vector<uint8_t>& spki, std::vector<uint8_t>&
     for (const DerNode& k : derChildren(spki, alg))
         if (k.tag == 0x06 && derSlice(spki, k).size() == 2 + sizeof(kRsaEncryption) &&
             memcmp(spki.data() + k.hdr, kRsaEncryption, sizeof(kRsaEncryption)) == 0) isRsa = true;
-    if (!isRsa) throw Error(what + ": only RSA signing keys are supported (found a non-rsaEncryption public key)");
+    if (!isRsa) throw Error(what + ": only RSA and EC P-256 signing keys are supported");
     if (bits.len < 2 || spki[bits.hdr] != 0x00) throw Error(what + ": malformed public key bit string");
     DerNode pk;                                                     // skip the unused-bits byte
     if (!derAt(spki, bits.hdr + 1, pk) || pk.tag != 0x30) throw Error(what + ": malformed public key");
@@ -659,21 +865,76 @@ static void rsaPublicKey(const std::vector<uint8_t>& spki, std::vector<uint8_t>&
         throw Error(what + ": RSA public exponent must be an odd integer >= 3");
 }
 
+struct PublicKeyInfo {
+    bool ec = false;
+    std::vector<uint8_t> n, e;       // RSA
+    std::vector<uint8_t> ecPoint;    // EC P-256 uncompressed point
+};
+// Public key out of a SubjectPublicKeyInfo, either algorithm. EC is
+// P-256 only: the curve OID must be prime256v1 and the point must be an
+// uncompressed on-curve point, so a certificate for another curve fails
+// here by name instead of at install time.
+static PublicKeyInfo publicKeyInfo(const std::vector<uint8_t>& spki,
+                                   const std::string& what) {
+    DerNode spkiSeq;
+    if (!derAt(spki, 0, spkiSeq) || spkiSeq.tag != 0x30)
+        throw Error(what + ": malformed public key");
+    const std::vector<DerNode> kids = derChildren(spki, spkiSeq);
+    if (kids.size() != 2 || kids[0].tag != 0x30 || kids[1].tag != 0x03)
+        throw Error(what + ": malformed public key");
+    static const uint8_t kEcPublicKey[] = {0x2a,0x86,0x48,0xce,0x3d,0x02,0x01};
+    static const uint8_t kPrime256v1[] = {0x2a,0x86,0x48,0xce,0x3d,0x03,0x01,0x07};
+    bool isEc = false, isP256 = false;
+    for (const DerNode& k : derChildren(spki, kids[0])) {
+        if (k.tag != 0x06) continue;
+        if (k.len == sizeof(kEcPublicKey) &&
+            memcmp(spki.data() + k.hdr, kEcPublicKey, sizeof(kEcPublicKey)) == 0) isEc = true;
+        if (k.len == sizeof(kPrime256v1) &&
+            memcmp(spki.data() + k.hdr, kPrime256v1, sizeof(kPrime256v1)) == 0) isP256 = true;
+    }
+    PublicKeyInfo out;
+    if (!isEc) {
+        rsaPublicKey(spki, out.n, out.e, what);
+        return out;
+    }
+    if (!isP256)
+        throw Error(what + ": only EC P-256 (prime256v1) signing keys are supported");
+    const DerNode& bits = kids[1];
+    if (bits.len != 66 || spki[bits.hdr] != 0x00)
+        throw Error(what + ": EC public key is not an uncompressed P-256 point");
+    out.ec = true;
+    out.ecPoint.assign(spki.begin() + (long)bits.hdr + 1,
+                       spki.begin() + (long)(bits.hdr + bits.len));
+    if (!ecPointValid(out.ecPoint))
+        throw Error(what + ": EC public key point is not on the P-256 curve");
+    return out;
+}
+static bool verifyHash(const PublicKeyInfo& pub, const std::vector<uint8_t>& hash,
+                       const std::vector<uint8_t>& sig) {
+    return pub.ec ? ecdsaVerify(hash, sig, pub.ecPoint)
+                  : rsaVerify(hash, sig, pub.n, pub.e);
+}
+static const char* signAlgName(bool ec) {
+    return ec ? "ECDSA P-256 / SHA-256" : "RSASSA-PKCS1-v1_5 / SHA-256";
+}
+
 // A key that is internally inconsistent signs APKs that every verifier rejects,
 // and the failure surfaces far away from the cause. This checks the two things
 // that can go wrong silently: that the certificate's public key really is the
 // public half of the private key, and that our own verify accepts what our own
 // sign produces. keygen runs it before writing anything to disk.
 static void keySelfCheck(const SigningKey& k, const std::string& what) {
-    std::vector<uint8_t> certN, certE;
-    rsaPublicKey(k.spki, certN, certE, what);
-    if (certN.empty() || certN != minimalBE(k.n) || certE != minimalBE(k.e))
+    const PublicKeyInfo pub = publicKeyInfo(k.spki, what);
+    if (pub.ec != k.ec ||
+        (k.ec ? pub.ecPoint != k.ecPub
+              : (pub.n.empty() || pub.n != minimalBE(k.n) ||
+                 pub.e != minimalBE(k.e))))
         throw Error(what + ": the certificate's public key does not match the private key");
     SHA256 md;
     static const char kProbe[] = "aster signing key self-check";
     md.upd((const uint8_t*)kProbe, sizeof(kProbe) - 1);
     const std::vector<uint8_t> hash = md.fin();
-    if (!rsaVerify(hash, rsaSign(hash, k), certN, certE))
+    if (!verifyHash(pub, hash, signHash(k, hash)))
         throw Error(what + ": sign/verify self-check failed");
 }
 
@@ -765,9 +1026,41 @@ static void parsePkcs1(const std::vector<uint8_t>& der, SigningKey& k, const std
     k.n = val(1); k.e = val(2); k.d = val(3);
     k.p = val(4); k.q = val(5); k.dp = val(6); k.dq = val(7); k.qinv = val(8);
 }
+// SEC1 ECPrivateKey: SEQUENCE { INTEGER 1, OCTET STRING privateKey,
+// [0] parameters (optional), [1] publicKey BIT STRING (optional) }.
+// The public point is always re-derived from the scalar; an embedded
+// [1] that disagrees is a corrupt key, not a second opinion.
+static void parseSec1(const std::vector<uint8_t>& der, SigningKey& k,
+                      const std::string& what) {
+    DerNode seq;
+    if (!derAt(der, 0, seq) || seq.tag != 0x30)
+        throw Error(what + ": not a DER SEQUENCE");
+    const std::vector<DerNode> kids = derChildren(der, seq);
+    if (kids.size() < 2 || kids[0].tag != 0x02 || kids[1].tag != 0x04)
+        throw Error(what + ": malformed ECPrivateKey");
+    if (kids[1].len != 32)
+        throw Error(what + ": EC private key is not a 32-byte P-256 scalar");
+    k.ecPriv.assign(der.begin() + (long)kids[1].hdr,
+                    der.begin() + (long)(kids[1].hdr + kids[1].len));
+    const Big d = bigFromBE(k.ecPriv);
+    if (cmp(d, Big()) == 0 || cmp(d, ecN()) >= 0)
+        throw Error(what + ": EC private scalar is out of range");
+    k.ec = true;
+    k.ecPub = ecPublicPoint(k.ecPriv);
+    for (size_t i = 2; i < kids.size(); ++i) {
+        if (kids[i].tag != 0xA1) continue;
+        DerNode bits;
+        if (!derAt(der, kids[i].hdr, bits) || bits.tag != 0x03 ||
+            bits.len != 66 || der[bits.hdr] != 0x00 ||
+            std::vector<uint8_t>(der.begin() + (long)bits.hdr + 1,
+                                 der.begin() + (long)(bits.hdr + bits.len)) != k.ecPub)
+            throw Error(what + ": embedded EC public key does not match the private scalar");
+    }
+}
 static void loadPrivateKey(const std::string& path, SigningKey& k) {
     const std::string what = "private key";
-    const std::vector<uint8_t> der = derFromMaybePem(path, {"PRIVATE KEY", "RSA PRIVATE KEY"}, what);
+    const std::vector<uint8_t> der = derFromMaybePem(
+        path, {"PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"}, what);
     DerNode outer;
     if (!derAt(der, 0, outer) || outer.tag != 0x30) throw Error(what + " " + path + ": not a DER SEQUENCE");
     const std::vector<DerNode> kids = derChildren(der, outer);
@@ -775,15 +1068,31 @@ static void loadPrivateKey(const std::string& path, SigningKey& k) {
         throw Error(what + " " + path + ": is encrypted; Aster reads unencrypted PEM keys only "
                     "(decrypt it first, e.g. openssl pkcs8 -in enc.pem -out plain.pem)");
     if (kids.size() == 3 && kids[0].tag == 0x02 && kids[1].tag == 0x30 && kids[2].tag == 0x04) {
-        // PKCS#8 PrivateKeyInfo: the inner OCTET STRING holds the PKCS#1 key.
+        // PKCS#8 PrivateKeyInfo: the inner OCTET STRING holds the
+        // PKCS#1 (RSA) or SEC1 (EC) key, per the algorithm OID.
         static const uint8_t kRsaOid[] = {0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,0x01,0x01};
-        bool isRsa = false;
-        for (const DerNode& c : derChildren(der, kids[1]))
-            if (c.tag == 0x06 && c.len == sizeof(kRsaOid) &&
+        static const uint8_t kEcOid[] = {0x2a,0x86,0x48,0xce,0x3d,0x02,0x01};
+        static const uint8_t kP256Oid[] = {0x2a,0x86,0x48,0xce,0x3d,0x03,0x01,0x07};
+        bool isRsa = false, isEc = false, isP256 = false;
+        for (const DerNode& c : derChildren(der, kids[1])) {
+            if (c.tag != 0x06) continue;
+            if (c.len == sizeof(kRsaOid) &&
                 memcmp(der.data() + c.hdr, kRsaOid, sizeof(kRsaOid)) == 0) isRsa = true;
-        if (!isRsa) throw Error(what + " " + path + ": only RSA signing keys are supported");
+            if (c.len == sizeof(kEcOid) &&
+                memcmp(der.data() + c.hdr, kEcOid, sizeof(kEcOid)) == 0) isEc = true;
+            if (c.len == sizeof(kP256Oid) &&
+                memcmp(der.data() + c.hdr, kP256Oid, sizeof(kP256Oid)) == 0) isP256 = true;
+        }
         const std::vector<uint8_t> inner(der.begin() + (long)kids[2].hdr, der.begin() + (long)(kids[2].hdr + kids[2].len));
-        parsePkcs1(inner, k, what + " " + path);
+        if (isRsa) { parsePkcs1(inner, k, what + " " + path); return; }
+        if (isEc && isP256) { parseSec1(inner, k, what + " " + path); return; }
+        if (isEc)
+            throw Error(what + " " + path + ": only EC P-256 (prime256v1) signing keys are supported");
+        throw Error(what + " " + path + ": only RSA and EC P-256 signing keys are supported");
+    }
+    // Bare key: PKCS#1 has nine INTEGERs; SEC1 has INTEGER + OCTET STRING.
+    if (kids.size() >= 2 && kids[0].tag == 0x02 && kids[1].tag == 0x04) {
+        parseSec1(der, k, what + " " + path);
         return;
     }
     parsePkcs1(der, k, what + " " + path);      // bare PKCS#1 RSAPrivateKey
@@ -941,10 +1250,17 @@ static std::string utcStamp(time_t t) {
     return s;
 }
 // Self-signed certificate, matching the shape Aster has always emitted: v3 with
-// a critical basicConstraints, sha256WithRSAEncryption, issuer == subject.
+// a critical basicConstraints, issuer == subject, signed with the key's own
+// algorithm (sha256WithRSAEncryption, or ecdsa-with-SHA256 whose parameters
+// RFC 5758 requires to be absent).
 static std::vector<uint8_t> selfSignedCert(const SigningKey& k, const std::vector<uint8_t>& serial) {
     const std::vector<uint8_t> oidSha256Rsa = {0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,0x01,0x0b};
     const std::vector<uint8_t> oidRsaEnc    = {0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,0x01,0x01};
+    const std::vector<uint8_t> oidEcdsaSha256 = {0x2a,0x86,0x48,0xce,0x3d,0x04,0x03,0x02};
+    const std::vector<uint8_t> oidEcPubKey  = {0x2a,0x86,0x48,0xce,0x3d,0x02,0x01};
+    const std::vector<uint8_t> oidPrime256v1 = {0x2a,0x86,0x48,0xce,0x3d,0x03,0x01,0x07};
+    const std::vector<uint8_t> sigAlg = k.ec
+        ? derSeq(derOID(oidEcdsaSha256)) : algIdOf(oidSha256Rsa);
     const std::vector<uint8_t> oidO         = {0x55,0x04,0x0a};
     const std::vector<uint8_t> oidCn        = {0x55,0x04,0x03};
     const std::vector<uint8_t> oidBasicC    = {0x55,0x1d,0x13};
@@ -953,8 +1269,11 @@ static std::vector<uint8_t> selfSignedCert(const SigningKey& k, const std::vecto
     const std::vector<uint8_t> rdnO  = derSet(derSeq(concat(derOID(oidO),  derUtf8("Aster Bootstrap Compiler"))));
     const std::vector<uint8_t> rdnCn = derSet(derSeq(concat(derOID(oidCn), derUtf8("Aster Dev Signing Key"))));
     const std::vector<uint8_t> name  = derSeq(concat(rdnO, rdnCn));
-    const std::vector<uint8_t> spki  = derSeq(concat(algIdOf(oidRsaEnc),
-        derWrap(0x03, concat(std::vector<uint8_t>{0x00}, derSeq(concat(derInt(k.n), derInt(k.e)))))));
+    const std::vector<uint8_t> spki  = k.ec
+        ? derSeq(concat(derSeq(concat(derOID(oidEcPubKey), derOID(oidPrime256v1))),
+                        derWrap(0x03, concat(std::vector<uint8_t>{0x00}, k.ecPub))))
+        : derSeq(concat(algIdOf(oidRsaEnc),
+            derWrap(0x03, concat(std::vector<uint8_t>{0x00}, derSeq(concat(derInt(k.n), derInt(k.e)))))));
     const std::vector<uint8_t> basicConstraints =
         derWrap(0xA3, derSeq(derSeq(concat(concat(derOID(oidBasicC), derWrap(0x01, std::vector<uint8_t>{0xff})),
                                            derOctet(derSeq(derWrap(0x01, std::vector<uint8_t>{0xff})))))));
@@ -966,16 +1285,46 @@ static std::vector<uint8_t> selfSignedCert(const SigningKey& k, const std::vecto
     static const uint8_t kVersion3[] = {0x02, 0x01, 0x02};      // INTEGER 2
     const std::vector<uint8_t> tbs = derSeq(concat(concat(
         concat(derWrap(0xA0, std::vector<uint8_t>(kVersion3, kVersion3 + 3)), derInt(serial)),
-        concat(algIdOf(oidSha256Rsa), name)),
+        concat(sigAlg, name)),
         concat(concat(validity, name), concat(spki, basicConstraints))));
     SHA256 md; md.upd(tbs.data(), tbs.size());
-    const std::vector<uint8_t> sig = rsaSign(md.fin(), k);
-    return derSeq(concat(concat(tbs, algIdOf(oidSha256Rsa)),
+    const std::vector<uint8_t> sig = signHash(k, md.fin());
+    return derSeq(concat(concat(tbs, sigAlg),
                          derWrap(0x03, concat(std::vector<uint8_t>{0x00}, sig))));
 }
+static std::vector<uint8_t> randomSerial() {
+    std::vector<uint8_t> serial = randomBytes(16);
+    serial[0] &= 0x7F;                              // positive INTEGER
+    // DER INTEGER is minimal: a leading 0x00 is allowed only to keep a
+    // high-bit byte positive.  A random serial that starts 00/00..7F would
+    // otherwise be legal BER but rejected by OpenSSL ("illegal padding").
+    while (serial.size() > 1 && serial[0] == 0) serial.erase(serial.begin());
+    return serial;
+}
+static SigningKey finishGeneratedKey(SigningKey k) {
+    k.certDER = selfSignedCert(k, randomSerial());
+    k.spki = certSubjectPublicKeyInfo(k.certDER);
+    certIdentity(k.certDER, k.serial, k.issuerDER, "the generated certificate");
+    k.source = "generated debug key";
+    keySelfCheck(k, "the generated key");
+    return k;
+}
 static SigningKey generateKey(int bits) {
+    if (bits == 256) {
+        // EC P-256, the default since 2026-12-16 (user decision).
+        for (;;) {
+            SigningKey k;
+            k.ec = true;
+            k.ecPriv = randomBytes(32);
+            const Big d = bigFromBE(k.ecPriv);
+            if (cmp(d, Big()) == 0 || cmp(d, ecN()) >= 0) continue;
+            k.ecPub = ecPublicPoint(k.ecPriv);
+            return finishGeneratedKey(k);
+        }
+    }
     if (bits != 2048 && bits != 3072 && bits != 4096)
-        throw Error("keygen: unsupported size " + std::to_string(bits) + " (use 2048, 3072 or 4096)");
+        throw Error("keygen: unsupported size " + std::to_string(bits) +
+                    " (use 256 for EC P-256, or 2048, 3072 or 4096 for RSA)");
     const size_t half = (size_t)bits / 2;
     const std::vector<uint32_t> sieve = smallPrimes(65536);
     const Big e(std::vector<uint32_t>{65537});
@@ -1007,20 +1356,10 @@ static SigningKey generateKey(int bits) {
         k.dp = mod(d, p1).toBE();
         k.dq = mod(d, q1).toBE();
         k.qinv = bigToFixedBE(qinv, k.p.size());
-        // keySelfCheck below is the real correctness gate: it signs and then
-        // verifies, which only succeeds if d really inverts e modulo lambda.
-        std::vector<uint8_t> serial = randomBytes(16);
-        serial[0] &= 0x7F;                              // positive INTEGER
-        // DER INTEGER is minimal: a leading 0x00 is allowed only to keep a
-        // high-bit byte positive.  A random serial that starts 00/00..7F would
-        // otherwise be legal BER but rejected by OpenSSL ("illegal padding").
-        while (serial.size() > 1 && serial[0] == 0) serial.erase(serial.begin());
-        k.certDER = selfSignedCert(k, serial);
-        k.spki = certSubjectPublicKeyInfo(k.certDER);
-        certIdentity(k.certDER, k.serial, k.issuerDER, "the generated certificate");
-        k.source = "generated debug key";
-        keySelfCheck(k, "the generated key");
-        return k;
+        // keySelfCheck (in finishGeneratedKey) is the real correctness
+        // gate: it signs and then verifies, which only succeeds if d
+        // really inverts e modulo lambda.
+        return finishGeneratedKey(k);
     }
 }
 
@@ -1035,6 +1374,16 @@ static std::vector<uint8_t> pkcs1Der(const SigningKey& k) {
                          derInt(k.p), derInt(k.q), derInt(k.dp), derInt(k.dq), derInt(k.qinv)));
 }
 static std::vector<uint8_t> pkcs8Der(const SigningKey& k) {
+    if (k.ec) {
+        const std::vector<uint8_t> oidEcPubKey = {0x2a,0x86,0x48,0xce,0x3d,0x02,0x01};
+        const std::vector<uint8_t> oidPrime256v1 = {0x2a,0x86,0x48,0xce,0x3d,0x03,0x01,0x07};
+        const std::vector<uint8_t> sec1 = derSeq(catAll(
+            derWrap(0x02, std::vector<uint8_t>{0x01}), derOctet(k.ecPriv),
+            derWrap(0xA1, derWrap(0x03, concat(std::vector<uint8_t>{0x00}, k.ecPub)))));
+        return derSeq(catAll(derWrap(0x02, std::vector<uint8_t>{0x00}),
+                             derSeq(concat(derOID(oidEcPubKey), derOID(oidPrime256v1))),
+                             derOctet(sec1)));
+    }
     const std::vector<uint8_t> oidRsaEnc = {0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,0x01,0x01};
     return derSeq(catAll(derWrap(0x02, std::vector<uint8_t>{0x00}), algIdOf(oidRsaEnc), derOctet(pkcs1Der(k))));
 }
@@ -1158,7 +1507,8 @@ SigningKey debugKeyFor(const std::string& projectDir, int bits) {
     SigningKey k = generateKey(bits);
     writeKeyPair(projectDir, k);
     k.source = kp;      // once it is on disk, name the file -- that is what a rebuild will reuse
-    std::cerr << "aster: generated a " << std::to_string(bits) << "-bit debug key for this project: " << kp << "\n"
+    std::cerr << "aster: generated a " << (k.ec ? "EC P-256" : std::to_string(bits) + "-bit RSA")
+              << " debug key for this project: " << kp << "\n"
               << "aster: it is for development only -- sign releases with --sign-mode release --keystore ... --cert ...\n";
     return k;
 }
@@ -1170,10 +1520,12 @@ int keygenCommand(const std::string& projectDir, int bits, bool force) {
     }
     const SigningKey k = generateKey(bits);
     writeKeyPair(projectDir, k);
-    std::cout << "Aster v" << kVersion << ": generated a " << bits << "-bit RSA debug key\n"
+    std::cout << "Aster v" << kVersion << ": generated a "
+              << (k.ec ? "256-bit EC P-256" : std::to_string(bits) + "-bit RSA")
+              << " debug key\n"
               << "  private key: " << kp << "\n"
               << "  certificate: " << cp << "\n"
-              << "  modulus " << k.n.size() * 8 << " bits, self-signed, CN=Aster Dev Signing Key\n"
+              << "  self-signed, CN=Aster Dev Signing Key\n"
               << "  development only -- do not publish with this key\n";
     return 0;
 }
@@ -2663,6 +3015,12 @@ static constexpr uint32_t kBlockId = 0x7109871a;
 // Chosen because PKCS#1 v1.5 is deterministic, so Aster's builds stay
 // reproducible; the PSS variants (0x0101/0x0102) need a random salt.
 static constexpr uint32_t kAlgRsaPkcs1Sha256 = 0x0103;
+// ECDSA with SHA2-256 (apksig algorithm ID; DER signature, RFC 6979 nonce
+// here so builds stay reproducible).
+static constexpr uint32_t kAlgEcdsaSha256 = 0x0201;
+static uint32_t signAlgId(const SigningKey& key) {
+    return key.ec ? kAlgEcdsaSha256 : kAlgRsaPkcs1Sha256;
+}
 static constexpr size_t kChunk = 1024u * 1024u;
 
 static void putU64(std::vector<uint8_t>& v, uint64_t x) {
@@ -2720,7 +3078,7 @@ static std::vector<uint8_t> contentDigest(const std::vector<Seg>& segs) {
 static std::vector<uint8_t> signingBlock(const std::vector<uint8_t>& contentDigest,
                                          const SigningKey& key, uint32_t minSdk,
                                          bool includeV2, bool includeV3) {
-    const std::vector<uint8_t> digests = lppairs({{kAlgRsaPkcs1Sha256, contentDigest}});
+    const std::vector<uint8_t> digests = lppairs({{signAlgId(key), contentDigest}});
     const std::vector<uint8_t> certificates = lpseq({key.certDER});
     // v3 is now emitted alongside v2, so this is not "no v3" any more. The
     // stripping-protection attribute (0xbeeff00d) is still deliberately
@@ -2730,8 +3088,8 @@ static std::vector<uint8_t> signingBlock(const std::vector<uint8_t>& contentDige
     const std::vector<uint8_t> attributes;
     const std::vector<uint8_t> signedData = lpseq({digests, certificates, attributes, {}});
     SHA256 sd; sd.upd(signedData.data(), signedData.size());
-    const std::vector<uint8_t> sig = rsaSign(sd.fin(), key);
-    const std::vector<uint8_t> signatures = lppairs({{kAlgRsaPkcs1Sha256, sig}});
+    const std::vector<uint8_t> sig = signHash(key, sd.fin());
+    const std::vector<uint8_t> signatures = lppairs({{signAlgId(key), sig}});
     const std::vector<uint8_t> signer = lpseq({signedData, signatures, key.spki});
     const std::vector<uint8_t> v2 = lp(lpseq({signer}));
 
@@ -2787,7 +3145,7 @@ static constexpr uint32_t kMaxSdk = 0x7fffffff;
 // deterministic 0x0103 as v2, so builds stay reproducible.
 static std::vector<uint8_t> signingPair(const std::vector<uint8_t>& contentDigest,
                                         const SigningKey& key, uint32_t minSdk) {
-    const std::vector<uint8_t> digests = APKv2::lppairs({{APKv2::kAlgRsaPkcs1Sha256, contentDigest}});
+    const std::vector<uint8_t> digests = APKv2::lppairs({{APKv2::signAlgId(key), contentDigest}});
     const std::vector<uint8_t> certificates = APKv2::lpseq({key.certDER});
     const std::vector<uint8_t> attributes;      // single key, no rotation
     std::vector<uint8_t> signedData;
@@ -2801,8 +3159,8 @@ static std::vector<uint8_t> signingPair(const std::vector<uint8_t>& contentDiges
     put32(signedData, kMaxSdk);
     appendLp(attributes);
     SHA256 sd; sd.upd(signedData.data(), signedData.size());
-    const std::vector<uint8_t> sig = rsaSign(sd.fin(), key);
-    const std::vector<uint8_t> signatures = APKv2::lppairs({{APKv2::kAlgRsaPkcs1Sha256, sig}});
+    const std::vector<uint8_t> sig = signHash(key, sd.fin());
+    const std::vector<uint8_t> signatures = APKv2::lppairs({{APKv2::signAlgId(key), sig}});
     std::vector<uint8_t> signer;
     auto appendSignerLp = [&](const std::vector<uint8_t>& d) {
         const std::vector<uint8_t> x = APKv2::lp(d);
@@ -3012,11 +3370,11 @@ static bool pkcs7Verify(const std::vector<uint8_t>& sf, const std::vector<uint8_
     static const uint8_t oidContentType[] = {0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,0x09,0x03};
     static const uint8_t oidIdData[] = {0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,0x07,0x01};
     DerNode ci;
-    if (!derAt(p7, 0, ci) || ci.tag != 0x30) { err = "CERT.RSA is not a DER SEQUENCE"; return false; }
+    if (!derAt(p7, 0, ci) || ci.tag != 0x30) { err = "the v1 signature file is not a DER SEQUENCE"; return false; }
     const std::vector<DerNode> ciKids = derChildren(p7, ci);
-    if (ciKids.size() != 2 || ciKids[1].tag != 0xA0) { err = "CERT.RSA is not a PKCS#7 ContentInfo"; return false; }
+    if (ciKids.size() != 2 || ciKids[1].tag != 0xA0) { err = "the v1 signature file is not a PKCS#7 ContentInfo"; return false; }
     DerNode sd;
-    if (!derAt(p7, ciKids[1].hdr, sd) || sd.tag != 0x30) { err = "CERT.RSA has no SignedData"; return false; }
+    if (!derAt(p7, ciKids[1].hdr, sd) || sd.tag != 0x30) { err = "the v1 signature file has no SignedData"; return false; }
     const std::vector<DerNode> sdKids = derChildren(p7, sd);
     if (sdKids.size() < 5 || sdKids[3].tag != 0xA0 || sdKids[4].tag != 0x31) {
         err = "SignedData layout is not the one Aster emits"; return false;
@@ -3068,10 +3426,27 @@ static bool pkcs7Verify(const std::vector<uint8_t>& sf, const std::vector<uint8_
     } else {
         toHash = sf;
     }
-    std::vector<uint8_t> n, e;
-    rsaPublicKey(certSubjectPublicKeyInfo(certOut), n, e, "the APK certificate");
+    // The SignerInfo signature-algorithm OID must be rsaEncryption or
+    // id-ecPublicKey (the two apksigner emits), matching the certificate.
+    {
+        static const uint8_t oidRsaEnc[] = {0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,0x01,0x01};
+        static const uint8_t oidEcPub[] = {0x2a,0x86,0x48,0xce,0x3d,0x02,0x01};
+        const DerNode& algNode = hasAttrs ? siKids[4] : siKids[3];
+        bool algOk = false;
+        if (algNode.tag == 0x30)
+            for (const DerNode& c : derChildren(p7, algNode)) {
+                if (c.tag != 0x06) continue;
+                if (c.len == sizeof(oidRsaEnc) &&
+                    memcmp(p7.data() + c.hdr, oidRsaEnc, sizeof(oidRsaEnc)) == 0) algOk = true;
+                if (c.len == sizeof(oidEcPub) &&
+                    memcmp(p7.data() + c.hdr, oidEcPub, sizeof(oidEcPub)) == 0) algOk = true;
+            }
+        if (!algOk) { err = "the SignerInfo signature algorithm is neither rsaEncryption nor id-ecPublicKey"; return false; }
+    }
+    const PublicKeyInfo pub = publicKeyInfo(certSubjectPublicKeyInfo(certOut),
+                                            "the APK certificate");
     SHA256 md; md.upd(toHash.data(), toHash.size());
-    if (!rsaVerify(md.fin(), sig, n, e)) { err = "the PKCS#7 signature did not verify"; return false; }
+    if (!verifyHash(pub, md.fin(), sig)) { err = "the PKCS#7 signature did not verify"; return false; }
     return true;
 }
 
@@ -3242,23 +3617,25 @@ bool verify(const std::vector<uint8_t>& b, std::ostream& log) {
     *r.log << "[2] v1 (JAR) signature\n";
     const ZipEntry *mfE = findEntry(z, "META-INF/MANIFEST.MF"),
                    *sfE = findEntry(z, "META-INF/CERT.SF"),
-                   *rsaE = findEntry(z, "META-INF/CERT.RSA");
+                   *rsaE = findEntry(z, "META-INF/CERT.RSA"),
+                   *ecE = findEntry(z, "META-INF/CERT.EC");
+    const ZipEntry* sigE = rsaE ? rsaE : ecE;
     // Schemes present are verified; schemes absent are judged
     // against the manifest minSdk by the independent verifier
     // (verify-t-apk), which parses the AXML this section does not.
     // A partial v1 (some META-INF files, not all) is malformed in
     // every scheme combination.
-    const bool v1Present = mfE && sfE && rsaE;
+    const bool v1Present = mfE && sfE && sigE && !(rsaE && ecE);
     std::vector<JarSection> sfSecs;
     std::vector<uint8_t> v1Cert;
-    if (!v1Present && (mfE || sfE || rsaE)) {
-        r.fail("partial v1 signature: META-INF/MANIFEST.MF, CERT.SF and CERT.RSA must appear together");
+    if (!v1Present && (mfE || sfE || sigE)) {
+        r.fail("partial v1 signature: META-INF/MANIFEST.MF, CERT.SF and CERT.RSA/CERT.EC must appear together");
         return false;
     }
     if (!v1Present) r.pass("v1 absent (no META-INF signature files)");
     if (v1Present) {
-    const std::vector<uint8_t> mf = entryData(b, *mfE), sf = entryData(b, *sfE), p7 = entryData(b, *rsaE);
-    if (mf.size() != mfE->rawSize || sf.size() != sfE->rawSize || p7.size() != rsaE->rawSize) {
+    const std::vector<uint8_t> mf = entryData(b, *mfE), sf = entryData(b, *sfE), p7 = entryData(b, *sigE);
+    if (mf.size() != mfE->rawSize || sf.size() != sfE->rawSize || p7.size() != sigE->rawSize) {
         r.fail("a META-INF signature file does not inflate to its recorded size");
         return false;
     }
@@ -3334,7 +3711,9 @@ bool verify(const std::vector<uint8_t>& b, std::ostream& log) {
     }
     if (sfChecked) r.pass("CERT.SF: " + std::to_string(sfChecked) + " per-entry digests match MANIFEST.MF");
 
-    if (pkcs7Verify(sf, p7, v1Cert, err)) r.pass("CERT.RSA PKCS#7 signature over CERT.SF verified (RSASSA-PKCS1-v1_5 / SHA-256)");
+    if (pkcs7Verify(sf, p7, v1Cert, err))
+            r.pass(std::string(sigE->name) + " PKCS#7 signature over CERT.SF verified (" +
+                   signAlgName(ecE != nullptr) + ")");
     else r.fail(err);
     } // v1Present
 
@@ -3484,18 +3863,20 @@ bool verify(const std::vector<uint8_t>& b, std::ostream& log) {
         r.pass("the v2 public key is the certificate's SubjectPublicKeyInfo");
     else r.fail("the v2 public key does not match the certificate it carries");
 
+    const PublicKeyInfo v2Pub = publicKeyInfo(publicKey, "the v2 public key");
+    const uint32_t v2Alg = v2Pub.ec ? APKv2::kAlgEcdsaSha256
+                                    : APKv2::kAlgRsaPkcs1Sha256;
     bool digestOk = false;
-    for (const auto& pr : digestPairs) if (pr.first == APKv2::kAlgRsaPkcs1Sha256) digestOk = (pr.second == want);
+    for (const auto& pr : digestPairs) if (pr.first == v2Alg) digestOk = (pr.second == want);
     if (digestOk) r.pass("the v2 content digest recomputed over entries + central directory + EOCD matches");
     else r.fail("the v2 content digest does not match the APK as it stands on disk");
 
-    std::vector<uint8_t> n, e;
-    rsaPublicKey(publicKey, n, e, "the v2 public key");
     SHA256 sdHash; sdHash.upd(signedData.data(), signedData.size());
     bool sigOk = false;
     for (const auto& pr : sigPairs)
-        if (pr.first == APKv2::kAlgRsaPkcs1Sha256) sigOk = rsaVerify(sdHash.fin(), pr.second, n, e);
-    if (sigOk) r.pass("the v2 signature over signed-data verified (RSASSA-PKCS1-v1_5 / SHA-256)");
+        if (pr.first == v2Alg) sigOk = verifyHash(v2Pub, sdHash.fin(), pr.second);
+    if (sigOk) r.pass(std::string("the v2 signature over signed-data verified (") +
+                      signAlgName(v2Pub.ec) + ")");
     else r.fail("the v2 signature over signed-data did not verify");
     } // v2Blob
 
@@ -3600,18 +3981,20 @@ bool verify(const std::vector<uint8_t>& b, std::ostream& log) {
         r.pass("the v3 public key is the certificate's SubjectPublicKeyInfo");
     else r.fail("the v3 public key does not match the certificate it carries");
 
+    const PublicKeyInfo v3Pub = publicKeyInfo(v3PublicKey, "the v3 public key");
+    const uint32_t v3Alg = v3Pub.ec ? APKv2::kAlgEcdsaSha256
+                                    : APKv2::kAlgRsaPkcs1Sha256;
     bool v3DigestOk = false;
-    for (const auto& pr : v3DigestPairs) if (pr.first == APKv2::kAlgRsaPkcs1Sha256) v3DigestOk = (pr.second == want);
+    for (const auto& pr : v3DigestPairs) if (pr.first == v3Alg) v3DigestOk = (pr.second == want);
     if (v3DigestOk) r.pass("the v3 content digest recomputed over entries + central directory + EOCD matches");
     else r.fail("the v3 content digest does not match the APK as it stands on disk");
 
-    std::vector<uint8_t> v3n, v3e;
-    rsaPublicKey(v3PublicKey, v3n, v3e, "the v3 public key");
     SHA256 v3sdHash; v3sdHash.upd(v3SignedData.data(), v3SignedData.size());
     bool v3SigOk = false;
     for (const auto& pr : v3SigPairs)
-        if (pr.first == APKv2::kAlgRsaPkcs1Sha256) v3SigOk = rsaVerify(v3sdHash.fin(), pr.second, v3n, v3e);
-    if (v3SigOk) r.pass("the v3 signature over signed-data verified (RSASSA-PKCS1-v1_5 / SHA-256)");
+        if (pr.first == v3Alg) v3SigOk = verifyHash(v3Pub, v3sdHash.fin(), pr.second);
+    if (v3SigOk) r.pass(std::string("the v3 signature over signed-data verified (") +
+                        signAlgName(v3Pub.ec) + ")");
     else r.fail("the v3 signature over signed-data did not verify");
     } // v3Blob
 
@@ -4262,6 +4645,9 @@ int buildApk(const std::string& out, const std::string& pkg, const std::string& 
     }
     phaseLog("assembled "+std::to_string(entries.size())+" ZIP entries");
     const SignSchemes schemes = resolveSignSchemes(minSdk, targetSdk, extras.signSchemes);
+    if (key.ec && schemes.v1 && minSdk < 18)
+        throw Error("build-apk: EC P-256 v1 (JAR) signatures need minSdk >= 18 "
+                    "(Android 4.3); use an RSA key (--key-bits 2048) for older devices");
     if (schemes.v1) {
     std::string mf = "Manifest-Version: 1.0\r\nCreated-By: Aster " + std::string(kVersion) + "\r\n\r\n";
     auto addMF=[&](const std::string& n, const std::vector<uint8_t>& d){ SHA256 s; s.upd(d.data(), d.size()); std::vector<uint8_t> h=s.fin(); mf += "Name: "+n+"\r\nSHA-256-Digest: "+b64(h)+"\r\n\r\n"; };
@@ -4298,6 +4684,7 @@ int buildApk(const std::string& out, const std::string& pkg, const std::string& 
     const std::vector<uint8_t> serial = key.serial;
     const std::vector<uint8_t> sha256oid={0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x01};
     const std::vector<uint8_t> rsaoid={0x2A,0x86,0x48,0x86,0xF7,0x0D,0x01,0x01,0x01};
+    const std::vector<uint8_t> ecoid={0x2A,0x86,0x48,0xCE,0x3D,0x02,0x01};
     const std::vector<uint8_t> dataoid={0x2A,0x86,0x48,0x86,0xF7,0x0D,0x01,0x07,0x01};
     const std::vector<uint8_t> signedoid={0x2A,0x86,0x48,0x86,0xF7,0x0D,0x01,0x07,0x02};
     const std::vector<uint8_t> ctoid={0x2A,0x86,0x48,0x86,0xF7,0x0D,0x01,0x09,0x03};
@@ -4309,11 +4696,11 @@ int buildApk(const std::string& out, const std::string& pkg, const std::string& 
     std::vector<uint8_t> authContent; authContent.insert(authContent.end(), ctAttr.begin(), ctAttr.end()); authContent.insert(authContent.end(), mdAttr.begin(), mdAttr.end());
     std::vector<uint8_t> authSet=derSet(authContent);
     SHA256 sa; sa.upd(authSet.data(), authSet.size()); std::vector<uint8_t> authHash=sa.fin();
-    std::vector<uint8_t> sig=rsaSign(authHash, key);
+    std::vector<uint8_t> sig=signHash(key, authHash);
     std::vector<uint8_t> issuerSerial=derSeq(concat(issuer, derInt(serial)));
     std::vector<uint8_t> A1 = concat(concat(derInt(1), issuerSerial), algId(sha256oid));
     std::vector<uint8_t> B1 = concat(std::vector<uint8_t>{0xA0}, concat(derLen(authContent.size()), authContent));
-    std::vector<uint8_t> C1 = concat(algId(rsaoid), derOctet(sig));
+    std::vector<uint8_t> C1 = concat(algId(key.ec ? ecoid : rsaoid), derOctet(sig));
     std::vector<uint8_t> signerInfo=derSeq(concat(concat(A1, B1), C1));
     std::vector<uint8_t> X1 = concat(derInt(1), derSet(algId(sha256oid)));
     std::vector<uint8_t> Y1 = derSeq(derOID(dataoid));
@@ -4344,8 +4731,11 @@ int buildApk(const std::string& out, const std::string& pkg, const std::string& 
         auto lh=ZIP::localHeader(name, crc, stored.size(), data.size(), method); apk.insert(apk.end(), lh.begin(), lh.end()); apk.insert(apk.end(), stored.begin(), stored.end());
         ZIP::Entry e; e.name=name; e.data=stored; e.crc=crc; e.offset=off; e.method=method; e.rawSize=data.size(); entries.push_back(e);
     };
-    appendSig("META-INF/MANIFEST.MF", mfBytes); appendSig("META-INF/CERT.SF", sfBytes); appendSig("META-INF/CERT.RSA", certRsa);
-    phaseLog("signed v1 (MANIFEST.MF/CERT.SF/CERT.RSA)");
+    // JAR naming: the PKCS#7 file's extension is the signature algorithm
+    // (CERT.RSA / CERT.EC), which is how the v1 verifier finds it.
+    const std::string sigName = key.ec ? "META-INF/CERT.EC" : "META-INF/CERT.RSA";
+    appendSig("META-INF/MANIFEST.MF", mfBytes); appendSig("META-INF/CERT.SF", sfBytes); appendSig(sigName, certRsa);
+    phaseLog("signed v1 (MANIFEST.MF/CERT.SF/" + sigName.substr(9) + ")");
     }
     std::vector<uint8_t> cd;
     for (auto& e : entries) { auto ch=ZIP::centralHeader(e.name, e.crc, e.data.size(), e.rawSize, e.method, e.offset, e.extra); cd.insert(cd.end(), ch.begin(), ch.end()); }
@@ -4584,7 +4974,7 @@ ProjectSpec parseProjectFile(const std::string& path){
         else if(k=="cert") spec.cert=v;
         else if(k=="key-bits"){
             char* end=nullptr; long n=std::strtol(v.c_str(),&end,10);
-            if(!end||*end||(n!=2048&&n!=3072&&n!=4096))throw Error(path+": key-bits must be 2048, 3072 or 4096 (got \""+v+"\")");
+            if(!end||*end||(n!=256&&n!=2048&&n!=3072&&n!=4096))throw Error(path+": key-bits must be 256 (EC P-256) or 2048, 3072, 4096 (RSA) (got \""+v+"\")");
             spec.keyBits=(int)n;
         }
         else if(k=="test"){

@@ -27122,7 +27122,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             std::cerr<<"aster build-t-apk: resources.arsc "
                      <<"pruned (no app resource referenced)\n";
     }
-    SigningKey key=debugKeyFor(projectKeyDir(""),2048);
+    SigningKey key=debugKeyFor(projectKeyDir(""),256);
     // Phase 4: package cache. Deflate + RSA signing + the
     // self-verify round trip were ~300 ms of every hot build
     // for a byte-identical result. The key covers every
@@ -28304,7 +28304,7 @@ int main(int argc,char**argv){
             // scaffold — the build still generates lazily — so it only warns.
             if(apk){
                 try{
-                    debugKeyFor(dir,2048);
+                    debugKeyFor(dir,256);
                 }catch(const std::exception& e){
                     std::cerr<<"aster new: warning: the debug key was not generated ("
                              <<e.what()<<"); the first build will generate it\n";
@@ -29412,7 +29412,7 @@ int main(int argc,char**argv){
         if(cmd=="build-apk"){
             std::string inSo, package, libname, abi="arm64-v8a", label="AsterApp", verName="1.0", emitSo, soSoname, iconPath;
             std::string signMode="debug", keystore, cert, keystoreDir;
-            int minSdk=21, targetSdk=30, verCode=1, keyBits=2048; bool havePkg=false, selfVerify=true;
+            int minSdk=21, targetSdk=30, verCode=1, keyBits=256; bool havePkg=false, selfVerify=true;
             bool labelAsReference=false, debuggable=false, strip=true, verboseApk=false;
             bool compress=true;  // deflate entries; --no-compress = STORED
             std::string signSchemes;  // "" = v1+v2+v3 default
@@ -29517,8 +29517,8 @@ int main(int argc,char**argv){
             if(signMode=="debug"&&(!keystore.empty()||!cert.empty())){
                 std::cerr<<"aster: build-apk: --keystore/--cert are release options; for a debug build put the key in\n"
                          <<"aster: build-apk: <keystore-dir>/.aster/ (see --keystore-dir) or use --sign-mode release\n";return 2;}
-            if(keyBits!=2048&&keyBits!=3072&&keyBits!=4096){
-                std::cerr<<"aster: build-apk: --key-bits must be 2048, 3072 or 4096 (got "<<keyBits<<")\n";return 2;}
+            if(keyBits!=256&&keyBits!=2048&&keyBits!=3072&&keyBits!=4096){
+                std::cerr<<"aster: build-apk: --key-bits must be 256 (EC P-256) or 2048, 3072, 4096 (RSA) (got "<<keyBits<<")\n";return 2;}
             // Resolve the key before doing any work: a missing release key must
             // cost one failed command, not a compiled library and a dead end.
             const SigningKey key = (signMode=="release")
@@ -29604,7 +29604,7 @@ int main(int argc,char**argv){
         // keygen writes the project's debug key without building anything, so
         // that "make me a key" and "build me an APK" stay separate decisions.
         if(cmd=="keygen"){
-            std::string dir; int bits=2048; bool force=false;
+            std::string dir; int bits=256; bool force=false;
             for(int i=2;i<argc;++i){const std::string a=argv[i];
                 auto next=[&]()->const char*{ return (i+1<argc)?argv[++i]:nullptr; };
                 if(a=="--dir"){const char* v=next(); if(!v){std::cerr<<"aster: keygen: --dir requires an argument\n";return 2;} dir=v;}
@@ -29612,10 +29612,10 @@ int main(int argc,char**argv){
                 else if(a.rfind("--dir=",0)==0)dir=a.substr(6);
                 else if(a.rfind("--bits=",0)==0){uint64_t n; if(!parseCliUInt(a.c_str()+7,8192,n)){std::cerr<<"aster: keygen: --bits must be a decimal integer between 0 and 8192 (got \""<<a.substr(7)<<"\")\n";return 2;} bits=(int)n;}
                 else if(a=="--force")force=true;
-                else {std::cerr<<"aster: keygen: unknown option "<<a<<"\naster: keygen usage: aster keygen [--dir DIR] [--bits 2048] [--force]\n";return 2;}
+                else {std::cerr<<"aster: keygen: unknown option "<<a<<"\naster: keygen usage: aster keygen [--dir DIR] [--bits 256] [--force]\n";return 2;}
             }
-            if(bits!=2048&&bits!=3072&&bits!=4096){
-                std::cerr<<"aster: keygen: --bits must be 2048, 3072 or 4096 (got "<<bits<<")\n";return 2;}
+            if(bits!=256&&bits!=2048&&bits!=3072&&bits!=4096){
+                std::cerr<<"aster: keygen: --bits must be 256 (EC P-256) or 2048, 3072, 4096 (RSA) (got "<<bits<<")\n";return 2;}
             return keygenCommand(projectKeyDir(dir),bits,force);
         }
         // verify-apk answers the question an installer asks: is this APK's

@@ -49,7 +49,7 @@ struct ProjectSpec {
     std::string signMode="debug";    // debug | release
     std::string keystore, cert;      // release signing material
     std::string icon;                // apk only; path to a PNG launcher icon, relative to the project dir; empty = built-in
-    int keyBits=2048;                // size of a generated debug key
+    int keyBits=256;                 // generated debug key: 256 = EC P-256 (default), 2048/3072/4096 = RSA
     std::vector<std::string> capabilities;  // `capability <name>` lines: notify | wifi-scan | tts | webview
     std::vector<std::string> sources;
     std::vector<std::string> tests;  // `test <path>` lines
@@ -110,8 +110,11 @@ void apkFastPathRecord(const std::string& sidecarPath, const std::string& target
 std::string apkSidecarJsonEscape(const std::string& s);
 
 struct SigningKey {
-    // PKCS#1 RSAPrivateKey fields, big-endian, minimal width.
+    bool ec = false;                 // false: RSA; true: EC P-256 (user decision 2026-12-16)
+    // PKCS#1 RSAPrivateKey fields, big-endian, minimal width (RSA only).
     std::vector<uint8_t> n, e, d, p, q, dp, dq, qinv;
+    // EC P-256 only: 32-byte private scalar, 65-byte uncompressed public point.
+    std::vector<uint8_t> ecPriv, ecPub;
     std::vector<uint8_t> certDER;    // X.509 certificate carrying the public key
     std::vector<uint8_t> spki;       // SubjectPublicKeyInfo lifted out of certDER
     std::vector<uint8_t> serial;     // certificate serialNumber, for PKCS#7 issuerAndSerialNumber

@@ -57,18 +57,24 @@ test -f "$WORK/proj-a/.aster/debug.crt.pem" || { echo "FAIL: keygen wrote no cer
 # asn1parse is the strict one: it fails on a truncated or mis-framed DER.
 openssl asn1parse -in "$WORK/proj-a/.aster/debug.key.pem" > /dev/null 2>&1 \
     || { echo "FAIL: openssl cannot parse the generated private key"; exit 1; }
-openssl rsa -in "$WORK/proj-a/.aster/debug.key.pem" -check -noout > /dev/null 2>&1 \
-    || { echo "FAIL: openssl rsa -check rejects the generated private key"; exit 1; }
+openssl pkey -in "$WORK/proj-a/.aster/debug.key.pem" -check -noout > /dev/null 2>&1 \
+    || { echo "FAIL: openssl pkey -check rejects the generated private key"; exit 1; }
+# EC P-256 is the generated-key default since 2026-12-16 (user decision);
+# the certificate must be ecdsa-with-SHA256, not sha256WithRSAEncryption.
+openssl pkey -in "$WORK/proj-a/.aster/debug.key.pem" -text -noout 2>/dev/null | grep -qi 'prime256v1\|NIST P-256' \
+    || { echo "FAIL: generated debug key is not EC P-256"; exit 1; }
+openssl x509 -in "$WORK/proj-a/.aster/debug.crt.pem" -noout -text 2>/dev/null | grep -q 'ecdsa-with-SHA256' \
+    || { echo "FAIL: generated certificate is not ecdsa-with-SHA256"; exit 1; }
 openssl x509 -in "$WORK/proj-a/.aster/debug.crt.pem" -noout > /dev/null 2>&1 \
     || { echo "FAIL: openssl cannot parse the generated certificate"; exit 1; }
 # the key really is the one in the certificate
-KA=$(openssl rsa -in "$WORK/proj-a/.aster/debug.key.pem" -pubout 2>/dev/null | openssl sha256)
+KA=$(openssl pkey -in "$WORK/proj-a/.aster/debug.key.pem" -pubout 2>/dev/null | openssl sha256)
 CA=$(openssl x509 -in "$WORK/proj-a/.aster/debug.crt.pem" -noout -pubkey | openssl sha256)
 [ "$KA" = "$CA" ] || { echo "FAIL: certificate does not carry the generated public key"; exit 1; }
 # and it must not be committed by accident
 grep -q '^\*$' "$WORK/proj-a/.aster/.gitignore" \
     || { echo "FAIL: the key directory does not ignore itself"; exit 1; }
-echo "PASS: keygen produced a 2048-bit RSA key + certificate openssl accepts"
+echo "PASS: keygen produced an EC P-256 key + certificate openssl accepts"
 
 echo "[2/10] keygen refuses to overwrite without --force, and honours --force"
 if "$ASTER_BIN" keygen --dir "$WORK/proj-a" > /dev/null 2>&1; then
@@ -84,17 +90,17 @@ rm -rf "$WORK/proj-b" && mkdir -p "$WORK/proj-b"
 "$ASTER_BIN" build-apk "$SO" -o "$WORK/b1.apk" --package com.aster.b --libname b \
     --keystore-dir "$WORK/proj-b" > /dev/null 2>"$WORK/b1.err"
 test -f "$WORK/proj-b/.aster/debug.key.pem" || { echo "FAIL: debug build did not create a project key"; exit 1; }
-K1=$(openssl rsa -in "$WORK/proj-b/.aster/debug.key.pem" -pubout 2>/dev/null | openssl sha256)
+K1=$(openssl pkey -in "$WORK/proj-b/.aster/debug.key.pem" -pubout 2>/dev/null | openssl sha256)
 "$ASTER_BIN" build-apk "$SO" -o "$WORK/b2.apk" --package com.aster.b --libname b \
     --keystore-dir "$WORK/proj-b" > /dev/null
-K2=$(openssl rsa -in "$WORK/proj-b/.aster/debug.key.pem" -pubout 2>/dev/null | openssl sha256)
+K2=$(openssl pkey -in "$WORK/proj-b/.aster/debug.key.pem" -pubout 2>/dev/null | openssl sha256)
 [ "$K1" = "$K2" ] || { echo "FAIL: a second debug build replaced the project key"; exit 1; }
 "$ASTER_BIN" verify-apk "$WORK/b1.apk" > /dev/null
 "$ASTER_BIN" verify-apk "$WORK/b2.apk" > /dev/null
 echo "PASS: debug builds reuse one generated per-project key, both APKs verify"
 
 echo "[4/10] two projects get two different keys"
-KA2=$(openssl rsa -in "$WORK/proj-a/.aster/debug.key.pem" -pubout 2>/dev/null | openssl sha256)
+KA2=$(openssl pkey -in "$WORK/proj-a/.aster/debug.key.pem" -pubout 2>/dev/null | openssl sha256)
 [ "$KA2" != "$K1" ] || { echo "FAIL: two projects share one debug key"; exit 1; }
 echo "PASS: project A and project B have distinct debug keys"
 
@@ -137,6 +143,32 @@ if 'Aster Dev Signing Key' in out:
     print('FAIL: the release APK is signed with an Aster-generated key'); sys.exit(1)
 PY
 echo "PASS: release APK is signed with the developer's key and verifies"
+echo "[6b/10] --sign-mode release signs with an openssl-made EC P-256 key"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+    -keyout "$WORK/release/ec.key.pem" -out "$WORK/release/ec.crt.pem" \
+    -days 3650 -nodes -subj "/O=Aster Signing Test/CN=EC Release Key" \
+    -sha256 > /dev/null 2>&1
+"$ASTER_BIN" build-apk "$SO" -o "$WORK/rel-ec.apk" --package com.aster.r --libname r \
+    --sign-schemes 1,2,3 \
+    --sign-mode release --keystore "$WORK/release/ec.key.pem" --cert "$WORK/release/ec.crt.pem" > /dev/null
+"$ASTER_BIN" verify-apk "$WORK/rel-ec.apk" > "$WORK/rel-ec.verify"
+grep -q 'CERT.EC' "$WORK/rel-ec.verify" \
+    || { echo "FAIL: EC v1 signature is not in META-INF/CERT.EC"; cat "$WORK/rel-ec.verify"; exit 1; }
+grep -q 'ECDSA P-256' "$WORK/rel-ec.verify" \
+    || { echo "FAIL: verify-apk does not report ECDSA P-256"; cat "$WORK/rel-ec.verify"; exit 1; }
+python3 - <<'PY'
+import os, subprocess, zipfile
+z = zipfile.ZipFile(os.environ["TMPD"]+"/aster-signing/rel-ec.apk")
+assert 'META-INF/CERT.EC' in z.namelist(), z.namelist()
+assert 'META-INF/CERT.RSA' not in z.namelist(), z.namelist()
+open(os.environ["TMPD"]+"/aster-signing/rel-ec.p7", 'wb').write(z.read('META-INF/CERT.EC'))
+out = subprocess.run(['openssl', 'pkcs7', '-in', os.environ["TMPD"]+"/aster-signing/rel-ec.p7",
+                      '-inform', 'DER', '-print_certs', '-noout'],
+                     capture_output=True, text=True).stdout
+assert 'EC Release Key' in out, out
+PY
+echo "PASS: EC release APK carries CERT.EC and verifies"
+
 
 echo "[7/10] a key and a certificate that do not match are rejected"
 if "$ASTER_BIN" build-apk "$SO" -o "$WORK/mismatch.apk" --package com.aster.r --libname r \
@@ -259,8 +291,16 @@ spec.loader.exec_module(v)
 # The subject assertion uses the debug APK: the release APK in this suite is
 # signed with an openssl-made key whose CN is deliberately not ours.
 dbg = zipfile.ZipFile(sys.argv[1])
-assert v._pkcs7_cert_cn(dbg.read('META-INF/CERT.RSA')) == 'Aster Dev Signing Key', \
-    v._pkcs7_cert_cn(dbg.read('META-INF/CERT.RSA'))
+assert 'META-INF/CERT.EC' in dbg.namelist(), dbg.namelist()
+assert v._pkcs7_cert_cn(dbg.read('META-INF/CERT.EC')) == 'Aster Dev Signing Key', \
+    v._pkcs7_cert_cn(dbg.read('META-INF/CERT.EC'))
+# the in-process verifier must also accept the EC signature and reject
+# a flipped byte of it
+ec = dbg.read('META-INF/CERT.EC')
+ec_sf = dbg.read('META-INF/CERT.SF')
+assert v._pkcs7_verify(ec, ec_sf)[0], 'the EC v1 signature did not verify in-process'
+bad_ec = bytearray(ec); bad_ec[-1] ^= 0xFF
+assert not v._pkcs7_verify(bytes(bad_ec), ec_sf)[0], 'a flipped EC signature byte still verified'
 z = zipfile.ZipFile(sys.argv[2])
 rsa = z.read('META-INF/CERT.RSA')
 sf = z.read('META-INF/CERT.SF')

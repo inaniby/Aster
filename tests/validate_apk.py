@@ -421,7 +421,8 @@ def validate(path, want_pkg=None, want_lib=None, want_abi="arm64-v8a", want_labe
     # together or not at all; [5]/[6] verify what is present and
     # [6] judges the set against the manifest minSdk.
     v1_files = [m for m in ("META-INF/MANIFEST.MF", "META-INF/CERT.SF",
-                            "META-INF/CERT.RSA") if m in names]
+                            "META-INF/CERT.RSA", "META-INF/CERT.EC")
+                if m in names]
     if len(v1_files) == 3:
         ok("META-INF v1 signature files present")
     elif v1_files:
@@ -877,9 +878,9 @@ def validate(path, want_pkg=None, want_lib=None, want_abi="arm64-v8a", want_labe
                 ok("%d distinct colours, %d opaque (plate + glyph), %d transparent"
                    % (len(colours), len(opaque), len(colours) - len(opaque)))
 
-    v1_present = all(m in names for m in
-                     ("META-INF/MANIFEST.MF", "META-INF/CERT.SF",
-                      "META-INF/CERT.RSA"))
+    sig_name = _v1_sig_name(data)
+    v1_present = sig_name is not None and all(
+        m in names for m in ("META-INF/MANIFEST.MF", "META-INF/CERT.SF"))
     if v1_present:
         print("[5] APK v1 (JAR) signature")
         # [5a] MANIFEST.MF per-entry digests
@@ -936,19 +937,19 @@ def validate(path, want_pkg=None, want_lib=None, want_abi="arm64-v8a", want_labe
         # install, say) the signature is still verified and the missing tool is
         # reported as a skip instead of as a failure of the APK.
         try:
-            vres = _pkcs7_verify(data["META-INF/CERT.RSA"], data["META-INF/CERT.SF"])
+            vres = _pkcs7_verify(data[sig_name], data["META-INF/CERT.SF"])
             if not vres[0]:
-                allok = fail("CERT.RSA PKCS#7 signature did not verify: %s" % vres[1])
+                allok = fail("%s PKCS#7 signature did not verify: %%s" % sig_name.split("/")[1] % vres[1])
             else:
-                ok("CERT.RSA PKCS#7 signature over CERT.SF verified in-process "
-                   "(RSASSA-PKCS1-v1_5, SHA-256, stdlib only)%s" % vres[2])
+                ok("%s PKCS#7 signature over CERT.SF verified in-process "
+                   "(SHA-256, stdlib only)%s" % (sig_name.split("/")[1], vres[2]))
         except Exception as e:
-            allok = fail("CERT.RSA could not be verified in-process: %r" % e)
+            allok = fail("%s could not be verified in-process: %r" % (sig_name, e))
 
         # [5d] cert subject -- read out of the certificate itself, then confirmed
         # by openssl when openssl is there.
         try:
-            cn = _pkcs7_cert_cn(data["META-INF/CERT.RSA"])
+            cn = _pkcs7_cert_cn(data[sig_name])
             if cn == "Aster Dev Signing Key":
                 ok("embedded cert subject CN=%s" % cn)
             else:
@@ -962,15 +963,15 @@ def validate(path, want_pkg=None, want_lib=None, want_abi="arm64-v8a", want_labe
                  "in-process; install openssl (`pkg install openssl`) for a second opinion")
         else:
             with tempfile.TemporaryDirectory() as td:
-                rsa_p = os.path.join(td, "CERT.RSA")
+                rsa_p = os.path.join(td, sig_name.split("/")[1])
                 sf_p = os.path.join(td, "CERT.SF")
-                open(rsa_p, "wb").write(data["META-INF/CERT.RSA"])
+                open(rsa_p, "wb").write(data[sig_name])
                 open(sf_p, "wb").write(data["META-INF/CERT.SF"])
                 r = sh("openssl smime -verify -noverify -inform DER -in '%s' -content '%s'" % (rsa_p, sf_p))
                 if r.returncode != 0:
                     allok = fail("openssl smime -verify failed:\n" + r.stderr)
                 else:
-                    ok("CERT.RSA PKCS#7 signature over CERT.SF verified (openssl smime -verify)")
+                    ok("%s PKCS#7 signature over CERT.SF verified (openssl smime -verify)" % sig_name.split("/")[1])
                 subj = sh("openssl pkcs7 -inform DER -in '%s' -print_certs 2>/dev/null | openssl x509 -noout -subject 2>/dev/null" % rsa_p)
                 if "Aster Dev Signing Key" in subj.stdout:
                     ok("openssl agrees on the cert subject: %s" % subj.stdout.strip())
@@ -999,7 +1000,7 @@ def validate(path, want_pkg=None, want_lib=None, want_abi="arm64-v8a", want_labe
                     n = der_node(b, p)
                     out.append(n); p = n[2] + n[3]
                 return out
-            rsa = data["META-INF/CERT.RSA"]
+            rsa = data[sig_name]
             try:
                 ci = der_node(rsa, 0)                                   # ContentInfo SEQ
                 ctx = [n for n in kids(rsa, ci) if n[0] == 0xA0][0]     # [0] { SignedData }
@@ -1010,6 +1011,14 @@ def validate(path, want_pkg=None, want_lib=None, want_abi="arm64-v8a", want_labe
                 si_set = [n for n in sd_kids if n[0] == 0x31][-1]       # SignerInfos SET (last child)
                 si = der_node(rsa, si_set[2])                           # SignerInfo SEQ (single signer)
                 sig_oct = [n for n in kids(rsa, si) if n[0] == 0x04][-1]  # encryptedDigest OCTET STRING
+                if sig_name.endswith(".EC"):
+                    # ECDSA signature is a DER SEQUENCE of two P-256
+                    # integers: 68..72 bytes, never modulus-wide.
+                    if 68 <= sig_oct[3] <= 72:
+                        ok("embedded ECDSA signature is DER-shaped: %d bytes" % sig_oct[3])
+                    else:
+                        allok = fail("embedded ECDSA signature is %d bytes, want 68..72" % sig_oct[3])
+                    raise _EcWidthChecked
                 # modulus width from the certificate's subjectPublicKey BIT STRING
                 def find_bitstring(node):
                     if node[0] == 0x03: return node
@@ -1029,6 +1038,8 @@ def validate(path, want_pkg=None, want_lib=None, want_abi="arm64-v8a", want_labe
                 else:
                     allok = fail("embedded RSA signature is %d bytes but the modulus is %d bytes "
                                  "(leading zero bytes were stripped)" % (sig_oct[3], len(mod)))
+            except _EcWidthChecked:
+                pass
             except Exception as e:
                 allok = fail("could not structurally verify signature width: %r" % e)
 
@@ -1051,6 +1062,11 @@ V2_BLOCK_ID = 0x7109871a
 V3_BLOCK_ID = 0xf05368c0
 V31_BLOCK_ID = 0x1b93ad61
 ALG_RSA_PKCS1_SHA256 = 0x0103
+ALG_ECDSA_SHA256 = 0x0201
+
+
+class _EcWidthChecked(Exception):
+    pass
 DIGEST_INFO_SHA256 = bytes([0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48,
                             0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20])
 
@@ -1125,6 +1141,104 @@ def _pkcs1_v15_verify(n, e, signed_data, sig):
     return True, "ok"
 
 
+# EC P-256 (secp256r1), the generated-key default since 2026-12-16.
+# Pure-Python affine math is fine for a verifier (a handful of signatures).
+_EC_P = 0xffffffff00000001000000000000000000000000ffffffffffffffffffffffff
+_EC_B = 0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b
+_EC_G = (0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296,
+         0x4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5)
+_EC_N = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551
+_OID_EC_PUBKEY = bytes([0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01])
+_OID_PRIME256V1 = bytes([0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07])
+
+
+def _ec_add(P, Q):
+    if P is None:
+        return Q
+    if Q is None:
+        return P
+    x1, y1 = P
+    x2, y2 = Q
+    if x1 == x2 and (y1 + y2) % _EC_P == 0:
+        return None
+    if P == Q:
+        lam = (3 * x1 * x1 - 3) * pow(2 * y1, -1, _EC_P) % _EC_P
+    else:
+        lam = (y2 - y1) * pow(x2 - x1, -1, _EC_P) % _EC_P
+    x3 = (lam * lam - x1 - x2) % _EC_P
+    return x3, (lam * (x1 - x3) - y1) % _EC_P
+
+
+def _ec_mul(k, P):
+    R = None
+    while k:
+        if k & 1:
+            R = _ec_add(R, P)
+        P = _ec_add(P, P)
+        k >>= 1
+    return R
+
+
+def _spki_info(spki):
+    """-> ('rsa', n, e) or ('ec', x, y); raises ValueError otherwise."""
+    seq = _der_at(spki, 0)
+    kids = _der_kids(spki, seq)
+    alg_oids = [spki[k[2]:k[2] + k[3]] for k in _der_kids(spki, kids[0])
+                if k[0] == 0x06]
+    if _OID_EC_PUBKEY in alg_oids:
+        if _OID_PRIME256V1 not in alg_oids:
+            raise ValueError("EC public key is not prime256v1")
+        bits = kids[1]
+        point = spki[bits[2] + 1:bits[2] + bits[3]]
+        if len(point) != 65 or point[0] != 0x04:
+            raise ValueError("EC public key is not an uncompressed point")
+        x = int.from_bytes(point[1:33], "big")
+        y = int.from_bytes(point[33:65], "big")
+        if (y * y - (x * x * x - 3 * x + _EC_B)) % _EC_P != 0:
+            raise ValueError("EC public key point is not on P-256")
+        return ("ec", x, y)
+    n, e = _rsa_pubkey(spki)
+    return ("rsa", n, e)
+
+
+def _ecdsa_verify(point, signed_data, sig):
+    """True iff sig is a DER ECDSA P-256 / SHA-256 signature over signed_data."""
+    seq = _der_at(sig, 0)
+    if seq is None or seq[0] != 0x30 or seq[2] + seq[3] != len(sig):
+        return False, "ECDSA signature is not a DER SEQUENCE"
+    kids = _der_kids(sig, seq)
+    if len(kids) != 2 or kids[0][0] != 0x02 or kids[1][0] != 0x02:
+        return False, "ECDSA signature is not SEQUENCE of two INTEGERs"
+    r = int.from_bytes(sig[kids[0][2]:kids[0][2] + kids[0][3]], "big")
+    s_ = int.from_bytes(sig[kids[1][2]:kids[1][2] + kids[1][3]], "big")
+    if not (1 <= r < _EC_N and 1 <= s_ < _EC_N):
+        return False, "ECDSA r/s out of range"
+    z = int.from_bytes(hashlib.sha256(signed_data).digest(), "big") % _EC_N
+    w = pow(s_, -1, _EC_N)
+    P = _ec_add(_ec_mul(z * w % _EC_N, _EC_G), _ec_mul(r * w % _EC_N, point))
+    if P is None or P[0] % _EC_N != r:
+        return False, "ECDSA signature does not verify"
+    return True, "ok"
+
+
+def _verify_sig(spki, signed_data, sig):
+    """-> (good, why, description) for either signing algorithm."""
+    info = _spki_info(spki)
+    if info[0] == "ec":
+        good, why = _ecdsa_verify((info[1], info[2]), signed_data, sig)
+        return good, why, "ECDSA P-256 / SHA-256"
+    good, why = _pkcs1_v15_verify(info[1], info[2], signed_data, sig)
+    return good, why, "RSASSA-PKCS1-v1_5 / SHA-256"
+
+
+def _v1_sig_name(data):
+    """The PKCS#7 entry name present, or None (JAR naming: CERT.RSA/CERT.EC)."""
+    for name in ("META-INF/CERT.RSA", "META-INF/CERT.EC"):
+        if name in data:
+            return name
+    return None
+
+
 # ---------------------------------------------------------------- PKCS#7 (v1 JAR)
 # The v1 signature is a PKCS#7 SignedData in META-INF/CERT.RSA. Verifying it
 # needs no external tool: the signer's certificate rides inside the blob, so its
@@ -1190,7 +1304,7 @@ def _pkcs7_verify(b, content):
     -> (True, note, extra) or (False, why, '')."""
     sd = _pkcs7_signed_data(b)
     sd_kids = _der_kids(b, sd)
-    n, e = _rsa_pubkey(_cert_spki(_pkcs7_cert(b)))
+    spki = _cert_spki(_pkcs7_cert(b))
     si = _der_at(b, [k for k in sd_kids if k[0] == 0x31][-1][2])   # SignerInfos: the last SET
     si_kids = _der_kids(b, si)
     # digestAlgorithm must be SHA-256. A PKCS#7 blob names the digest algorithm
@@ -1225,7 +1339,7 @@ def _pkcs7_verify(b, content):
         extra = "; signedAttrs messageDigest == SHA-256(CERT.SF)"
     else:
         signed = content
-    good, why = _pkcs1_v15_verify(n, e, signed, sig)
+    good, why, _desc = _verify_sig(spki, signed, sig)
     return (True, "ok", extra) if good else (False, why, "")
 
 
@@ -1328,18 +1442,20 @@ def validate_v3(v3, want, allok):
     if spki != public_key:
         return fail("v3 public key does not match the certificate's SubjectPublicKeyInfo "
                     "(%d vs %d bytes)" % (len(public_key), len(spki))), None
-    n, e = _rsa_pubkey(spki)
-    ok("v3 public key == the certificate's SubjectPublicKeyInfo (RSA-%d, e=%d)" % (n.bit_length(), e))
-    if len(sig_list) != 1 or sig_list[0][0] != ALG_RSA_PKCS1_SHA256:
-        return fail("expected a single 0x0103 (RSASSA-PKCS1-v1_5 / SHA-256) v3 signature, got %r"
-                    % [hex(a) for a, _ in sig_list]), None
-    good, why = _pkcs1_v15_verify(n, e, signed_data, sig_list[0][1])
+    info = _spki_info(spki)
+    want_alg = ALG_ECDSA_SHA256 if info[0] == "ec" else ALG_RSA_PKCS1_SHA256
+    ok("v3 public key == the certificate's SubjectPublicKeyInfo (%s)"
+       % ("EC P-256" if info[0] == "ec" else "RSA-%d, e=%d" % (info[1].bit_length(), info[2])))
+    if len(sig_list) != 1 or sig_list[0][0] != want_alg:
+        return fail("expected a single %#06x v3 signature, got %r"
+                    % (want_alg, [hex(a) for a, _ in sig_list])), None
+    good, why, desc = _verify_sig(spki, signed_data, sig_list[0][1])
     if not good:
         return fail("v3 signature over signed-data did not verify: %s" % why), None
-    ok("v3 signature verified: RSASSA-PKCS1-v1_5 over SHA-256(signed-data), %d-bit modulus" % n.bit_length())
-    got = dict((a, v) for a, v in dig_list).get(ALG_RSA_PKCS1_SHA256)
+    ok("v3 signature verified: %s over SHA-256(signed-data)" % desc)
+    got = dict((a, v) for a, v in dig_list).get(want_alg)
     if got is None:
-        return fail("no 0x0103 content digest in the v3 signed-data"), None
+        return fail("no %#06x content digest in the v3 signed-data" % want_alg), None
     if got != want:
         return fail("v3 CHUNKED_SHA256 content digest mismatch: block has %s, recomputed %s"
                     % (got.hex(), want.hex())), None
@@ -1355,7 +1471,7 @@ def validate_v2(raw, data, allok, min_sdk=None, target_sdk=None):
     # Central Directory begins, and both uint64 size fields must agree.
     mi = raw.rfind(V2_MAGIC)
     if mi < 0:
-        if "META-INF/CERT.RSA" in data:
+        if _v1_sig_name(data) is not None:
             if min_sdk is not None and min_sdk >= 24:
                 return fail("minSdk %d needs a v2%s pair, but there is no "
                             "APK Signing Block (v1-only package)"
@@ -1406,7 +1522,7 @@ def validate_v2(raw, data, allok, min_sdk=None, target_sdk=None):
         return fail("ID-value pairs do not fill the Signing Block exactly")
     if V31_BLOCK_ID in seen:
         return fail("unexpected v3.1 block present (Aster never emits v3.1)")
-    v1 = "META-INF/CERT.RSA" in data
+    v1 = _v1_sig_name(data) is not None
     if v2 is None and v3 is None:
         return fail("Signing Block carries neither a v2 (0x7109871a) nor a v3 "
                     "(0xf05368c0) pair")
@@ -1497,17 +1613,19 @@ def validate_v2(raw, data, allok, min_sdk=None, target_sdk=None):
     if spki != public_key:
         return fail("v2 public key does not match the certificate's SubjectPublicKeyInfo "
                     "(%d vs %d bytes)" % (len(public_key), len(spki)))
-    n, e = _rsa_pubkey(spki)
-    ok("v2 public key == the certificate's SubjectPublicKeyInfo (RSA-%d, e=%d)" % (n.bit_length(), e))
+    info = _spki_info(spki)
+    want_alg = ALG_ECDSA_SHA256 if info[0] == "ec" else ALG_RSA_PKCS1_SHA256
+    ok("v2 public key == the certificate's SubjectPublicKeyInfo (%s)"
+       % ("EC P-256" if info[0] == "ec" else "RSA-%d, e=%d" % (info[1].bit_length(), info[2])))
 
     # [6d] verify the signature over signed data
-    if len(sig_list) != 1 or sig_list[0][0] != ALG_RSA_PKCS1_SHA256:
-        return fail("expected a single 0x0103 (RSASSA-PKCS1-v1_5 / SHA-256) signature, got %r"
-                    % [hex(a) for a, _ in sig_list])
-    good, why = _pkcs1_v15_verify(n, e, signed_data, sig_list[0][1])
+    if len(sig_list) != 1 or sig_list[0][0] != want_alg:
+        return fail("expected a single %#06x signature, got %r"
+                    % (want_alg, [hex(a) for a, _ in sig_list]))
+    good, why, desc = _verify_sig(spki, signed_data, sig_list[0][1])
     if not good:
         return fail("v2 signature over signed-data did not verify: %s" % why)
-    ok("v2 signature verified: RSASSA-PKCS1-v1_5 over SHA-256(signed-data), %d-bit modulus" % n.bit_length())
+    ok("v2 signature verified: %s over SHA-256(signed-data)" % desc)
 
     # [6e] recompute the content digest
     eocd_off = raw.rfind(b"PK\x05\x06")
@@ -1522,9 +1640,9 @@ def validate_v2(raw, data, allok, min_sdk=None, target_sdk=None):
     eocd_for_digest = bytearray(eocd)
     eocd_for_digest[16:20] = struct.pack("<I", sb_start)
     want = _chunked_sha256([raw[:sb_start], cd, bytes(eocd_for_digest)])
-    got = dict((a, v) for a, v in dig_list).get(ALG_RSA_PKCS1_SHA256)
+    got = dict((a, v) for a, v in dig_list).get(want_alg)
     if got is None:
-        return fail("no 0x0103 content digest in the v2 signed-data")
+        return fail("no %#06x content digest in the v2 signed-data" % want_alg)
     if got != want:
         return fail("v2 CHUNKED_SHA256 content digest mismatch: block has %s, recomputed %s"
                     % (got.hex(), want.hex()))
@@ -1567,7 +1685,7 @@ def _validate_cross_scheme(data, v1, has_v2, has_v3, v2_cert, v3_cert,
                     "without detection" % (declared, want_declared))
     ok("CERT.SF declares X-Android-APK-Signed: %s -- stripping a "
        "declared block is detectable" % ",".join(want_declared))
-    rsa = data["META-INF/CERT.RSA"]
+    rsa = data[_v1_sig_name(data)]
     ci = _der_at(rsa, 0)
     ctx = [k for k in _der_kids(rsa, ci) if k[0] == 0xA0][0]
     sd = _der_at(rsa, ctx[2])
@@ -1576,7 +1694,7 @@ def _validate_cross_scheme(data, v1, has_v2, has_v3, v2_cert, v3_cert,
     v1_cert = rsa[_der_kids(rsa, z)[0][1]:_der_kids(rsa, z)[0][2] + _der_kids(rsa, z)[0][3]]
     for name, cert in (("v2", v2_cert), ("v3", v3_cert)):
         if cert is not None and cert != v1_cert:
-            return fail("the v1 (CERT.RSA) and %s certificates differ: "
+            return fail("the v1 and %s certificates differ: "
                         "signed with different keys" % name)
     ok("present schemes share one certificate (%d bytes)"
        % len(v1_cert))

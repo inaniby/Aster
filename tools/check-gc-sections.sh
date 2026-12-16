@@ -154,6 +154,7 @@ OLD_NO_DEFAULTEVENTS=0
 OLD_NO_RUNTIMESLIM=0
 OLD_NO_ONDEMAND=0
 OLD_NO_SIZE2=0
+OLD_NO_EC=0
 if [ -n "${ASTER_OLD:-}" ]; then
     if ! "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--no-gc-sections"; then
         OLD_NO_NATIVE_GC=1
@@ -287,6 +288,13 @@ if [ -n "${ASTER_OLD:-}" ]; then
     # is the capability probe.
     if ! grep -aq "ADRP Rd / ADD Rd,Rd" "$ASTER_OLD"; then
         OLD_NO_SIZE2=1
+    fi
+    # EC P-256 signing (section 34, 2026-12-16): generated debug
+    # keys are EC P-256 (v1 CERT.EC, v2/v3 algorithm 0x0201);
+    # RSA keys remain readable. The EC-only diagnostic string is
+    # the capability probe.
+    if ! grep -aq "only EC P-256 (prime256v1)" "$ASTER_OLD"; then
+        OLD_NO_EC=1
     fi
 fi
 
@@ -3448,7 +3456,8 @@ names = z.namelist()
 print("v1_entries", sum(1 for n in names
                         if n in ("META-INF/MANIFEST.MF",
                                  "META-INF/CERT.SF",
-                                 "META-INF/CERT.RSA")))
+                                 "META-INF/CERT.RSA",
+                                 "META-INF/CERT.EC")))
 d = z.read([n for n in names if n.endswith(".so")][0])
 print("so_size", len(d))
 print("cache_slot_str", 1 if b"jni cache slot" in d else 0)
@@ -3674,7 +3683,8 @@ names = z.namelist()
 print("v1_entries", sum(1 for n in names
                         if n in ("META-INF/MANIFEST.MF",
                                  "META-INF/CERT.SF",
-                                 "META-INF/CERT.RSA")))
+                                 "META-INF/CERT.RSA",
+                                 "META-INF/CERT.EC")))
 d = z.read([n for n in names if n.endswith(".so")][0])
 print("so_size", len(d))
 shoff = struct.unpack_from("<Q", d, 0x28)[0]
@@ -3780,6 +3790,125 @@ PYEOF
     [ "$NEW_SIZE" -lt "$OLD_SIZE" ] \
         || fail "size2 package not smaller than old"
     pass "old binary: spill/reload pairs + full GNU hash + larger package (old-fail shape)"
+fi
+
+# --- 34. EC P-256 signing (2026-12-16) -----------------------
+# User decision: generated signing keys are EC P-256, still
+# v1+v2+v3 full triple sign (signing itself is not cut). Each
+# scheme carries its own certificate + signature copy, so the
+# smaller EC certificate (~360 B vs ~840 B) and DER signature
+# (~71 B vs 256 B) shrink the package by roughly 1.8 KB.
+# Format facts derived independently from apksigner output
+# (2026-12-16): v1 PKCS#7 lives in META-INF/CERT.EC with
+# SignerInfo algorithm id-ecPublicKey; v2/v3 digest+signature
+# algorithm ID is 0x0201 (ECDSA/SHA-256) with a DER signature.
+# RSA keys (existing debug keys, release keys, explicit
+# --key-bits 2048/3072/4096) must keep working -- section 25
+# builds with the ambient key and signing-checks covers both.
+# Old-fail: a pre-EC binary generates an RSA key in a fresh key
+# directory (CERT.RSA, algorithm 0x0103, larger package).
+cat > "$WORK/ecprobe.py" <<'PYEOF'
+import struct, sys, zipfile
+path = sys.argv[1]
+data = open(path, 'rb').read()
+z = zipfile.ZipFile(path)
+names = z.namelist()
+print("cert_ec", 1 if "META-INF/CERT.EC" in names else 0)
+print("cert_rsa", 1 if "META-INF/CERT.RSA" in names else 0)
+eocd = data.rfind(b'PK\x05\x06')
+cd = struct.unpack('<I', data[eocd+16:eocd+20])[0]
+size = struct.unpack('<Q', data[cd-24:cd-16])[0]
+start = cd - (size + 8)
+off = start + 8
+algs = []
+cert_len = 0
+def lp(d, p):
+    n = struct.unpack_from('<I', d, p)[0]
+    return d[p+4:p+4+n], p+4+n
+while off < cd - 24:
+    pairlen = struct.unpack('<Q', data[off:off+8])[0]
+    pid = struct.unpack('<I', data[off+8:off+12])[0]
+    val = data[off+12:off+8+pairlen]
+    if pid in (0x7109871a, 0xf05368c0):
+        signers, _ = lp(val, 0)
+        signer, _ = lp(signers, 0)
+        sd, q = lp(signer, 0)
+        if pid == 0xf05368c0:
+            q += 8
+        sigs, q = lp(signer, q)
+        digs, r = lp(sd, 0)
+        certs, r = lp(sd, r)
+        cert, _ = lp(certs, 0)
+        cert_len = len(cert)
+        for blob in (digs, sigs):
+            p = 0
+            while p < len(blob):
+                el, p = lp(blob, p)
+                algs.append(struct.unpack_from('<I', el, 0)[0])
+    off += pairlen + 8
+print("algs", ",".join(hex(a) for a in sorted(set(algs))))
+print("cert_len", cert_len)
+PYEOF
+mkdir -p "$WORK/eckeys"
+ASTER_KEY_DIR="$WORK/eckeys" "$ASTER" build-t-apk --carrier activity \
+    --placeholder-externals --runtime-dir "$REPO/src/runtime" \
+    --package com.example.perfrestprobe --label perfrestprobe \
+    --so-name perfrestprobe $STDLIB79 \
+    "$WORK/perfrestprobe.t" \
+    -o "$WORK/ec-activity.apk" \
+    > "$WORK/ec-activity.out" 2>&1 \
+    || { cat "$WORK/ec-activity.out"; fail "ec activity build"; }
+"$ASTER" verify-t-apk "$WORK/ec-activity.apk" \
+    > "$WORK/ec-activity.verify" 2>&1 \
+    || { cat "$WORK/ec-activity.verify"; fail "ec activity verify-t-apk"; }
+"$ASTER" verify-apk "$WORK/ec-activity.apk" \
+    > "$WORK/ec-activity.verifyapk" 2>&1 \
+    || { cat "$WORK/ec-activity.verifyapk"; fail "ec activity verify-apk"; }
+grep -q "CERT.EC" "$WORK/ec-activity.verifyapk" \
+    || fail "verify-apk does not name CERT.EC"
+grep -q "ECDSA P-256" "$WORK/ec-activity.verifyapk" \
+    || fail "verify-apk does not report ECDSA P-256"
+python3 "$WORK/ecprobe.py" "$WORK/ec-activity.apk" > "$WORK/ec-activity.probe"
+cat "$WORK/ec-activity.probe"
+python3 - "$WORK/ec-activity.probe" <<'PYEOF'
+import sys
+facts = {}
+for line in open(sys.argv[1]):
+    p = line.split()
+    facts[p[0]] = p[1:]
+assert facts["cert_ec"] == ["1"], facts
+assert facts["cert_rsa"] == ["0"], facts
+assert facts["algs"] == ["0x201"], facts
+assert int(facts["cert_len"][0]) < 500, facts
+print("ec facts ok")
+PYEOF
+pass "ec signing: CERT.EC + v2/v3 alg 0x0201 + small certificate, verify PASS"
+if [ -n "${ASTER_OLD:-}" ] && [ "$OLD_NO_EC" -eq 1 ]; then
+    mkdir -p "$WORK/rsakeys"
+    ASTER_KEY_DIR="$WORK/rsakeys" "$ASTER_OLD" build-t-apk \
+        --carrier activity \
+        --placeholder-externals --runtime-dir "$REPO/src/runtime" \
+        --package com.example.perfrestprobe --label perfrestprobe \
+        --so-name perfrestprobe $STDLIB79 \
+        "$WORK/perfrestprobe.t" \
+        -o "$WORK/ec-old.apk" \
+        > "$WORK/ec-old.out" 2>&1 \
+        || { cat "$WORK/ec-old.out"; fail "old ec build"; }
+    python3 "$WORK/ecprobe.py" "$WORK/ec-old.apk" > "$WORK/ec-old.probe"
+    cat "$WORK/ec-old.probe"
+    python3 - "$WORK/ec-old.probe" <<'PYEOF'
+import sys
+facts = {}
+for line in open(sys.argv[1]):
+    p = line.split()
+    facts[p[0]] = p[1:]
+assert facts["cert_ec"] == ["0"], facts
+assert facts["cert_rsa"] == ["1"], facts
+assert facts["algs"] == ["0x103"], facts
+assert int(facts["cert_len"][0]) > 700, facts
+print("old ec facts ok")
+PYEOF
+    pass "old binary: RSA CERT.RSA + alg 0x0103 + large certificate (old-fail shape)"
 fi
 
 echo "ALL PASS: check-gc-sections"
