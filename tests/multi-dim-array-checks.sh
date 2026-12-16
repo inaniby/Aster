@@ -483,7 +483,7 @@ mutate 'm7: local dimensions not registered' \
 # two-dimensional global is refused in sema (a one-dimensional one still
 # answers through the fallback path and still compiles).
 mutate 'm8: global dimensions not registered' \
-    's|arrayLengths\[g.name\]=g.dims\[0\];arrayDims\[g.name\]=g.dims;|arrayLengths[g.name]=g.dims[0];|' \
+    's|arrayDims.insertOrAssign(g.name,&g.dims);||' \
     must_not_compile 'a global 2-D element' 'let g: i32[2][3] = 0;
 fn main() : i32 { g[0][1] = 5; return g[0][1]; }'
 printf '%s\n' 'PASS: eight mutated compilers each lose exactly one rule, and the checks notice'
