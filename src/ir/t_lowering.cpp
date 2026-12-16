@@ -20,6 +20,10 @@
 #include <map>
 #include <set>
 #include <sstream>
+#include <unordered_map>
+#include <unordered_set>
+#include <chrono>
+#include <cstdio>
 #include <utility>
 
 #include "ir/ir.h" // cnMangleSymbolPart (bilingual symbol shapes, U-01-1)
@@ -258,27 +262,6 @@ struct TMethodInfo {
     std::string returnTypeName; // "" = void
     std::vector<std::string> paramTypeNames;
 };
-// P7e @嵌入式代码 method: classification (P6 registration
-// heuristic, now load-bearing) + body text for call-site
-// inlining. inlineOnly forms mint no placeholder external;
-// expression forms degrade as ordinary DEX leaves unless they
-// splice a 变体型 type parameter (#类型.class / new #类型()),
-// which only the call site can resolve.
-struct TEmbeddedMethod {
-    std::string owner;
-    std::string name;
-    std::string form;   // expression|paired-block|caller-context|
-                        // variable-reference
-    std::string role;   // open|middle|close|context|none
-    std::string context;  // #sys<line>|#sys<source>|bare:e|thread|-
-    std::string bodyText;
-    std::vector<std::pair<std::string, std::string>> params;
-    std::vector<std::string> varRefs;
-    std::string returnTypeName;
-    bool isStatic = false;
-    bool inlineOnly = false;
-    unsigned line = 0;
-};
 struct TFieldInfo {
     const TFieldDecl* decl = nullptr;
     bool codeMember = false; // @code field fragment (decl null)
@@ -334,6 +317,13 @@ struct TClassInfo {
 
 } // namespace
 
+// Incremental segment recorder (see t_lowering.h). Defined with
+// the driver at the end of this file; the lowering core only
+// calls the note* hooks below, which are no-ops unless a step is
+// being recorded (full recording lower, or a re-lowered step
+// during replay).
+struct TLowerRecorder;
+
 struct TLoweringContext {
     const TProgram* program = nullptr;
     TLoweringOptions options;
@@ -341,13 +331,13 @@ struct TLoweringContext {
     std::map<std::string, TClassInfo> classes;
     std::vector<std::string> classOrder;
     std::vector<std::string> instantiationQueue;
-    std::map<std::string, std::string> stringGlobals; // value -> symbol
+    std::unordered_map<std::string, std::string> stringGlobals; // value -> symbol
     int nextString = 0;
     int nextCode = 0;
     int nextTemp = 0;
-    std::set<std::string> functionNames;
-    std::set<std::string> globalNames;
-    std::set<std::string> notesSeen;
+    std::unordered_set<std::string> functionNames;
+    std::unordered_set<std::string> globalNames;
+    std::unordered_set<std::string> notesSeen;
     // P6 program-level state: file of the class currently being
     // registered/lowered (for note provenance), every class name the
     // program defines (forward base-class references resolve against
@@ -391,6 +381,7 @@ struct TLoweringContext {
     bool embeddedExternalsDeclared = false;
     int nextSynthetic = 0;
     std::string globalBaseClass;  // AN-9 @全局基础类 owner, if any
+    TLowerRecorder* recorder = nullptr;  // segment recording, if any
 
     struct Frame {
         std::string className;
@@ -441,6 +432,25 @@ struct TLoweringContext {
 };
 
 namespace {
+
+// Segment-recording hooks (defined with the driver below).
+void segNoteClass(TLoweringContext& ctx, const std::string& name);
+void segNoteStructWrite(TLoweringContext& ctx, int sid,
+                        const StructDef& def);
+void segNoteStructIndex(TLoweringContext& ctx,
+                        const std::string& name, int sid);
+void segNoteNewClass(TLoweringContext& ctx,
+                     const std::string& registryName,
+                     const std::string& templateName,
+                     const std::map<std::string, std::string>& subst);
+void segNoteInstantiation(TLoweringContext& ctx,
+                          const std::string& registryName);
+void segNoteArrayLit(TLoweringContext& ctx, const std::string& key,
+                     const std::string& symbol);
+void segNoteEmbedded(TLoweringContext& ctx,
+                     const TEmbeddedMethod& embedded);
+void segNoteLayout(TLoweringContext& ctx, const std::string& owner,
+                   const std::vector<Stmt>& stmts);
 
 // Forward declarations for the mutually recursive lowering core.
 Ty resolveTy(TLoweringContext& ctx, const std::string& typeName,
@@ -1150,6 +1160,7 @@ void registerEmbeddedCode(TLoweringContext& ctx, const TAnnotation& ann,
     embedded.inlineOnly = inlineOnly;
     embedded.line = info.line;
     ctx.embeddedMethods.push_back(embedded);
+    segNoteEmbedded(ctx, embedded);
     if (inlineOnly)
         ctx.result.embeddedInline.push_back(
             owner + "." + member + "@" + std::to_string(info.line));
@@ -3667,7 +3678,7 @@ E lowerCallExpr(TLoweringContext& ctx, const TExprPtr& e,
             if (cls != ctx.classes.end() && cls->second.noCreate)
                 fail(e->pos, "@禁止创建对象 class '" + name +
                                  "' cannot be constructed (U-02-3)");
-            if (cls != ctx.classes.end()) cls->second.ctorNeeded = true;
+            if (cls != ctx.classes.end()) { cls->second.ctorNeeded = true; segNoteClass(ctx, cls->second.name); }
             E call = mkCall("__aster_cn_new_class_" + hexPart(name), e->pos);
             call->sourceName = name;
             for (const auto& arg : e->args)
@@ -4106,6 +4117,7 @@ E lowerExpr(TLoweringContext& ctx, const TExprPtr& e,
                              "' is constructed through its binding, "
                              "not 创建 (P4)");
         cls->second.ctorNeeded = true;
+        segNoteClass(ctx, cls->second.name);
         E call = mkCall("__aster_cn_new_class_" + hexPart(cls->second.name),
                         e->pos);
         call->sourceName = className;
@@ -4344,6 +4356,7 @@ std::vector<Stmt> lowerVarDecl(TLoweringContext& ctx, const TFieldDecl& field,
                    !cls->second.noCreate &&
                    !isArrayTypeName(typeName)) {
             cls->second.ctorNeeded = true;
+            segNoteClass(ctx, cls->second.name);
             let.expr = mkCall(
                 "__aster_cn_new_class_" + hexPart(cls->second.name), pos);
             let.expr->sourceName = typeName;
@@ -6760,6 +6773,7 @@ void registerClass(TLoweringContext& ctx, const TClassDecl& cls,
     // Insert before member registration so self-references resolve.
     ctx.classes[registryName] = info;
     ctx.classOrder.push_back(registryName);
+    segNoteNewClass(ctx, registryName, cls.name, subst);
     TClassInfo& self = ctx.classes[registryName];
     if (!self.isProxy && self.valueTypeName.empty() && !isTemplate) {
         self.sid = static_cast<int>(g_structs.size());
@@ -6767,8 +6781,10 @@ void registerClass(TLoweringContext& ctx, const TClassDecl& cls,
         placeholder.name = registryName;
         placeholder.size = 1;
         placeholder.align = 1;
-        g_structs.push_back(std::move(placeholder));
+        g_structs.push_back(placeholder);
+        segNoteStructWrite(ctx, self.sid, placeholder);
         g_structIndex[registryName] = self.sid;
+        segNoteStructIndex(ctx, registryName, self.sid);
     }
     auto substName = [&](const std::string& typeName) {
         TClassInfo probe;
@@ -9110,6 +9126,7 @@ void lowerClassInternal(TLoweringContext& ctx, const std::string& owner) {
     auto it = ctx.classes.find(owner);
     if (it == ctx.classes.end() || it->second.bodiesLowered) return;
     it->second.bodiesLowered = true;
+    segNoteClass(ctx, owner);
     if (it->second.decl && !it->second.decl->sourceFile.empty())
         ctx.currentFile = it->second.decl->sourceFile;
     TClassInfo cls = it->second;
@@ -9214,7 +9231,9 @@ void lowerClassInternal(TLoweringContext& ctx, const std::string& owner) {
             layoutStruct(definition, token);
         }
         g_structs[static_cast<size_t>(cls.sid)] = definition;
+        segNoteStructWrite(ctx, cls.sid, definition);
         ctx.classes[owner].structLaidOut = true;
+        segNoteClass(ctx, owner);
         cls.structLaidOut = true;
     }
     lowerStaticGlobals(ctx, cls);
@@ -9255,11 +9274,14 @@ void lowerClassInternal(TLoweringContext& ctx, const std::string& owner) {
             layoutStruct(table, token);
         }
         g_structs.push_back(table);
+        segNoteStructWrite(ctx, tableSid, table);
         g_structIndex[table.name] = tableSid;
+        segNoteStructIndex(ctx, table.name, tableSid);
         ctx.classes[owner].vtableSid = tableSid;
         std::string valueName =
             "__aster_cn_class_vtable_value_" + hexPart(owner);
         ctx.classes[owner].vtableGlobal = valueName;
+        segNoteClass(ctx, owner);
         cls.vtableSid = tableSid;
         cls.vtableGlobal = valueName;
         Global value;
@@ -9363,9 +9385,11 @@ void lowerClassInternal(TLoweringContext& ctx, const std::string& owner) {
             !hasAnn(member.field.annotations, "布局配置"))
             continue;
         auto stmts = tLowerLayout(ctx, *cls.decl, member.field);
+        segNoteLayout(ctx, owner, stmts);
         auto& slot = ctx.layoutStmts[owner];
         for (auto& stmt : stmts) slot.push_back(std::move(stmt));
         ctx.classes[owner].ctorNeeded = true;
+        segNoteClass(ctx, owner);
     }
 }
 
@@ -9958,6 +9982,7 @@ std::string ensureArrayLitFn(TLoweringContext& ctx, Ty elemTy,
     std::string symbol = "__aster_cn_t_arraylit_" +
                          std::to_string(ctx.nextArrayLit++);
     ctx.arrayLitFns[key] = symbol;
+    segNoteArrayLit(ctx, key, symbol);
     Function fn;
     fn.name = symbol;
     fn.sourceName = "数组字面量";
@@ -9995,6 +10020,7 @@ void lowerConstructorInternal(TLoweringContext& ctx,
     auto it = ctx.classes.find(owner);
     if (it == ctx.classes.end() || it->second.ctorLowered) return;
     it->second.ctorLowered = true;
+    segNoteClass(ctx, owner);
     if (it->second.decl && !it->second.decl->sourceFile.empty())
         ctx.currentFile = it->second.decl->sourceFile;
     TClassInfo cls = it->second;
@@ -10085,6 +10111,7 @@ void lowerConstructorInternal(TLoweringContext& ctx,
                        !fieldCls->second.noCreate &&
                        !isArrayTypeName(field.typeName)) {
                 fieldCls->second.ctorNeeded = true;
+                segNoteClass(ctx, fieldCls->second.name);
                 store.expr = mkCall("__aster_cn_new_class_" +
                                         hexPart(fieldCls->second.name),
                                     fieldPos);
@@ -10230,6 +10257,7 @@ std::string tLowerGenericMonomorphize(TLoweringContext& ctx,
     if (!ctx.classes.count(registryName)) {
         registerClass(ctx, cls, registryName, subst, false);
         ctx.instantiationQueue.push_back(registryName);
+        segNoteInstantiation(ctx, registryName);
     }
     return registryName;
 }
@@ -10273,8 +10301,800 @@ void tLowerStringRepresentation(TLoweringContext& ctx,
 // Total entry + dump
 // ---------------------------------------------------------------------------
 
-TLoweringResult tLowerProgram(const TProgram& program,
-                              const TLoweringOptions& options) {
+// ------------------------------------------------------------------
+// Incremental lowering segments: recorder, replay, shape gate.
+// See t_lowering.h for the contract. The driver below runs the
+// exact step sequence of a full lower; recording captures each
+// step's segment, replay moves unchanged segments and re-lowers
+// changed steps under a shape gate, falling back (SegFallback)
+// to a full lower on any doubt.
+// ------------------------------------------------------------------
+
+struct TLowerRecorder {
+    TLowerSegment* cur = nullptr;
+    std::map<std::string, size_t> classDeltaIndex;
+};
+
+namespace {
+
+E cloneSegExpr(const Expr& e) {
+    E z(new Expr(e.k));
+    z->n = e.n;
+    z->name = e.name;
+    if (e.a) z->a = cloneSegExpr(*e.a);
+    if (e.b) z->b = cloneSegExpr(*e.b);
+    for (const auto& arg : e.args) z->args.push_back(cloneSegExpr(*arg));
+    z->sourceName = e.sourceName;
+    z->ty = e.ty;
+    z->idims = e.idims;
+    z->type = e.type;
+    z->callSig = e.callSig;
+    z->hasCallSig = e.hasCallSig;
+    z->suffix = e.suffix;
+    z->boolLit = e.boolLit;
+    z->isStringValue = e.isStringValue;
+    z->enumConst = e.enumConst;
+    z->isFloat = e.isFloat;
+    z->fv = e.fv;
+    z->line = e.line;
+    z->col = e.col;
+    return z;
+}
+
+Stmt cloneSegStmt(const Stmt& s) {
+    Stmt z(s.k);
+    z.name = s.name;
+    z.line = s.line;
+    z.col = s.col;
+    if (s.expr) z.expr = cloneSegExpr(*s.expr);
+    if (s.idx) z.idx = cloneSegExpr(*s.idx);
+    z.ty = s.ty;
+    z.isPtr = s.isPtr;
+    z.isBool = s.isBool;
+    z.funcSig = s.funcSig;
+    z.isFunc = s.isFunc;
+    z.returnFuncSig = s.returnFuncSig;
+    z.returnIsFunc = s.returnIsFunc;
+    z.isArray = s.isArray;
+    z.count = s.count;
+    z.dims = s.dims;
+    z.isConst = s.isConst;
+    z.subs = s.subs;
+    z.isArrayInit = s.isArrayInit;
+    for (const auto& b : s.thenBody) z.thenBody.push_back(cloneSegStmt(b));
+    for (const auto& b : s.elseBody) z.elseBody.push_back(cloneSegStmt(b));
+    for (const auto& b : s.forInit) z.forInit.push_back(cloneSegStmt(b));
+    for (const auto& b : s.forStep) z.forStep.push_back(cloneSegStmt(b));
+    for (const auto& e : s.caseExprs)
+        z.caseExprs.push_back(e ? cloneSegExpr(*e) : E());
+    for (const auto& body : s.caseBodies) {
+        std::vector<Stmt> copy;
+        for (const auto& b : body) copy.push_back(cloneSegStmt(b));
+        z.caseBodies.push_back(std::move(copy));
+    }
+    z.hasDefault = s.hasDefault;
+    z.label = s.label;
+    return z;
+}
+
+void segNoteClass(TLoweringContext& ctx, const std::string& name) {
+    if (!ctx.recorder || !ctx.recorder->cur) return;
+    auto it = ctx.classes.find(name);
+    if (it == ctx.classes.end()) return;
+    TLowerSegment& seg = *ctx.recorder->cur;
+    auto dit = ctx.recorder->classDeltaIndex.find(name);
+    size_t idx;
+    if (dit == ctx.recorder->classDeltaIndex.end()) {
+        idx = seg.classDeltas.size();
+        ctx.recorder->classDeltaIndex[name] = idx;
+        seg.classDeltas.push_back(TLowerSegment::ClassDelta());
+        seg.classDeltas.back().name = name;
+    } else {
+        idx = dit->second;
+    }
+    TLowerSegment::ClassDelta& d = seg.classDeltas[idx];
+    d.bodiesLowered = it->second.bodiesLowered;
+    d.structLaidOut = it->second.structLaidOut;
+    d.ctorLowered = it->second.ctorLowered;
+    d.ctorNeeded = it->second.ctorNeeded;
+    d.vtableSid = it->second.vtableSid;
+    d.vtableGlobal = it->second.vtableGlobal;
+}
+
+void segNoteStructWrite(TLoweringContext& ctx, int sid,
+                        const StructDef& def) {
+    if (!ctx.recorder || !ctx.recorder->cur) return;
+    TLowerSegment& seg = *ctx.recorder->cur;
+    seg.applyOrder.push_back({'w', seg.structWrites.size()});
+    seg.structWrites.push_back({sid, def});
+}
+
+void segNoteStructIndex(TLoweringContext& ctx,
+                        const std::string& name, int sid) {
+    if (!ctx.recorder || !ctx.recorder->cur) return;
+    TLowerSegment& seg = *ctx.recorder->cur;
+    seg.applyOrder.push_back({'x', seg.structIndexAdds.size()});
+    seg.structIndexAdds.push_back({name, sid});
+}
+
+void segNoteNewClass(TLoweringContext& ctx,
+                     const std::string& registryName,
+                     const std::string& templateName,
+                     const std::map<std::string, std::string>& subst) {
+    if (!ctx.recorder || !ctx.recorder->cur) return;
+    TLowerSegment& seg = *ctx.recorder->cur;
+    seg.applyOrder.push_back({'n', seg.newClasses.size()});
+    seg.newClasses.push_back({registryName, templateName, subst});
+}
+
+void segNoteInstantiation(TLoweringContext& ctx,
+                          const std::string& registryName) {
+    if (!ctx.recorder || !ctx.recorder->cur) return;
+    ctx.recorder->cur->instantiationAdds.push_back(registryName);
+}
+
+void segNoteArrayLit(TLoweringContext& ctx, const std::string& key,
+                     const std::string& symbol) {
+    if (!ctx.recorder || !ctx.recorder->cur) return;
+    ctx.recorder->cur->arrayLitAdds.push_back({key, symbol});
+}
+
+void segNoteEmbedded(TLoweringContext& ctx,
+                     const TEmbeddedMethod& embedded) {
+    if (!ctx.recorder || !ctx.recorder->cur) return;
+    ctx.recorder->cur->embeddedAdds.push_back(embedded);
+}
+
+void segNoteLayout(TLoweringContext& ctx, const std::string& owner,
+                   const std::vector<Stmt>& stmts) {
+    if (!ctx.recorder || !ctx.recorder->cur) return;
+    TLowerSegment& seg = *ctx.recorder->cur;
+    for (auto& entry : seg.layoutAdds) {
+        if (entry.first == owner) {
+            for (const auto& stmt : stmts)
+                entry.second.push_back(cloneSegStmt(stmt));
+            return;
+        }
+    }
+    std::vector<Stmt> copy;
+    for (const auto& stmt : stmts) copy.push_back(cloneSegStmt(stmt));
+    seg.layoutAdds.push_back({owner, std::move(copy)});
+}
+
+struct SegFallback {
+    std::string reason;
+};
+
+[[noreturn]] void segFail(const std::string& reason) {
+    throw SegFallback{reason};
+}
+
+std::array<size_t, 9> segResultSizes(const TLoweringResult& r) {
+    return {r.functions.size(), r.globals.size(), r.bindings.size(),
+            r.events.size(), r.eventHandlers.size(), r.layouts.size(),
+            r.codeLeaves.size(), r.notes.size(),
+            r.embeddedInline.size()};
+}
+
+std::vector<char> segFlagsOf(const TLoweringContext& ctx) {
+    return {static_cast<char>(ctx.allocDeclared),
+            static_cast<char>(ctx.concatDeclared),
+            static_cast<char>(ctx.orderDeclared),
+            static_cast<char>(ctx.eventRegisterDeclared),
+            static_cast<char>(ctx.arrayLengthDeclared),
+            static_cast<char>(ctx.strLengthDeclared),
+            static_cast<char>(ctx.allocArrayDeclared),
+            static_cast<char>(ctx.arenaDeclared),
+            static_cast<char>(ctx.excPrimitivesDeclared),
+            static_cast<char>(ctx.eventRegistryDeclared),
+            static_cast<char>(ctx.capturePackDeclared),
+            static_cast<char>(ctx.embeddedExternalsDeclared)};
+}
+
+void segApplyFlags(TLoweringContext& ctx,
+                   const std::vector<char>& flags) {
+    if (flags.size() != 12) segFail("segment flags size");
+    ctx.allocDeclared = flags[0];
+    ctx.concatDeclared = flags[1];
+    ctx.orderDeclared = flags[2];
+    ctx.eventRegisterDeclared = flags[3];
+    ctx.arrayLengthDeclared = flags[4];
+    ctx.strLengthDeclared = flags[5];
+    ctx.allocArrayDeclared = flags[6];
+    ctx.arenaDeclared = flags[7];
+    ctx.excPrimitivesDeclared = flags[8];
+    ctx.eventRegistryDeclared = flags[9];
+    ctx.capturePackDeclared = flags[10];
+    ctx.embeddedExternalsDeclared = flags[11];
+}
+
+struct SegMark {
+    std::array<size_t, 9> sizes{};
+    int method = 0, external = 0, codeBlock = 0, stringLiteral = 0;
+    int resolved = 0, awaitSync = 0, embeddedNetwork = 0;
+    std::vector<std::pair<std::string, int>> embeddedForms;
+};
+
+SegMark segMarkOf(const TLoweringContext& ctx) {
+    SegMark mark;
+    mark.sizes = segResultSizes(ctx.result);
+    mark.method = ctx.result.methodCount;
+    mark.external = ctx.result.externalCount;
+    mark.codeBlock = ctx.result.codeBlockCount;
+    mark.stringLiteral = ctx.result.stringLiteralCount;
+    mark.resolved = ctx.result.resolvedAnnotationConstants;
+    mark.awaitSync = ctx.result.awaitSyncCalls;
+    mark.embeddedNetwork = ctx.result.embeddedNetworkInline;
+    mark.embeddedForms = ctx.result.embeddedForms;
+    return mark;
+}
+
+void segFinish(TLoweringContext& ctx, const SegMark& mark,
+               TLowerSegment& seg) {
+    std::array<size_t, 9> now = segResultSizes(ctx.result);
+    seg.sliceBegin = mark.sizes;
+    for (size_t i = 0; i < 9; i++) seg.sliceCount[i] = now[i] - mark.sizes[i];
+    seg.methodDelta = ctx.result.methodCount - mark.method;
+    seg.externalDelta = ctx.result.externalCount - mark.external;
+    seg.codeBlockDelta = ctx.result.codeBlockCount - mark.codeBlock;
+    seg.stringLiteralDelta =
+        ctx.result.stringLiteralCount - mark.stringLiteral;
+    seg.resolvedAnnotationDelta =
+        ctx.result.resolvedAnnotationConstants - mark.resolved;
+    seg.awaitSyncDelta = ctx.result.awaitSyncCalls - mark.awaitSync;
+    seg.embeddedNetworkDelta =
+        ctx.result.embeddedNetworkInline - mark.embeddedNetwork;
+    // embeddedForms counted-map delta, in current map order for
+    // forms this step touched (replay merges in the same order a
+    // full lower first saw them: forms already present keep
+    // their position, new forms append in delta order -- the
+    // delta order here is map order, which for new forms is
+    // first-seen order).
+    std::map<std::string, int> before(mark.embeddedForms.begin(),
+                                      mark.embeddedForms.end());
+    for (const auto& fc : ctx.result.embeddedForms) {
+        int delta = fc.second - before[fc.first];
+        if (delta != 0) seg.embeddedFormDeltas.push_back({fc.first, delta});
+    }
+    seg.nextString = ctx.nextString;
+    seg.nextCode = ctx.nextCode;
+    seg.nextTemp = ctx.nextTemp;
+    seg.nextArrayLit = ctx.nextArrayLit;
+    seg.nextEmbeddedPair = ctx.nextEmbeddedPair;
+    seg.nextSynthetic = ctx.nextSynthetic;
+    seg.flagsAfter = segFlagsOf(ctx);
+    seg.globalBaseClassAfter = ctx.globalBaseClass;
+    seg.embeddedOpenPairs = ctx.embeddedOpenPairs;
+    seg.embeddedLastPair = ctx.embeddedLastPair;
+    seg.currentFileAfter = ctx.currentFile;
+}
+
+bool segStructDefEqual(const StructDef& a, const StructDef& b) {
+    if (a.name != b.name || a.size != b.size || a.align != b.align ||
+        a.fields.size() != b.fields.size())
+        return false;
+    for (size_t i = 0; i < a.fields.size(); i++) {
+        const StructField& x = a.fields[i];
+        const StructField& y = b.fields[i];
+        auto tyEq = [](Ty p, Ty q) {
+            return p.k == q.k && p.sid == q.sid &&
+                   p.isString == q.isString && p.ew == q.ew &&
+                   p.ekind == q.ekind && p.esid == q.esid;
+        };
+        auto sigEq = [&](const FuncSig& p, const FuncSig& q) {
+            if (!tyEq(p.ret, q.ret) || p.params.size() != q.params.size())
+                return false;
+            for (size_t j = 0; j < p.params.size(); j++)
+                if (!tyEq(p.params[j], q.params[j])) return false;
+            return true;
+        };
+        if (x.name != y.name || !tyEq(x.ty, y.ty) ||
+            x.offset != y.offset || x.len != y.len || x.dims != y.dims ||
+            x.isString != y.isString || x.isFunc != y.isFunc ||
+            !sigEq(x.funcSig, y.funcSig) ||
+            x.returnIsFunc != y.returnIsFunc ||
+            !sigEq(x.returnFuncSig, y.returnFuncSig) ||
+            x.cnOwnerClassId != y.cnOwnerClassId ||
+            x.cnSourceFile != y.cnSourceFile ||
+            x.cnVisibility != y.cnVisibility)
+            return false;
+    }
+    return true;
+}
+
+std::set<std::string> segFnNames(const TLoweringResult& r,
+                                 const TLowerSegment& seg) {
+    std::set<std::string> names;
+    for (size_t i = 0; i < seg.sliceCount[0]; i++)
+        names.insert(r.functions[seg.sliceBegin[0] + i].name);
+    return names;
+}
+
+std::set<std::string> segGlNames(const TLoweringResult& r,
+                                 const TLowerSegment& seg) {
+    std::set<std::string> names;
+    for (size_t i = 0; i < seg.sliceCount[1]; i++)
+        names.insert(r.globals[seg.sliceBegin[1] + i].name);
+    return names;
+}
+
+std::set<std::string> segPrevFnNames(const TLowerSegment& seg) {
+    std::set<std::string> names;
+    for (const auto& fn : seg.functions) names.insert(fn.name);
+    return names;
+}
+
+std::set<std::string> segPrevGlNames(const TLowerSegment& seg) {
+    std::set<std::string> names;
+    for (const auto& g : seg.globals) names.insert(g.name);
+    return names;
+}
+
+bool segIsStringGlobal(const Global& g) {
+    return g.isString &&
+           g.name.rfind("__aster_string_", 0) == 0;
+}
+
+std::string segStringValue(const Global& g) {
+    std::string value(g.rawData.begin(), g.rawData.end());
+    if (!value.empty() && value.back() == '\0') value.pop_back();
+    return value;
+}
+
+// Shape gate for a re-lowered step against its recorded segment.
+// `later` holds the not-yet-consumed previous segments, for the
+// string-value collision scan. Any mismatch is a fallback.
+void segShapeCheck(const TLoweringContext& ctx,
+                   const TLowerSegment& fresh,
+                   const TLowerSegment& prev,
+                   const std::vector<TLowerSegment>& prevSteps,
+                   size_t prevIdx) {
+    const TLoweringResult& r = ctx.result;
+    auto bad = [&](const char* what) {
+        segFail(std::string("step ") + fresh.step + " shape: " + what);
+    };
+    if (fresh.nextString != prev.nextString ||
+        fresh.nextCode != prev.nextCode ||
+        fresh.nextTemp != prev.nextTemp ||
+        fresh.nextArrayLit != prev.nextArrayLit ||
+        fresh.nextEmbeddedPair != prev.nextEmbeddedPair ||
+        fresh.nextSynthetic != prev.nextSynthetic)
+        bad("counters");
+    if (fresh.flagsAfter != prev.flagsAfter) bad("flags");
+    if (fresh.globalBaseClassAfter != prev.globalBaseClassAfter)
+        bad("global base class");
+    if (segFnNames(r, fresh) != segPrevFnNames(prev))
+        bad("function name set");
+    if (segGlNames(r, fresh) != segPrevGlNames(prev))
+        bad("global name set");
+    // Notes: exact slice (dedup against later steps depends on it).
+    if (fresh.sliceCount[7] != prev.notes.size()) bad("notes");
+    for (size_t i = 0; i < prev.notes.size(); i++)
+        if (r.notes[fresh.sliceBegin[7] + i] != prev.notes[i])
+            bad("notes");
+    // Event signatures/handlers: exact (tail + bootstrap read them).
+    if (fresh.sliceCount[3] != prev.events.size() ||
+        fresh.sliceCount[4] != prev.eventHandlers.size())
+        bad("events");
+    for (size_t i = 0; i < prev.events.size(); i++) {
+        const TEventSignature& a = r.events[fresh.sliceBegin[3] + i];
+        const TEventSignature& b = prev.events[i];
+        if (a.ownerClass != b.ownerClass || a.name != b.name ||
+            a.paramTypeNames != b.paramTypeNames ||
+            a.returnTypeName != b.returnTypeName)
+            bad("events");
+    }
+    for (size_t i = 0; i < prev.eventHandlers.size(); i++) {
+        const TEventHandlerRecord& a =
+            r.eventHandlers[fresh.sliceBegin[4] + i];
+        const TEventHandlerRecord& b = prev.eventHandlers[i];
+        if (a.ownerClass != b.ownerClass || a.name != b.name ||
+            a.symbol != b.symbol)
+            bad("event handlers");
+    }
+    if (fresh.arrayLitAdds != prev.arrayLitAdds) bad("array literals");
+    if (fresh.instantiationAdds != prev.instantiationAdds)
+        bad("instantiations");
+    if (fresh.newClasses.size() != prev.newClasses.size())
+        bad("new classes");
+    for (size_t i = 0; i < prev.newClasses.size(); i++)
+        if (fresh.newClasses[i].registryName !=
+                prev.newClasses[i].registryName ||
+            fresh.newClasses[i].templateName !=
+                prev.newClasses[i].templateName ||
+            fresh.newClasses[i].subst != prev.newClasses[i].subst)
+            bad("new classes");
+    if (fresh.structWrites.size() != prev.structWrites.size() ||
+        fresh.structIndexAdds != prev.structIndexAdds ||
+        fresh.applyOrder != prev.applyOrder)
+        bad("struct writes");
+    for (size_t i = 0; i < prev.structWrites.size(); i++)
+        if (fresh.structWrites[i].first != prev.structWrites[i].first ||
+            !segStructDefEqual(fresh.structWrites[i].second,
+                               prev.structWrites[i].second))
+            bad("struct writes");
+    if (fresh.classDeltas.size() != prev.classDeltas.size())
+        bad("class deltas");
+    for (size_t i = 0; i < prev.classDeltas.size(); i++) {
+        const TLowerSegment::ClassDelta& a = fresh.classDeltas[i];
+        const TLowerSegment::ClassDelta& b = prev.classDeltas[i];
+        if (a.name != b.name || a.bodiesLowered != b.bodiesLowered ||
+            a.structLaidOut != b.structLaidOut ||
+            a.ctorLowered != b.ctorLowered ||
+            a.ctorNeeded != b.ctorNeeded ||
+            a.vtableSid != b.vtableSid ||
+            a.vtableGlobal != b.vtableGlobal)
+            bad("class deltas");
+    }
+    if (fresh.embeddedAdds.size() != prev.embeddedAdds.size())
+        bad("embedded registrations");
+    for (size_t i = 0; i < prev.embeddedAdds.size(); i++) {
+        const TEmbeddedMethod& a = fresh.embeddedAdds[i];
+        const TEmbeddedMethod& b = prev.embeddedAdds[i];
+        if (a.owner != b.owner || a.name != b.name ||
+            a.form != b.form || a.role != b.role ||
+            a.context != b.context || a.bodyText != b.bodyText ||
+            a.params != b.params || a.varRefs != b.varRefs ||
+            a.returnTypeName != b.returnTypeName ||
+            a.isStatic != b.isStatic || a.inlineOnly != b.inlineOnly ||
+            a.line != b.line)
+            bad("embedded registrations");
+    }
+    if (fresh.embeddedOpenPairs != prev.embeddedOpenPairs ||
+        fresh.embeddedLastPair != prev.embeddedLastPair)
+        bad("embedded pairs");
+    if (fresh.layoutAdds.size() != prev.layoutAdds.size())
+        bad("layout owners");
+    for (size_t i = 0; i < prev.layoutAdds.size(); i++)
+        if (fresh.layoutAdds[i].first != prev.layoutAdds[i].first)
+            bad("layout owners");
+    // String values: symbols are already pinned by the global
+    // name set; a changed value must not collide with a string a
+    // later segment interned under a different symbol (a full
+    // lower would have reused this step's symbol there).
+    std::set<std::string> freshValues;
+    for (size_t i = 0; i < fresh.sliceCount[1]; i++) {
+        const Global& g = r.globals[fresh.sliceBegin[1] + i];
+        if (segIsStringGlobal(g)) freshValues.insert(segStringValue(g));
+    }
+    if (!freshValues.empty()) {
+        for (size_t s = prevIdx + 1; s < prevSteps.size(); s++)
+            for (const auto& g : prevSteps[s].globals)
+                if (segIsStringGlobal(g) &&
+                    freshValues.count(segStringValue(g))) {
+                    // Collision only matters when the later
+                    // segment's symbol is not this step's symbol
+                    // for the same value.
+                    bool sameSymbol = false;
+                    for (size_t i = 0; i < fresh.sliceCount[1]; i++) {
+                        const Global& fg =
+                            r.globals[fresh.sliceBegin[1] + i];
+                        if (segIsStringGlobal(fg) &&
+                            segStringValue(fg) == segStringValue(g) &&
+                            fg.name == g.name)
+                            sameSymbol = true;
+                    }
+                    if (!sameSymbol) bad("string value collision");
+                }
+    }
+}
+
+struct SegDriver {
+    bool recording = false;
+    bool replay = false;
+    const std::set<std::string>* changed = nullptr;
+    TLowerSegmentSet* outSet = nullptr;
+    std::vector<TLowerSegment>* prevSteps = nullptr;
+    size_t prevIdx = 0;
+    TLowerIncrementalStats* stats = nullptr;
+    TLowerRecorder recorder;
+    std::unordered_map<std::string, const TClassDecl*>
+        declByName;
+    double applyPoolsMs = 0, applyMovesMs = 0;
+    double applyRegisterMs = 0, applyRestMs = 0;
+
+    bool classChanged(const std::string& name) const {
+        if (!changed) return false;
+        if (changed->count(name)) return true;
+        size_t lt = name.find('<');
+        if (lt != std::string::npos)
+            return changed->count(name.substr(0, lt)) > 0;
+        return false;
+    }
+    bool stepAffected(const TLowerSegment& prev) const {
+        if (classChanged(prev.owner)) return true;
+        for (const auto& d : prev.classDeltas)
+            if (classChanged(d.name)) return true;
+        for (const auto& nc : prev.newClasses)
+            if (classChanged(nc.templateName)) return true;
+        return false;
+    }
+};
+
+template <typename T>
+void segAppendMoved(std::vector<T>& dst, std::vector<T>& src) {
+    dst.insert(dst.end(), std::make_move_iterator(src.begin()),
+               std::make_move_iterator(src.end()));
+    src.clear();
+}
+
+void segApply(TLoweringContext& ctx, SegDriver& driver,
+              TLowerSegment& seg) {
+    TLoweringResult& r = ctx.result;
+    auto applyT0 = std::chrono::steady_clock::now();
+    std::array<size_t, 9> begin = segResultSizes(r);
+    // Name/string pools first (read slices before moving them).
+    for (const auto& fn : seg.functions)
+        ctx.functionNames.insert(fn.name);
+    for (const auto& g : seg.globals) {
+        ctx.globalNames.insert(g.name);
+        if (segIsStringGlobal(g))
+            ctx.stringGlobals[segStringValue(g)] = g.name;
+    }
+    for (const auto& note : seg.notes) ctx.notesSeen.insert(note);
+    auto applyT1 = std::chrono::steady_clock::now();
+    driver.applyPoolsMs += std::chrono::duration<double,
+        std::milli>(applyT1 - applyT0).count();
+    segAppendMoved(r.functions, seg.functions);
+    segAppendMoved(r.globals, seg.globals);
+    segAppendMoved(r.bindings, seg.bindings);
+    segAppendMoved(r.events, seg.events);
+    segAppendMoved(r.eventHandlers, seg.eventHandlers);
+    segAppendMoved(r.layouts, seg.layouts);
+    segAppendMoved(r.codeLeaves, seg.codeLeaves);
+    segAppendMoved(r.notes, seg.notes);
+    segAppendMoved(r.embeddedInline, seg.embeddedInline);
+    auto applyT2 = std::chrono::steady_clock::now();
+    driver.applyMovesMs += std::chrono::duration<double,
+        std::milli>(applyT2 - applyT1).count();
+    r.methodCount += seg.methodDelta;
+    r.externalCount += seg.externalDelta;
+    r.codeBlockCount += seg.codeBlockDelta;
+    r.stringLiteralCount += seg.stringLiteralDelta;
+    r.resolvedAnnotationConstants += seg.resolvedAnnotationDelta;
+    r.awaitSyncCalls += seg.awaitSyncDelta;
+    r.embeddedNetworkInline += seg.embeddedNetworkDelta;
+    for (const auto& fc : seg.embeddedFormDeltas) {
+        bool seen = false;
+        for (auto& existing : r.embeddedForms)
+            if (existing.first == fc.first) {
+                existing.second += fc.second;
+                seen = true;
+            }
+        if (!seen) r.embeddedForms.push_back(fc);
+    }
+    ctx.nextString = seg.nextString;
+    ctx.nextCode = seg.nextCode;
+    ctx.nextTemp = seg.nextTemp;
+    ctx.nextArrayLit = seg.nextArrayLit;
+    ctx.nextEmbeddedPair = seg.nextEmbeddedPair;
+    ctx.nextSynthetic = seg.nextSynthetic;
+    segApplyFlags(ctx, seg.flagsAfter);
+    ctx.globalBaseClass = seg.globalBaseClassAfter;
+    for (const auto& add : seg.arrayLitAdds)
+        ctx.arrayLitFns[add.first] = add.second;
+    for (auto& embedded : seg.embeddedAdds)
+        ctx.embeddedMethods.push_back(std::move(embedded));
+    seg.embeddedAdds.clear();
+    for (auto& entry : seg.layoutAdds) {
+        auto& slot = ctx.layoutStmts[entry.first];
+        for (auto& stmt : entry.second)
+            slot.push_back(std::move(stmt));
+    }
+    seg.layoutAdds.clear();
+    auto applyT3 = std::chrono::steady_clock::now();
+    driver.applyRestMs += std::chrono::duration<double,
+        std::milli>(applyT3 - applyT2).count();
+    // Registrations and struct writes in recording order.
+    for (const auto& op : seg.applyOrder) {
+        if (op.first == 'n') {
+            if (op.second >= seg.newClasses.size())
+                segFail("segment new-class index");
+            const TLowerSegment::NewClass& nc =
+                seg.newClasses[op.second];
+            if (driver.declByName.empty())
+                for (const auto& cls : ctx.program->classes)
+                    driver.declByName[cls.name] = &cls;
+            auto declIt = driver.declByName.find(
+                nc.templateName);
+            const TClassDecl* decl =
+                declIt == driver.declByName.end()
+                    ? nullptr : declIt->second;
+            if (!decl) segFail("segment template missing: " +
+                               nc.templateName);
+            // Registration re-emits bindings/notes/embedded
+            // records that the segment slice already carries;
+            // truncate those, keep the registry state.
+            std::array<size_t, 9> sizesBefore = segResultSizes(r);
+            size_t embeddedBefore = ctx.embeddedMethods.size();
+            size_t formsBefore = r.embeddedForms.size();
+            std::vector<int> formCounts;
+            for (const auto& fc : r.embeddedForms)
+                formCounts.push_back(fc.second);
+            registerClass(ctx, *decl, nc.registryName, nc.subst,
+                          false);
+            r.functions.resize(sizesBefore[0]);
+            r.globals.resize(sizesBefore[1]);
+            r.bindings.resize(sizesBefore[2]);
+            r.events.resize(sizesBefore[3]);
+            r.eventHandlers.resize(sizesBefore[4]);
+            r.layouts.resize(sizesBefore[5]);
+            r.codeLeaves.resize(sizesBefore[6]);
+            r.notes.resize(sizesBefore[7]);
+            r.embeddedInline.resize(sizesBefore[8]);
+            ctx.embeddedMethods.resize(embeddedBefore);
+            r.embeddedForms.resize(formsBefore);
+            for (size_t i = 0; i < formsBefore; i++)
+                r.embeddedForms[i].second = formCounts[i];
+        } else if (op.first == 'w') {
+            if (op.second >= seg.structWrites.size())
+                segFail("segment struct-write index");
+            auto& write = seg.structWrites[op.second];
+            if (write.first < 0) segFail("segment struct sid");
+            if (static_cast<size_t>(write.first) == g_structs.size())
+                g_structs.push_back(std::move(write.second));
+            else if (static_cast<size_t>(write.first) <
+                     g_structs.size())
+                g_structs[static_cast<size_t>(write.first)] =
+                    std::move(write.second);
+            else
+                segFail("segment struct sid gap");
+        } else if (op.first == 'x') {
+            if (op.second >= seg.structIndexAdds.size())
+                segFail("segment struct-index index");
+            const auto& add = seg.structIndexAdds[op.second];
+            g_structIndex[add.first] = add.second;
+        } else {
+            segFail("segment apply op");
+        }
+    }
+    for (const auto& d : seg.classDeltas) {
+        auto it = ctx.classes.find(d.name);
+        if (it == ctx.classes.end())
+            segFail("segment class delta for unknown class " + d.name);
+        it->second.bodiesLowered = d.bodiesLowered;
+        it->second.structLaidOut = d.structLaidOut;
+        it->second.ctorLowered = d.ctorLowered;
+        it->second.ctorNeeded = d.ctorNeeded;
+        it->second.vtableSid = d.vtableSid;
+        it->second.vtableGlobal = d.vtableGlobal;
+    }
+    ctx.embeddedOpenPairs = std::move(seg.embeddedOpenPairs);
+    ctx.embeddedLastPair = std::move(seg.embeddedLastPair);
+    for (const auto& name : seg.instantiationAdds)
+        ctx.instantiationQueue.push_back(name);
+    ctx.currentFile = seg.currentFileAfter;
+    driver.applyRegisterMs += std::chrono::duration<double,
+        std::milli>(std::chrono::steady_clock::now() -
+                    applyT3).count();
+    // Record where the slices landed for the output segment set.
+    seg.sliceBegin = begin;
+}
+
+template <typename Fn>
+void segRunStep(TLoweringContext& ctx, SegDriver* driver,
+                const std::string& step, const std::string& owner,
+                Fn&& fn) {
+    if (!driver) {
+        fn();
+        return;
+    }
+    if (driver->recording) {
+        TLowerSegment seg;
+        seg.step = step;
+        seg.owner = owner;
+        SegMark mark = segMarkOf(ctx);
+        driver->recorder.cur = &seg;
+        driver->recorder.classDeltaIndex.clear();
+        ctx.recorder = &driver->recorder;
+        fn();
+        ctx.recorder = nullptr;
+        driver->recorder.cur = nullptr;
+        segFinish(ctx, mark, seg);
+        driver->outSet->steps.push_back(std::move(seg));
+        return;
+    }
+    // Replay.
+    if (driver->prevIdx >= driver->prevSteps->size())
+        segFail("segment sequence exhausted at " + step);
+    TLowerSegment& prev = (*driver->prevSteps)[driver->prevIdx];
+    if (prev.step != step)
+        segFail("segment sequence mismatch: recorded " + prev.step +
+                ", program wants " + step);
+    size_t prevIdx = driver->prevIdx;
+    driver->prevIdx++;
+    bool affected = step != "tail" && driver->stepAffected(prev);
+    if (!affected) {
+        segApply(ctx, *driver, prev);
+        // Metadata copy for the output set (slices/struct writes/
+        // layout+embedded adds were moved into the result/ctx;
+        // the stored segment under its key remains the authority
+        // for the next replay).
+        TLowerSegment out;
+        out.step = prev.step;
+        out.owner = prev.owner;
+        out.sliceBegin = prev.sliceBegin;
+        out.sliceCount = prev.sliceCount;
+        out.embeddedFormDeltas = std::move(prev.embeddedFormDeltas);
+        out.methodDelta = prev.methodDelta;
+        out.externalDelta = prev.externalDelta;
+        out.codeBlockDelta = prev.codeBlockDelta;
+        out.stringLiteralDelta = prev.stringLiteralDelta;
+        out.resolvedAnnotationDelta = prev.resolvedAnnotationDelta;
+        out.awaitSyncDelta = prev.awaitSyncDelta;
+        out.embeddedNetworkDelta = prev.embeddedNetworkDelta;
+        out.nextString = prev.nextString;
+        out.nextCode = prev.nextCode;
+        out.nextTemp = prev.nextTemp;
+        out.nextArrayLit = prev.nextArrayLit;
+        out.nextEmbeddedPair = prev.nextEmbeddedPair;
+        out.nextSynthetic = prev.nextSynthetic;
+        out.flagsAfter = std::move(prev.flagsAfter);
+        out.globalBaseClassAfter = prev.globalBaseClassAfter;
+        out.arrayLitAdds = std::move(prev.arrayLitAdds);
+        out.newClasses = std::move(prev.newClasses);
+        out.instantiationAdds = std::move(prev.instantiationAdds);
+        out.structIndexAdds = std::move(prev.structIndexAdds);
+        out.classDeltas = std::move(prev.classDeltas);
+        out.embeddedOpenPairs = std::move(prev.embeddedOpenPairs);
+        out.embeddedLastPair = std::move(prev.embeddedLastPair);
+        out.applyOrder = std::move(prev.applyOrder);
+        out.currentFileAfter = prev.currentFileAfter;
+        out.relowered = false;
+        driver->outSet->steps.push_back(std::move(out));
+        if (driver->stats) driver->stats->stepsReplayed++;
+        return;
+    }
+    TLowerSegment seg;
+    seg.step = step;
+    seg.owner = owner;
+    seg.relowered = true;
+    SegMark mark = segMarkOf(ctx);
+    driver->recorder.cur = &seg;
+    driver->recorder.classDeltaIndex.clear();
+    ctx.recorder = &driver->recorder;
+    fn();
+    ctx.recorder = nullptr;
+    driver->recorder.cur = nullptr;
+    segFinish(ctx, mark, seg);
+    segShapeCheck(ctx, seg, prev, *driver->prevSteps, prevIdx);
+    driver->outSet->steps.push_back(std::move(seg));
+    if (driver->stats) driver->stats->stepsRelowered++;
+}
+
+void collectClassStringLiterals(TLoweringContext& ctx,
+                                const TClassDecl& cls) {
+    for (const auto& ann : cls.annotations)
+        for (const auto& arg : ann.args)
+            collectStringLiterals(ctx, arg.value);
+    for (const auto& member : cls.members) {
+        switch (member.kind) {
+        case TMemberKind::Field:
+            if (member.field.hasInit)
+                collectStringLiterals(ctx, member.field.init);
+            break;
+        case TMemberKind::Method:
+            collectStringLiterals(ctx, member.method.body);
+            collectStringLiterals(ctx, member.method.singleExpr);
+            for (const auto& param : member.method.params)
+                if (param.hasDefault)
+                    collectStringLiterals(ctx, param.defaultExpr);
+            break;
+        case TMemberKind::Property:
+            collectStringLiterals(ctx, member.property.body);
+            break;
+        case TMemberKind::EventBlock:
+            collectStringLiterals(ctx, member.eventBlock.body);
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+TLoweringResult lowerProgramImpl(const TProgram& program,
+                                 const TLoweringOptions& options,
+                                 SegDriver* driver) {
     // The classic backend indexes structs through g_structs; a
     // lowering run owns that table, as cnProgramToAster does.
     g_structs.clear();
@@ -10287,6 +11107,17 @@ TLoweringResult tLowerProgram(const TProgram& program,
     TLoweringContext ctx;
     ctx.program = &program;
     ctx.options = options;
+    if (driver && driver->replay) {
+        size_t fnTotal = 0, glTotal = 0;
+        for (const auto& seg : *driver->prevSteps) {
+            fnTotal += seg.sliceCount[0];
+            glTotal += seg.sliceCount[1];
+        }
+        ctx.result.functions.reserve(fnTotal);
+        ctx.result.globals.reserve(glTotal);
+        ctx.functionNames.reserve(fnTotal * 2);
+        ctx.globalNames.reserve(glTotal * 2);
+    }
     // P6 program-level pre-scan over every file merged into this
     // program: duplicate class definitions are an error naming both
     // files (never silently first-wins), forward references resolve
@@ -10329,10 +11160,17 @@ TLoweringResult tLowerProgram(const TProgram& program,
         checkAnnotations(ctx, program.packageAnnotations,
                          program.packageName, "");
     }
+    auto segT0 = std::chrono::steady_clock::now();
     for (const auto& cls : program.classes)
         registerClass(ctx, cls, cls.name, {},
                       !cls.genericParams.empty());
-    tLowerStringRepresentation(ctx, program);
+    auto segT1 = std::chrono::steady_clock::now();
+    // String-literal collection, one segment per class.
+    for (const auto& cls : program.classes) {
+        segRunStep(ctx, driver, "str:" + cls.name, cls.name, [&] {
+            collectClassStringLiterals(ctx, cls);
+        });
+    }
     // Snapshot: instantiation during body lowering appends to
     // classOrder; those classes are drained from the queue below.
     std::vector<std::string> initial = ctx.classOrder;
@@ -10340,94 +11178,126 @@ TLoweringResult tLowerProgram(const TProgram& program,
         auto it = ctx.classes.find(owner);
         if (it == ctx.classes.end() || it->second.isGenericTemplate)
             continue;
-        tLowerInterfaceEquivalent(ctx, *it->second.decl);
-        lowerClassInternal(ctx, owner);
+        segRunStep(ctx, driver, "class:" + owner, owner, [&] {
+            auto cit = ctx.classes.find(owner);
+            tLowerInterfaceEquivalent(ctx, *cit->second.decl);
+            lowerClassInternal(ctx, owner);
+        });
     }
     while (!ctx.instantiationQueue.empty()) {
         std::string owner = ctx.instantiationQueue.front();
         ctx.instantiationQueue.erase(ctx.instantiationQueue.begin());
         auto it = ctx.classes.find(owner);
-        if (it == ctx.classes.end()) continue;
-        tLowerInterfaceEquivalent(ctx, *it->second.decl);
-        lowerClassInternal(ctx, owner);
+        if (it == ctx.classes.end()) {
+            if (driver && driver->replay)
+                segFail("instantiation of unknown class " + owner);
+            continue;
+        }
+        segRunStep(ctx, driver, "inst:" + owner, owner, [&] {
+            auto cit = ctx.classes.find(owner);
+            tLowerInterfaceEquivalent(ctx, *cit->second.decl);
+            lowerClassInternal(ctx, owner);
+        });
     }
     // Constructors for every constructible class (T-02); the arena
     // allocator is defined by lowering, so this links standalone.
     std::vector<std::string> all = ctx.classOrder;
-    for (const auto& owner : all) lowerConstructorInternal(ctx, owner);
+    for (const auto& owner : all) {
+        segRunStep(ctx, driver, "ctor:" + owner, owner, [&] {
+            lowerConstructorInternal(ctx, owner);
+        });
+    }
     while (!ctx.instantiationQueue.empty()) {
         std::string owner = ctx.instantiationQueue.front();
         ctx.instantiationQueue.erase(ctx.instantiationQueue.begin());
-        lowerClassInternal(ctx, owner);
-        lowerConstructorInternal(ctx, owner);
+        segRunStep(ctx, driver, "instctor:" + owner, owner, [&] {
+            lowerClassInternal(ctx, owner);
+            lowerConstructorInternal(ctx, owner);
+        });
     }
-    // Event registry (U-05-1: static table). One entry struct type +
-    // one array global, filled by runtime-init stores.
-    std::vector<std::pair<std::string, std::string>> handlers;
-    for (const auto& owner : ctx.classOrder) {
-        auto it = ctx.classes.find(owner);
-        if (it == ctx.classes.end()) continue;
-        for (const auto& handler : it->second.eventHandlers)
-            handlers.push_back({handler.event, handler.symbol});
-    }
-    if (!handlers.empty()) {
-        StructDef entry;
-        entry.name = "__aster_cn_t_event_entry";
-        StructField nameField{};
-        nameField.name = "事件名";
-        nameField.ty = Ty::string();
-        nameField.isString = true;
-        entry.fields.push_back(std::move(nameField));
-        StructField handlerField{};
-        handlerField.name = "处理函数";
-        handlerField.ty = Ty::Ptr;
-        entry.fields.push_back(std::move(handlerField));
-        Token token{TK::Ident, entry.name, 1, 1};
-        layoutStruct(entry, token);
-        int entrySid = static_cast<int>(g_structs.size());
-        g_structs.push_back(entry);
-        g_structIndex[entry.name] = entrySid;
-        Global registry;
-        registry.name = "__aster_cn_t_event_registry";
-        registry.ty = Ty::ofStruct(entrySid);
-        registry.isArray = true;
-        registry.count = static_cast<uint32_t>(handlers.size());
-        registry.dims = {registry.count};
-        registry.align = tyAlign(registry.ty);
-        // Constant aggregate like the vtable values above: name is a
-        // string fat pointer {ptr, len} and the handler an address
-        // field, both .rela.data edges. As runtime-init stores the
-        // registry rooted every event handler through __aster_init
-        // whether or not anything subscribed; as data it keeps its
-        // handlers only while the registry itself is reachable
-        // (subscription points take handler addresses directly).
-        registry.rawData.assign(
-            static_cast<size_t>(entry.size) * handlers.size(), 0);
-        registry.init = 1;
-        for (size_t i = 0; i < handlers.size(); ++i) {
-            const uint64_t base =
-                static_cast<uint64_t>(entry.size) * i;
-            registry.dataRelocs.push_back(
-                {base + entry.fields[0].offset,
-                 internString(ctx, handlers[i].first), 0});
-            const uint64_t len = handlers[i].first.size();
-            const size_t lenAt = static_cast<size_t>(
-                base + entry.fields[0].offset + 8);
-            for (int b = 0; b < 8; ++b)
-                registry.rawData[lenAt + b] =
-                    static_cast<uint8_t>(len >> (8 * b));
-            registry.dataRelocs.push_back(
-                {base + entry.fields[1].offset, handlers[i].second, 0});
+    segRunStep(ctx, driver, "tail", "", [&] {
+        // Event registry (U-05-1: static table). One entry struct
+        // type + one array global, filled by runtime-init stores.
+        std::vector<std::pair<std::string, std::string>> handlers;
+        for (const auto& owner : ctx.classOrder) {
+            auto it = ctx.classes.find(owner);
+            if (it == ctx.classes.end()) continue;
+            for (const auto& handler : it->second.eventHandlers)
+                handlers.push_back({handler.event, handler.symbol});
         }
-        ctx.globalNames.insert(registry.name);
-        ctx.result.globals.push_back(std::move(registry));
+        if (!handlers.empty()) {
+            StructDef entry;
+            entry.name = "__aster_cn_t_event_entry";
+            StructField nameField{};
+            nameField.name = "事件名";
+            nameField.ty = Ty::string();
+            nameField.isString = true;
+            entry.fields.push_back(std::move(nameField));
+            StructField handlerField{};
+            handlerField.name = "处理函数";
+            handlerField.ty = Ty::Ptr;
+            entry.fields.push_back(std::move(handlerField));
+            Token token{TK::Ident, entry.name, 1, 1};
+            layoutStruct(entry, token);
+            int entrySid = static_cast<int>(g_structs.size());
+            g_structs.push_back(entry);
+            segNoteStructWrite(ctx, entrySid, entry);
+            g_structIndex[entry.name] = entrySid;
+            segNoteStructIndex(ctx, entry.name, entrySid);
+            Global registry;
+            registry.name = "__aster_cn_t_event_registry";
+            registry.ty = Ty::ofStruct(entrySid);
+            registry.isArray = true;
+            registry.count = static_cast<uint32_t>(handlers.size());
+            registry.dims = {registry.count};
+            registry.align = tyAlign(registry.ty);
+            registry.rawData.assign(
+                static_cast<size_t>(entry.size) * handlers.size(), 0);
+            registry.init = 1;
+            for (size_t i = 0; i < handlers.size(); ++i) {
+                const uint64_t base =
+                    static_cast<uint64_t>(entry.size) * i;
+                registry.dataRelocs.push_back(
+                    {base + entry.fields[0].offset,
+                     internString(ctx, handlers[i].first), 0});
+                const uint64_t len = handlers[i].first.size();
+                const size_t lenAt = static_cast<size_t>(
+                    base + entry.fields[0].offset + 8);
+                for (int b = 0; b < 8; ++b)
+                    registry.rawData[lenAt + b] =
+                        static_cast<uint8_t>(len >> (8 * b));
+                registry.dataRelocs.push_back(
+                    {base + entry.fields[1].offset, handlers[i].second,
+                     0});
+            }
+            ctx.globalNames.insert(registry.name);
+            ctx.result.globals.push_back(std::move(registry));
+        }
+        // P7e: the pending-exception slot and by-name event
+        // registry are always defined, so the APK bootstrap can
+        // reference them whether or not this program uses
+        // try/subscribe forms directly.
+        ensureExcPrimitives(ctx, TNodePos{});
+        ensureEventRegistry(ctx, TNodePos{});
+    });
+    if (driver && std::getenv("ASTER_SEG_TIMING")) {
+        auto segT2 = std::chrono::steady_clock::now();
+        std::fprintf(stderr,
+            "seg timing: prescan+register %.1f ms steps %.1f ms\n",
+            std::chrono::duration<double, std::milli>(
+                segT1 - segT0).count(),
+            std::chrono::duration<double, std::milli>(
+                segT2 - segT1).count());
+        if (driver->replay)
+            std::fprintf(stderr,
+                "seg apply: pools %.1f moves %.1f rest %.1f "
+                "register %.1f ms\n",
+                driver->applyPoolsMs, driver->applyMovesMs,
+                driver->applyRestMs, driver->applyRegisterMs);
     }
-    // P7e: the pending-exception slot and by-name event registry
-    // are always defined, so the APK bootstrap can reference them
-    // (leaf-glue exception capture, event dispatch) whether or
-    // not this program uses try/subscribe forms directly.
-    ensureExcPrimitives(ctx, TNodePos{});
-    ensureEventRegistry(ctx, TNodePos{});
+    if (driver && driver->replay &&
+        driver->prevIdx != driver->prevSteps->size())
+        segFail("segment sequence has unconsumed steps");
     ctx.result.structs = g_structs;
     int classCount = 0;
     for (const auto& owner : ctx.classOrder) {
@@ -10436,7 +11306,58 @@ TLoweringResult tLowerProgram(const TProgram& program,
             ++classCount;
     }
     ctx.result.classCount = classCount;
+    if (driver && driver->outSet)
+        driver->outSet->classCount = classCount;
     return std::move(ctx.result);
+}
+
+} // namespace
+
+TLoweringResult tLowerProgram(const TProgram& program,
+                              const TLoweringOptions& options) {
+    return lowerProgramImpl(program, options, nullptr);
+}
+
+TLoweringResult tLowerProgramRecording(
+    const TProgram& program, const TLoweringOptions& options,
+    const std::string& signatureFingerprint,
+    TLowerSegmentSet& segmentsOut) {
+    segmentsOut = TLowerSegmentSet();
+    segmentsOut.signatureFingerprint = signatureFingerprint;
+    SegDriver driver;
+    driver.recording = true;
+    driver.outSet = &segmentsOut;
+    return lowerProgramImpl(program, options, &driver);
+}
+
+bool tLowerProgramIncremental(
+    const TProgram& program, const TLoweringOptions& options,
+    const std::string& signatureFingerprint,
+    const std::set<std::string>& changedClasses,
+    TLowerSegmentSet previous, TLoweringResult& resultOut,
+    TLowerSegmentSet& segmentsOut, TLowerIncrementalStats& stats) {
+    stats = TLowerIncrementalStats();
+    if (previous.signatureFingerprint != signatureFingerprint) {
+        stats.fallbackReason = "signature fingerprint changed";
+        return false;
+    }
+    segmentsOut = TLowerSegmentSet();
+    segmentsOut.signatureFingerprint = signatureFingerprint;
+    SegDriver driver;
+    driver.replay = true;
+    driver.changed = &changedClasses;
+    driver.outSet = &segmentsOut;
+    driver.prevSteps = &previous.steps;
+    driver.stats = &stats;
+    try {
+        resultOut = lowerProgramImpl(program, options, &driver);
+    } catch (const SegFallback& fallback) {
+        stats.fallbackReason = fallback.reason;
+        stats.replayed = false;
+        return false;
+    }
+    stats.replayed = true;
+    return true;
 }
 
 std::string tLoweringDump(const TProgram& program,

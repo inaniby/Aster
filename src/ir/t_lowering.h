@@ -43,7 +43,10 @@
 //     errors (build-t uses the default: report, then build).
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -192,6 +195,169 @@ struct TLoweringResult {
     int embeddedNetworkInline = 0;
 };
 
+// P7e @嵌入式代码 method classification, recorded during lowering
+// for call-site inlining. (Moved here from t_lowering.cpp so a
+// lower segment can carry the additions a step made.)
+struct TEmbeddedMethod {
+    std::string owner;
+    std::string name;
+    std::string form;   // expression|paired-block|caller-context|
+                        // variable-reference
+    std::string role;   // open|middle|close|context|none
+    std::string context;  // #sys<line>|#sys<source>|bare:e|thread|-
+    std::string bodyText;
+    std::vector<std::pair<std::string, std::string>> params;
+    std::vector<std::string> varRefs;
+    std::string returnTypeName;
+    bool isStatic = false;
+    bool inlineOnly = false;
+    unsigned line = 0;
+};
+
+// ------------------------------------------------------------------
+// Incremental lowering segments (2026-12-16).
+//
+// A whole-program lower is a sequence of steps in a fixed order:
+// per-class string-literal collection, per-class body lowering
+// (initial classes, then generic instantiations as queued),
+// per-class constructors, and a tail (event registry +
+// primitives). Each step's complete effect is recorded as a
+// segment: the result slices it appended plus every shared-state
+// delta later steps can observe (counters, name/string pools --
+// derivable from the slices --, struct-table writes, class-info
+// flags, layout statements, embedded-code registrations).
+//
+// Replay re-runs only the cheap program-wide prelude (prescan +
+// class registration, which must point at the current program's
+// declarations) and then, per step, either moves the recorded
+// segment's slices into the result and re-applies its delta, or
+// re-lowers the step for real when its owning class changed.
+// A re-lowered step must reproduce the recorded delta *shape*
+// (same counters advanced, same function/global/string symbol
+// sets, same struct writes, same class-info delta, same notes);
+// any mismatch aborts the replay and the caller falls back to a
+// full lower, so a segment can only ever save time, never change
+// the result. The caller gates replay on an unchanged program
+// signature fingerprint (member signatures, annotations, bases,
+// const literals -- everything another class's lowering reads)
+// and names the changed classes; generic-template and
+// embedded-code classes must be reported changed whenever their
+// file changed, because other steps clone/inline their bodies.
+struct TLowerSegment {
+    std::string step;   // "str:<class>" | "class:<owner>" |
+                        // "inst:<owner>" | "ctor:<owner>" | "tail"
+    std::string owner;  // owning class ("" for tail)
+    // Slice location in the result a recording/replay produced:
+    // begin/count per result vector, in the order functions,
+    // globals, bindings, events, eventHandlers, layouts,
+    // codeLeaves, notes, embeddedInline. A segment held for
+    // replay instead carries its slices in the vectors below
+    // (counts match sliceCount) and the ranges are stale.
+    std::array<size_t, 9> sliceBegin{};
+    std::array<size_t, 9> sliceCount{};
+    bool relowered = false;  // replay output: step ran for real
+    // Result slices appended by the step, in order (replay input
+    // only; recording/replay output leaves these empty and uses
+    // the ranges above, so no AST is ever deep-copied).
+    std::vector<Function> functions;
+    std::vector<Global> globals;
+    std::vector<TBindingRecord> bindings;
+    std::vector<TEventSignature> events;
+    std::vector<TEventHandlerRecord> eventHandlers;
+    std::vector<TLayoutRecord> layouts;
+    std::vector<TCodeLeafRecord> codeLeaves;
+    std::vector<std::string> notes;
+    std::vector<std::string> embeddedInline;
+    // embeddedForms is a counted map in the result; a step records
+    // the (form, delta) pairs it added, in first-seen order.
+    std::vector<std::pair<std::string, int>> embeddedFormDeltas;
+    // Result counter deltas.
+    int methodDelta = 0;
+    int externalDelta = 0;
+    int codeBlockDelta = 0;
+    int stringLiteralDelta = 0;
+    int resolvedAnnotationDelta = 0;
+    int awaitSyncDelta = 0;
+    int embeddedNetworkDelta = 0;
+    // Shared counters after the step (absolute values; replay
+    // checks the running counters land exactly here).
+    int nextString = 0;
+    int nextCode = 0;
+    int nextTemp = 0;
+    int nextArrayLit = 0;
+    int nextEmbeddedPair = 0;
+    int nextSynthetic = 0;
+    // Declared-primitive flags after the step, in context order:
+    // alloc, concat, order, eventRegister, arrayLength, strLength,
+    // allocArray, arena, excPrimitives, eventRegistry, capturePack,
+    // embeddedExternals.
+    std::vector<char> flagsAfter;
+    std::string globalBaseClassAfter;
+    // Array-literal constructor cache additions (key -> symbol).
+    std::vector<std::pair<std::string, std::string>> arrayLitAdds;
+    // Embedded-code registrations made by the step.
+    std::vector<TEmbeddedMethod> embeddedAdds;
+    // Layout initializer statements appended per owner (folded
+    // into that owner's constructor step).
+    std::vector<std::pair<std::string, std::vector<Stmt>>> layoutAdds;
+    // Generic instantiations registered by the step, in order:
+    // registry name, template class name, substitution. Replay
+    // re-registers them against the current program (decl
+    // pointers must be current); the placeholder struct sid each
+    // registration allocated is reproduced by registration order
+    // and checked against structWrites.
+    struct NewClass {
+        std::string registryName;
+        std::string templateName;
+        std::map<std::string, std::string> subst;
+    };
+    std::vector<NewClass> newClasses;
+    std::vector<std::string> instantiationAdds;  // queue appends
+    // Struct-table writes: (sid, definition) for assignments and
+    // appends alike, in write order. Appends have sid == table
+    // size before the write. Placeholder appends from newClasses
+    // registration are NOT recorded here (registration replays
+    // them); every other write is.
+    std::vector<std::pair<int, StructDef>> structWrites;
+    std::vector<std::pair<std::string, int>> structIndexAdds;
+    // Class-info mutations: final flag/vtable values for every
+    // class the step touched.
+    struct ClassDelta {
+        std::string name;
+        bool bodiesLowered = false;
+        bool structLaidOut = false;
+        bool ctorLowered = false;
+        bool ctorNeeded = false;
+        int vtableSid = -1;
+        std::string vtableGlobal;
+    };
+    std::vector<ClassDelta> classDeltas;
+    // Embedded-pair state after the step (small maps, snapshot).
+    std::map<std::string, std::vector<std::string>> embeddedOpenPairs;
+    std::map<std::string, std::string> embeddedLastPair;
+    // Interleaving of newClasses ('n'), structWrites ('w') and
+    // structIndexAdds ('x') in recording order: placeholder struct
+    // sids are allocated by registration, so replay must apply
+    // registrations and struct writes in the original order.
+    std::vector<std::pair<char, size_t>> applyOrder;
+    std::string currentFileAfter;
+};
+
+struct TLowerSegmentSet {
+    // Caller-supplied program signature fingerprint the segments
+    // were recorded under; replay requires the same value.
+    std::string signatureFingerprint;
+    std::vector<TLowerSegment> steps;
+    int classCount = 0;
+};
+
+struct TLowerIncrementalStats {
+    bool replayed = false;
+    int stepsReplayed = 0;
+    int stepsRelowered = 0;
+    std::string fallbackReason;  // when replayed == false
+};
+
 // Opaque lowering state (class registry, scopes, string pool, ...).
 // Defined in t_lowering.cpp; the per-rule entries below take it by
 // reference so tLowerProgram can drive them in program order.
@@ -202,6 +368,29 @@ struct TLoweringContext;
 // AN-* annotation, which is never silently dropped).
 TLoweringResult tLowerProgram(const TProgram& program,
                               const TLoweringOptions& options = {});
+
+// Full lower that also records the segment set (for a later
+// incremental replay). The result is exactly tLowerProgram's.
+TLoweringResult tLowerProgramRecording(
+    const TProgram& program, const TLoweringOptions& options,
+    const std::string& signatureFingerprint,
+    TLowerSegmentSet& segmentsOut);
+
+// Incremental lower: replay `previous` (moved from; its slices
+// move into the result), re-lowering only steps owned by
+// `changedClasses`. Returns false (result/segmentsOut untouched
+// in meaning, stats.fallbackReason set) when the replay cannot
+// be proven identical to a full lower; the caller then runs
+// tLowerProgramRecording. On success segmentsOut is the updated
+// segment set for the next edit. Throws aster::Error exactly
+// where a full lower of this program throws (a changed class
+// that no longer lowers is an error, not a fallback).
+bool tLowerProgramIncremental(
+    const TProgram& program, const TLoweringOptions& options,
+    const std::string& signatureFingerprint,
+    const std::set<std::string>& changedClasses,
+    TLowerSegmentSet previous, TLoweringResult& resultOut,
+    TLowerSegmentSet& segmentsOut, TLowerIncrementalStats& stats);
 
 // One-line-per-item对照 dump of a lowering result.
 std::string tLoweringDump(const TProgram& program,
