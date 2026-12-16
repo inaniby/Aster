@@ -45,7 +45,7 @@ fi
 printf '%s\n' '[2/9] Source guards: the parameter length map, its init, and the read-side check'
 # A regression that drops the design must fail here, before a behavioural check
 # has to explain it.
-grep -qF 'std::map<int,uint32_t> paramArrayLength;' src/backend-aarch64/codegen.h \
+grep -qF 'SlotTable<uint32_t> paramArrayLength;' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: paramArrayLength member missing from Codegen' >&2; exit 1; }
 # The init fill inside the `if(tyIsPtrToElem(pt))` block: both the dimension
 # list (multi-dimensional chain) and the element count (single-dimensional read
@@ -64,7 +64,7 @@ grep -qF 'if(!an.empty()){int aslot=lookup(an);' src/backend-aarch64/codegen.h \
 # arrayLengthOf must still consult localArrayLength first: changing it would
 # retype `&a` on a parameter (AddrOf at the arrayLengthOf call site) and move
 # default bytes, so the guard proves we did not regress there.
-grep -qF 'auto it=localArrayLength.find(slot);return it==localArrayLength.end()?0:it->second;' src/backend-aarch64/codegen.h \
+grep -qF 'const uint32_t* it=localArrayLength.find(slot);return it?*it:0;' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: arrayLengthOf must still short-circuit on localArrayLength' >&2; exit 1; }
 printf '%s\n' 'PASS: paramArrayLength member, its init fill, and both check sites pinned'
 

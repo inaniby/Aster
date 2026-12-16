@@ -90,7 +90,7 @@ grep -qF 's.count=dimsTotal(s.dims,localLimit,"local array length",id.s,id.line,
 grep -qF 's.fields.push_back({fn.s,fty,0,flen,std::move(dims),std::move(fieldFuncSig),fieldIsFunc});' src/parser/parser.h \
     || { echo 'FAIL: structDeclaration() no longer records a field dimension list' >&2; exit 1; }
 # The main-program registration feeds Sema's global dimension map.
-grep -qF 'arrayDims[g.name]=g.dims;' src/aster.cpp \
+grep -qF 'arrayDims.insertOrAssign(g.name,&g.dims);' src/aster.cpp \
     || { echo 'FAIL: a multi-dimensional global is not registered with its dimensions' >&2; exit 1; }
 
 # (2) One chain shape, and the name rides on the innermost node.
@@ -130,9 +130,9 @@ grep -qF 'void emitIndexAddr(const Expr& e){' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: emitIndexAddr() is missing' >&2; exit 1; }
 grep -qF 'void emitElemStride(int idxReg,uint64_t stride){' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: emitElemStride() is missing' >&2; exit 1; }
-grep -qF 'std::map<int,std::vector<uint32_t>> slotDims;' src/backend-aarch64/codegen.h \
+grep -qF 'SlotTable<std::vector<uint32_t>> slotDims;' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: Codegen no longer remembers a local array dimension list' >&2; exit 1; }
-grep -qF 'const std::map<std::string,std::vector<uint32_t>>& globalArrayDims;' src/backend-aarch64/codegen.h \
+grep -qF 'const FlatStrMap<const std::vector<uint32_t>*>& globalArrayDims;' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: Codegen no longer receives the global dimension map' >&2; exit 1; }
 grep -qF 'localArrayLength[slot]=s.dims[0];slotDims[slot]=s.dims;' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: a local array registration no longer records its dimensions' >&2; exit 1; }

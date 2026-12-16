@@ -96,7 +96,7 @@ grep -qF 'static uint32_t cmpZeroX(int reg){return 0xf1000000u|(uint32_t(reg)<<5
     || { echo 'FAIL: CMP Xn, #0 (cmpZeroX) missing or damaged' >&2; exit 1; }
 grep -qF 'if(tyIsInteger(t)){' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: emitCondition has no integer-condition path' >&2; exit 1; }
-grep -qF 'emit(tyIs64(t)?cmpZeroX(r):cmpZero(r));releaseTemp(r);' src/backend-aarch64/codegen.h \
+grep -qF 'const int cond=cbzCond(r,tyIs64(t),false);' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: an integer condition must be tested at its own width' >&2; exit 1; }
 # The shared condition message, in both the sema and the codegen copy (sema
 # wraps it in loc(), so the message itself is what is counted).
@@ -472,7 +472,7 @@ build_mutant() { # build_mutant <name> <sed-expr>
 # m5: arithmetic stops refusing a bool operand. m6: the global-initializer gate
 # is bypassed. m7: a bool struct field initialized from `true` stores 0.
 build_mutant m1 's/if(!isComparison(e.k)&&t!=Ty::Bool&&!tyIsInteger(t))/if(!isComparison(e.k)\&\&t!=Ty::Bool)/'
-build_mutant m2 's/emit(tyIs64(t)?cmpZeroX(r):cmpZero(r));releaseTemp(r);/emit(cmpZero(r));releaseTemp(r);/'
+build_mutant m2 's/const int cond=cbzCond(r,tyIs64(t),false);/const int cond=cbzCond(r,false,false);/'
 build_mutant m3 's/z->boolLit=true;z->line=tok.line;z->col=tok.col;return z;/z->boolLit=true;z->n=tok.k==TK::True?0u:0u;z->line=tok.line;z->col=tok.col;return z;/'
 # m4: a bool slot stops accepting the 0/1 integer constant it has always
 # accepted — the two isBoolConstant copies (sema's and codegen's) change

@@ -38,11 +38,11 @@ grep -qF 'void check(const Function& f){' src/sema/sema.h \
     || { echo 'FAIL: per-function semantic entry point missing' >&2; exit 1; }
 grep -qF 'void checkCondition(const Expr& e){' src/sema/sema.h \
     || { echo 'FAIL: semantic condition rule missing' >&2; exit 1; }
-grep -qF 'Sema sema{arities,globalNames,externFunctions,arrayGlobals,boolGlobals,constGlobals,pointerReturnFunctions,boolReturnFunctions,' src/aster.cpp \
+grep -qF 'sema.emplace(arities,globalNames,externFunctions,arrayGlobals,constGlobals,' src/aster.cpp \
     || { echo 'FAIL: semantic pass not constructed in compileProgram' >&2; exit 1; }
-grep -qF 'sema.check(*f);' src/aster.cpp \
+grep -qF 'sema->check(*f);' src/aster.cpp \
     || { echo 'FAIL: functions are not type-checked before codegen' >&2; exit 1; }
-grep -qF 'sema.check(init);' src/aster.cpp \
+grep -qF 'sema->check(init);' src/aster.cpp \
     || { echo 'FAIL: the synthetic run-time initializer is not type-checked' >&2; exit 1; }
 # The pass and codegen must share ONE definition of constant folding and of
 # "is this a comparison", or the two passes can disagree about a program.

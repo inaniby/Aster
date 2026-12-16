@@ -100,7 +100,7 @@ guard 'else if(kw("const"))k=TK::Const;' 'the const reserved word' src/lexer/lex
 guard 'struct TypeAlias { Ty ty=Ty::I32; bool isFunc=false; FuncSig sig;' 'the alias record' src/common/ast.h
 guard 'extern std::map<std::string,TypeAlias> g_typeAlias;' 'the alias table' src/common/ast.h
 guard 'inline const TypeAlias* typeAliasOf(const std::string& name){' 'the alias lookup' src/common/ast.h
-guard 'if(const TypeAlias* ta=typeAliasOf(cur().s)){' 'the expansion in parseType' src/parser/parser.h
+guard 'if(const TypeAlias* ta=g_typeAlias.empty()?nullptr:typeAliasOf(cur().s)){' 'the expansion in parseType' src/parser/parser.h
 guard 'if(ta->isFunc){pendingFuncType=true;pendingFuncSig=ta->sig;}' 'the signature an alias carries' src/parser/parser.h
 guard 'void typeAliasDeclaration(){' 'the type-alias declaration' src/parser/parser.h
 guard 'if(eat(TK::Type)){typeAliasDeclaration();continue;}' 'the file-scope hook' src/parser/parser.h
@@ -111,7 +111,7 @@ guard 'if(eat(TK::Const))return letStatement(true);' 'the local const hook' src/
 guard 'Stmt letStatement(bool isConst=false){' 'the const flag on a let' src/parser/parser.h
 guard 'bool isConst=false;' 'the const flag in a Sema binding' src/common/ast.h src/sema/sema.h
 guard 'bool isConstName(const std::string& n) const {' 'the one read-only question' src/sema/sema.h
-guard 'const std::set<std::string>& constGlobals;' 'the const globals reaching Sema' src/sema/sema.h
+guard 'const FlatStrMap<char>& constGlobals;' 'the const globals reaching Sema' src/sema/sema.h
 guard 'if(b->isConst)throw Error(loc(s.line,s.col,"cannot assign to a const: "+s.name));' 'the refusal at an assignment' src/sema/sema.h
 guard 'if(isConstName(s.name)&&!s.isArrayInit)throw Error(loc(s.line,s.col,"cannot assign to a const: "+s.name));' 'the refusal at an element store' src/sema/sema.h
 guard 'if(s.idx->a&&s.idx->a->k==Expr::Var&&isConstName(s.idx->a->name))' 'the refusal at a field store' src/sema/sema.h

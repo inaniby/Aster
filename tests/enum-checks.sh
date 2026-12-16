@@ -76,7 +76,7 @@ grep -qF 'enum Kind { I8, I16, I32, U32, U8, U16, I64, U64, Ptr, Bool, Enum, Str
 grep -qF 'void enumDeclaration(){' src/parser/parser.h \
     || { echo "FAIL: enumDeclaration is gone" >&2; exit 1; }
 # an enumerator folds to its integer at parse time
-grep -qF 'if(g_enumConsts.count(tok.s)){' src/parser/parser.h \
+grep -qF 'if(!g_enumConsts.empty()){' src/parser/parser.h \
     || { echo "FAIL: primary() no longer folds an enumerator to a Num" >&2; exit 1; }
 # the nominal isolation lives in tyAssignable
 grep -qF 'if(to.k==Ty::Enum||from.k==Ty::Enum){' src/sema/sema.cpp \

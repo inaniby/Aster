@@ -107,11 +107,11 @@ grep -qF 'setSh(kVerBase+1,nGnuVersionD,0x6ffffffd,0x2,verDefOff,verDefOff,verDe
 grep -qF 'const uint32_t kDynEntries=15u+(hasInit?2u:0u);' src/backend-aarch64/linker.cpp \
     || fail "kDynEntries lost the five version tags (the .dynamic truncation bug is back)"
 # The GNU writer: its own section row, its own import mapping, its sized table.
-grep -qF 'const uint32_t verBaseStr=addDynStr(baseName);' src/backend-aarch64/linker.cpp \
+grep -qF 'const uint32_t verBaseStr=addVerStr(baseName);' src/backend-aarch64/linker.cpp \
     || fail "the GNU writer no longer puts the BASE version name in .dynstr"
-grep -qF 'const uint32_t verAsterStr=addDynStr("aster");' src/backend-aarch64/linker.cpp \
+grep -qF 'const uint32_t verAsterStr=addVerStr("aster");' src/backend-aarch64/linker.cpp \
     || fail "the GNU writer no longer puts the version name in .dynstr"
-grep -qF 'const uint64_t gnuVersionSize=nsym*2;' src/backend-aarch64/linker.cpp \
+grep -qF 'gnuVersionSize=gnuVersion.size();' src/backend-aarch64/linker.cpp \
     || fail "the GNU writer no longer sizes .gnu.version at two bytes per dynamic symbol"
 grep -qF 'gnuVersion[(gnuSymOffset+(uint32_t)j)*2]=2;' src/backend-aarch64/linker.cpp \
     || fail "the GNU writer no longer marks its defined symbols with index 2"

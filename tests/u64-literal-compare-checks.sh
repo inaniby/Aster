@@ -73,7 +73,7 @@ fi
 # [2/9] Source guards. Each rule is pinned at the line that implements it.
 # ---------------------------------------------------------------------------
 printf '%s\n' '[2/9] Source guards: the literal typing and comparison rules'
-grep -qF 'if(suf.empty()&&n>0x7fffffffffffffffULL)nn->suffix=Expr::LSUL;' src/parser/parser.h \
+grep -qF 'if(sufKind==0&&n>0x7fffffffffffffffULL)nn->suffix=Expr::LSUL;' src/parser/parser.h \
     || { echo 'FAIL: primary() no longer types an unsuffixed literal past 2^63-1 as u64 (F-01)' >&2; exit 1; }
 grep -qF 'if(p->suffix==Expr::LSU)return false;' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: constExceedsI32 no longer lets the `u` suffix win (F-06)' >&2; exit 1; }
@@ -285,7 +285,7 @@ mutate() {   # mutate <name> <sed-script> <expectation...>
 # m1: the u64 typing of an oversized unsuffixed literal is removed, so the
 # comparison goes back to reading its top bit as a sign.
 mutate 'm1: oversized literals stay i32-typed' \
-    's|if(suf.empty()&&n>0x7fffffffffffffffULL)nn->suffix=Expr::LSUL;||' \
+    's|if(sufKind==0&&n>0x7fffffffffffffffULL)nn->suffix=Expr::LSUL;||' \
     must_differ 'max u64 > 0' 1 'fn main() : i32 { if (18446744073709551615 > 0) { return 1; } return 0; }'
 # m2: the `u` suffix no longer wins over the magnitude test, so a u32
 # operation is forced to 64 bits and stops wrapping.

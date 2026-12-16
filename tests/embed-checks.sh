@@ -82,7 +82,7 @@ grep -qF 'embedded file is empty' src/parser/parser.h \
 grep -qF 'embedBlobs.emplace(full, std::move(bytes)).first->second;' src/parser/parser.h \
     || { echo 'FAIL: embedded blobs are no longer deduplicated' >&2; exit 1; }
 # A ptr global may now be initialized with a pointer.
-grep -qF 'if(g.ty!=Ty::Ptr&&g.initExpr&&exprYieldsPtr(' src/aster.cpp \
+grep -qF 'if(g.ty!=Ty::Ptr&&exprYieldsPtr(' src/aster.cpp \
     || { echo 'FAIL: global ptr initialization is rejected again' >&2; exit 1; }
 grep -qF 'case Expr::Embed: return Ty::Ptr;' src/backend-aarch64/codegen.h src/sema/sema.h \
     || { echo 'FAIL: @embed no longer types as ptr' >&2; exit 1; }

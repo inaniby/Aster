@@ -62,7 +62,7 @@ grep -qF '    int unescape(char e, unsigned l, unsigned c) {' src/lexer/lexer.h 
 grep -qF 'case '"'"'a'"'"': return '"'"'\a'"'"';    // v0.23.50-dev: the escapes the string table used to refuse' src/lexer/lexer.h \
     || { echo "FAIL: unescape no longer handles the extended escapes" >&2; exit 1; }
 # the character literal dispatches to a Char token
-grep -qF 'v.push_back({TK::Char, std::string(1,(char)(unsigned char)value), l, c}); continue;' src/lexer/lexer.h \
+grep -qF 'v.emplace_back(TK::Char, std::string(1,(char)(unsigned char)value), l, c); continue;' src/lexer/lexer.h \
     || { echo "FAIL: the lexer no longer emits a Char token" >&2; exit 1; }
 # binary and hex prefix detection, and the digit-separator rule
 grep -qF 'bool isHex=false, isBin=false;' src/lexer/lexer.h \
@@ -70,9 +70,9 @@ grep -qF 'bool isHex=false, isBin=false;' src/lexer/lexer.h \
 grep -qF 'digit separator '"'"'_'"'"' must be between two digits in ' src/parser/parser.h \
     || { echo "FAIL: the digit-separator rule is missing" >&2; exit 1; }
 # the suffix maps to the three pinned widths
-grep -qF 'if(low=="u"){nn->suffix=Expr::LSU;' src/parser/parser.h \
+grep -qF 'if(sufKind==1){nn->suffix=Expr::LSU;' src/parser/parser.h \
     || { echo "FAIL: primary() no longer pins a u32 suffix" >&2; exit 1; }
-grep -qF 'else if(low=="l"){nn->suffix=Expr::LSL;' src/parser/parser.h \
+grep -qF 'else if(sufKind==2){nn->suffix=Expr::LSL;' src/parser/parser.h \
     || { echo "FAIL: primary() no longer pins an i64 suffix" >&2; exit 1; }
 grep -qF 'else {nn->suffix=Expr::LSUL;}' src/parser/parser.h \
     || { echo "FAIL: primary() no longer pins a u64 suffix" >&2; exit 1; }
@@ -299,7 +299,7 @@ mutate 'm2: binary literal decode removed' \
 # m3: the u32 suffix range check is gone, so a value past 2^32 is silently
 # truncated into the slot. The real compiler refuses it; the mutant accepts.
 mutate 'm3: the u32 suffix ceiling is dropped' \
-    's|if(low=="u"){nn->suffix=Expr::LSU; if(n>0xffffffffULL)throw Error("u32 literal out of range at .*|if(low=="u"){nn->suffix=Expr::LSU;}|' \
+    's|if(sufKind==1){nn->suffix=Expr::LSU; if(n>0xffffffffULL)throw Error("u32 literal out of range at .*|if(sufKind==1){nn->suffix=Expr::LSU;}|' \
     must_now_compile 'u32 suffix past 2^32' "fn main() : i32 { let x: u64 = 0x1_0000_0001u; return 0; }"
 printf '%s\n' 'PASS: three mutated compilers each lose exactly one rule, and the checks notice'
 fi

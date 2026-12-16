@@ -41,7 +41,7 @@ grep -qF 'bool boundsCheck=false;' src/backend-aarch64/codegen.h \
 # intent — the flag has to reach the member.
 grep -qF 'boundsCheck(runtimeBoundsCheck)' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: boundsCheck is not threaded into Codegen' >&2; exit 1; }
-grep -qF 'void emitBoundsCheck(const std::string& name,const Expr& index,int idxReg){' src/backend-aarch64/codegen.h \
+grep -qF 'void emitBoundsCheck(std::string_view name,const Expr& index,int idxReg){' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: emitBoundsCheck missing from codegen' >&2; exit 1; }
 grep -qF 'static uint32_t brk(uint32_t imm){return 0xd4200000u|((imm&0xffffu)<<5);}' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: BRK encoding helper missing' >&2; exit 1; }

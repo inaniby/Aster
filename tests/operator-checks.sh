@@ -62,7 +62,7 @@ grep -qF 'E x=shift();' src/parser/parser.h \
     || { echo 'FAIL: shift() is not wired into the expression chain' >&2; exit 1; }
 # `<<=` must be one token, not `<<` followed by `=`: the lexer decides by
 # lookahead, and a regression here turns `x <<= 1` into a syntax error at best.
-grep -qF "if(peek()=='='){take();v.push_back({TK::ShlEq,\"<<=\",l,c});}" src/lexer/lexer.h \
+grep -qF "if(peek()=='='){take();v.emplace_back(TK::ShlEq,"<<=",3,l,c);}" src/lexer/lexer.h \
     || { echo 'FAIL: <<= must be lexed as a single token' >&2; exit 1; }
 # The encodings, each read off gcc output for the equivalent C.
 grep -qF '0x9b008000u:0x1b008000u' src/backend-aarch64/codegen.h \

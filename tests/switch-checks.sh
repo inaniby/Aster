@@ -94,7 +94,7 @@ grep -qF 'std::vector<std::string> loopNames;' src/sema/sema.h \
 grep -qF 'size_t loopIndexFor(const Stmt& s) const {' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: loopIndexFor() is missing' >&2; exit 1; }
 # The comparison chain: a mismatch branches over this case's body.
-grep -qF 'patchCond(skip,1,code.size())' src/backend-aarch64/codegen.h \
+grep -qF 'patchCond(skip,skipCond,code.size())' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: the switch no longer branches on mismatch' >&2; exit 1; }
 printf '%s\n' 'PASS: all the switch and label changes are pinned in the source'
 
@@ -330,7 +330,7 @@ else
 # m1: the case's skip branch is inverted — a match now skips the body and a
 # mismatch falls into it, so the wrong case body runs.
 mutate 'm1: the mismatch branch is inverted' \
-    's|patchCond(skip,1,code.size())|patchCond(skip,0,code.size())|' \
+    's|patchCond(skip,skipCond,code.size())|patchCond(skip,0,code.size())|' \
     must_differ 'no case matches, default 99' 99 'fn main() : i32 { let x: i32 = 7; let r: i32 = 0; switch (x) { case 1: r = 11; case 2: r = 22; default: r = 99; } return r; }'
 # m2: a labeled break/continue always targets the innermost loop instead of the
 # named one, so `continue outer` no longer crosses out of the inner loop.

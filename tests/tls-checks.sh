@@ -120,7 +120,7 @@ grep -qF 'relocations.push_back({uint64_t(adrp)*4,"__aster_tls_block",kRelAdrp})
 # TLSDESC: ADRP/ADD form the descriptor address in X0 (relocated against the
 # gat slot), LDR X1,[X0] loads the resolver, BLR X1 calls it, and the answer
 # in X0 is added to TPIDR_EL0.
-grep -qF 'relocations.push_back({uint64_t(adrp)*4,gatTlsSymbol(name),kRelAdrp});' src/backend-aarch64/codegen.h \
+grep -qF 'relocations.push_back({uint64_t(adrp)*4,gatTlsSymbol(std::string(name)),kRelAdrp});' src/backend-aarch64/codegen.h \
     || fail "the TLSDESC descriptor ADRP is missing from the shared-object access"
 grep -qF 'emit(0xf9400001u);' src/backend-aarch64/codegen.h \
     || fail "the TLSDESC LDR X1,[X0] (resolver load) is missing"

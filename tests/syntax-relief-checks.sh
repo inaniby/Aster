@@ -63,9 +63,9 @@ grep -qF "peek()=='x'||peek()=='X'" src/lexer/lexer.h \
 # concatenated at run time. The pin reads the branch as written.
 grep -qF 'std::string(isBin?"binary":"hexadecimal")+" literal has no digits at "' src/lexer/lexer.h \
     || { echo 'FAIL: the bare-0x diagnostic is missing' >&2; exit 1; }
-grep -qF 'const bool hex=digits.size()>1&&digits[0]=='\''0'\''&&(digits[1]=='\''x'\''||digits[1]=='\''X'\'');' src/parser/parser.h \
+grep -qF "if(c1=='x'||c1=='X'){base=16;nextSig();}" src/parser/parser.h \
     || { echo 'FAIL: unsignedLiteral no longer detects the hexadecimal prefix' >&2; exit 1; }
-grep -qF 'hex?16:10' src/parser/parser.h \
+grep -qF 'unsigned base=10;' src/parser/parser.h \
     || { echo 'FAIL: unsignedLiteral no longer selects base 16 for hex' >&2; exit 1; }
 if grep -qF 'std::stoull(tok.s,&used,10)' src/parser/parser.h; then
     echo 'FAIL: unsignedLiteral is back to a hardcoded base 10' >&2; exit 1

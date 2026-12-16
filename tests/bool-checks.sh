@@ -43,7 +43,7 @@ grep -qF 'int genBool(const Expr& e){' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: bool materialization missing from codegen' >&2; exit 1; }
 grep -qF 'emit(movInt(t,isAnd?0:1));' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: short-circuit prologue missing (&& / || must preload the deciding value)' >&2; exit 1; }
-grep -qF 'patchCond(jump,isAnd?0:1,code.size());' src/backend-aarch64/codegen.h \
+grep -qF 'patchCond(jump,cbzCond(a,false,!isAnd),code.size());' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: short-circuit skip branch missing' >&2; exit 1; }
 # 0x1a9f07e0 is CSINC with Rn = Rm = WZR (31) and op2 = 01 — i.e. CSET. The low
 # three bits (0xe0) are part of Rn/Rm; dropping them silently turns the encode

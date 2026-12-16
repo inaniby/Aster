@@ -79,11 +79,11 @@ grep -qF 'if(!refuseNarrow||semaTypeIsPlaceholder(e))return;' src/sema/sema.h \
 # quietly become universal or quietly disappear: `refuseNarrow` is the
 # parameter that names it. v0.23.74-dev (F-11) adds a third call site — the
 # store through a typed pointer — so three call sites now pass false.
-grep -qF 'const std::string& what,bool refuseNarrow=true)' src/sema/sema.h \
+grep -qF 'What what,bool refuseNarrow=true)' src/sema/sema.h \
     || { echo "FAIL: the narrowing rule no longer has a named exemption" >&2; exit 1; }
 [ "$(aster_count_c 'checkValue(.*,\*s\.expr,actual,.*,false);' src/sema/sema.h)" = 3 ] \
     || { echo "FAIL: the element/field/DerefAssign store exemption is not exactly three call sites" >&2; exit 1; }
-grep -qF 'checkValue(retType,*s.expr,actual,"return type mismatch in function "+fn);' src/sema/sema.h \
+grep -qF 'checkValue(retType,*s.expr,actual,What{"return type mismatch in function ",fn});' src/sema/sema.h \
     || { echo "FAIL: a return no longer goes through the same rule an argument does" >&2; exit 1; }
 printf '%s\n' 'PASS: all five rules are pinned in the source'
 
