@@ -52,8 +52,12 @@ printf '%s\n' '[2/9] Source guards: the switch and label changes'
 grep -qF 'Switch, Case, Default, // v0.23.49-dev: the switch statement' src/common/ast.h \
     || { echo 'FAIL: TK no longer declares Switch, Case, Default' >&2; exit 1; }
 # Their spellings in the lexer chain, after the loop-control words.
-grep -qF 'else if(x=="switch")k=TK::Switch; else if(x=="case")k=TK::Case; else if(x=="default")k=TK::Default;' src/lexer/lexer.h \
-    || { echo 'FAIL: the lexer no longer recognises switch/case/default' >&2; exit 1; }
+grep -qF 'else if(kw("switch"))k=TK::Switch;' src/lexer/lexer.h \
+    || { echo 'FAIL: the lexer no longer recognises switch' >&2; exit 1; }
+grep -qF 'else if(kw("case"))k=TK::Case;' src/lexer/lexer.h \
+    || { echo 'FAIL: the lexer no longer recognises case' >&2; exit 1; }
+grep -qF 'else if(kw("default"))k=TK::Default;' src/lexer/lexer.h \
+    || { echo 'FAIL: the lexer no longer recognises default' >&2; exit 1; }
 # Stmt gains the Switch kind and the case/default/label fields.
 grep -qF 'Break, Continue, Switch, Expr' src/common/ast.h \
     || { echo 'FAIL: Stmt::Kind no longer declares Switch' >&2; exit 1; }

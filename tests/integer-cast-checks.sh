@@ -72,7 +72,7 @@ grep -qF '#define ASTER_VERSION_STRING "0.24.0-dev"' src/common/common.h \
 # the token and the keyword
 grep -qF '    U64,' src/common/ast.h \
     || { echo "FAIL: enum class TK no longer declares U64" >&2; exit 1; }
-grep -qF 'else if(x=="u64")k=TK::U64;' src/lexer/lexer.h \
+grep -qF 'else if(kw("u64"))k=TK::U64;' src/lexer/lexer.h \
     || { echo "FAIL: the lexer no longer maps the u64 keyword" >&2; exit 1; }
 # the type kind, its size/align, and its three predicates
 grep -qF 'U64' src/common/ast.h >/dev/null \

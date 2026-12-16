@@ -55,8 +55,10 @@ printf '%s\n' '[2/9] Source guards: keywords, literal flag, type rules, encoding
 # The tokens and the lexer entries that produce them.
 grep -qF 'True, False,         // v0.23.25-dev: Bool literals' src/common/ast.h \
     || { echo 'FAIL: true/false token kinds missing' >&2; exit 1; }
-grep -qF 'else if(x=="true")k=TK::True; else if(x=="false")k=TK::False;' src/lexer/lexer.h \
-    || { echo 'FAIL: true/false are not lexed as keywords' >&2; exit 1; }
+grep -qF 'else if(kw("true"))k=TK::True;' src/lexer/lexer.h \
+    || { echo 'FAIL: true is not lexed as a keyword' >&2; exit 1; }
+grep -qF 'else if(kw("false"))k=TK::False;' src/lexer/lexer.h \
+    || { echo 'FAIL: false is not lexed as a keyword' >&2; exit 1; }
 # The literal flag on the Num node and the parser branch that sets it.
 grep -qF 'bool boolLit=false;' src/common/ast.h \
     || { echo 'FAIL: the Expr bool-literal flag is missing' >&2; exit 1; }

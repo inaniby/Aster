@@ -19,7 +19,7 @@ ${CXX:-c++} -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror src/aster.cpp -o "$O
 printf '%s\n' '[2/7] Source guard: for is a first-class statement with a deferred continue target'
 # A regression that drops the for statement kind, the clause grammar, the
 # step placement, or the continue-to-step patching must fail here first.
-grep -qF 'else if(x=="for")k=TK::For;' src/lexer/lexer.h \
+grep -qF 'else if(kw("for"))k=TK::For;' src/lexer/lexer.h \
     || { echo 'FAIL: for keyword missing from the lexer' >&2; exit 1; }
 grep -qF 'For, Break, Continue' src/common/ast.h \
     || { echo 'FAIL: Stmt::For missing from the statement kinds' >&2; exit 1; }

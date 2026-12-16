@@ -101,7 +101,7 @@ guard 'void structDeclaration(bool isUnion){' 'the shared aggregate parser' src/
 guard 'StructDef s;s.name=id.s;s.isUnion=isUnion;' 'the declaration bit is set' src/parser/parser.h
 guard 'void structDeclaration(){ structDeclaration(false); }' 'the struct entry point is unchanged' src/parser/parser.h
 guard 'if(eat(TK::Union)){structDeclaration(true);continue;}' 'the union top-level dispatch' src/parser/parser.h
-guard 'else if(x=="union")k=TK::Union;' 'the union reserved word' src/lexer/lexer.h
+guard 'else if(kw("union"))k=TK::Union;' 'the union reserved word' src/lexer/lexer.h
 # v0.23.77-dev: `Union` is no longer the *last* token kind — the do-while round
 # appended `Do` after it — so the guard pins the member itself (its trailing
 # comma and the comment) rather than the closing brace of the enum.

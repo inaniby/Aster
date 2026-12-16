@@ -23,7 +23,7 @@ printf '%s\n' '[2/8] Source guard: bool type, logical operators, else-if sugar'
 # A regression that drops the bool keyword, the And/Or/Not expression kinds,
 # the short-circuit code shape, the CSET encoding, or the else-if desugaring
 # must fail here first, before any behavioral check runs.
-grep -qF 'else if(x=="bool")k=TK::Bool;' src/lexer/lexer.h \
+grep -qF 'else if(kw("bool"))k=TK::Bool;' src/lexer/lexer.h \
     || { echo 'FAIL: bool keyword missing from the lexer' >&2; exit 1; }
 grep -qF 'Lt, Le, Gt, Ge, Plus, Minus, Star, Slash, LBracket, RBracket, At, And, Or, Not,' src/common/ast.h \
     || { echo 'FAIL: And/Or/Not tokens missing from the token kinds' >&2; exit 1; }

@@ -64,7 +64,7 @@ printf '%s\n' '[2/9] Source guards: enum'
 grep -qF '#define ASTER_VERSION_STRING "0.24.0-dev"' src/common/common.h \
     || { echo "FAIL: the version constant is not 0.23.77-dev" >&2; exit 1; }
 # the lexer recognises `enum` as a reserved word
-grep -qF 'else if(x=="enum")k=TK::Enum;' src/lexer/lexer.h \
+grep -qF 'else if(kw("enum"))k=TK::Enum;' src/lexer/lexer.h \
     || { echo "FAIL: the lexer no longer recognises enum" >&2; exit 1; }
 # the type system carries a distinct enum kind
 # v0.23.77-dev: the enum's tail moved when the float round appended F32/F64

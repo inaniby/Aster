@@ -63,7 +63,7 @@ printf '%s\n' '[1/6] Strictly build Aster compiler'
 ${CXX:-c++} -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror src/aster.cpp -o "$ASTER"
 
 printf '%s\n' '[2/6] Source guards: @embed, @embed_len, dedup, global ptr init'
-grep -qF 'case Expr::Embed:{emitGlobalAddress(e.name);' src/backend-aarch64/codegen.h \
+grep -qF 'case Expr::Embed:{return emitGlobalAddressTo(e.name);}' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: @embed no longer emits the address of its rodata object' >&2; exit 1; }
 grep -qF 'if (kw.s != "embed" && kw.s != "embed_len")' src/parser/parser.h      || { echo 'FAIL: the @embed / @embed_len keyword check is gone' >&2; exit 1; }
 # A single-quoted shell string cannot hold a single quote, and half of these

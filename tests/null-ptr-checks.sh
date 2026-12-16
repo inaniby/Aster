@@ -78,7 +78,7 @@ for pat in \
     'if(actual!=Ty::Ptr&&!isNullConstant(*e.args[i]))throw Error("argument type mismatch calling "' \
     '} else if(isPtr!=currentReturnPtr&&!(currentReturnPtr&&isNullConstant(e)))' \
     "if(!actualPtr&&!isNullConstant(*s.expr))throw Error(\"type mismatch initializing '\"" \
-    'if(!actualPtr&&!isNullConstant(*s.expr))throw Error("type mismatch assigning variable: "+an);'; do
+    'if(!actualPtr&&!isNullConstant(*s.expr))throw Error("type mismatch assigning variable: "+std::string(an));'; do
     grep -qF "$pat" src/backend-aarch64/codegen.h \
         || { echo "FAIL: a null-constant gate is missing: $pat" >&2; exit 1; }
 done

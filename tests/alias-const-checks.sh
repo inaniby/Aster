@@ -95,7 +95,8 @@ grep -qF '#define ASTER_VERSION_STRING "0.24.0-dev"' src/common/common.h \
     || { echo "FAIL: the version constant is not 0.23.77-dev" >&2; exit 1; }
 guard '    Type,                // v0.23.67-dev: `type Name = T;`' 'the Type token' src/common/ast.h
 guard '    Const,               // v0.23.67-dev: `const x : T = e;`' 'the Const token' src/common/ast.h
-guard 'else if(x=="type")k=TK::Type; else if(x=="const")k=TK::Const;' 'the two new reserved words' src/lexer/lexer.h
+guard 'else if(kw("type"))k=TK::Type;' 'the type reserved word' src/lexer/lexer.h
+guard 'else if(kw("const"))k=TK::Const;' 'the const reserved word' src/lexer/lexer.h
 guard 'struct TypeAlias { Ty ty=Ty::I32; bool isFunc=false; FuncSig sig;' 'the alias record' src/common/ast.h
 guard 'extern std::map<std::string,TypeAlias> g_typeAlias;' 'the alias table' src/common/ast.h
 guard 'inline const TypeAlias* typeAliasOf(const std::string& name){' 'the alias lookup' src/common/ast.h

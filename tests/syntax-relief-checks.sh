@@ -516,7 +516,7 @@ printf '  %-40s the plain if is rejected again\n' 'else re-mandated (v0.23.21-de
 # v0.23.50-dev: the prefix test grew the 0b/0B arms for binary literals, so the
 # mutant now disables the whole test — the intent is unchanged (with it gone,
 # `0x10` lexes as `0` followed by the identifier `x10` and is a parse error).
-_rc=0; aster_mutant_sed "s/if(x==\"0\"&&(peek()=='x'||peek()=='X'||peek()=='b'||peek()=='B')){/if(false){/" "$OUT/m2.aster" "$OUT/mut2-shadow" >"$OUT/m2.err" 2>&1 || _rc=$?
+_rc=0; aster_mutant_sed "s/if(ch=='0'&&(at(q)=='x'||at(q)=='X'||/if(false\&\&(at(q)=='x'||at(q)=='X'||/" "$OUT/m2.aster" "$OUT/mut2-shadow" >"$OUT/m2.err" 2>&1 || _rc=$?
 if [ "$_rc" = 3 ]; then
     echo 'FAIL: mutation 2 did not change the source (the guard is stale)' >&2; exit 1
 elif [ "$_rc" != 0 ]; then

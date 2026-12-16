@@ -94,7 +94,7 @@ guard(){ # $1 = literal source text, $2 = what it is
 }
 grep -qF '#define ASTER_VERSION_STRING "0.24.0-dev"' src/common/common.h \
     || { echo "FAIL: the version constant is not 0.23.77-dev" >&2; exit 1; }
-guard 'else if(x=="char")k=TK::CharType;' 'the char reserved word' src/lexer/lexer.h
+guard 'else if(kw("char"))k=TK::CharType;' 'the char reserved word' src/lexer/lexer.h
 # v0.23.77-dev: the float round appended F32/F64 after Void, so the
 # enum's closing brace moved - pin the members (the struct/union/enum suites
 # hit the same trap).
