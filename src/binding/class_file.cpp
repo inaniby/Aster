@@ -8,6 +8,7 @@
 #include "binding/binding_internal.h"
 
 #include <cstring>
+#include <iterator>
 
 namespace aster::binding {
 namespace {
@@ -44,7 +45,16 @@ struct Reader {
 // Decode modified UTF-8 to standard UTF-8.
 std::string decodeModifiedUtf8(const uint8_t* p, size_t n,
                                const std::string& origin) {
+    // ASCII fast path: most constant-pool strings are plain
+    // ASCII, where modified UTF-8 is byte-identical (a raw
+    // NUL byte decodes to itself either way).
+    bool ascii = true;
+    for (size_t i = 0; i < n; ++i)
+        if (p[i] >= 0x80) { ascii = false; break; }
+    if (ascii)
+        return std::string(reinterpret_cast<const char*>(p), n);
     std::string out;
+    out.reserve(n);
     auto appendUtf8 = [&](uint32_t cp) {
         if (cp < 0x80) {
             out += char(cp);
@@ -108,12 +118,16 @@ struct Parser {
             r.fail(std::string("bad constant pool index for ") + what);
         return cls.constants[index];
     }
-    std::string utf8(uint16_t index, const char* what) const {
+    // By reference into the constant pool (stable: the pool
+    // is fully built before any lookup and never mutated
+    // after): attribute-name comparisons and the many
+    // name/descriptor assignments no longer copy first.
+    const std::string& utf8(uint16_t index, const char* what) const {
         const Constant& c = constant(index, what);
         if (c.tag != 1) r.fail(std::string("expected Utf8 constant for ") + what);
         return c.utf8;
     }
-    std::string className(uint16_t index, const char* what) const {
+    const std::string& className(uint16_t index, const char* what) const {
         const Constant& c = constant(index, what);
         if (c.tag != 7) r.fail(std::string("expected Class constant for ") + what);
         return utf8(c.a, what);
@@ -161,8 +175,8 @@ struct Parser {
                 return dex::DexValue::string(utf8(r.u2(), "annotation string"));
             }
             case 'e': {
-                std::string type = utf8(r.u2(), "annotation enum type");
-                std::string name = utf8(r.u2(), "annotation enum name");
+                const std::string& type = utf8(r.u2(), "annotation enum type");
+                const std::string& name = utf8(r.u2(), "annotation enum name");
                 dex::DexValue v;
                 v.kind = dex::DexValue::Kind::Enum;
                 v.owner = type;
@@ -199,8 +213,10 @@ struct Parser {
         dex::DexAnnotation ann;
         ann.type = utf8(r.u2(), "annotation type");
         uint16_t pairs = r.u2();
+        ann.elements.reserve(pairs);
         for (uint16_t i = 0; i < pairs; ++i) {
-            std::string name = utf8(r.u2(), "annotation element name");
+            const std::string& name =
+                utf8(r.u2(), "annotation element name");
             ann.elements.emplace_back(name, elementValue(depth));
         }
         return ann;
@@ -209,6 +225,7 @@ struct Parser {
     std::vector<dex::DexAnnotation> annotations(uint8_t visibility) {
         uint16_t count = r.u2();
         std::vector<dex::DexAnnotation> out;
+        out.reserve(count);
         for (uint16_t i = 0; i < count; ++i) {
             dex::DexAnnotation ann = annotation();
             ann.visibility = visibility;
@@ -222,7 +239,7 @@ struct Parser {
     void attributes(F&& handle) {
         uint16_t count = r.u2();
         for (uint16_t i = 0; i < count; ++i) {
-            std::string name = utf8(r.u2(), "attribute name");
+            const std::string& name = utf8(r.u2(), "attribute name");
             uint32_t length = r.u4();
             size_t start = r.pos;
             r.need(length);
@@ -331,7 +348,7 @@ struct Parser {
                     uint64_t hi = r.u4();
                     uint64_t lo = r.u4();
                     c.bits = (hi << 32) | lo;
-                    cls.constants[i] = c;
+                    cls.constants[i] = std::move(c);
                     ++i;  // long/double take two slots
                     if (i >= cpCount)
                         r.fail("two-slot constant at end of pool");
@@ -351,17 +368,19 @@ struct Parser {
                 default:
                     r.fail("unknown constant pool tag " + std::to_string(tag));
             }
-            cls.constants[i] = c;
+            cls.constants[i] = std::move(c);
         }
         cls.accessFlags = r.u2();
         cls.binaryName = className(r.u2(), "this class");
         uint16_t superIndex = r.u2();
         cls.superName = superIndex ? className(superIndex, "super class") : "";
         uint16_t ifaceCount = r.u2();
+        cls.interfaces.reserve(ifaceCount);
         for (uint16_t i = 0; i < ifaceCount; ++i)
             cls.interfaces.push_back(className(r.u2(), "interface"));
 
         uint16_t fieldCount = r.u2();
+        cls.fields.reserve(fieldCount);
         for (uint16_t i = 0; i < fieldCount; ++i) {
             ClassField field;
             field.accessFlags = r.u2();
@@ -376,11 +395,13 @@ struct Parser {
                 } else if (name == "RuntimeVisibleAnnotations") {
                     auto anns = annotations(1);
                     field.annotations.insert(field.annotations.end(),
-                                             anns.begin(), anns.end());
+                        std::make_move_iterator(anns.begin()),
+                        std::make_move_iterator(anns.end()));
                 } else if (name == "RuntimeInvisibleAnnotations") {
                     auto anns = annotations(0);
                     field.annotations.insert(field.annotations.end(),
-                                             anns.begin(), anns.end());
+                        std::make_move_iterator(anns.begin()),
+                        std::make_move_iterator(anns.end()));
                 } else if (name == "Synthetic") {
                     field.accessFlags |= 0x1000;
                 } else {
@@ -391,6 +412,7 @@ struct Parser {
         }
 
         uint16_t methodCount = r.u2();
+        cls.methods.reserve(methodCount);
         for (uint16_t i = 0; i < methodCount; ++i) {
             ClassMethod method;
             method.accessFlags = r.u2();
@@ -409,11 +431,13 @@ struct Parser {
                 } else if (name == "RuntimeVisibleAnnotations") {
                     auto anns = annotations(1);
                     method.annotations.insert(method.annotations.end(),
-                                              anns.begin(), anns.end());
+                        std::make_move_iterator(anns.begin()),
+                        std::make_move_iterator(anns.end()));
                 } else if (name == "RuntimeInvisibleAnnotations") {
                     auto anns = annotations(0);
                     method.annotations.insert(method.annotations.end(),
-                                              anns.begin(), anns.end());
+                        std::make_move_iterator(anns.begin()),
+                        std::make_move_iterator(anns.end()));
                 } else if (name == "RuntimeVisibleParameterAnnotations" ||
                            name == "RuntimeInvisibleParameterAnnotations") {
                     uint8_t visibility =
@@ -424,7 +448,9 @@ struct Parser {
                     for (uint8_t p = 0; p < params; ++p) {
                         auto anns = annotations(visibility);
                         auto& dst = method.parameterAnnotations[p];
-                        dst.insert(dst.end(), anns.begin(), anns.end());
+                        dst.insert(dst.end(),
+                            std::make_move_iterator(anns.begin()),
+                            std::make_move_iterator(anns.end()));
                     }
                 } else if (name == "AnnotationDefault") {
                     method.annotationDefault = elementValue(0);
@@ -444,6 +470,7 @@ struct Parser {
                 cls.signature = utf8(r.u2(), "class signature");
             } else if (name == "InnerClasses") {
                 uint16_t count = r.u2();
+                cls.innerClasses.reserve(count);
                 for (uint16_t i = 0; i < count; ++i) {
                     InnerClass inner;
                     uint16_t innerIndex = r.u2();
@@ -467,12 +494,14 @@ struct Parser {
                 }
             } else if (name == "RuntimeVisibleAnnotations") {
                 auto anns = annotations(1);
-                cls.annotations.insert(cls.annotations.end(), anns.begin(),
-                                       anns.end());
+                cls.annotations.insert(cls.annotations.end(),
+                    std::make_move_iterator(anns.begin()),
+                    std::make_move_iterator(anns.end()));
             } else if (name == "RuntimeInvisibleAnnotations") {
                 auto anns = annotations(0);
-                cls.annotations.insert(cls.annotations.end(), anns.begin(),
-                                       anns.end());
+                cls.annotations.insert(cls.annotations.end(),
+                    std::make_move_iterator(anns.begin()),
+                    std::make_move_iterator(anns.end()));
             } else if (name == "Synthetic") {
                 cls.accessFlags |= 0x1000;
             } else {

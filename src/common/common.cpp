@@ -1,6 +1,7 @@
 // Definitions for src/common/common.h (diagnostics, file utils, globals).
 #include "common/common.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <filesystem>
@@ -269,40 +270,14 @@ std::string nearestFrom(const std::string& want,const std::vector<std::string>& 
     return best;
 }
 
-std::string nearestDeclared(const std::string& want,const std::map<std::string,size_t>& names){
-    auto edits=[&](const std::string& a,const std::string& b){
-        const size_t n=a.size(),m=b.size();
-        std::vector<size_t> prev(m+1),cur(m+1);
-        for(size_t j=0;j<=m;++j)prev[j]=j;
-        for(size_t i=1;i<=n;++i){
-            cur[0]=i;
-            for(size_t j=1;j<=m;++j){
-                const size_t sub=prev[j-1]+(a[i-1]==b[j-1]?0u:1u);
-                cur[j]=std::min(sub,std::min(prev[j]+1,cur[j-1]+1));
-            }
-            prev.swap(cur);
-        }
-        return prev[m];
-    };
-    std::string best;
-    size_t bestD=3;
-    for(const auto& kv:names){
-        const std::string& cand=kv.first;
-        if(cand==want)continue;
-        const size_t d=edits(want,cand);
-        const size_t shorter=std::min(want.size(),cand.size());
-        if(d<=2&&d<shorter&&d<bestD){bestD=d;best=cand;}
-    }
-    if(best.empty()&&want.size()>=2){
-        for(const auto& kv:names){
-            const std::string& cand=kv.first;
-            if(cand.size()>want.size()&&cand.compare(0,want.size(),want)==0){
-                if(!best.empty())return std::string();   // ambiguous: say nothing
-                best=cand;
-            }
-        }
-    }
-    return best;
+std::string nearestDeclared(const std::string& want,const std::unordered_map<std::string,size_t>& names){
+    // Error path only: sort the hash table's keys so the
+    // suggestion tie-break matches the old sorted-map order.
+    std::vector<std::string> cands;
+    cands.reserve(names.size());
+    for(const auto& kv:names)cands.push_back(kv.first);
+    std::sort(cands.begin(),cands.end());
+    return nearestFrom(want,cands);
 }
 
 std::map<std::string,std::string> g_buildDeps;
