@@ -1995,7 +1995,7 @@ static GcStats pruneUnreachableFunctions(std::vector<ParsedObject>& objects,
                         if((adrp&0x9f000000u)!=0x90000000u||rd==31u||
                            (add&0xff8003ffu)!=(0x91000000u|(rd<<5)|rd)){
                             stats.skipped=true;
-                            stats.skipReason="weak symbol '"+nodes[target].name+"' address site is not ADRP Rd / ADD Rd,Rd, nothing pruned";
+                            stats.skipReason=std::string("weak symbol '")+std::string(nodes[target].name)+"' address site is not ADRP Rd / ADD Rd,Rd, nothing pruned";
                             return stats;
                         }
                         patches.push_back({oi,r.offset,
