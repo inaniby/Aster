@@ -23,6 +23,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 #include <sys/stat.h>
@@ -534,6 +535,22 @@ static const uint8_t kSha256DigestInfo[] = {
     0x30,0x31,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x01,0x05,0x00,0x04,0x20
 };
 
+// Packaging-side parallelism (2026-12-16 change-parallel):
+// independent halves of a signature / deflate trial run on a
+// second thread; results are byte-identical for any thread
+// count (deterministic PKCS#1 v1.5, same trial selection).
+// ASTER_T_JOBS=1 (the build-t-apk serial control) keeps the
+// single-thread shape here too.
+static bool pkgParallel() {
+    static const bool on = [] {
+        if (const char* e = std::getenv("ASTER_T_JOBS")) {
+            if (std::atoi(e) <= 1) return false;
+        }
+        return std::thread::hardware_concurrency() > 1;
+    }();
+    return on;
+}
+
 // ---------------------------------------------------------------- RSA PKCS#1 v1.5 sign (private exponent D)
 static std::vector<uint8_t> rsaSign(const std::vector<uint8_t>& hash, const SigningKey& key) {
     Big N = bigFromBE(key.n);
@@ -558,8 +575,34 @@ static std::vector<uint8_t> rsaSign(const std::vector<uint8_t>& hash, const Sign
                !key.dq.empty() && !key.qinv.empty();
     if (crt) {
         Big P = bigFromBE(key.p), Q = bigFromBE(key.q);
-        Big m1 = modExp(mod(mm, P), bigFromBE(key.dp), P);
-        Big m2 = modExp(mod(mm, Q), bigFromBE(key.dq), Q);
+        // The two half-size exponentiations are independent;
+        // run them concurrently (same integers either way).
+        Big m1, m2;
+        std::exception_ptr crtError;
+        std::thread crtWorker;
+        bool crtSpawned = false;
+        if (pkgParallel()) {
+            try {
+                crtWorker = std::thread([&] {
+                    try {
+                        m2 = modExp(mod(mm, Q),
+                                    bigFromBE(key.dq), Q);
+                    } catch (...) {
+                        crtError = std::current_exception();
+                    }
+                });
+                crtSpawned = true;
+            } catch (...) {
+                crtSpawned = false;
+            }
+        }
+        m1 = modExp(mod(mm, P), bigFromBE(key.dp), P);
+        if (crtSpawned) {
+            crtWorker.join();
+            if (crtError) std::rethrow_exception(crtError);
+        } else {
+            m2 = modExp(mod(mm, Q), bigFromBE(key.dq), Q);
+        }
         // h = qinv * (m1 - m2) mod p, with m2 reduced mod p first
         // so the subtraction stays nonnegative.
         Big m2p = mod(m2, P);
@@ -2997,6 +3040,24 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
         bw.finish();
         return bw.out;
     }
+    // ASTER_TIMING sub-step split for large entries
+    // (diagnostic only, same shape as the archive laps).
+    static const bool deflateTimingOn = [] {
+        const char* e = std::getenv("ASTER_TIMING");
+        return e && std::string(e) == "1";
+    }();
+    auto deflateStart = std::chrono::steady_clock::now();
+    auto deflateLap = [&](const char* what2) {
+        if (!deflateTimingOn || n < 16384) return;
+        auto now = std::chrono::steady_clock::now();
+        std::fprintf(stderr,
+                     "aster timing-lap: deflate-%-18s %9.1f ms\n",
+                     what2,
+                     std::chrono::duration<double, std::milli>(
+                         now - deflateStart)
+                         .count());
+        deflateStart = now;
+    };
     const int kHashBits = 15;
     const int kHashSize = 1 << kHashBits;
     std::vector<int32_t> head(size_t(kHashSize), -1);
@@ -3236,6 +3297,7 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
                         " produced no output");
         return bw.out;
     }
+    deflateLap("greedy-parse");
     // Emit with block-split trials: a split pays a second
     // dynamic header but lets each half's Huffman lengths fit
     // its own symbol mix (.text vs .rodata/.data in a .so).
@@ -3249,11 +3311,43 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
                 return;
             }
             BitWriter whole = w;
-            emitBlock(whole, s, cnt, finalBlock);
             BitWriter split = w;
-            emitBest(split, s, cnt / 2, false, depth + 1);
-            emitBest(split, s + cnt / 2, cnt - cnt / 2, finalBlock,
-                     depth + 1);
+            // Whole and split trials are independent copies;
+            // run the split side concurrently near the top of
+            // the trial tree (same emitted bytes, same
+            // smaller-wins / whole-wins-ties selection).
+            std::thread splitWorker;
+            std::exception_ptr splitError;
+            bool splitSpawned = false;
+            if (pkgParallel() && depth < 2 && cnt >= 16384) {
+                try {
+                    splitWorker = std::thread([&] {
+                        try {
+                            emitBest(split, s, cnt / 2, false,
+                                     depth + 1);
+                            emitBest(split, s + cnt / 2,
+                                     cnt - cnt / 2, finalBlock,
+                                     depth + 1);
+                        } catch (...) {
+                            splitError =
+                                std::current_exception();
+                        }
+                    });
+                    splitSpawned = true;
+                } catch (...) {
+                    splitSpawned = false;
+                }
+            }
+            emitBlock(whole, s, cnt, finalBlock);
+            if (splitSpawned) {
+                splitWorker.join();
+                if (splitError)
+                    std::rethrow_exception(splitError);
+            } else {
+                emitBest(split, s, cnt / 2, false, depth + 1);
+                emitBest(split, s + cnt / 2, cnt - cnt / 2,
+                         finalBlock, depth + 1);
+            }
             w = split.out.size() < whole.out.size() ? split : whole;
         };
     auto emitAll = [&](const std::vector<Symbol>& v) {
@@ -3262,7 +3356,30 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
         w.finish();
         return w.out;
     };
-    std::vector<uint8_t> best = emitAll(syms);
+    // The greedy emission is independent of the optimal
+    // match search + DP below (which read only syms / the raw
+    // bytes); overlap them and apply the same
+    // strictly-smaller-replaces selection after the join.
+    std::vector<uint8_t> best;
+    std::vector<std::vector<uint8_t>> dpOuts;
+    std::thread greedyWorker;
+    std::exception_ptr greedyError;
+    bool greedySpawned = false;
+    if (pkgParallel() && n >= 16384) {
+        try {
+            greedyWorker = std::thread([&] {
+                try {
+                    best = emitAll(syms);
+                } catch (...) {
+                    greedyError = std::current_exception();
+                }
+            });
+            greedySpawned = true;
+        } catch (...) {
+            greedySpawned = false;
+        }
+    }
+    if (!greedySpawned) best = emitAll(syms);
     // Optimal parse: longest match per position (fresh hash
     // chains), then DP over literal vs match-of-any-length
     // priced with the greedy parse's Huffman lengths; one
@@ -3287,6 +3404,7 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
             }
             insert(pos);
         }
+        deflateLap("match-search");
         auto lengthsOf = [&](const std::vector<Symbol>& v,
                              uint8_t* litLen, uint8_t* distLen) {
             uint32_t litFreq[288] = {}, distFreq[30] = {};
@@ -3363,9 +3481,19 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
                 }
             }
             std::vector<uint8_t> out = emitAll(dp);
-            if (out.size() < best.size()) best = out;
+            if (greedySpawned)
+                dpOuts.push_back(std::move(out));
+            else if (out.size() < best.size())
+                best = out;
             cur = dp;
         }
+    }
+    deflateLap("dp+emit");
+    if (greedySpawned) {
+        greedyWorker.join();
+        if (greedyError) std::rethrow_exception(greedyError);
+        for (auto& out : dpOuts)
+            if (out.size() < best.size()) best = std::move(out);
     }
     if (best.empty())
         throw Error("build-apk: deflate of " + what +
