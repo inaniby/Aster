@@ -13,6 +13,8 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -118,26 +120,20 @@ struct Codegen {
     std::vector<uint32_t> code;
     std::vector<Reloc> relocations;
     std::string functionName; bool isMain=false; bool currentReturnPtr=false; bool currentReturnBool=false; Ty currentReturnType=Ty::I32;
-    const std::map<std::string,size_t>& functionArities;
-    const std::set<std::string>& globals;
-    const std::set<std::string>& externGlobals;
-    const std::set<std::string>& externFunctions;
-    const std::set<std::string>& arrayGlobals;
-    const std::set<std::string>& boolGlobals;              // globals declared `let g: bool`
-    const std::set<std::string>& pointerFunctions;
-    const std::set<std::string>& pointerReturnFunctions;
-    const std::set<std::string>& boolReturnFunctions;      // functions declared `-> bool`
-    const std::map<std::string,std::vector<bool>>& functionParamPointers;
-    const std::map<std::string,std::vector<bool>>& functionParamBools;   // per-parameter bool flags
-    const std::map<std::string,uint32_t>& arrayLengths;   // declared lengths of fixed-size global arrays (incl. extern declarations)
+    const std::unordered_map<std::string,size_t>& functionArities;
+    const std::unordered_set<std::string>& globals;
+    const std::unordered_set<std::string>& externFunctions;
+    const std::unordered_set<std::string>& arrayGlobals;
+    const std::unordered_set<std::string>& boolGlobals;              // globals declared `let g: bool`
+    const std::unordered_map<std::string,uint32_t>& arrayLengths;   // declared lengths of fixed-size global arrays (incl. extern declarations)
     // v0.23.31-dev: the full dimension list of every file-scope array,
     // outermost first. `arrayLengths` answers only the outer length — all a
     // one-dimensional array ever needed — while a subscript on a subscript
     // needs the inner ones too, for both the stride and the bound.
-    const std::map<std::string,std::vector<uint32_t>>& globalArrayDims;
+    const std::unordered_map<std::string,std::vector<uint32_t>>& globalArrayDims;
     // v0.23.51-dev: the names of thread-local globals, so a global address can
     // be emitted as a TPIDR_EL0-relative access instead of a .data/.bss one.
-    const std::set<std::string>& tlsGlobals;
+    const std::unordered_set<std::string>& tlsGlobals;
     bool hasTls=false;
     // v0.23.2-dev (P3.2): declared types. These used to be a pile of booleans
     // (boolGlobals, functionParamPointers, functionParamBools, pointerReturn-
@@ -149,12 +145,12 @@ struct Codegen {
     // holds by reference. The tables outlive every Codegen instance
     // (compileProgram locals), and nothing in Codegen writes to them — every
     // use is a find/count/at read.
-    const std::map<std::string,Ty>& globalTypes;          // global name -> type (element type for an array)
-    const std::map<std::string,std::vector<Ty>>& argTypes; // function name -> parameter types
-    const std::map<std::string,Ty>& returnTypes;          // function name -> return type
+    const std::unordered_map<std::string,Ty>& globalTypes;          // global name -> type (element type for an array)
+    const std::unordered_map<std::string,std::vector<Ty>>& argTypes; // function name -> parameter types
+    const std::unordered_map<std::string,Ty>& returnTypes;          // function name -> return type
     // v0.23.37-dev: the signature of every fn-pointer global, so a call
     // through a global callee can be checked and staged like a typed one.
-    const std::map<std::string,FuncSig>& globalFuncSig;
+    const std::unordered_map<std::string,FuncSig>& globalFuncSig;
     std::map<int,Ty> slotTypes;                           // frame slot -> declared type
     // v0.23.37-dev: a fn-pointer local/parameter carries its signature beside
     // the storage type Ty::Ptr, keyed by its frame slot; slotIsFunc marks which
@@ -204,7 +200,7 @@ struct Codegen {
     // stack exhaustion under ASAN. The answer depends only on the node, and AST
     // nodes are stable for the whole codegen pass, so the second visit reads it
     // from here. Pure memoisation: no decision changes.
-    mutable std::map<const Expr*,Ty> exprTypeCache;
+    mutable std::unordered_map<const Expr*,Ty> exprTypeCache;
     unsigned genDepth=0;
     // --bounds-check: emit a run-time range test before every dynamic index
     // into a fixed-size array. Off by default, so an ordinary build emits the
@@ -221,25 +217,24 @@ struct Codegen {
     // v0.23.32-dev: the same gate, and the same reason — only a -g build pays
     // for the names and types, and they never influence instruction selection.
     std::vector<DebugVar> debugVars;
-    Codegen(std::string name,const std::map<std::string,size_t>& arities,const std::set<std::string>& globalNames,
-            const std::set<std::string>& externalGlobals,const std::set<std::string>& externalFunctions,
-            const std::set<std::string>& arrayNames,const std::set<std::string>& pointerFunctionNames,
-            const std::set<std::string>& pointerReturnFunctionNames,const std::map<std::string,std::vector<bool>>& paramPointerMap,
-            const std::set<std::string>& boolGlobalNames,const std::set<std::string>& boolReturnFunctionNames,
-            const std::map<std::string,std::vector<bool>>& paramBoolMap,
-            const std::map<std::string,uint32_t>& arrayLengthMap,
-            const std::map<std::string,std::vector<uint32_t>>& arrayDimsMap,
-            const std::map<std::string,Ty>& globalTypeMap,
-            const std::map<std::string,std::vector<Ty>>& argTypeMap,
-            const std::map<std::string,Ty>& returnTypeMap,
-            const std::map<std::string,FuncSig>& globalFuncSigMap,
-            const std::set<std::string>& tlsGlobalNames,
+    // Hash signature tables, like Sema's (see sema.h); tables
+    // with no reader here (extern globals, pointer/bool-return
+    // sets, per-parameter flag maps) are not passed.
+    Codegen(std::string name,const std::unordered_map<std::string,size_t>& arities,const std::unordered_set<std::string>& globalNames,
+            const std::unordered_set<std::string>& externalFunctions,
+            const std::unordered_set<std::string>& arrayNames,
+            const std::unordered_set<std::string>& boolGlobalNames,
+            const std::unordered_map<std::string,uint32_t>& arrayLengthMap,
+            const std::unordered_map<std::string,std::vector<uint32_t>>& arrayDimsMap,
+            const std::unordered_map<std::string,Ty>& globalTypeMap,
+            const std::unordered_map<std::string,std::vector<Ty>>& argTypeMap,
+            const std::unordered_map<std::string,Ty>& returnTypeMap,
+            const std::unordered_map<std::string,FuncSig>& globalFuncSigMap,
+            const std::unordered_set<std::string>& tlsGlobalNames,
             bool sharedObject,bool injectInitCall,std::string initSym,bool runtimeBoundsCheck=false,bool debugLine=false,bool compactFrames=false)
         :functionName(std::move(name)),isMain(functionName=="main"&&!sharedObject),functionArities(arities),globals(globalNames),
-         externGlobals(externalGlobals),externFunctions(externalFunctions),arrayGlobals(arrayNames),boolGlobals(boolGlobalNames),
-         pointerFunctions(pointerFunctionNames),
-         pointerReturnFunctions(pointerReturnFunctionNames),boolReturnFunctions(boolReturnFunctionNames),
-         functionParamPointers(paramPointerMap),functionParamBools(paramBoolMap),arrayLengths(arrayLengthMap),
+         externFunctions(externalFunctions),arrayGlobals(arrayNames),boolGlobals(boolGlobalNames),
+         arrayLengths(arrayLengthMap),
          globalArrayDims(arrayDimsMap),tlsGlobals(tlsGlobalNames),hasTls(!tlsGlobalNames.empty()),
          globalTypes(globalTypeMap),argTypes(argTypeMap),returnTypes(returnTypeMap),globalFuncSig(globalFuncSigMap),
          shared(sharedObject),
@@ -1409,7 +1404,10 @@ struct Codegen {
                     std::string msg="unknown variable: "+e.name;
                     std::vector<std::string> cands;
                     for(const auto& g:globals)cands.push_back(g);
+                    std::sort(cands.begin(),cands.end());
+                    const size_t arityBase=cands.size();
                     for(const auto& kv:functionArities)cands.push_back(kv.first);
+                    std::sort(cands.begin()+arityBase,cands.end());
                     const std::string near=nearestFrom(e.name,cands);
                     if(!near.empty())msg+=" (did you mean '"+near+"'?)";
                     throw Error(loc(e.line,e.col,msg));

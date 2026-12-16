@@ -11,6 +11,8 @@
 #include <map>
 #include <set>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "common/common.h"
@@ -144,52 +146,47 @@ struct Sema {
         // warning-free under -Werror=missing-field-initializers.
         std::map<uint32_t,PointeeTrack> elemPointee{}; };
     unsigned typeDepth=0;
-    const std::map<std::string,size_t>& arities;
-    const std::set<std::string>& globalNames;
-    const std::set<std::string>& externFunctions;
-    const std::set<std::string>& arrayGlobals;
-    const std::set<std::string>& boolGlobals;
+    const std::unordered_map<std::string,size_t>& arities;
+    const std::unordered_set<std::string>& globalNames;
+    const std::unordered_set<std::string>& externFunctions;
+    const std::unordered_set<std::string>& arrayGlobals;
     // v0.23.67-dev: the file-scope names declared `const`. find() walks only
     // the local scopes, so a global's read-only bit has to travel the same way
     // every other global fact in this pass does.
-    const std::set<std::string>& constGlobals;
-    const std::set<std::string>& pointerReturnFunctions;
-    const std::set<std::string>& boolReturnFunctions;
-    const std::map<std::string,std::vector<bool>>& paramPointers;
-    const std::map<std::string,std::vector<bool>>& paramBools;
-    const std::map<std::string,uint32_t>& arrayLengths;
+    const std::unordered_set<std::string>& constGlobals;
+    const std::unordered_map<std::string,uint32_t>& arrayLengths;
     // v0.23.31-dev: every file-scope array's full dimension list, outermost
     // first. `arrayLengths` answers only the outer length, which is all a
     // one-dimensional array ever needed; a subscript on a subscript needs the
     // inner ones too.
-    const std::map<std::string,std::vector<uint32_t>>& arrayDims;
+    const std::unordered_map<std::string,std::vector<uint32_t>>& arrayDims;
     // v0.23.5-dev (P3.3): the declared type of every global, parameter and
     // return value. The bool flags above answer "is it a pointer?" and "is it a
     // bool?", which a struct type answers too — but they cannot say *which*
     // struct, so the checks that need that read it from here.
-    const std::map<std::string,Ty>& globalTypes;
-    const std::map<std::string,std::vector<Ty>>& paramTypes;
-    const std::map<std::string,Ty>& returnTypes;
+    const std::unordered_map<std::string,Ty>& globalTypes;
+    const std::unordered_map<std::string,std::vector<Ty>>& paramTypes;
+    const std::unordered_map<std::string,Ty>& returnTypes;
     // v0.23.37-dev: the signature of every fn-pointer global. A local or
     // parameter carries its own (in Binding.funcSig); a global's is looked up
     // here, because find() only walks the local/parameter scopes.
-    const std::map<std::string,FuncSig>& globalFuncSig;
+    const std::unordered_map<std::string,FuncSig>& globalFuncSig;
     // v0.23.82-dev [fv]: the signature a fn-pointer global's fn type returns,
     // when it returns a fn-pointer at all — the parallel of globalFuncSig for
     // the return slot (Binding.returnFuncSig for locals/parameters).
-    const std::map<std::string,FuncSig>& globalReturnFuncSig;
+    const std::unordered_map<std::string,FuncSig>& globalReturnFuncSig;
     // v0.23.38-dev: the signature a *function* hands back when its return type
     // is `fn(...)` (by name), and the signature each of its parameters asks
     // for (by name and position). Both parallel returnTypes / paramTypes: only
     // entries that spell a function type are present, so a missing entry means
     // "a bare ptr, nothing to check".
-    const std::map<std::string,FuncSig>& returnFuncSig;
+    const std::unordered_map<std::string,FuncSig>& returnFuncSig;
     // v0.23.82-dev [c10]: one level further — the signature of the fn value
     // the returned fn itself returns, by function name. Only entries whose
     // return type is a fn type returning a fn type are present; a missing
     // entry means "one order only, nothing deeper to check".
-    const std::map<std::string,FuncSig>& returnReturnFuncSig;
-    const std::map<std::string,std::vector<ParamSig>>& paramFuncSig;
+    const std::unordered_map<std::string,FuncSig>& returnReturnFuncSig;
+    const std::unordered_map<std::string,std::vector<ParamSig>>& paramFuncSig;
     std::string fn; bool retPtr=false,retBool=false; Ty retType=Ty::I32;
     bool retIsFunc=false; FuncSig retFuncSig;
     // v0.23.82-dev [fv-init] (A): one order further — the signature of
@@ -221,21 +218,28 @@ struct Sema {
     // nesting levels; the innermost one wins, exactly as a variable does.
     std::vector<std::string> loopNames;
 
-    Sema(const std::map<std::string,size_t>& ar,const std::set<std::string>& gn,const std::set<std::string>& ef,
-         const std::set<std::string>& ag,const std::set<std::string>& bg,
-         const std::set<std::string>& cg,
-         const std::set<std::string>& prf,const std::set<std::string>& brf,
-         const std::map<std::string,std::vector<bool>>& pp,const std::map<std::string,std::vector<bool>>& pb,
-         const std::map<std::string,uint32_t>& al,
-         const std::map<std::string,std::vector<uint32_t>>& ad,
-         const std::map<std::string,Ty>& gt,const std::map<std::string,std::vector<Ty>>& pt,
-         const std::map<std::string,Ty>& rt,const std::map<std::string,FuncSig>& gfs,
-         const std::map<std::string,FuncSig>& grfs,
-         const std::map<std::string,FuncSig>& rfs,
-         const std::map<std::string,FuncSig>& rrfs,
-         const std::map<std::string,std::vector<ParamSig>>& pfs)
-      : arities(ar),globalNames(gn),externFunctions(ef),arrayGlobals(ag),boolGlobals(bg),constGlobals(cg),
-        pointerReturnFunctions(prf),boolReturnFunctions(brf),paramPointers(pp),paramBools(pb),arrayLengths(al),
+    // Signature tables are hash tables (2026-12-16 cold
+    // codegen): ~13k functions + ~34k globals in red-black
+    // trees made every sema/codegen name lookup a pointer-
+    // chasing walk, and building ~15 trees was a serial slice
+    // of codegen-compile. Nothing iterates these tables except
+    // the unknown-variable suggestion below, which sorts its
+    // arity candidates to keep the old (sorted) tie-break.
+    // Tables with no reader in this pass (bool/pointer/bool-
+    // return sets, per-parameter flag maps) are not passed.
+    Sema(const std::unordered_map<std::string,size_t>& ar,const std::unordered_set<std::string>& gn,const std::unordered_set<std::string>& ef,
+         const std::unordered_set<std::string>& ag,
+         const std::unordered_set<std::string>& cg,
+         const std::unordered_map<std::string,uint32_t>& al,
+         const std::unordered_map<std::string,std::vector<uint32_t>>& ad,
+         const std::unordered_map<std::string,Ty>& gt,const std::unordered_map<std::string,std::vector<Ty>>& pt,
+         const std::unordered_map<std::string,Ty>& rt,const std::unordered_map<std::string,FuncSig>& gfs,
+         const std::unordered_map<std::string,FuncSig>& grfs,
+         const std::unordered_map<std::string,FuncSig>& rfs,
+         const std::unordered_map<std::string,FuncSig>& rrfs,
+         const std::unordered_map<std::string,std::vector<ParamSig>>& pfs)
+      : arities(ar),globalNames(gn),externFunctions(ef),arrayGlobals(ag),constGlobals(cg),
+        arrayLengths(al),
         arrayDims(ad),
         globalTypes(gt),paramTypes(pt),returnTypes(rt),globalFuncSig(gfs),globalReturnFuncSig(grfs),returnFuncSig(rfs),returnReturnFuncSig(rrfs),paramFuncSig(pfs){}
 
@@ -1675,7 +1679,9 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                     std::string msg="unknown variable: "+e.name;
                     std::vector<std::string> cands;
                     for(const auto& sc:scopes)for(const auto& kv:sc)cands.push_back(kv.first);
+                    const size_t arityBase=cands.size();
                     for(const auto& kv:arities)cands.push_back(kv.first);
+                    std::sort(cands.begin()+arityBase,cands.end());
                     const std::string near=nearestFrom(e.name,cands);
                     if(!near.empty())msg+=" (did you mean '"+near+"'?)";
                     throw Error(loc(e.line,e.col,msg));

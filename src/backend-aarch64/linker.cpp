@@ -417,7 +417,7 @@ struct Rela { uint64_t offset,info; int64_t addend; };
 // Conservative "does this expression produce a ptr?" test used for global
 // runtime initializers: globals are i32/i32[] storage, so a pointer-typed
 // initializer would silently keep only the low 32 bits of an address.
-bool exprYieldsPtr(const Expr& e,const std::set<std::string>& ptrReturnFns,const std::set<std::string>& arrayNames){
+bool exprYieldsPtr(const Expr& e,const std::unordered_set<std::string>& ptrReturnFns,const std::unordered_set<std::string>& arrayNames){
     switch(e.k){
         case Expr::String:return true;
         case Expr::Embed:return true;

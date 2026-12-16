@@ -98,10 +98,13 @@ Archive readArchive(const std::string& path, bool packaged) {
         // ~30 MB of android.jar entries on every cold build.
         int jobs = jobsForJar(bytes.size());
         auto entries = detail::readZip(bytes, path, jobs);
-        archive.entryNames.reserve(entries.size());
-        for (const auto& entry : entries)
-            archive.entryNames.push_back(entry.name);
         addJarClasses(entries, path, archive, jobs);
+        // Entry names move out after parsing (the parser
+        // reads them for origins); copying ~6k names first
+        // was pure allocation on the cold path.
+        archive.entryNames.reserve(entries.size());
+        for (auto& entry : entries)
+            archive.entryNames.push_back(std::move(entry.name));
         return archive;
     }
     if (!detail::endsWithNoCase(path, ".aar"))

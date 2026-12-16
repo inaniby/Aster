@@ -1161,6 +1161,20 @@ struct CacheWriter {
         u64(static_cast<uint64_t>(s.size()) << 2);
         appendRaw(s.data(), s.size());
     }
+    // Raw string, never interned: for fields known unique
+    // per item (class sha256/origin, codegen cache key/name)
+    // interning is a hash + key copy + map node for a string
+    // that will never repeat in the chunk. The reader's raw
+    // tag ((len<<2)|0) already covers this form.
+    void strRaw(const std::string& s) {
+        if (!intern) {
+            u32(static_cast<uint32_t>(s.size()));
+            appendRaw(s.data(), s.size());
+            return;
+        }
+        u64(static_cast<uint64_t>(s.size()) << 2);
+        appendRaw(s.data(), s.size());
+    }
     void bytes(const std::vector<uint8_t>& b) {
         u32(static_cast<uint32_t>(b.size()));
         appendRaw(reinterpret_cast<const char*>(b.data()),
@@ -1487,7 +1501,7 @@ static void cacheDeser(CacheReader& r,
 // A malformed chunk fails the whole load (recompute), exactly
 // like a malformed flat payload.
 template <typename T, typename Ser>
-static std::string cacheSerChunkedItems(
+static std::vector<std::string> cacheSerChunkedParts(
         const T* items, size_t count, bool intern, Ser ser) {
     size_t chunks = count / 256;
     size_t maxChunks = static_cast<size_t>(tapkJobs()) * 2;
@@ -1498,18 +1512,49 @@ static std::string cacheSerChunkedItems(
         size_t begin = count * c / chunks;
         size_t end = count * (c + 1) / chunks;
         CacheWriter w;
-        if (intern) w.enableIntern();
+        // Intern-table reserve scaled to the chunk: a flat
+        // 32k buckets per chunk was pure zeroing for the many
+        // small archives (and the codegen chunks).
+        if (intern) {
+            size_t hint = (end - begin) * 16;
+            if (hint < 1024) hint = 1024;
+            if (hint > 32768) hint = 32768;
+            w.enableIntern(hint);
+        }
         w.u32(static_cast<uint32_t>(end - begin));
         for (size_t i = begin; i < end; i++) ser(w, items[i]);
         parts[c] = std::move(w.buf);
     });
-    CacheWriter out;
-    out.u32(static_cast<uint32_t>(chunks));
-    for (const auto& part : parts) {
-        out.u32(static_cast<uint32_t>(part.size()));
-        out.appendRaw(part.data(), part.size());
+    // Interleave the length prefixes as their own parts,
+    // preserving the on-disk chunked format byte for byte
+    // (count, then len+bytes per chunk). The parts are
+    // stored as-is (TApkCache::storeParts hashes and writes
+    // them in order); joining them first was a serial
+    // memcpy of the whole multi-MB payload on the cold
+    // archive-load / codegen-store critical path.
+    std::vector<std::string> framed;
+    framed.reserve(parts.size() * 2);
+    CacheWriter head;
+    head.u32(static_cast<uint32_t>(chunks));
+    framed.push_back(std::move(head.buf));
+    for (auto& part : parts) {
+        CacheWriter len;
+        len.u32(static_cast<uint32_t>(part.size()));
+        framed.push_back(std::move(len.buf));
+        framed.push_back(std::move(part));
     }
-    return out.buf;
+    return framed;
+}
+template <typename T, typename Ser>
+static std::string cacheSerChunkedItems(
+        const T* items, size_t count, bool intern, Ser ser) {
+    auto parts = cacheSerChunkedParts(items, count, intern, ser);
+    size_t total = 0;
+    for (const auto& part : parts) total += part.size();
+    std::string payload;
+    payload.reserve(total);
+    for (const auto& part : parts) payload += part;
+    return payload;
 }
 template <typename T, typename Deser>
 static bool cacheDeserChunkedItems(const std::string& payload,
@@ -2872,7 +2917,7 @@ static void cacheSer(CacheWriter& w, const TypeAlias& a) {
     cacheSer(w, a.returnFuncSig);
 }
 static void cacheSer(CacheWriter& w, const CompiledFunction& cf) {
-    w.str(cf.name);
+    w.strRaw(cf.name);
     cacheSerBlob(w, cf.code);
     w.u32(static_cast<uint32_t>(cf.relocs.size()));
     for (const auto& rel : cf.relocs) {
@@ -3002,21 +3047,25 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
     // functions + 34k globals was pure waste there. The tables
     // fingerprint below serialises signatures directly and
     // does not read these maps.
-    std::map<std::string,size_t> arities;
-    std::set<std::string> globalNames,externGlobals,externFunctions,arrayGlobals,pointerFunctions,pointerReturnFunctions;
-    std::set<std::string> boolGlobals,boolReturnFunctions;
-    std::set<std::string> constGlobals;
-    std::map<std::string,std::vector<bool>> functionParamPointers,functionParamBools;
-    std::map<std::string,uint32_t> arrayLengths;
-    std::map<std::string,std::vector<uint32_t>> arrayDims;
-    std::map<std::string,Ty> globalTypeMap,returnTypeMap;
-    std::map<std::string,std::vector<Ty>> argTypeMap;
-    std::map<std::string,FuncSig> globalFuncSigMap;
-    std::map<std::string,FuncSig> globalReturnFuncSigMap;
-    std::set<std::string> tlsGlobalNames;
-    std::map<std::string,FuncSig> returnFuncSigMap;
-    std::map<std::string,FuncSig> returnReturnFuncSigMap;
-    std::map<std::string,std::vector<ParamSig>> paramFuncSigMap;
+    // Hash tables, not trees (2026-12-16 cold codegen round
+    // 2): see Sema's constructor comment. Tables nobody read
+    // (extern globals, pointer/bool-return sets, the two
+    // per-parameter flag maps -- 13k entries each) are gone;
+    // pointerReturnFunctions stays for validateInit below.
+    std::unordered_map<std::string,size_t> arities;
+    std::unordered_set<std::string> globalNames,externFunctions,arrayGlobals,pointerReturnFunctions;
+    std::unordered_set<std::string> boolGlobals;
+    std::unordered_set<std::string> constGlobals;
+    std::unordered_map<std::string,uint32_t> arrayLengths;
+    std::unordered_map<std::string,std::vector<uint32_t>> arrayDims;
+    std::unordered_map<std::string,Ty> globalTypeMap,returnTypeMap;
+    std::unordered_map<std::string,std::vector<Ty>> argTypeMap;
+    std::unordered_map<std::string,FuncSig> globalFuncSigMap;
+    std::unordered_map<std::string,FuncSig> globalReturnFuncSigMap;
+    std::unordered_set<std::string> tlsGlobalNames;
+    std::unordered_map<std::string,FuncSig> returnFuncSigMap;
+    std::unordered_map<std::string,FuncSig> returnReturnFuncSigMap;
+    std::unordered_map<std::string,std::vector<ParamSig>> paramFuncSigMap;
     bool needInit=false;for(const auto& g:globals)if(!g.external&&g.runtimeInit)needInit=true;
     std::vector<const Function*> order;
     std::vector<size_t> orderIndex;
@@ -3024,59 +3073,74 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
     else{for(size_t i=0;i<functions.size();i++)if(!functions[i].external&&functions[i].name=="main"){order.push_back(&functions[i]);orderIndex.push_back(i);}for(size_t i=0;i<functions.size();i++)if(!functions[i].external&&functions[i].name!="main"){order.push_back(&functions[i]);orderIndex.push_back(i);}}
     std::optional<Sema> sema;
     // Signature tables in slices (cold codegen): building
-    // ~15 std::map/set tables over 13k functions + 34k
-    // globals serially was a large serial slice of
-    // codegen-compile on the first miss. Slices build
-    // partial tables in parallel and merge by node splice
-    // (std::map/set::merge); maps merge last-slice-first
+    // ~13 hash tables over 13k functions + 34k globals
+    // serially was a large serial slice of codegen-compile
+    // on the first miss. Slices build partial tables in
+    // parallel (reserved up front, so no rehash churn) and
+    // merge by node splice (unordered_map/set::merge into
+    // reserved destinations); maps merge last-slice-first
     // so a duplicate name keeps the last definition, the
     // serial operator[] result. Small programs keep the
     // serial path (one slice, built in place).
     struct SigTables {
-        std::map<std::string,size_t> arities;
-        std::set<std::string> globalNames,externGlobals,externFunctions,arrayGlobals,pointerFunctions,pointerReturnFunctions;
-        std::set<std::string> boolGlobals,boolReturnFunctions;
-        std::set<std::string> constGlobals;
-        std::map<std::string,std::vector<bool>> functionParamPointers,functionParamBools;
-        std::map<std::string,uint32_t> arrayLengths;
-        std::map<std::string,std::vector<uint32_t>> arrayDims;
-        std::map<std::string,Ty> globalTypeMap,returnTypeMap;
-        std::map<std::string,std::vector<Ty>> argTypeMap;
-        std::map<std::string,FuncSig> globalFuncSigMap;
-        std::map<std::string,FuncSig> globalReturnFuncSigMap;
-        std::set<std::string> tlsGlobalNames;
-        std::map<std::string,FuncSig> returnFuncSigMap;
-        std::map<std::string,FuncSig> returnReturnFuncSigMap;
-        std::map<std::string,std::vector<ParamSig>> paramFuncSigMap;
+        std::unordered_map<std::string,size_t> arities;
+        std::unordered_set<std::string> globalNames,externFunctions,arrayGlobals,pointerReturnFunctions;
+        std::unordered_set<std::string> boolGlobals;
+        std::unordered_set<std::string> constGlobals;
+        std::unordered_map<std::string,uint32_t> arrayLengths;
+        std::unordered_map<std::string,std::vector<uint32_t>> arrayDims;
+        std::unordered_map<std::string,Ty> globalTypeMap,returnTypeMap;
+        std::unordered_map<std::string,std::vector<Ty>> argTypeMap;
+        std::unordered_map<std::string,FuncSig> globalFuncSigMap;
+        std::unordered_map<std::string,FuncSig> globalReturnFuncSigMap;
+        std::unordered_set<std::string> tlsGlobalNames;
+        std::unordered_map<std::string,FuncSig> returnFuncSigMap;
+        std::unordered_map<std::string,FuncSig> returnReturnFuncSigMap;
+        std::unordered_map<std::string,std::vector<ParamSig>> paramFuncSigMap;
+        void reserve(size_t fnCount,size_t glCount){
+            arities.reserve(fnCount);
+            returnTypeMap.reserve(fnCount);
+            argTypeMap.reserve(fnCount);
+            paramFuncSigMap.reserve(fnCount);
+            globalNames.reserve(glCount);
+            globalTypeMap.reserve(glCount);
+        }
     };
     auto buildSigSlice=[&](SigTables& t,size_t fnBegin,size_t fnEnd,
                            size_t glBegin,size_t glEnd){
+        t.reserve(fnEnd-fnBegin,glEnd-glBegin);
         for(size_t i=fnBegin;i<fnEnd;i++){
             const auto& f=functions[i];
             t.arities[f.name]=f.params.size();
-            t.functionParamPointers[f.name]=f.paramPtr;
-            t.functionParamBools[f.name]=f.paramBool;
-            if(f.returnPtr||std::find(f.paramPtr.begin(),f.paramPtr.end(),true)!=f.paramPtr.end())t.pointerFunctions.insert(f.name);
             if(f.returnPtr)t.pointerReturnFunctions.insert(f.name);
-            if(f.returnBool)t.boolReturnFunctions.insert(f.name);
             t.returnTypeMap[f.name]=f.retType;
             t.argTypeMap[f.name]=f.paramTypes;
             if(f.returnIsFunc)t.returnFuncSigMap[f.name]=f.returnFuncSig;
             if(f.returnReturnIsFunc)t.returnReturnFuncSigMap[f.name]=f.returnReturnFuncSig;
-            std::vector<ParamSig> ps(f.params.size());
-            for(size_t j=0;j<f.params.size();++j)
-                if(j<f.paramIsFunc.size()&&f.paramIsFunc[j]){
-                    ps[j].isFunc=true;
-                    ps[j].sig=j<f.paramFuncSig.size()?f.paramFuncSig[j]:FuncSig();
-                }
-            t.paramFuncSigMap[f.name]=std::move(ps);
+            // Only a function with a fn-typed parameter needs
+            // the ParamSig vector; the entry itself stays (a
+            // duplicate name's last definition must win the
+            // merge) with an empty vector, which Sema reads
+            // exactly like the all-non-func vector.
+            auto& psSlot=t.paramFuncSigMap[f.name];
+            bool anyFunc=false;
+            for(size_t j=0;j<f.params.size()&&j<f.paramIsFunc.size();++j)
+                if(f.paramIsFunc[j]){anyFunc=true;break;}
+            if(anyFunc){
+                std::vector<ParamSig> ps(f.params.size());
+                for(size_t j=0;j<f.params.size();++j)
+                    if(j<f.paramIsFunc.size()&&f.paramIsFunc[j]){
+                        ps[j].isFunc=true;
+                        ps[j].sig=j<f.paramFuncSig.size()?f.paramFuncSig[j]:FuncSig();
+                    }
+                psSlot=std::move(ps);
+            }else psSlot.clear();
             if(f.external)t.externFunctions.insert(f.name);
         }
         for(size_t i=glBegin;i<glEnd;i++){
             const auto& g=globals[i];
             if(g.isConst)t.constGlobals.insert(g.name);
             t.globalNames.insert(g.name);
-            if(g.external)t.externGlobals.insert(g.name);
             if(g.isBool)t.boolGlobals.insert(g.name);
             if(g.isArray){t.arrayGlobals.insert(g.name);t.arrayLengths[g.name]=g.dims[0];t.arrayDims[g.name]=g.dims;}
             t.globalTypeMap[g.name]=g.ty;
@@ -3094,16 +3158,11 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
             buildSigSlice(t,0,functions.size(),0,globals.size());
             arities=std::move(t.arities);
             globalNames=std::move(t.globalNames);
-            externGlobals=std::move(t.externGlobals);
             externFunctions=std::move(t.externFunctions);
             arrayGlobals=std::move(t.arrayGlobals);
-            pointerFunctions=std::move(t.pointerFunctions);
             pointerReturnFunctions=std::move(t.pointerReturnFunctions);
             boolGlobals=std::move(t.boolGlobals);
-            boolReturnFunctions=std::move(t.boolReturnFunctions);
             constGlobals=std::move(t.constGlobals);
-            functionParamPointers=std::move(t.functionParamPointers);
-            functionParamBools=std::move(t.functionParamBools);
             arrayLengths=std::move(t.arrayLengths);
             arrayDims=std::move(t.arrayDims);
             globalTypeMap=std::move(t.globalTypeMap);
@@ -3124,11 +3183,15 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
                     globals.size()*c/slices,
                     globals.size()*(c+1)/slices);
             });
+            arities.reserve(functions.size());
+            returnTypeMap.reserve(functions.size());
+            argTypeMap.reserve(functions.size());
+            paramFuncSigMap.reserve(functions.size());
+            globalNames.reserve(globals.size());
+            globalTypeMap.reserve(globals.size());
             for(size_t ci=slices;ci-- >0;){
                 SigTables& t=parts[ci];
                 arities.merge(t.arities);
-                functionParamPointers.merge(t.functionParamPointers);
-                functionParamBools.merge(t.functionParamBools);
                 arrayLengths.merge(t.arrayLengths);
                 arrayDims.merge(t.arrayDims);
                 globalTypeMap.merge(t.globalTypeMap);
@@ -3140,13 +3203,10 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
                 returnReturnFuncSigMap.merge(t.returnReturnFuncSigMap);
                 paramFuncSigMap.merge(t.paramFuncSigMap);
                 globalNames.merge(t.globalNames);
-                externGlobals.merge(t.externGlobals);
                 externFunctions.merge(t.externFunctions);
                 arrayGlobals.merge(t.arrayGlobals);
-                pointerFunctions.merge(t.pointerFunctions);
                 pointerReturnFunctions.merge(t.pointerReturnFunctions);
                 boolGlobals.merge(t.boolGlobals);
-                boolReturnFunctions.merge(t.boolReturnFunctions);
                 constGlobals.merge(t.constGlobals);
                 tlsGlobalNames.merge(t.tlsGlobalNames);
             }
@@ -3158,8 +3218,8 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
         if(needInit&&chainTail)arities[kInitNextSymbol]=0;
         // P3.1: type-check every emitted function first, in its
         // own pass (see Sema). Codegen keeps its own checks.
-        sema.emplace(arities,globalNames,externFunctions,arrayGlobals,boolGlobals,constGlobals,pointerReturnFunctions,boolReturnFunctions,
-              functionParamPointers,functionParamBools,arrayLengths,arrayDims,globalTypeMap,argTypeMap,returnTypeMap,globalFuncSigMap,
+        sema.emplace(arities,globalNames,externFunctions,arrayGlobals,constGlobals,
+              arrayLengths,arrayDims,globalTypeMap,argTypeMap,returnTypeMap,globalFuncSigMap,
               globalReturnFuncSigMap,
               returnFuncSigMap,returnReturnFuncSigMap,paramFuncSigMap);
     };
@@ -3365,9 +3425,9 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
                     const size_t i=missIdx[mi];
                     const Function* f=order[i];
                     try{
-                        Sema localSema(arities,globalNames,externFunctions,arrayGlobals,boolGlobals,constGlobals,pointerReturnFunctions,boolReturnFunctions,functionParamPointers,functionParamBools,arrayLengths,arrayDims,globalTypeMap,argTypeMap,returnTypeMap,globalFuncSigMap,globalReturnFuncSigMap,returnFuncSigMap,returnReturnFuncSigMap,paramFuncSigMap);
+                        Sema localSema(arities,globalNames,externFunctions,arrayGlobals,constGlobals,arrayLengths,arrayDims,globalTypeMap,argTypeMap,returnTypeMap,globalFuncSigMap,globalReturnFuncSigMap,returnFuncSigMap,returnReturnFuncSigMap,paramFuncSigMap);
                         localSema.check(*f);
-                        Codegen cg(f->name,arities,globalNames,externGlobals,externFunctions,arrayGlobals,pointerFunctions,pointerReturnFunctions,functionParamPointers,boolGlobals,boolReturnFunctions,functionParamBools,arrayLengths,arrayDims,globalTypeMap,argTypeMap,returnTypeMap,globalFuncSigMap,tlsGlobalNames,sharedObject,needInit&&f->name=="main",kInitSymbol,boundsCheck,debugLine,compactFrames);
+                        Codegen cg(f->name,arities,globalNames,externFunctions,arrayGlobals,boolGlobals,arrayLengths,arrayDims,globalTypeMap,argTypeMap,returnTypeMap,globalFuncSigMap,tlsGlobalNames,sharedObject,needInit&&f->name=="main",kInitSymbol,boundsCheck,debugLine,compactFrames);
                         CompiledFunction cf;cf.name=f->name;cf.code=cg.run(*f);cf.relocs=std::move(cg.relocations);cf.lineRows=std::move(cg.lineRows);cf.debugVars=std::move(cg.debugVars);cf.frameBytes=cg.frameBytesUsed;cf.frameWords=cg.frameWordsUsed;
                         cf.preservesRa=!cg.isMain;
                         out[i]=std::move(cf);
@@ -3401,7 +3461,7 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
             if (!f->sourceFile.empty()) cnSetDiagnosticFile(f->sourceFile);
             try {
             sema->check(*f);
-            Codegen cg(f->name,arities,globalNames,externGlobals,externFunctions,arrayGlobals,pointerFunctions,pointerReturnFunctions,functionParamPointers,boolGlobals,boolReturnFunctions,functionParamBools,arrayLengths,arrayDims,globalTypeMap,argTypeMap,returnTypeMap,globalFuncSigMap,tlsGlobalNames,sharedObject,needInit&&f->name=="main",kInitSymbol,boundsCheck,debugLine,compactFrames);
+            Codegen cg(f->name,arities,globalNames,externFunctions,arrayGlobals,boolGlobals,arrayLengths,arrayDims,globalTypeMap,argTypeMap,returnTypeMap,globalFuncSigMap,tlsGlobalNames,sharedObject,needInit&&f->name=="main",kInitSymbol,boundsCheck,debugLine,compactFrames);
             CompiledFunction cf;cf.name=f->name;cf.code=cg.run(*f);cf.relocs=std::move(cg.relocations);cf.lineRows=std::move(cg.lineRows);cf.debugVars=std::move(cg.debugVars);cf.frameBytes=cg.frameBytesUsed;cf.frameWords=cg.frameWordsUsed;
             cf.preservesRa=!cg.isMain;
             (*fnCache->entries)[keys[i]]=cf;
@@ -3422,7 +3482,7 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
         if (!f->sourceFile.empty()) cnSetDiagnosticFile(f->sourceFile);
         try {
         sema->check(*f);
-        Codegen cg(f->name,arities,globalNames,externGlobals,externFunctions,arrayGlobals,pointerFunctions,pointerReturnFunctions,functionParamPointers,boolGlobals,boolReturnFunctions,functionParamBools,arrayLengths,arrayDims,globalTypeMap,argTypeMap,returnTypeMap,globalFuncSigMap,tlsGlobalNames,sharedObject,needInit&&f->name=="main",kInitSymbol,boundsCheck,debugLine,compactFrames);
+        Codegen cg(f->name,arities,globalNames,externFunctions,arrayGlobals,boolGlobals,arrayLengths,arrayDims,globalTypeMap,argTypeMap,returnTypeMap,globalFuncSigMap,tlsGlobalNames,sharedObject,needInit&&f->name=="main",kInitSymbol,boundsCheck,debugLine,compactFrames);
         CompiledFunction cf;cf.name=f->name;cf.code=cg.run(*f);cf.relocs=std::move(cg.relocations);cf.lineRows=std::move(cg.lineRows);cf.debugVars=std::move(cg.debugVars);cf.frameBytes=cg.frameBytesUsed;cf.frameWords=cg.frameWordsUsed;
         cf.preservesRa=!cg.isMain;out.push_back(std::move(cf));
         } catch (...) {
@@ -3483,7 +3543,7 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
             fnCache->misses++;
             validateInit();
             sema->check(init);
-            Codegen cg(init.name,arities,globalNames,externGlobals,externFunctions,arrayGlobals,pointerFunctions,pointerReturnFunctions,functionParamPointers,boolGlobals,boolReturnFunctions,functionParamBools,arrayLengths,arrayDims,globalTypeMap,argTypeMap,returnTypeMap,globalFuncSigMap,tlsGlobalNames,sharedObject,false,kInitSymbol,boundsCheck,debugLine,compactFrames);
+            Codegen cg(init.name,arities,globalNames,externFunctions,arrayGlobals,boolGlobals,arrayLengths,arrayDims,globalTypeMap,argTypeMap,returnTypeMap,globalFuncSigMap,tlsGlobalNames,sharedObject,false,kInitSymbol,boundsCheck,debugLine,compactFrames);
             CompiledFunction cf;cf.name=init.name;cf.code=cg.run(init);cf.relocs=std::move(cg.relocations);cf.lineRows=std::move(cg.lineRows);cf.debugVars=std::move(cg.debugVars);cf.frameBytes=cg.frameBytesUsed;cf.frameWords=cg.frameWordsUsed;
             cf.preservesRa=!cg.isMain;
             (*fnCache->entries)[key]=cf;
@@ -3492,7 +3552,7 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
         }
         validateInit();
         sema->check(init);   // the synthetic initializer is type-checked too
-        Codegen cg(init.name,arities,globalNames,externGlobals,externFunctions,arrayGlobals,pointerFunctions,pointerReturnFunctions,functionParamPointers,boolGlobals,boolReturnFunctions,functionParamBools,arrayLengths,arrayDims,globalTypeMap,argTypeMap,returnTypeMap,globalFuncSigMap,tlsGlobalNames,sharedObject,false,kInitSymbol,boundsCheck,debugLine,compactFrames);
+        Codegen cg(init.name,arities,globalNames,externFunctions,arrayGlobals,boolGlobals,arrayLengths,arrayDims,globalTypeMap,argTypeMap,returnTypeMap,globalFuncSigMap,tlsGlobalNames,sharedObject,false,kInitSymbol,boundsCheck,debugLine,compactFrames);
         CompiledFunction cf;cf.name=init.name;cf.code=cg.run(init);cf.relocs=std::move(cg.relocations);cf.lineRows=std::move(cg.lineRows);cf.debugVars=std::move(cg.debugVars);cf.frameBytes=cg.frameBytesUsed;cf.frameWords=cg.frameWordsUsed;
         cf.preservesRa=!cg.isMain;
         out.push_back(std::move(cf));
@@ -14664,6 +14724,16 @@ struct TApkCache {
             }
         }
     }
+    // Owning-parts form (chunked serialisation callers):
+    // views into the caller's parts, same bytes on disk.
+    void storeParts(const std::string& kind,
+                    const std::string& key,
+                    const std::vector<std::string>& parts) {
+        std::vector<std::string_view> views;
+        views.reserve(parts.size());
+        for (const auto& part : parts) views.push_back(part);
+        storeParts(kind, key, views);
+    }
 };
 
 static void cacheSer(CacheWriter& w, const aster::dex::DexValue& v);
@@ -15089,8 +15159,8 @@ static void cacheSer(CacheWriter& w,
     w.str(c.enclosingClass);
     w.str(c.enclosingMethodName);
     w.str(c.enclosingMethodDescriptor);
-    w.str(c.sha256);
-    w.str(c.origin);
+    w.strRaw(c.sha256);
+    w.strRaw(c.origin);
     w.boolean(c.packaged);
     w.str(c.archivePath);
 }
@@ -15143,7 +15213,7 @@ static void cacheDeser(CacheReader& r, aster::binding::REntry& e) {
 // never touches those bytes. Chunk boundaries are by class
 // index and the merge concatenates in chunk order, so the
 // materialised archive is identical for any job count.
-static std::string cacheSerArchiveShell(
+static std::vector<std::string> cacheSerArchiveShell(
         const aster::binding::Archive& a) {
     CacheWriter header;
     header.enableIntern();
@@ -15153,14 +15223,14 @@ static std::string cacheSerArchiveShell(
     header.bytes(a.manifestBytes);
     cacheSer(header, a.entryNames);
     cacheSer(header, a.serviceProviders);
-    std::string payload = std::move(header.buf);
-    payload += cacheSerChunkedItems(
+    auto parts = cacheSerChunkedParts(
         a.classes.data(), a.classes.size(), true,
         [](CacheWriter& w, const aster::binding::ClassFile& cls) {
             w.shellClassBodies = true;
             cacheSer(w, cls);
         });
-    return payload;
+    parts.insert(parts.begin(), std::move(header.buf));
+    return parts;
 }
 static bool cacheDeserArchiveShell(const std::string& payload,
                                    aster::binding::Archive& a) {
@@ -15192,7 +15262,7 @@ struct ArchiveBodyEntry {
     std::vector<aster::binding::Constant> constants;
     std::vector<std::optional<aster::binding::MethodCode>> codes;
 };
-static std::string cacheSerArchiveBodies(
+static std::vector<std::string> cacheSerArchiveBodies(
         const aster::binding::Archive& a) {
     // Chunked like the shell (2026-12-16 cold-archive-d8): the
     // body payload is the larger half for android.jar (~6.4 MB)
@@ -15201,11 +15271,11 @@ static std::string cacheSerArchiveBodies(
     // Payload bytes are cache-internal and the entry key carries
     // the compiler hash, so the format change is a plain miss
     // for older entries.
-    return cacheSerChunkedItems(
+    return cacheSerChunkedParts(
         a.classes.data(), a.classes.size(), true,
         [](CacheWriter& writer, const aster::binding::ClassFile& cls) {
             writer.str(cls.binaryName);
-            writer.str(cls.sha256);
+            writer.strRaw(cls.sha256);
             cacheSer(writer, cls.constants);
             writer.u32(static_cast<uint32_t>(cls.methods.size()));
             for (const auto& method : cls.methods)
@@ -16461,7 +16531,7 @@ static bool residentIngestPayload(TResidentStore& store,
             loaded;
         size_t at = 0;
         if (!cacheDeserChunkedItems(
-                payload, at, false, loaded,
+                payload, at, true, loaded,
                 [](CacheReader& r,
                    std::pair<std::string, CompiledFunction>& e) {
                     e.first = r.str();
@@ -25575,9 +25645,9 @@ static int runBuildTApk(int argc,char**argv){
         aster::binding::Archive archive=
             aster::binding::readArchive(path,packaged);
         if(!keyOut.empty()){
-            tapkCache.store("archive",keyOut,
+            tapkCache.storeParts("archive",keyOut,
                             cacheSerArchiveShell(archive));
-            tapkCache.store("archive-body",
+            tapkCache.storeParts("archive-body",
                             tapkCache.keyFor("archive-body",
                                              keyOut),
                             cacheSerArchiveBodies(archive));
@@ -30565,7 +30635,8 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             };
             std::vector<EntryRef> entryRefs;
             entryRefs.reserve(fnCodegenEntries.size()+funcs.size());
-            std::unordered_set<std::string> seenKeys;
+            std::unordered_set<std::string_view> seenKeys;
+            seenKeys.reserve(funcs.size()*2);
             for(size_t i=0;i<funcs.size()&&
                            i<fnCodegenCache.orderedKeys.size();
                 i++){
@@ -30578,13 +30649,22 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             for(const auto& kv:fnCodegenEntries)
                 if(!fnCodegenCache.movedKeys.count(kv.first))
                     entryRefs.push_back({&kv.first,&kv.second});
-            std::string payload=cacheSerChunkedItems(
-                entryRefs.data(),entryRefs.size(),false,
+            // Interned (reloc symbols / debug names repeat
+            // across the 13k entries; the 9 MB uninterned
+            // payload was hashed + written whole on every
+            // cold build), key/name raw (unique per entry),
+            // stored in parts without a joining memcpy. The
+            // ingest side reads interned to match; the
+            // compiler hash in the entry key orphans the old
+            // uninterned payloads.
+            auto payloadParts=cacheSerChunkedParts(
+                entryRefs.data(),entryRefs.size(),true,
                 [](CacheWriter& w,const EntryRef& e){
-                    w.str(*e.key);
+                    w.strRaw(*e.key);
                     cacheSer(w,*e.fn);
                 });
-            tapkCache.store("program-codegen",fnCodegenKey,payload);
+            tapkCache.storeParts("program-codegen",fnCodegenKey,
+                                 payloadParts);
         }
     }
     if(funcs.empty())throw Error("build-t-apk produced no functions");

@@ -76,6 +76,18 @@ struct BitReader {
     const std::string& origin;
 
     void fill() {
+        // Whole-word refill: load 8 bytes at once and take
+        // only the bytes that fit above bitcnt.
+        if (bitcnt <= 56 && size - pos >= 8) {
+            uint64_t v;
+            std::memcpy(&v, data + pos, 8);
+            int take = (64 - bitcnt) / 8;
+            if (take < 8) v &= (uint64_t(1) << (take * 8)) - 1;
+            bitbuf |= v << bitcnt;
+            pos += size_t(take);
+            bitcnt += take * 8;
+            return;
+        }
         while (bitcnt <= 56 && pos < size) {
             bitbuf |= uint64_t(data[pos++]) << bitcnt;
             bitcnt += 8;
@@ -243,6 +255,11 @@ std::vector<uint8_t> inflate(const uint8_t* data, size_t size,
     // other half of the bit-by-bit decode cost.
     std::vector<uint8_t> out(expectedSize);
     size_t outPos = 0;
+    // Reused across blocks: build() refills the tables and
+    // symbols.assign keeps the capacity, so a multi-block
+    // entry does not realloc the symbol vectors per block.
+    Huffman dynamicLit, dynamicDist, codeHuff;
+    std::vector<int> lengths;
     for (;;) {
         int finalBlock = br.bits(1);
         int type = br.bits(2);
@@ -281,7 +298,6 @@ std::vector<uint8_t> inflate(const uint8_t* data, size_t size,
                 outPos += size_t(remaining);
             }
         } else {
-            Huffman dynamicLit, dynamicDist;
             const Huffman* lit = nullptr;
             const Huffman* dist = nullptr;
             if (type == 1) {
@@ -298,9 +314,8 @@ std::vector<uint8_t> inflate(const uint8_t* data, size_t size,
                 codeLen.fill(0);
                 for (int i = 0; i < hclen; ++i)
                     codeLen[size_t(kOrder[i])] = br.bits(3);
-                Huffman codeHuff;
                 codeHuff.build(codeLen.data(), codeLen.size(), origin);
-                std::vector<int> lengths(size_t(hlit + hdist), 0);
+                lengths.assign(size_t(hlit + hdist), 0);
                 size_t i = 0;
                 while (i < lengths.size()) {
                     int sym = codeHuff.decode(br);

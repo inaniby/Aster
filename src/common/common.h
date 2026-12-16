@@ -8,6 +8,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "cn_diagnostics.hpp"
@@ -120,7 +121,7 @@ inline uint64_t alignUp(uint64_t n,uint64_t a){return (n+a-1u)&~(a-1u);}
 
 std::string nearestFrom(const std::string& want, const std::vector<std::string>& cands);
 
-std::string nearestDeclared(const std::string& want, const std::map<std::string, size_t>& names);
+std::string nearestDeclared(const std::string& want, const std::unordered_map<std::string, size_t>& names);
 
 extern std::map<std::string,std::string> g_buildDeps;
 
