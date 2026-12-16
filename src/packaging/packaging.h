@@ -214,6 +214,20 @@ struct ApkExtras {
     // in [minSdk, ...) requires (v1 below 24, v2 on 24..27,
     // v2 or v3 from 28, v2/v3 when targetSdk >= 30).
     std::string signSchemes;
+    // Incremental packaging (2026-12-16): content-addressed
+    // per-entry cache directory (deflated bytes + CRC keyed by
+    // the entry's SHA-256, which is also its v1 manifest
+    // digest) plus a signature cache keyed by certificate +
+    // signed digest. Empty disables both (one-shot callers);
+    // build-t-apk passes its cache dir when the cache is on.
+    // A hit reuses bytes a previous build produced and
+    // self-verified; the assembled APK is byte-identical to a
+    // cache-free build, and a corrupt entry is a miss, never
+    // a wrong package. entryCacheSalt must change whenever
+    // the deflate/signing code changes (build-t-apk passes
+    // the compiler binary hash, like every other cache unit).
+    std::string entryCacheDir;
+    std::string entryCacheSalt;
 };
 
 // Assemble + sign a whole APK from one shared object (bytes in, APK out).
