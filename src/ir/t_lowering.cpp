@@ -328,7 +328,10 @@ struct TLoweringContext {
     const TProgram* program = nullptr;
     TLoweringOptions options;
     TLoweringResult result;
-    std::map<std::string, TClassInfo> classes;
+    // Lookup-only (iteration goes through classOrder), so
+    // unordered: type/member resolution finds by name on
+    // nearly every expression.
+    std::unordered_map<std::string, TClassInfo> classes;
     std::vector<std::string> classOrder;
     std::vector<std::string> instantiationQueue;
     std::unordered_map<std::string, std::string> stringGlobals; // value -> symbol
@@ -11826,6 +11829,21 @@ TLoweringResult lowerProgramImpl(const TProgram& program,
     TLoweringContext ctx;
     ctx.program = &program;
     ctx.options = options;
+    // Size the pools from the program shape up front: the
+    // template lower mints ~5k functions/globals and the
+    // unordered name sets otherwise rehash repeatedly.
+    // (Replay reserves exact totals below instead.)
+    if (!driver || !driver->replay) {
+        size_t classTotal = program.classes.size();
+        ctx.classes.reserve(classTotal * 2);
+        ctx.classOrder.reserve(classTotal);
+        ctx.result.functions.reserve(classTotal * 16);
+        ctx.result.globals.reserve(classTotal * 8);
+        ctx.functionNames.reserve(classTotal * 32);
+        ctx.globalNames.reserve(classTotal * 16);
+        ctx.stringGlobals.reserve(classTotal * 8);
+        ctx.notesSeen.reserve(1024);
+    }
     if (driver && driver->replay) {
         size_t fnTotal = 0, glTotal = 0;
         for (const auto& seg : *driver->prevSteps) {

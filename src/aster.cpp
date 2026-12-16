@@ -1050,6 +1050,8 @@ struct CacheReader {
             interned.reserve(4096);
     }
     uint64_t u64() {
+        // Fast path: most varints in AST payloads are one byte.
+        if (at < n && p[at] < 0x80) return p[at++];
         uint64_t v = 0;
         int shift = 0;
         while (true) {
@@ -1279,9 +1281,8 @@ static void cacheDeser(CacheReader& r, std::vector<T>& v) {
     if (!r.ok) return;
     v.reserve(c);
     for (uint32_t i = 0; i < c && r.ok; i++) {
-        T e{};
-        cacheDeser(r, e);
-        v.push_back(std::move(e));
+        v.emplace_back();
+        cacheDeser(r, v.back());
     }
 }
 template <typename T>
@@ -1485,6 +1486,7 @@ static void cacheSer(CacheWriter& w, const std::vector<bool>& v) {
 static void cacheDeser(CacheReader& r, std::vector<bool>& v) {
     uint32_t c = r.count();
     v.clear();
+    v.reserve(c);
     for (uint32_t i = 0; i < c && r.ok; i++) v.push_back(r.boolean());
 }
 // Compact Ty: one flags byte (kind in low 5 bits, isString,
@@ -1570,10 +1572,10 @@ static void cacheDeser(CacheReader& r, E& e) {
         cacheDeser(r, ref.b);
         uint32_t c = r.count();
         ref.args.clear();
+        ref.args.reserve(c < 1024 ? c : 1024);
         for (uint32_t i = 0; i < c && r.ok; i++) {
-            E arg;
-            cacheDeser(r, arg);
-            ref.args.push_back(std::move(arg));
+            ref.args.emplace_back();
+            cacheDeser(r, ref.args.back());
         }
     } else {
         e.reset();
@@ -1611,10 +1613,13 @@ static void cacheSer(CacheWriter& w, const std::vector<Stmt>& v) {
 static void cacheDeser(CacheReader& r, std::vector<Stmt>& v) {
     uint32_t c = r.count();
     v.clear();
+    // Cap the reserve: count() only bounds c by remaining
+    // bytes, and a corrupt payload must not turn that into a
+    // giant up-front allocation. Real bodies fit easily.
+    v.reserve(c < 8192 ? c : 8192);
     for (uint32_t i = 0; i < c && r.ok; i++) {
-        Stmt s(Stmt::Nop);
-        cacheDeser(r, s);
-        v.push_back(std::move(s));
+        v.emplace_back(Stmt::Nop);
+        cacheDeser(r, v.back());
     }
 }
 static void cacheSer(CacheWriter& w, const Stmt& s) {
@@ -1672,17 +1677,17 @@ static void cacheDeser(CacheReader& r, Stmt& s) {
     cacheDeser(r, s.forStep);
     uint32_t c = r.count();
     s.caseExprs.clear();
+    s.caseExprs.reserve(c);
     for (uint32_t i = 0; i < c && r.ok; i++) {
-        E e;
-        cacheDeser(r, e);
-        s.caseExprs.push_back(std::move(e));
+        s.caseExprs.emplace_back();
+        cacheDeser(r, s.caseExprs.back());
     }
     c = r.count();
     s.caseBodies.clear();
+    s.caseBodies.reserve(c);
     for (uint32_t i = 0; i < c && r.ok; i++) {
-        std::vector<Stmt> body;
-        cacheDeser(r, body);
-        s.caseBodies.push_back(std::move(body));
+        s.caseBodies.emplace_back();
+        cacheDeser(r, s.caseBodies.back());
     }
     s.label = r.str();
 }
@@ -1896,7 +1901,7 @@ struct BootstrapSnapshot {
 // closure walks; codegen-synthesised names are rooted
 // explicitly at the call site.
 static void bootstrapCollectExprRefs(
-        const Expr* e, std::vector<std::string>& out) {
+        const Expr* e, std::vector<std::string_view>& out) {
     if (!e) return;
     // Only Var/Call/String names denote program items;
     // Field names are struct slots (the vtable slot form
@@ -1915,7 +1920,7 @@ static void bootstrapCollectExprRefs(
 }
 static void bootstrapCollectStmtRefs(
         const std::vector<Stmt>& body,
-        std::vector<std::string>& out) {
+        std::vector<std::string_view>& out) {
     for (const auto& st : body) {
         if (!st.name.empty() &&
             (st.k == Stmt::Assign ||
@@ -1934,7 +1939,7 @@ static void bootstrapCollectStmtRefs(
     }
 }
 static void bootstrapCollectFnRefs(
-        const Function& fn, std::vector<std::string>& out) {
+        const Function& fn, std::vector<std::string_view>& out) {
     for (const auto& s : fn.statics) out.push_back(s.second);
     bootstrapCollectStmtRefs(fn.body, out);
     // Peer glue (p7_peer_*) is rooted explicitly by the
@@ -1943,7 +1948,7 @@ static void bootstrapCollectFnRefs(
     // reference every glue of a peer) would keep the
     // whole library.
     out.erase(std::remove_if(out.begin(), out.end(),
-                             [](const std::string& name) {
+                             [](std::string_view name) {
                                  return name.rfind(
                                             "p7_peer_", 0) ==
                                         0;
@@ -1951,7 +1956,7 @@ static void bootstrapCollectFnRefs(
               out.end());
 }
 static void bootstrapCollectGlRefs(
-        const Global& g, std::vector<std::string>& out) {
+        const Global& g, std::vector<std::string_view>& out) {
     bootstrapCollectExprRefs(g.initExpr.get(), out);
     bootstrapCollectStmtRefs(g.runtimeInitStatements, out);
     for (const auto& r : g.dataRelocs) {
@@ -1969,7 +1974,8 @@ static std::string bootstrapSnapshotPayload(
         const Function* fns, size_t fnCount,
         const Global* gls, size_t glCount) {
     size_t itemCount = fnCount + glCount;
-    std::unordered_map<std::string, std::vector<uint32_t>>
+    std::unordered_map<std::string_view,
+                       std::vector<uint32_t>>
         byName;
     byName.reserve(itemCount * 2);
     for (size_t i = 0; i < fnCount; i++)
@@ -1981,14 +1987,15 @@ static std::string bootstrapSnapshotPayload(
     std::vector<std::vector<uint32_t>> refs(itemCount);
     std::vector<std::vector<std::string>> slotNames(itemCount);
     tapkParallelFor(itemCount, 256, [&](size_t i) {
-        std::vector<std::string> names;
+        std::vector<std::string_view> names;
         if (i < fnCount)
             bootstrapCollectFnRefs(fns[i], names);
         else
             bootstrapCollectGlRefs(gls[i - fnCount], names);
         for (const auto& name : names)
             if (name.rfind("__aster_cn_slot_", 0) == 0)
-                slotNames[i].push_back(name.substr(16));
+                slotNames[i].push_back(
+                    std::string(name.substr(16)));
         std::vector<uint32_t>& ids = refs[i];
         for (const auto& name : names) {
             auto it = byName.find(name);
@@ -2192,6 +2199,11 @@ static bool bootstrapSnapshotParse(std::string payload,
         static_cast<size_t>(fnCount + glCount);
     out.items.reserve(itemCount);
     out.byName.reserve(itemCount * 2);
+    out.refIds.reserve(itemCount * 4);
+    out.fnHeaderSpans.reserve(
+        static_cast<size_t>(fnCount));
+    out.glHeaders.reserve(
+        static_cast<size_t>(glCount));
     for (size_t i = 0; i < itemCount; i++) {
         BootstrapSnapshot::Item item;
         item.name = strView();
@@ -22724,8 +22736,8 @@ static std::string p7PeerBootstrap(
     std::string reg;
     // Generated glue for hundreds of peers: reserve once
     // instead of geometric regrowth copies (same bytes).
-    out.reserve(1 << 20);
-    reg.reserve(1 << 18);
+    out.reserve(1u << 20);
+    reg.reserve(1u << 18);
     if (registerOut) {
         reg += "// P7 peer registration (generated; own TU, see "
                "p7PeerBootstrap)\n"
@@ -22734,7 +22746,7 @@ static std::string p7PeerBootstrap(
                "blob: ptr, addrs: ptr, count: i32) : i32;\n"
                "extern fn p7_native_release(env: ptr, clazz: ptr, "
                "handle: i64) : void;\n";
-        std::unordered_set<std::string> addrDeclared;
+        std::unordered_set<std::string_view> addrDeclared;
         for (const auto& peer : peers)
             for (const auto& pm : peer.methods) {
                 if (keptGlueFilter &&
@@ -22776,7 +22788,7 @@ static std::string p7PeerBootstrap(
            "target: ptr) : ptr;\n"
            "extern fn __aster_cn_t_event_lookup_self(name: ptr, "
            "target: ptr) : ptr;\n";
-    std::unordered_set<std::string> declaredExterns;
+    std::unordered_set<std::string_view> declaredExterns;
     for (const auto& peer : peers) {
         if (!peer.newSymbol.empty() &&
             declaredExterns.insert(peer.newSymbol).second)
@@ -27343,7 +27355,7 @@ static int runBuildTApk(int argc,char**argv){
     }
     tapkTimer.mark("pre-bootstrap");
     std::string bootstrap;
-    bootstrap.reserve(1 << 20);
+    bootstrap.reserve(1u << 20);
     std::string registerSource;
     bootstrap+="extern fn __android_log_print(prio: i32, tag: ptr, fmt: ptr) : i32;\n";
     if(!eventSymbol.empty()&&!newSymbol.empty()){
@@ -27993,58 +28005,105 @@ fn p4_show_text(text: ptr) : void {
         // gate-off is exactly the pre-shadow JNI fallback.
         bool textListUsed=false;
         {
-            std::map<std::string,std::vector<std::string>> edges;
-            std::function<void(const Expr&,
-                               std::vector<std::string>&)> walkE =
-                [&](const Expr& e,
-                    std::vector<std::string>& out){
-                    if((e.k==Expr::Call||e.k==Expr::Var)&&
-                       !e.name.empty())
-                        out.push_back(e.name);
-                    if(e.a)walkE(*e.a,out);
-                    if(e.b)walkE(*e.b,out);
-                    for(const auto& a:e.args)if(a)walkE(*a,out);
-                };
-            std::function<void(const std::vector<Stmt>&,
-                               std::vector<std::string>&)> walkS =
-                [&](const std::vector<Stmt>& body,
-                    std::vector<std::string>& out){
-                    for(const auto& st:body){
-                        if(st.expr)walkE(*st.expr,out);
-                        if(st.idx)walkE(*st.idx,out);
-                        for(const auto& ce:st.caseExprs)
-                            if(ce)walkE(*ce,out);
-                        walkS(st.thenBody,out);
-                        walkS(st.elseBody,out);
-                        walkS(st.forInit,out);
-                        walkS(st.forStep,out);
-                        for(const auto& cb:st.caseBodies)
-                            walkS(cb,out);
+            // Reverse reachability (2026-12-16 cpu-core):
+            // the old forward walk built a map<string,
+            // vector<string>> of every lowering body and
+            // substring-searched the whole carrier
+            // bootstrap for every defined function name.
+            // Only roots that can reach a textlist
+            // operation matter, so collect call/address
+            // edges as name views, walk predecessors
+            // from the textlist names, and run the exact
+            // root test (event/init pattern or bootstrap
+            // substring) only on defined functions in
+            // that predecessor set. Same gate result.
+            std::vector<std::pair<std::string_view,
+                                  std::string_view>>
+                edges;
+            auto walkE=[&](auto&& self,const Expr& e,
+                           std::string_view caller)
+                ->void{
+                if((e.k==Expr::Call||e.k==Expr::Var)&&
+                   !e.name.empty())
+                    edges.emplace_back(caller,e.name);
+                if(e.a)self(self,*e.a,caller);
+                if(e.b)self(self,*e.b,caller);
+                for(const auto& a:e.args)
+                    if(a)self(self,*a,caller);
+            };
+            auto walkS=[&](auto&& self,
+                           const std::vector<Stmt>& body,
+                           std::string_view caller)
+                ->void{
+                for(const auto& st:body){
+                    if(st.expr)
+                        walkE(walkE,*st.expr,caller);
+                    if(st.idx)
+                        walkE(walkE,*st.idx,caller);
+                    for(const auto& ce:st.caseExprs)
+                        if(ce)walkE(walkE,*ce,caller);
+                    self(self,st.thenBody,caller);
+                    self(self,st.elseBody,caller);
+                    self(self,st.forInit,caller);
+                    self(self,st.forStep,caller);
+                    for(const auto& cb:st.caseBodies)
+                        self(self,cb,caller);
+                }
+            };
+            for(const auto& fn:result.functions){
+                if(fn.external)continue;
+                walkS(walkS,fn.body,fn.name);
+            }
+            std::sort(edges.begin(),edges.end(),
+                [](const auto& a,const auto& b){
+                    return a.second<b.second;
+                });
+            std::unordered_set<std::string_view> seen;
+            std::vector<std::string_view> work;
+            auto seed=[&](std::string_view name){
+                if(name.rfind(
+                       "__aster_cn_t_textlist_",0)==0&&
+                   seen.insert(name).second)
+                    work.push_back(name);
+            };
+            for(const auto& fn:result.functions)
+                if(!fn.external)seed(fn.name);
+            for(const auto& e:edges)seed(e.second);
+            while(!work.empty()&&!textListUsed){
+                std::string_view cur=work.back();
+                work.pop_back();
+                auto lo=std::lower_bound(
+                    edges.begin(),edges.end(),cur,
+                    [](const auto& e,
+                       std::string_view v){
+                        return e.second<v;
+                    });
+                auto hi=std::upper_bound(
+                    lo,edges.end(),cur,
+                    [](std::string_view v,
+                       const auto& e){
+                        return v<e.second;
+                    });
+                for(auto it=lo;it!=hi;++it)
+                    if(seen.insert(it->first).second)
+                        work.push_back(it->first);
+            }
+            if(!seen.empty())
+                for(const auto& fn:result.functions){
+                    if(fn.external||
+                       !seen.count(fn.name))
+                        continue;
+                    if(fn.name.find("_event_")!=
+                           std::string::npos||
+                       fn.name.rfind(
+                           "__aster_cn_init_static_",
+                           0)==0||
+                       bootstrap.find(fn.name)!=
+                           std::string::npos){
+                        textListUsed=true;
+                        break;
                     }
-                };
-            for(const auto& fn:result.functions){
-                if(fn.external)continue;
-                walkS(fn.body,edges[fn.name]);
-            }
-            std::set<std::string> seen;
-            std::vector<std::string> work;
-            for(const auto& fn:result.functions){
-                if(fn.external)continue;
-                if(fn.name.find("_event_")!=std::string::npos||
-                   fn.name.rfind("__aster_cn_init_static_",0)==0||
-                   bootstrap.find(fn.name)!=std::string::npos)
-                    work.push_back(fn.name);
-            }
-            while(!work.empty()){
-                std::string cur=work.back();work.pop_back();
-                if(!seen.insert(cur).second)continue;
-                if(cur.rfind("__aster_cn_t_textlist_",0)==0)
-                    textListUsed=true;
-                auto it=edges.find(cur);
-                if(it==edges.end())continue;
-                for(const auto& nxt:it->second)
-                    if(!seen.count(nxt))work.push_back(nxt);
-            }
+                }
         }
         if(!peers.empty()||needEmbedded||!proxyNews.empty()){
             std::string packageBinary=packageName;
@@ -28598,7 +28657,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     lowerEdges(lowerCount);
                 tapkParallelFor(lowerCount,256,
                     [&](size_t i){
-                    std::vector<std::string> names;
+                    std::vector<std::string_view> names;
                     if(i<lowerFn)
                         bootstrapCollectFnRefs(
                             result.functions[i],names);
@@ -28607,12 +28666,12 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                             result.globals[i-lowerFn],names);
                     std::vector<uint32_t>& ids=
                         lowerEdges[i];
+                    ids.reserve(names.size());
                     for(const auto& name:names)
                         resolve(name,ids);
-                    std::sort(ids.begin(),ids.end());
-                    ids.erase(std::unique(ids.begin(),
-                                          ids.end()),
-                              ids.end());
+                    // No sort/unique: rootNode dedups via
+                    // nodeLive, duplicate ids only recheck
+                    // a byte.
                 });
                 std::vector<char> nodeLive(nodeCount,0);
                 std::vector<uint32_t> work;
@@ -28623,9 +28682,15 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     }
                 };
                 auto rootName=[&](std::string_view name){
-                    std::vector<uint32_t> ids;
-                    resolve(name,ids);
-                    for(uint32_t id:ids)rootNode(id);
+                    auto it=lowerByName.find(name);
+                    if(it!=lowerByName.end())
+                        for(uint32_t id:it->second)
+                            rootNode(id);
+                    auto bit=snap->byName.find(name);
+                    if(bit!=snap->byName.end())
+                        for(uint32_t id:bit->second)
+                            rootNode(static_cast<uint32_t>(
+                                bootBase+id));
                 };
                 for(const char* name:
                     {"ANativeActivity_onCreate","JNI_OnLoad",
@@ -28707,7 +28772,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     // decides those): what remains is the
                     // common register/release helpers and
                     // runtime entry points it calls.
-                    std::unordered_set<std::string>
+                    std::unordered_set<std::string_view>
                         peerNames;
                     for(const auto& peer:peers){
                         for(const auto& pm:peer.methods){
@@ -28728,8 +28793,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                            token.size()>12&&
                            token[12]>='0'&&token[12]<='9')
                             continue;
-                        if(peerNames.count(
-                               std::string(token)))
+                        if(peerNames.count(token))
                             continue;
                         rootName(token);
                     }
@@ -28800,9 +28864,12 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 {
                     std::unordered_map<std::string_view,
                                        size_t> peerByBinary;
+                    peerByBinary.reserve(peers.size()*2);
                     for(size_t i=0;i<peers.size();i++)
                         peerByBinary[peers[i].binaryName]=i;
-                    std::set<size_t> peerCandidates;
+                    std::vector<char> peerCandidates(
+                        peers.size(),0);
+                    size_t peerCandidateCount=0;
                     // Glue/leaf definitions materialise as
                     // leaves for candidate peers (the
                     // register table and weak patching need
@@ -28811,7 +28878,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     // peers, DEX fixup targets, overrides,
                     // reflection names, native-reached --
                     // is rooted with edges followed.
-                    std::vector<std::string> leafNames;
+                    std::vector<std::string_view> leafNames;
                     // Native candidates are peers native
                     // code or a DEX root can keep: their
                     // glue is rooted (member-gc may keep
@@ -28820,7 +28887,9 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     // the joint fixpoint). DEX-mentioned
                     // candidates only get their register
                     // rooted plus fixup-target glue.
-                    std::set<size_t> peerNative;
+                    std::vector<char> peerNative(
+                        peers.size(),0);
+                    size_t peerNativeCount=0;
                     auto rootPeerGlue=[&](size_t i){
                         for(const auto& pm:
                             peers[i].methods)
@@ -28828,8 +28897,11 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     };
                     auto addPeerCandidate=
                         [&](size_t i,bool native=false){
-                        bool fresh=
-                            peerCandidates.insert(i).second;
+                        bool fresh=!peerCandidates[i];
+                        if(fresh){
+                            peerCandidates[i]=1;
+                            peerCandidateCount++;
+                        }
                         if(fresh){
                             const auto& peer=peers[i];
                             rootName("p7_register_"+
@@ -28839,8 +28911,9 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                                     peer.binaryName,
                                     "nativeRegister"));
                         }
-                        if(native&&
-                           peerNative.insert(i).second){
+                        if(native&&!peerNative[i]){
+                            peerNative[i]=1;
+                            peerNativeCount++;
                             rootPeerGlue(i);
                             for(const auto& pm:
                                 peers[i].methods)
@@ -28881,16 +28954,23 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                         addPeerCandidate(cf.peerIndex,true);
                     // Class-of literals: lowering string
                     // globals naming a .t class.
+                    std::unordered_map<
+                        std::string_view,
+                        std::string_view> tClassByName;
+                    tClassByName.reserve(
+                        degrade.tClassBinary.size()*2);
+                    for(const auto& kv:
+                        degrade.tClassBinary)
+                        tClassByName[kv.first]=kv.second;
                     for(const auto& g:result.globals){
                         if(!g.isString||g.rawData.empty())
                             continue;
-                        std::string text(
+                        std::string_view text(
                             reinterpret_cast<const char*>(
                                 g.rawData.data()),
                             g.rawData.size()-1);
-                        auto it=degrade.tClassBinary
-                            .find(text);
-                        if(it==degrade.tClassBinary.end())
+                        auto it=tClassByName.find(text);
+                        if(it==tClassByName.end())
                             continue;
                         auto pit=peerByBinary.find(
                             it->second);
@@ -28903,34 +28983,48 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     // android:onClick): a peer method
                     // named there keeps its glue.
                     {
-                        std::unordered_set<std::string>
-                            tokens;
+                        std::unordered_set<
+                            std::string_view> tokens;
                         auto scanTokens=
-                            [&](const std::string& text){
-                            std::string token;
-                            auto flush=[&]{
-                                if(token.size()>=2)
-                                    tokens.insert(token);
-                                token.clear();
-                            };
-                            for(unsigned char c:text){
+                            [&](std::string_view text){
+                            size_t begin=std::string_view::
+                                npos;
+                            for(size_t i=0;
+                                i<=text.size();i++){
+                                unsigned char c=
+                                    i<text.size()?
+                                    static_cast<unsigned
+                                        char>(text[i]):0;
                                 bool part=
                                     (c>='a'&&c<='z')||
                                     (c>='A'&&c<='Z')||
                                     (c>='0'&&c<='9')||
                                     c=='_'||c=='$'||
                                     c>=0x80;
-                                if(part)
-                                    token.push_back(
-                                        char(c));
-                                else flush();
+                                if(part){
+                                    if(begin==
+                                       std::string_view::
+                                           npos)
+                                        begin=i;
+                                }else if(begin!=
+                                         std::string_view::
+                                             npos){
+                                    if(i-begin>=2)
+                                        tokens.insert(
+                                            text.substr(
+                                                begin,
+                                                i-begin));
+                                    begin=std::string_view::
+                                        npos;
+                                }
                             }
-                            flush();
                         };
                         for(const auto& res:apkResources)
-                            scanTokens(std::string(
-                                res.bytes.begin(),
-                                res.bytes.end()));
+                            scanTokens(std::string_view(
+                                reinterpret_cast<
+                                    const char*>(
+                                    res.bytes.data()),
+                                res.bytes.size()));
                         for(const auto& fragment:
                             decl.fragments)
                             scanTokens(fragment.content);
@@ -29105,29 +29199,37 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     }
                     auto nameLive=
                         [&](std::string_view name){
-                        std::vector<uint32_t> ids;
-                        resolve(name,ids);
-                        for(uint32_t id:ids)
-                            if(nodeLive[id])return true;
+                        auto it=lowerByName.find(name);
+                        if(it!=lowerByName.end())
+                            for(uint32_t id:it->second)
+                                if(nodeLive[id])
+                                    return true;
+                        auto bit=snap->byName.find(name);
+                        if(bit!=snap->byName.end())
+                            for(uint32_t id:bit->second)
+                                if(nodeLive[bootBase+id])
+                                    return true;
                         return false;
                     };
                     for(size_t iter=0;
                         iter<=peers.size();iter++){
-                        for(size_t i:peerCandidates)
-                            dexVisit(
-                                peers[i].binaryName);
+                        for(size_t i=0;
+                            i<peers.size();i++)
+                            if(peerCandidates[i])
+                                dexVisit(
+                                    peers[i].binaryName);
                         drainDex();
                         drainWork();
                         bool grew=false;
                         for(size_t i=0;i<peers.size();
                             i++){
-                            if(peerNative.count(i))
+                            if(peerNative[i])
                                 continue;
                             const auto& peer=peers[i];
                             // Register name counts only
                             // before candidacy roots it.
                             bool reached=
-                                (!peerCandidates.count(i)&&
+                                (!peerCandidates[i]&&
                                  nameLive("p7_register_"+
                                      std::to_string(i)))||
                                 (!peer.newSymbol.empty()&&
@@ -29159,10 +29261,13 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     // method overriding a visited ancestor
                     // method can be dispatched virtually
                     // from Java, so its glue is kept.
-                    for(size_t i:peerNative){
-                        std::unordered_set<std::string>
+                    for(size_t i=0;i<peers.size();i++){
+                        if(!peerNative[i])continue;
+                        std::unordered_set<
+                            std::string_view>
                             ancestorMethods;
-                        std::vector<std::string> stack;
+                        std::vector<std::string_view>
+                            stack;
                         auto cit=dexByBinary.find(
                             peers[i].binaryName);
                         if(cit!=dexByBinary.end()){
@@ -29174,10 +29279,10 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                                     .interfaces)
                                 stack.push_back(iface);
                         }
-                        std::unordered_set<std::string>
-                            seen;
+                        std::unordered_set<
+                            std::string_view> seen;
                         while(!stack.empty()){
-                            std::string binary=
+                            std::string_view binary=
                                 stack.back();
                             stack.pop_back();
                             if(binary.empty()||
@@ -29192,8 +29297,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                             for(const auto& m:
                                 acls.methods)
                                 ancestorMethods.insert(
-                                    m.name+"\x1f"+
-                                    m.descriptor);
+                                    m.name);
                             stack.push_back(
                                 acls.superName);
                             for(const auto& iface:
@@ -29205,16 +29309,8 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                             // Peer method descriptor is
                             // not carried here; match on
                             // name against ancestors.
-                            bool overrides=false;
-                            for(const auto& key:
-                                ancestorMethods)
-                                if(key.rfind(
-                                       pm.dexName+"\x1f",
-                                       0)==0){
-                                    overrides=true;
-                                    break;
-                                }
-                            if(overrides)
+                            if(ancestorMethods.count(
+                                   pm.dexName))
                                 rootName(pm.glueFn);
                         }
                     }
@@ -29234,14 +29330,15 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                         // Dispatched slot methods: union
                         // from the snapshot plus live
                         // lowering bodies.
-                        std::unordered_set<std::string>
-                            dispatched;
+                        std::unordered_set<
+                            std::string_view> dispatched;
+                        dispatched.reserve(
+                            snap->dispatchedSlots.size()*2);
                         for(auto v:snap->dispatchedSlots)
-                            dispatched.insert(
-                                std::string(v));
+                            dispatched.insert(v);
                         for(size_t i=0;i<lowerFn;i++){
                             if(!nodeLive[i])continue;
-                            std::vector<std::string>
+                            std::vector<std::string_view>
                                 names;
                             bootstrapCollectFnRefs(
                                 result.functions[i],
@@ -29266,12 +29363,10 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                                     "thunk_",0)==0;
                             if(!thunk||live[i])continue;
                             size_t us=name.rfind('_');
-                            std::string method=
+                            std::string_view method=
                                 us==std::string_view::npos
-                                    ?std::string()
-                                    :std::string(
-                                         name.substr(
-                                             us+1));
+                                    ?std::string_view()
+                                    :name.substr(us+1);
                             live[i]=dispatched.count(
                                         method)
                                         ?1:2;
@@ -29314,7 +29409,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                             <<liveBootFn<<" fn "
                             <<liveBootGl<<" gl; peer "
                             <<"candidates "
-                            <<peerCandidates.size()<<" native "<<peerNative.size()<<"/"
+                            <<peerCandidateCount<<" native "<<peerNativeCount<<"/"
                             <<peers.size()<<"\n";
                     }
                 }
