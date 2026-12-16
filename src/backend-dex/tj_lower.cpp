@@ -397,7 +397,9 @@ struct Compiler {
     // entry and the peer model of the same binary, so caching per
     // binary (invalidated when the overlay entry changes) returns
     // exactly what rebuilding would.
-    mutable std::map<std::string, ClassView> viewCache;
+    mutable std::unordered_map<std::string,
+                               std::shared_ptr<const ClassView>>
+        viewCache;
     std::vector<DexClass> generatedClasses;
     // Local classes declared in this body: simple name -> binary,
     // and capture shape for instantiation sites.
@@ -743,15 +745,19 @@ struct Compiler {
     }
 
     // -- class model ------------------------------------------------
-    const ClassView& viewOf(const std::string& binary) const {
+    std::shared_ptr<const ClassView> viewOf(
+            const std::string& binary) const {
         auto cached = viewCache.find(binary);
         if (cached != viewCache.end()) return cached->second;
         // Shared cache only for binaries the per-body overlay does
         // not shadow (generated classes differ per body).
         const bool overlayShadow = peers.count(binary) > 0;
         if (!overlayShadow && ctx.sharedViewCache) {
-            auto shared = ctx.sharedViewCache->find(binary);
-            if (shared != ctx.sharedViewCache->end())
+            std::shared_lock<std::shared_mutex> lock(
+                ctx.sharedViewCache->mutex);
+            auto shared =
+                ctx.sharedViewCache->views.find(binary);
+            if (shared != ctx.sharedViewCache->views.end())
                 return shared->second;
         }
         ClassView v;
@@ -819,29 +825,73 @@ struct Compiler {
                 if (!replaced) v.members.push_back(member);
             }
         }
-        if (!overlayShadow && ctx.sharedViewCache)
-            return ctx.sharedViewCache
-                ->emplace(binary, std::move(v))
+        for (uint32_t i = 0; i < v.members.size(); i++)
+            v.membersByName[v.members[i].name].push_back(i);
+        auto built =
+            std::make_shared<const ClassView>(std::move(v));
+        if (!overlayShadow && ctx.sharedViewCache) {
+            std::unique_lock<std::shared_mutex> lock(
+                ctx.sharedViewCache->mutex);
+            // First writer wins; a racing build computed the
+            // identical view from the same table + base peers.
+            return ctx.sharedViewCache->views
+                .emplace(binary, built)
                 .first->second;
-        return viewCache.emplace(binary, std::move(v)).first->second;
+        }
+        return viewCache.emplace(binary, built).first->second;
     }
     // All ancestors (superclass chain + interfaces, transitively),
     // starting with binary itself. Cycle-safe.
-    std::vector<std::string> hierarchy(const std::string& binary) const {
+    std::shared_ptr<const std::vector<std::string>> hierarchy(
+            const std::string& binary) const {
+        if (ctx.sharedViewCache && !peers.count(binary)) {
+            std::shared_ptr<const std::vector<std::string>> hit;
+            {
+                std::shared_lock<std::shared_mutex> lock(
+                    ctx.sharedViewCache->mutex);
+                auto it = ctx.sharedViewCache->hierarchies.find(
+                    binary);
+                if (it !=
+                    ctx.sharedViewCache->hierarchies.end())
+                    hit = it->second;
+            }
+            if (hit) {
+                // The memo is exact only while none of its
+                // nodes is shadowed by this body's overlay
+                // (an overlay model can add supertypes).
+                bool shadowed = false;
+                for (const std::string& node : *hit)
+                    if (peers.count(node)) shadowed = true;
+                if (!shadowed) return hit;
+            }
+        }
         std::vector<std::string> out;
         std::set<std::string> seen;
         std::vector<std::string> work{binary};
+        bool anyOverlay = false;
         while (!work.empty()) {
             std::string cur = work.back();
             work.pop_back();
             if (cur.empty() || !seen.insert(cur).second) continue;
+            if (peers.count(cur)) anyOverlay = true;
             out.push_back(cur);
-            ClassView v = viewOf(cur);
-            if (!v.found) continue;
-            if (!v.superBinary.empty()) work.push_back(v.superBinary);
-            for (const std::string& i : v.interfaces) work.push_back(i);
+            auto v = viewOf(cur);
+            if (!v->found) continue;
+            if (!v->superBinary.empty())
+                work.push_back(v->superBinary);
+            for (const std::string& i : v->interfaces)
+                work.push_back(i);
         }
-        return out;
+        auto built = std::make_shared<const std::vector<std::string>>(
+            std::move(out));
+        if (ctx.sharedViewCache && !anyOverlay) {
+            std::unique_lock<std::shared_mutex> lock(
+                ctx.sharedViewCache->mutex);
+            return ctx.sharedViewCache->hierarchies
+                .emplace(binary, built)
+                .first->second;
+        }
+        return built;
     }
     bool isSubtypeDesc(const std::string& sub,
                        const std::string& super) const {
@@ -860,7 +910,8 @@ struct Compiler {
         }
         if (super[0] == '[') return false;
         std::string sb = binaryOfDesc(sub), pb = binaryOfDesc(super);
-        for (const std::string& anc : hierarchy(sb))
+        auto hier = hierarchy(sb);
+        for (const std::string& anc : *hier)
             if (anc == pb) return true;
         return false;
     }
@@ -877,14 +928,15 @@ struct Compiler {
         std::string cur = binary;
         while (!cur.empty() && chainSeen.insert(cur).second) {
             chain.push_back(cur);
-            ClassView v = viewOf(cur);
-            if (!v.found) break;
-            cur = v.superBinary;
+            auto v = viewOf(cur);
+            if (!v->found) break;
+            cur = v->superBinary;
         }
         std::vector<std::string> ifaces;
         for (const std::string& c : chain) {
-            ClassView v = viewOf(c);
-            for (const std::string& i : v.interfaces) ifaces.push_back(i);
+            auto v = viewOf(c);
+            for (const std::string& i : v->interfaces)
+                ifaces.push_back(i);
         }
         std::vector<std::string> order;
         auto holderIt = ctx.holderByTarget.find(binary);
@@ -892,18 +944,23 @@ struct Compiler {
             holderIt->second != binary)
             order.push_back(holderIt->second);
         for (const std::string& c : chain) order.push_back(c);
-        for (const std::string& i : ifaces)
-            for (const std::string& anc : hierarchy(i))
+        for (const std::string& i : ifaces) {
+            auto hier = hierarchy(i);
+            for (const std::string& anc : *hier)
                 if (std::find(order.begin(), order.end(), anc) ==
                     order.end())
                     order.push_back(anc);
+        }
         std::string holderBinary =
             holderIt != ctx.holderByTarget.end() ? holderIt->second
                                                  : "";
         for (const std::string& c : order) {
-            ClassView v = viewOf(c);
-            for (const MemberInfo& m : v.members) {
-                if (m.name != name || m.isField != wantField) continue;
+            auto v = viewOf(c);
+            auto named = v->membersByName.find(name);
+            if (named == v->membersByName.end()) continue;
+            for (uint32_t memberIndex : named->second) {
+                const MemberInfo& m = v->members[memberIndex];
+                if (m.isField != wantField) continue;
                 // Override shadowing: same name+parameters, nearest
                 // declaration wins even when the return type is
                 // covariant (getView(): View vs TextView). Static
@@ -1348,10 +1405,11 @@ struct Compiler {
             roots.push_back(outer);
         if (!ctx.outerBinary.empty()) roots.push_back(ctx.outerBinary);
         for (const std::string& root : roots) {
-            for (const std::string& anc : hierarchy(root)) {
+            auto hier = hierarchy(root);
+            for (const std::string& anc : *hier) {
                 if (anc == root) continue;
                 std::string cand = anc + "$" + name;
-                if (viewOf(cand).found) return cand;
+                if (viewOf(cand)->found) return cand;
             }
         }
         return "";
@@ -1414,7 +1472,7 @@ struct Compiler {
                 cand = hit->second + "$" + rest;
             else if (nhit != ctx.nestedTypes.end())
                 cand = nhit->second + "$" + rest;
-            if (!cand.empty() && viewOf(cand).found) {
+            if (!cand.empty() && viewOf(cand)->found) {
                 binary = cand;
                 return true;
             }
@@ -1442,13 +1500,13 @@ struct Compiler {
                 for (int depth = 0; depth < 64 && !cur.empty();
                      depth++) {
                     std::string cand = cur + "$" + rest;
-                    if (viewOf(cand).found) {
+                    if (viewOf(cand)->found) {
                         binary = cand;
                         return true;
                     }
-                    ClassView view = viewOf(cur);
-                    if (!view.found) break;
-                    cur = view.superBinary;
+                    auto view = viewOf(cur);
+                    if (!view->found) break;
+                    cur = view->superBinary;
                 }
             }
         }
@@ -1645,8 +1703,8 @@ struct Compiler {
         std::string name = base;
         for (int suffix = 1;; suffix++) {
             bool clash = false;
-            for (const MemberInfo& m :
-                 viewOf(member.owner).members)
+            auto ownerView = viewOf(member.owner);
+            for (const MemberInfo& m : ownerView->members)
                 if (m.name == name &&
                     m.descriptor == accessorDesc)
                     clash = true;
@@ -1893,7 +1951,8 @@ struct Compiler {
                 accessorDesc += "Ljava/lang/Object;";
             accessorDesc += ")V";
             bool clash = false;
-            for (const MemberInfo& m : viewOf(ctor.owner).members)
+            auto ctorView = viewOf(ctor.owner);
+            for (const MemberInfo& m : ctorView->members)
                 if (m.name == "<init>" &&
                     m.descriptor == accessorDesc)
                     clash = true;
@@ -2010,8 +2069,8 @@ struct Compiler {
             else if (member.name == "<init>" ||
                      (member.access & 0x0002)) op = 0x70; // direct
             else {
-                ClassView ownerView = viewOf(member.owner);
-                op = ownerView.isInterface ? 0x72 : 0x6e;
+                op = viewOf(member.owner)->isInterface ? 0x72
+                                                       : 0x6e;
             }
         }
         // Fixup owner: receiver static type for virtual/interface
@@ -2233,17 +2292,19 @@ struct Compiler {
                 roots.push_back(c.outerBinary);
             if (!c.staticFallbackBinary.empty())
                 roots.push_back(c.staticFallbackBinary);
-            for (const std::string& root : roots)
-                for (const std::string& anc : hierarchy(root)) {
+            for (const std::string& root : roots) {
+                auto hier = hierarchy(root);
+                for (const std::string& anc : *hier) {
                     if (anc == root) continue;
                     std::string cand = anc + "$" + type.name;
-                    if (viewOf(cand).found)
+                    if (viewOf(cand)->found)
                         return std::string(
                                    static_cast<size_t>(
                                        type.arrayDims),
                                    '[') +
                                classDesc(cand);
                 }
+            }
         }
         fail("unresolved-type", err);
     }
@@ -2742,13 +2803,14 @@ struct Compiler {
     // The single abstract method of a functional interface, or
     // nullptr-shaped empty MemberInfo when not functional.
     bool samMethod(const std::string& binary, MemberInfo& out) const {
-        ClassView view = viewOf(binary);
-        if (!view.found || !view.isInterface) return false;
+        auto view = viewOf(binary);
+        if (!view->found || !view->isInterface) return false;
         std::map<std::string, MemberInfo> abstractMethods;
-        for (const std::string& anc : hierarchy(binary)) {
+        auto hier = hierarchy(binary);
+        for (const std::string& anc : *hier) {
             if (anc == "java/lang/Object") continue;
-            ClassView v = viewOf(anc);
-            for (const MemberInfo& m : v.members) {
+            auto v = viewOf(anc);
+            for (const MemberInfo& m : v->members) {
                 if (m.isField || m.isStatic) continue;
                 if (m.access & 0x0002) continue;  // private
                 if (!(m.access & 0x0400)) continue;  // not abstract
@@ -2965,8 +3027,9 @@ struct Compiler {
         fail("unsupported-shape", "expression form");
     }
     std::string superBinary() {
-        ClassView v = viewOf(ctx.ownerBinary);
-        return v.superBinary.empty() ? "java/lang/Object" : v.superBinary;
+        auto v = viewOf(ctx.ownerBinary);
+        return v->superBinary.empty() ? "java/lang/Object"
+                                      : v->superBinary;
     }
     Value thisValue() {
         if (ctx.lambdaThisOuter) return outerInstanceValue();
@@ -3372,7 +3435,7 @@ struct Compiler {
                 bool ok = true;
                 for (size_t i = take; i + 1 < segments.size(); i++) {
                     std::string nested = cur + "$" + segments[i];
-                    if (viewOf(nested).found) cur = nested;
+                    if (viewOf(nested)->found) cur = nested;
                     else { ok = false; break; }
                 }
                 if (!ok) continue;
@@ -3445,7 +3508,7 @@ struct Compiler {
             for (const MemberInfo& f : fields)
                 if (f.isStatic) return emitFieldRead(f, -1);
             std::string nested = object.classRef + "$" + e.name;
-            if (viewOf(nested).found) {
+            if (viewOf(nested)->found) {
                 Value v;
                 v.classRef = nested;
                 v.desc = classDesc(nested);
@@ -3801,7 +3864,7 @@ struct Compiler {
                 bool ok = true;
                 for (size_t i = take; i < segments.size(); i++) {
                     std::string nested = cur + "$" + segments[i];
-                    if (viewOf(nested).found) cur = nested;
+                    if (viewOf(nested)->found) cur = nested;
                     else { ok = false; break; }
                 }
                 if (!ok) continue;
@@ -3888,7 +3951,7 @@ struct Compiler {
         std::string binary = binaryOfDesc(desc);
         if (binary.empty())
             fail("unsupported-shape", "new of non-class " + desc);
-        if (viewOf(binary).isEnum && binary != currentBinary())
+        if (viewOf(binary)->isEnum && binary != currentBinary())
             fail("private-access",
                  "enum " + binary +
                      " cannot be instantiated outside its own "
@@ -5351,7 +5414,8 @@ struct Compiler {
             if (types.size() > 1) {
                 varDesc = "Ljava/lang/Throwable;";
                 std::string first = binaryOfDesc(types[0]);
-                for (const std::string& anc : hierarchy(first)) {
+                auto hier = hierarchy(first);
+                for (const std::string& anc : *hier) {
                     std::string ancDesc = classDesc(anc);
                     bool all = true;
                     for (const std::string& t : types)
@@ -5433,7 +5497,7 @@ struct Compiler {
         std::string selectorBinary = binaryOfDesc(selector.desc);
         bool isEnum = false;
         if (!isString && !isInt && !selectorBinary.empty())
-            isEnum = (viewOf(selectorBinary).access & 0x4000) != 0;
+            isEnum = (viewOf(selectorBinary)->access & 0x4000) != 0;
         if (!isString && !isInt && !isEnum)
             fail("switch", "switch over " + selector.desc);
         int selectorReg =
@@ -6501,10 +6565,12 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
                 seeds.push_back(spec.superBinary);
             for (const std::string& i : spec.interfaces)
                 seeds.push_back(i);
-            for (const std::string& seed : seeds)
-                for (const std::string& anc : hierarchy(seed))
+            for (const std::string& seed : seeds) {
+                auto hier = hierarchy(seed);
+                for (const std::string& anc : *hier)
                     if (seen.insert(anc).second)
                         ancestors.push_back(anc);
+            }
         }
         std::set<std::string> have;
         for (const DexMethod& m : cls.methods)
@@ -6521,8 +6587,8 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
                 continue;  // no implementation to delegate to
             MethodSig dsig = parseMethodDesc(declared.descriptor);
             for (const std::string& anc : ancestors) {
-                ClassView view = viewOf(anc);
-                for (const MemberInfo& super : view.members) {
+                auto view = viewOf(anc);
+                for (const MemberInfo& super : view->members) {
                     if (super.isField || super.isStatic ||
                         super.name != declared.name ||
                         super.descriptor == declared.descriptor)
@@ -6889,8 +6955,8 @@ Compiler::Value Compiler::generateAnonClass(const TJExpr& e) {
     std::string binary = binaryOfDesc(desc);
     if (binary.empty())
         fail("anon-class", "anonymous class of non-class " + desc);
-    ClassView view = viewOf(binary);
-    if (!view.found)
+    auto view = viewOf(binary);
+    if (!view->found)
         fail("unresolved-type",
              "anonymous class supertype " + binary + " not found");
     // Normalize members: anonMethods + anonMembers.
@@ -6935,7 +7001,7 @@ Compiler::Value Compiler::generateAnonClass(const TJExpr& e) {
     spec.members = members;
     spec.captures = capture.captures;
     spec.strict = true;
-    if (view.isInterface) {
+    if (view->isInterface) {
         spec.superBinary = "java/lang/Object";
         spec.interfaces = {binary};
         if (!superArgs.empty())
