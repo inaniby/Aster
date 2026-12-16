@@ -1165,8 +1165,18 @@ static void cacheSer(CacheWriter& w, const aster::binding::ClassFile& v);
 static void cacheDeser(CacheReader& r, aster::binding::ClassFile& v);
 static void cacheSer(CacheWriter& w, const aster::binding::REntry& v);
 static void cacheDeser(CacheReader& r, aster::binding::REntry& v);
-static void cacheSer(CacheWriter& w, const aster::binding::Archive& v);
-static void cacheDeser(CacheReader& r, aster::binding::Archive& v);
+static void cacheSer(CacheWriter& w,
+                     const aster::binding::Dependency& v);
+static void cacheDeser(CacheReader& r,
+                       aster::binding::Dependency& v);
+static void cacheSer(CacheWriter& w,
+                     const aster::binding::Record& v);
+static void cacheDeser(CacheReader& r,
+                       aster::binding::Record& v);
+static void cacheSer(CacheWriter& w,
+                     const aster::binding::Consumption& v);
+static void cacheDeser(CacheReader& r,
+                       aster::binding::Consumption& v);
 static void cacheSer(CacheWriter& w, const aster::dex::JavaCompileResult& v);
 static void cacheDeser(CacheReader& r, aster::dex::JavaCompileResult& v);
 static void cacheSer(CacheWriter& w, const aster::GcReport& v);
@@ -13514,6 +13524,16 @@ struct TApkTimer {
         std::fprintf(stderr,"aster timing: %-24s %9.1f ms (total %9.1f ms)\n",stage,ms,tot);
         last=now;
     }
+    // Sub-step lap inside a stage (2026-12-16 archive/binding
+    // line): cumulative ms since the last mark, without moving
+    // the stage boundary. The distinct prefix keeps stage
+    // tables (timing_diff) from double-counting the laps.
+    void lap(const char* stage){
+        if(!on)return;
+        auto now=std::chrono::steady_clock::now();
+        double ms=std::chrono::duration<double,std::milli>(now-last).count();
+        std::fprintf(stderr,"aster timing-lap: %-20s %9.1f ms (since stage start)\n",stage,ms);
+    }
 };
 struct P7DegradeResult {
     std::map<std::string, aster::dex::TjClassModel> peers;
@@ -14465,24 +14485,160 @@ static void cacheDeser(CacheReader& r, aster::binding::REntry& e) {
     cacheDeser(r, e.values);
     e.sourceAar = r.str();
 }
-static void cacheSer(CacheWriter& w,
-                     const aster::binding::Archive& a) {
-    w.str(a.path);
-    w.boolean(a.packaged);
-    cacheSer(w, a.classes);
-    cacheSer(w, a.rEntries);
-    w.bytes(a.manifestBytes);
-    cacheSer(w, a.entryNames);
-    cacheSer(w, a.serviceProviders);
+// Archive shell payload (2026-12-16 archive/binding line):
+// header (path/packaged/R entries/manifest/entry names/service
+// providers, interned) followed by the class shells as
+// independently-interned chunks, so a cache hit deserialises
+// the shells in parallel -- android.jar alone is ~4k classes
+// and its serial shell deserialisation was the archive-load
+// critical path on a hot one-shot build. The constant pools /
+// method code live in a separate "archive-body" entry (own
+// intern table), read + integrity-hashed only when the D8
+// unit misses and bodies actually materialise; a hot build
+// never touches those bytes. Chunk boundaries are by class
+// index and the merge concatenates in chunk order, so the
+// materialised archive is identical for any job count.
+static std::string cacheSerArchiveShell(
+        const aster::binding::Archive& a) {
+    CacheWriter header;
+    header.enableIntern();
+    header.str(a.path);
+    header.boolean(a.packaged);
+    cacheSer(header, a.rEntries);
+    header.bytes(a.manifestBytes);
+    cacheSer(header, a.entryNames);
+    cacheSer(header, a.serviceProviders);
+    std::string payload = std::move(header.buf);
+    payload += cacheSerChunkedItems(
+        a.classes.data(), a.classes.size(), true,
+        [](CacheWriter& w, const aster::binding::ClassFile& cls) {
+            w.shellClassBodies = true;
+            cacheSer(w, cls);
+        });
+    return payload;
 }
-static void cacheDeser(CacheReader& r, aster::binding::Archive& a) {
-    a.path = r.str();
-    a.packaged = r.boolean();
-    cacheDeser(r, a.classes);
-    cacheDeser(r, a.rEntries);
-    a.manifestBytes = r.bytes();
-    cacheDeser(r, a.entryNames);
-    cacheDeser(r, a.serviceProviders);
+static bool cacheDeserArchiveShell(const std::string& payload,
+                                   aster::binding::Archive& a) {
+    CacheReader reader(payload);
+    reader.enableIntern();
+    a.path = reader.str();
+    a.packaged = reader.boolean();
+    cacheDeser(reader, a.rEntries);
+    a.manifestBytes = reader.bytes();
+    cacheDeser(reader, a.entryNames);
+    cacheDeser(reader, a.serviceProviders);
+    if (!reader.ok) return false;
+    size_t at = reader.at;
+    if (!cacheDeserChunkedItems(
+            payload, at, true, a.classes,
+            [](CacheReader& r, aster::binding::ClassFile& cls) {
+                cacheDeser(r, cls);
+            }))
+        return false;
+    return at == payload.size();
+}
+// One class's lazy body (constant pool + method code), the
+// "archive-body" entry content. Materialised into the binding
+// table only on a D8 miss; a missing/corrupt body entry falls
+// back to re-reading the archive from source.
+struct ArchiveBodyEntry {
+    std::string name;
+    std::string sha256;
+    std::vector<aster::binding::Constant> constants;
+    std::vector<std::optional<aster::binding::MethodCode>> codes;
+};
+static std::string cacheSerArchiveBodies(
+        const aster::binding::Archive& a) {
+    CacheWriter writer;
+    writer.enableIntern();
+    writer.u32(static_cast<uint32_t>(a.classes.size()));
+    for (const auto& cls : a.classes) {
+        writer.str(cls.binaryName);
+        writer.str(cls.sha256);
+        cacheSer(writer, cls.constants);
+        writer.u32(static_cast<uint32_t>(cls.methods.size()));
+        for (const auto& method : cls.methods)
+            cacheSer(writer, method.code);
+    }
+    return writer.buf;
+}
+static bool cacheDeserArchiveBodies(
+        const std::string& payload,
+        std::vector<ArchiveBodyEntry>& bodies) {
+    CacheReader reader(payload);
+    reader.enableIntern();
+    uint32_t count = reader.count();
+    bodies.clear();
+    if (reader.ok) bodies.reserve(count);
+    for (uint32_t i = 0; i < count && reader.ok; i++) {
+        ArchiveBodyEntry body;
+        body.name = reader.str();
+        body.sha256 = reader.str();
+        cacheDeser(reader, body.constants);
+        uint32_t methods = reader.count();
+        if (reader.ok) body.codes.reserve(methods);
+        for (uint32_t j = 0; j < methods && reader.ok; j++) {
+            std::optional<aster::binding::MethodCode> code;
+            cacheDeser(reader, code);
+            body.codes.push_back(std::move(code));
+        }
+        bodies.push_back(std::move(body));
+    }
+    return reader.done();
+}
+// Binding consumption result (2026-12-16 archive/binding
+// line): the "binding-consume" cache unit / resident object.
+static void cacheSer(CacheWriter& w,
+                     const aster::binding::Dependency& d) {
+    w.str(d.rawPath);
+    w.str(d.resolvedPath);
+    w.boolean(d.packaged);
+    cacheSer(w, d.exclusions);
+}
+static void cacheDeser(CacheReader& r,
+                       aster::binding::Dependency& d) {
+    d.rawPath = r.str();
+    d.resolvedPath = r.str();
+    d.packaged = r.boolean();
+    cacheDeser(r, d.exclusions);
+}
+static void cacheSer(CacheWriter& w,
+                     const aster::binding::Record& rec) {
+    w.str(rec.kind);
+    w.str(rec.owner);
+    w.str(rec.name);
+    w.str(rec.value);
+    w.u64(rec.line);
+    w.u64(rec.column);
+}
+static void cacheDeser(CacheReader& r,
+                       aster::binding::Record& rec) {
+    rec.kind = r.str();
+    rec.owner = r.str();
+    rec.name = r.str();
+    rec.value = r.str();
+    rec.line = static_cast<unsigned>(r.u64());
+    rec.column = static_cast<unsigned>(r.u64());
+}
+static void cacheSer(CacheWriter& w,
+                     const aster::binding::Consumption& c) {
+    cacheSer(w, c.dependencies);
+    cacheSer(w, c.proxyTargets);
+    cacheSer(w, c.javaImports);
+    cacheSer(w, c.valueRules);
+    cacheSer(w, c.interfaceRelations);
+    cacheSer(w, c.codeBlocks);
+    cacheSer(w, c.other);
+}
+static void cacheDeser(CacheReader& r,
+                       aster::binding::Consumption& c) {
+    cacheDeser(r, c.dependencies);
+    cacheDeser(r, c.proxyTargets);
+    cacheDeser(r, c.javaImports);
+    cacheDeser(r, c.valueRules);
+    cacheDeser(r, c.interfaceRelations);
+    cacheDeser(r, c.codeBlocks);
+    cacheDeser(r, c.other);
 }
 static void cacheSer(CacheWriter& w,
                      const aster::dex::JavaCompileResult& j) {
@@ -14625,10 +14781,27 @@ static void cacheDeser(CacheReader& r, P7DegradeFragment& f) {
 // change bytes. Keys are the disk-cache keys, so invalidation
 // is exactly the cache's invalidation.
 struct ResidentArchive {
+    // Shell only; bodies stay in the "archive-body" payload
+    // layer / disk entry and load on a D8 miss.
     aster::binding::Archive archive;
-    std::string lazyPayload;
-    size_t bodyOffset = 0;
-    std::vector<std::string> interned;
+};
+// Binding consumption result (2026-12-16 archive/binding
+// line): consumeRecords + @外部Java文件 collection + dependency
+// expansion, keyed by the binding records, base dir, CLI
+// dependencies and extra-java annotations. The filesystem
+// shape those steps read (dependency / extra-java paths:
+// existence + directory listings) is validated by fingerprint
+// on every hit, so a changed directory recomputes instead of
+// reusing a stale expansion.
+struct ResidentBinding {
+    aster::binding::Consumption consumption;
+    std::vector<aster::binding::Dependency> dependencies;
+    std::vector<std::string> extraJavaFiles;
+    // (path, extensions) pairs whose existence / listing the
+    // result depends on, and their fingerprint at compute time.
+    std::vector<std::pair<std::string, std::string>>
+        validationPaths;
+    std::string fsFingerprint;
 };
 struct ResidentModels {
     std::map<std::string, aster::dex::TjClassModel> peers;
@@ -15339,6 +15512,7 @@ struct TResidentStore {
             std::map<std::string, ResidentFileStat>>();
     std::string selfHash;
     std::map<std::string, ResidentArchive> archives;
+    std::map<std::string, ResidentBinding> binding;
     std::map<std::string, aster::dex::JavaCompileResult>
         extraJava;
     std::map<std::string, ResidentModels> models;
@@ -15409,6 +15583,112 @@ struct TResidentStore {
 // null in every one-shot build, which then runs unchanged.
 static TResidentStore* g_resident = nullptr;
 
+// Filesystem-shape fingerprint for a binding-consume result:
+// for each (path, extensions) the result depended on, whether
+// the path is a directory (plus the sorted names + file-ness
+// of its children with those extensions), a regular file, or
+// absent. Dependency expansion and @外部Java文件 collection
+// read exactly this shape -- file contents are covered by the
+// archive / extra-java cache keys downstream -- so a matching
+// fingerprint makes the cached expansion exact, and any
+// mismatch recomputes (and re-throws) from source.
+static std::string bindingFsFingerprint(
+        const std::vector<std::pair<std::string, std::string>>&
+            validationPaths) {
+    CacheWriter writer;
+    writer.startHash();
+    for (const auto& item : validationPaths) {
+        const std::string& path = item.first;
+        const std::string& exts = item.second;
+        writer.str(path);
+        writer.str(exts);
+        std::error_code ec;
+        if (std::filesystem::is_directory(
+                std::filesystem::path(path), ec)) {
+            writer.str("dir");
+            if (exts == ".java")
+                residentRecordDirList(path, exts);
+            std::vector<std::string> wanted;
+            size_t at = 0;
+            while (at <= exts.size()) {
+                size_t comma = exts.find(',', at);
+                wanted.push_back(exts.substr(
+                    at, comma == std::string::npos
+                            ? std::string::npos
+                            : comma - at));
+                if (comma == std::string::npos) break;
+                at = comma + 1;
+            }
+            std::vector<std::string> children;
+            for (const auto& entry :
+                 std::filesystem::directory_iterator(path, ec)) {
+                std::string name =
+                    entry.path().filename().string();
+                for (const std::string& ext : wanted) {
+                    // Case-insensitive suffix, name may equal
+                    // the extension: expandDependencies accepts
+                    // ".JAR" / a child literally named ".jar"
+                    // (endsWithNoCase), so the fingerprint must
+                    // see those children too or adding one
+                    // would reuse a stale expansion. (For
+                    // ".java" this only over-invalidates.)
+                    bool suffix = name.size() >= ext.size();
+                    for (size_t k = 0; suffix && k < ext.size();
+                         k++) {
+                        char a = name[name.size() -
+                                      ext.size() + k];
+                        char b = ext[k];
+                        if (a >= 'A' && a <= 'Z') a += 'a' - 'A';
+                        if (b >= 'A' && b <= 'Z') b += 'a' - 'A';
+                        suffix = a == b;
+                    }
+                    if (suffix) {
+                        std::error_code childEc;
+                        children.push_back(
+                            name +
+                            (entry.is_regular_file(childEc)
+                                 ? "\tfile"
+                                 : "\tother"));
+                        break;
+                    }
+                }
+            }
+            std::sort(children.begin(), children.end());
+            writer.u32(
+                static_cast<uint32_t>(children.size()));
+            for (const std::string& child : children)
+                writer.str(child);
+        } else if (std::filesystem::is_regular_file(
+                       std::filesystem::path(path), ec)) {
+            writer.str("file");
+        } else {
+            writer.str("absent");
+        }
+    }
+    return writer.finishHash();
+}
+static std::string cacheSerBinding(const ResidentBinding& b) {
+    CacheWriter writer;
+    writer.enableIntern();
+    cacheSer(writer, b.consumption);
+    cacheSer(writer, b.dependencies);
+    cacheSer(writer, b.extraJavaFiles);
+    cacheSer(writer, b.validationPaths);
+    writer.str(b.fsFingerprint);
+    return writer.buf;
+}
+static bool cacheDeserBinding(const std::string& payload,
+                              ResidentBinding& b) {
+    CacheReader reader(payload);
+    reader.enableIntern();
+    cacheDeser(reader, b.consumption);
+    cacheDeser(reader, b.dependencies);
+    cacheDeser(reader, b.extraJavaFiles);
+    cacheDeser(reader, b.validationPaths);
+    b.fsFingerprint = reader.str();
+    return reader.done();
+}
+
 // Ingest one cache payload into the resident store, mirroring
 // the payload format each call site writes. Typed kinds become
 // live objects; the rest stay as payload bytes. Returns false
@@ -15420,15 +15700,16 @@ static bool residentIngestPayload(TResidentStore& store,
                                   const std::string& key,
                                   std::string payload) {
     if (kind == "archive") {
-        CacheReader reader(payload);
-        reader.enableIntern();
         ResidentArchive entry;
-        cacheDeser(reader, entry.archive);
-        if (!reader.ok) return false;
-        entry.bodyOffset = reader.at;
-        entry.interned = std::move(reader.interned);
-        entry.lazyPayload = std::move(payload);
+        if (!cacheDeserArchiveShell(payload, entry.archive))
+            return false;
         store.archives[key] = std::move(entry);
+        return true;
+    }
+    if (kind == "binding-consume") {
+        ResidentBinding entry;
+        if (!cacheDeserBinding(payload, entry)) return false;
+        store.binding[key] = std::move(entry);
         return true;
     }
     if (kind == "extra-java") {
@@ -15623,7 +15904,7 @@ static bool residentIngestPayload(TResidentStore& store,
             std::move(manifest);
         return true;
     }
-    // Payload-only kinds (dex-prune, package,
+    // Payload-only kinds (dex-prune, package, archive-body,
     // runtime-tu, register-tu, program-object): keep the bytes.
     (*store.payloads)[kind + "|" + key] = std::move(payload);
     return true;
@@ -24461,22 +24742,21 @@ static int runBuildTApk(int argc,char**argv){
         for(const auto& file:files)
             residentRecordDep(file);
     }
-    // Archive lazy bodies (phase 3): an archive payload is a
-    // shell section (class signatures, hierarchy, annotations,
-    // constant values -- everything degrade/validate/extra-java
-    // read) followed by a body section (constant pools and
-    // method code, which only the D8 converter reads). A cache
-    // hit deserialises the shell only and keeps the payload
-    // bytes; bodies materialise into the binding table only if
-    // the D8 unit misses. On a hot build that skips most of the
-    // 28 MB of archive payloads (android.jar alone was 17 MB,
-    // mostly constant-pool strings no hot stage reads).
+    // Archive lazy bodies (phase 3; split + chunked shells
+    // 2026-12-16): the "archive" entry holds the class shells
+    // (signatures, hierarchy, annotations, constant values --
+    // everything degrade/validate/extra-java read) as
+    // independently-interned chunks that deserialise in
+    // parallel; the "archive-body" entry holds the constant
+    // pools and method code only the D8 converter reads, and
+    // is read + integrity-hashed only when the D8 unit misses.
+    // A hot build therefore never touches the body bytes
+    // (android.jar bodies are most of its 9 MB payload), and
+    // the shell materialisation that remains is parallel.
     struct LazyArchiveBodies {
         std::string path;
         bool packaged = false;
-        std::string payload;
-        size_t bodyOffset = 0;
-        std::vector<std::string> interned;
+        std::string bodyKey;  // "archive-body" entry key
     };
     std::vector<LazyArchiveBodies> lazyArchiveBodies;
     // Phase 4: called from worker threads; the lazy-body slot
@@ -24489,14 +24769,44 @@ static int runBuildTApk(int argc,char**argv){
             -> aster::binding::Archive {
         *hitOut=false;
         keyOut.clear();
+        // ASTER_TIMING sub-step split for large archives:
+        // input hash vs payload read+verify vs shell
+        // deserialisation (the android.jar critical path).
+        static const bool timingOn=[]{
+            const char* e=std::getenv("ASTER_TIMING");
+            return e&&std::string(e)=="1";
+        }();
+        auto partStart=std::chrono::steady_clock::now();
+        auto partMs=[&]{
+            auto now=std::chrono::steady_clock::now();
+            double ms=std::chrono::duration<double,
+                std::milli>(now-partStart).count();
+            partStart=now;
+            return ms;
+        };
+        double hashMs=0,loadMs=0;
+        auto reportParts=[&](size_t classes,double deserMs){
+            if(!timingOn||classes<500)return;
+            size_t slash=path.rfind('/');
+            std::fprintf(stderr,
+                "aster timing-lap: archive-parts %-27s "
+                "hash %7.1f load %7.1f deser %7.1f ms\n",
+                (slash==std::string::npos
+                     ?path:path.substr(slash+1)).c_str(),
+                hashMs,loadMs,deserMs);
+        };
         if(tapkCache.enabled){
             std::string hash=tapkCache.fileHash(path);
+            hashMs=partMs();
             if(!hash.empty()){
                 keyOut=tapkCache.keyFor("archive",
                     path+"|"+(packaged?"packaged":"compile-only")+
                     "|"+hash);
-                // Resident daemon: live archive shell + lazy
-                // body payload from the parent store. Worker
+                std::string bodyKey=tapkCache.keyFor(
+                    "archive-body",keyOut);
+                // Resident daemon: live archive shell from the
+                // parent store; bodies stay in the payload
+                // layer / disk entry until a D8 miss. Worker
                 // threads take distinct keys; the mutex only
                 // guards the map move itself.
                 if(g_resident){
@@ -24510,32 +24820,32 @@ static int runBuildTApk(int argc,char**argv){
                         LazyArchiveBodies lazy;
                         lazy.path=path;
                         lazy.packaged=packaged;
-                        lazy.bodyOffset=rit->second.bodyOffset;
-                        lazy.interned=
-                            std::move(rit->second.interned);
-                        lazy.payload=
-                            std::move(rit->second.lazyPayload);
+                        lazy.bodyKey=bodyKey;
                         *lazyOut=std::move(lazy);
                         *hitOut=true;
+                        reportParts(
+                            rit->second.archive.classes.size(),
+                            partMs());
                         return std::move(rit->second.archive);
                     }
                 }
                 std::string payload;
-                if(tapkCache.load("archive",keyOut,payload)){
+                bool loaded=tapkCache.load("archive",keyOut,
+                                           payload);
+                loadMs=partMs();
+                if(loaded){
                     aster::binding::Archive archive;
-                    CacheReader reader(payload);
-                    reader.enableIntern();
-                    cacheDeser(reader,archive);
-                    if(reader.ok&&archive.path==path&&
+                    if(cacheDeserArchiveShell(payload,archive)&&
+                       archive.path==path&&
                        archive.packaged==packaged){
                         LazyArchiveBodies lazy;
                         lazy.path=path;
                         lazy.packaged=packaged;
-                        lazy.bodyOffset=reader.at;
-                        lazy.interned=std::move(reader.interned);
-                        lazy.payload=std::move(payload);
+                        lazy.bodyKey=bodyKey;
                         *lazyOut=std::move(lazy);
                         *hitOut=true;
+                        reportParts(archive.classes.size(),
+                                    partMs());
                         return archive;
                     }
                 }
@@ -24544,74 +24854,40 @@ static int runBuildTApk(int argc,char**argv){
         aster::binding::Archive archive=
             aster::binding::readArchive(path,packaged);
         if(!keyOut.empty()){
-            CacheWriter writer;
-            writer.enableIntern();
-            writer.shellClassBodies=true;
-            cacheSer(writer,archive);
-            writer.shellClassBodies=false;
-            writer.u32(static_cast<uint32_t>(
-                archive.classes.size()));
-            for(const auto& cls:archive.classes){
-                writer.str(cls.binaryName);
-                writer.str(cls.sha256);
-                cacheSer(writer,cls.constants);
-                writer.u32(static_cast<uint32_t>(
-                    cls.methods.size()));
-                for(const auto& method:cls.methods)
-                    cacheSer(writer,method.code);
-            }
-            tapkCache.store("archive",keyOut,writer.buf);
+            tapkCache.store("archive",keyOut,
+                            cacheSerArchiveShell(archive));
+            tapkCache.store("archive-body",
+                            tapkCache.keyFor("archive-body",
+                                             keyOut),
+                            cacheSerArchiveBodies(archive));
         }
+        reportParts(archive.classes.size(),partMs());
         return archive;
     };
     // Materialise lazy archive bodies into the binding table
-    // (D8 miss only). A body section that fails to parse falls
-    // back to re-reading that archive from source: a bad cache
-    // entry costs time, never a wrong package.
+    // (D8 miss only): load the separate "archive-body" entry
+    // now. A missing/corrupt body entry falls back to
+    // re-reading that archive from source: a bad cache entry
+    // costs time, never a wrong package.
     auto materialiseArchiveBodies=[&](
             aster::binding::BindingTable& table){
         for(auto& lazy:lazyArchiveBodies){
-            struct Body {
-                std::string name;
-                std::string sha256;
-                std::vector<aster::binding::Constant> constants;
-                std::vector<std::optional<
-                    aster::binding::MethodCode>> codes;
-            };
-            std::vector<Body> bodies;
+            std::vector<ArchiveBodyEntry> bodies;
             bool parsed=false;
-            {
-                CacheReader reader(lazy.payload);
-                reader.at=lazy.bodyOffset;
-                reader.intern=true;
-                reader.interned=std::move(lazy.interned);
-                uint32_t count=reader.count();
-                for(uint32_t i=0;i<count&&reader.ok;i++){
-                    Body body;
-                    body.name=reader.str();
-                    body.sha256=reader.str();
-                    cacheDeser(reader,body.constants);
-                    uint32_t methods=reader.count();
-                    for(uint32_t j=0;j<methods&&reader.ok;j++){
-                        std::optional<
-                            aster::binding::MethodCode> code;
-                        cacheDeser(reader,code);
-                        body.codes.push_back(std::move(code));
-                    }
-                    bodies.push_back(std::move(body));
-                }
-                parsed=reader.done();
-            }
+            std::string payload;
+            if(tapkCache.load("archive-body",lazy.bodyKey,
+                              payload))
+                parsed=cacheDeserArchiveBodies(payload,bodies);
             if(!parsed){
                 std::cerr<<"aster build-t-apk: note: archive "
-                    "body section invalid for "<<lazy.path
+                    "body entry invalid for "<<lazy.path
                     <<"; re-reading from source\n";
                 aster::binding::Archive fresh=
                     aster::binding::readArchive(lazy.path,
                                                 lazy.packaged);
                 bodies.clear();
                 for(auto& cls:fresh.classes){
-                    Body body;
+                    ArchiveBodyEntry body;
                     body.name=cls.binaryName;
                     body.sha256=cls.sha256;
                     body.constants=std::move(cls.constants);
@@ -24978,65 +25254,196 @@ static int runBuildTApk(int argc,char**argv){
         if(!lowered)result=aster::tLowerProgram(merged);
     }
     tapkTimer.mark("lower-t");
-    for(const auto& note:result.notes)std::cerr<<"aster build-t-apk: note: "<<note<<"\n";
-    if(placeholder){
-        for(const auto& t:trapTPlaceholderExternals(result.functions,true)){
-            std::cerr<<"aster build-t-apk: placeholder trap "<<t<<"\n";
-            // Trapped externals became defined: their segment
-            // content hash no longer describes the body, and the
-            // bootstrap defined-name fingerprint must see them.
-            size_t sp=t.find(' ');
-            std::string name=sp==std::string::npos?t:
-                t.substr(sp+1,t.find(' ',sp+1)==std::string::npos
-                    ?std::string::npos
-                    :t.find(' ',sp+1)-sp-1);
-            trapNames.push_back(name);
+    // Notes + placeholder-trap log, batched into one write:
+    // std::cerr is unit-buffered, so the per-line << chains
+    // flushed every fragment (the template build prints ~3.3k
+    // trap lines). Same bytes, same order, one write.
+    {
+        std::string log;
+        for(const auto& note:result.notes)
+            log+="aster build-t-apk: note: "+note+"\n";
+        if(placeholder){
+            for(const auto& t:trapTPlaceholderExternals(
+                    result.functions,true)){
+                log+="aster build-t-apk: placeholder trap "+t+
+                     "\n";
+                // Trapped externals became defined: their
+                // segment content hash no longer describes the
+                // body, and the bootstrap defined-name
+                // fingerprint must see them.
+                size_t sp=t.find(' ');
+                std::string name=sp==std::string::npos?t:
+                    t.substr(sp+1,t.find(' ',sp+1)==
+                        std::string::npos
+                        ?std::string::npos
+                        :t.find(' ',sp+1)-sp-1);
+                trapNames.push_back(name);
+            }
+            if(fnHashes.size()==result.functions.size()&&
+               !trapNames.empty()){
+                std::unordered_set<std::string> trapSet(
+                    trapNames.begin(),trapNames.end());
+                for(size_t i=0;i<result.functions.size();i++)
+                    if(trapSet.count(result.functions[i].name))
+                        fnHashes[i].clear();
+            }
         }
-        if(fnHashes.size()==result.functions.size()&&
-           !trapNames.empty()){
-            std::unordered_set<std::string> trapSet(
-                trapNames.begin(),trapNames.end());
-            for(size_t i=0;i<result.functions.size();i++)
-                if(trapSet.count(result.functions[i].name))
-                    fnHashes[i].clear();
-        }
+        if(!log.empty())std::cerr<<log;
     }
+    tapkTimer.lap("binding-notes+trap");
 
     // Split P3 records by consumer. Resource records are packaged
     // (below); other records are reported, never silently dropped.
     std::vector<aster::binding::Record> bindingRecords;
     std::vector<aster::manifest::Record> manifestRecords;
     std::vector<aster::manifest::Record> resourceRecords;
-    for(const auto& r:result.bindings){
-        if(r.kind.rfind("manifest:",0)==0)
-            manifestRecords.push_back({r.kind,r.owner,r.name,r.value,r.line,r.column});
-        else if(r.kind.rfind("resource:",0)==0)
-            resourceRecords.push_back({r.kind,r.owner,r.name,r.value,r.line,r.column});
-        else if(r.kind.rfind("binding:",0)==0||r.kind=="interface-relation"||
-                r.kind.rfind("interface-passthrough:",0)==0)
-            bindingRecords.push_back({r.kind,r.owner,r.name,r.value,r.line,r.column});
-        else
-            std::cerr<<"aster build-t-apk: note: record "<<r.kind<<" "<<r.owner
-                     <<" recorded for a later phase (not consumed in P4): "<<r.value<<"\n";
+    bindingRecords.reserve(result.bindings.size());
+    {
+        std::string otherLog;
+        for(const auto& r:result.bindings){
+            if(r.kind.rfind("manifest:",0)==0)
+                manifestRecords.push_back({r.kind,r.owner,r.name,r.value,r.line,r.column});
+            else if(r.kind.rfind("resource:",0)==0)
+                resourceRecords.push_back({r.kind,r.owner,r.name,r.value,r.line,r.column});
+            else if(r.kind.rfind("binding:",0)==0||r.kind=="interface-relation"||
+                    r.kind.rfind("interface-passthrough:",0)==0)
+                bindingRecords.push_back({r.kind,r.owner,r.name,r.value,r.line,r.column});
+            else
+                otherLog+="aster build-t-apk: note: record "+
+                    r.kind+" "+r.owner+
+                    " recorded for a later phase (not consumed in P4): "+
+                    r.value+"\n";
+        }
+        if(!otherLog.empty())std::cerr<<otherLog;
     }
+    tapkTimer.lap("binding-split");
     std::string baseDir=dirNameOf(files[0]);
     if(baseDir.empty())baseDir=".";
-    aster::binding::Consumption consumption=
-        aster::binding::consumeRecords(bindingRecords,baseDir);
-    // P7g: @外部Java文件 extra_java sources compile to DEX with
-    // the Java frontend (user decision: expand the compiler, no
-    // prebuilt jar). Files are collected here and compiled once
-    // the binding table holds dependencies + android.jar, below;
-    // their classes then resolve as real types for @导入Java /
-    // @指代类 validation and .t leaf degradation, and their DEX
-    // classes enter the package. A source class shadowing a
-    // dependency class wins (app优先) with the exclusion logged
-    // by name; a platform collision is an error.
-    std::vector<std::string> extraJavaFiles=p7ExtraJavaFiles(merged);
-    std::vector<aster::binding::Dependency> dependencies=consumption.dependencies;
-    for(const auto& d:cliDeps)dependencies.push_back({d,"",true,{}});
-    for(const auto& d:cliDepsCompileOnly)dependencies.push_back({d,"",false,{}});
-    dependencies=aster::binding::expandDependencies(dependencies);
+    // Binding consumption (2026-12-16 archive/binding line):
+    // consumeRecords + @外部Java文件 collection + dependency
+    // expansion as one cache unit / resident object, keyed by
+    // the binding records, base dir, CLI dependencies and the
+    // extra-java annotations in program order. A hit is
+    // validated against the filesystem shape the computation
+    // read (dependency / extra-java path existence + directory
+    // listings; contents are covered by the archive /
+    // extra-java keys downstream), so a changed directory
+    // recomputes -- and re-throws -- exactly as the uncached
+    // path. P7g: @外部Java文件 extra_java sources compile to
+    // DEX with the Java frontend (user decision: expand the
+    // compiler, no prebuilt jar); files are collected here and
+    // compiled once the binding table holds dependencies +
+    // android.jar, below; their classes then resolve as real
+    // types for @导入Java / @指代类 validation and .t leaf
+    // degradation, and their DEX classes enter the package. A
+    // source class shadowing a dependency class wins (app优先)
+    // with the exclusion logged by name; a platform collision
+    // is an error.
+    aster::binding::Consumption consumption;
+    std::vector<std::string> extraJavaFiles;
+    std::vector<aster::binding::Dependency> dependencies;
+    {
+        std::string bindingKey;
+        ResidentBinding binding;
+        bool bindingLoaded=false;
+        if(tapkCache.enabled){
+            CacheWriter kw;
+            kw.startHash();
+            kw.str(baseDir);
+            kw.u32(static_cast<uint32_t>(bindingRecords.size()));
+            for(const auto& r:bindingRecords){
+                kw.str(r.kind);kw.str(r.owner);kw.str(r.name);
+                kw.str(r.value);kw.u64(r.line);kw.u64(r.column);
+            }
+            kw.u32(static_cast<uint32_t>(cliDeps.size()));
+            for(const auto& d:cliDeps)kw.str(d);
+            kw.u32(static_cast<uint32_t>(
+                cliDepsCompileOnly.size()));
+            for(const auto& d:cliDepsCompileOnly)kw.str(d);
+            for(const auto& cls:merged.classes)
+                for(const auto& ann:cls.annotations){
+                    if(ann.name!="外部Java文件")continue;
+                    kw.str(cls.name);
+                    kw.str(cls.sourceFile);
+                    kw.str(p7AnnText(ann));
+                }
+            bindingKey=tapkCache.keyFor("binding-consume",
+                                        kw.finishHash());
+            tapkTimer.lap("binding-key");
+            if(g_resident){
+                auto rit=g_resident->binding.find(bindingKey);
+                if(rit!=g_resident->binding.end()){
+                    binding=std::move(rit->second);
+                    bindingLoaded=true;
+                }
+            }
+            if(!bindingLoaded){
+                std::string payload;
+                if(tapkCache.load("binding-consume",bindingKey,
+                                  payload))
+                    bindingLoaded=
+                        cacheDeserBinding(payload,binding);
+            }
+            if(bindingLoaded&&
+               bindingFsFingerprint(binding.validationPaths)!=
+                   binding.fsFingerprint)
+                bindingLoaded=false;
+            tapkTimer.lap("binding-load");
+        }
+        if(bindingLoaded){
+            consumption=std::move(binding.consumption);
+            dependencies=std::move(binding.dependencies);
+            extraJavaFiles=std::move(binding.extraJavaFiles);
+            std::cerr<<"aster build-t-apk: cache "
+                "binding-consume hit\n";
+        }else{
+            consumption=aster::binding::consumeRecords(
+                bindingRecords,baseDir);
+            extraJavaFiles=p7ExtraJavaFiles(merged);
+            dependencies=consumption.dependencies;
+            for(const auto& d:cliDeps)
+                dependencies.push_back({d,"",true,{}});
+            for(const auto& d:cliDepsCompileOnly)
+                dependencies.push_back({d,"",false,{}});
+            dependencies=aster::binding::expandDependencies(
+                dependencies);
+            if(!bindingKey.empty()){
+                ResidentBinding fresh;
+                fresh.consumption=consumption;
+                fresh.dependencies=dependencies;
+                fresh.extraJavaFiles=extraJavaFiles;
+                for(const auto& dep:consumption.dependencies)
+                    fresh.validationPaths.push_back(
+                        {dep.resolvedPath,".jar,.aar"});
+                for(const auto& d:cliDeps)
+                    fresh.validationPaths.push_back(
+                        {d,".jar,.aar"});
+                for(const auto& d:cliDepsCompileOnly)
+                    fresh.validationPaths.push_back(
+                        {d,".jar,.aar"});
+                for(const auto& cls:merged.classes)
+                    for(const auto& ann:cls.annotations){
+                        if(ann.name!="外部Java文件")continue;
+                        std::filesystem::path path(
+                            p7AnnText(ann));
+                        if(path.is_relative()&&
+                           !cls.sourceFile.empty())
+                            path=std::filesystem::path(
+                                     dirNameOf(cls.sourceFile))/
+                                 path;
+                        fresh.validationPaths.push_back(
+                            {path.lexically_normal().string(),
+                             ".java"});
+                    }
+                fresh.fsFingerprint=bindingFsFingerprint(
+                    fresh.validationPaths);
+                tapkCache.store("binding-consume",bindingKey,
+                                cacheSerBinding(fresh));
+                std::cerr<<"aster build-t-apk: cache "
+                    "binding-consume miss\n";
+            }
+        }
+    }
     tapkTimer.mark("binding-consume");
 
     aster::binding::BindingTable table;
@@ -25056,9 +25463,22 @@ static int runBuildTApk(int argc,char**argv){
             std::string key;
             LazyArchiveBodies lazy;
             bool hit=false;
+            double ms=0;
         };
         std::vector<ArchiveSlot> slots(dependencies.size()+1);
-        tapkParallelFor(slots.size(),1,[&](size_t i){
+        // Execution order only (insertion/log order below is
+        // unchanged): android.jar is by far the largest shell
+        // (~6k classes vs hundreds), so start it first instead
+        // of last in its static parallel chunk -- the stage
+        // ends when the platform shell lands.
+        std::vector<size_t> slotOrder;
+        slotOrder.reserve(slots.size());
+        slotOrder.push_back(slots.size()-1);
+        for(size_t i=0;i+1<slots.size();i++)
+            slotOrder.push_back(i);
+        tapkParallelFor(slots.size(),1,[&](size_t at){
+            size_t i=slotOrder[at];
+            auto slotStart=std::chrono::steady_clock::now();
             if(i<dependencies.size()){
                 const auto& dep=dependencies[i];
                 slots[i].archive=readArchiveCached(
@@ -25069,8 +25489,26 @@ static int runBuildTApk(int argc,char**argv){
                     jarPath,false,slots[i].key,
                     &slots[i].lazy,&slots[i].hit);
             }
+            slots[i].ms=std::chrono::duration<double,
+                std::milli>(std::chrono::steady_clock::now()-
+                            slotStart).count();
         });
         tapkTimer.mark("archive-load");
+        if(tapkTimer.on){
+            for(size_t i=0;i<slots.size();i++){
+                const std::string& path=
+                    i<dependencies.size()
+                        ?dependencies[i].resolvedPath:jarPath;
+                size_t slash=path.rfind('/');
+                std::fprintf(stderr,
+                    "aster timing-lap: archive-slot %-28s "
+                    "%9.1f ms classes=%zu %s\n",
+                    (slash==std::string::npos
+                         ?path:path.substr(slash+1)).c_str(),
+                    slots[i].ms,slots[i].archive.classes.size(),
+                    slots[i].hit?"hit":"miss");
+            }
+        }
         for(size_t i=0;i<dependencies.size();i++){
             ArchiveSlot& slot=slots[i];
             if(slot.hit){
@@ -25104,6 +25542,15 @@ static int runBuildTApk(int argc,char**argv){
                  <<platformSlot.archive.classes.size()
                  <<" platform classes, compile-only)\n";
         table.addArchive(std::move(platformSlot.archive));
+        if(tapkCache.enabled){
+            size_t shellHits=0;
+            for(const auto& slot:slots)
+                if(slot.hit)shellHits++;
+            std::cerr<<"aster build-t-apk: archive shells "
+                     <<shellHits<<" hit / "
+                     <<(slots.size()-shellHits)
+                     <<" miss (chunked shell, lazy body)\n";
+        }
     }
     tapkTimer.mark("archive-read");
     aster::dex::JavaCompileResult extraJava;
@@ -31951,6 +32398,7 @@ static std::string residentStatusJson(TResidentStore& store) {
     out << "{\"builds\":" << store.builds
         << ",\"parsed\":" << store.parsed.size()
         << ",\"archives\":" << store.archives.size()
+        << ",\"binding\":" << store.binding.size()
         << ",\"extraJava\":" << store.extraJava.size()
         << ",\"models\":" << store.models.size()
         << ",\"fragments\":" << store.fragments.size()

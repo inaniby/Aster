@@ -9,6 +9,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "backend-dex/dex_model.h"
@@ -180,7 +181,10 @@ class BindingTable {
   private:
     std::vector<ClassFile> classes_;
     std::vector<Archive> archives_;
-    std::map<std::string, size_t> byName_;
+    // Lookup only (never iterated): hash map, since inserting
+    // ~7k archive classes into a red-black tree was most of
+    // the archive-read stage on a hot build.
+    std::unordered_map<std::string, size_t> byName_;
 };
 
 // Discover android.jar: explicit path > ASTER_ANDROID_JAR >
