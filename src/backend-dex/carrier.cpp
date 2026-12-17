@@ -356,6 +356,13 @@ std::vector<DexClass> buildCarrierClasses(const CarrierOptions& options) {
         }
         b.invoke(kInvokeSuper, superDesc, "onCreate",
                  "(Landroid/os/Bundle;)V", {1, 2});
+        // 结绳 窗口.onCreate order: super -> onInit ->
+        // 创建完毕 (the native half runs in n0/p4_on_create,
+        // which dispatches the entry window's onInit handler
+        // between 即将创建 and 创建完毕; the carrier call
+        // records that the platform reached onInit).
+        b.invoke(kInvokeVirtual, activityDesc, "onInit", "()V",
+                 {1});
         b.invoke(kInvokeStatic, activityDesc, "n0",
                  "(Landroid/app/Activity;)V", {1});
         b.returnVoid();
@@ -381,6 +388,8 @@ std::vector<DexClass> buildCarrierClasses(const CarrierOptions& options) {
         b.constStringJumbo(1, options.soName);
         b.invoke(kInvokeStatic, "Ljava/lang/System;", "loadLibrary",
                  "(Ljava/lang/String;)V", {1});
+        b.invoke(kInvokeVirtual, activityDesc, "onInit", "()V",
+                 {2});
         b.invoke(kInvokeStatic, activityDesc, "n0",
                  "(Landroid/app/Activity;)V", {2});
         b.returnVoid();
@@ -559,6 +568,21 @@ std::vector<DexClass> buildCarrierClasses(const CarrierOptions& options) {
                  "nh");
     menuDispatch("onOptionsItemSelected", "Landroid/view/MenuItem;",
                  "ni");
+    {  // onInit()V: the 结绳 窗口 default init hook (public,
+        // empty in the base class, called from onCreate between
+        // super and 创建完毕). The carrier forwards to nj; the
+        // bootstrap dispatches the entry window's onInit
+        // handler (方法 onInit override or @code member) once
+        // the native self exists, or records it pending when
+        // onCreate reaches it first. v0/v1 handle pair, v2 this.
+        Body b;
+        b.igetWide(0, 2, activityDesc);
+        b.invoke(kInvokeStatic, activityDesc, "nj", "(J)V",
+                 {0, 1});
+        b.returnVoid();
+        activity.methods.push_back(
+            method("onInit", "()V", kPublic, 3, 1, 2, std::move(b)));
+    }
     // Volume3: carrier native methods carry short names
     // (n0..ni); the long nativeOn* spellings repeated in the
     // DEX string pool, every Java_ export in .dynstr and the
@@ -568,7 +592,8 @@ std::vector<DexClass> buildCarrierClasses(const CarrierOptions& options) {
     // n8 Broadcast (receiver), n9 UiResume, na Frame,
     // nb Resume, nc Pause, nd Stop, ne Restart,
     // nf BackPressed, ng ConfigurationChanged,
-    // nh CreateOptionsMenu, ni OptionsItemSelected. The Java
+    // nh CreateOptionsMenu, ni OptionsItemSelected,
+    // nj Init (onInit). The Java
     // lifecycle overrides (onCreate/onResume/...) keep their
     // platform names; only the private native half shrank.
     activity.methods.push_back(
@@ -618,6 +643,7 @@ std::vector<DexClass> buildCarrierClasses(const CarrierOptions& options) {
         "nh", "(JLandroid/view/Menu;)Z"));
     activity.methods.push_back(nativeMethod(
         "ni", "(JLandroid/view/MenuItem;)Z"));
+    activity.methods.push_back(nativeMethod("nj", "(J)V"));
 
     std::vector<DexClass> classes;
     classes.push_back(std::move(activity));

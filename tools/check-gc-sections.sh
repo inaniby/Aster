@@ -156,6 +156,7 @@ OLD_NO_ONDEMAND=0
 OLD_NO_SIZE2=0
 OLD_NO_EC=0
 OLD_NO_VOLUME3=0
+OLD_NO_DEFAULTEVENTS2=0
 if [ -n "${ASTER_OLD:-}" ]; then
     if ! "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--no-gc-sections"; then
         OLD_NO_NATIVE_GC=1
@@ -302,6 +303,12 @@ if [ -n "${ASTER_OLD:-}" ]; then
     # diagnostic string is the capability probe.
     if ! grep -aq "DT_NEEDED exact" "$ASTER_OLD"; then
         OLD_NO_VOLUME3=1
+    fi
+    # Default events round 2 (section 36, 2026-12-17): the
+    # object-hook setter name in the bootstrap template is
+    # the capability probe.
+    if ! grep -aq "td_set_window_object_hook" "$ASTER_OLD"; then
+        OLD_NO_DEFAULTEVENTS2=1
     fi
 fi
 
@@ -4131,5 +4138,172 @@ PYEOF
     pass "old binary: fat cert, dead liblog/entry, long names, no CBZ/share (old-fail shape)"
 fi
 
+
+# --- 36. default window events round 2 --------------------------
+# The section-30 audit left named gaps: 菜单被创建（菜单）/
+# 菜单项被选中（菜单项）/获得返回数据（启动信息）/申请权限完毕
+# （文本[]/整数[]） had no Java-object conversion (build note,
+# handler pruned), 窗口 onInit was never called, and the
+# method-override spelling （子类 方法 返回键被按下） did not
+# dispatch (only the event-block form did). Round 2 wires
+# all of them: an object hook converts Menu/MenuItem/Intent
+# proxy pointers (global ref + known-ref note, the forwarding
+# shape) and String[]/int[] to .t heap arrays; the runtime
+# dispatches 获得返回数据/申请权限完毕 before its registry
+# lookup (RegisterNatives binds it directly, and the window
+# event fires for unregistered codes too); the carrier gains
+# onInit/nj and calls onInit between super and n0, with the
+# entry handler dispatched between 即将创建 and 创建完毕;
+# method overrides (incl. 方法 创建完毕 entry and @code
+# onInit) dispatch beside the event form. The verifier's
+# carrier default events surface grows to 16 (onInit) and
+# gc entry roots gain nj, so an old package fails by name.
+# Device is the real gate (menu/back/permission behaviour);
+# this section guards the shipped handler surface: every
+# probe handler's unique string must survive in the .so
+# (pruned in the old shape, measured), with no conversion
+# note in the build log.
+cat > "$WORK/default2probe.t" <<'PROBE_EOF'
+类 启动窗口 : 窗口
+	事件 启动窗口:创建完毕()
+		弹出提示([[创建完毕探针]])
+	结束 事件
+	方法 onInit()
+		弹出提示([[onInit方法探针]])
+	结束 方法
+	方法 返回键被按下()
+		弹出提示([[方法返回探针]])
+	结束 方法
+	事件 启动窗口:菜单被创建(菜单 : 菜单)
+		菜单.添加菜单项([[探针菜单项]])
+		弹出提示([[菜单创建探针]])
+	结束 事件
+	事件 启动窗口:菜单项被选中(菜单项 : 菜单项)
+		弹出提示([[菜单选中探针]])
+	结束 事件
+	事件 启动窗口:获得返回数据(请求码 : 整数,结果码 : 整数,数据 : 启动信息)
+		弹出提示([[返回数据探针]])
+	结束 事件
+	事件 启动窗口:申请权限完毕(请求码 : 整数,权限集 : 文本[],允许结果 : 整数[])
+		如果 权限集.长度 > 0 则
+			弹出提示(权限集[0])
+		结束 如果
+		如果 允许结果.长度 > 0 则
+			弹出提示([[权限完毕探针]])
+		结束 如果
+	结束 事件
+结束 类
+PROBE_EOF
+for carrier in activity native; do
+    "$ASTER" build-t-apk --carrier $carrier \
+        --placeholder-externals --runtime-dir "$REPO/src/runtime" \
+        --package com.example.default2probe --label default2probe \
+        --so-name default2probe $STDLIB79 \
+        "$WORK/default2probe.t" \
+        -o "$WORK/default2probe-$carrier.apk" \
+        > "$WORK/default2probe-$carrier.out" 2>&1 \
+        || { cat "$WORK/default2probe-$carrier.out"; \
+             fail "default2probe $carrier build"; }
+    if grep -q "no carrier conversion yet" \
+            "$WORK/default2probe-$carrier.out"; then
+        fail "default2probe $carrier still notes unwired window event"
+    fi
+    "$ASTER" verify-t-apk "$WORK/default2probe-$carrier.apk" \
+        > "$WORK/default2probe-$carrier.verify" 2>&1 \
+        || { cat "$WORK/default2probe-$carrier.verify"; \
+             fail "default2probe $carrier verify"; }
+    grep -q "16 default-event override" \
+        "$WORK/default2probe-$carrier.verify" \
+        || fail "default2probe $carrier verify lacks 16 default events"
+    mkdir -p "$WORK/default2probe-$carrier-unzip"
+    unzip -o -q "$WORK/default2probe-$carrier.apk" \
+        -d "$WORK/default2probe-$carrier-unzip" \
+        || fail "default2probe $carrier unzip"
+    for marker in 创建完毕探针 onInit方法探针 方法返回探针 \
+                  菜单创建探针 菜单选中探针 返回数据探针 \
+                  权限完毕探针 探针菜单项; do
+        grep -aq "$marker" \
+            "$WORK/default2probe-$carrier-unzip/lib/arm64-v8a/libdefault2probe.so" \
+            || fail "default2probe $carrier .so lacks $marker (handler pruned)"
+    done
+    grep -aq "onInit" \
+        "$WORK/default2probe-$carrier-unzip/classes.dex" \
+        || fail "default2probe $carrier DEX lacks onInit"
+done
+pass "default events 2: object/method/onInit handlers shipped both carriers, verify 16/16"
+# Method-form entry + @code onInit spelling.
+cat > "$WORK/default2probe2.t" <<'PROBE_EOF'
+类 启动窗口 : 窗口
+	@code
+	public void onInit() {
+		android.widget.Toast.makeText(this, "onInitCodeProbe", android.widget.Toast.LENGTH_SHORT).show();
+	}
+	@end
+	方法 创建完毕()
+		弹出提示([[方法创建探针]])
+	结束 方法
+	方法 菜单被创建(菜单 : 菜单)
+		弹出提示([[方法菜单探针]])
+	结束 方法
+结束 类
+PROBE_EOF
+"$ASTER" build-t-apk --carrier activity \
+    --placeholder-externals --runtime-dir "$REPO/src/runtime" \
+    --package com.example.default2probe2 --label default2probe2 \
+    --so-name default2probe2 $STDLIB79 \
+    "$WORK/default2probe2.t" -o "$WORK/default2probe2.apk" \
+    > "$WORK/default2probe2.out" 2>&1 \
+    || { cat "$WORK/default2probe2.out"; \
+         fail "default2probe2 build"; }
+"$ASTER" verify-t-apk "$WORK/default2probe2.apk" >/dev/null 2>&1 \
+    || fail "default2probe2 verify"
+mkdir -p "$WORK/default2probe2-unzip"
+unzip -o -q "$WORK/default2probe2.apk" \
+    -d "$WORK/default2probe2-unzip" || fail "default2probe2 unzip"
+grep -aq "方法创建探针" \
+    "$WORK/default2probe2-unzip/lib/arm64-v8a/libdefault2probe2.so" \
+    || fail "default2probe2 .so lacks method 创建完毕 handler"
+grep -aq "方法菜单探针" \
+    "$WORK/default2probe2-unzip/lib/arm64-v8a/libdefault2probe2.so" \
+    || fail "default2probe2 .so lacks method 菜单被创建 handler"
+grep -aq "onInitCodeProbe" "$WORK/default2probe2-unzip/classes.dex" \
+    || fail "default2probe2 DEX lacks @code onInit body"
+pass "default events 2: method 创建完毕 entry + @code onInit + method menu shipped"
+if [ -n "${ASTER_OLD:-}" ] && [ "$OLD_NO_DEFAULTEVENTS2" -eq 1 ]; then
+    "$ASTER_OLD" build-t-apk --carrier activity \
+        --placeholder-externals --runtime-dir "$REPO/src/runtime" \
+        --package com.example.default2probe --label default2probe \
+        --so-name default2probe $STDLIB79 \
+        "$WORK/default2probe.t" \
+        -o "$WORK/default2probe-old.apk" \
+        > "$WORK/default2probe-old.out" 2>&1 \
+        || { cat "$WORK/default2probe-old.out"; \
+             fail "old default2probe build"; }
+    grep -q "菜单被创建 handler defined but its Java-object" \
+        "$WORK/default2probe-old.out" \
+        || fail "old default2probe build lacks unwired menu note"
+    mkdir -p "$WORK/default2probe-old-unzip"
+    unzip -o -q "$WORK/default2probe-old.apk" \
+        -d "$WORK/default2probe-old-unzip" \
+        || fail "old default2probe unzip"
+    for marker in onInit方法探针 方法返回探针 菜单创建探针 \
+                  菜单选中探针 返回数据探针 权限完毕探针; do
+        if grep -aq "$marker" \
+                "$WORK/default2probe-old-unzip/lib/arm64-v8a/libdefault2probe.so"; then
+            fail "old default2probe .so unexpectedly keeps $marker"
+        fi
+    done
+    if "$ASTER" verify-t-apk "$WORK/default2probe-old.apk" \
+            > "$WORK/default2probe-old.verify" 2>&1; then
+        fail "new verifier accepts old package without onInit/nj"
+    fi
+    grep -q "missing default-event override(s): onInit" \
+        "$WORK/default2probe-old.verify" \
+        || fail "old-package verify does not name onInit"
+    grep -q "TieDirectActivity_nj" \
+        "$WORK/default2probe-old.verify" \
+        || fail "old-package verify does not name nj root"
+    pass "old binary: object/method/onInit handlers pruned, new verifier rejects onInit/nj (old-fail shape)"
+fi
 
 echo "ALL PASS: check-gc-sections"
