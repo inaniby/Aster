@@ -482,7 +482,7 @@ fi
 # m_mmap_dispatch: delete the mmap dispatch block from codegen. mmap(...) is
 # then an undeclared function, so mmap_anon no longer compiles — the heap
 # primitive is load-bearing, not accidentally satisfied some other way.
-_rc=0; aster_mutant_sed '/if(e.name=="mmap"&&!functionArities.count(e.name)){/,/^                }$/d' "$OUT/aster_m_disp" "$W/m_disp-shadow" 2>/dev/null || _rc=$?
+_rc=0; aster_mutant_sed '/if((e.name=="mmap"||e.name=="__aster_cn_t_mmap")&&!functionArities.count(e.name)){/,/^                }$/d' "$OUT/aster_m_disp" "$W/m_disp-shadow" 2>/dev/null || _rc=$?
 if [ "$_rc" = 3 ]; then
     echo "FAIL: m_mmap_dispatch — sed did not remove the mmap dispatch" >&2; exit 1
 fi

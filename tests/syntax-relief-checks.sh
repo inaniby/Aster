@@ -56,7 +56,7 @@ fi
 # so the pin reads the hex half of it rather than the whole `if` line — the
 # 0x/0X prefix is still what it recognises, and adding a third prefix will not
 # break this pin again.
-grep -qF "peek()=='x'||peek()=='X'" src/lexer/lexer.h \
+grep -qF "at(q)=='x'||at(q)=='X'" src/lexer/lexer.h \
     || { echo 'FAIL: the lexer no longer recognises the 0x/0X prefix' >&2; exit 1; }
 # v0.23.50-dev: the bare-hex and bare-binary throws became one ternary over
 # isBin, so "hexadecimal" and " literal has no digits at " are now two literals
