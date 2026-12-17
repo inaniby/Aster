@@ -79,7 +79,7 @@ grep -qF 'if(p->suffix==Expr::LSU)return false;' src/backend-aarch64/codegen.h \
     || { echo 'FAIL: constExceedsI32 no longer lets the `u` suffix win (F-06)' >&2; exit 1; }
 [ "$(aster_count_c 'case Expr::LSUL: return Ty::U64;' src/backend-aarch64/codegen.h src/common/ast.h src/sema/sema.h)" -eq 3 ] \
     || { echo 'FAIL: exprType(Num) (both copies) and constExprType no longer all answer U64 for LSUL' >&2; exit 1; }
-grep -qF 'result.relocs.push_back({r.offset,namesByIndex[si],type,r.addend});}' src/backend-aarch64/linker.cpp \
+grep -qF 'result.relocs.push_back({r.offset,*namesByIndex[si],type,r.addend});}' src/backend-aarch64/linker.cpp \
     || { echo 'FAIL: the relocation push_back is missing (F-05)' >&2; exit 1; }
 if grep -qF 'remain");result.relocs' src/parser/parser.h src/backend-aarch64/linker.cpp; then
     echo 'FAIL: the push_back is glued to the throw line again — -Werror rejects it (F-05)' >&2; exit 1
