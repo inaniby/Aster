@@ -117,10 +117,10 @@ head -1 "$WORK/program77.dump"
 grep -q "files=77" "$WORK/program77.dump" || fail "77 files"
 placeholder=$(sed -n 's/.*code-placeholder-external=\([0-9]*\).*/\1/p' \
     "$WORK/program77.dump" | head -1)
-echo "code-placeholder-external=$placeholder (ceiling 13 (P7g; 145 at P7f); P7e 148, P7a baseline 3190)"
+echo "code-placeholder-external=$placeholder (ceiling 5 (placeholder-clear; 13 at P7g, 145 at P7f); P7e 148, P7a baseline 3190)"
 [ -n "$placeholder" ] || fail "placeholder count missing"
-[ "$placeholder" -le 13 ] \
-    || fail "placeholder count $placeholder above ceiling 13 (P7g; 145 at P7f)"
+[ "$placeholder" -le 5 ] \
+    || fail "placeholder count $placeholder above ceiling 5 (placeholder-clear; 13 at P7g, 145 at P7f)"
 pass "placeholder baseline"
 
 echo "== peer demo dual-carrier APKs =="

@@ -13283,6 +13283,8 @@ static bool p7IsEmbeddedExternal(const std::string& name){
            // 对象[] <-> 对象 slot crossing (convertValue).
            name=="__aster_cn_t_object_array_to_object"||
            name=="__aster_cn_t_object_to_object_array"||
+           // Multi write-back pack read (placeholder-clear).
+           name=="__aster_cn_t_pack_get"||
            // Native 集合<文本> shadow-list runtime
            // (bootstrap-supplied; trapping it would silently
            // eat every collection operation).
@@ -13952,6 +13954,13 @@ struct P7LeafGlue {
     std::vector<std::string> captureNames;
     std::vector<std::string> captureDescs;
     int writeBackIndex = -1;
+    // Multi write-back pack: several write-back captures (or one
+    // plus a Java return value) return as Object[] -- write-back
+    // values in capture order, Java return value last when
+    // javaReturnDesc is non-empty. Native glue unpacks.
+    std::vector<int> writeBackIndices;
+    bool packReturn = false;
+    std::string javaReturnDesc;
     bool eventBody = false;
     // Body is exactly one unconditional `throw ...;` statement:
     // the generic self-test must not call it (registration only,
@@ -14117,6 +14126,13 @@ struct P7Leaf {
     std::vector<std::string> captureNames;
     std::vector<std::string> captureDescs;
     int writeBackIndex = -1;
+    // Multi write-back pack: several write-back captures (or one
+    // plus a Java return value) return as Object[] -- write-back
+    // values in capture order, Java return value last when
+    // javaReturnDesc is non-empty. Native glue unpacks.
+    std::vector<int> writeBackIndices;
+    bool packReturn = false;
+    std::string javaReturnDesc;
     bool eventBody = false;
     std::string dexName;  // synthetic DEX method name override
     std::string sourceFile;
@@ -15090,6 +15106,9 @@ static void cacheSer(CacheWriter& w, const P7Leaf& l) {
     cacheSer(w, l.captureNames);
     cacheSer(w, l.captureDescs);
     w.i64(l.writeBackIndex);
+    cacheSer(w, l.writeBackIndices);
+    w.boolean(l.packReturn);
+    w.str(l.javaReturnDesc);
     w.boolean(l.eventBody);
     w.str(l.dexName);
     w.str(l.sourceFile);
@@ -15112,6 +15131,9 @@ static void cacheDeser(CacheReader& r, P7Leaf& l) {
     cacheDeser(r, l.captureNames);
     cacheDeser(r, l.captureDescs);
     l.writeBackIndex = static_cast<int>(r.i64());
+    cacheDeser(r, l.writeBackIndices);
+    l.packReturn = r.boolean();
+    l.javaReturnDesc = r.str();
     l.eventBody = r.boolean();
     l.dexName = r.str();
     l.sourceFile = r.str();
@@ -16943,6 +16965,9 @@ static void cacheSer(CacheWriter& w, const P7LeafGlue& g) {
     cacheSer(w, g.captureNames);
     cacheSer(w, g.captureDescs);
     w.i64(g.writeBackIndex);
+    cacheSer(w, g.writeBackIndices);
+    w.boolean(g.packReturn);
+    w.str(g.javaReturnDesc);
     w.boolean(g.eventBody);
     w.boolean(g.throwsUnconditionally);
     w.boolean(g.intrinsicUiThread);
@@ -16966,6 +16991,9 @@ static void cacheDeser(CacheReader& r, P7LeafGlue& g) {
     cacheDeser(r, g.captureNames);
     cacheDeser(r, g.captureDescs);
     g.writeBackIndex = static_cast<int>(r.i64());
+    cacheDeser(r, g.writeBackIndices);
+    g.packReturn = r.boolean();
+    g.javaReturnDesc = r.str();
     g.eventBody = r.boolean();
     g.throwsUnconditionally = r.boolean();
     g.intrinsicUiThread = r.boolean();
@@ -19293,9 +19321,51 @@ static P7DegradeResult p7DegradeLeaves(
             int writeBacks = 0;
             bool signatureOk = true;
             for (const auto& capture : record.captures) {
-                std::string desc = p7TTypeDesc(
-                    capture.typeName, out.tClassBinary,
-                    out.valueTypes);
+                std::string desc;
+                if (capture.typeName.rfind("java:", 0) == 0) {
+                    // Cross-fragment Java local spill: the type
+                    // is a Java type name, resolved against the
+                    // leaf imports + binding table.
+                    std::string javaType =
+                        capture.typeName.substr(5);
+                    int dims = 0;
+                    while (javaType.size() > 2 &&
+                           javaType.compare(javaType.size() - 2,
+                                            2, "[]") == 0) {
+                        dims++;
+                        javaType = javaType.substr(
+                            0, javaType.size() - 2);
+                    }
+                    size_t lt = javaType.find('<');
+                    if (lt != std::string::npos)
+                        javaType = javaType.substr(0, lt);
+                    static const std::map<std::string,
+                                          std::string>
+                        kJavaPrim = {
+                            {"boolean", "Z"}, {"byte", "B"},
+                            {"char", "C"}, {"short", "S"},
+                            {"int", "I"}, {"long", "J"},
+                            {"float", "F"}, {"double", "D"}};
+                    auto pit = kJavaPrim.find(javaType);
+                    if (pit != kJavaPrim.end()) {
+                        desc = pit->second;
+                    } else {
+                        std::string err;
+                        std::string binary = p7ResolveBinary(
+                            javaType, imports, table, err);
+                        if (!binary.empty())
+                            desc = "L" + binary + ";";
+                    }
+                    if (!desc.empty())
+                        desc = std::string(
+                                   static_cast<size_t>(dims),
+                                   '[') +
+                               desc;
+                } else {
+                    desc = p7TTypeDesc(capture.typeName,
+                                       out.tClassBinary,
+                                       out.valueTypes);
+                }
                 if (desc.empty() || desc == "V") {
                     signatureOk = false;
                     break;
@@ -19303,6 +19373,8 @@ static P7DegradeResult p7DegradeLeaves(
                 if (capture.writeBack) {
                     leaf.writeBackIndex =
                         static_cast<int>(leaf.params.size());
+                    leaf.writeBackIndices.push_back(
+                        leaf.writeBackIndex);
                     writeBacks++;
                 }
                 leaf.params.push_back({capture.name, desc});
@@ -19313,14 +19385,34 @@ static P7DegradeResult p7DegradeLeaves(
                 failCategory("signature");
                 continue;
             }
-            if (writeBacks > 1 ||
-                (writeBacks == 1 &&
-                 (record.kind == "code-expr" ||
-                  p7JavaReturns(leaf.stmts)))) {
+            if (record.kind == "code-expr" && writeBacks > 0) {
+                // Value-position code with a write-back has no
+                // statement to unpack a pack into.
                 failCategory("write-back-multi");
                 continue;
             }
-            if (writeBacks == 1) {
+            bool javaRet = javaReturns ||
+                           p7JavaReturns(leaf.stmts);
+            if (writeBacks > 1 || (writeBacks == 1 && javaRet)) {
+                // Multi write-back pack (颜色加深 r/g/b, 简单适配器
+                // 布局 + return): Object[] return, unpacked by
+                // the native glue rewrite.
+                leaf.packReturn = true;
+                if (javaRet) {
+                    std::string desc;
+                    if (auto dit =
+                            symbolReturnDesc.find(record.symbol);
+                        dit != symbolReturnDesc.end())
+                        desc = dit->second;
+                    if (desc.empty() && !returnTypeName.empty())
+                        desc = p7TTypeDesc(returnTypeName,
+                                           out.tClassBinary,
+                                           out.valueTypes);
+                    if (desc.empty()) desc = "Ljava/lang/Object;";
+                    if (desc != "V") leaf.javaReturnDesc = desc;
+                }
+                leaf.returnDesc = "[Ljava/lang/Object;";
+            } else if (writeBacks == 1) {
                 leaf.returnDesc =
                     leaf.captureDescs[leaf.writeBackIndex];
             } else if (javaReturns) {
@@ -19406,7 +19498,107 @@ static P7DegradeResult p7DegradeLeaves(
             ctx.staticFallbackBinary = p7MapGet(out.holderBinary, leaf.owner);
         ctx.holderByTarget = holderByTarget;
         std::vector<aster::TJStmtPtr> leafStmts = leaf.stmts;
-        if (leaf.synthetic && leaf.writeBackIndex >= 0) {
+        if (leaf.synthetic && leaf.packReturn) {
+            // Rewrite every leaf return to return the pack:
+            // write-back captures (boxed by the array store
+            // conversion) plus the Java return value last.
+            // Nested anonymous/lambda/member bodies keep their
+            // own returns (Member statements are not walked;
+            // anonymous bodies live inside expressions).
+            auto packExpr = [&](aster::TJExprPtr javaValue) {
+                auto pack = std::make_shared<aster::TJExpr>();
+                pack->kind = aster::TJExprKind::NewArray;
+                pack->type.name = "Object";
+                pack->type.arrayDims = 1;
+                for (int index : leaf.writeBackIndices) {
+                    auto ref = std::make_shared<aster::TJExpr>();
+                    ref->kind = aster::TJExprKind::Ref;
+                    ref->refKind = aster::TJRefKind::Name;
+                    ref->refText = leaf.captureNames[index];
+                    pack->arrayInit.push_back(ref);
+                }
+                if (!leaf.javaReturnDesc.empty()) {
+                    if (!javaValue) {
+                        javaValue =
+                            std::make_shared<aster::TJExpr>();
+                        javaValue->kind =
+                            aster::TJExprKind::Literal;
+                        javaValue->literalKind = "null";
+                        javaValue->literalText = "null";
+                    }
+                    pack->arrayInit.push_back(javaValue);
+                }
+                return pack;
+            };
+            std::function<void(aster::TJStmtPtr&)> rewrite =
+                [&](aster::TJStmtPtr& stmt) {
+                    if (!stmt) return;
+                    if (stmt->kind ==
+                        aster::TJStmtKind::Member)
+                        return;
+                    if (stmt->kind ==
+                        aster::TJStmtKind::Return) {
+                        stmt->expr = packExpr(stmt->expr);
+                        return;
+                    }
+                    for (auto& inner : stmt->stmts)
+                        rewrite(inner);
+                    rewrite(stmt->thenBranch);
+                    for (auto& branch : stmt->elseIfs)
+                        rewrite(branch.second);
+                    rewrite(stmt->elseBranch);
+                    rewrite(stmt->body);
+                    rewrite(stmt->tryBody);
+                    for (auto& catchClause : stmt->catches)
+                        rewrite(catchClause.body);
+                    rewrite(stmt->finallyBody);
+                    for (auto& switchCase : stmt->switchCases)
+                        for (auto& inner : switchCase.stmts)
+                            rewrite(inner);
+                };
+            // Deep-clone the statement tree before rewriting:
+            // leaf.stmts shares nodes with the program AST and
+            // a leaf may be lowered more than once.
+            std::function<aster::TJStmtPtr(
+                const aster::TJStmtPtr&)>
+                clone = [&](const aster::TJStmtPtr& stmt)
+                -> aster::TJStmtPtr {
+                if (!stmt) return stmt;
+                auto copy =
+                    std::make_shared<aster::TJStmt>(*stmt);
+                for (auto& inner : copy->stmts)
+                    inner = clone(inner);
+                copy->thenBranch = clone(copy->thenBranch);
+                for (auto& branch : copy->elseIfs)
+                    branch.second = clone(branch.second);
+                copy->elseBranch = clone(copy->elseBranch);
+                copy->body = clone(copy->body);
+                copy->tryBody = clone(copy->tryBody);
+                for (auto& catchClause : copy->catches)
+                    catchClause.body = clone(catchClause.body);
+                copy->finallyBody = clone(copy->finallyBody);
+                for (auto& switchCase : copy->switchCases)
+                    for (auto& inner : switchCase.stmts)
+                        inner = clone(inner);
+                for (auto& inner : copy->inits)
+                    inner = clone(inner);
+                for (auto& inner : copy->updates)
+                    inner = clone(inner);
+                copy->enhancedVar = clone(copy->enhancedVar);
+                for (auto& inner : copy->resources)
+                    inner = clone(inner);
+                return copy;
+            };
+            std::vector<aster::TJStmtPtr> cloned;
+            for (const auto& stmt : leafStmts)
+                cloned.push_back(clone(stmt));
+            leafStmts = cloned;
+            for (auto& stmt : leafStmts) rewrite(stmt);
+            auto ret = std::make_shared<aster::TJStmt>();
+            ret->kind = aster::TJStmtKind::Return;
+            ret->expr = packExpr(nullptr);
+            leafStmts.push_back(ret);
+        } else if (leaf.synthetic && leaf.writeBackIndex >= 0) {
             auto ret = std::make_shared<aster::TJStmt>();
             ret->kind = aster::TJStmtKind::Return;
             auto ref = std::make_shared<aster::TJExpr>();
@@ -20115,10 +20307,57 @@ static int p7RewriteExpr(E& e, const P7LeafGlue& glue,
     for (auto& arg : e->args) n += p7RewriteExpr(arg, glue, fn);
     return n;
 }
+static E p7PackUnpack(const std::string& packName, int index,
+                      const std::string& desc) {
+    E get(new Expr(Expr::Call));
+    get->name = "__aster_cn_t_pack_get";
+    E pack(new Expr(Expr::Var));
+    pack->name = packName;
+    get->args.push_back(std::move(pack));
+    get->args.push_back(
+        E(new Expr(Expr::Num, static_cast<uint64_t>(index))));
+    auto castTo = [](E value, Ty ty) {
+        E cast(new Expr(Expr::Cast));
+        cast->ty = ty;
+        cast->a = std::move(value);
+        return cast;
+    };
+    static const std::map<std::string, int> kIntKind = {
+        {"I", 0}, {"J", 1}, {"Z", 2},
+        {"C", 3}, {"B", 4}, {"S", 5}};
+    auto intIt = kIntKind.find(desc);
+    if (intIt != kIntKind.end()) {
+        E unbox(new Expr(Expr::Call));
+        unbox->name = "__aster_cn_t_unbox_int";
+        unbox->args.push_back(std::move(get));
+        unbox->args.push_back(E(new Expr(
+            Expr::Num, static_cast<uint64_t>(intIt->second))));
+        return castTo(std::move(unbox), p7TyOfDesc(desc));
+    }
+    if (desc == "F" || desc == "D") {
+        E unbox(new Expr(Expr::Call));
+        unbox->name = "__aster_cn_t_unbox_float";
+        unbox->args.push_back(std::move(get));
+        unbox->args.push_back(E(new Expr(
+            Expr::Num, desc == "F" ? 0 : 1)));
+        return castTo(std::move(unbox), p7TyOfDesc(desc));
+    }
+    if (desc == "Ljava/lang/String;") {
+        E conv(new Expr(Expr::Call));
+        conv->name = "__aster_cn_t_object_to_text";
+        conv->args.push_back(std::move(get));
+        return castTo(std::move(conv), Ty::string());
+    }
+    return castTo(std::move(get), Ty::Ptr);
+}
+static int p7RewriteList(std::vector<Stmt>& body,
+                         const P7LeafGlue& glue,
+                         const Function& fn);
 static int p7RewriteStmt(Stmt& stmt, const P7LeafGlue& glue,
                          const Function& fn) {
     int n = 0;
-    if (stmt.k == Stmt::Expr && glue.writeBackIndex >= 0 &&
+    if (stmt.k == Stmt::Expr && !glue.packReturn &&
+        glue.writeBackIndex >= 0 &&
         p7IsPlaceholderCall(stmt.expr, glue)) {
         stmt.k = Stmt::Assign;
         stmt.name = glue.captureNames[glue.writeBackIndex];
@@ -20135,17 +20374,66 @@ static int p7RewriteStmt(Stmt& stmt, const P7LeafGlue& glue,
     }
     n += p7RewriteExpr(stmt.expr, glue, fn);
     n += p7RewriteExpr(stmt.idx, glue, fn);
-    for (auto& inner : stmt.thenBody)
-        n += p7RewriteStmt(inner, glue, fn);
-    for (auto& inner : stmt.elseBody)
-        n += p7RewriteStmt(inner, glue, fn);
-    for (auto& inner : stmt.forInit)
-        n += p7RewriteStmt(inner, glue, fn);
-    for (auto& inner : stmt.forStep)
-        n += p7RewriteStmt(inner, glue, fn);
-    for (auto& body : stmt.caseBodies)
-        for (auto& inner : body)
-            n += p7RewriteStmt(inner, glue, fn);
+    n += p7RewriteList(stmt.thenBody, glue, fn);
+    n += p7RewriteList(stmt.elseBody, glue, fn);
+    n += p7RewriteList(stmt.forInit, glue, fn);
+    n += p7RewriteList(stmt.forStep, glue, fn);
+    for (auto& caseBody : stmt.caseBodies)
+        n += p7RewriteList(caseBody, glue, fn);
+    return n;
+}
+static int p7RewriteList(std::vector<Stmt>& body,
+                         const P7LeafGlue& glue,
+                         const Function& fn) {
+    int n = 0;
+    for (size_t i = 0; i < body.size(); i++) {
+        Stmt& stmt = body[i];
+        if (glue.packReturn &&
+            (stmt.k == Stmt::Expr || stmt.k == Stmt::Return) &&
+            p7IsPlaceholderCall(stmt.expr, glue)) {
+            bool isReturn = stmt.k == Stmt::Return;
+            std::string packName = "__aster_cn_pack_" +
+                                   std::to_string(glue.line) +
+                                   "_" + std::to_string(i);
+            std::vector<Stmt> expanded;
+            Stmt let(Stmt::Let);
+            let.name = packName;
+            let.ty = Ty::Ptr;
+            let.isPtr = true;
+            let.expr = p7GlueCall(glue, fn);
+            expanded.push_back(std::move(let));
+            for (size_t k = 0;
+                 k < glue.writeBackIndices.size(); k++) {
+                int index = glue.writeBackIndices[k];
+                Stmt assign(Stmt::Assign);
+                assign.name = glue.captureNames[index];
+                assign.expr = p7PackUnpack(
+                    packName, static_cast<int>(k),
+                    glue.captureDescs[index]);
+                expanded.push_back(std::move(assign));
+            }
+            if (isReturn) {
+                Stmt ret(Stmt::Return);
+                if (!glue.javaReturnDesc.empty())
+                    ret.expr = p7PackUnpack(
+                        packName,
+                        static_cast<int>(
+                            glue.writeBackIndices.size()),
+                        glue.javaReturnDesc);
+                expanded.push_back(std::move(ret));
+            }
+            body.erase(body.begin() +
+                       static_cast<long>(i));
+            body.insert(body.begin() + static_cast<long>(i),
+                        std::make_move_iterator(
+                            expanded.begin()),
+                        std::make_move_iterator(expanded.end()));
+            i += expanded.size() - 1;
+            n++;
+            continue;
+        }
+        n += p7RewriteStmt(body[i], glue, fn);
+    }
     return n;
 }
 
@@ -20337,7 +20625,15 @@ static std::vector<P7Peer> p7DerivePeers(
             const P7Leaf& leaf = degrade.leaves[leafIdx];
             aster::dex::DexMethod method =
                 degrade.results[leafIdx].method;
-            std::string outName = outputNameFor(leaf.member);
+            // Synthetic fragment leaves keep their p7syn name:
+            // renaming every fragment to the member name makes
+            // repeated fragments (sb.append twice, runnable.run
+            // in both branches) collide on (name, descriptor)
+            // and the later fragment's glue is dropped, leaving
+            // its placeholder external unresolved.
+            std::string outName = leaf.synthetic
+                                      ? method.name
+                                      : outputNameFor(leaf.member);
             if (outName != method.name) {
                 method.name = outName;
                 method.accessFlags =
@@ -20365,6 +20661,9 @@ static std::vector<P7Peer> p7DerivePeers(
             glue.captureNames = leaf.captureNames;
             glue.captureDescs = leaf.captureDescs;
             glue.writeBackIndex = leaf.writeBackIndex;
+            glue.writeBackIndices = leaf.writeBackIndices;
+            glue.packReturn = leaf.packReturn;
+            glue.javaReturnDesc = leaf.javaReturnDesc;
             glue.eventBody = leaf.eventBody;
             glue.throwsUnconditionally =
                 leaf.throwsUnconditionally ||
@@ -21265,10 +21564,20 @@ static std::vector<P7Peer> p7DerivePeers(
                     auto& fn = result.functions[fi];
                     if (fn.external) continue;
                     int before = rewritten;
-                    for (auto& stmt : fn.body)
-                        rewritten += p7RewriteStmt(stmt, glue, fn);
+                    rewritten +=
+                        p7RewriteList(fn.body, glue, fn);
                     if (deltaOut && rewritten > before)
                         rewrittenIndices.insert(fi);
+                }
+                if (rewritten > 0 && glue.packReturn) {
+                    conversionExternals.insert(
+                        "__aster_cn_t_pack_get");
+                    conversionExternals.insert(
+                        "__aster_cn_t_unbox_int");
+                    conversionExternals.insert(
+                        "__aster_cn_t_unbox_float");
+                    conversionExternals.insert(
+                        "__aster_cn_t_object_to_text");
                 }
                 if (rewritten == 0)
                     std::cerr
@@ -21732,7 +22041,9 @@ static std::vector<P7Peer> p7DerivePeers(
         ext.external = true;
         ext.sourceName = name;
         std::vector<Ty> params;
-        if (name == "__aster_cn_t_box_int_local" ||
+        if (name == "__aster_cn_t_pack_get")
+            params = {Ty::Ptr, Ty::I32};
+        else if (name == "__aster_cn_t_box_int_local" ||
             name == "__aster_cn_t_unbox_int")
             params = {name == "__aster_cn_t_box_int_local"
                           ? Ty::I64
@@ -23743,6 +24054,28 @@ fn __aster_cn_t_unbox_float(obj: ptr, kind: i32) : f64 {
     let r: f64 = call_double(env, target, mid, g_p7_args);
     let bad: i32 = p4_check(env);
     return r;
+}
+// Multi write-back pack element read (Object[] returned by a
+// synthetic leaf): GetObjectArrayElement is JNINativeInterface
+// index 173 (offset 1384, jni.h). Global ref so a stored
+// element stays valid across JNI entries, like box_int.
+fn __aster_cn_t_pack_get(pack: ptr, index: i32) : ptr {
+    let z: ptr = 0;
+    if (pack == z) { return z; }
+    let env: ptr = p7_env_current();
+    if (env == z) {
+        p4_show_log("p7 pack-get: no JNIEnv, null");
+        return z;
+    }
+    let target: ptr = p7_java_of_native(pack);
+    let get_elem: fn(ptr, ptr, i32) : ptr = p4_fn(env, 1384);
+    let elem: ptr = get_elem(env, target, index);
+    if (p7_exc_pending(env) != 0) {
+        p7_note_exc(env);
+        return z;
+    }
+    if (elem == z) { return z; }
+    return p7_global_ref(env, elem);
 }
 )AST";
     auto holder = [&](const std::string& name) {

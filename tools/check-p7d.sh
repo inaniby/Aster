@@ -62,7 +62,7 @@ set -eu
 # default; this suite asserts on them as host-visible evidence
 # the helpers were emitted and kept, so build with them.
 export ASTER_DEBUG_LOG=1
-# P7e: placeholder ceiling 13 (P7g; 145 at P7f) (148 at P7e, 574 at P7d; P7f member tFields fix); leaf/block totals
+# P7e: placeholder ceiling 5 (placeholder-clear; 13 at P7g, 145 at P7f) (148 at P7e, 574 at P7d; P7f member tFields fix); leaf/block totals
 # grew (1845->1997, 756->819) because synthetic mixed/event/
 # nested/operator code records now enter the inventory instead
 # of being uncounted shapes; degraded floors rose with them.
@@ -122,7 +122,7 @@ assert total == 1885, total  # P7g: extra_java real peers reclassify leaves
 assert degraded >= 1875, degraded
 assert block_total == 814, block_total
 assert block_degraded >= 807, block_degraded
-assert placeholder <= 13, placeholder
+assert placeholder <= 5, placeholder
 assert degraded_ext >= 3126, degraded_ext
 assert member_total == 700, member_total
 assert member_injected >= 689, member_injected

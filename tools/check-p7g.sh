@@ -1,7 +1,7 @@
 #!/bin/sh
 # P7g check: extra_java Java source -> DEX frontend, dependency
 # true packaging (packaged archives convert by default), await
-# pool + exception message, placeholder ceiling 170 -> 17.
+# pool + exception message, placeholder ceiling 170 -> 17 -> 3.
 #   1. extra_java 16/16 files, 55 classes, members 880/880
 #      (per-file accounting asserted), independent DEX parse
 #      (class_defs sorted, no duplicates, DrawerLayout both
@@ -11,7 +11,7 @@
 #      static import, same-package visibility.
 #   3. Conflict rules: app-priority shadow of a dependency
 #      class logged by name; platform collision fails closed.
-#   4. 79/79 program placeholder ceiling 17 with per-category
+#   4. 79/79 program placeholder ceiling 3 with per-category
 #      ceilings; extra-java 16/16 in the same table.
 #   5. All 21 dependency archives true-packaged into the demo
 #      APK: D8 converted 1938 classes (the 8 invokedynamic
@@ -212,7 +212,7 @@ grep -qi "platform" "$WORK/platform.out" \
     || { cat "$WORK/platform.out" >&2; fail "platform collision message"; }
 pass "app-priority shadow logged; platform collision fail-closed"
 
-echo "== 79/79 program placeholder ceiling 17 =="
+echo "== 79/79 program placeholder ceiling 3 =="
 find stdlib-t -name '*.t' | sort > "$WORK/files79.txt"
 [ "$(wc -l < "$WORK/files79.txt")" -eq 79 ] \
     || fail "stdlib-t file count != 79"
@@ -237,22 +237,22 @@ m = re.search(
     r"notes=107 code-degraded=(\d+)/1962 "
     r"code-degraded-external=(\d+) code-block-degraded=(\d+)/849 "
     r"code-member-injected=(\d+)/739 anon-classes=(\d+) "
-    r"lambda-classes=4 code-synthetic-degraded=(\d+)/250 "
+    r"lambda-classes=6 code-synthetic-degraded=(\d+)/250 "
     r"embedded-inline=41 await-sync=17 "
     r"embedded-network-inline=0 "
     r"prefix-suffix-consumed=21/21", text)
 assert m, "79 summary line mismatch"
 g = list(map(int, m.groups()))
 placeholder = g[2]
-assert placeholder <= 17, placeholder
+assert placeholder <= 3, placeholder
 assert g[5] >= 1953 and g[7] >= 840 and g[8] >= 728, g
 assert g[10] >= 239, g
 for line, ceilings in (
     ("code-leaf-categories", {
-        "unresolved-method": 2, "unresolved-name": 7}),
+        "unresolved-method": 2, "unresolved-name": 0}),
     ("code-block-categories", {
-        "t-field": 1, "unresolved-method": 1,
-        "unresolved-name": 4, "write-back-multi": 3}),
+        "t-field": 0, "unresolved-method": 0,
+        "unresolved-name": 1, "write-back-multi": 0}),
     ("code-member-categories", {
         "class-level-statement": 9, "register-overflow": 2}),
 ):
@@ -267,7 +267,7 @@ assert "extra-java files=16/16 classes=55 members=880/880 " \
        "failures=0 conflicts=0" in text
 print("79/79 placeholder", placeholder)
 PYEOF
-pass "79/79 placeholder ceiling 17 (was 170)"
+pass "79/79 placeholder ceiling 3 (was 17, placeholder-clear)"
 
 echo "== demo dual-carrier APKs =="
 for carrier in activity native; do
