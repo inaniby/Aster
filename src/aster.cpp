@@ -29801,34 +29801,134 @@ let g_p4_class_cache_refs: u8[64] = 0;
 // noted here (carrier Activity, peer slot refs, leaf ptr
 // returns, conversion global refs, Java->native forwarding
 // arguments, submit/runnable/class-of/exception refs).
-// Direct-mapped 1024 slots (4096 until 2026-12-14; the live
-// set is the carrier, retained peer slot refs and in-flight
-// leaf/conversion refs -- dozens, not thousands): a collision
-// evicts, which only downgrades resolution to the carrier
-// fallback or a fail-closed log -- never to probing an
-// untrusted pointer. An unnoted value is treated as a native
-// half, full stop.
-let g_p7_known_refs: u8[8192] = 0;
-fn p7_known_slot(ref: ptr) : i32 {
-    let h: i64 = i64(ref) / 16;
-    h = h % 1024;
-    if (h < 0) { h = h + 1024; }
-    return i32(h) * 8;
+// Exact open-addressing set (device 2026-12-17, object-array
+// probe Toast never appeared): the previous direct-mapped
+// 1024 slots keyed (ref/16)%1024 assumed eviction "only
+// downgrades resolution to the carrier fallback or a
+// fail-closed log", but ART reference values are dense
+// encodings, not heap pointers -- a global ref is
+// (index<<5)|(serial<<2)|2 (platform/art
+// indirect_reference_table.h EncodeIndirectRef), so its old
+// slot was 2*index mod 1024, and a local ref is a 4-byte
+// entry table address|1 (jni/local_reference_table.h
+// LrtEntry = CompressedReference). A later note therefore
+// evicted a live 对象[] element global ref, the
+// 对象[]->对象 conversion failed closed to null, 还原
+// became null and 还原[0] segfaulted before the Toast. A
+// noted ref must never be evicted: probe on collision and
+// grow (double, rehash, publish by one pointer store) at
+// 50% load. The set only grows, like the global refs it
+// tracks (arena/no-free model); a stale entry for a deleted
+// local ref can only make a reused local-ref value read as
+// known, and that value is then again a live jobject.
+// Header layout: [cap i64][count i64][cap slots]; the
+// static table's zero cap means the initial 1024 slots.
+// Unsynchronized like the direct-mapped form it replaces:
+// a concurrent note/is-known race can miss a just-noted ref
+// (fail-closed), never probe an untrusted pointer, and the
+// grow publish is a single pointer store so a reader always
+// sees one complete table.
+extern fn malloc(size: i64) : ptr;
+let g_p7_known_refs: u8[8208] = 0;
+let g_p7_known_table: ptr = ptr(0);
+fn p7_known_header() : ptr {
+    let z: ptr = 0;
+    if (g_p7_known_table != z) { return g_p7_known_table; }
+    return g_p7_known_refs;
+}
+fn p7_known_cap(header: ptr) : i64 {
+    let cap: i64 = load_i64(header);
+    if (cap == 0) { return 1024; }
+    return cap;
+}
+fn p7_known_hash(ref: ptr, cap: i64) : i64 {
+    let h: i64 = i64(ref);
+    h = h ^ (h >> 33);
+    h = h * 1099511628211;
+    h = h ^ (h >> 29);
+    let slot: i64 = h % cap;
+    if (slot < 0) { slot = slot + cap; }
+    return slot;
+}
+fn p7_known_contains(header: ptr, cap: i64, ref: ptr) : i32 {
+    let z: ptr = 0;
+    let slot: i64 = p7_known_hash(ref, cap);
+    let i: i64 = 0;
+    while (i < cap) {
+        let cur: ptr = load_ptr(header + 16 + i32(slot * 8));
+        if (cur == ref) { return 1; }
+        if (cur == z) { return 0; }
+        slot = slot + 1;
+        if (slot >= cap) { slot = 0; }
+        i = i + 1;
+    }
+    return 0;
+}
+fn p7_known_insert(header: ptr, cap: i64, ref: ptr) : void {
+    let z: ptr = 0;
+    let slot: i64 = p7_known_hash(ref, cap);
+    let i: i64 = 0;
+    while (i < cap) {
+        let cur: ptr = load_ptr(header + 16 + i32(slot * 8));
+        if (cur == ref) { return; }
+        if (cur == z) {
+            *(header + 16 + i32(slot * 8)) = ref;
+            return;
+        }
+        slot = slot + 1;
+        if (slot >= cap) { slot = 0; }
+        i = i + 1;
+    }
+    // Full table (only after a failed grow under OOM): legacy
+    // eviction at the hash slot rather than losing the note.
+    *(header + 16 + i32(p7_known_hash(ref, cap) * 8)) = ref;
+}
+fn p7_known_grow(header: ptr, cap: i64, count: i64) : ptr {
+    let z: ptr = 0;
+    let new_cap: i64 = cap * 2;
+    let fresh: ptr = malloc(16 + new_cap * 8);
+    if (fresh == z) { return header; }
+    store_i64(fresh, new_cap);
+    store_i64(fresh + 8, count);
+    let i: i64 = 0;
+    while (i < new_cap) {
+        *(fresh + 16 + i32(i * 8)) = z;
+        i = i + 1;
+    }
+    i = 0;
+    while (i < cap) {
+        let ref: ptr = load_ptr(header + 16 + i32(i * 8));
+        if (ref != z) {
+            p7_known_insert(fresh, new_cap, ref);
+        }
+        i = i + 1;
+    }
+    g_p7_known_table = fresh;
+    return fresh;
 }
 fn p7_note_known_ref(ref: ptr) : ptr {
     let z: ptr = 0;
-    if (ref != z) {
-        *(g_p7_known_refs + p7_known_slot(ref)) = ref;
+    if (ref == z) { return ref; }
+    let header: ptr = p7_known_header();
+    let cap: i64 = p7_known_cap(header);
+    if (p7_known_contains(header, cap, ref) != 0) {
+        return ref;
     }
+    let count: i64 = load_i64(header + 8);
+    if ((count + 1) * 2 > cap) {
+        header = p7_known_grow(header, cap, count);
+        cap = p7_known_cap(header);
+        count = load_i64(header + 8);
+    }
+    p7_known_insert(header, cap, ref);
+    store_i64(header + 8, count + 1);
     return ref;
 }
 fn p7_is_known_ref(ref: ptr) : i32 {
     let z: ptr = 0;
     if (ref == z) { return 0; }
-    if (load_ptr(g_p7_known_refs + p7_known_slot(ref)) == ref) {
-        return 1;
-    }
-    return 0;
+    let header: ptr = p7_known_header();
+    return p7_known_contains(header, p7_known_cap(header), ref);
 }
 fn p4_log(msg: ptr) : void { let r: i32 = __android_log_print(4, "AsterP4", msg); }
 // Signed decimal i32 -> text in a rotating 16-slot buffer (the

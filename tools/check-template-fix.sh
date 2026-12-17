@@ -70,12 +70,31 @@
 #      (leaf pack/return + element copy-back, forwarding/
 #      accessor/event), plus 对象[] <-> 对象 slot conversion
 #      for the arraycopy shape; only known refs probed.
+#   8. Known-ref registry exactness (device 2026-12-17: the
+#      section-7 probe's long Toast never appeared): the
+#      registry was direct-mapped 1024 slots keyed
+#      (ref/16)%1024, but ART reference values are dense
+#      encodings -- global refs are (index<<5)|(serial<<2)|2
+#      (small integers, slot = 2*index mod 1024) and local
+#      refs are 4-byte-entry table addresses -- so a later
+#      note could evict a live element global ref, the
+#      对象[]->对象 conversion then failed closed to null,
+#      还原 became null and 还原[0] segfaulted before the
+#      Toast. Fix: exact open-addressing set, growable, a
+#      noted ref is never evicted. Host assertion: fake-JNI
+#      harness (tools/fake-jni-object-array.c, ART ref
+#      encoding) runs the section-7 event from the built
+#      .so under qemu across global-base/pre-note settings
+#      and requires the exact Toast text; the pre-fix
+#      binary's .so crashes with no Toast at GLOBAL_BASE=0
+#      (ASTER_OLD_KNOWNREF below).
 # Env: ASTER (default build/aster; built under flock if
 # missing), ASTER_OLD (optional pre-fix binary for 1-4),
 # ASTER_OLD_CTX (optional pre-Context-fix binary for 5),
 # ASTER_OLD_ISINST (optional pre-round-3 binary for 6),
 # ASTER_OLD_OBJARRAY (optional pre-array-crossing binary
-# for 7).
+# for 7), ASTER_OLD_KNOWNREF (optional pre-registry-fix
+# binary for 8).
 set -eu
 # Release log strip (R10) removes diagnostic log strings by
 # default; this suite asserts on them as host-visible evidence
@@ -839,6 +858,68 @@ for carrier in activity native; do
     pass "object-array conversion linked ($carrier)"
 done
 
+# --- 8. known-ref registry exactness (fake-JNI event run) ----------
+# Runs the section-7 event from the built .so under qemu with
+# ART-encoded reference values (tools/fake-jni-object-array.c).
+# GLOBAL_BASE=0 / 512 are the settings where the old
+# direct-mapped registry evicted a live element ref and the
+# event segfaulted on 还原[0] before the Toast.
+if command -v aarch64-linux-gnu-gcc >/dev/null 2>&1 && \
+   [ -x /usr/bin/qemu-aarch64 ] && \
+   [ -e /usr/aarch64-linux-gnu/lib/libc.so.6 ]; then
+    mkdir -p "$WORK/fakejni-stubs"
+    cat > "$WORK/fakejni-logstub.c" <<'EOF'
+#include <stdio.h>
+#include <stdarg.h>
+int __android_log_print(int prio, const char *tag, const char *fmt, ...) {
+    va_list ap; va_start(ap, fmt);
+    fprintf(stderr, "[log %s] ", tag);
+    vfprintf(stderr, fmt, ap);
+    fprintf(stderr, "\n");
+    va_end(ap);
+    (void)prio;
+    return 0;
+}
+EOF
+    aarch64-linux-gnu-gcc -shared -fPIC \
+        -o "$WORK/fakejni-stubs/liblog.so" "$WORK/fakejni-logstub.c"
+    ln -sf /usr/aarch64-linux-gnu/lib/libc.so.6 \
+        "$WORK/fakejni-stubs/libc.so"
+    ln -sf /usr/aarch64-linux-gnu/lib/libdl.so.2 \
+        "$WORK/fakejni-stubs/libdl.so"
+    aarch64-linux-gnu-gcc -O1 -Wall -Wextra \
+        -o "$WORK/fake-jni-object-array" \
+        "$REPO/tools/fake-jni-object-array.c" -ldl
+    for carrier in activity native; do
+        python3 - "$WORK/object-array-$carrier.apk" \
+            "$WORK/object-array-$carrier.so" <<'PYEOF8'
+import sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+open(sys.argv[2], "wb").write(z.read("lib/arm64-v8a/libtpl.so"))
+PYEOF8
+        for cfg in "GLOBAL_BASE=0" "GLOBAL_BASE=512" \
+                   "GLOBAL_BASE=1000" "GLOBAL_BASE=37 PRE_NOTES=57" \
+                   "GLOBAL_BASE=1000 PRE_NOTES=400"; do
+            if ! env $cfg /usr/bin/qemu-aarch64 \
+                    -L /usr/aarch64-linux-gnu \
+                    -E LD_LIBRARY_PATH="$WORK/fakejni-stubs" \
+                    "$WORK/fake-jni-object-array" \
+                    "$WORK/object-array-$carrier.so" \
+                    > "$WORK/fakejni-$carrier.out" 2>&1; then
+                cat "$WORK/fakejni-$carrier.out"
+                fail "fake-jni object-array event $carrier $cfg"
+            fi
+            grep -q "PASS: toast exact" \
+                "$WORK/fakejni-$carrier.out" \
+                || { cat "$WORK/fakejni-$carrier.out"; \
+                     fail "fake-jni toast text $carrier $cfg"; }
+        done
+        pass "known-ref registry exact: object-array Toast under ART ref encoding ($carrier)"
+    done
+else
+    echo "SKIP: fake-jni object-array run (aarch64 gcc/qemu/sysroot missing)"
+fi
+
 # --- old-fail ---------------------------------------------------------
 if [ -n "${ASTER_OLD:-}" ]; then
     if "$ASTER_OLD" build-t --so "$WORK/await-void.t" \
@@ -967,5 +1048,42 @@ if [ -n "${ASTER_OLD_OBJARRAY:-}" ]; then
             || fail "old object-array crash shape $carrier"
     done
     pass "old-fail: object-array raw native-array pack on pre-fix binary (both carriers)"
+fi
+# --- old-fail: known-ref registry (pre-fix binary) ------------------
+if [ -n "${ASTER_OLD_KNOWNREF:-}" ]; then
+    "$ASTER_OLD_KNOWNREF" build-t-apk --carrier activity \
+        --export-all --placeholder-externals \
+        --runtime-dir "$REPO/src/runtime" \
+        --package com.example.objectarray --label objectarray \
+        --so-name tpl "$WORK/object-array.t" \
+        -o "$WORK/object-array-knownref-old.apk" \
+        > "$WORK/object-array-knownref-old.out" 2>&1 \
+        || { cat "$WORK/object-array-knownref-old.out"; \
+             fail "old known-ref build"; }
+    if [ -x "$WORK/fake-jni-object-array" ]; then
+        python3 - "$WORK/object-array-knownref-old.apk" \
+            "$WORK/object-array-knownref-old.so" <<'PYEOF9'
+import sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+open(sys.argv[2], "wb").write(z.read("lib/arm64-v8a/libtpl.so"))
+PYEOF9
+        if env GLOBAL_BASE=0 /usr/bin/qemu-aarch64 \
+                -L /usr/aarch64-linux-gnu \
+                -E LD_LIBRARY_PATH="$WORK/fakejni-stubs" \
+                "$WORK/fake-jni-object-array" \
+                "$WORK/object-array-knownref-old.so" \
+                > "$WORK/fakejni-knownref-old.out" 2>&1; then
+            cat "$WORK/fakejni-knownref-old.out"
+            fail "old known-ref registry must fail the object-array event at GLOBAL_BASE=0"
+        fi
+        if grep -q "PASS: toast exact" \
+                "$WORK/fakejni-knownref-old.out"; then
+            cat "$WORK/fakejni-knownref-old.out"
+            fail "old known-ref registry unexpectedly shows the Toast"
+        fi
+        pass "old-fail: direct-mapped known-ref registry loses the object-array Toast (pre-fix binary)"
+    else
+        echo "SKIP: old known-ref fake-jni run (harness not built)"
+    fi
 fi
 echo "check-template-fix: ALL PASS"
