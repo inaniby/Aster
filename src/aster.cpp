@@ -15216,6 +15216,20 @@ static void cacheDeser(CacheReader& r, aster::binding::InnerClass& c) {
     c.accessFlags = static_cast<uint16_t>(r.u32());
 }
 static void cacheSer(CacheWriter& w,
+                     const aster::binding::BootstrapMethod& b) {
+    w.u32(b.methodRef);
+    w.u32(static_cast<uint32_t>(b.arguments.size()));
+    for (uint16_t arg : b.arguments) w.u32(arg);
+}
+static void cacheDeser(CacheReader& r,
+                       aster::binding::BootstrapMethod& b) {
+    b.methodRef = static_cast<uint16_t>(r.u32());
+    uint32_t count = r.count();
+    if (r.ok) b.arguments.reserve(count);
+    for (uint32_t i = 0; i < count && r.ok; i++)
+        b.arguments.push_back(static_cast<uint16_t>(r.u32()));
+}
+static void cacheSer(CacheWriter& w,
                      const aster::binding::ClassFile& c) {
     w.str(c.binaryName);
     w.str(c.superName);
@@ -15240,6 +15254,9 @@ static void cacheSer(CacheWriter& w,
     w.strRaw(c.origin);
     w.boolean(c.packaged);
     w.str(c.archivePath);
+    // Appended for the invokedynamic desugar; old payloads fail
+    // the reader's done() check and fall back to a cold re-read.
+    cacheSer(w, c.bootstrapMethods);
 }
 static void cacheDeser(CacheReader& r, aster::binding::ClassFile& c) {
     c.binaryName = r.str();
@@ -15262,6 +15279,7 @@ static void cacheDeser(CacheReader& r, aster::binding::ClassFile& c) {
     c.origin = r.str();
     c.packaged = r.boolean();
     c.archivePath = r.str();
+    cacheDeser(r, c.bootstrapMethods);
 }
 static void cacheSer(CacheWriter& w, const aster::binding::REntry& e) {
     w.str(e.kind);
@@ -16614,6 +16632,8 @@ static bool residentIngestPayload(TResidentStore& store,
             converted.stats.convertedMethods = reader.u32();
             converted.stats.excludedClasses = reader.u32();
             converted.stats.excludedMethods = reader.u32();
+            converted.stats.syntheticClasses = reader.u32();
+            converted.stats.invokedynamicSites = reader.u32();
             cacheDeser(reader, converted.excludedClassNames);
             ok = reader.done();
         }
@@ -25725,7 +25745,7 @@ static int runBuildTApk(int argc,char**argv){
             if(!hash.empty()){
                 keyOut=tapkCache.keyFor("archive",
                     path+"|"+(packaged?"packaged":"compile-only")+
-                    "|"+hash);
+                    "|"+hash+"|bootstrap-v1");
                 std::string bodyKey=tapkCache.keyFor(
                     "archive-body",keyOut);
                 // Resident daemon: live archive shell from the
@@ -27402,8 +27422,9 @@ static int runBuildTApk(int argc,char**argv){
         // because convertArchivesToDex only converts packaged
         // classes). App-priority: dependency copies of
         // extra_java / peer / carrier classes stay out, each
-        // exclusion logged by name below; the 8 invokedynamic
-        // classes are excluded by name inside the converter.
+        // exclusion logged by name below. invokedynamic sites in
+        // dependency classes are desugared inside the converter
+        // (synthetic lambda classes / StringBuilder chains).
         aster::binding::D8Options d8Options;
         d8Options.jobs=tapkJobsCapped();
         d8Options.excludedClasses=extraJava.definedBinaries;
@@ -27423,8 +27444,7 @@ static int runBuildTApk(int argc,char**argv){
                 for(const std::string& name:
                         d8Options.excludedClasses)
                     material+="|exclude:"+name;
-                material+=d8Options.excludeInvokedynamic
-                    ?"|exclude-invokedynamic":"|keep-invokedynamic";
+                material+="|invokedynamic-desugar-v1";
                 if(cacheable){
                     d8Key=tapkCache.keyFor("d8",material);
                     d8CacheKey=d8Key;
@@ -27483,6 +27503,8 @@ static int runBuildTApk(int argc,char**argv){
                     writer.u32(converted.stats.convertedMethods);
                     writer.u32(converted.stats.excludedClasses);
                     writer.u32(converted.stats.excludedMethods);
+                    writer.u32(converted.stats.syntheticClasses);
+                    writer.u32(converted.stats.invokedynamicSites);
                     cacheSer(writer,converted.excludedClassNames);
                     payload+=writer.buf;
                     tapkCache.store("d8",d8Key,payload);
@@ -27492,7 +27514,11 @@ static int runBuildTApk(int argc,char**argv){
         std::cerr<<"aster build-t-apk: D8 subset converted "
                  <<converted.stats.convertedClasses<<" classes / "
                  <<converted.stats.convertedMethods<<" methods, excluded "
-                 <<converted.stats.excludedClasses<<" classes\n";
+                 <<converted.stats.excludedClasses<<" classes, "
+                 <<converted.stats.syntheticClasses
+                 <<" synthetic lambda classes ("
+                 <<converted.stats.invokedynamicSites
+                 <<" invokedynamic sites desugared)\n";
         for(const auto& name:converted.excludedClassNames)
             std::cerr<<"aster build-t-apk: D8 excluded "<<name
                      <<"\n";

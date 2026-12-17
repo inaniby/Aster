@@ -3,6 +3,7 @@
 // Exceptions, SourceFile, InnerClasses, EnclosingMethod, and runtime
 // visible/invisible annotations (incl. parameter annotations and
 // annotation defaults) converted to the DEX annotation model.
+// BootstrapMethods is kept for the D8 invokedynamic desugar.
 // Modified UTF-8 is decoded to standard UTF-8 (surrogate pairs joined,
 // the two-byte NUL becomes a real NUL).
 #include "binding/binding_internal.h"
@@ -503,6 +504,18 @@ struct Parser {
                 cls.annotations.insert(cls.annotations.end(),
                     std::make_move_iterator(anns.begin()),
                     std::make_move_iterator(anns.end()));
+            } else if (name == "BootstrapMethods") {
+                uint16_t count = r.u2();
+                cls.bootstrapMethods.reserve(count);
+                for (uint16_t i = 0; i < count; ++i) {
+                    BootstrapMethod bsm;
+                    bsm.methodRef = r.u2();
+                    uint16_t argCount = r.u2();
+                    bsm.arguments.reserve(argCount);
+                    for (uint16_t j = 0; j < argCount; ++j)
+                        bsm.arguments.push_back(r.u2());
+                    cls.bootstrapMethods.push_back(std::move(bsm));
+                }
             } else if (name == "Synthetic") {
                 cls.accessFlags |= 0x1000;
             } else {

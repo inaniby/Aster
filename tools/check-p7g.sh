@@ -14,11 +14,12 @@
 #   4. 79/79 program placeholder ceiling 17 with per-category
 #      ceilings; extra-java 16/16 in the same table.
 #   5. All 21 dependency archives true-packaged into the demo
-#      APK: D8 converted 1930 classes, the 8 invokedynamic
-#      classes excluded by name, verify-t-apk PASS,
-#      independent DEX parse (1933 class_defs, sorted, no
-#      duplicates, excluded absent, extra_java + dependency
-#      classes present); dexdump cross-check when present.
+#      APK: D8 converted 1938 classes (the 8 invokedynamic
+#      classes included, 21 sites desugared to 21 synthetic
+#      lambda classes), verify-t-apk PASS, independent DEX
+#      parse (1962 class_defs, sorted, no duplicates,
+#      extra_java + dependency + synthetic classes present);
+#      dexdump cross-check when present.
 #   6. Demo dual-carrier APKs （安卓窗口/安卓原生窗口）:
 #      build + verify, bootstrap probe purity (throw/async
 #      leaves not called, simulated score 313 = sum 3 * 100 +
@@ -278,10 +279,14 @@ for carrier in activity native; do
         || { cat "$WORK/apk-$carrier.log" >&2; fail "demo $carrier build"; }
     grep -q "extra-java compiled 1/1 files, 1 classes, members 13/13" \
         "$WORK/apk-$carrier.log" || fail "demo extra-java compile"
-    grep -q "D8 subset converted 874 classes" \
+    grep -q "D8 subset converted 875 classes" \
         "$WORK/apk-$carrier.log" || fail "demo dependency D8 conversion"
-    grep -q "D8 excluded androidx/core/widget/ContentLoadingProgressBar" \
-        "$WORK/apk-$carrier.log" || fail "demo invokedynamic exclusion log"
+    grep -q "synthetic lambda classes" \
+        "$WORK/apk-$carrier.log" || fail "demo invokedynamic desugar log"
+    if grep -q "D8 excluded androidx/core/widget/ContentLoadingProgressBar" \
+        "$WORK/apk-$carrier.log"; then
+        fail "ContentLoadingProgressBar still excluded"
+    fi
     "$ASTER" verify-t-apk --hal-target "$hal_target" \
         --hal-manifest "targets/$hal_target.mk" \
         "$WORK/p7-extra-$carrier.apk" >"$WORK/verify-$carrier.out" \
@@ -332,7 +337,7 @@ done
 [ "$(find 依赖库 -name '*.aar' -o -name '*.jar' | wc -l)" -eq 21 ] \
     || fail "dependency archive count != 21"
 # --no-dex-gc: this fixture measures D8 conversion completeness
-# (1930 converted classes all present); dex-gc pruning of the
+# (1938 converted classes + 21 synthetics all present); dex-gc pruning of the
 # unreachable ones is check-gc-sections section 6.
 # shellcheck disable=SC2086
 "$ASTER" build-t-apk --carrier activity --no-dex-gc \
@@ -341,7 +346,7 @@ done
     examples/p7-extra-demo/main.t \
     -o "$WORK/p7-alldeps.apk" >"$WORK/alldeps.log" 2>&1 \
     || { cat "$WORK/alldeps.log" >&2; fail "all-deps build"; }
-grep -q "D8 subset converted 1930 classes / 17258 methods, excluded 9 classes" \
+grep -q "D8 subset converted 1938 classes / 17487 methods, excluded 1 classes, 21 synthetic lambda classes (21 invokedynamic sites desugared)" \
     "$WORK/alldeps.log" || { grep D8 "$WORK/alldeps.log" >&2; fail "all-deps D8 counts"; }
 # shellcheck disable=SC2016 # $ in class names is literal
 for name in \
@@ -353,16 +358,17 @@ for name in \
   androidx/drawerlayout/widget/DrawerLayout \
   'androidx/drawerlayout/widget/DrawerLayout$Api33Impl' \
   'androidx/drawerlayout/widget/DrawerLayout$ViewDragCallback'; do
-    grep -qF "D8 excluded $name" "$WORK/alldeps.log" \
-        || fail "invokedynamic exclusion not logged: $name"
+    if grep -qF "D8 excluded $name" "$WORK/alldeps.log"; then
+        fail "invokedynamic class still excluded: $name"
+    fi
 done
 "$ASTER" verify-t-apk --hal-target android-activity-aarch64 \
     --hal-manifest targets/android-activity-aarch64.mk \
     "$WORK/p7-alldeps.apk" >"$WORK/alldeps-verify.out" \
     || { cat "$WORK/alldeps-verify.out" >&2; fail "all-deps verify"; }
-grep -q "dex-classes=1933" "$WORK/alldeps-verify.out" \
+grep -q "dex-classes=1962" "$WORK/alldeps-verify.out" \
     || fail "all-deps dex class count"
-pass "21 archives: 1930 converted, 8 invokedynamic excluded by name, verify PASS"
+pass "21 archives: 1938 converted, 8 invokedynamic classes desugared (21 synthetic lambdas), verify PASS"
 
 echo "== independent DEX parse (format-spec offsets) =="
 cat > "$WORK/dex-check.py" <<'PYEOF'
@@ -437,7 +443,7 @@ print("shapes.dex classes", order)
 # pruned register-group code, no reference remains;
 # all-deps above builds --no-dex-gc for conversion completeness)
 for path, want_count in ((sys.argv[3], 182), (sys.argv[4], 182),
-                         (sys.argv[5], 1933)):
+                         (sys.argv[5], 1962)):
     z = zipfile.ZipFile(path)
     dex_names = [n for n in z.namelist() if n.endswith(".dex")]
     all_order = []
@@ -449,8 +455,24 @@ for path, want_count in ((sys.argv[3], 182), (sys.argv[4], 182),
     for want in ("Lcom/Meng/decoration/GridSpaceItemDecoration;",
                  "Landroidx/collection/ArrayMap;"):
         assert want in all_order, (path, want)
-    assert "Landroidx/core/widget/ContentLoadingProgressBar;" \
-        not in all_order, path
+    if want_count == 1962:
+        # All-deps (--no-dex-gc): the formerly excluded
+        # invokedynamic classes and their synthetic lambdas ship.
+        for want in (
+            "Landroidx/core/widget/ContentLoadingProgressBar;",
+            "Landroidx/core/widget/ContentLoadingProgressBar$$ExternalSyntheticLambda0;",
+            "Landroidx/drawerlayout/widget/DrawerLayout;",
+            "Landroidx/drawerlayout/widget/DrawerLayout$$ExternalSyntheticLambda2;",
+            "Landroidx/constraintlayout/core/state/Transition$$ExternalSyntheticLambda7;",
+        ):
+            assert want in all_order, (path, want)
+        synthetics = [c for c in all_order
+                      if "$$ExternalSyntheticLambda" in c]
+        assert len(synthetics) == 21, (path, synthetics)
+    else:
+        # Demo (dex-gc): unreachable, pruned with its lambdas.
+        assert "Landroidx/core/widget/ContentLoadingProgressBar;" \
+            not in all_order, path
     so = [n for n in z.namelist() if n.endswith(".so")][0]
     data = z.read(so)
     for needle in (b"TD-P7G PASS score=", b"TD-P7G FAIL score=",

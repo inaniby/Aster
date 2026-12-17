@@ -52,6 +52,14 @@ struct ClassMethod {
     std::optional<MethodCode> code;
 };
 
+// One BootstrapMethods attribute entry (JVMS §4.7.23): a
+// MethodHandle constant-pool index plus loadable-constant
+// argument indexes. Consumed by the D8 invokedynamic desugar.
+struct BootstrapMethod {
+    uint16_t methodRef = 0;
+    std::vector<uint16_t> arguments;
+};
+
 struct InnerClass {
     std::string innerName, outerName, simpleName;  // binary names; may be empty
     uint16_t accessFlags = 0;
@@ -66,6 +74,7 @@ struct ClassFile {
     std::vector<ClassMethod> methods;
     std::vector<dex::DexAnnotation> annotations;
     std::vector<InnerClass> innerClasses;
+    std::vector<BootstrapMethod> bootstrapMethods;
     // EnclosingMethod attribute, when present (anonymous/local classes).
     std::string enclosingClass, enclosingMethodName, enclosingMethodDescriptor;
     std::string sha256;       // hex digest of the raw .class bytes
