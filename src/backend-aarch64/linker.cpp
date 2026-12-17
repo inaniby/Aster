@@ -6035,7 +6035,12 @@ void linkObjects(const std::vector<std::string>& inputs,const std::string& outpu
     std::vector<uint8_t> mergedText,mergedData,mergedRodata;uint64_t mergedBss=0;
     // v0.23.51-dev: the thread-local block — one copy per thread, placed in a
     // PT_TLS segment. Every input object's .tdata is concatenated in link order.
-    std::vector<uint8_t> mergedTls;uint64_t maxTlsAlign=16,mergedTbss=0;
+    // An interpreter-loaded ARM64 PIE is loaded by bionic on Android, which
+    // refuses a PT_TLS segment aligned below 64 bytes ("TLS segment is
+    // underaligned: alignment is 16, needs to be at least 64 for ARM64").
+    // Raise the layout floor before tlsVaddr is computed so p_align, the
+    // segment address/offset, and .tdata/.tbss sh_addralign all agree.
+    std::vector<uint8_t> mergedTls;uint64_t maxTlsAlign=interp.empty()?16:64,mergedTbss=0;
     // -g: each input object carries its own DWARF line program, so they are
     // concatenated (one unit per object) and every address in each is then
     // raised to that object's final text virtual address.

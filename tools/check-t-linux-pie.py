@@ -4,7 +4,8 @@
 Derived from the ELF64 spec and bionic linker requirements, not from
 the emitter: ET_DYN, PT_INTERP=/system/bin/linker64, PT_PHDR,
 PT_DYNAMIC with DT_GNU_HASH/DT_STRTAB/DT_SYMTAB/DT_FLAGS_1(PIE) and
-no DT_NEEDED/DT_TEXTREL, PT_LOAD p_align>=16384 with vaddr==offset
+no DT_NEEDED/DT_TEXTREL, PT_TLS (when present) p_align>=64 with its
+address/offset aligned for ARM64 bionic, PT_LOAD p_align>=16384 with vaddr==offset
 (mod align), entry inside an executable PT_LOAD, .interp/.dynamic
 sections agreeing with the program headers.
 Usage: check-t-linux-pie.py [--static] <elf>
@@ -41,6 +42,16 @@ for _, flags, off, vaddr, filesz, memsz, align in loads:
     assert filesz <= memsz
 assert any(f & 1 and v <= e_entry < v + m for _, f, _, v, _, m, _ in loads), \
     "entry not inside an executable PT_LOAD"
+for _, _, off, vaddr, filesz, memsz, align in by_type.get(7, []):  # PT_TLS
+    assert filesz <= memsz, "PT_TLS p_filesz exceeds p_memsz"
+    assert align and align & (align - 1) == 0, f"PT_TLS p_align={align} is not a power of two"
+    assert vaddr % align == off % align, "PT_TLS vaddr/offset congruence broken"
+    if not static:
+        # Bionic on ARM64 rejects the whole image below this floor, even
+        # when every TLS variable itself needs only 16-byte alignment.
+        assert align >= 64, f"PT_TLS p_align={align} < 64 (ARM64 bionic minimum)"
+        assert vaddr % align == 0 and off % align == 0, \
+            "PT_TLS address/offset is not aligned to p_align"
 if static:
     assert 3 not in by_type, "static PIE must have no PT_INTERP"
 else:
@@ -97,6 +108,12 @@ for want in (".dynamic", ".dynsym", ".dynstr", ".gnu.hash", ".text"):
 if not static:
     assert ".interp" in names, "missing section .interp"
     assert names[".interp"][4] == off and names[".interp"][5] == filesz
+    for tls_name in (".tdata", ".tbss"):
+        if tls_name in names:
+            sec = names[tls_name]
+            assert sec[8] >= 64, f"{tls_name} sh_addralign={sec[8]} < 64 (ARM64 bionic minimum)"
+            assert sec[3] % sec[8] == 0 and sec[4] % sec[8] == 0, \
+                f"{tls_name} address/offset is not aligned to sh_addralign"
 if nrela:
     assert ".rela.dyn" in names, "missing section .rela.dyn"
     assert names[".rela.dyn"][3] == tags[7] and names[".rela.dyn"][5] == tags[8]
