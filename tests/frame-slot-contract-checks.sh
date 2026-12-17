@@ -494,14 +494,14 @@ mutate(){ # <label> <old> <new> [expected occurrences]
     printf '  %-52s %s\n' "$1" 'caught'; bump
 }
 mutate 'm1: storeVarT F64 immediate reverts to slot*8' \
-    '0xfd0003e0u|(uint32_t(slot)<<10)' \
-    '0xfd0003e0u|(uint32_t(slot*8)<<10)'
+    '0xfd0003e0u|(uint32_t(slot)<<10)|uint32_t(reg)' \
+    '0xfd0003e0u|(uint32_t(slot*8)<<10)|uint32_t(reg)'
 mutate 'm2: loadVarT F64 immediate reverts to slot*8' \
-    '0xfd4003e0u|(uint32_t(slot)<<10)' \
-    '0xfd4003e0u|(uint32_t(slot*8)<<10)'
+    '0xfd4003e0u|(uint32_t(slot)<<10)|uint32_t(reg)' \
+    '0xfd4003e0u|(uint32_t(slot*8)<<10)|uint32_t(reg)'
 mutate 'm3: storeVarT F64 immediate takes the f32 scale' \
-    '0xfd0003e0u|(uint32_t(slot)<<10)' \
-    '0xfd0003e0u|(uint32_t(slot*2)<<10)'
+    '0xfd0003e0u|(uint32_t(slot)<<10)|uint32_t(reg)' \
+    '0xfd0003e0u|(uint32_t(slot*2)<<10)|uint32_t(reg)'
 mutate 'm4: compact frames stop checking the 8191 bound' \
     'if(want<=8191u){' \
     'if(true){' 2
