@@ -2328,6 +2328,19 @@ void verifyDexInto(Checker& ck, const std::vector<uint8_t>& bytes,
                     bad("enum class superclass is not "
                         "java/lang/Enum: " + defined.superBinary);
                 for (const auto& m : defined.methods) {
+                    // DEX access_flags table: ACC_SYNCHRONIZED
+                    // (0x20) is only valid for native methods;
+                    // a bodied/abstract synchronized method must
+                    // carry ACC_DECLARED_SYNCHRONIZED (0x20000)
+                    // with explicit monitor-enter/exit, or ART
+                    // strips the bit and the lock silently
+                    // disappears.
+                    if ((m.access & 0x0020) &&
+                        !(m.access & 0x0100))
+                        bad("synchronized method " + m.name +
+                            " carries bare ACC_SYNCHRONIZED on a "
+                            "non-native method (declared-"
+                            "synchronized + monitor pair required)");
                     if (!(m.access & 0x0400)) continue;
                     if (m.access & (0x0002 | 0x0008 | 0x0010 |
                                     0x0100 | 0x0020 | 0x0800))

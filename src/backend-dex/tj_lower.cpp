@@ -5053,17 +5053,21 @@ struct Compiler {
             if ((op == "==" || op == "!=") && isRefDesc(lhs.desc) &&
                 isRefDesc(rhs.desc)) {
                 Value out = makeValue("Z");
-                constInt(out.reg, op == "==" ? 1 : 0);
+                // Same shape as compareValue: preset true, the
+                // if-test jumps over the false store when the
+                // comparison holds. (The old shape preset the
+                // == result and flipped on fallthrough, which
+                // inverted != -- `x != null` in a compound
+                // condition tested as `x == null`.)
+                constInt(out.reg, 1);
                 int done = newLabel();
                 // if-eq / if-ne need nibble registers (22t).
-                int a = alloc(1), b = alloc(1);
                 // Stage through scratch when high: use move to low
                 // pair v0/v1 directly (scratch, not live here).
                 moveReg(0, lhs.reg, lhs.desc);
                 moveReg(1, rhs.reg, rhs.desc);
-                (void)a; (void)b;
                 ifTest(op == "==" ? 0x32 : 0x33, 0, 1, done);
-                constInt(out.reg, op == "==" ? 0 : 1);
+                constInt(out.reg, 0);
                 markLabel(done);
                 return out;
             }
@@ -5455,6 +5459,16 @@ struct Compiler {
             case TJStmtKind::Switch: return switchStmt(s);
             case TJStmtKind::Synchronized: {
                 Value lock = expr(s->expr);
+                if (!lock.classRef.empty()) {
+                    // Bare type name as lock (synchronized (Foo)
+                    // splice form): materialise the Class object
+                    // like every other classRef use site, instead
+                    // of saving the pending value (reg -1), which
+                    // failed the leaf into a silent placeholder.
+                    Value cls = makeValue("Ljava/lang/Class;");
+                    constClass(cls.reg, classDesc(lock.classRef));
+                    lock = cls;
+                }
                 if (!isRefDesc(lock.desc))
                     fail("synchronized",
                          "synchronized on non-reference " + lock.desc);
@@ -6042,6 +6056,72 @@ struct Compiler {
     // delegation, exactly like javac. Without an explicit call an
     // implicit super() is emitted and must exist.
     bool compileBody(const std::vector<TJStmtPtr>& stmts) {
+        // Declared-synchronized @code member method: DEX
+        // ACC_SYNCHRONIZED (0x20) is native-only -- ART strips it
+        // on a bodied method, silently dropping the lock (the
+        // d8_convert desugar fixed dependency jars; @code degrade
+        // still emitted it bare). Desugar like D8: monitor-enter
+        // on `this` (instance) or the declaring Class object
+        // (static, synchronized (Class) semantics), finally-action
+        // monitor-exit on every return/break path, catch-all
+        // monitor-exit + rethrow; finish() rewrites the flag to
+        // ACC_DECLARED_SYNCHRONIZED (0x20000).
+        if ((ctx.accessOverride & 0x0020) &&
+            !(ctx.accessOverride & 0x0100)) {
+            if (ctx.isConstructor || ctx.isClinit)
+                fail("synchronized",
+                     "synchronized constructor/class initializer "
+                     "is outside the @code subset");
+            if (ctx.accessOverride & 0x0400)
+                fail("synchronized",
+                     "abstract synchronized method is outside "
+                     "the @code subset");
+            Value lock;
+            if (ctx.isStatic || (ctx.accessOverride & 0x0008)) {
+                lock = makeValue("Ljava/lang/Class;");
+                constClass(lock.reg, classDesc(ctx.ownerBinary));
+            } else {
+                if (!isRefDesc(thisDesc))
+                    fail("synchronized",
+                         "synchronized on non-reference receiver " +
+                             thisDesc);
+                lock.reg = thisReg;
+                lock.desc = thisDesc;
+            }
+            int lockReg = saveToLocal(lock, lock.desc,
+                                      "synchronized lock");
+            op11x(0x1d, lockReg);  // monitor-enter
+            uint64_t syncId = ++nextFinallyId;
+            handlerConstructs.push_back({syncId, finallys.size()});
+            finallys.push_back({nullptr, lockReg, syncId});
+            size_t start = here();
+            bool completes = stmtList(stmts);
+            size_t end = here();
+            finallys.pop_back();
+            if (end > start) {
+                int handler = newLabel();
+                int done = newLabel();
+                op11x(0x1e, lockReg);  // monitor-exit (normal)
+                gotoLabel(done);
+                markLabel(handler);
+                int excReg = alloc(1);
+                localsEnd = nextTemp;
+                op11x(0x0d, excReg);  // move-exception
+                op11x(0x1e, lockReg);
+                op11x(0x27, excReg);  // throw
+                markLabel(done);
+                DexTry t;
+                t.startAddress = static_cast<uint32_t>(start);
+                t.endAddress = static_cast<uint32_t>(end);
+                t.catchAllAddress =
+                    static_cast<uint32_t>(labels[handler]);
+                tries.push_back({t, syncId});
+            } else {
+                op11x(0x1e, lockReg);
+            }
+            handlerConstructs.pop_back();
+            return completes;
+        }
         if (!ctx.isConstructor) return stmtList(stmts);
         size_t start = 0;
         bool delegatedThis = false;
@@ -6207,6 +6287,12 @@ struct Compiler {
         if (ctx.isConstructor || ctx.isClinit)
             m.accessFlags |= 0x10000;  // ACC_CONSTRUCTOR
         if (ctx.isClinit) m.accessFlags |= 0x0008;
+        // Bodied synchronized was desugared in compileBody;
+        // ship ACC_DECLARED_SYNCHRONIZED, never bare
+        // ACC_SYNCHRONIZED (native-only in DEX, ART strips it).
+        if ((m.accessFlags & 0x0020) && !(m.accessFlags & 0x0100))
+            m.accessFlags =
+                (m.accessFlags & ~0x0020u) | 0x20000u;
         m.registersSize = static_cast<uint16_t>(maxTemp + insWords);
         m.insSize = static_cast<uint16_t>(insWords);
         m.outsSize = static_cast<uint16_t>(outsWords);
@@ -6909,6 +6995,12 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
             decl.accessFlags = plan.access;
             if (!isAbstract && !(plan.access & 0x0100))
                 decl.accessFlags |= 0x0400;
+            // No body to desugar: declared-synchronized only,
+            // bare ACC_SYNCHRONIZED is native-only in DEX.
+            if ((decl.accessFlags & 0x0020) &&
+                !(decl.accessFlags & 0x0100))
+                decl.accessFlags =
+                    (decl.accessFlags & ~0x0020u) | 0x20000u;
             if (decl.accessFlags & 0x0400)
                 cls.accessFlags |= 0x0400;
             cls.methods.push_back(decl);
