@@ -70,7 +70,7 @@ s = '\n'.join(p.read_text(encoding='utf-8') for p in sorted(pathlib.Path('src').
 
 # D-03 — both linkers carry the same analysis.
 assert s.count('(s.info&0xfu)!=2)ownerOf.emplace') == 2, 'a linker still puts STT_FUNC in ownerOf'
-assert s.count('r.type!=283') == 2, 'a linker still counts CALL26 as a global read'
+assert s.count('&&r.type!=283){') == 2, 'a linker still counts CALL26 as a global read'
 assert s.count('checkInitOrder(inputs,ownerOf,initRefs,initNameByInput);') == 2
 print('  OK D-03: function symbols excluded from ownerOf, CALL26 from initRefs, both linkers')
 
@@ -532,7 +532,7 @@ mutate(){ # <label> [<old> <new> <expected count>]... (one or more triples)
 # still caught by the other, so the mutant that restores the original defect
 # removes both at once (in both linkers) and must be refused by link-so/link-obj.
 mutate 'm1: both D-03 filters removed (original mis-refusal)' \
-    '(s.info&0xfu)!=2)ownerOf.emplace' 'true)ownerOf.emplace' 2 'r.type!=283' 'true' 2
+    '(s.info&0xfu)!=2)ownerOf.emplace' 'true)ownerOf.emplace' 2 '&&r.type!=283){' '){' 2
 mutate 'm2: project page-size is discarded again' \
     'const uint64_t filePage = cliPageSet ? ps : (spec.pageSize?spec.pageSize:ps);' \
     'const uint64_t filePage = ps;' 2 \
