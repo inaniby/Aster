@@ -75,6 +75,7 @@ std::string sha256Hex(const std::vector<uint8_t>& v);
 #include "common/common.h"
 #include "common/ast.h"
 #include "common/cow_aggregate_tree.h"
+#include "common/materialise_plan.h"
 #include "common/rle_runs.h"
 #include "common/sparse_gap_tree.h"
 #include "lexer/lexer.h"
@@ -2065,6 +2066,12 @@ struct BootstrapSnapshot {
     std::string payload;
     uint32_t fnCount = 0;
     uint32_t glCount = 0;
+    // Shape fingerprint over counts + per-item name/span/
+    // flags/header shape, computed once at parse time. A
+    // resident materialise plan (materialise_plan.h) is
+    // reused only when key, counts and this fingerprint
+    // all match the snapshot it was built from.
+    uint64_t shapeFp = 0;
     // v9: the item blob is serialised in fixed chunks, each
     // with its own intern table, so the cold store can
     // serialise chunks in parallel. chunkBlobOff[c] is the
@@ -2730,132 +2737,148 @@ static bool bootstrapSnapshotParse(std::string payload,
         }
         out.byName = std::move(byName);
     }
+    {
+        // Shape fingerprint (see BootstrapSnapshot::shapeFp):
+        // FNV-1a style mix over everything a materialise
+        // plan's weights/indices depend on. Parse-time only;
+        // a resident snapshot is parsed once in the daemon
+        // parent and inherited by fork.
+        uint64_t h = 1469598103934665603ull;
+        auto mix = [&h](uint64_t v) {
+            h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) +
+                 (h >> 2);
+        };
+        mix(out.fnCount);
+        mix(out.glCount);
+        mix(out.payload.size());
+        for (size_t i = 0; i < out.items.size(); i++) {
+            const auto& item = out.items[i];
+            for (char c : item.name)
+                mix(static_cast<unsigned char>(c));
+            mix(item.chunk);
+            mix(item.spanOff);
+            mix(item.spanLen);
+            mix(item.refCount);
+            mix(item.flags);
+            if (i < out.fnCount)
+                mix(out.fnHeaderSpans[i].second);
+            else
+                mix(out.glHeaders[i - out.fnCount]
+                        .rawDataSize);
+        }
+        out.shapeFp = h;
+    }
     snap = std::move(out);
     return true;
+}
+// Tree entry for one snapshot item under a live value:
+// live function weighs its span (extern stub: header span),
+// dead function weighs 0 and is not live, live global
+// weighs its span, dead global weighs its placeholder
+// rawData size. entry.live marks live functions only, so
+// the root aggregate's live count is the materialised
+// function count and prefixLive is a range's first output
+// index.
+static aster::CowAggregateEntry bootstrapPlanEntry(
+        const BootstrapSnapshot& snap, size_t i, char live) {
+    if (i < snap.fnCount) {
+        if (!live) return {0, false};
+        return {live == 2 ? snap.fnHeaderSpans[i].second
+                          : snap.items[i].spanLen,
+                true};
+    }
+    return {live ? snap.items[i].spanLen
+                 : snap.glHeaders[i - snap.fnCount]
+                           .rawDataSize +
+                       64,
+            false};
 }
 // Materialise the live items (functions then globals, each
 // in original order) out of the snapshot blob, partitioned
 // by span bytes so the workers balance.
+//
+// Cross-round reuse (2026-12-17, materialise_plan.h): the
+// RLE live runs + CoW aggregate tree live in a resident
+// plan keyed by the bootstrap snapshot key. In the daemon
+// the parent holds the plan and each forked child inherits
+// it; an identical live array reuses it verbatim and a
+// small delta applies only CoW path-copy point updates +
+// local RLE exception updates, instead of the old per-
+// round O(items) RLE encoding + O(slots) slot list + CoW
+// bulk build. Identity is fail-closed (key + counts +
+// shape fingerprint + item counts + live values, delta
+// and exception budgets); any mismatch falls back to a
+// full rebuild and stats says why. One-shot builds have
+// no resident plan and build in full, exactly as before.
+// The plan tree is indexed by item (dead functions weigh
+// 0), so emitted slots, order, output indices and weights
+// match the old slot-list scan; only partition cuts may
+// land on a zero-weight dead function, which emits
+// nothing either way, so package bytes are unchanged.
+// ASTER_NO_PLAN_REUSE=1 forces the full rebuild (paired
+// timing / bisection), still byte-identical.
 static bool bootstrapSnapshotMaterialise(
         const BootstrapSnapshot& snap,
         const std::vector<char>& live,
         std::vector<Function>& outFns,
-        std::vector<Global>& outGls) {
-    // Live functions + every global (live in full, dead as
-    // a layout placeholder; see GlobalHeader). Work is
-    // partitioned by span bytes so the workers balance;
-    // placeholders weigh their rawData size.
-    struct Slot {
-        uint32_t item;
-        size_t outIndex;
-        uint32_t weight;
+        std::vector<Global>& outGls,
+        const std::string& bootstrapKey = "",
+        const aster::MaterialisePlan* residentPlan = nullptr,
+        aster::MaterialisePlanStats* statsOut = nullptr) {
+    auto planT0 = std::chrono::steady_clock::now();
+    auto entryAt = [&](size_t i, char v) {
+        return bootstrapPlanEntry(snap, i, v);
     };
-    std::vector<Slot> slots;
-    slots.reserve(snap.items.size());
-    size_t fnOut = 0;
-    // Slot generation walks the live-state array as RLE
-    // uniform segments (src/common/rle_runs.h) instead of
-    // visiting every item: a dead function segment is
-    // skipped in O(1), and each live segment decides its
-    // weight formula once. Extern stubs (live == 2) are
-    // sparse, so they ride as exceptions over the 0/1 base
-    // runs. Segments split at the fn/gl boundary, where
-    // the semantics change (dead functions emit no slot,
-    // dead globals emit a placeholder slot). Slot order,
-    // outIndex and weight match the old per-item scan
-    // exactly.
-    aster::RleRuns<char> liveRuns;
-    {
-        size_t i = 0;
-        while (i < live.size()) {
-            char base = live[i] == 2 ? 0 : live[i];
-            size_t begin = i;
-            while (i < live.size() &&
-                   (live[i] == 2 ? 0 : live[i]) == base)
-                i++;
-            liveRuns.appendRun(base, i - begin);
-        }
-        for (size_t j = 0; j < live.size(); j++)
-            if (live[j] == 2) liveRuns.setException(j, 2);
+    aster::MaterialisePlan ownedPlan;
+    const aster::MaterialisePlan* plan = nullptr;
+    aster::MaterialisePlanStats stats;
+    const char* noReuse = std::getenv("ASTER_NO_PLAN_REUSE");
+    if (residentPlan && !(noReuse && noReuse[0] == '1')) {
+        stats = aster::updateMaterialisePlan(
+            *residentPlan, bootstrapKey, snap.fnCount,
+            snap.glCount, snap.shapeFp, live, entryAt,
+            ownedPlan);
+        plan = stats.mode ==
+                       aster::MaterialisePlanMode::Exact
+                   ? residentPlan
+                   : &ownedPlan;
+    } else {
+        stats.mode = aster::MaterialisePlanMode::Full;
+        stats.reason = residentPlan ? "reuse-disabled"
+                                    : "no-resident-plan";
+        ownedPlan = aster::buildMaterialisePlan(
+            bootstrapKey, snap.fnCount, snap.glCount,
+            snap.shapeFp, live, entryAt);
+        stats.nodeCount = ownedPlan.nodeCount;
+        plan = &ownedPlan;
     }
-    size_t segmentCount = 0;
-    size_t deadFnSkipped = 0;
-    liveRuns.forEachSegment(
-        [&](const aster::RleRuns<char>::Segment& seg) {
-        segmentCount++;
-        size_t segEnd = seg.begin + seg.length;
-        // Function part [seg.begin, min(segEnd, fnCount)).
-        size_t fnEnd = segEnd < snap.fnCount
-            ? segEnd : snap.fnCount;
-        if (seg.begin < fnEnd) {
-            if (!seg.value) {
-                deadFnSkipped += fnEnd - seg.begin;
-            } else {
-                // live: 1 full body, 2 extern stub (see
-                // fnHeaderSpans).
-                for (size_t i = seg.begin; i < fnEnd;
-                     i++) {
-                    slots.push_back(
-                        {static_cast<uint32_t>(i),
-                         fnOut++,
-                         seg.value == 2
-                             ? snap.fnHeaderSpans[i]
-                                   .second
-                             : snap.items[i].spanLen});
-                }
-            }
-        }
-        // Global part [max(seg.begin, fnCount), segEnd):
-        // every global emits a slot, live in full, dead
-        // as a placeholder weighing its rawData size.
-        size_t glBegin = seg.begin > snap.fnCount
-            ? seg.begin : snap.fnCount;
-        for (size_t i = glBegin; i < segEnd; i++) {
-            uint32_t weight = seg.value
-                ? snap.items[i].spanLen
-                : snap.glHeaders[i - snap.fnCount]
-                          .rawDataSize +
-                      64;
-            slots.push_back({static_cast<uint32_t>(i),
-                             i - snap.fnCount, weight});
-        }
-    });
-    if (std::getenv("ASTER_BOOTSTRAP_DEBUG"))
+    if (statsOut) *statsOut = stats;
+    double planMs =
+        std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - planT0)
+            .count();
+    size_t fnOut = plan->fnOut();
+    uint64_t totalBytes = plan->totalBytes();
+    if (std::getenv("ASTER_BOOTSTRAP_DEBUG")) {
+        size_t segmentCount = plan->liveRuns.segmentCount();
         std::fprintf(stderr,
                      "bootstrap rle: items=%zu runs=%zu "
                      "segments=%zu exceptions=%zu "
                      "slots=%zu dead-fn-skipped=%zu\n",
                      snap.items.size(),
-                     liveRuns.runCount(), segmentCount,
-                     liveRuns.exceptionCount(),
-                     slots.size(), deadFnSkipped);
-    // Index the slots in a CoW aggregate B-tree snapshot
-    // (src/common/cow_aggregate_tree.h): the root aggregate
-    // gives totalBytes in O(1) and partitionByWeight cuts
-    // the worker ranges by descending for each partition
-    // point, O(ranges * log slots). The bulk build itself
-    // is O(slots), so this is not a speedup over the old
-    // linear scan for a single partition; it puts the slot
-    // weights/live flags in an immutable snapshot whose
-    // aggregates and partition points stay O(1)/O(log N)
-    // to query and whose point updates copy only one
-    // root-to-leaf path, which is the shape incremental
-    // live-set changes need. partitionByWeight
-    // reproduces the old scan's ranges exactly -- target =
-    // totalBytes / ranges, cut at the first slot where the
-    // running sum reaches target, target == 0 and
-    // zero-weight slots included; the equivalence argument
-    // is in the header and the ranges are pinned against a
-    // naive reimplementation of the scan in
-    // tools/check-t-apk-cow-snapshot.sh, so the materialised
-    // output (and hence the package) is unchanged.
-    auto slotTree = CowAggregateTree<>::build(
-        slots.size(), [&](size_t i) {
-            return CowAggregateEntry{
-                slots[i].weight, live[slots[i].item] != 0};
-        });
-    auto slotSnapshot = slotTree.snapshot();
-    uint64_t totalBytes = slotSnapshot.aggregate().weight;
+                     plan->liveRuns.runCount(), segmentCount,
+                     plan->liveRuns.exceptionCount(),
+                     plan->slotCount(),
+                     plan->deadFnSkipped());
+        std::fprintf(stderr,
+                     "bootstrap plan: mode=%s reason=%s "
+                     "delta=%zu point-updates=%zu "
+                     "shared-nodes=%zu/%zu plan-ms=%.3f\n",
+                     stats.modeName(), stats.reason,
+                     stats.delta, stats.pointUpdates,
+                     stats.sharedNodes, stats.nodeCount,
+                     planMs);
+    }
     outFns.clear();
     outFns.resize(fnOut);
     outGls.clear();
@@ -2863,22 +2886,31 @@ static bool bootstrapSnapshotMaterialise(
     size_t ranges = 1;
     if (totalBytes > 65536) {
         ranges = static_cast<size_t>(tapkJobs());
-        if (ranges > slots.size()) ranges = slots.size();
+        if (ranges > snap.items.size())
+            ranges = snap.items.size();
         if (ranges == 0) ranges = 1;
     }
     std::vector<std::pair<size_t, size_t>> rangeSlots =
-        slotSnapshot.partitionByWeight(ranges);
+        plan->tree.partitionByWeight(ranges);
     std::vector<char> rangeOk(rangeSlots.size(), 0);
     tapkParallelFor(rangeSlots.size(), 1, [&](size_t r) {
         bool ok = true;
+        // Output index of this range's first live function:
+        // live-function rank of the range begin, one tree
+        // descent (prefixLive), no scan of earlier items.
+        size_t fnRank = static_cast<size_t>(
+            plan->tree.prefixLive(rangeSlots[r].first));
         for (size_t s = rangeSlots[r].first;
              s < rangeSlots[r].second && ok; s++) {
-            const auto& item = snap.items[slots[s].item];
-            if (slots[s].item >= snap.fnCount &&
-                !live[slots[s].item]) {
+            const auto& item = snap.items[s];
+            if (s < snap.fnCount && !live[s]) continue;
+            size_t outIndex = s < snap.fnCount
+                                  ? fnRank++
+                                  : s - snap.fnCount;
+            if (s >= snap.fnCount && !live[s]) {
                 const auto& header =
-                    snap.glHeaders[slots[s].outIndex];
-                Global& g = outGls[slots[s].outIndex];
+                    snap.glHeaders[outIndex];
+                Global& g = outGls[outIndex];
                 g.name = std::string(item.name);
                 g.external = (item.flags & 1) != 0;
                 g.init = (item.flags & 2048) ? 1 : 0;
@@ -2905,14 +2937,11 @@ static bool bootstrapSnapshotMaterialise(
                 continue;
             }
             CacheReader reader(snap.payload);
-            if (slots[s].item < snap.fnCount &&
-                live[slots[s].item] == 2) {
-                const auto& span =
-                    snap.fnHeaderSpans[slots[s].item];
+            if (s < snap.fnCount && live[s] == 2) {
+                const auto& span = snap.fnHeaderSpans[s];
                 reader.at = span.first;
                 reader.n = span.first + span.second;
-                cacheDeser(reader,
-                           outFns[slots[s].outIndex]);
+                cacheDeser(reader, outFns[outIndex]);
                 ok = reader.done();
                 continue;
             }
@@ -2921,12 +2950,10 @@ static bool bootstrapSnapshotMaterialise(
             reader.n = reader.at + item.spanLen;
             reader.intern = true;
             reader.internViews = &snap.chunkIntern[item.chunk];
-            if (slots[s].item < snap.fnCount)
-                cacheDeser(reader,
-                           outFns[slots[s].outIndex]);
+            if (s < snap.fnCount)
+                cacheDeser(reader, outFns[outIndex]);
             else
-                cacheDeser(reader,
-                           outGls[slots[s].outIndex]);
+                cacheDeser(reader, outGls[outIndex]);
             ok = reader.done();
         }
         rangeOk[r] = ok ? 1 : 0;
@@ -14383,6 +14410,15 @@ static std::string g_residentSoName;
 // resident peer-DEX key so dev and formal peer classes never
 // cross-serve each other.
 static std::string g_residentPeerDexCarrier;
+// Materialise-plan record: when a daemon child's bootstrap
+// live array differs from the resident plan it inherited
+// (or there was none), the child reports key + live bytes
+// ('0'/'1'/'2' per item) and the parent applies the same
+// CoW/RLE point updates to its resident plan between
+// requests, so the next child inherits the updated plan
+// by fork. An exact hit records nothing.
+static std::string g_residentMatPlanKey;
+static std::string g_residentMatPlanLive;
 // No-change replay deps: every external file the build read
 // (inputs, archives/android.jar/extra-java via fileHash,
 // resources, runtime .ast files, signing key/cert) plus the
@@ -16476,6 +16512,17 @@ struct TResidentStore {
     // an index parse, not a full AST deserialisation, and
     // no pre-strip / content-hash pass runs in the parent.
     std::map<std::string, BootstrapSnapshot> bootstrap;
+    // Resident materialise plans by bootstrap key: RLE live
+    // runs + CoW aggregate tree, reused across builds with
+    // point updates only (materialise_plan.h). Counters are
+    // parent-side applications of child plan records.
+    std::map<std::string, aster::MaterialisePlan>
+        bootstrapPlans;
+    long planFull = 0;
+    long planExact = 0;
+    long planPoint = 0;
+    long planFallback = 0;
+    long planPointUpdates = 0;
     std::map<std::string,
              std::unordered_map<std::string, CompiledFunction>>
         codegen;
@@ -31695,8 +31742,29 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             tapkTimer.mark("bootstrap-closure");
             std::vector<Function> bootFns;
             std::vector<Global> bootGls;
+            const aster::MaterialisePlan* residentPlan=nullptr;
+            if(g_resident){
+                auto pit=g_resident->bootstrapPlans.find(
+                    bootstrapKey);
+                if(pit!=g_resident->bootstrapPlans.end())
+                    residentPlan=&pit->second;
+            }
+            aster::MaterialisePlanStats planStats;
             if(bootstrapSnapshotMaterialise(
-                   *snap,live,bootFns,bootGls)){
+                   *snap,live,bootFns,bootGls,bootstrapKey,
+                   residentPlan,&planStats)){
+                if(g_resident&&
+                   planStats.mode!=
+                       aster::MaterialisePlanMode::Exact&&
+                   planStats.reason!=
+                       std::string("reuse-disabled")){
+                    g_residentMatPlanKey=bootstrapKey;
+                    g_residentMatPlanLive.assign(
+                        live.size(),'0');
+                    for(size_t i=0;i<live.size();i++)
+                        g_residentMatPlanLive[i]=
+                            static_cast<char>('0'+live[i]);
+                }
                 size_t matFn=bootFns.size();
                 size_t matGl=0;
                 for(size_t i=snap->fnCount;
@@ -35282,6 +35350,9 @@ static void residentWriteBookkeeping(int fd) {
                        ? std::string("-")
                        : g_residentPeerDexCarrier) +
                   "\n";
+    if (!g_residentMatPlanKey.empty())
+        record += "matplan\t" + g_residentMatPlanKey +
+                  "\t" + g_residentMatPlanLive + "\n";
     if (g_residentReplayable) {
         record += "replayable\t1\n";
         for (const auto& dep : g_residentDeps) {
@@ -35319,7 +35390,9 @@ static void residentRefreshStore(
         const std::string& cacheDir,
         const std::string& peerDexKey = "",
         const std::string& peerDexSoName = "",
-        const std::string& peerDexCarrier = "") {
+        const std::string& peerDexCarrier = "",
+        const std::string& matPlanKey = "",
+        const std::string& matPlanLive = "") {
     for (const auto& update : hashUpdates)
         (*store.hashMemo)[update.first] = update.second;
     if (!cacheDir.empty() && !recordedStores.empty()) {
@@ -35372,6 +35445,75 @@ static void residentRefreshStore(
         entry.stat = toParseStat[i];
         entry.program = std::move(programs[i]);
         store.parsed[toParse[i]] = std::move(entry);
+    }
+    // Apply the child's materialise-plan record: point-
+    // update the resident plan (or build it once) so the
+    // next child inherits it by fork. Fail-closed: no
+    // resident snapshot for the key, a malformed live
+    // record, or any identity mismatch drops/rebuilds the
+    // plan, never serves a stale one. This runs in the
+    // refresh window and is reported as refreshMs, not
+    // hidden from back-to-back builds.
+    if (!matPlanKey.empty()) {
+        auto sit = store.bootstrap.find(matPlanKey);
+        std::vector<char> live;
+        bool liveOk = sit != store.bootstrap.end() &&
+                      matPlanLive.size() ==
+                          sit->second.items.size();
+        if (liveOk) {
+            live.resize(matPlanLive.size());
+            for (size_t i = 0; i < matPlanLive.size(); i++) {
+                char c = matPlanLive[i];
+                if (c < '0' || c > '2') { liveOk = false; break; }
+                live[i] = static_cast<char>(c - '0');
+            }
+        }
+        if (!liveOk) {
+            store.bootstrapPlans.erase(matPlanKey);
+            store.planFallback++;
+        } else {
+            const BootstrapSnapshot& snap = sit->second;
+            auto entryAt = [&](size_t i, char v) {
+                return bootstrapPlanEntry(snap, i, v);
+            };
+            auto pit = store.bootstrapPlans.find(matPlanKey);
+            if (pit == store.bootstrapPlans.end()) {
+                store.bootstrapPlans[matPlanKey] =
+                    aster::buildMaterialisePlan(
+                        matPlanKey, snap.fnCount,
+                        snap.glCount, snap.shapeFp, live,
+                        entryAt);
+                store.planFull++;
+            } else {
+                aster::MaterialisePlan updated;
+                aster::MaterialisePlanStats stats =
+                    aster::updateMaterialisePlan(
+                        pit->second, matPlanKey,
+                        snap.fnCount, snap.glCount,
+                        snap.shapeFp, live, entryAt,
+                        updated);
+                switch (stats.mode) {
+                    case aster::MaterialisePlanMode::Exact:
+                        store.planExact++;
+                        break;
+                    case aster::MaterialisePlanMode::Point:
+                        pit->second = std::move(updated);
+                        store.planPoint++;
+                        store.planPointUpdates +=
+                            static_cast<long>(
+                                stats.pointUpdates);
+                        break;
+                    case aster::MaterialisePlanMode::Fallback:
+                        pit->second = std::move(updated);
+                        store.planFallback++;
+                        break;
+                    case aster::MaterialisePlanMode::Full:
+                        pit->second = std::move(updated);
+                        store.planFull++;
+                        break;
+                }
+            }
+        }
     }
     // Build peer DEX classes once in the parent.
     if (!peerDexKey.empty() && !peerDexSoName.empty()) {
@@ -35438,6 +35580,14 @@ static std::string residentStatusJson(TResidentStore& store) {
         << ",\"derive\":" << store.derive.size()
         << ",\"d8\":" << store.d8.size()
         << ",\"bootstrap\":" << store.bootstrap.size()
+        << ",\"bootstrapPlans\":"
+        << store.bootstrapPlans.size()
+        << ",\"planFull\":" << store.planFull
+        << ",\"planExact\":" << store.planExact
+        << ",\"planPoint\":" << store.planPoint
+        << ",\"planFallback\":" << store.planFallback
+        << ",\"planPointUpdates\":"
+        << store.planPointUpdates
         << ",\"codegen\":" << store.codegen.size()
         << ",\"jointLink\":" << store.jointLink.size()
         << ",\"lowerSegments\":" << store.lowerSegments.size()
@@ -35469,7 +35619,9 @@ static int residentRunBuild(
             deps,
         std::map<std::string,
                  std::pair<std::string, std::string>>&
-            dirDeps) {
+            dirDeps,
+        std::string& matPlanKey,
+        std::string& matPlanLive) {
     int logPipe[2], recordPipe[2];
     if (::pipe(logPipe) != 0 || ::pipe(recordPipe) != 0)
         return 1;
@@ -35606,6 +35758,11 @@ static int residentRunBuild(
             deps.push_back({fields[5], st});
         } else if (fields.size() == 4 && fields[0] == "dirdep")
             dirDeps[fields[3]] = {fields[1], fields[2]};
+        else if (fields.size() == 3 &&
+                 fields[0] == "matplan") {
+            matPlanKey = fields[1];
+            matPlanLive = fields[2];
+        }
     }
     return rc;
 }
@@ -35888,11 +36045,13 @@ static int runServeTApk(int argc, char** argv) {
             std::map<std::string,
                      std::pair<std::string, std::string>>
                 dirDeps;
+            std::string matPlanKey, matPlanLive;
             int rc = residentRunBuild(
                 buildArgs, cwd, log, recordedStores, hashUpdates,
                 inputFiles, buildCacheDir, buildDebugLog,
                 peerDexKey, peerDexSoName, peerDexCarrier,
-                replayable, deps, dirDeps);
+                replayable, deps, dirDeps, matPlanKey,
+                matPlanLive);
             if (rc == 0 && replayable && !deps.empty() &&
                 !outputAbs.empty()) {
                 std::string apk;
@@ -35934,7 +36093,8 @@ static int runServeTApk(int argc, char** argv) {
                                  hashUpdates, inputFiles,
                                  buildCacheDir,
                                  peerDexKey, peerDexSoName,
-                                 peerDexCarrier);
+                                 peerDexCarrier, matPlanKey,
+                                 matPlanLive);
             double refreshMs =
                 std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() -

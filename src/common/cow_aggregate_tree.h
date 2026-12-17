@@ -292,6 +292,38 @@ class CowAggregateTree {
         return sum;
     }
 
+    // Number of live entries among the first k (k clamped
+    // to size()). One root-to-leaf descent, like
+    // prefixWeight; the materialise plan uses it as the
+    // output-index rank of the first live function in a
+    // worker range.
+    uint64_t prefixLive(size_t k) const {
+        if (k > size()) k = size();
+        uint64_t sum = 0;
+        NodePtr node = root_;
+        while (node && !node->leaf) {
+            bool descended = false;
+            for (const auto& c : node->children) {
+                size_t childCount =
+                    static_cast<size_t>(c->agg.count);
+                if (k >= childCount) {
+                    sum += c->agg.live;
+                    k -= childCount;
+                    if (k == 0) return sum;
+                } else {
+                    node = c;
+                    descended = true;
+                    break;
+                }
+            }
+            if (!descended) return sum;
+        }
+        if (node)
+            for (size_t i = 0; i < k; i++)
+                if (node->entries[i].live) sum++;
+        return sum;
+    }
+
     // Smallest k in [0, size()] whose prefix weight reaches
     // `threshold` (prefixWeight(k) >= threshold), or
     // size_t(-1) when the total weight is below threshold.
