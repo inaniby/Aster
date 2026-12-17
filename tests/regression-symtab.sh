@@ -334,7 +334,7 @@ for rel in sorted(available):
     # Codegen rounds legitimately change .text size, so the executable
     # LOAD's p_filesz/p_memsz follow it; every other phdr field is pinned.
     def phdr_key(ph):
-        return [tuple(0 if i in (4, 5) and (t[6] & 1) else v for i, v in enumerate(t)) for t in ph]
+        return [tuple(0 if i in (5, 6) and (t[1] & 1) else v for i, v in enumerate(t)) for t in ph]
     assert phdr_key(phdrs(new, en)) == phdr_key(phdrs(ref, er)), rel + ': program header table changed'
 
     secs_r, secs_n = sections(ref, er), sections(new, en)
