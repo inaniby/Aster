@@ -203,8 +203,33 @@ void writeElfBytes(const std::string& path,const std::vector<uint8_t>& text,uint
                    // (its immediate is scaled by 4096 in the encoding), and 16 KB is a
                    // superset of 4 KB, so no codegen changes. Default 4096 keeps every
                    // emitted byte identical to before.
-                   uint64_t pageSize){
+                   uint64_t pageSize,
+                   // Android terminal PIE (build-t --linux): a named
+                   // interpreter makes this a dynamic PIE the bionic
+                   // linker loads directly. PT_INTERP alone is not
+                   // enough — bionic's prelink refuses an image with no
+                   // PT_DYNAMIC / DT_GNU_HASH — so a minimal dynamic
+                   // surface (null-only .dynsym, empty .dynstr, empty
+                   // .gnu.hash, DT_FLAGS_1 PIE) rides in the header
+                   // page padding. No DT_NEEDED: the code is
+                   // PC-relative and talks to the kernel by syscall.
+                   // Address-valued .data fields travel as
+                   // R_AARCH64_RELATIVE entries in .rela.dyn
+                   // (pieRelocs), applied by the interpreter — or,
+                   // for a static PIE (dynamicSurface, no interp),
+                   // by the self-relocation entry stub linkObjects
+                   // prepends, which parses this same PT_DYNAMIC.
+                   const std::string& interp,
+                   const std::vector<std::pair<uint64_t,uint64_t>>& pieRelocs,
+                   bool dynamicSurface){
     if(pageSize!=4096&&pageSize!=16384)throw Error("internal error: unsupported page size "+std::to_string(pageSize));
+    const bool hasInterp=!interp.empty();
+    const bool hasDynamic=dynamicSurface||hasInterp;
+    const bool hasRela=!pieRelocs.empty();
+    if(hasInterp&&(etype!=3||base!=0||interp[0]!='/'))
+        throw Error("internal error: an interpreter requires an ET_DYN image at base 0 with an absolute interpreter path");
+    if((hasDynamic||hasRela)&&(etype!=3||base!=0))
+        throw Error("internal error: a dynamic PIE surface requires an ET_DYN image at base 0");
     const uint64_t off=pageSize;
     if(text.empty()||entryOffset>=text.size()||(entryOffset%4)!=0)throw Error("invalid entry offset for executable");
     if(base%pageSize)throw Error("internal error: executable base must be page aligned");
@@ -274,6 +299,12 @@ void writeElfBytes(const std::string& path,const std::vector<uint8_t>& text,uint
     if(hasEhFrame){idxEhFrame=next++;idxEhFrameHdr=next++;}
     uint16_t idxTdata=0;if(hasTdataSection)idxTdata=next++; // .tdata: the initialized part of the thread-local block
     uint16_t idxTbss=0;if(hasTbssSection)idxTbss=next++;    // v0.23.52-dev: .tbss, the zeroed tail (no file bytes)
+    // Dynamic-PIE surface (interp only): .interp/.dynsym/.dynstr/
+    // .gnu.hash/.dynamic, all in the header page (see below).
+    uint16_t idxInterp=0,idxDynsym=0,idxDynstr=0,idxGnuHash=0,idxDynamic=0,idxRelaDyn=0;
+    if(hasInterp)idxInterp=next++;
+    if(hasDynamic){idxDynsym=next++;idxDynstr=next++;idxGnuHash=next++;idxDynamic=next++;}
+    if(hasRela)idxRelaDyn=next++;
     const uint16_t idxText=1,idxSym=next++,idxStr=next++,idxShstr=next++,shnum=next;
     // v0.23.82-dev (§6.3 ELF-P2-3): the .tbss tail's offset inside the TLS
     // block, so a kind 5 symbol's st_value becomes its block offset. It is the
@@ -286,7 +317,10 @@ void writeElfBytes(const std::string& path,const std::vector<uint8_t>& text,uint
         +(hasDataSection?std::string("\0.data",6):std::string())+(hasBssSection?std::string("\0.bss",5):std::string())+(hasTdataSection?std::string("\0.tdata",7):std::string())+(hasTbssSection?std::string("\0.tbss",6):std::string())+std::string("\0.symtab",8)
         +std::string("\0.strtab",8)+std::string("\0.shstrtab",10)+(hasDebugLine?std::string("\0.debug_line",12):std::string())
         +(hasDebugInfo?std::string("\0.debug_abbrev",15)+std::string("\0.debug_info",13):std::string())
-        +(hasEhFrame?std::string("\0.eh_frame",10)+std::string("\0.eh_frame_hdr",15):std::string())+std::string("\0",1));
+        +(hasEhFrame?std::string("\0.eh_frame",10)+std::string("\0.eh_frame_hdr",15):std::string())
+        +(hasInterp?std::string("\0.interp",8):std::string())
+        +(hasDynamic?std::string("\0.dynsym",8)+std::string("\0.dynstr",8)+std::string("\0.gnu.hash",10)+std::string("\0.dynamic",9):std::string())
+        +(hasRela?std::string("\0.rela.dyn",10):std::string())+std::string("\0",1));
     auto nameAt=[&](const char* want)->uint32_t{size_t i=0;while(i<shstr.size()){std::string cur=shstr.c_str()+i;if(cur==want)return (uint32_t)i;i+=cur.size()+1;}throw Error("internal ELF layout error: missing section name");};
     // v0.23.51-dev: the thread-local block rides at the tail of the data
     // PT_LOAD, so the debug sections and symbol table must start after it, not
@@ -335,10 +369,31 @@ void writeElfBytes(const std::string& path,const std::vector<uint8_t>& text,uint
         }
     }
     const uint64_t ehFrameEnd=hasEhFrame?ehFrameHdrOff+ehFrameHdr.size():afterDebugInfo;
-    const uint64_t symOff=alignUp(ehFrameEnd,8),symSize=uint64_t(st.syms.size())*sizeof(Sym);
+    // .rela.dyn rides in its own read-only PT_LOAD past every other
+    // loaded byte, so no existing address moves however many
+    // RELATIVE relocations the program carries.
+    const uint64_t relaDynOff=hasRela?alignUp(ehFrameEnd,pageSize):0;
+    const uint64_t relaDynSize=uint64_t(pieRelocs.size())*24;
+    const uint64_t relaDynEnd=hasRela?relaDynOff+relaDynSize:ehFrameEnd;
+    const uint64_t symOff=alignUp(relaDynEnd,8),symSize=uint64_t(st.syms.size())*sizeof(Sym);
     const uint64_t strOff=symOff+symSize,shstrOff=strOff+st.strtab.size();
     const uint64_t shoff=alignUp(shstrOff+shstr.size(),8);
-    Ehdr h{};initIdent(h,etype);h.entry=base+off+entryOffset;h.phoff=sizeof(Ehdr);h.phentsize=sizeof(Phdr);h.phnum=(uint16_t)(1+(hasRodataSection?1:0)+(hasData?1:0)+(hasTlsSection?1:0)+(hasEhFrame?2:0));
+    const uint16_t phnum=(uint16_t)(1+(hasRodataSection?1:0)+(hasData?1:0)+(hasTlsSection?1:0)+(hasEhFrame?2:0)+(hasDynamic?2:0)+(hasInterp?1:0)+(hasRela?1:0));
+    // Header-page layout for the dynamic-PIE surface, right after the
+    // program headers: interp string, empty .dynstr, null-only
+    // .dynsym, empty .gnu.hash (1 bucket, symoffset 1), .dynamic.
+    // The first PT_LOAD already covers the whole header page, so no
+    // segment boundary or relocated address moves.
+    const uint64_t interpOff=sizeof(Ehdr)+uint64_t(phnum)*sizeof(Phdr);
+    const uint64_t interpSize=hasInterp?interp.size()+1:0;
+    const uint64_t dynstrOff=interpOff+interpSize;              // 1 byte: "\0"
+    const uint64_t dynsymOff=alignUp(dynstrOff+1,8);            // 24 bytes: null symbol
+    const uint64_t gnuHashOff=dynsymOff+24;                     // 16 hdr + 8 bloom + 4 bucket
+    const uint64_t dynamicOff=alignUp(gnuHashOff+28,8);         // 7 entries, +4 with .rela.dyn
+    const uint64_t dynamicSize=hasDynamic?(hasRela?11:7)*16:0;
+    if(hasDynamic&&dynamicOff+dynamicSize>off)
+        throw Error("internal error: dynamic PIE surface does not fit the header page");
+    Ehdr h{};initIdent(h,etype);h.entry=base+off+entryOffset;h.phoff=sizeof(Ehdr);h.phentsize=sizeof(Phdr);h.phnum=phnum;
     h.shoff=shoff;h.shentsize=sizeof(Shdr);h.shnum=shnum;h.shstrndx=idxShstr;
     Phdr p{};p.type=1;p.flags=5;p.offset=0;p.vaddr=base;p.paddr=base;p.filesz=textFileEnd;p.memsz=textFileEnd;p.align=pageSize;
     Phdr r{};if(hasRodataSection){r.type=1;r.flags=4;r.offset=rodataFileOff;r.vaddr=rodataVaddr;r.paddr=rodataVaddr;r.filesz=rodata.size();r.memsz=rodata.size();r.align=pageSize;}
@@ -360,6 +415,14 @@ void writeElfBytes(const std::string& path,const std::vector<uint8_t>& text,uint
     // header inside it — the pair an unwinder looks for.
     Phdr ef{};if(hasEhFrame){ef.type=1;ef.flags=4;ef.offset=ehFrameOff;ef.vaddr=ehFrameVaddr;ef.paddr=ehFrameVaddr;ef.filesz=ehFrameEnd-ehFrameOff;ef.memsz=ehFrameEnd-ehFrameOff;ef.align=pageSize;}
     Phdr efh{};if(hasEhFrame){efh.type=0x6474e550u;efh.flags=4;efh.offset=ehFrameHdrOff;efh.vaddr=ehFrameHdrVaddr;efh.paddr=ehFrameHdrVaddr;efh.filesz=ehFrameHdr.size();efh.memsz=ehFrameHdr.size();efh.align=4;}
+    // Dynamic PIE: PT_PHDR (the linker finds the phdrs through it /
+    // AT_PHDR), PT_INTERP naming the interpreter, PT_DYNAMIC for the
+    // minimal dynamic surface. All read-only in the header page; the
+    // linker writes nothing here (no DT_DEBUG, no relocations).
+    Phdr ph{};if(hasDynamic){ph.type=6;ph.flags=4;ph.offset=sizeof(Ehdr);ph.vaddr=base+sizeof(Ehdr);ph.paddr=ph.vaddr;ph.filesz=uint64_t(phnum)*sizeof(Phdr);ph.memsz=ph.filesz;ph.align=8;}
+    Phdr ip{};if(hasInterp){ip.type=3;ip.flags=4;ip.offset=interpOff;ip.vaddr=base+interpOff;ip.paddr=ip.vaddr;ip.filesz=interpSize;ip.memsz=interpSize;ip.align=1;}
+    Phdr dy{};if(hasDynamic){dy.type=2;dy.flags=4;dy.offset=dynamicOff;dy.vaddr=base+dynamicOff;dy.paddr=dy.vaddr;dy.filesz=dynamicSize;dy.memsz=dynamicSize;dy.align=8;}
+    Phdr rl{};if(hasRela){rl.type=1;rl.flags=4;rl.offset=relaDynOff;rl.vaddr=base+relaDynOff;rl.paddr=rl.vaddr;rl.filesz=relaDynSize;rl.memsz=relaDynSize;rl.align=pageSize;}
     std::vector<Shdr> sh(shnum);
     sh[idxText].name=nameAt(".text");sh[idxText].type=1;sh[idxText].flags=0x6;sh[idxText].addr=base+off;sh[idxText].offset=off;sh[idxText].size=text.size();sh[idxText].addralign=4;
     if(hasRodataSection){Shdr& e=sh[idxRodata];e.name=nameAt(".rodata");e.type=1;e.flags=0x2;e.addr=rodataVaddr;e.offset=rodataFileOff;e.size=rodata.size();e.addralign=rodataAlign;}
@@ -385,14 +448,57 @@ void writeElfBytes(const std::string& path,const std::vector<uint8_t>& text,uint
         {Shdr& e=sh[idxEhFrame];e.name=nameAt(".eh_frame");e.type=1;e.flags=0x2;e.addr=ehFrameVaddr;e.offset=ehFrameOff;e.size=ehFrame.size();e.addralign=4;}
         {Shdr& e=sh[idxEhFrameHdr];e.name=nameAt(".eh_frame_hdr");e.type=1;e.flags=0x2;e.addr=ehFrameHdrVaddr;e.offset=ehFrameHdrOff;e.size=ehFrameHdr.size();e.addralign=4;}
     }
+    if(hasInterp){
+        {Shdr& e=sh[idxInterp];e.name=nameAt(".interp");e.type=1;e.flags=0x2;e.addr=base+interpOff;e.offset=interpOff;e.size=interpSize;e.addralign=1;}
+    }
+    if(hasDynamic){
+        {Shdr& e=sh[idxDynsym];e.name=nameAt(".dynsym");e.type=11;e.flags=0x2;e.addr=base+dynsymOff;e.offset=dynsymOff;e.size=24;e.link=idxDynstr;e.info=1;e.addralign=8;e.entsize=24;}
+        {Shdr& e=sh[idxDynstr];e.name=nameAt(".dynstr");e.type=3;e.flags=0x2;e.addr=base+dynstrOff;e.offset=dynstrOff;e.size=1;e.addralign=1;}
+        {Shdr& e=sh[idxGnuHash];e.name=nameAt(".gnu.hash");e.type=0x6ffffef6u;e.flags=0x2;e.addr=base+gnuHashOff;e.offset=gnuHashOff;e.size=28;e.link=idxDynsym;e.addralign=8;}
+        {Shdr& e=sh[idxDynamic];e.name=nameAt(".dynamic");e.type=6;e.flags=0x2;e.addr=base+dynamicOff;e.offset=dynamicOff;e.size=dynamicSize;e.link=idxDynstr;e.addralign=8;e.entsize=16;}
+    }
+    if(hasRela){
+        {Shdr& e=sh[idxRelaDyn];e.name=nameAt(".rela.dyn");e.type=4;e.flags=0x2;e.addr=base+relaDynOff;e.offset=relaDynOff;e.size=relaDynSize;e.addralign=8;e.entsize=24;}
+    }
     std::ofstream o(path,std::ios::binary);if(!o)throw Error("cannot create output: "+path);
     // v0.23.81-dev: a failed earlier write leaves tellp() at -1, which cast
     // to uint64_t looks like a position past the target; report the write
     // failure instead of a bogus layout error.
     auto pad=[&](uint64_t target){if(!o)throw Error("failed writing output: "+path);auto pos=(uint64_t)o.tellp();if(pos>target)throw Error("internal ELF layout error");std::vector<char> z((size_t)(target-pos),0);if(!z.empty())o.write(z.data(),z.size());};
-    o.write((char*)&h,sizeof h);o.write((char*)&p,sizeof p);if(hasRodataSection)o.write((char*)&r,sizeof r);if(hasData)o.write((char*)&d,sizeof d);
+    o.write((char*)&h,sizeof h);
+    if(hasDynamic)o.write((char*)&ph,sizeof ph);
+    if(hasInterp)o.write((char*)&ip,sizeof ip);
+    o.write((char*)&p,sizeof p);if(hasRodataSection)o.write((char*)&r,sizeof r);if(hasData)o.write((char*)&d,sizeof d);
+    if(hasDynamic)o.write((char*)&dy,sizeof dy);
     if(hasTlsSection)o.write((char*)&tl,sizeof tl);
     if(hasEhFrame){o.write((char*)&ef,sizeof ef);o.write((char*)&efh,sizeof efh);}
+    if(hasRela)o.write((char*)&rl,sizeof rl);
+    if(hasDynamic){
+        if(hasInterp){pad(interpOff);o.write(interp.c_str(),(std::streamsize)interpSize);}
+        pad(dynstrOff);o.put('\0');
+        pad(dynsymOff);{const char z[24]={};o.write(z,sizeof z);} // null symbol
+        pad(gnuHashOff);
+        { // .gnu.hash: nbuckets=1, symoffset=1, bloom_size=1, bloom_shift=6, bloom=0, bucket=0
+            const uint32_t hdr[4]={1,1,1,6};o.write((const char*)hdr,sizeof hdr);
+            const uint64_t bloom=0;o.write((const char*)&bloom,sizeof bloom);
+            const uint32_t bucket=0;o.write((const char*)&bucket,sizeof bucket);
+        }
+        pad(dynamicOff);
+        { // .dynamic: no DT_NEEDED — hash/symtab surface + PIE flag,
+          // plus DT_RELA* when RELATIVE relocations travel along.
+            std::vector<std::pair<int64_t,uint64_t>> dyn={
+                {0x6ffffef5ll,base+gnuHashOff},{5,base+dynstrOff},{6,base+dynsymOff},
+                {10,1},{11,24},{0x6ffffffbll,0x08000000ull}};
+            if(hasRela){
+                dyn.push_back({7,base+relaDynOff});
+                dyn.push_back({8,relaDynSize});
+                dyn.push_back({9,24});
+                dyn.push_back({0x6ffffff9ll,uint64_t(pieRelocs.size())}); // DT_RELACOUNT
+            }
+            dyn.push_back({0,0});
+            for(const auto& e:dyn){o.write((const char*)&e.first,8);o.write((const char*)&e.second,8);}
+        }
+    }
     pad(off);
     o.write((const char*)text.data(),text.size());
     if(hasRodataSection){pad(rodataFileOff);o.write((const char*)rodata.data(),rodata.size());}
@@ -403,6 +509,15 @@ void writeElfBytes(const std::string& path,const std::vector<uint8_t>& text,uint
         pad(debugInfoOff);o.write((const char*)debugInfo.data(),debugInfo.size());}
     if(hasEhFrame){pad(ehFrameOff);o.write((const char*)ehFrameOut.data(),ehFrameOut.size());
         pad(ehFrameHdrOff);o.write((const char*)ehFrameHdr.data(),ehFrameHdr.size());}
+    if(hasRela){
+        pad(relaDynOff);
+        for(const auto& r:pieRelocs){
+            const uint64_t info=1027; // R_AARCH64_RELATIVE, symbol 0
+            o.write((const char*)&r.first,8);
+            o.write((const char*)&info,8);
+            o.write((const char*)&r.second,8); // addend = target vaddr
+        }
+    }
     pad(symOff);o.write((const char*)st.syms.data(),(std::streamsize)symSize);
     o.write(st.strtab.data(),(std::streamsize)st.strtab.size());o.write(shstr.data(),(std::streamsize)shstr.size());
     pad(shoff);o.write((const char*)sh.data(),(std::streamsize)(shnum*sizeof(Shdr)));
@@ -5803,6 +5918,106 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
         <<spec.importFuncs.size()<<" PLT function imports, "<<spec.importObjects.size()<<" GOT data imports, "<<spec.needed.size()<<" DT_NEEDED, SONAME "<<spec.soname<<"): "<<output<<"\n"<<std::flush;
 }
 
+// Static-PIE self-relocation entry stub. A static PIE has no
+// interpreter to apply .rela.dyn, so the entry point first walks
+// its own PT_DYNAMIC (found via the ELF header at the load base,
+// derived from the stub's own PC minus its link-time vaddr) and
+// applies every R_AARCH64_RELATIVE entry: *(bias+offset) =
+// bias+addend. It then branches to the real entry. Only x0-x10
+// are touched; the stack (argc/argv) and x29/x30 pass through
+// untouched, exactly as _start expects them. Applying the entries
+// is idempotent, so the same table is safe under an interpreter.
+static uint64_t appendSelfRelocStub(std::vector<uint8_t>& text,uint64_t stubVaddr,uint64_t entryOffset){
+    while(text.size()%4u!=0)text.push_back(0);
+    const uint64_t stubOff=text.size();
+    std::vector<uint32_t> code;
+    std::map<std::string,size_t> label;
+    struct Branch{size_t at;std::string to;int kind;}; // 0=b.cond(low4=cond) 1=cbz32 2=cbz64 3=b
+    std::vector<Branch> branches;
+    auto emit=[&](uint32_t w){code.push_back(w);};
+    auto mark=[&](const char* name){label[name]=code.size();};
+    auto bcond=[&](uint32_t cond,const char* to){branches.push_back({code.size(),to,0});emit(0x54000000u|cond);};
+    auto cbz32=[&](uint32_t rt,const char* to){branches.push_back({code.size(),to,1});emit(0x34000000u|rt);};
+    auto cbz64=[&](uint32_t rt,const char* to){branches.push_back({code.size(),to,2});emit(0xB4000000u|rt);};
+    auto balways=[&](const char* to){branches.push_back({code.size(),to,3});emit(0x14000000u);};
+    emit(0x10000009u);                                   // adr x9, stub
+    emit(0xD280000Au|uint32_t((stubVaddr&0xffffu)<<5));  // movz x10, stubVaddr[15:0]
+    for(int s=16;s<64;s+=16){
+        const uint64_t chunk=(stubVaddr>>s)&0xffffu;
+        if(chunk)emit(0xF280000Au|uint32_t(s/16)<<21|uint32_t(chunk<<5)); // movk x10
+    }
+    emit(0xEB0A0129u);                                   // sub x9, x9, x10  ; load bias
+    emit(0xD2800003u);                                   // movz x3, #0      ; DT_RELA value
+    emit(0xD2800004u);                                   // movz x4, #0      ; DT_RELASZ value
+    emit(0xF9401120u);                                   // ldr x0, [x9, #32]  ; e_phoff
+    emit(0x8B090000u);                                   // add x0, x0, x9
+    emit(0x79407121u);                                   // ldrh w1, [x9, #56] ; e_phnum
+    mark("ph_loop");
+    cbz32(1,"done_scan");
+    emit(0xB9400002u);                                   // ldr w2, [x0]     ; p_type
+    emit(0x7100085Fu);                                   // cmp w2, #2       ; PT_DYNAMIC
+    bcond(0,"ph_found");                                 // b.eq
+    emit(0x9100E000u);                                   // add x0, x0, #56
+    emit(0x51000421u);                                   // sub w1, w1, #1
+    balways("ph_loop");
+    mark("ph_found");
+    emit(0xF9400800u);                                   // ldr x0, [x0, #16] ; p_vaddr
+    emit(0x8B090000u);                                   // add x0, x0, x9
+    mark("dyn_loop");
+    emit(0xF9400002u);                                   // ldr x2, [x0]     ; d_tag
+    cbz64(2,"done_scan");                                // DT_NULL
+    emit(0xF1001C5Fu);                                   // cmp x2, #7       ; DT_RELA
+    bcond(0,"dyn_rela");
+    emit(0xF100205Fu);                                   // cmp x2, #8       ; DT_RELASZ
+    bcond(0,"dyn_relasz");
+    balways("dyn_next");
+    mark("dyn_rela");
+    emit(0xF9400403u);                                   // ldr x3, [x0, #8]
+    balways("dyn_next");
+    mark("dyn_relasz");
+    emit(0xF9400404u);                                   // ldr x4, [x0, #8]
+    mark("dyn_next");
+    emit(0x91004000u);                                   // add x0, x0, #16
+    balways("dyn_loop");
+    mark("done_scan");
+    cbz64(4,"done");
+    emit(0x8B090063u);                                   // add x3, x3, x9   ; rela table
+    emit(0x8B040064u);                                   // add x4, x3, x4   ; end
+    mark("rela_loop");
+    emit(0xEB04007Fu);                                   // cmp x3, x4
+    bcond(2,"done");                                     // b.hs
+    emit(0xF9400065u);                                   // ldr x5, [x3]     ; r_offset
+    emit(0xB9400866u);                                   // ldr w6, [x3, #8] ; r_type
+    emit(0x71100CDFu);                                   // cmp w6, #1027    ; R_AARCH64_RELATIVE
+    bcond(1,"rela_skip");                                // b.ne
+    emit(0xF9400867u);                                   // ldr x7, [x3, #16]; r_addend
+    emit(0x8B0900E7u);                                   // add x7, x7, x9
+    emit(0x8B0900A5u);                                   // add x5, x5, x9
+    emit(0xF90000A7u);                                   // str x7, [x5]
+    mark("rela_skip");
+    emit(0x91006063u);                                   // add x3, x3, #24
+    balways("rela_loop");
+    mark("done");
+    { // b entryOffset (absolute text offset, may be far behind)
+        const int64_t diff=(int64_t)entryOffset-(int64_t)(stubOff+code.size()*4);
+        if((diff>>2)<-(1<<25)||(diff>>2)>=(1<<25))
+            throw Error("internal error: self-relocation stub branch to entry is out of range");
+        emit(0x14000000u|(uint32_t(diff>>2)&0x3ffffffu));
+    }
+    for(const auto& b:branches){
+        const int64_t diff=(int64_t)label.at(b.to)-(int64_t)b.at;
+        if(b.kind==3){
+            if(diff<-(1<<25)||diff>=(1<<25))throw Error("internal error: self-relocation stub branch out of range");
+            code[b.at]|=uint32_t(diff)&0x3ffffffu;
+        }else{
+            if(diff<-(1<<18)||diff>=(1<<18))throw Error("internal error: self-relocation stub branch out of range");
+            code[b.at]|=(uint32_t(diff)&0x7ffffu)<<5;
+        }
+    }
+    for(uint32_t w:code)for(int k=0;k<4;++k)text.push_back(uint8_t(w>>(8*k)));
+    return stubOff;
+}
+
 // Link one or more ET_REL objects. base 0x400000 / etype 2 (ET_EXEC) is the v0.13.1/v0.14.0
 // fixed-address behaviour; base 0 / etype 3 (ET_DYN) produces a static PIE whose virtual
 // addresses equal file offsets and whose entry point is a plain offset from that base.
@@ -5811,8 +6026,11 @@ void linkObjects(const std::vector<std::string>& inputs,const std::string& outpu
                   // for the Android 16 KB reasoning). Default 4096 keeps bytes identical.
                   uint64_t pageSize,bool gcSections,bool verbose,
                   const std::vector<std::string>& gcKeep,
-                  const std::vector<std::string>& gcWeak){
+                  const std::vector<std::string>& gcWeak,
+                  const std::string& interp,bool dynamicPie){
     if(base%pageSize)throw Error("internal error: link base must be page aligned");
+    if((!interp.empty()||dynamicPie)&&(etype!=3||base!=0))
+        throw Error("internal error: a dynamic PIE requires an ET_DYN link at base 0");
     if(inputs.empty())throw Error("link-obj requires at least one input object");
     std::vector<uint8_t> mergedText,mergedData,mergedRodata;uint64_t mergedBss=0;
     // v0.23.51-dev: the thread-local block — one copy per thread, placed in a
@@ -6058,6 +6276,15 @@ void linkObjects(const std::vector<std::string>& inputs,const std::string& outpu
         put32(0x14000000u|((uint32_t)((bDiff>>2)&0x3ffffffu)));   // B _start
         entryOffset=stubOff;
     }
+    // Static PIE (dynamicPie, no interpreter): nobody applies
+    // .rela.dyn, so entry goes through the self-relocation stub
+    // first — before initializers, which may read the relocated
+    // address-valued fields. With an interpreter the linker has
+    // already applied them and entry stays _start.
+    if(dynamicPie&&interp.empty()&&!mergedDataRelocs.empty()){
+        while(mergedText.size()%4u!=0)mergedText.push_back(0);
+        entryOffset=appendSelfRelocStub(mergedText,base+pageSize+mergedText.size(),entryOffset);
+    }
     const uint64_t textVaddr=base+pageSize;
     const bool hasRodata=!mergedRodata.empty();
     const uint64_t rodataFileOff=hasRodata?alignUp(pageSize+mergedText.size(),pageSize):0;
@@ -6096,12 +6323,15 @@ void linkObjects(const std::vector<std::string>& inputs,const std::string& outpu
     // makes `let fp: ptr = f; f(…)` work outside a shared object.
     resolveRelocations(mergedText,pending,symbolVaddr,symbolKind,textVaddr,/*funcAddrDirect=*/true,tlsVaddr);
     // P5c: address-valued .data fields. ET_EXEC has fixed addresses,
-    // so the link writes them outright. A static PIE (etype 3) has
-    // no dynamic relocations in this writer, so an absolute address
-    // in .data would be wrong wherever it loads: refuse it rather
-    // than emit a silently broken image.
-    if(!mergedDataRelocs.empty()&&etype==3)
+    // so the link writes them outright. A dynamic PIE (etype 3 +
+    // dynamicPie) carries them as R_AARCH64_RELATIVE entries: the
+    // slot's file bytes hold the link-time target and the loader
+    // (interpreter, or the static PIE self-relocation stub) stores
+    // bias+target. A bare static PIE without the dynamic surface
+    // (build-pie) still refuses rather than emit a broken image.
+    if(!mergedDataRelocs.empty()&&etype==3&&!dynamicPie)
         throw Error("address-valued aggregate fields are not supported in a static PIE (no dynamic relocations); use build-elf or build-so");
+    std::vector<std::pair<uint64_t,uint64_t>> pieRelocs;
     for(const auto& r:mergedDataRelocs){
         auto it=symbolVaddr.find(r.symbol);
         if(it==symbolVaddr.end())
@@ -6110,6 +6340,7 @@ void linkObjects(const std::vector<std::string>& inputs,const std::string& outpu
             throw Error("internal error: data relocation out of bounds for '"+r.symbol+"'");
         const uint64_t v=it->second+(uint64_t)r.addend;
         for(int k=0;k<8;++k)mergedData[(size_t)r.offset+k]=uint8_t(v>>(k*8));
+        if(etype==3)pieRelocs.push_back({dataVaddr+r.offset,v});
     }
     // Now that the image has addresses, fill in the ones the line programs were
     // written with placeholders for. A unit's rows are relative to its own text,
@@ -6168,9 +6399,9 @@ void linkObjects(const std::vector<std::string>& inputs,const std::string& outpu
     // (text file offset, every segment .align) with the same granularity the
     // symbol addresses above were computed against — a mismatch would put the
     // text at a different address than the relocations/entry point expect.
-    writeElfBytes(output,mergedText,entryOffset,mergedData,mergedBss,base,etype,outSymbols,maxDataAlign,maxBssAlign,mergedRodata,maxRodataAlign,mergedDebugLine,mergedDebugInfo,mergedDebugAbbrev,mergedEhFrame,ehFramePatches,ehFrameTable,mergedTls,tlsVaddr,maxTlsAlign,mergedTbss,pageSize);
+    writeElfBytes(output,mergedText,entryOffset,mergedData,mergedBss,base,etype,outSymbols,maxDataAlign,maxBssAlign,mergedRodata,maxRodataAlign,mergedDebugLine,mergedDebugInfo,mergedDebugAbbrev,mergedEhFrame,ehFramePatches,ehFrameTable,mergedTls,tlsVaddr,maxTlsAlign,mergedTbss,pageSize,interp,pieRelocs,dynamicPie);
     size_t callCount=0;for(const auto& r:pending)if(r.type==283)++callCount;
-    std::cout<<"Aster v"<<kVersion<<": linked "<<inputs.size()<<" AArch64 ET_REL object(s), applied "<<pending.size()<<" relocation(s) ("<<callCount<<" CALL26) to ELF64 "<<(etype==2?"ET_EXEC":"ET_DYN")<<" ("<<mergedText.size()<<" text bytes, "<<mergedRodata.size()<<" rodata bytes, "<<mergedData.size()<<" data bytes, "<<mergedBss<<" bss bytes): "<<output<<"\n";
+    std::cout<<"Aster v"<<kVersion<<": linked "<<inputs.size()<<" AArch64 ET_REL object(s), applied "<<pending.size()<<" relocation(s) ("<<callCount<<" CALL26) to ELF64 "<<(etype==2?"ET_EXEC":"ET_DYN")<<(interp.empty()?"":" PIE interp "+interp)<<" ("<<mergedText.size()<<" text bytes, "<<mergedRodata.size()<<" rodata bytes, "<<mergedData.size()<<" data bytes, "<<mergedBss<<" bss bytes): "<<output<<"\n";
 }
 
 } // namespace aster

@@ -280,7 +280,24 @@ void writeElfBytes(const std::string& path,const std::vector<uint8_t>& text,uint
                    // (its immediate is scaled by 4096 in the encoding), and 16 KB is a
                    // superset of 4 KB, so no codegen changes. Default 4096 keeps every
                    // emitted byte identical to before.
-                   uint64_t pageSize=4096);
+                   uint64_t pageSize=4096,
+                   // Android terminal PIE: non-empty interp (e.g.
+                   // "/system/bin/linker64") requires ET_DYN at base 0 and
+                   // adds PT_PHDR/PT_INTERP/PT_DYNAMIC plus a minimal
+                   // .dynsym/.dynstr/.gnu.hash in the header page, which
+                   // is what bionic's linker needs to load the image
+                   // directly. Empty (default) keeps bytes identical.
+                   const std::string& interp={},
+                   // R_AARCH64_RELATIVE relocations for a dynamic PIE:
+                   // (slot vaddr, target vaddr) pairs, emitted as
+                   // .rela.dyn in its own PT_LOAD with DT_RELA* tags.
+                   // The interpreter applies them; a static PIE's
+                   // self-relocation stub (linkObjects) does.
+                   const std::vector<std::pair<uint64_t,uint64_t>>& pieRelocs={},
+                   // Emit the PT_PHDR/PT_DYNAMIC surface even with no
+                   // interpreter (static PIE). Default off: bytes
+                   // identical for every pre-existing caller.
+                   bool dynamicSurface=false);
 
 void writeObject(const std::string& path,const std::vector<CompiledFunction>& funcs,const std::vector<Global>& globals,bool pic=false,
                  const DebugLineBlob& debugLine=DebugLineBlob{},const DebugInfoBlob& debugInfo=DebugInfoBlob{},
@@ -352,7 +369,15 @@ void linkObjects(const std::vector<std::string>& inputs,const std::string& outpu
                   // for the Android 16 KB reasoning). Default 4096 keeps bytes identical.
                   uint64_t pageSize=4096,bool gcSections=false,bool verbose=false,
                   const std::vector<std::string>& gcKeep={},
-                  const std::vector<std::string>& gcWeak={});
+                  const std::vector<std::string>& gcWeak={},
+                  // Non-empty: dynamic PIE for a named interpreter
+                  // (Android "/system/bin/linker64"); see writeElfBytes.
+                  const std::string& interp={},
+                  // Dynamic PIE surface + RELATIVE relocations for
+                  // address-valued .data fields. With an interpreter
+                  // the linker applies them; without one (static
+                  // PIE) a self-relocation entry stub does.
+                  bool dynamicPie=false);
 
 // Outcome of one gc-sections pass, for callers that must fail closed
 // when pruning was requested but skipped (build-t-apk): a skipped pass

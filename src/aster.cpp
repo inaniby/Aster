@@ -13518,18 +13518,21 @@ static int runLowerT(int argc,char**argv){
     return allOk?0:1;
 }
 static int runBuildT(int argc,char**argv){
-    bool shared=false,strict=false,placeholder=false,linuxStdlib=false;std::string output;std::vector<std::string> files;
-    const char* usage="aster build-t [--linux] [--so] [--strict] [--placeholder-externals] <file.t>... -o <output>";
+    bool shared=false,strict=false,placeholder=false,linuxStdlib=false,staticPie=false;std::string output;std::vector<std::string> files;
+    const char* usage="aster build-t [--linux|--linux-static|--static-pie] [--so] [--strict] [--placeholder-externals] <file.t>... -o <output>";
     for(int i=2;i<argc;++i){std::string a=argv[i];
-        if(a=="-h"||a=="--help"){std::cout<<"aster build-t: compile .t (Tiecode) files through .t lowering and the AArch64 backend.\nusage: "<<usage<<"\n  --linux  prepend the Aster Linux 基本库 (stdlib-t-linux/控制台.t,\n           found from the cwd or the compiler directory upward);\n           entry convention 类 启动类 / 方法 启动方法()\n";return 0;}
+        if(a=="-h"||a=="--help"){std::cout<<"aster build-t: compile .t (Tiecode) files through .t lowering and the AArch64 backend.\nusage: "<<usage<<"\n  --linux  prepend the Aster Linux 基本库 (stdlib-t-linux/控制台.t,\n           found from the cwd or the compiler directory upward);\n           entry convention 类 启动类 / 方法 启动方法();\n           output is an Android-terminal PIE (ET_DYN, interpreter\n           /system/bin/linker64, 16 KB pages): push it to the phone,\n           chmod +x, run it directly in Termux / an Android terminal\n  --linux-static  same 基本库 + entry, but a static PIE (ET_DYN,\n           no interpreter, 16 KB pages): the kernel loads it\n           directly, runs on aarch64 Linux and Android terminals\n  --static-pie  static PIE output without prepending the 基本库\n";return 0;}
         else if(a=="--so")shared=true;
         else if(a=="--linux")linuxStdlib=true;
+        else if(a=="--linux-static"){linuxStdlib=true;staticPie=true;}
+        else if(a=="--static-pie")staticPie=true;
         else if(a=="--strict")strict=true;
         else if(a=="--placeholder-externals")placeholder=true;
         else if(a=="-o"){if(i+1>=argc){std::cerr<<"aster build-t: usage: "<<usage<<"\n";return 2;}output=argv[++i];}
         else if(a.rfind("--",0)==0){std::cerr<<"aster build-t: usage: "<<usage<<"\n";return 2;}
         else files.push_back(a);}
     if(files.empty()||output.empty()){std::cerr<<"aster build-t: usage: "<<usage<<"\n";return 2;}
+    if((linuxStdlib||staticPie)&&shared){std::cerr<<"aster build-t: --linux/--linux-static/--static-pie produce a PIE executable and cannot combine with --so\n";return 2;}
     if(linuxStdlib){
         // --linux: bring in the self-written Linux 基本库 so a
         // template-shaped program (启动类.启动方法 + 控制台.输出)
@@ -13645,11 +13648,22 @@ static int runBuildT(int argc,char**argv){
     try{
         writeObject(temp,funcs,result.globals,shared);
         if(shared)linkSharedObjects({temp},output,output,{});
+        // --linux: Android terminal direct run. ET_DYN PIE with
+        // PT_INTERP /system/bin/linker64 (bionic refuses ET_EXEC and
+        // a bare static PIE gets no linker TLS setup), 16 KB pages
+        // so it also loads on 16 KB-page devices. --linux-static /
+        // --static-pie: static PIE, no interpreter at all — the
+        // kernel maps it directly (code is PC-relative, syscalls
+        // only, data relocations refused at link), so the same file
+        // runs on aarch64 Linux and in an Android terminal. Plain
+        // build-t stays fixed-address ET_EXEC for qemu / desktop.
+        else if(staticPie)linkObjects({temp},output,0,3,linuxStdlib?16384:4096,false,false,{},{},"",true);
+        else if(linuxStdlib)linkObjects({temp},output,0,3,16384,false,false,{},{},"/system/bin/linker64",true);
         else linkObjects({temp},output,0x400000,2);
     }catch(...){std::remove(temp.c_str());throw;}
     std::remove(temp.c_str());
     size_t instructions=0;for(const auto& fn:funcs)instructions+=fn.code.size();
-    std::cout<<"Aster v"<<kVersion<<": built .t "<<(shared?"shared object":"ELF")
+    std::cout<<"Aster v"<<kVersion<<": built .t "<<(shared?"shared object":staticPie?"static PIE ELF (ET_DYN, no interpreter)":linuxStdlib?"Android PIE ELF (ET_DYN, interp /system/bin/linker64)":"ELF")
              <<" ("<<instructions<<" instructions, "<<funcs.size()<<" functions, "
              <<result.globals.size()<<" globals, "<<result.notes.size()<<" notes): "<<output<<"\n";
     return 0;
