@@ -74,6 +74,9 @@ std::string sha256Hex(const std::vector<uint8_t>& v);
 
 #include "common/common.h"
 #include "common/ast.h"
+#include "common/cow_aggregate_tree.h"
+#include "common/rle_runs.h"
+#include "common/sparse_gap_tree.h"
 #include "lexer/lexer.h"
 #include "parser/parser.h"
 #include "sema/sema.h"
@@ -2750,20 +2753,65 @@ static bool bootstrapSnapshotMaterialise(
     std::vector<Slot> slots;
     slots.reserve(snap.items.size());
     size_t fnOut = 0;
-    uint64_t totalBytes = 0;
-    for (size_t i = 0; i < snap.items.size(); i++) {
-        if (i < snap.fnCount) {
-            if (!live[i]) continue;
-            // live: 1 full body, 2 extern stub (see
-            // fnHeaderSpans).
-            slots.push_back({static_cast<uint32_t>(i),
-                             fnOut++,
-                             live[i] == 2
-                                 ? snap.fnHeaderSpans[i]
-                                       .second
-                                 : snap.items[i].spanLen});
-        } else {
-            uint32_t weight = live[i]
+    // Slot generation walks the live-state array as RLE
+    // uniform segments (src/common/rle_runs.h) instead of
+    // visiting every item: a dead function segment is
+    // skipped in O(1), and each live segment decides its
+    // weight formula once. Extern stubs (live == 2) are
+    // sparse, so they ride as exceptions over the 0/1 base
+    // runs. Segments split at the fn/gl boundary, where
+    // the semantics change (dead functions emit no slot,
+    // dead globals emit a placeholder slot). Slot order,
+    // outIndex and weight match the old per-item scan
+    // exactly.
+    aster::RleRuns<char> liveRuns;
+    {
+        size_t i = 0;
+        while (i < live.size()) {
+            char base = live[i] == 2 ? 0 : live[i];
+            size_t begin = i;
+            while (i < live.size() &&
+                   (live[i] == 2 ? 0 : live[i]) == base)
+                i++;
+            liveRuns.appendRun(base, i - begin);
+        }
+        for (size_t j = 0; j < live.size(); j++)
+            if (live[j] == 2) liveRuns.setException(j, 2);
+    }
+    size_t segmentCount = 0;
+    size_t deadFnSkipped = 0;
+    liveRuns.forEachSegment(
+        [&](const aster::RleRuns<char>::Segment& seg) {
+        segmentCount++;
+        size_t segEnd = seg.begin + seg.length;
+        // Function part [seg.begin, min(segEnd, fnCount)).
+        size_t fnEnd = segEnd < snap.fnCount
+            ? segEnd : snap.fnCount;
+        if (seg.begin < fnEnd) {
+            if (!seg.value) {
+                deadFnSkipped += fnEnd - seg.begin;
+            } else {
+                // live: 1 full body, 2 extern stub (see
+                // fnHeaderSpans).
+                for (size_t i = seg.begin; i < fnEnd;
+                     i++) {
+                    slots.push_back(
+                        {static_cast<uint32_t>(i),
+                         fnOut++,
+                         seg.value == 2
+                             ? snap.fnHeaderSpans[i]
+                                   .second
+                             : snap.items[i].spanLen});
+                }
+            }
+        }
+        // Global part [max(seg.begin, fnCount), segEnd):
+        // every global emits a slot, live in full, dead
+        // as a placeholder weighing its rawData size.
+        size_t glBegin = seg.begin > snap.fnCount
+            ? seg.begin : snap.fnCount;
+        for (size_t i = glBegin; i < segEnd; i++) {
+            uint32_t weight = seg.value
                 ? snap.items[i].spanLen
                 : snap.glHeaders[i - snap.fnCount]
                           .rawDataSize +
@@ -2771,8 +2819,43 @@ static bool bootstrapSnapshotMaterialise(
             slots.push_back({static_cast<uint32_t>(i),
                              i - snap.fnCount, weight});
         }
-        totalBytes += slots.back().weight;
-    }
+    });
+    if (std::getenv("ASTER_BOOTSTRAP_DEBUG"))
+        std::fprintf(stderr,
+                     "bootstrap rle: items=%zu runs=%zu "
+                     "segments=%zu exceptions=%zu "
+                     "slots=%zu dead-fn-skipped=%zu\n",
+                     snap.items.size(),
+                     liveRuns.runCount(), segmentCount,
+                     liveRuns.exceptionCount(),
+                     slots.size(), deadFnSkipped);
+    // Index the slots in a CoW aggregate B-tree snapshot
+    // (src/common/cow_aggregate_tree.h): the root aggregate
+    // gives totalBytes in O(1) and partitionByWeight cuts
+    // the worker ranges by descending for each partition
+    // point, O(ranges * log slots). The bulk build itself
+    // is O(slots), so this is not a speedup over the old
+    // linear scan for a single partition; it puts the slot
+    // weights/live flags in an immutable snapshot whose
+    // aggregates and partition points stay O(1)/O(log N)
+    // to query and whose point updates copy only one
+    // root-to-leaf path, which is the shape incremental
+    // live-set changes need. partitionByWeight
+    // reproduces the old scan's ranges exactly -- target =
+    // totalBytes / ranges, cut at the first slot where the
+    // running sum reaches target, target == 0 and
+    // zero-weight slots included; the equivalence argument
+    // is in the header and the ranges are pinned against a
+    // naive reimplementation of the scan in
+    // tools/check-t-apk-cow-snapshot.sh, so the materialised
+    // output (and hence the package) is unchanged.
+    auto slotTree = CowAggregateTree<>::build(
+        slots.size(), [&](size_t i) {
+            return CowAggregateEntry{
+                slots[i].weight, live[slots[i].item] != 0};
+        });
+    auto slotSnapshot = slotTree.snapshot();
+    uint64_t totalBytes = slotSnapshot.aggregate().weight;
     outFns.clear();
     outFns.resize(fnOut);
     outGls.clear();
@@ -2783,22 +2866,8 @@ static bool bootstrapSnapshotMaterialise(
         if (ranges > slots.size()) ranges = slots.size();
         if (ranges == 0) ranges = 1;
     }
-    std::vector<std::pair<size_t, size_t>> rangeSlots;
-    {
-        uint64_t target = ranges ? totalBytes / ranges : 0;
-        size_t begin = 0;
-        uint64_t acc = 0;
-        for (size_t i = 0; i < slots.size(); i++) {
-            acc += slots[i].weight;
-            if (acc >= target &&
-                rangeSlots.size() + 1 < ranges) {
-                rangeSlots.push_back({begin, i + 1});
-                begin = i + 1;
-                acc = 0;
-            }
-        }
-        rangeSlots.push_back({begin, slots.size()});
-    }
+    std::vector<std::pair<size_t, size_t>> rangeSlots =
+        slotSnapshot.partitionByWeight(ranges);
     std::vector<char> rangeOk(rangeSlots.size(), 0);
     tapkParallelFor(rangeSlots.size(), 1, [&](size_t r) {
         bool ok = true;
@@ -32461,15 +32530,31 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         // nativeRegister must bind: all peers are kept up front.
         // --no-gc-sections keeps all native code, so native
         // reachability says nothing: all peers root the DEX.
-        std::set<size_t> keptPeers;
+        // Kept-peer index set as a sparse gap tree: only
+        // kept peers are stored, each by its relative gap
+        // to the previous kept peer (15 of 307 peers on the
+        // template build; the bootstrap live set was
+        // measured at 26648/35568 and rejected as dense).
+        // The fixpoint copies (grown), grows, compares and
+        // iterates this set every iteration; the tree's
+        // pool-chunk copy and gap-ordered iteration replace
+        // std::set's per-entry heap nodes, with identical
+        // contents and iteration order. Inspection modes
+        // keep every peer: dense by definition there.
+        SparseGapTree<char> keptPeers;
         if(noDexGc||noGcSections){
-            for(size_t i=0;i<peers.size();++i)keptPeers.insert(i);
+            std::vector<std::pair<uint64_t,char>> all;
+            all.reserve(peers.size());
+            for(size_t i=0;i<peers.size();++i)
+                all.push_back({i,static_cast<char>(1)});
+            keptPeers.assignSorted(all);
         }else{
             std::set<std::string> staticRootSet(
                 dexStaticRoots.begin(),dexStaticRoots.end());
             for(size_t i=0;i<peers.size();++i)
                 if(staticRootSet.count(peers[i].binaryName))
-                    keptPeers.insert(i);
+                    keptPeers.insert(
+                        i,static_cast<char>(1));
         }
         auto peerRegisterSymbol=[&](size_t i){
             return aster::dex::jniExportNameForBinary(
@@ -32826,7 +32911,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         // runs the full fixpoint exactly as before.
         std::string jointSeedKey;
         bool jointSeeded=false;
-        std::set<size_t> jointSeedInitialPeers=keptPeers;
+        SparseGapTree<char> jointSeedInitialPeers=keptPeers;
         struct KeptScan {
             std::set<std::string> dispatched,escapedOwners;
             std::set<std::string> literalProjection;
@@ -33155,11 +33240,34 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                         set.insert(reader.str());
                     return set;
                 };
-                std::set<size_t> seedPeers;
+                SparseGapTree<char> seedPeers;
                 uint32_t peerCount=reader.count();
-                for(uint32_t i=0;i<peerCount&&reader.ok;i++)
-                    seedPeers.insert(
-                        static_cast<size_t>(reader.u64()));
+                {
+                    // Stored in iteration (index) order by
+                    // the writer; sort+unique anyway so a
+                    // malformed payload cannot break the
+                    // tree's strictly-increasing invariant
+                    // (std::set deduped silently before).
+                    std::vector<
+                        std::pair<uint64_t,char>> seedEntries;
+                    for(uint32_t i=0;
+                        i<peerCount&&reader.ok;i++)
+                        seedEntries.push_back(
+                            {reader.u64(),
+                             static_cast<char>(1)});
+                    std::sort(seedEntries.begin(),
+                              seedEntries.end());
+                    seedEntries.erase(
+                        std::unique(seedEntries.begin(),
+                                    seedEntries.end(),
+                                    [](const auto& a,
+                                       const auto& b){
+                                        return a.first==
+                                               b.first;
+                                    }),
+                        seedEntries.end());
+                    seedPeers.assignSorted(seedEntries);
+                }
                 std::set<std::string> seedGlue=readSet();
                 std::set<std::string> seedSlotWeak=readSet();
                 std::set<std::string> seedStaticInits=readSet();
@@ -33173,8 +33281,9 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 uint64_t seedDispatchedSlots=reader.u64();
                 bool seedOk=reader.done();
                 if(seedOk){
-                    for(size_t i:seedPeers)
-                        if(i>=peers.size())seedOk=false;
+                    for(auto seedEntry:seedPeers)
+                        if(seedEntry.first>=peers.size())
+                            seedOk=false;
                     for(const auto& glue:seedGlue)
                         if(!glueMethod.count(glue))
                             seedOk=false;
@@ -33210,7 +33319,8 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     jointSeeded=true;
                     std::cerr<<"aster build-t-apk: joint seed "
                                 "hit (kept peers "
-                             <<keptPeers.size()<<", glue "
+                             <<keptPeers.size()<<"/"
+                             <<peers.size()<<", glue "
                              <<keptGlue.size()<<", slot-weak "
                              <<slotWeak.size()
                              <<"); confirming with one "
@@ -33224,9 +33334,12 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                             "fixpoint did not converge; refusing "
                             "to package");
             std::vector<std::string> gcKeep=gcKeepBase;
-            for(size_t i:keptPeers)
+            for(auto keptEntry:keptPeers){
+                size_t i=static_cast<size_t>(
+                    keptEntry.first);
                 if(!p7StaticHolder(peers[i]))
                     gcKeep.push_back(peerRegisterSymbol(i));
+            }
             for(const std::string& glue:keptGlue)
                 gcKeep.push_back(glue);
             for(const std::string& init:keptStaticInits)
@@ -33252,9 +33365,13 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             if(useRuntime)exportNames.push_back("JNI_OnLoad");
             for(const char* m:kJniMethods)
                 exportNames.push_back(jniPrefix+m);
-            for(size_t i:keptPeers)
+            for(auto keptEntry:keptPeers){
+                size_t i=static_cast<size_t>(
+                    keptEntry.first);
                 if(!p7StaticHolder(peers[i]))
-                    exportNames.push_back(peerRegisterSymbol(i));
+                    exportNames.push_back(
+                        peerRegisterSymbol(i));
+            }
             // Volume3: DT_NEEDED is derived in the linker from
             // the undefined symbols actually imported
             // (ndkLibraryFor); a hardcoded list shipped liblog
@@ -33287,12 +33404,13 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 keptStaticInits=std::move(grownStaticInits);
                 continue;
             }
-            std::set<size_t> nativePeers;
+            SparseGapTree<char> nativePeers;
             if(!noGcSections)
                 for(size_t i=0;i<peers.size();++i)
                     if(gcReport.keptNames.count(
                            "p7_register_"+std::to_string(i)))
-                        nativePeers.insert(i);
+                        nativePeers.insert(
+                            i,static_cast<char>(1));
             // R6: .t-side use of a declared-class component's
             // owner (kept method/constructor/init symbol) keeps
             // both the manifest fragment and its peer class --
@@ -33311,7 +33429,9 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                         auto it=gcReport.keptNames.lower_bound(prefix);
                         if(it!=gcReport.keptNames.end()&&
                            it->rfind(prefix,0)==0)
-                            nativePeers.insert(cf.peerIndex);
+                            nativePeers.insert(
+                                cf.peerIndex,
+                                static_cast<char>(1));
                     }
                 }
             std::vector<std::string> roots=dexStaticRoots;
@@ -33320,8 +33440,12 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 if(rootSet.insert(peers[i].binaryName).second)
                     roots.push_back(peers[i].binaryName);
             };
-            for(size_t i:keptPeers)addPeerRoot(i);
-            for(size_t i:nativePeers)addPeerRoot(i);
+            for(auto keptEntry:keptPeers)
+                addPeerRoot(static_cast<size_t>(
+                    keptEntry.first));
+            for(auto nativeEntry:nativePeers)
+                addPeerRoot(static_cast<size_t>(
+                    nativeEntry.first));
             bool submitKept=false;
             for(auto it=gcReport.keptNames.lower_bound(
                      "__aster_cn_t_submit_");
@@ -33448,11 +33572,16 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             }
             std::map<std::string,std::string> rootReasons=
                 dexRootReasonByBinary;
-            for(size_t i:keptPeers)
-                rootReasons.emplace(peers[i].binaryName,
+            for(auto keptEntry:keptPeers)
+                rootReasons.emplace(
+                    peers[static_cast<size_t>(
+                              keptEntry.first)]
+                        .binaryName,
                     "root:peer-fixpoint");
-            for(size_t i:nativePeers)
-                rootReasons[peers[i].binaryName]=
+            for(auto nativeEntry:nativePeers)
+                rootReasons[peers[static_cast<size_t>(
+                                      nativeEntry.first)]
+                                .binaryName]=
                     "root:peer-native-register-reachable";
             if(runnableRoot){
                 std::string packageBinary=packageName;
@@ -33724,11 +33853,13 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             std::set<std::string> keptClassNames;
             for(const auto& cls:dexGc.classes)
                 keptClassNames.insert(cls.binaryName);
-            std::set<size_t> grown=keptPeers;
-            grown.insert(nativePeers.begin(),nativePeers.end());
+            SparseGapTree<char> grown=keptPeers;
+            for(auto nativeEntry:nativePeers)
+                grown.insert(nativeEntry.first,
+                             static_cast<char>(1));
             for(size_t i=0;i<peers.size();++i)
                 if(keptClassNames.count(peers[i].binaryName))
-                    grown.insert(i);
+                    grown.insert(i,static_cast<char>(1));
             std::set<std::string> newSlotWeak=slotWeak;
             if(!noGcSections&&!slotPruneDisabled){
                 std::set<std::string> dispatched,escapedOwners;
@@ -33875,7 +34006,8 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 for(const auto& n:set)writer.str(n);
             };
             writer.u32(static_cast<uint32_t>(keptPeers.size()));
-            for(size_t i:keptPeers)writer.u64(i);
+            for(auto keptEntry:keptPeers)
+                writer.u64(keptEntry.first);
             writeSet(keptGlue);
             writeSet(slotWeak);
             writeSet(keptStaticInits);
@@ -33917,9 +34049,13 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     entriesTotal+=peer.methods.size();
                 compileRegisterTu(filtered);
                 std::vector<std::string> gcKeep=gcKeepBase;
-                for(size_t i:keptPeers)
+                for(auto keptEntry:keptPeers){
+                    size_t i=static_cast<size_t>(
+                        keptEntry.first);
                     if(!p7StaticHolder(peers[i]))
-                        gcKeep.push_back(peerRegisterSymbol(i));
+                        gcKeep.push_back(
+                            peerRegisterSymbol(i));
+                }
                 for(const std::string& glue:keptGlue)
                     gcKeep.push_back(glue);
                 for(const std::string& init:keptStaticInits)
@@ -34110,10 +34246,10 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             if(haveDexGc)
                 for(const auto& cls:dexGc.classes)
                     keptClassNames.insert(cls.binaryName);
-            std::set<size_t> dropFragments;
+            SparseGapTree<char> dropFragments;
             std::set<std::string> dropOwners;
             for(const auto& cf:conditionalFragments){
-                bool reached=keptPeers.count(cf.peerIndex)!=0||
+                bool reached=keptPeers.contains(cf.peerIndex)||
                     keptClassNames.count(cf.binary)!=0;
                 // .t-side use of the declaring class counts too:
                 // a kept method/constructor/init symbol of the
@@ -34146,7 +34282,9 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                         cf.binary+"> from "+cf.owner+
                         " kept (declaring class reachable)");
                 }else{
-                    dropFragments.insert(cf.fragmentIndex);
+                    dropFragments.insert(
+                        cf.fragmentIndex,
+                        static_cast<char>(1));
                     dropOwners.insert(cf.owner);
                     conditionalLog.push_back(
                         "declared-class component <"+cf.tag+" "+
@@ -34159,7 +34297,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 std::string droppedText;
                 std::vector<aster::manifest::Fragment> keptFrags;
                 for(size_t fi=0;fi<decl.fragments.size();++fi){
-                    if(dropFragments.count(fi))
+                    if(dropFragments.contains(fi))
                         droppedText+=decl.fragments[fi].content;
                     else keptFrags.push_back(decl.fragments[fi]);
                 }
@@ -34660,7 +34798,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                <<" lambda="<<degrade.lambdaClasses<<"\n";
             size_t holderPeers=0,keptHolder=0;
             for(size_t i=0;i<peers.size();++i)if(peers[i].isHolder){
-                holderPeers++; if(keptPeers.count(i))keptHolder++;}
+                holderPeers++; if(keptPeers.contains(i))keptHolder++;}
             rep<<"leaf categories:";
             for(const auto& kv:degrade.categories)
                 rep<<" "<<kv.first<<"="<<kv.second;
