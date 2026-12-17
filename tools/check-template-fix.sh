@@ -63,10 +63,19 @@
 # event (section 4 was a dead method only the whole-library link
 # kept) and the ELF symbol scans below read .dynsym, the shipped
 # table, not the stripped .symtab.
+#   7. 对象[] array crossing (FIX-LOG deviation): 14 leaves
+#      with a [Ljava/lang/Object; parameter packed the native
+#      heap array raw -- same DecodeGlobal crash shape when
+#      reached. Fix: descriptor-typed conversion both ways
+#      (leaf pack/return + element copy-back, forwarding/
+#      accessor/event), plus 对象[] <-> 对象 slot conversion
+#      for the arraycopy shape; only known refs probed.
 # Env: ASTER (default build/aster; built under flock if
 # missing), ASTER_OLD (optional pre-fix binary for 1-4),
 # ASTER_OLD_CTX (optional pre-Context-fix binary for 5),
-# ASTER_OLD_ISINST (optional pre-round-3 binary for 6).
+# ASTER_OLD_ISINST (optional pre-round-3 binary for 6),
+# ASTER_OLD_OBJARRAY (optional pre-array-crossing binary
+# for 7).
 set -eu
 # Release log strip (R10) removes diagnostic log strings by
 # default; this suite asserts on them as host-visible evidence
@@ -671,6 +680,165 @@ for carrier in activity native; do
     pass "IsInstanceOf probe gated on known-ref registry ($carrier)"
 done
 
+# --- 7. 对象[] array crossing (14 [Ljava/lang/Object; leaves) ------
+# FIX-LOG deviation: leaves taking 对象[] （反射 执行/创建实例,
+# 文本.格式化, 设置扩展2, 数组操作, 调试输出2, ...) packed the
+# native heap array (16-byte header + element slots) raw into
+# the [Ljava/lang/Object; jvalue -- the template-crash shape
+# (ART DecodeGlobal on the array body) whenever such a leaf is
+# reached. Fix: descriptor-typed crossings convert both ways
+# (leaf pack NewObjectArray + per-element noted-jobject check,
+# leaf return GetObjectArrayElement into a fresh native array,
+# element writes copy back after a non-throwing leaf call;
+# Java->native forwarding/accessor/event parameter and return
+# likewise), and 对象[] <-> 对象 slot conversion in
+# t_lowering convertValue covers the arraycopy shape
+# （复制数组 源数组: 对象). Only known-ref values are probed
+# (round-3 rule); an unnoted value must carry the native array
+# header magic or the conversion fails closed with a log.
+# Host assertion (independent ELF parse): new .so, both
+# carriers, carries the exact array descriptors and real BL
+# call sites to the three conversion helpers; the pre-fix
+# binary's .so has the descriptors but no helper -- the raw
+# native-array pack (old-fail under ASTER_OLD_OBJARRAY below).
+cat > "$WORK/object-array.t" <<'EOF'
+@导入Java("android.content.Context")
+@指代类("android.content.Context")
+@禁止创建对象
+类 演示环境
+	方法 弹出提示(内容 : 对象, 长时显示 : 逻辑型 = 假)
+		code android.widget.Toast.makeText(#this, String.valueOf(#内容), #长时显示 ? 1 : 0).show();
+	结束 方法
+结束 类
+类 演示数组
+	方法 格式化演示(格式 : 文本, 参数 : 对象[]) : 文本
+		code return String.format(#格式, #参数);
+	结束 方法
+	方法 取参数() : 对象[]
+		code return new Object[] { "甲", Integer.valueOf(42) };
+	结束 方法
+	方法 写入演示(目标 : 对象[])
+		code #目标[0] = "已写入";
+	结束 方法
+	方法 复制演示(源 : 对象, 目标 : 对象)
+		code System.arraycopy(#源, 0, #目标, 0, 1);
+	结束 方法
+结束 类
+类 启动演示
+	变量 环境 : 演示环境
+	事件 启动演示:创建完毕()
+		变量 演示 : 演示数组 = 创建 演示数组()
+		变量 参数 : 对象[2]
+		参数[0] = [[你好]]
+		参数[1] = 42
+		变量 结果 : 文本 = 演示.格式化演示([[%s-%d]], 参数)
+		变量 返回数组 : 对象[] = 演示.取参数()
+		变量 第一 : 文本 = 返回数组[0]
+		演示.写入演示(参数)
+		变量 写回 : 文本 = 参数[0]
+		变量 盒子 : 对象 = 参数
+		变量 还原 : 对象[] = 盒子
+		演示.复制演示(参数, 还原)
+		变量 复制后 : 文本 = 还原[0]
+		环境.弹出提示(结果 + [[/]] + 第一 + [[/]] + 写回 + [[/]] + 复制后, 真)
+	结束 事件
+结束 类
+EOF
+cat > "$WORK/check-objarray-so.py" <<'PYEOF7'
+import struct, sys, zipfile
+# usage: check-objarray-so.py <apk> <new|old>
+z = zipfile.ZipFile(sys.argv[1])
+so = z.read("lib/arm64-v8a/libtpl.so")
+mode = sys.argv[2]
+for desc in (b"(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;",
+             b"()[Ljava/lang/Object;",
+             b"([Ljava/lang/Object;)V"):
+    assert desc in so, desc
+e_shoff = struct.unpack_from("<Q", so, 0x28)[0]
+e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", so, 0x3A)
+secs = []
+for i in range(e_shnum):
+    off = e_shoff + i * e_shentsize
+    name, typ = struct.unpack_from("<II", so, off)
+    addr, offset, size = struct.unpack_from("<QQQ", so, off + 16)
+    link, entsize = struct.unpack_from("<I", so, off + 40)[0], \
+        struct.unpack_from("<Q", so, off + 56)[0]
+    secs.append((name, typ, addr, offset, size, link, entsize))
+shstr = secs[e_shstrndx]
+def sec_name(sec):
+    start = shstr[3] + sec[0]
+    end = so.index(b"\0", start)
+    return so[start:end].decode()
+syms = {}
+text = None
+for sec in secs:
+    if sec_name(sec) == ".text":
+        text = sec
+    if sec[1] in (2, 11):
+        strsec = secs[sec[5]]
+        for j in range(sec[4] // sec[6]):
+            off = sec[3] + j * sec[6]
+            nm = struct.unpack_from("<I", so, off)[0]
+            shndx = struct.unpack_from("<H", so, off + 6)[0]
+            val = struct.unpack_from("<Q", so, off + 8)[0]
+            if nm and shndx:
+                start = strsec[3] + nm
+                end = so.index(b"\0", start)
+                syms[so[start:end].decode()] = val
+assert text is not None
+def bl_calls(target):
+    n = 0
+    for k in range(0, text[4] - 3, 4):
+        w = struct.unpack_from("<I", so, text[3] + k)[0]
+        if w & 0xFC000000 == 0x94000000:
+            imm = w & 0x03FFFFFF
+            if imm & 0x02000000:
+                imm -= 0x04000000
+            if text[2] + k + imm * 4 == target:
+                n += 1
+    return n
+helpers = ("p7_object_array_to_java",
+           "p7_object_array_from_java",
+           "p7_object_array_copy_back")
+if mode == "new":
+    for name in helpers:
+        assert name in syms, name
+        calls = bl_calls(syms[name])
+        assert calls >= 1, (name, calls)
+        print("%s: %d BL call site(s)" % (name, calls))
+    for msg in (b"p7 object-array-to-java: element is not a noted jobject",
+                b"p7 object-array-from-java: noted value is not a Java Object[]"):
+        assert msg in so, msg
+    print("object-array fail-closed log strings present")
+else:
+    for name in helpers:
+        assert name not in syms, \
+            "pre-fix .so unexpectedly has %s" % name
+    print("old object-array raw-pack crash shape confirmed")
+PYEOF7
+for carrier in activity native; do
+    "$ASTER" build-t-apk --carrier $carrier --export-all \
+        --placeholder-externals \
+        --runtime-dir "$REPO/src/runtime" \
+        --package com.example.objectarray --label objectarray \
+        --so-name tpl "$WORK/object-array.t" \
+        -o "$WORK/object-array-$carrier.apk" \
+        > "$WORK/object-array-$carrier.out" 2>&1 \
+        || { cat "$WORK/object-array-$carrier.out"; \
+             fail "object-array build-t-apk $carrier"; }
+    "$ASTER" verify-t-apk "$WORK/object-array-$carrier.apk" \
+        > "$WORK/object-array-$carrier-verify.out" 2>&1 \
+        || { cat "$WORK/object-array-$carrier-verify.out"; \
+             fail "object-array verify-t-apk $carrier"; }
+    grep -q "^PASS verify-t-apk" \
+        "$WORK/object-array-$carrier-verify.out" \
+        || fail "object-array verify PASS line $carrier"
+    python3 "$WORK/check-objarray-so.py" \
+        "$WORK/object-array-$carrier.apk" new \
+        || fail "object-array .so call sites $carrier"
+    pass "object-array conversion linked ($carrier)"
+done
+
 # --- old-fail ---------------------------------------------------------
 if [ -n "${ASTER_OLD:-}" ]; then
     if "$ASTER_OLD" build-t --so "$WORK/await-void.t" \
@@ -781,5 +949,23 @@ if [ -n "${ASTER_OLD_ISINST:-}" ]; then
             || fail "old isinst crash shape $carrier"
     done
     pass "old-fail: unguarded IsInstanceOf probe of native half on pre-round-3 binary (both carriers)"
+fi
+# --- old-fail: object-array crossing (pre-fix binary) ---------------
+if [ -n "${ASTER_OLD_OBJARRAY:-}" ]; then
+    for carrier in activity native; do
+        "$ASTER_OLD_OBJARRAY" build-t-apk --carrier $carrier \
+            --export-all --placeholder-externals \
+            --runtime-dir "$REPO/src/runtime" \
+            --package com.example.objectarray --label objectarray \
+            --so-name tpl "$WORK/object-array.t" \
+            -o "$WORK/object-array-old-$carrier.apk" \
+            > "$WORK/object-array-old-$carrier.out" 2>&1 \
+            || { cat "$WORK/object-array-old-$carrier.out"; \
+                 fail "old object-array build $carrier"; }
+        python3 "$WORK/check-objarray-so.py" \
+            "$WORK/object-array-old-$carrier.apk" old \
+            || fail "old object-array crash shape $carrier"
+    done
+    pass "old-fail: object-array raw native-array pack on pre-fix binary (both carriers)"
 fi
 echo "check-template-fix: ALL PASS"

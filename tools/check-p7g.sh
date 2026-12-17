@@ -228,9 +228,10 @@ m = re.search(
     r"files=79 classes=388 structs=369 functions=(\d+) "
     r"methods=3177 external=(\d+) "
     r"code-placeholder-external=(\d+) unresolved-external=18 "
-    # 11 = 5 embedded + 6 对象 slot conversion helpers
-    # (bootstrap-supplied, 2026-12-13 template crash fix).
-    r"runtime-primitive-external=16 other-external=(\d+) "
+    # 18 = 16 before + 2 对象[] <-> 对象 array-crossing
+    # wrappers (bootstrap-supplied, like the 对象 slot
+    # conversion helpers of the 2026-12-13 template fix).
+    r"runtime-primitive-external=18 other-external=(\d+) "
     r"globals=(\d+) strings=527 code-blocks=3068 events=172 "
     r"layouts=0 bindings=4796 resolved-annotation-constants=50 "
     r"notes=107 code-degraded=(\d+)/1962 "
