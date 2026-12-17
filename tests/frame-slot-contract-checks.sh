@@ -506,11 +506,11 @@ mutate 'm4: compact frames stop checking the 8191 bound' \
     'if(want<=8191u){' \
     'if(true){' 2
 mutate 'm5: lexer takes a second fractional part again' \
-    "if(!isHex&&!isBin&&!seenDot&&!seenExp&&q=='.'&&std::isdigit((unsigned char)peek(1))){" \
-    "if(!isHex&&!isBin&&q=='.'&&std::isdigit((unsigned char)peek(1))){"
+    "if(!seenDot&&!seenExp&&d=='.'&&isDig(at(q+1))){" \
+    "if(d=='.'&&isDig(at(q+1))){"
 mutate 'm6: lexer takes a second exponent again' \
-    "if(!isHex&&!isBin&&!seenExp&&(q=='e'||q=='E')){" \
-    "if(!isHex&&!isBin&&(q=='e'||q=='E')){"
+    "if(!seenExp&&(d=='e'||d=='E')){" \
+    "if((d=='e'||d=='E')){"
 
 # ---------------------------------------------------------------------------
 printf '%s\n' '[9/9] Byte baseline: H-4 @embed + M3.6 lifecycle re-pins, all 393 rows reproduced'
