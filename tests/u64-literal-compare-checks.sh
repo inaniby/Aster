@@ -89,7 +89,7 @@ fi
 # computation (a 20-term chain already ran 11M type computations).
 [ "$(aster_count_c 'Ty exprTypeUncached(const Expr& e) const {' src/backend-aarch64/codegen.h)" -eq 1 ] \
     || { echo 'FAIL: exprType lost its uncached implementation (A-11)' >&2; exit 1; }
-[ "$(aster_count_c 'ExprTypeCell& cell=exprTypeCache[' src/backend-aarch64/codegen.h)" -eq 1 ] \
+[ "$(aster_count_c 'if(cell.key==&e)return cell.ty;' src/backend-aarch64/codegen.h)" -eq 1 ] \
     || { echo 'FAIL: exprType is not memoised any more (A-11)' >&2; exit 1; }
 grep -qF 'throw Error(std::string(what)+" is too large at ' src/parser/parser.h \
     || { echo 'FAIL: unsignedLiteral no longer names the overflow it reports (F-07)' >&2; exit 1; }
