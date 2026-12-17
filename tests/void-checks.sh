@@ -406,7 +406,7 @@ mutate(){ # $1 = label, $2 = sed script
 # two sites: the dedicated Sema message (7936) and the integer/struct return
 # path's checkValue (7949/7967), which would otherwise reject `got void`.
 # Neutralise both so the witness builds — proving the refusal is load-bearing.
-mutate m1 's|if(retType==Ty::Void){|if(false){|; s|checkValue(retType,\*s.expr,actual,"return type mismatch in function "+fn);|if(retType!=Ty::Void)checkValue(retType,*s.expr,actual,"return type mismatch in function "+fn);|'
+mutate m1 's|if(retType==Ty::Void){|if(false){|; s|checkValue(retType,\*s.expr,actual,What{"return type mismatch in function ",fn});|if(retType!=Ty::Void)checkValue(retType,*s.expr,actual,What{"return type mismatch in function ",fn});|g'
 printf '%s\n' 'fn f() : void { return 5; }
 fn main() : i32 { return 0; }' > "$W/m1.ast"
 # The original refuses `return 5;` in a void fn; the mutant accepts it, so it builds.
