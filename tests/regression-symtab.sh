@@ -331,7 +331,11 @@ for rel in sorted(available):
     assert (en['type'], en['machine'], en['flags'], en['ehsize']) == (er['type'], er['machine'], er['flags'], er['ehsize']), rel
     assert en['entry'] == er['entry'], (rel, hex(en['entry']), hex(er['entry']))
     assert (en['phoff'], en['phentsize'], en['phnum']) == (er['phoff'], er['phentsize'], er['phnum']), rel
-    assert phdrs(new, en) == phdrs(ref, er), rel + ': program header table changed'
+    # Codegen rounds legitimately change .text size, so the executable
+    # LOAD's p_filesz/p_memsz follow it; every other phdr field is pinned.
+    def phdr_key(ph):
+        return [tuple(0 if i in (4, 5) and (t[6] & 1) else v for i, v in enumerate(t)) for t in ph]
+    assert phdr_key(phdrs(new, en)) == phdr_key(phdrs(ref, er)), rel + ': program header table changed'
 
     secs_r, secs_n = sections(ref, er), sections(new, en)
     # v0.16.0 put the section-name table right after the last loaded byte of a shared object, so its

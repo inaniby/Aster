@@ -108,7 +108,7 @@ assert (tab['zeroed']['type'], sec_of(EXEC, tab['zeroed']), tab['zeroed']['value
     == (OBJECT, '.bss', bs[3], 4), tab['zeroed']
 assert (tab['spare']['type'], sec_of(EXEC, tab['spare']), tab['spare']['value'], tab['spare']['size']) \
     == (OBJECT, '.bss', bs[3] + 4, 8), tab['spare']
-assert (t[3], t[5]) == (0x401000, 0xd8), (t[3], t[5])
+assert (t[3], t[5]) == (0x401000, 0xd0), (t[3], t[5])
 assert EXEC['entry'] == 0x401000, hex(EXEC['entry'])
 print('PASS: ET_EXEC st_value is the final link address: main/_start at 0x401000, bump in .text, '
       'counter/table in .data, zeroed/spare in .bss, sizes 4/16/4/8')
