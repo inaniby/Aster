@@ -22463,6 +22463,37 @@ fn p7_seed_context_field(env: ptr, peer: ptr, cls: ptr) : void {
     let z: ptr = 0;
     if (g_p4_activity == z || peer == z || cls == z) { return; }
     let get_field: fn(ptr, ptr, ptr, ptr) : ptr = p4_fn(env, 752);
+    let get_obj0: fn(ptr, ptr, ptr) : ptr = p4_fn(env, 760);
+    // 窗口 family: the peer extends Activity (the 结绳 window
+    // IS the Activity), but p7_create's no-arg NewObject never
+    // attaches it, so ContextWrapper.mBase stays null and every
+    // Context leaf on the peer half -- 弹出提示 resolving the
+    // slot peer as the Context, or @code onInit calling
+    // Toast.makeText(this, ...) -- NPEs inside
+    // ContextWrapper.getResources()/getSystemService(), which
+    // the leaf glue then clears and logs: dispatch fired, no
+    // Toast ever showed (default-events2 methodform device
+    // probe, 2026-12-17; host fake-JNI run showed the Toast
+    // leaf receiving the detached peer, not the carrier).
+    // Seed a still-null mBase from the carrier Activity, the
+    // only real Activity in this carrier model, exactly like
+    // the context field below. Peers that are not
+    // ContextWrappers probe-fail with a cleared exception and
+    // are untouched; an attached base is never overwritten.
+    // JNI GetFieldID walks superclasses and ignores Java
+    // access control, so the private ContextWrapper field is
+    // reachable through the peer class.
+    let bfid: ptr = get_field(env, cls, "mBase",
+                              "Landroid/content/Context;");
+    if (p4_check(env) == 0 && bfid != z) {
+        let base: ptr = get_obj0(env, peer, bfid);
+        if (p4_check(env) == 0 && base == z) {
+            let set_obj0: fn(ptr, ptr, ptr, ptr) : void =
+                p4_fn(env, 832);
+            set_obj0(env, peer, bfid, g_p4_activity);
+            let bad0: i32 = p4_check(env);
+        }
+    }
     let fid: ptr = get_field(env, cls, "context",
                              "Landroid/content/Context;");
     if (p4_check(env) != 0 || fid == z) { return; }
