@@ -324,12 +324,20 @@ bool isRefNameChar(char c) {
 // silently ignore the attribute (icon/theme). This was the P4
 // known deviation that failed P6 demo4 installation on device.
 bool resolveSymbolicRef(const std::string& full, const std::string& value,
-                        const std::map<std::string, uint32_t>& resourceIds,
+                        const EncodeOptions& options,
                         TypedValue& tv) {
+    const std::map<std::string, uint32_t>& resourceIds =
+        options.resourceIds;
     if (value.size() < 3 || (value[0] != '@' && value[0] != '?'))
         return false;
     std::string rest = value.substr(1);
     if (rest.rfind("0x", 0) == 0) return false;  // numeric, handled above
+    if (value == "@null") {
+        tv.type = 0x00;  // TYPE_NULL
+        tv.data = 0;
+        return true;
+    }
+    if (rest.rfind("+id/", 0) == 0) rest = rest.substr(1);  // @+id/x
     std::string pkg, type, name;
     size_t colon = rest.find(':');
     size_t slash = rest.find('/');
@@ -363,12 +371,24 @@ bool resolveSymbolicRef(const std::string& full, const std::string& value,
             "rejects)");
     };
     if (value[0] == '?') {
-        // Theme attribute reference: id is the framework attr id.
-        if (!pkg.empty() && pkg != "android") unresolved();
-        auto it = androidAttrIds().find(name);
-        if (type != "attr" || it == androidAttrIds().end()) unresolved();
+        // Theme attribute reference: ?android:attr/name is a
+        // framework attr, ?attr/name / ?name an app attr when
+        // one is merged, else a framework attr.
+        if (type != "attr") unresolved();
+        uint32_t id = 0;
+        if (pkg.empty()) {
+            auto it = resourceIds.find("attr/" + name);
+            if (it != resourceIds.end()) id = it->second;
+        }
+        if (!id && (pkg.empty() || pkg == "android")) {
+            auto it = androidAttrIds().find(name);
+            if (it != androidAttrIds().end()) id = it->second;
+            else if (options.frameworkAttr)
+                id = options.frameworkAttr(name);
+        }
+        if (!id) unresolved();
         tv.type = 0x02;  // TYPE_ATTRIBUTE
-        tv.data = it->second;
+        tv.data = id;
         return true;
     }
     if (pkg == "android") {
@@ -380,9 +400,20 @@ bool resolveSymbolicRef(const std::string& full, const std::string& value,
                 return true;
             }
         }
+        if (options.frameworkResource) {
+            uint32_t id = options.frameworkResource(type, name);
+            if (id) {
+                tv.type = 0x01;
+                tv.data = id;
+                return true;
+            }
+        }
         unresolved();
     }
-    if (!pkg.empty()) unresolved();  // other packages' resources: no ids here
+    // A library's own res files may qualify references with
+    // the library package (@androidx.appcompat:color/x);
+    // after the merge those are app resources.
+    (void)pkg;
     auto it = resourceIds.find(type + "/" + name);
     if (it != resourceIds.end()) {
         tv.type = 0x01;
@@ -405,12 +436,35 @@ bool resolveSymbolicRef(const std::string& full, const std::string& value,
     return true;  // unreachable; unresolved() throws
 }
 
+// Res_value complex encoding (dimension/fraction):
+// mantissa in the top 24 bits, radix in bits 4-5, unit in
+// bits 0-3. Radices: 0 = 23p0 (integer), 1 = 16p7,
+// 2 = 8p15, 3 = 0p23. Pick the coarsest radix that keeps
+// the value exact, as aapt does (16dp -> 0x1001).
+uint32_t encodeComplex(double value, uint32_t unit) {
+    static const double kScale[4] = {1.0, 128.0, 32768.0,
+                                     8388608.0};
+    for (uint32_t radix = 0; radix < 4; ++radix) {
+        double scaled = value * kScale[radix];
+        double rounded = std::round(scaled);
+        if (std::fabs(scaled - rounded) < 1e-9 &&
+            rounded >= -8388608.0 && rounded <= 8388607.0) {
+            int32_t mantissa = static_cast<int32_t>(rounded);
+            return (static_cast<uint32_t>(mantissa) << 8) |
+                   (radix << 4) | unit;
+        }
+    }
+    double scaled = value * kScale[3];
+    int32_t mantissa = static_cast<int32_t>(std::round(scaled));
+    return (static_cast<uint32_t>(mantissa) << 8) | (3u << 4) | unit;
+}
+
 // Type one attribute value. `local` is the attribute name without a
 // namespace prefix; `full` is as written, for diagnostics. The raw
 // text is always kept in the string pool by the caller.
 TypedValue typeValue(const std::string& full, const std::string& local,
                      const std::string& value, uint32_t rawIndex,
-                     const std::map<std::string, uint32_t>& resourceIds) {
+                     const EncodeOptions& options) {
     TypedValue tv;
     tv.data = rawIndex;
     // Numeric resource / attribute references (the form a binary
@@ -426,7 +480,7 @@ TypedValue typeValue(const std::string& full, const std::string& local,
         throw Error("manifest: malformed resource reference '" + value +
                     "' for attribute " + full);
     }
-    if (resolveSymbolicRef(full, value, resourceIds, tv)) return tv;
+    if (resolveSymbolicRef(full, value, options, tv)) return tv;
     if (boolAttrs().count(local) &&
         (value == "true" || value == "false")) {
         tv.type = 0x12;  // TYPE_INT_BOOLEAN
@@ -509,6 +563,270 @@ TypedValue typeValue(const std::string& full, const std::string& local,
             return tv;
         }
         // Not a colour: fall through to string (e.g. a fragment id).
+    }
+    // Res-XML value shapes (AAR layout/drawable/anim/...):
+    // type by shape the way aapt does from the attribute
+    // format. String-typed framework attributes keep their
+    // literal even when it looks like a bool/number
+    // (android:text="true" is text, not a boolean).
+    static const std::set<std::string> stringAttrs = {
+        "text", "hint", "contentDescription", "title", "subtitle",
+        "summary", "key", "name", "label", "tag", "fontFamily",
+        "typeface", "entries", "prompt",
+        "positiveButtonText", "negativeButtonText",
+        "neutralButtonText", "dialogTitle", "dialogMessage",
+        "id", "class", "package", "process",
+        "permission", "authorities", "scheme", "host", "path",
+        "mimeType", "action", "category", "data", "value",
+        "propertyName", "fontVariationSettings", "stateListAnimator",
+    };
+    if (!stringAttrs.count(local)) {
+        // App attr enum/flag values from merged <attr> defs.
+        auto appEnum = options.appAttrEnums.find(local);
+        if (appEnum != options.appAttrEnums.end()) {
+            int64_t combined = 0;
+            bool ok = true;
+            size_t begin = 0;
+            while (ok) {
+                size_t bar = value.find('|', begin);
+                std::string part = detail::trim(value.substr(
+                    begin, bar == std::string::npos ? bar : bar - begin));
+                auto pit = appEnum->second.find(part);
+                if (pit == appEnum->second.end()) ok = false;
+                else combined |= pit->second;
+                if (bar == std::string::npos) break;
+                begin = bar + 1;
+            }
+            if (ok) {
+                tv.type = 0x10;
+                tv.data = static_cast<uint32_t>(combined);
+                return tv;
+            }
+        }
+        // Common framework enum/flag attributes (values are
+        // the public android.R / attrs.xml constants).
+        static const std::map<std::string,
+                              std::map<std::string, int64_t>>
+            resEnums = {
+                {"layout_width", {{"match_parent", -1},
+                                  {"fill_parent", -1},
+                                  {"wrap_content", -2}}},
+                {"layout_height", {{"match_parent", -1},
+                                   {"fill_parent", -1},
+                                   {"wrap_content", -2}}},
+                {"orientation", {{"horizontal", 0}, {"vertical", 1}}},
+                {"visibility", {{"visible", 0},
+                                {"invisible", 4},
+                                {"gone", 8}}},
+                {"gravity",
+                 {{"top", 0x30}, {"bottom", 0x50}, {"left", 0x03},
+                  {"right", 0x05}, {"center_vertical", 0x10},
+                  {"fill_vertical", 0x70}, {"center_horizontal", 0x01},
+                  {"fill_horizontal", 0x07}, {"center", 0x11},
+                  {"fill", 0x77}, {"clip_vertical", 0x80},
+                  {"clip_horizontal", 0x08}, {"start", 0x00800003},
+                  {"end", 0x00800005}}},
+                {"layout_gravity",
+                 {{"top", 0x30}, {"bottom", 0x50}, {"left", 0x03},
+                  {"right", 0x05}, {"center_vertical", 0x10},
+                  {"fill_vertical", 0x70}, {"center_horizontal", 0x01},
+                  {"fill_horizontal", 0x07}, {"center", 0x11},
+                  {"fill", 0x77}, {"clip_vertical", 0x80},
+                  {"clip_horizontal", 0x08}, {"start", 0x00800003},
+                  {"end", 0x00800005}}},
+                {"textStyle", {{"normal", 0}, {"bold", 1},
+                               {"italic", 2}}},
+                {"ellipsize", {{"none", 0}, {"start", 1},
+                               {"middle", 2}, {"end", 3},
+                               {"marquee", 4}}},
+                {"scaleType", {{"matrix", 0}, {"fitXY", 1},
+                               {"fitStart", 2}, {"fitCenter", 3},
+                               {"fitEnd", 4}, {"center", 5},
+                               {"centerCrop", 6},
+                               {"centerInside", 7}}},
+                {"importantForAccessibility",
+                 {{"auto", 0}, {"yes", 1}, {"no", 2},
+                  {"noHideDescendants", 4}}},
+                {"layerType", {{"none", 0}, {"software", 1},
+                               {"hardware", 2}}},
+                {"textAlignment", {{"inherit", 0}, {"gravity", 1},
+                                   {"textStart", 2}, {"textEnd", 3},
+                                   {"center", 4}, {"viewStart", 5},
+                                   {"viewEnd", 6}}},
+                {"textDirection", {{"inherit", 0},
+                                   {"firstStrong", 1},
+                                   {"anyRtl", 2}, {"ltr", 3},
+                                   {"rtl", 4}, {"locale", 5},
+                                   {"firstStrongLtr", 6},
+                                   {"firstStrongRtl", 7}}},
+                {"layoutDirection", {{"ltr", 0}, {"rtl", 1},
+                                     {"inherit", 2}, {"locale", 3}}},
+                {"scrollbars", {{"none", 0}, {"horizontal", 0x100},
+                                {"vertical", 0x200}}},
+                {"fadingEdge", {{"none", 0}, {"horizontal", 0x1000},
+                                {"vertical", 0x2000}}},
+                {"descendantFocusability",
+                 {{"beforeDescendants", 0}, {"afterDescendants", 1},
+                  {"blocksDescendants", 2}}},
+                {"overScrollMode", {{"always", 0},
+                                    {"ifContentScrolls", 1},
+                                    {"never", 2}}},
+                {"inputType",
+                 {{"none", 0}, {"text", 1}, {"textCapCharacters", 0x1001},
+                  {"textCapWords", 0x2001},
+                  {"textCapSentences", 0x4001},
+                  {"textAutoCorrect", 0x8001},
+                  {"textAutoComplete", 0x10001},
+                  {"textMultiLine", 0x20001},
+                  {"textImeMultiLine", 0x40001},
+                  {"textNoSuggestions", 0x80001},
+                  {"textUri", 0x10}, {"textEmailAddress", 0x20},
+                  {"textEmailSubject", 0x30},
+                  {"textShortMessage", 0x40},
+                  {"textLongMessage", 0x50},
+                  {"textPersonName", 0x60},
+                  {"textPostalAddress", 0x70},
+                  {"textPassword", 0x80},
+                  {"textVisiblePassword", 0x90},
+                  {"textWebEditText", 0xa0},
+                  {"textFilter", 0xb0},
+                  {"textPhonetic", 0xc0},
+                  {"textWebEmailAddress", 0xd0},
+                  {"textWebPassword", 0xe0},
+                  {"number", 2}, {"numberSigned", 0x1002},
+                  {"numberDecimal", 0x2002},
+                  {"numberPassword", 0x12},
+                  {"phone", 3}, {"datetime", 4}, {"date", 0x14},
+                  {"time", 0x24}}},
+                {"imeOptions",
+                 {{"normal", 0}, {"actionUnspecified", 0},
+                  {"actionNone", 1}, {"actionGo", 2},
+                  {"actionSearch", 3}, {"actionSend", 4},
+                  {"actionNext", 5}, {"actionDone", 6},
+                  {"actionPrevious", 7},
+                  {"flagNoExtractUi", 0x10000000},
+                  {"flagNoFullscreen", 0x2000000},
+                  {"flagNoAccessoryAction", 0x20000000},
+                  {"flagNoEnterAction", 0x40000000}}},
+                {"shape", {{"rectangle", 0}, {"oval", 1},
+                           {"line", 2}, {"ring", 3}}},
+                {"type", {{"linear", 0}, {"radial", 1},
+                          {"sweep", 2}}},
+                {"tileMode", {{"disabled", -1}, {"clamp", 0},
+                              {"repeat", 1}, {"mirror", 2}}},
+                {"interpolator", {}},
+                {"repeatMode", {{"restart", 1}, {"reverse", 2}}},
+                {"valueType", {{"floatType", 0}, {"intType", 1},
+                               {"colorType", 3}, {"pathType", 4}}},
+                {"fillType", {{"nonZero", 0}, {"evenOdd", 1}}},
+                {"strokeLineCap", {{"butt", 0}, {"round", 1},
+                                   {"square", 2}}},
+                {"strokeLineJoin", {{"miter", 0}, {"round", 1},
+                                    {"bevel", 2}}},
+            };
+        auto eit = resEnums.find(local);
+        if (eit != resEnums.end() && !eit->second.empty()) {
+            int64_t combined = 0;
+            bool ok = true;
+            size_t begin = 0;
+            while (ok) {
+                size_t bar = value.find('|', begin);
+                std::string part = detail::trim(value.substr(
+                    begin, bar == std::string::npos ? bar : bar - begin));
+                auto pit = eit->second.find(part);
+                if (pit == eit->second.end()) ok = false;
+                else combined |= pit->second;
+                if (bar == std::string::npos) break;
+                begin = bar + 1;
+            }
+            if (ok) {
+                tv.type = 0x10;
+                tv.data = static_cast<uint32_t>(combined);
+                return tv;
+            }
+        }
+        if (value == "true" || value == "false") {
+            tv.type = 0x12;  // TYPE_INT_BOOLEAN
+            tv.data = value == "true" ? 0xFFFFFFFFu : 0u;
+            return tv;
+        }
+        // Dimension: <float>(px|dp|dip|sp|pt|in|mm).
+        // Complex encoding: mantissa<<8 | radix<<4 | unit,
+        // radix 0 = integer, 1 = 16p7, 2 = 8p15, 3 = 0p23
+        // (aapt2: 16dp -> 0x1001).
+        static const std::map<std::string, uint32_t> units = {
+            {"px", 0}, {"dp", 1}, {"dip", 1}, {"sp", 2},
+            {"pt", 3}, {"in", 4}, {"mm", 5}};
+        for (const auto& unit : units) {
+            if (value.size() > unit.first.size() &&
+                value.compare(value.size() - unit.first.size(),
+                              unit.first.size(), unit.first) == 0) {
+                std::string num =
+                    value.substr(0, value.size() - unit.first.size());
+                try {
+                    size_t used = 0;
+                    double d = std::stod(num, &used);
+                    if (used == num.size()) {
+                        tv.type = 0x05;  // TYPE_DIMENSION
+                        tv.data = encodeComplex(d, unit.second);
+                        return tv;
+                    }
+                } catch (...) {
+                }
+            }
+        }
+        // Fraction: <float>% or <float>%p.
+        if (value.size() > 1 && value.back() == '%') {
+            try {
+                size_t used = 0;
+                double d = std::stod(value.substr(0, value.size() - 1),
+                                     &used);
+                if (used == value.size() - 1) {
+                    tv.type = 0x06;  // TYPE_FRACTION
+                    tv.data = encodeComplex(d / 100.0, 0);
+                    return tv;
+                }
+            } catch (...) {
+            }
+        }
+        if (value.size() > 2 &&
+            value.compare(value.size() - 2, 2, "%p") == 0) {
+            try {
+                size_t used = 0;
+                double d = std::stod(value.substr(0, value.size() - 2),
+                                     &used);
+                if (used == value.size() - 2) {
+                    tv.type = 0x06;
+                    tv.data = encodeComplex(d / 100.0, 1);
+                    return tv;
+                }
+            } catch (...) {
+            }
+        }
+        // Plain integer / float shapes.
+        {
+            int64_t v = 0;
+            bool hex = value.compare(0, 2, "0x") == 0 ||
+                       value.compare(0, 3, "-0x") == 0;
+            if (parseInt64(value, hex ? 16 : 10, v) &&
+                (hex || value.find_first_not_of("-0123456789") ==
+                            std::string::npos)) {
+                tv.type = hex ? 0x11 : 0x10;
+                tv.data = static_cast<uint32_t>(v);
+                return tv;
+            }
+            try {
+                size_t used = 0;
+                float f = std::stof(value, &used);
+                if (used == value.size() &&
+                    value.find_first_of(".eE") != std::string::npos) {
+                    tv.type = 0x04;  // TYPE_FLOAT
+                    std::memcpy(&tv.data, &f, 4);
+                    return tv;
+                }
+            } catch (...) {
+            }
+        }
     }
     // Everything else stays a string. Symbolic resource references
     // never reach here: resolveSymbolicRef above either types them
@@ -607,13 +925,36 @@ void writePoolLength(Writer& w, size_t len) {
 
 struct Encoder {
     StringPool pool;
-    std::map<std::string, uint32_t> resourceIds;
+    EncodeOptions options;
     std::map<std::string, std::string> prefixToUri;
-    std::vector<std::string> androidAttrNames;  // pool order = map order
+    // Id-bearing attribute names in pool order: the resource
+    // map covers exactly pool indices [0, count). A local
+    // name used with two different ids (android:foo and
+    // app:foo) cannot share one pool slot; that is an error
+    // here rather than a silently wrong id for one of them.
+    std::vector<std::pair<std::string, uint32_t>> idAttrNames;
     std::set<std::string> namespacesUsed;       // uris needing decls
 
-    // First pass: android attribute names are interned first so the
-    // resource map covers exactly pool indices [0, count).
+    uint32_t attrResId(const std::string& uri,
+                       const std::string& local) const {
+        if (uri == kAndroidNs) {
+            auto it = androidAttrIds().find(local);
+            if (it != androidAttrIds().end()) return it->second;
+            if (options.frameworkAttr)
+                return options.frameworkAttr(local);
+            return 0;
+        }
+        if (uri == kResAutoNs ||
+            detail::startsWith(
+                uri, "http://schemas.android.com/apk/res/")) {
+            auto it = options.resourceIds.find("attr/" + local);
+            return it == options.resourceIds.end() ? 0 : it->second;
+        }
+        return 0;
+    }
+
+    // First pass: id-bearing attribute names are interned
+    // first so the resource map covers pool [0, count).
     void collectAndroidAttrs(const Node& node) {
         for (const auto& kv : node.attributes) {
             if (kv.first == "xmlns" ||
@@ -621,18 +962,38 @@ struct Encoder {
                 continue;
             auto [uri, local] = splitAttrName(kv.first, prefixToUri);
             if (uri == kToolsNs) continue;  // compile-time only
-            if (uri == kAndroidNs) {
-                if (!androidAttrIds().count(local))
-                    throw Error(
-                        "manifest: unknown android attribute 'android:" +
-                        local +
-                        "' (no resource id in the manifest table; "
-                        "refusing to emit it with id 0, which Android "
-                        "would silently ignore)");
-                if (std::find(androidAttrNames.begin(),
-                              androidAttrNames.end(),
-                              local) == androidAttrNames.end()) {
-                    androidAttrNames.push_back(local);
+            uint32_t resId = attrResId(uri, local);
+            if (uri == kAndroidNs && !resId)
+                throw Error(
+                    "manifest: unknown android attribute 'android:" +
+                    local +
+                    "' (no resource id in the manifest table or "
+                    "android.jar; refusing to emit it with id 0, "
+                    "which Android would silently ignore)");
+            if ((uri == kResAutoNs ||
+                 detail::startsWith(
+                     uri, "http://schemas.android.com/apk/res/")) &&
+                uri != kAndroidNs && !resId)
+                throw Error(
+                    "res xml: unknown app attribute '" + kv.first +
+                    "' (no merged attr/" + local +
+                    " resource; refusing to emit it with id 0)");
+            if (resId) {
+                bool known = false;
+                for (const auto& knownAttr : idAttrNames) {
+                    if (knownAttr.first != local) continue;
+                    known = true;
+                    if (knownAttr.second != resId)
+                        throw Error(
+                            "res xml: attribute name '" + local +
+                            "' is used with two resource ids (" +
+                            std::to_string(knownAttr.second) +
+                            " and " + std::to_string(resId) +
+                            "); one string-pool slot cannot carry "
+                            "both");
+                }
+                if (!known) {
+                    idAttrNames.emplace_back(local, resId);
                     pool.intern(local);
                 }
             }
@@ -660,7 +1021,7 @@ struct Encoder {
             // rawValue at them shipped dead pool strings in
             // every manifest. String-typed values keep both.
             TypedValue tv = typeValue(kv.first, local, kv.second,
-                                      0, resourceIds);
+                                      0, options);
             if (tv.type == 0x03) pool.intern(kv.second);
         }
         if (!node.text.empty()) pool.intern(node.text);
@@ -683,11 +1044,11 @@ struct Encoder {
             Attr a;
             a.ns = uri.empty() ? 0xFFFFFFFFu : pool.index.at(uri);
             a.name = pool.index.at(local);
-            // collectAndroidAttrs already refused android: names
-            // outside the id table, so this lookup cannot miss.
-            a.resId = uri == kAndroidNs ? androidAttrIds().at(local) : 0;
+            // collectAndroidAttrs already refused id-bearing
+            // names it could not resolve.
+            a.resId = attrResId(uri, local);
             a.typed = typeValue(kv.first, local, kv.second, 0,
-                                resourceIds);
+                                options);
             if (a.typed.type == 0x03) {
                 a.raw = pool.index.at(kv.second);
                 a.typed.data = a.raw;
@@ -796,8 +1157,15 @@ uint32_t frameworkStyleId(const std::string& name) {
 std::vector<uint8_t> encode(
     const Node& root,
     const std::map<std::string, uint32_t>& resourceIds) {
+    EncodeOptions options;
+    options.resourceIds = resourceIds;
+    return encode(root, options);
+}
+
+std::vector<uint8_t> encode(const Node& root,
+                            const EncodeOptions& options) {
     Encoder enc;
-    enc.resourceIds = resourceIds;
+    enc.options = options;
     enc.prefixToUri = {{"android", kAndroidNs},
                        {"tools", kToolsNs},
                        {"app", kResAutoNs}};
@@ -846,13 +1214,13 @@ std::vector<uint8_t> encode(
         body.out.insert(body.out.end(), poolData.out.begin(),
                         poolData.out.end());
     }
-    // Resource map: entry i is the framework id of pool string i.
-    if (!enc.androidAttrNames.empty()) {
+    // Resource map: entry i is the resource id of pool string i.
+    if (!enc.idAttrNames.empty()) {
         body.u16(0x0180);  // RES_XML_RESOURCE_MAP_TYPE
         body.u16(8);
-        body.u32(8 + 4 * static_cast<uint32_t>(enc.androidAttrNames.size()));
-        for (const std::string& local : enc.androidAttrNames)
-            body.u32(androidAttrIds().at(local));
+        body.u32(8 + 4 * static_cast<uint32_t>(enc.idAttrNames.size()));
+        for (const auto& idAttr : enc.idAttrNames)
+            body.u32(idAttr.second);
     }
     std::vector<std::pair<std::string, std::string>> nsDecls;
     for (const std::string& uri : enc.namespacesUsed) {

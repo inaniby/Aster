@@ -175,6 +175,13 @@ struct Parser {
             node.attributes.emplace_back(attr, value);
         }
         std::string text;
+        std::string segment;
+        auto flushSegment = [&]() {
+            if (!segment.empty()) {
+                node.content.push_back({-1, segment});
+                segment.clear();
+            }
+        };
         for (;;) {
             if (eof()) fail("unterminated element <" + node.name + ">");
             if (startsWith("</")) {
@@ -195,19 +202,27 @@ struct Parser {
                 size_t end = s.find("]]>", pos + 9);
                 if (end == std::string::npos) fail("unterminated CDATA");
                 text += s.substr(pos + 9, end - (pos + 9));
+                segment += s.substr(pos + 9, end - (pos + 9));
                 pos = end + 3;
                 continue;
             }
             if (peek() == '<') {
+                flushSegment();
+                node.content.push_back(
+                    {static_cast<int>(node.children.size()), ""});
                 node.children.push_back(parseElement());
                 continue;
             }
             if (peek() == '&') {
+                size_t before = text.size();
                 parseEntity(text);
+                segment += text.substr(before);
                 continue;
             }
-            text += s[pos++];
+            text += s[pos];
+            segment += s[pos++];
         }
+        flushSegment();
         bool onlyWs = true;
         for (char c : text)
             if (!std::isspace(static_cast<unsigned char>(c))) onlyWs = false;

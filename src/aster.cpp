@@ -93,6 +93,8 @@ std::string sha256Hex(const std::vector<uint8_t>& v);
 #include "binding/binding.h"  // P4: binding table / dependencies
 #include "binding/d8_convert.h"  // P4: D8 subset conversion
 #include "manifest/manifest.h"  // P4: manifest merge + AXML
+#include "resources/aar_resources.h"  // AAR res/assets/jni merge
+#include "manifest/xml.h"
 #include "manifest/axml.h"  // resource XML -> binary AXML
 #include "manifest/xml.h"   // text XML parse for resources
 #include "verify/apk_dex_verify.h"  // P4: independent APK/DEX verifier
@@ -15322,6 +15324,11 @@ cacheSerArchiveShellAndBodies(
     header.bytes(a.manifestBytes);
     cacheSer(header, a.entryNames);
     cacheSer(header, a.serviceProviders);
+    header.u32(static_cast<uint32_t>(a.payloadEntries.size()));
+    for (const auto& payload : a.payloadEntries) {
+        header.str(payload.name);
+        header.bytes(payload.bytes);
+    }
     size_t count = a.classes.size();
     size_t chunks = cacheChunkCount(count);
     std::vector<std::string> shellParts(chunks);
@@ -15363,6 +15370,16 @@ static bool cacheDeserArchiveShell(const std::string& payload,
     a.manifestBytes = reader.bytes();
     cacheDeser(reader, a.entryNames);
     cacheDeser(reader, a.serviceProviders);
+    {
+        uint32_t payloadCount = reader.count();
+        if (reader.ok) a.payloadEntries.reserve(payloadCount);
+        for (uint32_t i = 0; i < payloadCount && reader.ok; ++i) {
+            aster::binding::Archive::PayloadEntry payload;
+            payload.name = reader.str();
+            payload.bytes = reader.bytes();
+            a.payloadEntries.push_back(std::move(payload));
+        }
+    }
     if (!reader.ok) return false;
     size_t at = reader.at;
     if (!cacheDeserChunkedItems(
@@ -26625,6 +26642,7 @@ static int runBuildTApk(int argc,char**argv){
             shell.manifestBytes=slot.archive.manifestBytes;
             shell.entryNames=slot.archive.entryNames;
             shell.serviceProviders=slot.archive.serviceProviders;
+            shell.payloadEntries=slot.archive.payloadEntries;
             table.addArchive(std::move(slot.archive));
             archives.push_back(std::move(shell));
         }
@@ -26852,6 +26870,35 @@ static int runBuildTApk(int argc,char**argv){
     // (INSTALL_PARSE_FAILED_MANIFEST_MALFORMED, meta-data
     // android:resource). Unsupported resource kinds fail closed.
     std::vector<ApkExtras::Resource> apkResources;
+    // AAR resource merge state (feature-aar-resources): the
+    // collected set, provisional ids for every merged entry
+    // (R classes + manifest references resolve against
+    // these), and the framework resolver over android.jar's
+    // R classes. Final ids are assigned after dex/native gc
+    // decides which resources are reachable; app-declared
+    // resources keep their ids either way.
+    aster::resources::Set aarResSet;
+    std::map<std::string,uint32_t> aarResProvisionalIds;
+    std::set<std::string> aarResOverridden;
+    std::vector<ApkExtras::ExtraEntry> aarExtraEntries;
+    std::string aarResFingerprint;
+    aster::resources::Framework aarFramework;
+    aarFramework.resource=[&](const std::string& type,
+                              const std::string& name)->uint32_t{
+        const aster::binding::ClassFile* cls=
+            table.findClass("android/R$"+type);
+        if(!cls)return 0;
+        for(const auto& field:cls->fields)
+            if(field.name==name&&field.constantValue&&
+               field.constantValue->kind==
+                   aster::dex::DexValue::Kind::Int)
+                return static_cast<uint32_t>(
+                    field.constantValue->integer);
+        return 0;
+    };
+    aarFramework.attr=[&](const std::string& name)->uint32_t{
+        return aarFramework.resource("attr",name);
+    };
     {
         std::vector<std::string> resTypes;
         std::map<std::string,uint32_t> resCount;
@@ -26995,6 +27042,90 @@ static int runBuildTApk(int argc,char**argv){
             apkResources.push_back(std::move(res));
             std::cerr<<"aster build-t-apk: resource "<<key<<" <- "
                      <<found<<" (id 0x"<<std::hex<<id<<std::dec<<")\n";
+        }
+    }
+    {
+        aarResSet=aster::resources::collect(archives);
+        aarExtraEntries=aarResSet.extraEntries;
+        for(size_t i=0;i<aarResSet.notes.size()&&i<20;++i)
+            std::cerr<<"aster build-t-apk: aar resources: "
+                     <<aarResSet.notes[i]<<"\n";
+        if(aarResSet.notes.size()>20)
+            std::cerr<<"aster build-t-apk: aar resources: "
+                     <<(aarResSet.notes.size()-20)
+                     <<" more merge note(s)\n";
+        // Provisional ids in packager order: built-ins
+        // drawable=1/string=2 (one entry each), then app
+        // resources in declaration order, then merged AAR
+        // entries sorted by type/name. App declarations win
+        // over a same-key AAR entry.
+        std::vector<std::string> types={"drawable","string"};
+        std::map<std::string,uint32_t> counts={
+            {"drawable",1},{"string",1}};
+        auto assignId=[&](const std::string& type){
+            if(std::find(types.begin(),types.end(),type)==
+               types.end())
+                types.push_back(type);
+            uint32_t typeId=1;
+            for(size_t i=0;i<types.size();++i)
+                if(types[i]==type)typeId=1+(uint32_t)i;
+            return (0x7fu<<24)|(typeId<<16)|counts[type]++;
+        };
+        for(const auto& res:apkResources)
+            aarResProvisionalIds[res.type+"/"+res.name]=
+                assignId(res.type);
+        for(const auto& kv:aarResSet.entries){
+            const auto& entry=kv.second;
+            if(decl.resourceIds.count(kv.first)){
+                aarResOverridden.insert(kv.first);
+                std::cerr<<"aster build-t-apk: aar resources: "
+                         <<kv.first
+                         <<" overridden by app declaration\n";
+                aarResProvisionalIds[kv.first]=
+                    decl.resourceIds[kv.first];
+                continue;
+            }
+            if(entry.type=="styleable")continue;
+            uint32_t id=assignId(entry.type);
+            aarResProvisionalIds[kv.first]=id;
+            decl.resourceIds[kv.first]=id;
+        }
+        // Framework attr ids for declare-styleable arrays.
+        for(const auto& kv:aarResSet.entries){
+            if(kv.second.type!="styleable")continue;
+            for(const auto& variant:kv.second.variants){
+                if(!variant.isValue)continue;
+                for(const auto& attr:variant.node.children){
+                    std::string attrName=attr.attribute("name");
+                    if(attrName.rfind("android:",0)==0){
+                        uint32_t id=aarFramework.attr(
+                            attrName.substr(8));
+                        if(id)aarResProvisionalIds[
+                            "android:attr/"+attrName.substr(8)]=id;
+                    }
+                }
+            }
+        }
+        if(!aarResSet.entries.empty()||
+           !aarExtraEntries.empty()){
+            std::cerr<<"aster build-t-apk: aar resources: "
+                     <<aarResSet.entries.size()
+                     <<" merged resource(s), "
+                     <<aarResSet.totalVariants
+                     <<" variant(s), "<<aarExtraEntries.size()
+                     <<" asset/jni entr"
+                     <<(aarExtraEntries.size()==1?"y":"ies")
+                     <<" from packaged AARs\n";
+            CacheWriter fw;
+            fw.startHash();
+            for(const auto& kv:aarResProvisionalIds){
+                fw.str(kv.first);fw.u32(kv.second);
+            }
+            for(const auto& extra:aarExtraEntries){
+                fw.str(extra.path);
+                fw.bytes(extra.bytes);
+            }
+            aarResFingerprint=fw.finishHash();
         }
     }
     std::vector<aster::manifest::AarManifest> aarManifests;
@@ -27506,6 +27637,45 @@ static int runBuildTApk(int argc,char**argv){
     lazyArchiveBodies.clear();
     lazyArchiveBodies.shrink_to_fit();
     tapkTimer.mark("d8-convert");
+    // Generated R classes (feature-aar-resources): library
+    // code sgets <pkg>.R$<type>.<name>; the AAR ships no R
+    // class, only R.txt. Generate them with provisional ids
+    // (patched to final ids after gc decides the reachable
+    // resource set) unless a dependency already defines R
+    // for that package. Dex-gc/member-gc then keep exactly
+    // the R classes/fields kept code references.
+    if(useD8&&!aarResSet.entries.empty()){
+        std::set<std::string> skipPackages;
+        std::string appBinary=packageName;
+        for(char& c:appBinary)if(c=='.')c='/';
+        for(const auto& cls:dexClasses){
+            size_t at=cls.binaryName.rfind("/R$");
+            if(at!=std::string::npos)
+                skipPackages.insert(cls.binaryName.substr(0,at));
+            else if(cls.binaryName.size()>2&&
+                    cls.binaryName.compare(
+                        cls.binaryName.size()-2,2,"/R")==0)
+                skipPackages.insert(cls.binaryName.substr(
+                    0,cls.binaryName.size()-2));
+        }
+        std::vector<std::string> rNotes;
+        std::vector<aster::dex::DexClass> rClasses=
+            aster::resources::buildRClasses(
+                aarResSet,appBinary,aarResProvisionalIds,
+                skipPackages,rNotes);
+        for(size_t i=0;i<rNotes.size()&&i<20;++i)
+            std::cerr<<"aster build-t-apk: aar resources: "
+                     <<rNotes[i]<<"\n";
+        if(rNotes.size()>20)
+            std::cerr<<"aster build-t-apk: aar resources: "
+                     <<(rNotes.size()-20)<<" more R note(s)\n";
+        if(!rClasses.empty())
+            std::cerr<<"aster build-t-apk: aar resources: "
+                     <<rClasses.size()
+                     <<" generated R class(es)\n";
+        for(auto& cls:rClasses)
+            dexClasses.push_back(std::move(cls));
+    }
     // P7e Runnable carrier for paired submit blocks: fields carry
     // the native function/self/capture-pack/target pointers as
     // longs; run() is native (bootstrap p7_runnable_run).
@@ -27681,6 +27851,7 @@ static int runBuildTApk(int argc,char**argv){
         fw.str(d8CacheKey);
         fw.boolean(useD8);
         fw.boolean(needRunnable);
+        fw.str(aarResFingerprint);
         dexClassesFingerprint=fw.finishHash();
     }
     // DEX pruning (dex-gc, default on; --no-dex-gc ships the whole
@@ -33106,6 +33277,262 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         // a packaged build would (so the patch .so is the
         // packaged library byte for byte); only the DEX
         // serialisation, packaging and signing are skipped.
+        // AAR resource finalisation (feature-aar-resources):
+        // roots are manifest references, app declarations,
+        // and R-field references/definitions surviving in
+        // the kept DEX; the closure follows resource
+        // references transitively. Kept entries compile for
+        // real with final ids (app ids unchanged, AAR ids
+        // compacted in sorted order), R fields are patched
+        // to those ids, and the manifest regenerates so its
+        // references match. Unreached merged resources are
+        // pruned and counted in the log -- the resource
+        // analogue of dex-gc, never a silent drop of a
+        // referenced resource.
+        if(!patchSoOnly&&!aarResSet.entries.empty()){
+            std::set<std::string> roots;
+            auto addTextRoots=[&](const std::string& text){
+                for(const auto& key:
+                    aster::resources::referencesInText(text))
+                    if(aarResSet.entries.count(key)&&
+                       !aarResOverridden.count(key))
+                        roots.insert(key);
+            };
+            addTextRoots(decl.label);addTextRoots(decl.icon);
+            addTextRoots(decl.theme);addTextRoots(decl.windowTheme);
+            for(const auto& fragment:decl.fragments)
+                addTextRoots(fragment.content);
+            for(const auto& component:decl.components)
+                addTextRoots(
+                    aster::manifest::xml::serialise(component));
+            for(const auto& query:decl.queries)
+                addTextRoots(aster::manifest::xml::serialise(query));
+            std::string appBinary=packageName;
+            for(char& c:appBinary)if(c=='.')c='/';
+            std::set<std::string> rPackages;
+            for(const auto& kv:aarResSet.rByPackage)
+                rPackages.insert(kv.first);
+            rPackages.insert(appBinary);
+            // R field names sanitise '.'/'-' to '_'
+            // (style/AlertDialog.AppCompat); map the field
+            // spelling back to the resource key.
+            std::map<std::string,std::string> sanitisedKeys;
+            for(const auto& kv:aarResSet.entries){
+                std::string alias=kv.first;
+                for(char& c:alias)
+                    if(c=='.'||c=='-')c='_';
+                if(alias!=kv.first)
+                    sanitisedKeys[alias]=kv.first;
+            }
+            auto rKeyOf=[&](const std::string& ownerBinary,
+                            const std::string& fieldName)
+                    ->std::string{
+                size_t at=ownerBinary.rfind("/R$");
+                if(at==std::string::npos)return "";
+                if(!rPackages.count(ownerBinary.substr(0,at)))
+                    return "";
+                std::string key=
+                    ownerBinary.substr(at+3)+"/"+fieldName;
+                auto ait=sanitisedKeys.find(key);
+                return ait!=sanitisedKeys.end()?ait->second:key;
+            };
+            for(const auto& cls:dexClasses){
+                for(const auto& method:cls.methods)
+                    for(const auto& fix:method.fixups){
+                        if(fix.kind!=
+                           aster::dex::DexRefFixup::Kind::Field)
+                            continue;
+                        std::string owner=fix.owner;
+                        if(owner.size()>=2&&owner.front()=='L'&&
+                           owner.back()==';')
+                            owner=owner.substr(1,owner.size()-2);
+                        std::string key=rKeyOf(owner,fix.name);
+                        if(!key.empty()&&
+                           aarResSet.entries.count(key)&&
+                           !aarResOverridden.count(key))
+                            roots.insert(key);
+                        // Styleable index fields
+                        // (Widget_customColor) root the
+                        // styleable itself.
+                        size_t at=owner.rfind("/R$styleable");
+                        if(at!=std::string::npos&&
+                           rPackages.count(owner.substr(0,at))){
+                            for(const auto& kv:aarResSet.entries){
+                                if(kv.second.type!="styleable")
+                                    continue;
+                                if(fix.name.rfind(
+                                       kv.second.name+"_",0)==0)
+                                    roots.insert(kv.first);
+                            }
+                        }
+                    }
+                // R field definitions do NOT root their
+                // resource: a generated R$string carries a
+                // field per merged string, so self-rooting
+                // would keep every resource and defeat
+                // pruning. A field actually read roots via
+                // its sget fixup above; a surviving field
+                // whose resource was pruned is patched to
+                // id 0 below (shrinkResources shape).
+            }
+            std::set<std::string> kept=roots;
+            std::vector<std::string> work(roots.begin(),roots.end());
+            while(!work.empty()){
+                std::string key=work.back();work.pop_back();
+                auto it=aarResSet.entries.find(key);
+                if(it==aarResSet.entries.end())continue;
+                for(const auto& ref:
+                    aster::resources::referencesOf(
+                        aarResSet,it->second)){
+                    if(aarResSet.entries.count(ref)&&
+                       !aarResOverridden.count(ref)&&
+                       kept.insert(ref).second)
+                        work.push_back(ref);
+                }
+            }
+            // Final ids in packager order.
+            std::vector<std::string> types={"drawable","string"};
+            std::map<std::string,uint32_t> counts={
+                {"drawable",1},{"string",1}};
+            auto assignFinal=[&](const std::string& type){
+                if(std::find(types.begin(),types.end(),type)==
+                   types.end())
+                    types.push_back(type);
+                uint32_t typeId=1;
+                for(size_t i=0;i<types.size();++i)
+                    if(types[i]==type)typeId=1+(uint32_t)i;
+                return (0x7fu<<24)|(typeId<<16)|counts[type]++;
+            };
+            std::map<std::string,uint32_t> finalIds;
+            for(const auto& res:apkResources){
+                uint32_t id=assignFinal(res.type);
+                finalIds[res.type+"/"+res.name]=id;
+                if(res.expectedId!=0&&id!=res.expectedId)
+                    throw Error(
+                        "build-t-apk: app resource "+res.type+"/"+
+                        res.name+" id drift in AAR merge "
+                        "finalisation");
+            }
+            std::vector<std::string> keptInOrder;
+            for(const auto& key:kept){
+                const auto& entry=aarResSet.entries.at(key);
+                if(entry.type=="styleable")continue;
+                finalIds[key]=assignFinal(entry.type);
+                keptInOrder.push_back(key);
+            }
+            for(const auto& kv:aarResProvisionalIds)
+                if(kv.first.rfind("android:attr/",0)==0)
+                    finalIds[kv.first]=kv.second;
+            for(const auto& kv:sanitisedKeys){
+                auto fit=finalIds.find(kv.second);
+                if(fit!=finalIds.end())
+                    finalIds[kv.first]=fit->second;
+            }
+            // Patch generated R fields to final ids.
+            for(auto& cls:dexClasses){
+                size_t at=cls.binaryName.rfind("/R$");
+                if(at==std::string::npos||
+                   !rPackages.count(cls.binaryName.substr(0,at)))
+                    continue;
+                std::string type=cls.binaryName.substr(at+3);
+                // Styleable array ids live in <clinit> const
+                // operands, in field/attr order.
+                std::vector<size_t> clinitConsts;
+                aster::dex::DexMethod* clinit=nullptr;
+                for(auto& method:cls.methods)
+                    if(method.name=="<clinit>")clinit=&method;
+                if(clinit){
+                    // Walk instructions: an operand unit can
+                    // itself equal 0x0114, so a flat scan
+                    // would patch inside a const operand.
+                    size_t i=0;
+                    while(i<clinit->code.size()){
+                        uint16_t op=clinit->code[i]&0xFF;
+                        if(op==0x14){  // const v1, #id
+                            clinitConsts.push_back(i+1);
+                            i+=3;
+                        }else if(op==0x13||op==0x23||op==0x4B||
+                                 op==0x69)
+                            i+=2;
+                        else
+                            i+=1;
+                    }
+                }
+                size_t clinitIndex=0;
+                for(auto& field:cls.fields){
+                    if(type=="styleable"&&field.type=="[I"){
+                        auto sit=aarResSet.entries.find(
+                            "styleable/"+field.name);
+                        if(sit==aarResSet.entries.end()||!clinit)
+                            continue;
+                        size_t index=0;
+                        for(const auto& variant:
+                            sit->second.variants){
+                            if(!variant.isValue)continue;
+                            for(const auto& attr:
+                                variant.node.children){
+                                if(attr.name!="attr")continue;
+                                std::string attrName=
+                                    attr.attribute("name");
+                                uint32_t attrId=0;
+                                if(attrName.rfind("android:",0)==0)
+                                    attrId=aarFramework.attr(
+                                        attrName.substr(8));
+                                else{
+                                    auto ait=finalIds.find(
+                                        "attr/"+attrName);
+                                    if(ait!=finalIds.end())
+                                        attrId=ait->second;
+                                }
+                                if(clinitIndex<
+                                       clinitConsts.size()){
+                                    size_t at2=
+                                        clinitConsts[clinitIndex++];
+                                    clinit->code[at2]=
+                                        static_cast<uint16_t>(
+                                            attrId&0xFFFF);
+                                    clinit->code[at2+1]=
+                                        static_cast<uint16_t>(
+                                            attrId>>16);
+                                }
+                                ++index;
+                            }
+                            break;
+                        }
+                        continue;
+                    }
+                    if(type=="styleable")continue;  // index field
+                    auto fit=finalIds.find(type+"/"+field.name);
+                    if(field.constantValue&&
+                       field.constantValue->kind==
+                           aster::dex::DexValue::Kind::Int)
+                        field.constantValue->integer=
+                            fit!=finalIds.end()?
+                                static_cast<int32_t>(fit->second):0;
+                }
+            }
+            decl.resourceIds.clear();
+            for(const auto& kv:finalIds)
+                if(kv.first.rfind("android:attr/",0)!=0)
+                    decl.resourceIds[kv.first]=kv.second;
+            manifestBytes=aster::manifest::generateAxml(decl);
+            std::vector<ApkExtras::Resource> compiled=
+                aster::resources::compileKept(
+                    aarResSet,keptInOrder,finalIds,aarFramework);
+            for(auto& res:compiled)
+                apkResources.push_back(std::move(res));
+            size_t pruned=0;
+            for(const auto& kv:aarResSet.entries)
+                if(!kept.count(kv.first)&&
+                   !aarResOverridden.count(kv.first))
+                    ++pruned;
+            std::cerr<<"aster build-t-apk: aar resources: kept "
+                     <<keptInOrder.size()
+                     <<" reachable resource(s), pruned "<<pruned
+                     <<" unreached, "<<aarExtraEntries.size()
+                     <<" asset/jni entry(ies) packaged\n";
+            tapkTimer.mark("aar-resources");
+        }
         if(!patchSoOnly){
             dexFiles=aster::dex::emitDexFiles(dexClasses,{carrierBinary});
             for(const auto& f:dexFiles){
@@ -33318,6 +33745,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     extras.dexFiles=dexBytes;
     extras.manifestOverride=manifestBytes;
     extras.resources=apkResources;
+    extras.extraEntries=aarExtraEntries;
     extras.compress=compress;
     extras.signSchemes=signSchemes;
     // Incremental packaging (2026-12-16): per-entry stored
@@ -33427,6 +33855,25 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             for(const auto& item:res.styleItems){
                 kw.u32(item.first);kw.u32(item.second);
             }
+            kw.u32(static_cast<uint32_t>(res.configs.size()));
+            for(const auto& cfg:res.configs){
+                kw.bytes(cfg.config);kw.u32(cfg.valueType);
+                kw.u32(cfg.data);kw.str(cfg.stringValue);
+                kw.boolean(cfg.hasString);kw.boolean(cfg.isComplex);
+                kw.u32(cfg.parentId);kw.u32(cfg.entryFlags);
+                kw.str(cfg.path);kw.bytes(cfg.bytes);
+                kw.u32(static_cast<uint32_t>(cfg.mapItems.size()));
+                for(const auto& item:cfg.mapItems){
+                    kw.u32(item.key);kw.u32(item.valueType);
+                    kw.u32(item.data);kw.str(item.stringValue);
+                    kw.boolean(item.hasString);
+                }
+            }
+        }
+        kw.u32(static_cast<uint32_t>(extras.extraEntries.size()));
+        for(const auto& extra:extras.extraEntries){
+            kw.str(extra.path);kw.bytes(extra.bytes);
+            kw.u64(extra.alignment);
         }
         kw.bytes(key.n);kw.bytes(key.e);kw.bytes(key.d);
         kw.bytes(key.certDER);kw.bytes(key.spki);

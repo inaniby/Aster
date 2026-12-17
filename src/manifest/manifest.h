@@ -24,6 +24,11 @@ struct Node {
     // whitespace / none). Manifest elements rarely carry text, but
     // the XML/AXML round trip keeps it instead of dropping it.
     std::string text;
+    // Ordered mixed content: (-1, text segment) or
+    // (child index, ""). `text` alone loses order when
+    // markup interleaves character data (styled strings,
+    // xliff <g> placeholders in AAR values).
+    std::vector<std::pair<int, std::string>> content;
     std::string attribute(const std::string& name) const {
         for (const auto& kv : attributes)
             if (kv.first == name) return kv.second;
