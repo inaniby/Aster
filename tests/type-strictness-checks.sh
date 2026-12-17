@@ -336,7 +336,7 @@ mutate 'n4: enum auto-increment not checked' \
 fn main() : i32 { return i32(B); }'
 # n5: a value may narrow implicitly again.
 mutate 'n5: no assignability check on a value' \
-    's/if\(!tyAssignable\(want,actual,e\)\)[\s\S]*?" \(write an explicit cast to truncate\)"\)\);/if(false)throw Error(loc(e.line,e.col,what));/' \
+    's/if\(!tyAssignable\(want,actual,e\)\)[\s\S]*?" \(write an explicit cast to truncate\)"\)\);/if(false)throw Error(loc(e.line,e.col,what.str()));/' \
     mutant_accepts 'return narrowing i64 -> u8' 'fn f() : u8 { let x: i64 = 300; return x; }
 fn main() : i32 { return i32(f()); }'
 # n6: a let may narrow implicitly again — the branch that made the rule
