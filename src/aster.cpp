@@ -13278,6 +13278,9 @@ static bool p7IsEmbeddedExternal(const std::string& name){
            name=="__aster_cn_t_box_int_local"||
            name=="__aster_cn_t_box_float_local"||
            name=="__aster_cn_t_delete_local_ref"||
+           // 对象[] <-> 对象 slot crossing (convertValue).
+           name=="__aster_cn_t_object_array_to_object"||
+           name=="__aster_cn_t_object_to_object_array"||
            // Native 集合<文本> shadow-list runtime
            // (bootstrap-supplied; trapping it would silently
            // eat every collection operation).
@@ -22652,6 +22655,230 @@ fn __aster_cn_t_delete_local_ref(obj: ptr) : void {
     let del: fn(ptr, ptr) : void = p4_fn(env, 184);
     del(env, obj);
 }
+// 对象[] array crossing (FIX-LOG deviation, 14 leaves with a
+// [Ljava/lang/Object; parameter: 反射 执行/创建实例, 格式化,
+// 设置扩展2, 数组操作, 调试输出2, ...): a native 对象[] is a
+// heap array (16-byte header: magic "ASTRARR1" + i64 count,
+// elements at +16, each element an 对象 slot holding a
+// jobject), while the leaf descriptor wants a Java Object[].
+// Packing the native pointer raw is the template-crash shape
+// again (ART DecodeGlobal on the array body). Conversion
+// therefore happens at every descriptor-typed crossing: leaf
+// pack/return below, Java->native forwarding parameter/return,
+// field accessors, and the 对象[] <-> 对象 slot conversion
+// (t_lowering convertValue, wrappers at the end of this block).
+// JNI offsets (NDK jni.h, asserted by check-p4-jni-offsets.py):
+// NewLocalRef index 25 offset 200, GetArrayLength index 171
+// offset 1368, NewObjectArray index 172 offset 1376,
+// GetObjectArrayElement index 173 offset 1384,
+// SetObjectArrayElement index 174 offset 1392.
+// Round-3 rule throughout: a value is probed through JNI only
+// when it is in the known-ref registry (obtained from JNI by
+// us). A noted value in an 对象[] slot is already a Java
+// array (leaf return / forwarding argument stored before this
+// crossing existed) and passes through after an IsInstanceOf
+// check; an unnoted value is read as a native array only
+// after its header magic matches (the same gate
+// __aster_cn_t_array_length uses), never probed. Elements
+// resolve peer native halves via p7_java_of_native; an
+// element that is neither null, a noted jobject, nor a peer
+// half (a raw 文本 char* or scalar bits that bypassed
+// convertValue, a nested native array) fails the whole
+// conversion closed with a named log instead of packing a
+// bogus reference.
+fn p7_object_array_native_len(native: ptr) : i64 {
+    let z: ptr = 0;
+    if (native == z) { return -1; }
+    let header: ptr = ptr(i64(native) - 16);
+    if (load_i64(header) != 4707198747792265777) { return -1; }  // 0x4153545241525231
+    let n: i64 = load_i64(header + 8);
+    if (n < 0 || n > 16777216) { return -1; }
+    return n;
+}
+// Native 对象[] -> Java Object[] local ref (caller deletes;
+// null in -> null out, conversion failure -> null + log, so
+// the leaf glue can fail closed on non-null in / null out).
+fn p7_object_array_to_java(env: ptr, native: ptr) : ptr {
+    let z: ptr = 0;
+    if (native == z) { return z; }
+    if (env == z) {
+        p4_show_log("p7 object-array-to-java: no JNIEnv, null");
+        return z;
+    }
+    if (p7_is_known_ref(native) != 0) {
+        if (p7_is_instance(env, native,
+                           "[Ljava/lang/Object;") == 0) {
+            p4_show_log("p7 object-array-to-java: noted value is not a Java Object[], null");
+            return z;
+        }
+        // Owned local copy so the caller may delete uniformly
+        // without deleting the stored reference itself.
+        let new_local: fn(ptr, ptr) : ptr = p4_fn(env, 200);
+        let local: ptr = new_local(env, native);
+        if (local == z || p7_exc_pending(env) != 0) {
+            p7_note_exc(env);
+            return z;
+        }
+        return p7_note_known_ref(local);
+    }
+    let n: i64 = p7_object_array_native_len(native);
+    if (n < 0) {
+        p4_show_log("p7 object-array-to-java: unnoted value is not a native object array (bad header), null");
+        return z;
+    }
+    let cls: ptr = p4_find_class(env, "java/lang/Object");
+    if (cls == z) { return z; }
+    let new_array: fn(ptr, i32, ptr, ptr) : ptr =
+        p4_fn(env, 1376);
+    let jarr: ptr = new_array(env, i32(n), cls, z);
+    if (jarr == z || p7_exc_pending(env) != 0) {
+        p7_note_exc(env);
+        return z;
+    }
+    jarr = p7_note_known_ref(jarr);
+    let set_elem: fn(ptr, ptr, i32, ptr) : void =
+        p4_fn(env, 1392);
+    let i: i64 = 0;
+    while (i < n) {
+        let elem: ptr = load_ptr(native + i32(i * 8));
+        let jelem: ptr = p7_java_of_native(elem);
+        if (jelem != z && p7_is_known_ref(jelem) == 0) {
+            p4_show_log("p7 object-array-to-java: element is not a noted jobject (raw native value in object slot), null");
+            p7_delete_local(env, jarr);
+            return z;
+        }
+        set_elem(env, jarr, i32(i), jelem);
+        if (p7_exc_pending(env) != 0) {
+            p7_note_exc(env);
+            p7_delete_local(env, jarr);
+            return z;
+        }
+        i = i + 1;
+    }
+    return jarr;
+}
+// Java Object[] -> native 对象[] (arena array, header +
+// element slots). Elements become global refs (they outlive
+// the call in native slots, arena/no-free model). The caller
+// obtained jarr from JNI (leaf return, forwarding/accessor
+// argument); it is noted here before any probe. A noted
+// non-array or an unnoted value that is not a native array
+// fails closed (null + log); a native array passes through
+// unchanged (对象 slot already holding the native form).
+fn p7_object_array_from_java(env: ptr, jarr: ptr) : ptr {
+    let z: ptr = 0;
+    if (jarr == z) { return z; }
+    if (env == z) {
+        p4_show_log("p7 object-array-from-java: no JNIEnv, null");
+        return z;
+    }
+    if (p7_is_known_ref(jarr) == 0) {
+        if (p7_object_array_native_len(jarr) >= 0) {
+            return jarr;
+        }
+        p4_show_log("p7 object-array-from-java: unnoted value is not a native object array, null");
+        return z;
+    }
+    if (p7_is_instance(env, jarr, "[Ljava/lang/Object;") == 0) {
+        p4_show_log("p7 object-array-from-java: noted value is not a Java Object[], null");
+        return z;
+    }
+    let get_len: fn(ptr, ptr) : i32 = p4_fn(env, 1368);
+    let n: i64 = i64(get_len(env, jarr));
+    if (p7_exc_pending(env) != 0 || n < 0 || n > 16777216) {
+        p7_note_exc(env);
+        return z;
+    }
+    let base: ptr = td_alloc(16 + n * 8);
+    if (base == z) {
+        p4_show_log("p7 object-array-from-java: allocation failed, null");
+        return z;
+    }
+    store_i64(base, 4707198747792265777);  // 0x4153545241525231
+    store_i64(base + 8, n);
+    let native: ptr = base + 16;
+    let get_elem: fn(ptr, ptr, i32) : ptr = p4_fn(env, 1384);
+    let i: i64 = 0;
+    while (i < n) {
+        let jelem: ptr = get_elem(env, jarr, i32(i));
+        if (p7_exc_pending(env) != 0) {
+            p7_note_exc(env);
+            return z;
+        }
+        let elem: ptr = p7_global_ref(env, jelem);
+        if (jelem != z) {
+            p7_delete_local(env, jelem);
+        }
+        *(native + i32(i * 8)) = elem;
+        i = i + 1;
+    }
+    return native;
+}
+// Copy Java-side element writes back into the native array
+// after a leaf call (System.arraycopy into a 对象[] target,
+// 反射 argument mutation): without this the leaf would mutate
+// only the transient Java copy. No-op for the noted-Java-array
+// passthrough (native slot already holds that array) and for
+// length mismatches beyond the shorter side.
+fn p7_object_array_copy_back(env: ptr, jarr: ptr,
+                             native: ptr) : void {
+    let z: ptr = 0;
+    if (env == z || jarr == z || native == z) { return; }
+    if (p7_is_known_ref(native) != 0) { return; }
+    let n: i64 = p7_object_array_native_len(native);
+    if (n < 0) { return; }
+    if (p7_is_known_ref(jarr) == 0) { return; }
+    let get_len: fn(ptr, ptr) : i32 = p4_fn(env, 1368);
+    let jn: i64 = i64(get_len(env, jarr));
+    if (p7_exc_pending(env) != 0 || jn < 0) {
+        p7_note_exc(env);
+        return;
+    }
+    if (jn < n) { n = jn; }
+    let get_elem: fn(ptr, ptr, i32) : ptr = p4_fn(env, 1384);
+    let i: i64 = 0;
+    while (i < n) {
+        let jelem: ptr = get_elem(env, jarr, i32(i));
+        if (p7_exc_pending(env) != 0) {
+            p7_note_exc(env);
+            return;
+        }
+        let elem: ptr = p7_global_ref(env, jelem);
+        if (jelem != z) {
+            p7_delete_local(env, jelem);
+        }
+        *(native + i32(i * 8)) = elem;
+        i = i + 1;
+    }
+}
+// 对象[] <-> 对象 slot wrappers (t_lowering convertValue).
+// The 对象 form is a global ref: it may be stored in a
+// field/tag across calls, like the scalar conversions.
+fn __aster_cn_t_object_array_to_object(native: ptr) : ptr {
+    let z: ptr = 0;
+    if (native == z) { return z; }
+    let env: ptr = p7_env_current();
+    if (env == z) {
+        p4_show_log("p7 object-array-to-object: no JNIEnv, null");
+        return z;
+    }
+    let jarr: ptr = p7_object_array_to_java(env, native);
+    if (jarr == z) { return z; }
+    let ref: ptr = p7_global_ref(env, jarr);
+    p7_delete_local(env, jarr);
+    return ref;
+}
+fn __aster_cn_t_object_to_object_array(obj: ptr) : ptr {
+    let z: ptr = 0;
+    if (obj == z) { return z; }
+    let env: ptr = p7_env_current();
+    if (env == z) {
+        p4_show_log("p7 object-to-object-array: no JNIEnv, null");
+        return z;
+    }
+    let target: ptr = p7_java_of_native(obj);
+    return p7_object_array_from_java(env, target);
+}
 // Native 集合<文本> shadow list (bench 2026-12-15: 集合
 // add/get 100k took 70 ms vs Tiecode 7 ms; every element
 // crossed JNI into a holder leaf that invokevirtual'd
@@ -24282,6 +24509,15 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                                ": ptr = p7_string_dup(env, " +
                                arg + ");\n";
                         arg = "s" + std::to_string(i);
+                    } else if (i < pm.paramDescs.size() &&
+                               pm.paramDescs[i] ==
+                                   "[Ljava/lang/Object;") {
+                        // Java Object[] -> native 对象[].
+                        out += "    let s" + std::to_string(i) +
+                               ": ptr = "
+                               "p7_object_array_from_java(env, " +
+                               arg + ");\n";
+                        arg = "s" + std::to_string(i);
                     }
                     callArgs += ", " + arg;
                 }
@@ -24295,6 +24531,11 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                     out += "    let text: ptr = call_handler(" +
                            callArgs + ");\n"
                            "    return p7_jstring(env, text);\n";
+                } else if (pm.retDesc ==
+                           "[Ljava/lang/Object;") {
+                    out += "    return "
+                           "p7_object_array_to_java(env, "
+                           "call_handler(" + callArgs + "));\n";
                 } else if (pm.astRet == "ptr") {
                     out += "    return p7_java_of_native("
                            "call_handler(" + callArgs + "));\n";
@@ -24324,6 +24565,10 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                         if (d == "Ljava/lang/String;")
                             out += "    return p7_jstring(env, " +
                                    field->globalName + ");\n";
+                        else if (d == "[Ljava/lang/Object;")
+                            out += "    return "
+                                   "p7_object_array_to_java(env, " +
+                                   field->globalName + ");\n";
                         else if (!d.empty() &&
                                  (d[0] == 'L' || d[0] == '['))
                             // Object field read by Java: flush
@@ -24337,6 +24582,10 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                         if (d == "Ljava/lang/String;")
                             out += "    " + field->globalName +
                                    " = p7_string_dup(env, a0);\n";
+                        else if (d == "[Ljava/lang/Object;")
+                            out += "    " + field->globalName +
+                                   " = p7_object_array_from_java"
+                                   "(env, a0);\n";
                         else
                             out += "    " + field->globalName +
                                    " = a0;\n";
@@ -24365,6 +24614,11 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                     else if (d == "Ljava/lang/String;")
                         out += "    return p7_jstring(env, load_ptr("
                                "native + " + off + "));\n";
+                    else if (d == "[Ljava/lang/Object;")
+                        out += "    return "
+                               "p7_object_array_to_java(env, "
+                               "load_ptr(native + " + off +
+                               "));\n";
                     else if (d == "Z")
                         out += "    if (load_u8(native + " + off +
                                ") != 0) { return true; }\n"
@@ -24393,6 +24647,10 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                     else if (d == "Ljava/lang/String;")
                         out += "    *(native + " + off +
                                ") = p7_string_dup(env, a0);\n";
+                    else if (d == "[Ljava/lang/Object;")
+                        out += "    *(native + " + off +
+                               ") = p7_object_array_from_java"
+                               "(env, a0);\n";
                     else if (d == "Z")
                         out += "    if (a0) { store_u8(native + " + off +
                                ", 1); } else { store_u8(native + " + off +
@@ -24422,6 +24680,16 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                                ": ptr = p7_string_dup(env, " + arg +
                                ");\n";
                         arg = "s" + std::to_string(i);
+                    } else if (i < pm.paramDescs.size() &&
+                               pm.paramDescs[i] ==
+                                   "[Ljava/lang/Object;") {
+                        // Java Object[] -> native 对象[] (a_i
+                        // noted at entry above).
+                        out += "    let s" + std::to_string(i) +
+                               ": ptr = "
+                               "p7_object_array_from_java(env, " +
+                               arg + ");\n";
+                        arg = "s" + std::to_string(i);
                     }
                     if (!callArgs.empty()) callArgs += ", ";
                     callArgs += arg;
@@ -24445,6 +24713,12 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                     out += "    let text: ptr = call_fwd(" + callArgs +
                            ");\n"
                            "    return p7_jstring(env, text);\n";
+                } else if (pm.retDesc ==
+                           "[Ljava/lang/Object;") {
+                    // Native 对象[] -> Java Object[] local ref.
+                    out += "    return "
+                           "p7_object_array_to_java(env, "
+                           "call_fwd(" + callArgs + "));\n";
                 } else if (pm.astRet == "ptr") {
                     // Object return to Java: resolve a peer
                     // native half and flush a native
@@ -24665,6 +24939,13 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
             // caller's local-ref frame per call. Object arguments
             // are existing refs and are never deleted here.
             std::vector<int> stringSlots;
+            // 对象[] arguments cross as a Java Object[] this
+            // glue creates (a_arr_<slot>, owned local ref,
+            // deleted on every exit like a_str_); element
+            // writes by the leaf copy back into the native
+            // array after a non-throwing call. The native
+            // expression per slot is kept for the copy-back.
+            std::vector<std::pair<int, std::string>> arraySlots;
             {
                 int slotIdx = 0;
                 // Mirror the pack site below exactly: a proxy
@@ -24684,11 +24965,20 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                     dp.size() == glue.paramDescs.size() + 1) {
                     if (dp[0] == "Ljava/lang/String;")
                         stringSlots.push_back(slotIdx);
+                    if (dp[0] == "[Ljava/lang/Object;")
+                        arraySlots.push_back(
+                            {slotIdx,
+                             glue.hasSelf ? "self" : "z"});
                     slotIdx++;
                 }
-                for (const auto& pd : glue.paramDescs) {
+                for (size_t i = 0; i < glue.paramDescs.size();
+                     ++i) {
+                    const std::string& pd = glue.paramDescs[i];
                     if (pd == "Ljava/lang/String;")
                         stringSlots.push_back(slotIdx);
+                    if (pd == "[Ljava/lang/Object;")
+                        arraySlots.push_back(
+                            {slotIdx, "a" + std::to_string(i)});
                     slotIdx++;
                 }
             }
@@ -24696,6 +24986,15 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
             for (int s : stringSlots)
                 deleteArgs += "p7_delete_local(env, a_str_" +
                               std::to_string(s) + "); ";
+            for (const auto& as : arraySlots)
+                deleteArgs += "p7_delete_local(env, a_arr_" +
+                              std::to_string(as.first) + "); ";
+            std::string copyBackArgs;
+            for (const auto& as : arraySlots)
+                copyBackArgs +=
+                    "p7_object_array_copy_back(env, a_arr_" +
+                    std::to_string(as.first) + ", " + as.second +
+                    "); ";
             auto failRet = [&]() {
                 return deleteArgs +
                        (astRet == "void"
@@ -24731,6 +25030,10 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                        "    let z: ptr = 0;\n";
                 for (int s : stringSlots)
                     out += "    let a_str_" + std::to_string(s) +
+                           ": ptr = z;\n";
+                for (const auto& as : arraySlots)
+                    out += "    let a_arr_" +
+                           std::to_string(as.first) +
                            ": ptr = z;\n";
                 out += "    if (env == z) { p4_show_log(\"p7 leaf " +
                        p4EscapeAstString(glue.owner + "." +
@@ -24799,6 +25102,24 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                     return "    " + local + " = p7_jstring(env, " +
                            expr + ");\n"
                            "    *(" + at + ") = " + local + ";\n";
+                }
+                if (desc == "[Ljava/lang/Object;") {
+                    // 对象[] crossing: native heap array ->
+                    // Java Object[] (elements already jobjects
+                    // in their 对象 slots). Conversion failure
+                    // on a non-null argument fails the leaf
+                    // closed instead of packing the native
+                    // pointer raw (DecodeGlobal crash shape).
+                    std::string local = "a_arr_" +
+                                        std::to_string(slot - 1);
+                    return "    " + local +
+                           " = p7_object_array_to_java(env, " +
+                           expr + ");\n"
+                           "    if (" + local + " == z && " +
+                           expr + " != z) { " + failRet() +
+                           " }\n"
+                           "    *(" + at + ") = " + local +
+                           ";\n";
                 }
                 if (desc == "I" || desc == "B" || desc == "S" ||
                     desc == "C")
@@ -24941,7 +25262,8 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                        p4EscapeAstString(glue.owner + "." +
                                          glue.member) +
                        "\");\n"
-                       "    " + deleteArgs + "return;\n";
+                       "    " + copyBackArgs + deleteArgs +
+                       "return;\n";
             } else {
                 out += "    let got: " + std::string(ci.astType) +
                        " = call_leaf(env, " + target +
@@ -24959,7 +25281,18 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                        failRet() + " }\n";
                 if (rd == "Z")
                     out += "    let result: bool = got != 0;\n"
-                           "    " + deleteArgs +
+                           "    " + copyBackArgs + deleteArgs +
+                           "return result;\n";
+                else if (rd == "[Ljava/lang/Object;")
+                    // Java Object[] result -> native 对象[]
+                    // (got is a fresh JNI ref: note it before
+                    // the helper probes it), then release the
+                    // result local ref and argument refs.
+                    out += "    let result: ptr = "
+                           "p7_object_array_from_java(env, "
+                           "p7_note_known_ref(got));\n"
+                           "    p7_delete_local(env, got);\n"
+                           "    " + copyBackArgs + deleteArgs +
                            "return result;\n";
                 else if (rd == "Ljava/lang/String;")
                     // Copy out, then release the result local ref
@@ -24967,7 +25300,7 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                     out += "    let result: ptr = "
                            "p7_string_dup(env, got);\n"
                            "    p7_delete_local(env, got);\n"
-                           "    " + deleteArgs +
+                           "    " + copyBackArgs + deleteArgs +
                            "return result;\n";
                 else if (std::string(ci.astType) == "ptr")
                     // Note the jobject before it enters native
@@ -24979,10 +25312,11 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                     // (i32/i64/f32/f64) are not refs.
                     out += "    let result: ptr = "
                            "p7_note_known_ref(got);\n"
-                           "    " + deleteArgs +
+                           "    " + copyBackArgs + deleteArgs +
                            "return result;\n";
                 else
-                    out += "    " + deleteArgs + "return got;\n";
+                    out += "    " + copyBackArgs + deleteArgs +
+                           "return got;\n";
             }
             out += "}\n";
         }
@@ -28389,6 +28723,7 @@ static int runBuildTApk(int argc,char**argv){
     //   DeleteGlobalRef index 22   offset 176
     //   DeleteLocalRef  index 23   offset 184
     //   IsSameObject    index 24   offset 192
+    //   NewLocalRef     index 25   offset 200
     //   NewObjectA      index 30   offset 240
     //   GetObjectClass  index 31   offset 248
     //   IsInstanceOf    index 32   offset 256
@@ -28427,6 +28762,10 @@ static int runBuildTApk(int argc,char**argv){
     //   GetStringUTFLength index 168 offset 1344
     //   GetStringUTFChars index 169 offset 1352
     //   ReleaseStringUTFChars index 170 offset 1360
+    //   GetArrayLength  index 171  offset 1368
+    //   NewObjectArray  index 172  offset 1376
+    //   GetObjectArrayElement index 173 offset 1384
+    //   SetObjectArrayElement index 174 offset 1392
     //   RegisterNatives index 215  offset 1720
     //   MonitorEnter    index 217  offset 1736
     //   MonitorExit     index 218  offset 1744

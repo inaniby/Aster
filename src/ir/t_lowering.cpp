@@ -2540,6 +2540,15 @@ void ensureObjectConversionExternals(TLoweringContext& ctx) {
                    Ty::I64, "整数拆箱");
     ensureExternal(ctx, "__aster_cn_t_unbox_float",
                    {Ty::Ptr, Ty::I32}, Ty::F64, "小数拆箱");
+    // 对象[] crossing (14 [Ljava/lang/Object; leaves, FIX-LOG
+    // deviation): a native 对象[] is a 16-byte-header heap array,
+    // not a jobject; storing it into an 对象 slot (复制数组's
+    // 源数组: 对象) or reading an 对象 slot back as 对象[]
+    // converts through the bootstrap like the scalar crossings.
+    ensureExternal(ctx, "__aster_cn_t_object_array_to_object",
+                   {Ty::Ptr}, Ty::Ptr, "对象数组到对象");
+    ensureExternal(ctx, "__aster_cn_t_object_to_object_array",
+                   {Ty::Ptr}, Ty::Ptr, "对象到对象数组");
 }
 
 } // namespace
@@ -2873,6 +2882,36 @@ E convertValue(TLoweringContext& ctx, E value, const std::string& srcType,
                                !isArrayTypeName(srcType);
         const bool targetObject = isObjectSlot(targetBase) &&
                                   !isArrayTypeName(targetType);
+        // 对象[] <-> 对象: the array body itself crosses (the
+        // elements already crossed when stored into the 对象[]
+        // slots). Without this the native array pointer rides
+        // the Object slot raw and ART DecodeGlobal dereferences
+        // the array header/elements as an indirect reference --
+        // the same crash shape as the 文本 literal, through
+        // 复制数组(数组1, ...) / 截取数组's arraycopy leaf.
+        // 对象[] -> 对象[] stays identity (native form both
+        // sides; the leaf pack converts at the descriptor).
+        if (targetObject && isObjectSlot(srcBase) &&
+            isArrayTypeName(srcType) &&
+            !isArrayTypeName(elemTypeName(srcType))) {
+            ensureObjectConversionExternals(ctx);
+            E call = mkCall(
+                "__aster_cn_t_object_array_to_object", pos);
+            call->args.push_back(
+                mkCast(std::move(value), Ty::Ptr, pos));
+            return call;
+        }
+        if (srcObject && isObjectSlot(targetBase) &&
+            isArrayTypeName(targetType) &&
+            !isArrayTypeName(elemTypeName(targetType))) {
+            ensureObjectConversionExternals(ctx);
+            E call = mkCall(
+                "__aster_cn_t_object_to_object_array", pos);
+            call->args.push_back(
+                mkCast(std::move(value), Ty::Ptr, pos));
+            return mkCast(std::move(call),
+                          resolveTy(ctx, targetType, pos), pos);
+        }
         if (targetObject && isStringTypeName(srcBase) &&
             !isArrayTypeName(srcType)) {
             ensureObjectConversionExternals(ctx);
