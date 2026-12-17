@@ -28037,32 +28037,157 @@ static int runBuildTApk(int argc,char**argv){
     // M2 self-check thread was never started and no TD-M2 verdict
     // was ever emitted (P5c device round 1).
     std::string eventSymbol,newSymbol,eventOwner;
+    bool entryIsMethod=false;
     for(const auto& handler:result.eventHandlers)
         if(handler.name=="创建完毕"){
             eventOwner=handler.ownerClass;
             eventSymbol=handler.symbol;
             break;
         }
-    // Default window events (2026-12-15 audit): every handler
-    // the entry window defines for a 窗口 default event, keyed
-    // by event name. The carrier forwards the framework
-    // callbacks to the generated dispatch hook below; a missing
-    // handler keeps the platform default. Handlers whose
-    // parameters are Java objects （菜单/菜单项/启动信息/文本[]
-    // arrays) have no native conversion yet and are named in a
-    // build note instead of silently dropped.
-    std::map<std::string,std::string> windowHandlers;
+    // Default window events (2026-12-15 audit, round 2
+    // 2026-12-17): every handler the entry window defines for
+    // a 窗口 default event, keyed by event name, in BOTH
+    // spellings -- the event block (事件 启动窗口:返回键被按下)
+    // and the method override (子类 方法 返回键被按下, the
+    // @虚拟事件/@虚拟方法 form the base 窗口 class declares).
+    // Round 1 dispatched only the event form and named the
+    // Java-object events （菜单被创建/菜单项被选中/获得返回数据/
+    // 申请权限完毕） in a build note; both gaps are wired now
+    // (object hook below converts Menu/MenuItem/Intent and
+    // String[]/int[] to the .t parameter shapes), plus onInit
+    // (方法 onInit override or @code member, called between
+    // 即将创建 and 创建完毕 as in the 结绳 窗口.onCreate).
+    // A handler whose parameter count does not match the
+    // default-event signature is a named build error, never a
+    // silent ABI mismatch or a silently dropped handler.
+    struct WindowEventSpec{const char* name;size_t arity;};
+    static const WindowEventSpec kWindowEvents[]={
+        {"即将创建",0},{"创建完毕",0},{"被启动",0},{"被恢复",0},
+        {"被暂停",0},{"被停止",0},{"被重新启动",0},{"被销毁",0},
+        {"返回键被按下",0},{"标题栏返回键被单击",0},
+        {"按下某键",1},{"屏幕方向被改变",1},
+        {"菜单被创建",1},{"菜单项被选中",1},
+        {"获得返回数据",3},{"申请权限完毕",3},{"onInit",0},
+    };
+    auto findFn=[&](const std::string& symbol)->const Function*{
+        for(const auto& fn:result.functions)
+            if(fn.name==symbol&&!fn.external)return &fn;
+        return nullptr;
+    };
+    auto methodSymbolFor=[&](const std::string& owner,
+                             const std::string& name){
+        return "__aster_cn_method_"+
+               aster::cnMangleSymbolPart(owner)+"_"+
+               aster::cnMangleSymbolPart(name);
+    };
+    // Method-form 创建完毕 entry: no event block, but a
+    // subclass overrides 方法 创建完毕. The base 窗口 family
+    // declares the empty @虚拟事件 form itself, so it is
+    // excluded by name; a candidate also needs its
+    // constructor symbol (a @禁止创建对象 base has none).
+    if(eventOwner.empty()){
+        static const char* const kWindowBases[]={
+            "窗口","安卓窗口","安卓兼容窗口","MD窗口",
+            "安卓X窗口","X窗口","兼容窗口","安卓应用","应用",
+            "安卓服务","服务","窗口组件","可标记类"};
+        for(const auto& st:result.structs){
+            bool isBase=false;
+            for(const char* base:kWindowBases)
+                if(st.name==base)isBase=true;
+            if(isBase)continue;
+            std::string symbol=methodSymbolFor(st.name,"创建完毕");
+            const Function* fn=findFn(symbol);
+            if(!fn)fn=findFn(symbol+"_0");
+            if(!fn||fn->paramTypes.size()!=1)continue;
+            // Every basic-library class defining 方法 创建完毕
+            // （窗口/MD窗口/安卓应用/服务/窗口组件） is in
+            // kWindowBases above, so a remaining candidate is a
+            // user override. (fn->sourceFile is the program's
+            // first file, not the method's file, and must not
+            // be used to tell stdlib from user source.)
+            bool hasNew=false;
+            for(const auto& cand:result.functions)
+                if(!cand.external&&cand.sourceName==st.name&&
+                   cand.name.rfind("__aster_cn_new_class_",0)==0)
+                    hasNew=true;
+            if(!hasNew)continue;
+            eventOwner=st.name;
+            eventSymbol=fn->name;
+            entryIsMethod=true;
+            break;
+        }
+    }
+    std::map<std::string,std::vector<std::string>> windowHandlers;
+    std::string onInitCodeGlue;
     if(!eventOwner.empty()){
-        for(const auto& handler:result.eventHandlers)
-            if(handler.ownerClass==eventOwner)
-                windowHandlers.emplace(handler.name,handler.symbol);
-        for(const char* unwired:{"菜单被创建","菜单项被选中",
-                                 "获得返回数据","申请权限完毕"})
-            if(windowHandlers.count(unwired))
-                std::cerr<<"aster build-t-apk: note: window event "
-                         <<unwired<<" handler defined but its "
-                           "Java-object parameters have no carrier "
-                           "conversion yet; default behaviour kept\n";
+        for(const WindowEventSpec& spec:kWindowEvents){
+            std::vector<std::string>& symbols=
+                windowHandlers[spec.name];
+            // Event-block form.
+            for(const auto& handler:result.eventHandlers){
+                if(handler.ownerClass!=eventOwner||
+                   handler.name!=spec.name)continue;
+                const Function* fn=findFn(handler.symbol);
+                if(!fn)
+                    throw Error(std::string("build-t-apk: window "
+                        "event ")+spec.name+" handler of '"+
+                        eventOwner+"' has no defined symbol "+
+                        handler.symbol+"; refusing to drop it");
+                if(fn->paramTypes.size()!=spec.arity+1)
+                    throw Error(std::string("build-t-apk: window "
+                        "event ")+spec.name+" handler of '"+
+                        eventOwner+"' takes "+
+                        std::to_string(fn->paramTypes.size()-1)+
+                        " parameter(s), the 窗口 default event "
+                        "passes "+std::to_string(spec.arity)+
+                        "; fix the handler signature");
+                if(std::find(symbols.begin(),symbols.end(),
+                             handler.symbol)==symbols.end())
+                    symbols.push_back(handler.symbol);
+            }
+            // Method-override form (overloads carry an arity
+            // suffix on the symbol; the exact-arity symbol is
+            // the override, other arities are plain overloads
+            // and do not dispatch, as in Java).
+            std::string base=methodSymbolFor(eventOwner,spec.name);
+            for(const std::string& cand:
+                    {base,base+"_"+std::to_string(spec.arity)}){
+                const Function* fn=findFn(cand);
+                if(!fn)continue;
+                if(fn->paramTypes.size()!=spec.arity+1)continue;
+                if(std::find(symbols.begin(),symbols.end(),
+                             cand)==symbols.end())
+                    symbols.push_back(cand);
+                break;
+            }
+        }
+        // @code onInit member: the Java body degraded to a DEX
+        // leaf on the entry peer; dispatch through its leaf
+        // glue (self -> peer receiver -> onInit()V). Defined
+        // but not degraded is a named error, not a silent drop.
+        for(const auto& record:result.codeLeaves){
+            if(record.owner!=eventOwner||
+               record.member!="onInit"||
+               record.kind!="code-member")continue;
+            for(const auto& peer:peers){
+                if(peer.tName!=eventOwner)continue;
+                for(const auto& glue:peer.leafGlues)
+                    if(glue.kind=="code-member"&&
+                       glue.member=="onInit"&&
+                       glue.descriptor=="()V"&&glue.hasSelf)
+                        onInitCodeGlue=glue.glueFn;
+            }
+            if(onInitCodeGlue.empty())
+                throw Error("build-t-apk: @code onInit in '"+
+                            eventOwner+"' did not degrade to a "
+                            "peer leaf; refusing to drop the "
+                            "window onInit handler silently");
+            break;
+        }
+        for(auto it=windowHandlers.begin();
+            it!=windowHandlers.end();)
+            if(it->second.empty())it=windowHandlers.erase(it);
+            else ++it;
     }
     if(!eventOwner.empty()){
         for(const auto& fn:result.functions){
@@ -28322,13 +28447,20 @@ static int runBuildTApk(int argc,char**argv){
         if(!eventDeclared)
             bootstrap+="extern fn "+eventSymbol+"(self: ptr) : void;\n";
     }
-    // Default-event dispatch hook (see windowHandlers above).
-    // Kinds: 1 返回键被按下 2 按下某键（arg=key code, returns
-    // handled) 3 被销毁 4 被启动 5 被恢复 6 被暂停 7 被停止
-    // 8 被重新启动 9 屏幕方向被改变（arg=orientation)
-    // 10 标题栏返回键被单击 11 即将创建. Generated always so
+    // Default-event dispatch hooks (see windowHandlers above).
+    // Scalar kinds: 1 返回键被按下 2 按下某键（arg=key code,
+    // returns handled) 3 被销毁 4 被启动 5 被恢复 6 被暂停
+    // 7 被停止 8 被重新启动 9 屏幕方向被改变（arg=orientation)
+    // 10 标题栏返回键被单击 11 即将创建 16 onInit
+    // 17 创建完毕 method form (event form is the entry call).
+    // Object kinds (p4_window_object_hook): 12 菜单被创建
+    // (c=Menu) 13 菜单项被选中 (c=MenuItem) 14 获得返回数据
+    // (a=request, b=result, c=Intent) 15 申请权限完毕
+    // (a=request, c=String[], d=int[]). Generated always so
     // the carrier JNI fallbacks are uniform; with no handler
     // every kind answers 0 and the platform default runs.
+    // Both spellings dispatch when both are defined (event
+    // block first, then method override).
     {
         struct Kind{int id;const char* name;const char* sig;};
         static const Kind kKinds[]={
@@ -28343,19 +28475,42 @@ static int runBuildTApk(int argc,char**argv){
             {9,"屏幕方向被改变","(self: ptr, dir: i32) : void"},
             {10,"标题栏返回键被单击","(self: ptr) : void"},
             {11,"即将创建","(self: ptr) : void"},
+            {16,"onInit","(self: ptr) : void"},
+            {17,"创建完毕","(self: ptr) : void"},
+        };
+        static const Kind kObjectKinds[]={
+            {12,"菜单被创建","(self: ptr, menu: ptr) : void"},
+            {13,"菜单项被选中","(self: ptr, item: ptr) : void"},
+            {14,"获得返回数据",
+             "(self: ptr, request: i32, result: i32, data: ptr) : void"},
+            {15,"申请权限完毕",
+             "(self: ptr, request: i32, perms: ptr, results: ptr) : void"},
         };
         std::set<std::string> declared;
         for(const auto& peer:peers)
             for(const auto& pm:peer.methods)
                 declared.insert(pm.symbol);
         if(!eventSymbol.empty())declared.insert(eventSymbol);
-        for(const Kind& k:kKinds){
-            auto it=windowHandlers.find(k.name);
-            if(it==windowHandlers.end())continue;
-            if(declared.insert(it->second).second)
-                bootstrap+="extern fn "+it->second+k.sig+";\n";
-        }
+        auto declareHandlers=[&](const Kind* kinds,size_t count){
+            for(size_t i=0;i<count;++i){
+                auto it=windowHandlers.find(kinds[i].name);
+                if(it==windowHandlers.end())continue;
+                for(const std::string& symbol:it->second)
+                    if(declared.insert(symbol).second)
+                        bootstrap+="extern fn "+symbol+kinds[i].sig+";\n";
+            }
+        };
+        declareHandlers(kKinds,sizeof(kKinds)/sizeof(kKinds[0]));
+        declareHandlers(kObjectKinds,
+                        sizeof(kObjectKinds)/sizeof(kObjectKinds[0]));
+        // No extern for onInitCodeGlue: the leaf glue is
+        // defined later in this same bootstrap TU (peer
+        // bootstrap), and extern+definition in one TU is a
+        // duplicate declaration; the hook call is a forward
+        // reference, which the classic parser resolves.
         bootstrap+="let g_p4_window_self: ptr = 0;\n";
+        bootstrap+="let g_p4_oninit_pending: i32 = 0;\n";
+        bootstrap+="let g_p4_oninit_done: i32 = 0;\n";
         bootstrap+="fn p4_window_event_hook(kind: i32, arg: i64, "
                    "self: ptr) : i32 {\n";
         bootstrap+="    let z: ptr = 0;\n";
@@ -28363,17 +28518,197 @@ static int runBuildTApk(int argc,char**argv){
         bootstrap+="    if (self == z) { return 0; }\n";
         for(const Kind& k:kKinds){
             auto it=windowHandlers.find(k.name);
+            bool codeOnInit=k.id==16&&!onInitCodeGlue.empty();
+            if(it==windowHandlers.end()&&!codeOnInit)continue;
+            if(k.id==17&&entryIsMethod)continue;
+            bootstrap+="    if (kind == "+std::to_string(k.id)+") { ";
+            if(k.id==2){
+                bootstrap+="let handled: i32 = 0; ";
+                if(it!=windowHandlers.end())
+                    for(const std::string& symbol:it->second)
+                        bootstrap+="if ("+symbol+
+                                   "(self, i32(arg))) { handled = 1; } ";
+                bootstrap+="return handled; }\n";
+            }else if(k.id==9){
+                if(it!=windowHandlers.end())
+                    for(const std::string& symbol:it->second)
+                        bootstrap+=symbol+"(self, i32(arg)); ";
+                bootstrap+="return 1; }\n";
+            }else{
+                if(it!=windowHandlers.end())
+                    for(const std::string& symbol:it->second){
+                        if(k.id==17&&symbol==eventSymbol)continue;
+                        bootstrap+=symbol+"(self); ";
+                    }
+                if(codeOnInit)
+                    bootstrap+=onInitCodeGlue+"(self); ";
+                bootstrap+="return 1; }\n";
+            }
+        }
+        bootstrap+="    return 0;\n}\n";
+        // Java-object conversion for kinds 12-15. 菜单/菜单项/
+        // 启动信息 are @指代类 proxies: their native value is
+        // the jobject itself (leaf glue resolves it through
+        // p7_proxy_receiver once noted in the known-ref
+        // registry, exactly the Java->native forwarding
+        // shape). A global ref is taken so a handler that
+        // stores the value keeps a live reference; one ref
+        // per dispatched event, never deleted (the .t model
+        // has no finaliser for proxy values). 文本[]/整数[]
+        // convert to .t heap arrays (16-byte header: magic
+        // 0x4153545241525231 + count, elements after it --
+        // the t_lowering array shape), strings as owned
+        // arena copies. JNI offsets (index*8, NDK jni.h,
+        // asserted by check-p4-jni-offsets.py): NewGlobalRef
+        // 168, DeleteLocalRef 184, GetStringUTFLength 1344,
+        // GetStringUTFChars 1352, ReleaseStringUTFChars 1360,
+        // GetArrayLength 1368, GetObjectArrayElement 1384,
+        // GetIntArrayElements 1496,
+        // ReleaseIntArrayElements 1560. Conversion failure
+        // logs by event name and dispatches null (length 0),
+        // never a silent drop.
+        bool anyObjectHandler=false;
+        for(const Kind& k:kObjectKinds)
+            if(windowHandlers.count(k.name))anyObjectHandler=true;
+        if(anyObjectHandler)bootstrap+=R"AST(
+extern fn __aster_cn_t_alloc(n: i64) : ptr;
+fn p4_window_global_ref(env: ptr, obj: ptr) : ptr {
+    let z: ptr = 0;
+    if (obj == z) { return z; }
+    let noted: ptr = p7_note_known_ref(obj);
+    if (env == z) { return obj; }
+    let new_global: fn(ptr, ptr) : ptr = p4_fn(env, 168);
+    let global: ptr = new_global(env, obj);
+    if (p4_check(env) != 0 || global == z) {
+        p4_show_log("p4 window event: global ref FAILED, passing local ref");
+        return obj;
+    }
+    return p7_note_known_ref(global);
+}
+fn p4_window_string_dup(env: ptr, str_obj: ptr) : ptr {
+    let z: ptr = 0;
+    if (str_obj == z) { return z; }
+    let get_len: fn(ptr, ptr) : i32 = p4_fn(env, 1344);
+    let nbytes: i64 = i64(get_len(env, str_obj));
+    if (p4_check(env) != 0 || nbytes < 0) { return z; }
+    let get_chars: fn(ptr, ptr, ptr) : ptr = p4_fn(env, 1352);
+    let chars: ptr = get_chars(env, str_obj, z);
+    if (p4_check(env) != 0 || chars == z) { return z; }
+    let copy: ptr = __aster_cn_t_alloc(nbytes + 1);
+    if (copy != z) {
+        let i: i64 = 0;
+        while (i < nbytes) {
+            store_u8(copy + i32(i), load_u8(chars + i32(i)));
+            i = i + 1;
+        }
+        store_u8(copy + i32(nbytes), 0);
+    }
+    let release: fn(ptr, ptr, ptr) : void = p4_fn(env, 1360);
+    release(env, str_obj, chars);
+    let bad: i32 = p4_check(env);
+    return copy;
+}
+fn p4_window_array_header(count: i64, elem_size: i64) : ptr {
+    let z: ptr = 0;
+    let base: ptr = __aster_cn_t_alloc(16 + count * elem_size);
+    if (base == z) { return z; }
+    store_i64(base, 4707198747792265777);
+    store_i64(base + 8, count);
+    return base + 16;
+}
+fn p4_window_text_array(env: ptr, arr: ptr) : ptr {
+    let z: ptr = 0;
+    if (arr == z || env == z) { return z; }
+    let get_len: fn(ptr, ptr) : i32 = p4_fn(env, 1368);
+    let count: i64 = i64(get_len(env, arr));
+    if (p4_check(env) != 0 || count < 0) {
+        p4_show_log("p4 window event 申请权限完毕: permissions array length FAILED, dispatching null");
+        return z;
+    }
+    let out: ptr = p4_window_array_header(count, 8);
+    if (out == z) {
+        p4_show_log("p4 window event 申请权限完毕: permissions array alloc FAILED, dispatching null");
+        return z;
+    }
+    let get_elem: fn(ptr, ptr, i32) : ptr = p4_fn(env, 1384);
+    let del_local: fn(ptr, ptr) : void = p4_fn(env, 184);
+    let i: i64 = 0;
+    while (i < count) {
+        let elem: ptr = get_elem(env, arr, i32(i));
+        if (p4_check(env) != 0) {
+            p4_show_log("p4 window event 申请权限完毕: permission element FAILED, dispatching null element");
+            elem = z;
+        }
+        let text: ptr = p4_window_string_dup(env, elem);
+        *(out + i32(i * 8)) = text;
+        if (elem != z) { del_local(env, elem); }
+        i = i + 1;
+    }
+    return out;
+}
+fn p4_window_int_array(env: ptr, arr: ptr) : ptr {
+    let z: ptr = 0;
+    if (arr == z || env == z) { return z; }
+    let get_len: fn(ptr, ptr) : i32 = p4_fn(env, 1368);
+    let count: i64 = i64(get_len(env, arr));
+    if (p4_check(env) != 0 || count < 0) {
+        p4_show_log("p4 window event 申请权限完毕: grant results array length FAILED, dispatching null");
+        return z;
+    }
+    let out: ptr = p4_window_array_header(count, 4);
+    if (out == z) {
+        p4_show_log("p4 window event 申请权限完毕: grant results array alloc FAILED, dispatching null");
+        return z;
+    }
+    if (count > 0) {
+        let get_elems: fn(ptr, ptr, ptr) : ptr = p4_fn(env, 1496);
+        let elems: ptr = get_elems(env, arr, z);
+        if (p4_check(env) != 0 || elems == z) {
+            p4_show_log("p4 window event 申请权限完毕: grant results elements FAILED, dispatching zeros");
+        } else {
+            let i: i64 = 0;
+            while (i < count) {
+                let src: ptr<i32> = elems + i32(i * 4);
+                let slot: ptr<i32> = out + i32(i * 4);
+                *slot = *src;
+                i = i + 1;
+            }
+            let release: fn(ptr, ptr, ptr, i32) : void = p4_fn(env, 1560);
+            release(env, arr, elems, 2);
+            let bad: i32 = p4_check(env);
+        }
+    }
+    return out;
+}
+)AST";
+        bootstrap+="fn p4_window_object_hook(kind: i32, a: i64, "
+                   "b: i64, c: ptr, d: ptr, self: ptr, "
+                   "env: ptr) : i32 {\n";
+        bootstrap+="    let z: ptr = 0;\n";
+        bootstrap+="    if (self == z) { self = g_p4_window_self; }\n";
+        bootstrap+="    if (self == z) { return 0; }\n";
+        // env arrives from the dispatching JNI entry (the
+        // runtime n5/n6 path bypasses the bootstrap wrappers,
+        // so g_p4_env is not set there); fall back only when
+        // a caller passes null.
+        bootstrap+="    if (env == z) { env = g_p4_env; }\n";
+        for(const Kind& k:kObjectKinds){
+            auto it=windowHandlers.find(k.name);
             if(it==windowHandlers.end())continue;
             bootstrap+="    if (kind == "+std::to_string(k.id)+") { ";
-            if(k.id==2)
-                bootstrap+="if ("+it->second+
-                           "(self, i32(arg))) { return 1; } "
-                           "return 0; }\n";
-            else if(k.id==9)
-                bootstrap+=it->second+"(self, i32(arg)); "
-                           "return 1; }\n";
-            else
-                bootstrap+=it->second+"(self); return 1; }\n";
+            for(const std::string& symbol:it->second){
+                if(k.id==12||k.id==13)
+                    bootstrap+=symbol+"(self, "
+                               "p4_window_global_ref(env, c)); ";
+                else if(k.id==14)
+                    bootstrap+=symbol+"(self, i32(a), i32(b), "
+                               "p4_window_global_ref(env, c)); ";
+                else
+                    bootstrap+=symbol+"(self, i32(a), "
+                               "p4_window_text_array(env, c), "
+                               "p4_window_int_array(env, d)); ";
+            }
+            bootstrap+="return 1; }\n";
         }
         bootstrap+="    return 0;\n}\n";
     }
@@ -28427,6 +28762,10 @@ static int runBuildTApk(int argc,char**argv){
     //   GetStringUTFLength index 168 offset 1344
     //   GetStringUTFChars index 169 offset 1352
     //   ReleaseStringUTFChars index 170 offset 1360
+    //   GetArrayLength index 171 offset 1368
+    //   GetObjectArrayElement index 173 offset 1384
+    //   GetIntArrayElements index 187 offset 1496
+    //   ReleaseIntArrayElements index 195 offset 1560
     //   RegisterNatives index 215  offset 1720
     //   MonitorEnter    index 217  offset 1736
     //   MonitorExit     index 218  offset 1744
@@ -29105,12 +29444,27 @@ fn p4_show_text(text: ptr) : void {
     if(!eventSymbol.empty()&&!newSymbol.empty()){
         bootstrap+="    let self: ptr = "+newSymbol+"();\n";
         bootstrap+="    g_p4_window_self = self;\n";
-        if(useRuntime)
+        if(useRuntime){
             bootstrap+="    td_set_window_event_hook("
                        "p4_window_event_hook, self);\n";
+            bootstrap+="    td_set_window_object_hook("
+                       "p4_window_object_hook);\n";
+        }
+        // 结绳 窗口.onCreate order: 即将创建 -> super.onCreate
+        // -> onInit -> 创建完毕. Deviation kept from round 1:
+        // 即将创建 dispatches here in n0, after the carrier
+        // super (the native self does not exist before n0, and
+        // the library is not loaded before the carrier
+        // onCreate), so super runs first; onInit then
+        // dispatches once between 即将创建 and 创建完毕.
         bootstrap+="    let soon: i32 = "
                    "p4_window_event_hook(11, 0, self);\n";
+        bootstrap+="    if (g_p4_oninit_done == 0) { "
+                   "g_p4_oninit_done = 1; "
+                   "let inited: i32 = p4_window_event_hook(16, 0, self); }\n";
         bootstrap+="    "+eventSymbol+"(self);\n";
+        bootstrap+="    let created: i32 = "
+                   "p4_window_event_hook(17, 0, self);\n";
     }else if(haveLayout){
         bootstrap+="    p4_show_text(\""+p4EscapeAstString(layoutText)+"\");\n";
     }else{
@@ -29233,8 +29587,10 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
               "    if (td_on_key_event(env, clazz, handle, event) != 0) { return true; }\n"
               "    return false;\n");
         jniFn("n5","env: ptr, clazz: ptr, handle: i64, request: i32, perms: ptr, results: ptr","void",
+              "    g_p4_env = env;\n"
               "    td_on_permission_result(env, clazz, handle, request, perms, results);\n");
         jniFn("n6","env: ptr, clazz: ptr, handle: i64, request: i32, result: i32, data: ptr","void",
+              "    g_p4_env = env;\n"
               "    td_on_activity_result(env, clazz, handle, request, result, data);\n");
         jniFn("n7","env: ptr, clazz: ptr, handle: i64, kind: i32, task: i64","void",
               "    td_on_task_event(env, clazz, handle, kind, task);\n");
@@ -29275,8 +29631,16 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         jniFn("n4","env: ptr, clazz: ptr, handle: i64, event: ptr","bool",
               "    return false;\n");
         jniFn("n5","env: ptr, clazz: ptr, handle: i64, request: i32, perms: ptr, results: ptr","void",
+              "    g_p4_env = env;\n"
+              "    let handled: i32 = p4_window_object_hook(15, "
+              "i64(request), 0, perms, results, g_p4_window_self, env);\n"
               "    p4_log(\"p4 permission result\");\n");
         jniFn("n6","env: ptr, clazz: ptr, handle: i64, request: i32, result: i32, data: ptr","void",
+              "    g_p4_env = env;\n"
+              "    let z: ptr = 0;\n"
+              "    let handled: i32 = p4_window_object_hook(14, "
+              "i64(request), i64(result), data, z, "
+              "g_p4_window_self, env);\n"
               "    p4_log(\"p4 activity result\");\n");
         jniFn("n7","env: ptr, clazz: ptr, handle: i64, kind: i32, task: i64","void",
               "    p4_log(\"p4 task event\");\n");
@@ -29336,14 +29700,23 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
               "    }\n"
               "    let handled: i32 = p4_window_event_hook(9, "
               "i64(dir), g_p4_window_self);\n");
-        // 菜单被创建（菜单） has no Java-object conversion yet:
-        // answer unhandled so the carrier returns super's
-        // result, exactly the platform default.
+        // 菜单被创建（菜单）: dispatch the entry handler with
+        // the Menu jobject (proxy conversion in the object
+        // hook), then answer unhandled so the carrier returns
+        // super's result -- the 结绳 @code order (#菜单被创建
+        // then return super.onCreateOptionsMenu(menu)).
         jniFn("nh",
               "env: ptr, clazz: ptr, handle: i64, menu: ptr",
-              "bool","    return false;\n");
+              "bool",
+              "    g_p4_env = env;\n"
+              "    let z: ptr = 0;\n"
+              "    let handled: i32 = p4_window_object_hook(12, 0, 0, "
+              "menu, z, g_p4_window_self, env);\n"
+              "    return false;\n");
         // MenuItem.getItemId()I; android.R.id.home = 16908332
-        // dispatches 标题栏返回键被单击, then super decides.
+        // dispatches 标题栏返回键被单击, any other item
+        // dispatches 菜单项被选中（菜单项）, then super decides
+        // (the 结绳 @code if/else, return super result).
         jniFn("ni",
               "env: ptr, clazz: ptr, handle: i64, item: ptr",
               "bool",
@@ -29368,11 +29741,31 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
               "                    let handled: i32 = "
               "p4_window_event_hook(10, 0, "
               "g_p4_window_self);\n"
+              "                } else if (p4_check(env) == 0) {\n"
+              "                    g_p4_env = env;\n"
+              "                    let zn: ptr = 0;\n"
+              "                    let handled2: i32 = "
+              "p4_window_object_hook(13, 0, 0, item, zn, "
+              "g_p4_window_self, env);\n"
               "                }\n"
               "            }\n"
               "        }\n"
               "    }\n"
               "    return false;\n");
+        // onInit: carrier onCreate reaches it before the
+        // native self exists (record pending; p4_on_create
+        // dispatches once between 即将创建 and 创建完毕).
+        // A later manual onInit() call dispatches again, as
+        // the 结绳 public method would.
+        jniFn("nj",
+              "env: ptr, clazz: ptr, handle: i64","void",
+              "    g_p4_env = env;\n"
+              "    let z: ptr = 0;\n"
+              "    if (g_p4_window_self == z) { "
+              "g_p4_oninit_pending = 1; return; }\n"
+              "    if (g_p4_oninit_done != 0) { "
+              "let again: i32 = p4_window_event_hook(16, 0, "
+              "g_p4_window_self); }\n");
     }
 
     // The classic Parser resets the process-global type tables; the
@@ -29427,7 +29820,8 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             "extern fn td_on_activity_result(env: ptr, clazz: ptr, handle: i64, request: i32, result: i32, data: ptr) : void;\n"
             "extern fn td_on_task_event(env: ptr, clazz: ptr, handle: i64, kind: i32, task: i64) : void;\n"
             "extern fn td_on_broadcast(env: ptr, clazz: ptr, handle: i64, action: ptr, intent: ptr) : void;\n"
-            "extern fn td_set_window_event_hook(hook: ptr, self: ptr) : void;\n";
+            "extern fn td_set_window_event_hook(hook: ptr, self: ptr) : void;\n"
+            "extern fn td_set_window_object_hook(hook: ptr) : void;\n";
         bootstrap=prelude+bootstrap;
     }
     if(const char* dumpPath=std::getenv("ASTER_P7_DUMP_BOOTSTRAP")){
@@ -29644,14 +30038,14 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                      "__aster_empty_string",
                      "__aster_empty_string_obj",
                      "__aster_tls_block","p4_on_create",
-                     "p4_window_event_hook"})
+                     "p4_window_event_hook","p4_window_object_hook"})
                     rootName(name);
                 // JNI fallback methods (keep in sync with
                 // kJniMethods at the gcKeepBase site below).
                 for(const char* m:
                     {"n0","n1","n2","n3","n4","n5","n6","n7",
                      "n8","n9","na","nb","nc","nd","ne","nf",
-                     "ng","nh","ni"})
+                     "ng","nh","ni","nj"})
                     rootName(jniPrefix+m);
                 // gcWeak / trap / derive names are not
                 // roots: weak symbols materialise as
@@ -31172,7 +31566,8 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             "ne","nf",
             "ng",
             "nh",
-            "ni"};
+            "ni",
+            "nj"};
         std::vector<std::string> gcKeepBase;
         for(const char* m:kJniMethods)gcKeepBase.push_back(jniPrefix+m);
         // Driver-filled symbolic style-id globals: packaging assigns

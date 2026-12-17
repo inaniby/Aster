@@ -175,6 +175,35 @@ fn td_window_event(kind: i32, arg: i64) : i32 {
     let f: fn(i32, i64, ptr) : i32 = hook;
     return f(kind, arg, g_td_window_self);
 }
+// Object-parameter default events (2026-12-17, round 2):
+// 获得返回数据 (kind 14: a=request code, b=result code,
+// c=Intent) and 申请权限完毕 (kind 15: a=request code,
+// c=String[] permissions, d=int[] grant results). These reach
+// the runtime through RegisterNatives (n5/n6 bind
+// td_on_permission_result / td_on_activity_result directly),
+// so the dispatch lives here beside the scalar hook; the
+// bootstrap converts the Java objects to the .t handler
+// parameters （启动信息 proxy pointer, 文本[]/整数[] heap
+// arrays). 菜单被创建/菜单项被选中 (kinds 12/13) are not
+// runtime-registered and dispatch in the bootstrap nh/ni
+// fallbacks through the same object hook. The window handler
+// fires whether or not a runtime request was registered for
+// the code (the 结绳 @code order: super, then the event);
+// the runtime registry/task completion still runs after it.
+// env is threaded explicitly: RegisterNatives binds the
+// runtime entries directly, bypassing the bootstrap n5/n6
+// wrappers, so no bootstrap-side env global is set on this
+// path and the conversion must not read one.
+let g_td_window_object_hook: ptr = ptr(0);
+fn td_set_window_object_hook(hook: ptr) : void {
+    g_td_window_object_hook = hook;
+}
+fn td_window_object_event(kind: i32, a: i64, b: i64, c: ptr, d: ptr, env: ptr) : i32 {
+    let hook: ptr = g_td_window_object_hook;
+    if (hook == ptr(0)) { return 0; }
+    let f: fn(i32, i64, i64, ptr, ptr, ptr, ptr) : i32 = hook;
+    return f(kind, a, b, c, d, g_td_window_self, env);
+}
 // Scheduler lock (design 6.3): guards the activity jobject swap /
 // read and the UI handler snapshot. 64-byte zeroed storage covers
 // bionic pthread_mutex_t (40) and glibc aarch64 (48); zero is

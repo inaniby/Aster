@@ -4649,7 +4649,8 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
             "nf",
             "ng",
             "nh",
-            "ni"};
+            "ni",
+            "nj"};
         // Volume3: ANativeActivity_onCreate is a platform
         // lookup only when the manifest declares
         // android.app.NativeActivity (AndroidManifest.xml
@@ -6202,6 +6203,12 @@ Report verifyApk(const std::string& path,
                 {"dispatchKeyEvent", "(Landroid/view/KeyEvent;)Z"},
                 {"dispatchTouchEvent",
                  "(Landroid/view/MotionEvent;)Z"},
+                // 结绳 窗口.onInit: public default init hook
+                // called from onCreate between super and
+                // 创建完毕 (2026-12-17 default-events round 2;
+                // a carrier without it silently drops the
+                // entry window's onInit override).
+                {"onInit", "()V"},
             };
             const DefinedClass* carrierClass = nullptr;
             for (const auto& dc : ck.definedClasses)

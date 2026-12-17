@@ -76,6 +76,10 @@ JNI_INDEX = {
     "GetStringUTFLength": 168,
     "GetStringUTFChars": 169,
     "ReleaseStringUTFChars": 170,
+    "GetArrayLength": 171,
+    "GetObjectArrayElement": 173,
+    "GetIntArrayElements": 187,
+    "ReleaseIntArrayElements": 195,
     "ExceptionCheck": 228,
 }
 # Functions the bootstrap is expected to call.
@@ -102,6 +106,8 @@ EXPECTED = {
     "SetIntField", "SetLongField", "NewStringUTF",
     "GetStringUTFLength",
     "GetStringUTFChars", "ReleaseStringUTFChars",
+    "GetArrayLength", "GetObjectArrayElement",
+    "GetIntArrayElements", "ReleaseIntArrayElements",
     "RegisterNatives", "ExceptionCheck", "MonitorEnter",
     "MonitorExit", "GetJavaVM", "GetStaticFieldID",
     "GetStaticObjectField",
