@@ -422,6 +422,14 @@ struct TLoweringContext {
         // httpGetResult object 取网络请求结果() reads.
         std::string httpResultLocal;
         std::string httpResultType;
+        // Cross-fragment Java locals: a Java local declared in
+        // one code fragment and referenced by plain name in a
+        // later fragment of the same body (manager/runnable/
+        // list) spills through a native temp + synthetic-leaf
+        // capture. name -> Java type text, declaration order.
+        std::map<std::string, std::string> javaSpills;
+        std::vector<std::string> javaSpillOrder;
+        std::set<std::string> javaSpillDeclared;
     };
     Frame frame;
     bool inFrame = false;
@@ -560,6 +568,8 @@ inline std::string selfVarName(const TLoweringContext& ctx) {
 }
 std::vector<TCodeLeafRecord::Capture> collectCodeCaptures(
     TLoweringContext& ctx, const std::string& rawText);
+void scanJavaSpills(TLoweringContext& ctx,
+                    const std::vector<TStmtPtr>& body);
 // ---------------------------------------------------------------------------
 Function makeFunction(
     TLoweringContext& ctx, const std::string& symbol,
@@ -4648,6 +4658,371 @@ bool isCodeWriteBack(const std::string& text, const std::string& name) {
     }
     return false;
 }
+
+// Cross-fragment Java local spill (manager/runnable/list):
+// a Java local declared in one code fragment and referenced by
+// plain name in a later fragment of the same body cannot stay
+// inside either synthetic leaf. It spills through a native
+// temp named exactly the Java local: the declaring fragment
+// captures it write-back, use fragments capture it read (or
+// write-back on plain assignment), and the leaf descriptor
+// resolves the Java type (capture typeName "java:<type>").
+std::string stripJavaNoise(const std::string& text) {
+    std::string out = text;
+    auto blank = [&](size_t begin, size_t end) {
+        for (size_t i = begin; i < end && i < out.size(); i++)
+            if (out[i] != '\n') out[i] = ' ';
+    };
+    for (size_t i = 0; i < text.size(); i++) {
+        char c = text[i];
+        if (c == '"' || c == '\'') {
+            size_t j = i + 1;
+            while (j < text.size() && text[j] != c) {
+                if (text[j] == '\\') j++;
+                j++;
+            }
+            blank(i, std::min(j + 1, text.size()));
+            i = j;
+        } else if (c == '/' && i + 1 < text.size() &&
+                   text[i + 1] == '/') {
+            size_t j = text.find('\n', i);
+            if (j == std::string::npos) j = text.size();
+            blank(i, j);
+            i = j;
+        } else if (c == '/' && i + 1 < text.size() &&
+                   text[i + 1] == '*') {
+            size_t j = text.find("*/", i + 2);
+            j = j == std::string::npos ? text.size() : j + 2;
+            blank(i, j);
+            i = j - 1;
+        } else if (c == '#' || c == '@') {
+            size_t j = i + 1;
+            while (j < text.size() &&
+                   isIdentByte(static_cast<unsigned char>(text[j])))
+                j++;
+            if (j < text.size() && text[j] == '<') {
+                int depth = 0;
+                while (j < text.size()) {
+                    if (text[j] == '<') depth++;
+                    else if (text[j] == '>' && --depth == 0) {
+                        j++;
+                        break;
+                    }
+                    j++;
+                }
+            } else if (c == '@' && j < text.size() &&
+                       text[j] == '(') {
+                int depth = 0;
+                while (j < text.size()) {
+                    if (text[j] == '(') depth++;
+                    else if (text[j] == ')' && --depth == 0) {
+                        j++;
+                        break;
+                    }
+                    j++;
+                }
+            }
+            blank(i, j);
+            i = j - 1;
+        }
+    }
+    return out;
+}
+bool javaIdentStart(unsigned char c) {
+    return c >= 0x80 || std::isalpha(c) || c == '_' || c == '$';
+}
+bool javaKeyword(const std::string& name) {
+    static const std::set<std::string> kKeywords = {
+        "abstract", "assert", "boolean", "break", "byte", "case",
+        "catch", "char", "class", "const", "continue", "default",
+        "do", "double", "else", "enum", "extends", "final",
+        "finally", "float", "for", "goto", "if", "implements",
+        "import", "instanceof", "int", "interface", "long",
+        "native", "new", "package", "private", "protected",
+        "public", "return", "short", "static", "strictfp",
+        "super", "switch", "synchronized", "this", "throw",
+        "throws", "transient", "try", "void", "volatile",
+        "while", "true", "false", "null", "var"};
+    return kKeywords.count(name) > 0;
+}
+bool javaPlainRef(const std::string& clean,
+                  const std::string& name) {
+    for (size_t i = 0; i < clean.size();) {
+        if (!javaIdentStart(static_cast<unsigned char>(clean[i]))) {
+            i++;
+            continue;
+        }
+        size_t j = i;
+        while (j < clean.size() &&
+               (isIdentByte(static_cast<unsigned char>(clean[j])) ||
+                clean[j] == '$'))
+            j++;
+        if (clean.compare(i, j - i, name) == 0 &&
+            name.size() == j - i) {
+            size_t k = i;
+            while (k > 0 &&
+                   std::isspace(
+                       static_cast<unsigned char>(clean[k - 1])))
+                k--;
+            if (k == 0 || clean[k - 1] != '.') return true;
+        }
+        i = j;
+    }
+    return false;
+}
+bool javaPlainAssign(const std::string& clean,
+                     const std::string& name) {
+    for (size_t i = 0; i < clean.size();) {
+        if (!javaIdentStart(static_cast<unsigned char>(clean[i]))) {
+            i++;
+            continue;
+        }
+        size_t j = i;
+        while (j < clean.size() &&
+               (isIdentByte(static_cast<unsigned char>(clean[j])) ||
+                clean[j] == '$'))
+            j++;
+        if (clean.compare(i, j - i, name) == 0 &&
+            name.size() == j - i) {
+            size_t k = i;
+            while (k > 0 &&
+                   std::isspace(
+                       static_cast<unsigned char>(clean[k - 1])))
+                k--;
+            if (k > 0 && clean[k - 1] == '.') {
+                i = j;
+                continue;
+            }
+            size_t m = j;
+            while (m < clean.size() &&
+                   std::isspace(
+                       static_cast<unsigned char>(clean[m])))
+                m++;
+            if (clean.compare(m, 2, "++") == 0 ||
+                clean.compare(m, 2, "--") == 0)
+                return true;
+            static const char* kOps[] = {
+                "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=",
+                "<<=", ">>=", ">>>="};
+            for (const char* op : kOps)
+                if (clean.compare(m, std::string(op).size(),
+                                  op) == 0)
+                    return true;
+            if (m < clean.size() && clean[m] == '=' &&
+                clean.compare(m, 2, "==") != 0)
+                return true;
+            if (k >= 2 &&
+                (clean.compare(k - 2, 2, "++") == 0 ||
+                 clean.compare(k - 2, 2, "--") == 0))
+                return true;
+        }
+        i = j;
+    }
+    return false;
+}
+// Top-level Java local declarations of one fragment:
+// (name, Java type text). Parsed VarDecl statements first,
+// raw-text statement starts as fallback (split try prefix).
+std::vector<std::pair<std::string, std::string>>
+javaFragmentDecls(const TStmt& stmt) {
+    std::vector<std::pair<std::string, std::string>> decls;
+    auto add = [&](const std::string& name,
+                   const std::string& type) {
+        if (name.empty() || type.empty() || javaKeyword(name))
+            return;
+        for (const auto& decl : decls)
+            if (decl.first == name) return;
+        decls.push_back({name, type});
+    };
+    for (const TJStmtPtr& java : stmt.javaStmts) {
+        if (!java || java->kind != TJStmtKind::VarDecl ||
+            java->isVar || java->varType.name.empty() ||
+            java->varType.name[0] == '#')
+            continue;
+        for (const TJVarDeclarator& declarator :
+             java->declarators)
+            add(declarator.name,
+                renderTJType(java->varType) +
+                    std::string(
+                        static_cast<size_t>(declarator.arrayDims),
+                        '[') +
+                    std::string(
+                        static_cast<size_t>(declarator.arrayDims),
+                        ']'));
+    }
+    std::string clean = stripJavaNoise(stmt.javaRawText);
+    auto skipWs = [&](size_t pos) {
+        while (pos < clean.size() &&
+               std::isspace(static_cast<unsigned char>(clean[pos])))
+            pos++;
+        return pos;
+    };
+    auto parseIdent = [&](size_t pos, std::string& ident) {
+        if (pos >= clean.size() ||
+            !javaIdentStart(static_cast<unsigned char>(clean[pos])))
+            return pos;
+        size_t end = pos;
+        while (end < clean.size() &&
+               (isIdentByte(static_cast<unsigned char>(clean[end])) ||
+                clean[end] == '$'))
+            end++;
+        ident = clean.substr(pos, end - pos);
+        return end;
+    };
+    int depth = 0;
+    for (size_t i = 0; i < clean.size(); i++) {
+        char c = clean[i];
+        bool boundary = i == 0 || clean[i - 1] == ';' ||
+                        clean[i - 1] == '{' || clean[i - 1] == '}';
+        if (c == '{') depth++;
+        else if (c == '}') depth--;
+        if (!boundary || depth > 1) continue;
+        size_t pos = skipWs(i);
+        std::string word;
+        size_t after = parseIdent(pos, word);
+        if (word == "final") pos = skipWs(after);
+        size_t typeStart = pos;
+        std::string typeName;
+        pos = parseIdent(pos, typeName);
+        if (typeName.empty() || javaKeyword(typeName)) continue;
+        while (pos < clean.size() && clean[pos] == '.') {
+            std::string part;
+            size_t partEnd = parseIdent(pos + 1, part);
+            if (part.empty()) break;
+            pos = partEnd;
+        }
+        pos = skipWs(pos);
+        if (pos < clean.size() && clean[pos] == '<') {
+            int angle = 0;
+            while (pos < clean.size()) {
+                if (clean[pos] == '<') angle++;
+                else if (clean[pos] == '>' && --angle == 0) {
+                    pos++;
+                    break;
+                }
+                pos++;
+            }
+            pos = skipWs(pos);
+        }
+        while (pos + 1 < clean.size() && clean[pos] == '[' &&
+               clean[pos + 1] == ']')
+            pos = skipWs(pos + 2);
+        size_t nameStart = pos;
+        std::string name;
+        pos = parseIdent(pos, name);
+        if (name.empty() || javaKeyword(name)) continue;
+        pos = skipWs(pos);
+        while (pos + 1 < clean.size() && clean[pos] == '[' &&
+               clean[pos + 1] == ']')
+            pos = skipWs(pos + 2);
+        if (pos >= clean.size() ||
+            (clean[pos] != '=' && clean[pos] != ';' &&
+             clean[pos] != ','))
+            continue;
+        std::string type;
+        for (size_t k = typeStart; k < nameStart; k++)
+            if (!std::isspace(
+                    static_cast<unsigned char>(clean[k])))
+                type += clean[k];
+        add(name, type);
+    }
+    return decls;
+}
+Ty javaSpillTy(const std::string& javaType) {
+    std::string base = javaType;
+    size_t lt = base.find('<');
+    if (lt != std::string::npos) base = base.substr(0, lt);
+    if (base.size() > 2 &&
+        base.compare(base.size() - 2, 2, "[]") == 0)
+        return Ty::Ptr;
+    if (base == "boolean") return Ty::Bool;
+    if (base == "byte") return Ty::I8;
+    if (base == "char") return Ty::U16;
+    if (base == "short") return Ty::I16;
+    if (base == "int") return Ty::I32;
+    if (base == "long") return Ty::I64;
+    if (base == "float") return Ty::F32;
+    if (base == "double") return Ty::F64;
+    return Ty::Ptr;
+}
+void scanJavaSpills(TLoweringContext& ctx,
+                    const std::vector<TStmtPtr>& body) {
+    ctx.frame.javaSpills.clear();
+    ctx.frame.javaSpillOrder.clear();
+    ctx.frame.javaSpillDeclared.clear();
+    std::vector<const TStmt*> fragments;
+    std::set<std::string> tDeclared;
+    std::function<void(const std::vector<TStmtPtr>&)> collect =
+        [&](const std::vector<TStmtPtr>& stmts) {
+            for (const TStmtPtr& stmt : stmts) {
+                if (!stmt) continue;
+                switch (stmt->kind) {
+                case TStmtKind::VarDecl:
+                    tDeclared.insert(stmt->field.name);
+                    break;
+                case TStmtKind::CodeStmt:
+                case TStmtKind::CodeBlock:
+                    fragments.push_back(stmt.get());
+                    break;
+                case TStmtKind::If:
+                    collect(stmt->thenStmts);
+                    for (const TIfBranch& branch : stmt->elseIfs)
+                        collect(branch.stmts);
+                    collect(stmt->elseStmts);
+                    break;
+                case TStmtKind::Match:
+                    for (const TMatchCase& matchCase : stmt->cases)
+                        collect(matchCase.stmts);
+                    break;
+                case TStmtKind::Loop:
+                    if (!stmt->loop.varName.empty())
+                        tDeclared.insert(stmt->loop.varName);
+                    if (!stmt->loop.valueVar.empty())
+                        tDeclared.insert(stmt->loop.valueVar);
+                    if (!stmt->loop.keyVar.empty())
+                        tDeclared.insert(stmt->loop.keyVar);
+                    collect(stmt->body);
+                    break;
+                default:
+                    break;
+                }
+            }
+        };
+    collect(body);
+    if (fragments.size() < 2) return;
+    std::vector<std::vector<std::pair<std::string, std::string>>>
+        decls;
+    for (const TStmt* fragment : fragments)
+        decls.push_back(javaFragmentDecls(*fragment));
+    for (size_t i = 0; i < fragments.size(); i++) {
+        for (const auto& decl : decls[i]) {
+            const std::string& name = decl.first;
+            if (ctx.frame.javaSpills.count(name)) continue;
+            if (ctx.frame.locals.count(name) ||
+                tDeclared.count(name) || ctx.classes.count(name) ||
+                ctx.globalMembers.count(name) ||
+                name.rfind("__aster", 0) == 0)
+                continue;
+            if (findField(ctx, ctx.frame.className, name) ||
+                findProp(ctx, ctx.frame.className, name, true) ||
+                findProp(ctx, ctx.frame.className, name, false))
+                continue;
+            bool usedLater = false;
+            for (size_t j = i + 1; j < fragments.size() && !usedLater;
+                 j++) {
+                bool redeclared = false;
+                for (const auto& later : decls[j])
+                    if (later.first == name) redeclared = true;
+                if (redeclared) continue;
+                usedLater = javaPlainRef(
+                    stripJavaNoise(fragments[j]->javaRawText), name);
+            }
+            if (!usedLater) continue;
+            ctx.frame.javaSpills[name] = decl.second;
+            ctx.frame.javaSpillOrder.push_back(name);
+        }
+    }
+}
 std::vector<TCodeLeafRecord::Capture> collectCodeCaptures(
     TLoweringContext& ctx, const std::string& rawText) {
     std::vector<TCodeLeafRecord::Capture> captures;
@@ -4677,10 +5052,35 @@ std::vector<Stmt> lowerCodeStmt(TLoweringContext& ctx, const TStmt& stmt) {
     ctx.binding("binding:code", ctx.frame.className, ctx.frame.methodName,
                 stmt.javaRawText, stmt.pos);
     ++ctx.result.codeBlockCount;
+    std::vector<TCodeLeafRecord::Capture> captures =
+        collectCodeCaptures(ctx, stmt.javaRawText);
+    std::vector<std::string> spillLets;
+    if (!ctx.frame.javaSpills.empty()) {
+        std::set<std::string> declaredHere;
+        for (const auto& decl : javaFragmentDecls(stmt))
+            declaredHere.insert(decl.first);
+        std::string clean = stripJavaNoise(stmt.javaRawText);
+        for (const std::string& name : ctx.frame.javaSpillOrder) {
+            bool declared = declaredHere.count(name) > 0;
+            if (!declared && !javaPlainRef(clean, name)) continue;
+            bool seen = false;
+            for (const auto& capture : captures)
+                if (capture.name == name) seen = true;
+            if (seen) continue;
+            captures.push_back(
+                {name, "java:" + ctx.frame.javaSpills[name],
+                 declared || javaPlainAssign(clean, name)});
+            if (declared &&
+                !ctx.frame.javaSpillDeclared.count(name)) {
+                ctx.frame.javaSpillDeclared.insert(name);
+                spillLets.push_back(name);
+            }
+        }
+    }
     ctx.result.codeLeaves.push_back(
         {symbol, ctx.frame.className, ctx.frame.methodName,
          stmt.kind == TStmtKind::CodeStmt ? "single-line" : "code-block",
-         stmt.pos.line, collectCodeCaptures(ctx, stmt.javaRawText),
+         stmt.pos.line, captures,
          ctx.frame.inEventBody, stmt.javaRawText});
     // Member fragments inside a statement-level @code block (local
     // class, ...) register their signatures too; the placeholder
@@ -4708,6 +5108,15 @@ std::vector<Stmt> lowerCodeStmt(TLoweringContext& ctx, const TStmt& stmt) {
     Ty ret = retType.empty() ? Ty::Void : resolveTy(ctx, retType, stmt.pos);
     ensureExternal(ctx, symbol, {}, javaReturns ? ret : Ty::Void, "code");
     std::vector<Stmt> out;
+    for (const std::string& name : spillLets) {
+        Ty ty = javaSpillTy(ctx.frame.javaSpills[name]);
+        E zero = ty.k == Ty::Ptr
+                     ? mkCast(mkNum(0, stmt.pos), Ty::Ptr, stmt.pos)
+                 : tyIsFloat(ty)
+                     ? mkCast(mkNum(0, stmt.pos), ty, stmt.pos)
+                     : mkNum(0, stmt.pos);
+        out.push_back(mkLetStmt(name, ty, std::move(zero), stmt.pos));
+    }
     if (javaReturns && !retType.empty()) {
         Stmt retStmt = mkStmt(Stmt::Return, stmt.pos);
         retStmt.expr = mkCall(symbol, stmt.pos);
@@ -5940,6 +6349,80 @@ void embScanStmts(TLoweringContext& ctx,
         }
     }
 }
+
+// Cross-fragment Java spill referenced inside a synthetic
+// Runnable/callback segment (runnable.run() inside
+// 提交到新线程运行): the spill native temp is captured by
+// value through the same pack as .t locals, and the synthetic
+// frame carries the spill table so lowerCodeStmt captures it.
+std::string javaSpillTName(const std::string& javaType) {
+    std::string base = javaType;
+    size_t lt = base.find('<');
+    if (lt != std::string::npos) base = base.substr(0, lt);
+    if (base.size() > 2 &&
+        base.compare(base.size() - 2, 2, "[]") == 0)
+        return "对象";
+    if (base == "boolean") return "逻辑型";
+    if (base == "byte") return "字节";
+    if (base == "char") return "字符";
+    if (base == "short") return "短整数";
+    if (base == "int") return "整数";
+    if (base == "long") return "长整数";
+    if (base == "float") return "单精度小数";
+    if (base == "double") return "小数";
+    return "对象";
+}
+void embAddSpillCaptures(TLoweringContext& ctx,
+                         const std::vector<TStmtPtr>& stmts,
+                         EmbCaptureScan& scan) {
+    if (ctx.frame.javaSpills.empty()) return;
+    std::vector<const TStmt*> fragments;
+    std::function<void(const std::vector<TStmtPtr>&)> collect =
+        [&](const std::vector<TStmtPtr>& list) {
+            for (const TStmtPtr& stmt : list) {
+                if (!stmt) continue;
+                if (stmt->kind == TStmtKind::CodeStmt ||
+                    stmt->kind == TStmtKind::CodeBlock)
+                    fragments.push_back(stmt.get());
+                collect(stmt->thenStmts);
+                for (const TIfBranch& branch : stmt->elseIfs)
+                    collect(branch.stmts);
+                collect(stmt->elseStmts);
+                for (const TMatchCase& matchCase : stmt->cases)
+                    collect(matchCase.stmts);
+                collect(stmt->body);
+            }
+        };
+    collect(stmts);
+    for (const std::string& name : ctx.frame.javaSpillOrder) {
+        bool referenced = false;
+        bool assigned = false;
+        for (const TStmt* fragment : fragments) {
+            bool declaredHere = false;
+            for (const auto& decl : javaFragmentDecls(*fragment))
+                if (decl.first == name) declaredHere = true;
+            if (declaredHere) continue;
+            std::string clean = stripJavaNoise(fragment->javaRawText);
+            if (javaPlainRef(clean, name)) referenced = true;
+            if (javaPlainAssign(clean, name)) assigned = true;
+        }
+        if (!referenced) continue;
+        bool seen = false;
+        for (const auto& capture : scan.captures)
+            if (capture.first == name) seen = true;
+        if (!seen)
+            scan.captures.push_back(
+                {name, javaSpillTName(ctx.frame.javaSpills[name])});
+        if (assigned) scan.assigned.insert(name);
+    }
+}
+void embCarrySpills(TLoweringContext& ctx,
+                    const TLoweringContext::Frame& saved) {
+    ctx.frame.javaSpills = saved.javaSpills;
+    ctx.frame.javaSpillOrder = saved.javaSpillOrder;
+    for (const std::string& name : saved.javaSpillOrder)
+        ctx.frame.javaSpillDeclared.insert(name);
+}
 E embToBits(TLoweringContext& ctx, E value,
             const std::string& typeName, const TNodePos& pos) {
     Ty ty = resolveTy(ctx, typeName, pos);
@@ -5995,6 +6478,7 @@ std::vector<Stmt> lowerSubmitSequence(TLoweringContext& ctx,
     const int kind = embSubmitKind(method, pos);
     EmbCaptureScan scan;
     embScanStmts(ctx, segments[0].stmts, scan);
+    embAddSpillCaptures(ctx, segments[0].stmts, scan);
     for (const auto& capture : scan.captures) {
         if (scan.assigned.count(capture.first))
             fail(pos, "@嵌入式代码 submit segment assigns to "
@@ -6040,6 +6524,7 @@ std::vector<Stmt> lowerSubmitSequence(TLoweringContext& ctx,
         ctx.frame.eventReceiverName = "__aster_cn_this";
         ctx.frame.eventReceiverType = saved.className;
         ctx.frame.locals["__aster_cn_this"] = saved.className;
+        embCarrySpills(ctx, saved);
         for (const auto& capture : scan.captures)
             ctx.frame.locals[capture.first] = capture.second;
         for (size_t i = 0; i < scan.captures.size(); ++i) {
@@ -6186,6 +6671,7 @@ std::vector<Stmt> lowerNetworkSequence(
                       "' is not in this program; not inlined");
     EmbCaptureScan scan;
     embScanStmts(ctx, segments[0].stmts, scan);
+    embAddSpillCaptures(ctx, segments[0].stmts, scan);
     for (const auto& capture : scan.captures) {
         if (scan.assigned.count(capture.first))
             fail(pos, "@嵌入式代码 network callback assigns to "
@@ -6269,6 +6755,7 @@ std::vector<Stmt> lowerNetworkSequence(
         for (const auto& capture : scan.captures)
             ctx.frame.locals[capture.first] =
                 capture.second.empty() ? "对象" : capture.second;
+        embCarrySpills(ctx, saved);
         ctx.frame.locals[resultLocal] = resultClass;
         ctx.frame.httpResultLocal = resultLocal;
         ctx.frame.httpResultType = resultClass;
@@ -8373,6 +8860,7 @@ void lowerMethodBody(TLoweringContext& ctx, const TClassInfo& cls,
     }
     switch (decl.bodyKind) {
     case TMethodBodyKind::Block:
+        scanJavaSpills(ctx, decl.body);
         fn.body = lowerStmts(ctx, decl.body);
         appendFallthroughReturn(ctx, fn, method.returnTypeName, decl.pos);
         break;
@@ -8450,6 +8938,7 @@ void lowerPropBody(TLoweringContext& ctx, const TClassInfo& cls,
     ctx.frame.locals["__aster_cn_this"] = cls.name;
     for (const auto& param : params) ctx.frame.locals[param.first] = param.second;
     ctx.inFrame = true;
+    scanJavaSpills(ctx, *body);
     fn.body = lowerStmts(ctx, *body);
     appendFallthroughReturn(ctx, fn, prop.isRead ? prop.typeName : "", pos);
     ctx.frame = saved;
@@ -8670,6 +9159,7 @@ std::string tLowerEventBlock(TLoweringContext& ctx, const TClassDecl* owner,
     }
     for (const auto& param : params) ctx.frame.locals[param.first] = param.second;
     ctx.inFrame = true;
+    scanJavaSpills(ctx, block.body);
     fn.body = lowerStmts(ctx, block.body);
     appendFallthroughReturn(ctx, fn, returnTypeName, block.pos);
     ctx.frame = saved;
