@@ -4489,6 +4489,13 @@ bool verify(const std::vector<uint8_t>& b, std::ostream& log) {
     size_t sbStart = 0, sbEnd = 0;
     bool blockPresent = findSigningBlock(b, z, sbStart, sbEnd, err);
     if (!blockPresent) {
+        // Magic present but malformed (size fields disagree / out of range)
+        // is a broken v2/v3 signature, not a v1-only package: never let a
+        // corrupted Signing Block downgrade verification to v1 alone.
+        static const char magic[16] = {'A','P','K',' ','S','i','g',' ','B','l','o','c','k',' ','4','2'};
+        if (z.cdStart >= 16 && memcmp(b.data() + z.cdStart - 16, magic, 16) == 0) {
+            r.fail(err); return false;
+        }
         if (!v1Present) { r.fail("no signature at all: " + err + ", and no v1 signature"); return false; }
         r.pass("no APK Signing Block (v1-only package)");
         return r.ok;
