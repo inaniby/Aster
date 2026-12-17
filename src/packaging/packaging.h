@@ -173,8 +173,53 @@ struct ApkExtras {
         bool isStyle = false;
         uint32_t styleParentId = 0;
         std::vector<std::pair<uint32_t, uint32_t>> styleItems;
+        // AAR-merged resources (feature-aar-resources): one
+        // entry per configuration variant. When non-empty
+        // these replace the single path/bytes/style value
+        // above: the packager emits one ResTable_type chunk
+        // per distinct config (type chunks ascend by type
+        // id, configs of one type stay together, entry
+        // offsets ascend by entry id with NO_ENTRY holes --
+        // the consumer binary-searches all three), and each
+        // variant's file (when path is set) becomes a ZIP
+        // entry. config is the 56-byte ResTable_config
+        // (empty = default configuration). Map items
+        // (style/attr/array bags) are emitted in ascending
+        // key order for the same binary-search reason.
+        struct MapItem {
+            uint32_t key = 0;
+            uint8_t valueType = 0x03;  // Res_value dataType
+            uint32_t data = 0;
+            std::string stringValue;   // when hasString
+            bool hasString = false;
+        };
+        struct ConfigValue {
+            std::vector<uint8_t> config;
+            uint8_t valueType = 0x03;
+            uint32_t data = 0;
+            std::string stringValue;
+            bool hasString = false;
+            bool isComplex = false;
+            uint32_t parentId = 0;
+            std::vector<MapItem> mapItems;
+            uint16_t entryFlags = 0;  // e.g. FLAG_PUBLIC 0x0002
+            std::string path;         // ZIP entry for file values
+            std::vector<uint8_t> bytes;
+        };
+        std::vector<ConfigValue> configs;
     };
     std::vector<Resource> resources;
+    // Plain ZIP entries merged from packaged AARs: assets/**
+    // and jni/<abi>/*.so (as lib/<abi>/*.so). Signed in the
+    // v1 manifest like every other entry; duplicate names
+    // are refused by the packager, so the merger resolves
+    // conflicts before handing them over.
+    struct ExtraEntry {
+        std::string path;
+        std::vector<uint8_t> bytes;
+        uint64_t alignment = 0;
+    };
+    std::vector<ExtraEntry> extraEntries;
     // R6 resource closure (2026-12-14): the caller proved nothing
     // references the built-in launcher icon (no android:icon, no
     // @drawable reference): omit the PNG ZIP entry and its v1

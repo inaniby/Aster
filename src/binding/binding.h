@@ -96,6 +96,16 @@ struct Archive {
     std::vector<ClassFile> classes;
     std::vector<REntry> rEntries;
     std::vector<uint8_t> manifestBytes;  // AAR AndroidManifest.xml, if any
+    // AAR payload entries the resource merger consumes:
+    // res/**, assets/**, jni/** (name as in the AAR). Before
+    // feature-aar-resources these inflated into scratch and
+    // dropped, so a packaged AAR's resources never reached
+    // the APK (P7 deviation, S4-AT-49 demand-triggered).
+    struct PayloadEntry {
+        std::string name;
+        std::vector<uint8_t> bytes;
+    };
+    std::vector<PayloadEntry> payloadEntries;
     std::vector<std::string> entryNames;
     // META-INF/services provider class names (dotted, as written):
     // ServiceLoader instantiates these by name, so dex-gc roots

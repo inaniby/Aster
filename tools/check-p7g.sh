@@ -16,7 +16,7 @@
 #   5. All 21 dependency archives true-packaged into the demo
 #      APK: D8 converted 1930 classes, the 8 invokedynamic
 #      classes excluded by name, verify-t-apk PASS,
-#      independent DEX parse (1933 class_defs, sorted, no
+#      independent DEX parse (2075 class_defs, sorted, no
 #      duplicates, excluded absent, extra_java + dependency
 #      classes present); dexdump cross-check when present.
 #   6. Demo dual-carrier APKs （安卓窗口/安卓原生窗口）:
@@ -360,9 +360,9 @@ done
     --hal-manifest targets/android-activity-aarch64.mk \
     "$WORK/p7-alldeps.apk" >"$WORK/alldeps-verify.out" \
     || { cat "$WORK/alldeps-verify.out" >&2; fail "all-deps verify"; }
-grep -q "dex-classes=1933" "$WORK/alldeps-verify.out" \
+grep -q "dex-classes=2075" "$WORK/alldeps-verify.out" \
     || fail "all-deps dex class count"
-pass "21 archives: 1930 converted, 8 invokedynamic excluded by name, verify PASS"
+pass "21 archives: 1930 converted + 142 generated R classes, 8 invokedynamic excluded by name, verify PASS"
 
 echo "== independent DEX parse (format-spec offsets) =="
 cat > "$WORK/dex-check.py" <<'PYEOF'
@@ -432,12 +432,14 @@ print("shapes.dex classes", order)
 # demo + all-deps APKs (demo counts are post-dex-gc: 877 shipped
 # whole before pruning, 295 reachable from the demo roots, 182
 # after joint peer method-level reachability dropped
-# descriptor-only peer mentions; native 183 -> 182 in slim
+# descriptor-only peer mentions; 188 with generated R
+# classes for the merged AAR resources (feature-aar-
+# resources); native 183 -> 182 in slim
 # round 4: AccessibilityWindowInfoCompat's only root was in
 # pruned register-group code, no reference remains;
 # all-deps above builds --no-dex-gc for conversion completeness)
-for path, want_count in ((sys.argv[3], 182), (sys.argv[4], 182),
-                         (sys.argv[5], 1933)):
+for path, want_count in ((sys.argv[3], 188), (sys.argv[4], 188),
+                         (sys.argv[5], 2075)):
     z = zipfile.ZipFile(path)
     dex_names = [n for n in z.namelist() if n.endswith(".dex")]
     all_order = []
