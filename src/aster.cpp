@@ -75,6 +75,7 @@ std::string sha256Hex(const std::vector<uint8_t>& v);
 #include "common/common.h"
 #include "common/ast.h"
 #include "common/cow_aggregate_tree.h"
+#include "common/rle_runs.h"
 #include "lexer/lexer.h"
 #include "parser/parser.h"
 #include "sema/sema.h"
@@ -2749,19 +2750,65 @@ static bool bootstrapSnapshotMaterialise(
     std::vector<Slot> slots;
     slots.reserve(snap.items.size());
     size_t fnOut = 0;
-    for (size_t i = 0; i < snap.items.size(); i++) {
-        if (i < snap.fnCount) {
-            if (!live[i]) continue;
-            // live: 1 full body, 2 extern stub (see
-            // fnHeaderSpans).
-            slots.push_back({static_cast<uint32_t>(i),
-                             fnOut++,
-                             live[i] == 2
-                                 ? snap.fnHeaderSpans[i]
-                                       .second
-                                 : snap.items[i].spanLen});
-        } else {
-            uint32_t weight = live[i]
+    // Slot generation walks the live-state array as RLE
+    // uniform segments (src/common/rle_runs.h) instead of
+    // visiting every item: a dead function segment is
+    // skipped in O(1), and each live segment decides its
+    // weight formula once. Extern stubs (live == 2) are
+    // sparse, so they ride as exceptions over the 0/1 base
+    // runs. Segments split at the fn/gl boundary, where
+    // the semantics change (dead functions emit no slot,
+    // dead globals emit a placeholder slot). Slot order,
+    // outIndex and weight match the old per-item scan
+    // exactly.
+    aster::RleRuns<char> liveRuns;
+    {
+        size_t i = 0;
+        while (i < live.size()) {
+            char base = live[i] == 2 ? 0 : live[i];
+            size_t begin = i;
+            while (i < live.size() &&
+                   (live[i] == 2 ? 0 : live[i]) == base)
+                i++;
+            liveRuns.appendRun(base, i - begin);
+        }
+        for (size_t j = 0; j < live.size(); j++)
+            if (live[j] == 2) liveRuns.setException(j, 2);
+    }
+    size_t segmentCount = 0;
+    size_t deadFnSkipped = 0;
+    liveRuns.forEachSegment(
+        [&](const aster::RleRuns<char>::Segment& seg) {
+        segmentCount++;
+        size_t segEnd = seg.begin + seg.length;
+        // Function part [seg.begin, min(segEnd, fnCount)).
+        size_t fnEnd = segEnd < snap.fnCount
+            ? segEnd : snap.fnCount;
+        if (seg.begin < fnEnd) {
+            if (!seg.value) {
+                deadFnSkipped += fnEnd - seg.begin;
+            } else {
+                // live: 1 full body, 2 extern stub (see
+                // fnHeaderSpans).
+                for (size_t i = seg.begin; i < fnEnd;
+                     i++) {
+                    slots.push_back(
+                        {static_cast<uint32_t>(i),
+                         fnOut++,
+                         seg.value == 2
+                             ? snap.fnHeaderSpans[i]
+                                   .second
+                             : snap.items[i].spanLen});
+                }
+            }
+        }
+        // Global part [max(seg.begin, fnCount), segEnd):
+        // every global emits a slot, live in full, dead
+        // as a placeholder weighing its rawData size.
+        size_t glBegin = seg.begin > snap.fnCount
+            ? seg.begin : snap.fnCount;
+        for (size_t i = glBegin; i < segEnd; i++) {
+            uint32_t weight = seg.value
                 ? snap.items[i].spanLen
                 : snap.glHeaders[i - snap.fnCount]
                           .rawDataSize +
@@ -2769,7 +2816,16 @@ static bool bootstrapSnapshotMaterialise(
             slots.push_back({static_cast<uint32_t>(i),
                              i - snap.fnCount, weight});
         }
-    }
+    });
+    if (std::getenv("ASTER_BOOTSTRAP_DEBUG"))
+        std::fprintf(stderr,
+                     "bootstrap rle: items=%zu runs=%zu "
+                     "segments=%zu exceptions=%zu "
+                     "slots=%zu dead-fn-skipped=%zu\n",
+                     snap.items.size(),
+                     liveRuns.runCount(), segmentCount,
+                     liveRuns.exceptionCount(),
+                     slots.size(), deadFnSkipped);
     // Index the slots in a CoW aggregate B-tree snapshot
     // (src/common/cow_aggregate_tree.h): the root aggregate
     // gives totalBytes in O(1) and partitionByWeight cuts
