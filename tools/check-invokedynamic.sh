@@ -15,7 +15,11 @@
 #      const-method-handle / const-method-type anywhere (ART has
 #      no LambdaMetafactory to bootstrap them), synthetic SAM
 #      methods forward to their impls, private impls widened to
-#      package-private final synthetic.
+#      package-private final synthetic; the 33 synchronized
+#      dependency methods ship declared-synchronized with
+#      monitor-enter/exit, none with bare ACC_SYNCHRONIZED
+#      (native-only in DEX; regression for the all-deps device
+#      package, whose demo twin had no synchronized methods).
 #   3. dexdump cross-check when present.
 #   4. Old-fail: with ASTER_OLD set (pre-desugar binary), the same
 #      build excludes the 8 classes and the DEX judgment FAILs
@@ -231,6 +235,14 @@ def judge(apk_path):
     bad_ops = []
     sam_forwards = {}
     widened = {}
+    # Synchronized desugar: DEX ACC_SYNCHRONIZED (0x20) is
+    # native-only (ART strips bit 5 on non-native methods as a
+    # hiddenapi encoding, silently dropping the lock). The 33
+    # synchronized dependency methods must ship as
+    # declared-synchronized (0x20000) with monitor-enter/exit
+    # code, matching real D8 output for the same archives.
+    bare_sync = []
+    declared_sync = []
     for dex in dexes:
         classes, order = dex.classes()
         for desc in order:
@@ -241,9 +253,12 @@ def judge(apk_path):
                         sam_forwards.setdefault(desc, []).append(m["name"])
                 if m["name"].startswith("lambda$"):
                     widened[(desc, m["name"])] = m["access"]
+                if m["access"] & 0x20 and not m["access"] & 0x100:
+                    bare_sync.append((desc, m["name"]))
                 if not m["code_off"]:
                     continue
                 units = dex.code_units(m["code_off"])
+                ops = set()
                 addr = 0
                 while addr < len(units):
                     unit = units[addr]
@@ -256,13 +271,20 @@ def judge(apk_path):
                             units[addr + 2] | (units[addr + 3] << 16)
                         addr += 4 + (size * width + 1) // 2; continue
                     op = unit & 0xFF
+                    ops.add(op)
                     if op in (0xfc, 0xfd, 0xfe, 0xff):
                         bad_ops.append((desc, m["name"], hex(op)))
                     length = instr_len(op)
                     assert length > 0, (desc, m["name"], hex(op), addr)
                     addr += length
                 assert addr == len(units), (desc, m["name"])
+                if m["access"] & 0x20000:
+                    declared_sync.append(
+                        (desc, m["name"], 0x1d in ops, 0x1e in ops))
     ok = ok and not bad_ops
+    ok = ok and not bare_sync
+    ok = ok and len(declared_sync) == 33 and all(
+        enter and exit_ for _, _, enter, exit_ in declared_sync)
     # Private impls widened: package-private (not 0x2), final
     # instance impls (0x10), synthetic (0x1000).
     for key in (("Landroidx/drawerlayout/widget/DrawerLayout;",
@@ -276,6 +298,8 @@ def judge(apk_path):
             and (access & 0x10) and (access & 0x1000)
     print(apk_path, "classes", len(all_order), "synthetics",
           len(synthetics), "bad-ops", bad_ops[:4],
+          "bare-sync", len(bare_sync),
+          "declared-sync", len(declared_sync),
           "judgment", "PASS" if ok else "FAIL")
     return ok
 
@@ -289,7 +313,7 @@ else:
 PYEOF
 python3 "$WORK/dex-indy-check.py" expect-pass "$WORK/alldeps.apk" \
     || fail "independent DEX parse"
-pass "independent DEX parse: 8 hosts + 21 synthetics, no invoke-custom, impls widened"
+pass "independent DEX parse: 8 hosts + 21 synthetics, no invoke-custom, impls widened, 33 synchronized desugared"
 
 DEXDUMP=""
 for candidate in \

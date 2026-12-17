@@ -717,6 +717,16 @@ uint32_t methodFlags(uint16_t jvm, const std::string& name) {
     uint32_t flags = jvm & (0x0001 | 0x0002 | 0x0004 | 0x0008 | 0x0010 |
                             0x0020 | 0x0040 | 0x0080 | 0x0100 | 0x0400 |
                             0x0800 | 0x1000);
+    if (jvm & 0x0020) {
+        // DEX ACC_SYNCHRONIZED (0x20) is only allowed on native
+        // methods; on a non-native method ART strips bit 5 as a
+        // hiddenapi encoding and the lock is silently lost.
+        // Declared-synchronized carries the reflection-visible
+        // modifier, and convertMethod emits the monitor-enter /
+        // monitor-exit pair around the body (the D8 shape).
+        flags |= 0x20000;
+        if (!(jvm & 0x0100)) flags &= ~0x0020u;
+    }
     if (name == "<init>" || name == "<clinit>") flags |= 0x10000;
     return flags;
 }
@@ -3061,6 +3071,25 @@ dex::DexMethod convertMethod(const ClassFile& cls, const ClassMethod& method,
             }
         }
     }
+    // Synchronized non-native method: the lock lives in its own
+    // extra-area slot past every string-concat / multianewarray
+    // temporary, for the whole body. One stack slot is reserved
+    // for the catch-all handler's move-exception.
+    bool syncMethod = (method.accessFlags & 0x0020) &&
+                      !(method.accessFlags & 0x0100);
+    int lockReg = -1;
+    uint32_t syncBodyStart = 0, syncHandlerAddr = 0;
+    if (syncMethod) {
+        if (method.accessFlags & 0x0400)
+            ctx.failAt(0, "abstract synchronized method is outside "
+                          "the D8 subset");
+        if (method.name == "<init>" || method.name == "<clinit>")
+            ctx.failAt(0, "synchronized constructor/class "
+                          "initializer is outside the D8 subset");
+        layout.stackWords = std::max(layout.stackWords, 1);
+        layout.extraWords += 1;
+        lockReg = layout.extraBase() + layout.extraWords - 1;
+    }
     if (layout.total() > 65535)
         ctx.failAt(0, "register count exceeds DEX limit");
     out.registersSize = uint16_t(layout.total());
@@ -3103,6 +3132,22 @@ dex::DexMethod convertMethod(const ClassFile& cls, const ClassMethod& method,
             std::fill(em.payloadAddr, em.payloadAddr + codeSize,
                       kNoAddr);
         em.payloads.clear();
+        if (syncMethod) {
+            // Lock prologue: `this` for an instance method, the
+            // declaring Class object for a static one. Branch
+            // targets keep landing on body instructions (addr[]
+            // is filled below), never back on the prologue.
+            em.checkReg8(lockReg, 0, "synchronized lock");
+            if (isStatic) {
+                em.emit(uint16_t(0x1c | (lockReg << 8)));
+                em.fixup(dex::DexRefFixup::Kind::Type, "", "",
+                         descriptorOf(cls.binaryName));
+            } else {
+                em.moveReg(lockReg, layout.insBase(), Kind::Ref);
+            }
+            em.emit(uint16_t(0x1d | (lockReg << 8)));  // monitor-enter
+            syncBodyStart = em.here();
+        }
         for (const Instr& in : instrs) {
             em.addr[in.pc] = em.here();
             if (!sim.reachable(in.pc)) {
@@ -3119,6 +3164,8 @@ dex::DexMethod convertMethod(const ClassFile& cls, const ClassMethod& method,
                 em.checkReg8(reg, in.pc, "move-exception");
                 em.emit(uint16_t(0x0d | (reg << 8)));
             }
+            if (syncMethod && in.op >= 0xac && in.op <= 0xb1)
+                em.emit(uint16_t(0x1e | (lockReg << 8)));
             emitInstr(em, in,
                       sim.arena.data() + sim.pc[in.pc].beforeOffset,
                       sim.pc[in.pc].beforeSize);
@@ -3132,6 +3179,20 @@ dex::DexMethod convertMethod(const ClassFile& cls, const ClassMethod& method,
             }
         }
         em.instrEnd = em.here();
+        if (syncMethod) {
+            // Abrupt exit: release the lock and rethrow. The
+            // catch-all try appended below covers the whole body
+            // (inner handler code included, so a rethrow out of
+            // an inner finally still releases the lock); it is
+            // appended after the method's own tries so inner
+            // handlers run first.
+            syncHandlerAddr = em.here();
+            int excReg = layout.stackReg(0);
+            em.checkReg8(excReg, 0, "synchronized handler");
+            em.emit(uint16_t(0x0d | (excReg << 8)));  // move-exception
+            em.emit(uint16_t(0x1e | (lockReg << 8)));  // monitor-exit
+            em.emit(uint16_t(0x27 | (excReg << 8)));  // throw
+        }
         // Switch payloads at the end, 4-byte aligned.
         for (const Payload& payload : em.payloads) {
             if (em.here() % 2) em.emit(0x0000);
@@ -3237,6 +3298,13 @@ dex::DexMethod convertMethod(const ClassFile& cls, const ClassMethod& method,
         t.endAddress = g.end;
         t.handlers = std::move(g.handlers);
         t.catchAllAddress = g.catchAll;
+        out.tries.push_back(std::move(t));
+    }
+    if (syncMethod) {
+        dex::DexTry t;
+        t.startAddress = syncBodyStart;
+        t.endAddress = em.instrEnd;
+        t.catchAllAddress = syncHandlerAddr;
         out.tries.push_back(std::move(t));
     }
 

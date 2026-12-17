@@ -1114,6 +1114,65 @@ walkedDone:
               "serializable lambda is a named error");
     }
     {
+        // Synchronized methods: DEX ACC_SYNCHRONIZED (0x20) is
+        // native-only; a non-native synchronized method must
+        // become declared-synchronized (0x20000) with an explicit
+        // monitor-enter / monitor-exit pair and a catch-all
+        // handler that releases the lock on abrupt exit (the D8
+        // shape). Regression for the all-dependencies package:
+        // 33 such methods shipped with the bare JVM flag and no
+        // monitor code, so the lock was silently lost.
+        ClassBuilder b;
+        b.extraMethods.push_back(
+            {0x0029, "two", "()I", {0x05, 0xAC}, 1, 0});
+        auto bytes = b.build("test/Sync", "inc", "()I",
+                             {0x04, 0xAC}, 1, 1, 0x0021);
+        ClassFile cls = parseClassFile(bytes, "synthetic");
+        D8Result r = convertClassesToDex({cls});
+        const auto* host = findClass(r, "test/Sync");
+        auto countOp = [](const aster::dex::DexMethod& m, uint8_t op) {
+            int n = 0;
+            uint32_t addr = 0;
+            while (addr < m.code.size()) {
+                uint16_t unit = m.code[addr];
+                if (unit == 0x0100) { addr += 4 + 2u * m.code[addr + 1]; continue; }
+                if (unit == 0x0200) { addr += 2 + 4u * m.code[addr + 1]; continue; }
+                if (unit == 0x0300) {
+                    uint32_t w = m.code[addr + 1];
+                    uint32_t sz = m.code[addr + 2] |
+                                  (uint32_t(m.code[addr + 3]) << 16);
+                    addr += 4 + (sz * w + 1) / 2;
+                    continue;
+                }
+                if ((unit & 0xFF) == op) ++n;
+                int len = dexInstrLength(unit);
+                if (len < 0) break;
+                addr += uint32_t(len);
+            }
+            return n;
+        };
+        for (const char* name : {"inc", "two"}) {
+            const auto* m =
+                host ? findMethod(*host, name, "()I") : nullptr;
+            CHECK(m != nullptr && !(m->accessFlags & 0x0020) &&
+                      (m->accessFlags & 0x20000),
+                  "synchronized %s is declared-synchronized, "
+                  "not bare ACC_SYNCHRONIZED",
+                  name);
+            CHECK(m != nullptr && countOp(*m, 0x1d) == 1 &&
+                      countOp(*m, 0x1e) >= 2,
+                  "synchronized %s emits monitor-enter and "
+                  "monitor-exit on return + abrupt paths",
+                  name);
+            CHECK(m != nullptr && m->tries.size() == 1 &&
+                      m->tries[0].catchAllAddress.has_value(),
+                  "synchronized %s has a catch-all lock-release "
+                  "handler",
+                  name);
+        }
+        if (host) CHECK(walkOk(*host), "synchronized host walk");
+    }
+    {
         ClassBuilder b;
         auto bytes = b.build("test/Jsr", "m", "()V",
                              {0xA8, 0, 3, 0xB1}, 1, 0);  // jsr +3; return
