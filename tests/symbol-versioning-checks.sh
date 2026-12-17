@@ -70,7 +70,6 @@ for lit in \
     'dyn.push_back({0x6ffffffc,(uint64_t)verDefOff});' \
     'dyn.push_back({0x6ffffffd,2});' \
     'dyn.push_back({0x6ffffff0,(uint64_t)gnuVersionOff});' \
-    'const uint64_t verDefSize=56;' \
     'const uint64_t verNeedSize=32;' \
     'pv16(verDef,2,1);' \
     'pv16(verDef,4,1);' \
@@ -83,6 +82,9 @@ for lit in \
     [ "$(grep -cF "$lit" src/backend-aarch64/linker.cpp)" = 2 ] \
         || fail "the version literal is not present in both writers (or moved): $lit"
 done
+# link-so may omit the version sections in compact mode.
+grep -qF 'const uint64_t verDefSize=56;' src/backend-aarch64/linker.cpp || fail 'build-so verDefSize moved'
+grep -qF 'const uint64_t verDefSize=compact?0:56;' src/backend-aarch64/linker.cpp || fail 'link-so verDefSize moved'
 # v0.23.77-dev (audit A-16): a VERNEED names the object that must supply the
 # version. The writer only registers DT_VERNEED when libc.so.6 really is one of
 # its DT_NEEDED entries — otherwise bionic refuses to dlopen the library
