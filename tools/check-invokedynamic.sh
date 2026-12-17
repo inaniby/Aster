@@ -9,7 +9,8 @@
 #   2. Independent DEX parse from the format spec (header/string/
 #      type/method/class_defs/class_data/code_item offsets and
 #      opcode lengths written from the DEX spec, not from the
-#      emitter): 1962 class_defs, definition order, the 8 hosts
+#      emitter): 2104 class_defs (1962 + 142 generated R classes
+#      from the merged AAR resources), definition order, the 8 hosts
 #      and 21 synthetics present, no invoke-custom /
 #      const-method-handle / const-method-type anywhere (ART has
 #      no LambdaMetafactory to bootstrap them), synthetic SAM
@@ -77,7 +78,7 @@ done
     --hal-manifest targets/android-activity-aarch64.mk \
     "$WORK/alldeps.apk" >"$WORK/verify.out" \
     || { cat "$WORK/verify.out" >&2; fail "all-deps verify"; }
-grep -q "dex-classes=1962" "$WORK/verify.out" \
+grep -q "dex-classes=2104" "$WORK/verify.out" \
     || fail "all-deps dex class count"
 pass "1938 converted, 21 synthetic lambdas, verify PASS"
 
@@ -218,7 +219,7 @@ def judge(apk_path):
     }
     synthetics = [c for c in all_order
                   if "$$ExternalSyntheticLambda" in c]
-    ok = len(all_order) == 1962 and len(synthetics) == 21
+    ok = len(all_order) == 2104 and len(synthetics) == 21
     for host, count in hosts.items():
         ok = ok and host in all_classes
         for i in range(count):
