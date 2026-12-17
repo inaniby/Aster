@@ -554,9 +554,10 @@ for carrier in activity native; do
     grep -q "^count vtable_value 0$" "$WORK/probe-$carrier.probe" \
         || fail "probe $carrier internal vtable exported"
     # Volume3: the activity carrier no longer exports the dead
-    # ANativeActivity_onCreate stub (20 roots); the native
-    # carrier keeps it (21).
-    if [ "$carrier" = native ]; then roots=21; else roots=20; fi
+    # ANativeActivity_onCreate stub; the native carrier keeps
+    # it. Default-events round 2 adds the nj (onInit) root to
+    # both carriers: activity 21, native 22.
+    if [ "$carrier" = native ]; then roots=22; else roots=21; fi
     grep -q "exports restricted to $roots platform entry" \
         "$WORK/probe-$carrier.out" \
         || fail "probe $carrier export restriction line missing"
@@ -575,7 +576,7 @@ for carrier in activity native; do
         || { cat "$WORK/probe-$carrier-exportall.probe"; fail "probe $carrier dead thunks kept"; }
     grep -q "^count vtable_value 1$" "$WORK/probe-$carrier-exportall.probe" \
         || fail "probe $carrier dead vtable kept"
-    grep -q "^count Java_ 19$" "$WORK/probe-$carrier.probe" \
+    grep -q "^count Java_ 20$" "$WORK/probe-$carrier.probe" \
         || fail "probe $carrier Java_ roots incomplete"
     grep -q "Java_com_example_gc_1probe_TieDirectActivity_na" \
         "$WORK/probe-$carrier.probe" \
