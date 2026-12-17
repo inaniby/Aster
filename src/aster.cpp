@@ -24172,26 +24172,53 @@ fn __aster_cn_t_unbox_float(obj: ptr, kind: i32) : f64 {
     return r;
 }
 // Multi write-back pack element read (Object[] returned by a
-// synthetic leaf): GetObjectArrayElement is JNINativeInterface
-// index 173 (offset 1384, jni.h). Global ref so a stored
-// element stays valid across JNI entries, like box_int.
+// synthetic leaf). The leaf glue converts a [Ljava/lang/Object;
+// result through p7_object_array_from_java, so the pack that
+// reaches native code is the native arena array (header magic
+// + element slots holding global refs), NOT a Java array.
+// Reading it through GetObjectArrayElement dereferenced that
+// untrusted native heap pointer as a jobject (placeholder demo
+// device SIGSEGV at 打包三写回, 2026-12-17; round-3 rule: only
+// noted jobjects are probed through JNI). Native form first
+// (header-magic gate, element already a global ref); a noted
+// Java Object[] still reads through JNI (GetObjectArrayElement
+// index 173, offset 1384, jni.h) and returns a global ref so a
+// stored element stays valid across JNI entries, like box_int.
+// Anything else fails closed with a named log.
 fn __aster_cn_t_pack_get(pack: ptr, index: i32) : ptr {
     let z: ptr = 0;
     if (pack == z) { return z; }
+    if (p7_is_known_ref(pack) == 0) {
+        let n: i64 = p7_object_array_native_len(pack);
+        if (n >= 0) {
+            if (index < 0 || i64(index) >= n) {
+                p4_show_log("p7 pack-get: index out of range, null");
+                return z;
+            }
+            return load_ptr(pack + index * 8);
+        }
+        let ref: ptr = p7_ref_of_native(pack);
+        if (ref == z || p7_is_known_ref(ref) == 0) {
+            p4_show_log("p7 pack-get: unnoted value is not a native pack, null");
+            return z;
+        }
+        pack = ref;
+    }
     let env: ptr = p7_env_current();
     if (env == z) {
         p4_show_log("p7 pack-get: no JNIEnv, null");
         return z;
     }
-    let target: ptr = p7_java_of_native(pack);
     let get_elem: fn(ptr, ptr, i32) : ptr = p4_fn(env, 1384);
-    let elem: ptr = get_elem(env, target, index);
+    let elem: ptr = get_elem(env, pack, index);
     if (p7_exc_pending(env) != 0) {
         p7_note_exc(env);
         return z;
     }
     if (elem == z) { return z; }
-    return p7_global_ref(env, elem);
+    let ref: ptr = p7_global_ref(env, elem);
+    p7_delete_local(env, elem);
+    return ref;
 }
 )AST";
     auto holder = [&](const std::string& name) {
@@ -24651,6 +24678,45 @@ fn p7_set_handle(env: ptr, self: ptr, handle: i64) : i32 {
     }
     return 1;
 }
+// Java-first peer instance (new #cls<...>() inside an @code
+// leaf, placeholder demo 计数盒.创建读值): the DEX constructor
+// never binds a native half, so mNativeHandle is 0 and the
+// field accessor / forwarding glue read and wrote nothing
+// (recv=0, masked by the pack_get SIGSEGV before it). Create
+// the native half lazily on first accessor/forwarding entry
+// and bind slot + handle exactly like p7_create does for a
+// native-first instance. make is the peer's native constructor
+// (null when the peer has none: fail closed as before).
+fn p7_ensure_native(env: ptr, self: ptr, make: ptr) : ptr {
+    let z: ptr = 0;
+    if (env == z || self == z) { return z; }
+    let native: ptr = p7_native_of(env, self);
+    if (native != z) { return native; }
+    if (make == z) { return z; }
+    let create: fn() : ptr = make;
+    native = create();
+    if (native == z) { return z; }
+    let new_global: fn(ptr, ptr) : ptr = p4_fn(env, 168);
+    let ref: ptr = new_global(env, self);
+    if (ref == z || p7_exc_pending(env) != 0) {
+        p7_note_exc(env);
+        p4_show_log("p7 ensure-native: global ref failed, null");
+        return z;
+    }
+    let handle: i64 = p7_alloc_slot(native, ref);
+    if (handle == 0) {
+        let del: fn(ptr, ptr) : void = p4_fn(env, 176);
+        del(env, ref);
+        p4_show_log("p7 ensure-native: no free slot, null");
+        return z;
+    }
+    if (p7_set_handle(env, self, handle) == 0) {
+        p7_release_handle(env, handle);
+        p4_show_log("p7 ensure-native: set handle failed, null");
+        return z;
+    }
+    return native;
+}
 fn p7_register(env: ptr, cls: ptr, table: ptr, count: i32) : i32 {
     let f: fn(ptr, ptr, ptr, i32) : i32 = p4_fn(env, 1720);
     let r: i32 = f(env, cls, table, count);
@@ -25079,8 +25145,16 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                     out += "}\n";
                     continue;
                 }
-                out += "    let native: ptr = p7_native_of(env, self);\n"
-                       "    let z: ptr = 0;\n";
+                // Ensure, not just look up: a Java-first peer
+                // (new #cls<...>() in an @code leaf) has no
+                // native half bound yet (see p7_ensure_native).
+                out += "    let z: ptr = 0;\n"
+                       "    let native: ptr = p7_ensure_native(env, "
+                       "self, " +
+                       (peer.newSymbol.empty()
+                            ? std::string("z")
+                            : "ptr(" + peer.newSymbol + ")") +
+                       ");\n";
                 if (pm.astRet != "void") {
                     out += "    if (native == z) { return " + zeroRet() +
                            "; }\n";
@@ -25149,8 +25223,16 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                 // as owned copies, String results as jstrings.
                 std::string callArgs;
                 if (!pm.isStatic) {
-                    out += "    let native: ptr = p7_native_of(env, "
-                           "self);\n    let z: ptr = 0;\n";
+                    // Ensure: Java-first peer instances bind a
+                    // native half on first entry (accessor note
+                    // above / p7_ensure_native).
+                    out += "    let z: ptr = 0;\n"
+                           "    let native: ptr = "
+                           "p7_ensure_native(env, self, " +
+                           (peer.newSymbol.empty()
+                                ? std::string("z")
+                                : "ptr(" + peer.newSymbol + ")") +
+                           ");\n";
                     if (pm.astRet != "void")
                         out += "    if (native == z) { return " +
                                zeroRet() + "; }\n";

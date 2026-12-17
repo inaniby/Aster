@@ -25,9 +25,20 @@
 #      TD-PLACEHOLDER PASS text=4 run=42 list=3 nested=42
 #      pack=383 ret=42 filter=3 recv=42. Device result
 #      NOT claimed here.
-#   3. Old-fail: with ASTER_OLD set (pre-clear binary) the
+#   3. Pack-read gate (device SIGSEGV 2026-12-17, both
+#      carriers): the leaf glue converts the pack Object[]
+#      result to the native arena array, but pack_get read it
+#      back through GetObjectArrayElement -- an untrusted
+#      native heap pointer probed as a jobject. Independent
+#      ELF parse of --export-all demo .so files: pack_get
+#      gates on the native-array header + known-ref registry,
+#      and p7_ensure_native (Java-first peer native-half bind,
+#      recv=42 path) is called from accessor glue. Old-fail:
+#      with ASTER_OLD_PACK set (pre-fix binary) pack_get has
+#      neither gate and p7_ensure_native is absent.
+#   4. Old-fail: with ASTER_OLD set (pre-clear binary) the
 #      79-file program reports placeholder=17.
-# Env: ASTER, ASTER_OLD, P7_DEMO_OUT.
+# Env: ASTER, ASTER_OLD, ASTER_OLD_PACK, P7_DEMO_OUT.
 set -eu
 export ASTER_DEBUG_LOG=1
 REPO=$(cd "$(dirname "$0")/.." && pwd)
@@ -187,6 +198,125 @@ print("dex strings", string_size, "class_defs", class_size,
       "sorted, pack/bridge/accessor/capture present")
 PYEOF
 pass "independent DEX parse (sorted, pack/bridge/accessor/capture)"
+
+echo "== pack-read gate + ensure-native (export-all .so) =="
+cat > "$WORK/check-pack-so.py" <<'PYEOF'
+import struct, sys, zipfile
+# usage: check-pack-so.py <apk> <new|old>
+z = zipfile.ZipFile(sys.argv[1])
+so = z.read("lib/arm64-v8a/libplaceholder.so")
+mode = sys.argv[2]
+e_shoff = struct.unpack_from("<Q", so, 0x28)[0]
+e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", so, 0x3A)
+secs = []
+for i in range(e_shnum):
+    off = e_shoff + i * e_shentsize
+    name, typ = struct.unpack_from("<II", so, off)
+    addr, offset, size = struct.unpack_from("<QQQ", so, off + 16)
+    link = struct.unpack_from("<I", so, off + 40)[0]
+    entsize = struct.unpack_from("<Q", so, off + 56)[0]
+    secs.append((name, typ, addr, offset, size, link, entsize))
+shstr = secs[e_shstrndx]
+def sec_name(sec):
+    start = shstr[3] + sec[0]
+    end = so.index(b"\0", start)
+    return so[start:end].decode()
+syms = {}
+text = None
+for sec in secs:
+    if sec_name(sec) == ".text":
+        text = sec
+    if sec[1] in (2, 11):  # SHT_SYMTAB / SHT_DYNSYM
+        strsec = secs[sec[5]]
+        for j in range(sec[4] // sec[6]):
+            off = sec[3] + j * sec[6]
+            nm = struct.unpack_from("<I", so, off)[0]
+            shndx = struct.unpack_from("<H", so, off + 6)[0]
+            val, size = struct.unpack_from("<QQ", so, off + 8)
+            if nm and shndx:
+                start = strsec[3] + nm
+                end = so.index(b"\0", start)
+                syms[so[start:end].decode()] = (val, size)
+assert text is not None, "no .text"
+def bl_targets(lo, hi):
+    out = []
+    for k in range(0, text[4] - 3, 4):
+        at = text[2] + k
+        if not (lo <= at < hi):
+            continue
+        w = struct.unpack_from("<I", so, text[3] + k)[0]
+        if w & 0xFC000000 == 0x94000000:  # BL
+            imm = w & 0x03FFFFFF
+            if imm & 0x02000000:
+                imm -= 0x04000000
+            out.append(at + imm * 4)
+    return out
+assert "__aster_cn_t_pack_get" in syms, "pack_get missing"
+lo, size = syms["__aster_cn_t_pack_get"]
+targets = bl_targets(lo, lo + size)
+def calls(fn_targets, name):
+    return name in syms and syms[name][0] in fn_targets
+if mode == "new":
+    assert calls(targets, "p7_object_array_native_len"), \
+        "pack_get does not gate on native pack header"
+    assert calls(targets, "p7_is_known_ref"), \
+        "pack_get does not gate JNI array read on known-ref"
+    assert b"p7 pack-get: unnoted value is not a native pack, null" in so
+    print("pack_get gates on native header + known-ref")
+    assert "p7_ensure_native" in syms, "p7_ensure_native missing"
+    elo, esize = syms["p7_ensure_native"]
+    etargets = bl_targets(elo, elo + esize)
+    for name in ("p7_native_of", "p7_alloc_slot", "p7_set_handle"):
+        assert calls(etargets, name), \
+            "ensure_native does not call " + name
+    n = bl_targets(text[2], text[2] + text[4]).count(
+        syms["p7_ensure_native"][0])
+    assert n >= 2, ("ensure_native call sites", n)
+    print("p7_ensure_native: %d BL call site(s), binds slot+handle" % n)
+else:
+    assert not calls(targets, "p7_object_array_native_len"), \
+        "old pack_get unexpectedly gates on native header"
+    assert not calls(targets, "p7_is_known_ref"), \
+        "old pack_get unexpectedly gates on known-ref"
+    assert "p7_ensure_native" not in syms, \
+        "old .so unexpectedly has p7_ensure_native"
+    print("old crash shape confirmed: pack_get ungated, "
+          "no ensure_native")
+PYEOF
+for carrier in activity native; do
+    "$ASTER" build-t-apk --carrier "$carrier" --export-all \
+        --no-cache \
+        --package com.example.placeholder --label 占位演示 \
+        --so-name placeholder \
+        examples/placeholder-demo/main.t \
+        -o "$WORK/placeholder-$carrier-export.apk" \
+        >"$WORK/apk-$carrier-export.log" 2>&1 \
+        || { cat "$WORK/apk-$carrier-export.log" >&2; \
+             fail "demo $carrier export-all build"; }
+    python3 "$WORK/check-pack-so.py" \
+        "$WORK/placeholder-$carrier-export.apk" new \
+        || fail "pack-read gate $carrier"
+    pass "pack_get gated + ensure_native linked ($carrier)"
+done
+
+if [ -n "${ASTER_OLD_PACK:-}" ]; then
+    echo "== old-fail: pre-fix pack_get ungated (both carriers) =="
+    for carrier in activity native; do
+        "$ASTER_OLD_PACK" build-t-apk --carrier "$carrier" \
+            --export-all --no-cache \
+            --package com.example.placeholder --label 占位演示 \
+            --so-name placeholder \
+            examples/placeholder-demo/main.t \
+            -o "$WORK/placeholder-$carrier-oldpack.apk" \
+            >"$WORK/apk-$carrier-oldpack.log" 2>&1 \
+            || { cat "$WORK/apk-$carrier-oldpack.log" >&2; \
+                 fail "old demo $carrier build"; }
+        python3 "$WORK/check-pack-so.py" \
+            "$WORK/placeholder-$carrier-oldpack.apk" old \
+            || fail "old pack shape $carrier"
+    done
+    pass "old-fail: ungated pack_get + no ensure_native, new gated"
+fi
 
 if [ -n "${ASTER_OLD:-}" ]; then
     echo "== old-fail: pre-clear binary placeholder=17 =="
