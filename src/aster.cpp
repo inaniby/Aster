@@ -74,6 +74,7 @@ std::string sha256Hex(const std::vector<uint8_t>& v);
 
 #include "common/common.h"
 #include "common/ast.h"
+#include "common/cow_aggregate_tree.h"
 #include "lexer/lexer.h"
 #include "parser/parser.h"
 #include "sema/sema.h"
@@ -2748,7 +2749,6 @@ static bool bootstrapSnapshotMaterialise(
     std::vector<Slot> slots;
     slots.reserve(snap.items.size());
     size_t fnOut = 0;
-    uint64_t totalBytes = 0;
     for (size_t i = 0; i < snap.items.size(); i++) {
         if (i < snap.fnCount) {
             if (!live[i]) continue;
@@ -2769,8 +2769,34 @@ static bool bootstrapSnapshotMaterialise(
             slots.push_back({static_cast<uint32_t>(i),
                              i - snap.fnCount, weight});
         }
-        totalBytes += slots.back().weight;
     }
+    // Index the slots in a CoW aggregate B-tree snapshot
+    // (src/common/cow_aggregate_tree.h): the root aggregate
+    // gives totalBytes in O(1) and partitionByWeight cuts
+    // the worker ranges by descending for each partition
+    // point, O(ranges * log slots). The bulk build itself
+    // is O(slots), so this is not a speedup over the old
+    // linear scan for a single partition; it puts the slot
+    // weights/live flags in an immutable snapshot whose
+    // aggregates and partition points stay O(1)/O(log N)
+    // to query and whose point updates copy only one
+    // root-to-leaf path, which is the shape incremental
+    // live-set changes need. partitionByWeight
+    // reproduces the old scan's ranges exactly -- target =
+    // totalBytes / ranges, cut at the first slot where the
+    // running sum reaches target, target == 0 and
+    // zero-weight slots included; the equivalence argument
+    // is in the header and the ranges are pinned against a
+    // naive reimplementation of the scan in
+    // tools/check-t-apk-cow-snapshot.sh, so the materialised
+    // output (and hence the package) is unchanged.
+    auto slotTree = CowAggregateTree<>::build(
+        slots.size(), [&](size_t i) {
+            return CowAggregateEntry{
+                slots[i].weight, live[slots[i].item] != 0};
+        });
+    auto slotSnapshot = slotTree.snapshot();
+    uint64_t totalBytes = slotSnapshot.aggregate().weight;
     outFns.clear();
     outFns.resize(fnOut);
     outGls.clear();
@@ -2781,22 +2807,8 @@ static bool bootstrapSnapshotMaterialise(
         if (ranges > slots.size()) ranges = slots.size();
         if (ranges == 0) ranges = 1;
     }
-    std::vector<std::pair<size_t, size_t>> rangeSlots;
-    {
-        uint64_t target = ranges ? totalBytes / ranges : 0;
-        size_t begin = 0;
-        uint64_t acc = 0;
-        for (size_t i = 0; i < slots.size(); i++) {
-            acc += slots[i].weight;
-            if (acc >= target &&
-                rangeSlots.size() + 1 < ranges) {
-                rangeSlots.push_back({begin, i + 1});
-                begin = i + 1;
-                acc = 0;
-            }
-        }
-        rangeSlots.push_back({begin, slots.size()});
-    }
+    std::vector<std::pair<size_t, size_t>> rangeSlots =
+        slotSnapshot.partitionByWeight(ranges);
     std::vector<char> rangeOk(rangeSlots.size(), 0);
     tapkParallelFor(rangeSlots.size(), 1, [&](size_t r) {
         bool ok = true;
