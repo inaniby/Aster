@@ -13518,16 +13518,55 @@ static int runLowerT(int argc,char**argv){
     return allOk?0:1;
 }
 static int runBuildT(int argc,char**argv){
-    bool shared=false,strict=false,placeholder=false;std::string output;std::vector<std::string> files;
+    bool shared=false,strict=false,placeholder=false,linuxStdlib=false;std::string output;std::vector<std::string> files;
+    const char* usage="aster build-t [--linux] [--so] [--strict] [--placeholder-externals] <file.t>... -o <output>";
     for(int i=2;i<argc;++i){std::string a=argv[i];
-        if(a=="-h"||a=="--help"){std::cout<<"aster build-t: compile .t (Tiecode) files through .t lowering and the AArch64 backend.\nusage: aster build-t [--so] [--strict] [--placeholder-externals] <file.t>... -o <output>\n";return 0;}
+        if(a=="-h"||a=="--help"){std::cout<<"aster build-t: compile .t (Tiecode) files through .t lowering and the AArch64 backend.\nusage: "<<usage<<"\n  --linux  prepend the Aster Linux 基本库 (stdlib-t-linux/控制台.t,\n           found from the cwd or the compiler directory upward);\n           entry convention 类 启动类 / 方法 启动方法()\n";return 0;}
         else if(a=="--so")shared=true;
+        else if(a=="--linux")linuxStdlib=true;
         else if(a=="--strict")strict=true;
         else if(a=="--placeholder-externals")placeholder=true;
-        else if(a=="-o"){if(i+1>=argc){std::cerr<<"aster build-t: usage: aster build-t [--so] [--strict] [--placeholder-externals] <file.t>... -o <output>\n";return 2;}output=argv[++i];}
-        else if(a.rfind("--",0)==0){std::cerr<<"aster build-t: usage: aster build-t [--so] [--strict] [--placeholder-externals] <file.t>... -o <output>\n";return 2;}
+        else if(a=="-o"){if(i+1>=argc){std::cerr<<"aster build-t: usage: "<<usage<<"\n";return 2;}output=argv[++i];}
+        else if(a.rfind("--",0)==0){std::cerr<<"aster build-t: usage: "<<usage<<"\n";return 2;}
         else files.push_back(a);}
-    if(files.empty()||output.empty()){std::cerr<<"aster build-t: usage: aster build-t [--so] [--strict] [--placeholder-externals] <file.t>... -o <output>\n";return 2;}
+    if(files.empty()||output.empty()){std::cerr<<"aster build-t: usage: "<<usage<<"\n";return 2;}
+    if(linuxStdlib){
+        // --linux: bring in the self-written Linux 基本库 so a
+        // template-shaped program (启动类.启动方法 + 控制台.输出)
+        // builds as-is. Fail closed when the library is not found;
+        // never silently build without it.
+        bool already=false;
+        for(const auto& f:files)
+            if(f.size()>=std::string("控制台.t").size()&&
+               f.compare(f.size()-std::string("控制台.t").size(),
+                         std::string::npos,"控制台.t")==0)already=true;
+        if(!already){
+            std::vector<std::string> starts;
+            char cwdBuf[4096];
+            if(::getcwd(cwdBuf,sizeof cwdBuf))starts.push_back(cwdBuf);
+            std::string exe=daemonExePath();
+            if(!exe.empty()){
+                size_t slash=exe.rfind('/');
+                if(slash!=std::string::npos)starts.push_back(exe.substr(0,slash));
+            }
+            std::string found;
+            for(std::string dir:starts){
+                for(int up=0;up<6&&found.empty();++up){
+                    std::string cand=dir+"/stdlib-t-linux/控制台.t";
+                    struct stat st;
+                    if(::stat(cand.c_str(),&st)==0&&S_ISREG(st.st_mode))found=cand;
+                    size_t slash=dir.rfind('/');
+                    if(slash==std::string::npos||slash==0)break;
+                    dir=dir.substr(0,slash);
+                }
+                if(!found.empty())break;
+            }
+            if(found.empty())
+                throw Error("build-t --linux: stdlib-t-linux/控制台.t not found from cwd or compiler directory upward");
+            files.insert(files.begin(),found);
+            std::cerr<<"aster build-t: note: Linux 基本库 "<<found<<"\n";
+        }
+    }
     aster::TProgram merged=mergeTProgramFiles(files,"build-t");
     aster::TLoweringOptions options;options.strictUnresolved=strict;
     aster::TLoweringResult result=aster::tLowerProgram(merged,options);
@@ -13539,14 +13578,66 @@ static int runBuildT(int argc,char**argv){
     bool hasMain=false;
     for(const auto& fn:result.functions)if(fn.name=="main"&&!fn.external)hasMain=true;
     if(!shared&&!hasMain){
-        // Library .t files declare no entry point; synthesize a main
-        // returning 0 so the ELF links and runs (the lowered library
-        // code and its runtime initializers still execute first).
+        // Linux entry convention (结绳 Linux template shape):
+        // 类 启动类 with 方法 启动方法() — synthesize main that
+        // instantiates 启动类 (unless @静态) and calls it. A 整数
+        // return becomes the exit code; void exits 0.
+        bool entryStatic=false,entryInt=false,hasEntry=false;
+        for(const auto& cls:merged.classes){
+            if(cls.name!="启动类")continue;
+            for(const auto& member:cls.members){
+                if(member.kind!=aster::TMemberKind::Method)continue;
+                const auto& method=member.method;
+                if(method.name!="启动方法")continue;
+                if(!method.params.empty())
+                    throw Error("build-t: 启动类.启动方法 must take no parameters");
+                hasEntry=true;
+                for(const auto& ann:method.annotations)
+                    if(ann.name=="静态")entryStatic=true;
+                if(method.hasReturnType){
+                    if(method.returnType.name=="整数"||
+                       method.returnType.name=="整型"||
+                       method.returnType.name=="int")entryInt=true;
+                    else if(method.returnType.name!="空"&&
+                            method.returnType.name!="void")
+                        throw Error("build-t: 启动类.启动方法 return type must be void or 整数");
+                }
+            }
+        }
         Function mainFn;mainFn.name="main";mainFn.retType=Ty::I32;
-        Stmt ret(Stmt::Return);ret.expr=E(new Expr(Expr::Num,0));
-        mainFn.body.push_back(std::move(ret));
+        if(hasEntry){
+            E call(new Expr(Expr::Call));
+            call->name="__aster_cn_method_"+
+                aster::cnMangleSymbolPart("启动类")+"_"+
+                aster::cnMangleSymbolPart("启动方法");
+            call->sourceName="启动方法";
+            if(!entryStatic){
+                E ctor(new Expr(Expr::Call));
+                ctor->name="__aster_cn_new_class_"+
+                    aster::cnMangleSymbolPart("启动类");
+                ctor->sourceName="启动类";
+                call->args.push_back(std::move(ctor));
+            }
+            if(entryInt){
+                Stmt ret(Stmt::Return);ret.expr=std::move(call);
+                mainFn.body.push_back(std::move(ret));
+            }else{
+                Stmt invoke(Stmt::Expr);invoke.expr=std::move(call);
+                mainFn.body.push_back(std::move(invoke));
+                Stmt ret(Stmt::Return);ret.expr=E(new Expr(Expr::Num,0));
+                mainFn.body.push_back(std::move(ret));
+            }
+            std::cerr<<"aster build-t: note: entry 启动类.启动方法; synthesized main\n";
+        }else{
+            // Library .t files declare no entry point; synthesize a
+            // main returning 0 so the ELF links and runs (the
+            // lowered library code and its runtime initializers
+            // still execute first).
+            Stmt ret(Stmt::Return);ret.expr=E(new Expr(Expr::Num,0));
+            mainFn.body.push_back(std::move(ret));
+            std::cerr<<"aster build-t: note: no entry point in .t sources; synthesized main returning 0\n";
+        }
         result.functions.push_back(std::move(mainFn));
-        std::cerr<<"aster build-t: note: no entry point in .t sources; synthesized main returning 0\n";
     }
     auto funcs=compileProgram(result.functions,result.globals,shared,!shared,false,false,false);
     if(funcs.empty())throw Error("build-t produced no functions");

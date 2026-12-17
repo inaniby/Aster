@@ -524,6 +524,7 @@ void ensureStrLength(TLoweringContext& ctx, const TNodePos& pos);
 void ensureStrConcat(TLoweringContext& ctx, const TNodePos& pos);
 void ensureStrOrder(TLoweringContext& ctx, const TNodePos& pos);
 void ensureAllocArray(TLoweringContext& ctx, const TNodePos& pos);
+void ensureLinuxWriteText(TLoweringContext& ctx, const TNodePos& pos);
 std::string ensureArrayLitFn(TLoweringContext& ctx, Ty elemTy,
                              uint32_t count, const TNodePos& pos);
 void ensureExcPrimitives(TLoweringContext& ctx, const TNodePos& pos);
@@ -3672,6 +3673,21 @@ E lowerCallExpr(TLoweringContext& ctx, const TExprPtr& e,
             TExprPtr call = std::make_shared<TExpr>(*e);
             call->object = field;
             return lowerCallExpr(ctx, call, expectedType);
+        }
+        if (name == "Linux写文本" && e->args.size() == 2 &&
+            !findMethod(ctx, ctx.frame.className, name, e->args.size())) {
+            // Linux 基本库 (stdlib-t-linux) native write primitive:
+            // Linux写文本(fd, 文本) -> __aster_cn_t_linux_write_text,
+            // defined by lowering over the raw write syscall. A user
+            // method of this name shadows the builtin.
+            ensureLinuxWriteText(ctx, e->pos);
+            E call = mkCall("__aster_cn_t_linux_write_text", e->pos);
+            call->sourceName = name;
+            call->args.push_back(lowerExpr(ctx, e->args[0].expr, "整数"));
+            call->args.push_back(mkCast(
+                lowerExpr(ctx, e->args[1].expr, "文本"),
+                tyPtrToElem(Ty::U8), e->pos));
+            return call;
         }
         if (name == "取数组长度" && e->args.size() == 1) {
             E length = lowerLengthExpr(ctx, e->args[0].expr, e->pos);
@@ -9783,6 +9799,82 @@ void ensureStrLength(TLoweringContext& ctx, const TNodePos& pos) {
     }
     fn.body.push_back(
         returnStmt(mkVar("__aster_cn_t_i", pos), pos));
+    ctx.functionNames.insert(fn.name);
+    ctx.result.functions.push_back(std::move(fn));
+}
+
+// Linux 基本库 write primitive: __aster_cn_t_linux_write_text(fd,
+// text) writes the whole NUL-terminated UTF-8 text to fd through
+// the raw write syscall intrinsic (zero libc, same path build-t
+// ELF already uses for mmap), looping over partial writes. Null
+// text writes nothing and answers 0; a failed write answers -1.
+// Guarded by functionNames (not a segment flag) so incremental
+// segment replay, which restores functionNames from the replayed
+// functions, stays idempotent without a snapshot-format change.
+void ensureLinuxWriteText(TLoweringContext& ctx, const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_write_text"))
+        return;
+    ensureStrLength(ctx, pos);
+    Function fn;
+    fn.name = "__aster_cn_t_linux_write_text";
+    fn.sourceName = "Linux写文本";
+    fn.retType = Ty::I32;
+    addParam(fn, "__aster_cn_t_fd", Ty::I32);
+    addParam(fn, "__aster_cn_t_text", tyPtrToElem(Ty::U8));
+    fn.body.push_back(ifReturn(
+        cmpExpr(Expr::Eq, mkVar("__aster_cn_t_text", pos),
+                mkNum(0, pos), pos),
+        mkNum(0, pos), pos));
+    // let remaining: i32 = __aster_cn_t_str_length(text);
+    {
+        E len = mkCall("__aster_cn_t_str_length", pos);
+        len->args.push_back(mkVar("__aster_cn_t_text", pos));
+        fn.body.push_back(mkLetStmt("__aster_cn_t_remaining", Ty::I32,
+                                    std::move(len), pos));
+    }
+    fn.body.push_back(mkLetStmt("__aster_cn_t_offset", Ty::I32,
+                                mkNum(0, pos), pos));
+    // while (remaining > 0) {
+    //   let n: i32 = write(fd, text + offset, remaining);
+    //   if (n <= 0) return -1;
+    //   offset += n; remaining -= n;
+    // }
+    Stmt loop = mkStmt(Stmt::While, pos);
+    loop.expr = cmpExpr(Expr::Gt,
+                        mkVar("__aster_cn_t_remaining", pos),
+                        mkNum(0, pos), pos);
+    {
+        E write = mkCall("write", pos);
+        write->args.push_back(mkVar("__aster_cn_t_fd", pos));
+        E buf = mkExpr(Expr::Add, pos);
+        buf->a = mkVar("__aster_cn_t_text", pos);
+        buf->b = mkVar("__aster_cn_t_offset", pos);
+        write->args.push_back(std::move(buf));
+        write->args.push_back(mkVar("__aster_cn_t_remaining", pos));
+        loop.thenBody.push_back(mkLetStmt("__aster_cn_t_n", Ty::I32,
+                                          std::move(write), pos));
+    }
+    {
+        E neg = mkExpr(Expr::Neg, pos);
+        neg->a = mkNum(1, pos);
+        loop.thenBody.push_back(ifReturn(
+            cmpExpr(Expr::Le, mkVar("__aster_cn_t_n", pos),
+                    mkNum(0, pos), pos),
+            std::move(neg), pos));
+    }
+    loop.thenBody.push_back(mkAssignStmt(
+        "__aster_cn_t_offset",
+        mkBinary(Expr::Add, mkVar("__aster_cn_t_offset", pos),
+                 mkVar("__aster_cn_t_n", pos), pos),
+        pos));
+    loop.thenBody.push_back(mkAssignStmt(
+        "__aster_cn_t_remaining",
+        mkBinary(Expr::Sub, mkVar("__aster_cn_t_remaining", pos),
+                 mkVar("__aster_cn_t_n", pos), pos),
+        pos));
+    fn.body.push_back(std::move(loop));
+    fn.body.push_back(
+        returnStmt(mkVar("__aster_cn_t_offset", pos), pos));
     ctx.functionNames.insert(fn.name);
     ctx.result.functions.push_back(std::move(fn));
 }
