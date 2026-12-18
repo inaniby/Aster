@@ -2131,11 +2131,19 @@ struct BootstrapSnapshot {
     // reads), union over the segment. A class thunk for a
     // dispatched method materialises full; the rest are
     // stubs the slot pruning patches to null.
-    std::unordered_set<std::string_view> dispatchedSlots;
+    // Flat tables (perf-bootstrap-materialise): the old
+    // unordered_set/unordered_map<string_view, vector>
+    // forms allocated a node (and a vector buffer) per
+    // distinct name on every one-shot snapshot parse --
+    // 35k allocations inside the bootstrap-closure stage.
+    // byName maps a name to the head item id and
+    // byNameNext chains the rest (ids per name come out
+    // reversed; every consumer roots/checks all of them,
+    // so order is irrelevant).
+    FlatHashMap<std::string_view, char> dispatchedSlots;
     std::vector<uint32_t> refIds;
-    std::unordered_map<std::string_view,
-                       std::vector<uint32_t>>
-        byName;
+    FlatHashMap<std::string_view, uint32_t> byName;
+    std::vector<uint32_t> byNameNext;
 };
 // Reference names an AST node mentions: every Expr/Stmt name
 // (callee, variable, string-global, assignment target; field
@@ -2185,18 +2193,13 @@ static void bootstrapCollectFnRefs(
         const Function& fn, std::vector<std::string_view>& out) {
     for (const auto& s : fn.statics) out.push_back(s.second);
     bootstrapCollectStmtRefs(fn.body, out);
-    // Peer glue (p7_peer_*) is rooted explicitly by the
-    // candidate criteria at the call site; following
-    // ordinary edges into it (the register addr tables
-    // reference every glue of a peer) would keep the
-    // whole library.
-    out.erase(std::remove_if(out.begin(), out.end(),
-                             [](std::string_view name) {
-                                 return name.rfind(
-                                            "p7_peer_", 0) ==
-                                        0;
-                             }),
-              out.end());
+    // Peer glue (p7_peer_*) names stay in `out`; the
+    // closure caller skips them when resolving function
+    // edges (peer glue is rooted explicitly by the
+    // candidate criteria there; following ordinary edges
+    // into it would keep the whole library). The old
+    // form erased them here with a second full scan of
+    // every function's name list.
 }
 static void bootstrapCollectGlRefs(
         const Global& g, std::vector<std::string_view>& out) {
@@ -2625,6 +2628,8 @@ static bool bootstrapSnapshotParse(std::string payload,
         uint64_t slotCount = varint();
         if (slotCount == ~0ull || slotCount > n)
             return false;
+        out.dispatchedSlots.reserve(
+            static_cast<size_t>(slotCount));
         for (uint64_t i = 0; i < slotCount; i++)
             out.dispatchedSlots.insert(strView());
         if (at > n) return false;
@@ -2632,7 +2637,8 @@ static bool bootstrapSnapshotParse(std::string payload,
     size_t itemCount =
         static_cast<size_t>(fnCount + glCount);
     out.items.reserve(itemCount);
-    out.byName.reserve(itemCount * 2);
+    out.byName.reserve(itemCount);
+    out.byNameNext.assign(itemCount, ~0u);
     out.refIds.reserve(itemCount * 4);
     out.fnHeaderSpans.reserve(
         static_cast<size_t>(fnCount));
@@ -2687,8 +2693,14 @@ static bool bootstrapSnapshotParse(std::string payload,
             at = reader.at;
             out.glHeaders.push_back(std::move(header));
         }
-        out.byName[item.name].push_back(
-            static_cast<uint32_t>(i));
+        {
+            auto slot = out.byName.emplace(
+                item.name, static_cast<uint32_t>(i));
+            if (!slot.second) {
+                out.byNameNext[i] = *slot.first;
+                *slot.first = static_cast<uint32_t>(i);
+            }
+        }
         out.items.push_back(item);
     }
     out.chunkBlobOff.resize(
@@ -2719,21 +2731,29 @@ static bool bootstrapSnapshotParse(std::string payload,
         for (auto& table : out.chunkIntern)
             for (auto& v : table) rebase(v);
         {
-            std::unordered_set<std::string_view> slots;
-            for (auto v : out.dispatchedSlots) {
-                rebase(v);
-                slots.insert(v);
-            }
+            FlatHashMap<std::string_view, char> slots;
+            slots.reserve(out.dispatchedSlots.size());
+            for (auto& sl : out.dispatchedSlots.slots)
+                if (sl.used) {
+                    std::string_view v = sl.key;
+                    rebase(v);
+                    slots.insert(v);
+                }
             out.dispatchedSlots = std::move(slots);
         }
-        std::unordered_map<std::string_view,
-                           std::vector<uint32_t>>
-            byName;
-        byName.reserve(itemCount * 2);
+        FlatHashMap<std::string_view, uint32_t> byName;
+        byName.reserve(itemCount);
         for (size_t i = 0; i < itemCount; i++) {
             rebase(out.items[i].name);
-            byName[out.items[i].name].push_back(
+            auto slot = byName.emplace(
+                out.items[i].name,
                 static_cast<uint32_t>(i));
+            if (!slot.second) {
+                out.byNameNext[i] = *slot.first;
+                *slot.first = static_cast<uint32_t>(i);
+            } else {
+                out.byNameNext[i] = ~0u;
+            }
         }
         out.byName = std::move(byName);
     }
@@ -2743,23 +2763,42 @@ static bool bootstrapSnapshotParse(std::string payload,
         // plan's weights/indices depend on. Parse-time only;
         // a resident snapshot is parsed once in the daemon
         // parent and inherited by fork.
+        // Word-at-a-time (perf-bootstrap-materialise):
+        // the old per-char mix ran ~6 multiplies/shifts
+        // over every name byte (~1.2 MB on the template
+        // segment) inside the closure stage. The value
+        // only has to distinguish snapshots for resident
+        // plan identity within one binary, so the exact
+        // mixing is free to change.
         uint64_t h = 1469598103934665603ull;
         auto mix = [&h](uint64_t v) {
-            h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) +
-                 (h >> 2);
+            h = (h ^ v) * 1099511628211ull;
         };
         mix(out.fnCount);
         mix(out.glCount);
         mix(out.payload.size());
         for (size_t i = 0; i < out.items.size(); i++) {
             const auto& item = out.items[i];
-            for (char c : item.name)
-                mix(static_cast<unsigned char>(c));
-            mix(item.chunk);
-            mix(item.spanOff);
-            mix(item.spanLen);
-            mix(item.refCount);
-            mix(item.flags);
+            std::string_view name = item.name;
+            mix(name.size());
+            size_t at = 0;
+            while (at + 8 <= name.size()) {
+                uint64_t word;
+                std::memcpy(&word, name.data() + at, 8);
+                mix(word);
+                at += 8;
+            }
+            if (at < name.size()) {
+                uint64_t word = 0;
+                std::memcpy(&word, name.data() + at,
+                            name.size() - at);
+                mix(word);
+            }
+            mix(item.chunk |
+                (uint64_t(item.spanOff) << 16) |
+                (uint64_t(item.flags) << 48));
+            mix(item.spanLen |
+                (uint64_t(item.refCount) << 32));
             if (i < out.fnCount)
                 mix(out.fnHeaderSpans[i].second);
             else
@@ -2885,7 +2924,14 @@ static bool bootstrapSnapshotMaterialise(
     outGls.resize(snap.glCount);
     size_t ranges = 1;
     if (totalBytes > 65536) {
-        ranges = static_cast<size_t>(tapkJobs());
+        // jobs*8 ranges grabbed dynamically
+        // (perf-bootstrap-materialise): with one range
+        // per worker the stage tail was whichever range
+        // held the heaviest bodies; finer ranges balance
+        // through tapkParallelFor's grain stealing.
+        // Output indices come from prefixLive ranks, so
+        // the partition never changes the result.
+        ranges = static_cast<size_t>(tapkJobs()) * 8;
         if (ranges > snap.items.size())
             ranges = snap.items.size();
         if (ranges == 0) ranges = 1;
@@ -31285,10 +31331,12 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         std::string payload;
         if(!snap&&
            tapkCache.load("bootstrap",bootstrapKey,payload)){
+            tapkTimer.lap("closure-snap-read");
             if(bootstrapSnapshotParse(std::move(payload),
                                       diskSnap))
                 snap=&diskSnap;
         }
+        tapkTimer.lap("closure-snap-load");
         if(snap){
             bootstrapFnNames.reserve(snap->fnCount);
             for(size_t i=0;i<snap->fnCount;i++)
@@ -31308,36 +31356,61 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 const size_t bootBase=lowerCount;
                 const size_t nodeCount=
                     bootBase+snap->items.size();
-                std::unordered_map<
-                    std::string_view,
-                    std::vector<uint32_t>> lowerByName;
-                lowerByName.reserve(lowerCount*2);
+                // Flat name->head-id table + next chain
+                // (perf-bootstrap-materialise), mirroring
+                // the snapshot's byName: the unordered_map
+                // form allocated a node and a vector per
+                // distinct lowering name (13k) per build.
+                FlatHashMap<std::string_view,uint32_t>
+                    lowerByName;
+                lowerByName.reserve(lowerCount);
+                std::vector<uint32_t> lowerNext(
+                    lowerCount,~0u);
+                auto lowerAdd=[&](std::string_view name,
+                                  uint32_t id){
+                    auto slot=lowerByName.emplace(name,id);
+                    if(!slot.second){
+                        lowerNext[id]=*slot.first;
+                        *slot.first=id;
+                    }
+                };
                 for(size_t i=0;i<lowerFn;i++)
-                    lowerByName[result.functions[i].name]
-                        .push_back(
-                            static_cast<uint32_t>(i));
+                    lowerAdd(result.functions[i].name,
+                             static_cast<uint32_t>(i));
                 for(size_t i=0;i<lowerGl;i++)
-                    lowerByName[result.globals[i].name]
-                        .push_back(static_cast<uint32_t>(
-                            lowerFn+i));
+                    lowerAdd(result.globals[i].name,
+                             static_cast<uint32_t>(
+                                 lowerFn+i));
                 auto resolve=[&](std::string_view name,
                                  std::vector<uint32_t>& out){
-                    auto it=lowerByName.find(name);
-                    if(it!=lowerByName.end())
-                        for(uint32_t id:it->second)
+                    if(const uint32_t* head=
+                           lowerByName.find(name))
+                        for(uint32_t id=*head;id!=~0u;
+                            id=lowerNext[id])
                             out.push_back(id);
-                    auto bit=snap->byName.find(name);
-                    if(bit!=snap->byName.end())
-                        for(uint32_t id:bit->second)
+                    if(const uint32_t* head=
+                           snap->byName.find(name))
+                        for(uint32_t id=*head;id!=~0u;
+                            id=snap->byNameNext[id])
                             out.push_back(
                                 static_cast<uint32_t>(
                                     bootBase+id));
                 };
                 std::vector<std::vector<uint32_t>>
                     lowerEdges(lowerCount);
+                // Vtable-slot suffixes per lowering
+                // function, recorded during the edge walk
+                // so the dispatched-slot union below does
+                // not re-walk every live function body
+                // serially (perf-bootstrap-materialise).
+                std::vector<std::vector<std::string_view>>
+                    lowerSlots(lowerFn);
                 tapkParallelFor(lowerCount,256,
                     [&](size_t i){
-                    std::vector<std::string_view> names;
+                    static thread_local
+                        std::vector<std::string_view>
+                            names;
+                    names.clear();
                     if(i<lowerFn)
                         bootstrapCollectFnRefs(
                             result.functions[i],names);
@@ -31347,12 +31420,25 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     std::vector<uint32_t>& ids=
                         lowerEdges[i];
                     ids.reserve(names.size());
-                    for(const auto& name:names)
+                    for(const auto& name:names){
+                        if(i<lowerFn){
+                            // Peer glue is rooted by the
+                            // candidate criteria, not by
+                            // ordinary function edges.
+                            if(name.rfind("p7_peer_",0)==0)
+                                continue;
+                            if(name.rfind(
+                                   "__aster_cn_slot_",0)==0)
+                                lowerSlots[i].push_back(
+                                    name.substr(16));
+                        }
                         resolve(name,ids);
+                    }
                     // No sort/unique: rootNode dedups via
                     // nodeLive, duplicate ids only recheck
                     // a byte.
                 });
+                tapkTimer.lap("closure-lower-edges");
                 std::vector<char> nodeLive(nodeCount,0);
                 std::vector<uint32_t> work;
                 auto rootNode=[&](uint32_t id){
@@ -31362,15 +31448,21 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     }
                 };
                 auto rootName=[&](std::string_view name){
-                    auto it=lowerByName.find(name);
-                    if(it!=lowerByName.end())
-                        for(uint32_t id:it->second)
+                    if(const uint32_t* head=
+                           lowerByName.find(name))
+                        for(uint32_t id=*head;id!=~0u;
+                            id=lowerNext[id])
                             rootNode(id);
-                    auto bit=snap->byName.find(name);
-                    if(bit!=snap->byName.end())
-                        for(uint32_t id:bit->second)
+                    if(const uint32_t* head=
+                           snap->byName.find(name))
+                        for(uint32_t id=*head;id!=~0u;
+                            id=snap->byNameNext[id])
                             rootNode(static_cast<uint32_t>(
                                 bootBase+id));
+                };
+                auto rootIds=[&](const std::vector<
+                                     uint32_t>& ids){
+                    for(uint32_t id:ids)rootNode(id);
                 };
                 for(const char* name:
                     {"ANativeActivity_onCreate","JNI_OnLoad",
@@ -31407,8 +31499,9 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 // and peer reachability is decided by the
                 // candidate iteration below instead.
                 {
-                    std::unordered_set<std::string_view>
+                    FlatHashMap<std::string_view,char>
                         tokens;
+                    tokens.reserve(8192);
                     auto scanTokens=
                         [&](const std::string& text){
                         size_t i=0;
@@ -31444,16 +31537,17 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                         }
                     };
                     scanTokens(runtimeSource);
-                    for(std::string_view token:tokens)
-                        rootName(token);
+                    for(const auto& sl:tokens.slots)
+                        if(sl.used)rootName(sl.key);
                     // Register TU mentions minus the peer
                     // glue/symbol names it tables by
                     // construction (candidate iteration
                     // decides those): what remains is the
                     // common register/release helpers and
                     // runtime entry points it calls.
-                    std::unordered_set<std::string_view>
+                    FlatHashMap<std::string_view,char>
                         peerNames;
+                    peerNames.reserve(peers.size()*4+16);
                     for(const auto& peer:peers){
                         for(const auto& pm:peer.methods){
                             peerNames.insert(pm.glueFn);
@@ -31464,9 +31558,13 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                             peer.leafGlues)
                             peerNames.insert(glue.glueFn);
                     }
-                    tokens.clear();
+                    tokens=FlatHashMap<
+                        std::string_view,char>();
+                    tokens.reserve(8192);
                     scanTokens(registerSource);
-                    for(std::string_view token:tokens){
+                    for(const auto& sl:tokens.slots){
+                        if(!sl.used)continue;
+                        std::string_view token=sl.key;
                         if(token.rfind("g_p7_",0)==0)
                             continue;
                         if(token.rfind("p7_register_",0)==0&&
@@ -31528,6 +31626,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     }
                 };
                 drainWork();
+                tapkTimer.lap("closure-roots");
                 // Peer candidates: rooting every peer's
                 // glue/register would keep the whole
                 // library (glue -> .t method -> peer
@@ -31542,11 +31641,76 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 // DEX reachability iterate to a fixpoint,
                 // mirroring the joint GC's growth.
                 {
-                    std::unordered_map<std::string_view,
-                                       size_t> peerByBinary;
-                    peerByBinary.reserve(peers.size()*2);
+                    FlatHashMap<std::string_view,uint32_t>
+                        peerByBinary;
+                    peerByBinary.reserve(peers.size());
                     for(size_t i=0;i<peers.size();i++)
-                        peerByBinary[peers[i].binaryName]=i;
+                        peerByBinary.emplace(
+                            peers[i].binaryName,
+                            static_cast<uint32_t>(i));
+                    // Pre-resolved peer node ids
+                    // (perf-bootstrap-materialise): the
+                    // fixpoint below used to re-resolve
+                    // register/glue/leaf names through two
+                    // hash tables per peer per iteration,
+                    // allocating a "p7_register_N" string
+                    // each time. Resolve every peer name
+                    // once, in both node spaces; the
+                    // fixpoint then only reads nodeLive.
+                    struct PeerIds{
+                        std::vector<uint32_t> reg;
+                        std::vector<uint32_t> regExport;
+                        std::vector<uint32_t> newSym;
+                        std::vector<uint32_t> leaf;
+                        std::vector<std::vector<uint32_t>>
+                            glue;
+                        std::vector<uint32_t> leafSnap;
+                        std::vector<std::vector<uint32_t>>
+                            glueSnap;
+                    };
+                    auto snapIds=[&](std::string_view name,
+                                     std::vector<uint32_t>&
+                                         out){
+                        if(const uint32_t* head=
+                               snap->byName.find(name))
+                            for(uint32_t id=*head;id!=~0u;
+                                id=snap->byNameNext[id])
+                                out.push_back(id);
+                    };
+                    std::vector<PeerIds> peerIds(
+                        peers.size());
+                    for(size_t i=0;i<peers.size();i++){
+                        const auto& peer=peers[i];
+                        PeerIds& ids=peerIds[i];
+                        resolve("p7_register_"+
+                                    std::to_string(i),
+                                ids.reg);
+                        resolve(aster::dex::
+                                    jniExportNameForBinary(
+                                        peer.binaryName,
+                                        "nativeRegister"),
+                                ids.regExport);
+                        if(!peer.newSymbol.empty())
+                            resolve(peer.newSymbol,
+                                    ids.newSym);
+                        for(const auto& glue:
+                            peer.leafGlues){
+                            resolve(glue.glueFn,ids.leaf);
+                            snapIds(glue.glueFn,
+                                    ids.leafSnap);
+                        }
+                        ids.glue.resize(peer.methods.size());
+                        ids.glueSnap.resize(
+                            peer.methods.size());
+                        for(size_t m=0;
+                            m<peer.methods.size();m++){
+                            resolve(peer.methods[m].glueFn,
+                                    ids.glue[m]);
+                            snapIds(peer.methods[m].glueFn,
+                                    ids.glueSnap[m]);
+                        }
+                    }
+                    tapkTimer.lap("closure-peer-ids");
                     std::vector<char> peerCandidates(
                         peers.size(),0);
                     size_t peerCandidateCount=0;
@@ -31558,7 +31722,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     // peers, DEX fixup targets, overrides,
                     // reflection names, native-reached --
                     // is rooted with edges followed.
-                    std::vector<std::string_view> leafNames;
+                    std::vector<uint32_t> leafSnapIds;
                     // Native candidates are peers native
                     // code or a DEX root can keep: their
                     // glue is rooted (member-gc may keep
@@ -31571,9 +31735,9 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                         peers.size(),0);
                     size_t peerNativeCount=0;
                     auto rootPeerGlue=[&](size_t i){
-                        for(const auto& pm:
-                            peers[i].methods)
-                            rootName(pm.glueFn);
+                        for(const auto& ids:
+                            peerIds[i].glue)
+                            rootIds(ids);
                     };
                     auto addPeerCandidate=
                         [&](size_t i,bool native=false){
@@ -31583,26 +31747,22 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                             peerCandidateCount++;
                         }
                         if(fresh){
-                            const auto& peer=peers[i];
-                            rootName("p7_register_"+
-                                     std::to_string(i));
-                            rootName(aster::dex::
-                                jniExportNameForBinary(
-                                    peer.binaryName,
-                                    "nativeRegister"));
+                            rootIds(peerIds[i].reg);
+                            rootIds(peerIds[i].regExport);
                         }
                         if(native&&!peerNative[i]){
                             peerNative[i]=1;
                             peerNativeCount++;
                             rootPeerGlue(i);
-                            for(const auto& pm:
-                                peers[i].methods)
-                                leafNames.push_back(
-                                    pm.glueFn);
-                            for(const auto& glue:
-                                peers[i].leafGlues)
-                                leafNames.push_back(
-                                    glue.glueFn);
+                            for(const auto& ids:
+                                peerIds[i].glueSnap)
+                                leafSnapIds.insert(
+                                    leafSnapIds.end(),
+                                    ids.begin(),ids.end());
+                            leafSnapIds.insert(
+                                leafSnapIds.end(),
+                                peerIds[i].leafSnap.begin(),
+                                peerIds[i].leafSnap.end());
                             return true;
                         }
                         return fresh;
@@ -31615,33 +31775,29 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     // the joint fixpoint. Peer method glue
                     // stays candidate-gated above.
                     for(size_t i=0;i<peers.size();i++){
-                        for(const auto& glue:
-                            peers[i].leafGlues)
-                            rootName(glue.glueFn);
-                        if(!peers[i].newSymbol.empty())
-                            rootName(peers[i].newSymbol);
+                        rootIds(peerIds[i].leaf);
+                        rootIds(peerIds[i].newSym);
                     }
                     drainWork();
                     for(const auto& binary:dexStaticRoots){
-                        auto it=peerByBinary.find(binary);
-                        if(it!=peerByBinary.end()){
-                            addPeerCandidate(it->second,
-                                             true);
-                        }
+                        if(const uint32_t* it=
+                               peerByBinary.find(binary))
+                            addPeerCandidate(*it,true);
                     }
                     for(const auto& cf:
                         conditionalFragments)
                         addPeerCandidate(cf.peerIndex,true);
                     // Class-of literals: lowering string
                     // globals naming a .t class.
-                    std::unordered_map<
-                        std::string_view,
-                        std::string_view> tClassByName;
+                    FlatHashMap<std::string_view,
+                                std::string_view>
+                        tClassByName;
                     tClassByName.reserve(
-                        degrade.tClassBinary.size()*2);
+                        degrade.tClassBinary.size());
                     for(const auto& kv:
                         degrade.tClassBinary)
-                        tClassByName[kv.first]=kv.second;
+                        tClassByName.emplace(kv.first,
+                                             kv.second);
                     for(const auto& g:result.globals){
                         if(!g.isString||g.rawData.empty())
                             continue;
@@ -31649,22 +31805,21 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                             reinterpret_cast<const char*>(
                                 g.rawData.data()),
                             g.rawData.size()-1);
-                        auto it=tClassByName.find(text);
-                        if(it==tClassByName.end())
-                            continue;
-                        auto pit=peerByBinary.find(
-                            it->second);
-                        if(pit!=peerByBinary.end())
-                            addPeerCandidate(pit->second,
-                                             true);
+                        const std::string_view* it=
+                            tClassByName.find(text);
+                        if(!it)continue;
+                        if(const uint32_t* pit=
+                               peerByBinary.find(*it))
+                            addPeerCandidate(*pit,true);
                     }
                     // Reflection names (resource XML /
                     // manifest fragments, e.g.
                     // android:onClick): a peer method
                     // named there keeps its glue.
                     {
-                        std::unordered_set<
-                            std::string_view> tokens;
+                        FlatHashMap<std::string_view,char>
+                            tokens;
+                        tokens.reserve(4096);
                         auto scanTokens=
                             [&](std::string_view text){
                             size_t begin=std::string_view::
@@ -31711,15 +31866,18 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                         if(!tokens.empty())
                             for(size_t i=0;
                                 i<peers.size();i++)
-                                for(const auto& pm:
-                                    peers[i].methods)
-                                    if(tokens.count(
-                                           pm.dexName)){
+                                for(size_t m=0;m<peers[i]
+                                        .methods.size();m++)
+                                    if(tokens.count(peers[i]
+                                           .methods[m]
+                                           .dexName)){
                                         addPeerCandidate(i,
                                                          true);
-                                        rootName(pm.glueFn);
+                                        rootIds(peerIds[i]
+                                                    .glue[m]);
                                     }
                     }
+                    tapkTimer.lap("closure-peer-seed");
                     // DEX closure over dexClasses from the
                     // static roots + runnable + candidate
                     // peers, following every descriptor /
@@ -31728,27 +31886,51 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     // classes (which distinguishes strong
                     // and weak mentions); only peer
                     // candidates are read out of it.
-                    std::unordered_map<std::string_view,
-                                       size_t> dexByBinary;
-                    dexByBinary.reserve(
-                        dexClasses.size()*2);
+                    FlatHashMap<std::string_view,uint32_t>
+                        dexByBinary;
+                    dexByBinary.reserve(dexClasses.size());
                     for(size_t i=0;i<dexClasses.size();i++)
-                        dexByBinary[
-                            dexClasses[i].binaryName]=i;
+                        dexByBinary.emplace(
+                            dexClasses[i].binaryName,
+                            static_cast<uint32_t>(i));
                     std::vector<char> dexVisited(
                         dexClasses.size(),0);
                     std::vector<size_t> dexWork;
                     auto dexVisit=[&](std::string_view
                                           binary){
-                        auto it=dexByBinary.find(binary);
-                        if(it!=dexByBinary.end()&&
-                           !dexVisited[it->second]){
-                            dexVisited[it->second]=1;
-                            dexWork.push_back(it->second);
+                        const uint32_t* it=
+                            dexByBinary.find(binary);
+                        if(it&&!dexVisited[*it]){
+                            dexVisited[*it]=1;
+                            dexWork.push_back(*it);
                         }
                     };
+                    // Descriptor/owner memoisation
+                    // (perf-bootstrap-materialise): the
+                    // DEX closure re-scanned the same
+                    // descriptor strings and re-scanned a
+                    // peer's method list for every fixup
+                    // occurrence across all visited
+                    // classes -- the bulk of the closure
+                    // stage. A descriptor's classes are
+                    // visited/queued on first sight, an
+                    // owner descriptor resolves to the
+                    // same peer, and a (peer, method)
+                    // glue rooting is idempotent, so all
+                    // three memos are exact.
+                    FlatHashMap<std::string_view,char>
+                        seenDesc;
+                    seenDesc.reserve(8192);
+                    FlatHashMap<std::string_view,int32_t>
+                        fixupPeer;
+                    fixupPeer.reserve(4096);
+                    std::vector<FlatHashMap<
+                        std::string_view,char>>
+                        peerFixupRooted(peers.size());
                     auto dexVisitDesc=
                         [&](const std::string& desc){
+                        if(seenDesc.count(desc))return;
+                        seenDesc.insert(desc);
                         size_t at=0;
                         while(true){
                             size_t l=desc.find('L',at);
@@ -31764,20 +31946,34 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                             at=semi+1;
                         }
                     };
-                    std::function<void(
-                        const aster::dex::DexValue&)>
-                        dexVisitValue=
+                    // Iterative (perf-bootstrap-
+                    // materialise): the std::function
+                    // recursion paid a virtual call per
+                    // annotation value in the DEX closure.
+                    std::vector<const aster::dex::
+                                    DexValue*>
+                        dexValueStack;
+                    auto dexVisitValue=
                         [&](const aster::dex::DexValue& v){
-                        dexVisitDesc(v.text);
-                        dexVisitDesc(v.owner);
-                        for(const auto& e:v.array)
-                            dexVisitValue(e);
-                        if(v.annotation){
-                            dexVisitDesc(
-                                v.annotation->type);
-                            for(const auto& el:
-                                v.annotation->elements)
-                                dexVisitValue(el.second);
+                        dexValueStack.push_back(&v);
+                        while(!dexValueStack.empty()){
+                            const aster::dex::DexValue&
+                                cur=*dexValueStack.back();
+                            dexValueStack.pop_back();
+                            dexVisitDesc(cur.text);
+                            dexVisitDesc(cur.owner);
+                            for(const auto& e:cur.array)
+                                dexValueStack.push_back(&e);
+                            if(cur.annotation){
+                                dexVisitDesc(
+                                    cur.annotation->type);
+                                for(const auto& el:
+                                    cur.annotation
+                                        ->elements)
+                                    dexValueStack
+                                        .push_back(
+                                            &el.second);
+                            }
                         }
                     };
                     auto dexVisitAnnotations=
@@ -31831,8 +32027,16 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                                     if(fix.owner.size()>2&&
                                        fix.owner.front()=='L'&&
                                        fix.owner.back()==';'){
-                                        auto pit=
-                                            peerByBinary.find(
+                                        int32_t pit;
+                                        if(const int32_t* hit=
+                                               fixupPeer.find(
+                                                   fix.owner))
+                                            pit=*hit;
+                                        else{
+                                            const uint32_t*
+                                                found=
+                                                peerByBinary
+                                                    .find(
                                                 std::string_view(
                                                     fix.owner)
                                                     .substr(
@@ -31840,19 +32044,40 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                                                         fix.owner
                                                             .size()-
                                                             2));
-                                        if(pit!=
-                                           peerByBinary
-                                               .end()){
+                                            pit=found?
+                                                static_cast<
+                                                    int32_t>(
+                                                    *found):-1;
+                                            fixupPeer.emplace(
+                                                fix.owner,pit);
+                                        }
+                                        if(pit>=0){
                                             addPeerCandidate(
-                                                pit->second);
-                                            for(const auto&
-                                                pm:peers[
-                                                    pit->second]
-                                                    .methods)
-                                                if(pm.dexName==
-                                                   fix.name)
-                                                    rootName(
-                                                        pm.glueFn);
+                                                static_cast<
+                                                    size_t>(pit));
+                                            auto& rooted=
+                                                peerFixupRooted
+                                                    [pit];
+                                            if(!rooted.count(
+                                                   fix.name)){
+                                                rooted.insert(
+                                                    fix.name);
+                                                for(size_t m=0;
+                                                    m<peers[pit]
+                                                        .methods
+                                                        .size();
+                                                    m++)
+                                                    if(peers[pit]
+                                                           .methods
+                                                           [m]
+                                                           .dexName==
+                                                       fix.name)
+                                                        rootIds(
+                                                            peerIds
+                                                                [pit]
+                                                                .glue
+                                                                [m]);
+                                            }
                                         }
                                     }
                                 }
@@ -31861,11 +32086,10 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                                         t.handlers)
                                         dexVisit(h.first);
                             }
-                            auto pit=peerByBinary.find(
-                                cls.binaryName);
-                            if(pit!=peerByBinary.end())
-                                addPeerCandidate(
-                                    pit->second);
+                            if(const uint32_t* pit=
+                                   peerByBinary.find(
+                                       cls.binaryName))
+                                addPeerCandidate(*pit);
                         }
                     };
                     for(const auto& binary:dexStaticRoots)
@@ -31877,22 +32101,18 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                             if(c=='.')c='/';
                         dexVisit(packageBinary+"/p/R");
                     }
-                    auto nameLive=
-                        [&](std::string_view name){
-                        auto it=lowerByName.find(name);
-                        if(it!=lowerByName.end())
-                            for(uint32_t id:it->second)
-                                if(nodeLive[id])
-                                    return true;
-                        auto bit=snap->byName.find(name);
-                        if(bit!=snap->byName.end())
-                            for(uint32_t id:bit->second)
-                                if(nodeLive[bootBase+id])
-                                    return true;
+                    tapkTimer.lap("closure-dex-setup");
+                    auto idsLive=
+                        [&](const std::vector<uint32_t>&
+                                ids){
+                        for(uint32_t id:ids)
+                            if(nodeLive[id])return true;
                         return false;
                     };
+                    size_t fixpointIters=0;
                     for(size_t iter=0;
                         iter<=peers.size();iter++){
+                        fixpointIters=iter+1;
                         for(size_t i=0;
                             i<peers.size();i++)
                             if(peerCandidates[i])
@@ -31905,28 +32125,17 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                             i++){
                             if(peerNative[i])
                                 continue;
-                            const auto& peer=peers[i];
-                            // Register name counts only
-                            // before candidacy roots it.
+                            // Register ids count only
+                            // before candidacy roots them.
                             bool reached=
                                 (!peerCandidates[i]&&
-                                 nameLive("p7_register_"+
-                                     std::to_string(i)))||
-                                (!peer.newSymbol.empty()&&
-                                 nameLive(
-                                     peer.newSymbol));
+                                 idsLive(peerIds[i].reg))||
+                                idsLive(peerIds[i].newSym)||
+                                idsLive(peerIds[i].leaf);
                             if(!reached)
-                                for(const auto& glue:
-                                    peer.leafGlues)
-                                    if(nameLive(
-                                           glue.glueFn)){
-                                        reached=true;
-                                        break;
-                                    }
-                            if(!reached)
-                                for(const auto& pm:
-                                    peer.methods)
-                                    if(nameLive(pm.glueFn)){
+                                for(const auto& ids:
+                                    peerIds[i].glue)
+                                    if(idsLive(ids)){
                                         reached=true;
                                         break;
                                     }
@@ -31937,98 +32146,129 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                         drainWork();
                         if(!grew)break;
                     }
+                    tapkTimer.lap(
+                        "closure-peer-fixpoint");
                     // Override glue: a candidate peer
                     // method overriding a visited ancestor
                     // method can be dispatched virtually
                     // from Java, so its glue is kept.
+                    // Ancestor method sets are memoised
+                    // per binary name
+                    // (perf-bootstrap-materialise): 305
+                    // native peers share a handful of
+                    // ancestor chains, and the old form
+                    // rebuilt an unordered_set per peer.
+                    // ancMethods(b) = b's methods plus
+                    // its ancestors'; a peer checks the
+                    // union over its super/interfaces,
+                    // exactly the old stack walk's set.
+                    {
+                    std::unordered_map<
+                        std::string_view,
+                        FlatHashMap<std::string_view,char>>
+                        ancCache;
+                    std::function<const FlatHashMap<
+                        std::string_view,char>&(
+                            std::string_view)>
+                        ancMethods=
+                        [&](std::string_view binary)
+                        -> const FlatHashMap<
+                            std::string_view,char>&{
+                        auto cached=ancCache.find(binary);
+                        if(cached!=ancCache.end())
+                            return cached->second;
+                        // Insert first: a (malformed)
+                        // cyclic hierarchy then reads
+                        // the partial set, mirroring the
+                        // old seen-set walk.
+                        auto& set=ancCache[binary];
+                        const uint32_t* ait=
+                            dexByBinary.find(binary);
+                        if(!ait)return set;
+                        const auto& acls=
+                            dexClasses[*ait];
+                        set.reserve(acls.methods.size()+64);
+                        for(const auto& m:acls.methods)
+                            set.insert(m.name);
+                        if(!acls.superName.empty())
+                            for(const auto& sl:
+                                ancMethods(acls.superName)
+                                    .slots)
+                                if(sl.used)
+                                    set.insert(sl.key);
+                        for(const auto& iface:
+                            acls.interfaces){
+                            if(iface.empty())continue;
+                            for(const auto& sl:
+                                ancMethods(iface).slots)
+                                if(sl.used)
+                                    set.insert(sl.key);
+                        }
+                        return set;
+                    };
                     for(size_t i=0;i<peers.size();i++){
                         if(!peerNative[i])continue;
-                        std::unordered_set<
-                            std::string_view>
-                            ancestorMethods;
-                        std::vector<std::string_view>
-                            stack;
-                        auto cit=dexByBinary.find(
-                            peers[i].binaryName);
-                        if(cit!=dexByBinary.end()){
-                            stack.push_back(
-                                dexClasses[cit->second]
-                                    .superName);
-                            for(const auto& iface:
-                                dexClasses[cit->second]
-                                    .interfaces)
-                                stack.push_back(iface);
-                        }
-                        std::unordered_set<
-                            std::string_view> seen;
-                        while(!stack.empty()){
-                            std::string_view binary=
-                                stack.back();
-                            stack.pop_back();
-                            if(binary.empty()||
-                               !seen.insert(binary).second)
-                                continue;
-                            auto ait=
-                                dexByBinary.find(binary);
-                            if(ait==dexByBinary.end())
-                                continue;
-                            const auto& acls=
-                                dexClasses[ait->second];
-                            for(const auto& m:
-                                acls.methods)
-                                ancestorMethods.insert(
-                                    m.name);
-                            stack.push_back(
-                                acls.superName);
-                            for(const auto& iface:
-                                acls.interfaces)
-                                stack.push_back(iface);
-                        }
-                        for(const auto& pm:
-                            peers[i].methods){
+                        const uint32_t* cit=
+                            dexByBinary.find(
+                                peers[i].binaryName);
+                        if(!cit)continue;
+                        const auto& cls=
+                            dexClasses[*cit];
+                        for(size_t m=0;m<peers[i]
+                                .methods.size();m++){
                             // Peer method descriptor is
                             // not carried here; match on
                             // name against ancestors.
-                            if(ancestorMethods.count(
-                                   pm.dexName))
-                                rootName(pm.glueFn);
+                            std::string_view dexName=
+                                peers[i].methods[m].dexName;
+                            bool overridden=
+                                !cls.superName.empty()&&
+                                ancMethods(cls.superName)
+                                    .count(dexName);
+                            if(!overridden)
+                                for(const auto& iface:
+                                    cls.interfaces)
+                                    if(!iface.empty()&&
+                                       ancMethods(iface)
+                                           .count(dexName)){
+                                        overridden=true;
+                                        break;
+                                    }
+                            if(overridden)
+                                rootIds(peerIds[i].glue[m]);
                         }
                     }
+                    }
                     drainWork();
+                    tapkTimer.lap("closure-override");
                     // Leaf materialisation: defined but
                     // edges not followed (weak symbols,
                     // vtable thunks, candidate glue).
                     for(const auto& name:gcWeak)
-                        leafNames.push_back(name);
-                    for(const auto& name:leafNames){
-                        auto it=snap->byName.find(name);
-                        if(it!=snap->byName.end())
-                            for(uint32_t id:it->second)
-                                live[id]=1;
-                    }
+                        snapIds(name,leafSnapIds);
+                    for(uint32_t id:leafSnapIds)
+                        live[id]=1;
                     {
                         // Dispatched slot methods: union
                         // from the snapshot plus live
                         // lowering bodies.
-                        std::unordered_set<
-                            std::string_view> dispatched;
+                        FlatHashMap<std::string_view,char>
+                            dispatched;
                         dispatched.reserve(
-                            snap->dispatchedSlots.size()*2);
-                        for(auto v:snap->dispatchedSlots)
-                            dispatched.insert(v);
+                            snap->dispatchedSlots.size()+
+                            1024);
+                        for(const auto& sl:
+                            snap->dispatchedSlots.slots)
+                            if(sl.used)
+                                dispatched.insert(sl.key);
+                        // Live lowering bodies' slot
+                        // suffixes were recorded during
+                        // the edge walk (lowerSlots).
                         for(size_t i=0;i<lowerFn;i++){
                             if(!nodeLive[i])continue;
-                            std::vector<std::string_view>
-                                names;
-                            bootstrapCollectFnRefs(
-                                result.functions[i],
-                                names);
-                            for(const auto& name:names)
-                                if(name.rfind(
-                                       "__aster_cn_slot_",
-                                       0)==0)
-                                    dispatched.insert(
-                                        name.substr(16));
+                            for(std::string_view suffix:
+                                lowerSlots[i])
+                                dispatched.insert(suffix);
                         }
                         for(size_t i=0;
                             i<snap->fnCount;i++){
@@ -32090,7 +32330,12 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                             <<liveBootGl<<" gl; peer "
                             <<"candidates "
                             <<peerCandidateCount<<" native "<<peerNativeCount<<"/"
-                            <<peers.size()<<"\n";
+                            <<peers.size()
+                            <<"; dex "
+                            <<[&]{size_t n=0;for(char v:dexVisited)n+=v;return n;}()
+                            <<"/"<<dexClasses.size()
+                            <<" classes visited, fixpoint "
+                            <<fixpointIters<<" iters\n";
                     }
                 }
                 for(size_t i=0;i<snap->items.size();i++)
