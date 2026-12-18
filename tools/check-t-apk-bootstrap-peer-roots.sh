@@ -25,14 +25,23 @@
 # overrides, event glue, reflection names and the
 # self-test surface -- the set joint member-gc roots glue
 # from.
-# Packages must stay byte-identical cold/hot/change and
-# against the pre-change binary, v1+v2+v3 signing and
-# default events untouched, verify PASS.
+# Packages must stay byte-identical cold/hot/change,
+# v1+v2+v3 signing and default events untouched,
+# verify PASS.
+# Merge synthesis with reach-front (2026-12-18): the
+# unused fixture class is now trimmed before peer
+# derivation, so it never becomes a peer at all and the
+# closure line reads native 1/1 (only the used peer),
+# not 1/2. The criterion is therefore exactly one
+# native peer plus the reach-front line and no derived
+# unused peer -- wholesale rooting would still read
+# 2/2 with the unused peer derived, so old-fail holds.
 # Old-fail: a pre-change tree still carries the wholesale
 # rootIds(peerIds[i].leaf) loop, so the structural grep
 # below fails; a pre-change binary (ASTER_OLD) reports
-# every peer native in the closure debug line while
-# producing the same APK bytes.
+# every peer native (2/2, unused peer derived). Bytes
+# may differ from the old binary: reach-front trims the
+# unused class, which is the point of the merge.
 set -eu
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 cd "$REPO"
@@ -102,13 +111,18 @@ grep -q "cache bootstrap hit" "$WORK/hot.out" \
 set -- $(native_frac "$WORK/hot.out")
 [ -n "${1:-}" ] || fail "no closure debug line in hot log"
 echo "peer native $1/$2, $(mat_line "$WORK/hot.out")"
-[ "$1" -lt "$2" ] \
-    || fail "every peer native ($1/$2): wholesale rooting is back"
+[ "$1" -eq 1 ] \
+    || fail "native peers != 1 ($1/$2): wholesale rooting is back"
+grep -q "reach-front entry" "$WORK/hot.out" \
+    || fail "no reach-front line (unused class not trimmed?)"
+if grep -q "peer 未用工具 ->" "$WORK/hot.out"; then
+    fail "unused peer derived despite reach-front"
+fi
 "$ASTER" verify-t-apk "$WORK/hot.apk" > "$WORK/hot.verify" 2>&1 \
     || { cat "$WORK/hot.verify"; fail "hot APK verify"; }
 grep -q "^PASS verify-t-apk" "$WORK/hot.verify" \
     || fail "verify PASS line missing"
-pass "cold/hot byte-identical, unused peer not native, verify PASS"
+pass "cold/hot byte-identical, only used peer native, unused peer trimmed, verify PASS"
 
 # String edit (change档): still a bootstrap hit, same
 # materialised counts, unused peer still not native.
@@ -120,11 +134,11 @@ grep -q "cache bootstrap hit" "$WORK/change.out" \
 [ "$(mat_line "$WORK/change.out")" = "$(mat_line "$WORK/hot.out")" ] \
     || fail "change materialised counts differ from hot"
 set -- $(native_frac "$WORK/change.out")
-[ "$1" -lt "$2" ] \
-    || fail "change档 every peer native ($1/$2)"
-pass "change档 bootstrap hit, same counts, unused peer not native"
+[ "$1" -eq 1 ] \
+    || fail "change档 native peers != 1 ($1/$2)"
+pass "change档 bootstrap hit, same counts, only used peer native"
 
-# --- old-fail / byte identity against the old binary ------
+# --- old-fail against the old binary ---------------------
 if [ -n "${ASTER_OLD:-}" ]; then
     sed 's/"yo"/"hi"/' "$WORK/probe.t" > "$WORK/probe2.t"
     mv "$WORK/probe2.t" "$WORK/probe.t"
@@ -134,11 +148,11 @@ if [ -n "${ASTER_OLD:-}" ]; then
         "$WORK/old-hot.apk" "$WORK/old-hot.out"
     set -- $(native_frac "$WORK/old-hot.out")
     echo "old peer native $1/$2, $(mat_line "$WORK/old-hot.out")"
-    [ "$1" -eq "$2" ] \
-        || fail "old binary not all-native ($1/$2, not old-fail)"
-    [ "$(sha "$WORK/old-hot.apk")" = "$(sha "$WORK/hot.apk")" ] \
-        || fail "old/new hot APK bytes differ"
-    pass "old-fail: all peers native; bytes identical"
+    [ "$1" -eq "$2" ] && [ "$2" -gt 1 ] \
+        || fail "old binary not all-native incl. unused ($1/$2, not old-fail)"
+    grep -q "peer 未用工具 ->" "$WORK/old-hot.out" \
+        || fail "old binary did not derive unused peer (not old-fail)"
+    pass "old-fail: all peers native incl. unused; new trims it"
 else
     echo "SKIP: ASTER_OLD unset, old-fail leg not run"
 fi
