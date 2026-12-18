@@ -4867,9 +4867,10 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     std::vector<std::string> shnames(1,std::string());
     auto addSec=[&](const char* n){shnames.push_back(n);return (uint16_t)(shnames.size()-1);};
     const uint16_t S_TEXT=addSec(".text"),S_PLT=addSec(".plt"),S_DYNSYM=addSec(".dynsym"),S_DYNSTR=addSec(".dynstr"),
-        S_HASH=compact?0:addSec(".hash"),S_RELADYN=addSec(".rela.dyn"),S_RELAPLT=addSec(".rela.plt");
+        S_HASH=compact?0:addSec(".hash"),S_RELADYN=addSec(".rela.dyn"),
+        S_RELAPLT=compact?0:addSec(".rela.plt");  // compact: JUMP_SLOTs ride the APS2 stream, no .rela.plt section
     const uint16_t S_RODATA=spec.rodata.empty()?0:addSec(".rodata");
-    const uint16_t S_DATA=addSec(".data"),S_GOTPLT=addSec(".got.plt"),S_GOT=addSec(".got"),S_DYNAMIC=addSec(".dynamic"),S_BSS=addSec(".bss");
+    const uint16_t S_DATA=addSec(".data"),S_GOTPLT=compact?0:addSec(".got.plt"),S_GOT=addSec(".got"),S_DYNAMIC=addSec(".dynamic"),S_BSS=addSec(".bss");  // compact: .got covers the PLT slots too
     uint16_t S_INITARR=0;if(hasInit)S_INITARR=addSec(".init_array");
     const uint16_t S_GNUHASH=addSec(".gnu.hash");
     const uint16_t S_SYMTAB=spec.stripSymtab?0:addSec(".symtab"),S_STRTAB=spec.stripSymtab?0:addSec(".strtab"),S_SHSTR=addSec(".shstrtab");
@@ -5533,14 +5534,19 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     setSh(S_DYNSTR,3,0x2,dynstrOff,dynstrOff,dynstrSize,0,0,1,0);
     if(S_HASH)setSh(S_HASH,5,0x2,hashOff,hashOff,hashSize,S_DYNSYM,0,4,4);
     setSh(S_GNUHASH,0x6ffffff6,0x2,gnuHashOff,gnuHashOff,gnuHashSize,S_DYNSYM,0,8,0);
-    setSh(S_RELADYN,4,0x2,relaDynOff,relaDynOff,relaDynSize,S_DYNSYM,0,8,sizeof(Rela));
+    // Compact: the section describes the APS2 stream itself
+    // (size == DT_ANDROID_RELASZ, no Rela entry size -- the
+    // stream is not an array of Elf64_Rela); the reservation
+    // tail past it is layout padding, not section content.
+    if(compact)setSh(S_RELADYN,4,0x2,relaDynOff,relaDynOff,packedRelas.size(),S_DYNSYM,0,8,0);
+    else setSh(S_RELADYN,4,0x2,relaDynOff,relaDynOff,relaDynSize,S_DYNSYM,0,8,sizeof(Rela));
     // v0.23.66-dev: sh_info names the section the relocations apply to, which
     // is .got.plt — a JUMP_SLOT fills a slot there, not a stub in .plt. GNU ld
     // writes .got.plt's index (readelf shows Inf 20 where .plt is section 8),
     // so this follows ld rather than the audit's guess of .plt; the suite's GNU
     // ld differential is what settles it. Aster used to write 0, i.e. "these
     // relocations apply to nothing".
-    setSh(S_RELAPLT,4,0x2,relaPltOff,relaPltOff,relaPltSize,S_DYNSYM,S_GOTPLT,8,sizeof(Rela));
+    if(S_RELAPLT)setSh(S_RELAPLT,4,0x2,relaPltOff,relaPltOff,relaPltSize,S_DYNSYM,S_GOTPLT,8,sizeof(Rela));
     // v0.23.71-dev: declare the alignment the blobs asked for. The address
     // is already page-aligned and every request is <= 4096, so it satisfies
     // it; the check keeps a future layout change from silently breaking that.
@@ -5550,8 +5556,10 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
         setSh(S_RODATA,1,0x2,rodataVaddr,rodataVaddr,rodataSize,0,0,spec.rodataAlign,0);
     }
     setSh(S_DATA,1,0x3,dataVaddr,dataVaddr,dataSize,0,0,8,0);
-    setSh(S_GOTPLT,1,0x3,gotPltVaddr,gotPltVaddr,gotPltSize,0,0,8,0);
-    setSh(S_GOT,1,0x3,gotVaddr,gotVaddr,gotSize,0,0,8,0);
+    if(S_GOTPLT)setSh(S_GOTPLT,1,0x3,gotPltVaddr,gotPltVaddr,gotPltSize,0,0,8,0);
+    // Compact .got spans PLT slots + GOT (contiguous by layout).
+    if(compact)setSh(S_GOT,1,0x3,gotPltVaddr,gotPltVaddr,gotPltSize+gotSize,0,0,8,0);
+    else setSh(S_GOT,1,0x3,gotVaddr,gotVaddr,gotSize,0,0,8,0);
     setSh(S_DYNAMIC,6,0x3,dynOff,dynOff,dynSize,S_DYNSTR,0,8,sizeof(Elf64Dyn));
     setSh(S_BSS,8,0x3,bssVaddr,bssVaddr,spec.bssSize,0,0,8,0);
     // v0.23.52-dev: the thread-local sections. .tdata carries the initialized
