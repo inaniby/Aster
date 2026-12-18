@@ -157,7 +157,7 @@ OLD_NO_SIZE2=0
 OLD_NO_EC=0
 OLD_NO_VOLUME3=0
 OLD_NO_DEFAULTEVENTS2=0
-OLD_NO_MBASESEED=0
+OLD_NO_ATTACHBASE=0
 if [ -n "${ASTER_OLD:-}" ]; then
     if ! "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--no-gc-sections"; then
         OLD_NO_NATIVE_GC=1
@@ -311,11 +311,12 @@ if [ -n "${ASTER_OLD:-}" ]; then
     if ! grep -aq "td_set_window_object_hook" "$ASTER_OLD"; then
         OLD_NO_DEFAULTEVENTS2=1
     fi
-    # Detached window-peer mBase seeding (section 36 fix,
-    # 2026-12-17): the field name in the bootstrap template
-    # is the capability probe.
-    if ! grep -aq "mBase" "$ASTER_OLD"; then
-        OLD_NO_MBASESEED=1
+    # Detached window-peer attachBaseContext (section 36
+    # fix, 2026-12-18): the method name in the bootstrap
+    # template is the capability probe. The 2026-12-17
+    # mBase-field seed is the old shape under test.
+    if ! grep -aq "attachBaseContext" "$ASTER_OLD"; then
+        OLD_NO_ATTACHBASE=1
     fi
 fi
 
@@ -4293,12 +4294,27 @@ pass "default events 2: method 创建完毕 entry + @code onInit + method menu s
 # (JNI_OnLoad -> [ANativeActivity_onCreate] -> nj -> n0 ->
 # nh/ni/nf/n6) and assert the Toast leaf is reached with the
 # probe text, long duration and the carrier as receiver. The
-# methodform shape additionally asserts ContextWrapper.mBase
-# seeding on the detached window peer before its Toast: the
-# pre-fix shape packed the unattached peer as the Context and
-# Toast.makeText NPEd in getResources(), cleared by the leaf
-# glue -- dispatch fired, nothing showed. Old-fail: an
-# ASTER_OLD methodform build logs no mBase seeding (below).
+# methodform shape additionally asserts attachBaseContext on
+# the detached window peer before its @code onInit Toast and
+# the carrier (not the peer) as the 弹出提示 receiver: the
+# pre-fix shape seeded ContextWrapper.mBase through
+# GetFieldID(peerClass, "mBase"), which cannot resolve on
+# device (package-private field in android.content, not
+# inherited by an app-package peer, non-SDK besides), packed
+# the unattached peer as the Context and Toast.makeText
+# NPEd in getResources(), cleared by the leaf glue --
+# dispatch fired, nothing showed (2026-12-18 device round:
+# menu item + back handling worked, every Toast absent).
+# The fake JNIEnv therefore models ART faithfully where it
+# matters: GetFieldID mBase/context/view on the window peer
+# fails with a pending exception, getBaseContext answers
+# the attached base (null until attachBaseContext), a
+# second attach throws, IsInstanceOf knows Context/Activity
+# only for the carrier and the window peer. The previous
+# harness answered every lookup with success and reported
+# the broken seed working. Old-fail: an ASTER_OLD
+# methodform build logs no ATTACH and packs the peer as the
+# Toast receiver (below).
 DE2_HARNESS_OK=0
 if command -v qemu-aarch64 >/dev/null 2>&1 && \
    command -v aarch64-linux-gnu-gcc >/dev/null 2>&1 && \
@@ -4315,7 +4331,9 @@ static void *env_table[512];
 static void *vm_table[64];
 static void *env_ptr = env_table;
 static void *vm_ptr = vm_table;
-struct Obj { const char *kind; char name[256]; };
+struct Obj { const char *kind; char name[256];
+             struct Obj *base; };
+static int exc_pending;
 static struct Obj *mkobj(const char *kind, const char *name) {
     struct Obj *o = calloc(1, sizeof *o);
     o->kind = kind;
@@ -4327,30 +4345,97 @@ static void *find_class(void *e, const char *n) {
     (void)e; return mkobj("class", n);
 }
 static void *get_object_class(void *e, void *o) {
-    (void)e; (void)o; return mkobj("class", "objclass");
+    (void)e;
+    return mkobj("class", o ? ((struct Obj *)o)->name
+                            : "objclass");
 }
 static int is_instance(void *e, void *o, void *c) {
-    (void)e; (void)o; (void)c; return 1;
+    (void)e;
+    struct Obj *obj = o, *cls = c;
+    if (!obj || !cls) return 0;
+    if (strstr(cls->name, "android/content/Context") ||
+        strstr(cls->name, "android/app/Activity")) {
+        if (strcmp(obj->kind, "activity") == 0) return 1;
+        /* Window peer half extends Activity. */
+        return strcmp(obj->kind, "newobj") == 0 &&
+               strstr(obj->name, "/p/P") != NULL;
+    }
+    if (strstr(cls->name, "java/lang/String"))
+        return strcmp(obj->kind, "string") == 0;
+    return 1;
 }
 static void *new_global(void *e, void *o) { (void)e; return o; }
 static void del_ref(void *e, void *o) { (void)e; (void)o; }
-static int exc_check(void *e) { (void)e; return 0; }
-static void exc_clear(void *e) { (void)e; }
-static void *exc_occurred(void *e) { (void)e; return NULL; }
+static int exc_check(void *e) { (void)e; return exc_pending; }
+static void exc_clear(void *e) { (void)e; exc_pending = 0; }
+static void *exc_occurred(void *e) {
+    (void)e; return exc_pending ? (void *)1 : NULL;
+}
 static void *get_method(void *e, void *c, const char *n,
                         const char *s) {
-    (void)e; (void)c; (void)s; return mkobj("method", n);
+    (void)e; (void)s;
+    /* getBaseContext/attachBaseContext exist only on
+       ContextWrapper subclasses (carrier + window peer). */
+    if (strcmp(n, "getBaseContext") == 0 ||
+        strcmp(n, "attachBaseContext") == 0) {
+        const char *cls = c ? ((struct Obj *)c)->name : "";
+        if (!strstr(cls, "/p/P") &&
+            !strstr(cls, "TieDirectActivity")) {
+            exc_pending = 1;
+            return NULL;
+        }
+    }
+    return mkobj("method", n);
 }
 static void *get_field(void *e, void *c, const char *n,
                        const char *s) {
-    (void)e; (void)c; (void)s; return mkobj("field", n);
+    (void)e; (void)s;
+    const char *cls = c ? ((struct Obj *)c)->name : "";
+    /* ART: ContextWrapper.mBase is package-private in
+       android.content and not inherited by an app-package
+       peer class (non-SDK besides); the window peer also
+       declares no context/view field. Lookup fails with a
+       pending NoSuchFieldError, exactly as on device. */
+    if (strcmp(n, "mBase") == 0 ||
+        (strstr(cls, "/p/P") &&
+         (strcmp(n, "context") == 0 ||
+          strcmp(n, "view") == 0))) {
+        fprintf(stderr, "GETFIELD-FAIL %s %s\n", cls, n);
+        exc_pending = 1;
+        return NULL;
+    }
+    return mkobj("field", n);
 }
 static void *call_obj_a(void *e, void *o, void *m, void *a) {
-    (void)e; (void)o; (void)a;
+    (void)e; (void)a;
+    struct Obj *obj = o;
+    if (strcmp(((struct Obj *)m)->name,
+               "getBaseContext") == 0) {
+        fprintf(stderr, "GETBASE recv=%s base=%s\n",
+                obj ? obj->kind : "NULL",
+                obj && obj->base ? obj->base->kind : "NULL");
+        return obj ? obj->base : NULL;
+    }
     return mkobj("retobj", ((struct Obj *)m)->name);
 }
 static void call_void_a(void *e, void *o, void *m, void *a) {
-    (void)e; (void)o; (void)a;
+    (void)e;
+    struct Obj *obj = o;
+    if (strcmp(((struct Obj *)m)->name,
+               "attachBaseContext") == 0) {
+        struct Obj *base = a ? ((struct Obj **)a)[0] : NULL;
+        if (obj && obj->base) {
+            fprintf(stderr, "ATTACH-FAIL recv=%s already=%s\n",
+                    obj->kind, obj->base->kind);
+            exc_pending = 1;
+            return;
+        }
+        if (obj) obj->base = base;
+        fprintf(stderr, "ATTACH recv=%s base=%s\n",
+                obj ? obj->kind : "NULL",
+                base ? base->kind : "NULL");
+        return;
+    }
     fprintf(stderr, "CALLVOID %s\n", ((struct Obj *)m)->name);
 }
 static int call_int_a(void *e, void *o, void *m, void *a) {
@@ -4515,6 +4600,14 @@ DE2_C_EOF
         "$WORK/de2-libs/libc.so"
     ln -sf /usr/aarch64-linux-gnu/lib/libdl.so.2 \
         "$WORK/de2-libs/libdl.so"
+    # The probe .so DT_NEEDEDs bionic liblog.so (td_log /
+    # p4_log retained); stub the one symbol for dlopen.
+    printf 'int __android_log_print(int p,const char*t,'
+'const char*f,...){(void)p;(void)t;(void)f;return 0;}\n' \
+        > "$WORK/de2-liblog.c"
+    aarch64-linux-gnu-gcc -shared -fPIC \
+        -o "$WORK/de2-libs/liblog.so" "$WORK/de2-liblog.c" \
+        || fail "default2probe liblog stub build"
     de2_run() {
         LD_LIBRARY_PATH="$WORK/de2-libs" qemu-aarch64 \
             -L /usr/aarch64-linux-gnu "$WORK/de2-harness" "$@" \
@@ -4553,26 +4646,38 @@ DE2_C_EOF
         > "$WORK/de2-methodform.log" \
         || { cat "$WORK/de2-methodform.log"; \
              fail "default2probe2 dispatch run"; }
-    grep -q "SETFIELD mBase" "$WORK/de2-methodform.log" \
+    grep -q "ATTACH recv=newobj base=activity" \
+        "$WORK/de2-methodform.log" \
         || { cat "$WORK/de2-methodform.log"; \
-             fail "default2probe2 window peer mBase not seeded (detached Context)"; }
-    mbase_line=$(grep -n "SETFIELD mBase" \
+             fail "default2probe2 window peer not attached to carrier (detached Context)"; }
+    if grep -q "SETFIELD mBase" "$WORK/de2-methodform.log"; then
+        fail "default2probe2 still seeds mBase field directly"
+    fi
+    attach_line=$(grep -n "ATTACH recv=newobj" \
+        "$WORK/de2-methodform.log" | head -1 | cut -d: -f1)
+    oninit_call_line=$(grep -n "CALLVOID onInit" \
         "$WORK/de2-methodform.log" | head -1 | cut -d: -f1)
     method_line=$(grep -n "text=方法创建探针" \
         "$WORK/de2-methodform.log" | head -1 | cut -d: -f1)
-    [ -n "$method_line" ] && [ "$mbase_line" -lt "$method_line" ] \
-        || fail "default2probe2 方法创建探针 Toast missing or before mBase seeding"
-    grep -q "text=方法创建探针 dur=1" "$WORK/de2-methodform.log" \
-        || fail "default2probe2 方法创建探针 Toast not long duration"
-    grep -q "text=方法菜单探针 dur=1" "$WORK/de2-methodform.log" \
-        || fail "default2probe2 方法菜单探针 Toast not dispatched"
-    grep -q "CALLVOID onInit" "$WORK/de2-methodform.log" \
-        || fail "default2probe2 @code onInit not dispatched"
-    pass "default events 2: host fake-JNI dispatch reaches Toast leaf both carriers + methodform mBase seeded"
+    [ -n "$oninit_call_line" ] && \
+        [ "$attach_line" -lt "$oninit_call_line" ] \
+        || fail "default2probe2 @code onInit dispatched before attachBaseContext"
+    [ -n "$method_line" ] && [ "$attach_line" -lt "$method_line" ] \
+        || fail "default2probe2 方法创建探针 Toast missing or before attachBaseContext"
+    grep -q "TOAST recv=activity text=方法创建探针 dur=1" \
+        "$WORK/de2-methodform.log" \
+        || fail "default2probe2 方法创建探针 Toast receiver not carrier"
+    grep -q "TOAST recv=activity text=方法菜单探针 dur=1" \
+        "$WORK/de2-methodform.log" \
+        || fail "default2probe2 方法菜单探针 Toast receiver not carrier"
+    [ "$(grep -c "CALLVOID onInit" \
+        "$WORK/de2-methodform.log")" -eq 1 ] \
+        || fail "default2probe2 @code onInit not dispatched exactly once"
+    pass "default events 2: host fake-JNI dispatch Toast carrier both carriers + methodform peer attached"
 else
     echo "SKIP: default events 2 host dispatch (qemu/cross-gcc unavailable)"
 fi
-if [ -n "${ASTER_OLD:-}" ] && [ "$OLD_NO_MBASESEED" -eq 1 ] && \
+if [ -n "${ASTER_OLD:-}" ] && [ "$OLD_NO_ATTACHBASE" -eq 1 ] && \
    [ "$DE2_HARNESS_OK" -eq 1 ]; then
     if "$ASTER_OLD" build-t-apk --carrier activity \
             --placeholder-externals --runtime-dir "$REPO/src/runtime" \
@@ -4588,11 +4693,18 @@ if [ -n "${ASTER_OLD:-}" ] && [ "$OLD_NO_MBASESEED" -eq 1 ] && \
         de2_run "$WORK/default2probe2-old-unzip/lib/arm64-v8a/libdefault2probe2.so" \
             com_example_default2probe2 \
             > "$WORK/de2-methodform-old.log" || true
-        if grep -q "SETFIELD mBase" \
+        if grep -q "ATTACH recv=newobj" \
                 "$WORK/de2-methodform-old.log"; then
-            fail "old default2probe2 unexpectedly seeds mBase"
+            fail "old default2probe2 unexpectedly attaches peer"
         fi
-        pass "old binary: window peer mBase unseeded, detached Context shape (old-fail)"
+        grep -q "GETFIELD-FAIL .* mBase" \
+            "$WORK/de2-methodform-old.log" \
+            || { cat "$WORK/de2-methodform-old.log"; \
+                 fail "old default2probe2 does not attempt mBase field seed"; }
+        grep -q "TOAST recv=newobj text=方法创建探针" \
+            "$WORK/de2-methodform-old.log" \
+            || fail "old default2probe2 Toast receiver not detached peer"
+        pass "old binary: mBase lookup fails, peer unattached, Toast receiver detached peer (old-fail)"
     else
         echo "SKIP: old binary cannot build methodform probe (pre-default-events2)"
     fi
