@@ -159,6 +159,7 @@ OLD_NO_VOLUME3=0
 OLD_NO_DEFAULTEVENTS2=0
 OLD_NO_ATTACHBASE=0
 OLD_NO_SIZENEXT=0
+OLD_NO_SQUEEZE=0
 if [ -n "${ASTER_OLD:-}" ]; then
     if ! "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--no-gc-sections"; then
         OLD_NO_NATIVE_GC=1
@@ -325,6 +326,13 @@ if [ -n "${ASTER_OLD:-}" ]; then
     # capability probe.
     if ! grep -aq "compact elf shape" "$ASTER_OLD"; then
         OLD_NO_SIZENEXT=1
+    fi
+    # Size squeeze (section 38, 2026-12-19): deep-chain
+    # deflate + truthful compact section table + carrier
+    # RegisterNatives descriptor tables; the verifier
+    # diagnostic string is the capability probe.
+    if ! grep -aq "relocation sections truthful" "$ASTER_OLD"; then
+        OLD_NO_SQUEEZE=1
     fi
 fi
 
@@ -5111,6 +5119,99 @@ if [ -n "${ASTER_OLD:-}" ] && [ "$OLD_NO_SIZENEXT" -eq 1 ]; then
     [ "$new_size" -lt "$old_size" ] \
         || fail "size-next package not smaller ($new_size >= $old_size)"
     pass "old binary: plain tables, larger package ($old_size -> $new_size), new verifier rejects compact elf shape (old-fail)"
+fi
+
+# --- 38. size squeeze: deflate/ELF sections/carrier tables --
+# (2026-12-19) Three measured items, each probed from package
+# bytes independent of emitter tables: (1) the .so entry's
+# deflate stream beats zlib level 9 on the same bytes by a
+# wide margin (deep-chain optimal parse + nearest-match DP
+# candidate); (2) the compact section table is truthful --
+# no .rela.plt/.got.plt headers, every SHT_RELA size is a
+# whole number of entries, the APS2 section claims exactly
+# DT_ANDROID_RELASZ (ELF spec + packed-relocation format);
+# (3) carrier RegisterNatives name/signature pairs ride one
+# NUL-separated blob in .rodata. Old-fail: a pre-squeeze
+# binary's package fails the new verifier by name
+# ("relocation sections truthful") and is larger. A peer
+# register descriptor variant was measured and rejected
+# (+96 B: repetitive wrapper code compresses better than
+# descriptor data); it is not in the tree.
+cat > "$WORK/squeezeprobe.py" <<'SQUEEZE_EOF'
+import struct, sys, zipfile, zlib
+path = sys.argv[1]
+z = zipfile.ZipFile(path)
+info = [i for i in z.infolist() if i.filename.endswith(".so")][0]
+b = z.read(info.filename)
+z9 = len(zlib.compress(b, 9)) - 6
+assert info.compress_size < z9 - 200, (info.compress_size, z9)
+blob = b"n5\x00(JI[Ljava/lang/String;[I)V\x00n6\x00"
+assert blob in b, "carrier RegisterNatives blob missing"
+shoff, = struct.unpack_from("<Q", b, 0x28)
+shentsize, shnum, shstrndx = struct.unpack_from("<HHH", b, 0x3a)
+secs = [struct.unpack_from("<IIQQQQIIQQ", b, shoff + i * shentsize)
+        for i in range(shnum)]
+shstr = secs[shstrndx]
+def sname(s):
+    o = shstr[4] + s[0]
+    return b[o:b.index(b"\0", o)].decode()
+names = [sname(s) for s in secs]
+assert ".rela.plt" not in names, names
+assert ".got.plt" not in names, names
+assert ".got" in names and ".rela.dyn" in names, names
+phoff, = struct.unpack_from("<Q", b, 0x20)
+phentsize, phnum = struct.unpack_from("<HH", b, 0x36)
+tags = {}
+for i in range(phnum):
+    p = struct.unpack_from("<IIQQQQQQ", b, phoff + i * phentsize)
+    if p[0] != 2:
+        continue
+    for off in range(p[2], p[2] + p[5], 16):
+        tag, val = struct.unpack_from("<qQ", b, off)
+        if tag == 0:
+            break
+        tags[tag] = val
+for s, nm in zip(secs, names):
+    if s[1] != 4:
+        continue
+    assert s[9] == 0 or s[5] % s[9] == 0, (nm, s[5], s[9])
+    if s[3] == tags.get(0x60000011):
+        assert s[5] == tags[0x60000012], (nm, s[5], tags[0x60000012])
+print("squeeze ok deflate", info.compress_size, "zlib9", z9,
+      "sections", shnum)
+SQUEEZE_EOF
+for carrier in activity native; do
+    python3 "$WORK/squeezeprobe.py" \
+        "$WORK/default2probe-$carrier.apk" \
+        || fail "size-squeeze $carrier probe"
+    grep -q "relocation sections truthful" \
+        "$WORK/default2probe-$carrier.verify" \
+        || fail "size-squeeze $carrier verify lacks relocation sections truthful"
+done
+pass "size-squeeze: deflate margin + truthful sections + carrier blob both carriers, verify named"
+if [ -n "${ASTER_OLD:-}" ] && [ "$OLD_NO_SQUEEZE" -eq 1 ]; then
+    "$ASTER_OLD" build-t-apk --carrier activity \
+        --placeholder-externals --runtime-dir "$REPO/src/runtime" \
+        --package com.example.default2probe --label default2probe \
+        --so-name default2probe $STDLIB79 \
+        "$WORK/default2probe.t" \
+        -o "$WORK/default2probe-squeeze-old.apk" \
+        > "$WORK/default2probe-squeeze-old.out" 2>&1 \
+        || { cat "$WORK/default2probe-squeeze-old.out"; \
+             fail "old size-squeeze probe build"; }
+    if "$ASTER" verify-t-apk \
+            "$WORK/default2probe-squeeze-old.apk" \
+            > "$WORK/default2probe-squeeze-old.verify" 2>&1; then
+        fail "new verifier accepts old untruthful-section package"
+    fi
+    grep -q "relocation sections truthful" \
+        "$WORK/default2probe-squeeze-old.verify" \
+        || fail "old-package verify does not name relocation sections truthful"
+    new_size=$(wc -c < "$WORK/default2probe-activity.apk")
+    old_size=$(wc -c < "$WORK/default2probe-squeeze-old.apk")
+    [ "$new_size" -lt "$old_size" ] \
+        || fail "size-squeeze package not smaller ($new_size >= $old_size)"
+    pass "old binary: larger package ($old_size -> $new_size), new verifier rejects relocation sections truthful (old-fail)"
 fi
 
 echo "ALL PASS: check-gc-sections"
