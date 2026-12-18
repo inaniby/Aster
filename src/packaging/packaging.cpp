@@ -2356,7 +2356,7 @@ static uint32_t configMaskDiff(const std::vector<uint8_t>& a,
         mask |= 0x0400;                                // VERSION
     if (byteAt(a, 28) != byteAt(b, 28) || byteAt(a, 48) != byteAt(b, 48))
         mask |= 0x0800;                                // SCREEN_LAYOUT
-    if (byteAt(a, 29) != byteAt(b, 29)) mask |= 0x1000;   // UI_MODE
+    if (byteAt(a, 29) != byteAt(b, 29)) mask |= 1u << 12;  // UI_MODE
     if (u16At(a, 30) != u16At(b, 30)) mask |= 0x2000;     // SMALLEST_SCREEN_SIZE
     if ((byteAt(a, 28) & 0xC0) != (byteAt(b, 28) & 0xC0))
         mask |= 0x4000;                                // LAYOUTDIR

@@ -284,7 +284,7 @@ aster_build_all() {
     _objs=''
     for _src in $ASTER_SRCS; do
         _obj="$_objdir/$(aster_obj_name "$_src")"
-        if [ ! -f "$_obj" ]; then
+        if [ ! -f "$_obj" ] || [ "${ASTER_BUILD_ALL_NOCACHE:-0}" = 1 ]; then
             $(aster_cxx) -std=c++17 "$@" -Isrc -c "$_src" -o "$_obj.tmp.$$" || return 1
             mv "$_obj.tmp.$$" "$_obj"
         fi

@@ -126,7 +126,7 @@ does not optimize. The full rules are in
 
 | Path | What lives there |
 | --- | --- |
-| `src/aster.cpp` | The compiler: one C++17 translation unit, `src/aster.cpp` is 20,073 lines with no dependencies beyond the standard library |
+| `src/aster.cpp` | The compiler driver: `src/aster.cpp` is 39,438 lines, with the remaining translation units under `src/` and no dependencies beyond the standard library |
 | `stdlib/` | The standard library, written in Aster (`aster_std.ast`) |
 | `bootstrap/` | The self-hosting compiler, written in Aster (lexer → parser → semantic pass → codegen) |
 | `examples/` | Example programs, including the Android `native_activity`, `native_render` and `native_touch` demos |

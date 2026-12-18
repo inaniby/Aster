@@ -417,7 +417,7 @@ fi
 
 # 12d. Forget the supersede rule: "include, then define" stops being legal.
 mutate 'a local definition no longer supersedes an included declaration' \
-    's|if(!functions[*dup].fromInclude)throw Error("duplicate function declaration: "+f.name);|if(true)throw Error("duplicate function declaration: "+f.name);|' \
+    's|if(!functions\[\*dup\].fromInclude)throw Error("duplicate function declaration: "+f.name);|if(true)throw Error("duplicate function declaration: "+f.name);|' \
     present 'if(true)throw Error("duplicate function declaration: "+f.name);'
 if "$OUT/aster-mutant" build-obj "$OUT/supersede.ast" -o "$OUT/m4.o" >/dev/null 2>&1; then
     fail 'losing the supersede rule went unnoticed'

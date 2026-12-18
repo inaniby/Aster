@@ -300,7 +300,7 @@ mutate 'm4: the fold ignores the consumer width' \
 fn main() : i32 { let q: u64 = 0u - 1u; if (q == g) { return 27; } return 0; }'
 # m6: the memo lookup is removed, so a 200-term chain goes back to 2^n work.
 mutate 'm6: the type cache is bypassed' \
-    's|if(it!=exprTypeCache.end())return it->second;||' \
+    's|if(cell.key==&e)return cell.ty;||' \
     must_not_time_out '200-term chain compiles and runs' "$long"
 # m5: a switch case value is folded in i64 again, so a u32 label is refused.
 mutate 'm5: case labels ignore their own type' \
