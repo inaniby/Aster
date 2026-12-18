@@ -4602,7 +4602,7 @@ DE2_C_EOF
         "$WORK/de2-libs/libdl.so"
     # The probe .so DT_NEEDEDs bionic liblog.so (td_log /
     # p4_log retained); stub the one symbol for dlopen.
-    printf 'int __android_log_print(int p,const char*t,'
+    printf 'int __android_log_print(int p,const char*t,'\
 'const char*f,...){(void)p;(void)t;(void)f;return 0;}\n' \
         > "$WORK/de2-liblog.c"
     aarch64-linux-gnu-gcc -shared -fPIC \
