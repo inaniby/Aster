@@ -4528,6 +4528,46 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
         else if (tag == 0x60000011) androidRelaVa = val;
         else if (tag == 0x60000012) androidRelaSz = val;
     }
+    // Relocation section truthfulness (ELF spec + bionic
+    // packed-relocation format, not emitter tables): an
+    // SHT_RELA section with a nonzero sh_entsize is an array
+    // of Elf64_Rela, so sh_size must be a whole number of
+    // entries; and the section covering the DT_ANDROID_RELA
+    // APS2 stream must claim exactly DT_ANDROID_RELASZ bytes
+    // (the stream is not a Rela array). Pre-2026-12-19 compact
+    // images fail both: .rela.plt claimed 376 B at entsize 24
+    // and .rela.dyn claimed the plain-table reservation
+    // instead of the packed stream size.
+    if (shTableInFile) {
+        bool relaSecOk = true;
+        std::string relaSecWhy;
+        for (uint16_t i = 1; i < shNum; i++) {
+            size_t p = size_t(shOff) + size_t(i) * shEntSize;
+            if (b.u32(p + 4) != 4) continue;  // SHT_RELA
+            uint64_t addr = b.u64(p + 16), size = b.u64(p + 32);
+            uint64_t entsize = b.u64(p + 56);
+            if (entsize != 0 && size % entsize != 0) {
+                relaSecOk = false;
+                relaSecWhy = "SHT_RELA section " + num(i) +
+                             " sh_size=" + num(size) +
+                             " not a multiple of sh_entsize=" +
+                             num(entsize);
+                break;
+            }
+            if (androidRelaVa && addr == androidRelaVa &&
+                size != androidRelaSz) {
+                relaSecOk = false;
+                relaSecWhy = "APS2 section sh_size=" + num(size) +
+                             " != DT_ANDROID_RELASZ=" +
+                             num(androidRelaSz);
+                break;
+            }
+        }
+        ck.check(name + " relocation sections truthful", relaSecOk,
+                 relaSecOk ? "SHT_RELA sizes are whole entries; "
+                             "APS2 section size == DT_ANDROID_RELASZ"
+                           : relaSecWhy);
+    }
     uint64_t symOff = 0, strOff = 0;
     bool dynOk = symtabVa && strtabVa && vaddrToOff(symtabVa, symOff) &&
                  vaddrToOff(strtabVa, strOff) && b.ok(size_t(strOff), size_t(strsz));

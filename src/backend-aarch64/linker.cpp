@@ -2037,8 +2037,11 @@ static std::shared_ptr<LinkUnit> buildLinkUnit(ParsedObject&& parsed) {
     for (size_t si = 0; si < obj.symbols.size(); ++si) {
         const auto& s = obj.symbols[si];
         if (s.shndx != 0 && (s.info >> 4) == 0 && !s.name.empty() &&
-            ((s.info & 0xfu) == 1 || (s.info & 0xfu) == 2))
+            ((s.info & 0xfu) == 1 || (s.info & 0xfu) == 2)) {
+            if (std::getenv("ASTER_GC_DEBUG"))
+                std::fprintf(stderr, "gc-debug local %s\n", s.name.c_str());
             unit->valid = false;
+        }
         if ((s.info >> 4) != 1 || s.name.empty() || s.shndx == 0)
             continue;
         if (s.name == "__aster_tls_block") continue;
@@ -2076,6 +2079,11 @@ static std::shared_ptr<LinkUnit> buildLinkUnit(ParsedObject&& parsed) {
             : section == 4 ? obj.tdata.size() : obj.tbssSize;
         if (s.size == 0 || s.value > extent ||
             s.size > extent - s.value) {
+            if (std::getenv("ASTER_GC_DEBUG"))
+                std::fprintf(stderr, "gc-debug extent %s size=%llu val=%llu ext=%llu\n",
+                             s.name.c_str(), (unsigned long long)s.size,
+                             (unsigned long long)s.value,
+                             (unsigned long long)extent);
             unit->valid = false;
             continue;
         }
@@ -2142,8 +2150,14 @@ static std::shared_ptr<LinkUnit> buildLinkUnit(ParsedObject&& parsed) {
     for (size_t k = 1; k < unit->sorted.size(); ++k) {
         const auto& p = unit->nodes[unit->sorted[k - 1]];
         const auto& c = unit->nodes[unit->sorted[k]];
-        if (p.section == c.section && c.start < p.start + p.size)
+        if (p.section == c.section && c.start < p.start + p.size) {
+            if (std::getenv("ASTER_GC_DEBUG"))
+                std::fprintf(stderr, "gc-debug overlap %s+%llu %s\n",
+                             std::string(p.name).c_str(),
+                             (unsigned long long)p.size,
+                             std::string(c.name).c_str());
             unit->valid = false;
+        }
     }
     // Owner lookup by binary search over the sorted node list
     // (section, then start): the linear scans this replaces were
@@ -2236,8 +2250,12 @@ static std::shared_ptr<LinkUnit> buildLinkUnit(ParsedObject&& parsed) {
             const uint64_t need = r.type == kRelTlsOff ? 8u : 4u;
             const size_t owner =
                 ownerOfHint(0, r.offset, need, hintPos);
-            if (owner == SIZE_MAX)
+            if (owner == SIZE_MAX) {
+                if (std::getenv("ASTER_GC_DEBUG"))
+                    std::fprintf(stderr, "gc-debug ownerless reloc off=%llu sym=%s\n",
+                                 (unsigned long long)r.offset, r.symbol.c_str());
                 unit->valid = false;
+            }
             else
                 unit->relocsByNode[owner].push_back(ri);
         }
@@ -2807,6 +2825,9 @@ static GcStats pruneLinkUnits(
             auto jt = units[oj]->byName.find(s);
             if (jt == units[oj]->byName.end()) continue;
             if (found != SIZE_MAX) {
+                if (std::getenv("ASTER_GC_DEBUG"))
+                    std::fprintf(stderr, "gc-debug ambiguous %s\n",
+                                 std::string(s).c_str());
                 valid = false;
                 return SIZE_MAX;
             }
@@ -2854,8 +2875,13 @@ static GcStats pruneLinkUnits(
                 const size_t target = resolve(oi, r.symbol);
                 if (target == SIZE_MAX) continue;
                 if (r.addend < 0 ||
-                    (uint64_t)r.addend > nodeAt(target).size)
+                    (uint64_t)r.addend > nodeAt(target).size) {
+                    if (std::getenv("ASTER_GC_DEBUG"))
+                        std::fprintf(stderr, "gc-debug addend %s add=%lld size=%llu\n",
+                                     r.symbol.c_str(), (long long)r.addend,
+                                     (unsigned long long)nodeAt(target).size);
                     valid = false;
+                }
                 // Weak edge: taking a weak symbol's address
                 // does not root it; only a direct call (or a
                 // root / init) does. See gcWeak in linker.h.
@@ -2878,8 +2904,13 @@ static GcStats pruneLinkUnits(
                 const size_t target = resolve(oi, r.symbol);
                 if (target == SIZE_MAX) continue;
                 if (r.addend < 0 ||
-                    (uint64_t)r.addend > nodeAt(target).size)
+                    (uint64_t)r.addend > nodeAt(target).size) {
+                    if (std::getenv("ASTER_GC_DEBUG"))
+                        std::fprintf(stderr, "gc-debug addend %s add=%lld size=%llu\n",
+                                     r.symbol.c_str(), (long long)r.addend,
+                                     (unsigned long long)nodeAt(target).size);
                     valid = false;
+                }
                 if (weakView.count(nodeAt(target).name)) continue;
                 markLive(target,
                          std::string(n.name) + " via data-table");
@@ -4867,9 +4898,10 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     std::vector<std::string> shnames(1,std::string());
     auto addSec=[&](const char* n){shnames.push_back(n);return (uint16_t)(shnames.size()-1);};
     const uint16_t S_TEXT=addSec(".text"),S_PLT=addSec(".plt"),S_DYNSYM=addSec(".dynsym"),S_DYNSTR=addSec(".dynstr"),
-        S_HASH=compact?0:addSec(".hash"),S_RELADYN=addSec(".rela.dyn"),S_RELAPLT=addSec(".rela.plt");
+        S_HASH=compact?0:addSec(".hash"),S_RELADYN=addSec(".rela.dyn"),
+        S_RELAPLT=compact?0:addSec(".rela.plt");  // compact: JUMP_SLOTs ride the APS2 stream, no .rela.plt section
     const uint16_t S_RODATA=spec.rodata.empty()?0:addSec(".rodata");
-    const uint16_t S_DATA=addSec(".data"),S_GOTPLT=addSec(".got.plt"),S_GOT=addSec(".got"),S_DYNAMIC=addSec(".dynamic"),S_BSS=addSec(".bss");
+    const uint16_t S_DATA=addSec(".data"),S_GOTPLT=compact?0:addSec(".got.plt"),S_GOT=addSec(".got"),S_DYNAMIC=addSec(".dynamic"),S_BSS=addSec(".bss");  // compact: .got covers the PLT slots too
     uint16_t S_INITARR=0;if(hasInit)S_INITARR=addSec(".init_array");
     const uint16_t S_GNUHASH=addSec(".gnu.hash");
     const uint16_t S_SYMTAB=spec.stripSymtab?0:addSec(".symtab"),S_STRTAB=spec.stripSymtab?0:addSec(".strtab"),S_SHSTR=addSec(".shstrtab");
@@ -5533,14 +5565,19 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     setSh(S_DYNSTR,3,0x2,dynstrOff,dynstrOff,dynstrSize,0,0,1,0);
     if(S_HASH)setSh(S_HASH,5,0x2,hashOff,hashOff,hashSize,S_DYNSYM,0,4,4);
     setSh(S_GNUHASH,0x6ffffff6,0x2,gnuHashOff,gnuHashOff,gnuHashSize,S_DYNSYM,0,8,0);
-    setSh(S_RELADYN,4,0x2,relaDynOff,relaDynOff,relaDynSize,S_DYNSYM,0,8,sizeof(Rela));
+    // Compact: the section describes the APS2 stream itself
+    // (size == DT_ANDROID_RELASZ, no Rela entry size -- the
+    // stream is not an array of Elf64_Rela); the reservation
+    // tail past it is layout padding, not section content.
+    if(compact)setSh(S_RELADYN,4,0x2,relaDynOff,relaDynOff,packedRelas.size(),S_DYNSYM,0,8,0);
+    else setSh(S_RELADYN,4,0x2,relaDynOff,relaDynOff,relaDynSize,S_DYNSYM,0,8,sizeof(Rela));
     // v0.23.66-dev: sh_info names the section the relocations apply to, which
     // is .got.plt — a JUMP_SLOT fills a slot there, not a stub in .plt. GNU ld
     // writes .got.plt's index (readelf shows Inf 20 where .plt is section 8),
     // so this follows ld rather than the audit's guess of .plt; the suite's GNU
     // ld differential is what settles it. Aster used to write 0, i.e. "these
     // relocations apply to nothing".
-    setSh(S_RELAPLT,4,0x2,relaPltOff,relaPltOff,relaPltSize,S_DYNSYM,S_GOTPLT,8,sizeof(Rela));
+    if(S_RELAPLT)setSh(S_RELAPLT,4,0x2,relaPltOff,relaPltOff,relaPltSize,S_DYNSYM,S_GOTPLT,8,sizeof(Rela));
     // v0.23.71-dev: declare the alignment the blobs asked for. The address
     // is already page-aligned and every request is <= 4096, so it satisfies
     // it; the check keeps a future layout change from silently breaking that.
@@ -5550,8 +5587,10 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
         setSh(S_RODATA,1,0x2,rodataVaddr,rodataVaddr,rodataSize,0,0,spec.rodataAlign,0);
     }
     setSh(S_DATA,1,0x3,dataVaddr,dataVaddr,dataSize,0,0,8,0);
-    setSh(S_GOTPLT,1,0x3,gotPltVaddr,gotPltVaddr,gotPltSize,0,0,8,0);
-    setSh(S_GOT,1,0x3,gotVaddr,gotVaddr,gotSize,0,0,8,0);
+    if(S_GOTPLT)setSh(S_GOTPLT,1,0x3,gotPltVaddr,gotPltVaddr,gotPltSize,0,0,8,0);
+    // Compact .got spans PLT slots + GOT (contiguous by layout).
+    if(compact)setSh(S_GOT,1,0x3,gotPltVaddr,gotPltVaddr,gotPltSize+gotSize,0,0,8,0);
+    else setSh(S_GOT,1,0x3,gotVaddr,gotVaddr,gotSize,0,0,8,0);
     setSh(S_DYNAMIC,6,0x3,dynOff,dynOff,dynSize,S_DYNSTR,0,8,sizeof(Elf64Dyn));
     setSh(S_BSS,8,0x3,bssVaddr,bssVaddr,spec.bssSize,0,0,8,0);
     // v0.23.52-dev: the thread-local sections. .tdata carries the initialized

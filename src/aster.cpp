@@ -34544,6 +34544,18 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             for(auto& g:regParser.globals){
                 fixExpr(g.initExpr.get());
                 fixStmts(g.runtimeInitStatements);
+                // Struct-literal string fields name string
+                // globals through data relocations, not
+                // Expr::String nodes; rename those too or the
+                // __aster_string_N symbol is ambiguous across
+                // link units and gc-sections bails out
+                // (found by the 2026-12-19 peer-register
+                // descriptor experiment, itself rejected as
+                // a measured size regression).
+                for(auto& r:g.dataRelocs){
+                    auto it=renames.find(r.symbol);
+                    if(it!=renames.end())r.symbol=it->second;
+                }
             }
             if(!debugLog)p7StripLogFunctions(regParser.functions);
             auto regFuncs=compileProgram(
@@ -34571,6 +34583,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             g_enumConsts=savedEnumConsts;g_typeAlias=savedTypeAlias;
         };
         if(!registerSource.empty()){
+            if(const char* dp=std::getenv("ASTER_P7_DUMP_REGISTER")){std::ofstream d(dp);d<<registerSource;}
             compileRegisterTu(registerSource);
             linkObjs.push_back(tempRegisterObj);
         }
