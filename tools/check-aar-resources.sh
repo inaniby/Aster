@@ -265,8 +265,10 @@ int styleable Widget_android_text 1
 def elf_so():
     # Minimal real ELF64 AArch64 ET_DYN: PT_LOAD+PT_DYNAMIC,
     # .dynsym (null + defined foo), DT_HASH, section headers
-    # (bionic rejects e_shentsize=0). The verifier applies
-    # its full ELF checks to jni libraries too.
+    # incl. a named .shstrtab (bionic rejects e_shentsize=0
+    # and e_shstrndx=0; f5ced72 verifier names the latter).
+    # The verifier applies its full ELF checks to jni
+    # libraries too.
     dynsym_off = 64 + 2 * 56
     strtab = b"\x00foo\x00"
     strtab_off = dynsym_off + 2 * 24
@@ -274,14 +276,16 @@ def elf_so():
     hash_off += (-hash_off) % 4
     dyn_off = hash_off + 16
     code_off = dyn_off + 6 * 16
-    shoff = code_off + 4
+    shstr = b"\x00.dynsym\x00.shstrtab\x00"
+    shstr_off = code_off + 4
+    shoff = shstr_off + len(shstr)
     shoff += (-shoff) % 8
-    total = shoff + 2 * 64
+    total = shoff + 3 * 64
     out = bytearray(total)
     out[0:4] = b"\x7fELF"
     out[4], out[5], out[6] = 2, 1, 1
     struct.pack_into("<HHIQQQIHHHHHH", out, 16, 3, 183, 1, 0,
-                     64, shoff, 0, 64, 56, 2, 64, 2, 0)
+                     64, shoff, 0, 64, 56, 2, 64, 3, 2)
     struct.pack_into("<IIQQQQQQ", out, 64, 1, 5, 0, 0, 0,
                      total, total, 0x1000)          # PT_LOAD
     struct.pack_into("<IIQQQQQQ", out, 64 + 56, 2, 4, dyn_off,
@@ -295,8 +299,11 @@ def elf_so():
             (11, 24), (4, hash_off), (0, 0)]):
         struct.pack_into("<qQ", out, dyn_off + 16 * i, tag, val)
     struct.pack_into("<I", out, code_off, 0xD65F03C0)  # ret
-    struct.pack_into("<IIQQQQIIQQ", out, shoff + 64, 0, 11, 2,
+    out[shstr_off:shstr_off + len(shstr)] = shstr
+    struct.pack_into("<IIQQQQIIQQ", out, shoff + 64, 1, 11, 2,
                      dynsym_off, dynsym_off, 48, 0, 1, 8, 24)
+    struct.pack_into("<IIQQQQIIQQ", out, shoff + 128, 9, 3, 0,
+                     shstr_off, shstr_off, len(shstr), 0, 0, 1, 0)
     return bytes(out)
 
 with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED) as aar:
