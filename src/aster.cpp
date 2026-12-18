@@ -13690,8 +13690,17 @@ static int runBuildT(int argc,char**argv){
         // the emitter maps components to DOM directly), same
         // discovery and fail-closed rule as --linux.
         bool already=false;
-        for(const auto& f:files)
-            if(f.find("stdlib-t-webpage")!=std::string::npos)already=true;
+        for(const auto& f:files){
+            // Explicit library in the list: payload path
+            // (stdlib-t-webpage/...) or the project 绳包 copy
+            // (绳包/网页基本库/源代码/基本组件.t, TieHuxer build
+            // preference). Basename decides; auto-prepend would
+            // otherwise search upward from the project and fail.
+            const size_t slash=f.rfind('/');
+            const std::string base=
+                slash==std::string::npos?f:f.substr(slash+1);
+            if(base=="基本组件.t")already=true;
+        }
         if(!already){
             std::vector<std::string> starts;
             char cwdBuf[4096];

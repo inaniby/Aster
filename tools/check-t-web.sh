@@ -29,6 +29,21 @@ grep -q 'createElement("button")' "$TMP/index.html"
 grep -q 'flexDirection' "$TMP/index.html"
 echo "PASS template -> HTML with 测试/测试2 buttons"
 
+# 工程绳包副本形态（TieHuxer 构建优先 绳包/网页基本库/源代码）：
+# 显式传库文件时不得再向上查找 stdlib-t-webpage（真机首轮后
+# 三轮构建空产物根因），在无 stdlib-t-webpage 祖先的目录里编。
+mkdir -p "$TMP/proj/绳包/网页基本库/源代码" "$TMP/proj/源代码"
+cp stdlib-t-webpage/基本类型.t stdlib-t-webpage/基本组件.t \
+   stdlib-t-webpage/工具.t "$TMP/proj/绳包/网页基本库/源代码/"
+cp examples/t-webpage/main.t "$TMP/proj/源代码/初始代码.t"
+(cd "$TMP/proj" && "$ROOT/$BIN" build-t --web \
+    "绳包/网页基本库/源代码/基本类型.t" \
+    "绳包/网页基本库/源代码/基本组件.t" \
+    "绳包/网页基本库/源代码/工具.t" \
+    "源代码/初始代码.t" -o index.html >build.log 2>&1)
+grep -q '内容 = "测试2"' "$TMP/proj/index.html"
+echo "PASS project 绳包 copy explicit library"
+
 # 事件/内容赋值/方法/循环/如果 用例
 cat >"$TMP/app.t" <<'EOF'
 类 启动页 : 网页

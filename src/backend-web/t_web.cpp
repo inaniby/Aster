@@ -136,7 +136,15 @@ bool propAllowed(const std::string& type, const std::string& prop) {
 }
 
 bool isStdlibClass(const TClassDecl& cls) {
-    return cls.sourceFile.find("stdlib-t-webpage") != std::string::npos;
+    // Payload path (stdlib-t-webpage/...) or project 绳包 copy
+    // (绳包/网页基本库/源代码/基本组件.t): the three library file
+    // basenames decide, not the directory spelling.
+    const std::string& p = cls.sourceFile;
+    const size_t slash = p.rfind('/');
+    const std::string base =
+        slash == std::string::npos ? p : p.substr(slash + 1);
+    return base == "基本类型.t" || base == "基本组件.t" ||
+           base == "工具.t";
 }
 
 bool hasAnn(const std::vector<TAnnotation>& anns, const std::string& name) {
