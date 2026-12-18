@@ -22375,13 +22375,21 @@ __TEXTLIST_ESCAPE__
 // Toast.makeText(null, ...) faulted in Toast.<init> (0x428).
 // The 文本->对象 conversion was not at fault (JNIEnv present,
 // String.valueOf entered). Resolution for a Context-family
-// proxy receiver/argument, in order: slot peer half when it is
-// really an instance of the descriptor class (a 窗口 peer half
-// extends Object, not Context, so a blind slot hit is wrong
-// after an instance leaf lazily created it); the value itself
-// when it already is such a jobject （取全局环境/取安卓环境
-// results); the carrier Activity (the only real Activity in
-// this carrier model) for Context/Activity descriptors.
+// proxy receiver/argument, in order: the value itself when it
+// already is such a jobject （取全局环境/取安卓环境 results --
+// an explicit real Context is never replaced); the carrier
+// Activity (the only real Activity in this carrier model) for
+// Context/Activity descriptors; the slot peer half when it is
+// really an instance of the descriptor class. The carrier
+// outranks the slot peer for Context/Activity (2026-12-18
+// default-events2 device round): a 窗口 peer half extends
+// Activity, so the old slot-first order packed the detached
+// peer -- created by the @code onInit leaf glue, never
+// attached by the framework, no window/token/theme of its
+// own -- as the Toast Context, and no Toast showed on either
+// carrier while menu/back dispatch worked. The carrier is
+// the Activity the framework attached; a peer half is only
+// the Java face of the native window object.
 // fallback: 0 = no carrier (Application/Service/
 // BroadcastReceiver/AppCompatActivity -- the carrier is none
 // of those, fail closed), 1 = carrier even for a null self
@@ -22416,13 +22424,64 @@ fn p7_is_instance_of(env: ptr, obj: ptr, binary: ptr) : i32 {
     let bad: i32 = p4_check(env);
     return r;
 }
+// Attach a detached ContextWrapper peer half to the carrier
+// Activity through the SDK surface: getBaseContext() (public)
+// reports a still-null base, attachBaseContext(Context)
+// (protected, inherited by every Activity/Service peer) sets
+// it. The 2026-12-17 fix seeded the ContextWrapper.mBase
+// field directly through GetFieldID(peerClass, "mBase", ...)
+// on the assumption that JNI walks superclasses ignoring
+// access control; on device that lookup cannot succeed --
+// mBase is package-private in android.content, a peer class
+// in the app package does not inherit it, and the field is
+// a non-SDK interface besides -- so the seed silently
+// probe-failed, the peer stayed detached, and
+// Toast.makeText(peer, ...) NPEd in getResources()/
+// getSystemService() (default-events2 three packages,
+// 2026-12-18: menu item and back handling worked, every
+// Toast absent, no mText in logcat). The host fake-JNI
+// harness answered every GetFieldID with success, so it
+// reported the seed working; section 36 now models the
+// field lookup failure. An already-attached base is never
+// overwritten (attachBaseContext throws IllegalStateException
+// on a second attach, cleared here); peers that are not
+// ContextWrappers probe-fail with a cleared exception.
+// GetMethodID 264, CallObjectMethodA 288, CallVoidMethodA
+// 504, DeleteLocalRef 184 (NDK jni.h).
+fn p7_attach_base_context(env: ptr, peer: ptr, cls: ptr) : void {
+    let z: ptr = 0;
+    if (g_p4_activity == z || peer == z || cls == z) { return; }
+    let get_method: fn(ptr, ptr, ptr, ptr) : ptr =
+        p4_fn(env, 264);
+    let get_base: ptr = get_method(
+        env, cls, "getBaseContext",
+        "()Landroid/content/Context;");
+    if (p4_check(env) != 0 || get_base == z) { return; }
+    let args: i64[1] = 0;
+    let call_obj: fn(ptr, ptr, ptr, ptr) : ptr =
+        p4_fn(env, 288);
+    let base: ptr = call_obj(env, peer, get_base,
+                             ptr(&args[0]));
+    if (p4_check(env) != 0) { return; }
+    if (base != z) {
+        let del_local: fn(ptr, ptr) : void = p4_fn(env, 184);
+        del_local(env, base);
+        let bad_del: i32 = p4_check(env);
+        return;
+    }
+    let attach: ptr = get_method(
+        env, cls, "attachBaseContext",
+        "(Landroid/content/Context;)V");
+    if (p4_check(env) != 0 || attach == z) { return; }
+    args[0] = i64(g_p4_activity);
+    let call_void: fn(ptr, ptr, ptr, ptr) : void =
+        p4_fn(env, 504);
+    call_void(env, peer, attach, ptr(&args[0]));
+    let bad: i32 = p4_check(env);
+}
 fn p7_proxy_receiver(env: ptr, native: ptr, binary: ptr,
                      fallback: i32) : ptr {
     let z: ptr = 0;
-    let ref: ptr = p7_ref_of_native(native);
-    if (ref != z && p7_is_instance_of(env, ref, binary) != 0) {
-        return ref;
-    }
     if (native != z &&
         p7_is_instance_of(env, native, binary) != 0) {
         return native;
@@ -22430,6 +22489,24 @@ fn p7_proxy_receiver(env: ptr, native: ptr, binary: ptr,
     if (fallback == 1 ||
         (fallback == 2 && native != z)) {
         if (g_p4_activity != z) { return g_p4_activity; }
+    }
+    let ref: ptr = p7_ref_of_native(native);
+    if (ref != z && p7_is_instance_of(env, ref, binary) != 0) {
+        // No carrier to prefer (fallback 0 descriptor, or the
+        // carrier is not captured yet): the peer half is the
+        // Context, so attach it first -- it may have been
+        // created before the carrier was captured or bound
+        // Java-first without seeding.
+        let get_class: fn(ptr, ptr) : ptr = p4_fn(env, 248);
+        let cls: ptr = get_class(env, ref);
+        if (p4_check(env) == 0 && cls != z) {
+            p7_attach_base_context(env, ref, cls);
+            let del_local: fn(ptr, ptr) : void =
+                p4_fn(env, 184);
+            del_local(env, cls);
+            let bad: i32 = p4_check(env);
+        }
+        return ref;
     }
     if (native != z || fallback == 1) {
         let pos: i32 = 0;
@@ -22463,37 +22540,21 @@ fn p7_seed_context_field(env: ptr, peer: ptr, cls: ptr) : void {
     let z: ptr = 0;
     if (g_p4_activity == z || peer == z || cls == z) { return; }
     let get_field: fn(ptr, ptr, ptr, ptr) : ptr = p4_fn(env, 752);
-    let get_obj0: fn(ptr, ptr, ptr) : ptr = p4_fn(env, 760);
     // 窗口 family: the peer extends Activity (the 结绳 window
     // IS the Activity), but p7_create's no-arg NewObject never
-    // attaches it, so ContextWrapper.mBase stays null and every
-    // Context leaf on the peer half -- 弹出提示 resolving the
-    // slot peer as the Context, or @code onInit calling
-    // Toast.makeText(this, ...) -- NPEs inside
+    // attaches it, so its base context stays null and every
+    // Context use of the peer half itself -- @code onInit
+    // calling Toast.makeText(this, ...) -- NPEs inside
     // ContextWrapper.getResources()/getSystemService(), which
     // the leaf glue then clears and logs: dispatch fired, no
-    // Toast ever showed (default-events2 methodform device
-    // probe, 2026-12-17; host fake-JNI run showed the Toast
-    // leaf receiving the detached peer, not the carrier).
-    // Seed a still-null mBase from the carrier Activity, the
-    // only real Activity in this carrier model, exactly like
-    // the context field below. Peers that are not
-    // ContextWrappers probe-fail with a cleared exception and
-    // are untouched; an attached base is never overwritten.
-    // JNI GetFieldID walks superclasses and ignores Java
-    // access control, so the private ContextWrapper field is
-    // reachable through the peer class.
-    let bfid: ptr = get_field(env, cls, "mBase",
-                              "Landroid/content/Context;");
-    if (p4_check(env) == 0 && bfid != z) {
-        let base: ptr = get_obj0(env, peer, bfid);
-        if (p4_check(env) == 0 && base == z) {
-            let set_obj0: fn(ptr, ptr, ptr, ptr) : void =
-                p4_fn(env, 832);
-            set_obj0(env, peer, bfid, g_p4_activity);
-            let bad0: i32 = p4_check(env);
-        }
-    }
+    // Toast ever showed (default-events2 device rounds
+    // 2026-12-17/18). Attach the carrier Activity as the base
+    // context through getBaseContext/attachBaseContext; the
+    // direct mBase field seed this replaces could not resolve
+    // on device (see p7_attach_base_context). Proxy leaves no
+    // longer depend on this: p7_proxy_receiver prefers the
+    // carrier itself for Context/Activity descriptors.
+    p7_attach_base_context(env, peer, cls);
     let fid: ptr = get_field(env, cls, "context",
                              "Landroid/content/Context;");
     if (p4_check(env) != 0 || fid == z) { return; }
@@ -24745,6 +24806,20 @@ fn p7_ensure_native(env: ptr, self: ptr, make: ptr) : ptr {
         p7_release_handle(env, handle);
         p4_show_log("p7 ensure-native: set handle failed, null");
         return z;
+    }
+    // Seed exactly like p7_create: a Java-first 窗口/component
+    // peer is just as detached as a native-first one (no
+    // framework attach, null base context / context / view),
+    // and this path previously skipped seeding entirely, so
+    // its first Context leaf or @code Toast.makeText(this)
+    // hit the same null-base NPE (2026-12-18 audit).
+    let get_class: fn(ptr, ptr) : ptr = p4_fn(env, 248);
+    let cls: ptr = get_class(env, self);
+    if (p4_check(env) == 0 && cls != z) {
+        p7_seed_context_field(env, self, cls);
+        let del_local: fn(ptr, ptr) : void = p4_fn(env, 184);
+        del_local(env, cls);
+        let bad: i32 = p4_check(env);
     }
     return native;
 }
