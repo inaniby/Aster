@@ -297,23 +297,50 @@ let g_td_k_tts_init_natives: u8[48] = 0;
 let g_td_k_tts_progress_natives: u8[120] = 0;
 let g_td_k_overlay_natives: u8[24] = 0;
 
-fn td_rt_native_set(table: ptr, i: i32, name: ptr, sig: ptr, fn_ptr: ptr) : void {
-    let e: ptr = td_rt_at7(table, i64(i) * 24);
-    store_i64(e, i64(name));
-    store_i64(td_rt_at7(e, 8), i64(sig));
-    store_i64(td_rt_at7(e, 16), i64(fn_ptr));
+// Descriptor form (size squeeze 2026-12-19): each table's
+// name/signature pairs ride one NUL-separated blob and the
+// handler addresses one data table, filled by the shared
+// td_rt_fill_natives loop. The previous form staged five
+// arguments per entry through a setter call (~80 B of code
+// per entry in the naive frame model); the blob bytes are
+// the same strings, the fn table is data. Weak-pruned
+// handlers (debug natives, absent template groups) patch
+// their data slot to null exactly as the accessor form did,
+// and td_rt_register_one still refuses a null fn_ptr.
+struct TdNativeFns1 { a0: ptr }
+struct TdNativeFns2 { a0: ptr, a1: ptr }
+struct TdNativeFns3 { a0: ptr, a1: ptr, a2: ptr }
+struct TdNativeFns5 { a0: ptr, a1: ptr, a2: ptr, a3: ptr, a4: ptr }
+struct TdNativeFns9 { a0: ptr, a1: ptr, a2: ptr, a3: ptr, a4: ptr, a5: ptr, a6: ptr, a7: ptr, a8: ptr }
+let g_td_activity_fns: TdNativeFns9 = TdNativeFns9 { td_on_permission_result, td_on_activity_result, td_activity_destroy, td_on_touch_event, td_on_key_event, td_on_task_event, td_on_ui_resume, td_on_debug_log, td_on_debug_dispatch_probe };
+let g_td_broadcast_fns: TdNativeFns1 = TdNativeFns1 { td_on_broadcast };
+let g_td_webview_fns: TdNativeFns3 = TdNativeFns3 { td_on_page_finished, td_on_received_error, td_on_should_override_url_loading };
+let g_td_chrome_fns: TdNativeFns3 = TdNativeFns3 { td_on_progress_changed, td_on_js_alert, td_on_js_confirm };
+let g_td_tts_init_fns: TdNativeFns2 = TdNativeFns2 { td_on_tts_init, td_on_task_event };
+let g_td_tts_progress_fns: TdNativeFns5 = TdNativeFns5 { td_on_tts_start, td_on_tts_done, td_on_tts_error, td_on_tts_stop, td_on_task_event };
+let g_td_overlay_fns: TdNativeFns1 = TdNativeFns1 { td_on_overlay_touch };
+
+fn td_rt_fill_natives(table: ptr, blob: ptr, fns: ptr, count: i32) : void {
+    let pos: i64 = 0;
+    let i: i32 = 0;
+    while (i < count) {
+        let name: ptr = td_rt_at7(blob, pos);
+        while (load_u8(td_rt_at7(blob, pos)) != 0) { pos = pos + 1; }
+        pos = pos + 1;
+        let sig: ptr = td_rt_at7(blob, pos);
+        while (load_u8(td_rt_at7(blob, pos)) != 0) { pos = pos + 1; }
+        pos = pos + 1;
+        let e: ptr = td_rt_at7(table, i64(i) * 24);
+        store_i64(e, i64(name));
+        store_i64(td_rt_at7(e, 8), i64(sig));
+        store_i64(td_rt_at7(e, 16), load_i64(td_rt_at7(fns, i64(i) * 8)));
+        i = i + 1;
+    }
 }
 fn td_rt_fill_activity_natives() : void {
-    let t: ptr = ptr(&g_td_k_activity_natives[0]);
-    td_rt_native_set(t, 0, "n5", "(JI[Ljava/lang/String;[I)V", ptr(td_on_permission_result));
-    td_rt_native_set(t, 1, "n6", "(JIILandroid/content/Intent;)V", ptr(td_on_activity_result));
-    td_rt_native_set(t, 2, "n2", "(Landroid/app/Activity;)V", td_rt_fn_td_activity_destroy());
-    td_rt_native_set(t, 3, "n3", "(JLandroid/view/MotionEvent;)Z", td_rt_fn_td_on_touch_event());
-    td_rt_native_set(t, 4, "n4", "(JLandroid/view/KeyEvent;)Z", td_rt_fn_td_on_key_event());
-    td_rt_native_set(t, 5, "n7", "(JIJ)V", td_rt_fn_td_on_task_event());
-    td_rt_native_set(t, 6, "n9", "()V", td_rt_fn_td_on_ui_resume());
-    td_rt_native_set(t, 7, "nativeOnDebugLog", "(Ljava/lang/String;)V", td_rt_fn_td_on_debug_log());
-    td_rt_native_set(t, 8, "nativeOnDebugDispatchProbe", "(Landroid/app/Activity;Landroid/view/MotionEvent;I)V", td_rt_fn_td_on_debug_dispatch_probe());
+    td_rt_fill_natives(ptr(&g_td_k_activity_natives[0]),
+        "n5\0(JI[Ljava/lang/String;[I)V\0n6\0(JIILandroid/content/Intent;)V\0n2\0(Landroid/app/Activity;)V\0n3\0(JLandroid/view/MotionEvent;)Z\0n4\0(JLandroid/view/KeyEvent;)Z\0n7\0(JIJ)V\0n9\0()V\0nativeOnDebugLog\0(Ljava/lang/String;)V\0nativeOnDebugDispatchProbe\0(Landroid/app/Activity;Landroid/view/MotionEvent;I)V\0",
+        ptr(&g_td_activity_fns), 9);
 }
 
 // Probe-then-register one entry (D-INT-45/46 shared shape).
@@ -371,7 +398,7 @@ fn td_register_template_natives(env: ptr, activity_class: ptr, suffix: ptr, meth
 // names no longer gets natives registered -- the same surface
 // the handler weak-prune already removed.
 fn td_register_group_receiver(env: ptr, activity_class: ptr) : void {
-    td_rt_native_set(ptr(&g_td_k_broadcast_native[0]), 0, "n8", "(JLjava/lang/String;Landroid/content/Intent;)V", ptr(td_on_broadcast));
+    td_rt_fill_natives(ptr(&g_td_k_broadcast_native[0]), "n8\0(JLjava/lang/String;Landroid/content/Intent;)V\0", ptr(&g_td_broadcast_fns), 1);
     let recv_class: ptr = td_carrier_receiver_class(env, activity_class, 1);
     if (recv_class == ptr(0)) {
         td_log(0, "register natives: no receiver class, skipped");
@@ -382,37 +409,28 @@ fn td_register_group_receiver(env: ptr, activity_class: ptr) : void {
 }
 fn td_register_group_webview_client(env: ptr, activity_class: ptr) : void {
     let t: ptr = ptr(&g_td_k_webview_client_natives[0]);
-    td_rt_native_set(t, 0, "nativeOnPageFinished", "(JLandroid/webkit/WebView;Ljava/lang/String;)V", ptr(td_on_page_finished));
-    td_rt_native_set(t, 1, "nativeOnReceivedError", "(JLandroid/webkit/WebView;ILjava/lang/String;Ljava/lang/String;)V", ptr(td_on_received_error));
-    td_rt_native_set(t, 2, "nativeShouldOverrideUrlLoading", "(JLandroid/webkit/WebView;Ljava/lang/String;)Z", ptr(td_on_should_override_url_loading));
+    td_rt_fill_natives(t, "nativeOnPageFinished\0(JLandroid/webkit/WebView;Ljava/lang/String;)V\0nativeOnReceivedError\0(JLandroid/webkit/WebView;ILjava/lang/String;Ljava/lang/String;)V\0nativeShouldOverrideUrlLoading\0(JLandroid/webkit/WebView;Ljava/lang/String;)Z\0", ptr(&g_td_webview_fns), 3);
     td_register_template_natives(env, activity_class, ".TieDirectWebViewClient", t, 3);
 }
 fn td_register_group_web_chrome_client(env: ptr, activity_class: ptr) : void {
     let t: ptr = ptr(&g_td_k_web_chrome_client_natives[0]);
-    td_rt_native_set(t, 0, "nativeOnProgressChanged", "(JLandroid/webkit/WebView;I)V", ptr(td_on_progress_changed));
-    td_rt_native_set(t, 1, "nativeOnJsAlert", "(JLandroid/webkit/WebView;Ljava/lang/String;Ljava/lang/String;Landroid/webkit/JsResult;)Z", ptr(td_on_js_alert));
-    td_rt_native_set(t, 2, "nativeOnJsConfirm", "(JLandroid/webkit/WebView;Ljava/lang/String;Ljava/lang/String;Landroid/webkit/JsResult;)Z", ptr(td_on_js_confirm));
+    td_rt_fill_natives(t, "nativeOnProgressChanged\0(JLandroid/webkit/WebView;I)V\0nativeOnJsAlert\0(JLandroid/webkit/WebView;Ljava/lang/String;Ljava/lang/String;Landroid/webkit/JsResult;)Z\0nativeOnJsConfirm\0(JLandroid/webkit/WebView;Ljava/lang/String;Ljava/lang/String;Landroid/webkit/JsResult;)Z\0", ptr(&g_td_chrome_fns), 3);
     td_register_template_natives(env, activity_class, ".TieDirectWebChromeClient", t, 3);
 }
 fn td_register_group_tts_init(env: ptr, activity_class: ptr) : void {
     td_rt8_rearm_task_event();
     let t: ptr = ptr(&g_td_k_tts_init_natives[0]);
-    td_rt_native_set(t, 0, "nativeOnTtsInit", "(JI)V", ptr(td_on_tts_init));
-    td_rt_native_set(t, 1, "n7", "(JIJ)V", td_rt_fn_td_on_task_event());
+    td_rt_fill_natives(t, "nativeOnTtsInit\0(JI)V\0n7\0(JIJ)V\0", ptr(&g_td_tts_init_fns), 2);
     td_register_template_natives(env, activity_class, ".TieDirectTtsInitListener", t, 2);
 }
 fn td_register_group_tts_progress(env: ptr, activity_class: ptr) : void {
     td_rt8_rearm_task_event();
     let t: ptr = ptr(&g_td_k_tts_progress_natives[0]);
-    td_rt_native_set(t, 0, "nativeOnTtsStart", "(JLjava/lang/String;)V", ptr(td_on_tts_start));
-    td_rt_native_set(t, 1, "nativeOnTtsDone", "(JLjava/lang/String;)V", ptr(td_on_tts_done));
-    td_rt_native_set(t, 2, "nativeOnTtsError", "(JLjava/lang/String;)V", ptr(td_on_tts_error));
-    td_rt_native_set(t, 3, "nativeOnTtsStop", "(JLjava/lang/String;Z)V", ptr(td_on_tts_stop));
-    td_rt_native_set(t, 4, "n7", "(JIJ)V", td_rt_fn_td_on_task_event());
+    td_rt_fill_natives(t, "nativeOnTtsStart\0(JLjava/lang/String;)V\0nativeOnTtsDone\0(JLjava/lang/String;)V\0nativeOnTtsError\0(JLjava/lang/String;)V\0nativeOnTtsStop\0(JLjava/lang/String;Z)V\0n7\0(JIJ)V\0", ptr(&g_td_tts_progress_fns), 5);
     td_register_template_natives(env, activity_class, ".TieDirectTtsProgressListener", t, 5);
 }
 fn td_register_group_overlay(env: ptr, activity_class: ptr) : void {
-    td_rt_native_set(ptr(&g_td_k_overlay_natives[0]), 0, "nativeOnOverlayTouch", "(JLandroid/view/View;Landroid/view/MotionEvent;)Z", ptr(td_on_overlay_touch));
+    td_rt_fill_natives(ptr(&g_td_k_overlay_natives[0]), "nativeOnOverlayTouch\0(JLandroid/view/View;Landroid/view/MotionEvent;)Z\0", ptr(&g_td_overlay_fns), 1);
     td_register_template_natives(env, activity_class, ".TieDirectOverlayListener", ptr(&g_td_k_overlay_natives[0]), 1);
 }
 struct TdRegisterGroups { receiver: ptr, webview: ptr, chrome: ptr, tts_init: ptr, tts_progress: ptr, overlay: ptr }

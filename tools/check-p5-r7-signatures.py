@@ -22,22 +22,55 @@ GROUPS = [
 ]
 
 def parse_ast(path):
+    # Descriptor form (2026-12-19): name/signature pairs ride a
+    # NUL-separated blob per table and handler addresses a
+    # g_td_<group>_fns data table; the fill call sites bind
+    # table global + blob + fn table + count together.
     src = open(path).read()
-    fill = src[src.index("fn td_rt_fill_native_tables"):src.index(
-        "fn td_rt_register_one")]
+    fn_tables = {}
+    for m in re.finditer(
+            r"let (g_td_\w+_fns): TdNativeFns\d+ = TdNativeFns\d+ "
+            r"\{ ([^}]+) \};", src):
+        fn_tables[m.group(1)] = [x.strip() for x in
+                                 m.group(2).split(",")]
     tables = {g[0]: [] for g in GROUPS}
     cur = None
-    for line in fill.splitlines():
-        m = re.search(r"(?:let t: ptr =|t =) ptr\(&(\w+)\[0\]\)", line)
+    for line in src.splitlines():
+        m = re.search(r"let t: ptr = ptr\(&(\w+)\[0\]\)", line)
         if m:
             cur = m.group(1)
         m = re.search(
-            r'td_rt_native_set\((?:t|ptr\(&(\w+)\[0\]\)), \d+, "([^"]+)", '
-            r'"([^"]+)", (?:ptr\((\w+)\)|(td_rt_fn_\w+)\(\))\)', line)
-        if m:
-            table = m.group(1) or cur
-            fn = m.group(4) or m.group(5)[len("td_rt_fn_"):]
-            tables[table].append((m.group(2), m.group(3), fn))
+            r'td_rt_fill_natives\((?:t|ptr\(&(\w+)\[0\]\)),\s*'
+            r'"((?:[^"\\]|\\.)*)",\s*ptr\(&(g_td_\w+_fns)\),\s*(\d+)\)',
+            line)
+        if not m:
+            # activity fill wraps its blob across lines
+            m = re.search(
+                r'td_rt_fill_natives\(ptr\(&(\w+)\[0\]\),\s*$', line)
+            if m:
+                cur = m.group(1)
+            continue
+        table = m.group(1) or cur
+        parts = m.group(2).split("\\0")
+        assert parts[-1] == "", (table, parts[-1])
+        parts = parts[:-1]
+        assert len(parts) == 2 * int(m.group(4)), (table, parts)
+        fns = fn_tables[m.group(3)]
+        assert len(fns) == int(m.group(4)), (table, fns)
+        for k in range(int(m.group(4))):
+            tables[table].append((parts[2 * k], parts[2 * k + 1],
+                                  fns[k]))
+    # activity blob is on the line after the fill call opener
+    if not tables["g_td_k_activity_natives"]:
+        m = re.search(
+            r'td_rt_fill_activity_natives\(\)[^}]*?'
+            r'"((?:[^"\\]|\\.)*)",\s*ptr\(&(g_td_\w+_fns)\),\s*(\d+)\)',
+            src, re.S)
+        parts = m.group(1).split("\\0")[:-1]
+        fns = fn_tables[m.group(2)]
+        for k in range(int(m.group(3))):
+            tables["g_td_k_activity_natives"].append(
+                (parts[2 * k], parts[2 * k + 1], fns[k]))
     return tables
 
 def parse_c(path):
@@ -112,6 +145,18 @@ def main():
         if len(ae) != count or len(ce) != count:
             errors.append("%s: count ast=%d c=%d want=%d"
                           % (c_name, len(ae), len(ce), count))
+        # Deliberate slimming rename (carrier DEX native names
+        # shortened to n2..n9 in the .ast tables; signature and
+        # handler must still match the C reference exactly).
+        renamed = {
+            "nativeOnDestroy": "n2", "nativeOnTouchEvent": "n3",
+            "nativeOnKeyEvent": "n4",
+            "nativeOnPermissionResult": "n5",
+            "nativeOnActivityResult": "n6",
+            "nativeOnTaskEvent": "n7", "nativeOnBroadcast": "n8",
+            "nativeOnUiResume": "n9",
+        }
+        ce = [(renamed.get(n, n), sig, fn) for n, sig, fn in ce]
         for k, (x, y) in enumerate(zip(ae, ce)):
             if x != y:
                 errors.append("%s[%d]: ast=%r c=%r" % (c_name, k, x, y))
