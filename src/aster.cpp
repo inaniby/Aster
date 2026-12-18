@@ -32685,8 +32685,33 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     }
                 }
                 // Prefix roots + runtimeInit, both spaces.
+                // Peer nativeRegister exports are NOT
+                // prefix-rooted (perf-bootstrap-100ms):
+                // rooting every Java_* export rooted every
+                // peer's nativeRegister, whose body calls
+                // p7_register_i, which made the fixpoint's
+                // reached test true for every non-holder
+                // peer by construction. Joint GC keeps /
+                // exports nativeRegister only for kept
+                // peers (gcKeep peerRegisterSymbol); the
+                // closure roots it via regExport when the
+                // peer becomes a candidate. Carrier JNI
+                // fallbacks are rooted by name above.
+                std::vector<std::string> peerRegExports;
+                peerRegExports.reserve(peers.size());
+                for(const auto& peer:peers)
+                    peerRegExports.push_back(
+                        aster::dex::jniExportNameForBinary(
+                            peer.binaryName,
+                            "nativeRegister"));
+                FlatHashMap<std::string_view,char>
+                    peerRegExportSet;
+                peerRegExportSet.reserve(peers.size());
+                for(const auto& name:peerRegExports)
+                    peerRegExportSet.insert(name);
                 auto prefixRoot=[&](std::string_view name){
-                    return name.rfind("Java_",0)==0||
+                    return (name.rfind("Java_",0)==0&&
+                            !peerRegExportSet.count(name))||
                         name.rfind("__aster_init",0)==0||
                         name.rfind(
                             "__aster_cn_style_id_",0)==0||
@@ -32723,6 +32748,32 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                         }else{
                             const auto& item=
                                 snap->items[node-bootBase];
+                            // Name join to the lowering
+                            // segment (perf-bootstrap-100ms):
+                            // a bootstrap body calling a .t
+                            // method / referencing a lowering
+                            // global edges to the extern
+                            // declaration item inside the
+                            // snapshot, never to the lowering
+                            // definition, so without this join
+                            // the closure never reaches the
+                            // .t method bodies the carrier
+                            // hook / peer glue dispatch to --
+                            // and never sees the leaf calls
+                            // inside them that make further
+                            // peers native. The old wholesale
+                            // peer rooting masked the missing
+                            // join. Rooting the same-named
+                            // lowering nodes when a bootstrap
+                            // item goes live is the exact
+                            // cross-segment edge.
+                            if(const uint32_t* head=
+                                   lowerByName.find(
+                                       item.name))
+                                for(uint32_t id=*head;
+                                    id!=~0u;
+                                    id=lowerNext[id])
+                                    rootNode(id);
                             for(uint32_t r=0;
                                 r<item.refCount;r++)
                                 rootNode(
@@ -32775,6 +32826,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                         std::vector<uint32_t> leafSnap;
                         std::vector<std::vector<uint32_t>>
                             glueSnap;
+                        std::vector<uint32_t> selftest;
                     };
                     auto snapIds=[&](std::string_view name,
                                      std::vector<uint32_t>&
@@ -32807,6 +32859,9 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                             snapIds(glue.glueFn,
                                     ids.leafSnap);
                         }
+                        resolve("p7_selftest_"+
+                                    std::to_string(i),
+                                ids.selftest);
                         ids.glue.resize(peer.methods.size());
                         ids.glueSnap.resize(
                             peer.methods.size());
@@ -32832,24 +32887,61 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     // is rooted with edges followed.
                     std::vector<uint32_t> leafSnapIds;
                     // Native candidates are peers native
-                    // code or a DEX root can keep: their
-                    // glue is rooted (member-gc may keep
-                    // any of it, and glue bodies reaching
-                    // further peers grow the set, mirroring
-                    // the joint fixpoint). DEX-mentioned
-                    // candidates only get their register
-                    // rooted plus fixup-target glue.
+                    // code or a DEX root can keep. Their
+                    // method glue is NOT rooted wholesale
+                    // (perf-bootstrap-100ms): rooting every
+                    // glue body of every native peer was
+                    // the amplifier ring -- glue -> .t
+                    // method -> further peers' leaf glue ->
+                    // those peers native -> their whole
+                    // glue surface -- 157/307 peers native
+                    // on the template after the leaf/new
+                    // wholesale rooting came out, against
+                    // 15 peers / 22 glue the joint fixpoint
+                    // keeps. Glue definitions still
+                    // materialise as leaves below (register
+                    // table + weak patching need them
+                    // defined); glue edges are followed only
+                    // for glue the joint fixpoint can keep:
+                    // DEX fixup targets, ancestor overrides
+                    // (virtual dispatch from Java),
+                    // reflection names, and the self-test
+                    // surface (which calls forwarded methods
+                    // and accessors by JNI name). That is
+                    // the same set joint member-gc roots
+                    // glue from (keptGlue), so a glue body
+                    // the package ships is materialised
+                    // full, and one it prunes is a leaf
+                    // definition with stub references.
+                    // DEX-mentioned candidates only get
+                    // their register rooted plus
+                    // fixup-target glue.
                     std::vector<char> peerNative(
                         peers.size(),0);
                     size_t peerNativeCount=0;
+                    std::vector<char> peerGlueRootedAll(
+                        peers.size(),0);
                     auto rootPeerGlue=[&](size_t i){
                         for(const auto& ids:
                             peerIds[i].glue)
                             rootIds(ids);
                     };
                     auto addPeerCandidate=
-                        [&](size_t i,bool native=false){
+                        [&](size_t i,bool native=false,
+                            const char* reason="?"){
                         bool fresh=!peerCandidates[i];
+                        if(std::getenv(
+                               "ASTER_BOOTSTRAP_DEBUG")&&
+                           (fresh||
+                            (native&&!peerNative[i])))
+                            std::fprintf(stderr,
+                                "bootstrap peer %zu %s "
+                                "candidate=%d native=%d "
+                                "via %s\n",
+                                i,peers[i].tName.c_str(),
+                                fresh?1:0,
+                                native&&!peerNative[i]?1:0,
+                                reason);
                         if(fresh){
                             peerCandidates[i]=1;
                             peerCandidateCount++;
@@ -32861,7 +32953,6 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                         if(native&&!peerNative[i]){
                             peerNative[i]=1;
                             peerNativeCount++;
-                            rootPeerGlue(i);
                             for(const auto& ids:
                                 peerIds[i].glueSnap)
                                 leafSnapIds.insert(
@@ -32875,28 +32966,59 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                         }
                         return fresh;
                     };
-                    // Every peer's leaf glue and create
-                    // symbol are rooted: a kept .t method
-                    // can call any leaf, and the leaf ->
-                    // register/create chain is what keeps
-                    // holder peers (0 native methods) in
-                    // the joint fixpoint. Peer method glue
-                    // stays candidate-gated above.
-                    for(size_t i=0;i<peers.size();i++){
-                        rootIds(peerIds[i].leaf);
-                        rootIds(peerIds[i].newSym);
-                    }
-                    drainWork();
+                    // Leaf glue and create symbols are NOT
+                    // rooted wholesale (perf-bootstrap-100ms):
+                    // the old form rooted every peer's leaf
+                    // glue + new symbol, which made the
+                    // fixpoint's reached test below true for
+                    // every peer by construction -- 305/307
+                    // peers native and 4299/4872 bootstrap
+                    // functions materialised on the template,
+                    // against 15 peers / 22 glue the joint
+                    // fixpoint actually keeps. Leaf glue
+                    // (p7_leaf_N) and the create symbol
+                    // (__aster_cn_new_class_*) are ordinary
+                    // call targets: lowering rewrites leaf
+                    // call sites into .t method bodies and
+                    // construction sites call the create
+                    // symbol directly, and neither name is
+                    // p7_peer_* method glue, so the lower /
+                    // snapshot edges above already follow
+                    // them from any live caller. The leaf ->
+                    // register/create chain then keeps holder
+                    // peers (0 native methods) in the joint
+                    // fixpoint exactly when a live caller
+                    // reaches the leaf, and the self-test
+                    // surface reaches every peer through
+                    // p7_peer_selftest's own edges. Peer
+                    // method glue stays candidate-gated.
                     for(const auto& binary:dexStaticRoots){
                         if(const uint32_t* it=
                                peerByBinary.find(binary))
-                            addPeerCandidate(*it,true);
+                            addPeerCandidate(*it,true,"static-root");
                     }
                     for(const auto& cf:
                         conditionalFragments)
-                        addPeerCandidate(cf.peerIndex,true);
+                        addPeerCandidate(cf.peerIndex,true,"conditional");
                     // Class-of literals: lowering string
-                    // globals naming a .t class.
+                    // globals naming a .t class. Seeded
+                    // only when a live lowering function
+                    // references the literal
+                    // (perf-bootstrap-100ms): the old form
+                    // seeded every peer whose class name
+                    // appeared in any lowering string
+                    // global -- class registry / name tables
+                    // name every class in the program, used
+                    // or not, and the registry global is
+                    // runtimeInit-rooted, so even a
+                    // live-string test seeds them all --
+                    // while joint member-gc roots class-of
+                    // peers only from literals in gc-kept
+                    // functions. The global->peer pairs are
+                    // recorded here; the fixpoint loop scans
+                    // live functions' edges for them, so a
+                    // literal a later root reaches still
+                    // seeds its peer.
                     FlatHashMap<std::string_view,
                                 std::string_view>
                         tClassByName;
@@ -32906,7 +33028,11 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                         degrade.tClassBinary)
                         tClassByName.emplace(kv.first,
                                              kv.second);
-                    for(const auto& g:result.globals){
+                    std::vector<std::pair<uint32_t,size_t>>
+                        classOfSeeds;
+                    for(size_t gi=0;
+                        gi<result.globals.size();gi++){
+                        const auto& g=result.globals[gi];
                         if(!g.isString||g.rawData.empty())
                             continue;
                         std::string_view text(
@@ -32918,7 +33044,20 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                         if(!it)continue;
                         if(const uint32_t* pit=
                                peerByBinary.find(*it))
-                            addPeerCandidate(*pit,true);
+                            classOfSeeds.push_back(
+                                {static_cast<uint32_t>(
+                                     lowerFn+gi),
+                                 static_cast<size_t>(*pit)});
+                    }
+                    std::vector<int32_t>
+                        classOfPeerByGlobal;
+                    if(!classOfSeeds.empty()){
+                        classOfPeerByGlobal.assign(
+                            lowerCount,-1);
+                        for(const auto& seed:classOfSeeds)
+                            classOfPeerByGlobal[seed.first]=
+                                static_cast<int32_t>(
+                                    seed.second);
                     }
                     // Reflection names (resource XML /
                     // manifest fragments, e.g.
@@ -32980,7 +33119,8 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                                            .methods[m]
                                            .dexName)){
                                         addPeerCandidate(i,
-                                                         true);
+                                                         true,
+                                                         "reflection");
                                         rootIds(peerIds[i]
                                                     .glue[m]);
                                     }
@@ -33162,7 +33302,9 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                                         if(pit>=0){
                                             addPeerCandidate(
                                                 static_cast<
-                                                    size_t>(pit));
+                                                    size_t>(pit),
+                                                false,
+                                                "dex-fixup");
                                             auto& rooted=
                                                 peerFixupRooted
                                                     [pit];
@@ -33197,7 +33339,8 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                             if(const uint32_t* pit=
                                    peerByBinary.find(
                                        cls.binaryName))
-                                addPeerCandidate(*pit);
+                                addPeerCandidate(*pit,false,
+                                                 "dex-visited");
                         }
                     };
                     for(const auto& binary:dexStaticRoots)
@@ -33217,60 +33360,21 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                             if(nodeLive[id])return true;
                         return false;
                     };
-                    size_t fixpointIters=0;
-                    for(size_t iter=0;
-                        iter<=peers.size();iter++){
-                        fixpointIters=iter+1;
-                        for(size_t i=0;
-                            i<peers.size();i++)
-                            if(peerCandidates[i])
-                                dexVisit(
-                                    peers[i].binaryName);
-                        drainDex();
-                        drainWork();
-                        bool grew=false;
-                        for(size_t i=0;i<peers.size();
-                            i++){
-                            if(peerNative[i])
-                                continue;
-                            // Register ids count only
-                            // before candidacy roots them.
-                            bool reached=
-                                (!peerCandidates[i]&&
-                                 idsLive(peerIds[i].reg))||
-                                idsLive(peerIds[i].newSym)||
-                                idsLive(peerIds[i].leaf);
-                            if(!reached)
-                                for(const auto& ids:
-                                    peerIds[i].glue)
-                                    if(idsLive(ids)){
-                                        reached=true;
-                                        break;
-                                    }
-                            if(reached&&
-                               addPeerCandidate(i,true))
-                                grew=true;
-                        }
-                        drainWork();
-                        if(!grew)break;
-                    }
-                    tapkTimer.lap(
-                        "closure-peer-fixpoint");
-                    // Override glue: a candidate peer
-                    // method overriding a visited ancestor
-                    // method can be dispatched virtually
-                    // from Java, so its glue is kept.
-                    // Ancestor method sets are memoised
-                    // per binary name
-                    // (perf-bootstrap-materialise): 305
-                    // native peers share a handful of
-                    // ancestor chains, and the old form
-                    // rebuilt an unordered_set per peer.
-                    // ancMethods(b) = b's methods plus
-                    // its ancestors'; a peer checks the
-                    // union over its super/interfaces,
-                    // exactly the old stack walk's set.
-                    {
+                    // Override glue: a native peer method
+                    // overriding an ancestor method can be
+                    // dispatched virtually from Java, so
+                    // its glue is rooted with edges
+                    // followed. This runs inside the
+                    // fixpoint loop (perf-bootstrap-100ms):
+                    // override glue -> .t method -> further
+                    // peers' leaf glue can make those peers
+                    // native, whose override glue then
+                    // roots in the next iteration. Ancestor
+                    // method sets are memoised per binary
+                    // name (perf-bootstrap-materialise);
+                    // ancMethods(b) = b's methods plus its
+                    // ancestors', exactly the old stack
+                    // walk's set.
                     std::unordered_map<
                         std::string_view,
                         FlatHashMap<std::string_view,char>>
@@ -33314,6 +33418,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                         }
                         return set;
                     };
+                    auto overrideRoot=[&](){
                     for(size_t i=0;i<peers.size();i++){
                         if(!peerNative[i])continue;
                         const uint32_t* cit=
@@ -33342,11 +33447,215 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                                         overridden=true;
                                         break;
                                     }
-                            if(overridden)
+                            // Event glue has no static
+                            // caller: Java fires the event
+                            // on the peer object and the
+                            // registry dispatch runs the
+                            // subscriber, so a native
+                            // peer's event glue is kept
+                            // whenever the peer is.
+                            if(overridden||
+                               peers[i].methods[m].isEvent)
                                 rootIds(peerIds[i].glue[m]);
                         }
                     }
+                    };
+                    // Live-vtable thunk edges
+                    // (perf-bootstrap-100ms): global
+                    // dataReloc edges into vtable slot
+                    // thunks are skipped in the edge walk
+                    // (every class's vtable global is
+                    // runtimeInit-rooted here, so following
+                    // them all would keep the whole
+                    // library), but the joint GC's first
+                    // link treats the thunks of a vtable
+                    // kept code actually references as
+                    // strong data-table edges -- slot-weak
+                    // pruning only weakens undispatched
+                    // thunks from the second iteration, and
+                    // the kept-peer set never shrinks back.
+                    // The template's entry vtable (77 slots
+                    // over the window hierarchy) is how
+                    // the joint fixpoint keeps 15 peers /
+                    // 22 glue while a slot-pruned closure
+                    // predicts 4: the thunk bodies call
+                    // the hierarchy methods, whose leaf
+                    // calls reach those peers' registers.
+                    // Mirror the first link exactly: when
+                    // a live function (either segment)
+                    // references a vtable value global,
+                    // root that vtable's thunk targets.
+                    // Globals referencing vtables (the
+                    // class registry) do not count: the
+                    // registry is runtimeInit-rooted here
+                    // but pruned by the joint link, so
+                    // counting it would re-amplify to
+                    // every class.
+                    std::vector<std::vector<uint32_t>>
+                        vtableThunks(lowerGl);
+                    std::vector<char> vtableRooted(
+                        lowerGl,0);
+                    std::vector<std::pair<uint32_t,
+                        size_t>> bootVtables;
+                    {
+                        const std::string_view kVtable=
+                            "__aster_cn_class_vtable_"
+                            "value_";
+                        for(size_t i=0;i<lowerGl;i++){
+                            const auto& g=
+                                result.globals[i];
+                            if(g.name.rfind(kVtable,0)!=0)
+                                continue;
+                            for(const auto& r:
+                                g.dataRelocs)
+                                if(r.symbol.rfind(
+                                       "__aster_cn_class_"
+                                       "thunk_",0)==0)
+                                    resolve(r.symbol,
+                                        vtableThunks[i]);
+                        }
+                        for(size_t i=0;
+                            i<snap->items.size();i++){
+                            std::string_view name=
+                                snap->items[i].name;
+                            if(name.rfind(kVtable,0)!=0)
+                                continue;
+                            if(const uint32_t* head=
+                                   lowerByName.find(name))
+                                for(uint32_t id=*head;
+                                    id!=~0u;
+                                    id=lowerNext[id])
+                                    if(id>=lowerFn)
+                                        bootVtables
+                                            .emplace_back(
+                                                static_cast<
+                                                    uint32_t>(
+                                                    bootBase+i),
+                                                id-lowerFn);
+                        }
                     }
+                    auto vtableRoot=[&](){
+                        bool any=false;
+                        for(size_t i=0;i<lowerFn;i++){
+                            if(!nodeLive[i])continue;
+                            for(uint32_t id:
+                                lowerEdges[i]){
+                                if(id<lowerFn||
+                                   id>=lowerCount)
+                                    continue;
+                                size_t gi=id-lowerFn;
+                                if(vtableRooted[gi]||
+                                   vtableThunks[gi]
+                                       .empty())
+                                    continue;
+                                vtableRooted[gi]=1;
+                                rootIds(
+                                    vtableThunks[gi]);
+                                any=true;
+                            }
+                        }
+                        for(const auto& bv:
+                            bootVtables){
+                            if(!nodeLive[bv.first]||
+                               vtableRooted[bv.second]||
+                               vtableThunks[bv.second]
+                                   .empty())
+                                continue;
+                            vtableRooted[bv.second]=1;
+                            rootIds(
+                                vtableThunks[bv.second]);
+                            any=true;
+                        }
+                        if(any)drainWork();
+                    };
+                    size_t fixpointIters=0;
+                    for(size_t iter=0;
+                        iter<=peers.size();iter++){
+                        fixpointIters=iter+1;
+                        for(size_t i=0;
+                            i<peers.size();i++)
+                            if(peerCandidates[i])
+                                dexVisit(
+                                    peers[i].binaryName);
+                        drainDex();
+                        drainWork();
+                        vtableRoot();
+                        overrideRoot();
+                        drainWork();
+                        bool grew=false;
+                        if(!classOfPeerByGlobal.empty())
+                            for(size_t i=0;i<lowerFn;i++){
+                                if(!nodeLive[i])continue;
+                                for(uint32_t id:
+                                    lowerEdges[i]){
+                                    if(id>=lowerCount)
+                                        continue;
+                                    int32_t pit=
+                                        classOfPeerByGlobal
+                                            [id];
+                                    if(pit>=0&&
+                                       !peerNative[pit]&&
+                                       addPeerCandidate(
+                                           static_cast<size_t>(
+                                               pit),true,
+                                           "class-of"))
+                                        grew=true;
+                                }
+                            }
+                        for(size_t i=0;i<peers.size();
+                            i++){
+                            // Self-test surface: a live
+                            // p7_selftest_i calls every
+                            // forwarded method and accessor
+                            // of its peer by JNI name, so
+                            // that peer's whole glue surface
+                            // is rooted (joint memberRoots
+                            // does the same on the DEX side).
+                            if(!peerGlueRootedAll[i]&&
+                               idsLive(peerIds[i].selftest)){
+                                peerGlueRootedAll[i]=1;
+                                addPeerCandidate(i,true,
+                                                 "selftest");
+                                rootPeerGlue(i);
+                                grew=true;
+                                continue;
+                            }
+                            if(peerNative[i])
+                                continue;
+                            // Register ids count only
+                            // before candidacy roots them.
+                            bool reached=
+                                (!peerCandidates[i]&&
+                                 idsLive(peerIds[i].reg))||
+                                idsLive(peerIds[i].newSym)||
+                                idsLive(peerIds[i].leaf);
+                            if(!reached)
+                                for(const auto& ids:
+                                    peerIds[i].glue)
+                                    if(idsLive(ids)){
+                                        reached=true;
+                                        break;
+                                    }
+                            if(reached&&
+                               std::getenv(
+                                   "ASTER_BOOTSTRAP_DEBUG"))
+                                std::fprintf(stderr,
+                                    "bootstrap reached %zu %s "
+                                    "reg=%d new=%d leaf=%d\n",
+                                    i,peers[i].tName.c_str(),
+                                    idsLive(peerIds[i].reg)?1:0,
+                                    idsLive(peerIds[i].newSym)?1:0,
+                                    idsLive(peerIds[i].leaf)?1:0);
+                            if(reached&&
+                               addPeerCandidate(i,true,
+                                                "reached"))
+                                grew=true;
+                        }
+                        drainWork();
+                        if(!grew)break;
+                    }
+                    tapkTimer.lap(
+                        "closure-peer-fixpoint");
                     drainWork();
                     tapkTimer.lap("closure-override");
                     // Leaf materialisation: defined but
@@ -33427,7 +33736,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                         for(size_t i=0;
                             i<snap->items.size();i++)
                             if(nodeLive[bootBase+i])
-                                (snap->items[i].flags&512?
+                                (i<snap->fnCount?
                                      liveBootFn:
                                      liveBootGl)++;
                         std::cerr<<"bootstrap closure: "
