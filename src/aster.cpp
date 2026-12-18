@@ -24869,14 +24869,24 @@ fn p7_register_common(env: ptr, class_slot: ptr, binary: ptr,
         p7_note_exc(env);
         return 0;
     }
+    // Publish the class slot before RegisterNatives: if
+    // registration (or the first leaf call it enables) runs
+    // the peer <clinit>, its nativeRegister export re-enters
+    // here and must answer success at once, not re-run the
+    // whole sequence and overwrite the table under the outer
+    // RegisterNatives call (object-array Toast second device
+    // round 2026-12-18 audit). Cleared again on failure so a
+    // later call retries registration instead of trusting a
+    // half-bound class.
+    *(class_slot) = gcls;
     if (blob != z) {
         let tn: i32 = p7_fill_common(table, blob, addrs, count);
         if (p7_register(env, gcls, table, tn) == 0) {
+            *(class_slot) = z;
             p4_show_log(binary);
             return 0;
         }
     }
-    *(class_slot) = gcls;
     return 1;
 }
 // Leaf-glue descriptor helpers (slim 2026-12-15): every
@@ -30147,7 +30157,7 @@ fn p4_find_class_via_loader(env: ptr, name: ptr, n: i32) : ptr {
     }
     let call_obj: fn(ptr, ptr, ptr, ptr) : ptr =
         p4_fn(env, 288);
-    let args: i64[1] = 0;
+    let args: i64[3] = 0;
     // Receiver is the Activity itself (Context.getClassLoader),
     // not act_cls: passing the Class object made ART reject the
     // virtual call, the fallback answered null, and the awaited
@@ -30158,6 +30168,52 @@ fn p4_find_class_via_loader(env: ptr, name: ptr, n: i32) : ptr {
                                ptr(&args[0]));
     del_local(env, act_cls);
     if (p4_check(env) != 0 || loader == z) { return z; }
+    // Array descriptor ("[Ljava/lang/Object;"): dotted, it is
+    // "[Ljava.lang.Object;", which ClassLoader.loadClass
+    // cannot resolve -- the fallback answered null, the
+    // IsInstanceOf Object[] probe answered false and the
+    // conversion failed closed (object-array Toast second
+    // device round 2026-12-18 audit). Class.forName with the
+    // dotted array name and the app loader resolves it
+    // without initializing. GetStaticMethodID 904,
+    // CallStaticObjectMethodA 928 (NDK jni.h).
+    if (load_u8(name) == 91) {
+        let find_class: fn(ptr, ptr) : ptr = p4_fn(env, 48);
+        let class_cls: ptr = find_class(env, "java/lang/Class");
+        if (p4_check(env) != 0 || class_cls == z) {
+            del_local(env, loader);
+            return z;
+        }
+        let get_static: fn(ptr, ptr, ptr, ptr) : ptr =
+            p4_fn(env, 904);
+        let for_name: ptr = get_static(
+            env, class_cls, "forName",
+            "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;");
+        if (p4_check(env) != 0 || for_name == z) {
+            del_local(env, class_cls);
+            del_local(env, loader);
+            return z;
+        }
+        let new_str2: fn(ptr, ptr) : ptr = p4_fn(env, 1336);
+        let dotted_str2: ptr = new_str2(env, ptr(&dotted[0]));
+        if (p4_check(env) != 0 || dotted_str2 == z) {
+            del_local(env, class_cls);
+            del_local(env, loader);
+            return z;
+        }
+        args[0] = i64(dotted_str2);
+        args[1] = 0;
+        args[2] = i64(loader);
+        let call_static: fn(ptr, ptr, ptr, ptr) : ptr =
+            p4_fn(env, 928);
+        let array_cls: ptr = call_static(env, class_cls, for_name,
+                                         ptr(&args[0]));
+        del_local(env, dotted_str2);
+        del_local(env, class_cls);
+        del_local(env, loader);
+        if (p4_check(env) != 0 || array_cls == z) { return z; }
+        return array_cls;
+    }
     let loader_cls: ptr = get_class(env, loader);
     if (p4_check(env) != 0 || loader_cls == z) {
         del_local(env, loader);
@@ -33921,13 +33977,26 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 }
                 for(size_t i=0;i<peers.size();++i){
                     const std::string idx=std::to_string(i);
+                    bool keptLeafGlue=false;
                     for(const auto& glue:peers[i].leafGlues)
                         if(!glue.intrinsicUiThread&&
-                           gcReport.keptNames.count(glue.glueFn))
+                           gcReport.keptNames.count(glue.glueFn)){
+                            keptLeafGlue=true;
                             joint.methodRoots.insert(
                                 {peers[i].binaryName,glue.dexName,
                                  glue.descriptor});
-                    if(gcReport.keptNames.count("p7_create_"+idx))
+                        }
+                    // Root the generated <init>()V whenever the
+                    // peer is reached at all (kept leaf glue or
+                    // p7_create): a static holder's Toast leaf
+                    // was rooted while its constructor was
+                    // pruned, leaving the only defined class in
+                    // the package with no instance-initialization
+                    // method (object-array Toast second device
+                    // round 2026-12-18; check-template-fix
+                    // section 9 parses the DEX independently).
+                    if(keptLeafGlue||
+                       gcReport.keptNames.count("p7_create_"+idx))
                         joint.methodRoots.insert(
                             {peers[i].binaryName,"<init>","()V"});
                     if(gcReport.keptNames.count("p7_selftest_"+idx)){
