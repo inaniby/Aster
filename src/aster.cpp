@@ -15983,6 +15983,7 @@ struct ResidentDerive {
 // for the codegen cache key, so an edit build neither re-walks
 // unchanged function bodies to hash them nor re-strips them.
 static size_t p7StripLogFunctions(std::vector<Function>& fns);
+static size_t p7StripLogStmts(std::vector<Stmt>& body);
 static std::string fnContentHash(const Function& fn);
 struct ResidentLowerSegment {
     aster::TLowerSegment seg;
@@ -15995,6 +15996,20 @@ struct ResidentLowerManifest {
     std::vector<std::string> segmentKeys;  // step order
     std::map<std::string, std::string> classFileHashes;
     int classCount = 0;
+    // "lower-segments" bundle key holding most segmentKeys
+    // (2026-12-19 one-shot replay): a recording lower stores
+    // every segment in one chunked bundle; a replay stores
+    // only the re-lowered steps individually and inherits
+    // this key, so a one-shot build loads the bundle plus
+    // the few individual overrides instead of one file per
+    // step. Empty when no bundle was recorded.
+    std::string bundleKey;
+    // Register / instantiation snapshot keys for the
+    // register fingerprint at store time, so the one-shot
+    // prefetch can load them before the fingerprint is
+    // recomputed from the parsed program (validated then).
+    std::string registerKey;
+    std::string instKey;
 };
 static void cacheSer(CacheWriter& w,
                      const aster::TBindingRecord& v) {
@@ -16327,6 +16342,61 @@ static bool cacheDeserLowerSegment(CacheReader& r,
 // recording child to the daemon parent as cache payloads
 // ("lower-register" / "lower-instantiations", keyed by the
 // register fingerprint) and live in the resident store.
+// Prepared segment payload (2026-12-19): the segment with
+// its functions already log-stripped, plus the preparation
+// metadata (per-function content hashes, stripped count,
+// defined-names fingerprint) the replay path reads. The
+// daemon parent used to compute these between requests
+// (invisible to build timing); a one-shot replay paid the
+// strip + hash walk over every function on load, which cost
+// more than the lower it replaced. Recording computes them
+// once, in the chunked bundle's parallel serialise.
+// Strips the segment's slice in place first (Function is
+// move-only, so no stripped copy): the recording build's
+// downstream stages then see the same stripped bodies a
+// replay build sees, and the strip the recording build used
+// to do later over the whole TU finds nothing left. Returns
+// the stripped count; hashesOut, when given, receives the
+// per-function content hashes in slice order.
+static size_t cacheSerLowerSegmentPrepared(
+        CacheWriter& w, const aster::TLowerSegment& seg,
+        aster::TLoweringResult& result,
+        std::vector<std::string>* hashesOut = nullptr) {
+    size_t stripped = 0;
+    for (size_t i = 0; i < seg.sliceCount[0]; i++) {
+        Function& fn = result.functions[seg.sliceBegin[0] + i];
+        if (!fn.external)
+            stripped += p7StripLogStmts(fn.body);
+    }
+    cacheSerLowerSegment(w, seg, &result);
+    w.u32(static_cast<uint32_t>(seg.sliceCount[0]));
+    CacheWriter dw;
+    dw.startHash();
+    for (size_t i = 0; i < seg.sliceCount[0]; i++) {
+        const Function& fn =
+            result.functions[seg.sliceBegin[0] + i];
+        std::string hash = fnContentHash(fn);
+        w.str(hash);
+        if (hashesOut) hashesOut->push_back(std::move(hash));
+        if (!fn.external) dw.str(fn.name);
+    }
+    w.u64(stripped);
+    w.str(dw.finishHash());
+    return stripped;
+}
+static bool cacheDeserLowerSegmentPrepared(
+        CacheReader& r, ResidentLowerSegment& entry) {
+    if (!cacheDeserLowerSegment(r, entry.seg)) return false;
+    uint32_t c = r.count();
+    entry.fnHashes.clear();
+    entry.fnHashes.reserve(c);
+    for (uint32_t i = 0; i < c && r.ok; i++)
+        entry.fnHashes.push_back(r.str());
+    entry.stripped = static_cast<size_t>(r.u64());
+    entry.definedFp = r.str();
+    return r.ok &&
+           entry.fnHashes.size() == entry.seg.functions.size();
+}
 static void cacheSer(CacheWriter& w,
                      const aster::TRegisterMethod& v) {
     w.boolean(v.codeMember); w.str(v.name);
@@ -16638,20 +16708,6 @@ static void cacheDeser(CacheReader& r,
     }
     cacheDeser(r, v.programClassNames);
     cacheDeser(r, v.constValues);
-}
-// Parent-side preparation of a resident segment: strip log
-// statements, hash function contents, fingerprint defined names.
-static void residentPrepareLowerSegment(ResidentLowerSegment& entry) {
-    entry.stripped = p7StripLogFunctions(entry.seg.functions);
-    entry.fnHashes.clear();
-    entry.fnHashes.reserve(entry.seg.functions.size());
-    CacheWriter dw;
-    dw.startHash();
-    for (const auto& fn : entry.seg.functions) {
-        entry.fnHashes.push_back(fnContentHash(fn));
-        if (!fn.external) dw.str(fn.name);
-    }
-    entry.definedFp = dw.finishHash();
 }
 struct TResidentStore {
     std::shared_ptr<std::map<std::string, std::string>> payloads =
@@ -17008,32 +17064,36 @@ static bool residentIngestPayload(TResidentStore& store,
         CacheReader reader(payload);
         reader.enableIntern();
         ResidentLowerSegment entry;
-        if (!cacheDeserLowerSegment(reader, entry.seg) ||
+        if (!cacheDeserLowerSegmentPrepared(reader, entry) ||
             !reader.done())
             return false;
-        residentPrepareLowerSegment(entry);
         store.lowerSegments[key] = std::move(entry);
         return true;
     }
     if (kind == "lower-segments") {
-        CacheReader reader(payload);
-        reader.enableIntern();
-        uint32_t count = reader.count();
+        // Chunked bundle (2026-12-19): independently interned
+        // chunks deserialise in parallel, like program-codegen;
+        // the serial bundle was the one-shot replay's largest
+        // load. Segments arrive prepared (stripped + hashed).
         std::vector<std::pair<std::string, ResidentLowerSegment>>
             loaded;
-        for (uint32_t i = 0; i < count && reader.ok; i++) {
-            std::string segKey = reader.str();
-            ResidentLowerSegment entry;
-            if (!cacheDeserLowerSegment(reader, entry.seg))
-                return false;
-            loaded.push_back({segKey, std::move(entry)});
-        }
-        if (!reader.done()) return false;
-        for (auto& item : loaded) {
-            residentPrepareLowerSegment(item.second);
+        size_t at = 0;
+        std::atomic<bool> segOk{true};
+        if (!cacheDeserChunkedItems(
+                payload, at, true, loaded,
+                [&segOk](CacheReader& r,
+                         std::pair<std::string,
+                                   ResidentLowerSegment>& item) {
+                    item.first = r.str();
+                    if (!cacheDeserLowerSegmentPrepared(
+                            r, item.second))
+                        segOk.store(false);
+                }) ||
+            at != payload.size() || !segOk.load())
+            return false;
+        for (auto& item : loaded)
             store.lowerSegments[item.first] =
                 std::move(item.second);
-        }
         return true;
     }
     if (kind == "lower-register") {
@@ -17062,6 +17122,9 @@ static bool residentIngestPayload(TResidentStore& store,
         cacheDeser(reader, manifest.segmentKeys);
         cacheDeser(reader, manifest.classFileHashes);
         manifest.classCount = static_cast<int>(reader.i64());
+        manifest.bundleKey = reader.str();
+        manifest.registerKey = reader.str();
+        manifest.instKey = reader.str();
         if (!reader.done()) return false;
         store.lowerManifestBySig[manifest.signatureFp] =
             std::move(manifest);
@@ -17442,9 +17505,10 @@ static void p7SuffixRelations(
 // subclasses; the zero-padded depth prefix makes descriptor
 // order respect the .t base chain (dexdump rejects a dex where
 // a subclass precedes its superclass).
+template <typename ByName>
 static int p7PeerDepth(
         const std::string& name,
-        const std::map<std::string, const aster::TClassDecl*>& byName,
+        const ByName& byName,
         std::set<std::string>& visiting) {
     auto it = byName.find(name);
     if (it == byName.end() || !it->second->hasBase) return 0;
@@ -17455,9 +17519,10 @@ static int p7PeerDepth(
     visiting.erase(name);
     return depth > 999 ? 999 : depth;
 }
+template <typename ByName>
 static std::string p7PeerBinary(
         const std::string& packageBinary, const std::string& name,
-        const std::map<std::string, const aster::TClassDecl*>& byName,
+        const ByName& byName,
         bool holder = false) {
     // A class-level @输出名("SimpleName") is the Java output class
     // name in the app package （结绳 semantics): the manifest
@@ -18262,7 +18327,8 @@ static ReachFront computeReachFront(
         const std::string& applicationBinary,
         const std::vector<std::string>& extraRefBinaries,
         const std::string& packageName,
-        bool gatesOk, const std::string& gateReason) {
+        bool gatesOk, const std::string& gateReason,
+        TApkTimer* timer = nullptr) {
     ReachFront reach;
     reach.totalClasses =
         static_cast<int>(program.classes.size());
@@ -18270,7 +18336,9 @@ static ReachFront computeReachFront(
         reach.inactiveReason = gateReason;
         return reach;
     }
-    std::map<std::string, const aster::TClassDecl*> byName;
+    std::unordered_map<std::string, const aster::TClassDecl*>
+        byName;
+    byName.reserve(program.classes.size() * 2);
     for (const auto& cls : program.classes)
         byName[cls.name] = &cls;
     // Self-check programs probe every peer by construction.
@@ -18287,9 +18355,15 @@ static ReachFront computeReachFront(
                aster::cnMangleSymbolPart(owner) + "_" +
                aster::cnMangleSymbolPart(name);
     };
-    std::map<std::string, const Function*> fnByName;
-    for (const auto& fn : result.functions)
+    std::unordered_map<std::string, const Function*> fnByName;
+    fnByName.reserve(result.functions.size() * 2);
+    std::unordered_set<std::string> newClassOwners;
+    for (const auto& fn : result.functions) {
         if (!fn.external) fnByName.emplace(fn.name, &fn);
+        if (!fn.external && !fn.sourceName.empty() &&
+            fn.name.rfind("__aster_cn_new_class_", 0) == 0)
+            newClassOwners.insert(fn.sourceName);
+    }
     // Entry window: mirror the pre-bootstrap detection.
     std::string eventOwner, eventSymbol;
     for (const auto& handler : result.eventHandlers)
@@ -18316,14 +18390,7 @@ static ReachFront computeReachFront(
             if (fit == fnByName.end() ||
                 fit->second->paramTypes.size() != 1)
                 continue;
-            bool hasNew = false;
-            for (const auto& cand : result.functions)
-                if (!cand.external &&
-                    cand.sourceName == st.name &&
-                    cand.name.rfind(
-                        "__aster_cn_new_class_", 0) == 0)
-                    hasNew = true;
-            if (!hasNew) continue;
+            if (!newClassOwners.count(st.name)) continue;
             eventOwner = st.name;
             eventSymbol = fit->second->name;
             break;
@@ -18344,17 +18411,32 @@ static ReachFront computeReachFront(
         bool root = false;
         std::vector<std::string> typeNames;
         std::string javaText;
+        // Mangled forms computed once (2026-12-19): the
+        // symbol maps and slot dispatch below used to
+        // re-mangle owner+name for every member and every
+        // dispatched slot scan.
+        std::string mangledOwner, mangledName;
+        // Lazy Java text: only live members' text is ever
+        // token-scanned, so body/@code text is materialised
+        // on first live use instead of walking (and copying)
+        // every member body of the whole library up front.
+        const aster::TMember* decl = nullptr;
+        bool javaLazy = false;
     };
     std::vector<MemberInfo> members;
-    std::map<std::string, std::vector<size_t>> membersOfClass;
-    std::map<std::string, std::vector<size_t>> membersByName;
+    std::unordered_map<std::string, std::vector<size_t>>
+        membersOfClass, membersByName, membersByMangledName;
+    membersOfClass.reserve(program.classes.size() * 2);
     auto addMember = [&](MemberInfo info) {
-        std::string key =
-            ReachFront::memberKey(info.owner, info.name);
+        info.mangledOwner =
+            aster::cnMangleSymbolPart(info.owner);
+        info.mangledName =
+            aster::cnMangleSymbolPart(info.name);
         membersOfClass[info.owner].push_back(members.size());
         membersByName[info.name].push_back(members.size());
+        membersByMangledName[info.mangledName].push_back(
+            members.size());
         members.push_back(std::move(info));
-        (void)key;
     };
     auto typeTokens = [](const aster::TTypeRef& type,
                          std::vector<std::string>& out) {
@@ -18406,8 +18488,8 @@ static ReachFront computeReachFront(
                     if (p.hasType) typeTokens(p.type, info.typeNames);
                 if (m.hasReturnType)
                     typeTokens(m.returnType, info.typeNames);
-                info.javaText = m.singleCodeRaw;
-                bodyJavaText(m.body, info.javaText);
+                info.decl = &member;
+                info.javaLazy = true;
                 break;
             }
             case aster::TMemberKind::Property: {
@@ -18423,7 +18505,8 @@ static ReachFront computeReachFront(
                         typeTokens(param.type, info.typeNames);
                 if (p.hasReturnType)
                     typeTokens(p.returnType, info.typeNames);
-                bodyJavaText(p.body, info.javaText);
+                info.decl = &member;
+                info.javaLazy = true;
                 break;
             }
             case aster::TMemberKind::EventDecl: {
@@ -18444,7 +18527,8 @@ static ReachFront computeReachFront(
                     if (p.hasType) typeTokens(p.type, info.typeNames);
                 if (e.hasReturnType)
                     typeTokens(e.returnType, info.typeNames);
-                bodyJavaText(e.body, info.javaText);
+                info.decl = &member;
+                info.javaLazy = true;
                 break;
             }
             case aster::TMemberKind::Field: {
@@ -18466,7 +18550,8 @@ static ReachFront computeReachFront(
                     const auto& jm = stmt->member;
                     MemberInfo decl;
                     decl.owner = cls.name;
-                    decl.javaText = member.javaRawText;
+                    decl.decl = &member;
+                    decl.javaLazy = true;
                     bool isStatic = false, isAbstract = false,
                          isFinal = false;
                     for (const auto& mod : jm.modifiers) {
@@ -18516,6 +18601,7 @@ static ReachFront computeReachFront(
         }
     }
     reach.totalMembers = static_cast<int>(members.size());
+    if (timer) timer->lap("reach-inventory");
 
     // Native graph: functions then globals, name-resolved edges.
     const size_t fnCount = result.functions.size();
@@ -18529,58 +18615,46 @@ static ReachFront computeReachFront(
     for (size_t i = 0; i < result.globals.size(); i++)
         bySymbol[result.globals[i].name].push_back(
             static_cast<uint32_t>(fnCount + i));
-    std::vector<std::vector<uint32_t>> edges(nodeCount);
-    std::vector<std::vector<std::string>> nodeSlots(nodeCount);
-    tapkParallelFor(nodeCount, 256, [&](size_t i) {
-        static thread_local std::vector<std::string_view> names;
-        names.clear();
-        if (i < fnCount)
-            bootstrapCollectFnRefs(result.functions[i], names);
-        else
-            bootstrapCollectGlRefs(
-                result.globals[i - fnCount], names);
-        auto& out = edges[i];
-        out.reserve(names.size());
-        for (std::string_view name : names) {
-            if (name.rfind("p7_peer_", 0) == 0) continue;
-            if (name.rfind("__aster_cn_slot_", 0) == 0) {
-                nodeSlots[i].push_back(
-                    std::string(name.substr(16)));
-                continue;
-            }
-            auto it = bySymbol.find(name);
-            if (it == bySymbol.end()) continue;
-            for (uint32_t id : it->second) out.push_back(id);
-        }
-    });
+    // Edges are collected lazily in the fixpoint (2026-12-19):
+    // only live nodes' references are ever followed, and the
+    // template's live set is ~324 of 10307 nodes, so walking
+    // every function/global AST up front was most of
+    // reach-front. The closure is the same monotone fixpoint;
+    // only the discovery order changes.
     // Symbol -> member (method/property/event/thunk forms).
     std::unordered_map<std::string, std::vector<size_t>>
         memberBySymbol;
+    memberBySymbol.reserve(members.size() * 8);
     for (size_t i = 0; i < members.size(); i++) {
         const MemberInfo& info = members[i];
-        std::string base = methodSymbolFor(info.owner, info.name);
-        memberBySymbol[base].push_back(i);
-        std::string prefix = "__aster_cn_method_" +
-            aster::cnMangleSymbolPart(info.owner);
-        memberBySymbol[prefix + "_get_" +
-                       aster::cnMangleSymbolPart(info.name)]
+        std::string prefix =
+            "__aster_cn_method_" + info.mangledOwner;
+        memberBySymbol[prefix + "_" + info.mangledName]
             .push_back(i);
-        memberBySymbol[prefix + "_set_" +
-                       aster::cnMangleSymbolPart(info.name)]
+        memberBySymbol[prefix + "_get_" + info.mangledName]
             .push_back(i);
-        memberBySymbol[prefix + "_event_" +
-                       aster::cnMangleSymbolPart(info.name)]
+        memberBySymbol[prefix + "_set_" + info.mangledName]
+            .push_back(i);
+        memberBySymbol[prefix + "_event_" + info.mangledName]
             .push_back(i);
         memberBySymbol["__aster_cn_class_thunk_" +
-                       aster::cnMangleSymbolPart(info.owner) +
-                       "_" +
-                       aster::cnMangleSymbolPart(info.name)]
+                       info.mangledOwner + "_" +
+                       info.mangledName]
             .push_back(i);
     }
+    // Sorted symbol names for static-field prefix ranges:
+    // the class-work step used to scan the whole symbol map
+    // for every live class.
+    std::vector<std::string_view> sortedSymbols;
+    sortedSymbols.reserve(bySymbol.size());
+    for (const auto& kv : bySymbol)
+        sortedSymbols.push_back(kv.first);
+    std::sort(sortedSymbols.begin(), sortedSymbols.end());
+    if (timer) timer->lap("reach-edges");
     // Placeholder symbol -> code leaf record index.
     std::unordered_map<std::string, std::vector<size_t>>
         leafBySymbol;
-    std::map<std::string, std::vector<std::string>>
+    std::unordered_map<std::string, std::vector<std::string>>
         leafSymbolsOfMember;
     for (size_t i = 0; i < result.codeLeaves.size(); i++) {
         leafBySymbol[result.codeLeaves[i].symbol].push_back(i);
@@ -18594,7 +18668,8 @@ static ReachFront computeReachFront(
         leafSymbolsOfMember[ReachFront::memberKey(owner, member)]
             .push_back(result.codeLeaves[i].symbol);
     }
-    std::map<std::string, std::vector<std::string>> subclasses;
+    std::unordered_map<std::string, std::vector<std::string>>
+        subclasses;
     for (const auto& cls : program.classes)
         if (cls.hasBase && byName.count(cls.base.name))
             subclasses[cls.base.name].push_back(cls.name);
@@ -18635,25 +18710,20 @@ static ReachFront computeReachFront(
                 classWork.push_back(base);
         };
     auto rootMemberSymbols = [&](const MemberInfo& info) {
-        std::string base = methodSymbolFor(info.owner, info.name);
+        std::string prefix =
+            "__aster_cn_method_" + info.mangledOwner;
+        std::string base = prefix + "_" + info.mangledName;
         rootSymbol(base);
         for (int arity = 0; arity <= 12; arity++)
             rootSymbol(base + "_" + std::to_string(arity));
-        std::string prefix = "__aster_cn_method_" +
-            aster::cnMangleSymbolPart(info.owner);
-        rootSymbol(prefix + "_get_" +
-                   aster::cnMangleSymbolPart(info.name));
-        rootSymbol(prefix + "_set_" +
-                   aster::cnMangleSymbolPart(info.name));
-        rootSymbol(prefix + "_event_" +
-                   aster::cnMangleSymbolPart(info.name));
+        rootSymbol(prefix + "_get_" + info.mangledName);
+        rootSymbol(prefix + "_set_" + info.mangledName);
+        rootSymbol(prefix + "_event_" + info.mangledName);
         for (int suffix = 0; suffix <= 4; suffix++)
-            rootSymbol(prefix + "_event_" +
-                       aster::cnMangleSymbolPart(info.name) +
+            rootSymbol(prefix + "_event_" + info.mangledName +
                        "_" + std::to_string(suffix));
         rootSymbol("__aster_cn_class_thunk_" +
-                   aster::cnMangleSymbolPart(info.owner) + "_" +
-                   aster::cnMangleSymbolPart(info.name));
+                   info.mangledOwner + "_" + info.mangledName);
     };
 
     // Seed roots.
@@ -18699,21 +18769,46 @@ static ReachFront computeReachFront(
     for (const auto& layout : result.layouts)
         rootClass(layout.ownerClass);
 
+    std::unordered_map<std::string, std::vector<std::string>>
+        kinMemo;
     // Fixpoint over nodes / classes / members.
     while (!nodeWork.empty() || !classWork.empty() ||
            !memberWork.empty()) {
         while (!nodeWork.empty()) {
             uint32_t id = nodeWork.back();
             nodeWork.pop_back();
-            for (uint32_t edge : edges[id]) rootNode(edge);
-            for (const auto& slot : nodeSlots[id])
+            std::vector<std::string_view> refNames;
+            if (id < fnCount)
+                bootstrapCollectFnRefs(result.functions[id],
+                                       refNames);
+            else
+                bootstrapCollectGlRefs(
+                    result.globals[id - fnCount], refNames);
+            std::vector<std::string> slots;
+            for (std::string_view name : refNames) {
+                if (name.rfind("p7_peer_", 0) == 0) continue;
+                if (name.rfind("__aster_cn_slot_", 0) == 0) {
+                    slots.push_back(
+                        std::string(name.substr(16)));
+                    continue;
+                }
+                auto it = bySymbol.find(name);
+                if (it == bySymbol.end()) continue;
+                for (uint32_t edge : it->second)
+                    rootNode(edge);
+            }
+            for (const auto& slot : slots)
                 if (dispatchedSlots.insert(slot).second) {
                     // A dispatched vtable slot keeps the
-                    // same-name member of every live class.
-                    for (const auto& clsName : reach.liveClasses)
-                        for (size_t mi : membersOfClass[clsName])
-                            if (aster::cnMangleSymbolPart(
-                                    members[mi].name) == slot)
+                    // same-name member of every live class
+                    // (classes that go live later are checked
+                    // against dispatchedSlots in class work).
+                    auto sit =
+                        membersByMangledName.find(slot);
+                    if (sit != membersByMangledName.end())
+                        for (size_t mi : sit->second)
+                            if (reach.liveClasses.count(
+                                    members[mi].owner))
                                 rootMember(mi);
                 }
             const std::string& symbol =
@@ -18774,16 +18869,21 @@ static ReachFront computeReachFront(
             classWork.pop_back();
             const aster::TClassDecl& cls = *byName[name];
             if (cls.hasBase) rootClass(cls.base.name);
-            rootSymbol("__aster_cn_new_class_" +
-                       aster::cnMangleSymbolPart(name));
-            rootSymbol("__aster_cn_init_class_" +
-                       aster::cnMangleSymbolPart(name));
+            std::string mangledName =
+                aster::cnMangleSymbolPart(name);
+            rootSymbol("__aster_cn_new_class_" + mangledName);
+            rootSymbol("__aster_cn_init_class_" + mangledName);
             std::string staticPrefix =
-                "__aster_cn_static_field_" +
-                aster::cnMangleSymbolPart(name) + "_";
-            for (const auto& kv : bySymbol)
-                if (kv.first.rfind(staticPrefix, 0) == 0)
-                    for (uint32_t id : kv.second) rootNode(id);
+                "__aster_cn_static_field_" + mangledName + "_";
+            for (auto sit = std::lower_bound(
+                     sortedSymbols.begin(),
+                     sortedSymbols.end(),
+                     std::string_view(staticPrefix));
+                 sit != sortedSymbols.end() &&
+                 sit->rfind(staticPrefix, 0) == 0;
+                 ++sit)
+                for (uint32_t id : bySymbol[*sit])
+                    rootNode(id);
             for (const auto& handler : result.eventHandlers)
                 if (handler.ownerClass == name)
                     rootSymbol(handler.symbol);
@@ -18792,8 +18892,7 @@ static ReachFront computeReachFront(
                 if (whole || members[mi].root)
                     rootMember(mi);
                 else if (dispatchedSlots.count(
-                             aster::cnMangleSymbolPart(
-                                 members[mi].name)))
+                             members[mi].mangledName))
                     rootMember(mi);
             }
         }
@@ -18807,25 +18906,34 @@ static ReachFront computeReachFront(
                 rootClass(type);
             // Overrides: same-name member in ancestors and
             // subclasses of a live member is live (virtual
-            // dispatch / event subscription).
-            std::vector<std::string> kin;
-            const aster::TClassDecl* cur = byName[info.owner];
-            std::set<std::string> seen;
-            while (cur && cur->hasBase &&
-                   byName.count(cur->base.name) &&
-                   seen.insert(cur->name).second) {
-                kin.push_back(cur->base.name);
-                cur = byName[cur->base.name];
-            }
-            std::vector<std::string> stack = {info.owner};
-            while (!stack.empty()) {
-                std::string at = stack.back();
-                stack.pop_back();
-                for (const auto& sub : subclasses[at]) {
-                    kin.push_back(sub);
-                    stack.push_back(sub);
+            // dispatch / event subscription). The kin list
+            // is per owner class; memoise it.
+            auto kinIt = kinMemo.find(info.owner);
+            if (kinIt == kinMemo.end()) {
+                std::vector<std::string> kin;
+                const aster::TClassDecl* cur =
+                    byName[info.owner];
+                std::set<std::string> seen;
+                while (cur && cur->hasBase &&
+                       byName.count(cur->base.name) &&
+                       seen.insert(cur->name).second) {
+                    kin.push_back(cur->base.name);
+                    cur = byName[cur->base.name];
                 }
+                std::vector<std::string> stack = {info.owner};
+                while (!stack.empty()) {
+                    std::string at = stack.back();
+                    stack.pop_back();
+                    for (const auto& sub : subclasses[at]) {
+                        kin.push_back(sub);
+                        stack.push_back(sub);
+                    }
+                }
+                kinIt = kinMemo.emplace(info.owner,
+                                        std::move(kin))
+                            .first;
             }
+            const std::vector<std::string>& kin = kinIt->second;
             for (const std::string& clsName : kin) {
                 if (!reach.liveClasses.count(clsName)) continue;
                 for (size_t ki : membersOfClass[clsName])
@@ -18834,7 +18942,34 @@ static ReachFront computeReachFront(
             }
             // Java text tokens: class names root classes,
             // member names root same-name members of live
-            // classes.
+            // classes. Materialise lazy text on first use.
+            if (members[mi].javaLazy) {
+                MemberInfo& mut = members[mi];
+                mut.javaLazy = false;
+                if (mut.decl) {
+                    switch (mut.decl->kind) {
+                    case aster::TMemberKind::Method:
+                        mut.javaText =
+                            mut.decl->method.singleCodeRaw;
+                        bodyJavaText(mut.decl->method.body,
+                                     mut.javaText);
+                        break;
+                    case aster::TMemberKind::Property:
+                        bodyJavaText(mut.decl->property.body,
+                                     mut.javaText);
+                        break;
+                    case aster::TMemberKind::EventBlock:
+                        bodyJavaText(mut.decl->eventBlock.body,
+                                     mut.javaText);
+                        break;
+                    case aster::TMemberKind::CodeBlock:
+                        mut.javaText = mut.decl->javaRawText;
+                        break;
+                    default:
+                        break;
+                    }
+                }
+            }
             if (!info.javaText.empty())
                 reachScanTokens(
                     info.javaText,
@@ -18857,6 +18992,7 @@ static ReachFront computeReachFront(
         }
     }
 
+    if (timer) timer->lap("reach-fixpoint");
     for (size_t i = 0; i < members.size(); i++)
         if (memberLive[i])
             reach.liveMembers.insert(ReachFront::memberKey(
@@ -28069,6 +28205,80 @@ static int runBuildTApk(int argc,char**argv){
         }
     }
     };
+    // Lower-unit prefetch (2026-12-19): the one-shot segment
+    // replay loads its manifest/bundle/register units from
+    // disk, which cost as much as the lower it replaces when
+    // done serially after parse-t. The manifest is also
+    // indexed by the input file list, so the load can start
+    // before parse-t and overlap it; the parsed program's
+    // signature/register fingerprints validate the prefetched
+    // units at the lower stage, and any mismatch discards
+    // them and loads inline exactly as before.
+    auto lowerFilesKey=[&]{
+        CacheWriter kw;
+        kw.startHash();
+        for(const auto& file:files)kw.str(file);
+        return tapkCache.keyFor("lower-manifest-files",
+                                kw.finishHash());
+    };
+    Prefetch lowerPrefetch;
+    TResidentStore lowerPrefetchStore;
+    if(tapkJobs()>1&&!g_resident&&tapkCache.enabled&&
+       !debugLog&&g_ondemandPack){
+        try{
+            lowerPrefetch.worker=std::thread([&]{
+                tapkJobsCap=2;
+                auto start=std::chrono::steady_clock::now();
+                try{
+                    std::string payload;
+                    if(tapkCache.load("lower-manifest",
+                           lowerFilesKey(),payload)&&
+                       residentIngestPayload(
+                           lowerPrefetchStore,
+                           "lower-manifest","",payload)){
+                        const ResidentLowerManifest& manifest=
+                            lowerPrefetchStore
+                                .lowerManifestBySig.begin()
+                                ->second;
+                        std::string bundleKey=manifest.bundleKey;
+                        std::vector<std::string> segmentKeys=
+                            manifest.segmentKeys;
+                        std::string registerKey=
+                            manifest.registerKey;
+                        std::string instKey=manifest.instKey;
+                        auto loadUnit=[&](const char* kind,
+                                const std::string& key){
+                            std::string unitPayload;
+                            if(!key.empty()&&
+                               tapkCache.load(kind,key,
+                                              unitPayload))
+                                residentIngestPayload(
+                                    lowerPrefetchStore,kind,
+                                    key,unitPayload);
+                        };
+                        loadUnit("lower-segments",bundleKey);
+                        for(const auto& key:segmentKeys)
+                            if(!lowerPrefetchStore
+                                    .lowerSegments.count(key))
+                                loadUnit("lower-segment",key);
+                        loadUnit("lower-register",registerKey);
+                        loadUnit("lower-instantiations",
+                                 instKey);
+                    }
+                }catch(...){
+                    lowerPrefetch.error=
+                        std::current_exception();
+                }
+                lowerPrefetch.ms=
+                    std::chrono::duration<double,std::milli>(
+                        std::chrono::steady_clock::now()-start)
+                        .count();
+            });
+            lowerPrefetch.started=true;
+        }catch(...){
+            // Thread creation refused: inline load at lower.
+        }
+    }
     TApkTimer tapkTimer;
     // Resident daemon: unchanged input files move their parsed
     // program out of the parent store (stat-validated); only
@@ -28113,8 +28323,8 @@ static int runBuildTApk(int argc,char**argv){
     }
     tapkTimer.mark("parse-t");
     startPlatformPrefetch();
-    // Incremental lower (2026-12-16): in the resident daemon a
-    // body-only edit re-lowers only the changed classes' steps
+    // Incremental lower (2026-12-16): a body-only edit
+    // re-lowers only the changed classes' steps
     // and replays every other step's recorded segment (result
     // slices, registry deltas, counters), proven identical to a
     // full lower by the signature fingerprint + per-step shape
@@ -28137,8 +28347,21 @@ static int runBuildTApk(int argc,char**argv){
     std::vector<std::string> deriveErasedNames;
     aster::TLoweringResult result;
     {
-        const bool segGate=g_resident&&tapkCache.enabled&&
+        // One-shot replay (2026-12-19): the segment units were
+        // already serialised to the disk cache by the daemon
+        // recording path; a one-shot build now loads the
+        // manifest/bundle/register units into a local store
+        // and replays exactly like the daemon child, so a
+        // body-only edit re-lowers only the changed classes
+        // without a resident daemon. Any load doubt leaves
+        // the store incomplete and the recording lower below
+        // runs (and re-stores the units) -- replay can only
+        // save time, never change the result.
+        const bool segGate=tapkCache.enabled&&
             !debugLog&&g_ondemandPack;
+        TResidentStore localSegStore;
+        TResidentStore* segStore=
+            g_resident?g_resident:&localSegStore;
         bool lowered=false;
         if(segGate){
             std::string signatureFp=
@@ -28171,13 +28394,19 @@ static int runBuildTApk(int argc,char**argv){
             };
             auto storeManifest=[&](
                     const std::vector<std::string>& keys,
-                    int classCount){
+                    int classCount,
+                    const std::string& bundleKey){
                 CacheWriter writer;
                 writer.enableIntern();
                 writer.str(signatureFp);
                 cacheSer(writer,keys);
                 cacheSer(writer,classFileHashes);
                 writer.i64(classCount);
+                writer.str(bundleKey);
+                writer.str(tapkCache.keyFor(
+                    "lower-register",registerFp));
+                writer.str(tapkCache.keyFor(
+                    "lower-instantiations",registerFp));
                 CacheWriter kw;
                 kw.startHash();
                 kw.str(signatureFp);
@@ -28185,10 +28414,22 @@ static int runBuildTApk(int argc,char**argv){
                 for(const auto& kv:classFileHashes){
                     kw.str(kv.first);kw.str(kv.second);
                 }
+                kw.str(bundleKey);
                 tapkCache.store("lower-manifest",
                     tapkCache.keyFor("lower-manifest",
                                      kw.finishHash()),
                     writer.buf);
+                // Index entry keyed by the signature alone:
+                // the one-shot loader cannot derive the
+                // content key above, so the latest manifest
+                // for a signature is also stored under it.
+                tapkCache.store("lower-manifest",
+                    tapkCache.keyFor("lower-manifest",
+                                     signatureFp),
+                    writer.buf);
+                // File-list index for the pre-parse prefetch.
+                tapkCache.store("lower-manifest",
+                    lowerFilesKey(),writer.buf);
             };
             // Register snapshots captured by a recording lower
             // (or a snapshot-miss replay) go to the resident
@@ -28229,15 +28470,132 @@ static int runBuildTApk(int argc,char**argv){
                         dw.str(result.functions[i].name);
                 return dw.finishHash();
             };
+            if(hashesOk&&!g_resident&&lowerPrefetch.started){
+                lowerPrefetch.join();
+                auto pit=lowerPrefetchStore.lowerManifestBySig
+                    .find(signatureFp);
+                if(pit!=lowerPrefetchStore.lowerManifestBySig
+                        .end()){
+                    // Validated by signature; register units
+                    // only when their keys still match the
+                    // current register fingerprint.
+                    localSegStore.lowerManifestBySig=
+                        std::move(lowerPrefetchStore
+                                      .lowerManifestBySig);
+                    localSegStore.lowerSegments=std::move(
+                        lowerPrefetchStore.lowerSegments);
+                    std::string registerKey=tapkCache.keyFor(
+                        "lower-register",registerFp);
+                    auto rit=lowerPrefetchStore.lowerRegister
+                        .find(registerKey);
+                    if(rit!=lowerPrefetchStore.lowerRegister
+                            .end())
+                        localSegStore.lowerRegister
+                            [registerKey]=std::move(rit->second);
+                    std::string instKey=tapkCache.keyFor(
+                        "lower-instantiations",registerFp);
+                    auto iit=lowerPrefetchStore
+                        .lowerInstantiations.find(instKey);
+                    if(iit!=lowerPrefetchStore
+                            .lowerInstantiations.end())
+                        localSegStore.lowerInstantiations
+                            [instKey]=std::move(iit->second);
+                    tapkTimer.lap("lower-load-prefetch");
+                }
+            }
+            if(hashesOk&&!g_resident&&
+               !localSegStore.lowerManifestBySig.count(
+                   signatureFp)){
+                std::string payload;
+                if(tapkCache.load("lower-manifest",
+                        tapkCache.keyFor("lower-manifest",
+                                         signatureFp),
+                        payload)&&
+                   residentIngestPayload(localSegStore,
+                        "lower-manifest","",payload)){
+                    const ResidentLowerManifest& manifest=
+                        localSegStore.lowerManifestBySig
+                            [signatureFp];
+                    std::string bundleKey=manifest.bundleKey;
+                    std::vector<std::string> segmentKeys=
+                        manifest.segmentKeys;
+                    std::string registerKey=tapkCache.keyFor(
+                        "lower-register",registerFp);
+                    std::string instKey=tapkCache.keyFor(
+                        "lower-instantiations",registerFp);
+                    // Bundle / register / instantiations are
+                    // independent units: load+deserialise
+                    // them concurrently into scratch stores,
+                    // then merge. Individual segment
+                    // overrides load after the bundle (which
+                    // keys are missing depends on it).
+                    TResidentStore bundleStore, registerStore,
+                        instStore;
+                    auto loadUnit=[&](const char* kind,
+                            const std::string& key,
+                            TResidentStore& store){
+                        std::string unitPayload;
+                        if(tapkCache.load(kind,key,unitPayload))
+                            residentIngestPayload(store,kind,
+                                                  key,unitPayload);
+                    };
+                    std::thread registerThread, instThread;
+                    try{
+                        registerThread=std::thread([&]{
+                            loadUnit("lower-register",
+                                     registerKey,registerStore);
+                        });
+                        instThread=std::thread([&]{
+                            loadUnit("lower-instantiations",
+                                     instKey,instStore);
+                        });
+                    }catch(...){
+                        // Thread creation refused: the units
+                        // load inline below if still missing.
+                    }
+                    if(!bundleKey.empty())
+                        loadUnit("lower-segments",bundleKey,
+                                 bundleStore);
+                    tapkTimer.lap("lower-load-bundle");
+                    for(auto& kv:bundleStore.lowerSegments)
+                        localSegStore.lowerSegments[kv.first]=
+                            std::move(kv.second);
+                    for(const auto& key:segmentKeys)
+                        if(!localSegStore.lowerSegments
+                                .count(key)&&
+                           tapkCache.load("lower-segment",
+                               key,payload))
+                            residentIngestPayload(
+                                localSegStore,
+                                "lower-segment",key,payload);
+                    if(registerThread.joinable())
+                        registerThread.join();
+                    else
+                        loadUnit("lower-register",registerKey,
+                                 registerStore);
+                    if(instThread.joinable())instThread.join();
+                    else
+                        loadUnit("lower-instantiations",
+                                 instKey,instStore);
+                    for(auto& kv:registerStore.lowerRegister)
+                        localSegStore.lowerRegister[kv.first]=
+                            std::move(kv.second);
+                    for(auto& kv:instStore
+                            .lowerInstantiations)
+                        localSegStore.lowerInstantiations
+                            [kv.first]=std::move(kv.second);
+                }
+                tapkTimer.lap("lower-load");
+            }
             if(hashesOk){
-                auto mit=g_resident->lowerManifestBySig.find(
+                auto mit=segStore->lowerManifestBySig.find(
                     signatureFp);
-                if(mit!=g_resident->lowerManifestBySig.end()){
+                if(mit!=segStore->lowerManifestBySig.end()){
                     const ResidentLowerManifest& manifest=
                         mit->second;
                     bool complete=true;
                     for(const auto& key:manifest.segmentKeys)
-                        if(!g_resident->lowerSegments.count(key))
+                        if(!segStore->lowerSegments.count(key))
                             complete=false;
                     if(complete){
                         std::set<std::string> changed;
@@ -28254,19 +28612,19 @@ static int runBuildTApk(int argc,char**argv){
                         previous.registerFingerprint=registerFp;
                         previous.classCount=manifest.classCount;
                         {
-                            auto rit=g_resident->lowerRegister
+                            auto rit=segStore->lowerRegister
                                 .find(tapkCache.keyFor(
                                     "lower-register",registerFp));
-                            if(rit!=g_resident->lowerRegister
+                            if(rit!=segStore->lowerRegister
                                          .end())
                                 previous.registerSnapshot=
                                     std::move(rit->second);
-                            auto iit=g_resident
+                            auto iit=segStore
                                 ->lowerInstantiations.find(
                                     tapkCache.keyFor(
                                         "lower-instantiations",
                                         registerFp));
-                            if(iit!=g_resident
+                            if(iit!=segStore
                                          ->lowerInstantiations
                                          .end())
                                 previous
@@ -28280,7 +28638,7 @@ static int runBuildTApk(int argc,char**argv){
                         for(const auto& key:
                                 manifest.segmentKeys){
                             ResidentLowerSegment& entry=
-                                g_resident->lowerSegments[key];
+                                segStore->lowerSegments[key];
                             prevFnHashes.push_back(std::move(entry.fnHashes));
                             prevStripped.push_back(entry.stripped);
                             prevDefinedFp.push_back(
@@ -28317,8 +28675,16 @@ static int runBuildTApk(int argc,char**argv){
                                     std::string key=segmentKey(seg);
                                     CacheWriter writer;
                                     writer.enableIntern();
-                                    cacheSerLowerSegment(
-                                        writer,seg,&result);
+                                    std::vector<std::string>
+                                        segHashes;
+                                    lowerStrippedPre+=
+                                        cacheSerLowerSegmentPrepared(
+                                            writer,seg,result,
+                                            &segHashes);
+                                    for(size_t j=0;j<segHashes
+                                                .size();j++)
+                                        fnHashes[begin+j]=
+                                            segHashes[j];
                                     tapkCache.store(
                                         "lower-segment",key,
                                         writer.buf);
@@ -28338,7 +28704,8 @@ static int runBuildTApk(int argc,char**argv){
                             }
                             lowerDefinedFp=dw.finishHash();
                             storeManifest(newKeys,
-                                          segmentsOut.classCount);
+                                          segmentsOut.classCount,
+                                          manifest.bundleKey);
                             if(stats.registerSnapshotCaptured)
                                 storeRegisterSnapshots(
                                     segmentsOut,
@@ -28372,18 +28739,11 @@ static int runBuildTApk(int argc,char**argv){
                     merged,{},signatureFp,registerFp,segmentsOut);
                 lowered=true;
                 lowerSegActive=true;
-                CacheWriter writer;
-                writer.enableIntern();
-                writer.u32(static_cast<uint32_t>(
-                    segmentsOut.steps.size()));
                 std::vector<std::string> keys;
                 CacheWriter dw;
                 dw.startHash();
                 for(const auto& seg:segmentsOut.steps){
-                    std::string key=segmentKey(seg);
-                    keys.push_back(key);
-                    writer.str(key);
-                    cacheSerLowerSegment(writer,seg,&result);
+                    keys.push_back(segmentKey(seg));
                     dw.str(segmentDefinedFp(seg.sliceBegin[0],
                                             seg.sliceCount[0]));
                 }
@@ -28392,11 +28752,31 @@ static int runBuildTApk(int argc,char**argv){
                 kw.startHash();
                 kw.str(signatureFp);
                 for(const auto& key:keys)kw.str(key);
-                tapkCache.store("lower-segments",
-                    tapkCache.keyFor("lower-segments",
-                                     kw.finishHash()),
-                    writer.buf);
-                storeManifest(keys,segmentsOut.classCount);
+                std::string bundleKey=tapkCache.keyFor(
+                    "lower-segments",kw.finishHash());
+                // Chunked bundle: parallel serialise here,
+                // parallel deserialise on the one-shot /
+                // daemon-parent ingest side.
+                std::vector<size_t> stepIdx(
+                    segmentsOut.steps.size());
+                for(size_t i=0;i<stepIdx.size();i++)
+                    stepIdx[i]=i;
+                std::atomic<size_t> recordedStripped{0};
+                std::string bundle=cacheSerChunkedItems(
+                    stepIdx.data(),stepIdx.size(),true,
+                    [&](CacheWriter& writer,size_t i){
+                        writer.str(keys[i]);
+                        recordedStripped.fetch_add(
+                            cacheSerLowerSegmentPrepared(
+                                writer,segmentsOut.steps[i],
+                                result),
+                            std::memory_order_relaxed);
+                    });
+                lowerStrippedPre=recordedStripped.load();
+                tapkCache.store("lower-segments",bundleKey,
+                                bundle);
+                storeManifest(keys,segmentsOut.classCount,
+                              bundleKey);
                 storeRegisterSnapshots(segmentsOut,true);
                 std::cerr<<"aster build-t-apk: lower segment "
                     "record "<<segmentsOut.steps.size()
@@ -29285,7 +29665,8 @@ static int runBuildTApk(int argc,char**argv){
             applicationBinary, extraRefBinaries, packageName,
             gatesOk,
             noReachFront ? "--no-reach-front"
-                         : "inspection/dev mode");
+                         : "inspection/dev mode",
+            &tapkTimer);
         if (reach.active)
             std::cerr << "aster build-t-apk: reach-front entry "
                       << reach.entryOwner << " classes "
@@ -30540,7 +30921,24 @@ static int runBuildTApk(int argc,char**argv){
     struct Primitive{std::string symbol,sourceName;std::vector<Ty> params;Ty ret;};
     std::vector<Primitive> primitives;
     std::vector<Function> keptFunctions;
+    // fnHashes stays aligned with result.functions: the
+    // primitive externals dropped below drop their hashes
+    // too (a size mismatch used to clear every supplied
+    // content hash at the bootstrap merge, so the first
+    // replay build missed the whole codegen/program-object
+    // cache on programs using a carrier primitive).
+    std::vector<std::string> keptFnHashes;
+    const bool fnHashesAligned=
+        fnHashes.size()==result.functions.size();
+    size_t fnIndex=0;
     for(auto& fn:result.functions){
+        const size_t thisFnIndex=fnIndex++;
+        auto keepFn=[&]{
+            keptFunctions.push_back(std::move(fn));
+            if(fnHashesAligned)
+                keptFnHashes.push_back(
+                    std::move(fnHashes[thisFnIndex]));
+        };
         if(fn.external&&(fn.sourceName=="显示问候"||fn.sourceName=="内容"||
                          fn.sourceName=="宽度"||fn.sourceName=="高度"||
                          fn.sourceName=="根布局"||
@@ -30560,19 +30958,19 @@ static int runBuildTApk(int argc,char**argv){
             continue;
         }
         if(fn.external&&fn.name.rfind("p7_leaf_",0)==0){
-            keptFunctions.push_back(std::move(fn));
+            keepFn();
             continue;
         }
         if(fn.external&&p7IsEmbeddedExternal(fn.name)){
             // Defined by the generated bootstrap (JNI submit /
             // monitor / class-of); kept external for the link.
-            keptFunctions.push_back(std::move(fn));
+            keepFn();
             continue;
         }
         if(fn.external&&proxyNewSymbols.count(fn.name)){
             // Proxy auto-create constructor, defined by the
             // generated peer bootstrap (see P7ProxyNew).
-            keptFunctions.push_back(std::move(fn));
+            keepFn();
             continue;
         }
         if(fn.external&&useRuntime&&(fn.name.rfind("td_",0)==0||
@@ -30585,7 +30983,7 @@ static int runBuildTApk(int argc,char**argv){
             // frame memset resolves from libc; kept external for
             // the link, which still fails closed if one is
             // missing.
-            keptFunctions.push_back(std::move(fn));
+            keepFn();
             continue;
         }
         if(fn.external&&reach.active&&
@@ -30596,7 +30994,7 @@ static int runBuildTApk(int argc,char**argv){
             // when unreferenced, and must not trip the
             // unresolved-external gate (it was never going to
             // be degraded -- that is the front pass's point).
-            keptFunctions.push_back(std::move(fn));
+            keepFn();
             continue;
         }
         if(fn.external)
@@ -30605,9 +31003,10 @@ static int runBuildTApk(int argc,char**argv){
                         "pass --placeholder-externals to trap @code/"+
                         "unresolved placeholders explicitly (P6/P7), "+
                         "other externals need the runtime/standard library");
-        keptFunctions.push_back(std::move(fn));
+        keepFn();
     }
     result.functions=std::move(keptFunctions);
+    if(fnHashesAligned)fnHashes=std::move(keptFnHashes);
     // Fail-closed: a program that asks for the platform self-check
     // must have its 创建完毕 handler wired, or the package would
     // run with no TD-M2 verdict at all (the P5c round-1 failure
@@ -34148,11 +34547,19 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 result.functions,bootstrapFnEnd,
                 result.functions.size());
         }else if(lowerSegActive&&!lowerSegReplayed){
-            stripped=p7StripLogFunctions(result.functions);
-            // Recording build: hash every stripped body in
-            // parallel so codegen stores content-hash keys and
-            // the first replay build hits instead of missing
-            // every supplied hash once.
+            // The recording lower already stripped every
+            // segment slice while storing the bundle; this
+            // walk covers only functions appended since.
+            stripped=lowerStrippedPre+
+                p7StripLogFunctions(result.functions);
+            // Recording build: hash every stripped program
+            // body in parallel so codegen stores content-hash
+            // keys and the first replay build hits instead of
+            // missing every supplied hash once. Bootstrap
+            // segment functions keep the serialised key form:
+            // a replay build materialises only the closure
+            // subset with no supplied hashes, so storing them
+            // under content-hash keys would miss every one.
             fnHashes.assign(result.functions.size(),
                             std::string());
             std::unordered_set<std::string> skipNames;
@@ -34168,7 +34575,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 [&](size_t i){
                     if(i>=appendedBegin&&i<bootstrapFnBefore)
                         return;
-                    if(i>=bootstrapFnEnd)return;
+                    if(i>=bootstrapFnBefore)return;
                     if(skipNames.count(
                            result.functions[i].name))
                         return;
