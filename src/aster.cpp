@@ -18138,13 +18138,775 @@ static V p7MapGet(const std::map<std::string, V>& m,
     auto it = m.find(key);
     return it == m.end() ? V() : it->second;
 }
+// ------------------------------------------------------------------
+// Reach-front (2026-12-18, Tiecode-compiler method borrowed, no
+// code copied): symbol-level reachability computed BEFORE degrade
+// / peer derivation / bootstrap synthesis, so unused classes,
+// methods and fields never generate leaf glue, peer forwarding or
+// bootstrap registration in the first place. Previously the whole
+// 79-file basic library degraded and derived peers, and the joint
+// GC pruned the result afterwards -- correct bytes, but cold
+// builds paid degrade/derive/bootstrap for dead symbols.
+//
+// Roots (explicit, mirroring the Tiecode rule that virtual
+// methods and events are always roots, plus this driver's own
+// entry surfaces):
+//   * the entry window (first 创建完毕 handler owner, or the
+//     method-override form) and every 窗口 default-event handler
+//     it defines, both spellings （返回键被按下 / 申请权限完毕 /
+//     被恢复 / onInit / ... -- default events are never trimmed);
+//   * @虚拟方法/@虚拟事件 members, 定义事件 declarations, event
+//     blocks, @输出名 members and operator overloads of every
+//     reachable class, plus same-name overrides in subclasses
+//     and ancestors;
+//   * explicit --peer-class classes and manifest-fragment
+//     declaring classes (all their members: the framework /
+//     the user asked for the whole surface);
+//   * the @全局应用 application class and classes named by
+//     extra_java references, layout records, or a live string
+//     literal (class_of / reflection by literal name).
+// Edges: native function/global name references (the same
+// superset walk the bootstrap closure uses, vtable thunks kept
+// weak and dispatched slots resolved by name), member signature
+// types, and identifier tokens in live members' Java (@code)
+// text. Anything the analysis cannot see keeps the old
+// behaviour: no entry window, a platform/peer self-check
+// program, or an inspection mode (--no-gc-sections /
+// --no-dex-gc / --no-member-gc / --export-all / --no-strip /
+// --no-peer-auto / --dev-hotpatch / --no-reach-front) disables
+// filtering entirely. Signing (v1+v2+v3) and default
+// compression are untouched.
+// ------------------------------------------------------------------
+struct ReachFront {
+    bool active = false;
+    std::string entryOwner;
+    std::string inactiveReason;
+    std::set<std::string> liveClasses;
+    // owner + '\x01' + member, live or root (roots included).
+    std::set<std::string> liveMembers;
+    std::set<std::string> liveSymbols;
+    // Placeholder externals of filtered-out leaves: derive
+    // erases them with the degraded ones, so a dead leaf never
+    // fails the build and never ships a trap definition the
+    // joint GC would have to prune. A live call site our
+    // closure missed would then fail the link by name
+    // (fail-closed), never silently.
+    std::set<std::string> deadLeafSymbols;
+    // Per-class live-member material for degrade fragment keys:
+    // a fragment cached under one reachability set must never
+    // serve a build whose reachable set for that class differs.
+    std::map<std::string, std::string> classMaterial;
+    std::string fingerprint;
+    int totalClasses = 0;
+    int totalMembers = 0;
+    static std::string memberKey(const std::string& owner,
+                                 const std::string& member) {
+        return owner + '\x01' + member;
+    }
+    bool classLive(const std::string& name) const {
+        return !active || liveClasses.count(name) > 0;
+    }
+    bool memberLive(const std::string& owner,
+                    const std::string& member) const {
+        return !active ||
+               liveMembers.count(memberKey(owner, member)) > 0;
+    }
+};
+
+static bool reachIsDefaultEvent(const std::string& name) {
+    // Keep in sync with kWindowEvents at the pre-bootstrap
+    // default-event wiring site.
+    static const char* const kNames[] = {
+        "即将创建", "创建完毕", "被启动", "被恢复", "被暂停",
+        "被停止", "被重新启动", "被销毁", "返回键被按下",
+        "标题栏返回键被单击", "按下某键", "屏幕方向被改变",
+        "菜单被创建", "菜单项被选中", "获得返回数据",
+        "申请权限完毕", "onInit"};
+    for (const char* n : kNames)
+        if (name == n) return true;
+    return false;
+}
+
+static void reachScanTokens(
+        const std::string& text,
+        const std::function<void(const std::string&)>& visit) {
+    size_t i = 0;
+    while (i < text.size()) {
+        unsigned char c = static_cast<unsigned char>(text[i]);
+        bool part = (c >= 'a' && c <= 'z') ||
+                    (c >= 'A' && c <= 'Z') ||
+                    (c >= '0' && c <= '9') || c == '_' ||
+                    c == '$' || c >= 0x80;
+        if (!part) { i++; continue; }
+        size_t begin = i;
+        while (i < text.size()) {
+            unsigned char d =
+                static_cast<unsigned char>(text[i]);
+            if (!((d >= 'a' && d <= 'z') ||
+                  (d >= 'A' && d <= 'Z') ||
+                  (d >= '0' && d <= '9') || d == '_' ||
+                  d == '$' || d >= 0x80))
+                break;
+            i++;
+        }
+        if (i - begin >= 2)
+            visit(text.substr(begin, i - begin));
+    }
+}
+
+static ReachFront computeReachFront(
+        const aster::TProgram& program,
+        const aster::TLoweringResult& result,
+        const std::vector<std::string>& peerClassNames,
+        const std::vector<std::string>& fragmentOwners,
+        const std::string& applicationBinary,
+        const std::vector<std::string>& extraRefBinaries,
+        const std::string& packageName,
+        bool gatesOk, const std::string& gateReason) {
+    ReachFront reach;
+    reach.totalClasses =
+        static_cast<int>(program.classes.size());
+    if (!gatesOk) {
+        reach.inactiveReason = gateReason;
+        return reach;
+    }
+    std::map<std::string, const aster::TClassDecl*> byName;
+    for (const auto& cls : program.classes)
+        byName[cls.name] = &cls;
+    // Self-check programs probe every peer by construction.
+    for (const auto& fn : result.functions)
+        if (fn.external &&
+            (fn.sourceName == "运行Peer自检" ||
+             fn.sourceName == "运行平台自检")) {
+            reach.inactiveReason = "self-check program";
+            return reach;
+        }
+    auto methodSymbolFor = [](const std::string& owner,
+                              const std::string& name) {
+        return "__aster_cn_method_" +
+               aster::cnMangleSymbolPart(owner) + "_" +
+               aster::cnMangleSymbolPart(name);
+    };
+    std::map<std::string, const Function*> fnByName;
+    for (const auto& fn : result.functions)
+        if (!fn.external) fnByName.emplace(fn.name, &fn);
+    // Entry window: mirror the pre-bootstrap detection.
+    std::string eventOwner, eventSymbol;
+    for (const auto& handler : result.eventHandlers)
+        if (handler.name == "创建完毕") {
+            eventOwner = handler.ownerClass;
+            eventSymbol = handler.symbol;
+            break;
+        }
+    if (eventOwner.empty()) {
+        static const char* const kWindowBases[] = {
+            "窗口", "安卓窗口", "安卓兼容窗口", "MD窗口",
+            "安卓X窗口", "X窗口", "兼容窗口", "安卓应用",
+            "应用", "安卓服务", "服务", "窗口组件", "可标记类"};
+        for (const auto& st : result.structs) {
+            bool isBase = false;
+            for (const char* base : kWindowBases)
+                if (st.name == base) isBase = true;
+            if (isBase || !byName.count(st.name)) continue;
+            std::string symbol =
+                methodSymbolFor(st.name, "创建完毕");
+            auto fit = fnByName.find(symbol);
+            if (fit == fnByName.end())
+                fit = fnByName.find(symbol + "_0");
+            if (fit == fnByName.end() ||
+                fit->second->paramTypes.size() != 1)
+                continue;
+            bool hasNew = false;
+            for (const auto& cand : result.functions)
+                if (!cand.external &&
+                    cand.sourceName == st.name &&
+                    cand.name.rfind(
+                        "__aster_cn_new_class_", 0) == 0)
+                    hasNew = true;
+            if (!hasNew) continue;
+            eventOwner = st.name;
+            eventSymbol = fit->second->name;
+            break;
+        }
+    }
+    if (eventOwner.empty() || !byName.count(eventOwner)) {
+        reach.inactiveReason = "no entry window";
+        return reach;
+    }
+    reach.active = true;
+    reach.entryOwner = eventOwner;
+
+    // Member inventory: name, root flag, signature type tokens,
+    // Java text. CodeBlock decls register under their declared
+    // name with the whole block text (conservative).
+    struct MemberInfo {
+        std::string owner, name;
+        bool root = false;
+        std::vector<std::string> typeNames;
+        std::string javaText;
+    };
+    std::vector<MemberInfo> members;
+    std::map<std::string, std::vector<size_t>> membersOfClass;
+    std::map<std::string, std::vector<size_t>> membersByName;
+    auto addMember = [&](MemberInfo info) {
+        std::string key =
+            ReachFront::memberKey(info.owner, info.name);
+        membersOfClass[info.owner].push_back(members.size());
+        membersByName[info.name].push_back(members.size());
+        members.push_back(std::move(info));
+        (void)key;
+    };
+    auto typeTokens = [](const aster::TTypeRef& type,
+                         std::vector<std::string>& out) {
+        std::function<void(const aster::TTypeRef&)> walk =
+            [&](const aster::TTypeRef& t) {
+                if (!t.name.empty()) out.push_back(t.name);
+                for (const auto& arg : t.genericArgs)
+                    walk(arg);
+            };
+        walk(type);
+    };
+    auto bodyJavaText = [](const std::vector<aster::TStmtPtr>& body,
+                           std::string& out) {
+        std::function<void(const std::vector<aster::TStmtPtr>&)>
+            walk = [&](const std::vector<aster::TStmtPtr>& stmts) {
+            for (const auto& stmt : stmts) {
+                if (!stmt) continue;
+                if (!stmt->javaRawText.empty()) {
+                    out += stmt->javaRawText;
+                    out += '\n';
+                }
+                walk(stmt->thenStmts);
+                walk(stmt->elseStmts);
+                for (const auto& branch : stmt->elseIfs)
+                    walk(branch.stmts);
+                for (const auto& c : stmt->cases)
+                    walk(c.stmts);
+                walk(stmt->body);
+                if (stmt->eventBlock)
+                    walk(stmt->eventBlock->body);
+            }
+        };
+        walk(body);
+    };
+    for (const auto& cls : program.classes) {
+        for (const auto& member : cls.members) {
+            MemberInfo info;
+            info.owner = cls.name;
+            switch (member.kind) {
+            case aster::TMemberKind::Method: {
+                const auto& m = member.method;
+                info.name = m.name;
+                info.root = m.isOperator ||
+                    p7HasAnn(m.annotations, "虚拟方法") ||
+                    p7HasAnn(m.annotations, "虚拟事件") ||
+                    p7HasAnn(m.annotations, "输出名") ||
+                    reachIsDefaultEvent(m.name);
+                for (const auto& p : m.params)
+                    if (p.hasType) typeTokens(p.type, info.typeNames);
+                if (m.hasReturnType)
+                    typeTokens(m.returnType, info.typeNames);
+                info.javaText = m.singleCodeRaw;
+                bodyJavaText(m.body, info.javaText);
+                break;
+            }
+            case aster::TMemberKind::Property: {
+                const auto& p = member.property;
+                info.name = p.name;
+                info.root =
+                    p7HasAnn(p.annotations, "虚拟方法") ||
+                    p7HasAnn(p.annotations, "虚拟事件") ||
+                    p7HasAnn(p.annotations, "输出名") ||
+                    reachIsDefaultEvent(p.name);
+                for (const auto& param : p.params)
+                    if (param.hasType)
+                        typeTokens(param.type, info.typeNames);
+                if (p.hasReturnType)
+                    typeTokens(p.returnType, info.typeNames);
+                bodyJavaText(p.body, info.javaText);
+                break;
+            }
+            case aster::TMemberKind::EventDecl: {
+                const auto& e = member.eventDecl;
+                info.name = e.name;
+                info.root = true;  // events are always roots
+                for (const auto& p : e.params)
+                    if (p.hasType) typeTokens(p.type, info.typeNames);
+                if (e.hasReturnType)
+                    typeTokens(e.returnType, info.typeNames);
+                break;
+            }
+            case aster::TMemberKind::EventBlock: {
+                const auto& e = member.eventBlock;
+                info.name = e.eventName;
+                info.root = true;  // event handlers are roots
+                for (const auto& p : e.params)
+                    if (p.hasType) typeTokens(p.type, info.typeNames);
+                if (e.hasReturnType)
+                    typeTokens(e.returnType, info.typeNames);
+                bodyJavaText(e.body, info.javaText);
+                break;
+            }
+            case aster::TMemberKind::Field: {
+                const auto& f = member.field;
+                info.name = f.name;
+                info.root = f.isConst ||
+                    p7HasAnn(f.annotations, "静态");
+                if (f.hasType) typeTokens(f.type, info.typeNames);
+                if (f.hasInit && f.init &&
+                    f.init->kind == aster::TExprKind::Code)
+                    info.javaText = f.init->javaRawText;
+                break;
+            }
+            case aster::TMemberKind::CodeBlock: {
+                for (const auto& stmt : member.javaStmts) {
+                    if (!stmt ||
+                        stmt->kind != aster::TJStmtKind::Member)
+                        continue;
+                    const auto& jm = stmt->member;
+                    MemberInfo decl;
+                    decl.owner = cls.name;
+                    decl.javaText = member.javaRawText;
+                    bool isStatic = false, isAbstract = false,
+                         isFinal = false;
+                    for (const auto& mod : jm.modifiers) {
+                        if (mod == "static") isStatic = true;
+                        if (mod == "abstract") isAbstract = true;
+                        if (mod == "final") isFinal = true;
+                    }
+                    bool overrideAnn = false;
+                    for (const auto& ann : jm.annotations)
+                        if (ann == "Override") overrideAnn = true;
+                    if (jm.kind == aster::TJMemberKind::Field) {
+                        for (const auto& d : jm.declarators) {
+                            MemberInfo field = decl;
+                            field.name = d.name;
+                            field.root = isStatic || isFinal;
+                            addMember(std::move(field));
+                        }
+                        continue;
+                    }
+                    decl.name = jm.name;
+                    decl.root = isAbstract || overrideAnn ||
+                        jm.kind ==
+                            aster::TJMemberKind::Constructor ||
+                        jm.kind ==
+                            aster::TJMemberKind::StaticInit ||
+                        jm.kind ==
+                            aster::TJMemberKind::InstanceInit ||
+                        jm.kind ==
+                            aster::TJMemberKind::NestedClass ||
+                        reachIsDefaultEvent(jm.name) ||
+                        jm.name == "onCreate" ||
+                        jm.name == "onStart" ||
+                        jm.name == "onResume" ||
+                        jm.name == "onPause" ||
+                        jm.name == "onStop" ||
+                        jm.name == "onDestroy" ||
+                        jm.name == "onBackPressed" ||
+                        jm.name == "onActivityResult" ||
+                        jm.name ==
+                            "onRequestPermissionsResult";
+                    addMember(std::move(decl));
+                }
+                continue;
+            }
+            }
+            addMember(std::move(info));
+        }
+    }
+    reach.totalMembers = static_cast<int>(members.size());
+
+    // Native graph: functions then globals, name-resolved edges.
+    const size_t fnCount = result.functions.size();
+    const size_t nodeCount = fnCount + result.globals.size();
+    std::unordered_map<std::string_view, std::vector<uint32_t>>
+        bySymbol;
+    bySymbol.reserve(nodeCount * 2);
+    for (size_t i = 0; i < fnCount; i++)
+        bySymbol[result.functions[i].name].push_back(
+            static_cast<uint32_t>(i));
+    for (size_t i = 0; i < result.globals.size(); i++)
+        bySymbol[result.globals[i].name].push_back(
+            static_cast<uint32_t>(fnCount + i));
+    std::vector<std::vector<uint32_t>> edges(nodeCount);
+    std::vector<std::vector<std::string>> nodeSlots(nodeCount);
+    tapkParallelFor(nodeCount, 256, [&](size_t i) {
+        static thread_local std::vector<std::string_view> names;
+        names.clear();
+        if (i < fnCount)
+            bootstrapCollectFnRefs(result.functions[i], names);
+        else
+            bootstrapCollectGlRefs(
+                result.globals[i - fnCount], names);
+        auto& out = edges[i];
+        out.reserve(names.size());
+        for (std::string_view name : names) {
+            if (name.rfind("p7_peer_", 0) == 0) continue;
+            if (name.rfind("__aster_cn_slot_", 0) == 0) {
+                nodeSlots[i].push_back(
+                    std::string(name.substr(16)));
+                continue;
+            }
+            auto it = bySymbol.find(name);
+            if (it == bySymbol.end()) continue;
+            for (uint32_t id : it->second) out.push_back(id);
+        }
+    });
+    // Symbol -> member (method/property/event/thunk forms).
+    std::unordered_map<std::string, std::vector<size_t>>
+        memberBySymbol;
+    for (size_t i = 0; i < members.size(); i++) {
+        const MemberInfo& info = members[i];
+        std::string base = methodSymbolFor(info.owner, info.name);
+        memberBySymbol[base].push_back(i);
+        std::string prefix = "__aster_cn_method_" +
+            aster::cnMangleSymbolPart(info.owner);
+        memberBySymbol[prefix + "_get_" +
+                       aster::cnMangleSymbolPart(info.name)]
+            .push_back(i);
+        memberBySymbol[prefix + "_set_" +
+                       aster::cnMangleSymbolPart(info.name)]
+            .push_back(i);
+        memberBySymbol[prefix + "_event_" +
+                       aster::cnMangleSymbolPart(info.name)]
+            .push_back(i);
+        memberBySymbol["__aster_cn_class_thunk_" +
+                       aster::cnMangleSymbolPart(info.owner) +
+                       "_" +
+                       aster::cnMangleSymbolPart(info.name)]
+            .push_back(i);
+    }
+    // Placeholder symbol -> code leaf record index.
+    std::unordered_map<std::string, std::vector<size_t>>
+        leafBySymbol;
+    std::map<std::string, std::vector<std::string>>
+        leafSymbolsOfMember;
+    for (size_t i = 0; i < result.codeLeaves.size(); i++) {
+        leafBySymbol[result.codeLeaves[i].symbol].push_back(i);
+        std::string owner = result.codeLeaves[i].owner;
+        size_t lt = owner.find('<');
+        if (lt != std::string::npos)
+            owner = owner.substr(0, lt);
+        std::string member = result.codeLeaves[i].member;
+        if (member.rfind("事件 ", 0) == 0)
+            member = member.substr(7);
+        leafSymbolsOfMember[ReachFront::memberKey(owner, member)]
+            .push_back(result.codeLeaves[i].symbol);
+    }
+    std::map<std::string, std::vector<std::string>> subclasses;
+    for (const auto& cls : program.classes)
+        if (cls.hasBase && byName.count(cls.base.name))
+            subclasses[cls.base.name].push_back(cls.name);
+
+    std::vector<char> nodeLive(nodeCount, 0);
+    std::vector<char> memberLive(members.size(), 0);
+    std::set<std::string> dispatchedSlots;
+    std::vector<uint32_t> nodeWork;
+    std::vector<std::string> classWork;
+    std::vector<size_t> memberWork;
+    std::function<void(uint32_t)> rootNode =
+        [&](uint32_t id) {
+            if (!nodeLive[id]) {
+                nodeLive[id] = 1;
+                nodeWork.push_back(id);
+            }
+        };
+    std::function<void(const std::string&)> rootSymbol =
+        [&](const std::string& name) {
+            auto it = bySymbol.find(name);
+            if (it != bySymbol.end())
+                for (uint32_t id : it->second) rootNode(id);
+        };
+    std::function<void(size_t)> rootMember = [&](size_t i) {
+        if (!memberLive[i]) {
+            memberLive[i] = 1;
+            memberWork.push_back(i);
+        }
+    };
+    std::function<void(const std::string&)> rootClass =
+        [&](const std::string& name) {
+            std::string base = name;
+            size_t lt = base.find('<');
+            if (lt != std::string::npos)
+                base = base.substr(0, lt);
+            if (byName.count(base) &&
+                reach.liveClasses.insert(base).second)
+                classWork.push_back(base);
+        };
+    auto rootMemberSymbols = [&](const MemberInfo& info) {
+        std::string base = methodSymbolFor(info.owner, info.name);
+        rootSymbol(base);
+        for (int arity = 0; arity <= 12; arity++)
+            rootSymbol(base + "_" + std::to_string(arity));
+        std::string prefix = "__aster_cn_method_" +
+            aster::cnMangleSymbolPart(info.owner);
+        rootSymbol(prefix + "_get_" +
+                   aster::cnMangleSymbolPart(info.name));
+        rootSymbol(prefix + "_set_" +
+                   aster::cnMangleSymbolPart(info.name));
+        rootSymbol(prefix + "_event_" +
+                   aster::cnMangleSymbolPart(info.name));
+        for (int suffix = 0; suffix <= 4; suffix++)
+            rootSymbol(prefix + "_event_" +
+                       aster::cnMangleSymbolPart(info.name) +
+                       "_" + std::to_string(suffix));
+        rootSymbol("__aster_cn_class_thunk_" +
+                   aster::cnMangleSymbolPart(info.owner) + "_" +
+                   aster::cnMangleSymbolPart(info.name));
+    };
+
+    // Seed roots.
+    rootClass(eventOwner);
+    rootSymbol(eventSymbol);
+    for (const auto& handler : result.eventHandlers)
+        if (handler.ownerClass == eventOwner)
+            rootSymbol(handler.symbol);
+    std::set<std::string> wholeSurface;
+    for (const auto& name : peerClassNames) {
+        rootClass(name);
+        wholeSurface.insert(name);
+    }
+    for (const auto& name : fragmentOwners) {
+        rootClass(name);
+        wholeSurface.insert(name);
+    }
+    if (!applicationBinary.empty()) {
+        std::string simple = applicationBinary;
+        size_t slash = simple.rfind('/');
+        if (slash != std::string::npos)
+            simple = simple.substr(slash + 1);
+        rootClass(simple);
+        wholeSurface.insert(simple);
+    }
+    // Classes named by extra_java / manifest references: match
+    // peer binary names (package/p/P<hex>) back to .t classes.
+    if (!extraRefBinaries.empty()) {
+        std::string packageBinary = packageName;
+        for (auto& c : packageBinary)
+            if (c == '.') c = '/';
+        std::set<std::string> wanted(extraRefBinaries.begin(),
+                                     extraRefBinaries.end());
+        for (const auto& cls : program.classes) {
+            std::string binary = p7PeerBinary(
+                packageBinary, cls.name, byName);
+            std::string holder = p7PeerBinary(
+                packageBinary, cls.name, byName, true);
+            if (wanted.count(binary) || wanted.count(holder))
+                rootClass(cls.name);
+        }
+    }
+    for (const auto& layout : result.layouts)
+        rootClass(layout.ownerClass);
+
+    // Fixpoint over nodes / classes / members.
+    while (!nodeWork.empty() || !classWork.empty() ||
+           !memberWork.empty()) {
+        while (!nodeWork.empty()) {
+            uint32_t id = nodeWork.back();
+            nodeWork.pop_back();
+            for (uint32_t edge : edges[id]) rootNode(edge);
+            for (const auto& slot : nodeSlots[id])
+                if (dispatchedSlots.insert(slot).second) {
+                    // A dispatched vtable slot keeps the
+                    // same-name member of every live class.
+                    for (const auto& clsName : reach.liveClasses)
+                        for (size_t mi : membersOfClass[clsName])
+                            if (aster::cnMangleSymbolPart(
+                                    members[mi].name) == slot)
+                                rootMember(mi);
+                }
+            const std::string& symbol =
+                id < fnCount ? result.functions[id].name
+                             : result.globals[id - fnCount].name;
+            reach.liveSymbols.insert(symbol);
+            auto mit = memberBySymbol.find(symbol);
+            if (mit != memberBySymbol.end())
+                for (size_t mi : mit->second) rootMember(mi);
+            // Arity-suffixed method symbol.
+            size_t us = symbol.rfind('_');
+            if (us != std::string::npos &&
+                us + 1 < symbol.size() &&
+                symbol.find_first_not_of("0123456789",
+                                         us + 1) ==
+                    std::string::npos) {
+                auto ait =
+                    memberBySymbol.find(symbol.substr(0, us));
+                if (ait != memberBySymbol.end())
+                    for (size_t mi : ait->second)
+                        rootMember(mi);
+            }
+            auto lit = leafBySymbol.find(symbol);
+            if (lit != leafBySymbol.end())
+                for (size_t li : lit->second) {
+                    const auto& record = result.codeLeaves[li];
+                    std::string owner = record.owner;
+                    size_t lt = owner.find('<');
+                    if (lt != std::string::npos)
+                        owner = owner.substr(0, lt);
+                    rootClass(owner);
+                    std::string member = record.member;
+                    if (member.rfind("事件 ", 0) == 0)
+                        member = member.substr(7);
+                    for (size_t mi : membersByName[member])
+                        if (members[mi].owner == owner)
+                            rootMember(mi);
+                }
+            if (id < fnCount) {
+                const std::string& source =
+                    result.functions[id].sourceName;
+                if (byName.count(source)) rootClass(source);
+            } else {
+                const Global& g = result.globals[id - fnCount];
+                if (g.isString && !g.rawData.empty()) {
+                    std::string text(
+                        reinterpret_cast<const char*>(
+                            g.rawData.data()),
+                        g.rawData.size());
+                    if (!text.empty() && text.back() == '\0')
+                        text.pop_back();
+                    if (byName.count(text)) rootClass(text);
+                }
+            }
+        }
+        while (!classWork.empty()) {
+            std::string name = classWork.back();
+            classWork.pop_back();
+            const aster::TClassDecl& cls = *byName[name];
+            if (cls.hasBase) rootClass(cls.base.name);
+            rootSymbol("__aster_cn_new_class_" +
+                       aster::cnMangleSymbolPart(name));
+            rootSymbol("__aster_cn_init_class_" +
+                       aster::cnMangleSymbolPart(name));
+            std::string staticPrefix =
+                "__aster_cn_static_field_" +
+                aster::cnMangleSymbolPart(name) + "_";
+            for (const auto& kv : bySymbol)
+                if (kv.first.rfind(staticPrefix, 0) == 0)
+                    for (uint32_t id : kv.second) rootNode(id);
+            for (const auto& handler : result.eventHandlers)
+                if (handler.ownerClass == name)
+                    rootSymbol(handler.symbol);
+            bool whole = wholeSurface.count(name) > 0;
+            for (size_t mi : membersOfClass[name]) {
+                if (whole || members[mi].root)
+                    rootMember(mi);
+                else if (dispatchedSlots.count(
+                             aster::cnMangleSymbolPart(
+                                 members[mi].name)))
+                    rootMember(mi);
+            }
+        }
+        while (!memberWork.empty()) {
+            size_t mi = memberWork.back();
+            memberWork.pop_back();
+            const MemberInfo& info = members[mi];
+            rootClass(info.owner);
+            rootMemberSymbols(info);
+            for (const auto& type : info.typeNames)
+                rootClass(type);
+            // Overrides: same-name member in ancestors and
+            // subclasses of a live member is live (virtual
+            // dispatch / event subscription).
+            std::vector<std::string> kin;
+            const aster::TClassDecl* cur = byName[info.owner];
+            std::set<std::string> seen;
+            while (cur && cur->hasBase &&
+                   byName.count(cur->base.name) &&
+                   seen.insert(cur->name).second) {
+                kin.push_back(cur->base.name);
+                cur = byName[cur->base.name];
+            }
+            std::vector<std::string> stack = {info.owner};
+            while (!stack.empty()) {
+                std::string at = stack.back();
+                stack.pop_back();
+                for (const auto& sub : subclasses[at]) {
+                    kin.push_back(sub);
+                    stack.push_back(sub);
+                }
+            }
+            for (const std::string& clsName : kin) {
+                if (!reach.liveClasses.count(clsName)) continue;
+                for (size_t ki : membersOfClass[clsName])
+                    if (members[ki].name == info.name)
+                        rootMember(ki);
+            }
+            // Java text tokens: class names root classes,
+            // member names root same-name members of live
+            // classes.
+            if (!info.javaText.empty())
+                reachScanTokens(
+                    info.javaText,
+                    [&](const std::string& token) {
+                        if (byName.count(token))
+                            rootClass(token);
+                        auto nit = membersByName.find(token);
+                        if (nit != membersByName.end())
+                            for (size_t ni : nit->second)
+                                if (reach.liveClasses.count(
+                                        members[ni].owner))
+                                    rootMember(ni);
+                    });
+            // Placeholder symbols of this member's leaves.
+            auto lsit = leafSymbolsOfMember.find(
+                ReachFront::memberKey(info.owner, info.name));
+            if (lsit != leafSymbolsOfMember.end())
+                for (const auto& symbol : lsit->second)
+                    rootSymbol(symbol);
+        }
+    }
+
+    for (size_t i = 0; i < members.size(); i++)
+        if (memberLive[i])
+            reach.liveMembers.insert(ReachFront::memberKey(
+                members[i].owner, members[i].name));
+    for (const auto& record : result.codeLeaves) {
+        std::string owner = record.owner;
+        size_t lt = owner.find('<');
+        if (lt != std::string::npos)
+            owner = owner.substr(0, lt);
+        std::string member = record.member;
+        if (member.rfind("事件 ", 0) == 0)
+            member = member.substr(7);
+        if (!reach.classLive(owner) ||
+            !reach.memberLive(owner, member))
+            if (!reach.liveSymbols.count(record.symbol))
+                reach.deadLeafSymbols.insert(record.symbol);
+    }
+    // Fingerprints (overall + per class for fragment keys).
+    {
+        std::string material;
+        for (const auto& cls : program.classes) {
+            std::string classMat =
+                reach.liveClasses.count(cls.name) ? "live:"
+                                                  : "dead:";
+            std::set<std::string> names;
+            for (size_t mi : membersOfClass[cls.name])
+                if (memberLive[mi]) names.insert(members[mi].name);
+            for (const auto& n : names) {
+                classMat += n;
+                classMat += ',';
+            }
+            reach.classMaterial[cls.name] = classMat;
+            material += cls.name;
+            material += '=';
+            material += classMat;
+            material += ';';
+        }
+        reach.fingerprint = cacheHashHex(material);
+    }
+    return reach;
+}
+
 static P7DegradeResult p7DegradeLeaves(
         const aster::TProgram& program,
         const aster::binding::BindingTable& table,
         const std::string& packageName,
         const aster::TLoweringResult* lowering = nullptr,
         TApkCache* cache = nullptr,
-        const std::string& tableFingerprint = "") {
+        const std::string& tableFingerprint = "",
+        const ReachFront* reach = nullptr) {
     TApkTimer degradeTimer;
     P7DegradeResult out;
     if (lowering)
@@ -18947,6 +19709,12 @@ static P7DegradeResult p7DegradeLeaves(
             const std::shared_ptr<
                 aster::dex::TjSharedViewCache>& viewCache) {
             P7DegradeFragment frag;
+            // Reach-front: an unreachable class generates no
+            // leaf/member glue at all (its fragment is empty;
+            // peer auto-selection then never sees it).
+            if (reach && reach->active &&
+                !reach->classLive(cls.name))
+                return frag;
             // Per-fragment shared context pieces (cold-degrade2):
             // class imports, nested types and the owner's .t
             // fields were recomputed / deep-copied for every leaf
@@ -19039,9 +19807,69 @@ static P7DegradeResult p7DegradeLeaves(
                                (decl.nestedKind == "interface" ||
                                 decl.nestedKind == "enum" ||
                                 decl.nestedKind == "@interface"));
-            if (injectable) {
+            // Reach-front: unused @code members of a live
+            // class are not injected (constructors, class
+            // initializers and nested types always are: the
+            // peer class shape depends on them).
+            bool reachKeep = true;
+            if (reach && reach->active && injectable &&
+                decl.kind == aster::TJMemberKind::Method &&
+                !reach->memberLive(cls.name, decl.name)) {
+                // A @code method overriding a Java supertype /
+                // interface method (Comparator.compare and
+                // friends) is framework-dispatched: keep it
+                // even when no .t code names it. Name-level
+                // match over the model hierarchy, conservative.
+                reachKeep = false;
+                std::vector<std::string> stack;
+                auto modelIt = out.peers.find(ownerBinary);
+                if (modelIt != out.peers.end()) {
+                    if (!modelIt->second.superBinary.empty())
+                        stack.push_back(
+                            modelIt->second.superBinary);
+                    for (const auto& iface :
+                         modelIt->second.interfaces)
+                        stack.push_back(iface);
+                }
+                std::set<std::string> seen;
+                while (!stack.empty() && !reachKeep) {
+                    std::string binary = stack.back();
+                    stack.pop_back();
+                    if (!seen.insert(binary).second) continue;
+                    const aster::binding::ClassFile* sup =
+                        table.findClass(binary);
+                    if (!sup) continue;
+                    for (const auto& m : sup->methods)
+                        if (m.name == decl.name)
+                            reachKeep = true;
+                    if (!sup->superName.empty())
+                        stack.push_back(sup->superName);
+                    for (const auto& iface : sup->interfaces)
+                        stack.push_back(iface);
+                }
+                if (reachKeep) {
+                    injectDecls.push_back(decl);
+                    continue;
+                }
+            }
+            if (reach && reach->active &&
+                decl.kind != aster::TJMemberKind::Constructor &&
+                decl.kind != aster::TJMemberKind::StaticInit &&
+                decl.kind != aster::TJMemberKind::InstanceInit &&
+                decl.kind != aster::TJMemberKind::NestedClass) {
+                if (decl.kind == aster::TJMemberKind::Field) {
+                    reachKeep = false;
+                    for (const auto& d : decl.declarators)
+                        if (reach->memberLive(cls.name, d.name))
+                            reachKeep = true;
+                } else {
+                    reachKeep =
+                        reach->memberLive(cls.name, decl.name);
+                }
+            }
+            if (injectable && reachKeep) {
                 injectDecls.push_back(decl);
-            } else {
+            } else if (!injectable) {
                 result.total++;
                 result.categories["proxy-owner"]++;
                 result.failures.push_back(
@@ -19223,6 +20051,9 @@ static P7DegradeResult p7DegradeLeaves(
             if (member.kind == aster::TMemberKind::Method) {
                 const auto& method = member.method;
                 if (method.isOperator) continue;
+                if (reach && reach->active &&
+                    !reach->memberLive(cls.name, method.name))
+                    continue;
                 if (lowering) {
                     std::string key = cls.name + "." + method.name +
                         "@" + std::to_string(method.pos.line);
@@ -19321,6 +20152,9 @@ static P7DegradeResult p7DegradeLeaves(
                 else frag.singleLineTotal++;
             } else if (member.kind == aster::TMemberKind::Property) {
                 const auto& prop = member.property;
+                if (reach && reach->active &&
+                    !reach->memberLive(cls.name, prop.name))
+                    continue;
                 int n = countCodeStmts(prop.body);
                 int nb = countCodeBlocks(prop.body);
                 if (n == 0 && nb == 0) continue;
@@ -19431,6 +20265,14 @@ static P7DegradeResult p7DegradeLeaves(
             const aster::TCodeLeafRecord& record = *indexed.second;
             const int recordIndex = indexed.first;
             if (record.kind == "code-member") continue;
+            if (reach && reach->active &&
+                !reach->liveSymbols.count(record.symbol)) {
+                std::string reachMember = record.member;
+                if (reachMember.rfind("事件 ", 0) == 0)
+                    reachMember = reachMember.substr(7);
+                if (!reach->memberLive(cls.name, reachMember))
+                    continue;
+            }
             std::string owner = record.owner;
             size_t lt = owner.find('<');
             if (lt != std::string::npos)
@@ -19935,6 +20777,14 @@ static P7DegradeResult p7DegradeLeaves(
                     cls.name + "|" + std::to_string(occ) + "|" +
                     mapsFingerprint + "|" + tableFingerprint +
                     (lowering ? "|lowering" : "|nolowering");
+                if (reach && reach->active) {
+                    auto rmit =
+                        reach->classMaterial.find(cls.name);
+                    material += "|reach:" +
+                        (rmit == reach->classMaterial.end()
+                             ? std::string("?")
+                             : rmit->second);
+                }
                 std::string ownHash =
                     cache->fileHash(cls.sourceFile);
                 if (ownHash.empty()) cacheable = false;
@@ -20738,7 +21588,8 @@ static std::vector<P7Peer> p7DerivePeers(
         const P7DegradeResult& degrade, bool autoPeers,
         std::vector<P7DeriveDelta>* deltaOut = nullptr,
         size_t* appendedOut = nullptr,
-        std::vector<std::string>* erasedOut = nullptr) {
+        std::vector<std::string>* erasedOut = nullptr,
+        const ReachFront* reach = nullptr) {
     const size_t fnCountAtEntry = result.functions.size();
     std::set<size_t> rewrittenIndices;
     std::vector<P7Peer> peers;
@@ -20901,6 +21752,42 @@ static std::vector<P7Peer> p7DerivePeers(
                 if (!out.empty()) return out;
             }
             return memberName;
+        };
+        // Reach-front: unused members of a live peer generate
+        // no forwarding/accessor/trap glue. Explicit peers keep
+        // their whole surface; a member overriding a Java
+        // supertype/interface method always forwards (the
+        // framework may dispatch it), as do virtual/event/
+        // default-event roots (already live in the reach set).
+        auto reachMember = [&](const std::string& memberName) {
+            return !reach || !reach->active || isExplicit ||
+                   reach->memberLive(tName, memberName);
+        };
+        auto isJavaOverride = [&](const std::string& dexName,
+                                  const std::string& descriptor) {
+            std::vector<std::string> stack;
+            if (!peer.superBinary.empty())
+                stack.push_back(peer.superBinary);
+            for (const auto& iface : peer.spec.interfaces)
+                stack.push_back(iface);
+            std::set<std::string> seen;
+            while (!stack.empty()) {
+                std::string binary = stack.back();
+                stack.pop_back();
+                if (!seen.insert(binary).second) continue;
+                const aster::binding::ClassFile* cls =
+                    table.findClass(binary);
+                if (!cls) continue;
+                for (const auto& m : cls->methods)
+                    if (m.name == dexName &&
+                        m.descriptor == descriptor)
+                        return true;
+                if (!cls->superName.empty())
+                    stack.push_back(cls->superName);
+                for (const auto& iface : cls->interfaces)
+                    stack.push_back(iface);
+            }
+            return false;
         };
         // Degraded leaves first: real DEX bodies + glue records.
         for (size_t leafIdx : leavesByOwner[tName]) {
@@ -21148,6 +22035,7 @@ static std::vector<P7Peer> p7DerivePeers(
                 if (member.kind == aster::TMemberKind::Field) {
                     const auto& field = member.field;
                     if (!field.hasType) continue;
+                    if (!reachMember(field.name)) continue;
                     // Proxy holder carries only static members.
                     if (isProxy && !field.isConst &&
                         !p7HasAnn(field.annotations, "静态"))
@@ -21415,6 +22303,9 @@ static std::vector<P7Peer> p7DerivePeers(
                         member.kind == aster::TMemberKind::Method
                             ? outputNameFor(name)
                             : name;
+                    if (!reachMember(name) &&
+                        !isJavaOverride(dexName, descriptor))
+                        continue;
                     if (dexMethodKeys.count({dexName, descriptor})) {
                         if (!isLeafBody)
                             noteSkip("method " + name +
@@ -21562,6 +22453,8 @@ static std::vector<P7Peer> p7DerivePeers(
                             }
                             for (const auto& declarator :
                                  jm.declarators) {
+                                if (!reachMember(declarator.name))
+                                    continue;
                                 std::string d = desc;
                                 for (int i = 0;
                                      i < declarator.arrayDims; i++)
@@ -21659,6 +22552,11 @@ static std::vector<P7Peer> p7DerivePeers(
                             if (name == "<init>" &&
                                 descriptor == "()V")
                                 continue;  // generated peer ctor
+                            if (jm.kind ==
+                                    aster::TJMemberKind::Method &&
+                                !reachMember(jm.name) &&
+                                !isJavaOverride(name, descriptor))
+                                continue;
                             if (!dexMethodKeys
                                      .insert({name, descriptor})
                                      .second)
@@ -22395,6 +23293,18 @@ static std::vector<P7Peer> p7DerivePeers(
             for (const P7LeafGlue& glue : peer.leafGlues)
                 if (glue.synthetic)
                     degradedSymbols.insert(glue.placeholderSymbol);
+        // Reach-front filtered-out leaves keep their
+        // placeholder external declaration, exactly like a
+        // leaf that failed to degrade: bootstrap closure
+        // leaf-materialises weak bodies (vtable thunks,
+        // candidate glue) that may still call the placeholder,
+        // and erasing the declaration left those bodies with
+        // an undeclared function (check-t-apk-cache many-file
+        // fixture, check-placeholders demo). The trap/stub
+        // definition is joint-GC pruned when unreferenced, so
+        // no dead glue ships; only the degrade/derive work is
+        // skipped, which is the point of the front pass.
+        (void)reach;
         for (const auto& record : result.codeLeaves) {
             if (record.kind != "single-line" &&
                 record.kind != "single-code" &&
@@ -26732,6 +27642,7 @@ static int runBuildTApk(int argc,char**argv){
     // member pruning are default-on like gc-sections/dex-gc,
     // each with an opt-out for inspection builds.
     bool exportAll=false,keepDexDebug=false,noMemberGc=false;
+    bool noReachFront=false;
     // Default compression (2026-12-14): deflate ZIP entries +
     // extractNativeLibs=true; --no-compress restores all-STORED.
     bool compress=true;
@@ -26754,7 +27665,7 @@ static int runBuildTApk(int argc,char**argv){
     std::string cacheDir;
     std::vector<std::string> files,cliDeps,cliDepsCompileOnly,peerClassNames;
     bool peerAuto=true;
-    auto usage=[&](){std::cerr<<"aster build-t-apk: usage: aster build-t-apk [--carrier activity|native] --package <dotted.package> [--label <label>] [--so-name <name>] [--min-sdk N] [--target-sdk N] [--android-jar <path>] [--dependency <jar|aar|dir>]... [--dependency-compile-only <path>]... [--d8|--no-d8] [--debuggable] [--runtime-dir <dir>] [--no-runtime] [--placeholder-externals] [--peer-class <类名>]... [--no-peer-auto] [--no-gc-sections] [--no-strip] [--no-dex-gc] [--export-all] [--keep-dex-debug] [--no-member-gc] [--compress|--no-compress] [--sign-schemes 1,2,3] [--debug-log] [--no-ondemand-pack] [--size-report <path>] [--dev-hotpatch] [--patch-so-only] [--no-cache] [--cache-dir <dir>] <file.t>... -o <output.apk>\n";return 2;};
+    auto usage=[&](){std::cerr<<"aster build-t-apk: usage: aster build-t-apk [--carrier activity|native] --package <dotted.package> [--label <label>] [--so-name <name>] [--min-sdk N] [--target-sdk N] [--android-jar <path>] [--dependency <jar|aar|dir>]... [--dependency-compile-only <path>]... [--d8|--no-d8] [--debuggable] [--runtime-dir <dir>] [--no-runtime] [--placeholder-externals] [--peer-class <类名>]... [--no-peer-auto] [--no-gc-sections] [--no-strip] [--no-dex-gc] [--export-all] [--keep-dex-debug] [--no-member-gc] [--no-reach-front] [--compress|--no-compress] [--sign-schemes 1,2,3] [--debug-log] [--no-ondemand-pack] [--size-report <path>] [--dev-hotpatch] [--patch-so-only] [--no-cache] [--cache-dir <dir>] <file.t>... -o <output.apk>\n";return 2;};
     for(int i=2;i<argc;++i){std::string a=argv[i];
         auto need=[&](std::string& dst)->bool{if(i+1>=argc)return false;dst=argv[++i];return true;};
         if(a=="-h"||a=="--help"){std::cout<<"aster build-t-apk: build a .t (Tiecode) program into a signed APK on the 安卓窗口 (activity) or 安卓原生窗口 (native) carrier.\n";return usage()==2?0:0;}
@@ -26785,6 +27696,7 @@ static int runBuildTApk(int argc,char**argv){
         else if(a=="--export-all")exportAll=true;
         else if(a=="--keep-dex-debug")keepDexDebug=true;
         else if(a=="--no-member-gc")noMemberGc=true;
+        else if(a=="--no-reach-front")noReachFront=true;
         else if(a=="--compress")compress=true;
         else if(a=="--no-compress")compress=false;
         else if(a=="--sign-schemes"){if(!need(signSchemes))return usage();}
@@ -28329,9 +29241,74 @@ static int runBuildTApk(int argc,char**argv){
         material+="|extra-java:"+extraJavaKey;
         tableFingerprint=cacheHashHex(material);
     }
+    // Reach-front: symbol-level reachability before degrade /
+    // derive / bootstrap, so unused classes/methods/fields
+    // generate no glue. Inspection modes and dev hot-patch
+    // keep the whole-library shape, exactly like the
+    // bootstrap materialise-all gate.
+    ReachFront reach;
+    {
+        std::vector<std::string> fragmentOwners;
+        for (const auto& fragment : decl.fragments)
+            if (!fragment.owner.empty())
+                fragmentOwners.push_back(fragment.owner);
+        std::vector<std::string> extraRefBinaries;
+        for (const auto& cls : extraJava.classes) {
+            extraRefBinaries.push_back(cls.superName);
+            for (const auto& iface : cls.interfaces)
+                extraRefBinaries.push_back(iface);
+            auto scanDesc = [&](const std::string& desc) {
+                for (size_t i = 0; i < desc.size(); i++)
+                    if (desc[i] == 'L') {
+                        size_t end = desc.find(';', i);
+                        if (end != std::string::npos)
+                            extraRefBinaries.push_back(
+                                desc.substr(i + 1, end - i - 1));
+                    }
+            };
+            for (const auto& field : cls.fields)
+                scanDesc(field.type);
+            for (const auto& method : cls.methods) {
+                scanDesc(method.descriptor);
+                for (const auto& fix : method.fixups)
+                    scanDesc(fix.owner);
+            }
+        }
+        std::string applicationBinary = decl.applicationName;
+        for (auto& c : applicationBinary)
+            if (c == '.') c = '/';
+        bool gatesOk = peerAuto && !noGcSections && !noDexGc &&
+                       !noMemberGc && !exportAll && !noStrip &&
+                       !devHotpatch && !noReachFront;
+        reach = computeReachFront(
+            merged, result, peerClassNames, fragmentOwners,
+            applicationBinary, extraRefBinaries, packageName,
+            gatesOk,
+            noReachFront ? "--no-reach-front"
+                         : "inspection/dev mode");
+        if (reach.active)
+            std::cerr << "aster build-t-apk: reach-front entry "
+                      << reach.entryOwner << " classes "
+                      << reach.liveClasses.size() << "/"
+                      << reach.totalClasses << " members "
+                      << reach.liveMembers.size() << "/"
+                      << reach.totalMembers << " symbols "
+                      << reach.liveSymbols.size() << "/"
+                      << (result.functions.size() +
+                          result.globals.size())
+                      << " (virtual/event/default-event roots "
+                         "kept)\n";
+        else
+            std::cerr << "aster build-t-apk: reach-front "
+                         "inactive ("
+                      << reach.inactiveReason
+                      << "); whole-library degrade\n";
+    }
+    tapkTimer.mark("reach-front");
     P7DegradeResult degrade=p7DegradeLeaves(
         merged,table,packageName,&result,
-        tapkCache.enabled?&tapkCache:nullptr,tableFingerprint);
+        tapkCache.enabled?&tapkCache:nullptr,tableFingerprint,
+        &reach);
     std::cerr<<"aster build-t-apk: synthetic mixed/event leaves degraded "
              <<degrade.syntheticDegraded<<"/"<<degrade.syntheticTotal<<"\n";
     std::cerr<<"aster build-t-apk: single-line code leaves degraded "
@@ -28374,6 +29351,8 @@ static int runBuildTApk(int argc,char**argv){
             cacheSer(kw,peerClassNames);
             kw.str(packageName);
             kw.boolean(peerAuto);
+            kw.str(reach.active ? reach.fingerprint
+                                : std::string("reach-off"));
             kw.str(tableFingerprint);
             kw.str(degrade.programSignatureFingerprint.empty()
                        ? p7ProgramSignatureFingerprint(merged)
@@ -28527,7 +29506,8 @@ static int runBuildTApk(int argc,char**argv){
                                     deriveKey.empty()
                                         ?nullptr:&appendedCount,
                                     deriveKey.empty()
-                                        ?nullptr:&erased);
+                                        ?nullptr:&erased,
+                                    &reach);
             }catch(...){
                 std::cerr.rdbuf(oldCerr);
                 std::cerr<<captured.str();
@@ -29605,6 +30585,17 @@ static int runBuildTApk(int argc,char**argv){
             // frame memset resolves from libc; kept external for
             // the link, which still fails closed if one is
             // missing.
+            keptFunctions.push_back(std::move(fn));
+            continue;
+        }
+        if(fn.external&&reach.active&&
+           reach.deadLeafSymbols.count(fn.name)){
+            // Reach-front filtered leaf: declaration kept so
+            // leaf-materialised weak bodies still compile; the
+            // placeholder itself is dead code, joint-GC pruned
+            // when unreferenced, and must not trip the
+            // unresolved-external gate (it was never going to
+            // be degraded -- that is the front pass's point).
             keptFunctions.push_back(std::move(fn));
             continue;
         }
