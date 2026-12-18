@@ -88,13 +88,47 @@
 #      and requires the exact Toast text; the pre-fix
 #      binary's .so crashes with no Toast at GLOBAL_BASE=0
 #      (ASTER_OLD_KNOWNREF below).
+#   9. Object-array Toast, second device round (2026-12-18:
+#      exact .so, both carriers, passes the section-8 fake-JNI
+#      carrier run, yet the expected long Toast still never
+#      appeared on device, no crash). The remaining
+#      device-only divergences in the registration path:
+#      joint member-gc rooted the holder's static Toast leaf
+#      but pruned its generated <init>()V (the only defined
+#      class in the package with no instance-initialization
+#      method; the peer's constructor survived only because
+#      p7_create roots it explicitly); p7_fill_common stored
+#      pointers to its two stack parse buffers in the global
+#      RegisterNatives table, so every entry aliased the last
+#      name/signature parsed and all of them dangled into a
+#      dead frame once it returned; p7_register_common
+#      published the class slot only after RegisterNatives,
+#      so a <clinit> nativeRegister re-entry during
+#      registration re-ran the whole sequence and overwrote
+#      the table under the outer call; and the
+#      p4_find_class classloader fallback dotted an array
+#      descriptor into "[Ljava.lang.Object;", which
+#      loadClass cannot resolve, so an IsInstanceOf
+#      Object[] probe whose raw FindClass failed answered
+#      false and the conversion failed closed. Fix: root
+#      <init>()V for every peer with a kept leaf glue, copy
+#      fill name/signature into owned td_alloc storage,
+#      publish the class slot before RegisterNatives
+#      (cleared again on failure), and resolve array
+#      descriptors in the fallback through
+#      Class.forName(name, false, loader). Host assertion:
+#      independent DEX parse (section 9) requires every
+#      defined class in the section-7 packages, both
+#      carriers, to carry <init>()V; the pre-fix binary's
+#      holder class has none (ASTER_OLD_OBJARRAY2 below).
 # Env: ASTER (default build/aster; built under flock if
 # missing), ASTER_OLD (optional pre-fix binary for 1-4),
 # ASTER_OLD_CTX (optional pre-Context-fix binary for 5),
 # ASTER_OLD_ISINST (optional pre-round-3 binary for 6),
 # ASTER_OLD_OBJARRAY (optional pre-array-crossing binary
 # for 7), ASTER_OLD_KNOWNREF (optional pre-registry-fix
-# binary for 8).
+# binary for 8), ASTER_OLD_OBJARRAY2 (optional pre-fix
+# binary for 9).
 set -eu
 # Release log strip (R10) removes diagnostic log strings by
 # default; this suite asserts on them as host-visible evidence
@@ -920,6 +954,98 @@ else
     echo "SKIP: fake-jni object-array run (aarch64 gcc/qemu/sysroot missing)"
 fi
 
+# --- 9. defined classes carry <init>()V (holder ctor root) -------
+cat > "$WORK/check-init-dex.py" <<'PYEOF10'
+import struct, sys, zipfile
+# Independent DEX parse (DEX format spec): every defined class
+# must carry a <init>()V direct method. The pre-fix joint
+# member-gc pruned the static holder's constructor (only its
+# static Toast leaf was rooted), leaving a defined class with
+# no instance-initialization method at all.
+z = zipfile.ZipFile(sys.argv[1])
+dex = z.read("classes.dex")
+def u32(o): return struct.unpack_from("<I", dex, o)[0]
+def uleb(o):
+    r = 0; s = 0
+    while True:
+        b = dex[o]; o += 1
+        r |= (b & 0x7f) << s
+        if not (b & 0x80): return r, o
+        s += 7
+string_ids_off = u32(60)
+type_ids_off = u32(68)
+proto_ids_off = u32(76)
+method_ids_off = u32(92)
+class_defs_size, class_defs_off = u32(96), u32(100)
+def string_at(idx):
+    off = u32(string_ids_off + 4 * idx)
+    _utf16_len, p = uleb(off)
+    end = dex.index(b"\0", p)
+    return dex[p:end].decode("utf-8", "replace")
+def type_at(idx):
+    return string_at(u32(type_ids_off + 4 * idx))
+def proto_at(idx):
+    o = proto_ids_off + 12 * idx
+    return_type = type_at(u32(o + 4))
+    params_off = u32(o + 8)
+    params = []
+    if params_off:
+        size = u32(params_off)
+        for i in range(size):
+            tidx = struct.unpack_from(
+                "<H", dex, params_off + 4 + 2 * i)[0]
+            params.append(type_at(tidx))
+    return "(" + "".join(params) + ")" + return_type
+def method_at(idx):
+    o = method_ids_off + 8 * idx
+    class_idx, proto_idx = struct.unpack_from("<HH", dex, o)
+    name_idx = u32(o + 4)
+    return type_at(class_idx), string_at(name_idx), proto_at(proto_idx)
+missing = []
+for ci in range(class_defs_size):
+    o = class_defs_off + 32 * ci
+    cls = type_at(u32(o))
+    class_data_off = u32(o + 24)
+    methods = []
+    if class_data_off:
+        p = class_data_off
+        static_fields, p = uleb(p)
+        instance_fields, p = uleb(p)
+        direct_methods, p = uleb(p)
+        virtual_methods, p = uleb(p)
+        for _ in range(static_fields + instance_fields):
+            _idx_diff, p = uleb(p); _access, p = uleb(p)
+        idx = 0
+        for _ in range(direct_methods):
+            diff, p = uleb(p); idx += diff
+            _access, p = uleb(p); _code, p = uleb(p)
+            methods.append(method_at(idx))
+        idx = 0
+        for _ in range(virtual_methods):
+            diff, p = uleb(p); idx += diff
+            _access, p = uleb(p); _code, p = uleb(p)
+            methods.append(method_at(idx))
+    names = [(name, desc) for _cls, name, desc in methods]
+    print(cls, names)
+    if ("<init>", "()V") not in names:
+        missing.append(cls)
+assert not missing, \
+    "defined class(es) without <init>()V: %s" % missing
+print("all defined classes carry <init>()V")
+PYEOF10
+for carrier in activity native; do
+    python3 "$WORK/check-init-dex.py" \
+        "$WORK/object-array-$carrier.apk" \
+        > "$WORK/check-init-$carrier.out" 2>&1 \
+        || { cat "$WORK/check-init-$carrier.out"; \
+             fail "defined-class <init> $carrier"; }
+    grep -q "all defined classes carry <init>()V" \
+        "$WORK/check-init-$carrier.out" \
+        || { cat "$WORK/check-init-$carrier.out"; \
+             fail "defined-class <init> PASS line $carrier"; }
+    pass "every defined class carries <init>()V ($carrier)"
+done
+
 # --- old-fail ---------------------------------------------------------
 if [ -n "${ASTER_OLD:-}" ]; then
     if "$ASTER_OLD" build-t --so "$WORK/await-void.t" \
@@ -1085,5 +1211,31 @@ PYEOF9
     else
         echo "SKIP: old known-ref fake-jni run (harness not built)"
     fi
+fi
+
+# --- old-fail: holder <init> root (pre-fix binary) --------------------
+if [ -n "${ASTER_OLD_OBJARRAY2:-}" ]; then
+    for carrier in activity native; do
+        "$ASTER_OLD_OBJARRAY2" build-t-apk --carrier $carrier \
+            --export-all --placeholder-externals \
+            --runtime-dir "$REPO/src/runtime" \
+            --package com.example.objectarray --label objectarray \
+            --so-name tpl "$WORK/object-array.t" \
+            -o "$WORK/object-array-initold-$carrier.apk" \
+            > "$WORK/object-array-initold-$carrier.out" 2>&1 \
+            || { cat "$WORK/object-array-initold-$carrier.out"; \
+                 fail "old holder-init build $carrier"; }
+        if python3 "$WORK/check-init-dex.py" \
+                "$WORK/object-array-initold-$carrier.apk" \
+                > "$WORK/check-init-old-$carrier.out" 2>&1; then
+            cat "$WORK/check-init-old-$carrier.out"
+            fail "old holder class must lack <init>()V ($carrier)"
+        fi
+        grep -q "without <init>()V" \
+            "$WORK/check-init-old-$carrier.out" \
+            || { cat "$WORK/check-init-old-$carrier.out"; \
+                 fail "old holder-init failure shape $carrier"; }
+    done
+    pass "old-fail: static holder class has no <init>()V on pre-fix binary (both carriers)"
 fi
 echo "check-template-fix: ALL PASS"
