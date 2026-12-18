@@ -49,6 +49,21 @@
 #      OLD_P7_EXTRA_NATIVE_APK set, the archived device-failed
 #      packages must show the bracketed DEX string and judge
 #      FAIL (old-fail).
+#  10. Device-fix regression (2026-12-18 TD-P7G FAIL score=-6,
+#      extra/dep/order/result/worker/resume/fail/msg all true):
+#      the peer RegisterNatives fill copied each "name|sig"
+#      blob segment into one pair of stack buffers and stored
+#      those two addresses in every JNINativeMethod entry, so
+#      all entries aliased the last name/signature and only
+#      that method bound; the selftest's first field-accessor
+#      get (nativeGet顺序码) threw UnsatisfiedLinkError (-6).
+#      JNINativeMethod name/signature must be distinct
+#      NUL-terminated strings alive at RegisterNatives time:
+#      the new demo .so must carry NUL-separated name\0sig\0
+#      pairs for every 扩展盒 native method and no pipe-packed
+#      form. With OLD_P7_EXTRA_*_APK set, the archived
+#      device-failed packages must show the pipe form and no
+#      NUL pair (old-fail).
 # Env: ASTER, ASTER_OLD, P7_DEMO_OUT,
 #      OLD_P7_EXTRA_ACTIVITY_APK, OLD_P7_EXTRA_NATIVE_APK.
 set -eu
@@ -553,6 +568,55 @@ for path in sys.argv[3:5]:
 print("long-text probe judgment check ok")
 PYEOF
 pass "long-text probe exact (new PASS / old FAIL / mutant FAIL)"
+
+echo "== device-fix: RegisterNatives name/sig distinct NUL strings =="
+python3 - "$WORK/p7-extra-activity.apk" \
+    "$WORK/p7-extra-native.apk" \
+    "${OLD_P7_EXTRA_ACTIVITY_APK:-}" \
+    "${OLD_P7_EXTRA_NATIVE_APK:-}" <<'PYEOF' || fail "register blob assertions"
+import sys, zipfile
+# Every native method of the demo peer 扩展盒 (accessors for
+# its five int fields, the two forwarded .t methods, and
+# nativeRelease): each must ride the registration blob as its
+# own NUL-terminated name\0signature\0 pair, because
+# JNINativeMethod entries point straight into the blob. The
+# pipe-packed form is the device-failed shape: segments were
+# copied into shared stack buffers, every entry aliased the
+# last pair, and nativeGet顺序码 stayed unbound (score=-6).
+PAIRS = [("nativeRelease", "(J)V")]
+for field in ("顺序码", "放行标志", "工作线程标记",
+              "恢复线程标记", "结果值"):
+    PAIRS.append(("nativeGet" + field, "()I"))
+    PAIRS.append(("nativeSet" + field, "(I)V"))
+PAIRS.append(("记录", "(I)V"))
+PAIRS.append(("同步计算", "(I)I"))
+def so_of(path):
+    z = zipfile.ZipFile(path)
+    return b"".join(z.read(n) for n in z.namelist()
+                    if n.endswith(".so"))
+def nul_pairs(so):
+    return [(name, sig) for name, sig in PAIRS
+            if (name + "\0" + sig + "\0").encode() in so]
+def pipe_pairs(so):
+    return [(name, sig) for name, sig in PAIRS
+            if (name + "|" + sig).encode() in so]
+for path in sys.argv[1:3]:
+    so = so_of(path)
+    assert nul_pairs(so) == PAIRS, (path, nul_pairs(so))
+    assert pipe_pairs(so) == [], (path, pipe_pairs(so))
+    print(path, "register blob: %d distinct NUL name/sig pairs, "
+          "no pipe form" % len(PAIRS))
+for path in sys.argv[3:5]:
+    if not path:
+        continue
+    so = so_of(path)
+    assert pipe_pairs(so), (path, "old pipe blob missing")
+    assert nul_pairs(so) != PAIRS, (path, nul_pairs(so))
+    print(path, "archived old package pipe blob, "
+          "registration aliases last pair (old-fail)")
+print("register blob check ok")
+PYEOF
+pass "RegisterNatives blob distinct NUL pairs (new PASS / old FAIL)"
 
 DEXDUMP="$HOME/workspace/aster-tiecode-plugin/tools/android-14/dexdump"
 if [ -x "$DEXDUMP" ]; then
