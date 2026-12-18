@@ -1,6 +1,6 @@
 #!/bin/sh
 # P7e check: @嵌入式代码 true semantics + event true dispatch.
-#   1. 77-file program: placeholder ceiling 13 (P7g; 145 at P7f) (P7e 148, P7d 574; P7f member tFields fix),
+#   1. 77-file program: placeholder ceiling 5 (placeholder-clear; 13 at P7g, 145 at P7f) (P7e 148, P7d 574; P7f member tFields fix),
 #      embedded-inline=37 (paired 24 + caller 3 + variable 7 +
 #      type-splice expression 3; forms expression=39
 #      paired-block=24 caller-context=3 variable-reference=7),
@@ -72,7 +72,7 @@ if [ ! -x "$ASTER" ]; then
         src/binding/binding_table.cpp src/binding/d8_convert.cpp \
         src/binding/sha256.cpp src/manifest/xml.cpp \
         src/manifest/axml.cpp src/manifest/manifest.cpp \
-        src/manifest/aar_manifest.cpp src/verify/apk_dex_verify.cpp \
+        src/manifest/aar_manifest.cpp src/verify/apk_dex_verify.cpp src/resources/aar_resources.cpp \
         -o "$ASTER"
 fi
 pass() { echo "PASS: $1"; }
@@ -109,24 +109,24 @@ assert m, "embedded counts missing"
  lambda_classes, synthetic, synthetic_total, inline,
  form_expr, form_paired, form_caller, form_var) = \
     map(int, m.groups())
-assert placeholder <= 13, placeholder
+assert placeholder <= 5, placeholder
 assert (total, block_total) == (1885, 814), (total, block_total)
-assert degraded >= 1875, degraded
-assert block_degraded >= 807, block_degraded
+assert degraded >= 1878, degraded
+assert block_degraded >= 813, block_degraded
 assert degraded_ext >= 3126, degraded_ext
 assert member_injected >= 689 and member_total == 700
 assert synthetic_total == 242, synthetic_total
-assert synthetic >= 233, synthetic
+assert synthetic >= 240, synthetic
 assert inline == 37, inline
 assert (form_expr, form_paired, form_caller, form_var) == \
     (39, 24, 3, 7), (form_expr, form_paired, form_caller, form_var)
 for line, ceilings in (
     ("code-leaf-categories", {
         "signature": 5, "unresolved-method": 2,
-        "unresolved-name": 3}),
+        "unresolved-name": 0}),
     ("code-block-categories", {
-        "t-field": 1, "unresolved-method": 1,
-        "unresolved-name": 2, "write-back-multi": 3}),
+        "t-field": 0, "unresolved-method": 0,
+        "unresolved-name": 1, "write-back-multi": 0}),
 ):
     cm = re.search(r"^" + line + r" (.*)$", text, re.M)
     assert cm, line + " missing"
@@ -271,8 +271,10 @@ for path in sys.argv[1:]:
                    # submit machinery linked: log strings,
                    # deep-gc hides internal symbol names
                    b"p7 submit: no JNIEnv",
-                   # slim6: per-kind submit, no dispatcher
-                   b"g_p7_submit_env",
+                   # slim6: per-kind submit, no dispatcher;
+                   # internal symbol names are hidden by
+                   # deep-gc, assert the submit log string
+                   b"p7 submit thread start",
                    b"p4 show: activity captured as global ref",
                    # slim6: leaf log prefix composed by the
                    # shared descriptor helper

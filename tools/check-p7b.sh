@@ -45,7 +45,7 @@ set -eu
 # default; this suite asserts on them as host-visible evidence
 # the helpers were emitted and kept, so build with them.
 export ASTER_DEBUG_LOG=1
-# P7e: placeholder ceiling 13 (P7g; 145 at P7f) (148 at P7e, 574 at P7d; P7f member tFields fix); leaf/block totals
+# P7e: placeholder ceiling 5 (placeholder-clear; 13 at P7g, 145 at P7f) (148 at P7e, 574 at P7d; P7f member tFields fix); leaf/block totals
 # grew (1845->1997, 756->819) because synthetic mixed/event/
 # nested/operator code records now enter the inventory instead
 # of being uncounted shapes; degraded floors rose with them.
@@ -74,7 +74,7 @@ if [ ! -x "$ASTER" ]; then
         src/binding/binding_table.cpp src/binding/d8_convert.cpp \
         src/binding/sha256.cpp src/manifest/xml.cpp \
         src/manifest/axml.cpp src/manifest/manifest.cpp \
-        src/manifest/aar_manifest.cpp src/verify/apk_dex_verify.cpp \
+        src/manifest/aar_manifest.cpp src/verify/apk_dex_verify.cpp src/resources/aar_resources.cpp \
         -o "$ASTER"
 fi
 pass() { echo "PASS: $1"; }
@@ -99,7 +99,7 @@ assert m, "degradation counts missing"
 placeholder, degraded, total, degraded_ext = map(int, m.groups())
 assert total == 1885, total  # P7g: extra_java real peers reclassify leaves
 assert degraded >= 1875, degraded
-assert placeholder <= 13, placeholder
+assert placeholder <= 5, placeholder
 assert degraded_ext >= 3126, degraded_ext
 cm = re.search(r"^code-leaf-categories (.*)$", text, re.M)
 assert cm, "categories line missing"
@@ -114,7 +114,7 @@ ceilings = {
     "ambiguous-overload": 0, "class-level": 0, "conversion": 0,
     "fragment": 0, "hash-ref": 0, "mixed-body": 0,
     "signature": 5, "try": 0, "unresolved-field": 0,
-    "unresolved-method": 2, "unresolved-name": 3,
+    "unresolved-method": 2, "unresolved-name": 0,
     "unresolved-type": 0, "unsupported-shape": 0,
 }
 for k, v in cats.items():

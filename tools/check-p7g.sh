@@ -1,7 +1,7 @@
 #!/bin/sh
 # P7g check: extra_java Java source -> DEX frontend, dependency
 # true packaging (packaged archives convert by default), await
-# pool + exception message, placeholder ceiling 170 -> 17.
+# pool + exception message, placeholder ceiling 170 -> 17 -> 3.
 #   1. extra_java 16/16 files, 55 classes, members 880/880
 #      (per-file accounting asserted), independent DEX parse
 #      (class_defs sorted, no duplicates, DrawerLayout both
@@ -11,14 +11,17 @@
 #      static import, same-package visibility.
 #   3. Conflict rules: app-priority shadow of a dependency
 #      class logged by name; platform collision fails closed.
-#   4. 79/79 program placeholder ceiling 17 with per-category
+#   4. 79/79 program placeholder ceiling 3 with per-category
 #      ceilings; extra-java 16/16 in the same table.
 #   5. All 21 dependency archives true-packaged into the demo
-#      APK: D8 converted 1930 classes, the 8 invokedynamic
-#      classes excluded by name, verify-t-apk PASS,
-#      independent DEX parse (1933 class_defs, sorted, no
-#      duplicates, excluded absent, extra_java + dependency
-#      classes present); dexdump cross-check when present.
+#      APK: D8 converted 1938 classes (the 8 invokedynamic
+#      classes included, 21 sites desugared to 21 synthetic
+#      lambda classes) + 142 generated R classes for the
+#      merged AAR resources, verify-t-apk PASS, independent
+#      DEX parse (2104 class_defs = 1933 + 142 R + 29
+#      invokedynamic, sorted, no duplicates, extra_java +
+#      dependency + synthetic + R classes present); dexdump
+#      cross-check when present.
 #   6. Demo dual-carrier APKs （安卓窗口/安卓原生窗口）:
 #      build + verify, bootstrap probe purity (throw/async
 #      leaves not called, simulated score 313 = sum 3 * 100 +
@@ -46,6 +49,21 @@
 #      OLD_P7_EXTRA_NATIVE_APK set, the archived device-failed
 #      packages must show the bracketed DEX string and judge
 #      FAIL (old-fail).
+#  10. Device-fix regression (2026-12-18 TD-P7G FAIL score=-6,
+#      extra/dep/order/result/worker/resume/fail/msg all true):
+#      the peer RegisterNatives fill copied each "name|sig"
+#      blob segment into one pair of stack buffers and stored
+#      those two addresses in every JNINativeMethod entry, so
+#      all entries aliased the last name/signature and only
+#      that method bound; the selftest's first field-accessor
+#      get (nativeGet顺序码) threw UnsatisfiedLinkError (-6).
+#      JNINativeMethod name/signature must be distinct
+#      NUL-terminated strings alive at RegisterNatives time:
+#      the new demo .so must carry NUL-separated name\0sig\0
+#      pairs for every 扩展盒 native method and no pipe-packed
+#      form. With OLD_P7_EXTRA_*_APK set, the archived
+#      device-failed packages must show the pipe form and no
+#      NUL pair (old-fail).
 # Env: ASTER, ASTER_OLD, P7_DEMO_OUT,
 #      OLD_P7_EXTRA_ACTIVITY_APK, OLD_P7_EXTRA_NATIVE_APK.
 set -eu
@@ -80,7 +98,7 @@ if [ ! -x "$ASTER" ]; then
         src/binding/binding_table.cpp src/binding/d8_convert.cpp \
         src/binding/sha256.cpp src/manifest/xml.cpp \
         src/manifest/axml.cpp src/manifest/manifest.cpp \
-        src/manifest/aar_manifest.cpp src/verify/apk_dex_verify.cpp \
+        src/manifest/aar_manifest.cpp src/verify/apk_dex_verify.cpp src/resources/aar_resources.cpp \
         -o "$ASTER"
 fi
 pass() { echo "PASS: $1"; }
@@ -209,7 +227,7 @@ grep -qi "platform" "$WORK/platform.out" \
     || { cat "$WORK/platform.out" >&2; fail "platform collision message"; }
 pass "app-priority shadow logged; platform collision fail-closed"
 
-echo "== 79/79 program placeholder ceiling 17 =="
+echo "== 79/79 program placeholder ceiling 3 =="
 find stdlib-t -name '*.t' | sort > "$WORK/files79.txt"
 [ "$(wc -l < "$WORK/files79.txt")" -eq 79 ] \
     || fail "stdlib-t file count != 79"
@@ -225,30 +243,31 @@ m = re.search(
     r"files=79 classes=388 structs=369 functions=(\d+) "
     r"methods=3177 external=(\d+) "
     r"code-placeholder-external=(\d+) unresolved-external=18 "
-    # 11 = 5 embedded + 6 对象 slot conversion helpers
-    # (bootstrap-supplied, 2026-12-13 template crash fix).
-    r"runtime-primitive-external=16 other-external=(\d+) "
+    # 18 = 16 before + 2 对象[] <-> 对象 array-crossing
+    # wrappers (bootstrap-supplied, like the 对象 slot
+    # conversion helpers of the 2026-12-13 template fix).
+    r"runtime-primitive-external=18 other-external=(\d+) "
     r"globals=(\d+) strings=527 code-blocks=3068 events=172 "
     r"layouts=0 bindings=4796 resolved-annotation-constants=50 "
     r"notes=107 code-degraded=(\d+)/1962 "
     r"code-degraded-external=(\d+) code-block-degraded=(\d+)/849 "
     r"code-member-injected=(\d+)/739 anon-classes=(\d+) "
-    r"lambda-classes=4 code-synthetic-degraded=(\d+)/250 "
+    r"lambda-classes=6 code-synthetic-degraded=(\d+)/250 "
     r"embedded-inline=41 await-sync=17 "
     r"embedded-network-inline=0 "
     r"prefix-suffix-consumed=21/21", text)
 assert m, "79 summary line mismatch"
 g = list(map(int, m.groups()))
 placeholder = g[2]
-assert placeholder <= 17, placeholder
+assert placeholder <= 3, placeholder
 assert g[5] >= 1953 and g[7] >= 840 and g[8] >= 728, g
 assert g[10] >= 239, g
 for line, ceilings in (
     ("code-leaf-categories", {
-        "unresolved-method": 2, "unresolved-name": 7}),
+        "unresolved-method": 2, "unresolved-name": 0}),
     ("code-block-categories", {
-        "t-field": 1, "unresolved-method": 1,
-        "unresolved-name": 4, "write-back-multi": 3}),
+        "t-field": 0, "unresolved-method": 0,
+        "unresolved-name": 1, "write-back-multi": 0}),
     ("code-member-categories", {
         "class-level-statement": 9, "register-overflow": 2}),
 ):
@@ -263,7 +282,7 @@ assert "extra-java files=16/16 classes=55 members=880/880 " \
        "failures=0 conflicts=0" in text
 print("79/79 placeholder", placeholder)
 PYEOF
-pass "79/79 placeholder ceiling 17 (was 170)"
+pass "79/79 placeholder ceiling 3 (was 17, placeholder-clear)"
 
 echo "== demo dual-carrier APKs =="
 for carrier in activity native; do
@@ -278,10 +297,14 @@ for carrier in activity native; do
         || { cat "$WORK/apk-$carrier.log" >&2; fail "demo $carrier build"; }
     grep -q "extra-java compiled 1/1 files, 1 classes, members 13/13" \
         "$WORK/apk-$carrier.log" || fail "demo extra-java compile"
-    grep -q "D8 subset converted 874 classes" \
+    grep -q "D8 subset converted 875 classes" \
         "$WORK/apk-$carrier.log" || fail "demo dependency D8 conversion"
-    grep -q "D8 excluded androidx/core/widget/ContentLoadingProgressBar" \
-        "$WORK/apk-$carrier.log" || fail "demo invokedynamic exclusion log"
+    grep -q "synthetic lambda classes" \
+        "$WORK/apk-$carrier.log" || fail "demo invokedynamic desugar log"
+    if grep -q "D8 excluded androidx/core/widget/ContentLoadingProgressBar" \
+        "$WORK/apk-$carrier.log"; then
+        fail "ContentLoadingProgressBar still excluded"
+    fi
     "$ASTER" verify-t-apk --hal-target "$hal_target" \
         --hal-manifest "targets/$hal_target.mk" \
         "$WORK/p7-extra-$carrier.apk" >"$WORK/verify-$carrier.out" \
@@ -332,7 +355,7 @@ done
 [ "$(find 依赖库 -name '*.aar' -o -name '*.jar' | wc -l)" -eq 21 ] \
     || fail "dependency archive count != 21"
 # --no-dex-gc: this fixture measures D8 conversion completeness
-# (1930 converted classes all present); dex-gc pruning of the
+# (1938 converted classes + 21 synthetics all present); dex-gc pruning of the
 # unreachable ones is check-gc-sections section 6.
 # shellcheck disable=SC2086
 "$ASTER" build-t-apk --carrier activity --no-dex-gc \
@@ -341,7 +364,7 @@ done
     examples/p7-extra-demo/main.t \
     -o "$WORK/p7-alldeps.apk" >"$WORK/alldeps.log" 2>&1 \
     || { cat "$WORK/alldeps.log" >&2; fail "all-deps build"; }
-grep -q "D8 subset converted 1930 classes / 17258 methods, excluded 9 classes" \
+grep -q "D8 subset converted 1938 classes / 17487 methods, excluded 1 classes, 21 synthetic lambda classes (21 invokedynamic sites desugared)" \
     "$WORK/alldeps.log" || { grep D8 "$WORK/alldeps.log" >&2; fail "all-deps D8 counts"; }
 # shellcheck disable=SC2016 # $ in class names is literal
 for name in \
@@ -353,16 +376,17 @@ for name in \
   androidx/drawerlayout/widget/DrawerLayout \
   'androidx/drawerlayout/widget/DrawerLayout$Api33Impl' \
   'androidx/drawerlayout/widget/DrawerLayout$ViewDragCallback'; do
-    grep -qF "D8 excluded $name" "$WORK/alldeps.log" \
-        || fail "invokedynamic exclusion not logged: $name"
+    if grep -qF "D8 excluded $name" "$WORK/alldeps.log"; then
+        fail "invokedynamic class still excluded: $name"
+    fi
 done
 "$ASTER" verify-t-apk --hal-target android-activity-aarch64 \
     --hal-manifest targets/android-activity-aarch64.mk \
     "$WORK/p7-alldeps.apk" >"$WORK/alldeps-verify.out" \
     || { cat "$WORK/alldeps-verify.out" >&2; fail "all-deps verify"; }
-grep -q "dex-classes=1933" "$WORK/alldeps-verify.out" \
+grep -q "dex-classes=2104" "$WORK/alldeps-verify.out" \
     || fail "all-deps dex class count"
-pass "21 archives: 1930 converted, 8 invokedynamic excluded by name, verify PASS"
+pass "21 archives: 1938 converted + 142 generated R classes, 8 invokedynamic classes desugared (21 synthetic lambdas), verify PASS"
 
 echo "== independent DEX parse (format-spec offsets) =="
 cat > "$WORK/dex-check.py" <<'PYEOF'
@@ -432,12 +456,14 @@ print("shapes.dex classes", order)
 # demo + all-deps APKs (demo counts are post-dex-gc: 877 shipped
 # whole before pruning, 295 reachable from the demo roots, 182
 # after joint peer method-level reachability dropped
-# descriptor-only peer mentions; native 183 -> 182 in slim
+# descriptor-only peer mentions; 188 with generated R
+# classes for the merged AAR resources (feature-aar-
+# resources); native 183 -> 182 in slim
 # round 4: AccessibilityWindowInfoCompat's only root was in
 # pruned register-group code, no reference remains;
 # all-deps above builds --no-dex-gc for conversion completeness)
-for path, want_count in ((sys.argv[3], 182), (sys.argv[4], 182),
-                         (sys.argv[5], 1933)):
+for path, want_count in ((sys.argv[3], 188), (sys.argv[4], 188),
+                         (sys.argv[5], 2104)):
     z = zipfile.ZipFile(path)
     dex_names = [n for n in z.namelist() if n.endswith(".dex")]
     all_order = []
@@ -449,8 +475,24 @@ for path, want_count in ((sys.argv[3], 182), (sys.argv[4], 182),
     for want in ("Lcom/Meng/decoration/GridSpaceItemDecoration;",
                  "Landroidx/collection/ArrayMap;"):
         assert want in all_order, (path, want)
-    assert "Landroidx/core/widget/ContentLoadingProgressBar;" \
-        not in all_order, path
+    if want_count == 2104:
+        # All-deps (--no-dex-gc): the formerly excluded
+        # invokedynamic classes and their synthetic lambdas ship.
+        for want in (
+            "Landroidx/core/widget/ContentLoadingProgressBar;",
+            "Landroidx/core/widget/ContentLoadingProgressBar$$ExternalSyntheticLambda0;",
+            "Landroidx/drawerlayout/widget/DrawerLayout;",
+            "Landroidx/drawerlayout/widget/DrawerLayout$$ExternalSyntheticLambda2;",
+            "Landroidx/constraintlayout/core/state/Transition$$ExternalSyntheticLambda7;",
+        ):
+            assert want in all_order, (path, want)
+        synthetics = [c for c in all_order
+                      if "$$ExternalSyntheticLambda" in c]
+        assert len(synthetics) == 21, (path, synthetics)
+    else:
+        # Demo (dex-gc): unreachable, pruned with its lambdas.
+        assert "Landroidx/core/widget/ContentLoadingProgressBar;" \
+            not in all_order, path
     so = [n for n in z.namelist() if n.endswith(".so")][0]
     data = z.read(so)
     for needle in (b"TD-P7G PASS score=", b"TD-P7G FAIL score=",
@@ -526,6 +568,55 @@ for path in sys.argv[3:5]:
 print("long-text probe judgment check ok")
 PYEOF
 pass "long-text probe exact (new PASS / old FAIL / mutant FAIL)"
+
+echo "== device-fix: RegisterNatives name/sig distinct NUL strings =="
+python3 - "$WORK/p7-extra-activity.apk" \
+    "$WORK/p7-extra-native.apk" \
+    "${OLD_P7_EXTRA_ACTIVITY_APK:-}" \
+    "${OLD_P7_EXTRA_NATIVE_APK:-}" <<'PYEOF' || fail "register blob assertions"
+import sys, zipfile
+# Every native method of the demo peer 扩展盒 (accessors for
+# its five int fields, the two forwarded .t methods, and
+# nativeRelease): each must ride the registration blob as its
+# own NUL-terminated name\0signature\0 pair, because
+# JNINativeMethod entries point straight into the blob. The
+# pipe-packed form is the device-failed shape: segments were
+# copied into shared stack buffers, every entry aliased the
+# last pair, and nativeGet顺序码 stayed unbound (score=-6).
+PAIRS = [("nativeRelease", "(J)V")]
+for field in ("顺序码", "放行标志", "工作线程标记",
+              "恢复线程标记", "结果值"):
+    PAIRS.append(("nativeGet" + field, "()I"))
+    PAIRS.append(("nativeSet" + field, "(I)V"))
+PAIRS.append(("记录", "(I)V"))
+PAIRS.append(("同步计算", "(I)I"))
+def so_of(path):
+    z = zipfile.ZipFile(path)
+    return b"".join(z.read(n) for n in z.namelist()
+                    if n.endswith(".so"))
+def nul_pairs(so):
+    return [(name, sig) for name, sig in PAIRS
+            if (name + "\0" + sig + "\0").encode() in so]
+def pipe_pairs(so):
+    return [(name, sig) for name, sig in PAIRS
+            if (name + "|" + sig).encode() in so]
+for path in sys.argv[1:3]:
+    so = so_of(path)
+    assert nul_pairs(so) == PAIRS, (path, nul_pairs(so))
+    assert pipe_pairs(so) == [], (path, pipe_pairs(so))
+    print(path, "register blob: %d distinct NUL name/sig pairs, "
+          "no pipe form" % len(PAIRS))
+for path in sys.argv[3:5]:
+    if not path:
+        continue
+    so = so_of(path)
+    assert pipe_pairs(so), (path, "old pipe blob missing")
+    assert nul_pairs(so) != PAIRS, (path, nul_pairs(so))
+    print(path, "archived old package pipe blob, "
+          "registration aliases last pair (old-fail)")
+print("register blob check ok")
+PYEOF
+pass "RegisterNatives blob distinct NUL pairs (new PASS / old FAIL)"
 
 DEXDUMP="$HOME/workspace/aster-tiecode-plugin/tools/android-14/dexdump"
 if [ -x "$DEXDUMP" ]; then

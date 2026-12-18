@@ -74,6 +74,10 @@ std::string sha256Hex(const std::vector<uint8_t>& v);
 
 #include "common/common.h"
 #include "common/ast.h"
+#include "common/cow_aggregate_tree.h"
+#include "common/materialise_plan.h"
+#include "common/rle_runs.h"
+#include "common/sparse_gap_tree.h"
 #include "lexer/lexer.h"
 #include "parser/parser.h"
 #include "sema/sema.h"
@@ -93,6 +97,8 @@ std::string sha256Hex(const std::vector<uint8_t>& v);
 #include "binding/binding.h"  // P4: binding table / dependencies
 #include "binding/d8_convert.h"  // P4: D8 subset conversion
 #include "manifest/manifest.h"  // P4: manifest merge + AXML
+#include "resources/aar_resources.h"  // AAR res/assets/jni merge
+#include "manifest/xml.h"
 #include "manifest/axml.h"  // resource XML -> binary AXML
 #include "manifest/xml.h"   // text XML parse for resources
 #include "verify/apk_dex_verify.h"  // P4: independent APK/DEX verifier
@@ -2060,6 +2066,12 @@ struct BootstrapSnapshot {
     std::string payload;
     uint32_t fnCount = 0;
     uint32_t glCount = 0;
+    // Shape fingerprint over counts + per-item name/span/
+    // flags/header shape, computed once at parse time. A
+    // resident materialise plan (materialise_plan.h) is
+    // reused only when key, counts and this fingerprint
+    // all match the snapshot it was built from.
+    uint64_t shapeFp = 0;
     // v9: the item blob is serialised in fixed chunks, each
     // with its own intern table, so the cold store can
     // serialise chunks in parallel. chunkBlobOff[c] is the
@@ -2725,51 +2737,147 @@ static bool bootstrapSnapshotParse(std::string payload,
         }
         out.byName = std::move(byName);
     }
+    {
+        // Shape fingerprint (see BootstrapSnapshot::shapeFp):
+        // FNV-1a style mix over everything a materialise
+        // plan's weights/indices depend on. Parse-time only;
+        // a resident snapshot is parsed once in the daemon
+        // parent and inherited by fork.
+        uint64_t h = 1469598103934665603ull;
+        auto mix = [&h](uint64_t v) {
+            h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) +
+                 (h >> 2);
+        };
+        mix(out.fnCount);
+        mix(out.glCount);
+        mix(out.payload.size());
+        for (size_t i = 0; i < out.items.size(); i++) {
+            const auto& item = out.items[i];
+            for (char c : item.name)
+                mix(static_cast<unsigned char>(c));
+            mix(item.chunk);
+            mix(item.spanOff);
+            mix(item.spanLen);
+            mix(item.refCount);
+            mix(item.flags);
+            if (i < out.fnCount)
+                mix(out.fnHeaderSpans[i].second);
+            else
+                mix(out.glHeaders[i - out.fnCount]
+                        .rawDataSize);
+        }
+        out.shapeFp = h;
+    }
     snap = std::move(out);
     return true;
+}
+// Tree entry for one snapshot item under a live value:
+// live function weighs its span (extern stub: header span),
+// dead function weighs 0 and is not live, live global
+// weighs its span, dead global weighs its placeholder
+// rawData size. entry.live marks live functions only, so
+// the root aggregate's live count is the materialised
+// function count and prefixLive is a range's first output
+// index.
+static aster::CowAggregateEntry bootstrapPlanEntry(
+        const BootstrapSnapshot& snap, size_t i, char live) {
+    if (i < snap.fnCount) {
+        if (!live) return {0, false};
+        return {live == 2 ? snap.fnHeaderSpans[i].second
+                          : snap.items[i].spanLen,
+                true};
+    }
+    return {live ? snap.items[i].spanLen
+                 : snap.glHeaders[i - snap.fnCount]
+                           .rawDataSize +
+                       64,
+            false};
 }
 // Materialise the live items (functions then globals, each
 // in original order) out of the snapshot blob, partitioned
 // by span bytes so the workers balance.
+//
+// Cross-round reuse (2026-12-17, materialise_plan.h): the
+// RLE live runs + CoW aggregate tree live in a resident
+// plan keyed by the bootstrap snapshot key. In the daemon
+// the parent holds the plan and each forked child inherits
+// it; an identical live array reuses it verbatim and a
+// small delta applies only CoW path-copy point updates +
+// local RLE exception updates, instead of the old per-
+// round O(items) RLE encoding + O(slots) slot list + CoW
+// bulk build. Identity is fail-closed (key + counts +
+// shape fingerprint + item counts + live values, delta
+// and exception budgets); any mismatch falls back to a
+// full rebuild and stats says why. One-shot builds have
+// no resident plan and build in full, exactly as before.
+// The plan tree is indexed by item (dead functions weigh
+// 0), so emitted slots, order, output indices and weights
+// match the old slot-list scan; only partition cuts may
+// land on a zero-weight dead function, which emits
+// nothing either way, so package bytes are unchanged.
+// ASTER_NO_PLAN_REUSE=1 forces the full rebuild (paired
+// timing / bisection), still byte-identical.
 static bool bootstrapSnapshotMaterialise(
         const BootstrapSnapshot& snap,
         const std::vector<char>& live,
         std::vector<Function>& outFns,
-        std::vector<Global>& outGls) {
-    // Live functions + every global (live in full, dead as
-    // a layout placeholder; see GlobalHeader). Work is
-    // partitioned by span bytes so the workers balance;
-    // placeholders weigh their rawData size.
-    struct Slot {
-        uint32_t item;
-        size_t outIndex;
-        uint32_t weight;
+        std::vector<Global>& outGls,
+        const std::string& bootstrapKey = "",
+        const aster::MaterialisePlan* residentPlan = nullptr,
+        aster::MaterialisePlanStats* statsOut = nullptr) {
+    auto planT0 = std::chrono::steady_clock::now();
+    auto entryAt = [&](size_t i, char v) {
+        return bootstrapPlanEntry(snap, i, v);
     };
-    std::vector<Slot> slots;
-    slots.reserve(snap.items.size());
-    size_t fnOut = 0;
-    uint64_t totalBytes = 0;
-    for (size_t i = 0; i < snap.items.size(); i++) {
-        if (i < snap.fnCount) {
-            if (!live[i]) continue;
-            // live: 1 full body, 2 extern stub (see
-            // fnHeaderSpans).
-            slots.push_back({static_cast<uint32_t>(i),
-                             fnOut++,
-                             live[i] == 2
-                                 ? snap.fnHeaderSpans[i]
-                                       .second
-                                 : snap.items[i].spanLen});
-        } else {
-            uint32_t weight = live[i]
-                ? snap.items[i].spanLen
-                : snap.glHeaders[i - snap.fnCount]
-                          .rawDataSize +
-                      64;
-            slots.push_back({static_cast<uint32_t>(i),
-                             i - snap.fnCount, weight});
-        }
-        totalBytes += slots.back().weight;
+    aster::MaterialisePlan ownedPlan;
+    const aster::MaterialisePlan* plan = nullptr;
+    aster::MaterialisePlanStats stats;
+    const char* noReuse = std::getenv("ASTER_NO_PLAN_REUSE");
+    if (residentPlan && !(noReuse && noReuse[0] == '1')) {
+        stats = aster::updateMaterialisePlan(
+            *residentPlan, bootstrapKey, snap.fnCount,
+            snap.glCount, snap.shapeFp, live, entryAt,
+            ownedPlan);
+        plan = stats.mode ==
+                       aster::MaterialisePlanMode::Exact
+                   ? residentPlan
+                   : &ownedPlan;
+    } else {
+        stats.mode = aster::MaterialisePlanMode::Full;
+        stats.reason = residentPlan ? "reuse-disabled"
+                                    : "no-resident-plan";
+        ownedPlan = aster::buildMaterialisePlan(
+            bootstrapKey, snap.fnCount, snap.glCount,
+            snap.shapeFp, live, entryAt);
+        stats.nodeCount = ownedPlan.nodeCount;
+        plan = &ownedPlan;
+    }
+    if (statsOut) *statsOut = stats;
+    double planMs =
+        std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - planT0)
+            .count();
+    size_t fnOut = plan->fnOut();
+    uint64_t totalBytes = plan->totalBytes();
+    if (std::getenv("ASTER_BOOTSTRAP_DEBUG")) {
+        size_t segmentCount = plan->liveRuns.segmentCount();
+        std::fprintf(stderr,
+                     "bootstrap rle: items=%zu runs=%zu "
+                     "segments=%zu exceptions=%zu "
+                     "slots=%zu dead-fn-skipped=%zu\n",
+                     snap.items.size(),
+                     plan->liveRuns.runCount(), segmentCount,
+                     plan->liveRuns.exceptionCount(),
+                     plan->slotCount(),
+                     plan->deadFnSkipped());
+        std::fprintf(stderr,
+                     "bootstrap plan: mode=%s reason=%s "
+                     "delta=%zu point-updates=%zu "
+                     "shared-nodes=%zu/%zu plan-ms=%.3f\n",
+                     stats.modeName(), stats.reason,
+                     stats.delta, stats.pointUpdates,
+                     stats.sharedNodes, stats.nodeCount,
+                     planMs);
     }
     outFns.clear();
     outFns.resize(fnOut);
@@ -2778,36 +2886,31 @@ static bool bootstrapSnapshotMaterialise(
     size_t ranges = 1;
     if (totalBytes > 65536) {
         ranges = static_cast<size_t>(tapkJobs());
-        if (ranges > slots.size()) ranges = slots.size();
+        if (ranges > snap.items.size())
+            ranges = snap.items.size();
         if (ranges == 0) ranges = 1;
     }
-    std::vector<std::pair<size_t, size_t>> rangeSlots;
-    {
-        uint64_t target = ranges ? totalBytes / ranges : 0;
-        size_t begin = 0;
-        uint64_t acc = 0;
-        for (size_t i = 0; i < slots.size(); i++) {
-            acc += slots[i].weight;
-            if (acc >= target &&
-                rangeSlots.size() + 1 < ranges) {
-                rangeSlots.push_back({begin, i + 1});
-                begin = i + 1;
-                acc = 0;
-            }
-        }
-        rangeSlots.push_back({begin, slots.size()});
-    }
+    std::vector<std::pair<size_t, size_t>> rangeSlots =
+        plan->tree.partitionByWeight(ranges);
     std::vector<char> rangeOk(rangeSlots.size(), 0);
     tapkParallelFor(rangeSlots.size(), 1, [&](size_t r) {
         bool ok = true;
+        // Output index of this range's first live function:
+        // live-function rank of the range begin, one tree
+        // descent (prefixLive), no scan of earlier items.
+        size_t fnRank = static_cast<size_t>(
+            plan->tree.prefixLive(rangeSlots[r].first));
         for (size_t s = rangeSlots[r].first;
              s < rangeSlots[r].second && ok; s++) {
-            const auto& item = snap.items[slots[s].item];
-            if (slots[s].item >= snap.fnCount &&
-                !live[slots[s].item]) {
+            const auto& item = snap.items[s];
+            if (s < snap.fnCount && !live[s]) continue;
+            size_t outIndex = s < snap.fnCount
+                                  ? fnRank++
+                                  : s - snap.fnCount;
+            if (s >= snap.fnCount && !live[s]) {
                 const auto& header =
-                    snap.glHeaders[slots[s].outIndex];
-                Global& g = outGls[slots[s].outIndex];
+                    snap.glHeaders[outIndex];
+                Global& g = outGls[outIndex];
                 g.name = std::string(item.name);
                 g.external = (item.flags & 1) != 0;
                 g.init = (item.flags & 2048) ? 1 : 0;
@@ -2834,14 +2937,11 @@ static bool bootstrapSnapshotMaterialise(
                 continue;
             }
             CacheReader reader(snap.payload);
-            if (slots[s].item < snap.fnCount &&
-                live[slots[s].item] == 2) {
-                const auto& span =
-                    snap.fnHeaderSpans[slots[s].item];
+            if (s < snap.fnCount && live[s] == 2) {
+                const auto& span = snap.fnHeaderSpans[s];
                 reader.at = span.first;
                 reader.n = span.first + span.second;
-                cacheDeser(reader,
-                           outFns[slots[s].outIndex]);
+                cacheDeser(reader, outFns[outIndex]);
                 ok = reader.done();
                 continue;
             }
@@ -2850,12 +2950,10 @@ static bool bootstrapSnapshotMaterialise(
             reader.n = reader.at + item.spanLen;
             reader.intern = true;
             reader.internViews = &snap.chunkIntern[item.chunk];
-            if (slots[s].item < snap.fnCount)
-                cacheDeser(reader,
-                           outFns[slots[s].outIndex]);
+            if (s < snap.fnCount)
+                cacheDeser(reader, outFns[outIndex]);
             else
-                cacheDeser(reader,
-                           outGls[slots[s].outIndex]);
+                cacheDeser(reader, outGls[outIndex]);
             ok = reader.done();
         }
         rangeOk[r] = ok ? 1 : 0;
@@ -13278,6 +13376,11 @@ static bool p7IsEmbeddedExternal(const std::string& name){
            name=="__aster_cn_t_box_int_local"||
            name=="__aster_cn_t_box_float_local"||
            name=="__aster_cn_t_delete_local_ref"||
+           // 对象[] <-> 对象 slot crossing (convertValue).
+           name=="__aster_cn_t_object_array_to_object"||
+           name=="__aster_cn_t_object_to_object_array"||
+           // Multi write-back pack read (placeholder-clear).
+           name=="__aster_cn_t_pack_get"||
            // Native 集合<文本> shadow-list runtime
            // (bootstrap-supplied; trapping it would silently
            // eat every collection operation).
@@ -13693,6 +13796,9 @@ static std::string p4EscapeAstString(const std::string& s){
         if(c=='\\')out+="\\\\";
         else if(c=='"')out+="\\\"";
         else if(c=='\n')out+="\\n";
+        else if(c=='\r')out+="\\r";
+        else if(c=='\t')out+="\\t";
+        else if(c=='\0')out+="\\0";
         else out+=c;
     }
     return out;
@@ -14052,6 +14158,13 @@ struct P7LeafGlue {
     std::vector<std::string> captureNames;
     std::vector<std::string> captureDescs;
     int writeBackIndex = -1;
+    // Multi write-back pack: several write-back captures (or one
+    // plus a Java return value) return as Object[] -- write-back
+    // values in capture order, Java return value last when
+    // javaReturnDesc is non-empty. Native glue unpacks.
+    std::vector<int> writeBackIndices;
+    bool packReturn = false;
+    std::string javaReturnDesc;
     bool eventBody = false;
     // Body is exactly one unconditional `throw ...;` statement:
     // the generic self-test must not call it (registration only,
@@ -14217,6 +14330,13 @@ struct P7Leaf {
     std::vector<std::string> captureNames;
     std::vector<std::string> captureDescs;
     int writeBackIndex = -1;
+    // Multi write-back pack: several write-back captures (or one
+    // plus a Java return value) return as Object[] -- write-back
+    // values in capture order, Java return value last when
+    // javaReturnDesc is non-empty. Native glue unpacks.
+    std::vector<int> writeBackIndices;
+    bool packReturn = false;
+    std::string javaReturnDesc;
     bool eventBody = false;
     std::string dexName;  // synthetic DEX method name override
     std::string sourceFile;
@@ -14398,6 +14518,15 @@ static std::string g_residentSoName;
 // resident peer-DEX key so dev and formal peer classes never
 // cross-serve each other.
 static std::string g_residentPeerDexCarrier;
+// Materialise-plan record: when a daemon child's bootstrap
+// live array differs from the resident plan it inherited
+// (or there was none), the child reports key + live bytes
+// ('0'/'1'/'2' per item) and the parent applies the same
+// CoW/RLE point updates to its resident plan between
+// requests, so the next child inherits the updated plan
+// by fork. An exact hit records nothing.
+static std::string g_residentMatPlanKey;
+static std::string g_residentMatPlanLive;
 // No-change replay deps: every external file the build read
 // (inputs, archives/android.jar/extra-java via fileHash,
 // resources, runtime .ast files, signing key/cert) plus the
@@ -15190,6 +15319,9 @@ static void cacheSer(CacheWriter& w, const P7Leaf& l) {
     cacheSer(w, l.captureNames);
     cacheSer(w, l.captureDescs);
     w.i64(l.writeBackIndex);
+    cacheSer(w, l.writeBackIndices);
+    w.boolean(l.packReturn);
+    w.str(l.javaReturnDesc);
     w.boolean(l.eventBody);
     w.str(l.dexName);
     w.str(l.sourceFile);
@@ -15212,6 +15344,9 @@ static void cacheDeser(CacheReader& r, P7Leaf& l) {
     cacheDeser(r, l.captureNames);
     cacheDeser(r, l.captureDescs);
     l.writeBackIndex = static_cast<int>(r.i64());
+    cacheDeser(r, l.writeBackIndices);
+    l.packReturn = r.boolean();
+    l.javaReturnDesc = r.str();
     l.eventBody = r.boolean();
     l.dexName = r.str();
     l.sourceFile = r.str();
@@ -15321,6 +15456,20 @@ static void cacheDeser(CacheReader& r, aster::binding::InnerClass& c) {
     c.accessFlags = static_cast<uint16_t>(r.u32());
 }
 static void cacheSer(CacheWriter& w,
+                     const aster::binding::BootstrapMethod& b) {
+    w.u32(b.methodRef);
+    w.u32(static_cast<uint32_t>(b.arguments.size()));
+    for (uint16_t arg : b.arguments) w.u32(arg);
+}
+static void cacheDeser(CacheReader& r,
+                       aster::binding::BootstrapMethod& b) {
+    b.methodRef = static_cast<uint16_t>(r.u32());
+    uint32_t count = r.count();
+    if (r.ok) b.arguments.reserve(count);
+    for (uint32_t i = 0; i < count && r.ok; i++)
+        b.arguments.push_back(static_cast<uint16_t>(r.u32()));
+}
+static void cacheSer(CacheWriter& w,
                      const aster::binding::ClassFile& c) {
     w.str(c.binaryName);
     w.str(c.superName);
@@ -15345,6 +15494,9 @@ static void cacheSer(CacheWriter& w,
     w.strRaw(c.origin);
     w.boolean(c.packaged);
     w.str(c.archivePath);
+    // Appended for the invokedynamic desugar; old payloads fail
+    // the reader's done() check and fall back to a cold re-read.
+    cacheSer(w, c.bootstrapMethods);
 }
 static void cacheDeser(CacheReader& r, aster::binding::ClassFile& c) {
     c.binaryName = r.str();
@@ -15367,6 +15519,7 @@ static void cacheDeser(CacheReader& r, aster::binding::ClassFile& c) {
     c.origin = r.str();
     c.packaged = r.boolean();
     c.archivePath = r.str();
+    cacheDeser(r, c.bootstrapMethods);
 }
 static void cacheSer(CacheWriter& w, const aster::binding::REntry& e) {
     w.str(e.kind);
@@ -15427,6 +15580,11 @@ cacheSerArchiveShellAndBodies(
     header.bytes(a.manifestBytes);
     cacheSer(header, a.entryNames);
     cacheSer(header, a.serviceProviders);
+    header.u32(static_cast<uint32_t>(a.payloadEntries.size()));
+    for (const auto& payload : a.payloadEntries) {
+        header.str(payload.name);
+        header.bytes(payload.bytes);
+    }
     size_t count = a.classes.size();
     size_t chunks = cacheChunkCount(count);
     std::vector<std::string> shellParts(chunks);
@@ -15468,6 +15626,16 @@ static bool cacheDeserArchiveShell(const std::string& payload,
     a.manifestBytes = reader.bytes();
     cacheDeser(reader, a.entryNames);
     cacheDeser(reader, a.serviceProviders);
+    {
+        uint32_t payloadCount = reader.count();
+        if (reader.ok) a.payloadEntries.reserve(payloadCount);
+        for (uint32_t i = 0; i < payloadCount && reader.ok; ++i) {
+            aster::binding::Archive::PayloadEntry payload;
+            payload.name = reader.str();
+            payload.bytes = reader.bytes();
+            a.payloadEntries.push_back(std::move(payload));
+        }
+    }
     if (!reader.ok) return false;
     size_t at = reader.at;
     if (!cacheDeserChunkedItems(
@@ -16452,6 +16620,17 @@ struct TResidentStore {
     // an index parse, not a full AST deserialisation, and
     // no pre-strip / content-hash pass runs in the parent.
     std::map<std::string, BootstrapSnapshot> bootstrap;
+    // Resident materialise plans by bootstrap key: RLE live
+    // runs + CoW aggregate tree, reused across builds with
+    // point updates only (materialise_plan.h). Counters are
+    // parent-side applications of child plan records.
+    std::map<std::string, aster::MaterialisePlan>
+        bootstrapPlans;
+    long planFull = 0;
+    long planExact = 0;
+    long planPoint = 0;
+    long planFallback = 0;
+    long planPointUpdates = 0;
     std::map<std::string,
              std::unordered_map<std::string, CompiledFunction>>
         codegen;
@@ -16719,6 +16898,8 @@ static bool residentIngestPayload(TResidentStore& store,
             converted.stats.convertedMethods = reader.u32();
             converted.stats.excludedClasses = reader.u32();
             converted.stats.excludedMethods = reader.u32();
+            converted.stats.syntheticClasses = reader.u32();
+            converted.stats.invokedynamicSites = reader.u32();
             cacheDeser(reader, converted.excludedClassNames);
             ok = reader.done();
         }
@@ -17008,6 +17189,9 @@ static void cacheSer(CacheWriter& w, const P7LeafGlue& g) {
     cacheSer(w, g.captureNames);
     cacheSer(w, g.captureDescs);
     w.i64(g.writeBackIndex);
+    cacheSer(w, g.writeBackIndices);
+    w.boolean(g.packReturn);
+    w.str(g.javaReturnDesc);
     w.boolean(g.eventBody);
     w.boolean(g.throwsUnconditionally);
     w.boolean(g.intrinsicUiThread);
@@ -17031,6 +17215,9 @@ static void cacheDeser(CacheReader& r, P7LeafGlue& g) {
     cacheDeser(r, g.captureNames);
     cacheDeser(r, g.captureDescs);
     g.writeBackIndex = static_cast<int>(r.i64());
+    cacheDeser(r, g.writeBackIndices);
+    g.packReturn = r.boolean();
+    g.javaReturnDesc = r.str();
     g.eventBody = r.boolean();
     g.throwsUnconditionally = r.boolean();
     g.intrinsicUiThread = r.boolean();
@@ -19358,9 +19545,51 @@ static P7DegradeResult p7DegradeLeaves(
             int writeBacks = 0;
             bool signatureOk = true;
             for (const auto& capture : record.captures) {
-                std::string desc = p7TTypeDesc(
-                    capture.typeName, out.tClassBinary,
-                    out.valueTypes);
+                std::string desc;
+                if (capture.typeName.rfind("java:", 0) == 0) {
+                    // Cross-fragment Java local spill: the type
+                    // is a Java type name, resolved against the
+                    // leaf imports + binding table.
+                    std::string javaType =
+                        capture.typeName.substr(5);
+                    int dims = 0;
+                    while (javaType.size() > 2 &&
+                           javaType.compare(javaType.size() - 2,
+                                            2, "[]") == 0) {
+                        dims++;
+                        javaType = javaType.substr(
+                            0, javaType.size() - 2);
+                    }
+                    size_t lt = javaType.find('<');
+                    if (lt != std::string::npos)
+                        javaType = javaType.substr(0, lt);
+                    static const std::map<std::string,
+                                          std::string>
+                        kJavaPrim = {
+                            {"boolean", "Z"}, {"byte", "B"},
+                            {"char", "C"}, {"short", "S"},
+                            {"int", "I"}, {"long", "J"},
+                            {"float", "F"}, {"double", "D"}};
+                    auto pit = kJavaPrim.find(javaType);
+                    if (pit != kJavaPrim.end()) {
+                        desc = pit->second;
+                    } else {
+                        std::string err;
+                        std::string binary = p7ResolveBinary(
+                            javaType, imports, table, err);
+                        if (!binary.empty())
+                            desc = "L" + binary + ";";
+                    }
+                    if (!desc.empty())
+                        desc = std::string(
+                                   static_cast<size_t>(dims),
+                                   '[') +
+                               desc;
+                } else {
+                    desc = p7TTypeDesc(capture.typeName,
+                                       out.tClassBinary,
+                                       out.valueTypes);
+                }
                 if (desc.empty() || desc == "V") {
                     signatureOk = false;
                     break;
@@ -19368,6 +19597,8 @@ static P7DegradeResult p7DegradeLeaves(
                 if (capture.writeBack) {
                     leaf.writeBackIndex =
                         static_cast<int>(leaf.params.size());
+                    leaf.writeBackIndices.push_back(
+                        leaf.writeBackIndex);
                     writeBacks++;
                 }
                 leaf.params.push_back({capture.name, desc});
@@ -19378,14 +19609,34 @@ static P7DegradeResult p7DegradeLeaves(
                 failCategory("signature");
                 continue;
             }
-            if (writeBacks > 1 ||
-                (writeBacks == 1 &&
-                 (record.kind == "code-expr" ||
-                  p7JavaReturns(leaf.stmts)))) {
+            if (record.kind == "code-expr" && writeBacks > 0) {
+                // Value-position code with a write-back has no
+                // statement to unpack a pack into.
                 failCategory("write-back-multi");
                 continue;
             }
-            if (writeBacks == 1) {
+            bool javaRet = javaReturns ||
+                           p7JavaReturns(leaf.stmts);
+            if (writeBacks > 1 || (writeBacks == 1 && javaRet)) {
+                // Multi write-back pack (颜色加深 r/g/b, 简单适配器
+                // 布局 + return): Object[] return, unpacked by
+                // the native glue rewrite.
+                leaf.packReturn = true;
+                if (javaRet) {
+                    std::string desc;
+                    if (auto dit =
+                            symbolReturnDesc.find(record.symbol);
+                        dit != symbolReturnDesc.end())
+                        desc = dit->second;
+                    if (desc.empty() && !returnTypeName.empty())
+                        desc = p7TTypeDesc(returnTypeName,
+                                           out.tClassBinary,
+                                           out.valueTypes);
+                    if (desc.empty()) desc = "Ljava/lang/Object;";
+                    if (desc != "V") leaf.javaReturnDesc = desc;
+                }
+                leaf.returnDesc = "[Ljava/lang/Object;";
+            } else if (writeBacks == 1) {
                 leaf.returnDesc =
                     leaf.captureDescs[leaf.writeBackIndex];
             } else if (javaReturns) {
@@ -19471,7 +19722,107 @@ static P7DegradeResult p7DegradeLeaves(
             ctx.staticFallbackBinary = p7MapGet(out.holderBinary, leaf.owner);
         ctx.holderByTarget = holderByTarget;
         std::vector<aster::TJStmtPtr> leafStmts = leaf.stmts;
-        if (leaf.synthetic && leaf.writeBackIndex >= 0) {
+        if (leaf.synthetic && leaf.packReturn) {
+            // Rewrite every leaf return to return the pack:
+            // write-back captures (boxed by the array store
+            // conversion) plus the Java return value last.
+            // Nested anonymous/lambda/member bodies keep their
+            // own returns (Member statements are not walked;
+            // anonymous bodies live inside expressions).
+            auto packExpr = [&](aster::TJExprPtr javaValue) {
+                auto pack = std::make_shared<aster::TJExpr>();
+                pack->kind = aster::TJExprKind::NewArray;
+                pack->type.name = "Object";
+                pack->type.arrayDims = 1;
+                for (int index : leaf.writeBackIndices) {
+                    auto ref = std::make_shared<aster::TJExpr>();
+                    ref->kind = aster::TJExprKind::Ref;
+                    ref->refKind = aster::TJRefKind::Name;
+                    ref->refText = leaf.captureNames[index];
+                    pack->arrayInit.push_back(ref);
+                }
+                if (!leaf.javaReturnDesc.empty()) {
+                    if (!javaValue) {
+                        javaValue =
+                            std::make_shared<aster::TJExpr>();
+                        javaValue->kind =
+                            aster::TJExprKind::Literal;
+                        javaValue->literalKind = "null";
+                        javaValue->literalText = "null";
+                    }
+                    pack->arrayInit.push_back(javaValue);
+                }
+                return pack;
+            };
+            std::function<void(aster::TJStmtPtr&)> rewrite =
+                [&](aster::TJStmtPtr& stmt) {
+                    if (!stmt) return;
+                    if (stmt->kind ==
+                        aster::TJStmtKind::Member)
+                        return;
+                    if (stmt->kind ==
+                        aster::TJStmtKind::Return) {
+                        stmt->expr = packExpr(stmt->expr);
+                        return;
+                    }
+                    for (auto& inner : stmt->stmts)
+                        rewrite(inner);
+                    rewrite(stmt->thenBranch);
+                    for (auto& branch : stmt->elseIfs)
+                        rewrite(branch.second);
+                    rewrite(stmt->elseBranch);
+                    rewrite(stmt->body);
+                    rewrite(stmt->tryBody);
+                    for (auto& catchClause : stmt->catches)
+                        rewrite(catchClause.body);
+                    rewrite(stmt->finallyBody);
+                    for (auto& switchCase : stmt->switchCases)
+                        for (auto& inner : switchCase.stmts)
+                            rewrite(inner);
+                };
+            // Deep-clone the statement tree before rewriting:
+            // leaf.stmts shares nodes with the program AST and
+            // a leaf may be lowered more than once.
+            std::function<aster::TJStmtPtr(
+                const aster::TJStmtPtr&)>
+                clone = [&](const aster::TJStmtPtr& stmt)
+                -> aster::TJStmtPtr {
+                if (!stmt) return stmt;
+                auto copy =
+                    std::make_shared<aster::TJStmt>(*stmt);
+                for (auto& inner : copy->stmts)
+                    inner = clone(inner);
+                copy->thenBranch = clone(copy->thenBranch);
+                for (auto& branch : copy->elseIfs)
+                    branch.second = clone(branch.second);
+                copy->elseBranch = clone(copy->elseBranch);
+                copy->body = clone(copy->body);
+                copy->tryBody = clone(copy->tryBody);
+                for (auto& catchClause : copy->catches)
+                    catchClause.body = clone(catchClause.body);
+                copy->finallyBody = clone(copy->finallyBody);
+                for (auto& switchCase : copy->switchCases)
+                    for (auto& inner : switchCase.stmts)
+                        inner = clone(inner);
+                for (auto& inner : copy->inits)
+                    inner = clone(inner);
+                for (auto& inner : copy->updates)
+                    inner = clone(inner);
+                copy->enhancedVar = clone(copy->enhancedVar);
+                for (auto& inner : copy->resources)
+                    inner = clone(inner);
+                return copy;
+            };
+            std::vector<aster::TJStmtPtr> cloned;
+            for (const auto& stmt : leafStmts)
+                cloned.push_back(clone(stmt));
+            leafStmts = cloned;
+            for (auto& stmt : leafStmts) rewrite(stmt);
+            auto ret = std::make_shared<aster::TJStmt>();
+            ret->kind = aster::TJStmtKind::Return;
+            ret->expr = packExpr(nullptr);
+            leafStmts.push_back(ret);
+        } else if (leaf.synthetic && leaf.writeBackIndex >= 0) {
             auto ret = std::make_shared<aster::TJStmt>();
             ret->kind = aster::TJStmtKind::Return;
             auto ref = std::make_shared<aster::TJExpr>();
@@ -20180,10 +20531,57 @@ static int p7RewriteExpr(E& e, const P7LeafGlue& glue,
     for (auto& arg : e->args) n += p7RewriteExpr(arg, glue, fn);
     return n;
 }
+static E p7PackUnpack(const std::string& packName, int index,
+                      const std::string& desc) {
+    E get(new Expr(Expr::Call));
+    get->name = "__aster_cn_t_pack_get";
+    E pack(new Expr(Expr::Var));
+    pack->name = packName;
+    get->args.push_back(std::move(pack));
+    get->args.push_back(
+        E(new Expr(Expr::Num, static_cast<uint64_t>(index))));
+    auto castTo = [](E value, Ty ty) {
+        E cast(new Expr(Expr::Cast));
+        cast->ty = ty;
+        cast->a = std::move(value);
+        return cast;
+    };
+    static const std::map<std::string, int> kIntKind = {
+        {"I", 0}, {"J", 1}, {"Z", 2},
+        {"C", 3}, {"B", 4}, {"S", 5}};
+    auto intIt = kIntKind.find(desc);
+    if (intIt != kIntKind.end()) {
+        E unbox(new Expr(Expr::Call));
+        unbox->name = "__aster_cn_t_unbox_int";
+        unbox->args.push_back(std::move(get));
+        unbox->args.push_back(E(new Expr(
+            Expr::Num, static_cast<uint64_t>(intIt->second))));
+        return castTo(std::move(unbox), p7TyOfDesc(desc));
+    }
+    if (desc == "F" || desc == "D") {
+        E unbox(new Expr(Expr::Call));
+        unbox->name = "__aster_cn_t_unbox_float";
+        unbox->args.push_back(std::move(get));
+        unbox->args.push_back(E(new Expr(
+            Expr::Num, desc == "F" ? 0 : 1)));
+        return castTo(std::move(unbox), p7TyOfDesc(desc));
+    }
+    if (desc == "Ljava/lang/String;") {
+        E conv(new Expr(Expr::Call));
+        conv->name = "__aster_cn_t_object_to_text";
+        conv->args.push_back(std::move(get));
+        return castTo(std::move(conv), Ty::string());
+    }
+    return castTo(std::move(get), Ty::Ptr);
+}
+static int p7RewriteList(std::vector<Stmt>& body,
+                         const P7LeafGlue& glue,
+                         const Function& fn);
 static int p7RewriteStmt(Stmt& stmt, const P7LeafGlue& glue,
                          const Function& fn) {
     int n = 0;
-    if (stmt.k == Stmt::Expr && glue.writeBackIndex >= 0 &&
+    if (stmt.k == Stmt::Expr && !glue.packReturn &&
+        glue.writeBackIndex >= 0 &&
         p7IsPlaceholderCall(stmt.expr, glue)) {
         stmt.k = Stmt::Assign;
         stmt.name = glue.captureNames[glue.writeBackIndex];
@@ -20200,17 +20598,66 @@ static int p7RewriteStmt(Stmt& stmt, const P7LeafGlue& glue,
     }
     n += p7RewriteExpr(stmt.expr, glue, fn);
     n += p7RewriteExpr(stmt.idx, glue, fn);
-    for (auto& inner : stmt.thenBody)
-        n += p7RewriteStmt(inner, glue, fn);
-    for (auto& inner : stmt.elseBody)
-        n += p7RewriteStmt(inner, glue, fn);
-    for (auto& inner : stmt.forInit)
-        n += p7RewriteStmt(inner, glue, fn);
-    for (auto& inner : stmt.forStep)
-        n += p7RewriteStmt(inner, glue, fn);
-    for (auto& body : stmt.caseBodies)
-        for (auto& inner : body)
-            n += p7RewriteStmt(inner, glue, fn);
+    n += p7RewriteList(stmt.thenBody, glue, fn);
+    n += p7RewriteList(stmt.elseBody, glue, fn);
+    n += p7RewriteList(stmt.forInit, glue, fn);
+    n += p7RewriteList(stmt.forStep, glue, fn);
+    for (auto& caseBody : stmt.caseBodies)
+        n += p7RewriteList(caseBody, glue, fn);
+    return n;
+}
+static int p7RewriteList(std::vector<Stmt>& body,
+                         const P7LeafGlue& glue,
+                         const Function& fn) {
+    int n = 0;
+    for (size_t i = 0; i < body.size(); i++) {
+        Stmt& stmt = body[i];
+        if (glue.packReturn &&
+            (stmt.k == Stmt::Expr || stmt.k == Stmt::Return) &&
+            p7IsPlaceholderCall(stmt.expr, glue)) {
+            bool isReturn = stmt.k == Stmt::Return;
+            std::string packName = "__aster_cn_pack_" +
+                                   std::to_string(glue.line) +
+                                   "_" + std::to_string(i);
+            std::vector<Stmt> expanded;
+            Stmt let(Stmt::Let);
+            let.name = packName;
+            let.ty = Ty::Ptr;
+            let.isPtr = true;
+            let.expr = p7GlueCall(glue, fn);
+            expanded.push_back(std::move(let));
+            for (size_t k = 0;
+                 k < glue.writeBackIndices.size(); k++) {
+                int index = glue.writeBackIndices[k];
+                Stmt assign(Stmt::Assign);
+                assign.name = glue.captureNames[index];
+                assign.expr = p7PackUnpack(
+                    packName, static_cast<int>(k),
+                    glue.captureDescs[index]);
+                expanded.push_back(std::move(assign));
+            }
+            if (isReturn) {
+                Stmt ret(Stmt::Return);
+                if (!glue.javaReturnDesc.empty())
+                    ret.expr = p7PackUnpack(
+                        packName,
+                        static_cast<int>(
+                            glue.writeBackIndices.size()),
+                        glue.javaReturnDesc);
+                expanded.push_back(std::move(ret));
+            }
+            body.erase(body.begin() +
+                       static_cast<long>(i));
+            body.insert(body.begin() + static_cast<long>(i),
+                        std::make_move_iterator(
+                            expanded.begin()),
+                        std::make_move_iterator(expanded.end()));
+            i += expanded.size() - 1;
+            n++;
+            continue;
+        }
+        n += p7RewriteStmt(body[i], glue, fn);
+    }
     return n;
 }
 
@@ -20402,7 +20849,15 @@ static std::vector<P7Peer> p7DerivePeers(
             const P7Leaf& leaf = degrade.leaves[leafIdx];
             aster::dex::DexMethod method =
                 degrade.results[leafIdx].method;
-            std::string outName = outputNameFor(leaf.member);
+            // Synthetic fragment leaves keep their p7syn name:
+            // renaming every fragment to the member name makes
+            // repeated fragments (sb.append twice, runnable.run
+            // in both branches) collide on (name, descriptor)
+            // and the later fragment's glue is dropped, leaving
+            // its placeholder external unresolved.
+            std::string outName = leaf.synthetic
+                                      ? method.name
+                                      : outputNameFor(leaf.member);
             if (outName != method.name) {
                 method.name = outName;
                 method.accessFlags =
@@ -20430,6 +20885,9 @@ static std::vector<P7Peer> p7DerivePeers(
             glue.captureNames = leaf.captureNames;
             glue.captureDescs = leaf.captureDescs;
             glue.writeBackIndex = leaf.writeBackIndex;
+            glue.writeBackIndices = leaf.writeBackIndices;
+            glue.packReturn = leaf.packReturn;
+            glue.javaReturnDesc = leaf.javaReturnDesc;
             glue.eventBody = leaf.eventBody;
             glue.throwsUnconditionally =
                 leaf.throwsUnconditionally ||
@@ -21330,10 +21788,20 @@ static std::vector<P7Peer> p7DerivePeers(
                     auto& fn = result.functions[fi];
                     if (fn.external) continue;
                     int before = rewritten;
-                    for (auto& stmt : fn.body)
-                        rewritten += p7RewriteStmt(stmt, glue, fn);
+                    rewritten +=
+                        p7RewriteList(fn.body, glue, fn);
                     if (deltaOut && rewritten > before)
                         rewrittenIndices.insert(fi);
+                }
+                if (rewritten > 0 && glue.packReturn) {
+                    conversionExternals.insert(
+                        "__aster_cn_t_pack_get");
+                    conversionExternals.insert(
+                        "__aster_cn_t_unbox_int");
+                    conversionExternals.insert(
+                        "__aster_cn_t_unbox_float");
+                    conversionExternals.insert(
+                        "__aster_cn_t_object_to_text");
                 }
                 if (rewritten == 0)
                     std::cerr
@@ -21797,7 +22265,9 @@ static std::vector<P7Peer> p7DerivePeers(
         ext.external = true;
         ext.sourceName = name;
         std::vector<Ty> params;
-        if (name == "__aster_cn_t_box_int_local" ||
+        if (name == "__aster_cn_t_pack_get")
+            params = {Ty::Ptr, Ty::I32};
+        else if (name == "__aster_cn_t_box_int_local" ||
             name == "__aster_cn_t_unbox_int")
             params = {name == "__aster_cn_t_box_int_local"
                           ? Ty::I64
@@ -22013,13 +22483,21 @@ __TEXTLIST_ESCAPE__
 // Toast.makeText(null, ...) faulted in Toast.<init> (0x428).
 // The 文本->对象 conversion was not at fault (JNIEnv present,
 // String.valueOf entered). Resolution for a Context-family
-// proxy receiver/argument, in order: slot peer half when it is
-// really an instance of the descriptor class (a 窗口 peer half
-// extends Object, not Context, so a blind slot hit is wrong
-// after an instance leaf lazily created it); the value itself
-// when it already is such a jobject （取全局环境/取安卓环境
-// results); the carrier Activity (the only real Activity in
-// this carrier model) for Context/Activity descriptors.
+// proxy receiver/argument, in order: the value itself when it
+// already is such a jobject （取全局环境/取安卓环境 results --
+// an explicit real Context is never replaced); the carrier
+// Activity (the only real Activity in this carrier model) for
+// Context/Activity descriptors; the slot peer half when it is
+// really an instance of the descriptor class. The carrier
+// outranks the slot peer for Context/Activity (2026-12-18
+// default-events2 device round): a 窗口 peer half extends
+// Activity, so the old slot-first order packed the detached
+// peer -- created by the @code onInit leaf glue, never
+// attached by the framework, no window/token/theme of its
+// own -- as the Toast Context, and no Toast showed on either
+// carrier while menu/back dispatch worked. The carrier is
+// the Activity the framework attached; a peer half is only
+// the Java face of the native window object.
 // fallback: 0 = no carrier (Application/Service/
 // BroadcastReceiver/AppCompatActivity -- the carrier is none
 // of those, fail closed), 1 = carrier even for a null self
@@ -22054,13 +22532,64 @@ fn p7_is_instance_of(env: ptr, obj: ptr, binary: ptr) : i32 {
     let bad: i32 = p4_check(env);
     return r;
 }
+// Attach a detached ContextWrapper peer half to the carrier
+// Activity through the SDK surface: getBaseContext() (public)
+// reports a still-null base, attachBaseContext(Context)
+// (protected, inherited by every Activity/Service peer) sets
+// it. The 2026-12-17 fix seeded the ContextWrapper.mBase
+// field directly through GetFieldID(peerClass, "mBase", ...)
+// on the assumption that JNI walks superclasses ignoring
+// access control; on device that lookup cannot succeed --
+// mBase is package-private in android.content, a peer class
+// in the app package does not inherit it, and the field is
+// a non-SDK interface besides -- so the seed silently
+// probe-failed, the peer stayed detached, and
+// Toast.makeText(peer, ...) NPEd in getResources()/
+// getSystemService() (default-events2 three packages,
+// 2026-12-18: menu item and back handling worked, every
+// Toast absent, no mText in logcat). The host fake-JNI
+// harness answered every GetFieldID with success, so it
+// reported the seed working; section 36 now models the
+// field lookup failure. An already-attached base is never
+// overwritten (attachBaseContext throws IllegalStateException
+// on a second attach, cleared here); peers that are not
+// ContextWrappers probe-fail with a cleared exception.
+// GetMethodID 264, CallObjectMethodA 288, CallVoidMethodA
+// 504, DeleteLocalRef 184 (NDK jni.h).
+fn p7_attach_base_context(env: ptr, peer: ptr, cls: ptr) : void {
+    let z: ptr = 0;
+    if (g_p4_activity == z || peer == z || cls == z) { return; }
+    let get_method: fn(ptr, ptr, ptr, ptr) : ptr =
+        p4_fn(env, 264);
+    let get_base: ptr = get_method(
+        env, cls, "getBaseContext",
+        "()Landroid/content/Context;");
+    if (p4_check(env) != 0 || get_base == z) { return; }
+    let args: i64[1] = 0;
+    let call_obj: fn(ptr, ptr, ptr, ptr) : ptr =
+        p4_fn(env, 288);
+    let base: ptr = call_obj(env, peer, get_base,
+                             ptr(&args[0]));
+    if (p4_check(env) != 0) { return; }
+    if (base != z) {
+        let del_local: fn(ptr, ptr) : void = p4_fn(env, 184);
+        del_local(env, base);
+        let bad_del: i32 = p4_check(env);
+        return;
+    }
+    let attach: ptr = get_method(
+        env, cls, "attachBaseContext",
+        "(Landroid/content/Context;)V");
+    if (p4_check(env) != 0 || attach == z) { return; }
+    args[0] = i64(g_p4_activity);
+    let call_void: fn(ptr, ptr, ptr, ptr) : void =
+        p4_fn(env, 504);
+    call_void(env, peer, attach, ptr(&args[0]));
+    let bad: i32 = p4_check(env);
+}
 fn p7_proxy_receiver(env: ptr, native: ptr, binary: ptr,
                      fallback: i32) : ptr {
     let z: ptr = 0;
-    let ref: ptr = p7_ref_of_native(native);
-    if (ref != z && p7_is_instance_of(env, ref, binary) != 0) {
-        return ref;
-    }
     if (native != z &&
         p7_is_instance_of(env, native, binary) != 0) {
         return native;
@@ -22068,6 +22597,24 @@ fn p7_proxy_receiver(env: ptr, native: ptr, binary: ptr,
     if (fallback == 1 ||
         (fallback == 2 && native != z)) {
         if (g_p4_activity != z) { return g_p4_activity; }
+    }
+    let ref: ptr = p7_ref_of_native(native);
+    if (ref != z && p7_is_instance_of(env, ref, binary) != 0) {
+        // No carrier to prefer (fallback 0 descriptor, or the
+        // carrier is not captured yet): the peer half is the
+        // Context, so attach it first -- it may have been
+        // created before the carrier was captured or bound
+        // Java-first without seeding.
+        let get_class: fn(ptr, ptr) : ptr = p4_fn(env, 248);
+        let cls: ptr = get_class(env, ref);
+        if (p4_check(env) == 0 && cls != z) {
+            p7_attach_base_context(env, ref, cls);
+            let del_local: fn(ptr, ptr) : void =
+                p4_fn(env, 184);
+            del_local(env, cls);
+            let bad: i32 = p4_check(env);
+        }
+        return ref;
     }
     if (native != z || fallback == 1) {
         let pos: i32 = 0;
@@ -22101,6 +22648,21 @@ fn p7_seed_context_field(env: ptr, peer: ptr, cls: ptr) : void {
     let z: ptr = 0;
     if (g_p4_activity == z || peer == z || cls == z) { return; }
     let get_field: fn(ptr, ptr, ptr, ptr) : ptr = p4_fn(env, 752);
+    // 窗口 family: the peer extends Activity (the 结绳 window
+    // IS the Activity), but p7_create's no-arg NewObject never
+    // attaches it, so its base context stays null and every
+    // Context use of the peer half itself -- @code onInit
+    // calling Toast.makeText(this, ...) -- NPEs inside
+    // ContextWrapper.getResources()/getSystemService(), which
+    // the leaf glue then clears and logs: dispatch fired, no
+    // Toast ever showed (default-events2 device rounds
+    // 2026-12-17/18). Attach the carrier Activity as the base
+    // context through getBaseContext/attachBaseContext; the
+    // direct mBase field seed this replaces could not resolve
+    // on device (see p7_attach_base_context). Proxy leaves no
+    // longer depend on this: p7_proxy_receiver prefers the
+    // carrier itself for Context/Activity descriptors.
+    p7_attach_base_context(env, peer, cls);
     let fid: ptr = get_field(env, cls, "context",
                              "Landroid/content/Context;");
     if (p4_check(env) != 0 || fid == z) { return; }
@@ -22756,6 +23318,230 @@ fn __aster_cn_t_delete_local_ref(obj: ptr) : void {
     // check-p4-jni-offsets.py).
     let del: fn(ptr, ptr) : void = p4_fn(env, 184);
     del(env, obj);
+}
+// 对象[] array crossing (FIX-LOG deviation, 14 leaves with a
+// [Ljava/lang/Object; parameter: 反射 执行/创建实例, 格式化,
+// 设置扩展2, 数组操作, 调试输出2, ...): a native 对象[] is a
+// heap array (16-byte header: magic "ASTRARR1" + i64 count,
+// elements at +16, each element an 对象 slot holding a
+// jobject), while the leaf descriptor wants a Java Object[].
+// Packing the native pointer raw is the template-crash shape
+// again (ART DecodeGlobal on the array body). Conversion
+// therefore happens at every descriptor-typed crossing: leaf
+// pack/return below, Java->native forwarding parameter/return,
+// field accessors, and the 对象[] <-> 对象 slot conversion
+// (t_lowering convertValue, wrappers at the end of this block).
+// JNI offsets (NDK jni.h, asserted by check-p4-jni-offsets.py):
+// NewLocalRef index 25 offset 200, GetArrayLength index 171
+// offset 1368, NewObjectArray index 172 offset 1376,
+// GetObjectArrayElement index 173 offset 1384,
+// SetObjectArrayElement index 174 offset 1392.
+// Round-3 rule throughout: a value is probed through JNI only
+// when it is in the known-ref registry (obtained from JNI by
+// us). A noted value in an 对象[] slot is already a Java
+// array (leaf return / forwarding argument stored before this
+// crossing existed) and passes through after an IsInstanceOf
+// check; an unnoted value is read as a native array only
+// after its header magic matches (the same gate
+// __aster_cn_t_array_length uses), never probed. Elements
+// resolve peer native halves via p7_java_of_native; an
+// element that is neither null, a noted jobject, nor a peer
+// half (a raw 文本 char* or scalar bits that bypassed
+// convertValue, a nested native array) fails the whole
+// conversion closed with a named log instead of packing a
+// bogus reference.
+fn p7_object_array_native_len(native: ptr) : i64 {
+    let z: ptr = 0;
+    if (native == z) { return -1; }
+    let header: ptr = ptr(i64(native) - 16);
+    if (load_i64(header) != 4707198747792265777) { return -1; }  // 0x4153545241525231
+    let n: i64 = load_i64(header + 8);
+    if (n < 0 || n > 16777216) { return -1; }
+    return n;
+}
+// Native 对象[] -> Java Object[] local ref (caller deletes;
+// null in -> null out, conversion failure -> null + log, so
+// the leaf glue can fail closed on non-null in / null out).
+fn p7_object_array_to_java(env: ptr, native: ptr) : ptr {
+    let z: ptr = 0;
+    if (native == z) { return z; }
+    if (env == z) {
+        p4_show_log("p7 object-array-to-java: no JNIEnv, null");
+        return z;
+    }
+    if (p7_is_known_ref(native) != 0) {
+        if (p7_is_instance(env, native,
+                           "[Ljava/lang/Object;") == 0) {
+            p4_show_log("p7 object-array-to-java: noted value is not a Java Object[], null");
+            return z;
+        }
+        // Owned local copy so the caller may delete uniformly
+        // without deleting the stored reference itself.
+        let new_local: fn(ptr, ptr) : ptr = p4_fn(env, 200);
+        let local: ptr = new_local(env, native);
+        if (local == z || p7_exc_pending(env) != 0) {
+            p7_note_exc(env);
+            return z;
+        }
+        return p7_note_known_ref(local);
+    }
+    let n: i64 = p7_object_array_native_len(native);
+    if (n < 0) {
+        p4_show_log("p7 object-array-to-java: unnoted value is not a native object array (bad header), null");
+        return z;
+    }
+    let cls: ptr = p4_find_class(env, "java/lang/Object");
+    if (cls == z) { return z; }
+    let new_array: fn(ptr, i32, ptr, ptr) : ptr =
+        p4_fn(env, 1376);
+    let jarr: ptr = new_array(env, i32(n), cls, z);
+    if (jarr == z || p7_exc_pending(env) != 0) {
+        p7_note_exc(env);
+        return z;
+    }
+    jarr = p7_note_known_ref(jarr);
+    let set_elem: fn(ptr, ptr, i32, ptr) : void =
+        p4_fn(env, 1392);
+    let i: i64 = 0;
+    while (i < n) {
+        let elem: ptr = load_ptr(native + i32(i * 8));
+        let jelem: ptr = p7_java_of_native(elem);
+        if (jelem != z && p7_is_known_ref(jelem) == 0) {
+            p4_show_log("p7 object-array-to-java: element is not a noted jobject (raw native value in object slot), null");
+            p7_delete_local(env, jarr);
+            return z;
+        }
+        set_elem(env, jarr, i32(i), jelem);
+        if (p7_exc_pending(env) != 0) {
+            p7_note_exc(env);
+            p7_delete_local(env, jarr);
+            return z;
+        }
+        i = i + 1;
+    }
+    return jarr;
+}
+// Java Object[] -> native 对象[] (arena array, header +
+// element slots). Elements become global refs (they outlive
+// the call in native slots, arena/no-free model). The caller
+// obtained jarr from JNI (leaf return, forwarding/accessor
+// argument); it is noted here before any probe. A noted
+// non-array or an unnoted value that is not a native array
+// fails closed (null + log); a native array passes through
+// unchanged (对象 slot already holding the native form).
+fn p7_object_array_from_java(env: ptr, jarr: ptr) : ptr {
+    let z: ptr = 0;
+    if (jarr == z) { return z; }
+    if (env == z) {
+        p4_show_log("p7 object-array-from-java: no JNIEnv, null");
+        return z;
+    }
+    if (p7_is_known_ref(jarr) == 0) {
+        if (p7_object_array_native_len(jarr) >= 0) {
+            return jarr;
+        }
+        p4_show_log("p7 object-array-from-java: unnoted value is not a native object array, null");
+        return z;
+    }
+    if (p7_is_instance(env, jarr, "[Ljava/lang/Object;") == 0) {
+        p4_show_log("p7 object-array-from-java: noted value is not a Java Object[], null");
+        return z;
+    }
+    let get_len: fn(ptr, ptr) : i32 = p4_fn(env, 1368);
+    let n: i64 = i64(get_len(env, jarr));
+    if (p7_exc_pending(env) != 0 || n < 0 || n > 16777216) {
+        p7_note_exc(env);
+        return z;
+    }
+    let base: ptr = td_alloc(16 + n * 8);
+    if (base == z) {
+        p4_show_log("p7 object-array-from-java: allocation failed, null");
+        return z;
+    }
+    store_i64(base, 4707198747792265777);  // 0x4153545241525231
+    store_i64(base + 8, n);
+    let native: ptr = base + 16;
+    let get_elem: fn(ptr, ptr, i32) : ptr = p4_fn(env, 1384);
+    let i: i64 = 0;
+    while (i < n) {
+        let jelem: ptr = get_elem(env, jarr, i32(i));
+        if (p7_exc_pending(env) != 0) {
+            p7_note_exc(env);
+            return z;
+        }
+        let elem: ptr = p7_global_ref(env, jelem);
+        if (jelem != z) {
+            p7_delete_local(env, jelem);
+        }
+        *(native + i32(i * 8)) = elem;
+        i = i + 1;
+    }
+    return native;
+}
+// Copy Java-side element writes back into the native array
+// after a leaf call (System.arraycopy into a 对象[] target,
+// 反射 argument mutation): without this the leaf would mutate
+// only the transient Java copy. No-op for the noted-Java-array
+// passthrough (native slot already holds that array) and for
+// length mismatches beyond the shorter side.
+fn p7_object_array_copy_back(env: ptr, jarr: ptr,
+                             native: ptr) : void {
+    let z: ptr = 0;
+    if (env == z || jarr == z || native == z) { return; }
+    if (p7_is_known_ref(native) != 0) { return; }
+    let n: i64 = p7_object_array_native_len(native);
+    if (n < 0) { return; }
+    if (p7_is_known_ref(jarr) == 0) { return; }
+    let get_len: fn(ptr, ptr) : i32 = p4_fn(env, 1368);
+    let jn: i64 = i64(get_len(env, jarr));
+    if (p7_exc_pending(env) != 0 || jn < 0) {
+        p7_note_exc(env);
+        return;
+    }
+    if (jn < n) { n = jn; }
+    let get_elem: fn(ptr, ptr, i32) : ptr = p4_fn(env, 1384);
+    let i: i64 = 0;
+    while (i < n) {
+        let jelem: ptr = get_elem(env, jarr, i32(i));
+        if (p7_exc_pending(env) != 0) {
+            p7_note_exc(env);
+            return;
+        }
+        let elem: ptr = p7_global_ref(env, jelem);
+        if (jelem != z) {
+            p7_delete_local(env, jelem);
+        }
+        *(native + i32(i * 8)) = elem;
+        i = i + 1;
+    }
+}
+// 对象[] <-> 对象 slot wrappers (t_lowering convertValue).
+// The 对象 form is a global ref: it may be stored in a
+// field/tag across calls, like the scalar conversions.
+fn __aster_cn_t_object_array_to_object(native: ptr) : ptr {
+    let z: ptr = 0;
+    if (native == z) { return z; }
+    let env: ptr = p7_env_current();
+    if (env == z) {
+        p4_show_log("p7 object-array-to-object: no JNIEnv, null");
+        return z;
+    }
+    let jarr: ptr = p7_object_array_to_java(env, native);
+    if (jarr == z) { return z; }
+    let ref: ptr = p7_global_ref(env, jarr);
+    p7_delete_local(env, jarr);
+    return ref;
+}
+fn __aster_cn_t_object_to_object_array(obj: ptr) : ptr {
+    let z: ptr = 0;
+    if (obj == z) { return z; }
+    let env: ptr = p7_env_current();
+    if (env == z) {
+        p4_show_log("p7 object-to-object-array: no JNIEnv, null");
+        return z;
+    }
+    let target: ptr = p7_java_of_native(obj);
+    return p7_object_array_from_java(env, target);
 }
 // Native 集合<文本> shadow list (bench 2026-12-15: 集合
 // add/get 100k took 70 ms vs Tiecode 7 ms; every element
@@ -23585,6 +24371,55 @@ fn __aster_cn_t_unbox_float(obj: ptr, kind: i32) : f64 {
     let bad: i32 = p4_check(env);
     return r;
 }
+// Multi write-back pack element read (Object[] returned by a
+// synthetic leaf). The leaf glue converts a [Ljava/lang/Object;
+// result through p7_object_array_from_java, so the pack that
+// reaches native code is the native arena array (header magic
+// + element slots holding global refs), NOT a Java array.
+// Reading it through GetObjectArrayElement dereferenced that
+// untrusted native heap pointer as a jobject (placeholder demo
+// device SIGSEGV at 打包三写回, 2026-12-17; round-3 rule: only
+// noted jobjects are probed through JNI). Native form first
+// (header-magic gate, element already a global ref); a noted
+// Java Object[] still reads through JNI (GetObjectArrayElement
+// index 173, offset 1384, jni.h) and returns a global ref so a
+// stored element stays valid across JNI entries, like box_int.
+// Anything else fails closed with a named log.
+fn __aster_cn_t_pack_get(pack: ptr, index: i32) : ptr {
+    let z: ptr = 0;
+    if (pack == z) { return z; }
+    if (p7_is_known_ref(pack) == 0) {
+        let n: i64 = p7_object_array_native_len(pack);
+        if (n >= 0) {
+            if (index < 0 || i64(index) >= n) {
+                p4_show_log("p7 pack-get: index out of range, null");
+                return z;
+            }
+            return load_ptr(pack + index * 8);
+        }
+        let ref: ptr = p7_ref_of_native(pack);
+        if (ref == z || p7_is_known_ref(ref) == 0) {
+            p4_show_log("p7 pack-get: unnoted value is not a native pack, null");
+            return z;
+        }
+        pack = ref;
+    }
+    let env: ptr = p7_env_current();
+    if (env == z) {
+        p4_show_log("p7 pack-get: no JNIEnv, null");
+        return z;
+    }
+    let get_elem: fn(ptr, ptr, i32) : ptr = p4_fn(env, 1384);
+    let elem: ptr = get_elem(env, pack, index);
+    if (p7_exc_pending(env) != 0) {
+        p7_note_exc(env);
+        return z;
+    }
+    if (elem == z) { return z; }
+    let ref: ptr = p7_global_ref(env, elem);
+    p7_delete_local(env, elem);
+    return ref;
+}
 )AST";
     auto holder = [&](const std::string& name) {
         auto it = degrade.holderBinary.find(name);
@@ -24043,6 +24878,59 @@ fn p7_set_handle(env: ptr, self: ptr, handle: i64) : i32 {
     }
     return 1;
 }
+// Java-first peer instance (new #cls<...>() inside an @code
+// leaf, placeholder demo 计数盒.创建读值): the DEX constructor
+// never binds a native half, so mNativeHandle is 0 and the
+// field accessor / forwarding glue read and wrote nothing
+// (recv=0, masked by the pack_get SIGSEGV before it). Create
+// the native half lazily on first accessor/forwarding entry
+// and bind slot + handle exactly like p7_create does for a
+// native-first instance. make is the peer's native constructor
+// (null when the peer has none: fail closed as before).
+fn p7_ensure_native(env: ptr, self: ptr, make: ptr) : ptr {
+    let z: ptr = 0;
+    if (env == z || self == z) { return z; }
+    let native: ptr = p7_native_of(env, self);
+    if (native != z) { return native; }
+    if (make == z) { return z; }
+    let create: fn() : ptr = make;
+    native = create();
+    if (native == z) { return z; }
+    let new_global: fn(ptr, ptr) : ptr = p4_fn(env, 168);
+    let ref: ptr = new_global(env, self);
+    if (ref == z || p7_exc_pending(env) != 0) {
+        p7_note_exc(env);
+        p4_show_log("p7 ensure-native: global ref failed, null");
+        return z;
+    }
+    let handle: i64 = p7_alloc_slot(native, ref);
+    if (handle == 0) {
+        let del: fn(ptr, ptr) : void = p4_fn(env, 176);
+        del(env, ref);
+        p4_show_log("p7 ensure-native: no free slot, null");
+        return z;
+    }
+    if (p7_set_handle(env, self, handle) == 0) {
+        p7_release_handle(env, handle);
+        p4_show_log("p7 ensure-native: set handle failed, null");
+        return z;
+    }
+    // Seed exactly like p7_create: a Java-first 窗口/component
+    // peer is just as detached as a native-first one (no
+    // framework attach, null base context / context / view),
+    // and this path previously skipped seeding entirely, so
+    // its first Context leaf or @code Toast.makeText(this)
+    // hit the same null-base NPE (2026-12-18 audit).
+    let get_class: fn(ptr, ptr) : ptr = p4_fn(env, 248);
+    let cls: ptr = get_class(env, self);
+    if (p4_check(env) == 0 && cls != z) {
+        p7_seed_context_field(env, self, cls);
+        let del_local: fn(ptr, ptr) : void = p4_fn(env, 184);
+        del_local(env, cls);
+        let bad: i32 = p4_check(env);
+    }
+    return native;
+}
 fn p7_register(env: ptr, cls: ptr, table: ptr, count: i32) : i32 {
     let f: fn(ptr, ptr, ptr, i32) : i32 = p4_fn(env, 1720);
     let r: i32 = f(env, cls, table, count);
@@ -24067,37 +24955,43 @@ fn p7_native_set(table: ptr, i: i32, name: ptr, sig: ptr, fn_ptr: ptr) : i32 {
     return i + 1;
 }
 // Slim (2026-12-14): data-driven table fill. Each peer's entries
-// are one packed blob ("name|sig|name|sig...") plus an address
-// table whose slots are the weak-patch sites for pruned glue
-// (null slots skip, same semantics as p7_native_set above).
-// Replaces per-entry fill code (~104 B/entry) and the per-glue
-// _addr() accessors (40 B each).
+// are one packed blob plus an address table whose slots are the
+// weak-patch sites for pruned glue (null slots skip, same
+// semantics as p7_native_set above). Replaces per-entry fill
+// code (~104 B/entry) and the per-glue _addr() accessors
+// (40 B each).
+// The blob is NUL-separated ("name\0sig\0name\0sig\0...") and
+// each table entry points straight into the static literal:
+// JNINativeMethod name/signature must be distinct
+// NUL-terminated strings alive at RegisterNatives time. The
+// first form packed "name|sig|..." and copied each segment
+// into one pair of stack buffers whose addresses every entry
+// shared, so at RegisterNatives time all entries read as the
+// LAST name/signature: only that one method bound (repeatedly,
+// last fn_ptr wins) and every other peer native method threw
+// UnsatisfiedLinkError on first Java-side call (device
+// 2026-12-18 TD-P7G score=-6: selftest's first field-accessor
+// get, nativeGet顺序码, was unbound; extra/dep/order/result
+// all true because leaf DEX bodies need no registration).
+// Same aliasing hit the placeholder demo (device 2026-12-18:
+// 计数盒 blob nativeRelease/nativeGet值/nativeSet值 all read
+// as nativeSet值, first fw.#值 threw UnsatisfiedLinkError,
+// leaf returned 0, recv=0) and the object-array Toast round.
+// Pointing into the static literal needs no per-entry copy,
+// no allocation and no leak, so it supersedes the owned
+// td_alloc-copy forms those rounds proposed.
 fn p7_fill_common(table: ptr, blob: ptr, addrs: ptr, count: i32) : i32 {
     let tn: i32 = 0;
     let pos: i64 = 0;
-    let name_buf: u8[256] = 0;
-    let sig_buf: u8[256] = 0;
     let i: i32 = 0;
     while (i < count) {
-        let n: i64 = 0;
-        while (load_u8(blob + i32(pos)) != 124) {
-            store_u8(ptr(&name_buf[0]) + i32(n), load_u8(blob + i32(pos)));
-            n = n + 1;
-            pos = pos + 1;
-        }
-        store_u8(ptr(&name_buf[0]) + i32(n), 0);
+        let name: ptr = blob + i32(pos);
+        while (load_u8(blob + i32(pos)) != 0) { pos = pos + 1; }
         pos = pos + 1;
-        n = 0;
-        while (load_u8(blob + i32(pos)) != 0 &&
-               load_u8(blob + i32(pos)) != 124) {
-            store_u8(ptr(&sig_buf[0]) + i32(n), load_u8(blob + i32(pos)));
-            n = n + 1;
-            pos = pos + 1;
-        }
-        store_u8(ptr(&sig_buf[0]) + i32(n), 0);
-        if (load_u8(blob + i32(pos)) == 124) { pos = pos + 1; }
-        tn = p7_native_set(table, tn, ptr(&name_buf[0]),
-                           ptr(&sig_buf[0]),
+        let sig: ptr = blob + i32(pos);
+        while (load_u8(blob + i32(pos)) != 0) { pos = pos + 1; }
+        pos = pos + 1;
+        tn = p7_native_set(table, tn, name, sig,
                            load_ptr(addrs + i * 8));
         i = i + 1;
     }
@@ -24155,14 +25049,24 @@ fn p7_register_common(env: ptr, class_slot: ptr, binary: ptr,
         p7_note_exc(env);
         return 0;
     }
+    // Publish the class slot before RegisterNatives: if
+    // registration (or the first leaf call it enables) runs
+    // the peer <clinit>, its nativeRegister export re-enters
+    // here and must answer success at once, not re-run the
+    // whole sequence and overwrite the table under the outer
+    // RegisterNatives call (object-array Toast second device
+    // round 2026-12-18 audit). Cleared again on failure so a
+    // later call retries registration instead of trusting a
+    // half-bound class.
+    *(class_slot) = gcls;
     if (blob != z) {
         let tn: i32 = p7_fill_common(table, blob, addrs, count);
         if (p7_register(env, gcls, table, tn) == 0) {
+            *(class_slot) = z;
             p4_show_log(binary);
             return 0;
         }
     }
-    *(class_slot) = gcls;
     return 1;
 }
 // Leaf-glue descriptor helpers (slim 2026-12-15): every
@@ -24387,6 +25291,15 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                                ": ptr = p7_string_dup(env, " +
                                arg + ");\n";
                         arg = "s" + std::to_string(i);
+                    } else if (i < pm.paramDescs.size() &&
+                               pm.paramDescs[i] ==
+                                   "[Ljava/lang/Object;") {
+                        // Java Object[] -> native 对象[].
+                        out += "    let s" + std::to_string(i) +
+                               ": ptr = "
+                               "p7_object_array_from_java(env, " +
+                               arg + ");\n";
+                        arg = "s" + std::to_string(i);
                     }
                     callArgs += ", " + arg;
                 }
@@ -24400,6 +25313,11 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                     out += "    let text: ptr = call_handler(" +
                            callArgs + ");\n"
                            "    return p7_jstring(env, text);\n";
+                } else if (pm.retDesc ==
+                           "[Ljava/lang/Object;") {
+                    out += "    return "
+                           "p7_object_array_to_java(env, "
+                           "call_handler(" + callArgs + "));\n";
                 } else if (pm.astRet == "ptr") {
                     out += "    return p7_java_of_native("
                            "call_handler(" + callArgs + "));\n";
@@ -24429,6 +25347,10 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                         if (d == "Ljava/lang/String;")
                             out += "    return p7_jstring(env, " +
                                    field->globalName + ");\n";
+                        else if (d == "[Ljava/lang/Object;")
+                            out += "    return "
+                                   "p7_object_array_to_java(env, " +
+                                   field->globalName + ");\n";
                         else if (!d.empty() &&
                                  (d[0] == 'L' || d[0] == '['))
                             // Object field read by Java: flush
@@ -24442,6 +25364,10 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                         if (d == "Ljava/lang/String;")
                             out += "    " + field->globalName +
                                    " = p7_string_dup(env, a0);\n";
+                        else if (d == "[Ljava/lang/Object;")
+                            out += "    " + field->globalName +
+                                   " = p7_object_array_from_java"
+                                   "(env, a0);\n";
                         else
                             out += "    " + field->globalName +
                                    " = a0;\n";
@@ -24449,8 +25375,16 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                     out += "}\n";
                     continue;
                 }
-                out += "    let native: ptr = p7_native_of(env, self);\n"
-                       "    let z: ptr = 0;\n";
+                // Ensure, not just look up: a Java-first peer
+                // (new #cls<...>() in an @code leaf) has no
+                // native half bound yet (see p7_ensure_native).
+                out += "    let z: ptr = 0;\n"
+                       "    let native: ptr = p7_ensure_native(env, "
+                       "self, " +
+                       (peer.newSymbol.empty()
+                            ? std::string("z")
+                            : "ptr(" + peer.newSymbol + ")") +
+                       ");\n";
                 if (pm.astRet != "void") {
                     out += "    if (native == z) { return " + zeroRet() +
                            "; }\n";
@@ -24470,6 +25404,11 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                     else if (d == "Ljava/lang/String;")
                         out += "    return p7_jstring(env, load_ptr("
                                "native + " + off + "));\n";
+                    else if (d == "[Ljava/lang/Object;")
+                        out += "    return "
+                               "p7_object_array_to_java(env, "
+                               "load_ptr(native + " + off +
+                               "));\n";
                     else if (d == "Z")
                         out += "    if (load_u8(native + " + off +
                                ") != 0) { return true; }\n"
@@ -24498,6 +25437,10 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                     else if (d == "Ljava/lang/String;")
                         out += "    *(native + " + off +
                                ") = p7_string_dup(env, a0);\n";
+                    else if (d == "[Ljava/lang/Object;")
+                        out += "    *(native + " + off +
+                               ") = p7_object_array_from_java"
+                               "(env, a0);\n";
                     else if (d == "Z")
                         out += "    if (a0) { store_u8(native + " + off +
                                ", 1); } else { store_u8(native + " + off +
@@ -24510,8 +25453,16 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                 // as owned copies, String results as jstrings.
                 std::string callArgs;
                 if (!pm.isStatic) {
-                    out += "    let native: ptr = p7_native_of(env, "
-                           "self);\n    let z: ptr = 0;\n";
+                    // Ensure: Java-first peer instances bind a
+                    // native half on first entry (accessor note
+                    // above / p7_ensure_native).
+                    out += "    let z: ptr = 0;\n"
+                           "    let native: ptr = "
+                           "p7_ensure_native(env, self, " +
+                           (peer.newSymbol.empty()
+                                ? std::string("z")
+                                : "ptr(" + peer.newSymbol + ")") +
+                           ");\n";
                     if (pm.astRet != "void")
                         out += "    if (native == z) { return " +
                                zeroRet() + "; }\n";
@@ -24526,6 +25477,16 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                         out += "    let s" + std::to_string(i) +
                                ": ptr = p7_string_dup(env, " + arg +
                                ");\n";
+                        arg = "s" + std::to_string(i);
+                    } else if (i < pm.paramDescs.size() &&
+                               pm.paramDescs[i] ==
+                                   "[Ljava/lang/Object;") {
+                        // Java Object[] -> native 对象[] (a_i
+                        // noted at entry above).
+                        out += "    let s" + std::to_string(i) +
+                               ": ptr = "
+                               "p7_object_array_from_java(env, " +
+                               arg + ");\n";
                         arg = "s" + std::to_string(i);
                     }
                     if (!callArgs.empty()) callArgs += ", ";
@@ -24550,6 +25511,12 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                     out += "    let text: ptr = call_fwd(" + callArgs +
                            ");\n"
                            "    return p7_jstring(env, text);\n";
+                } else if (pm.retDesc ==
+                           "[Ljava/lang/Object;") {
+                    // Native 对象[] -> Java Object[] local ref.
+                    out += "    return "
+                           "p7_object_array_to_java(env, "
+                           "call_fwd(" + callArgs + "));\n";
                 } else if (pm.astRet == "ptr") {
                     // Object return to Java: resolve a peer
                     // native half and flush a native
@@ -24595,11 +25562,14 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
         std::string fillBlob;
         size_t fillCount = 0;
         if (!staticHolder) {
-            // Packed blob + address table (see p7_fill_common).
-            // A name/descriptor containing '|' or longer than
-            // the 255-byte parse buffers cannot ride the blob;
-            // fail closed rather than emit a corrupt table.
-            std::string blob = "nativeRelease|(J)V";
+            // Packed blob + address table (see p7_fill_common):
+            // NUL-separated name/signature pairs; table entries
+            // point into this static literal, so no segment is
+            // copied and no length limit applies. A name or
+            // descriptor containing a NUL byte cannot ride the
+            // blob; fail closed rather than emit a corrupt table.
+            std::string blob = std::string("nativeRelease\0(J)V\0",
+                                           19);
             fillBlob = blob;
             std::string addrFields = "a0: ptr";
             std::string addrInit = "p7_native_release";
@@ -24609,14 +25579,15 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                 if (keptGlueFilter &&
                     !keptGlueFilter->count(pm.glueFn))
                     continue;
-                if (pm.dexName.find('|') != std::string::npos ||
-                    pm.descriptor.find('|') != std::string::npos ||
-                    pm.dexName.size() > 255 ||
-                    pm.descriptor.size() > 255)
+                if (pm.dexName.find('\0') != std::string::npos ||
+                    pm.descriptor.find('\0') != std::string::npos)
                     throw Error("build-t-apk: peer method name/"
                                 "descriptor cannot ride the "
                                 "packed fill blob: " + pm.dexName);
-                blob += "|" + pm.dexName + "|" + pm.descriptor;
+                blob += pm.dexName;
+                blob += '\0';
+                blob += pm.descriptor;
+                blob += '\0';
                 addrFields += ", a" + std::to_string(entryCount) +
                               ": ptr";
                 addrInit += ", " + pm.glueFn;
@@ -24770,6 +25741,13 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
             // caller's local-ref frame per call. Object arguments
             // are existing refs and are never deleted here.
             std::vector<int> stringSlots;
+            // 对象[] arguments cross as a Java Object[] this
+            // glue creates (a_arr_<slot>, owned local ref,
+            // deleted on every exit like a_str_); element
+            // writes by the leaf copy back into the native
+            // array after a non-throwing call. The native
+            // expression per slot is kept for the copy-back.
+            std::vector<std::pair<int, std::string>> arraySlots;
             {
                 int slotIdx = 0;
                 // Mirror the pack site below exactly: a proxy
@@ -24789,11 +25767,20 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                     dp.size() == glue.paramDescs.size() + 1) {
                     if (dp[0] == "Ljava/lang/String;")
                         stringSlots.push_back(slotIdx);
+                    if (dp[0] == "[Ljava/lang/Object;")
+                        arraySlots.push_back(
+                            {slotIdx,
+                             glue.hasSelf ? "self" : "z"});
                     slotIdx++;
                 }
-                for (const auto& pd : glue.paramDescs) {
+                for (size_t i = 0; i < glue.paramDescs.size();
+                     ++i) {
+                    const std::string& pd = glue.paramDescs[i];
                     if (pd == "Ljava/lang/String;")
                         stringSlots.push_back(slotIdx);
+                    if (pd == "[Ljava/lang/Object;")
+                        arraySlots.push_back(
+                            {slotIdx, "a" + std::to_string(i)});
                     slotIdx++;
                 }
             }
@@ -24801,6 +25788,15 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
             for (int s : stringSlots)
                 deleteArgs += "p7_delete_local(env, a_str_" +
                               std::to_string(s) + "); ";
+            for (const auto& as : arraySlots)
+                deleteArgs += "p7_delete_local(env, a_arr_" +
+                              std::to_string(as.first) + "); ";
+            std::string copyBackArgs;
+            for (const auto& as : arraySlots)
+                copyBackArgs +=
+                    "p7_object_array_copy_back(env, a_arr_" +
+                    std::to_string(as.first) + ", " + as.second +
+                    "); ";
             auto failRet = [&]() {
                 return deleteArgs +
                        (astRet == "void"
@@ -24836,6 +25832,10 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                        "    let z: ptr = 0;\n";
                 for (int s : stringSlots)
                     out += "    let a_str_" + std::to_string(s) +
+                           ": ptr = z;\n";
+                for (const auto& as : arraySlots)
+                    out += "    let a_arr_" +
+                           std::to_string(as.first) +
                            ": ptr = z;\n";
                 out += "    if (env == z) { p4_show_log(\"p7 leaf " +
                        p4EscapeAstString(glue.owner + "." +
@@ -24904,6 +25904,24 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                     return "    " + local + " = p7_jstring(env, " +
                            expr + ");\n"
                            "    *(" + at + ") = " + local + ";\n";
+                }
+                if (desc == "[Ljava/lang/Object;") {
+                    // 对象[] crossing: native heap array ->
+                    // Java Object[] (elements already jobjects
+                    // in their 对象 slots). Conversion failure
+                    // on a non-null argument fails the leaf
+                    // closed instead of packing the native
+                    // pointer raw (DecodeGlobal crash shape).
+                    std::string local = "a_arr_" +
+                                        std::to_string(slot - 1);
+                    return "    " + local +
+                           " = p7_object_array_to_java(env, " +
+                           expr + ");\n"
+                           "    if (" + local + " == z && " +
+                           expr + " != z) { " + failRet() +
+                           " }\n"
+                           "    *(" + at + ") = " + local +
+                           ";\n";
                 }
                 if (desc == "I" || desc == "B" || desc == "S" ||
                     desc == "C")
@@ -25046,7 +26064,8 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                        p4EscapeAstString(glue.owner + "." +
                                          glue.member) +
                        "\");\n"
-                       "    " + deleteArgs + "return;\n";
+                       "    " + copyBackArgs + deleteArgs +
+                       "return;\n";
             } else {
                 out += "    let got: " + std::string(ci.astType) +
                        " = call_leaf(env, " + target +
@@ -25064,7 +26083,18 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                        failRet() + " }\n";
                 if (rd == "Z")
                     out += "    let result: bool = got != 0;\n"
-                           "    " + deleteArgs +
+                           "    " + copyBackArgs + deleteArgs +
+                           "return result;\n";
+                else if (rd == "[Ljava/lang/Object;")
+                    // Java Object[] result -> native 对象[]
+                    // (got is a fresh JNI ref: note it before
+                    // the helper probes it), then release the
+                    // result local ref and argument refs.
+                    out += "    let result: ptr = "
+                           "p7_object_array_from_java(env, "
+                           "p7_note_known_ref(got));\n"
+                           "    p7_delete_local(env, got);\n"
+                           "    " + copyBackArgs + deleteArgs +
                            "return result;\n";
                 else if (rd == "Ljava/lang/String;")
                     // Copy out, then release the result local ref
@@ -25072,7 +26102,7 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                     out += "    let result: ptr = "
                            "p7_string_dup(env, got);\n"
                            "    p7_delete_local(env, got);\n"
-                           "    " + deleteArgs +
+                           "    " + copyBackArgs + deleteArgs +
                            "return result;\n";
                 else if (std::string(ci.astType) == "ptr")
                     // Note the jobject before it enters native
@@ -25084,10 +26114,11 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                     // (i32/i64/f32/f64) are not refs.
                     out += "    let result: ptr = "
                            "p7_note_known_ref(got);\n"
-                           "    " + deleteArgs +
+                           "    " + copyBackArgs + deleteArgs +
                            "return result;\n";
                 else
-                    out += "    " + deleteArgs + "return got;\n";
+                    out += "    " + copyBackArgs + deleteArgs +
+                           "return got;\n";
             }
             out += "}\n";
         }
@@ -25830,7 +26861,7 @@ static int runBuildTApk(int argc,char**argv){
             if(!hash.empty()){
                 keyOut=tapkCache.keyFor("archive",
                     path+"|"+(packaged?"packaged":"compile-only")+
-                    "|"+hash);
+                    "|"+hash+"|bootstrap-v1");
                 std::string bodyKey=tapkCache.keyFor(
                     "archive-body",keyOut);
                 // Resident daemon: live archive shell from the
@@ -26730,6 +27761,7 @@ static int runBuildTApk(int argc,char**argv){
             shell.manifestBytes=slot.archive.manifestBytes;
             shell.entryNames=slot.archive.entryNames;
             shell.serviceProviders=slot.archive.serviceProviders;
+            shell.payloadEntries=slot.archive.payloadEntries;
             table.addArchive(std::move(slot.archive));
             archives.push_back(std::move(shell));
         }
@@ -26957,6 +27989,35 @@ static int runBuildTApk(int argc,char**argv){
     // (INSTALL_PARSE_FAILED_MANIFEST_MALFORMED, meta-data
     // android:resource). Unsupported resource kinds fail closed.
     std::vector<ApkExtras::Resource> apkResources;
+    // AAR resource merge state (feature-aar-resources): the
+    // collected set, provisional ids for every merged entry
+    // (R classes + manifest references resolve against
+    // these), and the framework resolver over android.jar's
+    // R classes. Final ids are assigned after dex/native gc
+    // decides which resources are reachable; app-declared
+    // resources keep their ids either way.
+    aster::resources::Set aarResSet;
+    std::map<std::string,uint32_t> aarResProvisionalIds;
+    std::set<std::string> aarResOverridden;
+    std::vector<ApkExtras::ExtraEntry> aarExtraEntries;
+    std::string aarResFingerprint;
+    aster::resources::Framework aarFramework;
+    aarFramework.resource=[&](const std::string& type,
+                              const std::string& name)->uint32_t{
+        const aster::binding::ClassFile* cls=
+            table.findClass("android/R$"+type);
+        if(!cls)return 0;
+        for(const auto& field:cls->fields)
+            if(field.name==name&&field.constantValue&&
+               field.constantValue->kind==
+                   aster::dex::DexValue::Kind::Int)
+                return static_cast<uint32_t>(
+                    field.constantValue->integer);
+        return 0;
+    };
+    aarFramework.attr=[&](const std::string& name)->uint32_t{
+        return aarFramework.resource("attr",name);
+    };
     {
         std::vector<std::string> resTypes;
         std::map<std::string,uint32_t> resCount;
@@ -27100,6 +28161,90 @@ static int runBuildTApk(int argc,char**argv){
             apkResources.push_back(std::move(res));
             std::cerr<<"aster build-t-apk: resource "<<key<<" <- "
                      <<found<<" (id 0x"<<std::hex<<id<<std::dec<<")\n";
+        }
+    }
+    {
+        aarResSet=aster::resources::collect(archives);
+        aarExtraEntries=aarResSet.extraEntries;
+        for(size_t i=0;i<aarResSet.notes.size()&&i<20;++i)
+            std::cerr<<"aster build-t-apk: aar resources: "
+                     <<aarResSet.notes[i]<<"\n";
+        if(aarResSet.notes.size()>20)
+            std::cerr<<"aster build-t-apk: aar resources: "
+                     <<(aarResSet.notes.size()-20)
+                     <<" more merge note(s)\n";
+        // Provisional ids in packager order: built-ins
+        // drawable=1/string=2 (one entry each), then app
+        // resources in declaration order, then merged AAR
+        // entries sorted by type/name. App declarations win
+        // over a same-key AAR entry.
+        std::vector<std::string> types={"drawable","string"};
+        std::map<std::string,uint32_t> counts={
+            {"drawable",1},{"string",1}};
+        auto assignId=[&](const std::string& type){
+            if(std::find(types.begin(),types.end(),type)==
+               types.end())
+                types.push_back(type);
+            uint32_t typeId=1;
+            for(size_t i=0;i<types.size();++i)
+                if(types[i]==type)typeId=1+(uint32_t)i;
+            return (0x7fu<<24)|(typeId<<16)|counts[type]++;
+        };
+        for(const auto& res:apkResources)
+            aarResProvisionalIds[res.type+"/"+res.name]=
+                assignId(res.type);
+        for(const auto& kv:aarResSet.entries){
+            const auto& entry=kv.second;
+            if(decl.resourceIds.count(kv.first)){
+                aarResOverridden.insert(kv.first);
+                std::cerr<<"aster build-t-apk: aar resources: "
+                         <<kv.first
+                         <<" overridden by app declaration\n";
+                aarResProvisionalIds[kv.first]=
+                    decl.resourceIds[kv.first];
+                continue;
+            }
+            if(entry.type=="styleable")continue;
+            uint32_t id=assignId(entry.type);
+            aarResProvisionalIds[kv.first]=id;
+            decl.resourceIds[kv.first]=id;
+        }
+        // Framework attr ids for declare-styleable arrays.
+        for(const auto& kv:aarResSet.entries){
+            if(kv.second.type!="styleable")continue;
+            for(const auto& variant:kv.second.variants){
+                if(!variant.isValue)continue;
+                for(const auto& attr:variant.node.children){
+                    std::string attrName=attr.attribute("name");
+                    if(attrName.rfind("android:",0)==0){
+                        uint32_t id=aarFramework.attr(
+                            attrName.substr(8));
+                        if(id)aarResProvisionalIds[
+                            "android:attr/"+attrName.substr(8)]=id;
+                    }
+                }
+            }
+        }
+        if(!aarResSet.entries.empty()||
+           !aarExtraEntries.empty()){
+            std::cerr<<"aster build-t-apk: aar resources: "
+                     <<aarResSet.entries.size()
+                     <<" merged resource(s), "
+                     <<aarResSet.totalVariants
+                     <<" variant(s), "<<aarExtraEntries.size()
+                     <<" asset/jni entr"
+                     <<(aarExtraEntries.size()==1?"y":"ies")
+                     <<" from packaged AARs\n";
+            CacheWriter fw;
+            fw.startHash();
+            for(const auto& kv:aarResProvisionalIds){
+                fw.str(kv.first);fw.u32(kv.second);
+            }
+            for(const auto& extra:aarExtraEntries){
+                fw.str(extra.path);
+                fw.bytes(extra.bytes);
+            }
+            aarResFingerprint=fw.finishHash();
         }
     }
     std::vector<aster::manifest::AarManifest> aarManifests;
@@ -27507,8 +28652,9 @@ static int runBuildTApk(int argc,char**argv){
         // because convertArchivesToDex only converts packaged
         // classes). App-priority: dependency copies of
         // extra_java / peer / carrier classes stay out, each
-        // exclusion logged by name below; the 8 invokedynamic
-        // classes are excluded by name inside the converter.
+        // exclusion logged by name below. invokedynamic sites in
+        // dependency classes are desugared inside the converter
+        // (synthetic lambda classes / StringBuilder chains).
         aster::binding::D8Options d8Options;
         d8Options.jobs=tapkJobsCapped();
         d8Options.excludedClasses=extraJava.definedBinaries;
@@ -27528,8 +28674,7 @@ static int runBuildTApk(int argc,char**argv){
                 for(const std::string& name:
                         d8Options.excludedClasses)
                     material+="|exclude:"+name;
-                material+=d8Options.excludeInvokedynamic
-                    ?"|exclude-invokedynamic":"|keep-invokedynamic";
+                material+="|invokedynamic-desugar-v1";
                 if(cacheable){
                     d8Key=tapkCache.keyFor("d8",material);
                     d8CacheKey=d8Key;
@@ -27588,6 +28733,8 @@ static int runBuildTApk(int argc,char**argv){
                     writer.u32(converted.stats.convertedMethods);
                     writer.u32(converted.stats.excludedClasses);
                     writer.u32(converted.stats.excludedMethods);
+                    writer.u32(converted.stats.syntheticClasses);
+                    writer.u32(converted.stats.invokedynamicSites);
                     cacheSer(writer,converted.excludedClassNames);
                     payload+=writer.buf;
                     tapkCache.store("d8",d8Key,payload);
@@ -27597,7 +28744,11 @@ static int runBuildTApk(int argc,char**argv){
         std::cerr<<"aster build-t-apk: D8 subset converted "
                  <<converted.stats.convertedClasses<<" classes / "
                  <<converted.stats.convertedMethods<<" methods, excluded "
-                 <<converted.stats.excludedClasses<<" classes\n";
+                 <<converted.stats.excludedClasses<<" classes, "
+                 <<converted.stats.syntheticClasses
+                 <<" synthetic lambda classes ("
+                 <<converted.stats.invokedynamicSites
+                 <<" invokedynamic sites desugared)\n";
         for(const auto& name:converted.excludedClassNames)
             std::cerr<<"aster build-t-apk: D8 excluded "<<name
                      <<"\n";
@@ -27611,6 +28762,45 @@ static int runBuildTApk(int argc,char**argv){
     lazyArchiveBodies.clear();
     lazyArchiveBodies.shrink_to_fit();
     tapkTimer.mark("d8-convert");
+    // Generated R classes (feature-aar-resources): library
+    // code sgets <pkg>.R$<type>.<name>; the AAR ships no R
+    // class, only R.txt. Generate them with provisional ids
+    // (patched to final ids after gc decides the reachable
+    // resource set) unless a dependency already defines R
+    // for that package. Dex-gc/member-gc then keep exactly
+    // the R classes/fields kept code references.
+    if(useD8&&!aarResSet.entries.empty()){
+        std::set<std::string> skipPackages;
+        std::string appBinary=packageName;
+        for(char& c:appBinary)if(c=='.')c='/';
+        for(const auto& cls:dexClasses){
+            size_t at=cls.binaryName.rfind("/R$");
+            if(at!=std::string::npos)
+                skipPackages.insert(cls.binaryName.substr(0,at));
+            else if(cls.binaryName.size()>2&&
+                    cls.binaryName.compare(
+                        cls.binaryName.size()-2,2,"/R")==0)
+                skipPackages.insert(cls.binaryName.substr(
+                    0,cls.binaryName.size()-2));
+        }
+        std::vector<std::string> rNotes;
+        std::vector<aster::dex::DexClass> rClasses=
+            aster::resources::buildRClasses(
+                aarResSet,appBinary,aarResProvisionalIds,
+                skipPackages,rNotes);
+        for(size_t i=0;i<rNotes.size()&&i<20;++i)
+            std::cerr<<"aster build-t-apk: aar resources: "
+                     <<rNotes[i]<<"\n";
+        if(rNotes.size()>20)
+            std::cerr<<"aster build-t-apk: aar resources: "
+                     <<(rNotes.size()-20)<<" more R note(s)\n";
+        if(!rClasses.empty())
+            std::cerr<<"aster build-t-apk: aar resources: "
+                     <<rClasses.size()
+                     <<" generated R class(es)\n";
+        for(auto& cls:rClasses)
+            dexClasses.push_back(std::move(cls));
+    }
     // P7e Runnable carrier for paired submit blocks: fields carry
     // the native function/self/capture-pack/target pointers as
     // longs; run() is native (bootstrap p7_runnable_run).
@@ -27786,6 +28976,7 @@ static int runBuildTApk(int argc,char**argv){
         fw.str(d8CacheKey);
         fw.boolean(useD8);
         fw.boolean(needRunnable);
+        fw.str(aarResFingerprint);
         dexClassesFingerprint=fw.finishHash();
     }
     // DEX pruning (dex-gc, default on; --no-dex-gc ships the whole
@@ -28142,32 +29333,157 @@ static int runBuildTApk(int argc,char**argv){
     // M2 self-check thread was never started and no TD-M2 verdict
     // was ever emitted (P5c device round 1).
     std::string eventSymbol,newSymbol,eventOwner;
+    bool entryIsMethod=false;
     for(const auto& handler:result.eventHandlers)
         if(handler.name=="创建完毕"){
             eventOwner=handler.ownerClass;
             eventSymbol=handler.symbol;
             break;
         }
-    // Default window events (2026-12-15 audit): every handler
-    // the entry window defines for a 窗口 default event, keyed
-    // by event name. The carrier forwards the framework
-    // callbacks to the generated dispatch hook below; a missing
-    // handler keeps the platform default. Handlers whose
-    // parameters are Java objects （菜单/菜单项/启动信息/文本[]
-    // arrays) have no native conversion yet and are named in a
-    // build note instead of silently dropped.
-    std::map<std::string,std::string> windowHandlers;
+    // Default window events (2026-12-15 audit, round 2
+    // 2026-12-17): every handler the entry window defines for
+    // a 窗口 default event, keyed by event name, in BOTH
+    // spellings -- the event block (事件 启动窗口:返回键被按下)
+    // and the method override (子类 方法 返回键被按下, the
+    // @虚拟事件/@虚拟方法 form the base 窗口 class declares).
+    // Round 1 dispatched only the event form and named the
+    // Java-object events （菜单被创建/菜单项被选中/获得返回数据/
+    // 申请权限完毕） in a build note; both gaps are wired now
+    // (object hook below converts Menu/MenuItem/Intent and
+    // String[]/int[] to the .t parameter shapes), plus onInit
+    // (方法 onInit override or @code member, called between
+    // 即将创建 and 创建完毕 as in the 结绳 窗口.onCreate).
+    // A handler whose parameter count does not match the
+    // default-event signature is a named build error, never a
+    // silent ABI mismatch or a silently dropped handler.
+    struct WindowEventSpec{const char* name;size_t arity;};
+    static const WindowEventSpec kWindowEvents[]={
+        {"即将创建",0},{"创建完毕",0},{"被启动",0},{"被恢复",0},
+        {"被暂停",0},{"被停止",0},{"被重新启动",0},{"被销毁",0},
+        {"返回键被按下",0},{"标题栏返回键被单击",0},
+        {"按下某键",1},{"屏幕方向被改变",1},
+        {"菜单被创建",1},{"菜单项被选中",1},
+        {"获得返回数据",3},{"申请权限完毕",3},{"onInit",0},
+    };
+    auto findFn=[&](const std::string& symbol)->const Function*{
+        for(const auto& fn:result.functions)
+            if(fn.name==symbol&&!fn.external)return &fn;
+        return nullptr;
+    };
+    auto methodSymbolFor=[&](const std::string& owner,
+                             const std::string& name){
+        return "__aster_cn_method_"+
+               aster::cnMangleSymbolPart(owner)+"_"+
+               aster::cnMangleSymbolPart(name);
+    };
+    // Method-form 创建完毕 entry: no event block, but a
+    // subclass overrides 方法 创建完毕. The base 窗口 family
+    // declares the empty @虚拟事件 form itself, so it is
+    // excluded by name; a candidate also needs its
+    // constructor symbol (a @禁止创建对象 base has none).
+    if(eventOwner.empty()){
+        static const char* const kWindowBases[]={
+            "窗口","安卓窗口","安卓兼容窗口","MD窗口",
+            "安卓X窗口","X窗口","兼容窗口","安卓应用","应用",
+            "安卓服务","服务","窗口组件","可标记类"};
+        for(const auto& st:result.structs){
+            bool isBase=false;
+            for(const char* base:kWindowBases)
+                if(st.name==base)isBase=true;
+            if(isBase)continue;
+            std::string symbol=methodSymbolFor(st.name,"创建完毕");
+            const Function* fn=findFn(symbol);
+            if(!fn)fn=findFn(symbol+"_0");
+            if(!fn||fn->paramTypes.size()!=1)continue;
+            // Every basic-library class defining 方法 创建完毕
+            // （窗口/MD窗口/安卓应用/服务/窗口组件） is in
+            // kWindowBases above, so a remaining candidate is a
+            // user override. (fn->sourceFile is the program's
+            // first file, not the method's file, and must not
+            // be used to tell stdlib from user source.)
+            bool hasNew=false;
+            for(const auto& cand:result.functions)
+                if(!cand.external&&cand.sourceName==st.name&&
+                   cand.name.rfind("__aster_cn_new_class_",0)==0)
+                    hasNew=true;
+            if(!hasNew)continue;
+            eventOwner=st.name;
+            eventSymbol=fn->name;
+            entryIsMethod=true;
+            break;
+        }
+    }
+    std::map<std::string,std::vector<std::string>> windowHandlers;
+    std::string onInitCodeGlue;
     if(!eventOwner.empty()){
-        for(const auto& handler:result.eventHandlers)
-            if(handler.ownerClass==eventOwner)
-                windowHandlers.emplace(handler.name,handler.symbol);
-        for(const char* unwired:{"菜单被创建","菜单项被选中",
-                                 "获得返回数据","申请权限完毕"})
-            if(windowHandlers.count(unwired))
-                std::cerr<<"aster build-t-apk: note: window event "
-                         <<unwired<<" handler defined but its "
-                           "Java-object parameters have no carrier "
-                           "conversion yet; default behaviour kept\n";
+        for(const WindowEventSpec& spec:kWindowEvents){
+            std::vector<std::string>& symbols=
+                windowHandlers[spec.name];
+            // Event-block form.
+            for(const auto& handler:result.eventHandlers){
+                if(handler.ownerClass!=eventOwner||
+                   handler.name!=spec.name)continue;
+                const Function* fn=findFn(handler.symbol);
+                if(!fn)
+                    throw Error(std::string("build-t-apk: window "
+                        "event ")+spec.name+" handler of '"+
+                        eventOwner+"' has no defined symbol "+
+                        handler.symbol+"; refusing to drop it");
+                if(fn->paramTypes.size()!=spec.arity+1)
+                    throw Error(std::string("build-t-apk: window "
+                        "event ")+spec.name+" handler of '"+
+                        eventOwner+"' takes "+
+                        std::to_string(fn->paramTypes.size()-1)+
+                        " parameter(s), the 窗口 default event "
+                        "passes "+std::to_string(spec.arity)+
+                        "; fix the handler signature");
+                if(std::find(symbols.begin(),symbols.end(),
+                             handler.symbol)==symbols.end())
+                    symbols.push_back(handler.symbol);
+            }
+            // Method-override form (overloads carry an arity
+            // suffix on the symbol; the exact-arity symbol is
+            // the override, other arities are plain overloads
+            // and do not dispatch, as in Java).
+            std::string base=methodSymbolFor(eventOwner,spec.name);
+            for(const std::string& cand:
+                    {base,base+"_"+std::to_string(spec.arity)}){
+                const Function* fn=findFn(cand);
+                if(!fn)continue;
+                if(fn->paramTypes.size()!=spec.arity+1)continue;
+                if(std::find(symbols.begin(),symbols.end(),
+                             cand)==symbols.end())
+                    symbols.push_back(cand);
+                break;
+            }
+        }
+        // @code onInit member: the Java body degraded to a DEX
+        // leaf on the entry peer; dispatch through its leaf
+        // glue (self -> peer receiver -> onInit()V). Defined
+        // but not degraded is a named error, not a silent drop.
+        for(const auto& record:result.codeLeaves){
+            if(record.owner!=eventOwner||
+               record.member!="onInit"||
+               record.kind!="code-member")continue;
+            for(const auto& peer:peers){
+                if(peer.tName!=eventOwner)continue;
+                for(const auto& glue:peer.leafGlues)
+                    if(glue.kind=="code-member"&&
+                       glue.member=="onInit"&&
+                       glue.descriptor=="()V"&&glue.hasSelf)
+                        onInitCodeGlue=glue.glueFn;
+            }
+            if(onInitCodeGlue.empty())
+                throw Error("build-t-apk: @code onInit in '"+
+                            eventOwner+"' did not degrade to a "
+                            "peer leaf; refusing to drop the "
+                            "window onInit handler silently");
+            break;
+        }
+        for(auto it=windowHandlers.begin();
+            it!=windowHandlers.end();)
+            if(it->second.empty())it=windowHandlers.erase(it);
+            else ++it;
     }
     if(!eventOwner.empty()){
         for(const auto& fn:result.functions){
@@ -28427,13 +29743,20 @@ static int runBuildTApk(int argc,char**argv){
         if(!eventDeclared)
             bootstrap+="extern fn "+eventSymbol+"(self: ptr) : void;\n";
     }
-    // Default-event dispatch hook (see windowHandlers above).
-    // Kinds: 1 返回键被按下 2 按下某键（arg=key code, returns
-    // handled) 3 被销毁 4 被启动 5 被恢复 6 被暂停 7 被停止
-    // 8 被重新启动 9 屏幕方向被改变（arg=orientation)
-    // 10 标题栏返回键被单击 11 即将创建. Generated always so
+    // Default-event dispatch hooks (see windowHandlers above).
+    // Scalar kinds: 1 返回键被按下 2 按下某键（arg=key code,
+    // returns handled) 3 被销毁 4 被启动 5 被恢复 6 被暂停
+    // 7 被停止 8 被重新启动 9 屏幕方向被改变（arg=orientation)
+    // 10 标题栏返回键被单击 11 即将创建 16 onInit
+    // 17 创建完毕 method form (event form is the entry call).
+    // Object kinds (p4_window_object_hook): 12 菜单被创建
+    // (c=Menu) 13 菜单项被选中 (c=MenuItem) 14 获得返回数据
+    // (a=request, b=result, c=Intent) 15 申请权限完毕
+    // (a=request, c=String[], d=int[]). Generated always so
     // the carrier JNI fallbacks are uniform; with no handler
     // every kind answers 0 and the platform default runs.
+    // Both spellings dispatch when both are defined (event
+    // block first, then method override).
     {
         struct Kind{int id;const char* name;const char* sig;};
         static const Kind kKinds[]={
@@ -28448,19 +29771,42 @@ static int runBuildTApk(int argc,char**argv){
             {9,"屏幕方向被改变","(self: ptr, dir: i32) : void"},
             {10,"标题栏返回键被单击","(self: ptr) : void"},
             {11,"即将创建","(self: ptr) : void"},
+            {16,"onInit","(self: ptr) : void"},
+            {17,"创建完毕","(self: ptr) : void"},
+        };
+        static const Kind kObjectKinds[]={
+            {12,"菜单被创建","(self: ptr, menu: ptr) : void"},
+            {13,"菜单项被选中","(self: ptr, item: ptr) : void"},
+            {14,"获得返回数据",
+             "(self: ptr, request: i32, result: i32, data: ptr) : void"},
+            {15,"申请权限完毕",
+             "(self: ptr, request: i32, perms: ptr, results: ptr) : void"},
         };
         std::set<std::string> declared;
         for(const auto& peer:peers)
             for(const auto& pm:peer.methods)
                 declared.insert(pm.symbol);
         if(!eventSymbol.empty())declared.insert(eventSymbol);
-        for(const Kind& k:kKinds){
-            auto it=windowHandlers.find(k.name);
-            if(it==windowHandlers.end())continue;
-            if(declared.insert(it->second).second)
-                bootstrap+="extern fn "+it->second+k.sig+";\n";
-        }
+        auto declareHandlers=[&](const Kind* kinds,size_t count){
+            for(size_t i=0;i<count;++i){
+                auto it=windowHandlers.find(kinds[i].name);
+                if(it==windowHandlers.end())continue;
+                for(const std::string& symbol:it->second)
+                    if(declared.insert(symbol).second)
+                        bootstrap+="extern fn "+symbol+kinds[i].sig+";\n";
+            }
+        };
+        declareHandlers(kKinds,sizeof(kKinds)/sizeof(kKinds[0]));
+        declareHandlers(kObjectKinds,
+                        sizeof(kObjectKinds)/sizeof(kObjectKinds[0]));
+        // No extern for onInitCodeGlue: the leaf glue is
+        // defined later in this same bootstrap TU (peer
+        // bootstrap), and extern+definition in one TU is a
+        // duplicate declaration; the hook call is a forward
+        // reference, which the classic parser resolves.
         bootstrap+="let g_p4_window_self: ptr = 0;\n";
+        bootstrap+="let g_p4_oninit_pending: i32 = 0;\n";
+        bootstrap+="let g_p4_oninit_done: i32 = 0;\n";
         bootstrap+="fn p4_window_event_hook(kind: i32, arg: i64, "
                    "self: ptr) : i32 {\n";
         bootstrap+="    let z: ptr = 0;\n";
@@ -28468,17 +29814,197 @@ static int runBuildTApk(int argc,char**argv){
         bootstrap+="    if (self == z) { return 0; }\n";
         for(const Kind& k:kKinds){
             auto it=windowHandlers.find(k.name);
+            bool codeOnInit=k.id==16&&!onInitCodeGlue.empty();
+            if(it==windowHandlers.end()&&!codeOnInit)continue;
+            if(k.id==17&&entryIsMethod)continue;
+            bootstrap+="    if (kind == "+std::to_string(k.id)+") { ";
+            if(k.id==2){
+                bootstrap+="let handled: i32 = 0; ";
+                if(it!=windowHandlers.end())
+                    for(const std::string& symbol:it->second)
+                        bootstrap+="if ("+symbol+
+                                   "(self, i32(arg))) { handled = 1; } ";
+                bootstrap+="return handled; }\n";
+            }else if(k.id==9){
+                if(it!=windowHandlers.end())
+                    for(const std::string& symbol:it->second)
+                        bootstrap+=symbol+"(self, i32(arg)); ";
+                bootstrap+="return 1; }\n";
+            }else{
+                if(it!=windowHandlers.end())
+                    for(const std::string& symbol:it->second){
+                        if(k.id==17&&symbol==eventSymbol)continue;
+                        bootstrap+=symbol+"(self); ";
+                    }
+                if(codeOnInit)
+                    bootstrap+=onInitCodeGlue+"(self); ";
+                bootstrap+="return 1; }\n";
+            }
+        }
+        bootstrap+="    return 0;\n}\n";
+        // Java-object conversion for kinds 12-15. 菜单/菜单项/
+        // 启动信息 are @指代类 proxies: their native value is
+        // the jobject itself (leaf glue resolves it through
+        // p7_proxy_receiver once noted in the known-ref
+        // registry, exactly the Java->native forwarding
+        // shape). A global ref is taken so a handler that
+        // stores the value keeps a live reference; one ref
+        // per dispatched event, never deleted (the .t model
+        // has no finaliser for proxy values). 文本[]/整数[]
+        // convert to .t heap arrays (16-byte header: magic
+        // 0x4153545241525231 + count, elements after it --
+        // the t_lowering array shape), strings as owned
+        // arena copies. JNI offsets (index*8, NDK jni.h,
+        // asserted by check-p4-jni-offsets.py): NewGlobalRef
+        // 168, DeleteLocalRef 184, GetStringUTFLength 1344,
+        // GetStringUTFChars 1352, ReleaseStringUTFChars 1360,
+        // GetArrayLength 1368, GetObjectArrayElement 1384,
+        // GetIntArrayElements 1496,
+        // ReleaseIntArrayElements 1560. Conversion failure
+        // logs by event name and dispatches null (length 0),
+        // never a silent drop.
+        bool anyObjectHandler=false;
+        for(const Kind& k:kObjectKinds)
+            if(windowHandlers.count(k.name))anyObjectHandler=true;
+        if(anyObjectHandler)bootstrap+=R"AST(
+extern fn __aster_cn_t_alloc(n: i64) : ptr;
+fn p4_window_global_ref(env: ptr, obj: ptr) : ptr {
+    let z: ptr = 0;
+    if (obj == z) { return z; }
+    let noted: ptr = p7_note_known_ref(obj);
+    if (env == z) { return obj; }
+    let new_global: fn(ptr, ptr) : ptr = p4_fn(env, 168);
+    let global: ptr = new_global(env, obj);
+    if (p4_check(env) != 0 || global == z) {
+        p4_show_log("p4 window event: global ref FAILED, passing local ref");
+        return obj;
+    }
+    return p7_note_known_ref(global);
+}
+fn p4_window_string_dup(env: ptr, str_obj: ptr) : ptr {
+    let z: ptr = 0;
+    if (str_obj == z) { return z; }
+    let get_len: fn(ptr, ptr) : i32 = p4_fn(env, 1344);
+    let nbytes: i64 = i64(get_len(env, str_obj));
+    if (p4_check(env) != 0 || nbytes < 0) { return z; }
+    let get_chars: fn(ptr, ptr, ptr) : ptr = p4_fn(env, 1352);
+    let chars: ptr = get_chars(env, str_obj, z);
+    if (p4_check(env) != 0 || chars == z) { return z; }
+    let copy: ptr = __aster_cn_t_alloc(nbytes + 1);
+    if (copy != z) {
+        let i: i64 = 0;
+        while (i < nbytes) {
+            store_u8(copy + i32(i), load_u8(chars + i32(i)));
+            i = i + 1;
+        }
+        store_u8(copy + i32(nbytes), 0);
+    }
+    let release: fn(ptr, ptr, ptr) : void = p4_fn(env, 1360);
+    release(env, str_obj, chars);
+    let bad: i32 = p4_check(env);
+    return copy;
+}
+fn p4_window_array_header(count: i64, elem_size: i64) : ptr {
+    let z: ptr = 0;
+    let base: ptr = __aster_cn_t_alloc(16 + count * elem_size);
+    if (base == z) { return z; }
+    store_i64(base, 4707198747792265777);
+    store_i64(base + 8, count);
+    return base + 16;
+}
+fn p4_window_text_array(env: ptr, arr: ptr) : ptr {
+    let z: ptr = 0;
+    if (arr == z || env == z) { return z; }
+    let get_len: fn(ptr, ptr) : i32 = p4_fn(env, 1368);
+    let count: i64 = i64(get_len(env, arr));
+    if (p4_check(env) != 0 || count < 0) {
+        p4_show_log("p4 window event 申请权限完毕: permissions array length FAILED, dispatching null");
+        return z;
+    }
+    let out: ptr = p4_window_array_header(count, 8);
+    if (out == z) {
+        p4_show_log("p4 window event 申请权限完毕: permissions array alloc FAILED, dispatching null");
+        return z;
+    }
+    let get_elem: fn(ptr, ptr, i32) : ptr = p4_fn(env, 1384);
+    let del_local: fn(ptr, ptr) : void = p4_fn(env, 184);
+    let i: i64 = 0;
+    while (i < count) {
+        let elem: ptr = get_elem(env, arr, i32(i));
+        if (p4_check(env) != 0) {
+            p4_show_log("p4 window event 申请权限完毕: permission element FAILED, dispatching null element");
+            elem = z;
+        }
+        let text: ptr = p4_window_string_dup(env, elem);
+        *(out + i32(i * 8)) = text;
+        if (elem != z) { del_local(env, elem); }
+        i = i + 1;
+    }
+    return out;
+}
+fn p4_window_int_array(env: ptr, arr: ptr) : ptr {
+    let z: ptr = 0;
+    if (arr == z || env == z) { return z; }
+    let get_len: fn(ptr, ptr) : i32 = p4_fn(env, 1368);
+    let count: i64 = i64(get_len(env, arr));
+    if (p4_check(env) != 0 || count < 0) {
+        p4_show_log("p4 window event 申请权限完毕: grant results array length FAILED, dispatching null");
+        return z;
+    }
+    let out: ptr = p4_window_array_header(count, 4);
+    if (out == z) {
+        p4_show_log("p4 window event 申请权限完毕: grant results array alloc FAILED, dispatching null");
+        return z;
+    }
+    if (count > 0) {
+        let get_elems: fn(ptr, ptr, ptr) : ptr = p4_fn(env, 1496);
+        let elems: ptr = get_elems(env, arr, z);
+        if (p4_check(env) != 0 || elems == z) {
+            p4_show_log("p4 window event 申请权限完毕: grant results elements FAILED, dispatching zeros");
+        } else {
+            let i: i64 = 0;
+            while (i < count) {
+                let src: ptr<i32> = elems + i32(i * 4);
+                let slot: ptr<i32> = out + i32(i * 4);
+                *slot = *src;
+                i = i + 1;
+            }
+            let release: fn(ptr, ptr, ptr, i32) : void = p4_fn(env, 1560);
+            release(env, arr, elems, 2);
+            let bad: i32 = p4_check(env);
+        }
+    }
+    return out;
+}
+)AST";
+        bootstrap+="fn p4_window_object_hook(kind: i32, a: i64, "
+                   "b: i64, c: ptr, d: ptr, self: ptr, "
+                   "env: ptr) : i32 {\n";
+        bootstrap+="    let z: ptr = 0;\n";
+        bootstrap+="    if (self == z) { self = g_p4_window_self; }\n";
+        bootstrap+="    if (self == z) { return 0; }\n";
+        // env arrives from the dispatching JNI entry (the
+        // runtime n5/n6 path bypasses the bootstrap wrappers,
+        // so g_p4_env is not set there); fall back only when
+        // a caller passes null.
+        bootstrap+="    if (env == z) { env = g_p4_env; }\n";
+        for(const Kind& k:kObjectKinds){
+            auto it=windowHandlers.find(k.name);
             if(it==windowHandlers.end())continue;
             bootstrap+="    if (kind == "+std::to_string(k.id)+") { ";
-            if(k.id==2)
-                bootstrap+="if ("+it->second+
-                           "(self, i32(arg))) { return 1; } "
-                           "return 0; }\n";
-            else if(k.id==9)
-                bootstrap+=it->second+"(self, i32(arg)); "
-                           "return 1; }\n";
-            else
-                bootstrap+=it->second+"(self); return 1; }\n";
+            for(const std::string& symbol:it->second){
+                if(k.id==12||k.id==13)
+                    bootstrap+=symbol+"(self, "
+                               "p4_window_global_ref(env, c)); ";
+                else if(k.id==14)
+                    bootstrap+=symbol+"(self, i32(a), i32(b), "
+                               "p4_window_global_ref(env, c)); ";
+                else
+                    bootstrap+=symbol+"(self, i32(a), "
+                               "p4_window_text_array(env, c), "
+                               "p4_window_int_array(env, d)); ";
+            }
+            bootstrap+="return 1; }\n";
         }
         bootstrap+="    return 0;\n}\n";
     }
@@ -28494,6 +30020,7 @@ static int runBuildTApk(int argc,char**argv){
     //   DeleteGlobalRef index 22   offset 176
     //   DeleteLocalRef  index 23   offset 184
     //   IsSameObject    index 24   offset 192
+    //   NewLocalRef     index 25   offset 200
     //   NewObjectA      index 30   offset 240
     //   GetObjectClass  index 31   offset 248
     //   IsInstanceOf    index 32   offset 256
@@ -28532,6 +30059,12 @@ static int runBuildTApk(int argc,char**argv){
     //   GetStringUTFLength index 168 offset 1344
     //   GetStringUTFChars index 169 offset 1352
     //   ReleaseStringUTFChars index 170 offset 1360
+    //   GetArrayLength  index 171  offset 1368
+    //   NewObjectArray  index 172  offset 1376
+    //   GetObjectArrayElement index 173 offset 1384
+    //   SetObjectArrayElement index 174 offset 1392
+    //   GetIntArrayElements index 187 offset 1496
+    //   ReleaseIntArrayElements index 195 offset 1560
     //   RegisterNatives index 215  offset 1720
     //   MonitorEnter    index 217  offset 1736
     //   MonitorExit     index 218  offset 1744
@@ -28584,34 +30117,134 @@ let g_p4_class_cache_refs: u8[64] = 0;
 // noted here (carrier Activity, peer slot refs, leaf ptr
 // returns, conversion global refs, Java->native forwarding
 // arguments, submit/runnable/class-of/exception refs).
-// Direct-mapped 1024 slots (4096 until 2026-12-14; the live
-// set is the carrier, retained peer slot refs and in-flight
-// leaf/conversion refs -- dozens, not thousands): a collision
-// evicts, which only downgrades resolution to the carrier
-// fallback or a fail-closed log -- never to probing an
-// untrusted pointer. An unnoted value is treated as a native
-// half, full stop.
-let g_p7_known_refs: u8[8192] = 0;
-fn p7_known_slot(ref: ptr) : i32 {
-    let h: i64 = i64(ref) / 16;
-    h = h % 1024;
-    if (h < 0) { h = h + 1024; }
-    return i32(h) * 8;
+// Exact open-addressing set (device 2026-12-17, object-array
+// probe Toast never appeared): the previous direct-mapped
+// 1024 slots keyed (ref/16)%1024 assumed eviction "only
+// downgrades resolution to the carrier fallback or a
+// fail-closed log", but ART reference values are dense
+// encodings, not heap pointers -- a global ref is
+// (index<<5)|(serial<<2)|2 (platform/art
+// indirect_reference_table.h EncodeIndirectRef), so its old
+// slot was 2*index mod 1024, and a local ref is a 4-byte
+// entry table address|1 (jni/local_reference_table.h
+// LrtEntry = CompressedReference). A later note therefore
+// evicted a live 对象[] element global ref, the
+// 对象[]->对象 conversion failed closed to null, 还原
+// became null and 还原[0] segfaulted before the Toast. A
+// noted ref must never be evicted: probe on collision and
+// grow (double, rehash, publish by one pointer store) at
+// 50% load. The set only grows, like the global refs it
+// tracks (arena/no-free model); a stale entry for a deleted
+// local ref can only make a reused local-ref value read as
+// known, and that value is then again a live jobject.
+// Header layout: [cap i64][count i64][cap slots]; the
+// static table's zero cap means the initial 1024 slots.
+// Unsynchronized like the direct-mapped form it replaces:
+// a concurrent note/is-known race can miss a just-noted ref
+// (fail-closed), never probe an untrusted pointer, and the
+// grow publish is a single pointer store so a reader always
+// sees one complete table.
+extern fn malloc(size: i64) : ptr;
+let g_p7_known_refs: u8[8208] = 0;
+let g_p7_known_table: ptr = ptr(0);
+fn p7_known_header() : ptr {
+    let z: ptr = 0;
+    if (g_p7_known_table != z) { return g_p7_known_table; }
+    return g_p7_known_refs;
+}
+fn p7_known_cap(header: ptr) : i64 {
+    let cap: i64 = load_i64(header);
+    if (cap == 0) { return 1024; }
+    return cap;
+}
+fn p7_known_hash(ref: ptr, cap: i64) : i64 {
+    let h: i64 = i64(ref);
+    h = h ^ (h >> 33);
+    h = h * 1099511628211;
+    h = h ^ (h >> 29);
+    let slot: i64 = h % cap;
+    if (slot < 0) { slot = slot + cap; }
+    return slot;
+}
+fn p7_known_contains(header: ptr, cap: i64, ref: ptr) : i32 {
+    let z: ptr = 0;
+    let slot: i64 = p7_known_hash(ref, cap);
+    let i: i64 = 0;
+    while (i < cap) {
+        let cur: ptr = load_ptr(header + 16 + i32(slot * 8));
+        if (cur == ref) { return 1; }
+        if (cur == z) { return 0; }
+        slot = slot + 1;
+        if (slot >= cap) { slot = 0; }
+        i = i + 1;
+    }
+    return 0;
+}
+fn p7_known_insert(header: ptr, cap: i64, ref: ptr) : void {
+    let z: ptr = 0;
+    let slot: i64 = p7_known_hash(ref, cap);
+    let i: i64 = 0;
+    while (i < cap) {
+        let cur: ptr = load_ptr(header + 16 + i32(slot * 8));
+        if (cur == ref) { return; }
+        if (cur == z) {
+            *(header + 16 + i32(slot * 8)) = ref;
+            return;
+        }
+        slot = slot + 1;
+        if (slot >= cap) { slot = 0; }
+        i = i + 1;
+    }
+    // Full table (only after a failed grow under OOM): legacy
+    // eviction at the hash slot rather than losing the note.
+    *(header + 16 + i32(p7_known_hash(ref, cap) * 8)) = ref;
+}
+fn p7_known_grow(header: ptr, cap: i64, count: i64) : ptr {
+    let z: ptr = 0;
+    let new_cap: i64 = cap * 2;
+    let fresh: ptr = malloc(16 + new_cap * 8);
+    if (fresh == z) { return header; }
+    store_i64(fresh, new_cap);
+    store_i64(fresh + 8, count);
+    let i: i64 = 0;
+    while (i < new_cap) {
+        *(fresh + 16 + i32(i * 8)) = z;
+        i = i + 1;
+    }
+    i = 0;
+    while (i < cap) {
+        let ref: ptr = load_ptr(header + 16 + i32(i * 8));
+        if (ref != z) {
+            p7_known_insert(fresh, new_cap, ref);
+        }
+        i = i + 1;
+    }
+    g_p7_known_table = fresh;
+    return fresh;
 }
 fn p7_note_known_ref(ref: ptr) : ptr {
     let z: ptr = 0;
-    if (ref != z) {
-        *(g_p7_known_refs + p7_known_slot(ref)) = ref;
+    if (ref == z) { return ref; }
+    let header: ptr = p7_known_header();
+    let cap: i64 = p7_known_cap(header);
+    if (p7_known_contains(header, cap, ref) != 0) {
+        return ref;
     }
+    let count: i64 = load_i64(header + 8);
+    if ((count + 1) * 2 > cap) {
+        header = p7_known_grow(header, cap, count);
+        cap = p7_known_cap(header);
+        count = load_i64(header + 8);
+    }
+    p7_known_insert(header, cap, ref);
+    store_i64(header + 8, count + 1);
     return ref;
 }
 fn p7_is_known_ref(ref: ptr) : i32 {
     let z: ptr = 0;
     if (ref == z) { return 0; }
-    if (load_ptr(g_p7_known_refs + p7_known_slot(ref)) == ref) {
-        return 1;
-    }
-    return 0;
+    let header: ptr = p7_known_header();
+    return p7_known_contains(header, p7_known_cap(header), ref);
 }
 fn p4_log(msg: ptr) : void { let r: i32 = __android_log_print(4, "AsterP4", msg); }
 // Signed decimal i32 -> text in a rotating 16-slot buffer (the
@@ -28704,7 +30337,7 @@ fn p4_find_class_via_loader(env: ptr, name: ptr, n: i32) : ptr {
     }
     let call_obj: fn(ptr, ptr, ptr, ptr) : ptr =
         p4_fn(env, 288);
-    let args: i64[1] = 0;
+    let args: i64[3] = 0;
     // Receiver is the Activity itself (Context.getClassLoader),
     // not act_cls: passing the Class object made ART reject the
     // virtual call, the fallback answered null, and the awaited
@@ -28715,6 +30348,52 @@ fn p4_find_class_via_loader(env: ptr, name: ptr, n: i32) : ptr {
                                ptr(&args[0]));
     del_local(env, act_cls);
     if (p4_check(env) != 0 || loader == z) { return z; }
+    // Array descriptor ("[Ljava/lang/Object;"): dotted, it is
+    // "[Ljava.lang.Object;", which ClassLoader.loadClass
+    // cannot resolve -- the fallback answered null, the
+    // IsInstanceOf Object[] probe answered false and the
+    // conversion failed closed (object-array Toast second
+    // device round 2026-12-18 audit). Class.forName with the
+    // dotted array name and the app loader resolves it
+    // without initializing. GetStaticMethodID 904,
+    // CallStaticObjectMethodA 928 (NDK jni.h).
+    if (load_u8(name) == 91) {
+        let find_class: fn(ptr, ptr) : ptr = p4_fn(env, 48);
+        let class_cls: ptr = find_class(env, "java/lang/Class");
+        if (p4_check(env) != 0 || class_cls == z) {
+            del_local(env, loader);
+            return z;
+        }
+        let get_static: fn(ptr, ptr, ptr, ptr) : ptr =
+            p4_fn(env, 904);
+        let for_name: ptr = get_static(
+            env, class_cls, "forName",
+            "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;");
+        if (p4_check(env) != 0 || for_name == z) {
+            del_local(env, class_cls);
+            del_local(env, loader);
+            return z;
+        }
+        let new_str2: fn(ptr, ptr) : ptr = p4_fn(env, 1336);
+        let dotted_str2: ptr = new_str2(env, ptr(&dotted[0]));
+        if (p4_check(env) != 0 || dotted_str2 == z) {
+            del_local(env, class_cls);
+            del_local(env, loader);
+            return z;
+        }
+        args[0] = i64(dotted_str2);
+        args[1] = 0;
+        args[2] = i64(loader);
+        let call_static: fn(ptr, ptr, ptr, ptr) : ptr =
+            p4_fn(env, 928);
+        let array_cls: ptr = call_static(env, class_cls, for_name,
+                                         ptr(&args[0]));
+        del_local(env, dotted_str2);
+        del_local(env, class_cls);
+        del_local(env, loader);
+        if (p4_check(env) != 0 || array_cls == z) { return z; }
+        return array_cls;
+    }
     let loader_cls: ptr = get_class(env, loader);
     if (p4_check(env) != 0 || loader_cls == z) {
         del_local(env, loader);
@@ -29210,12 +30889,27 @@ fn p4_show_text(text: ptr) : void {
     if(!eventSymbol.empty()&&!newSymbol.empty()){
         bootstrap+="    let self: ptr = "+newSymbol+"();\n";
         bootstrap+="    g_p4_window_self = self;\n";
-        if(useRuntime)
+        if(useRuntime){
             bootstrap+="    td_set_window_event_hook("
                        "p4_window_event_hook, self);\n";
+            bootstrap+="    td_set_window_object_hook("
+                       "p4_window_object_hook);\n";
+        }
+        // 结绳 窗口.onCreate order: 即将创建 -> super.onCreate
+        // -> onInit -> 创建完毕. Deviation kept from round 1:
+        // 即将创建 dispatches here in n0, after the carrier
+        // super (the native self does not exist before n0, and
+        // the library is not loaded before the carrier
+        // onCreate), so super runs first; onInit then
+        // dispatches once between 即将创建 and 创建完毕.
         bootstrap+="    let soon: i32 = "
                    "p4_window_event_hook(11, 0, self);\n";
+        bootstrap+="    if (g_p4_oninit_done == 0) { "
+                   "g_p4_oninit_done = 1; "
+                   "let inited: i32 = p4_window_event_hook(16, 0, self); }\n";
         bootstrap+="    "+eventSymbol+"(self);\n";
+        bootstrap+="    let created: i32 = "
+                   "p4_window_event_hook(17, 0, self);\n";
     }else if(haveLayout){
         bootstrap+="    p4_show_text(\""+p4EscapeAstString(layoutText)+"\");\n";
     }else{
@@ -29338,8 +31032,10 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
               "    if (td_on_key_event(env, clazz, handle, event) != 0) { return true; }\n"
               "    return false;\n");
         jniFn("n5","env: ptr, clazz: ptr, handle: i64, request: i32, perms: ptr, results: ptr","void",
+              "    g_p4_env = env;\n"
               "    td_on_permission_result(env, clazz, handle, request, perms, results);\n");
         jniFn("n6","env: ptr, clazz: ptr, handle: i64, request: i32, result: i32, data: ptr","void",
+              "    g_p4_env = env;\n"
               "    td_on_activity_result(env, clazz, handle, request, result, data);\n");
         jniFn("n7","env: ptr, clazz: ptr, handle: i64, kind: i32, task: i64","void",
               "    td_on_task_event(env, clazz, handle, kind, task);\n");
@@ -29380,8 +31076,16 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         jniFn("n4","env: ptr, clazz: ptr, handle: i64, event: ptr","bool",
               "    return false;\n");
         jniFn("n5","env: ptr, clazz: ptr, handle: i64, request: i32, perms: ptr, results: ptr","void",
+              "    g_p4_env = env;\n"
+              "    let handled: i32 = p4_window_object_hook(15, "
+              "i64(request), 0, perms, results, g_p4_window_self, env);\n"
               "    p4_log(\"p4 permission result\");\n");
         jniFn("n6","env: ptr, clazz: ptr, handle: i64, request: i32, result: i32, data: ptr","void",
+              "    g_p4_env = env;\n"
+              "    let z: ptr = 0;\n"
+              "    let handled: i32 = p4_window_object_hook(14, "
+              "i64(request), i64(result), data, z, "
+              "g_p4_window_self, env);\n"
               "    p4_log(\"p4 activity result\");\n");
         jniFn("n7","env: ptr, clazz: ptr, handle: i64, kind: i32, task: i64","void",
               "    p4_log(\"p4 task event\");\n");
@@ -29441,14 +31145,23 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
               "    }\n"
               "    let handled: i32 = p4_window_event_hook(9, "
               "i64(dir), g_p4_window_self);\n");
-        // 菜单被创建（菜单） has no Java-object conversion yet:
-        // answer unhandled so the carrier returns super's
-        // result, exactly the platform default.
+        // 菜单被创建（菜单）: dispatch the entry handler with
+        // the Menu jobject (proxy conversion in the object
+        // hook), then answer unhandled so the carrier returns
+        // super's result -- the 结绳 @code order (#菜单被创建
+        // then return super.onCreateOptionsMenu(menu)).
         jniFn("nh",
               "env: ptr, clazz: ptr, handle: i64, menu: ptr",
-              "bool","    return false;\n");
+              "bool",
+              "    g_p4_env = env;\n"
+              "    let z: ptr = 0;\n"
+              "    let handled: i32 = p4_window_object_hook(12, 0, 0, "
+              "menu, z, g_p4_window_self, env);\n"
+              "    return false;\n");
         // MenuItem.getItemId()I; android.R.id.home = 16908332
-        // dispatches 标题栏返回键被单击, then super decides.
+        // dispatches 标题栏返回键被单击, any other item
+        // dispatches 菜单项被选中（菜单项）, then super decides
+        // (the 结绳 @code if/else, return super result).
         jniFn("ni",
               "env: ptr, clazz: ptr, handle: i64, item: ptr",
               "bool",
@@ -29473,11 +31186,31 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
               "                    let handled: i32 = "
               "p4_window_event_hook(10, 0, "
               "g_p4_window_self);\n"
+              "                } else if (p4_check(env) == 0) {\n"
+              "                    g_p4_env = env;\n"
+              "                    let zn: ptr = 0;\n"
+              "                    let handled2: i32 = "
+              "p4_window_object_hook(13, 0, 0, item, zn, "
+              "g_p4_window_self, env);\n"
               "                }\n"
               "            }\n"
               "        }\n"
               "    }\n"
               "    return false;\n");
+        // onInit: carrier onCreate reaches it before the
+        // native self exists (record pending; p4_on_create
+        // dispatches once between 即将创建 and 创建完毕).
+        // A later manual onInit() call dispatches again, as
+        // the 结绳 public method would.
+        jniFn("nj",
+              "env: ptr, clazz: ptr, handle: i64","void",
+              "    g_p4_env = env;\n"
+              "    let z: ptr = 0;\n"
+              "    if (g_p4_window_self == z) { "
+              "g_p4_oninit_pending = 1; return; }\n"
+              "    if (g_p4_oninit_done != 0) { "
+              "let again: i32 = p4_window_event_hook(16, 0, "
+              "g_p4_window_self); }\n");
     }
 
     // The classic Parser resets the process-global type tables; the
@@ -29532,7 +31265,8 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             "extern fn td_on_activity_result(env: ptr, clazz: ptr, handle: i64, request: i32, result: i32, data: ptr) : void;\n"
             "extern fn td_on_task_event(env: ptr, clazz: ptr, handle: i64, kind: i32, task: i64) : void;\n"
             "extern fn td_on_broadcast(env: ptr, clazz: ptr, handle: i64, action: ptr, intent: ptr) : void;\n"
-            "extern fn td_set_window_event_hook(hook: ptr, self: ptr) : void;\n";
+            "extern fn td_set_window_event_hook(hook: ptr, self: ptr) : void;\n"
+            "extern fn td_set_window_object_hook(hook: ptr) : void;\n";
         bootstrap=prelude+bootstrap;
     }
     if(const char* dumpPath=std::getenv("ASTER_P7_DUMP_BOOTSTRAP")){
@@ -29749,14 +31483,14 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                      "__aster_empty_string",
                      "__aster_empty_string_obj",
                      "__aster_tls_block","p4_on_create",
-                     "p4_window_event_hook"})
+                     "p4_window_event_hook","p4_window_object_hook"})
                     rootName(name);
                 // JNI fallback methods (keep in sync with
                 // kJniMethods at the gcKeepBase site below).
                 for(const char* m:
                     {"n0","n1","n2","n3","n4","n5","n6","n7",
                      "n8","n9","na","nb","nc","nd","ne","nf",
-                     "ng","nh","ni"})
+                     "ng","nh","ni","nj"})
                     rootName(jniPrefix+m);
                 // gcWeak / trap / derive names are not
                 // roots: weak symbols materialise as
@@ -30470,8 +32204,29 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             tapkTimer.mark("bootstrap-closure");
             std::vector<Function> bootFns;
             std::vector<Global> bootGls;
+            const aster::MaterialisePlan* residentPlan=nullptr;
+            if(g_resident){
+                auto pit=g_resident->bootstrapPlans.find(
+                    bootstrapKey);
+                if(pit!=g_resident->bootstrapPlans.end())
+                    residentPlan=&pit->second;
+            }
+            aster::MaterialisePlanStats planStats;
             if(bootstrapSnapshotMaterialise(
-                   *snap,live,bootFns,bootGls)){
+                   *snap,live,bootFns,bootGls,bootstrapKey,
+                   residentPlan,&planStats)){
+                if(g_resident&&
+                   planStats.mode!=
+                       aster::MaterialisePlanMode::Exact&&
+                   planStats.reason!=
+                       std::string("reuse-disabled")){
+                    g_residentMatPlanKey=bootstrapKey;
+                    g_residentMatPlanLive.assign(
+                        live.size(),'0');
+                    for(size_t i=0;i<live.size();i++)
+                        g_residentMatPlanLive[i]=
+                            static_cast<char>('0'+live[i]);
+                }
                 size_t matFn=bootFns.size();
                 size_t matGl=0;
                 for(size_t i=snap->fnCount;
@@ -31277,7 +33032,8 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             "ne","nf",
             "ng",
             "nh",
-            "ni"};
+            "ni",
+            "nj"};
         std::vector<std::string> gcKeepBase;
         for(const char* m:kJniMethods)gcKeepBase.push_back(jniPrefix+m);
         // Driver-filled symbolic style-id globals: packaging assigns
@@ -31304,15 +33060,31 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         // nativeRegister must bind: all peers are kept up front.
         // --no-gc-sections keeps all native code, so native
         // reachability says nothing: all peers root the DEX.
-        std::set<size_t> keptPeers;
+        // Kept-peer index set as a sparse gap tree: only
+        // kept peers are stored, each by its relative gap
+        // to the previous kept peer (15 of 307 peers on the
+        // template build; the bootstrap live set was
+        // measured at 26648/35568 and rejected as dense).
+        // The fixpoint copies (grown), grows, compares and
+        // iterates this set every iteration; the tree's
+        // pool-chunk copy and gap-ordered iteration replace
+        // std::set's per-entry heap nodes, with identical
+        // contents and iteration order. Inspection modes
+        // keep every peer: dense by definition there.
+        SparseGapTree<char> keptPeers;
         if(noDexGc||noGcSections){
-            for(size_t i=0;i<peers.size();++i)keptPeers.insert(i);
+            std::vector<std::pair<uint64_t,char>> all;
+            all.reserve(peers.size());
+            for(size_t i=0;i<peers.size();++i)
+                all.push_back({i,static_cast<char>(1)});
+            keptPeers.assignSorted(all);
         }else{
             std::set<std::string> staticRootSet(
                 dexStaticRoots.begin(),dexStaticRoots.end());
             for(size_t i=0;i<peers.size();++i)
                 if(staticRootSet.count(peers[i].binaryName))
-                    keptPeers.insert(i);
+                    keptPeers.insert(
+                        i,static_cast<char>(1));
         }
         auto peerRegisterSymbol=[&](size_t i){
             return aster::dex::jniExportNameForBinary(
@@ -31669,7 +33441,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         // runs the full fixpoint exactly as before.
         std::string jointSeedKey;
         bool jointSeeded=false;
-        std::set<size_t> jointSeedInitialPeers=keptPeers;
+        SparseGapTree<char> jointSeedInitialPeers=keptPeers;
         struct KeptScan {
             std::set<std::string> dispatched,escapedOwners;
             std::set<std::string> literalProjection;
@@ -31998,11 +33770,34 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                         set.insert(reader.str());
                     return set;
                 };
-                std::set<size_t> seedPeers;
+                SparseGapTree<char> seedPeers;
                 uint32_t peerCount=reader.count();
-                for(uint32_t i=0;i<peerCount&&reader.ok;i++)
-                    seedPeers.insert(
-                        static_cast<size_t>(reader.u64()));
+                {
+                    // Stored in iteration (index) order by
+                    // the writer; sort+unique anyway so a
+                    // malformed payload cannot break the
+                    // tree's strictly-increasing invariant
+                    // (std::set deduped silently before).
+                    std::vector<
+                        std::pair<uint64_t,char>> seedEntries;
+                    for(uint32_t i=0;
+                        i<peerCount&&reader.ok;i++)
+                        seedEntries.push_back(
+                            {reader.u64(),
+                             static_cast<char>(1)});
+                    std::sort(seedEntries.begin(),
+                              seedEntries.end());
+                    seedEntries.erase(
+                        std::unique(seedEntries.begin(),
+                                    seedEntries.end(),
+                                    [](const auto& a,
+                                       const auto& b){
+                                        return a.first==
+                                               b.first;
+                                    }),
+                        seedEntries.end());
+                    seedPeers.assignSorted(seedEntries);
+                }
                 std::set<std::string> seedGlue=readSet();
                 std::set<std::string> seedSlotWeak=readSet();
                 std::set<std::string> seedStaticInits=readSet();
@@ -32016,8 +33811,9 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 uint64_t seedDispatchedSlots=reader.u64();
                 bool seedOk=reader.done();
                 if(seedOk){
-                    for(size_t i:seedPeers)
-                        if(i>=peers.size())seedOk=false;
+                    for(auto seedEntry:seedPeers)
+                        if(seedEntry.first>=peers.size())
+                            seedOk=false;
                     for(const auto& glue:seedGlue)
                         if(!glueMethod.count(glue))
                             seedOk=false;
@@ -32053,7 +33849,8 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     jointSeeded=true;
                     std::cerr<<"aster build-t-apk: joint seed "
                                 "hit (kept peers "
-                             <<keptPeers.size()<<", glue "
+                             <<keptPeers.size()<<"/"
+                             <<peers.size()<<", glue "
                              <<keptGlue.size()<<", slot-weak "
                              <<slotWeak.size()
                              <<"); confirming with one "
@@ -32067,9 +33864,12 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                             "fixpoint did not converge; refusing "
                             "to package");
             std::vector<std::string> gcKeep=gcKeepBase;
-            for(size_t i:keptPeers)
+            for(auto keptEntry:keptPeers){
+                size_t i=static_cast<size_t>(
+                    keptEntry.first);
                 if(!p7StaticHolder(peers[i]))
                     gcKeep.push_back(peerRegisterSymbol(i));
+            }
             for(const std::string& glue:keptGlue)
                 gcKeep.push_back(glue);
             for(const std::string& init:keptStaticInits)
@@ -32095,9 +33895,13 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             if(useRuntime)exportNames.push_back("JNI_OnLoad");
             for(const char* m:kJniMethods)
                 exportNames.push_back(jniPrefix+m);
-            for(size_t i:keptPeers)
+            for(auto keptEntry:keptPeers){
+                size_t i=static_cast<size_t>(
+                    keptEntry.first);
                 if(!p7StaticHolder(peers[i]))
-                    exportNames.push_back(peerRegisterSymbol(i));
+                    exportNames.push_back(
+                        peerRegisterSymbol(i));
+            }
             // Volume3: DT_NEEDED is derived in the linker from
             // the undefined symbols actually imported
             // (ndkLibraryFor); a hardcoded list shipped liblog
@@ -32130,12 +33934,13 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 keptStaticInits=std::move(grownStaticInits);
                 continue;
             }
-            std::set<size_t> nativePeers;
+            SparseGapTree<char> nativePeers;
             if(!noGcSections)
                 for(size_t i=0;i<peers.size();++i)
                     if(gcReport.keptNames.count(
                            "p7_register_"+std::to_string(i)))
-                        nativePeers.insert(i);
+                        nativePeers.insert(
+                            i,static_cast<char>(1));
             // R6: .t-side use of a declared-class component's
             // owner (kept method/constructor/init symbol) keeps
             // both the manifest fragment and its peer class --
@@ -32154,7 +33959,9 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                         auto it=gcReport.keptNames.lower_bound(prefix);
                         if(it!=gcReport.keptNames.end()&&
                            it->rfind(prefix,0)==0)
-                            nativePeers.insert(cf.peerIndex);
+                            nativePeers.insert(
+                                cf.peerIndex,
+                                static_cast<char>(1));
                     }
                 }
             std::vector<std::string> roots=dexStaticRoots;
@@ -32163,8 +33970,12 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 if(rootSet.insert(peers[i].binaryName).second)
                     roots.push_back(peers[i].binaryName);
             };
-            for(size_t i:keptPeers)addPeerRoot(i);
-            for(size_t i:nativePeers)addPeerRoot(i);
+            for(auto keptEntry:keptPeers)
+                addPeerRoot(static_cast<size_t>(
+                    keptEntry.first));
+            for(auto nativeEntry:nativePeers)
+                addPeerRoot(static_cast<size_t>(
+                    nativeEntry.first));
             bool submitKept=false;
             for(auto it=gcReport.keptNames.lower_bound(
                      "__aster_cn_t_submit_");
@@ -32291,11 +34102,16 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             }
             std::map<std::string,std::string> rootReasons=
                 dexRootReasonByBinary;
-            for(size_t i:keptPeers)
-                rootReasons.emplace(peers[i].binaryName,
+            for(auto keptEntry:keptPeers)
+                rootReasons.emplace(
+                    peers[static_cast<size_t>(
+                              keptEntry.first)]
+                        .binaryName,
                     "root:peer-fixpoint");
-            for(size_t i:nativePeers)
-                rootReasons[peers[i].binaryName]=
+            for(auto nativeEntry:nativePeers)
+                rootReasons[peers[static_cast<size_t>(
+                                      nativeEntry.first)]
+                                .binaryName]=
                     "root:peer-native-register-reachable";
             if(runnableRoot){
                 std::string packageBinary=packageName;
@@ -32341,13 +34157,26 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 }
                 for(size_t i=0;i<peers.size();++i){
                     const std::string idx=std::to_string(i);
+                    bool keptLeafGlue=false;
                     for(const auto& glue:peers[i].leafGlues)
                         if(!glue.intrinsicUiThread&&
-                           gcReport.keptNames.count(glue.glueFn))
+                           gcReport.keptNames.count(glue.glueFn)){
+                            keptLeafGlue=true;
                             joint.methodRoots.insert(
                                 {peers[i].binaryName,glue.dexName,
                                  glue.descriptor});
-                    if(gcReport.keptNames.count("p7_create_"+idx))
+                        }
+                    // Root the generated <init>()V whenever the
+                    // peer is reached at all (kept leaf glue or
+                    // p7_create): a static holder's Toast leaf
+                    // was rooted while its constructor was
+                    // pruned, leaving the only defined class in
+                    // the package with no instance-initialization
+                    // method (object-array Toast second device
+                    // round 2026-12-18; check-template-fix
+                    // section 9 parses the DEX independently).
+                    if(keptLeafGlue||
+                       gcReport.keptNames.count("p7_create_"+idx))
                         joint.methodRoots.insert(
                             {peers[i].binaryName,"<init>","()V"});
                     if(gcReport.keptNames.count("p7_selftest_"+idx)){
@@ -32567,11 +34396,13 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             std::set<std::string> keptClassNames;
             for(const auto& cls:dexGc.classes)
                 keptClassNames.insert(cls.binaryName);
-            std::set<size_t> grown=keptPeers;
-            grown.insert(nativePeers.begin(),nativePeers.end());
+            SparseGapTree<char> grown=keptPeers;
+            for(auto nativeEntry:nativePeers)
+                grown.insert(nativeEntry.first,
+                             static_cast<char>(1));
             for(size_t i=0;i<peers.size();++i)
                 if(keptClassNames.count(peers[i].binaryName))
-                    grown.insert(i);
+                    grown.insert(i,static_cast<char>(1));
             std::set<std::string> newSlotWeak=slotWeak;
             if(!noGcSections&&!slotPruneDisabled){
                 std::set<std::string> dispatched,escapedOwners;
@@ -32718,7 +34549,8 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 for(const auto& n:set)writer.str(n);
             };
             writer.u32(static_cast<uint32_t>(keptPeers.size()));
-            for(size_t i:keptPeers)writer.u64(i);
+            for(auto keptEntry:keptPeers)
+                writer.u64(keptEntry.first);
             writeSet(keptGlue);
             writeSet(slotWeak);
             writeSet(keptStaticInits);
@@ -32760,9 +34592,13 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     entriesTotal+=peer.methods.size();
                 compileRegisterTu(filtered);
                 std::vector<std::string> gcKeep=gcKeepBase;
-                for(size_t i:keptPeers)
+                for(auto keptEntry:keptPeers){
+                    size_t i=static_cast<size_t>(
+                        keptEntry.first);
                     if(!p7StaticHolder(peers[i]))
-                        gcKeep.push_back(peerRegisterSymbol(i));
+                        gcKeep.push_back(
+                            peerRegisterSymbol(i));
+                }
                 for(const std::string& glue:keptGlue)
                     gcKeep.push_back(glue);
                 for(const std::string& init:keptStaticInits)
@@ -32953,10 +34789,10 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             if(haveDexGc)
                 for(const auto& cls:dexGc.classes)
                     keptClassNames.insert(cls.binaryName);
-            std::set<size_t> dropFragments;
+            SparseGapTree<char> dropFragments;
             std::set<std::string> dropOwners;
             for(const auto& cf:conditionalFragments){
-                bool reached=keptPeers.count(cf.peerIndex)!=0||
+                bool reached=keptPeers.contains(cf.peerIndex)||
                     keptClassNames.count(cf.binary)!=0;
                 // .t-side use of the declaring class counts too:
                 // a kept method/constructor/init symbol of the
@@ -32989,7 +34825,9 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                         cf.binary+"> from "+cf.owner+
                         " kept (declaring class reachable)");
                 }else{
-                    dropFragments.insert(cf.fragmentIndex);
+                    dropFragments.insert(
+                        cf.fragmentIndex,
+                        static_cast<char>(1));
                     dropOwners.insert(cf.owner);
                     conditionalLog.push_back(
                         "declared-class component <"+cf.tag+" "+
@@ -33002,7 +34840,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 std::string droppedText;
                 std::vector<aster::manifest::Fragment> keptFrags;
                 for(size_t fi=0;fi<decl.fragments.size();++fi){
-                    if(dropFragments.count(fi))
+                    if(dropFragments.contains(fi))
                         droppedText+=decl.fragments[fi].content;
                     else keptFrags.push_back(decl.fragments[fi]);
                 }
@@ -33211,6 +35049,262 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         // a packaged build would (so the patch .so is the
         // packaged library byte for byte); only the DEX
         // serialisation, packaging and signing are skipped.
+        // AAR resource finalisation (feature-aar-resources):
+        // roots are manifest references, app declarations,
+        // and R-field references/definitions surviving in
+        // the kept DEX; the closure follows resource
+        // references transitively. Kept entries compile for
+        // real with final ids (app ids unchanged, AAR ids
+        // compacted in sorted order), R fields are patched
+        // to those ids, and the manifest regenerates so its
+        // references match. Unreached merged resources are
+        // pruned and counted in the log -- the resource
+        // analogue of dex-gc, never a silent drop of a
+        // referenced resource.
+        if(!patchSoOnly&&!aarResSet.entries.empty()){
+            std::set<std::string> roots;
+            auto addTextRoots=[&](const std::string& text){
+                for(const auto& key:
+                    aster::resources::referencesInText(text))
+                    if(aarResSet.entries.count(key)&&
+                       !aarResOverridden.count(key))
+                        roots.insert(key);
+            };
+            addTextRoots(decl.label);addTextRoots(decl.icon);
+            addTextRoots(decl.theme);addTextRoots(decl.windowTheme);
+            for(const auto& fragment:decl.fragments)
+                addTextRoots(fragment.content);
+            for(const auto& component:decl.components)
+                addTextRoots(
+                    aster::manifest::xml::serialise(component));
+            for(const auto& query:decl.queries)
+                addTextRoots(aster::manifest::xml::serialise(query));
+            std::string appBinary=packageName;
+            for(char& c:appBinary)if(c=='.')c='/';
+            std::set<std::string> rPackages;
+            for(const auto& kv:aarResSet.rByPackage)
+                rPackages.insert(kv.first);
+            rPackages.insert(appBinary);
+            // R field names sanitise '.'/'-' to '_'
+            // (style/AlertDialog.AppCompat); map the field
+            // spelling back to the resource key.
+            std::map<std::string,std::string> sanitisedKeys;
+            for(const auto& kv:aarResSet.entries){
+                std::string alias=kv.first;
+                for(char& c:alias)
+                    if(c=='.'||c=='-')c='_';
+                if(alias!=kv.first)
+                    sanitisedKeys[alias]=kv.first;
+            }
+            auto rKeyOf=[&](const std::string& ownerBinary,
+                            const std::string& fieldName)
+                    ->std::string{
+                size_t at=ownerBinary.rfind("/R$");
+                if(at==std::string::npos)return "";
+                if(!rPackages.count(ownerBinary.substr(0,at)))
+                    return "";
+                std::string key=
+                    ownerBinary.substr(at+3)+"/"+fieldName;
+                auto ait=sanitisedKeys.find(key);
+                return ait!=sanitisedKeys.end()?ait->second:key;
+            };
+            for(const auto& cls:dexClasses){
+                for(const auto& method:cls.methods)
+                    for(const auto& fix:method.fixups){
+                        if(fix.kind!=
+                           aster::dex::DexRefFixup::Kind::Field)
+                            continue;
+                        std::string owner=fix.owner;
+                        if(owner.size()>=2&&owner.front()=='L'&&
+                           owner.back()==';')
+                            owner=owner.substr(1,owner.size()-2);
+                        std::string key=rKeyOf(owner,fix.name);
+                        if(!key.empty()&&
+                           aarResSet.entries.count(key)&&
+                           !aarResOverridden.count(key))
+                            roots.insert(key);
+                        // Styleable index fields
+                        // (Widget_customColor) root the
+                        // styleable itself.
+                        size_t at=owner.rfind("/R$styleable");
+                        if(at!=std::string::npos&&
+                           rPackages.count(owner.substr(0,at))){
+                            for(const auto& kv:aarResSet.entries){
+                                if(kv.second.type!="styleable")
+                                    continue;
+                                if(fix.name.rfind(
+                                       kv.second.name+"_",0)==0)
+                                    roots.insert(kv.first);
+                            }
+                        }
+                    }
+                // R field definitions do NOT root their
+                // resource: a generated R$string carries a
+                // field per merged string, so self-rooting
+                // would keep every resource and defeat
+                // pruning. A field actually read roots via
+                // its sget fixup above; a surviving field
+                // whose resource was pruned is patched to
+                // id 0 below (shrinkResources shape).
+            }
+            std::set<std::string> kept=roots;
+            std::vector<std::string> work(roots.begin(),roots.end());
+            while(!work.empty()){
+                std::string key=work.back();work.pop_back();
+                auto it=aarResSet.entries.find(key);
+                if(it==aarResSet.entries.end())continue;
+                for(const auto& ref:
+                    aster::resources::referencesOf(
+                        aarResSet,it->second)){
+                    if(aarResSet.entries.count(ref)&&
+                       !aarResOverridden.count(ref)&&
+                       kept.insert(ref).second)
+                        work.push_back(ref);
+                }
+            }
+            // Final ids in packager order.
+            std::vector<std::string> types={"drawable","string"};
+            std::map<std::string,uint32_t> counts={
+                {"drawable",1},{"string",1}};
+            auto assignFinal=[&](const std::string& type){
+                if(std::find(types.begin(),types.end(),type)==
+                   types.end())
+                    types.push_back(type);
+                uint32_t typeId=1;
+                for(size_t i=0;i<types.size();++i)
+                    if(types[i]==type)typeId=1+(uint32_t)i;
+                return (0x7fu<<24)|(typeId<<16)|counts[type]++;
+            };
+            std::map<std::string,uint32_t> finalIds;
+            for(const auto& res:apkResources){
+                uint32_t id=assignFinal(res.type);
+                finalIds[res.type+"/"+res.name]=id;
+                if(res.expectedId!=0&&id!=res.expectedId)
+                    throw Error(
+                        "build-t-apk: app resource "+res.type+"/"+
+                        res.name+" id drift in AAR merge "
+                        "finalisation");
+            }
+            std::vector<std::string> keptInOrder;
+            for(const auto& key:kept){
+                const auto& entry=aarResSet.entries.at(key);
+                if(entry.type=="styleable")continue;
+                finalIds[key]=assignFinal(entry.type);
+                keptInOrder.push_back(key);
+            }
+            for(const auto& kv:aarResProvisionalIds)
+                if(kv.first.rfind("android:attr/",0)==0)
+                    finalIds[kv.first]=kv.second;
+            for(const auto& kv:sanitisedKeys){
+                auto fit=finalIds.find(kv.second);
+                if(fit!=finalIds.end())
+                    finalIds[kv.first]=fit->second;
+            }
+            // Patch generated R fields to final ids.
+            for(auto& cls:dexClasses){
+                size_t at=cls.binaryName.rfind("/R$");
+                if(at==std::string::npos||
+                   !rPackages.count(cls.binaryName.substr(0,at)))
+                    continue;
+                std::string type=cls.binaryName.substr(at+3);
+                // Styleable array ids live in <clinit> const
+                // operands, in field/attr order.
+                std::vector<size_t> clinitConsts;
+                aster::dex::DexMethod* clinit=nullptr;
+                for(auto& method:cls.methods)
+                    if(method.name=="<clinit>")clinit=&method;
+                if(clinit){
+                    // Walk instructions: an operand unit can
+                    // itself equal 0x0114, so a flat scan
+                    // would patch inside a const operand.
+                    size_t i=0;
+                    while(i<clinit->code.size()){
+                        uint16_t op=clinit->code[i]&0xFF;
+                        if(op==0x14){  // const v1, #id
+                            clinitConsts.push_back(i+1);
+                            i+=3;
+                        }else if(op==0x13||op==0x23||op==0x4B||
+                                 op==0x69)
+                            i+=2;
+                        else
+                            i+=1;
+                    }
+                }
+                size_t clinitIndex=0;
+                for(auto& field:cls.fields){
+                    if(type=="styleable"&&field.type=="[I"){
+                        auto sit=aarResSet.entries.find(
+                            "styleable/"+field.name);
+                        if(sit==aarResSet.entries.end()||!clinit)
+                            continue;
+                        size_t index=0;
+                        for(const auto& variant:
+                            sit->second.variants){
+                            if(!variant.isValue)continue;
+                            for(const auto& attr:
+                                variant.node.children){
+                                if(attr.name!="attr")continue;
+                                std::string attrName=
+                                    attr.attribute("name");
+                                uint32_t attrId=0;
+                                if(attrName.rfind("android:",0)==0)
+                                    attrId=aarFramework.attr(
+                                        attrName.substr(8));
+                                else{
+                                    auto ait=finalIds.find(
+                                        "attr/"+attrName);
+                                    if(ait!=finalIds.end())
+                                        attrId=ait->second;
+                                }
+                                if(clinitIndex<
+                                       clinitConsts.size()){
+                                    size_t at2=
+                                        clinitConsts[clinitIndex++];
+                                    clinit->code[at2]=
+                                        static_cast<uint16_t>(
+                                            attrId&0xFFFF);
+                                    clinit->code[at2+1]=
+                                        static_cast<uint16_t>(
+                                            attrId>>16);
+                                }
+                                ++index;
+                            }
+                            break;
+                        }
+                        continue;
+                    }
+                    if(type=="styleable")continue;  // index field
+                    auto fit=finalIds.find(type+"/"+field.name);
+                    if(field.constantValue&&
+                       field.constantValue->kind==
+                           aster::dex::DexValue::Kind::Int)
+                        field.constantValue->integer=
+                            fit!=finalIds.end()?
+                                static_cast<int32_t>(fit->second):0;
+                }
+            }
+            decl.resourceIds.clear();
+            for(const auto& kv:finalIds)
+                if(kv.first.rfind("android:attr/",0)!=0)
+                    decl.resourceIds[kv.first]=kv.second;
+            manifestBytes=aster::manifest::generateAxml(decl);
+            std::vector<ApkExtras::Resource> compiled=
+                aster::resources::compileKept(
+                    aarResSet,keptInOrder,finalIds,aarFramework);
+            for(auto& res:compiled)
+                apkResources.push_back(std::move(res));
+            size_t pruned=0;
+            for(const auto& kv:aarResSet.entries)
+                if(!kept.count(kv.first)&&
+                   !aarResOverridden.count(kv.first))
+                    ++pruned;
+            std::cerr<<"aster build-t-apk: aar resources: kept "
+                     <<keptInOrder.size()
+                     <<" reachable resource(s), pruned "<<pruned
+                     <<" unreached, "<<aarExtraEntries.size()
+                     <<" asset/jni entry(ies) packaged\n";
+            tapkTimer.mark("aar-resources");
+        }
         if(!patchSoOnly){
             dexFiles=aster::dex::emitDexFiles(dexClasses,{carrierBinary});
             for(const auto& f:dexFiles){
@@ -33247,7 +35341,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                <<" lambda="<<degrade.lambdaClasses<<"\n";
             size_t holderPeers=0,keptHolder=0;
             for(size_t i=0;i<peers.size();++i)if(peers[i].isHolder){
-                holderPeers++; if(keptPeers.count(i))keptHolder++;}
+                holderPeers++; if(keptPeers.contains(i))keptHolder++;}
             rep<<"leaf categories:";
             for(const auto& kv:degrade.categories)
                 rep<<" "<<kv.first<<"="<<kv.second;
@@ -33423,6 +35517,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     extras.dexFiles=dexBytes;
     extras.manifestOverride=manifestBytes;
     extras.resources=apkResources;
+    extras.extraEntries=aarExtraEntries;
     extras.compress=compress;
     extras.signSchemes=signSchemes;
     // Incremental packaging (2026-12-16): per-entry stored
@@ -33532,6 +35627,25 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             for(const auto& item:res.styleItems){
                 kw.u32(item.first);kw.u32(item.second);
             }
+            kw.u32(static_cast<uint32_t>(res.configs.size()));
+            for(const auto& cfg:res.configs){
+                kw.bytes(cfg.config);kw.u32(cfg.valueType);
+                kw.u32(cfg.data);kw.str(cfg.stringValue);
+                kw.boolean(cfg.hasString);kw.boolean(cfg.isComplex);
+                kw.u32(cfg.parentId);kw.u32(cfg.entryFlags);
+                kw.str(cfg.path);kw.bytes(cfg.bytes);
+                kw.u32(static_cast<uint32_t>(cfg.mapItems.size()));
+                for(const auto& item:cfg.mapItems){
+                    kw.u32(item.key);kw.u32(item.valueType);
+                    kw.u32(item.data);kw.str(item.stringValue);
+                    kw.boolean(item.hasString);
+                }
+            }
+        }
+        kw.u32(static_cast<uint32_t>(extras.extraEntries.size()));
+        for(const auto& extra:extras.extraEntries){
+            kw.str(extra.path);kw.bytes(extra.bytes);
+            kw.u64(extra.alignment);
         }
         kw.bytes(key.n);kw.bytes(key.e);kw.bytes(key.d);
         kw.bytes(key.certDER);kw.bytes(key.spki);
@@ -33711,6 +35825,9 @@ static void residentWriteBookkeeping(int fd) {
                        ? std::string("-")
                        : g_residentPeerDexCarrier) +
                   "\n";
+    if (!g_residentMatPlanKey.empty())
+        record += "matplan\t" + g_residentMatPlanKey +
+                  "\t" + g_residentMatPlanLive + "\n";
     if (g_residentReplayable) {
         record += "replayable\t1\n";
         for (const auto& dep : g_residentDeps) {
@@ -33748,7 +35865,9 @@ static void residentRefreshStore(
         const std::string& cacheDir,
         const std::string& peerDexKey = "",
         const std::string& peerDexSoName = "",
-        const std::string& peerDexCarrier = "") {
+        const std::string& peerDexCarrier = "",
+        const std::string& matPlanKey = "",
+        const std::string& matPlanLive = "") {
     for (const auto& update : hashUpdates)
         (*store.hashMemo)[update.first] = update.second;
     if (!cacheDir.empty() && !recordedStores.empty()) {
@@ -33801,6 +35920,75 @@ static void residentRefreshStore(
         entry.stat = toParseStat[i];
         entry.program = std::move(programs[i]);
         store.parsed[toParse[i]] = std::move(entry);
+    }
+    // Apply the child's materialise-plan record: point-
+    // update the resident plan (or build it once) so the
+    // next child inherits it by fork. Fail-closed: no
+    // resident snapshot for the key, a malformed live
+    // record, or any identity mismatch drops/rebuilds the
+    // plan, never serves a stale one. This runs in the
+    // refresh window and is reported as refreshMs, not
+    // hidden from back-to-back builds.
+    if (!matPlanKey.empty()) {
+        auto sit = store.bootstrap.find(matPlanKey);
+        std::vector<char> live;
+        bool liveOk = sit != store.bootstrap.end() &&
+                      matPlanLive.size() ==
+                          sit->second.items.size();
+        if (liveOk) {
+            live.resize(matPlanLive.size());
+            for (size_t i = 0; i < matPlanLive.size(); i++) {
+                char c = matPlanLive[i];
+                if (c < '0' || c > '2') { liveOk = false; break; }
+                live[i] = static_cast<char>(c - '0');
+            }
+        }
+        if (!liveOk) {
+            store.bootstrapPlans.erase(matPlanKey);
+            store.planFallback++;
+        } else {
+            const BootstrapSnapshot& snap = sit->second;
+            auto entryAt = [&](size_t i, char v) {
+                return bootstrapPlanEntry(snap, i, v);
+            };
+            auto pit = store.bootstrapPlans.find(matPlanKey);
+            if (pit == store.bootstrapPlans.end()) {
+                store.bootstrapPlans[matPlanKey] =
+                    aster::buildMaterialisePlan(
+                        matPlanKey, snap.fnCount,
+                        snap.glCount, snap.shapeFp, live,
+                        entryAt);
+                store.planFull++;
+            } else {
+                aster::MaterialisePlan updated;
+                aster::MaterialisePlanStats stats =
+                    aster::updateMaterialisePlan(
+                        pit->second, matPlanKey,
+                        snap.fnCount, snap.glCount,
+                        snap.shapeFp, live, entryAt,
+                        updated);
+                switch (stats.mode) {
+                    case aster::MaterialisePlanMode::Exact:
+                        store.planExact++;
+                        break;
+                    case aster::MaterialisePlanMode::Point:
+                        pit->second = std::move(updated);
+                        store.planPoint++;
+                        store.planPointUpdates +=
+                            static_cast<long>(
+                                stats.pointUpdates);
+                        break;
+                    case aster::MaterialisePlanMode::Fallback:
+                        pit->second = std::move(updated);
+                        store.planFallback++;
+                        break;
+                    case aster::MaterialisePlanMode::Full:
+                        pit->second = std::move(updated);
+                        store.planFull++;
+                        break;
+                }
+            }
+        }
     }
     // Build peer DEX classes once in the parent.
     if (!peerDexKey.empty() && !peerDexSoName.empty()) {
@@ -33867,6 +36055,14 @@ static std::string residentStatusJson(TResidentStore& store) {
         << ",\"derive\":" << store.derive.size()
         << ",\"d8\":" << store.d8.size()
         << ",\"bootstrap\":" << store.bootstrap.size()
+        << ",\"bootstrapPlans\":"
+        << store.bootstrapPlans.size()
+        << ",\"planFull\":" << store.planFull
+        << ",\"planExact\":" << store.planExact
+        << ",\"planPoint\":" << store.planPoint
+        << ",\"planFallback\":" << store.planFallback
+        << ",\"planPointUpdates\":"
+        << store.planPointUpdates
         << ",\"codegen\":" << store.codegen.size()
         << ",\"jointLink\":" << store.jointLink.size()
         << ",\"lowerSegments\":" << store.lowerSegments.size()
@@ -33898,7 +36094,9 @@ static int residentRunBuild(
             deps,
         std::map<std::string,
                  std::pair<std::string, std::string>>&
-            dirDeps) {
+            dirDeps,
+        std::string& matPlanKey,
+        std::string& matPlanLive) {
     int logPipe[2], recordPipe[2];
     if (::pipe(logPipe) != 0 || ::pipe(recordPipe) != 0)
         return 1;
@@ -34035,6 +36233,11 @@ static int residentRunBuild(
             deps.push_back({fields[5], st});
         } else if (fields.size() == 4 && fields[0] == "dirdep")
             dirDeps[fields[3]] = {fields[1], fields[2]};
+        else if (fields.size() == 3 &&
+                 fields[0] == "matplan") {
+            matPlanKey = fields[1];
+            matPlanLive = fields[2];
+        }
     }
     return rc;
 }
@@ -34317,11 +36520,13 @@ static int runServeTApk(int argc, char** argv) {
             std::map<std::string,
                      std::pair<std::string, std::string>>
                 dirDeps;
+            std::string matPlanKey, matPlanLive;
             int rc = residentRunBuild(
                 buildArgs, cwd, log, recordedStores, hashUpdates,
                 inputFiles, buildCacheDir, buildDebugLog,
                 peerDexKey, peerDexSoName, peerDexCarrier,
-                replayable, deps, dirDeps);
+                replayable, deps, dirDeps, matPlanKey,
+                matPlanLive);
             if (rc == 0 && replayable && !deps.empty() &&
                 !outputAbs.empty()) {
                 std::string apk;
@@ -34363,7 +36568,8 @@ static int runServeTApk(int argc, char** argv) {
                                  hashUpdates, inputFiles,
                                  buildCacheDir,
                                  peerDexKey, peerDexSoName,
-                                 peerDexCarrier);
+                                 peerDexCarrier, matPlanKey,
+                                 matPlanLive);
             double refreshMs =
                 std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() -

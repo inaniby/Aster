@@ -122,7 +122,7 @@ if [ ! -x "$ASTER" ]; then
         src/binding/binding_table.cpp src/binding/d8_convert.cpp \
         src/binding/sha256.cpp src/manifest/xml.cpp \
         src/manifest/axml.cpp src/manifest/manifest.cpp \
-        src/manifest/aar_manifest.cpp src/verify/apk_dex_verify.cpp \
+        src/manifest/aar_manifest.cpp src/verify/apk_dex_verify.cpp src/resources/aar_resources.cpp \
         -o "$ASTER"
 fi
 pass() { echo "PASS: $1"; }
@@ -156,6 +156,8 @@ OLD_NO_ONDEMAND=0
 OLD_NO_SIZE2=0
 OLD_NO_EC=0
 OLD_NO_VOLUME3=0
+OLD_NO_DEFAULTEVENTS2=0
+OLD_NO_ATTACHBASE=0
 if [ -n "${ASTER_OLD:-}" ]; then
     if ! "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--no-gc-sections"; then
         OLD_NO_NATIVE_GC=1
@@ -302,6 +304,19 @@ if [ -n "${ASTER_OLD:-}" ]; then
     # diagnostic string is the capability probe.
     if ! grep -aq "DT_NEEDED exact" "$ASTER_OLD"; then
         OLD_NO_VOLUME3=1
+    fi
+    # Default events round 2 (section 36, 2026-12-17): the
+    # object-hook setter name in the bootstrap template is
+    # the capability probe.
+    if ! grep -aq "td_set_window_object_hook" "$ASTER_OLD"; then
+        OLD_NO_DEFAULTEVENTS2=1
+    fi
+    # Detached window-peer attachBaseContext (section 36
+    # fix, 2026-12-18): the method name in the bootstrap
+    # template is the capability probe. The 2026-12-17
+    # mBase-field seed is the old shape under test.
+    if ! grep -aq "attachBaseContext" "$ASTER_OLD"; then
+        OLD_NO_ATTACHBASE=1
     fi
 fi
 
@@ -547,9 +562,10 @@ for carrier in activity native; do
     grep -q "^count vtable_value 0$" "$WORK/probe-$carrier.probe" \
         || fail "probe $carrier internal vtable exported"
     # Volume3: the activity carrier no longer exports the dead
-    # ANativeActivity_onCreate stub (20 roots); the native
-    # carrier keeps it (21).
-    if [ "$carrier" = native ]; then roots=21; else roots=20; fi
+    # ANativeActivity_onCreate stub; the native carrier keeps
+    # it. Default-events round 2 adds the nj (onInit) root to
+    # both carriers: activity 21, native 22.
+    if [ "$carrier" = native ]; then roots=22; else roots=21; fi
     grep -q "exports restricted to $roots platform entry" \
         "$WORK/probe-$carrier.out" \
         || fail "probe $carrier export restriction line missing"
@@ -568,7 +584,7 @@ for carrier in activity native; do
         || { cat "$WORK/probe-$carrier-exportall.probe"; fail "probe $carrier dead thunks kept"; }
     grep -q "^count vtable_value 1$" "$WORK/probe-$carrier-exportall.probe" \
         || fail "probe $carrier dead vtable kept"
-    grep -q "^count Java_ 19$" "$WORK/probe-$carrier.probe" \
+    grep -q "^count Java_ 20$" "$WORK/probe-$carrier.probe" \
         || fail "probe $carrier Java_ roots incomplete"
     grep -q "Java_com_example_gc_1probe_TieDirectActivity_na" \
         "$WORK/probe-$carrier.probe" \
@@ -4131,5 +4147,603 @@ PYEOF
     pass "old binary: fat cert, dead liblog/entry, long names, no CBZ/share (old-fail shape)"
 fi
 
+
+# --- 36. default window events round 2 --------------------------
+# The section-30 audit left named gaps: 菜单被创建（菜单）/
+# 菜单项被选中（菜单项）/获得返回数据（启动信息）/申请权限完毕
+# （文本[]/整数[]） had no Java-object conversion (build note,
+# handler pruned), 窗口 onInit was never called, and the
+# method-override spelling （子类 方法 返回键被按下） did not
+# dispatch (only the event-block form did). Round 2 wires
+# all of them: an object hook converts Menu/MenuItem/Intent
+# proxy pointers (global ref + known-ref note, the forwarding
+# shape) and String[]/int[] to .t heap arrays; the runtime
+# dispatches 获得返回数据/申请权限完毕 before its registry
+# lookup (RegisterNatives binds it directly, and the window
+# event fires for unregistered codes too); the carrier gains
+# onInit/nj and calls onInit between super and n0, with the
+# entry handler dispatched between 即将创建 and 创建完毕;
+# method overrides (incl. 方法 创建完毕 entry and @code
+# onInit) dispatch beside the event form. The verifier's
+# carrier default events surface grows to 16 (onInit) and
+# gc entry roots gain nj, so an old package fails by name.
+# Device is the real gate (menu/back/permission behaviour);
+# this section guards the shipped handler surface: every
+# probe handler's unique string must survive in the .so
+# (pruned in the old shape, measured), with no conversion
+# note in the build log.
+# Probe Toasts are long-duration （长时显示=真） on purpose: the
+# device gate polls uiautomator dumps on the virtual display and
+# each dump takes seconds, so two back-to-back short Toasts
+# (2 s each, queued inside onCreate) can both expire between
+# dump snapshots -- the 2026-12-17 five-three round saw no
+# startup Toast while host fake-JNI dispatch (below) proved
+# both handlers reach the Toast leaf. Long Toasts queue for
+# ~7 s total, wider than the dump cadence. Semantics under
+# test (dispatch + text) are unchanged.
+cat > "$WORK/default2probe.t" <<'PROBE_EOF'
+类 启动窗口 : 窗口
+	事件 启动窗口:创建完毕()
+		弹出提示([[创建完毕探针]], 真)
+	结束 事件
+	方法 onInit()
+		弹出提示([[onInit方法探针]], 真)
+	结束 方法
+	方法 返回键被按下()
+		弹出提示([[方法返回探针]], 真)
+	结束 方法
+	事件 启动窗口:菜单被创建(菜单 : 菜单)
+		菜单.添加菜单项([[探针菜单项]])
+		弹出提示([[菜单创建探针]], 真)
+	结束 事件
+	事件 启动窗口:菜单项被选中(菜单项 : 菜单项)
+		弹出提示([[菜单选中探针]], 真)
+	结束 事件
+	事件 启动窗口:获得返回数据(请求码 : 整数,结果码 : 整数,数据 : 启动信息)
+		弹出提示([[返回数据探针]], 真)
+	结束 事件
+	事件 启动窗口:申请权限完毕(请求码 : 整数,权限集 : 文本[],允许结果 : 整数[])
+		如果 权限集.长度 > 0 则
+			弹出提示(权限集[0])
+		结束 如果
+		如果 允许结果.长度 > 0 则
+			弹出提示([[权限完毕探针]], 真)
+		结束 如果
+	结束 事件
+结束 类
+PROBE_EOF
+for carrier in activity native; do
+    "$ASTER" build-t-apk --carrier $carrier \
+        --placeholder-externals --runtime-dir "$REPO/src/runtime" \
+        --package com.example.default2probe --label default2probe \
+        --so-name default2probe $STDLIB79 \
+        "$WORK/default2probe.t" \
+        -o "$WORK/default2probe-$carrier.apk" \
+        > "$WORK/default2probe-$carrier.out" 2>&1 \
+        || { cat "$WORK/default2probe-$carrier.out"; \
+             fail "default2probe $carrier build"; }
+    if grep -q "no carrier conversion yet" \
+            "$WORK/default2probe-$carrier.out"; then
+        fail "default2probe $carrier still notes unwired window event"
+    fi
+    "$ASTER" verify-t-apk "$WORK/default2probe-$carrier.apk" \
+        > "$WORK/default2probe-$carrier.verify" 2>&1 \
+        || { cat "$WORK/default2probe-$carrier.verify"; \
+             fail "default2probe $carrier verify"; }
+    grep -q "16 default-event override" \
+        "$WORK/default2probe-$carrier.verify" \
+        || fail "default2probe $carrier verify lacks 16 default events"
+    mkdir -p "$WORK/default2probe-$carrier-unzip"
+    unzip -o -q "$WORK/default2probe-$carrier.apk" \
+        -d "$WORK/default2probe-$carrier-unzip" \
+        || fail "default2probe $carrier unzip"
+    for marker in 创建完毕探针 onInit方法探针 方法返回探针 \
+                  菜单创建探针 菜单选中探针 返回数据探针 \
+                  权限完毕探针 探针菜单项; do
+        grep -aq "$marker" \
+            "$WORK/default2probe-$carrier-unzip/lib/arm64-v8a/libdefault2probe.so" \
+            || fail "default2probe $carrier .so lacks $marker (handler pruned)"
+    done
+    grep -aq "onInit" \
+        "$WORK/default2probe-$carrier-unzip/classes.dex" \
+        || fail "default2probe $carrier DEX lacks onInit"
+done
+pass "default events 2: object/method/onInit handlers shipped both carriers, verify 16/16"
+# Method-form entry + @code onInit spelling.
+cat > "$WORK/default2probe2.t" <<'PROBE_EOF'
+类 启动窗口 : 窗口
+	@code
+	public void onInit() {
+		android.widget.Toast.makeText(this, "onInitCodeProbe", android.widget.Toast.LENGTH_LONG).show();
+	}
+	@end
+	方法 创建完毕()
+		弹出提示([[方法创建探针]], 真)
+	结束 方法
+	方法 菜单被创建(菜单 : 菜单)
+		弹出提示([[方法菜单探针]], 真)
+	结束 方法
+结束 类
+PROBE_EOF
+"$ASTER" build-t-apk --carrier activity \
+    --placeholder-externals --runtime-dir "$REPO/src/runtime" \
+    --package com.example.default2probe2 --label default2probe2 \
+    --so-name default2probe2 $STDLIB79 \
+    "$WORK/default2probe2.t" -o "$WORK/default2probe2.apk" \
+    > "$WORK/default2probe2.out" 2>&1 \
+    || { cat "$WORK/default2probe2.out"; \
+         fail "default2probe2 build"; }
+"$ASTER" verify-t-apk "$WORK/default2probe2.apk" >/dev/null 2>&1 \
+    || fail "default2probe2 verify"
+mkdir -p "$WORK/default2probe2-unzip"
+unzip -o -q "$WORK/default2probe2.apk" \
+    -d "$WORK/default2probe2-unzip" || fail "default2probe2 unzip"
+grep -aq "方法创建探针" \
+    "$WORK/default2probe2-unzip/lib/arm64-v8a/libdefault2probe2.so" \
+    || fail "default2probe2 .so lacks method 创建完毕 handler"
+grep -aq "方法菜单探针" \
+    "$WORK/default2probe2-unzip/lib/arm64-v8a/libdefault2probe2.so" \
+    || fail "default2probe2 .so lacks method 菜单被创建 handler"
+grep -aq "onInitCodeProbe" "$WORK/default2probe2-unzip/classes.dex" \
+    || fail "default2probe2 DEX lacks @code onInit body"
+pass "default events 2: method 创建完毕 entry + @code onInit + method menu shipped"
+# Host dispatch regression (2026-12-17 device round: startup
+# Toasts not captured on the virtual display). String presence
+# in the .so does not prove dispatch; run the shipped .so
+# under qemu with a fake JNIEnv in carrier onCreate order
+# (JNI_OnLoad -> [ANativeActivity_onCreate] -> nj -> n0 ->
+# nh/ni/nf/n6) and assert the Toast leaf is reached with the
+# probe text, long duration and the carrier as receiver. The
+# methodform shape additionally asserts attachBaseContext on
+# the detached window peer before its @code onInit Toast and
+# the carrier (not the peer) as the 弹出提示 receiver: the
+# pre-fix shape seeded ContextWrapper.mBase through
+# GetFieldID(peerClass, "mBase"), which cannot resolve on
+# device (package-private field in android.content, not
+# inherited by an app-package peer, non-SDK besides), packed
+# the unattached peer as the Context and Toast.makeText
+# NPEd in getResources(), cleared by the leaf glue --
+# dispatch fired, nothing showed (2026-12-18 device round:
+# menu item + back handling worked, every Toast absent).
+# The fake JNIEnv therefore models ART faithfully where it
+# matters: GetFieldID mBase/context/view on the window peer
+# fails with a pending exception, getBaseContext answers
+# the attached base (null until attachBaseContext), a
+# second attach throws, IsInstanceOf knows Context/Activity
+# only for the carrier and the window peer. The previous
+# harness answered every lookup with success and reported
+# the broken seed working. Old-fail: an ASTER_OLD
+# methodform build logs no ATTACH and packs the peer as the
+# Toast receiver (below).
+DE2_HARNESS_OK=0
+if command -v qemu-aarch64 >/dev/null 2>&1 && \
+   command -v aarch64-linux-gnu-gcc >/dev/null 2>&1 && \
+   [ -e /usr/aarch64-linux-gnu/lib/libc.so.6 ]; then
+    DE2_HARNESS_OK=1
+fi
+if [ "$DE2_HARNESS_OK" -eq 1 ]; then
+cat > "$WORK/de2-harness.c" <<'DE2_C_EOF'
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <dlfcn.h>
+static void *env_table[512];
+static void *vm_table[64];
+static void *env_ptr = env_table;
+static void *vm_ptr = vm_table;
+struct Obj { const char *kind; char name[256];
+             struct Obj *base; };
+static int exc_pending;
+static struct Obj *mkobj(const char *kind, const char *name) {
+    struct Obj *o = calloc(1, sizeof *o);
+    o->kind = kind;
+    if (name) snprintf(o->name, sizeof o->name, "%s", name);
+    return o;
+}
+static void *stub(void) { return NULL; }
+static void *find_class(void *e, const char *n) {
+    (void)e; return mkobj("class", n);
+}
+static void *get_object_class(void *e, void *o) {
+    (void)e;
+    return mkobj("class", o ? ((struct Obj *)o)->name
+                            : "objclass");
+}
+static int is_instance(void *e, void *o, void *c) {
+    (void)e;
+    struct Obj *obj = o, *cls = c;
+    if (!obj || !cls) return 0;
+    if (strstr(cls->name, "android/content/Context") ||
+        strstr(cls->name, "android/app/Activity")) {
+        if (strcmp(obj->kind, "activity") == 0) return 1;
+        /* Window peer half extends Activity. */
+        return strcmp(obj->kind, "newobj") == 0 &&
+               strstr(obj->name, "/p/P") != NULL;
+    }
+    if (strstr(cls->name, "java/lang/String"))
+        return strcmp(obj->kind, "string") == 0;
+    return 1;
+}
+static void *new_global(void *e, void *o) { (void)e; return o; }
+static void del_ref(void *e, void *o) { (void)e; (void)o; }
+static int exc_check(void *e) { (void)e; return exc_pending; }
+static void exc_clear(void *e) { (void)e; exc_pending = 0; }
+static void *exc_occurred(void *e) {
+    (void)e; return exc_pending ? (void *)1 : NULL;
+}
+static void *get_method(void *e, void *c, const char *n,
+                        const char *s) {
+    (void)e; (void)s;
+    /* getBaseContext/attachBaseContext exist only on
+       ContextWrapper subclasses (carrier + window peer). */
+    if (strcmp(n, "getBaseContext") == 0 ||
+        strcmp(n, "attachBaseContext") == 0) {
+        const char *cls = c ? ((struct Obj *)c)->name : "";
+        if (!strstr(cls, "/p/P") &&
+            !strstr(cls, "TieDirectActivity")) {
+            exc_pending = 1;
+            return NULL;
+        }
+    }
+    return mkobj("method", n);
+}
+static void *get_field(void *e, void *c, const char *n,
+                       const char *s) {
+    (void)e; (void)s;
+    const char *cls = c ? ((struct Obj *)c)->name : "";
+    /* ART: ContextWrapper.mBase is package-private in
+       android.content and not inherited by an app-package
+       peer class (non-SDK besides); the window peer also
+       declares no context/view field. Lookup fails with a
+       pending NoSuchFieldError, exactly as on device. */
+    if (strcmp(n, "mBase") == 0 ||
+        (strstr(cls, "/p/P") &&
+         (strcmp(n, "context") == 0 ||
+          strcmp(n, "view") == 0))) {
+        fprintf(stderr, "GETFIELD-FAIL %s %s\n", cls, n);
+        exc_pending = 1;
+        return NULL;
+    }
+    return mkobj("field", n);
+}
+static void *call_obj_a(void *e, void *o, void *m, void *a) {
+    (void)e; (void)a;
+    struct Obj *obj = o;
+    if (strcmp(((struct Obj *)m)->name,
+               "getBaseContext") == 0) {
+        fprintf(stderr, "GETBASE recv=%s base=%s\n",
+                obj ? obj->kind : "NULL",
+                obj && obj->base ? obj->base->kind : "NULL");
+        return obj ? obj->base : NULL;
+    }
+    return mkobj("retobj", ((struct Obj *)m)->name);
+}
+static void call_void_a(void *e, void *o, void *m, void *a) {
+    (void)e;
+    struct Obj *obj = o;
+    if (strcmp(((struct Obj *)m)->name,
+               "attachBaseContext") == 0) {
+        struct Obj *base = a ? ((struct Obj **)a)[0] : NULL;
+        if (obj && obj->base) {
+            fprintf(stderr, "ATTACH-FAIL recv=%s already=%s\n",
+                    obj->kind, obj->base->kind);
+            exc_pending = 1;
+            return;
+        }
+        if (obj) obj->base = base;
+        fprintf(stderr, "ATTACH recv=%s base=%s\n",
+                obj ? obj->kind : "NULL",
+                base ? base->kind : "NULL");
+        return;
+    }
+    fprintf(stderr, "CALLVOID %s\n", ((struct Obj *)m)->name);
+}
+static int call_int_a(void *e, void *o, void *m, void *a) {
+    (void)e; (void)o; (void)m; (void)a; return 0;
+}
+static void call_static_void_a(void *e, void *c, void *m,
+                               void *args) {
+    (void)e; (void)c;
+    long *a = args;
+    struct Obj *recv = (struct Obj *)a[0];
+    struct Obj *text = (struct Obj *)a[1];
+    fprintf(stderr, "TOAST recv=%s text=%s dur=%ld\n",
+            recv ? recv->kind : "NULL",
+            text ? text->name : "NULL", a[2]);
+    (void)m;
+}
+static void *new_string(void *e, const char *s) {
+    (void)e; return mkobj("string", s);
+}
+static void *new_object_a(void *e, void *c, void *m, void *a) {
+    (void)e; (void)m; (void)a;
+    return mkobj("newobj", ((struct Obj *)c)->name);
+}
+static int register_natives(void *e, void *c, void *m, int n) {
+    (void)e; (void)c; (void)m; (void)n; return 0;
+}
+static int get_vm(void *e, void **out) {
+    (void)e; *out = &vm_ptr; return 0;
+}
+static long get_long_field(void *e, void *o, void *f) {
+    (void)e; (void)o; (void)f; return 0;
+}
+static void set_long_field(void *e, void *o, void *f, long v) {
+    (void)e; (void)o; (void)f; (void)v;
+}
+static void *get_obj_field(void *e, void *o, void *f) {
+    (void)e; (void)o; (void)f; return NULL;
+}
+static void set_obj_field(void *e, void *o, void *f, void *v) {
+    (void)e; (void)o; (void)v;
+    fprintf(stderr, "SETFIELD %s\n", ((struct Obj *)f)->name);
+}
+static int get_static_int_field(void *e, void *c, void *f) {
+    (void)e; (void)c;
+    return strcmp(((struct Obj *)f)->name, "SDK_INT") == 0
+        ? 36 : 0;
+}
+static int is_same(void *e, void *a, void *b) {
+    (void)e; return a == b;
+}
+static int monitor(void *e, void *o) {
+    (void)e; (void)o; return 0;
+}
+static int attach(void *vm, void **out, void *a) {
+    (void)vm; (void)a; *out = &env_ptr; return 0;
+}
+static int get_env(void *vm, void **out, int v) {
+    (void)vm; (void)v; *out = &env_ptr; return 0;
+}
+#define SET(off, fn) env_table[(off) / 8] = (void *)(fn)
+int main(int argc, char **argv) {
+    for (int i = 0; i < 512; i++) env_table[i] = (void *)stub;
+    SET(48, find_class);
+    SET(120, exc_occurred);
+    SET(128, exc_clear);
+    SET(136, exc_clear);
+    SET(168, new_global);
+    SET(176, del_ref);
+    SET(184, del_ref);
+    SET(192, is_same);
+    SET(224, new_object_a);
+    SET(240, new_object_a);
+    SET(248, get_object_class);
+    SET(256, is_instance);
+    SET(264, get_method);
+    SET(272, call_obj_a);
+    SET(288, call_obj_a);
+    SET(408, call_int_a);
+    SET(504, call_void_a);
+    SET(752, get_field);
+    SET(760, get_obj_field);
+    SET(800, call_int_a);
+    SET(808, get_long_field);
+    SET(832, set_obj_field);
+    SET(880, set_long_field);
+    SET(904, get_method);
+    SET(912, call_obj_a);
+    SET(928, call_obj_a);
+    SET(1144, call_static_void_a);
+    SET(1152, get_field);
+    SET(1200, get_static_int_field);
+    SET(1336, new_string);
+    SET(1368, call_int_a);
+    SET(1384, call_obj_a);
+    SET(1720, register_natives);
+    SET(1736, monitor);
+    SET(1744, monitor);
+    SET(1752, get_vm);
+    SET(1824, exc_check);
+    vm_table[4] = (void *)attach;
+    vm_table[5] = (void *)attach;
+    vm_table[6] = (void *)get_env;
+    const char *path = argv[1];
+    const char *pkg = argv[2];
+    int native = argc > 3 && strcmp(argv[3], "native") == 0;
+    void *h = dlopen(path, RTLD_NOW);
+    if (!h) {
+        fprintf(stderr, "dlopen fail: %s\n", dlerror());
+        return 1;
+    }
+    typedef int (*onload_fn)(void *, void *);
+    onload_fn onload = (onload_fn)dlsym(h, "JNI_OnLoad");
+    if (onload) onload(&vm_ptr, NULL);
+    void *clazz = mkobj("class", "TieDirectActivity");
+    void *activity = mkobj("activity", "TieDirectActivity");
+    if (native) {
+        typedef void (*ana_fn)(void *, void *, long);
+        ana_fn ana = (ana_fn)dlsym(h, "ANativeActivity_onCreate");
+        static void *ana_struct[16];
+        static void *callbacks[16];
+        ana_struct[0] = callbacks;
+        ana_struct[1] = &vm_ptr;
+        ana_struct[2] = &env_ptr;
+        ana_struct[3] = activity;
+        if (ana) ana(ana_struct, NULL, 0);
+    }
+    char sym[256];
+    snprintf(sym, sizeof sym, "Java_%s_TieDirectActivity_nj", pkg);
+    typedef void (*nj_fn)(void *, void *, long);
+    nj_fn nj = (nj_fn)dlsym(h, sym);
+    if (nj) nj(&env_ptr, clazz, 0);
+    snprintf(sym, sizeof sym, "Java_%s_TieDirectActivity_n0", pkg);
+    typedef void (*n0_fn)(void *, void *, void *);
+    n0_fn n0 = (n0_fn)dlsym(h, sym);
+    if (n0) n0(&env_ptr, clazz, activity);
+    typedef int (*nh_fn)(void *, void *, long, void *);
+    typedef int (*nf_fn)(void *, void *, long);
+    typedef void (*n6_fn)(void *, void *, long, int, int, void *);
+    void *menu = mkobj("menu", "Menu");
+    void *item = mkobj("menuitem", "MenuItem");
+    void *intent = mkobj("intent", "Intent");
+    snprintf(sym, sizeof sym, "Java_%s_TieDirectActivity_nh", pkg);
+    nh_fn nh = (nh_fn)dlsym(h, sym);
+    if (nh) nh(&env_ptr, clazz, 0, menu);
+    snprintf(sym, sizeof sym, "Java_%s_TieDirectActivity_ni", pkg);
+    nh_fn ni = (nh_fn)dlsym(h, sym);
+    if (ni) ni(&env_ptr, clazz, 0, item);
+    snprintf(sym, sizeof sym, "Java_%s_TieDirectActivity_nf", pkg);
+    nf_fn nf = (nf_fn)dlsym(h, sym);
+    if (nf) fprintf(stderr, "BACK ret=%d\n", nf(&env_ptr, clazz, 0));
+    snprintf(sym, sizeof sym, "Java_%s_TieDirectActivity_n6", pkg);
+    n6_fn n6 = (n6_fn)dlsym(h, sym);
+    if (n6) n6(&env_ptr, clazz, 0, 3, -1, intent);
+    return 0;
+}
+DE2_C_EOF
+    aarch64-linux-gnu-gcc -O1 -o "$WORK/de2-harness" \
+        "$WORK/de2-harness.c" -ldl \
+        || fail "default2probe dispatch harness build"
+    mkdir -p "$WORK/de2-libs"
+    ln -sf /usr/aarch64-linux-gnu/lib/libc.so.6 \
+        "$WORK/de2-libs/libc.so"
+    ln -sf /usr/aarch64-linux-gnu/lib/libdl.so.2 \
+        "$WORK/de2-libs/libdl.so"
+    # The probe .so DT_NEEDEDs bionic liblog.so (td_log /
+    # p4_log retained); stub the one symbol for dlopen.
+    printf 'int __android_log_print(int p,const char*t,'\
+'const char*f,...){(void)p;(void)t;(void)f;return 0;}\n' \
+        > "$WORK/de2-liblog.c"
+    aarch64-linux-gnu-gcc -shared -fPIC \
+        -o "$WORK/de2-libs/liblog.so" "$WORK/de2-liblog.c" \
+        || fail "default2probe liblog stub build"
+    de2_run() {
+        LD_LIBRARY_PATH="$WORK/de2-libs" qemu-aarch64 \
+            -L /usr/aarch64-linux-gnu "$WORK/de2-harness" "$@" \
+            2>&1
+    }
+    for carrier in activity native; do
+        de2_run "$WORK/default2probe-$carrier-unzip/lib/arm64-v8a/libdefault2probe.so" \
+            com_example_default2probe $carrier \
+            > "$WORK/de2-$carrier.log" \
+            || { cat "$WORK/de2-$carrier.log"; \
+                 fail "default2probe $carrier dispatch run"; }
+        grep -q "TOAST recv=activity text=onInit方法探针 dur=1" \
+            "$WORK/de2-$carrier.log" \
+            || { cat "$WORK/de2-$carrier.log"; \
+                 fail "default2probe $carrier onInit Toast not dispatched to carrier"; }
+        grep -q "TOAST recv=activity text=创建完毕探针 dur=1" \
+            "$WORK/de2-$carrier.log" \
+            || fail "default2probe $carrier 创建完毕 Toast not dispatched to carrier"
+        oninit_line=$(grep -n "text=onInit方法探针" \
+            "$WORK/de2-$carrier.log" | head -1 | cut -d: -f1)
+        created_line=$(grep -n "text=创建完毕探针" \
+            "$WORK/de2-$carrier.log" | head -1 | cut -d: -f1)
+        [ "$oninit_line" -lt "$created_line" ] \
+            || fail "default2probe $carrier onInit Toast not before 创建完毕"
+        for marker in 菜单创建探针 菜单选中探针 方法返回探针 \
+                      返回数据探针; do
+            grep -q "TOAST recv=activity text=$marker dur=1" \
+                "$WORK/de2-$carrier.log" \
+                || fail "default2probe $carrier $marker Toast not dispatched"
+        done
+        grep -q "BACK ret=1" "$WORK/de2-$carrier.log" \
+            || fail "default2probe $carrier back handler not handled"
+    done
+    de2_run "$WORK/default2probe2-unzip/lib/arm64-v8a/libdefault2probe2.so" \
+        com_example_default2probe2 \
+        > "$WORK/de2-methodform.log" \
+        || { cat "$WORK/de2-methodform.log"; \
+             fail "default2probe2 dispatch run"; }
+    grep -q "ATTACH recv=newobj base=activity" \
+        "$WORK/de2-methodform.log" \
+        || { cat "$WORK/de2-methodform.log"; \
+             fail "default2probe2 window peer not attached to carrier (detached Context)"; }
+    if grep -q "SETFIELD mBase" "$WORK/de2-methodform.log"; then
+        fail "default2probe2 still seeds mBase field directly"
+    fi
+    attach_line=$(grep -n "ATTACH recv=newobj" \
+        "$WORK/de2-methodform.log" | head -1 | cut -d: -f1)
+    oninit_call_line=$(grep -n "CALLVOID onInit" \
+        "$WORK/de2-methodform.log" | head -1 | cut -d: -f1)
+    method_line=$(grep -n "text=方法创建探针" \
+        "$WORK/de2-methodform.log" | head -1 | cut -d: -f1)
+    [ -n "$oninit_call_line" ] && \
+        [ "$attach_line" -lt "$oninit_call_line" ] \
+        || fail "default2probe2 @code onInit dispatched before attachBaseContext"
+    [ -n "$method_line" ] && [ "$attach_line" -lt "$method_line" ] \
+        || fail "default2probe2 方法创建探针 Toast missing or before attachBaseContext"
+    grep -q "TOAST recv=activity text=方法创建探针 dur=1" \
+        "$WORK/de2-methodform.log" \
+        || fail "default2probe2 方法创建探针 Toast receiver not carrier"
+    grep -q "TOAST recv=activity text=方法菜单探针 dur=1" \
+        "$WORK/de2-methodform.log" \
+        || fail "default2probe2 方法菜单探针 Toast receiver not carrier"
+    [ "$(grep -c "CALLVOID onInit" \
+        "$WORK/de2-methodform.log")" -eq 1 ] \
+        || fail "default2probe2 @code onInit not dispatched exactly once"
+    pass "default events 2: host fake-JNI dispatch Toast carrier both carriers + methodform peer attached"
+else
+    echo "SKIP: default events 2 host dispatch (qemu/cross-gcc unavailable)"
+fi
+if [ -n "${ASTER_OLD:-}" ] && [ "$OLD_NO_ATTACHBASE" -eq 1 ] && \
+   [ "$DE2_HARNESS_OK" -eq 1 ]; then
+    if "$ASTER_OLD" build-t-apk --carrier activity \
+            --placeholder-externals --runtime-dir "$REPO/src/runtime" \
+            --package com.example.default2probe2 \
+            --label default2probe2 --so-name default2probe2 \
+            $STDLIB79 "$WORK/default2probe2.t" \
+            -o "$WORK/default2probe2-old.apk" \
+            > "$WORK/default2probe2-old.out" 2>&1; then
+        mkdir -p "$WORK/default2probe2-old-unzip"
+        unzip -o -q "$WORK/default2probe2-old.apk" \
+            -d "$WORK/default2probe2-old-unzip" \
+            || fail "old default2probe2 unzip"
+        de2_run "$WORK/default2probe2-old-unzip/lib/arm64-v8a/libdefault2probe2.so" \
+            com_example_default2probe2 \
+            > "$WORK/de2-methodform-old.log" || true
+        if grep -q "ATTACH recv=newobj" \
+                "$WORK/de2-methodform-old.log"; then
+            fail "old default2probe2 unexpectedly attaches peer"
+        fi
+        grep -q "GETFIELD-FAIL .* mBase" \
+            "$WORK/de2-methodform-old.log" \
+            || { cat "$WORK/de2-methodform-old.log"; \
+                 fail "old default2probe2 does not attempt mBase field seed"; }
+        grep -q "TOAST recv=newobj text=方法创建探针" \
+            "$WORK/de2-methodform-old.log" \
+            || fail "old default2probe2 Toast receiver not detached peer"
+        pass "old binary: mBase lookup fails, peer unattached, Toast receiver detached peer (old-fail)"
+    else
+        echo "SKIP: old binary cannot build methodform probe (pre-default-events2)"
+    fi
+fi
+if [ -n "${ASTER_OLD:-}" ] && [ "$OLD_NO_DEFAULTEVENTS2" -eq 1 ]; then
+    "$ASTER_OLD" build-t-apk --carrier activity \
+        --placeholder-externals --runtime-dir "$REPO/src/runtime" \
+        --package com.example.default2probe --label default2probe \
+        --so-name default2probe $STDLIB79 \
+        "$WORK/default2probe.t" \
+        -o "$WORK/default2probe-old.apk" \
+        > "$WORK/default2probe-old.out" 2>&1 \
+        || { cat "$WORK/default2probe-old.out"; \
+             fail "old default2probe build"; }
+    grep -q "菜单被创建 handler defined but its Java-object" \
+        "$WORK/default2probe-old.out" \
+        || fail "old default2probe build lacks unwired menu note"
+    mkdir -p "$WORK/default2probe-old-unzip"
+    unzip -o -q "$WORK/default2probe-old.apk" \
+        -d "$WORK/default2probe-old-unzip" \
+        || fail "old default2probe unzip"
+    for marker in onInit方法探针 方法返回探针 菜单创建探针 \
+                  菜单选中探针 返回数据探针 权限完毕探针; do
+        if grep -aq "$marker" \
+                "$WORK/default2probe-old-unzip/lib/arm64-v8a/libdefault2probe.so"; then
+            fail "old default2probe .so unexpectedly keeps $marker"
+        fi
+    done
+    if "$ASTER" verify-t-apk "$WORK/default2probe-old.apk" \
+            > "$WORK/default2probe-old.verify" 2>&1; then
+        fail "new verifier accepts old package without onInit/nj"
+    fi
+    grep -q "missing default-event override(s): onInit" \
+        "$WORK/default2probe-old.verify" \
+        || fail "old-package verify does not name onInit"
+    grep -q "TieDirectActivity_nj" \
+        "$WORK/default2probe-old.verify" \
+        || fail "old-package verify does not name nj root"
+    pass "old binary: object/method/onInit handlers pruned, new verifier rejects onInit/nj (old-fail shape)"
+fi
 
 echo "ALL PASS: check-gc-sections"

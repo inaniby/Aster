@@ -83,7 +83,7 @@ src/binding/class_file.cpp src/binding/archive.cpp
 src/binding/binding_table.cpp src/binding/d8_convert.cpp
 src/binding/sha256.cpp src/manifest/xml.cpp src/manifest/axml.cpp
 src/manifest/manifest.cpp src/manifest/aar_manifest.cpp
-src/verify/apk_dex_verify.cpp'
+src/verify/apk_dex_verify.cpp src/resources/aar_resources.cpp'
 mkdir -p "$OUT/obj"
 OBJS=''
 for src in $ASTER_SRCS; do

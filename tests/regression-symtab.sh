@@ -26,10 +26,15 @@
 # an explicitly-labelled v0.23.71-dev frozen snapshot under
 # tests/baseline/symtab-frozen/ -- a cross-release shape baseline, never
 # passed off as a v0.16.0 image. Against that snapshot the ET_REL assertion
-# is the honest section-level invariant (same section set, same header fields,
-# same section bytes, .symtab/.strtab present, no .debug_*), not a whole-file
-# byte comparison, which for a same-version snapshot would be a tautology and
-# would break on any legitimate section-table relayout.
+# is the honest section-level invariant (same section set and header fields,
+# .symtab/.strtab present, no .debug_*), not a whole-file byte comparison,
+# which for a same-version snapshot would be a tautology and would break on
+# any legitimate section-table relayout. Codegen rounds legitimately change
+# the ET_REL .text size and bytes (obj_array.o: 180 -> 152 bytes in the
+# v0.24.0-dev rounds), so frozen_invariants() compares .rela.text and
+# .symtab semantically for ET_REL products: the same relocations against
+# the same symbols, at offsets inside the new .text, and the same symbols
+# with _start sized to the new .text. Every other section stays byte-exact.
 # The loop now walks all eleven products and asserts the fixture set is
 # complete, so a missing reference fails loudly instead of shrinking coverage.
 #
@@ -38,7 +43,8 @@
 # longer match byte for byte. frozen_invariants() now compares that section
 # semantically -- every other tag and offset unchanged, the removed pair still
 # absent, and the freed slots zero DT_NULL padding -- and asserts the A-16
-# change instead of exempting the section. All other sections stay byte-exact.
+# change instead of exempting the section. All other non-code sections stay
+# byte-exact.
 #
 # Reference images are produced by a real v0.16.0 compiler when ASTER_V16_DIR points at a v0.16.0
 # checkout (the directory that holds its src/aster.cpp). Without it the fixtures committed under
@@ -217,6 +223,55 @@ def dynamic_invariants(rel, ref, new, rs, ns):
         (rel, '.dynamic padding is not zero DT_NULL entries', nulls)
 
 
+def section_entries(blob, sec, fmt):
+    assert sec[9] == struct.calcsize(fmt), ('bad entry size', sec, fmt)
+    assert sec[5] % sec[9] == 0, ('section is not a whole number of entries', sec)
+    return [struct.unpack_from(fmt, blob, sec[4] + i * sec[9])
+            for i in range(sec[5] // sec[9])]
+
+
+def frozen_etrel_invariants(rel, ref, new, secs_r, secs_n):
+    """ET_REL code bytes follow codegen; the symbol/relocation shape does not.
+
+    The frozen snapshot predates codegen rounds that changed .text size, so
+    .text itself is only pinned to be a non-empty whole number of AArch64
+    instructions. What a linker reads is still asserted exactly: the same
+    relocations (symbol, type, addend, in order) at offsets inside the new
+    .text, and the same symbol table with _start sized to the new .text.
+    """
+    text_r, text_n = secs_r['.text'], secs_n['.text']
+    assert text_n[5] > 0 and text_n[5] % 4 == 0, \
+        (rel, '.text is not a whole number of instructions', text_n[5])
+    rela_r = section_entries(ref, secs_r['.rela.text'], '<QQq')
+    rela_n = section_entries(new, secs_n['.rela.text'], '<QQq')
+    assert [(info, addend) for _, info, addend in rela_r] == \
+           [(info, addend) for _, info, addend in rela_n], \
+        (rel, '.rela.text relocations changed', rela_r, rela_n)
+    offsets = [off for off, _, _ in rela_n]
+    assert offsets == sorted(offsets) and \
+           all(0 <= off < text_n[5] for off in offsets), \
+        (rel, '.rela.text offsets outside .text', offsets, text_n[5])
+    str_r = ref[secs_r['.strtab'][4]:secs_r['.strtab'][4] + secs_r['.strtab'][5]]
+    str_n = new[secs_n['.strtab'][4]:secs_n['.strtab'][4] + secs_n['.strtab'][5]]
+    assert str_r == str_n, (rel, '.strtab changed')
+    def sym_name(strtab, entry):
+        return strtab[entry[0]:strtab.index(b'\0', entry[0])].decode()
+    sym_r = section_entries(ref, secs_r['.symtab'], '<IBBHQQ')
+    sym_n = section_entries(new, secs_n['.symtab'], '<IBBHQQ')
+    def sym_key(strtab, entry):
+        name, info, other, shndx, value, size = entry
+        if sym_name(strtab, entry) == '_start':
+            size = 0
+        return (name, info, other, shndx, value, size)
+    assert [sym_key(str_r, e) for e in sym_r] == \
+           [sym_key(str_n, e) for e in sym_n], \
+        (rel, '.symtab symbols changed', sym_r, sym_n)
+    for strtab, syms, text in ((str_r, sym_r, text_r), (str_n, sym_n, text_n)):
+        starts = [e for e in syms if sym_name(strtab, e) == '_start']
+        assert len(starts) == 1 and starts[0][5] == text[5], \
+            (rel, '_start size does not match .text', starts, text[5])
+
+
 def frozen_invariants(rel, ref, new, er, en):
     """A same-version snapshot can only honestly promise section-level shape.
 
@@ -229,20 +284,32 @@ def frozen_invariants(rel, ref, new, er, en):
            (er['type'], er['machine'], er['flags'], er['ehsize']), (rel, 'ELF header changed')
     assert set(secs_r) == set(secs_n), \
         (rel, 'section set changed', sorted(set(secs_r) ^ set(secs_n)))
+    etrel = er['type'] == 1
     for name, s in secs_r.items():
         if not name:
             continue
         t = secs_n[name]
-        assert (s[1], s[2], s[3], s[5], s[6], s[7], s[8], s[9]) == \
-               (t[1], t[2], t[3], t[5], t[6], t[7], t[8], t[9]), \
-            (rel, 'section header changed', name, s, t)
+        if etrel and name == '.text':
+            # Codegen rounds change .text size; every other header field is
+            # still pinned, and frozen_etrel_invariants() checks the shape.
+            assert (s[1], s[2], s[3], s[6], s[7], s[8], s[9]) == \
+                   (t[1], t[2], t[3], t[6], t[7], t[8], t[9]), \
+                (rel, 'section header changed', name, s, t)
+        else:
+            assert (s[1], s[2], s[3], s[5], s[6], s[7], s[8], s[9]) == \
+                   (t[1], t[2], t[3], t[5], t[6], t[7], t[8], t[9]), \
+                (rel, 'section header changed', name, s, t)
         if s[1] != 8:                                          # NOBITS has no file bytes
             if name == '.dynamic':
                 # A-16 deliberately removed DT_VERNEED; see dynamic_invariants.
                 dynamic_invariants(rel, ref, new, s, t)
+            elif etrel and name in ('.text', '.rela.text', '.symtab'):
+                pass  # compared semantically below
             else:
                 assert ref[s[4]:s[4] + s[5]] == new[t[4]:t[4] + t[5]], \
                     (rel, 'section content changed', name)
+    if etrel:
+        frozen_etrel_invariants(rel, ref, new, secs_r, secs_n)
     assert '.symtab' in secs_n and '.strtab' in secs_n, \
         (rel, 'symbol table missing', sorted(secs_n))
     assert not any(n.startswith('.debug') for n in secs_n), (rel, 'unexpected debug section')
@@ -334,7 +401,7 @@ for rel in sorted(available):
     # Codegen rounds legitimately change .text size, so the executable
     # LOAD's p_filesz/p_memsz follow it; every other phdr field is pinned.
     def phdr_key(ph):
-        return [tuple(0 if i in (4, 5) and (t[6] & 1) else v for i, v in enumerate(t)) for t in ph]
+        return [tuple(0 if i in (5, 6) and (t[1] & 1) else v for i, v in enumerate(t)) for t in ph]
     assert phdr_key(phdrs(new, en)) == phdr_key(phdrs(ref, er)), rel + ': program header table changed'
 
     secs_r, secs_n = sections(ref, er), sections(new, en)

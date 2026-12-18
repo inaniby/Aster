@@ -2251,16 +2251,33 @@ static void patchSize(std::vector<uint8_t>& c, uint32_t size) {
 //
 // The two are the same on the wire. The difference is what the string in the
 // pool happens to name.
+struct MapItem {
+    uint32_t key = 0;
+    uint8_t valueType = 0x03;
+    uint32_t data = 0;
+    std::string stringValue;
+    bool hasString = false;
+};
+// One configuration variant of a resource. config is the
+// 56-byte ResTable_config (empty = default configuration,
+// emitted as all-zero). Simple values carry a Res_value
+// (type + data, or a global-pool string); complex values
+// (style/attr/array bags) carry a parent id + map items.
+struct ConfigValue {
+    std::vector<uint8_t> config;
+    uint8_t valueType = 0x03;
+    uint32_t data = 0;
+    std::string stringValue;
+    bool hasString = false;
+    bool isComplex = false;
+    uint32_t parentId = 0;
+    std::vector<MapItem> mapItems;
+    uint16_t entryFlags = 0;
+};
 struct Entry {
     std::string type;      // "drawable", "string", ...
     std::string name;      // "ic_launcher", "app_name", ...
-    std::string value;     // a path inside the APK, or the string itself
-    bool isFile = false;
-    // Complex (style) entry: ResTable_map_entry with parent +
-    // colour items (attr id -> ARGB, TYPE_INT_COLOR_ARGB8).
-    bool isStyle = false;
-    uint32_t styleParentId = 0;
-    std::vector<std::pair<uint32_t, uint32_t>> styleItems;
+    std::vector<ConfigValue> configs;  // at least the default
 };
 struct Table {
     std::vector<Entry> entries;
@@ -2272,6 +2289,9 @@ struct Table {
         for (const auto& x : entries)
             if (x.type == e.type && x.name == e.name)
                 throw Error("duplicate resource " + e.type + "/" + e.name);
+        if (e.configs.empty())
+            throw Error("resource " + e.type + "/" + e.name +
+                        " has no configuration variant");
         bool known = false;
         for (const auto& t : types) if (t == e.type) known = true;
         if (!known) types.push_back(e.type);
@@ -2301,9 +2321,51 @@ static std::vector<const Entry*> entriesOfType(const Table& tb, const std::strin
     for (const auto& e : tb.entries) if (e.type == t) v.push_back(&e);
     return v;
 }
+// ResTable_config field -> ResTable_typeSpec config-mask bit
+// (frameworks/base ResourceTypes.h CONFIG_*; verified against
+// aapt2 output: a night variant sets UI_MODE|VERSION = 0x1400,
+// a -v21 variant sets VERSION = 0x0400). The mask tells the
+// runtime which configuration axes an entry varies by.
+static uint32_t configMaskDiff(const std::vector<uint8_t>& a,
+                               const std::vector<uint8_t>& b) {
+    auto byteAt = [](const std::vector<uint8_t>& c, size_t i) -> uint32_t {
+        return i < c.size() ? c[i] : 0;
+    };
+    auto u16At = [&](const std::vector<uint8_t>& c, size_t i) -> uint32_t {
+        return byteAt(c, i) | (byteAt(c, i + 1) << 8);
+    };
+    uint32_t mask = 0;
+    if (u16At(a, 4) != u16At(b, 4)) mask |= 0x0001;    // MCC
+    if (u16At(a, 6) != u16At(b, 6)) mask |= 0x0002;    // MNC
+    bool locale = false;
+    for (size_t i = 8; i < 12; ++i) locale |= byteAt(a, i) != byteAt(b, i);
+    for (size_t i = 36; i < 48; ++i) locale |= byteAt(a, i) != byteAt(b, i);
+    if (locale) mask |= 0x0004;                        // LOCALE
+    if (byteAt(a, 13) != byteAt(b, 13)) mask |= 0x0008;   // TOUCHSCREEN
+    if (byteAt(a, 16) != byteAt(b, 16)) mask |= 0x0010;   // KEYBOARD
+    if (byteAt(a, 18) & 0x03) { /* inputFlags low bits: keyboardHidden */ }
+    if ((byteAt(a, 18) & 0x03) != (byteAt(b, 18) & 0x03))
+        mask |= 0x0020;                                // KEYBOARD_HIDDEN
+    if (byteAt(a, 17) != byteAt(b, 17)) mask |= 0x0040;   // NAVIGATION
+    if (byteAt(a, 12) != byteAt(b, 12)) mask |= 0x0080;   // ORIENTATION
+    if (u16At(a, 14) != u16At(b, 14)) mask |= 0x0100;     // DENSITY
+    if (u16At(a, 20) != u16At(b, 20) || u16At(a, 22) != u16At(b, 22) ||
+        u16At(a, 32) != u16At(b, 32) || u16At(a, 34) != u16At(b, 34))
+        mask |= 0x0200;                                // SCREEN_SIZE
+    if (u16At(a, 24) != u16At(b, 24) || u16At(a, 26) != u16At(b, 26))
+        mask |= 0x0400;                                // VERSION
+    if (byteAt(a, 28) != byteAt(b, 28) || byteAt(a, 48) != byteAt(b, 48))
+        mask |= 0x0800;                                // SCREEN_LAYOUT
+    if (byteAt(a, 29) != byteAt(b, 29)) mask |= 1u << 12;  // UI_MODE
+    if (u16At(a, 30) != u16At(b, 30)) mask |= 0x2000;     // SMALLEST_SCREEN_SIZE
+    if ((byteAt(a, 28) & 0xC0) != (byteAt(b, 28) & 0xC0))
+        mask |= 0x4000;                                // LAYOUTDIR
+    if (byteAt(a, 49) != byteAt(b, 49)) mask |= 0x10000;  // COLOR_MODE
+    return mask;
+}
 static std::vector<uint8_t> build(const std::string& pkgName, const Table& table) {
-    // Global string pool: every value in the table, whether it names a file or
-    // *is* a string. Interned, because two resources may well share one value.
+    // Global string pool: every string value in the table, whether it names
+    // a file or *is* the value. Interned, because two resources may share one.
     std::vector<std::string> gstrings;
     std::map<std::string, uint32_t> gindex;
     auto gintern = [&](const std::string& s) -> uint32_t {
@@ -2320,13 +2382,24 @@ static std::vector<uint8_t> build(const std::string& pkgName, const Table& table
         uint32_t i = (uint32_t)knames.size();
         knames.push_back(s); kindex[s] = i; return i;
     };
+    const std::vector<uint8_t> defaultConfig(56, 0);
+    auto configOf = [&](const ConfigValue& cv) {
+        std::vector<uint8_t> cfg =
+            cv.config.empty() ? defaultConfig : cv.config;
+        if (cfg.size() >= 4) cfg[0] = cfg[1] = cfg[2] = cfg[3] = 0;
+        return cfg;
+    };
     // Walk the types in id order so the pool, the key pool and the chunks all
     // agree on which entry is which.
     std::vector<std::vector<const Entry*>> byType;
     for (const auto& t : table.types) {
         std::vector<const Entry*> es = entriesOfType(table, t);
         for (const auto* e : es) {
-            if (!e->isStyle) gintern(e->value);
+            for (const auto& cv : e->configs) {
+                if (cv.hasString) gintern(cv.stringValue);
+                for (const auto& item : cv.mapItems)
+                    if (item.hasString) gintern(item.stringValue);
+            }
             kintern(e->name);
         }
         byType.push_back(std::move(es));
@@ -2335,76 +2408,135 @@ static std::vector<uint8_t> build(const std::string& pkgName, const Table& table
     std::vector<uint8_t> tsp = stringPool(table.types);
     std::vector<uint8_t> ksp = stringPool(knames);
 
-    // One typeSpec + one type chunk per type, in type-id order: a reader walks
-    // this package's chunks in order and the ids have to ascend.
+    // One typeSpec + one type chunk per (type, config), in
+    // type-id order with a type's configs together: a reader
+    // walks this package's chunks in order and the ids have
+    // to ascend (the consumer binary-searches type ids, then
+    // entry offsets within a chunk). The default config
+    // chunk comes first, the rest in config-byte order, so
+    // the table is deterministic for a given input set.
     std::vector<uint8_t> chunks;
     for (size_t ti = 0; ti < table.types.size(); ++ti) {
         const uint32_t typeId = (uint32_t)(ti + 1);
         const std::vector<const Entry*>& es = byType[ti];
         const uint32_t n = (uint32_t)es.size();
 
+        std::vector<std::vector<uint8_t>> configs;
+        for (const auto* e : es)
+            for (const auto& cv : e->configs) {
+                std::vector<uint8_t> cfg = configOf(cv);
+                if (cfg.size() != 56)
+                    throw Error("resource " + e->type + "/" + e->name +
+                                " config is " +
+                                std::to_string(cfg.size()) +
+                                " bytes, not a 56-byte ResTable_config");
+                if (std::find(configs.begin(), configs.end(), cfg) ==
+                    configs.end())
+                    configs.push_back(cfg);
+            }
+        std::sort(configs.begin(), configs.end(),
+                  [&](const std::vector<uint8_t>& a,
+                      const std::vector<uint8_t>& b) {
+                      bool aDef = a == defaultConfig;
+                      bool bDef = b == defaultConfig;
+                      if (aDef != bDef) return aDef;
+                      return a < b;
+                  });
+
         std::vector<uint8_t> spec;                  // ResTable_typeSpec
         put16(spec, 0x0202); put16(spec, 16); put32(spec, 16 + 4 * n);
         spec.push_back((uint8_t)typeId); spec.push_back(0); put16(spec, 0);
         put32(spec, n);
-        for (uint32_t i = 0; i < n; ++i) put32(spec, 0);   // flags: entry present, no config variance
-
-        // ResTable_type: header is 8 (chunk) + 4 (id/res0/res1) + 4 (entryCount) +
-        // 4 (entriesStart) + config, and the entry offsets follow the header.
-        const uint32_t kConfigSize = 56;            // what aapt emits for a default config
-        const uint32_t headerSize = 20 + kConfigSize;
-        const uint32_t entriesStart = headerSize + 4 * n;
-        std::vector<uint8_t> type;
-        put16(type, 0x0201); put16(type, (uint16_t)headerSize); put32(type, 0);
-        type.push_back((uint8_t)typeId); type.push_back(0); put16(type, 0);
-        put32(type, n);
-        put32(type, entriesStart);
-        put32(type, kConfigSize);                   // config.size — the field that tells
-        for (uint32_t i = 4; i < kConfigSize; ++i) type.push_back(0x00);  // the reader how much config follows
-        uint32_t run = 0;
-        for (const Entry* e : es) {
-            put32(type, run);
-            // Simple: ResTable_entry + Res_value (8+8). Complex
-            // (style): entry header 16 (incl. parent + count)
-            // plus one ResTable_map (name + Res_value = 12) per
-            // item.
-            run += e->isStyle
-                       ? 16 + 12 * (uint32_t)e->styleItems.size()
-                       : 8 + 8;
+        for (const auto* e : es) {
+            uint32_t mask = 0;
+            for (size_t i = 1; i < e->configs.size(); ++i)
+                mask |= configMaskDiff(configOf(e->configs[0]),
+                                       configOf(e->configs[i]));
+            put32(spec, mask);
         }
-        for (const Entry* e : es) {
-            if (e->isStyle) {
-                // ResTable_entry size=16, FLAG_COMPLEX=0x0001,
-                // then ResTable_map_entry parent + count, then
-                // maps sorted by attr id ascending: Android
-                // binary-searches the map by name id, so an
-                // out-of-order item reads as absent.
-                std::vector<std::pair<uint32_t, uint32_t>> items =
-                    e->styleItems;
-                std::sort(items.begin(), items.end());
-                for (size_t i = 1; i < items.size(); ++i)
-                    if (items[i].first == items[i - 1].first)
-                        throw Error("duplicate style item attr id in " +
-                                    e->type + "/" + e->name);
-                put16(type, 16); put16(type, 0x0001);
-                put32(type, kintern(e->name));
-                put32(type, e->styleParentId);
-                put32(type, (uint32_t)items.size());
-                for (const auto& item : items) {
-                    put32(type, item.first);
-                    put16(type, 8); type.push_back(0);
-                    type.push_back(0x1c);  // TYPE_INT_COLOR_ARGB8
-                    put32(type, item.second);
-                }
-                continue;
-            }
-            put16(type, 8); put16(type, 0); put32(type, kintern(e->name));   // size, flags, key
-            put16(type, 8); type.push_back(0); type.push_back(0x03); put32(type, gintern(e->value));
-            //                                     ^ Res_value: TYPE_STRING, data = index into the global pool
-        }
-        patchSize(type, (uint32_t)type.size());
         chunks.insert(chunks.end(), spec.begin(), spec.end());
-        chunks.insert(chunks.end(), type.begin(), type.end());
+
+        for (const auto& cfg : configs) {
+            // ResTable_type: header is 8 (chunk) + 4
+            // (id/res0/res1) + 4 (entryCount) + 4
+            // (entriesStart) + config, and the entry offsets
+            // follow the header. Entries absent in this
+            // config carry NO_ENTRY (0xFFFFFFFF) offsets;
+            // present offsets ascend by entry id.
+            const uint32_t kConfigSize = 56;
+            const uint32_t headerSize = 20 + kConfigSize;
+            const uint32_t entriesStart = headerSize + 4 * n;
+            std::vector<const ConfigValue*> present(n, nullptr);
+            for (uint32_t i = 0; i < n; ++i)
+                for (const auto& cv : es[i]->configs)
+                    if (configOf(cv) == cfg) present[i] = &cv;
+            std::vector<uint8_t> type;
+            put16(type, 0x0201); put16(type, (uint16_t)headerSize);
+            put32(type, 0);
+            type.push_back((uint8_t)typeId); type.push_back(0);
+            put16(type, 0);
+            put32(type, n);
+            put32(type, entriesStart);
+            std::vector<uint8_t> cfgBytes = cfg;
+            cfgBytes[0] = (uint8_t)kConfigSize;
+            cfgBytes[1] = cfgBytes[2] = cfgBytes[3] = 0;
+            type.insert(type.end(), cfgBytes.begin(), cfgBytes.end());
+            uint32_t run = 0;
+            for (uint32_t i = 0; i < n; ++i) {
+                if (!present[i]) {
+                    put32(type, 0xFFFFFFFFu);  // NO_ENTRY
+                    continue;
+                }
+                put32(type, run);
+                run += present[i]->isComplex
+                           ? 16 + 12 * (uint32_t)present[i]->mapItems.size()
+                           : 8 + 8;
+            }
+            for (uint32_t i = 0; i < n; ++i) {
+                if (!present[i]) continue;
+                const ConfigValue& cv = *present[i];
+                const Entry& e = *es[i];
+                if (cv.isComplex) {
+                    // ResTable_entry size=16, FLAG_COMPLEX,
+                    // then parent + count, then maps sorted
+                    // by key id ascending: Android
+                    // binary-searches the map by name id, so
+                    // an out-of-order item reads as absent.
+                    std::vector<MapItem> items = cv.mapItems;
+                    std::sort(items.begin(), items.end(),
+                              [](const MapItem& a, const MapItem& b) {
+                                  return a.key < b.key;
+                              });
+                    for (size_t k = 1; k < items.size(); ++k)
+                        if (items[k].key == items[k - 1].key)
+                            throw Error(
+                                "duplicate map key in resource " +
+                                e.type + "/" + e.name);
+                    put16(type, 16);
+                    put16(type, (uint16_t)(0x0001 | cv.entryFlags));
+                    put32(type, kintern(e.name));
+                    put32(type, cv.parentId);
+                    put32(type, (uint32_t)items.size());
+                    for (const auto& item : items) {
+                        put32(type, item.key);
+                        put16(type, 8); type.push_back(0);
+                        type.push_back(item.valueType);
+                        put32(type, item.hasString
+                                        ? gintern(item.stringValue)
+                                        : item.data);
+                    }
+                    continue;
+                }
+                put16(type, 8); put16(type, cv.entryFlags);
+                put32(type, kintern(e.name));
+                put16(type, 8); type.push_back(0);
+                type.push_back(cv.valueType);
+                put32(type, cv.hasString ? gintern(cv.stringValue)
+                                         : cv.data);
+            }
+            patchSize(type, (uint32_t)type.size());
+            chunks.insert(chunks.end(), type.begin(), type.end());
+        }
     }
 
     std::vector<uint8_t> pkg;
@@ -5369,10 +5501,12 @@ int buildApk(const std::string& out, const std::string& pkg, const std::string& 
     const std::string iconPath = "res/drawable-nodpi/" + iconName + ".png";
     ARSC::Table table;
     ARSC::Entry iconEntry; iconEntry.type="drawable"; iconEntry.name=iconName;
-    iconEntry.value=iconPath; iconEntry.isFile=true;          // a path the AssetManager opens
+    { ARSC::ConfigValue cv; cv.stringValue=iconPath; cv.hasString=true;
+      iconEntry.configs.push_back(cv); }  // a path the AssetManager opens
     table.add(iconEntry);
     ARSC::Entry nameEntry; nameEntry.type="string"; nameEntry.name="app_name";
-    nameEntry.value=label; nameEntry.isFile=false;            // the value itself, nothing to open
+    { ARSC::ConfigValue cv; cv.stringValue=label; cv.hasString=true;
+      nameEntry.configs.push_back(cv); }  // the value itself, nothing to open
     table.add(nameEntry);
     for (const auto& s : extraStrings) {
         // app_name is what android:label points at, and ic_launcher is the
@@ -5381,13 +5515,43 @@ int buildApk(const std::string& out, const std::string& pkg, const std::string& 
         if (s.first == "app_name" || s.first == iconName)
             throw Error("build-apk: --string " + s.first + " collides with the built-in " +
                         (s.first == "app_name" ? "string/" : "drawable/") + s.first + " resource");
-        ARSC::Entry e; e.type="string"; e.name=s.first; e.value=s.second; table.add(e);
+        ARSC::Entry e; e.type="string"; e.name=s.first;
+        ARSC::ConfigValue cv; cv.stringValue=s.second; cv.hasString=true;
+        e.configs.push_back(cv); table.add(e);
     }
     for (const auto& r : extras.resources) {
-        ARSC::Entry e; e.type=r.type; e.name=r.name; e.value=r.path;
-        e.isFile=!r.path.empty();
-        e.isStyle=r.isStyle; e.styleParentId=r.styleParentId;
-        e.styleItems=r.styleItems;
+        ARSC::Entry e; e.type=r.type; e.name=r.name;
+        if (!r.configs.empty()) {
+            for (const auto& c : r.configs) {
+                ARSC::ConfigValue cv;
+                cv.config=c.config; cv.valueType=c.valueType;
+                cv.data=c.data; cv.stringValue=c.stringValue;
+                cv.hasString=c.hasString; cv.isComplex=c.isComplex;
+                cv.parentId=c.parentId; cv.entryFlags=c.entryFlags;
+                for (const auto& item : c.mapItems) {
+                    ARSC::MapItem mi;
+                    mi.key=item.key; mi.valueType=item.valueType;
+                    mi.data=item.data; mi.stringValue=item.stringValue;
+                    mi.hasString=item.hasString;
+                    cv.mapItems.push_back(mi);
+                }
+                e.configs.push_back(cv);
+            }
+        } else if (r.isStyle) {
+            ARSC::ConfigValue cv;
+            cv.isComplex=true; cv.parentId=r.styleParentId;
+            for (const auto& item : r.styleItems) {
+                ARSC::MapItem mi;
+                mi.key=item.first; mi.valueType=0x1c;
+                mi.data=item.second;
+                cv.mapItems.push_back(mi);
+            }
+            e.configs.push_back(cv);
+        } else {
+            ARSC::ConfigValue cv;
+            cv.stringValue=r.path; cv.hasString=true;
+            e.configs.push_back(cv);
+        }
         table.add(e);
         uint32_t id = table.resId(r.type, r.name);
         if (r.expectedId != 0 && id != r.expectedId)
@@ -5610,8 +5774,13 @@ int buildApk(const std::string& out, const std::string& pkg, const std::string& 
     append("AndroidManifest.xml", manifest, 4);
     if (!extras.omitIcon) append(iconPath, icon, 0);
     if (!extras.omitArsc) append("resources.arsc", arsc, 4);
-    for (const auto& r : extras.resources)
+    for (const auto& r : extras.resources) {
         if (!r.path.empty()) append(r.path, r.bytes, 4);
+        for (const auto& c : r.configs)
+            if (!c.path.empty()) append(c.path, c.bytes, 4);
+    }
+    for (const auto& extra : extras.extraEntries)
+        append(extra.path, extra.bytes, extra.alignment);
     std::string soname = "lib/" + abi + "/lib" + libname + ".so";
     append(soname, soPacked, pageSize);
     // P4: DEX files after the .so, STORED + 4-byte aligned like the
@@ -5648,8 +5817,13 @@ int buildApk(const std::string& out, const std::string& pkg, const std::string& 
     if (!extras.omitIcon) addMF(iconPath, icon);
     if (!extras.omitArsc) addMF("resources.arsc", arsc);
     addMF(soname, soPacked);
-    for (const auto& r : extras.resources)
+    for (const auto& r : extras.resources) {
         if (!r.path.empty()) addMF(r.path, r.bytes);
+        for (const auto& c : r.configs)
+            if (!c.path.empty()) addMF(c.path, c.bytes);
+    }
+    for (const auto& extra : extras.extraEntries)
+        addMF(extra.path, extra.bytes);
     for (size_t i = 0; i < dexNames.size(); ++i)
         addMF(dexNames[i], extras.dexFiles[i]);
     std::vector<uint8_t> mfBytes(mf.begin(), mf.end());

@@ -60,7 +60,7 @@ src/binding/class_file.cpp src/binding/archive.cpp
 src/binding/binding_table.cpp src/binding/d8_convert.cpp
 src/binding/sha256.cpp src/manifest/xml.cpp src/manifest/axml.cpp
 src/manifest/manifest.cpp src/manifest/aar_manifest.cpp
-src/verify/apk_dex_verify.cpp'
+src/verify/apk_dex_verify.cpp src/resources/aar_resources.cpp'
 
 # Every compiler source file (guards, shadow copies, hashes walk this set).
 aster_src_files() {
@@ -284,7 +284,7 @@ aster_build_all() {
     _objs=''
     for _src in $ASTER_SRCS; do
         _obj="$_objdir/$(aster_obj_name "$_src")"
-        if [ ! -f "$_obj" ]; then
+        if [ ! -f "$_obj" ] || [ "${ASTER_BUILD_ALL_NOCACHE:-0}" = 1 ]; then
             $(aster_cxx) -std=c++17 "$@" -Isrc -c "$_src" -o "$_obj.tmp.$$" || return 1
             mv "$_obj.tmp.$$" "$_obj"
         fi

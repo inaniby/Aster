@@ -777,6 +777,12 @@ fn td_webview_url(env: ptr, webview: ptr) : ptr {
 
 fn td_on_permission_result(env: ptr, clazz: ptr, handle: i64, request_code: i32, permissions: ptr, grant_results: ptr) : void {
     if (env == ptr(0)) { return; }
+    // 申请权限完毕 window default event first (kind 15): it
+    // fires for every permission result, including codes no
+    // runtime request registered (e.g. 申请所有权限 through
+    // the leaf), exactly as the 结绳 窗口 @code dispatches it
+    // after super. Registry/task completion below is separate.
+    let win_handled: i32 = td_window_object_event(15, i64(request_code), 0, permissions, grant_results, env);
     let fire_handle: ptr = ptr(0);
     let event_no: i32 = 0;
     if (td_request_lookup(TD_REQUEST_PERMISSION, request_code, ptr(&fire_handle), ptr(&event_no)) == 0) {
@@ -863,6 +869,14 @@ fn td_rt7_rearm_activity_result() : void {
     g_td_activity_result_slot = td_on_activity_result_impl;
 }
 fn td_on_activity_result(env: ptr, clazz: ptr, handle: i64, request_code: i32, result_code: i32, data: ptr) : void {
+    // 获得返回数据 window default event (kind 14) in the
+    // wrapper, not the weak-slot impl: it must fire even when
+    // no runtime activity request was registered (the impl
+    // prunes in that shape, and its unknown-code path returns
+    // before any window dispatch could run).
+    if (env != ptr(0)) {
+        let win_handled: i32 = td_window_object_event(14, i64(request_code), i64(result_code), data, ptr(0), env);
+    }
     let slot: ptr = g_td_activity_result_slot;
     if (slot == ptr(0)) { return; }
     let f: fn(ptr, ptr, i64, i32, i32, ptr) : void = slot;

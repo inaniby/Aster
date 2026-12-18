@@ -63,10 +63,74 @@
 # event (section 4 was a dead method only the whole-library link
 # kept) and the ELF symbol scans below read .dynsym, the shipped
 # table, not the stripped .symtab.
+#   7. 对象[] array crossing (FIX-LOG deviation): 14 leaves
+#      with a [Ljava/lang/Object; parameter packed the native
+#      heap array raw -- same DecodeGlobal crash shape when
+#      reached. Fix: descriptor-typed conversion both ways
+#      (leaf pack/return + element copy-back, forwarding/
+#      accessor/event), plus 对象[] <-> 对象 slot conversion
+#      for the arraycopy shape; only known refs probed.
+#   8. Known-ref registry exactness (device 2026-12-17: the
+#      section-7 probe's long Toast never appeared): the
+#      registry was direct-mapped 1024 slots keyed
+#      (ref/16)%1024, but ART reference values are dense
+#      encodings -- global refs are (index<<5)|(serial<<2)|2
+#      (small integers, slot = 2*index mod 1024) and local
+#      refs are 4-byte-entry table addresses -- so a later
+#      note could evict a live element global ref, the
+#      对象[]->对象 conversion then failed closed to null,
+#      还原 became null and 还原[0] segfaulted before the
+#      Toast. Fix: exact open-addressing set, growable, a
+#      noted ref is never evicted. Host assertion: fake-JNI
+#      harness (tools/fake-jni-object-array.c, ART ref
+#      encoding) runs the section-7 event from the built
+#      .so under qemu across global-base/pre-note settings
+#      and requires the exact Toast text; the pre-fix
+#      binary's .so crashes with no Toast at GLOBAL_BASE=0
+#      (ASTER_OLD_KNOWNREF below).
+#   9. Object-array Toast, second device round (2026-12-18:
+#      exact .so, both carriers, passes the section-8 fake-JNI
+#      carrier run, yet the expected long Toast still never
+#      appeared on device, no crash). The remaining
+#      device-only divergences in the registration path:
+#      joint member-gc rooted the holder's static Toast leaf
+#      but pruned its generated <init>()V (the only defined
+#      class in the package with no instance-initialization
+#      method; the peer's constructor survived only because
+#      p7_create roots it explicitly); p7_fill_common stored
+#      pointers to its two stack parse buffers in the global
+#      RegisterNatives table, so every entry aliased the last
+#      name/signature parsed and all of them dangled into a
+#      dead frame once it returned; p7_register_common
+#      published the class slot only after RegisterNatives,
+#      so a <clinit> nativeRegister re-entry during
+#      registration re-ran the whole sequence and overwrote
+#      the table under the outer call; and the
+#      p4_find_class classloader fallback dotted an array
+#      descriptor into "[Ljava.lang.Object;", which
+#      loadClass cannot resolve, so an IsInstanceOf
+#      Object[] probe whose raw FindClass failed answered
+#      false and the conversion failed closed. Fix: root
+#      <init>()V for every peer with a kept leaf glue, point
+#      fill entries into the NUL-separated static blob (merged
+#      four-fix2 form; supersedes this branch's owned td_alloc
+#      copies, gated in check-p7g/check-placeholders),
+#      publish the class slot before RegisterNatives
+#      (cleared again on failure), and resolve array
+#      descriptors in the fallback through
+#      Class.forName(name, false, loader). Host assertion:
+#      independent DEX parse (section 9) requires every
+#      defined class in the section-7 packages, both
+#      carriers, to carry <init>()V; the pre-fix binary's
+#      holder class has none (ASTER_OLD_OBJARRAY2 below).
 # Env: ASTER (default build/aster; built under flock if
 # missing), ASTER_OLD (optional pre-fix binary for 1-4),
 # ASTER_OLD_CTX (optional pre-Context-fix binary for 5),
-# ASTER_OLD_ISINST (optional pre-round-3 binary for 6).
+# ASTER_OLD_ISINST (optional pre-round-3 binary for 6),
+# ASTER_OLD_OBJARRAY (optional pre-array-crossing binary
+# for 7), ASTER_OLD_KNOWNREF (optional pre-registry-fix
+# binary for 8), ASTER_OLD_OBJARRAY2 (optional pre-fix
+# binary for 9).
 set -eu
 # Release log strip (R10) removes diagnostic log strings by
 # default; this suite asserts on them as host-visible evidence
@@ -99,7 +163,7 @@ if [ ! -x "$ASTER" ]; then
         src/binding/binding_table.cpp src/binding/d8_convert.cpp \
         src/binding/sha256.cpp src/manifest/xml.cpp \
         src/manifest/axml.cpp src/manifest/manifest.cpp \
-        src/manifest/aar_manifest.cpp src/verify/apk_dex_verify.cpp \
+        src/manifest/aar_manifest.cpp src/verify/apk_dex_verify.cpp src/resources/aar_resources.cpp \
         -o "$ASTER"
 fi
 pass() { echo "PASS: $1"; }
@@ -671,6 +735,319 @@ for carrier in activity native; do
     pass "IsInstanceOf probe gated on known-ref registry ($carrier)"
 done
 
+# --- 7. 对象[] array crossing (14 [Ljava/lang/Object; leaves) ------
+# FIX-LOG deviation: leaves taking 对象[] （反射 执行/创建实例,
+# 文本.格式化, 设置扩展2, 数组操作, 调试输出2, ...) packed the
+# native heap array (16-byte header + element slots) raw into
+# the [Ljava/lang/Object; jvalue -- the template-crash shape
+# (ART DecodeGlobal on the array body) whenever such a leaf is
+# reached. Fix: descriptor-typed crossings convert both ways
+# (leaf pack NewObjectArray + per-element noted-jobject check,
+# leaf return GetObjectArrayElement into a fresh native array,
+# element writes copy back after a non-throwing leaf call;
+# Java->native forwarding/accessor/event parameter and return
+# likewise), and 对象[] <-> 对象 slot conversion in
+# t_lowering convertValue covers the arraycopy shape
+# （复制数组 源数组: 对象). Only known-ref values are probed
+# (round-3 rule); an unnoted value must carry the native array
+# header magic or the conversion fails closed with a log.
+# Host assertion (independent ELF parse): new .so, both
+# carriers, carries the exact array descriptors and real BL
+# call sites to the three conversion helpers; the pre-fix
+# binary's .so has the descriptors but no helper -- the raw
+# native-array pack (old-fail under ASTER_OLD_OBJARRAY below).
+cat > "$WORK/object-array.t" <<'EOF'
+@导入Java("android.content.Context")
+@指代类("android.content.Context")
+@禁止创建对象
+类 演示环境
+	方法 弹出提示(内容 : 对象, 长时显示 : 逻辑型 = 假)
+		code android.widget.Toast.makeText(#this, String.valueOf(#内容), #长时显示 ? 1 : 0).show();
+	结束 方法
+结束 类
+类 演示数组
+	方法 格式化演示(格式 : 文本, 参数 : 对象[]) : 文本
+		code return String.format(#格式, #参数);
+	结束 方法
+	方法 取参数() : 对象[]
+		code return new Object[] { "甲", Integer.valueOf(42) };
+	结束 方法
+	方法 写入演示(目标 : 对象[])
+		code #目标[0] = "已写入";
+	结束 方法
+	方法 复制演示(源 : 对象, 目标 : 对象)
+		code System.arraycopy(#源, 0, #目标, 0, 1);
+	结束 方法
+结束 类
+类 启动演示
+	变量 环境 : 演示环境
+	事件 启动演示:创建完毕()
+		变量 演示 : 演示数组 = 创建 演示数组()
+		变量 参数 : 对象[2]
+		参数[0] = [[你好]]
+		参数[1] = 42
+		变量 结果 : 文本 = 演示.格式化演示([[%s-%d]], 参数)
+		变量 返回数组 : 对象[] = 演示.取参数()
+		变量 第一 : 文本 = 返回数组[0]
+		演示.写入演示(参数)
+		变量 写回 : 文本 = 参数[0]
+		变量 盒子 : 对象 = 参数
+		变量 还原 : 对象[] = 盒子
+		演示.复制演示(参数, 还原)
+		变量 复制后 : 文本 = 还原[0]
+		环境.弹出提示(结果 + [[/]] + 第一 + [[/]] + 写回 + [[/]] + 复制后, 真)
+	结束 事件
+结束 类
+EOF
+cat > "$WORK/check-objarray-so.py" <<'PYEOF7'
+import struct, sys, zipfile
+# usage: check-objarray-so.py <apk> <new|old>
+z = zipfile.ZipFile(sys.argv[1])
+so = z.read("lib/arm64-v8a/libtpl.so")
+mode = sys.argv[2]
+for desc in (b"(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;",
+             b"()[Ljava/lang/Object;",
+             b"([Ljava/lang/Object;)V"):
+    assert desc in so, desc
+e_shoff = struct.unpack_from("<Q", so, 0x28)[0]
+e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", so, 0x3A)
+secs = []
+for i in range(e_shnum):
+    off = e_shoff + i * e_shentsize
+    name, typ = struct.unpack_from("<II", so, off)
+    addr, offset, size = struct.unpack_from("<QQQ", so, off + 16)
+    link, entsize = struct.unpack_from("<I", so, off + 40)[0], \
+        struct.unpack_from("<Q", so, off + 56)[0]
+    secs.append((name, typ, addr, offset, size, link, entsize))
+shstr = secs[e_shstrndx]
+def sec_name(sec):
+    start = shstr[3] + sec[0]
+    end = so.index(b"\0", start)
+    return so[start:end].decode()
+syms = {}
+text = None
+for sec in secs:
+    if sec_name(sec) == ".text":
+        text = sec
+    if sec[1] in (2, 11):
+        strsec = secs[sec[5]]
+        for j in range(sec[4] // sec[6]):
+            off = sec[3] + j * sec[6]
+            nm = struct.unpack_from("<I", so, off)[0]
+            shndx = struct.unpack_from("<H", so, off + 6)[0]
+            val = struct.unpack_from("<Q", so, off + 8)[0]
+            if nm and shndx:
+                start = strsec[3] + nm
+                end = so.index(b"\0", start)
+                syms[so[start:end].decode()] = val
+assert text is not None
+def bl_calls(target):
+    n = 0
+    for k in range(0, text[4] - 3, 4):
+        w = struct.unpack_from("<I", so, text[3] + k)[0]
+        if w & 0xFC000000 == 0x94000000:
+            imm = w & 0x03FFFFFF
+            if imm & 0x02000000:
+                imm -= 0x04000000
+            if text[2] + k + imm * 4 == target:
+                n += 1
+    return n
+helpers = ("p7_object_array_to_java",
+           "p7_object_array_from_java",
+           "p7_object_array_copy_back")
+if mode == "new":
+    for name in helpers:
+        assert name in syms, name
+        calls = bl_calls(syms[name])
+        assert calls >= 1, (name, calls)
+        print("%s: %d BL call site(s)" % (name, calls))
+    for msg in (b"p7 object-array-to-java: element is not a noted jobject",
+                b"p7 object-array-from-java: noted value is not a Java Object[]"):
+        assert msg in so, msg
+    print("object-array fail-closed log strings present")
+else:
+    for name in helpers:
+        assert name not in syms, \
+            "pre-fix .so unexpectedly has %s" % name
+    print("old object-array raw-pack crash shape confirmed")
+PYEOF7
+for carrier in activity native; do
+    "$ASTER" build-t-apk --carrier $carrier --export-all \
+        --placeholder-externals \
+        --runtime-dir "$REPO/src/runtime" \
+        --package com.example.objectarray --label objectarray \
+        --so-name tpl "$WORK/object-array.t" \
+        -o "$WORK/object-array-$carrier.apk" \
+        > "$WORK/object-array-$carrier.out" 2>&1 \
+        || { cat "$WORK/object-array-$carrier.out"; \
+             fail "object-array build-t-apk $carrier"; }
+    "$ASTER" verify-t-apk "$WORK/object-array-$carrier.apk" \
+        > "$WORK/object-array-$carrier-verify.out" 2>&1 \
+        || { cat "$WORK/object-array-$carrier-verify.out"; \
+             fail "object-array verify-t-apk $carrier"; }
+    grep -q "^PASS verify-t-apk" \
+        "$WORK/object-array-$carrier-verify.out" \
+        || fail "object-array verify PASS line $carrier"
+    python3 "$WORK/check-objarray-so.py" \
+        "$WORK/object-array-$carrier.apk" new \
+        || fail "object-array .so call sites $carrier"
+    pass "object-array conversion linked ($carrier)"
+done
+
+# --- 8. known-ref registry exactness (fake-JNI event run) ----------
+# Runs the section-7 event from the built .so under qemu with
+# ART-encoded reference values (tools/fake-jni-object-array.c).
+# GLOBAL_BASE=0 / 512 are the settings where the old
+# direct-mapped registry evicted a live element ref and the
+# event segfaulted on 还原[0] before the Toast.
+if command -v aarch64-linux-gnu-gcc >/dev/null 2>&1 && \
+   [ -x /usr/bin/qemu-aarch64 ] && \
+   [ -e /usr/aarch64-linux-gnu/lib/libc.so.6 ]; then
+    mkdir -p "$WORK/fakejni-stubs"
+    cat > "$WORK/fakejni-logstub.c" <<'EOF'
+#include <stdio.h>
+#include <stdarg.h>
+int __android_log_print(int prio, const char *tag, const char *fmt, ...) {
+    va_list ap; va_start(ap, fmt);
+    fprintf(stderr, "[log %s] ", tag);
+    vfprintf(stderr, fmt, ap);
+    fprintf(stderr, "\n");
+    va_end(ap);
+    (void)prio;
+    return 0;
+}
+EOF
+    aarch64-linux-gnu-gcc -shared -fPIC \
+        -o "$WORK/fakejni-stubs/liblog.so" "$WORK/fakejni-logstub.c"
+    ln -sf /usr/aarch64-linux-gnu/lib/libc.so.6 \
+        "$WORK/fakejni-stubs/libc.so"
+    ln -sf /usr/aarch64-linux-gnu/lib/libdl.so.2 \
+        "$WORK/fakejni-stubs/libdl.so"
+    aarch64-linux-gnu-gcc -O1 -Wall -Wextra \
+        -o "$WORK/fake-jni-object-array" \
+        "$REPO/tools/fake-jni-object-array.c" -ldl
+    for carrier in activity native; do
+        python3 - "$WORK/object-array-$carrier.apk" \
+            "$WORK/object-array-$carrier.so" <<'PYEOF8'
+import sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+open(sys.argv[2], "wb").write(z.read("lib/arm64-v8a/libtpl.so"))
+PYEOF8
+        for cfg in "GLOBAL_BASE=0" "GLOBAL_BASE=512" \
+                   "GLOBAL_BASE=1000" "GLOBAL_BASE=37 PRE_NOTES=57" \
+                   "GLOBAL_BASE=1000 PRE_NOTES=400"; do
+            if ! env $cfg /usr/bin/qemu-aarch64 \
+                    -L /usr/aarch64-linux-gnu \
+                    -E LD_LIBRARY_PATH="$WORK/fakejni-stubs" \
+                    "$WORK/fake-jni-object-array" \
+                    "$WORK/object-array-$carrier.so" \
+                    > "$WORK/fakejni-$carrier.out" 2>&1; then
+                cat "$WORK/fakejni-$carrier.out"
+                fail "fake-jni object-array event $carrier $cfg"
+            fi
+            grep -q "PASS: toast exact" \
+                "$WORK/fakejni-$carrier.out" \
+                || { cat "$WORK/fakejni-$carrier.out"; \
+                     fail "fake-jni toast text $carrier $cfg"; }
+        done
+        pass "known-ref registry exact: object-array Toast under ART ref encoding ($carrier)"
+    done
+else
+    echo "SKIP: fake-jni object-array run (aarch64 gcc/qemu/sysroot missing)"
+fi
+
+# --- 9. defined classes carry <init>()V (holder ctor root) -------
+cat > "$WORK/check-init-dex.py" <<'PYEOF10'
+import struct, sys, zipfile
+# Independent DEX parse (DEX format spec): every defined class
+# must carry a <init>()V direct method. The pre-fix joint
+# member-gc pruned the static holder's constructor (only its
+# static Toast leaf was rooted), leaving a defined class with
+# no instance-initialization method at all.
+z = zipfile.ZipFile(sys.argv[1])
+dex = z.read("classes.dex")
+def u32(o): return struct.unpack_from("<I", dex, o)[0]
+def uleb(o):
+    r = 0; s = 0
+    while True:
+        b = dex[o]; o += 1
+        r |= (b & 0x7f) << s
+        if not (b & 0x80): return r, o
+        s += 7
+string_ids_off = u32(60)
+type_ids_off = u32(68)
+proto_ids_off = u32(76)
+method_ids_off = u32(92)
+class_defs_size, class_defs_off = u32(96), u32(100)
+def string_at(idx):
+    off = u32(string_ids_off + 4 * idx)
+    _utf16_len, p = uleb(off)
+    end = dex.index(b"\0", p)
+    return dex[p:end].decode("utf-8", "replace")
+def type_at(idx):
+    return string_at(u32(type_ids_off + 4 * idx))
+def proto_at(idx):
+    o = proto_ids_off + 12 * idx
+    return_type = type_at(u32(o + 4))
+    params_off = u32(o + 8)
+    params = []
+    if params_off:
+        size = u32(params_off)
+        for i in range(size):
+            tidx = struct.unpack_from(
+                "<H", dex, params_off + 4 + 2 * i)[0]
+            params.append(type_at(tidx))
+    return "(" + "".join(params) + ")" + return_type
+def method_at(idx):
+    o = method_ids_off + 8 * idx
+    class_idx, proto_idx = struct.unpack_from("<HH", dex, o)
+    name_idx = u32(o + 4)
+    return type_at(class_idx), string_at(name_idx), proto_at(proto_idx)
+missing = []
+for ci in range(class_defs_size):
+    o = class_defs_off + 32 * ci
+    cls = type_at(u32(o))
+    class_data_off = u32(o + 24)
+    methods = []
+    if class_data_off:
+        p = class_data_off
+        static_fields, p = uleb(p)
+        instance_fields, p = uleb(p)
+        direct_methods, p = uleb(p)
+        virtual_methods, p = uleb(p)
+        for _ in range(static_fields + instance_fields):
+            _idx_diff, p = uleb(p); _access, p = uleb(p)
+        idx = 0
+        for _ in range(direct_methods):
+            diff, p = uleb(p); idx += diff
+            _access, p = uleb(p); _code, p = uleb(p)
+            methods.append(method_at(idx))
+        idx = 0
+        for _ in range(virtual_methods):
+            diff, p = uleb(p); idx += diff
+            _access, p = uleb(p); _code, p = uleb(p)
+            methods.append(method_at(idx))
+    names = [(name, desc) for _cls, name, desc in methods]
+    print(cls, names)
+    if ("<init>", "()V") not in names:
+        missing.append(cls)
+assert not missing, \
+    "defined class(es) without <init>()V: %s" % missing
+print("all defined classes carry <init>()V")
+PYEOF10
+for carrier in activity native; do
+    python3 "$WORK/check-init-dex.py" \
+        "$WORK/object-array-$carrier.apk" \
+        > "$WORK/check-init-$carrier.out" 2>&1 \
+        || { cat "$WORK/check-init-$carrier.out"; \
+             fail "defined-class <init> $carrier"; }
+    grep -q "all defined classes carry <init>()V" \
+        "$WORK/check-init-$carrier.out" \
+        || { cat "$WORK/check-init-$carrier.out"; \
+             fail "defined-class <init> PASS line $carrier"; }
+    pass "every defined class carries <init>()V ($carrier)"
+done
+
 # --- old-fail ---------------------------------------------------------
 if [ -n "${ASTER_OLD:-}" ]; then
     if "$ASTER_OLD" build-t --so "$WORK/await-void.t" \
@@ -781,5 +1158,86 @@ if [ -n "${ASTER_OLD_ISINST:-}" ]; then
             || fail "old isinst crash shape $carrier"
     done
     pass "old-fail: unguarded IsInstanceOf probe of native half on pre-round-3 binary (both carriers)"
+fi
+# --- old-fail: object-array crossing (pre-fix binary) ---------------
+if [ -n "${ASTER_OLD_OBJARRAY:-}" ]; then
+    for carrier in activity native; do
+        "$ASTER_OLD_OBJARRAY" build-t-apk --carrier $carrier \
+            --export-all --placeholder-externals \
+            --runtime-dir "$REPO/src/runtime" \
+            --package com.example.objectarray --label objectarray \
+            --so-name tpl "$WORK/object-array.t" \
+            -o "$WORK/object-array-old-$carrier.apk" \
+            > "$WORK/object-array-old-$carrier.out" 2>&1 \
+            || { cat "$WORK/object-array-old-$carrier.out"; \
+                 fail "old object-array build $carrier"; }
+        python3 "$WORK/check-objarray-so.py" \
+            "$WORK/object-array-old-$carrier.apk" old \
+            || fail "old object-array crash shape $carrier"
+    done
+    pass "old-fail: object-array raw native-array pack on pre-fix binary (both carriers)"
+fi
+# --- old-fail: known-ref registry (pre-fix binary) ------------------
+if [ -n "${ASTER_OLD_KNOWNREF:-}" ]; then
+    "$ASTER_OLD_KNOWNREF" build-t-apk --carrier activity \
+        --export-all --placeholder-externals \
+        --runtime-dir "$REPO/src/runtime" \
+        --package com.example.objectarray --label objectarray \
+        --so-name tpl "$WORK/object-array.t" \
+        -o "$WORK/object-array-knownref-old.apk" \
+        > "$WORK/object-array-knownref-old.out" 2>&1 \
+        || { cat "$WORK/object-array-knownref-old.out"; \
+             fail "old known-ref build"; }
+    if [ -x "$WORK/fake-jni-object-array" ]; then
+        python3 - "$WORK/object-array-knownref-old.apk" \
+            "$WORK/object-array-knownref-old.so" <<'PYEOF9'
+import sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+open(sys.argv[2], "wb").write(z.read("lib/arm64-v8a/libtpl.so"))
+PYEOF9
+        if env GLOBAL_BASE=0 /usr/bin/qemu-aarch64 \
+                -L /usr/aarch64-linux-gnu \
+                -E LD_LIBRARY_PATH="$WORK/fakejni-stubs" \
+                "$WORK/fake-jni-object-array" \
+                "$WORK/object-array-knownref-old.so" \
+                > "$WORK/fakejni-knownref-old.out" 2>&1; then
+            cat "$WORK/fakejni-knownref-old.out"
+            fail "old known-ref registry must fail the object-array event at GLOBAL_BASE=0"
+        fi
+        if grep -q "PASS: toast exact" \
+                "$WORK/fakejni-knownref-old.out"; then
+            cat "$WORK/fakejni-knownref-old.out"
+            fail "old known-ref registry unexpectedly shows the Toast"
+        fi
+        pass "old-fail: direct-mapped known-ref registry loses the object-array Toast (pre-fix binary)"
+    else
+        echo "SKIP: old known-ref fake-jni run (harness not built)"
+    fi
+fi
+
+# --- old-fail: holder <init> root (pre-fix binary) --------------------
+if [ -n "${ASTER_OLD_OBJARRAY2:-}" ]; then
+    for carrier in activity native; do
+        "$ASTER_OLD_OBJARRAY2" build-t-apk --carrier $carrier \
+            --export-all --placeholder-externals \
+            --runtime-dir "$REPO/src/runtime" \
+            --package com.example.objectarray --label objectarray \
+            --so-name tpl "$WORK/object-array.t" \
+            -o "$WORK/object-array-initold-$carrier.apk" \
+            > "$WORK/object-array-initold-$carrier.out" 2>&1 \
+            || { cat "$WORK/object-array-initold-$carrier.out"; \
+                 fail "old holder-init build $carrier"; }
+        if python3 "$WORK/check-init-dex.py" \
+                "$WORK/object-array-initold-$carrier.apk" \
+                > "$WORK/check-init-old-$carrier.out" 2>&1; then
+            cat "$WORK/check-init-old-$carrier.out"
+            fail "old holder class must lack <init>()V ($carrier)"
+        fi
+        grep -q "without <init>()V" \
+            "$WORK/check-init-old-$carrier.out" \
+            || { cat "$WORK/check-init-old-$carrier.out"; \
+                 fail "old holder-init failure shape $carrier"; }
+    done
+    pass "old-fail: static holder class has no <init>()V on pre-fix binary (both carriers)"
 fi
 echo "check-template-fix: ALL PASS"

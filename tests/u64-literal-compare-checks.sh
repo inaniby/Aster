@@ -89,7 +89,7 @@ fi
 # computation (a 20-term chain already ran 11M type computations).
 [ "$(aster_count_c 'Ty exprTypeUncached(const Expr& e) const {' src/backend-aarch64/codegen.h)" -eq 1 ] \
     || { echo 'FAIL: exprType lost its uncached implementation (A-11)' >&2; exit 1; }
-[ "$(aster_count_c 'exprTypeCache.find(&e)' src/backend-aarch64/codegen.h)" -eq 1 ] \
+[ "$(aster_count_c 'if(cell.key==&e)return cell.ty;' src/backend-aarch64/codegen.h)" -eq 1 ] \
     || { echo 'FAIL: exprType is not memoised any more (A-11)' >&2; exit 1; }
 grep -qF 'throw Error(std::string(what)+" is too large at ' src/parser/parser.h \
     || { echo 'FAIL: unsignedLiteral no longer names the overflow it reports (F-07)' >&2; exit 1; }
@@ -300,7 +300,7 @@ mutate 'm4: the fold ignores the consumer width' \
 fn main() : i32 { let q: u64 = 0u - 1u; if (q == g) { return 27; } return 0; }'
 # m6: the memo lookup is removed, so a 200-term chain goes back to 2^n work.
 mutate 'm6: the type cache is bypassed' \
-    's|if(it!=exprTypeCache.end())return it->second;||' \
+    's|if(cell.key==&e)return cell.ty;||' \
     must_not_time_out '200-term chain compiles and runs' "$long"
 # m5: a switch case value is folded in i64 again, so a u32 label is refused.
 mutate 'm5: case labels ignore their own type' \

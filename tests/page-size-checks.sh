@@ -270,12 +270,15 @@ for img in run-4k.elf run-16k.elf run-16k-pie; do
 done
 
 # ---------------------------------------------------------------------------
-# [6/7] build-apk end-to-end. Android mmaps the packaged .so straight out of the
-# APK, so the .so's data offset inside the ZIP must be congruent to the page
-# size as well — not just the ELF segment alignment. This block builds an APK
-# both ways (.ast -> build-apk, which compiles the .so internally with the
-# chosen page size) and asserts, for each: the embedded .so's PT_LOAD segments
-# carry the right Align, AND the .so's ZIP entry is aligned to that page size.
+# [6/7] build-apk end-to-end. With --no-compress the packaged .so is STORED,
+# so Android can mmap it straight out of the APK and its data offset inside
+# the ZIP must be congruent to the page size as well — not just the ELF
+# segment alignment. (The default compressed layout deflates the .so and
+# sets extractNativeLibs=true, so the loader extracts it instead of mapping
+# the ZIP entry.) This block builds a STORED APK both ways (.ast ->
+# build-apk, which compiles the .so internally with the chosen page size)
+# and asserts, for each: the embedded .so's PT_LOAD segments carry the
+# right Align, AND the .so's ZIP entry is aligned to that page size.
 # The project's own APK validator is run as an independent cross-check.
 printf '%s\n' '[6/7] build-apk: .so ELF alignment AND ZIP entry alignment'
 python3 - "$AS" "$W" <<'PY'
@@ -288,7 +291,7 @@ subprocess.run([AS, "keygen", "--dir", KEYS], check=True,
                stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
 
 def build_apk(ast, apk, so_out, page):
-    argv = [AS, "build-apk"]
+    argv = [AS, "build-apk", "--no-compress"]
     if page:
         argv += ["--page-size", str(page)]
     argv += [ast, "-o", apk, "--emit-so", so_out,

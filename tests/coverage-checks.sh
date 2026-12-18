@@ -180,6 +180,23 @@ rm -rf "$CNP/test-collision"; cp -r "$CNFIX/cn-module/test-collision" "$CNP/test
 "$A" verify-apk "$CNP/zhcounter/build/zhcounter.apk" >/dev/null 2>&1 || :
 "$A" verify-apk "$CNP/encounter/build/encounter.apk" >/dev/null 2>&1 || :
 
+printf '%s\n' '[2c/3] Drive the .t corpus (build-t-apk, both carriers)'
+# The .t/DEX/binding modules are the bulk of the post-split src/ tree and
+# neither corpus above drives them: without this section the union metric
+# mostly measures how much of the .t compiler the corpus never calls.
+# The greeting example is the minimal .t form; building it with the full
+# 79-file stdlib-t library (the template build) exercises the frontend,
+# lowering, DEX emission, binding and packaging paths end to end.
+STDLIB_T=$(find stdlib-t -name '*.t' | sort)
+for carrier in activity native; do
+    "$A" build-t-apk --carrier $carrier --placeholder-externals \
+        --runtime-dir src/runtime --cache-dir "$W/t-cache-$carrier" \
+        --package com.example.greeting --label greeting \
+        --so-name greeting $STDLIB_T examples/t-greeting/main.t \
+        -o "$W/greeting-$carrier.apk" >/dev/null 2>&1 || :
+    "$A" verify-t-apk "$W/greeting-$carrier.apk" >/dev/null 2>&1 || :
+done
+
 printf '%s\n' '[3/3] gcov line coverage of the src/ tree'
 # Post-split the compiler is 33 TUs; the metric is the union over every
 # src/ file: a line counts once, executed if any TU executed it (headers

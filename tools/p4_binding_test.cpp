@@ -1,7 +1,9 @@
 // P4 binding + D8 subset test. Run via tools/check-p4-binding.sh.
 // Asserts the measured 48-archive baseline (3,591 classes / 30,761
-// methods / 29,016 with Code), full conversion of the 3,583
-// non-excluded classes, structural DEX validity of every converted
+// methods / 29,016 with Code), full conversion of all 3,591
+// classes (the 8 invokedynamic classes / 21 LambdaMetafactory
+// sites desugar to 21 synthetic lambda classes, none excluded),
+// structural DEX validity of every converted
 // method (instruction walk, branch targets, fixups, tries), R.txt,
 // dependency expansion, record consumption, the binding table,
 // android.jar signatures, and subset-violation errors.
@@ -222,10 +224,79 @@ struct ClassBuilder {
                       uint8_t(desc >> 8), uint8_t(desc)});
         return int(cp.size()) - 1;
     }
-    int addInvokeDynamic(int nat) {
-        cp.push_back({18, 0, 0, uint8_t(nat >> 8), uint8_t(nat)});
+    int addInvokeDynamic(int nat) { return addInvokeDynamic(0, nat); }
+    int addInvokeDynamic(int bsm, int nat) {
+        cp.push_back({18, uint8_t(bsm >> 8), uint8_t(bsm),
+                      uint8_t(nat >> 8), uint8_t(nat)});
         return int(cp.size()) - 1;
     }
+    int addRef(int tag, int classIndex, int nat) {
+        cp.push_back({uint8_t(tag), uint8_t(classIndex >> 8),
+                      uint8_t(classIndex), uint8_t(nat >> 8),
+                      uint8_t(nat)});
+        return int(cp.size()) - 1;
+    }
+    int addMethodRef(const std::string& owner, const std::string& name,
+                     const std::string& descriptor, int tag = 10) {
+        return addRef(tag, addClass(addUtf8(owner)),
+                      addNameAndType(addUtf8(name), addUtf8(descriptor)));
+    }
+    int addMethodHandle(int kind, int ref) {
+        cp.push_back({15, uint8_t(kind), uint8_t(ref >> 8),
+                      uint8_t(ref)});
+        return int(cp.size()) - 1;
+    }
+    int addMethodType(const std::string& descriptor) {
+        int utf = addUtf8(descriptor);
+        cp.push_back({16, uint8_t(utf >> 8), uint8_t(utf)});
+        return int(cp.size()) - 1;
+    }
+    int addString(const std::string& value) {
+        int utf = addUtf8(value);
+        cp.push_back({8, uint8_t(utf >> 8), uint8_t(utf)});
+        return int(cp.size()) - 1;
+    }
+    int addInt(int32_t value) {
+        cp.push_back({3, uint8_t(uint32_t(value) >> 24),
+                      uint8_t(uint32_t(value) >> 16),
+                      uint8_t(uint32_t(value) >> 8),
+                      uint8_t(uint32_t(value))});
+        return int(cp.size()) - 1;
+    }
+    // LambdaMetafactory bootstrap entry; returns its index.
+    int addLambdaBootstrap(int implKind, const std::string& implOwner,
+                           const std::string& implName,
+                           const std::string& implDescriptor,
+                           const std::string& samDescriptor,
+                           int implTag = 10,
+                           const std::string& instantiated = "") {
+        int metafactory = addMethodHandle(
+            6, addMethodRef(
+                   "java/lang/invoke/LambdaMetafactory", "metafactory",
+                   "(Ljava/lang/invoke/MethodHandles$Lookup;"
+                   "Ljava/lang/String;Ljava/lang/invoke/MethodType;"
+                   "Ljava/lang/invoke/MethodType;"
+                   "Ljava/lang/invoke/MethodHandle;"
+                   "Ljava/lang/invoke/MethodType;)"
+                   "Ljava/lang/invoke/CallSite;"));
+        int impl = addMethodHandle(
+            implKind,
+            addMethodRef(implOwner, implName, implDescriptor, implTag));
+        bootstrapMethods.push_back(
+            {metafactory,
+             {addMethodType(samDescriptor), impl,
+              addMethodType(instantiated.empty() ? samDescriptor
+                                                 : instantiated)}});
+        return int(bootstrapMethods.size()) - 1;
+    }
+    struct ExtraMethod {
+        int access;
+        std::string name, descriptor;
+        std::vector<uint8_t> code;
+        int maxStack, maxLocals;
+    };
+    std::vector<ExtraMethod> extraMethods;
+    std::vector<std::pair<int, std::vector<int>>> bootstrapMethods;
     static void u2(std::vector<uint8_t>& out, int v) {
         out.push_back(uint8_t(v >> 8));
         out.push_back(uint8_t(v));
@@ -236,17 +307,27 @@ struct ClassBuilder {
         out.push_back(uint8_t(v >> 8));
         out.push_back(uint8_t(v));
     }
-    // One public static method with the given code.
+    // One method with the given code, plus extraMethods and a
+    // BootstrapMethods attribute when bootstrapMethods is non-empty.
     std::vector<uint8_t> build(const std::string& className,
                                const std::string& methodName,
                                const std::string& descriptor,
                                const std::vector<uint8_t>& code,
-                               int maxStack, int maxLocals) {
+                               int maxStack, int maxLocals,
+                               int methodAccess = 0x0009,
+                               const std::string& superName =
+                                   "java/lang/Object") {
         int thisClass = addClass(addUtf8(className));
-        int superClass = addClass(addUtf8("java/lang/Object"));
+        int superClass = addClass(addUtf8(superName));
         int nameIndex = addUtf8(methodName);
         int descIndex = addUtf8(descriptor);
         int codeIndex = addUtf8("Code");
+        int bootstrapIndex =
+            bootstrapMethods.empty() ? 0 : addUtf8("BootstrapMethods");
+        std::vector<std::pair<int, int>> extraNameDesc;
+        for (const auto& extra : extraMethods)
+            extraNameDesc.emplace_back(addUtf8(extra.name),
+                                       addUtf8(extra.descriptor));
         std::vector<uint8_t> out{0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52};
         u2(out, int(cp.size()));
         for (size_t i = 1; i < cp.size(); ++i)
@@ -256,20 +337,47 @@ struct ClassBuilder {
         u2(out, superClass);
         u2(out, 0);  // interfaces
         u2(out, 0);  // fields
-        u2(out, 1);  // methods
-        u2(out, 0x0009);  // public static
-        u2(out, nameIndex);
-        u2(out, descIndex);
-        u2(out, 1);  // attributes
-        u2(out, codeIndex);
-        u4(out, uint32_t(2 + 2 + 4 + code.size() + 2 + 2));
-        u2(out, maxStack);
-        u2(out, maxLocals);
-        u4(out, uint32_t(code.size()));
-        out.insert(out.end(), code.begin(), code.end());
-        u2(out, 0);  // exceptions
-        u2(out, 0);  // code attributes
-        u2(out, 0);  // class attributes
+        auto writeMethod = [&](int access, int name, int desc,
+                               const std::vector<uint8_t>& body,
+                               int stack, int locals) {
+            u2(out, access);
+            u2(out, name);
+            u2(out, desc);
+            u2(out, 1);  // attributes
+            u2(out, codeIndex);
+            u4(out, uint32_t(2 + 2 + 4 + body.size() + 2 + 2));
+            u2(out, stack);
+            u2(out, locals);
+            u4(out, uint32_t(body.size()));
+            out.insert(out.end(), body.begin(), body.end());
+            u2(out, 0);  // exceptions
+            u2(out, 0);  // code attributes
+        };
+        u2(out, 1 + int(extraMethods.size()));  // methods
+        writeMethod(methodAccess, nameIndex, descIndex, code, maxStack,
+                    maxLocals);
+        for (size_t i = 0; i < extraMethods.size(); ++i) {
+            const auto& extra = extraMethods[i];
+            writeMethod(extra.access, extraNameDesc[i].first,
+                        extraNameDesc[i].second, extra.code,
+                        extra.maxStack, extra.maxLocals);
+        }
+        if (bootstrapMethods.empty()) {
+            u2(out, 0);  // class attributes
+        } else {
+            u2(out, 1);
+            u2(out, bootstrapIndex);
+            uint32_t length = 2;
+            for (const auto& bsm : bootstrapMethods)
+                length += 4 + 2 * uint32_t(bsm.second.size());
+            u4(out, length);
+            u2(out, int(bootstrapMethods.size()));
+            for (const auto& bsm : bootstrapMethods) {
+                u2(out, bsm.first);
+                u2(out, int(bsm.second.size()));
+                for (int arg : bsm.second) u2(out, arg);
+            }
+        }
         return out;
     }
 };
@@ -321,23 +429,53 @@ int main(int argc, char** argv) {
                 converted.stats.excludedClasses,
                 converted.stats.excludedMethods);
     CHECK(converted.stats.inputClasses == 3591, "input classes");
-    CHECK(converted.stats.convertedClasses == 3583,
-          "converted classes %u != 3583", converted.stats.convertedClasses);
-    CHECK(converted.stats.excludedClasses == 8, "excluded classes");
+    CHECK(converted.stats.convertedClasses == 3591,
+          "converted classes %u != 3591", converted.stats.convertedClasses);
+    CHECK(converted.stats.excludedClasses == 0, "excluded classes");
+    CHECK(converted.stats.syntheticClasses == 21,
+          "synthetic lambda classes %u != 21",
+          converted.stats.syntheticClasses);
+    CHECK(converted.stats.invokedynamicSites == 21,
+          "invokedynamic sites %u != 21",
+          converted.stats.invokedynamicSites);
+    CHECK(converted.classes.size() == 3591 + 21,
+          "classes out %zu != 3612", converted.classes.size());
     CHECK(converted.stats.convertedMethods +
                   converted.stats.excludedMethods ==
               converted.stats.inputMethods,
           "converted+excluded methods != input");
     {
-        std::set<std::string> excluded(converted.excludedClassNames.begin(),
-                                       converted.excludedClassNames.end());
-        std::vector<std::string> expected = defaultInvokedynamicExclusions();
-        CHECK(expected.size() == 8, "default exclusions != 8");
-        CHECK(excluded ==
-                  std::set<std::string>(expected.begin(), expected.end()),
-              "excluded class set != the 8 invokedynamic classes");
-        for (const std::string& name : expected)
-            std::printf("excluded %s\n", name.c_str());
+        // The 8 formerly excluded invokedynamic classes convert,
+        // each with its synthetic lambda classes beside it.
+        std::set<std::string> defined;
+        for (const auto& cls : converted.classes)
+            defined.insert(cls.binaryName);
+        CHECK(defined.size() == converted.classes.size(),
+              "duplicate class definitions in converted output");
+        const std::pair<const char*, int> hosts[] = {
+            {"androidx/constraintlayout/core/motion/parse/KeyParser", 2},
+            {"androidx/constraintlayout/core/state/Transition", 8},
+            {"androidx/constraintlayout/helper/widget/Carousel", 1},
+            {"androidx/constraintlayout/motion/widget/ViewTransition", 1},
+            {"androidx/core/widget/ContentLoadingProgressBar", 4},
+            {"androidx/drawerlayout/widget/DrawerLayout", 3},
+            {"androidx/drawerlayout/widget/DrawerLayout$Api33Impl", 1},
+            {"androidx/drawerlayout/widget/DrawerLayout$ViewDragCallback",
+             1},
+        };
+        for (const auto& [host, lambdas] : hosts) {
+            CHECK(defined.count(host), "invokedynamic host %s missing",
+                  host);
+            for (int i = 0; i < lambdas; ++i) {
+                std::string synthetic =
+                    std::string(host) + "$$ExternalSyntheticLambda" +
+                    std::to_string(i);
+                CHECK(defined.count(synthetic),
+                      "synthetic lambda %s missing", synthetic.c_str());
+            }
+            std::printf("converted %s (+%d synthetic lambdas)\n", host,
+                        lambdas);
+        }
     }
     size_t walked = 0;
     for (const auto& cls : converted.classes)
@@ -353,7 +491,16 @@ int main(int argc, char** argv) {
         }
 walkedDone:
     std::printf("dex-walked methods=%zu\n", walked);
-    CHECK(walked == converted.stats.convertedMethods, "walked count");
+    {
+        size_t totalMethods = 0;
+        for (const auto& cls : converted.classes)
+            totalMethods += cls.methods.size();
+        // Converted methods + synthetic ctor/SAM pairs (2 per lambda).
+        CHECK(totalMethods ==
+                  converted.stats.convertedMethods + 2 * 21,
+              "total methods %zu", totalMethods);
+        CHECK(walked == totalMethods, "walked count");
+    }
 
     // Compile-only archives count as input, never convert.
     {
@@ -608,13 +755,422 @@ walkedDone:
               "invokedynamic error names class/method");
         CHECK(throwsWith([&] { convertClassesToDex({cls}); },
                          "invokedynamic"),
-              "invokedynamic error names the opcode");
+              "invokedynamic without BootstrapMethods names the opcode");
         // Excluding it by name converts cleanly (zero classes out).
         D8Options options;
         options.excludedClasses = {"test/Indy"};
         D8Result r = convertClassesToDex({cls}, options);
         CHECK(r.stats.excludedClasses == 1 && r.classes.empty(),
               "named exclusion");
+    }
+    // invokedynamic desugar fixtures.
+    auto findClass = [](const D8Result& r, const std::string& name) {
+        for (const auto& cls : r.classes)
+            if (cls.binaryName == name) return &cls;
+        return static_cast<const aster::dex::DexClass*>(nullptr);
+    };
+    auto findMethod = [](const aster::dex::DexClass& cls,
+                         const std::string& name,
+                         const std::string& descriptor) {
+        for (const auto& m : cls.methods)
+            if (m.name == name && m.descriptor == descriptor) return &m;
+        return static_cast<const aster::dex::DexMethod*>(nullptr);
+    };
+    auto hasFixup = [](const aster::dex::DexMethod& m,
+                       const std::string& owner, const std::string& name) {
+        for (const auto& f : m.fixups)
+            if (f.owner == owner && f.name == name) return true;
+        return false;
+    };
+    auto walkOk = [&](const aster::dex::DexClass& cls) {
+        for (const auto& m : cls.methods) {
+            std::string why;
+            if (!checkDexMethod(cls, m, why)) {
+                std::printf("  walk %s.%s%s: %s\n",
+                            cls.binaryName.c_str(), m.name.c_str(),
+                            m.descriptor.c_str(), why.c_str());
+                return false;
+            }
+        }
+        return true;
+    };
+    {
+        // Capturing static lambda: make(I)Ltest/Op; impl is a
+        // private static lambda$ method (widened for the synthetic).
+        ClassBuilder b;
+        int bsm = b.addLambdaBootstrap(6, "test/Host",
+                                       "lambda$make$0", "(II)I",
+                                       "(I)I");
+        int indy = b.addInvokeDynamic(
+            bsm, b.addNameAndType(b.addUtf8("apply"),
+                                  b.addUtf8("(I)Ltest/Op;")));
+        b.extraMethods.push_back(
+            {0x100a, "lambda$make$0", "(II)I",
+             {0x1A, 0x1B, 0x60, 0xAC}, 2, 2});  // iload_0 iload_1 iadd
+        auto bytes = b.build(
+            "test/Host", "make", "(I)Ltest/Op;",
+            {0x1A, 0xBA, uint8_t(indy >> 8), uint8_t(indy), 0, 0,
+             0xB0},
+            1, 1);
+        ClassFile cls = parseClassFile(bytes, "synthetic");
+        D8Result r = convertClassesToDex({cls});
+        CHECK(r.classes.size() == 2 && r.stats.syntheticClasses == 1 &&
+                  r.stats.invokedynamicSites == 1,
+              "capturing lambda desugars to one synthetic class");
+        const auto* synthetic =
+            findClass(r, "test/Host$$ExternalSyntheticLambda0");
+        CHECK(synthetic != nullptr, "synthetic lambda class present");
+        if (synthetic) {
+            CHECK(synthetic->interfaces ==
+                      std::vector<std::string>{"test/Op"},
+                  "synthetic implements the functional interface");
+            CHECK(synthetic->fields.size() == 1 &&
+                      synthetic->fields[0].name == "f$0" &&
+                      synthetic->fields[0].type == "I",
+                  "capture field f$0:I");
+            const auto* sam = findMethod(*synthetic, "apply", "(I)I");
+            CHECK(sam != nullptr &&
+                      hasFixup(*sam, "Ltest/Host;", "lambda$make$0"),
+                  "SAM forwards to the impl");
+            CHECK(walkOk(*synthetic), "synthetic DEX walk");
+        }
+        const auto* host = findClass(r, "test/Host");
+        const auto* impl =
+            host ? findMethod(*host, "lambda$make$0", "(II)I") : nullptr;
+        CHECK(impl != nullptr && !(impl->accessFlags & 0x0002) &&
+                  (impl->accessFlags & 0x1000),
+              "private static impl widened to package synthetic");
+        const auto* make =
+            host ? findMethod(*host, "make", "(I)Ltest/Op;") : nullptr;
+        CHECK(make != nullptr &&
+                  hasFixup(*make,
+                           "Ltest/Host$$ExternalSyntheticLambda0;",
+                           "<init>"),
+              "call site constructs the synthetic lambda");
+    }
+    {
+        // Bound private instance method reference (this::lambda$).
+        ClassBuilder b;
+        int bsm = b.addLambdaBootstrap(7, "test/Host2",
+                                       "lambda$new$0", "()V", "()V");
+        int indy = b.addInvokeDynamic(
+            bsm, b.addNameAndType(
+                     b.addUtf8("run"),
+                     b.addUtf8("(Ltest/Host2;)Ljava/lang/Runnable;")));
+        b.extraMethods.push_back(
+            {0x1002, "lambda$new$0", "()V", {0xB1}, 0, 1});
+        auto bytes = b.build(
+            "test/Host2", "make", "()Ljava/lang/Runnable;",
+            {0x2A, 0xBA, uint8_t(indy >> 8), uint8_t(indy), 0, 0,
+             0xB0},
+            1, 1, 0x0001);
+        ClassFile cls = parseClassFile(bytes, "synthetic");
+        D8Result r = convertClassesToDex({cls});
+        const auto* host = findClass(r, "test/Host2");
+        const auto* impl =
+            host ? findMethod(*host, "lambda$new$0", "()V") : nullptr;
+        CHECK(impl != nullptr && !(impl->accessFlags & 0x0002) &&
+                  (impl->accessFlags & 0x0010) &&
+                  (impl->accessFlags & 0x1000),
+              "private instance impl widened to package final synthetic");
+        const auto* synthetic =
+            findClass(r, "test/Host2$$ExternalSyntheticLambda0");
+        const auto* sam =
+            synthetic ? findMethod(*synthetic, "run", "()V") : nullptr;
+        bool virtualCall = false;
+        if (sam)
+            for (uint16_t unit : sam->code)
+                if ((unit & 0xFF) == 0x74) virtualCall = true;
+        CHECK(sam != nullptr && virtualCall &&
+                  hasFixup(*sam, "Ltest/Host2;", "lambda$new$0"),
+              "SAM invoke-virtuals the widened impl");
+        if (synthetic) CHECK(walkOk(*synthetic), "bound lambda walk");
+    }
+    {
+        // Constructor reference Thing::new.
+        ClassBuilder b;
+        int bsm = b.addLambdaBootstrap(8, "test/Thing", "<init>",
+                                       "()V", "()Ltest/Thing;");
+        int indy = b.addInvokeDynamic(
+            bsm, b.addNameAndType(b.addUtf8("create"),
+                                  b.addUtf8("()Ltest/Factory;")));
+        auto bytes = b.build(
+            "test/Host3", "make", "()Ltest/Factory;",
+            {0xBA, uint8_t(indy >> 8), uint8_t(indy), 0, 0, 0xB0},
+            1, 0);
+        ClassFile cls = parseClassFile(bytes, "synthetic");
+        D8Result r = convertClassesToDex({cls});
+        const auto* synthetic =
+            findClass(r, "test/Host3$$ExternalSyntheticLambda0");
+        const auto* sam = synthetic
+                              ? findMethod(*synthetic, "create",
+                                           "()Ltest/Thing;")
+                              : nullptr;
+        CHECK(sam != nullptr &&
+                  hasFixup(*sam, "Ltest/Thing;", "<init>"),
+              "constructor reference SAM constructs the target");
+        if (synthetic) CHECK(walkOk(*synthetic), "ctor lambda walk");
+    }
+    {
+        // Unbound interface method reference Runnable::run.
+        ClassBuilder b;
+        int bsm = b.addLambdaBootstrap(9, "java/lang/Runnable", "run",
+                                       "()V", "(Ljava/lang/Runnable;)V",
+                                       11);
+        int indy = b.addInvokeDynamic(
+            bsm, b.addNameAndType(b.addUtf8("apply"),
+                                  b.addUtf8("()Ltest/Op2;")));
+        auto bytes = b.build(
+            "test/Host4", "make", "()Ltest/Op2;",
+            {0xBA, uint8_t(indy >> 8), uint8_t(indy), 0, 0, 0xB0},
+            1, 0);
+        ClassFile cls = parseClassFile(bytes, "synthetic");
+        D8Result r = convertClassesToDex({cls});
+        const auto* synthetic =
+            findClass(r, "test/Host4$$ExternalSyntheticLambda0");
+        const auto* sam =
+            synthetic ? findMethod(*synthetic, "apply",
+                                   "(Ljava/lang/Runnable;)V")
+                      : nullptr;
+        bool interfaceCall = false;
+        if (sam)
+            for (uint16_t unit : sam->code)
+                if ((unit & 0xFF) == 0x78) interfaceCall = true;
+        CHECK(sam != nullptr && interfaceCall,
+              "interface method reference SAM invoke-interfaces");
+        if (synthetic) CHECK(walkOk(*synthetic), "interface lambda walk");
+    }
+    {
+        // Boxing/unboxing adaptation: SAM (Integer)Integer, impl (I)I.
+        ClassBuilder b;
+        int bsm = b.addLambdaBootstrap(
+            6, "test/Host5", "twice", "(I)I",
+            "(Ljava/lang/Integer;)Ljava/lang/Integer;");
+        int indy = b.addInvokeDynamic(
+            bsm, b.addNameAndType(b.addUtf8("apply"),
+                                  b.addUtf8("()Ltest/Op3;")));
+        b.extraMethods.push_back(
+            {0x0009, "twice", "(I)I", {0x1A, 0x1A, 0x60, 0xAC}, 2, 1});
+        auto bytes = b.build(
+            "test/Host5", "make", "()Ltest/Op3;",
+            {0xBA, uint8_t(indy >> 8), uint8_t(indy), 0, 0, 0xB0},
+            1, 0);
+        ClassFile cls = parseClassFile(bytes, "synthetic");
+        D8Result r = convertClassesToDex({cls});
+        const auto* synthetic =
+            findClass(r, "test/Host5$$ExternalSyntheticLambda0");
+        const auto* sam =
+            synthetic ? findMethod(
+                            *synthetic, "apply",
+                            "(Ljava/lang/Integer;)Ljava/lang/Integer;")
+                      : nullptr;
+        CHECK(sam != nullptr &&
+                  hasFixup(*sam, "Ljava/lang/Integer;", "intValue") &&
+                  hasFixup(*sam, "Ljava/lang/Integer;", "valueOf"),
+              "SAM unboxes the argument and boxes the result");
+        if (synthetic) CHECK(walkOk(*synthetic), "boxing lambda walk");
+    }
+    {
+        // Super-method reference: routes through a host accessor
+        // issuing invoke-super.
+        ClassBuilder b;
+        int bsm = b.addLambdaBootstrap(7, "test/Base", "m", "()V",
+                                       "()V");
+        int indy = b.addInvokeDynamic(
+            bsm, b.addNameAndType(
+                     b.addUtf8("run"),
+                     b.addUtf8("(Ltest/Host6;)Ljava/lang/Runnable;")));
+        auto bytes = b.build(
+            "test/Host6", "make", "()Ljava/lang/Runnable;",
+            {0x2A, 0xBA, uint8_t(indy >> 8), uint8_t(indy), 0, 0,
+             0xB0},
+            1, 1, 0x0001, "test/Base");
+        ClassFile cls = parseClassFile(bytes, "synthetic");
+        D8Result r = convertClassesToDex({cls});
+        const auto* host = findClass(r, "test/Host6");
+        const auto* accessor =
+            host ? findMethod(*host, "access$lambda$0",
+                              "(Ltest/Host6;)V")
+                 : nullptr;
+        bool superCall = false;
+        if (accessor)
+            for (uint16_t unit : accessor->code)
+                if ((unit & 0xFF) == 0x75) superCall = true;
+        CHECK(accessor != nullptr && superCall &&
+                  hasFixup(*accessor, "Ltest/Base;", "m"),
+              "super impl routes through host accessor invoke-super");
+        const auto* synthetic =
+            findClass(r, "test/Host6$$ExternalSyntheticLambda0");
+        const auto* sam =
+            synthetic ? findMethod(*synthetic, "run", "()V") : nullptr;
+        CHECK(sam != nullptr &&
+                  hasFixup(*sam, "Ltest/Host6;", "access$lambda$0"),
+              "SAM calls the host accessor");
+        if (host) CHECK(walkOk(*host), "accessor host walk");
+        if (synthetic) CHECK(walkOk(*synthetic), "super lambda walk");
+    }
+    {
+        // String concat with recipe + constant.
+        ClassBuilder b;
+        int factory = b.addMethodHandle(
+            6, b.addMethodRef(
+                   "java/lang/invoke/StringConcatFactory",
+                   "makeConcatWithConstants",
+                   "(Ljava/lang/invoke/MethodHandles$Lookup;"
+                   "Ljava/lang/String;Ljava/lang/invoke/MethodType;"
+                   "Ljava/lang/String;[Ljava/lang/Object;)"
+                   "Ljava/lang/invoke/CallSite;"));
+        std::string recipe = "hi \x01 n=\x01 const=\x02";
+        b.bootstrapMethods.push_back(
+            {factory, {b.addString(recipe), b.addString("x")}});
+        int indy = b.addInvokeDynamic(
+            0, b.addNameAndType(
+                   b.addUtf8("makeConcatWithConstants"),
+                   b.addUtf8("(Ljava/lang/String;I)Ljava/lang/String;")));
+        auto bytes = b.build(
+            "test/Concat", "greet",
+            "(Ljava/lang/String;I)Ljava/lang/String;",
+            {0x2A, 0x1B, 0xBA, uint8_t(indy >> 8), uint8_t(indy), 0,
+             0, 0xB0},
+            2, 2);
+        ClassFile cls = parseClassFile(bytes, "synthetic");
+        D8Result r = convertClassesToDex({cls});
+        CHECK(r.classes.size() == 1 && r.stats.syntheticClasses == 0 &&
+                  r.stats.invokedynamicSites == 1,
+              "string concat desugars inline, no synthetic class");
+        const auto* host = findClass(r, "test/Concat");
+        const auto* greet =
+            host ? findMethod(*host, "greet",
+                              "(Ljava/lang/String;I)Ljava/lang/String;")
+                 : nullptr;
+        bool appendString = false, appendInt = false, toString = false;
+        if (greet)
+            for (const auto& f : greet->fixups) {
+                if (f.owner != "Ljava/lang/StringBuilder;") continue;
+                if (f.name == "append" &&
+                    f.descriptor ==
+                        "(Ljava/lang/String;)Ljava/lang/StringBuilder;")
+                    appendString = true;
+                if (f.name == "append" &&
+                    f.descriptor == "(I)Ljava/lang/StringBuilder;")
+                    appendInt = true;
+                if (f.name == "toString") toString = true;
+            }
+        CHECK(greet != nullptr && appendString && appendInt && toString,
+              "concat emits StringBuilder append chain + toString");
+        if (host) CHECK(walkOk(*host), "concat host walk");
+    }
+    {
+        // Unknown bootstrap: named error, never a silent drop.
+        ClassBuilder b;
+        int boot = b.addMethodHandle(
+            6, b.addMethodRef("test/Boot", "boot",
+                              "()Ljava/lang/invoke/CallSite;"));
+        b.bootstrapMethods.push_back({boot, {}});
+        int indy = b.addInvokeDynamic(
+            0, b.addNameAndType(b.addUtf8("run"),
+                                b.addUtf8("()Ljava/lang/Runnable;")));
+        auto bytes = b.build(
+            "test/UnknownBoot", "m", "()Ljava/lang/Runnable;",
+            {0xBA, uint8_t(indy >> 8), uint8_t(indy), 0, 0, 0xB0},
+            1, 0);
+        ClassFile cls = parseClassFile(bytes, "synthetic");
+        CHECK(throwsWith([&] { convertClassesToDex({cls}); },
+                         "test/Boot.boot"),
+              "unknown bootstrap error names the bootstrap");
+        CHECK(throwsWith([&] { convertClassesToDex({cls}); },
+                         "outside the D8 subset"),
+              "unknown bootstrap is outside the subset");
+    }
+    {
+        // Serializable lambda (altMetafactory FLAG_SERIALIZABLE):
+        // named error.
+        ClassBuilder b;
+        int alt = b.addMethodHandle(
+            6, b.addMethodRef(
+                   "java/lang/invoke/LambdaMetafactory",
+                   "altMetafactory",
+                   "(Ljava/lang/invoke/MethodHandles$Lookup;"
+                   "Ljava/lang/String;Ljava/lang/invoke/MethodType;"
+                   "[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;"));
+        int impl = b.addMethodHandle(
+            6, b.addMethodRef("test/Ser", "lambda$m$0", "()V"));
+        b.bootstrapMethods.push_back(
+            {alt,
+             {b.addMethodType("()V"), impl, b.addMethodType("()V"),
+              b.addInt(1)}});
+        int indy = b.addInvokeDynamic(
+            0, b.addNameAndType(b.addUtf8("run"),
+                                b.addUtf8("()Ljava/lang/Runnable;")));
+        b.extraMethods.push_back(
+            {0x100a, "lambda$m$0", "()V", {0xB1}, 0, 0});
+        auto bytes = b.build(
+            "test/Ser", "m", "()Ljava/lang/Runnable;",
+            {0xBA, uint8_t(indy >> 8), uint8_t(indy), 0, 0, 0xB0},
+            1, 0);
+        ClassFile cls = parseClassFile(bytes, "synthetic");
+        CHECK(throwsWith([&] { convertClassesToDex({cls}); },
+                         "serializable lambda"),
+              "serializable lambda is a named error");
+    }
+    {
+        // Synchronized methods: DEX ACC_SYNCHRONIZED (0x20) is
+        // native-only; a non-native synchronized method must
+        // become declared-synchronized (0x20000) with an explicit
+        // monitor-enter / monitor-exit pair and a catch-all
+        // handler that releases the lock on abrupt exit (the D8
+        // shape). Regression for the all-dependencies package:
+        // 33 such methods shipped with the bare JVM flag and no
+        // monitor code, so the lock was silently lost.
+        ClassBuilder b;
+        b.extraMethods.push_back(
+            {0x0029, "two", "()I", {0x05, 0xAC}, 1, 0});
+        auto bytes = b.build("test/Sync", "inc", "()I",
+                             {0x04, 0xAC}, 1, 1, 0x0021);
+        ClassFile cls = parseClassFile(bytes, "synthetic");
+        D8Result r = convertClassesToDex({cls});
+        const auto* host = findClass(r, "test/Sync");
+        auto countOp = [](const aster::dex::DexMethod& m, uint8_t op) {
+            int n = 0;
+            uint32_t addr = 0;
+            while (addr < m.code.size()) {
+                uint16_t unit = m.code[addr];
+                if (unit == 0x0100) { addr += 4 + 2u * m.code[addr + 1]; continue; }
+                if (unit == 0x0200) { addr += 2 + 4u * m.code[addr + 1]; continue; }
+                if (unit == 0x0300) {
+                    uint32_t w = m.code[addr + 1];
+                    uint32_t sz = m.code[addr + 2] |
+                                  (uint32_t(m.code[addr + 3]) << 16);
+                    addr += 4 + (sz * w + 1) / 2;
+                    continue;
+                }
+                if ((unit & 0xFF) == op) ++n;
+                int len = dexInstrLength(unit);
+                if (len < 0) break;
+                addr += uint32_t(len);
+            }
+            return n;
+        };
+        for (const char* name : {"inc", "two"}) {
+            const auto* m =
+                host ? findMethod(*host, name, "()I") : nullptr;
+            CHECK(m != nullptr && !(m->accessFlags & 0x0020) &&
+                      (m->accessFlags & 0x20000),
+                  "synchronized %s is declared-synchronized, "
+                  "not bare ACC_SYNCHRONIZED",
+                  name);
+            CHECK(m != nullptr && countOp(*m, 0x1d) == 1 &&
+                      countOp(*m, 0x1e) >= 2,
+                  "synchronized %s emits monitor-enter and "
+                  "monitor-exit on return + abrupt paths",
+                  name);
+            CHECK(m != nullptr && m->tries.size() == 1 &&
+                      m->tries[0].catchAllAddress.has_value(),
+                  "synchronized %s has a catch-all lock-release "
+                  "handler",
+                  name);
+        }
+        if (host) CHECK(walkOk(*host), "synchronized host walk");
     }
     {
         ClassBuilder b;

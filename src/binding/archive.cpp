@@ -131,10 +131,10 @@ Archive readArchive(const std::string& path, bool packaged) {
         throw Error("binding: not a .jar/.aar archive: " + path);
     // Outer AAR pass, also fused: only the entries the
     // archive model keeps (classes.jar, libs/*.jar, R.txt,
-    // AndroidManifest.xml) copy out of the scratch; the
-    // rest (res/* and friends) inflate + CRC into scratch
-    // and drop, exactly as validated before but with no
-    // per-entry allocation retained.
+    // AndroidManifest.xml, and the res/assets/jni payload
+    // the resource merger packages) copy out of the
+    // scratch; the rest (lint.jar, annotations.zip, ...)
+    // inflate + CRC into scratch and drop.
     std::vector<std::optional<std::vector<uint8_t>>> kept;
     detail::ZipEachResult result = detail::readZipEach(
         bytes, path, jobsForJar(bytes.size()),
@@ -144,6 +144,9 @@ Archive readArchive(const std::string& path, bool packaged) {
             bool keep = name == "classes.jar" ||
                         name == "R.txt" ||
                         name == "AndroidManifest.xml" ||
+                        name.rfind("res/", 0) == 0 ||
+                        name.rfind("assets/", 0) == 0 ||
+                        name.rfind("jni/", 0) == 0 ||
                         (name.rfind("libs/", 0) == 0 &&
                          detail::endsWithNoCase(name, ".jar") &&
                          name.find('/', 5) == std::string::npos);
@@ -168,6 +171,9 @@ Archive readArchive(const std::string& path, bool packaged) {
             archive.rEntries = parseRText(*kept[i], path);
         } else if (name == "AndroidManifest.xml") {
             archive.manifestBytes = *kept[i];
+        } else {
+            archive.payloadEntries.push_back(
+                {name, std::move(*kept[i])});
         }
     }
     archive.entryNames = std::move(result.names);

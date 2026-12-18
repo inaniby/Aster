@@ -1,9 +1,12 @@
 // D8 subset converter: JVM class files -> dex::DexClass model
 // (S4-AT-6 (a)). The common JVM instruction set is converted;
-// invokedynamic/jsr/ret/method-handle/method-type/dynamic constants
-// and anything else outside the subset raise a named Error, never a
-// silent drop. The 8 invokedynamic-carrying classes of the 48 target
-// archives are excluded by name (defaultInvokedynamicExclusions).
+// jsr/ret/method-handle/method-type/dynamic constants and anything
+// else outside the subset raise a named Error, never a silent drop.
+// invokedynamic is desugared (LambdaMetafactory -> synthetic lambda
+// class, StringConcatFactory -> StringBuilder chain; any other
+// bootstrap is a named error): ART ships neither factory class, so
+// native DEX invoke-custom cannot carry those bootstraps -- this is
+// the same reason D8 desugars lambdas even at minSdk 26.
 //
 // Register layout per method:
 //   [0..8)            scratch (dup family, 4-bit-field fallbacks)
@@ -21,7 +24,9 @@
 #include <cstring>
 #include <functional>
 #include <map>
+#include <set>
 #include <string_view>
+#include <unordered_map>
 
 #include "binding/binding_internal.h"
 
@@ -41,19 +46,6 @@ namespace {
 // strings materialise on the confirming iteration), and the
 // input scan is hash-based. No semantic change: emitted code,
 // fixups, tries, debug positions and diagnostics are identical.
-
-std::vector<std::string> defaultExclusions() {
-    return {
-        "androidx/constraintlayout/core/motion/parse/KeyParser",
-        "androidx/constraintlayout/core/state/Transition",
-        "androidx/constraintlayout/helper/widget/Carousel",
-        "androidx/constraintlayout/motion/widget/ViewTransition",
-        "androidx/core/widget/ContentLoadingProgressBar",
-        "androidx/drawerlayout/widget/DrawerLayout",
-        "androidx/drawerlayout/widget/DrawerLayout$Api33Impl",
-        "androidx/drawerlayout/widget/DrawerLayout$ViewDragCallback",
-    };
-}
 
 [[noreturn]] void fail(const std::string& msg) {
     throw Error("d8: " + msg);
@@ -94,6 +86,620 @@ std::string descriptorOf(std::string_view binaryName) {
     return out;
 }
 
+
+// --- invokedynamic desugar plan ------------------------------------------------
+//
+// A resolved call site. Lambda sites get a synthetic class named
+// <host>$$ExternalSyntheticLambda<N> (the D8 naming shape) holding
+// the captured values in f$0.. fields; its SAM method adapts the
+// captures + SAM arguments to the implementation handle and invokes
+// it. String-concat sites emit a StringBuilder chain inline.
+
+struct DescriptorParts {
+    std::vector<std::string> params;
+    std::string ret;
+};
+
+std::string oneType(std::string_view descriptor, size_t& pos,
+                    const std::string& where) {
+    if (pos >= descriptor.size())
+        fail("malformed descriptor '" + std::string(descriptor) +
+             "' (" + where + ")");
+    size_t start = pos;
+    while (pos < descriptor.size() && descriptor[pos] == '[') pos++;
+    if (pos >= descriptor.size())
+        fail("malformed descriptor '" + std::string(descriptor) +
+             "' (" + where + ")");
+    char head = descriptor[pos];
+    if (head == 'L') {
+        size_t semi = descriptor.find(';', pos + 1);
+        if (semi == std::string_view::npos)
+            fail("malformed descriptor '" + std::string(descriptor) +
+                 "' (" + where + ")");
+        pos = semi + 1;
+    } else if (std::string_view("ZBCSIFJDV").find(head) !=
+               std::string_view::npos) {
+        pos++;
+    } else {
+        fail("malformed descriptor '" + std::string(descriptor) +
+             "' (" + where + ")");
+    }
+    return std::string(descriptor.substr(start, pos - start));
+}
+
+DescriptorParts splitDescriptor(std::string_view descriptor,
+                                const std::string& where) {
+    if (descriptor.empty() || descriptor[0] != '(')
+        fail("malformed method descriptor '" +
+             std::string(descriptor) + "' (" + where + ")");
+    DescriptorParts parts;
+    size_t pos = 1;
+    while (pos < descriptor.size() && descriptor[pos] != ')')
+        parts.params.push_back(oneType(descriptor, pos, where));
+    if (pos >= descriptor.size())
+        fail("malformed method descriptor '" +
+             std::string(descriptor) + "' (" + where + ")");
+    pos++;  // ')'
+    parts.ret = oneType(descriptor, pos, where);
+    if (pos != descriptor.size())
+        fail("malformed method descriptor '" +
+             std::string(descriptor) + "' (" + where + ")");
+    for (const std::string& param : parts.params)
+        if (param == "V")
+            fail("void parameter in descriptor '" +
+                 std::string(descriptor) + "' (" + where + ")");
+    return parts;
+}
+
+int typeWidth(std::string_view type) {
+    return (type == "J" || type == "D") ? 2 : 1;
+}
+bool isRefType(std::string_view type) {
+    return !type.empty() && (type[0] == 'L' || type[0] == '[');
+}
+std::string binaryOfType(std::string_view type) {
+    // Lfoo/Bar; -> foo/Bar; anything else -> empty.
+    if (type.size() > 2 && type[0] == 'L' && type.back() == ';')
+        return std::string(type.substr(1, type.size() - 2));
+    return "";
+}
+std::string packageOf(std::string_view binaryName) {
+    size_t slash = binaryName.rfind('/');
+    return slash == std::string_view::npos
+               ? std::string()
+               : std::string(binaryName.substr(0, slash));
+}
+
+using ClassLookup =
+    std::unordered_map<std::string_view, const ClassFile*>;
+
+struct IndySite {
+    enum class Kind { Lambda, StringConcat };
+    Kind kind = Kind::Lambda;
+    std::string name;        // indy NameAndType name (SAM name)
+    std::string descriptor;  // indy descriptor: (captures)result
+    std::vector<std::string> captures;
+    std::string resultType;
+    // Lambda:
+    std::string samDescriptor;
+    std::string instantiatedDescriptor;
+    std::vector<std::string> bridgeDescriptors;
+    std::vector<std::string> markerInterfaces;  // binary names
+    uint8_t implKind = 0;  // REF_* kind of the impl handle
+    uint8_t implRefTag = 0;
+    std::string implOwner;       // binary name
+    std::string implName;
+    std::string implDescriptor;  // method descriptor, or field type
+    std::vector<std::string> implParams;  // handle parameter types
+    std::string implReturn;               // handle return / field type
+    std::string syntheticName;            // binary name
+    // Direct DEX invoke opcode for the impl (0x74..0x78), or 0 when
+    // the call routes through a host accessor (super/protected impl
+    // the synthetic class cannot reach directly).
+    uint8_t directInvokeOp = 0;
+    std::string accessorName;  // host accessor method name, if any
+    // String concat:
+    std::string recipe;
+    struct ConstArg {
+        uint8_t tag = 0;
+        std::string text;  // string value / class binary name
+        uint64_t bits = 0;
+    };
+    std::vector<ConstArg> constArgs;
+    std::string key;  // dedup identity within the host class
+};
+
+struct ClassPlan {
+    std::vector<IndySite> sites;  // distinct sites, first-use order
+    std::map<uint16_t, size_t> siteByCp;
+    // Host members whose private access is widened so the synthetic
+    // lambda class (same package) can reach them: (name, descriptor).
+    std::set<std::pair<std::string, std::string>> widenMethods;
+    std::set<std::pair<std::string, std::string>> widenFields;
+    uint32_t indyCpSites = 0;
+};
+
+// Constant-pool access for site resolution, with named failures.
+struct CpView {
+    const ClassFile& cls;
+    std::string where;
+    [[noreturn]] void failHere(const std::string& msg) const {
+        fail(where + ": " + msg);
+    }
+    const Constant& constant(uint16_t index) const {
+        if (index == 0 || index >= cls.constants.size() ||
+            cls.constants[index].tag == 0)
+            failHere("bad constant pool index " +
+                     std::to_string(index));
+        return cls.constants[index];
+    }
+    std::string utf8(uint16_t index) const {
+        const Constant& c = constant(index);
+        if (c.tag != 1) failHere("expected Utf8 constant");
+        return c.utf8;
+    }
+    std::string className(uint16_t index) const {
+        const Constant& c = constant(index);
+        if (c.tag != 7) failHere("expected Class constant");
+        return utf8(c.a);
+    }
+    struct Ref {
+        std::string owner, name, descriptor;
+        uint8_t tag;
+    };
+    Ref ref(uint16_t index) const {
+        const Constant& c = constant(index);
+        if (c.tag != 9 && c.tag != 10 && c.tag != 11)
+            failHere("expected field/method reference constant, got tag " +
+                     std::to_string(c.tag));
+        const Constant& nat = constant(c.b);
+        if (nat.tag != 12) failHere("expected NameAndType constant");
+        std::string owner = className(c.a);
+        if (!owner.empty() && owner[0] == '[')
+            owner = "java/lang/Object";
+        return {owner, utf8(nat.a), utf8(nat.b), c.tag};
+    }
+    // MethodHandle constant -> (reference kind, target ref).
+    std::pair<uint8_t, Ref> methodHandle(uint16_t index) const {
+        const Constant& c = constant(index);
+        if (c.tag != 15)
+            failHere("expected MethodHandle constant, got tag " +
+                     std::to_string(c.tag));
+        return {uint8_t(c.a), ref(c.b)};
+    }
+    std::string methodType(uint16_t index) const {
+        const Constant& c = constant(index);
+        if (c.tag != 16)
+            failHere("expected MethodType constant, got tag " +
+                     std::to_string(c.tag));
+        return utf8(c.a);
+    }
+};
+
+// Access flags of the impl member, searched through the input
+// classes (superclasses and interfaces included, since a reference
+// may name a subclass). Returns -1 when the owner is not an input
+// class (platform type: callers assume public).
+int implAccessFlags(const ClassLookup& lookup, const IndySite& site) {
+    std::vector<std::string_view> work{site.implOwner};
+    std::set<std::string_view> seen;
+    bool ownerKnown = false;
+    while (!work.empty()) {
+        std::string_view name = work.back();
+        work.pop_back();
+        if (!seen.insert(name).second) continue;
+        auto it = lookup.find(name);
+        if (it == lookup.end()) continue;
+        ownerKnown = true;
+        const ClassFile& cls = *it->second;
+        if (site.implKind >= 1 && site.implKind <= 4) {
+            for (const ClassField& f : cls.fields)
+                if (f.name == site.implName &&
+                    f.descriptor == site.implDescriptor)
+                    return f.accessFlags;
+        } else {
+            for (const ClassMethod& m : cls.methods)
+                if (m.name == site.implName &&
+                    m.descriptor == site.implDescriptor)
+                    return m.accessFlags;
+        }
+        if (!cls.superName.empty()) work.push_back(cls.superName);
+        for (const std::string& iface : cls.interfaces)
+            work.push_back(iface);
+    }
+    return ownerKnown ? -2 : -1;  // -2: known owner, member inherited
+                                  // from a platform type
+}
+
+// Is `ancestor` on host's superclass chain (input classes only; the
+// chain may end at a platform class named as a superclass)?
+bool hostExtends(const ClassLookup& lookup, const ClassFile& host,
+                 const std::string& ancestor) {
+    std::string_view cur = host.binaryName;
+    std::set<std::string_view> seen;
+    while (!cur.empty() && seen.insert(cur).second) {
+        if (cur == ancestor) return true;
+        auto it = lookup.find(cur);
+        if (it == lookup.end()) return false;
+        cur = it->second->superName;
+    }
+    return false;
+}
+
+
+// Decide how the synthetic lambda class reaches the impl: directly,
+// by widening a private host member, or through a host accessor
+// (super-method and protected impls). Anything unreachable is a
+// named error, never a silent miscompile.
+void planLambdaAccess(const ClassFile& host, const ClassLookup& lookup,
+                      ClassPlan& plan, IndySite& site,
+                      const std::string& where) {
+    auto failHere = [&](const std::string& msg) {
+        throw Error("d8: " + where + ": invokedynamic lambda impl " +
+                    site.implOwner + "." + site.implName +
+                    site.implDescriptor + " " + msg);
+    };
+    int access = implAccessFlags(lookup, site);
+    bool isPrivate = access >= 0 && (access & 0x0002);
+    bool isProtected = access >= 0 && (access & 0x0004);
+    bool isPublic = access < 0 || (access & 0x0001);
+    bool samePackage =
+        packageOf(site.implOwner) == packageOf(host.binaryName);
+    bool ownerIsHost = site.implOwner == host.binaryName;
+    bool hostIsInterface = host.accessFlags & 0x0200;
+    bool field = site.implKind >= 1 && site.implKind <= 4;
+
+    auto widen = [&]() {
+        if (field)
+            plan.widenFields.insert({site.implName, site.implDescriptor});
+        else
+            plan.widenMethods.insert({site.implName, site.implDescriptor});
+    };
+    auto accessor = [&]() {
+        // Name assigned by the caller (needs the plan-wide counter).
+        site.accessorName = "\001accessor";
+        // The accessor lives in the host, so its receiver parameter
+        // is the host type (invoke-super / protected access verify
+        // against the caller's class, not the impl owner).
+        if ((site.implKind == 1 || site.implKind == 3 ||
+             site.implKind == 5 || site.implKind == 7 ||
+             site.implKind == 9) &&
+            !site.implParams.empty())
+            site.implParams[0] = descriptorOf(host.binaryName);
+    };
+
+    switch (site.implKind) {
+        case 1: case 2: case 3: case 4:  // field get/put
+            if (isPrivate && ownerIsHost) { widen(); return; }
+            if (isPrivate)
+                failHere("is private in another class (nestmate access "
+                         "has no DEX form; outside the D8 subset)");
+            if (isPublic || samePackage) return;
+            if (isProtected && hostExtends(lookup, host, site.implOwner)) {
+                accessor();
+                return;
+            }
+            failHere("is not accessible from the synthetic lambda class "
+                     "(outside the D8 subset)");
+            return;
+        case 5:  // REF_invokeVirtual
+            site.directInvokeOp = 0x74;
+            if (isPrivate && ownerIsHost) { widen(); return; }
+            if (isPrivate)
+                failHere("is private in another class (outside the D8 "
+                         "subset)");
+            if (isPublic || samePackage) return;
+            if (isProtected && hostExtends(lookup, host, site.implOwner)) {
+                accessor();
+                return;
+            }
+            failHere("is not accessible from the synthetic lambda class "
+                     "(outside the D8 subset)");
+            return;
+        case 6:  // REF_invokeStatic
+            site.directInvokeOp = 0x77;
+            if (isPrivate && ownerIsHost) { widen(); return; }
+            if (isPrivate)
+                failHere("is private in another class (outside the D8 "
+                         "subset)");
+            if (isPublic || samePackage) return;
+            if (isProtected && hostExtends(lookup, host, site.implOwner)) {
+                accessor();
+                return;
+            }
+            failHere("is not accessible from the synthetic lambda class "
+                     "(outside the D8 subset)");
+            return;
+        case 7:  // REF_invokeSpecial
+            if (ownerIsHost && isPrivate) {
+                // Private host method: widen to package-private final
+                // synthetic and invoke-virtual (final keeps the
+                // non-virtual dispatch the special call had). A
+                // private interface method widens to public instead.
+                widen();
+                site.directInvokeOp = hostIsInterface ? 0x78 : 0x74;
+                return;
+            }
+            if (ownerIsHost)
+                failHere("is an invokespecial target in the host class "
+                         "but is not private (outside the D8 subset)");
+            if (isPrivate)
+                failHere("is private in another class (outside the D8 "
+                         "subset)");
+            // Superclass / superinterface method: only the host can
+            // issue the invokespecial, via an accessor.
+            accessor();
+            return;
+        case 8:  // REF_newInvokeSpecial (constructor reference)
+            site.directInvokeOp = 0x76;
+            if (isPrivate && ownerIsHost) { widen(); return; }
+            if (isPrivate)
+                failHere("is a private constructor of another class "
+                         "(outside the D8 subset)");
+            if (isPublic || samePackage) return;
+            if (isProtected && hostExtends(lookup, host, site.implOwner)) {
+                accessor();
+                return;
+            }
+            failHere("is not accessible from the synthetic lambda class "
+                     "(outside the D8 subset)");
+            return;
+        case 9:  // REF_invokeInterface
+            site.directInvokeOp = 0x78;
+            if (isPrivate && ownerIsHost) { widen(); return; }
+            if (isPrivate)
+                failHere("is private in another class (outside the D8 "
+                         "subset)");
+            if (isPublic || samePackage) return;
+            failHere("is not accessible from the synthetic lambda class "
+                     "(outside the D8 subset)");
+            return;
+        default:
+            failHere("has unknown method-handle kind " +
+                     std::to_string(site.implKind) +
+                     " (outside the D8 subset)");
+    }
+}
+
+IndySite resolveIndySite(const ClassFile& host,
+                         const ClassLookup& lookup, ClassPlan& plan,
+                         uint16_t cpIndex, const std::string& where) {
+    CpView cp{host, where};
+    const Constant& indy = cp.constant(cpIndex);
+    if (indy.tag != 18)
+        cp.failHere("invokedynamic operand is not an InvokeDynamic "
+                    "constant (tag " +
+                    std::to_string(indy.tag) + ")");
+    const Constant& nat = cp.constant(indy.b);
+    if (nat.tag != 12)
+        cp.failHere("invokedynamic name-and-type is not a NameAndType "
+                    "constant");
+    IndySite site;
+    site.name = cp.utf8(nat.a);
+    site.descriptor = cp.utf8(nat.b);
+    DescriptorParts indyParts = splitDescriptor(site.descriptor, where);
+    site.captures = indyParts.params;
+    site.resultType = indyParts.ret;
+    if (indy.a >= host.bootstrapMethods.size())
+        cp.failHere("invokedynamic has no BootstrapMethods entry " +
+                    std::to_string(indy.a) +
+                    " (outside the D8 subset)");
+    const BootstrapMethod& bsm = host.bootstrapMethods[indy.a];
+    auto [bsmKind, bsmRef] = cp.methodHandle(bsm.methodRef);
+    if (bsmKind != 6)
+        cp.failHere("invokedynamic bootstrap handle kind " +
+                    std::to_string(bsmKind) +
+                    " is not REF_invokeStatic (outside the D8 subset)");
+
+    if (bsmRef.owner == "java/lang/invoke/LambdaMetafactory" &&
+        (bsmRef.name == "metafactory" ||
+         bsmRef.name == "altMetafactory")) {
+        site.kind = IndySite::Kind::Lambda;
+        if (binaryOfType(site.resultType).empty())
+            cp.failHere("invokedynamic lambda result type " +
+                        site.resultType +
+                        " is not a functional interface (outside the "
+                        "D8 subset)");
+        if (bsm.arguments.size() < 3)
+            cp.failHere("LambdaMetafactory bootstrap has " +
+                        std::to_string(bsm.arguments.size()) +
+                        " arguments, expected at least 3");
+        site.samDescriptor = cp.methodType(bsm.arguments[0]);
+        auto [implKind, implRef] = cp.methodHandle(bsm.arguments[1]);
+        site.implKind = implKind;
+        site.implRefTag = implRef.tag;
+        site.implOwner = implRef.owner;
+        site.implName = implRef.name;
+        site.implDescriptor = implRef.descriptor;
+        site.instantiatedDescriptor = cp.methodType(bsm.arguments[2]);
+        if (bsmRef.name == "metafactory") {
+            if (bsm.arguments.size() != 3)
+                cp.failHere("LambdaMetafactory.metafactory bootstrap "
+                            "has " +
+                            std::to_string(bsm.arguments.size()) +
+                            " arguments, expected 3");
+        } else {
+            // altMetafactory: flags, then marker interfaces and
+            // bridge method types as flagged.
+            if (bsm.arguments.size() < 4)
+                cp.failHere("LambdaMetafactory.altMetafactory "
+                            "bootstrap is missing its flags argument");
+            const Constant& flagsConst = cp.constant(bsm.arguments[3]);
+            if (flagsConst.tag != 3)
+                cp.failHere("altMetafactory flags argument is not an "
+                            "Integer constant");
+            int32_t flags = int32_t(uint32_t(flagsConst.bits));
+            size_t at = 4;
+            auto nextInt = [&](const char* what) {
+                if (at >= bsm.arguments.size())
+                    cp.failHere(std::string("altMetafactory ") + what +
+                                " count is missing");
+                const Constant& c = cp.constant(bsm.arguments[at++]);
+                if (c.tag != 3)
+                    cp.failHere(std::string("altMetafactory ") + what +
+                                " count is not an Integer constant");
+                return int32_t(uint32_t(c.bits));
+            };
+            if (flags & 0x1)
+                cp.failHere("serializable lambda (altMetafactory "
+                            "FLAG_SERIALIZABLE) is outside the D8 "
+                            "subset");
+            if (flags & 0x2) {
+                int32_t count = nextInt("marker interface");
+                for (int32_t i = 0; i < count; ++i) {
+                    if (at >= bsm.arguments.size())
+                        cp.failHere("altMetafactory marker interface "
+                                    "list is truncated");
+                    site.markerInterfaces.push_back(
+                        cp.className(bsm.arguments[at++]));
+                }
+            }
+            if (flags & 0x4) {
+                int32_t count = nextInt("bridge");
+                for (int32_t i = 0; i < count; ++i) {
+                    if (at >= bsm.arguments.size())
+                        cp.failHere("altMetafactory bridge list is "
+                                    "truncated");
+                    site.bridgeDescriptors.push_back(
+                        cp.methodType(bsm.arguments[at++]));
+                }
+            }
+            if (flags & ~0x7)
+                cp.failHere("altMetafactory flags " +
+                            std::to_string(flags) +
+                            " carry unknown bits (outside the D8 "
+                            "subset)");
+        }
+        DescriptorParts sam = splitDescriptor(site.samDescriptor, where);
+        splitDescriptor(site.instantiatedDescriptor, where);
+        for (const std::string& bridge : site.bridgeDescriptors)
+            splitDescriptor(bridge, where);
+        // Impl handle parameter/return types. Field handles carry a
+        // field type; the handle type adds the receiver (instance
+        // kinds) and the value (setters).
+        bool field = site.implKind >= 1 && site.implKind <= 4;
+        if (field) {
+            size_t pos = 0;
+            std::string fieldType =
+                oneType(site.implDescriptor, pos, where);
+            if (pos != site.implDescriptor.size() || fieldType == "V")
+                cp.failHere("lambda impl field descriptor '" +
+                            site.implDescriptor + "' is malformed");
+            bool isStatic = site.implKind == 2 || site.implKind == 4;
+            bool isSetter = site.implKind == 3 || site.implKind == 4;
+            if (!isStatic)
+                site.implParams.push_back(
+                    descriptorOf(site.implOwner));
+            if (isSetter) site.implParams.push_back(fieldType);
+            site.implReturn = isSetter ? "V" : fieldType;
+        } else {
+            DescriptorParts impl =
+                splitDescriptor(site.implDescriptor, where);
+            site.implParams = impl.params;
+            if (site.implKind == 5 || site.implKind == 7 ||
+                site.implKind == 9) {
+                // Instance handle type includes the receiver first.
+                site.implParams.insert(site.implParams.begin(),
+                                       descriptorOf(site.implOwner));
+            }
+            site.implReturn = site.implKind == 8
+                                  ? descriptorOf(site.implOwner)
+                                  : impl.ret;
+            if (site.implKind == 8 && site.implName != "<init>")
+                cp.failHere("REF_newInvokeSpecial impl is not a "
+                            "constructor: " +
+                            site.implOwner + "." + site.implName);
+        }
+        if (site.implParams.size() !=
+            site.captures.size() + sam.params.size())
+            cp.failHere("invokedynamic lambda impl takes " +
+                        std::to_string(site.implParams.size()) +
+                        " arguments but captures + SAM supply " +
+                        std::to_string(site.captures.size() +
+                                       sam.params.size()));
+        planLambdaAccess(host, lookup, plan, site, where);
+    } else if (bsmRef.owner == "java/lang/invoke/StringConcatFactory" &&
+               (bsmRef.name == "makeConcat" ||
+                bsmRef.name == "makeConcatWithConstants")) {
+        site.kind = IndySite::Kind::StringConcat;
+        if (site.resultType != "Ljava/lang/String;")
+            cp.failHere("StringConcatFactory result type " +
+                        site.resultType + " is not String");
+        if (bsmRef.name == "makeConcat") {
+            if (!bsm.arguments.empty())
+                cp.failHere("StringConcatFactory.makeConcat bootstrap "
+                            "must have no arguments");
+            for (size_t i = 0; i < site.captures.size(); ++i)
+                site.recipe.push_back('\x01');
+        } else {
+            if (bsm.arguments.empty())
+                cp.failHere("StringConcatFactory."
+                            "makeConcatWithConstants bootstrap is "
+                            "missing its recipe argument");
+            const Constant& recipeConst = cp.constant(bsm.arguments[0]);
+            if (recipeConst.tag != 8)
+                cp.failHere("string concat recipe argument is not a "
+                            "String constant");
+            site.recipe = cp.utf8(recipeConst.a);
+            for (size_t i = 1; i < bsm.arguments.size(); ++i) {
+                const Constant& c = cp.constant(bsm.arguments[i]);
+                IndySite::ConstArg arg;
+                arg.tag = c.tag;
+                arg.bits = c.bits;
+                if (c.tag == 8)
+                    arg.text = cp.utf8(c.a);
+                else if (c.tag == 7)
+                    arg.text = cp.className(c.a);
+                else if (c.tag != 3 && c.tag != 4 && c.tag != 5 &&
+                         c.tag != 6)
+                    cp.failHere("string concat constant argument tag " +
+                                std::to_string(c.tag) +
+                                " is outside the D8 subset");
+                site.constArgs.push_back(std::move(arg));
+            }
+        }
+        size_t argPlaceholders = 0, constPlaceholders = 0;
+        for (char ch : site.recipe) {
+            if (ch == '\x01') argPlaceholders++;
+            if (ch == '\x02') constPlaceholders++;
+        }
+        if (argPlaceholders != site.captures.size())
+            cp.failHere("string concat recipe has " +
+                        std::to_string(argPlaceholders) +
+                        " argument placeholders for " +
+                        std::to_string(site.captures.size()) +
+                        " arguments");
+        if (constPlaceholders > site.constArgs.size())
+            cp.failHere("string concat recipe has " +
+                        std::to_string(constPlaceholders) +
+                        " constant placeholders for " +
+                        std::to_string(site.constArgs.size()) +
+                        " constants");
+    } else {
+        cp.failHere("invokedynamic bootstrap " + bsmRef.owner + "." +
+                    bsmRef.name + bsmRef.descriptor +
+                    " is outside the D8 subset (only "
+                    "LambdaMetafactory and StringConcatFactory are "
+                    "desugared)");
+    }
+
+    // Dedup identity: everything that shapes the generated code.
+    site.key = site.descriptor + "|" + site.name + "|" +
+               site.samDescriptor + "|" +
+               site.instantiatedDescriptor + "|" +
+               std::to_string(site.implKind) + "|" + site.implOwner +
+               "." + site.implName + site.implDescriptor + "|" +
+               site.recipe;
+    for (const std::string& m : site.markerInterfaces)
+        site.key += "|marker:" + m;
+    for (const std::string& b : site.bridgeDescriptors)
+        site.key += "|bridge:" + b;
+    for (const auto& arg : site.constArgs)
+        site.key += "|const:" + std::to_string(arg.tag) + ":" +
+                    arg.text + ":" + std::to_string(arg.bits);
+    return site;
+}
+
 // --- access flags ------------------------------------------------------------
 
 uint32_t classFlags(uint16_t jvm) {
@@ -111,6 +717,16 @@ uint32_t methodFlags(uint16_t jvm, const std::string& name) {
     uint32_t flags = jvm & (0x0001 | 0x0002 | 0x0004 | 0x0008 | 0x0010 |
                             0x0020 | 0x0040 | 0x0080 | 0x0100 | 0x0400 |
                             0x0800 | 0x1000);
+    if (jvm & 0x0020) {
+        // DEX ACC_SYNCHRONIZED (0x20) is only allowed on native
+        // methods; on a non-native method ART strips bit 5 as a
+        // hiddenapi encoding and the lock is silently lost.
+        // Declared-synchronized carries the reflection-visible
+        // modifier, and convertMethod emits the monitor-enter /
+        // monitor-exit pair around the body (the D8 shape).
+        flags |= 0x20000;
+        if (!(jvm & 0x0100)) flags &= ~0x0020u;
+    }
     if (name == "<init>" || name == "<clinit>") flags |= 0x10000;
     return flags;
 }
@@ -162,6 +778,7 @@ struct Instr {
 struct MethodCtx {
     const ClassFile& cls;
     const ClassMethod& method;
+    const ClassPlan* plan = nullptr;
     // class.method descriptor, for diagnostics; built lazily --
     // most methods never fail, and the string heap-allocated
     // once per method on the cold path.
@@ -362,6 +979,9 @@ void decode(const MethodCtx& ctx, const std::vector<uint8_t>& code,
                 ctx.failAt(pc, "invokeinterface fourth operand byte nonzero");
         } else if (op == 0xba) {  // invokedynamic
             need(5); in.length = 5; in.operand = u2(pc + 1);
+            if (code[pc + 3] != 0 || code[pc + 4] != 0)
+                ctx.failAt(pc, "invokedynamic trailing operand bytes "
+                               "nonzero");
         } else if (op == 0xbc) {  // newarray
             need(2); in.length = 2; in.operand = code[pc + 1];
         } else if ((op >= 0x15 && op <= 0x19) ||  // xload
@@ -445,8 +1065,15 @@ void decode(const MethodCtx& ctx, const std::vector<uint8_t>& code,
 // Subset violations are errors wherever they appear, even in dead code.
 void checkSubset(const MethodCtx& ctx, const Instr& in) {
     switch (in.op) {
-        case 0xba:
-            ctx.failAt(in.pc, "invokedynamic (0xba) is outside the D8 subset");
+        case 0xba: {
+            // Resolved (and bootstrap-checked) in the class plan;
+            // a site missing there means the plan was not built.
+            if (!ctx.plan ||
+                !ctx.plan->siteByCp.count(uint16_t(in.operand)))
+                ctx.failAt(in.pc, "invokedynamic site was not "
+                                  "resolved by the desugar plan");
+            break;
+        }
         case 0xa8: case 0xc9:
             ctx.failAt(in.pc, "jsr is outside the D8 subset");
         case 0xa9:
@@ -745,6 +1372,12 @@ bool stackEffect(const MethodCtx& ctx, const Instr& in,
     } else if (op == 0xb5) {  // putfield
         pop(kindOfDescriptor(ctx.ref(uint16_t(in.operand), in.pc).descriptor));
         pop(Kind::Ref);
+    } else if (op == 0xba) {  // invokedynamic (desugared)
+        const IndySite& site =
+            ctx.plan->sites[ctx.plan->siteByCp.at(uint16_t(in.operand))];
+        for (size_t i = site.captures.size(); i-- > 0;)
+            pop(kindOfDescriptor(site.captures[i]));
+        push(kindOfDescriptor(site.resultType));
     } else if (op >= 0xb6 && op <= 0xb9) {  // invoke*
         auto ref = ctx.ref(uint16_t(in.operand), in.pc);
         ParamKinds kinds = paramKinds(ref.descriptor, ctx);
@@ -1497,6 +2130,158 @@ void emitInstr(Emitter& em, const Instr& in, const Kind* stack, int depth) {
         }
         return;
     }
+    if (op == 0xba) {  // invokedynamic (desugared)
+        const IndySite& site =
+            ctx.plan->sites[ctx.plan->siteByCp.at(uint16_t(in.operand))];
+        int captureWords = 0;
+        for (const std::string& capture : site.captures)
+            captureWords += typeWidth(capture);
+        int baseSlot = depth - captureWords;
+        int staging = layout.stagingBase();
+        if (site.kind == IndySite::Kind::Lambda) {
+            // Stage captures first: the result slot is the first
+            // capture slot, so it is only overwritten afterwards.
+            int offset = 1, slot = baseSlot;
+            for (const std::string& capture : site.captures) {
+                em.moveReg(staging + offset, slotReg(slot),
+                           kindOfDescriptor(capture));
+                offset += typeWidth(capture);
+                slot += typeWidth(capture);
+            }
+            int dst = slotReg(baseSlot);
+            em.checkReg8(dst, in.pc, "new-instance (lambda)");
+            em.emit(uint16_t(0x22 | (dst << 8)));  // new-instance
+            em.fixup(dex::DexRefFixup::Kind::Type, "", "",
+                     descriptorOf(site.syntheticName));
+            em.moveReg(staging, dst, Kind::Ref);
+            std::string ctorDesc = "(";
+            for (const std::string& capture : site.captures)
+                ctorDesc += capture;
+            ctorDesc += ")V";
+            em.emit(uint16_t(0x76 | ((1 + captureWords) << 8)));
+            em.fixup(dex::DexRefFixup::Kind::Method,
+                     descriptorOf(site.syntheticName), "<init>",
+                     ctorDesc);
+            em.emit(uint16_t(staging));
+            return;
+        }
+        // String concat: StringBuilder chain in the extra area
+        // (builder + one constant temp), arguments staged per append.
+        int builder = layout.extraBase();
+        int temp = builder + 1;
+        em.checkReg8(builder, in.pc, "string concat builder");
+        em.checkReg8(temp, in.pc, "string concat temp");
+        auto appendCall = [&](const std::string& appendDesc) {
+            em.emit(uint16_t(0x74 | ((paramWords(appendDesc, ctx) + 1) << 8)));  // invoke-virtual/range
+            em.fixup(dex::DexRefFixup::Kind::Method,
+                     "Ljava/lang/StringBuilder;", "append", appendDesc);
+            em.emit(uint16_t(staging));
+            em.emit(uint16_t(0x0c | (builder << 8)));  // move-result-object
+        };
+        auto stageBuilder = [&]() {
+            em.moveReg(staging, builder, Kind::Ref);
+        };
+        em.emit(uint16_t(0x22 | (builder << 8)));  // new-instance
+        em.fixup(dex::DexRefFixup::Kind::Type, "", "",
+                 "Ljava/lang/StringBuilder;");
+        stageBuilder();
+        em.emit(uint16_t(0x76 | (1 << 8)));  // invoke-direct/range
+        em.fixup(dex::DexRefFixup::Kind::Method,
+                 "Ljava/lang/StringBuilder;", "<init>", "()V");
+        em.emit(uint16_t(staging));
+        size_t argIndex = 0, constIndex = 0;
+        int argSlot = baseSlot;
+        size_t pos = 0;
+        while (pos < site.recipe.size()) {
+            char ch = site.recipe[pos];
+            if (ch == '\x01') {
+                const std::string& type = site.captures[argIndex++];
+                stageBuilder();
+                em.moveReg(staging + 1, slotReg(argSlot),
+                           kindOfDescriptor(type));
+                argSlot += typeWidth(type);
+                std::string appendDesc;
+                if (type == "Z") appendDesc = "(Z)Ljava/lang/StringBuilder;";
+                else if (type == "C") appendDesc = "(C)Ljava/lang/StringBuilder;";
+                else if (type == "B" || type == "S" || type == "I")
+                    appendDesc = "(I)Ljava/lang/StringBuilder;";
+                else if (type == "J") appendDesc = "(J)Ljava/lang/StringBuilder;";
+                else if (type == "F") appendDesc = "(F)Ljava/lang/StringBuilder;";
+                else if (type == "D") appendDesc = "(D)Ljava/lang/StringBuilder;";
+                else if (type == "Ljava/lang/String;")
+                    appendDesc =
+                        "(Ljava/lang/String;)Ljava/lang/StringBuilder;";
+                else
+                    // String.valueOf(Object) semantics for every
+                    // other reference type (arrays included).
+                    appendDesc =
+                        "(Ljava/lang/Object;)Ljava/lang/StringBuilder;";
+                appendCall(appendDesc);
+                pos++;
+            } else if (ch == '\x02') {
+                const IndySite::ConstArg& arg =
+                    site.constArgs[constIndex++];
+                stageBuilder();
+                std::string appendDesc;
+                if (arg.tag == 8) {
+                    em.emit(uint16_t(0x1a | (temp << 8)));
+                    em.fixup(dex::DexRefFixup::Kind::String, "",
+                             arg.text, "");
+                    em.moveReg(staging + 1, temp, Kind::Ref);
+                    appendDesc =
+                        "(Ljava/lang/String;)Ljava/lang/StringBuilder;";
+                } else if (arg.tag == 7) {
+                    em.emit(uint16_t(0x1c | (temp << 8)));  // const-class
+                    em.fixup(dex::DexRefFixup::Kind::Type, "", "",
+                             descriptorOf(arg.text));
+                    em.moveReg(staging + 1, temp, Kind::Ref);
+                    appendDesc =
+                        "(Ljava/lang/Object;)Ljava/lang/StringBuilder;";
+                } else if (arg.tag == 3) {
+                    em.constInt(temp, int32_t(uint32_t(arg.bits)), in.pc);
+                    em.moveReg(staging + 1, temp, Kind::Int);
+                    appendDesc = "(I)Ljava/lang/StringBuilder;";
+                } else if (arg.tag == 4) {
+                    em.constInt(temp, int32_t(uint32_t(arg.bits)), in.pc);
+                    em.moveReg(staging + 1, temp, Kind::Float);
+                    appendDesc = "(F)Ljava/lang/StringBuilder;";
+                } else if (arg.tag == 5) {
+                    em.constWide(temp, arg.bits, in.pc);
+                    em.moveReg(staging + 1, temp, Kind::Long);
+                    appendDesc = "(J)Ljava/lang/StringBuilder;";
+                } else {  // tag 6 double
+                    em.constWide(temp, arg.bits, in.pc);
+                    em.moveReg(staging + 1, temp, Kind::Double);
+                    appendDesc = "(D)Ljava/lang/StringBuilder;";
+                }
+                appendCall(appendDesc);
+                pos++;
+            } else {
+                size_t end = pos;
+                while (end < site.recipe.size() &&
+                       site.recipe[end] != '\x01' &&
+                       site.recipe[end] != '\x02')
+                    end++;
+                stageBuilder();
+                em.emit(uint16_t(0x1a | (temp << 8)));  // const-string
+                em.fixup(dex::DexRefFixup::Kind::String, "",
+                         site.recipe.substr(pos, end - pos), "");
+                em.moveReg(staging + 1, temp, Kind::Ref);
+                appendCall("(Ljava/lang/String;)Ljava/lang/StringBuilder;");
+                pos = end;
+            }
+        }
+        stageBuilder();
+        em.emit(uint16_t(0x74 | (1 << 8)));  // invoke-virtual/range
+        em.fixup(dex::DexRefFixup::Kind::Method,
+                 "Ljava/lang/StringBuilder;", "toString",
+                 "()Ljava/lang/String;");
+        em.emit(uint16_t(staging));
+        int dst = slotReg(baseSlot);
+        em.checkReg8(dst, in.pc, "move-result (string concat)");
+        em.emit(uint16_t(0x0c | (dst << 8)));  // move-result-object
+        return;
+    }
     if (op >= 0xb6 && op <= 0xb9) {  // invoke*
         auto ref = ctx.ref(uint16_t(in.operand), in.pc);
         ParamKinds kinds = paramKinds(ref.descriptor, ctx);
@@ -1704,13 +2489,524 @@ void emitInstr(Emitter& em, const Instr& in, const Kind* stack, int depth) {
                           " is outside the D8 subset");
 }
 
+
+// --- synthetic lambda class + host accessor generation -------------------------
+
+struct SynthCode {
+    std::vector<uint16_t> code;
+    std::vector<dex::DexRefFixup> fixups;
+    std::string where;
+    void emit(uint16_t unit) { code.push_back(unit); }
+    void fixup(dex::DexRefFixup::Kind kind, const std::string& owner,
+               const std::string& name, const std::string& descriptor) {
+        dex::DexRefFixup f;
+        f.kind = kind;
+        f.codeUnitOffset = uint32_t(code.size());
+        f.owner = owner;
+        f.name = name;
+        f.descriptor = descriptor;
+        fixups.push_back(std::move(f));
+        emit(0);
+    }
+    void checkReg8(int reg, const char* what) const {
+        if (reg < 0 || reg > 255)
+            fail(where + ": lambda synthetic " + what + " register " +
+                 std::to_string(reg) +
+                 " exceeds the 8-bit DEX field (outside the D8 subset)");
+    }
+    void moveReg(int dst, int src, Kind kind) {
+        if (dst == src) return;
+        uint8_t base = kind == Kind::Long || kind == Kind::Double
+                           ? 0x04
+                           : kind == Kind::Ref ? 0x07 : 0x01;
+        if (dst <= 15 && src <= 15) {
+            emit(uint16_t(base | (dst << 8) | (src << 12)));
+        } else if (dst <= 255) {
+            emit(uint16_t((base + 1) | (dst << 8)));
+            emit(uint16_t(src));
+        } else {
+            emit(uint16_t(base + 2));
+            emit(uint16_t(dst));
+            emit(uint16_t(src));
+        }
+    }
+    void constInt(int dst, int32_t value) {
+        checkReg8(dst, "const");
+        if (dst <= 15 && value >= -8 && value <= 7) {
+            emit(uint16_t(0x12 | (dst << 8) | ((value & 0xF) << 12)));
+        } else if (value >= -32768 && value <= 32767) {
+            emit(uint16_t(0x13 | (dst << 8)));
+            emit(uint16_t(value));
+        } else {
+            emit(uint16_t(0x14 | (dst << 8)));
+            emit(uint16_t(uint32_t(value) & 0xFFFF));
+            emit(uint16_t(uint32_t(value) >> 16));
+        }
+    }
+    void invokeRange(uint8_t op, int argWords, int firstReg,
+                     const std::string& ownerDesc,
+                     const std::string& name,
+                     const std::string& descriptor) {
+        if (argWords > 255)
+            fail(where + ": lambda synthetic invoke argument words " +
+                 std::to_string(argWords) + " exceed 255");
+        emit(uint16_t(op | (argWords << 8)));
+        fixup(dex::DexRefFixup::Kind::Method, ownerDesc, name,
+              descriptor);
+        emit(uint16_t(firstReg));
+    }
+    void moveResult(int dst, const std::string& type) {
+        checkReg8(dst, "move-result");
+        Kind kind = kindOfDescriptor(type);
+        uint8_t op = kind == Kind::Long || kind == Kind::Double
+                         ? 0x0b
+                         : kind == Kind::Ref ? 0x0c : 0x0a;
+        emit(uint16_t(op | (dst << 8)));
+    }
+    void returnValue(int reg, const std::string& type) {
+        if (type == "V") {
+            emit(0x000e);  // return-void
+            return;
+        }
+        checkReg8(reg, "return");
+        Kind kind = kindOfDescriptor(type);
+        uint8_t op = kind == Kind::Long || kind == Kind::Double
+                         ? 0x10
+                         : kind == Kind::Ref ? 0x11 : 0x0f;
+        emit(uint16_t(op | (reg << 8)));
+    }
+    // iget/iput family (22c, 4-bit registers) with scratch fallback.
+    // scratch0/scratch1 must not hold live values.
+    void fieldAccess(bool isGet, bool isStatic, int valueReg,
+                     int objectReg, const std::string& ownerDesc,
+                     const std::string& name,
+                     const std::string& fieldType, int scratch0,
+                     int scratch1) {
+        Kind kind = kindOfDescriptor(fieldType);
+        int variant = kind == Kind::Long || kind == Kind::Double ? 1
+                      : kind == Kind::Ref ? 2
+                      : fieldType == "Z" ? 3
+                      : fieldType == "B" ? 4
+                      : fieldType == "C" ? 5
+                      : fieldType == "S" ? 6 : 0;
+        if (isStatic) {
+            checkReg8(valueReg, "static field access");
+            emit(uint16_t(((isGet ? 0x60 : 0x67) + variant) |
+                          (valueReg << 8)));
+            fixup(dex::DexRefFixup::Kind::Field, ownerDesc, name,
+                  fieldType);
+            return;
+        }
+        int dexObject = objectReg;
+        if (dexObject > 15) {
+            moveReg(scratch0, objectReg, Kind::Ref);
+            dexObject = scratch0;
+        }
+        int dexValue = valueReg;
+        bool valueViaScratch = dexValue > 15;
+        if (valueViaScratch && !isGet)
+            moveReg(scratch1, valueReg, kind);
+        if (valueViaScratch) dexValue = scratch1;
+        emit(uint16_t(((isGet ? 0x52 : 0x59) + variant) |
+                      (dexValue << 8) | (dexObject << 12)));
+        fixup(dex::DexRefFixup::Kind::Field, ownerDesc, name,
+              fieldType);
+        if (valueViaScratch && isGet)
+            moveReg(valueReg, scratch1, kind);
+    }
+    void checkCast(int reg, const std::string& typeDesc) {
+        checkReg8(reg, "check-cast");
+        emit(uint16_t(0x1f | (reg << 8)));
+        fixup(dex::DexRefFixup::Kind::Type, "", "", typeDesc);
+    }
+};
+
+// LambdaMetafactory type adaptation for one value: identity,
+// reference cast, primitive conversion, boxing, unboxing.
+// convBase is a 2-register conversion staging area.
+void adaptValue(SynthCode& sc, int srcReg, const std::string& srcType,
+                int dstReg, const std::string& dstType, int convBase) {
+    if (srcType == dstType) {
+        sc.moveReg(dstReg, srcReg, kindOfDescriptor(srcType));
+        return;
+    }
+    bool srcRef = isRefType(srcType), dstRef = isRefType(dstType);
+    if (srcRef && dstRef) {
+        sc.moveReg(dstReg, srcReg, Kind::Ref);
+        if (dstType != "Ljava/lang/Object;")
+            sc.checkCast(dstReg, dstType);
+        return;
+    }
+    auto wrapperOf = [](const std::string& prim) -> std::string {
+        if (prim == "Z") return "Ljava/lang/Boolean;";
+        if (prim == "B") return "Ljava/lang/Byte;";
+        if (prim == "C") return "Ljava/lang/Character;";
+        if (prim == "S") return "Ljava/lang/Short;";
+        if (prim == "I") return "Ljava/lang/Integer;";
+        if (prim == "J") return "Ljava/lang/Long;";
+        if (prim == "F") return "Ljava/lang/Float;";
+        return "Ljava/lang/Double;";
+    };
+    if (!srcRef && dstRef) {  // boxing
+        std::string wrapper = wrapperOf(srcType);
+        sc.moveReg(convBase, srcReg, kindOfDescriptor(srcType));
+        sc.invokeRange(0x77, typeWidth(srcType), convBase, wrapper,
+                       "valueOf", "(" + srcType + ")" + wrapper);
+        sc.moveResult(dstReg, wrapper);
+        if (dstType != wrapper && dstType != "Ljava/lang/Object;")
+            sc.checkCast(dstReg, dstType);
+        return;
+    }
+    if (srcRef && !dstRef) {  // unboxing
+        std::string wrapper = wrapperOf(dstType);
+        const char* valueMethod =
+            dstType == "Z" ? "booleanValue"
+            : dstType == "B" ? "byteValue"
+            : dstType == "C" ? "charValue"
+            : dstType == "S" ? "shortValue"
+            : dstType == "I" ? "intValue"
+            : dstType == "J" ? "longValue"
+            : dstType == "F" ? "floatValue"
+                             : "doubleValue";
+        sc.moveReg(convBase, srcReg, Kind::Ref);
+        sc.checkCast(convBase, wrapper);
+        sc.invokeRange(0x74, 1, convBase, wrapper, valueMethod,
+                       "()" + dstType);
+        sc.moveResult(dstReg, dstType);
+        return;
+    }
+    // Primitive to primitive.
+    auto category = [](const std::string& t) {
+        return t == "J" ? 'J' : t == "F" ? 'F' : t == "D" ? 'D' : 'I';
+    };
+    char from = category(srcType), to = category(dstType);
+    if (from == to) {
+        // int-family narrowing to byte/char/short; boolean is a
+        // plain int move (values are 0/1 by construction).
+        if (dstType == "B" || dstType == "C" || dstType == "S") {
+            uint8_t op = dstType == "B" ? 0x8d
+                         : dstType == "C" ? 0x8e : 0x8f;
+            if (dstReg <= 15 && srcReg <= 15) {
+                sc.emit(uint16_t(op | (dstReg << 8) | (srcReg << 12)));
+            } else {
+                sc.moveReg(convBase, srcReg, Kind::Int);
+                sc.emit(uint16_t(op | (convBase << 8) |
+                                 (convBase << 12)));
+                sc.moveReg(dstReg, convBase, Kind::Int);
+            }
+        } else {
+            sc.moveReg(dstReg, srcReg, Kind::Int);
+        }
+        return;
+    }
+    uint8_t op = 0;
+    if (from == 'I' && to == 'J') op = 0x81;
+    else if (from == 'I' && to == 'F') op = 0x82;
+    else if (from == 'I' && to == 'D') op = 0x83;
+    else if (from == 'J' && to == 'I') op = 0x84;
+    else if (from == 'J' && to == 'F') op = 0x85;
+    else if (from == 'J' && to == 'D') op = 0x86;
+    else if (from == 'F' && to == 'I') op = 0x87;
+    else if (from == 'F' && to == 'J') op = 0x88;
+    else if (from == 'F' && to == 'D') op = 0x89;
+    else if (from == 'D' && to == 'I') op = 0x8a;
+    else if (from == 'D' && to == 'J') op = 0x8b;
+    else if (from == 'D' && to == 'F') op = 0x8c;
+    if (dstReg <= 15 && srcReg <= 15) {
+        sc.emit(uint16_t(op | (dstReg << 8) | (srcReg << 12)));
+    } else {
+        sc.moveReg(convBase, srcReg, kindOfDescriptor(srcType));
+        sc.emit(uint16_t(op | (convBase << 8) | (convBase << 12)));
+        sc.moveReg(dstReg, convBase, kindOfDescriptor(dstType));
+    }
+}
+
+std::string accessorDescriptor(const IndySite& site) {
+    std::string desc = "(";
+    for (const std::string& param : site.implParams) desc += param;
+    desc += ")" + site.implReturn;
+    return desc;
+}
+
+// Host accessor for impls the synthetic class cannot reach
+// (super-method / protected). Static, package-private synthetic;
+// its parameters are the already-adapted impl arguments.
+dex::DexMethod makeAccessor(const ClassFile& host,
+                            const IndySite& site) {
+    dex::DexMethod out;
+    out.name = site.accessorName;
+    out.descriptor = accessorDescriptor(site);
+    out.accessFlags = 0x0008 | 0x1000;  // static synthetic
+    SynthCode sc;
+    sc.where = host.binaryName + "." + site.accessorName;
+    int insWords = 0;
+    for (const std::string& param : site.implParams)
+        insWords += typeWidth(param);
+    bool field = site.implKind >= 1 && site.implKind <= 4;
+    bool ctor = site.implKind == 8;
+    int stagingWords = ctor ? insWords + 1 : 0;
+    int tempWords = 2;
+    int paramsBase = stagingWords + tempWords;
+    int registers = paramsBase + insWords;
+    if (registers > 255)
+        fail(sc.where + ": lambda accessor register count " +
+             std::to_string(registers) +
+             " exceeds the 8-bit DEX field (outside the D8 subset)");
+    out.registersSize = uint16_t(registers);
+    out.insSize = uint16_t(insWords);
+    out.outsSize = uint16_t(std::max(stagingWords, insWords));
+    int result = stagingWords;  // temp pair
+    int scratch0 = result, scratch1 = result + 1;
+    std::string ownerDesc = descriptorOf(site.implOwner);
+    if (ctor) {
+        int offset = 1, slot = paramsBase;
+        for (const std::string& param : site.implParams) {
+            sc.moveReg(offset, slot, kindOfDescriptor(param));
+            offset += typeWidth(param);
+            slot += typeWidth(param);
+        }
+        sc.checkReg8(0, "new-instance");
+        sc.emit(uint16_t(0x22));  // new-instance v0
+        sc.fixup(dex::DexRefFixup::Kind::Type, "", "", ownerDesc);
+        sc.invokeRange(0x76, insWords + 1, 0, ownerDesc, "<init>",
+                       site.implDescriptor);
+        sc.returnValue(0, site.implReturn);
+    } else if (field) {
+        bool isStatic = site.implKind == 2 || site.implKind == 4;
+        bool isSetter = site.implKind == 3 || site.implKind == 4;
+        if (isSetter) {
+            int valueReg = paramsBase + (isStatic ? 0 : 1);
+            sc.fieldAccess(false, isStatic, valueReg, paramsBase,
+                           ownerDesc, site.implName,
+                           site.implDescriptor, scratch0, scratch1);
+            sc.returnValue(0, "V");
+        } else {
+            sc.fieldAccess(true, isStatic, result, paramsBase,
+                           ownerDesc, site.implName,
+                           site.implDescriptor, scratch0, scratch1);
+            sc.returnValue(result, site.implReturn);
+        }
+    } else {
+        uint8_t op = site.implKind == 5 ? 0x74
+                     : site.implKind == 6 ? 0x77
+                     : site.implKind == 9 ? 0x78
+                                          : 0x75;  // special -> super
+        sc.invokeRange(op, insWords, paramsBase, ownerDesc,
+                       site.implName, site.implDescriptor);
+        if (site.implReturn != "V") sc.moveResult(result,
+                                                  site.implReturn);
+        sc.returnValue(result, site.implReturn);
+    }
+    out.code = std::move(sc.code);
+    out.fixups = std::move(sc.fixups);
+    return out;
+}
+
+dex::DexClass makeLambdaClass(const ClassFile& host,
+                              const IndySite& site) {
+    dex::DexClass out;
+    out.binaryName = site.syntheticName;
+    out.superName = "java/lang/Object";
+    out.interfaces.push_back(binaryOfType(site.resultType));
+    for (const std::string& marker : site.markerInterfaces)
+        if (marker != out.interfaces[0]) out.interfaces.push_back(marker);
+    out.accessFlags = 0x0001 | 0x0010 | 0x1000;  // public final synthetic
+    out.sourceFile = host.sourceFile;
+    std::string where = host.binaryName + " lambda " + site.name +
+                        site.descriptor;
+    for (size_t i = 0; i < site.captures.size(); ++i) {
+        dex::DexField field;
+        field.name = "f$" + std::to_string(i);
+        field.type = site.captures[i];
+        field.accessFlags = 0x0002 | 0x0010 | 0x1000;
+        out.fields.push_back(field);
+    }
+    // Constructor: super(), then store captures.
+    {
+        dex::DexMethod ctor;
+        ctor.name = "<init>";
+        ctor.descriptor = "(";
+        for (const std::string& capture : site.captures)
+            ctor.descriptor += capture;
+        ctor.descriptor += ")V";
+        ctor.accessFlags = 0x0001 | 0x1000 | 0x10000;
+        SynthCode sc;
+        sc.where = where;
+        int captureWords = 0;
+        for (const std::string& capture : site.captures)
+            captureWords += typeWidth(capture);
+        int paramsBase = 3;  // staging v0, scratch v1/v2
+        int registers = paramsBase + 1 + captureWords;
+        if (registers > 255)
+            fail(where + ": lambda synthetic register count exceeds "
+                         "the 8-bit DEX field (outside the D8 subset)");
+        ctor.registersSize = uint16_t(registers);
+        ctor.insSize = uint16_t(1 + captureWords);
+        ctor.outsSize = 1;
+        int thisReg = paramsBase;
+        sc.moveReg(0, thisReg, Kind::Ref);
+        sc.invokeRange(0x76, 1, 0, "Ljava/lang/Object;", "<init>",
+                       "()V");
+        int slot = thisReg + 1;
+        for (size_t i = 0; i < site.captures.size(); ++i) {
+            sc.fieldAccess(false, false, slot, thisReg,
+                           descriptorOf(site.syntheticName),
+                           "f$" + std::to_string(i), site.captures[i],
+                           1, 2);
+            slot += typeWidth(site.captures[i]);
+        }
+        sc.returnValue(0, "V");
+        ctor.code = std::move(sc.code);
+        ctor.fixups = std::move(sc.fixups);
+        out.methods.push_back(std::move(ctor));
+    }
+    // SAM method plus bridge/instantiated variants.
+    std::vector<std::pair<std::string, bool>> variants;
+    variants.emplace_back(site.samDescriptor, false);
+    if (site.instantiatedDescriptor != site.samDescriptor)
+        variants.emplace_back(site.instantiatedDescriptor, true);
+    for (const std::string& bridge : site.bridgeDescriptors)
+        if (bridge != site.samDescriptor &&
+            bridge != site.instantiatedDescriptor)
+            variants.emplace_back(bridge, true);
+    for (const auto& [descriptor, isBridge] : variants) {
+        DescriptorParts sam = splitDescriptor(descriptor, where);
+        dex::DexMethod method;
+        method.name = site.name;
+        method.descriptor = descriptor;
+        method.accessFlags =
+            0x0001 | (isBridge ? (0x0040 | 0x1000) : 0);
+        SynthCode sc;
+        sc.where = where;
+        bool field = site.implKind >= 1 && site.implKind <= 4;
+        bool ctor = site.implKind == 8 && site.accessorName.empty();
+        int implWords = 0;
+        for (const std::string& param : site.implParams)
+            implWords += typeWidth(param);
+        int stagingWords = implWords + (ctor ? 1 : 0);
+        int convBase = stagingWords;
+        int result = convBase + 2;
+        int scratch0 = result + 2, scratch1 = scratch0 + 1;
+        int paramsBase = scratch1 + 1;
+        int paramWords = 1;
+        for (const std::string& param : sam.params)
+            paramWords += typeWidth(param);
+        int registers = paramsBase + paramWords;
+        if (registers > 255)
+            fail(where + ": lambda synthetic register count exceeds "
+                         "the 8-bit DEX field (outside the D8 subset)");
+        method.registersSize = uint16_t(registers);
+        method.insSize = uint16_t(paramWords);
+        method.outsSize = uint16_t(std::max(stagingWords, 2));
+        int thisReg = paramsBase;
+        // Fill the impl argument staging: captures from fields,
+        // then SAM arguments, each adapted to the impl type.
+        int stagingOffset = ctor ? 1 : 0;
+        int samSlot = thisReg + 1;
+        for (size_t i = 0; i < site.implParams.size(); ++i) {
+            std::string srcType;
+            int srcReg;
+            if (i < site.captures.size()) {
+                srcType = site.captures[i];
+                srcReg = result;  // temp pair, reused per argument
+                sc.fieldAccess(true, false, srcReg, thisReg,
+                               descriptorOf(site.syntheticName),
+                               "f$" + std::to_string(i), srcType,
+                               scratch0, scratch1);
+            } else {
+                size_t samIndex = i - site.captures.size();
+                srcType = sam.params[samIndex];
+                srcReg = samSlot;
+                samSlot += typeWidth(srcType);
+            }
+            adaptValue(sc, srcReg, srcType, stagingOffset,
+                       site.implParams[i], convBase);
+            stagingOffset += typeWidth(site.implParams[i]);
+        }
+        std::string ownerDesc = descriptorOf(site.implOwner);
+        bool haveResult = false;
+        if (!site.accessorName.empty()) {
+            sc.invokeRange(0x77, implWords, 0,
+                           descriptorOf(host.binaryName),
+                           site.accessorName,
+                           accessorDescriptor(site));
+            if (site.implReturn != "V" && sam.ret != "V") {
+                sc.moveResult(result, site.implReturn);
+                haveResult = true;
+            }
+        } else if (ctor) {
+            sc.checkReg8(0, "new-instance");
+            sc.emit(uint16_t(0x22));  // new-instance v0
+            sc.fixup(dex::DexRefFixup::Kind::Type, "", "", ownerDesc);
+            sc.invokeRange(0x76, implWords + 1, 0, ownerDesc,
+                           "<init>", site.implDescriptor);
+            if (sam.ret != "V") {
+                sc.moveReg(result, 0, Kind::Ref);
+                haveResult = true;
+            }
+        } else if (field) {
+            bool isStatic = site.implKind == 2 || site.implKind == 4;
+            bool isSetter = site.implKind == 3 || site.implKind == 4;
+            if (isSetter) {
+                int valueReg = isStatic ? 0 : 1;
+                sc.fieldAccess(false, isStatic, valueReg, 0, ownerDesc,
+                               site.implName, site.implDescriptor,
+                               scratch0, scratch1);
+            } else {
+                sc.fieldAccess(true, isStatic, result, 0, ownerDesc,
+                               site.implName, site.implDescriptor,
+                               scratch0, scratch1);
+                haveResult = sam.ret != "V";
+            }
+        } else {
+            sc.invokeRange(site.directInvokeOp, implWords, 0, ownerDesc,
+                           site.implName, site.implDescriptor);
+            if (site.implReturn != "V" && sam.ret != "V") {
+                sc.moveResult(result, site.implReturn);
+                haveResult = true;
+            }
+        }
+        if (sam.ret == "V") {
+            sc.returnValue(0, "V");
+        } else if (!haveResult) {
+            // Impl returns void but the SAM returns a value:
+            // LambdaMetafactory supplies the default value.
+            sc.constInt(result, 0);
+            sc.returnValue(result, sam.ret);
+        } else {
+            adaptValue(sc, result, site.implReturn, result, sam.ret,
+                       convBase);
+            sc.returnValue(result, sam.ret);
+        }
+        method.code = std::move(sc.code);
+        method.fixups = std::move(sc.fixups);
+        out.methods.push_back(std::move(method));
+    }
+    return out;
+}
+
 // --- method / class conversion ---------------------------------------------------
 
-dex::DexMethod convertMethod(const ClassFile& cls, const ClassMethod& method) {
+dex::DexMethod convertMethod(const ClassFile& cls, const ClassMethod& method,
+                             const ClassPlan& plan) {
     dex::DexMethod out;
     out.name = method.name;
     out.descriptor = method.descriptor;
     out.accessFlags = methodFlags(method.accessFlags, method.name);
+    if (plan.widenMethods.count({method.name, method.descriptor})) {
+        // Private impl of a desugared lambda: widen so the synthetic
+        // class (same package) can reach it. Instance methods also
+        // become final, preserving the non-virtual dispatch the
+        // invokespecial impl handle had; a private interface method
+        // widens to public (interface methods have no package form).
+        out.accessFlags &= ~0x0002u;
+        out.accessFlags |= 0x1000;
+        if (cls.accessFlags & 0x0200)
+            out.accessFlags |= 0x0001;
+        else if (!(method.accessFlags & 0x0008) &&
+                 method.name != "<init>")
+            out.accessFlags |= 0x0010;
+    }
     out.annotations = method.annotations;
     addSignatureAnnotation(out.annotations, method.signature);
     if (!method.exceptions.empty()) {
@@ -1723,7 +3019,7 @@ dex::DexMethod convertMethod(const ClassFile& cls, const ClassMethod& method) {
             systemAnnotation("Ldalvik/annotation/Throws;", {{"value", v}}));
     }
     out.parameterAnnotations = method.parameterAnnotations;
-    MethodCtx ctx{cls, method};
+    MethodCtx ctx{cls, method, &plan};
     ParamKinds params = paramKinds(method.descriptor, ctx);
     if (out.parameterAnnotations.size() < params.size())
         out.parameterAnnotations.resize(params.size());
@@ -1758,6 +3054,41 @@ dex::DexMethod convertMethod(const ClassFile& cls, const ClassMethod& method) {
         }
         if (in.op == 0xc5)
             layout.extraWords = std::max(layout.extraWords, 3 * in.operand2);
+        if (in.op == 0xba && ctx.plan) {
+            const IndySite& site = ctx.plan->sites[ctx.plan->siteByCp.at(
+                uint16_t(in.operand))];
+            if (site.kind == IndySite::Kind::Lambda) {
+                int words = 1;
+                for (const std::string& capture : site.captures)
+                    words += typeWidth(capture);
+                layout.stagingWords =
+                    std::max(layout.stagingWords, words);
+            } else {
+                // builder + widest append argument; builder and a
+                // constant temp live in the extra area.
+                layout.stagingWords = std::max(layout.stagingWords, 3);
+                layout.extraWords = std::max(layout.extraWords, 2);
+            }
+        }
+    }
+    // Synchronized non-native method: the lock lives in its own
+    // extra-area slot past every string-concat / multianewarray
+    // temporary, for the whole body. One stack slot is reserved
+    // for the catch-all handler's move-exception.
+    bool syncMethod = (method.accessFlags & 0x0020) &&
+                      !(method.accessFlags & 0x0100);
+    int lockReg = -1;
+    uint32_t syncBodyStart = 0, syncHandlerAddr = 0;
+    if (syncMethod) {
+        if (method.accessFlags & 0x0400)
+            ctx.failAt(0, "abstract synchronized method is outside "
+                          "the D8 subset");
+        if (method.name == "<init>" || method.name == "<clinit>")
+            ctx.failAt(0, "synchronized constructor/class "
+                          "initializer is outside the D8 subset");
+        layout.stackWords = std::max(layout.stackWords, 1);
+        layout.extraWords += 1;
+        lockReg = layout.extraBase() + layout.extraWords - 1;
     }
     if (layout.total() > 65535)
         ctx.failAt(0, "register count exceeds DEX limit");
@@ -1801,6 +3132,22 @@ dex::DexMethod convertMethod(const ClassFile& cls, const ClassMethod& method) {
             std::fill(em.payloadAddr, em.payloadAddr + codeSize,
                       kNoAddr);
         em.payloads.clear();
+        if (syncMethod) {
+            // Lock prologue: `this` for an instance method, the
+            // declaring Class object for a static one. Branch
+            // targets keep landing on body instructions (addr[]
+            // is filled below), never back on the prologue.
+            em.checkReg8(lockReg, 0, "synchronized lock");
+            if (isStatic) {
+                em.emit(uint16_t(0x1c | (lockReg << 8)));
+                em.fixup(dex::DexRefFixup::Kind::Type, "", "",
+                         descriptorOf(cls.binaryName));
+            } else {
+                em.moveReg(lockReg, layout.insBase(), Kind::Ref);
+            }
+            em.emit(uint16_t(0x1d | (lockReg << 8)));  // monitor-enter
+            syncBodyStart = em.here();
+        }
         for (const Instr& in : instrs) {
             em.addr[in.pc] = em.here();
             if (!sim.reachable(in.pc)) {
@@ -1817,6 +3164,8 @@ dex::DexMethod convertMethod(const ClassFile& cls, const ClassMethod& method) {
                 em.checkReg8(reg, in.pc, "move-exception");
                 em.emit(uint16_t(0x0d | (reg << 8)));
             }
+            if (syncMethod && in.op >= 0xac && in.op <= 0xb1)
+                em.emit(uint16_t(0x1e | (lockReg << 8)));
             emitInstr(em, in,
                       sim.arena.data() + sim.pc[in.pc].beforeOffset,
                       sim.pc[in.pc].beforeSize);
@@ -1830,6 +3179,20 @@ dex::DexMethod convertMethod(const ClassFile& cls, const ClassMethod& method) {
             }
         }
         em.instrEnd = em.here();
+        if (syncMethod) {
+            // Abrupt exit: release the lock and rethrow. The
+            // catch-all try appended below covers the whole body
+            // (inner handler code included, so a rethrow out of
+            // an inner finally still releases the lock); it is
+            // appended after the method's own tries so inner
+            // handlers run first.
+            syncHandlerAddr = em.here();
+            int excReg = layout.stackReg(0);
+            em.checkReg8(excReg, 0, "synchronized handler");
+            em.emit(uint16_t(0x0d | (excReg << 8)));  // move-exception
+            em.emit(uint16_t(0x1e | (lockReg << 8)));  // monitor-exit
+            em.emit(uint16_t(0x27 | (excReg << 8)));  // throw
+        }
         // Switch payloads at the end, 4-byte aligned.
         for (const Payload& payload : em.payloads) {
             if (em.here() % 2) em.emit(0x0000);
@@ -1937,6 +3300,13 @@ dex::DexMethod convertMethod(const ClassFile& cls, const ClassMethod& method) {
         t.catchAllAddress = g.catchAll;
         out.tries.push_back(std::move(t));
     }
+    if (syncMethod) {
+        dex::DexTry t;
+        t.startAddress = syncBodyStart;
+        t.endAddress = em.instrEnd;
+        t.catchAllAddress = syncHandlerAddr;
+        out.tries.push_back(std::move(t));
+    }
 
     // Debug positions from the line number table: ascending
     // address, first line wins per address (the old std::map
@@ -1961,9 +3331,67 @@ dex::DexMethod convertMethod(const ClassFile& cls, const ClassMethod& method) {
     return out;
 }
 
-dex::DexClass convertClass(const ClassFile& cls) {
+struct ConvertedClass {
+    std::vector<dex::DexClass> classes;  // host, then synthetics
+    uint32_t indySites = 0;
+};
+
+ConvertedClass convertClass(const ClassFile& cls,
+                            const ClassLookup& lookup) {
     if (cls.binaryName == "module-info")
         fail(cls.origin + ": module-info is outside the D8 subset");
+    // invokedynamic plan: resolve every call site in the class
+    // (dead code included, matching checkSubset) before converting
+    // any method, so synthetic names, widenings and accessors are
+    // known up front.
+    ClassPlan plan;
+    {
+        int lambdaIndex = 0, accessorIndex = 0;
+        std::map<std::string, size_t> siteByKey;
+        static thread_local std::vector<Instr> instrs;
+        for (const ClassMethod& method : cls.methods) {
+            if (!method.code) continue;
+            MethodCtx ctx{cls, method, &plan};
+            decode(ctx, method.code->bytes, instrs);
+            for (const Instr& in : instrs) {
+                if (in.op != 0xba) continue;
+                uint16_t cpIndex = uint16_t(in.operand);
+                if (plan.siteByCp.count(cpIndex)) continue;
+                std::string where = cls.binaryName + "." + method.name +
+                                    method.descriptor + " pc " +
+                                    std::to_string(in.pc);
+                IndySite site =
+                    resolveIndySite(cls, lookup, plan, cpIndex, where);
+                plan.indyCpSites++;
+                auto dup = siteByKey.find(site.key);
+                if (dup != siteByKey.end()) {
+                    plan.siteByCp[cpIndex] = dup->second;
+                    continue;
+                }
+                if (site.kind == IndySite::Kind::Lambda)
+                    site.syntheticName =
+                        cls.binaryName + "$$ExternalSyntheticLambda" +
+                        std::to_string(lambdaIndex++);
+                if (site.accessorName == "\001accessor") {
+                    do {
+                        site.accessorName =
+                            "access$lambda$" +
+                            std::to_string(accessorIndex++);
+                    } while ([&] {
+                        for (const ClassMethod& m : cls.methods)
+                            if (m.name == site.accessorName &&
+                                m.descriptor ==
+                                    accessorDescriptor(site))
+                                return true;
+                        return false;
+                    }());
+                }
+                siteByKey[site.key] = plan.sites.size();
+                plan.siteByCp[cpIndex] = plan.sites.size();
+                plan.sites.push_back(std::move(site));
+            }
+        }
+    }
     dex::DexClass out;
     out.binaryName = cls.binaryName;
     out.superName = cls.superName;
@@ -2022,6 +3450,10 @@ dex::DexClass convertClass(const ClassFile& cls) {
         f.name = field.name;
         f.type = field.descriptor;
         f.accessFlags = fieldFlags(field.accessFlags);
+        if (plan.widenFields.count({field.name, field.descriptor})) {
+            f.accessFlags &= ~0x0002u;
+            f.accessFlags |= 0x1000;
+        }
         // ConstantValue is only meaningful on static fields (JVMS);
         // a non-static one is ignored by the JVM and dropped here.
         if (field.accessFlags & 0x0008) f.constantValue = field.constantValue;
@@ -2030,23 +3462,28 @@ dex::DexClass convertClass(const ClassFile& cls) {
         out.fields.push_back(std::move(f));
     }
     for (const ClassMethod& method : cls.methods)
-        out.methods.push_back(convertMethod(cls, method));
-    return out;
+        out.methods.push_back(convertMethod(cls, method, plan));
+    for (const IndySite& site : plan.sites)
+        if (!site.accessorName.empty())
+            out.methods.push_back(makeAccessor(cls, site));
+    ConvertedClass result;
+    result.indySites = plan.indyCpSites;
+    result.classes.push_back(std::move(out));
+    for (const IndySite& site : plan.sites)
+        if (site.kind == IndySite::Kind::Lambda)
+            result.classes.push_back(makeLambdaClass(cls, site));
+    return result;
 }
 
-// Excluded binary names as sorted views (into the options list
-// and the static default table; both outlive the conversion).
-// Binary search over ~hundreds of names beats a node-allocating
-// hash set built per conversion.
+// Excluded binary names as sorted views (into the options list,
+// which outlives the conversion). Binary search over ~hundreds of
+// names beats a node-allocating hash set built per conversion.
 std::vector<std::string_view> effectiveExclusions(
         const D8Options& options) {
-    static const std::vector<std::string> kDefaults = defaultExclusions();
     std::vector<std::string_view> excluded;
-    excluded.reserve(options.excludedClasses.size() + kDefaults.size());
+    excluded.reserve(options.excludedClasses.size());
     for (const std::string& name : options.excludedClasses)
         excluded.push_back(name);
-    if (options.excludeInvokedynamic)
-        for (const std::string& name : kDefaults) excluded.push_back(name);
     std::sort(excluded.begin(), excluded.end());
     excluded.erase(std::unique(excluded.begin(), excluded.end()),
                    excluded.end());
@@ -2143,22 +3580,52 @@ D8Result convertInputs(
             break;
         }
     }
-    std::vector<dex::DexClass> converted(toConvert.size());
+    // Lookup over every input class (packaged or not) for lambda
+    // impl access decisions; read-only during parallel conversion.
+    ClassLookup lookup;
+    lookup.reserve(inputs.size() * 2);
+    for (const auto& [clsPtr, packaged] : inputs) {
+        (void)packaged;
+        lookup.emplace(clsPtr->binaryName, clsPtr);
+    }
+    std::vector<ConvertedClass> converted(toConvert.size());
     int jobs = options.jobs > 0 ? options.jobs : detail::archiveJobs();
     detail::parallelForItems(toConvert.size(), jobs, [&](size_t i) {
-        converted[i] = convertClass(*toConvert[i]);
+        converted[i] = convertClass(*toConvert[i], lookup);
     });
     if (scanError) std::rethrow_exception(scanError);
-    result.classes = std::move(converted);
+    // Flatten host + synthetics in input order; a synthetic name
+    // colliding with any input or synthetic class is a named error,
+    // never a silent shadow.
+    std::set<std::string_view> defined;
+    for (const auto& [clsPtr, packaged] : inputs) {
+        (void)packaged;
+        defined.insert(clsPtr->binaryName);
+    }
+    size_t totalClasses = 0;
+    for (const ConvertedClass& c : converted)
+        totalClasses += c.classes.size();
+    result.classes.reserve(totalClasses);
+    std::set<std::string> syntheticNames;
+    for (ConvertedClass& c : converted) {
+        result.stats.invokedynamicSites += c.indySites;
+        for (size_t i = 0; i < c.classes.size(); ++i) {
+            if (i > 0) {
+                const std::string& name = c.classes[i].binaryName;
+                if (defined.count(name) ||
+                    !syntheticNames.insert(name).second)
+                    fail("synthetic lambda class " + name +
+                         " collides with an existing class");
+                result.stats.syntheticClasses++;
+            }
+            result.classes.push_back(std::move(c.classes[i]));
+        }
+    }
     return result;
 }
 
 
 }  // namespace
-
-std::vector<std::string> defaultInvokedynamicExclusions() {
-    return defaultExclusions();
-}
 
 D8Result convertClassesToDex(const std::vector<ClassFile>& classes,
                              const D8Options& options) {

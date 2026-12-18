@@ -2328,6 +2328,19 @@ void verifyDexInto(Checker& ck, const std::vector<uint8_t>& bytes,
                     bad("enum class superclass is not "
                         "java/lang/Enum: " + defined.superBinary);
                 for (const auto& m : defined.methods) {
+                    // DEX access_flags table: ACC_SYNCHRONIZED
+                    // (0x20) is only valid for native methods;
+                    // a bodied/abstract synchronized method must
+                    // carry ACC_DECLARED_SYNCHRONIZED (0x20000)
+                    // with explicit monitor-enter/exit, or ART
+                    // strips the bit and the lock silently
+                    // disappears.
+                    if ((m.access & 0x0020) &&
+                        !(m.access & 0x0100))
+                        bad("synchronized method " + m.name +
+                            " carries bare ACC_SYNCHRONIZED on a "
+                            "non-native method (declared-"
+                            "synchronized + monitor pair required)");
                     if (!(m.access & 0x0400)) continue;
                     if (m.access & (0x0002 | 0x0008 | 0x0010 |
                                     0x0100 | 0x0020 | 0x0800))
@@ -4649,7 +4662,8 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
             "nf",
             "ng",
             "nh",
-            "ni"};
+            "ni",
+            "nj"};
         // Volume3: ANativeActivity_onCreate is a platform
         // lookup only when the manifest declares
         // android.app.NativeActivity (AndroidManifest.xml
@@ -5411,6 +5425,36 @@ std::map<uint32_t, std::string> parseArsc(
                         size_t e = sub + entriesStart + off;
                         if (!b.ok(e, 16)) continue;
                         uint16_t flags = b.u16(e + 2);
+                        // Complex (bag) entries: map keys
+                        // ascend -- the runtime binary-
+                        // searches a style/attr/array bag by
+                        // key id, so an out-of-order item
+                        // reads as absent (same lesson as
+                        // AXML attribute order, P6 demo4).
+                        if ((flags & 0x0001) && orderErr.empty() &&
+                            b.ok(e, 16)) {
+                            uint32_t mapCount = b.u32(e + 12);
+                            uint32_t prevKey = 0;
+                            for (uint32_t k = 0; k < mapCount;
+                                 ++k) {
+                                size_t m = e + 16 + size_t(k) * 12;
+                                if (!b.ok(m, 12)) break;
+                                uint32_t mapKey = b.u32(m);
+                                if (k > 0 && mapKey <= prevKey) {
+                                    orderErr =
+                                        "arsc type " + num(typeId) +
+                                        " entry " + num(i) +
+                                        " map key " +
+                                        num(mapKey) +
+                                        " follows key " +
+                                        num(prevKey) +
+                                        "; bag map keys must "
+                                        "ascend";
+                                    break;
+                                }
+                                prevKey = mapKey;
+                            }
+                        }
                         uint32_t id = (pkgId << 24) |
                                       (uint32_t(typeId) << 16) | i;
                         std::string value;
@@ -6202,6 +6246,12 @@ Report verifyApk(const std::string& path,
                 {"dispatchKeyEvent", "(Landroid/view/KeyEvent;)Z"},
                 {"dispatchTouchEvent",
                  "(Landroid/view/MotionEvent;)Z"},
+                // 结绳 窗口.onInit: public default init hook
+                // called from onCreate between super and
+                // 创建完毕 (2026-12-17 default-events round 2;
+                // a carrier without it silently drops the
+                // entry window's onInit override).
+                {"onInit", "()V"},
             };
             const DefinedClass* carrierClass = nullptr;
             for (const auto& dc : ck.definedClasses)

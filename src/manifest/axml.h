@@ -8,6 +8,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -24,6 +25,27 @@ namespace aster::manifest::axml {
 std::vector<uint8_t> encode(
     const Node& root,
     const std::map<std::string, uint32_t>& resourceIds = {});
+
+// Res-XML form (AAR layout/drawable/anim/... compilation):
+// framework attribute/resource ids resolve through the
+// caller's android.jar R classes (0 = unknown, an error at
+// encode time, never id 0), app attributes (res-auto
+// namespace) through resourceIds["attr/<name>"], and values
+// type by shape (dimension/fraction/float/colour/bool/
+// enum-flag tables for the common framework attributes).
+struct EncodeOptions {
+    std::map<std::string, uint32_t> resourceIds;
+    std::function<uint32_t(const std::string& attrName)> frameworkAttr;
+    std::function<uint32_t(const std::string& type,
+                           const std::string& name)>
+        frameworkResource;
+    // App attr enum/flag values by attr name (from merged
+    // <attr> definitions), for typing style/layout values
+    // such as app:mode="on".
+    std::map<std::string, std::map<std::string, int64_t>> appAttrEnums;
+};
+std::vector<uint8_t> encode(const Node& root,
+                            const EncodeOptions& options);
 
 // Decode binary AXML to a Node tree. Attribute names come back as
 // written ("android:name"); values come back in their raw text form

@@ -87,6 +87,9 @@ struct TjMemberInfo {
     bool isField = false;
     bool isVarargs = false;
     std::string genericElem;
+    // Method Signature attribute (generic inference for lambda
+    // parameter / container element types); "" when absent.
+    std::string signature;
 };
 struct TjClassView {
     bool found = false;

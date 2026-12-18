@@ -219,8 +219,10 @@ static void checkCarrier(bool nativeWindow) {
         {"nh", "(JLandroid/view/Menu;)Z"},
         {"ni",
          "(JLandroid/view/MenuItem;)Z"},
+        {"onInit", "()V"},
+        {"nj", "(J)V"},
     };
-    CHECK(activity.methods.size() == 36, "activity method count");
+    CHECK(activity.methods.size() == 38, "activity method count");
     // P5c HAL: Runnable (Handler.post wake-up) + Choreographer
     // frame callback (安卓窗口 presentation), in that order.
     CHECK(activity.interfaces.size() == 2 &&
@@ -269,7 +271,7 @@ static void checkCarrier(bool nativeWindow) {
     if (!nativeWindow) {
         CHECK(names == std::vector<std::string>(
                            {"greeting", "loadLibrary", "onCreate",
-                            "n0"}),
+                            "onInit", "n0"}),
               "安卓窗口 onCreate order");
         CHECK(onCreate->registersSize == 3 && onCreate->insSize == 2 &&
                   onCreate->outsSize == 2,
@@ -278,7 +280,7 @@ static void checkCarrier(bool nativeWindow) {
         CHECK(names == std::vector<std::string>(
                            {"onCreate", "getWindow", "takeSurface",
                             "takeInputQueue", "greeting", "loadLibrary",
-                            "n0"}),
+                            "onInit", "n0"}),
               "安卓原生窗口 onCreate order");
         CHECK(onCreate->registersSize == 4 && onCreate->insSize == 2 &&
                   onCreate->outsSize == 2,

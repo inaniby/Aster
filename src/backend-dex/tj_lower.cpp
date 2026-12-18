@@ -134,6 +134,60 @@ MethodSig parseMethodDesc(const std::string& d) {
     if (pos < d.size()) sig.ret = parseDesc(d, pos);
     return sig;
 }
+// Split a method Signature attribute into raw parameter
+// signature types + return signature type (generic arguments
+// kept verbatim, e.g. Ljava/util/function/Predicate<-TT;>;).
+// Empty params when the signature is absent/unparsable.
+struct SigParts {
+    std::vector<std::string> params;
+    std::string ret;
+};
+SigParts parseSignature(const std::string& signature) {
+    SigParts out;
+    size_t pos = 0;
+    if (pos < signature.size() && signature[pos] == '<') {
+        int depth = 0;
+        while (pos < signature.size()) {
+            if (signature[pos] == '<') depth++;
+            else if (signature[pos] == '>' && --depth == 0) {
+                pos++;
+                break;
+            }
+            pos++;
+        }
+    }
+    if (pos >= signature.size() || signature[pos] != '(')
+        return out;
+    pos++;
+    auto oneType = [&]() -> std::string {
+        size_t start = pos;
+        while (pos < signature.size() && signature[pos] == '[')
+            pos++;
+        if (pos >= signature.size()) return "";
+        char c = signature[pos];
+        if (c == 'L' || c == 'T') {
+            int depth = 0;
+            while (pos < signature.size()) {
+                char ch = signature[pos++];
+                if (ch == '<') depth++;
+                else if (ch == '>') depth--;
+                else if (ch == ';' && depth == 0) break;
+            }
+        } else {
+            pos++;
+        }
+        return signature.substr(start, pos - start);
+    };
+    while (pos < signature.size() && signature[pos] != ')') {
+        std::string param = oneType();
+        if (param.empty()) return SigParts{};
+        out.params.push_back(param);
+    }
+    if (pos >= signature.size()) return SigParts{};
+    pos++;  // ')'
+    out.ret = oneType();
+    return out;
+}
 const std::map<std::string, std::string>& primDescs() {
     static const std::map<std::string, std::string> m = {
         {"boolean", "Z"}, {"byte", "B"}, {"char", "C"}, {"short", "S"},
@@ -948,7 +1002,7 @@ struct Compiler {
                 MemberInfo member{binary, f.name, f.descriptor,
                                   f.accessFlags,
                                   (f.accessFlags & 0x0008) != 0, true,
-                                  false, ""};
+                                  false, "", f.signature};
                 member.genericElem =
                     genericElemOfSignature(f.signature);
                 v.members.push_back(member);
@@ -957,7 +1011,8 @@ struct Compiler {
                 v.members.push_back({binary, m.name, m.descriptor,
                                      m.accessFlags,
                                      (m.accessFlags & 0x0008) != 0, false,
-                                     (m.accessFlags & 0x0080) != 0, ""});
+                                     (m.accessFlags & 0x0080) != 0, "",
+                                     m.signature});
         }
         const TjClassModel* peerModel = findPeer(binary);
         if (peerModel) {
@@ -980,7 +1035,7 @@ struct Compiler {
             for (const TjPeerMember& m : pitSecond.members) {
                 MemberInfo member{binary, m.name, m.descriptor,
                                   m.accessFlags, m.isStatic, m.isField,
-                                  (m.accessFlags & 0x0080) != 0, ""};
+                                  (m.accessFlags & 0x0080) != 0, "", ""};
                 member.genericElem = m.genericElem;
                 // The peer model is generated from source and
                 // carries what the table class cannot (generic
@@ -1203,6 +1258,11 @@ struct Compiler {
         // a placeholder until convert() desugars it against the
         // functional interface it is converted to.
         TJExprPtr lambdaExpr;
+        // Inferred first lambda parameter descriptor from the
+        // target method's generic Signature (Stream<String>
+        // .filter(Predicate<? super String>): s is String, not
+        // the SAM erasure Object). "" = erasure stands.
+        std::string lambdaParamDesc;
     };
     Value makeValue(const std::string& desc) {
         Value v;
@@ -2071,6 +2131,8 @@ struct Compiler {
                     static_cast<uint16_t>(blockWords + at - 1));
                 at += descWords(pd);
             }
+            // invoke-direct/range: arg count in bits 8-15,
+            // first register in the third code unit.
             m.code.push_back(
                 static_cast<uint16_t>(0x76 | (blockWords << 8)));
             fixup(DexRefFixup::Kind::Method,
@@ -2092,6 +2154,8 @@ struct Compiler {
         m.insSize = static_cast<uint16_t>(insWords);
         m.outsSize = static_cast<uint16_t>(insWords);
         uint8_t op = member.isStatic ? 0x77 : 0x76;
+        // invoke-*/range (0x76/0x77): arg count in bits 8-15,
+        // first register (retWords scratch, then ins) third unit.
         m.code.push_back(
             static_cast<uint16_t>(op | (insWords << 8)));
         fixup(DexRefFixup::Kind::Method, classDesc(member.owner),
@@ -2278,8 +2342,47 @@ struct Compiler {
         }
         size_t fixed = usedVarargs ? sig.params.size() - 1
                                    : sig.params.size();
+        // Generic Signature inference for the type variable T:
+        // receiver element (Stream<String>.filter), an array
+        // argument ([TT; vs String[] in Arrays.stream), a plain
+        // TT; argument, or a container argument's element.
+        // Feeds the result element type and lambda parameter
+        // type below; absent signature = erasure stands.
+        SigParts sigParts = parseSignature(member.signature);
+        std::string inferredT;
+        if (member.signature.find("TT;") != std::string::npos) {
+            if (isRefDesc(receiverElem)) inferredT = receiverElem;
+            for (size_t i = 0;
+                 inferredT.empty() && i < sigParts.params.size() &&
+                 i < args.size();
+                 i++) {
+                const std::string& paramSig = sigParts.params[i];
+                if (paramSig == "[TT;" &&
+                    args[i].desc.size() > 1 &&
+                    args[i].desc[0] == '[' &&
+                    isRefDesc(args[i].desc.substr(1)))
+                    inferredT = args[i].desc.substr(1);
+                else if (paramSig == "TT;" &&
+                         isRefDesc(args[i].desc))
+                    inferredT = args[i].desc;
+                else if (paramSig.find("<TT;>") !=
+                             std::string::npos &&
+                         isRefDesc(args[i].genericElem))
+                    inferredT = args[i].genericElem;
+            }
+        }
         for (size_t i = 0; i < fixed && i < args.size(); i++) {
-            int convertedReg = convert(args[i], sig.params[i],
+            Value arg = args[i];
+            if (arg.lambdaExpr && !inferredT.empty() &&
+                i < sigParts.params.size() &&
+                (sigParts.params[i].find("<-TT;") !=
+                     std::string::npos ||
+                 sigParts.params[i].find("<TT;") !=
+                     std::string::npos ||
+                 sigParts.params[i].find("<+TT;") !=
+                     std::string::npos))
+                arg.lambdaParamDesc = inferredT;
+            int convertedReg = convert(arg, sig.params[i],
                                        member.name + " argument");
             moveReg(at, convertedReg, sig.params[i]);
             regs.push_back(at);
@@ -2358,6 +2461,9 @@ struct Compiler {
              member.name == "listIterator" ||
              member.name == "descendingIterator"))
             result.genericElem = receiverElem;
+        if (!inferredT.empty() &&
+            sigParts.ret.find("<TT;>") != std::string::npos)
+            result.genericElem = inferredT;
         return result;
     }
     // new-array 22c: dest/size are nibbles; stage when high.
@@ -2893,6 +2999,26 @@ struct Compiler {
     bool inInstanceContext() const {
         return !ctx.isStatic || ctx.ownerIsProxy;
     }
+    // Value of a captured variable at a generated-class
+    // instantiation site: a plain local, or the enclosing
+    // generated class's own val$ capture field when this body
+    // is itself a generated class member (nested capture).
+    Value captureValue(const std::string& name,
+                       const std::string& desc) {
+        auto lit = locals.find(name);
+        if (lit != locals.end()) {
+            Value v;
+            v.reg = lit->second.reg;
+            v.desc = desc;
+            return v;
+        }
+        MemberInfo field;
+        field.owner = ctx.ownerBinary;
+        field.name = "val$" + name;
+        field.descriptor = desc;
+        field.isField = true;
+        return emitFieldRead(field, thisReg);
+    }
     // Decide captures + enclosing-instance need for an anonymous
     // class / lambda body. ownFields/ownMethods are the generated
     // class's declared member names (they shadow enclosing names).
@@ -2910,6 +3036,16 @@ struct Compiler {
             auto lit = locals.find(name);
             if (lit != locals.end()) {
                 info.captures[name] = lit->second.desc;
+                continue;
+            }
+            // Nested anonymous/lambda inside a generated class
+            // body referencing a variable the enclosing generated
+            // class itself captured (val$ field): capture it
+            // again, javac-style (局域网工具 scan Runnables:
+            // ipAddress/port two levels deep).
+            auto cap = ctx.captures.find(name);
+            if (cap != ctx.captures.end()) {
+                info.captures[name] = cap->second;
                 continue;
             }
             if (!inInstanceContext()) continue;
@@ -4234,12 +4370,8 @@ struct Compiler {
                 outer.desc = classDesc(ctx.ownerBinary);
                 prefixed.push_back(outer);
             }
-            for (const auto& kv : localIt->second.captures) {
-                Value captured;
-                captured.reg = locals[kv.first].reg;
-                captured.desc = kv.second;
-                prefixed.push_back(captured);
-            }
+            for (const auto& kv : localIt->second.captures)
+                prefixed.push_back(captureValue(kv.first, kv.second));
             for (const Value& a : args) prefixed.push_back(a);
             ctor = pickOverload(candidates, prefixed,
                                 binary + " constructor", true,
@@ -4641,8 +4773,38 @@ struct Compiler {
                 return emitFieldRead(lv.field, lv.objectReg);
             case Lvalue::Index:
                 return emitArrayLoad(lv.objectReg, lv.indexReg, lv.desc);
-            case Lvalue::TField:
+            case Lvalue::TField: {
+                // Explicit-receiver .t field (fw.#ViewContainer):
+                // the assignment result load must read through
+                // the same receiver, not the implicit this
+                // (a static leaf has no this to read through).
+                if (!lv.field.name.empty() && lv.objectReg >= 0) {
+                    std::string getter =
+                        "nativeGet" + lv.tFieldName;
+                    for (const MemberInfo& m :
+                         (*lookupMembers(lv.field.owner, getter,
+                                         false))) {
+                        if (m.isStatic) {
+                            MethodSig sig =
+                                parseMethodDesc(m.descriptor);
+                            if (sig.params.size() == 1) {
+                                Value receiver;
+                                receiver.reg = lv.objectReg;
+                                receiver.desc = sig.params[0];
+                                return emitInvoke(m, -1, "",
+                                                  {receiver},
+                                                  false);
+                            }
+                            return emitInvoke(m, -1, "", {},
+                                              false);
+                        }
+                        return emitInvoke(
+                            m, lv.objectReg,
+                            classDesc(lv.field.owner), {}, false);
+                    }
+                }
                 return tFieldRead(lv.tFieldName, lv.desc);
+            }
         }
         fail("internal", "lvalue kind");
     }
@@ -4891,17 +5053,21 @@ struct Compiler {
             if ((op == "==" || op == "!=") && isRefDesc(lhs.desc) &&
                 isRefDesc(rhs.desc)) {
                 Value out = makeValue("Z");
-                constInt(out.reg, op == "==" ? 1 : 0);
+                // Same shape as compareValue: preset true, the
+                // if-test jumps over the false store when the
+                // comparison holds. (The old shape preset the
+                // == result and flipped on fallthrough, which
+                // inverted != -- `x != null` in a compound
+                // condition tested as `x == null`.)
+                constInt(out.reg, 1);
                 int done = newLabel();
                 // if-eq / if-ne need nibble registers (22t).
-                int a = alloc(1), b = alloc(1);
                 // Stage through scratch when high: use move to low
                 // pair v0/v1 directly (scratch, not live here).
                 moveReg(0, lhs.reg, lhs.desc);
                 moveReg(1, rhs.reg, rhs.desc);
-                (void)a; (void)b;
                 ifTest(op == "==" ? 0x32 : 0x33, 0, 1, done);
-                constInt(out.reg, op == "==" ? 0 : 1);
+                constInt(out.reg, 0);
                 markLabel(done);
                 return out;
             }
@@ -5293,6 +5459,16 @@ struct Compiler {
             case TJStmtKind::Switch: return switchStmt(s);
             case TJStmtKind::Synchronized: {
                 Value lock = expr(s->expr);
+                if (!lock.classRef.empty()) {
+                    // Bare type name as lock (synchronized (Foo)
+                    // splice form): materialise the Class object
+                    // like every other classRef use site, instead
+                    // of saving the pending value (reg -1), which
+                    // failed the leaf into a silent placeholder.
+                    Value cls = makeValue("Ljava/lang/Class;");
+                    constClass(cls.reg, classDesc(lock.classRef));
+                    lock = cls;
+                }
                 if (!isRefDesc(lock.desc))
                     fail("synchronized",
                          "synchronized on non-reference " + lock.desc);
@@ -5880,6 +6056,72 @@ struct Compiler {
     // delegation, exactly like javac. Without an explicit call an
     // implicit super() is emitted and must exist.
     bool compileBody(const std::vector<TJStmtPtr>& stmts) {
+        // Declared-synchronized @code member method: DEX
+        // ACC_SYNCHRONIZED (0x20) is native-only -- ART strips it
+        // on a bodied method, silently dropping the lock (the
+        // d8_convert desugar fixed dependency jars; @code degrade
+        // still emitted it bare). Desugar like D8: monitor-enter
+        // on `this` (instance) or the declaring Class object
+        // (static, synchronized (Class) semantics), finally-action
+        // monitor-exit on every return/break path, catch-all
+        // monitor-exit + rethrow; finish() rewrites the flag to
+        // ACC_DECLARED_SYNCHRONIZED (0x20000).
+        if ((ctx.accessOverride & 0x0020) &&
+            !(ctx.accessOverride & 0x0100)) {
+            if (ctx.isConstructor || ctx.isClinit)
+                fail("synchronized",
+                     "synchronized constructor/class initializer "
+                     "is outside the @code subset");
+            if (ctx.accessOverride & 0x0400)
+                fail("synchronized",
+                     "abstract synchronized method is outside "
+                     "the @code subset");
+            Value lock;
+            if (ctx.isStatic || (ctx.accessOverride & 0x0008)) {
+                lock = makeValue("Ljava/lang/Class;");
+                constClass(lock.reg, classDesc(ctx.ownerBinary));
+            } else {
+                if (!isRefDesc(thisDesc))
+                    fail("synchronized",
+                         "synchronized on non-reference receiver " +
+                             thisDesc);
+                lock.reg = thisReg;
+                lock.desc = thisDesc;
+            }
+            int lockReg = saveToLocal(lock, lock.desc,
+                                      "synchronized lock");
+            op11x(0x1d, lockReg);  // monitor-enter
+            uint64_t syncId = ++nextFinallyId;
+            handlerConstructs.push_back({syncId, finallys.size()});
+            finallys.push_back({nullptr, lockReg, syncId});
+            size_t start = here();
+            bool completes = stmtList(stmts);
+            size_t end = here();
+            finallys.pop_back();
+            if (end > start) {
+                int handler = newLabel();
+                int done = newLabel();
+                op11x(0x1e, lockReg);  // monitor-exit (normal)
+                gotoLabel(done);
+                markLabel(handler);
+                int excReg = alloc(1);
+                localsEnd = nextTemp;
+                op11x(0x0d, excReg);  // move-exception
+                op11x(0x1e, lockReg);
+                op11x(0x27, excReg);  // throw
+                markLabel(done);
+                DexTry t;
+                t.startAddress = static_cast<uint32_t>(start);
+                t.endAddress = static_cast<uint32_t>(end);
+                t.catchAllAddress =
+                    static_cast<uint32_t>(labels[handler]);
+                tries.push_back({t, syncId});
+            } else {
+                op11x(0x1e, lockReg);
+            }
+            handlerConstructs.pop_back();
+            return completes;
+        }
         if (!ctx.isConstructor) return stmtList(stmts);
         size_t start = 0;
         bool delegatedThis = false;
@@ -6045,6 +6287,12 @@ struct Compiler {
         if (ctx.isConstructor || ctx.isClinit)
             m.accessFlags |= 0x10000;  // ACC_CONSTRUCTOR
         if (ctx.isClinit) m.accessFlags |= 0x0008;
+        // Bodied synchronized was desugared in compileBody;
+        // ship ACC_DECLARED_SYNCHRONIZED, never bare
+        // ACC_SYNCHRONIZED (native-only in DEX, ART strips it).
+        if ((m.accessFlags & 0x0020) && !(m.accessFlags & 0x0100))
+            m.accessFlags =
+                (m.accessFlags & ~0x0020u) | 0x20000u;
         m.registersSize = static_cast<uint16_t>(maxTemp + insWords);
         m.insSize = static_cast<uint16_t>(insWords);
         m.outsSize = static_cast<uint16_t>(outsWords);
@@ -6747,6 +6995,12 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
             decl.accessFlags = plan.access;
             if (!isAbstract && !(plan.access & 0x0100))
                 decl.accessFlags |= 0x0400;
+            // No body to desugar: declared-synchronized only,
+            // bare ACC_SYNCHRONIZED is native-only in DEX.
+            if ((decl.accessFlags & 0x0020) &&
+                !(decl.accessFlags & 0x0100))
+                decl.accessFlags =
+                    (decl.accessFlags & ~0x0020u) | 0x20000u;
             if (decl.accessFlags & 0x0400)
                 cls.accessFlags |= 0x0400;
             cls.methods.push_back(decl);
@@ -7280,12 +7534,8 @@ Compiler::Value Compiler::generateAnonClass(const TJExpr& e) {
         outer.desc = classDesc(ctx.ownerBinary);
         ctorArgs.push_back(outer);
     }
-    for (const auto& kv : capture.captures) {
-        Value captured;
-        captured.reg = locals[kv.first].reg;
-        captured.desc = kv.second;
-        ctorArgs.push_back(captured);
-    }
+    for (const auto& kv : capture.captures)
+        ctorArgs.push_back(captureValue(kv.first, kv.second));
     for (const Value& arg : superArgs) ctorArgs.push_back(arg);
     std::string ctorDesc = "(";
     for (const Value& arg : ctorArgs) ctorDesc += arg.desc;
@@ -7380,9 +7630,27 @@ int Compiler::generateLambda(const Value& v, const std::string& to,
                 dotted += segments[k];
             }
             auto created = std::make_shared<TJExpr>();
-            created->kind = TJExprKind::New;
-            created->type.name = dotted;
-            created->args = callArgs;
+            // Array constructor reference (String[]::new): the
+            // parser rides the dims in the name ("[]::new");
+            // desugar to new String[arg$0], not a String ctor.
+            int dims = 0;
+            if (sep != std::string::npos)
+                for (size_t k = 0; k + 1 < sep; k++)
+                    if (refName.compare(k, 2, "[]") == 0) dims++;
+            if (dims > 0) {
+                created->kind = TJExprKind::NewArray;
+                created->type.name = dotted;
+                created->type.arrayDims = dims;
+                created->arraySizes.push_back(
+                    callArgs.empty() ? synthIdent("arg$0")
+                                     : callArgs[0]);
+                for (int k = 1; k < dims; k++)
+                    created->arraySizes.push_back(nullptr);
+            } else {
+                created->kind = TJExprKind::New;
+                created->type.name = dotted;
+                created->args = callArgs;
+            }
             call = created;
         } else {
             auto callee = std::make_shared<TJExpr>();
@@ -7529,6 +7797,7 @@ int Compiler::generateLambda(const Value& v, const std::string& to,
         bodyCtx.accessOverride = 0x0001;
         bodyCtx.lambdaThisOuter = capture.outer;
         bodyCtx.params.clear();
+        std::string narrowedParamDesc;
         for (size_t k = 0; k < method.params.size(); k++) {
             std::string pd = sig.params[k];
             if (e.kind == TJExprKind::Lambda &&
@@ -7543,13 +7812,92 @@ int Compiler::generateLambda(const Value& v, const std::string& to,
                     isSubtypeDesc(explicitDesc, pd))
                     pd = explicitDesc;
             }
+            // Inferred parameter type (generic Signature): the
+            // body resolves against the narrower type; a bridge
+            // method with the SAM erasure descriptor check-casts
+            // and delegates (javac shape), so the ART verifier
+            // sees matching register types.
+            int bridgeInsWords = 1;
+            for (const std::string& sp : sig.params)
+                bridgeInsWords += descWords(sp);
+            if (k == 0 && !v.lambdaParamDesc.empty() &&
+                v.lambdaParamDesc != pd && bridgeInsWords <= 5 &&
+                isSubtypeDesc(v.lambdaParamDesc, pd)) {
+                pd = v.lambdaParamDesc;
+                narrowedParamDesc = pd;
+            }
             bodyCtx.params.push_back({method.params[k].name, pd});
         }
         TjResult result = lowerSubBody(bodyStmts, bodyCtx);
         if (!result.ok) fail(result.category, result.detail);
         DexMethod samMethod = result.method;
-        samMethod.descriptor = sam.descriptor;
-        cls.methods.push_back(samMethod);
+        if (narrowedParamDesc.empty()) {
+            samMethod.descriptor = sam.descriptor;
+            cls.methods.push_back(samMethod);
+        } else {
+            std::string narrowedDesc = "(" + narrowedParamDesc;
+            for (size_t k = 1; k < sig.params.size(); k++)
+                narrowedDesc += sig.params[k];
+            narrowedDesc += ")" + sig.ret;
+            samMethod.descriptor = narrowedDesc;
+            cls.methods.push_back(samMethod);
+            // Bridge: check-cast the erased first parameter,
+            // invoke the narrowed method, return its result.
+            // Registers: v0 result scratch, ins at the tail
+            // (this, arg0, rest...).
+            int insWords = 1;
+            for (const std::string& pd : sig.params)
+                insWords += descWords(pd);
+            int retWords = sig.ret == "V" ? 0 : descWords(sig.ret);
+            DexMethod bridge;
+            bridge.name = sam.name;
+            bridge.descriptor = sam.descriptor;
+            bridge.accessFlags = 0x0001 | 0x0040 | 0x1000;
+            bridge.registersSize =
+                static_cast<uint16_t>(insWords + retWords);
+            bridge.insSize = static_cast<uint16_t>(insWords);
+            bridge.outsSize = static_cast<uint16_t>(insWords);
+            int arg0Reg = retWords + 1;
+            bridge.code.push_back(
+                static_cast<uint16_t>(0x1f | (arg0Reg << 8)));
+            DexRefFixup castFixup;
+            castFixup.kind = DexRefFixup::Kind::Type;
+            castFixup.codeUnitOffset =
+                static_cast<uint32_t>(bridge.code.size());
+            castFixup.descriptor = narrowedParamDesc;
+            bridge.fixups.push_back(castFixup);
+            bridge.code.push_back(0);
+            bridge.code.push_back(static_cast<uint16_t>(
+                0x6e | (insWords << 12) |
+                (insWords == 5 ? ((retWords + 4) << 8) : 0)));
+            DexRefFixup invokeFixup;
+            invokeFixup.kind = DexRefFixup::Kind::Method;
+            invokeFixup.codeUnitOffset =
+                static_cast<uint32_t>(bridge.code.size());
+            invokeFixup.owner = classDesc(spec.binary);
+            invokeFixup.name = sam.name;
+            invokeFixup.descriptor = narrowedDesc;
+            bridge.fixups.push_back(invokeFixup);
+            bridge.code.push_back(0);
+            uint16_t regs = 0;
+            for (int i = 0; i < insWords && i < 4; i++)
+                regs |= static_cast<uint16_t>(
+                    (retWords + i) << (4 * i));
+            bridge.code.push_back(regs);
+            if (sig.ret != "V") {
+                uint8_t mr = isWideDesc(sig.ret) ? 0x0b
+                             : isRefDesc(sig.ret) ? 0x0c
+                                                  : 0x0a;
+                bridge.code.push_back(mr);  // move-result v0
+                uint8_t retOp = isWideDesc(sig.ret) ? 0x10
+                                : isRefDesc(sig.ret) ? 0x11
+                                                     : 0x0f;
+                bridge.code.push_back(retOp);  // return v0
+            } else {
+                bridge.code.push_back(0x000e);  // return-void
+            }
+            cls.methods.push_back(bridge);
+        }
     }
     generatedClasses.push_back(cls);
     registerGeneratedModel(cls);
@@ -7565,12 +7913,8 @@ int Compiler::generateLambda(const Value& v, const std::string& to,
         outer.desc = classDesc(ctx.ownerBinary);
         ctorArgs.push_back(outer);
     }
-    for (const auto& kv : capture.captures) {
-        Value captured;
-        captured.reg = locals[kv.first].reg;
-        captured.desc = kv.second;
-        ctorArgs.push_back(captured);
-    }
+    for (const auto& kv : capture.captures)
+        ctorArgs.push_back(captureValue(kv.first, kv.second));
     MemberInfo ctor;
     ctor.owner = spec.binary;
     ctor.name = "<init>";

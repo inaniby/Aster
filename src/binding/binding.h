@@ -52,6 +52,14 @@ struct ClassMethod {
     std::optional<MethodCode> code;
 };
 
+// One BootstrapMethods attribute entry (JVMS §4.7.23): a
+// MethodHandle constant-pool index plus loadable-constant
+// argument indexes. Consumed by the D8 invokedynamic desugar.
+struct BootstrapMethod {
+    uint16_t methodRef = 0;
+    std::vector<uint16_t> arguments;
+};
+
 struct InnerClass {
     std::string innerName, outerName, simpleName;  // binary names; may be empty
     uint16_t accessFlags = 0;
@@ -66,6 +74,7 @@ struct ClassFile {
     std::vector<ClassMethod> methods;
     std::vector<dex::DexAnnotation> annotations;
     std::vector<InnerClass> innerClasses;
+    std::vector<BootstrapMethod> bootstrapMethods;
     // EnclosingMethod attribute, when present (anonymous/local classes).
     std::string enclosingClass, enclosingMethodName, enclosingMethodDescriptor;
     std::string sha256;       // hex digest of the raw .class bytes
@@ -96,6 +105,16 @@ struct Archive {
     std::vector<ClassFile> classes;
     std::vector<REntry> rEntries;
     std::vector<uint8_t> manifestBytes;  // AAR AndroidManifest.xml, if any
+    // AAR payload entries the resource merger consumes:
+    // res/**, assets/**, jni/** (name as in the AAR). Before
+    // feature-aar-resources these inflated into scratch and
+    // dropped, so a packaged AAR's resources never reached
+    // the APK (P7 deviation, S4-AT-49 demand-triggered).
+    struct PayloadEntry {
+        std::string name;
+        std::vector<uint8_t> bytes;
+    };
+    std::vector<PayloadEntry> payloadEntries;
     std::vector<std::string> entryNames;
     // META-INF/services provider class names (dotted, as written):
     // ServiceLoader instantiates these by name, so dex-gc roots

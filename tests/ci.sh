@@ -293,7 +293,7 @@ src/binding/class_file.cpp src/binding/archive.cpp
 src/binding/binding_table.cpp src/binding/d8_convert.cpp
 src/binding/sha256.cpp src/manifest/xml.cpp src/manifest/axml.cpp
 src/manifest/manifest.cpp src/manifest/aar_manifest.cpp
-src/verify/apk_dex_verify.cpp'
+src/verify/apk_dex_verify.cpp src/resources/aar_resources.cpp'
 SOURCE_HASH=$(find src -type f \( -name '*.cpp' -o -name '*.h' -o -name '*.hpp' -o -name '*.def' \) | LC_ALL=C sort | xargs sha256sum | sha256sum | awk '{print $1}')
 STAMP="$OUT/aster.sha256"
 ASTER_BIN=${ASTER_BIN:-$OUT/aster}
