@@ -36,7 +36,24 @@
 #      recv=42 path) is called from accessor glue. Old-fail:
 #      with ASTER_OLD_PACK set (pre-fix binary) pack_get has
 #      neither gate and p7_ensure_native is absent.
-#   4. Old-fail: with ASTER_OLD set (pre-clear binary) the
+#   4. Filter predicate gate (device filter=0 2026-12-18):
+#      simulate the narrowed lambda test(String) DEX
+#      (s != null && !s.trim().isEmpty()) over the split
+#      parts; kept count must be 3. Old-fail: ASTER_OLD_PACK
+#      predicate inverts reference != and keeps 0.
+#   5. Register-table fill gate (device recv=0 2026-12-18,
+#      both carriers): p7_fill_common pointed every
+#      JNINativeMethod entry at one reused parse buffer, so
+#      all entries aliased the last blob name/sig and
+#      RegisterNatives bound only that method (计数盒:
+#      nativeGet值 unbound, first fw.#值 threw
+#      UnsatisfiedLinkError, leaf returned 0). Independent
+#      ELF parse: p7_fill_common must BL td_alloc (per-entry
+#      name/sig copies); the 计数盒 blob in the .so must list
+#      nativeRelease/nativeGet值/nativeSet值 as distinct
+#      entries. Old-fail: ASTER_OLD_PACK fill has no td_alloc
+#      call (buffer aliasing shape).
+#   6. Old-fail: with ASTER_OLD set (pre-clear binary) the
 #      79-file program reports placeholder=17.
 # Env: ASTER, ASTER_OLD, ASTER_OLD_PACK, P7_DEMO_OUT.
 set -eu
@@ -199,6 +216,163 @@ print("dex strings", string_size, "class_defs", class_size,
 PYEOF
 pass "independent DEX parse (sorted, pack/bridge/accessor/capture)"
 
+echo "== filter predicate DEX simulation =="
+# Device filter=0 (2026-12-18): the narrowed lambda
+# test(String) body is s != null && !s.trim().isEmpty().
+# Simulate its DEX bytecode (spec-derived mini interpreter,
+# String.trim/isEmpty stubbed by name) over the split parts;
+# an inverted reference != (pre-c1430c4 shape) keeps nothing.
+cat > "$WORK/check-filter-dex.py" <<'PYEOF'
+import struct, sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+data = z.read("classes.dex")
+def u32(o):
+    return struct.unpack_from("<I", data, o)[0]
+def uleb(o):
+    r = s = 0
+    while True:
+        b = data[o]; o += 1
+        r |= (b & 0x7f) << s
+        if not b & 0x80:
+            return r, o
+        s += 7
+strings = []
+for i in range(u32(56)):
+    _, start = uleb(u32(u32(60) + 4 * i))
+    end = data.index(b"\0", start)
+    strings.append(data[start:end].decode("utf-8", "replace"))
+types = [strings[u32(u32(68) + 4 * i)] for i in range(u32(64))]
+def proto_desc(idx):
+    off = u32(76) + 12 * idx
+    ret = types[u32(off + 4)]
+    params_off = u32(off + 8)
+    params = ""
+    if params_off:
+        for i in range(u32(params_off)):
+            tidx = struct.unpack_from(
+                "<H", data, params_off + 4 + 2 * i)[0]
+            params += types[tidx]
+    return "(" + params + ")" + ret
+methods = []
+for i in range(u32(88)):
+    cls, proto, name = struct.unpack_from(
+        "<HHI", data, u32(92) + 8 * i)
+    methods.append((types[cls], strings[name],
+                    proto_desc(proto)))
+defined = {}
+for ci in range(u32(96)):
+    class_idx = u32(u32(100) + 32 * ci)
+    class_data = u32(u32(100) + 32 * ci + 24)
+    if not class_data:
+        continue
+    p = class_data
+    sf, p = uleb(p); inf, p = uleb(p)
+    dm, p = uleb(p); vm, p = uleb(p)
+    for _ in range(sf + inf):
+        _, p = uleb(p); _, p = uleb(p)
+    for count in (dm, vm):
+        midx = 0
+        for _ in range(count):
+            diff, p = uleb(p); midx += diff
+            access, p = uleb(p)
+            code, p = uleb(p)
+            owner, name, desc = methods[midx]
+            assert owner == types[class_idx]
+            defined[(name, desc)] = code
+code = defined.get(("test", "(Ljava/lang/String;)Z"))
+assert code, "narrowed predicate test(String) missing"
+assert ("test", "(Ljava/lang/Object;)Z") in defined, \
+    "predicate bridge test(Object) missing"
+regs_n, ins_n = struct.unpack_from("<HH", data, code)
+insns_n = u32(code + 12)
+insns = list(struct.unpack_from("<%dH" % insns_n, data,
+                                code + 16))
+def simulate(s):
+    regs = [0] * regs_n
+    regs[regs_n - ins_n] = ("this",)
+    regs[regs_n - ins_n + 1] = s
+    pc = 0
+    result = None
+    for _ in range(10000):
+        unit = insns[pc]
+        op = unit & 0xff
+        a = (unit >> 8) & 0xf
+        b = (unit >> 12) & 0xf
+        aa = (unit >> 8) & 0xff
+        if op in (0x01, 0x04, 0x07):  # move*
+            regs[a] = regs[b]; pc += 1
+        elif op in (0x02, 0x05, 0x08):  # move*/from16
+            regs[aa] = regs[insns[pc + 1]]; pc += 2
+        elif op in (0x0a, 0x0b, 0x0c):  # move-result*
+            regs[aa] = result; pc += 1
+        elif op == 0x0f:  # return
+            return regs[aa]
+        elif op == 0x12:  # const/4
+            regs[a] = b - 16 if b & 0x8 else b; pc += 1
+        elif op == 0x13:  # const/16
+            regs[aa] = struct.unpack_from(
+                "<h", struct.pack("<H", insns[pc + 1]))[0]
+            pc += 2
+        elif 0x32 <= op <= 0x37:  # if-test
+            off = struct.unpack_from(
+                "<h", struct.pack("<H", insns[pc + 1]))[0]
+            x = None if regs[a] == 0 else regs[a]
+            y = None if regs[b] == 0 else regs[b]
+            take = (x == y if op == 0x32 else x != y
+                    if op == 0x33 else x < y if op == 0x34
+                    else x >= y if op == 0x35 else x > y
+                    if op == 0x36 else x <= y)
+            pc = pc + off if take else pc + 2
+        elif 0x38 <= op <= 0x3d:  # if-testz
+            off = struct.unpack_from(
+                "<h", struct.pack("<H", insns[pc + 1]))[0]
+            x = regs[aa]
+            take = (not x if op == 0x38 else bool(x)
+                    if op == 0x39 else x < 0 if op == 0x3a
+                    else x >= 0 if op == 0x3b else x > 0
+                    if op == 0x3c else x <= 0)
+            pc = pc + off if take else pc + 2
+        elif 0x6e <= op <= 0x72:  # invoke-* (35c)
+            owner, name, desc = methods[insns[pc + 1]]
+            recv = regs[insns[pc + 2] & 0xf]
+            assert recv is not None and recv != 0, \
+                ("invoke on null (missing short-circuit)",
+                 name)
+            if name == "trim":
+                result = recv.strip(
+                    " \t\n\r\f\x0b")
+            elif name == "isEmpty":
+                result = 1 if len(recv) == 0 else 0
+            else:
+                raise AssertionError(
+                    "unmodelled invoke " + name)
+            pc += 3
+        elif op == 0x28:  # goto
+            off = aa - 256 if aa & 0x80 else aa
+            pc += off
+        elif op == 0x29:  # goto/16
+            pc += struct.unpack_from(
+                "<h", struct.pack("<H", insns[pc + 1]))[0]
+        else:
+            raise AssertionError(
+                "unmodelled opcode %#04x at pc %d" % (op, pc))
+    raise AssertionError("simulation did not terminate")
+cases = [(" a", 1), (" ", 0), ("b ", 1), ("c", 1),
+         ("", 0), (None, 0)]
+for s, want in cases:
+    got = simulate(s)
+    assert got == want, ("predicate", s, got, want)
+kept = sum(simulate(p) for p in
+           " a, ,b ,c".split(","))
+assert kept == 3, ("filter count", kept)
+print("predicate test(String) simulation: cases ok, "
+      "filter count 3")
+PYEOF
+python3 "$WORK/check-filter-dex.py" \
+    "$WORK/placeholder-activity.apk" \
+    || fail "filter predicate simulation"
+pass "filter predicate DEX simulation (filter=3 shape)"
+
 echo "== pack-read gate + ensure-native (export-all .so) =="
 cat > "$WORK/check-pack-so.py" <<'PYEOF'
 import struct, sys, zipfile
@@ -273,6 +447,27 @@ if mode == "new":
         syms["p7_ensure_native"][0])
     assert n >= 2, ("ensure_native call sites", n)
     print("p7_ensure_native: %d BL call site(s), binds slot+handle" % n)
+    # Register-table fill: per-entry name/sig copies, or every
+    # JNINativeMethod aliases the last blob entry and only that
+    # peer native binds (recv=0 device shape).
+    assert "p7_fill_common" in syms, "p7_fill_common missing"
+    flo, fsize = syms["p7_fill_common"]
+    ftargets = bl_targets(flo, flo + fsize)
+    assert calls(ftargets, "td_alloc"), \
+        "p7_fill_common does not copy entry name/sig (td_alloc)"
+    blob_at = so.find("nativeRelease|(J)V|".encode())
+    assert blob_at >= 0, "计数盒 register blob missing"
+    blob = so[blob_at:so.index(b"\0", blob_at)].decode()
+    parts = blob.split("|")
+    assert len(parts) % 2 == 0, blob
+    entries = [(parts[i], parts[i + 1])
+               for i in range(0, len(parts), 2)]
+    for want in (("nativeRelease", "(J)V"),
+                 ("nativeGet值", "()I"),
+                 ("nativeSet值", "(I)V")):
+        assert want in entries, (want, entries)
+    print("p7_fill_common copies name/sig per entry; "
+          "计数盒 blob entries:", entries)
 else:
     assert not calls(targets, "p7_object_array_native_len"), \
         "old pack_get unexpectedly gates on native header"
@@ -280,8 +475,12 @@ else:
         "old pack_get unexpectedly gates on known-ref"
     assert "p7_ensure_native" not in syms, \
         "old .so unexpectedly has p7_ensure_native"
+    assert "p7_fill_common" in syms, "old p7_fill_common missing"
+    flo, fsize = syms["p7_fill_common"]
+    assert not calls(bl_targets(flo, flo + fsize), "td_alloc"), \
+        "old p7_fill_common unexpectedly copies entry name/sig"
     print("old crash shape confirmed: pack_get ungated, "
-          "no ensure_native")
+          "no ensure_native, fill aliases parse buffer")
 PYEOF
 for carrier in activity native; do
     "$ASTER" build-t-apk --carrier "$carrier" --export-all \
@@ -296,7 +495,7 @@ for carrier in activity native; do
     python3 "$WORK/check-pack-so.py" \
         "$WORK/placeholder-$carrier-export.apk" new \
         || fail "pack-read gate $carrier"
-    pass "pack_get gated + ensure_native linked ($carrier)"
+    pass "pack_get gated + ensure_native + fill copies ($carrier)"
 done
 
 if [ -n "${ASTER_OLD_PACK:-}" ]; then
@@ -314,8 +513,15 @@ if [ -n "${ASTER_OLD_PACK:-}" ]; then
         python3 "$WORK/check-pack-so.py" \
             "$WORK/placeholder-$carrier-oldpack.apk" old \
             || fail "old pack shape $carrier"
+        if python3 "$WORK/check-filter-dex.py" \
+            "$WORK/placeholder-$carrier-oldpack.apk" \
+            >"$WORK/filter-old-$carrier.out" 2>&1; then
+            fail "old predicate unexpectedly passes simulation"
+        fi
+        echo "old predicate simulation FAIL as expected ($carrier):"
+        tail -1 "$WORK/filter-old-$carrier.out"
     done
-    pass "old-fail: ungated pack_get + no ensure_native, new gated"
+    pass "old-fail: ungated pack_get + no ensure_native + fill alias + inverted predicate, new gated"
 fi
 
 if [ -n "${ASTER_OLD:-}" ]; then

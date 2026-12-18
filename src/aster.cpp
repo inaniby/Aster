@@ -24777,32 +24777,54 @@ fn p7_native_set(table: ptr, i: i32, name: ptr, sig: ptr, fn_ptr: ptr) : i32 {
 // (null slots skip, same semantics as p7_native_set above).
 // Replaces per-entry fill code (~104 B/entry) and the per-glue
 // _addr() accessors (40 B each).
+// Each entry's name/sig must live in its own storage: the table
+// holds the pointers until RegisterNatives reads them after the
+// fill returns, so pointing every entry at one reused parse
+// buffer aliases them all to the LAST blob entry -- RegisterNatives
+// then binds only that one method (repeatedly, final fn_ptr wins)
+// and every other peer native stays unbound (placeholder demo
+// device 2026-12-18: 计数盒 blob nativeRelease/nativeGet值/
+// nativeSet值 all aliased nativeSet值, first fw.#值 threw
+// UnsatisfiedLinkError, leaf returned 0, recv=0). Copy each
+// name/sig to td_alloc storage (malloc, registration is once per
+// peer, never freed); allocation failure fails closed (-1).
 fn p7_fill_common(table: ptr, blob: ptr, addrs: ptr, count: i32) : i32 {
+    let z: ptr = 0;
     let tn: i32 = 0;
     let pos: i64 = 0;
-    let name_buf: u8[256] = 0;
-    let sig_buf: u8[256] = 0;
     let i: i32 = 0;
     while (i < count) {
-        let n: i64 = 0;
-        while (load_u8(blob + i32(pos)) != 124) {
-            store_u8(ptr(&name_buf[0]) + i32(n), load_u8(blob + i32(pos)));
-            n = n + 1;
-            pos = pos + 1;
+        let name_len: i64 = 0;
+        while (load_u8(blob + i32(pos + name_len)) != 124) {
+            name_len = name_len + 1;
         }
-        store_u8(ptr(&name_buf[0]) + i32(n), 0);
-        pos = pos + 1;
-        n = 0;
-        while (load_u8(blob + i32(pos)) != 0 &&
-               load_u8(blob + i32(pos)) != 124) {
-            store_u8(ptr(&sig_buf[0]) + i32(n), load_u8(blob + i32(pos)));
-            n = n + 1;
-            pos = pos + 1;
+        let name_copy: ptr = td_alloc(name_len + 1);
+        if (name_copy == z) { return -1; }
+        let k: i64 = 0;
+        while (k < name_len) {
+            store_u8(name_copy + i32(k),
+                     load_u8(blob + i32(pos + k)));
+            k = k + 1;
         }
-        store_u8(ptr(&sig_buf[0]) + i32(n), 0);
+        store_u8(name_copy + i32(name_len), 0);
+        pos = pos + name_len + 1;
+        let sig_len: i64 = 0;
+        while (load_u8(blob + i32(pos + sig_len)) != 0 &&
+               load_u8(blob + i32(pos + sig_len)) != 124) {
+            sig_len = sig_len + 1;
+        }
+        let sig_copy: ptr = td_alloc(sig_len + 1);
+        if (sig_copy == z) { return -1; }
+        k = 0;
+        while (k < sig_len) {
+            store_u8(sig_copy + i32(k),
+                     load_u8(blob + i32(pos + k)));
+            k = k + 1;
+        }
+        store_u8(sig_copy + i32(sig_len), 0);
+        pos = pos + sig_len;
         if (load_u8(blob + i32(pos)) == 124) { pos = pos + 1; }
-        tn = p7_native_set(table, tn, ptr(&name_buf[0]),
-                           ptr(&sig_buf[0]),
+        tn = p7_native_set(table, tn, name_copy, sig_copy,
                            load_ptr(addrs + i * 8));
         i = i + 1;
     }
@@ -24862,6 +24884,11 @@ fn p7_register_common(env: ptr, class_slot: ptr, binary: ptr,
     }
     if (blob != z) {
         let tn: i32 = p7_fill_common(table, blob, addrs, count);
+        if (tn < 0) {
+            p4_show_log("p7 register: fill alloc failed");
+            p4_show_log(binary);
+            return 0;
+        }
         if (p7_register(env, gcls, table, tn) == 0) {
             p4_show_log(binary);
             return 0;
