@@ -24793,6 +24793,13 @@ fn p7_native_set(table: ptr, i: i32, name: ptr, sig: ptr, fn_ptr: ptr) : i32 {
 // 2026-12-18 TD-P7G score=-6: selftest's first field-accessor
 // get, nativeGet顺序码, was unbound; extra/dep/order/result
 // all true because leaf DEX bodies need no registration).
+// Same aliasing hit the placeholder demo (device 2026-12-18:
+// 计数盒 blob nativeRelease/nativeGet值/nativeSet值 all read
+// as nativeSet值, first fw.#值 threw UnsatisfiedLinkError,
+// leaf returned 0, recv=0) and the object-array Toast round.
+// Pointing into the static literal needs no per-entry copy,
+// no allocation and no leak, so it supersedes the owned
+// td_alloc-copy forms those rounds proposed.
 fn p7_fill_common(table: ptr, blob: ptr, addrs: ptr, count: i32) : i32 {
     let tn: i32 = 0;
     let pos: i64 = 0;
