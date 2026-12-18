@@ -294,7 +294,7 @@ mutate 'm1: BEL escape mis-decoded' \
 # rejected. The real compiler accepts it; the mutant must refuse it. '#' is the
 # sed delimiter because the patched line itself contains '|'.
 mutate 'm2: binary literal decode removed' \
-    's#const bool binary = digits.size() > 1.*#const bool binary = false \&\&#' \
+    's#else if(c1=='b'||c1=='B'){base=2;bin=true;nextSig();}#else if(c1=='z'){base=2;bin=true;nextSig();}#' \
     must_reject '0b101010 compiles' "fn main() : i32 { if (0b101010 == 42) { return 42; } return 0; }"
 # m3: the u32 suffix range check is gone, so a value past 2^32 is silently
 # truncated into the slot. The real compiler refuses it; the mutant accepts.
