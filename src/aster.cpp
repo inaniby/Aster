@@ -88,6 +88,7 @@ std::string sha256Hex(const std::vector<uint8_t>& v);
 #include "ir/ir.h"  // P2: Cn* types + g_cn* registry externs (namespace aster)
 #include "parser/t_frontend/t_frontend.h"  // P3: .t frontend (diagnose-t)
 #include "ir/t_lowering.h"  // P3: .t lowering (lower-t / build-t)
+#include "backend-web/t_web.h"  // build-t --web: .t webpage -> single-file HTML
 #include "parser/t_frontend/t_code_a.h"
 #include "backend-dex/carrier.h"  // P4: carrier DEX classes
 #include "backend-dex/peer.h"  // P7a: generated DEX peer classes
@@ -13667,14 +13668,15 @@ static int runLowerT(int argc,char**argv){
     return allOk?0:1;
 }
 static int runBuildT(int argc,char**argv){
-    bool shared=false,strict=false,placeholder=false,linuxStdlib=false,staticPie=false;std::string output;std::vector<std::string> files;
-    const char* usage="aster build-t [--linux|--linux-static|--static-pie] [--so] [--strict] [--placeholder-externals] <file.t>... -o <output>";
+    bool shared=false,strict=false,placeholder=false,linuxStdlib=false,staticPie=false,web=false;std::string output;std::vector<std::string> files;
+    const char* usage="aster build-t [--linux|--linux-static|--static-pie|--web] [--so] [--strict] [--placeholder-externals] <file.t>... -o <output>";
     for(int i=2;i<argc;++i){std::string a=argv[i];
-        if(a=="-h"||a=="--help"){std::cout<<"aster build-t: compile .t (Tiecode) files through .t lowering and the AArch64 backend.\nusage: "<<usage<<"\n  --linux  prepend the Aster Linux 基本库 (stdlib-t-linux/控制台.t,\n           文件操作.t, 时间操作.t, found from the cwd or the\n           compiler directory upward);\n           entry convention 类 启动类 / 方法 启动方法();\n           output is an Android-terminal PIE (ET_DYN, interpreter\n           /system/bin/linker64, 16 KB pages): push it to the phone,\n           chmod +x, run it directly in Termux / an Android terminal\n  --linux-static  same 基本库 + entry, but a static PIE (ET_DYN,\n           no interpreter, 16 KB pages): the kernel loads it\n           directly, runs on aarch64 Linux and Android terminals\n  --static-pie  static PIE output without prepending the 基本库\n";return 0;}
+        if(a=="-h"||a=="--help"){std::cout<<"aster build-t: compile .t (Tiecode) files through .t lowering and the AArch64 backend.\nusage: "<<usage<<"\n  --linux  prepend the Aster Linux 基本库 (stdlib-t-linux/控制台.t,\n           文件操作.t, 时间操作.t, found from the cwd or the\n           compiler directory upward);\n           entry convention 类 启动类 / 方法 启动方法();\n           output is an Android-terminal PIE (ET_DYN, interpreter\n           /system/bin/linker64, 16 KB pages): push it to the phone,\n           chmod +x, run it directly in Termux / an Android terminal\n  --linux-static  same 基本库 + entry, but a static PIE (ET_DYN,\n           no interpreter, 16 KB pages): the kernel loads it\n           directly, runs on aarch64 Linux and Android terminals\n  --static-pie  static PIE output without prepending the 基本库\n  --web  prepend the Aster 网页基本库 (stdlib-t-webpage/基本类型.t,\n           基本组件.t, 工具.t, found from the cwd or the compiler\n           directory upward) and transpile the entry class\n           (类 启动页 : 网页) to a single-file HTML page (-o index.html)\n";return 0;}
         else if(a=="--so")shared=true;
         else if(a=="--linux")linuxStdlib=true;
         else if(a=="--linux-static"){linuxStdlib=true;staticPie=true;}
         else if(a=="--static-pie")staticPie=true;
+        else if(a=="--web")web=true;
         else if(a=="--strict")strict=true;
         else if(a=="--placeholder-externals")placeholder=true;
         else if(a=="-o"){if(i+1>=argc){std::cerr<<"aster build-t: usage: "<<usage<<"\n";return 2;}output=argv[++i];}
@@ -13682,6 +13684,58 @@ static int runBuildT(int argc,char**argv){
         else files.push_back(a);}
     if(files.empty()||output.empty()){std::cerr<<"aster build-t: usage: "<<usage<<"\n";return 2;}
     if((linuxStdlib||staticPie)&&shared){std::cerr<<"aster build-t: --linux/--linux-static/--static-pie produce a PIE executable and cannot combine with --so\n";return 2;}
+    if(web&&(shared||linuxStdlib||staticPie||strict||placeholder)){std::cerr<<"aster build-t: --web produces HTML and cannot combine with --so/--linux/--linux-static/--static-pie/--strict/--placeholder-externals\n";return 2;}
+    if(web){
+        // --web: bring in the self-written 网页基本库 (declarations;
+        // the emitter maps components to DOM directly), same
+        // discovery and fail-closed rule as --linux.
+        bool already=false;
+        for(const auto& f:files)
+            if(f.find("stdlib-t-webpage")!=std::string::npos)already=true;
+        if(!already){
+            std::vector<std::string> starts;
+            char cwdBuf[4096];
+            if(::getcwd(cwdBuf,sizeof cwdBuf))starts.push_back(cwdBuf);
+            std::string exe=daemonExePath();
+            if(!exe.empty()){
+                size_t slash=exe.rfind('/');
+                if(slash!=std::string::npos)starts.push_back(exe.substr(0,slash));
+            }
+            std::string found;
+            for(std::string dir:starts){
+                for(int up=0;up<6&&found.empty();++up){
+                    std::string cand=dir+"/stdlib-t-webpage/基本组件.t";
+                    struct stat st;
+                    if(::stat(cand.c_str(),&st)==0&&S_ISREG(st.st_mode))found=cand;
+                    size_t slash=dir.rfind('/');
+                    if(slash==std::string::npos||slash==0)break;
+                    dir=dir.substr(0,slash);
+                }
+                if(!found.empty())break;
+            }
+            if(found.empty())
+                throw Error("build-t --web: stdlib-t-webpage/基本组件.t not found from cwd or compiler directory upward");
+            std::string libDir=found.substr(0,found.size()-std::string("基本组件.t").size());
+            std::vector<std::string> libFiles;
+            for(const char* name:{"基本类型.t","基本组件.t","工具.t"}){
+                std::string cand=libDir+name;
+                struct stat st;
+                if(::stat(cand.c_str(),&st)!=0||!S_ISREG(st.st_mode))
+                    throw Error(std::string("build-t --web: 网页基本库 file missing: ")+cand);
+                libFiles.push_back(cand);
+            }
+            files.insert(files.begin(),libFiles.begin(),libFiles.end());
+            std::cerr<<"aster build-t: note: 网页基本库 "<<libDir<<" (基本类型.t, 基本组件.t, 工具.t)\n";
+        }
+        aster::TProgram merged=mergeTProgramFiles(files,"build-t");
+        std::string html=aster::emitWebHtml(merged);
+        std::ofstream out(output,std::ios::binary);
+        if(!out)throw Error("build-t --web: cannot write "+output);
+        out<<html;
+        if(!out)throw Error("build-t --web: cannot write "+output);
+        std::cout<<"Aster v"<<kVersion<<": built .t webpage HTML ("<<html.size()<<" bytes): "<<output<<"\n";
+        return 0;
+    }
     if(linuxStdlib){
         // --linux: bring in the self-written Linux 基本库 so a
         // template-shaped program (启动类.启动方法 + 控制台.输出)
