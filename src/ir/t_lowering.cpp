@@ -453,6 +453,11 @@ struct TLoweringContext {
         result.bindings.push_back(
             {kind, owner, name, value, pos.line, pos.column});
     }
+    // Implicit-action ledger (t_implicit_action.h): the planner
+    // records every decision it makes; expansion never records.
+    void recordImplicit(const char* kindName) {
+        ++result.implicitActionCounts[kindName];
+    }
 };
 
 namespace {
@@ -1827,6 +1832,11 @@ std::string internString(TLoweringContext& ctx, const std::string& value) {
 
 E defaultValue(TLoweringContext& ctx, const std::string& typeName,
                const TNodePos& pos) {
+    // Expansion of the ZeroDefault implicit action: the planner
+    // sites (argument filling, uninitialized locals/fields/returns)
+    // have already decided no other fill applies.
+    ctx.recordImplicit(
+        tImplicitActionKindName(TImplicitActionKind::ZeroDefault));
     // P6 batch 2: 文本[] is an array (null default), not a string;
     // the empty-string default is only for a plain 文本.
     if (isStringTypeName(baseTypeName(typeName)) &&
@@ -2847,13 +2857,44 @@ E castReceiverToOwner(TLoweringContext& ctx, const std::string& owner,
     return receiver;
 }
 
-// `=`-conversion / implicit-cast / numeric-cast / upcast adaptation
-// at the four hidden call sites: initialization, assignment,
-// argument passing, return (T-OPERATOR-SPEC.md §3.2). Property
-// writes are handled before this is consulted (OP-6: T-07 first).
-E convertValue(TLoweringContext& ctx, E value, const std::string& srcType,
-               const std::string& targetType, const TNodePos& pos) {
-    if (targetType.empty() || srcType == targetType) return value;
+// ---------------------------------------------------------------------------
+// Implicit actions: record, then expand (t_implicit_action.h).
+//
+// Every hidden conversion / argument fill .t lowering performs is
+// first planned into a TImplicitAction / TImplicitArgPlan record
+// and then expanded from that record alone. The planner owns all
+// predicates and their order; the expander owns all emission
+// (calls, casts, external registration). Call sites keep the old
+// convertValue / lowerCallArgs shapes, which are now plan+expand
+// pairs, so a future pass can plan a whole call up front and
+// expand it later without re-deciding anything.
+// ---------------------------------------------------------------------------
+
+// Plan the conversion of a value of `srcType` crossing into
+// `targetType` at the hidden sites: initialization, assignment,
+// argument passing, return, explicit `:` cast
+// (T-OPERATOR-SPEC.md §3.2). Property writes are handled before
+// this is consulted (OP-6: T-07 first). Planning emits nothing;
+// resolveTy may still note an unresolved type / monomorphize a
+// generic target exactly where the old interleaved code did, and
+// the resolved Ty rides in the record so expansion never resolves
+// twice.
+TImplicitAction planImplicitConversion(TLoweringContext& ctx,
+                                       const std::string& srcType,
+                                       const std::string& targetType,
+                                       const TNodePos& pos) {
+    TImplicitAction action;
+    action.srcType = srcType;
+    action.targetType = targetType;
+    action.line = pos.line;
+    action.column = pos.column;
+    auto done = [&](TImplicitActionKind kind) {
+        action.kind = kind;
+        ctx.recordImplicit(tImplicitActionKindName(kind));
+        return action;
+    };
+    if (targetType.empty() || srcType == targetType)
+        return done(TImplicitActionKind::Identity);
     const std::string srcBase = baseTypeName(srcType);
     const std::string targetBase = baseTypeName(targetType);
     // Same base name is identity only at the same array depth:
@@ -2862,19 +2903,17 @@ E convertValue(TLoweringContext& ctx, E value, const std::string& srcType,
     // still needs the pointer cast below.
     if (srcBase == targetBase &&
         isArrayTypeName(srcType) == isArrayTypeName(targetType))
-        return value;
-    // `=` operator conversion on the target class (static, no receiver).
+        return done(TImplicitActionKind::Identity);
+    // `=` operator conversion on the target class (static, no
+    // receiver) wins over @隐式操作("cast") (OP-7: `=` first).
     if (isClassType(ctx, targetBase) && srcType != "空") {
         if (const TMethodInfo* conv = findOperator(ctx, targetBase, "=")) {
             if (!conv->paramTypeNames.empty() &&
                 baseTypeName(conv->paramTypeNames[0]) == srcBase) {
-                E call = mkCall(conv->symbol, pos);
-                call->sourceName = "=";
-                call->args.push_back(std::move(value));
-                return call;
+                action.symbol = conv->symbol;
+                return done(TImplicitActionKind::AssignConstruct);
             }
         }
-        // @隐式操作("cast") on the target class (OP-7: `=` first).
         auto cls = ctx.classes.find(targetBase);
         if (cls != ctx.classes.end())
             for (const auto& entry : cls->second.methods)
@@ -2882,9 +2921,8 @@ E convertValue(TLoweringContext& ctx, E value, const std::string& srcType,
                     if (m.decl && hasAnn(m.decl->annotations, "隐式操作") &&
                         !m.paramTypeNames.empty() &&
                         baseTypeName(m.paramTypeNames[0]) == srcBase) {
-                        E call = mkCall(m.symbol, pos);
-                        call->args.push_back(std::move(value));
-                        return call;
+                        action.symbol = m.symbol;
+                        return done(TImplicitActionKind::UserCast);
                     }
     }
     // 对象/变体型 slot crossing (template device crash
@@ -2916,108 +2954,63 @@ E convertValue(TLoweringContext& ctx, E value, const std::string& srcType,
         // sides; the leaf pack converts at the descriptor).
         if (targetObject && isObjectSlot(srcBase) &&
             isArrayTypeName(srcType) &&
-            !isArrayTypeName(elemTypeName(srcType))) {
-            ensureObjectConversionExternals(ctx);
-            E call = mkCall(
-                "__aster_cn_t_object_array_to_object", pos);
-            call->args.push_back(
-                mkCast(std::move(value), Ty::Ptr, pos));
-            return call;
-        }
+            !isArrayTypeName(elemTypeName(srcType)))
+            return done(TImplicitActionKind::ObjectArrayToObject);
         if (srcObject && isObjectSlot(targetBase) &&
             isArrayTypeName(targetType) &&
             !isArrayTypeName(elemTypeName(targetType))) {
-            ensureObjectConversionExternals(ctx);
-            E call = mkCall(
-                "__aster_cn_t_object_to_object_array", pos);
-            call->args.push_back(
-                mkCast(std::move(value), Ty::Ptr, pos));
-            return mkCast(std::move(call),
-                          resolveTy(ctx, targetType, pos), pos);
+            action.targetTy = resolveTy(ctx, targetType, pos);
+            action.hasTargetTy = true;
+            return done(TImplicitActionKind::ObjectToObjectArray);
         }
         if (targetObject && isStringTypeName(srcBase) &&
-            !isArrayTypeName(srcType)) {
-            ensureObjectConversionExternals(ctx);
-            E call = mkCall("__aster_cn_t_text_to_object", pos);
-            call->args.push_back(
-                mkCast(std::move(value), Ty::Ptr, pos));
-            return call;
-        }
+            !isArrayTypeName(srcType))
+            return done(TImplicitActionKind::TextToObject);
         if (srcObject && isStringTypeName(targetBase) &&
             !isArrayTypeName(targetType)) {
-            ensureObjectConversionExternals(ctx);
-            E call = mkCall("__aster_cn_t_object_to_text", pos);
-            call->args.push_back(
-                mkCast(std::move(value), Ty::Ptr, pos));
-            return mkCast(std::move(call), Ty::string(), pos);
+            action.targetTy = Ty::string();
+            action.hasTargetTy = true;
+            return done(TImplicitActionKind::ObjectToText);
         }
+        // Box/unbox kind codes: int family 0=Integer 1=Long
+        // 2=Boolean 3=Character 4=Byte 5=Short; float family
+        // 0=Float 1=Double (detail="float" picks the family).
+        auto scalarKind = [](const std::string& base) {
+            if (base == "长整数" || base == "长整型" || base == "long")
+                return 1;
+            if (base == "逻辑型" || base == "布尔" || base == "bool" ||
+                base == "boolean")
+                return 2;
+            if (base == "字符" || base == "char") return 3;
+            if (base == "字节" || base == "byte") return 4;
+            if (base == "短整数" || base == "short") return 5;
+            return 0;
+        };
         if (targetObject && isNumericTypeName(srcBase) &&
             !isArrayTypeName(srcType)) {
-            ensureObjectConversionExternals(ctx);
             Ty srcTy;
             isBuiltinScalar(srcBase, srcTy);
             if (tyIsFloat(srcTy)) {
-                E call = mkCall("__aster_cn_t_box_float", pos);
-                call->args.push_back(
-                    mkCast(std::move(value), Ty::F64, pos));
-                call->args.push_back(
-                    mkNum(srcTy == Ty::F32 ? 0 : 1, pos));
-                return call;
+                action.detail = "float";
+                action.aux = srcTy == Ty::F32 ? 0 : 1;
+            } else {
+                action.aux = scalarKind(srcBase);
             }
-            int kind = 0;  // Integer
-            if (srcBase == "长整数" || srcBase == "长整型" ||
-                srcBase == "long")
-                kind = 1;
-            else if (srcBase == "逻辑型" || srcBase == "布尔" ||
-                     srcBase == "bool" || srcBase == "boolean")
-                kind = 2;
-            else if (srcBase == "字符" || srcBase == "char")
-                kind = 3;
-            else if (srcBase == "字节" || srcBase == "byte")
-                kind = 4;
-            else if (srcBase == "短整数" || srcBase == "short")
-                kind = 5;
-            E call = mkCall("__aster_cn_t_box_int", pos);
-            if (kind == 2)  // bool -> i32 -> i64 (no direct cast)
-                value = mkCast(std::move(value), Ty::I32, pos);
-            call->args.push_back(
-                mkCast(std::move(value), Ty::I64, pos));
-            call->args.push_back(mkNum(kind, pos));
-            return call;
+            return done(TImplicitActionKind::BoxScalar);
         }
         if (srcObject && isNumericTypeName(targetBase) &&
             !isArrayTypeName(targetType)) {
-            ensureObjectConversionExternals(ctx);
             Ty targetTy;
             isBuiltinScalar(targetBase, targetTy);
+            action.targetTy = targetTy;
+            action.hasTargetTy = true;
             if (tyIsFloat(targetTy)) {
-                E call = mkCall("__aster_cn_t_unbox_float", pos);
-                call->args.push_back(
-                    mkCast(std::move(value), Ty::Ptr, pos));
-                call->args.push_back(
-                    mkNum(targetTy == Ty::F32 ? 0 : 1, pos));
-                return mkCast(std::move(call), targetTy, pos);
+                action.detail = "float";
+                action.aux = targetTy == Ty::F32 ? 0 : 1;
+            } else {
+                action.aux = scalarKind(targetBase);
             }
-            int kind = 0;
-            if (targetBase == "长整数" || targetBase == "长整型" ||
-                targetBase == "long")
-                kind = 1;
-            else if (targetBase == "逻辑型" ||
-                     targetBase == "布尔" || targetBase == "bool" ||
-                     targetBase == "boolean")
-                kind = 2;
-            else if (targetBase == "字符" || targetBase == "char")
-                kind = 3;
-            else if (targetBase == "字节" || targetBase == "byte")
-                kind = 4;
-            else if (targetBase == "短整数" ||
-                     targetBase == "short")
-                kind = 5;
-            E call = mkCall("__aster_cn_t_unbox_int", pos);
-            call->args.push_back(
-                mkCast(std::move(value), Ty::Ptr, pos));
-            call->args.push_back(mkNum(kind, pos));
-            return mkCast(std::move(call), targetTy, pos);
+            return done(TImplicitActionKind::UnboxScalar);
         }
     }
     // Upcast to a base class / to 对象. A peer/proxy instance
@@ -3025,85 +3018,343 @@ E convertValue(TLoweringContext& ctx, E value, const std::string& srcType,
     // leaf pack resolves a peer native half to its Java half
     // (p7_java_of_native) at the Object slot.
     if (isClassType(ctx, srcBase) &&
-        (targetBase == "对象" || isSubclassOf(ctx, srcBase, targetBase)))
-        return mkCast(std::move(value), resolveTy(ctx, targetType, pos), pos);
+        (targetBase == "对象" || isSubclassOf(ctx, srcBase, targetBase))) {
+        action.targetTy = resolveTy(ctx, targetType, pos);
+        action.hasTargetTy = true;
+        return done(TImplicitActionKind::Upcast);
+    }
     // Numeric / bool / char conversion.
-    if (isNumericTypeName(srcBase) && isNumericTypeName(targetBase))
-        return mkCast(std::move(value), resolveTy(ctx, targetType, pos), pos);
+    if (isNumericTypeName(srcBase) && isNumericTypeName(targetBase)) {
+        action.targetTy = resolveTy(ctx, targetType, pos);
+        action.hasTargetTy = true;
+        return done(TImplicitActionKind::NumericCast);
+    }
     // Scalar into a non-对象 class-typed slot: placeholder
     // pointer cast (no Java representation is known for the
     // target class here).
-    if ((isNumericTypeName(srcBase) || srcBase == "逻辑型" ||
-         srcBase == "字符") &&
-        resolveTy(ctx, targetType, pos).k == Ty::Ptr)
-        return mkCast(std::move(value), resolveTy(ctx, targetType, pos), pos);
+    if (isNumericTypeName(srcBase) || srcBase == "逻辑型" ||
+        srcBase == "字符") {
+        Ty targetTy = resolveTy(ctx, targetType, pos);
+        if (targetTy.k == Ty::Ptr) {
+            action.targetTy = targetTy;
+            action.hasTargetTy = true;
+            return done(TImplicitActionKind::ScalarToPtr);
+        }
+    }
     // Cross-file placeholder source: cast to the target type so the
     // classic AST stays well-typed (TD-F-301 note already recorded).
     Ty srcBuiltin;
     if (srcType.empty() ||
         (!isBuiltinScalar(srcBase, srcBuiltin) &&
-         !isClassType(ctx, srcBase) && !isStringTypeName(srcBase)))
-        return mkCast(std::move(value), resolveTy(ctx, targetType, pos), pos);
+         !isClassType(ctx, srcBase) && !isStringTypeName(srcBase))) {
+        action.targetTy = resolveTy(ctx, targetType, pos);
+        action.hasTargetTy = true;
+        return done(TImplicitActionKind::PlaceholderCast);
+    }
     // Value-typed class (@常量类型(整数)) from its value type.
     auto targetCls = ctx.classes.find(targetBase);
     if (targetCls != ctx.classes.end() &&
         !targetCls->second.valueTypeName.empty() &&
         baseTypeName(targetCls->second.valueTypeName) == srcBase)
-        return value;
+        return done(TImplicitActionKind::ValueTypeIdentity);
     // P6 batch 2: conversion to a pointer-shaped target whose class
     // is outside this program (`变量 压缩文件 : 文件 = 欲压缩路径`
     // in JVM_ZIP文件.t, 文件 in a later batch) is a placeholder
     // cast, like the cross-file source case above; the unresolved
     // type already carries its TD-F-301 note.
     Ty targetTy = resolveTy(ctx, targetType, pos);
-    if (targetTy.k == Ty::Ptr)
-        return mkCast(std::move(value), targetTy, pos);
+    if (targetTy.k == Ty::Ptr) {
+        action.targetTy = targetTy;
+        action.hasTargetTy = true;
+        return done(TImplicitActionKind::PtrCast);
+    }
+    return done(TImplicitActionKind::Identity);
+}
+
+// Expand one recorded conversion. Emission only: every predicate
+// was already decided by planImplicitConversion.
+E expandImplicitConversion(TLoweringContext& ctx,
+                           const TImplicitAction& action, E value,
+                           const TNodePos& pos) {
+    switch (action.kind) {
+    case TImplicitActionKind::Identity:
+    case TImplicitActionKind::ValueTypeIdentity:
+    case TImplicitActionKind::ZeroDefault:
+    case TImplicitActionKind::ValueRuleTheme:
+    case TImplicitActionKind::ValueRuleOther:
+        // ZeroDefault / value-rule actions expand at their own
+        // sites (defaultValue, the literal rewrite); they never
+        // reach this expander.
+        return value;
+    case TImplicitActionKind::AssignConstruct: {
+        E call = mkCall(action.symbol, pos);
+        call->sourceName = "=";
+        call->args.push_back(std::move(value));
+        return call;
+    }
+    case TImplicitActionKind::UserCast: {
+        E call = mkCall(action.symbol, pos);
+        call->args.push_back(std::move(value));
+        return call;
+    }
+    case TImplicitActionKind::ObjectArrayToObject: {
+        ensureObjectConversionExternals(ctx);
+        E call = mkCall("__aster_cn_t_object_array_to_object", pos);
+        call->args.push_back(mkCast(std::move(value), Ty::Ptr, pos));
+        return call;
+    }
+    case TImplicitActionKind::ObjectToObjectArray: {
+        ensureObjectConversionExternals(ctx);
+        E call = mkCall("__aster_cn_t_object_to_object_array", pos);
+        call->args.push_back(mkCast(std::move(value), Ty::Ptr, pos));
+        return mkCast(std::move(call), action.targetTy, pos);
+    }
+    case TImplicitActionKind::TextToObject: {
+        ensureObjectConversionExternals(ctx);
+        E call = mkCall("__aster_cn_t_text_to_object", pos);
+        call->args.push_back(mkCast(std::move(value), Ty::Ptr, pos));
+        return call;
+    }
+    case TImplicitActionKind::ObjectToText: {
+        ensureObjectConversionExternals(ctx);
+        E call = mkCall("__aster_cn_t_object_to_text", pos);
+        call->args.push_back(mkCast(std::move(value), Ty::Ptr, pos));
+        return mkCast(std::move(call), action.targetTy, pos);
+    }
+    case TImplicitActionKind::BoxScalar: {
+        ensureObjectConversionExternals(ctx);
+        if (action.detail == "float") {
+            E call = mkCall("__aster_cn_t_box_float", pos);
+            call->args.push_back(mkCast(std::move(value), Ty::F64, pos));
+            call->args.push_back(mkNum(action.aux, pos));
+            return call;
+        }
+        E call = mkCall("__aster_cn_t_box_int", pos);
+        if (action.aux == 2)  // bool -> i32 -> i64 (no direct cast)
+            value = mkCast(std::move(value), Ty::I32, pos);
+        call->args.push_back(mkCast(std::move(value), Ty::I64, pos));
+        call->args.push_back(mkNum(action.aux, pos));
+        return call;
+    }
+    case TImplicitActionKind::UnboxScalar: {
+        ensureObjectConversionExternals(ctx);
+        E call = mkCall(action.detail == "float"
+                            ? "__aster_cn_t_unbox_float"
+                            : "__aster_cn_t_unbox_int",
+                        pos);
+        call->args.push_back(mkCast(std::move(value), Ty::Ptr, pos));
+        call->args.push_back(mkNum(action.aux, pos));
+        return mkCast(std::move(call), action.targetTy, pos);
+    }
+    case TImplicitActionKind::Upcast:
+    case TImplicitActionKind::NumericCast:
+    case TImplicitActionKind::ScalarToPtr:
+    case TImplicitActionKind::PlaceholderCast:
+    case TImplicitActionKind::PtrCast:
+        return mkCast(std::move(value), action.targetTy, pos);
+    }
     return value;
 }
 
-// Fill call arguments against a method declaration: holes and
-// omitted tails take defaults (E-14); each argument is converted to
-// its parameter type (the 传参 `=`-conversion site).
+// The hidden-site conversion entry every call site already uses:
+// plan one action, expand it. Nothing else decides here.
+E convertValue(TLoweringContext& ctx, E value, const std::string& srcType,
+               const std::string& targetType, const TNodePos& pos) {
+    return expandImplicitConversion(
+        ctx, planImplicitConversion(ctx, srcType, targetType, pos),
+        std::move(value), pos);
+}
+
+// First/last-parameter context fill: a hole or omitted tail with
+// no declared default takes, in order, 本对象 (when the enclosing
+// class is assignable to the parameter type -- the Android
+// 安卓环境 case is this rule, not a special case), a uniquely
+// typed member field, or a uniquely typed zero-argument method.
+// Only class-typed parameters participate, and 对象/变体型 never
+// does: a hole there means null, not "whatever is around".
+// Ambiguous members/methods do not fill. Returns false when no
+// context fill applies (the caller records the zero default).
+bool planContextFill(TLoweringContext& ctx, TImplicitArgPlan& plan) {
+    const std::string& paramType = plan.paramType;
+    const std::string paramBase = baseTypeName(paramType);
+    if (isArrayTypeName(paramType) || paramBase == "对象" ||
+        paramBase == "Object" || paramBase == "变体型" ||
+        !isClassType(ctx, paramBase) || ctx.frame.className.empty())
+        return false;
+    if (!ctx.frame.isStatic &&
+        isClassType(ctx, ctx.frame.className) &&
+        isSubclassOf(ctx, ctx.frame.className, paramBase)) {
+        plan.fill = TImplicitArgFill::ContextThis;
+        plan.memberType = ctx.frame.className;
+        return true;
+    }
+    // Member fields, then zero-argument methods, walking the
+    // enclosing class chain. Exactly one candidate of the exact
+    // parameter type may exist; a local of the same name shadows
+    // a field and disqualifies it.
+    std::string fieldName, methodName;
+    int fieldCount = 0, methodCount = 0;
+    std::set<std::string> seen;
+    std::string cur = ctx.frame.className;
+    while (!cur.empty() && seen.insert(cur).second) {
+        auto cls = ctx.classes.find(cur);
+        if (cls == ctx.classes.end()) break;
+        for (const auto& entry : cls->second.fields) {
+            const TFieldInfo& field = entry.second;
+            if (field.typeName != paramType || field.hidden ||
+                ctx.frame.locals.count(entry.first) ||
+                (ctx.frame.isStatic && !field.isStatic))
+                continue;
+            ++fieldCount;
+            fieldName = entry.first;
+        }
+        for (const auto& entry : cls->second.methods) {
+            if (entry.first == ctx.frame.methodName &&
+                cur == ctx.frame.className)
+                continue;  // never fill from the enclosing method
+            for (const auto& m : entry.second) {
+                if (!m.paramTypeNames.empty() ||
+                    m.returnTypeName != paramType || m.isOperator ||
+                    m.hidden ||
+                    (ctx.frame.isStatic && !m.isStatic))
+                    continue;
+                ++methodCount;
+                methodName = entry.first;
+                break;
+            }
+        }
+        cur = cls->second.baseName;
+    }
+    if (fieldCount == 1) {
+        plan.fill = TImplicitArgFill::ContextMember;
+        plan.memberName = fieldName;
+        plan.memberType = paramType;
+        return true;
+    }
+    if (methodCount == 1) {
+        plan.fill = TImplicitArgFill::ContextZeroArgMethod;
+        plan.memberName = methodName;
+        plan.memberType = paramType;
+        return true;
+    }
+    return false;
+}
+
+// Plan how parameter slot `i` of `method` is filled by `args`:
+// provided argument, declared default (hole or omitted tail,
+// E-14), first/last context fill, else the zero default. Extra
+// arguments beyond the declaration plan as ExtraProvided.
+TImplicitArgPlan planCallArg(TLoweringContext& ctx,
+                             const TMethodInfo& method,
+                             const std::vector<TCallArg>& args, size_t i) {
+    TImplicitArgPlan plan;
+    plan.index = i;
+    const size_t params = method.paramTypeNames.size();
+    if (i >= params) {
+        plan.fill = TImplicitArgFill::ExtraProvided;
+        ctx.recordImplicit(tImplicitArgFillName(plan.fill));
+        return plan;
+    }
+    plan.paramType = method.paramTypeNames[i];
+    if (i < args.size() && !args[i].isHole && args[i].expr) {
+        plan.fill = TImplicitArgFill::Provided;
+    } else if (method.decl && i < method.decl->params.size() &&
+               method.decl->params[i].hasDefault &&
+               method.decl->params[i].defaultExpr) {
+        plan.fill = TImplicitArgFill::DefaultExpr;
+    } else if ((i == 0 || i + 1 == params) &&
+               planContextFill(ctx, plan)) {
+        // planContextFill set the fill kind.
+    } else {
+        plan.fill = TImplicitArgFill::ZeroDefault;
+    }
+    ctx.recordImplicit(tImplicitArgFillName(plan.fill));
+    return plan;
+}
+
+// Expand one recorded argument fill. The filled value then crosses
+// into the parameter type through the same conversion planner as
+// every other hidden site (the 传参 `=`-conversion site).
+E expandCallArg(TLoweringContext& ctx, const TMethodInfo& method,
+                const std::vector<TCallArg>& args,
+                const TImplicitArgPlan& plan, const TNodePos& pos) {
+    const size_t i = plan.index;
+    switch (plan.fill) {
+    case TImplicitArgFill::Provided: {
+        std::string argType = typeOfExpr(ctx, args[i].expr);
+        E value = lowerExpr(ctx, args[i].expr, plan.paramType);
+        return convertValue(ctx, std::move(value), argType,
+                            plan.paramType, pos);
+    }
+    case TImplicitArgFill::DefaultExpr: {
+        // Defaults lower in the declaring class's scope so a
+        // default naming a class constant (内置格式 = ARGB)
+        // resolves against that class.
+        std::string savedClass = ctx.frame.className;
+        std::map<std::string, std::string> savedLocals = ctx.frame.locals;
+        ctx.frame.className = method.owner;
+        ctx.frame.locals.clear();
+        std::string argType =
+            typeOfExpr(ctx, method.decl->params[i].defaultExpr);
+        E value = lowerExpr(ctx, method.decl->params[i].defaultExpr,
+                            plan.paramType);
+        ctx.frame.className = savedClass;
+        ctx.frame.locals = savedLocals;
+        return convertValue(ctx, std::move(value), argType,
+                            plan.paramType, pos);
+    }
+    case TImplicitArgFill::ContextThis:
+    case TImplicitArgFill::ContextMember:
+    case TImplicitArgFill::ContextZeroArgMethod: {
+        // Expand through a synthetic source expression so member /
+        // method resolution is exactly the written form's.
+        TExprPtr synth = std::make_shared<TExpr>();
+        synth->pos = pos;
+        if (plan.fill == TImplicitArgFill::ContextThis) {
+            synth->kind = TExprKind::This;
+        } else if (plan.fill == TImplicitArgFill::ContextMember) {
+            synth->kind = TExprKind::Name;
+            synth->name = plan.memberName;
+        } else {
+            synth->kind = TExprKind::Call;
+            synth->object = std::make_shared<TExpr>();
+            synth->object->kind = TExprKind::Name;
+            synth->object->name = plan.memberName;
+            synth->object->pos = pos;
+        }
+        E value = lowerExpr(ctx, synth, plan.paramType);
+        return convertValue(ctx, std::move(value), plan.memberType,
+                            plan.paramType, pos);
+    }
+    case TImplicitArgFill::ZeroDefault:
+        return defaultValue(ctx, plan.paramType, pos);
+    case TImplicitArgFill::ExtraProvided:
+        // Arity mismatch already recorded by the caller where it
+        // matters: lower and pass it so nothing is silently
+        // dropped.
+        return lowerExpr(ctx, args[i].expr);
+    }
+    return defaultValue(ctx, plan.paramType, pos);
+}
+
+// Fill call arguments against a method declaration: plan every
+// slot, expand in slot order (expansion order is the old
+// interleaved order, so products stay byte-identical where no
+// context fill applies).
 std::vector<E> lowerCallArgs(TLoweringContext& ctx, const TMethodInfo& method,
                              const std::vector<TCallArg>& args,
                              const TNodePos& pos) {
     std::vector<E> out;
     const size_t params = method.paramTypeNames.size();
-    for (size_t i = 0; i < params; ++i) {
-        const std::string& paramType = method.paramTypeNames[i];
-        if (i < args.size() && !args[i].isHole && args[i].expr) {
-            std::string argType = typeOfExpr(ctx, args[i].expr);
-            E value = lowerExpr(ctx, args[i].expr, paramType);
-            out.push_back(convertValue(ctx, std::move(value), argType,
-                                       paramType, pos));
-        } else if (method.decl && i < method.decl->params.size() &&
-                   method.decl->params[i].hasDefault &&
-                   method.decl->params[i].defaultExpr) {
-            // Defaults lower in the declaring class's scope so a
-            // default naming a class constant (内置格式 = ARGB)
-            // resolves against that class.
-            std::string savedClass = ctx.frame.className;
-            std::map<std::string, std::string> savedLocals = ctx.frame.locals;
-            ctx.frame.className = method.owner;
-            ctx.frame.locals.clear();
-            std::string argType =
-                typeOfExpr(ctx, method.decl->params[i].defaultExpr);
-            E value = lowerExpr(ctx, method.decl->params[i].defaultExpr,
-                                paramType);
-            ctx.frame.className = savedClass;
-            ctx.frame.locals = savedLocals;
-            out.push_back(convertValue(ctx, std::move(value), argType,
-                                       paramType, pos));
-        } else {
-            out.push_back(defaultValue(ctx, paramType, pos));
-        }
-    }
-    // Extra arguments beyond the declaration (arity mismatch already
-    // recorded by the caller where it matters): lower and pass them
-    // so nothing is silently dropped.
+    for (size_t i = 0; i < params; ++i)
+        out.push_back(expandCallArg(ctx, method, args,
+                                    planCallArg(ctx, method, args, i),
+                                    pos));
     for (size_t i = params; i < args.size(); ++i)
         if (!args[i].isHole && args[i].expr)
-            out.push_back(lowerExpr(ctx, args[i].expr));
+            out.push_back(expandCallArg(
+                ctx, method, args, planCallArg(ctx, method, args, i),
+                pos));
     return out;
 }
 
@@ -4054,6 +4305,8 @@ E lowerBinaryExpr(TLoweringContext& ctx, const TExprPtr& e,
     return result;
 }
 
+// Value-output rules (@值输出规则) as implicit actions. The
+// theme rule is the one with a lowering expansion today:
 // 主题资源 is a resource-constant class (@常量类型（整数）
 // @需求值类型（文本） @值输出规则（"@android/theme"） in
 // 安卓_资源.t): its value is the style resource id, and the text
@@ -4064,8 +4317,45 @@ E lowerBinaryExpr(TLoweringContext& ctx, const TExprPtr& e,
 // style/<name> id (and rejects when no @主题配置 declares that
 // theme). Without packaging (build-t) the global stays 0: no
 // resources exist to reference.
-E themeStyleIdExpr(TLoweringContext& ctx, const std::string& themeName,
-                   const TNodePos& pos) {
+//
+// The planner keys on the annotation, not the class name, so any
+// class bound to "@android/theme" gets the same action; the
+// legacy bare-name trigger stays for single-file lowering where
+// 安卓_资源.t is not in the program. Other rules
+// (@android/drawable, @android/string, ...) record a
+// ValueRuleOther action and keep the legacy interned-text
+// expansion until packaging grows a resource-collection
+// expansion for them; the count in the dump is the visible gap.
+bool planValueRuleAction(TLoweringContext& ctx,
+                         const std::string& expectedType,
+                         const TNodePos& pos, TImplicitAction& action) {
+    const std::string base = baseTypeName(expectedType);
+    if (base.empty()) return false;
+    std::string rule;
+    auto cls = ctx.classes.find(base);
+    if (cls != ctx.classes.end() && cls->second.decl) {
+        if (const TAnnotation* ann =
+                findAnn(cls->second.decl->annotations, "值输出规则"))
+            rule = annArgText(*ann);
+    }
+    if (rule.empty() && base != "主题资源") return false;
+    action.srcType = "文本";
+    action.targetType = expectedType;
+    action.detail = rule.empty() ? "@android/theme" : rule;
+    action.line = pos.line;
+    action.column = pos.column;
+    action.kind = action.detail == "@android/theme"
+                      ? TImplicitActionKind::ValueRuleTheme
+                      : TImplicitActionKind::ValueRuleOther;
+    ctx.recordImplicit(tImplicitActionKindName(action.kind));
+    return true;
+}
+
+// Expand a ValueRuleTheme action: the symbolic style-id global.
+E expandValueRuleTheme(TLoweringContext& ctx,
+                       const TImplicitAction& action,
+                       const std::string& themeName,
+                       const TNodePos& pos) {
     std::string symbol =
         "__aster_cn_style_id_" + hexPart(themeName);
     if (ctx.globalNames.insert(symbol).second) {
@@ -4076,7 +4366,7 @@ E themeStyleIdExpr(TLoweringContext& ctx, const std::string& themeName,
         global.align = 4;
         global.isConst = true;
         ctx.result.globals.push_back(std::move(global));
-        ctx.note("主题资源 '" + themeName +
+        ctx.note(baseTypeName(action.targetType) + " '" + themeName +
                  "' lowers to symbolic style id " + symbol +
                  " (filled by build-t-apk packaging)");
     }
@@ -4126,8 +4416,12 @@ E lowerExpr(TLoweringContext& ctx, const TExprPtr& e,
         }
         case TLiteralKind::String:
         case TLiteralKind::LongString: {
-            if (baseTypeName(expectedType) == "主题资源")
-                return themeStyleIdExpr(ctx, e->literalValue, e->pos);
+            TImplicitAction valueRule;
+            if (planValueRuleAction(ctx, expectedType, e->pos,
+                                    valueRule) &&
+                valueRule.kind == TImplicitActionKind::ValueRuleTheme)
+                return expandValueRuleTheme(ctx, valueRule,
+                                            e->literalValue, e->pos);
             E str = mkExpr(Expr::String, e->pos);
             str->name = internString(ctx, e->literalValue);
             str->isStringValue = true;
@@ -13551,6 +13845,9 @@ std::string tLoweringDump(const TProgram& program,
             << (binding.name.empty() ? "" : "." + binding.name) << " = "
             << binding.value << "\n";
     for (const auto& note : result.notes) out << "note " << note << "\n";
+    for (const auto& kv : result.implicitActionCounts)
+        out << "implicit-action " << kv.first << " " << kv.second
+            << "\n";
     return out.str();
 }
 

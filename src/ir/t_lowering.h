@@ -51,6 +51,7 @@
 #include <vector>
 
 #include "common/ast.h"
+#include "ir/t_implicit_action.h"
 #include "parser/t_frontend/t_ast.h"
 
 namespace aster {
@@ -193,6 +194,13 @@ struct TLoweringResult {
     // P7f network paired-block sequences inlined
     // (GET/POST异步请求 ... 结束网络请求）, call sites.
     int embeddedNetworkInline = 0;
+    // Implicit actions recorded by the planner (t_implicit_action.h),
+    // counted by kind name ("assign-construct", "arg:context-this",
+    // ...). Diagnostic only: no product byte depends on it.
+    // Segment replay does not carry these counts (replayed steps do
+    // not re-plan), so an incremental result undercounts; the
+    // lower-t dump, its only consumer, always runs a full lower.
+    std::map<std::string, int> implicitActionCounts;
 };
 
 // P7e @嵌入式代码 method classification, recorded during lowering
