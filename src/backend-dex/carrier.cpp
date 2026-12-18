@@ -24,7 +24,7 @@ constexpr uint32_t kPublic = 0x0001;
 constexpr uint32_t kPrivate = 0x0002;
 constexpr uint32_t kProtected = 0x0004;
 constexpr uint32_t kStatic = 0x0008;
-constexpr uint32_t kSynchronized = 0x0020;
+constexpr uint32_t kDeclaredSynchronized = 0x20000;
 constexpr uint32_t kNative = 0x0100;
 constexpr uint32_t kConstructor = 0x10000;
 
@@ -36,7 +36,12 @@ constexpr uint16_t kReturnVoid = 0x0E;
 constexpr uint16_t kReturn = 0x0F;
 constexpr uint16_t kConst4 = 0x12;
 constexpr uint16_t kConstStringJumbo = 0x1B;
+constexpr uint16_t kMonitorEnter = 0x1D;
+constexpr uint16_t kMonitorExit = 0x1E;
+constexpr uint16_t kConstClass = 0x1C;
 constexpr uint16_t kNewInstance = 0x22;
+constexpr uint16_t kThrow = 0x27;
+constexpr uint16_t kGoto16 = 0x29;
 constexpr uint16_t kGoto = 0x28;
 constexpr uint16_t kIfEqz = 0x38;
 constexpr uint16_t kIfNez = 0x39;
@@ -178,6 +183,32 @@ struct Body {
     void moveException(uint16_t reg) {
         unit(static_cast<uint16_t>(kMoveException | (reg << 8)));
     }
+    // const-class reg, type (21c).
+    void constClass(uint16_t reg, const std::string& typeDesc) {
+        unit(static_cast<uint16_t>(kConstClass | (reg << 8)));
+        DexRefFixup fixup;
+        fixup.kind = DexRefFixup::Kind::Type;
+        fixup.codeUnitOffset = here();
+        fixup.descriptor = typeDesc;
+        fixups.push_back(fixup);
+        unit(0);  // type index operand
+    }
+    void monitorEnter(uint16_t reg) {
+        unit(static_cast<uint16_t>(kMonitorEnter | (reg << 8)));
+    }
+    void monitorExit(uint16_t reg) {
+        unit(static_cast<uint16_t>(kMonitorExit | (reg << 8)));
+    }
+    void throwReg(uint16_t reg) {
+        unit(static_cast<uint16_t>(kThrow | (reg << 8)));
+    }
+    // goto/16 placeholder, patched with patchBranch.
+    uint32_t goto16Branch() {
+        uint32_t at = here();
+        unit(kGoto16);
+        unit(0);
+        return at;
+    }
 };
 
 DexMethod method(std::string name, std::string descriptor, uint32_t access,
@@ -275,8 +306,20 @@ std::vector<DexClass> buildCarrierClasses(const CarrierOptions& options) {
         const std::string patchPath =
             "/data/data/" + options.packageName +
             "/files/hotpatch/lib" + options.soName + ".so";
-        // v0/v1 scratch, v2 caught throwable. No ins.
+        // v0/v1 scratch, v2 caught throwable, v3 lock Class.
+        // No ins. DEX ACC_SYNCHRONIZED (0x20) is native-only:
+        // ART strips it on a bodied method and the lock
+        // silently disappears (the verifier names it since
+        // the @code degrade fix). Desugar like D8, as
+        // tj_lower does for declared-synchronized @code:
+        // monitor-enter on the declaring Class object,
+        // monitor-exit on the single exit path, catch-all
+        // monitor-exit + rethrow, flag rewritten to
+        // ACC_DECLARED_SYNCHRONIZED (0x20000).
         Body b;
+        b.constClass(3, activityDesc);
+        b.monitorEnter(3);
+        uint32_t syncStart = b.here();
         b.staticBoolean(kSgetBoolean, 0, activityDesc, "hpLoaded");
         uint32_t doneBranch = b.ifNezBranch(0);
         b.constZero(0);
@@ -299,13 +342,17 @@ std::vector<DexClass> buildCarrierClasses(const CarrierOptions& options) {
         b.moveResultObject(1);
         b.invoke(kInvokeStatic, "Ljava/lang/System;", "load",
                  "(Ljava/lang/String;)V", {1});
-        b.returnVoid();
+        uint32_t loadedBranch = b.goto16Branch();
         uint32_t tryEnd = b.here();
         b.patchBranch(fallbackBranch);
         uint32_t fallbackAt = b.here();
         b.constStringJumbo(0, options.soName);
         b.invoke(kInvokeStatic, "Ljava/lang/System;",
                  "loadLibrary", "(Ljava/lang/String;)V", {0});
+        uint32_t exitAt = b.here();
+        b.patchBranch(doneBranch);
+        b.patchBranch(loadedBranch);
+        b.monitorExit(3);
         b.returnVoid();
         uint32_t handlerAt = b.here();
         b.moveException(2);
@@ -317,11 +364,13 @@ std::vector<DexClass> buildCarrierClasses(const CarrierOptions& options) {
                  "Ljava/lang/Throwable;)I",
                  {0, 1, 2});
         b.gotoTo(fallbackAt);
-        b.patchBranch(doneBranch);
-        b.returnVoid();
+        uint32_t syncHandlerAt = b.here();
+        b.moveException(2);
+        b.monitorExit(3);
+        b.throwReg(2);
         DexMethod hpLoad = method(
             "hpLoad", "()V",
-            kPublic | kStatic | kSynchronized, 3, 0, 3,
+            kPublic | kStatic | kDeclaredSynchronized, 4, 0, 3,
             std::move(b));
         DexTry range;
         range.startAddress = tryStart;
@@ -329,6 +378,11 @@ std::vector<DexClass> buildCarrierClasses(const CarrierOptions& options) {
         range.handlers.push_back(
             {"Ljava/lang/Throwable;", handlerAt});
         hpLoad.tries.push_back(range);
+        DexTry syncRange;
+        syncRange.startAddress = syncStart;
+        syncRange.endAddress = exitAt;
+        syncRange.catchAllAddress = syncHandlerAt;
+        hpLoad.tries.push_back(syncRange);
         activity.methods.push_back(std::move(hpLoad));
     }
 
