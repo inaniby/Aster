@@ -13691,6 +13691,9 @@ static std::string p4EscapeAstString(const std::string& s){
         if(c=='\\')out+="\\\\";
         else if(c=='"')out+="\\\"";
         else if(c=='\n')out+="\\n";
+        else if(c=='\r')out+="\\r";
+        else if(c=='\t')out+="\\t";
+        else if(c=='\0')out+="\\0";
         else out+=c;
     }
     return out;
@@ -24772,37 +24775,36 @@ fn p7_native_set(table: ptr, i: i32, name: ptr, sig: ptr, fn_ptr: ptr) : i32 {
     return i + 1;
 }
 // Slim (2026-12-14): data-driven table fill. Each peer's entries
-// are one packed blob ("name|sig|name|sig...") plus an address
-// table whose slots are the weak-patch sites for pruned glue
-// (null slots skip, same semantics as p7_native_set above).
-// Replaces per-entry fill code (~104 B/entry) and the per-glue
-// _addr() accessors (40 B each).
+// are one packed blob plus an address table whose slots are the
+// weak-patch sites for pruned glue (null slots skip, same
+// semantics as p7_native_set above). Replaces per-entry fill
+// code (~104 B/entry) and the per-glue _addr() accessors
+// (40 B each).
+// The blob is NUL-separated ("name\0sig\0name\0sig\0...") and
+// each table entry points straight into the static literal:
+// JNINativeMethod name/signature must be distinct
+// NUL-terminated strings alive at RegisterNatives time. The
+// first form packed "name|sig|..." and copied each segment
+// into one pair of stack buffers whose addresses every entry
+// shared, so at RegisterNatives time all entries read as the
+// LAST name/signature: only that one method bound (repeatedly,
+// last fn_ptr wins) and every other peer native method threw
+// UnsatisfiedLinkError on first Java-side call (device
+// 2026-12-18 TD-P7G score=-6: selftest's first field-accessor
+// get, nativeGet顺序码, was unbound; extra/dep/order/result
+// all true because leaf DEX bodies need no registration).
 fn p7_fill_common(table: ptr, blob: ptr, addrs: ptr, count: i32) : i32 {
     let tn: i32 = 0;
     let pos: i64 = 0;
-    let name_buf: u8[256] = 0;
-    let sig_buf: u8[256] = 0;
     let i: i32 = 0;
     while (i < count) {
-        let n: i64 = 0;
-        while (load_u8(blob + i32(pos)) != 124) {
-            store_u8(ptr(&name_buf[0]) + i32(n), load_u8(blob + i32(pos)));
-            n = n + 1;
-            pos = pos + 1;
-        }
-        store_u8(ptr(&name_buf[0]) + i32(n), 0);
+        let name: ptr = blob + i32(pos);
+        while (load_u8(blob + i32(pos)) != 0) { pos = pos + 1; }
         pos = pos + 1;
-        n = 0;
-        while (load_u8(blob + i32(pos)) != 0 &&
-               load_u8(blob + i32(pos)) != 124) {
-            store_u8(ptr(&sig_buf[0]) + i32(n), load_u8(blob + i32(pos)));
-            n = n + 1;
-            pos = pos + 1;
-        }
-        store_u8(ptr(&sig_buf[0]) + i32(n), 0);
-        if (load_u8(blob + i32(pos)) == 124) { pos = pos + 1; }
-        tn = p7_native_set(table, tn, ptr(&name_buf[0]),
-                           ptr(&sig_buf[0]),
+        let sig: ptr = blob + i32(pos);
+        while (load_u8(blob + i32(pos)) != 0) { pos = pos + 1; }
+        pos = pos + 1;
+        tn = p7_native_set(table, tn, name, sig,
                            load_ptr(addrs + i * 8));
         i = i + 1;
     }
@@ -25363,11 +25365,14 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
         std::string fillBlob;
         size_t fillCount = 0;
         if (!staticHolder) {
-            // Packed blob + address table (see p7_fill_common).
-            // A name/descriptor containing '|' or longer than
-            // the 255-byte parse buffers cannot ride the blob;
-            // fail closed rather than emit a corrupt table.
-            std::string blob = "nativeRelease|(J)V";
+            // Packed blob + address table (see p7_fill_common):
+            // NUL-separated name/signature pairs; table entries
+            // point into this static literal, so no segment is
+            // copied and no length limit applies. A name or
+            // descriptor containing a NUL byte cannot ride the
+            // blob; fail closed rather than emit a corrupt table.
+            std::string blob = std::string("nativeRelease\0(J)V\0",
+                                           19);
             fillBlob = blob;
             std::string addrFields = "a0: ptr";
             std::string addrInit = "p7_native_release";
@@ -25377,14 +25382,15 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                 if (keptGlueFilter &&
                     !keptGlueFilter->count(pm.glueFn))
                     continue;
-                if (pm.dexName.find('|') != std::string::npos ||
-                    pm.descriptor.find('|') != std::string::npos ||
-                    pm.dexName.size() > 255 ||
-                    pm.descriptor.size() > 255)
+                if (pm.dexName.find('\0') != std::string::npos ||
+                    pm.descriptor.find('\0') != std::string::npos)
                     throw Error("build-t-apk: peer method name/"
                                 "descriptor cannot ride the "
                                 "packed fill blob: " + pm.dexName);
-                blob += "|" + pm.dexName + "|" + pm.descriptor;
+                blob += pm.dexName;
+                blob += '\0';
+                blob += pm.descriptor;
+                blob += '\0';
                 addrFields += ", a" + std::to_string(entryCount) +
                               ": ptr";
                 addrInit += ", " + pm.glueFn;
