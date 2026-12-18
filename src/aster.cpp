@@ -13624,7 +13624,7 @@ static int runBuildT(int argc,char**argv){
     bool shared=false,strict=false,placeholder=false,linuxStdlib=false,staticPie=false;std::string output;std::vector<std::string> files;
     const char* usage="aster build-t [--linux|--linux-static|--static-pie] [--so] [--strict] [--placeholder-externals] <file.t>... -o <output>";
     for(int i=2;i<argc;++i){std::string a=argv[i];
-        if(a=="-h"||a=="--help"){std::cout<<"aster build-t: compile .t (Tiecode) files through .t lowering and the AArch64 backend.\nusage: "<<usage<<"\n  --linux  prepend the Aster Linux 基本库 (stdlib-t-linux/控制台.t,\n           found from the cwd or the compiler directory upward);\n           entry convention 类 启动类 / 方法 启动方法();\n           output is an Android-terminal PIE (ET_DYN, interpreter\n           /system/bin/linker64, 16 KB pages): push it to the phone,\n           chmod +x, run it directly in Termux / an Android terminal\n  --linux-static  same 基本库 + entry, but a static PIE (ET_DYN,\n           no interpreter, 16 KB pages): the kernel loads it\n           directly, runs on aarch64 Linux and Android terminals\n  --static-pie  static PIE output without prepending the 基本库\n";return 0;}
+        if(a=="-h"||a=="--help"){std::cout<<"aster build-t: compile .t (Tiecode) files through .t lowering and the AArch64 backend.\nusage: "<<usage<<"\n  --linux  prepend the Aster Linux 基本库 (stdlib-t-linux/控制台.t,\n           文件操作.t, 时间操作.t, found from the cwd or the\n           compiler directory upward);\n           entry convention 类 启动类 / 方法 启动方法();\n           output is an Android-terminal PIE (ET_DYN, interpreter\n           /system/bin/linker64, 16 KB pages): push it to the phone,\n           chmod +x, run it directly in Termux / an Android terminal\n  --linux-static  same 基本库 + entry, but a static PIE (ET_DYN,\n           no interpreter, 16 KB pages): the kernel loads it\n           directly, runs on aarch64 Linux and Android terminals\n  --static-pie  static PIE output without prepending the 基本库\n";return 0;}
         else if(a=="--so")shared=true;
         else if(a=="--linux")linuxStdlib=true;
         else if(a=="--linux-static"){linuxStdlib=true;staticPie=true;}
@@ -13669,8 +13669,20 @@ static int runBuildT(int argc,char**argv){
             }
             if(found.empty())
                 throw Error("build-t --linux: stdlib-t-linux/控制台.t not found from cwd or compiler directory upward");
-            files.insert(files.begin(),found);
-            std::cerr<<"aster build-t: note: Linux 基本库 "<<found<<"\n";
+            // The 基本库 is three files in one directory; fail
+            // closed naming the missing one rather than building
+            // with a partial library.
+            std::string libDir=found.substr(0,found.size()-std::string("控制台.t").size());
+            std::vector<std::string> libFiles;
+            for(const char* name:{"控制台.t","文件操作.t","时间操作.t"}){
+                std::string cand=libDir+name;
+                struct stat st;
+                if(::stat(cand.c_str(),&st)!=0||!S_ISREG(st.st_mode))
+                    throw Error(std::string("build-t --linux: Linux 基本库 file missing: ")+cand);
+                libFiles.push_back(cand);
+            }
+            files.insert(files.begin(),libFiles.begin(),libFiles.end());
+            std::cerr<<"aster build-t: note: Linux 基本库 "<<libDir<<" (控制台.t, 文件操作.t, 时间操作.t)\n";
         }
     }
     aster::TProgram merged=mergeTProgramFiles(files,"build-t");

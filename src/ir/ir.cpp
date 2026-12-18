@@ -4188,6 +4188,42 @@ static Ty cnExpressionType(const aster_cn::Expression& source,
                                     builtin + " expects (addr: ptr)"));
                 return Ty::Ptr;
             }
+            if (builtin == "mkdirat") {
+                if (actual != 3)
+                    throw Error(loc(source.line, source.column,
+                                    builtin + " expects (dirfd: i32, path: ptr, mode: i32)"));
+                return Ty::I32;
+            }
+            if (builtin == "unlinkat") {
+                if (actual != 3)
+                    throw Error(loc(source.line, source.column,
+                                    builtin + " expects (dirfd: i32, path: ptr, flags: i32)"));
+                return Ty::I32;
+            }
+            if (builtin == "renameat") {
+                if (actual != 4)
+                    throw Error(loc(source.line, source.column,
+                                    builtin + " expects (olddirfd: i32, oldpath: ptr, newdirfd: i32, newpath: ptr)"));
+                return Ty::I32;
+            }
+            if (builtin == "faccessat") {
+                if (actual != 4)
+                    throw Error(loc(source.line, source.column,
+                                    builtin + " expects (dirfd: i32, path: ptr, mode: i32, flags: i32)"));
+                return Ty::I32;
+            }
+            if (builtin == "nanosleep") {
+                if (actual != 2)
+                    throw Error(loc(source.line, source.column,
+                                    builtin + " expects (req: ptr, rem: ptr)"));
+                return Ty::I32;
+            }
+            if (builtin == "clock_gettime") {
+                if (actual != 2)
+                    throw Error(loc(source.line, source.column,
+                                    builtin + " expects (clockid: i32, tp: ptr)"));
+                return Ty::I32;
+            }
             if (builtin == "sizeof" && actual == 1 &&
                 (source.children[1].kind == "Identifier" ||
                  source.children[1].kind == "TypeName")) {

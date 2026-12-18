@@ -1769,6 +1769,47 @@ struct Codegen {
                     if(!exprIsPtr(*e.args[1]))throw Error(loc(e.line,e.col,"clock_gettime second argument must be ptr"));
                     return syscallInsn(113,e.args,std::vector<Ty>{Ty::I32,Ty::Ptr});
                 }
+                // Linux 基本库 file/time primitives ride these raw
+                // syscalls (asm-generic numbers, same table as above):
+                // mkdirat 34, unlinkat 35, renameat 38, faccessat 48,
+                // nanosleep 101. Answers are 0 / fd on success and the
+                // raw kernel return -errno on failure.
+                if(e.name=="mkdirat"&&!functionArities.count(e.name)){
+                    if(e.args.size()!=3)throw Error(loc(e.line,e.col,"mkdirat expects (dirfd: i32, path: ptr, mode: i32)"));
+                    if(exprIsPtr(*e.args[0]))throw Error(loc(e.line,e.col,"mkdirat first argument must be i32"));
+                    if(!exprIsPtr(*e.args[1]))throw Error(loc(e.line,e.col,"mkdirat second argument must be ptr"));
+                    if(exprIsPtr(*e.args[2]))throw Error(loc(e.line,e.col,"mkdirat third argument must be i32"));
+                    return syscallInsn(34,e.args,std::vector<Ty>{Ty::I32,Ty::Ptr,Ty::I32});
+                }
+                if(e.name=="unlinkat"&&!functionArities.count(e.name)){
+                    if(e.args.size()!=3)throw Error(loc(e.line,e.col,"unlinkat expects (dirfd: i32, path: ptr, flags: i32)"));
+                    if(exprIsPtr(*e.args[0]))throw Error(loc(e.line,e.col,"unlinkat first argument must be i32"));
+                    if(!exprIsPtr(*e.args[1]))throw Error(loc(e.line,e.col,"unlinkat second argument must be ptr"));
+                    if(exprIsPtr(*e.args[2]))throw Error(loc(e.line,e.col,"unlinkat third argument must be i32"));
+                    return syscallInsn(35,e.args,std::vector<Ty>{Ty::I32,Ty::Ptr,Ty::I32});
+                }
+                if(e.name=="renameat"&&!functionArities.count(e.name)){
+                    if(e.args.size()!=4)throw Error(loc(e.line,e.col,"renameat expects (olddirfd: i32, oldpath: ptr, newdirfd: i32, newpath: ptr)"));
+                    if(exprIsPtr(*e.args[0]))throw Error(loc(e.line,e.col,"renameat first argument must be i32"));
+                    if(!exprIsPtr(*e.args[1]))throw Error(loc(e.line,e.col,"renameat second argument must be ptr"));
+                    if(exprIsPtr(*e.args[2]))throw Error(loc(e.line,e.col,"renameat third argument must be i32"));
+                    if(!exprIsPtr(*e.args[3]))throw Error(loc(e.line,e.col,"renameat fourth argument must be ptr"));
+                    return syscallInsn(38,e.args,std::vector<Ty>{Ty::I32,Ty::Ptr,Ty::I32,Ty::Ptr});
+                }
+                if(e.name=="faccessat"&&!functionArities.count(e.name)){
+                    if(e.args.size()!=4)throw Error(loc(e.line,e.col,"faccessat expects (dirfd: i32, path: ptr, mode: i32, flags: i32)"));
+                    if(exprIsPtr(*e.args[0]))throw Error(loc(e.line,e.col,"faccessat first argument must be i32"));
+                    if(!exprIsPtr(*e.args[1]))throw Error(loc(e.line,e.col,"faccessat second argument must be ptr"));
+                    if(exprIsPtr(*e.args[2]))throw Error(loc(e.line,e.col,"faccessat third argument must be i32"));
+                    if(exprIsPtr(*e.args[3]))throw Error(loc(e.line,e.col,"faccessat fourth argument must be i32"));
+                    return syscallInsn(48,e.args,std::vector<Ty>{Ty::I32,Ty::Ptr,Ty::I32,Ty::I32});
+                }
+                if(e.name=="nanosleep"&&!functionArities.count(e.name)){
+                    if(e.args.size()!=2)throw Error(loc(e.line,e.col,"nanosleep expects (req: ptr, rem: ptr)"));
+                    if(!exprIsPtr(*e.args[0]))throw Error(loc(e.line,e.col,"nanosleep first argument must be ptr"));
+                    if(!exprIsPtr(*e.args[1]))throw Error(loc(e.line,e.col,"nanosleep second argument must be ptr"));
+                    return syscallInsn(101,e.args,std::vector<Ty>{Ty::Ptr,Ty::Ptr});
+                }
                 // v0.23.82-dev [c10]: a call on a call's result — `getCb2()(41, 42)`,
                 // `arr[0](41)`, `(*p)(41)`, `h.onGet()(41)`. The callee is an
                 // expression (`e.a`, `e.name` empty), so there is no name for

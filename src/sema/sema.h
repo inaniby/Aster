@@ -2276,6 +2276,45 @@ static bool semaTypeIsPlaceholder(const Expr& e){
             if(typeOf(*e.args[1])!=Ty::Ptr)throw Error(loc(e.line,e.col,"clock_gettime second argument must be ptr"));
             return Ty::I32;
         }
+        // Linux 基本库 file/time syscalls, typed to agree with the
+        // codegen side: mkdirat 34, unlinkat 35, renameat 38,
+        // faccessat 48, nanosleep 101 (asm-generic numbering).
+        if(e.name=="mkdirat"&&!arities.count(e.name)){
+            if(e.args.size()!=3)throw Error(loc(e.line,e.col,"mkdirat expects (dirfd: i32, path: ptr, mode: i32)"));
+            if(typeOf(*e.args[0])==Ty::Ptr)throw Error(loc(e.line,e.col,"mkdirat first argument must be i32"));
+            if(typeOf(*e.args[1])!=Ty::Ptr)throw Error(loc(e.line,e.col,"mkdirat second argument must be ptr"));
+            if(typeOf(*e.args[2])==Ty::Ptr)throw Error(loc(e.line,e.col,"mkdirat third argument must be i32"));
+            return Ty::I32;
+        }
+        if(e.name=="unlinkat"&&!arities.count(e.name)){
+            if(e.args.size()!=3)throw Error(loc(e.line,e.col,"unlinkat expects (dirfd: i32, path: ptr, flags: i32)"));
+            if(typeOf(*e.args[0])==Ty::Ptr)throw Error(loc(e.line,e.col,"unlinkat first argument must be i32"));
+            if(typeOf(*e.args[1])!=Ty::Ptr)throw Error(loc(e.line,e.col,"unlinkat second argument must be ptr"));
+            if(typeOf(*e.args[2])==Ty::Ptr)throw Error(loc(e.line,e.col,"unlinkat third argument must be i32"));
+            return Ty::I32;
+        }
+        if(e.name=="renameat"&&!arities.count(e.name)){
+            if(e.args.size()!=4)throw Error(loc(e.line,e.col,"renameat expects (olddirfd: i32, oldpath: ptr, newdirfd: i32, newpath: ptr)"));
+            if(typeOf(*e.args[0])==Ty::Ptr)throw Error(loc(e.line,e.col,"renameat first argument must be i32"));
+            if(typeOf(*e.args[1])!=Ty::Ptr)throw Error(loc(e.line,e.col,"renameat second argument must be ptr"));
+            if(typeOf(*e.args[2])==Ty::Ptr)throw Error(loc(e.line,e.col,"renameat third argument must be i32"));
+            if(typeOf(*e.args[3])!=Ty::Ptr)throw Error(loc(e.line,e.col,"renameat fourth argument must be ptr"));
+            return Ty::I32;
+        }
+        if(e.name=="faccessat"&&!arities.count(e.name)){
+            if(e.args.size()!=4)throw Error(loc(e.line,e.col,"faccessat expects (dirfd: i32, path: ptr, mode: i32, flags: i32)"));
+            if(typeOf(*e.args[0])==Ty::Ptr)throw Error(loc(e.line,e.col,"faccessat first argument must be i32"));
+            if(typeOf(*e.args[1])!=Ty::Ptr)throw Error(loc(e.line,e.col,"faccessat second argument must be ptr"));
+            if(typeOf(*e.args[2])==Ty::Ptr)throw Error(loc(e.line,e.col,"faccessat third argument must be i32"));
+            if(typeOf(*e.args[3])==Ty::Ptr)throw Error(loc(e.line,e.col,"faccessat fourth argument must be i32"));
+            return Ty::I32;
+        }
+        if(e.name=="nanosleep"&&!arities.count(e.name)){
+            if(e.args.size()!=2)throw Error(loc(e.line,e.col,"nanosleep expects (req: ptr, rem: ptr)"));
+            if(typeOf(*e.args[0])!=Ty::Ptr)throw Error(loc(e.line,e.col,"nanosleep first argument must be ptr"));
+            if(typeOf(*e.args[1])!=Ty::Ptr)throw Error(loc(e.line,e.col,"nanosleep second argument must be ptr"));
+            return Ty::I32;
+        }
         const size_t* sig=arities.find(e.name);
         if(!sig){
             // v0.23.24-dev: an indirect call. The callee is a ptr variable —

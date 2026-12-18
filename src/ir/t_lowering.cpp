@@ -533,6 +533,18 @@ void ensureStrConcat(TLoweringContext& ctx, const TNodePos& pos);
 void ensureStrOrder(TLoweringContext& ctx, const TNodePos& pos);
 void ensureAllocArray(TLoweringContext& ctx, const TNodePos& pos);
 void ensureLinuxWriteText(TLoweringContext& ctx, const TNodePos& pos);
+void ensureLinuxReadLine(TLoweringContext& ctx, const TNodePos& pos);
+void ensureLinuxReadFile(TLoweringContext& ctx, const TNodePos& pos);
+void ensureLinuxWriteFile(TLoweringContext& ctx, const TNodePos& pos);
+void ensureLinuxFileExists(TLoweringContext& ctx, const TNodePos& pos);
+void ensureLinuxDeleteFile(TLoweringContext& ctx, const TNodePos& pos);
+void ensureLinuxMakeDir(TLoweringContext& ctx, const TNodePos& pos);
+void ensureLinuxRenameFile(TLoweringContext& ctx, const TNodePos& pos);
+void ensureLinuxIsDir(TLoweringContext& ctx, const TNodePos& pos);
+void ensureLinuxFileSize(TLoweringContext& ctx, const TNodePos& pos);
+void ensureLinuxTimeMs(TLoweringContext& ctx, const TNodePos& pos);
+void ensureLinuxTimeNs(TLoweringContext& ctx, const TNodePos& pos);
+void ensureLinuxDelayMs(TLoweringContext& ctx, const TNodePos& pos);
 std::string ensureArrayLitFn(TLoweringContext& ctx, Ty elemTy,
                              uint32_t count, const TNodePos& pos);
 void ensureExcPrimitives(TLoweringContext& ctx, const TNodePos& pos);
@@ -3723,20 +3735,66 @@ E lowerCallExpr(TLoweringContext& ctx, const TExprPtr& e,
             call->object = field;
             return lowerCallExpr(ctx, call, expectedType);
         }
-        if (name == "Linux写文本" && e->args.size() == 2 &&
-            !findMethod(ctx, ctx.frame.className, name, e->args.size())) {
-            // Linux 基本库 (stdlib-t-linux) native write primitive:
-            // Linux写文本(fd, 文本) -> __aster_cn_t_linux_write_text,
-            // defined by lowering over the raw write syscall. A user
-            // method of this name shadows the builtin.
-            ensureLinuxWriteText(ctx, e->pos);
-            E call = mkCall("__aster_cn_t_linux_write_text", e->pos);
-            call->sourceName = name;
-            call->args.push_back(lowerExpr(ctx, e->args[0].expr, "整数"));
-            call->args.push_back(mkCast(
-                lowerExpr(ctx, e->args[1].expr, "文本"),
-                tyPtrToElem(Ty::U8), e->pos));
-            return call;
+        {
+            // Linux 基本库 (stdlib-t-linux) native primitives,
+            // defined by lowering over the raw syscall intrinsics
+            // (zero libc). A user method of the same name and arity
+            // shadows the builtin.
+            struct LinuxPrim {
+                const char* name;
+                const char* symbol;
+                const char* argTypes[3];
+                size_t arity;
+                void (*ensure)(TLoweringContext&, const TNodePos&);
+            };
+            static const LinuxPrim kLinuxPrims[] = {
+                {"Linux写文本", "__aster_cn_t_linux_write_text",
+                 {"整数", "文本", nullptr}, 2, ensureLinuxWriteText},
+                {"Linux读行文本", "__aster_cn_t_linux_read_line",
+                 {nullptr, nullptr, nullptr}, 0, ensureLinuxReadLine},
+                {"Linux读入文本文件", "__aster_cn_t_linux_read_file",
+                 {"文本", nullptr, nullptr}, 1, ensureLinuxReadFile},
+                {"Linux写出文本文件", "__aster_cn_t_linux_write_file",
+                 {"文本", "文本", "整数"}, 3, ensureLinuxWriteFile},
+                {"Linux文件是否存在", "__aster_cn_t_linux_file_exists",
+                 {"文本", nullptr, nullptr}, 1, ensureLinuxFileExists},
+                {"Linux删除文件", "__aster_cn_t_linux_delete_file",
+                 {"文本", nullptr, nullptr}, 1, ensureLinuxDeleteFile},
+                {"Linux创建目录", "__aster_cn_t_linux_make_dir",
+                 {"文本", nullptr, nullptr}, 1, ensureLinuxMakeDir},
+                {"Linux重命名文件", "__aster_cn_t_linux_rename_file",
+                 {"文本", "文本", nullptr}, 2, ensureLinuxRenameFile},
+                {"Linux是否为目录", "__aster_cn_t_linux_is_dir",
+                 {"文本", nullptr, nullptr}, 1, ensureLinuxIsDir},
+                {"Linux取文件大小", "__aster_cn_t_linux_file_size",
+                 {"文本", nullptr, nullptr}, 1, ensureLinuxFileSize},
+                {"Linux当前时间戳毫秒", "__aster_cn_t_linux_time_ms",
+                 {nullptr, nullptr, nullptr}, 0, ensureLinuxTimeMs},
+                {"Linux当前纳秒时间戳", "__aster_cn_t_linux_time_ns",
+                 {nullptr, nullptr, nullptr}, 0, ensureLinuxTimeNs},
+                {"Linux延时毫秒", "__aster_cn_t_linux_delay_ms",
+                 {"长整数", nullptr, nullptr}, 1, ensureLinuxDelayMs},
+            };
+            for (const LinuxPrim& prim : kLinuxPrims) {
+                if (name != prim.name ||
+                    e->args.size() != prim.arity)
+                    continue;
+                if (findMethod(ctx, ctx.frame.className, name,
+                               e->args.size()))
+                    break;
+                prim.ensure(ctx, e->pos);
+                E call = mkCall(prim.symbol, e->pos);
+                call->sourceName = name;
+                for (size_t i = 0; i < prim.arity; ++i) {
+                    E arg = lowerExpr(ctx, e->args[i].expr,
+                                      prim.argTypes[i]);
+                    if (std::string(prim.argTypes[i]) == "文本")
+                        arg = mkCast(std::move(arg),
+                                     tyPtrToElem(Ty::U8), e->pos);
+                    call->args.push_back(std::move(arg));
+                }
+                return call;
+            }
         }
         if (name == "取数组长度" && e->args.size() == 1) {
             E length = lowerLengthExpr(ctx, e->args[0].expr, e->pos);
@@ -10406,6 +10464,671 @@ void ensureLinuxWriteText(TLoweringContext& ctx, const TNodePos& pos) {
         returnStmt(mkVar("__aster_cn_t_offset", pos), pos));
     ctx.functionNames.insert(fn.name);
     ctx.result.functions.push_back(std::move(fn));
+}
+
+// ---------------------------------------------------------------------------
+// Linux 基本库 primitives beyond write text (stdlib-t-linux):
+// console line input, file read/write/exists/delete/mkdir/rename/
+// is-dir/size, wall/monotonic timestamps and millisecond delay.
+// Each is a true definition over the raw syscall intrinsics
+// (read/openat/close/fstat/faccessat/unlinkat/mkdirat/renameat/
+// clock_gettime/nanosleep, asm-generic numbering) plus the arena,
+// zero libc. Guarded by functionNames like ensureLinuxWriteText so
+// incremental segment replay stays idempotent and a program only
+// carries the primitives it actually calls. Text is NUL-terminated
+// UTF-8, so a file containing NUL bytes reads back truncated at
+// the first NUL (the 文本 representation limit, documented in
+// stdlib-t-linux/README.md).
+// ---------------------------------------------------------------------------
+namespace {
+E lxNum(int64_t value, const TNodePos& pos) {
+    if (value >= 0) return mkNum(static_cast<uint64_t>(value), pos);
+    E neg = mkExpr(Expr::Neg, pos);
+    neg->a = mkNum(static_cast<uint64_t>(-value), pos);
+    return neg;
+}
+E lxVar(const char* name, const TNodePos& pos) {
+    return mkVar(name, pos);
+}
+E lxBin(Expr::Kind kind, E a, E b, const TNodePos& pos) {
+    return mkBinary(kind, std::move(a), std::move(b), pos);
+}
+E lxCall(const char* name, ExprList args, const TNodePos& pos) {
+    return mkCallArgs(name, std::move(args), pos);
+}
+E lxAlloc(E size, const TNodePos& pos) {
+    return mkCast(lxCall("__aster_cn_t_alloc", ExprList(std::move(size)),
+                         pos),
+                  tyPtrToElem(Ty::U8), pos);
+}
+E lxByteAt(const char* buf, E index, const TNodePos& pos) {
+    E read = mkExpr(Expr::Index, pos);
+    read->a = lxVar(buf, pos);
+    read->b = std::move(index);
+    return read;
+}
+Stmt lxByteStore(const char* buf, E index, E value,
+                 const TNodePos& pos) {
+    Stmt store = mkStmt(Stmt::FieldAssign, pos);
+    E access = mkExpr(Expr::Index, pos);
+    access->a = lxVar(buf, pos);
+    access->b = std::move(index);
+    store.idx = std::move(access);
+    store.expr = std::move(value);
+    return store;
+}
+E lxFieldAt(const char* buf, Ty elem, int64_t index,
+            const TNodePos& pos) {
+    E read = mkExpr(Expr::Index, pos);
+    read->a = mkCast(lxVar(buf, pos), tyPtrToElem(elem), pos);
+    read->b = lxNum(index, pos);
+    return read;
+}
+Stmt lxFieldStore(const char* buf, Ty elem, int64_t index, E value,
+                  const TNodePos& pos) {
+    Stmt store = mkStmt(Stmt::FieldAssign, pos);
+    E access = mkExpr(Expr::Index, pos);
+    access->a = mkCast(lxVar(buf, pos), tyPtrToElem(elem), pos);
+    access->b = lxNum(index, pos);
+    store.idx = std::move(access);
+    store.expr = std::move(value);
+    return store;
+}
+Stmt lxWhile(E cond, StmtList body, const TNodePos& pos) {
+    Stmt loop = mkStmt(Stmt::While, pos);
+    loop.expr = std::move(cond);
+    loop.thenBody = std::move(body.v);
+    return loop;
+}
+Stmt lxIf(E cond, StmtList body, const TNodePos& pos) {
+    return mkIfStmt(std::move(cond), std::move(body), StmtList(), pos);
+}
+Stmt lxBreak(const TNodePos& pos) {
+    return mkStmt(Stmt::Break, pos);
+}
+Stmt lxContinue(const TNodePos& pos) {
+    return mkStmt(Stmt::Continue, pos);
+}
+// if (len + 1 >= cap) { new = alloc(cap * 2); cap *= 2;
+//   i = 0; while (i < len) { new[i] = buf[i]; i += 1; } buf = new; }
+// Scratch vars __aster_cn_t_lx_i / __aster_cn_t_lx_new must be
+// declared at function top by the caller.
+Stmt lxGrowIfFull(const TNodePos& pos) {
+    // Allocate first and only commit cap/buf on success, so an
+    // arena failure keeps the old buffer and capacity truthful
+    // (read-file then truncates; read-line is OOM-only territory).
+    StmtList body;
+    body.v.push_back(mkAssignStmt(
+        "__aster_cn_t_lx_new",
+        lxAlloc(lxBin(Expr::Mul, lxVar("__aster_cn_t_lx_cap", pos),
+                      lxNum(2, pos), pos),
+                pos),
+        pos));
+    StmtList commit;
+    commit.v.push_back(mkAssignStmt(
+        "__aster_cn_t_lx_cap",
+        lxBin(Expr::Mul, lxVar("__aster_cn_t_lx_cap", pos),
+              lxNum(2, pos), pos),
+        pos));
+    commit.v.push_back(
+        mkAssignStmt("__aster_cn_t_lx_i", lxNum(0, pos), pos));
+    StmtList copy;
+    copy.v.push_back(lxByteStore(
+        "__aster_cn_t_lx_new", lxVar("__aster_cn_t_lx_i", pos),
+        lxByteAt("__aster_cn_t_lx_buf",
+                 lxVar("__aster_cn_t_lx_i", pos), pos),
+        pos));
+    copy.v.push_back(mkAssignStmt(
+        "__aster_cn_t_lx_i",
+        lxBin(Expr::Add, lxVar("__aster_cn_t_lx_i", pos),
+              lxNum(1, pos), pos),
+        pos));
+    commit.v.push_back(lxWhile(
+        lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_i", pos),
+              lxVar("__aster_cn_t_lx_len", pos), pos),
+        std::move(copy), pos));
+    commit.v.push_back(mkAssignStmt(
+        "__aster_cn_t_lx_buf", lxVar("__aster_cn_t_lx_new", pos),
+        pos));
+    body.v.push_back(lxIf(
+        lxBin(Expr::Ne, lxVar("__aster_cn_t_lx_new", pos),
+              lxNum(0, pos), pos),
+        std::move(commit), pos));
+    return lxIf(lxBin(Expr::Ge,
+                      lxBin(Expr::Add,
+                            lxVar("__aster_cn_t_lx_len", pos),
+                            lxNum(1, pos), pos),
+                      lxVar("__aster_cn_t_lx_cap", pos), pos),
+                std::move(body), pos);
+}
+void lxDeclareBuffer(Function& fn, int64_t cap,
+                     const TNodePos& pos) {
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_cap", Ty::I32,
+                                lxNum(cap, pos), pos));
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_len", Ty::I32,
+                                lxNum(0, pos), pos));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_buf", tyPtrToElem(Ty::U8),
+        lxAlloc(lxVar("__aster_cn_t_lx_cap", pos), pos), pos));
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_i", Ty::I32,
+                                lxNum(0, pos), pos));
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_new",
+                                tyPtrToElem(Ty::U8), lxNum(0, pos),
+                                pos));
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_buf", pos),
+              lxNum(0, pos), pos),
+        lxNum(0, pos), pos));
+}
+Function lxFunction(const char* symbol, const char* source, Ty ret) {
+    Function fn;
+    fn.name = symbol;
+    fn.sourceName = source;
+    fn.retType = ret;
+    fn.returnPtr = ret.k == Ty::Ptr;
+    return fn;
+}
+void lxFinish(TLoweringContext& ctx, Function& fn) {
+    ctx.functionNames.insert(fn.name);
+    ctx.result.functions.push_back(std::move(fn));
+}
+} // namespace
+
+// Linux读行文本() -> 文本: one line from fd 0, byte at a time so
+// nothing past the newline is consumed (the next call reads the
+// next line). The trailing \n (and a \r before it) is stripped;
+// EOF with no bytes answers the empty text.
+void ensureLinuxReadLine(TLoweringContext& ctx, const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_read_line"))
+        return;
+    ensureArena(ctx, pos);
+    Function fn = lxFunction("__aster_cn_t_linux_read_line",
+                             "Linux读行文本", tyPtrToElem(Ty::U8));
+    lxDeclareBuffer(fn, 128, pos);
+    StmtList loop;
+    loop.v.push_back(lxGrowIfFull(pos));
+    loop.v.push_back(mkLetStmt(
+        "__aster_cn_t_lx_n", Ty::I32,
+        lxCall("read",
+               ExprList(lxNum(0, pos),
+                        lxBin(Expr::Add,
+                              lxVar("__aster_cn_t_lx_buf", pos),
+                              lxVar("__aster_cn_t_lx_len", pos), pos),
+                        lxNum(1, pos)),
+               pos),
+        pos));
+    // EINTR (-4) retries; EOF / error ends the line.
+    loop.v.push_back(lxIf(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_n", pos),
+              lxNum(-4, pos), pos),
+        StmtList(lxContinue(pos)), pos));
+    loop.v.push_back(lxIf(
+        lxBin(Expr::Le, lxVar("__aster_cn_t_lx_n", pos),
+              lxNum(0, pos), pos),
+        StmtList(lxBreak(pos)), pos));
+    loop.v.push_back(lxIf(
+        lxBin(Expr::Eq,
+              lxByteAt("__aster_cn_t_lx_buf",
+                       lxVar("__aster_cn_t_lx_len", pos), pos),
+              lxNum(10, pos), pos),
+        StmtList(lxBreak(pos)), pos));
+    loop.v.push_back(mkAssignStmt(
+        "__aster_cn_t_lx_len",
+        lxBin(Expr::Add, lxVar("__aster_cn_t_lx_len", pos),
+              lxNum(1, pos), pos),
+        pos));
+    fn.body.push_back(lxWhile(lxNum(1, pos), std::move(loop), pos));
+    fn.body.push_back(lxByteStore(
+        "__aster_cn_t_lx_buf", lxVar("__aster_cn_t_lx_len", pos),
+        lxNum(0, pos), pos));
+    // Strip one trailing \r (CRLF line ending).
+    StmtList strip;
+    strip.v.push_back(mkAssignStmt(
+        "__aster_cn_t_lx_len",
+        lxBin(Expr::Sub, lxVar("__aster_cn_t_lx_len", pos),
+              lxNum(1, pos), pos),
+        pos));
+    strip.v.push_back(lxByteStore(
+        "__aster_cn_t_lx_buf", lxVar("__aster_cn_t_lx_len", pos),
+        lxNum(0, pos), pos));
+    fn.body.push_back(lxIf(
+        lxBin(Expr::And,
+              lxBin(Expr::Gt, lxVar("__aster_cn_t_lx_len", pos),
+                    lxNum(0, pos), pos),
+              lxBin(Expr::Eq,
+                    lxByteAt("__aster_cn_t_lx_buf",
+                             lxBin(Expr::Sub,
+                                   lxVar("__aster_cn_t_lx_len", pos),
+                                   lxNum(1, pos), pos),
+                             pos),
+                    lxNum(13, pos), pos),
+              pos),
+        std::move(strip), pos));
+    fn.body.push_back(
+        returnStmt(lxVar("__aster_cn_t_lx_buf", pos), pos));
+    lxFinish(ctx, fn);
+}
+
+// Linux读入文本文件(路径) -> 文本: whole file; an unreadable file
+// answers the empty text (pair with Linux文件是否存在 to tell
+// missing from empty).
+void ensureLinuxReadFile(TLoweringContext& ctx, const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_read_file"))
+        return;
+    ensureArena(ctx, pos);
+    Function fn = lxFunction("__aster_cn_t_linux_read_file",
+                             "Linux读入文本文件",
+                             tyPtrToElem(Ty::U8));
+    addParam(fn, "__aster_cn_t_lx_path", tyPtrToElem(Ty::U8));
+    lxDeclareBuffer(fn, 256, pos);
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_fd", Ty::I32,
+        lxCall("openat",
+               ExprList(lxNum(-100, pos),
+                        lxVar("__aster_cn_t_lx_path", pos),
+                        lxNum(0, pos), lxNum(0, pos)),
+               pos),
+        pos));
+    {
+        StmtList fail;
+        fail.v.push_back(lxByteStore("__aster_cn_t_lx_buf",
+                                     lxNum(0, pos), lxNum(0, pos),
+                                     pos));
+        fail.v.push_back(
+            returnStmt(lxVar("__aster_cn_t_lx_buf", pos), pos));
+        fn.body.push_back(lxIf(
+            lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_fd", pos),
+                  lxNum(0, pos), pos),
+            std::move(fail), pos));
+    }
+    StmtList loop;
+    loop.v.push_back(lxGrowIfFull(pos));
+    loop.v.push_back(mkLetStmt(
+        "__aster_cn_t_lx_n", Ty::I32,
+        lxCall("read",
+               ExprList(lxVar("__aster_cn_t_lx_fd", pos),
+                        lxBin(Expr::Add,
+                              lxVar("__aster_cn_t_lx_buf", pos),
+                              lxVar("__aster_cn_t_lx_len", pos), pos),
+                        lxBin(Expr::Sub,
+                              lxBin(Expr::Sub,
+                                    lxVar("__aster_cn_t_lx_cap",
+                                          pos),
+                                    lxVar("__aster_cn_t_lx_len",
+                                          pos),
+                                    pos),
+                              lxNum(1, pos), pos)),
+               pos),
+        pos));
+    loop.v.push_back(lxIf(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_n", pos),
+              lxNum(-4, pos), pos),
+        StmtList(lxContinue(pos)), pos));
+    loop.v.push_back(lxIf(
+        lxBin(Expr::Le, lxVar("__aster_cn_t_lx_n", pos),
+              lxNum(0, pos), pos),
+        StmtList(lxBreak(pos)), pos));
+    loop.v.push_back(mkAssignStmt(
+        "__aster_cn_t_lx_len",
+        lxBin(Expr::Add, lxVar("__aster_cn_t_lx_len", pos),
+              lxVar("__aster_cn_t_lx_n", pos), pos),
+        pos));
+    fn.body.push_back(lxWhile(lxNum(1, pos), std::move(loop), pos));
+    fn.body.push_back(mkExprStmt(
+        lxCall("close", ExprList(lxVar("__aster_cn_t_lx_fd", pos)),
+               pos),
+        pos));
+    fn.body.push_back(lxByteStore(
+        "__aster_cn_t_lx_buf", lxVar("__aster_cn_t_lx_len", pos),
+        lxNum(0, pos), pos));
+    fn.body.push_back(
+        returnStmt(lxVar("__aster_cn_t_lx_buf", pos), pos));
+    lxFinish(ctx, fn);
+}
+
+// Linux写出文本文件(路径, 内容, 追加) -> 整数 1/0. Flags:
+// O_WRONLY|O_CREAT (1|64) plus O_TRUNC (512) or O_APPEND (1024),
+// mode 0644 (420). The write itself reuses the write-text loop.
+void ensureLinuxWriteFile(TLoweringContext& ctx,
+                          const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_write_file"))
+        return;
+    ensureLinuxWriteText(ctx, pos);
+    Function fn = lxFunction("__aster_cn_t_linux_write_file",
+                             "Linux写出文本文件", Ty::I32);
+    addParam(fn, "__aster_cn_t_lx_path", tyPtrToElem(Ty::U8));
+    addParam(fn, "__aster_cn_t_lx_text", tyPtrToElem(Ty::U8));
+    addParam(fn, "__aster_cn_t_lx_append", Ty::I32);
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_path", pos),
+              lxNum(0, pos), pos),
+        lxNum(0, pos), pos));
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_flags", Ty::I32,
+                                lxNum(577, pos), pos));
+    fn.body.push_back(lxIf(
+        lxBin(Expr::Ne, lxVar("__aster_cn_t_lx_append", pos),
+              lxNum(0, pos), pos),
+        StmtList(mkAssignStmt("__aster_cn_t_lx_flags",
+                              lxNum(1089, pos), pos)),
+        pos));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_fd", Ty::I32,
+        lxCall("openat",
+               ExprList(lxNum(-100, pos),
+                        lxVar("__aster_cn_t_lx_path", pos),
+                        lxVar("__aster_cn_t_lx_flags", pos),
+                        lxNum(420, pos)),
+               pos),
+        pos));
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_fd", pos),
+              lxNum(0, pos), pos),
+        lxNum(0, pos), pos));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_n", Ty::I32,
+        lxCall("__aster_cn_t_linux_write_text",
+               ExprList(lxVar("__aster_cn_t_lx_fd", pos),
+                        lxVar("__aster_cn_t_lx_text", pos)),
+               pos),
+        pos));
+    fn.body.push_back(mkExprStmt(
+        lxCall("close", ExprList(lxVar("__aster_cn_t_lx_fd", pos)),
+               pos),
+        pos));
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_n", pos),
+              lxNum(0, pos), pos),
+        lxNum(0, pos), pos));
+    fn.body.push_back(returnStmt(lxNum(1, pos), pos));
+    lxFinish(ctx, fn);
+}
+
+namespace {
+// Shared shape for the one-path yes/no primitives:
+// return syscall(...) == 0 ? 1 : 0.
+void ensureLinuxPathYesNo(TLoweringContext& ctx, const char* symbol,
+                          const char* source, const char* syscall,
+                          ExprList args, const TNodePos& pos) {
+    if (ctx.functionNames.count(symbol)) return;
+    Function fn = lxFunction(symbol, source, Ty::I32);
+    addParam(fn, "__aster_cn_t_lx_path", tyPtrToElem(Ty::U8));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_r", Ty::I32,
+        lxCall(syscall, std::move(args), pos), pos));
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_r", pos),
+              lxNum(0, pos), pos),
+        lxNum(1, pos), pos));
+    fn.body.push_back(returnStmt(lxNum(0, pos), pos));
+    lxFinish(ctx, fn);
+}
+} // namespace
+
+void ensureLinuxFileExists(TLoweringContext& ctx,
+                           const TNodePos& pos) {
+    // faccessat(AT_FDCWD, path, F_OK, 0)
+    ensureLinuxPathYesNo(
+        ctx, "__aster_cn_t_linux_file_exists", "Linux文件是否存在",
+        "faccessat",
+        ExprList(lxNum(-100, pos), lxVar("__aster_cn_t_lx_path", pos),
+                 lxNum(0, pos), lxNum(0, pos)),
+        pos);
+}
+void ensureLinuxDeleteFile(TLoweringContext& ctx,
+                           const TNodePos& pos) {
+    // unlinkat(AT_FDCWD, path, 0)
+    ensureLinuxPathYesNo(
+        ctx, "__aster_cn_t_linux_delete_file", "Linux删除文件",
+        "unlinkat",
+        ExprList(lxNum(-100, pos), lxVar("__aster_cn_t_lx_path", pos),
+                 lxNum(0, pos)),
+        pos);
+}
+void ensureLinuxMakeDir(TLoweringContext& ctx, const TNodePos& pos) {
+    // mkdirat(AT_FDCWD, path, 0777)
+    ensureLinuxPathYesNo(
+        ctx, "__aster_cn_t_linux_make_dir", "Linux创建目录",
+        "mkdirat",
+        ExprList(lxNum(-100, pos), lxVar("__aster_cn_t_lx_path", pos),
+                 lxNum(511, pos)),
+        pos);
+}
+void ensureLinuxRenameFile(TLoweringContext& ctx,
+                           const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_rename_file"))
+        return;
+    Function fn = lxFunction("__aster_cn_t_linux_rename_file",
+                             "Linux重命名文件", Ty::I32);
+    addParam(fn, "__aster_cn_t_lx_old", tyPtrToElem(Ty::U8));
+    addParam(fn, "__aster_cn_t_lx_new", tyPtrToElem(Ty::U8));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_r", Ty::I32,
+        lxCall("renameat",
+               ExprList(lxNum(-100, pos),
+                        lxVar("__aster_cn_t_lx_old", pos),
+                        lxNum(-100, pos),
+                        lxVar("__aster_cn_t_lx_new", pos)),
+               pos),
+        pos));
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_r", pos),
+              lxNum(0, pos), pos),
+        lxNum(1, pos), pos));
+    fn.body.push_back(returnStmt(lxNum(0, pos), pos));
+    lxFinish(ctx, fn);
+}
+
+namespace {
+// open (O_RDONLY|O_NONBLOCK so a fifo cannot block the stat) +
+// fstat into a 128-byte arena buffer; on any failure return
+// `fail`. The caller appends the field extraction. struct stat
+// (asm-generic): st_mode u32 at +16, st_size i64 at +48.
+Function lxStatFunction(TLoweringContext& ctx, const char* symbol,
+                        const char* source, Ty ret, int64_t fail,
+                        const TNodePos& pos) {
+    ensureArena(ctx, pos);
+    Function fn = lxFunction(symbol, source, ret);
+    addParam(fn, "__aster_cn_t_lx_path", tyPtrToElem(Ty::U8));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_buf", tyPtrToElem(Ty::U8),
+        lxAlloc(lxNum(128, pos), pos), pos));
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_buf", pos),
+              lxNum(0, pos), pos),
+        lxNum(fail, pos), pos));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_fd", Ty::I32,
+        lxCall("openat",
+               ExprList(lxNum(-100, pos),
+                        lxVar("__aster_cn_t_lx_path", pos),
+                        lxNum(2048, pos), lxNum(0, pos)),
+               pos),
+        pos));
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_fd", pos),
+              lxNum(0, pos), pos),
+        lxNum(fail, pos), pos));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_r", Ty::I32,
+        lxCall("fstat",
+               ExprList(lxVar("__aster_cn_t_lx_fd", pos),
+                        lxVar("__aster_cn_t_lx_buf", pos)),
+               pos),
+        pos));
+    fn.body.push_back(mkExprStmt(
+        lxCall("close", ExprList(lxVar("__aster_cn_t_lx_fd", pos)),
+               pos),
+        pos));
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Ne, lxVar("__aster_cn_t_lx_r", pos),
+              lxNum(0, pos), pos),
+        lxNum(fail, pos), pos));
+    return fn;
+}
+} // namespace
+
+void ensureLinuxIsDir(TLoweringContext& ctx, const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_is_dir"))
+        return;
+    Function fn = lxStatFunction(ctx, "__aster_cn_t_linux_is_dir",
+                                 "Linux是否为目录", Ty::I32, 0, pos);
+    // (st_mode & S_IFMT 0170000) == S_IFDIR 0040000
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq,
+              lxBin(Expr::BitAnd,
+                    lxFieldAt("__aster_cn_t_lx_buf", Ty::I32, 4, pos),
+                    lxNum(61440, pos), pos),
+              lxNum(16384, pos), pos),
+        lxNum(1, pos), pos));
+    fn.body.push_back(returnStmt(lxNum(0, pos), pos));
+    lxFinish(ctx, fn);
+}
+void ensureLinuxFileSize(TLoweringContext& ctx,
+                         const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_file_size"))
+        return;
+    Function fn = lxStatFunction(ctx, "__aster_cn_t_linux_file_size",
+                                 "Linux取文件大小", Ty::I64, -1, pos);
+    fn.body.push_back(returnStmt(
+        lxFieldAt("__aster_cn_t_lx_buf", Ty::I64, 6, pos), pos));
+    lxFinish(ctx, fn);
+}
+
+namespace {
+// clock_gettime(clockid) as nanoseconds; 0 on failure.
+void ensureLinuxClockNs(TLoweringContext& ctx,
+                        const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_clock_ns"))
+        return;
+    ensureArena(ctx, pos);
+    Function fn = lxFunction("__aster_cn_t_linux_clock_ns",
+                             "Linux时钟纳秒", Ty::I64);
+    addParam(fn, "__aster_cn_t_lx_clock", Ty::I32);
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_buf", tyPtrToElem(Ty::U8),
+        lxAlloc(lxNum(16, pos), pos), pos));
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_buf", pos),
+              lxNum(0, pos), pos),
+        lxNum(0, pos), pos));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_r", Ty::I32,
+        lxCall("clock_gettime",
+               ExprList(lxVar("__aster_cn_t_lx_clock", pos),
+                        lxVar("__aster_cn_t_lx_buf", pos)),
+               pos),
+        pos));
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Ne, lxVar("__aster_cn_t_lx_r", pos),
+              lxNum(0, pos), pos),
+        lxNum(0, pos), pos));
+    // timespec: sec i64 at +0, nsec i64 at +8.
+    fn.body.push_back(returnStmt(
+        lxBin(Expr::Add,
+              lxBin(Expr::Mul,
+                    lxFieldAt("__aster_cn_t_lx_buf", Ty::I64, 0, pos),
+                    mkNumL(1000000000ULL, pos), pos),
+              lxFieldAt("__aster_cn_t_lx_buf", Ty::I64, 1, pos), pos),
+        pos));
+    lxFinish(ctx, fn);
+}
+} // namespace
+
+// Linux当前时间戳毫秒() -> 长整数: CLOCK_REALTIME milliseconds
+// (the 结绳 取当前时间戳 unit, System.currentTimeMillis).
+void ensureLinuxTimeMs(TLoweringContext& ctx, const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_time_ms"))
+        return;
+    ensureLinuxClockNs(ctx, pos);
+    Function fn = lxFunction("__aster_cn_t_linux_time_ms",
+                             "Linux当前时间戳毫秒", Ty::I64);
+    fn.body.push_back(returnStmt(
+        lxBin(Expr::Div,
+              lxCall("__aster_cn_t_linux_clock_ns",
+                     ExprList(lxNum(0, pos)), pos),
+              mkNumL(1000000ULL, pos), pos),
+        pos));
+    lxFinish(ctx, fn);
+}
+// Linux当前纳秒时间戳() -> 长整数: CLOCK_MONOTONIC nanoseconds
+// (the 结绳 取当前纳秒时间戳 unit, System.nanoTime).
+void ensureLinuxTimeNs(TLoweringContext& ctx, const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_time_ns"))
+        return;
+    ensureLinuxClockNs(ctx, pos);
+    Function fn = lxFunction("__aster_cn_t_linux_time_ns",
+                             "Linux当前纳秒时间戳", Ty::I64);
+    fn.body.push_back(returnStmt(
+        lxCall("__aster_cn_t_linux_clock_ns",
+               ExprList(lxNum(1, pos)), pos),
+        pos));
+    lxFinish(ctx, fn);
+}
+// Linux延时毫秒(长整数) -> 整数 1/0: nanosleep, retrying with the
+// kernel-written remainder on EINTR. Non-positive answers 1
+// without sleeping.
+void ensureLinuxDelayMs(TLoweringContext& ctx, const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_delay_ms"))
+        return;
+    ensureArena(ctx, pos);
+    Function fn = lxFunction("__aster_cn_t_linux_delay_ms",
+                             "Linux延时毫秒", Ty::I32);
+    addParam(fn, "__aster_cn_t_lx_ms", Ty::I64);
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Le, lxVar("__aster_cn_t_lx_ms", pos),
+              lxNum(0, pos), pos),
+        lxNum(1, pos), pos));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_req", tyPtrToElem(Ty::U8),
+        lxAlloc(lxNum(32, pos), pos), pos));
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_req", pos),
+              lxNum(0, pos), pos),
+        lxNum(0, pos), pos));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_rem", tyPtrToElem(Ty::U8),
+        lxBin(Expr::Add, lxVar("__aster_cn_t_lx_req", pos),
+              lxNum(16, pos), pos),
+        pos));
+    // req = { ms / 1000, (ms % 1000) * 1000000 }
+    fn.body.push_back(lxFieldStore(
+        "__aster_cn_t_lx_req", Ty::I64, 0,
+        lxBin(Expr::Div, lxVar("__aster_cn_t_lx_ms", pos),
+              lxNum(1000, pos), pos),
+        pos));
+    fn.body.push_back(lxFieldStore(
+        "__aster_cn_t_lx_req", Ty::I64, 1,
+        lxBin(Expr::Mul,
+              lxBin(Expr::Mod, lxVar("__aster_cn_t_lx_ms", pos),
+                    lxNum(1000, pos), pos),
+              lxNum(1000000, pos), pos),
+        pos));
+    StmtList loop;
+    loop.v.push_back(mkLetStmt(
+        "__aster_cn_t_lx_r", Ty::I32,
+        lxCall("nanosleep",
+               ExprList(lxVar("__aster_cn_t_lx_req", pos),
+                        lxVar("__aster_cn_t_lx_rem", pos)),
+               pos),
+        pos));
+    loop.v.push_back(lxIf(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_r", pos),
+              lxNum(0, pos), pos),
+        StmtList(lxBreak(pos)), pos));
+    loop.v.push_back(lxIf(
+        lxBin(Expr::Ne, lxVar("__aster_cn_t_lx_r", pos),
+              lxNum(-4, pos), pos),
+        StmtList(returnStmt(lxNum(0, pos), pos)), pos));
+    // EINTR: req = rem, sleep the remainder.
+    loop.v.push_back(lxFieldStore(
+        "__aster_cn_t_lx_req", Ty::I64, 0,
+        lxFieldAt("__aster_cn_t_lx_rem", Ty::I64, 0, pos), pos));
+    loop.v.push_back(lxFieldStore(
+        "__aster_cn_t_lx_req", Ty::I64, 1,
+        lxFieldAt("__aster_cn_t_lx_rem", Ty::I64, 1, pos), pos));
+    fn.body.push_back(lxWhile(lxNum(1, pos), std::move(loop), pos));
+    fn.body.push_back(returnStmt(lxNum(1, pos), pos));
+    lxFinish(ctx, fn);
 }
 
 void ensureStrConcat(TLoweringContext& ctx, const TNodePos& pos) {
