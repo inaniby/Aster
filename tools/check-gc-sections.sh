@@ -158,6 +158,7 @@ OLD_NO_EC=0
 OLD_NO_VOLUME3=0
 OLD_NO_DEFAULTEVENTS2=0
 OLD_NO_ATTACHBASE=0
+OLD_NO_SIZENEXT=0
 if [ -n "${ASTER_OLD:-}" ]; then
     if ! "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--no-gc-sections"; then
         OLD_NO_NATIVE_GC=1
@@ -318,6 +319,13 @@ if [ -n "${ASTER_OLD:-}" ]; then
     if ! grep -aq "attachBaseContext" "$ASTER_OLD"; then
         OLD_NO_ATTACHBASE=1
     fi
+    # Size-next (section 37, 2026-12-18): APS2 packed
+    # relocations + two-entry section table + redundant
+    # reload peephole; the verifier diagnostic string is the
+    # capability probe.
+    if ! grep -aq "compact elf shape" "$ASTER_OLD"; then
+        OLD_NO_SIZENEXT=1
+    fi
 fi
 
 # Independent ELF64 reader (section headers + .dynsym + .rela.dyn
@@ -335,7 +343,7 @@ print("so_size", len(so))
 shoff, = struct.unpack_from("<Q", so, 0x28)
 shnum, shstrndx = struct.unpack_from("<HH", so, 0x3c)
 secs = []
-if shoff and shnum:
+if shoff and shnum and shstrndx:
     secs = [list(struct.unpack_from("<IIQQQQIIQQ", so, shoff + i * 64))
             for i in range(shnum)]
     shstr = secs[shstrndx]
@@ -344,10 +352,11 @@ if shoff and shnum:
         s.append(so[shstr[4] + s[0]:e].decode())
         print("section", s[-1], s[5])
 else:
-    # Compact release shape: no section headers. Read .dynsym
-    # through PT_DYNAMIC + DT_GNU_HASH (ELF spec), the same
-    # surface the loader binds through.
-    print("section_headers none")
+    # Compact release shape: two-entry section table (null +
+    # .text, e_shstrndx=0; size-next). Read .dynsym through
+    # PT_DYNAMIC + DT_GNU_HASH (ELF spec), the same surface
+    # the loader binds through.
+    print("section_headers minimal", shnum)
     phoff, = struct.unpack_from("<Q", so, 0x20)
     phentsize, phnum = struct.unpack_from("<HH", so, 0x36)
     dyn_off = dyn_size = 0
@@ -3252,11 +3261,35 @@ for i in range(shnum):
         "<IQ", d, shoff + i * shentsize + 40)[0], \
         struct.unpack_from("<Q", d, shoff + i * shentsize + 56)[0]
     secs.append((name, addr, off, size, link, entsize))
-stroff = struct.unpack_from(
-    "<Q", d, shoff + shstrndx * shentsize + 24)[0]
-def secname(n):
-    return d[stroff + n:d.index(b"\0", stroff + n)].decode()
-byname = {secname(n): (a, o, s, l, e) for n, a, o, s, l, e in secs}
+if shstrndx:
+    stroff = struct.unpack_from(
+        "<Q", d, shoff + shstrndx * shentsize + 24)[0]
+    def secname(n):
+        return d[stroff + n:d.index(b"\0", stroff + n)].decode()
+    byname = {secname(n): (a, o, s, l, e)
+              for n, a, o, s, l, e in secs}
+else:
+    # Compact two-entry table (size-next): derive the same
+    # facts from PT_DYNAMIC + the .text entry (index 1);
+    # relocations decode from the APS2 stream below.
+    phoff = struct.unpack_from("<Q", d, 0x20)[0]
+    phentsize, phnum = struct.unpack_from("<HH", d, 0x36)
+    tags = {}
+    for i in range(phnum):
+        p = struct.unpack_from("<IIQQQQQQ", d,
+                               phoff + i * phentsize)
+        if p[0] == 2:
+            for off in range(p[2], p[2] + p[5], 16):
+                tag, val = struct.unpack_from("<qQ", d, off)
+                if tag == 0:
+                    break
+                tags[tag] = val
+    secs.append((0, tags[5], tags[5], tags[10], 0, 0))
+    byname = {".text": secs[1][1:],
+              ".dynsym": (tags[6], tags[6],
+                          tags[5] - tags[6],
+                          len(secs) - 1, tags.get(11, 24)),
+              ".dynstr": (tags[5], tags[5], tags[10], 0, 0)}
 def syms(sec):
     if sec not in byname:
         return []
@@ -3274,6 +3307,43 @@ tab = syms(".symtab")
 print("dynsym_tls", sum(1 for _n, i, _s, _v, _z in dyn
                         if (i & 0xf) == 6))
 def relas(sec):
+    if not shstrndx:
+        # APS2 packed stream (format description decode).
+        if sec != ".rela.dyn" or 0x60000011 not in tags:
+            return []
+        off, size = tags[0x60000011], tags[0x60000012]
+        assert d[off:off + 4] == b"APS2"
+        pos = [off + 4]
+        def sleb():
+            result = shift = 0
+            while True:
+                byte = d[pos[0]]
+                pos[0] += 1
+                result |= (byte & 0x7f) << shift
+                shift += 7
+                if not byte & 0x80:
+                    if byte & 0x40:
+                        result -= 1 << shift
+                    return result
+        count = sleb()
+        cur_off = sleb() % 2**64
+        cur_add = 0
+        out = []
+        while len(out) < count:
+            group, flags = sleb(), sleb()
+            g_off = sleb() if flags & 2 else 0
+            g_info = sleb() if flags & 1 else 0
+            g_add = sleb() if flags & 4 else 0
+            for _ in range(group):
+                cur_off = (cur_off + (g_off if flags & 2
+                                      else sleb())) % 2**64
+                info = g_info if flags & 1 else sleb()
+                if flags & 8:
+                    cur_add += g_add if flags & 4 else sleb()
+                out.append((cur_off, info % 2**64,
+                            cur_add if flags & 8 else 0))
+        assert pos[0] == off + size
+        return out
     if sec not in byname:
         return []
     _a, off, size, _l, _e = byname[sec]
@@ -3504,11 +3574,31 @@ for i in range(shnum):
     link = struct.unpack_from("<I", d, shoff + i * shentsize + 40)[0]
     entsize = struct.unpack_from("<Q", d, shoff + i * shentsize + 56)[0]
     secs.append((nm, off, size, link, entsize))
-stroff = secs[shstrndx][1]
-def secname(n):
-    return d[stroff + n:d.index(b"\0", stroff + n)].decode()
-byname = {secname(nm): (off, size, link, entsize)
-          for nm, off, size, link, entsize in secs}
+if shstrndx:
+    stroff = secs[shstrndx][1]
+    def secname(n):
+        return d[stroff + n:d.index(b"\0", stroff + n)].decode()
+    byname = {secname(nm): (off, size, link, entsize)
+              for nm, off, size, link, entsize in secs}
+else:
+    # Compact two-entry table (size-next): PT_DYNAMIC facts.
+    phoff = struct.unpack_from("<Q", d, 0x20)[0]
+    phentsize, phnum = struct.unpack_from("<HH", d, 0x36)
+    tags = {}
+    for i in range(phnum):
+        p = struct.unpack_from("<IIQQQQQQ", d,
+                               phoff + i * phentsize)
+        if p[0] == 2:
+            for off in range(p[2], p[2] + p[5], 16):
+                tag, val = struct.unpack_from("<qQ", d, off)
+                if tag == 0:
+                    break
+                tags[tag] = val
+    secs.append((0, tags[5], tags[10], 0, 0))
+    byname = {".dynsym": (tags[6], tags[5] - tags[6],
+                          len(secs) - 1, tags.get(11, 24)),
+              ".dynstr": (tags[5], tags[10], 0, 0),
+              ".shstrtab": (0, 0, 0, 0)}
 off, size, link, entsize = byname[".dynsym"]
 strtab_off = secs[link][1]
 entries = []
@@ -3727,10 +3817,46 @@ for i in range(shnum):
     _a, off, size = struct.unpack_from(
         "<QQQ", d, shoff + i * shentsize + 16)
     secs.append((nm, off, size))
-stroff = secs[shstrndx][1]
-def secname(n):
-    return d[stroff + n:d.index(b"\0", stroff + n)].decode()
-byname = {secname(nm): (off, size) for nm, off, size in secs}
+if shstrndx:
+    stroff = secs[shstrndx][1]
+    def secname(n):
+        return d[stroff + n:d.index(b"\0", stroff + n)].decode()
+    byname = {secname(nm): (off, size) for nm, off, size in secs}
+else:
+    # Compact two-entry table (size-next): .text is entry 1,
+    # .gnu.hash comes from DT_GNU_HASH (size from its header:
+    # 16 + 8*bloom + 4*nbuckets + 4*chain entries).
+    phoff = struct.unpack_from("<Q", d, 0x20)[0]
+    phentsize, phnum = struct.unpack_from("<HH", d, 0x36)
+    tags = {}
+    for i in range(phnum):
+        p = struct.unpack_from("<IIQQQQQQ", d,
+                               phoff + i * phentsize)
+        if p[0] == 2:
+            for off in range(p[2], p[2] + p[5], 16):
+                tag, val = struct.unpack_from("<qQ", d, off)
+                if tag == 0:
+                    break
+                tags[tag] = val
+    gnu = tags[0x6ffffef5]
+    nbuckets, symoffset, bloom = struct.unpack_from(
+        "<III", d, gnu)
+    buckets = gnu + 16 + 8 * bloom
+    chain = buckets + 4 * nbuckets
+    maxsym = symoffset
+    for i in range(nbuckets):
+        start = struct.unpack_from("<I", d, buckets + 4 * i)[0]
+        if not start:
+            continue
+        j = start
+        while not struct.unpack_from(
+                "<I", d, chain + 4 * (j - symoffset))[0] & 1:
+            j += 1
+        maxsym = max(maxsym, j + 1)
+    gnu_size = 16 + 8 * bloom + 4 * nbuckets + \
+        4 * (maxsym - symoffset)
+    byname = {".text": (secs[1][1], secs[1][2]),
+              ".gnu.hash": (gnu, gnu_size)}
 off, size = byname[".text"]
 words = struct.unpack_from("<%dI" % (size // 4), d, off)
 print("text_size", size)
@@ -4025,15 +4151,19 @@ shoff, = struct.unpack_from("<Q", so, 0x28)
 shnum, shstr = struct.unpack_from("<HH", so, 0x3c)
 secs = [struct.unpack_from("<IIQQQQIIQQ", so, shoff + i * 64)
         for i in range(shnum)]
-st = secs[shstr]
 cbz = 0
-for s in secs:
-    e = so.index(b"\0", st[4] + s[0])
-    if so[st[4] + s[0]:e] == b".text":
-        for off in range(s[4], s[4] + s[5], 4):
-            w, = struct.unpack_from("<I", so, off)
-            if (w >> 24) in (0x34, 0x35, 0xB4, 0xB5):
-                cbz += 1
+if shstr:
+    st = secs[shstr]
+    text_secs = [s for s in secs
+                 if so[st[4] + s[0]:
+                       so.index(b"\0", st[4] + s[0])] == b".text"]
+else:
+    text_secs = secs[1:2]  # compact two-entry table: .text
+for s in text_secs:
+    for off in range(s[4], s[4] + s[5], 4):
+        w, = struct.unpack_from("<I", so, off)
+        if (w >> 24) in (0x34, 0x35, 0xB4, 0xB5):
+            cbz += 1
 print("cbz", cbz)
 # DEX code_item offsets from class_data: duplicates = sharing.
 def uleb(d, p):
@@ -4613,8 +4743,46 @@ DE2_C_EOF
             -L /usr/aarch64-linux-gnu "$WORK/de2-harness" "$@" \
             2>&1
     }
+    # Size-next: the release .so ships APS2 packed relocations,
+    # which only bionic applies; glibc's loader ignores
+    # DT_ANDROID_RELA, so dlopening the release shape under
+    # qemu segfaults on the first unfilled GOT slot (measured
+    # 2026-12-18; the same build with plain tables dispatches
+    # clean). Dispatch semantics are therefore exercised on
+    # --no-strip copies (plain relocation/section tables, same
+    # code); the release shape itself is gated by verify +
+    # section 37 byte probes and the device.
     for carrier in activity native; do
-        de2_run "$WORK/default2probe-$carrier-unzip/lib/arm64-v8a/libdefault2probe.so" \
+        "$ASTER" build-t-apk --carrier $carrier --no-strip \
+            --placeholder-externals \
+            --runtime-dir "$REPO/src/runtime" \
+            --package com.example.default2probe \
+            --label default2probe --so-name default2probe \
+            $STDLIB79 "$WORK/default2probe.t" \
+            -o "$WORK/default2probe-$carrier-dispatch.apk" \
+            > "$WORK/default2probe-$carrier-dispatch.out" 2>&1 \
+            || { cat "$WORK/default2probe-$carrier-dispatch.out"; \
+                 fail "default2probe $carrier dispatch build"; }
+        mkdir -p "$WORK/default2probe-$carrier-dispatch-unzip"
+        unzip -o -q "$WORK/default2probe-$carrier-dispatch.apk" \
+            -d "$WORK/default2probe-$carrier-dispatch-unzip" \
+            || fail "default2probe $carrier dispatch unzip"
+    done
+    "$ASTER" build-t-apk --carrier activity --no-strip \
+        --placeholder-externals --runtime-dir "$REPO/src/runtime" \
+        --package com.example.default2probe2 \
+        --label default2probe2 --so-name default2probe2 \
+        $STDLIB79 "$WORK/default2probe2.t" \
+        -o "$WORK/default2probe2-dispatch.apk" \
+        > "$WORK/default2probe2-dispatch.out" 2>&1 \
+        || { cat "$WORK/default2probe2-dispatch.out"; \
+             fail "default2probe2 dispatch build"; }
+    mkdir -p "$WORK/default2probe2-dispatch-unzip"
+    unzip -o -q "$WORK/default2probe2-dispatch.apk" \
+        -d "$WORK/default2probe2-dispatch-unzip" \
+        || fail "default2probe2 dispatch unzip"
+    for carrier in activity native; do
+        de2_run "$WORK/default2probe-$carrier-dispatch-unzip/lib/arm64-v8a/libdefault2probe.so" \
             com_example_default2probe $carrier \
             > "$WORK/de2-$carrier.log" \
             || { cat "$WORK/de2-$carrier.log"; \
@@ -4641,7 +4809,7 @@ DE2_C_EOF
         grep -q "BACK ret=1" "$WORK/de2-$carrier.log" \
             || fail "default2probe $carrier back handler not handled"
     done
-    de2_run "$WORK/default2probe2-unzip/lib/arm64-v8a/libdefault2probe2.so" \
+    de2_run "$WORK/default2probe2-dispatch-unzip/lib/arm64-v8a/libdefault2probe2.so" \
         com_example_default2probe2 \
         > "$WORK/de2-methodform.log" \
         || { cat "$WORK/de2-methodform.log"; \
@@ -4744,6 +4912,168 @@ if [ -n "${ASTER_OLD:-}" ] && [ "$OLD_NO_DEFAULTEVENTS2" -eq 1 ]; then
         "$WORK/default2probe-old.verify" \
         || fail "old-package verify does not name nj root"
     pass "old binary: object/method/onInit handlers pruned, new verifier rejects onInit/nj (old-fail shape)"
+fi
+
+# --- 37. size-next: APS2 packed relocations + minimal sections --
+# Release shape (export restriction + strip) ships relocations
+# APS2-packed (DT_ANDROID_RELA/RELASZ, bionic packed format,
+# API 23+; JUMP_SLOTs included, no DT_RELA/DT_JMPREL family)
+# and a two-entry section table (null + .text, e_shentsize=64,
+# no .shstrtab); the compaction pass also drops redundant
+# frame-slot reloads. The probe below decodes APS2 from the
+# format description (grouped fields offset/info/addend,
+# running offset/addend, absolute r_info, exact consumption),
+# independent of emitter and verifier tables. Inspection
+# shape (--export-all --no-strip) keeps plain tables and the
+# full section table. Old-fail: a pre-size-next binary ships
+# plain DT_RELA/DT_JMPREL + full sections, its package is
+# larger, and the new verifier rejects it by name
+# ("compact elf shape"). Device is the real gate for bionic
+# accepting APS2 + the two-entry table.
+cat > "$WORK/aps2probe.py" <<'PYEOF'
+import struct, sys, zipfile
+def load(path):
+    z = zipfile.ZipFile(path)
+    name = [n for n in z.namelist() if n.endswith(".so")][0]
+    return z.read(name)
+def dyntags(b):
+    phoff, = struct.unpack_from("<Q", b, 0x20)
+    phentsize, phnum = struct.unpack_from("<HH", b, 0x36)
+    tags = {}
+    for i in range(phnum):
+        p = struct.unpack_from("<IIQQQQQQ", b,
+                               phoff + i * phentsize)
+        if p[0] != 2:
+            continue
+        for off in range(p[2], p[2] + p[5], 16):
+            tag, val = struct.unpack_from("<qQ", b, off)
+            if tag == 0:
+                break
+            tags[tag] = val
+    return tags
+def decode_aps2(b, off, size):
+    assert b[off:off + 4] == b"APS2", b[off:off + 4]
+    pos = [off + 4]
+    end = off + size
+    def sleb():
+        result = shift = 0
+        while True:
+            assert pos[0] < end, "truncated APS2"
+            byte = b[pos[0]]
+            pos[0] += 1
+            result |= (byte & 0x7f) << shift
+            shift += 7
+            if not byte & 0x80:
+                if byte & 0x40:
+                    result -= 1 << shift
+                return result
+    count = sleb()
+    cur_off = sleb() & (2**64 - 1)
+    cur_add = 0
+    rels = []
+    while len(rels) < count:
+        group = sleb()
+        flags = sleb()
+        assert group > 0 and flags & ~0xf == 0, (group, flags)
+        assert not (flags & 4) or flags & 8, flags
+        g_off = sleb() if flags & 2 else 0
+        g_info = sleb() if flags & 1 else 0
+        g_add = sleb() if flags & 4 else 0
+        for _ in range(group):
+            cur_off = (cur_off +
+                       (g_off if flags & 2 else sleb())) % 2**64
+            info = g_info if flags & 1 else sleb()
+            if flags & 8:
+                cur_add += g_add if flags & 4 else sleb()
+            rels.append((cur_off, info & 0xffffffff,
+                         info >> 32,
+                         cur_add if flags & 8 else 0))
+    assert pos[0] == end, (pos[0], end)
+    return rels
+mode, path = sys.argv[1], sys.argv[2]
+b = load(path)
+shoff, = struct.unpack_from("<Q", b, 0x28)
+shentsize, shnum, shstrndx = struct.unpack_from("<HHH", b, 0x3a)
+tags = dyntags(b)
+if mode == "compact":
+    assert shentsize == 64 and shoff != 0 and shoff % 8 == 0, \
+        (shoff, shentsize)
+    assert shnum == 2 and shstrndx == 0, (shnum, shstrndx)
+    assert shoff + shnum * shentsize <= len(b)
+    assert 0x60000011 in tags and 0x60000012 in tags, sorted(tags)
+    assert 7 not in tags and 23 not in tags, sorted(tags)
+    rels = decode_aps2(b, tags[0x60000011], tags[0x60000012])
+    assert rels, "no packed relocations"
+    types = {r[1] for r in rels}
+    # JUMP_SLOT (1026) rides in the packed table; RELATIVE
+    # (1027) covers the GOT/data slots.
+    assert 1026 in types and 1027 in types, sorted(types)
+    assert all(r[0] < len(b) + 2**24 for r in rels)
+    print("aps2 compact ok", len(rels), "relocations,",
+          tags[0x60000012], "packed bytes")
+elif mode == "plain":
+    assert shnum > 2, shnum
+    assert 7 in tags, sorted(tags)
+    assert 0x60000011 not in tags, sorted(tags)
+    print("plain tables ok, shnum", shnum)
+else:
+    raise SystemExit("unknown mode " + mode)
+PYEOF
+for carrier in activity native; do
+    python3 "$WORK/aps2probe.py" compact \
+        "$WORK/default2probe-$carrier.apk" \
+        || fail "size-next $carrier compact shape probe"
+    grep -q "compact elf shape" \
+        "$WORK/default2probe-$carrier.verify" \
+        || fail "size-next $carrier verify lacks compact elf shape"
+    grep -q "packed relocations" \
+        "$WORK/default2probe-$carrier.verify" \
+        || fail "size-next $carrier verify lacks packed relocations"
+done
+pass "size-next: APS2 packed relocations + two-entry section table both carriers, verify named"
+"$ASTER" build-t-apk --carrier activity --export-all --no-strip \
+    --placeholder-externals --runtime-dir "$REPO/src/runtime" \
+    --package com.example.default2probe --label default2probe \
+    --so-name default2probe $STDLIB79 \
+    "$WORK/default2probe.t" \
+    -o "$WORK/default2probe-inspect.apk" \
+    > "$WORK/default2probe-inspect.out" 2>&1 \
+    || { cat "$WORK/default2probe-inspect.out"; \
+         fail "size-next inspection build"; }
+"$ASTER" verify-t-apk "$WORK/default2probe-inspect.apk" \
+    > "$WORK/default2probe-inspect.verify" 2>&1 \
+    || { cat "$WORK/default2probe-inspect.verify"; \
+         fail "size-next inspection verify"; }
+python3 "$WORK/aps2probe.py" plain \
+    "$WORK/default2probe-inspect.apk" \
+    || fail "size-next inspection shape not plain"
+pass "size-next: inspection shape keeps plain relocation/section tables, verify PASS"
+if [ -n "${ASTER_OLD:-}" ] && [ "$OLD_NO_SIZENEXT" -eq 1 ]; then
+    "$ASTER_OLD" build-t-apk --carrier activity \
+        --placeholder-externals --runtime-dir "$REPO/src/runtime" \
+        --package com.example.default2probe --label default2probe \
+        --so-name default2probe $STDLIB79 \
+        "$WORK/default2probe.t" \
+        -o "$WORK/default2probe-sizenext-old.apk" \
+        > "$WORK/default2probe-sizenext-old.out" 2>&1 \
+        || { cat "$WORK/default2probe-sizenext-old.out"; \
+             fail "old size-next probe build"; }
+    python3 "$WORK/aps2probe.py" plain \
+        "$WORK/default2probe-sizenext-old.apk" \
+        || fail "old package unexpectedly compact"
+    if "$ASTER" verify-t-apk \
+            "$WORK/default2probe-sizenext-old.apk" \
+            > "$WORK/default2probe-sizenext-old.verify" 2>&1; then
+        fail "new verifier accepts old plain-table package"
+    fi
+    grep -q "compact elf shape: no DT_ANDROID_RELA" \
+        "$WORK/default2probe-sizenext-old.verify" \
+        || fail "old-package verify does not name compact elf shape"
+    new_size=$(wc -c < "$WORK/default2probe-activity.apk")
+    old_size=$(wc -c < "$WORK/default2probe-sizenext-old.apk")
+    [ "$new_size" -lt "$old_size" ] \
+        || fail "size-next package not smaller ($new_size >= $old_size)"
+    pass "old binary: plain tables, larger package ($old_size -> $new_size), new verifier rejects compact elf shape (old-fail)"
 fi
 
 echo "ALL PASS: check-gc-sections"

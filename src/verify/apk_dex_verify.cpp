@@ -4484,6 +4484,7 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
     uint64_t hashVa = 0, gnuHashVa = 0;
     uint64_t relaVa = 0, relaSz = 0, relaEnt = 24;
     uint64_t jmprelVa = 0, pltrelSz = 0;
+    uint64_t androidRelaVa = 0, androidRelaSz = 0;
     std::vector<uint64_t> neededNameOffs;
     for (uint64_t p = dynOff; p + 16 <= dynOff + dynFilesz && b.ok(size_t(p), 16);
          p += 16) {
@@ -4502,6 +4503,8 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
         else if (tag == 9) relaEnt = val;       // DT_RELAENT
         else if (tag == 23) jmprelVa = val;     // DT_JMPREL
         else if (tag == 2) pltrelSz = val;      // DT_PLTRELSZ
+        else if (tag == 0x60000011) androidRelaVa = val;
+        else if (tag == 0x60000012) androidRelaSz = val;
     }
     uint64_t symOff = 0, strOff = 0;
     bool dynOk = symtabVa && strtabVa && vaddrToOff(symtabVa, symOff) &&
@@ -4510,6 +4513,117 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
              dynOk ? "DT_SYMTAB/DT_STRTAB resolve inside PT_LOAD"
                    : "DT_SYMTAB/DT_STRTAB missing or unresolvable");
     if (!dynOk) return;
+    // APS2 packed relocations (DT_ANDROID_RELA/RELASZ, bionic
+    // packed-relocation format, API 23+): decoded here from the
+    // format description, not from emitter tables -- "APS2",
+    // SLEB128 count, SLEB128 initial r_offset, then groups:
+    // SLEB128 size, SLEB128 flags (1 grouped by r_info, 2
+    // grouped by r_offset delta, 4 grouped by r_addend delta,
+    // 8 has addend), the grouped fields in offset/info/addend
+    // order, then per relocation the ungrouped fields in the
+    // same order. r_offset/r_addend are running values (deltas
+    // add modulo 2^64); r_info is absolute. The stream must be
+    // consumed exactly. Cross-checked against llvm-readelf
+    // decoding of ld.lld --pack-dyn-relocs=android output.
+    std::vector<ElfRel> packedRels;
+    std::string packedError;
+    if (androidRelaVa || androidRelaSz) {
+        uint64_t off = 0;
+        if (!androidRelaVa || !androidRelaSz ||
+            !vaddrToOff(androidRelaVa, off) ||
+            !b.ok(size_t(off), size_t(androidRelaSz)))
+            packedError = "DT_ANDROID_RELA/RELASZ unresolvable";
+        else {
+            size_t pos = size_t(off);
+            const size_t end = pos + size_t(androidRelaSz);
+            auto sleb = [&](int64_t& out) {
+                uint64_t result = 0;
+                unsigned shift = 0;
+                for (;;) {
+                    if (pos >= end || shift >= 70) return false;
+                    uint8_t byte = b.p[pos++];
+                    if (shift < 64)
+                        result |= uint64_t(byte & 0x7f) << shift;
+                    shift += 7;
+                    if (!(byte & 0x80)) {
+                        if (shift < 64 && (byte & 0x40))
+                            result |= ~uint64_t(0) << shift;
+                        out = int64_t(result);
+                        return true;
+                    }
+                }
+            };
+            int64_t count = 0, initOff = 0;
+            if (end - pos < 4 || std::memcmp(b.p + pos, "APS2", 4))
+                packedError = "missing APS2 magic";
+            else {
+                pos += 4;
+                if (!sleb(count) || count < 0 ||
+                    uint64_t(count) > androidRelaSz ||
+                    !sleb(initOff))
+                    packedError = "bad APS2 header";
+            }
+            uint64_t curOff = uint64_t(initOff);
+            int64_t curAdd = 0;
+            int64_t done = 0;
+            while (packedError.empty() && done < count) {
+                int64_t groupSize = 0, flags = 0;
+                if (!sleb(groupSize) || !sleb(flags) ||
+                    groupSize <= 0 || done + groupSize > count ||
+                    flags < 0 || (flags & ~int64_t(0xf)) ||
+                    ((flags & 4) && !(flags & 8))) {
+                    packedError = "bad APS2 group header";
+                    break;
+                }
+                int64_t groupOffDelta = 0, groupInfo = 0,
+                        groupAddDelta = 0;
+                if ((flags & 2) && !sleb(groupOffDelta))
+                    packedError = "truncated APS2 group";
+                if (packedError.empty() && (flags & 1) &&
+                    !sleb(groupInfo))
+                    packedError = "truncated APS2 group";
+                if (packedError.empty() && (flags & 4) &&
+                    !sleb(groupAddDelta))
+                    packedError = "truncated APS2 group";
+                for (int64_t i = 0;
+                     packedError.empty() && i < groupSize; i++) {
+                    int64_t offDelta = groupOffDelta;
+                    int64_t info = groupInfo;
+                    if (!(flags & 2) && !sleb(offDelta))
+                        packedError = "truncated APS2 entry";
+                    if (packedError.empty() && !(flags & 1) &&
+                        !sleb(info))
+                        packedError = "truncated APS2 entry";
+                    int64_t addDelta = groupAddDelta;
+                    if (packedError.empty() && (flags & 8) &&
+                        !(flags & 4) && !sleb(addDelta))
+                        packedError = "truncated APS2 entry";
+                    if (!packedError.empty()) break;
+                    curOff += uint64_t(offDelta);
+                    if (flags & 8)
+                        curAdd = int64_t(uint64_t(curAdd) +
+                                         uint64_t(addDelta));
+                    ElfRel e;
+                    e.offset = curOff;
+                    e.type = uint32_t(uint64_t(info) & 0xffffffffu);
+                    e.sym = uint64_t(info) >> 32;
+                    e.addend = (flags & 8) ? curAdd : 0;
+                    packedRels.push_back(e);
+                    done++;
+                }
+            }
+            if (packedError.empty() && pos != end)
+                packedError = "APS2 stream not consumed exactly (" +
+                              num(end - pos) + " byte(s) left)";
+            if (!packedError.empty()) packedRels.clear();
+        }
+        ck.check(name + " packed relocations", packedError.empty(),
+                 packedError.empty()
+                     ? num(packedRels.size()) +
+                           " APS2 relocation(s) decoded from " +
+                           num(androidRelaSz) + " byte(s)"
+                     : packedError);
+    }
     // Symbol count from DT_HASH nchain, else walk DT_GNU_HASH.
     uint64_t symCount = 0;
     uint64_t hashOff = 0;
@@ -4571,6 +4685,11 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
         };
         scanRela(relaVa, relaSz, relaEnt);
         scanRela(jmprelVa, pltrelSz, relaEnt);
+        // Packed relocations reference imports the same way;
+        // without this the minimal section table (no SHT_DYNSYM)
+        // hides every undefined symbol again.
+        for (auto& rel : packedRels)
+            if (rel.sym + 1 > symCount) symCount = rel.sym + 1;
     }
     std::vector<std::string> defined;
     std::vector<ElfSym> elfSyms;  // index-aligned with dynsym
@@ -4721,6 +4840,38 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
                                : "missing from dynsym: " + missing +
                                      " (platform name lookup "
                                      "would fail)");
+        // Compact ELF shape (size-next): the export-restricted
+        // carrier .so ships APS2-packed relocations and the
+        // two-entry section table. An inspection shape
+        // (--no-strip, SHT_SYMTAB present) keeps the plain
+        // tables and is not judged; a plain library or a
+        // whole-library build is not judged either. A carrier
+        // package built before this shape fails here by name.
+        bool hasSymtabSection = false;
+        if (shOk)
+            for (uint16_t i = 0; i < shNum; i++)
+                if (b.u32(size_t(shOff) + size_t(i) * shEntSize +
+                          4) == 2)
+                    hasSymtabSection = true;
+        if (symOk && present > 0 && exportRestricted &&
+            !hasSymtabSection) {
+            std::string why;
+            if (!androidRelaVa || !androidRelaSz)
+                why = "no DT_ANDROID_RELA packed relocations";
+            else if (!packedError.empty())
+                why = packedError;
+            else if (relaVa || jmprelVa)
+                why = "plain DT_RELA/DT_JMPREL tables still "
+                      "shipped beside APS2";
+            else if (shNum > 2)
+                why = "section table has " + num(shNum) +
+                      " entries, compact shape ships 2";
+            ck.check(name + " compact elf shape", why.empty(),
+                     why.empty()
+                         ? "APS2 packed relocations, two-entry "
+                           "section table"
+                         : why);
+        }
     }
     // Undefined strong symbols must be resolvable from DT_NEEDED.
     // When every needed library is one of the five system libraries,
@@ -4864,6 +5015,15 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
         };
         collectRela(relaVa, relaSz);
         collectRela(jmprelVa, pltrelSz);
+        if (!packedError.empty()) relaOk = false;
+        for (auto& e : packedRels) {
+            bool dup = false;
+            for (auto& o : elfRels)
+                if (o.offset == e.offset && o.type == e.type &&
+                    o.sym == e.sym && o.addend == e.addend)
+                    dup = true;
+            if (!dup) elfRels.push_back(e);
+        }
     }
     {
         uint64_t tprelCount = 0, firstOff = 0, firstSym = 0;
@@ -5022,7 +5182,11 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
         // .dynsym/.dynstr, whose bytes decode as bogus
         // branches); exec PT_LOADs otherwise.
         std::vector<std::pair<uint64_t, uint64_t>> scanRanges;
-        if (shOff != 0 && shEntSize == 64 &&
+        // The compact two-entry table names .text only and does
+        // not describe the PLT; bounding the audit by it would
+        // flag every PLT branch. That shape takes the
+        // metadata-bounded PT_LOAD scan below instead.
+        if (shNum > 2 && shOff != 0 && shEntSize == 64 &&
             b.ok(size_t(shOff), size_t(shNum) * shEntSize)) {
             for (uint16_t i = 0; i < shNum; i++) {
                 size_t p = size_t(shOff) + size_t(i) * shEntSize;
@@ -5048,7 +5212,8 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
             // audit, never widen it past a table.
             uint64_t metaVa = UINT64_MAX;
             for (uint64_t va : {symtabVa, strtabVa, hashVa,
-                                gnuHashVa, relaVa, jmprelVa})
+                                gnuHashVa, relaVa, jmprelVa,
+                                androidRelaVa})
                 if (va && va < metaVa) metaVa = va;
             for (auto& l : loads) {
                 if (!(l.flags & 1)) continue;

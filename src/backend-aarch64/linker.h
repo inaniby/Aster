@@ -224,9 +224,13 @@ struct SoDynSpec {
     // unversioned too), and stops the writable PT_LOAD's file
     // size at .dynamic instead of padding the RELRO page out
     // to its end in the file (memsz unchanged; the loader
-    // zero-fills the tail). Section headers stay (dropping
-    // them is a separate, device-gated step). Every other
-    // path keeps the historical layout byte for byte.
+    // zero-fills the tail). Size-next (2026-12-18) adds APS2
+    // packed relocations (DT_ANDROID_RELA, JUMP_SLOTs included)
+    // inside the plain tables' reservation and a two-entry
+    // section table (null + .text, e_shentsize stays 64 --
+    // e_shentsize=0 was device-rejected 2026-12-14); both are
+    // device-gated in check-gc-sections section 37. Every
+    // other path keeps the historical layout byte for byte.
     bool compactLayout=false;
 };
 

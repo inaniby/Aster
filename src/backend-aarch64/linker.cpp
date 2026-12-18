@@ -4536,6 +4536,134 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
                 if(inAddendRange(off,off+8))continue;
                 removed.insert(off+4);
             }
+            // ---- Redundant reload peephole (size-next) ----------
+            // The pair rule above only catches a reload directly
+            // after its spill. The stack-slot codegen also
+            // reloads a slot into the register that already holds
+            // it a few instructions later (418 sites on the
+            // template, ~118 B deflated measured). Track, within
+            // a straight-line run, which register holds each
+            // 8-byte frame slot's value; a 64-bit ldr Xt,[sp,#k]
+            // whose slot is tracked to Xt rewrites the value
+            // already there and removes. Soundness is by
+            // whitelist: only instruction forms decoded exactly
+            // below let tracking continue (their register write,
+            // if any, invalidates that register's slots); every
+            // other form -- calls, branches, patch sites, entry
+            // points, removed instructions, non-sp stores (a
+            // frame slot's address may have escaped), writeback
+            // or pair load/stores, FP/SIMD -- clears the table.
+            // Partial-width sp stores invalidate the overlapped
+            // slot; partial loads write their register.
+            {
+                std::map<uint64_t,uint32_t> slotReg; // slot -> rt
+                auto clearReg=[&](uint32_t rd){
+                    for(auto it=slotReg.begin();it!=slotReg.end();)
+                        if(it->second==rd)it=slotReg.erase(it);
+                        else ++it;
+                };
+                for(uint64_t off=0;off+4<=text.size();off+=4){
+                    if(entryPoint(off))slotReg.clear();
+                    if(patchSites.count(off)||removed.count(off)){
+                        slotReg.clear();
+                        continue;
+                    }
+                    const uint32_t w=wordAt(off);
+                    const uint32_t rd=w&31u;
+                    const uint32_t rn=(w>>5)&31u;
+                    // Unsigned-immediate load/store, V=0:
+                    // size[31:30] 111 0 01 opc[23:22] imm12 rn rt.
+                    if((w&0x3b000000u)==0x39000000u){
+                        const uint32_t size=w>>30;
+                        const uint32_t opc=(w>>22)&3u;
+                        const uint64_t slot=
+                            uint64_t((w>>10)&0xfffu)<<size;
+                        if(opc==2||opc==3){ // sign-extending loads
+                            if(rn!=31)clearReg(rd);
+                            else clearReg(rd);
+                            continue;
+                        }
+                        if(rn==31){
+                            if(size==3&&opc==1&&rd!=31){
+                                auto it=slotReg.find(slot);
+                                if(it!=slotReg.end()&&it->second==rd&&
+                                   !entryPoint(off)&&
+                                   !inAddendRange(off,off+4)){
+                                    removed.insert(off);
+                                    continue;
+                                }
+                                clearReg(rd);
+                                slotReg[slot]=rd;
+                            }else if(size==3&&opc==0){
+                                if(rd==31)slotReg.erase(slot);
+                                else{
+                                    clearReg(rd);
+                                    slotReg[slot]=rd;
+                                }
+                            }else if(opc==0){
+                                // Partial store: invalidate the
+                                // overlapped 8-byte slot(s).
+                                const uint64_t lo=slot>=7?slot-7:0;
+                                const uint64_t hi=slot+(1u<<size);
+                                for(auto it=slotReg.begin();
+                                    it!=slotReg.end();)
+                                    if(it->first>=lo&&it->first<hi)
+                                        it=slotReg.erase(it);
+                                    else ++it;
+                            }else{
+                                clearReg(rd); // partial load writes rd
+                            }
+                        }else if(opc==0){
+                            slotReg.clear(); // may alias a frame slot
+                        }else{
+                            clearReg(rd); // non-sp load writes rd
+                        }
+                        continue;
+                    }
+                    if(w==0xd503201fu)continue; // NOP
+                    // LDR literal (GP): writes rt.
+                    if((w&0x3b000000u)==0x18000000u){
+                        clearReg(rd);
+                        continue;
+                    }
+                    // Data-processing forms that write rd (or, for
+                    // cmp/tst with S set and rd=31, nothing):
+                    // add/sub imm, logical imm, movz/movk/movn,
+                    // bitfield, extr, adr/adrp, add/sub shifted and
+                    // extended register, logical shifted register,
+                    // conditional select, madd/msub, 2-source DP.
+                    const bool dpImm=
+                        (w&0x1f800000u)==0x11000000u|| // add/sub imm
+                        (w&0x1f800000u)==0x12000000u|| // logical imm
+                        (w&0x1f800000u)==0x12800000u|| // mov wide
+                        (w&0x1f800000u)==0x13000000u|| // bitfield
+                        (w&0x1f800000u)==0x13800000u|| // extr
+                        (w&0x1f000000u)==0x10000000u;  // adr/adrp
+                    const bool dpReg=
+                        (w&0x1f200000u)==0x0b000000u|| // add/sub shifted
+                        (w&0x1fe00000u)==0x0b200000u|| // add/sub extended
+                        (w&0x1f000000u)==0x0a000000u|| // logical shifted
+                        (w&0x1fe00c00u)==0x1a800000u|| // csel family
+                        (w&0x1f000000u)==0x1b000000u|| // madd/msub
+                        (w&0x1fe00000u)==0x1ac00000u;  // 2-source DP
+                    if(dpImm||dpReg){
+                        const bool setsFlags=
+                            ((w>>29)&1u)&&
+                            ((w&0x1f800000u)==0x11000000u||
+                             (w&0x1f800000u)==0x12000000u||
+                             (w&0x1f200000u)==0x0b000000u||
+                             (w&0x1fe00000u)==0x0b200000u||
+                             (w&0x1f000000u)==0x0a000000u);
+                        if(rd==31){
+                            // cmp/tst write nothing; anything else
+                            // with rd=31 touches sp.
+                            if(!setsFlags)slotReg.clear();
+                        }else clearReg(rd);
+                        continue;
+                    }
+                    slotReg.clear(); // unmodelled: barrier
+                }
+            }
         }
         for(uint64_t off:spec.removableNops){
             if(off%4||off+4>text.size()||wordAt(off)!=0xd503201fu)
@@ -4815,7 +4943,16 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     // holds while nothing else is interleaved.
     const uint64_t nRelaDyn=nRel+nIO+nTls+nDataRelImport;  // + one R_AARCH64_GLOB_DAT per data import
     const uint64_t relaDynOff=alignUp(gnuHashOff+gnuHashSize,8),relaDynSize=nRelaDyn*sizeof(Rela);
-    const uint64_t relaPltOff=alignUp(relaDynOff+relaDynSize,8),relaPltSize=uint64_t(nIF)*sizeof(Rela);
+    // Compact (size-next): the relocation tables ship APS2-packed
+    // (DT_ANDROID_RELA, bionic packed relocations, API 23+;
+    // minSdk is 26) inside the plain tables' reservation, JUMP_SLOTs
+    // included, so no DT_JMPREL family is needed. The reservation
+    // keeps every later address identical to the plain layout; the
+    // tail past the packed stream is zero fill, which deflate
+    // removes. 64 B of slack covers the packed header on a
+    // relocation table too small for the per-entry saving to.
+    const uint64_t relaPltOff=alignUp(relaDynOff+relaDynSize,8),
+        relaPltSize=uint64_t(nIF)*sizeof(Rela)+(compact?64:0);
     uint64_t seg0End=relaPltOff+relaPltSize;
     // v0.23.51-dev: the three GNU version sections ride in the read-only PT_LOAD right
     // after .rela.plt, so no earlier offset or vaddr moves. .gnu.version is one 2-byte
@@ -4857,17 +4994,34 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     dyn.push_back({6,dynsymOff});
     dyn.push_back({10,dynstrSize});
     dyn.push_back({11,sizeof(Sym)});
-    dyn.push_back({7,relaDynOff});
-    dyn.push_back({8,relaDynSize});
-    dyn.push_back({9,sizeof(Rela)});
-    dyn.push_back({1879048185,(uint64_t)nRel});            // DT_RELACOUNT
-    if(nIF>0){
-        dyn.push_back({23,relaPltOff});                    // DT_JMPREL
-        dyn.push_back({2,relaPltSize});                    // DT_PLTRELSZ
-        dyn.push_back({20,7});                             // DT_PLTREL = DT_RELA
-        dyn.push_back({3,gotPltVaddr});                    // DT_PLTGOT
-        dyn.push_back({24,0});                             // DT_BIND_NOW
-        dyn.push_back({30,0x8});                           // DT_FLAGS = DF_BIND_NOW
+    if(compact){
+        // APS2 packed relocations (size is patched in once the
+        // stream is encoded, below): DT_ANDROID_RELA/RELASZ are
+        // the bionic tags (0x60000011/0x60000012, checked against
+        // ld.lld --pack-dyn-relocs=android output). JUMP_SLOTs
+        // ride in the packed table and bionic applies them at
+        // load like any other relocation, so the DT_JMPREL
+        // family goes; BIND_NOW stays, as before.
+        dyn.push_back({0x60000011,relaDynOff});            // DT_ANDROID_RELA
+        dyn.push_back({0x60000012,0});                     // DT_ANDROID_RELASZ
+        dyn.push_back({9,sizeof(Rela)});                   // DT_RELAENT
+        if(nIF>0){
+            dyn.push_back({24,0});                         // DT_BIND_NOW
+            dyn.push_back({30,0x8});                       // DT_FLAGS
+        }
+    }else{
+        dyn.push_back({7,relaDynOff});
+        dyn.push_back({8,relaDynSize});
+        dyn.push_back({9,sizeof(Rela)});
+        dyn.push_back({1879048185,(uint64_t)nRel});        // DT_RELACOUNT
+        if(nIF>0){
+            dyn.push_back({23,relaPltOff});                // DT_JMPREL
+            dyn.push_back({2,relaPltSize});                // DT_PLTRELSZ
+            dyn.push_back({20,7});                         // DT_PLTREL
+            dyn.push_back({3,gotPltVaddr});                // DT_PLTGOT
+            dyn.push_back({24,0});                         // DT_BIND_NOW
+            dyn.push_back({30,0x8});                       // DT_FLAGS
+        }
     }
     if(hasInit){dyn.push_back({25,initArrVaddr});dyn.push_back({27,initArrSize});}
     if(!compact){
@@ -5027,14 +5181,88 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
         for(int k=0;k<4;++k)for(int b=0;b<4;++b)plt[16*i+(size_t)(4*k+b)]=uint8_t(ws[k]>>(b*8));
     }
 
+    // ---- APS2 packed relocations (compact only) ---------------------------------------------
+    // Format (bionic packed relocations; cross-checked against
+    // ld.lld --pack-dyn-relocs=android and llvm-readelf decoding
+    // of its output): "APS2", SLEB128 count, SLEB128 initial
+    // r_offset, then groups of same-r_info relocations sorted by
+    // (r_info, r_offset): SLEB128 group size, SLEB128 flags
+    // (1 = grouped by info, 8 = has addend), SLEB128 r_info,
+    // then per relocation SLEB128 r_offset delta and, when the
+    // group has addends, SLEB128 r_addend delta. Offsets and
+    // addends are running values; r_info is absolute. A group
+    // whose addends all equal the running addend omits them.
+    std::vector<uint8_t> packedRelas;
+    if(compact){
+        std::vector<Rela> all=relas;
+        all.insert(all.end(),relasPlt.begin(),relasPlt.end());
+        std::stable_sort(all.begin(),all.end(),
+            [](const Rela& a,const Rela& b){
+                if(a.info!=b.info)return a.info<b.info;
+                return a.offset<b.offset;
+            });
+        auto sleb=[&](int64_t v){
+            uint64_t u=uint64_t(v);
+            for(;;){
+                uint8_t byte=uint8_t(u&0x7fu);
+                u>>=7;
+                const bool sign=byte&0x40u;
+                if((u==0&&!sign)||(u==~uint64_t(0)&&sign)){
+                    packedRelas.push_back(byte);
+                    break;
+                }
+                packedRelas.push_back(uint8_t(byte|0x80u));
+            }
+        };
+        packedRelas.insert(packedRelas.end(),{'A','P','S','2'});
+        sleb(int64_t(all.size()));
+        sleb(0); // initial r_offset
+        uint64_t curOff=0;
+        int64_t curAdd=0;
+        for(size_t i=0;i<all.size();){
+            size_t j=i;
+            while(j<all.size()&&all[j].info==all[i].info)++j;
+            bool hasAdd=false;
+            for(size_t k=i;k<j;++k)
+                if(all[k].addend!=curAdd)hasAdd=true;
+            sleb(int64_t(j-i));
+            sleb(hasAdd?9:1);
+            sleb(int64_t(all[i].info));
+            for(size_t k=i;k<j;++k){
+                sleb(int64_t(all[k].offset-curOff));
+                curOff=all[k].offset;
+                if(hasAdd){
+                    sleb(int64_t(uint64_t(all[k].addend)-
+                                 uint64_t(curAdd)));
+                    curAdd=all[k].addend;
+                }
+            }
+            i=j;
+        }
+        const uint64_t reservation=
+            (relaPltOff+relaPltSize)-relaDynOff;
+        if(packedRelas.size()>reservation)
+            throw Error("packed relocations ("+
+                std::to_string(packedRelas.size())+
+                " B) exceed the plain relocation reservation ("+
+                std::to_string(reservation)+
+                " B); refusing to link");
+        for(auto& d:dyn)
+            if(d.tag==0x60000012)d.val=packedRelas.size();
+    }
+
     // ---- .dynsym (null, bucket-sorted definitions, then undefined imports) --------------------
     std::vector<Sym> dynsym((size_t)nsym);
     for(size_t j=0;j<gnuDefs.size();++j){const auto& d=gnuDefs[j];Sym& sym=dynsym[gnuSymOffset+j];
-        if(d.kind==0){const auto& e=spec.exports[d.sourceIndex];sym.name=expName[d.sourceIndex];sym.info=0x12;sym.shndx=S_TEXT;sym.value=textVaddr+e.offset;sym.size=e.size;}
-        else if(d.kind==1){const auto& g=globals[d.sourceIndex];sym.name=glName[d.sourceIndex];sym.info=0x11;sym.shndx=g.kind==1?S_DATA:(g.kind==3?S_RODATA:S_BSS);
+        // Compact ships a two-entry section table (null + .text,
+        // below), so every defined symbol's st_shndx is 1: the
+        // loader binds by st_value, and a defined marker is all
+        // the index carries once sections are gone.
+        if(d.kind==0){const auto& e=spec.exports[d.sourceIndex];sym.name=expName[d.sourceIndex];sym.info=0x12;sym.shndx=compact?1:S_TEXT;sym.value=textVaddr+e.offset;sym.size=e.size;}
+        else if(d.kind==1){const auto& g=globals[d.sourceIndex];sym.name=glName[d.sourceIndex];sym.info=0x11;sym.shndx=compact?1:(g.kind==1?S_DATA:(g.kind==3?S_RODATA:S_BSS));
             sym.value=g.kind==1?dataVaddr+g.offset:(g.kind==3?rodataVaddr+g.offset:bssVaddr+g.offset);sym.size=g.size;}
         else {const auto& g=tlsGlobals[d.sourceIndex];sym.name=tlsName[d.sourceIndex];sym.info=0x16;
-            sym.shndx=g.kind==4?(S_TDATA?S_TDATA:S_TBSS):(S_TBSS?S_TBSS:S_TDATA);
+            sym.shndx=compact?1:(g.kind==4?(S_TDATA?S_TDATA:S_TBSS):(S_TBSS?S_TBSS:S_TDATA));
             sym.value=g.offset;sym.size=g.size;}}
     for(size_t i=0;i<nIF;++i){Sym& sym=dynsym[dynIndex.at(spec.importFuncs[i])];sym.name=ifName[i];sym.info=0x12;sym.shndx=0;sym.value=0;sym.size=0;}
     // v0.23.81-dev (ELF-P2-2): a name imported both ways keeps the single
@@ -5205,10 +5433,21 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     // RELRO page tail is memory-only zero fill, not file bytes.
     const uint64_t symOff=alignUp((compact&&!hasTdata)?dynOff+dynSize:(hasTdata?tdataVaddr+tdataSize:relroEnd),8),symSize=uint64_t(st.syms.size())*sizeof(Sym);
     const uint64_t strOff=symOff+symSize,shstrOff=strOff+st.strtab.size();
-    const uint64_t shoff=alignUp(shstrOff+shstr.size(),8);
+    // Compact (size-next): a two-entry section table (null +
+    // .text) with no .shstrtab, right after .dynamic/.tdata.
+    // e_shentsize stays 64 and e_shoff 8-aligned -- the shape
+    // bionic's loader demands (a sectionless e_shentsize=0 was
+    // device-rejected, 2026-12-14); everything the loader and
+    // verify-t-apk need comes from PT_DYNAMIC. Device-gated:
+    // see check-gc-sections section 37.
+    const uint16_t emitShnum=compact?2:shnum;
+    const uint64_t shoff=compact?
+        alignUp(std::max(dynOff+dynSize,
+                         hasTdata?tdataVaddr+tdataSize:uint64_t(0)),8):
+        alignUp(shstrOff+shstr.size(),8);
     // Past the section-header table, as in writeSharedObject: no earlier offset moves.
-    const uint64_t debugLineOff=hasDebugLine?alignUp(shoff+uint64_t(shnum)*sizeof(Shdr),8):0;
-    const uint64_t afterDebugLine=hasDebugLine?debugLineOff+spec.debugLine.size():shoff+uint64_t(shnum)*sizeof(Shdr);
+    const uint64_t debugLineOff=hasDebugLine?alignUp(shoff+uint64_t(emitShnum)*sizeof(Shdr),8):0;
+    const uint64_t afterDebugLine=hasDebugLine?debugLineOff+spec.debugLine.size():shoff+uint64_t(emitShnum)*sizeof(Shdr);
     const uint64_t debugAbbrevOff=hasDebugInfo?alignUp(afterDebugLine,8):0;
     const uint64_t debugInfoOff=hasDebugInfo?alignUp(debugAbbrevOff+spec.debugAbbrev.size(),8):0;
     // v0.23.32-dev: fill in the addresses .debug_info wrote as zero. A unit's
@@ -5271,10 +5510,12 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     // bionic's loader ("unsupported e_shentsize: 0x0 (expected
     // 0x40)", NX789J SDK 36, 2026-12-14) even though the ELF
     // spec allows e_shoff=0. The compact shape keeps the
-    // minimal table (stripped .symtab/.strtab already gone);
-    // verify-t-apk requires e_shentsize=64 so this cannot
+    // minimal two-entry table (null + .text, no .shstrtab;
+    // size-next, device-gated in check-gc-sections section
+    // 37); verify-t-apk requires e_shentsize=64 so this cannot
     // regress silently.
-    h.shoff=shoff;h.shentsize=sizeof(Shdr);h.shnum=shnum;h.shstrndx=S_SHSTR;
+    h.shoff=shoff;h.shentsize=sizeof(Shdr);h.shnum=emitShnum;
+    h.shstrndx=compact?0:S_SHSTR;
     Phdr p0{};p0.type=1;p0.flags=5;p0.offset=0;p0.vaddr=0;p0.paddr=0;p0.filesz=seg0FileEnd;p0.memsz=seg0FileEnd;p0.align=pageSize;
     Phdr pr{};pr.type=1;pr.flags=4;pr.offset=rodataVaddr;pr.vaddr=rodataVaddr;pr.paddr=rodataVaddr;pr.filesz=rodataSize;pr.memsz=rodataSize;pr.align=pageSize;
     // v0.23.52-dev: the writable PT_LOAD reaches past .bss to the end of the
@@ -5290,9 +5531,10 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     // rides in a PT_LOAD of its own past every other segment.
     Phdr p4{};if(hasEhFrame){p4.type=1;p4.flags=4;p4.offset=ehFrameOff;p4.vaddr=ehFrameOff;p4.paddr=ehFrameOff;p4.filesz=ehFrameHdrOff+ehFrameHdr.size()-ehFrameOff;p4.memsz=ehFrameHdrOff+ehFrameHdr.size()-ehFrameOff;p4.align=pageSize;}
     Phdr p5{};if(hasEhFrame){p5.type=0x6474e550u;p5.flags=4;p5.offset=ehFrameHdrOff;p5.vaddr=ehFrameHdrOff;p5.paddr=ehFrameHdrOff;p5.filesz=ehFrameHdr.size();p5.memsz=ehFrameHdr.size();p5.align=4;}
-    std::vector<Shdr> sh(shnum);
+    std::vector<Shdr> sh(emitShnum);
     auto setSh=[&](uint16_t i,uint32_t type,uint64_t flags,uint64_t addr,uint64_t off,uint64_t size,uint32_t link,uint32_t info,uint64_t al,uint64_t es){
-        Shdr& e=sh[i];e.name=shNameOff[i];e.type=type;e.flags=flags;e.addr=addr;e.offset=off;e.size=size;e.link=link;e.info=info;e.addralign=al;e.entsize=es;};
+        if(i>=emitShnum)return; // compact: only null + .text ship
+        Shdr& e=sh[i];e.name=compact?0:shNameOff[i];e.type=type;e.flags=flags;e.addr=addr;e.offset=off;e.size=size;e.link=link;e.info=info;e.addralign=al;e.entsize=es;};
     setSh(S_TEXT,1,0x6,textVaddr,textOff,text.size(),0,0,4,0);
     setSh(S_PLT,1,0x6,pltOff,pltOff,pltSize,0,0,16,16);
     setSh(S_DYNSYM,11,0x2,dynsymOff,dynsymOff,dynsymSize,S_DYNSTR,1,8,sizeof(Sym));
@@ -5358,8 +5600,16 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     o.write(dynstr.data(),(std::streamsize)dynstr.size());
     if(!compact){pad(hashOff);o.write((const char*)hash.data(),(std::streamsize)hashSize);}
     pad(gnuHashOff);o.write((const char*)gnuHash.data(),(std::streamsize)gnuHashSize);
-    pad(relaDynOff);if(relaDynSize)o.write((const char*)relas.data(),(std::streamsize)relaDynSize);
-    pad(relaPltOff);if(relaPltSize)o.write((const char*)relasPlt.data(),(std::streamsize)relaPltSize);
+    if(compact){
+        pad(relaDynOff);
+        if(!packedRelas.empty())
+            o.write((const char*)packedRelas.data(),
+                    (std::streamsize)packedRelas.size());
+        pad(relaPltOff+relaPltSize); // zero fill past the stream
+    }else{
+        pad(relaDynOff);if(relaDynSize)o.write((const char*)relas.data(),(std::streamsize)relaDynSize);
+        pad(relaPltOff);if(relaPltSize)o.write((const char*)relasPlt.data(),(std::streamsize)relaPltSize);
+    }
     // v0.23.51-dev: the three GNU version sections, immediately after .rela.plt.
     if(!compact){
     o.write((const char*)gnuVersion.data(),(std::streamsize)gnuVersionSize);
@@ -5376,9 +5626,16 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     // RELRO in both the address space and the file, so the file offsets keep
     // ascending. .tbss writes nothing — every byte of it is zero by definition.
     if(hasTdata){pad(tdataVaddr);o.write((const char*)spec.tls.data(),(std::streamsize)tdataSize);}
-    pad(symOff);o.write((const char*)st.syms.data(),(std::streamsize)symSize);
-    o.write(st.strtab.data(),(std::streamsize)st.strtab.size());o.write(shstr.data(),(std::streamsize)shstr.size());
-    pad(shoff);o.write((const char*)sh.data(),(std::streamsize)(shnum*sizeof(Shdr)));
+    if(compact){
+        // Two-entry section table, no .symtab/.strtab/.shstrtab.
+        pad(shoff);
+        o.write((const char*)sh.data(),
+                (std::streamsize)(emitShnum*sizeof(Shdr)));
+    }else{
+        pad(symOff);o.write((const char*)st.syms.data(),(std::streamsize)symSize);
+        o.write(st.strtab.data(),(std::streamsize)st.strtab.size());o.write(shstr.data(),(std::streamsize)shstr.size());
+        pad(shoff);o.write((const char*)sh.data(),(std::streamsize)(emitShnum*sizeof(Shdr)));
+    }
     if(hasDebugLine){pad(debugLineOff);o.write((const char*)spec.debugLine.data(),(std::streamsize)spec.debugLine.size());}
     if(hasDebugInfo){pad(debugAbbrevOff);o.write((const char*)spec.debugAbbrev.data(),(std::streamsize)spec.debugAbbrev.size());
         pad(debugInfoOff);o.write((const char*)debugInfo.data(),(std::streamsize)debugInfo.size());}
