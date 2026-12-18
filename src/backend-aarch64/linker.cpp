@@ -2037,8 +2037,11 @@ static std::shared_ptr<LinkUnit> buildLinkUnit(ParsedObject&& parsed) {
     for (size_t si = 0; si < obj.symbols.size(); ++si) {
         const auto& s = obj.symbols[si];
         if (s.shndx != 0 && (s.info >> 4) == 0 && !s.name.empty() &&
-            ((s.info & 0xfu) == 1 || (s.info & 0xfu) == 2))
+            ((s.info & 0xfu) == 1 || (s.info & 0xfu) == 2)) {
+            if (std::getenv("ASTER_GC_DEBUG"))
+                std::fprintf(stderr, "gc-debug local %s\n", s.name.c_str());
             unit->valid = false;
+        }
         if ((s.info >> 4) != 1 || s.name.empty() || s.shndx == 0)
             continue;
         if (s.name == "__aster_tls_block") continue;
@@ -2076,6 +2079,11 @@ static std::shared_ptr<LinkUnit> buildLinkUnit(ParsedObject&& parsed) {
             : section == 4 ? obj.tdata.size() : obj.tbssSize;
         if (s.size == 0 || s.value > extent ||
             s.size > extent - s.value) {
+            if (std::getenv("ASTER_GC_DEBUG"))
+                std::fprintf(stderr, "gc-debug extent %s size=%llu val=%llu ext=%llu\n",
+                             s.name.c_str(), (unsigned long long)s.size,
+                             (unsigned long long)s.value,
+                             (unsigned long long)extent);
             unit->valid = false;
             continue;
         }
@@ -2142,8 +2150,14 @@ static std::shared_ptr<LinkUnit> buildLinkUnit(ParsedObject&& parsed) {
     for (size_t k = 1; k < unit->sorted.size(); ++k) {
         const auto& p = unit->nodes[unit->sorted[k - 1]];
         const auto& c = unit->nodes[unit->sorted[k]];
-        if (p.section == c.section && c.start < p.start + p.size)
+        if (p.section == c.section && c.start < p.start + p.size) {
+            if (std::getenv("ASTER_GC_DEBUG"))
+                std::fprintf(stderr, "gc-debug overlap %s+%llu %s\n",
+                             std::string(p.name).c_str(),
+                             (unsigned long long)p.size,
+                             std::string(c.name).c_str());
             unit->valid = false;
+        }
     }
     // Owner lookup by binary search over the sorted node list
     // (section, then start): the linear scans this replaces were
@@ -2236,8 +2250,12 @@ static std::shared_ptr<LinkUnit> buildLinkUnit(ParsedObject&& parsed) {
             const uint64_t need = r.type == kRelTlsOff ? 8u : 4u;
             const size_t owner =
                 ownerOfHint(0, r.offset, need, hintPos);
-            if (owner == SIZE_MAX)
+            if (owner == SIZE_MAX) {
+                if (std::getenv("ASTER_GC_DEBUG"))
+                    std::fprintf(stderr, "gc-debug ownerless reloc off=%llu sym=%s\n",
+                                 (unsigned long long)r.offset, r.symbol.c_str());
                 unit->valid = false;
+            }
             else
                 unit->relocsByNode[owner].push_back(ri);
         }
@@ -2807,6 +2825,9 @@ static GcStats pruneLinkUnits(
             auto jt = units[oj]->byName.find(s);
             if (jt == units[oj]->byName.end()) continue;
             if (found != SIZE_MAX) {
+                if (std::getenv("ASTER_GC_DEBUG"))
+                    std::fprintf(stderr, "gc-debug ambiguous %s\n",
+                                 std::string(s).c_str());
                 valid = false;
                 return SIZE_MAX;
             }
@@ -2854,8 +2875,13 @@ static GcStats pruneLinkUnits(
                 const size_t target = resolve(oi, r.symbol);
                 if (target == SIZE_MAX) continue;
                 if (r.addend < 0 ||
-                    (uint64_t)r.addend > nodeAt(target).size)
+                    (uint64_t)r.addend > nodeAt(target).size) {
+                    if (std::getenv("ASTER_GC_DEBUG"))
+                        std::fprintf(stderr, "gc-debug addend %s add=%lld size=%llu\n",
+                                     r.symbol.c_str(), (long long)r.addend,
+                                     (unsigned long long)nodeAt(target).size);
                     valid = false;
+                }
                 // Weak edge: taking a weak symbol's address
                 // does not root it; only a direct call (or a
                 // root / init) does. See gcWeak in linker.h.
@@ -2878,8 +2904,13 @@ static GcStats pruneLinkUnits(
                 const size_t target = resolve(oi, r.symbol);
                 if (target == SIZE_MAX) continue;
                 if (r.addend < 0 ||
-                    (uint64_t)r.addend > nodeAt(target).size)
+                    (uint64_t)r.addend > nodeAt(target).size) {
+                    if (std::getenv("ASTER_GC_DEBUG"))
+                        std::fprintf(stderr, "gc-debug addend %s add=%lld size=%llu\n",
+                                     r.symbol.c_str(), (long long)r.addend,
+                                     (unsigned long long)nodeAt(target).size);
                     valid = false;
+                }
                 if (weakView.count(nodeAt(target).name)) continue;
                 markLive(target,
                          std::string(n.name) + " via data-table");
