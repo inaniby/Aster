@@ -4434,12 +4434,28 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
     uint64_t shOff = b.u64(40);
     uint16_t shEntSize = b.u16(58);
     uint16_t shNum = b.u16(60);
-    bool shOk = shEntSize == 64 && shOff != 0 && shNum != 0 &&
-                shOff % 8 == 0 && shOff <= b.n &&
-                uint64_t(shNum) * shEntSize <= b.n - shOff;
+    uint16_t shStrNdx = b.u16(62);
+    bool shTableInFile = shEntSize == 64 && shOff != 0 &&
+                         shNum != 0 && shOff % 8 == 0 &&
+                         shOff <= b.n &&
+                         uint64_t(shNum) * shEntSize <=
+                             b.n - shOff;
+    // bionic also rejects e_shstrndx=0 / out of range /
+    // not naming an SHT_STRTAB ("has invalid e_shstrndx",
+    // NX789J SDK 36, 2026-12-18: the size-next two-entry
+    // table). ELF spec: e_shstrndx is SHN_UNDEF only when
+    // there is no section name string table, and the
+    // extended index lives in section[0].sh_link.
+    bool shStrOk = shTableInFile && shStrNdx != 0 &&
+                   shStrNdx < shNum &&
+                   b.u32(size_t(shOff) +
+                         size_t(shStrNdx) * shEntSize + 4) ==
+                       3;  // SHT_STRTAB
+    bool shOk = shTableInFile && shStrOk;
     ck.check(name + " section headers", shOk,
              "e_shoff=" + num(shOff) + " e_shentsize=" +
                  num(shEntSize) + " e_shnum=" + num(shNum) +
+                 " e_shstrndx=" + num(shStrNdx) +
                  (shEntSize != 64
                       ? " unsupported e_shentsize (expected 0x40, "
                         "bionic dlopen rejects)"
@@ -4448,7 +4464,13 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
                               "dlopen rejects)"
                             : shOff % 8 != 0
                                   ? " shdr table not 8-aligned"
-                                  : " shdr table 8-aligned, in file"));
+                                  : !shStrOk
+                                        ? " invalid e_shstrndx "
+                                          "(bionic dlopen "
+                                          "rejects)"
+                                        : " shdr table 8-aligned, "
+                                          "in file, e_shstrndx "
+                                          "names SHT_STRTAB"));
     uint64_t phOff = b.u64(32);
     uint16_t phEntSize = b.u16(54);
     uint16_t phNum = b.u16(56);
@@ -4842,7 +4864,9 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
                                      "would fail)");
         // Compact ELF shape (size-next): the export-restricted
         // carrier .so ships APS2-packed relocations and the
-        // two-entry section table. An inspection shape
+        // full section table (the two-entry table was
+        // device-rejected, see section headers above). An
+        // inspection shape
         // (--no-strip, SHT_SYMTAB present) keeps the plain
         // tables and is not judged; a plain library or a
         // whole-library build is not judged either. A carrier
@@ -4863,12 +4887,15 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
             else if (relaVa || jmprelVa)
                 why = "plain DT_RELA/DT_JMPREL tables still "
                       "shipped beside APS2";
-            else if (shNum > 2)
+            else if (shNum <= 2 || !shStrOk)
                 why = "section table has " + num(shNum) +
-                      " entries, compact shape ships 2";
+                      " entries, e_shstrndx=" +
+                      num(shStrNdx) +
+                      " (minimal table, bionic dlopen "
+                      "rejects)";
             ck.check(name + " compact elf shape", why.empty(),
                      why.empty()
-                         ? "APS2 packed relocations, two-entry "
+                         ? "APS2 packed relocations, full "
                            "section table"
                          : why);
         }
@@ -5182,10 +5209,10 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
         // .dynsym/.dynstr, whose bytes decode as bogus
         // branches); exec PT_LOADs otherwise.
         std::vector<std::pair<uint64_t, uint64_t>> scanRanges;
-        // The compact two-entry table names .text only and does
-        // not describe the PLT; bounding the audit by it would
-        // flag every PLT branch. That shape takes the
-        // metadata-bounded PT_LOAD scan below instead.
+        // A minimal section table (device-rejected shape)
+        // would not describe the PLT; bounding the audit by
+        // it would flag every PLT branch. That shape takes
+        // the metadata-bounded PT_LOAD scan below instead.
         if (shNum > 2 && shOff != 0 && shEntSize == 64 &&
             b.ok(size_t(shOff), size_t(shNum) * shEntSize)) {
             for (uint16_t i = 0; i < shNum; i++) {

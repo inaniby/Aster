@@ -5254,15 +5254,11 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     // ---- .dynsym (null, bucket-sorted definitions, then undefined imports) --------------------
     std::vector<Sym> dynsym((size_t)nsym);
     for(size_t j=0;j<gnuDefs.size();++j){const auto& d=gnuDefs[j];Sym& sym=dynsym[gnuSymOffset+j];
-        // Compact ships a two-entry section table (null + .text,
-        // below), so every defined symbol's st_shndx is 1: the
-        // loader binds by st_value, and a defined marker is all
-        // the index carries once sections are gone.
-        if(d.kind==0){const auto& e=spec.exports[d.sourceIndex];sym.name=expName[d.sourceIndex];sym.info=0x12;sym.shndx=compact?1:S_TEXT;sym.value=textVaddr+e.offset;sym.size=e.size;}
-        else if(d.kind==1){const auto& g=globals[d.sourceIndex];sym.name=glName[d.sourceIndex];sym.info=0x11;sym.shndx=compact?1:(g.kind==1?S_DATA:(g.kind==3?S_RODATA:S_BSS));
+        if(d.kind==0){const auto& e=spec.exports[d.sourceIndex];sym.name=expName[d.sourceIndex];sym.info=0x12;sym.shndx=S_TEXT;sym.value=textVaddr+e.offset;sym.size=e.size;}
+        else if(d.kind==1){const auto& g=globals[d.sourceIndex];sym.name=glName[d.sourceIndex];sym.info=0x11;sym.shndx=(g.kind==1?S_DATA:(g.kind==3?S_RODATA:S_BSS));
             sym.value=g.kind==1?dataVaddr+g.offset:(g.kind==3?rodataVaddr+g.offset:bssVaddr+g.offset);sym.size=g.size;}
         else {const auto& g=tlsGlobals[d.sourceIndex];sym.name=tlsName[d.sourceIndex];sym.info=0x16;
-            sym.shndx=compact?1:(g.kind==4?(S_TDATA?S_TDATA:S_TBSS):(S_TBSS?S_TBSS:S_TDATA));
+            sym.shndx=(g.kind==4?(S_TDATA?S_TDATA:S_TBSS):(S_TBSS?S_TBSS:S_TDATA));
             sym.value=g.offset;sym.size=g.size;}}
     for(size_t i=0;i<nIF;++i){Sym& sym=dynsym[dynIndex.at(spec.importFuncs[i])];sym.name=ifName[i];sym.info=0x12;sym.shndx=0;sym.value=0;sym.size=0;}
     // v0.23.81-dev (ELF-P2-2): a name imported both ways keeps the single
@@ -5433,18 +5429,14 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     // RELRO page tail is memory-only zero fill, not file bytes.
     const uint64_t symOff=alignUp((compact&&!hasTdata)?dynOff+dynSize:(hasTdata?tdataVaddr+tdataSize:relroEnd),8),symSize=uint64_t(st.syms.size())*sizeof(Sym);
     const uint64_t strOff=symOff+symSize,shstrOff=strOff+st.strtab.size();
-    // Compact (size-next): a two-entry section table (null +
-    // .text) with no .shstrtab, right after .dynamic/.tdata.
-    // e_shentsize stays 64 and e_shoff 8-aligned -- the shape
-    // bionic's loader demands (a sectionless e_shentsize=0 was
-    // device-rejected, 2026-12-14); everything the loader and
-    // verify-t-apk need comes from PT_DYNAMIC. Device-gated:
-    // see check-gc-sections section 37.
-    const uint16_t emitShnum=compact?2:shnum;
-    const uint64_t shoff=compact?
-        alignUp(std::max(dynOff+dynSize,
-                         hasTdata?tdataVaddr+tdataSize:uint64_t(0)),8):
-        alignUp(shstrOff+shstr.size(),8);
+    // Compact keeps the full section table + .shstrtab: the
+    // size-next two-entry table (null + .text, e_shstrndx=0)
+    // was device-rejected by bionic on NX789J SDK 36
+    // (2026-12-18, dlopen "has invalid e_shstrndx", both
+    // carriers) and reverted; APS2 packed relocations stay.
+    // See check-gc-sections section 37.
+    const uint16_t emitShnum=shnum;
+    const uint64_t shoff=alignUp(shstrOff+shstr.size(),8);
     // Past the section-header table, as in writeSharedObject: no earlier offset moves.
     const uint64_t debugLineOff=hasDebugLine?alignUp(shoff+uint64_t(emitShnum)*sizeof(Shdr),8):0;
     const uint64_t afterDebugLine=hasDebugLine?debugLineOff+spec.debugLine.size():shoff+uint64_t(emitShnum)*sizeof(Shdr);
@@ -5509,13 +5501,13 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     // dropping them (e_shentsize=0) was device-rejected by
     // bionic's loader ("unsupported e_shentsize: 0x0 (expected
     // 0x40)", NX789J SDK 36, 2026-12-14) even though the ELF
-    // spec allows e_shoff=0. The compact shape keeps the
-    // minimal two-entry table (null + .text, no .shstrtab;
-    // size-next, device-gated in check-gc-sections section
-    // 37); verify-t-apk requires e_shentsize=64 so this cannot
-    // regress silently.
+    // spec allows e_shoff=0, and the two-entry table with
+    // e_shstrndx=0 was device-rejected the same way
+    // ("has invalid e_shstrndx", 2026-12-18). verify-t-apk
+    // requires e_shentsize=64 and a valid e_shstrndx naming
+    // an SHT_STRTAB so neither can regress silently.
     h.shoff=shoff;h.shentsize=sizeof(Shdr);h.shnum=emitShnum;
-    h.shstrndx=compact?0:S_SHSTR;
+    h.shstrndx=S_SHSTR;
     Phdr p0{};p0.type=1;p0.flags=5;p0.offset=0;p0.vaddr=0;p0.paddr=0;p0.filesz=seg0FileEnd;p0.memsz=seg0FileEnd;p0.align=pageSize;
     Phdr pr{};pr.type=1;pr.flags=4;pr.offset=rodataVaddr;pr.vaddr=rodataVaddr;pr.paddr=rodataVaddr;pr.filesz=rodataSize;pr.memsz=rodataSize;pr.align=pageSize;
     // v0.23.52-dev: the writable PT_LOAD reaches past .bss to the end of the
@@ -5533,8 +5525,8 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     Phdr p5{};if(hasEhFrame){p5.type=0x6474e550u;p5.flags=4;p5.offset=ehFrameHdrOff;p5.vaddr=ehFrameHdrOff;p5.paddr=ehFrameHdrOff;p5.filesz=ehFrameHdr.size();p5.memsz=ehFrameHdr.size();p5.align=4;}
     std::vector<Shdr> sh(emitShnum);
     auto setSh=[&](uint16_t i,uint32_t type,uint64_t flags,uint64_t addr,uint64_t off,uint64_t size,uint32_t link,uint32_t info,uint64_t al,uint64_t es){
-        if(i>=emitShnum)return; // compact: only null + .text ship
-        Shdr& e=sh[i];e.name=compact?0:shNameOff[i];e.type=type;e.flags=flags;e.addr=addr;e.offset=off;e.size=size;e.link=link;e.info=info;e.addralign=al;e.entsize=es;};
+        if(i>=emitShnum)return;
+        Shdr& e=sh[i];e.name=shNameOff[i];e.type=type;e.flags=flags;e.addr=addr;e.offset=off;e.size=size;e.link=link;e.info=info;e.addralign=al;e.entsize=es;};
     setSh(S_TEXT,1,0x6,textVaddr,textOff,text.size(),0,0,4,0);
     setSh(S_PLT,1,0x6,pltOff,pltOff,pltSize,0,0,16,16);
     setSh(S_DYNSYM,11,0x2,dynsymOff,dynsymOff,dynsymSize,S_DYNSTR,1,8,sizeof(Sym));
@@ -5627,7 +5619,9 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     // ascending. .tbss writes nothing — every byte of it is zero by definition.
     if(hasTdata){pad(tdataVaddr);o.write((const char*)spec.tls.data(),(std::streamsize)tdataSize);}
     if(compact){
-        // Two-entry section table, no .symtab/.strtab/.shstrtab.
+        // Full section table + .shstrtab (see above); no
+        // .symtab/.strtab in the compact shape.
+        pad(shstrOff);o.write(shstr.data(),(std::streamsize)shstr.size());
         pad(shoff);
         o.write((const char*)sh.data(),
                 (std::streamsize)(emitShnum*sizeof(Shdr)));

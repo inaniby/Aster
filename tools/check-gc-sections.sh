@@ -3268,22 +3268,26 @@ if shstrndx:
         return d[stroff + n:d.index(b"\0", stroff + n)].decode()
     byname = {secname(n): (a, o, s, l, e)
               for n, a, o, s, l, e in secs}
-else:
-    # Compact two-entry table (size-next): derive the same
-    # facts from PT_DYNAMIC + the .text entry (index 1);
-    # relocations decode from the APS2 stream below.
-    phoff = struct.unpack_from("<Q", d, 0x20)[0]
-    phentsize, phnum = struct.unpack_from("<HH", d, 0x36)
-    tags = {}
-    for i in range(phnum):
-        p = struct.unpack_from("<IIQQQQQQ", d,
-                               phoff + i * phentsize)
-        if p[0] == 2:
-            for off in range(p[2], p[2] + p[5], 16):
-                tag, val = struct.unpack_from("<qQ", d, off)
-                if tag == 0:
-                    break
-                tags[tag] = val
+# PT_DYNAMIC tags either way: compact ships APS2 packed
+# relocations (DT_ANDROID_RELA) beside the full section
+# table, so relas() below keys on the tag, not on the
+# section-table shape.
+phoff = struct.unpack_from("<Q", d, 0x20)[0]
+phentsize, phnum = struct.unpack_from("<HH", d, 0x36)
+tags = {}
+for i in range(phnum):
+    p = struct.unpack_from("<IIQQQQQQ", d,
+                           phoff + i * phentsize)
+    if p[0] == 2:
+        for off in range(p[2], p[2] + p[5], 16):
+            tag, val = struct.unpack_from("<qQ", d, off)
+            if tag == 0:
+                break
+            tags[tag] = val
+if not shstrndx:
+    # Minimal two-entry table (device-rejected shape, kept
+    # readable for old packages): derive the same facts
+    # from PT_DYNAMIC + the .text entry (index 1).
     secs.append((0, tags[5], tags[5], tags[10], 0, 0))
     byname = {".text": secs[1][1:],
               ".dynsym": (tags[6], tags[6],
@@ -3307,7 +3311,7 @@ tab = syms(".symtab")
 print("dynsym_tls", sum(1 for _n, i, _s, _v, _z in dyn
                         if (i & 0xf) == 6))
 def relas(sec):
-    if not shstrndx:
+    if 0x60000011 in tags:
         # APS2 packed stream (format description decode).
         if sec != ".rela.dyn" or 0x60000011 not in tags:
             return []
@@ -4914,12 +4918,15 @@ if [ -n "${ASTER_OLD:-}" ] && [ "$OLD_NO_DEFAULTEVENTS2" -eq 1 ]; then
     pass "old binary: object/method/onInit handlers pruned, new verifier rejects onInit/nj (old-fail shape)"
 fi
 
-# --- 37. size-next: APS2 packed relocations + minimal sections --
+# --- 37. size-next: APS2 packed relocations, full sections --
 # Release shape (export restriction + strip) ships relocations
 # APS2-packed (DT_ANDROID_RELA/RELASZ, bionic packed format,
 # API 23+; JUMP_SLOTs included, no DT_RELA/DT_JMPREL family)
-# and a two-entry section table (null + .text, e_shentsize=64,
-# no .shstrtab); the compaction pass also drops redundant
+# and the full section table + .shstrtab (the two-entry table
+# with e_shstrndx=0 was device-rejected by bionic, NX789J
+# SDK 36, 2026-12-18, "has invalid e_shstrndx", both carriers,
+# and reverted; the mutant leg below pins that shape as
+# verifier-rejected); the compaction pass also drops redundant
 # frame-slot reloads. The probe below decodes APS2 from the
 # format description (grouped fields offset/info/addend,
 # running offset/addend, absolute r_info, exact consumption),
@@ -4929,7 +4936,7 @@ fi
 # plain DT_RELA/DT_JMPREL + full sections, its package is
 # larger, and the new verifier rejects it by name
 # ("compact elf shape"). Device is the real gate for bionic
-# accepting APS2 + the two-entry table.
+# accepting APS2 (the two-entry table already failed it).
 cat > "$WORK/aps2probe.py" <<'PYEOF'
 import struct, sys, zipfile
 def load(path):
@@ -4998,8 +5005,13 @@ tags = dyntags(b)
 if mode == "compact":
     assert shentsize == 64 and shoff != 0 and shoff % 8 == 0, \
         (shoff, shentsize)
-    assert shnum == 2 and shstrndx == 0, (shnum, shstrndx)
+    assert shnum > 2 and 0 < shstrndx < shnum, (shnum, shstrndx)
     assert shoff + shnum * shentsize <= len(b)
+    # e_shstrndx names an SHT_STRTAB (ELF spec); bionic
+    # rejects anything else at dlopen (2026-12-18).
+    shstr_type, = struct.unpack_from(
+        "<I", b, shoff + shstrndx * shentsize + 4)
+    assert shstr_type == 3, shstr_type
     assert 0x60000011 in tags and 0x60000012 in tags, sorted(tags)
     assert 7 not in tags and 23 not in tags, sorted(tags)
     rels = decode_aps2(b, tags[0x60000011], tags[0x60000012])
@@ -5030,7 +5042,32 @@ for carrier in activity native; do
         "$WORK/default2probe-$carrier.verify" \
         || fail "size-next $carrier verify lacks packed relocations"
 done
-pass "size-next: APS2 packed relocations + two-entry section table both carriers, verify named"
+pass "size-next: APS2 packed relocations + full section table both carriers, verify named"
+# Old-shape mutant: e_shstrndx=0 (the device-rejected
+# two-entry-table marker) must fail verify by name.
+python3 - "$WORK/default2probe-activity.apk" \
+    "$WORK/default2probe-shstrndx0.apk" <<'PYEOF'
+import struct, sys, zipfile
+src, dst = sys.argv[1], sys.argv[2]
+zin = zipfile.ZipFile(src)
+zout = zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED)
+for item in zin.infolist():
+    data = zin.read(item.filename)
+    if item.filename.endswith(".so"):
+        data = bytearray(data)
+        struct.pack_into("<H", data, 0x3e, 0)  # e_shstrndx = 0
+        data = bytes(data)
+    zout.writestr(item, data)
+zout.close()
+PYEOF
+if "$ASTER" verify-t-apk "$WORK/default2probe-shstrndx0.apk" \
+        > "$WORK/default2probe-shstrndx0.verify" 2>&1; then
+    fail "verifier accepts e_shstrndx=0 mutant (device-rejected shape)"
+fi
+grep -q "invalid e_shstrndx" \
+    "$WORK/default2probe-shstrndx0.verify" \
+    || fail "e_shstrndx=0 mutant verify does not name invalid e_shstrndx"
+pass "size-next: e_shstrndx=0 mutant rejected by name (old device-fail shape)"
 "$ASTER" build-t-apk --carrier activity --export-all --no-strip \
     --placeholder-externals --runtime-dir "$REPO/src/runtime" \
     --package com.example.default2probe --label default2probe \
