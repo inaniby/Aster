@@ -18773,10 +18773,13 @@ static ReachFront computeReachFront(
                aster::cnMangleSymbolPart(owner) + "_" +
                aster::cnMangleSymbolPart(name);
     };
-    std::unordered_map<std::string_view, const Function*>
-        fnByName;
-    fnByName.reserve(result.functions.size() * 2);
-    std::unordered_set<std::string_view> newClassOwners;
+    // Flat tables (perf-energy4-joint): fnByName took a node
+    // allocation per function for a handful of entry-window
+    // probes; emplace keeps the first definition, as the
+    // unordered_map form did.
+    FlatHashMap<std::string_view, const Function*> fnByName;
+    fnByName.reserve(result.functions.size());
+    FlatHashMap<std::string_view, char> newClassOwners;
     for (const auto& fn : result.functions) {
         if (!fn.external) fnByName.emplace(fn.name, &fn);
         if (!fn.external && !fn.sourceName.empty() &&
@@ -18803,15 +18806,13 @@ static ReachFront computeReachFront(
             if (isBase || !byName.count(st.name)) continue;
             std::string symbol =
                 methodSymbolFor(st.name, "创建完毕");
-            auto fit = fnByName.find(symbol);
-            if (fit == fnByName.end())
-                fit = fnByName.find(symbol + "_0");
-            if (fit == fnByName.end() ||
-                fit->second->paramTypes.size() != 1)
+            const Function* const* fit = fnByName.find(symbol);
+            if (!fit) fit = fnByName.find(symbol + "_0");
+            if (!fit || (*fit)->paramTypes.size() != 1)
                 continue;
             if (!newClassOwners.count(st.name)) continue;
             eventOwner = st.name;
-            eventSymbol = fit->second->name;
+            eventSymbol = (*fit)->name;
             break;
         }
     }
@@ -18854,9 +18855,37 @@ static ReachFront computeReachFront(
                         : 1;
         members.reserve(memberCap);
     }
-    std::unordered_map<std::string_view, std::vector<size_t>>
-        membersOfClass, membersByName, membersByMangledName;
-    membersOfClass.reserve(program.classes.size() * 2);
+    // Flat first-id + duplicate overflow (perf-energy4-joint,
+    // same shape as bySymbol below): the three member indexes
+    // were a node + a vector allocation per distinct
+    // owner/name/mangled-name. Iteration order per key is
+    // insertion order, exactly as the vector form.
+    struct MemberIndex {
+        FlatHashMap<std::string_view, uint32_t> first;
+        std::unordered_map<std::string_view,
+                           std::vector<size_t>>
+            dup;
+        void reserve(size_t want) { first.reserve(want); }
+        void add(std::string_view key, size_t at) {
+            if (!first.emplace(key,
+                               static_cast<uint32_t>(at))
+                     .second)
+                dup[key].push_back(at);
+        }
+        void forEach(
+            std::string_view key,
+            const std::function<void(size_t)>& fn) const {
+            if (const uint32_t* f = first.find(key)) {
+                fn(static_cast<size_t>(*f));
+                auto it = dup.find(key);
+                if (it != dup.end())
+                    for (size_t at : it->second) fn(at);
+            }
+        }
+    };
+    MemberIndex membersOfClass, membersByName,
+        membersByMangledName;
+    membersOfClass.reserve(program.classes.size());
     membersByName.reserve(4096);
     membersByMangledName.reserve(4096);
     auto addMember = [&](MemberInfo info) {
@@ -18867,9 +18896,9 @@ static ReachFront computeReachFront(
         members.push_back(std::move(info));
         const MemberInfo& stored = members.back();
         size_t at = members.size() - 1;
-        membersOfClass[stored.owner].push_back(at);
-        membersByName[stored.name].push_back(at);
-        membersByMangledName[stored.mangledName].push_back(at);
+        membersOfClass.add(stored.owner, at);
+        membersByName.add(stored.name, at);
+        membersByMangledName.add(stored.mangledName, at);
     };
     auto typeTokens = [](const aster::TTypeRef& type,
                          std::vector<std::string>& out) {
@@ -19320,13 +19349,12 @@ static ReachFront computeReachFront(
                     // same-name member of every live class
                     // (classes that go live later are checked
                     // against dispatchedSlots in class work).
-                    auto sit =
-                        membersByMangledName.find(slot);
-                    if (sit != membersByMangledName.end())
-                        for (size_t mi : sit->second)
+                    membersByMangledName.forEach(
+                        slot, [&](size_t mi) {
                             if (reach.liveClasses.count(
                                     members[mi].owner))
                                 rootMember(mi);
+                        });
                 }
             const std::string& symbol =
                 id < fnCount ? result.functions[id].name
@@ -19358,11 +19386,11 @@ static ReachFront computeReachFront(
                     std::string member = record.member;
                     if (member.rfind("事件 ", 0) == 0)
                         member = member.substr(7);
-                    auto mnit = membersByName.find(member);
-                    if (mnit != membersByName.end())
-                        for (size_t mi : mnit->second)
+                    membersByName.forEach(
+                        member, [&](size_t mi) {
                             if (members[mi].owner == owner)
                                 rootMember(mi);
+                        });
                 }
             if (id < fnCount) {
                 const std::string& source =
@@ -19407,15 +19435,13 @@ static ReachFront computeReachFront(
                 if (handler.ownerClass == name)
                     rootSymbol(handler.symbol);
             bool whole = wholeSurface.count(name) > 0;
-            auto mocIt = membersOfClass.find(name);
-            if (mocIt != membersOfClass.end())
-            for (size_t mi : mocIt->second) {
+            membersOfClass.forEach(name, [&](size_t mi) {
                 if (whole || members[mi].root)
                     rootMember(mi);
                 else if (dispatchedSlots.count(
                              members[mi].mangledName))
                     rootMember(mi);
-            }
+            });
         }
         while (!memberWork.empty()) {
             size_t mi = memberWork.back();
@@ -19459,11 +19485,11 @@ static ReachFront computeReachFront(
             const std::vector<std::string>& kin = kinIt->second;
             for (const std::string& clsName : kin) {
                 if (!reach.liveClasses.count(clsName)) continue;
-                auto kocIt = membersOfClass.find(clsName);
-                if (kocIt != membersOfClass.end())
-                    for (size_t ki : kocIt->second)
+                membersOfClass.forEach(
+                    clsName, [&](size_t ki) {
                         if (members[ki].name == info.name)
                             rootMember(ki);
+                    });
             }
             // Java text tokens: class names root classes,
             // member names root same-name members of live
@@ -19501,12 +19527,12 @@ static ReachFront computeReachFront(
                     [&](const std::string& token) {
                         if (byName.count(token))
                             rootClass(token);
-                        auto nit = membersByName.find(token);
-                        if (nit != membersByName.end())
-                            for (size_t ni : nit->second)
+                        membersByName.forEach(
+                            token, [&](size_t ni) {
                                 if (reach.liveClasses.count(
                                         members[ni].owner))
                                     rootMember(ni);
+                            });
                     });
             // Placeholder symbols of this member's leaves.
             auto lsit = leafSymbolsOfMember.find(
@@ -19543,11 +19569,10 @@ static ReachFront computeReachFront(
                 reach.liveClasses.count(cls.name) ? "live:"
                                                   : "dead:";
             std::set<std::string> names;
-            auto focIt = membersOfClass.find(cls.name);
-            if (focIt != membersOfClass.end())
-                for (size_t mi : focIt->second)
-                    if (memberLive[mi])
-                        names.insert(members[mi].name);
+            membersOfClass.forEach(cls.name, [&](size_t mi) {
+                if (memberLive[mi])
+                    names.insert(members[mi].name);
+            });
             for (const auto& n : names) {
                 classMat += n;
                 classMat += ',';
@@ -36649,8 +36674,16 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         std::set<std::string> generatedClasses;
         FlatHashMap<std::string_view,char> peerDexNames;
         peerDexNames.reserve(peers.size()*8);
-        std::map<std::string,std::tuple<std::string,std::string,
-                                        std::string>> glueMethod;
+        // Flat view table (perf-energy4-joint): glueMethod was
+        // a tree node + four string copies per peer method;
+        // views point into peers, which outlive the fixpoint.
+        // Callers that iterated it in key order (the weak list
+        // handed to the linker) sort their additions below.
+        FlatHashMap<std::string_view,
+                    std::tuple<std::string_view,
+                               std::string_view,
+                               std::string_view>>
+            glueMethod;
         if(jointGc){
             for(const auto& peer:peers){
                 generatedClasses.insert(peer.binaryName);
@@ -36658,8 +36691,19 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     generatedClasses.insert(extra.binaryName);
                 for(const auto& pm:peer.methods){
                     peerDexNames.emplace(pm.dexName,1);
-                    glueMethod[pm.glueFn]={peer.binaryName,pm.dexName,
-                                           pm.descriptor};
+                    // Last definition wins, as operator[] did.
+                    *glueMethod
+                         .emplace(pm.glueFn,
+                                  std::make_tuple(
+                                      std::string_view(
+                                          peer.binaryName),
+                                      std::string_view(
+                                          pm.dexName),
+                                      std::string_view(
+                                          pm.descriptor)))
+                         .first =
+                        {peer.binaryName,pm.dexName,
+                         pm.descriptor};
                 }
                 for(const auto& glue:peer.leafGlues)
                     peerDexNames.emplace(glue.dexName,1);
@@ -36882,44 +36926,82 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 scanTokens(fragment.content);
         }
         std::vector<std::string> dottedDefinedNames;
-        std::unordered_map<std::string_view,std::string>
+        // Flat view table (perf-energy4-joint): values view
+        // the binary names inside dexClasses (stable for the
+        // fixpoint); the unordered_map form copied the binary
+        // name twice per defined class into nodes.
+        FlatHashMap<std::string_view,std::string_view>
             namedStringIndex;
-        std::set<size_t> definedNameLengths;
+        std::vector<size_t> definedNameLengths;
         {
             FlatHashMap<std::string_view,char> peerBinaries;
             peerBinaries.reserve(peers.size());
             for(const auto& peer:peers)
                 peerBinaries.emplace(peer.binaryName,1);
+            dottedDefinedNames.reserve(
+                dexDefinedSorted.size());
             for(std::string_view binary:dexDefinedSorted){
                 if(peerBinaries.count(binary))continue;
                 std::string dotted(binary);
                 for(auto& c:dotted)if(c=='/')c='.';
                 dottedDefinedNames.push_back(std::move(dotted));
-                definedNameLengths.insert(binary.size());
+                definedNameLengths.push_back(binary.size());
             }
+            std::sort(definedNameLengths.begin(),
+                      definedNameLengths.end());
+            definedNameLengths.erase(
+                std::unique(definedNameLengths.begin(),
+                            definedNameLengths.end()),
+                definedNameLengths.end());
+            namedStringIndex.reserve(
+                dottedDefinedNames.size()*2);
             size_t di=0;
             for(std::string_view binary:dexDefinedSorted){
                 if(peerBinaries.count(binary))continue;
-                namedStringIndex[binary]=std::string(binary);
-                namedStringIndex[dottedDefinedNames[di]]=
-                    std::string(binary);
+                *namedStringIndex.emplace(binary,binary)
+                     .first=binary;
+                *namedStringIndex
+                     .emplace(dottedDefinedNames[di],binary)
+                     .first=binary;
                 di++;
             }
         }
-        // Lookup-only caches (never iterated in key order):
-        // unordered with a reserve over the whole global set
-        // instead of 34k tree inserts on every edit build.
-        std::unordered_map<std::string,std::string>
+        // Lookup-only caches (never iterated in key order).
+        // Flat view tables (perf-energy4-joint): stringText
+        // copied every string global's name and text into
+        // unordered_map nodes; views point into the globals
+        // (name string + rawData), which outlive the fixpoint.
+        // Last definition wins, as operator[] did.
+        FlatHashMap<std::string_view,std::string_view>
             stringTextCache;
-        stringTextCache.reserve(result.globals.size()*2+1);
+        {
+            size_t stringGlobals=0;
+            for(const auto& global:result.globals)
+                if(global.isString&&!global.rawData.empty())
+                    stringGlobals++;
+            stringTextCache.reserve(stringGlobals);
+        }
         for(const auto& global:result.globals)
             if(global.isString&&!global.rawData.empty())
-                stringTextCache[global.name]=std::string(
-                    (const char*)global.rawData.data(),
-                    global.rawData.size()-1);
-        std::unordered_map<std::string,std::set<std::string>>
+                *stringTextCache
+                     .emplace(global.name,
+                              std::string_view())
+                     .first=
+                    std::string_view(
+                        (const char*)global.rawData.data(),
+                        global.rawData.size()-1);
+        FlatHashMap<std::string_view,
+                    std::set<std::string>>
             literalScanCache;
-        literalScanCache.reserve(result.functions.size()*2+1);
+        literalScanCache.reserve(result.functions.size());
+        // .t class names as a flat view set: the seed
+        // fingerprint's exact-name projection and the kept
+        // literal scan probed degrade.tClassBinary (a tree)
+        // per run / per string literal.
+        FlatHashMap<std::string_view,char> tClassNames;
+        tClassNames.reserve(degrade.tClassBinary.size());
+        for(const auto& kv:degrade.tClassBinary)
+            tClassNames.emplace(kv.first,1);
         // Phase 4: nameRoots/reflectionNames are only ever
         // tested against dex member names in pruneDexJoint, so
         // filter both to names that exist. The unfiltered
@@ -36952,12 +37034,18 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             }
             return soRawCache;
         };
+        // View sets (perf-energy4-joint): dispatched/escaped
+        // names are substrings of AST name strings, which
+        // outlive the fixpoint; the std::set form copied each
+        // into a tree node per kept body, and the cache key
+        // built a fresh "fn:"+name string per lookup.
         struct SlotScan {
-            std::set<std::string> dispatched;
-            std::set<std::string> escapedOwners;
+            FlatHashMap<std::string_view,char> dispatched;
+            FlatHashMap<std::string_view,char> escapedOwners;
             bool indirect=false;
         };
-        std::map<std::string,SlotScan> slotScanCache;
+        FlatHashMap<std::string_view,SlotScan>
+            slotScanCacheFn,slotScanCacheGl;
         std::set<std::string> slotWeak;
         bool slotPruneDisabled=false;
         std::string slotPruneNote;
@@ -37028,10 +37116,11 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     scan.escapedOwners.insert(
                         e->name.substr(30));
                 if(e->k==Expr::String){
-                    auto it=stringTextCache.find(e->name);
-                    if(it!=stringTextCache.end()&&
-                       degrade.tClassBinary.count(it->second))
-                        scan.literalProjection.insert(it->second);
+                    const std::string_view* text=
+                        stringTextCache.find(e->name);
+                    if(text&&tClassNames.count(*text))
+                        scan.literalProjection.insert(
+                            std::string(*text));
                 }
                 scanExpr(e->a.get(),name);
                 scanExpr(e->b.get(),name);
@@ -37052,12 +37141,20 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 for(const auto& body:st.caseBodies)
                     for(const auto& x:body)scanStmt(x,name);
             };
+            // Flat kept probe (perf-energy4-joint): the
+            // std::set form paid a tree walk per function and
+            // per global (~47k) to find the few hundred kept.
+            FlatHashMap<std::string_view,char> keptView;
+            keptView.reserve(kept.size());
+            for(const auto& name:kept)
+                keptView.emplace(name,1);
             for(const auto& fn:result.functions){
-                if(fn.external||!kept.count(fn.name))continue;
+                if(fn.external||!keptView.count(fn.name))
+                    continue;
                 for(const auto& st:fn.body)scanStmt(st,fn.name);
             }
             for(const auto& global:result.globals){
-                if(!kept.count(global.name))continue;
+                if(!keptView.count(global.name))continue;
                 scanExpr(global.initExpr.get(),global.name);
                 for(const auto& st:global.runtimeInitStatements)
                     scanStmt(st,global.name);
@@ -37135,20 +37232,23 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             // the seed. Over-approximation (dead functions and
             // globals included, peer member names not excluded)
             // only costs a miss.
-            std::unordered_set<std::string_view> exactNames;
-            exactNames.reserve(dexMemberNames.size()+
-                               degrade.tClassBinary.size()+1);
-            for(const auto& slot:dexMemberNames.slots)
-                if(slot.used)exactNames.insert(slot.key);
-            for(const auto& kv:degrade.tClassBinary)
-                exactNames.insert(kv.first);
+            // Exact-name probe without rebuilding a set
+            // (perf-energy4-joint): dexMemberNames already is
+            // the flat member-name table; .t class names are
+            // the flat tClassNames beside it. The old form
+            // re-inserted ~30k member names into an
+            // unordered_set on every build.
             size_t minDefinedLen=SIZE_MAX,maxNameLen=0;
             for(size_t len:definedNameLengths){
                 if(len<minDefinedLen)minDefinedLen=len;
                 if(len>maxNameLen)maxNameLen=len;
             }
-            for(const auto& n:exactNames)
-                if(n.size()>maxNameLen)maxNameLen=n.size();
+            for(const auto& slot:dexMemberNames.slots)
+                if(slot.used&&slot.key.size()>maxNameLen)
+                    maxNameLen=slot.key.size();
+            for(const auto& slot:tClassNames.slots)
+                if(slot.used&&slot.key.size()>maxNameLen)
+                    maxNameLen=slot.key.size();
             auto projectNameRuns=[&](const uint8_t* p,size_t n,
                     std::vector<std::string>& matched){
                 size_t runStart=0,curStart=0,curLen=0;
@@ -37159,7 +37259,8 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                             std::string_view run(
                                 reinterpret_cast<const char*>(
                                     p+curStart),curLen);
-                            if(exactNames.count(run))
+                            if(dexMemberNames.count(run)||
+                               tClassNames.count(run))
                                 matched.emplace_back(run);
                         }
                         // Defined names are printable, so a
@@ -37177,10 +37278,12 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                                 std::string_view suffix(
                                     reinterpret_cast<const char*>(
                                         p+i-len),len);
-                                auto it=namedStringIndex.find(
-                                    suffix);
-                                if(it!=namedStringIndex.end())
-                                    matched.push_back(it->second);
+                                const std::string_view* bin=
+                                    namedStringIndex.find(
+                                        suffix);
+                                if(bin)
+                                    matched.emplace_back(
+                                        *bin);
                             }
                         runStart=i+1;
                     }else if((c>=0x20&&c<0x7f)||c>=0x80){
@@ -37216,10 +37319,10 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 size_t tail=n;
                 while(tail>0&&printable(p[tail-1]))tail--;
                 if(head>maxNameLen)w.str(">");
-                else w.str(std::string(
+                else w.strView(std::string_view(
                     reinterpret_cast<const char*>(p),head));
                 if(n-tail>maxNameLen)w.str(">");
-                else w.str(std::string(
+                else w.strView(std::string_view(
                     reinterpret_cast<const char*>(p+tail),
                     n-tail));
             };
@@ -37284,7 +37387,12 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                         w.str(r.symbol);
                         w.u32(r.type);
                     }
-                    std::vector<std::string> matched;
+                    // Reused across items on each worker:
+                    // a fresh vector per function was an
+                    // allocation-shaped zeroing per item.
+                    static thread_local
+                        std::vector<std::string> matched;
+                    matched.clear();
                     const uint8_t* codeBytes=
                         reinterpret_cast<const uint8_t*>(
                             fn.code.data());
@@ -37354,7 +37462,9 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     // NUL or non-printable byte splits the
                     // contents into the runs the .so scans
                     // actually see.
-                    std::vector<std::string> matched;
+                    static thread_local
+                        std::vector<std::string> matched;
+                    matched.clear();
                     if(!g.rawData.empty())
                         projectNameRuns(g.rawData.data(),
                                         g.rawData.size(),
@@ -37523,10 +37633,26 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                            std::vector<std::string> all=gcWeak;
                            all.insert(all.end(),slotWeak.begin(),
                                       slotWeak.end());
-                           if(jointGc)
-                               for(const auto& kv:glueMethod)
-                                   if(!keptGlue.count(kv.first))
-                                       all.push_back(kv.first);
+                           if(jointGc){
+                               // Key order, as the old tree
+                               // iteration handed the linker.
+                               std::vector<std::string>
+                                   weakGlue;
+                               for(const auto& slot:
+                                   glueMethod.slots)
+                                   if(slot.used&&
+                                      !keptGlue.count(
+                                          std::string(
+                                              slot.key)))
+                                       weakGlue.push_back(
+                                           std::string(
+                                               slot.key));
+                               std::sort(weakGlue.begin(),
+                                         weakGlue.end());
+                               all.insert(all.end(),
+                                          weakGlue.begin(),
+                                          weakGlue.end());
+                           }
                            return all;
                        }());
             tapkTimer.mark("joint-link");
@@ -37627,9 +37753,9 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                             std::string_view suffix(
                                 reinterpret_cast<const char*>(
                                     soRaw.data()+i-len),len);
-                            auto it=namedStringIndex.find(suffix);
-                            if(it!=namedStringIndex.end())
-                                namedSet.emplace(it->second,1);
+                            const std::string_view* bin=
+                                namedStringIndex.find(suffix);
+                            if(bin)namedSet.emplace(*bin,1);
                         }
                     runStart=i+1;
                 }
@@ -37651,20 +37777,27 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 // Per-function literal sets are memoised across
                 // fixpoint iterations (phase 3).
                 std::set<std::string> literals;
+                FlatHashMap<std::string_view,char> keptView;
+                keptView.reserve(gcReport.keptNames.size());
+                for(const auto& name:gcReport.keptNames)
+                    keptView.emplace(name,1);
                 for(const auto& fn:result.functions){
                     if(fn.external||
-                       !gcReport.keptNames.count(fn.name))continue;
-                    auto cached=literalScanCache.find(fn.name);
-                    if(cached==literalScanCache.end()){
+                       !keptView.count(fn.name))continue;
+                    const std::set<std::string>* cached=
+                        literalScanCache.find(fn.name);
+                    if(!cached){
                         std::set<std::string> found;
                         std::function<void(const Expr*)> scanExpr=
                             [&](const Expr* e){
                             if(!e)return;
                             if(e->k==Expr::String){
-                                auto it=stringTextCache.find(
-                                    e->name);
-                                if(it!=stringTextCache.end())
-                                    found.insert(it->second);
+                                const std::string_view* text=
+                                    stringTextCache.find(
+                                        e->name);
+                                if(text)
+                                    found.insert(
+                                        std::string(*text));
                             }
                             scanExpr(e->a.get());
                             scanExpr(e->b.get());
@@ -37693,8 +37826,8 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                         cached=literalScanCache.emplace(
                             fn.name,std::move(found)).first;
                     }
-                    literals.insert(cached->second.begin(),
-                                    cached->second.end());
+                    literals.insert(cached->begin(),
+                                    cached->end());
                 }
                 size_t classOf=0;
                 for(const auto& kv:degrade.tClassBinary){
@@ -37802,8 +37935,14 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                                      glue.dexName,glue.descriptor});
                     }
                 }
-                for(const std::string& glue:keptGlue)
-                    joint.methodRoots.insert(glueMethod[glue]);
+                for(const std::string& glue:keptGlue){
+                    const auto* gm=glueMethod.find(glue);
+                    if(gm)
+                        joint.methodRoots.insert(
+                            {std::string(std::get<0>(*gm)),
+                             std::string(std::get<1>(*gm)),
+                             std::string(std::get<2>(*gm))});
+                }
                 // View-family peer init (perf-rest 2026-12-15):
                 // p7_seed_context_field runs onInit() by JNI name
                 // lookup after seeding context, so the view
@@ -37998,11 +38137,23 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                                        [cls.binaryName]<<"\n";
                 tapkTimer.mark("joint-prune-dex");
                 haveJoint=true;
-                dexGc.classes=jointResult.classes;
-                dexGc.report=jointResult.report;
-                for(const auto& kv:glueMethod)
-                    if(jointResult.keptMethods.count(kv.second))
-                        newKeptGlue.insert(kv.first);
+                // Move, not copy (perf-energy4-joint): the
+                // report carries every pruned class name and
+                // keep-reason; jointResult.classes/report are
+                // not read again (keptMethods/member stay).
+                dexGc.classes=std::move(jointResult.classes);
+                dexGc.report=std::move(jointResult.report);
+                for(const auto& slot:glueMethod.slots)
+                    if(slot.used&&
+                       jointResult.keptMethods.count(
+                           {std::string(
+                                std::get<0>(slot.value)),
+                            std::string(
+                                std::get<1>(slot.value)),
+                            std::string(
+                                std::get<2>(slot.value))}))
+                        newKeptGlue.insert(
+                            std::string(slot.key));
             }else{
                 dexGc=aster::dex::pruneDexClasses(dexClasses,roots,
                                                   rootReasons);
@@ -38020,18 +38171,21 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     grown.insert(i,static_cast<char>(1));
             std::set<std::string> newSlotWeak=slotWeak;
             if(!noGcSections&&!slotPruneDisabled){
-                std::set<std::string> dispatched,escapedOwners;
+                FlatHashMap<std::string_view,char>
+                    dispatched,escapedOwners;
                 bool indirectFieldCall=false;
                 // Per-function/global slot scans memoised across
                 // iterations (phase 3): bodies do not change in
                 // the fixpoint, only the kept set does.
-                auto slotScanFor=[&](const std::string& cacheKey,
+                auto slotScanFor=[&](
+                        FlatHashMap<std::string_view,
+                                    SlotScan>& cache,
                         const std::string& name,
                         const std::vector<Stmt>& body,
                         const Expr* initExpr)->const SlotScan&{
-                    auto cached=slotScanCache.find(cacheKey);
-                    if(cached!=slotScanCache.end())
-                        return cached->second;
+                    if(const SlotScan* cached=
+                           cache.find(name))
+                        return *cached;
                     SlotScan scan;
                     std::function<void(const Expr*)> scanExpr=
                         [&](const Expr* e){
@@ -38041,22 +38195,26 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                             if(field&&field->k==Expr::Field&&
                                field->name.rfind(
                                    "__aster_cn_slot_",0)==0)
-                                scan.dispatched.insert(
-                                    field->name.substr(16));
+                                scan.dispatched.emplace(
+                                    std::string_view(
+                                        field->name)
+                                        .substr(16),1);
                             else scan.indirect=true;
                         }
                         if(e->k==Expr::Field&&
                            e->name.rfind("__aster_cn_slot_",0)==0)
-                            scan.dispatched.insert(
-                                e->name.substr(16));
+                            scan.dispatched.emplace(
+                                std::string_view(e->name)
+                                    .substr(16),1);
                         if(e->k==Expr::Var&&
                            e->name.rfind(
                                "__aster_cn_class_vtable_value_",
                                0)==0&&
                            name.rfind("__aster_cn_init_class_",
                                       0)!=0)
-                            scan.escapedOwners.insert(
-                                e->name.substr(30));
+                            scan.escapedOwners.emplace(
+                                std::string_view(e->name)
+                                    .substr(30),1);
                         scanExpr(e->a.get());
                         scanExpr(e->b.get());
                         for(const auto& arg:e->args)
@@ -38077,28 +38235,37 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     };
                     scanExpr(initExpr);
                     for(const auto& st:body)scanStmt(st);
-                    return slotScanCache.emplace(
-                        cacheKey,std::move(scan)).first->second;
+                    return *cache.emplace(name,
+                                          std::move(scan))
+                                .first;
                 };
                 auto absorbSlotScan=[&](const SlotScan& scan){
-                    dispatched.insert(scan.dispatched.begin(),
-                                      scan.dispatched.end());
-                    escapedOwners.insert(
-                        scan.escapedOwners.begin(),
-                        scan.escapedOwners.end());
+                    for(const auto& slot:
+                        scan.dispatched.slots)
+                        if(slot.used)
+                            dispatched.emplace(slot.key,1);
+                    for(const auto& slot:
+                        scan.escapedOwners.slots)
+                        if(slot.used)
+                            escapedOwners.emplace(slot.key,1);
                     if(scan.indirect)indirectFieldCall=true;
                 };
+                FlatHashMap<std::string_view,char> keptView;
+                keptView.reserve(gcReport.keptNames.size());
+                for(const auto& name:gcReport.keptNames)
+                    keptView.emplace(name,1);
                 for(const auto& fn:result.functions){
                     if(fn.external||
-                       !gcReport.keptNames.count(fn.name))continue;
+                       !keptView.count(fn.name))continue;
                     absorbSlotScan(slotScanFor(
-                        "fn:"+fn.name,fn.name,fn.body,nullptr));
+                        slotScanCacheFn,fn.name,fn.body,
+                        nullptr));
                 }
                 for(const auto& global:result.globals){
-                    if(!gcReport.keptNames.count(global.name))
+                    if(!keptView.count(global.name))
                         continue;
                     absorbSlotScan(slotScanFor(
-                        "gl:"+global.name,global.name,
+                        slotScanCacheGl,global.name,
                         global.runtimeInitStatements,
                         global.initExpr.get()));
                 }
@@ -38113,13 +38280,16 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                         "__aster_cn_class_thunk_";
                     for(const auto& fn:result.functions){
                         if(fn.name.rfind(kThunk,0)!=0)continue;
-                        std::string rest=fn.name.substr(kThunk.size());
+                        std::string_view rest=
+                            std::string_view(fn.name)
+                                .substr(kThunk.size());
                         size_t cut=rest.find('_');
-                        if(cut==std::string::npos)continue;
-                        std::string owner=rest.substr(0,cut);
-                        std::string method=rest.substr(cut+1);
-                        if(!dispatched.count(method)&&
-                           !escapedOwners.count(owner))
+                        if(cut==std::string_view::npos)
+                            continue;
+                        if(!dispatched.count(
+                               rest.substr(cut+1))&&
+                           !escapedOwners.count(
+                               rest.substr(0,cut)))
                             newSlotWeak.insert(fn.name);
                     }
                 }
@@ -38221,9 +38391,23 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 std::vector<std::string> weakAll=gcWeak;
                 weakAll.insert(weakAll.end(),slotWeak.begin(),
                                slotWeak.end());
-                for(const auto& kv:glueMethod)
-                    if(!keptGlue.count(kv.first))
-                        weakAll.push_back(kv.first);
+                {
+                    // Key order, as the old tree iteration
+                    // handed the linker (weak-list order is
+                    // part of the link cache key).
+                    std::vector<std::string> weakGlue;
+                    for(const auto& slot:glueMethod.slots)
+                        if(slot.used&&
+                           !keptGlue.count(
+                               std::string(slot.key)))
+                            weakGlue.push_back(
+                                std::string(slot.key));
+                    std::sort(weakGlue.begin(),
+                              weakGlue.end());
+                    weakAll.insert(weakAll.end(),
+                                   weakGlue.begin(),
+                                   weakGlue.end());
+                }
                 linkCached(linkObjs,
                            std::vector<std::string>{},
                            gcKeep,weakAll);
@@ -38547,11 +38731,17 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                      <<"; reflection-kept "
                      <<dexGc.report.reflectionKept<<", pruned "
                      <<dexGc.report.prunedNames.size()<<")\n";
-            if(g_resident){
-                // Destroying the pre-prune 2436-class vector
-                // here cost more than the move; the resident
-                // child _exits without destructors anyway, so
-                // park the old value in a leaked holder.
+            {
+                // Destroying the pre-prune class vector here
+                // was the whole joint-dex-classes stage
+                // (~2.2k classes, tens of thousands of member
+                // strings/vectors freed one by one). Nothing
+                // reads the pre-prune set after this point,
+                // and the process exits when the build does
+                // (one-shot) or the daemon child _exits, so
+                // park it in a leaked holder and let the OS
+                // reclaim the pages (perf-energy4-joint;
+                // resident builds already did this).
                 static auto* leaked=
                     new std::vector<
                         std::vector<aster::dex::DexClass>>();
@@ -39156,15 +39346,15 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                  <<" bytes, sha256 "<<sha256Hex(soBytes)<<"): "
                  <<output<<"\n";
         if(g_residentDepsActive)g_residentReplayable=true;
+        tapkCache.flushAsync();
         if(g_residentRecordFd>=0)residentChildFinish(0);
-        return 0;
+        std::cout.flush();
+        std::cerr.flush();
+        ::_exit(0);
     }
 
     ApkExtras extras;
-    extras.dexFiles=dexBytes;
     extras.manifestOverride=manifestBytes;
-    extras.resources=apkResources;
-    extras.extraEntries=aarExtraEntries;
     extras.compress=compress;
     extras.signSchemes=signSchemes;
     // Incremental packaging (2026-12-16): per-entry stored
@@ -39233,6 +39423,12 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             std::cerr<<"aster build-t-apk: resources.arsc "
                      <<"pruned (no app resource referenced)\n";
     }
+    // Move, not copy (perf-energy4-joint): dex bytes,
+    // resources and extra entries were duplicated whole into
+    // extras; nothing reads the sources after packaging.
+    extras.dexFiles=std::move(dexBytes);
+    extras.resources=std::move(apkResources);
+    extras.extraEntries=std::move(aarExtraEntries);
     SigningKey key=debugKeyFor(projectKeyDir(""),256);
     residentRecordDep(debugKeyPath(projectKeyDir("")));
     residentRecordDep(debugCertPath(projectKeyDir("")));
@@ -39246,6 +39442,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     // the fields themselves.
     std::string packageKey;
     std::vector<uint8_t> apkBytes;
+    std::string apkPayload;
     bool packageLoaded=false;
     if(tapkCache.enabled){
         CacheWriter kw;
@@ -39306,7 +39503,10 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                       static_cast<std::streamsize>(payload.size()));
             out.flush();
             if(out){
-                apkBytes.assign(payload.begin(),payload.end());
+                // Keep the payload string (perf-energy4-joint):
+                // copying it into apkBytes duplicated the whole
+                // APK; only the size report needs byte access.
+                apkPayload=std::move(payload);
                 packageLoaded=true;
                 std::cerr<<"aster build-t-apk: cache package hit\n";
             }
@@ -39323,6 +39523,9 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 std::string(apkBytes.begin(),apkBytes.end()));
     }
 
+    if(!sizeReportPath.empty()&&apkBytes.empty()&&
+       !apkPayload.empty())
+        apkBytes.assign(apkPayload.begin(),apkPayload.end());
     if(!sizeReportPath.empty()){
         // APK byte reconciliation: local entries + alignment
         // gaps + APK Signing Block + central directory + EOCD
@@ -39413,8 +39616,13 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     }
     tapkTimer.mark("package+sign");
     std::cout<<"Aster v"<<kVersion<<": built .t APK ("<<carrier
-             <<" carrier, "<<dexFiles.size()<<" dex, "<<apkBytes.size()
-             <<" bytes, sha256 "<<sha256Hex(apkBytes)<<"): "<<output<<"\n";
+             <<" carrier, "<<dexFiles.size()<<" dex, "
+             <<(apkPayload.empty()?apkBytes.size()
+                                  :apkPayload.size())
+             <<" bytes, sha256 "
+             <<(apkPayload.empty()?sha256Hex(apkBytes)
+                                  :sha256Hex(apkPayload))
+             <<"): "<<output<<"\n";
     // Daemon child: _exit now, skipping destruction of the
     // whole program/table/dex graph (temp files are already
     // removed above; the APK is written and flushed).
@@ -39425,7 +39633,17 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     // list, and before a one-shot process exits.
     tapkCache.flushAsync();
     if(g_residentRecordFd>=0)residentChildFinish(0);
-    return 0;
+    // One-shot success: _exit instead of unwinding the whole
+    // program/DEX/table graph (perf-energy4-joint). The APK
+    // and mapping are written and flushed, temp files are
+    // removed, async cache stores are flushed above, and
+    // every prefetch thread was joined in flow; what remains
+    // is tens of thousands of destructors whose only effect
+    // is returning pages the OS reclaims at exit. The daemon
+    // child already finishes this way (residentChildFinish).
+    std::cout.flush();
+    std::cerr.flush();
+    ::_exit(0);
 }
 
 
