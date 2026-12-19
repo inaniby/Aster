@@ -2375,6 +2375,87 @@ static std::shared_ptr<LinkUnit> linkUnitFor(
     if (!key.empty()) linkUnitCacheStore(key, unit);
     return unit;
 }
+// Flat open-addressing name table (perf-energy6-joint):
+// the in-memory object builder's defined/needed name sets
+// were unordered_set/map with a node allocation per name
+// (~10k names, hashed twice through the shard merge),
+// which was most of write-object on an edit build. Keys
+// are views into funcs/globals; values overwrite on put
+// (neededType's last-reloc-wins rule); iteration is slot
+// order, which no consumer depends on (undefined is
+// sorted after collection).
+struct FlatNameMap {
+    struct Slot {
+        std::string_view key;
+        uint32_t value = 0;
+        bool used = false;
+    };
+    std::vector<Slot> slots;
+    size_t count = 0;
+    static uint64_t hash(std::string_view key) {
+        uint64_t h = 1469598103934665603ull ^ key.size();
+        const uint8_t* p =
+            reinterpret_cast<const uint8_t*>(key.data());
+        size_t n = key.size();
+        while (n >= 8) {
+            uint64_t w;
+            std::memcpy(&w, p, 8);
+            h = (h ^ w) * 1099511628211ull;
+            p += 8;
+            n -= 8;
+        }
+        if (n) {
+            uint64_t w = 0;
+            std::memcpy(&w, p, n);
+            h = (h ^ w) * 1099511628211ull;
+        }
+        h ^= h >> 29;
+        h *= 0xbf58476d1ce4e5b9ull;
+        h ^= h >> 32;
+        return h;
+    }
+    void reserve(size_t want) {
+        size_t cap = 16;
+        while (cap < want * 2) cap <<= 1;
+        if (cap <= slots.size()) return;
+        std::vector<Slot> old = std::move(slots);
+        slots.assign(cap, Slot{});
+        count = 0;
+        for (const Slot& sl : old)
+            if (sl.used) put(sl.key, sl.value);
+    }
+    void put(std::string_view key, uint32_t value) {
+        if (slots.empty()) reserve(16);
+        if ((count + 1) * 2 > slots.size())
+            reserve(count + 1);
+        const size_t mask = slots.size() - 1;
+        size_t at = size_t(hash(key)) & mask;
+        while (slots[at].used) {
+            if (slots[at].key == key) {
+                slots[at].value = value;
+                return;
+            }
+            at = (at + 1) & mask;
+        }
+        slots[at] = {key, value, true};
+        count++;
+    }
+    const uint32_t* find(std::string_view key) const {
+        if (slots.empty()) return nullptr;
+        const size_t mask = slots.size() - 1;
+        size_t at = size_t(hash(key)) & mask;
+        while (slots[at].used) {
+            if (slots[at].key == key) return &slots[at].value;
+            at = (at + 1) & mask;
+        }
+        return nullptr;
+    }
+    bool countKey(std::string_view key) const {
+        return find(key) != nullptr;
+    }
+    size_t size() const { return count; }
+};
+
 // In-memory program object (2026-12-16, see linker.h): the
 // ParsedObject parseObject(writeObject(funcs, globals, pic))
 // would produce, built directly. Every field mirrors the file
@@ -2464,10 +2545,10 @@ static ParsedObject buildParsedObjectInMemory(
     for (const auto& g : L.globals)
         if (g.kind == 4 || g.kind == 5)
             tlsNames.push_back("__aster_tls_" + g.name);
-    std::unordered_set<std::string_view> defined;
-    defined.reserve((funcs.size() + L.globals.size()) * 2 + 1);
-    std::unordered_map<std::string_view, uint32_t> neededType;
-    neededType.reserve((funcs.size() + L.globals.size()) * 2 + 1);
+    FlatNameMap defined;
+    defined.reserve(funcs.size() + L.globals.size() + 1);
+    FlatNameMap neededType;
+    neededType.reserve(funcs.size() + L.globals.size() + 1);
     {
         // Sharded name-set build (2026-12-16 change-parallel):
         // each shard collects its slice of defined names and
@@ -2477,11 +2558,8 @@ static ParsedObject buildParsedObjectInMemory(
         // one's, as the serial walk's later reloc did).
         const size_t shards = static_cast<size_t>(
             std::max(1, std::min(linkJobs(), 8)));
-        std::vector<std::unordered_set<std::string_view>>
-            shardDefined(shards);
-        std::vector<std::unordered_map<std::string_view,
-                                       uint32_t>>
-            shardNeeded(shards);
+        std::vector<FlatNameMap> shardDefined(shards);
+        std::vector<FlatNameMap> shardNeeded(shards);
         linkParallelFor(shards, 1, [&](size_t shard) {
             auto& localDefined = shardDefined[shard];
             auto& localNeeded = shardNeeded[shard];
@@ -2496,38 +2574,46 @@ static ParsedObject buildParsedObjectInMemory(
                                  (gEnd - gBegin) + 1);
             localNeeded.reserve((fEnd - fBegin) * 2 + 1);
             for (size_t i = fBegin; i < fEnd; i++)
-                localDefined.insert(nameOf(funcs[i].name));
+                localDefined.put(nameOf(funcs[i].name), 1);
             for (size_t i = gBegin; i < gEnd; i++)
                 if (L.globals[i].kind != 4 &&
                     L.globals[i].kind != 5)
-                    localDefined.insert(L.globals[i].name);
+                    localDefined.put(L.globals[i].name, 1);
             for (size_t i = fBegin; i < fEnd; i++)
                 for (const auto& r : funcs[i].relocs) {
                     const std::string_view n =
                         r.type == Codegen::kRelCall26
                             ? nameOf(r.symbol)
                             : std::string_view(r.symbol);
-                    localNeeded[n] =
-                        r.type == Codegen::kRelCall26 ? 2u : 1u;
+                    localNeeded.put(
+                        n, r.type == Codegen::kRelCall26 ? 2u : 1u);
                 }
         });
-        for (size_t shard = 0; shard < shards; shard++) {
-            for (const auto& n : shardDefined[shard])
-                defined.insert(n);
-            for (const auto& kv : shardNeeded[shard])
-                neededType[kv.first] = kv.second;
+        if (shards == 1) {
+            defined = std::move(shardDefined[0]);
+            neededType = std::move(shardNeeded[0]);
+        } else {
+            for (size_t shard = 0; shard < shards; shard++) {
+                for (const auto& sl : shardDefined[shard].slots)
+                    if (sl.used) defined.put(sl.key, 1);
+                for (const auto& sl : shardNeeded[shard].slots)
+                    if (sl.used)
+                        neededType.put(sl.key, sl.value);
+            }
         }
     }
     if (hasTls) {
-        defined.insert("__aster_tls_block");
-        for (const auto& n : tlsNames) defined.insert(n);
+        defined.put("__aster_tls_block", 1);
+        for (const auto& n : tlsNames) defined.put(n, 1);
     }
     for (const auto& r : L.dataRelocs)
-        if (!neededType.count(r.symbol)) neededType[r.symbol] = 1u;
+        if (!neededType.countKey(r.symbol))
+            neededType.put(r.symbol, 1u);
     std::vector<std::string_view> undefined;
     undefined.reserve(neededType.size());
-    for (const auto& kv : neededType)
-        if (!defined.count(kv.first)) undefined.push_back(kv.first);
+    for (const auto& sl : neededType.slots)
+        if (sl.used && !defined.countKey(sl.key))
+            undefined.push_back(sl.key);
     std::sort(undefined.begin(), undefined.end());
     objTimer.mark("obj-names");
 
@@ -2640,7 +2726,8 @@ static ParsedObject buildParsedObjectInMemory(
             const std::string_view n = undefined[k];
             result.symbols[base + k] = {
                 std::string(n), 0, 0,
-                static_cast<uint8_t>(neededType.at(n) == 2 ? 0x12
+                static_cast<uint8_t>(
+                    *neededType.find(n) == 2 ? 0x12
                                                             : 0x11),
                 0};
         });
