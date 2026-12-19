@@ -126,9 +126,6 @@ bool isIdentContinue(char32_t cp) {
 }
 
 bool isDigit(char32_t cp) { return cp >= '0' && cp <= '9'; }
-bool isHexDigit(char32_t cp) {
-    return isDigit(cp) || (cp >= 'a' && cp <= 'f') || (cp >= 'A' && cp <= 'F');
-}
 
 std::string hex4(char32_t cp) {
     const char* digits = "0123456789ABCDEF";
@@ -212,6 +209,51 @@ public:
             if (pos_ >= src_.size()) {
                 out.push_back(make(TTokenKind::Eof, "", "", begin, 0));
                 return out;
+            }
+            // ASCII fast dispatch (2026-12-19 energy2): most
+            // token starts are ASCII; decoding the code point
+            // here and again inside each lex* helper doubled
+            // the decode work. Non-ASCII starts take the
+            // original path below unchanged.
+            unsigned char lead =
+                static_cast<unsigned char>(src_[pos_]);
+            if (lead < 0x80) {
+                if (lead == '"') {
+                    out.push_back(lexString(begin));
+                    continue;
+                }
+                if (lead == '\'') {
+                    out.push_back(lexChar(begin));
+                    continue;
+                }
+                if (lead == '[' && pos_ + 1 < src_.size() &&
+                    src_[pos_ + 1] == '[') {
+                    out.push_back(lexLongString(begin));
+                    continue;
+                }
+                if (lead >= '0' && lead <= '9') {
+                    out.push_back(lexNumber(begin));
+                    continue;
+                }
+                if (lead == '.' && pos_ + 1 < src_.size() &&
+                    src_[pos_ + 1] >= '0' &&
+                    src_[pos_ + 1] <= '9') {
+                    out.push_back(lexNumber(begin));
+                    continue;
+                }
+                if (lead == '_' || (lead >= 'A' && lead <= 'Z') ||
+                    (lead >= 'a' && lead <= 'z')) {
+                    out.push_back(lexIdentOrKeyword(begin));
+                    continue;
+                }
+                if (lead == '$') {
+                    advanceCp();
+                    out.push_back(
+                        make(TTokenKind::Dollar, "$", "", begin, 1));
+                    continue;
+                }
+                out.push_back(lexPunctOrOperator(begin));
+                continue;
             }
             char32_t cp = peekCp();
             if (cp == '"') {
@@ -320,32 +362,79 @@ private:
         return cp;
     }
 
+    // Validate one non-ASCII code point at pos_ and consume it
+    // (column +1, never a newline: U+000A is ASCII). Same
+    // TD-F-101 failure advanceCp reported.
+    void consumeNonAscii() {
+        char32_t cp = 0;
+        std::size_t len = 0;
+        if (!decodeUtf8(src_, pos_, cp, len))
+            fail("TD-F-101", "无效的 UTF-8 字节",
+                 TSourcePos{line_, column_, pos_});
+        pos_ += len;
+        ++column_;
+    }
+
     void skipWhitespaceAndComments() {
+        // Byte scan (2026-12-19 energy2): whitespace and comment
+        // bodies were consumed code point by code point through
+        // advanceCp (a full UTF-8 decode per byte). ASCII runs
+        // now advance in bulk; non-ASCII still validates.
         while (pos_ < src_.size()) {
             char c = src_[pos_];
-            if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' ||
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\v' ||
                 c == '\f') {
-                advanceCp();
+                ++pos_;
+                ++column_;
                 continue;
             }
-            if (c == '/' && pos_ + 1 < src_.size() && src_[pos_ + 1] == '/') {
-                while (pos_ < src_.size() && src_[pos_] != '\n') advanceCp();
+            if (c == '\n') {
+                ++pos_;
+                ++line_;
+                column_ = 1;
                 continue;
             }
-            if (c == '/' && pos_ + 1 < src_.size() && src_[pos_ + 1] == '*') {
+            if (c == '/' && pos_ + 1 < src_.size() &&
+                src_[pos_ + 1] == '/') {
+                pos_ += 2;
+                column_ += 2;
+                while (pos_ < src_.size() && src_[pos_] != '\n') {
+                    if (static_cast<unsigned char>(src_[pos_]) <
+                        0x80) {
+                        ++pos_;
+                        ++column_;
+                    } else {
+                        consumeNonAscii();
+                    }
+                }
+                continue;
+            }
+            if (c == '/' && pos_ + 1 < src_.size() &&
+                src_[pos_ + 1] == '*') {
                 TSourcePos begin{line_, column_, pos_};
-                advanceCp();
-                advanceCp();
+                pos_ += 2;
+                column_ += 2;
                 bool closed = false;
                 while (pos_ < src_.size()) {
-                    if (src_[pos_] == '*' && pos_ + 1 < src_.size() &&
+                    char d = src_[pos_];
+                    if (d == '*' && pos_ + 1 < src_.size() &&
                         src_[pos_ + 1] == '/') {
-                        advanceCp();
-                        advanceCp();
+                        pos_ += 2;
+                        column_ += 2;
                         closed = true;
                         break;
                     }
-                    advanceCp();
+                    if (d == '\n') {
+                        ++pos_;
+                        ++line_;
+                        column_ = 1;
+                    } else if (static_cast<unsigned char>(d) <
+                               0x80) {
+                        ++pos_;
+                        ++column_;
+                    } else {
+                        consumeNonAscii();
+                    }
                 }
                 if (!closed)
                     fail("TD-F-201", "块注释未闭合，缺少 */", begin);
@@ -483,11 +572,30 @@ private:
 
     TToken lexIdentOrKeyword(TSourcePos begin) {
         std::size_t start = pos_;
-        advanceCp();
+        // Single decode per code point (2026-12-19 energy2):
+        // peekCp + advanceCp decoded every identifier char
+        // twice. ASCII continue chars are a byte test.
         while (pos_ < src_.size()) {
-            char32_t cp = peekCp();
+            unsigned char b =
+                static_cast<unsigned char>(src_[pos_]);
+            if (b < 0x80) {
+                bool cont = b == '_' || b == '$' ||
+                            (b >= 'A' && b <= 'Z') ||
+                            (b >= 'a' && b <= 'z') ||
+                            (b >= '0' && b <= '9');
+                if (!cont) break;
+                ++pos_;
+                ++column_;
+                continue;
+            }
+            char32_t cp = 0;
+            std::size_t len = 0;
+            if (!decodeUtf8(src_, pos_, cp, len))
+                fail("TD-F-101", "无效的 UTF-8 字节",
+                     TSourcePos{line_, column_, pos_});
             if (isIdentContinue(cp)) {
-                advanceCp();
+                pos_ += len;
+                ++column_;
                 continue;
             }
             if (isFullwidthAlnum(cp)) {
@@ -528,7 +636,10 @@ private:
             advanceCp();
             bool any = false;
             while (pos_ < src_.size() &&
-                   (isHexDigit(peekCp()) || src_[pos_] == '_')) {
+                   ((src_[pos_] >= '0' && src_[pos_] <= '9') ||
+                    (src_[pos_] >= 'a' && src_[pos_] <= 'f') ||
+                    (src_[pos_] >= 'A' && src_[pos_] <= 'F') ||
+                    src_[pos_] == '_')) {
                 advanceCp();
                 any = true;
             }
@@ -536,7 +647,8 @@ private:
                 fail("TD-F-201", "十六进制字面量缺少数字", begin);
         } else {
             while (pos_ < src_.size() &&
-                   (isDigit(peekCp()) || src_[pos_] == '_'))
+                   ((src_[pos_] >= '0' && src_[pos_] <= '9') ||
+                   src_[pos_] == '_'))
                 advanceCp();
             if (pos_ < src_.size() && src_[pos_] == '.' &&
                 !(pos_ + 1 < src_.size() && src_[pos_ + 1] == '.')) {
@@ -551,7 +663,8 @@ private:
                     isFloat = true;
                     advanceCp();
                     while (pos_ < src_.size() &&
-                           (isDigit(peekCp()) || src_[pos_] == '_'))
+                           ((src_[pos_] >= '0' && src_[pos_] <= '9') ||
+                   src_[pos_] == '_'))
                         advanceCp();
                 }
             }
@@ -564,9 +677,11 @@ private:
                 if (pos_ < src_.size() &&
                     (src_[pos_] == '+' || src_[pos_] == '-'))
                     advanceCp();
-                if (pos_ < src_.size() && isDigit(peekCp())) {
+                if (pos_ < src_.size() && src_[pos_] >= '0' &&
+                    src_[pos_] <= '9') {
                     isFloat = true;
-                    while (pos_ < src_.size() && isDigit(peekCp()))
+                    while (pos_ < src_.size() && src_[pos_] >= '0' &&
+                           src_[pos_] <= '9')
                         advanceCp();
                 } else {
                     // Not an exponent: roll back to before the `e`.
@@ -601,25 +716,44 @@ private:
 
     TToken lexString(TSourcePos begin) {
         std::size_t start = pos_;
-        advanceCp(); // opening "
+        ++pos_; // opening "
+        ++column_;
         std::string decoded;
         bool closed = false;
+        // Slice append (2026-12-19 energy2): raw runs between
+        // escapes are copied once from the source instead of
+        // decode + re-encode per code point. Non-ASCII still
+        // validates (TD-F-101) and counts columns.
+        std::size_t sliceStart = pos_;
+        auto flushSlice = [&] {
+            if (pos_ > sliceStart)
+                decoded.append(src_.data() + sliceStart,
+                               pos_ - sliceStart);
+        };
         while (pos_ < src_.size()) {
             char c = src_[pos_];
             if (c == '"') {
-                advanceCp();
+                flushSlice();
+                ++pos_;
+                ++column_;
                 closed = true;
                 break;
             }
             if (c == '\n')
                 fail("TD-F-201", "字符串字面量未闭合，缺少 \"", begin);
             if (c == '\\') {
+                flushSlice();
                 char32_t cp = decodeEscapeAt(pos_);
                 appendUtf8(decoded, cp);
+                sliceStart = pos_;
                 continue;
             }
-            char32_t cp = advanceCp();
-            appendUtf8(decoded, cp);
+            if (static_cast<unsigned char>(c) < 0x80) {
+                ++pos_;
+                ++column_;
+            } else {
+                consumeNonAscii();
+            }
         }
         if (!closed)
             fail("TD-F-201", "字符串字面量未闭合，缺少 \"", begin);
@@ -709,23 +843,35 @@ private:
 
     TToken lexLongString(TSourcePos begin) {
         std::size_t start = pos_;
-        advanceCp(); // [
-        advanceCp(); // [
+        pos_ += 2; // [[
+        column_ += 2;
         std::size_t contentStart = pos_;
         bool closed = false;
+        // Byte scan (2026-12-19 energy2) with the same UTF-8
+        // validation and line/column accounting advanceCp did.
         while (pos_ < src_.size()) {
-            if (src_[pos_] == ']' && pos_ + 1 < src_.size() &&
+            char c = src_[pos_];
+            if (c == ']' && pos_ + 1 < src_.size() &&
                 src_[pos_ + 1] == ']') {
                 closed = true;
                 break;
             }
-            advanceCp();
+            if (c == '\n') {
+                ++pos_;
+                ++line_;
+                column_ = 1;
+            } else if (static_cast<unsigned char>(c) < 0x80) {
+                ++pos_;
+                ++column_;
+            } else {
+                consumeNonAscii();
+            }
         }
         std::string content = src_.substr(contentStart, pos_ - contentStart);
         if (!closed)
             fail("TD-F-201", "长文本未闭合，缺少 ]]", begin);
-        advanceCp(); // ]
-        advanceCp(); // ]
+        pos_ += 2; // ]]
+        column_ += 2;
         return make(TTokenKind::LongStringLit,
                     src_.substr(start, pos_ - start), content, begin,
                     pos_ - start);

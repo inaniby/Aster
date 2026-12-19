@@ -28951,15 +28951,35 @@ static int runBuildTApk(int argc,char**argv){
                                             j<prevFnHashes[i]
                                                   .size();j++)
                                         fnHashes[begin+j]=
-                                            prevFnHashes[i][j];
+                                            std::move(
+                                                prevFnHashes[i][j]);
                                     newKeys.push_back(
                                         manifest.segmentKeys[i]);
                                 }
                             }
                             lowerDefinedFp=dw.finishHash();
-                            storeManifest(newKeys,
-                                          segmentsOut.classCount,
-                                          manifest.bundleKey);
+                            // Identical manifest (the hot
+                            // case): the three index entries
+                            // already hold exactly these
+                            // bytes; rewriting them every
+                            // build was pure store churn
+                            // (2026-12-19 energy2). The
+                            // file-list index must also be
+                            // present, or the pre-parse
+                            // prefetch would lose its entry
+                            // for this file list.
+                            if(newKeys!=manifest.segmentKeys||
+                               classFileHashes!=
+                                   manifest.classFileHashes||
+                               segmentsOut.classCount!=
+                                   manifest.classCount||
+                               !tapkCache.exists(
+                                   "lower-manifest",
+                                   lowerFilesKey()))
+                                storeManifest(
+                                    newKeys,
+                                    segmentsOut.classCount,
+                                    manifest.bundleKey);
                             if(stats.registerSnapshotCaptured)
                                 storeRegisterSnapshots(
                                     segmentsOut,

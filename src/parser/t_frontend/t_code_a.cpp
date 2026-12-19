@@ -278,6 +278,7 @@ private:
     std::size_t pos_ = 0;
     std::deque<TToken> pushed_; // pushback (synthetic `>` from `>>` splits)
     TToken lastConsumed_;
+    std::size_t lastIdx_ = 0;
     bool hasLast_ = false;
     int loopDepth_ = 0;
     int switchDepth_ = 0;
@@ -298,13 +299,20 @@ private:
         if (idx >= toks_.size()) return toks_.back();
         return toks_[idx];
     }
-    TToken advance() {
-        TToken t = current();
-        if (!pushed_.empty()) pushed_.pop_front();
-        else ++pos_;
-        lastConsumed_ = t;
+    // Reference into lastConsumed_ (2026-12-19 energy2): the
+    // by-value form copied both token strings twice per advance
+    // (into t, into lastConsumed_, out by value). Callers that
+    // hold a token across further advances copy explicitly.
+    const TToken& advance() {
         hasLast_ = true;
-        return t;
+        if (!pushed_.empty()) {
+            lastConsumed_ = std::move(pushed_.front());
+            pushed_.pop_front();
+            lastIdx_ = toks_.size(); // sentinel: in lastConsumed_
+            return lastConsumed_;
+        }
+        lastIdx_ = pos_++;
+        return toks_[lastIdx_];
     }
     bool check(TTokenKind kind) { return !atEnd() && current().kind == kind; }
     bool match(TTokenKind kind) {
@@ -315,8 +323,10 @@ private:
     bool isCurIdent(const char* text) {
         return !atEnd() && isIdentText(current(), text);
     }
-    TToken prev() {
-        if (hasLast_) return lastConsumed_;
+    const TToken& prev() {
+        if (hasLast_)
+            return lastIdx_ < toks_.size() ? toks_[lastIdx_]
+                                           : lastConsumed_;
         return toks_.front();
     }
 
@@ -338,14 +348,14 @@ private:
              whole_);
     }
 
-    TToken expect(TTokenKind kind, const char* what) {
+    const TToken& expect(TTokenKind kind, const char* what) {
         if (!check(kind))
             failAtCurrent("TD-F-201",
                           std::string("期望 ") + what + "，实际为 " +
                               describeCurrent());
         return advance();
     }
-    TToken expectIdent(const char* what) {
+    const TToken& expectIdent(const char* what) {
         if (atEnd() || !isIdentTok(current()))
             failAtCurrent("TD-F-201",
                           std::string("期望 ") + what + "，实际为 " +

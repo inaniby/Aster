@@ -104,7 +104,7 @@ public:
                 continue;
             }
             if (isKw("类")) {
-                prog.classes.push_back(parseClassDecl(ann));
+                prog.classes.push_back(parseClassDecl(std::move(ann)));
                 continue;
             }
             if (isKw("结束")) {
@@ -131,9 +131,9 @@ public:
         return name;
     }
 
-    TClassDecl parseClassDecl(const AnnotationResult& ann) {
+    TClassDecl parseClassDecl(AnnotationResult&& ann) {
         TClassDecl cls;
-        cls.annotations = ann.annotations;
+        cls.annotations = std::move(ann.annotations);
         TToken begin = current();
         advance(); // 类
         cls.name = expectName("类名").text;
@@ -148,7 +148,7 @@ public:
                     gp.hasDefault = true;
                     gp.defaultType = parseTypeRef();
                 }
-                cls.genericParams.push_back(gp);
+                cls.genericParams.push_back(std::move(gp));
                 if (!check(TTokenKind::Comma)) break;
                 advance();
             }
@@ -175,7 +175,7 @@ public:
                 advance(); // 类
                 break;
             }
-            cls.members.push_back(parseMember(mAnn));
+            cls.members.push_back(parseMember(std::move(mAnn)));
         }
         cls.pos = rangeFrom(begin, prev());
         return cls;
@@ -248,7 +248,7 @@ public:
                 }
                 expect(TTokenKind::RParen, ")");
             }
-            ann.chain.push_back(chain);
+            ann.chain.push_back(std::move(chain));
         }
         ann.pos.endLine = prev().line();
         ann.pos.endColumn = prev().column();
@@ -310,7 +310,7 @@ public:
 
     // -- members ------------------------------------------------------------
 
-    TMember parseMember(const AnnotationResult& ann) {
+    TMember parseMember(AnnotationResult&& ann) {
         TMember member;
         if (ann.hasCode) {
             if (!ann.annotations.empty())
@@ -319,11 +319,11 @@ public:
             member.kind = TMemberKind::CodeBlock;
             CodeCollect collected =
                 collectCodeBlock(ann.codeToken, /*memberContext=*/true);
-            member.javaStmts = collected.stmts;
+            member.javaStmts = std::move(collected.stmts);
             member.javaMarker =
                 ann.hasCodeMarker ? ann.codeMarker : std::string();
-            member.javaRawText = collected.rawText;
-            member.annotations = ann.annotations;
+            member.javaRawText = std::move(collected.rawText);
+            member.annotations = std::move(ann.annotations);
             member.pos = collected.pos;
             return member;
         }
@@ -332,39 +332,39 @@ public:
             member.kind = TMemberKind::CodeBlock;
             CodeCollect collected =
                 collectCodeLine(codeTok, /*memberContext=*/true);
-            member.javaStmts = collected.stmts;
-            member.javaRawText = collected.rawText;
-            member.annotations = ann.annotations;
+            member.javaStmts = std::move(collected.stmts);
+            member.javaRawText = std::move(collected.rawText);
+            member.annotations = std::move(ann.annotations);
             member.pos = collected.pos;
             return member;
         }
         if (isKw("变量") || isKw("常量")) {
             member.kind = TMemberKind::Field;
-            member.field = parseFieldDecl(ann.annotations);
+            member.field = parseFieldDecl(std::move(ann.annotations));
             member.pos = member.field.pos;
             return member;
         }
         if (isKw("方法")) {
             member.kind = TMemberKind::Method;
-            member.method = parseMethodDecl(ann.annotations);
+            member.method = parseMethodDecl(std::move(ann.annotations));
             member.pos = member.method.pos;
             return member;
         }
         if (isKw("属性读") || isKw("属性写")) {
             member.kind = TMemberKind::Property;
-            member.property = parsePropertyDecl(ann.annotations);
+            member.property = parsePropertyDecl(std::move(ann.annotations));
             member.pos = member.property.pos;
             return member;
         }
         if (isKw("定义事件")) {
             member.kind = TMemberKind::EventDecl;
-            member.eventDecl = parseEventDecl(ann.annotations);
+            member.eventDecl = parseEventDecl(std::move(ann.annotations));
             member.pos = member.eventDecl.pos;
             return member;
         }
         if (isKw("事件")) {
             member.kind = TMemberKind::EventBlock;
-            member.eventBlock = parseEventBlock(ann.annotations);
+            member.eventBlock = parseEventBlock(std::move(ann.annotations));
             member.pos = member.eventBlock.pos;
             return member;
         }
@@ -379,9 +379,9 @@ public:
     }
 
     TFieldDecl parseFieldDecl(
-        const std::vector<TAnnotation>& annotations) {
+        std::vector<TAnnotation>&& annotations) {
         TFieldDecl field;
-        field.annotations = annotations;
+        field.annotations = std::move(annotations);
         TToken begin = advance(); // 变量 / 常量
         field.isConst = (begin.text == "常量");
         field.name = expectName("变量名").text;
@@ -401,9 +401,9 @@ public:
     }
 
     TMethodDecl parseMethodDecl(
-        const std::vector<TAnnotation>& annotations) {
+        std::vector<TAnnotation>&& annotations) {
         TMethodDecl method;
-        method.annotations = annotations;
+        method.annotations = std::move(annotations);
         TToken begin = advance(); // 方法
         // Operator name: `方法 =(...)`, `方法 + (...)`, `方法 [](...)`,
         // `方法 []=(...)`, `方法 ==(...)`, `方法 ?(...)`, ...
@@ -501,9 +501,9 @@ public:
     }
 
     TPropertyDecl parsePropertyDecl(
-        const std::vector<TAnnotation>& annotations) {
+        std::vector<TAnnotation>&& annotations) {
         TPropertyDecl prop;
-        prop.annotations = annotations;
+        prop.annotations = std::move(annotations);
         TToken begin = advance(); // 属性读 / 属性写
         prop.kind = (begin.text == "属性读") ? TPropertyKind::Read
                                             : TPropertyKind::Write;
@@ -524,9 +524,9 @@ public:
     }
 
     TEventDecl parseEventDecl(
-        const std::vector<TAnnotation>& annotations) {
+        std::vector<TAnnotation>&& annotations) {
         TEventDecl event;
-        event.annotations = annotations;
+        event.annotations = std::move(annotations);
         TToken begin = advance(); // 定义事件
         event.name = expectName("事件名").text;
         expect(TTokenKind::LParen, "(");
@@ -544,9 +544,9 @@ public:
     }
 
     TEventBlock parseEventBlock(
-        const std::vector<TAnnotation>& annotations) {
+        std::vector<TAnnotation>&& annotations) {
         TEventBlock block;
-        block.annotations = annotations;
+        block.annotations = std::move(annotations);
         TToken begin = advance(); // 事件
         // Target: a postfix expression only (no binary operators, no
         // `:` cast) — the `:` after the target separates the event name.
@@ -694,11 +694,11 @@ public:
                 auto stmt = std::make_shared<TStmt>();
                 stmt->kind = TStmtKind::CodeBlock;
                 CodeCollect collected = collectCodeBlock(ann.codeToken);
-                stmt->javaStmts = collected.stmts;
+                stmt->javaStmts = std::move(collected.stmts);
                 stmt->javaMarker = ann.hasCodeMarker
                                        ? ann.codeMarker
                                        : std::string();
-                stmt->javaRawText = collected.rawText;
+                stmt->javaRawText = std::move(collected.rawText);
                 stmt->pos = collected.pos;
                 return stmt;
             }
@@ -710,8 +710,8 @@ public:
             auto stmt = std::make_shared<TStmt>();
             stmt->kind = TStmtKind::CodeStmt;
             CodeCollect collected = collectCodeLine(codeTok);
-            stmt->javaStmts = collected.stmts;
-            stmt->javaRawText = collected.rawText;
+            stmt->javaStmts = std::move(collected.stmts);
+            stmt->javaRawText = std::move(collected.rawText);
             stmt->pos = collected.pos;
             return stmt;
         }
@@ -957,7 +957,8 @@ public:
                 advance(); // end
                 break;
             }
-            slice.push_back(advance());
+            slice.push_back(current());
+            advance();
         }
         collected.pos.endLine = prev().line();
         collected.pos.endColumn = prev().column();
@@ -975,8 +976,10 @@ public:
         CodeCollect collected;
         collected.pos = posOf(codeTok);
         std::vector<TToken> slice;
-        while (!atEnd() && current().line() == codeTok.line())
-            slice.push_back(advance());
+        while (!atEnd() && current().line() == codeTok.line()) {
+            slice.push_back(current());
+            advance();
+        }
         collected.pos.endLine = prev().line();
         collected.pos.endColumn = prev().column();
         collected.rawText = rawSpanText(slice);
@@ -992,7 +995,8 @@ public:
                                   std::string* rawOut) {
         std::vector<TToken> slice;
         while (!atEnd() && current().line() == codeTok.line()) {
-            slice.push_back(advance());
+            slice.push_back(current());
+            advance();
             if (prev().kind == TTokenKind::Semicolon) break;
         }
         if (rawOut) *rawOut = rawSpanText(slice);
@@ -1034,7 +1038,7 @@ public:
                 dim.size = parseExpression();
             }
             expect(TTokenKind::RBracket, "]");
-            type.arrayDims.push_back(dim);
+            type.arrayDims.push_back(std::move(dim));
         }
         // Nullable suffix.
         if (check(TTokenKind::Question)) {
@@ -1552,7 +1556,7 @@ public:
                 entry.value = parseExpression();
                 entry.pos.endLine = prev().line();
                 entry.pos.endColumn = prev().column();
-                e->tableEntries.push_back(entry);
+                e->tableEntries.push_back(std::move(entry));
                 if (!check(TTokenKind::Comma)) break;
                 advance();
                 if (check(TTokenKind::RBrace)) break;
@@ -1588,8 +1592,14 @@ public:
     const TToken& prev() const {
         return toks_[pos_ > 0 ? pos_ - 1 : 0];
     }
-    TToken advance() {
-        TToken t = toks_[pos_];
+    // Returns a reference into toks_ (2026-12-19 energy2): the
+    // by-value form copied both token strings on every advance,
+    // allocating for long literals. Callers that hold a token
+    // across further advances copy it explicitly (TToken x =
+    // advance()); expectGreater's insert is the only toks_
+    // mutation and no reference is held across it.
+    const TToken& advance() {
+        const TToken& t = toks_[pos_];
         if (pos_ + 1 < toks_.size()) ++pos_;
         return t;
     }
@@ -1645,7 +1655,7 @@ public:
     }
     // A name token: an identifier, or a keyword used as a name
     // (`逻辑型` as a type name, `创建` as a method name, ...).
-    TToken expectName(const char* what) {
+    const TToken& expectName(const char* what) {
         if (atEnd() || !isIdentTok(current()))
             failAtCurrent("TD-F-201",
                           std::string("期望") + what + "，遇到“" +
