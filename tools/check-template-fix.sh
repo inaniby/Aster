@@ -16,10 +16,13 @@
 #      items sorted by attr id, manifest android:theme is a
 #      TYPE_REFERENCE to the style id); layout long-text table
 #      form lowers to layout records + property calls.
-#   3. tdr.util.TDRSender (upstream-missing host class):
-#      without --placeholder-externals the build fails naming
-#      the disposition; with it, the placeholder trap is
-#      logged by name and the APK builds. Never faked.
+#   3. tdr.util.TDRSender (Tiecode host debug sender, in no
+#      archive): the compiler synthesises the true
+#      implementation (logcat TieApp + broadcast to the host
+#      receiver protocol), so the build succeeds with or
+#      without --placeholder-externals and no placeholder
+#      trap is registered. Reachable/unreachable DEX shape
+#      and old-fail live in check-placeholders section 7.
 #   4. 对象 slot crossing (device crash 2026-12-13, all three
 #      templates, both carriers): 文本/scalar passed to an
 #      对象 parameter was packed raw into the Object jvalue
@@ -378,7 +381,7 @@ grep -Eq "layouts=[1-9]" "$WORK/layout.out" \
     || { cat "$WORK/layout.out"; fail "layout records present"; }
 pass "@布局配置 long-text table lowers to layout records"
 
-# --- 3. TDRSender disposition ---------------------------------------
+# --- 3. TDRSender synthesised true implementation -------------------
 cat > "$WORK/tdr.t" <<'EOF'
 类 调试演示
 	@静态
@@ -387,25 +390,25 @@ cat > "$WORK/tdr.t" <<'EOF'
 	结束 方法
 结束 类
 EOF
-if "$ASTER" build-t-apk --carrier activity \
+"$ASTER" build-t-apk --carrier activity \
     --runtime-dir "$REPO/src/runtime" \
     --package com.example.tdrfix --label tdrfix --so-name tpl \
-    "$WORK/tdr.t" -o "$WORK/tdr.apk" > "$WORK/tdr.out" 2>&1; then
-    fail "TDRSender without placeholder switch must fail closed"
+    "$WORK/tdr.t" -o "$WORK/tdr.apk" > "$WORK/tdr.out" 2>&1 \
+    || { cat "$WORK/tdr.out"; fail "TDRSender synthesised build"; }
+grep -q "tdr.util.TDRSender synthesised" "$WORK/tdr.out" \
+    || { cat "$WORK/tdr.out"; fail "TDRSender synthesis logged"; }
+if grep -q "placeholder trap java-import tdr.util.TDRSender" \
+        "$WORK/tdr.out"; then
+    fail "TDRSender must not register a placeholder trap"
 fi
-grep -q "tdr.util.TDRSender not found" "$WORK/tdr.out" \
-    && grep -q "missing upstream" "$WORK/tdr.out" \
-    && grep -q -- "--placeholder-externals" "$WORK/tdr.out" \
-    || { cat "$WORK/tdr.out"; fail "TDRSender error names disposition"; }
 "$ASTER" build-t-apk --carrier activity --placeholder-externals \
     --runtime-dir "$REPO/src/runtime" \
     --package com.example.tdrfix --label tdrfix --so-name tpl \
     "$WORK/tdr.t" -o "$WORK/tdr.apk" > "$WORK/tdr-ph.out" 2>&1 \
-    || { cat "$WORK/tdr-ph.out"; fail "TDRSender placeholder build"; }
-grep -q "placeholder trap java-import tdr.util.TDRSender" "$WORK/tdr-ph.out" \
-    && grep -q "runtime trap if the debug sender is reached" "$WORK/tdr-ph.out" \
-    || { cat "$WORK/tdr-ph.out"; fail "TDRSender placeholder logged by name"; }
-pass "TDRSender fail-closed by name; explicit placeholder trap logged"
+    || { cat "$WORK/tdr-ph.out"; fail "TDRSender placeholder-switch build"; }
+grep -q "tdr.util.TDRSender synthesised" "$WORK/tdr-ph.out" \
+    || { cat "$WORK/tdr-ph.out"; fail "TDRSender synthesis logged (placeholder switch)"; }
+pass "TDRSender synthesised true implementation, no placeholder trap"
 
 # --- 4. 对象 slot crossing (device crash 2026-12-13) ----------------
 # new_default/old_md device SIGSEGV: art DecodeGlobal <-

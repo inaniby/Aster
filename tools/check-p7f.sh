@@ -136,15 +136,15 @@ for line, ceilings in (
         "unresolved-method": 0, "upstream-missing": 1, "unresolved-name": 0}),
     ("code-block-categories", {
         "t-field": 0, "unresolved-method": 0,
-        "unresolved-name": 0, "upstream-missing": 1,
+        "unresolved-name": 0, "upstream-missing": 0,
         "write-back-multi": 0}),
     ("code-member-categories", {
         "class-level-statement": 9, "register-overflow": 2}),
 ):
-    cm = re.search(r"^" + line + r" (.*)$", text, re.M)
+    cm = re.search(r"^" + line + r"(?: (.*))?$", text, re.M)
     assert cm, line + " missing"
     cats = dict((k, int(v)) for k, v in
-                re.findall(r"([\w-]+)=(\d+)", cm.group(1)))
+                re.findall(r"([\w-]+)=(\d+)", cm.group(1) or ""))
     for k, v in cats.items():
         assert k in ceilings, (line, "unknown category", k, v)
         assert v <= ceilings[k], (line, k, v, ceilings[k])
@@ -162,7 +162,7 @@ AN15=$(sed -n 's/^AN15="\(.*\)"$/\1/p' tools/check-p6-an.sh)
     > "$WORK/program77.out" 2>&1 \
     || { cat "$WORK/program77.out" >&2; fail "lower-t --program 77"; }
 head -1 "$WORK/program77.out"
-grep -q "files=77 .*code-placeholder-external=4 .*await-sync=0 embedded-network-inline=0 prefix-suffix-consumed=21/21" \
+grep -q "files=77 .*code-placeholder-external=3 .*await-sync=0 embedded-network-inline=0 prefix-suffix-consumed=21/21" \
     "$WORK/program77.out" || fail "77 placeholder/prefix-suffix line"
 pass "77-file placeholder 5 (ceiling lowered from 13, placeholder-clear)"
 

@@ -291,9 +291,9 @@ for carrier in activity native; do
         || { cat "$WORK/apk-$carrier.log" >&2; fail "demo5 $carrier build"; }
     grep -q "extra-java compiled" "$WORK/apk-$carrier.log" \
         || fail "demo5 $carrier extra-java not compiled (P7g)"
-    grep -q "placeholder trap java-import tdr.util.TDRSender" \
+    grep -q "tdr.util.TDRSender synthesised" \
         "$WORK/apk-$carrier.log" \
-        || fail "demo5 $carrier TDRSender placeholder not registered"
+        || fail "demo5 $carrier TDRSender not synthesised"
     # R6 (2026-12-14): demo5 never uses 简易无障碍， so the
     # declared-class accessibility service + its config
     # resource prune together (permissions untouched);

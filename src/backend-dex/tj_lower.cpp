@@ -4264,15 +4264,15 @@ struct Compiler {
                     varargs);
                 return emitInvoke(member, -1, "", args, varargs);
             }
-            // Upstream-missing host class (placeholders3):
-            // 调试操作.发送调试信息 calls tdr.util.TDRSender,
-            // the Tiecode host-internal debug sender. It is in
-            // no android.jar/dependency/extra_java (verified
-            // against every bundled archive), so name it as
-            // upstream-missing instead of a bare unresolved
-            // name. A user-supplied --dependency providing the
-            // class resolves in the loop above and never
-            // reaches here.
+            // tdr.util.TDRSender (the Tiecode host debug
+            // sender behind 调试操作.发送调试信息) is
+            // synthesised by the driver when the program
+            // imports/proxies it, and a user-supplied
+            // --dependency definition resolves in the loop
+            // above; reaching here means @code named the
+            // class with no @导入Java/@指代类 declaration, so
+            // name the missing declaration instead of a bare
+            // unresolved name.
             std::string dotted;
             for (size_t i = 0; i < segments.size(); i++) {
                 if (i) dotted += ".";
@@ -4281,11 +4281,13 @@ struct Compiler {
             if (dotted == "tdr.util.TDRSender")
                 fail("upstream-missing",
                      "tdr.util.TDRSender." + name +
-                         " does not exist in android.jar or any "
-                         "bundled dependency (Tiecode "
-                         "host-internal debug sender from "
-                         "结绳_调试工具/调试操作.发送调试信息, "
-                         "missing upstream)");
+                         " has no @导入Java(\"tdr.util."
+                         "TDRSender\") declaration in this "
+                         "program (the compiler synthesises "
+                         "the Tiecode host debug sender when "
+                         "it is declared; "
+                         "调试操作.发送调试信息 already "
+                         "declares it)");
         }
         Value object = expr(receiver);
         std::vector<Value> args = compileArgs(e.args);
