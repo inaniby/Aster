@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <climits>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -2958,10 +2959,14 @@ namespace Deflate {
 
 struct BitWriter {
     std::vector<uint8_t> out;
-    uint32_t bitbuf = 0;
+    uint64_t bitbuf = 0;
     int bitcnt = 0;
     void bits(uint32_t value, int count) {
-        bitbuf |= value << bitcnt;
+        // 64-bit accumulator (perf-energy6-joint): a code plus
+        // its extra bits can be queued in two calls without
+        // the byte-at-a-time drain forcing a push per call;
+        // the emitted byte stream is unchanged.
+        bitbuf |= uint64_t(value) << bitcnt;
         bitcnt += count;
         while (bitcnt >= 8) {
             out.push_back(uint8_t(bitbuf & 0xff));
@@ -3014,9 +3019,18 @@ inline void codeLengths(const uint32_t* freq, int n, int maxLen,
     // tie-breaking below are unchanged, so the lengths are
     // identical; only the representation is cheaper.
     struct Node { uint64_t weight; int sym; int left; int right; };
-    std::vector<Node> arena;
+    // Scratch reused across calls (perf-energy6-joint):
+    // codeLengths runs three times per emitted/trial block
+    // and the emit trials call it for every tree node, so
+    // the arena/list vectors were allocation churn. The
+    // function is not reentrant; thread_local keeps the
+    // greedy-emit worker and the DP thread apart.
+    thread_local std::vector<Node> arena;
+    thread_local std::vector<int> leaves, cur, next, packages,
+        stack;
+    arena.clear();
+    leaves.clear();
     arena.reserve(size_t(used) * size_t(maxLen));
-    std::vector<int> leaves;
     for (int i = 0; i < n; i++)
         if (freq[i]) {
             leaves.push_back((int)arena.size());
@@ -3028,9 +3042,9 @@ inline void codeLengths(const uint32_t* freq, int n, int maxLen,
                       return arena[a].weight < arena[b].weight;
                   return arena[a].sym < arena[b].sym;
               });
-    std::vector<int> cur = leaves;
+    cur.assign(leaves.begin(), leaves.end());
     for (int iter = 1; iter < maxLen; iter++) {
-        std::vector<int> packages;
+        packages.clear();
         packages.reserve(cur.size() / 2);
         for (size_t i = 0; i + 1 < cur.size(); i += 2) {
             packages.push_back((int)arena.size());
@@ -3040,7 +3054,7 @@ inline void codeLengths(const uint32_t* freq, int n, int maxLen,
         }
         // Merge leaves and packages by weight (leaves first on
         // ties, keeping the result deterministic).
-        std::vector<int> next;
+        next.clear();
         next.reserve(leaves.size() + packages.size());
         size_t a = 0, b = 0;
         while (a < leaves.size() || b < packages.size()) {
@@ -3051,13 +3065,13 @@ inline void codeLengths(const uint32_t* freq, int n, int maxLen,
             else
                 next.push_back(packages[b++]);
         }
-        cur = std::move(next);
+        cur.swap(next);
     }
     // The first 2*used-2 items of the final list; each symbol's
     // code length is its occurrence count across them.
     size_t take = size_t(2 * used - 2);
     if (take > cur.size()) take = cur.size();
-    std::vector<int> stack;
+    stack.clear();
     for (size_t i = 0; i < take; i++) {
         stack.push_back(cur[i]);
         while (!stack.empty()) {
@@ -3126,8 +3140,48 @@ inline int distCode(int dist, int& extraVal) {
     return code;
 }
 
-inline void emitBlock(BitWriter& bw, const Symbol* syms, size_t symCount,
-                      bool finalBlock) {
+// Block plan (perf-energy6-joint): everything emitBlock
+// needs, computed once per segment -- frequencies, code
+// lengths, the dynamic-header RLE and the exact total bit
+// count of the cheaper (fixed vs dynamic) form. The
+// block-split trial tree below used to emit every trial
+// segment in full (bit-writing every symbol at every tree
+// level, copying the bit writer per node, rescanning the
+// symbols twice more for dataBits) just to compare byte
+// counts; with the exact bit count it compares
+// floor((inBitcnt + bits) / 8) instead and emits only the
+// chosen partition, once. The choice rule is unchanged
+// (split only when strictly smaller in bytes, whole wins
+// ties, recursively), so the emitted stream is identical.
+struct BlockRle { uint8_t sym; uint8_t extraBits; uint16_t extraVal; };
+struct BlockPlan {
+    uint8_t litLen[288];
+    uint8_t distLen[30];
+    uint8_t clLen[19];
+    int hlit = 288, hdist = 30, hclen = 19;
+    BlockRle rle[320];
+    size_t rleCount = 0;
+    uint64_t totalBits = 0;
+    bool useFixed = false;
+};
+inline const uint8_t* fixedLitLengths() {
+    static const uint8_t t[288] = {
+        8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,
+        8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,
+        8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,
+        8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,
+        8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,
+        8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,
+        9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,
+        9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,
+        9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,
+        9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,
+        9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,7,7,7,7,7,7,7,7,
+        7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,8,8,8,8,8,8,8,8};
+    return t;
+}
+inline void planBlock(const Symbol* syms, size_t symCount,
+                      BlockPlan& plan) {
     uint32_t litFreq[288] = {}, distFreq[30] = {};
     for (size_t si = 0; si < symCount; ++si) {
         const Symbol& s = syms[si];
@@ -3139,83 +3193,107 @@ inline void emitBlock(BitWriter& bw, const Symbol* syms, size_t symCount,
     for (int i = 0; i < 30; i++)
         if (distFreq[i]) anyDist = true;
     if (!anyDist) distFreq[0] = 1;  // one distance code, unused
-    uint8_t litLen[288], distLen[30];
-    codeLengths(litFreq, 288, 15, litLen);
-    codeLengths(distFreq, 30, 15, distLen);
-    // Fixed Huffman lengths for the comparison.
-    uint8_t fixedLit[288], fixedDist[30];
-    for (int i = 0; i < 288; i++)
-        fixedLit[i] = uint8_t(i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8);
-    for (int i = 0; i < 30; i++) fixedDist[i] = 5;
+    codeLengths(litFreq, 288, 15, plan.litLen);
+    codeLengths(distFreq, 30, 15, plan.distLen);
+    if (!anyDist) distFreq[0] = 0;  // dataBits counts real uses
+    // Data bits from the frequency tables (was two more
+    // symbol scans): extra bits are a function of the
+    // length/distance code alone.
     auto dataBits = [&](const uint8_t* ll, const uint8_t* dl) {
-        uint64_t total = ll[256];
-        for (size_t si = 0; si < symCount; ++si) {
-            const Symbol& s = syms[si];
-            total += ll[s.lit];
-            if (s.lit >= 257)
-                total += kLenExtra[s.lit - 257] + dl[s.dist] +
-                         kDistExtra[s.dist];
-        }
+        uint64_t total = 0;
+        for (int i = 0; i < 288; i++)
+            if (litFreq[i])
+                total += uint64_t(litFreq[i]) *
+                         (ll[i] + (i >= 257 ? kLenExtra[i - 257] : 0));
+        for (int i = 0; i < 30; i++)
+            if (distFreq[i])
+                total += uint64_t(distFreq[i]) *
+                         (dl[i] + kDistExtra[i]);
         return total;
     };
-    // Dynamic header: trim trailing zero lengths.
+    uint8_t fixedDist[30];
+    for (int i = 0; i < 30; i++) fixedDist[i] = 5;
     int hlit = 288;
-    while (hlit > 257 && litLen[hlit - 1] == 0) hlit--;
+    while (hlit > 257 && plan.litLen[hlit - 1] == 0) hlit--;
     int hdist = 30;
-    while (hdist > 1 && distLen[hdist - 1] == 0) hdist--;
-    // RLE of the length sequence.
-    struct Rle { uint8_t sym; uint8_t extraBits; uint16_t extraVal; };
-    std::vector<Rle> rle;
+    while (hdist > 1 && plan.distLen[hdist - 1] == 0) hdist--;
+    plan.hlit = hlit;
+    plan.hdist = hdist;
+    // RLE of the length sequence, into the plan's fixed
+    // array (at most one entry per sequence byte).
+    plan.rleCount = 0;
     {
-        std::vector<uint8_t> seq;
-        seq.insert(seq.end(), litLen, litLen + hlit);
-        seq.insert(seq.end(), distLen, distLen + hdist);
-        for (size_t i = 0; i < seq.size();) {
+        uint8_t seq[288 + 30];
+        std::memcpy(seq, plan.litLen, size_t(hlit));
+        std::memcpy(seq + hlit, plan.distLen, size_t(hdist));
+        const size_t seqLen = size_t(hlit + hdist);
+        for (size_t i = 0; i < seqLen;) {
             uint8_t v = seq[i];
             size_t run = 1;
-            while (i + run < seq.size() && seq[i + run] == v) run++;
+            while (i + run < seqLen && seq[i + run] == v) run++;
             if (v == 0) {
                 size_t left = run;
                 while (left >= 11) {
                     size_t take = std::min<size_t>(left, 138);
                     if (left - take > 0 && left - take < 11)
                         take = left - 11;
-                    rle.push_back({18, 7, uint16_t(take - 11)});
+                    plan.rle[plan.rleCount++] =
+                        {18, 7, uint16_t(take - 11)};
                     left -= take;
                 }
                 if (left >= 3) {
-                    rle.push_back({17, 3, uint16_t(left - 3)});
+                    plan.rle[plan.rleCount++] =
+                        {17, 3, uint16_t(left - 3)};
                     left = 0;
                 }
-                while (left--) rle.push_back({0, 0, 0});
+                while (left--)
+                    plan.rle[plan.rleCount++] = {0, 0, 0};
             } else {
-                rle.push_back({v, 0, 0});
+                plan.rle[plan.rleCount++] = {v, 0, 0};
                 size_t left = run - 1;
                 while (left >= 3) {
                     size_t take = std::min<size_t>(left, 6);
-                    rle.push_back({16, 2, uint16_t(take - 3)});
+                    plan.rle[plan.rleCount++] =
+                        {16, 2, uint16_t(take - 3)};
                     left -= take;
                 }
-                while (left--) rle.push_back({v, 0, 0});
+                while (left--)
+                    plan.rle[plan.rleCount++] = {v, 0, 0};
             }
             i += run;
         }
     }
     uint32_t clFreq[19] = {};
-    for (const Rle& r : rle) clFreq[r.sym]++;
-    uint8_t clLen[19];
-    codeLengths(clFreq, 19, 7, clLen);
+    for (size_t i = 0; i < plan.rleCount; i++)
+        clFreq[plan.rle[i].sym]++;
+    codeLengths(clFreq, 19, 7, plan.clLen);
     static const uint8_t kOrder[19] = {16, 17, 18, 0, 8, 7, 9, 6,
                                        10, 5, 11, 4, 12, 3, 13,
                                        2, 14, 1, 15};
     int hclen = 19;
-    while (hclen > 4 && clLen[kOrder[hclen - 1]] == 0) hclen--;
+    while (hclen > 4 && plan.clLen[kOrder[hclen - 1]] == 0) hclen--;
+    plan.hclen = hclen;
     uint64_t dynBits = 3 + 5 + 5 + 4 + uint64_t(hclen) * 3;
-    for (const Rle& r : rle) dynBits += clLen[r.sym] + r.extraBits;
-    dynBits += dataBits(litLen, distLen);
-    uint64_t fixedBits = 3 + dataBits(fixedLit, fixedDist);
+    for (size_t i = 0; i < plan.rleCount; i++)
+        dynBits += plan.clLen[plan.rle[i].sym] +
+                   plan.rle[i].extraBits;
+    dynBits += dataBits(plan.litLen, plan.distLen);
+    uint64_t fixedBits =
+        3 + dataBits(fixedLitLengths(), fixedDist);
+    plan.useFixed = fixedBits <= dynBits;
+    plan.totalBits = plan.useFixed ? fixedBits : dynBits;
+}
+inline void emitPlan(BitWriter& bw, const BlockPlan& plan,
+                     const Symbol* syms, size_t symCount,
+                     bool finalBlock) {
+    static const uint8_t kOrder[19] = {16, 17, 18, 0, 8, 7, 9, 6,
+                                       10, 5, 11, 4, 12, 3, 13,
+                                       2, 14, 1, 15};
     bw.bits(finalBlock ? 1 : 0, 1);
-    if (fixedBits <= dynBits) {
+    if (plan.useFixed) {
+        const uint8_t* fixedLit = fixedLitLengths();
+        uint8_t fixedDist[30];
+        for (int i = 0; i < 30; i++) fixedDist[i] = 5;
         bw.bits(1, 2);
         uint32_t litCode[288], distCodeArr[30];
         canonicalCodes(fixedLit, 288, litCode);
@@ -3235,31 +3313,39 @@ inline void emitBlock(BitWriter& bw, const Symbol* syms, size_t symCount,
         return;
     }
     bw.bits(2, 2);
-    bw.bits(uint32_t(hlit - 257), 5);
-    bw.bits(uint32_t(hdist - 1), 5);
-    bw.bits(uint32_t(hclen - 4), 4);
-    for (int i = 0; i < hclen; i++) bw.bits(clLen[kOrder[i]], 3);
+    bw.bits(uint32_t(plan.hlit - 257), 5);
+    bw.bits(uint32_t(plan.hdist - 1), 5);
+    bw.bits(uint32_t(plan.hclen - 4), 4);
+    for (int i = 0; i < plan.hclen; i++)
+        bw.bits(plan.clLen[kOrder[i]], 3);
     uint32_t clCode[19];
-    canonicalCodes(clLen, 19, clCode);
-    for (const Rle& r : rle) {
-        bw.bits(clCode[r.sym], clLen[r.sym]);
-        if (r.extraBits) bw.bits(r.extraVal, r.extraBits);
+    canonicalCodes(plan.clLen, 19, clCode);
+    for (size_t i = 0; i < plan.rleCount; i++) {
+        bw.bits(clCode[plan.rle[i].sym], plan.clLen[plan.rle[i].sym]);
+        if (plan.rle[i].extraBits)
+            bw.bits(plan.rle[i].extraVal, plan.rle[i].extraBits);
     }
     uint32_t litCode[288], distCodeArr[30];
-    canonicalCodes(litLen, 288, litCode);
-    canonicalCodes(distLen, 30, distCodeArr);
+    canonicalCodes(plan.litLen, 288, litCode);
+    canonicalCodes(plan.distLen, 30, distCodeArr);
     for (size_t si = 0; si < symCount; ++si) {
         const Symbol& s = syms[si];
-        bw.bits(litCode[s.lit], litLen[s.lit]);
+        bw.bits(litCode[s.lit], plan.litLen[s.lit]);
         if (s.lit >= 257) {
             if (kLenExtra[s.lit - 257])
                 bw.bits(s.lenExtraVal, kLenExtra[s.lit - 257]);
-            bw.bits(distCodeArr[s.dist], distLen[s.dist]);
+            bw.bits(distCodeArr[s.dist], plan.distLen[s.dist]);
             if (kDistExtra[s.dist])
                 bw.bits(s.distExtraVal, kDistExtra[s.dist]);
         }
     }
-    bw.bits(litCode[256], litLen[256]);
+    bw.bits(litCode[256], plan.litLen[256]);
+}
+inline void emitBlock(BitWriter& bw, const Symbol* syms, size_t symCount,
+                      bool finalBlock) {
+    BlockPlan plan;
+    planBlock(syms, symCount, plan);
+    emitPlan(bw, plan, syms, symCount, finalBlock);
 }
 
 // Compress one entry's bytes. Throws Error on any internal
@@ -3320,7 +3406,24 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
     const int kHashSize = 1 << kHashBits;
     std::vector<int32_t> head(size_t(kHashSize), -1);
     std::vector<int32_t> prev(n, -1);
+    // Hash of every position, computed once sequentially
+    // (perf-energy6-joint): insert and findMatch each
+    // recomputed it from three scattered byte loads, and a
+    // position is hashed up to four times across the greedy
+    // and optimal passes. Same hash function, same chains.
+    std::vector<uint16_t> hashes;
+    if (n >= 8192) {
+        hashes.resize(n);
+        for (size_t i = 0; i + 2 < n; i++) {
+            uint32_t v = uint32_t(p[i]) |
+                         (uint32_t(p[i + 1]) << 8) |
+                         (uint32_t(p[i + 2]) << 16);
+            hashes[i] = uint16_t(
+                (v * 2654435761u) >> (32 - kHashBits));
+        }
+    }
     auto hash3 = [&](size_t i) {
+        if (!hashes.empty()) return int(hashes[i]);
         uint32_t v = uint32_t(p[i]) | (uint32_t(p[i + 1]) << 8) |
                      (uint32_t(p[i + 2]) << 16);
         return int((v * 2654435761u) >> (32 - kHashBits));
@@ -3622,7 +3725,17 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
                 if (resume > 0) {
                     syms.assign(oldSyms.begin(),
                                 oldSyms.begin() + (long)resumeSyms);
-                    for (size_t pos = 0; pos < resume; ++pos)
+                    // Only the last window of positions can
+                    // be a match candidate for i >= resume
+                    // (distance <= 32768); older chain entries
+                    // are never examined -- findMatch stops
+                    // at the window limit before counting
+                    // them -- so inserting them was pure work
+                    // (perf-energy6-joint).
+                    const size_t insertFrom =
+                        resume > 32768 ? resume - 32768 : 0;
+                    for (size_t pos = insertFrom; pos < resume;
+                         ++pos)
                         insert(pos);
                     i = resume;
                     if (reuseOut) *reuseOut = resume;
@@ -3698,58 +3811,93 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
     // Emit with block-split trials: a split pays a second
     // dynamic header but lets each half's Huffman lengths fit
     // its own symbol mix (.text vs .rodata/.data in a .so).
-    // Trial both shapes on copies of the bit writer and keep
-    // the smaller byte count; depth-capped, whole wins ties.
-    std::function<void(BitWriter&, const Symbol*, size_t, bool, int)>
-        emitBest = [&](BitWriter& w, const Symbol* s, size_t cnt,
-                       bool finalBlock, int depth) {
-            if (cnt < 4096 || depth >= 3) {
-                emitBlock(w, s, cnt, finalBlock);
-                return;
+    // Depth-capped, whole wins ties. The trial tree is
+    // planned once (BlockPlan per node: exact bit count of
+    // the whole segment) and the whole-vs-split choice at
+    // each node compares byte counts derived from those bit
+    // counts and the incoming bit position -- exactly the
+    // out.size() comparison the emitting trials made -- so
+    // only the chosen partition is ever bit-written
+    // (perf-energy6-joint). Trial parallelism went with the
+    // emitting trials: planning is a frequency scan plus
+    // codeLengths per node, and total CPU is the metric.
+    struct EmitNode {
+        const Symbol* s;
+        size_t cnt;
+        bool finalBlock;
+        BlockPlan plan;
+        int left = -1, right = -1;
+    };
+    std::function<int(std::vector<EmitNode>&, const Symbol*,
+                      size_t, bool, int)>
+        buildEmitTree = [&](std::vector<EmitNode>& nodes,
+                            const Symbol* s, size_t cnt,
+                            bool finalBlock, int depth) -> int {
+            const int idx = int(nodes.size());
+            nodes.push_back(EmitNode{s, cnt, finalBlock, {}, -1, -1});
+            planBlock(s, cnt, nodes[size_t(idx)].plan);
+            if (cnt >= 4096 && depth < 3) {
+                const int left = buildEmitTree(
+                    nodes, s, cnt / 2, false, depth + 1);
+                const int right = buildEmitTree(
+                    nodes, s + cnt / 2, cnt - cnt / 2,
+                    finalBlock, depth + 1);
+                nodes[size_t(idx)].left = left;
+                nodes[size_t(idx)].right = right;
             }
-            BitWriter whole = w;
-            BitWriter split = w;
-            // Whole and split trials are independent copies;
-            // run the split side concurrently near the top of
-            // the trial tree (same emitted bytes, same
-            // smaller-wins / whole-wins-ties selection).
-            std::thread splitWorker;
-            std::exception_ptr splitError;
-            bool splitSpawned = false;
-            if (pkgParallel() && depth < 2 && cnt >= 16384) {
-                try {
-                    splitWorker = std::thread([&] {
-                        try {
-                            emitBest(split, s, cnt / 2, false,
-                                     depth + 1);
-                            emitBest(split, s + cnt / 2,
-                                     cnt - cnt / 2, finalBlock,
-                                     depth + 1);
-                        } catch (...) {
-                            splitError =
-                                std::current_exception();
-                        }
-                    });
-                    splitSpawned = true;
-                } catch (...) {
-                    splitSpawned = false;
+            return idx;
+        };
+    // (bytes emitted, outgoing bit count) for a node given
+    // the incoming bit count, under the same recursive
+    // smaller-wins / whole-wins-ties choice.
+    std::function<std::pair<uint64_t, int>(
+        const std::vector<EmitNode>&, int, int)>
+        emitCost = [&](const std::vector<EmitNode>& nodes,
+                       int idx, int inBits)
+            -> std::pair<uint64_t, int> {
+            const EmitNode& node = nodes[size_t(idx)];
+            const uint64_t wholeBits = node.plan.totalBits;
+            const uint64_t wholeBytes =
+                (uint64_t(inBits) + wholeBits) / 8;
+            const int wholeOut =
+                int((uint64_t(inBits) + wholeBits) % 8);
+            if (node.left < 0) return {wholeBytes, wholeOut};
+            const auto left =
+                emitCost(nodes, node.left, inBits);
+            const auto right =
+                emitCost(nodes, node.right, left.second);
+            const uint64_t splitBytes = left.first + right.first;
+            if (splitBytes < wholeBytes)
+                return {splitBytes, right.second};
+            return {wholeBytes, wholeOut};
+        };
+    std::function<void(BitWriter&, const std::vector<EmitNode>&, int)>
+        emitNode = [&](BitWriter& w,
+                       const std::vector<EmitNode>& nodes, int idx) {
+            const EmitNode& node = nodes[size_t(idx)];
+            if (node.left >= 0) {
+                const uint64_t wholeBytes =
+                    (uint64_t(w.bitcnt) + node.plan.totalBits) / 8;
+                const auto left =
+                    emitCost(nodes, node.left, w.bitcnt);
+                const auto right =
+                    emitCost(nodes, node.right, left.second);
+                if (left.first + right.first < wholeBytes) {
+                    emitNode(w, nodes, node.left);
+                    emitNode(w, nodes, node.right);
+                    return;
                 }
             }
-            emitBlock(whole, s, cnt, finalBlock);
-            if (splitSpawned) {
-                splitWorker.join();
-                if (splitError)
-                    std::rethrow_exception(splitError);
-            } else {
-                emitBest(split, s, cnt / 2, false, depth + 1);
-                emitBest(split, s + cnt / 2, cnt - cnt / 2,
-                         finalBlock, depth + 1);
-            }
-            w = split.out.size() < whole.out.size() ? split : whole;
+            emitPlan(w, node.plan, node.s, node.cnt,
+                     node.finalBlock);
         };
     auto emitAll = [&](const std::vector<Symbol>& v) {
+        std::vector<EmitNode> nodes;
+        nodes.reserve(31);
+        buildEmitTree(nodes, v.data(), v.size(), true, 0);
         BitWriter w;
-        emitBest(w, v.data(), v.size(), true, 0);
+        w.out.reserve(v.size());
+        emitNode(w, nodes, 0);
         w.finish();
         return w.out;
     };
@@ -3787,39 +3935,37 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
     // length the longest match admits. Only a strictly smaller
     // emitted stream replaces the greedy one (fail-closed: the
     // caller also round-trips through inflate before signing).
-    std::vector<int> mLen, mDist, aLen, aDist, bLen, bDist,
-        cLen, cDist;
+    // The match frontier in its packed cache form
+    // (perf-energy6-joint): eight separate int vectors were
+    // zeroed, filled from the cache record by record, read
+    // by the DP and converted back to records for the
+    // payload store. One MatchRec array serves all four.
+    std::vector<MatchRec> matches;
     {
         std::fill(head.begin(), head.end(), -1);
         std::fill(prev.begin(), prev.end(), -1);
-        mLen.assign(n, 0);
-        mDist.assign(n, 0);
-        aLen.assign(n, 0);
-        aDist.assign(n, 0);
-        bLen.assign(n, 0);
-        bDist.assign(n, 0);
-        cLen.assign(n, 0);
-        cDist.assign(n, 0);
-        for (size_t pos = 0; pos < n; pos++) {
-            if (pos < matchReuse) {
-                const MatchRec& rec = cachedMatches[pos];
-                mLen[pos] = rec.mLen;
-                mDist[pos] = rec.mDist;
-                aLen[pos] = rec.aLen;
-                aDist[pos] = rec.aDist;
-                bLen[pos] = rec.bLen;
-                bDist[pos] = rec.bDist;
-                cLen[pos] = rec.cLen;
-                cDist[pos] = rec.cDist;
-            } else {
+        matches.assign(n, MatchRec{});
+        if (matchReuse > 0)
+            std::memcpy(matches.data(), cachedMatches.data(),
+                        matchReuse * sizeof(MatchRec));
+        // Rebuild only the chain window the first searched
+        // position can reach (see the greedy resume above);
+        // positions before it are neither searched (cached)
+        // nor reachable candidates.
+        const size_t insertFrom =
+            matchReuse > 32768 ? matchReuse - 32768 : 0;
+        for (size_t pos = insertFrom; pos < matchReuse; pos++)
+            insert(pos);
+        for (size_t pos = matchReuse; pos < n; pos++) {
+            if (pos + 2 < n) {
                 int cand[3][2];
-                findMatch(pos, mLen[pos], mDist[pos], cand, 1024);
-                aLen[pos] = cand[0][0];
-                aDist[pos] = cand[0][1];
-                bLen[pos] = cand[1][0];
-                bDist[pos] = cand[1][1];
-                cLen[pos] = cand[2][0];
-                cDist[pos] = cand[2][1];
+                int bestLen = 0, bestDist = 0;
+                findMatch(pos, bestLen, bestDist, cand, 1024);
+                matches[pos] = MatchRec{
+                    uint16_t(bestLen), uint16_t(bestDist),
+                    uint16_t(cand[0][0]), uint16_t(cand[0][1]),
+                    uint16_t(cand[1][0]), uint16_t(cand[1][1]),
+                    uint16_t(cand[2][0]), uint16_t(cand[2][1])};
             }
             insert(pos);
         }
@@ -3851,6 +3997,7 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
         };
         std::vector<Symbol> cur = syms;
         std::vector<Symbol> prevDp;
+        uint8_t prevLitLen[288] = {}, prevDistLen[30] = {};
         // DP scratch reused across reprice iterations instead
         // of three fresh zeroed n-int vectors per iteration.
         std::vector<int> cost(n + 1, 0), choiceLen(n, 0),
@@ -3858,6 +4005,17 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
         for (int iter = 0; iter < 3; iter++) {
             uint8_t litLen[288], distLen[30];
             lengthsOf(cur, litLen, distLen);
+            // Same pricing lengths as the previous round:
+            // the DP is deterministic in the lengths, so it
+            // would reproduce the previous parse, whose
+            // emission was already considered
+            // (perf-energy6-joint).
+            if (iter > 0 &&
+                std::memcmp(litLen, prevLitLen, 288) == 0 &&
+                std::memcmp(distLen, prevDistLen, 30) == 0)
+                break;
+            std::memcpy(prevLitLen, litLen, 288);
+            std::memcpy(prevDistLen, distLen, 30);
             // Match cost by length, priced once per iteration
             // (the inner DP loop used to re-derive the length
             // code with a linear scan for every candidate).
@@ -3867,14 +4025,39 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
                 const int lc = lengthCode(len, lev);
                 lenCost[len] = litLen[lc] + kLenExtra[lc - 257];
             }
+            // Suffix minima of lenCost (perf-energy6-joint):
+            // cost[] is non-negative, so once distCost plus
+            // the cheapest remaining length cost reaches the
+            // incumbent, no longer length (and, at len 3, no
+            // part of this candidate) can strictly improve
+            // it -- the exact tie behaviour is preserved
+            // because only strict improvements ever update.
+            int lenCostSuffix[260];
+            lenCostSuffix[259] = 1 << 28;
+            for (int len = 258; len >= 3; len--)
+                lenCostSuffix[len] =
+                    std::min(lenCost[len], lenCostSuffix[len + 1]);
+            // Distance code by distance, tabled once: the
+            // linear distCode scan ran per candidate per
+            // position per reprice round.
+            static const std::vector<uint8_t> distCodeTable = [] {
+                std::vector<uint8_t> t(32769);
+                for (int d = 1; d <= 32768; d++) {
+                    int dev;
+                    t[size_t(d)] = uint8_t(distCode(d, dev));
+                }
+                return t;
+            }();
+            const int* costData = cost.data();
             cost[n] = 0;
             for (size_t pos = n; pos-- > 0;) {
                 int bestCost = litLen[p[pos]] + cost[pos + 1];
                 int bestLen = 0, bestDist = 0;
-                const int candLen[4] = {mLen[pos], aLen[pos],
-                                        bLen[pos], cLen[pos]};
-                const int candDist[4] = {mDist[pos], aDist[pos],
-                                         bDist[pos], cDist[pos]};
+                const MatchRec& rec = matches[pos];
+                const int candLen[4] = {rec.mLen, rec.aLen,
+                                        rec.bLen, rec.cLen};
+                const int candDist[4] = {rec.mDist, rec.aDist,
+                                         rec.bDist, rec.cDist};
                 for (int cand = 0; cand < 4; cand++) {
                     int maxL = candLen[cand];
                     int dist = candDist[cand];
@@ -3885,12 +4068,16 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
                             candLen[k] >= maxL)
                             dup = true;
                     if (dup) continue;
-                    int dev;
-                    int dc = distCode(dist, dev);
+                    int dc = distCodeTable[size_t(dist)];
                     int distCost = distLen[dc] + kDistExtra[dc];
+                    if (distCost + lenCostSuffix[3] >= bestCost)
+                        continue;
                     for (int len = 3; len <= maxL; len++) {
+                        if (distCost + lenCostSuffix[len] >=
+                            bestCost)
+                            break;
                         int c = lenCost[len] + distCost +
-                                cost[pos + size_t(len)];
+                                costData[pos + size_t(len)];
                         if (c < bestCost) {
                             bestCost = c;
                             bestLen = len;
@@ -3960,7 +4147,7 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
         // entry (format documented at the load site).
         std::vector<uint8_t> payload;
         payload.reserve(24 + n + syms.size() * sizeof(Symbol) +
-                        mLen.size() * sizeof(MatchRec));
+                        matches.size() * sizeof(MatchRec));
         auto put64 = [&](uint64_t v) {
             for (int k = 0; k < 8; ++k)
                 payload.push_back((uint8_t)(v >> (8 * k)));
@@ -3987,15 +4174,9 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
             }
         }
 #endif
-        put64(mLen.size());
+        put64(matches.size());
         {
-            std::vector<MatchRec> recs(mLen.size());
-            for (size_t pos = 0; pos < mLen.size(); ++pos)
-                recs[pos] = MatchRec{
-                    (uint16_t)mLen[pos], (uint16_t)mDist[pos],
-                    (uint16_t)aLen[pos], (uint16_t)aDist[pos],
-                    (uint16_t)bLen[pos], (uint16_t)bDist[pos],
-                    (uint16_t)cLen[pos], (uint16_t)cDist[pos]};
+            const std::vector<MatchRec>& recs = matches;
 #if defined(__BYTE_ORDER__) && \
     __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
             if (!recs.empty())
@@ -4021,23 +4202,52 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
 struct InflateBitReader {
     const uint8_t* p;
     size_t n, pos = 0;
-    uint32_t bitbuf = 0;
+    uint64_t bitbuf = 0;
     int bitcnt = 0;
     bool bits(int count, uint32_t& out) {
         while (bitcnt < count) {
             if (pos >= n) return false;
-            bitbuf |= uint32_t(p[pos++]) << bitcnt;
+            bitbuf |= uint64_t(p[pos++]) << bitcnt;
             bitcnt += 8;
         }
-        out = bitbuf & ((1u << count) - 1);
+        out = uint32_t(bitbuf & ((uint64_t(1) << count) - 1));
         bitbuf >>= count;
         bitcnt -= count;
         return true;
+    }
+    // Bits actually remaining in the stream (buffered plus
+    // unread): the fast Huffman table peeks past the end
+    // with zero padding, so it must check the code length
+    // against this before accepting a symbol -- a truncated
+    // stream still fails closed exactly as the bit-by-bit
+    // decoder did (perf-energy6-joint).
+    size_t bitsLeft() const {
+        return size_t(bitcnt) + (n - pos) * 8;
+    }
+    void refill() {
+        while (bitcnt <= 56 && pos < n) {
+            bitbuf |= uint64_t(p[pos++]) << bitcnt;
+            bitcnt += 8;
+        }
+    }
+    void drop(int count) {
+        bitbuf >>= count;
+        bitcnt -= count;
     }
 };
 struct InflateHuffman {
     uint16_t count[16] = {};
     std::vector<uint16_t> symbols;
+    // 9-bit primary lookup (perf-energy6-joint): the
+    // round-trip inflate of every compressed entry decoded
+    // symbol by symbol, one bit at a time. Entry len 0 =
+    // no code with this prefix (malformed), len 16 = a
+    // longer code lives here, fall back to the canonical
+    // walk. Indexed by the next 9 stream bits (LSB-first,
+    // i.e. the code bit-reversed in the low bits).
+    static constexpr int kTableBits = 9;
+    struct TableEntry { int16_t sym; uint8_t len; };
+    TableEntry table[1 << kTableBits];
     bool build(const uint8_t* lengths, size_t n) {
         std::memset(count, 0, sizeof(count));
         for (size_t i = 0; i < n; i++) {
@@ -4057,9 +4267,44 @@ struct InflateHuffman {
         symbols.assign(n - count[0], 0);
         for (size_t i = 0; i < n; i++)
             if (lengths[i]) symbols[offs[lengths[i]]++] = uint16_t(i);
+        for (auto& e : table) e = {-1, 0};
+        // Canonical codes, assigned in (length, symbol)
+        // order exactly as the walk below decodes them.
+        uint32_t nextCode[16] = {};
+        uint32_t code = 0;
+        for (int len = 1; len < 16; len++) {
+            code = (code + count[len - 1]) << 1;
+            nextCode[len] = code;
+        }
+        for (size_t i = 0; i < n; i++) {
+            const int len = lengths[i];
+            if (!len) continue;
+            const uint32_t c = nextCode[len]++;
+            const uint32_t rev = reverseBits(c, len);
+            if (len <= kTableBits) {
+                const int step = 1 << len;
+                for (int at = int(rev); at < (1 << kTableBits);
+                     at += step)
+                    table[at] = {int16_t(i), uint8_t(len)};
+            } else {
+                // Mark the 9-bit prefix (the low 9 bits of
+                // the reversed code) for the slow walk.
+                table[rev & ((1u << kTableBits) - 1)] = {-1, 16};
+            }
+        }
         return true;
     }
     bool decode(InflateBitReader& br, int& sym) const {
+        br.refill();
+        const TableEntry e =
+            table[br.bitbuf & ((1u << kTableBits) - 1)];
+        if (e.len >= 1 && e.len <= kTableBits) {
+            if (size_t(e.len) > br.bitsLeft()) return false;
+            br.drop(e.len);
+            sym = e.sym;
+            return true;
+        }
+        if (e.len == 0) return false;
         int code = 0, first = 0, index = 0;
         for (int len = 1; len <= 15; len++) {
             uint32_t bit;
@@ -4084,6 +4329,10 @@ inline bool inflate(const uint8_t* p, size_t n,
         uint32_t bfinal, btype;
         if (!br.bits(1, bfinal) || !br.bits(2, btype)) return false;
         if (btype == 0) {
+            // Discard the padding bits of the current byte;
+            // whole bytes the fast decoder buffered ahead
+            // are unread (they are the stored header/data).
+            br.pos -= size_t(br.bitcnt / 8);
             br.bitbuf = 0;
             br.bitcnt = 0;
             if (br.pos + 4 > n) return false;
@@ -4182,8 +4431,15 @@ inline bool inflate(const uint8_t* p, size_t n,
                     }
                     if (distance > out.size()) return false;
                     size_t from = out.size() - distance;
-                    for (uint32_t k = 0; k < length; k++)
-                        out.push_back(out[from + k]);
+                    if (distance >= length) {
+                        const size_t at = out.size();
+                        out.resize(at + length);
+                        std::memcpy(out.data() + at,
+                                    out.data() + from, length);
+                    } else {
+                        for (uint32_t k = 0; k < length; k++)
+                            out.push_back(out[from + k]);
+                    }
                 }
             }
         }
