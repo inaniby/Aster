@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
 """R7 RegisterNatives table check, independent of the emitter:
 1. .ast tables (7 groups) vs C td_runtime.c tables item-by-item
-   (name/signature/function, counts 9/1/3/3/2/5/1).
+   (name/signature/function, counts 2/1/3/3/2/5/1). The
+   activity group holds only the debug pair since the nr
+   bootstrap (size-20261219d) registers carrier natives
+   n0..nj; its entries must be a subset of the C
+   kActivityNatives table with identical signature/handler,
+   and the remaining C activity entries (n2..n9) must match
+   carrier.cpp DEX declarations.
 2. Every signature is a well-formed JNI method descriptor (grammar
    parsed here) and every referenced L...; class exists in
    android.jar (carrier-refs style; not copied from the C table).
@@ -12,7 +18,7 @@ Exit 1 with named mismatches on any failure.
 import argparse, re, sys, zipfile
 
 GROUPS = [
-    ("g_td_k_activity_natives", "kActivityNatives", 9),
+    ("g_td_k_activity_natives", "kActivityNatives", 2),
     ("g_td_k_broadcast_native", "kBroadcastNative", 1),
     ("g_td_k_webview_client_natives", "kWebViewClientNatives", 3),
     ("g_td_k_web_chrome_client_natives", "kWebChromeClientNatives", 3),
@@ -142,7 +148,14 @@ def main():
     for ast_name, c_name, count in GROUPS:
         ae, ce = ast[ast_name], c[c_name]
         total += len(ae)
-        if len(ae) != count or len(ce) != count:
+        # Activity group: .ast is the debug subset of the C
+        # table (nr registers the carrier natives); every
+        # other group matches the C table count exactly.
+        if c_name == "kActivityNatives":
+            if len(ae) != count:
+                errors.append("%s: count ast=%d want=%d"
+                              % (c_name, len(ae), count))
+        elif len(ae) != count or len(ce) != count:
             errors.append("%s: count ast=%d c=%d want=%d"
                           % (c_name, len(ae), len(ce), count))
         # Deliberate slimming rename (carrier DEX native names
@@ -157,9 +170,16 @@ def main():
             "nativeOnUiResume": "n9",
         }
         ce = [(renamed.get(n, n), sig, fn) for n, sig, fn in ce]
-        for k, (x, y) in enumerate(zip(ae, ce)):
-            if x != y:
-                errors.append("%s[%d]: ast=%r c=%r" % (c_name, k, x, y))
+        if c_name == "kActivityNatives":
+            for x in ae:
+                if x not in ce:
+                    errors.append("%s: ast entry %r not in C table"
+                                  % (c_name, x))
+        else:
+            for k, (x, y) in enumerate(zip(ae, ce)):
+                if x != y:
+                    errors.append("%s[%d]: ast=%r c=%r"
+                                  % (c_name, k, x, y))
         for name, sig, fn in ae:
             try:
                 refs = parse_descriptor(sig)
@@ -192,6 +212,29 @@ def main():
     print("  carrier.cpp declarations cross-checked: %d" % checked)
     if checked == 0:
         errors.append("carrier.cpp: no declarations matched (parse broken?)")
+    # Carrier natives n2..n9 left the .ast activity table for
+    # the nr bootstrap; their C reference signatures must
+    # still match the carrier.cpp DEX declarations nr binds.
+    renamed = {
+        "nativeOnDestroy": "n2", "nativeOnTouchEvent": "n3",
+        "nativeOnKeyEvent": "n4",
+        "nativeOnPermissionResult": "n5",
+        "nativeOnActivityResult": "n6",
+        "nativeOnTaskEvent": "n7", "nativeOnBroadcast": "n8",
+        "nativeOnUiResume": "n9",
+    }
+    nr_checked = 0
+    for name, sig, fn in c["kActivityNatives"]:
+        short = renamed.get(name, name)
+        if short in declared:
+            nr_checked += 1
+            if declared[short] != sig:
+                errors.append("nr carrier %s: dex=%r c=%r"
+                              % (short, declared[short], sig))
+    print("  nr carrier declarations cross-checked: %d" % nr_checked)
+    if nr_checked < 7:
+        errors.append("nr carrier: only %d C activity entries "
+                      "matched carrier.cpp" % nr_checked)
     if errors:
         for e in errors:
             print("FAIL: " + e)

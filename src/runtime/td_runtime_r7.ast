@@ -283,13 +283,18 @@ fn td_rt_td_data(s: ptr) : ptr {
 }
 
 // ------------------------------------------------------------------
-// RegisterNatives tables (7 groups, 24 entries). Byte storage filled
+// RegisterNatives tables (7 groups, 17 entries). Byte storage filled
 // by td_rt_fill_native_tables() at each registration entry (same
-// values every time; C has static const tables).
+// values every time; C has static const tables). The activity
+// group holds only the two debug natives: carrier natives
+// n0..nj register through the nr bootstrap in onCreate
+// (size-20261219d), and the debug pair stays probe-then-register
+// here because its DEX surface may be pruned, which a batch
+// RegisterNatives cannot tolerate.
 // ------------------------------------------------------------------
 let g_td_carrier_natives_registered: i32 = 0;
 let g_td_js_methods_registered: i32 = 0;
-let g_td_k_activity_natives: u8[216] = 0;
+let g_td_k_activity_natives: u8[48] = 0;
 let g_td_k_broadcast_native: u8[24] = 0;
 let g_td_k_webview_client_natives: u8[72] = 0;
 let g_td_k_web_chrome_client_natives: u8[72] = 0;
@@ -311,8 +316,7 @@ struct TdNativeFns1 { a0: ptr }
 struct TdNativeFns2 { a0: ptr, a1: ptr }
 struct TdNativeFns3 { a0: ptr, a1: ptr, a2: ptr }
 struct TdNativeFns5 { a0: ptr, a1: ptr, a2: ptr, a3: ptr, a4: ptr }
-struct TdNativeFns9 { a0: ptr, a1: ptr, a2: ptr, a3: ptr, a4: ptr, a5: ptr, a6: ptr, a7: ptr, a8: ptr }
-let g_td_activity_fns: TdNativeFns9 = TdNativeFns9 { td_on_permission_result, td_on_activity_result, td_activity_destroy, td_on_touch_event, td_on_key_event, td_on_task_event, td_on_ui_resume, td_on_debug_log, td_on_debug_dispatch_probe };
+let g_td_activity_fns: TdNativeFns2 = TdNativeFns2 { td_on_debug_log, td_on_debug_dispatch_probe };
 let g_td_broadcast_fns: TdNativeFns1 = TdNativeFns1 { td_on_broadcast };
 let g_td_webview_fns: TdNativeFns3 = TdNativeFns3 { td_on_page_finished, td_on_received_error, td_on_should_override_url_loading };
 let g_td_chrome_fns: TdNativeFns3 = TdNativeFns3 { td_on_progress_changed, td_on_js_alert, td_on_js_confirm };
@@ -339,8 +343,8 @@ fn td_rt_fill_natives(table: ptr, blob: ptr, fns: ptr, count: i32) : void {
 }
 fn td_rt_fill_activity_natives() : void {
     td_rt_fill_natives(ptr(&g_td_k_activity_natives[0]),
-        "n5\0(JI[Ljava/lang/String;[I)V\0n6\0(JIILandroid/content/Intent;)V\0n2\0(Landroid/app/Activity;)V\0n3\0(JLandroid/view/MotionEvent;)Z\0n4\0(JLandroid/view/KeyEvent;)Z\0n7\0(JIJ)V\0n9\0()V\0nativeOnDebugLog\0(Ljava/lang/String;)V\0nativeOnDebugDispatchProbe\0(Landroid/app/Activity;Landroid/view/MotionEvent;I)V\0",
-        ptr(&g_td_activity_fns), 9);
+        "nativeOnDebugLog\0(Ljava/lang/String;)V\0nativeOnDebugDispatchProbe\0(Landroid/app/Activity;Landroid/view/MotionEvent;I)V\0",
+        ptr(&g_td_activity_fns), 2);
 }
 
 // Probe-then-register one entry (D-INT-45/46 shared shape).
@@ -453,7 +457,7 @@ fn td_register_carrier_natives() : void {
     if (td_jni_failed(env, activity_class, "GetObjectClass (activity)") != 0) { return; }
     td_rt_fill_activity_natives();
     let i: i32 = 0;
-    while (i < 9) {
+    while (i < 2) {
         td_rt_register_one(env, activity_class, td_rt_at7(ptr(&g_td_k_activity_natives[0]), i64(i) * 24));
         i = i + 1;
     }
