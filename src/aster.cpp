@@ -19164,9 +19164,15 @@ static V p7MapGet(const std::map<std::string, V>& m,
 //     blocks, @输出名 members and operator overloads of every
 //     reachable class, plus same-name overrides in subclasses
 //     and ancestors;
-//   * explicit --peer-class classes and manifest-fragment
-//     declaring classes (all their members: the framework /
-//     the user asked for the whole surface);
+//   * explicit --peer-class classes, manifest-fragment
+//     declaring classes, and classes a manifest fragment
+//     references by name (component / application / meta-data
+//     android:name -- the framework instantiates those by
+//     name, so an otherwise unreferenced provider/service
+//     class must survive to peer derivation; a fragment
+//     naming its own declaring class does not root it, R6
+//     conditional-component semantics) -- all whole-surface:
+//     the framework / the user asked for the whole surface;
 //   * the @全局应用 application class and classes named by
 //     extra_java references, layout records, or a live string
 //     literal (class_of / reflection by literal name).
@@ -19264,6 +19270,10 @@ static ReachFront computeReachFront(
         const aster::TLoweringResult& result,
         const std::vector<std::string>& peerClassNames,
         const std::vector<std::string>& fragmentOwners,
+        // (fragment owner, referenced class binary name) pairs
+        // extracted from manifest fragments / merged components.
+        const std::vector<std::pair<std::string, std::string>>&
+            fragmentClassRefs,
         const std::string& applicationBinary,
         const std::vector<std::string>& extraRefBinaries,
         const std::string& packageName,
@@ -19842,6 +19852,46 @@ static ReachFront computeReachFront(
     for (const auto& name : fragmentOwners) {
         rootClass(name);
         wholeSurface.insert(name);
+    }
+    // Classes a manifest fragment references by name are
+    // reachability roots (2026-12-20, TieHuxer MD-template
+    // debug-log provider): the framework instantiates a
+    // <provider>/<service>/... by its android:name with no
+    // code reference, so reach-front pruning the class left
+    // the fragment naming a class missing from the DEX and
+    // the build refused to ship. Match the referenced binary
+    // name back to its .t class through the peer naming rule
+    // (@输出名 simple name, else package/p/P<hex>). A fragment
+    // naming its own declaring class does not root it: that
+    // is the R6 conditional component, pruned with its class
+    // when nothing else reaches it. A reference from any
+    // other owner (or a merged component, owner empty) roots
+    // the class whole-surface, mirroring the unconditional
+    // manifest roots in the DEX static-root inventory.
+    if (!fragmentClassRefs.empty()) {
+        std::string packageBinary = packageName;
+        for (auto& c : packageBinary)
+            if (c == '.') c = '/';
+        std::map<std::string, std::set<std::string>> refOwners;
+        for (const auto& ref : fragmentClassRefs)
+            refOwners[ref.second].insert(ref.first);
+        for (const auto& cls : program.classes) {
+            std::string binary = p7PeerBinary(
+                packageBinary, cls.name, byName);
+            std::string holder = p7PeerBinary(
+                packageBinary, cls.name, byName, true);
+            bool referenced = false;
+            for (const std::string& name : {binary, holder}) {
+                auto it = refOwners.find(name);
+                if (it == refOwners.end()) continue;
+                for (const auto& owner : it->second)
+                    if (owner != cls.name) referenced = true;
+            }
+            if (referenced) {
+                rootClass(cls.name);
+                wholeSurface.insert(cls.name);
+            }
+        }
     }
     if (!applicationBinary.empty()) {
         applicationSimple = applicationBinary;
@@ -31600,6 +31650,83 @@ static int runBuildTApk(int argc,char**argv){
         for (const auto& fragment : decl.fragments)
             if (!fragment.owner.empty())
                 fragmentOwners.push_back(fragment.owner);
+        // Classes manifest fragments / merged components
+        // reference by name: reach-front roots (see
+        // computeReachFront). Extraction mirrors the DEX
+        // static-root walkNode inventory below (component
+        // android:name / android:targetActivity, application
+        // android:name, meta-data android:value naming a
+        // class); a malformed fragment is skipped here and
+        // reported by name at manifest generation, exactly
+        // like the conditional-fragment scan.
+        std::vector<std::pair<std::string, std::string>>
+            fragmentClassRefs;
+        {
+            auto expandDotted = [&](const std::string& name) {
+                std::string dotted = name;
+                if (!dotted.empty() && dotted[0] == '.')
+                    dotted = packageName + dotted;
+                else if (dotted.find('.') ==
+                         std::string::npos)
+                    dotted = packageName + "." + dotted;
+                std::string binary = dotted;
+                for (char& c : binary)
+                    if (c == '.') c = '/';
+                return binary;
+            };
+            std::function<void(const aster::manifest::Node&,
+                               const std::string&)>
+                walkRefs =
+                [&](const aster::manifest::Node& node,
+                    const std::string& owner) {
+                    static const std::set<std::string>
+                        kComponents = {
+                            "activity", "activity-alias",
+                            "service", "receiver", "provider"};
+                    if (kComponents.count(node.name)) {
+                        for (const char* attr :
+                             {"android:name",
+                              "android:targetActivity"}) {
+                            std::string value =
+                                node.attribute(attr);
+                            if (!value.empty())
+                                fragmentClassRefs.emplace_back(
+                                    owner,
+                                    expandDotted(value));
+                        }
+                    } else if (node.name == "application") {
+                        std::string value =
+                            node.attribute("android:name");
+                        if (!value.empty())
+                            fragmentClassRefs.emplace_back(
+                                owner, expandDotted(value));
+                    } else if (node.name == "meta-data") {
+                        std::string value =
+                            node.attribute("android:value");
+                        if (!value.empty()) {
+                            std::string binary = value;
+                            for (char& c : binary)
+                                if (c == '.') c = '/';
+                            fragmentClassRefs.emplace_back(
+                                owner, binary);
+                        }
+                    }
+                    for (const auto& child : node.children)
+                        walkRefs(child, owner);
+                };
+            for (const auto& node : decl.components)
+                walkRefs(node, "");
+            for (const auto& fragment : decl.fragments) {
+                aster::manifest::Node node;
+                try {
+                    node = aster::manifest::parseFragment(
+                        fragment.content, fragment.mount);
+                } catch (...) {
+                    continue;
+                }
+                walkRefs(node, fragment.owner);
+            }
+        }
         std::vector<std::string> extraRefBinaries;
         for (const auto& cls : extraJava.classes) {
             extraRefBinaries.push_back(cls.superName);
@@ -31630,6 +31757,7 @@ static int runBuildTApk(int argc,char**argv){
                        !devHotpatch && !noReachFront;
         reach = computeReachFront(
             merged, result, peerClassNames, fragmentOwners,
+            fragmentClassRefs,
             applicationBinary, extraRefBinaries, packageName,
             gatesOk,
             noReachFront ? "--no-reach-front"
