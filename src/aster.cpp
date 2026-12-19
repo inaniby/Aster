@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cerrno>
 #include <sys/stat.h>
+#include <sys/file.h>          // flock: degrade pack appends
 #include <unistd.h>
 #include <sys/wait.h>          // waitpid/WIFEXITED for `aster run`
 #include <csignal>             // kill/SIGTERM/SIGKILL for the run/test timeout (v0.23.81-dev CLI-P2-12)
@@ -14741,6 +14742,375 @@ struct TApkCache {
     std::vector<std::thread> asyncWorkers;
     bool asyncStop = false;
     int asyncInFlight = 0;
+
+    // Degrade fragment pack (2026-12-19 perf-energy2): the
+    // 369 per-class degrade fragments were one cache file
+    // each (~710 B payloads, 263 KB total), so every hot
+    // build paid 369 open/fstat/read/close rounds plus a
+    // tmp+rename per fragment on cold/change stores. They
+    // now live in one append-only pack file
+    // (degrade-pack-v1.bin): a versioned magic line, then
+    // entries "<key32> <tag32> <len>\n<payload>\n" where
+    // tag is the same payload hash the per-file format
+    // stored. load() reads the pack once per cache object
+    // and indexes key -> payload slice (last entry wins);
+    // stores batch in memory and flushPack() appends them
+    // in one locked write at flushAsync()/destruction
+    // (the same point the async store queue drains, before
+    // the daemon parent re-reads recorded stores -- its
+    // refresh loads go through load() and hit the pack
+    // index, so resident ingest is unchanged).
+    // Safety: readers take no lock; entries are immutable
+    // once appended, a torn/corrupt tail simply stops the
+    // scan, and every payload is tag-verified before use,
+    // so any doubt is a miss + recompute + a fresh entry
+    // appended over the bad one. Writers serialise on a
+    // flock'ed lock file; compaction (pack > 8 MiB) keeps
+    // the newest entry per key up to 4 MiB and renames
+    // over the pack under the same lock, so a concurrent
+    // reader keeps scanning the old inode. Pre-pack caches
+    // keep working: load() falls back to the individual
+    // degrade-<key>.bin file and migrates a hit into the
+    // pack, so the next build is pack-served; an unknown
+    // pack magic is a safe miss and the next flush rewrites
+    // the file from scratch.
+    struct PackEntry {
+        size_t off = 0;
+        size_t len = 0;
+        std::string_view tag;
+    };
+    std::mutex packMutex;
+    // The pack index is published once (call_once) and then
+    // read lock-free by the parallel fragment loaders: a
+    // mutex per fragment load futex-contended across the
+    // workers and ate the syscall saving. packMutex only
+    // guards the pending-store overlay, and loads skip it
+    // entirely while no store is pending (the hot path).
+    std::once_flag packOnce;
+    std::atomic<bool> packPendingAny{false};
+    std::string packBytes;
+    FlatHashMap<std::string, PackEntry> packIndex;
+    // (key, payload, tag) stores not yet appended, plus the
+    // already-appended prefix kept as a same-object overlay
+    // so a store-then-load in one build hits without
+    // re-reading the pack.
+    std::vector<std::tuple<std::string, std::string,
+                           std::string>>
+        packPending;
+    FlatHashMap<std::string, size_t> packPendingIndex;
+    size_t packFlushed = 0;
+    static const char* packMagic() {
+        return "ASTER-T-DEGRADE-PACK-1\n";
+    }
+    std::string packPath() const {
+        return dir + "/degrade-pack-v1.bin";
+    }
+    // Scan pack bytes into (key, tag, payloadOff, payloadLen)
+    // entries in file order. False only on a bad magic; a
+    // malformed/torn entry stops the scan and keeps the
+    // entries before it.
+    static bool scanPack(
+            const std::string& bytes,
+            std::vector<std::tuple<std::string_view,
+                                   std::string_view,
+                                   size_t, size_t>>& entries,
+            size_t* consumedOut = nullptr) {
+        const std::string magic = packMagic();
+        if (bytes.size() < magic.size() ||
+            bytes.compare(0, magic.size(), magic) != 0)
+            return false;
+        auto isHex = [](char c) {
+            return (c >= '0' && c <= '9') ||
+                   (c >= 'a' && c <= 'f');
+        };
+        size_t at = magic.size();
+        while (at < bytes.size()) {
+            // Header: 32 hex, space, 32 hex, space, decimal
+            // length, newline. Anything else is a torn tail.
+            if (at + 67 > bytes.size()) break;
+            bool shape = bytes[at + 32] == ' ' &&
+                         bytes[at + 65] == ' ';
+            for (size_t i = 0; shape && i < 32; i++)
+                shape = isHex(bytes[at + i]) &&
+                        isHex(bytes[at + 33 + i]);
+            if (!shape) break;
+            size_t lenAt = at + 66;
+            size_t len = 0;
+            bool digits = false;
+            while (lenAt < bytes.size() &&
+                   bytes[lenAt] >= '0' &&
+                   bytes[lenAt] <= '9') {
+                len = len * 10 +
+                      static_cast<size_t>(bytes[lenAt] - '0');
+                if (len > (64u << 20)) break;
+                digits = true;
+                lenAt++;
+            }
+            if (!digits || len > (64u << 20) ||
+                lenAt >= bytes.size() ||
+                bytes[lenAt] != '\n')
+                break;
+            size_t payloadAt = lenAt + 1;
+            if (payloadAt + len >= bytes.size() ||
+                bytes[payloadAt + len] != '\n')
+                break;
+            entries.emplace_back(
+                std::string_view(bytes.data() + at, 32),
+                std::string_view(bytes.data() + at + 33, 32),
+                payloadAt, len);
+            at = payloadAt + len + 1;
+        }
+        if (consumedOut) *consumedOut = at;
+        return true;
+    }
+    void loadPackIndex() {
+        if (!readWholeFile(packPath(), packBytes)) {
+            packBytes.clear();
+            return;
+        }
+        std::vector<std::tuple<std::string_view,
+                               std::string_view, size_t,
+                               size_t>>
+            entries;
+        if (!scanPack(packBytes, entries)) {
+            packBytes.clear();
+            return;
+        }
+        packIndex.reserve(entries.size());
+        for (const auto& e : entries) {
+            PackEntry entry{std::get<2>(e), std::get<3>(e),
+                            std::get<1>(e)};
+            auto [slot, inserted] = packIndex.emplace(
+                std::string(std::get<0>(e)), entry);
+            if (!inserted) *slot = entry;  // last wins
+        }
+    }
+    bool loadPack(const std::string& key,
+                  std::string& payload,
+                  std::string* tagOut) {
+        std::string found, tag;
+        std::call_once(packOnce,
+                       [this] { loadPackIndex(); });
+        bool inPending = false;
+        if (packPendingAny.load(
+                std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lock(packMutex);
+            if (const size_t* idx =
+                    packPendingIndex.find(key)) {
+                found = std::get<1>(packPending[*idx]);
+                tag = std::get<2>(packPending[*idx]);
+                inPending = true;
+            }
+        }
+        if (!inPending) {
+            const PackEntry* entry = packIndex.find(key);
+            if (!entry) return false;
+            found.assign(packBytes.data() + entry->off,
+                         entry->len);
+            tag.assign(entry->tag);
+        }
+        // Corrupt entry: miss, recompute, and the fresh
+        // store appends a corrected entry over it.
+        if (cacheHashHex(found) != tag) return false;
+        payload = std::move(found);
+        if (tagOut) *tagOut = tag;
+        return true;
+    }
+    void enqueuePack(const std::string& key,
+                     std::string payload,
+                     const std::string& tag) {
+        std::lock_guard<std::mutex> lock(packMutex);
+        if (const size_t* idx = packPendingIndex.find(key)) {
+            if (*idx >= packFlushed) {
+                std::get<1>(packPending[*idx]) =
+                    std::move(payload);
+                std::get<2>(packPending[*idx]) = tag;
+                packPendingAny.store(
+                    true, std::memory_order_release);
+                return;
+            }
+            // Already appended: queue a superseding entry.
+            auto [slot, inserted] =
+                packPendingIndex.emplace(key, 0);
+            (void)inserted;
+            *slot = packPending.size();
+        } else {
+            packPendingIndex.emplace(key,
+                                     packPending.size());
+        }
+        packPending.emplace_back(key, std::move(payload),
+                                 tag);
+        packPendingAny.store(true,
+                             std::memory_order_release);
+    }
+    // Rewrite the pack keeping the newest entry per key, at
+    // most ~4 MiB of the most recent entries. Caller holds
+    // the pack flock; failure leaves the pack untouched.
+    void compactPackLocked() {
+        std::string bytes;
+        if (!readWholeFile(packPath(), bytes)) return;
+        std::vector<std::tuple<std::string_view,
+                               std::string_view, size_t,
+                               size_t>>
+            entries;
+        if (!scanPack(bytes, entries)) return;
+        std::map<std::string_view, size_t> latest;
+        for (size_t i = 0; i < entries.size(); i++)
+            latest[std::get<0>(entries[i])] = i;
+        std::vector<size_t> keep;
+        size_t keptBytes = 0;
+        for (size_t i = entries.size(); i-- > 0;) {
+            if (latest[std::get<0>(entries[i])] != i)
+                continue;
+            size_t entryBytes = std::get<3>(entries[i]) + 80;
+            if (keptBytes + entryBytes > (4u << 20) &&
+                !keep.empty())
+                continue;
+            keptBytes += entryBytes;
+            keep.push_back(i);
+        }
+        std::sort(keep.begin(), keep.end());
+        std::string out = packMagic();
+        out.reserve(keptBytes + 64);
+        for (size_t i : keep) {
+            const auto& e = entries[i];
+            out.append(std::get<0>(e));
+            out.push_back(' ');
+            out.append(std::get<1>(e));
+            out.push_back(' ');
+            out += std::to_string(std::get<3>(e));
+            out.push_back('\n');
+            out.append(bytes.data() + std::get<2>(e),
+                       std::get<3>(e));
+            out.push_back('\n');
+        }
+        const std::string tmp =
+            packPath() + ".tmp" +
+            std::to_string((long)::getpid());
+        std::FILE* f = std::fopen(tmp.c_str(), "wb");
+        if (!f) return;
+        bool ok = std::fwrite(out.data(), 1, out.size(), f) ==
+                  out.size();
+        if (std::fclose(f) != 0) ok = false;
+        if (!ok || std::rename(tmp.c_str(),
+                               packPath().c_str()) != 0)
+            std::remove(tmp.c_str());
+    }
+    void flushPack() {
+        if (!enabled) return;
+        std::vector<std::tuple<std::string, std::string,
+                               std::string>>
+            batch;
+        {
+            std::lock_guard<std::mutex> lock(packMutex);
+            if (packFlushed >= packPending.size()) return;
+            batch.assign(packPending.begin() +
+                             static_cast<long>(packFlushed),
+                         packPending.end());
+            packFlushed = packPending.size();
+        }
+        {
+            std::lock_guard<std::mutex> lock(dirMutex);
+            if (!dirReady) {
+                std::error_code ec;
+                std::filesystem::create_directories(dir, ec);
+                if (ec) return;
+                dirReady = true;
+            }
+        }
+        const std::string lockPath =
+            dir + "/degrade-pack-v1.lock";
+        int lockFd = ::open(lockPath.c_str(),
+                            O_CREAT | O_RDWR, 0644);
+        if (lockFd < 0) return;
+        bool locked = ::flock(lockFd, LOCK_EX) == 0;
+        struct stat st;
+        if (locked && ::stat(packPath().c_str(), &st) == 0 &&
+            st.st_size > (8 << 20))
+            compactPackLocked();
+        int fd = ::open(packPath().c_str(),
+                        O_CREAT | O_RDWR, 0644);
+        if (fd >= 0) {
+            const std::string magic = packMagic();
+            // Validate the existing tail under the lock: a
+            // torn/corrupt tail (killed writer, flipped
+            // byte) would make everything appended after
+            // it unreachable to the scan, so truncate to
+            // the last whole entry before appending. An
+            // unknown format starts over. Lost entries are
+            // safe misses; concurrent readers tag-verify
+            // every payload they use.
+            std::string existing;
+            std::vector<std::tuple<std::string_view,
+                                   std::string_view,
+                                   size_t, size_t>>
+                scanned;
+            size_t consumed = 0;
+            bool havePack =
+                readWholeFile(packPath(), existing) &&
+                scanPack(existing, scanned, &consumed);
+            if (!havePack) {
+                if (::ftruncate(fd, 0) == 0)
+                    (void)!::write(fd, magic.data(),
+                                   magic.size());
+            } else if (consumed < existing.size()) {
+                (void)!::ftruncate(
+                    fd, static_cast<off_t>(consumed));
+            }
+            ::lseek(fd, 0, SEEK_END);
+            std::string out;
+            size_t total = 0;
+            for (const auto& e : batch)
+                total += std::get<1>(e).size() + 80;
+            out.reserve(total);
+            for (const auto& e : batch) {
+                out += std::get<0>(e);
+                out.push_back(' ');
+                out += std::get<2>(e);
+                out.push_back(' ');
+                out += std::to_string(std::get<1>(e).size());
+                out.push_back('\n');
+                out += std::get<1>(e);
+                out.push_back('\n');
+            }
+            size_t done = 0;
+            while (done < out.size()) {
+                ssize_t wrote = ::write(
+                    fd, out.data() + done, out.size() - done);
+                if (wrote <= 0) break;
+                done += static_cast<size_t>(wrote);
+            }
+            ::close(fd);
+        }
+        if (locked) ::flock(lockFd, LOCK_UN);
+        ::close(lockFd);
+    }
+    // Resident bookkeeping shared by the per-file store and
+    // the degrade pack store: record for the daemon parent
+    // (which re-reads via load()) and keep the payload in
+    // this child's memory layer.
+    void recordResidentStore(
+            const std::string& kind, const std::string& key,
+            const std::vector<std::string_view>& parts) {
+        if (!resident) return;
+        {
+            std::lock_guard<std::mutex> lock(
+                g_residentRecordMutex);
+            g_residentRecordedStores.push_back({kind, key});
+        }
+        if (memPayloads) {
+            std::string assembled;
+            size_t total = 0;
+            for (std::string_view part : parts)
+                total += part.size();
+            assembled.reserve(total);
+            for (std::string_view part : parts)
+                assembled.append(part.data(), part.size());
+            std::lock_guard<std::mutex> lock(fileHashesMutex);
+            (*memPayloads)[kind + "|" + key] =
+                std::move(assembled);
+        }
+    }
     ~TApkCache() {
         flushAsync();
         {
@@ -14779,10 +15149,14 @@ struct TApkCache {
         asyncCv.notify_one();
     }
     void flushAsync() {
-        std::unique_lock<std::mutex> lock(asyncMutex);
-        asyncCv.wait(lock, [this] {
-            return asyncQueue.empty() && asyncInFlight == 0;
-        });
+        {
+            std::unique_lock<std::mutex> lock(asyncMutex);
+            asyncCv.wait(lock, [this] {
+                return asyncQueue.empty() &&
+                       asyncInFlight == 0;
+            });
+        }
+        flushPack();
     }
     void asyncWorkerLoop() {
         for (;;) {
@@ -14960,6 +15334,11 @@ struct TApkCache {
                 return true;
             }
         }
+        if (kind == "degrade" &&
+            loadPack(key, payload, tagOut)) {
+            hits++;
+            return true;
+        }
         std::FILE* in =
             std::fopen(pathFor(kind, key).c_str(), "rb");
         if (!in) {
@@ -14998,6 +15377,10 @@ struct TApkCache {
             return false;
         }
         if (tagOut) *tagOut = storedTag;
+        // Pre-pack cache entry: migrate it into the pack so
+        // the next build is pack-served.
+        if (kind == "degrade")
+            enqueuePack(key, payload, storedTag);
         hits++;
         return true;
     }
@@ -15020,6 +15403,23 @@ struct TApkCache {
             const std::vector<std::string_view>& parts,
             const std::string& precomputedTag = "") {
         if (!enabled) return;
+        if (kind == "degrade") {
+            std::string assembled;
+            size_t total = 0;
+            for (std::string_view part : parts)
+                total += part.size();
+            assembled.reserve(total);
+            for (std::string_view part : parts)
+                assembled.append(part.data(), part.size());
+            const std::string tag =
+                precomputedTag.empty()
+                    ? cacheHashHex(assembled)
+                    : precomputedTag;
+            recordResidentStore(kind, key,
+                                {std::string_view(assembled)});
+            enqueuePack(key, std::move(assembled), tag);
+            return;
+        }
         {
             std::lock_guard<std::mutex> lock(dirMutex);
             if (!dirReady) {
@@ -15067,31 +15467,11 @@ struct TApkCache {
         }
         if (std::rename(tmp.c_str(), path.c_str()) != 0)
             std::remove(tmp.c_str());
-        if (resident) {
-            // Record for the daemon parent, which re-reads the
-            // payload file and ingests it into the resident
-            // store between requests. Also keep it in this
-            // child's memory layer for same-build reloads.
-            {
-                std::lock_guard<std::mutex> lock(
-                    g_residentRecordMutex);
-                g_residentRecordedStores.push_back({kind, key});
-            }
-            if (memPayloads) {
-                std::string assembled;
-                size_t total = 0;
-                for (std::string_view part : parts)
-                    total += part.size();
-                assembled.reserve(total);
-                for (std::string_view part : parts)
-                    assembled.append(part.data(),
-                                     part.size());
-                std::lock_guard<std::mutex> lock(
-                    fileHashesMutex);
-                (*memPayloads)[kind + "|" + key] =
-                    std::move(assembled);
-            }
-        }
+        // Record for the daemon parent, which re-reads the
+        // payload and ingests it into the resident store
+        // between requests; also keep it in this child's
+        // memory layer for same-build reloads.
+        recordResidentStore(kind, key, parts);
     }
     // Owning-parts form (chunked serialisation callers):
     // views into the caller's parts, same bytes on disk.
