@@ -264,10 +264,11 @@ assert g[5] >= 1953 and g[7] >= 840 and g[8] >= 728, g
 assert g[10] >= 239, g
 for line, ceilings in (
     ("code-leaf-categories", {
-        "unresolved-method": 2, "unresolved-name": 0}),
+        "unresolved-method": 0, "upstream-missing": 1, "unresolved-name": 0}),
     ("code-block-categories", {
         "t-field": 0, "unresolved-method": 0,
-        "unresolved-name": 1, "write-back-multi": 0}),
+        "unresolved-name": 0, "upstream-missing": 1,
+        "write-back-multi": 0}),
     ("code-member-categories", {
         "class-level-statement": 9, "register-overflow": 2}),
 ):

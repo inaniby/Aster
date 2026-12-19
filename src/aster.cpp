@@ -29798,6 +29798,7 @@ static int runBuildTApk(int argc,char**argv){
     // occurrence still scans and still throws naming that
     // import; repeats reuse its result.
     std::unordered_map<std::string,bool> wildcardMemo;
+    bool tdrImportDeferred=false;
     for(const auto& imp:consumption.javaImports){
         std::string binary=imp;
         for(auto& c:binary)if(c=='.')c='/';
@@ -29836,6 +29837,30 @@ static int runBuildTApk(int argc,char**argv){
             // --placeholder-externals switch; without the switch
             // it stays fail-closed. (extra_java classes compile
             // for real since P7g and resolve above.)
+            // placeholders3: when every TDRSender import site
+            // is the basic library's own
+            // 调试操作.发送调试信息, defer the disposition
+            // until reach-front: a program that only uses
+            // 调试操作.调试输出 (or never touches 调试操作)
+            // must not be failed for an unreachable sender,
+            // while a reachable 发送调试信息 still fails
+            // closed by name below. A user-written import of
+            // the same class keeps the immediate disposition.
+            if(imp=="tdr.util.TDRSender"){
+                int sites=0;bool onlyStdlibSender=true;
+                for(const auto& r:bindingRecords)
+                    if(r.kind=="binding:导入Java"&&
+                       r.value==imp){
+                        sites++;
+                        if(r.owner!="调试操作"||
+                           r.name!="发送调试信息")
+                            onlyStdlibSender=false;
+                    }
+                if(sites&&onlyStdlibSender){
+                    tdrImportDeferred=true;
+                    continue;
+                }
+            }
             if(!placeholder)
                 throw Error("build-t-apk: @导入Java "+imp+" not found in android.jar/dependencies"+
                             (imp=="tdr.util.TDRSender"
@@ -30294,6 +30319,41 @@ static int runBuildTApk(int argc,char**argv){
                       << "); whole-library degrade\n";
     }
     tapkTimer.mark("reach-front");
+    // Deferred TDRSender disposition (placeholders3, see the
+    // import validation above): reachable 发送调试信息
+    // fails closed by name (or traps under the explicit
+    // switch, log-identical to before); unreachable is a
+    // note, never an error. Reach-inactive inspection modes
+    // keep the whole-library disposition.
+    if(tdrImportDeferred){
+        if(placeholder)
+            std::cerr<<"aster build-t-apk: placeholder trap "
+                     "java-import tdr.util.TDRSender (not in "
+                     "android.jar/dependencies; "
+                     "upstream-missing Tiecode host class, "
+                     "runtime trap if the debug sender is "
+                     "reached)\n";
+        else if(reach.active&&
+                !reach.memberLive("调试操作","发送调试信息"))
+            std::cerr<<"aster build-t-apk: note: "
+                     "tdr.util.TDRSender missing upstream but "
+                     "调试操作.发送调试信息 is unreachable; "
+                     "not failing the build\n";
+        else
+            throw Error("build-t-apk: 调试操作.发送调试信息 "
+                        "is reachable but @导入Java "
+                        "tdr.util.TDRSender not found in "
+                        "android.jar/dependencies (Tiecode "
+                        "host-internal debug sender from "
+                        "结绳_调试工具, missing upstream: "
+                        "supply it via --dependency, use "
+                        "调试操作.调试输出 for logcat output, "
+                        "or rerun with "
+                        "--placeholder-externals to register "
+                        "an explicit placeholder trap that "
+                        "traps at runtime if reached; it is "
+                        "never silently faked)");
+    }
     if(modelsPrefetch.started){
         modelsPrefetch.join();
         tapkTimer.lap("degrade-models-prefetch");
@@ -31669,12 +31729,52 @@ static int runBuildTApk(int argc,char**argv){
             keepFn();
             continue;
         }
-        if(fn.external)
+        if(fn.external){
+            // placeholders3: a reachable leaf whose degrade
+            // failure is upstream-missing (the basic library
+            // calls an API that does not exist upstream,
+            // e.g. ItemTouchHelper.cancel()) fails closed
+            // naming the member and the missing API, not
+            // with the generic unresolved-external text.
+            // Unreachable leaves never reach here (dead-leaf
+            // keep above); --placeholder-externals trapped
+            // the symbol before degrade, also above.
+            for(const auto& record:result.codeLeaves){
+                if(record.symbol!=fn.name)continue;
+                std::string owner=record.owner;
+                size_t lt=owner.find('<');
+                if(lt!=std::string::npos)
+                    owner=owner.substr(0,lt);
+                for(size_t i=0;i<degrade.leaves.size();i++){
+                    const P7Leaf& leaf=degrade.leaves[i];
+                    if(leaf.owner!=owner||
+                       leaf.member!=record.member||
+                       leaf.line!=record.line)
+                        continue;
+                    if(degrade.results[i].category==
+                       "upstream-missing")
+                        throw Error(
+                            "build-t-apk: upstream-missing "
+                            "placeholder '"+owner+"."+
+                            record.member+"' (line "+
+                            std::to_string(record.line)+
+                            ") is reachable but cannot be "
+                            "implemented: "+
+                            degrade.results[i].detail+
+                            "; remove the call, supply a "
+                            "dependency that provides it, or "
+                            "rerun with "
+                            "--placeholder-externals to trap "
+                            "it explicitly at runtime (never "
+                            "silently faked)");
+                }
+            }
             throw Error("build-t-apk: unresolved external '"+fn.sourceName+
                         "' ("+fn.name+") has no P4 carrier primitive; "+
                         "pass --placeholder-externals to trap @code/"+
                         "unresolved placeholders explicitly (P6/P7), "+
                         "other externals need the runtime/standard library");
+        }
         keepFn();
     }
     result.functions=std::move(keptFunctions);

@@ -114,7 +114,8 @@ ceilings = {
     "ambiguous-overload": 0, "class-level": 0, "conversion": 0,
     "fragment": 0, "hash-ref": 0, "mixed-body": 0,
     "signature": 5, "try": 0, "unresolved-field": 0,
-    "unresolved-method": 2, "unresolved-name": 0,
+    "unresolved-method": 0, "unresolved-name": 0,
+    "upstream-missing": 1,  # placeholders3: cancel named, insert implemented
     "unresolved-type": 0, "unsupported-shape": 0,
 }
 for k, v in cats.items():
