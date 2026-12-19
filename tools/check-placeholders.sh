@@ -1,5 +1,5 @@
 #!/bin/sh
-# Placeholder-clear check: 79-file placeholder 17 -> 3.
+# Placeholder-clear check: 79-file placeholder 17 -> 0.
 # Cleared 14 (true implementations, not silent drops):
 #   cross-fragment Java local spill x7 (manager x2,
 #   runnable x4, list x1), nested anonymous re-capture x2
@@ -21,16 +21,27 @@
 #   SEND_STACKTRACE, extras log_line/crash, read from the
 #   host APK AppLogReceiver dexdump), dex-gc prunes it when
 #   unreachable, and a supplied dependency definition wins.
-#   高级列表项目触摸辅助器.取消项目操作
-#   ItemTouchHelper.cancel() absent in the bundled
-#   recyclerview-1.2.1 (javap AAR classes.jar, no such
-#   method at all) stays upstream-missing: reachable calls
-#   fail closed at compile time naming the member and the
-#   missing API, unreachable ones never fail the build
-#   (section 7).
-#   1. 79/79 program placeholder=1, categories exactly
-#      leaf upstream-missing=1, block categories empty,
-#      synthetic 250/250; 77-file placeholder=3.
+#   高级列表项目触摸辅助器.取消项目操作 called
+#   ItemTouchHelper.cancel(), absent in the bundled
+#   recyclerview-1.2.1 (javap AAR classes.jar: only
+#   attachToRecyclerView/startDrag/startSwipe). It is now
+#   a true implementation in the basic library itself
+#   (section 7): track the selected holder from
+#   onSelectedChanged, dispatch a synthetic ACTION_CANCEL
+#   to the RecyclerView (both the intercepting-listener
+#   and the findIntercepting bytecode paths end in
+#   select(null, IDLE) + recover animation + clearView),
+#   with the three Callback swipe thresholds forced to
+#   MAX_VALUE during the cancel so 项目被滑动 never
+#   fires, and a replace-the-helper fallback if the event
+#   never reaches it. A direct touchHelper.cancel() in
+#   user @code still does not exist upstream and stays
+#   named upstream-missing fail-closed (section 7 fixture
+#   replicates the old leaf shape: old-fail).
+#   1. 79/79 program placeholder=0, leaf and block
+#      categories both empty, leaf 1962/1962 and block
+#      849/849 degraded, synthetic 250/250; 77-file
+#      placeholder=2.
 #   2. Demo dual-carrier APKs （安卓窗口/安卓原生窗口）:
 #      build + verify-t-apk, independent DEX string parse
 #      (pack Object[] descriptor, lambda bridge + narrowed
@@ -118,7 +129,7 @@ fi
 pass() { echo "PASS: $1"; }
 fail() { echo "FAIL: $1" >&2; exit 1; }
 
-echo "== 79/79 program placeholder=1 =="
+echo "== 79/79 program placeholder=0 =="
 find stdlib-t -name '*.t' | sort > "$WORK/files79.txt"
 [ "$(wc -l < "$WORK/files79.txt")" -eq 79 ] \
     || fail "stdlib-t file count != 79"
@@ -137,22 +148,22 @@ m = re.search(r"code-placeholder-external=(\d+).*?"
               r"code-synthetic-degraded=(\d+)/250", text)
 assert m, "79 summary mismatch"
 placeholder, degraded, block, synthetic = map(int, m.groups())
-assert placeholder == 1, placeholder
-assert degraded >= 1961 and block == 849 and synthetic == 250, m.groups()
-assert "code-leaf-categories upstream-missing=1\n" in text
+assert placeholder == 0, placeholder
+assert degraded == 1962 and block == 849 and synthetic == 250, m.groups()
+assert "code-leaf-categories\n" in text
 assert "code-block-categories\n" in text
 fails = [l for l in err.splitlines() if "p7 leaf fail" in l]
-assert len(fails) == 1, fails
+assert len(fails) == 0, fails
 joined = "\n".join(fails)
-assert "取消项目操作" in joined, fails
 for gone in ("runnable", "manager", "list.add", "ViewContainer",
-             "trim", "write-back", "插入字符代码", "发送调试信息"):
+             "trim", "write-back", "插入字符代码", "发送调试信息",
+             "取消项目操作"):
     assert gone not in joined, (gone, fails)
-print("79/79 placeholder 1, retained named:", len(fails))
+print("79/79 placeholder 0, retained named:", len(fails))
 PYEOF
-pass "79/79 placeholder=1 (was 17, then 3, then 2), retained 1 upstream-missing named"
+pass "79/79 placeholder=0 (was 17, then 3, then 2, then 1), no retained upstream-missing"
 
-echo "== 77-file placeholder=3 =="
+echo "== 77-file placeholder=2 =="
 PROGRAM62=$(sed -n 's/^PROGRAM62="\(.*\)"$/\1/p' tools/check-p6-an.sh)
 AN15=$(sed -n 's/^AN15="\(.*\)"$/\1/p' tools/check-p6-an.sh)
 [ -n "$PROGRAM62" ] && [ -n "$AN15" ] || fail "program list extraction"
@@ -161,9 +172,9 @@ AN15=$(sed -n 's/^AN15="\(.*\)"$/\1/p' tools/check-p6-an.sh)
     > "$WORK/program77.out" 2>&1 \
     || { cat "$WORK/program77.out" >&2; fail "lower-t --program 77"; }
 head -1 "$WORK/program77.out"
-grep -q "files=77 .*code-placeholder-external=3 " \
+grep -q "files=77 .*code-placeholder-external=2 " \
     "$WORK/program77.out" || fail "77 placeholder line"
-pass "77-file placeholder=3 (was 13, then 5, then 4)"
+pass "77-file placeholder=2 (was 13, then 5, then 4, then 3)"
 
 echo "== placeholder demo dual-carrier APKs =="
 for carrier in activity native; do
@@ -559,13 +570,18 @@ if [ -n "${ASTER_OLD:-}" ]; then
         || { cat "$WORK/old79.out" >&2; fail "old lower-t 79"; }
     grep -q "code-placeholder-external=17" "$WORK/old79.out" \
         || { head -1 "$WORK/old79.out" >&2; fail "old placeholder != 17"; }
-    pass "old-fail placeholder=17, new=2"
+    pass "old-fail placeholder=17, new=0"
 fi
 
-echo "== placeholders3: insert/TDR true impl, cancel named fail-closed =="
-# Fixtures replicate the three basic-library leaf shapes
+echo "== placeholders3: insert/TDR/cancel true impl, old-shape cancel named fail-closed =="
+# Fixtures replicate the old basic-library leaf shapes
 # verbatim (same code lines), so the degrade-layer handling
 # is exercised exactly as with an upstream rope-package copy.
+# The cancel fixture is the OLD shape (direct
+# touchHelper.cancel()): it must still fail closed by name,
+# while the current basic-library 取消项目操作 (real class,
+# built below with the 77-file program) is the true
+# implementation: old-fail / new-pass in one section.
 cat > "$WORK/ph3-insert.t" <<'EOF'
 包名 示例.插入演示
 @导入Java("android.text.SpannableStringBuilder")
@@ -703,7 +719,7 @@ grep -q "upstream-missing placeholder '触摸辅助演示.取消项目操作'" \
     && grep -q "recyclerview-1.2.1" "$WORK/ph3-cancel.log" \
     || { cat "$WORK/ph3-cancel.log" >&2; \
          fail "cancel error names member + missing API"; }
-pass "取消项目操作 reachable: named upstream-missing fail-closed"
+pass "old-shape touchHelper.cancel() reachable: named upstream-missing fail-closed"
 # cancel unreachable: builds (no false report).
 # shellcheck disable=SC2086
 "$ASTER" build-t-apk --carrier native \
@@ -714,7 +730,7 @@ pass "取消项目操作 reachable: named upstream-missing fail-closed"
     >"$WORK/ph3-cancel-dead.log" 2>&1 \
     || { cat "$WORK/ph3-cancel-dead.log" >&2; \
          fail "cancel unreachable build"; }
-pass "取消项目操作 unreachable: builds, no false report"
+pass "old-shape touchHelper.cancel() unreachable: builds, no false report"
 # cancel with explicit placeholder switch: trap, as before.
 # shellcheck disable=SC2086
 "$ASTER" build-t-apk --carrier activity \
@@ -728,7 +744,126 @@ pass "取消项目操作 unreachable: builds, no false report"
 grep -q "placeholder trap code-placeholder" \
     "$WORK/ph3-cancel-ph.log" \
     || fail "cancel placeholder trap logged"
-pass "取消项目操作 explicit placeholder trap still available"
+pass "old-shape touchHelper.cancel() explicit placeholder trap still available"
+# cancel new shape: the real basic-library
+# 高级列表项目触摸辅助器.取消项目操作 reachable in a
+# 77-file program builds both carriers and verifies.
+# --placeholder-externals is for the program's unrelated
+# retained placeholders (as in demo5); the DEX assertions
+# below prove cancel itself is real code, not a trap:
+# peer cancelItemOperation + threshold overrides defined
+# with code, 取消项目操作 invokes it, and no
+# ItemTouchHelper.cancel reference exists anywhere.
+cat > "$WORK/ph3-cancel-real.t" <<'EOF'
+包名 示例.取消操作演示
+类 主窗口
+	事件 主窗口:创建完毕()
+		变量 辅助器 : 高级列表项目触摸辅助器 = 创建 高级列表项目触摸辅助器()
+		辅助器.启用拖拽()
+		辅助器.启用滑动()
+		辅助器.取消项目操作()
+		显示问候([[cancel-ok]])
+	结束 事件
+结束 类
+EOF
+for carrier in activity native; do
+    # shellcheck disable=SC2086
+    "$ASTER" build-t-apk --carrier "$carrier" \
+        --placeholder-externals \
+        --runtime-dir "$REPO/src/runtime" \
+        --package com.example.ph3cancelreal --label cancelreal \
+        --so-name tpl "$WORK/ph3-cancel-real.t" \
+        $PROGRAM62 $AN15 \
+        -o "$WORK/ph3-cancel-real-$carrier.apk" \
+        >"$WORK/ph3-cancel-real-$carrier.log" 2>&1 \
+        || { cat "$WORK/ph3-cancel-real-$carrier.log" >&2; \
+             fail "cancel real $carrier build"; }
+    "$ASTER" verify-t-apk "$WORK/ph3-cancel-real-$carrier.apk" \
+        >"$WORK/ph3-cancel-real-$carrier.verify" 2>&1 \
+        || { cat "$WORK/ph3-cancel-real-$carrier.verify" >&2; \
+             fail "cancel real $carrier verify"; }
+done
+python3 - "$WORK/ph3-cancel-real-activity.apk" <<'PYEOF3C' || fail "cancel real DEX assertions"
+import struct, sys, zipfile
+data = zipfile.ZipFile(sys.argv[1]).read("classes.dex")
+def u32(o):
+    return struct.unpack_from("<I", data, o)[0]
+def uleb(o):
+    r = s = 0
+    while True:
+        b = data[o]; o += 1
+        r |= (b & 0x7f) << s
+        if not b & 0x80:
+            return r, o
+        s += 7
+strings = []
+for i in range(u32(56)):
+    _, start = uleb(u32(u32(60) + 4 * i))
+    end = data.index(b"\0", start)
+    strings.append(data[start:end].decode("utf-8", "replace"))
+types = [strings[u32(u32(68) + 4 * i)] for i in range(u32(64))]
+methods = []
+for i in range(u32(88)):
+    cls, pr, name = struct.unpack_from("<HHI", data, u32(92) + 8 * i)
+    methods.append((types[cls], strings[name]))
+refs = set(methods)
+# No reference to the nonexistent upstream API.
+assert not any(cls.endswith("ItemTouchHelper;") and name == "cancel"
+               for cls, name in refs), "ItemTouchHelper.cancel ref"
+# The composed public API is referenced.
+for want in (("Landroid/view/MotionEvent;", "obtain"),
+             ("Landroidx/recyclerview/widget/RecyclerView;",
+              "dispatchTouchEvent"),
+             ("Landroidx/recyclerview/widget/ItemTouchHelper;",
+              "attachToRecyclerView")):
+    assert want in refs, want
+# Peer class (extends ItemTouchHelper$Callback, defines
+# cancelItemOperation) has real code for the cancel path
+# and the threshold overrides; 取消项目操作 invokes
+# cancelItemOperation.
+defined = {}
+for i in range(u32(96)):
+    off = u32(100) + 32 * i
+    cls_idx, acc, super_idx, _i, _s, _a, class_data, _v = \
+        struct.unpack_from("<IIIIIIII", data, off)
+    if not types[super_idx].endswith("ItemTouchHelper$Callback;"):
+        continue
+    if not class_data:
+        continue
+    o = class_data
+    sf, o = uleb(o); inf, o = uleb(o)
+    dm, o = uleb(o); vm, o = uleb(o)
+    for _ in range(sf + inf):
+        _idx, o = uleb(o); _acc, o = uleb(o)
+    for count in (dm, vm):
+        midx = 0
+        for _ in range(count):
+            diff, o = uleb(o); midx += diff
+            _acc, o = uleb(o); code_off, o = uleb(o)
+            defined[methods[midx][1]] = code_off
+for name in ("cancelItemOperation", "getSwipeThreshold",
+             "getSwipeEscapeVelocity",
+             "getSwipeVelocityThreshold", "onSelectedChanged",
+             "取消项目操作"):
+    assert defined.get(name), (name, defined.get(name))
+# Invoke refs inside 取消项目操作 must include
+# cancelItemOperation (invoke-* are 3 code units, method
+# index in the second; scan conservatively).
+code_off = defined["取消项目操作"]
+insns_size = u32(code_off + 12)
+insns = [struct.unpack_from("<H", data, code_off + 16 + 2 * i)[0]
+         for i in range(insns_size)]
+invoked = set()
+for i in range(len(insns) - 1):
+    if 0x6e <= (insns[i] & 0xff) <= 0x72:
+        invoked.add(methods[insns[i + 1]][1])
+assert "cancelItemOperation" in invoked, invoked
+print("cancel DEX: peer cancelItemOperation + thresholds "
+      "defined with code, 取消项目操作 invokes it, "
+      "MotionEvent.obtain/dispatchTouchEvent refs, "
+      "no ItemTouchHelper.cancel ref")
+PYEOF3C
+pass "取消项目操作 true implementation, dual-carrier build+verify+DEX"
 # TDR reachable: synthesised true implementation, both
 # carriers build + verify; independent DEX parse asserts the
 # TDRSender class definition, both sender method refs, and

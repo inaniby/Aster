@@ -32413,9 +32413,9 @@ static int runBuildTApk(int argc,char**argv){
         }
         if(fn.external){
             // placeholders3: a reachable leaf whose degrade
-            // failure is upstream-missing (the basic library
-            // calls an API that does not exist upstream,
-            // e.g. ItemTouchHelper.cancel()) fails closed
+            // failure is upstream-missing (the code calls an
+            // API that does not exist upstream, e.g. a direct
+            // ItemTouchHelper.cancel()) fails closed
             // naming the member and the missing API, not
             // with the generic unresolved-external text.
             // Unreachable leaves never reach here (dead-leaf

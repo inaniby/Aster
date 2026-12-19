@@ -133,7 +133,7 @@ assert network_inline == 0, network_inline
 assert (ps_consumed, ps_total) == (21, 21), (ps_consumed, ps_total)
 for line, ceilings in (
     ("code-leaf-categories", {
-        "unresolved-method": 0, "upstream-missing": 1, "unresolved-name": 0}),
+        "unresolved-method": 0, "upstream-missing": 0, "unresolved-name": 0}),
     ("code-block-categories", {
         "t-field": 0, "unresolved-method": 0,
         "unresolved-name": 0, "upstream-missing": 0,
@@ -153,7 +153,7 @@ print("79/79 placeholder %d await-sync %d prefix-suffix %d/%d"
 PYEOF
 pass "79/79 program counts"
 
-echo "== 77-file placeholder ceiling (145 -> 13 P7g -> 5 placeholder-clear) =="
+echo "== 77-file placeholder ceiling (145 -> 13 P7g -> 5 placeholder-clear -> 2 TDR+cancel true impl) =="
 PROGRAM62=$(sed -n 's/^PROGRAM62="\(.*\)"$/\1/p' tools/check-p6-an.sh)
 AN15=$(sed -n 's/^AN15="\(.*\)"$/\1/p' tools/check-p6-an.sh)
 [ -n "$PROGRAM62" ] && [ -n "$AN15" ] || fail "program list extraction"
@@ -162,9 +162,9 @@ AN15=$(sed -n 's/^AN15="\(.*\)"$/\1/p' tools/check-p6-an.sh)
     > "$WORK/program77.out" 2>&1 \
     || { cat "$WORK/program77.out" >&2; fail "lower-t --program 77"; }
 head -1 "$WORK/program77.out"
-grep -q "files=77 .*code-placeholder-external=3 .*await-sync=0 embedded-network-inline=0 prefix-suffix-consumed=21/21" \
+grep -q "files=77 .*code-placeholder-external=2 .*await-sync=0 embedded-network-inline=0 prefix-suffix-consumed=21/21" \
     "$WORK/program77.out" || fail "77 placeholder/prefix-suffix line"
-pass "77-file placeholder 5 (ceiling lowered from 13, placeholder-clear)"
+pass "77-file placeholder 2 (ceiling lowered from 13, placeholder-clear, TDR+cancel true impl)"
 
 echo "== true-library network paired-block call site =="
 cat > "$WORK/net-main.t" <<'T'

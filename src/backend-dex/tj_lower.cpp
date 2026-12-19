@@ -4320,18 +4320,20 @@ struct Compiler {
             (*lookupMembers(objectBinary, name, false));
         if (candidates.empty()) {
             // Upstream-missing API (placeholders3):
-            // 高级列表项目触摸辅助器.取消项目操作 calls
-            // touchHelper.cancel(), but ItemTouchHelper has
-            // no cancel() in the bundled recyclerview-1.2.1
-            // (verified with javap against the AAR
-            // classes.jar; no such method at all, and no
-            // public-API composition cancels an active
-            // drag/swipe: attachToRecyclerView(null) leaves
-            // mSelected/mActionState untouched). Name it
-            // upstream-missing so a reachable call fails
-            // closed by name at the APK gate; a supplied
-            // dependency that does provide cancel() resolves
-            // above and never reaches here.
+            // ItemTouchHelper has no cancel() in the bundled
+            // recyclerview-1.2.1 (verified with javap against
+            // the AAR classes.jar; only attachToRecyclerView/
+            // startDrag/startSwipe). The bundled basic
+            // library's 高级列表项目触摸辅助器.取消项目操作
+            // no longer calls it (true implementation in
+            // stdlib-t: tracked selected holder + synthetic
+            // ACTION_CANCEL dispatch + threshold guard), but
+            // a direct touchHelper.cancel() in user @code or
+            // an upstream rope-package copy still names a
+            // nonexistent API. Name it upstream-missing so a
+            // reachable call fails closed by name at the APK
+            // gate; a supplied dependency that does provide
+            // cancel() resolves above and never reaches here.
             if (name == "cancel" &&
                 objectBinary ==
                     "androidx/recyclerview/widget/"
@@ -4340,8 +4342,9 @@ struct Compiler {
                      "androidx.recyclerview.widget."
                      "ItemTouchHelper.cancel() does not exist "
                      "in the bundled recyclerview-1.2.1 "
-                     "(高级列表项目触摸辅助器.取消项目操作 "
-                     "calls a nonexistent upstream API)");
+                     "(use 高级列表项目触摸辅助器."
+                     "取消项目操作, which composes the "
+                     "public API, instead)");
             fail("unresolved-method",
                  "no method " + name + " on " + objectBinary);
         }

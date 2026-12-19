@@ -639,6 +639,18 @@
 	int swipedFlag;
 	boolean longPressDrag = true;
 	boolean itemSwipe = true;
+
+	// 取消项目操作 state. ItemTouchHelper has no cancel()
+	// in recyclerview-1.2.1 (javap on the AAR classes.jar:
+	// only attachToRecyclerView/startDrag/startSwipe) and
+	// no getter for the selected holder, so track it from
+	// onSelectedChanged, which select() calls on every
+	// selection change (touch- and programmatic-initiated).
+	ViewHolder selectedHolder;
+	int selectedState;
+	int callbackDepth;
+	boolean cancelling;
+	boolean cancelPending;
 	
 	public #cls<高级列表项目触摸辅助器>(){
 	    touchHelper = new ItemTouchHelper(this);
@@ -653,26 +665,172 @@
     }
 	
 	public boolean onMove(RecyclerView recyclerView, ViewHolder viewHolder, ViewHolder target){
-	    return #项目被拖拽(((#cls<高级适配器>.VH)viewHolder).rq, getAdapterPosition(viewHolder), ((#cls<高级适配器>.VH)target).rq, getAdapterPosition(target));
+	    callbackDepth++;
+	    try {
+	        return #项目被拖拽(((#cls<高级适配器>.VH)viewHolder).rq, getAdapterPosition(viewHolder), ((#cls<高级适配器>.VH)target).rq, getAdapterPosition(target));
+	    } finally {
+	        callbackDepth--;
+	    }
 	}
 	
 	public void onSwiped(ViewHolder viewHolder, int direction){
-	    #项目被滑动(((#cls<高级适配器>.VH)viewHolder).rq, getAdapterPosition(viewHolder), direction);
+	    callbackDepth++;
+	    try {
+	        #项目被滑动(((#cls<高级适配器>.VH)viewHolder).rq, getAdapterPosition(viewHolder), direction);
+	    } finally {
+	        callbackDepth--;
+	    }
 	}
 	
 	public void onSelectedChanged(ViewHolder viewHolder, int actionState) {
+	    selectedHolder = viewHolder;
+	    selectedState = actionState;
         super.onSelectedChanged(viewHolder, actionState);
-		if(viewHolder != null) #项目状态改变(((#cls<高级适配器>.VH)viewHolder).rq, getAdapterPosition(viewHolder), actionState);
+	    callbackDepth++;
+	    try {
+		    if(viewHolder != null) #项目状态改变(((#cls<高级适配器>.VH)viewHolder).rq, getAdapterPosition(viewHolder), actionState);
+	    } finally {
+	        callbackDepth--;
+	    }
     }
 	
 	public void clearView(RecyclerView recyclerView, ViewHolder viewHolder) {
 	    super.clearView(recyclerView, viewHolder);
-        #项目操作结束(((#cls<高级适配器>.VH)viewHolder).rq, getAdapterPosition(viewHolder));
+	    callbackDepth++;
+	    try {
+            #项目操作结束(((#cls<高级适配器>.VH)viewHolder).rq, getAdapterPosition(viewHolder));
+	    } finally {
+	        callbackDepth--;
+	    }
     }
 
     public void onChildDraw(android.graphics.Canvas c, RecyclerView recyclerView, ViewHolder viewHolder, float dX, float dY, int actionState, boolean isCurrentlyActive) {
         super.onChildDraw(c, recyclerView, viewHolder, dX, dY, actionState, isCurrentlyActive);
-		#项目操作中(((#cls<高级适配器>.VH)viewHolder).rq, getAdapterPosition(viewHolder),dX,dY,actionState,isCurrentlyActive);
+	    callbackDepth++;
+	    try {
+		    #项目操作中(((#cls<高级适配器>.VH)viewHolder).rq, getAdapterPosition(viewHolder),dX,dY,actionState,isCurrentlyActive);
+	    } finally {
+	        callbackDepth--;
+	    }
+	}
+
+	// While cancelling, make swipe dismissal impossible:
+	// select(null, IDLE) consults these three Callback
+	// thresholds (swipeIfNecessary -> checkHorizontalSwipe/
+	// checkVerticalSwipe in the AAR bytecode), so returning
+	// MAX_VALUE during the synthetic ACTION_CANCEL below
+	// means the item always recovers to its place and
+	// 项目被滑动 never fires for a cancel, even past the
+	// swipe threshold or with escape velocity. Outside a
+	// cancel these are exactly the upstream defaults.
+	public float getSwipeThreshold(ViewHolder viewHolder) {
+	    return cancelling ? Float.MAX_VALUE : super.getSwipeThreshold(viewHolder);
+	}
+
+	public float getSwipeEscapeVelocity(float defaultValue) {
+	    return cancelling ? Float.MAX_VALUE : super.getSwipeEscapeVelocity(defaultValue);
+	}
+
+	public float getSwipeVelocityThreshold(float defaultValue) {
+	    return cancelling ? Float.MAX_VALUE : super.getSwipeVelocityThreshold(defaultValue);
+	}
+
+	// True implementation of 取消项目操作 (the basic library
+	// called touchHelper.cancel(), which does not exist
+	// upstream). Composition of public API + tracked state:
+	// dispatch a synthetic ACTION_CANCEL to the RecyclerView.
+	// Verified against the recyclerview-1.2.1 bytecode:
+	// touch-initiated drag/swipe has the helper registered
+	// as RecyclerView's intercepting OnItemTouchListener, so
+	// onTouchEvent(ACTION_CANCEL) clears the velocity
+	// tracker and calls select(null, ACTION_STATE_IDLE);
+	// programmatic startDrag/startSwipe has no intercepting
+	// listener, so RecyclerView.dispatchToOnItemTouchListeners
+	// routes the non-DOWN event to findIntercepting..., and
+	// the helper listener's onInterceptTouchEvent
+	// ACTION_CANCEL branch calls select(null, IDLE)
+	// unconditionally. Either way upstream runs the recover
+	// animation back to place and then clearView (firing
+	// 项目操作结束), exactly like a system cancel; already
+	// applied onMove swaps are not undone, also as upstream.
+	// Idle (nothing selected, or never attached) is a no-op,
+	// so a running recover animation is left alone.
+	public void cancelItemOperation() {
+	    if (selectedHolder == null || #列表 == null) return;
+	    final RecyclerView rv = #列表.getView();
+	    if (rv == null) return;
+	    // Never cancel reentrantly from inside a Callback event
+	    // (onChildDraw runs inside the decoration draw loop,
+	    // where select() would mutate the recover-animation
+	    // list being iterated) or off the UI thread: post it.
+	    if (callbackDepth > 0 || android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+	        if (cancelPending) return;
+	        cancelPending = true;
+	        rv.post(new Runnable() {
+	            public void run() {
+	                cancelPending = false;
+	                cancelItemOperation();
+	            }
+	        });
+	        return;
+	    }
+	    cancelling = true;
+	    try {
+	        long now = android.os.SystemClock.uptimeMillis();
+	        android.view.MotionEvent cancel = android.view.MotionEvent.obtain(now, now, android.view.MotionEvent.ACTION_CANCEL, 0, 0, 0);
+	        try {
+	            rv.dispatchTouchEvent(cancel);
+	        } finally {
+	            cancel.recycle();
+	        }
+	    } finally {
+	        cancelling = false;
+	    }
+	    if (selectedHolder == null) return;
+	    // The synthetic cancel did not reach the helper (e.g.
+	    // RecyclerView layout suppressed, or an earlier
+	    // OnItemTouchListener intercepted it first). Fall back
+	    // to replacing the helper: attachToRecyclerView(null)
+	    // alone leaves mSelected/mActionState set (destroyCallbacks
+	    // never clears them), so discard the old helper and
+	    // attach a fresh one, then animate the item back and
+	    // clearView it. No 项目被滑动 on this path either.
+	    final ViewHolder holder = selectedHolder;
+	    final int state = selectedState;
+	    selectedHolder = null;
+	    selectedState = ItemTouchHelper.ACTION_STATE_IDLE;
+	    touchHelper.attachToRecyclerView(null);
+	    touchHelper = new ItemTouchHelper(this);
+	    touchHelper.attachToRecyclerView(rv);
+	    final android.view.View itemView = holder.itemView;
+	    itemView.setPressed(false);
+	    final float tx = itemView.getTranslationX();
+	    final float ty = itemView.getTranslationY();
+	    if ((tx == 0 && ty == 0) || !itemView.isAttachedToWindow()) {
+	        clearView(rv, holder);
+	        return;
+	    }
+	    final boolean[] cleared = new boolean[1];
+	    itemView.animate().translationX(0).translationY(0)
+	        .setDuration(getAnimationDuration(rv, state, tx, ty))
+	        .setListener(new android.animation.Animator.AnimatorListener() {
+	            public void onAnimationStart(android.animation.Animator animation) {
+	            }
+	            public void onAnimationEnd(android.animation.Animator animation) {
+	                if (!cleared[0]) {
+	                    cleared[0] = true;
+	                    clearView(rv, holder);
+	                }
+	            }
+	            public void onAnimationCancel(android.animation.Animator animation) {
+	                if (!cleared[0]) {
+	                    cleared[0] = true;
+	                    clearView(rv, holder);
+	                }
+	            }
+	            public void onAnimationRepeat(android.animation.Animator animation) {
+	            }
+	        }).start();
 	}
 	
 	public void attachToRecyclerView(#cls<高级列表框> rv){
@@ -710,9 +868,9 @@
 		code touchHelper.startSwipe(#列表.getView().findViewHolderForAdapterPosition(#索引));
 	结束 方法
 	
-	//取消正在进行的 拖动或滑动 操作
+	//取消正在进行的 拖动或滑动 操作（项目回到原位，不触发 项目被滑动；无进行中操作时无效果）
 	方法 取消项目操作()
-		code touchHelper.cancel();
+		code cancelItemOperation();
 	结束 方法
 	
 	//交换项目视图(适配器)
