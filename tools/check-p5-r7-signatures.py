@@ -195,7 +195,7 @@ def main():
               % (c_name, len(ae)))
     carrier = open(a.carrier).read()
     declared = dict(re.findall(
-        r'nativeMethod\("(\w+)",\s*"([^"]+)"\)', carrier))
+        r'nativeMethod\(\s*"(\w+)",\s*"([^"]+)"\s*\)', carrier))
     declared.update(re.findall(
         r'"(nativeOn\w+)",\s*"(\([^"]+)"\)\)', carrier))
     ast_by_name = {}

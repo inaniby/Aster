@@ -224,20 +224,6 @@ static void checkCarrier(bool nativeWindow) {
         {"nj", "(J)V"},
     };
     CHECK(activity.methods.size() == 39, "activity method count");
-    // nr (RegisterNatives bootstrap) runs in onCreate after
-    // loadLibrary and before n0, on either carrier.
-    const DexMethod* onCreate =
-        findMethod(activity, "onCreate", "(Landroid/os/Bundle;)V");
-    CHECK(onCreate != nullptr, "onCreate present");
-    if (onCreate) {
-        std::vector<std::string> names = fixupNames(*onCreate);
-        size_t nrAt = names.size(), n0At = names.size();
-        for (size_t i = 0; i < names.size(); ++i) {
-            if (names[i] == "nr") nrAt = i;
-            if (names[i] == "n0") n0At = i;
-        }
-        CHECK(nrAt < n0At, "onCreate calls nr before n0");
-    }
     // P5c HAL: Runnable (Handler.post wake-up) + Choreographer
     // frame callback (安卓窗口 presentation), in that order.
     CHECK(activity.interfaces.size() == 2 &&
@@ -279,14 +265,16 @@ static void checkCarrier(bool nativeWindow) {
               native->code.empty(),
           "native declaration shape");
 
-    // onCreate call order per carrier.
+    // onCreate call order per carrier: nr (RegisterNatives
+    // bootstrap) runs right after loadLibrary, before
+    // super/onInit/n0 can reach a bound native.
     const DexMethod* onCreate =
         findMethod(activity, "onCreate", "(Landroid/os/Bundle;)V");
     std::vector<std::string> names = fixupNames(*onCreate);
     if (!nativeWindow) {
         CHECK(names == std::vector<std::string>(
-                           {"greeting", "loadLibrary", "onCreate",
-                            "onInit", "n0"}),
+                           {"greeting", "loadLibrary", "nr",
+                            "onCreate", "onInit", "n0"}),
               "安卓窗口 onCreate order");
         CHECK(onCreate->registersSize == 3 && onCreate->insSize == 2 &&
                   onCreate->outsSize == 2,
@@ -295,7 +283,7 @@ static void checkCarrier(bool nativeWindow) {
         CHECK(names == std::vector<std::string>(
                            {"onCreate", "getWindow", "takeSurface",
                             "takeInputQueue", "greeting", "loadLibrary",
-                            "onInit", "n0"}),
+                            "nr", "onInit", "n0"}),
               "安卓原生窗口 onCreate order");
         CHECK(onCreate->registersSize == 4 && onCreate->insSize == 2 &&
                   onCreate->outsSize == 2,

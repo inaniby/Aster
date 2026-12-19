@@ -161,6 +161,7 @@ OLD_NO_ATTACHBASE=0
 OLD_NO_SIZENEXT=0
 OLD_NO_SQUEEZE=0
 OLD_NO_SQUEEZE_B=0
+OLD_NO_NR=0
 if [ -n "${ASTER_OLD:-}" ]; then
     if ! "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--no-gc-sections"; then
         OLD_NO_NATIVE_GC=1
@@ -341,6 +342,11 @@ if [ -n "${ASTER_OLD:-}" ]; then
     # string is the capability probe.
     if ! grep -aq "pkg-deflate-v3" "$ASTER_OLD"; then
         OLD_NO_SQUEEZE_B=1
+    fi
+    # Carrier nr registration (section 40, 2026-12-19): the
+    # verifier diagnostic string is the capability probe.
+    if ! grep -aq "carrier nr registration" "$ASTER_OLD"; then
+        OLD_NO_NR=1
     fi
 fi
 
@@ -588,9 +594,10 @@ for carrier in activity native; do
         || fail "probe $carrier internal vtable exported"
     # Volume3: the activity carrier no longer exports the dead
     # ANativeActivity_onCreate stub; the native carrier keeps
-    # it. Default-events round 2 adds the nj (onInit) root to
-    # both carriers: activity 21, native 22.
-    if [ "$carrier" = native ]; then roots=22; else roots=21; fi
+    # it. The nr bootstrap is the only Java_ root (it binds
+    # n0..nj by RegisterNatives): activity 2 (JNI_OnLoad+nr),
+    # native 3 (+ANativeActivity_onCreate).
+    if [ "$carrier" = native ]; then roots=3; else roots=2; fi
     grep -q "exports restricted to $roots platform entry" \
         "$WORK/probe-$carrier.out" \
         || fail "probe $carrier export restriction line missing"
@@ -609,9 +616,9 @@ for carrier in activity native; do
         || { cat "$WORK/probe-$carrier-exportall.probe"; fail "probe $carrier dead thunks kept"; }
     grep -q "^count vtable_value 1$" "$WORK/probe-$carrier-exportall.probe" \
         || fail "probe $carrier dead vtable kept"
-    grep -q "^count Java_ 20$" "$WORK/probe-$carrier.probe" \
+    grep -q "^count Java_ 1$" "$WORK/probe-$carrier.probe" \
         || fail "probe $carrier Java_ roots incomplete"
-    grep -q "Java_com_example_gc_1probe_TieDirectActivity_na" \
+    grep -q "Java_com_example_gc_1probe_TieDirectActivity_nr" \
         "$WORK/probe-$carrier.probe" \
         || fail "probe $carrier JNI underscore escaping wrong"
     if [ "$carrier" = native ]; then
@@ -1886,8 +1893,8 @@ fi
 # cleanup (receiver unregister, JS release) sit behind weak
 # slots re-armed by their creation surfaces; the probe package
 # has none of those surfaces, so the impls prune while the DEX
-# overrides, native declarations, all eleven Java_ exports and
-# the permission/uiResume/key entries stay. The UI handler is
+# overrides, native declarations, the nr Java_ export and the
+# permission/uiResume/key register entries stay. The UI handler is
 # created lazily on first use, so its construction prunes with
 # the task UI-wake path. Peer binary names are the short
 # P<base36 depth><6 hex> form. Rodata string dedup also covers
@@ -1902,12 +1909,24 @@ for h in td_on_touch_event_impl td_on_activity_result_impl \
     grep -q "$h" "$WORK/probe-activity.out" \
         || fail "R5 weak-pruned list missing $h"
 done
-for m in n5 n9 \
-         n4 n3 \
-         n6 n7; do
-    grep -q "TieDirectActivity_$m" "$WORK/probe-activity.probe" \
-        || fail "R5 carrier entry $m missing from dynsym"
-done
+grep -q "TieDirectActivity_nr" "$WORK/probe-activity.probe" \
+    || fail "R5 carrier nr export missing from dynsym"
+python3 - "$WORK/probe-activity.apk" <<'PYEOF'
+import sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+so = z.read([n for n in z.namelist() if n.endswith(".so")][0])
+# Conservative carrier surface: permission/uiResume/key and
+# the weak-slotted touch/result/task natives all stay in
+# nr's RegisterNatives blob even with no creation surface.
+for pair in (b"n5\0(JI[Ljava/lang/String;[I)V\0",
+             b"n9\0()V\0",
+             b"n4\0(JLandroid/view/KeyEvent;)Z\0",
+             b"n3\0(JLandroid/view/MotionEvent;)Z\0",
+             b"n6\0(JIILandroid/content/Intent;)V\0",
+             b"n7\0(JIJ)V\0"):
+    assert pair in so, pair
+print("R5 nr blob entries ok")
+PYEOF
 python3 - "$WORK/probe-activity.apk" "$WORK/probe-debuglog.apk" <<'PYEOF'
 import sys, zipfile
 def so(path):
@@ -4162,7 +4181,11 @@ print("needed", ",".join(sorted(needed)))
 print("liblog_needed", 1 if "liblog.so" in needed else 0)
 print("dead_entry", 1 if b"ANativeActivity_onCreate" in so else 0)
 print("long_native", 1 if b"nativeOnStart" in so + dex else 0)
-print("short_native", 1 if b"TieDirectActivity_n1" in so else 0)
+# nr bootstrap: the only TieDirectActivity_n* export name left
+# in the .so is nr; n1 rides the RegisterNatives blob as a
+# bare name, so its long export form must be absent.
+print("short_native", 1 if b"TieDirectActivity_nr" in so else 0)
+print("n1_export", 1 if b"TieDirectActivity_n1" in so else 0)
 print("peer_long", 1 if b"peer/P" in dex else 0)
 print("peer_short", 1 if b"/p/P" in dex else 0)
 print("runnable_long", 1 if b"P7Runnable" in dex else 0)
@@ -4230,6 +4253,7 @@ assert f["created_by"] == 0, f
 assert f["liblog_needed"] == 0, f
 assert f["dead_entry"] == 0, f
 assert f["long_native"] == 0 and f["short_native"] == 1, f
+assert f["n1_export"] == 0, f
 assert f["peer_long"] == 0 and f["peer_short"] == 1, f
 assert f["runnable_long"] == 0, f
 assert f["activity_relative"] == 1, f
@@ -4613,8 +4637,28 @@ static void *new_object_a(void *e, void *c, void *m, void *a) {
     (void)e; (void)m; (void)a;
     return mkobj("newobj", ((struct Obj *)c)->name);
 }
+/* ART simulation for the nr bootstrap: capture every
+ * RegisterNatives table; carrier handlers are then resolved
+ * from the captured entries by name, exactly as ART binds
+ * them after onCreate calls nr. */
+struct NativeEntry { const char *name; const char *sig; void *fn; };
+static struct NativeEntry native_entries[128];
+static int native_entry_count;
 static int register_natives(void *e, void *c, void *m, int n) {
-    (void)e; (void)c; (void)m; (void)n; return 0;
+    (void)e; (void)c;
+    struct NativeEntry *entries = m;
+    for (int i = 0; i < n && native_entry_count < 128; i++) {
+        native_entries[native_entry_count++] = entries[i];
+        fprintf(stderr, "REGISTERED %s %s\n",
+                entries[i].name, entries[i].sig);
+    }
+    return 0;
+}
+static void *lookup_native(const char *name) {
+    for (int i = 0; i < native_entry_count; i++)
+        if (strcmp(native_entries[i].name, name) == 0)
+            return native_entries[i].fn;
+    return NULL;
 }
 static int get_vm(void *e, void **out) {
     (void)e; *out = &vm_ptr; return 0;
@@ -4717,13 +4761,22 @@ int main(int argc, char **argv) {
         if (ana) ana(ana_struct, NULL, 0);
     }
     char sym[256];
-    snprintf(sym, sizeof sym, "Java_%s_TieDirectActivity_nj", pkg);
+    /* onCreate order: loadLibrary -> nr -> super -> onInit
+     * (nj) -> n0. nr is the only Java_ lookup; the rest
+     * resolve from its RegisterNatives table. */
+    snprintf(sym, sizeof sym, "Java_%s_TieDirectActivity_nr", pkg);
+    typedef void (*nr_fn)(void *, void *);
+    nr_fn nr = (nr_fn)dlsym(h, sym);
+    if (!nr) {
+        fprintf(stderr, "NR MISSING %s\n", sym);
+        return 1;
+    }
+    nr(&env_ptr, clazz);
     typedef void (*nj_fn)(void *, void *, long);
-    nj_fn nj = (nj_fn)dlsym(h, sym);
+    nj_fn nj = (nj_fn)lookup_native("nj");
     if (nj) nj(&env_ptr, clazz, 0);
-    snprintf(sym, sizeof sym, "Java_%s_TieDirectActivity_n0", pkg);
     typedef void (*n0_fn)(void *, void *, void *);
-    n0_fn n0 = (n0_fn)dlsym(h, sym);
+    n0_fn n0 = (n0_fn)lookup_native("n0");
     if (n0) n0(&env_ptr, clazz, activity);
     typedef int (*nh_fn)(void *, void *, long, void *);
     typedef int (*nf_fn)(void *, void *, long);
@@ -4731,17 +4784,13 @@ int main(int argc, char **argv) {
     void *menu = mkobj("menu", "Menu");
     void *item = mkobj("menuitem", "MenuItem");
     void *intent = mkobj("intent", "Intent");
-    snprintf(sym, sizeof sym, "Java_%s_TieDirectActivity_nh", pkg);
-    nh_fn nh = (nh_fn)dlsym(h, sym);
+    nh_fn nh = (nh_fn)lookup_native("nh");
     if (nh) nh(&env_ptr, clazz, 0, menu);
-    snprintf(sym, sizeof sym, "Java_%s_TieDirectActivity_ni", pkg);
-    nh_fn ni = (nh_fn)dlsym(h, sym);
+    nh_fn ni = (nh_fn)lookup_native("ni");
     if (ni) ni(&env_ptr, clazz, 0, item);
-    snprintf(sym, sizeof sym, "Java_%s_TieDirectActivity_nf", pkg);
-    nf_fn nf = (nf_fn)dlsym(h, sym);
+    nf_fn nf = (nf_fn)lookup_native("nf");
     if (nf) fprintf(stderr, "BACK ret=%d\n", nf(&env_ptr, clazz, 0));
-    snprintf(sym, sizeof sym, "Java_%s_TieDirectActivity_n6", pkg);
-    n6_fn n6 = (n6_fn)dlsym(h, sym);
+    n6_fn n6 = (n6_fn)lookup_native("n6");
     if (n6) n6(&env_ptr, clazz, 0, 3, -1, intent);
     return 0;
 }
@@ -4832,6 +4881,16 @@ DE2_C_EOF
         done
         grep -q "BACK ret=1" "$WORK/de2-$carrier.log" \
             || fail "default2probe $carrier back handler not handled"
+        # nr registered the whole carrier surface before
+        # dispatch: back, permission, uiResume included.
+        for reg in "REGISTERED nf (J)Z" \
+                   "REGISTERED n5 (JI[Ljava/lang/String;[I)V" \
+                   "REGISTERED n9 ()V" \
+                   "REGISTERED n0 (Landroid/app/Activity;)V"; do
+            grep -qF "$reg" "$WORK/de2-$carrier.log" \
+                || { cat "$WORK/de2-$carrier.log"; \
+                     fail "default2probe $carrier nr did not register $reg"; }
+        done
     done
     de2_run "$WORK/default2probe2-dispatch-unzip/lib/arm64-v8a/libdefault2probe2.so" \
         com_example_default2probe2 \
@@ -5357,6 +5416,179 @@ if [ -n "${ASTER_OLD:-}" ] && [ "$OLD_NO_SQUEEZE_B" -eq 1 ]; then
     [ "$new_size" -lt "$old_size" ] \
         || fail "size-squeeze-b package not smaller ($new_size >= $old_size)"
     pass "old binary: shapes present, larger package ($old_size -> $new_size) (old-fail)"
+fi
+
+# ---- 40. Carrier nr registration (size-20261219d) ----
+# Independent byte probe (ZIP + ELF dynsym + DEX class_data,
+# from the format specs): nr is the only Java_ export, the
+# DEX carrier declares nr()V plus n0..nj, and every bound
+# native's name/signature pair rides the .so blob that nr
+# feeds RegisterNatives. The pre-nr package shape (twenty
+# Java_ exports, no nr) fails the new verifier by name.
+cat > "$WORK/nrprobe.py" <<'NR_EOF'
+import struct, sys, zipfile
+
+path, mode = sys.argv[1], sys.argv[2]
+z = zipfile.ZipFile(path)
+so = z.read([n for n in z.namelist() if n.endswith(".so")][0])
+dex = z.read("classes.dex")
+
+# ELF64 dynsym defined names.
+assert so[:4] == b"\x7fELF" and so[4] == 2
+shoff = struct.unpack_from("<Q", so, 0x28)[0]
+shentsize, shnum, shstrndx = struct.unpack_from("<HHH", so, 0x3a)
+def sh(i):
+    return struct.unpack_from("<IIQQQQIIQQ", so, shoff + i * shentsize)
+strsh = sh(shstrndx)
+shstr = so[strsh[4]:strsh[4] + strsh[5]]
+def shname(i):
+    o = sh(i)[0]
+    return shstr[o:shstr.index(b"\0", o)].decode()
+defined = []
+for i in range(shnum):
+    if shname(i) != ".dynsym":
+        continue
+    _, _, _, _, off, size, link, _, _, entsize = sh(i)
+    stroff = sh(link)[4]
+    for j in range(size // entsize):
+        name_off, info, _, shndx = struct.unpack_from(
+            "<IBBH", so, off + j * entsize)
+        if shndx == 0 or name_off == 0:
+            continue
+        e = so.index(b"\0", stroff + name_off)
+        defined.append(so[stroff + name_off:e].decode())
+java = sorted(d for d in defined if d.startswith("Java_"))
+nr_exports = [d for d in java if d.endswith("_TieDirectActivity_nr")]
+old_exports = [d for d in java
+               if "_TieDirectActivity_n" in d
+               and not d.endswith("_TieDirectActivity_nr")]
+
+# DEX carrier class native methods.
+def u32(o):
+    return struct.unpack_from("<I", dex, o)[0]
+def uleb(o):
+    r = s = 0
+    while True:
+        b = dex[o]; o += 1
+        r |= (b & 0x7f) << s
+        if not b & 0x80:
+            return r, o
+        s += 7
+sids_off, tids_off = u32(0x3c), u32(0x44)
+pids_off, mids_off = u32(0x4c), u32(0x5c)
+cdefs_size, cdefs_off = u32(0x60), u32(0x64)
+def string(i):
+    o = u32(sids_off + 4 * i)
+    _, o = uleb(o)
+    return dex[o:dex.index(b"\0", o)].decode()
+def type_name(i):
+    return string(u32(tids_off + 4 * i))
+def proto(i):
+    shorty, ret, params = struct.unpack_from(
+        "<III", dex, pids_off + 12 * i)
+    ps = ""
+    if params:
+        n = struct.unpack_from("<I", dex, params)[0]
+        ps = "".join(type_name(struct.unpack_from(
+            "<H", dex, params + 4 + 2 * k)[0]) for k in range(n))
+    return "(" + ps + ")" + type_name(ret)
+def method(i):
+    cls, pr, name = struct.unpack_from("<HHI", dex, mids_off + 8 * i)
+    return type_name(cls), string(name), proto(pr)
+natives = {}
+for ci in range(cdefs_size):
+    o = cdefs_off + 32 * ci
+    class_idx = u32(o)
+    if not type_name(class_idx).endswith("/TieDirectActivity;"):
+        continue
+    data_off = u32(o + 24)
+    assert data_off
+    p = data_off
+    static_n, p = uleb(p)
+    inst_n, p = uleb(p)
+    direct_n, p = uleb(p)
+    virtual_n, p = uleb(p)
+    for _ in range(static_n + inst_n):
+        _, p = uleb(p); _, p = uleb(p)
+    idx = 0
+    for _ in range(direct_n + virtual_n):
+        diff, p = uleb(p); idx += diff
+        access, p = uleb(p)
+        _, p = uleb(p)
+        if access & 0x100:  # ACC_NATIVE
+            _, name, sig = method(idx)
+            natives[name] = sig
+print("nr_exports", len(nr_exports), "old_exports",
+      len(old_exports), "dex_natives", len(natives))
+if mode == "new":
+    assert len(nr_exports) == 1, java
+    assert old_exports == [], old_exports
+    assert natives.get("nr") == "()V", natives
+    bound = {k: v for k, v in natives.items() if k != "nr"}
+    assert len(bound) == 19, sorted(bound)
+    for name, sig in sorted(bound.items()):
+        pair = name.encode() + b"\0" + sig.encode() + b"\0"
+        assert pair in so, (name, sig)
+else:
+    assert len(nr_exports) == 0, nr_exports
+    assert len(old_exports) == 20, old_exports
+    assert "nr" not in natives, natives
+print("nrprobe", mode, "ok")
+NR_EOF
+for carrier in activity native; do
+    python3 "$WORK/nrprobe.py" \
+        "$WORK/default2probe-$carrier.apk" new \
+        || fail "nr registration probe $carrier"
+done
+pass "nr registration: single Java_ export, DEX nr()V, blob pairs for n0..nj (both carriers)"
+if [ -n "${ASTER_OLD:-}" ] && [ "$OLD_NO_NR" -eq 1 ]; then
+    "$ASTER_OLD" build-t-apk --carrier activity \
+        --placeholder-externals --runtime-dir "$REPO/src/runtime" \
+        --package com.example.default2probe --label default2probe \
+        --so-name default2probe $STDLIB79 \
+        "$WORK/default2probe.t" \
+        -o "$WORK/default2probe-nr-old.apk" \
+        > "$WORK/default2probe-nr-old.out" 2>&1 \
+        || { cat "$WORK/default2probe-nr-old.out"; \
+             fail "old nr probe build"; }
+    python3 "$WORK/nrprobe.py" \
+        "$WORK/default2probe-nr-old.apk" old \
+        || fail "old package lacks the pre-nr shape (old-fail)"
+    if "$ASTER" verify-t-apk "$WORK/default2probe-nr-old.apk" \
+            > "$WORK/default2probe-nr-old.verify" 2>&1; then
+        fail "new verifier passed pre-nr package"
+    fi
+    grep -q "dead carrier native exports" \
+        "$WORK/default2probe-nr-old.verify" \
+        || fail "old package not failed by dead carrier exports"
+    # Size leg on the template shape (the default2probe
+    # handler-rich shape is a wash within certificate
+    # variance; the template is the measured win).
+    cat > "$WORK/nrtemplate.t" <<'NR_T_EOF'
+类 启动窗口 : 窗口
+	事件 启动窗口:创建完毕()
+		弹出提示([[你好，结绳！]], 真)
+	结束 事件
+结束 类
+NR_T_EOF
+    for leg in new old; do
+        if [ "$leg" = new ]; then bin="$ASTER"; else bin="$ASTER_OLD"; fi
+        "$bin" build-t-apk --carrier activity \
+            --placeholder-externals \
+            --runtime-dir "$REPO/src/runtime" \
+            --package com.example.nrtemplate \
+            --label nrtemplate --so-name nrtemplate \
+            $STDLIB79 "$WORK/nrtemplate.t" \
+            -o "$WORK/nrtemplate-$leg.apk" \
+            > "$WORK/nrtemplate-$leg.out" 2>&1 \
+            || { cat "$WORK/nrtemplate-$leg.out"; \
+                 fail "nr template $leg build"; }
+    done
+    new_size=$(wc -c < "$WORK/nrtemplate-new.apk")
+    old_size=$(wc -c < "$WORK/nrtemplate-old.apk")
+    [ "$new_size" -lt "$old_size" ] \
+        || fail "nr template package not smaller ($new_size >= $old_size)"
+    pass "old binary: twenty Java_ exports, verifier FAILs by name, template larger ($old_size -> $new_size) (old-fail)"
 fi
 
 echo "ALL PASS: check-gc-sections"

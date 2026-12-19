@@ -20,7 +20,9 @@ python3 "$REPO/tools/check-p5-r7-signatures.py" \
   --carrier "$REPO/src/backend-dex/carrier.cpp" \
   --jar "$JAR"
 # Mutation regression: corrupt one signature, checker must fail named.
-sed 's/(JI\[Ljava\/lang\/String;\[I)V/(JI[Ljava\/lang\/String;[J)V/' \
+# (n5 left the .ast table for the nr bootstrap; mutate the
+# broadcast n8 signature instead.)
+sed 's/(JLjava\/lang\/String;Landroid\/content\/Intent;)V/(JLjava\/lang\/String;Landroid\/content\/Intent;)I/' \
   "$REPO/src/runtime/td_runtime_r7.ast" > "$WORK/mutated.ast"
 if python3 "$REPO/tools/check-p5-r7-signatures.py" \
     --ast "$WORK/mutated.ast" \
@@ -29,9 +31,9 @@ if python3 "$REPO/tools/check-p5-r7-signatures.py" \
     --jar "$JAR" > "$WORK/mutation.out" 2>&1; then
   echo "FAIL: mutated signature was accepted"; exit 1
 fi
-grep -q "n5" "$WORK/mutation.out" || {
+grep -q "n8" "$WORK/mutation.out" || {
   echo "FAIL: mutation not named"; cat "$WORK/mutation.out"; exit 1; }
-echo "  mutation (permission sig [I->[J) rejected and named"
+echo "  mutation (broadcast sig V->I) rejected and named"
 
 echo "== exported symbols (nm, td_runtime.h R7 subset) =="
 for sym in td_register_carrier_natives td_register_natives_for_class \
