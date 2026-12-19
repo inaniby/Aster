@@ -17,6 +17,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <set>
 #include <sstream>
@@ -13153,6 +13154,9 @@ struct SegDriver {
     TLowerRecorder recorder;
     std::unordered_map<std::string, const TClassDecl*>
         declByName;
+    // segApply's per-segment/per-op chrono calls only run
+    // when the timing report will print (2026-12-19 energy2).
+    bool timing = std::getenv("ASTER_SEG_TIMING") != nullptr;
     double applyPoolsMs = 0, applyMovesMs = 0;
     double applyRegisterMs = 0, applyRestMs = 0;
     double applyNewClassMs = 0, applyStructMs = 0;
@@ -13167,6 +13171,9 @@ struct SegDriver {
         return false;
     }
     bool stepAffected(const TLowerSegment& prev) const {
+        // Hot replay: nothing changed, skip the set probes
+        // over every owner/delta/new-class (2026-12-19 energy2).
+        if (!changed || changed->empty()) return false;
         if (classChanged(prev.owner)) return true;
         for (const auto& d : prev.classDeltas)
             if (classChanged(d.name)) return true;
@@ -13186,7 +13193,12 @@ void segAppendMoved(std::vector<T>& dst, std::vector<T>& src) {
 void segApply(TLoweringContext& ctx, SegDriver& driver,
               TLowerSegment& seg) {
     TLoweringResult& r = ctx.result;
-    auto applyT0 = std::chrono::steady_clock::now();
+    using SegClock = std::chrono::steady_clock;
+    auto segNow = [&] {
+        return driver.timing ? SegClock::now()
+                             : SegClock::time_point{};
+    };
+    auto applyT0 = segNow();
     std::array<size_t, 9> begin = segResultSizes(r);
     // Name/string pools first (read slices before moving them).
     for (const auto& fn : seg.functions)
@@ -13197,7 +13209,7 @@ void segApply(TLoweringContext& ctx, SegDriver& driver,
             ctx.stringGlobals[segStringValue(g)] = g.name;
     }
     for (const auto& note : seg.notes) ctx.notesSeen.insert(note);
-    auto applyT1 = std::chrono::steady_clock::now();
+    auto applyT1 = segNow();
     driver.applyPoolsMs += std::chrono::duration<double,
         std::milli>(applyT1 - applyT0).count();
     segAppendMoved(r.functions, seg.functions);
@@ -13209,7 +13221,7 @@ void segApply(TLoweringContext& ctx, SegDriver& driver,
     segAppendMoved(r.codeLeaves, seg.codeLeaves);
     segAppendMoved(r.notes, seg.notes);
     segAppendMoved(r.embeddedInline, seg.embeddedInline);
-    auto applyT2 = std::chrono::steady_clock::now();
+    auto applyT2 = segNow();
     driver.applyMovesMs += std::chrono::duration<double,
         std::milli>(applyT2 - applyT1).count();
     r.methodCount += seg.methodDelta;
@@ -13247,12 +13259,12 @@ void segApply(TLoweringContext& ctx, SegDriver& driver,
             slot.push_back(std::move(stmt));
     }
     seg.layoutAdds.clear();
-    auto applyT3 = std::chrono::steady_clock::now();
+    auto applyT3 = segNow();
     driver.applyRestMs += std::chrono::duration<double,
         std::milli>(applyT3 - applyT2).count();
     // Registrations and struct writes in recording order.
     for (const auto& op : seg.applyOrder) {
-        auto opT0 = std::chrono::steady_clock::now();
+        auto opT0 = segNow();
         if (op.first == 'n') {
             if (op.second >= seg.newClasses.size())
                 segFail("segment new-class index");
@@ -13266,7 +13278,7 @@ void segApply(TLoweringContext& ctx, SegDriver& driver,
             if (ctx.classes.count(nc.registryName)) {
                 driver.applyNewClassMs +=
                     std::chrono::duration<double, std::milli>(
-                        std::chrono::steady_clock::now() - opT0)
+                        segNow() - opT0)
                         .count();
                 continue;
             }
@@ -13285,7 +13297,7 @@ void segApply(TLoweringContext& ctx, SegDriver& driver,
                               ->instantiationSnapshotsApplied;
                     driver.applyNewClassMs +=
                         std::chrono::duration<double, std::milli>(
-                            std::chrono::steady_clock::now() -
+                            segNow() -
                             opT0)
                             .count();
                     continue;
@@ -13338,7 +13350,7 @@ void segApply(TLoweringContext& ctx, SegDriver& driver,
                 r.embeddedForms[i].second = formCounts[i];
             driver.applyNewClassMs +=
                 std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now() - opT0)
+                    segNow() - opT0)
                     .count();
         } else if (op.first == 'w') {
             if (op.second >= seg.structWrites.size())
@@ -13364,10 +13376,10 @@ void segApply(TLoweringContext& ctx, SegDriver& driver,
         if (op.first != 'n')
             driver.applyStructMs +=
                 std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now() - opT0)
+                    segNow() - opT0)
                     .count();
     }
-    auto applyT4 = std::chrono::steady_clock::now();
+    auto applyT4 = segNow();
     for (const auto& d : seg.classDeltas) {
         auto it = ctx.classes.find(d.name);
         if (it == ctx.classes.end())
@@ -13379,7 +13391,7 @@ void segApply(TLoweringContext& ctx, SegDriver& driver,
         it->second.vtableSid = d.vtableSid;
         it->second.vtableGlobal = d.vtableGlobal;
     }
-    auto applyT4b = std::chrono::steady_clock::now();
+    auto applyT4b = segNow();
     // Embedded-pair delta merge (see t_lowering.h).
     for (auto& kv : seg.embeddedOpenPairs)
         ctx.embeddedOpenPairs[kv.first] = std::move(kv.second);
@@ -13391,7 +13403,7 @@ void segApply(TLoweringContext& ctx, SegDriver& driver,
     for (const auto& name : seg.instantiationAdds)
         ctx.instantiationQueue.push_back(name);
     ctx.currentFile = seg.currentFileAfter;
-    auto applyT5 = std::chrono::steady_clock::now();
+    auto applyT5 = segNow();
     driver.applyDeltaMs += std::chrono::duration<double,
         std::milli>(applyT5 - applyT4).count();
     driver.applyRegisterMs += std::chrono::duration<double,
@@ -13402,15 +13414,20 @@ void segApply(TLoweringContext& ctx, SegDriver& driver,
 
 template <typename Fn>
 void segRunStep(TLoweringContext& ctx, SegDriver* driver,
-                const std::string& step, const std::string& owner,
+                const char* stepPrefix, const std::string& owner,
                 Fn&& fn) {
+    // Step name is prefix+owner ("class:"+name). Replay
+    // compares the recorded name in parts instead of building
+    // the concatenated string for all ~1.2k steps per hot
+    // build (2026-12-19 energy2); recording/re-lowering
+    // builds it once for the stored segment.
     if (!driver) {
         fn();
         return;
     }
     if (driver->recording) {
         TLowerSegment seg;
-        seg.step = step;
+        seg.step = stepPrefix + owner;
         seg.owner = owner;
         SegMark mark = segMarkOf(ctx);
         driver->recorder.cur = &seg;
@@ -13428,14 +13445,21 @@ void segRunStep(TLoweringContext& ctx, SegDriver* driver,
     }
     // Replay.
     if (driver->prevIdx >= driver->prevSteps->size())
-        segFail("segment sequence exhausted at " + step);
+        segFail("segment sequence exhausted at " +
+                std::string(stepPrefix) + owner);
     TLowerSegment& prev = (*driver->prevSteps)[driver->prevIdx];
-    if (prev.step != step)
+    const size_t prefixLen = std::strlen(stepPrefix);
+    if (prev.step.size() != prefixLen + owner.size() ||
+        prev.step.compare(0, prefixLen, stepPrefix) != 0 ||
+        prev.step.compare(prefixLen, std::string::npos, owner) != 0)
         segFail("segment sequence mismatch: recorded " + prev.step +
-                ", program wants " + step);
+                ", program wants " + stepPrefix + owner);
     size_t prevIdx = driver->prevIdx;
     driver->prevIdx++;
-    bool affected = step != "tail" && driver->stepAffected(prev);
+    bool affected =
+        owner.empty() && prefixLen == 4
+            ? false // the tail step always replays
+            : driver->stepAffected(prev);
     if (!affected) {
         segApply(ctx, *driver, prev);
         // Metadata copy for the output set (slices/struct writes/
@@ -13478,7 +13502,7 @@ void segRunStep(TLoweringContext& ctx, SegDriver* driver,
         return;
     }
     TLowerSegment seg;
-    seg.step = step;
+    seg.step = stepPrefix + owner;
     seg.owner = owner;
     seg.relowered = true;
     SegMark mark = segMarkOf(ctx);
@@ -13558,15 +13582,23 @@ TLoweringResult lowerProgramImpl(const TProgram& program,
         ctx.notesSeen.reserve(1024);
     }
     if (driver && driver->replay) {
-        size_t fnTotal = 0, glTotal = 0;
+        size_t fnTotal = 0, glTotal = 0, noteTotal = 0;
         for (const auto& seg : *driver->prevSteps) {
             fnTotal += seg.sliceCount[0];
             glTotal += seg.sliceCount[1];
+            noteTotal += seg.sliceCount[7];
         }
         ctx.result.functions.reserve(fnTotal);
         ctx.result.globals.reserve(glTotal);
         ctx.functionNames.reserve(fnTotal * 2);
         ctx.globalNames.reserve(glTotal * 2);
+        // 2026-12-19 energy2: these pools/registry rehashed
+        // repeatedly on replay (only the non-replay branch
+        // reserved them).
+        ctx.notesSeen.reserve(noteTotal * 2 + 16);
+        ctx.stringGlobals.reserve(glTotal + 16);
+        ctx.classes.reserve(program.classes.size() * 2);
+        ctx.classOrder.reserve(program.classes.size());
     }
     if (driver && driver->outSet) {
         ctx.registerCapture =
@@ -13659,7 +13691,7 @@ TLoweringResult lowerProgramImpl(const TProgram& program,
     auto segT1 = std::chrono::steady_clock::now();
     // String-literal collection, one segment per class.
     for (const auto& cls : program.classes) {
-        segRunStep(ctx, driver, "str:" + cls.name, cls.name, [&] {
+        segRunStep(ctx, driver, "str:", cls.name, [&] {
             collectClassStringLiterals(ctx, cls);
         });
     }
@@ -13670,7 +13702,7 @@ TLoweringResult lowerProgramImpl(const TProgram& program,
         auto it = ctx.classes.find(owner);
         if (it == ctx.classes.end() || it->second.isGenericTemplate)
             continue;
-        segRunStep(ctx, driver, "class:" + owner, owner, [&] {
+        segRunStep(ctx, driver, "class:", owner, [&] {
             auto cit = ctx.classes.find(owner);
             tLowerInterfaceEquivalent(ctx, *cit->second.decl);
             lowerClassInternal(ctx, owner);
@@ -13685,7 +13717,7 @@ TLoweringResult lowerProgramImpl(const TProgram& program,
                 segFail("instantiation of unknown class " + owner);
             continue;
         }
-        segRunStep(ctx, driver, "inst:" + owner, owner, [&] {
+        segRunStep(ctx, driver, "inst:", owner, [&] {
             auto cit = ctx.classes.find(owner);
             tLowerInterfaceEquivalent(ctx, *cit->second.decl);
             lowerClassInternal(ctx, owner);
@@ -13695,14 +13727,14 @@ TLoweringResult lowerProgramImpl(const TProgram& program,
     // allocator is defined by lowering, so this links standalone.
     std::vector<std::string> all = ctx.classOrder;
     for (const auto& owner : all) {
-        segRunStep(ctx, driver, "ctor:" + owner, owner, [&] {
+        segRunStep(ctx, driver, "ctor:", owner, [&] {
             lowerConstructorInternal(ctx, owner);
         });
     }
     while (!ctx.instantiationQueue.empty()) {
         std::string owner = ctx.instantiationQueue.front();
         ctx.instantiationQueue.erase(ctx.instantiationQueue.begin());
-        segRunStep(ctx, driver, "instctor:" + owner, owner, [&] {
+        segRunStep(ctx, driver, "instctor:", owner, [&] {
             lowerClassInternal(ctx, owner);
             lowerConstructorInternal(ctx, owner);
         });
@@ -13821,6 +13853,7 @@ TLoweringResult tLowerProgramRecording(
     segmentsOut = TLowerSegmentSet();
     segmentsOut.signatureFingerprint = signatureFingerprint;
     segmentsOut.registerFingerprint = registerFingerprint;
+    segmentsOut.steps.reserve(program.classes.size() * 3 + 64);
     SegDriver driver;
     driver.recording = true;
     driver.outSet = &segmentsOut;
@@ -13842,6 +13875,9 @@ bool tLowerProgramIncremental(
     segmentsOut = TLowerSegmentSet();
     segmentsOut.signatureFingerprint = signatureFingerprint;
     segmentsOut.registerFingerprint = registerFingerprint;
+    // Fat segment structs: growing this vector by doubling
+    // moved ~1.2k of them repeatedly (2026-12-19 energy2).
+    segmentsOut.steps.reserve(previous.steps.size());
     SegDriver driver;
     driver.replay = true;
     driver.changed = &changedClasses;
